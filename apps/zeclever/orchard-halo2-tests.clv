@@ -1,0 +1,278 @@
+package zeclever
+
+import crypto.Fp
+import std.bufReaderWith
+
+private fun orchardRowsDigest(rows: &Buf<Array<Array<U64, 4>, 10>>): Array<U8, 32> {
+  var bytes = Bytes.withCapacity(rows.len * 320u64)
+  for (i in 0u64 until rows.len) {
+    for (j in 0u64 until 10u64) {
+      val words = Fp.fromMont(rows[i][j])
+      for (k in 0u64 until 4u64) { bytes.pushLe64(words[k]) }
+    }
+  }
+  sha256d(bytes)
+}
+
+private fun orchardProofRejected(rejection: Result<U64, DecodeError>): Bool {
+  when (rejection) {
+    is Ok -> false
+    is Err -> rejection.error == DecodeError.ActionProof
+  }
+}
+
+private fun orchardProofMutations(
+  raw: &mut Bytes, tx: &DecodedTransaction, bundle: &ActionEffects, height: U64, keys: &mut ShieldedProofKeys
+): Bool {
+  var proof = bundle.anchor + 32u64
+  val width = compactSize(raw, proof).ok() ?: return false
+  if (width < 32u64) { return false }
+  val at = proof + 31u64
+  raw[at] = raw[at] ^ 128u8
+  val proofRejected = orchardProofRejected(verifyActionProofs(raw, tx.effects, height, keys))
+  raw[at] = raw[at] ^ 128u8
+  if (!proofRejected) { return false }
+  val otherHeight = if (height < NU62Height) { NU62Height } else { NU62Height - 1u64 }
+  if (!orchardProofRejected(verifyActionProofs(
+    raw,
+    tx.effects,
+    otherHeight,
+    keys
+  ))) { return false }
+  // Change a public input while leaving the proof unchanged.
+  val flag = bundle.anchor - 9u64
+  raw[flag] = raw[flag] ^ 1u8
+  var cursor = 0u64
+  val altered = decodeTransactionAt(raw, cursor).ok() ?: return false
+  val rowRejected = orchardProofRejected(verifyActionProofs(raw, altered.effects, height, keys))
+  raw[flag] = raw[flag] ^ 1u8
+  rowRejected
+}
+
+fun orchardProofVectors(inp: &mut In): Bool = orchardProofVectorsWithParts(inp, 1u64)
+
+fun orchardProofVectorsWithParts(inp: &mut In, parts: U64): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var head = Bytes()
+  if (reader.readExact(inp, head, 4u64) != 4u64) { return false }
+  val count = head.loadLe32(0u64).toU64()
+  if (count == 0u64 || count > 1000u64) { return false }
+  var keys = emptyShieldedProofKeys()
+  setOrchardParts(keys, parts)
+  var seen: Array<Bool, 3> = [false; 3]
+  for (i in 0u64 until count) {
+    head.clear()
+    if (reader.readExact(inp, head, 48u64) != 48u64) { return false }
+    val height = head.loadLe32(0u64).toU64()
+    val length = head.loadLe32(4u64).toU64()
+    val pool = head.loadLe32(8u64)
+    val actions = head.loadLe32(12u64).toU64()
+    val ironwood = pool == 1u32
+    if (pool > 1u32 || actions == 0u64 || length > MaxTransactionBytes) { return false }
+    var raw = Bytes()
+    if (reader.readExact(inp, raw, length) != length) { return false }
+    var cursor = 0u64
+    val tx = decodeTransactionAt(raw, cursor).ok() ?: return false
+    if (cursor != raw.len || !transactionEraValid(tx.effects.header, height)) { return false }
+    val bundle = if (ironwood) { tx.effects.ironwood.share() } else { tx.effects.orchard.share() }
+    val era = orchardProofEra(height)
+    val rows = orchardProofRows(raw, bundle, era, ironwood).ok() ?: return false
+    val digest = orchardRowsDigest(rows)
+    if (rows.len != actions || !equalHash(digest.sub(0u64, 32u64), head.sub(16u64, 32u64)) ||
+        verifyActionProofs(raw, tx.effects, height, keys).ok() != Some(actions)) { return false }
+    val stage = era.toU64()
+    if (!seen[stage]) {
+      seen[stage] = true
+      if (!orchardProofMutations(raw, tx, bundle, height, keys)) { return false }
+    }
+  }
+  head.clear()
+  seen[0] && seen[1] && seen[2] && reader.readExact(inp, head, 1u64) == 0u64
+}
+
+fun orchardBlockBatchVector(inp: &mut In, height: U64): Bool =
+  orchardBlockBatchVectorWithParts(inp, height, 1u64)
+
+fun orchardBlockBatchVectorWithParts(inp: &mut In, height: U64, parts: U64): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var root = Bytes()
+  if (reader.readExact(inp, root, 32u64) != 32u64) { return false }
+  var raw = Bytes()
+  if (reader.readExact(inp, raw, MaxTransactionBytes + 1u64) > MaxTransactionBytes ||
+      raw.len <= HeaderBytes) { return false }
+  var singles = emptyShieldedProofKeys()
+  var batched = emptyShieldedProofKeys()
+  setOrchardBatchKey(batched, Some(Bytes.zeros(32u64)))
+  setOrchardParts(batched, parts)
+  val before = indexAccountingBlockWithHistoryRoot(raw, height, singles, root).ok() ?: return false
+  val after = indexAccountingBlockWithHistoryRoot(raw, height, batched, root).ok() ?: return false
+  if (before.merkle != after.merkle || before.authRoot != after.authRoot ||
+      before.transactions != after.transactions || before.entries.len != after.entries.len) {
+    return false
+  }
+  var cursor = HeaderBytes
+  val count = compactSize(raw, cursor).ok() ?: return false
+  var mutations = Buf<U64>()
+  for (i in 0u64 until count) {
+    val tx = decodeTransactionAt(raw, cursor).ok() ?: return false
+    if (tx.effects.orchard.actions != 0u64) {
+      var at = tx.effects.orchard.anchor + 32u64
+      val width = compactSize(raw, at).ok() ?: return false
+      mutations.push(at + 31u64)
+    }
+    if (tx.effects.ironwood.actions != 0u64) {
+      var at = tx.effects.ironwood.anchor + 32u64
+      val width = compactSize(raw, at).ok() ?: return false
+      mutations.push(at + 31u64)
+    }
+  }
+  if (cursor != raw.len || mutations.len < 2u64) { return false }
+  for (i in 0u64 until mutations.len) {
+    val at = mutations[i]
+    raw[at] = raw[at] ^ 128u8
+    val single = indexAccountingBlock(raw, height, singles)
+    val batch = indexAccountingBlock(raw, height, batched)
+    val contextual = indexAccountingBlockWithHistoryRoot(raw, height, batched, root)
+    raw[at] = raw[at] ^ 128u8
+    if (!(single is Err && single.error == DecodeError.ActionProof &&
+        batch is Err && batch.error == DecodeError.ActionProof &&
+        contextual is Err && contextual.error == DecodeError.CommitmentsMismatch)) { return false }
+  }
+  true
+}
+
+data OrchardProofSample(
+  val era: U8, val proof: Bytes, val rows: Buf<Array<Array<U64, 4>, 10>>
+)
+
+data OrchardProofWorkload(val repeats: U64, val samples: Buf<OrchardProofSample>)
+
+private fun orchardBatchCancellation(
+  sample: &OrchardProofSample, params: &OrchardHalo2Parameters
+): Bool {
+  val original = orchardProofEquation(sample.proof, sample.rows, params, sample.era) ?: return false
+  var equations = Buf<OrchardProofEquation>()
+  val source = original.opening.share()
+  val plus = Halo2Opening(source.terms.share(), source.generators.share(),
+    Fp.add(source.uScalar, Fp.ONE), source.wScalar)
+  val minus = Halo2Opening(source.terms.share(), source.generators.share(),
+    Fp.sub(source.uScalar, Fp.ONE), source.wScalar)
+  equations.push(OrchardProofEquation(plus, original.commitment.share(), original.era))
+  equations.push(OrchardProofEquation(minus, original.commitment.share(), original.era))
+  var weights = Buf<Array<U64, 4>>()
+  weights.push(Fp.ONE)
+  weights.push(Fp.ONE)
+  if (!verifyOrchardEquations(equations, weights, params)) { return false }
+  weights[1u64] = orchardBatchWeight(1u64, 0u64, 0u64)
+  !verifyOrchardEquations(equations, weights, params)
+}
+
+fun orchardBenchSamples(inp: &mut In): OrchardProofWorkload? {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var header = Bytes()
+  if (reader.readExact(inp, header, 8u64) != 8u64) { return None }
+  val count = header.loadLe32(0u64).toU64()
+  val repeats = header.loadLe32(4u64).toU64()
+  if (count == 0u64 || count > 1000u64 || repeats == 0u64 || repeats > 1000u64) { return None }
+  var samples = Buf<OrchardProofSample>.withCapacity(count)
+  for (i in 0u64 until count) {
+    header.clear()
+    if (reader.readExact(inp, header, 16u64) != 16u64) { return None }
+    val era = header.loadLe32(0u64)
+    val actions = header.loadLe32(8u64).toU64()
+    val length = header.loadLe32(12u64).toU64()
+    if (era > 2u32 || actions == 0u64 || actions > MaxTransactionBytes / OrchardActionBytes ||
+        length != orchardHalo2ProofSize(actions)) { return None }
+    var proof = Bytes.withCapacity(length)
+    if (reader.readExact(inp, proof, length) != length) { return None }
+    var rows = Buf<Array<Array<U64, 4>, 10>>.withCapacity(actions)
+    var raw = Bytes()
+    for (j in 0u64 until actions) {
+      raw.clear()
+      if (reader.readExact(inp, raw, 320u64) != 320u64) { return None }
+      var row: Array<Array<U64, 4>, 10> = [[0; 4]; 10]
+      for (k in 0u64 until 10u64) {
+        val at = 32u64 * k
+        row[k] = Fp.toMont([raw.loadLe64(at), raw.loadLe64(at + 8u64),
+          raw.loadLe64(at + 16u64), raw.loadLe64(at + 24u64)])
+      }
+      rows.push(row)
+    }
+    samples.push(OrchardProofSample(era.truncU8(), proof, rows))
+  }
+  header.clear()
+  if (reader.readExact(inp, header, 1u64) != 0u64) { return None }
+  Some(OrchardProofWorkload(repeats, samples))
+}
+
+private fun orchardBenchBatch(
+  samples: &Buf<OrchardProofSample>, start: U64, count: U64, params: &OrchardHalo2Parameters,
+  rng: &mut Rng
+): Bool {
+  var equations = Buf<OrchardProofEquation>.withCapacity(count)
+  var weights = Buf<Array<U64, 4>>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val sample = samples[start + i].share()
+    val equation =
+      orchardProofEquation(sample.proof, sample.rows, params, sample.era) ?: return false
+    equations.push(equation)
+    if (i == 0u64) { weights.push(Fp.ONE) } else {
+      val a = rng.nextU64()
+      val b = rng.nextU64()
+      val c = rng.nextU64()
+      weights.push(orchardBatchWeight(a, b, c))
+    }
+  }
+  verifyOrchardEquations(equations, weights, params)
+}
+
+partial fun benchOrchardHalo2(
+  inp: &mut In, out: &mut Out, clock: &mut Clock, rng: &mut Rng, batch: Bool
+): U8 = benchOrchardHalo2WithParts(inp, out, clock, rng, batch, 1u64)
+
+partial fun benchOrchardHalo2WithParts(
+  inp: &mut In, out: &mut Out, clock: &mut Clock, rng: &mut Rng, batch: Bool, parts: U64
+): U8 {
+  val workload = orchardBenchSamples(inp) ?: return 2u8
+  val repeats = workload.repeats
+  val samples = workload.samples.share()
+  val params = loadOrchardHalo2ParametersWithParts(parts) ?: return 2u8
+  for (i in 0u64 until samples.len) {
+    val sample = samples[i].share()
+    if (!verifyOrchardHalo2(sample.proof, sample.rows, params, sample.era)) { return 1u8 }
+  }
+  if (batch) {
+    if (!orchardBatchCancellation(samples[0u64], params)) { return 1u8 }
+    val count = if (samples.len < 16u64) { samples.len } else { 16u64 }
+    if (!orchardBenchBatch(samples, 0u64, count, params, rng)) { return 1u8 }
+    var altered = samples.share()
+    val first = altered[0u64].share()
+    var rows = first.rows.share()
+    var row = rows[0u64]
+    row[0u64] = Fp.add(row[0u64], Fp.ONE)
+    rows[0u64] = row
+    altered[0u64] = OrchardProofSample(first.era, first.proof.share(), rows)
+    if (orchardBenchBatch(altered, 0u64, count, params, rng)) { return 1u8 }
+  }
+  val start = clock.now()
+  for (rep in 0u64 until repeats) {
+    if (batch) {
+      for (i in 0u64 until (samples.len + 15u64) / 16u64) {
+        val remaining = samples.len - 16u64 * i
+        val count = if (remaining < 16u64) { remaining } else { 16u64 }
+        if (!orchardBenchBatch(samples, 16u64 * i, count, params, rng)) { return 1u8 }
+      }
+    } else {
+      for (i in 0u64 until samples.len) {
+        val sample = samples[i].share()
+        if (!verifyOrchardHalo2(sample.proof, sample.rows, params, sample.era)) { return 1u8 }
+      }
+    }
+  }
+  val elapsed = clock.now() -% start
+  out.write(b"proofs ")
+  out.printU64(repeats * samples.len)
+  out.write(b"orchard_halo2_ns ")
+  out.printU64(elapsed)
+  0u8
+}
