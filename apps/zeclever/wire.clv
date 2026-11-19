@@ -1,0 +1,174 @@
+package zeclever
+
+enum DecodeError {
+  Oversize, Truncated, NoncanonicalSize, WrongVersion, Trailing,
+  EquihashLength, InvalidEquihash, InvalidTarget, InsufficientWork,
+  EmptyBlock, MerkleMismatch, CommitmentsMismatch,
+  HeaderVersion, HeaderLink, GenesisMismatch, DifficultyMismatch, MedianTimeViolation,
+  TransactionEra, TransactionExpiry, TransactionShape, Coinbase, AmountRange, ShieldedBudget,
+  MissingPrevout, ImmatureCoinbase, CoinbaseTransparentSpend, OverwrittenPrevout, BlockFrame,
+  ExcessCoinbaseClaim, Journal, SignatureHashType, SignatureContext, SignatureInput, SpendAuthorization, BindingSignature,
+  JoinSplitSignature, TransparentScript, TransactionLockTime, BlockSignatureOps, SaplingEncoding, SaplingSpendSignature, SaplingBindingSignature, Groth16Encoding, Groth16Inputs, Groth16Pairing, Groth16Key, SproutLegacyEncoding, SproutLegacyPairing,
+  ReusedNullifier, UnknownSproutAnchor, UnknownSaplingAnchor, UnknownOrchardAnchor, UnknownIronwoodAnchor,
+  SaplingRootMismatch, NoteTreeFull, ActionEncoding, ActionProof, ActionProofKey, HistorySequence, HistoryWorkOverflow,
+  CoinbasePayment, ValuePoolBalance, FutureBlockTime, CoinbaseNoteRecovery
+}
+
+// Check before adding so even an out-of-range caller cursor cannot wrap.
+fun fitsSpan(length: U64, offset: U64, width: U64): Bool =
+  offset <= length && width <= length -% offset
+
+law fit_span_sound(length: U64, offset: U64, width: U64):
+  !fitsSpan(length, offset, width) ||
+  ((offset +% width) >= offset && (offset +% width) <= length)
+  proof by bv
+
+law fit_span_complete(length: U64, offset: U64, width: U64):
+  (offset +% width) < offset || (offset +% width) > length ||
+  fitsSpan(length, offset, width)
+  proof by bv
+
+fun takeSpan(input: &Bytes, cursor: &mut U64, width: U64): Result<U64, DecodeError> {
+  val start = cursor
+  if (!fitsSpan(input.len, start, width)) { return Err(DecodeError.Truncated) }
+  cursor = start + width
+  Ok(start)
+}
+
+fun compactPayloadWidth(tag: U8): U64 =
+  if (tag < 253u8) { 0u64 } else if (tag == 253u8) { 2u64 }
+else if (tag == 254u8) { 4u64 } else { 8u64 }
+
+fun compactCanonical(tag: U8, value: U64): Bool =
+  if (tag < 253u8) { value == tag.toU64() }
+else if (tag == 253u8) { value >= 253u64 && value <= 65535u64 }
+else if (tag == 254u8) { value >= 65536u64 && value <= 4294967295u64 }
+else { value > 4294967295u64 }
+
+fun compactWidth(value: U64): U64 =
+  if (value < 253u64) { 1u64 } else if (value < 65536u64) { 3u64 }
+else if (value <= 4294967295u64) { 5u64 } else { 9u64 }
+
+law compact_canonical_width(tag: U8, value: U64):
+  !compactCanonical(tag, value) || compactPayloadWidth(tag) +% 1u64 == compactWidth(value)
+  proof by bv
+
+law compact_canonical_unique(first: U8, second: U8, value: U64):
+  !compactCanonical(first, value) || !compactCanonical(second, value) || first == second
+  proof by bv
+
+law compact_canonical_exists(value: U64):
+  compactCanonical(
+    if (value < 253u64) { value.truncU8() }
+    else if (value < 65536u64) { 253u8 }
+    else if (value <= 4294967295u64) { 254u8 }
+    else { 255u8 },
+    value
+  )
+  proof by bv
+
+fun compactSize(input: &Bytes, cursor: &mut U64): Result<U64, DecodeError> {
+  val marker = takeSpan(input, cursor, 1u64)?
+  val tag = input[marker]
+  val width = compactPayloadWidth(tag)
+  val start = takeSpan(input, cursor, width)?
+  val value = if (width == 0u64) { tag.toU64() }
+  else if (width == 2u64) {
+    input[start].toU64() | (input[start + 1u64].toU64() << 8)
+  } else if (width == 4u64) { input.loadLe32(start).toU64() }
+  else { input.loadLe64(start) }
+  if (!compactCanonical(tag, value)) { return Err(DecodeError.NoncanonicalSize) }
+  Ok(value)
+}
+
+fun appendCompactSize(out: &mut Buf<U8>, value: U64) {
+  if (value < 253u64) {
+    out.push(value.truncU8())
+  } else if (value <= 65535u64) {
+    out.push(253u8)
+    out.pushLe16(value.truncU16())
+  } else if (value <= 4294967295u64) {
+    out.push(254u8)
+    out.pushLe32(value.truncU32())
+  } else {
+    out.push(255u8)
+    out.pushLe64(value)
+  }
+}
+
+// Every caller supplies the size of a fixed, nonempty wire record.
+fun takeRecords(input: &Bytes, cursor: &mut U64, count: U64, width: U64): Result<U64, DecodeError>
+  requires width > 0u64
+{
+  if (!fitsSpan(input.len, cursor, 0u64) || count > (input.len - cursor) / width) {
+    return Err(DecodeError.Truncated)
+  }
+  takeSpan(input, cursor, count * width)
+}
+
+fun decodeErrorName(e: DecodeError): String = when (e) {
+  DecodeError.Oversize -> "oversize"
+  DecodeError.Truncated -> "truncated"
+  DecodeError.NoncanonicalSize -> "noncanonical CompactSize"
+  DecodeError.WrongVersion -> "unsupported transaction version or version group"
+  DecodeError.Trailing -> "trailing bytes"
+  DecodeError.EquihashLength -> "expected a 1344-byte Equihash solution"
+  DecodeError.InvalidEquihash -> "invalid Equihash solution"
+  DecodeError.InvalidTarget -> "invalid mainnet proof-of-work target"
+  DecodeError.InsufficientWork -> "block hash exceeds its proof-of-work target"
+  DecodeError.EmptyBlock -> "block has no transactions"
+  DecodeError.MerkleMismatch -> "transaction Merkle root differs from the header"
+  DecodeError.CommitmentsMismatch -> "block commitments differ from the header"
+  DecodeError.HeaderVersion -> "block header version is below four"
+  DecodeError.HeaderLink -> "header does not link to the previous hash"
+  DecodeError.GenesisMismatch -> "unexpected mainnet genesis hash"
+  DecodeError.DifficultyMismatch -> "header differs from the contextual difficulty"
+  DecodeError.MedianTimeViolation -> "header timestamp violates median-time-past bounds"
+  DecodeError.FutureBlockTime -> "header timestamp is more than two hours ahead of the local clock"
+  DecodeError.TransactionEra -> "transaction format or branch is inactive at this height"
+  DecodeError.TransactionExpiry -> "invalid transaction expiry at this height"
+  DecodeError.TransactionShape -> "invalid transaction inputs, outputs, or shielded flags"
+  DecodeError.Coinbase -> "invalid coinbase position or fields at this height"
+  DecodeError.AmountRange -> "transaction amounts or totals are out of range"
+  DecodeError.ShieldedBudget -> "block exceeds the NU7 shielded budget"
+  DecodeError.MissingPrevout -> "transparent input refers to a missing or already spent output"
+  DecodeError.ImmatureCoinbase -> "transparent input spends an immature coinbase output"
+  DecodeError.CoinbaseTransparentSpend -> "coinbase spend has transparent outputs"
+  DecodeError.OverwrittenPrevout -> "transaction would overwrite an unspent output"
+  DecodeError.BlockFrame -> "invalid mainnet block stream frame"
+  DecodeError.ExcessCoinbaseClaim -> "invalid coinbase claim for subsidy, miner fees, and deferred change"
+  DecodeError.Journal -> "accounting journal is corrupt or its I/O failed"
+  DecodeError.SignatureHashType -> "invalid signature hash type"
+  DecodeError.SignatureContext -> "spent-output context does not match the transaction"
+  DecodeError.SignatureInput -> "signature input index or corresponding output is absent"
+  DecodeError.SpendAuthorization -> "an Orchard or Ironwood spend authorization signature failed"
+  DecodeError.BindingSignature -> "an Orchard or Ironwood binding signature failed"
+  DecodeError.JoinSplitSignature -> "Sprout JoinSplit signature failed"
+  DecodeError.TransparentScript -> "transparent Script failed"
+  DecodeError.TransactionLockTime -> "transaction locktime has not passed"
+  DecodeError.BlockSignatureOps -> "block exceeds the transparent signature operation limit"
+  DecodeError.SaplingEncoding -> "invalid Sapling point or field encoding"
+  DecodeError.SaplingSpendSignature -> "Sapling spend authorization signature failed"
+  DecodeError.SaplingBindingSignature -> "Sapling binding signature failed"
+  DecodeError.Groth16Encoding -> "invalid Groth16 proof point encoding"
+  DecodeError.SproutLegacyEncoding -> "invalid BCTV14 Sprout proof point encoding"
+  DecodeError.SproutLegacyPairing -> "invalid BCTV14 Sprout pairing equation"
+  DecodeError.Groth16Inputs -> "invalid Groth16 public inputs"
+  DecodeError.Groth16Pairing -> "Groth16 proof pairing check failed"
+  DecodeError.Groth16Key -> "invalid built-in Groth16 verification key"
+  DecodeError.ReusedNullifier -> "shielded nullifier already used in this pool"
+  DecodeError.UnknownSproutAnchor -> "Sprout JoinSplit anchor is unknown"
+  DecodeError.UnknownSaplingAnchor -> "Sapling Spend anchor is unknown"
+  DecodeError.UnknownOrchardAnchor -> "Orchard anchor is unknown"
+  DecodeError.UnknownIronwoodAnchor -> "Ironwood anchor is unknown"
+  DecodeError.SaplingRootMismatch -> "final Sapling commitment root differs from the header"
+  DecodeError.NoteTreeFull -> "note commitment tree is full"
+  DecodeError.ActionEncoding -> "invalid Orchard or Ironwood action encoding"
+  DecodeError.ActionProof -> "invalid Orchard or Ironwood Halo 2 proof"
+  DecodeError.ActionProofKey -> "invalid Orchard or Ironwood verifying parameters"
+  DecodeError.HistorySequence -> "missing or nonconsecutive chain history"
+  DecodeError.HistoryWorkOverflow -> "ZIP 221 subtree work exceeds 256 bits"
+  DecodeError.CoinbaseNoteRecovery -> "coinbase note recovery"
+  DecodeError.CoinbasePayment -> "missing required coinbase payment"
+  DecodeError.ValuePoolBalance -> "invalid chain value pool balance"
+}
