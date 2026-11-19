@@ -1,0 +1,291 @@
+package zeclever
+
+import std.*
+
+const SproutPool: U8 = 0u8
+const SaplingPool: U8 = 1u8
+const OrchardPool: U8 = 2u8
+const IronwoodPool: U8 = 3u8
+
+@derive(Eq, Hash)
+data PoolNullifier(val pool: U8, val hash: NoteHash)
+
+data NoteTip(val frontier: NoteFrontier, val root: NoteHash)
+
+data FinalNotePool(val tip: NoteTip, val anchors: HashSet<NoteHash>)
+
+data ShieldedState(
+  val nullifiers: HashSet<PoolNullifier>,
+  val sprout: NoteFrontier,
+  val sproutAnchors: HashMap<NoteHash, NoteFrontier>,
+  val sproutTree: NoteTree,
+  val sapling: FinalNotePool,
+  val saplingTree: NoteTree,
+  val orchard: FinalNotePool,
+  val ironwood: FinalNotePool,
+  val actionTree: NoteTree,
+  val salt0: U64,
+  val salt1: U64
+)
+
+data SproutAnchorChange(val root: NoteHash, val previous: NoteFrontier?)
+
+data ShieldedTips(
+  val sprout: NoteFrontier,
+  val sapling: NoteTip,
+  val orchard: NoteTip,
+  val ironwood: NoteTip
+)
+
+data ShieldedUndo(
+  val spent: Buf<PoolNullifier>, val prior: ShieldedTips, val sproutAnchor: SproutAnchorChange?,
+  val newSaplingAnchor: NoteHash?, val newOrchardAnchor: NoteHash?, val newIronwoodAnchor: NoteHash?
+)
+
+private fun emptyNotePool(root: NoteHash, salt0: U64, salt1: U64): FinalNotePool {
+  var anchors = hashSetSip<NoteHash>(salt0, salt1)
+  anchors.add(root)
+  FinalNotePool(NoteTip(emptyFrontier(), root), anchors)
+}
+
+fun newShieldedState(salt0: U64, salt1: U64): ShieldedState {
+  val sprout = sproutTree()
+  val sapling = saplingTree()
+  val actionTree = orchardTree()
+  val frontier = emptyFrontier()
+  val saplingRoot = sapling.empty[SaplingTreeDepth]
+  val actionRoot = actionTree.empty[OrchardTreeDepth]
+  var sproutAnchors = hashMapSip<NoteHash, NoteFrontier>(salt0, salt1)
+  sproutAnchors.set(sprout.empty[SproutTreeDepth], frontier.share())
+  ShieldedState(hashSetSip<PoolNullifier>(salt0, salt1), frontier, sproutAnchors, sprout,
+    emptyNotePool(saplingRoot, salt0, salt1), sapling,
+    emptyNotePool(actionRoot, salt0, salt1), emptyNotePool(actionRoot, salt0, salt1),
+    actionTree, salt0, salt1)
+}
+
+private fun restoreSprout(
+  sprout: &mut NoteFrontier,
+  value: &NoteFrontier
+) { sprout = value.share() }
+private fun restoreNoteTip(tip: &mut NoteTip, value: &NoteTip) { tip = value.share() }
+
+private fun dropAnchor(set: &mut HashSet<NoteHash>, anchor: NoteHash?) {
+  val root = anchor ?: return
+  set.remove(root)
+}
+
+private fun restoreSproutAnchor(
+  map: &mut HashMap<NoteHash, NoteFrontier>, anchor: &SproutAnchorChange?
+) {
+  val change = anchor.share() ?: return
+  val prior = change.previous.share()
+  if (prior == null) { map.remove(change.root) }
+  else { map.set(change.root, prior) }
+}
+
+fun undoShieldedState(state: &mut ShieldedState, undo: &ShieldedUndo) {
+  for (i in 0u64 until undo.spent.len) { state.nullifiers.remove(undo.spent[i]) }
+  restoreSprout(state.sprout, undo.prior.sprout)
+  restoreNoteTip(state.sapling.tip, undo.prior.sapling)
+  restoreNoteTip(state.orchard.tip, undo.prior.orchard)
+  restoreNoteTip(state.ironwood.tip, undo.prior.ironwood)
+  restoreSproutAnchor(state.sproutAnchors, undo.sproutAnchor)
+  dropAnchor(state.sapling.anchors, undo.newSaplingAnchor)
+  dropAnchor(state.orchard.anchors, undo.newOrchardAnchor)
+  dropAnchor(state.ironwood.anchors, undo.newIronwoodAnchor)
+}
+
+private fun insertNullifier(
+  set: &mut HashSet<PoolNullifier>, undo: &mut Buf<PoolNullifier>, id: PoolNullifier
+): Result<Bool, DecodeError> {
+  if (!set.add(id)) { return Err(DecodeError.ReusedNullifier) }
+  undo.push(id)
+  Ok(true)
+}
+
+private fun appendJoinSplit(
+  tree: &NoteTree,
+  frontier: &mut NoteFrontier,
+  raw: &Bytes,
+  at: U64
+): Result<Bool, DecodeError> {
+  val first = appendNote(tree, frontier, noteHashAt(raw, at + 112u64))?
+  frontier = appendNote(tree, first, noteHashAt(raw, at + 144u64))?
+  Ok(true)
+}
+
+private fun projectSprout(
+  state: &mut ShieldedState, spent: &mut Buf<PoolNullifier>, raw: &Bytes, tx: &DecodedTransaction
+): Result<Bool, DecodeError> {
+  val count = tx.effects.sprout.joinsplits
+  if (count == 0u64) { return Ok(true) }
+  val width = if (tx.effects.header.overwintered && tx.effects.header.version == 4u32) {
+    GrothJoinSplitBytes
+  } else { PHGRJoinSplitBytes }
+  val tree = state.sproutTree.share()
+  var interstitial = hashMapSip<NoteHash, NoteFrontier>(state.salt0, state.salt1)
+  for (i in 0u64 until count) {
+    val at = tx.legacy.joinsplits + i * width
+    val root = noteHashAt(raw, at + 16u64)
+    var parent = interstitial.get(root) ?: state.sproutAnchors.get(root) ?:
+      return Err(DecodeError.UnknownSproutAnchor)
+    val n1 = insertNullifier(
+      state.nullifiers,
+      spent,
+      PoolNullifier(SproutPool, noteHashAt(raw, at + 48u64))
+    )?
+    val n2 = insertNullifier(
+      state.nullifiers,
+      spent,
+      PoolNullifier(SproutPool, noteHashAt(raw, at + 80u64))
+    )?
+    if (i + 1u64 < count) {
+      val branch = appendJoinSplit(tree, parent, raw, at)?
+      interstitial.set(noteRoot(state.sproutTree, parent), parent)
+    }
+    // The block frontier follows wire order rather than following the anchors.
+    val committed = appendJoinSplit(tree, state.sprout, raw, at)?
+  }
+  Ok(true)
+}
+
+private fun appendPoolLeaf(
+  tree: &NoteTree,
+  tip: &mut NoteTip,
+  leaf: NoteHash
+): Result<Bool, DecodeError> {
+  val frontier = appendNote(tree, tip.frontier, leaf)?
+  tip = NoteTip(frontier, tip.root)
+  Ok(true)
+}
+
+private fun projectSapling(
+  state: &mut ShieldedState, spent: &mut Buf<PoolNullifier>, raw: &Bytes, tx: &DecodedTransaction
+): Result<Bool, DecodeError> {
+  val legacy = tx.effects.header.version == 4u32
+  val bundle = tx.effects.sapling
+  val layout = tx.saplingLayout
+  if (!legacy && bundle.spends != 0u64 && !state.sapling.anchors.contains(noteHashAt(
+    raw,
+    layout.anchor
+  ))) {
+    return Err(DecodeError.UnknownSaplingAnchor)
+  }
+  val spendWidth = if (legacy) { SaplingV4SpendBytes } else { SaplingSpendBytes }
+  val nullifierOffset = if (legacy) { 64u64 } else { 32u64 }
+  for (j in 0u64 until bundle.spends) {
+    val at = layout.spends + j * spendWidth
+    if (legacy && !state.sapling.anchors.contains(noteHashAt(raw, at + 32u64))) {
+      return Err(DecodeError.UnknownSaplingAnchor)
+    }
+    val inserted = insertNullifier(state.nullifiers, spent,
+      PoolNullifier(SaplingPool, noteHashAt(raw, at + nullifierOffset)))?
+  }
+  val tree = state.saplingTree.share()
+  val outputWidth = if (legacy) { SaplingV4OutputBytes } else { SaplingOutputBytes }
+  for (j in 0u64 until bundle.outputs) {
+    val at = layout.outputs + j * outputWidth + 32u64
+    val append = appendPoolLeaf(tree, state.sapling.tip, noteHashAt(raw, at))?
+  }
+  Ok(true)
+}
+
+private fun projectActionNotes(
+  pool: &mut FinalNotePool, tree: &NoteTree, raw: &Bytes, bundle: &ActionEffects, badAnchor: DecodeError
+): Result<Bool, DecodeError> {
+  if (bundle.actions == 0u64) { return Ok(true) }
+  if (!pool.anchors.contains(noteHashAt(raw, bundle.anchor))) { return Err(badAnchor) }
+  // Keep all commitments, including the dummy outputs of spend-only bundles.
+  for (i in 0u64 until bundle.actions) {
+    val at = bundle.actionStart + i * OrchardActionBytes
+    val append = appendPoolLeaf(tree, pool.tip, noteHashAt(raw, at + 96u64))?
+  }
+  Ok(true)
+}
+
+private fun projectActionNullifiers(
+  set: &mut HashSet<PoolNullifier>, spent: &mut Buf<PoolNullifier>, raw: &Bytes,
+  bundle: &ActionEffects, namespace: U8
+): Result<Bool, DecodeError> {
+  // Output-only bundles still contribute their dummy nullifiers.
+  for (i in 0u64 until bundle.actions) {
+    val at = bundle.actionStart + i * OrchardActionBytes + 32u64
+    val inserted = insertNullifier(set, spent, PoolNullifier(namespace, noteHashAt(raw, at)))?
+  }
+  Ok(true)
+}
+
+private fun applyShieldedBlock(
+  state: &mut ShieldedState, spent: &mut Buf<PoolNullifier>, raw: &Bytes, block: &Buf<IndexedTransaction>
+): Result<Bool, DecodeError> {
+  val tree = state.actionTree.share()
+  for (i in 0u64 until block.len) {
+    val tx = block[i].authorization.share()
+    if (tx != null) {
+      val sprout = projectSprout(state, spent, raw, tx)?
+      val sapling = projectSapling(state, spent, raw, tx)?
+      val orchard = projectActionNotes(state.orchard, tree, raw,
+        tx.effects.orchard, DecodeError.UnknownOrchardAnchor)?
+      val orchardSpent =
+        projectActionNullifiers(state.nullifiers, spent, raw, tx.effects.orchard, OrchardPool)?
+      val ironwood = projectActionNotes(state.ironwood, tree, raw,
+        tx.effects.ironwood, DecodeError.UnknownIronwoodAnchor)?
+      val ironwoodSpent =
+        projectActionNullifiers(state.nullifiers, spent, raw, tx.effects.ironwood, IronwoodPool)?
+    }
+  }
+  Ok(true)
+}
+
+private fun updateNoteRoot(tip: &mut NoteTip, root: NoteHash) {
+  tip = NoteTip(tip.frontier.share(), root)
+}
+
+private fun publishPoolRoot(pool: &mut FinalNotePool, root: NoteHash): NoteHash? {
+  if (root == pool.tip.root) { return None }
+  updateNoteRoot(pool.tip, root)
+  if (pool.anchors.add(root)) { Some(root) } else { None }
+}
+
+private fun finalNoteRoot(pool: &FinalNotePool, previous: &NoteTip, tree: &NoteTree): NoteHash {
+  if (pool.tip.frontier.count == previous.frontier.count) { return previous.root }
+  noteRoot(tree, pool.tip.frontier)
+}
+
+// Publish final anchors at the block boundary. An interstitial root only
+// exists inside its transaction. Rejected blocks restore every frontier.
+fun projectShieldedState(
+  state: &mut ShieldedState, raw: &Bytes, block: &Buf<IndexedTransaction>, height: U64
+): Result<ShieldedUndo, DecodeError> {
+  val prior = ShieldedTips(state.sprout.share(), state.sapling.tip.share(),
+    state.orchard.tip.share(), state.ironwood.tip.share())
+  var spent = Buf<PoolNullifier>()
+  val change = applyShieldedBlock(state, spent, raw, block)
+  when (change) {
+    is Err -> {
+      undoShieldedState(state, ShieldedUndo(spent, prior, None, None, None, None))
+      return Err(change.error)
+    }
+    is Ok -> {}
+  }
+  val saplingRoot = finalNoteRoot(state.sapling, prior.sapling, state.saplingTree)
+  if (height >= SaplingHeight && height < HeartwoodHeight &&
+      (!fitsSpan(raw.len, 68u64, 32u64) || noteHashAt(raw, 68u64) != saplingRoot)) {
+    undoShieldedState(state, ShieldedUndo(spent, prior, None, None, None, None))
+    return Err(DecodeError.SaplingRootMismatch)
+  }
+  var sproutChange: SproutAnchorChange? = None
+  if (state.sprout.count != prior.sprout.count) {
+    val root = noteRoot(state.sproutTree, state.sprout)
+    val previous = state.sproutAnchors.get(root)
+    val frontier = state.sprout.share()
+    state.sproutAnchors.set(root, frontier)
+    sproutChange = Some(SproutAnchorChange(root, previous))
+  }
+  val orchardRoot = finalNoteRoot(state.orchard, prior.orchard, state.actionTree)
+  val ironwoodRoot = finalNoteRoot(state.ironwood, prior.ironwood, state.actionTree)
+  val newSapling = publishPoolRoot(state.sapling, saplingRoot)
+  val newOrchard = publishPoolRoot(state.orchard, orchardRoot)
+  val newIronwood = publishPoolRoot(state.ironwood, ironwoodRoot)
+  Ok(ShieldedUndo(spent, prior, sproutChange, newSapling, newOrchard, newIronwood))
+}
