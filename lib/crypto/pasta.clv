@@ -125,6 +125,57 @@ module PastaField(M: Array<U64, 4>) {
     reduce(t)
   }
 
+  // a*b + word + carry fits in U128 even when all limbs are maximal.
+  inline fun addProduct(word: U64, a: U64, b: U64, carry: U64): (U64, U64) {
+    val value = mulWide(a, b) +% word.toU128() +% carry.toU128()
+    (value.truncU64(), (value >> 64u128).truncU64())
+  }
+
+  // As in the fused square in zakura-pasta-curves, the low half needs four cross products.
+  // Start its Montgomery cancellation
+  // before completing the high half, whose work is independent of those rounds.
+  inline fun sqChainStep(a: Array<U64, 4>): Array<U64, 4> {
+    val (r1, carry1) = addProduct(0u64, a[0], a[1], 0u64)
+    val (r2, carry2) = addProduct(0u64, a[0], a[2], carry1)
+    val (cross3, cross4) = addProduct(0u64, a[0], a[3], carry2)
+    val (r3, extra) = addProduct(cross3, a[1], a[2], 0u64)
+    val (t0, diag0) = addProduct(0u64, a[0], a[0], 0u64)
+    val (t1, carry3) = addCarry(r1 << 1u64, diag0, false)
+    val d2 = (r2 << 1u64) | (r1 >> 63u64)
+    val (t2, diag1) = addProduct(d2, a[1], a[1], select(carry3, 1u64, 0u64))
+    val (t3, intoHigh) = addCarry((r3 << 1u64) | (r2 >> 63u64), diag1, false)
+    var r = [t0, t1, t2, t3]
+    for (j in 0u32 until 4) { round(r) }
+
+    val (r4, carry4) = addProduct(cross4, a[1], a[3], extra)
+    val (r5, r6) = addProduct(carry4, a[2], a[3], 0u64)
+    val d4 = (r4 << 1u64) | (r3 >> 63u64)
+    val d5 = (r5 << 1u64) | (r4 >> 63u64)
+    val d6 = (r6 << 1u64) | (r5 >> 63u64)
+    val (t4, diag2) = addProduct(d4, a[2], a[2], select(intoHigh, 1u64, 0u64))
+    val (t5, carry5) = addCarry(d5, diag2, false)
+    val (t6, diag3) = addProduct(d6, a[3], a[3], select(carry5, 1u64, 0u64))
+    val t7 = (r6 >> 63u64) +% diag3
+    val (x0, c0) = addCarry(r[0], t4, false)
+    val (x1, c1) = addCarry(r[1], t5, c0)
+    val (x2, c2) = addCarry(r[2], t6, c1)
+    val (x3, _) = addCarry(r[3], t7, c2)
+    [x0, x1, x2, x3]
+  }
+
+  // Keep the public chain below R/2. For x < R/2, x² < qR and REDC(x²) < q + R/4 < 2q.
+  // A high bit triggers reduction to restore the bound. The final result is canonical.
+  fun sqPublicChain(a: Array<U64, 4>, n: U64): Array<U64, 4>
+    requires SHAPE && a[3u64] < 0x8000000000000000u64
+  {
+    var x = a
+    for (i in 0u64 until n) {
+      val z = sqChainStep(x)
+      x = if (z[3u64] >= 0x8000000000000000u64) { canon(z) } else { z }
+    }
+    canon(x)
+  }
+
   // a + b mod m, canonical.
   inline fun add(a: Array<U64, 4>, b: Array<U64, 4>): Array<U64, 4> {
     val (s0, c0) = addCarry(a[0], b[0], false)
