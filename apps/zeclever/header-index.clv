@@ -1,0 +1,200 @@
+package zeclever
+
+import std.*
+
+@derive(Eq, Hash)
+data IndexedHeaderHash(val a: U64, val b: U64, val c: U64, val d: U64)
+
+data HeaderIndexEntry(
+  val hash: IndexedHeaderHash, val parent: U64?, val height: U64, val timestamp: U32,
+  val bits: U32, val work: Array<U64, 5>
+)
+
+data HeaderIndex(
+  val byHash: HashMap<IndexedHeaderHash, U64>,
+  val entries: Buf<HeaderIndexEntry>,
+  val best: U64?
+)
+
+data HeaderFork(val common: U64, val disconnect: U64, val connect: Buf<U64>)
+data HeaderIndexRun(
+  val headers: U64,
+  val height: U64,
+  val tip: Array<U8, 32>,
+  val work: Array<U8, 40>
+)
+
+fun emptyHeaderIndex(k0: U64, k1: U64): HeaderIndex =
+  HeaderIndex(hashMapSip<IndexedHeaderHash, U64>(k0, k1), Buf<HeaderIndexEntry>(), None)
+
+fun indexedHeaderHash(raw: &Bytes, at: U64): IndexedHeaderHash =
+  IndexedHeaderHash(raw.loadLe64(at), raw.loadLe64(at + 8u64),
+    raw.loadLe64(at + 16u64), raw.loadLe64(at + 24u64))
+
+fun appendIndexedHeaderHash(raw: &mut Buf<U8>, hash: IndexedHeaderHash) {
+  raw.pushLe64(hash.a)
+  raw.pushLe64(hash.b)
+  raw.pushLe64(hash.c)
+  raw.pushLe64(hash.d)
+}
+
+fun saveVerifiedHeader(index: &mut HeaderIndex, header: HeaderIndexEntry): U64 {
+  val id = index.entries.len
+  val best = index.best
+  val replace =
+    if (best == null) { true } else { greaterChainwork(header.work, index.entries[best].work) }
+  index.byHash.set(header.hash, id)
+  index.entries.push(header)
+  // Equal work keeps the previous candidate. Block application is separate.
+  if (replace) { index = HeaderIndex(index.byHash.share(), index.entries.share(), Some(id)) }
+  id
+}
+
+enum PreparedHeader {
+  Existing(val id: U64),
+  Candidate(val entry: HeaderIndexEntry)
+}
+
+fun prepareHeader(index: &HeaderIndex, raw: &Bytes): Result<PreparedHeader, DecodeError> {
+  val digest = verifyHeader(raw)?
+  val hash = indexedHeaderHash(digest.sub(0u64, 32u64), 0u64)
+  val known = index.byHash.get(hash)
+  if (known != null) { return Ok(PreparedHeader.Existing(known)) }
+  val parent = index.byHash.get(indexedHeaderHash(raw, 4u64))
+  var height = 0u64
+  var work: Array<U64, 5> = [0; 5]
+  if (parent == null) {
+    if (index.entries.len != 0u64 ||
+        !equalHash(digest.sub(0u64, 32u64), MainnetGenesis.sub(0u64, 32u64))) {
+      return Err(DecodeError.HeaderLink)
+    }
+  } else {
+    height = index.entries[parent].height + 1u64
+    work = index.entries[parent].work
+    val available = if (height < ContextSize) { height } else { ContextSize }
+    var times: Array<U32, 113> = [0; 113]
+    var targets: Array<U64, 452> = [0; 452]
+    var ancestor: U64? = Some(parent)
+    for (i in 0u64 until available) {
+      val id = ancestor ?: return Err(DecodeError.HeaderLink)
+      val entry = index.entries[id]
+      val slot = addDifficultyTarget(targets, entry.height, entry.bits)?
+      times[slot] = entry.timestamp
+      ancestor = entry.parent
+    }
+    val checked = checkHeaderContext(raw, times, targets, height, available)?
+  }
+  val bits = raw.loadLe32(104u64)
+  val proof = blockProof(bits)?
+  addChainwork(work, proof)
+  Ok(PreparedHeader.Candidate(
+    HeaderIndexEntry(hash, parent, height, raw.loadLe32(100u64), bits, work)
+  ))
+}
+
+fun insertHeader(index: &mut HeaderIndex, raw: &Bytes): Result<U64, DecodeError> {
+  val prepared = prepareHeader(index, raw)?
+  when (prepared) {
+    is PreparedHeader.Existing -> Ok(prepared.id)
+    is PreparedHeader.Candidate -> Ok(saveVerifiedHeader(index, prepared.entry))
+  }
+}
+
+fun findHeaderForkWithin(index: &HeaderIndex, from: U64, to: U64, limit: U64): HeaderFork? {
+  if (from >= index.entries.len || to >= index.entries.len) { return None }
+  var left = from
+  var right = to
+  var down = 0u64
+  var reverse = Buf<U64>()
+  for (i in 0u64 until index.entries[from].height + index.entries[to].height + 1u64) {
+    if (left == right) {
+      var connect = Buf<U64>.withCapacity(reverse.len)
+      for (j in 0u64 until reverse.len) { connect.push(reverse[reverse.len - 1u64 - j]) }
+      return Some(HeaderFork(left, down, connect))
+    }
+    val a = index.entries[left]
+    val b = index.entries[right]
+    if (a.height >= b.height) {
+      if (down == limit) { return None }
+      left = a.parent ?: return None
+      down = down + 1u64
+    }
+    if (b.height >= a.height) {
+      if (reverse.len == limit) { return None }
+      reverse.push(right)
+      right = b.parent ?: return None
+    }
+  }
+  None
+}
+
+fun findHeaderFork(index: &HeaderIndex, from: U64, to: U64): HeaderFork? =
+  findHeaderForkWithin(index, from, to, index.entries.len)
+
+partial fun indexHeaderStream(inp: &mut In, k0: U64, k1: U64): Result<HeaderIndexRun, DecodeError> {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var raw = Bytes.withCapacity(HeaderBytes)
+  var index = emptyHeaderIndex(k0, k1)
+  while (true) {
+    raw.clear()
+    val size = reader.readExact(inp, raw, HeaderBytes)
+    if (size == 0u64) { break }
+    if (size != HeaderBytes) { return Err(DecodeError.Truncated) }
+    val id = insertHeader(index, raw)?
+  }
+  val best = index.best ?: return Err(DecodeError.Truncated)
+  val entry = index.entries[best]
+  var tip: Array<U8, 32> = [0; 32]
+  tip.storeLe64(0u64, entry.hash.a)
+  tip.storeLe64(8u64, entry.hash.b)
+  tip.storeLe64(16u64, entry.hash.c)
+  tip.storeLe64(24u64, entry.hash.d)
+  Ok(HeaderIndexRun(index.entries.len, entry.height, tip, chainworkBytes(entry.work)))
+}
+
+// Model a shorter branch with more work. The fixture exercises candidate
+// selection and fork planning without requiring a live competing PoW chain.
+fun headerForkVectors(): Bool {
+  var index = emptyHeaderIndex(1u64, 9u64)
+  val genesis = saveVerifiedHeader(index,
+    HeaderIndexEntry(IndexedHeaderHash(0, 0, 0, 0), None, 0u64, 0u32, 0u32, [1, 0, 0, 0, 0]))
+  val first = saveVerifiedHeader(index,
+    HeaderIndexEntry(
+      IndexedHeaderHash(1, 0, 0, 0),
+      Some(genesis),
+      1u64,
+      0u32,
+      0u32,
+      [2, 0, 0, 0, 0]
+    ))
+  val second = saveVerifiedHeader(index,
+    HeaderIndexEntry(IndexedHeaderHash(2, 0, 0, 0), Some(first), 2u64, 0u32, 0u32, [3, 0, 0, 0, 0]))
+  val equal = saveVerifiedHeader(index,
+    HeaderIndexEntry(
+      IndexedHeaderHash(3, 0, 0, 0),
+      Some(genesis),
+      1u64,
+      0u32,
+      0u32,
+      [3, 0, 0, 0, 0]
+    ))
+  if (index.best != Some(second) || equal != 3u64) { return false }
+  val heavy = saveVerifiedHeader(index,
+    HeaderIndexEntry(
+      IndexedHeaderHash(4, 0, 0, 0),
+      Some(genesis),
+      1u64,
+      0u32,
+      0u32,
+      [0, 1, 0, 0, 0]
+    ))
+  if (index.best != Some(heavy)) { return false }
+  val fork = findHeaderFork(index, second, heavy) ?: return false
+  if (fork.common != genesis || fork.disconnect != 2u64 ||
+      fork.connect.len != 1u64 || fork.connect[0u64] != heavy) { return false }
+  val reverse = findHeaderFork(index, heavy, second) ?: return false
+  reverse.common == genesis && reverse.disconnect == 1u64 &&
+    reverse.connect.len == 2u64 && reverse.connect[0u64] == first &&
+    reverse.connect[1u64] == second &&
+    findHeaderFork(index, second, index.entries.len) == null
+}
