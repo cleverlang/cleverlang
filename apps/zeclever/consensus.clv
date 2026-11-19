@@ -1,0 +1,186 @@
+package zeclever
+
+const MaxMoney: U64 = 2100000000000000u64
+const LockTimeThreshold: U32 = 500000000u32
+const OverwinterHeight: U64 = 347500u64
+const SaplingHeight: U64 = 419200u64
+const HeartwoodHeight: U64 = 903000u64
+const CanopyHeight: U64 = 1046400u64
+const NU5Height: U64 = 1687104u64
+const NU6Height: U64 = 2726400u64
+const NU61Height: U64 = 3146400u64
+const OrchardPauseHeight: U64 = 3363426u64
+const NU62Height: U64 = 3364600u64
+const NU63Height: U64 = 3428143u64
+
+fun mainnetTransactionBranch(height: U64): U32 {
+  if (height >= NU7Height) { return 0x77190ad9u32 }
+  if (height >= NU63Height) { return 0x37a5165bu32 }
+  if (height >= NU62Height) { return 0x5437f330u32 }
+  if (height >= NU61Height) { return 0x4dec4df0u32 }
+  if (height >= NU6Height) { return 0xc8e71055u32 }
+  if (height >= NU5Height) { return 0xc2d6d0b4u32 }
+  if (height >= CanopyHeight) { return 0xe9ff75a6u32 }
+  if (height >= HeartwoodHeight) { return 0xf5b9230bu32 }
+  if (height >= BlossomHeight) { return 0x2bb40e60u32 }
+  if (height >= SaplingHeight) { return 0x76b809bbu32 }
+  if (height >= OverwinterHeight) { return 0x5ba81b19u32 }
+  0u32
+}
+
+fun transactionEraValid(header: &TxHeader, height: U64): Bool {
+  if (height < OverwinterHeight) { return !header.overwintered && header.version > 0u32 }
+  if (!header.overwintered) { return false }
+  if (height < SaplingHeight) { return header.version == 3u32 }
+  if (header.version == 4u32) { return height < NU7Height }
+  if (height < NU5Height ||
+      (header.version != 5u32 && (header.version != 6u32 || height < NU63Height))) {
+    return false
+  }
+  header.branch == mainnetTransactionBranch(height)
+}
+
+fun transactionExpiryValid(expiry: U32, height: U64, coinbase: Bool): Bool {
+  if (height < OverwinterHeight) { return true }
+  if (coinbase && height >= NU5Height) { return expiry.toU64() == height }
+  expiry <= 499999999u32 && (coinbase || expiry == 0u32 || expiry.toU64() >= height)
+}
+
+fun transactionLockPending(lock: U32, height: U64, time: U32): Bool =
+  lock != 0u32 && lock.toU64() >= (if (lock < LockTimeThreshold) { height } else { time.toU64() })
+
+fun checkTransactionFinality(
+  raw: &Bytes, tx: &TxEffects, height: U64, blockTime: U32
+): Result<Bool, DecodeError> {
+  if (!transactionLockPending(tx.header.lockTime, height, blockTime)) { return Ok(true) }
+  var cursor = tx.transparent.inputStart
+  for (i in 0u64 until tx.transparent.inputs) {
+    val input = readTransparentInput(raw, cursor)?
+    if (raw.loadLe32(input.sequence) != 0xffffffffu32) { return Err(DecodeError.TransactionLockTime) }
+  }
+  Ok(true)
+}
+
+private fun spending(flags: U8): Bool = (flags & 1u8) != 0u8
+private fun outputting(flags: U8): Bool = (flags & 2u8) != 0u8
+
+private fun actionShape(flags: U8, allowed: U8, count: U64): Bool =
+  count == 0u64 || ((flags & ~allowed) == 0u8 && (spending(flags) || outputting(flags)))
+
+private fun coinbaseHeightMatches(input: &Bytes, tx: &TransparentEffects, height: U64): Bool {
+  if (tx.coinbaseScriptSize < 2u64 || tx.coinbaseScriptSize > 100u64 ||
+      !fitsSpan(input.len, tx.coinbaseScript, tx.coinbaseScriptSize)) { return false }
+  if (height == 0u64) { return true }
+  if (height > 0xffffffffu64) { return false }
+  val start = tx.coinbaseScript
+  if (height <= 16u64) { return input[start] == 0x50u8 + height.truncU8() }
+  var remaining = height
+  var width = 0u64
+  while (remaining >= 128u64) decreases (remaining) {
+    width = width + 1u64
+    remaining = remaining >> 8
+  }
+  width = width + 1u64
+  if (tx.coinbaseScriptSize <= width || input[start].toU64() != width) { return false }
+  for (i in 0u64 until width) {
+    if (input[start + 1u64 + i] != (height >> (8u64 * i)).truncU8()) { return false }
+  }
+  true
+}
+
+fun moneySumFits(a: U64, b: U64): Bool =
+  a <= MaxMoney && b <= MaxMoney -% a
+
+law money_sum_exact(a: U64, b: U64):
+  moneySumFits(a, b) == (a.toU128() + b.toU128() <= MaxMoney.toU128())
+  proof by bv
+
+private fun absBalance(value: I64): U128 {
+  val widened = value.toI128()
+  (if (widened < 0i128) { 0i128 - widened } else { widened }).truncU128()
+}
+
+private fun credit(value: I64): U128 =
+  if (value > 0i64) { value.toI128().truncU128() } else { 0u128 }
+
+private fun debit(value: I64): U128 =
+  if (value < 0i64) { absBalance(value) } else { 0u128 }
+
+data KnownValueFlow(val shieldedIn: U64, val totalOut: U64)
+
+// Positive balances fund transparent inputs/fees. Negative balances consume value.
+// A single JoinSplit cannot carry both vpub directions, but a transaction can.
+fun knownValueFlow(tx: &TxEffects): Result<KnownValueFlow, DecodeError> {
+  val limit = MaxMoney.toU128()
+  if (tx.sprout.vpubOld > limit || tx.sprout.vpubNew > limit || !tx.sprout.exclusive ||
+      tx.transparent.outputTotal > limit || absBalance(tx.sapling.balance) > limit ||
+      absBalance(tx.orchard.balance) > limit || absBalance(tx.ironwood.balance) > limit) {
+    return Err(DecodeError.AmountRange)
+  }
+  val incoming = tx.sprout.vpubNew + credit(tx.sapling.balance) +
+    credit(tx.orchard.balance) + credit(tx.ironwood.balance)
+  val outgoing = tx.transparent.outputTotal + tx.sprout.vpubOld +
+    debit(tx.sapling.balance) + debit(tx.orchard.balance) + debit(tx.ironwood.balance)
+  if (incoming > limit || outgoing > limit) { return Err(DecodeError.AmountRange) }
+  Ok(KnownValueFlow(incoming.truncU64(), outgoing.truncU64()))
+}
+
+// transparentIn is the sum of values from the resolved, unique spent outputs.
+fun transactionFee(flow: &KnownValueFlow, transparentIn: U64): Result<U64, DecodeError> {
+  if (!moneySumFits(transparentIn, flow.shieldedIn)) { return Err(DecodeError.AmountRange) }
+  val input = transparentIn + flow.shieldedIn
+  if (input < flow.totalOut) { return Err(DecodeError.AmountRange) }
+  Ok(input - flow.totalOut)
+}
+
+fun checkTransactionContext(
+  input: &Bytes, tx: &TxEffects, height: U64, first: Bool, size: U64
+): Result<KnownValueFlow, DecodeError> {
+  if (!transactionEraValid(tx.header, height) || (height < SaplingHeight && size > 100000u64)) {
+    return Err(DecodeError.TransactionEra)
+  }
+  if (!transactionExpiryValid(tx.header.expiry, height, first)) {
+    return Err(DecodeError.TransactionExpiry)
+  }
+  if (first) {
+    if (!isCoinbase(tx.transparent) || !coinbaseHeightMatches(input, tx.transparent, height) ||
+        tx.sprout.joinsplits != 0u64 || tx.sapling.spends != 0u64 ||
+        (height < HeartwoodHeight && tx.sapling.outputs != 0u64) ||
+        (height >= NU63Height && tx.orchard.actions != 0u64) ||
+        spending(tx.orchard.flags) || spending(tx.ironwood.flags)) {
+      return Err(DecodeError.Coinbase)
+    }
+  } else if (tx.transparent.nullInputs != 0u64) {
+    return Err(DecodeError.Coinbase)
+  }
+  if (!actionShape(tx.orchard.flags, 3u8, tx.orchard.actions) ||
+      !actionShape(tx.ironwood.flags, 7u8, tx.ironwood.actions) ||
+      (height >= OrchardPauseHeight && height < NU62Height && tx.orchard.actions != 0u64) ||
+      (height >= NU63Height && tx.orchard.balance < 0i64) ||
+      (height >= CanopyHeight && tx.sprout.vpubOld != 0u128) ||
+      (tx.sapling.spends == 0u64 && tx.sapling.outputs == 0u64 && tx.sapling.balance != 0i64)) {
+    return Err(DecodeError.TransactionShape)
+  }
+
+  val fromShielded = tx.sprout.joinsplits != 0u64 || tx.sapling.spends != 0u64 ||
+    (tx.orchard.actions != 0u64 && spending(tx.orchard.flags)) ||
+    (tx.ironwood.actions != 0u64 && spending(tx.ironwood.flags))
+  val toShielded = tx.sprout.joinsplits != 0u64 || tx.sapling.outputs != 0u64 ||
+    (tx.orchard.actions != 0u64 && outputting(tx.orchard.flags)) ||
+    (tx.ironwood.actions != 0u64 && outputting(tx.ironwood.flags))
+  if ((tx.transparent.inputs == 0u64 && !fromShielded) ||
+      (tx.transparent.outputs == 0u64 && !toShielded)) {
+    return Err(DecodeError.TransactionShape)
+  }
+  knownValueFlow(tx)
+}
+
+fun withinNU7Budget(sapling: U64, orchard: U64, ironwood: U64, joinsplits: U64): Bool =
+  sapling <= 300u64 && orchard <= 330u64 && ironwood <= 330u64 && joinsplits == 0u64 &&
+  sapling +% orchard +% ironwood <= 330u64
+
+law nu7_budget_sum_exact(sapling: U64, orchard: U64, ironwood: U64, joinsplits: U64):
+  withinNU7Budget(sapling, orchard, ironwood, joinsplits) ==
+  (sapling <= 300u64 && joinsplits == 0u64 &&
+      sapling.toU128() + orchard.toU128() + ironwood.toU128() <= 330u128)
+  proof by bv
