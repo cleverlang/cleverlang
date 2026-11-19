@@ -1,0 +1,369 @@
+package zeclever
+
+import crypto.Fp
+import crypto.Fq
+import crypto.Point
+import crypto.blake2bPersonal512
+import crypto.blake2bPersonal512Checkpoint
+import crypto.blake2bPersonal512Initial
+import crypto.vesta_to_mont
+import crypto.vestaSqrtPublic
+import std.bufReaderWith
+import std.BufReader
+
+// q - 1 = 2^32 t. Store (t - 1)/2 and 5^t, the latter in Montgomery form.
+private const VestaOddHalf: Array<U64, 4> =
+  [0x04ca546ec6237590, 0x0000000011234c7e, 0, 0x0000000020000000]
+private const VestaUnity: Array<U64, 4> =
+  [0x218077428c9942de, 0xcc49578921b60494, 0xac2e5d27b2efbee2, 0x0b79fa897f2db056]
+
+// Tonelli–Shanks on a public coordinate. Each iteration lowers the order of
+// the remaining residue and can stop as soon as the residue is one.
+private fun vestaSqrtReference(a: Array<U64, 4>): Array<U64, 4>? {
+  if (Fq.isZero(a)) { return Some(a) }
+  var halfPower = Fq.ONE
+  for (i in 0u64 until 222u64) {
+    val bit = 221u64 - i
+    halfPower = Fq.sq(halfPower)
+    if (((VestaOddHalf[bit / 64u64] >> (bit % 64u64)) & 1u64) != 0u64) {
+      halfPower = Fq.mul(halfPower, a)
+    }
+  }
+  var root = Fq.mul(a, halfPower)
+  var residue = Fq.mul(root, halfPower)
+  var unity = VestaUnity
+  var order = 32u64
+  for (step in 0u64 until 32u64) {
+    if (Fq.eq(residue, Fq.ONE)) { return Some(root) }
+    var probe = Fq.sq(residue)
+    var i = 1u64
+    while (i < order && !Fq.eq(probe, Fq.ONE)) decreases (order - i) {
+      probe = Fq.sq(probe)
+      i = i + 1u64
+    }
+    if (i >= order) { return None }
+    var d = unity
+    for (j in 0u64 until order - i - 1u64) { d = Fq.sq(d) }
+    unity = Fq.sq(d)
+    root = Fq.mul(root, d)
+    residue = Fq.mul(residue, unity)
+    order = i
+  }
+  None
+}
+
+private fun sqrtAgrees(value: Array<U64, 4>): Bool {
+  val old = vestaSqrtReference(value)
+  val fast = vestaSqrtPublic(value)
+  if (old == null || fast == null) { return old == null && fast == null }
+  Fq.eq(Fq.sq(fast), value) && (Fq.eq(old, fast) || Fq.eq(Fq.neg(old), fast))
+}
+
+private fun publicSquareChainMatches(input: Array<U64, 4>): Bool {
+  // The input may be a loose representative below R/2, so normalize before the reference chain.
+  var reference = Fq.mul(input, Fq.ONE)
+  val lengths: Array<U64, 6> = [0u64, 1u64, 2u64, 8u64, 32u64, 129u64]
+  var last = 0u64
+  for (i in 0u64 until 6u64) {
+    val n = lengths[i]
+    for (j in last until n) { reference = Fq.sq(reference) }
+    if (!Fq.eq(Fq.sqPublicChain(input, n), reference)) { return false }
+    last = n
+  }
+  true
+}
+
+private fun vestaSqrtVectors(): Bool {
+  if (!sqrtAgrees([0u64; 4]) || !sqrtAgrees(Fq.ONE) ||
+      !publicSquareChainMatches([0u64; 4]) || !publicSquareChainMatches(Fq.M) ||
+      !publicSquareChainMatches([Fq.M[0u64] - 1u64, Fq.M[1u64], Fq.M[2u64], Fq.M[3u64]]) ||
+      !publicSquareChainMatches(
+        [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64]
+      )) { return false }
+  val nonSquare = Fq.toMont([5u64, 0u64, 0u64, 0u64])
+  var seed = 1u64
+  for (i in 0u64 until 128u64) {
+    var words: Array<U64, 4> = [0u64; 4]
+    for (j in 0u64 until 4u64) {
+      seed = 6364136223846793005u64 *% seed +% 1442695040888963407u64
+      words[j] = seed
+    }
+    words[3u64] = words[3u64] >> 2u64
+    val x = Fq.toMont(words)
+    if (i < 32u64) {
+      words[3u64] = words[3u64] | 0x4000000000000000u64
+      if (!publicSquareChainMatches(words)) { return false }
+    }
+    val square = Fq.sq(x)
+    if (!sqrtAgrees(x) || !sqrtAgrees(square) || !sqrtAgrees(Fq.mul(nonSquare, square))) {
+      return false
+    }
+  }
+  true
+}
+
+private fun compiledGateVectorWords(seed: &mut U64, count: U64): Buf<Array<U64, 4>> {
+  var values = Buf<Array<U64, 4>>.withCapacity(count)
+  for (i in 0u64 until count) {
+    var words: Array<U64, 4> = [0u64; 4]
+    for (j in 0u64 until 4u64) {
+      seed = 6364136223846793005u64 *% seed +% 1442695040888963407u64
+      words[j] = seed
+    }
+    words[3u64] = words[3u64] >> 2u64
+    values.push(Fp.toMont(words))
+  }
+  values
+}
+
+private fun compiledGateVectors(): Bool {
+  var seed = 53u64
+  for (i in 0u64 until 12u64) {
+    val instances = compiledGateVectorWords(seed, 8u64)
+    val advice = compiledGateVectorWords(seed, 200u64)
+    val fixed = compiledGateVectorWords(seed, 29u64)
+    val evals = OrchardPlonkEvaluations(instances, advice, fixed,
+      Fp.ONE, Buf<Array<U64, 4>>(), Buf<Array<U64, 4>>(), Buf<Array<U64, 4>>())
+    if (!orchardCompiledExpressionsMatch(evals)) { return false }
+  }
+  true
+}
+
+// The expected challenges come from hashing the tagged affine coordinates and
+// canonical scalars with personalized BLAKE2b, then reducing modulo Pasta p.
+fun halo2TranscriptVectors(): Bool {
+  if (!halo2CheckpointVectors() || !vestaSqrtVectors() || !compiledGateVectors()) { return false }
+  var transcript = halo2Transcript(Bytes())
+  halo2AbsorbScalar(transcript, Fp.toMont([17u64, 0, 0, 0]))
+  var proof = Bytes()
+  for (i in 0u64 until 4u64) {
+    val word = if (i == 0u64) { Fq.M[i] - 1u64 } else { Fq.M[i] }
+    proof.pushLe64(word)
+  }
+  proof.pushLe64(42u64)
+  for (i in 0u64 until 3u64) { proof.pushLe64(0u64) }
+  var at = 0u64
+  val point = halo2ReadPoint(proof, at, transcript) ?: return false
+  if (!Fq.eq(point.x, Fq.neg(Fq.ONE)) || !Fq.eq(point.y, Fq.toMont([2u64, 0, 0, 0]))) {
+    return false
+  }
+  val scalar = halo2ReadScalar(proof, at, transcript) ?: return false
+  if (!Fp.eq(scalar, Fp.toMont([42u64, 0, 0, 0])) || at != proof.len) { return false }
+  val first = halo2Squeeze(transcript)
+  val second = halo2Squeeze(transcript)
+  if (!halo2PrefixVector(proof, first, second)) { return false }
+  if (!Fp.eq(Fp.fromMont(first),
+    [0x7a607f76b9ec9cd3, 0xab3e66221216dbc1, 0xa467d3fc12e9f995, 0x2f0209ce6e1c108f]) ||
+      !Fp.eq(Fp.fromMont(second),
+        [0x04b7537a199326f8, 0xa8d93ca792719282, 0x0dd1180defc7e762, 0x1d33284c3c2be8ca])) {
+    return false
+  }
+  val checkpoint = transcript.bytes.len
+  if (halo2ReadScalar(proof, at, transcript) != null || at != proof.len) { return false }
+  var identity = Bytes.zeros(32u64)
+  at = 0u64
+  if (halo2ReadPoint(identity, at, transcript) != null) { return false }
+  var invalidPoint = Bytes.withCapacity(32u64)
+  for (i in 0u64 until 4u64) { invalidPoint.pushLe64(Fq.M[i]) }
+  at = 0u64
+  if (halo2ReadPoint(invalidPoint, at, transcript) != null) { return false }
+  var signedPoint = Bytes.withCapacity(32u64)
+  signedPoint.append(proof.sub(0u64, 32u64))
+  signedPoint[31u64] = signedPoint[31u64] | 128u8
+  var signedTranscript = halo2Transcript(Bytes())
+  at = 0u64
+  val odd = halo2ReadPoint(signedPoint, at, signedTranscript) ?: return false
+  if (!Fq.eq(odd.x, point.x) || !Fq.eq(odd.y, Fq.neg(point.y))) { return false }
+  var badScalar = Bytes.withCapacity(32u64)
+  for (i in 0u64 until 4u64) { badScalar.pushLe64(Fp.M[i]) }
+  at = 0u64
+  if (halo2ReadScalar(badScalar, at, transcript) != null) { return false }
+  transcript.bytes.len == checkpoint
+}
+
+private fun halo2CheckpointVectors(): Bool {
+  val personal = b"Halo2-Transcript"
+  val lengths: Array<U64, 10> = [0, 1, 127, 128, 129, 255, 256, 257, 512, 777]
+  var msg = Bytes()
+  var state = blake2bPersonal512Initial(personal)
+  var done = 0u64
+  for (i in 0u64 until 10u64) {
+    for (j in msg.len until lengths[i]) { msg.push(j.truncU8()) }
+    val checkpoint = blake2bPersonal512Checkpoint(state, done, msg)
+    val repeated = blake2bPersonal512Checkpoint(state, done, msg)
+    val expected = blake2bPersonal512(msg, personal)
+    for (j in 0u64 until 8u64) {
+      if (checkpoint[j] != expected.loadLe64(8u64 * j) || repeated[j] != checkpoint[j]) { return false }
+    }
+  }
+  true
+}
+
+private fun halo2PrefixVector(proof: &Bytes, first: Array<U64, 4>, second: Array<U64, 4>): Bool {
+  var encodings = Bytes.zeros(5u64)
+  encodings.append(proof.sub(0u64, 32u64))
+  encodings.append(Bytes.zeros(32u64))
+  val prefix = halo2DecodePointPrefix(encodings, 5u64, 2u64) ?: return false
+  var replay = halo2Transcript(Bytes())
+  halo2AbsorbScalar(replay, Fp.toMont([17u64, 0, 0, 0]))
+  var cursor = 5u64
+  val point = halo2ReadPrefixPoint(encodings, cursor, replay, prefix) ?: return false
+  if (cursor != 37u64) { return false }
+  val checkpoint = replay.bytes.len
+  if (halo2ReadPrefixPoint(encodings, cursor, replay, prefix) != null ||
+      cursor != 69u64 || replay.bytes.len != checkpoint) { return false }
+  cursor = 32u64
+  val scalar = halo2ReadScalar(proof, cursor, replay) ?: return false
+  Fp.eq(halo2Squeeze(replay), first) && Fp.eq(halo2Squeeze(replay), second)
+}
+
+private fun halo2VectorScalar(header: &Bytes, start: U64): Array<U64, 4> =
+  Fp.toMont([header.loadLe64(start), header.loadLe64(start + 8u64),
+    header.loadLe64(start + 16u64), header.loadLe64(start + 24u64)])
+
+private fun halo2VectorCoordinate(raw: &Bytes, start: U64): Array<U64, 4> =
+  Fq.toMont([raw.loadLe64(start), raw.loadLe64(start + 8u64),
+    raw.loadLe64(start + 16u64), raw.loadLe64(start + 24u64)])
+
+private fun pushIpaLimbs(out: &mut Buf<U8>, words: &Array<U64, 4>) {
+  for (i in 0u64 until 4u64) { out.pushLe64(words[i]) }
+}
+
+private fun halo2OpeningDigest(opening: &Halo2Opening): Array<U8, 32> {
+  var result = Bytes.withCapacity(67808u64)
+  for (i in 0u64 until opening.terms.len) {
+    val term = opening.terms[i].share()
+    pushIpaLimbs(result, Fq.fromMont(term.point.x))
+    pushIpaLimbs(result, Fq.fromMont(term.point.y))
+    pushIpaLimbs(result, Fp.fromMont(term.scalar))
+  }
+  for (i in 0u64 until opening.generators.len) {
+    pushIpaLimbs(result, Fp.fromMont(opening.generators[i]))
+  }
+  pushIpaLimbs(result, Fp.fromMont(opening.uScalar))
+  pushIpaLimbs(result, Fp.fromMont(opening.wScalar))
+  sha256d(result)
+}
+
+private fun halo2MultiOpeningVector(
+  reader: &mut BufReader, inp: &mut In, prefix: &Bytes, x: Array<U64, 4>, value: Array<U64, 4>
+): Halo2MultiOpening? {
+  var row = Bytes()
+  if (reader.readExact(inp, row, 4u64) != 4u64) { return None }
+  val width = row.loadLe32(0u64).toU64()
+  if (width >= prefix.len) { return None }
+  var proof = Bytes()
+  if (reader.readExact(inp, proof, 192u64) != 192u64) { return None }
+  row.clear()
+  if (reader.readExact(inp, row, 4u64) != 4u64) { return None }
+  val count = row.loadLe32(0u64).toU64()
+  if (count != 92u64) { return None }
+  var polys = Buf<Halo2Polynomial>.withCapacity(count)
+  var terms = Buf<Halo2LinearTerm>()
+  var queries = Buf<Halo2Query>()
+  for (i in 0u64 until count) {
+    row.clear()
+    if (reader.readExact(inp, row, 4u64) != 4u64) { return None }
+    val n = row.loadLe32(0u64).toU64()
+    if (n == 0u64 || n > 8u64) { return None }
+    polys.push(Halo2Polynomial(terms.len, n))
+    for (j in 0u64 until n) {
+      row.clear()
+      if (reader.readExact(inp, row, 96u64) != 96u64) { return None }
+      val pt = Point(halo2VectorCoordinate(row, 0u64), halo2VectorCoordinate(row, 32u64))
+      terms.push(halo2VariableTerm(pt, halo2VectorScalar(row, 64u64)))
+    }
+    row.clear()
+    if (reader.readExact(inp, row, 4u64) != 4u64) { return None }
+    val m = row.loadLe32(0u64).toU64()
+    if (m == 0u64 || m > 4u64) { return None }
+    for (j in 0u64 until m) {
+      row.clear()
+      if (reader.readExact(inp, row, 64u64) != 64u64) { return None }
+      queries.push(Halo2Query(i, halo2VectorScalar(row, 0u64), halo2VectorScalar(row, 32u64)))
+    }
+  }
+  if (reader.readExact(inp, row, 1u64) != 0u64) { return None }
+  var transcript = halo2Transcript(prefix.sub(0u64, width).toBuf())
+  var at = 0u64
+  val folded = halo2ReadMultiOpening(proof, at, transcript, queries, polys, terms) ?: return None
+  if (at != proof.len || !Fp.eq(folded.point, x) || !Fp.eq(folded.eval, value) ||
+      transcript.bytes.len != prefix.len) { return None }
+  for (i in 0u64 until prefix.len) {
+    if (transcript.bytes[i] != prefix[i]) { return None }
+  }
+  queries.push(queries[0u64].share())
+  at = 0u64
+  if (halo2ReadMultiOpening(proof, at, transcript, queries, polys, terms) != null) { return None }
+  Some(folded)
+}
+
+fun halo2OpeningVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var header = Bytes()
+  if (reader.readExact(inp, header, 100u64) != 100u64) { return false }
+  val width = header.loadLe32(0u64).toU64()
+  if (width == 0u64 || width > 32768u64) { return false }
+  var prefix = Bytes()
+  var proof = Bytes()
+  if (reader.readExact(inp, prefix, width) != width ||
+      reader.readExact(inp, proof, 800u64) != 800u64) { return false }
+  var parameters = Bytes()
+  var size = Bytes()
+  if (reader.readExact(inp, parameters, 131200u64) != 131200u64 ||
+      reader.readExact(inp, size, 4u64) != 4u64) { return false }
+  val u = Point(halo2VectorCoordinate(parameters, 0u64), halo2VectorCoordinate(parameters, 32u64))
+  val w = Point(halo2VectorCoordinate(parameters, 64u64), halo2VectorCoordinate(parameters, 96u64))
+  var bases = Buf<U64>.withCapacity(16384u64)
+  for (i in 0u64 until 16384u64) { bases.push(parameters.loadLe64(128u64 + 8u64 * i)) }
+  vesta_to_mont(bases, 2048u64)
+  val terms = size.loadLe32(0u64).toU64()
+  if (terms != 100u64) { return false }
+  var commitment = Buf<Halo2LinearTerm>.withCapacity(terms)
+  var row = Bytes()
+  for (i in 0u64 until terms) {
+    row.clear()
+    if (reader.readExact(inp, row, 96u64) != 96u64) { return false }
+    val point = Point(halo2VectorCoordinate(row, 0u64), halo2VectorCoordinate(row, 32u64))
+    commitment.push(halo2VariableTerm(point, halo2VectorScalar(row, 64u64)))
+  }
+  val x = halo2VectorScalar(header, 4u64)
+  val value = halo2VectorScalar(header, 36u64)
+  val folded = halo2MultiOpeningVector(reader, inp, prefix, x, value) ?: return false
+  var transcript = halo2Transcript(prefix.share())
+  var at = 0u64
+  val opening = halo2ReadOpening(proof, at, transcript, 11u64, x, value) ?: return false
+  if (at != proof.len || opening.terms.len != 23u64 || opening.generators.len != 2048u64) {
+    return false
+  }
+  val digest = halo2OpeningDigest(opening)
+  if (!equalHash(digest.sub(0u64, 32u64), header.sub(68u64, 32u64))) { return false }
+  var parallelTranscript = halo2Transcript(prefix.share())
+  var parallelAt = 0u64
+  val parallel = halo2ReadOpening(proof, parallelAt, parallelTranscript, 11u64, x, value, true)
+    ?: return false
+  val parallelDigest = halo2OpeningDigest(parallel)
+  if (parallelAt != at || parallelTranscript.bytes != transcript.bytes ||
+      !equalHash(parallelDigest.sub(0u64, 32u64), digest.sub(0u64, 32u64))) { return false }
+  if (!halo2CheckOpening(opening, bases, u, w, commitment)) { return false }
+  if (!halo2CheckOpening(opening, bases, u, w, folded.commitment)) { return false }
+  at = 0u64
+  transcript = halo2Transcript(prefix.share())
+  val altered = halo2ReadOpening(proof, at, transcript, 11u64, x, Fp.add(value, Fp.ONE))
+    ?: return false
+  if (halo2CheckOpening(altered, bases, u, w, commitment)) { return false }
+  proof[799u64] = 255u8
+  at = 0u64
+  transcript = halo2Transcript(prefix.share())
+  parallelAt = 0u64
+  parallelTranscript = halo2Transcript(prefix.share())
+  if (halo2ReadOpening(proof, at, transcript, 11u64, x, value) != null ||
+      halo2ReadOpening(proof, parallelAt, parallelTranscript, 11u64, x, value, true) != null ||
+      parallelAt != at || parallelTranscript.bytes != transcript.bytes) { return false }
+  // The last round's right-hand point is at byte 704. The identity encoding
+  // must stop the reader before it reaches either trailing scalar.
+  for (i in 704u64 until 736u64) { proof[i] = 0u8 }
+  at = 0u64
+  transcript = halo2Transcript(prefix)
+  halo2ReadOpening(proof, at, transcript, 11u64, x, value, true) == null && at == 736u64
+}
