@@ -1,0 +1,167 @@
+package zeclever
+
+import crypto.blake2b400Prefix128
+import crypto.blake2b400SuffixGroups4
+
+const HeaderPrefixBytes: U64 = 140u64
+const EquihashSolutionBytes: U64 = 1344u64
+const HeaderBytes: U64 = 1487u64
+
+private const IndexMask: U32 = 0x001fffffu32
+private const CollisionMask: U64 = 0x000fffffu64
+
+// The window starts at the byte containing the first bit. Offsets are from the MSB.
+fun equihashIndex(window: U32, offset: U32): U32
+  requires offset <= 7u32
+  = (window >> (11u32 - offset)) & IndexMask
+
+law equihash_index_range(window: U32, offset: U32):
+  offset > 7u32 || equihashIndex(window, offset) < 0x00200000u32
+  proof by bv
+
+private fun solutionIndex(solution: &Bytes, i: U64): U32 {
+  val bit = i * 21u64
+  val p = bit / 8u64
+  val low = if (p + 3u64 < solution.len) { solution[p + 3u64].toU32() } else { 0u32 }
+  val word = (solution[p].toU32() << 24u32) | (solution[p + 1u64].toU32() << 16u32) |
+    (solution[p + 2u64].toU32() << 8u32) | low
+  equihashIndex(word, (bit % 8u64).truncU32())
+}
+
+// A fixed load factor of at most one half. Values are stored as index + 1
+// so that zero is the empty slot. Probing remains bounded even for hostile inputs.
+private fun distinctIndices(indices: &Array<U32, 512>): Bool {
+  var seen: Array<U32, 1024> = [0u32; 1024]
+  for (i in 0u64 until 512u64) {
+    val x = indices[i]
+    val entry = x + 1u32
+    var slot = ((x *% 0x9e3779b1u32) >> 22u32).toU64()
+    var probes = 0u64
+    while (seen[slot] != 0u32 && seen[slot] != entry && probes < 1024u64)
+      decreases (1024u64 - probes)
+    {
+      slot = (slot + 1u64) & 1023u64
+      probes = probes + 1u64
+    }
+    if (seen[slot] != 0u32) { return false }
+    seen[slot] = entry
+  }
+  true
+}
+
+private fun validIndexOrder(indices: &Array<U32, 512>): Bool {
+  for (round in 0u64 until 9u64) {
+    val half = 1u64 << round
+    val pairs = 256u64 >> round
+    for (j in 0u64 until pairs) {
+      val left = j * 2u64 * half
+      if (indices[left] >= indices[left + half]) { return false }
+    }
+  }
+  true
+}
+
+fun verifyEquihash(prefix: &Bytes, solution: &Bytes): Bool {
+  if (prefix.len != HeaderPrefixBytes || solution.len != EquihashSolutionBytes) { return false }
+
+  var indices: Array<U32, 512> = [0u32; 512]
+  for (i in 0u64 until 512u64) { indices[i] = solutionIndex(solution, i) }
+  if (!validIndexOrder(indices) || !distinctIndices(indices)) { return false }
+
+  // "ZcashPoW" || LE32(200) || LE32(9). The first 128 input bytes
+  // are identical for every leaf, so each index needs one compression.
+  val personal: Array<U8, 16> = [90, 99, 97, 115, 104, 80, 111, 87, 200, 0, 0, 0, 9, 0, 0, 0]
+  val midstate = blake2b400Prefix128(prefix.sub(0u64, 128u64), personal)
+  var suffix: Array<U8, 12> = [0u8; 12]
+  suffix.sub(0u64, 12u64).copyFrom(prefix.sub(128u64, 12u64))
+  var groups: Array<U32, 4> = [0u32; 4]
+  var digest: Array<U8, 200> = [0u8; 200]
+  var rows: Array<U32, 5120> = [0u32; 5120]
+  for (batch in 0u64 until 128u64) {
+    val base = batch * 4u64
+    for (lane in 0u64 until 4u64) { groups[lane] = indices[base + lane] >> 1u32 }
+    blake2b400SuffixGroups4(digest, midstate, suffix, groups)
+    for (lane in 0u64 until 4u64) {
+      val i = base + lane
+      val start = 50u64 * lane + (indices[i] & 1u32).toU64() * 25u64
+      for (group in 0u64 until 5u64) {
+        val at = start + group * 5u64
+        var word = 0u64
+        for (b in 0u64 until 5u64) { word = (word << 8) | digest[at + b].toU64() }
+        val out = i * 10u64 + group * 2u64
+        rows[out] = (word >> 20).truncU32()
+        rows[out + 1u64] = (word & CollisionMask).truncU32()
+      }
+    }
+  }
+
+  // Keep a subtree's XOR at its leftmost leaf. Each round adds one zero
+  // leading 20-bit chunk. At the root the final chunk must be zero too.
+  for (round in 0u64 until 9u64) {
+    val half = 1u64 << round
+    val pairs = 256u64 >> round
+    for (j in 0u64 until pairs) {
+      val left = j * 20u64 * half
+      val right = left + 10u64 * half
+      if (rows[left + round] != rows[right + round]) { return false }
+      for (word in round + 1u64 until 10u64) { rows[left + word] = rows[left + word] ^ rows[right + word] }
+    }
+  }
+  rows[9u64] == 0u32
+}
+
+fun mainnetTarget(bits: U32): Result<Array<U8, 32>, DecodeError> {
+  val exponent = (bits >> 24u32).toU64()
+  val mantissa = bits & 0x007fffffu32
+  if ((bits & 0x00800000u32) != 0u32) { return Err(DecodeError.InvalidTarget) }
+  var target: Array<U8, 32> = [0u8; 32]
+  if (exponent <= 3u64) {
+    val word = mantissa >> ((3u64 - exponent) * 8u64).truncU32()
+    if (word == 0u32) { return Err(DecodeError.InvalidTarget) }
+    target.storeLe32(0u64, word)
+  } else {
+    if (mantissa == 0u32) { return Err(DecodeError.InvalidTarget) }
+    val start = exponent - 3u64
+    for (i in 0u64 until 3u64) {
+      val byte = (mantissa >> (i * 8u64).truncU32()).truncU8()
+      val index = start + i
+      if (index < 32u64) { target[index] = byte }
+      else if (byte != 0u8) { return Err(DecodeError.InvalidTarget) }
+    }
+  }
+  // Mainnet powLimit is 0007ffff...ffff, interpreted as an unsigned integer.
+  if (target[31u64] != 0u8 || target[30u64] > 7u8) { return Err(DecodeError.InvalidTarget) }
+  Ok(target)
+}
+
+private fun atMostTarget(hash: &Array<U8, 32>, target: &Array<U8, 32>): Bool {
+  for (i in 0u64 until 32u64) {
+    val high = 31u64 - i
+    if (hash[high] != target[high]) { return hash[high] < target[high] }
+  }
+  true
+}
+
+// Pool-independent PoW checks for the (200,9) mainnet header format. Difficulty
+// scheduling and timestamp bounds require the parent chain and are checked elsewhere.
+fun verifyHeaderAt(input: &Bytes, cursor: &mut U64): Result<Array<U8, 32>, DecodeError> {
+  val start = takeSpan(input, cursor, HeaderPrefixBytes)?
+  if (input.loadLe32(start).truncI32() < 4i32) { return Err(DecodeError.HeaderVersion) }
+  val width = compactSize(input, cursor)?
+  if (width != EquihashSolutionBytes) { return Err(DecodeError.EquihashLength) }
+  val solution = takeSpan(input, cursor, width)?
+  val target = mainnetTarget(input.loadLe32(start + 104u64))?
+  val hash = sha256d(input.sub(start, cursor - start))
+  if (!atMostTarget(hash, target)) { return Err(DecodeError.InsufficientWork) }
+  if (!verifyEquihash(input.sub(start, HeaderPrefixBytes), input.sub(solution, width))) {
+    return Err(DecodeError.InvalidEquihash)
+  }
+  Ok(hash)
+}
+
+fun verifyHeader(input: &Bytes): Result<Array<U8, 32>, DecodeError> {
+  var cursor = 0u64
+  val hash = verifyHeaderAt(input, cursor)?
+  if (cursor != input.len) { return Err(DecodeError.Trailing) }
+  Ok(hash)
+}
