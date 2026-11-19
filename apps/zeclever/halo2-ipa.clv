@@ -7,6 +7,9 @@ import crypto.Safegcd
 import crypto.vesta_fixed_scratch_len
 import crypto.vesta_fixed_table_len
 import crypto.vesta_msm
+import crypto.vesta_msm_booth
+import crypto.vesta_msm_booth_scratch_len
+import crypto.vesta_msm_booth_window
 import crypto.vesta_msm_fixed
 import crypto.vesta_msm_fixed_par
 import crypto.vesta_msm_fixed_par_scratch_len
@@ -153,14 +156,16 @@ fun halo2CheckOpening(
 }
 
 const Halo2MaxParts: U64 = 4u64
-data Halo2GeneratorTable(val points: Buf<U64>, val window: U64, val parts: U64)
+data Halo2GeneratorTable(
+  val points: Buf<U64>, val generators: Buf<U64>, val window: U64, val parts: U64
+)
 
-fun halo2PrepareGenerators(generators: &Slice<U64>, count: U64, parts: U64): Halo2GeneratorTable {
+fun halo2PrepareGenerators(generators: &Buf<U64>, count: U64, parts: U64): Halo2GeneratorTable {
   val window = if (parts == 1u64) { 13u64 } else { 10u64 }
   var table = Buf<U64>.zeros(vesta_fixed_table_len(count, window))
   var scratch = Buf<U64>.zeros(vesta_fixed_scratch_len(count, window))
   vesta_prepare(table, generators, scratch, count, window)
-  Halo2GeneratorTable(table, window, parts)
+  Halo2GeneratorTable(table, generators.share(), window, parts)
 }
 
 fun halo2CheckPreparedOpening(
@@ -175,6 +180,102 @@ fun halo2CheckPreparedOpening(
   var scalars = Buf<U64>.withCapacity(4u64 * variableCount)
   halo2AppendVariableTerms(bases, scalars, opening, u, w, commitment)
   halo2CheckPreparedMsm(table, fixedScalars, bases, scalars)
+}
+
+data Halo2MsmTerm(
+  val key: Array<U64, 4>, val point: Point, val scalar: Array<U64, 4>
+)
+
+data Halo2MsmInputs(val bases: Buf<U64>, val scalars: Buf<U64>)
+
+private fun halo2MsmLess(a: &Halo2MsmTerm, b: &Halo2MsmTerm): Bool {
+  for (i in 0u32 until 4) {
+    val limb = 3u32 - i
+    if (a.key[limb] != b.key[limb]) { return a.key[limb] < b.key[limb] }
+  }
+  false
+}
+
+// Verifier equations put W and U last in the variable section. Keep them
+// separate, then append the SRS coefficients, as Halo 2 does.
+fun halo2CanonicalMsm(
+  table: &Halo2GeneratorTable, fixedScalars: &Slice<U64>, bases: &Slice<U64>, scalars: &Slice<U64>
+): Halo2MsmInputs? {
+  val variableCount = scalars.len / 4u64
+  val fixedCount = fixedScalars.len / 4u64
+  if (variableCount < 2 || bases.len != 8 * variableCount || scalars.len != 4 * variableCount ||
+      fixedScalars.len != 4 * fixedCount || 8 * fixedCount > table.generators.len) { return None }
+  val arbitraryCount = variableCount - 2
+  var terms = Buf<Halo2MsmTerm>.withCapacity(arbitraryCount)
+  for (i in 0u64 until arbitraryCount) {
+    val b = 8 * i
+    val x = [bases[b], bases[b + 1], bases[b + 2], bases[b + 3]]
+    val y = [bases[b + 4], bases[b + 5], bases[b + 6], bases[b + 7]]
+    if (!Fq.isZero(x) || !Fq.isZero(y)) {
+      val a = 4 * i
+      val scalar = Fp.toMont([scalars[a], scalars[a + 1], scalars[a + 2], scalars[a + 3]])
+      terms.push(Halo2MsmTerm(Fq.fromMont(x), Point(x, y), scalar))
+    }
+  }
+  terms.sortBy { a, b -> halo2MsmLess(a, b) }
+
+  val capacity = terms.len + 2 + fixedCount
+  var points = Buf<U64>.withCapacity(8 * capacity)
+  var coefficients = Buf<U64>.withCapacity(4 * capacity)
+  var i = 0u64
+  for (group in 0u64 until terms.len) {
+    if (i == terms.len) { break }
+    val first = terms[i].share()
+    var scalar = first.scalar
+    i = i + 1
+    for (member in i until terms.len) {
+      val next = terms[member].share()
+      if (!Fq.eq(first.key, next.key)) { break }
+      if (Fq.eq(first.point.y, next.point.y)) {
+        scalar = Fp.add(scalar, next.scalar)
+      } else {
+        if (!Fq.eq(first.point.y, Fq.neg(next.point.y))) { return None }
+        scalar = Fp.sub(scalar, next.scalar)
+      }
+      i = i + 1
+    }
+    halo2PushTerm(points, coefficients, first.point, scalar)
+  }
+  points.append(bases.sub(8 * arbitraryCount, 16))
+  coefficients.append(scalars.sub(4 * arbitraryCount, 8))
+  points.append(table.generators.sub(0, 8 * fixedCount))
+  coefficients.append(fixedScalars)
+  Some(Halo2MsmInputs(points, coefficients))
+}
+
+fun halo2CheckBoothMsm(
+  table: &Halo2GeneratorTable, fixedScalars: &Slice<U64>, bases: &Slice<U64>, scalars: &Slice<U64>
+): Bool {
+  val inputs = halo2CanonicalMsm(table, fixedScalars, bases, scalars) ?: return false
+  val n = inputs.scalars.len / 4u64
+  if (n <= 0xFFFFFFFF) {
+    val window = vesta_msm_booth_window(n, table.parts)
+    if (window != 0) {
+      var pre = Buf<U64>.zeros(vesta_msm_par_pre_len(n))
+      var scratch = Buf<U64>.zeros(vesta_msm_booth_scratch_len(n, window))
+      var result: Array<U64, 8> = [0; 8]
+      return vesta_msm_booth(result, inputs.bases, inputs.scalars, pre, scratch, n, window)
+    }
+  }
+  halo2CheckPreparedMsm(table, fixedScalars, bases, scalars)
+}
+
+fun halo2CheckJointMsm(
+  table: &Halo2GeneratorTable, fixedScalars: &Slice<U64>, bases: &Slice<U64>, scalars: &Slice<U64>
+): Bool {
+  val inputs = halo2CanonicalMsm(table, fixedScalars, bases, scalars) ?: return false
+  val n = inputs.scalars.len / 4u64
+  if (n > 0xFFFFFFFF) { return halo2CheckPreparedMsm(table, fixedScalars, bases, scalars) }
+  val width = if (2980u64 < n && n < 4096u64) { 12u64 } else { 11u64 }
+  var result: Array<U64, 8> = [0; 8]
+  var pre = Buf<U64>.zeros(vesta_msm_par_pre_len(n))
+  var scratch = Buf<U64>.zeros(vesta_msm_par_scratch_len(n, width, 1u64, table.parts))
+  vesta_msm_par(result, inputs.bases, inputs.scalars, pre, scratch, n, width, 1u64, table.parts)
 }
 
 fun halo2CheckPreparedMsm(
