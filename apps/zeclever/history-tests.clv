@@ -1,0 +1,93 @@
+package zeclever
+
+import std.bufReaderWith
+
+// Each sequence holds fixed-size synthetic block parts and independently
+// generated ZIP 221 roots and header commitment fields.
+fun checkHistoryForest(inp: &mut In): Result<Bool, DecodeError> {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var row = Bytes.withCapacity(260u64)
+  if (reader.readExact(inp, row, 4u64) != 4u64) { return Ok(false) }
+  val groups = row.loadLe32(0u64).toU64()
+  if (groups == 0u64) { return Ok(false) }
+  for (g in 0u64 until groups) {
+    var history = emptyChainHistory()
+    row.clear()
+    if (reader.readExact(inp, row, 4u64) != 4u64) { return Ok(false) }
+    val count = row.loadLe32(0u64).toU64()
+    if (count == 0u64) { return Ok(false) }
+    for (i in 0u64 until count) {
+      row.clear()
+      if (reader.readExact(inp, row, 260u64) != 260u64) { return Ok(false) }
+      val height = row.loadLe32(0u64).toU64()
+      val point = HistoryPoint(height, row.loadLe32(4u64), row.loadLe32(8u64),
+        noteHashAt(row, 44u64), noteHashAt(row, 76u64), noteHashAt(row, 108u64))
+      val counts = HistoryCounts(row.loadLe64(140u64), row.loadLe64(148u64), row.loadLe64(156u64))
+      val hash = noteHashAt(row, 12u64)
+      if (i > 0u64 || height == HeartwoodHeight) {
+        var header = Bytes.zeros(HeaderBytes)
+        header.sub(68u64, 32u64).copyFrom(row.sub(196u64, 32u64))
+        val valid = checkHistoryHeader(header, height, history, row.sub(228u64, 32u64))?
+        if (i == 33u64 || height == HeartwoodHeight) {
+          header[68u64] = header[68u64] ^ 1u8
+          if (checkHistoryHeader(
+            header,
+            height,
+            history,
+            row.sub(228u64, 32u64)
+          ).ok() == Some(true)) { return Ok(false) }
+        }
+      }
+      val added = appendHistory(history, hash, point.share(), counts.share())?
+      val root = chainHistoryRoot(history) ?: return Ok(false)
+      if (!equalHash(root, row.sub(164u64, 32u64))) { return Ok(false) }
+      if (i == 33u64) {
+        if (appendHistory(history, hash, point, counts).ok() == Some(true)) { return Ok(false) }
+        val after = chainHistoryRoot(history) ?: return Ok(false)
+        if (!equalHash(after, root)) { return Ok(false) }
+      }
+    }
+  }
+  row.clear()
+  Ok(reader.readExact(inp, row, 1u64) == 0u64)
+}
+
+private fun readHistoryBlock(reader: &mut BufReader, inp: &mut In): Bytes? {
+  var prefix = Bytes()
+  if (reader.readExact(inp, prefix, 4u64) != 4u64) { return None }
+  val width = prefix.loadLe32(0u64).toU64()
+  if (width <= HeaderBytes || width > MaxTransactionBytes) { return None }
+  var block = Bytes.withCapacity(width)
+  if (reader.readExact(inp, block, width) != width) { return None }
+  Some(block)
+}
+
+// Archived activation blocks are paired with the next actual block. The
+// only seeded input is the activation block's final note commitment roots.
+fun checkHistoryActivations(inp: &mut In): Result<Bool, DecodeError> {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var prefix = Bytes()
+  if (reader.readExact(inp, prefix, 4u64) != 4u64) { return Ok(false) }
+  val count = prefix.loadLe32(0u64).toU64()
+  if (count == 0u64) { return Ok(false) }
+  var keys = emptyShieldedProofKeys()
+  for (i in 0u64 until count) {
+    prefix.clear()
+    if (reader.readExact(inp, prefix, 100u64) != 100u64) { return Ok(false) }
+    val height = prefix.loadLe32(0u64).toU64()
+    val first = readHistoryBlock(reader, inp) ?: return Ok(false)
+    val second = readHistoryBlock(reader, inp) ?: return Ok(false)
+    val block = indexAccountingBlock(first, height, keys)?
+    val next = indexAccountingBlock(second, height + 1u64, keys)?
+    val hash = block.hash
+    if (!equalHash(hash.sub(0u64, 32u64), second.sub(4u64, 32u64))) { return Ok(false) }
+    val point = HistoryPoint(height, first.loadLe32(100u64), first.loadLe32(104u64),
+      noteHashAt(prefix, 4u64), noteHashAt(prefix, 36u64), noteHashAt(prefix, 68u64))
+    var history = emptyChainHistory()
+    val added =
+      appendHistory(history, noteHashAt(hash.sub(0u64, 32u64), 0u64), point, block.historyCounts)?
+    val matched = checkHistoryHeader(second, height + 1u64, history, next.authRoot)?
+  }
+  prefix.clear()
+  Ok(reader.readExact(inp, prefix, 1u64) == 0u64)
+}
