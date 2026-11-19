@@ -1,0 +1,150 @@
+package zeclever
+
+import std.*
+
+@derive(Eq, Hash)
+data Outpoint(val a: U64, val b: U64, val c: U64, val d: U64, val index: U32)
+data Coin(val value: U64, val height: U64, val coinbase: Bool, val script: Bytes)
+data CoinUndo(val key: Outpoint, val prior: Coin?)
+data BlockAccounting(val fees: U64, val undo: Buf<CoinUndo>, val deltas: Array<I128, 5>)
+private data TransactionAccounting(val fees: U64, val deltas: Array<I128, 5>)
+
+private fun outpoint(raw: &Bytes, offset: U64, index: U32): Outpoint =
+  Outpoint(raw.loadLe64(offset), raw.loadLe64(offset + 8u64),
+    raw.loadLe64(offset + 16u64), raw.loadLe64(offset + 24u64), index)
+
+fun coinbaseMature(createdAt: U64, spendingAt: U64): Bool =
+  spendingAt >= createdAt && spendingAt -% createdAt >= 100u64
+
+law coinbase_maturity_exact(createdAt: U64, spendingAt: U64):
+  coinbaseMature(createdAt, spendingAt) ==
+  (createdAt.toU128() + 100u128 <= spendingAt.toU128())
+  proof by bv
+
+// Apply only to the tip state, in reverse order. This also handles an output
+// created and then spent within the same block.
+fun undoTransparentAccounting(view: &mut HashMap<Outpoint, Coin>, undo: &Buf<CoinUndo>) {
+  for (i in 0u64 until undo.len) {
+    val item = undo[undo.len - 1u64 - i].share()
+    val prior = item.prior.share()
+    if (prior == null) {
+      view.remove(item.key)
+    } else {
+      view.set(item.key, prior)
+    }
+  }
+}
+
+private fun spendInputs(
+  view: &mut HashMap<Outpoint, Coin>, undo: &mut Buf<CoinUndo>, raw: &Bytes,
+  tx: &TransparentEffects, height: U64, spent: &mut Buf<U8>, collect: Bool
+): Result<U64, DecodeError> {
+  var input = tx.inputStart
+  var total = 0u64
+  for (i in 0u64 until tx.inputs) {
+    val span = readTransparentInput(raw, input)?
+    val key = outpoint(raw, span.prevout, raw.loadLe32(span.prevout + 32u64))
+    val coin = view.remove(key) ?: return Err(DecodeError.MissingPrevout)
+    undo.push(CoinUndo(key, Some(coin.share())))
+    if (coin.coinbase) {
+      if (!coinbaseMature(coin.height, height)) { return Err(DecodeError.ImmatureCoinbase) }
+      if (tx.outputs != 0u64) { return Err(DecodeError.CoinbaseTransparentSpend) }
+    }
+    if (!moneySumFits(total, coin.value)) { return Err(DecodeError.AmountRange) }
+    total = total + coin.value
+    if (collect) {
+      spent.pushLe64(coin.value)
+      appendCompactSize(spent, coin.script.len)
+      spent.append(coin.script)
+    }
+  }
+  Ok(total)
+}
+
+private fun createOutputs(
+  view: &mut HashMap<Outpoint, Coin>, undo: &mut Buf<CoinUndo>, raw: &Bytes,
+  tx: &IndexedTransaction, height: U64, coinbase: Bool
+): Result<U64, DecodeError> {
+  if (height == 0u64 && coinbase) { return Ok(0u64) }
+  var cursor = tx.transparent.outputStart
+  var spendable = 0u64
+  for (i in 0u64 until tx.transparent.outputs) {
+    val output = readTransparentOutput(raw, cursor)?
+    val key = outpoint(tx.txid, 0u64, i.truncU32())
+    if (view.contains(key)) { return Err(DecodeError.OverwrittenPrevout) }
+    if (output.size <= 10000u64 && (output.size == 0u64 || raw[output.body] != 0x6au8)) {
+      val script = raw.sub(output.body, output.size).toBuf()
+      view.set(key, Coin(output.amount, height, coinbase, script))
+      undo.push(CoinUndo(key, None))
+      spendable = spendable + output.amount
+    }
+  }
+  Ok(spendable)
+}
+
+private fun projectTransactions(
+  view: &mut HashMap<Outpoint, Coin>, undo: &mut Buf<CoinUndo>, raw: &Bytes,
+  block: &Buf<IndexedTransaction>, height: U64, legacySignatureOps: U64
+): Result<TransactionAccounting, DecodeError> {
+  var fees = 0u64
+  var deltas: Array<I128, 5> = [0i128; 5]
+  var signatureOps = legacySignatureOps
+  for (i in 0u64 until block.len) {
+    val tx = block[i].share()
+    val authorization = tx.authorization.share()
+    var spent = Bytes()
+    if (i != 0u64) {
+      val input =
+        spendInputs(view, undo, raw, tx.transparent, height, spent, authorization != null)?
+      deltas[0u64] = deltas[0u64] - input.toI128()
+      val fee = transactionFee(tx.flow, input)?
+      if (!moneySumFits(fees, fee)) { return Err(DecodeError.AmountRange) }
+      fees = fees + fee
+    }
+    if (authorization != null) {
+      val effects = authorization.effects
+      deltas[1u64] =
+        deltas[1u64] + effects.sprout.vpubOld.truncI128() - effects.sprout.vpubNew.truncI128()
+      deltas[2u64] = deltas[2u64] - effects.sapling.balance.toI128()
+      deltas[3u64] = deltas[3u64] - effects.orchard.balance.toI128()
+      deltas[4u64] = deltas[4u64] - effects.ironwood.balance.toI128()
+      val transparent =
+        verifyTransparentInputs(
+          raw,
+          authorization,
+          spent,
+          height,
+          ScriptMainnetFlags,
+          signatureOps
+        )?
+      val sapling = hasSapling(authorization.effects.sapling)
+      val orchard = authorization.effects.orchard.actions != 0u64 ||
+        authorization.effects.ironwood.actions != 0u64
+      if (sapling || orchard) {
+        val digest = shieldedAuthorizationDigest(raw, authorization, spent, height)?
+        if (sapling) { val saplingSigs = verifySaplingDigest(raw, authorization, digest, height)? }
+        if (orchard) { val orchardSigs = verifyOrchardDigest(raw, authorization, digest)? }
+      }
+    }
+    val created = createOutputs(view, undo, raw, tx, height, i == 0u64)?
+    deltas[0u64] = deltas[0u64] + created.toI128()
+  }
+  if (height < NU6Height && block.len != 0u64 && !preNU6ClaimFits(block[0u64].flow, height, fees)) {
+    return Err(DecodeError.ExcessCoinbaseClaim)
+  }
+  Ok(TransactionAccounting(fees, deltas))
+}
+
+// The caller supplies the previously validated tip view and entries indexed
+// from these exact bytes. Script and Orchard-protocol signatures use the
+// resolved coins. A checked error restores the view.
+fun projectTransparentAccounting(
+  view: &mut HashMap<Outpoint, Coin>, raw: &Bytes, block: &Buf<IndexedTransaction>, height: U64, legacySignatureOps: U64
+): Result<BlockAccounting, DecodeError> {
+  var undo = Buf<CoinUndo>()
+  val reduced = projectTransactions(view, undo, raw, block, height, legacySignatureOps)
+  when (reduced) {
+    is Err -> { undoTransparentAccounting(view, undo); Err(reduced.error) }
+    is Ok -> Ok(BlockAccounting(reduced.value.fees, undo, reduced.value.deltas))
+  }
+}
