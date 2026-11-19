@@ -1,0 +1,216 @@
+package zeclever
+
+import crypto.blake2bPersonal256
+import crypto.Groth16Key
+import crypto.Groth16Result
+import crypto.groth16Verify
+import crypto.jubjubBaseFieldEncoding
+import crypto.jubjubNonSmallOrderAffine
+
+data ShieldedProofKeys(
+  val spend: Groth16Key?, val output: Groth16Key?, val sprout: Groth16Key?,
+  val orchard: OrchardHalo2Parameters?, val orchardBatchKey: Bytes?, val orchardParts: U64
+)
+data ShieldedProofCounts(val spends: U64, val outputs: U64, val sprout: U64)
+
+fun emptyShieldedProofKeys(): ShieldedProofKeys =
+  ShieldedProofKeys(None, None, None, None, None, 1u64)
+
+fun setOrchardBatchKey(keys: &mut ShieldedProofKeys, key: Bytes?) {
+  keys = ShieldedProofKeys(keys.spend.share(), keys.output.share(), keys.sprout.share(),
+    keys.orchard.share(), key, keys.orchardParts)
+}
+
+fun setOrchardParts(keys: &mut ShieldedProofKeys, parts: U64) {
+  if (parts == keys.orchardParts) { return }
+  keys = ShieldedProofKeys(keys.spend.share(), keys.output.share(), keys.sprout.share(),
+    None, keys.orchardBatchKey.share(), parts)
+}
+
+private fun saplingNullifierLow(last: U8): U8 = last & 63u8
+private fun saplingNullifierHigh(last: U8): U8 = last >> 6u8
+
+law sapling_nullifier_split_exact(last: U8):
+  saplingNullifierLow(last) <= 63u8 && saplingNullifierHigh(last) <= 3u8 &&
+  (saplingNullifierLow(last) | (saplingNullifierHigh(last) << 6u8)) == last
+  proof by bv
+
+fun saplingSpendProofInputs(cv: &Bytes, anchor: &Bytes, nf: &Bytes, rk: &Bytes): Bytes? {
+  val randomizedKey = jubjubNonSmallOrderAffine(rk)?
+  val commitment = jubjubNonSmallOrderAffine(cv)?
+  if (!jubjubBaseFieldEncoding(anchor) || nf.len != 32u64) { return None }
+  var inputs = Bytes.withCapacity(224u64)
+  inputs.append(randomizedKey)
+  inputs.append(commitment)
+  inputs.append(anchor)
+  inputs.append(nf)
+  // Bellman packs the nullifier bits little-endian in 254-bit field limbs.
+  inputs[191u64] = saplingNullifierLow(nf[31u64])
+  inputs.append(Bytes.zeros(32u64))
+  inputs[192u64] = saplingNullifierHigh(nf[31u64])
+  Some(inputs)
+}
+
+fun saplingOutputProofInputs(cv: &Bytes, cmu: &Bytes, epk: &Bytes): Bytes? {
+  val commitment = jubjubNonSmallOrderAffine(cv)?
+  val ephemeral = jubjubNonSmallOrderAffine(epk)?
+  if (!jubjubBaseFieldEncoding(cmu)) { return None }
+  var inputs = Bytes.withCapacity(160u64)
+  inputs.append(commitment)
+  inputs.append(ephemeral)
+  inputs.append(cmu)
+  Some(inputs)
+}
+
+private fun checkGroth16(
+  proof: &Bytes,
+  inputs: &Bytes,
+  key: &Groth16Key
+): Result<Bool, DecodeError> {
+  when (groth16Verify(proof, inputs, key)) {
+    Groth16Result.Valid -> Ok(true)
+    Groth16Result.Encoding -> Err(DecodeError.Groth16Encoding)
+    Groth16Result.Inputs -> Err(DecodeError.Groth16Inputs)
+    Groth16Result.Pairing -> Err(DecodeError.Groth16Pairing)
+  }
+}
+
+private fun checkSaplingSpendProofs(
+  raw: &Bytes, tx: &DecodedTransaction, key: &Groth16Key
+): Result<Bool, DecodeError> {
+  val legacy = tx.effects.header.version == 4u32
+  val width = if (legacy) { SaplingV4SpendBytes } else { SaplingSpendBytes }
+  val layout = tx.saplingLayout
+  for (i in 0u64 until tx.effects.sapling.spends) {
+    val start = layout.spends + width * i
+    val anchor = if (legacy) { start + 32u64 } else { layout.anchor }
+    val nf = start + (if (legacy) { 64u64 } else { 32u64 })
+    val proof = if (legacy) { start + 128u64 } else { layout.spendProofs + GrothProofBytes * i }
+    val inputs = saplingSpendProofInputs(raw.sub(start, 32u64), raw.sub(anchor, 32u64),
+      raw.sub(nf, 32u64), raw.sub(nf + 32u64, 32u64)) ?: return Err(DecodeError.Groth16Inputs)
+    val checked = checkGroth16(raw.sub(proof, GrothProofBytes), inputs, key)?
+  }
+  Ok(true)
+}
+
+private fun checkSaplingOutputProofs(
+  raw: &Bytes, tx: &DecodedTransaction, key: &Groth16Key
+): Result<Bool, DecodeError> {
+  val legacy = tx.effects.header.version == 4u32
+  val width = if (legacy) { SaplingV4OutputBytes } else { SaplingOutputBytes }
+  val layout = tx.saplingLayout
+  for (i in 0u64 until tx.effects.sapling.outputs) {
+    val start = layout.outputs + width * i
+    val proof =
+      if (legacy) { start + SaplingOutputBytes } else { layout.outputProofs + GrothProofBytes * i }
+    val inputs = saplingOutputProofInputs(raw.sub(start, 32u64), raw.sub(start + 32u64, 32u64),
+      raw.sub(start + 64u64, 32u64)) ?: return Err(DecodeError.Groth16Inputs)
+    val checked = checkGroth16(raw.sub(proof, GrothProofBytes), inputs, key)?
+  }
+  Ok(true)
+}
+
+// Sprout supplies bits most significant bit first in each byte. Libsnark
+// uses 253-bit scalars and Bellman uses 254-bit scalars, filled from the low bit.
+fun sproutProofInputs(row: &Bytes, publicKey: &Bytes, legacy: Bool): Bytes? {
+  val width = if (legacy) { PHGRJoinSplitBytes } else { GrothJoinSplitBytes }
+  val capacity = if (legacy) { 253u64 } else { 254u64 }
+  if (row.len != width || publicKey.len != 32u64) { return None }
+  var preimage = Bytes.withCapacity(128u64)
+  preimage.append(row.sub(208u64, 32u64))
+  preimage.append(row.sub(48u64, 64u64))
+  preimage.append(publicKey)
+  val hSig = blake2bPersonal256(preimage, b"ZcashComputehSig")
+  var fields = Bytes.withCapacity(272u64)
+  fields.append(row.sub(16u64, 32u64)) // root
+  fields.append(hSig)
+  fields.append(row.sub(48u64, 32u64)) // nullifier 1
+  fields.append(row.sub(240u64, 32u64)) // MAC 1
+  fields.append(row.sub(80u64, 32u64)) // nullifier 2
+  fields.append(row.sub(272u64, 32u64)) // MAC 2
+  fields.append(row.sub(112u64, 64u64)) // commitments
+  fields.append(row.sub(0u64, 16u64)) // vpub_old and vpub_new
+  var inputs = Bytes.zeros(288u64)
+  for (i in 0u64 until 2176u64) {
+    val bit = (fields[i / 8u64] >> (7u64 - i % 8u64).truncU8()) & 1u8
+    val scalarBit = i % capacity
+    val address = (i / capacity) * 32u64 + scalarBit / 8u64
+    inputs[address] = inputs[address] | (bit << (scalarBit % 8u64).truncU8())
+  }
+  Some(inputs)
+}
+
+fun sproutGroth16ProofInputs(row: &Bytes, publicKey: &Bytes): Bytes? =
+  sproutProofInputs(row, publicKey, false)
+
+private fun hasSproutGroth16(tx: &DecodedTransaction): Bool =
+  tx.effects.header.overwintered && tx.effects.header.version == 4u32 &&
+  tx.effects.sprout.joinsplits != 0u64
+
+private fun checkSproutGroth16(
+  raw: &Bytes, tx: &DecodedTransaction, key: &Groth16Key
+): Result<Bool, DecodeError> {
+  val publicKey = legacyJoinSplitPubKey(tx)
+  for (i in 0u64 until tx.effects.sprout.joinsplits) {
+    val start = tx.legacy.joinsplits + i * GrothJoinSplitBytes
+    val inputs =
+      sproutGroth16ProofInputs(raw.sub(start, GrothJoinSplitBytes), raw.sub(publicKey, 32u64))
+      ?: return Err(DecodeError.Groth16Inputs)
+    val checked = checkGroth16(raw.sub(start + 304u64, GrothProofBytes), inputs, key)?
+  }
+  Ok(true)
+}
+
+fun readyGroth16Key(
+  keys: &mut ShieldedProofKeys,
+  kind: U8
+): Result<Groth16Key, DecodeError> {
+  val current = when (kind) {
+    0u8 -> keys.spend.share()
+    1u8 -> keys.output.share()
+    else -> keys.sprout.share()
+  }
+  if (current != null) { return Ok(current) }
+  val key = loadZcashGroth16Key(kind) ?: return Err(DecodeError.Groth16Key)
+  keys = ShieldedProofKeys(
+    if (kind == 0u8) { Some(key.share()) } else { keys.spend.share() },
+    if (kind == 1u8) { Some(key.share()) } else { keys.output.share() },
+    if (kind == 2u8) { Some(key.share()) } else { keys.sprout.share() },
+    keys.orchard.share(),
+    keys.orchardBatchKey.share(),
+    keys.orchardParts
+  )
+  Ok(key)
+}
+
+fun verifyShieldedGroth16(
+  raw: &Bytes, tx: &DecodedTransaction, keys: &mut ShieldedProofKeys
+): Result<ShieldedProofCounts, DecodeError> {
+  val counts = tx.effects.sapling
+  if (counts.spends != 0u64) {
+    val key = readyGroth16Key(keys, 0u8)?
+    val valid = checkSaplingSpendProofs(raw, tx, key)?
+  }
+  if (counts.outputs != 0u64) {
+    val key = readyGroth16Key(keys, 1u8)?
+    val valid = checkSaplingOutputProofs(raw, tx, key)?
+  }
+  val joinsplits = if (hasSproutGroth16(tx)) { tx.effects.sprout.joinsplits } else { 0u64 }
+  if (joinsplits != 0u64) {
+    val key = readyGroth16Key(keys, 2u8)?
+    val valid = checkSproutGroth16(raw, tx, key)?
+  }
+  Ok(ShieldedProofCounts(counts.spends, counts.outputs, joinsplits))
+}
+
+fun hasShieldedGroth16(tx: &DecodedTransaction): Bool =
+  hasSapling(tx.effects.sapling) || hasSproutGroth16(tx)
+
+fun verifyTransactionGroth16(raw: &Bytes): Result<ShieldedProofCounts, DecodeError> {
+  if (raw.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  var keys = emptyShieldedProofKeys()
+  verifyShieldedGroth16(raw, tx, keys)
+}
