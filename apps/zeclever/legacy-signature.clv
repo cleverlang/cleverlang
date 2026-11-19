@@ -1,0 +1,222 @@
+package zeclever
+
+import crypto.blake2bPersonal256
+import crypto.ed25519_verify_zcash_pre_canopy
+import crypto.ed25519_verify_zip215
+
+private fun inputAt(
+  raw: &Bytes,
+  tx: &TransparentEffects,
+  index: U64
+): Result<TransparentInput, DecodeError> {
+  var cursor = tx.inputStart
+  for (i in 0u64 until index) {
+    val skipped = readTransparentInput(raw, cursor)?
+  }
+  readTransparentInput(raw, cursor)
+}
+
+private fun serializedOutputAt(
+  raw: &Bytes,
+  tx: &TransparentEffects,
+  index: U64
+): Result<Bytes, DecodeError> {
+  var cursor = tx.outputStart
+  for (i in 0u64 until index) {
+    val skipped = readTransparentOutput(raw, cursor)?
+  }
+  val start = cursor
+  val output = readTransparentOutput(raw, cursor)?
+  Ok(raw.sub(start, cursor - start).toBuf())
+}
+
+fun legacyJoinSplitPubKey(tx: &DecodedTransaction): U64 {
+  val row = if (tx.effects.header.overwintered && tx.effects.header.version == 4u32) {
+    GrothJoinSplitBytes
+  } else { PHGRJoinSplitBytes }
+  tx.legacy.joinsplits + tx.effects.sprout.joinsplits * row
+}
+
+// Prior to Overwinter the digest uses modified transaction serialization.
+// The caller supplies the scriptCode already selected by Script evaluation.
+private fun sproutSignatureDigest(
+  raw: &Bytes, tx: &DecodedTransaction, scriptCode: &Bytes, selected: U64?, hashType: U32
+): Result<Bytes, DecodeError> {
+  val type = hashType & 31u32
+  val anyone = (hashType & 128u32) != 0u32
+  val transparent = tx.effects.transparent
+  if ((anyone && selected == null) || (type == 3u32 &&
+      (selected == null || selected >= transparent.outputs))) {
+    return Err(DecodeError.SignatureInput)
+  }
+  var preimage = Bytes()
+  preimage.append(raw.sub(tx.legacy.header, 4u64))
+  appendCompactSize(preimage, if (anyone) { 1u64 } else { transparent.inputs })
+  if (anyone && selected != null) {
+    val input = inputAt(raw, transparent, selected)?
+    preimage.append(raw.sub(input.prevout, 36u64))
+    appendCompactSize(preimage, scriptCode.len)
+    preimage.append(scriptCode)
+    preimage.append(raw.sub(input.sequence, 4u64))
+  } else {
+    var cursor = transparent.inputStart
+    for (i in 0u64 until transparent.inputs) {
+      val input = readTransparentInput(raw, cursor)?
+      val current = selected != null && selected == i
+      preimage.append(raw.sub(input.prevout, 36u64))
+      if (current) {
+        appendCompactSize(preimage, scriptCode.len)
+        preimage.append(scriptCode)
+      } else { preimage.push(0u8) }
+      if (!current && (type == 2u32 || type == 3u32)) { preimage.pushLe32(0u32) }
+      else { preimage.append(raw.sub(input.sequence, 4u64)) }
+    }
+  }
+  if (type == 2u32) {
+    preimage.push(0u8)
+  } else if (type == 3u32 && selected != null) {
+    appendCompactSize(preimage, selected + 1u64)
+    for (i in 0u64 until selected) {
+      preimage.pushLe64(0xffffffffffffffffu64)
+      preimage.push(0u8)
+    }
+    preimage.append(serializedOutputAt(raw, transparent, selected)?)
+  } else {
+    appendCompactSize(preimage, transparent.outputs)
+    preimage.append(raw.sub(transparent.outputStart, tx.legacy.lockTime - transparent.outputStart))
+  }
+  preimage.append(raw.sub(tx.legacy.lockTime, 4u64))
+  if (tx.effects.header.version >= 2u32) {
+    if (tx.effects.sprout.joinsplits == 0u64) { preimage.push(0u8) }
+    else {
+      val end = legacyJoinSplitPubKey(tx) + 32u64
+      preimage.append(raw.sub(tx.legacy.joinCount, end - tx.legacy.joinCount))
+      preimage.append(Bytes.zeros(64u64))
+    }
+  }
+  preimage.pushLe32(hashType)
+  val digest = sha256d(preimage)
+  Ok(digest.sub(0u64, 32u64).toBuf())
+}
+
+private fun overwinterSignatureDigest(
+  raw: &Bytes, tx: &DecodedTransaction, scriptCode: &Bytes, selected: U64?,
+  hashType: U32, amount: U64, branch: U32
+): Result<Bytes, DecodeError> {
+  val type = hashType & 31u32
+  val anyone = (hashType & 128u32) != 0u32
+  val all = type != 2u32 && type != 3u32
+  val zero = Bytes.zeros(32u64)
+  val transparent = tx.effects.transparent
+  var preimage = Bytes()
+  preimage.append(raw.sub(tx.legacy.header, 8u64))
+  if (anyone) {
+    preimage.append(zero)
+    preimage.append(zero)
+  } else {
+    var prev = Bytes()
+    var sequences = Bytes()
+    var cursor = transparent.inputStart
+    for (i in 0u64 until transparent.inputs) {
+      val input = readTransparentInput(raw, cursor)?
+      prev.append(raw.sub(input.prevout, 36u64))
+      if (all) { sequences.append(raw.sub(input.sequence, 4u64)) }
+    }
+    preimage.append(blake2bPersonal256(prev, b"ZcashPrevoutHash"))
+    preimage.append(if (all) { blake2bPersonal256(
+      sequences,
+      b"ZcashSequencHash"
+    ) } else { zero.share() })
+  }
+  if (all) {
+    preimage.append(blake2bPersonal256(
+      raw.sub(transparent.outputStart, tx.legacy.lockTime - transparent.outputStart),
+      b"ZcashOutputsHash"
+    ))
+  } else if (type == 3u32 && selected != null && selected < transparent.outputs) {
+    val output = serializedOutputAt(raw, transparent, selected)?
+    preimage.append(blake2bPersonal256(output, b"ZcashOutputsHash"))
+  } else { preimage.append(zero) }
+
+  if (tx.effects.sprout.joinsplits != 0u64) {
+    val end = legacyJoinSplitPubKey(tx) + 32u64
+    preimage.append(blake2bPersonal256(raw.sub(tx.legacy.joinsplits, end - tx.legacy.joinsplits),
+      b"ZcashJSplitsHash"))
+  } else { preimage.append(zero) }
+  val sapling = tx.effects.header.version == 4u32
+  if (sapling) {
+    if (tx.effects.sapling.spends != 0u64) {
+      var spends = Bytes()
+      for (i in 0u64 until tx.effects.sapling.spends) {
+        val start = tx.saplingLayout.spends + i * SaplingV4SpendBytes
+        spends.append(raw.sub(start, SaplingV4SpendBytes - SignatureBytes))
+      }
+      preimage.append(blake2bPersonal256(spends, b"ZcashSSpendsHash"))
+    } else { preimage.append(zero) }
+    if (tx.effects.sapling.outputs != 0u64) {
+      preimage.append(blake2bPersonal256(raw.sub(tx.saplingLayout.outputs,
+        tx.effects.sapling.outputs * SaplingV4OutputBytes), b"ZcashSOutputHash"))
+    } else { preimage.append(zero) }
+  }
+  preimage.append(raw.sub(tx.legacy.lockTime, if (sapling) { 16u64 } else { 8u64 }))
+  preimage.pushLe32(hashType)
+  if (selected != null) {
+    val input = inputAt(raw, transparent, selected)?
+    preimage.append(raw.sub(input.prevout, 36u64))
+    appendCompactSize(preimage, scriptCode.len)
+    preimage.append(scriptCode)
+    preimage.pushLe64(amount)
+    preimage.append(raw.sub(input.sequence, 4u64))
+  }
+  var personal = Bytes.withCapacity(16u64)
+  personal.append(b"ZcashSigHash")
+  personal.pushLe32(branch)
+  Ok(blake2bPersonal256(preimage, personal))
+}
+
+fun legacySignatureDecoded(
+  raw: &Bytes, tx: &DecodedTransaction, scriptCode: &Bytes, selected: U64?,
+  hashType: U32, amount: U64, branch: U32
+): Result<Bytes, DecodeError> {
+  if (tx.effects.header.overwintered && tx.effects.header.version >= 5u32) {
+    return Err(DecodeError.WrongVersion)
+  }
+  if (selected != null && selected >= tx.effects.transparent.inputs) {
+    return Err(DecodeError.SignatureInput)
+  }
+  if (selected == null && hashType != 1u32) { return Err(DecodeError.SignatureHashType) }
+  if (amount > MaxMoney) { return Err(DecodeError.AmountRange) }
+  if (!tx.effects.header.overwintered) {
+    return sproutSignatureDigest(raw, tx, scriptCode, selected, hashType)
+  }
+  overwinterSignatureDigest(raw, tx, scriptCode, selected, hashType, amount, branch)
+}
+
+fun legacyTransactionSignatureDigest(
+  raw: &Bytes, scriptCode: &Bytes, selected: U64?, hashType: U32, amount: U64, branch: U32
+): Result<Bytes, DecodeError> {
+  if (raw.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  legacySignatureDecoded(raw, tx, scriptCode, selected, hashType, amount, branch)
+}
+
+fun verifyJoinSplitSignature(
+  raw: &Bytes,
+  tx: &DecodedTransaction,
+  height: U64
+): Result<Bool, DecodeError> {
+  if (tx.effects.sprout.joinsplits == 0u64) { return Ok(true) }
+  val offset = legacyJoinSplitPubKey(tx)
+  var pk: Array<U8, 32> = [0u8; 32]
+  var sig: Array<U8, 64> = [0u8; 64]
+  pk.copyFrom(raw.sub(offset, 32u64))
+  sig.copyFrom(raw.sub(offset + 32u64, 64u64))
+  val digest =
+    legacySignatureDecoded(raw, tx, b"", None, 1u32, 0u64, mainnetTransactionBranch(height))?
+  val valid = if (height < CanopyHeight) {
+    ed25519_verify_zcash_pre_canopy(pk, sig, digest)
+  } else { ed25519_verify_zip215(pk, sig, digest) }
+  if (valid) { Ok(true) } else { Err(DecodeError.JoinSplitSignature) }
+}
