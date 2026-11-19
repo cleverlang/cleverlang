@@ -1,0 +1,144 @@
+package zeclever
+
+import crypto.blake2bPersonal256
+
+data HistoryCounts(val sapling: U64, val orchard: U64, val ironwood: U64)
+data HistoryPoint(
+  val height: U64, val time: U32, val bits: U32,
+  val sapling: NoteHash, val orchard: NoteHash, val ironwood: NoteHash
+)
+data HistoryNode(
+  val commitment: NoteHash, val first: HistoryPoint, val last: HistoryPoint,
+  val work: Array<U64, 4>, val counts: HistoryCounts
+)
+
+// Peaks are in chronological order. Each prefix caches its left-associated
+// fold so computing the next root costs one join after any carry merges.
+data HistoryPeak(val node: HistoryNode, val prefix: HistoryNode)
+data ChainHistory(val peaks: Buf<HistoryPeak>)
+
+fun emptyChainHistory(): ChainHistory = ChainHistory(Buf<HistoryPeak>())
+
+private fun encodeHistoryNode(out: &mut Buf<U8>, node: &HistoryNode, version: U8) {
+  appendNoteHash(out, node.commitment)
+  out.pushLe32(node.first.time)
+  out.pushLe32(node.last.time)
+  out.pushLe32(node.first.bits)
+  out.pushLe32(node.last.bits)
+  appendNoteHash(out, node.first.sapling)
+  appendNoteHash(out, node.last.sapling)
+  for (i in 0u64 until 4u64) { out.pushLe64(node.work[i]) }
+  appendCompactSize(out, node.first.height)
+  appendCompactSize(out, node.last.height)
+  appendCompactSize(out, node.counts.sapling)
+  if (version >= 2u8) {
+    appendNoteHash(out, node.first.orchard)
+    appendNoteHash(out, node.last.orchard)
+    appendCompactSize(out, node.counts.orchard)
+  }
+  if (version >= 3u8) {
+    appendNoteHash(out, node.first.ironwood)
+    appendNoteHash(out, node.last.ironwood)
+    appendCompactSize(out, node.counts.ironwood)
+  }
+}
+
+private fun historyVersion(height: U64): U8 {
+  if (height >= NU63Height) { return 3u8 }
+  if (height >= NU5Height) { return 2u8 }
+  1u8
+}
+
+private fun historyPersonalization(height: U64): Bytes {
+  var personal = Bytes.withCapacity(16u64)
+  personal.append(b"ZcashHistory")
+  personal.pushLe32(mainnetTransactionBranch(height))
+  personal
+}
+
+private fun combineHistory(
+  left: &HistoryNode, right: &HistoryNode, version: U8, personal: &Bytes
+): Result<HistoryNode, DecodeError> {
+  var work: Array<U64, 5> =
+    [left.work[0u64], left.work[1u64], left.work[2u64], left.work[3u64], 0u64]
+  addChainwork(work, right.work)
+  if (work[4u64] != 0u64) { return Err(DecodeError.HistoryWorkOverflow) }
+  var children = Bytes.withCapacity(650u64)
+  encodeHistoryNode(children, left, version)
+  encodeHistoryNode(children, right, version)
+  val digest = blake2bPersonal256(children, personal)
+  val counts = HistoryCounts(left.counts.sapling + right.counts.sapling,
+    left.counts.orchard + right.counts.orchard, left.counts.ironwood + right.counts.ironwood)
+  Ok(HistoryNode(noteHashAt(digest, 0u64), left.first.share(), right.last.share(),
+    [work[0u64], work[1u64], work[2u64], work[3u64]], counts))
+}
+
+fun appendHistory(
+  history: &mut ChainHistory, commitment: NoteHash, point: HistoryPoint, counts: HistoryCounts
+): Result<Bool, DecodeError> {
+  val height = point.height
+  if (height < HeartwoodHeight) { return Err(DecodeError.HistorySequence) }
+  var remain = history.peaks.len
+  if (remain != 0u64) {
+    val prior = history.peaks[remain - 1u64].node.last.height
+    if (prior >= height || height - prior != 1u64) { return Err(DecodeError.HistorySequence) }
+    if (mainnetTransactionBranch(prior) != mainnetTransactionBranch(height)) { remain = 0u64 }
+  }
+  val version = historyVersion(height)
+  val personal = historyPersonalization(height)
+  val work = blockProof(point.bits)?
+  var node = HistoryNode(commitment, point.share(), point, work, counts)
+  while (remain > 0u64) decreases (remain) {
+    val peer = history.peaks[remain - 1u64].node.share()
+    if (historySpanDifference(peer.first.height, peer.last.height) !=
+        historySpanDifference(node.first.height, node.last.height)) { break }
+    node = combineHistory(peer, node, version, personal)?
+    remain = remain - 1u64
+  }
+  val prefix = if (remain == 0u64) { node.share() }
+  else { combineHistory(history.peaks[remain - 1u64].prefix, node, version, personal)? }
+  history.peaks.truncate(remain)
+  history.peaks.push(HistoryPeak(node, prefix))
+  Ok(true)
+}
+
+fun chainHistoryRoot(history: &ChainHistory): Bytes? {
+  if (history.peaks.len == 0u64) { return None }
+  val node = history.peaks[history.peaks.len - 1u64].prefix.share()
+  val height = node.last.height
+  var encoded = Bytes.withCapacity(325u64)
+  encodeHistoryNode(encoded, node, historyVersion(height))
+  Some(blake2bPersonal256(encoded, historyPersonalization(height)))
+}
+
+fun historyActivationField(raw: &Bytes): Bool {
+  val zero: Array<U8, 32> = [0u8; 32]
+  raw.len >= 100u64 && equalHash(raw.sub(68u64, 32u64), zero.sub(0u64, 32u64))
+}
+
+fun previousHistoryRoot(height: U64, history: &ChainHistory): Result<Bytes, DecodeError> {
+  val prior = history.peaks.len
+  if (height == 0u64 || prior == 0u64 || history.peaks[prior - 1u64].node.last.height != height - 1u64) {
+    return Err(DecodeError.HistorySequence)
+  }
+  val root = chainHistoryRoot(history) ?: return Err(DecodeError.HistorySequence)
+  Ok(root)
+}
+
+// An activation header commits to the old branch. Only after that check may
+// the activation block become the first leaf in the new branch.
+fun checkHistoryHeader(
+  raw: &Bytes, height: U64, history: &ChainHistory, authRoot: &Bytes
+): Result<Bool, DecodeError> {
+  if (height < HeartwoodHeight) { return Ok(true) }
+  if (raw.len < 100u64) { return Err(DecodeError.Truncated) }
+  if (height == HeartwoodHeight) {
+    if (historyActivationField(raw)) { return Ok(true) }
+    return Err(DecodeError.CommitmentsMismatch)
+  }
+  val root = previousHistoryRoot(height, history)?
+  val matches = if (height < NU5Height) { equalHash(root, raw.sub(68u64, 32u64)) }
+  else { blockCommitmentsMatch(raw, root, authRoot) }
+  if (!matches) { return Err(DecodeError.CommitmentsMismatch) }
+  Ok(true)
+}
