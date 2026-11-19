@@ -1,0 +1,253 @@
+package crypto
+
+// Groth16 over BLS12-381. All point and scalar operations here use public inputs.
+enum Groth16Result { Valid, Encoding, Inputs, Pairing }
+
+private data GrothLine(val c0: Array<U64, 12>, val c1: Array<U64, 12>, val c2: Array<U64, 12>)
+
+data Groth16Key(
+  val alphaBetaInverse: Array<U64, 72>, val gamma: Buf<GrothLine>, val delta: Buf<GrothLine>,
+  val constant: Bls12G1.Point, val tables: Buf<Array<Bls12G1.Point, 16>>
+)
+
+private fun grothMillerBit(k: U32): Bool =
+  (((BLS_X >> 1u64) >> (61u32 - k).toU64()) & 1u64) != 0u64
+
+private fun grothLine(step: BlsStep): GrothLine = GrothLine(step.c0, step.c1, step.c2)
+
+private fun grothPrepareG2(q: Bls12G2.Point): Buf<GrothLine> {
+  var lines = Buf<GrothLine>()
+  var x = q.x
+  var y = q.y
+  var z = Bls12Fp2.ONE
+  for (i in 0u32 until 62u32) {
+    val doubled = blsDblStep(x, y, z)
+    lines.push(grothLine(doubled))
+    x = doubled.x
+    y = doubled.y
+    z = doubled.z
+    if (grothMillerBit(i)) {
+      val added = blsAddStep(x, y, z, q.x, q.y)
+      lines.push(grothLine(added))
+      x = added.x
+      y = added.y
+      z = added.z
+    }
+  }
+  lines.push(grothLine(blsDblStep(x, y, z)))
+  lines
+}
+
+private fun grothG1Key(bytes: &Bytes): Bls12G1.Point? {
+  var encoding: Array<U8, 97> = [0u8; 97]
+  encoding[0u64] = 4u8
+  encoding.sub(1u64, 96u64).copyFrom(bytes)
+  val point = Bls12G1.decode(encoding, 97u32)
+  if (point.ok) { Some(point.p) } else { None }
+}
+
+private fun grothG2Key(bytes: &Bytes): Bls12G2.Point? {
+  var encoding: Array<U8, 193> = [0u8; 193]
+  encoding[0u64] = 4u8
+  encoding.sub(1u64, 192u64).copyFrom(bytes)
+  val point = Bls12G2.decode(encoding, 193u32)
+  if (point.ok) { Some(point.p) } else { None }
+}
+
+// Accepts a pinned, trusted Bellman verification-key prefix. Its points are
+// assumed to be in the prime-order subgroups. The on-curve and width checks
+// also catch errors when transcribing an official parameter file.
+fun groth16PrepareTrustedKey(prefix: &Bytes, inputs: U64): Groth16Key? {
+  if (inputs > 64u64 || prefix.len != 868u64 + 96u64 * (inputs + 1u64) ||
+      prefix.loadBe32(864u64).toU64() != inputs + 1u64) { return None }
+  val alpha = grothG1Key(prefix.sub(0u64, 96u64))?
+  val beta = grothG2Key(prefix.sub(192u64, 192u64))?
+  val gamma = grothG2Key(prefix.sub(384u64, 192u64))?
+  val delta = grothG2Key(prefix.sub(672u64, 192u64))?
+  val negative = Bls12G1.neg(alpha)
+  val inverse = blsMillerLoop(negative.x, negative.y, beta.x, beta.y)
+  val constant = grothG1Key(prefix.sub(868u64, 96u64))?
+  var tables = Buf<Array<Bls12G1.Point, 16>>()
+  for (i in 1u64 until inputs + 1u64) {
+    val p = grothG1Key(prefix.sub(868u64 + 96u64 * i, 96u64))?
+    tables.push(Bls12G1.table(p))
+  }
+  Some(Groth16Key(inverse, grothPrepareG2(gamma), grothPrepareG2(delta), constant, tables))
+}
+
+private fun grothLargest(y: Array<U64, 6>): Bool {
+  val plain = Bls12Fp.fromMont(y)
+  for (i in 0u64 until 6u64) {
+    val k = 5u64 - i
+    if (plain[k] != Bls12Fp.HALF[k]) { return plain[k] > Bls12Fp.HALF[k] }
+  }
+  false
+}
+
+// BLS12-381 subgroup tests from Bowe's endomorphism relations, as used
+// by bls12_381 0.9. Constants are in the field's Montgomery representation.
+private const GrothG1Beta: Array<U64, 6> = [
+  0x30f1361b798a64e8, 0xf3b8ddab7ece5a2a, 0x16a8ca3ac61577f7,
+  0xc26a2ff874fd029b, 0x3636b76660701c6e, 0x051ba4ab241b6160
+]
+private const GrothG2PsiX: Array<U64, 12> = [
+  0, 0, 0, 0, 0, 0,
+  0x890dc9e4867545c3, 0x2af322533285a5d5, 0x50880866309b7e2c,
+  0xa20d1b8c7e881024, 0x14e4f04fe2db9068, 0x14e56d3f1564853a
+]
+private const GrothG2PsiY: Array<U64, 12> = [
+  0x3e2f585da55c9ad1, 0x4294213d86c18183, 0x382844c88b623732,
+  0x92ad2afd19103e18, 0x1d794e4fac7cf0b9, 0x0bd592fc7d825ec8,
+  0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1,
+  0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0x0e2b7eedbbfd87d2
+]
+
+private fun grothG1MulAbsX(p: Bls12G1.Point): Bls12G1.Point {
+  var r = p
+  for (i in 0u64 until 63u64) {
+    r = Bls12G1.dbl(r)
+    if (((BLS_X >> (62u64 - i)) & 1u64) != 0u64) { r = Bls12G1.add(r, p) }
+  }
+  r
+}
+
+private fun grothG1Subgroup(p: Bls12G1.Point): Bool {
+  val image = Bls12G1.fromAffine(Bls12Fp.mul(p.x, GrothG1Beta), p.y)
+  Bls12G1.eq(image, Bls12G1.neg(grothG1MulAbsX(grothG1MulAbsX(p))))
+}
+
+private fun grothG2Subgroup(p: Bls12G2.Point): Bool {
+  val image = Bls12G2.fromAffine(
+    Bls12Fp2.mul(Bls12Fp2.conj(p.x), GrothG2PsiX),
+    Bls12Fp2.mul(Bls12Fp2.conj(p.y), GrothG2PsiY)
+  )
+  var r = p
+  for (i in 0u64 until 63u64) {
+    r = Bls12G2.dbl(r)
+    if (((BLS_X >> (62u64 - i)) & 1u64) != 0u64) { r = Bls12G2.add(r, p) }
+  }
+  Bls12G2.eq(image, Bls12G2.neg(r))
+}
+
+// Zcash's Groth16 proofs use the BLS12-381 compressed wire format. The high
+// bits mark compression, infinity, and the lexicographic sign of y.
+private fun grothG1Proof(bytes: &Bytes): Bls12G1.Point? {
+  if ((bytes[0u64] & 0xc0u8) != 0x80u8) { return None }
+  val sort = (bytes[0u64] & 0x20u8) != 0u8
+  var field: Array<U8, 48> = [0u8; 48]
+  field.copyFrom(bytes)
+  field[0u64] = field[0u64] & 0x1fu8
+  val x = Bls12Fp.fromBytes(field)
+  if (!x.ok) { return None }
+  val y = Bls12Fp.sqrt(Bls12Fp.add(Bls12Fp.mul(Bls12Fp.sq(x.v), x.v),
+    Bls12Fp.cmont([4, 0, 0, 0, 0, 0])))
+  if (!y.ok) { return None }
+  val coordinate = if (grothLargest(y.v) == sort) { y.v } else { Bls12Fp.neg(y.v) }
+  val point = Bls12G1.fromAffine(x.v, coordinate)
+  if (!grothG1Subgroup(point)) { return None }
+  Some(point)
+}
+
+private fun grothG2Proof(bytes: &Bytes): Bls12G2.Point? {
+  if ((bytes[0u64] & 0xc0u8) != 0x80u8) { return None }
+  val sort = (bytes[0u64] & 0x20u8) != 0u8
+  var field: Array<U8, 96> = [0u8; 96]
+  field.copyFrom(bytes)
+  field[0u64] = field[0u64] & 0x1fu8
+  val x = Bls12Fp2.fromBytes(field)
+  if (!x.ok) { return None }
+  val b = Bls12Fp.cmont([4, 0, 0, 0, 0, 0])
+  val y = Bls12Fp2.sqrt(Bls12Fp2.add(Bls12Fp2.mul(Bls12Fp2.sq(x.v), x.v), Bls12Fp2.join(b, b)))
+  if (!y.ok) { return None }
+  val imaginary = Bls12Fp2.c1(y.v)
+  val largest =
+    if (Bls12Fp.isZero(imaginary)) { grothLargest(Bls12Fp2.c0(y.v)) } else { grothLargest(imaginary) }
+  val coordinate = if (largest == sort) { y.v } else { Bls12Fp2.neg(y.v) }
+  val point = Bls12G2.fromAffine(x.v, coordinate)
+  if (!grothG2Subgroup(point)) { return None }
+  Some(point)
+}
+
+private fun grothScalar(inputs: &Bytes, at: U64): Array<U64, 4>? {
+  var big: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { big[31u64 - i] = inputs[at + i] }
+  val scalar = Bls12Fr.fromBytes(big)
+  if (scalar.ok) { Some(Bls12Fr.fromMont(scalar.v)) } else { None }
+}
+
+private fun grothAccumulate(inputs: &Bytes, key: &Groth16Key): Bls12G1.Point? {
+  var scalars = Buf<Array<U64, 4>>()
+  for (i in 0u64 until key.tables.len) {
+    val scalar = grothScalar(inputs, 32u64 * i)?
+    scalars.push(scalar)
+  }
+  var total = Bls12G1.IDENTITY
+  for (window in 0u64 until 64u64) {
+    val w = 63u64 - window
+    total = Bls12G1.dbl(Bls12G1.dbl(Bls12G1.dbl(Bls12G1.dbl(total))))
+    for (i in 0u64 until scalars.len) {
+      val digit = (scalars[i][w / 16u64] >> (4u64 * (w % 16u64))) & 15u64
+      if (digit != 0u64) { total = Bls12G1.add(total, key.tables[i][digit - 1u64]) }
+    }
+  }
+  Some(Bls12G1.add(total, key.constant))
+}
+
+private fun grothApplyLine(f: &Array<U64, 72>, line: &GrothLine, p: Bls12G1.Point): Array<U64, 72> =
+  blsMul014(f, line.c2, Bls12Fp2.mulBase(p.x, line.c1), Bls12Fp2.mulBase(p.y, line.c0))
+
+private fun grothApplyLines(
+  f: &Array<U64, 72>, step: BlsStep, index: U64, a: Bls12G1.Point, c: Bls12G1.Point,
+  acc: Bls12G1.CheckedPoint, key: &Groth16Key
+): Array<U64, 72> {
+  val ab = blsEll(f, step, a.x, a.y)
+  val abc = grothApplyLine(ab, key.delta[index], c)
+  if (acc.ok) { grothApplyLine(abc, key.gamma[index], acc.p) } else { abc }
+}
+
+// Product of three Miller loops with a shared square at each iteration.
+// Gamma and delta's G2 line coefficients were prepared with the key.
+private fun grothMiller(
+  a: Bls12G1.Point, b: Bls12G2.Point, c: Bls12G1.Point, acc: Bls12G1.CheckedPoint,
+  key: &Groth16Key
+): Array<U64, 72> {
+  var f = Bls12Fp12.ONE
+  var x = b.x
+  var y = b.y
+  var z = Bls12Fp2.ONE
+  var line = 0u64
+  for (i in 0u32 until 62u32) {
+    val doubled = blsDblStep(x, y, z)
+    f = grothApplyLines(f, doubled, line, a, c, acc, key)
+    line = line + 1u64
+    x = doubled.x
+    y = doubled.y
+    z = doubled.z
+    if (grothMillerBit(i)) {
+      val added = blsAddStep(x, y, z, b.x, b.y)
+      f = grothApplyLines(f, added, line, a, c, acc, key)
+      line = line + 1u64
+      x = added.x
+      y = added.y
+      z = added.z
+    }
+    f = Bls12Fp12.sq(f)
+  }
+  f = grothApplyLines(f, blsDblStep(x, y, z), line, a, c, acc, key)
+  Bls12Fp12.conj(f)
+}
+
+// e(A,B) = e(alpha,beta) e(IC0 + sum(x_i IC_i),gamma) e(C,delta).
+fun groth16Verify(proof: &Bytes, inputs: &Bytes, key: &Groth16Key): Groth16Result {
+  if (proof.len != 192u64) { return Groth16Result.Encoding }
+  if (inputs.len != 32u64 * key.tables.len) { return Groth16Result.Inputs }
+  val a = grothG1Proof(proof.sub(0u64, 48u64)) ?: return Groth16Result.Encoding
+  val b = grothG2Proof(proof.sub(48u64, 96u64)) ?: return Groth16Result.Encoding
+  val c = grothG1Proof(proof.sub(144u64, 48u64)) ?: return Groth16Result.Encoding
+  val accumulated = grothAccumulate(inputs, key) ?: return Groth16Result.Inputs
+  val negativeAcc = Bls12G1.toAffine(Bls12G1.neg(accumulated))
+  val product = grothMiller(a, b, Bls12G1.neg(c), negativeAcc, key)
+  val all = Bls12Fp12.mul(key.alphaBetaInverse, product)
+  if (Bls12Fp12.eq(blsFinalExp(all), Bls12Fp12.ONE)) { Groth16Result.Valid }
+  else { Groth16Result.Pairing }
+}
