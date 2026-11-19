@@ -1,0 +1,317 @@
+package zeclever
+
+import std.*
+
+const MaxBlockSignatureOps: U64 = 20000u64
+
+private data ScriptInstruction(val opcode: U8, val dataStart: U64, val size: U64)
+
+private fun scriptInstruction(
+  script: &Bytes,
+  cursor: &mut U64
+): Result<ScriptInstruction, DecodeError> {
+  val opcodeAt = takeSpan(script, cursor, 1u64)?
+  val opcode = script[opcodeAt]
+  if (opcode > 0x4eu8) { return Ok(ScriptInstruction(opcode, cursor, 0u64)) }
+  val size = when (opcode) {
+    0x4cu8 -> {
+      val at = takeSpan(script, cursor, 1u64)?
+      script[at].toU64()
+    }
+    0x4du8 -> {
+      val at = takeSpan(script, cursor, 2u64)?
+      script.loadLe16(at).toU64()
+    }
+    0x4eu8 -> {
+      val at = takeSpan(script, cursor, 4u64)?
+      script.loadLe32(at).toU64()
+    }
+    else -> opcode.toU64()
+  }
+  val start = takeSpan(script, cursor, size)?
+  Ok(ScriptInstruction(opcode, start, size))
+}
+
+private fun minimalPush(opcode: U8, payload: &Bytes): Bool {
+  if (payload.len == 0u64) { return opcode == 0u8 }
+  if (payload.len == 1u64 &&
+      ((payload[0u64] >= 1u8 && payload[0u64] <= 16u8) || payload[0u64] == 129u8)) { return false }
+  if (payload.len <= 75u64) { return opcode.toU64() == payload.len }
+  if (payload.len <= 255u64) { return opcode == 0x4cu8 }
+  opcode == 0x4du8
+}
+
+private fun scriptPushOnly(script: &Bytes): Result<Bool, DecodeError> {
+  var at = 0u64
+  while (at < script.len) decreases (script.len - at) {
+    val instruction = scriptInstruction(script, at)?
+    if (instruction.opcode > 0x60u8) { return Err(DecodeError.TransparentScript) }
+  }
+  Ok(true)
+}
+
+private fun disabledOpcode(opcode: U8): Bool =
+  (opcode >= 0x7eu8 && opcode <= 0x81u8) ||
+  (opcode >= 0x83u8 && opcode <= 0x86u8) ||
+  (opcode >= 0x8du8 && opcode <= 0x8eu8) ||
+  (opcode >= 0x95u8 && opcode <= 0x99u8) || opcode == 0xabu8
+
+private fun scriptOperationBudget(used: U64, added: U64): Bool =
+  used <= 201u64 && added <= 201u64 -% used
+
+law script_operation_budget_exact(used: U64, added: U64):
+  scriptOperationBudget(used, added) == (used.toU128() + added.toU128() <= 201u128)
+  proof by bv
+
+private fun scriptEqual(left: &Bytes, right: &Bytes): Bool {
+  if (left.len != right.len) { return false }
+  for (i in 0u64 until left.len) { if (left[i] != right[i]) { return false } }
+  true
+}
+
+private fun scriptVerifyTop(stack: &Buf<Bytes>): Result<Bool, DecodeError> {
+  val value = scriptPeek(stack, 0u64)?
+  if (scriptTruthy(value)) { Ok(true) } else { Err(DecodeError.TransparentScript) }
+}
+
+private fun scriptLockTime(
+  stack: &Buf<Bytes>, tx: &TxHeader, input: &ScriptInput
+): Result<Bool, DecodeError> {
+  val value = scriptPeek(stack, 0u64)?
+  val lock = scriptNumber(value, 5u64, scriptFlag(input, ScriptMinimalData))
+    ?: return Err(DecodeError.TransparentScript)
+  val txLock = tx.lockTime.toU64().truncI64()
+  val threshold = LockTimeThreshold.toU64().truncI64()
+  if (lock < 0i64 || lock > txLock || (lock < threshold) != (txLock < threshold) ||
+      input.sequence == 0xffffffffu32) { return Err(DecodeError.TransparentScript) }
+  Ok(true)
+}
+
+private fun scriptMultiSignature(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, script: &Bytes,
+  input: &ScriptInput, stack: &mut Buf<Bytes>, operations: &mut U64
+): Result<Bool, DecodeError> {
+  val minimal = scriptFlag(input, ScriptMinimalData)
+  val encodedKeys = scriptPeek(stack, 0u64)?
+  val keys = scriptNumber(encodedKeys, 4u64, minimal) ?: return Err(DecodeError.TransparentScript)
+  if (keys < 0i64 || keys > 20i64) { return Err(DecodeError.TransparentScript) }
+  val keyCount = keys.truncU64()
+  if (!scriptOperationBudget(operations, keyCount)) { return Err(DecodeError.TransparentScript) }
+  operations = operations + keyCount
+  val encodedSigs = scriptPeek(stack, 1u64 + keyCount)?
+  val sigs = scriptNumber(encodedSigs, 4u64, minimal) ?: return Err(DecodeError.TransparentScript)
+  if (sigs < 0i64 || sigs > keys) { return Err(DecodeError.TransparentScript) }
+  val sigCount = sigs.truncU64()
+  val sigTop = keyCount + 2u64
+  val dummy = scriptPeek(stack, sigTop + sigCount)?
+  var matched = 0u64
+  for (i in 0u64 until keyCount) {
+    if (matched == sigCount || sigCount - matched > keyCount - i) { break }
+    val key = scriptPeek(stack, i + 1u64)?
+    val sig = scriptPeek(stack, sigTop + matched)?
+    if (scriptCheckSignature(raw, tx, spent, script, sig, key, input)?) {
+      matched = matched + 1u64
+    }
+  }
+  if (scriptFlag(input, ScriptNullDummy) && dummy.len != 0u64) {
+    return Err(DecodeError.TransparentScript)
+  }
+  stack.truncate(stack.len - (sigTop + sigCount + 1u64))
+  Ok(matched == sigCount)
+}
+
+private fun scriptRun(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, script: &Bytes,
+  input: &ScriptInput, stack: &mut Buf<Bytes>
+): Result<Bool, DecodeError> {
+  if (script.len > 10000u64) { return Err(DecodeError.TransparentScript) }
+  var alt = Buf<Bytes>()
+  var conditions = Buf<Bool>()
+  var inactive = 0u64
+  var at = 0u64
+  var operations = 0u64
+  val minimal = scriptFlag(input, ScriptMinimalData)
+  while (at < script.len) decreases (script.len - at) {
+    val instruction = scriptInstruction(script, at)?
+    val opcode = instruction.opcode
+    if (instruction.size > 520u64 || disabledOpcode(opcode)) {
+      return Err(DecodeError.TransparentScript)
+    }
+    if (opcode > 0x60u8) {
+      if (!scriptOperationBudget(operations, 1u64)) { return Err(DecodeError.TransparentScript) }
+      operations = operations + 1u64
+    }
+
+    if (opcode >= 0x63u8 && opcode <= 0x68u8) {
+      when (opcode) {
+        0x63u8, 0x64u8 -> {
+          var execute = false
+          if (inactive == 0u64) {
+            val value = scriptPop(stack)?
+            execute = scriptTruthy(value) != (opcode == 0x64u8)
+          }
+          conditions.push(execute)
+          if (!execute) { inactive = inactive + 1u64 }
+        }
+        0x67u8, 0x68u8 -> {
+          val execute = conditions.pop() ?: return Err(DecodeError.TransparentScript)
+          if (!execute) { inactive = inactive - 1u64 }
+          if (opcode == 0x67u8) {
+            conditions.push(!execute)
+            if (execute) { inactive = inactive + 1u64 }
+          }
+        }
+        else -> { return Err(DecodeError.TransparentScript) }
+      }
+    } else if (inactive == 0u64) {
+      if (opcode <= 0x4eu8) {
+        val payload = script.sub(instruction.dataStart, instruction.size).toBuf()
+        if (minimal && !minimalPush(opcode, payload)) { return Err(DecodeError.TransparentScript) }
+        stack.push(payload)
+      } else if (opcode == 0x4fu8 || (opcode >= 0x51u8 && opcode <= 0x60u8)) {
+        val number = if (opcode == 0x4fu8) { -1i64 } else { (opcode - 0x50u8).toU64().truncI64() }
+        stack.push(encodeScriptNumber(number))
+      } else if (opcode == 0x61u8) {
+        // NOP
+      } else if (opcode >= 0xb0u8 && opcode <= 0xb9u8) {
+        if (opcode == 0xb1u8 && scriptFlag(input, ScriptCheckLockTime)) {
+          val lock = scriptLockTime(stack, tx.effects.header, input)?
+        } else if (scriptFlag(input, ScriptDiscourageNOP)) {
+          return Err(DecodeError.TransparentScript)
+        }
+      } else if (opcode == 0x69u8) {
+        val valid = scriptVerifyTop(stack)?
+        val consumed = scriptPop(stack)?
+      } else if (opcode == 0x79u8 || opcode == 0x7au8) {
+        val depth = scriptPopNumber(stack, minimal)?
+        if (depth < 0i64 || depth.truncU64() >= stack.len) { return Err(DecodeError.TransparentScript) }
+        val index = stack.len - 1u64 - depth.truncU64()
+        val value = if (opcode == 0x79u8) { stack[index].share() }
+        else { stack.removeAt(index) ?: return Err(DecodeError.TransparentScript) }
+        stack.push(value)
+      } else if ((opcode >= 0x6bu8 && opcode <= 0x7du8) || opcode == 0x82u8) {
+        val moved = scriptStackOpcode(opcode, stack, alt)?
+      } else if (opcode == 0x87u8 || opcode == 0x88u8) {
+        val a = scriptPop(stack)?
+        val b = scriptPop(stack)?
+        val equal = scriptEqual(a, b)
+        if (opcode == 0x87u8) { stack.push(scriptBoolean(equal)) }
+        else if (!equal) { return Err(DecodeError.TransparentScript) }
+      } else if (opcode >= 0x8bu8 && opcode <= 0xa5u8) {
+        val computed = scriptNumericOpcode(opcode, stack, minimal)?
+      } else if (opcode >= 0xa6u8 && opcode <= 0xaau8) {
+        val value = scriptPop(stack)?
+        val digest = when (opcode) {
+          0xa6u8 -> scriptRipemd160(value)
+          0xa7u8 -> scriptSha1(value)
+          0xa8u8 -> scriptSha256(value)
+          0xa9u8 -> scriptHash160(value)
+          else -> scriptSha256(scriptSha256(value))
+        }
+        stack.push(digest)
+      } else if (opcode >= 0xacu8 && opcode <= 0xafu8) {
+        val valid = if (opcode <= 0xadu8) {
+          val key = scriptPop(stack)?
+          val sig = scriptPop(stack)?
+          scriptCheckSignature(raw, tx, spent, script, sig, key, input)?
+        } else { scriptMultiSignature(raw, tx, spent, script, input, stack, operations)? }
+        if ((opcode & 1u8) == 0u8) { stack.push(scriptBoolean(valid)) }
+        else if (!valid) { return Err(DecodeError.TransparentScript) }
+      } else {
+        return Err(DecodeError.TransparentScript)
+      }
+    }
+    if (stack.len + alt.len > 1000u64) { return Err(DecodeError.TransparentScript) }
+  }
+  if (conditions.len != 0u64) { return Err(DecodeError.TransparentScript) }
+  Ok(true)
+}
+
+private fun isPayToScriptHash(script: &Bytes): Bool =
+  script.len == 23u64 && script[0u64] == 0xa9u8 && script[1u64] == 20u8 && script[22u64] == 0x87u8
+
+// Static signature counts stop at a malformed instruction. Push payloads
+// are skipped and the count includes opcodes in unexecuted branches.
+fun scriptSignatureOps(script: &Bytes, accurate: Bool): U64 {
+  var cursor = 0u64
+  var count = 0u64
+  var previous = 0xffu8
+  while (cursor < script.len) decreases (script.len - cursor) {
+    val op = scriptInstruction(script, cursor).ok() ?: break
+    if (op.opcode == 0xacu8 || op.opcode == 0xadu8) {
+      count = count + 1u64
+    } else if (op.opcode == 0xaeu8 || op.opcode == 0xafu8) {
+      val keys = if (accurate && previous >= 0x51u8 && previous <= 0x60u8) {
+        (previous - 0x50u8).toU64()
+      } else { 20u64 }
+      count = count + keys
+    }
+    previous = op.opcode
+  }
+  count
+}
+
+fun transactionSignatureOps(raw: &Bytes, tx: &TransparentEffects): Result<U64, DecodeError> {
+  var count = 0u64
+  var cursor = tx.inputStart
+  for (i in 0u64 until tx.inputs) {
+    val input = readTransparentInput(raw, cursor)?
+    count = count + scriptSignatureOps(raw.sub(input.body, input.sequence - input.body), false)
+  }
+  cursor = tx.outputStart
+  for (i in 0u64 until tx.outputs) {
+    val output = readTransparentOutput(raw, cursor)?
+    count = count + scriptSignatureOps(raw.sub(output.body, output.size), false)
+  }
+  Ok(count)
+}
+
+fun verifyTransparentScript(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, scriptSig: &Bytes, scriptPubKey: &Bytes,
+  input: &ScriptInput, signatureOps: &mut U64
+): Result<Bool, DecodeError> {
+  val p2sh = scriptFlag(input, ScriptP2SH) && isPayToScriptHash(scriptPubKey)
+  if (p2sh || scriptFlag(input, ScriptSigPushOnly)) {
+    val pushes = scriptPushOnly(scriptSig)?
+  }
+  var stack = Buf<Bytes>()
+  val sigResult = scriptRun(raw, tx, spent, scriptSig, input, stack)?
+  var saved = Buf<Bytes>()
+  if (p2sh) {
+    for (i in 0u64 until stack.len) { saved.push(stack[i].share()) }
+  }
+  val pubResult = scriptRun(raw, tx, spent, scriptPubKey, input, stack)?
+  val pubTrue = scriptVerifyTop(stack)?
+  if (p2sh) {
+    val redeem = scriptPop(saved)?
+    signatureOps = signatureOps + scriptSignatureOps(redeem, true)
+    if (signatureOps > MaxBlockSignatureOps) { return Err(DecodeError.BlockSignatureOps) }
+    val redeemResult = scriptRun(raw, tx, spent, redeem, input, saved)?
+    val redeemTrue = scriptVerifyTop(saved)?
+    stack = saved
+  }
+  if (scriptFlag(
+    input,
+    ScriptCleanStack
+  ) && stack.len != 1u64) { return Err(DecodeError.TransparentScript) }
+  Ok(true)
+}
+
+fun verifyTransparentInputs(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, height: U64, flags: U32, signatureOps: &mut U64
+): Result<Bool, DecodeError> {
+  if (isCoinbase(tx.effects.transparent)) { return Ok(true) }
+  var inputAt = tx.effects.transparent.inputStart
+  var spentAt = 0u64
+  val branch = mainnetTransactionBranch(height)
+  for (i in 0u64 until tx.effects.transparent.inputs) {
+    val span = readTransparentInput(raw, inputAt)?
+    val output = readTransparentOutput(spent, spentAt)?
+    val input = ScriptInput(i, output.amount, raw.loadLe32(span.sequence), branch, flags)
+    val valid =
+      verifyTransparentScript(raw, tx, spent, raw.sub(span.body, span.sequence - span.body),
+        spent.sub(output.body, output.size), input, signatureOps)?
+  }
+  if (spentAt != spent.len) { return Err(DecodeError.SignatureContext) }
+  Ok(true)
+}
