@@ -1,0 +1,162 @@
+package zeclever
+
+import crypto.Fp
+import crypto.blake2bKeyed
+import crypto.pallasAffineFromWire
+import crypto.pallasFieldFromWire
+
+fun hasHalo2Bundles(tx: &TxEffects): Bool =
+  tx.orchard.actions != 0u64 || tx.ironwood.actions != 0u64
+
+fun orchardProofEra(height: U64): U8 =
+  if (height >= NU63Height) { 2u8 } else if (height >= NU62Height) { 1u8 } else { 0u8 }
+
+fun orchardProofRows(
+  raw: &Bytes, bundle: &ActionEffects, era: U8, ironwood: Bool
+): Result<Buf<Array<Array<U64, 4>, 10>>, DecodeError> {
+  val anchor =
+    pallasFieldFromWire(raw.sub(bundle.anchor, 32u64)) ?: return Err(DecodeError.ActionEncoding)
+  val spend = if ((bundle.flags & 1u8) != 0u8) { Fp.ONE } else { [0u64; 4] }
+  val output = if ((bundle.flags & 2u8) != 0u8) { Fp.ONE } else { [0u64; 4] }
+  val disabled = if (era == 2u8 && (!ironwood || (bundle.flags & 4u8) == 0u8)) {
+    Fp.ONE
+  } else { [0u64; 4] }
+  var rows = Buf<Array<Array<U64, 4>, 10>>.withCapacity(bundle.actions)
+  for (i in 0u64 until bundle.actions) {
+    val at = bundle.actionStart + i * OrchardActionBytes
+    val cv =
+      pallasAffineFromWire(raw.sub(at, 32u64), true) ?: return Err(DecodeError.ActionEncoding)
+    val nf =
+      pallasFieldFromWire(raw.sub(at + 32u64, 32u64)) ?: return Err(DecodeError.ActionEncoding)
+    val rk = pallasAffineFromWire(raw.sub(at + 64u64, 32u64), false) ?:
+      return Err(DecodeError.ActionEncoding)
+    val cm =
+      pallasFieldFromWire(raw.sub(at + 96u64, 32u64)) ?: return Err(DecodeError.ActionEncoding)
+    rows.push([anchor, cv[0], cv[1], nf, rk[0], rk[1], cm, spend, output, disabled])
+  }
+  Ok(rows)
+}
+
+private fun prepareActionProof(
+  raw: &Bytes, bundle: &ActionEffects, params: &OrchardHalo2Parameters, era: U8, ironwood: Bool
+): Result<OrchardProofEquation?, DecodeError> {
+  if (bundle.actions == 0u64) { return Ok(None) }
+  if (ironwood && era != 2u8) { return Err(DecodeError.ActionProof) }
+  var cursor = bundle.anchor + 32u64
+  val width = compactSize(raw, cursor)?
+  val at = takeSpan(raw, cursor, width)?
+  val expected = orchardHalo2ProofSize(bundle.actions)
+  if (cursor != bundle.signaturesStart || width < expected || (era != 0u8 && width != expected)) {
+    return Err(DecodeError.ActionProof)
+  }
+  val rows = orchardProofRows(raw, bundle, era, ironwood)?
+  val equation =
+    orchardProofEquation(raw.sub(at, width), rows, params, era) ?:
+    return Err(DecodeError.ActionProof)
+  Ok(Some(equation))
+}
+
+private fun readyOrchardProofParameters(
+  keys: &mut ShieldedProofKeys
+): Result<OrchardHalo2Parameters, DecodeError> {
+  val cached = keys.orchard.share()
+  if (cached != null) { return Ok(cached) }
+  val loaded =
+    loadOrchardHalo2ParametersWithParts(keys.orchardParts) ?: return Err(DecodeError.ActionProofKey)
+  keys = ShieldedProofKeys(keys.spend.share(), keys.output.share(), keys.sprout.share(),
+    Some(loaded.share()), keys.orchardBatchKey.share(), keys.orchardParts)
+  Ok(loaded)
+}
+
+private fun checkActionEquation(
+  equation: &OrchardProofEquation, params: &OrchardHalo2Parameters
+): Bool =
+  halo2CheckPreparedOpening(
+    equation.opening, params.generatorTable, params.u, params.w, equation.commitment
+  )
+
+fun verifyActionProofs(
+  raw: &Bytes, effects: &TxEffects, height: U64, keys: &mut ShieldedProofKeys
+): Result<U64, DecodeError> {
+  if (!hasHalo2Bundles(effects)) { return Ok(0u64) }
+  val params = readyOrchardProofParameters(keys)?
+  val era = orchardProofEra(height)
+  val orchard = prepareActionProof(raw, effects.orchard, params, era, false)?
+  if (orchard != null && !checkActionEquation(
+    orchard,
+    params
+  )) { return Err(DecodeError.ActionProof) }
+  val ironwood = prepareActionProof(raw, effects.ironwood, params, era, true)?
+  if (ironwood != null && !checkActionEquation(
+    ironwood,
+    params
+  )) { return Err(DecodeError.ActionProof) }
+  Ok(effects.orchard.actions + effects.ironwood.actions)
+}
+
+private fun orchardBatchEnd(start: U64, length: U64): U64 =
+  if (start >= length || length - start <= OrchardBatchLimit) { length }
+else { start + OrchardBatchLimit }
+
+law orchard_batch_end_in_range(start: U64, length: U64):
+  start >= length ||
+  (orchardBatchEnd(start, length) > start &&
+      orchardBatchEnd(start, length) <= length &&
+      orchardBatchEnd(start, length) - start <= OrchardBatchLimit)
+  proof by bv
+
+private data BlockActionProof(val bundle: ActionEffects, val ironwood: Bool)
+
+fun verifyBlockActionBatches(
+  raw: &Bytes, proofs: &Buf<DecodedTransaction>, height: U64,
+  keys: &mut ShieldedProofKeys, key: &Bytes
+): Result<Bool, DecodeError> {
+  // Hold bundle offsets first, and materialize only one batch of equations at a time.
+  var bundles = Buf<BlockActionProof>()
+  for (i in 0u64 until proofs.len) {
+    val effects = proofs[i].effects.share()
+    if (effects.orchard.actions != 0u64) {
+      bundles.push(BlockActionProof(effects.orchard, false))
+    }
+    if (effects.ironwood.actions != 0u64) {
+      bundles.push(BlockActionProof(effects.ironwood, true))
+    }
+  }
+  if (bundles.len == 0u64) { return Ok(true) }
+  val params = readyOrchardProofParameters(keys)?
+  val era = orchardProofEra(height)
+  // The secret is independent of peer inputs. Bind coefficients to all raw block
+  // bytes before checking any equation, including historical authorizing data.
+  val blockKey = if (bundles.len > 1u64) { blake2bKeyed(key, raw, 32u64) } else { Bytes() }
+  var start = 0u64
+  while (start < bundles.len) decreases (bundles.len - start) {
+    val end = orchardBatchEnd(start, bundles.len)
+    if (end == start + 1u64) {
+      val item = bundles[start].share()
+      val equation = prepareActionProof(raw, item.bundle, params, era, item.ironwood)?
+      if (equation == null || !checkActionEquation(equation, params)) {
+        return Err(DecodeError.ActionProof)
+      }
+    } else {
+      var sum = newOrchardBatchSum()
+      var message = Bytes.zeros(8u64)
+      for (i in start until end) {
+        val item = bundles[i].share()
+        val prepared = prepareActionProof(raw, item.bundle, params, era, item.ironwood)?
+        val equation = prepared ?: return Err(DecodeError.ActionProof)
+        val weight = if (i == start) { Fp.ONE } else {
+          message.storeLe64(0u64, i)
+          val hashed = blake2bKeyed(blockKey, message, 24u64)
+          orchardBatchWeight(hashed.loadLe64(0u64), hashed.loadLe64(8u64),
+            hashed.loadLe64(16u64))
+        }
+        if (!addOrchardBatchEquation(sum, equation, weight, params)) {
+          return Err(DecodeError.ActionProof)
+        }
+      }
+      if (!checkOrchardBatchSum(sum, params)) { return Err(DecodeError.ActionProof) }
+    }
+    start = end
+  }
+  Ok(true)
+}
