@@ -764,16 +764,18 @@ data Affine(val x: Array<U64, 5>, val y: Array<U64, 5>)
 
 enum PointError { NonCanonicalY, NotOnCurve, NegativeZero }
 
-// Decode a point (RFC 8032 §5.1.3); an error if enc is not the canonical encoding of a
-// curve point. Malformed input is rejected, never trapped on (SPEC-v3 §1.2).
-fun edDecode(enc: &Array<U8, 32>): Result<Affine, PointError> {
+// Strict mode uses RFC 8032 §5.1.3. Zcash permits noncanonical field encodings
+// and either sign bit for zero. Both modes reject points off the curve.
+private fun edDecodePoint(enc: &Array<U8, 32>, strict: Bool): Result<Affine, PointError> {
   val y = feFromBytes(enc)
-  // y < p: encoding it again must give back the low 255 bits
-  var chk = [0u8; 32]
-  feToBytes(chk, y)
-  var diff = chk[31] ^ (enc[31] & 127)
-  for (i in 0u32 until 31) { diff = diff | (chk[i] ^ enc[i]) }
-  if (diff != 0) { return Err(PointError.NonCanonicalY) }
+  if (strict) {
+    // y < p: encoding it again must give back the low 255 bits.
+    var chk = [0u8; 32]
+    feToBytes(chk, y)
+    var diff = chk[31] ^ (enc[31] & 127)
+    for (i in 0u32 until 31) { diff = diff | (chk[i] ^ enc[i]) }
+    if (diff != 0) { return Err(PointError.NonCanonicalY) }
+  }
   // x^2 = u / v with u = y^2 - 1, v = d y^2 + 1; candidate x = u v^3 (u v^7)^((p - 5) / 8)
   val yy = feSq(y)
   val u = feSub(yy, FE_ONE)
@@ -791,7 +793,7 @@ fun edDecode(enc: &Array<U8, 32>): Result<Affine, PointError> {
   var nz = 0u8
   for (i in 0u32 until 32) { nz = nz | xb[i] }
   val sign = enc[31] >> 7
-  if (nz == 0 && sign == 1) { return Err(PointError.NegativeZero) }
+  if (strict && nz == 0 && sign == 1) { return Err(PointError.NegativeZero) }
   if ((xb[0] & 1) != sign) { x = feNeg(x) }
   Ok(Affine(x, y))
 }
@@ -805,20 +807,84 @@ fun edEncode(out: &mut Array<U8, 32>, p: P2) {
   out[31] = out[31] | ((xb[0] & 1) << 7)
 }
 
-export fun ed25519_verify(pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes): Bool {
-  val a = edDecode(pk).ok() ?: return false
-  val s = [sig.loadLe64(32), sig.loadLe64(40), sig.loadLe64(48), sig.loadLe64(56)]
-  if (!scBelowL(s)) { return false }
+private fun edSignaturePoint(a: Affine, s: Array<U64, 4>,
+  pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes): P2 {
   var h = [0u8; 64]
   sha512Ram(h, sig, pk, msg)
   val k = scReduce([h.loadLe64(0), h.loadLe64(8), h.loadLe64(16), h.loadLe64(24),
     h.loadLe64(32), h.loadLe64(40), h.loadLe64(48), h.loadLe64(56)])
-  // [s]B - [k]A = [k](-A) + [s]B
   val nx = feNeg(a.x)
-  val r = edDoubleScalarMul(k, P3(nx, a.y, FE_ONE, feMul(nx, a.y)), s)
+  edDoubleScalarMul(k, P3(nx, a.y, FE_ONE, feMul(nx, a.y)), s)
+}
+
+private fun edSignatureScalar(sig: &Array<U8, 64>): Array<U64, 4> =
+  [sig.loadLe64(32), sig.loadLe64(40), sig.loadLe64(48), sig.loadLe64(56)]
+
+export fun ed25519_verify(pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes): Bool {
+  edVerifyEncoded(pk, sig, msg, true)
+}
+
+private fun edVerifyEncoded(
+  pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes, strict: Bool
+): Bool {
+  val s = edSignatureScalar(sig)
+  if (!scBelowL(s)) { return false }
+  val a = edDecodePoint(pk, strict).ok() ?: return false
+  val r = edSignaturePoint(a, s, pk, sig, msg)
   var enc = [0u8; 32]
   edEncode(enc, r)
   var diff = 0u8
   for (i in 0u32 until 32) { diff = diff | (enc[i] ^ sig[i]) }
   diff == 0
+}
+
+// Raw R blacklist from the pre-Canopy verifier.
+private const PreCanopyExcludedR: Array<U64, 48> = [
+  0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+  0x0000000000000001u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+  0xb027b2c28f95e826u64, 0xf098eff289f4c345u64, 0x3933c6d305acdfd5u64, 0x05fc536d880238b1u64,
+  0x4fd84d3d706a17c7u64, 0x0f67100d760b3cbau64, 0xc6cc392cfa53202au64, 0x7a03ac9277fdc74eu64,
+  0xb027b2c28f95e813u64, 0xf098eff289f4c345u64, 0x3933c6d305acdfd5u64, 0x85fc536d880238b1u64,
+  0x4fd84d3d706a17b4u64, 0x0f67100d760b3cbau64, 0xc6cc392cfa53202au64, 0xfa03ac9277fdc74eu64,
+  0xffffffffffffffecu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64,
+  0xffffffffffffffedu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64,
+  0xffffffffffffffeeu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64,
+  0xffffffffffffffd9u64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+  0xffffffffffffffdau64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+  0xffffffffffffffdbu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64
+]
+
+// Pre-Canopy zcashd used libsodium 1.0.15 semantics. This rejects an all-zero A,
+// reduces the challenge mod L, and compares the canonical result to raw R.
+export fun ed25519_verify_zcash_pre_canopy(
+  pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes
+): Bool {
+  if ((pk.loadLe64(0) | pk.loadLe64(8) | pk.loadLe64(16) | pk.loadLe64(24)) == 0u64) {
+    return false
+  }
+  val r = [sig.loadLe64(0), sig.loadLe64(8), sig.loadLe64(16), sig.loadLe64(24)]
+  for (i in 0u64 until 12u64) {
+    val offset = 4u64 * i
+    if (r[0] == PreCanopyExcludedR[offset] && r[1] == PreCanopyExcludedR[offset + 1u64] &&
+        r[2] == PreCanopyExcludedR[offset + 2u64] && r[3] == PreCanopyExcludedR[offset + 3u64]) {
+      return false
+    }
+  }
+  edVerifyEncoded(pk, sig, msg, false)
+}
+
+// ZIP 215 uses the original encodings in the challenge, permits reduced-y and
+// negative-zero encodings, and checks the relation after clearing the cofactor.
+export fun ed25519_verify_zip215(pk: &Array<U8, 32>, sig: &Array<U8, 64>, msg: &Bytes): Bool {
+  val s = edSignatureScalar(sig)
+  if (!scBelowL(s)) { return false }
+  val a = edDecodePoint(pk, false).ok() ?: return false
+  val r = edDecodePoint(sig.sub(0u64, 32u64), false).ok() ?: return false
+  val lhs = edSignaturePoint(a, s, pk, sig, msg)
+  // Scale (X:Y:Z) by Z so T = X*Y/Z in the extended coordinates.
+  val extended = P3(feMul(lhs.x, lhs.z), feMul(lhs.y, lhs.z), feSq(lhs.z), feMul(lhs.x, lhs.y))
+  val rExtended = P3(r.x, r.y, FE_ONE, feMul(r.x, r.y))
+  var difference = edToP2(edSub(extended, edToPN(rExtended)))
+  for (i in 0u64 until 3u64) { difference = edToP2(edDouble(difference)) }
+  feEq(difference.x, FE_ZERO) && feEq(difference.y, difference.z)
 }
