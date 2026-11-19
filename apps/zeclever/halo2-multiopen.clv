@@ -1,0 +1,145 @@
+package zeclever
+
+import crypto.Fp
+
+// A commitment is identified by its slot, even when two slots contain equal
+// points. A slot can represent a linear combination, such as the quotient h.
+data Halo2Polynomial(val start: U64, val terms: U64)
+data Halo2Query(val polynomial: U64, val point: Array<U64, 4>, val eval: Array<U64, 4>)
+data Halo2MultiOpening(
+  val point: Array<U64, 4>, val eval: Array<U64, 4>, val commitment: Buf<Halo2LinearTerm>
+)
+
+private data Halo2PointSets(
+  val points: Buf<Array<U64, 4>>, val pointIndices: Buf<U64>,
+  val order: Buf<U64>, val sets: Buf<U64>, val setIndices: Buf<U64>
+)
+
+private fun halo2PointIndex(points: &Buf<Array<U64, 4>>, point: Array<U64, 4>): U64 {
+  for (i in 0u64 until points.len) { if (Fp.eq(points[i], point)) { return i } }
+  points.len
+}
+
+private fun halo2SetIndex(sets: &Buf<U64>, mask: U64): U64 {
+  for (i in 0u64 until sets.len) { if (sets[i] == mask) { return i } }
+  sets.len
+}
+
+private fun halo2GroupQueries(queries: &Buf<Halo2Query>, polynomials: U64): Halo2PointSets? {
+  var points = Buf<Array<U64, 4>>()
+  var pointIndices = Buf<U64>.withCapacity(queries.len)
+  var order = Buf<U64>.withCapacity(polynomials)
+  var masks = Buf<U64>.zeros(polynomials)
+  for (i in 0u64 until queries.len) {
+    val query = queries[i].share()
+    if (query.polynomial >= polynomials) { return None }
+    val point = halo2PointIndex(points, query.point)
+    // The Orchard verifier has at most 64 distinct query points.
+    if (point >= 64u64) { return None }
+    if (point == points.len) { points.push(query.point) }
+    pointIndices.push(point)
+    val mask = masks[query.polynomial]
+    val bit = 1u64 << point
+    if ((mask & bit) != 0u64) { return None }
+    if (mask == 0u64) { order.push(query.polynomial) }
+    masks[query.polynomial] = mask | bit
+  }
+  var sets = Buf<U64>()
+  var setIndices = Buf<U64>.zeros(polynomials)
+  // Both point and set indices follow their first occurrence in query order.
+  for (i in 0u64 until order.len) {
+    val id = order[i]
+    val mask = masks[id]
+    val set = halo2SetIndex(sets, mask)
+    if (set == sets.len) { sets.push(mask) }
+    setIndices[id] = set
+  }
+  Some(Halo2PointSets(points, pointIndices, order, sets, setIndices))
+}
+
+private fun halo2QuotientEvaluation(
+  points: &Buf<Array<U64, 4>>, mask: U64, evals: &Buf<Array<U64, 4>>, offset: U64,
+  x: Array<U64, 4>, proofEval: Array<U64, 4>
+): Array<U64, 4>? {
+  var divisor = Fp.ONE
+  var interpolation = [0u64; 4]
+  for (i in 0u64 until points.len) {
+    if ((mask & (1u64 << i)) != 0u64) {
+      val point = points[i]
+      val difference = Fp.sub(x, point)
+      if (Fp.isZero(difference)) { return None }
+      divisor = Fp.mul(divisor, difference)
+      var denominator = difference
+      for (j in 0u64 until points.len) {
+        if (i != j && (mask & (1u64 << j)) != 0u64) {
+          denominator = Fp.mul(denominator, Fp.sub(point, points[j]))
+        }
+      }
+      interpolation =
+        Fp.add(interpolation, Fp.mul(evals[offset + i], halo2InvertScalar(denominator)))
+    }
+  }
+  // At x, r(x)/Z(x) = sum_i y_i / ((x-x_i) * product_{j!=i}(x_i-x_j)).
+  Some(Fp.sub(Fp.mul(proofEval, halo2InvertScalar(divisor)), interpolation))
+}
+
+// GWC folds evaluations in each common point set, then reduces all those
+// commitments and the quotient commitment to a single opening at x3.
+fun halo2ReadMultiOpening(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript, queries: &Buf<Halo2Query>,
+  polynomials: &Buf<Halo2Polynomial>, terms: &Buf<Halo2LinearTerm>
+): Halo2MultiOpening? {
+  if (queries.len == 0u64) { return None }
+  val groups = halo2GroupQueries(queries, polynomials.len)?
+  val x1 = halo2Squeeze(transcript)
+  val x2 = halo2Squeeze(transcript)
+  val count = groups.sets.len
+  val width = groups.points.len
+  var next = Buf<Array<U64, 4>>.withCapacity(count)
+  for (i in 0u64 until count) { next.push(Fp.ONE) }
+  var weights = Buf<Array<U64, 4>>.zeros(polynomials.len)
+  for (i in 0u64 until groups.order.len) {
+    val id = groups.order[groups.order.len - 1u64 - i]
+    val set = groups.setIndices[id]
+    weights[id] = next[set]
+    next[set] = Fp.mul(next[set], x1)
+  }
+  var evals = Buf<Array<U64, 4>>.zeros(count * width)
+  for (i in 0u64 until queries.len) {
+    val query = queries[i].share()
+    val slot = groups.setIndices[query.polynomial] * width + groups.pointIndices[i]
+    evals[slot] = Fp.add(evals[slot], Fp.mul(query.eval, weights[query.polynomial]))
+  }
+  val quotient = halo2ReadPoint(proof, cursor, transcript)?
+  val x3 = halo2Squeeze(transcript)
+  var setEvals = Buf<Array<U64, 4>>.withCapacity(count)
+  var evaluation = [0u64; 4]
+  for (i in 0u64 until count) {
+    val atX3 = halo2ReadScalar(proof, cursor, transcript)?
+    setEvals.push(atX3)
+    val correction =
+      halo2QuotientEvaluation(groups.points, groups.sets[i], evals, i * width, x3, atX3)?
+    evaluation = Fp.add(Fp.mul(evaluation, x2), correction)
+  }
+  val x4 = halo2Squeeze(transcript)
+  var power = Fp.ONE
+  for (i in 0u64 until count) {
+    val set = count - 1u64 - i
+    next[set] = power
+    power = Fp.mul(power, x4)
+    evaluation = Fp.add(Fp.mul(evaluation, x4), setEvals[i])
+  }
+  var result = Buf<Halo2LinearTerm>.withCapacity(terms.len + 1u64)
+  result.push(halo2VariableTerm(quotient, power))
+  for (i in 0u64 until groups.order.len) {
+    val id = groups.order[i]
+    val polynomial = polynomials[id]
+    if (polynomial.start > terms.len || polynomial.terms > terms.len - polynomial.start) { return None }
+    val weight = Fp.mul(weights[id], next[groups.setIndices[id]])
+    for (j in 0u64 until polynomial.terms) {
+      val term = terms[polynomial.start + j].share()
+      result.push(Halo2LinearTerm(term.point, Fp.mul(weight, term.scalar), term.keySlot))
+    }
+  }
+  Some(Halo2MultiOpening(x3, evaluation, result))
+}
