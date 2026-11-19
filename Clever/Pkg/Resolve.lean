@@ -296,6 +296,11 @@ partial def Env.expr (env : Env) : Expr → R Expr
   | .call p f as => return .call p (← env.name p f) (← as.mapM env.arg)
   | .tyCall p f ts as => return .tyCall p (← env.name p f) (← ts.mapM env.ty) (← as.mapM env.arg)
   | .methodCall p r m as => do
+    if m.startsWith "records<" && m.endsWith ">" then
+      -- The parser stores the record type in the built-in method's name.
+      let ty := ((m.drop 8).dropEnd 1).toString
+      let resolved ← env.dotted p ty
+      return .methodCall p (← env.expr r) s!"records<{resolved}>" (← as.mapM env.arg)
     -- a method call may name an extension function of a built-in type (`x.toStr()` on an
     -- F64, `s.trim()` on a String), which no type name in the text brings in
     modify (·.push ("$" ++ m))
