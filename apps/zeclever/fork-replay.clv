@@ -1,0 +1,699 @@
+package zeclever
+
+import std.*
+
+private const UndoWindow: U64 = 128u64
+
+private fun undoSlot(height: U64): U64 = height % UndoWindow
+
+law recent_undo_slots_distinct(higher: U64, lower: U64):
+  higher <= lower || higher - lower >= UndoWindow || undoSlot(higher) != undoSlot(lower)
+  proof by bv
+
+data ForkReplay(val canonical: AccountingReplay, val archived: U64, val reorganizations: U64)
+
+data ActiveFork(
+  val chain: AccountingChain, val changes: U64, val recent: Buf<AccountingUndo?>
+)
+data ForkArchive(val index: HeaderIndex, val offsets: Buf<U64>, val active: ActiveFork)
+
+private fun emptyRecentUndo(): Buf<AccountingUndo?> {
+  var ring = Buf<AccountingUndo?>.withCapacity(UndoWindow)
+  for (i in 0u64 until UndoWindow) { ring.push(None) }
+  ring
+}
+
+private fun emptyForkArchive(k0: U64, k1: U64): ForkArchive =
+  ForkArchive(emptyHeaderIndex(k0, k1), Buf<U64>(),
+    ActiveFork(newAccountingChain(k0, k1), 0u64, emptyRecentUndo()))
+
+private fun replaceActiveFork(active: &mut ActiveFork, replacement: ActiveFork) {
+  active = replacement
+}
+
+private fun rememberForkUndo(recent: &mut Buf<AccountingUndo?>, undo: AccountingUndo) {
+  val slot = undoSlot(undo.prior.height)
+  recent[slot] = Some(undo)
+}
+
+private fun <S: Store> archivedTransition(
+  store: &mut S, log: &Log, chain: &mut AccountingChain, offset: U64,
+  expected: IndexedHeaderHash, raw: &mut Buf<U8>
+): Result<AccountingUndo, DecodeError> {
+  val next = readJournalBlock(store, log, offset, raw)?
+  val hash = sha256d(raw.sub(0u64, HeaderBytes))
+  if (indexedHeaderHash(hash.sub(0u64, 32u64), 0u64) != expected) {
+    return Err(DecodeError.Journal)
+  }
+  val checked = connectAccounting(raw, chain)
+  when (checked) {
+    is Err -> Err(DecodeError.Journal)
+    is Ok -> Ok(checked.value.share())
+  }
+}
+
+private fun <S: Store> replayForkParent(
+  store: &mut S, log: &Log, archive: &ForkArchive, parent: U64, k0: U64, k1: U64,
+  recent: &mut Buf<AccountingUndo?>
+): Result<AccountingChain, DecodeError> {
+  var chain = newAccountingChain(k0, k1)
+  if (parent >= archive.offsets.len) { return Err(DecodeError.Journal) }
+  val depth = archive.index.entries[parent].height + 1u64
+  var path = Buf<U64>.withCapacity(depth)
+  var current: U64? = Some(parent)
+  for (i in 0u64 until depth) {
+    val id = current ?: return Err(DecodeError.Journal)
+    if (id >= archive.offsets.len) { return Err(DecodeError.Journal) }
+    path.push(id)
+    current = archive.index.entries[id].parent
+  }
+  if (current != null) { return Err(DecodeError.Journal) }
+  var raw = Bytes()
+  for (i in 0u64 until path.len) {
+    val id = path[path.len - 1u64 - i]
+    val undo = archivedTransition(
+      store,
+      log,
+      chain,
+      archive.offsets[id],
+      archive.index.entries[id].hash,
+      raw
+    )?
+    rememberForkUndo(recent, undo)
+  }
+  val batchKey = archive.active.chain.proofKeys.orchardBatchKey.share()
+  setOrchardBatchKey(chain.proofKeys, batchKey)
+  setOrchardParts(chain.proofKeys, archive.active.chain.proofKeys.orchardParts)
+  Ok(chain)
+}
+
+private fun recentDisconnectPath(
+  index: &HeaderIndex, recent: &Buf<AccountingUndo?>, best: U64, plan: &HeaderFork
+): Buf<U64>? {
+  var path = Buf<U64>.withCapacity(plan.disconnect)
+  var tip = best
+  for (i in 0u64 until plan.disconnect) {
+    val entry = index.entries[tip]
+    val slot = recent[undoSlot(entry.height)].share()
+    val undo = slot ?: return None
+    if (undo.prior.height != entry.height ||
+        indexedHeaderHash(undo.block.sub(0u64, 32u64), 0u64) != entry.hash) { return None }
+    path.push(tip)
+    tip = entry.parent ?: return None
+  }
+  if (tip != plan.common) { return None }
+  Some(path)
+}
+
+private fun rewindFork(
+  archive: &mut ForkArchive, detached: &Buf<U64>
+): Result<Bool, DecodeError> {
+  for (i in 0u64 until detached.len) {
+    val height = archive.index.entries[detached[i]].height
+    val slot = archive.active.recent[undoSlot(height)].share()
+    val undo = slot ?: return Err(DecodeError.Journal)
+    if (disconnectAccounting(archive.active.chain, undo) is Err) { return Err(DecodeError.Journal) }
+  }
+  Ok(true)
+}
+
+private fun <S: Store> restoreFork(
+  store: &mut S, log: &Log, archive: &mut ForkArchive, detached: &Buf<U64>,
+  additions: &Buf<AccountingUndo>
+): Result<Bool, DecodeError> {
+  for (i in 0u64 until additions.len) {
+    val undo = additions[additions.len - 1u64 - i].share()
+    if (disconnectAccounting(archive.active.chain, undo) is Err) { return Err(DecodeError.Journal) }
+  }
+  var raw = Bytes()
+  for (i in 0u64 until detached.len) {
+    val id = detached[detached.len - 1u64 - i]
+    val offset = archive.offsets[id]
+    val hash = archive.index.entries[id].hash
+    val restored = archivedTransition(store, log, archive.active.chain, offset, hash, raw)?
+  }
+  Ok(true)
+}
+
+private fun <S: Store> stageRecentFork(
+  store: &mut S, log: &Log, archive: &mut ForkArchive, path: &Buf<U64>,
+  raw: &Bytes, additions: &mut Buf<AccountingUndo>
+): Result<Bool, DecodeError> {
+  var stored = Bytes()
+  for (i in 0u64 until path.len) {
+    val id = path[i]
+    val offset = archive.offsets[id]
+    val hash = archive.index.entries[id].hash
+    val undo = archivedTransition(store, log, archive.active.chain, offset, hash, stored)?
+    additions.push(undo)
+  }
+  val candidate = connectAccounting(raw, archive.active.chain)?
+  additions.push(candidate)
+  Ok(true)
+}
+
+private fun incrementForkChanges(changes: &mut U64) {
+  changes = changes + 1u64
+}
+
+// The active ledger is loaned to the side branch while this synchronous call runs.
+// Only the archive commit and the cumulative-work decision can publish that branch.
+private fun <S: Store> applyRecentFork(
+  store: &mut S, log: &mut Log, archive: &mut ForkArchive, detached: &Buf<U64>,
+  path: &Buf<U64>, raw: &Bytes, persist: Bool, wins: Bool
+): Result<Bool, DecodeError> {
+  val rewound = rewindFork(archive, detached)?
+  var additions = Buf<AccountingUndo>.withCapacity(path.len + 1u64)
+  val staged = stageRecentFork(store, log, archive, path, raw, additions)
+  if (staged is Err) {
+    // An archived transition failure is fatal. The input candidate's consensus
+    // failure leaves the staged parent intact and can be rolled back normally.
+    if (staged.error == DecodeError.Journal) { return Err(DecodeError.Journal) }
+    val restored = restoreFork(store, log, archive, detached, additions)?
+    return Err(staged.error)
+  }
+  if (!wins) {
+    val restored = restoreFork(store, log, archive, detached, additions)?
+  }
+  if (persist && (!log.append(store, raw) || !log.commit(store))) {
+    if (wins) { val restored = restoreFork(store, log, archive, detached, additions)? }
+    return Err(DecodeError.Journal)
+  }
+  if (wins) {
+    for (i in 0u64 until additions.len) {
+      rememberForkUndo(archive.active.recent, additions[i].share())
+    }
+    incrementForkChanges(archive.active.changes)
+  }
+  Ok(true)
+}
+
+private fun <S: Store> applyOtherFork(
+  store: &mut S, log: &mut Log, archive: &mut ForkArchive, entry: &HeaderIndexEntry,
+  raw: &Bytes, persist: Bool, k0: U64, k1: U64
+): Result<Bool, DecodeError> {
+  val best = archive.index.best ?: return Err(DecodeError.Journal)
+  val parent = entry.parent ?: return Err(DecodeError.HeaderLink)
+  val wins = greaterChainwork(entry.work, archive.index.entries[best].work)
+  val plan = findHeaderForkWithin(archive.index, best, parent, UndoWindow)
+  if (plan != null) {
+    val detached = recentDisconnectPath(archive.index, archive.active.recent, best, plan)
+    if (detached != null) {
+      return applyRecentFork(store, log, archive, detached, plan.connect, raw, persist, wins)
+    }
+  }
+  var recent = emptyRecentUndo()
+  var staged = replayForkParent(store, log, archive, parent, k0, k1, recent)?
+  val undo = connectAccounting(raw, staged)?
+  if (persist && (!log.append(
+    store,
+    raw
+  ) || !log.commit(store))) { return Err(DecodeError.Journal) }
+  if (wins) {
+    rememberForkUndo(recent, undo)
+    val count = archive.active.changes + 1u64
+    replaceActiveFork(archive.active, ActiveFork(staged, count, recent))
+  }
+  Ok(true)
+}
+
+const MaxBlockBatch: U64 = 8u64
+
+private data StagedBlock(val offset: U64, val header: HeaderIndexEntry, val undo: AccountingUndo)
+
+private fun extendsActiveArchive(archive: &ForkArchive, raw: &Bytes): Bool {
+  val tip = archive.active.chain.position.tip
+  archive.index.best == null || equalHash(tip.sub(0u64, 32u64), raw.sub(4u64, 32u64))
+}
+
+private fun activeWork(index: &HeaderIndex): Array<U64, 5> {
+  val best = index.best
+  if (best == null) { [0; 5] } else { index.entries[best].work }
+}
+
+private fun connectCanonicalBlock(
+  chain: &mut AccountingChain, raw: &Bytes, parent: U64?, offset: U64, previous: &Array<U64, 5>
+): Result<StagedBlock, DecodeError> {
+  if (raw.len <= HeaderBytes || raw.len > MaxTransactionBytes) { return Err(DecodeError.BlockFrame) }
+  val bits = raw.loadLe32(104u64)
+  val proof = blockProof(bits)?
+  // Accounting verifies the header, proof of work and contextual difficulty
+  // against the active ledger. Its checked hash also identifies the index entry.
+  val undo = connectAccounting(raw, chain)?
+  val hash = indexedHeaderHash(undo.block.sub(0u64, 32u64), 0u64)
+  var work = previous
+  addChainwork(work, proof)
+  val header = HeaderIndexEntry(hash, parent, undo.prior.height, raw.loadLe32(100u64), bits, work)
+  Ok(StagedBlock(offset, header, undo))
+}
+
+private fun publishCanonicalBlock(archive: &mut ForkArchive, block: &StagedBlock) {
+  val id = saveVerifiedHeader(archive.index, block.header)
+  archive.offsets.push(block.offset)
+  rememberForkUndo(archive.active.recent, block.undo.share())
+}
+
+// Each header enters the index only after its full block transition succeeds
+// against its own parent and the journal records the candidate.
+fun <S: Store> archiveForkBlock(
+  store: &mut S, log: &mut Log, archive: &mut ForkArchive, raw: &Bytes,
+  recovered: U64?, k0: U64, k1: U64
+): Result<Bool, DecodeError> {
+  if (raw.len <= HeaderBytes || raw.len > MaxTransactionBytes) { return Err(DecodeError.BlockFrame) }
+  if (archive.index.entries.len != archive.offsets.len) { return Err(DecodeError.Journal) }
+  val offset = if (recovered == null) { log.end } else { recovered }
+  val persist = recovered == null
+  if (extendsActiveArchive(archive, raw)) {
+    val work = activeWork(archive.index)
+    val parent = archive.index.best
+    val block = connectCanonicalBlock(archive.active.chain, raw, parent, offset, work)?
+    if (persist && (!log.append(store, raw) || !log.commit(store))) {
+      val reverted = disconnectAccounting(archive.active.chain, block.undo)
+      return Err(DecodeError.Journal)
+    }
+    publishCanonicalBlock(archive, block)
+  } else {
+    val prepared = prepareHeader(archive.index, raw.sub(0u64, HeaderBytes))?
+    val entry = when (prepared) {
+      is PreparedHeader.Existing -> { return Ok(false) }
+      is PreparedHeader.Candidate -> prepared.entry
+    }
+    val applied = applyOtherFork(store, log, archive, entry, raw, persist, k0, k1)?
+    val id = saveVerifiedHeader(archive.index, entry)
+    archive.offsets.push(offset)
+  }
+  Ok(true)
+}
+
+// Only the accounting view changes while the batch is being validated. Header
+// IDs are assigned in append order and remain private until the commit succeeds.
+private fun <S: Store> stageCanonicalBatch(
+  store: &mut S, log: &mut Log, archive: &mut ForkArchive, blocks: &Buf<Bytes>,
+  staged: &mut Buf<StagedBlock>
+): Result<Bool, DecodeError> {
+  var parent = archive.index.best
+  var work = activeWork(archive.index)
+  val base = archive.index.entries.len
+  for (i in 0u64 until blocks.len) {
+    val raw = blocks[i].share()
+    val block = connectCanonicalBlock(archive.active.chain, raw, parent, log.end, work)?
+    work = block.header.work
+    staged.push(block)
+    if (!log.append(store, raw)) { return Err(DecodeError.Journal) }
+    parent = Some(base + i)
+  }
+  Ok(true)
+}
+
+private fun discardCanonicalBatch(
+  log: &mut Log, chain: &mut AccountingChain, staged: &Buf<StagedBlock>
+): Result<Bool, DecodeError> {
+  for (i in 0u64 until staged.len) {
+    val at = staged.len - 1u64 - i
+    if (disconnectAccounting(chain, staged[at].undo) is Err) { return Err(DecodeError.Journal) }
+  }
+  log = log.copy(end = log.committed)
+  Ok(true)
+}
+
+fun <S: Store> archiveForkBatch(
+  store: &mut S, log: &mut Log, archive: &mut ForkArchive, blocks: &Buf<Bytes>, k0: U64, k1: U64
+): Result<Bool, DecodeError> {
+  if (blocks.len == 0u64) { return Ok(false) }
+  if (blocks.len > MaxBlockBatch) { return Err(DecodeError.BlockFrame) }
+  if (archive.index.entries.len != archive.offsets.len || log.end != log.committed) {
+    return Err(DecodeError.Journal)
+  }
+  val first = blocks[0u64].share()
+  if (first.len <= HeaderBytes || first.len > MaxTransactionBytes) { return Err(DecodeError.BlockFrame) }
+  // Fork choice may move the active branch halfway through this run. Leave
+  // each candidate on the normal per-block publication path in that case.
+  if (!extendsActiveArchive(archive, first)) {
+    for (i in 0u64 until blocks.len) {
+      val accepted = archiveForkBlock(store, log, archive, blocks[i], None, k0, k1)?
+    }
+    return Ok(true)
+  }
+  var staged = Buf<StagedBlock>.withCapacity(blocks.len)
+  val result = stageCanonicalBatch(store, log, archive, blocks, staged)
+  if (result is Err) {
+    val discarded = discardCanonicalBatch(log, archive.active.chain, staged)?
+    return Err(result.error)
+  }
+  if (!log.commit(store)) {
+    val discarded = discardCanonicalBatch(log, archive.active.chain, staged)?
+    return Err(DecodeError.Journal)
+  }
+  for (i in 0u64 until staged.len) {
+    publishCanonicalBlock(archive, staged[i])
+  }
+  Ok(true)
+}
+
+fun <S: Store> recoverForkArchive(
+  store: &mut S, log: &mut Log, k0: U64, k1: U64
+): Result<ForkArchive, DecodeError> {
+  var archive = emptyForkArchive(k0, k1)
+  var raw = Bytes()
+  var offset = 0u64
+  while (offset < log.committed) decreases (log.committed - offset) {
+    val after = readJournalBlock(store, log, offset, raw)?
+    val accepted = archiveForkBlock(store, log, archive, raw, Some(offset), k0, k1)?
+    if (!accepted) { return Err(DecodeError.Journal) }
+    offset = after
+  }
+  Ok(archive)
+}
+
+private fun auditRecoveredFork(archive: &ForkArchive): Result<LedgerAudit, DecodeError> {
+  val best = archive.index.best ?: return Err(DecodeError.Truncated)
+  auditLedger(archive.active.chain, archive.index.entries[best].work)
+}
+
+fun <S: Store> auditForkArchive(
+  store: &mut S, base: &Bytes, k0: U64, k1: U64
+): Result<LedgerAudit, DecodeError> {
+  var log = openAccountingJournalReadOnly(store, base)?
+  val recovered = recoverForkArchive(store, log, k0, k1)
+  log.close(store)
+  val archive = recovered?
+  auditRecoveredFork(archive)
+}
+
+private partial fun runForkReplay(
+  inp: &mut In, fs: &mut Fs, clock: &mut Clock, log: &mut Log, k0: U64, k1: U64
+): Result<ForkReplay, DecodeError> {
+  var archive = recoverForkArchive(fs, log, k0, k1)?
+  var reader = bufReaderWith(0u64, 65536u64)
+  var prefix = Bytes.withCapacity(8u64)
+  var raw = Bytes()
+  while (true) {
+    val got = readBlockFrame(reader, inp, prefix, raw)?
+    if (!got) { break }
+    val onTime = checkHeaderWallTime(raw, clock.wallNow() / 1000000000u64)?
+    val accepted = archiveForkBlock(fs, log, archive, raw, None, k0, k1)?
+  }
+  if (archive.active.chain.position.height == 0u64) { return Err(DecodeError.Truncated) }
+  Ok(ForkReplay(
+    accountingSummary(archive.active.chain),
+    archive.offsets.len,
+    archive.active.changes
+  ))
+}
+
+partial fun replayForks(
+  inp: &mut In, fs: &mut Fs, clock: &mut Clock, base: &Bytes, k0: U64, k1: U64
+): Result<ForkReplay, DecodeError> {
+  var log = openAccountingJournal(fs, base)?
+  val outcome = runForkReplay(inp, fs, clock, log, k0, k1)
+  log.close(fs)
+  outcome
+}
+
+private fun sameReplay(a: &AccountingReplay, b: &AccountingReplay): Bool {
+  if (a.blocks != b.blocks || a.utxos != b.utxos || a.fees != b.fees ||
+      a.monetary.nsm != b.monetary.nsm ||
+      !equalHash(a.tip.sub(0u64, 32u64), b.tip.sub(0u64, 32u64))) {
+    return false
+  }
+  for (i in 0u64 until 6u64) {
+    if (a.monetary.balances[i] != b.monetary.balances[i]) { return false }
+  }
+  true
+}
+
+private fun sameEarlyLedger(a: &AccountingChain, b: &AccountingChain): Bool {
+  if (!sameReplay(accountingSummary(a), accountingSummary(b))) { return false }
+  val keys = a.view.keyList()
+  for (i in 0u64 until keys.len) {
+    val left = a.view.get(keys[i]) ?: return false
+    val right = b.view.get(keys[i]) ?: return false
+    if (left.value != right.value || left.height != right.height ||
+        left.coinbase != right.coinbase || left.script != right.script) { return false }
+  }
+  for (i in 0u64 until ContextSize) {
+    if (a.times[i] != b.times[i]) { return false }
+    for (j in 0u64 until 4u64) {
+      if (a.targets[i * 4u64 + j] != b.targets[i * 4u64 + j]) { return false }
+    }
+  }
+  true
+}
+
+private fun recentForkVector(blocks: &Buf<Bytes>): Result<Bool, DecodeError> {
+  val base = b"recent-fork"
+  var disk = memDisk(0xffffffffffffffffu64)
+  var log = openAccountingJournal(disk, base)?
+  var archive = emptyForkArchive(11u64, 13u64)
+  for (i in 0u64 until blocks.len) {
+    val accepted = archiveForkBlock(disk, log, archive, blocks[i], None, 11u64, 13u64)?
+    if (!accepted) { return Ok(false) }
+  }
+
+  // Use archived mainnet blocks as transitions. The independent header DAG
+  // fixture exercises branch selection with distinct tips and chainwork.
+  val best = archive.index.best ?: return Ok(false)
+  val plan = findHeaderForkWithin(archive.index, best, 7u64, 4u64) ?: return Ok(false)
+  val detached = recentDisconnectPath(archive.index, archive.active.recent, best, plan) ?:
+    return Ok(false)
+  if (detached.len != 4u64 || detached[0u64] != best || detached[3u64] != 8u64) {
+    return Ok(false)
+  }
+  if (findHeaderForkWithin(archive.index, best, 7u64, 3u64) != null) { return Ok(false) }
+  var replayUndos = emptyRecentUndo()
+  val expected = replayForkParent(disk, log, archive, best, 11u64, 13u64, replayUndos)?
+  var side = Buf<U64>()
+  side.push(8u64)
+  side.push(9u64)
+  val candidate = blocks[10u64].share()
+  var invalid = candidate.share()
+  invalid[invalid.len - 1u64] = invalid[invalid.len - 1u64] ^ 1u8
+
+  val originalCommit = log.committed
+  val bad = applyRecentFork(disk, log, archive, detached, side, invalid, true, true)
+  if (bad is Ok || !sameEarlyLedger(archive.active.chain, expected) ||
+      log.committed != originalCommit || archive.active.changes != 0u64) { return Ok(false) }
+  val losing = applyRecentFork(disk, log, archive, detached, side, candidate, false, false)?
+  if (!losing || !sameEarlyLedger(archive.active.chain, expected) ||
+      log.committed != originalCommit || archive.active.changes != 0u64) { return Ok(false) }
+
+  var fault = MemDisk(disk.names.share(), disk.files.share(), disk.live.share(), 0u64, 0u64)
+  var faultLog = openAccountingJournal(fault, base)?
+  val interrupted = applyRecentFork(fault, faultLog, archive, detached, side, candidate, true, true)
+  if (!(interrupted is Err) || !sameEarlyLedger(archive.active.chain, expected) ||
+      faultLog.committed != originalCommit || archive.active.changes != 0u64) { return Ok(false) }
+  var restarted = fault.restarted()
+  var recoveredLog = openAccountingJournal(restarted, base)?
+  val recovered = recoverForkArchive(restarted, recoveredLog, 11u64, 13u64)?
+  if (!sameEarlyLedger(recovered.active.chain, expected)) { return Ok(false) }
+
+  val expectedShorter =
+    replayForkParent(disk, log, archive, 10u64, 11u64, 13u64, replayUndos)?
+  val winning = applyRecentFork(disk, log, archive, detached, side, candidate, false, true)?
+  if (!winning || archive.active.changes != 1u64 ||
+      !sameEarlyLedger(archive.active.chain, expectedShorter)) { return Ok(false) }
+  val shorter = findHeaderForkWithin(archive.index, 10u64, 7u64, 3u64) ?: return Ok(false)
+  val shorterPath = recentDisconnectPath(archive.index, archive.active.recent, 10u64, shorter) ?:
+    return Ok(false)
+  val rewound = rewindFork(archive, shorterPath)?
+  val common = replayForkParent(disk, log, archive, 7u64, 11u64, 13u64, replayUndos)?
+  Ok(rewound && sameEarlyLedger(archive.active.chain, common))
+}
+
+private fun reversibleAccountingVector(blocks: &Buf<Bytes>): Result<Bool, DecodeError> {
+  var chain = newAccountingChain(19u64, 37u64)
+  var undos = Buf<AccountingUndo>.withCapacity(blocks.len)
+  for (i in 0u64 until blocks.len) {
+    val undo = connectAccounting(blocks[i], chain)?
+    undos.push(undo)
+  }
+  val tip = accountingSummary(chain)
+  val stale = disconnectAccounting(chain, undos[0u64])
+  if (stale is Ok || !sameReplay(tip, accountingSummary(chain))) { return Ok(false) }
+  for (i in 0u64 until undos.len) {
+    val reverted = disconnectAccounting(chain, undos[undos.len - 1u64 - i])?
+  }
+  if (!sameReplay(accountingSummary(chain), accountingSummary(newAccountingChain(19u64, 37u64)))) {
+    return Ok(false)
+  }
+  for (i in 0u64 until ContextSize) {
+    if (chain.times[i] != 0u32) { return Ok(false) }
+    for (j in 0u64 until 4u64) {
+      if (chain.targets[4u64 * i + j] != 0u64) { return Ok(false) }
+    }
+  }
+  for (i in 0u64 until blocks.len - 1u64) {
+    val undo = connectAccounting(blocks[i], chain)?
+  }
+  var changed = blocks[blocks.len - 1u64].share()
+  changed[changed.len - 1u64] = changed[changed.len - 1u64] ^ 1u8
+  val prior = accountingSummary(chain)
+  val invalid = connectAccounting(changed, chain)
+  if (invalid is Ok || !sameReplay(prior, accountingSummary(chain))) { return Ok(false) }
+  val reapplied = connectAccounting(blocks[blocks.len - 1u64], chain)?
+  Ok(sameReplay(tip, accountingSummary(chain)))
+}
+
+private fun crashForkArchiveVector(blocks: &Buf<Bytes>): Result<Bool, DecodeError> {
+  val base = b"fork-test"
+  val before = blocks.len - 1u64
+  var source = memDisk(0xffffffffffffffffu64)
+  var log = openAccountingJournal(source, base)?
+  var archive = emptyForkArchive(3u64, 5u64)
+  for (i in 0u64 until before) {
+    val accepted = archiveForkBlock(source, log, archive, blocks[i], None, 3u64, 5u64)?
+    if (!accepted) { return Ok(false) }
+  }
+  val existing = accountingSummary(archive.active.chain)
+  val oldBest = archive.index.best
+  val oldCommit = log.committed
+  val valid = blocks[before].share()
+  val digest = sha256d(valid.sub(0u64, HeaderBytes))
+  val hash = indexedHeaderHash(digest.sub(0u64, 32u64), 0u64)
+  var changed = valid.share()
+  changed[changed.len - 1u64] = changed[changed.len - 1u64] ^ 1u8
+  val rejected = archiveForkBlock(source, log, archive, changed, None, 3u64, 5u64)
+  if (rejected is Ok || archive.index.byHash.get(hash) != null ||
+      archive.index.best != oldBest || archive.index.entries.len != before ||
+      archive.offsets.len != before || log.committed != oldCommit ||
+      !sameReplay(existing, accountingSummary(archive.active.chain))) {
+    return Ok(false)
+  }
+  var recent = emptyRecentUndo()
+  val staged = replayForkParent(source, log, archive, before - 2u64, 3u64, 5u64, recent)?
+  if (staged.position.height != before - 1u64) { return Ok(false) }
+  val full = blocks[before].len + logHeader
+  // Complete the record, create the pointer temporary, write it, then rename.
+  val cuts = [0u64, 1u64, logHeader, full - 1u64, full, full + 1u64, full + logPtrSize,
+    full + logPtrSize + 1u64, full + logPtrSize + 2u64]
+  for (i in 0u64 until 9u64) {
+    var disk =
+      MemDisk(source.names.share(), source.files.share(), source.live.share(), cuts[i], 0u64)
+    var stream = openAccountingJournal(disk, base)?
+    var running = recoverForkArchive(disk, stream, 3u64, 5u64)?
+    val interrupted = archiveForkBlock(disk, stream, running, blocks[before], None, 3u64, 5u64)
+    var recovered = disk.restarted()
+    var pointer = openAccountingJournal(recovered, base)?
+    var restarted = recoverForkArchive(recovered, pointer, 3u64, 5u64)?
+    val kept = restarted.offsets.len
+    if (i == 8u64) {
+      if (kept != blocks.len || restarted.active.chain.position.height != blocks.len) { return Ok(false) }
+    } else {
+      // The power-loss model can report success for changes it discarded.
+      // Verify the running view when the store actually reports an error.
+      if (i < 5u64 && interrupted is Ok) { return Ok(false) }
+      if (interrupted is Err && (running.index.byHash.get(hash) != null ||
+          running.index.best != oldBest || running.index.entries.len != before ||
+          running.offsets.len != before || stream.committed != oldCommit ||
+          !sameReplay(existing, accountingSummary(running.active.chain)))) { return Ok(false) }
+      if (kept != before || !sameReplay(existing, accountingSummary(restarted.active.chain))) {
+        return Ok(false)
+      }
+      val retry = archiveForkBlock(recovered, pointer, restarted, blocks[before], None, 3u64, 5u64)?
+      if (!retry || restarted.offsets.len != blocks.len) { return Ok(false) }
+    }
+    val duplicate =
+      archiveForkBlock(recovered, pointer, restarted, blocks[before], None, 3u64, 5u64)?
+    if (duplicate || restarted.offsets.len != blocks.len || restarted.active.changes != 0u64) {
+      return Ok(false)
+    }
+  }
+  Ok(true)
+}
+
+private fun canonicalBatchVectors(blocks: &Buf<Bytes>): Result<Bool, DecodeError> {
+  val base = b"batch-test"
+  val split = 6u64
+  var disk = memDisk(0xffffffffffffffffu64)
+  var log = openAccountingJournal(disk, base)?
+  var archive = emptyForkArchive(17u64, 23u64)
+  var first = Buf<Bytes>()
+  var second = Buf<Bytes>()
+  for (i in 0u64 until split) {
+    first.push(blocks[i].share())
+    second.push(blocks[split + i].share())
+  }
+  val accepted = archiveForkBatch(disk, log, archive, first, 17u64, 23u64)?
+  if (!accepted || archive.offsets.len != split) { return Ok(false) }
+  val prior = log.committed
+  val summary = accountingSummary(archive.active.chain)
+  val best = archive.index.best
+
+  var invalid = second.share()
+  var damaged = invalid[1u64].share()
+  damaged[damaged.len - 1u64] = damaged[damaged.len - 1u64] ^ 1u8
+  invalid[1u64] = damaged
+  val rejected = archiveForkBatch(disk, log, archive, invalid, 17u64, 23u64)
+  if (rejected is Ok || log.end != prior || log.committed != prior ||
+      archive.index.best != best || archive.offsets.len != split ||
+      !sameReplay(summary, accountingSummary(archive.active.chain))) { return Ok(false) }
+
+  var bytes = 0u64
+  for (i in 0u64 until second.len) { bytes = bytes + logHeader + second[i].len }
+  val cuts = [0u64, second[0u64].len + logHeader, bytes - 1u64, bytes,
+    bytes + 1u64, bytes + logPtrSize + 1u64, bytes + logPtrSize + 2u64]
+  for (i in 0u64 until 7u64) {
+    var power = MemDisk(disk.names.share(), disk.files.share(), disk.live.share(), cuts[i], 0u64)
+    var open = openAccountingJournal(power, base)?
+    var current = recoverForkArchive(power, open, 17u64, 23u64)?
+    val interrupted = archiveForkBatch(power, open, current, second, 17u64, 23u64)
+    if (interrupted is Err && (open.end != prior || current.offsets.len != split ||
+        !sameEarlyLedger(current.active.chain, archive.active.chain))) { return Ok(false) }
+    var restarted = power.restarted()
+    var visible = openAccountingJournal(restarted, base)?
+    val recovered = recoverForkArchive(restarted, visible, 17u64, 23u64)?
+    val expected = if (i == 6u64) { blocks.len } else { split }
+    if (recovered.offsets.len != expected || recovered.active.chain.position.height != expected) {
+      return Ok(false)
+    }
+  }
+
+  val advanced = archiveForkBatch(disk, log, archive, second, 17u64, 23u64)?
+  var separate = memDisk(0xffffffffffffffffu64)
+  var linear = openAccountingJournal(separate, base)?
+  var reference = emptyForkArchive(17u64, 23u64)
+  for (i in 0u64 until blocks.len) {
+    val added = archiveForkBlock(separate, linear, reference, blocks[i], None, 17u64, 23u64)?
+    if (!added) { return Ok(false) }
+  }
+  val batchAudit = auditRecoveredFork(archive)?
+  val linearAudit = auditRecoveredFork(reference)?
+  val beforeAudit = disk.used
+  val reopenedAudit = auditForkArchive(disk, base, 0u64, 7u64)?
+  if (disk.used != beforeAudit || batchAudit.receipt != linearAudit.receipt ||
+      batchAudit.receipt != reopenedAudit.receipt) {
+    return Ok(false)
+  }
+  val rawArchive = logPath(base, b".log")
+  val pointer = logPath(base, b".ptr")
+  Ok(advanced && log.committed == linear.committed &&
+      disk.used + (blocks.len - 2u64) * (logPtrSize + 2u64) ==
+      separate.used + logHeader + second[0u64].len &&
+      disk.contents(rawArchive) == separate.contents(rawArchive) &&
+      disk.contents(pointer) == separate.contents(pointer) &&
+      sameEarlyLedger(archive.active.chain, reference.active.chain) &&
+      archive.index.entries[blocks.len - 1u64].work ==
+      reference.index.entries[blocks.len - 1u64].work)
+}
+
+partial fun reversibleForkReplayVectors(inp: &mut In): Result<Bool, DecodeError> {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var prefix = Bytes.withCapacity(8u64)
+  var raw = Bytes()
+  var blocks = Buf<Bytes>()
+  for (i in 0u64 until 12u64) {
+    val got = readBlockFrame(reader, inp, prefix, raw)?
+    if (!got) { return Ok(false) }
+    blocks.push(raw.share())
+  }
+  val extra = readBlockFrame(reader, inp, prefix, raw)?
+  if (extra) { return Ok(false) }
+  val reversible = reversibleAccountingVector(blocks)?
+  if (!reversible) { return Ok(false) }
+  val crashes = crashForkArchiveVector(blocks)?
+  if (!crashes) { return Ok(false) }
+  val recent = recentForkVector(blocks)?
+  if (!recent) { return Ok(false) }
+  val batches = canonicalBatchVectors(blocks)?
+  Ok(batches && followBatchVector(blocks) && ledgerAuditVectors())
+}
