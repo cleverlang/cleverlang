@@ -1,0 +1,90 @@
+package zeclever
+
+private fun atLeast(a: &Array<U64, 4>, b: &Array<U64, 4>): Bool {
+  for (i in 0u64 until 4u64) {
+    val high = 3u64 - i
+    if (a[high] != b[high]) { return a[high] > b[high] }
+  }
+  true
+}
+
+private fun subtractWords(a: &mut Array<U64, 4>, b: &Array<U64, 4>) {
+  var borrow = 0u64
+  for (i in 0u64 until 4u64) {
+    val word = a[i]
+    val difference = word -% b[i]
+    a[i] = difference -% borrow
+    borrow = if (word < b[i] || difference < borrow) { 1u64 } else { 0u64 }
+  }
+}
+
+// Block proof = floor(2^256 / (target + 1)). The dividend starts with one
+// bit followed by 256 zeros. A mainnet target is below 2^243, so doubling
+// the remainder in long division fits in the four words.
+fun blockProof(bits: U32): Result<Array<U64, 4>, DecodeError> {
+  val target = mainnetTarget(bits)?
+  var denominator: Array<U64, 4> = [0u64; 4]
+  var carry = 1u128
+  for (i in 0u64 until 4u64) {
+    val word = target.loadLe64(i * 8u64).toU128() + carry
+    denominator[i] = word.truncU64()
+    carry = word >> 64
+  }
+  var top = 3u64
+  while (top > 0u64 && denominator[top] == 0u64) decreases (top) { top = top - 1u64 }
+  // Skip the initial zero quotient bits. This power of two is strictly
+  // below the denominator, so the omitted rounds cannot subtract.
+  val skipped = 64u64 * top + (63u64 - clz(denominator[top]).toU64()) - 1u64
+  var remainder: Array<U64, 4> = [0u64; 4]
+  remainder[skipped / 64u64] = 1u64 << (skipped % 64u64)
+  var quotient: Array<U64, 4> = [0u64; 4]
+  for (i in 0u64 until 256u64 - skipped) {
+    var high = 0u64
+    for (j in 0u64 until 4u64) {
+      val word = remainder[j]
+      remainder[j] = (word << 1) | high
+      high = word >> 63
+    }
+    if (atLeast(remainder, denominator)) {
+      subtractWords(remainder, denominator)
+      val bit = 255u64 - skipped - i
+      val limb = bit / 64u64
+      quotient[limb] = quotient[limb] | (1u64 << (bit % 64u64))
+    }
+  }
+  Ok(quotient)
+}
+
+// The extra limb accommodates up to U64.MAX proofs, each at most 2^255.
+fun addChainwork(total: &mut Array<U64, 5>, proof: &Array<U64, 4>) {
+  var carry = 0u128
+  for (i in 0u64 until 4u64) {
+    val word = total[i].toU128() + proof[i].toU128() + carry
+    total[i] = word.truncU64()
+    carry = word >> 64
+  }
+  total[4u64] = total[4u64] + carry.truncU64()
+}
+
+fun chainworkBytes(total: &Array<U64, 5>): Array<U8, 40> {
+  var bytes: Array<U8, 40> = [0u8; 40]
+  for (i in 0u64 until 5u64) { bytes.storeBe64(8u64 * i, total[4u64 - i]) }
+  bytes
+}
+
+private fun chainworkLimbGreater(a: U64, b: U64, lowerGreater: Bool): Bool =
+  a > b || (a == b && lowerGreater)
+
+fun greaterChainwork(a: &Array<U64, 5>, b: &Array<U64, 5>): Bool {
+  var greater = false
+  for (i in 0u64 until 5u64) { greater = chainworkLimbGreater(a[i], b[i], greater) }
+  greater
+}
+
+private fun chainworkPair(hi: U64, lo: U64): U128 = (hi.toU128() << 64u64) | lo.toU128()
+
+law chainwork_pair_order_exact(a1: U64, a0: U64, b1: U64, b0: U64, lowerGreater: Bool):
+  chainworkLimbGreater(a1, b1, chainworkLimbGreater(a0, b0, lowerGreater)) ==
+  (chainworkPair(a1, a0) > chainworkPair(b1, b0) ||
+      (chainworkPair(a1, a0) == chainworkPair(b1, b0) && lowerGreater))
+  proof by bv
