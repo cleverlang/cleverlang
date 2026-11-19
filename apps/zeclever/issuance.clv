@@ -1,0 +1,123 @@
+package zeclever
+
+const InitialNsmBalance: U64 = 36858445520u64
+const NsmReissuanceHeight: U64 = 8939664u64
+const ThirdHalvingHeight: U64 = NU7Height + 3u64 * (4406400u64 - NU7Height)
+const FpfRotationHeight: U64 = NU7Height + 3u64 * (3566400u64 - NU7Height)
+const LockboxDisbursement: U64 = 7875000000000u64
+
+// ZIP 218 expresses the elapsed halving fraction in the units of the active
+// era. Use widened arithmetic for the post-NU7 numerator at any U64 height.
+fun mainnetHalving(height: U64): U64 {
+  if (height < 10000u64) { return 0u64 }
+  if (height < BlossomHeight) { return (height - 10000u64) / 840000u64 }
+  val blossomOffset = 2u64 * (BlossomHeight - 10000u64)
+  if (height < NU7Height) { return (blossomOffset + (height - BlossomHeight)) / 1680000u64 }
+  val nu7Offset = (3u64 * (blossomOffset + (NU7Height - BlossomHeight))).toU128()
+  ((nu7Offset + (height - NU7Height).toU128()) / 5040000u128).truncU64()
+}
+
+fun scheduledMainnetSubsidy(height: U64): U64 {
+  if (height < 10000u64) { return 62500u64 * height }
+  if (height < 20000u64) { return 62500u64 * (height + 1u64) }
+  val era = mainnetHalving(height)
+  if (era >= 64u64) { return 0u64 }
+  if (height < BlossomHeight) { return 1250000000u64 >> era }
+  val blossomSubsidy = 625000000u64 >> era
+  if (height < NU7Height) { blossomSubsidy } else { blossomSubsidy / 3u64 }
+}
+
+// Before NU6 the coinbase may leave part of its entitlement unclaimed.
+// Each field is bounded independently by the transaction accounting rules.
+fun preNU6ClaimFits(flow: &KnownValueFlow, height: U64, fees: U64): Bool =
+  flow.totalOut.toU128() <= scheduledMainnetSubsidy(height).toU128() +
+  fees.toU128() + flow.shieldedIn.toU128()
+
+data CoinbaseIssuance(val subsidy: U64, val deferred: I64, val reissued: U64)
+private data RewardPayment(val recipient: RewardRecipient, val amount: U64, val required: U64)
+
+fun nsmFeeContribution(height: U64, fees: U64): U64 =
+  if (height < NU7Height) { 0u64 } else { ((fees.toU128() * 3u128) / 5u128).truncU64() }
+
+private fun additionalBlockSubsidy(height: U64, nsm: U64): U64 {
+  if (height < NsmReissuanceHeight) { return 0u64 }
+  ((nsm.toU128() * 1375u128 + 9999999999u128) / 10000000000u128).truncU64()
+}
+
+private fun rewardScriptMatches(
+  raw: &Bytes,
+  output: &TransparentOutput,
+  recipient: RewardRecipient
+): Bool {
+  val start = output.body
+  if (recipient.p2sh) {
+    if (output.size != 23u64 || raw[start] != 0xa9u8 || raw[start + 1u64] != 20u8 ||
+        raw[start + 22u64] != 0x87u8) { return false }
+  } else {
+    if (output.size != 25u64 || raw[start] != 0x76u8 || raw[start + 1u64] != 0xa9u8 ||
+        raw[start + 2u64] != 20u8 || raw[start + 23u64] != 0x88u8 ||
+        raw[start + 24u64] != 0xacu8) { return false }
+  }
+  val hash = start + (if (recipient.p2sh) { 2u64 } else { 3u64 })
+  raw.loadLe64(hash) == recipient.first && raw.loadLe64(hash + 8u64) == recipient.second &&
+    raw.loadLe32(hash + 16u64) == recipient.last
+}
+
+fun checkCoinbasePayments(
+  raw: &Bytes, coinbase: &TransparentEffects, height: U64
+): Result<I64, DecodeError> {
+  // Scheduled funding ends before NSM reissuance can affect a subsidy.
+  val subsidy = scheduledMainnetSubsidy(height)
+  if (subsidy == 0u64 || height >= ThirdHalvingHeight) { return Ok(0i64) }
+  var payments = Buf<RewardPayment>()
+  var deferred = 0i64
+  if (height < CanopyHeight) {
+    val adjusted = if (height < BlossomHeight) { height }
+    else { BlossomHeight + (height - BlossomHeight) / 2u64 }
+    payments.push(RewardPayment(FoundersRecipients[adjusted / 17709u64], subsidy / 5u64, 1u64))
+  } else if (height < NU6Height) {
+    val period = (height - CanopyHeight) / 35000u64
+    payments.push(RewardPayment(EccRecipients[period], (subsidy * 7u64) / 100u64, 1u64))
+    payments.push(RewardPayment(FoundationRecipient, subsidy / 20u64, 1u64))
+    payments.push(RewardPayment(MajorGrantsRecipient, (subsidy * 8u64) / 100u64, 1u64))
+  } else {
+    val fpf = if (height < FpfRotationHeight) { FpfLegacyRecipient } else { FpfNu7Recipient }
+    payments.push(RewardPayment(fpf, (subsidy * 8u64) / 100u64, 1u64))
+    deferred = ((subsidy * 12u64) / 100u64).truncI64()
+    if (height == NU61Height) {
+      payments.push(RewardPayment(LockboxRecipient, LockboxDisbursement / 10u64, 10u64))
+      deferred = deferred - LockboxDisbursement.truncI64()
+    }
+  }
+  var matched: Array<U64, 3> = [0u64; 3]
+  var cursor = coinbase.outputStart
+  for (i in 0u64 until coinbase.outputs) {
+    val output = readTransparentOutput(raw, cursor)?
+    for (j in 0u64 until payments.len) {
+      val payment = payments[j]
+      if (matched[j] < payment.required && output.amount == payment.amount &&
+          rewardScriptMatches(raw, output, payment.recipient)) {
+        matched[j] = matched[j] + 1u64
+        break
+      }
+    }
+  }
+  for (i in 0u64 until payments.len) {
+    if (matched[i] != payments[i].required) { return Err(DecodeError.CoinbasePayment) }
+  }
+  Ok(deferred)
+}
+
+fun coinbaseIssuance(height: U64, deferred: I64, nsm: U64): CoinbaseIssuance {
+  val reissued = additionalBlockSubsidy(height, nsm)
+  CoinbaseIssuance(scheduledMainnetSubsidy(height) + reissued, deferred, reissued)
+}
+
+fun coinbaseClaimFits(
+  flow: &KnownValueFlow, height: U64, fees: U64, issuance: &CoinbaseIssuance
+): Bool {
+  val minerFees = fees - nsmFeeContribution(height, fees)
+  val claimed = flow.totalOut.toI128() - flow.shieldedIn.toI128() + issuance.deferred.toI128()
+  val allowed = issuance.subsidy.toI128() + minerFees.toI128()
+  if (height < NU6Height) { claimed <= allowed } else { claimed == allowed }
+}
