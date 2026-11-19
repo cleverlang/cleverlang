@@ -1,0 +1,185 @@
+package zeclever
+
+import crypto.Fp
+
+data OrchardPlonkDomain(
+  val rotations: Array<Array<U64, 4>, 4>, val xn: Array<U64, 4>,
+  val first: Array<U64, 4>, val last: Array<U64, 4>, val active: Array<U64, 4>
+)
+
+fun orchardPlonkDomain(x: Array<U64, 4>): OrchardPlonkDomain? {
+  var xn = x
+  var omegaLast = Fp.ONE
+  for (i in 0u64 until 11u64) { xn = Fp.sq(xn) }
+  val vanishing = Fp.sub(xn, Fp.ONE)
+  if (Fp.isZero(vanishing)) { return None }
+  val common = Fp.mul(vanishing, OrchardDomainInverse)
+  val first = Fp.mul(common, halo2InvertScalar(Fp.sub(x, Fp.ONE)))
+  var blind = [0u64; 4]
+  for (i in 0u64 until 5u64) {
+    omegaLast = Fp.mul(omegaLast, OrchardOmegaInverse)
+    val li = Fp.mul(Fp.mul(common, omegaLast), halo2InvertScalar(Fp.sub(x, omegaLast)))
+    blind = Fp.add(blind, li)
+  }
+  omegaLast = Fp.mul(omegaLast, OrchardOmegaInverse)
+  val last = Fp.mul(Fp.mul(common, omegaLast), halo2InvertScalar(Fp.sub(x, omegaLast)))
+  val rotations = [Fp.mul(x, OrchardOmegaInverse), x, Fp.mul(x, OrchardOmega), Fp.mul(x, omegaLast)]
+  Some(OrchardPlonkDomain(rotations, xn, first, last, Fp.sub(Fp.ONE, Fp.add(last, blind))))
+}
+
+private fun orchardEvaluateExpressions(
+  program: &Bytes, evaluations: &OrchardPlonkEvaluations, action: U64, count: U64
+): Buf<Array<U64, 4>>? {
+  var stack = Buf<Array<U64, 4>>.withCapacity(32u64)
+  var out = Buf<Array<U64, 4>>.withCapacity(count)
+  val offset = 25u64 * action
+  val instance = evaluations.instances[action]
+  for (i in 0u64 until program.len) {
+    val op = program[i]
+    if (op < 49u8) {
+      stack.push(OrchardGateConstants[op.toU64()])
+    } else if (op >= 64u8 && op < 89u8) {
+      stack.push(evaluations.advice[offset + (op - 64u8).toU64()])
+    } else if (op >= 128u8 && op < 157u8) {
+      stack.push(evaluations.fixed[(op - 128u8).toU64()])
+    } else if (op == 192u8) {
+      stack.push(instance)
+    } else {
+      val right = stack.pop() ?: return None
+      if (op == 193u8) {
+        stack.push(Fp.neg(right))
+      } else if (op == 196u8) {
+        if (stack.len != 0u64) { return None }
+        out.push(right)
+      } else {
+        val left = stack.pop() ?: return None
+        when (op) {
+          194u8 -> { stack.push(Fp.add(left, right)) }
+          195u8 -> { stack.push(Fp.mul(left, right)) }
+          else -> { return None }
+        }
+      }
+    }
+  }
+  if (out.len != count || stack.len != 0u64) { return None }
+  Some(out)
+}
+
+private fun orchardFold(
+  total: Array<U64, 4>, expression: Array<U64, 4>, challenge: Array<U64, 4>
+): Array<U64, 4> = Fp.add(Fp.mul(total, challenge), expression)
+
+private fun orchardPermutedColumn(
+  evals: &OrchardPlonkEvaluations, action: U64, column: U64
+): Array<U64, 4> {
+  if (column == 0u64) { return evals.instances[action] }
+  if (column <= 10u64) { return evals.advice[25u64 * action + column - 1u64] }
+  evals.fixed[OrchardPermutationFixedQueries[column - 11u64]]
+}
+
+private fun orchardFoldPermutation(
+  initial: Array<U64, 4>, plonk: &OrchardPlonkTranscript, domain: &OrchardPlonkDomain, action: U64
+): Array<U64, 4> {
+  val c = plonk.challenges
+  val o = action * 8u64
+  val z0 = plonk.evaluations.permutation[o]
+  val z2 = plonk.evaluations.permutation[o + 6u64]
+  var total = orchardFold(initial, Fp.mul(domain.first, Fp.sub(Fp.ONE, z0)), c.y)
+  total = orchardFold(total, Fp.mul(domain.last, Fp.sub(Fp.sq(z2), z2)), c.y)
+  for (i in 1u64 until 3u64) {
+    val at = o + 3u64 * i
+    val z = plonk.evaluations.permutation[at]
+    val previousLast = plonk.evaluations.permutation[at - 1u64]
+    total = orchardFold(total, Fp.mul(domain.first, Fp.sub(z, previousLast)), c.y)
+  }
+  var delta = Fp.mul(c.x, c.beta)
+  for (i in 0u64 until 3u64) {
+    var left = plonk.evaluations.permutation[o + 3u64 * i + 1u64]
+    var right = plonk.evaluations.permutation[o + 3u64 * i]
+    val start = i * 7u64
+    val end = if (i == 2u64) { 15u64 } else { start + 7u64 }
+    for (column in start until end) {
+      val shifted = Fp.add(orchardPermutedColumn(plonk.evaluations, action, column), c.gamma)
+      left = Fp.mul(left, Fp.add(shifted, Fp.mul(c.beta, plonk.evaluations.sigma[column])))
+      right = Fp.mul(right, Fp.add(shifted, delta))
+      delta = Fp.mul(delta, OrchardDelta)
+    }
+    total = orchardFold(total, Fp.mul(domain.active, Fp.sub(left, right)), c.y)
+  }
+  total
+}
+
+private fun orchardFoldLookups(
+  initial: Array<U64, 4>, values: &Array<Array<U64, 4>, 14>, plonk: &OrchardPlonkTranscript,
+  domain: &OrchardPlonkDomain, action: U64
+): Array<U64, 4> {
+  val c = plonk.challenges
+  var total = initial
+  var at = 0u64
+  for (i in 0u64 until 3u64) {
+    val width = OrchardLookupWidths[i]
+    var inputs = [0u64; 4]
+    var table = [0u64; 4]
+    for (j in 0u64 until width) {
+      inputs = orchardFold(inputs, values[at + j], c.theta)
+      table = orchardFold(table, values[at + width + j], c.theta)
+    }
+    at = at + 2u64 * width
+    val o = 15u64 * action + 5u64 * i
+    val z = plonk.evaluations.lookup[o]
+    val next = plonk.evaluations.lookup[o + 1u64]
+    val input = plonk.evaluations.lookup[o + 2u64]
+    val prev = plonk.evaluations.lookup[o + 3u64]
+    val permutedTable = plonk.evaluations.lookup[o + 4u64]
+    val left = Fp.mul(Fp.mul(next, Fp.add(input, c.beta)), Fp.add(permutedTable, c.gamma))
+    val right = Fp.mul(Fp.mul(z, Fp.add(inputs, c.beta)), Fp.add(table, c.gamma))
+    val diff = Fp.sub(input, permutedTable)
+    total = orchardFold(total, Fp.mul(domain.first, Fp.sub(Fp.ONE, z)), c.y)
+    total = orchardFold(total, Fp.mul(domain.last, Fp.sub(Fp.sq(z), z)), c.y)
+    total = orchardFold(total, Fp.mul(domain.active, Fp.sub(left, right)), c.y)
+    total = orchardFold(total, Fp.mul(domain.first, diff), c.y)
+    total = orchardFold(total, Fp.mul(Fp.mul(diff, Fp.sub(input, prev)), domain.active), c.y)
+  }
+  total
+}
+
+fun orchardQuotientEvaluation(
+  plonk: &OrchardPlonkTranscript, domain: &OrchardPlonkDomain
+): Array<U64, 4> {
+  var common: Array<Array<U64, 4>, OrchardCompiledFixedCount> =
+    [[0u64; 4]; OrchardCompiledFixedCount]
+  var gates: Array<Array<U64, 4>, 193> = [[0u64; 4]; 193]
+  var lookups: Array<Array<U64, 4>, 14> = [[0u64; 4]; 14]
+  orchardCompiledFixed(plonk.evaluations, common)
+  var h = [0u64; 4]
+  for (i in 0u64 until plonk.evaluations.instances.len) {
+    orchardCompiledExpressions(plonk.evaluations, common, i, gates, lookups)
+    for (j in 0u64 until 193u64) { h = orchardFold(h, gates[j], plonk.challenges.y) }
+    h = orchardFoldPermutation(h, plonk, domain, i)
+    h = orchardFoldLookups(h, lookups, plonk, domain, i)
+  }
+  Fp.mul(h, halo2InvertScalar(Fp.sub(domain.xn, Fp.ONE)))
+}
+
+// Compare all outputs in interpreter order, taking the cache through several actions.
+fun orchardCompiledExpressionsMatch(evals: &OrchardPlonkEvaluations): Bool {
+  val gateProgram = orchardGateProgram()
+  val lookupProgram = orchardLookupProgram()
+  var common: Array<Array<U64, 4>, OrchardCompiledFixedCount> =
+    [[0u64; 4]; OrchardCompiledFixedCount]
+  var gates: Array<Array<U64, 4>, 193> = [[0u64; 4]; 193]
+  var lookups: Array<Array<U64, 4>, 14> = [[0u64; 4]; 14]
+  orchardCompiledFixed(evals, common)
+  for (action in 0u64 until evals.instances.len) {
+    orchardCompiledExpressions(evals, common, action, gates, lookups)
+    val refGates = orchardEvaluateExpressions(gateProgram, evals, action, 193u64) ?: return false
+    val refLookups = orchardEvaluateExpressions(lookupProgram, evals, action, 14u64) ?: return false
+    for (i in 0u64 until 193u64) {
+      if (!Fp.eq(gates[i], refGates[i])) { return false }
+    }
+    for (i in 0u64 until 14u64) {
+      if (!Fp.eq(lookups[i], refLookups[i])) { return false }
+    }
+  }
+  true
+}
