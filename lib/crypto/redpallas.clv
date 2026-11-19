@@ -1,0 +1,231 @@
+package crypto
+
+// RedPallas public verification. Pallas is y² = x³ + 5 over Fp, with prime
+// order Fq. All inputs here are public, including branches in point arithmetic.
+private data RPPoint(val x: Array<U64, 4>, val y: Array<U64, 4>, val z: Array<U64, 4>)
+private const RP_ZERO: Array<U64, 4> = [0, 0, 0, 0]
+private const RP_ODD_HALF: Array<U64, 4> = [0x04a67c8dcc969876, 0x0000000011234c7e, 0, 0x20000000]
+// 5^((p-1)/2^32) in Montgomery form, of order 2^32.
+private const RP_ROOT: Array<U64, 4> = [0xa28db849bad6dbf0, 0x9083cd03d3b539df,
+  0xfba6b9ca9dc8448e, 0x3ec928747b89c6da]
+
+private fun rpIdentity(): RPPoint = RPPoint(RP_ZERO, RP_ZERO, RP_ZERO)
+
+private fun rpSpendingBase(): RPPoint = RPPoint(
+  [0x490f248c0abc8698, 0x8f66e9e53afc5a4a, 0x8a4b3d0435fe217d, 0x1088a0c632c10d0b],
+  [0xe6900acd3de44a97, 0x24ecf6ed2f7b5e04, 0x79d25b841a7b961d, 0x0cfbbe1efe9c580b],
+  Fp.ONE
+)
+
+private fun rpBindingBase(): RPPoint = RPPoint(
+  [0x277e5f97c2d8bdc4, 0x7f2fc4b693566048, 0xf11f2b488f61f11e, 0x19cb7d1a47406754],
+  [0x4a5d6936fdc20871, 0xaf943631e592fe75, 0x4a64f7e1556160d5, 0x3396df82fa210da7],
+  Fp.ONE
+)
+
+private fun rpValueBase(): RPPoint = RPPoint(
+  [0x871f93d4bbc17e31, 0xceb2844cdb22e51f, 0xa97c55fc073096e8, 0x126d08f1657b505b],
+  [0x54863960fbd48f39, 0xec972ad911ffb60d, 0x0228871f73d2b76d, 0x2ae1a04ad5542b4c],
+  Fp.ONE
+)
+
+private fun rpRead(raw: &Bytes, offset: U64): Array<U64, 4> = [
+  raw.loadLe64(offset), raw.loadLe64(offset + 8u64),
+  raw.loadLe64(offset + 16u64), raw.loadLe64(offset + 24u64)
+]
+
+private fun rpLess(a: Array<U64, 4>, b: Array<U64, 4>): Bool {
+  for (i in 0u64 until 4u64) {
+    val j = 3u64 - i
+    if (a[j] != b[j]) { return a[j] < b[j] }
+  }
+  false
+}
+
+private fun rpBit(v: Array<U64, 4>, bit: U64): Bool =
+  ((v[bit / 64u64] >> (bit % 64u64)) & 1u64) != 0u64
+
+private fun rpSquareRoot(a: Array<U64, 4>): Array<U64, 4>? {
+  if (Fp.isZero(a)) { return Some(RP_ZERO) }
+  var halfPower = Fp.ONE
+  for (i in 0u64 until 222u64) {
+    halfPower = Fp.sq(halfPower)
+    if (rpBit(RP_ODD_HALF, 221u64 - i)) { halfPower = Fp.mul(halfPower, a) }
+  }
+  var root = Fp.mul(a, halfPower)
+  var residue = Fp.mul(root, halfPower)
+  var unity = RP_ROOT
+  var order = 32u64
+  // Tonelli–Shanks, with the least power of two that kills the residue.
+  for (step in 0u64 until 32u64) {
+    if (Fp.eq(residue, Fp.ONE)) { return Some(root) }
+    var probe = Fp.sq(residue)
+    var i = 1u64
+    while (i < order && !Fp.eq(probe, Fp.ONE)) decreases (order - i) {
+      probe = Fp.sq(probe)
+      i = i + 1u64
+    }
+    if (i >= order) { return None }
+    var d = unity
+    for (j in 0u64 until order - i - 1u64) { d = Fp.sq(d) }
+    unity = Fp.sq(d)
+    root = Fp.mul(root, d)
+    residue = Fp.mul(residue, unity)
+    order = i
+  }
+  if (Fp.eq(residue, Fp.ONE)) { Some(root) } else { None }
+}
+
+private fun rpDecode(raw: &Bytes): RPPoint? {
+  if (raw.len != 32u64) { return None }
+  var words = rpRead(raw, 0u64)
+  val odd = (words[3u64] >> 63) != 0u64
+  words[3u64] = words[3u64] & 0x7fffffffffffffffu64
+  if (!rpLess(words, Fp.M)) { return None }
+  if (Fp.isZero(words) && !odd) { return Some(rpIdentity()) }
+  val x = Fp.toMont(words)
+  val rhs = Fp.add(Fp.mul(Fp.sq(x), x), Fp.toMont([5, 0, 0, 0]))
+  val y0 = rpSquareRoot(rhs)?
+  if (!Fp.eq(Fp.sq(y0), rhs) || (Fp.isZero(y0) && odd)) { return None }
+  val normal = Fp.fromMont(y0)
+  val y = if (((normal[0u64] & 1u64) != 0u64) == odd) { y0 } else { Fp.neg(y0) }
+  Some(RPPoint(x, y, Fp.ONE))
+}
+
+fun pallasFieldEncoding(raw: &Bytes): Bool = raw.len == 32u64 && rpLess(rpRead(raw, 0u64), Fp.M)
+
+fun pallasNonIdentityEncoding(raw: &Bytes): Bool {
+  val point = rpDecode(raw) ?: return false
+  !Fp.isZero(point.z)
+}
+
+fun pallasFieldFromWire(raw: &Bytes): Array<U64, 4>? {
+  if (!pallasFieldEncoding(raw)) { return None }
+  Some(Fp.toMont(rpRead(raw, 0u64)))
+}
+
+// The identity has (0, 0) in the Orchard instance commitment's public rows.
+fun pallasAffineFromWire(raw: &Bytes, allowIdentity: Bool): Array<Array<U64, 4>, 2>? {
+  val point = rpDecode(raw)?
+  if (!allowIdentity && Fp.isZero(point.z)) { return None }
+  Some([point.x, point.y])
+}
+
+// EFD dbl-2009-l and add-2007-bl for Jacobian coordinates, with the
+// degenerate cases handled before the incomplete addition formula.
+private fun rpDouble(p: &RPPoint): RPPoint {
+  val a = Fp.sq(p.x)
+  val b = Fp.sq(p.y)
+  val c = Fp.sq(b)
+  val d = Fp.dbl(Fp.sub(Fp.sub(Fp.sq(Fp.add(p.x, b)), a), c))
+  val e = Fp.add(Fp.dbl(a), a)
+  val x = Fp.sub(Fp.sq(e), Fp.dbl(d))
+  val y = Fp.sub(Fp.mul(e, Fp.sub(d, x)), Fp.dbl(Fp.dbl(Fp.dbl(c))))
+  RPPoint(x, y, Fp.dbl(Fp.mul(p.y, p.z)))
+}
+
+private fun rpAdd(p: &RPPoint, q: &RPPoint): RPPoint {
+  if (Fp.isZero(p.z)) { return RPPoint(q.x, q.y, q.z) }
+  if (Fp.isZero(q.z)) { return RPPoint(p.x, p.y, p.z) }
+  val zz1 = Fp.sq(p.z)
+  val zz2 = Fp.sq(q.z)
+  val u1 = Fp.mul(p.x, zz2)
+  val u2 = Fp.mul(q.x, zz1)
+  val s1 = Fp.mul(p.y, Fp.mul(zz2, q.z))
+  val s2 = Fp.mul(q.y, Fp.mul(zz1, p.z))
+  val h = Fp.sub(u2, u1)
+  val r = Fp.dbl(Fp.sub(s2, s1))
+  if (Fp.isZero(h)) {
+    if (Fp.isZero(r)) { return rpDouble(p) }
+    return rpIdentity()
+  }
+  val i = Fp.sq(Fp.dbl(h))
+  val j = Fp.mul(h, i)
+  val v = Fp.mul(u1, i)
+  val x = Fp.sub(Fp.sub(Fp.sq(r), j), Fp.dbl(v))
+  val y = Fp.sub(Fp.mul(r, Fp.sub(v, x)), Fp.dbl(Fp.mul(s1, j)))
+  val z = Fp.mul(Fp.sub(Fp.sub(Fp.sq(Fp.add(p.z, q.z)), zz1), zz2), h)
+  RPPoint(x, y, z)
+}
+
+private fun rpSubtract(p: &RPPoint, q: &RPPoint): RPPoint =
+  rpAdd(p, RPPoint(q.x, Fp.neg(q.y), q.z))
+
+private fun rpReduceScalar(h: &Bytes): Array<U64, 4> {
+  // A 256-bit word is below 4q. Apply three conditional subtractions,
+  // then reduce low + high * 2^256 using the Montgomery constant R².
+  val lo = Fq.canon(Fq.canon(Fq.canon(rpRead(h, 0u64))))
+  val hi = Fq.canon(Fq.canon(Fq.canon(rpRead(h, 32u64))))
+  Fq.add(lo, Fq.mul(hi, Fq.R2))
+}
+
+private fun rpEquation(
+  base: &RPPoint, key: &RPPoint, r: &RPPoint, s: Array<U64, 4>, c: Array<U64, 4>
+): Bool {
+  val negative = RPPoint(key.x, Fp.neg(key.y), key.z)
+  val both = rpAdd(base, negative)
+  var sum = rpIdentity()
+  for (i in 0u64 until 255u64) {
+    val bit = 254u64 - i
+    val left = rpBit(s, bit)
+    val right = rpBit(c, bit)
+    sum = rpDouble(sum)
+    if (left && right) { sum = rpAdd(sum, both) }
+    else if (left) { sum = rpAdd(sum, base) }
+    else if (right) { sum = rpAdd(sum, negative) }
+  }
+  Fp.isZero(rpSubtract(sum, r).z)
+}
+
+export fun redPallasVerify(key: &Bytes, signature: &Bytes, message: &Bytes, binding: Bool): Bool {
+  if (key.len != 32u64 || signature.len != 64u64) { return false }
+  val s = rpRead(signature, 32u64)
+  if (!rpLess(s, Fq.M)) { return false }
+  val publicKey = rpDecode(key) ?: return false
+  if (!binding && Fp.isZero(publicKey.z)) { return false }
+  val r = rpDecode(signature.sub(0u64, 32u64)) ?: return false
+  val base = if (binding) { rpBindingBase() } else { rpSpendingBase() }
+  var preimage = Bytes()
+  preimage.append(signature.sub(0u64, 32u64))
+  preimage.append(key)
+  preimage.append(message)
+  val digest = blake2bPersonal512(preimage, b"Zcash_RedPallasH")
+  rpEquation(base, publicKey, r, s, rpReduceScalar(digest))
+}
+
+private instance RPInv = Safegcd(Fp.M)
+
+fun pallasBaseInv(a: Array<U64, 4>): Array<U64, 4> = Fp.mul(RPInv.inv(a), Fp.R3)
+
+private fun rpEncode(p: &RPPoint): Bytes {
+  var out = Bytes.withCapacity(32u64)
+  if (Fp.isZero(p.z)) { return Bytes.zeros(32u64) }
+  val inverse = pallasBaseInv(p.z)
+  val zz = Fp.sq(inverse)
+  val x = Fp.fromMont(Fp.mul(p.x, zz))
+  val y = Fp.fromMont(Fp.mul(p.y, Fp.mul(zz, inverse)))
+  for (i in 0u64 until 3u64) { out.pushLe64(x[i]) }
+  out.pushLe64(x[3u64] | ((y[0u64] & 1u64) << 63))
+  out
+}
+
+// The binding verification key is sum(cv) - [valueBalance] V.
+fun redPallasBindingKey(commitments: &Bytes, balance: I64): Bytes? {
+  if (commitments.len % 32u64 != 0u64) { return None }
+  var sum = rpIdentity()
+  for (i in 0u64 until commitments.len / 32u64) {
+    val point = rpDecode(commitments.sub(32u64 * i, 32u64))?
+    sum = rpAdd(sum, point)
+  }
+  if (balance == 0i64) { return Some(rpEncode(sum)) }
+  val signed = balance.toI128()
+  val magnitude = (if (signed < 0i128) { 0i128 - signed } else { signed }).truncU64()
+  val base = rpValueBase()
+  var shift = rpIdentity()
+  for (i in 0u64 until 64u64) {
+    shift = rpDouble(shift)
+    if (((magnitude >> (63u64 - i)) & 1u64) != 0u64) { shift = rpAdd(shift, base) }
+  }
+  val key = if (balance < 0i64) { rpAdd(sum, shift) } else { rpSubtract(sum, shift) }
+  Some(rpEncode(key))
+}
