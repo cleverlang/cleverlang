@@ -150,6 +150,42 @@ export fun blake2bPersonal512(msg: &Bytes, personal: &Bytes): Bytes
   out
 }
 
+// A checkpoint contains only nonfinal blocks of an append-only message.
+fun blake2bPersonal512Initial(personal: &Bytes): Array<U64, 8>
+  requires personal.len == 16u64
+{
+  var h = IV
+  h[0] = h[0] ^ 0x01010040u64
+  h[6] = h[6] ^ personal.loadLe64(0u64)
+  h[7] = h[7] ^ personal.loadLe64(8u64)
+  h
+}
+
+law blake2b_checkpoint_block_span(done: U64, length: U64):
+  done > length || length - done <= 128u64 ||
+  (done + 128u64 > done && done + 128u64 < length)
+  proof by bv
+
+// The caller retains the earlier bytes and may only grow msg between calls.
+// A full last block still needs the final flag until another byte is appended.
+fun blake2bPersonal512Checkpoint(
+  h: &mut Array<U64, 8>, done: &mut U64, msg: &Bytes
+): Array<U64, 8>
+  requires done <= msg.len && done % 128u64 == 0u64 &&
+  (done == 0u64 || done < msg.len)
+{
+  while (msg.len - done > 128u64) decreases (msg.len - done) {
+    compress(h, msg.sub(done, 128u64), done + 128u64, 0u64, false)
+    done = done + 128u64
+  }
+  val rest = msg.len - done
+  var last: Array<U8, 128> = [0u8; 128]
+  last.sub(0u64, rest).copyFrom(msg.sub(done, rest))
+  var digest = [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]
+  compress(digest, last, msg.len, 0u64, true)
+  digest
+}
+
 fun blake2bInto(out: &mut Buf<U8>, key: &Bytes, msg: &Bytes, outLen: U64) {
   var h: Array<U64, 8> = [0; 8]
   hashWords(h, key, msg, outLen)
