@@ -1,0 +1,97 @@
+package crypto
+
+data SaplingMerkleTable(val pairs: Buf<JjCached>)
+
+// The first four Sapling Pedersen hash generators, from the protocol's
+// FindGroupHash("Zcash_PH", I2LEOSP32(segment)).
+private const SaplingGeneratorX: Array<Array<U64, 4>, 4> = [
+  [0x194e42926f661b51, 0x2f0c718f6f0fbadd, 0xb5ea25de7ec0e378, 0x73c016a42ded9578],
+  [0xb9819dc82d90607e, 0xa361ee3fd48fdf77, 0x52a35a8c1908dd87, 0x15a36d1f0f390d88],
+  [0x76d6f7c2b67fc475, 0xbae8e5c46641ae5c, 0xeb69ae39f5c84210, 0x664321a58246e2f6],
+  [0x4c767804c1c4a2cc, 0x7d02d50e654b87f2, 0xedc5f4a9cff29fd5, 0x323a6548ce9d9876]
+]
+private const SaplingGeneratorY: Array<Array<U64, 4>, 4> = [
+  [0x77bfabd432243cca, 0xf9472e8bc04e4632, 0x79c9166b837edc5e, 0x289e87a2d3521b57],
+  [0x7b0dc53c4ebf1891, 0x1f3abeeb98fad3e8, 0xf7891142c001d925, 0x015d8c7f5b43fe33],
+  [0x80ed502c9793d457, 0x8bb22a7f1784b498, 0xe000a46c8e8ce853, 0x362e1500d24eee9e],
+  [0x84714beca33570e9, 0x5103afa1a11f6a85, 0x91070acbd8d947b7, 0x2f7ee40c4b56cad8]
+]
+
+fun saplingPedersenGenerator(segment: U64): Jubjub.Point
+  requires segment < 4u64
+{
+  val x = Bls12Fr.toMont(SaplingGeneratorX[segment])
+  val y = Bls12Fr.toMont(SaplingGeneratorY[segment])
+  Jubjub.Point(x, y, Bls12Fr.ONE, Bls12Fr.mul(x, y))
+}
+
+fun prepareSaplingMerkle(): SaplingMerkleTable {
+  var pairs = Buf<JjCached>()
+  var first: Array<Jubjub.Point, 4> = [Jubjub.IDENTITY; 4]
+  var firstReady = false
+  for (segment in 0u64 until 3u64) {
+    var weight = saplingPedersenGenerator(segment)
+    val windows = if (segment == 2u64) { 46u64 } else { 63u64 }
+    for (i in 0u64 until windows) {
+      val twice = jjDouble(weight)
+      val four = jjDouble(twice)
+      val digits: Array<Jubjub.Point, 4> = [weight, twice, Jubjub.add(weight, twice), four]
+      if (firstReady) {
+        for (b in 0u64 until 4u64) {
+          val p = digits[b]
+          val opposite = Jubjub.Point(Bls12Fr.neg(p.x), p.y, p.z, Bls12Fr.neg(p.t))
+          for (a in 0u64 until 4u64) {
+            pairs.push(jjCache(Jubjub.add(first[a], p)))
+            pairs.push(jjCache(Jubjub.add(first[a], opposite)))
+          }
+        }
+      } else {
+        first = digits
+      }
+      firstReady = !firstReady
+      weight = jjDouble(jjDouble(four))
+    }
+  }
+  SaplingMerkleTable(pairs)
+}
+
+private fun saplingMerkleBit(
+  level: U64, left: &Array<U64, 4>, right: &Array<U64, 4>, bit: U64
+): U64 {
+  if (bit < 6u64) { return (level >> bit) & 1u64 }
+  if (bit < 261u64) {
+    val pos = bit - 6u64
+    return (left[pos / 64u64] >> (pos % 64u64)) & 1u64
+  }
+  val pos = bit - 261u64
+  (right[pos / 64u64] >> (pos % 64u64)) & 1u64
+}
+
+// The six-bit level followed by the two low 255-bit child fields supplies
+// exactly 172 signed three-bit digits. Level zero joins leaves. The table
+// combines adjacent digits and factors out the first digit's sign.
+fun saplingMerkleParent(
+  table: &SaplingMerkleTable, level: U64, left: &Array<U64, 4>, right: &Array<U64, 4>
+): Array<U64, 4> {
+  var total = Jubjub.IDENTITY
+  for (i in 0u64 until 86u64) {
+    val bit = 6u64 * i
+    val a = saplingMerkleBit(level, left, right, bit)
+    val b = saplingMerkleBit(level, left, right, bit + 1u64)
+    val sign = saplingMerkleBit(level, left, right, bit + 2u64)
+    val c = saplingMerkleBit(level, left, right, bit + 3u64)
+    val d = saplingMerkleBit(level, left, right, bit + 4u64)
+    val relative = sign ^ saplingMerkleBit(level, left, right, bit + 5u64)
+    val positive = table.pairs[32u64 * i + 16u64 * d + 8u64 * c + 4u64 * b + 2u64 * a + relative]
+    val point =
+      if (sign != 0u64) { JjCached(
+        positive.plus,
+        positive.minus,
+        positive.z2,
+        Bls12Fr.neg(positive.dt2)
+      ) }
+    else { positive }
+    total = jjAddCached(total, point)
+  }
+  Bls12Fr.fromMont(Bls12Fr.mul(total.x, Bls12Fr.inv(total.z)))
+}
