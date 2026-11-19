@@ -1,0 +1,256 @@
+package crypto
+
+// BN-254 fields and the D-type sextic twist used by historical Zcash.
+// u² = -1, v³ = 9 + u, w² = v. Untwisting sends (x, y) to (xw², yw³).
+instance BnFp =
+  MontField(4, [0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029])
+instance BnFr =
+  MontField(4, [0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029])
+instance BnFp2 =
+  QuadExt(BnFp, [0x3c208c16d87cfd46, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029], 1)
+instance BnFp6 = CubicExt(
+  BnFp2,
+  [
+    0x0000000000000009,
+    0x0000000000000000,
+    0x0000000000000000,
+    0x0000000000000000,
+    0x0000000000000001,
+    0x0000000000000000,
+    0x0000000000000000,
+    0x0000000000000000
+  ],
+  0
+)
+instance BnFp12 = QuadExt(BnFp6, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2)
+
+instance BnG1 = ShortWeierstrass(BnFp, BnFr, [0; 4], [3, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0],
+  [0; 4], [0; 4], [0; 4], [0; 4], [0; 4], [0; 4])
+instance BnG2 = ShortWeierstrass(BnFp2, BnFr, [0; 8], [
+  0x3267e6dc24a138e5,
+  0xb5b4c5e559dbefa3,
+  0x81be18991be06ac3,
+  0x2b149d40ceb8aaae,
+  0xe4a2bd0685c315d2,
+  0xa74fa084e52d1852,
+  0xcd2cafadeed8fdf4,
+  0x009713b03af0fed4
+],
+  [
+    0x46debd5cd992f6ed,
+    0x674322d4f75edadd,
+    0x426a00665e5c4479,
+    0x1800deef121f1e76,
+    0x97e485b7aef312c2,
+    0xf1aa493335a9e712,
+    0x7260bfb731fb5d25,
+    0x198e9393920d483a
+  ],
+  [
+    0x4ce6cc0166fa7daa,
+    0xe3d1e7690c43d37b,
+    0x4aab71808dcb408f,
+    0x12c85ea5db8c6deb,
+    0x55acdadcd122975b,
+    0xbc4b313370b38ef3,
+    0xec9e99ad690c3395,
+    0x090689d0585ff075
+  ],
+  [0; 8], [0; 4], [0; 4], [0; 4], [0; 4], [0; 4])
+
+// Phi₁₂(p) / r. The easy exponent (p⁶ − 1)(p² + 1) is computed separately.
+private const BnHardExponent: Array<U64, 12> = [
+  0xe81bb482ccdf42b1, 0x5abf5cc4f49c36d4, 0xf1154e7e1da014fd,
+  0xdcc7b44c87cdbacf, 0xaaa441e3954bcf8a, 0x6b887d56d5095f23,
+  0x79581e16f3fd90c6, 0x3b1b1355d189227d, 0x4e529a5861876f6b,
+  0x6c0eb522d5b12278, 0x331ec15183177faf, 0x01baaa710b0759ad,
+]
+
+private fun bnLess(a: &Array<U64, 4>, b: &Array<U64, 4>): Bool {
+  for (i in 0u64 until 4u64) {
+    val j = 3u64 - i
+    if (a[j] != b[j]) { return a[j] < b[j] }
+  }
+  false
+}
+
+private fun bnReadBe(raw: &Bytes, offset: U64): Array<U64, 4> =
+  [raw.loadBe64(offset + 24u64), raw.loadBe64(offset + 16u64),
+    raw.loadBe64(offset + 8u64), raw.loadBe64(offset)]
+
+fun bn254DecodeG1(raw: &Bytes): BnG1.Point? {
+  if (raw.len != 33u64 || (raw[0u64] & 0xfeu8) != 2u8) { return None }
+  val x = bnReadBe(raw, 1u64)
+  if (!bnLess(x, BnFp.M)) { return None }
+  val xm = BnFp.toMont(x)
+  val root = BnFp.sqrt(BnFp.add(BnFp.mul(BnFp.sq(xm), xm), BnG1.BM))
+  if (!root.ok) { return None }
+  val normal = BnFp.fromMont(root.v)
+  val odd = (normal[0u64] & 1u64) != 0u64
+  val y = if (odd == ((raw[0u64] & 1u8) != 0u8)) { root.v } else { BnFp.neg(root.v) }
+  Some(BnG1.fromAffine(xm, y))
+}
+
+private inline fun bnShiftLimb(limb: U64, bit: U64): U64 = (limb << 1u64) | bit
+
+law bn254_shift_limb_exact(limb: U64, bit: U64):
+  bit > 1u64 ||
+  ((limb >> 63u64).toU128() << 64u64) | bnShiftLimb(limb, bit).toU128() ==
+  (limb.toU128() << 1u64) +% bit.toU128()
+  proof by bv
+
+// FE2IP(x) = x₁ p + x₀. Restoring division recovers both coefficients.
+private fun bnUnpackX(raw: &Bytes): Array<U64, 8>? {
+  var lo: Array<U64, 4> = [0; 4]
+  var hi: Array<U64, 4> = [0; 4]
+  for (i in 0u64 until 512u64) {
+    val b = raw[1u64 + i / 8u64]
+    var carry = ((b >> (7u64 - i % 8u64).truncU8()) & 1u8).toU64()
+    for (j in 0u64 until 4u64) {
+      val limb = lo[j]
+      lo[j] = bnShiftLimb(limb, carry)
+      carry = limb >> 63u64
+    }
+    if (!bnLess(lo, BnFp.M)) {
+      val bit = 511u64 - i
+      if (bit >= 256u64) { return None }
+      hi[bit / 64u64] = hi[bit / 64u64] | (1u64 << (bit % 64u64))
+      var borrow = false
+      for (j in 0u64 until 4u64) {
+        val (difference, next) = subBorrow(lo[j], BnFp.M[j], borrow)
+        lo[j] = difference
+        borrow = next
+      }
+    }
+  }
+  if (!bnLess(hi, BnFp.M)) { return None }
+  Some(BnFp2.join(BnFp.toMont(lo), BnFp.toMont(hi)))
+}
+
+private fun bnFp2Greater(a: &Array<U64, 8>, b: &Array<U64, 8>): Bool {
+  val a1 = BnFp.fromMont(BnFp2.c1(a))
+  val b1 = BnFp.fromMont(BnFp2.c1(b))
+  if (!BnFp.eq(a1, b1)) { return bnLess(b1, a1) }
+  bnLess(BnFp.fromMont(BnFp2.c0(b)), BnFp.fromMont(BnFp2.c0(a)))
+}
+
+fun bn254DecodeG2(raw: &Bytes): BnG2.Point? {
+  if (raw.len != 65u64 || (raw[0u64] & 0xfeu8) != 10u8) { return None }
+  val x = bnUnpackX(raw)?
+  val root = BnFp2.sqrt(BnFp2.add(BnFp2.mul(BnFp2.sq(x), x), BnG2.BM))
+  if (!root.ok) { return None }
+  val negative = BnFp2.neg(root.v)
+  val greater = bnFp2Greater(root.v, negative)
+  val y = if (greater == ((raw[0u64] & 1u8) != 0u8)) { root.v } else { negative }
+  val point = BnG2.fromAffine(x, y)
+  if (!BnG2.isIdentity(BnG2.mulPlain(point, BnFr.M))) { return None }
+  Some(point)
+}
+
+private data BnJacobian(val x: Array<U64, 4>, val y: Array<U64, 4>, val z: Array<U64, 4>)
+private data BnStep(val next: BnJacobian, val c: Array<U64, 4>, val x: Array<U64, 4>,
+  val y: Array<U64, 4>)
+
+private fun bnTriple(a: &Array<U64, 4>): Array<U64, 4> = BnFp.add(BnFp.dbl(a), a)
+
+// The tangent at (X/Z²,Y/Z³), scaled by 2YZ³. This scale and the
+// vertical factors lie in a proper subfield after evaluation on G2.
+private fun bnDouble(r: &BnJacobian): BnStep {
+  val zz = BnFp.sq(r.z)
+  val a = BnFp.sq(r.x)
+  val b = BnFp.sq(r.y)
+  val c = BnFp.sq(b)
+  val d = BnFp.dbl(BnFp.sub(BnFp.sub(BnFp.sq(BnFp.add(r.x, b)), a), c))
+  val e = bnTriple(a)
+  val x = BnFp.sub(BnFp.sq(e), BnFp.dbl(d))
+  val y = BnFp.sub(BnFp.mul(e, BnFp.sub(d, x)), BnFp.dbl(BnFp.dbl(BnFp.dbl(c))))
+  val z = BnFp.dbl(BnFp.mul(r.y, r.z))
+  BnStep(BnJacobian(x, y, z), BnFp.sub(BnFp.mul(e, r.x), BnFp.dbl(b)),
+    BnFp.neg(BnFp.mul(e, zz)), BnFp.mul(z, zz))
+}
+
+private fun bnAdd(r: &BnJacobian, p: &BnG1.Point): BnStep? {
+  val zz = BnFp.sq(r.z)
+  val zzz = BnFp.mul(r.z, zz)
+  val h = BnFp.sub(BnFp.mul(p.x, zz), r.x)
+  val s = BnFp.sub(BnFp.mul(p.y, zzz), r.y)
+  if (BnFp.isZero(h)) {
+    if (BnFp.isZero(s)) { return Some(bnDouble(r)) }
+    // Addition of inverse points is the last Miller step for order r.
+    return None
+  }
+  val hh = BnFp.sq(h)
+  val hhh = BnFp.mul(h, hh)
+  val v = BnFp.mul(r.x, hh)
+  val x = BnFp.sub(BnFp.sub(BnFp.sq(s), hhh), BnFp.dbl(v))
+  val y = BnFp.sub(BnFp.mul(s, BnFp.sub(v, x)), BnFp.mul(r.y, hhh))
+  Some(BnStep(BnJacobian(x, y, BnFp.mul(r.z, h)), BnFp.sub(BnFp.mul(s, r.x), BnFp.mul(h, r.y)),
+    BnFp.neg(BnFp.mul(s, zz)), BnFp.mul(h, zzz)))
+}
+
+private fun bnLine(step: &BnStep, q: &BnG2.Point): Array<U64, 48> =
+  BnFp12.join(
+    BnFp6.join3(BnFp2.join(step.c, BnFp.ZERO), BnFp2.mulBase(step.x, q.x), BnFp2.ZERO),
+    BnFp6.join3(BnFp2.ZERO, BnFp2.mulBase(step.y, q.y), BnFp2.ZERO)
+  )
+
+data BnPair(val p: BnG1.Point, val q: BnG2.Point)
+private data BnMillerTerm(val p: BnG1.Point, val q: BnG2.Point, val r: BnJacobian)
+
+// Reduced Tate pairing with the Miller loop on the prime-field point.
+// Share the accumulator squaring among all terms of one equation.
+private fun bnMiller(pairs: &Buf<BnPair>): Array<U64, 48> {
+  var terms = Buf<BnMillerTerm>.withCapacity(pairs.len)
+  for (i in 0u64 until pairs.len) {
+    val pair = pairs[i].share()
+    val left = BnG1.toAffine(pair.p)
+    val right = BnG2.toAffine(pair.q)
+    if (left.ok && right.ok) {
+      terms.push(BnMillerTerm(left.p, right.p, BnJacobian(left.p.x, left.p.y, BnFp.ONE)))
+    }
+  }
+  if (terms.len == 0u64) { return BnFp12.ONE }
+  var product = BnFp12.ONE
+  for (i in 0u64 until 253u64) {
+    val bit = 252u64 - i
+    // The last addition would combine inverse points. Its line is vertical.
+    val addBit = bit != 0u64 && ((BnFr.M[bit / 64u64] >> (bit % 64u64)) & 1u64) != 0u64
+    product = BnFp12.sq(product)
+    for (j in 0u64 until terms.len) {
+      val term = terms[j].share()
+      val dbl = bnDouble(term.r)
+      product = BnFp12.mul(product, bnLine(dbl, term.q))
+      val next = if (addBit) {
+        val add = bnAdd(dbl.next, term.p) ?: return BnFp12.ZERO
+        product = BnFp12.mul(product, bnLine(add, term.q))
+        add.next
+      } else { dbl.next }
+      terms[j] = BnMillerTerm(term.p, term.q, next)
+    }
+  }
+  product
+}
+
+// The caller supplies points in the prime-order curve and twist subgroups.
+fun bn254PairingProductIsOne(pairs: &Buf<BnPair>): Bool {
+  val miller = bnMiller(pairs)
+  if (BnFp12.isZero(miller)) { return false }
+  if (BnFp12.eq(miller, BnFp12.ONE)) { return true }
+  val first = BnFp12.mul(BnFp12.conj(miller), BnFp12.inv(miller))
+  val easy = BnFp12.mul(BnFp12.frob(BnFp12.frob(first)), first)
+  var powers: Array<Array<U64, 48>, 16> = [BnFp12.ONE; 16]
+  powers[1u64] = easy
+  for (i in 2u64 until 16u64) { powers[i] = BnFp12.mul(powers[i - 1u64], easy) }
+  // The exponent has one leading bit followed by 190 complete nibbles.
+  var hard = easy
+  for (i in 0u64 until 190u64) {
+    val bit = (189u64 - i) * 4u64
+    val nibble = (BnHardExponent[bit / 64u64] >> (bit % 64u64)) & 15u64
+    for (j in 0u64 until 4u64) { hard = BnFp12.sq(hard) }
+    if (nibble != 0u64) {
+      hard = BnFp12.mul(hard, powers[nibble])
+    }
+  }
+  BnFp12.eq(hard, BnFp12.ONE)
+}
