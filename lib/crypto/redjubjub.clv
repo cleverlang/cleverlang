@@ -1,0 +1,210 @@
+package crypto
+
+// Jubjub over the BLS12-381 scalar field (Zcash protocol §5.4.9.3).
+instance JubjubScalar = MontField(4, [
+  0xd0970e5ed6f72cb7, 0xa6682093ccc81082, 0x06673b0101343b00, 0x0e7db4ea6533afa9
+])
+instance Jubjub = TwistedEdwards(Bls12Fr, JubjubScalar,
+  [0xffffffff00000000, 0x53bda402fffe5bfe, 0x3339d80809a1d805, 0x73eda753299d7d48],
+  [0x01065fd6d6343eb1, 0x292d7f6d37579d26, 0xf5fd9207e6bd7fd4, 0x2a9318e74bfa2b48],
+  [0x47bf46920a95a753, 0xd5b9a7d3ef8e2827, 0xd418a7ff26753b6a, 0x0926d4f32059c712],
+  [0x305632adaaf2b530, 0x6d65674dcedbddbc, 0x53bb37d0c21cfd05, 0x57a1019e6de9b675])
+
+private const JjBindingX: Array<U64, 4> =
+  Bls12Fr.cmont([0x3bce3b7793664337, 0xd1d8da41af03744e, 0x7ff6826ad58004b4, 0x6800f4fa0f001cfc])
+private const JjBindingY: Array<U64, 4> =
+  Bls12Fr.cmont([0x3caefab9380b6a8b, 0xad46f1b0473b803b, 0xe6fb2a6e1e22ab50, 0x6d81d3a9cb45dedb])
+private const JjValueX: Array<U64, 4> =
+  Bls12Fr.cmont([0x36183b2cb4d7ef51, 0x9472c89ac043042d, 0xd8618ed1d15fef4e, 0x273f910d9ecc1615])
+private const JjValueY: Array<U64, 4> =
+  Bls12Fr.cmont([0xa77a81f50667c8d7, 0xbc3332d0fa1ccd18, 0xd32294fd89774ad6, 0x466a7e3a82f67ab1])
+private const JjBindingBase: Jubjub.Point =
+  Jubjub.Point(JjBindingX, JjBindingY, Bls12Fr.ONE, Bls12Fr.cmul(JjBindingX, JjBindingY))
+private const JjValueBase: Jubjub.Point =
+  Jubjub.Point(JjValueX, JjValueY, Bls12Fr.ONE, Bls12Fr.cmul(JjValueX, JjValueY))
+
+private fun jjDecode(bytes: &Bytes, canonical: Bool): Jubjub.Point? {
+  if (bytes.len != 32u64) { return None }
+  var enc: Array<U8, 32> = [0u8; 32]
+  enc.copyFrom(bytes)
+  val decoded = Jubjub.decode(enc)
+  if (decoded.ok) { return Some(decoded.p) }
+  // Before ZIP 216 either parity bit was accepted for a zero x-coordinate.
+  if (canonical || (enc[31u64] & 128u8) == 0u8) { return None }
+  enc[31u64] = enc[31u64] & 127u8
+  val alternate = Jubjub.decode(enc)
+  if (alternate.ok && Bls12Fr.isZero(alternate.p.x)) { Some(alternate.p) } else { None }
+}
+
+// Complete extended Edwards doubling with a = -1 (dbl-2008-hwcd).
+fun jjDouble(p: Jubjub.Point): Jubjub.Point {
+  val a = Bls12Fr.sq(p.x)
+  val b = Bls12Fr.sq(p.y)
+  val c = Bls12Fr.dbl(Bls12Fr.sq(p.z))
+  val d = Bls12Fr.neg(a)
+  val e = Bls12Fr.sub(Bls12Fr.sub(Bls12Fr.sq(Bls12Fr.add(p.x, p.y)), a), b)
+  val g = Bls12Fr.add(d, b)
+  val f = Bls12Fr.sub(g, c)
+  val h = Bls12Fr.sub(d, b)
+  Jubjub.Point(Bls12Fr.mul(e, f), Bls12Fr.mul(g, h), Bls12Fr.mul(f, g), Bls12Fr.mul(e, h))
+}
+
+private fun jjCofactor(p: Jubjub.Point): Jubjub.Point = jjDouble(jjDouble(jjDouble(p)))
+
+private fun jjIdentity(p: Jubjub.Point): Bool = Bls12Fr.isZero(p.x) && Bls12Fr.eq(p.y, p.z)
+
+private fun jjNonSmall(bytes: &Bytes): Jubjub.Point? {
+  val point = jjDecode(bytes, true)?
+  if (jjIdentity(jjCofactor(point))) { None } else { Some(point) }
+}
+
+fun jubjubNonSmallOrder(bytes: &Bytes): Bool = jjNonSmall(bytes) != null
+
+// Affine (u, v) as two canonical little-endian base-field elements.
+fun jubjubNonSmallOrderAffine(bytes: &Bytes): Bytes? {
+  val point = jjNonSmall(bytes)?
+  // The decompressor returns the original point with Z = 1.
+  val u = Bls12Fr.fromMont(point.x)
+  val v = Bls12Fr.fromMont(point.y)
+  var encoded = Bytes.withCapacity(64u64)
+  for (i in 0u64 until 4u64) { encoded.pushLe64(u[i]) }
+  for (i in 0u64 until 4u64) { encoded.pushLe64(v[i]) }
+  Some(encoded)
+}
+
+fun jubjubBaseFieldEncoding(bytes: &Bytes): Bool {
+  if (bytes.len != 32u64) { return false }
+  var big: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { big[31u64 - i] = bytes[i] }
+  Bls12Fr.fromBytes(big).ok
+}
+
+private const JjRadix: Array<U64, 4> = JubjubScalar.cmont([0, 1, 0, 0])
+
+private fun jjChallenge(hash: &Bytes): Array<U64, 4> {
+  var residue = JubjubScalar.ZERO
+  for (i in 0u64 until 8u64) {
+    val limb = hash.loadLe64(8u64 * (7u64 - i))
+    residue = JubjubScalar.add(JubjubScalar.mul(residue, JjRadix),
+      JubjubScalar.toMont([limb, 0, 0, 0]))
+  }
+  JubjubScalar.fromMont(residue)
+}
+
+// Cached extended coordinates for the complete addition used in public multiplication.
+data JjCached(
+  val minus: Array<U64, 4>, val plus: Array<U64, 4>, val z2: Array<U64, 4>, val dt2: Array<U64, 4>
+)
+
+private const JjTwiceD: Array<U64, 4> = Bls12Fr.cmont([
+  0x020cbfadac687d62, 0x525afeda6eaf3a4c, 0xebfb240fcd7affa8, 0x552631ce97f45691
+])
+
+fun jjCache(p: Jubjub.Point): JjCached =
+  JjCached(Bls12Fr.sub(p.y, p.x), Bls12Fr.add(p.y, p.x), Bls12Fr.dbl(p.z),
+    Bls12Fr.mul(p.t, JjTwiceD))
+
+private fun jjCachedTable(p: Jubjub.Point): Array<JjCached, 16> {
+  var entries = [jjCache(Jubjub.IDENTITY); 16]
+  var point = p
+  entries[1u64] = jjCache(point)
+  for (i in 2u64 until 16u64) {
+    point = Jubjub.add(point, p)
+    entries[i] = jjCache(point)
+  }
+  entries
+}
+
+fun jjAddCached(p: Jubjub.Point, q: JjCached): Jubjub.Point {
+  val a = Bls12Fr.mul(Bls12Fr.sub(p.y, p.x), q.minus)
+  val b = Bls12Fr.mul(Bls12Fr.add(p.y, p.x), q.plus)
+  val c = Bls12Fr.mul(p.t, q.dt2)
+  val d = Bls12Fr.mul(p.z, q.z2)
+  val e = Bls12Fr.sub(b, a)
+  val f = Bls12Fr.sub(d, c)
+  val g = Bls12Fr.add(d, c)
+  val h = Bls12Fr.add(b, a)
+  Jubjub.Point(Bls12Fr.mul(e, f), Bls12Fr.mul(g, h), Bls12Fr.mul(f, g), Bls12Fr.mul(e, h))
+}
+
+// Four-bit Straus multiplication. This uses indexed lookup for public
+// verification scalars. The generic curve's secret-scalar API scans the table.
+private fun jjMul2(
+  p: Jubjub.Point, s: Array<U64, 4>, q: Jubjub.Point, c: Array<U64, 4>
+): Jubjub.Point {
+  val pt = jjCachedTable(p)
+  val qt = jjCachedTable(q)
+  var result = Jubjub.IDENTITY
+  // Both canonical scalars have at most 252 bits.
+  for (window in 0u64 until 63u64) {
+    val i = 62u64 - window
+    result = jjDouble(jjDouble(jjDouble(jjDouble(result))))
+    val shift = (i % 16u64) * 4u64
+    val a = (s[i / 16u64] >> shift) & 15u64
+    val b = (c[i / 16u64] >> shift) & 15u64
+    if (a != 0u64) { result = jjAddCached(result, pt[a]) }
+    if (b != 0u64) { result = jjAddCached(result, qt[b]) }
+  }
+  result
+}
+
+export fun redJubjubVerify(
+  key: &Bytes, signature: &Bytes, message: &Bytes, binding: Bool, canonicalR: Bool
+): Bool {
+  if (key.len != 32u64 || signature.len != 64u64) { return false }
+  var scalar: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { scalar[31u64 - i] = signature[32u64 + i] }
+  val s = JubjubScalar.fromBytes(scalar)
+  if (!s.ok) { return false }
+  val vk =
+    (if (binding) { jjDecode(key, true) } else { jjNonSmall(key) }) ?: return false
+  val r = jjDecode(signature.sub(0u64, 32u64), canonicalR) ?: return false
+  var preimage = Bytes.withCapacity(64u64 + message.len)
+  preimage.append(signature.sub(0u64, 32u64))
+  preimage.append(key)
+  preimage.append(message)
+  val c = jjChallenge(blake2bPersonal512(preimage, b"Zcash_RedJubjubH"))
+  val base = if (binding) { JjBindingBase } else { Jubjub.G }
+  val left = jjMul2(base, JubjubScalar.fromMont(s.v), Jubjub.neg(vk), c)
+  jjIdentity(jjCofactor(Jubjub.add(left, Jubjub.neg(r))))
+}
+
+private fun jjMagnitude(bits: U64): U64 =
+  if ((bits >> 63u64) != 0u64) { 0u64 -% bits } else { bits }
+
+law jubjub_balance_magnitude_exact(bits: U64):
+  jjMagnitude(bits).toU128() ==
+  (if (bits < 0x8000000000000000u64) { bits.toU128() }
+    else { 0x10000000000000000u128 - bits.toU128() })
+  proof by bv
+
+private fun jjValueCommitment(magnitude: U64): Jubjub.Point {
+  var bits = magnitude
+  var point = JjValueBase
+  var result = Jubjub.IDENTITY
+  while (bits != 0u64) decreases (bits) {
+    if ((bits & 1u64) != 0u64) { result = Jubjub.add(result, point) }
+    bits = bits >> 1u64
+    if (bits != 0u64) { point = jjDouble(point) }
+  }
+  result
+}
+
+fun redJubjubBindingKey(spends: &Bytes, outputs: &Bytes, balance: I64): Bytes? {
+  if (spends.len % 32u64 != 0u64 || outputs.len % 32u64 != 0u64) { return None }
+  var total = Jubjub.IDENTITY
+  for (i in 0u64 until spends.len / 32u64) {
+    val cv = jjNonSmall(spends.sub(i * 32u64, 32u64))?
+    total = Jubjub.add(total, cv)
+  }
+  for (i in 0u64 until outputs.len / 32u64) {
+    val cv = jjNonSmall(outputs.sub(i * 32u64, 32u64))?
+    total = Jubjub.add(total, Jubjub.neg(cv))
+  }
+  if (balance != 0i64) {
+    val value = jjValueCommitment(jjMagnitude(balance.truncU64()))
+    total = Jubjub.add(total, if (balance < 0i64) { value } else { Jubjub.neg(value) })
+  }
+  val encoded = Jubjub.encode(total)
+  Some(encoded.sub(0u64, 32u64).toBuf())
+}
