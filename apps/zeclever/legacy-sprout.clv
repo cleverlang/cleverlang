@@ -1,0 +1,92 @@
+package zeclever
+
+import crypto.BnG1
+import crypto.BnG2
+import crypto.BnPair
+import crypto.bn254DecodeG1
+import crypto.bn254DecodeG2
+import crypto.bn254PairingProductIsOne
+
+const SproutLegacyProofBytes: U64 = 296u64
+
+private data SproutLegacyProof(
+  val a: BnG1.Point, val aPrime: BnG1.Point, val b: BnG2.Point, val bPrime: BnG1.Point,
+  val c: BnG1.Point, val cPrime: BnG1.Point, val k: BnG1.Point, val h: BnG1.Point
+)
+
+private fun decodeSproutLegacyProof(raw: &Bytes): SproutLegacyProof? {
+  if (raw.len != SproutLegacyProofBytes) { return None }
+  val a = bn254DecodeG1(raw.sub(0u64, 33u64))?
+  val aPrime = bn254DecodeG1(raw.sub(33u64, 33u64))?
+  val b = bn254DecodeG2(raw.sub(66u64, 65u64))?
+  val bPrime = bn254DecodeG1(raw.sub(131u64, 33u64))?
+  val c = bn254DecodeG1(raw.sub(164u64, 33u64))?
+  val cPrime = bn254DecodeG1(raw.sub(197u64, 33u64))?
+  val k = bn254DecodeG1(raw.sub(230u64, 33u64))?
+  val h = bn254DecodeG1(raw.sub(263u64, 33u64))?
+  Some(SproutLegacyProof(a, aPrime, b, bPrime, c, cPrime, k, h))
+}
+
+private fun sproutLegacyInputs(inputs: &Bytes, key: &SproutLegacyKey): BnG1.Point {
+  var result = key.icBase
+  for (i in 0u64 until 9u64) {
+    val start = 32u64 * i
+    val scalar = [inputs.loadLe64(start), inputs.loadLe64(start + 8u64),
+      inputs.loadLe64(start + 16u64), inputs.loadLe64(start + 24u64)]
+    result = BnG1.add(result, BnG1.mulPlain(key.ic[i], scalar))
+  }
+  result
+}
+
+private fun sameBnPairing(a: BnPair, b: BnPair): Bool {
+  var terms = Buf<BnPair>.withCapacity(2u64)
+  terms.push(a)
+  terms.push(BnPair(BnG1.neg(b.p), b.q))
+  bn254PairingProductIsOne(terms)
+}
+
+private fun sameBnPairingProduct(a: BnPair, b: BnPair, c: BnPair): Bool {
+  var terms = Buf<BnPair>.withCapacity(3u64)
+  terms.push(a)
+  terms.push(BnPair(BnG1.neg(b.p), b.q))
+  terms.push(BnPair(BnG1.neg(c.p), c.q))
+  bn254PairingProductIsOne(terms)
+}
+
+// BCTV14 (libsnark r1cs_ppzksnark). Check each equation independently.
+private fun sproutLegacyEquations(
+  proof: &SproutLegacyProof, key: &SproutLegacyKey, publicInput: BnG1.Point
+): Bool {
+  val g2 = BnG2.G
+  if (!sameBnPairing(BnPair(proof.a, key.alphaA), BnPair(proof.aPrime, g2)) ||
+      !sameBnPairing(BnPair(key.alphaB, proof.b), BnPair(proof.bPrime, g2)) ||
+      !sameBnPairing(BnPair(proof.c, key.alphaC), BnPair(proof.cPrime, g2))) { return false }
+  val aWithInput = BnG1.add(proof.a, publicInput)
+  if (!sameBnPairingProduct(BnPair(aWithInput, proof.b), BnPair(proof.h, key.rCZ),
+    BnPair(proof.c, g2))) { return false }
+  sameBnPairingProduct(BnPair(proof.k, key.gamma),
+    BnPair(BnG1.add(aWithInput, proof.c), key.gammaBetaG2), BnPair(key.gammaBetaG1, proof.b))
+}
+
+fun hasSproutLegacy(tx: &DecodedTransaction): Bool =
+  (tx.effects.header.version == 2u32 || tx.effects.header.version == 3u32) &&
+  tx.effects.sprout.joinsplits != 0u64
+
+fun verifySproutLegacy(raw: &Bytes, tx: &DecodedTransaction): Result<U64, DecodeError> {
+  if (!hasSproutLegacy(tx)) { return Ok(0u64) }
+  val key = sproutLegacyKey()
+  val publicKey = legacyJoinSplitPubKey(tx)
+  val count = tx.effects.sprout.joinsplits
+  for (i in 0u64 until count) {
+    val start = tx.legacy.joinsplits + i * PHGRJoinSplitBytes
+    val proof = decodeSproutLegacyProof(raw.sub(start + 304u64, SproutLegacyProofBytes))
+      ?: return Err(DecodeError.SproutLegacyEncoding)
+    val inputs =
+      sproutProofInputs(raw.sub(start, PHGRJoinSplitBytes), raw.sub(publicKey, 32u64), true)
+      ?: return Err(DecodeError.SproutLegacyEncoding)
+    if (!sproutLegacyEquations(proof, key, sproutLegacyInputs(inputs, key))) {
+      return Err(DecodeError.SproutLegacyPairing)
+    }
+  }
+  Ok(count)
+}
