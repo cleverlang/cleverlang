@@ -1,0 +1,79 @@
+package zeclever
+
+import std.*
+
+private fun crcBitwise(c0: U32, bytes: &Bytes, from: U64, n: U64): U32 {
+  var crc = c0
+  for (i in from until from + n) {
+    crc = crc ^ bytes[i].toU32()
+    for (bit in 0u64 until 8u64) {
+      crc = if (crc & 1u32 == 1u32) { (crc >> 1u32) ^ 0xedb88320u32 } else { crc >> 1u32 }
+    }
+  }
+  crc
+}
+
+// The kernel checks the register split. Exhaustively check the byte table
+// through the production entry point before running either timed variant.
+private fun testCrcTable(): Bool {
+  val zero = Bytes.zeros(1u64)
+  for (i in 0u64 until 256u64) {
+    val state = i.truncU32()
+    if (logCrcUpdate(state, zero, 0u64, 1u64) != crcBitwise(state, zero, 0u64, 1u64)) {
+      return false
+    }
+  }
+  logCrc(b"123456789", 0u64, 9u64) == 0xcbf43926u32 && logCrc(b"", 0u64, 0u64) == 0u32
+}
+
+private fun testBoundedReader(): Bool {
+  var disk = memDisk(0xffffffffffffffffu64)
+  val opened = logOpen(disk, b"test") ?: return false
+  var log = opened
+  if (!log.append(disk, b"small") || !log.append(disk, b"large enough") || !log.commit(disk)) {
+    return false
+  }
+  var scratch = Bytes()
+  val first = logReadBoundedRecord(disk, log.h, 0u64, log.committed, 5u64, 20u64, scratch)
+  if (first != 13u64 || scratch != b"small") { return false }
+  val refused = logReadBoundedRecord(disk, log.h, first, log.committed, 5u64, 11u64, scratch)
+  if (refused != fsFail || scratch != b"small") { return false }
+  val second = logReadBoundedRecord(disk, log.h, first, log.committed, 5u64, 20u64, scratch)
+  if (second != log.committed || scratch != b"large enough") { return false }
+  val damaged = disk.storeWriteAt(log.h, first + logHeader, b"X")
+  if (damaged != 1u64) { return false }
+  var append = b"preserved"
+  val corrupted = log.recordAt(disk, first, append)
+  corrupted == fsFail && append == b"preserved"
+}
+
+private partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() != 1u64 || !testBoundedReader() || !testCrcTable()) { return 1u8 }
+  val mode = args.bytes(0u64)
+  if (mode == b"check") { out.println(b"PASS: CRC table, standard vectors, and bounded record reads"); return 0u8 }
+  if (mode != b"table" && mode != b"bitwise") { return 2u8 }
+  val width = 8388608u64
+  var bytes = Bytes.zeros(width)
+  var random = 0x1d3cb870u32
+  for (i in 0u64 until width) {
+    random = random ^ (random << 13u32)
+    random = random ^ (random >> 17u32)
+    random = random ^ (random << 5u32)
+    bytes[i] = random.truncU8()
+  }
+  val head = logCrcUpdate(random, bytes, 41u64, 1007u64)
+  val tail = logCrcUpdate(head, bytes, 1048u64, 21u64)
+  if (tail != crcBitwise(random, bytes, 41u64, 1028u64)) { return 1u8 }
+  val fast = mode == b"table"
+  val start = clock.now()
+  var crc = 0xffffffffu32
+  for (pass in 0u64 until 32u64) {
+    crc = if (fast) { logCrcUpdate(crc, bytes, 0u64, width) }
+    else { crcBitwise(crc, bytes, 0u64, width) }
+  }
+  val elapsed = clock.now() -% start
+  out.printU64(elapsed)
+  out.printU64(crc.toU64())
+  0u8
+}
