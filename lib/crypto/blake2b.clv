@@ -186,6 +186,131 @@ fun blake2bPersonal512Checkpoint(
   digest
 }
 
+// BLAKE2b-400 for a batch of 144-byte messages sharing their first 128 bytes.
+// The caller can reuse the returned state with any number of 16-byte suffixes.
+export fun blake2b400Prefix128(
+  prefix: &Array<U8, 128>, personal: &Array<U8, 16>
+): Array<U64, 8> {
+  var h = IV
+  h[0u64] = h[0u64] ^ 0x01010032u64
+  h[6u64] = h[6u64] ^ personal.loadLe64(0u64)
+  h[7u64] = h[7u64] ^ personal.loadLe64(8u64)
+  compress(h, prefix, 128u64, 0u64, false)
+  h
+}
+
+export fun blake2b400Suffix16(
+  out: &mut Array<U8, 50>, prefixState: &Array<U64, 8>, suffix: &Array<U8, 16>
+) {
+  var last: Array<U8, 128> = [0u8; 128]
+  last.sub(0u64, 16u64).copyFrom(suffix)
+  var h: Array<U64, 8> = [0u64; 8]
+  for (i in 0u64 until 8u64) { h[i] = prefixState[i] }
+  compress(h, last, 144u64, 0u64, true)
+  for (i in 0u64 until 6u64) { out.storeLe64(8u64 * i, h[i]) }
+  out[48u64] = h[6u64].truncU8()
+  out[49u64] = (h[6u64] >> 8).truncU8()
+}
+
+private inline fun mix4(
+  a: Vec<U64, 4>, b: Vec<U64, 4>, c: Vec<U64, 4>, d: Vec<U64, 4>,
+  x: Vec<U64, 4>, y: Vec<U64, 4>
+): (Vec<U64, 4>, Vec<U64, 4>, Vec<U64, 4>, Vec<U64, 4>) {
+  val a1 = a +% b +% x
+  val d1 = rotr(d ^ a1, 32)
+  val c1 = c +% d1
+  val b1 = rotr(b ^ c1, 24)
+  val a2 = a1 +% b1 +% y
+  val d2 = rotr(d1 ^ a2, 16)
+  val c2 = c1 +% d2
+  val b2 = rotr(b1 ^ c2, 63)
+  (a2, b2, c2, d2)
+}
+
+// Four finalizations with the same 12-byte suffix prefix and independent final U32 words.
+export fun blake2b400SuffixGroups4(
+  out: &mut Array<U8, 200>, prefixState: &Array<U64, 8>, suffix: &Array<U8, 12>,
+  groups: &Array<U32, 4>
+) {
+  var m: Array<Vec<U64, 4>, 16> = [Vec<U64, 4>.splat(0); 16]
+  m[0u64] = Vec<U64, 4>.splat(suffix.loadLe64(0u64))
+  val g = Vec<U64, 4>(groups[0u64].toU64(), groups[1u64].toU64(),
+    groups[2u64].toU64(), groups[3u64].toU64())
+  m[1u64] = Vec<U64, 4>.splat(suffix.loadLe32(8u64).toU64()) | (g << 32)
+  var v: Array<Vec<U64, 4>, 16> = [Vec<U64, 4>.splat(0); 16]
+  for (i in 0u64 until 8u64) {
+    v[i] = Vec<U64, 4>.splat(prefixState[i])
+    v[i + 8u64] = Vec<U64, 4>.splat(IV[i])
+  }
+  v[12u64] = v[12u64] ^ Vec<U64, 4>.splat(144u64)
+  v[14u64] = ~v[14u64]
+  for (r in 0u64 until 12u64) {
+    val s = 16u64 * r
+    val (a04, b04, c04, d04) =
+      mix4(v[0u64], v[4u64], v[8u64], v[12u64], m[SIGMA[s]], m[SIGMA[s + 1]])
+    v[0u64] = a04
+    v[4u64] = b04
+    v[8u64] = c04
+    v[12u64] = d04
+    val (a15, b15, c15, d15) =
+      mix4(v[1u64], v[5u64], v[9u64], v[13u64], m[SIGMA[s + 2]], m[SIGMA[s + 3]])
+    v[1u64] = a15
+    v[5u64] = b15
+    v[9u64] = c15
+    v[13u64] = d15
+    val (a26, b26, c26, d26) =
+      mix4(v[2u64], v[6u64], v[10u64], v[14u64], m[SIGMA[s + 4]], m[SIGMA[s + 5]])
+    v[2u64] = a26
+    v[6u64] = b26
+    v[10u64] = c26
+    v[14u64] = d26
+    val (a37, b37, c37, d37) =
+      mix4(v[3u64], v[7u64], v[11u64], v[15u64], m[SIGMA[s + 6]], m[SIGMA[s + 7]])
+    v[3u64] = a37
+    v[7u64] = b37
+    v[11u64] = c37
+    v[15u64] = d37
+    val (a05, b05, c05, d05) =
+      mix4(v[0u64], v[5u64], v[10u64], v[15u64], m[SIGMA[s + 8]], m[SIGMA[s + 9]])
+    v[0u64] = a05
+    v[5u64] = b05
+    v[10u64] = c05
+    v[15u64] = d05
+    val (a16, b16, c16, d16) =
+      mix4(v[1u64], v[6u64], v[11u64], v[12u64], m[SIGMA[s + 10]], m[SIGMA[s + 11]])
+    v[1u64] = a16
+    v[6u64] = b16
+    v[11u64] = c16
+    v[12u64] = d16
+    val (a27, b27, c27, d27) =
+      mix4(v[2u64], v[7u64], v[8u64], v[13u64], m[SIGMA[s + 12]], m[SIGMA[s + 13]])
+    v[2u64] = a27
+    v[7u64] = b27
+    v[8u64] = c27
+    v[13u64] = d27
+    val (a34, b34, c34, d34) =
+      mix4(v[3u64], v[4u64], v[9u64], v[14u64], m[SIGMA[s + 14]], m[SIGMA[s + 15]])
+    v[3u64] = a34
+    v[4u64] = b34
+    v[9u64] = c34
+    v[14u64] = d34
+  }
+  for (i in 0u64 until 6u64) {
+    val word = Vec<U64, 4>.splat(prefixState[i]) ^ v[i] ^ v[i + 8u64]
+    val offset = i * 8u64
+    out.storeLe64(offset, word.lane(0))
+    out.storeLe64(offset + 50u64, word.lane(1))
+    out.storeLe64(offset + 100u64, word.lane(2))
+    out.storeLe64(offset + 150u64, word.lane(3))
+  }
+  val last = Vec<U64, 4>.splat(prefixState[6u64]) ^ v[6u64] ^ v[14u64]
+  out.storeLe16(48u64, last.lane(0).truncU16())
+  out.storeLe16(98u64, last.lane(1).truncU16())
+  out.storeLe16(148u64, last.lane(2).truncU16())
+  out.storeLe16(198u64, last.lane(3).truncU16())
+}
+
+// Append the `outLen`-byte digest of `msg` under `key` (empty: unkeyed) to `out`.
 fun blake2bInto(out: &mut Buf<U8>, key: &Bytes, msg: &Bytes, outLen: U64) {
   var h: Array<U64, 8> = [0; 8]
   hashWords(h, key, msg, outLen)
