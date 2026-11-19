@@ -1,0 +1,118 @@
+package crypto
+
+// Variable-time square roots of public Vesta base-field elements in Montgomery form.
+// q - 1 = 2^32 * t. Unity is 5^t, a generator of the order-2^32 subgroup.
+private const SqrtUnity: Array<U64, 4> =
+  [0x218077428c9942de, 0xcc49578921b60494, 0xac2e5d27b2efbee2, 0x0b79fa897f2db056]
+
+// Sliding-window plan for (t - 1)/2, starting at exponent one.
+// Each row is [squarings, odd exponent to multiply in], with zero meaning no multiply.
+private const SqrtChain: Array<Array<U64, 2>, 20> = [
+  [129, 1], [7, 9], [7, 13], [4, 3], [7, 15], [2, 3], [10, 9], [4, 9], [5, 9], [4, 5],
+  [7, 13], [4, 13], [1, 1], [5, 3], [4, 1], [7, 13], [4, 13], [3, 3], [3, 1], [4, 0],
+]
+
+private fun sqrtSquares(a: Array<U64, 4>, n: U64): Array<U64, 4> =
+  Fq.sqPublicChain(a, n)
+
+private fun sqrtHalfPower(a: Array<U64, 4>): Array<U64, 4> {
+  val a2 = Fq.sq(a)
+  var odds: Array<Array<U64, 4>, 8> = [[0u64; 4]; 8]
+  odds[0u64] = a
+  for (i in 1u64 until 8u64) { odds[i] = Fq.mul(odds[i - 1u64], a2) }
+  var x = a
+  for (i in 0u64 until 20u64) {
+    val step = SqrtChain[i]
+    x = sqrtSquares(x, step[0u64])
+    if (step[1u64] != 0u64) { x = Fq.mul(x, odds[step[1u64] / 2u64]) }
+  }
+  x
+}
+
+comptime fun sqrtPowers(g: Array<U64, 4>): Array<Array<U64, 4>, 256> {
+  var result: Array<Array<U64, 4>, 256> = [[0u64; 4]; 256]
+  result[0u64] = Fq.ONE
+  for (i in 1u64 until 256u64) { result[i] = Fq.mul(result[i - 1u64], g) }
+  result
+}
+
+private fun sqrtHash(x: Array<U64, 4>): U64 =
+  ((x[0u64].truncU32() *% 0x4b7fdd31u32) >> 22u32).toU64()
+
+comptime fun sqrtInverse(g: Array<U64, 4>): Array<U8, 1024> {
+  var result: Array<U8, 1024> = [0u8; 1024]
+  var value = Fq.ONE
+  for (i in 0u64 until 256u64) {
+    result[sqrtHash(value)] = (256u64 - i).truncU8()
+    value = Fq.mul(value, g)
+  }
+  result
+}
+
+private const SqrtRadix0: Array<Array<U64, 4>, 256> = sqrtPowers(SqrtUnity)
+private const SqrtRadix1: Array<Array<U64, 4>, 256> = sqrtPowers(sqrtSquares(SqrtUnity, 8u64))
+private const SqrtRadix2: Array<Array<U64, 4>, 256> = sqrtPowers(sqrtSquares(SqrtUnity, 16u64))
+private const SqrtRadix3: Array<Array<U64, 4>, 256> = sqrtPowers(sqrtSquares(SqrtUnity, 24u64))
+private const SqrtDigits: Array<U8, 1024> = sqrtInverse(sqrtSquares(SqrtUnity, 24u64))
+
+private fun sqrtDigit(x: Array<U64, 4>): U64 = SqrtDigits[sqrtHash(x)].toU64()
+
+// Find the exponent c such that a^t * Unity^c = 1, one low byte at a time.
+// After cancelling the known low bytes, the projection for the next byte lies in
+// the order-256 subgroup. For a square c is even, so the root correction is Unity^(c/2).
+export fun vestaSqrtPublic(a: Array<U64, 4>): Array<U64, 4>? {
+  if (Fq.isZero(a)) { return Some(a) }
+  val power = sqrtHalfPower(a)
+  val candidate = Fq.mul(a, power)
+  val residue = Fq.mul(candidate, power)
+  val r8 = sqrtSquares(residue, 8u64)
+  val r16 = sqrtSquares(r8, 8u64)
+  val d0 = sqrtDigit(sqrtSquares(r16, 8u64))
+  if ((d0 & 1u64) != 0u64) { return None }
+  val d1 = sqrtDigit(Fq.mul(r16, SqrtRadix2[d0]))
+  val d2 = sqrtDigit(Fq.mul(Fq.mul(r8, SqrtRadix1[d0]), SqrtRadix2[d1]))
+  val d3 =
+    sqrtDigit(Fq.mul(Fq.mul(Fq.mul(residue, SqrtRadix0[d0]), SqrtRadix1[d1]), SqrtRadix2[d2]))
+  val half = (d0 | (d1 << 8u64) | (d2 << 16u64) | (d3 << 24u64)) >> 1u64
+  val low = Fq.mul(candidate, SqrtRadix0[half & 255u64])
+  val mid = Fq.mul(low, SqrtRadix1[(half >> 8u64) & 255u64])
+  val high = Fq.mul(mid, SqrtRadix2[(half >> 16u64) & 255u64])
+  val root = Fq.mul(high, SqrtRadix3[half >> 24u64])
+  if (Fq.eq(Fq.sq(root), a)) { Some(root) } else { None }
+}
+
+// Replay the chain in two integer limbs and exhaust the order-256 lookup domain.
+comptime fun sqrtPlanExponent(): Array<U128, 2> {
+  var lo = 1u128
+  var hi = 0u128
+  for (i in 0u64 until 20u64) {
+    val step = SqrtChain[i]
+    val n = step[0u64].toU128()
+    if (n >= 128u128) {
+      hi = lo << (n - 128u128)
+      lo = step[1u64].toU128()
+    } else {
+      hi = (hi << n) | (lo >> (128u128 - n))
+      lo = (lo << n) | step[1u64].toU128()
+    }
+  }
+  [lo, hi]
+}
+
+comptime fun sqrtTableMatches(): Bool {
+  if (!Fq.eq(sqrtSquares(SqrtUnity, 32u64), Fq.ONE) ||
+      Fq.eq(sqrtSquares(SqrtUnity, 31u64), Fq.ONE)) { return false }
+  for (i in 0u64 until 256u64) {
+    if (sqrtDigit(SqrtRadix3[i]) != (256u64 - i) % 256u64) { return false }
+  }
+  true
+}
+
+private const SqrtExponentLow: U128 = sqrtPlanExponent()[0u64]
+private const SqrtExponentHigh: U128 = sqrtPlanExponent()[1u64]
+private const SqrtTableCheck: Bool = sqrtTableMatches()
+
+law vesta_sqrt_constants(witness: Bool):
+  !witness || (SqrtExponentLow == 0x11234c7e04ca546ec6237590u128 &&
+      SqrtExponentHigh == (1u128 << 93u128) && SqrtTableCheck)
+  proof by bv
