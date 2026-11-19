@@ -1,0 +1,464 @@
+package zeclever
+
+import std.*
+
+const HeaderBatch: U64 = 2000u64
+const LocatorLimit: U64 = 101u64
+const InventoryLimit: U64 = 50000u64
+const MsgBlock: U32 = 2u32
+private const BlockInventoryBatch: U64 = 500u64
+
+private data PeerLocator(val count: U64, val cursor: U64, val stop: IndexedHeaderHash)
+data BlockInventoryReply(val payload: Bytes, val continuation: U64?)
+
+fun canonicalIds(index: &HeaderIndex): Result<Buf<U64>, PeerError> {
+  val best = index.best ?: return Err(PeerError.EmptyResponse)
+  val count = index.entries[best].height + 1u64
+  var ids = Buf<U64>.withCapacity(count)
+  for (i in 0u64 until count) { ids.push(0u64) }
+  var current: U64? = Some(best)
+  for (i in 0u64 until count) {
+    val id = current ?: return Err(PeerError.Frame)
+    ids[count - 1u64 - i] = id
+    current = index.entries[id].parent
+  }
+  if (current != null) { return Err(PeerError.Frame) }
+  Ok(ids)
+}
+
+fun commandIs(message: &PeerMessage, command: &Bytes): Bool {
+  if (message.command.len != command.len) { return false }
+  for (i in 0u64 until command.len) {
+    if (message.command[i] != command[i]) { return false }
+  }
+  true
+}
+
+fun readPeerBlock(
+  fs: &mut Fs, log: &Log, offsets: &Buf<U64>, id: U64, raw: &mut Buf<U8>
+): Result<U64, PeerError> {
+  if (id >= offsets.len) { return Err(PeerError.Frame) }
+  val read = readJournalBlock(fs, log, offsets[id], raw)
+  when (read) {
+    is Err -> Err(PeerError.Block(read.error))
+    is Ok -> Ok(read.value)
+  }
+}
+
+private fun readPeerHeader(
+  fs: &mut Fs, log: &Log, archive: &ForkArchive, id: U64, raw: &mut Bytes
+): Result<Bool, PeerError> {
+  if (id >= archive.offsets.len || raw.len != HeaderBytes) {
+    return Err(PeerError.Block(DecodeError.Journal))
+  }
+  val offset = archive.offsets[id]
+  if (!fitsSpan(log.committed, offset, logHeader + HeaderBytes) ||
+      fs.readAt(log.h, offset + logHeader, raw) != HeaderBytes) {
+    return Err(PeerError.Block(DecodeError.Journal))
+  }
+  val digest = sha256d(raw)
+  if (indexedHeaderHash(digest.sub(0u64, 32u64), 0u64) != archive.index.entries[id].hash) {
+    return Err(PeerError.Block(DecodeError.Journal))
+  }
+  Ok(true)
+}
+
+private fun parsePeerLocator(request: &Bytes): Result<PeerLocator, PeerError> {
+  if (request.len < 37u64) { return Err(PeerError.Frame) }
+  var cursor = 4u64
+  val count = compactSize(request, cursor).ok() ?: return Err(PeerError.Frame)
+  if (count > LocatorLimit || request.len - cursor != (count + 1u64) * 32u64) {
+    return Err(PeerError.Frame)
+  }
+  Ok(PeerLocator(count, cursor, indexedHeaderHash(request, cursor + count * 32u64)))
+}
+
+private fun locatorSuccessor(
+  index: &HeaderIndex, chain: &Buf<U64>, request: &Bytes, locator: &PeerLocator
+): U64 {
+  for (i in 0u64 until locator.count) {
+    val hash = indexedHeaderHash(request, locator.cursor + i * 32u64)
+    val id = index.byHash.get(hash)
+    if (id != null) {
+      val height = index.entries[id].height
+      if (height < chain.len && chain[height] == id) { return height + 1u64 }
+    }
+  }
+  1u64
+}
+
+private fun inventoryEnd(start: U64, length: U64): U64 =
+  if (start >= length || length - start <= BlockInventoryBatch) { length }
+else { start + BlockInventoryBatch }
+
+law block_inventory_window_in_range(start: U64, length: U64):
+  start > length ||
+  (inventoryEnd(start, length) >= start &&
+      inventoryEnd(start, length) <= length &&
+      inventoryEnd(start, length) - start <= BlockInventoryBatch &&
+      (inventoryEnd(start, length) == length ||
+          inventoryEnd(start, length) - start == BlockInventoryBatch))
+  proof by bv
+
+private fun appendBlockInventoryItem(payload: &mut Buf<U8>, hash: IndexedHeaderHash) {
+  payload.pushLe32(MsgBlock)
+  appendIndexedHeaderHash(payload, hash)
+}
+
+fun tipBlockInventory(index: &HeaderIndex): Bytes {
+  var reply = Bytes()
+  val tip = index.best ?: return reply
+  appendCompactSize(reply, 1u64)
+  appendBlockInventoryItem(reply, index.entries[tip].hash)
+  reply
+}
+
+fun peerBlockInventory(
+  index: &HeaderIndex, chain: &Buf<U64>, request: &Bytes
+): Result<BlockInventoryReply, PeerError> {
+  val locator = parsePeerLocator(request)?
+  val start = locatorSuccessor(index, chain, request, locator)
+  var end = inventoryEnd(start, chain.len)
+  val stopId = index.byHash.get(locator.stop)
+  if (stopId != null) {
+    val stopHeight = index.entries[stopId].height
+    if (stopHeight >= start && stopHeight < end && chain[stopHeight] == stopId) {
+      end = stopHeight
+    }
+  }
+  if (end <= start) { return Ok(BlockInventoryReply(Bytes(), None)) }
+  val count = end - start
+  var reply = Bytes.withCapacity(3u64 + count * 36u64)
+  appendCompactSize(reply, count)
+  for (height in start until end) { appendBlockInventoryItem(
+    reply,
+    index.entries[chain[height]].hash
+  ) }
+  val continuation = if (count == BlockInventoryBatch) { Some(chain[end - 1u64]) } else { None }
+  Ok(BlockInventoryReply(reply, continuation))
+}
+
+fun peerBlockInventoryVector(): Bool {
+  var index = emptyHeaderIndex(1u64, 9u64)
+  var parent: U64? = None
+  for (height in 0u64 until 503u64) {
+    val hash = IndexedHeaderHash(height + 1u64, 0u64, 0u64, 0u64)
+    parent = Some(saveVerifiedHeader(index,
+      HeaderIndexEntry(hash, parent, height, 0u32, 0u32, [height + 1u64, 0, 0, 0, 0])))
+  }
+  val fork = IndexedHeaderHash(900u64, 0u64, 0u64, 0u64)
+  val side = saveVerifiedHeader(index,
+    HeaderIndexEntry(fork, Some(5u64), 6u64, 0u32, 0u32, [7, 0, 0, 0, 0]))
+  val chain = canonicalIds(index).ok() ?: return false
+  var request = Bytes()
+  request.pushLe32(0u32)
+  request.push(2u8)
+  appendIndexedHeaderHash(request, index.entries[side].hash)
+  appendIndexedHeaderHash(request, index.entries[0u64].hash)
+  appendIndexedHeaderHash(request, IndexedHeaderHash(0u64, 0u64, 0u64, 0u64))
+  val first = peerBlockInventory(index, chain, request).ok() ?: return false
+  var at = 0u64
+  if (compactSize(first.payload, at).ok() != Some(500u64) ||
+      first.payload.len != 18003u64 || first.continuation != Some(500u64)) { return false }
+  for (i in 0u64 until 500u64) {
+    val item = at + i * 36u64
+    if (first.payload.loadLe32(item) != MsgBlock ||
+        indexedHeaderHash(first.payload, item + 4u64) !=
+        index.entries[i + 1u64].hash) { return false }
+  }
+  request.storeLe64(37u64, index.entries[500u64].hash.a)
+  request.storeLe64(69u64, index.entries[502u64].hash.a)
+  val stopped = peerBlockInventory(index, chain, request).ok() ?: return false
+  if (stopped.payload.len != 37u64 || stopped.payload[0u64] != 1u8 ||
+      indexedHeaderHash(stopped.payload, 5u64) != index.entries[501u64].hash ||
+      stopped.continuation != null) { return false }
+  request.storeLe64(69u64, index.entries[501u64].hash.a)
+  val empty = peerBlockInventory(index, chain, request).ok() ?: return false
+  if (empty.payload.len != 0u64 || empty.continuation != null) { return false }
+  request.push(0u8)
+  peerBlockInventory(index, chain, request) is Err
+}
+
+fun peerHeaders(
+  fs: &mut Fs, log: &Log, archive: &ForkArchive, chain: &Buf<U64>, request: &Bytes
+): Result<Bytes, PeerError> {
+  val locator = parsePeerLocator(request)?
+  var entries = Bytes()
+  var count = 0u64
+  var raw = Bytes.zeros(HeaderBytes)
+  if (locator.count == 0u64) {
+    val id = archive.index.byHash.get(locator.stop)
+    if (id != null) {
+      val read = readPeerHeader(fs, log, archive, id, raw)?
+      entries.append(raw)
+      entries.push(0u8)
+      count = 1u64
+    }
+  } else {
+    val start = locatorSuccessor(archive.index, chain, request, locator)
+    val end = if (start + HeaderBatch < chain.len) { start + HeaderBatch } else { chain.len }
+    for (height in start until end) {
+      val id = chain[height]
+      val read = readPeerHeader(fs, log, archive, id, raw)?
+      entries.append(raw)
+      entries.push(0u8)
+      count = count + 1u64
+      if (archive.index.entries[id].hash == locator.stop) { break }
+    }
+  }
+  var answer = Bytes.withCapacity(entries.len + 3u64)
+  appendCompactSize(answer, count)
+  answer.append(entries)
+  Ok(answer)
+}
+
+private fun servePeerBlocks(
+  net: &mut Net, connection: U64, fs: &mut Fs, log: &Log, archive: &ForkArchive, request: &Bytes,
+  continuation: U64?
+): Result<U64?, PeerError> {
+  var cursor = 0u64
+  val width = compactSize(request, cursor).ok() ?: return Err(PeerError.Frame)
+  if (width > InventoryLimit || request.len - cursor != width * 36u64) {
+    return Err(PeerError.Frame)
+  }
+  var raw = Bytes()
+  var missing = Bytes()
+  var count = 0u64
+  var pending = continuation
+  for (i in 0u64 until width) {
+    val at = cursor + i * 36u64
+    val id = if (request.loadLe32(at) == MsgBlock) {
+      archive.index.byHash.get(indexedHeaderHash(request, at + 4u64))
+    } else { None }
+    if (id == null) {
+      missing.append(request.sub(at, 36u64))
+      count = count + 1u64
+    } else {
+      val read = readPeerBlock(fs, log, archive.offsets, id, raw)?
+      if (!sendPeer(net, connection, b"block", raw)) { return Err(PeerError.Send) }
+      if (pending == Some(id)) {
+        val tip = tipBlockInventory(archive.index)
+        if (!sendPeer(net, connection, b"inv", tip)) { return Err(PeerError.Send) }
+        pending = None
+      }
+    }
+  }
+  if (count != 0u64) {
+    var answer = Bytes.withCapacity(missing.len + 3u64)
+    appendCompactSize(answer, count)
+    answer.append(missing)
+    if (!sendPeer(net, connection, b"notfound", answer)) { return Err(PeerError.Send) }
+  }
+  Ok(pending)
+}
+
+private partial fun serveArchivePeer(
+  net: &mut Net, clock: &mut Clock, connection: U64, nonce: U64,
+  fs: &mut Fs, log: &Log, archive: &ForkArchive, chain: &Buf<U64>
+): Result<Bool, PeerError> {
+  val version = peerHandshake(net, clock, connection, nonce, 1u64, (chain.len - 1u64).truncU32())?
+  var continuation: U64? = None
+  while (true) {
+    val request = recvPeer(net, clock, connection)?
+    if (commandIs(request, b"getheaders")) {
+      val reply = peerHeaders(fs, log, archive, chain, request.payload)?
+      if (!sendPeer(net, connection, b"headers", reply)) { return Err(PeerError.Send) }
+    } else if (commandIs(request, b"getblocks")) {
+      val reply = peerBlockInventory(archive.index, chain, request.payload)?
+      if (reply.payload.len != 0u64 && !sendPeer(net, connection, b"inv", reply.payload)) {
+        return Err(PeerError.Send)
+      }
+      if (reply.continuation != null) { continuation = reply.continuation }
+    } else if (commandIs(request, b"getdata")) {
+      continuation =
+        servePeerBlocks(net, connection, fs, log, archive, request.payload, continuation)?
+    } else if (commandIs(request, b"ping") && request.payload.len == 8u64) {
+      if (!sendPeer(net, connection, b"pong", request.payload)) { return Err(PeerError.Send) }
+    }
+  }
+  Ok(true)
+}
+
+private partial fun serveArchive(
+  net: &mut Net, clock: &mut Clock, rng: &mut Rng, err: &mut Out, fs: &mut Fs,
+  log: &Log, archive: &ForkArchive, host: &Bytes, port: U64
+): Result<U64, PeerError> {
+  val chain = canonicalIds(archive.index)?
+  val listener = net.listenOn(host, port)
+  if (listener == 0u64) { return Err(PeerError.Connect) }
+  err.write(b"listening ")
+  err.printU64(net.port(listener))
+  while (true) {
+    val connection = net.accept(listener)
+    if (connection == 0u64) { break }
+    val nonce = rng.nextU64()
+    val handled = serveArchivePeer(net, clock, connection, nonce, fs, log, archive, chain)
+    net.close(connection)
+    if (handled is Err && handled.error is PeerError.Block) {
+      net.close(listener)
+      return Err(handled.error)
+    }
+  }
+  net.close(listener)
+  Err(PeerError.Connect)
+}
+
+partial fun serveForks(
+  net: &mut Net, clock: &mut Clock, rng: &mut Rng, err: &mut Out, fs: &mut Fs,
+  base: &Bytes, host: &Bytes, port: U64
+): Result<U64, PeerError> {
+  val opened = openAccountingJournal(fs, base)
+  var log = when (opened) {
+    is Err -> { return Err(PeerError.Block(opened.error)) }
+    is Ok -> opened.value.share()
+  }
+  val k0 = rng.nextU64()
+  val k1 = rng.nextU64()
+  val recovered = recoverForkArchive(fs, log, k0, k1)
+  val outcome = when (recovered) {
+    is Err -> Err(PeerError.Block(recovered.error))
+    is Ok -> serveArchive(net, clock, rng, err, fs, log, recovered.value, host, port)
+  }
+  log.close(fs)
+  outcome
+}
+
+private fun syncLocators(index: &HeaderIndex): Buf<IndexedHeaderHash> {
+  var locators = Buf<IndexedHeaderHash>()
+  var current = index.best
+  var distance = 1u64
+  for (i in 0u64 until LocatorLimit - 1u64) {
+    val id = current ?: break
+    val entry = index.entries[id]
+    locators.push(entry.hash)
+    if (entry.height == 0u64) { break }
+    val steps = if (distance < entry.height) { distance } else { entry.height }
+    for (j in 0u64 until steps) {
+      val at = current ?: break
+      current = index.entries[at].parent
+    }
+    if (i >= 9u64) { distance = distance * 2u64 }
+  }
+  locators
+}
+
+private fun requestBlockHash(
+  net: &mut Net, clock: &mut Clock, connection: U64, hash: &Array<U8, 32>
+): Result<Bytes, PeerError> {
+  var request = Bytes.withCapacity(37u64)
+  request.push(1u8)
+  request.pushLe32(MsgBlock)
+  request.append(hash.sub(0u64, 32u64))
+  val raw = requestPeer(net, clock, connection, b"getdata", request, b"block")?
+  if (raw.len <= HeaderBytes || raw.len > MaxTransactionBytes) { return Err(PeerError.Frame) }
+  val onTime = checkPeerWallTime(raw, clock.wallNow() / 1000000000u64)?
+  val received = sha256d(raw.sub(0u64, HeaderBytes))
+  if (!equalHash(hash.sub(0u64, 32u64), received.sub(0u64, 32u64))) {
+    return Err(PeerError.WrongBlock)
+  }
+  Ok(raw)
+}
+
+fun savePeerBlock(
+  fs: &mut Fs, log: &mut Log, archive: &mut ForkArchive, raw: &Bytes, k0: U64, k1: U64
+): Result<Bool, PeerError> {
+  val added = archiveForkBlock(fs, log, archive, raw, None, k0, k1)
+  when (added) {
+    is Err -> Err(PeerError.Block(added.error))
+    is Ok -> Ok(added.value)
+  }
+}
+
+private partial fun syncArchivePeer(
+  net: &mut Net, clock: &mut Clock, connection: U64, nonce: U64, limit: U64,
+  fs: &mut Fs, log: &mut Log, archive: &mut ForkArchive, k0: U64, k1: U64
+): Result<ForkReplay, PeerError> {
+  val start = archive.active.chain.position.height
+  val height = if (start == 0u64) { 0u32 } else { (start - 1u64).truncU32() }
+  val version = peerHandshake(net, clock, connection, nonce, 0u64, height)?
+  var imported = 0u64
+  if (start == 0u64) {
+    val genesis = requestBlockHash(net, clock, connection, MainnetGenesis)?
+    val saved = savePeerBlock(fs, log, archive, genesis, k0, k1)?
+    imported = 1u64
+  }
+  val anchors = syncLocators(archive.index)
+  var newest: IndexedHeaderHash? = None
+  while (imported < limit) {
+    var request = Bytes()
+    request.pushLe32(version)
+    appendCompactSize(request, anchors.len + if (newest == null) { 0u64 } else { 1u64 })
+    val cursorHash = newest
+    if (cursorHash != null) { appendIndexedHeaderHash(request, cursorHash) }
+    for (i in 0u64 until anchors.len) { appendIndexedHeaderHash(request, anchors[i]) }
+    request.append(Bytes.zeros(32u64))
+    val payload = requestPeer(net, clock, connection, b"getheaders", request, b"headers")?
+    var cursor = 0u64
+    val count = compactSize(payload, cursor).ok() ?: return Err(PeerError.Frame)
+    if (count > HeaderBatch || payload.len - cursor != count * (HeaderBytes + 1u64)) {
+      return Err(PeerError.Frame)
+    }
+    if (count == 0u64) { break }
+    val preceding = newest
+    val now = clock.wallNow() / 1000000000u64
+    for (i in 0u64 until count) {
+      val at = cursor + i * (HeaderBytes + 1u64)
+      if (payload[at + HeaderBytes] != 0u8) { return Err(PeerError.Frame) }
+      val parent = indexedHeaderHash(payload, at + 4u64)
+      if (i > 0u64) {
+        if (newest != Some(parent)) { return Err(PeerError.Frame) }
+      } else if (archive.index.byHash.get(parent) == null) {
+        return Err(PeerError.Frame)
+      }
+      val onTime = checkPeerWallTime(payload.sub(at, HeaderBytes), now)?
+      val digest = sha256d(payload.sub(at, HeaderBytes))
+      val hash = indexedHeaderHash(digest.sub(0u64, 32u64), 0u64)
+      newest = Some(hash)
+      if (archive.index.byHash.get(hash) == null) {
+        val raw = requestBlockHash(net, clock, connection, digest)?
+        val saved = savePeerBlock(fs, log, archive, raw, k0, k1)?
+        imported = imported + 1u64
+        if (imported == limit) { break }
+      }
+    }
+    if (newest == preceding) { return Err(PeerError.Frame) }
+  }
+  Ok(ForkReplay(
+    accountingSummary(archive.active.chain),
+    archive.offsets.len,
+    archive.active.changes
+  ))
+}
+
+private partial fun runSyncArchive(
+  net: &mut Net, clock: &mut Clock, fs: &mut Fs, log: &mut Log, host: &Bytes, port: U64,
+  nonce: U64, limit: U64, k0: U64, k1: U64
+): Result<ForkReplay, PeerError> {
+  val recovered = recoverForkArchive(fs, log, k0, k1)
+  var archive = when (recovered) {
+    is Err -> { return Err(PeerError.Block(recovered.error)) }
+    is Ok -> recovered.value.share()
+  }
+  val connection = net.connectTimeout(host, port, 6000u64)
+  if (connection == 0u64) { return Err(PeerError.Connect) }
+  val outcome = syncArchivePeer(net, clock, connection, nonce, limit, fs, log, archive, k0, k1)
+  net.close(connection)
+  outcome
+}
+
+partial fun syncForks(
+  net: &mut Net, clock: &mut Clock, rng: &mut Rng, fs: &mut Fs, base: &Bytes, host: &Bytes,
+  port: U64, limit: U64
+): Result<ForkReplay, PeerError> {
+  val opened = openAccountingJournal(fs, base)
+  var log = when (opened) {
+    is Err -> { return Err(PeerError.Block(opened.error)) }
+    is Ok -> opened.value.share()
+  }
+  val nonce = rng.nextU64()
+  val k0 = rng.nextU64()
+  val k1 = rng.nextU64()
+  val outcome = runSyncArchive(net, clock, fs, log, host, port, nonce, limit, k0, k1)
+  log.close(fs)
+  outcome
+}
