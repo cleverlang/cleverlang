@@ -1,0 +1,295 @@
+package zeclever
+
+import crypto.Fp
+import crypto.Fq
+import crypto.Point
+
+data OrchardProofEquation(
+  val opening: Halo2Opening,
+  val commitment: Buf<Halo2LinearTerm>,
+  val era: U8
+)
+const OrchardBatchLimit: U64 = 16u64
+private const OrchardGeneratorCount: U64 = 2048u64
+
+fun orchardBatchWeight(a: U64, b: U64, c: U64): Array<U64, 4> =
+  Fp.add(Fp.toMont([a, b, c, 0u64]), Fp.ONE)
+
+private fun orchardBatchKeySlot(era: U64, slot: U64): U64 = OrchardKeyCommitments * era + slot
+
+law orchard_batch_key_slot_distinct(firstEra: U64, firstSlot: U64, secondEra: U64, secondSlot: U64):
+  firstEra >= OrchardKeyEras || firstSlot >= OrchardKeyCommitments ||
+  secondEra >= OrchardKeyEras || secondSlot >= OrchardKeyCommitments ||
+  (orchardBatchKeySlot(firstEra, firstSlot) < OrchardKeyEras * OrchardKeyCommitments &&
+      (orchardBatchKeySlot(firstEra, firstSlot) != orchardBatchKeySlot(secondEra, secondSlot) ||
+          (firstEra == secondEra && firstSlot == secondSlot)))
+  proof by bv
+
+// Fixed slots contain the IPA generators, era-specific key commitments, then U and W.
+private const OrchardBatchU: U64 = OrchardGeneratorCount + OrchardKeyEras * OrchardKeyCommitments
+private const OrchardBatchW: U64 = OrchardBatchU + 1u64
+
+private fun orchardBatchFixedSlot(era: U64, slot: U64): U64 =
+  OrchardGeneratorCount + orchardBatchKeySlot(era, slot)
+
+law orchard_batch_fixed_slot_disjoint(era: U64, slot: U64):
+  era >= OrchardKeyEras || slot >= OrchardKeyCommitments ||
+  (OrchardGeneratorCount <= orchardBatchFixedSlot(era, slot) &&
+      orchardBatchFixedSlot(era, slot) < OrchardBatchU && OrchardBatchU < OrchardBatchW)
+  proof by bv
+
+data OrchardBatchSum(
+  val fixed: Buf<Array<U64, 4>>, val bases: Buf<U64>, val scalars: Buf<U64>
+)
+
+fun newOrchardBatchSum(): OrchardBatchSum =
+  OrchardBatchSum(Buf<Array<U64, 4>>.zeros(OrchardBatchW + 1u64), Buf<U64>(), Buf<U64>())
+
+private fun orchardPushBatchTerm(
+  sum: &mut OrchardBatchSum, point: &Point, scalar: Array<U64, 4>
+) {
+  halo2PushBase(sum.bases, point)
+  halo2PushScalar(sum.scalars, scalar)
+}
+
+fun addOrchardBatchEquation(
+  sum: &mut OrchardBatchSum, equation: &OrchardProofEquation, weight: Array<U64, 4>,
+  params: &OrchardHalo2Parameters
+): Bool {
+  if (Fp.isZero(weight) || equation.opening.generators.len != OrchardGeneratorCount) { return false }
+  when (equation.era) {
+    0u8 -> addOrchardBatchEquationWithKey(sum, equation, weight, params.preNU62)
+    1u8 -> addOrchardBatchEquationWithKey(sum, equation, weight, params.nu62)
+    2u8 -> addOrchardBatchEquationWithKey(sum, equation, weight, params.nu63)
+    else -> false
+  }
+}
+
+private fun addOrchardBatchEquationWithKey(
+  sum: &mut OrchardBatchSum, equation: &OrchardProofEquation, weight: Array<U64, 4>,
+  key: &OrchardHalo2Key
+): Bool {
+  for (j in 0u64 until OrchardGeneratorCount) {
+    sum.fixed[j] = Fp.add(sum.fixed[j], Fp.mul(weight, equation.opening.generators[j]))
+  }
+  for (j in 0u64 until equation.opening.terms.len) {
+    val term = equation.opening.terms[j].share()
+    orchardPushBatchTerm(sum, term.point, Fp.mul(weight, term.scalar))
+  }
+  for (j in 0u64 until equation.commitment.len) {
+    val term = equation.commitment[j].share()
+    val scalar = Fp.mul(weight, term.scalar)
+    val slot = term.keySlot
+    if (slot == null) {
+      orchardPushBatchTerm(sum, term.point, scalar)
+    } else {
+      if (slot >= OrchardKeyCommitments) { return false }
+      val point = key.commitments[slot]
+      if (!Fq.eq(point.x, term.point.x) || !Fq.eq(point.y, term.point.y)) { return false }
+      val at = orchardBatchFixedSlot(equation.era.toU64(), slot)
+      sum.fixed[at] = Fp.add(sum.fixed[at], scalar)
+    }
+  }
+  sum.fixed[OrchardBatchU] =
+    Fp.add(sum.fixed[OrchardBatchU], Fp.mul(weight, equation.opening.uScalar))
+  sum.fixed[OrchardBatchW] =
+    Fp.add(sum.fixed[OrchardBatchW], Fp.mul(weight, equation.opening.wScalar))
+  true
+}
+
+fun orchardAppendBatchFixedTerms(sum: &mut OrchardBatchSum, params: &OrchardHalo2Parameters): Bool {
+  for (era in 0u64 until OrchardKeyEras) {
+    val key = orchardKeyForEra(params, era.truncU8()) ?: return false
+    for (slot in 0u64 until OrchardKeyCommitments) {
+      val at = orchardBatchFixedSlot(era, slot)
+      val scalar = sum.fixed[at]
+      if (!Fp.isZero(scalar)) {
+        orchardPushBatchTerm(sum, key.commitments[slot], scalar)
+      }
+    }
+  }
+  orchardPushBatchTerm(sum, params.w, sum.fixed[OrchardBatchW])
+  orchardPushBatchTerm(sum, params.u, sum.fixed[OrchardBatchU])
+  true
+}
+
+fun orchardBatchGeneratorScalars(sum: &OrchardBatchSum): Buf<U64> {
+  var scalars = Buf<U64>.withCapacity(4u64 * OrchardGeneratorCount)
+  for (i in 0u64 until OrchardGeneratorCount) { halo2PushScalar(scalars, sum.fixed[i]) }
+  scalars
+}
+
+enum OrchardBatchMsm { Split, Booth, Joint }
+
+fun checkOrchardBatchSum(batch: OrchardBatchSum, params: &OrchardHalo2Parameters): Bool =
+  checkOrchardBatchSumWithMsm(batch, params, OrchardBatchMsm.Split)
+
+fun checkOrchardBatchSumWithMsm(
+  batch: OrchardBatchSum, params: &OrchardHalo2Parameters, msm: OrchardBatchMsm
+): Bool {
+  var sum = batch
+  if (!orchardAppendBatchFixedTerms(sum, params)) { return false }
+  val fixedScalars = orchardBatchGeneratorScalars(sum)
+  when (msm) {
+    OrchardBatchMsm.Split -> halo2CheckPreparedMsm(
+      params.generatorTable,
+      fixedScalars,
+      sum.bases,
+      sum.scalars
+    )
+    OrchardBatchMsm.Booth -> halo2CheckBoothMsm(
+      params.generatorTable,
+      fixedScalars,
+      sum.bases,
+      sum.scalars
+    )
+    OrchardBatchMsm.Joint -> halo2CheckJointMsm(
+      params.generatorTable,
+      fixedScalars,
+      sum.bases,
+      sum.scalars
+    )
+  }
+}
+
+fun verifyOrchardEquations(
+  equations: &Buf<OrchardProofEquation>, weights: &Buf<Array<U64, 4>>,
+  params: &OrchardHalo2Parameters
+): Bool {
+  if (equations.len == 0u64 || equations.len > OrchardBatchLimit ||
+      weights.len != equations.len) { return false }
+  var sum = newOrchardBatchSum()
+  for (i in 0u64 until equations.len) {
+    if (!addOrchardBatchEquation(sum, equations[i], weights[i], params)) { return false }
+  }
+  checkOrchardBatchSum(sum, params)
+}
+
+private fun orchardAppendCommitment(
+  polys: &mut Buf<Halo2Polynomial>, terms: &mut Buf<Halo2LinearTerm>, point: &Point,
+  keySlot: U64? = None
+) {
+  polys.push(Halo2Polynomial(terms.len, 1u64))
+  terms.push(Halo2LinearTerm(point.share(), Fp.ONE, keySlot))
+}
+
+private fun orchardActionQueries(
+  queries: &mut Buf<Halo2Query>, polys: &mut Buf<Halo2Polynomial>, terms: &mut Buf<Halo2LinearTerm>,
+  plonk: &OrchardPlonkTranscript, domain: &OrchardPlonkDomain, action: U64
+) {
+  val base = polys.len
+  val evals = plonk.evaluations.share()
+  val points = plonk.commitments.share()
+  val x = domain.rotations[1u64]
+  val next = domain.rotations[2u64]
+  orchardAppendCommitment(polys, terms, points.instances[action])
+  queries.push(Halo2Query(base, x, evals.instances[action]))
+  for (i in 0u64 until 10u64) { orchardAppendCommitment(
+    polys,
+    terms,
+    points.advice[10u64 * action + i]
+  ) }
+  for (i in 0u64 until 25u64) {
+    queries.push(Halo2Query(base + 1u64 + OrchardAdviceColumns[i],
+      domain.rotations[OrchardAdviceRotations[i]], evals.advice[25u64 * action + i]))
+  }
+  val perm = base + 11u64
+  for (i in 0u64 until 3u64) {
+    orchardAppendCommitment(polys, terms, points.permutation[3u64 * action + i])
+    val at = 8u64 * action + 3u64 * i
+    queries.push(Halo2Query(perm + i, x, evals.permutation[at]))
+    queries.push(Halo2Query(perm + i, next, evals.permutation[at + 1u64]))
+  }
+  for (i in 0u64 until 2u64) {
+    val id = 1u64 - i
+    queries.push(Halo2Query(perm + id, domain.rotations[3u64],
+      evals.permutation[8u64 * action + 3u64 * id + 2u64]))
+  }
+  for (i in 0u64 until 3u64) {
+    val id = polys.len
+    orchardAppendCommitment(polys, terms, points.lookupProducts[3u64 * action + i])
+    orchardAppendCommitment(polys, terms, points.lookupPermuted[6u64 * action + 2u64 * i])
+    orchardAppendCommitment(polys, terms, points.lookupPermuted[6u64 * action + 2u64 * i + 1u64])
+    val at = 15u64 * action + 5u64 * i
+    queries.push(Halo2Query(id, x, evals.lookup[at]))
+    queries.push(Halo2Query(id + 1u64, x, evals.lookup[at + 2u64]))
+    queries.push(Halo2Query(id + 2u64, x, evals.lookup[at + 4u64]))
+    queries.push(Halo2Query(id + 1u64, domain.rotations[0u64], evals.lookup[at + 3u64]))
+    queries.push(Halo2Query(id, next, evals.lookup[at + 1u64]))
+  }
+}
+
+private fun orchardMultiOpen(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript, key: &OrchardHalo2Key,
+  plonk: &OrchardPlonkTranscript, domain: &OrchardPlonkDomain, h: Array<U64, 4>
+): Halo2MultiOpening? {
+  val count = plonk.evaluations.instances.len
+  var queries = Buf<Halo2Query>.withCapacity(49u64 * count + 46u64)
+  var polys = Buf<Halo2Polynomial>.withCapacity(23u64 * count + 46u64)
+  var terms = Buf<Halo2LinearTerm>.withCapacity(23u64 * count + 53u64)
+  for (i in 0u64 until count) { orchardActionQueries(queries, polys, terms, plonk, domain, i) }
+  val x = domain.rotations[1u64]
+  for (i in 0u64 until 29u64) {
+    queries.push(Halo2Query(polys.len, x, plonk.evaluations.fixed[i]))
+    val slot = OrchardFixedColumns[i]
+    orchardAppendCommitment(polys, terms, key.commitments[slot], Some(slot))
+  }
+  for (i in 0u64 until 15u64) {
+    queries.push(Halo2Query(polys.len, x, plonk.evaluations.sigma[i]))
+    val slot = 29u64 + i
+    orchardAppendCommitment(polys, terms, key.commitments[slot], Some(slot))
+  }
+  queries.push(Halo2Query(polys.len, x, h))
+  polys.push(Halo2Polynomial(terms.len, plonk.commitments.h.len))
+  var power = Fp.ONE
+  for (i in 0u64 until plonk.commitments.h.len) {
+    terms.push(halo2VariableTerm(plonk.commitments.h[i].share(), power))
+    power = Fp.mul(power, domain.xn)
+  }
+  queries.push(Halo2Query(polys.len, x, plonk.evaluations.random))
+  orchardAppendCommitment(polys, terms, plonk.commitments.random)
+  halo2ReadMultiOpening(proof, cursor, transcript, queries, polys, terms)
+}
+
+fun orchardProofEquation(
+  proof: &Bytes, rows: &Buf<Array<Array<U64, 4>, 10>>, params: &OrchardHalo2Parameters, era: U8,
+  parallelPoints: Bool = true
+): OrchardProofEquation? {
+  val withinProof = parallelPoints && params.generatorTable.parts > 1u64
+  when (era) {
+    0u8 -> orchardProofEquationWithKey(proof, rows, params, params.preNU62, era, withinProof)
+    1u8 -> orchardProofEquationWithKey(proof, rows, params, params.nu62, era, withinProof)
+    2u8 -> orchardProofEquationWithKey(proof, rows, params, params.nu63, era, withinProof)
+    else -> None
+  }
+}
+
+private fun orchardProofEquationWithKey(
+  proof: &Bytes, rows: &Buf<Array<Array<U64, 4>, 10>>, params: &OrchardHalo2Parameters,
+  key: &OrchardHalo2Key, era: U8, parallelPoints: Bool
+): OrchardProofEquation? {
+  if (rows.len == 0u64 || rows.len > MaxTransactionBytes / OrchardActionBytes || era > 2u8) { return None }
+  val expected = orchardHalo2ProofSize(rows.len)
+  // The pre-NU6.2 verifier historically permitted trailing bytes.
+  if (proof.len < expected || (era != 0u8 && proof.len != expected)) { return None }
+  var transcript = halo2Transcript(Bytes())
+  var cursor = 0u64
+  val plonk = orchardReadPlonk(proof, cursor, transcript, params, key, rows, parallelPoints)?
+  val domain = orchardPlonkDomain(plonk.challenges.x)?
+  val h = orchardQuotientEvaluation(plonk, domain)
+  val folded = orchardMultiOpen(proof, cursor, transcript, key, plonk, domain, h)?
+  val opening = halo2ReadOpening(
+    proof, cursor, transcript, 11u64, folded.point, folded.eval, parallelPoints
+  )?
+  if (cursor != expected) { return None }
+  Some(OrchardProofEquation(opening, folded.commitment.share(), era))
+}
+
+fun verifyOrchardHalo2(
+  proof: &Bytes, rows: &Buf<Array<Array<U64, 4>, 10>>, params: &OrchardHalo2Parameters, era: U8
+): Bool {
+  val equation = orchardProofEquation(proof, rows, params, era) ?: return false
+  halo2CheckPreparedOpening(
+    equation.opening, params.generatorTable, params.u, params.w, equation.commitment
+  )
+}
