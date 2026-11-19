@@ -1,0 +1,75 @@
+package crypto
+
+data SinsemillaAffine(val x: Array<U64, 4>, val y: Array<U64, 4>)
+data OrchardMerkleTable(val s: Buf<SinsemillaAffine>)
+private data SinsemillaJacobian(val x: Array<U64, 4>, val y: Array<U64, 4>, val z: Array<U64, 4>)
+
+fun prepareOrchardMerkle(): OrchardMerkleTable {
+  val coordinates = SinsemillaS
+  var points = Buf<SinsemillaAffine>()
+  for (i in 0u64 until 1024u64) {
+    val at = 8u64 * i
+    points.push(SinsemillaAffine(
+      Fp.toMont([coordinates[at], coordinates[at + 1u64], coordinates[at + 2u64],
+        coordinates[at + 3u64]]),
+      Fp.toMont([coordinates[at + 4u64], coordinates[at + 5u64], coordinates[at + 6u64],
+        coordinates[at + 7u64]])
+    ))
+  }
+  OrchardMerkleTable(points)
+}
+
+// One Sinsemilla round (P + S) + P. Use Jacobian mixed addition for P + S.
+// Multiplying the original P's Z by h1 aligns both summands for the second
+// addition. Each x difference detects P = ±Q for that incomplete sum.
+private fun sinsemillaRound(p: &SinsemillaJacobian, s: &SinsemillaAffine): SinsemillaJacobian? {
+  val zz = Fp.sq(p.z)
+  val h1 = Fp.sub(Fp.mul(s.x, zz), p.x)
+  if (Fp.isZero(h1)) { return None }
+  val z1 = Fp.mul(p.z, h1)
+  val r1 = Fp.sub(Fp.mul(s.y, Fp.mul(zz, p.z)), p.y)
+  val hh1 = Fp.sq(h1)
+  val hhh1 = Fp.mul(hh1, h1)
+  val xp = Fp.mul(p.x, hh1)
+  val x1 = Fp.sub(Fp.sub(Fp.sq(r1), hhh1), Fp.dbl(xp))
+  val h2 = Fp.sub(xp, x1)
+  if (Fp.isZero(h2)) { return None }
+  val yp = Fp.mul(p.y, hhh1)
+  // y(P) - y(P + S), expressed in their common Z coordinate.
+  val y1 = Fp.sub(Fp.mul(r1, h2), yp)
+  val r2 = Fp.sub(yp, y1)
+  val hh2 = Fp.sq(h2)
+  val hhh2 = Fp.mul(hh2, h2)
+  val x1h = Fp.mul(x1, hh2)
+  val x = Fp.sub(Fp.sub(Fp.sq(r2), hhh2), Fp.dbl(x1h))
+  val y = Fp.sub(Fp.mul(r2, Fp.sub(x1h, x)), Fp.mul(y1, hhh2))
+  Some(SinsemillaJacobian(x, y, Fp.mul(z1, h2)))
+}
+
+// Orchard and Ironwood use the same MerkleCRH domain and empty leaf.
+// Level zero joins leaves. The 520 input bits are level[10], left[255],
+// right[255], all little-endian.
+fun orchardMerkleParent(
+  table: &OrchardMerkleTable, level: U64, left: &Array<U64, 4>, right: &Array<U64, 4>
+): Array<U64, 4> {
+  val bits: Array<U64, 9> = [
+    (level & 1023u64) | (left[0u64] << 10u64),
+    (left[0u64] >> 54u64) | (left[1u64] << 10u64),
+    (left[1u64] >> 54u64) | (left[2u64] << 10u64),
+    (left[2u64] >> 54u64) | (left[3u64] << 10u64),
+    orchardBoundaryLimb(left[3u64], right[0u64]),
+    (right[0u64] >> 55u64) | (right[1u64] << 9u64),
+    (right[1u64] >> 55u64) | (right[2u64] << 9u64),
+    (right[2u64] >> 55u64) | (right[3u64] << 9u64),
+    (right[3u64] >> 55u64) & 255u64
+  ]
+  var acc = SinsemillaJacobian(Fp.toMont(SinsemillaQX), Fp.toMont(SinsemillaQY), Fp.ONE)
+  for (i in 0u64 until 52u64) {
+    val at = i * 10u64
+    val word = at / 64u64
+    val index = sinsemillaWord(bits[word], bits[word + 1u64], at)
+    val next = sinsemillaRound(acc, table.s[index]) ?: return [0; 4]
+    acc = next
+  }
+  Fp.fromMont(Fp.mul(acc.x, Fp.sq(pallasBaseInv(acc.z))))
+}
