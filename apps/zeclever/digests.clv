@@ -1,0 +1,328 @@
+package zeclever
+
+import crypto.blake2bPersonal256
+
+data Digests(val txid: Bytes, val auth: Bytes)
+private data PoolDomains(
+  val effects: String, val authorization: String, val compact: String,
+  val memos: String, val noncompact: String, val anchorInEffects: Bool
+)
+
+const MaxTransactionBytes: U64 = 2000000u64
+const SaplingSpendBytes: U64 = 96u64
+const SaplingOutputBytes: U64 = 756u64
+const OrchardActionBytes: U64 = 820u64
+const GrothProofBytes: U64 = 192u64
+const SignatureBytes: U64 = 64u64
+
+private fun emptyDigest(personal: &Bytes): Bytes {
+  val empty = Bytes()
+  blake2bPersonal256(empty, personal)
+}
+
+data TransparentInput(val prevout: U64, val script: U64, val body: U64, val sequence: U64)
+data TransparentOutput(val amount: U64, val body: U64, val size: U64)
+data TransparentSection(
+  val effects: TransparentEffects,
+  val digests: Digests,
+  val components: Bytes
+)
+private data SaplingSection(
+  val effects: SaplingEffects,
+  val digests: Digests,
+  val layout: SaplingLayout
+)
+private data ActionSection(val effects: ActionEffects, val digests: Digests)
+
+fun readTransparentInput(input: &Bytes, cursor: &mut U64): Result<TransparentInput, DecodeError> {
+  val prevout = takeSpan(input, cursor, 36u64)?
+  val script = cursor
+  val size = compactSize(input, cursor)?
+  val body = takeSpan(input, cursor, size)?
+  val sequence = takeSpan(input, cursor, 4u64)?
+  Ok(TransparentInput(prevout, script, body, sequence))
+}
+
+fun readTransparentOutput(input: &Bytes, cursor: &mut U64): Result<TransparentOutput, DecodeError> {
+  val amount = takeSpan(input, cursor, 8u64)?
+  val size = compactSize(input, cursor)?
+  val script = takeSpan(input, cursor, size)?
+  Ok(TransparentOutput(input.loadLe64(amount), script, size))
+}
+
+fun readTransparentSection(
+  input: &Bytes, cursor: &mut U64, hashParts: Bool
+): Result<TransparentSection, DecodeError> {
+  var prevouts = Bytes()
+  var sequences = Bytes()
+  var scripts = Bytes()
+  val inputs = compactSize(input, cursor)?
+  val inputStart = cursor
+  var nullInputs = 0u64
+  var coinbaseScript = 0u64
+  var coinbaseScriptSize = 0u64
+  for (i in 0u64 until inputs) {
+    val span = readTransparentInput(input, cursor)?
+    if (nullPrevout(input, span.prevout)) {
+      nullInputs = nullInputs + 1u64
+      if (inputs == 1u64) {
+        coinbaseScript = span.body
+        coinbaseScriptSize = span.sequence - span.body
+      }
+    }
+    if (hashParts) {
+      prevouts.append(input.sub(span.prevout, 36u64))
+      scripts.append(input.sub(span.script, span.sequence - span.script))
+      sequences.append(input.sub(span.sequence, 4u64))
+    }
+  }
+  val outputs = compactSize(input, cursor)?
+  val outputStart = cursor
+  var total = 0u128
+  for (i in 0u64 until outputs) {
+    val output = readTransparentOutput(input, cursor)?
+    total = total + output.amount.toU128()
+  }
+  val effects =
+    TransparentEffects(inputs, outputs, inputStart, outputStart,
+      nullInputs, coinbaseScript, coinbaseScriptSize, total)
+  if (!hashParts) { return Ok(TransparentSection(effects, Digests(Bytes(), Bytes()), Bytes())) }
+  var parts = Bytes()
+  if (inputs != 0u64 || outputs != 0u64) {
+    parts.append(blake2bPersonal256(prevouts, b"ZTxIdPrevoutHash"))
+    parts.append(blake2bPersonal256(sequences, b"ZTxIdSequencHash"))
+    parts.append(blake2bPersonal256(
+      input.sub(outputStart, cursor - outputStart),
+      b"ZTxIdOutputsHash"
+    ))
+  }
+  val digests = Digests(
+    blake2bPersonal256(parts, b"ZTxIdTranspaHash"),
+    blake2bPersonal256(scripts, b"ZTxAuthTransHash")
+  )
+  Ok(TransparentSection(effects, digests, parts))
+}
+
+private fun saplingSpendsDigest(
+  input: &Bytes, start: U64, count: U64, anchor: U64, v6: Bool
+): Bytes {
+  var parts = Bytes()
+  if (count != 0u64) {
+    var compact = Bytes()
+    var noncompact = Bytes()
+    for (i in 0u64 until count) {
+      val p = start + i * SaplingSpendBytes
+      compact.append(input.sub(p + 32u64, 32u64)) // nullifier
+      noncompact.append(input.sub(p, 32u64)) // cv
+      if (!v6) { noncompact.append(input.sub(anchor, 32u64)) }
+      noncompact.append(input.sub(p + 64u64, 32u64)) // rk
+    }
+    parts.append(blake2bPersonal256(compact, b"ZTxIdSSpendCHash"))
+    val domain = if (v6) { "ZTxIdSSpendNH_v6" } else { "ZTxIdSSpendNHash" }
+    parts.append(blake2bPersonal256(noncompact, domain.utf8))
+  }
+  blake2bPersonal256(parts, b"ZTxIdSSpendsHash")
+}
+
+private fun saplingOutputsDigest(input: &Bytes, start: U64, count: U64): Bytes {
+  var parts = Bytes()
+  if (count != 0u64) {
+    var compact = Bytes()
+    var memos = Bytes()
+    var noncompact = Bytes()
+    for (i in 0u64 until count) {
+      val p = start + i * SaplingOutputBytes
+      // cmu, epk, and the first 52 bytes of encCiphertext
+      compact.append(input.sub(p + 32u64, 116u64))
+      memos.append(input.sub(p + 148u64, 512u64))
+      // cv, the end of encCiphertext, and outCiphertext
+      noncompact.append(input.sub(p, 32u64))
+      noncompact.append(input.sub(p + 660u64, 96u64))
+    }
+    parts.append(blake2bPersonal256(compact, b"ZTxIdSOutC__Hash"))
+    parts.append(blake2bPersonal256(memos, b"ZTxIdSOutM__Hash"))
+    parts.append(blake2bPersonal256(noncompact, b"ZTxIdSOutN__Hash"))
+  }
+  blake2bPersonal256(parts, b"ZTxIdSOutputHash")
+}
+
+private fun saplingDigests(
+  input: &Bytes,
+  cursor: &mut U64,
+  v6: Bool
+): Result<SaplingSection, DecodeError> {
+  val spends = compactSize(input, cursor)?
+  val spendStart = takeRecords(input, cursor, spends, SaplingSpendBytes)?
+  val outputs = compactSize(input, cursor)?
+  val outputStart = takeRecords(input, cursor, outputs, SaplingOutputBytes)?
+  val authDomain = if (v6) { "ZTxAuthSapliH_v6" } else { "ZTxAuthSapliHash" }
+  if (spends == 0u64 && outputs == 0u64) {
+    return Ok(SaplingSection(
+      emptySapling(),
+      Digests(emptyDigest(b"ZTxIdSaplingHash"), emptyDigest(authDomain.utf8)),
+      emptySaplingLayout()
+    ))
+  }
+
+  val balance = takeSpan(input, cursor, 8u64)?
+  val anchor = takeSpan(input, cursor, if (spends == 0u64) { 0u64 } else { 32u64 })?
+  val auth = cursor
+  val spendProofs = takeRecords(input, cursor, spends, GrothProofBytes)?
+  val spendSigs = takeRecords(input, cursor, spends, SignatureBytes)?
+  val outputProofs = takeRecords(input, cursor, outputs, GrothProofBytes)?
+  val bindingSig = takeSpan(input, cursor, SignatureBytes)?
+  var parts = Bytes()
+  parts.append(saplingSpendsDigest(input, spendStart, spends, anchor, v6))
+  parts.append(saplingOutputsDigest(input, outputStart, outputs))
+  parts.append(input.sub(balance, 8u64))
+  var authParts = Bytes()
+  authParts.append(input.sub(auth, cursor - auth))
+  if (v6 && spends != 0u64) { authParts.append(input.sub(anchor, 32u64)) }
+  val effects = SaplingEffects(spends, outputs, input.loadLe64(balance).truncI64())
+  Ok(SaplingSection(effects, Digests(
+    blake2bPersonal256(parts, b"ZTxIdSaplingHash"),
+    blake2bPersonal256(authParts, authDomain.utf8)
+  ), SaplingLayout(
+    spendStart,
+    outputStart,
+    anchor,
+    spendSigs,
+    bindingSig,
+    spendProofs,
+    outputProofs
+  )))
+}
+
+// Orchard and Ironwood share a wire format, but ZIP 229 gives them independent hash domains.
+private fun actionDigests(
+  input: &Bytes, cursor: &mut U64, domains: &PoolDomains
+): Result<ActionSection, DecodeError> {
+  val count = compactSize(input, cursor)?
+  if (count == 0u64) {
+    return Ok(ActionSection(
+      emptyActions(),
+      Digests(emptyDigest(domains.effects.utf8), emptyDigest(domains.authorization.utf8))
+    ))
+  }
+
+  val start = takeRecords(input, cursor, count, OrchardActionBytes)?
+  val flagsBalanceAnchor = takeSpan(input, cursor, 41u64)?
+  val proofSize = compactSize(input, cursor)?
+  val proof = takeSpan(input, cursor, proofSize)?
+  val spendSigs = takeRecords(input, cursor, count, SignatureBytes)?
+  val bindingSig = takeSpan(input, cursor, SignatureBytes)?
+
+  var compact = Bytes()
+  var memos = Bytes()
+  var noncompact = Bytes()
+  for (i in 0u64 until count) {
+    val p = start + i * OrchardActionBytes
+    compact.append(input.sub(p + 32u64, 32u64)) // nullifier
+    compact.append(input.sub(p + 96u64, 116u64)) // cmx, epk, encCiphertext prefix
+    memos.append(input.sub(p + 212u64, 512u64))
+    noncompact.append(input.sub(p, 32u64)) // cv
+    noncompact.append(input.sub(p + 64u64, 32u64)) // rk
+    noncompact.append(input.sub(p + 724u64, 96u64)) // ciphertext tails
+  }
+  var parts = Bytes()
+  parts.append(blake2bPersonal256(compact, domains.compact.utf8))
+  parts.append(blake2bPersonal256(memos, domains.memos.utf8))
+  parts.append(blake2bPersonal256(noncompact, domains.noncompact.utf8))
+  parts.append(input.sub(flagsBalanceAnchor, if (domains.anchorInEffects) { 41u64 } else { 9u64 }))
+
+  var authParts = Bytes()
+  authParts.append(input.sub(proof, cursor - proof))
+  if (!domains.anchorInEffects) { authParts.append(input.sub(flagsBalanceAnchor + 9u64, 32u64)) }
+  val effects = ActionEffects(
+    count, input[flagsBalanceAnchor], input.loadLe64(flagsBalanceAnchor + 1u64).truncI64(),
+    start, flagsBalanceAnchor + 9u64, spendSigs, bindingSig
+  )
+  Ok(ActionSection(effects, Digests(
+    blake2bPersonal256(parts, domains.effects.utf8),
+    blake2bPersonal256(authParts, domains.authorization.utf8)
+  )))
+}
+
+// ZIP 225/229 wire encodings and ZIP 244/229 digest domains. Shielded encodings are opaque
+// byte fields here; branch activation, field validity and authorization are later checks.
+fun decodeTransactionAt(input: &Bytes, cursor: &mut U64): Result<DecodedTransaction, DecodeError> {
+  val start = cursor
+  val versionPosition = takeSpan(input, cursor, 4u64)?
+  val version = input.loadLe32(versionPosition)
+  if ((version & 0x80000000u32) == 0u32) {
+    if (version < 1u32) { return Err(DecodeError.WrongVersion) }
+    return decodeLegacy(input, cursor, start, version, false)
+  }
+  val groupPosition = takeSpan(input, cursor, 4u64)?
+  val versionGroup = input.loadLe32(groupPosition)
+  if (version == 0x80000003u32 && versionGroup == 0x03c48270u32) {
+    return decodeLegacy(input, cursor, start, 3u32, true)
+  }
+  if (version == 0x80000004u32 && versionGroup == 0x892f2085u32) {
+    return decodeLegacy(input, cursor, start, 4u32, true)
+  }
+  val v6 = version == 0x80000006u32 && versionGroup == 0xd884b698u32
+  if (!v6 && (version != 0x80000005u32 || versionGroup != 0x26a7270au32)) {
+    return Err(DecodeError.WrongVersion)
+  }
+  val headerRest = takeSpan(input, cursor, 12u64)?
+
+  val transparent = readTransparentSection(input, cursor, true)?
+  val sapling = saplingDigests(input, cursor, v6)?
+  val orchardDomains = PoolDomains(
+    if (v6) { "ZTxIdOrchardH_v6" } else { "ZTxIdOrchardHash" },
+    if (v6) { "ZTxAuthOrchaH_v6" } else { "ZTxAuthOrchaHash" },
+    "ZTxIdOrcActCHash", "ZTxIdOrcActMHash", "ZTxIdOrcActNHash", !v6
+  )
+  val orchard = actionDigests(input, cursor, orchardDomains)?
+
+  var txPersonal = Bytes.withCapacity(16u64)
+  txPersonal.append(b"ZcashTxHash_")
+  txPersonal.append(input.sub(headerRest, 4u64))
+  var authPersonal = Bytes.withCapacity(16u64)
+  authPersonal.append(b"ZTxAuthHash_")
+  authPersonal.append(input.sub(headerRest, 4u64))
+
+  var txParts = Bytes.withCapacity(160u64)
+  txParts.append(blake2bPersonal256(input.sub(start, 20u64), b"ZTxIdHeadersHash"))
+  txParts.append(transparent.digests.txid)
+  txParts.append(sapling.digests.txid)
+  txParts.append(orchard.digests.txid)
+  var authParts = Bytes.withCapacity(128u64)
+  authParts.append(transparent.digests.auth)
+  authParts.append(sapling.digests.auth)
+  authParts.append(orchard.digests.auth)
+  var ironwoodEffects = emptyActions()
+  if (v6) {
+    val ironwoodDomains = PoolDomains(
+      "ZTxIdIronwd_H_v6", "ZTxAuthIrnwdH_v6",
+      "ZTxIdIrnActCH_v6", "ZTxIdIrnActMH_v6", "ZTxIdIrnActNH_v6", false
+    )
+    val ironwood = actionDigests(input, cursor, ironwoodDomains)?
+    txParts.append(ironwood.digests.txid)
+    authParts.append(ironwood.digests.auth)
+    ironwoodEffects = ironwood.effects
+  }
+  val header = TxHeader(version & 0x7fffffffu32, true,
+    input.loadLe32(headerRest), input.loadLe32(headerRest + 8u64), input.loadLe32(headerRest + 4u64))
+  val effects = TxEffects(header, transparent.effects, emptySprout(), sapling.effects,
+    orchard.effects, ironwoodEffects)
+  val digests =
+    Digests(blake2bPersonal256(txParts, txPersonal), blake2bPersonal256(authParts, authPersonal))
+  val signing = SigningParts(txParts, txPersonal, transparent.components.share())
+  Ok(DecodedTransaction(
+    digests,
+    effects,
+    signing,
+    LegacySigning(0u64, 0u64, 0u64, 0u64),
+    sapling.layout
+  ))
+}
+
+fun transactionDigests(input: &Bytes): Result<Digests, DecodeError> {
+  if (input.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val result = decodeTransactionAt(input, cursor)?
+  if (cursor != input.len) { return Err(DecodeError.Trailing) }
+  Ok(Digests(result.digests.txid.share(), result.digests.auth.share()))
+}
