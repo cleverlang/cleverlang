@@ -1,6 +1,6 @@
 package crypto
 
-// ChaCha20-Poly1305 AEAD (RFC 8439), seal direction.
+// ChaCha20-Poly1305 AEAD (RFC 8439).
 //
 // ChaCha20: "vertical" vectors, one Vec<U32, 4> per state word (lane j = block j). The
 // bulk loop runs 9 blocks per 576-byte chunk: two 4-way vector batches in lockstep plus one
@@ -600,12 +600,7 @@ private fun polyPadded(h0: U64, h1: U64, h2: U64, r0: U64, r1: U64, s1: U64, m: 
 
 // ---------------------------------------------------------------- AEAD
 
-// ct = pt xor ChaCha20(key, nonce, counter 1..); tag = Poly1305 over
-// aad | pad16 | ct | pad16 | le64(aad.len) | le64(ct.len).  ct.len must equal pt.len.
-export fun chacha20poly1305_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<U8, 32>,
-  nonce: &Array<U8, 12>, aad: &Bytes, pt: &Bytes)
-  requires ct.len == pt.len
-{
+private inline fun chachaState(key: &Array<U8, 32>, nonce: &Array<U8, 12>): Array<U32, 16> {
   var st: Array<U32, 16> = [0u32; 16]
   st[0] = 0x61707865u32
   st[1] = 0x3320646eu32
@@ -615,6 +610,31 @@ export fun chacha20poly1305_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &
   st[13] = nonce.loadLe32(0u64)
   st[14] = nonce.loadLe32(4u64)
   st[15] = nonce.loadLe32(8u64)
+  st
+}
+
+private inline fun writePolyTag(tag: &mut Array<U8, 16>, f0: U64, f1: U64, f2: U64,
+  k0: U64, k1: U64) {
+  // Final reduction: h - p if h >= p (p = 2^130 - 5), then + (k0, k1) mod 2^128.
+  val (g0, c0) = addCarry(f0, 5u64, false)
+  val (g1, c1) = addCarry(f1, 0u64, c0)
+  val g2 = f2 +% c1.toU64()
+  val big = (g2 >> 2) != 0u64
+  val t0 = select(big, g0, f0)
+  val t1 = select(big, g1, f1)
+  val (u0, d0) = addCarry(t0, k0, false)
+  val (u1, _) = addCarry(t1, k1, d0)
+  tag.storeLe64(0u64, u0)
+  tag.storeLe64(8u64, u1)
+}
+
+// ct = pt xor ChaCha20(key, nonce, counter 1..); tag = Poly1305 over
+// aad | pad16 | ct | pad16 | le64(aad.len) | le64(ct.len).  ct.len must equal pt.len.
+export fun chacha20poly1305_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &Array<U8, 32>,
+  nonce: &Array<U8, 12>, aad: &Bytes, pt: &Bytes)
+  requires ct.len == pt.len
+{
+  val st = chachaState(key, nonce)
 
   // Blocks 0..3: block 0 is the Poly1305 key, blocks 1..3 the first 192 keystream bytes.
   var zero: Array<U8, 256> = [0u8; 256]
@@ -679,17 +699,40 @@ export fun chacha20poly1305_seal(ct: &mut Bytes, tag: &mut Array<U8, 16>, key: &
   }
   val (f0, f1, f2) = polyBlock(h0, h1, h2, r0, r1, s1, aad.len, n)
 
-  // Final reduction: h - p if h >= p (p = 2^130 - 5), then + (k0, k1) mod 2^128.
-  val (g0, c0) = addCarry(f0, 5u64, false)
-  val (g1, c1) = addCarry(f1, 0u64, c0)
-  val g2 = f2 +% c1.toU64()
-  val big = (g2 >> 2) != 0u64
-  val t0 = select(big, g0, f0)
-  val t1 = select(big, g1, f1)
-  val (u0, d0) = addCarry(t0, k0, false)
-  val (u1, _) = addCarry(t1, k1, d0)
-  tag.storeLe64(0u64, u0)
-  tag.storeLe64(8u64, u1)
+  writePolyTag(tag, f0, f1, f2, k0, k1)
+}
+
+// The output is written only after authenticating the entire record.
+export fun chacha20poly1305_open(pt: &mut Bytes, tag: &Array<U8, 16>, key: &Array<U8, 32>,
+  nonce: &Array<U8, 12>, aad: &Bytes, ct: &Bytes): Bool
+  requires pt.len == ct.len && ct.len <= 0xffffffffu64 * 64u64
+{
+  val st = chachaState(key, nonce)
+  val zero: Array<U8, 256> = [0u8; 256]
+  var ks: Array<U8, 256> = [0u8; 256]
+  chacha2s(ks, st)
+  val r0 = ks.loadLe64(0u64) & 0x0ffffffc0fffffffu64
+  val r1 = ks.loadLe64(8u64) & 0x0ffffffc0ffffffcu64
+  val s1 = r1 +% (r1 >> 2)
+  val (a0, a1, a2) = polyPadded(0u64, 0u64, 0u64, r0, r1, s1, aad)
+  val (c0, c1, c2) = polyPadded(a0, a1, a2, r0, r1, s1, ct)
+  val (f0, f1, f2) = polyBlock(c0, c1, c2, r0, r1, s1, aad.len, ct.len)
+  var expected: Array<U8, 16> = [0u8; 16]
+  writePolyTag(expected, f0, f1, f2, ks.loadLe64(16u64), ks.loadLe64(24u64))
+  val diff = (tag.loadLe64(0u64) ^ expected.loadLe64(0u64)) |
+    (tag.loadLe64(8u64) ^ expected.loadLe64(8u64))
+  if (diff != 0u64) { return false }
+  val bulk = ct.len / 256u64 * 256u64
+  for (i, dst in pt.sub(0u64, bulk).chunksExact(256),
+    src in ct.sub(0u64, bulk).chunksExact(256)) {
+    chacha4(dst, src, st, 1u32 +% 4u32 *% i.truncU32())
+  }
+  val tail = ct.len - bulk
+  if (tail != 0u64) {
+    chacha4(ks, zero, st, 1u32 +% (bulk / 64u64).truncU32())
+    xorPart(pt.sub(bulk, tail), ct.sub(bulk, tail), ks, 0u64)
+  }
+  true
 }
 
 // ---------------------------------------------------------------- Laws
