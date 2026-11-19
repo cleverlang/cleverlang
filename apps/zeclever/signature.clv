@@ -1,0 +1,118 @@
+package zeclever
+
+import crypto.blake2bPersonal256
+
+fun signatureHashTypeValid(mode: U8): Bool =
+  (mode & 0x7fu8) >= 1u8 && (mode & 0x7fu8) <= 3u8
+
+law signature_hash_types_exact(mode: U8):
+  signatureHashTypeValid(mode) ==
+  (mode == 1u8 || mode == 2u8 || mode == 3u8 ||
+      mode == 129u8 || mode == 130u8 || mode == 131u8)
+  proof by bv
+
+private fun outputsDigest(
+  raw: &Bytes, tx: &DecodedTransaction, mode: U8, selected: U64?
+): Result<Bytes, DecodeError> {
+  if (mode == 1u8) { return Ok(tx.signing.transparent.sub(64u64, 32u64).toBuf()) }
+  if (mode == 2u8) {
+    val empty = Bytes()
+    return Ok(blake2bPersonal256(empty, b"ZTxIdOutputsHash"))
+  }
+  if (selected == null || selected >= tx.effects.transparent.outputs) {
+    return Err(DecodeError.SignatureInput)
+  }
+  var cursor = tx.effects.transparent.outputStart
+  for (i in 0u64 until selected) {
+    val ignored = readTransparentOutput(raw, cursor)?
+  }
+  val start = cursor
+  val output = readTransparentOutput(raw, cursor)?
+  Ok(blake2bPersonal256(raw.sub(start, cursor - start), b"ZTxIdOutputsHash"))
+}
+
+private fun transparentSignatureDigest(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, selected: U64?, hashType: U8
+): Result<Bytes, DecodeError> {
+  val onlyInput = (hashType & 0x80u8) != 0u8
+  var inAt = tx.effects.transparent.inputStart
+  var spentAt = 0u64
+  var amounts = Bytes()
+  var scripts = Bytes()
+  var selectedInput = Bytes()
+  for (i in 0u64 until tx.effects.transparent.inputs) {
+    val input = readTransparentInput(raw, inAt)?
+    val spentStart = spentAt
+    val output = readTransparentOutput(spent, spentAt)?
+    if (output.amount > MaxMoney) { return Err(DecodeError.AmountRange) }
+    val script = spentStart + 8u64
+    val scriptLength = spentAt - script
+    if (!onlyInput) {
+      amounts.pushLe64(output.amount)
+      scripts.append(spent.sub(script, scriptLength))
+    }
+    if (selected != null && selected == i) {
+      selectedInput.append(raw.sub(input.prevout, 36u64))
+      selectedInput.pushLe64(output.amount)
+      selectedInput.append(spent.sub(script, scriptLength))
+      selectedInput.append(raw.sub(input.sequence, 4u64))
+    }
+  }
+  if (spentAt != spent.len) { return Err(DecodeError.SignatureContext) }
+  val outputDigest = outputsDigest(raw, tx, hashType & 0x7fu8, selected)?
+  var parts = Bytes.withCapacity(193u64)
+  parts.push(hashType)
+  val empty = Bytes()
+  if (onlyInput) {
+    parts.append(blake2bPersonal256(empty, b"ZTxIdPrevoutHash"))
+  } else {
+    parts.append(tx.signing.transparent.sub(0u64, 32u64))
+  }
+  parts.append(blake2bPersonal256(amounts, b"ZTxTrAmountsHash"))
+  parts.append(blake2bPersonal256(scripts, b"ZTxTrScriptsHash"))
+  if (onlyInput) {
+    parts.append(blake2bPersonal256(empty, b"ZTxIdSequencHash"))
+  } else {
+    parts.append(tx.signing.transparent.sub(32u64, 32u64))
+  }
+  parts.append(outputDigest)
+  parts.append(blake2bPersonal256(selectedInput, b"Zcash___TxInHash"))
+  Ok(blake2bPersonal256(parts, b"ZTxIdTranspaHash"))
+}
+
+// ZIP 244 / ZIP 229. spent is the concatenated spent outputs in input order,
+// using the same encoding as a transaction's transparent output entries.
+// A null selected index requests the shielded signature digest.
+fun transactionSignatureDigest(
+  raw: &Bytes, spent: &Bytes, selected: U64?, hashType: U8
+): Result<Bytes, DecodeError> {
+  if (raw.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  signatureDigestDecoded(raw, tx, spent, selected, hashType)
+}
+
+fun signatureDigestDecoded(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, selected: U64?, hashType: U8
+): Result<Bytes, DecodeError> {
+  if (!signatureHashTypeValid(hashType) || (selected == null && hashType != 1u8)) {
+    return Err(DecodeError.SignatureHashType)
+  }
+  if (!tx.effects.header.overwintered || tx.effects.header.version < 5u32) {
+    return Err(DecodeError.WrongVersion)
+  }
+  if (isCoinbase(tx.effects.transparent) || tx.effects.transparent.inputs == 0u64) {
+    if (selected != null) { return Err(DecodeError.SignatureInput) }
+    if (spent.len != 0u64) { return Err(DecodeError.SignatureContext) }
+    return Ok(tx.digests.txid.share())
+  }
+  if (tx.effects.transparent.nullInputs != 0u64) { return Err(DecodeError.SignatureContext) }
+  if (selected != null && selected >= tx.effects.transparent.inputs) {
+    return Err(DecodeError.SignatureInput)
+  }
+  val transparent = transparentSignatureDigest(raw, tx, spent, selected, hashType)?
+  var root = tx.signing.root.share()
+  root.sub(32u64, 32u64).copyFrom(transparent)
+  Ok(blake2bPersonal256(root, tx.signing.personal))
+}
