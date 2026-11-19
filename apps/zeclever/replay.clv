@@ -1,0 +1,251 @@
+package zeclever
+
+import std.*
+
+data AccountingReplay(
+  val blocks: U64, val utxos: U64, val fees: U128, val tip: Array<U8, 32>, val monetary: MonetaryState
+)
+data AccountingPosition(
+  val history: ChainHistory, val tip: Array<U8, 32>, val height: U64,
+  val fees: U128, val monetary: MonetaryState
+)
+
+data AccountingChain(
+  val view: HashMap<Outpoint, Coin>, val shielded: ShieldedState, val proofKeys: ShieldedProofKeys,
+  val times: Array<U32, 113>, val targets: Array<U64, 452>, val position: AccountingPosition
+)
+
+data AccountingUndo(
+  val block: Array<U8, 32>, val coins: Buf<CoinUndo>, val pools: ShieldedUndo,
+  val time: U32, val target: Array<U64, 4>, val prior: AccountingPosition
+)
+
+fun newAccountingChain(k0: U64, k1: U64): AccountingChain =
+  AccountingChain(hashMapSip<Outpoint, Coin>(k0, k1), newShieldedState(k0, k1),
+    emptyShieldedProofKeys(), [0u32; 113], [0u64; 452],
+    AccountingPosition(emptyChainHistory(), [0u8; 32], 0u64, 0u128, emptyMonetaryState()))
+
+private fun writeAccountingTime(times: &mut Array<U32, 113>, slot: U64, time: U32) {
+  times[slot] = time
+}
+
+private fun accountingTargetWord(slot: U64, word: U64): U64 = 4u64 * slot + word
+
+law accounting_target_word_in_bounds(slot: U64, word: U64):
+  slot >= 113u64 || word >= 4u64 || accountingTargetWord(slot, word) < 452u64
+  proof by bv
+
+private fun writeAccountingTarget(
+  targets: &mut Array<U64, 452>,
+  slot: U64,
+  target: &Array<U64, 4>
+) {
+  for (i in 0u64 until 4u64) { targets[accountingTargetWord(slot, i)] = target[i] }
+}
+
+private fun replaceAccountingPosition(position: &mut AccountingPosition, next: AccountingPosition) {
+  position = next
+}
+
+fun readBlockFrame(
+  reader: &mut BufReader, inp: &mut In, prefix: &mut Buf<U8>, raw: &mut Buf<U8>
+): Result<Bool, DecodeError> {
+  prefix.clear()
+  val got = reader.readExact(inp, prefix, 8u64)
+  if (got == 0u64) { return Ok(false) }
+  if (got != 8u64 || prefix.len != 8u64 || prefix.loadLe32(0u64) != MainnetMagic) {
+    return Err(DecodeError.BlockFrame)
+  }
+  val width = prefix.loadLe32(4u64).toU64()
+  if (width > MaxTransactionBytes || width <= HeaderBytes) { return Err(DecodeError.BlockFrame) }
+  raw.clear()
+  if (reader.readExact(inp, raw, width) != width || raw.len != width) {
+    return Err(DecodeError.Truncated)
+  }
+  Ok(true)
+}
+
+// Prepare contextual changes first. Publish the new header ring and tip
+// only after the transactions, money pools and history all succeed.
+fun connectAccounting(
+  raw: &Bytes,
+  chain: &mut AccountingChain
+): Result<AccountingUndo, DecodeError> {
+  if (raw.len <= HeaderBytes || raw.len > MaxTransactionBytes) { return Err(DecodeError.BlockFrame) }
+  val height = chain.position.height
+  if (height != 0u64 && !equalHash(chain.position.tip.sub(0u64, 32u64), raw.sub(4u64, 32u64))) {
+    return Err(DecodeError.HeaderLink)
+  }
+  val root =
+    if (height >= NU5Height) { previousHistoryRoot(
+      height,
+      chain.position.history
+    )? } else { Bytes() }
+  val block = indexAccountingBlockWithHistoryRoot(raw, height, chain.proofKeys, root)?
+  val hash = block.hash
+  if (height == 0u64 && !equalHash(hash.sub(0u64, 32u64), MainnetGenesis.sub(0u64, 32u64))) {
+    return Err(DecodeError.GenesisMismatch)
+  }
+  if (height < NU5Height) {
+    val historyValid = checkHistoryHeader(raw, height, chain.position.history, block.authRoot)?
+  }
+  val coinbase = block.entries[0u64].share()
+  val issuance = coinbaseIssuance(height, block.deferred, chain.position.monetary.nsm)
+  val available = if (height < ContextSize) { height } else { ContextSize }
+  val context = validateHeaderContext(raw, chain.times, chain.targets, height, available)?
+  val target = mainnetTarget(raw.loadLe32(104u64))?
+  val projected =
+    projectTransparentAccounting(chain.view, raw, block.entries, height, block.signatureOps)?
+  if (!coinbaseClaimFits(coinbase.flow, height, projected.fees, issuance)) {
+    undoTransparentAccounting(chain.view, projected.undo)
+    return Err(DecodeError.ExcessCoinbaseClaim)
+  }
+  val balances =
+    nextMonetaryState(chain.position.monetary, projected.deltas, height, projected.fees, issuance)
+  if (balances is Err) {
+    undoTransparentAccounting(chain.view, projected.undo)
+    return Err(balances.error)
+  }
+  val next = balances?
+  val poolState = projectShieldedState(chain.shielded, raw, block.entries, height)
+  val undoPools = when (poolState) {
+    is Err -> {
+      undoTransparentAccounting(chain.view, projected.undo)
+      return Err(poolState.error)
+    }
+    is Ok -> poolState.value.share()
+  }
+  val prior = chain.position.share()
+  if (height >= HeartwoodHeight) {
+    val point = HistoryPoint(height, raw.loadLe32(100u64), raw.loadLe32(104u64),
+      chain.shielded.sapling.tip.root, chain.shielded.orchard.tip.root, chain.shielded.ironwood.tip.root)
+    val appended = appendHistory(chain.position.history, noteHashAt(hash.sub(0u64, 32u64), 0u64),
+      point, block.historyCounts)
+    if (appended is Err) {
+      undoShieldedState(chain.shielded, undoPools)
+      undoTransparentAccounting(chain.view, projected.undo)
+      return Err(appended.error)
+    }
+  }
+  val slot = height % ContextSize
+  val targetSlot = accountingTargetWord(slot, 0u64)
+  val previousTarget = [chain.targets[targetSlot], chain.targets[targetSlot + 1u64],
+    chain.targets[targetSlot + 2u64], chain.targets[targetSlot + 3u64]]
+  val undo = AccountingUndo(
+    hash,
+    projected.undo.share(),
+    undoPools,
+    chain.times[slot],
+    previousTarget,
+    prior.share()
+  )
+  writeAccountingTime(chain.times, slot, raw.loadLe32(100u64))
+  writeAccountingTarget(chain.targets, slot,
+    [target.loadLe64(0u64), target.loadLe64(8u64), target.loadLe64(16u64), target.loadLe64(24u64)])
+  val nextPosition = AccountingPosition(chain.position.history.share(), hash, height + 1u64,
+    prior.fees + projected.fees.toU128(), next)
+  replaceAccountingPosition(chain.position, nextPosition)
+  Ok(undo)
+}
+
+fun disconnectAccounting(
+  chain: &mut AccountingChain,
+  undo: &AccountingUndo
+): Result<Bool, DecodeError> {
+  if (chain.position.height == 0u64 || chain.position.height - 1u64 != undo.prior.height ||
+      !equalHash(chain.position.tip.sub(0u64, 32u64), undo.block.sub(0u64, 32u64))) {
+    return Err(DecodeError.HeaderLink)
+  }
+  undoTransparentAccounting(chain.view, undo.coins)
+  undoShieldedState(chain.shielded, undo.pools)
+  val slot = undo.prior.height % ContextSize
+  writeAccountingTime(chain.times, slot, undo.time)
+  writeAccountingTarget(chain.targets, slot, undo.target)
+  replaceAccountingPosition(chain.position, undo.prior.share())
+  Ok(true)
+}
+
+fun accountingSummary(chain: &AccountingChain): AccountingReplay =
+  AccountingReplay(chain.position.height, chain.view.len(), chain.position.fees,
+    chain.position.tip, chain.position.monetary.share())
+
+// The journal stores the original block bytes, so restart uses the same
+// validation as a fresh replay. It also bounds record reads before allocating.
+fun <S: Store> readJournalBlock(
+  fs: &mut S, log: &Log, offset: U64, raw: &mut Buf<U8>
+): Result<U64, DecodeError> {
+  val next = logReadBoundedRecord(fs, log.h, offset, log.committed,
+    HeaderBytes + 1u64, MaxTransactionBytes, raw)
+  if (next == fsFail) { return Err(DecodeError.Journal) }
+  Ok(next)
+}
+
+// Open without auto-truncation. The committed prefix is replayed before any
+// writes, and bytes past the commit pointer never participate in recovery.
+private fun <S: Store> openAccountingJournalWithMode(
+  fs: &mut S, base: &Bytes, mode: U64
+): Result<Log, DecodeError> {
+  val pointer = logPath(base, b".ptr")
+  val pointerSize = fs.storeSize(pointer)
+  val end = logReadPtr(fs, base)
+  if (pointerSize != fsFail && (pointerSize != logPtrSize || end == 0u64)) {
+    return Err(DecodeError.Journal)
+  }
+  val path = logPath(base, b".log")
+  if (end != 0u64) {
+    val size = fs.storeSize(path)
+    if (size == fsFail || size < end) { return Err(DecodeError.Journal) }
+  }
+  val handle = fs.storeOpen(path, mode)
+  if (handle == 0u64) { return Err(DecodeError.Journal) }
+  Ok(Log(handle, end, end, base.sub(0u64, base.len).toBuf()))
+}
+
+fun <S: Store> openAccountingJournal(fs: &mut S, base: &Bytes): Result<Log, DecodeError> =
+  openAccountingJournalWithMode(fs, base, 3u64)
+
+fun <S: Store> openAccountingJournalReadOnly(fs: &mut S, base: &Bytes): Result<Log, DecodeError> =
+  openAccountingJournalWithMode(fs, base, 0u64)
+
+private partial fun runAccounting(
+  inp: &mut In, fs: &mut Fs, clock: &mut Clock, journal: &mut Log, k0: U64, k1: U64
+): Result<AccountingReplay, DecodeError> {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var prefix = Bytes.withCapacity(8u64)
+  var raw = Bytes()
+  var chain = newAccountingChain(k0, k1)
+  var offset = 0u64
+  val recoveredEnd = journal.committed
+  while (true) {
+    val recovered = offset < recoveredEnd
+    if (recovered) {
+      offset = readJournalBlock(fs, journal, offset, raw)?
+    } else {
+      val got = readBlockFrame(reader, inp, prefix, raw)?
+      if (!got) { break }
+      val onTime = checkHeaderWallTime(raw, clock.wallNow() / 1000000000u64)?
+    }
+    val undo = connectAccounting(raw, chain)?
+    if (!recovered && journal.h != 0u64) {
+      if (!journal.append(fs, raw) || !journal.commit(fs)) {
+        val reverted = disconnectAccounting(chain, undo)?
+        return Err(DecodeError.Journal)
+      }
+    }
+  }
+  if (chain.position.height == 0u64) { return Err(DecodeError.Truncated) }
+  Ok(accountingSummary(chain))
+}
+
+partial fun replayAccounting(
+  inp: &mut In, fs: &mut Fs, clock: &mut Clock, base: &Bytes, k0: U64, k1: U64
+): Result<AccountingReplay, DecodeError> {
+  if (base.len == 0u64) {
+    var noJournal = Log(0u64, 0u64, 0u64, Bytes())
+    return runAccounting(inp, fs, clock, noJournal, k0, k1)
+  }
+  var journal = openAccountingJournal(fs, base)?
+  val result = runAccounting(inp, fs, clock, journal, k0, k1)
+  journal.close(fs)
+  result
+}
