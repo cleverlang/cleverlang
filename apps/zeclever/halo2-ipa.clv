@@ -1,0 +1,211 @@
+package zeclever
+
+import crypto.Fp
+import crypto.Fq
+import crypto.Point
+import crypto.Safegcd
+import crypto.vesta_fixed_scratch_len
+import crypto.vesta_fixed_table_len
+import crypto.vesta_msm
+import crypto.vesta_msm_fixed
+import crypto.vesta_msm_fixed_par
+import crypto.vesta_msm_fixed_par_scratch_len
+import crypto.vesta_msm_par
+import crypto.vesta_msm_par_pre_len
+import crypto.vesta_msm_par_scratch_len
+import crypto.vesta_msm_scratch_len
+import crypto.vesta_prepare
+
+private instance Halo2ScalarInverse = Safegcd(Fp.M)
+
+data Halo2LinearTerm(val point: Point, val scalar: Array<U64, 4>, val keySlot: U64?)
+
+fun halo2VariableTerm(point: Point, scalar: Array<U64, 4>): Halo2LinearTerm =
+  Halo2LinearTerm(point, scalar, None)
+data Halo2Opening(
+  val terms: Buf<Halo2LinearTerm>, val generators: Buf<Array<U64, 4>>,
+  val uScalar: Array<U64, 4>, val wScalar: Array<U64, 4>
+)
+
+fun halo2InvertScalar(x: Array<U64, 4>): Array<U64, 4> =
+  Fp.mul(Halo2ScalarInverse.inv(x), Fp.R3)
+
+private fun halo2IpaFold(x: Array<U64, 4>, challenges: &Buf<Array<U64, 4>>): Array<U64, 4> {
+  var evaluation = Fp.ONE
+  var power = x
+  for (i in 0u64 until challenges.len) {
+    val u = challenges[challenges.len - 1u64 - i]
+    evaluation = Fp.mul(evaluation, Fp.add(Fp.ONE, Fp.mul(u, power)))
+    power = Fp.sq(power)
+  }
+  evaluation
+}
+
+// Coefficients of init * product_i (1 + u[k - 1 - i] X^(2^i)).
+private fun halo2IpaCoefficients(
+  init: Array<U64, 4>, challenges: &Buf<Array<U64, 4>>
+): Buf<Array<U64, 4>> {
+  var coefficients = Buf<Array<U64, 4>>.withCapacity(1u64 << challenges.len)
+  coefficients.push(init)
+  for (i in 0u64 until challenges.len) {
+    val span = 1u64 << i
+    val u = challenges[challenges.len - 1u64 - i]
+    for (j in 0u64 until span) {
+      val product = Fp.mul(coefficients[j], u)
+      coefficients.push(product)
+    }
+  }
+  coefficients
+}
+
+private fun halo2OpeningPointCount(k: U64): U64 = 1u64 + 2u64 * k
+
+law halo2_opening_point_count_exact(k: U64):
+  k > 11u64 ||
+  (halo2OpeningPointCount(k) <= 23u64 &&
+      (32u64 * (halo2OpeningPointCount(k) + 2u64)).toU128() ==
+      96u128 +% 64u128 *% k.toU128())
+  proof by bv
+
+// Builds the inner-product opening's contributions to the final Vesta MSM.
+// The caller supplies the evaluation point, claimed evaluation and transcript
+// after multiopening, and adds the commitment being opened to this equation.
+fun halo2ReadOpening(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript, k: U64,
+  x: Array<U64, 4>, value: Array<U64, 4>, parallelPoints: Bool = false
+): Halo2Opening? {
+  if (k == 0u64 || k > 11u64) { return None }
+  val count = halo2OpeningPointCount(k)
+  val points = if (parallelPoints) { halo2DecodePointPrefix(proof, cursor, count)? }
+  else { Halo2PointPrefix(0u64, Buf<U64>()) }
+  val s = halo2ReadPrefixPoint(proof, cursor, transcript, points)?
+  val xi = halo2Squeeze(transcript)
+  val z = halo2Squeeze(transcript)
+  var terms = Buf<Halo2LinearTerm>.withCapacity(count)
+  terms.push(halo2VariableTerm(s, xi))
+  var challenges = Buf<Array<U64, 4>>.withCapacity(k)
+  for (i in 0u64 until k) {
+    val left = halo2ReadPrefixPoint(proof, cursor, transcript, points)?
+    val right = halo2ReadPrefixPoint(proof, cursor, transcript, points)?
+    val u = halo2Squeeze(transcript)
+    terms.push(halo2VariableTerm(left, halo2InvertScalar(u)))
+    terms.push(halo2VariableTerm(right, u))
+    challenges.push(u)
+  }
+  val c = halo2ReadScalar(proof, cursor, transcript)?
+  val blind = halo2ReadScalar(proof, cursor, transcript)?
+  val b = halo2IpaFold(x, challenges)
+  val negC = Fp.neg(c)
+  var coefficients = halo2IpaCoefficients(negC, challenges)
+  coefficients[0u64] = Fp.sub(coefficients[0u64], value)
+  Some(Halo2Opening(terms, coefficients, Fp.mul(Fp.mul(negC, b), z), Fp.neg(blind)))
+}
+
+fun halo2PushScalar(scalars: &mut Buf<U64>, scalar: Array<U64, 4>) {
+  val normal = Fp.fromMont(scalar)
+  for (i in 0u64 until 4u64) { scalars.push(normal[i]) }
+}
+
+fun halo2PushBase(bases: &mut Buf<U64>, point: &Point) {
+  for (i in 0u64 until 4u64) { bases.push(point.x[i]) }
+  for (i in 0u64 until 4u64) { bases.push(point.y[i]) }
+}
+
+fun halo2PushTerm(
+  bases: &mut Buf<U64>, scalars: &mut Buf<U64>, point: &Point, scalar: Array<U64, 4>
+) {
+  halo2PushBase(bases, point)
+  halo2PushScalar(scalars, scalar)
+}
+
+private fun halo2AppendVariableTerms(
+  bases: &mut Buf<U64>, scalars: &mut Buf<U64>, opening: &Halo2Opening,
+  u: &Point, w: &Point, commitment: &Buf<Halo2LinearTerm>
+) {
+  for (i in 0u64 until opening.terms.len) {
+    val term = opening.terms[i].share()
+    halo2PushTerm(bases, scalars, term.point, term.scalar)
+  }
+  for (i in 0u64 until commitment.len) {
+    val term = commitment[i].share()
+    halo2PushTerm(bases, scalars, term.point, term.scalar)
+  }
+  halo2PushTerm(bases, scalars, u, opening.uScalar)
+  halo2PushTerm(bases, scalars, w, opening.wScalar)
+}
+
+// The verifying key supplies the affine Vesta bases in Montgomery form.
+fun halo2CheckOpening(
+  opening: &Halo2Opening, generators: &Slice<U64>, u: &Point, w: &Point,
+  commitment: &Buf<Halo2LinearTerm>
+): Bool {
+  if (generators.len != 8u64 * opening.generators.len) { return false }
+  val count = opening.generators.len + opening.terms.len + commitment.len + 2u64
+  var bases = Buf<U64>.withCapacity(8u64 * count)
+  var scalars = Buf<U64>.withCapacity(4u64 * count)
+  bases.append(generators)
+  for (i in 0u64 until opening.generators.len) { halo2PushScalar(scalars, opening.generators[i]) }
+  halo2AppendVariableTerms(bases, scalars, opening, u, w, commitment)
+  val window = 8u64
+  var scratch = Buf<U64>.zeros(vesta_msm_scratch_len(count, window))
+  var result: Array<U64, 8> = [0; 8]
+  vesta_msm(result, bases, scalars, scratch, count, window)
+}
+
+const Halo2MaxParts: U64 = 4u64
+data Halo2GeneratorTable(val points: Buf<U64>, val window: U64, val parts: U64)
+
+fun halo2PrepareGenerators(generators: &Slice<U64>, count: U64, parts: U64): Halo2GeneratorTable {
+  val window = if (parts == 1u64) { 13u64 } else { 10u64 }
+  var table = Buf<U64>.zeros(vesta_fixed_table_len(count, window))
+  var scratch = Buf<U64>.zeros(vesta_fixed_scratch_len(count, window))
+  vesta_prepare(table, generators, scratch, count, window)
+  Halo2GeneratorTable(table, window, parts)
+}
+
+fun halo2CheckPreparedOpening(
+  opening: &Halo2Opening, table: &Halo2GeneratorTable, u: &Point, w: &Point,
+  commitment: &Buf<Halo2LinearTerm>
+): Bool {
+  val fixedCount = opening.generators.len
+  val variableCount = opening.terms.len + commitment.len + 2u64
+  var fixedScalars = Buf<U64>.withCapacity(4u64 * fixedCount)
+  for (i in 0u64 until fixedCount) { halo2PushScalar(fixedScalars, opening.generators[i]) }
+  var bases = Buf<U64>.withCapacity(8u64 * variableCount)
+  var scalars = Buf<U64>.withCapacity(4u64 * variableCount)
+  halo2AppendVariableTerms(bases, scalars, opening, u, w, commitment)
+  halo2CheckPreparedMsm(table, fixedScalars, bases, scalars)
+}
+
+fun halo2CheckPreparedMsm(
+  table: &Halo2GeneratorTable, fixedScalars: &Slice<U64>, bases: &Slice<U64>, scalars: &Slice<U64>
+): Bool {
+  val fixedCount = fixedScalars.len / 4u64
+  val variableCount = scalars.len / 4u64
+  val parts = table.parts
+  val fixedWindow = table.window
+  var fixed: Array<U64, 8> = [0; 8]
+  val fixedZero = if (parts == 1u64) {
+    var scratch = Buf<U64>.zeros(vesta_fixed_scratch_len(fixedCount, fixedWindow))
+    vesta_msm_fixed(fixed, table.points, fixedScalars, scratch, fixedCount, fixedWindow)
+  } else {
+    var scratch = Buf<U64>.zeros(vesta_msm_fixed_par_scratch_len(fixedCount, fixedWindow, parts))
+    vesta_msm_fixed_par(fixed, table.points, fixedScalars, scratch, fixedCount, fixedWindow, parts)
+  }
+
+  val window = if (variableCount < 256u64) { 7u64 } else { 8u64 }
+  var variable: Array<U64, 8> = [0; 8]
+  val varZero = if (parts == 1u64 || variableCount < 256u64) {
+    var scratch = Buf<U64>.zeros(vesta_msm_scratch_len(variableCount, window))
+    vesta_msm(variable, bases, scalars, scratch, variableCount, window)
+  } else {
+    var pre = Buf<U64>.zeros(vesta_msm_par_pre_len(variableCount))
+    var scratch = Buf<U64>.zeros(vesta_msm_par_scratch_len(variableCount, window, 1u64, parts))
+    vesta_msm_par(variable, bases, scalars, pre, scratch, variableCount, window, 1u64, parts)
+  }
+  if (fixedZero || varZero) { return fixedZero && varZero }
+  val x = [variable[0], variable[1], variable[2], variable[3]]
+  val y = Fq.fromMont(Fq.neg(Fq.toMont([variable[4], variable[5], variable[6], variable[7]])))
+  Fq.eq(x, [fixed[0], fixed[1], fixed[2], fixed[3]]) &&
+    Fq.eq(y, [fixed[4], fixed[5], fixed[6], fixed[7]])
+}
