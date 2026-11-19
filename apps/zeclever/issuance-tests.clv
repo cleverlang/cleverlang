@@ -1,0 +1,139 @@
+package zeclever
+
+import std.bufReaderWith
+
+private fun rewardOutput(out: &mut Buf<U8>, r: RewardRecipient, amount: U64) {
+  out.pushLe64(amount)
+  if (r.p2sh) { out.push(23u8) }
+  else {
+    out.push(25u8)
+    out.push(0x76u8)
+  }
+  out.push(0xa9u8)
+  out.push(20u8)
+  out.pushLe64(r.first)
+  out.pushLe64(r.second)
+  out.pushLe32(r.last)
+  if (r.p2sh) { out.push(0x87u8) }
+  else {
+    out.push(0x88u8)
+    out.push(0xacu8)
+  }
+}
+
+private fun payoutFixture(raw: &Bytes): Result<TransparentEffects, DecodeError> {
+  var cursor = 0u64
+  val outputs = compactSize(raw, cursor)?
+  val start = cursor
+  var value = 0u128
+  for (i in 0u64 until outputs) {
+    val o = readTransparentOutput(raw, cursor)?
+    value = value + o.amount.toU128()
+  }
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  Ok(TransparentEffects(1u64, outputs, 0u64, start, 1u64, 0u64, 0u64, value))
+}
+
+private fun paymentBoundaryTests(): Result<Bool, DecodeError> {
+  if (FpfRotationHeight != 3612390u64 || ThirdHalvingHeight != 6132390u64) { return Ok(false) }
+  val grants = scheduledMainnetSubsidy(FpfRotationHeight) * 8u64 / 100u64
+  var legacy = Bytes()
+  legacy.push(1u8)
+  rewardOutput(legacy, FpfLegacyRecipient, grants)
+  var rotated = Bytes()
+  rotated.push(1u8)
+  rewardOutput(rotated, FpfNu7Recipient, grants)
+  val oldTx = payoutFixture(legacy)?
+  val newTx = payoutFixture(rotated)?
+  if (checkCoinbasePayments(legacy, oldTx, FpfRotationHeight - 1u64).ok() == null ||
+      checkCoinbasePayments(rotated, newTx, FpfRotationHeight - 1u64).ok() != null ||
+      checkCoinbasePayments(legacy, oldTx, FpfRotationHeight).ok() != null ||
+      checkCoinbasePayments(rotated, newTx, FpfRotationHeight).ok() == null ||
+      checkCoinbasePayments(legacy, oldTx, ThirdHalvingHeight - 1u64).ok() != null ||
+      checkCoinbasePayments(legacy, oldTx, ThirdHalvingHeight).ok() != Some(0i64)) {
+    return Ok(false)
+  }
+
+  var release = Bytes()
+  release.push(11u8)
+  rewardOutput(release, FpfLegacyRecipient, 12500000u64)
+  for (i in 0u64 until 10u64) {
+    rewardOutput(release, LockboxRecipient, 787500000000u64)
+  }
+  val tx = payoutFixture(release)?
+  if (checkCoinbasePayments(release, tx, NU61Height).ok() != Some(-7874981250000i64)) {
+    return Ok(false)
+  }
+  // A single short chunk leaves only nine distinct qualifying outputs.
+  release.storeLe64(1u64 + 32u64 * 10u64, 787499999999u64)
+  Ok(checkCoinbasePayments(release, tx, NU61Height).ok() == null)
+}
+
+private fun monetaryTransitionTests(): Result<Bool, DecodeError> {
+  val balance = emptyMonetaryState()
+  val noPayments = CoinbaseIssuance(0u64, 0i64, 0u64)
+  val credits: Array<I128, 5> = [11i128, 12i128, 13i128, 14i128, 15i128]
+  val deposit = CoinbaseIssuance(0u64, 16i64, 0u64)
+  val seeded = nextMonetaryState(balance, credits, NU7Height - 1u64, 0u64, deposit)?
+  if (seeded.nsm != InitialNsmBalance || seeded.balances[5u64] != 16u64) { return Ok(false) }
+  for (i in 0u64 until 5u64) {
+    if (seeded.balances[i] != 11u64 + i) { return Ok(false) }
+    var insufficient: Array<I128, 5> = [0i128; 5]
+    insufficient[i] = 0i128 - (12u64 + i).toI128()
+    if (nextMonetaryState(seeded, insufficient, NU7Height, 0u64, noPayments).ok() != null) {
+      return Ok(false)
+    }
+  }
+  val zero: Array<I128, 5> = [0i128; 5]
+  if (nextMonetaryState(seeded, zero, NU7Height, 0u64,
+    CoinbaseIssuance(0u64, -17i64, 0u64)).ok() != null) { return Ok(false) }
+  val modern = coinbaseIssuance(NU7Height, 6249999i64, seeded.nsm)
+  val allowed = modern.subsidy + 3u64 - 6249999u64
+  if (nsmFeeContribution(NU7Height, 6u64) != 3u64 ||
+      !coinbaseClaimFits(KnownValueFlow(0u64, allowed), NU7Height, 6u64, modern) ||
+      coinbaseClaimFits(KnownValueFlow(0u64, allowed - 1u64), NU7Height, 6u64, modern) ||
+      coinbaseClaimFits(KnownValueFlow(0u64, allowed + 1u64), NU7Height, 6u64, modern)) {
+    return Ok(false)
+  }
+  val post = nextMonetaryState(seeded, zero, NU7Height, 6u64, modern)?
+  val last = coinbaseIssuance(NsmReissuanceHeight - 1u64, 0i64, post.nsm)
+  val starts = coinbaseIssuance(NsmReissuanceHeight, 0i64, post.nsm)
+  if (last.reissued != 0u64 || starts.reissued != 5069u64) { return Ok(false) }
+  val reissued = nextMonetaryState(post, zero, NsmReissuanceHeight, 0u64, starts)?
+  Ok(post.nsm == InitialNsmBalance + 3u64 && reissued.nsm == post.nsm - starts.reissued &&
+      nextMonetaryState(balance, zero, NsmReissuanceHeight, 0u64, starts).ok() == null)
+}
+
+fun checkIssuanceVectors(inp: &mut In): Result<Bool, DecodeError> {
+  if (!(paymentBoundaryTests()?) || !(monetaryTransitionTests()?)) { return Ok(false) }
+  var reader = bufReaderWith(0u64, 8192u64)
+  var prefix = Bytes()
+  if (reader.readExact(inp, prefix, 4u64) != 4u64) { return Ok(false) }
+  val records = prefix.loadLe32(0u64).toU64()
+  if (records == 0u64) { return Ok(false) }
+  for (i in 0u64 until records) {
+    prefix.clear()
+    if (reader.readExact(inp, prefix, 32u64) != 32u64) { return Ok(false) }
+    val height = prefix.loadLe32(0u64).toU64()
+    val deferred = prefix.loadLe64(4u64).truncI64()
+    val fees = prefix.loadLe64(12u64)
+    val shielded = prefix.loadLe64(20u64).truncI64()
+    val width = prefix.loadLe32(28u64).toU64()
+    var raw = Bytes()
+    if (width == 0u64 || width > MaxTransactionBytes ||
+        reader.readExact(inp, raw, width) != width) { return Ok(false) }
+    val coinbase = payoutFixture(raw)?
+    val change = checkCoinbasePayments(raw, coinbase, height)?
+    if (change != deferred) { return Ok(false) }
+    if (height >= NU6Height) {
+      val inValue = if (shielded > 0i64) { shielded.toI128().truncU64() } else { 0u64 }
+      val spent = coinbase.outputTotal.truncI128() +
+        (if (shielded < 0i64) { 0i128 - shielded.toI128() } else { 0i128 })
+      val flow = KnownValueFlow(inValue, spent.truncU64())
+      val issuance = coinbaseIssuance(height, change, InitialNsmBalance)
+      if (!coinbaseClaimFits(flow, height, fees, issuance)) { return Ok(false) }
+    }
+  }
+  prefix.clear()
+  Ok(reader.readExact(inp, prefix, 1u64) == 0u64)
+}
