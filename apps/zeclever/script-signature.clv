@@ -1,0 +1,113 @@
+package zeclever
+
+import crypto.k256_verify
+
+const ScriptP2SH: U32 = 1u32
+const ScriptStrictEncoding: U32 = 2u32
+const ScriptLowS: U32 = 8u32
+const ScriptNullDummy: U32 = 16u32
+const ScriptSigPushOnly: U32 = 32u32
+const ScriptMinimalData: U32 = 64u32
+const ScriptDiscourageNOP: U32 = 128u32
+const ScriptCleanStack: U32 = 256u32
+const ScriptCheckLockTime: U32 = 512u32
+const ScriptMainnetFlags: U32 = 513u32
+
+data ScriptInput(
+  val index: U64, val amount: U64, val sequence: U32, val branch: U32, val flags: U32
+)
+
+fun scriptFlag(input: &ScriptInput, flag: U32): Bool = (input.flags & flag) != 0u32
+
+private fun derInteger(sig: &Bytes, start: U64, size: U64): Bool {
+  size != 0u64 && (sig[start] & 128u8) == 0u8 &&
+    (size == 1u64 || sig[start] != 0u8 || (sig[start + 1u64] & 128u8) != 0u8)
+}
+
+// The final byte is the signature hash selector, outside the DER sequence.
+fun scriptSignatureEncoding(sig: &Bytes): Bool {
+  if (sig.len < 9u64 || sig.len > 73u64 || sig[0u64] != 48u8 ||
+      sig[1u64].toU64() != sig.len - 3u64 || sig[2u64] != 2u8) { return false }
+  val rSize = sig[3u64].toU64()
+  if (5u64 + rSize >= sig.len || sig[4u64 + rSize] != 2u8) { return false }
+  val sSize = sig[5u64 + rSize].toU64()
+  rSize + sSize + 7u64 == sig.len && derInteger(sig, 4u64, rSize) &&
+    derInteger(sig, 6u64 + rSize, sSize)
+}
+
+private const K256HalfOrder: Array<U64, 4> =
+  [0x7fffffffffffffffu64, 0xffffffffffffffffu64, 0x5d576e7357a4501du64, 0xdfe92f46681b20a0u64]
+
+private const K256Order: Array<U64, 4> =
+  [0xffffffffffffffffu64, 0xfffffffffffffffeu64, 0xbaaedce6af48a03bu64, 0xbfd25e8cd0364141u64]
+
+private fun compareScalar(s: &Array<U8, 32>, limit: &Array<U64, 4>): I64 {
+  for (i in 0u64 until 4u64) {
+    val word = s.loadBe64(8u64 * i)
+    if (word < limit[i]) { return -1i64 }
+    if (word > limit[i]) { return 1i64 }
+  }
+  0i64
+}
+
+private fun readScriptScalar(out: &mut Array<U8, 32>, sig: &Bytes, start: U64, size: U64): Bool {
+  val pad = if (sig[start] == 0u8) { 1u64 } else { 0u64 }
+  val magnitude = size - pad
+  if (magnitude > 32u64) { return false }
+  out.sub(32u64 - magnitude, magnitude).copyFrom(sig.sub(start + pad, magnitude))
+  true
+}
+
+fun scriptCheckSignature(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, script: &Bytes,
+  sig: &Bytes, key: &Bytes, input: &ScriptInput
+): Result<Bool, DecodeError> {
+  val strict = scriptFlag(input, ScriptStrictEncoding)
+  val compressed = key.len == 33u64 && (key[0u64] == 2u8 || key[0u64] == 3u8)
+  val uncompressed = key.len == 65u64 && key[0u64] == 4u8
+  val hybrid = key.len == 65u64 && (key[0u64] == 6u8 || key[0u64] == 7u8)
+  if (sig.len != 0u64 && !scriptSignatureEncoding(sig)) { return Err(DecodeError.TransparentScript) }
+  if (sig.len == 0u64) {
+    if (strict && !compressed && !uncompressed) { return Err(DecodeError.TransparentScript) }
+    return Ok(false)
+  }
+  val mode = sig[sig.len - 1u64]
+  val rSize = sig[3u64].toU64()
+  val sSize = sig[5u64 + rSize].toU64()
+  var r: Array<U8, 32> = [0u8; 32]
+  var s: Array<U8, 32> = [0u8; 32]
+  val sFits = readScriptScalar(s, sig, 6u64 + rSize, sSize)
+  // libsecp256k1's DER parser replaces out-of-range scalars with zero.
+  // Such a signature fails verification, but does not trigger the high-S error.
+  if (scriptFlag(input, ScriptLowS) && sFits &&
+      compareScalar(s, K256HalfOrder) > 0i64 && compareScalar(s, K256Order) < 0i64) {
+    return Err(DecodeError.TransparentScript)
+  }
+  if (strict && (!signatureHashTypeValid(mode) || (!compressed && !uncompressed))) {
+    return Err(DecodeError.TransparentScript)
+  }
+  if (!sFits || !readScriptScalar(r, sig, 4u64, rSize)) { return Ok(false) }
+  if (!compressed && !uncompressed && (!hybrid || ((key[0u64] ^ key[64u64]) & 1u8) != 0u8)) {
+    return Ok(false)
+  }
+  val digest = if (tx.effects.header.overwintered && tx.effects.header.version >= 5u32) {
+    signatureDigestDecoded(raw, tx, spent, Some(input.index), mode).ok()
+  } else {
+    legacySignatureDecoded(
+      raw,
+      tx,
+      script,
+      Some(input.index),
+      mode.toU32(),
+      input.amount,
+      input.branch
+    ).ok()
+  }
+  if (digest == null) { return Ok(false) }
+  var encoded: Array<U8, 65> = [0u8; 65]
+  encoded.sub(0u64, key.len).copyFrom(key)
+  if (hybrid) { encoded[0u64] = 4u8 }
+  var message: Array<U8, 32> = [0u8; 32]
+  message.copyFrom(digest)
+  Ok(k256_verify(encoded, key.len.truncU32(), message, r, s))
+}
