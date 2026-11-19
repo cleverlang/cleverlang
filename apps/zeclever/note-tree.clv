@@ -1,0 +1,126 @@
+package zeclever
+
+import crypto.sha256CompressHw
+import crypto.SaplingMerkleTable
+import crypto.prepareSaplingMerkle
+import crypto.saplingMerkleParent
+import crypto.OrchardMerkleTable
+import crypto.prepareOrchardMerkle
+import crypto.orchardMerkleParent
+
+const SproutTreeDepth: U64 = 29u64
+const SaplingTreeDepth: U64 = 32u64
+const OrchardTreeDepth: U64 = 32u64
+
+@derive(Eq, Hash)
+data NoteHash(val a: U64, val b: U64, val c: U64, val d: U64)
+
+// Completed subtrees for the set bits of count, in increasing height order.
+data NoteFrontier(val count: U64, val subtrees: Bytes)
+
+data NoteTree(
+  val depth: U64, val empty: Buf<NoteHash>, val sapling: SaplingMerkleTable?,
+  val orchard: OrchardMerkleTable?
+)
+
+fun noteHashAt(raw: &Bytes, at: U64): NoteHash =
+  NoteHash(raw.loadLe64(at), raw.loadLe64(at + 8u64), raw.loadLe64(at + 16u64),
+    raw.loadLe64(at + 24u64))
+
+fun appendNoteHash(out: &mut Buf<U8>, hash: NoteHash) {
+  out.pushLe64(hash.a)
+  out.pushLe64(hash.b)
+  out.pushLe64(hash.c)
+  out.pushLe64(hash.d)
+}
+
+private fun putNoteHash(out: &mut Array<U8, 64>, at: U64, hash: NoteHash) {
+  out.storeLe64(at, hash.a)
+  out.storeLe64(at + 8u64, hash.b)
+  out.storeLe64(at + 16u64, hash.c)
+  out.storeLe64(at + 24u64, hash.d)
+}
+
+fun sproutNode(left: NoteHash, right: NoteHash): NoteHash {
+  var block: Array<U8, 64> = [0u8; 64]
+  putNoteHash(block, 0u64, left)
+  putNoteHash(block, 32u64, right)
+  var state: Array<U32, 8> = [
+    0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+    0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+  ]
+  sha256CompressHw(state, block)
+  var result: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 8u64) { result.storeBe32(i * 4u64, state[i]) }
+  noteHashAt(result.sub(0u64, 32u64), 0u64)
+}
+
+private fun noteNode(
+  saplingTable: &SaplingMerkleTable?, orchardTable: &OrchardMerkleTable?, level: U64,
+  left: NoteHash, right: NoteHash
+): NoteHash {
+  val orchard = orchardTable.share()
+  val sapling = saplingTable.share()
+  val l = [left.a, left.b, left.c, left.d]
+  val r = [right.a, right.b, right.c, right.d]
+  val hash = if (orchard != null) { orchardMerkleParent(orchard, level, l, r) }
+  else if (sapling != null) { saplingMerkleParent(sapling, level, l, r) }
+  else { return sproutNode(left, right) }
+  NoteHash(hash[0u64], hash[1u64], hash[2u64], hash[3u64])
+}
+
+private fun makeNoteTree(
+  depth: U64, leaf: U64, sapling: SaplingMerkleTable?, orchard: OrchardMerkleTable?
+): NoteTree {
+  var roots = Buf<NoteHash>()
+  var root = NoteHash(leaf, 0u64, 0u64, 0u64)
+  roots.push(root)
+  for (i in 0u64 until depth) {
+    root = noteNode(sapling, orchard, i, root, root)
+    roots.push(root)
+  }
+  NoteTree(depth, roots, sapling, orchard)
+}
+
+fun sproutTree(): NoteTree = makeNoteTree(SproutTreeDepth, 0u64, None, None)
+fun saplingTree(): NoteTree =
+  makeNoteTree(SaplingTreeDepth, 1u64, Some(prepareSaplingMerkle()), None)
+fun orchardTree(): NoteTree =
+  makeNoteTree(OrchardTreeDepth, 2u64, None, Some(prepareOrchardMerkle()))
+
+fun emptyFrontier(): NoteFrontier = NoteFrontier(0u64, Bytes())
+
+fun appendNote(
+  tree: &NoteTree,
+  frontier: &NoteFrontier,
+  leaf: NoteHash
+): Result<NoteFrontier, DecodeError> {
+  if (!noteAppendFits(frontier.count, tree.depth)) { return Err(DecodeError.NoteTreeFull) }
+  var occupied = frontier.count
+  var consumed = 0u64
+  var node = leaf
+  while ((occupied & 1u64) != 0u64) decreases (occupied) {
+    node = noteNode(tree.sapling, tree.orchard, consumed / 32u64,
+      noteHashAt(frontier.subtrees, consumed), node)
+    occupied = occupied >> 1u64
+    consumed = consumed + 32u64
+  }
+  var subtrees = Bytes.withCapacity(32u64 + frontier.subtrees.len - consumed)
+  appendNoteHash(subtrees, node)
+  subtrees.append(frontier.subtrees.sub(consumed, frontier.subtrees.len - consumed))
+  Ok(NoteFrontier(frontier.count + 1u64, subtrees))
+}
+
+fun noteRoot(tree: &NoteTree, frontier: &NoteFrontier): NoteHash {
+  if (frontier.count == 0u64) { return tree.empty[tree.depth] }
+  if (frontier.count == (1u64 << tree.depth)) { return noteHashAt(frontier.subtrees, 0u64) }
+  var root = tree.empty[0u64]
+  var offset = 0u64
+  for (i in 0u64 until tree.depth) {
+    if (((frontier.count >> i) & 1u64) != 0u64) {
+      root = noteNode(tree.sapling, tree.orchard, i, noteHashAt(frontier.subtrees, offset), root)
+      offset = offset + 32u64
+    } else { root = noteNode(tree.sapling, tree.orchard, i, root, tree.empty[i]) }
+  }
+  root
+}
