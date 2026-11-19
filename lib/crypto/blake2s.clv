@@ -1,0 +1,65 @@
+package crypto
+
+// RFC 7693 BLAKE2s-256, unkeyed, with an eight-byte personalization.
+private const B2sIV: Array<U32, 8> =
+  [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+private inline fun b2sG(v: &mut Array<U32, 16>, a: U64, b: U64, c: U64, d: U64, x: U32, y: U32) {
+  v[a] = v[a] +% v[b] +% x
+  v[d] = rotr(v[d] ^ v[a], 16)
+  v[c] = v[c] +% v[d]
+  v[b] = rotr(v[b] ^ v[c], 12)
+  v[a] = v[a] +% v[b] +% y
+  v[d] = rotr(v[d] ^ v[a], 8)
+  v[c] = v[c] +% v[d]
+  v[b] = rotr(v[b] ^ v[c], 7)
+}
+
+private fun b2sBlock(h: &mut Array<U32, 8>, block: &Array<U8, 64>, end: U64, last: Bool) {
+  var v: Array<U32, 16> = [0u32; 16]
+  var m: Array<U32, 16> = [0u32; 16]
+  for (i in 0u64 until 8u64) {
+    v[i] = h[i]
+    v[i + 8u64] = B2sIV[i]
+  }
+  for (i in 0u64 until 16u64) { m[i] = block.loadLe32(4u64 * i) }
+  v[12u64] = v[12u64] ^ end.truncU32()
+  v[13u64] = v[13u64] ^ (end >> 32).truncU32()
+  if (last) { v[14u64] = ~v[14u64] }
+  for (round in 0u64 until 10u64) {
+    val k = round * 16u64
+    for (i in 0u64 until 4u64) {
+      val at = k + 2u64 * i
+      b2sG(v, i, i + 4u64, i + 8u64, i + 12u64, m[SIGMA[at]], m[SIGMA[at + 1u64]])
+    }
+    for (i in 0u64 until 4u64) {
+      val at = k + 8u64 + 2u64 * i
+      b2sG(v, i, 4u64 + (i + 1u64) % 4u64, 8u64 + (i + 2u64) % 4u64,
+        12u64 + (i + 3u64) % 4u64, m[SIGMA[at]], m[SIGMA[at + 1u64]])
+    }
+  }
+  for (i in 0u64 until 8u64) { h[i] = h[i] ^ v[i] ^ v[i + 8u64] }
+}
+
+fun blake2sPersonal256(msg: &Bytes, personal: &Bytes): Array<U8, 32>
+  requires personal.len == 8u64
+{
+  var h = B2sIV
+  h[0u64] = h[0u64] ^ 0x01010020u32
+  h[6u64] = h[6u64] ^ personal.loadLe32(0u64)
+  h[7u64] = h[7u64] ^ personal.loadLe32(4u64)
+  val full = if (msg.len == 0u64) { 0u64 } else { (msg.len - 1u64) / 64u64 }
+  var block: Array<U8, 64> = [0u8; 64]
+  for (i in 0u64 until full) {
+    block.copyFrom(msg.sub(64u64 * i, 64u64))
+    b2sBlock(h, block, 64u64 * (i + 1u64), false)
+  }
+  val at = full * 64u64
+  for (i in 0u64 until 64u64) {
+    block[i] = if (i < msg.len - at) { msg[at + i] } else { 0u8 }
+  }
+  b2sBlock(h, block, msg.len, true)
+  var hash: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 8u64) { hash.storeLe32(4u64 * i, h[i]) }
+  hash
+}
