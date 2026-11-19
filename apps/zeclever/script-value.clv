@@ -1,0 +1,180 @@
+package zeclever
+
+import std.*
+
+fun scriptTruthy(value: &Bytes): Bool {
+  for (i in 0u64 until value.len) {
+    if (value[i] != 0u8) { return i + 1u64 != value.len || value[i] != 128u8 }
+  }
+  false
+}
+
+fun scriptNumber(value: &Bytes, limit: U64, minimal: Bool): I64? {
+  if (value.len > limit || value.len > 5u64) { return null }
+  if (value.len == 0u64) { return Some(0i64) }
+  val last = value[value.len - 1u64]
+  if (minimal && (last & 127u8) == 0u8 &&
+      (value.len == 1u64 || (value[value.len - 2u64] & 128u8) == 0u8)) { return null }
+  var magnitude = (last & 127u8).toU64() << ((value.len - 1u64) * 8u64)
+  for (i in 0u64 until value.len - 1u64) {
+    magnitude = magnitude | (value[i].toU64() << (i * 8u64))
+  }
+  val signed = magnitude.truncI64()
+  Some(if ((last & 128u8) == 0u8) { signed } else { 0i64 - signed })
+}
+
+fun encodeScriptNumber(number: I64): Bytes {
+  val negative = number < 0i64
+  var magnitude = (if (negative) { 0i64 -% number } else { number }).truncU64()
+  var encoded = Bytes()
+  while (magnitude != 0u64) decreases (magnitude) {
+    encoded.push(magnitude.truncU8())
+    magnitude = magnitude >> 8
+  }
+  if (encoded.len != 0u64) {
+    val last = encoded.len - 1u64
+    val sign = if (negative) { 128u8 } else { 0u8 }
+    if ((encoded[last] & 128u8) != 0u8) { encoded.push(sign) }
+    else { encoded[last] = encoded[last] | sign }
+  }
+  encoded
+}
+
+fun scriptBoolean(value: Bool): Bytes {
+  var encoded = Bytes()
+  if (value) { encoded.push(1u8) }
+  encoded
+}
+
+fun scriptPop(stack: &mut Buf<Bytes>): Result<Bytes, DecodeError> {
+  val value = stack.pop() ?: return Err(DecodeError.TransparentScript)
+  Ok(value)
+}
+
+fun scriptPeek(stack: &Buf<Bytes>, depth: U64): Result<Bytes, DecodeError> {
+  if (depth >= stack.len) { return Err(DecodeError.TransparentScript) }
+  Ok(stack[stack.len - 1u64 - depth].share())
+}
+
+fun scriptStackOpcode(
+  opcode: U8,
+  stack: &mut Buf<Bytes>,
+  alt: &mut Buf<Bytes>
+): Result<Bool, DecodeError> {
+  when (opcode) {
+    0x6bu8 -> { alt.push(scriptPop(stack)?) }
+    0x6cu8 -> { stack.push(scriptPop(alt)?) }
+    0x6du8 -> {
+      if (stack.len < 2u64) { return Err(DecodeError.TransparentScript) }
+      stack.truncate(stack.len - 2u64)
+    }
+    0x6eu8, 0x6fu8, 0x70u8 -> {
+      val count = if (opcode == 0x6fu8) { 3u64 } else { 2u64 }
+      val depth = if (opcode == 0x70u8) { 3u64 } else { count - 1u64 }
+      for (i in 0u64 until count) {
+        val value = scriptPeek(stack, depth)?
+        stack.push(value)
+      }
+    }
+    0x71u8, 0x72u8 -> {
+      val span = if (opcode == 0x71u8) { 6u64 } else { 4u64 }
+      if (stack.len < span) { return Err(DecodeError.TransparentScript) }
+      val base = stack.len - span
+      for (i in 0u64 until span - 2u64) { stack.swap(base + i, base + i + 2u64) }
+    }
+    0x73u8 -> {
+      val value = scriptPeek(stack, 0u64)?
+      if (scriptTruthy(value)) { stack.push(value) }
+    }
+    0x74u8 -> { stack.push(encodeScriptNumber(stack.len.truncI64())) }
+    0x75u8 -> { val removed = scriptPop(stack)? }
+    0x76u8, 0x78u8 -> {
+      val depth = if (opcode == 0x76u8) { 0u64 } else { 1u64 }
+      val value = scriptPeek(stack, depth)?
+      stack.push(value)
+    }
+    0x77u8 -> {
+      if (stack.len < 2u64) { return Err(DecodeError.TransparentScript) }
+      val removed = stack.removeAt(stack.len - 2u64)
+    }
+    0x7bu8 -> {
+      if (stack.len < 3u64) { return Err(DecodeError.TransparentScript) }
+      val top = stack.len - 1u64
+      stack.swap(top - 2u64, top - 1u64)
+      stack.swap(top - 1u64, top)
+    }
+    0x7cu8 -> {
+      if (stack.len < 2u64) { return Err(DecodeError.TransparentScript) }
+      stack.swap(stack.len - 2u64, stack.len - 1u64)
+    }
+    0x7du8 -> {
+      if (stack.len < 2u64) { return Err(DecodeError.TransparentScript) }
+      val saved = scriptPeek(stack, 0u64)?
+      stack.swap(stack.len - 2u64, stack.len - 1u64)
+      stack.push(saved)
+    }
+    0x82u8 -> {
+      val value = scriptPeek(stack, 0u64)?
+      stack.push(encodeScriptNumber(value.len.truncI64()))
+    }
+    else -> { return Err(DecodeError.TransparentScript) }
+  }
+  Ok(true)
+}
+
+fun scriptPopNumber(stack: &mut Buf<Bytes>, minimal: Bool): Result<I64, DecodeError> {
+  val value = scriptPop(stack)?
+  val number = scriptNumber(value, 4u64, minimal) ?: return Err(DecodeError.TransparentScript)
+  Ok(number)
+}
+
+fun scriptNumericOpcode(
+  opcode: U8,
+  stack: &mut Buf<Bytes>,
+  minimal: Bool
+): Result<Bool, DecodeError> {
+  val b = scriptPopNumber(stack, minimal)?
+  if (opcode <= 0x92u8) {
+    val answer = when (opcode) {
+      0x8bu8 -> b + 1i64
+      0x8cu8 -> b - 1i64
+      0x8fu8 -> 0i64 - b
+      0x90u8 -> if (b < 0i64) { 0i64 - b } else { b }
+      0x91u8 -> if (b == 0i64) { 1i64 } else { 0i64 }
+      0x92u8 -> if (b != 0i64) { 1i64 } else { 0i64 }
+      else -> return Err(DecodeError.TransparentScript)
+    }
+    stack.push(encodeScriptNumber(answer))
+    return Ok(true)
+  }
+  val a = scriptPopNumber(stack, minimal)?
+  if (opcode == 0x93u8 || opcode == 0x94u8 || opcode == 0xa3u8 || opcode == 0xa4u8) {
+    val answer = when (opcode) {
+      0x93u8 -> a + b
+      0x94u8 -> a - b
+      0xa3u8 -> if (a < b) { a } else { b }
+      else -> if (a > b) { a } else { b }
+    }
+    stack.push(encodeScriptNumber(answer))
+    return Ok(true)
+  }
+  val truth = when (opcode) {
+    0x9au8 -> a != 0i64 && b != 0i64
+    0x9bu8 -> a != 0i64 || b != 0i64
+    0x9cu8, 0x9du8 -> a == b
+    0x9eu8 -> a != b
+    0x9fu8 -> a < b
+    0xa0u8 -> a > b
+    0xa1u8 -> a <= b
+    0xa2u8 -> a >= b
+    0xa5u8 -> {
+      val v = scriptPopNumber(stack, minimal)?
+      a <= v && v < b
+    }
+    else -> return Err(DecodeError.TransparentScript)
+  }
+  if (opcode == 0x9du8) {
+    if (!truth) { return Err(DecodeError.TransparentScript) }
+  } else { stack.push(scriptBoolean(truth)) }
+  Ok(true)
+}
