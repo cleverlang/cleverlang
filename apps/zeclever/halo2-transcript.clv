@@ -1,0 +1,142 @@
+package zeclever
+
+import crypto.blake2bPersonal512Checkpoint
+import crypto.blake2bPersonal512Initial
+import crypto.Fp
+import crypto.Fq
+import crypto.Point
+import crypto.vestaSqrtPublic
+
+private const Halo2CoordinateMask: U64 = 0x7fffffffffffffffu64
+data Halo2Transcript(val bytes: Bytes, val state: Array<U64, 8>, val done: U64)
+
+fun halo2Transcript(bytes: Bytes): Halo2Transcript =
+  Halo2Transcript(bytes, blake2bPersonal512Initial(b"Halo2-Transcript"), 0u64)
+
+private fun halo2ReadLimbs(raw: &Bytes, at: U64): Array<U64, 4> =
+  [raw.loadLe64(at), raw.loadLe64(at + 8u64), raw.loadLe64(at + 16u64), raw.loadLe64(at + 24u64)]
+
+private fun halo2Canonical(words: &Array<U64, 4>, modulus: &Array<U64, 4>): Bool {
+  for (i in 0u64 until 4u64) {
+    val j = 3u64 - i
+    if (words[j] != modulus[j]) { return words[j] < modulus[j] }
+  }
+  false
+}
+
+private fun halo2HashLimbs(transcript: &mut Buf<U8>, words: &Array<U64, 4>) {
+  for (i in 0u64 until 4u64) { transcript.pushLe64(words[i]) }
+}
+
+// Halo2 absorbs affine Vesta coordinates in canonical little-endian form.
+fun halo2AbsorbPoint(transcript: &mut Halo2Transcript, point: &Point) {
+  halo2AppendTag(transcript.bytes, 1u8)
+  halo2HashLimbs(transcript.bytes, Fq.fromMont(point.x))
+  halo2HashLimbs(transcript.bytes, Fq.fromMont(point.y))
+}
+
+private fun halo2AppendTag(bytes: &mut Buf<U8>, tag: U8) {
+  bytes.push(tag)
+}
+
+private fun halo2AppendScalarBytes(bytes: &mut Buf<U8>, scalar: &Bytes) {
+  bytes.push(2u8)
+  bytes.append(scalar)
+}
+
+fun halo2AbsorbScalar(transcript: &mut Halo2Transcript, scalar: &Array<U64, 4>) {
+  halo2AppendTag(transcript.bytes, 2u8)
+  halo2HashLimbs(transcript.bytes, Fp.fromMont(scalar))
+}
+
+fun halo2ReadScalar(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript
+): Array<U64, 4>? {
+  val at = takeSpan(proof, cursor, 32u64).ok() ?: return None
+  val scalar = halo2ReadLimbs(proof, at)
+  if (!halo2Canonical(scalar, Fp.M)) { return None }
+  halo2AppendScalarBytes(transcript.bytes, proof.sub(at, 32u64))
+  Some(Fp.toMont(scalar))
+}
+
+private fun halo2DecodePoint(proof: &Bytes, at: U64): Point? {
+  var encoded = halo2ReadLimbs(proof, at)
+  val odd = (encoded[3u64] >> 63u64) != 0u64
+  encoded[3u64] = encoded[3u64] & Halo2CoordinateMask
+  if (!halo2Canonical(encoded, Fq.M) || (Fq.isZero(encoded) && !odd)) { return None }
+  val x = Fq.toMont(encoded)
+  val rhs = Fq.add(Fq.mul(Fq.sq(x), x), Fq.toMont([5, 0, 0, 0]))
+  val root = vestaSqrtPublic(rhs)?
+  if (Fq.isZero(root) && odd) { return None }
+  val parity = (Fq.fromMont(root)[0u64] & 1u64) != 0u64
+  val y = if (parity == odd) { root } else { Fq.neg(root) }
+  Some(Point(x, y))
+}
+
+fun halo2ReadPoint(proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript): Point? {
+  val at = takeSpan(proof, cursor, 32u64).ok() ?: return None
+  val point = halo2DecodePoint(proof, at)?
+  halo2AbsorbPoint(transcript, point)
+  Some(point)
+}
+
+data Halo2PointPrefix(val start: U64, val points: Buf<U64>)
+private const Halo2PointRecordWords: U64 = 9u64
+
+law halo2_prefetched_point_span_safe(start: U64, length: U64, count: U64, point: U64):
+  start > length || count > (length - start) / 32u64 || point >= count ||
+  ((start + 32u64 * point + 32u64).toU128() ==
+      start.toU128() +% 32u128 *% point.toU128() +% 32u128 &&
+      start + 32u64 * point + 32u64 <= length &&
+      (Halo2PointRecordWords * count).toU128() ==
+      Halo2PointRecordWords.toU128() *% count.toU128() &&
+      Halo2PointRecordWords * point + Halo2PointRecordWords <= Halo2PointRecordWords * count)
+  proof by bv
+
+fun halo2DecodePointPrefix(proof: &Bytes, start: U64, count: U64): Halo2PointPrefix? {
+  if (start > proof.len || count > (proof.len - start) / 32u64) { return None }
+  var points = Buf<U64>.zeros(Halo2PointRecordWords * count)
+  par for (i, slot in points.chunksExact(Halo2PointRecordWords)) {
+    val point = halo2DecodePoint(proof, start + 32u64 * i)
+    if (point != null) {
+      for (j in 0u64 until 4u64) {
+        slot[j] = point.x[j]
+        slot[j + 4u64] = point.y[j]
+      }
+      slot[8u64] = 1u64
+    }
+  }
+  Some(Halo2PointPrefix(start, points))
+}
+
+fun halo2ReadPrefixPoint(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript, prefix: &Halo2PointPrefix
+): Point? {
+  if (prefix.points.len == 0u64) { return halo2ReadPoint(proof, cursor, transcript) }
+  val at = takeSpan(proof, cursor, 32u64).ok() ?: return None
+  if (at < prefix.start) { return None }
+  val delta = at - prefix.start
+  val index = delta / 32u64
+  if (delta % 32u64 != 0u64 || index >= prefix.points.len / Halo2PointRecordWords) { return None }
+  val pos = index * Halo2PointRecordWords
+  if (prefix.points[pos + 8u64] == 0u64) { return None }
+  val x = [prefix.points[pos], prefix.points[pos + 1u64], prefix.points[pos + 2u64],
+    prefix.points[pos + 3u64]]
+  val y = [prefix.points[pos + 4u64], prefix.points[pos + 5u64], prefix.points[pos + 6u64],
+    prefix.points[pos + 7u64]]
+  val point = Point(x, y)
+  halo2AbsorbPoint(transcript, point)
+  Some(point)
+}
+
+fun halo2Squeeze(transcript: &mut Halo2Transcript): Array<U64, 4> {
+  // Only the challenge tag is appended. The digest does not enter the transcript.
+  halo2AppendTag(transcript.bytes, 0u8)
+  var state = transcript.state
+  var done = transcript.done
+  val digest = blake2bPersonal512Checkpoint(state, done, transcript.bytes)
+  transcript = Halo2Transcript(transcript.bytes.share(), state, done)
+  val lo = Fp.canon(Fp.canon(Fp.canon([digest[0], digest[1], digest[2], digest[3]])))
+  val hi = Fp.canon(Fp.canon(Fp.canon([digest[4], digest[5], digest[6], digest[7]])))
+  Fp.add(Fp.toMont(lo), Fp.mul(hi, Fp.R3))
+}
