@@ -1,0 +1,44 @@
+package zeclever
+
+// Transparent, Sprout, Sapling, Orchard, Ironwood, and deferred, in that order.
+data MonetaryState(val balances: Array<U64, 6>, val nsm: U64)
+
+fun emptyMonetaryState(): MonetaryState = MonetaryState([0u64; 6], 0u64)
+
+private fun applyPoolChange(balance: U64, delta: I128): Result<U64, DecodeError> {
+  val limit = MaxMoney.toI128()
+  if (delta < 0i128 - limit || delta > limit) {
+    return Err(DecodeError.ValuePoolBalance)
+  }
+  if (delta < 0i128) {
+    val debit = (0i128 - delta).truncU64()
+    if (!poolDebitFits(balance, debit, MaxMoney)) { return Err(DecodeError.ValuePoolBalance) }
+    return Ok(balance - debit)
+  }
+  val credit = delta.truncU64()
+  if (!poolCreditFits(balance, credit, MaxMoney)) { return Err(DecodeError.ValuePoolBalance) }
+  Ok(balance + credit)
+}
+
+fun nextMonetaryState(
+  prior: &MonetaryState, deltas: &Array<I128, 5>, height: U64,
+  fees: U64, issuance: &CoinbaseIssuance
+): Result<MonetaryState, DecodeError> {
+  var balances: Array<U64, 6> = [0u64; 6]
+  var total = 0u64
+  for (i in 0u64 until 6u64) {
+    val delta = if (i < 5u64) { deltas[i] } else { issuance.deferred.toI128() }
+    val next = applyPoolChange(prior.balances[i], delta)?
+    if (!moneySumFits(total, next)) { return Err(DecodeError.ValuePoolBalance) }
+    balances[i] = next
+    total = total + next
+  }
+  val nsm = if (height == NU7Height - 1u64) { InitialNsmBalance }
+  else if (height >= NU7Height) {
+    applyPoolChange(
+      prior.nsm,
+      nsmFeeContribution(height, fees).toI128() - issuance.reissued.toI128()
+    )?
+  } else { 0u64 }
+  Ok(MonetaryState(balances, nsm))
+}
