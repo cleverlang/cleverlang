@@ -1,0 +1,83 @@
+package zeclever
+
+import crypto.sha256
+
+const SaplingV4SpendBytes: U64 = 384u64
+const SaplingV4OutputBytes: U64 = 948u64
+const PHGRJoinSplitBytes: U64 = 1802u64
+const GrothJoinSplitBytes: U64 = 1698u64
+
+fun sha256d(message: &Bytes): Array<U8, 32> {
+  var first: Array<U8, 32> = [0u8; 32]
+  var second: Array<U8, 32> = [0u8; 32]
+  sha256(first, message)
+  sha256(second, first.sub(0u64, 32u64))
+  second
+}
+
+// The historical rungs share their transparent layout. These are byte-layout checks;
+// chain context determines which transaction format, scripts and proofs are permitted.
+fun decodeLegacy(
+  input: &Bytes, cursor: &mut U64, start: U64, version: U32, overwintered: Bool
+): Result<DecodedTransaction, DecodeError> {
+  val transparent = readTransparentSection(input, cursor, false)?
+  val lockAndExpiry = takeSpan(input, cursor, if (overwintered) { 8u64 } else { 4u64 })?
+  val sapling = overwintered && version == 4u32
+  var saplingEffects = emptySapling()
+  var sproutEffects = emptySprout()
+  var binding = false
+  var spendsAt = 0u64
+  var outputsAt = 0u64
+  var joinCountAt = 0u64
+  var joinsAt = 0u64
+  if (sapling) {
+    val valueBalance = takeSpan(input, cursor, 8u64)?
+    val spends = compactSize(input, cursor)?
+    spendsAt = takeRecords(input, cursor, spends, SaplingV4SpendBytes)?
+    val notes = compactSize(input, cursor)?
+    outputsAt = takeRecords(input, cursor, notes, SaplingV4OutputBytes)?
+    binding = spends != 0u64 || notes != 0u64
+    saplingEffects = SaplingEffects(spends, notes, input.loadLe64(valueBalance).truncI64())
+  }
+  if (version >= 2u32) {
+    joinCountAt = cursor
+    val joinsplits = compactSize(input, cursor)?
+    val size = if (sapling) { GrothJoinSplitBytes } else { PHGRJoinSplitBytes }
+    val joinStart = takeRecords(input, cursor, joinsplits, size)?
+    joinsAt = joinStart
+    var totalOld = 0u128
+    var totalNew = 0u128
+    var exclusive = true
+    for (i in 0u64 until joinsplits) {
+      val p = joinStart + i * size
+      val old = input.loadLe64(p)
+      val new = input.loadLe64(p + 8u64)
+      totalOld = totalOld + old.toU128()
+      totalNew = totalNew + new.toU128()
+      exclusive = exclusive && (old == 0u64 || new == 0u64)
+    }
+    sproutEffects = SproutEffects(joinsplits, totalOld, totalNew, exclusive)
+    if (joinsplits != 0u64) {
+      val pubkeyAndSignature = takeSpan(input, cursor, 96u64)?
+    }
+  }
+  val bindingSignature = if (binding) { takeSpan(input, cursor, SignatureBytes)? } else { 0u64 }
+  val id = sha256d(input.sub(start, cursor - start))
+  var auth = Bytes.withCapacity(32u64)
+  for (i in 0u64 until 32u64) { auth.push(255u8) }
+  // ZIP 244's placeholder for pre-v5 transactions in the block auth tree.
+  val expiry = if (overwintered) { input.loadLe32(lockAndExpiry + 4u64) } else { 0u32 }
+  val header = TxHeader(version, overwintered, 0u32, expiry, input.loadLe32(lockAndExpiry))
+  val effects = TxEffects(
+    header,
+    transparent.effects,
+    sproutEffects,
+    saplingEffects,
+    emptyActions(),
+    emptyActions()
+  )
+  Ok(DecodedTransaction(Digests(id.sub(0u64, 32u64).toBuf(), auth), effects,
+    SigningParts(Bytes(), Bytes(), Bytes()),
+    LegacySigning(start, lockAndExpiry, joinCountAt, joinsAt),
+    SaplingLayout(spendsAt, outputsAt, 0u64, 0u64, bindingSignature, 0u64, 0u64)))
+}
