@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Pasta field and Vesta MSM: Clever against zakura-pasta-curves 4.0.0 in one alternating run.
 
-Every Clever build is lib/crypto/vesta.clv (which imports pasta.clv) -> `clever c` ->
-clang -O3 -mcpu=native, linked with Zakura's static library (bench/crypto/pasta/rust,
+Every Clever build compiles lib/crypto/vesta.clv and the exported field kernels in
+lib/crypto/pasta.clv with `clever c` and the native C target, then links Zakura's static
+library (bench/crypto/pasta/rust,
 features as Zakura deploys them on aarch64, assembly field multiply) into one.c. Rows:
 
   Clever             this checkout
@@ -117,7 +118,8 @@ def main(argv):
     sh(["cargo", "build", "--release", "--quiet", "--locked"], cwd=os.path.join(HERE, "rust"),
        env=dict(os.environ, CARGO_TARGET_DIR=tdir))
     rlib = os.path.join(tdir, "release", "libpasta_baseline.a")
-    libs = ["-lpthread", "-ldl", "-lm"] if platform.system() == "Linux" else []
+    libs = ["-lpthread", "-ldl", "-lm", "-lgcc_s"] if platform.system() == "Linux" else []
+    native_target = "-march=native" if platform.machine() in ("x86_64", "AMD64") else "-mcpu=native"
     rt = ["-DCLEVER_RT_FORCE_PTHREAD", os.path.join(ROOT, "runtime", "clever_rt.c")]
 
     # (label, compiler, source, extra clever flags)
@@ -138,9 +140,20 @@ def main(argv):
         cfile = os.path.join(OUT, f"vesta-{slug}.c")
         sh([clever, "c", src, *flags, "-o", cfile])
         obj = cfile[:-2] + ".o"
-        sh([o.cc, "-std=c11", "-O3", "-mcpu=native", "-w", "-c", cfile, "-o", obj])
+        sh([o.cc, "-std=c11", "-O3", native_target, "-w", "-c", cfile, "-o", obj])
+        objects = [obj]
+        # Older checkouts exported these field kernels from the Vesta entry.
+        with open(cfile, encoding="utf-8") as generated:
+            exports_field = "void fp_mul_chain(" in generated.read()
+        if not exports_field:
+            pasta = os.path.join(os.path.dirname(src), "pasta.clv")
+            pasta_c = os.path.join(OUT, f"pasta-{slug}.c")
+            pasta_obj = pasta_c[:-2] + ".o"
+            sh([clever, "c", pasta, *flags, "-o", pasta_c])
+            sh([o.cc, "-std=c11", "-O3", native_target, "-w", "-c", pasta_c, "-o", pasta_obj])
+            objects.append(pasta_obj)
         exe = os.path.join(OUT, f"one-{slug}")
-        sh([o.cc, "-O2", os.path.join(HERE, "one.c"), obj, *rt, rlib, *libs, "-o", exe])
+        sh([o.cc, "-O2", os.path.join(HERE, "one.c"), *objects, *rt, rlib, *libs, "-o", exe])
         exes[label] = exe
     first = exes["Clever"]
     T = o.threads

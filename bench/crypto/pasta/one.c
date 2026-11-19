@@ -13,8 +13,8 @@
                                          (threads: CLEVER_THREADS, Zakura RAYON_NUM_THREADS)
      one icount IMPL DATA n c            one MSM between two SIGUSR1 (ICOUNT_MARK=1 icount ...)
 
-   The Clever object (lib/crypto/vesta.clv, which imports pasta.clv) and Zakura's static
-   library (bench/crypto/pasta/rust) are linked into every binary, with runtime/clever_rt.c
+   The Clever Vesta and Pasta exports and Zakura's static library
+   (bench/crypto/pasta/rust) are linked into each binary, with runtime/clever_rt.c
    (build with -DCLEVER_RT_FORCE_PTHREAD on macOS so that CLEVER_THREADS is the thread
    count); c is ignored by Zakura, which chooses its own window. bench.py sets
    RAYON_NUM_THREADS and CLEVER_THREADS to its --threads (1 by default). */
