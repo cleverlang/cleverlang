@@ -1,0 +1,113 @@
+package zeclever
+
+import crypto.jubjubBaseFieldEncoding
+import crypto.jubjubNonSmallOrder
+import crypto.redJubjubBindingKey
+import crypto.redJubjubVerify
+import crypto.saplingRecoverCoinbaseOutput
+
+data SaplingSignatures(val spends: U64, val bindings: U64)
+
+fun hasSapling(effects: &SaplingEffects): Bool = effects.spends != 0u64 || effects.outputs != 0u64
+
+private fun saplingCoinbaseLeadByte(height: U64): U8 =
+  if (height < CanopyHeight) { 1u8 } else { 2u8 }
+
+law sapling_coinbase_lead_byte_exact(height: U64, byte: U8):
+  (byte == saplingCoinbaseLeadByte(height)) ==
+  ((height < CanopyHeight && byte == 1u8) || (height >= CanopyHeight && byte == 2u8))
+  proof by bv
+
+fun checkSaplingCoinbaseOutputs(
+  raw: &Bytes, tx: &DecodedTransaction, height: U64
+): Result<Bool, DecodeError> {
+  if (height < HeartwoodHeight) { return Ok(true) }
+  val width = if (tx.effects.header.version == 4u32) { SaplingV4OutputBytes }
+  else { SaplingOutputBytes }
+  val leadByte = saplingCoinbaseLeadByte(height)
+  for (i in 0u64 until tx.effects.sapling.outputs) {
+    val at = tx.saplingLayout.outputs + i * width
+    if (!saplingRecoverCoinbaseOutput(raw.sub(at, SaplingOutputBytes), leadByte)) {
+      return Err(DecodeError.CoinbaseNoteRecovery)
+    }
+  }
+  Ok(true)
+}
+
+fun shieldedAuthorizationDigest(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes, height: U64
+): Result<Bytes, DecodeError> {
+  if (tx.effects.header.version >= 5u32) {
+    return signatureDigestDecoded(raw, tx, spent, None, 1u8)
+  }
+  legacySignatureDecoded(raw, tx, b"", None, 1u32, 0u64, mainnetTransactionBranch(height))
+}
+
+// The proof verifier will use these same wire offsets. V4 spends carry their
+// own anchors and authorization signatures. V5 and V6 put them in shared
+// and parallel sections after the compact records.
+fun verifySaplingDigest(
+  raw: &Bytes, tx: &DecodedTransaction, digest: &Bytes, height: U64
+): Result<SaplingSignatures, DecodeError> {
+  val bundle = tx.effects.sapling
+  if (!hasSapling(bundle)) { return Ok(SaplingSignatures(0u64, 0u64)) }
+  val legacy = tx.effects.header.version == 4u32
+  val spendWidth = if (legacy) { SaplingV4SpendBytes } else { SaplingSpendBytes }
+  val outputWidth = if (legacy) { SaplingV4OutputBytes } else { SaplingOutputBytes }
+  val canonicalR = height >= NU5Height
+  val layout = tx.saplingLayout
+  var spends = Bytes.withCapacity(bundle.spends * 32u64)
+  var outputs = Bytes.withCapacity(bundle.outputs * 32u64)
+  if (!legacy && bundle.spends != 0u64 &&
+      !jubjubBaseFieldEncoding(raw.sub(
+        layout.anchor,
+        32u64
+      ))) { return Err(DecodeError.SaplingEncoding) }
+  for (i in 0u64 until bundle.spends) {
+    val start = layout.spends + i * spendWidth
+    if (legacy && !jubjubBaseFieldEncoding(raw.sub(start + 32u64, 32u64))) {
+      return Err(DecodeError.SaplingEncoding)
+    }
+    val key = start + (if (legacy) { 96u64 } else { 64u64 })
+    val signature = if (legacy) { start + spendWidth - SignatureBytes }
+    else { layout.spendSignatures + i * SignatureBytes }
+    if (!redJubjubVerify(raw.sub(key, 32u64), raw.sub(signature, SignatureBytes),
+      digest, false, canonicalR)) { return Err(DecodeError.SaplingSpendSignature) }
+    spends.append(raw.sub(start, 32u64))
+  }
+  for (i in 0u64 until bundle.outputs) {
+    val start = layout.outputs + i * outputWidth
+    if (!jubjubBaseFieldEncoding(raw.sub(start + 32u64, 32u64)) ||
+        !jubjubNonSmallOrder(raw.sub(start + 64u64, 32u64))) {
+      return Err(DecodeError.SaplingEncoding)
+    }
+    outputs.append(raw.sub(start, 32u64))
+  }
+  val key =
+    redJubjubBindingKey(spends, outputs, bundle.balance) ?: return Err(DecodeError.SaplingEncoding)
+  if (!redJubjubVerify(
+    key,
+    raw.sub(layout.bindingSignature, SignatureBytes),
+    digest,
+    true,
+    canonicalR
+  )) {
+    return Err(DecodeError.SaplingBindingSignature)
+  }
+  Ok(SaplingSignatures(bundle.spends, 1u64))
+}
+
+fun verifySaplingSignatures(
+  raw: &Bytes,
+  spent: &Bytes,
+  height: U64
+): Result<SaplingSignatures, DecodeError> {
+  if (raw.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  if (!transactionEraValid(tx.effects.header, height)) { return Err(DecodeError.TransactionEra) }
+  if (!hasSapling(tx.effects.sapling)) { return Ok(SaplingSignatures(0u64, 0u64)) }
+  val digest = shieldedAuthorizationDigest(raw, tx, spent, height)?
+  verifySaplingDigest(raw, tx, digest, height)
+}
