@@ -1,0 +1,587 @@
+package zeclever
+
+import std.hexDecode
+import std.hexEncode
+import std.parseU64In
+
+private fun printHash(out: &mut Out, name: &Bytes, hash: &Bytes) {
+  val text = hexEncode(hash)
+  out.write(name)
+  out.println(text.utf8)
+}
+
+private fun reportDecodeError(err: &mut Out, error: DecodeError): U8 {
+  val name = decodeErrorName(error)
+  err.write(b"zeclever: ")
+  err.println(name.utf8)
+  1u8
+}
+
+private fun reportTransaction(out: &mut Out, err: &mut Out, raw: &Bytes): U8 {
+  val result = transactionDigests(raw)
+  when (result) {
+    is Ok -> {
+      printHash(out, b"txid ", result.value.txid)
+      printHash(out, b"auth_digest ", result.value.auth)
+      0u8
+    }
+    is Err -> reportDecodeError(err, result.error)
+  }
+}
+
+private fun reportHeader(out: &mut Out, err: &mut Out, raw: &Bytes): U8 {
+  val result = verifyHeader(raw)
+  when (result) {
+    is Ok -> {
+      val hash = result.value
+      printHash(out, b"block_hash ", hash.sub(0u64, 32u64))
+      0u8
+    }
+    is Err -> reportDecodeError(err, result.error)
+  }
+}
+
+private partial fun reportHeaders(
+  out: &mut Out, err: &mut Out, inp: &mut In, firstHeight: U64?
+): U8 {
+  val result = verifyHeaderStream(inp, firstHeight)
+  when (result) {
+    is Err -> reportDecodeError(err, result.error)
+    is Ok -> {
+      out.write(b"headers ")
+      out.printU64(result.value.count)
+      out.write(b"difficulty_checks ")
+      out.printU64(result.value.difficultyChecks)
+      val tip = result.value.tip
+      val work = result.value.work
+      printHash(out, b"tip ", tip.sub(0u64, 32u64))
+      printHash(out, b"segment_work ", work.sub(0u64, 40u64))
+      0u8
+    }
+  }
+}
+
+private fun reportBlock(
+  out: &mut Out, err: &mut Out, raw: &Bytes, historyRoot: &Bytes, height: U64?
+): U8 {
+  val result = verifyBlockWithHistoryRoot(raw, height, historyRoot)
+  when (result) {
+    is Err -> reportDecodeError(err, result.error)
+    is Ok -> {
+      val hash = result.value.hash
+      printHash(out, b"block_hash ", hash.sub(0u64, 32u64))
+      out.write(b"transactions ")
+      out.printU64(result.value.transactions)
+      printHash(out, b"merkle ", result.value.merkle)
+      printHash(out, b"auth_root ", result.value.authRoot)
+      if (historyRoot.len != 0u64) { out.println(b"commitments match") }
+      0u8
+    }
+  }
+}
+
+private fun reportHeaderIndex(
+  out: &mut Out, err: &mut Out, result: Result<HeaderIndexRun, DecodeError>
+): U8 {
+  when (result) {
+    is Err -> reportDecodeError(err, result.error)
+    is Ok -> {
+      out.write(b"headers ")
+      out.printU64(result.value.headers)
+      out.write(b"best_height ")
+      out.printU64(result.value.height)
+      val tip = result.value.tip
+      val work = result.value.work
+      printHash(out, b"tip ", tip.sub(0u64, 32u64))
+      printHash(out, b"chainwork ", work.sub(0u64, 40u64))
+      0u8
+    }
+  }
+}
+
+private fun printLedgerAudit(out: &mut Out, result: &LedgerAudit) {
+  printAccounting(out, result.canonical)
+  printHash(out, b"ledger-v1 ", result.receipt.sub(0u64, 32u64))
+  printHash(out, b"transparent ", result.transparent.sub(0u64, 32u64))
+  printHash(out, b"nullifiers ", result.nullifiers.sub(0u64, 32u64))
+  printHash(out, b"notes ", result.notes.sub(0u64, 32u64))
+  printHash(out, b"chain ", result.chain.sub(0u64, 32u64))
+}
+
+private fun printAccounting(out: &mut Out, summary: &AccountingReplay) {
+  out.write(b"blocks ")
+  out.printU64(summary.blocks)
+  out.write(b"utxos ")
+  out.printU64(summary.utxos)
+  val fees = summary.fees
+  val feeText = "${fees}"
+  out.write(b"fees ")
+  out.println(feeText.utf8)
+  val hash = summary.tip
+  printHash(out, b"tip ", hash.sub(0u64, 32u64))
+  out.write(b"pool-balances")
+  val monetary = summary.monetary
+  for (i in 0u64 until 6u64) {
+    val amount = monetary.balances[i]
+    val text = " ${amount}"
+    out.write(text.utf8)
+  }
+  out.println(b"")
+  out.write(b"nsm ")
+  out.printU64(monetary.nsm)
+}
+
+private partial fun reportAccounting(
+  out: &mut Out, err: &mut Out, inp: &mut In, fs: &mut Fs, clock: &mut Clock, base: &Bytes, k0: U64, k1: U64
+): U8 {
+  val result = replayAccounting(inp, fs, clock, base, k0, k1)
+  when (result) {
+    is Err -> reportDecodeError(err, result.error)
+    is Ok -> { printAccounting(out, result.value); 0u8 }
+  }
+}
+
+private fun reportForkReplay(
+  out: &mut Out,
+  err: &mut Out,
+  result: Result<ForkReplay, DecodeError>
+): U8 {
+  when (result) {
+    is Err -> reportDecodeError(err, result.error)
+    is Ok -> {
+      printAccounting(out, result.value.canonical)
+      out.write(b"archived ")
+      out.printU64(result.value.archived)
+      out.write(b"reorganizations ")
+      out.printU64(result.value.reorganizations)
+      0u8
+    }
+  }
+}
+
+private fun journalNameValid(name: &Bytes): Bool {
+  if (name.len == 0u64 || name.len > 64u64) { return false }
+  for (i in 0u64 until name.len) {
+    val c = name[i]
+    if (!((c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8)) { return false }
+  }
+  true
+}
+
+private fun byteTextEqual(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+private fun numberArg(text: &Bytes): U64? {
+  val parsed = parseU64In(text, 0u64, text.len, 10u32)
+  when (parsed) {
+    is Ok -> Some(parsed.value)
+    is Err -> None
+  }
+}
+
+private fun reportPeerError(err: &mut Out, issue: PeerError): U8 {
+  err.write(b"zeclever: ")
+  when (issue) {
+    PeerError.Connect -> err.println(b"could not connect to peer")
+    PeerError.Send -> err.println(b"could not send to peer")
+    PeerError.Receive -> err.println(b"peer disconnected or timed out")
+    PeerError.Frame -> err.println(b"invalid peer frame")
+    PeerError.Handshake -> err.println(b"peer handshake failed")
+    PeerError.EmptyResponse -> err.println(b"peer reached the end of its headers")
+    PeerError.NotFound -> err.println(b"peer did not have the requested item")
+    PeerError.WrongBlock -> err.println(b"peer returned a different block")
+    is PeerError.Block -> {
+      val reason = decodeErrorName(issue.reason)
+      err.println(reason.utf8)
+    }
+    is PeerError.Header -> {
+      val reason = decodeErrorName(issue.reason)
+      err.println(reason.utf8)
+      err.write(b"height ")
+      err.printU64(issue.height)
+    }
+  }
+  1u8
+}
+
+@limits(heap = 4096 MiB)
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  var block = false
+  var header = false
+  var signing = false
+  var legacySigning = false
+  var orchardVerification = false
+  var saplingVerification = false
+  var groth16Verification = false
+  var hashType = 0u8
+  var legacyType = 0u32
+  var legacyBranch = 0u32
+  var legacyAmount = 0u64
+  var selected: U64? = None
+  var spent = Bytes()
+  var historyRoot = Bytes()
+  var height: U64? = None
+  if (args.len() != 0u64) {
+    val option = args.bytes(0u64)
+    if (byteTextEqual(option, b"index-headers")) {
+      if (args.len() != 1u64) {
+        err.println(b"usage: zeclever index-headers < genesis-and-headers.bin")
+        return 2u8
+      }
+      val k0 = rng.nextU64()
+      val k1 = rng.nextU64()
+      return reportHeaderIndex(out, err, indexHeaderStream(inp, k0, k1))
+    }
+    if (byteTextEqual(option, b"node")) {
+      val argc = args.len()
+      if (argc < 6u64 || argc > 4u64 + 2u64 * MaxUpstreamPeers || argc % 2u64 != 0u64) {
+        err.println(b"usage: zeclever node JOURNAL BIND_ADDRESS PORT UPSTREAM UPSTREAM_PORT [UPSTREAM UPSTREAM_PORT ...]")
+        return 2u8
+      }
+      var base = args.bytes(1u64)
+      val bind = args.bytes(2u64)
+      val port = numberArg(args.bytes(3u64))
+      if (!journalNameValid(base) || bind.len == 0u64 || port == null || port > 65535u64) {
+        err.println(b"zeclever: invalid bind or journal arguments")
+        return 2u8
+      }
+      var upstreams = Buf<NodeEndpoint>.withCapacity((argc - 4u64) / 2u64)
+      for (i in 0u64 until (argc - 4u64) / 2u64) {
+        val host = args.bytes(4u64 + 2u64 * i)
+        val remote = numberArg(args.bytes(5u64 + 2u64 * i))
+        if (host.len == 0u64 || remote == null || remote == 0u64 || remote > 65535u64) {
+          err.println(b"zeclever: invalid upstream address or port")
+          return 2u8
+        }
+        upstreams.push(NodeEndpoint(host, remote))
+      }
+      base.append(b".zeclever-forks")
+      val listen = NodeEndpoint(bind, port)
+      val batch = args.env(b"ZECLEVER_HALO2_BATCH")
+      val batchProofs = batch != null && byteTextEqual(batch, b"1") &&
+        args.env(b"CLEVER_SEED") == null
+      val workers = args.env(b"CLEVER_THREADS")
+      val width = if (workers == null) { 1u64 } else { numberArg(workers) ?: 1u64 }
+      val proofParts = if (width <= 1u64) { 1u64 } else {
+        if (width <= Halo2MaxParts) { width } else { Halo2MaxParts }
+      }
+      val result =
+        liveNode(net, clock, rng, err, fs, base, listen, upstreams, batchProofs, proofParts)
+      return when (result) {
+        is Err -> reportPeerError(err, result.error)
+        is Ok -> 0u8
+      }
+    }
+    val serve = byteTextEqual(option, b"serve-forks")
+    if (serve || byteTextEqual(option, b"sync-forks")) {
+      if (args.len() < 4u64 || args.len() > 5u64 || (serve && args.len() != 4u64)) {
+        err.println(b"usage: zeclever serve-forks JOURNAL BIND_ADDRESS PORT")
+        err.println(b"       zeclever sync-forks JOURNAL HOST PORT [BLOCK_LIMIT]")
+        return 2u8
+      }
+      var base = args.bytes(1u64)
+      val host = args.bytes(2u64)
+      val port = numberArg(args.bytes(3u64))
+      val limit =
+        if (args.len() == 5u64) { numberArg(args.bytes(4u64)) } else { Some(0xffffffffffffffffu64) }
+      if (!journalNameValid(base) || host.len == 0u64 || port == null || port > 65535u64 ||
+          (!serve && port == 0u64) || limit == null || limit == 0u64) {
+        err.println(b"zeclever: invalid peer or journal arguments")
+        return 2u8
+      }
+      base.append(b".zeclever-forks")
+      if (serve) {
+        val result = serveForks(net, clock, rng, err, fs, base, host, port)
+        return when (result) {
+          is Err -> reportPeerError(err, result.error)
+          is Ok -> 0u8
+        }
+      }
+      val result = syncForks(net, clock, rng, fs, base, host, port, limit)
+      return when (result) {
+        is Err -> reportPeerError(err, result.error)
+        is Ok -> { printAccounting(out, result.value.canonical); 0u8 }
+      }
+    }
+    if (byteTextEqual(option, b"audit-forks")) {
+      if (args.len() != 2u64) {
+        err.println(b"usage: zeclever audit-forks JOURNAL")
+        return 2u8
+      }
+      var base = args.bytes(1u64)
+      if (!journalNameValid(base)) {
+        err.println(b"zeclever: journal name must use letters, digits, underscore, or hyphen")
+        return 2u8
+      }
+      base.append(b".zeclever-forks")
+      val k0 = rng.nextU64()
+      val k1 = rng.nextU64()
+      val audit = auditForkArchive(fs, base, k0, k1)
+      return when (audit) {
+        is Err -> reportDecodeError(err, audit.error)
+        is Ok -> {
+          printLedgerAudit(out, audit.value)
+          0u8
+        }
+      }
+    }
+    val forks = byteTextEqual(option, b"replay-forks")
+    if (forks || byteTextEqual(option, b"replay-accounting")) {
+      if (args.len() > 2u64 || (forks && args.len() != 2u64)) {
+        if (forks) { err.println(b"usage: zeclever replay-forks JOURNAL < mainnet-blocks.dat") }
+        else { err.println(b"usage: zeclever replay-accounting [JOURNAL] < mainnet-blocks.dat") }
+        return 2u8
+      }
+      var base = Bytes()
+      if (args.len() == 2u64) {
+        val name = args.bytes(1u64)
+        if (!journalNameValid(name)) {
+          err.println(b"zeclever: journal name must use letters, digits, underscore, or hyphen")
+          return 2u8
+        }
+        base.append(name)
+        if (forks) { base.append(b".zeclever-forks") } else { base.append(b".zeclever-accounting") }
+      }
+      val k0 = rng.nextU64()
+      val k1 = rng.nextU64()
+      if (forks) { return reportForkReplay(out, err, replayForks(inp, fs, clock, base, k0, k1)) }
+      return reportAccounting(out, err, inp, fs, clock, base, k0, k1)
+    }
+    if (byteTextEqual(option, b"fetch-block")) {
+      if (args.len() == 4u64) {
+        val host = args.bytes(1u64)
+        val port = numberArg(args.bytes(2u64))
+        val text = args.bytes(3u64)
+        if (port != null && port > 0u64 && port <= 65535u64 && text.len == 64u64) {
+          val parsed = hexDecode(text)
+          when (parsed) {
+            is Err -> {}
+            is Ok -> {
+              val result = fetchMainnetBlock(net, clock, host, port, rng.nextU64(), parsed.value)
+              return when (result) {
+                is Err -> reportPeerError(err, result.error)
+                is Ok -> { out.write(result.value); 0u8 }
+              }
+            }
+          }
+        }
+      }
+      err.println(b"usage: zeclever fetch-block HOST PORT HASH_HEX_IN_WIRE_ORDER > block.bin")
+      return 2u8
+    }
+    if (byteTextEqual(option, b"fetch-headers")) {
+      if (args.len() == 4u64) {
+        val host = args.bytes(1u64)
+        val port = numberArg(args.bytes(2u64))
+        val count = numberArg(args.bytes(3u64))
+        if (port != null && port > 0u64 && port <= 65535u64 &&
+            count != null && count > 0u64 && count <= 0xffffffffu64) {
+          val result = fetchMainnetHeaders(net, clock, out, host, port, rng.nextU64(), count)
+          return when (result) {
+            is Ok -> 0u8
+            is Err -> reportPeerError(err, result.error)
+          }
+        }
+      }
+      err.println(b"usage: zeclever fetch-headers HOST PORT COUNT > headers.bin")
+      return 2u8
+    }
+    if (byteTextEqual(option, b"headers") && args.len() <= 2u64) {
+      if (args.len() == 1u64) { return reportHeaders(out, err, inp, None) }
+      val text = args.bytes(1u64)
+      val parsed = parseU64In(text, 0u64, text.len, 10u32)
+      when (parsed) {
+        is Ok -> {
+          if (parsed.value <= 0xffffffffu64) { return reportHeaders(
+            out,
+            err,
+            inp,
+            Some(parsed.value)
+          ) }
+        }
+        is Err -> {}
+      }
+      err.println(b"zeclever: invalid mainnet starting height")
+      return 2u8
+    }
+    groth16Verification = byteTextEqual(option, b"groth16")
+    if (groth16Verification && args.len() != 1u64) {
+      err.println(b"usage: zeclever groth16 < transaction.bin")
+      return 2u8
+    }
+    signing = byteTextEqual(option, b"sighash")
+    legacySigning = byteTextEqual(option, b"sighash-legacy")
+    orchardVerification = byteTextEqual(option, b"orchard-sigs")
+    saplingVerification = byteTextEqual(option, b"sapling-sigs")
+    if (signing) {
+      if (args.len() != 4u64) {
+        err.println(b"usage: zeclever sighash TYPE INPUT_INDEX_OR_shielded SPENT_OUTPUTS_HEX < transaction.bin")
+        return 2u8
+      }
+      val mode = numberArg(args.bytes(1u64))
+      if (mode == null || mode > 255u64) {
+        err.println(b"zeclever: signature hash type must be a decimal byte")
+        return 2u8
+      }
+      hashType = mode.truncU8()
+      val index = args.bytes(2u64)
+      if (!byteTextEqual(index, b"shielded")) {
+        selected = numberArg(index)
+        if (selected == null) { err.println(b"zeclever: invalid signature input index"); return 2u8 }
+      }
+    }
+    if (orchardVerification && args.len() != 2u64) {
+      err.println(b"usage: zeclever orchard-sigs SPENT_OUTPUTS_HEX < transaction.bin")
+      return 2u8
+    }
+    if (saplingVerification) {
+      if (args.len() == 3u64) {
+        val candidate = numberArg(args.bytes(1u64))
+        if (candidate != null && candidate <= 0xffffffffu64) { height = Some(candidate) }
+      }
+      if (height == null) {
+        err.println(b"usage: zeclever sapling-sigs HEIGHT SPENT_OUTPUTS_HEX < transaction.bin")
+        return 2u8
+      }
+    }
+    if (legacySigning) {
+      if (args.len() != 6u64) {
+        err.println(b"usage: zeclever sighash-legacy BRANCH TYPE INPUT AMOUNT SCRIPT_CODE_HEX < transaction.bin")
+        return 2u8
+      }
+      val branch = numberArg(args.bytes(1u64))
+      val mode = numberArg(args.bytes(2u64))
+      val amount = numberArg(args.bytes(4u64))
+      if (branch == null || branch > 0xffffffffu64 || mode == null || mode > 0xffffffffu64 ||
+          amount == null) {
+        err.println(b"zeclever: branch, hash type, and amount must be decimal")
+        return 2u8
+      }
+      legacyType = mode.truncU32()
+      legacyBranch = branch.truncU32()
+      legacyAmount = amount
+      val index = args.bytes(3u64)
+      if (!byteTextEqual(index, b"shielded")) {
+        selected = numberArg(index)
+        if (selected == null) { err.println(b"zeclever: invalid signature input index"); return 2u8 }
+      }
+    }
+    if (signing || orchardVerification || legacySigning || saplingVerification) {
+      val position =
+        if (legacySigning) { 5u64 } else if (signing) { 3u64 } else if (saplingVerification) { 2u64 } else { 1u64 }
+      val context = hexDecode(args.bytes(position))
+      when (context) {
+        is Err -> { err.println(b"zeclever: invalid script or spent-output hex"); return 2u8 }
+        is Ok -> { spent = context.value.share() }
+      }
+    }
+    val contextual = byteTextEqual(option, b"block-at")
+    if (contextual) {
+      if (args.len() == 2u64 || args.len() == 3u64) {
+        val candidate = numberArg(args.bytes(1u64))
+        if (candidate != null && candidate <= 0xffffffffu64) { height = Some(candidate) }
+      }
+      if (height == null) {
+        err.println(b"usage: zeclever block-at HEIGHT [HISTORY_ROOT_HEX] < block.bin")
+        return 2u8
+      }
+    }
+    val rootArg = if (contextual) { 2u64 } else { 1u64 }
+    block = contextual || byteTextEqual(option, b"block")
+    header = byteTextEqual(option, b"header")
+    if (!signing && !orchardVerification && !legacySigning && !saplingVerification && !groth16Verification &&
+        ((!block && !header) || (header && args.len() != 1u64) || args.len() > rootArg + 1u64)) {
+      err.println(b"usage: zeclever [header | headers [FIRST_HEIGHT] | block [HISTORY_ROOT_HEX] | block-at HEIGHT [HISTORY_ROOT_HEX] | sighash TYPE INPUT CONTEXT | sighash-legacy BRANCH TYPE INPUT AMOUNT SCRIPT_CODE_HEX | orchard-sigs CONTEXT | sapling-sigs HEIGHT CONTEXT | groth16] < input.bin")
+      return 2u8
+    }
+    if (!signing && !orchardVerification && !legacySigning && !saplingVerification && !groth16Verification && args.len() > rootArg) {
+      val text = args.bytes(rootArg)
+      if (text.len != 64u64) {
+        err.println(b"zeclever: history root must be 64 hexadecimal digits in wire order")
+        return 2u8
+      }
+      val parsed = hexDecode(text)
+      when (parsed) {
+        is Ok -> { historyRoot = parsed.value.share() }
+        is Err -> { err.println(b"zeclever: invalid history root hex"); return 2u8 }
+      }
+    }
+  }
+
+  var chunk = Bytes.zeros(65536u64)
+  var raw = Bytes()
+  val limit = if (header) { HeaderBytes } else { MaxTransactionBytes }
+  while (true) {
+    val n = inp.read(chunk)
+    if (n > chunk.len) {
+      err.println(b"zeclever: unable to read input")
+      return 2u8
+    }
+    if (n == 0u64) { break }
+    if (n > limit - raw.len) { return reportDecodeError(err, DecodeError.Oversize) }
+    raw.append(chunk.sub(0u64, n))
+  }
+  if (header) { return reportHeader(out, err, raw) }
+  if (block) { return reportBlock(out, err, raw, historyRoot, height) }
+  if (groth16Verification) {
+    val result = verifyTransactionGroth16(raw)
+    return when (result) {
+      is Err -> reportDecodeError(err, result.error)
+      is Ok -> {
+        out.write(b"sapling_spend_proofs ")
+        out.printU64(result.value.spends)
+        out.write(b"sapling_output_proofs ")
+        out.printU64(result.value.outputs)
+        out.write(b"sprout_groth16_proofs ")
+        out.printU64(result.value.sprout)
+        0u8
+      }
+    }
+  }
+  if (saplingVerification) {
+    val saplingHeight = height ?: return 2u8
+    val result = verifySaplingSignatures(raw, spent, saplingHeight)
+    return when (result) {
+      is Err -> reportDecodeError(err, result.error)
+      is Ok -> {
+        out.write(b"sapling_spend_signatures ")
+        out.printU64(result.value.spends)
+        out.write(b"binding_signatures ")
+        out.printU64(result.value.bindings)
+        0u8
+      }
+    }
+  }
+  if (orchardVerification) {
+    val result = verifyOrchardSignatures(raw, spent)
+    return when (result) {
+      is Err -> reportDecodeError(err, result.error)
+      is Ok -> {
+        out.write(b"orchard_spend_signatures ")
+        out.printU64(result.value.orchard)
+        out.write(b"ironwood_spend_signatures ")
+        out.printU64(result.value.ironwood)
+        out.write(b"binding_signatures ")
+        out.printU64(result.value.binding)
+        0u8
+      }
+    }
+  }
+  if (signing || legacySigning) {
+    val result = if (legacySigning) {
+      legacyTransactionSignatureDigest(raw, spent, selected, legacyType, legacyAmount, legacyBranch)
+    } else { transactionSignatureDigest(raw, spent, selected, hashType) }
+    return when (result) {
+      is Err -> reportDecodeError(err, result.error)
+      is Ok -> { printHash(out, b"sighash ", result.value); 0u8 }
+    }
+  }
+  reportTransaction(out, err, raw)
+}
