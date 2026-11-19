@@ -1,0 +1,169 @@
+package zeclever
+
+import crypto.Fp
+
+private const ProofWorkers: U64 = 4u64
+
+data BatchTiming(val dispatch: U64, val check: U64)
+
+private fun proofScheduled(mask: U64, index: U64): Bool =
+  (mask & (1u64 << index)) != 0u64
+
+private fun scheduleProof(mask: U64, index: U64): U64 = mask | (1u64 << index)
+
+law proof_worker_schedule_exact(mask: U64, picked: U64, index: U64):
+  picked >= OrchardBatchLimit || index >= OrchardBatchLimit ||
+  proofScheduled(scheduleProof(mask, picked), index) ==
+  (index == picked || proofScheduled(mask, index))
+  proof by bv
+
+// Dispatch costly proofs first, using the action count plus a per-proof cost.
+private fun assignProofLanes(
+  samples: &Buf<OrchardProofSample>, start: U64, count: U64
+): Array<U64, 16> {
+  var lanes: Array<U64, 16> = [0u64; 16]
+  var loads: Array<U64, 4> = [0u64; 4]
+  var assigned = 0u64
+  for (step in 0u64 until count) {
+    var largest = 0u64
+    var picked = 0u64
+    for (i in 0u64 until count) {
+      val actions = samples[start + i].rows.len
+      if (!proofScheduled(assigned, i) && actions > largest) {
+        largest = actions
+        picked = i
+      }
+    }
+    var lane = 0u64
+    for (j in 1u64 until ProofWorkers) {
+      if (loads[j] < loads[lane]) { lane = j }
+    }
+    lanes[picked] = lane
+    loads[lane] = loads[lane] + largest + 2u64
+    assigned = scheduleProof(assigned, picked)
+  }
+  lanes
+}
+
+private fun mergeLane(sum: &mut OrchardBatchSum, lane: &OrchardBatchSum) {
+  for (i in 0u64 until sum.fixed.len) {
+    sum.fixed[i] = Fp.add(sum.fixed[i], lane.fixed[i])
+  }
+  sum.bases.append(lane.bases)
+  sum.scalars.append(lane.scalars)
+}
+
+private fun emptyProofLane(): OrchardBatchSum =
+  OrchardBatchSum(Buf<Array<U64, 4>>(), Buf<U64>(), Buf<U64>())
+
+private fun fillProofLane(
+  samples: &Buf<OrchardProofSample>, start: U64, count: U64, lane: U64,
+  plan: Array<U64, 16>, weights: &Buf<Array<U64, 4>>,
+  params: &OrchardHalo2Parameters, sum: &mut OrchardBatchSum
+): Bool {
+  sum = newOrchardBatchSum()
+  for (i in 0u64 until count) {
+    if (plan[i] == lane) {
+      val equation = orchardProofEquation(
+        samples[start + i].proof, samples[start + i].rows, params, samples[start + i].era, false
+      ) ?: return false
+      if (!addOrchardBatchEquation(sum, equation, weights[i], params)) { return false }
+    }
+  }
+  true
+}
+
+private suspend fun verifyWorkerBatch(
+  samples: &Buf<OrchardProofSample>, start: U64, count: U64, params: &OrchardHalo2Parameters,
+  rng: &mut Rng, clock: &mut Clock, msm: OrchardBatchMsm
+): BatchTiming? {
+  if (start > samples.len || count == 0u64 || count > OrchardBatchLimit ||
+      count > samples.len - start) { return None }
+  val started = clock.now()
+  val plan = assignProofLanes(samples, start, count)
+  var weights = Buf<Array<U64, 4>>.withCapacity(count)
+  weights.push(Fp.ONE)
+  for (i in 1u64 until count) {
+    val a = rng.nextU64()
+    val b = rng.nextU64()
+    val c = rng.nextU64()
+    weights.push(orchardBatchWeight(a, b, c))
+  }
+
+  var lane0 = emptyProofLane()
+  var lane1 = emptyProofLane()
+  var lane2 = emptyProofLane()
+  var lane3 = emptyProofLane()
+  val valid = scope {
+    val t0 = spawn { fillProofLane(samples, start, count, 0u64, plan, weights, params, lane0) }
+    val t1 = spawn { fillProofLane(samples, start, count, 1u64, plan, weights, params, lane1) }
+    val t2 = spawn { fillProofLane(samples, start, count, 2u64, plan, weights, params, lane2) }
+    val t3 = spawn { fillProofLane(samples, start, count, 3u64, plan, weights, params, lane3) }
+    val ok0 = t0.await()
+    val ok1 = t1.await()
+    val ok2 = t2.await()
+    val ok3 = t3.await()
+    ok0 && ok1 && ok2 && ok3
+  }
+  if (!valid) { return None }
+  val assembled = clock.now()
+  var sum = newOrchardBatchSum()
+  mergeLane(sum, lane0)
+  mergeLane(sum, lane1)
+  mergeLane(sum, lane2)
+  mergeLane(sum, lane3)
+  if (!checkOrchardBatchSumWithMsm(sum, params, msm)) { return None }
+  Some(BatchTiming(assembled -% started, clock.now() -% assembled))
+}
+
+private suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val msm = if (args.len() == 0u64) { OrchardBatchMsm.Split } else {
+    val option = args.bytes(0u64)
+    if (option == b"--booth") { OrchardBatchMsm.Booth }
+    else if (option == b"--joint") { OrchardBatchMsm.Joint }
+    else { return 2u8 }
+  }
+  val workload = orchardBenchSamples(inp) ?: return 2u8
+  val samples = workload.samples.share()
+  val params = loadOrchardHalo2ParametersWithParts(ProofWorkers) ?: return 2u8
+  for (i in 0u64 until samples.len) {
+    if (!verifyOrchardHalo2(samples[i].proof, samples[i].rows, params, samples[i].era)) {
+      return 1u8
+    }
+  }
+  val width = if (samples.len < OrchardBatchLimit) { samples.len } else { OrchardBatchLimit }
+  if (verifyWorkerBatch(samples, 0u64, width, params, rng, clock, msm) == null) { return 1u8 }
+  var altered = samples.share()
+  val last = altered[width - 1u64].share()
+  var rows = last.rows.share()
+  var row = rows[0u64]
+  row[0u64] = Fp.add(row[0u64], Fp.ONE)
+  rows[0u64] = row
+  altered[width - 1u64] = OrchardProofSample(last.era, last.proof.share(), rows)
+  if (verifyWorkerBatch(altered, 0u64, width, params, rng, clock, msm) != null) { return 1u8 }
+
+  var dispatch = 0u64
+  var check = 0u64
+  val started = clock.now()
+  for (rep in 0u64 until workload.repeats) {
+    for (group in 0u64 until (samples.len + OrchardBatchLimit - 1u64) / OrchardBatchLimit) {
+      val start = group * OrchardBatchLimit
+      val remaining = samples.len - start
+      val count = if (remaining < OrchardBatchLimit) { remaining } else { OrchardBatchLimit }
+      val timing = verifyWorkerBatch(samples, start, count, params, rng, clock, msm) ?: return 1u8
+      dispatch = dispatch +% timing.dispatch
+      check = check +% timing.check
+    }
+  }
+  val elapsed = clock.now() -% started
+  out.write(b"proofs ")
+  out.printU64(workload.repeats * samples.len)
+  out.write(b"orchard_halo2_ns ")
+  out.printU64(elapsed)
+  out.write(b"equation_dispatch_ns ")
+  out.printU64(dispatch)
+  out.write(b"merge_and_msm_ns ")
+  out.printU64(check)
+  0u8
+}
