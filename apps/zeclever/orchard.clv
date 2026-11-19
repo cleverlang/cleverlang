@@ -1,0 +1,78 @@
+package zeclever
+
+import crypto.redPallasVerify
+import crypto.redPallasBindingKey
+import crypto.pallasFieldEncoding
+import crypto.pallasNonIdentityEncoding
+
+data OrchardSignatures(val orchard: U64, val ironwood: U64, val binding: U64)
+
+fun checkActionEncodings(raw: &Bytes, bundle: &ActionEffects): Result<Bool, DecodeError> {
+  if (bundle.actions == 0u64) { return Ok(true) }
+  if (!pallasFieldEncoding(raw.sub(
+    bundle.anchor,
+    32u64
+  ))) { return Err(DecodeError.ActionEncoding) }
+  for (i in 0u64 until bundle.actions) {
+    val at = bundle.actionStart + i * OrchardActionBytes
+    if (!pallasFieldEncoding(raw.sub(at + 32u64, 32u64)) ||
+        !pallasFieldEncoding(raw.sub(at + 96u64, 32u64)) ||
+        !pallasNonIdentityEncoding(raw.sub(at + 128u64, 32u64))) {
+      return Err(DecodeError.ActionEncoding)
+    }
+  }
+  Ok(true)
+}
+
+private fun checkActionSignatures(
+  raw: &Bytes, bundle: &ActionEffects, digest: &Bytes
+): Result<U64, DecodeError> {
+  if (bundle.actions == 0u64) { return Ok(0u64) }
+  var commitments = Bytes.withCapacity(bundle.actions * 32u64)
+  for (i in 0u64 until bundle.actions) {
+    val action = bundle.actionStart + i * OrchardActionBytes
+    val signature = bundle.signaturesStart + i * SignatureBytes
+    if (!redPallasVerify(raw.sub(action + 64u64, 32u64), raw.sub(signature, SignatureBytes),
+      digest, false)) {
+      return Err(DecodeError.SpendAuthorization)
+    }
+    commitments.append(raw.sub(action, 32u64))
+  }
+  val key =
+    redPallasBindingKey(commitments, bundle.balance) ?: return Err(DecodeError.BindingSignature)
+  if (!redPallasVerify(key, raw.sub(bundle.bindingSignature, SignatureBytes), digest, true)) {
+    return Err(DecodeError.BindingSignature)
+  }
+  Ok(bundle.actions)
+}
+
+// Verify Orchard-protocol spend authorization and binding signatures, using
+// resolved transparent prevouts for the shielded sighash when applicable.
+fun verifyOrchardSignatures(raw: &Bytes, spent: &Bytes): Result<OrchardSignatures, DecodeError> {
+  if (raw.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  verifyDecodedOrchardSignatures(raw, tx, spent)
+}
+
+fun verifyDecodedOrchardSignatures(
+  raw: &Bytes, tx: &DecodedTransaction, spent: &Bytes
+): Result<OrchardSignatures, DecodeError> {
+  val orchard = checkActionEncodings(raw, tx.effects.orchard)?
+  val ironwood = checkActionEncodings(raw, tx.effects.ironwood)?
+  val digest = signatureDigestDecoded(raw, tx, spent, None, 1u8)?
+  verifyOrchardDigest(raw, tx, digest)
+}
+
+fun verifyOrchardDigest(
+  raw: &Bytes,
+  tx: &DecodedTransaction,
+  digest: &Bytes
+): Result<OrchardSignatures, DecodeError> {
+  val orchard = checkActionSignatures(raw, tx.effects.orchard, digest)?
+  val ironwood = checkActionSignatures(raw, tx.effects.ironwood, digest)?
+  val binding = (if (orchard != 0u64) { 1u64 } else { 0u64 }) +
+    (if (ironwood != 0u64) { 1u64 } else { 0u64 })
+  Ok(OrchardSignatures(orchard, ironwood, binding))
+}
