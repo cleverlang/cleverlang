@@ -1,0 +1,134 @@
+package zeclever
+
+const BlossomHeight: U64 = 653600u64
+const NU7Height: U64 = 3543405u64
+const PowLimitBits: U32 = 0x1f07ffffu32
+const ContextSize: U64 = 113u64
+
+// Four little-endian words per expanded target. The window is bounded, so
+// even 102 copies of Mainnet's 2^243 - 1 limit fit in four words.
+fun addDifficultyTarget(
+  targets: &mut Array<U64, 452>, height: U64, bits: U32
+): Result<U64, DecodeError> {
+  val target = mainnetTarget(bits)?
+  val index = height % ContextSize
+  for (i in 0u64 until 4u64) { targets[index * 4u64 + i] = target.loadLe64(8u64 * i) }
+  Ok(index)
+}
+
+private fun precedingSlot(height: U64, offset: U64): U64 =
+  (height % ContextSize + ContextSize - 1u64 - offset) % ContextSize
+
+private fun medianTime(times: &Array<U32, 113>, height: U64, count: U64, offset: U64): U32
+  requires offset < count && count <= ContextSize
+{
+  var sorted: Array<U32, 11> = [0u32; 11]
+  val available = count - offset
+  val length = if (available < 11u64) { available } else { 11u64 }
+  for (i in 0u64 until length) {
+    val time = times[precedingSlot(height, offset + i)]
+    var j = i
+    while (j != 0u64 && sorted[j - 1u64] > time) decreases (j) {
+      sorted[j] = sorted[j - 1u64]
+      j = j - 1u64
+    }
+    sorted[j] = time
+  }
+  sorted[length / 2u64]
+}
+
+fun blockTimeWithinMedian(height: U64, time: U32, median: U32): Bool =
+  height == 0u64 ||
+  (time > median && (height < 2u64 || time.toU64() <= median.toU64() + 5400u64))
+
+law median_limit_no_wrap(time: U32, median: U32):
+  blockTimeWithinMedian(2u64, time, median) ==
+  (time > median && time -% median <= 5400u32)
+  proof by bv
+
+fun checkMedianTime(times: &Array<U32, 113>, height: U64, count: U64, time: U32): Bool {
+  if (height == 0u64) { return true }
+  val required = if (height < 11u64) { height } else { 11u64 }
+  if (count < required) { return true }
+  blockTimeWithinMedian(height, time, medianTime(times, height, count, 0u64))
+}
+
+private fun sumTargets(targets: &Array<U64, 452>, height: U64, count: U64): Array<U64, 4> {
+  var total: Array<U64, 4> = [0u64; 4]
+  for (n in 0u64 until count) {
+    val p = precedingSlot(height, n) * 4u64
+    var carry = 0u128
+    for (i in 0u64 until 4u64) {
+      val word = total[i].toU128() + targets[p + i].toU128() + carry
+      total[i] = word.truncU64()
+      carry = word >> 64
+    }
+  }
+  total
+}
+
+private fun divideTarget(value: &mut Array<U64, 4>, divisor: U64)
+  requires divisor > 0u64
+{
+  var remainder = 0u128
+  val d = divisor.toU128()
+  for (n in 0u64 until 4u64) {
+    val i = 3u64 - n
+    val limb = (remainder << 64) | value[i].toU128()
+    value[i] = (limb / d).truncU64()
+    remainder = limb % d
+  }
+}
+
+private fun multiplyTarget(value: &mut Array<U64, 4>, factor: U64) {
+  var carry = 0u128
+  for (i in 0u64 until 4u64) {
+    val limb = value[i].toU128() * factor.toU128() + carry
+    value[i] = limb.truncU64()
+    carry = limb >> 64
+  }
+}
+
+private fun targetByte(value: &Array<U64, 4>, i: U64): U32 =
+  ((value[i / 8u64] >> ((i % 8u64) * 8u64)).truncU8()).toU32()
+
+fun compactTarget(value: &Array<U64, 4>): U32 {
+  if (value[3u64] >> 51 != 0u64) { return PowLimitBits }
+  var size = 32u64
+  while (size != 0u64 && targetByte(value, size - 1u64) == 0u32) decreases (size) {
+    size = size - 1u64
+  }
+  var mantissa = 0u32
+  for (i in 0u64 until 3u64) {
+    val byte = if (i < size) { targetByte(value, size - 1u64 - i) } else { 0u32 }
+    mantissa = mantissa | (byte << (16u64 - 8u64 * i).truncU32())
+  }
+  if ((mantissa & 0x00800000u32) != 0u32) {
+    mantissa = mantissa >> 8u32
+    size = size + 1u64
+  }
+  (size.truncU32() << 24u32) | mantissa
+}
+
+fun expectedMainnetBits(
+  times: &Array<U32, 113>, targets: &Array<U64, 452>, height: U64, count: U64
+): U32? {
+  val averaging = if (height < NU7Height) { 17u64 } else { 102u64 }
+  if (height <= averaging) { return Some(PowLimitBits) }
+  val required = if (height < averaging + 11u64) { height } else { averaging + 11u64 }
+  if (count < required) { return None }
+  val span = if (height >= BlossomHeight && height < NU7Height) { 1275u64 } else { 2550u64 }
+  val lower = (span * 84u64 / 100u64).truncI64()
+  val upper = (span * 132u64 / 100u64).truncI64()
+  val actual = medianTime(times, height, count, 0u64).toU64().truncI64() -
+    medianTime(times, height, count, averaging).toU64().truncI64()
+  val timespan = span.truncI64()
+  val damped = timespan + (actual - timespan) / 4i64
+  val bounded = if (damped < lower) { lower } else if (damped > upper) { upper } else { damped }
+
+  var next = sumTargets(targets, height, averaging)
+  divideTarget(next, averaging)
+  divideTarget(next, span)
+  multiplyTarget(next, bounded.truncU64())
+  Some(compactTarget(next))
+}
