@@ -1,0 +1,107 @@
+package zeclever
+
+import crypto.Fp
+import crypto.Fq
+import crypto.Point
+import crypto.vesta_msm_fixed
+import crypto.vesta_fixed_scratch_len
+import crypto.vesta_fixed_table_len
+import crypto.vesta_prepare
+import crypto.vesta_to_mont
+
+const OrchardKeyCommitments: U64 = 44u64
+const OrchardKeyEras: U64 = 3u64
+private const OrchardInstanceBases: U64 = 11u64
+private const OrchardInstanceWindow: U64 = 5u64
+private const OrchardGeneratorBytes: U64 = 131072u64
+private const OrchardInstanceWords: U64 = 8u64 * OrchardInstanceBases
+
+data OrchardHalo2Key(val transcript: Array<U64, 4>, val commitments: Buf<Point>)
+data OrchardHalo2Parameters(
+  val generatorTable: Halo2GeneratorTable, val instanceTable: Buf<U64>, val u: Point, val w: Point,
+  val preNU62: OrchardHalo2Key, val nu62: OrchardHalo2Key, val nu63: OrchardHalo2Key
+)
+
+private fun orchardInstanceWordOffset(word: U64): U64 = OrchardGeneratorBytes + 8u64 * word
+
+law orchard_instance_words_fit(word: U64):
+  word >= OrchardInstanceWords ||
+  (orchardInstanceWordOffset(word) >= OrchardGeneratorBytes &&
+      orchardInstanceWordOffset(word) + 8u64 <= 131776u64 &&
+      orchardInstanceWordOffset(word).toU128() == 131072u128 +% 8u128 *% word.toU128())
+  proof by bv
+
+fun orchardInstanceScratchWords(): U64 =
+  vesta_fixed_scratch_len(OrchardInstanceBases, OrchardInstanceWindow)
+
+private fun orchardHalo2Words(input: &Bytes, at: U64): Array<U64, 4> = [
+  input.loadLe64(at), input.loadLe64(at + 8u64),
+  input.loadLe64(at + 16u64), input.loadLe64(at + 24u64)
+]
+
+private fun orchardHalo2Affine(input: &Bytes, at: U64): Point =
+  Point(Fq.toMont(orchardHalo2Words(input, at)), Fq.toMont(orchardHalo2Words(input, at + 32u64)))
+
+private fun orchardHalo2Key(raw: &Bytes): OrchardHalo2Key? {
+  if (raw.len != 32u64 + 64u64 * OrchardKeyCommitments) { return None }
+  var points = Buf<Point>.withCapacity(OrchardKeyCommitments)
+  for (i in 0u64 until OrchardKeyCommitments) { points.push(orchardHalo2Affine(
+    raw,
+    32u64 + 64u64 * i
+  )) }
+  Some(OrchardHalo2Key(Fp.toMont(orchardHalo2Words(raw, 0u64)), points))
+}
+
+fun orchardKeyForEra(params: &OrchardHalo2Parameters, era: U8): OrchardHalo2Key? {
+  when (era) {
+    0u8 -> Some(params.preNU62.share())
+    1u8 -> Some(params.nu62.share())
+    2u8 -> Some(params.nu63.share())
+    else -> None
+  }
+}
+
+fun loadOrchardHalo2Parameters(): OrchardHalo2Parameters? =
+  loadOrchardHalo2ParametersWithParts(1u64)
+
+fun loadOrchardHalo2ParametersWithParts(parts: U64): OrchardHalo2Parameters? {
+  if (parts == 0u64 || parts > Halo2MaxParts) { return None }
+  val raw = orchardVestaBases()
+  if (raw.len != 131840u64) { return None }
+  var generators = Buf<U64>.withCapacity(16384u64)
+  for (i in 0u64 until 16384u64) { generators.push(raw.loadLe64(8u64 * i)) }
+  vesta_to_mont(generators, 2048u64)
+  val table = halo2PrepareGenerators(generators, 2048u64, parts)
+  var lagrange = Buf<U64>.withCapacity(OrchardInstanceWords)
+  // First ten Lagrange points, followed by the blinding base W.
+  for (i in 0u64 until OrchardInstanceWords) { lagrange.push(raw.loadLe64(orchardInstanceWordOffset(i))) }
+  vesta_to_mont(lagrange, OrchardInstanceBases)
+  var instanceTable =
+    Buf<U64>.zeros(vesta_fixed_table_len(OrchardInstanceBases, OrchardInstanceWindow))
+  var scratch = Buf<U64>.zeros(orchardInstanceScratchWords())
+  vesta_prepare(instanceTable, lagrange, scratch, OrchardInstanceBases, OrchardInstanceWindow)
+  val w = orchardHalo2Affine(raw, 131712u64)
+  val u = orchardHalo2Affine(raw, 131776u64)
+  val before = orchardHalo2Key(orchardVerificationKey0())?
+  val fixed = orchardHalo2Key(orchardVerificationKey1())?
+  val current = orchardHalo2Key(orchardVerificationKey2())?
+  Some(OrchardHalo2Parameters(table, instanceTable, u, w, before, fixed, current))
+}
+
+fun orchardInstanceCommitment(
+  params: &OrchardHalo2Parameters, rows: &Array<Array<U64, 4>, 10>, scratch: &mut Slice<U64>
+): Point? {
+  var scalars: Array<U64, 44> = [0; 44]
+  for (i in 0u64 until 10u64) {
+    val words = Fp.fromMont(rows[i])
+    for (j in 0u64 until 4u64) { scalars[4u64 * i + j] = words[j] }
+  }
+  // Halo 2's instance commitment uses Blind::default() = 1.
+  scalars[40u64] = 1u64
+  var result: Array<U64, 8> = [0; 8]
+  if (vesta_msm_fixed(
+    result, params.instanceTable, scalars, scratch, OrchardInstanceBases, OrchardInstanceWindow
+  )) { return None }
+  Some(Point(Fq.toMont([result[0], result[1], result[2], result[3]]),
+    Fq.toMont([result[4], result[5], result[6], result[7]])))
+}
