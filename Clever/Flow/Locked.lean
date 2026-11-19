@@ -42,6 +42,7 @@ and arrays of them. -/
 partial def heapLeaves (env : RecordEnv) (t : Core.Ty) : List (Nat × Nat) :=
   match t with
   | .buf e => [(0, max 1 (Core.Ty.sizeOf env e))]
+  | .str => [(0, 1)]
   | .array e n =>
     let sz := Core.Ty.sizeOf env e
     (List.range n).flatMap fun k => (heapLeaves env e).map fun (o, z) => (k * sz + o, z)

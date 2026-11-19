@@ -2637,23 +2637,30 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
               let u ← fresh .ptr "stateu"
               emit (.call .direct [u] Heap.uniqueFn [.local h, .imm .w64 (← taskEsz fd.ty)])
               emit (.store .w64 { base := o, offset := off } (.local u))
-  let ops ← if crossing && ops.length == f.params.length then
-      (f.params.zip ops).mapM fun (q, o) => do
+  let ops ← if crossing then do
+    let mut remaining := ops
+    let mut crossed := []
+    for q in f.params do
+      let arity := (paramVTys q).length
+      let here := remaining.take arity
+      remaining := remaining.drop arity
+      if let [o] := here then
         if q.ty.isHeap && q.mode == .own then
           let u ← fresh .ptr "sent"
           emit (.call .direct [u] Heap.uniqueFn [o, .imm .w64 (← taskEsz q.ty)])
-          pure (Operand.local u)
-        else if q.ty.isHeap && q.mode == .refMut && !q.ty.isSlice then
-          -- a cell lent `&mut` to a task: its block is made unique in the parent, so the
-          -- task's copy-on-write never drops a block another task references
-          let h ← fresh .ptr "lent"
-          emit (.load h .w64 { base := o })
-          let u ← fresh .ptr "lentu"
-          emit (.call .direct [u] Heap.uniqueFn [.local h, .imm .w64 (← taskEsz q.ty)])
-          emit (.store .w64 { base := o } (.local u))
-          pure o
-        else pure o
-    else pure ops
+          crossed := crossed ++ [.local u]
+          continue
+        else if q.mode == .refMut then
+          -- The parent detaches every lent buffer before the worker can write or drop it.
+          for (off, esz) in Locked.heapLeaves (← read).env q.ty do
+            let slot := { base := o, offset := off : Addr }
+            let h ← cellHandle slot
+            let u ← fresh .ptr "lentu"
+            emit (.call .direct [u] Heap.uniqueFn [h, .imm .w64 esz])
+            emit (.store .w64 slot (.local u))
+      crossed := crossed ++ here
+    pure crossed
+  else pure ops
   if (← read).recGroup.contains callee && !f.decreases.isEmpty then recCheck f ops
   let kind := callKind f
   if t.isAggregate then
@@ -3607,7 +3614,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     let hostAbi := p.funcs.any fun f =>
       f.isExport && (f.ret.isHeap || f.params.any fun q => q.mode == .own && q.ty.isHeap)
     let crosses := p.funcs.any fun f => f.isExtern && f.isSuspend &&
-      (f.ret.isHeap || f.params.any (·.ty.isHeap))
+      (f.ret.isHeap || f.params.any (fun q => env.holdsHeap q.ty))
     let locked := p.datas.any (·.name.startsWith "Locked$")
     let extra := Heap.helpers sites.size ++ (if hostAbi then Heap.abiFuncs else []) ++
       (if crosses || locked then Heap.taskHelpers else []) ++

@@ -3736,6 +3736,24 @@ partial def taskTag : Ty → Option String
     | _ => none
   | _ => none
 
+/-- An inline buffer element has no handles or references to other storage. -/
+partial def taskInlineElement : Ty → Bool
+  | .array e _ => taskInlineElement e
+  | t => t.isScalar && !t.isUnit
+
+/-- What an exclusive task loan can make unique without following heap elements. -/
+partial def taskLoanOk (t : Ty) : ElabM Bool := do
+  match t with
+  | .buf e => pure (taskInlineElement e)
+  | .str => pure true
+  | .record n =>
+    if n.startsWith "Atomic$" || n.startsWith "Locked$" || n.startsWith "ActorRef$" ||
+       n.startsWith "Task$" || n.startsWith "Channel$" then return false
+    let some d := (← get).datas.find? (·.name == n) | return false
+    if d.isEnum then return false
+    d.fields.allM (taskLoanOk ·.ty)
+  | t => pure (taskInlineElement t || t.isUnit)
+
 /-- What crosses between tasks (SPEC-v3 §10.11), for messages. -/
 partial def concCarried : String := "scalars, `Bytes`, `String` and `Buf`s of scalars"
 
@@ -3862,10 +3880,8 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
   if let some c := caps.find? (fun c => shared.contains c.name) then
     throwAt p s!"`{Tasks.display c.name}` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
   for c in caps do
-    -- a flat heap value lent `&mut` is made unique at the spawn (§10.11); a record holding
-    -- heap values would need each of them made unique
-    if (← heapTyE c.ty) && c.mode == .refMut && (taskTag c.ty).isNone then
-      throwAt p s!"not implemented yet: a task that changes the heap value `{Tasks.display c.name}` of its parent (a task may change a `Bytes`, `String` or `Buf` of scalars)"
+    if (← heapTyE c.ty) && c.mode == .refMut && !(← taskLoanOk c.ty) then
+      throwAt p s!"not implemented yet: a task that changes the heap value `{Tasks.display c.name}` of its parent (a task may change a flat buffer or a record of such buffers)"
   let k := (← get).taskNext
   let base := if f0.fname.isEmpty then "task" else f0.fname
   let name := s!"{base}$task{k}"

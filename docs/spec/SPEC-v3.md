@@ -5741,11 +5741,13 @@ task:
   (`Tasks.captures`) instead of `&`: the spawn moves it out of the parent (using it after
   the spawn, or moving it in every iteration of a loop, is the usual "was moved" error) and
   passes it through `clv$buf$unique`, as a send does.
-- **A `&mut` loan makes it unique.** A flat heap value lent `&mut` to a task (`spawn {
-  a.push(i) }`) is made unique in the parent at the spawn (Lower loads the cell, passes it
-  through `clv$buf$unique` and stores it back), so the task's copy-on-write and growth
-  never drop a block that the parent's other references (which it may share and drop
-  while the task runs) still hold.
+- **An `&mut` loan makes the buffers unique.** A task can exclusively borrow a flat
+  heap value or a record containing flat heap values, including nested records. Buffer
+  elements can be scalars or fixed arrays of them. At spawn, Lower passes each buffer
+  through `clv$buf$unique` and updates its slot before the task runs. A uniquely owned
+  block keeps its allocation. This lets the parent's other references be used and
+  dropped independently of the task's copy-on-write and growth. The parent gets
+  access to the borrowed value back at the end of the scope.
 - **Every `await` copies.** Several tasks may await one task (a `Task<T>` is passed to
   suspend functions), so `t.await()` returns `clv$buf$clone(h, esz)`, a new block, reading
   the result without touching its count; the result stays in the task's frame, which the
