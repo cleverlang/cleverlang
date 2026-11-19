@@ -85,11 +85,16 @@ private fun compress(h: &mut Array<U64, 8>, blk: &Array<U8, 128>, tLo: U64, tHi:
 // The chaining value after the whole input (RFC 7693 §3.3): the parameter block, the key
 // block if there is a key, every full block but the last, then the last block, padded with
 // zeros and flagged final. An empty message without a key is one empty final block.
-fun hashWords(h: &mut Array<U64, 8>, key: &Bytes, msg: &Bytes, outLen: U64)
+private fun hashWordsWithPersonal(
+  h: &mut Array<U64, 8>, key: &Bytes, msg: &Bytes, outLen: U64, personalLo: U64, personalHi: U64
+)
   requires outLen >= 1u64 && outLen <= 64u64 && key.len <= 64u64
 {
   for (i in 0u64 until 8) { h[i] = IV[i] }
   h[0] = h[0] ^ 0x01010000u64 ^ (key.len << 8) ^ outLen
+  // The 16 personalization bytes occupy words six and seven of the RFC parameter block.
+  h[6] = h[6] ^ personalLo
+  h[7] = h[7] ^ personalHi
   var tLo = 0u64
   var tHi = 0u64
   val n = msg.len
@@ -117,7 +122,34 @@ fun hashWords(h: &mut Array<U64, 8>, key: &Bytes, msg: &Bytes, outLen: U64)
   }
 }
 
-// Append the `outLen`-byte digest of `msg` under `key` (empty: unkeyed) to `out`.
+fun hashWords(h: &mut Array<U64, 8>, key: &Bytes, msg: &Bytes, outLen: U64)
+  requires outLen >= 1u64 && outLen <= 64u64 && key.len <= 64u64
+{
+  hashWordsWithPersonal(h, key, msg, outLen, 0u64, 0u64)
+}
+
+export fun blake2bPersonal256(msg: &Bytes, personal: &Bytes): Bytes
+  requires personal.len == 16u64
+{
+  val noKey = Bytes()
+  var h: Array<U64, 8> = [0; 8]
+  hashWordsWithPersonal(h, noKey, msg, 32u64, personal.loadLe64(0u64), personal.loadLe64(8u64))
+  var out = Bytes.withCapacity(32u64)
+  for (i in 0u64 until 4u64) { out.pushLe64(h[i]) }
+  out
+}
+
+export fun blake2bPersonal512(msg: &Bytes, personal: &Bytes): Bytes
+  requires personal.len == 16u64
+{
+  val noKey = Bytes()
+  var h: Array<U64, 8> = [0; 8]
+  hashWordsWithPersonal(h, noKey, msg, 64u64, personal.loadLe64(0u64), personal.loadLe64(8u64))
+  var out = Bytes.withCapacity(64u64)
+  for (i in 0u64 until 8u64) { out.pushLe64(h[i]) }
+  out
+}
+
 fun blake2bInto(out: &mut Buf<U8>, key: &Bytes, msg: &Bytes, outLen: U64) {
   var h: Array<U64, 8> = [0; 8]
   hashWords(h, key, msg, outLen)
