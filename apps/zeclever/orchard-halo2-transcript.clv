@@ -1,0 +1,107 @@
+package zeclever
+
+import crypto.Point
+
+data OrchardPlonkCommitments(
+  val instances: Buf<Point>, val advice: Buf<Point>, val lookupPermuted: Buf<Point>,
+  val permutation: Buf<Point>, val lookupProducts: Buf<Point>, val random: Point, val h: Buf<Point>
+)
+
+data OrchardPlonkEvaluations(
+  val instances: Buf<Array<U64, 4>>, val advice: Buf<Array<U64, 4>>, val fixed: Buf<Array<U64, 4>>,
+  val random: Array<U64, 4>, val sigma: Buf<Array<U64, 4>>, val permutation: Buf<Array<U64, 4>>,
+  val lookup: Buf<Array<U64, 4>>
+)
+
+data OrchardPlonkChallenges(
+  val theta: Array<U64, 4>, val beta: Array<U64, 4>, val gamma: Array<U64, 4>,
+  val y: Array<U64, 4>, val x: Array<U64, 4>
+)
+
+data OrchardPlonkTranscript(
+  val commitments: OrchardPlonkCommitments, val evaluations: OrchardPlonkEvaluations,
+  val challenges: OrchardPlonkChallenges
+)
+
+private fun orchardReadVestaPoints(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript, count: U64,
+  prefix: &Halo2PointPrefix
+): Buf<Point>? {
+  var points = Buf<Point>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val point = halo2ReadPrefixPoint(proof, cursor, transcript, prefix)?
+    points.push(point)
+  }
+  Some(points)
+}
+
+private fun orchardReadEvaluations(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript, count: U64
+): Buf<Array<U64, 4>>? {
+  var evals = Buf<Array<U64, 4>>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val value = halo2ReadScalar(proof, cursor, transcript)?
+    evals.push(value)
+  }
+  Some(evals)
+}
+
+private fun orchardPlonkPointCount(actions: U64): U64 = 22u64 * actions + 9u64
+
+law orchard_plonk_points_fit(actions: U64, point: U64):
+  actions > MaxTransactionBytes / OrchardActionBytes || point >= orchardPlonkPointCount(actions) ||
+  (32u64 * point + 32u64).toU128() == 32u128 *% point.toU128() +% 32u128 &&
+  32u64 * point + 32u64 <= orchardHalo2ProofSize(actions)
+  proof by bv
+
+fun orchardReadPlonk(
+  proof: &Bytes, cursor: &mut U64, transcript: &mut Halo2Transcript,
+  params: &OrchardHalo2Parameters, key: &OrchardHalo2Key, rows: &Buf<Array<Array<U64, 4>, 10>>,
+  parallelPoints: Bool
+): OrchardPlonkTranscript? {
+  val count = rows.len
+  var instances = Buf<Point>.withCapacity(count)
+  var instanceScratch = Buf<U64>.zeros(orchardInstanceScratchWords())
+  halo2AbsorbScalar(transcript, key.transcript)
+  for (i in 0u64 until count) {
+    val commitment = orchardInstanceCommitment(params, rows[i], instanceScratch)?
+    halo2AbsorbPoint(transcript, commitment)
+    instances.push(commitment)
+  }
+
+  // Challenges separate the commitments in the transcript, while their wire
+  // encodings occupy one contiguous prefix.
+  val prefix = if (parallelPoints) {
+    halo2DecodePointPrefix(proof, cursor, orchardPlonkPointCount(count))?
+  } else { Halo2PointPrefix(0u64, Buf<U64>()) }
+  val advice = orchardReadVestaPoints(proof, cursor, transcript, count * 10u64, prefix)?
+  val theta = halo2Squeeze(transcript)
+  val lookupPermuted = orchardReadVestaPoints(proof, cursor, transcript, count * 6u64, prefix)?
+  val beta = halo2Squeeze(transcript)
+  val gamma = halo2Squeeze(transcript)
+  val permutation = orchardReadVestaPoints(proof, cursor, transcript, count * 3u64, prefix)?
+  val lookupProducts = orchardReadVestaPoints(proof, cursor, transcript, count * 3u64, prefix)?
+  val random = halo2ReadPrefixPoint(proof, cursor, transcript, prefix)?
+  val y = halo2Squeeze(transcript)
+  val h = orchardReadVestaPoints(proof, cursor, transcript, 8u64, prefix)?
+  val x = halo2Squeeze(transcript)
+  val commitments = OrchardPlonkCommitments(
+    instances, advice, lookupPermuted, permutation, lookupProducts, random, h
+  )
+
+  val instanceEvals = orchardReadEvaluations(proof, cursor, transcript, count)?
+  val adviceEvals = orchardReadEvaluations(proof, cursor, transcript, count * 25u64)?
+  val fixed = orchardReadEvaluations(proof, cursor, transcript, 29u64)?
+  val randomEval = halo2ReadScalar(proof, cursor, transcript)?
+  val sigma = orchardReadEvaluations(proof, cursor, transcript, 15u64)?
+  val permutationEvals = orchardReadEvaluations(proof, cursor, transcript, count * 8u64)?
+  val lookupEvals = orchardReadEvaluations(proof, cursor, transcript, count * 15u64)?
+  val evaluations = OrchardPlonkEvaluations(
+    instanceEvals, adviceEvals, fixed, randomEval, sigma, permutationEvals, lookupEvals
+  )
+  Some(OrchardPlonkTranscript(
+    commitments,
+    evaluations,
+    OrchardPlonkChallenges(theta, beta, gamma, y, x)
+  ))
+}
