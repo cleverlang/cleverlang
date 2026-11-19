@@ -1,0 +1,298 @@
+package zeclever
+
+import std.writeAll
+
+enum PeerError {
+  Connect, Send, Receive, Frame, Handshake, EmptyResponse, NotFound, WrongBlock,
+  Block(val reason: DecodeError),
+  Header(val height: U64, val reason: DecodeError)
+}
+
+data PeerMessage(val command: Bytes, val payload: Bytes)
+
+const MainnetMagic: U32 = 0x6427e924u32
+private const ProtocolVersion: U32 = 170190u32
+const FrameHeaderBytes: U64 = 24u64
+const MaxPeerPayload: U64 = 4194304u64
+private const ReadTimeoutNanos: U64 = 15000000000u64
+
+fun peerFrame(command: &Bytes, payload: &Bytes): Bytes
+  requires command.len > 0u64 && command.len <= 12u64 && payload.len <= MaxPeerPayload
+{
+  val checksum = sha256d(payload)
+  var out = Bytes.zeros(FrameHeaderBytes)
+  out.storeLe32(0u64, MainnetMagic)
+  out.sub(4u64, command.len).copyFrom(command)
+  out.storeLe32(16u64, payload.len.truncU32())
+  out.sub(20u64, 4u64).copyFrom(checksum.sub(0u64, 4u64))
+  out.append(payload)
+  out
+}
+
+private fun commandWidth(frame: &Bytes): U64 {
+  var width = 0u64
+  for (i in 0u64 until 12u64) {
+    val byte = frame[4u64 + i]
+    if (byte != 0u8) {
+      if (width != i || byte < 32u8 || byte > 126u8) { return 0u64 }
+      width = width + 1u64
+    }
+  }
+  width
+}
+
+fun peerFrameLength(frame: &Bytes): Result<U64, PeerError> {
+  if (frame.len != FrameHeaderBytes || frame.loadLe32(0u64) != MainnetMagic ||
+      commandWidth(frame) == 0u64) {
+    return Err(PeerError.Frame)
+  }
+  val length = frame.loadLe32(16u64).toU64()
+  if (length > MaxPeerPayload) { return Err(PeerError.Frame) }
+  Ok(length)
+}
+
+private fun sameBytes(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+fun checkPeerWallTime(raw: &Bytes, now: U64): Result<Bool, PeerError> {
+  val checked = checkHeaderWallTime(raw, now)
+  when (checked) {
+    is Err -> Err(PeerError.Block(checked.error))
+    is Ok -> Ok(checked.value)
+  }
+}
+
+fun peerChecksumMatches(frame: &Bytes, payload: &Bytes): Bool {
+  if (frame.len != FrameHeaderBytes) { return false }
+  val checksum = sha256d(payload)
+  sameBytes(frame.sub(20u64, 4u64), checksum.sub(0u64, 4u64))
+}
+
+fun sendPeer(net: &mut Net, handle: U64, command: &Bytes, payload: &Bytes): Bool {
+  val frame = peerFrame(command, payload)
+  writeAll(net, handle, frame) == frame.len
+}
+
+private fun recvPeerBytes(
+  net: &mut Net, clock: &mut Clock, handle: U64, output: &mut Bytes, start: U64
+): Bool {
+  var received = 0u64
+  while (received < output.len) decreases (output.len - received) {
+    val elapsed = clock.now() -% start
+    if (elapsed >= ReadTimeoutNanos) { return false }
+    val remaining = output.len - received
+    val wait = (ReadTimeoutNanos - elapsed + 999999u64) / 1000000u64
+    val size = net.recvTimeout(handle, output.sub(received, remaining), wait)
+    if (size == 0u64 || size > remaining) { return false }
+    received = received + size
+  }
+  true
+}
+
+fun recvPeer(net: &mut Net, clock: &mut Clock, handle: U64): Result<PeerMessage, PeerError> {
+  var frame = Bytes.zeros(FrameHeaderBytes)
+  val start = clock.now()
+  if (!recvPeerBytes(net, clock, handle, frame, start)) { return Err(PeerError.Receive) }
+  val length = peerFrameLength(frame)?
+  var payload = Bytes.zeros(length)
+  if (!recvPeerBytes(net, clock, handle, payload, start)) { return Err(PeerError.Receive) }
+  decodePeerMessage(frame, payload)
+}
+
+fun decodePeerMessage(frame: &Bytes, payload: Bytes): Result<PeerMessage, PeerError> {
+  val width = peerFrameLength(frame)?
+  if (width != payload.len || !peerChecksumMatches(frame, payload)) { return Err(PeerError.Frame) }
+  Ok(PeerMessage(frame.sub(4u64, commandWidth(frame)).toBuf(), payload))
+}
+
+fun versionPayload(time: U64, nonce: U64, services: U64, height: U32): Bytes {
+  // The two legacy network addresses are unspecified.
+  var payload = Bytes.zeros(80u64)
+  payload.storeLe32(0u64, ProtocolVersion)
+  payload.storeLe64(4u64, services)
+  payload.storeLe64(12u64, time)
+  payload.storeLe64(72u64, nonce)
+  val userAgent = b"/ZeClever:0.1/"
+  payload.push(userAgent.len.truncU8())
+  payload.append(userAgent)
+  payload.pushLe32(height)
+  payload.push(0u8) // do not ask for transaction relay
+  payload
+}
+
+fun negotiatePeerVersion(payload: &Bytes, nonce: U64): Result<U32, PeerError> {
+  if (payload.len < 85u64) { return Err(PeerError.Handshake) }
+  val version = payload.loadLe32(0u64)
+  if (version < 170002u32 || version > 0x7fffffffu32 || payload.loadLe64(72u64) == nonce) {
+    return Err(PeerError.Handshake)
+  }
+  Ok(if (version < ProtocolVersion) { version } else { ProtocolVersion })
+}
+
+fun peerHandshake(
+  net: &mut Net, clock: &mut Clock, handle: U64, nonce: U64, services: U64, height: U32
+): Result<U32, PeerError> {
+  val version = versionPayload(clock.wallNow() / 1000000000u64, nonce, services, height)
+  val empty = Bytes()
+  if (!sendPeer(net, handle, b"version", version)) { return Err(PeerError.Send) }
+  var theirVersion = 0u32
+  var acknowledged = false
+  for (attempt in 0u64 until 32u64) {
+    val message = recvPeer(net, clock, handle)?
+    if (sameBytes(message.command, b"version")) {
+      if (theirVersion != 0u32) { return Err(PeerError.Handshake) }
+      theirVersion = negotiatePeerVersion(message.payload, nonce)?
+      if (!sendPeer(net, handle, b"verack", empty)) { return Err(PeerError.Send) }
+    } else if (sameBytes(message.command, b"verack")) {
+      if (message.payload.len != 0u64 || acknowledged) { return Err(PeerError.Handshake) }
+      acknowledged = true
+    } else if (sameBytes(message.command, b"ping") && message.payload.len == 8u64) {
+      if (!sendPeer(net, handle, b"pong", message.payload)) { return Err(PeerError.Send) }
+    } else if (sameBytes(message.command, b"reject")) {
+      return Err(PeerError.Handshake)
+    }
+    if (theirVersion != 0u32 && acknowledged) {
+      return Ok(theirVersion)
+    }
+  }
+  Err(PeerError.Handshake)
+}
+
+private fun requestHeaders(
+  net: &mut Net, clock: &mut Clock, handle: U64, version: U32, locator: &Array<U8, 32>
+): Result<Bytes, PeerError> {
+  var request = Bytes.withCapacity(69u64)
+  request.pushLe32(version)
+  request.push(1u8)
+  request.append(locator.sub(0u64, 32u64))
+  for (i in 0u64 until 32u64) { request.push(0u8) }
+  requestPeer(net, clock, handle, b"getheaders", request, b"headers")
+}
+
+fun requestPeer(
+  net: &mut Net, clock: &mut Clock, handle: U64, command: &Bytes, payload: &Bytes, answer: &Bytes
+): Result<Bytes, PeerError> {
+  if (!sendPeer(net, handle, command, payload)) { return Err(PeerError.Send) }
+  for (attempt in 0u64 until 64u64) {
+    val message = recvPeer(net, clock, handle)?
+    if (sameBytes(message.command, answer)) { return Ok(message.payload.share()) }
+    if (sameBytes(message.command, b"notfound")) { return Err(PeerError.NotFound) }
+    if (sameBytes(message.command, b"ping") && message.payload.len == 8u64) {
+      if (!sendPeer(net, handle, b"pong", message.payload)) { return Err(PeerError.Send) }
+    } else if (sameBytes(message.command, b"reject")) {
+      return Err(PeerError.Frame)
+    }
+  }
+  Err(PeerError.Receive)
+}
+
+private fun checkPeerHeader(
+  raw: &Bytes, tip: &Array<U8, 32>, times: &mut Array<U32, 113>,
+  targets: &mut Array<U64, 452>, height: U64
+): Result<Array<U8, 32>, DecodeError> {
+  if (!equalHash(tip.sub(0u64, 32u64), raw.sub(4u64, 32u64))) {
+    return Err(DecodeError.HeaderLink)
+  }
+  val hash = verifyHeader(raw)?
+  val available = if (height < ContextSize) { height } else { ContextSize }
+  val checked = checkHeaderContext(raw, times, targets, height, available)?
+  Ok(hash)
+}
+
+private fun fetchFromPeer(
+  net: &mut Net, clock: &mut Clock, out: &mut Out, handle: U64, nonce: U64, wanted: U64
+): Result<U64, PeerError> {
+  val version = peerHandshake(net, clock, handle, nonce, 0u64, 0u32)?
+  var tip = MainnetGenesis
+  var times: Array<U32, 113> = [0u32; 113]
+  times[0u64] = 1477641360u32 // pinned mainnet genesis timestamp
+  var targets: Array<U64, 452> = [0u64; 452]
+  val seeded = addDifficultyTarget(targets, 0u64, PowLimitBits)
+  when (seeded) {
+    is Err -> { return Err(PeerError.Header(0u64, seeded.error)) }
+    is Ok -> {}
+  }
+
+  var fetched = 0u64
+  while (fetched < wanted) decreases (wanted - fetched) {
+    val payload = requestHeaders(net, clock, handle, version, tip)?
+    var cursor = 0u64
+    val length = compactSize(payload, cursor)
+    val count = when (length) {
+      is Err -> { return Err(PeerError.Frame) }
+      is Ok -> length.value
+    }
+    if (count == 0u64) { return Err(PeerError.EmptyResponse) }
+    // Every mainnet entry has a fixed header and a trailing zero transaction count.
+    if (count > 2000u64 || payload.len - cursor != count * (HeaderBytes + 1u64)) {
+      return Err(PeerError.Frame)
+    }
+    val need = wanted - fetched
+    val now = clock.wallNow() / 1000000000u64
+    for (i in 0u64 until count) {
+      val p = cursor + i * (HeaderBytes + 1u64)
+      if (payload[p + HeaderBytes] != 0u8) { return Err(PeerError.Frame) }
+      if (i < need) {
+        val height = fetched + 1u64
+        val onTime = checkPeerWallTime(payload.sub(p, HeaderBytes), now)?
+        val checked = checkPeerHeader(payload.sub(p, HeaderBytes), tip, times, targets, height)
+        when (checked) {
+          is Err -> { return Err(PeerError.Header(height, checked.error)) }
+          is Ok -> { tip = checked.value }
+        }
+        out.write(payload.sub(p, HeaderBytes))
+        fetched = fetched + 1u64
+      }
+    }
+  }
+  Ok(fetched)
+}
+
+fun fetchMainnetHeaders(
+  net: &mut Net, clock: &mut Clock, out: &mut Out,
+  host: &Bytes, port: U64, nonce: U64, count: U64
+): Result<U64, PeerError> {
+  val handle = net.connectTimeout(host, port, 6000u64)
+  if (handle == 0u64) { return Err(PeerError.Connect) }
+  val result = fetchFromPeer(net, clock, out, handle, nonce, count)
+  net.close(handle)
+  result
+}
+
+private fun fetchBlockFromPeer(
+  net: &mut Net, clock: &mut Clock, handle: U64, nonce: U64, hash: &Bytes
+): Result<Bytes, PeerError> {
+  val version = peerHandshake(net, clock, handle, nonce, 0u64, 0u32)?
+  var request = Bytes.withCapacity(37u64)
+  request.push(1u8)
+  request.pushLe32(2u32) // MSG_BLOCK
+  request.append(hash)
+  val block = requestPeer(net, clock, handle, b"getdata", request, b"block")?
+  val onTime = checkPeerWallTime(block, clock.wallNow() / 1000000000u64)?
+  val checked = verifyBlock(block)
+  when (checked) {
+    is Err -> Err(PeerError.Block(checked.error))
+    is Ok -> {
+      val received = checked.value.hash
+      if (!equalHash(hash, received.sub(0u64, 32u64))) { return Err(PeerError.WrongBlock) }
+      Ok(block)
+    }
+  }
+}
+
+fun fetchMainnetBlock(
+  net: &mut Net, clock: &mut Clock, host: &Bytes, port: U64, nonce: U64, hash: &Bytes
+): Result<Bytes, PeerError>
+  requires hash.len == 32u64
+{
+  val handle = net.connectTimeout(host, port, 6000u64)
+  if (handle == 0u64) { return Err(PeerError.Connect) }
+  val result = fetchBlockFromPeer(net, clock, handle, nonce, hash)
+  net.close(handle)
+  result
+}
