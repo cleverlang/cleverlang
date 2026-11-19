@@ -1,0 +1,258 @@
+package zeclever
+
+import std.*
+import crypto.sha256_init
+import crypto.sha256_update
+import crypto.sha256_final
+
+data LedgerAudit(
+  val canonical: AccountingReplay, val receipt: Array<U8, 32>,
+  val transparent: Array<U8, 32>, val nullifiers: Array<U8, 32>,
+  val notes: Array<U8, 32>, val chain: Array<U8, 32>
+)
+
+private fun auditStart(domain: &Bytes): Array<U8, 104> {
+  var ctx: Array<U8, 104> = [0; 104]
+  sha256_init(ctx)
+  sha256_update(ctx, domain)
+  val separator: Array<U8, 1> = [0]
+  sha256_update(ctx, separator.sub(0u64, 1u64))
+  ctx
+}
+
+private fun auditFinish(ctx: &Array<U8, 104>): Array<U8, 32> {
+  var digest: Array<U8, 32> = [0; 32]
+  sha256_final(ctx, digest)
+  digest
+}
+
+private fun compareAuditWord(a: U64, b: U64, rest: Bool): Bool =
+  a < b || (a == b && rest)
+
+private fun auditWordPair(a: U64, b: U64): U128 = (a.toU128() << 64u32) | b.toU128()
+
+law audit_word_order_matches_packed(a: U64, b: U64, c: U64, d: U64, rest: Bool):
+  compareAuditWord(a, c, compareAuditWord(b, d, rest)) ==
+  (auditWordPair(a, b) < auditWordPair(c, d) ||
+      (auditWordPair(a, b) == auditWordPair(c, d) && rest))
+  proof by bv
+
+private fun auditOutpointLess(a: &Outpoint, b: &Outpoint): Bool =
+  compareAuditWord(a.a, b.a, compareAuditWord(a.b, b.b,
+    compareAuditWord(a.c, b.c, compareAuditWord(a.d, b.d, a.index < b.index))))
+
+private fun auditNoteLess(a: &NoteHash, b: &NoteHash): Bool =
+  compareAuditWord(a.a, b.a, compareAuditWord(a.b, b.b,
+    compareAuditWord(a.c, b.c, a.d < b.d)))
+
+private fun auditNullifierLess(a: &PoolNullifier, b: &PoolNullifier): Bool =
+  a.pool < b.pool || (a.pool == b.pool && auditNoteLess(a.hash, b.hash))
+
+private fun auditTransparent(view: &HashMap<Outpoint, Coin>): Result<Array<U8, 32>, DecodeError> {
+  var ctx = auditStart(b"ZeClever/ledger-v1/transparent")
+  var keys = view.keyList()
+  keys.sortUnstableBy { a, b -> auditOutpointLess(a, b) }
+  var row = Bytes.withCapacity(61u64)
+  row.pushLe64(keys.len)
+  sha256_update(ctx, row)
+  for (i in 0u64 until keys.len) {
+    val key = keys[i]
+    val coin = view.get(key) ?: return Err(DecodeError.Journal)
+    row.clear()
+    row.pushLe64(key.a)
+    row.pushLe64(key.b)
+    row.pushLe64(key.c)
+    row.pushLe64(key.d)
+    row.pushLe32(key.index)
+    row.pushLe64(coin.value)
+    row.pushLe64(coin.height)
+    row.push(if (coin.coinbase) { 1u8 } else { 0u8 })
+    row.pushLe64(coin.script.len)
+    sha256_update(ctx, row)
+    sha256_update(ctx, coin.script)
+  }
+  Ok(auditFinish(ctx))
+}
+
+private fun auditNullifiers(set: &HashSet<PoolNullifier>): Array<U8, 32> {
+  var ctx = auditStart(b"ZeClever/ledger-v1/nullifiers")
+  var keys = set.toBuf()
+  keys.sortUnstableBy { a, b -> auditNullifierLess(a, b) }
+  var row = Bytes.withCapacity(33u64)
+  row.pushLe64(keys.len)
+  sha256_update(ctx, row)
+  for (i in 0u64 until keys.len) {
+    val key = keys[i]
+    row.clear()
+    row.push(key.pool)
+    appendNoteHash(row, key.hash)
+    sha256_update(ctx, row)
+  }
+  auditFinish(ctx)
+}
+
+private fun auditFrontier(row: &mut Buf<U8>, frontier: &NoteFrontier) {
+  row.pushLe64(frontier.count)
+  row.pushLe64(frontier.subtrees.len)
+  row.append(frontier.subtrees)
+}
+
+private fun auditFinalPool(ctx: &mut Array<U8, 104>, pool: &FinalNotePool, id: U8) {
+  var keys = pool.anchors.toBuf()
+  keys.sortUnstableBy { a, b -> auditNoteLess(a, b) }
+  var row = Bytes()
+  row.push(id)
+  appendNoteHash(row, pool.tip.root)
+  auditFrontier(row, pool.tip.frontier)
+  row.pushLe64(keys.len)
+  sha256_update(ctx, row)
+  for (i in 0u64 until keys.len) {
+    row.clear()
+    appendNoteHash(row, keys[i])
+    sha256_update(ctx, row)
+  }
+}
+
+private fun auditNotes(state: &ShieldedState): Result<Array<U8, 32>, DecodeError> {
+  var ctx = auditStart(b"ZeClever/ledger-v1/notes")
+  var keys = state.sproutAnchors.keyList()
+  keys.sortUnstableBy { a, b -> auditNoteLess(a, b) }
+  var row = Bytes()
+  row.push(SproutPool)
+  appendNoteHash(row, noteRoot(state.sproutTree, state.sprout))
+  auditFrontier(row, state.sprout)
+  row.pushLe64(keys.len)
+  sha256_update(ctx, row)
+  for (i in 0u64 until keys.len) {
+    val key = keys[i]
+    val frontier = state.sproutAnchors.get(key) ?: return Err(DecodeError.Journal)
+    row.clear()
+    appendNoteHash(row, key)
+    auditFrontier(row, frontier)
+    sha256_update(ctx, row)
+  }
+  auditFinalPool(ctx, state.sapling, SaplingPool)
+  auditFinalPool(ctx, state.orchard, OrchardPool)
+  auditFinalPool(ctx, state.ironwood, IronwoodPool)
+  Ok(auditFinish(ctx))
+}
+
+private fun auditHistoryPoint(out: &mut Buf<U8>, point: &HistoryPoint) {
+  out.pushLe64(point.height)
+  out.pushLe32(point.time)
+  out.pushLe32(point.bits)
+  appendNoteHash(out, point.sapling)
+  appendNoteHash(out, point.orchard)
+  appendNoteHash(out, point.ironwood)
+}
+
+private fun auditHistoryNode(out: &mut Buf<U8>, node: &HistoryNode) {
+  appendNoteHash(out, node.commitment)
+  auditHistoryPoint(out, node.first)
+  auditHistoryPoint(out, node.last)
+  for (i in 0u64 until 4u64) { out.pushLe64(node.work[i]) }
+  out.pushLe64(node.counts.sapling)
+  out.pushLe64(node.counts.orchard)
+  out.pushLe64(node.counts.ironwood)
+}
+
+private fun auditChain(chain: &AccountingChain, work: &Array<U64, 5>): Array<U8, 32> {
+  var ctx = auditStart(b"ZeClever/ledger-v1/chain")
+  var row = Bytes()
+  val height = chain.position.height
+  val tip = chain.position.tip
+  val totals = chain.position.monetary.share()
+  val fees = chain.position.fees
+  row.pushLe64(height)
+  row.append(tip.sub(0u64, 32u64))
+  for (i in 0u64 until 5u64) { row.pushLe64(work[i]) }
+  row.pushLe64(fees.truncU64())
+  row.pushLe64((fees >> 64u32).truncU64())
+  for (i in 0u64 until 6u64) { row.pushLe64(totals.balances[i]) }
+  row.pushLe64(totals.nsm)
+  val window = if (height < ContextSize) { height } else { ContextSize }
+  row.pushLe64(window)
+  sha256_update(ctx, row)
+  for (h in height - window until height) {
+    val slot = h % ContextSize
+    row.clear()
+    row.pushLe32(chain.times[slot])
+    for (i in 0u64 until 4u64) { row.pushLe64(chain.targets[4u64 * slot + i]) }
+    sha256_update(ctx, row)
+  }
+  val peaks = chain.position.history.peaks.len
+  row.clear()
+  row.pushLe64(peaks)
+  sha256_update(ctx, row)
+  for (i in 0u64 until peaks) {
+    val peak = chain.position.history.peaks[i]
+    row.clear()
+    auditHistoryNode(row, peak.node)
+    auditHistoryNode(row, peak.prefix)
+    sha256_update(ctx, row)
+  }
+  auditFinish(ctx)
+}
+
+fun auditLedger(chain: &AccountingChain, work: &Array<U64, 5>): Result<LedgerAudit, DecodeError> {
+  val transparent = auditTransparent(chain.view)?
+  val nullifiers = auditNullifiers(chain.shielded.nullifiers)
+  val notes = auditNotes(chain.shielded)?
+  val context = auditChain(chain, work)
+  var ctx = auditStart(b"ZeClever/ledger-v1")
+  sha256_update(ctx, transparent.sub(0u64, 32u64))
+  sha256_update(ctx, nullifiers.sub(0u64, 32u64))
+  sha256_update(ctx, notes.sub(0u64, 32u64))
+  sha256_update(ctx, context.sub(0u64, 32u64))
+  Ok(LedgerAudit(
+    accountingSummary(chain),
+    auditFinish(ctx),
+    transparent,
+    nullifiers,
+    notes,
+    context
+  ))
+}
+
+private fun seedAuditLedger(chain: &mut AccountingChain, backwards: Bool) {
+  for (i in 0u64 until 12u64) {
+    val n = if (backwards) { 11u64 - i } else { i }
+    val key = Outpoint(n % 2u64, 0u64, 0u64, n % 3u64, n.truncU32())
+    chain.view.set(key, Coin(1000u64 + n, n, n % 2u64 == 0u64, b"\x51"))
+    val note = NoteHash(0u64, n % 3u64, n, 0u64)
+    val added = chain.shielded.nullifiers.add(PoolNullifier((n % 4u64).truncU8(), note))
+    val anchor = chain.shielded.sapling.anchors.add(note)
+  }
+}
+
+fun ledgerAuditVectors(): Bool {
+  var forward = newAccountingChain(1u64, 2u64)
+  var backwards = newAccountingChain(91u64, 37u64)
+  seedAuditLedger(forward, false)
+  seedAuditLedger(backwards, true)
+  val work: Array<U64, 5> = [0; 5]
+  val before = auditLedger(forward, work).ok() ?: return false
+  val reordered = auditLedger(backwards, work).ok() ?: return false
+  if (before.receipt != reordered.receipt) { return false }
+
+  backwards.view.set(Outpoint(0u64, 0u64, 0u64, 0u64, 0u32),
+    Coin(1000u64, 0u64, true, b"\x52"))
+  val script = auditLedger(backwards, work).ok() ?: return false
+  if (script.receipt == before.receipt || script.transparent == before.transparent ||
+      script.nullifiers != before.nullifiers || script.notes != before.notes ||
+      script.chain != before.chain) { return false }
+
+  val old = PoolNullifier(0u8, NoteHash(0u64, 0u64, 0u64, 0u64))
+  val removed = backwards.shielded.nullifiers.remove(old)
+  val inserted = backwards.shielded.nullifiers.add(PoolNullifier(1u8, old.hash))
+  val pool = auditLedger(backwards, work).ok() ?: return false
+  if (pool.receipt == script.receipt || pool.nullifiers == script.nullifiers ||
+      pool.transparent != script.transparent || pool.notes != script.notes ||
+      pool.chain != script.chain) { return false }
+
+  val anchor = backwards.shielded.sapling.anchors.add(NoteHash(7u64, 1u64, 2u64, 3u64))
+  val anchored = auditLedger(backwards, work).ok() ?: return false
+  anchored.receipt != pool.receipt && anchored.notes != pool.notes &&
+    anchored.transparent == pool.transparent && anchored.nullifiers == pool.nullifiers &&
+    anchored.chain == pool.chain
+}
