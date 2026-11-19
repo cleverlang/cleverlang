@@ -1,0 +1,776 @@
+package zeclever
+
+import std.*
+
+private const MaxInboundPeers: U64 = 16u64
+private const IoChunk: U64 = 65536u64
+private const ResponseBudget: U64 = 4194304u64
+private const PeerDeadline: U64 = 15000000000u64
+private const PeerIdle: U64 = 120000000000u64
+private const PollInterval: U64 = 2000000000u64
+private const RetryAcrossSources: U64 = 250000000u64
+private const SourceWithoutProgress: U64 = 8000000000u64
+private const MaxQuietRotation: U64 = 120000000000u64
+const MaxUpstreamPeers: U64 = 16u64
+
+private fun nextUpstream(selected: U64, count: U64): U64 =
+  if (selected + 1u64 < count) { selected + 1u64 } else { 0u64 }
+
+law upstream_rotation_in_range(selected: U64, count: U64):
+  count == 0u64 || count > MaxUpstreamPeers || selected >= count ||
+  (nextUpstream(selected, count) < count &&
+      (count == 1u64 || nextUpstream(selected, count) != selected))
+  proof by bv
+
+private data LivePeer(
+  val handle: U64, val nonce: U64, val version: U32, val ack: Bool, val opened: U64, val seen: U64,
+  val head: Bytes, val body: Bytes, val received: U64, val frameSince: U64,
+  val output: Bytes, val sent: U64, val continuation: U64?
+)
+
+private enum FollowPhase { Idle, Headers, Blocks }
+private enum BlockReply { Waiting, Missing, Found(val raw: Bytes) }
+private data FollowRequest(
+  val phase: FollowPhase, val hashes: Buf<IndexedHeaderHash>, val next: U64,
+  val cursor: IndexedHeaderHash?, val since: U64, val window: U64,
+  val replies: Buf<BlockReply>, val left: U64
+)
+
+private fun idleFollow(now: U64): FollowRequest =
+  FollowRequest(FollowPhase.Idle, Buf<IndexedHeaderHash>(), 0u64, None, now,
+    MaxBlockBatch, Buf<BlockReply>(), 0u64)
+
+private fun backOffFollow(pending: &mut FollowRequest) {
+  if (pending.phase is FollowPhase.Blocks && pending.replies.len > 1u64) {
+    pending = pending.copy(window = 1u64)
+  }
+}
+
+private fun startLivePeer(handle: U64, nonce: U64, now: U64, time: U64, blocks: U64): LivePeer {
+  val height = if (blocks == 0u64) { 0u32 } else { (blocks - 1u64).truncU32() }
+  val version = versionPayload(time, nonce, if (blocks == 0u64) { 0u64 } else { 1u64 }, height)
+  LivePeer(handle, nonce, 0u32, false, now, now, Bytes.zeros(FrameHeaderBytes), Bytes(), 0u64, now,
+    peerFrame(b"version", version), 0u64, None)
+}
+
+private fun enqueueLive(peer: &mut LivePeer, command: &Bytes, payload: &Bytes) {
+  peer.output.append(peerFrame(command, payload))
+}
+
+private fun liveHandshakeDone(peer: &LivePeer): Bool = peer.version != 0u32 && peer.ack
+
+// Return true when the message was consumed by the handshake or ping handling.
+private fun handleLiveControl(peer: &mut LivePeer, message: &PeerMessage): Result<Bool, PeerError> {
+  if (commandIs(message, b"ping") && message.payload.len == 8u64) {
+    enqueueLive(peer, b"pong", message.payload)
+    return Ok(true)
+  }
+  if (commandIs(message, b"version")) {
+    if (peer.version != 0u32) { return Err(PeerError.Handshake) }
+    val version = negotiatePeerVersion(message.payload, peer.nonce)?
+    peer = peer.copy(version = version)
+    enqueueLive(peer, b"verack", Bytes())
+    return Ok(true)
+  }
+  if (commandIs(message, b"verack")) {
+    if (message.payload.len != 0u64 || peer.ack) { return Err(PeerError.Handshake) }
+    peer = peer.copy(ack = true)
+    return Ok(true)
+  }
+  Ok(!liveHandshakeDone(peer))
+}
+
+private fun advanceFrameBytes(received: U64, got: U64): U64 = received + got
+
+law live_frame_chunk_advances_within_payload(received: U64, got: U64, payload: U64):
+  payload > MaxPeerPayload || received < FrameHeaderBytes ||
+  received > FrameHeaderBytes + payload || got == 0u64 ||
+  got > FrameHeaderBytes + payload - received ||
+  (received < advanceFrameBytes(received, got) &&
+      advanceFrameBytes(received, got) <= FrameHeaderBytes + payload)
+  proof by bv
+
+private fun readLiveMessage(
+  net: &mut Net, peer: &mut LivePeer, now: U64
+): Result<PeerMessage?, PeerError> {
+  var at = peer.received
+  if (at < FrameHeaderBytes) {
+    val left = FrameHeaderBytes - at
+    val got = net.recv(peer.handle, peer.head.sub(at, left))
+    if (got == netAgain) { return Ok(None) }
+    if (got == 0u64 || got > left) { return Err(PeerError.Receive) }
+    val started = if (at == 0u64) { now } else { peer.frameSince }
+    at = advanceFrameBytes(at, got)
+    peer = peer.copy(received = at, frameSince = started)
+    if (at < FrameHeaderBytes) { return Ok(None) }
+    val width = peerFrameLength(peer.head)?
+    peer = peer.copy(body = Bytes.zeros(width))
+  }
+  val filled = at - FrameHeaderBytes
+  if (filled < peer.body.len) {
+    val left = peer.body.len - filled
+    val width = if (left < IoChunk) { left } else { IoChunk }
+    val got = net.recv(peer.handle, peer.body.sub(filled, width))
+    if (got == netAgain) { return Ok(None) }
+    if (got == 0u64 || got > width) { return Err(PeerError.Receive) }
+    at = advanceFrameBytes(at, got)
+    peer = peer.copy(received = at)
+    if (at - FrameHeaderBytes < peer.body.len) { return Ok(None) }
+  }
+  val body = peer.body.share()
+  val message = decodePeerMessage(peer.head, body)?
+  peer = peer.copy(received = 0u64, seen = now, body = Bytes())
+  Ok(Some(message))
+}
+
+private fun advanceLiveOutput(net: &mut Net, peer: &mut LivePeer): Bool {
+  val left = peer.output.len - peer.sent
+  if (left == 0u64) { return true }
+  val width = if (left < IoChunk) { left } else { IoChunk }
+  val got = net.send(peer.handle, peer.output.sub(peer.sent, width))
+  if (got == netAgain) { return true }
+  if (got == 0u64 || got > width) { return false }
+  if (got == left) { peer = peer.copy(output = Bytes(), sent = 0u64) }
+  else { peer = peer.copy(sent = peer.sent + got) }
+  true
+}
+
+private fun watchLive(net: &mut Net, poller: U64, peer: &LivePeer): Bool =
+  net.watch(poller, peer.handle, if (peer.output.len == 0u64) { 1u64 } else { 2u64 }) != fsFail
+
+private fun liveExpired(peer: &LivePeer, now: U64): Bool =
+  (!liveHandshakeDone(peer) && now -% peer.opened >= PeerDeadline) ||
+  (peer.received != 0u64 && now -% peer.frameSince >= PeerDeadline) ||
+  now -% peer.seen >= PeerIdle
+
+private fun serveLiveInventory(
+  peer: &mut LivePeer, fs: &mut Fs, log: &Log, archive: &ForkArchive, request: &Bytes
+): Result<Bool, PeerError> {
+  var at = 0u64
+  val count = compactSize(request, at).ok() ?: return Err(PeerError.Frame)
+  if (count > InventoryLimit || request.len - at != count * 36u64) { return Err(PeerError.Frame) }
+  var missing = Bytes()
+  var raw = Bytes()
+  var sentBlocks = 0u64
+  for (i in 0u64 until count) {
+    val item = at + i * 36u64
+    val id = if (request.loadLe32(item) == MsgBlock && sentBlocks < 16u64) {
+      archive.index.byHash.get(indexedHeaderHash(request, item + 4u64))
+    } else { None }
+    var sent = false
+    if (id != null) {
+      val read = readPeerBlock(fs, log, archive.offsets, id, raw)?
+      if (peer.output.len <= ResponseBudget &&
+          raw.len + FrameHeaderBytes <= ResponseBudget - peer.output.len) {
+        enqueueLive(peer, b"block", raw)
+        if (peer.continuation == Some(id)) {
+          val tip = tipBlockInventory(archive.index)
+          enqueueLive(peer, b"inv", tip)
+          peer = peer.copy(continuation = None)
+        }
+        sentBlocks = sentBlocks + 1u64
+        sent = true
+      } else {
+        sentBlocks = 16u64
+      }
+    }
+    if (!sent) { missing.append(request.sub(item, 36u64)) }
+  }
+  if (missing.len != 0u64) {
+    var reply = Bytes()
+    appendCompactSize(reply, missing.len / 36u64)
+    reply.append(missing)
+    enqueueLive(peer, b"notfound", reply)
+  }
+  Ok(true)
+}
+
+private fun liveInbound(
+  peer: &mut LivePeer, message: &PeerMessage, fs: &mut Fs, log: &Log, archive: &ForkArchive,
+  chain: &Buf<U64>
+): Result<Bool, PeerError> {
+  val control = handleLiveControl(peer, message)?
+  if (!control) {
+    if (commandIs(message, b"getheaders")) {
+      val reply = peerHeaders(fs, log, archive, chain, message.payload)?
+      enqueueLive(peer, b"headers", reply)
+    } else if (commandIs(message, b"getblocks")) {
+      val reply = peerBlockInventory(archive.index, chain, message.payload)?
+      if (reply.payload.len != 0u64) { enqueueLive(peer, b"inv", reply.payload) }
+      if (reply.continuation != null) { peer = peer.copy(continuation = reply.continuation) }
+    } else if (commandIs(message, b"getdata")) {
+      val served = serveLiveInventory(peer, fs, log, archive, message.payload)?
+    }
+  }
+  Ok(true)
+}
+
+private fun followHeaderSlot(next: U64, slot: U64): U64 = next + slot
+
+law follow_reply_slot_in_range(next: U64, count: U64, slot: U64):
+  next > HeaderBatch || count > HeaderBatch - next ||
+  slot >= count || followHeaderSlot(next, slot) < HeaderBatch
+  proof by bv
+
+private fun blockRequests(
+  peer: &mut LivePeer, pending: &mut FollowRequest, start: U64, now: U64
+) {
+  val remaining = pending.hashes.len - start
+  val count = if (remaining < pending.window) { remaining } else { pending.window }
+  var request = Bytes.withCapacity(1u64 + 36u64 * count)
+  var replies = Buf<BlockReply>.withCapacity(count)
+  appendCompactSize(request, count)
+  for (i in 0u64 until count) {
+    request.pushLe32(MsgBlock)
+    appendIndexedHeaderHash(request, pending.hashes[followHeaderSlot(start, i)])
+    replies.push(BlockReply.Waiting)
+  }
+  pending = pending.copy(phase = FollowPhase.Blocks, next = start, since = now,
+    replies = replies.share(), left = count)
+  enqueueLive(peer, b"getdata", request)
+}
+
+private fun replySlot(pending: &FollowRequest, hash: IndexedHeaderHash): U64? {
+  for (i in 0u64 until pending.replies.len) {
+    if (pending.hashes[followHeaderSlot(pending.next, i)] == hash) { return Some(i) }
+  }
+  None
+}
+
+private fun receiveFollowBlock(
+  pending: &mut FollowRequest, raw: Bytes, now: U64
+): Result<Bool, PeerError> {
+  if (raw.len <= HeaderBytes || raw.len > MaxTransactionBytes) { return Err(PeerError.Frame) }
+  val digest = sha256d(raw.sub(0u64, HeaderBytes))
+  val hash = indexedHeaderHash(digest.sub(0u64, 32u64), 0u64)
+  val slot = replySlot(pending, hash) ?: return Err(PeerError.WrongBlock)
+  val previous = pending.replies[slot].share()
+  if (!(previous is BlockReply.Waiting)) { return Err(PeerError.WrongBlock) }
+  pending.replies[slot] = BlockReply.Found(raw)
+  pending = pending.copy(left = pending.left - 1u64, since = now)
+  Ok(pending.left == 0u64)
+}
+
+private fun receiveFollowMissing(
+  pending: &mut FollowRequest, payload: &Bytes, now: U64
+): Result<Bool, PeerError> {
+  var cursor = 0u64
+  val count = compactSize(payload, cursor).ok() ?: return Err(PeerError.Frame)
+  if (count == 0u64 || count > pending.left || payload.len - cursor != 36u64 * count) {
+    return Err(PeerError.Frame)
+  }
+  for (i in 0u64 until count) {
+    val at = cursor + 36u64 * i
+    if (payload.loadLe32(at) != MsgBlock) { return Err(PeerError.Frame) }
+    val slot =
+      replySlot(pending, indexedHeaderHash(payload, at + 4u64)) ?: return Err(PeerError.Frame)
+    val previous = pending.replies[slot].share()
+    if (!(previous is BlockReply.Waiting)) { return Err(PeerError.Frame) }
+    pending.replies[slot] = BlockReply.Missing
+  }
+  pending = pending.copy(left = pending.left - count, since = now)
+  Ok(pending.left == 0u64)
+}
+
+private fun queueFollow(
+  peer: &mut LivePeer, pending: &mut FollowRequest, index: &HeaderIndex, chain: &Buf<U64>, now: U64
+) {
+  if (chain.len == 0u64) {
+    val genesis = indexedHeaderHash(MainnetGenesis.sub(0u64, 32u64), 0u64)
+    var hashes = Buf<IndexedHeaderHash>()
+    hashes.push(genesis)
+    pending = pending.copy(hashes = hashes.share(), cursor = None)
+    blockRequests(peer, pending, 0u64, now)
+    return
+  }
+  var locators = Buf<IndexedHeaderHash>()
+  val prior = pending.cursor
+  val tip = index.entries[chain[chain.len - 1u64]].hash
+  if (prior != null) {
+    val hash: IndexedHeaderHash = prior
+    if (hash != tip) { locators.push(hash) }
+  }
+  var height = chain.len - 1u64
+  var distance = 1u64
+  for (i in 0u64 until LocatorLimit - 1u64) {
+    locators.push(index.entries[chain[height]].hash)
+    if (height == 0u64) { break }
+    height = if (distance < height) { height - distance } else { 0u64 }
+    if (i >= 9u64) { distance = distance * 2u64 }
+  }
+  var request = Bytes()
+  request.pushLe32(peer.version)
+  appendCompactSize(request, locators.len)
+  for (i in 0u64 until locators.len) { appendIndexedHeaderHash(request, locators[i]) }
+  request.append(Bytes.zeros(32u64))
+  enqueueLive(peer, b"getheaders", request)
+  pending = pending.copy(phase = FollowPhase.Headers, since = now)
+}
+
+private fun followHeaders(
+  message: &Bytes, index: &HeaderIndex, pending: &FollowRequest, wallSeconds: U64
+): Result<Buf<IndexedHeaderHash>, PeerError> {
+  var at = 0u64
+  val count = compactSize(message, at).ok() ?: return Err(PeerError.Frame)
+  if (count > HeaderBatch || message.len - at != count * (HeaderBytes + 1u64)) {
+    return Err(PeerError.Frame)
+  }
+  var hashes = Buf<IndexedHeaderHash>.withCapacity(count)
+  for (i in 0u64 until count) {
+    val offset = at + i * (HeaderBytes + 1u64)
+    if (message[offset + HeaderBytes] != 0u8) { return Err(PeerError.Frame) }
+    val parent = indexedHeaderHash(message, offset + 4u64)
+    if (i == 0u64) {
+      if (index.byHash.get(parent) == null) { return Err(PeerError.Frame) }
+    } else if (hashes[i - 1u64] != parent) { return Err(PeerError.Frame) }
+    if (!blockTimeWithinClock(message.loadLe32(offset + 100u64), wallSeconds)) {
+      if (hashes.len == 0u64) { return Err(PeerError.Block(DecodeError.FutureBlockTime)) }
+      break
+    }
+    val digest = sha256d(message.sub(offset, HeaderBytes))
+    hashes.push(indexedHeaderHash(digest.sub(0u64, 32u64), 0u64))
+  }
+  val prior = pending.cursor
+  if (hashes.len != 0u64 && prior != null) {
+    val hash: IndexedHeaderHash = prior
+    if (hash == hashes[hashes.len - 1u64]) { return Err(PeerError.Frame) }
+  }
+  Ok(hashes)
+}
+
+private fun followNext(
+  peer: &mut LivePeer, pending: &mut FollowRequest, index: &HeaderIndex, chain: &Buf<U64>, now: U64
+) {
+  var next = pending.next
+  for (i in next until pending.hashes.len) {
+    val hash = pending.hashes[i]
+    if (index.byHash.get(hash) == null) {
+      blockRequests(peer, pending, i, now)
+      return
+    }
+    next = i + 1u64
+  }
+  val cursor = if (next == 0u64) { None } else { Some(pending.hashes[next - 1u64]) }
+  pending = pending.copy(phase = FollowPhase.Idle, hashes = Buf<IndexedHeaderHash>(),
+    next = 0u64, cursor = cursor, since = now, replies = Buf<BlockReply>(), left = 0u64)
+  queueFollow(peer, pending, index, chain, now)
+}
+
+private fun advanceLiveChain(chain: &mut Buf<U64>, index: &HeaderIndex): Result<Bool, PeerError> {
+  val tip = index.best ?: return Err(PeerError.Block(DecodeError.Journal))
+  if (chain.len == 0u64) { chain.push(tip); return Ok(true) }
+  val old = chain[chain.len - 1u64]
+  if (old == tip) { return Ok(false) }
+  if (index.entries[tip].parent == Some(old)) { chain.push(tip); return Ok(true) }
+  val fork = findHeaderFork(index, old, tip) ?: return Err(PeerError.Block(DecodeError.Journal))
+  chain.truncate(chain.len - fork.disconnect)
+  for (i in 0u64 until fork.connect.len) { chain.push(fork.connect[i]) }
+  Ok(true)
+}
+
+private fun finishFollowBatch(
+  peer: &mut LivePeer, pending: &mut FollowRequest, chain: &mut Buf<U64>,
+  fs: &mut Fs, log: &mut Log, archive: &mut ForkArchive, k0: U64, k1: U64, now: U64, wallSeconds: U64
+): Result<Bool, PeerError> {
+  var blocks = Buf<Bytes>.withCapacity(pending.replies.len)
+  for (i in 0u64 until pending.replies.len) {
+    val reply = pending.replies[i].share()
+    if (reply is BlockReply.Found) {
+      val onTime = checkPeerWallTime(reply.raw, wallSeconds)?
+      blocks.push(reply.raw.share())
+    }
+    else { break }
+  }
+  val missing = blocks.len < pending.replies.len
+  if (missing && pending.replies.len == 1u64) { return Err(PeerError.NotFound) }
+  var changed = false
+  if (blocks.len != 0u64) {
+    val result = archiveForkBatch(fs, log, archive, blocks, k0, k1)
+    // An alternate run may have committed a valid prefix before a later
+    // candidate failed. Keep the serving path in sync with that durable prefix.
+    if (archive.index.best != null) { changed = advanceLiveChain(chain, archive.index)? }
+    if (result is Err) { return Err(PeerError.Block(result.error)) }
+  }
+  val window = if (missing) { 1u64 } else { pending.window }
+  pending = pending.copy(next = pending.next + blocks.len, window = window,
+    replies = Buf<BlockReply>(), left = 0u64)
+  followNext(peer, pending, archive.index, chain, now)
+  Ok(changed)
+}
+
+private fun liveOutbound(
+  peer: &mut LivePeer, clock: &mut Clock, message: &PeerMessage, pending: &mut FollowRequest, chain: &mut Buf<U64>,
+  fs: &mut Fs, log: &mut Log, archive: &mut ForkArchive, k0: U64, k1: U64, now: U64
+): Result<Bool, PeerError> {
+  val wasReady = liveHandshakeDone(peer)
+  val control = handleLiveControl(peer, message)?
+  if (!wasReady && liveHandshakeDone(peer)) { queueFollow(
+    peer,
+    pending,
+    archive.index,
+    chain,
+    now
+  ) }
+  if (control) { return Ok(false) }
+  if (commandIs(message, b"reject")) { return Err(PeerError.NotFound) }
+  if (pending.phase is FollowPhase.Headers && commandIs(message, b"headers")) {
+    val hashes =
+      followHeaders(message.payload, archive.index, pending, clock.wallNow() / 1000000000u64)?
+    if (hashes.len == 0u64) {
+      pending = pending.copy(phase = FollowPhase.Idle, since = now)
+    } else {
+      pending = pending.copy(hashes = hashes.share(), next = 0u64)
+      followNext(peer, pending, archive.index, chain, now)
+    }
+  } else if (pending.phase is FollowPhase.Blocks) {
+    var finished = false
+    if (commandIs(message, b"block")) {
+      val raw = message.payload.share()
+      finished = receiveFollowBlock(pending, raw, now)?
+    } else if (commandIs(message, b"notfound")) {
+      finished = receiveFollowMissing(pending, message.payload, now)?
+    }
+    if (finished) {
+      val wall = clock.wallNow() / 1000000000u64
+      return finishFollowBatch(peer, pending, chain, fs, log, archive, k0, k1, now, wall)
+    }
+  } else if (pending.phase is FollowPhase.Idle && commandIs(message, b"inv")) {
+    queueFollow(peer, pending, archive.index, chain, now)
+  }
+  Ok(false)
+}
+
+data NodeEndpoint(val host: Bytes, val port: U64)
+
+private fun fatalLiveError(error: PeerError): Bool =
+  if (error is PeerError.Block) { error.reason == DecodeError.Journal } else { false }
+
+private fun serviceLiveEvent(
+  net: &mut Net, clock: &mut Clock, peer: &mut LivePeer, flags: U64, fs: &mut Fs, log: &mut Log,
+  archive: &mut ForkArchive, chain: &mut Buf<U64>, pending: &mut FollowRequest,
+  outbound: Bool, k0: U64, k1: U64, now: U64
+): Result<Bool, PeerError> {
+  if (flags & 8u64 != 0u64) { return Err(PeerError.Receive) }
+  if (peer.output.len != 0u64) {
+    if (flags & 2u64 != 0u64 && !advanceLiveOutput(net, peer)) { return Err(PeerError.Send) }
+  } else if (flags & 1u64 != 0u64) {
+    val read = readLiveMessage(net, peer, now)?
+    val message = read ?: return Ok(false)
+    if (outbound) {
+      return liveOutbound(peer, clock, message, pending, chain, fs, log, archive, k0, k1, now)
+    }
+    val served = liveInbound(peer, message, fs, log, archive, chain)?
+  } else if (flags & 4u64 != 0u64) { return Err(PeerError.Receive) }
+  Ok(false)
+}
+
+private fun announceLive(
+  peers: &mut Buf<LivePeer?>,
+  net: &mut Net,
+  poller: U64,
+  hash: IndexedHeaderHash
+) {
+  var inventory = Bytes.withCapacity(37u64)
+  inventory.push(1u8)
+  inventory.pushLe32(MsgBlock)
+  appendIndexedHeaderHash(inventory, hash)
+  for (i in 1u64 until peers.len) {
+    val item = peers[i].share()
+    if (item != null && liveHandshakeDone(item) && item.output.len == 0u64) {
+      var remote = item.share()
+      enqueueLive(remote, b"inv", inventory)
+      if (watchLive(net, poller, remote)) { peers[i] = Some(remote) }
+      else { net.close(remote.handle); peers[i] = None }
+    }
+  }
+}
+
+private partial fun liveLoop(
+  net: &mut Net, clock: &mut Clock, fs: &mut Fs, log: &mut Log, archive: &mut ForkArchive,
+  listener: U64, poller: U64, upstreams: &Buf<NodeEndpoint>, nonce: U64, k0: U64, k1: U64
+): Result<Bool, PeerError> {
+  var chain = canonicalIds(archive.index).ok() ?: Buf<U64>()
+  var peers = Buf<LivePeer?>.withCapacity(MaxInboundPeers + 1u64)
+  for (i in 0u64 until MaxInboundPeers + 1u64) { peers.push(None) }
+  var windows = Buf<U64>.withCapacity(upstreams.len)
+  for (i in 0u64 until upstreams.len) { windows.push(MaxBlockBatch) }
+  var retryAfter = clock.now()
+  var pending = idleFollow(retryAfter)
+  var lastProgress = retryAfter
+  var quietRotation = SourceWithoutProgress
+  var source = 0u64
+  var nextSource = 0u64
+  var events = Bytes.zeros(16u64 * (MaxInboundPeers + 2u64))
+  while (true) {
+    val now = clock.now()
+    for (i in 0u64 until peers.len) {
+      val item = peers[i].share()
+      if (item != null) {
+        var peer = item.share()
+        val outbound = i == 0u64
+        if (liveExpired(peer, now) || (outbound && !(pending.phase is FollowPhase.Idle) &&
+            now -% pending.since >= PeerDeadline)) {
+          if (outbound) {
+            backOffFollow(pending)
+            windows[source] = pending.window
+          }
+          net.close(peer.handle)
+          peers[i] = None
+        } else if (outbound && liveHandshakeDone(peer) && peer.output.len == 0u64 &&
+            pending.phase is FollowPhase.Idle && now -% pending.since >= PollInterval) {
+          if (upstreams.len > 1u64 && now -% lastProgress >= quietRotation) {
+            // A live but stale peer can answer every poll with an empty header list.
+            val slower = quietRotation * 2u64
+            quietRotation = if (slower < MaxQuietRotation) { slower } else { MaxQuietRotation }
+            net.close(peer.handle)
+            peers[i] = None
+          } else {
+            queueFollow(peer, pending, archive.index, chain, now)
+            if (watchLive(net, poller, peer)) { peers[i] = Some(peer) }
+            else { net.close(peer.handle); peers[i] = None }
+          }
+        }
+      }
+    }
+    if (peers[0u64].share() == null && now >= retryAfter) {
+      source = nextSource
+      nextSource = nextUpstream(source, upstreams.len)
+      val delay = if (nextSource == 0u64) { PollInterval } else { RetryAcrossSources }
+      retryAfter = now + delay
+      val endpoint = upstreams[source].share()
+      val connected = net.connectTimeout(endpoint.host, endpoint.port, 250u64)
+      if (connected != 0u64) {
+        val time = clock.wallNow() / 1000000000u64
+        val peer = startLivePeer(connected, nonce, clock.now(), time, chain.len)
+        pending = idleFollow(now).copy(window = windows[source])
+        lastProgress = now
+        if (watchLive(net, poller, peer)) { peers[0u64] = Some(peer) }
+        else { net.close(connected) }
+      }
+    }
+    val count = net.wait(poller, events, 250u64)
+    if (count > events.len / 16u64) { return Err(PeerError.Receive) }
+    for (i in 0u64 until count) {
+      val handle = events.loadLe64(16u64 * i)
+      val flags = events.loadLe64(16u64 * i + 8u64)
+      if (handle == listener) {
+        val accepted = net.accept(listener)
+        if (accepted != 0u64) {
+          var slot = peers.len
+          for (j in 1u64 until peers.len) {
+            if (peers[j].share() == null) { slot = j; break }
+          }
+          val time = clock.wallNow() / 1000000000u64
+          val peer = startLivePeer(accepted, nonce, clock.now(), time, chain.len)
+          if (slot < peers.len && watchLive(net, poller, peer)) { peers[slot] = Some(peer) }
+          else { net.close(accepted) }
+        }
+      } else {
+        for (j in 0u64 until peers.len) {
+          val item = peers[j].share()
+          if (item != null && item.handle == handle) {
+            var peer = item.share()
+            peers[j] = None
+            val whenReady = clock.now()
+            val priorReply = pending.since
+            val result = serviceLiveEvent(net, clock, peer, flags, fs, log, archive, chain, pending,
+              j == 0u64, k0, k1, whenReady)
+            when (result) {
+              is Err -> {
+                net.close(handle)
+                if (fatalLiveError(result.error)) { return Err(result.error) }
+                if (j == 0u64) {
+                  backOffFollow(pending)
+                  windows[source] = pending.window
+                }
+              }
+              is Ok -> {
+                if (j == 0u64) {
+                  windows[source] = pending.window
+                  // Validation and commits may be expensive. Do not charge that
+                  // time against the next request, which has yet to be sent.
+                  if (pending.since != priorReply) {
+                    val completed = clock.now()
+                    pending = pending.copy(since = completed)
+                    peer = peer.copy(seen = completed)
+                  }
+                  if (result.value) {
+                    lastProgress = pending.since
+                    quietRotation = SourceWithoutProgress
+                  }
+                }
+                if (watchLive(net, poller, peer)) { peers[j] = Some(peer) }
+                else { net.close(handle); peers[j] = None }
+                if (result.value) {
+                  val tip = archive.index.best ?: return Err(PeerError.Block(DecodeError.Journal))
+                  announceLive(peers, net, poller, archive.index.entries[tip].hash)
+                }
+              }
+            }
+            break
+          }
+        }
+      }
+    }
+  }
+  Ok(true)
+}
+
+private partial fun runLiveNode(
+  net: &mut Net, clock: &mut Clock, err: &mut Out, fs: &mut Fs, log: &mut Log,
+  listen: &NodeEndpoint, upstreams: &Buf<NodeEndpoint>, nonce: U64, k0: U64, k1: U64,
+  batchKey: Bytes?, proofParts: U64
+): Result<Bool, PeerError> {
+  val recovered = recoverForkArchive(fs, log, k0, k1)
+  var archive = when (recovered) {
+    is Err -> { return Err(PeerError.Block(recovered.error)) }
+    is Ok -> recovered.value.share()
+  }
+  setOrchardBatchKey(archive.active.chain.proofKeys, batchKey)
+  setOrchardParts(archive.active.chain.proofKeys, proofParts)
+  val listener = net.listenOn(listen.host, listen.port)
+  if (listener == 0u64) { return Err(PeerError.Connect) }
+  val poller = net.poller()
+  if (poller == 0u64 || net.watch(poller, listener, 1u64) == fsFail) {
+    net.close(listener)
+    if (poller != 0u64) { net.close(poller) }
+    return Err(PeerError.Connect)
+  }
+  err.write(b"listening ")
+  err.printU64(net.port(listener))
+  val result = liveLoop(net, clock, fs, log, archive, listener, poller, upstreams, nonce, k0, k1)
+  net.close(listener)
+  net.close(poller)
+  result
+}
+
+partial fun liveNode(
+  net: &mut Net, clock: &mut Clock, rng: &mut Rng, err: &mut Out, fs: &mut Fs,
+  base: &Bytes, listen: &NodeEndpoint, upstreams: &Buf<NodeEndpoint>, batchProofs: Bool, proofParts: U64
+): Result<Bool, PeerError> {
+  if (upstreams.len == 0u64 || upstreams.len > MaxUpstreamPeers) {
+    return Err(PeerError.Connect)
+  }
+  val opened = openAccountingJournal(fs, base)
+  var log = when (opened) {
+    is Err -> { return Err(PeerError.Block(opened.error)) }
+    is Ok -> opened.value.share()
+  }
+  val nonce = rng.nextU64()
+  val k0 = rng.nextU64()
+  val k1 = rng.nextU64()
+  var batchKey: Bytes? = None
+  if (batchProofs) {
+    var key = Bytes.withCapacity(32u64)
+    for (i in 0u64 until 4u64) { key.pushLe64(rng.nextU64()) }
+    batchKey = Some(key)
+  }
+  val result =
+    runLiveNode(net, clock, err, fs, log, listen, upstreams, nonce, k0, k1, batchKey, proofParts)
+  log.close(fs)
+  result
+}
+
+private fun pausedLiveFrame(net: &mut Net, peer: &mut LivePeer, now: U64): Bool {
+  val result = readLiveMessage(net, peer, now)
+  when (result) {
+    is Err -> false
+    is Ok -> result.value.share() == null
+  }
+}
+
+private fun fragmentedLiveFrame(net: &mut Net, receiver: U64, sender: U64): Bool {
+  var peer = startLivePeer(receiver, 1u64, 0u64, 0u64, 0u64)
+  val payload = b"fragmented"
+  var frame = peerFrame(b"test", payload)
+  val prefix = 7u64
+  if (net.send(sender, frame.sub(0u64, prefix)) != prefix ||
+      !pausedLiveFrame(net, peer, 1u64)) { return false }
+  val rest = FrameHeaderBytes - prefix
+  if (net.send(sender, frame.sub(prefix, rest)) != rest ||
+      !pausedLiveFrame(net, peer, 2u64)) { return false }
+  if (net.send(sender, frame.sub(FrameHeaderBytes, 1u64)) != 1u64 ||
+      !pausedLiveFrame(net, peer, 3u64)) { return false }
+  val remaining = payload.len - 1u64
+  if (net.send(sender, frame.sub(FrameHeaderBytes + 1u64, remaining)) != remaining) { return false }
+  val received = readLiveMessage(net, peer, 4u64).ok() ?: return false
+  val message = received ?: return false
+  if (!commandIs(message, b"test") || message.payload != payload ||
+      peer.received != 0u64 || peer.seen != 4u64) { return false }
+  frame[frame.len - 1u64] = frame[frame.len - 1u64] ^ 1u8
+  if (net.send(sender, frame) != frame.len) { return false }
+  val rejected = readLiveMessage(net, peer, 5u64)
+  rejected is Err && rejected.error is PeerError.Frame
+}
+
+private fun upstreamRotationVectors(): Bool {
+  for (count in 1u64 until MaxUpstreamPeers + 1u64) {
+    var at = 0u64
+    for (expected in 0u64 until count) {
+      if (at != expected) { return false }
+      at = nextUpstream(at, count)
+    }
+    if (at != 0u64) { return false }
+  }
+  true
+}
+
+fun livePeerFrameVectors(net: &mut Net): Bool {
+  if (!upstreamRotationVectors()) { return false }
+  val pair = net.pair()
+  if (pair == 0u64) { return false }
+  val receiver = pair >> 32u64
+  val sender = pair & 0xffffffffu64
+  val poller = net.poller()
+  val passed = poller != 0u64 && net.watch(poller, receiver, 1u64) != fsFail &&
+    fragmentedLiveFrame(net, receiver, sender)
+  if (poller != 0u64) { net.close(poller) }
+  net.close(receiver)
+  net.close(sender)
+  passed
+}
+
+private fun futureHeaderPrefixVector(blocks: &Buf<Bytes>): Bool {
+  var index = emptyHeaderIndex(11u64, 13u64)
+  val inserted = insertHeader(index, blocks[0u64].sub(0u64, HeaderBytes))
+  if (!(inserted is Ok)) { return false }
+  var headers = b""
+  for (i in 1u64 until 3u64) {
+    headers.append(blocks[i].sub(0u64, HeaderBytes))
+    headers.push(0u8)
+  }
+  val time = blocks[2u64].sub(0u64, HeaderBytes).loadLe32(100u64).toU64()
+  val pending = idleFollow(0u64).copy(cursor = Some(index.entries[0u64].hash))
+  val short = followHeaders(headers, index, pending, time - 7201u64).ok() ?: return false
+  val full = followHeaders(headers, index, pending, time - 7200u64).ok() ?: return false
+  short.len == 1u64 && full.len == 2u64 && short[0u64] == full[0u64]
+}
+
+fun followBatchVector(blocks: &Buf<Bytes>): Bool {
+  if (!futureHeaderPrefixVector(blocks)) { return false }
+  var hashes = Buf<IndexedHeaderHash>()
+  for (i in 0u64 until 3u64) {
+    val digest = sha256d(blocks[i].sub(0u64, HeaderBytes))
+    hashes.push(indexedHeaderHash(digest.sub(0u64, 32u64), 0u64))
+  }
+  var pending = idleFollow(0u64).copy(hashes = hashes.share(), window = 3u64)
+  var peer = startLivePeer(0u64, 0u64, 0u64, 0u64, 0u64)
+  blockRequests(peer, pending, 0u64, 1u64)
+  if (pending.left != 3u64 ||
+      receiveFollowBlock(pending, blocks[2u64].share(), 2u64).ok() != Some(false)) {
+    return false
+  }
+  if (receiveFollowBlock(pending, blocks[2u64].share(), 3u64) is Ok) { return false }
+  var missing = Bytes()
+  missing.push(1u8)
+  missing.pushLe32(MsgBlock)
+  appendIndexedHeaderHash(missing, hashes[1u64])
+  if (receiveFollowMissing(pending, missing, 4u64).ok() != Some(false) ||
+      receiveFollowBlock(pending, blocks[0u64].share(), 5u64).ok() != Some(true) ||
+      pending.left != 0u64) { return false }
+  val first = pending.replies[0u64].share()
+  val absent = pending.replies[1u64].share()
+  val last = pending.replies[2u64].share()
+  first is BlockReply.Found && absent is BlockReply.Missing && last is BlockReply.Found &&
+    first.raw == blocks[0u64] && last.raw == blocks[2u64]
+}
