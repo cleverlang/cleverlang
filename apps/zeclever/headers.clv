@@ -1,0 +1,91 @@
+package zeclever
+
+import std.bufReaderWith
+
+data HeaderRun(
+  val count: U64, val difficultyChecks: U64, val tip: Array<U8, 32>, val work: Array<U8, 40>
+)
+
+const MainnetGenesis: Array<U8, 32> = [
+  0x08, 0xce, 0x3d, 0x97, 0x31, 0xb0, 0x00, 0xc0, 0x83, 0x38, 0x45, 0x5c, 0x8a, 0x4a, 0x6b, 0xd0,
+  0x5d, 0xa1, 0x6e, 0x26, 0xb1, 0x1d, 0xaa, 0x1b, 0x91, 0x71, 0x84, 0xec, 0xe8, 0x0f, 0x04, 0x00
+]
+
+private const MaxFutureBlockSeconds: U64 = 7200u64
+
+fun blockTimeWithinClock(time: U32, now: U64): Bool =
+  time.toU64() <= now || time.toU64() -% now <= MaxFutureBlockSeconds
+
+law future_time_admission_exact(time: U32, now: U64):
+  blockTimeWithinClock(time, now) == (time.toU128() <= now.toU128() + 7200u128)
+  proof by bv
+
+// This admission check uses an explicit local Unix time in seconds. Recorded
+// blocks keep their original admission decision during deterministic recovery.
+fun checkHeaderWallTime(raw: &Bytes, now: U64): Result<Bool, DecodeError> {
+  if (raw.len < HeaderBytes) { return Err(DecodeError.Truncated) }
+  if (!blockTimeWithinClock(raw.loadLe32(100u64), now)) { return Err(DecodeError.FutureBlockTime) }
+  Ok(true)
+}
+
+fun validateHeaderContext(
+  raw: &Bytes, times: &Array<U32, 113>, targets: &Array<U64, 452>,
+  height: U64, available: U64
+): Result<Bool, DecodeError> {
+  val time = raw.loadLe32(100u64)
+  val bits = raw.loadLe32(104u64)
+  if (!checkMedianTime(times, height, available, time)) {
+    return Err(DecodeError.MedianTimeViolation)
+  }
+  val expected = expectedMainnetBits(times, targets, height, available)
+  if (expected != null && expected != bits) { return Err(DecodeError.DifficultyMismatch) }
+  Ok(expected != null)
+}
+
+fun checkHeaderContext(
+  raw: &Bytes, times: &mut Array<U32, 113>, targets: &mut Array<U64, 452>,
+  height: U64, available: U64
+): Result<Bool, DecodeError> {
+  val checked = validateHeaderContext(raw, times, targets, height, available)?
+  val index = addDifficultyTarget(targets, height, raw.loadLe32(104u64))?
+  times[index] = raw.loadLe32(100u64)
+  Ok(checked)
+}
+
+// Read a bounded window regardless of stream length. With a stated first
+// height, contextual checks begin as soon as the needed ancestors are present.
+partial fun verifyHeaderStream(inp: &mut In, firstHeight: U64?): Result<HeaderRun, DecodeError> {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var raw = Bytes.withCapacity(HeaderBytes)
+  var previous: Array<U8, 32> = [0u8; 32]
+  var times: Array<U32, 113> = [0u32; 113]
+  var targets: Array<U64, 452> = [0u64; 452]
+  var work: Array<U64, 5> = [0u64; 5]
+  var count = 0u64
+  var checks = 0u64
+  while (true) {
+    raw.clear()
+    val got = reader.readExact(inp, raw, HeaderBytes)
+    if (got == 0u64) { break }
+    if (got != HeaderBytes || raw.len != HeaderBytes) { return Err(DecodeError.Truncated) }
+    if (count != 0u64 && !equalHash(previous.sub(0u64, 32u64), raw.sub(4u64, 32u64))) {
+      return Err(DecodeError.HeaderLink)
+    }
+    val hash = verifyHeader(raw)?
+    if (firstHeight != null) {
+      val height = firstHeight + count
+      if (height == 0u64 && !equalHash(hash.sub(0u64, 32u64), MainnetGenesis.sub(0u64, 32u64))) {
+        return Err(DecodeError.GenesisMismatch)
+      }
+      val available = if (count < ContextSize) { count } else { ContextSize }
+      val checked = checkHeaderContext(raw, times, targets, height, available)?
+      if (checked) { checks = checks + 1u64 }
+    }
+    previous = hash
+    val proof = blockProof(raw.loadLe32(104u64))?
+    addChainwork(work, proof)
+    count = count + 1u64
+  }
+  if (count == 0u64) { return Err(DecodeError.Truncated) }
+  Ok(HeaderRun(count, checks, previous, chainworkBytes(work)))
+}
