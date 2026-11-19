@@ -1,0 +1,1902 @@
+package zeclever
+
+import std.bufReaderWith
+import std.hexDecode
+import std.hexEncode
+import std.parseU64In
+import std.writeAll
+import std.hashMapSip
+import crypto.blake2b
+import crypto.blake2b400Prefix128
+import crypto.blake2b400Suffix16
+import crypto.blake2b400SuffixGroups4
+import crypto.blake2bPersonal256
+import crypto.bn254DecodeG2
+import crypto.ed25519_verify_zcash_pre_canopy
+import crypto.ed25519_verify_zip215
+import crypto.redJubjubVerify
+import crypto.redJubjubBindingKey
+import crypto.Groth16Result
+import crypto.groth16Verify
+import crypto.prepareSaplingMerkle
+import crypto.saplingMerkleParent
+import crypto.prepareOrchardMerkle
+import crypto.orchardMerkleParent
+
+private fun equalBytes(left: &Bytes, right: &Bytes): Bool {
+  if (left.len != right.len) { return false }
+  for (i in 0u64 until left.len) {
+    if (left[i] != right[i]) { return false }
+  }
+  true
+}
+
+private fun expectSize(hex: &Bytes, expected: U64): Bool {
+  val decoded = hexDecode(hex)
+  when (decoded) {
+    is Err -> false
+    is Ok -> {
+      var cursor = 0u64
+      val actual = compactSize(decoded.value, cursor)
+      when (actual) {
+        is Err -> false
+        is Ok -> actual.value == expected && cursor == decoded.value.len
+      }
+    }
+  }
+}
+
+private fun expectSizeError(hex: &Bytes, error: DecodeError): Bool {
+  val decoded = hexDecode(hex)
+  when (decoded) {
+    is Err -> false
+    is Ok -> {
+      var cursor = 0u64
+      val actual = compactSize(decoded.value, cursor)
+      when (actual) {
+        is Ok -> false
+        is Err -> decodeErrorName(actual.error) == decodeErrorName(error)
+      }
+    }
+  }
+}
+
+private fun expectDecodeError(input: &Bytes, error: DecodeError): Bool {
+  val actual = transactionDigests(input)
+  when (actual) {
+    is Ok -> false
+    is Err -> decodeErrorName(actual.error) == decodeErrorName(error)
+  }
+}
+
+private fun boundaryTests(): Bool {
+  expectSize(b"00", 0u64) &&
+    expectSize(b"fc", 252u64) &&
+    expectSize(b"fdfd00", 253u64) &&
+    expectSize(b"fdffff", 65535u64) &&
+    expectSize(b"fe00000100", 65536u64) &&
+    expectSize(b"feffffffff", 4294967295u64) &&
+    expectSize(b"ff0000000001000000", 4294967296u64) &&
+    expectSize(b"ffffffffffffffffff", 0xffffffffffffffffu64) &&
+    expectSizeError(b"fdfc00", DecodeError.NoncanonicalSize) &&
+    expectSizeError(b"feffff0000", DecodeError.NoncanonicalSize) &&
+    expectSizeError(b"ffffffffff00000000", DecodeError.NoncanonicalSize) &&
+    expectSizeError(b"", DecodeError.Truncated) &&
+    expectSizeError(b"fd01", DecodeError.Truncated) &&
+    expectSizeError(b"fe010203", DecodeError.Truncated) &&
+    expectSizeError(b"ff00000000000000", DecodeError.Truncated) &&
+    expectDecodeError(Bytes.zeros(MaxTransactionBytes + 1u64), DecodeError.Oversize) &&
+    expectDecodeError(Bytes.zeros(20u64), DecodeError.WrongVersion)
+}
+
+private fun hashTests(): Bool {
+  val personal = Bytes.zeros(16u64)
+  val plain = hexEncode(blake2b(b"abc", 32u64))
+  val zeroPersonal = hexEncode(blake2bPersonal256(b"abc", personal))
+  plain == zeroPersonal &&
+    equalBytes(plain.utf8, b"bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319")
+}
+
+private fun batchedHashTest(): Bool {
+  var prefix: Array<U8, 128> = [0u8; 128]
+  var suffix: Array<U8, 16> = [0u8; 16]
+  var personal: Array<U8, 16> = [0u8; 16]
+  for (i in 0u64 until 128u64) { prefix[i] = (37u64 * i + 71u64).truncU8() }
+  for (i in 0u64 until 16u64) {
+    suffix[i] = (11u64 * i + 19u64).truncU8()
+    personal[i] = (17u64 * i + 13u64).truncU8()
+  }
+  val midstate = blake2b400Prefix128(prefix, personal)
+  var batched: Array<U8, 200> = [0u8; 200]
+  var scalar: Array<U8, 50> = [0u8; 50]
+  for (i in 0u32 until 128u32) {
+    val group = i * 8191u32
+    val words: Array<U32, 4> = [group, group + 1u32, group + 31u32, group + 1024u32]
+    blake2b400SuffixGroups4(batched, midstate, suffix.sub(0u64, 12u64), words)
+    for (lane in 0u64 until 4u64) {
+      suffix.storeLe32(12u64, words[lane])
+      blake2b400Suffix16(scalar, midstate, suffix)
+      if (!equalBytes(batched.sub(50u64 * lane, 50u64), scalar.sub(0u64, 50u64))) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+private fun commitmentTests(): Bool {
+  // A v5 envelope with one transparent input, a one-byte scriptSig, and one output.
+  var raw = Bytes.zeros(76u64)
+  raw.storeLe32(0u64, 0x80000005u32)
+  raw.storeLe32(4u64, 0x26a7270au32)
+  raw.storeLe32(8u64, 0xc2d6d0b4u32)
+  raw[20u64] = 1u8 // input count
+  raw[57u64] = 1u8 // scriptSig length
+  raw[63u64] = 1u8 // output count
+  val original = transactionDigests(raw)
+  raw[58u64] = 1u8 // only authorizing data
+  val authorizationEdit = transactionDigests(raw)
+  raw[58u64] = 0u8
+  raw[64u64] = 1u8 // only the output amount
+  val effectEdit = transactionDigests(raw)
+
+  when (original) {
+    is Err -> { return false }
+    is Ok -> when (authorizationEdit) {
+      is Err -> { return false }
+      is Ok -> when (effectEdit) {
+        is Err -> false
+        is Ok ->
+          equalBytes(original.value.txid, authorizationEdit.value.txid) &&
+          !equalBytes(original.value.auth, authorizationEdit.value.auth) &&
+          !equalBytes(original.value.txid, effectEdit.value.txid) &&
+          equalBytes(original.value.auth, effectEdit.value.auth)
+      }
+    }
+  }
+}
+
+private fun anchorEdit(raw: &mut Bytes, offset: U64, changesTxid: Bool): Bool {
+  val before = transactionDigests(raw)
+  raw[offset] = 1u8
+  val after = transactionDigests(raw)
+  when (before) {
+    is Err -> false
+    is Ok -> when (after) {
+      is Err -> false
+      is Ok ->
+        equalBytes(before.value.txid, after.value.txid) != changesTxid &&
+        equalBytes(before.value.auth, after.value.auth) == changesTxid
+    }
+  }
+}
+
+private fun orchardAnchorTests(v6: Bool, ironwood: Bool): Bool {
+  // Empty transparent and Sapling components. One action, zero proof bytes,
+  // two signatures and, for v6, an empty component for the other action pool.
+  val action = if (ironwood) { 26u64 } else { 25u64 }
+  val anchor = action + OrchardActionBytes + 9u64
+  val length = 25u64 + OrchardActionBytes + 41u64 + 1u64 + 2u64 * SignatureBytes
+  var raw = Bytes.zeros(length + (if (v6) { 1u64 } else { 0u64 }))
+  raw.storeLe32(0u64, if (v6) { 0x80000006u32 } else { 0x80000005u32 })
+  raw.storeLe32(4u64, if (v6) { 0xd884b698u32 } else { 0x26a7270au32 })
+  raw[action - 1u64] = 1u8
+  anchorEdit(raw, anchor, !v6)
+}
+
+private fun saplingAnchorTests(v6: Bool): Bool {
+  // One spend, no outputs. The anchor follows the shared value balance.
+  val anchor = 24u64 + SaplingSpendBytes + 8u64
+  val length = anchor + 32u64 + GrothProofBytes + 2u64 * SignatureBytes + 1u64
+  var raw = Bytes.zeros(length + (if (v6) { 1u64 } else { 0u64 }))
+  raw.storeLe32(0u64, if (v6) { 0x80000006u32 } else { 0x80000005u32 })
+  raw.storeLe32(4u64, if (v6) { 0xd884b698u32 } else { 0x26a7270au32 })
+  raw[22u64] = 1u8
+  anchorEdit(raw, anchor, !v6)
+}
+
+private fun checkFixture(raw: &Bytes, txid: &Bytes, auth: &Bytes): Bool {
+  val actual = transactionDigests(raw)
+  when (actual) {
+    is Err -> { return false }
+    is Ok -> {
+      val actualId = hexEncode(actual.value.txid)
+      val actualAuth = hexEncode(actual.value.auth)
+      if (!equalBytes(actualId.utf8, txid) || !equalBytes(actualAuth.utf8, auth)) { return false }
+    }
+  }
+
+  for (end in 0u64 until raw.len) {
+    if (!expectDecodeError(raw.sub(0u64, end), DecodeError.Truncated)) { return false }
+  }
+  var extra = Bytes.withCapacity(raw.len + 1u64)
+  extra.append(raw)
+  extra.push(0u8)
+  expectDecodeError(extra, DecodeError.Trailing)
+}
+
+private fun headerWallTimeVectors(): Bool {
+  val now = 1477641360u64
+  var header = Bytes.zeros(HeaderBytes)
+  header.storeLe32(100u64, (now + 7200u64).truncU32())
+  if (checkHeaderWallTime(header, now).ok() != Some(true)) { return false }
+  header.storeLe32(100u64, (now + 7201u64).truncU32())
+  val future = checkHeaderWallTime(header, now)
+  if (!(future is Err && future.error == DecodeError.FutureBlockTime)) { return false }
+  if (checkHeaderWallTime(header, now + 1u64).ok() != Some(true)) { return false }
+  val short = checkHeaderWallTime(header.sub(0u64, 103u64), now)
+  short is Err && short.error == DecodeError.Truncated &&
+    blockTimeWithinClock(0xffffffffu32, 0xffffffffffffffffu64) &&
+    blockTimeWithinClock(0xffffffffu32, 0xffffffffu64 - 7200u64) &&
+    !blockTimeWithinClock(0xffffffffu32, 0xffffffffu64 - 7201u64) &&
+    blockTimeWithinClock(0u32, 0xffffffffffffffffu64)
+}
+
+private fun difficultyCase(height: U64, spacing: U32, expected: U32): Bool {
+  var times: Array<U32, 113> = [0u32; 113]
+  var targets: Array<U64, 452> = [0u64; 452]
+  for (i in 0u64 until ContextSize) {
+    val added = addDifficultyTarget(targets, height - ContextSize + i, 0x1b035a00u32)
+    when (added) {
+      is Err -> { return false }
+      is Ok -> { times[added.value] = 100000u32 + i.truncU32() * spacing }
+    }
+  }
+  val calculated = expectedMainnetBits(times, targets, height, ContextSize)
+  calculated != null && calculated == expected
+}
+
+private fun proofEquals(bits: U32, words: &Array<U64, 4>): Bool {
+  val proof = blockProof(bits)
+  when (proof) {
+    is Err -> false
+    is Ok -> proof.value[0u64] == words[0u64] && proof.value[1u64] == words[1u64] &&
+      proof.value[2u64] == words[2u64] && proof.value[3u64] == words[3u64]
+  }
+}
+
+private fun workTests(): Bool {
+  if (!proofEquals(0x01010000u32, [0u64, 0u64, 0u64, 0x8000000000000000u64]) ||
+      !proofEquals(0x02008000u32, [
+        0xf01fc07f01fc07f0u64, 0x07f01fc07f01fc07u64, 0xfc07f01fc07f01fcu64, 0x01fc07f01fc07f01u64
+      ]) ||
+      !proofEquals(PowLimitBits, [0x2000u64, 0u64, 0u64, 0u64]) ||
+      !proofEquals(0x1b035a00u32, [0x4c61dd63a7aeu64, 0u64, 0u64, 0u64]) ||
+      !proofEquals(0x1d00ffffu32, [0x100010001u64, 0u64, 0u64, 0u64])) { return false }
+  var total: Array<U64, 5> = [0u64; 5]
+  val half: Array<U64, 4> = [0u64, 0u64, 0u64, 0x8000000000000000u64]
+  addChainwork(total, half)
+  addChainwork(total, half)
+  total[4u64] == 1u64 && total[3u64] == 0u64
+}
+
+private fun testEntry(id: U64, input: U64, output: U64, amount: U64): IndexedTransaction {
+  var txid = Bytes.zeros(32u64)
+  txid.storeLe64(0u64, id)
+  val tx = TransparentEffects(1u64, 1u64, input, output, 0u64, 0u64, 0u64, amount.toU128())
+  IndexedTransaction(txid, tx, KnownValueFlow(0u64, amount), None)
+}
+
+private fun accountingTests(): Bool {
+  var view = hashMapSip<Outpoint, Coin>(13u64, 71u64)
+  val seed = Outpoint(1u64, 0u64, 0u64, 0u64, 0u32)
+  val intermediate = Outpoint(2u64, 0u64, 0u64, 0u64, 0u32)
+  val final = Outpoint(3u64, 0u64, 0u64, 0u64, 0u32)
+  val reward = Outpoint(4u64, 0u64, 0u64, 0u64, 0u32)
+  view.set(seed, Coin(100u64, 1u64, false, Bytes()))
+
+  // Three one-byte output scripts and two 41-byte inputs with empty scriptSigs.
+  var raw = Bytes.zeros(112u64)
+  raw.storeLe64(0u64, 50u64)
+  raw.storeLe64(10u64, 1u64)
+  raw.storeLe64(51u64, 80u64)
+  raw.storeLe64(61u64, 1u64) // first test attempts to spend the seed twice
+  raw.storeLe64(102u64, 60u64)
+  raw[8u64] = 1u8
+  raw[9u64] = 0x51u8
+  raw[59u64] = 1u8
+  raw[60u64] = 0x51u8
+  raw[110u64] = 1u8
+  raw[111u64] = 0x51u8
+  var block = Buf<IndexedTransaction>()
+  block.push(testEntry(4u64, 0u64, 0u64, 50u64))
+  block.push(testEntry(2u64, 10u64, 51u64, 80u64))
+  block.push(testEntry(3u64, 61u64, 102u64, 60u64))
+
+  val rejected = projectTransparentAccounting(view, raw, block, 101u64, 0u64)
+  when (rejected) {
+    is Ok -> { return false }
+    is Err -> {
+      if (decodeErrorName(rejected.error) != decodeErrorName(DecodeError.MissingPrevout) ||
+          view.len() != 1u64 || !view.contains(seed)) { return false }
+    }
+  }
+  raw.storeLe64(61u64, 2u64)
+  val accepted = projectTransparentAccounting(view, raw, block, 101u64, 0u64)
+  when (accepted) {
+    is Err -> false
+    is Ok -> {
+      if (accepted.value.fees != 40u64 || view.len() != 2u64 || view.contains(seed) ||
+          view.contains(intermediate) || !view.contains(final) ||
+          !view.contains(reward)) { return false }
+      undoTransparentAccounting(view, accepted.value.undo)
+      view.len() == 1u64 && view.contains(seed) && !view.contains(final) &&
+        !coinbaseMature(10u64, 109u64) && coinbaseMature(10u64, 110u64)
+    }
+  }
+}
+
+private fun issuanceTests(): Bool =
+  scheduledMainnetSubsidy(0u64) == 0u64 &&
+  scheduledMainnetSubsidy(9999u64) == 624937500u64 &&
+  scheduledMainnetSubsidy(10000u64) == 625062500u64 &&
+  scheduledMainnetSubsidy(19999u64) == 1250000000u64 &&
+  scheduledMainnetSubsidy(BlossomHeight - 1u64) == 1250000000u64 &&
+  scheduledMainnetSubsidy(BlossomHeight) == 625000000u64 &&
+  scheduledMainnetSubsidy(CanopyHeight) == 312500000u64 &&
+  scheduledMainnetSubsidy(NU6Height) == 156250000u64 &&
+  scheduledMainnetSubsidy(NU7Height) == 52083333u64 &&
+  !preNU6ClaimFits(KnownValueFlow(0u64, 62501u64), 1u64, 0u64) &&
+  preNU6ClaimFits(KnownValueFlow(0u64, 62501u64), 1u64, 1u64)
+
+private fun contextualRulesTests(): Bool {
+  val v4 = TxHeader(4u32, true, 0u32, 0u32, 0u32)
+  val v6 = TxHeader(6u32, true, 0x37a5165bu32, 0u32, 0u32)
+  if (!transactionEraValid(v4, NU7Height - 1u64) || transactionEraValid(v4, NU7Height) ||
+      transactionEraValid(v6, NU63Height - 1u64) || !transactionEraValid(v6, NU63Height) ||
+      transactionEraValid(v6, NU7Height) ||
+      !transactionExpiryValid(1687104u32, NU5Height, true) ||
+      transactionExpiryValid(1687105u32, NU5Height, true) ||
+      transactionExpiryValid(1687103u32, NU5Height, false) ||
+      transactionLockPending(0u32, 0u64, 0u32) ||
+      !transactionLockPending(100u32, 100u64, 600000000u32) ||
+      transactionLockPending(100u32, 101u64, 0u32) ||
+      !transactionLockPending(500000000u32, 1u64, 500000000u32) ||
+      transactionLockPending(500000000u32, 1u64, 500000001u32) ||
+      !withinNU7Budget(300u64, 20u64, 10u64, 0u64) ||
+      withinNU7Budget(301u64, 0u64, 0u64, 0u64) ||
+      withinNU7Budget(300u64, 21u64, 10u64, 0u64) ||
+      withinNU7Budget(0u64, 0u64, 0u64, 1u64)) { return false }
+  val tx = TxEffects(v6, TransparentEffects(1u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 200u128),
+    SproutEffects(2u64, 18u128, 21u128, true),
+    SaplingEffects(1u64, 0u64, 40i64), ActionEffects(1u64, 2u8, -50i64, 0u64, 0u64, 0u64, 0u64),
+    ActionEffects(1u64, 1u8, 60i64, 0u64, 0u64, 0u64, 0u64))
+  val flow = knownValueFlow(tx)
+  when (flow) {
+    is Err -> { return false }
+    is Ok -> {
+      if (flow.value.totalOut != 268u64 || flow.value.shieldedIn != 121u64) { return false }
+      val fee = transactionFee(flow.value, 200u64)
+      when (fee) {
+        is Err -> { return false }
+        is Ok -> { if (fee.value != 53u64) { return false } }
+      }
+    }
+  }
+  val invalid =
+    knownValueFlow(tx.copy(sapling = SaplingEffects(1u64, 0u64, 0x8000000000000000u64.truncI64())))
+  when (invalid) {
+    is Ok -> false
+    is Err -> decodeErrorName(invalid.error) == decodeErrorName(DecodeError.AmountRange)
+  }
+}
+
+private fun checkGenesis(raw: &mut Bytes): Bool {
+  val block = verifyBlockAtHeight(raw, 0u64)
+  when (block) {
+    is Err -> { return false }
+    is Ok -> {
+      val hash = block.value.hash
+      if (!equalHash(hash.sub(0u64, 32u64), MainnetGenesis.sub(0u64, 32u64)) ||
+          block.value.transactions != 1u64 ||
+          !equalHash(block.value.merkle, raw.sub(36u64, 32u64))) { return false }
+    }
+  }
+  // Editing only the body leaves proof of work intact but changes the transaction root.
+  raw[raw.len - 1u64] = raw[raw.len - 1u64] ^ 1u8
+  val changed = verifyBlock(raw)
+  when (changed) {
+    is Ok -> { return false }
+    is Err -> { if (decodeErrorName(changed.error) != decodeErrorName(DecodeError.MerkleMismatch)) { return false } }
+  }
+  raw[HeaderBytes - 1u64] = raw[HeaderBytes - 1u64] ^ 1u8
+  !verifyEquihash(raw.sub(0u64, HeaderPrefixBytes), raw.sub(143u64, EquihashSolutionBytes))
+}
+
+private fun mockPeer(
+  net: &mut Net, clock: &mut Clock, client: U64, fixture: &Bytes, block: Bool
+): Result<Bool, PeerError> {
+  val initial = recvPeer(net, clock, client)?
+  if (!equalBytes(initial.command, b"version") || initial.payload.len < 85u64) {
+    return Err(PeerError.Handshake)
+  }
+  var version = Bytes.zeros(86u64)
+  version.storeLe32(0u64, 170150u32)
+  version.storeLe64(72u64, initial.payload.loadLe64(72u64) ^ 1u64)
+  if (!sendPeer(net, client, b"version", version)) { return Err(PeerError.Send) }
+  val ack = recvPeer(net, clock, client)?
+  if (!equalBytes(ack.command, b"verack") || ack.payload.len != 0u64) {
+    return Err(PeerError.Handshake)
+  }
+  if (!sendPeer(net, client, b"verack", ack.payload)) { return Err(PeerError.Send) }
+  val request = recvPeer(net, clock, client)?
+  val expected = if (block) {
+    equalBytes(request.command, b"getdata") && request.payload.len == 37u64 &&
+      request.payload[0u64] == 1u8 && request.payload.loadLe32(1u64) == 2u32
+  } else {
+    equalBytes(request.command, b"getheaders") && request.payload.len == 69u64 &&
+      request.payload[4u64] == 1u8
+  }
+  if (!expected || !equalHash(request.payload.sub(5u64, 32u64), MainnetGenesis.sub(0u64, 32u64))) {
+    return Err(PeerError.Frame)
+  }
+  val ping = Bytes.zeros(8u64)
+  if (!sendPeer(net, client, b"ping", ping)) { return Err(PeerError.Send) }
+  val pong = recvPeer(net, clock, client)?
+  if (!equalBytes(pong.command, b"pong") || !equalBytes(pong.payload, ping)) {
+    return Err(PeerError.Frame)
+  }
+  if (block) { return Ok(sendPeer(net, client, b"block", fixture)) }
+  var payload = Bytes.withCapacity(1u64 + HeaderBytes + 1u64)
+  payload.push(1u8)
+  payload.append(fixture)
+  payload.push(0u8)
+  val frame = peerFrame(b"headers", payload)
+  val boundary = 11u64
+  Ok(writeAll(net, client, frame.sub(0u64, boundary)) == boundary &&
+      writeAll(net, client, frame.sub(boundary, frame.len - boundary)) == frame.len - boundary)
+}
+
+private fun serveMockPeer(
+  net: &mut Net, clock: &mut Clock, err: &mut Out, fixture: &Bytes, block: Bool
+): Bool {
+  if ((!block && fixture.len != HeaderBytes) || (block && fixture.len <= HeaderBytes)) { return false }
+  val listener = net.listen(28233u64)
+  if (listener == 0u64) { return false }
+  err.println(b"ready")
+  val client = net.accept(listener)
+  val result = if (client == 0u64) { Err(PeerError.Connect) }
+  else { mockPeer(net, clock, client, fixture, block) }
+  if (client != 0u64) { net.close(client) }
+  net.close(listener)
+  when (result) {
+    is Err -> false
+    is Ok -> result.value
+  }
+}
+
+private partial fun benchEquihash(inp: &mut In, out: &mut Out, clock: &mut Clock): U8 {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var raw = Bytes.withCapacity(HeaderBytes)
+  var count = 0u64
+  var elapsed = 0u64
+  while (true) {
+    raw.clear()
+    val n = reader.readExact(inp, raw, HeaderBytes)
+    if (n == 0u64) { break }
+    if (n != HeaderBytes) { return 1u8 }
+    val start = clock.now()
+    val valid =
+      verifyEquihash(raw.sub(0u64, HeaderPrefixBytes), raw.sub(143u64, EquihashSolutionBytes))
+    elapsed = elapsed + (clock.now() -% start)
+    if (!valid) { return 1u8 }
+    count = count + 1u64
+  }
+  if (count == 0u64) { return 1u8 }
+  out.write(b"headers ")
+  out.printU64(count)
+  out.write(b"equihash_ns ")
+  out.printU64(elapsed)
+  0u8
+}
+
+private fun readVectorLine(reader: &mut BufReader, inp: &mut In): Bytes? {
+  var line = Bytes()
+  val n = reader.readLine(inp, line)
+  if (n == 0u64 || n != line.len || line[n - 1u64] != 10u8) { return None }
+  Some(line.sub(0u64, n - 1u64).toBuf())
+}
+
+private fun readVectorHex(reader: &mut BufReader, inp: &mut In): Bytes? {
+  val line = readVectorLine(reader, inp)?
+  val parsed = hexDecode(line)
+  when (parsed) {
+    is Err -> None
+    is Ok -> Some(parsed.value.share())
+  }
+}
+
+private fun signatureMatches(
+  raw: &Bytes, spent: &Bytes, index: U64?, hashType: U8, expected: &Bytes
+): Bool {
+  val actual = transactionSignatureDigest(raw, spent, index, hashType)
+  when (actual) {
+    is Err -> equalBytes(expected, b"-") &&
+      decodeErrorName(actual.error) == decodeErrorName(DecodeError.SignatureInput)
+    is Ok -> {
+      val actualHex = hexEncode(actual.value)
+      equalBytes(expected, actualHex.utf8)
+    }
+  }
+}
+
+private fun vectorNumber(text: &Bytes): U64? = parseU64In(text, 0u64, text.len, 10u32).ok()
+
+private fun verifyLegacySignatureVectors(inp: &mut In, count: U64): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  for (i in 0u64 until count) {
+    val tx = readVectorHex(reader, inp) ?: return false
+    val script = readVectorHex(reader, inp) ?: return false
+    val indexText = readVectorLine(reader, inp) ?: return false
+    val hashType = readVectorLine(reader, inp) ?: return false
+    val amountText = readVectorLine(reader, inp) ?: return false
+    val branchText = readVectorLine(reader, inp) ?: return false
+    val expected = readVectorLine(reader, inp) ?: return false
+    val selected = if (equalBytes(indexText, b"-")) { None } else {
+      Some(vectorNumber(indexText) ?: return false)
+    }
+    val mode = vectorNumber(hashType) ?: return false
+    val amount = vectorNumber(amountText) ?: return false
+    val branch = vectorNumber(branchText) ?: return false
+    if (mode > 0xffffffffu64 || branch > 0xffffffffu64) { return false }
+    val actual = legacyTransactionSignatureDigest(
+      tx,
+      script,
+      selected,
+      mode.truncU32(),
+      amount,
+      branch.truncU32()
+    )
+    when (actual) {
+      is Err -> { return false }
+      is Ok -> {
+        val hex = hexEncode(actual.value)
+        if (!equalBytes(hex.utf8, expected)) { return false }
+      }
+    }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun verifyJoinSplitVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 8192u64)
+  for (i in 0u64 until 5u64) {
+    val heightText = readVectorLine(reader, inp) ?: return false
+    val height = vectorNumber(heightText) ?: return false
+    var raw = readVectorHex(reader, inp) ?: return false
+    var cursor = 0u64
+    val tx = decodeTransactionAt(raw, cursor).ok() ?: return false
+    if (cursor != raw.len || tx.effects.sprout.joinsplits == 0u64 ||
+        verifyJoinSplitSignature(raw, tx, height).ok() == null) { return false }
+    if (height >= OverwinterHeight && verifyJoinSplitSignature(raw, tx, 0u64).ok() != null) {
+      return false
+    }
+    val offset = legacyJoinSplitPubKey(tx) + 64u64
+    raw[offset] = raw[offset] ^ 1u8
+    val rejected = verifyJoinSplitSignature(raw, tx, height)
+    when (rejected) {
+      is Ok -> { return false }
+      is Err -> {
+        if (decodeErrorName(rejected.error) != decodeErrorName(DecodeError.JoinSplitSignature)) {
+          return false
+        }
+      }
+    }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun verifyEd25519TorsionVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 1024u64)
+  var encodings = Buf<Bytes>()
+  for (i in 0u64 until 14u64) {
+    val point = readVectorHex(reader, inp) ?: return false
+    if (point.len != 32u64) { return false }
+    encodings.push(point)
+  }
+  for (i in 0u64 until 14u64) {
+    val outcomes = readVectorLine(reader, inp) ?: return false
+    if (outcomes.len != 14u64) { return false }
+    val a = encodings[i].share()
+    var pk: Array<U8, 32> = [0u8; 32]
+    pk.copyFrom(a)
+    for (j in 0u64 until 14u64) {
+      val r = encodings[j].share()
+      var sig: Array<U8, 64> = [0u8; 64]
+      sig.sub(0u64, 32u64).copyFrom(r)
+      val accepted = ed25519_verify_zcash_pre_canopy(pk, sig, b"Zcash")
+      val expected = if (accepted) { 49u8 } else { 48u8 }
+      if (outcomes[j] != expected || !ed25519_verify_zip215(pk, sig, b"Zcash")) { return false }
+      sig[63u64] = 255u8
+      if (ed25519_verify_zip215(pk, sig, b"Zcash") ||
+          ed25519_verify_zcash_pre_canopy(pk, sig, b"Zcash")) { return false }
+    }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun verifySignatureVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 16384u64)
+  val modes: Array<U8, 6> = [1u8, 2u8, 3u8, 129u8, 130u8, 131u8]
+  for (i in 0u64 until 10u64) {
+    val raw = readVectorHex(reader, inp) ?: return false
+    val spent = readVectorHex(reader, inp) ?: return false
+    val inputText = readVectorLine(reader, inp) ?: return false
+    var index = 0u64
+    if (!equalBytes(inputText, b"-")) {
+      val parsed = parseU64In(inputText, 0u64, inputText.len, 10u32)
+      when (parsed) {
+        is Err -> { return false }
+        is Ok -> { index = parsed.value }
+      }
+    }
+    val shielded = readVectorLine(reader, inp) ?: return false
+    if (!signatureMatches(raw, spent, None, 1u8, shielded)) { return false }
+    for (mode in 0u64 until 6u64) {
+      val expected = readVectorLine(reader, inp) ?: return false
+      if (!signatureMatches(raw, spent, Some(index), modes[mode], expected)) { return false }
+    }
+    var extra = spent.share()
+    extra.push(0u8)
+    val invalid = transactionSignatureDigest(raw, extra, None, 1u8)
+    when (invalid) {
+      is Ok -> { return false }
+      is Err -> {
+        if (decodeErrorName(invalid.error) != decodeErrorName(DecodeError.SignatureContext)) {
+          return false
+        }
+      }
+    }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun rejectsOrchardSignature(raw: &Bytes, spent: &Bytes, expected: DecodeError): Bool {
+  val checked = verifyOrchardSignatures(raw, spent)
+  when (checked) {
+    is Ok -> false
+    is Err -> decodeErrorName(checked.error) == decodeErrorName(expected)
+  }
+}
+
+private fun verifyOrchardAccounting(sample: &Bytes, spent: &Bytes): Result<Bool, DecodeError> {
+  var raw = Bytes.zeros(17u64)
+  raw.append(sample)
+  var cursor = 17u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len || tx.effects.transparent.inputs != 1u64) { return Ok(false) }
+  val start = tx.effects.transparent.inputStart
+  val key = Outpoint(raw.loadLe64(start), raw.loadLe64(start + 8u64),
+    raw.loadLe64(start + 16u64), raw.loadLe64(start + 24u64), raw.loadLe32(start + 32u64))
+  var spentAt = 0u64
+  val output = readTransparentOutput(spent, spentAt)?
+  if (spentAt != spent.len) { return Ok(false) }
+  var view = hashMapSip<Outpoint, Coin>(13u64, 71u64)
+  view.set(key, Coin(output.amount, 1u64, false, spent.sub(output.body, output.size).toBuf()))
+  var entries = Buf<IndexedTransaction>()
+  val empty = TransparentEffects(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u128)
+  entries.push(IndexedTransaction(Bytes.zeros(32u64), empty, KnownValueFlow(0u64, 0u64), None))
+  val flow = knownValueFlow(tx.effects)?
+  entries.push(IndexedTransaction(
+    tx.digests.txid.share(),
+    tx.effects.transparent,
+    flow,
+    Some(tx.share())
+  ))
+
+  var inputAt = start
+  val input = readTransparentInput(raw, inputAt)?
+  if (input.body == input.sequence) { return Ok(false) }
+  val firstOpcode = raw[input.body]
+  raw[input.body] = 0x6au8
+  val badScript = projectTransparentAccounting(view, raw, entries, NU62Height, 0u64)
+  when (badScript) {
+    is Ok -> { return Ok(false) }
+    is Err -> {
+      if (decodeErrorName(badScript.error) != decodeErrorName(DecodeError.TransparentScript) ||
+          !view.contains(key)) { return Ok(false) }
+    }
+  }
+  raw[input.body] = firstOpcode
+  val sig = tx.effects.orchard.bindingSignature + 32u64
+  raw[sig] = raw[sig] ^ 1u8
+  val altered = projectTransparentAccounting(view, raw, entries, NU62Height, 0u64)
+  when (altered) {
+    is Ok -> { return Ok(false) }
+    is Err -> {
+      if (decodeErrorName(altered.error) != decodeErrorName(DecodeError.BindingSignature) ||
+          !view.contains(key)) { return Ok(false) }
+    }
+  }
+  raw[sig] = raw[sig] ^ 1u8
+  val accepted = projectTransparentAccounting(view, raw, entries, NU62Height, 0u64)
+  when (accepted) {
+    is Err -> Ok(false)
+    is Ok -> Ok(!view.contains(key))
+  }
+}
+
+private fun verifyRedPallasVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  for (i in 0u64 until 2u64) {
+    var raw = readVectorHex(reader, inp) ?: return false
+    val spent = readVectorHex(reader, inp) ?: return false
+    if (i == 0u64) {
+      val accounting = verifyOrchardAccounting(raw, spent)
+      when (accounting) {
+        is Err -> { return false }
+        is Ok -> { if (!accounting.value) { return false } }
+      }
+    }
+    val checked = verifyOrchardSignatures(raw, spent)
+    when (checked) {
+      is Err -> { return false }
+      is Ok -> {
+        val orchard = if (i == 0u64) { 2u64 } else { 0u64 }
+        if (checked.value.orchard != orchard || checked.value.ironwood != 2u64 - orchard ||
+            checked.value.binding != 1u64) { return false }
+      }
+    }
+    var cursor = 0u64
+    val decoded = decodeTransactionAt(raw, cursor)
+    when (decoded) {
+      is Err -> { return false }
+      is Ok -> {
+        val action =
+          if (i == 0u64) { decoded.value.effects.orchard } else { decoded.value.effects.ironwood }
+        val spend = action.signaturesStart + 32u64
+        raw[spend] = raw[spend] ^ 1u8
+        if (!rejectsOrchardSignature(raw, spent, DecodeError.SpendAuthorization)) { return false }
+        raw[spend] = raw[spend] ^ 1u8
+        val binding = action.bindingSignature + 32u64
+        raw[binding] = raw[binding] ^ 1u8
+        if (!rejectsOrchardSignature(raw, spent, DecodeError.BindingSignature)) { return false }
+      }
+    }
+  }
+  var extra = Bytes()
+  reader.readLine(inp, extra) == 0u64
+}
+
+private fun scriptHashCase(size: U64, sha1: &Bytes, ripemd: &Bytes, hash160: &Bytes): Bool {
+  var msg = Bytes.withCapacity(size)
+  for (i in 0u64 until size) { msg.push((i * 37u64 + 11u64).truncU8()) }
+  val a = hexEncode(scriptSha1(msg))
+  val b = hexEncode(scriptRipemd160(msg))
+  val c = hexEncode(scriptHash160(msg))
+  equalBytes(a.utf8, sha1) && equalBytes(b.utf8, ripemd) && equalBytes(c.utf8, hash160)
+}
+
+// Independent known answers for empty, padding-boundary, and maximum-sized Script elements.
+private fun scriptHashTests(): Bool =
+  scriptHashCase(0u64, b"da39a3ee5e6b4b0d3255bfef95601890afd80709",
+    b"9c1185a5c5e9fc54612808977ee8f548b2258d31",
+    b"b472a266d0bd89c13706a4132ccfb16f7c3b9fcb") &&
+  scriptHashCase(55u64, b"c4622048cfef59b72875839ee7ae1cbcf55e7658",
+    b"cb9a91b689c2e5a5aff392733f33c8fb75998dbb",
+    b"c53548d1abf61a5885cbb31d1171cf39aa10b88e") &&
+  scriptHashCase(56u64, b"ddc12942656468475970fa4fa49161f52ed138e4",
+    b"0fde8285ccc694b28a3205e30e3153c3f2a2dfa2",
+    b"0cb0e4b33d24d92539e78994b9a420d619c83e17") &&
+  scriptHashCase(63u64, b"7f8c3fa49f1297bd8b9feb964b6b419987f9f0d1",
+    b"28d9c6a82ecf3196a0c5ab9cd79053118ca43301",
+    b"b0da4d46809494e38538e6ebac6d0e16ee55e541") &&
+  scriptHashCase(64u64, b"a334b47180c61fd522f99905ec02c36f9e848211",
+    b"c9b1871a7c604823d7cc8cc48e4ea37a4f841001",
+    b"bf2662d045bb5256779113913e42d0d1f8cac3b4") &&
+  scriptHashCase(65u64, b"dd27d9eb923d39687e10872c3e8133ba2f0a68a1",
+    b"26bc5a01292f459c7bd3310eaf53b72d25df1e71",
+    b"ac113c100fead3b4f6e1e1e59b814b89d28bc4c9") &&
+  scriptHashCase(520u64, b"1f225706045767a4f335b52121a61d8b62ceb2d2",
+    b"bac17ef54eb8d13c3761b6b215326ddcbe871a50",
+    b"ce3a41259a3709757407eaa016e2ad1331645013")
+
+private fun scriptBudgetTests(): Bool {
+  val staticScript = hexDecode(b"01ac52aead4c").ok() ?: return false
+  if (scriptSignatureOps(staticScript, false) != 21u64 ||
+      scriptSignatureOps(staticScript, true) != 3u64) { return false }
+  val raw = hexDecode(b"01000000000000000000").ok() ?: return false
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor).ok() ?: return false
+  // The CHECKSIG is counted even though its branch never runs.
+  val redeem = hexDecode(b"0063ac6851").ok() ?: return false
+  var scriptSig = Bytes()
+  scriptSig.push(5u8)
+  scriptSig.append(redeem)
+  var scriptPubKey = Bytes()
+  scriptPubKey.push(0xa9u8)
+  scriptPubKey.push(20u8)
+  scriptPubKey.append(scriptHash160(redeem))
+  scriptPubKey.push(0x87u8)
+  val input = ScriptInput(0u64, 0u64, 0u32, 0u32, ScriptMainnetFlags)
+  var count = MaxBlockSignatureOps - 1u64
+  if (verifyTransparentScript(raw, tx, b"", scriptSig, scriptPubKey, input, count).ok() == null ||
+      count != MaxBlockSignatureOps) { return false }
+  val rejected = verifyTransparentScript(raw, tx, b"", scriptSig, scriptPubKey, input, count)
+  when (rejected) {
+    is Ok -> false
+    is Err -> decodeErrorName(rejected.error) == decodeErrorName(DecodeError.BlockSignatureOps)
+  }
+}
+
+private fun scriptVerdicts(
+  raw: &Bytes, spent: &Bytes, height: U64, flags: U32
+): Bytes? {
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor).ok() ?: return null
+  if (cursor != raw.len) { return null }
+  var inputAt = tx.effects.transparent.inputStart
+  var spentAt = 0u64
+  var verdicts = Bytes.withCapacity(tx.effects.transparent.inputs)
+  for (i in 0u64 until tx.effects.transparent.inputs) {
+    var signatureOps = 0u64
+    val span = readTransparentInput(raw, inputAt).ok() ?: return null
+    val output = readTransparentOutput(spent, spentAt).ok() ?: return null
+    val input = ScriptInput(
+      i,
+      output.amount,
+      raw.loadLe32(span.sequence),
+      mainnetTransactionBranch(height),
+      flags
+    )
+    val valid =
+      verifyTransparentScript(raw, tx, spent, raw.sub(span.body, span.sequence - span.body),
+        spent.sub(output.body, output.size), input, signatureOps).ok() != null
+    verdicts.push(if (valid) { 49u8 } else { 48u8 })
+  }
+  if (spentAt == spent.len) { Some(verdicts) } else { None }
+}
+
+private partial fun verifyScriptVectors(inp: &mut In, out: &mut Out, err: &mut Out): U8 {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var records = 0u64
+  var inputs = 0u64
+  var failures = 0u64
+  while (true) {
+    var heightLine = Bytes()
+    val width = reader.readLine(inp, heightLine)
+    if (width == 0u64) { break }
+    if (width != heightLine.len || heightLine[width - 1u64] != 10u8) { return 2u8 }
+    val flagsText = readVectorLine(reader, inp) ?: return 2u8
+    val height = vectorNumber(heightLine.sub(0u64, width - 1u64)) ?: return 2u8
+    val flags = vectorNumber(flagsText) ?: return 2u8
+    if (flags > 0x3fbu64 || (flags & 4u64) != 0u64) { return 2u8 }
+    val raw = readVectorHex(reader, inp) ?: return 2u8
+    val spent = readVectorHex(reader, inp) ?: return 2u8
+    val expected = readVectorLine(reader, inp) ?: return 2u8
+    val actual = scriptVerdicts(raw, spent, height, flags.truncU32())
+    if (actual == null || !equalBytes(actual, expected)) {
+      if (failures < 20u64) {
+        err.write(b"Script mismatch at record ")
+        err.printU64(records)
+      }
+      failures = failures + 1u64
+    }
+    records = records + 1u64
+    inputs = inputs + expected.len
+  }
+  out.write(b"Script records ")
+  out.printU64(records)
+  out.write(b"inputs ")
+  out.printU64(inputs)
+  out.write(b"mismatches ")
+  out.printU64(failures)
+  if (records != 0u64 && failures == 0u64) { 0u8 } else { 1u8 }
+}
+
+// ZeBend and Zakura's transparent validation harnesses consume the same ZTV1 records.
+// Emit one line of verdict bits per record for matched-input comparisons.
+private partial fun scriptZtv(inp: &mut In, out: &mut Out): U8 {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var header = Bytes()
+  if (reader.readExact(inp, header, 8u64) != 8u64 ||
+      !equalBytes(header.sub(0u64, 4u64), b"ZTV1")) { return 2u8 }
+  val records = header.loadLe32(4u64).toU64()
+  for (record in 0u64 until records) {
+    header.clear()
+    if (reader.readExact(inp, header, 12u64) != 12u64) { return 2u8 }
+    val height = header.loadLe32(0u64).toU64()
+    val flags = header.loadLe32(4u64)
+    val txSize = header.loadLe32(8u64).toU64()
+    if ((flags & ~0x3fbu32) != 0u32 || txSize > MaxTransactionBytes) { return 2u8 }
+    var raw = Bytes()
+    if (reader.readExact(inp, raw, txSize) != txSize) { return 2u8 }
+    header.clear()
+    if (reader.readExact(inp, header, 4u64) != 4u64) { return 2u8 }
+    val prevCount = header.loadLe32(0u64).toU64()
+    if (prevCount > txSize / 41u64) { return 2u8 }
+    var spent = Bytes()
+    for (i in 0u64 until prevCount) {
+      header.clear()
+      if (reader.readExact(inp, header, 12u64) != 12u64) { return 2u8 }
+      val size = header.loadLe32(8u64).toU64()
+      if (size > MaxTransactionBytes) { return 2u8 }
+      spent.pushLe64(header.loadLe64(0u64))
+      appendCompactSize(spent, size)
+      if (reader.readExact(inp, spent, size) != size) { return 2u8 }
+    }
+    val verdicts = scriptVerdicts(raw, spent, height, flags) ?: return 2u8
+    out.println(verdicts)
+  }
+  header.clear()
+  if (reader.readExact(inp, header, 1u64) == 0u64) { 0u8 } else { 2u8 }
+}
+
+// ZeBend's Sapling oracle and the Zakura harness use the same binary chunk.
+private partial fun redJubjubChunk(inp: &mut In, out: &mut Out): U8 {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var header = Bytes()
+  if (reader.readExact(inp, header, 4u64) != 4u64) { return 2u8 }
+  val count = header.loadLe32(0u64).toU64()
+  for (i in 0u64 until count) {
+    header.clear()
+    if (reader.readExact(inp, header, 144u64) != 144u64) { return 2u8 }
+    val kind = header.loadLe32(0u64)
+    val widths = header.loadLe32(4u64)
+    val spendBytes = (widths & 0xffffu32).toU64() * 32u64
+    val outputBytes = (widths >> 16u32).toU64() * 32u64
+    val balance = header.loadLe64(8u64).truncI64()
+    if (kind > 1u32 || (kind == 0u32 && widths != 0u32)) { return 2u8 }
+    val valid = if (kind == 0u32) {
+      redJubjubVerify(header.sub(112u64, 32u64), header.sub(16u64, 64u64),
+        header.sub(80u64, 32u64), false, true)
+    } else {
+      var cvs = Bytes()
+      val width = spendBytes + outputBytes
+      if (reader.readExact(inp, cvs, width) != width) { return 2u8 }
+      val key =
+        redJubjubBindingKey(cvs.sub(0u64, spendBytes), cvs.sub(spendBytes, outputBytes), balance)
+      key != null &&
+        redJubjubVerify(key, header.sub(16u64, 64u64), header.sub(80u64, 32u64), true, true)
+    }
+    if (valid) { out.println(b"1") } else { out.println(b"0") }
+  }
+  header.clear()
+  if (reader.readExact(inp, header, 1u64) == 0u64) { 0u8 } else { 2u8 }
+}
+
+private fun verifyRedJubjubVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 8192u64)
+  val countText = readVectorLine(reader, inp) ?: return false
+  val count = vectorNumber(countText) ?: return false
+  if (count == 0u64) { return false }
+  for (i in 0u64 until count) {
+    val line = readVectorLine(reader, inp) ?: return false
+    if (line.len != 259u64 || (line[0u64] != 115u8 && line[0u64] != 98u8) ||
+        line[1u64] < 48u8 || line[1u64] > 49u8 || line[2u64] < 48u8 || line[2u64] > 49u8) {
+      return false
+    }
+    val bytes = hexDecode(line.sub(3u64, 256u64)).ok() ?: return false
+    val valid = redJubjubVerify(bytes.sub(0u64, 32u64), bytes.sub(32u64, 64u64),
+      bytes.sub(96u64, 32u64), line[0u64] == 98u8, line[1u64] == 49u8)
+    if (valid != (line[2u64] == 49u8)) { return false }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun verifySaplingAccounting(
+  raw: &mut Bytes, tx: &DecodedTransaction, spent: &Bytes, height: U64
+): Result<Bool, DecodeError> {
+  val start = tx.effects.transparent.inputStart
+  val key = Outpoint(raw.loadLe64(start), raw.loadLe64(start + 8u64),
+    raw.loadLe64(start + 16u64), raw.loadLe64(start + 24u64), raw.loadLe32(start + 32u64))
+  var spentAt = 0u64
+  val output = readTransparentOutput(spent, spentAt)?
+  if (spentAt != spent.len) { return Ok(false) }
+  var view = hashMapSip<Outpoint, Coin>(13u64, 71u64)
+  view.set(key, Coin(output.amount, 1u64, false, spent.sub(output.body, output.size).toBuf()))
+  var entries = Buf<IndexedTransaction>()
+  val stub = TransparentEffects(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u128)
+  entries.push(IndexedTransaction(Bytes.zeros(32u64), stub, KnownValueFlow(0u64, 0u64), None))
+  val flow = knownValueFlow(tx.effects)?
+  entries.push(IndexedTransaction(
+    tx.digests.txid.share(),
+    tx.effects.transparent,
+    flow,
+    Some(tx.share())
+  ))
+  val bit = tx.saplingLayout.bindingSignature + 32u64
+  raw[bit] = raw[bit] ^ 1u8
+  val rejected = projectTransparentAccounting(view, raw, entries, height, 0u64)
+  raw[bit] = raw[bit] ^ 1u8
+  when (rejected) {
+    is Ok -> { return Ok(false) }
+    is Err -> {
+      if (decodeErrorName(rejected.error) != decodeErrorName(DecodeError.SaplingBindingSignature) ||
+          !view.contains(key)) { return Ok(false) }
+    }
+  }
+  val accepted = projectTransparentAccounting(view, raw, entries, height, 0u64)?
+  if (view.contains(key)) { return Ok(false) }
+  undoTransparentAccounting(view, accepted.undo)
+  Ok(view.contains(key))
+}
+
+private fun saplingVector(
+  raw: &mut Bytes, spent: &Bytes, height: U64, spends: U64, outputs: U64
+): Result<Bool, DecodeError> {
+  var cursor = 0u64
+  val tx = decodeTransactionAt(raw, cursor)?
+  if (cursor != raw.len || tx.effects.sapling.spends != spends || tx.effects.sapling.outputs != outputs) {
+    return Ok(false)
+  }
+  val result = verifySaplingSignatures(raw, spent, height)?
+  if (result.spends != spends || result.bindings != 1u64) { return Ok(false) }
+  if (spent.len != 0u64 && tx.effects.transparent.inputs == 1u64) {
+    val replay = verifySaplingAccounting(raw, tx, spent, height)?
+    if (!replay) { return Ok(false) }
+  }
+  val layout = tx.saplingLayout
+  val bindingBit = layout.bindingSignature + 32u64
+  raw[bindingBit] = raw[bindingBit] ^ 1u8
+  val binding = verifySaplingSignatures(raw, spent, height)
+  when (binding) {
+    is Ok -> { return Ok(false) }
+    is Err -> {
+      if (decodeErrorName(binding.error) != decodeErrorName(DecodeError.SaplingBindingSignature)) { return Ok(false) }
+    }
+  }
+  raw[bindingBit] = raw[bindingBit] ^ 1u8
+  if (spends != 0u64) {
+    val spendSignature =
+      if (tx.effects.header.version == 4u32) { layout.spends + SaplingV4SpendBytes - SignatureBytes }
+    else { layout.spendSignatures }
+    val spendBit = spendSignature + 32u64
+    raw[spendBit] = raw[spendBit] ^ 1u8
+    val spend = verifySaplingSignatures(raw, spent, height)
+    when (spend) {
+      is Ok -> { return Ok(false) }
+      is Err -> {
+        if (decodeErrorName(spend.error) != decodeErrorName(DecodeError.SaplingSpendSignature)) { return Ok(false) }
+      }
+    }
+    raw[spendBit] = raw[spendBit] ^ 1u8
+  }
+  if (outputs != 0u64) {
+    // Keep the original digest to isolate point decoding from signature checks.
+    val digest = shieldedAuthorizationDigest(raw, tx, spent, height)?
+    raw.sub(layout.outputs + 64u64, 32u64).fill(0u8)
+    val encoding = verifySaplingDigest(raw, tx, digest, height)
+    when (encoding) {
+      is Ok -> { return Ok(false) }
+      is Err -> {
+        if (decodeErrorName(encoding.error) != decodeErrorName(DecodeError.SaplingEncoding)) { return Ok(false) }
+      }
+    }
+  }
+  Ok(true)
+}
+
+private fun verifySaplingVectors(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  val countText = readVectorLine(reader, inp) ?: return false
+  val count = vectorNumber(countText) ?: return false
+  if (count == 0u64) { return false }
+  for (i in 0u64 until count) {
+    val heightText = readVectorLine(reader, inp) ?: return false
+    val height = vectorNumber(heightText) ?: return false
+    var raw = readVectorHex(reader, inp) ?: return false
+    val spent = readVectorHex(reader, inp) ?: return false
+    val spendText = readVectorLine(reader, inp) ?: return false
+    val spends = vectorNumber(spendText) ?: return false
+    val outputText = readVectorLine(reader, inp) ?: return false
+    val outputs = vectorNumber(outputText) ?: return false
+    if (saplingVector(raw, spent, height, spends, outputs).ok() != Some(true)) { return false }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun groth16RawInputs(kind: U8, fields: &Bytes): Bytes? {
+  if (kind == 0u8) {
+    return saplingSpendProofInputs(fields.sub(0u64, 32u64), fields.sub(32u64, 32u64),
+      fields.sub(64u64, 32u64), fields.sub(96u64, 32u64))
+  }
+  if (kind == 1u8) {
+    return saplingOutputProofInputs(fields.sub(0u64, 32u64), fields.sub(32u64, 32u64),
+      fields.sub(64u64, 32u64))
+  }
+  // The oracle stores Sprout's fields without ciphertext, in a different order.
+  var row = Bytes.zeros(GrothJoinSplitBytes)
+  row.sub(0u64, 16u64).copyFrom(fields.sub(288u64, 16u64))
+  row.sub(16u64, 32u64).copyFrom(fields.sub(0u64, 32u64))
+  row.sub(48u64, 64u64).copyFrom(fields.sub(64u64, 64u64))
+  row.sub(112u64, 64u64).copyFrom(fields.sub(192u64, 64u64))
+  row.sub(208u64, 32u64).copyFrom(fields.sub(32u64, 32u64))
+  row.sub(240u64, 64u64).copyFrom(fields.sub(128u64, 64u64))
+  sproutGroth16ProofInputs(row, fields.sub(256u64, 32u64))
+}
+
+private partial fun groth16Records(inp: &mut In, out: &mut Out, rawFields: Bool): U8 {
+  var reader = bufReaderWith(0u64, 65536u64)
+  var keys = emptyShieldedProofKeys()
+  var record = Bytes()
+  var fields = Bytes()
+  while (true) {
+    record.clear()
+    fields.clear()
+    val width = reader.readExact(inp, record, 200u64)
+    if (width == 0u64) { return 0u8 }
+    if (width != 200u64) { return 2u8 }
+    val code = record.loadLe32(0u64)
+    if (code > 2u32) { return 2u8 }
+    val kind = code.truncU8()
+    val encodedWidth = when (kind) { 0u8 -> 224u64; 1u8 -> 160u64; else -> 288u64 }
+    val fieldWidth = when (kind) { 0u8 -> 128u64; 1u8 -> 96u64; else -> 304u64 }
+    val fieldBytes = if (rawFields) { fieldWidth } else { encodedWidth }
+    if (reader.readExact(inp, fields, fieldBytes) != fieldBytes) { return 2u8 }
+    val inputs = if (rawFields) { groth16RawInputs(kind, fields) } else { Some(fields.share()) }
+    if (inputs == null) { out.println(b"3") }
+    else {
+      val key = readyGroth16Key(keys, kind).ok() ?: return 2u8
+      val verdict = groth16Verify(record.sub(8u64, 192u64), inputs, key)
+      when (verdict) {
+        Groth16Result.Valid -> out.println(b"1")
+        Groth16Result.Encoding -> out.println(b"0")
+        Groth16Result.Pairing -> out.println(b"2")
+        Groth16Result.Inputs -> out.println(b"3")
+      }
+    }
+  }
+  2u8
+}
+
+private fun verifyGroth16Transactions(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  val countText = readVectorLine(reader, inp) ?: return false
+  val count = vectorNumber(countText) ?: return false
+  if (count == 0u64) { return false }
+  var keys = emptyShieldedProofKeys()
+  for (i in 0u64 until count) {
+    val heightText = readVectorLine(reader, inp) ?: return false
+    val height = vectorNumber(heightText) ?: return false
+    var raw = readVectorHex(reader, inp) ?: return false
+    val spendText = readVectorLine(reader, inp) ?: return false
+    val spends = vectorNumber(spendText) ?: return false
+    val outputText = readVectorLine(reader, inp) ?: return false
+    val outputs = vectorNumber(outputText) ?: return false
+    val sproutText = readVectorLine(reader, inp) ?: return false
+    val sprout = vectorNumber(sproutText) ?: return false
+    var cursor = 0u64
+    val tx = decodeTransactionAt(raw, cursor).ok() ?: return false
+    if (cursor != raw.len || !transactionEraValid(tx.effects.header, height)) { return false }
+    val result = verifyShieldedGroth16(raw, tx, keys).ok() ?: return false
+    if (result.spends != spends || result.outputs != outputs || result.sprout != sprout) { return false }
+    val legacy = tx.effects.header.version == 4u32
+    val layout = tx.saplingLayout
+    val at = if (spends != 0u64) {
+      if (legacy) { layout.spends + 128u64 } else { layout.spendProofs }
+    } else if (outputs != 0u64) {
+      if (legacy) { layout.outputs + SaplingOutputBytes } else { layout.outputProofs }
+    } else { tx.legacy.joinsplits + 304u64 }
+    raw[at] = raw[at] ^ 0x20u8
+    val invalid = verifyShieldedGroth16(raw, tx, keys)
+    when (invalid) {
+      is Ok -> { return false }
+      is Err -> {
+        if (decodeErrorName(invalid.error) != decodeErrorName(DecodeError.Groth16Pairing)) { return false }
+      }
+    }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun rejectsLegacySprout(
+  raw: &Bytes, tx: &DecodedTransaction, expected: DecodeError
+): Bool {
+  val outcome = verifySproutLegacy(raw, tx)
+  when (outcome) {
+    is Ok -> false
+    is Err -> decodeErrorName(outcome.error) == decodeErrorName(expected)
+  }
+}
+
+private fun legacySproutMutations(raw: &mut Bytes, tx: &DecodedTransaction): Bool {
+  val start = tx.legacy.joinsplits + 304u64
+  // Flip the sign of an otherwise canonical point in each of the five equations.
+  val equationPoints = [33u64, 131u64, 197u64, 263u64, 230u64]
+  for (i in 0u64 until 5u64) {
+    val at = start + equationPoints[i]
+    raw[at] = raw[at] ^ 1u8
+    val rejected = rejectsLegacySprout(raw, tx, DecodeError.SproutLegacyPairing)
+    raw[at] = raw[at] ^ 1u8
+    if (!rejected) { return false }
+  }
+  val inputOffsets = [tx.legacy.joinsplits + 48u64, legacyJoinSplitPubKey(tx)]
+  for (i in 0u64 until 2u64) {
+    val at = inputOffsets[i]
+    raw[at] = raw[at] ^ 1u8
+    val rejected = rejectsLegacySprout(raw, tx, DecodeError.SproutLegacyPairing)
+    raw[at] = raw[at] ^ 1u8
+    if (!rejected) { return false }
+  }
+  // Invalid prefix, then out-of-range coordinates in both groups.
+  val aPrefix = raw[start]
+  raw[start] = 0u8
+  val rejectedPrefix = rejectsLegacySprout(raw, tx, DecodeError.SproutLegacyEncoding)
+  raw[start] = aPrefix
+  if (!rejectedPrefix) { return false }
+  val aHigh = raw[start + 1u64]
+  raw[start + 1u64] = 255u8
+  val rejectedA = rejectsLegacySprout(raw, tx, DecodeError.SproutLegacyEncoding)
+  raw[start + 1u64] = aHigh
+  if (!rejectedA) { return false }
+  val bHigh = raw[start + 67u64]
+  raw[start + 67u64] = 255u8
+  val rejectedB = rejectsLegacySprout(raw, tx, DecodeError.SproutLegacyEncoding)
+  raw[start + 67u64] = bHigh
+  if (!rejectedB) { return false }
+  // The twist point at x = 1 exists, but its order does not divide r.
+  var outsideSubgroup = Bytes.zeros(65u64)
+  outsideSubgroup[0u64] = 10u8
+  outsideSubgroup[64u64] = 1u8
+  bn254DecodeG2(outsideSubgroup) == null
+}
+
+private fun verifyLegacySproutTransactions(inp: &mut In): Bool {
+  var reader = bufReaderWith(0u64, 32768u64)
+  val countText = readVectorLine(reader, inp) ?: return false
+  val count = vectorNumber(countText) ?: return false
+  if (count == 0u64) { return false }
+  for (i in 0u64 until count) {
+    val heightText = readVectorLine(reader, inp) ?: return false
+    val height = vectorNumber(heightText) ?: return false
+    val expectedText = readVectorLine(reader, inp) ?: return false
+    val expected = vectorNumber(expectedText) ?: return false
+    var raw = readVectorHex(reader, inp) ?: return false
+    var cursor = 0u64
+    val tx = decodeTransactionAt(raw, cursor).ok() ?: return false
+    if (cursor != raw.len || expected == 0u64 || !transactionEraValid(tx.effects.header, height)) {
+      return false
+    }
+    if (verifySproutLegacy(raw, tx).ok() != Some(expected)) { return false }
+    if (i == 0u64 && !legacySproutMutations(raw, tx)) { return false }
+  }
+  var rest = Bytes()
+  reader.readLine(inp, rest) == 0u64
+}
+
+private fun checkGroth16Block(raw: &mut Bytes): Result<Bool, DecodeError> {
+  var keys = emptyShieldedProofKeys()
+  val checked = indexAccountingBlock(raw, 1687106u64, keys)?
+  var cursor = HeaderBytes
+  val count = compactSize(raw, cursor)?
+  for (i in 0u64 until count) {
+    val tx = decodeTransactionAt(raw, cursor)?
+    if (tx.effects.header.version == 5u32 && tx.effects.sapling.spends != 0u64) {
+      val at = tx.saplingLayout.spendProofs
+      // A v5 proof is authorizing data. A sign flip keeps the txid and Merkle root.
+      raw[at] = raw[at] ^ 0x20u8
+      val invalid = indexAccountingBlock(raw, 1687106u64, keys)
+      when (invalid) {
+        is Ok -> { return Ok(false) }
+        is Err -> { return Ok(decodeErrorName(invalid.error) == decodeErrorName(DecodeError.Groth16Pairing)) }
+      }
+    }
+  }
+  Ok(false)
+}
+
+private fun checkNoteMerkleVectors(inp: &mut In, orchard: Bool): Bool {
+  var reader = bufReaderWith(0u64, 8192u64)
+  val countText = readVectorLine(reader, inp) ?: return false
+  val count = vectorNumber(countText) ?: return false
+  if (count == 0u64) { return false }
+  val orchardTable = if (orchard) { Some(prepareOrchardMerkle()) } else { None }
+  val saplingTable = if (orchard) { None } else { Some(prepareSaplingMerkle()) }
+  for (i in 0u64 until count) {
+    val levelText = readVectorLine(reader, inp) ?: return false
+    val level = vectorNumber(levelText) ?: return false
+    val left = readVectorHex(reader, inp) ?: return false
+    val right = readVectorHex(reader, inp) ?: return false
+    val expected = readVectorHex(reader, inp) ?: return false
+    if (level >= SaplingTreeDepth || left.len != 32u64 || right.len != 32u64 || expected.len != 32u64) {
+      return false
+    }
+    val a = noteHashAt(left, 0u64)
+    val b = noteHashAt(right, 0u64)
+    val l = [a.a, a.b, a.c, a.d]
+    val r = [b.a, b.b, b.c, b.d]
+    val got = if (orchardTable != null) { orchardMerkleParent(orchardTable, level, l, r) }
+    else if (saplingTable != null) { saplingMerkleParent(saplingTable, level, l, r) }
+    else { return false }
+    if (noteHashAt(expected, 0u64) != NoteHash(
+      got[0u64],
+      got[1u64],
+      got[2u64],
+      got[3u64]
+    )) { return false }
+  }
+  var extra = Bytes()
+  reader.readLine(inp, extra) == 0u64
+}
+
+// A u32 segment count, then each segment's u32 leaf count, commitments, and final root.
+private fun checkNoteFrontier(inp: &mut In, tree: &NoteTree): Result<Bool, DecodeError> {
+  var reader = bufReaderWith(0u64, 32768u64)
+  var record = Bytes.withCapacity(32u64)
+  if (reader.readExact(inp, record, 4u64) != 4u64) { return Ok(false) }
+  val segments = record.loadLe32(0u64).toU64()
+  if (segments == 0u64) { return Ok(false) }
+  var frontier = emptyFrontier()
+  for (i in 0u64 until segments) {
+    record.clear()
+    if (reader.readExact(inp, record, 4u64) != 4u64) { return Ok(false) }
+    val leaves = record.loadLe32(0u64).toU64()
+    for (j in 0u64 until leaves) {
+      record.clear()
+      if (reader.readExact(inp, record, 32u64) != 32u64) { return Ok(false) }
+      frontier = appendNote(tree, frontier, noteHashAt(record, 0u64))?
+    }
+    record.clear()
+    if (reader.readExact(inp, record, 32u64) != 32u64 ||
+        noteRoot(tree, frontier) != noteHashAt(record, 0u64)) { return Ok(false) }
+  }
+  record.clear()
+  Ok(reader.readExact(inp, record, 1u64) == 0u64)
+}
+
+private fun fixtureJoinSplits(out: &mut Buf<U8>, roots: &Buf<NoteHash>, seed: U64) {
+  out.pushLe32(2u32)
+  out.append(Bytes.zeros(6u64))
+  appendCompactSize(out, roots.len)
+  for (i in 0u64 until roots.len) {
+    val n = seed + 4u64 * i
+    out.append(Bytes.zeros(16u64))
+    appendNoteHash(out, roots[i])
+    for (j in 0u64 until 4u64) { appendNoteHash(out, NoteHash(n + j, 0u64, 0u64, 0u64)) }
+    out.append(Bytes.zeros(PHGRJoinSplitBytes - 176u64))
+  }
+  out.append(Bytes.zeros(96u64))
+}
+
+private fun fixtureStateEntries(
+  raw: &Bytes,
+  count: U64
+): Result<Buf<IndexedTransaction>, DecodeError> {
+  var entries = Buf<IndexedTransaction>()
+  var cursor = 0u64
+  for (i in 0u64 until count) {
+    val tx = decodeTransactionAt(raw, cursor)?
+    entries.push(IndexedTransaction(tx.digests.txid.share(), tx.effects.transparent,
+      KnownValueFlow(0u64, 0u64), Some(tx.share())))
+  }
+  if (cursor != raw.len) { return Err(DecodeError.Trailing) }
+  Ok(entries)
+}
+
+private fun shieldedRollbackTests(): Result<Bool, DecodeError> {
+  var state = newShieldedState(111u64, 222u64)
+  val empty = state.sproutTree.empty[SproutTreeDepth]
+  val first = appendNote(state.sproutTree, state.sprout, NoteHash(3u64, 0u64, 0u64, 0u64))?
+  val second = appendNote(state.sproutTree, first, NoteHash(4u64, 0u64, 0u64, 0u64))?
+  val intermediate = noteRoot(state.sproutTree, second)
+  var links = Buf<NoteHash>()
+  links.push(empty)
+  links.push(intermediate)
+  links.push(intermediate)
+  var raw = Bytes()
+  fixtureJoinSplits(raw, links, 1u64)
+  val entries = fixtureStateEntries(raw, 1u64)?
+  var wrongScope = raw.share()
+  var scoped = Buf<NoteHash>()
+  scoped.push(intermediate)
+  fixtureJoinSplits(wrongScope, scoped, 200u64)
+  val otherEntries = fixtureStateEntries(wrongScope, 2u64)?
+  val rejected = projectShieldedState(state, wrongScope, otherEntries, 396u64)
+  when (rejected) {
+    is Ok -> { return Ok(false) }
+    is Err -> {
+      if (decodeErrorName(rejected.error) != decodeErrorName(DecodeError.UnknownSproutAnchor)) {
+        return Ok(false)
+      }
+    }
+  }
+  if (state.sprout.count != 0u64 || state.nullifiers.len() != 0u64 || state.sproutAnchors.len() != 1u64) {
+    return Ok(false)
+  }
+  val undo = projectShieldedState(state, raw, entries, 396u64)?
+  if (state.sprout.count != 6u64 || state.nullifiers.len() != 6u64 ||
+      state.sproutAnchors.contains(intermediate)) { return Ok(false) }
+  val reused = projectShieldedState(state, raw, entries, 397u64)
+  when (reused) {
+    is Ok -> { return Ok(false) }
+    is Err -> {
+      if (decodeErrorName(reused.error) != decodeErrorName(DecodeError.ReusedNullifier) ||
+          state.sprout.count != 6u64 || state.nullifiers.len() != 6u64) { return Ok(false) }
+    }
+  }
+  undoShieldedState(state, undo)
+  if (state.sprout.count != 0u64 || state.nullifiers.len() != 0u64 || state.sproutAnchors.len() != 1u64) {
+    return Ok(false)
+  }
+
+  // Two empty commitments leave the root unchanged while advancing the frontier.
+  var sameRoot = Bytes()
+  var emptyAnchor = Buf<NoteHash>()
+  emptyAnchor.push(empty)
+  fixtureJoinSplits(sameRoot, emptyAnchor, 200u64)
+  val commitments = 11u64 + 112u64
+  sameRoot.storeLe64(commitments, 0u64)
+  sameRoot.storeLe64(commitments + 32u64, 0u64)
+  val sameEntries = fixtureStateEntries(sameRoot, 1u64)?
+  val sameUndo = projectShieldedState(state, sameRoot, sameEntries, 396u64)?
+  val updatedAnchor = state.sproutAnchors.get(empty) ?: return Ok(false)
+  if (updatedAnchor.count != 2u64 || state.sproutAnchors.len() != 1u64) { return Ok(false) }
+  undoShieldedState(state, sameUndo)
+  val restoredAnchor = state.sproutAnchors.get(empty) ?: return Ok(false)
+  if (restoredAnchor.count != 0u64 || state.nullifiers.len() != 0u64) { return Ok(false) }
+
+  Ok(true)
+}
+
+private fun fixtureAnchor(out: &mut Buf<U8>, at: U64, root: NoteHash) {
+  out.storeLe64(at, root.a)
+  out.storeLe64(at + 8u64, root.b)
+  out.storeLe64(at + 16u64, root.c)
+  out.storeLe64(at + 24u64, root.d)
+}
+
+private fun shieldedError(result: &Result<ShieldedUndo, DecodeError>, expected: DecodeError): Bool =
+  when (result) {
+    is Ok -> false
+    is Err -> decodeErrorName(result.error) == decodeErrorName(expected)
+  }
+
+private fun actionStateTests(): Result<Bool, DecodeError> {
+  var state = newShieldedState(313u64, 197u64)
+  val empty = state.orchard.tip.root
+  val bundleWidth = 1u64 + OrchardActionBytes + 41u64 + 1u64 + 2u64 * SignatureBytes
+  val orchardAt = 25u64
+  val ironwoodAt = orchardAt + bundleWidth
+  val orchardAnchorAt = orchardAt + OrchardActionBytes + 9u64
+  val ironwoodAnchorAt = orchardAnchorAt + bundleWidth
+  var actions = Bytes.zeros(24u64 + 2u64 * bundleWidth)
+  actions.storeLe32(0u64, 0x80000006u32)
+  actions.storeLe32(4u64, 0xd884b698u32)
+  actions[orchardAt - 1u64] = 1u8
+  actions[ironwoodAt - 1u64] = 1u8
+  actions[orchardAt + OrchardActionBytes] = 2u8
+  actions[ironwoodAt + OrchardActionBytes] = 1u8
+  actions.storeLe64(orchardAt + 96u64, 3u64)
+  actions.storeLe64(ironwoodAt + 96u64, 7u64)
+  fixtureAnchor(actions, orchardAnchorAt, empty)
+  fixtureAnchor(actions, ironwoodAnchorAt, empty)
+  // The Pallas generator has affine coordinates (-1, 2).
+  val epk = NoteHash(0x992d30ed00000000u64, 0x224698fc094cf91bu64, 0u64, 0x4000000000000000u64)
+  fixtureAnchor(actions, orchardAt + 128u64, epk)
+  fixtureAnchor(actions, ironwoodAt + 128u64, epk)
+  var cursor = 0u64
+  val decoded = decodeTransactionAt(actions, cursor)?
+  val orchard = decoded.effects.orchard
+  val ironwood = decoded.effects.ironwood
+  if (checkActionEncodings(actions, orchard).ok() != Some(true) ||
+      checkActionEncodings(actions, ironwood).ok() != Some(true)) { return Ok(false) }
+  var badEncoding = actions.share()
+  badEncoding[ironwoodAt + 127u64] = 128u8
+  if (checkActionEncodings(badEncoding, ironwood).ok() == Some(true)) { return Ok(false) }
+  fixtureAnchor(badEncoding, orchardAt + 128u64, NoteHash(0u64, 0u64, 0u64, 0u64))
+  if (checkActionEncodings(badEncoding, orchard).ok() == Some(true)) { return Ok(false) }
+
+  val bothPools = fixtureStateEntries(actions, 1u64)?
+  var wrong = actions.share()
+  wrong[ironwoodAnchorAt] = wrong[ironwoodAnchorAt] ^ 1u8
+  val badIronwood = projectShieldedState(state, wrong, bothPools, NU63Height)
+  if (!shieldedError(badIronwood, DecodeError.UnknownIronwoodAnchor) ||
+      state.orchard.tip.frontier.count != 0u64 ||
+      state.nullifiers.len() != 0u64) { return Ok(false) }
+
+  val bothUndo = projectShieldedState(state, actions, bothPools, NU63Height)?
+  val orchardRoot = state.orchard.tip.root
+  val ironwoodRoot = state.ironwood.tip.root
+  if (state.nullifiers.len() != 2u64 || orchardRoot == ironwoodRoot ||
+      state.orchard.tip.frontier.count != 1u64 || state.ironwood.tip.frontier.count != 1u64 ||
+      !state.orchard.anchors.contains(orchardRoot) ||
+      !state.ironwood.anchors.contains(ironwoodRoot)) {
+    return Ok(false)
+  }
+  val repeated = projectShieldedState(state, actions, bothPools, NU63Height)
+  if (!shieldedError(repeated, DecodeError.ReusedNullifier)) { return Ok(false) }
+
+  var next = actions.share()
+  next.storeLe64(orchardAt + 32u64, 1u64)
+  next.storeLe64(ironwoodAt + 32u64, 1u64)
+  fixtureAnchor(next, orchardAnchorAt, ironwoodRoot)
+  val cross = projectShieldedState(state, next, bothPools, NU63Height + 1u64)
+  if (!shieldedError(cross, DecodeError.UnknownOrchardAnchor)) { return Ok(false) }
+  fixtureAnchor(next, orchardAnchorAt, orchardRoot)
+  fixtureAnchor(next, ironwoodAnchorAt, ironwoodRoot)
+  val nextUndo = projectShieldedState(state, next, bothPools, NU63Height + 1u64)?
+  if (state.nullifiers.len() != 4u64 || state.orchard.tip.frontier.count != 2u64 ||
+      state.ironwood.tip.frontier.count != 2u64) { return Ok(false) }
+  undoShieldedState(state, nextUndo)
+  undoShieldedState(state, bothUndo)
+
+  var sameBlock = actions.share()
+  sameBlock.append(next)
+  val sameEntries = fixtureStateEntries(sameBlock, 2u64)?
+  val premature = projectShieldedState(state, sameBlock, sameEntries, NU63Height)
+  Ok(shieldedError(premature, DecodeError.UnknownOrchardAnchor) && state.nullifiers.len() == 0u64 &&
+      state.orchard.tip.frontier.count == 0u64 && state.ironwood.tip.frontier.count == 0u64 &&
+      state.orchard.anchors.len() == 1u64 && state.ironwood.anchors.len() == 1u64)
+}
+
+private fun shieldedBlockVectors(inp: &mut In): Result<Bool, DecodeError> {
+  var reader = bufReaderWith(0u64, 32768u64)
+  val countText = readVectorLine(reader, inp) ?: return Ok(false)
+  val count = vectorNumber(countText) ?: return Ok(false)
+  var state = newShieldedState(71u64, 31u64)
+  var keys = emptyShieldedProofKeys()
+  for (i in 0u64 until count) {
+    val heightText = readVectorLine(reader, inp) ?: return Ok(false)
+    val height = vectorNumber(heightText) ?: return Ok(false)
+    var raw = readVectorHex(reader, inp) ?: return Ok(false)
+    val sproutRoot = readVectorHex(reader, inp) ?: return Ok(false)
+    val block = indexAccountingBlock(raw, height, keys)?
+    var selected = Buf<IndexedTransaction>()
+    for (j in 0u64 until block.entries.len) {
+      val entry = block.entries[j].share()
+      val tx = entry.authorization.share()
+      if (height < SaplingHeight || tx == null || tx.effects.sprout.joinsplits == 0u64) {
+        selected.push(entry)
+      } else if (hasSapling(tx.effects.sapling)) { return Ok(false) }
+    }
+    if (height == SaplingHeight + 1u64) {
+      // Isolate the state commitment from the PoW header check.
+      raw[68u64] = raw[68u64] ^ 1u8
+      val wrong = projectShieldedState(state, raw, selected, height)
+      when (wrong) {
+        is Ok -> { return Ok(false) }
+        is Err -> {
+          if (decodeErrorName(wrong.error) != decodeErrorName(DecodeError.SaplingRootMismatch) ||
+              state.sapling.tip.frontier.count != 0u64 || state.sapling.anchors.len() != 1u64) {
+            return Ok(false)
+          }
+        }
+      }
+      raw[68u64] = raw[68u64] ^ 1u8
+    }
+    val step = projectShieldedState(state, raw, selected, height)?
+    if (sproutRoot.len != 32u64 ||
+        noteRoot(state.sproutTree, state.sprout) != noteHashAt(sproutRoot, 0u64)) {
+      return Ok(false)
+    }
+  }
+  var extra = Bytes()
+  Ok(reader.readLine(inp, extra) == 0u64 && state.sprout.count == 2u64 &&
+      state.sapling.tip.frontier.count == 7u64 && state.nullifiers.len() == 3u64)
+}
+
+private partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() != 0u64) {
+    if (args.len() == 2u64 && equalBytes(args.bytes(0u64), b"orchard-halo2")) {
+      val parts = vectorNumber(args.bytes(1u64)) ?: return 2u8
+      if (!orchardProofVectorsWithParts(inp, parts)) {
+        err.println(b"FAIL: parallel Orchard or Ironwood proofs")
+        return 1u8
+      }
+      out.println(b"PASS: parallel Orchard and Ironwood proofs and mutations across all three key eras")
+      return 0u8
+    }
+    if (args.len() == 2u64 &&
+        (equalBytes(args.bytes(0u64), b"bench-orchard-halo2") ||
+            equalBytes(args.bytes(0u64), b"bench-orchard-halo2-batch"))) {
+      val parts = vectorNumber(args.bytes(1u64)) ?: return 2u8
+      val batch = equalBytes(args.bytes(0u64), b"bench-orchard-halo2-batch")
+      return benchOrchardHalo2WithParts(inp, out, clock, rng, batch, parts)
+    }
+    if ((args.len() == 2u64 || args.len() == 3u64) &&
+        equalBytes(args.bytes(0u64), b"orchard-block-batch")) {
+      val height = vectorNumber(args.bytes(1u64)) ?: return 2u8
+      val parts =
+        if (args.len() == 2u64) { 1u64 } else { vectorNumber(args.bytes(2u64)) ?: return 2u8 }
+      if (!orchardBlockBatchVectorWithParts(inp, height, parts)) {
+        err.println(b"FAIL: block Halo2 batch and commitment checks")
+        return 1u8
+      }
+      out.println(b"PASS: block Halo2 batch and individual verdicts, proof mutations and commitments")
+      return 0u8
+    }
+    if (args.len() != 1u64) { return 2u8 }
+    if (equalBytes(args.bytes(0u64), b"issuance")) {
+      if (checkIssuanceVectors(inp).ok() != Some(true)) {
+        err.println(b"FAIL: coinbase issuance or value-pool transitions")
+        return 1u8
+      }
+      out.println(b"PASS: coinbase issuance and value-pool transitions")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"history-forest")) {
+      if (checkHistoryForest(inp).ok() != Some(true)) {
+        err.println(b"FAIL: ZIP 221 forest")
+        return 1u8
+      }
+      out.println(b"PASS: ZIP 221 forest and header commitments")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"history-activations")) {
+      if (checkHistoryActivations(inp).ok() != Some(true)) {
+        err.println(b"FAIL: ZIP 221 mainnet activation pairs")
+        return 1u8
+      }
+      out.println(b"PASS: ZIP 221 mainnet activation pairs")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sapling-coinbase-recovery")) {
+      if (!checkSaplingCoinbaseRecoveryVectors(inp)) {
+        err.println(b"FAIL: Sapling coinbase note recovery")
+        return 1u8
+      }
+      out.println(b"PASS: Sapling coinbase note recovery and mutations")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sapling-merkle")) {
+      if (!checkNoteMerkleVectors(
+        inp,
+        false
+      )) { err.println(b"FAIL: Sapling Merkle hash vectors"); return 1u8 }
+      out.println(b"PASS: Sapling Merkle hash vectors")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sapling-frontier")) {
+      if (checkNoteFrontier(inp, saplingTree()).ok() != Some(true)) {
+        err.println(b"FAIL: Sapling frontier checkpoints")
+        return 1u8
+      }
+      out.println(b"PASS: Sapling frontier checkpoints")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"orchard-merkle")) {
+      if (!checkNoteMerkleVectors(
+        inp,
+        true
+      )) { err.println(b"FAIL: Orchard Merkle hash vectors"); return 1u8 }
+      out.println(b"PASS: Orchard Merkle hash vectors")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"orchard-frontier")) {
+      if (checkNoteFrontier(inp, orchardTree()).ok() != Some(true)) {
+        err.println(b"FAIL: Orchard or Ironwood frontier checkpoints")
+        return 1u8
+      }
+      out.println(b"PASS: Orchard or Ironwood frontier checkpoints")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"live-peer")) {
+      if (!livePeerFrameVectors(net)) { err.println(b"FAIL: live peer fragmented frames"); return 1u8 }
+      out.println(b"PASS: upstream rotation, fragmented frames, and checksum rejection")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"replay-forks")) {
+      val actual = reversibleForkReplayVectors(inp)
+      when (actual) {
+        is Err -> {
+          val name = decodeErrorName(actual.error)
+          err.println(name.utf8)
+          return 1u8
+        }
+        is Ok -> {
+          if (!actual.value) { err.println(b"FAIL: fork archive recovery or block undo"); return 1u8 }
+        }
+      }
+      out.println(b"PASS: fork undo, crash recovery, atomic batches, peer replies, and ledger digests")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"shielded-state")) {
+      if (shieldedRollbackTests().ok() != Some(true) || actionStateTests().ok() != Some(true)) {
+        err.println(b"FAIL: shielded anchors, nullifier namespaces or undo"); return 1u8
+      }
+      val actual = shieldedBlockVectors(inp)
+      when (actual) {
+        is Err -> {
+          val name = decodeErrorName(actual.error)
+          err.println(name.utf8)
+          return 1u8
+        }
+        is Ok -> {
+          if (!actual.value) { err.println(b"FAIL: shielded block fixture state"); return 1u8 }
+        }
+      }
+      out.println(b"PASS: four-pool shielded state, Sapling block commitments, and rollback")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"groth16-records")) { return groth16Records(inp, out, false) }
+    if (equalBytes(args.bytes(0u64), b"groth16-fields")) { return groth16Records(inp, out, true) }
+    if (equalBytes(args.bytes(0u64), b"groth16-transactions")) {
+      if (!verifyGroth16Transactions(inp)) { err.println(b"FAIL: Groth16 transactions"); return 1u8 }
+      out.println(b"PASS: Sapling and Sprout Groth16 proofs and mutations")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sprout-legacy")) {
+      if (!verifyLegacySproutTransactions(inp)) { err.println(b"FAIL: BCTV14 Sprout proofs"); return 1u8 }
+      out.println(b"PASS: historical Sprout BCTV14 proofs and mutations")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"halo2-transcript")) {
+      if (!halo2TranscriptVectors()) { err.println(b"FAIL: Halo2 transcript"); return 1u8 }
+      out.println(b"PASS: Halo2 transcript and Vesta encodings")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"header-wall-time")) {
+      if (!headerWallTimeVectors()) { err.println(b"FAIL: header admission clock bounds"); return 1u8 }
+      out.println(b"PASS: header admission clock bounds and acceptance after the window opens")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"header-forks")) {
+      if (!headerForkVectors()) { err.println(b"FAIL: header branch selection"); return 1u8 }
+      out.println(b"PASS: cumulative-work fork selection and branch transition order")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"peer-inventory")) {
+      if (!peerBlockInventoryVector()) { err.println(b"FAIL: getblocks inventory"); return 1u8 }
+      out.println(b"PASS: canonical locator, 500-block window and exclusive stop hash")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"halo2-opening")) {
+      if (!halo2OpeningVectors(inp)) { err.println(b"FAIL: Halo2 Vesta opening"); return 1u8 }
+      out.println(b"PASS: Orchard Halo2 opening equation and mutations")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"orchard-halo2")) {
+      if (!orchardProofVectors(inp)) { err.println(b"FAIL: Orchard or Ironwood proofs"); return 1u8 }
+      out.println(b"PASS: Orchard and Ironwood proofs across all three key eras")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"redjubjub-chunk")) { return redJubjubChunk(inp, out) }
+    if (equalBytes(args.bytes(0u64), b"redjubjub-vectors")) {
+      if (!verifyRedJubjubVectors(inp)) { err.println(b"FAIL: RedJubjub vectors"); return 1u8 }
+      out.println(b"PASS: RedJubjub signatures, torsion and encoding cases")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sapling-vectors")) {
+      if (!verifySaplingVectors(inp)) { err.println(b"FAIL: Sapling authorization fixtures"); return 1u8 }
+      out.println(b"PASS: Sapling spend and binding signatures, mutations, point encodings")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"script-ztv")) { return scriptZtv(inp, out) }
+    if (equalBytes(args.bytes(0u64), b"bench-equihash")) { return benchEquihash(inp, out, clock) }
+    if (equalBytes(
+      args.bytes(0u64),
+      b"bench-orchard-halo2"
+    )) { return benchOrchardHalo2(inp, out, clock, rng, false) }
+    if (equalBytes(args.bytes(0u64), b"bench-orchard-halo2-batch")) {
+      return benchOrchardHalo2(inp, out, clock, rng, true)
+    }
+    if (equalBytes(
+      args.bytes(0u64),
+      b"script-vectors"
+    )) { return verifyScriptVectors(inp, out, err) }
+    if (equalBytes(args.bytes(0u64), b"legacy-sighash-vectors")) {
+      if (!verifyLegacySignatureVectors(
+        inp,
+        20u64
+      )) { err.println(b"FAIL: ZIP 143 or ZIP 243 vectors"); return 1u8 }
+      out.println(b"PASS: ZIP 143 and ZIP 243 signature vectors")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sprout-sighash-vectors")) {
+      if (!verifyLegacySignatureVectors(
+        inp,
+        6u64
+      )) { err.println(b"FAIL: Sprout signature digests"); return 1u8 }
+      out.println(b"PASS: Sprout signature digests")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"joinsplit-vectors")) {
+      if (!verifyJoinSplitVectors(inp)) { err.println(b"FAIL: Sprout JoinSplit signatures"); return 1u8 }
+      out.println(b"PASS: Sprout JoinSplit signatures and mutations across upgrades")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"zip215-vectors")) {
+      if (!verifyEd25519TorsionVectors(inp)) { err.println(b"FAIL: Ed25519 consensus torsion cases"); return 1u8 }
+      out.println(b"PASS: 196 Ed25519 torsion cases against both historical rules")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"sighash-vectors")) {
+      if (!verifySignatureVectors(inp)) { err.println(b"FAIL: ZIP 244 signature vectors"); return 1u8 }
+      out.println(b"PASS: ZIP 244 shielded and transparent signature vectors")
+      return 0u8
+    }
+    if (equalBytes(args.bytes(0u64), b"redpallas-vectors")) {
+      if (!verifyRedPallasVectors(inp)) { err.println(b"FAIL: RedPallas fixtures"); return 1u8 }
+      out.println(b"PASS: Orchard and Ironwood spend and binding signatures, including mutations")
+      return 0u8
+    }
+    var line = Bytes()
+    var reader = bufReaderWith(0u64, 8192u64)
+    val length = reader.readLine(inp, line)
+    if (length != line.len || length == 0u64) { return 2u8 }
+    val hexLength = if (line[length - 1u64] == 10u8) { length - 1u64 } else { length }
+    val decoded = hexDecode(line.sub(0u64, hexLength))
+    when (decoded) {
+      is Err -> { return 2u8 }
+      is Ok -> {
+        val mode = args.bytes(0u64)
+        val blockPeer = equalBytes(mode, b"mock-block-peer")
+        if (blockPeer || equalBytes(mode, b"mock-peer")) {
+          return if (serveMockPeer(net, clock, err, decoded.value, blockPeer)) { 0u8 } else { 1u8 }
+        }
+        var raw = decoded.value.share()
+        if (equalBytes(mode, b"groth16-block") && checkGroth16Block(raw).ok() == Some(true)) {
+          out.println(b"PASS: mainnet block replay index rejects an altered Sapling proof")
+          return 0u8
+        }
+        if (equalBytes(args.bytes(0u64), b"genesis") && checkGenesis(raw)) {
+          out.println(b"PASS: genesis block, altered Merkle root, and altered Equihash solution")
+          return 0u8
+        }
+        return 1u8
+      }
+    }
+  }
+
+  if (!scriptHashTests()) {
+    err.println(b"FAIL: SHA-1, RIPEMD-160, or HASH160 known answers")
+    return 1u8
+  }
+  if (!scriptBudgetTests()) {
+    err.println(b"FAIL: transparent signature operation budget")
+    return 1u8
+  }
+  if (!boundaryTests() || !hashTests() || !batchedHashTest() || !commitmentTests() ||
+      !orchardAnchorTests(false, false) || !orchardAnchorTests(true, false) ||
+      !orchardAnchorTests(true, true) || !saplingAnchorTests(false) || !saplingAnchorTests(true)) {
+    err.println(b"FAIL: CompactSize boundaries, BLAKE2b, or digest commitments")
+    return 1u8
+  }
+  if (!difficultyCase(500000u64, 150u32, 0x1b0359ffu32) ||
+      !difficultyCase(BlossomHeight, 75u32, 0x1b0359ffu32) ||
+      !difficultyCase(NU7Height, 25u32, 0x1b0359ffu32) ||
+      !difficultyCase(NU7Height, 40u32, 0x1b03da88u32) ||
+      !difficultyCase(NU7Height, 10u32, 0x1b02d977u32)) {
+    err.println(b"FAIL: mainnet difficulty")
+    return 1u8
+  }
+  if (!workTests()) {
+    err.println(b"FAIL: block proof or cumulative work")
+    return 1u8
+  }
+  if (!accountingTests() || !issuanceTests() || !contextualRulesTests()) {
+    err.println(b"FAIL: transaction context, value accounting, rollback, or scheduled issuance")
+    return 1u8
+  }
+
+  var reader = bufReaderWith(0u64, 16384u64)
+  for (i in 0u64 until 10u64) {
+    var hex = Bytes()
+    var txid = Bytes()
+    var auth = Bytes()
+    val n = reader.readLine(inp, hex)
+    if (n != hex.len || n < 3u64 || hex[n - 1u64] != 10u8 ||
+        reader.readLine(inp, txid) != 65u64 || reader.readLine(inp, auth) != 65u64 ||
+        txid[64u64] != 10u8 || auth[64u64] != 10u8) {
+      err.println(b"FAIL: malformed fixture")
+      return 1u8
+    }
+    val decoded = hexDecode(hex.sub(0u64, n - 1u64))
+    when (decoded) {
+      is Err -> { err.println(b"FAIL: invalid fixture hex"); return 1u8 }
+      is Ok -> {
+        if (!checkFixture(decoded.value, txid.sub(0u64, 64u64), auth.sub(0u64, 64u64))) {
+          err.write(b"FAIL: ZIP 244 vector index ")
+          err.printU64(i)
+          return 1u8
+        }
+      }
+    }
+  }
+  var extra = Bytes()
+  if (reader.readLine(inp, extra) != 0u64) {
+    err.println(b"FAIL: extra fixture data")
+    return 1u8
+  }
+  out.println(b"PASS: 10 ZIP 244 vectors, malformed inputs, BLAKE2b, and v5/v6 digest commitments")
+  0u8
+}
