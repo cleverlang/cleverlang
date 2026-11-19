@@ -1,0 +1,228 @@
+package zeclever
+
+import crypto.blake2bPersonal256
+
+data IndexedTransaction(
+  val txid: Bytes, val transparent: TransparentEffects, val flow: KnownValueFlow,
+  val authorization: DecodedTransaction?
+)
+
+data BlockInfo(
+  val hash: Array<U8, 32>,
+  val transactions: U64,
+  val merkle: Bytes,
+  val authRoot: Bytes,
+  val signatureOps: U64,
+  val historyCounts: HistoryCounts,
+  val deferred: I64,
+  val entries: Buf<IndexedTransaction>
+)
+
+private fun pairCount(n: U64): U64 = (n >> 1) +% (n & 1u64)
+
+law merkle_level_shrinks(n: U64):
+  n <= 1u64 || (pairCount(n) >= 1u64 && pairCount(n) < n)
+  proof by bv
+
+fun equalHash(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != 32u64 || b.len != 32u64) { return false }
+  for (i in 0u64 until 32u64) {
+    if (a[i] != b[i]) { return false }
+  }
+  true
+}
+
+// The Bitcoin-derived transaction tree duplicates the last node on an odd
+// level. The auth tree instead comes in pre-padded with zero-hash leaves.
+private fun merkleRoot(nodes: &mut Bytes, count: U64, authTree: Bool): Bytes
+  requires count > 0u64 && count <= nodes.len / 32u64
+{
+  var length = count
+  var childPair: Array<U8, 64> = [0u8; 64]
+  while (length > 1u64) decreases (length) {
+    val pairs = pairCount(length)
+    for (i in 0u64 until pairs) {
+      val left = 2u64 * i
+      val right = if (left + 1u64 < length) { left + 1u64 } else { left }
+      childPair.sub(0u64, 32u64).copyFrom(nodes.sub(left * 32u64, 32u64))
+      childPair.sub(32u64, 32u64).copyFrom(nodes.sub(right * 32u64, 32u64))
+      if (authTree) {
+        val parent = blake2bPersonal256(childPair.sub(0u64, 64u64), b"ZcashAuthDatHash")
+        nodes.sub(i * 32u64, 32u64).copyFrom(parent)
+      } else {
+        val parent = sha256d(childPair.sub(0u64, 64u64))
+        nodes.sub(i * 32u64, 32u64).copyFrom(parent.sub(0u64, 32u64))
+      }
+    }
+    length = pairs
+  }
+  nodes.sub(0u64, 32u64).toBuf()
+}
+
+fun verifyBlock(input: &Bytes): Result<BlockInfo, DecodeError> {
+  verifyBlockWithHistoryRoot(input, None, Bytes())
+}
+
+fun verifyBlockAtHeight(input: &Bytes, height: U64): Result<BlockInfo, DecodeError> {
+  verifyBlockWithHistoryRoot(input, Some(height), Bytes())
+}
+
+fun verifyBlockWithHistoryRoot(
+  input: &Bytes, height: U64?, historyRoot: &Bytes
+): Result<BlockInfo, DecodeError> {
+  var keys = emptyShieldedProofKeys()
+  verifyBlockRules(input, height, false, keys, historyRoot)
+}
+
+fun indexAccountingBlock(
+  input: &Bytes,
+  height: U64,
+  keys: &mut ShieldedProofKeys
+): Result<BlockInfo, DecodeError> {
+  indexAccountingBlockWithHistoryRoot(input, height, keys, Bytes())
+}
+
+fun indexAccountingBlockWithHistoryRoot(
+  input: &Bytes, height: U64, keys: &mut ShieldedProofKeys, historyRoot: &Bytes
+): Result<BlockInfo, DecodeError> {
+  verifyBlockRules(input, Some(height), true, keys, historyRoot)
+}
+
+private fun verifyBlockRules(
+  input: &Bytes,
+  height: U64?,
+  collect: Bool,
+  proofKeys: &mut ShieldedProofKeys,
+  historyRoot: &Bytes
+): Result<BlockInfo, DecodeError> {
+  if (input.len > MaxTransactionBytes) { return Err(DecodeError.Oversize) }
+  var cursor = 0u64
+  val hash = verifyHeaderAt(input, cursor)?
+  if (height == Some(HeartwoodHeight) && !historyActivationField(input)) {
+    return Err(DecodeError.CommitmentsMismatch)
+  }
+  val count = compactSize(input, cursor)?
+  if (count == 0u64) { return Err(DecodeError.EmptyBlock) }
+  // Even an empty serialized v1 transaction has at least ten bytes.
+  if (count > (input.len - cursor) / 10u64) { return Err(DecodeError.Truncated) }
+  var authLeaves = 1u64
+  while (authLeaves < count) decreases (count * 2u64 - authLeaves) {
+    authLeaves = authLeaves * 2u64
+  }
+
+  var txids = Bytes.withCapacity(count * 32u64)
+  var auths = Bytes.withCapacity(authLeaves * 32u64)
+  var entries = Buf<IndexedTransaction>()
+  var proofs = Buf<DecodedTransaction>()
+  var saplingCoinbase: DecodedTransaction? = None
+  var saplingCount = 0u64
+  var orchardCount = 0u64
+  var ironwoodCount = 0u64
+  var joinSplitCount = 0u64
+  var saplingTransactions = 0u64
+  var orchardTransactions = 0u64
+  var ironwoodTransactions = 0u64
+  var signatureOps = 0u64
+  var deferred = 0i64
+  for (i in 0u64 until count) {
+    val start = cursor
+    val tx = decodeTransactionAt(input, cursor)?
+    signatureOps = signatureOps + transactionSignatureOps(input, tx.effects.transparent)?
+    if (signatureOps > MaxBlockSignatureOps) { return Err(DecodeError.BlockSignatureOps) }
+    if (height != null) {
+      val flow = checkTransactionContext(input, tx.effects, height, i == 0u64, cursor - start)?
+      if (i == 0u64) {
+        deferred = checkCoinbasePayments(input, tx.effects.transparent, height)?
+        if (height >= HeartwoodHeight && tx.effects.sapling.outputs != 0u64) {
+          saplingCoinbase = Some(tx.share())
+        }
+      }
+      val finality = checkTransactionFinality(input, tx.effects, height, input.loadLe32(100u64))?
+      val joinSplitSignature = verifyJoinSplitSignature(input, tx, height)?
+      val orchardEncoding = checkActionEncodings(input, tx.effects.orchard)?
+      val ironwoodEncoding = checkActionEncodings(input, tx.effects.ironwood)?
+      if (hasShieldedGroth16(tx) || hasSproutLegacy(tx) || hasHalo2Bundles(tx.effects)) {
+        proofs.push(tx.share())
+      }
+      if (collect) {
+        if (hasSapling(tx.effects.sapling)) { saplingTransactions = saplingTransactions + 1u64 }
+        if (tx.effects.orchard.actions != 0u64) { orchardTransactions = orchardTransactions + 1u64 }
+        if (tx.effects.ironwood.actions != 0u64) { ironwoodTransactions = ironwoodTransactions + 1u64 }
+        val authorization =
+          if ((i != 0u64 && tx.effects.transparent.inputs != 0u64) ||
+              tx.effects.sprout.joinsplits != 0u64 || hasSapling(tx.effects.sapling) ||
+              tx.effects.orchard.actions != 0u64 ||
+              tx.effects.ironwood.actions != 0u64) {
+          Some(tx.share())
+        } else { None }
+        entries.push(IndexedTransaction(
+          tx.digests.txid.share(),
+          tx.effects.transparent,
+          flow,
+          authorization
+        ))
+      }
+      if (i != 0u64 && tx.effects.transparent.inputs == 0u64) {
+        val fee = transactionFee(flow, 0u64)?
+      }
+      if (height >= NU7Height) {
+        saplingCount = saplingCount + tx.effects.sapling.spends + tx.effects.sapling.outputs
+        orchardCount = orchardCount + tx.effects.orchard.actions
+        ironwoodCount = ironwoodCount + tx.effects.ironwood.actions
+        joinSplitCount = joinSplitCount + tx.effects.sprout.joinsplits
+        if (!withinNU7Budget(saplingCount, orchardCount, ironwoodCount, joinSplitCount)) {
+          return Err(DecodeError.ShieldedBudget)
+        }
+      }
+    }
+    txids.append(tx.digests.txid)
+    auths.append(tx.digests.auth)
+  }
+  if (cursor != input.len) { return Err(DecodeError.Trailing) }
+  val merkle = merkleRoot(txids, count, false)
+  if (!equalHash(merkle, input.sub(36u64, 32u64))) { return Err(DecodeError.MerkleMismatch) }
+  for (i in count * 32u64 until authLeaves * 32u64) { auths.push(0u8) }
+  val authRoot = merkleRoot(auths, authLeaves, true)
+  // For ZIP 244 the txid Merkle root alone does not bind proof bytes.
+  if (historyRoot.len != 0u64 && !blockCommitmentsMatch(input, historyRoot, authRoot)) {
+    return Err(DecodeError.CommitmentsMismatch)
+  }
+  if (height != null) {
+    val coinbase = saplingCoinbase
+    if (coinbase != null) {
+      val readableSaplingNotes = checkSaplingCoinbaseOutputs(input, coinbase, height)?
+    }
+  }
+  val batchKey = proofKeys.orchardBatchKey.share()
+  for (i in 0u64 until proofs.len) {
+    val tx = proofs[i].share()
+    val sprout = verifySproutLegacy(input, tx)?
+    val verified = verifyShieldedGroth16(input, tx, proofKeys)?
+    if (height != null && batchKey == null) {
+      val actions = verifyActionProofs(input, tx.effects, height, proofKeys)?
+    }
+  }
+  if (height != null && batchKey != null) {
+    val verified = verifyBlockActionBatches(input, proofs, height, proofKeys, batchKey)?
+  }
+  Ok(BlockInfo(hash, count, merkle, authRoot, signatureOps,
+    HistoryCounts(
+      saplingTransactions,
+      orchardTransactions,
+      ironwoodTransactions
+    ), deferred, entries))
+}
+
+// ZIP 244's header commitment, given the independently determined ZIP 221
+// history root. Call this only for a height at which this commitment is active.
+fun blockCommitmentsMatch(input: &Bytes, historyRoot: &Bytes, authRoot: &Bytes): Bool {
+  if (input.len < HeaderBytes || historyRoot.len != 32u64 || authRoot.len != 32u64) {
+    return false
+  }
+  var message = Bytes.withCapacity(96u64)
+  message.append(historyRoot)
+  message.append(authRoot)
+  for (i in 0u64 until 32u64) { message.push(0u8) }
+  val expected = blake2bPersonal256(message, b"ZcashBlockCommit")
+  equalHash(expected, input.sub(68u64, 32u64))
+}
