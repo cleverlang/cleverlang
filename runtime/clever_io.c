@@ -553,8 +553,49 @@ static uint64_t clv_net_peer(void) {
 
 static void clv_net_op(uint8_t *net) { clv_io_st(net + 8, clv_io_ld(net + 8) + 1); clv_net_init(); }
 
-/* a connection to host (n bytes; IPv6 when it contains `:`), port, waiting at most ms
-   milliseconds for it (UINT64_MAX: as long as connect(2) waits) */
+static uint64_t clv_net_now_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return UINT64_MAX;
+  return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static int clv_net_wait_dial(int fd, uint64_t deadline) {
+  struct pollfd pf = {fd, POLLOUT, 0};
+  for (;;) {
+    uint64_t now = clv_net_now_ms();
+    if (now == UINT64_MAX) return -1;
+    int remaining = now < deadline ? (int)(deadline - now) : 0;
+    int r = poll(&pf, 1, remaining);
+    if (r == 1) {
+      int err = 0;
+      socklen_t el = sizeof err;
+      return getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0 ? 0 : -1;
+    }
+    if (r == 0 || errno != EINTR || remaining == 0) return -1;
+  }
+}
+
+static int clv_net_dial_one(const struct addrinfo *addr, uint64_t deadline) {
+  int fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+  if (fd < 0) return -1;
+  int r = -1;
+  if (deadline == UINT64_MAX) {
+    r = connect(fd, addr->ai_addr, addr->ai_addrlen);
+  } else {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+      r = connect(fd, addr->ai_addr, addr->ai_addrlen);
+      if (r != 0 && errno == EINPROGRESS) r = clv_net_wait_dial(fd, deadline);
+      if (r == 0) r = fcntl(fd, F_SETFL, flags);
+    }
+  }
+  if (r == 0) return fd;
+  close(fd);
+  return -1;
+}
+
+/* getaddrinfo(3) is synchronous. Its elapsed time is charged to a timed dial,
+   but the calls below cannot interrupt the resolver itself. */
 static uint64_t clv_net_dial(const uint8_t *host, uint64_t n, uint64_t port, uint64_t ms) {
   char name[256];
   if (n >= sizeof name || port > 65535) return 0;
@@ -565,23 +606,30 @@ static uint64_t clv_net_dial(const uint8_t *host, uint64_t n, uint64_t port, uin
   struct addrinfo hints = {0}, *res;
   hints.ai_family = memchr(name, ':', (size_t)n) ? AF_INET6 : AF_INET;
   hints.ai_socktype = SOCK_STREAM;
+  uint64_t deadline = UINT64_MAX;
+  if (ms != UINT64_MAX) {
+    uint64_t now = clv_net_now_ms();
+    if (now == UINT64_MAX) return 0;
+    deadline = now + (ms > 1000000000 ? 1000000000 : ms);
+  }
   if (getaddrinfo(name, ps, &hints, &res) != 0) return 0;
-  int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-  if (fd >= 0 && ms == UINT64_MAX) {
-    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) { close(fd); fd = -1; }
-  } else if (fd >= 0) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int r = connect(fd, res->ai_addr, res->ai_addrlen);
-    if (r != 0 && errno == EINPROGRESS) {
-      struct pollfd pf = {fd, POLLOUT, 0};
-      int err = 0;
-      socklen_t el = sizeof err;
-      r = poll(&pf, 1, ms > 1000000000 ? 1000000000 : (int)ms) == 1 &&
-          getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0 ? 0 : -1;
+  uint64_t left = 0;
+  if (ms != UINT64_MAX) {
+    for (const struct addrinfo *addr = res; addr; addr = addr->ai_next) left++;
+  }
+  int fd = -1;
+  for (const struct addrinfo *addr = res; addr; addr = addr->ai_next) {
+    uint64_t attempt_deadline = UINT64_MAX;
+    if (ms != UINT64_MAX) {
+      uint64_t now = clv_net_now_ms();
+      if (now == UINT64_MAX || (ms != 0 && now >= deadline)) break;
+      uint64_t remaining = now < deadline ? deadline - now : 0;
+      // Reserve a share of the remaining budget for each subsequent address.
+      attempt_deadline = now + remaining / left + (remaining % left != 0);
+      left--;
     }
-    if (r != 0) { close(fd); fd = -1; }
-    else fcntl(fd, F_SETFL, fl);
+    fd = clv_net_dial_one(addr, attempt_deadline);
+    if (fd >= 0) break;
   }
   freeaddrinfo(res);
   return fd < 0 ? 0 : (uint64_t)fd + 1;
