@@ -67,6 +67,13 @@ expect_exit 1 wasm tests/effects/noabort_ensures.clv --require-noabort -o "$OUT/
 expect_exit 1 c tests/effects/noabort_ensures.clv --use-proofs "$OUT/noabort_ok.proofs.json" --require-noabort -o "$OUT/ne.c"
 expect_exit 1 c tests/effects/noabort_recursion.clv --require-noabort -o "$OUT/nr.c"
 expect_exit 2 js tests/effects/noabort_ensures.clv --require-noabort -o "$OUT/ne.js"
+# SPEC-v1 §4.7: an `inline fun` still called in the printed C is declared `always_inline`
+"$CLEVER" c tests/effects/inline_leak.clv -o "$OUT/inline_leak.c" > "$OUT/inline_leak.log" 2>&1 \
+  || { echo "clever c tests/effects/inline_leak.clv failed (log: $OUT/inline_leak.log)"; bad=1; }
+if grep -qE '^ +clv_f[0-9]+_bump\(' "$OUT/inline_leak.c" &&
+   ! grep -qE '^static inline void clv_f[0-9]+_bump\(.*always_inline' "$OUT/inline_leak.c"; then
+  echo "tests/effects/inline_leak.clv: a call of the inline fun bump remains without always_inline"; bad=1
+fi
 # `--consensus` (SPEC-v3 §5.7): the build is consensus code, so a program with floats fails
 # exactly as if it declared `@consensus`, and one without them is unaffected
 set +e
