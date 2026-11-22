@@ -292,9 +292,8 @@ After a `for` loop, a T2 invariant with `i = hi` gives `x ≤ x₀ + k·(hi − 
 The engine refutes a set of facts `H`: the path facts at a `trap`, or `H ∪ {¬g}` when an
 exactness or invariant query asks for a goal `g` (over the integers `¬(e ≤ d)` is
 `−e ≤ −d − 1`). The **search** is untrusted: Fourier–Motzkin elimination over the sliced
-facts with integer tightening, at most 192 atoms eliminated and 32,768 intermediate rows
-(raised from 64 and 4,096 on 2026-11-23: a fully unrolled loop chains many atoms, and the
-fast tier compiled no slower); on exhaustion the answer is *unknown (budget)*. A refutation is returned as a
+facts with integer tightening, at most 64 atoms eliminated and 4,096 intermediate rows; on
+exhaustion the answer is *unknown (budget)*. A refutation is returned as a
 **certificate**, a list of steps:
 
 - `hyp k`: fact `k` of the input;
