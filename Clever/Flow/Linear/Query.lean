@@ -785,8 +785,9 @@ def keptWhy (s : S) (c : Operand) (trapWhen : Bool) (budget : Bool) : WM Kept :=
   let atoms := (fs.flatMap LFact.atoms).eraseDups
   let e ← get
   let t := atoms.foldl (fun t x => t ||| (e.taints[x]?.getD 0)) 0
-  if t &&& tLoad != 0 then return { why := "memory" }
+  -- the budget first: an exhausted budget answers every later query, whatever its atoms
   if budget then return { why := "budget" }
+  if t &&& tLoad != 0 then return { why := "memory" }
   if t &&& tNonlin != 0 then return { why := "nonlinear" }
   if t &&& tWrap != 0 then return { why := "wrap" }
   if t &&& (tCall ||| tOpaque) != 0 then return { why := "opaque" }
