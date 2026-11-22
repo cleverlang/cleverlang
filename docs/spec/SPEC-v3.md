@@ -4491,7 +4491,13 @@ sources, the `[build]` limits and budget of the manifest (parsed, not applied).
   its type (for a built-in type, with any kept declaration of its package), an extension
   function or operator with its receiver type. Only the entry file's `export`s are exports.
   Another file's laws are not part of it and its `ensures` proofs are dropped (the claims
-  stay): proofs are checked where they are written, when that file is the entry. `clever
+  stay): proofs are checked where they are written, when that file is the entry. The
+  exception (amendment, 2026-11-23): an `ensures` proof of another file of the entry's own
+  package whose text names none of that package's declarations (`bv`, `linear`, `ring`, ..:
+  renaming to `pkg::name` cannot break it) is kept, so `clever prove` of the entry proves it
+  as `pkg::f.ensures.k` for this program and the entry's build can assume it with that
+  manifest (`--use-proofs`). A manifest written with another file as the entry does not
+  apply: its keys and `source_sha256` are of another program. `clever
   build` builds a whole package: every file is a root and every file's exports are exports.
 - **Names.** The entry file keeps its source names, so single-file programs compile exactly
   as before. Every other declaration is `pkg::name` (`pkg::file::name` when `private`; a

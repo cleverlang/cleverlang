@@ -382,8 +382,10 @@ def Env.body (env : Env) : FunBody → R FunBody
   | .block p ss => return .block p (← env.stmts ss)
   | .none => pure .none
 
-/-- A function; `name` is its new name. `keepProofs = false` drops `ensures` proofs. -/
-def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool) : R FunDecl := do
+/-- A function; `name` is its new name. `keepProofs = false` drops `ensures` proofs, except
+those whose text `keepEnsures` accepts. -/
+def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
+    (keepEnsures : String → Bool := fun _ => false) : R FunDecl := do
   let tenv := env.bind ("This" :: f.tparams.map (·.2))
   let inner := tenv.bind (f.params.map (·.name))
   let ens := inner.bind ["result", "old"]
@@ -393,7 +395,7 @@ def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool) : R F
   let requires ← f.requires.mapM fun (p, e) => return (p, ← inner.expr e)
   let ensures ← f.ensures.mapM fun e => do
     let claim ← ens.expr e.claim
-    return { e with claim, proof := if keepProofs then e.proof else none }
+    return { e with claim, proof := if keepProofs || e.proof.any keepEnsures then e.proof else none }
   let invEnv := inner.bind (match f.body with | .block _ ss => Syntax.stmtNames ss | _ => [])
   let loopInvs ← f.loopInvs.mapM fun (lp, li) => do
     let claim ← invEnv.expr li.claim
@@ -551,6 +553,16 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
   let env : Env := { t, file := f.idx }
   let root := isRoot opts rootPkg f
   let keepProofs := f.seg.isEntry && !opts.wholePackage
+  -- another file of the entry's package: its declarations are renamed (`p::f`), so a proof
+  -- text that names one of them would no longer check; an `ensures` proof that names none
+  -- (`bv`, `linear`, ..) is kept, so `clever prove` of the entry proves it for this program
+  -- and the build's `--use-proofs` can assume it at call sites (SPEC-v3 §8.9)
+  let pkgNames : Std.HashSet String := t.decls.foldl (fun acc g =>
+    if g.pkg == rootPkg then acc.insert g.name else acc) {}
+  let keepEnsures (proof : String) : Bool :=
+    !f.seg.isEntry && !opts.wholePackage && f.seg.pkg == rootPkg &&
+      (proof.split (fun (c : Char) => !(c.isAlphanum || c == '_'))).all
+        (fun w => !pkgNames.contains w.toString)
   let gn (n : String) : String :=
     match t.decls.find? (fun g => g.file == f.idx && g.name == n) with
     | some g => g.gname
@@ -588,7 +600,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       if let some (np, _) := fd.native then
         unless f.seg.pkg == "std" do throw (np.errorAt nativeReserved)
       let name ← if fd.name.contains '$' then env.extName fd.pos fd.name else pure (gn fd.name)
-      let fd' ← env.func fd name keepProofs
+      let fd' ← env.func fd name keepProofs keepEnsures
       return .func { fd' with isExport := fd.isExport && root }
     | .law l => do
       let inner := env.bind (l.params.map (·.name))
