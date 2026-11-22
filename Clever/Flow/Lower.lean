@@ -1251,11 +1251,12 @@ partial def conjuncts : Core.Expr → List Core.Expr
   | e => [e]
 
 mutual
-/-- Why a conjunct cannot be an assumption (SPEC-v1 §6.4: only a single comparison over
-by-value scalar parameters, `p.len`, the scalar result, literals and constants is usable). -/
+/-- Why a conjunct cannot be an assumption (SPEC-v1 §6.4: only a single unsigned comparison
+whose sides are by-value scalar parameters, `p.len`, the scalar result, literals and
+constants, combined by `+ - * & | ^ << >>`, is usable). -/
 partial def unusableWhy (e : Core.Expr) : String :=
   if mentionsOld e then "old" else if hasCall e then "a call" else if hasLoad e then "an index"
-  else "not a single comparison of parameters, results and constants"
+  else "not a comparison of arithmetic over parameters, results and constants"
 
 partial def mentionsOld : Core.Expr → Bool
   | .var _ n _ => n.startsWith "old."
@@ -1354,20 +1355,53 @@ checking wrapper `f$checked` (the import itself keeps the name `f`). -/
 def callTarget (f : Core.Func) : String :=
   if f.isExtern && !f.requires.isEmpty then f.name ++ "$checked" else f.name
 
-/-- The operand of a usable conjunct's side: a literal, a scalar constant, or a name that
+/-- The Flow operation of a Core operator usable in an assumption's side: the arithmetic,
+bitwise and shift operators, checked or not, as the operation without a check. A proven
+`ensures` claim denotes `true` (`Kernel.Valid`: never a trap), so on a run that reaches the
+assumption (the call returned, its `requires` held) none of its operations traps, and the
+unchecked one computes the same value. Division and remainder are left out (no instruction
+that can fault is emitted). -/
+def assumeBinOp : Core.BinOp → Option BinOp
+  | .addChecked | .addWrap => some .add
+  | .subChecked | .subWrap => some .sub
+  | .mulChecked | .mulWrap => some .mul
+  | .band => some .and | .bor => some .or | .bxor => some .xor
+  | .shlChecked | .shlInRange => some .shl
+  | .lshrChecked | .lshrInRange => some .lshr
+  | _ => none
+
+/-- Is `e` a usable side of an assumed comparison: a literal, a scalar constant, a name that
 `var` resolves (a by-value scalar parameter, the result) or whose length `len` resolves (a
-slice parameter). `none`: not usable. Emits nothing. -/
-def assumeOperand (var len : String → Option Operand) (e : Core.Expr) : M (Option Operand) := do
+slice parameter), or an `assumeBinOp` operator over such sides of the same unsigned type? -/
+partial def assumable (var len : String → Option Operand) : Core.Expr → Bool
+  | .lit t _ => t.isUInt
+  | .const t _ => t.isUInt
+  | .var t n .own => t.isUInt && (var n).isSome
+  | .sliceOp _ _ .len [.var _ n _] [] _ => (len n).isSome
+  | .binary t _ op a b =>
+    t.isUInt && (assumeBinOp op).isSome && a.ty == t && b.ty == t &&
+      assumable var len a && assumable var len b
+  | _ => false
+
+/-- The operand of a side that `assumable` accepts, emitting the unchecked operations of its
+operators. `none`: not usable. -/
+partial def assumeOperand (var len : String → Option Operand) (e : Core.Expr) : M (Option Operand) := do
   match e with
   | .lit t n => do pure (some (.imm (← wOfTy t) n))
   | .const t n => if t.isUInt then constOperand n else pure none
   | .var t n .own => pure (if t.isUInt then var n else none)
   | .sliceOp _ _ .len [.var _ n _] [] _ => pure (len n)
+  | .binary t _ op a b =>
+    let some fop := assumeBinOp op | pure none
+    let some x ← assumeOperand var len a | pure none
+    let some y ← assumeOperand var len b | pure none
+    pure (some (← bin fop (← wOfTy t) x y "asm"))
   | _ => pure none
 
 /-- Emit `assume c` for the conjunct `c` if it is usable: one unsigned comparison whose
-sides `assumeOperand` accepts. It has no call, no load and no trap site, so an assumption
-never adds code the reference lacks. Returns whether it was emitted. -/
+sides `assumable` accepts (checked first, so nothing is emitted for an unusable one). It has
+no call, no load and no trap site, so an assumption never adds code the reference lacks.
+Returns whether it was emitted. -/
 def assumeConjunct (var len : String → Option Operand) (c : Core.Expr) (origin : String) :
     M Bool := do
   let .binary _ _ op l r := c | pure false
@@ -1377,6 +1411,7 @@ def assumeConjunct (var len : String → Option Operand) (c : Core.Expr) (origin
     | _ => none
   let some fop := fop? | pure false
   unless l.ty.isUInt do return false
+  unless assumable var len l && assumable var len r do return false
   let some a ← assumeOperand var len l | pure false
   let some b ← assumeOperand var len r | pure false
   let d ← bin fop (← wOfTy l.ty) a b "asm"

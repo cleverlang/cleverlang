@@ -603,11 +603,17 @@ to `clever lean`):
    law is recorded `proven` (kernel only, not `proven-native`) in manifest `M` under a key
    that matches the code being compiled (§11.4), Lower splits the clause at its top-level
    `&&` and emits `assume(c)` for each **usable** conjunct `c`. A conjunct is usable iff it
-   is a single comparison whose operands are by-value scalar parameters, `p.len`, scalar
-   `result` / `result.k`, literals and constants, all with public labels (§9.2). Such a
-   conjunct has no call, no load and no trap site, and splitting is sound because the
+   is a single unsigned comparison whose sides are by-value scalar parameters, `p.len`,
+   scalar `result` / `result.k`, literals and constants, all with public labels (§9.2), or
+   (amendment, 2026-11-23) such operands combined by `+ - * & | ^ << >>` (checked or
+   wrapping) on one unsigned type, e.g. `result < (1u64 << hl)`. The operators are emitted
+   unchecked: a proven claim denotes `true`, never a trap (`Kernel.Valid`), so on a run that
+   reaches the assumption (the call returned, its `requires` held) none of them traps and the
+   unchecked operation computes the same value; division and remainder are not usable (no
+   instruction that can fault is emitted). Such a conjunct has no call, no load and no trap
+   site, and splitting is sound because the
    proven clause is true and `&&` then implies every conjunct. Every other conjunct
-   (anything with `old`, a call, an index, arithmetic, or a secret) is logged as
+   (anything with `old`, a call, an index, division, or a secret) is logged as
    `proven, not used: <reason>` and emits nothing. Without the flag, or without a matching
    entry, nothing is emitted. So an `assume` never adds code, calls or trap sites that the
    reference lacks, and never computes on a secret.
