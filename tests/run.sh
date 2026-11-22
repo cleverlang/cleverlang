@@ -158,6 +158,10 @@ python3 tests/models/crypto/blake2b_ref.py consts || exit 1
 inputs: tools/check_asm.py tests/asm/ tests/cases/
 python3 tools/check_asm.py
 
+@@ wasm SIMD128 arms of the vector prelude (tests/wasm_simd)
+inputs: Clever/Prim/Vec.lean tests/wasm_simd/ tests/cases/vec_lookup.clv tests/cases/vec_maskbits.clv tests/cases/vec_compress.clv
+python3 tests/wasm_simd/check.py
+
 @@ hardware intrinsics: prelude checks, instruction = reference (tests/hw)
 inputs: Clever/Tests/Hw.lean tests/hw/
 lake env lean Clever/Tests/Hw.lean

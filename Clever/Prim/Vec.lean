@@ -841,6 +841,12 @@ def neonInclude : List String := [neonIf, "#include <arm_neon.h>", "#endif"]
 /-- The condition of the x86 arm of the byte-table lookups (`PSHUFB`, SSSE3 and later). -/
 def ssse3If : String := "#if defined(__SSSE3__) && !defined(CLEVER_NO_HW)"
 
+/-- The condition of every Wasm SIMD128 arm (`clang --target=wasm32 -msimd128`, the route of
+`clever wasm` for a module with vectors): `wasm_i8x16_swizzle` is the 16-byte table lookup
+(an index of 16 or more gives 0, as `lookupN` and the `0x80` lanes of `compress` need) and
+`wasm_i8x16_bitmask` the byte movemask. -/
+def wasmSimdIf : String := "#if defined(__wasm_simd128__) && !defined(CLEVER_NO_HW)"
+
 private def mulHelper (op : VBin) (l : W) (n : Nat) : List String :=
   let t := cTy l n
   let tw := cTy (dbl l) n
@@ -911,6 +917,11 @@ def compressHelper : List String :=
    "  uint64_t hi = clv_compress_thin[(k >> 8) & 255] + 0x0808080808080808ull;",
    "  __m128i t = _mm_shuffle_epi8((__m128i)v, _mm_set_epi64x((long long)hi, (long long)lo));",
    s!"  return ({cTy .w8 16})_mm_shuffle_epi8(t, _mm_loadu_si128((const __m128i *)clv_compress_join[clv_compress_count[k & 255]]));",
+   "#el" ++ wasmSimdIf.drop 1,
+   "  uint64_t lo = clv_compress_thin[k & 255];",
+   "  uint64_t hi = clv_compress_thin[(k >> 8) & 255] + 0x0808080808080808ull;",
+   "  v128_t t = wasm_i8x16_swizzle((v128_t)v, wasm_i64x2_make((int64_t)lo, (int64_t)hi));",
+   s!"  return ({cTy .w8 16})wasm_i8x16_swizzle(t, wasm_v128_load(clv_compress_join[clv_compress_count[k & 255]]));",
    "#else",
    s!"  {cTy .w8 16} r = \{0};",
    "  int c = 0;",
@@ -923,7 +934,9 @@ C printer, see `cTypes`). -/
 def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
   let incl := (if used.any usesNeon then neonInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .compress) then
-      [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
+      [ssse3If, "#include <tmmintrin.h>", "#endif"] else []) ++
+    (if used.any (fun p => p matches .lookup .. || p == .compress || p matches .maskBits _) then
+      [wasmSimdIf, "#include <wasm_simd128.h>", "#endif"] else [])
   let muls := used.flatMap fun
     | .bin op l n => if op == .mulHi || op == .mulHiDbl || op == .mulHiDblRound
         then mulHelper op l n else []
@@ -993,10 +1006,26 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
       let all := (List.range regs).foldl (fun acc r =>
         if r == 0 then one 0 else s!"_mm_or_si128({acc}, {one r})") ""
       [s!"  const __m128i x{j} = (__m128i){ix};", s!"  {t16} p{j} = ({t16}){all};"]
+    -- Wasm SIMD128: `wasm_i8x16_swizzle` gives 0 for an index of 16 or more, so register `r`
+    -- is looked up with the index minus `16 r` (wrapping: every index outside the register
+    -- becomes 16 or more) and the registers' results are or-ed
+    let wTable : List String := (List.range regs).map fun r =>
+      s!"  const v128_t q{r} = (v128_t){if regs == 1 then "t" else
+        s!"__builtin_shufflevector(t, t, {range (16 * r) (16 * r + 16)})"};"
+    let wPart (j : Nat) : List String :=
+      let ix := if n == 16 then "i"
+        else s!"__builtin_shufflevector(i, i, {range (16 * j) (16 * j + 16)})"
+      let one (r : Nat) : String :=
+        let x := if r == 0 then s!"y{j}" else s!"wasm_i8x16_sub(y{j}, wasm_i8x16_splat({16 * r}))"
+        s!"wasm_i8x16_swizzle(q{r}, {x})"
+      let all := (List.range regs).foldl (fun acc r =>
+        if r == 0 then one 0 else s!"wasm_v128_or({acc}, {one r})") ""
+      [s!"  const v128_t y{j} = (v128_t){ix};", s!"  {t16} p{j} = ({t16}){all};"]
     [s!"{inl} {rt} clv_lookup{tn}_{n}({cTy .w8 tn} t, {rt} i) \{", neonIf] ++ table ++
     (List.range (n / 16)).map part ++ join ++
     ["#el" ++ ssse3If.drop 1, "  const __m128i k = _mm_set1_epi8(0x70);"] ++ xTable ++
     (List.range (n / 16)).flatMap xPart ++ join ++
+    ["#el" ++ wasmSimdIf.drop 1] ++ wTable ++ (List.range (n / 16)).flatMap wPart ++ join ++
     ["#else",
      s!"  {rt} r;",
      s!"  for (int k = 0; k < {n}; k++) r[k] = i[k] < {tn} ? t[i[k]] : 0;",
@@ -1124,8 +1153,18 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
          s!"  uint8x16_t u = vpaddq_u8({part 2}, {part 3});",
          "  s = vpaddq_u8(s, u);", "  s = vpaddq_u8(s, s);",
          "  return vgetq_lane_u64((uint64x2_t)s, 0);"]
+    -- Wasm SIMD128: bit `k % 8` of lane `k` is set exactly when the lane and-ed with its
+    -- weight is nonzero; `wasm_i8x16_bitmask` collects the 16 comparisons
+    let wasm : List String :=
+      ["  const v128_t w = wasm_u8x16_make(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);",
+       "  uint64_t r = 0;"] ++
+      (List.range (n / 16)).map (fun j =>
+        let x := if n == 16 then "(v128_t)a"
+          else s!"(v128_t)__builtin_shufflevector(a, a, {range (16 * j) (16 * j + 16)})"
+        s!"  r |= (uint64_t)(uint16_t)wasm_i8x16_bitmask(wasm_i8x16_ne(wasm_v128_and({x}, w), wasm_i8x16_splat(0))) << {16 * j};")
     [s!"{inl} uint64_t clv_maskbits_{n}({cTy .w8 n} a) \{", neonIf,
      "  const uint8x16_t w = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};"] ++ neon ++
+    ["#el" ++ wasmSimdIf.drop 1] ++ wasm ++ ["  return r;"] ++
     ["#else", "  uint64_t r = 0;",
      s!"  for (int k = 0; k < {n}; k++) r |= (uint64_t)((a[k] >> (k % 8)) & 1u) << k;",
      "  return r;", "#endif", "}"]

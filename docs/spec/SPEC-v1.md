@@ -789,6 +789,12 @@ with unsigned saturation (`PADDUSB`): an index inside the part becomes `0x70 .. 
 selects its entry, every other index gets its top bit set and selects 0. The x86 arm is
 tested by compiling the vector cases with `clang -arch x86_64` and running them under
 Rosetta 2; the AVX-512 VBMI form (`VPERMB`) is not written, because it cannot be run here.
+On wasm32 with SIMD128 (amendment, 2026-11-23: the LLVM route of `clever wasm` for a module
+with vectors; `#if defined(__wasm_simd128__)`) each is one `i8x16.swizzle` per 16 table
+bytes and 16 indices, the parts or-ed: swizzle gives 0 for an index of 16 or more, so the
+index is only reduced by the part's offset (wrapping, so every index outside the part is
+16 or more). Before, wasm took the lane loop: clever-regex's alternation rows (Teddy,
+shufti) ran 42-53x slower (`tests/wasm_simd/check.py` requires the instruction).
 The table size is part of the name because it is the cost: a 16-entry table written as a
 64-entry one with zeros costs four table registers per lookup. The targets without vectors
 get a tree of selects per index and a range test; **since 2026-11-17** a constant table
@@ -902,7 +908,9 @@ them. The count, and the low byte's count that picks the row, are loads from a 2
 table of byte population counts (one load each, instead of `CNT` and `ADDV` and two moves
 between register files; measured on `bench/json`'s minifier). On x86
 with SSSE3 the same tables drive two `PSHUFB`, whose rule for an index with the top bit
-set is the same 0. Elsewhere, and with `-DCLEVER_NO_HW`, it is a loop over the lanes. The
+set is the same 0, and on wasm32 with SIMD128 they drive two `i8x16.swizzle` (an index of
+16 or more, as `0x80` and `0x88` are, gives 0). Elsewhere, and with `-DCLEVER_NO_HW`, it is
+a loop over the lanes. The
 targets without vectors compare the running count of kept lanes below each lane with each
 result lane. All 65,536 masks (with random upper bits) on four vectors give the same lanes
 and count on the NEON, x86-64 (Rosetta 2) and portable arms as a scalar reference, also
@@ -918,8 +926,9 @@ NEON it is the AND with the lanes' bit weights and three pairwise adds, without 
 that `laneMask` needs for a mask LLVM cannot see to be 0 or 0xFF (a table lookup's result:
 the whitespace of `bench/json`'s minifier is one `lookup16`, one comparison and
 `maskBits`). On lanes of 0 or 0xFF both give the same; on others `maskBits` is still
-defined, by its bits. It is pure and never traps; the other arm and `-DCLEVER_NO_HW` are a
-loop over the lanes; the targets without vectors shift, mask and or the lanes. 200,000
+defined, by its bits. It is pure and never traps; on wasm32 with SIMD128 it is the AND with
+the weights, a comparison with 0 and `i8x16.bitmask` per 16 lanes; the other arm and
+`-DCLEVER_NO_HW` are a loop over the lanes; the targets without vectors shift, mask and or the lanes. 200,000
 random vectors agree on the NEON, portable, ASan/UBSan and x86-64 (Rosetta 2) builds.
 Tests: `tests/cases/vec_maskbits` (every backend, against a Python model; 16, 32 and 64
 lanes, every lane alone, a table-lookup mask compared with `laneMask`),
