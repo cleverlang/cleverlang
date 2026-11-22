@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Clever.Flow.Atomic
 import Clever.Flow.Locked
 import Clever.Flow.IR
+import Clever.Flow.CallGraph
 import Clever.Prim.Hw
 import Clever.Prim.GpuHw
 
@@ -1426,6 +1427,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
       structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
   -- prototypes
+  let recursive := Flow.CallGraph.recursiveInline m
   let mut protos : List String := []
   let mut exportSigs : List String := []
   for f in m.funcs do
@@ -1444,7 +1446,10 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
       -- would pass vectors through the ABI and hide them from the caller's schedule
       let isVec (t : VTy) : Bool := t matches .vec ..
-      if f.results.any isVec || f.paramTys.any isVec then
+      -- and so is a non-recursive `inline fun` (v1 §4.7) that is still a function: the
+      -- optimizer inlines every call it sees, and LLVM must not undo that at a call that
+      -- remains (a large caller makes it decline)
+      if f.results.any isVec || f.paramTys.any isVec || (f.inline_ && !recursive.contains f.name) then
         protos := protos ++ ["static inline " ++ sig ++ " __attribute__((unused, always_inline));"]
       else protos := protos ++ ["static " ++ sig ++ " __attribute__((unused));"]
   let importSig (im : Import) (cname : String) : String :=
