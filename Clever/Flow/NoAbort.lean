@@ -21,8 +21,9 @@ externs and capability members: those are counted separately (`allocates`, `chec
 `check points` counts the `boundary` traps and the reachable functions of recursive
 strongly connected components of the call graph (SPEC-v3 §2.5: each is a stack check point;
 `decreases` bounds termination, not depth, so a recursive function's stack is not bounded
-at compile time). An export's own entry is not counted: its chain is bounded and computed
-at compile time.
+at compile time). An export's own entry is not counted. No backend emits stack checks yet
+(SPEC-v3 §2.5 is not built), so under plain `@noabort` a deep recursion overflows the real
+stack; strict rules it out.
 
 Owner: `effects`.
 -/

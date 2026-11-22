@@ -437,7 +437,8 @@ fact analysis, with no size budget and including bodies with loops and stack slo
 constant arguments and the caller's facts reach the body's checks:
 `nttLayer(a, 128)` then has no bounds or overflow check that depends on `len`. In C a
 function is printed `static inline __attribute__((always_inline))` if it is an `inline fun`
-with a remaining copy and not on a call-graph cycle, a `clv_hw_*` wrapper (§8), or a
+(or the checking wrapper of a function with `requires`, which the optimizer inlines the same
+way) with a remaining copy and not on a call-graph cycle, a `clv_hw_*` wrapper (§8), or a
 non-exported function with a `Vec` parameter or result (256- and 512-bit vectors are
 otherwise passed in memory on arm64). A copy remains when the heuristic inliner copies a
 small function that calls an `inline fun`: it copies the body as it was before the `inline

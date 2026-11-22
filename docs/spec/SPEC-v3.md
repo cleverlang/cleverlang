@@ -2378,7 +2378,9 @@ can reach (`allocates: yes/no`, `check points: n`, `host calls: n`), or
 `noabort: FAILED (sites ...)`. `check points` counts the `boundary` traps and the functions
 of recursive strongly connected components the function can reach (each a stack check
 point, §2.5: `decreases` bounds termination, not depth); an export's own entry is not
-counted, its chain being bounded at compile time. `@noabort(strict)` additionally requires
+counted. Stack checks are not built yet (§2.5): no backend emits one, so a deep recursion
+under plain `@noabort` overflows the real stack (a crash, not a Clever trap); strict is the
+form that rules it out. `@noabort(strict)` additionally requires
 all three counts to be zero, and only then is the report line plain `noabort: proven` (a
 strict failure on recursion names the functions: `recursive: f, g`). `clever c` and
 `clever wasm` with `--require-noabort` fail the build on a failed obligation, checked on the
