@@ -2375,9 +2375,16 @@ check point, §2.5), `boundary` traps, or traps inside host externs and capabili
 members, so the trust report states exactly that: `noabort (excluding resource, boundary
 and host traps): proven`, followed by the count of each excluded kind of site the function
 can reach (`allocates: yes/no`, `check points: n`, `host calls: n`), or
-`noabort: FAILED (sites ...)`. `@noabort(strict)` additionally requires all three counts
-to be zero, and only then is the report line plain `noabort: proven`. `clever c` with
-`--require-noabort` fails the build on a failed obligation.
+`noabort: FAILED (sites ...)`. `check points` counts the `boundary` traps and the functions
+of recursive strongly connected components the function can reach (each a stack check
+point, §2.5: `decreases` bounds termination, not depth); an export's own entry is not
+counted, its chain being bounded at compile time. `@noabort(strict)` additionally requires
+all three counts to be zero, and only then is the report line plain `noabort: proven` (a
+strict failure on recursion names the functions: `recursive: f, g`). `clever c` and
+`clever wasm` with `--require-noabort` fail the build on a failed obligation, checked on the
+build the command makes: the same route (`--direct` included), optimizer options and proof
+manifest (`--use-proofs`), so the obligation agrees with `clever trust --use-proofs` and the
+emitted code; any other command rejects the flag.
 
 What `noabort: proven` rests on (2026-11-17, stream `std-proofs`; the word is the report's,
 the obligation is a check of the build, not a theorem of the Lean model): the obligation is

@@ -10,6 +10,8 @@
 #   tests/cases/NAME.clv: the conservation law of the STF example (eff_stf) is proven.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# `proof by bv` needs the SAT solver of the pinned toolchain (as tests/run.sh sets it)
+export PATH="$HOME/.elan/bin:$PATH"
 CLEVER=${CLEVER:-.lake/build/bin/clever}
 OUT=out/effects
 mkdir -p "$OUT"
@@ -30,6 +32,7 @@ for want in tests/effects/*.prove; do
   set -e
   got=$( { echo "exit $code"; grep -E '^(noabort |proven |failed |FAILED |unproven )' "$OUT/$name.log" \
     | sed -E -e 's/^(proven \(assuming [^)]*\)) +([^ ]+).*/\1  \2/' -e 't' \
+             -e 's/^proven \(clever kernel\) +([^ ]+).*/proven         \1/' -e 't' \
              -e 's/^(proven|failed|FAILED|unproven) +([^ ]+).*/\1         \2/' ; } )
   if ! diff -u "$want" <(echo "$got"); then
     echo "tests/effects/$name.prove: \`clever prove $src\` differs (log: $OUT/$name.log)"; bad=1
@@ -46,6 +49,24 @@ for name in noabort_ok noabort_fail; do
     echo "clever c --require-noabort tests/effects/$name.clv: exit $code, want $want"; bad=1
   fi
 done
+# `--require-noabort` checks the build the command makes (SPEC-v3 §4.3): with the manifest's
+# proven `ensures`, noabort_ensures's table index has no site (exit 0), without it the site
+# stays (exit 1), on `clever c` and on `clever wasm`; another program's manifest fails; a
+# recursive strict export fails; any other command rejects the flag (exit 2)
+M="$OUT/noabort_ensures.proofs.json"
+expect_exit() {
+  local want=$1; shift
+  set +e; "$CLEVER" "$@" > "$OUT/require.log" 2>&1; local code=$?; set -e
+  if [[ $code != "$want" ]]; then echo "clever $*: exit $code, want $want"; bad=1; fi
+}
+expect_exit 0 c tests/effects/noabort_ensures.clv --use-proofs "$M" --require-noabort -o "$OUT/ne.c"
+expect_exit 1 c tests/effects/noabort_ensures.clv --require-noabort -o "$OUT/ne.c"
+expect_exit 0 c -o "$OUT/ne.c" --require-noabort tests/effects/noabort_ensures.clv --use-proofs "$M"
+expect_exit 0 wasm tests/effects/noabort_ensures.clv --use-proofs "$M" --require-noabort -o "$OUT/ne.wasm"
+expect_exit 1 wasm tests/effects/noabort_ensures.clv --require-noabort -o "$OUT/ne.wasm"
+expect_exit 1 c tests/effects/noabort_ensures.clv --use-proofs "$OUT/noabort_ok.proofs.json" --require-noabort -o "$OUT/ne.c"
+expect_exit 1 c tests/effects/noabort_recursion.clv --require-noabort -o "$OUT/nr.c"
+expect_exit 2 js tests/effects/noabort_ensures.clv --require-noabort -o "$OUT/ne.js"
 # `--consensus` (SPEC-v3 §5.7): the build is consensus code, so a program with floats fails
 # exactly as if it declared `@consensus`, and one without them is unaffected
 set +e
