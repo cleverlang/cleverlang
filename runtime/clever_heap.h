@@ -206,18 +206,15 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
  * use calloc/malloc and grow in place with realloc), so short-lived programs and growing
  * buffers that pass through small sizes once never pay mmap/mprotect/page-fault startup
  * overhead. Once any class warms up, the unit reserves (PROT_NONE, no backing store) one
- * span of 2^k >= CLV_HEAP_LIMIT bytes per class, so a block's class is its offset in the
- * reservation shifted right by k; a class never needs more than its span, since its live
- * blocks cost more than they take and the class reuses its freed blocks first. Each warm
- * class bumps through its span, made readable and writable 1 MiB at a time, and keeps its
- * freed blocks on a list threaded through their first word; a reused block is zeroed again
- * (by `halloc`). Early calloc/malloc blocks lie outside [clv_slab_base, clv_slab_base +
- * clv_slab_size) and coexist safely with slab blocks of the same class. Not with tasks on
- * several threads (CLV_HEAP_ATOMIC: the lists are not shared), nor under AddressSanitizer
- * or MemorySanitizer (calloc's blocks keep their redzones and checks), nor when the
- * reservation fails or would exceed 2^44 bytes (a heap limit above 512 GiB) or the host
- * has no anonymous mmap: then every block comes from calloc. The slabs never return memory
- * to the system; the accounting is unchanged. */
+ * 64 KiB-aligned span of 2^k >= CLV_HEAP_LIMIT bytes per class, so a block's class is its
+ * offset in the reservation shifted right by k; a class never needs more than its span,
+ * since live blocks cost more (cost >= slot + 16) than the 64-byte chunk header + slack
+ * (< 1% at c=31 vs 3.03% cost overhead) and filled/empty chunks are reused first. Each warm
+ * class mprotects its span 1 MiB at a time and carves 64 KiB chunks (`clv_chunk_t` at the
+ * chunk base). Within a chunk, freed blocks stay on the chunk's own free list, and
+ * completely empty chunks are reset to bump-allocate sequentially in L1-friendly order across
+ * reuse cycles (avoiding global LIFO cache-line scatter). A chunk's `clean_off` tracks how
+ * far pages have been dirtied, so fresh kernel-zeroed tails avoid memset. */
 #if defined(__SANITIZE_ADDRESS__)
 #define CLV_HEAP_NO_SLABS 1
 #elif defined(__has_feature)
@@ -244,18 +241,88 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
 #define CLV_SLAB_CLASSES 32u
 #define CLV_SLAB_STEP ((uint64_t)1 << 20)
 #define CLV_SLAB_WARM 32u
+#define CLV_CHUNK_SIZE ((uint64_t)1 << 16)
+#define CLV_CHUNK_HDR 64u
+
+typedef struct clv_chunk {
+  uint8_t *free_list;
+  struct clv_chunk *prev;
+  struct clv_chunk *next;
+  uint32_t used;
+  uint32_t bump_off;
+  uint32_t clean_off;
+  uint8_t in_partial;
+} clv_chunk_t;
+
 static uint8_t *clv_slab_base;   /* the reservation: CLV_SLAB_CLASSES spans of 2^shift */
 static uint64_t clv_slab_size;   /* its size; 0 until reserved (or when unavailable) */
 static unsigned clv_slab_shift;
 static int clv_slab_tried;
 static uint8_t *clv_slab_top[CLV_SLAB_CLASSES], *clv_slab_lim[CLV_SLAB_CLASSES];
-static uint8_t *clv_slab_free[CLV_SLAB_CLASSES];
+static clv_chunk_t *clv_slab_cur[CLV_SLAB_CLASSES];
+static clv_chunk_t *clv_slab_partial[CLV_SLAB_CLASSES];
+static clv_chunk_t *clv_slab_empty[CLV_SLAB_CLASSES];
 static uint8_t clv_slab_warm[CLV_SLAB_CLASSES];
 
-/* The bump pointer of class c reached its mapped limit: stay on calloc/malloc until class c
- * has seen CLV_SLAB_WARM allocations, then reserve on first use, map the next step, and
- * take a block; 0 means calloc/malloc instead. */
-static __attribute__((noinline)) uint8_t *clv_slab_refill(unsigned c) {
+/* Allocate one slot of size `slot` (bytes) for request `size` inside chunk `ch`, zero-filling
+ * when `zero` (skipping the tail above `clean_off`, which is still kernel-zeroed). Returns 0
+ * if `ch` has no free slots left. */
+static inline __attribute__((unused)) uint8_t *clv_chunk_take(
+    clv_chunk_t *ch, uint64_t size, size_t slot, int zero) {
+  (void)size;
+  uint8_t *b = ch->free_list;
+  if (b) {
+    ch->free_list = clv_ptr_ld(b);
+    ch->used++;
+    if (zero) {
+      __builtin_memset(b, 0, slot);
+      CLV_POISON_SLACK(b, size, slot);
+    } else CLV_POISON(b, slot);
+    return b;
+  }
+  uint32_t off = ch->bump_off;
+  if (off <= (uint32_t)(CLV_CHUNK_SIZE - slot)) {
+    ch->bump_off = off + (uint32_t)slot;
+    ch->used++;
+    b = (uint8_t *)ch + off;
+    if (off < ch->clean_off) {
+      if (zero) {
+        __builtin_memset(b, 0, slot);
+        CLV_POISON_SLACK(b, size, slot);
+      } else CLV_POISON(b, slot);
+    } else {
+      ch->clean_off = off + (uint32_t)slot;
+      if (!zero) CLV_POISON(b, slot);
+      else CLV_POISON_SLACK(b, size, slot);
+    }
+    return b;
+  }
+  return 0;
+}
+
+/* Slow path for class `c`: reuse a partial chunk, else a reset empty chunk, else carve a new
+ * chunk (mapping/mprotecting lazily once CLV_SLAB_WARM is reached); 0 means calloc/malloc. */
+static __attribute__((noinline, unused)) uint8_t *clv_slab_refill(
+    unsigned c, uint64_t size, int zero) {
+  (void)size;
+  size_t slot = (size_t)(c + 1u) * 16u;
+  clv_slab_cur[c] = 0;
+  clv_chunk_t *ch = clv_slab_partial[c];
+  if (ch) {
+    clv_slab_partial[c] = ch->next;
+    if (ch->next) ch->next->prev = 0;
+    ch->prev = ch->next = 0;
+    ch->in_partial = 0;
+    clv_slab_cur[c] = ch;
+    return clv_chunk_take(ch, size, slot, zero);
+  }
+  ch = clv_slab_empty[c];
+  if (ch) {
+    clv_slab_empty[c] = ch->next;
+    ch->next = 0;
+    clv_slab_cur[c] = ch;
+    return clv_chunk_take(ch, size, slot, zero);
+  }
   if (clv_slab_warm[c] < CLV_SLAB_WARM) {
     clv_slab_warm[c]++;
     return 0;
@@ -265,10 +332,12 @@ static __attribute__((noinline)) uint8_t *clv_slab_refill(unsigned c) {
     unsigned sh = 20;
     while (sh <= 39 && ((uint64_t)1 << sh) < (uint64_t)CLV_HEAP_LIMIT) sh++;
     if (sh <= 39 && sizeof(size_t) >= 8) {
-      void *m = mmap(0, (size_t)CLV_SLAB_CLASSES << sh, PROT_NONE,
+      void *m = mmap(0, ((size_t)CLV_SLAB_CLASSES << sh) + (size_t)CLV_CHUNK_SIZE, PROT_NONE,
                      MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
       if (m != MAP_FAILED) {
-        clv_slab_base = (uint8_t *)m;
+        uintptr_t aligned = ((uintptr_t)m + (uintptr_t)(CLV_CHUNK_SIZE - 1u)) &
+                            ~(uintptr_t)(CLV_CHUNK_SIZE - 1u);
+        clv_slab_base = (uint8_t *)aligned;
         clv_slab_shift = sh;
         clv_slab_size = (uint64_t)CLV_SLAB_CLASSES << sh;
         for (unsigned k = 0; k < CLV_SLAB_CLASSES; k++)
@@ -277,17 +346,60 @@ static __attribute__((noinline)) uint8_t *clv_slab_refill(unsigned c) {
     }
   }
   if (clv_slab_size == 0) return 0;
-  uint64_t need = (uint64_t)(c + 1) * 16u;
-  uint8_t *end = clv_slab_base + ((uint64_t)(c + 1) << clv_slab_shift);
-  uint64_t step = (uint64_t)((uintptr_t)end - (uintptr_t)clv_slab_lim[c]);
-  if (step > CLV_SLAB_STEP) step = CLV_SLAB_STEP;
-  if ((uint64_t)((uintptr_t)(clv_slab_lim[c] + step) - (uintptr_t)clv_slab_top[c]) < need)
-    return 0;
-  if (mprotect(clv_slab_lim[c], (size_t)step, PROT_READ | PROT_WRITE) != 0) return 0;
-  clv_slab_lim[c] += step;
-  uint8_t *b = clv_slab_top[c];
-  clv_slab_top[c] = b + need;
+  uint8_t *end = clv_slab_base + ((uint64_t)(c + 1u) << clv_slab_shift);
+  if ((uint64_t)((uintptr_t)clv_slab_lim[c] - (uintptr_t)clv_slab_top[c]) < CLV_CHUNK_SIZE) {
+    uint64_t step = (uint64_t)((uintptr_t)end - (uintptr_t)clv_slab_lim[c]);
+    if (step > CLV_SLAB_STEP) step = CLV_SLAB_STEP;
+    if ((uint64_t)((uintptr_t)(clv_slab_lim[c] + step) - (uintptr_t)clv_slab_top[c]) < CLV_CHUNK_SIZE)
+      return 0;
+    if (mprotect(clv_slab_lim[c], (size_t)step, PROT_READ | PROT_WRITE) != 0) return 0;
+    clv_slab_lim[c] += step;
+  }
+  ch = (clv_chunk_t *)clv_slab_top[c];
+  clv_slab_top[c] += CLV_CHUNK_SIZE;
+  ch->free_list = 0;
+  ch->prev = ch->next = 0;
+  ch->in_partial = 0;
+  ch->used = 1u;
+  ch->bump_off = CLV_CHUNK_HDR + (uint32_t)slot;
+  ch->clean_off = CLV_CHUNK_HDR + (uint32_t)slot;
+  clv_slab_cur[c] = ch;
+  uint8_t *b = (uint8_t *)ch + CLV_CHUNK_HDR;
+  if (!zero) CLV_POISON(b, slot);
+  else CLV_POISON_SLACK(b, size, slot);
   return b;
+}
+
+/* Return slab block `p` to its owning chunk in class `c`, moving completely empty chunks to
+ * `empty[c]` (reset for sequential bump reuse) and partially freed full chunks to `partial[c]`. */
+static inline __attribute__((unused)) void clv_slab_free_block(unsigned c, uint8_t *p) {
+  clv_chunk_t *ch = (clv_chunk_t *)((uintptr_t)p & ~(uintptr_t)(CLV_CHUNK_SIZE - 1u));
+  if (--ch->used == 0u) {
+    ch->free_list = 0;
+    ch->bump_off = CLV_CHUNK_HDR;
+    if (ch != clv_slab_cur[c]) {
+      if (ch->in_partial) {
+        if (ch->prev) ch->prev->next = ch->next;
+        else clv_slab_partial[c] = ch->next;
+        if (ch->next) ch->next->prev = ch->prev;
+        ch->prev = ch->next = 0;
+        ch->in_partial = 0;
+      }
+      ch->next = clv_slab_empty[c];
+      clv_slab_empty[c] = ch;
+    }
+    return;
+  }
+  clv_ptr_st(p, ch->free_list);
+  ch->free_list = p;
+  if (ch != clv_slab_cur[c] && !ch->in_partial) {
+    clv_chunk_t *head = clv_slab_partial[c];
+    ch->prev = 0;
+    ch->next = head;
+    if (head) head->prev = ch;
+    clv_slab_partial[c] = ch;
+    ch->in_partial = 1u;
+  }
 }
 #endif
 
@@ -320,29 +432,14 @@ static inline __attribute__((unused)) uint8_t *clv_hblock(uint64_t size, uint32_
 #ifdef CLV_HEAP_SLABS
   if (a <= 16u && size - 1u < 16u * CLV_SLAB_CLASSES) {
     unsigned c = (unsigned)((size - 1u) >> 4);
-    uint8_t *b = clv_slab_free[c];
-    if (b) {
-      clv_slab_free[c] = clv_ptr_ld(b);
-      if (zero) {
-        __builtin_memset(b, 0, (size_t)(c + 1) * 16u);
-        CLV_POISON_SLACK(b, size, (c + 1) * 16u);
-      } else CLV_POISON(b, (size_t)(c + 1) * 16u);
-      return b;
+    size_t slot = (size_t)(c + 1u) * 16u;
+    clv_chunk_t *ch = clv_slab_cur[c];
+    if (ch) {
+      uint8_t *b = clv_chunk_take(ch, size, slot, zero);
+      if (b) return b;
     }
-    /* a block the bump pointer has not passed yet is fresh mapped memory: zero */
-    b = clv_slab_top[c];
-    if ((uint64_t)((uintptr_t)clv_slab_lim[c] - (uintptr_t)b) >= (uint64_t)(c + 1) * 16u) {
-      clv_slab_top[c] = b + (c + 1) * 16u;
-      if (!zero) CLV_POISON(b, (size_t)(c + 1) * 16u);
-      else CLV_POISON_SLACK(b, size, (c + 1) * 16u);
-      return b;
-    }
-    b = clv_slab_refill(c);
-    if (b) {
-      if (!zero) CLV_POISON(b, (size_t)(c + 1) * 16u);
-      else CLV_POISON_SLACK(b, size, (c + 1) * 16u);
-      return b;
-    }
+    uint8_t *b = clv_slab_refill(c, size, zero);
+    if (b) return b;
   }
 #endif
   if (a <= 16u) {
@@ -390,8 +487,7 @@ static __attribute__((unused)) void clv_hfree(uint8_t *p) {
   if (off_slab < clv_slab_size) {
     unsigned c = (unsigned)(off_slab >> clv_slab_shift);
     clv_heap_used -= (uint64_t)(c + 1) * 16u + 16u;
-    clv_ptr_st(p, clv_slab_free[c]);
-    clv_slab_free[c] = p;
+    clv_slab_free_block(c, p);
     return;
   }
 #endif
@@ -427,8 +523,7 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
     if (size - 1u < 16u * CLV_SLAB_CLASSES && (unsigned)((size - 1u) >> 4) == c) return p;
     uint8_t *n = clv_hblock(size, 16u, 0);
     if (have && size) __builtin_memcpy(n, p, (size_t)(have < size ? have : size));
-    clv_ptr_st(p, clv_slab_free[c]);
-    clv_slab_free[c] = p;
+    clv_slab_free_block(c, p);
     return n;
   }
 #endif
