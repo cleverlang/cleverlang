@@ -26,8 +26,8 @@ structure Row where
 
 /-- Limits of the search. -/
 structure Limits where
-  elim : Nat := 64
-  rows : Nat := 4096
+  elim : Nat := 192
+  rows : Nat := 32768
 
 /-- The outcome of a search. -/
 inductive Outcome where
