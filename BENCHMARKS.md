@@ -48,9 +48,9 @@ A consolidated, unvarnished record of every benchmark currently measured across 
 | Vesta MSM 2,048 (1 thread) | 3,792 µs | Zakura generic | 4,569 µs | 0.833 | 15/15 | **Win** |
 | Vesta MSM 16,384 (1 thread) | 24,319 µs | Zakura generic | 28,016 µs | 0.874 | 15/15 | **Win** |
 | Fixed-base MSM 256 / 2,048 / 16,384 | 621 / 4,170 / 21,858 µs | Zakura prepared (256 / 2,048) | 717 / 4,619 µs / — | 0.857 / 0.904 / — | 15 / 13 / — | **Win** |
-| secp256k1 ECDH (2026-11-22, `Secret<..>`, `936db3a7`) | 23.12 µs | RustCrypto `k256` / AWS-LC | 19.38 / 74.89 µs | 1.195 / **0.310** | 0/15 / 15/15 | **Loss** *(was 0.869 pre-`Secret`)* / **Win** |
-| P-256 ECDH (2026-11-22, `Secret<..>`, `936db3a7`) | 22.53 µs | RustCrypto `p256` / AWS-LC asm | 64.68 / 19.67 µs | **0.349** / 1.153 | 15/15 / 0/15 | **Win** / **Loss** *(cut from 2.84× post-`Secret`)* |
-| BLS12-381 pairing (2026-11-22, `936db3a7`) | **262.41 µs** | `blst` 0.3.16 asm | 290.80 µs | **0.902** | **15/15** | **Win** *(was 1.276× loss)* |
+| secp256k1 ECDH (2026-11-23, `Secret<..>`, `3da3acc6`) | **17.95 µs** | RustCrypto `k256` / AWS-LC | 19.73 / 76.14 µs | **0.903×** / **0.235×** | 14/15 / 15/15 | **Win** / **Win** *(was 1.195× loss)* |
+| P-256 ECDH (2026-11-23, `Secret<..>`, `3da3acc6`) | **20.29 µs** | RustCrypto `p256` / AWS-LC asm | 65.97 / 19.86 µs | **0.307×** / **1.019×** | 15/15 / 3/15 | **Win** / **Tie** *(was 1.153× loss)* |
+| BLS12-381 pairing (2026-11-23, `3da3acc6`) | **262.65 µs** | `blst` 0.3.16 asm | 291.63 µs | **0.900×** | **15/15** | **Win** *(was 1.276× loss)* |
 
 ---
 
@@ -87,10 +87,10 @@ Sources: [`docs/perf/TEXT.md`](docs/perf/TEXT.md) (2026-11-17 / 2026-11-18) and 
 |---|---:|---|---:|---|
 | Typed JSON encode, 10k records | 1.02 ms | `serde_json` 1.20 ms / `sonic-rs` 0.976 ms | **0.85×** / 1.05× | **Win** / Tie |
 | Typed JSON decode, 10k records | 1.68 ms | `serde_json` 3.16 ms / `sonic-rs` 2.45 ms | 0.53× / 0.68× | **Not like-for-like:** Clever accepts canonical JSON only (no whitespace, fixed key order) |
-| `JsonValue` parse (twitter / canada / citm) | 0.426 / 1.689 / 0.934 ms | `serde_json` 0.990 / 3.725 / 1.788 ms | **0.43×** / **0.45×** / **0.52×** | **Win** |
-| `JsonValue` parse (twitter / canada / citm) | 0.426 / 1.689 / 0.934 ms | `sonic-rs` 0.272 / 1.522 / 0.625 ms | 1.57× / 1.11× / 1.49× | **Loss** |
-| `JsonValue` stringify (twitter / canada / citm) | 0.078 / 1.472 / 0.183 ms | `serde_json` 0.239 / 1.379 / 0.285 ms | **0.33×** / 1.07× / **0.64×** | **Win** / **Loss** / **Win** |
-| `JsonValue` stringify (twitter / canada / citm) | 0.078 / 1.472 / 0.183 ms | `sonic-rs` 0.132 / 1.430 / 0.271 ms | **0.59×** / 1.03× / **0.68×** | **Win** / Tie / **Win** |
+| `JsonValue` parse (`perf/json-arena` → `perf/json-2` `0976c0da`, SPEC-v3 §17.5; twitter / canada / citm) | 0.426 / 1.689 / 0.934 → 0.305 / 2.038 / 0.654 ms | `serde_json` (`perf/json-2`: 1.672 / 4.683 / 2.683 ms at load 103–121) | **0.18×** / **0.44×** / **0.24×** *(arena: 0.43 / 0.45 / 0.52×)* | **Win** |
+| `JsonValue` parse (`perf/json-arena` → `perf/json-2` `0976c0da`; twitter / canada / citm) | 0.305 / 2.038 / 0.654 ms *(load 103–121)* | `sonic-rs` (0.405 / 1.873 / 0.776 ms) | **0.75×** / 1.09× / **0.84×** *(load 38–48: 0.74 / 1.11 / 0.88×; arena: 1.57 / 1.11 / 1.49×)* | **Win** (twitter, citm) / **Loss** (canada) |
+| `JsonValue` stringify (`perf/json-arena` → `perf/json-2`; twitter / canada / citm) | 0.113 / 1.247 / 0.239 ms | `serde_json` (0.307 / 1.456 / 0.339 ms) | **0.37×** / **0.86×** / **0.71×** *(arena canada: 1.07×)* | **Win** |
+| `JsonValue` stringify (`perf/json-arena` → `perf/json-2`; twitter / canada / citm) | 0.113 / 1.247 / 0.239 ms | `sonic-rs` (0.189 / 1.491 / 0.405 ms) | **0.60×** / **0.84×** / **0.59×** *(arena canada: 1.03×)* | **Win** |
 | `FoldHasher`, 4–16 B, 1–4 KiB, `u64` | 0.21–58.3 ns | `foldhash` 0.2 fast | 0.95–1.06× | Tie |
 | `FoldHasher`, 32–256 B | 1.67–4.94 ns | `foldhash` 0.2 fast | 1.06–1.10× | **Loss** |
 | `SipHash-1-3`, 4–64 B | 4.15–12.2 ns | `siphasher` 1 / Rust `std` DefaultHasher | 1.19–1.53× / 0.88–1.02× | **Loss** / Tie–Win |
@@ -116,16 +116,16 @@ Sources: [`docs/perf/MAP.md`](docs/perf/MAP.md) (2026-11-17 macOS vs faster of s
 | Long-key `Map<String, U64>` (18–22 B keys, Linux vs Rust sys) | — | **0.59×** ins / **0.60×** lkp | **0.67×** ins / **0.61×** lkp | — | Blob-backed keys (`>8 B`) |
 
 ### `HashMap<U64, U64>` vs Rust `hashbrown` 0.16 / `std`
-Source: [`docs/perf/HASHMAP.md`](docs/perf/HASHMAP.md) (`2026-11-22`, `936db3a7`, macOS, locked host load 5.1–5.3, 11 alternating rounds vs faster of `hashbrown` + `FxHash`/`foldhash`; `SipHash` rows from `2026-11-17` + `0.80×` remove `10^5`).
+Source: [`docs/perf/HASHMAP.md`](docs/perf/HASHMAP.md) (`2026-11-23`, `3da3acc6`, macOS, locked host load 4.0–4.8, 11 alternating rounds vs faster of `hashbrown` + `foldhash`/`FxHash`; `SipHash` rows from `2026-11-17` + `0.80×` remove `10^5`).
 
 | Workload | Clever `FoldHasher` / Fastest `hashbrown 0.16` (`10^5` / `10^6`) | Clever `SipHash` / Rust `std` (`10^5` / `10^6`) | Verdict vs fastest `hashbrown` |
 |---|---:|---:|---|
-| insert (`10^5` / `10^6`) | **0.938×** (10/11) / **0.916×** (11/11) | **0.69×** / **0.79×** | **Win** / **Win** |
-| lookup (`10^5` / `10^6`) | 1.009× (5/11) / 1.067× (0/11) | **0.66×** / — | Tie / **Loss** |
-| remove (`10^5` / `10^6`) | 1.038× *(was 1.458×)* / 1.142× | **0.80×** / **0.84×** | Tie / **Loss** |
-| iterate (`10^5` / `10^6`) | **0.752×** (11/11) / **0.896×** (11/11) | **0.59×** / 0.97× | **Win** / **Win** |
-| pre-reserved insert (`10^5` / `10^6`) | 1.221× / 1.070× | **0.57–0.67×** | **Loss** / **Loss** |
-| `HashMap<Bytes, U64>` (`10^5` / `10^6`) | 1.296× / 1.587× | 1.02× / 1.93× | **Loss** / **Loss** |
+| insert (`10^5` / `10^6`) | **0.966×** (9/11) / **0.929×** (11/11) | **0.69×** / **0.79×** | Tie (`< 1.00×`) / **Win** |
+| lookup (`10^5` / `10^6`) | **0.992×** (7/11) / **1.030×** (2/11) | **0.66×** / — | Tie / Tie *(closed from 1.072× loss)* |
+| remove (`10^5` / `10^6`) | **0.983×** (9/11) / **1.039×** (2/11) | **0.80×** / **0.84×** | Tie / Tie *(closed from 1.116× loss)* |
+| iterate (`10^5` / `10^6`) | **0.727×** (11/11) / **0.897×** (11/11) | **0.59×** / 0.97× | **Win** / **Win** |
+| pre-reserved insert (`10^5` / `10^6`) | **0.966×** (9/11) / **0.866×** (11/11) | **0.57–0.67×** | Tie (`< 1.00×`) / **Win** *(closed from 1.19×/1.06× loss)* |
+| `HashMap<Bytes, U64>` (`10^5` / `10^6` cold) | 1.261× (0/11) / 1.704× (0/11) | 1.02× / 1.93× | **Loss** / **Loss** *(`REPS=3` churn rep2/3 cut 2.36× & 1.65×)* |
 
 ### `Buf<T>` Growth vs Rust `Vec<T>` (after 2026-11-21 small-alloc slab fix)
 Source: [`docs/perf/HASHMAP.md`](docs/perf/HASHMAP.md#L516-L596) (aarch64 Linux VM, fresh process, best of 15).
@@ -311,8 +311,8 @@ Source: [`docs/perf/WASM-DIRECT.md`](docs/perf/WASM-DIRECT.md#L170-L176) (2026-1
 
 Every clear loss currently open across the codebase:
 
-1. **Native crypto vs hand-written assembly:** Canonical Poseidon2 (`3.31×` Plonky3; lazy wins at `0.85×`), P-256 ECDH vs AWS-LC asm (`1.62×`; beats RustCrypto `p256` at `0.49×`), BLS12-381 pairing vs `blst` asm (`1.28×`), X25519 vs AWS-LC asm (`1.07×`), SHA-256 64 B / SHA-512 1 MiB vs Rust hw `sha2` (`1.06×`).
-2. **Native stdlib & data structures:** `HashMap` vs `hashbrown` + `foldhash`/`FxHash` (`1.07–1.79×` slower), `JsonValue` parse vs `sonic-rs` (`1.11–1.57×`), SCALE encode (`1.22×`), `Buf` push at small sizes (`1.15–1.83×`), `Map<U64,U64>` 1k iterate (`1.14×`), dense `String.find` (`1.25×`), `apps/kv` RSS memory (`117` vs `85 B/key` for Valkey).
+1. **Native crypto vs hand-written assembly:** Canonical Poseidon2 (`3.31×` Plonky3; lazy wins at `0.85×`), X25519 vs AWS-LC asm (`1.16×`), SHA-256 64 B / SHA-512 1 MiB vs Rust hw `sha2` (`1.06×`). *(P-256 vs AWS-LC asm closed to `1.019×` tie, secp256k1 vs RustCrypto `k256` won at `0.903×`, BLS12-381 pairing vs `blst` asm won at `0.900×`.)*
+2. **Native stdlib & data structures:** Cold single-run `HashMap<Bytes, U64>` vs `hashbrown` (`1.26–1.70×`; all 10 `HashMap<U64, U64>` rows now `0.73–1.04×` = win/tie, and `REPS=3` `Bytes` churn cut `1.65–2.36×`), `JsonValue` parse on `canada` vs `sonic-rs` (`1.09–1.11×`; `twitter`/`citm` win at `0.75–0.84×`), SCALE encode (`1.22×`), `Buf` push at small sizes (`1.15–1.83×`), `Map<U64,U64>` 1k iterate (`1.14×`), dense `String.find` (`1.25×`), `apps/kv` RSS memory (`117` vs `85 B/key` for Valkey).
 3. **Parallelism / Async edge cases:** `par for` merge sort vs `rayon::par_sort_unstable` (`3.81×`, different algorithm), `fib` cut 22 (`1.16×`), tiny `crawl` (`1.17×`).
 4. **Verified Direct Wasm (`--direct`):** `Buf<String>` sort (`1.56×` LLVM), `Buf<Rec>` sort (`1.37×` LLVM), `HashMap` (`1.13–1.18×` LLVM), Ed25519 (`1.13×` LLVM / `1.90×` Rust), ML-KEM (`1.09–1.15×` LLVM / `1.40–1.54×` Rust `+simd128`), BLAKE2b (`1.08×` LLVM), SHA-512 intrinsic (`1.07×` LLVM), module size larger than LLVM, no float primitives yet.
 5. **JavaScript target:** Elliptic curves X25519 (`1.74×`) and Ed25519 (`5.14×`) vs `@noble` (32-bit limbs vs `bigint`).

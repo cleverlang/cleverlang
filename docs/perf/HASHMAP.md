@@ -666,3 +666,68 @@ Outside `lib/std` (not investigated further): with `REPS=3`, reserved insertion 
 (hashbrown: 42 and 32 ms). A likely cause is that `runtime/clever_heap.h` puts freed slab
 blocks on a LIFO list in table order, so later allocations land on scattered cache lines.
 The bench's best-of-N hides it; a program that churns heap keys would pay it.
+
+## 64 KiB chunked slab reuse (`feat/overnight-compiler-speed`, `700ddf29`, 2026-11-23)
+
+**Root cause & fix.** In `runtime/clever_heap.h`, freed `1..512 B` slab blocks previously
+went onto a per-class global LIFO list (`clv_slab_free[c]`), so freeing a large batch of
+`Bytes` keys and re-allocating pushed pops back in scattered cache-line order across pages.
+`700ddf29` partitions each warm slab span into 64 KiB chunks (`CLV_CHUNK_SIZE`, 64-byte
+`clv_chunk_t` header at chunk base): `clv_slab_free_block` keeps partial frees on the chunk's
+own `free_list` / `clv_slab_partial[c]` and resets completely empty chunks (`ch->used == 0`)
+onto `clv_slab_empty[c]` (`bump_off = CLV_CHUNK_HDR`), so subsequent allocations bump sequentially
+in L1-friendly address order (`clv_chunk_take`, using `clean_off` to skip zeroing fresh
+kernel-zeroed tails).
+
+**Churn & RSS measurements (`REPS=3`, 10^6 16-byte `Bytes` keys, one process, 5 alternating rounds).**
+Host: Apple M5 Max, macOS, clang `-std=c11 -O3`, host lock held (`tools/heavy.sh`), load `3.89`:
+
+| Workload | Build | rep 1 | rep 2 | rep 3 | Max RSS | Notes |
+|---|---|---:|---:|---:|---:|---|
+| Reserved `HashMap<Bytes, U64>` insert (`10^6`) | `main` (`1e23a4d5`) | 40.23 ms | 111.95 ms | 109.53 ms | 96.8 MiB | 2.78× rep2/3 churn slowdown |
+| Reserved `HashMap<Bytes, U64>` insert (`10^6`) | `HEAD` (`3da3acc6`) | 50.46 ms | **47.38 ms** | **47.62 ms** | 96.8 MiB | **2.36× faster rep2**, zero RSS growth |
+| `bench/hashmap` `bytes` (`10^6`, `2 * 10^6` keys) | `main` (`1e23a4d5`) | 106.88 ms | 190.77 ms | 190.31 ms | 127.2 MiB | 1.78× rep2/3 churn slowdown |
+| `bench/hashmap` `bytes` (`10^6`, `2 * 10^6` keys) | `HEAD` (`3da3acc6`) | 121.44 ms | **115.70 ms** | **115.56 ms** | 127.2 MiB | **1.65× faster rep2**, zero RSS growth |
+
+In isolated `/usr/bin/time -l` ablation on `bytes 10^5 × 5`, swapping `700ddf29`'s
+`runtime/clever_heap.h` into `main` left instructions essentially unchanged (`364.2M → 363.8M`);
+on reserved `10^6 Bytes × 3`, the chunked heap adds `~10` insns/alloc (`981.9M → 1012.9M`)
+while Flow/std `Bytes` inlining adds `+18.7` insns/key (`1012.9M → 1069.0M`), explaining why
+cold `rep1` is slower (`40.23 → 50.46 ms`) before rep2/rep3 win heavily. `tests/heap/poison/run.sh`,
+`tests/heap/reset/run.sh` (plain, ASan+UBSan, wasm, `--heap=host`), and `bench/hashmap` under
+ASan+UBSan all pass.
+
+## Compiler Flow/C aliasing & HashMap fast paths (`8af9ca73`, `fee12532`, 2026-11-23)
+
+**Changes.**
+1. **`Clever/Backend/C.lean`:** Added `CLV_NOESC` (`__attribute__((noescape))`) on `uint8_t *restrict` pointer parameters via `Validate.keptParams` (`signature`/`declareParam`), `CLV_COLD` on `Heap.reserveFn`, the `({base} + 32u)` `Buf` payload split in `addrExpr`, and `clv_ldptr`/`clv_stptr`, so LLVM/clang keeps `HashMap` header fields in registers across `uint8_t` control-byte stores.
+2. **`Clever/Flow/{Lower,Optimize,Validate,Linear}.lean`:** CoW-specialized callee clones (`cowSpecName`/`cowCallTarget`) and extended CoW uniqueness tracking (`cowS`, `cowAddsKeep`, `cowResultEst`), range/shadow forwarding, and translation-validator support verified under `CLEVER_TV=strict`.
+3. **`lib/std/{hash,hashmap}.clv`:** Added NEON/SIMD `Vec<U8, 8>` tag matching (`matchTagVec`, tested against `matchByte` via `match_tag_vec_spec`), single-lookup probe/insert/erase structure (`findOrFreeMore`, `insertFree`, `fillEnts`), inline `HashMap.{get,contains,remove,eraseAt}`, and split short `<= 16 B` `hashFoldBytes` / out-of-line `hashFoldBytesLong` + inline `foldHash`/`foldHashKeyed`.
+
+**11-round paired benchmark (`main` `1e23a4d5` vs `HEAD` `3da3acc6` and `hashbrown 0.16`).**
+Apple M5 Max, Apple clang `21.0.0 -std=c11 -O3`, `tools/heavy.sh`, load `4.83 → 3.98`,
+fresh process per sample (`REPS=5`), alternating & reversing order each round, `best hb` =
+faster of `hashbrown` + `foldhash` and `hashbrown` + `FxHash` per round. Checksums agreed on
+every row.
+
+| Workload | n | `main` → `HEAD` (ms) | `HEAD` / `main` (won) | best hb (ms) | `main` / hb | `HEAD` / hb (won) | Verdict vs hashbrown |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Insert | 10^5 | 0.946 → 0.960 | 1.045 (3/11) | 0.989 | 0.944 | 0.966 (9/11) | tie (`< 1.00×`) |
+| Insert | 10^6 | 13.040 → 13.701 | 1.039 (0/11) | 14.761 | 0.893 | **0.929 (11/11)** | **win** |
+| Lookup | 10^5 | 1.477 → 1.428 | 0.973 (9/11) | 1.443 | 1.012 | 0.992 (7/11) | tie |
+| Lookup | 10^6 | 21.563 → 20.662 | **0.962 (9/11)** | 20.056 | 1.072 | **1.030 (2/11)** | **tie** *(was 1.07× loss)* |
+| Remove | 10^5 | 1.427 → 1.369 | 0.953 (11/11) | 1.387 | 1.028 | 0.983 (9/11) | tie |
+| Remove | 10^6 | 25.006 → 23.442 | **0.934 (11/11)** | 22.244 | 1.116 | **1.039 (2/11)** | **tie** *(was 1.12–1.14× loss)* |
+| Iterate | 10^5 | 1.619 → 1.623 | 0.997 (6/11) | 2.244 | 0.720 | **0.727 (11/11)** | **win** |
+| Iterate | 10^6 | 30.720 → 31.045 | 1.013 (1/11) | 34.673 | 0.886 | **0.897 (11/11)** | **win** |
+| Reserved insert | 10^5 | 0.385 → 0.306 | **0.802 (11/11)** | 0.316 | 1.188 | **0.966 (9/11)** | **tie** *(was 1.19–1.22× loss)* |
+| Reserved insert | 10^6 | 3.988 → 3.248 | **0.817 (11/11)** | 3.749 | 1.061 | **0.866 (11/11)** | **win** *(was 1.06–1.07× loss)* |
+| Byte keys | 10^5 | 3.697 → 4.134 | 1.100 (0/11) | 3.253 | 1.143 | 1.261 (0/11) | **loss** |
+| Byte keys | 10^6 | 106.541 → 114.753 | 1.066 (2/11) | 68.112 | 1.615 | 1.704 (0/11) | **loss** |
+
+All 10 `HashMap<U64, U64>` rows now beat or tie the fastest `hashbrown 0.16` configuration
+(`0.727–1.039×`, zero losses; `reserved 10^6` drops from `492.1M` to `348.3M` instructions retired,
+`-29.2%`). The honest remaining gap is cold single-run `HashMap<Bytes, U64>` (`1.100×` at `10^5`,
+`1.066×` at `10^6` vs `main`, where `bytesLookup` / `Bytes` inlining adds `+16.6M` instructions
+on `10^5 × 5`), though repeated `REPS=3` workloads at `10^6` are `1.65–2.36×` faster thanks to the
+chunked slab reuse above.

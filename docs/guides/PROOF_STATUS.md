@@ -354,7 +354,7 @@ Summary (laws in the module; the prelude's `Eq`/`Ord` laws and loop invariants n
 | module | laws | kernel | Lean | tested | before 2026-11-17 |
 |---|---|---|---|---|---|
 | `hash.clv` | 11 | 9 | 2 | 0 | the same |
-| `hashmap.clv` | 18 (+5 in `tests/cases/std_hashmap.clv`) | 16 | 2 | 5 | 16 kernel, of which 3 checked the wrong table |
+| `hashmap.clv` | 23 (+5 in `tests/cases/std_hashmap.clv`) | 20 | 2 | 6 | 16 kernel, of which 3 checked the wrong table |
 | `collections.clv` | 17 | 2 | 0 | 15 | 4 tested |
 | `strings.clv` | 43 | 14 | 0 | 29 | 2 kernel, 9 tested |
 | `base64.clv` | 5 | 2 | 0 | 3 | 3 tested |
@@ -393,6 +393,10 @@ correctness needs; SipHash's pseudorandomness (a cryptographic assumption, not a
 | `probe_closed` | proven | every k ≤ 57, g0, s ≥ 1: `probeNext` from (g0 + T(s-1)) mod 2^k at step s gives (g0 + T(s)) mod 2^k, T(s) = s(s+1)/2 | Lean: words to `Nat`, `Nat.mod_mul_right_div_self`, `omega` |
 | `probe_distinct` | proven | every k ≤ 57, g0 and i ≠ j < 2^k: (g0 + T(i)) mod 2^k ≠ (g0 + T(j)) mod 2^k | Lean: 2^(k+1) divides (i-j)(i+j+1), one factor is odd and below 2^(k+1) (`Nat.Coprime.dvd_of_dvd_mul_left`) |
 | `tri_distinct_16` | **kernel** | T(i) mod 2^16 distinct for i < 2^16 | `bv` (300 s budget); implied by `probe_distinct` |
+| `tri_distinct_pow2`, `tri_distinct_pow2_18` | **kernel** | T(i) mod 2^k distinct for k <= 16 / k <= 18 | `bv` (300 s / 1800 s budget); implied by `probe_distinct` |
+| `ctrl_byte_read` | **kernel** | `ctrlByte(w, j)` equals `byteOf(w, j)` for `j < 8` | `bv` |
+| `free_empty_bit_spec` | **kernel** | lowest empty/deleted slot in valid control word `w` is EMPTY (`0xFF`) iff `(e & (0 - e) & matchEmpty(w)) != 0` | `bv` |
+| `match_tag_vec_spec` | tested | `Vec<U8, 8>` `matchTagVec(g, t)` equals `matchByte(g, t)` | `clever test` (vector primitive outside `bv`) |
 | `hm_model`, `hm_get_after_set`, `hm_get_after_remove`, `hm_len_new_key`, `hm_iter_once` | tested | the table built by sets and removes holds the `Map` built by the same operations; get after set/remove; len; iteration visits each key once (in `tests/cases/std_hashmap.clv`) | `clever test` |
 
 **Fixed 2026-11-17.** `probe_covers_1`, `_2` and `_4` evaluated `probeCovers(g0, 16)`, a table
@@ -509,20 +513,20 @@ AEAD vectors (§2.8.2 and Appendix A.5, `tests/crypto/chacha20poly1305.expect`).
 
 Twenty-two of twenty-four `lib/crypto/` modules define compiler-checked `Secret<..>` constant-time paths and pass `clever secrets` (zero secret-dependent branches, memory addresses, or traps); the remaining two (`lib/crypto/groth16.clv` and `lib/crypto/vesta-sqrt.clv`) are public-only verification and hash-table square-root routines (and also pass `clever secrets` cleanly):
 
-* `lib/crypto/safegcd.clv` (`signed62Secret`, `gcdStepsSecret`, `gcdUpdateFgSecret`, `Safegcd.updateDeSecret`, `normalizeSecret`, `invSecret`; 0 `declassify`)
+* `lib/crypto/safegcd.clv` (`signed62Secret`, `gcdStepsSecret`, `porninDivStep`, `porninDivStep5`, `porninStep20Secret`, `porninStep19Secret`, `gcdSteps59PackedSecret`, `gcdUpdateFgSecret`, `Safegcd.updateDeSecret`, `normalizeSecret`, `invSecret`; 0 `declassify`)
 * `lib/crypto/x25519.clv` (all field arithmetic `feFold`..`feDbl`, `x25519`, `x25519_iter`; 1 explicit `declassify` at the public-key output of `x25519_base`)
 * `lib/crypto/chacha20poly1305.clv` (ChaCha20 vector/scalar rounds, Poly1305 key/MAC, `chacha20poly1305_seal`/`open`; explicit `declassify` only at ciphertext/tag outputs and the 1-bit authentication verdict)
 * `lib/crypto/blake2b.clv` (`mix`, `compress`, `hashWords*`, `blake2b512`, `blake2bPersonal512*`, `blake2b400Prefix128`/`Suffix16`; explicit `declassify` only at public `Bytes` digest boundaries)
 * `lib/crypto/blake2s.clv` (`b2sGWords`, `b2sG`, `b2sBlock`, `blake2sPersonal256`; 0 `declassify`)
 * `lib/crypto/sha256.clv` & `lib/crypto/sha512.clv` (portable + spec compression functions and `*_portable`/`*_spec` exports; 0 `declassify`)
 * `lib/crypto/mlkem768.clv` (field reductions, NTT/InvNTT, CBD noise, compression, PKE/KEM keygen/encaps/decaps; explicit `declassify` only at public ciphertext/ek/rejection boundaries)
-* `lib/crypto/montfield.clv` (`MontField.*Secret` constant-time prime-field arithmetic, conversions, serialization, and safegcd inversion across all 11 prime shapes `N = 4..9`; 0 `declassify`)
-* `lib/crypto/towers.clv` (`towerSelectWordSecret`, `QuadExt.*Secret`, `CubicExt.*Secret` constant-time extension-tower field arithmetic and inversion; 0 `declassify`)
+* `lib/crypto/montfield.clv` (`MontField.*Secret` constant-time prime-field arithmetic including `condSubPmSecret`, `addWeakP256Secret`, `halfSecret`, `toBytesPlainSecret`, `invPlainScaledSecret`, `divSqToBytesSecret`, and safegcd inversion across all 11 prime shapes `N = 4..9`; 0 `declassify`)
+* `lib/crypto/towers.clv` (`towerSelectWordSecret`, `QuadExt.*Secret`, `CubicExt.*Secret` constant-time extension-tower field arithmetic, `addWeakP256Secret`, `halfSecret`, `divSqToBytesSecret`, and inversion; 0 `declassify`)
 * `lib/crypto/montcurve.clv` (`montLadderBitSecret`, `montMaskByteSecret`, `MontgomeryLadder.{decodeU,encodeU,ladder,scalarMul}`; 0 `declassify`)
 * `lib/crypto/x448.clv` (`x448Clamp`, `x25519Clamp`, `x448`, `x448_iter`, `x25519_generic`; 0 `declassify`)
 * `lib/crypto/edwards.clv` (`edwardsNibbleSecret`, `edwardsPackSignSecret`, `TwistedEdwards.{SecretPoint,addSecret,dblSecret,negSecret,chooseSecret,tableSecret,lookupSecret,mulSecret,encodeSecret}`; 0 `declassify`)
 * `lib/crypto/ed448.clv` (`ed448_mulb` constant-time `[k] B` via `Ed448.mulSecret`/`encodeSecret`, separated from public `ed448_verify`; 1 explicit `declassify` at public-key output)
-* `lib/crypto/weierstrass.clv` (`boothSignMagSecret`, `ShortWeierstrass.{SecretPoint,addSecret,dblSecret,negSecret,chooseSecret,toAffineSecret,tableSecret,windowSecret,lookupSecret,mulSecret,encodePublicFromSecret,ecdh}`, separated from public `ecdsaVerify`; explicit `declassify` only at public-key output and the 1-bit ECDH validity flag)
+* `lib/crypto/weierstrass.clv` (`boothSignMagSecret`, `ShortWeierstrass.{SecretPoint,AffSecretPoint,CheckedAffSecret,addSecret,dblSecret,negSecret,chooseSecret,toAffineSecret,tableSecret,windowSecret,lookupSecret,lookupAffSecret,tableAffCoZSecretMut,mulAffCoZToJacSecret,mulSecret,mulGlvJacSecret,encodePublicFromSecret,ecdh}`, separated from public `ecdsaVerify`; explicit `declassify` only at public-key output and the 1-bit ECDH validity flag)
 * `lib/crypto/ecdsa.clv` (`k256_ecdh`, `p256_ecdh`, `p384_ecdh` secret-key ECDH and `k256_mulg`, `p256_mulg`, `p384_mulg` secret-scalar basepoint muls, separated from public `*_verify`; explicit `declassify` only at public-key output and 1-bit ECDH validity flag)
 * `lib/crypto/bls12381.clv` (`scalarBESecret`, `bls_g1_mul`, `bls_g2_mul` secret-scalar G1/G2 muls over `Bls12Fp`/`Bls12Fp2`, separated from public `bls_pair`/`bls_g2_decode`; explicit `declassify` only at public point outputs)
 * `lib/crypto/bn254.clv` (`bn254G1MulSecret`, `bn254G2MulSecret` constant-time secret-scalar G1/G2 muls over `BnG1`/`BnG2`, separated from public pairing/decoding; inherited `BnG1`/`BnG2` `encodePublicFromSecret`/`ecdh` declassifies only at public outputs)
@@ -550,6 +554,8 @@ Twenty-two of twenty-four `lib/crypto/` modules define compiler-checked `Secret<
 | `lib/crypto/keccak.clv` | `keccak_chi_spec` | **kernel** | `keccakChiSecret(a, b, c)` equals `a ^ ((b ^ ~0) & c)` and preserves `a` when `c == 0` | `simp; bv` |
 | `lib/crypto/montfield.clv` | `condsub_mask_spec` | **kernel** | `MontField.condSub` branchless mask selects `r` iff `b && !carry`, else `d` | `cases; simp` |
 | `lib/crypto/montfield.clv` | `sub_borrow_mask_spec` | **kernel** | `MontField.sub`/`subW` branchless borrow mask adds `m` iff borrowed | `cases; simp` |
+| `lib/crypto/montfield.clv` | `redc_p256_top_word` | **kernel** | top word of P-256 reduction `k * (2^64 - 2^32 + 1)` is `<= 2^64 - 2^32`, so carry-in cannot wrap | `bv` |
+| `lib/crypto/montfield.clv` | `add_weak_p256_spec` | **kernel** | `P256 + ONE == 2^256` and weak reduction `a + b + ONE` for canonical overflowing sums never carries twice | `simp; bv` |
 | `lib/crypto/towers.clv` | `tower_select_word_secret_spec` | **kernel** | `towerSelectWordSecret(c, a, b)` equals `select(c, a, b)` | `simp; bv` |
 | `lib/crypto/montcurve.clv` | `mont_mask_byte_bound` | **kernel** | `montMaskByteSecret(b, keep)` keeps only the low `keep` bits (`0 < keep < 8`) and stays `< 2^keep` | `simp; bv` |
 | `lib/crypto/montcurve.clv` | `mont_ladder_bit_spec` | **kernel** | `montLadderBitSecret(b, bit)` equals `(b & (1 << bit)) != 0` for `bit < 8` | `simp; bv` |
@@ -559,6 +565,7 @@ Twenty-two of twenty-four `lib/crypto/` modules define compiler-checked `Secret<
 | `lib/crypto/edwards.clv` | `edwards_pack_sign_spec` | **kernel** | `edwardsPackSignSecret` preserves the low 7 bits of the top byte and sets bit 7 from `xLsb & 1` | `simp; bv` |
 | `lib/crypto/ed448.clv` | `ed448_scalar_byte_index_bounds` | **kernel** | 56-byte scalar unpacking into 7 x 64-bit limbs keeps limb index `< 7` and shift `< 64` | `bv` |
 | `lib/crypto/weierstrass.clv` | `booth_sign_mag_spec` | **kernel** | `boothSignMagSecret(x)` produces magnitude `<= 16` matching signed 5-bit Booth recoding for all `x < 64` | `simp; bv` |
+| `lib/crypto/weierstrass.clv` | `window_secret_spec` | **kernel** | word-aligned 6-bit `windowSecret` extraction matches bit-by-bit extraction at windows `0`, `12`, `13`, `51` | `simp; bv` |
 | `lib/crypto/ecdsa.clv` | `ecdsa_scalar_unpack_bounds` | **kernel** | big-endian 32-byte and 48-byte scalar unpacking keeps limb indices and shifts in bounds | `bv` |
 | `lib/crypto/bls12381.clv` | `bls_x_param_shape` | **kernel** | `BLS_X` is even with bit 63 set, `BLS_X >> 1` has bit 62 set, and Miller-loop indices stay `< 62` | `bv` |
 | `lib/crypto/pasta.clv` | `pasta_pinv_exact` | **kernel** | compile-time Newton constants satisfy `m0 *% (-PINV) == 1 (mod 2^64)` for both `Fp` and `Fq` | `bv` |

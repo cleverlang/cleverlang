@@ -85,22 +85,25 @@ Clever faster), with the rounds Clever won. Within 5% of 1 is a tie.
 | Fixed-base MSM 16,384 | 21,858 us | none | | | | |
 | secp256k1 ECDH | 19.79 us | RustCrypto `k256` / AWS-LC | 22.75 / 87.08 us | 0.869 / 0.225 | 15 / 15 | **win** / **win** |
 | secp256k1 ECDH (2026-11-22, f2cd19cb → `feat/v01-sweep`) | 38.23 → 23.12 us | RustCrypto `k256` / AWS-LC | 19.38 / 74.89 us | 1.195 / 0.310 | 0 / 15 | loss / **win** |
+| secp256k1 ECDH (2026-11-23, `3da3acc6`) | **17.95 us** | RustCrypto `k256` / AWS-LC | 19.73 / 76.14 us | **0.903** / **0.235** | 14 / 15 | **win** / **win** |
 | P-256 ECDH | 37.49 us | RustCrypto `p256` / AWS-LC (P-256 asm) | 76.01 / 23.25 us | 0.490 / 1.616 | 15 / 0 | **win** / **loss** |
 | P-256 ECDH (2026-11-22, f2cd19cb → `feat/v01-sweep`) | 55.89 → 22.53 us | RustCrypto `p256` / AWS-LC (P-256 asm) | 64.68 / 19.67 us | 0.349 / 1.153 | 15 / 0 | **win** / loss |
+| P-256 ECDH (2026-11-23, `3da3acc6`) | **20.29 us** | RustCrypto `p256` / AWS-LC (P-256 asm) | 65.97 / 19.86 us | **0.307** / **1.019** | 15 / 3 | **win** / **tie** |
 | BLS12-381 pairing | 394.7 us | `blst` 0.3.16 asm | 314.2 us | 1.276 | 0 | **loss** |
 | BLS12-381 pairing (2026-11-22, f2cd19cb → `feat/v01-sweep`) | 296.95 → 262.41 us | `blst` 0.3.16 asm | 290.80 us | 0.902 | 15 | **win** |
+| BLS12-381 pairing (2026-11-23, `3da3acc6`) | **262.65 us** | `blst` 0.3.16 asm | 291.63 us | **0.900** | 15 | **win** |
 
 What changed against the provisional table: SHA3-256 (was 1.23-1.29, a loss) and ML-KEM-768
 (was 1.52-1.60, a loss) are now a win or tie, after the work that landed since 2026-11-11
 (f651092 there, 46b599a here); the Pasta field rows are ties, as docs/perf/SOTA.md measured on
 a quiet host; X25519 is 12.56 us as there. The losses that remain: SHA-256 at 64 B and
 SHA-512 at 1 MiB against Rust's hardware `sha2` (5.8-6.3%), X25519 against AWS-LC's
-assembly (6.7%), canonical Poseidon2 (3.5x; the lazy form wins), P-256 against AWS-LC's
-P-256 assembly (1.62x) and the BLS12-381 pairing against `blst`'s assembly (1.28x). The
-2026-11-22 rows (one locked session, load 3.5 to 3.9, below this run's) supersede the curve
-rows: the pairing beats `blst` (0.90x); P-256 still loses to AWS-LC (1.15x); and secp256k1,
-a win here, loses to RustCrypto `k256` (1.20x) since the `Secret<..>` migration moved ECDH
-onto secret coordinates (1.97x at f2cd19cb; "Curves, 2026-11-22" below).
+assembly (6.7% quiet run; 16.3% below), canonical Poseidon2 (3.3x; the lazy form wins).
+The 2026-11-22 rows superseded 2026-11-13 (`f2cd19cb` post-`Secret<..>`), and the 2026-11-23
+rows (`feat/overnight-compiler-speed`, `3da3acc6`, load 4.5 to 5.2, "Curves, 2026-11-23" below)
+supersede them: BLS12-381 pairing beats `blst` (`0.900x`), P-256 closes the gap to AWS-LC
+(`1.019x` tie), and secp256k1 beats RustCrypto `k256` (`0.903x`, 14/15) while remaining on
+`Secret<..>` coordinates.
 
 ### Fork-join against rayon (`bench/forkjoin/run.sh 7`)
 
@@ -227,10 +230,10 @@ estimator.
 |---|---:|---|---:|---|
 | typed JSON encode, 10,000 records | 1.02 ms | serde_json / sonic-rs 1.20 / 0.976 ms | 0.85 / 1.05 | **win** / tie |
 | typed JSON decode, 10,000 records | 1.68 ms | serde_json / sonic-rs 3.16 / 2.45 ms | 0.53 / 0.68 | not like-for-like: Clever's decoder accepts canonical text only (no whitespace, fixed key order); serde and sonic-rs decode general JSON |
-| JsonValue parse twitter / canada / citm (2026-11-18, the node buffer of branch `perf/json-arena`, load 9.8-11.6; SPEC-v3 §17.5) | 0.426 / 1.689 / 0.934 ms | serde_json `from_slice` 0.990 / 3.725 / 1.788 ms | 0.43 / 0.45 / 0.52 (were 1.05 / 1.59 / 1.29 in the same run) | **win** |
-| JsonValue stringify twitter / canada / citm (same run) | 0.078 / 1.472 / 0.183 ms | serde_json `to_vec` 0.239 / 1.379 / 0.285 ms | 0.33 / 1.07 / 0.64 (were 1.34 / 2.20 / 2.50) | **win** / loss by 7% / **win** |
-| JsonValue parse twitter / canada / citm (same run) | | sonic-rs 0.272 / 1.522 / 0.625 ms | 1.57 / 1.11 / 1.49 (were 3.82 / 3.89 / 3.68) | loss |
-| JsonValue stringify twitter / canada / citm (same run) | | sonic-rs 0.132 / 1.430 / 0.271 ms | 0.59 / 1.03 / 0.68 (were 2.42 / 2.12 / 2.63) | **win** / tie / **win** |
+| JsonValue parse twitter / canada / citm (2026-11-18, `perf/json-arena`, load 9.8-11.6; superseded by `perf/json-2` `0976c0da`, SPEC-v3 §17.5) | 0.426 / 1.689 / 0.934 ms | serde_json `from_slice` 0.990 / 3.725 / 1.788 ms | 0.43 / 0.45 / 0.52 (were 1.05 / 1.59 / 1.29 in the same run; `perf/json-2`: **0.18 / 0.44 / 0.24**) | **win** |
+| JsonValue stringify twitter / canada / citm (same runs) | 0.078 / 1.472 / 0.183 ms | serde_json `to_vec` 0.239 / 1.379 / 0.285 ms | 0.33 / 1.07 / 0.64 (`perf/json-2`: **0.37 / 0.86 / 0.71**) | **win** / **win** (`perf/json-2`) |
+| JsonValue parse twitter / canada / citm (same runs) | | sonic-rs 0.272 / 1.522 / 0.625 ms (`perf/json-2`: 0.405 / 1.873 / 0.776 ms at load 103-121) | 1.57 / 1.11 / 1.49 (`perf/json-2`: **0.75** / 1.09 / **0.84**; load 38-48: **0.74** / 1.11 / **0.88**) | **win** / loss (canada) / **win** (`perf/json-2`; external `simdjson-data` not bundled locally) |
+| JsonValue stringify twitter / canada / citm (same runs) | | sonic-rs 0.132 / 1.430 / 0.271 ms (`perf/json-2`: 0.189 / 1.491 / 0.405 ms) | 0.59 / 1.03 / 0.68 (`perf/json-2`: **0.60 / 0.84 / 0.59**) | **win** |
 | FoldHasher, 4-16 B, 1-4 KiB, `u64` | 0.21-58.3 ns | foldhash 0.2 fast (FixedState and RandomState) | 0.95-1.06 | tie |
 | FoldHasher, 32-256 B | 1.67-4.94 ns | foldhash 0.2 fast | 1.06-1.10 | loss |
 | SipHash-1-3, 4-64 B | 4.15-12.2 ns | siphasher 1 (std DefaultHasher) | 1.19-1.53 (0.88-1.02) | loss (tie or win vs std) |
@@ -307,3 +310,23 @@ and 0.903; before 1.280M and 7.136M; 21 runs, load 8 to 9), its Miller loop 504k
 478.6k instructions against AWS-LC's 84.7k and 426.7k (1.153 and 1.122; before 241.9k and
 1,216k); secp256k1 ECDH 99.9k and 437.9k against `k256`'s 83.2k and 435.6k (before 166.1k;
 9 to 15 runs, load 3 to 16). The steps and what is left are in SPEC-v3 §16.7.
+
+## Curves, 2026-11-23 (`feat/overnight-compiler-speed`, `3da3acc6`)
+
+`python3 bench/scoreboard.py --rows x25519,ed25519,k256-ecdh,p256-ecdh,bls12381-pairing --competitors --rounds 15 --checkout before=<fee12532>`
+under `tools/heavy.sh`, load 5.2 at start and 4.5 at end, Apple clang 21.0.0 `-O3 -mcpu=native`.
+All rows remain strictly constant-time over `Secret<..>` (`clever secrets` 0 warnings/branches).
+
+| Workload | now | before (`fee12532`) | Competitor | Its time | Ratio | Rounds won | Verdict |
+|---|---:|---:|---|---:|---:|---:|---|
+| secp256k1 ECDH | **17.95 us** | 23.88 us (`0.747×`, 15/15) | RustCrypto `k256` / AWS-LC | 19.73 / 76.14 us | **0.903** / **0.235** | 14 / 15 | **win** / **win** *(was 1.195 loss vs `k256`)* |
+| P-256 ECDH | **20.29 us** | 22.96 us (`0.881×`, 15/15) | RustCrypto `p256` / AWS-LC (P-256 asm) | 65.97 / 19.86 us | **0.307** / **1.019** | 15 / 3 | **win** / **tie** *(closed from 1.153 loss)* |
+| BLS12-381 pairing | 262.65 us | 263.05 us (`0.999×`, 8/15) | `blst` 0.3.16 asm | 291.63 us | **0.900** | 15 | **win** |
+| Ed25519 verify | 17.25 us | 16.94 us (`1.011×`, 5/15) | `dalek` / AWS-LC `_alt` | 19.36 / 17.52 us | **0.871** / **0.981** | 13 / 11 | **win** / **tie** |
+| X25519 | 13.42 us | 13.41 us (`1.001×`, 7/15) | `dalek` / AWS-LC `_alt` | 18.55 / 11.55 us | **0.723** / 1.163 | 15 / 0 | **win** / **loss** *(untouched)* |
+
+Hardware counters (`/usr/bin/time -l`, 2,000 timed + 200 warm = 2,200 calls, min of 5 runs, load 4.8):
+- **secp256k1 ECDH:** `77,263 cycles / 311,286 insns` per call vs `fee12532` `102,368 cycles / 444,543 insns` (`-24.5% cycles, -30.0% insns`) and RustCrypto `k256` `85,914 cycles / 443,363 insns` (**`-10.1% cycles, -29.8% insns`**).
+- **P-256 ECDH:** `89,267 cycles / 409,115 insns` per call vs `fee12532` `100,187 cycles / 484,705 insns` (`-10.9% cycles, -15.6% insns`) and AWS-LC `87,875 cycles / 434,568 insns` (**`-5.9%` fewer instructions than `s2n-bignum` assembly**, `+1.6%` cycles).
+
+What changed (`lib/crypto/{safegcd,montfield,towers,weierstrass}.clv`): packed 59-step unrolled SafeGCD (`porninDivStep`/`porninDivStep5`/`gcdSteps59PackedSecret`), inline 4-limb `PM` secret `mulSecret`/`sqSecret` & `condSubPmSecret`, `addWeakP256Secret`, `halfSecret`, even-limb `R15` `divSqToBytesSecret` (returning `X * Z^-2` directly in plain form without extra `fromMontSecret`), `Vec<U64, 2>` SIMD table scan (`lookupSecret`/`lookupAffSecret`), Co-Z affine precomputation `tableAffCoZSecretMut` + `mulAffCoZToJacSecret` for `A_MINUS3` curves, and word-indexed `windowSecret` (`checks remaining none`).
