@@ -246,7 +246,7 @@ fun xorInto(dst: &mut Bytes, src: &Bytes)
 | `b.storeLe32(off, v)` etc. (same six) | Write an integer to a `&mut` byte place |
 | `dst.copyFrom(src)` | Copy all elements; lengths must match |
 | `dst.fill(v)` | Set every element to `v` |
-| `for (i, c in X.chunksExact(N)) { .. }` | Loop over the whole `N`-element chunks of `X`; up to three sources (§3.3). With `par` in front: §10 |
+| `for (i, c in X.chunksExact(N)) { .. }` | Loop over the whole `N`-element chunks of `X`; up to eight sources (three before SPEC-v3, 2026-11-23; §3.3). With `par` in front: §10 |
 
 A **slice place** is one of: a slice parameter; an array place (`var` array, array
 parameter, array `const` for read-only use, or an index/field path to an array) viewed as a

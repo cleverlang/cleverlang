@@ -41,6 +41,9 @@ structure Warp where
   /-- The width of the reduced value in Flow. -/
   width   : W
   combine : Combine
+  /-- How many values it reduces at once (`warpSumF32x2`: 2): the lane function returns that
+  many, each combined on its own as the one-value reduction combines its value. -/
+  arity   : Nat := 1
   deriving Repr, Inhabited
 
 structure Scalar where
@@ -50,7 +53,8 @@ structure Scalar where
   cuda : List String → List String
 
 def warps : List Warp :=
-  [⟨"warpSumF32", .w32, .fadd⟩, ⟨"warpMaxF32", .w32, .fmax⟩, ⟨"warpMaxU64", .w64, .umax⟩]
+  [⟨"warpSumF32", .w32, .fadd, 1⟩, ⟨"warpMaxF32", .w32, .fmax, 1⟩, ⟨"warpMaxU64", .w64, .umax, 1⟩,
+   ⟨"warpSumF32x2", .w32, .fadd, 2⟩, ⟨"warpSumF32x3", .w32, .fadd, 3⟩, ⟨"warpSumF32x4", .w32, .fadd, 4⟩]
 
 def f16ToF32 : Scalar where
   name := "f16ToF32"

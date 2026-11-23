@@ -117,3 +117,79 @@ export fun updateBits(out: &mut Slice<U32>, k: U32) {
     warpUpdateU32(c) { i, v -> v ^ (k *% (i.truncU32() + 1u32) +% r.truncU32()) }
   }
 }
+
+// several sums of one lane loop (warpSumF32x2/x3/x4): each matrix element read once, against
+// 2, 3 or 4 vectors; component c equals warpSumF32 over that vector's terms, bit for bit
+fun dots4(a: &Slice<F32>, r: U64, k: U64, x0: &Slice<F32>, x1: &Slice<F32>, x2: &Slice<F32>, x3: &Slice<F32>,
+    l: U32): (F32, F32, F32, F32) {
+  var c0 = 0.0f32
+  var c1 = 0.0f32
+  var c2 = 0.0f32
+  var c3 = 0.0f32
+  for (t in 0u64 until (k + 31u64 - l.toU64()) / 32u64) {
+    val j = l.toU64() + 32u64 * t
+    val v = a[r * k + j]
+    c0 = c0 + v * x0[j]
+    c1 = c1 + v * x1[j]
+    c2 = c2 + v * x2[j]
+    c3 = c3 + v * x3[j]
+  }
+  (c0, c1, c2, c3)
+}
+
+export fun gemv2(y0: &mut Slice<F32>, y1: &mut Slice<F32>, a: &Slice<F32>, x0: &Slice<F32>, x1: &Slice<F32>) {
+  val k = x0.len
+  par(gpu) for (r, o0 in y0.elements(), o1 in y1.elements()) {
+    val (s0, s1) = warpSumF32x2 { l ->
+      val (t0, t1, _, _) = dots4(a, r, k, x0, x1, x0, x0, l)
+      (t0, t1)
+    }
+    o0 = s0
+    o1 = s1
+  }
+}
+
+export fun gemv3(y0: &mut Slice<F32>, y1: &mut Slice<F32>, y2: &mut Slice<F32>, a: &Slice<F32>, x0: &Slice<F32>,
+    x1: &Slice<F32>, x2: &Slice<F32>) {
+  val k = x0.len
+  par(gpu) for (r, o0 in y0.elements(), o1 in y1.elements(), o2 in y2.elements()) {
+    val (s0, s1, s2) = warpSumF32x3 { l ->
+      val (t0, t1, t2, _) = dots4(a, r, k, x0, x1, x2, x0, l)
+      (t0, t1, t2)
+    }
+    o0 = s0
+    o1 = s1
+    o2 = s2
+  }
+}
+
+// four outputs: a chunk loop of four sources
+export fun gemv4(y0: &mut Slice<F32>, y1: &mut Slice<F32>, y2: &mut Slice<F32>, y3: &mut Slice<F32>, a: &Slice<F32>,
+    x0: &Slice<F32>, x1: &Slice<F32>, x2: &Slice<F32>, x3: &Slice<F32>) {
+  val k = x0.len
+  par(gpu) for (r, o0 in y0.elements(), o1 in y1.elements(), o2 in y2.elements(), o3 in y3.elements()) {
+    val (s0, s1, s2, s3) = warpSumF32x4 { l -> dots4(a, r, k, x0, x1, x2, x3, l) }
+    o0 = s0
+    o1 = s1
+    o2 = s2
+    o3 = s3
+  }
+}
+
+// a chunk loop of eight sources
+export fun eight(o0: &mut Slice<U32>, o1: &mut Slice<U32>, o2: &mut Slice<U32>, o3: &mut Slice<U32>,
+    o4: &mut Slice<U32>, o5: &mut Slice<U32>, o6: &mut Slice<U32>, o7: &mut Slice<U32>) {
+  par(gpu) for (i, e0 in o0.elements(), e1 in o1.elements(), e2 in o2.elements(), e3 in o3.elements(),
+      e4 in o4.elements(), e5 in o5.elements(), e6 in o6.elements(), e7 in o7.elements()) {
+    val v = i.truncU32()
+    e0 = v
+    e1 = 2u32 * v
+    e2 = 3u32 * v
+    e3 = 4u32 * v
+    e4 = 5u32 * v
+    e5 = 6u32 * v
+    e6 = 7u32 * v
+    e7 = 8u32 * v
+  }
+}
+

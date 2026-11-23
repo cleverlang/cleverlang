@@ -208,7 +208,7 @@ On non-Metal targets (`clever run`, `clever c`, `clever wasm`, `clever js`), `pa
 `clever cuda F -o out.c` compiles the same loops to CUDA C++ (compiled at first launch by NVRTC) with C launch stubs. Three additions keep data on the GPU and use its warps, with the same sequential meaning on every target (SPEC-v3 §5.12):
 
 - **Device buffers.** A slice inside memory from `clv_cuda_device_alloc` (the runtime's C API) is used in place, with no copies, and a launch whose buffers are all device buffers is queued. The compiler inserts a wait only where host code could observe a queued launch (a memory access, a call, a return), so a loop of launches runs as one queue.
-- **Warp reductions.** `warpSumF32 { l -> e }`, `warpMaxF32` and `warpMaxU64` are the fixed tree of `par reduce` over 32 lanes. On CUDA one warp runs the iteration and combines with `__shfl_down_sync`; elsewhere the loop is the code.
+- **Warp reductions.** `warpSumF32 { l -> e }`, `warpMaxF32` and `warpMaxU64` are the fixed tree of `par reduce` over 32 lanes. On CUDA one warp runs the iteration and combines with `__shfl_down_sync`; elsewhere the loop is the code. `warpSumF32x2`, `x3` and `x4` take a lambda returning two, three or four `F32` values and sum each exactly as `warpSumF32` would, so one lane loop can read its data once for several sums (a matrix row against several vectors). A chunk loop takes up to eight sources.
 - **Intrinsics.** `f16ToF32`, `f32ToF16`, `bf16ToF32`, `f32ToBF16` and `dp4a`; and `exp`, `ln` and `tanh` of `F32` from `std`, computed in `F32` arithmetic so that a kernel computes the CPU's bits.
 
 ```clever

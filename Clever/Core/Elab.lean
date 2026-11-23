@@ -4664,10 +4664,12 @@ partial def elabLambda (lp : Pos) (ps? : Option (List (Pos × String))) (body : 
     let l ← bindLocal np n t (.param m)
     locals := locals ++ [(l.uname, t, m)]
   modifyF fun f => { f with inLambda := true, loops := [], concScopes := [] }
+  -- a lambda for a function with a tuple result is a function body returning a tuple: its
+  -- result may be one, as a function body's may (v1 §4.2); with any other result it may not
   let e ← if want.ret == .unit then do
-      let b ← elabBlock lp body none
+      let b ← withTupleOk false (elabBlock lp body none)
       pure (if b.ty == .unit then b else Expr.block .unit [.expr lp b] (.unit .unit))
-    else elabBlock lp body (some want.ret)
+    else withTupleOk want.ret.isTupleLike (elabBlock lp body (some want.ret))
   modifyF fun f => { f with inLambda := f0.inLambda, loops := f0.loops, concScopes := f0.concScopes }
   popScope
   let mut isCapName : List String := []
@@ -8335,8 +8337,8 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
   | .valTuple p pats init => elabValTuple p pats init
   | .forChunks p par idx srcs body =>
     if par.isPar && (← get).f.inConstFun then throwAt p "a `const fun` cannot contain `par for`"
-    if srcs.isEmpty || srcs.length > 3 then
-      throwAt p s!"a chunk loop takes one to three sources, found {srcs.length}"
+    if srcs.isEmpty || srcs.length > 8 then
+      throwAt p s!"a chunk loop takes one to eight sources, found {srcs.length}"
     -- `par for (i, c in X.chunks(n))` (v1 §10.1): a run-time chunk size; `c` is a
     -- `&mut Slice<T>`. Core has no node of its own for it: a `ChunkBind` with `n = 0` whose
     -- source is the place `X.sub(0, n)` carries `X` and `n` to `ParOutline`, which turns the

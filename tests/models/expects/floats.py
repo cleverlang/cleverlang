@@ -561,6 +561,22 @@ def register(m):
         new = [v ^ ((k * ((j % 8) + 1) + j // 8) & 0xFFFFFFFF) for j, v in enumerate(olds)]
         return m.Out(None, ("out", new))
 
+    def gemvN(n):
+        def model(*args):
+            ys, A, Xs = args[:n], lst(args[n]), [lst(x) for x in args[n + 1:]]
+            k, rows = len(Xs[0]), len(lst(ys[0]))
+            outs = []
+            for X in Xs:
+                outs.append(fl([warp(lanes(k, 0, lambda acc, j: fadd(acc, fm.mul(32, A[i * k + j], X[j]))), fadd)
+                                for i in range(rows)]))
+            return m.Out(None, *[(f"y{c}", o) for c, o in enumerate(outs)])
+        return model
+
+    def eight(*os):
+        n = os[0].count(",") + 1 if os[0] != "[]" else 0
+        return m.Out(None, *[(f"o{c}", [(c + 1) * i for i in range(n)]) for c in range(8)])
+
+    xs4 = {k: [[moderate(32, rng) for _ in range(k)] for _ in range(4)] for _, k in shapes}
     ties = [0x3F800000, 0x40000000, 0x40000000, 0xFF800000, 0x7F800000, 0x7F800000, 0x80000000, 0]
     mats[(1, 8)] = ties
     U = lambda r: "[" + ",".join("0" for _ in range(r)) + "]"  # noqa: E731
@@ -574,6 +590,12 @@ def register(m):
         ("update", update, [[L(mats[(r, 40)]), L([0] * r), L(mats2[(r, 40)]), "f32:0x3f400000"]
                             for r in (1, 9, 17)]),
         ("updateSmall", updateSmall, [[L(mats2[(r, 40)][:3 * r]), "f32:0xbfa00000"] for r in (1, 9, 17)]),
+        ("gemv2", gemvN(2), [[L([0] * r), L([0] * r), L(mats[(r, k)]), L(vecs[k]), L(xs4[k][0])] for r, k in shapes]),
+        ("gemv3", gemvN(3), [[L([0] * r), L([0] * r), L([0] * r), L(mats[(r, k)]), L(vecs[k]), L(xs4[k][0]),
+                              L(xs4[k][1])] for r, k in shapes]),
+        ("gemv4", gemvN(4), [[L([0] * r)] * 4 + [L(mats[(r, k)]), L(vecs[k]), L(xs4[k][0]), L(xs4[k][1]),
+                              L(xs4[k][2])] for r, k in shapes]),
+        ("eight", eight, [[U(n)] * 8 for n in (0, 1, 3, 40)]),
         ("updateBits", updateBits, [["[" + ",".join(str((7919 * j + 13) & 0xFFFFFFFF) for j in range(8 * r)) + "]",
                                      2654435761] for r in (1, 9, 17)]),
     ]

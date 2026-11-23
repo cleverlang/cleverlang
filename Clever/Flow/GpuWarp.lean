@@ -71,30 +71,37 @@ def fresh (ty : VTy) (name : String) : FreshM LocalId :=
   modifyGet fun (n, ls) => (n, (n + 1, ls.push { id := n, name, ty }))
 
 /-- The SIMT instructions of the warp reduction `wr` whose lane function is the call
-`lam(args)`, where `isLane` picks the lane-index argument. -/
+`lam(args)`, where `isLane` picks the lane-index argument. A reduction of `wr.arity` values
+calls the lane function once and combines each value as the one-value reduction does. -/
 def simtBody (wr : Prim.GpuHw.Warp) (lam : String) (args : List Operand)
     (isLane : Operand → Bool) : FreshM (List Inst) := do
   let w := wr.width
   let lane ← fresh (.bv .w32) "lane"
-  let v0 ← fresh (.bv w) "v"
+  let mut vs : Array LocalId := #[]
+  for _ in [0:wr.arity] do vs := vs.push (← fresh (.bv w) "v")
   let mut out : Array Inst := #[.call .extern [lane] laneName [],
-    .call .direct [v0] lam (args.map fun a => if isLane a then .local lane else a)]
-  let mut v := v0
+    .call .direct vs.toList lam (args.map fun a => if isLane a then .local lane else a)]
   for off in [1, 2, 4, 8, 16] do
-    let t ← fresh (.bv w) "t"
-    let c ← fresh (.bv .w1) "c"
-    let nv ← fresh (.bv w) "v"
-    out := out.push (.call .extern [t] (shflDownName w) [.local v, .imm .w32 off])
-    out := out ++ match wr.combine with
-      | .fadd => #[.prim [nv] (.float (.add .w32)) [.local v, .local t]]
-      | .fmax => #[.prim [c] (.float (.cmp .lt .w32)) [.local v, .local t],
-                   .select nv (.bv w) (.local c) (.local t) (.local v)]
-      | .umax => #[.bin c .ult w (.local v) (.local t),
-                   .select nv (.bv w) (.local c) (.local t) (.local v)]
-    v := nv
-  let r ← fresh (.bv w) "r"
-  let tail : Array Inst := #[.call .extern [r] (shflName w) [.local v, .imm .w32 0], .ret [.local r]]
-  pure (out ++ tail).toList
+    let mut nvs : Array LocalId := #[]
+    for v in vs do
+      let t ← fresh (.bv w) "t"
+      let c ← fresh (.bv .w1) "c"
+      let nv ← fresh (.bv w) "v"
+      out := out.push (.call .extern [t] (shflDownName w) [.local v, .imm .w32 off])
+      out := out ++ match wr.combine with
+        | .fadd => #[.prim [nv] (.float (.add .w32)) [.local v, .local t]]
+        | .fmax => #[.prim [c] (.float (.cmp .lt .w32)) [.local v, .local t],
+                     .select nv (.bv w) (.local c) (.local t) (.local v)]
+        | .umax => #[.bin c .ult w (.local v) (.local t),
+                     .select nv (.bv w) (.local c) (.local t) (.local v)]
+      nvs := nvs.push nv
+    vs := nvs
+  let mut rs : Array LocalId := #[]
+  for v in vs do
+    let r ← fresh (.bv w) "r"
+    out := out.push (.call .extern [r] (shflName w) [.local v, .imm .w32 0])
+    rs := rs.push r
+  pure (out.push (.ret (rs.toList.map .local))).toList
 
 def warpOf (f : Func) : Option Prim.GpuHw.Warp := f.hw.bind Prim.GpuHw.findWarp?
 

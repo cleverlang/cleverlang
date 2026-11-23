@@ -3409,7 +3409,12 @@ semantics, and CUDA computes it faster.
   reduction runs one warp per iteration: lane `l` evaluates the lane function at `l`,
   `__shfl_down_sync` at offsets 1, 2, 4, 8, 16 combines exactly the tree's pairs in lane 0,
   and `__shfl_sync` gives every lane lane 0's value; a trap in any lane is every lane's before
-  the shuffles. Outside the lane functions all 32 lanes compute the same values, so lane 0
+  the shuffles. `warpSumF32x2 { l -> (e0, e1) }`, `warpSumF32x3` and `warpSumF32x4` reduce
+  two, three and four `F32` values of one lane function, evaluated once per lane; component c
+  is exactly `warpSumF32 { l -> ec(l) }`, the same tree, bit for bit, on every target (on CUDA
+  each component takes the one-value shuffles; `tests/cases/gpu_warp` compares them). The
+  lane function of one is a lambda with a tuple result (§3.5: since 2026-11-23 a lambda whose
+  function type has a tuple result may end in a tuple, as a function body may). Outside the lane functions all 32 lanes compute the same values, so lane 0
   alone writes the iteration's chunks, between `__syncwarp()`s that order the write after
   every lane's earlier reads and before their later ones.
 - **Warp updates** (`Clever/Prelude/gpu.clv`). `warpUpdateF32(c) { i, v -> e }` and
@@ -5601,7 +5606,7 @@ scheduler are heap allocations):
   equality the last component is `2^32`, not below `2^32 - d`), so it traps `recMeasure`
   exactly when the sequential call would. Lower's guard and the Lean model's
   `decreasing_by` treat the outlined bodies like any other member.
-- **Zipped `chunks(n)`.** Elab accepts up to three `chunks(n)` sources (SPEC-v1 §10.1);
+- **Zipped `chunks(n)`.** Elab accepts up to eight sources (three before 2026-11-23; SPEC-v1 §10.1);
   `ParOutline` emits, per source in order, its length, size and count (`n = 0` traps
   `division by zero`), then for every source after the first `[0][count != count0]`
   (trap `index out of bounds` exactly when the counts differ), then the loop over the
