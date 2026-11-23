@@ -598,7 +598,8 @@ def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.I
   checkLemmaGraph core
   -- `seqPar` (the Lean model): every check above ran on the outlined program; the model is
   -- built from the sequential reading of the parallel `let`s instead (§10.4)
-  let core ← if seqPar then Core.ParOutline.run (Core.ParOutline.sequential beforeOutline)
+  let core ← if seqPar then
+      Core.ParOutline.run (Core.ParOutline.sequential beforeOutline) >>= Core.ParOutline.runGenerics
     else pure core
   -- comptime functions (SPEC-v3 §7.3) have been checked and run; nothing after this sees them
   pure ({ core with funcs := core.funcs.filter (!·.comptime) }, ix)

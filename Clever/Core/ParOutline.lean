@@ -159,6 +159,10 @@ structure Ctx where
   measureVars : List (String × Ty) := []
   /-- How many outlined bodies enclose the code being rewritten. -/
   depth : Nat := 0
+  /-- The type parameters and bounds of the enclosing function: a generic definition's
+  outlined bodies are generic in them too (`runGenerics`). -/
+  tparams : List String := []
+  bounds : List (String × List String) := []
 
 structure St where
   next  : Nat := 0
@@ -168,6 +172,8 @@ structure St where
   modes : Std.HashMap String BorrowMode := {}
   /-- The nesting depth (1 = directly in the function) of each of `funcs`. -/
   depths : Array Nat := #[]
+  /-- The instance names the calls of generic outlined bodies use (`Program.instances`). -/
+  insts : Array (String × String × List Ty) := #[]
 
 abbrev M := ReaderT Ctx (StateT St (Except String))
 
@@ -459,9 +465,11 @@ partial def outline (p : Pos) (idx : String) (srcs : List ChunkBind) (body : Lis
     pure [.forChunks p .cpu idx srcs [.expr p (.call .unit p name (args ++ capArgs))]]
 
 /-- Add the outlined body `f$parK(params) = body` (with `modes` for its captured
-variables) and return its name. The body is rewritten in turn, so a `par for` or a
-parallel `let` inside it is outlined too (nested fork-join, SPEC-v3 §10.4); the enclosing
-body's modes are restored afterwards. -/
+variables) and return the name its call uses. The body is rewritten in turn, so a `par for`
+or a parallel `let` inside it is outlined too (nested fork-join, SPEC-v3 §10.4); the
+enclosing body's modes are restored afterwards. In a generic definition the body is generic
+in the same type parameters and is called as the instance `f$parK<T, ..>` at them, so the
+model names its type arguments (a body may use one only in static calls, `V.lit(..)`). -/
 partial def emitOutlined (p : Pos) (params : List Param) (body : List Stmt)
     (modes : Std.HashMap String BorrowMode) : M String := do
   let c ← read
@@ -472,9 +480,13 @@ partial def emitOutlined (p : Pos) (params : List Param) (body : List Stmt)
   let body' ← withReader ({ · with depth := c.depth + 1 }) (rwS body)
   modify fun s => { s with modes := outer }
   let f : Func := { pos := p, name, params, ret := .unit
-                    body := some (.block .unit body' (.unit .unit)) }
+                    body := some (.block .unit body' (.unit .unit))
+                    tparams := c.tparams, bounds := c.bounds }
   modify fun s => { s with funcs := s.funcs.push f, depths := s.depths.push (c.depth + 1) }
-  pure name
+  if c.tparams.isEmpty then return name
+  let inst := s!"{name}<{", ".intercalate c.tparams}>"
+  modify fun s => { s with insts := s.insts.push (inst, name, c.tparams.map Ty.tvar) }
+  pure inst
 end
 
 /-- Check §10.2 and outline every `par for` body into a function. A program without
@@ -535,6 +547,37 @@ def run (p : Program) : Except String Program := do
                   decreases := o.decreases ++ [.lit u (top - d)] }
   -- callees before callers is not needed inside a recursive group; keep them first
   pure { p with funcs := outlined ++ written }
+
+/-- `run` for the generic definitions (SPEC-v3 §3.8), which only the Lean model reads: each
+`par for` body of a generic function is outlined like its instances' bodies are, into a
+generic `f$parK`, so the generic is the same program as each instance (its `.mono` theorem
+unfolds both sides to the same code) and a `chunks(n)` source becomes the sequential loop
+of §10.3 here too (a generic body kept the `n = 0` bind of Elab). The checks of §10.2 ran
+on the instances. A generic in a recursive group is left as it is. -/
+def runGenerics (p : Program) : Except String Program := do
+  let evsOf (f : Func) : List Ev := match f.body with
+    | some b => evE b
+    | none => []
+  let all := p.generics.map fun f => (f, evsOf f)
+  unless all.any fun (_, evs) => evs.any (· matches .par) do return p
+  let info : Std.HashMap String FInfo := (p.funcs.map fun f => (f, evsOf f)) ++ all |>.foldl
+    (fun m (f, evs) =>
+      m.insert f.name { isExtern := f.isExtern, isPure := f.isPure
+                        hasPar := evs.any (· matches .par)
+                        callees := (evs.filterMap fun | .call g => some g | _ => none).eraseDups }) {}
+  let mut gens : Array Func := #[]
+  let mut insts : Array (String × String × List Ty) := #[]
+  for (f, evs) in all do
+    match f.body with
+    | some b =>
+      if evs.any (· matches .par) && f.recGroup.isEmpty then
+        let (b', st) ← ((rwE b).run { info, fname := f.name, tparams := f.tparams
+                                      bounds := f.bounds }).run {}
+        gens := gens ++ st.funcs |>.push { f with body := some b' }
+        insts := insts ++ st.insts
+      else gens := gens.push f
+    | none => gens := gens.push f
+  pure { p with generics := gens.toList, instances := p.instances ++ insts.toList }
 
 end Clever.Core.ParOutline
 
@@ -603,8 +646,9 @@ partial def seqS : Stmt → List Stmt
     | _, _, _ => [.forChunks p mode idx (srcs.map fun | .mk n s e k m => .mk n (seqP s) e k m) (seqSs body)]
 end
 
-/-- `seqE` over every function body. -/
+/-- `seqE` over every function body, the generic definitions' too. -/
 def sequential (p : Program) : Program :=
-  { p with funcs := p.funcs.map fun f => { f with body := f.body.map seqE } }
+  { p with funcs := p.funcs.map fun f => { f with body := f.body.map seqE }
+           generics := p.generics.map fun f => { f with body := f.body.map seqE } }
 
 end Clever.Core.ParOutline

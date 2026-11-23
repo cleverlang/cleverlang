@@ -284,3 +284,55 @@ def register(m):
         ("local", lambda x, y: wadd(64, x, wsub(64, x, y)), [[10, 3], [1, M64]]),
         ("view", view2, [[[1, 2, 3, 4], 100], [[M64, M64, 2], 0], [[1, 2], 0]]),
     ]
+
+    # ------------------------------------------------------------- gen_par_for
+    # `par for` in generic code: each chunk loop is the sequential loop of SPEC-v3 §10.3
+    def chunks(xs, n):
+        count = len(xs) // n + (1 if len(xs) % n != 0 else 0)
+        return [(i, i * n, min(n, len(xs) - i * n)) for i in range(count)]
+
+    def go(src, out):
+        out = list(out)
+        if len(src) == len(out):
+            for c, off, ln in chunks(out, 4):
+                for j in range(ln):
+                    i = wadd(64, wmul(64, c, 4), j)
+                    x = src[i] if i < len(src) else 0
+                    out[off + j] = wadd(64, x, 5)
+        return Out(0, ("out", out))
+
+    def go_elems(out):
+        return Out(None, ("out", [wadd(64, i, wadd(64, x, 7)) for i, x in enumerate(out)]))
+
+    def go_nested(out):
+        out = list(out)
+        for c, off, ln in chunks(out, 4):
+            for d, doff, dln in chunks(out[off:off + ln], 2):
+                for j in range(dln):
+                    k = off + doff + j
+                    out[k] = wadd(64, wadd(64, wmul(64, c, 10), d), wadd(64, out[k], 1))
+        return Out(None, ("out", out))
+
+    def go_default(out):
+        out = list(out)
+        for c, off, ln in chunks(out, 3):
+            for j in range(ln):
+                out[off + j] = wadd(64, wmul(64, out[off + j], 3), c)
+        return Out(None, ("out", out))
+
+    def go_stamp(out):
+        out = list(out)
+        for c, off, ln in chunks(out, 2):
+            for j in range(ln):
+                out[off + j] = wadd(64, wmul(64, c, 100), j)
+        return Out(None, ("out", out))
+
+    SEQ7 = [1, 2, 3, 4, 5, 6, 7]
+    CASE["gen_par_for"] = [
+        ("go", go, [[[1, 2, 3, 4, 5, 6], [0] * 6], [SEQ7, [0] * 7], [[M64] * 9, [0] * 9],
+                    [[1, 2], [0]], [[], []]]),
+        ("goElems", go_elems, [[[1, 2, 3]], [[M64, M64 - 6]], [[]]]),
+        ("goNested", go_nested, [[SEQ7], [[M64] * 9], [[]]]),
+        ("goDefault", go_default, [[SEQ7], [[M64, 1]], [[]]]),
+        ("goStamp", go_stamp, [[[9] * 5], [[0]], [[]]]),
+    ]

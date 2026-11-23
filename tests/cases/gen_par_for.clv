@@ -1,0 +1,113 @@
+// `par for` inside generic code (SPEC-v3 §3.8, §10.3): the Lean model outlines the body of
+// a generic function like the bodies of its instances, so `X.chunks(n)` there is the
+// sequential loop of §10.3 (it was rendered with chunk size 0) and each instance's `.mono`
+// theorem holds by unfolding both sides. Sources: `chunks(K)`, `elements()`, a default
+// trait method, a nested `par for`, and a type parameter used only in static calls.
+
+trait Alg {
+  fun lit(c: U64): This
+  fun load(row: &Slice<U64>, i: U64): This
+  fun plus(&this, o: &This): This
+  fun emit(acc: &mut Slice<U64>, v: This)
+}
+
+data G(val v: U64)
+
+impl Alg for G {
+  fun lit(c: U64): G = G(c)
+  fun load(row: &Slice<U64>, i: U64): G = if (i < row.len) { G(row[i]) } else { G(0u64) }
+  fun plus(&this, o: &G): G = G(this.v +% o.v)
+  fun emit(acc: &mut Slice<U64>, v: G) { if (acc.len > 0u64) { acc[0] = acc[0] +% v.v } }
+}
+
+trait Stage {
+  fun apply(&this, loc: &Slice<U64>, acc: &mut Slice<U64>)
+  // a default method is generic in `This`
+  fun fillAll(&this, out: &mut Slice<U64>) {
+    par for (c, ch in out.chunks(3u64)) {
+      for (j in 0u64 until ch.len) { ch[j] = ch[j] *% 3u64 +% c }
+    }
+  }
+}
+
+fun <V: Alg> body(loc: &Slice<U64>, k: U64, acc: &mut Slice<U64>) {
+  V.emit(acc, V.load(loc, 0u64).plus(V.lit(k)))
+}
+
+data Shift(val k: U64)
+
+impl Stage for Shift {
+  fun apply(&this, loc: &Slice<U64>, acc: &mut Slice<U64>) { body<G>(loc, this.k, acc) }
+}
+
+fun <A: Stage> drive(st: &A, src: &Slice<U64>, out: &mut Slice<U64>) {
+  if (src.len != out.len) { return }
+  par for (c, ch in out.chunks(4u64)) {
+    var loc = [0u64; 4]
+    var acc = [0u64; 1]
+    for (j in 0u64 until ch.len) {
+      val i = c *% 4u64 +% j
+      loc[0] = if (i < src.len) { src[i] } else { 0u64 }
+      acc[0] = 0u64
+      st.apply(loc.sub(0u64, 1u64), acc)
+      ch[j] = acc[0]
+    }
+  }
+}
+
+fun <A: Stage> driveElems(st: &A, out: &mut Slice<U64>) {
+  par for (i, x in out.elements()) {
+    var loc = [x, 0u64]
+    var acc = [i]
+    st.apply(loc.sub(0u64, 1u64), acc)
+    x = acc[0]
+  }
+}
+
+// a `par for` inside a `par for`, in a generic function
+fun <A: Stage> driveNested(st: &A, out: &mut Slice<U64>) {
+  par for (c, ch in out.chunks(4u64)) {
+    par for (d, e in ch.chunks(2u64)) {
+      for (j in 0u64 until e.len) {
+        var loc = [e[j]]
+        var acc = [c *% 10u64 +% d]
+        st.apply(loc.sub(0u64, 1u64), acc)
+        e[j] = acc[0]
+      }
+    }
+  }
+}
+
+// `V` appears in no parameter: the outlined body names it as a type argument
+fun <V: Alg> stamp(out: &mut Slice<U64>) {
+  par for (c, ch in out.chunks(2u64)) {
+    for (j in 0u64 until ch.len) {
+      var acc = [0u64]
+      V.emit(acc, V.lit(c *% 100u64 +% j))
+      ch[j] = acc[0]
+    }
+  }
+}
+
+export fun go(src: &Slice<U64>, out: &mut Slice<U64>): U64 {
+  val a = Shift(5u64)
+  drive(a, src, out)
+  0u64
+}
+
+export fun goElems(out: &mut Slice<U64>) {
+  val a = Shift(7u64)
+  driveElems(a, out)
+}
+
+export fun goNested(out: &mut Slice<U64>) {
+  val a = Shift(1u64)
+  driveNested(a, out)
+}
+
+export fun goDefault(out: &mut Slice<U64>) {
+  val a = Shift(0u64)
+  a.fillAll(out)
+}
+
+export fun goStamp(out: &mut Slice<U64>) { stamp<G>(out) }
