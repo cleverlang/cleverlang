@@ -414,7 +414,8 @@ def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
     match op with
     | .any => pure ((← v a) ++ [vop .anyTrue])
     | .all => pure ((← v a) ++ [vop (.allTrue s)])
-    | .mask => pure ((← v a) ++ [vop (.bitmask s)])
+    -- `iNxM.bitmask` gives an i32; `laneMask` is a `U64` (an i64 slot)
+    | .mask => pure ((← v a) ++ [vop (.bitmask s), .num .extendU])
     | _ => bad
   | .blend _ _, [m, a, b] => do pure ((← v a) ++ (← v b) ++ (← v m) ++ [vop .bitselect])
   | .popcount .w8 16, [a] => do pure ((← v a) ++ [vop .popcnt8])

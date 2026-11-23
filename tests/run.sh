@@ -159,7 +159,7 @@ inputs: tools/check_asm.py tests/asm/ tests/cases/
 python3 tools/check_asm.py
 
 @@ wasm SIMD128 arms of the vector prelude (tests/wasm_simd)
-inputs: Clever/Prim/Vec.lean tests/wasm_simd/ tests/cases/vec_lookup.clv tests/cases/vec_maskbits.clv tests/cases/vec_compress.clv
+inputs: Clever/Prim/Vec.lean tests/wasm_simd/ tests/cases/vec_lookup.clv tests/cases/vec_maskbits.clv tests/cases/vec_compress.clv tests/cases/vec_lanemask_u64.clv Clever/Backend/WasmIsel.lean
 python3 tests/wasm_simd/check.py
 
 @@ hardware intrinsics: prelude checks, instruction = reference (tests/hw)

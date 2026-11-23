@@ -1239,3 +1239,22 @@ def register(m):
         ("byField", by_field, [[k] for k in (0, 0x0102, 0xFFFF, 0x1234_5678, M64, 0x0305)]),
         ("sum64", sum64, [[0, 6], [2, 3], [5, 1], [0, 0], [4, 3], [6, 0]]),
     ]
+
+    # ------------------------------------------------------------------ vec_lanemask_u64
+    # laneMask: bit i is the top bit of lane i (little-endian lanes of `bytes` bytes)
+    def lane_mask(b, size):
+        bits = 8 * size
+        lanes = [int.from_bytes(bytes(b[i:i + size]), "little") for i in range(0, 16, size)]
+        return sum(((x >> (bits - 1)) & 1) << i for i, x in enumerate(lanes))
+
+    def lm_case(size, post):
+        return lambda b: 0 if len(b) < 16 else post(lane_mask(b, size))
+
+    LMB = [[255, 0, 128, 1, 0, 0, 0, 128, 9, 9, 9, 255, 0, 0, 0, 200, 7], [255] * 16, [0x7F] * 16,
+           list(range(16)), [0x80] * 16, [1, 2, 3], []]
+    CASE["vec_lanemask_u64"] = [
+        ("m8", lm_case(1, lambda x: x), [[b] for b in LMB]),
+        ("m16", lm_case(2, lambda x: (x + 2**32) & M64), [[b] for b in LMB]),
+        ("m32", lm_case(4, lambda x: (x << 40) & M64), [[b] for b in LMB]),
+        ("m64", lm_case(8, lambda x: (x * M64) & M64), [[b] for b in LMB]),
+    ]
