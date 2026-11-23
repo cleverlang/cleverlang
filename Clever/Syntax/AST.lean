@@ -497,6 +497,10 @@ structure DataDecl where
   lifts them to the top-level functions `R$f` (`Decl.expandMembers`), so this is `[]` after
   parsing. -/
   members : List FunDecl := []
+  /-- The laws of the impls derived for this type carry their proofs (SPEC-v3 §3.6).
+  `Pkg.resolve` clears it for a type of another file when that file's proofs are dropped:
+  its derived laws are that file's obligations, proven where it is the entry. -/
+  derivedProofs : Bool := true
   deriving Repr, BEq, Inhabited
 
 /-- One variant of an `enum`: `Name`, `Name(val f: T, ...)`, `Name = 3`. -/
@@ -519,6 +523,8 @@ structure EnumDecl where
   derives : List (Pos × String) := []
   /-- Member functions (lifted by the parser like `DataDecl.members`). -/
   members  : List FunDecl := []
+  /-- As `DataDecl.derivedProofs`. -/
+  derivedProofs : Bool := true
   deriving Repr, BEq, Inhabited
 
 /-- `instance X = Name(e1, ..., ek)` (v2 §3.1). -/

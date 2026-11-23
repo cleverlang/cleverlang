@@ -590,11 +590,14 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
         let st : List Param := dd.fields.map fun f => { pos := f.pos, name := f.name, mode := .refMut, ty := f.ty }
         let r ← env.func { m with params := st ++ m.params } m.name keepProofs
         return { r with params := r.params.drop k }
-      return .data { dd with name := gn dd.name, fields, capModel, capMembers, actorMembers }
+      return .data { dd with name := gn dd.name, fields, capModel, capMembers, actorMembers
+                             derivedProofs := dd.derivedProofs && (keepProofs || opts.depLaws) }
     | .enum e => do
       let variants ← e.variants.mapM fun v => do
         return { v with fields := ← v.fields.mapM fun fd => return { fd with ty := ← env.ty fd.ty } }
-      return .enum { e with name := gn e.name, repr := ← e.repr.mapM env.ty, variants }
+      let repr ← e.repr.mapM env.ty
+      return .enum { e with name := gn e.name, repr, variants,
+                            derivedProofs := e.derivedProofs && (keepProofs || opts.depLaws) }
     | .func fd => do
       -- `@native` (SPEC-v1 §8.5) is the standard library's
       if let some (np, _) := fd.native then
@@ -641,7 +644,11 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       let head ← env.ty im.head
       let inner := env.bind ["This"]
       let methods ← im.methods.mapM fun m => inner.func m m.name keepProofs
-      return .impl { im with trait, head, methods }
+      -- the proofs an impl gives for its trait's laws go like those of a `law`: another
+      -- file's are dropped (its laws stay stated for this program, unproven), since the
+      -- renamed and possibly sealed (SPEC-v3 §8.1) definitions they name do not unfold here
+      let laws := if keepProofs || opts.depLaws then im.laws else []
+      return .impl { im with trait, head, methods, laws }
   let (d', refs) ← act.run #[]
   return (d', refs.toList.eraseDups)
 

@@ -719,7 +719,9 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
 
 /-- The types whose derived `Eq` is equality (SPEC-v3 §3.4 `Eq.lawful`): non-generic records
 and enums deriving `Eq` whose fields are integers, `Bool` or such types (a recursive type is
-never added: its own field is not in the set yet). Their `Eq` laws are proven in the Lean model
+never added: its own field is not in the set yet), declared where this build keeps
+proofs (`DataDecl.derivedProofs`: another file's type, renamed and with its `eq` possibly
+sealed, SPEC-v3 §8.1, is proven where that file is the entry). Their `Eq` laws are proven in the Lean model
 by `clever_eq_laws`, from the model's `Eq.lawful<T>`. Nothing is added unless `Eq` is the
 standard one (`Clever/Prelude/ord.clv`: the method `eq` and the laws `reflexive`, `symmetric`,
 `transitive`). -/
@@ -732,10 +734,10 @@ def lawfulEq (prog : Program) : List String := Id.run do
   let scalars := ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128"]
   let cands : List (String × List TypeExpr) := prog.decls.filterMap fun
     | .data d =>
-      if d.tparams.isEmpty && d.capModel.isNone && d.derives.any (·.2 == "Eq")
+      if d.tparams.isEmpty && d.capModel.isNone && d.derives.any (·.2 == "Eq") && d.derivedProofs
       then some (d.name, d.fields.map (·.ty)) else none
     | .enum e =>
-      if e.tparams.isEmpty && e.derives.any (·.2 == "Eq")
+      if e.tparams.isEmpty && e.derives.any (·.2 == "Eq") && e.derivedProofs
       then some (e.name, e.variants.flatMap fun v => v.fields.map (·.ty)) else none
     | _ => none
   let mut ok : List String := []
