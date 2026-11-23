@@ -899,6 +899,15 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
       let ax (x : Nat) :=
         eqFacts ((Lin.atom x) - (Lin.atom bo).scale ((2 ^ w.bits : Nat) : Int)) (la - lb - lc)
       pure ([i], ← carryDef s sd bd bo w.bits [(la, w.bits), (lb, w.bits), (lc, 1)] ax)
+    | .scalar (.ctz w), [d], [a] =>
+      let la ← opLinOr s a w.bits
+      let maxB := p.resultMax 0 |>.getD w.bits
+      if ← implies s (LFact.le (Lin.ofInt 1) la) (exact := true) then
+        let s ← fresh s d .opaque fun x => [LFact.le (Lin.atom x) (Lin.ofInt (maxB : Int))]
+        let some ld := s.cur.get? d | return ([i], s)
+        pure ([i], addFacts s [LFact.le ld (Lin.ofInt ((w.bits - 1 : Nat) : Int))])
+      else
+        pure ([i], ← fresh s d .opaque fun x => [LFact.le (Lin.atom x) (Lin.ofInt (maxB : Int))])
     | _, _, _ =>
       -- a result with a bound from the primitive's semantics (`Prim.resultMax`) gets it as
       -- the atom's axiom

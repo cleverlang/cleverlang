@@ -16,6 +16,34 @@ open Clever.Flow (W BinOp)
 open Clever.Flow.Interp (binNat)
 open Clever (ScalarPrim)
 
+private theorem exists_testBit_of_pos : ∀ (k n : Nat), 0 < n → n < 2 ^ k →
+    ∃ i, i < k ∧ n.testBit i = true
+  | 0, _, h0, hk => by simp at hk; omega
+  | k + 1, n, h0, hk => by
+    by_cases hmod : n % 2 = 1
+    · exact ⟨0, Nat.zero_lt_succ k, by rw [Nat.testBit_zero]; simp [hmod]⟩
+    · have hhalf_pos : 0 < n / 2 := by omega
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      have hhalf_lt : n / 2 < 2 ^ k := by omega
+      rcases exists_testBit_of_pos k (n / 2) hhalf_pos hhalf_lt with ⟨j, hj, hbit⟩
+      refine ⟨j + 1, Nat.succ_lt_succ hj, ?_⟩
+      rwa [← Nat.testBit_div_two]
+
+/-- `ctz` of a non-zero `k`-bit integer is at most `k - 1`. -/
+theorem trailingZeros_lt_of_pos (k n : Nat) (h0 : 0 < n) (hk : n < 2 ^ k) :
+    ScalarPrim.trailingZeros k n < k := by
+  have hex : ∃ i ∈ List.range k, n.testBit i = true := by
+    rcases exists_testBit_of_pos k n h0 hk with ⟨i, hi, hb⟩
+    exact ⟨i, List.mem_range.mpr hi, hb⟩
+  cases hfind : (List.range k).find? (fun i => n.testBit i) with
+  | none =>
+    rcases hex with ⟨i, hi, hb⟩
+    exfalso
+    exact (List.find?_eq_none.mp hfind i hi) (by simp [hb])
+  | some j =>
+    have hj := List.mem_range.mp (List.mem_of_find?_eq_some hfind)
+    simp [ScalarPrim.trailingZeros, hfind, hj]
+
 variable (w : W)
 
 /-- `add` is exact when the sum fits. -/

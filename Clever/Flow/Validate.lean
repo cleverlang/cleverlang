@@ -195,6 +195,9 @@ structure Cfg where
   /-- The parameters each function may write through (`ParamUse.written`); a function that
   is not listed may write through every one. -/
   written : Std.HashMap String Nat := {}
+  /-- For each function and parameter index `k`, bitmask of 8-byte words `[8w..8w+8)`
+  (`0 ≤ w < 64`) that the callee may write through `param_k` (`none` = any offset). -/
+  writtenOffs : Std.HashMap String (Array (Option Nat)) := {}
   /-- The locals of `cert` that are field shadows (`Optimize.shadowCert`): unlike a
   promoted buffer's scalar, a shadow may be stale, so it is related to its cell at the head
   of a loop only where the optimizer says so (`heads`: loop label ↦ shadows), which is
@@ -465,6 +468,16 @@ def regionPtr? (s : Side) (t : Nat) : M (Option LocalId) := do
   | .ptr r _ => regionOf s r
   | _ => return none
 
+/-- `(g, fixedOffset?)` when symbolic pointer `t` points into non-escaping region `g`. -/
+def termRegOff? (s : Side) (t : Nat) : M (Option (LocalId × Option Nat)) := do
+  match ← node t with
+  | .alloc g => return if s.regs.contains g then some (g, some 0) else none
+  | .ptr r o =>
+    match ← regionOf s r with
+    | some g => return some (g, ← immOf? o)
+    | none => return none
+  | _ => return none
+
 /-- A pointer into a non-escaping buffer must never leave the address operands (the static
 scan, `regionScan`, skipped this path as dead; the walker did not). -/
 def noEscape (s : Side) (ts : List Nat) (what : String) : M Unit := do
@@ -494,6 +507,50 @@ def kVStore := 3
 def kAlloca := 4
 def kCopyN := 5
 def kFillN := 6
+def kCall := 7
+
+/-- Bitmask of 8-byte words overlapping `[lo, lo + size)` inside `[0, 512)`; `none` past that. -/
+def wordRangeMask (lo size : Nat) : Option Nat :=
+  if size == 0 then some 0
+  else
+    let w0 := lo / 8
+    let w1 := (lo + size - 1) / 8
+    if w1 ≥ 64 then none
+    else some (((1 <<< (w1 - w0 + 1)) - 1) <<< w0)
+
+/-- True when `[o, o + bytes)` overlaps any 8-byte word marked in `mask?` (`none` = all). -/
+def maskOverlaps (mask? : Option Nat) (o bytes : Nat) : Bool :=
+  match mask? with
+  | none => true
+  | some 0 => false
+  | some m => match wordRangeMask o bytes with
+    | none => true
+    | some cm => (m &&& cm) != 0
+
+/-- Translate a callee-relative 8-byte-word write mask by byte delta `d?` inside the caller. -/
+def shiftMask (mask? : Option Nat) (d? : Option Nat) : Option Nat :=
+  match mask?, d? with
+  | some 0, _ => some 0
+  | none, _ | _, none => none
+  | some m, some d =>
+    let sh := d / 8
+    let comb := if d % 8 == 0 then m <<< sh else (m <<< sh) ||| (m <<< (sh + 1))
+    if comb ≥ (1 <<< 64) then none else some comb
+
+/-- Union of two optional 8-byte-word write masks (`none` = any offset). -/
+def joinMask (a b : Option Nat) : Option Nat :=
+  match a, b with
+  | some x, some y => some (x ||| y)
+  | _, _ => none
+
+/-- Memory writes performed directly by one instruction: `(basePtr, fixedRange?)`. -/
+def instWriteRanges : Inst → List (Operand × Option (Nat × Nat))
+  | .store w a _ => [(a.base, if a.index.isNone then some (a.offset, w.bytes) else none)]
+  | .vstore lane n a _ => [(a.base, if a.index.isNone then some (a.offset, lane.bytes * n) else none)]
+  | .memset a _ n => [(a.base, if a.index.isNone then some (a.offset, n) else none)]
+  | .memcpy a _ n => [(a.base, if a.index.isNone then some (a.offset, n) else none)]
+  | .copyBytes a .. | .fillBytes a .. => [(a.base, none)]
+  | _ => []
 
 /-- Can a cell stored at width `stored` be forwarded directly to a load of width `loaded`?
 A `w1` store writes byte 0 or 1, which is also a valid `w8` value; a `w8` store may write
@@ -559,6 +616,9 @@ def loadGo : Nat → Nat → Nat → W → Array Nat → M Nat
       let vs ← ins.mapM fun s => loadGo fuel s o w #[]
       loadFound st o w passed
         (some (← if vs.all (· == vs.head!) then pure vs.head! else mk (.phi j vs) (Rng.full w)))
+    | .mem 7 (prev :: _) [wmask] =>
+      if !maskOverlaps (some wmask) o w.bytes then loadGo fuel prev o w (passed.push st)
+      else loadFound st o w passed none
     | _ =>
       match ← writeOf nd with
       | some (prev, some (o', n), val, zeroFill) =>
@@ -1223,15 +1283,16 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
       eqTerms "returned values" ta (← vs'.mapM (use 1 b))
       worldDiff a b "at a return"
       return none
-    | .call k ds n args, .call k' ds' n' args' =>
-      unless k == k' && n == n' && ds.length == ds'.length do throw s!"calls of {n} and {n'}"
+    | .call kind ds n args, .call kind' ds' n' args' =>
+      unless kind == kind' && n == n' && ds.length == ds'.length do throw s!"calls of {n} and {n'}"
       let ta ← args.mapM (use 0 a)
       eqTerms s!"arguments of {n}" ta (← args'.mapM (use 1 b))
       -- the buffers the call is given (a callee that keeps none of them, `callRegions`):
       -- it reads them, so both sides must hand it the same contents, and what the ones
-      -- it may write hold afterwards is a result of the call
-      let (gs, ws) ← callRegions 0 a k n args ta
-      unless (gs, ws) == (← callRegions 1 b k' n' args' ta) do
+      -- it may write hold afterwards is a result of the call (disjoint 8B-word cells keep
+      -- their values through `kCall` and `cells`)
+      let (gs, ws) ← callRegions 0 a kind n args ta
+      unless (gs, ws) == (← callRegions 1 b kind' n' args' ta) do
         throw s!"the call of {n} is given different buffers"
       worldDiff a b s!"at the call of {n}"
       let mut sts : Array Nat := #[]
@@ -1242,21 +1303,46 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
           throw s!"buffer {g} differs at the call of {n}: {← showTerm 6 ra.state} against {← showTerm 6 rb.state}"
         sts := sts.push ra.state
       let e ← mk (.op ("call:" ++ n) (ta ++ [a.world] ++ sts.toList) gs) anyRng
-      let mut k := 0
+      let mut ri := 0
       for (d, d') in ds.zip ds' do
-        a := bind a d (← mk (.res e k) (rngOfTy (← tyOf 0 d)))
-        b := bind b d' (← mk (.res e k) (rngOfTy (← tyOf 1 d')))
-        k := k + 1
+        a := bind a d (← mk (.res e ri) (rngOfTy (← tyOf 0 d)))
+        b := bind b d' (← mk (.res e ri) (rngOfTy (← tyOf 1 d')))
+        ri := ri + 1
       let w ← mk (.res e ds.length) anyRng
       a := { a with world := w }
       b := { b with world := w }
-      -- a buffer the callee cannot write keeps its contents
-      k := ds.length + 1
+      -- a buffer the callee cannot write keeps its contents; one with a fixed word mask keeps
+      -- untouched cells via `kCall`
+      ri := ds.length + 1
+      let cfg ← read
       for g in ws do
-        let st ← mk (.res e k) anyRng
-        a := setReg a g { (a.regs.get? g).get! with state := st, cells := {}, clean := false }
-        b := setReg b g { (b.regs.get? g).get! with state := st, cells := {}, clean := false }
-        k := k + 1
+        let some ra := a.regs.get? g | throw s!"buffer {g} missing at the call of {n}"
+        let some rb := b.regs.get? g | throw s!"buffer {g} missing at the call of {n}"
+        let callRes ← mk (.res e ri) anyRng
+        let mut gMask? : Option Nat := some 0
+        for ((v, v'), (t, pos)) in (args.zip args').zip ta.zipIdx do
+          let ro? ← termRegOff? a t
+          let argOff?? : Option (Option Nat) := match ro? with
+            | some (g', o?) => if g' == g then some o? else none
+            | none =>
+              let r0 := match v with | .local x => (cfg.roots[0]!.get? x).filter a.regs.contains | _ => none
+              let r1 := match v' with | .local x => (cfg.roots[1]!.get? x).filter b.regs.contains | _ => none
+              if r0 == some g || r1 == some g then some none else none
+          let some argOff? := argOff?? | continue
+          let cm? : Option Nat := if kind != .direct then none else
+            (cfg.writtenOffs.get? n).bind fun arr => (arr[pos]?).join
+          gMask? := joinMask gMask? (shiftMask cm? argOff?)
+        match gMask? with
+        | some wmask =>
+          let st ← mk (.mem kCall [ra.state, callRes] [wmask]) anyRng
+          let keepCells (r : Reg) := r.cells.foldl (fun m o (wc, val) =>
+            if maskOverlaps (some wmask) o wc.bytes then m else m.insert o (wc, val)) {}
+          a := setReg a g { ra with state := st, cells := keepCells ra, clean := false }
+          b := setReg b g { rb with state := st, cells := keepCells rb, clean := false }
+        | none =>
+          a := setReg a g { ra with state := callRes, cells := {}, clean := false }
+          b := setReg b g { rb with state := callRes, cells := {}, clean := false }
+        ri := ri + 1
       xs := xs'; ys := ys'
     | .halloc d n al, .halloc d' n' al' =>
       let ta ← use 0 a n
@@ -1646,10 +1732,62 @@ def bodyReplaced (f : Func) : Bool :=
 
 /-- What the functions of a module may do with their pointer parameters, as sets of
 positions (bit `k`). `kept`: keep a pointer derived from the parameter. `written`: write
-memory through one, or keep it (then the write can come later). -/
+memory through one, or keep it (then the write can come later). `writtenOffs`: per-parameter
+bitmask of 8-byte words (`[8w..8w+8)`, `0 ≤ w < 64`) that may be written (`none` = any offset). -/
 structure ParamUse where
-  kept    : Std.HashMap String Nat := {}
-  written : Std.HashMap String Nat := {}
+  kept        : Std.HashMap String Nat := {}
+  written     : Std.HashMap String Nat := {}
+  writtenOffs : Std.HashMap String (Array (Option Nat)) := {}
+
+/-- Per-function 8-byte-word write summary before call closure. -/
+structure OffWriteInfo where
+  nparams : Nat := 0
+  own     : Array (Option Nat) := #[]
+  calls   : Array (Nat × Option Nat × String × Nat) := #[]
+  deriving Inhabited
+
+/-- Merge parameter-offset entries `(paramIdx, byteDelta?)`, dropping the delta on disagreement. -/
+def mergeOffList (cur add : List (Nat × Option Nat)) : List (Nat × Option Nat) :=
+  add.foldl (fun acc (p, d?) =>
+    match acc.find? (·.1 == p) with
+    | none => acc ++ [(p, d?)]
+    | some (_, d0?) =>
+      let nd? := if d0? == d? then d0? else none
+      if nd? == d0? then acc
+      else acc.map fun (q, oq) => if q == p then (q, nd?) else (q, oq)) cur
+
+/-- Pointer derivation `(dst, base, delta?)` for one instruction. -/
+def copyDeltas : Inst → List (LocalId × Operand × Option Nat)
+  | .mov d a => [(d, a, some 0)]
+  | .addr d a => [(d, a.base, if a.index.isNone then some a.offset else none)]
+  | _ => []
+
+/-- Close per-function 8B-word write masks across direct calls (`kept` parameters get `none`). -/
+def closeWriteOffs (kept : Std.HashMap String Nat) (infos : List (String × OffWriteInfo)) :
+    Std.HashMap String (Array (Option Nat)) := Id.run do
+  let mut map : Std.HashMap String (Array (Option Nat)) := {}
+  for (name, inf) in infos do
+    let kp := kept.getD name (2 ^ inf.nparams - 1)
+    let arr := inf.own.mapIdx fun k m? => if kp &&& (1 <<< k) != 0 then none else m?
+    map := map.insert name arr
+  let mut changed := true
+  while changed do
+    changed := false
+    for (caller, inf) in infos do
+      let mut arr := map.getD caller (Array.replicate inf.nparams none)
+      let mut arrChanged := false
+      for (p, d?, callee, pos) in inf.calls do
+        let calleeMask? : Option Nat := (map.get? callee).bind fun a => (a[pos]?).join
+        let add? := shiftMask calleeMask? d?
+        let cur? := arr[p]?.join
+        let next? := joinMask cur? add?
+        if next? != cur? then
+          arr := arr.set! p next?
+          arrChanged := true
+      if arrChanged then
+        map := map.insert caller arr
+        changed := true
+  return map
 
 /-- Close a per-function set under the calls: an argument position the callee has in its
 set puts the parameters that reach that argument into the caller's set. -/
@@ -1681,43 +1819,69 @@ def paramUse (m : Module) : ParamUse := Id.run do
   let mut keeps : Std.HashMap String Nat := {}
   let mut writes : Std.HashMap String Nat := {}
   let mut calls : Array (String × String × List Nat) := #[]
+  let mut offInfos : Array (String × OffWriteInfo) := #[]
   for f in m.funcs do
     if bodyReplaced f then
       keeps := keeps.insert f.name (2 ^ f.params.length - 1)
       writes := writes.insert f.name (2 ^ f.params.length - 1)
+      offInfos := offInfos.push (f.name, { nparams := f.params.length, own := Array.replicate f.params.length none })
       continue
     let insts := everyInst f.body #[]
     -- which parameters each local may point into
     let mut from_ : Std.HashMap LocalId Nat := {}
+    let mut offTaint : Std.HashMap LocalId (List (Nat × Option Nat)) := {}
     let mut k := 0
     for p in f.params do
       from_ := from_.insert p (from_.getD p 0 ||| 2 ^ k)
+      offTaint := offTaint.insert p (mergeOffList (offTaint.getD p []) [(k, some 0)])
       k := k + 1
     let mut grew := true
     while grew do
       grew := false
       for i in insts do
-        for (d, a) in (ptrFlow i).copies do
+        for (d, a, delta?) in copyDeltas i do
           let .local x := a | continue
           let have_ := from_.getD d 0
           let all := have_ ||| from_.getD x 0
           if all != have_ then
             from_ := from_.insert d all
             grew := true
+          let curOff := offTaint.getD d []
+          let addOff := (offTaint.getD x []).map fun (p, od?) =>
+            (p, match od?, delta? with | some a, some b => some (a + b) | _, _ => none)
+          let merged := mergeOffList curOff addOff
+          if merged != curOff then
+            offTaint := offTaint.insert d merged
+            grew := true
     let srcOf (o : Operand) : Nat := match o with
       | .local x => from_.getD x 0
       | _ => 0
     let mut kp := 0
     let mut wr := 0
+    let mut ownOffs : Array (Option Nat) := Array.replicate f.params.length (some 0)
+    let mut oCalls : Array (Nat × Option Nat × String × Nat) := #[]
     for i in insts do
       let fl := ptrFlow i
       for o in fl.leaks do kp := kp ||| srcOf o
       for o in fl.writes do wr := wr ||| srcOf o
+      for (base, wr?) in instWriteRanges i do
+        let .local x := base | continue
+        for (p, d?) in offTaint.getD x [] do
+          let m? := match d?, wr? with
+            | some d, some (off, sz) => wordRangeMask (d + off) sz
+            | _, _ => none
+          ownOffs := ownOffs.set! p (joinMask (ownOffs[p]?.join) m?)
       if let some (g, vs) := fl.call then
         calls := calls.push (f.name, g, vs.map srcOf)
+        for (v, pos) in vs.zipIdx do
+          let .local x := v | continue
+          for (p, d?) in offTaint.getD x [] do
+            oCalls := oCalls.push (p, d?, g, pos)
     keeps := keeps.insert f.name kp
     writes := writes.insert f.name (wr ||| kp)
-  return { kept := closeUnderCalls keeps calls, written := closeUnderCalls writes calls }
+    offInfos := offInfos.push (f.name, { nparams := f.params.length, own := ownOffs, calls := oCalls })
+  let kept := closeUnderCalls keeps calls
+  return { kept, written := closeUnderCalls writes calls, writtenOffs := closeWriteOffs kept offInfos.toList }
 
 /-- The parameters each function of `m` may keep a pointer to (bit `k`). -/
 def keptParams (m : Module) : Std.HashMap String Nat := (paramUse m).kept
@@ -2096,6 +2260,8 @@ structure Hints where
   /-- The parameters each function may write through (`ParamUse.written`). Empty: every
   call may write the buffers it is given. -/
   written : Std.HashMap String Nat := {}
+  /-- Per-function, per-parameter bitmask of 8B words that may be written (`none` = any offset). -/
+  writtenOffs : Std.HashMap String (Array (Option Nat)) := {}
   /-- The locals of `cert` that are field shadows, and for each loop (by label) the shadows
   that hold their cell's value at its head (`Cfg.shadows`, `Cfg.heads`). -/
   shadows : List LocalId := []
@@ -2123,6 +2289,7 @@ def checkFunc (f g : Func) (h : Hints := {}) : Except String Nat := do
     outReads := (readsOf g.body).foldl (fun s x => s.insert x) {},
     cert := h.cert.foldl (fun m (x, gg, o, w) => m.insert x (gg, o, w)) {},
     linSites := h.linSites.foldl (fun s k => s.insert k) {}, kept := h.kept, written := h.written,
+    writtenOffs := h.writtenOffs,
     shadows := h.shadows.foldl (fun s x => s.insert x) {},
     heads := h.shadowHeads.foldl (fun m (l, x) => m.insert l ((m.getD l {}).insert x)) {} }
   let act : M Unit := do

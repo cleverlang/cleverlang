@@ -199,7 +199,14 @@ def callsAny (names : List String) : List Inst → Bool
       | .ite _ t e => callsAny names t || callsAny names e
       | _ => false) || callsAny names is
 
-partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) :
+/-- Does `xs` contain an `alloca` (which only `inlineAlways` hoists to the caller's prologue)? -/
+partial def hasAlloca (xs : List Inst) : Bool := xs.any fun i => match i with
+  | .alloca .. => true
+  | .block _ b | .loop _ b => hasAlloca b
+  | .ite _ t e => hasAlloca t || hasAlloca e
+  | _ => false
+
+partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) (inlDepth : Nat := 32) :
     StateM InlineState (List Inst) := do
   let mut out := []
   for i in xs do
@@ -225,27 +232,35 @@ partial def inlineBody (m : Module) (depth : Nat) (xs : List Inst) :
         -- would keep those calls (`inlineAlways` has run), where the callee's own body has
         -- them inlined
         let partial_ := !st.keep.isEmpty && callsAny st.keep f.body
-        if depth > 0 && f.hw.isNone && !lockName && !coldName && !partial_ && cost f.body ≤ 180 &&
-            cost f.body ≤ st.budget && f.paramTys.contains .ptr && !hasStackOrLoop f.body then
+        let isVec (t : VTy) : Bool := t matches .vec ..
+        let capped := match st.alwaysMax with
+          | some cap => inlinedCost m cap inlDepth f.body > cap &&
+              !(f.paramTys.any isVec || f.results.any isVec)
+          | none => false
+        let doAlways := f.inline_ && inlDepth > 0 && !hasAlloca f.body && !capped
+        let doHeur := depth > 0 && cost f.body ≤ 180 && cost f.body ≤ st.budget &&
+          f.paramTys.contains .ptr && !hasStackOrLoop f.body
+        if f.hw.isNone && !lockName && !coldName && !partial_ && (doAlways || doHeur) then
           let base := st.next
           let newLocals := f.locals.map fun l => { l with id := base + l.id }
           let locals := st.locals.map fun l =>
             if ds.contains l.id then { l with mutable := true } else l
           set ({ st with locals := locals ++ newLocals, next := base + f.nextLocalId,
-                         budget := st.budget - cost f.body } : InlineState)
+                         budget := if doAlways then st.budget else st.budget - cost f.body } : InlineState)
           let exit := s!"opt_inline_{base}_exit"
           let body := rename (base + ·) (fun l => s!"opt_inline_{base}_{l}") f.body
           modify fun s => { s with log := s.log.push (visit, base, s.sites.size) }
           let body ← cloneSites name body
           let body := inlineReturns ds exit body
           let init := (f.params.zip args).map fun (p, a) => Inst.mov (base + p) a
-          let body ← inlineBody m (depth - 1) body
+          let body ← inlineBody m (if doAlways then depth else depth - 1) body
+            (if doAlways then inlDepth - 1 else inlDepth)
           out := out ++ init ++ [.block exit body]
           continue
       out := out ++ [i]
-    | .block l b => out := out ++ [.block l (← inlineBody m depth b)]
-    | .loop l b => out := out ++ [.loop l (← inlineBody m depth b)]
-    | .ite c t e => out := out ++ [.ite c (← inlineBody m depth t) (← inlineBody m depth e)]
+    | .block l b => out := out ++ [.block l (← inlineBody m depth b inlDepth)]
+    | .loop l b => out := out ++ [.loop l (← inlineBody m depth b inlDepth)]
+    | .ite c t e => out := out ++ [.ite c (← inlineBody m depth t inlDepth) (← inlineBody m depth e inlDepth)]
     | _ => out := out ++ [i]
   return out
 
@@ -350,6 +365,12 @@ structure Facts where
   comparisons : Std.HashMap LocalId (BinOp × W × Operand × Operand) := {}
   /-- `d ↦ c` for an immutable `d := zext_{1→w} c` with an immutable or constant `c`. -/
   bools : Std.HashMap LocalId Operand := {}
+  /-- Fixed-offset unmodified loads `(base, offset, width) ↦ loadedOperand`, cleared on
+  any non-disjoint memory write or control-flow join. -/
+  loads : Std.HashMap (LocalId × Nat × W) Operand := {}
+  /-- Non-escaping stack buffer roots (`shadowRoots.2`): a store whose base lies in root `g`
+  cannot modify loads from outside `g`. -/
+  roots : Std.HashMap LocalId (LocalId × Option Nat) := {}
   /-- Rewrite `zext(c) * y` to a select (wasm; C leaves this to LLVM). -/
   boolSelect : Bool := false
   /-- Decide comparisons from the fact set (off under `--opt-off facts`, SPEC-v2 §7.2). -/
@@ -381,16 +402,21 @@ def range (s : Facts) (w : W) (o : Operand) : Range := match resolve s o with
 
 def forget (s : Facts) (ids : List LocalId) : Facts :=
   if ids.isEmpty then s else
+  let hit (o : Operand) : Bool := match o with
+    | .local id => ids.contains id
+    | _ => false
   let s := ids.foldl (fun s id => { s with
     values := s.values.erase id, ranges := s.ranges.erase id,
     comparisons := s.comparisons.erase id, bools := s.bools.erase id,
     cmps := s.cmps.erase id, why := s.why.erase id }) s
+  let deadVal := s.values.fold (fun acc d v => if hit v then d :: acc else acc) []
+  let values := deadVal.foldl (fun m d => m.erase d) s.values
+  let staleLoads := s.loads.fold (fun acc k v =>
+    if ids.contains k.1 || hit v then k :: acc else acc) []
+  let loads := staleLoads.foldl (fun m k => m.erase k) s.loads
   -- a written local invalidates the facts and the remembered comparisons that name it
-  let hit (o : Operand) : Bool := match o with
-    | .local id => ids.contains id
-    | _ => false
   let stale := s.cmps.fold (fun acc d (_, a, b) => if hit a || hit b then d :: acc else acc) []
-  { s with fs := s.fs.kill ids, cmps := stale.foldl (fun m d => m.erase d) s.cmps }
+  { s with values, loads, fs := s.fs.kill ids, cmps := stale.foldl (fun m d => m.erase d) s.cmps }
 
 /-- Add the fact "condition `c` is `truth`", when `c` is a remembered comparison. -/
 def addFact (s : Facts) (c : Operand) (truth : Bool) (origin : String) : Facts :=
@@ -475,14 +501,31 @@ def LocalIx.of (f : Func) : LocalIx :=
 
 def LocalIx.findLocal? (f : LocalIx) (id : LocalId) : Option Local := f.map.get? id
 
-def known (f : LocalIx) (s : Facts) (d : LocalId) (v : Operand) (r : Option Range := none) : Facts := Id.run do
+def known (_f : LocalIx) (s : Facts) (d : LocalId) (v : Operand) (r : Option Range := none) : Facts := Id.run do
   let mut s := forget s [d]
-  let stable : Bool := match v with
-    | .imm .. => true
-    | .local id => !(f.findLocal? id).any (·.mutable)
-  if stable then s := { s with values := s.values.insert d v }
+  let noSelf := v != .local d
+  if noSelf then s := { s with values := s.values.insert d v }
   if let some r := r then s := { s with ranges := s.ranges.insert d r }
   return s
+
+partial def hasMemWrite : List Inst → Bool := fun xs => xs.any fun
+  | .store .. | .vstore .. | .memcpy .. | .memset .. | .copyBytes .. | .fillBytes ..
+  | .call .. | .hfree .. | .hrealloc .. | .halloc .. | .par .. | .alloca .. => true
+  | .block _ b | .loop _ b => hasMemWrite b
+  | .ite _ t e => hasMemWrite t || hasMemWrite e
+  | _ => false
+
+partial def mentionsBr (l : String) : List Inst → Bool := fun xs => xs.any fun
+  | .br l' | .brIf _ l' => l' == l
+  | .block _ b | .loop _ b => mentionsBr l b
+  | .ite _ t e => mentionsBr l t || mentionsBr l e
+  | _ => false
+
+partial def endsInNoFall : List Inst → Bool
+  | xs => match xs.getLast? with
+    | some (.trap ..) | some (.ret _) | some (.br _) => true
+    | some (.ite _ t e) => endsInNoFall t && endsInNoFall e
+    | _ => false
 
 partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) := do
   let mut out : Array Inst := #[]
@@ -597,10 +640,38 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
         emitted := [.mov d a.base]
         set (known f s d a.base)
       else emitted := [.addr d a]; set (forget s [d])
-    | .load d w a => emitted := [.load d w (ad a)]; set (forget s [d])
-    | .store w a v => emitted := [.store w (ad a) (op v)]
-    | .memcpy a b n => emitted := [.memcpy (ad a) (ad b) n]
-    | .memset a b n => emitted := [.memset (ad a) b n]
+    | .load d w a =>
+      let a := ad a
+      let dTy := (f.findLocal? d).map (·.ty)
+      let hit? : Option Operand := match a.base, a.index with
+        | .local b, none => (s.loads.get? (b, a.offset, w)).filter fun
+          | .local p => (f.findLocal? p).map (·.ty) == dTy
+          | _ => false
+        | _, _ => none
+      match hit? with
+      | some prev =>
+        emitted := [.mov d prev]
+        let r := dTy.bind fun | .bv rw => some (range s rw prev) | _ => none
+        set (known f s d prev r)
+      | none =>
+        emitted := [.load d w a]
+        let s' := forget s [d]
+        let loads' := match a.base, a.index with
+          | .local b, none => if b != d then s'.loads.insert (b, a.offset, w) (.local d) else s'.loads
+          | _, _ => s'.loads
+        set { s' with loads := loads' }
+    | .store w a v =>
+      let a := ad a
+      let loads' := match a.base with
+        | .local b => match s.roots.get? b with
+          | some (g, _) =>
+            s.loads.fold (fun m k val =>
+              if (s.roots.get? k.1).any (·.1 == g) then m else m.insert k val) {}
+          | none => {}
+        | _ => {}
+      emitted := [.store w a (op v)]; set { s with loads := loads' }
+    | .memcpy a b n => emitted := [.memcpy (ad a) (ad b) n]; set { s with loads := {} }
+    | .memset a b n => emitted := [.memset (ad a) b n]; set { s with loads := {} }
     | .prim ds p args =>
       let args := args.map op
       -- constant arguments: fold through the reference semantics (`Prim.eval`)
@@ -622,7 +693,7 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
           | some m => { s with ranges := s.ranges.insert d ⟨0, m⟩ }
           | none => s) (forget s ds))
     | .vload d l n a => emitted := [.vload d l n (ad a)]; set (forget s [d])
-    | .vstore l n a v => emitted := [.vstore l n (ad a) (op v)]
+    | .vstore l n a v => emitted := [.vstore l n (ad a) (op v)]; set { s with loads := {} }
     | .assume c o =>
       match op c with
       | .imm _ n => emitted := if n == 0 then [i] else []
@@ -630,12 +701,12 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
         emitted := [.assume c o]
         -- the condition holds from here to the end of this sequence
         set (addFact (refine s c true) c true o)
-    | .par g c n => emitted := [.par g (op c) (op n)]
-    | .copyBytes a b n => emitted := [.copyBytes (ad a) (ad b) (op n)]
-    | .fillBytes a b n => emitted := [.fillBytes (ad a) (op b) (op n)]
-    | .halloc d n a => emitted := [.halloc d (op n) a]; set (forget s [d])
-    | .hfree p => emitted := [.hfree (op p)]
-    | .hrealloc d p n => emitted := [.hrealloc d (p.map op) (op n)]; set (forget s [d])
+    | .par g c n => emitted := [.par g (op c) (op n)]; set { s with loads := {} }
+    | .copyBytes a b n => emitted := [.copyBytes (ad a) (ad b) (op n)]; set { s with loads := {} }
+    | .fillBytes a b n => emitted := [.fillBytes (ad a) (op b) (op n)]; set { s with loads := {} }
+    | .halloc d n a => emitted := [.halloc d (op n) a]; set { (forget s [d]) with loads := {} }
+    | .hfree p => emitted := [.hfree (op p)]; set { s with loads := {} }
+    | .hrealloc d p n => emitted := [.hrealloc d (p.map op) (op n)]; set { (forget s [d]) with loads := {} }
     | .select d ty c a b =>
       let c := op c
       if let .imm _ n := c then
@@ -644,7 +715,7 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
       else emitted := [.select d ty c (op a) (op b)]; set (forget s [d])
     | .call k ds name args =>
       emitted := [.call k ds name (args.map op)]
-      set (forget s ds)
+      set { (forget s ds) with loads := {} }
     | .ite c0 t e =>
       let c := op c0
       if let .imm _ n := c then
@@ -665,18 +736,22 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
           (addFact (refine { s with log := st.log, always := st.always, inArm := true } c false)
             c false "branch")
         emitted := [.ite c t' e']
-        let s' := { (forget s (writes t ++ writes e)) with log := se.log, always := se.always }
-        -- §6.5: what was added inside an arm is dropped, except that when one arm ends in
-        -- `trap` or `ret` on every path the facts at the end of the other arm survive
-        -- (the guard `if (!c) trap` leaves `c`)
-        if endsInTrapOrRet t' then
-          set { (refine s' c false) with fs := se.fs }
-        else if endsInTrapOrRet e' then
-          set { (refine s' c true) with fs := (st.fs.kill (writes e)) }
-        else set s'
+        let wt := writes t
+        let we := writes e
+        let s' := { (forget s (wt ++ we)) with log := se.log, always := se.always }
+        -- §6.5: what was added inside an arm is dropped, except that when one arm never
+        -- falls through (`trap`, `ret` or `br` on every path) the facts at the end of the
+        -- other arm survive (the guard `if (!c) trap` leaves `c`)
+        if endsInNoFall t' && !endsInNoFall e' then
+          set { se with inArm := s.inArm }
+        else if endsInNoFall e' && !endsInNoFall t' then
+          set { st with inArm := s.inArm, log := se.log, always := se.always }
+        else
+          let loads' := if hasMemWrite t' || hasMemWrite e' then {} else s'.loads
+          set { s' with loads := loads' }
     | .loop l b =>
       -- before the test: every fact naming a slot assigned in the body is killed
-      let s := forget s (writes b)
+      let s := { (forget s (writes b)) with loads := {} }
       let (b', sb) := (foldBody f b).run s
       emitted := [.loop l b']
       set { s with log := sb.log, always := sb.always }
@@ -684,7 +759,12 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
       -- Branches can skip writes, so facts from the lexical tail do not escape a block.
       let (b', sb) := (foldBody f b).run s
       emitted := [.block l b']
-      set { (forget s (writes b)) with log := sb.log, always := sb.always }
+      let singleExit := !isGhost l && match b'.getLast? with
+        | some (.br l') => l' == l && !mentionsBr l b'.dropLast
+        | _ => !mentionsBr l b'
+      let s' := forget s (writes b)
+      let loads' := if hasMemWrite b' then {} else if singleExit then sb.loads else s'.loads
+      set { s' with loads := loads', log := sb.log, always := sb.always }
     | .brIf c l =>
       match op c with
       | .imm _ 0 => emitted := []
@@ -696,7 +776,7 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
         -- `n` that only appears after inlining still bounds `i`
         set (addFact (refine s c false) c false "loop")
     | .ret vs => emitted := [.ret (vs.map op)]
-    | .alloca d .. | .dataAddr d .. => set (forget s [d])
+    | .alloca d .. | .dataAddr d .. => set { (forget s [d]) with loads := {} }
     | _ => pure ()
     out := out ++ emitted
   return out.toList
@@ -979,13 +1059,22 @@ structure KeepInfo where
   direct : Nat := 0
   writes : Nat := 0
   calls  : List (Nat × String × Nat) := []
+  off    : Validate.OffWriteInfo := {}
 
 def keepInfo (f : Func) : KeepInfo := Id.run do
-  if opaqueBody f then return { direct := (1 <<< f.params.length) - 1, writes := (1 <<< f.params.length) - 1 }
+  if opaqueBody f then
+    return {
+      direct := (1 <<< f.params.length) - 1
+      writes := (1 <<< f.params.length) - 1
+      off := { nparams := f.params.length, own := Array.replicate f.params.length none }
+    }
   let insts := allInsts f.body #[]
   -- the parameters each local may point into (through `mov`, `addr`)
   let mut taint : Std.HashMap LocalId Nat := {}
-  for (p, k) in f.params.zipIdx do taint := taint.insert p (taint.getD p 0 ||| (1 <<< k))
+  let mut offTaint : Std.HashMap LocalId (List (Nat × Option Nat)) := {}
+  for (p, k) in f.params.zipIdx do
+    taint := taint.insert p (taint.getD p 0 ||| (1 <<< k))
+    offTaint := offTaint.insert p (Validate.mergeOffList (offTaint.getD p []) [(k, some 0)])
   let maskOf (t : Std.HashMap LocalId Nat) (o : Operand) : Nat := match o with
     | .local x => t.getD x 0
     | _ => 0
@@ -994,13 +1083,23 @@ def keepInfo (f : Func) : KeepInfo := Id.run do
     changed := false
     for i in insts do
       for (o, u) in ptrUses i do
-        if let .derive d _ := u then
+        if let .derive d delta? := u then
           let old := taint.getD d 0
           let new := old ||| maskOf taint o
           if new != old then
             taint := taint.insert d new
             changed := true
+          let .local x := o | continue
+          let curOff := offTaint.getD d []
+          let addOff := (offTaint.getD x []).map fun (p, od?) =>
+            (p, match od?, delta? with | some a, some b => some (a + b) | _, _ => none)
+          let merged := Validate.mergeOffList curOff addOff
+          if merged != curOff then
+            offTaint := offTaint.insert d merged
+            changed := true
   let mut info : KeepInfo := {}
+  let mut ownOffs : Array (Option Nat) := Array.replicate f.params.length (some 0)
+  let mut oCalls : Array (Nat × Option Nat × String × Nat) := #[]
   for i in insts do
     for (o, u) in ptrUses i do
       let m := maskOf taint o
@@ -1010,7 +1109,19 @@ def keepInfo (f : Func) : KeepInfo := Id.run do
       | .arg g k => info := { info with calls := (m, g, k) :: info.calls }
       | .base true => info := { info with writes := info.writes ||| m }
       | _ => pure ()
-  return info
+    for (base, wr?) in Validate.instWriteRanges i do
+      let .local x := base | continue
+      for (p, d?) in offTaint.getD x [] do
+        let m? := match d?, wr? with
+          | some d, some (off, sz) => Validate.wordRangeMask (d + off) sz
+          | _, _ => none
+        ownOffs := ownOffs.set! p (Validate.joinMask (ownOffs[p]?.join) m?)
+    if let .call .direct _ g vs := i then
+      for (v, pos) in vs.zipIdx do
+        let .local x := v | continue
+        for (p, d?) in offTaint.getD x [] do
+          oCalls := oCalls.push (p, d?, g, pos)
+  return { info with off := { nparams := f.params.length, own := ownOffs, calls := oCalls } }
 
 /-- The least sets closed under the calls between the functions: an argument position the
 callee has in its set puts the parameters that reach the argument into the caller's. A
@@ -1036,15 +1147,18 @@ def closeParams (infos : List (String × KeepInfo)) (own : KeepInfo → Nat) : S
 /-- What the functions of a module may do with their pointer parameters (bit `k`:
 parameter `k`). `kept`: keep a pointer derived from it after the call returns. `written`:
 write memory through a pointer derived from it (or keep it: then anything may write
-later). A function whose parameter is in neither set leaves a buffer it is lent unchanged. -/
+later). `writtenOffs`: per-parameter bitmask of 8-byte words that may be written. -/
 structure ParamSets where
-  kept    : Std.HashMap String Nat := {}
-  written : Std.HashMap String Nat := {}
+  kept        : Std.HashMap String Nat := {}
+  written     : Std.HashMap String Nat := {}
+  writtenOffs : Std.HashMap String (Array (Option Nat)) := {}
 
 def paramSets (m : Module) : ParamSets :=
   let infos := m.funcs.map fun f => (f.name, keepInfo f)
-  { kept := closeParams infos (·.direct)
-    written := closeParams infos fun i => i.direct ||| i.writes }
+  let kept := closeParams infos (·.direct)
+  { kept
+    written := closeParams infos fun i => i.direct ||| i.writes
+    writtenOffs := Validate.closeWriteOffs kept (infos.map fun (n, i) => (n, i.off)) }
 
 /-- For each function of `m`, the parameters whose pointer it may keep (bit `k`). -/
 def keptParams (m : Module) : Std.HashMap String Nat := (paramSets m).kept
@@ -1061,8 +1175,8 @@ structure ShadowCx where
   root  : Std.HashMap LocalId (LocalId × Option Nat)
   cells : Std.HashMap LocalId (List ShadowCell)
   tys   : LocalIx
-  /-- The parameters each function may write through (`ParamSets.written`). -/
-  written : Std.HashMap String Nat := {}
+  /-- Per-function, per-parameter bitmask of 8-byte words that may be written (`ParamSets.writtenOffs`). -/
+  writtenOffs : Std.HashMap String (Array (Option Nat)) := {}
 
 /-- The qualifying stack buffers of `f` (prologue `alloca`s of at most 256 bytes whose
 address is never kept) with the pointers into each. -/
@@ -1177,14 +1291,18 @@ def shEff (cx : ShadowCx) (i : Inst) : ShEff :=
   | .memcpy a _ n => wrote a (some n) none
   | .copyBytes a .. | .fillBytes a .. => wrote a none none
   | .call .direct _ callee args =>
-    -- only a callee that may write through that parameter changes the buffer
-    let wr := cx.written.get? callee
-    let gs := (args.zipIdx.filterMap fun (v, k) =>
-      let may := match wr with
-        | some wm => wm &&& (1 <<< k) != 0
-        | none => true
-      if may then (rootOf v).map (·.1) else none).eraseDups
-    { stale := gs.flatMap fun g => (cx.cells.getD g []).map (·.slot) }
+    -- only cells whose 8-byte word the callee may write through that parameter become stale
+    let wr := cx.writtenOffs.get? callee
+    let stale := args.zipIdx.foldl (fun (acc : List LocalId) (v, pos) =>
+      match rootOf v with
+      | some (g, off?) =>
+        let cm? := wr.bind fun arr => (arr[pos]?).join
+        let gmask? := Validate.shiftMask cm? off?
+        let hit := (cx.cells.getD g []).filterMap fun c =>
+          if Validate.maskOverlaps gmask? c.off c.w.bytes then some c.slot else none
+        acc ++ hit
+      | none => acc) []
+    { stale := stale.eraseDups }
   | _ => {}
 
 abbrev SlotSet := Std.HashSet LocalId
@@ -1203,8 +1321,13 @@ partial def shClobbers (cx : ShadowCx) (xs : List Inst) (acc : SlotSet) : SlotSe
 /-- Of the shadows `und`, the ones read before they are set or made stale on some path
 through `xs` (a conditional branch is followed on its fall-through side, a loop into its
 body); with the ones still undecided at the end and the instructions left to look at.
-Only where reloads go depends on this, never whether a read sees the cell's value. -/
-partial def shWanted (cx : ShadowCx) (xs : List Inst) (und yes : SlotSet) (fuel : Nat) :
+When `need` maps an enclosing label `l` to the shadows required on arrival at `l`, an
+unconditional branch to `l` resolves `und` against `need[l]` rather than leaving it
+undecided across rare exit paths; a backedge `brIf` to a loop label in `loops` likewise
+requires `need[l]`. Only where reloads go depends on this, never whether a read sees
+the cell's value. -/
+partial def shWantedLoop (cx : ShadowCx) (xs : List Inst) (und yes : SlotSet) (fuel : Nat)
+    (need : Std.HashMap String SlotSet := {}) (loops : Std.HashSet String := {}) :
     SlotSet × SlotSet × Nat := Id.run do
   let mut und := und
   let mut yes := yes
@@ -1213,17 +1336,25 @@ partial def shWanted (cx : ShadowCx) (xs : List Inst) (und yes : SlotSet) (fuel 
     if und.isEmpty || fuel == 0 then return (und, yes, fuel)
     fuel := fuel - 1
     match i with
-    | .block _ b | .loop _ b =>
-      let (u, y, f) := shWanted cx b und yes fuel
+    | .block l b | .loop l b =>
+      let (u, y, f) := shWantedLoop cx b und yes fuel (need.erase l) (loops.erase l)
       und := u; yes := y; fuel := f
     | .ite _ t e =>
-      let (ut, yt, f) := shWanted cx t und yes fuel
-      let (ue, ye, f) := shWanted cx e und yt f
+      let (ut, yt, f) := shWantedLoop cx t und yes fuel need loops
+      let (ue, ye, f) := shWantedLoop cx e und yt f need loops
       yes := ye
       und := (ut.union ue).minus yes
       fuel := f
     | .ret _ | .trap .. => return ({}, yes, fuel)
-    | .br _ => return (und, yes, fuel)
+    | .br l =>
+      if let some nl := need.get? l then
+        return ({}, yes.union (und.inter nl), fuel)
+      return (und, yes, fuel)
+    | .brIf _ l =>
+      if loops.contains l then
+        let nl := need.getD l {}
+        yes := yes.union (und.inter nl)
+        und := und.minus nl
     | i =>
       let eff := shEff cx i
       if let some (_, c) := eff.read then
@@ -1233,6 +1364,12 @@ partial def shWanted (cx : ShadowCx) (xs : List Inst) (und yes : SlotSet) (fuel 
       if let some (c, _) := eff.set then und := und.erase c.slot
       for x in eff.stale do und := und.erase x
   return (und, yes, fuel)
+
+def shWanted (cx : ShadowCx) (xs : List Inst) (und yes : SlotSet) (fuel : Nat)
+    (need : Std.HashMap String SlotSet := {}) (loops : Std.HashSet String := {})
+    (after : SlotSet := {}) : SlotSet × SlotSet × Nat :=
+  let (u, y, f) := shWantedLoop cx xs und yes fuel need loops
+  (u, y.union (u.inter after), f)
 
 structure ShSt where
   /-- For each open `block`: the stale shadows of the paths that branch to its end. -/
@@ -1252,8 +1389,8 @@ stale. Where paths meet, a shadow is stale if it is on one of them, unless a rea
 (`shWanted`): then the stale paths reload it before they arrive, so the others pay nothing.
 A loop decides before its body which shadows hold at its head, and its entry and every
 back edge reload those that do not. -/
-partial def shadowWalk (cx : ShadowCx) (all : SlotSet) (xs : List Inst) (st : SlotSet) :
-    StateM ShSt (List Inst × Option SlotSet) := do
+partial def shadowWalk (cx : ShadowCx) (all : SlotSet) (xs : List Inst) (st : SlotSet)
+    (after : SlotSet := {}) : StateM ShSt (List Inst × Option SlotSet) := do
   let cellOf : Std.HashMap LocalId (LocalId × ShadowCell) :=
     cx.cells.fold (fun m g cs => cs.foldl (fun m c => m.insert c.slot (g, c)) m) {}
   let reloads (xs : SlotSet) : List Inst :=
@@ -1283,11 +1420,11 @@ partial def shadowWalk (cx : ShadowCx) (all : SlotSet) (xs : List Inst) (st : Sl
         else pure cur
       -- only a shadow that is stale here or that the block may make stale can arrive stale
       -- at its end: the look ahead is for those (most blocks have none)
-      let cand : SlotSet := if ghost then {} else shClobbers cx b cur
-      let want : SlotSet := if cand.isEmpty then {} else (shWanted cx rest cand {} 400).2.1
       let saved ← get
+      let cand : SlotSet := if ghost then {} else shClobbers cx b cur
+      let want : SlotSet := if cand.isEmpty then {} else (shWanted cx rest cand {} 400 saved.need saved.loops after).2.1
       modify fun s => { s with exits := s.exits.erase l, need := s.need.insert l want }
-      let (b', endSt) ← shadowWalk cx all b cur
+      let (b', endSt) ← shadowWalk cx all b cur (if ghost then {} else want)
       let exits := (← get).exits.get? l
       modify fun s => { s with
         exits := match saved.exits.get? l with | some e => s.exits.insert l e | none => s.exits.erase l
@@ -1312,22 +1449,27 @@ partial def shadowWalk (cx : ShadowCx) (all : SlotSet) (xs : List Inst) (st : Sl
         if wantIn.contains x || (!cur.contains x && !clob.contains x) then h.insert x else h) ({} : SlotSet)
       out := out ++ (reloads (cur.inter head)).toArray
       let saved ← get
+      let wantOut := (shWanted cx rest all {} 400 saved.need saved.loops after).2.1
       modify fun s => { s with need := s.need.insert l head, loops := s.loops.insert l,
                                heads := s.heads ++ ((head.toList.mergeSort (· ≤ ·)).map (l, ·)).toArray }
-      let (b', endSt) ← shadowWalk cx all b (all.minus head)
+      let (b', endSt) ← shadowWalk cx all b (all.minus head) wantOut
       modify fun s => { s with
         loops := if saved.loops.contains l then s.loops else s.loops.erase l
         need := match saved.need.get? l with | some e => s.need.insert l e | none => s.need.erase l }
       out := out.push (.loop l b')
       st := endSt
     | .ite c t e =>
-      let (t', a) ← shadowWalk cx all t cur
-      let (e', b) ← shadowWalk cx all e cur
+      let ss0 ← get
+      let candIte := shClobbers cx t (shClobbers cx e cur)
+      let wantIte := if candIte.isEmpty then {} else (shWanted cx rest candIte {} 400 ss0.need ss0.loops after).2.1
+      let (t', a) ← shadowWalk cx all t cur wantIte
+      let (e', b) ← shadowWalk cx all e cur wantIte
       match a, b with
       | some a, some b =>
         let onlyT := a.minus b
         let onlyE := b.minus a
-        let want := if onlyT.isEmpty && onlyE.isEmpty then {} else (shWanted cx rest (onlyT.union onlyE) {} 400).2.1
+        let ss ← get
+        let want := if onlyT.isEmpty && onlyE.isEmpty then {} else (shWanted cx rest (onlyT.union onlyE) {} 400 ss.need ss.loops after).2.1
         out := out.push (.ite c (t' ++ reloads (onlyT.inter want)) (e' ++ reloads (onlyE.inter want)))
         st := some ((a.union b).minus want)
       | a, b =>
@@ -1378,6 +1520,23 @@ partial def shadowWalk (cx : ShadowCx) (all : SlotSet) (xs : List Inst) (st : Sl
       if live then st := some cur
   return (out.toList, st)
 
+/-- Collect `(root, offset, bits)` cells read inside loops for qualifying stack buffers. -/
+partial def collectLoopReads (size : Std.HashMap LocalId Nat)
+    (root : Std.HashMap LocalId (LocalId × Option Nat)) (inL : Bool) (xs : List Inst)
+    (acc : Std.HashSet (LocalId × Nat × Nat)) : Std.HashSet (LocalId × Nat × Nat) :=
+  xs.foldl (fun acc i => match i with
+    | .load _ w { base := .local x, index := none, offset, .. } =>
+      if !inL then acc else
+      match root.get? x with
+      | some (g, some k) =>
+        let off := k + offset
+        if off + w.bytes ≤ size.getD g 0 then acc.insert (g, off, w.bits) else acc
+      | _ => acc
+    | .block _ b => collectLoopReads size root inL b acc
+    | .loop _ b => collectLoopReads size root true b acc
+    | .ite _ t e => collectLoopReads size root inL e (collectLoopReads size root inL t acc)
+    | _ => acc) acc
+
 /-- Give every fixed-offset scalar loaded from a qualifying stack buffer a shadow local;
 with the certificate for the translation validator: each shadow with its buffer, offset
 and width (as `promoteCert`), and the loops at whose head each shadow holds its cell's
@@ -1387,34 +1546,33 @@ def shadowCert (ps : ParamSets) (f : Func) :
   let (size, root) := shadowRoots ps.kept f
   if size.isEmpty then return (f, [], [])
   let ix := LocalIx.of f
-  -- the cells: every in-range fixed-offset scalar load, by buffer, offset and width
+  -- the cells: every in-range fixed-offset scalar load (plus `.ptr` handles on multi-field
+  -- records `size > 8` so handle fields stay in registers across `uint8_t *` byte stores,
+  -- while bare 8-byte `var b = Bytes()` slots like `HashMap.rebuild`'s `c` keep C noalias)
   let mut seen : Std.HashMap (LocalId × Nat × Nat) (Option VTy) := {}
+  let mut loadCounts : Std.HashMap (LocalId × Nat × Nat) Nat := {}
+  let mut fieldCounts : Std.HashMap LocalId Nat := {}
   let mut order : Array (LocalId × Nat × W) := #[]
+  let loopReads := collectLoopReads size root false f.body {}
   for i in allInsts f.body #[] do
     let .load d w { base := .local x, index := none, offset, .. } := i | continue
     let some (g, some k) := root.get? x | continue
     let off := k + offset
     unless off + w.bytes ≤ size.getD g 0 do continue
     let some ty := (ix.findLocal? d).map (·.ty) | continue
-    -- a handle stays in its cell: a C compiler knows that a pointer it has just loaded
-    -- from a stack slot whose address it never gave away is not a `restrict` parameter's
-    -- object, and loses that for a local that merges several definitions (measured:
-    -- `HashMap.rebuild` reloaded `this.ctrl` in its loop, +3% instructions per insertion)
-    if ty == .ptr then continue
+    if ty == .ptr && w != .w64 then continue
     let key := (g, off, w.bits)
+    loadCounts := loadCounts.insert key (loadCounts.getD key 0 + 1)
     match seen.get? key with
     | none =>
       seen := seen.insert key (some ty)
+      fieldCounts := fieldCounts.insert g (fieldCounts.getD g 0 + 1)
       order := order.push (g, off, w)
     | some (some ty') => if ty' != ty then seen := seen.insert key none
     | some none => pure ()
-  -- Only a cell this function itself stores to (a scalar store of exactly the cell) is
-  -- worth a shadow: that is where memory costs, a load that waits for the store before it
-  -- (a counter written at the end of one inlined operation and read at the start of the
-  -- next). A cell only callees write is loaded after each of them either way, and a C
-  -- compiler already merges repeated loads of it: shadows of every limb of every
-  -- big-integer temporary (2,400 in one function of lib/crypto/bls12381.clv) made the
-  -- compiler 30% slower on that file for nothing.
+  -- Only a cell this function itself stores to, a multi-read `.ptr` handle field, or a
+  -- loop-read field of a small record (`<= 8` fields, `<= 64` bytes) is shadowed: that keeps
+  -- loop invariants (`HashMap.mode/k0/k1`) in registers without 2,400 limb shadows in big-int code.
   let mut storedTo : Std.HashSet (LocalId × Nat × Nat) := {}
   for i in allInsts f.body #[] do
     let .store w { base := .local x, index := none, offset, .. } v := i | continue
@@ -1430,16 +1588,17 @@ def shadowCert (ps : ParamSets) (f : Func) :
   let mut cells : Std.HashMap LocalId (List ShadowCell) := {}
   let mut cert : List (LocalId × LocalId × Nat × W) := []
   for (g, off, w) in order do
-    unless storedTo.contains (g, off, w.bits) do continue
-    -- a cell loaded at two types (a handle and a word) stays in memory
     let some (some ty) := seen.get? (g, off, w.bits) | continue
+    let smallLoop := size.getD g 0 ≤ 64 && fieldCounts.getD g 0 ≤ 8 && loopReads.contains (g, off, w.bits)
+    unless storedTo.contains (g, off, w.bits) ||
+      (ty == .ptr && loadCounts.getD (g, off, w.bits) 0 ≥ 2) || smallLoop do continue
     locals := locals ++ [({ id := next, name := s!"field_{off}", ty, mutable := true } : Local)]
     cells := cells.insert g (cells.getD g [] ++ [{ off, w, ty, slot := next }])
     cert := cert ++ [(next, g, off, w)]
     next := next + 1
   if cells.isEmpty then return (f, [], [])
   let all : SlotSet := cert.foldl (fun s (x, _, _, _) => s.insert x) {}
-  let ((body, _), st) := (shadowWalk { root, cells, tys := ix, written := ps.written } all f.body all).run {}
+  let ((body, _), st) := (shadowWalk { root, cells, tys := ix, writtenOffs := ps.writtenOffs } all f.body all).run {}
   return ({ f with locals, body }, cert, st.heads.toList)
 
 /-! ## If-conversion (wasm)
@@ -1813,7 +1972,10 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let facts : Facts := { boolSelect := wasm, useFacts := opts.on "facts" }
   -- `--opt-off fold` skips the folding passes (SPEC-v2 §7.2)
   let foldFunc := fun (facts : Facts) (f : Func) =>
-    if opts.on "fold" then foldFuncAlways facts f else ((f, []), [])
+    if opts.on "fold" then
+      let facts := if opts.on "shadow" then { facts with roots := (shadowRoots kept.kept f).2 } else facts
+      foldFuncAlways facts f
+    else ((f, []), [])
   -- `inline fun`s and `requires` wrappers first, so that everything below sees their bodies
   -- (always: `--opt-off inline` turns off only the heuristic inliner below)
   -- the inputs the validator compares the result with (SPEC-v3 §6.12): before inlining,
@@ -1856,7 +2018,7 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let f := prune f
   let f := if opts.on "fold" then dropZeroFills f else f
   let ls := l1 ++ l2 ++ ll ++ l3
-  let tv := if opts.validate then [Validate.verdict pre0 pre f { cert, linSites, module := some m, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, shadows, shadowHeads } opts.tvLog] else []
+  let tv := if opts.validate then [Validate.verdict pre0 pre f { cert, linSites, module := some m, inlAlways, inlBody, kept := vkept.kept, written := vkept.written, writtenOffs := vkept.writtenOffs, shadows, shadowHeads } opts.tvLog] else []
   let tvRejected := tv.any fun v => !v.ok || !v.inlining
   if tvRejected && !opts.tvStrict then
     return (((pre0, []), { errors := lg.errors, tv }), sites)

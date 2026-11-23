@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Clever.Flow.Atomic
 import Clever.Flow.Locked
 import Clever.Flow.IR
+import Clever.Flow.Validate
 import Clever.Prim.Hw
 
 /-!
@@ -115,12 +116,15 @@ def declare (t : VTy) (name : String) : String :=
   | .ptr => "uint8_t *" ++ name
   | t => vTy t ++ " " ++ name
 
-/-- A pointer parameter (SPEC-v1 §3.4): always `restrict`, and `const` for a `&` borrow.
+/-- A pointer parameter (SPEC-v1 §3.4): always `restrict`, `const` for a `&` borrow, and
+`CLV_NOESC` on non-exported functions for parameters that never escape (`Validate.keptParams`).
 `restrict` is licensed by the ownership rule inside Clever (tested) and is a host
 obligation at exports (assumed); see the ABI comment. -/
-def declareParam (t : VTy) (name : String) (readOnly : Bool) : String :=
+def declareParam (t : VTy) (name : String) (readOnly : Bool) (noEscape : Bool := false) :
+    String :=
   match t with
-  | .ptr => (if readOnly then "const " else "") ++ "uint8_t *restrict " ++ name
+  | .ptr => (if readOnly then "const " else "") ++ "uint8_t *restrict " ++
+      (if noEscape then "CLV_NOESC " else "") ++ name
   | t => declare t name
 
 /-- Short tag used in generated struct names. -/
@@ -254,6 +258,8 @@ structure MCtx where
   mayTrap : Std.HashMap String Unit := {}
   /-- `-g`: the file of the `#line` directives (`HostOpts.debugFile`). -/
   debugFile : Option String := none
+  /-- Bitmask of parameters that do not escape (`Validate.keptParams`), per function name. -/
+  noEsc : Std.HashMap String Nat := {}
 
 structure PState where
   out       : Array String := #[]
@@ -360,7 +366,7 @@ def expectDst (fc : FCtx) (id : LocalId) (t : VTy) (what : String) : M String :=
 wrap-around, so the literal always fits in 64 bits (a constant beyond the array only occurs
 in an access that never executes, see `Flow.Addr`). -/
 def addrExpr (fc : FCtx) (a : Addr) : M String := do
-  let base ← match a.base with
+  let mut base ← match a.base with
     | .local id => do
       let l ← localOf fc id
       unless l.ty == .ptr do
@@ -398,6 +404,12 @@ def addrExpr (fc : FCtx) (a : Addr) : M String := do
           else
             terms := terms ++ [s!"(size_t){i} * {a.scale}u"]
         | _, _ =>
+          -- `Buf` payload starts at offset 32 (`Heap.offData`): split `({base} + 32u)` first
+          -- so header reads (`[0..32)`) and payload indexing share the clean base form. Every
+          -- `Buf` including the empty block has size >= 32 bytes, so `base + 32u` is valid.
+          if off ≥ 32 then
+            base := s!"({base} + 32u)"
+            off := off - 32
           terms := terms ++ [if a.scale == 1 then s!"(size_t){i}" else s!"(size_t){i} * {a.scale}u"]
   off := off % 2 ^ 64
   if off != 0 then terms := terms ++ [s!"{off}u"]
@@ -594,7 +606,7 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       -- a pointer slot of a `par for` context block (IR.lean, *Typing rules*)
       unless w == .w64 do
         fail s!"C backend: function {fc.fname}: load {w} into pointer {lname l}"
-      emit s!"{ind}{lname l} = (uint8_t *)(__UINTPTR_TYPE__)clv_ld64({← addrExpr fc a});"
+      emit s!"{ind}{lname l} = clv_ldptr({← addrExpr fc a});"
     | _ => fail s!"C backend: function {fc.fname}: load into vector {lname l}"
   | .store w a v => do
     match ← opndTy fc v with
@@ -607,7 +619,7 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
     | .ptr =>
       unless w == .w64 do
         fail s!"C backend: function {fc.fname}: store {w} of a pointer"
-      emit s!"{ind}clv_st64({← addrExpr fc a}, (uint64_t)(__UINTPTR_TYPE__)({← plain fc v}));"
+      emit s!"{ind}clv_stptr({← addrExpr fc a}, {← plain fc v});"
     | _ => fail s!"C backend: function {fc.fname}: store of a vector"
   | .memcpy dst src size => do
     let d ← addrExpr fc dst
@@ -826,11 +838,12 @@ def mayFallOff (is : List Inst) : Bool :=
   | some (.ret _) | some (.trap ..) | some (.br _) => false
   | _ => true
 
-/-- C prototype of a function. -/
-def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local) :
-    Except String String := do
-  let ps ← f.params.mapM fun id => match locals.get? id with
-    | some l => .ok (declareParam l.ty (lname l) (f.readOnly.contains id))
+/-- C prototype of a function. `noEsc` has bit `k` set when parameter `k` never escapes. -/
+def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
+    (noEsc : Nat := 0) : Except String String := do
+  let ps ← (f.params.zipIdx).mapM fun (id, k) => match locals.get? id with
+    | some l => .ok (declareParam l.ty (lname l) (f.readOnly.contains id)
+        (noEsc &&& (1 <<< k) != 0))
     | none => .error s!"C backend: function {f.name}: parameter {id} is not a declared local"
   let ps := if ps.isEmpty then "void" else ", ".intercalate ps
   return s!"{retTyName f.results} {cname}({ps})"
@@ -884,7 +897,7 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
     if !f.results.isEmpty && mayFallOff f.body then
       emit "  __builtin_trap(); /* unreachable: fell off the end */"
   let ((), st) ← body.run {}
-  let sig ← signature cname f locals
+  let sig ← signature cname f locals (mc.noEsc.getD f.name 0)
   let (reads, writes) := usesDefs f.body
   let readSet : Std.HashMap LocalId Unit := reads.foldl (fun m i => m.insert i ()) {}
   let writeSet : Std.HashMap LocalId Unit := writes.foldl (fun m i => m.insert i ()) {}
@@ -927,6 +940,38 @@ def heapPrelude (m : Flow.Module) : List String :=
   [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++
     (heapRuntime.splitOn "\n") ++ [""]
 
+def noescDefs : List String := [
+  "#if defined(__has_attribute)",
+  "#if __has_attribute(noescape)",
+  "#define CLV_NOESC __attribute__((noescape))",
+  "#endif",
+  "#if __has_attribute(cold)",
+  "#define CLV_COLD __attribute__((cold))",
+  "#endif",
+  "#if __has_attribute(noinline)",
+  "#define CLV_NOINLINE __attribute__((noinline))",
+  "#endif",
+  "#endif",
+  "#ifndef CLV_NOESC",
+  "#define CLV_NOESC",
+  "#endif",
+  "#ifndef CLV_COLD",
+  "#define CLV_COLD",
+  "#endif",
+  "#ifndef CLV_NOINLINE",
+  "#define CLV_NOINLINE",
+  "#endif",
+  ""]
+
+def ptrAccessDefs : List String := [
+  "#if defined(UINTPTR_MAX) && defined(UINT64_MAX) && UINTPTR_MAX == UINT64_MAX",
+  "static inline __attribute__((unused)) uint8_t *clv_ldptr(const uint8_t *p) { uint8_t *v; __builtin_memcpy(&v, p, 8); return v; }",
+  "static inline __attribute__((unused)) void clv_stptr(uint8_t *p, uint8_t *v) { __builtin_memcpy(p, &v, 8); }",
+  "#else",
+  "static inline __attribute__((unused)) uint8_t *clv_ldptr(const uint8_t *p) { uint64_t v; __builtin_memcpy(&v, p, 8); return (uint8_t *)(__UINTPTR_TYPE__)v; }",
+  "static inline __attribute__((unused)) void clv_stptr(uint8_t *p, uint8_t *v) { uint64_t u = (uint64_t)(__UINTPTR_TYPE__)v; __builtin_memcpy(p, &u, 8); }",
+  "#endif"]
+
 def runtimePrelude : List String := [
   "#include <stdint.h>",
   "#include <stdbool.h>",
@@ -941,7 +986,7 @@ def runtimePrelude : List String := [
   "",
   "__extension__ typedef unsigned __int128 clv_u128;",
   "__extension__ typedef __int128 clv_i128;",
-  "",
+  ""] ++ noescDefs ++ [
   "static inline __attribute__((unused)) bool clv_ld1(const uint8_t *p) { return *p != 0; }",
   "static inline __attribute__((unused)) uint8_t clv_ld8(const uint8_t *p) { return *p; }",
   "static inline __attribute__((unused)) uint16_t clv_ld16(const uint8_t *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }",
@@ -953,8 +998,7 @@ def runtimePrelude : List String := [
   "static inline __attribute__((unused)) void clv_st16(uint8_t *p, uint16_t v) { __builtin_memcpy(p, &v, 2); }",
   "static inline __attribute__((unused)) void clv_st32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }",
   "static inline __attribute__((unused)) void clv_st64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }",
-  "static inline __attribute__((unused)) void clv_st128(uint8_t *p, clv_u128 v) { __builtin_memcpy(p, &v, 16); }",
-  ""]
+  "static inline __attribute__((unused)) void clv_st128(uint8_t *p, clv_u128 v) { __builtin_memcpy(p, &v, 16); }"] ++ ptrAccessDefs ++ [""]
 
 /-- Prelude of a `wasm32` translation unit: freestanding headers, the memory helpers without
 the 128-bit ones, and `memcpy` / `memmove` / `memset`. clang calls these for every
@@ -968,7 +1012,7 @@ def wasm32Prelude : List String := [
   "#if !defined(__wasm32__)",
   "#error \"Clever wasm32 C: compile with clang --target=wasm32 (see clever wasm)\"",
   "#endif",
-  "",
+  ""] ++ noescDefs ++ [
   "static inline __attribute__((unused)) bool clv_ld1(const uint8_t *p) { return *p != 0; }",
   "static inline __attribute__((unused)) uint8_t clv_ld8(const uint8_t *p) { return *p; }",
   "static inline __attribute__((unused)) uint16_t clv_ld16(const uint8_t *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }",
@@ -978,8 +1022,7 @@ def wasm32Prelude : List String := [
   "static inline __attribute__((unused)) void clv_st8(uint8_t *p, uint8_t v) { *p = v; }",
   "static inline __attribute__((unused)) void clv_st16(uint8_t *p, uint16_t v) { __builtin_memcpy(p, &v, 2); }",
   "static inline __attribute__((unused)) void clv_st32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }",
-  "static inline __attribute__((unused)) void clv_st64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }",
-  "",
+  "static inline __attribute__((unused)) void clv_st64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }"] ++ ptrAccessDefs ++ [
   "/* mulhi_u i64: high 64 bits of the 128-bit product, from four 32x32->64-bit multiplies.",
   "   The empty asm hides one half from LLVM, which would otherwise fold the expansion back",
   "   into an i128 multiply that wasm32 can only do by calling the runtime helper __multi3. */",
@@ -1408,9 +1451,15 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let fidx : Std.HashMap String Nat := m.funcs.zipIdx.foldl (fun h (f, k) => h.insert f.name k) {}
   let dataAlign : Std.HashMap String Nat :=
     m.datas.foldl (fun h d => h.insert d.name (nextPow2 (max d.align 1))) {}
+  let kept := Clever.Flow.Validate.keptParams m
+  let noEsc : Std.HashMap String Nat := m.funcs.foldl (fun acc f =>
+    if f.export_.isSome then acc
+    else
+      let mask := (1 <<< f.params.length) - 1
+      acc.insert f.name (mask - (kept.getD f.name mask &&& mask))) {}
   let mc : MCtx := { funcs, imports, datas, dataAlign, wasm, debugFile := host.debugFile,
                      count := if count then some fidx else none,
-                     trapRet := host.trapReturn, mayTrap }
+                     trapRet := host.trapReturn, mayTrap, noEsc }
   -- structs for multi-result functions / imports
   let multi := (m.funcs.map (·.results) ++ m.imports.map (·.results)).filter (·.length ≥ 2)
   let mut structNames : List String := []
@@ -1427,7 +1476,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   for f in m.funcs do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
-    let sig ← signature cname f locals
+    let sig ← signature cname f locals (noEsc.getD f.name 0)
     match f.export_ with
     | some e =>
       if wasm then
@@ -1440,9 +1489,10 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
       -- would pass vectors through the ABI and hide them from the caller's schedule
       let isVec (t : VTy) : Bool := t matches .vec ..
+      let coldAttr := if f.name == Heap.reserveFn then " CLV_COLD" else ""
       if f.results.any isVec || f.paramTys.any isVec then
-        protos := protos ++ ["static inline " ++ sig ++ " __attribute__((unused, always_inline));"]
-      else protos := protos ++ ["static " ++ sig ++ " __attribute__((unused));"]
+        protos := protos ++ ["static inline " ++ sig ++ " __attribute__((unused, always_inline))" ++ coldAttr ++ ";"]
+      else protos := protos ++ ["static " ++ sig ++ " __attribute__((unused))" ++ coldAttr ++ ";"]
   let importSig (im : Import) (cname : String) : String :=
     let ps := if im.params.isEmpty then "void"
       else ", ".intercalate (im.params.zipIdx.map fun (t, k) => declare t s!"a{k}")
@@ -1484,11 +1534,11 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     let pnames := f.params.map fun k => ((locals.get? k).map lname).getD "0"
     if let (false, some body) := (wasm, (Atomic.cBody? f.name pnames).orElse fun _ => Locked.cBody? f.name pnames) then
       -- an operation of `Atomic<T>` (SPEC-v3 §10.12): the C11 builtin, on every native build
-      let sig ← signature cname f locals
+      let sig ← signature cname f locals (noEsc.getD f.name 0)
       bodies := bodies ++ [s!"/* Flow function {f.name}: one atomic step (SPEC-v3 §10.12) */",
         sig ++ " {", "  " ++ body, "}", ""]
     else if let (true, some call0) := (tasksPar, rtCall) then
-      let sig ← signature cname f locals
+      let sig ← signature cname f locals (noEsc.getD f.name 0)
       let key := match f.params[1]? with
         | some k => ((locals.get? k).map lname).getD "0"
         | none => "0"
@@ -1503,8 +1553,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     else if tasksPar && f.name == "clv$sched$run" then
       let some (dname, _) := funcs.get? "clv$dispatch" | throw "C backend: a scheduler without `clv$dispatch`"
       let simName := cname ++ "_sim"
-      let simSig ← signature simName f locals
-      let sig ← signature cname f locals
+      let simSig ← signature simName f locals (noEsc.getD f.name 0)
+      let sig ← signature cname f locals (noEsc.getD f.name 0)
       let some sp := f.params.head? | throw "C backend: `clv$sched$run` without a parameter"
       let some sl := locals.get? sp | throw "C backend: internal error"
       bodies := bodies ++ ["static " ++ simSig ++ " __attribute__((unused));"] ++

@@ -116,9 +116,12 @@ def CowKill.hits (k : CowKill) (key : CowKey) : Bool := k.top || k.keys.any (cow
 
 /-- A function's copy-on-write summary (above). Keys start with a parameter name. -/
 structure CowSum where
-  top : Bool := false
-  kills : List CowKey := []
-  est : List CowKey := []
+  top    : Bool := false
+  kills  : List CowKey := []
+  est    : List CowKey := []
+  /-- Parts of a returned value guaranteed unique or empty (`[]` for a whole `Buf`, `["ctrl"]`
+  for a record field). -/
+  retEst : List CowKey := []
   deriving Inhabited
 
 structure Ctx where
@@ -190,6 +193,10 @@ structure Ctx where
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
   place is added (`none`: outside every statement, none is added at all). -/
   cowPoison : Option CowKill := none
+  /-- Parameter chains known unique/empty on entry of this function (`cowSpecialize`). -/
+  cowEntries : List CowKey := []
+  /-- Allow generating `$cow` specialized clones (disabled only if the specialization budget empties). -/
+  cowSpecOn : Bool := true
 
 mutual
 /-- Does a `break` in these statements (or their expression blocks) leave the loop whose body
@@ -287,6 +294,8 @@ structure St where
   vcFields : Std.HashMap String Operand := {}
   /-- The `Buf` places whose block is unique or empty here (copy-on-write facts). -/
   cowFacts : List CowKey := []
+  /-- Requested `(calleeName, cowEntries, specName)` specializations discovered while lowering. -/
+  cowRequests : Array (String × List CowKey × String) := #[]
 
 abbrev M := ReaderT Ctx (StateT St (Except String))
 
@@ -983,6 +992,19 @@ def selfCopy? (p : Core.Place) (v : Core.Expr) : Option (String × List (Nat × 
     | _ => none
   | _ => none
 
+/-- Unwrap a block-with-no-stmts around a record literal, returning `(recordName, (fieldDef, expr))`. -/
+def cowRecFields (env : RecordEnv) (e : Core.Expr) :
+    Option (String × List (Core.FieldDef × Core.Expr)) :=
+  let body := match e with
+    | .block _ [] r => r
+    | _ => e
+  match body with
+  | .record _ rname fields =>
+    match env.find? rname with
+    | some d => if d.fields.length == fields.length then some (rname, d.fields.zip fields) else none
+    | none => none
+  | _ => none
+
 /-- Operations that neither share nor replace the blocks of their places (a write makes a
 block unique, growth replaces it by a unique one). -/
 def cowKeeps : Core.SliceOp → Bool
@@ -993,6 +1015,34 @@ def cowKeeps : Core.SliceOp → Bool
 
 /-- The parameters and the summary of a callee, when known. -/
 abbrev CowLook := String → Option (List Core.Param × CowSum)
+
+/-- Sub-paths within an expression guaranteed to hold a freshly unique or empty `Buf` (`[]` for a
+whole buffer, `["ctrl"]` for a field). -/
+partial def cowExprRetEst (look : CowLook) (env : RecordEnv) : Core.Expr → List CowKey
+  | .sliceOp _ _ op [] _ _ =>
+    if op matches .bufNew | .bufWithCap | .bufZeros then [[]] else []
+  | .call _ _ g _ => match look g with
+    | some (_, s) => s.retEst
+    | none => []
+  | .ite _ _ t f =>
+    let rt := cowExprRetEst look env t
+    let rf := cowExprRetEst look env f
+    rt.filter rf.contains
+  | .block _ [] r => cowExprRetEst look env r
+  | .record _ rname fields =>
+    match env.find? rname with
+    | some d =>
+      if d.fields.length != fields.length then [] else
+      (d.fields.zip fields).flatMap fun (fd, fe) =>
+        (cowExprRetEst look env fe).map (fd.name :: ·)
+    | none => []
+  | _ => []
+
+/-- Count how many times variable `n` appears in `e` (`Expr` / `Place` tree). -/
+partial def cowVarUses (n : String) (e : Core.Expr) : Nat :=
+  Core.foldExpr (fun acc x => match x with
+    | .var _ m _ => if m == n then acc + 1 else acc
+    | _ => acc) 0 e
 
 mutual
 /-- The kill set of evaluating `e`, added to `acc`. -/
@@ -1089,6 +1139,95 @@ partial def cowS (look : CowLook) (acc : CowKill) : Core.Stmt → CowKill
   | .brk _ => acc
 end
 
+/-- `cowS` with environment and known-unique chains `u`: handles whole-record assignments whose
+`Buf` fields are freshly unique (`bufNew`) or uniquely moved (`.own` of `vn ∈ u`) and scalar fields
+without killing the record's unique buffer fields. Also returns the keys established unique (`adds`)
+and those kept unique by this assignment (`keeps`). -/
+partial def cowAssignInfo (env : RecordEnv) (look : CowLook) (u : List CowKey)
+    (p : Core.Place) (v : Core.Expr) : Option (CowKill × List CowKey) := do
+  let c ← cowChainP p
+  let .record pr := p.ty | none
+  let (rname, fds) ← cowRecFields env v
+  guard (rname == pr)
+  -- Require every field to be either scalar or `Buf` so no nested aggregate buffer is missed.
+  guard (fds.all fun (fd, _) => fd.ty.isScalar || fd.ty.isBuf)
+  let exprUses := fds.map (·.2)
+  let totalUses (vn : String) : Nat := exprUses.foldl (fun a e => a + cowVarUses vn e) 0
+  let fieldChain? (e : Core.Expr) : Option CowKey :=
+    let e := match e with | .block _ [] x => x | _ => e
+    match e with
+    | .sliceOp _ _ .bufShare [arg] [] _ => cowChainP arg
+    | _ => cowChainE e
+  let mut ks : CowKill := {}
+  let mut estFields : List CowKey := []
+  for ((fd, fe), idx) in fds.zipIdx do
+    if fe.ty.isScalar then
+      ks := cowE look ks fe
+    else
+      let otherKills : CowKill := fds.zipIdx.foldl (fun k ((_, fe'), j) =>
+        if j == idx then k else cowE look k fe') ({} : CowKill)
+      let selfChain := c ++ [fd.name]
+      let uniqueBuf : Bool :=
+        (cowExprRetEst look env fe).contains [] ||
+        (fieldChain? fe == some selfChain && u.contains selfChain &&
+          !otherKills.top && !otherKills.hits selfChain) ||
+        match fe with
+        | .var _ vn .own =>
+          u.contains [vn] && totalUses vn == 1 && !cowRelated c [vn]
+        | _ => false
+      if uniqueBuf then
+        estFields := selfChain :: estFields
+      else
+        ks := ks.add selfChain
+        ks := cowE look ks fe
+  return (ks, estFields)
+
+/-- Whole-`Buf` assignment `p = v` where `v` yields a fresh unique buffer or uniquely moved
+`Buf` local without aliasing `p`'s enclosing path. -/
+partial def cowBufAssign (look : CowLook) (env : RecordEnv) (u : List CowKey)
+    (p : Core.Place) (v : Core.Expr) : Option (CowKill × List CowKey) := do
+  guard p.ty.isBuf
+  let c ← cowChainP p
+  let fresh := (cowExprRetEst look env v).contains [] ||
+    match v with
+    | .var _ vn .own => u.contains [vn] && !cowRelated c [vn]
+    | _ => false
+  guard fresh
+  let kv := cowE look {} v
+  guard (!kv.top)
+  let kp := cowPl look {} p
+  guard (!kp.top && !kp.hits c)
+  return (kv.union kp, [c])
+
+/-- Kill set of a statement list, accounting for `cowAssignInfo` (for `cowScope` / loops). -/
+partial def cowSWith (env : RecordEnv) (look : CowLook) (u : List CowKey)
+    (acc : CowKill) : Core.Stmt → CowKill
+  | s@(.assign _ p v) =>
+    if (selfCopy? p v).isSome then cowS look acc s else
+    match cowAssignInfo env look u p v with
+    | some (ks, _) => ks.union acc
+    | none => match cowBufAssign look env u p v with
+      | some (ks, _) => ks.union acc
+      | none => cowS look acc s
+  | .forRange _ v _ lo hi body =>
+    body.foldl (cowSWith env look u) (cowE look (cowE look (acc.add [v]) lo) hi)
+  | .while _ c m body =>
+    let acc := cowE look acc c
+    let acc := match m with
+      | some m => cowE look acc m
+      | none => acc
+    body.foldl (cowSWith env look u) acc
+  | .expr _ (.block _ ss r) => cowE look (ss.foldl (cowSWith env look u) acc) r
+  | .expr _ (.ite _ c t e) =>
+    let ks := cowE look acc c
+    let ks := match t with
+      | .block _ ts tr => cowE look (ts.foldl (cowSWith env look u) ks) tr
+      | t => cowE look ks t
+    match e with
+      | .block _ es er => cowE look (es.foldl (cowSWith env look u) ks) er
+      | e => cowE look ks e
+  | s => cowS look acc s
+
 mutual
 /-- Does `s` contain a `return`? -/
 partial def cowRetS : Core.Stmt → Bool
@@ -1117,10 +1256,21 @@ partial def cowWriteChain : Core.Place → Option CowKey
   | .field _ b .. => cowWriteChain b
   | _ => none
 
-/-- The keys a top-level statement leaves unique when it completes (none for one whose
-writes may not all happen: branches, loops). -/
-def cowAdds (look : CowLook) : Core.Stmt → List CowKey
-  | .assign _ p _ => (cowWriteChain p).toList
+/-- The keys a non-branching statement establishes as unique upon completion. -/
+def cowAdds (env : RecordEnv) (look : CowLook) (u : List CowKey) : Core.Stmt → List CowKey
+  | .let _ n ty _ e =>
+    let es := cowExprRetEst look env e
+    let moveEs := match e with
+      | .var _ vn .own => if u.contains [vn] && ty.isBuf then [[]] else []
+      | _ => []
+    (es ++ moveEs).eraseDups.map fun k => n :: k
+  | .assign _ p v =>
+    if (selfCopy? p v).isSome then [] else
+    match cowAssignInfo env look u p v with
+    | some (_, es) => es
+    | none => match cowBufAssign look env u p v with
+      | some (_, es) => es
+      | none => (cowWriteChain p).toList
   | .expr _ (.call _ _ g args) => match look g with
     | some (ps, sum) =>
       (ps.zip args).flatMap fun (q, a) => match a with
@@ -1136,37 +1286,180 @@ def cowAdds (look : CowLook) : Core.Stmt → List CowKey
     | _ => []
   | _ => []
 
+/-- Subset of `cowAdds env look u s` that holds upon completion of `s` (even when `ks` killed
+old shadowed/rebound values before evaluating `s`, as in `.let`, `.call`, or `cowAssignInfo`). -/
+def cowAddsKeep (env : RecordEnv) (look : CowLook) (u : List CowKey)
+    (s : Core.Stmt) (ks : CowKill) : List CowKey :=
+  let adds := cowAdds env look u s
+  match s with
+  | .let .. | .expr _ (.call ..) => if ks.top then [] else adds
+  | .assign _ p v =>
+    if (cowAssignInfo env look u p v).isSome || (cowBufAssign look env u p v).isSome then
+      (if ks.top then [] else adds)
+    else adds.filter (!ks.hits ·)
+  | _ => adds.filter (!ks.hits ·)
+
+/-- Forward walk of statements for `cowSummary`: returns
+`(uOut, retEsts, bad, returns)`:
+* `uOut` holds the keys guaranteed unique if control falls through the statements;
+* `retEsts` intersects `u` at every explicit `return` inside (with `retExpr` resolved at `return e`);
+* `bad` collects every key whose uniqueness may be lost at any point;
+* `returned` is true when control ends in `ret` or `unreachable` on every path. -/
+partial def cowWalkStmts (env : RecordEnv) (look : CowLook) (u0 : List CowKey) (ss : List Core.Stmt) :
+    List CowKey × Option (List CowKey) × CowKill × Bool := Id.run do
+  let mut u := u0
+  let mut retCap : Option (List CowKey) := none
+  let mut bad : CowKill := {}
+  let mut returned := false
+  let addRetCap (cap : Option (List CowKey)) (vals : List CowKey) : Option (List CowKey) :=
+    some (match cap with | some c => c.filter vals.contains | none => vals)
+  let intersectU (a b : List CowKey) : List CowKey := a.filter b.contains
+  for s in ss do
+    if returned then break
+    match s with
+    | .ret _ e =>
+      let kr := cowE look {} e
+      bad := bad.union kr
+      u := u.filter (!kr.hits ·)
+      retCap := addRetCap retCap u
+      returned := true
+    | .expr _ (.ite _ c t e) =>
+      let kc := cowE look {} c
+      bad := bad.union kc
+      u := u.filter (!kc.hits ·)
+      let walkArm (arm : Core.Expr) :
+          List CowKey × Option (List CowKey) × CowKill × Bool :=
+        match arm with
+        | .block _ bs br =>
+          let (ub, rc, bb, retb) := cowWalkStmts env look u bs
+          if retb then (ub, rc, bb, true)
+          else
+            let kr := cowE look {} br
+            (ub.filter (!kr.hits ·), rc, bb.union kr, false)
+        | e =>
+          let ke := cowE look {} e
+          (u.filter (!ke.hits ·), none, ke, false)
+      let (ut, rt, bt, rett) := walkArm t
+      let (ue, re, be, rete) := walkArm e
+      bad := bad.union (bt.union be)
+      if let some r := rt then retCap := addRetCap retCap r
+      if let some r := re then retCap := addRetCap retCap r
+      if rett && rete then
+        u := []
+        returned := true
+      else if rett then
+        u := ue
+      else if rete then
+        u := ut
+      else
+        u := intersectU ut ue
+    | .expr _ (.block _ bs br) =>
+      let (ub, rc, bb, retb) := cowWalkStmts env look u bs
+      bad := bad.union bb
+      if let some r := rc then retCap := addRetCap retCap r
+      if retb then
+        u := []
+        returned := true
+      else
+        let kr := cowE look {} br
+        bad := bad.union kr
+        u := ub.filter (!kr.hits ·)
+    | _ =>
+      let u0 := u
+      let ks := cowSWith env look u0 {} s
+      let kept := cowAddsKeep env look u0 s ks
+      bad := bad.union ks
+      u := (u.filter (!ks.hits ·)) ++ kept
+      if cowRetS s then
+        -- Any nested `return` inside a loop/cases expression conservatively observes `u`
+        retCap := addRetCap retCap u
+  return (u, retCap, bad, returned)
+
+/-- Return-value uniqueness from result expression `r` given guaranteed-unique locals `u`. -/
+def cowResultEst (look : CowLook) (env : RecordEnv) (u : List CowKey) (r : Core.Expr) :
+    List CowKey :=
+  match r with
+  | .record _ rname fields =>
+    match env.find? rname with
+    | some d =>
+      if d.fields.length != fields.length then [] else
+      let totalUses (vn : String) : Nat := fields.foldl (fun a e => a + cowVarUses vn e) 0
+      (d.fields.zip fields).zipIdx.flatMap fun ((fd, fe), idx) =>
+        let otherKills : CowKill := fields.zipIdx.foldl (fun k (fe', j) =>
+          if j == idx then k else cowE look k fe') ({} : CowKill)
+        if otherKills.top then [] else
+        let ests := cowExprRetEst look env fe
+        let sub := if !ests.isEmpty then ests else match fe with
+          | .var _ vn .own =>
+            if totalUses vn == 1 && !otherKills.hits [vn] then
+              (u.filter (·.head? == some vn)).map (·.drop 1)
+            else []
+          | _ => []
+        sub.map (fd.name :: ·)
+    | none => []
+  | .var _ vn .own =>
+    match cowExprRetEst look env r with
+    | es@(_ :: _) => es
+    | [] => (u.filter (·.head? == some vn)).map (·.drop 1)
+  | .ite _ c t f =>
+    let kc := cowE look {} c
+    let u' := u.filter (!kc.hits ·)
+    let kt := cowResultEst look env u' t
+    let kf := cowResultEst look env u' f
+    kt.filter kf.contains
+  | .block _ [] rr => cowResultEst look env u rr
+  | _ => cowExprRetEst look env r
+
+mutual
+/-- Variable names bound inside an expression (`let`, `letTuple`, `forRange`, `forChunks`),
+to filter out parameters shadowed by locals in `cowSummary`. -/
+partial def cowBoundE (e : Core.Expr) : List String :=
+  Core.foldExpr (fun acc x => match x with
+    | .block _ ss _ => ss.foldl (fun a s => a ++ cowBoundS s) acc
+    | _ => acc) [] e
+
+partial def cowBoundS : Core.Stmt → List String
+  | .let _ n _ _ e => n :: cowBoundE e
+  | .letTuple _ ns e => ns.filterMap (·.1) ++ cowBoundE e
+  | .assign _ _ v => cowBoundE v
+  | .forRange _ v _ lo hi body => v :: cowBoundE lo ++ cowBoundE hi ++ body.flatMap cowBoundS
+  | .forChunks _ _ idx srcs body =>
+    idx :: srcs.map (·.name) ++ body.flatMap cowBoundS
+  | .while _ c m body => cowBoundE c ++ (m.map cowBoundE).getD [] ++ body.flatMap cowBoundS
+  | .ret _ e | .expr _ e => cowBoundE e
+  | .brk _ => []
+end
+
 /-- The summary of `f` (a function with a body), from those of its callees (`look`). -/
-def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
+def cowSummary (env : RecordEnv) (look : CowLook) (f : Core.Func) : CowSum := Id.run do
   let some body := f.body | return { top := true }
   if f.isSuspend || f.isExtern then return { top := true }
-  let k := cowE look {} body
-  if k.top then return { top := true }
   let ps := f.params.filter (·.mode != .own)
-  let kills := k.keys.filter fun key => ps.any fun q => key.head? == some q.name
-  let .block _ ss r := body | return { kills }
-  let mut est : List CowKey := []
-  let mut cap : Option (List CowKey) := none
-  for s in ss do
-    let ks := cowS look {} s
-    est := est.filter (!ks.hits ·)
-    if cowRetS s then cap := some ((cap.getD est).filter est.contains)
-    est := est ++ (cowAdds look s).filter (!ks.hits ·)
-  let kr := cowE look {} r
-  est := est.filter (!kr.hits ·)
-  if cowRetE r then cap := some ((cap.getD est).filter est.contains)
-  let atExit := match cap with
-    | some c => est.filter c.contains
-    | none => est
+  let .block _ ss r := body |
+    let k := cowE look {} body
+    if k.top then return { top := true }
+    let kills := k.keys.filter fun key => ps.any fun q => key.head? == some q.name
+    return { kills, retEst := cowExprRetEst look env body }
+  let (uEnd, retCap, bad, returned) := cowWalkStmts env look [] ss
+  let (uFinal, kr, retEst) := if returned then (uEnd, ({} : CowKill), []) else
+    let kr := cowE look {} r
+    let re := cowResultEst look env uEnd r
+    (uEnd.filter (!kr.hits ·), kr, re)
+  let totalBad := bad.union kr
+  if totalBad.top then return { top := true }
+  let kills := totalBad.keys.filter fun key => ps.any fun q => key.head? == some q.name
+  let atExit := match retCap with
+    | some c => if returned then c else uFinal.filter c.contains
+    | none => uFinal
   -- `&mut` parameters only, and not names a binding inside reuses
-  let bound := (k.keys.filter (·.length == 1)).filterMap (·.head?)
+  let bound := cowBoundE body
   let est' := atExit.filter fun key => f.params.any fun q =>
     q.mode == .refMut && key.head? == some q.name && !bound.contains q.name
-  return { kills, est := est' }
+  return { kills, est := est', retEst }
 
 /-- Summarize `n` after its callees (a callee still being summarized, i.e. a recursive call,
 counts as `top`). -/
-partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
+partial def cowVisit (env : RecordEnv) (funcs : Std.HashMap String Core.Func) (n : String)
     (st : Std.HashMap String CowSum × List String) : Std.HashMap String CowSum × List String :=
   if st.1.contains n || st.2.contains n then st else
   match funcs[n]? with
@@ -1176,16 +1469,16 @@ partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
     let cs := match f.body with
       | some b => b.callees
       | none => []
-    let st := cs.foldl (fun st c => cowVisit funcs c st) st
+    let st := cs.foldl (fun st c => cowVisit env funcs c st) st
     let look : CowLook := fun g => do
       let gf ← funcs[g]?
       let s ← st.1[g]?
       pure (gf.params, s)
-    (st.1.insert n (cowSummary look f), st.2)
+    (st.1.insert n (cowSummary env look f), st.2)
 
 /-- The summaries of every function. -/
-def cowSummaries (funcs : Std.HashMap String Core.Func) : Std.HashMap String CowSum :=
-  (funcs.fold (fun st n _ => cowVisit funcs n st) ({}, [])).1
+def cowSummaries (env : RecordEnv) (funcs : Std.HashMap String Core.Func) : Std.HashMap String CowSum :=
+  (funcs.fold (fun st n _ => cowVisit env funcs n st) ({}, [])).1
 
 mutual
 /-- Can evaluating `e` write a local slot? (`false` is conservative: calls and blocks.)
@@ -1454,6 +1747,164 @@ def cowAfterCall (g : String) (args : List Core.CallArg) : M Unit := do
     let some c := cowChainP pl | continue
     for k in sum.est do
       if k.head? == some q.name then cowAdd (some (c ++ k.drop 1))
+
+/-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.3)? It
+does for every enum inside it (its tag), and, inside an enum's payload (`inAdt`), for every
+`Bool` (its byte). `Bool`s outside enums are not checked (v0, unchanged). -/
+partial def hostChecks (env : RecordEnv) (inAdt : Bool) : Ty → Bool
+  | .adt .. => true
+  | .bool => inAdt
+  | .record r => match env.find? r with
+    | some d => d.fields.any (hostChecks env inAdt ·.ty)
+    | none => false
+  | .array e _ => hostChecks env inAdt e
+  | _ => false
+
+/-- Does the export `f` check what the host passes (enums inside its parameters)? -/
+def hostChecked (env : RecordEnv) (f : Core.Func) : Bool :=
+  f.isExport && f.params.any fun q => hostChecks env false q.ty
+
+/-- Name of the CoW-specialized clone of `g` assuming entry parameter chains `entries`. -/
+def cowSpecName (g : String) (entries : List CowKey) : String :=
+  let tag := entries.foldl (fun s k => s ++ "$" ++ "_".intercalate k) ""
+  s!"{g}$cow{tag}"
+
+/-- Place underlying a slice-written place for CoW detection. -/
+partial def cowRootBufChain : Core.Place → Option CowKey
+  | p@(.var (.buf _) _ _) => cowChainP p
+  | p@(.field (.buf _) ..) => cowChainP p
+  | .sub _ _ b .. | .records _ _ b .. | .index _ _ b .. | .field _ b .. => cowRootBufChain b
+  | _ => none
+
+mutual
+/-- Collect the subset of `entries` that `e` (or a transitive `&mut` callee up to `depth`)
+may pass to a CoW-guarded `Buf` write (`uniqueH` / `bufSwap`). -/
+partial def cowUsedInE (funcs : Std.HashMap String Core.Func) (depth : Nat) (entries : List CowKey) :
+    Core.Expr → List CowKey
+  | .lit .. | .boolLit .. | .unit _ | .const .. | .var .. | .unreachable _ | .unwrapFail _ _ => []
+  | .unary _ _ a | .cast _ _ a | .field _ a .. | .arrayRepeat _ a _ | .variantField _ a .. =>
+    cowUsedInE funcs depth entries a
+  | .binary _ _ _ l r | .index _ _ l r _ =>
+    cowUsedInE funcs depth entries l ++ cowUsedInE funcs depth entries r
+  | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as
+  | .construct _ _ as => as.flatMap (cowUsedInE funcs depth entries)
+  | .ofPlace _ p => cowUsedInP funcs depth entries p
+  | .ite _ c t e =>
+    cowUsedInE funcs depth entries c ++ cowUsedInE funcs depth entries t ++
+      cowUsedInE funcs depth entries e
+  | .block _ ss r => ss.flatMap (cowUsedInS funcs depth entries) ++ cowUsedInE funcs depth entries r
+  | .cases _ sc arms d =>
+    cowUsedInE funcs depth entries sc ++ arms.flatMap (fun a => cowUsedInE funcs depth entries a.body) ++
+      (d.map (cowUsedInE funcs depth entries)).getD []
+  | .sliceOp _ _ op ps as _ =>
+    let direct := if op matches .bufSwap then
+        ps.filterMap cowRootBufChain
+      else (op.written ps).filterMap cowRootBufChain
+    let hits := entries.filter fun k => direct.any (· == k)
+    hits ++ ps.flatMap (cowUsedInP funcs depth entries) ++ as.flatMap (cowUsedInE funcs depth entries)
+  | .call _ _ g args =>
+    let argHits := args.flatMap fun
+      | .val e | .refTemp e => cowUsedInE funcs depth entries e
+      | .ref p | .refMut p => cowUsedInP funcs depth entries p
+    let sliceHits := match funcs[g]? with
+      | some (gf : Core.Func) =>
+        (gf.params.zip args).filterMap fun ((q : Core.Param), (a : Core.CallArg)) => match a with
+          | .refMut pl => if q.ty.isSlice && pl.ty.isBuf then cowRootBufChain pl else none
+          | _ => none
+      | none => []
+    let subHits := if depth == 0 then [] else match funcs[g]? with
+      | some (gf : Core.Func) =>
+        if gf.isExtern || gf.isSuspend || gf.body.isNone then [] else
+        let subEntries := (gf.params.zip args).flatMap fun ((q : Core.Param), (a : Core.CallArg)) =>
+          match a with
+          | .refMut pl =>
+            if q.mode == .refMut then
+              match cowChainP pl with
+              | some callerChain =>
+                entries.filterMap fun e =>
+                  if callerChain.isPrefixOf e then some (q.name :: e.drop callerChain.length) else none
+              | none => []
+            else []
+          | _ => []
+        let subUsed := match gf.body with
+          | some gb => cowUsedInE funcs (depth - 1) (subEntries.eraseDups) gb
+          | none => []
+        (gf.params.zip args).flatMap fun ((q : Core.Param), (a : Core.CallArg)) => match a with
+          | .refMut pl => match cowChainP pl with
+            | some callerChain =>
+              subUsed.filterMap fun su =>
+                if su.head? == some q.name then some (callerChain ++ su.drop 1) else none
+            | none => []
+          | _ => []
+      | none => []
+    let sh := entries.filter fun k => sliceHits.any (· == k)
+    argHits ++ sh ++ subHits
+
+partial def cowUsedInP (funcs : Std.HashMap String Core.Func) (depth : Nat) (entries : List CowKey) :
+    Core.Place → List CowKey
+  | .var .. | .const .. => []
+  | .index _ _ b i _ => cowUsedInP funcs depth entries b ++ cowUsedInE funcs depth entries i
+  | .field _ b .. | .variantField _ b .. => cowUsedInP funcs depth entries b
+  | .sub _ _ b o n _ | .records _ _ b o n _ =>
+    cowUsedInP funcs depth entries b ++ cowUsedInE funcs depth entries o ++
+      cowUsedInE funcs depth entries n
+
+partial def cowUsedInS (funcs : Std.HashMap String Core.Func) (depth : Nat) (entries : List CowKey) :
+    Core.Stmt → List CowKey
+  | .let _ _ _ _ e | .letTuple _ _ e | .ret _ e | .expr _ e => cowUsedInE funcs depth entries e
+  | .assign _ p v =>
+    let hits := match cowWriteChain p with
+      | some c => entries.filter (· == c)
+      | none => []
+    hits ++ cowUsedInP funcs depth entries p ++ cowUsedInE funcs depth entries v
+  | .forRange _ _ _ lo hi b =>
+    cowUsedInE funcs depth entries lo ++ cowUsedInE funcs depth entries hi ++
+      b.flatMap (cowUsedInS funcs depth entries)
+  | .forChunks _ _ _ srcs b =>
+    srcs.flatMap (fun s => cowUsedInP funcs depth entries s.src) ++
+      b.flatMap (cowUsedInS funcs depth entries)
+  | .while _ c m b =>
+    cowUsedInE funcs depth entries c ++ (m.map (cowUsedInE funcs depth entries)).getD [] ++
+      b.flatMap (cowUsedInS funcs depth entries)
+  | .brk _ => []
+end
+
+/-- Pick a CoW-specialized target name for calling `f`, enqueueing `(callee, entries, specName)`
+when beneficial (`cowHasBufWrite`). -/
+def cowCallTarget (f : Core.Func) (callee : String) (args : List Core.CallArg) : M String := do
+  let ctx ← read
+  let st ← get
+  unless ctx.assumes && ctx.cowSpecOn && !ctx.parUniqueBufs && !st.ghost && !st.cowFacts.isEmpty do
+    return callTarget f
+  unless f.recGroup.isEmpty && f.requires.isEmpty && !hostChecked ctx.env f &&
+      f.body.isSome && !f.isExtern && !f.isSuspend && !f.isExport do
+    return callTarget f
+  let rawEntries : List CowKey :=
+    (f.params.zip args).flatMap fun ((p : Core.Param), (a : Core.CallArg)) => match a with
+      | .refMut pl =>
+        if p.mode != .refMut then [] else
+        match cowChainP pl with
+        | some callerChain =>
+          st.cowFacts.filterMap fun fact =>
+            if callerChain.isPrefixOf fact then some (p.name :: fact.drop callerChain.length)
+            else none
+        | none => []
+      | _ => []
+  if rawEntries.isEmpty then return callTarget f
+  let uniqueEntries := (rawEntries.eraseDups).mergeSort fun a b =>
+    ".".intercalate a ≤ ".".intercalate b
+  let some body := f.body | return callTarget f
+  let used := (cowUsedInE ctx.funcs 5 uniqueEntries body).eraseDups
+  let finalEntries := uniqueEntries.filter used.contains
+  if finalEntries.isEmpty then return callTarget f
+  -- Do not clone into the exact same parameter entries already active in a self-name collision,
+  -- nor collide with an existing Core function name.
+  let spec := cowSpecName callee finalEntries
+  if ctx.funcs.contains spec then return callTarget f
+  if spec == ctx.fname then return spec
+  unless st.cowRequests.any (·.2.2 == spec) do
+    modify fun s => { s with cowRequests := s.cowRequests.push (callee, finalEntries, spec) }
+  pure spec
 
 /-! ### Emission schemes of the scalar fragment
 
@@ -2746,24 +3197,25 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
   else pure ops
   if (← read).recGroup.contains callee && !f.decreases.isEmpty then recCheck f ops
   let kind := callKind f
+  let target ← if kind == .direct then cowCallTarget f callee args else pure (callTarget f)
   if t.isAggregate then
     let p ← match dst with
       | some d => materialize d
       | none => allocaTy t "ret"
-    emit (.call kind [] (callTarget f) (p :: ops))
+    emit (.call kind [] target (p :: ops))
     post.forM emit
     cowAfterCall callee args
     assumeEnsures f ops []
     pure (some p)
   else if t.isUnit then
-    emit (.call kind [] (callTarget f) ops)
+    emit (.call kind [] target ops)
     post.forM emit
     cowAfterCall callee args
     assumeEnsures f ops []
     pure none
   else
     let d ← fresh (← vtyOf t) "call"
-    emit (.call kind [d] (callTarget f) ops)
+    emit (.call kind [d] target ops)
     post.forM emit
     cowAfterCall callee args
     assumeEnsures f ops [.local d]
@@ -3012,11 +3464,15 @@ partial def stmt (s : Core.Stmt) : M Unit := do
       emit (.block lab body)
     else atSite s.pos text (stmt1 s)
   if !(← read).cowOn then return ← lower
-  cowScope (cowS (← cowLookM) {} s) lower
-  -- `var b = Buf<T>()`, `withCapacity(n)`, `zeros(n)`: a new block (or the empty one)
-  if let .let _ n ty _ (.sliceOp _ _ op [] _ _) := s then
-    if ty.isBuf && (op matches .bufNew | .bufWithCap | .bufZeros) then
-      withReader ({ · with cowPoison := some (outer.getD {}) }) (cowAdd (some [n]))
+  let env := (← read).env
+  let look ← cowLookM
+  let facts := (← get).cowFacts
+  let ks := cowSWith env look facts {} s
+  let kept := cowAddsKeep env look facts s ks
+  let poison := if s matches .let .. then {} else outer.getD {}
+  cowScope ks lower
+  for k in kept do
+    withReader ({ · with cowPoison := some poison }) (cowAdd (some k))
 
 /-- A block expression: its statements, then its result `k r`; its bindings end with it. -/
 partial def cowBlock {α : Type} (ss : List Core.Stmt) (r : Core.Expr) (k : Core.Expr → M α) :
@@ -3316,18 +3772,6 @@ def negated (c : Core.Expr) : M Operand := do
     emit (.not d .w1 v)
     pure (.local d)
 
-/-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.3)? It
-does for every enum inside it (its tag), and, inside an enum's payload (`inAdt`), for every
-`Bool` (its byte). `Bool`s outside enums are not checked (v0, unchanged). -/
-partial def hostChecks (env : RecordEnv) (inAdt : Bool) : Ty → Bool
-  | .adt .. => true
-  | .bool => inAdt
-  | .record r => match env.find? r with
-    | some d => d.fields.any (hostChecks env inAdt ·.ty)
-    | none => false
-  | .array e _ => hostChecks env inAdt e
-  | _ => false
-
 /-- Check a value of type `t` at `a` received from the host (SPEC-v3 §1.3): every enum tag in
 it is a declared discriminant and every `Bool` byte inside an enum is 0 or 1; otherwise trap
 `boundary`. The payload of a variant is checked only under its tag; padding is not read. -/
@@ -3368,10 +3812,6 @@ partial def checkHostValue (inAdt : Bool) (t : Ty) (a : Addr) : M Unit := do
       emit (.ite isV code [])
   | _ => pure ()
 
-/-- Does the export `f` check what the host passes (enums inside its parameters)? -/
-def hostChecked (env : RecordEnv) (f : Core.Func) : Bool :=
-  f.isExport && f.params.any fun q => hostChecks env false q.ty
-
 /-- What a Flow function for `f` contains. -/
 inductive Part where
   /-- The body (a function without `requires`, or the `$impl` of one with). -/
@@ -3388,6 +3828,7 @@ structure Notes where
   notUsed : List (String × String) := []
   /-- Every `par(gpu) for` of the module, for `Flow.GpuKernel` (§10.5). -/
   gpuLoops : List GpuLoop := []
+  cowRequests : List (String × List CowKey × String) := []
   deriving Repr, Inhabited
 
 def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exported : Bool) :
@@ -3513,7 +3954,8 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
       emit (.call kind (if sret then [] else rs) target (ps.toList.map Operand.local))
       emit (.ret (if sret then [] else rs.map Operand.local))
     pure (ps.toList, ro.toList)
-  let ((ps, readOnly), st) ← (act.run ctx).run {}
+  let initSt : St := { cowFacts := if ctx.cowOn then ctx.cowEntries else [] }
+  let ((ps, readOnly), st) ← (act.run ctx).run initSt
   pure ({
     name
     readOnly
@@ -3527,7 +3969,8 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     inline_ := f.isInline || (part matches .wrapper ..)
     hw := f.hw
     sret }, { assumed := st.assumed.toList.map (name, ·), notUsed := st.notUsed.toList
-              gpuLoops := st.gpuLoops.toList.map ({ · with func := name, extents := st.ptrExtents.toList }) },
+              gpuLoops := st.gpuLoops.toList.map ({ · with func := name, extents := st.ptrExtents.toList })
+              cowRequests := st.cowRequests.toList },
     st.thunks.toList, st.sites)
 
 /-- An `extern` function. An aggregate result uses the same hidden first `ptr` parameter as
@@ -3632,13 +4075,15 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     loopHints := p.loopHints.foldl (fun m (q, u) =>
       m.insert q (if u then ExpandCost.Hint.unroll else .rolled)) {}
     funcs := p.funcs.foldl (fun m f => m.insert f.name f) {}
-    cowSums := if assumes then cowSummaries (p.funcs.foldl (fun m f => m.insert f.name f) {})
+    cowSums := if assumes then cowSummaries env (p.funcs.foldl (fun m f => m.insert f.name f) {})
       else {}
     consts := p.consts.foldl (fun m c => m.insert c.name c) {}
     lits := (bytesLiterals p).zipIdx.map fun (bs, k) => (bs, s!"clv$bytes{k}")
     heapTb := heapTables p }
   let mut fs : Array (Func × Notes) := #[]
   let mut sites : Array Site := #[]
+  let mut cowDone : Std.HashSet String := {}
+  let mut cowQueue : List (String × List CowKey × String) := []
   -- a function, then the thunks of its `par for` loops; their trap sites are renumbered
   -- into the module's table
   let add (fs : Array (Func × Notes)) (sites : Array Site)
@@ -3653,20 +4098,47 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
       imps := imps.push (lowerImport f)
       -- an extern with `requires` is called through a wrapper that checks them
       unless f.requires.isEmpty do
-        (fs, sites) := add fs sites (← lowerFunc ctx f (callTarget f) (.wrapper f.name .extern) false)
+        let r ← lowerFunc ctx f (callTarget f) (.wrapper f.name .extern) false
+        (fs, sites) := add fs sites r
     else match f.body with
       | some b =>
         if f.requires.isEmpty && !hostChecked env f then
-          (fs, sites) := add fs sites (← lowerFunc ctx f f.name (.body b) f.isExport)
+          let r ← lowerFunc ctx f f.name (.body b) f.isExport
+          cowQueue := cowQueue ++ r.2.1.cowRequests
+          (fs, sites) := add fs sites r
         else
           -- v1 §6.3: `f` checks the clauses and calls `f$impl`, the body; `f` keeps the
           -- export name
           let impl := Core.implName f.name
           if (p.findFunc? impl).isSome then
             throw s!"Lower: function name `{impl}` is reserved for the body of `{f.name}`"
-          (fs, sites) := add fs sites (← lowerFunc ctx f f.name (.wrapper impl .direct) f.isExport)
-          (fs, sites) := add fs sites (← lowerFunc ctx f impl (.body b) false)
+          let rw ← lowerFunc ctx f f.name (.wrapper impl .direct) f.isExport
+          (fs, sites) := add fs sites rw
+          let ri ← lowerFunc ctx f impl (.body b) false
+          cowQueue := cowQueue ++ ri.2.1.cowRequests
+          (fs, sites) := add fs sites ri
       | none => throw s!"Lower: function `{f.name}` has no body"
+  -- Lower any CoW-specialized clones requested during function lowering (bounded queue).
+  let mut specBudget : Nat := 256
+  while !cowQueue.isEmpty && specBudget > 0 do
+    let (origName, entries, specName) := cowQueue.head!
+    cowQueue := cowQueue.tail!
+    if cowDone.contains specName then continue
+    let some cf := ctx.funcs[origName]? | continue
+    let some b := cf.body | continue
+    cowDone := cowDone.insert specName
+    specBudget := specBudget - 1
+    let r ← lowerFunc { ctx with cowEntries := entries } cf specName (.body b) false
+    cowQueue := cowQueue ++ r.2.1.cowRequests
+    (fs, sites) := add fs sites r
+  if !cowQueue.isEmpty then
+    for (origName, entries, specName) in cowQueue do
+      if !cowDone.contains specName then
+        if let some cf := ctx.funcs[origName]? then
+          if let some b := cf.body then
+            cowDone := cowDone.insert specName
+            let r ← lowerFunc { ctx with cowEntries := entries, cowSpecOn := false } cf specName (.body b) false
+            (fs, sites) := add fs sites r
   let datas := p.consts.filterMap fun c =>
     if c.ty.isAggregate then some (constSeg env c) else none
   -- heap values (SPEC-v3 §2.4): the shared empty block, the literals, the helpers and, when
