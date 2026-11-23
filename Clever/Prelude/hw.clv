@@ -323,27 +323,25 @@ fun crc32u64(crc: U32, v: U64): U32 {
 
 // ---- Unsigned 8-bit 4-way dot product (UDOT) -----------------------------------------
 
-inline fun hwUdotLane(
-  acc: U32,
-  a0: U8,
-  a1: U8,
-  a2: U8,
-  a3: U8,
-  b0: U8,
-  b1: U8,
-  b2: U8,
-  b3: U8
-): U32 =
-  acc +% (a0.toU32() *% b0.toU32()) +% (a1.toU32() *% b1.toU32()) +%
-    (a2.toU32() *% b2.toU32()) +% (a3.toU32() *% b3.toU32())
-
 // For each lane k in 0..3: acc[k] +% sum_{j=0..3} (a[4k+j] * b[4k+j]) (zero-extended U32).
 // Arm: UDOT (`vdotq_u32`).
+//
+// The reference is lanewise vector arithmetic, so a target without the instruction runs
+// it as vectors where it has them (wasm SIMD128 on the LLVM route). The even and the odd
+// bytes become U16 lanes; their products, widened to U32 (`mulWideLo` / `mulWideHi`), are
+// those of bytes 0, 2, 4, 6 (8, 10, 12, 14) and 1, 3, 5, 7 (9, 11, 13, 15). Adding the even
+// and odd vectors gives the sums of the pairs {0, 1}, {2, 3}, ..., {14, 15}, and adding
+// adjacent pairs (two shuffles) gives each lane's four.
 @hw("udotU8")
-fun udotU8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> =
-  Vec<U32, 4>(
-    hwUdotLane(acc.lane(0), a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)),
-    hwUdotLane(acc.lane(1), a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)),
-    hwUdotLane(acc.lane(2), a.lane(8), a.lane(9), a.lane(10), a.lane(11), b.lane(8), b.lane(9), b.lane(10), b.lane(11)),
-    hwUdotLane(acc.lane(3), a.lane(12), a.lane(13), a.lane(14), a.lane(15), b.lane(12), b.lane(13), b.lane(14), b.lane(15))
-  )
+fun udotU8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> {
+  val lo8 = Vec<U16, 8>.splat(255u16)
+  val a16 = Vec<U16, 8>.from(a)
+  val b16 = Vec<U16, 8>.from(b)
+  val ae = a16 & lo8
+  val be = b16 & lo8
+  val ao = a16 >> 8
+  val bo = b16 >> 8
+  val s = mulWideLo(ae, be) +% mulWideLo(ao, bo)
+  val t = mulWideHi(ae, be) +% mulWideHi(ao, bo)
+  acc +% shuffle2(s, t, 0, 2, 4, 6) +% shuffle2(s, t, 1, 3, 5, 7)
+}
