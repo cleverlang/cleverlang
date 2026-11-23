@@ -17,6 +17,7 @@ def register(m):
     Trap = m.Trap
     add, mul, wadd, wsub, wmul = m.add, m.mul, m.wadd, m.wsub, m.wmul
     idx, CASE = m.idx, m.CASE
+    Out = m.Out
 
     def rem(a, b):
         if b == 0:
@@ -264,4 +265,22 @@ def register(m):
         ("invsmall", fs, asm),
         ("consts25519", lambda: [pow(P25519, -1, 2**62)] + signed62(P25519), [[]]),
         ("constsq", lambda: [pow(Q, -1, 2**62)] + signed62(Q), [[]]),
+    ]
+
+    # ------------------------------------------------------------- gen_trait_sub
+    # a trait method `sub` on a record: Wrap(x).sub(Wrap(y)) = Wrap(x - y), wrapping
+    def gl_nested(x, y):
+        a = wadd(64, x, wsub(64, x, 1))
+        return wsub(64, a, wsub(64, y, x))
+
+    def view2(b, x):
+        if len(b) < 3:
+            raise Trap(m.OOB)
+        return wadd(64, wadd(64, b[1], b[2]), x)
+
+    CASE["gen_trait_sub"] = [
+        ("gTail", lambda x, y: wsub(64, x, y), [[10, 3], [3, 10], [0, M64]]),
+        ("gNested", gl_nested, [[10, 3], [0, 0], [M64, 5]]),
+        ("local", lambda x, y: wadd(64, x, wsub(64, x, y)), [[10, 3], [1, M64]]),
+        ("view", view2, [[[1, 2, 3, 4], 100], [[M64, M64, 2], 0], [[1, 2], 0]]),
     ]

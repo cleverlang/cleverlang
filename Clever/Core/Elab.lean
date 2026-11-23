@@ -5319,11 +5319,23 @@ partial def isPlaceSyntax (e : Syntax.Expr) : ElabM Bool := do
     pure (match bt with
       | some (.slice _) | some (.array ..) | some (.buf _) => false
       | _ => true)
-  | .methodCall _ r "sub" _ => isPlaceSyntax r
+  | .methodCall _ r "sub" _ => subViewSyntax r
   | .methodCall _ r m _ => if m.startsWith "records<" then isPlaceSyntax r else pure false
   | .call _ "old" [a] => do
     pure ((← get).f.inEnsures && (← findDecl? "old").isNone && (← isPlaceSyntax a.value))
   | _ => pure false
+
+/-- Is `r.sub(..)` the view `X.sub(offset, count)` of the place `r`? Only when `r` is a
+place with elements (a slice, an array, a `Buf` or a `String`): on any other type `sub` is
+a method, such as a trait's `sub(&this, o)` on a record or a type parameter, also in
+argument position. A receiver whose type is unknown here stays a view, so `elabSub`
+reports what is wrong with it. -/
+partial def subViewSyntax (r : Syntax.Expr) : ElabM Bool := do
+  unless ← isPlaceSyntax r do return false
+  let bt ← tryCatch (do pure (some (← elabPlaceExpr r).1.ty)) (fun _ => pure none)
+  pure (match bt with
+    | some (.slice _) | some (.array ..) | some (.buf _) | some .str | none => true
+    | some _ => false)
 
 /-- Does the syntactic place go through a slice (a slice parameter or a `sub`)? -/
 partial def viaSliceSyntax : Syntax.Expr → ElabM Bool
@@ -5332,7 +5344,7 @@ partial def viaSliceSyntax : Syntax.Expr → ElabM Bool
   | e@(.field _ b _) => do
     if ← viaSliceSyntax b then return true
     bufFieldSyntax? e
-  | .methodCall _ r "sub" _ => isPlaceSyntax r
+  | .methodCall _ r "sub" _ => subViewSyntax r
   | .methodCall _ r m _ => if m.startsWith "records<" then isPlaceSyntax r else pure false
   | .call _ "old" [a] => do
     if (← get).f.inEnsures && (← findDecl? "old").isNone then viaSliceSyntax a.value
