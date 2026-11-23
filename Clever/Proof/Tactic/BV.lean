@@ -27,6 +27,143 @@ def cadical : IO String := do
   catch _ => pure ()
   return "cadical"
 
+/-! ## A size bound before bit-blasting
+
+`goal` (the kernel's translation, `Kernel/BV.lean`) builds a tree: a word-valued `if` copies
+its continuation, a call is unfolded by substitution, and `norm` renders operands to compare
+them. A claim whose term is a small DAG (a value used twice, a loop unrolled over a
+reassigned variable, a composition of functions) can expand to a tree far larger than the
+host's memory before the solver starts. So the tactic first bounds the size of what `goal`
+would build, visiting at most `bvMaxVisits` nodes of the term, and refuses the law past it.
+Refusing is always sound: the law is reported not proven, nothing is assumed. -/
+
+/-- The most nodes of the expanded formula a `bv` proof may build. Measured 2026-11-23: the
+largest `bv` goal in the repository, lib/std/log.clv's `log_crc_register_decomposition`
+(two eight-round CRC loops compared), estimates at 28 million nodes and proves in 34 s with
+a 0.93 GB peak, so this bound allows about 7 GB. A `clz`-based bit length estimates past
+10^15 after under 2 000 visits; it grew by about 1 GB per second before being refused.
+The bound counts formula nodes, not their bit-blasting cost: a word expression with several
+variable shifts (a six-step binary-search bit length estimates at 33 million nodes) still
+grows past 3 GB in the bit-blaster. -/
+def bvMaxNodes : Nat := 200000000
+
+/-- The most nodes of the term (unshared) the estimate walks. -/
+def bvMaxVisits : Nat := 4000000
+
+/-- Saturating arithmetic at `bvMaxNodes + 1` (anything past the bound is "too large"). -/
+private def capN (n : Nat) : Nat := min n (bvMaxNodes + 1)
+private def addC (a b : Nat) : Nat := capN (a + b)
+private def mulC (a b : Nat) : Nat := capN (a * b)
+
+/-- What `tr` makes of a word term: the number of paths through its word-valued `if`s
+(the continuation is copied once per path), the largest word expression on one path, and
+the size of the conditions it lifts to the Boolean level. -/
+structure WordCost where
+  paths : Nat
+  leaf : Nat
+  conds : Nat
+
+/-- The sizes of `tr t` and `okT t` for a Boolean term. -/
+structure BoolCost where
+  val : Nat
+  ok : Nat
+
+/-- Visits so far; the walk stops at `bvMaxVisits` (the tree of the term itself is too large). -/
+abbrev CostM := StateT Nat (Except Unit)
+
+private def visit : CostM Unit := do
+  let n ← get
+  if n ≥ bvMaxVisits then throw ()
+  set (n + 1)
+
+mutual
+/-- `WordCost` of a word term and the size of its `okT`. -/
+private partial def wordCost : Tm (.bv w) → CostM (WordCost × Nat)
+  | .var .. | .lit .. => do visit; pure (⟨1, 1, 0⟩, 1)
+  | .bin _ a b => do
+    visit
+    let (x, ox) ← wordCost a
+    let (y, oy) ← wordCost b
+    pure (⟨mulC x.paths y.paths, addC (addC x.leaf y.leaf) 1, addC x.conds (mulC x.paths y.conds)⟩,
+      addC (addC ox oy) 1)
+  | .not a | .cast _ a | .extract _ _ a => do
+    visit
+    let (x, ox) ← wordCost a
+    pure (⟨x.paths, addC x.leaf 1, x.conds⟩, ox)
+  | .ite c a b => do
+    visit
+    let cc ← boolCost c
+    let (x, ox) ← wordCost a
+    let (y, oy) ← wordCost b
+    pure (⟨addC x.paths y.paths, max x.leaf y.leaf, addC (addC cc.val (addC x.conds y.conds)) 1⟩,
+      addC (addC cc.ok cc.val) (addC (addC ox oy) 2))
+  | .assert c a => do
+    visit
+    let cc ← boolCost c
+    let (x, ox) ← wordCost a
+    pure (x, addC (addC cc.ok cc.val) (addC ox 2))
+  | .seq a b => do
+    visit
+    let oa ← anyOk a
+    let (x, ox) ← wordCost b
+    pure (x, addC (addC oa ox) 1)
+
+/-- `BoolCost` of a Boolean term. -/
+private partial def boolCost : Tm .bool → CostM BoolCost
+  | .blit _ => do visit; pure ⟨1, 1⟩
+  | .cmp _ a b => do
+    visit
+    let (x, ox) ← wordCost a
+    let (y, oy) ← wordCost b
+    let leaves := mulC (mulC x.paths y.paths) (addC (addC x.leaf y.leaf) 1)
+    pure ⟨addC leaves (addC x.conds (mulC x.paths y.conds)), addC (addC ox oy) 1⟩
+  | .bnot a => do visit; let x ← boolCost a; pure ⟨addC x.val 1, x.ok⟩
+  | .band a b | .bor a b => do
+    visit
+    let x ← boolCost a
+    let y ← boolCost b
+    pure ⟨addC (addC x.val y.val) 1, addC (addC x.ok x.val) (addC y.ok 2)⟩
+  | .beq a b => do
+    visit
+    let x ← boolCost a
+    let y ← boolCost b
+    pure ⟨addC (addC x.val y.val) 1, addC (addC x.ok y.ok) 1⟩
+  | .ite c a b => do
+    visit
+    let cc ← boolCost c
+    let x ← boolCost a
+    let y ← boolCost b
+    pure ⟨addC (addC cc.val (addC x.val y.val)) 1,
+      addC (addC cc.ok cc.val) (addC (addC x.ok y.ok) 2)⟩
+  | .assert c a => do
+    visit
+    let cc ← boolCost c
+    let x ← boolCost a
+    pure ⟨x.val, addC (addC cc.ok cc.val) (addC x.ok 2)⟩
+  | .seq a b => do
+    visit
+    let oa ← anyOk a
+    let x ← boolCost b
+    pure ⟨x.val, addC (addC oa x.ok) 1⟩
+
+private partial def anyOk : {t : Kernel.Ty} → Tm t → CostM Nat
+  | .bool, t => do pure (← boolCost t).ok
+  | .bv _, t => do pure (← wordCost t).2
+end
+
+/-- An upper estimate of the number of nodes `goal claim` builds, or `none` past
+`bvMaxNodes` (also when the term itself, unshared, has more than `bvMaxVisits` nodes). -/
+def goalSize? (claim : Tm .bool) : Option Nat :=
+  match (boolCost claim).run 0 with
+  | .ok (c, _) => let n := addC c.val c.ok; if n > bvMaxNodes then none else some n
+  | .error _ => none
+
+/-- The refusal of a claim too large for `bv`, or `none`. -/
+def tooLarge? (claim : Tm .bool) : Option String :=
+  match goalSize? claim with
+  | some _ => none
+  | none => some s!"too large for `bv`: bit-blasting would expand the claim past {bvMaxNodes} nodes (a value used several times, a word-valued `if` or an unrolled loop is copied for every use); split the law into lemmas over smaller functions"
+
 /-- The CNF the kernel will rebuild, in DIMACS. -/
 def dimacsOf (claim : Tm .bool) : String :=
   CNF.dimacs (AIG.toCNF (goal claim).bitblast.relabelNat)
@@ -99,6 +236,7 @@ and the solver runs only if the kernel rejects it: the cache holds untrusted cer
 never verdicts, so a stale or corrupt entry costs a solver run and nothing else. -/
 def proveBV (claim : Tm .bool) (timeout : Nat) (cached : Option String := none) :
     IO (Except String Unit × Nat × Nat × Option String) := do
+  if let some m := tooLarge? claim then return (.error m, 0, 0, none)
   if let some c := cached then
     let (r, tk) ← recheck claim c
     if r.isOk then return (r, 0, tk, some c)
@@ -140,6 +278,7 @@ inductive Search where
   | error (msg : String)
 
 def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search := do
+  if let some m := tooLarge? claim then return .error m
   let (entry, labels) := (goal claim).bitblast.relabelNat'
   let dir ← IO.FS.createTempDir
   let cnf := dir / "goal.cnf"

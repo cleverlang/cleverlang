@@ -73,6 +73,20 @@ if vout=$("$CLEVER" prove examples/u128.clv -o "$OUT/u128.via.proofs.json" --cac
   echo "ok examples/u128.clv (2 laws both ways)"
 else echo "$vout"; echo "FAIL: --via lean"; fail=1; fi
 
+echo "== bv: a claim too large to bit-blast is refused, under a 1.5 GB / 60 s watchdog"
+"$CLEVER" prove tests/kernel/bv_too_large.clv -o "$OUT/bvbig.json" --cache "$OUT/cache-bvbig" > "$OUT/bvbig.out" 2>&1 &
+pid=$!; t0=$SECONDS; killed=""
+while kill -0 $pid 2>/dev/null; do
+  rss=$(/bin/ps -o rss= -p $pid 2>/dev/null | tr -d ' ')
+  if (( ${rss:-0} > 1536000 || SECONDS - t0 > 60 )); then kill -9 $pid; killed="at ${rss:-0} KB after $((SECONDS - t0)) s"; fi
+  sleep 0.2
+done
+wait $pid 2>/dev/null || true
+if [[ -n $killed ]]; then echo "FAIL: clever prove tests/kernel/bv_too_large.clv killed $killed"; fail=1
+elif grep -qE '^FAILED +c1 ' "$OUT/bvbig.out" && grep -qE '^proven \(clever kernel\) +c2 ' "$OUT/bvbig.out"; then
+  echo "ok (c1 refused in $((SECONDS - t0)) s, c2 proven)"
+else echo "FAIL: tests/kernel/bv_too_large.clv: $(cat "$OUT/bvbig.out")"; fail=1; fi
+
 echo "== planted false laws are refused"
 pout=$("$CLEVER" prove tests/kernel/false_laws.clv -o "$OUT/false.proofs.json" --cache "$OUT/cache" || true)
 got=$(grep -E '^(proven|FAILED)' <<<"$pout" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/')
