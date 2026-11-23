@@ -105,6 +105,11 @@ of Lean's token table for the model's imports, generated into `LeanKeywords.lean
 `generalizing`, which come from `syntax` declarations). -/
 def leanKeywords : List String := leanTokenWords
 
+/-- Words that are not in the token table but still cannot name a binder: Lean parses
+`let rec` and `let mut rec` with the non-reserved symbol `rec` (`nonReservedSymbol "rec"`),
+so a Clever local `rec` emitted as `let mut rec : T := ..` does not parse. -/
+def leanContextWords : List String := ["rec"]
+
 /-- Names the emitted code refers to unqualified (prelude helpers and Lean globals); user
 names equal to one of them are renamed so they cannot shadow it. -/
 def reservedNames : List String :=
@@ -136,7 +141,8 @@ def isIdentRest (c : Char) : Bool := c.isAlphanum || c == '_' || c == '\''
 def isPlainIdent (s : String) : Bool :=
   match s.toList with
   | [] => false
-  | c :: cs => isIdentStart c && cs.all isIdentRest && !leanKeywords.contains s && s != "_"
+  | c :: cs => isIdentStart c && cs.all isIdentRest && !leanKeywords.contains s &&
+    !leanContextWords.contains s && s != "_"
 
 /-- `s` as a Lean identifier, quoted with `«»` when needed. -/
 def quoteIdent (s : String) : String :=

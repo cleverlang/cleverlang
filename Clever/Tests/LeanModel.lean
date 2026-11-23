@@ -628,7 +628,9 @@ def contains (s pat : String) : Bool := (s.splitOn pat).length > 1
         "elab_rules", "declare_syntax_cat", "binder_predicate", "at", "end"].all
   fun w => quoteIdent w == "«" ++ w ++ "»"
 #guard leanTokenWords.all fun w => quoteIdent w != w
-#guard ["x", "loop", "this", "rec", "lemma", "obtain"].all fun w => quoteIdent w == w
+#guard ["x", "loop", "this", "lemma", "obtain"].all fun w => quoteIdent w == w
+-- `rec` is no token, but `let mut rec : T := ..` reads it as `let rec`
+#guard quoteIdent "rec" == "«rec»"
 
 -- call helpers
 #guard (emitGuardCall goldProg "Gold" "addChk" [uintV .w64 1, uintV .w64 2] "3").toOption ==
