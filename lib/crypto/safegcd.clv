@@ -120,6 +120,106 @@ fun gcdStepsSecret(zeta0: Secret<I64>, f0: Secret<I64>, g0: Secret<I64>): Array<
   [zeta, u, v, q, r]
 }
 
+// One constant-time Pornin divstep on packed low-20-bit (F, G) with negated depth D.
+private inline fun porninDivStep(D: &mut Secret<I64>, F: &mut Secret<U64>,
+  G: &mut Secret<U64>) {
+  val m2 = 0u64 -% (G & 1u64)
+  val sw = (~(D >> 63)).truncU64() & m2
+  val gAdd = ((F & m2) ^ sw) -% sw
+  val fNew = F ^ ((F ^ G) & sw)
+  G = ((G +% gAdd).truncI64() >> 1).truncU64()
+  F = fNew
+  D = ((D ^ sw.truncI64()) -% sw.truncI64()) +% 2i64
+}
+
+private inline fun porninDivStep5(D: &mut Secret<I64>, F: &mut Secret<U64>,
+  G: &mut Secret<U64>) {
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+}
+
+// One 20-step packed Pornin divstep block on low 20 bits of (f0, g0) from D = -2*zeta - 1.
+// Returns [D', nu, nv, nq, nr] where (nu, nv, nq, nr) is the negated transition matrix -M1,
+// matching -M * (f0, g0) = 2^20 * (f', g'). Zero Secret<Bool> barriers: constant time by masks.
+private inline fun porninStep20Secret(d0: Secret<I64>, f0: Secret<I64>,
+  g0: Secret<I64>): Array<Secret<I64>, 5> {
+  var D: Secret<I64> = d0
+  var F: Secret<U64> = (f0.truncU64() & 0xFFFFFu64) | 0xFFFFFE0000000000u64
+  var G: Secret<U64> = (g0.truncU64() & 0xFFFFFu64) | 0xC000000000000000u64
+  porninDivStep5(D, F, G)
+  porninDivStep5(D, F, G)
+  porninDivStep5(D, F, G)
+  porninDivStep5(D, F, G)
+  val nu = (((F +% 0x100000u64) << 22).truncI64() >> 43)
+  val nv = ((F +% 0x20000100000u64).truncI64() >> 42)
+  val nq = (((G +% 0x100000u64) << 22).truncI64() >> 43)
+  val nr = ((G +% 0x20000100000u64).truncI64() >> 42)
+  [D, nu, nv, nq, nr]
+}
+
+// 19-step packed Pornin divstep block on low 20 bits of (f0, g0).
+private inline fun porninStep19Secret(d0: Secret<I64>, f0: Secret<I64>,
+  g0: Secret<I64>): Array<Secret<I64>, 5> {
+  var D: Secret<I64> = d0
+  var F: Secret<U64> = (f0.truncU64() & 0xFFFFFu64) | 0xFFFFFE0000000000u64
+  var G: Secret<U64> = (g0.truncU64() & 0xFFFFFu64) | 0xC000000000000000u64
+  porninDivStep5(D, F, G)
+  porninDivStep5(D, F, G)
+  porninDivStep5(D, F, G)
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+  porninDivStep(D, F, G)
+  val nu = (((F +% 0x100000u64) << 21).truncI64() >> 43)
+  val nv = ((F +% 0x20000100000u64).truncI64() >> 43)
+  val nq = (((G +% 0x100000u64) << 21).truncI64() >> 43)
+  val nr = ((G +% 0x20000100000u64).truncI64() >> 43)
+  [D, nu, nv, nq, nr]
+}
+
+// 59 divsteps via 20+20+19 packed blocks (Pornin 2020), returning [zeta', u, v, q, r]
+// bit-identical to `gcdStepsSecret` scaled by 2^62.
+inline fun gcdSteps59PackedSecret(zeta0: Secret<I64>, f0: Secret<I64>,
+  g0: Secret<I64>): Array<Secret<I64>, 5> {
+  var D: Secret<I64> = (0i64 -% (zeta0 << 1)) -% 1i64
+  val t1 = porninStep20Secret(D, f0, g0)
+  D = t1[0]
+  val nu1 = t1[1]
+  val nv1 = t1[2]
+  val nq1 = t1[3]
+  val nr1 = t1[4]
+  val f1 = 0i64 -% ((nu1.truncU64() *% f0.truncU64() +% nv1.truncU64() *% g0.truncU64()) >> 20).truncI64()
+  val g1 = 0i64 -% ((nq1.truncU64() *% f0.truncU64() +% nr1.truncU64() *% g0.truncU64()) >> 20).truncI64()
+
+  val t2 = porninStep20Secret(D, f1, g1)
+  D = t2[0]
+  val nu2 = t2[1]
+  val nv2 = t2[2]
+  val nq2 = t2[3]
+  val nr2 = t2[4]
+  val U2 = nu2 *% nu1 +% nv2 *% nq1
+  val V2 = nu2 *% nv1 +% nv2 *% nr1
+  val Q2 = nq2 *% nu1 +% nr2 *% nq1
+  val R2m = nq2 *% nv1 +% nr2 *% nr1
+  val f2 = ((nu2.truncU64() *% f1.truncU64() +% nv2.truncU64() *% g1.truncU64()) >> 20).truncI64()
+  val g2 = ((nq2.truncU64() *% f1.truncU64() +% nr2.truncU64() *% g1.truncU64()) >> 20).truncI64()
+
+  val t3 = porninStep19Secret(D, f2, g2)
+  D = t3[0]
+  val nu3 = t3[1]
+  val nv3 = t3[2]
+  val nq3 = t3[3]
+  val nr3 = t3[4]
+  val u = ((0u64 -% (nu3.truncU64() *% U2.truncU64() +% nv3.truncU64() *% Q2.truncU64())) << 3).truncI64()
+  val v = ((0u64 -% (nu3.truncU64() *% V2.truncU64() +% nv3.truncU64() *% R2m.truncU64())) << 3).truncI64()
+  val q = ((0u64 -% (nq3.truncU64() *% U2.truncU64() +% nr3.truncU64() *% Q2.truncU64())) << 3).truncI64()
+  val r = ((0u64 -% (nq3.truncU64() *% V2.truncU64() +% nr3.truncU64() *% R2m.truncU64())) << 3).truncI64()
+  [((0i64 -% (D +% 1i64)) >> 1), u, v, q, r]
+}
+
 // (f, g) <- ((u f + v g) / 2^62, (q f + r g) / 2^62), secret-typed.
 fun gcdUpdateFgSecret(f: &mut Array<Secret<I64>, 5>, g: &mut Array<Secret<I64>, 5>,
   t: &Array<Secret<I64>, 5>) {

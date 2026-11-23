@@ -537,9 +537,18 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
   inline fun identitySecret(): SecretPoint = toSecretPoint(IDENTITY)
   inline fun negSecret(p: SecretPoint): SecretPoint = SecretPoint(p.x, F.negSecret(p.y), p.z)
   inline fun isIdentitySecret(p: SecretPoint): Secret<Bool> = F.isZeroSecret(p.z)
-  inline fun chooseSecret(c: Secret<Bool>, p: SecretPoint, q: SecretPoint): SecretPoint =
-    SecretPoint(F.chooseSecret(c, p.x, q.x), F.chooseSecret(c, p.y, q.y),
-      F.chooseSecret(c, p.z, q.z))
+  inline fun chooseSecret(c: Secret<Bool>, p: SecretPoint, q: SecretPoint): SecretPoint {
+    val mask = 0u64 -% c.toU64()
+    var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
+    var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
+    var rz: Array<Secret<U64>, F.W> = [0u64; F.W]
+    for (j in 0u32 until F.W) {
+      rx[j] = (p.x[j] & mask) | (q.x[j] & ~mask)
+      ry[j] = (p.y[j] & mask) | (q.y[j] & ~mask)
+      rz[j] = (p.z[j] & mask) | (q.z[j] & ~mask)
+    }
+    SecretPoint(rx, ry, rz)
+  }
 
   // Complete projective addition (RCB Algorithms 7, 4, 1) on secret-typed points.
   inline fun addSecret(p: SecretPoint, q: SecretPoint): SecretPoint =
@@ -774,35 +783,81 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
   inline fun bitAtSecret(k: &Array<Secret<U64>, S.W>, b: U32): Secret<U64> =
     if (b >= 64 * S.W) { 0u64 } else { (k[b / 64] >> (b % 64).toU64()) & 1u64 }
 
-  inline fun windowSecret(k: &Array<Secret<U64>, S.W>, i: U32): Secret<U64> {
-    var x: Secret<U64> = 0u64
-    for (j in 0u32 until 6) {
-      if (5 * i + j >= 1u32) { x = x | (bitAtSecret(k, 5 * i + j - 1) << j.toU64()) }
+  inline fun windowSecret(k: &Array<Secret<U64>, S.W>, i: U32): Secret<U64> =
+    if (i == 0u32) {
+      (k[0] & 0x1Fu64) << 1
+    } else if (i >= NW) {
+      0u64
+    } else {
+      val b = 5 * i - 1
+      val w = b / 64
+      val s = b % 64
+      var x = k[w] >> s.toU64()
+      if (s > 58u32 && w + 1 < S.W) { x = x | (k[w + 1] << (64 - s).toU64()) }
+      x & 0x3Fu64
     }
-    x
-  }
 
   // [d] p for the digit of the window bits x, from the table of p, constant time: every
   // entry is read under a mask that is all ones for the digit's entry only, so the
-  // entries are ORed together (two operations per limb, against three for a select), Y = 1
-  // is ORed in for d = 0 (the identity (0 : 1 : 0), projective or Jacobian), and the sign
-  // is applied by a conditional negation.
+  // entries are ORed together, Y = 1 is ORed in for d = 0 (the identity (0 : 1 : 0),
+  // projective or Jacobian), and the sign is applied by a conditional negation.
+  // For 4-limb fields, 128-bit vector comparisons (`Vec<U64, 2>.eq`) scan all 16 points
+  // in SIMD registers without scalar barrier overhead.
   inline fun lookupSecret(t: &Array<SecretPoint, 16>, x: Secret<U64>): SecretPoint {
     val (neg, mag) = boothSignMagSecret(x)
-    val m0 = 0u64 -% select(mag == 0u64, 1u64, 0u64)
-    var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
-    var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
-    var rz: Array<Secret<U64>, F.W> = [0u64; F.W]
-    for (j in 0u32 until F.W) { ry[j] = F.ONE[j] & m0 }
-    for (i in 0u32 until 16) {
-      val m = 0u64 -% select((i + 1).toU64() == mag, 1u64, 0u64)
-      for (j in 0u32 until F.W) {
-        rx[j] = rx[j] | (t[i].x[j] & m)
-        ry[j] = ry[j] | (t[i].y[j] & m)
-        rz[j] = rz[j] | (t[i].z[j] & m)
+    if (F.W == 4u32) {
+      val vMag = Vec<U64, 2>.splat(mag)
+      val m0 = Vec<U64, 2>.splat(0u64).eq(vMag)
+      var ry0: Secret<Vec<U64, 2>> = Vec<U64, 2>(F.ONE[0], F.ONE[1]) & m0
+      var ry1: Secret<Vec<U64, 2>> = Vec<U64, 2>(F.ONE[2], F.ONE[3]) & m0
+      var rx0: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var rx1: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var rz0: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var rz1: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var vIdx = Vec<U64, 2>.splat(1u64)
+      val vOne = Vec<U64, 2>.splat(1u64)
+      for (i in 0u32 until 16) {
+        val m = vIdx.eq(vMag)
+        rx0 = rx0 | (Vec<U64, 2>(t[i].x[0], t[i].x[1]) & m)
+        rx1 = rx1 | (Vec<U64, 2>(t[i].x[2], t[i].x[3]) & m)
+        ry0 = ry0 | (Vec<U64, 2>(t[i].y[0], t[i].y[1]) & m)
+        ry1 = ry1 | (Vec<U64, 2>(t[i].y[2], t[i].y[3]) & m)
+        rz0 = rz0 | (Vec<U64, 2>(t[i].z[0], t[i].z[1]) & m)
+        rz1 = rz1 | (Vec<U64, 2>(t[i].z[2], t[i].z[3]) & m)
+        vIdx = vIdx +% vOne
       }
+      var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
+      var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
+      var rz: Array<Secret<U64>, F.W> = [0u64; F.W]
+      rx[0] = rx0.lane(0u64)
+      rx[1] = rx0.lane(1u64)
+      rx[2] = rx1.lane(0u64)
+      rx[3] = rx1.lane(1u64)
+      ry[0] = ry0.lane(0u64)
+      ry[1] = ry0.lane(1u64)
+      ry[2] = ry1.lane(0u64)
+      ry[3] = ry1.lane(1u64)
+      rz[0] = rz0.lane(0u64)
+      rz[1] = rz0.lane(1u64)
+      rz[2] = rz1.lane(0u64)
+      rz[3] = rz1.lane(1u64)
+      SecretPoint(rx, F.chooseSecret(neg, F.negSecret(ry), ry), rz)
+    } else {
+      val m0 = 0u64 -% (mag == 0u64).toU64()
+      var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
+      var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
+      var rz: Array<Secret<U64>, F.W> = [0u64; F.W]
+      for (j in 0u32 until F.W) { ry[j] = F.ONE[j] & m0 }
+      for (i in 0u32 until 16) {
+        val m = 0u64 -% ((i + 1).toU64() == mag).toU64()
+        for (j in 0u32 until F.W) {
+          rx[j] = rx[j] | (t[i].x[j] & m)
+          ry[j] = ry[j] | (t[i].y[j] & m)
+          rz[j] = rz[j] | (t[i].z[j] & m)
+        }
+      }
+      SecretPoint(rx, F.chooseSecret(neg, F.negSecret(ry), ry), rz)
     }
-    SecretPoint(rx, F.chooseSecret(neg, F.negSecret(ry), ry), rz)
   }
 
   // [k] p for a secret scalar k (S.W limbs, any value), constant time checked by
@@ -836,16 +891,10 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
     val r = SecretPoint(F.mulSecret(p.x, p.z), p.y, F.mulSecret(F.sqSecret(p.z), p.z))
     chooseSecret(F.isZeroSecret(p.z), identitySecret(), r)
   }
-  // 2^n p, Jacobian, for a public n >= 1: for a = 0, n times dbl-2009-l as `dblJ`; for
-  // a = -3, n times dbl-2001-b as `dblJ` (ecp_nistz256's order, 4M + 4S) on (X, 2 Y, Z)
-  // instead of (X, Y, Z). ecp_nistz256 doubles Y on entry to each doubling and halves
-  // 16 Y^4 on exit; on 2 Y, each doubling returns 2 Y3 = 2 alpha (4 X Y^2 - X3) - 16 Y^4,
-  // with nine additions and subtractions instead of ten and no halving (which the
-  // extension fields do not offer on secret values), and the chain ends by scaling by
-  // 2: (X, 2 Y, Z) is the point (4 X, 4 (2 Y), 2 Z).
-  fun dblsJSecret(p: SecretPoint, n: U32): SecretPoint {
+  // r <- 2^n r, Jacobian in place, for a public n >= 1: for a = 0, n times dbl-2009-l as
+  // `dblJ`; for a = -3, n times dbl-2001-b on (X, 2 Y, Z).
+  fun dblsJSecretMut(r: &mut SecretPoint, n: U32) {
     if (A_ZERO) {
-      var r = p
       for (i in 0u32 until n) {
         val a = F.sqSecret(r.x)
         val b = F.sqSecret(r.y)
@@ -854,32 +903,44 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
         val e = F.addSecret(F.dblSecret(a), a)
         val x3 = F.subSecret(F.sqSecret(e), F.dblSecret(d))
         val c8 = F.dblSecret(F.dblSecret(F.dblSecret(c)))
-        r = SecretPoint(x3, F.subSecret(F.mulSecret(e, F.subSecret(d, x3)), c8),
-          F.dblSecret(F.mulSecret(r.y, r.z)))
+        r.z = F.dblSecret(F.mulSecret(r.y, r.z))
+        r.y = F.subSecret(F.mulSecret(e, F.subSecret(d, x3)), c8)
+        r.x = x3
       }
-      return r
+      return
     }
-    var r = SecretPoint(p.x, F.dblSecret(p.y), p.z)       // (X, 2 Y, Z)
+    var rx = r.x
+    var ry = r.y
+    var rz = r.z
     for (i in 0u32 until n) {
-      val zz = F.sqSecret(r.z)
-      val m = F.addSecret(r.x, zz)
-      val d = F.subSecret(r.x, zz)
-      val s2 = F.sqSecret(r.y)                            // 4 Y^2
-      val z3 = F.mulSecret(r.y, r.z)                      // 2 Y Z
-      val y16 = F.sqSecret(s2)                            // 16 Y^4
+      val s = F.dblSecret(ry)
+      val zz = F.sqSecret(rz)
+      val m = if (F.P256SHAPE) { F.addWeakP256Secret(rx, zz) } else { F.addSecret(rx, zz) }
+      val d = F.subSecret(rx, zz)
+      val s2 = F.sqSecret(s)                                // 4 Y^2
+      val z3 = F.mulSecret(s, rz)                           // 2 Y Z
+      val y8 = F.halfSecret(F.sqSecret(s2))                 // 8 Y^4
       val t = F.mulSecret(m, d)
-      val alpha = F.addSecret(F.dblSecret(t), t)          // 3 (X - Z^2) (X + Z^2)
-      val b4 = F.mulSecret(s2, r.x)                       // 4 X Y^2
+      val a2 = if (F.P256SHAPE) { F.addWeakP256Secret(t, t) } else { F.dblSecret(t) }
+      val alpha = F.addSecret(a2, t)                        // 3 (X - Z^2) (X + Z^2)
+      val b4 = F.mulSecret(s2, rx)                          // 4 X Y^2
       val x3 = F.subSecret(F.subSecret(F.sqSecret(alpha), b4), b4)
-      val y3 = F.dblSecret(F.mulSecret(F.subSecret(b4, x3), alpha))
-      r = SecretPoint(x3, F.subSecret(y3, y16), z3)
+      ry = F.subSecret(F.mulSecret(F.subSecret(b4, x3), alpha), y8)
+      rx = x3
+      rz = z3
     }
-    SecretPoint(F.dblSecret(F.dblSecret(r.x)), F.dblSecret(F.dblSecret(r.y)), F.dblSecret(r.z))
+    r.x = rx
+    r.y = ry
+    r.z = rz
   }
-  // p + q, Jacobian (add-1998-cmo-2, 12M + 4S), for p != +-q; if one of them is the
-  // identity the other is selected. (For p = +-q the formula returns Z = 0: callers make
-  // sure it is not used there.)
-  fun addJSecret(p: SecretPoint, q: SecretPoint): SecretPoint {
+  inline fun dblsJSecret(p: SecretPoint, n: U32): SecretPoint {
+    var r = p
+    dblsJSecretMut(r, n)
+    r
+  }
+  // p <- p + q, Jacobian (add-1998-cmo-2, 12M + 4S) in place, for p != +-q; if one of them
+  // is the identity the other is selected.
+  fun addJSecretMut(p: &mut SecretPoint, q: &SecretPoint) {
     val z1z1 = F.sqSecret(p.z)
     val z2z2 = F.sqSecret(q.z)
     val u1 = F.mulSecret(p.x, z2z2)
@@ -894,8 +955,21 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
     val x3 = F.subSecret(F.subSecret(F.subSecret(F.sqSecret(r), hhh), v), v)
     val y3 = F.subSecret(F.mulSecret(r, F.subSecret(v, x3)), F.mulSecret(s1, hhh))
     val z3 = F.mulSecret(F.mulSecret(p.z, q.z), h)
-    chooseSecret(F.isZeroSecret(p.z), q,
-      chooseSecret(F.isZeroSecret(q.z), p, SecretPoint(x3, y3, z3)))
+    val m1 = 0u64 -% F.isZeroSecret(p.z).toU64()
+    val m2 = 0u64 -% F.isZeroSecret(q.z).toU64()
+    for (j in 0u32 until F.W) {
+      val tx = (p.x[j] & m2) | (x3[j] & ~m2)
+      val ty = (p.y[j] & m2) | (y3[j] & ~m2)
+      val tz = (p.z[j] & m2) | (z3[j] & ~m2)
+      p.x[j] = (q.x[j] & m1) | (tx & ~m1)
+      p.y[j] = (q.y[j] & m1) | (ty & ~m1)
+      p.z[j] = (q.z[j] & m1) | (tz & ~m1)
+    }
+  }
+  inline fun addJSecret(p: SecretPoint, q: SecretPoint): SecretPoint {
+    var r = p
+    addJSecretMut(r, q)
+    r
   }
 
   // [1] p, ..., [16] p in Jacobian coordinates, for p Jacobian of prime order above 32 (or
@@ -903,8 +977,15 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
   fun tableJSecret(p: SecretPoint): Array<SecretPoint, 16> {
     var t: Array<SecretPoint, 16> = [p; 16]
     for (j in 2u32 until 17) {
-      if (j % 2 == 0u32) { t[j - 1] = dblsJSecret(t[j / 2 - 1], 1) }
-      else { t[j - 1] = addJSecret(t[j - 2], p) }
+      if (j % 2 == 0u32) {
+        var d = t[j / 2 - 1]
+        dblsJSecretMut(d, 1)
+        t[j - 1] = d
+      } else {
+        var d = t[j - 2]
+        addJSecretMut(d, p)
+        t[j - 1] = d
+      }
     }
     t
   }
@@ -921,9 +1002,11 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
   // forces A_(i+1) = 0 = d_i (both are the identity, with Z = 0: selected in `addJSecret`);
   // modulo n it needs 32 A_(i+1) >= n - 16, impossible for i >= 1, where 32 A_(i+1) <=
   // k / 32^i + 32 < n / 32 + 32. R is the identity only if nothing was added yet (A_(i+1)
-  // = 0: every higher digit is zero), so its Z is 0 then. Only the last window (i = 0) can
-  // meet R = T (k = n + 2 d_0 with d_0 < 0, on curves with n mod 32 in 1 .. 16): it uses
-  // the complete addition.
+  // = 0: every higher digit is zero), so its Z is 0 then. Only at i = 0 can R = T occur,
+  // and only if k = n + 2 d_0 with d_0 < 0, which requires n mod 32 in 1 .. 16; when
+  // n mod 32 > 16 (P-256 has 17, P-384 has 19), even i = 0 cannot meet R = +-T, so all
+  // windows stay in Jacobian coordinates until the final `fromJacSecret`.
+  const SAFE_LAST_ADD: Bool = (S.M[0] & 31u64) > 16u64
   fun mulJacSecret(p: SecretPoint, k0: Array<Secret<U64>, S.W>): SecretPoint {
     var d: Array<Secret<U64>, S.W> = [0u64; S.W]
     var bo: Secret<Bool> = false
@@ -935,11 +1018,15 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
     val k = S.chooseSecret(bo, k0, d)
     val t = tableJSecret(toJacSecret(p))
     var r = lookupSecret(t, windowSecret(k, NW - 1))
-    for (w in 1u32 until NW - 1) {
-      r = addJSecret(dblsJSecret(r, 5), lookupSecret(t, windowSecret(k, NW - 1 - w)))
+    val endW = if (SAFE_LAST_ADD) { NW } else { NW - 1 }
+    for (w in 1u32 until endW) {
+      dblsJSecretMut(r, 5)
+      val pt = lookupSecret(t, windowSecret(k, NW - 1 - w))
+      addJSecretMut(r, pt)
     }
-    addSecret(fromJacSecret(dblsJSecret(r, 5)),
-      fromJacSecret(lookupSecret(t, windowSecret(k, 0))))
+    if (SAFE_LAST_ADD) { return fromJacSecret(r) }
+    dblsJSecretMut(r, 5)
+    addSecret(fromJacSecret(r), fromJacSecret(lookupSecret(t, windowSecret(k, 0))))
   }
 
   // ---- the GLV endomorphism (Gallant, Lambert, Vanstone, CRYPTO 2001) ------------------
@@ -950,9 +1037,10 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
   // (libsecp256k1's `secp256k1_scalar_split_lambda`): k = k1 + k2 lambda mod n with
   // c1 = round(k g1 / 2^(64 (S.W + 2))), c2 = round(k g2 / 2^(64 (S.W + 2))),
   // k2 = c1 (-b1) + c2 (-b2), k1 = k - k2 lambda, and |k1|, |k2| < 2^(32 S.W) (below 2^128
-  // for secp256k1, proven there and checked in tests/models/crypto/ecdsa_ref.py). Both halves
-  // share one chain of 32 S.W doublings (Jacobian, as `mulJacSecret`'s) with the complete
-  // additions: half the doublings of `mulJacSecret`.
+  // for secp256k1, proven there and checked in tests/models/crypto/ecdsa_ref.py). Every
+  // intermediate and final (s1, s2) in Jacobian windows satisfies max(|s1|, |s2|) < 0.64 * 2^128,
+  // strictly below the GLV lattice minimum 0.8916 * 2^128, so R = +-T only when both are 0
+  // (identity Z = 0, handled by `addJSecretMut`); all 26 windows run in Jacobian coordinates.
 
   const HAS_GLV: Bool = !F.ceq(BETA, F.ZERO)
   const BETAM: Array<U64, F.W> = F.cmont(BETA)
@@ -971,7 +1059,7 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
         val (s1, c1) = addCarry(t[i + j], lo, false)
         val (s2, c2) = addCarry(s1, c, false)
         t[i + j] = s2
-        c = hi +% select(c1, 1u64, 0u64) +% select(c2, 1u64, 0u64)
+        c = hi +% c1.toU64() +% c2.toU64()
       }
       t[i + S.W] = c
     }
@@ -995,8 +1083,8 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
     b
   }
 
-  // [k] p by the endomorphism, constant time in k and p.
-  fun mulGlvSecret(p: SecretPoint, k0: Array<Secret<U64>, S.W>): SecretPoint {
+  // [k] p by the endomorphism in Jacobian coordinates, constant time in k and p.
+  fun mulGlvJacSecret(p: SecretPoint, k0: Array<Secret<U64>, S.W>): SecretPoint {
     // k mod n (k < 2^(64 S.W) < 2 n), then the split; plain residues throughout (a
     // Montgomery product of a Montgomery-form and a plain factor is the plain product)
     var d: Array<Secret<U64>, S.W> = [0u64; S.W]
@@ -1016,22 +1104,202 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
     val n2 = highSecret(r2)
     val k1 = S.chooseSecret(n1, S.negSecret(r1), r1)
     val k2 = S.chooseSecret(n2, S.negSecret(r2), r2)
-    // tables of p and of lambda p = (beta X : Y : Z), the halves' signs folded in
-    val t1 = tableSecret(SecretPoint(p.x, F.chooseSecret(n1, F.negSecret(p.y), p.y), p.z))
+    // tables of p and of lambda p = (beta X, Y, Z) in Jacobian coordinates, halves' signs folded in
+    val t1 = tableJSecret(toJacSecret(SecretPoint(p.x, F.chooseSecret(n1, F.negSecret(p.y), p.y), p.z)))
+    val mask12 = 0u64 -% (n1 ^ n2).toU64()
     var t2 = t1
     for (j in 0u32 until 16) {
-      val y = F.chooseSecret(n1 ^ n2, F.negSecret(t1[j].y), t1[j].y)
+      val ny = F.negSecret(t1[j].y)
+      var y: Array<Secret<U64>, F.W> = [0u64; F.W]
+      for (l in 0u32 until F.W) { y[l] = (ny[l] & mask12) | (t1[j].y[l] & ~mask12) }
       t2[j] = SecretPoint(F.mulSecret(t1[j].x, BETAM), y, t1[j].z)
     }
-    var r = addSecret(lookupSecret(t1, windowSecret(k1, NH - 1)),
-      lookupSecret(t2, windowSecret(k2, NH - 1)))
+    var r = lookupSecret(t1, windowSecret(k1, NH - 1))
+    val pt0 = lookupSecret(t2, windowSecret(k2, NH - 1))
+    addJSecretMut(r, pt0)
     for (w in 1u32 until NH) {
       val i = NH - 1 - w
-      val r32 = fromJacSecret(dblsJSecret(toJacSecret(r), 5))
-      r = addSecret(addSecret(r32, lookupSecret(t1, windowSecret(k1, i))),
-        lookupSecret(t2, windowSecret(k2, i)))
+      dblsJSecretMut(r, 5)
+      val q1 = lookupSecret(t1, windowSecret(k1, i))
+      addJSecretMut(r, q1)
+      val q2 = lookupSecret(t2, windowSecret(k2, i))
+      addJSecretMut(r, q2)
     }
     r
+  }
+
+  inline fun mulGlvSecret(p: SecretPoint, k0: Array<Secret<U64>, S.W>): SecretPoint =
+    fromJacSecret(mulGlvJacSecret(p, k0))
+
+  // Affine point with secret limbs and zero flag, for Co-Z affine precomputation on
+  // Jacobian curves with a = -3 and prime order (P-256, P-384).
+  data AffSecretPoint(val x: Array<Secret<U64>, F.W>, val y: Array<Secret<U64>, F.W>)
+  data CheckedAffSecret(val zero: Secret<Bool>, val p: AffSecretPoint)
+
+  // Constant-time affine lookup returning (mag == 0, [+-mag] P) from an affine table.
+  inline fun lookupAffSecret(t: &Array<AffSecretPoint, 16>, x: Secret<U64>): CheckedAffSecret {
+    val (neg, mag) = boothSignMagSecret(x)
+    val zero = mag == 0u64
+    if (F.W == 4u32) {
+      val vMag = Vec<U64, 2>.splat(mag)
+      var rx0: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var rx1: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var ry0: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var ry1: Secret<Vec<U64, 2>> = Vec<U64, 2>.splat(0u64)
+      var vIdx = Vec<U64, 2>.splat(1u64)
+      val vOne = Vec<U64, 2>.splat(1u64)
+      for (i in 0u32 until 16) {
+        val m = vIdx.eq(vMag)
+        rx0 = rx0 | (Vec<U64, 2>(t[i].x[0], t[i].x[1]) & m)
+        rx1 = rx1 | (Vec<U64, 2>(t[i].x[2], t[i].x[3]) & m)
+        ry0 = ry0 | (Vec<U64, 2>(t[i].y[0], t[i].y[1]) & m)
+        ry1 = ry1 | (Vec<U64, 2>(t[i].y[2], t[i].y[3]) & m)
+        vIdx = vIdx +% vOne
+      }
+      var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
+      var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
+      rx[0] = rx0.lane(0u64)
+      rx[1] = rx0.lane(1u64)
+      rx[2] = rx1.lane(0u64)
+      rx[3] = rx1.lane(1u64)
+      ry[0] = ry0.lane(0u64)
+      ry[1] = ry0.lane(1u64)
+      ry[2] = ry1.lane(0u64)
+      ry[3] = ry1.lane(1u64)
+      CheckedAffSecret(zero, AffSecretPoint(rx, F.chooseSecret(neg, F.negSecret(ry), ry)))
+    } else {
+      var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
+      var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
+      for (i in 0u32 until 16) {
+        val m = 0u64 -% ((i + 1).toU64() == mag).toU64()
+        for (j in 0u32 until F.W) {
+          rx[j] = rx[j] | (t[i].x[j] & m)
+          ry[j] = ry[j] | (t[i].y[j] & m)
+        }
+      }
+      CheckedAffSecret(zero, AffSecretPoint(rx, F.chooseSecret(neg, F.negSecret(ry), ry)))
+    }
+  }
+
+  // Build affine table [1]P .. [16]P in `t` for affine (px, py) on A_MINUS3 curves using
+  // Co-Z addition (Meloni 2007) and one Montgomery batch inversion (`F.invSecret`).
+  fun tableAffCoZSecretMut(t: &mut Array<AffSecretPoint, 16>,
+    px: Array<Secret<U64>, F.W>, py: Array<Secret<U64>, F.W>) {
+    t[0] = AffSecretPoint(px, py)
+    var hs: Array<Array<Secret<U64>, F.W>, 16> = [F.ZERO; 16]
+    val y2 = F.sqSecret(py)
+    val s2 = F.dblSecret(F.dblSecret(y2))
+    val xm = F.subSecret(px, F.ONE)
+    val xp = if (F.P256SHAPE) { F.addWeakP256Secret(px, F.ONE) } else { F.addSecret(px, F.ONE) }
+    val a2 = F.mulSecret(xm, xp)
+    val a2d = if (F.P256SHAPE) { F.addWeakP256Secret(a2, a2) } else { F.dblSecret(a2) }
+    val alpha = F.addSecret(a2d, a2)
+    var x1p = F.mulSecret(s2, px)
+    val x2 = F.subSecret(F.subSecret(F.sqSecret(alpha), x1p), x1p)
+    val t2y2 = F.dblSecret(y2)
+    var y1p = F.dblSecret(F.sqSecret(t2y2))
+    val y2n = F.subSecret(F.mulSecret(F.subSecret(x1p, x2), alpha), y1p)
+    var accx = x2
+    var accy = y2n
+    t[1] = AffSecretPoint(accx, accy)
+    var zprod = F.dblSecret(py)
+    for (i in 2u32 until 16) {
+      val h = F.subSecret(accx, x1p)
+      hs[i] = h
+      val c = F.sqSecret(h)
+      val w1 = F.mulSecret(accx, c)
+      val w2 = F.mulSecret(x1p, c)
+      val dy = F.subSecret(accy, y1p)
+      val x3 = F.subSecret(F.subSecret(F.sqSecret(dy), w1), w2)
+      val a2y = F.mulSecret(y1p, F.subSecret(w1, w2))
+      val y3 = F.subSecret(F.mulSecret(dy, F.subSecret(w2, x3)), a2y)
+      accx = x3
+      accy = y3
+      x1p = w2
+      y1p = a2y
+      t[i] = AffSecretPoint(accx, accy)
+      zprod = F.mulSecret(zprod, h)
+    }
+    var zi = F.invSecret(zprod)
+    for (k in 2u32 until 16) {
+      val i = 17u32 - k
+      val z2 = F.sqSecret(zi)
+      val z3 = F.mulSecret(z2, zi)
+      t[i] = AffSecretPoint(F.mulSecret(t[i].x, z2), F.mulSecret(t[i].y, z3))
+      zi = F.mulSecret(zi, hs[i])
+    }
+    val z2 = F.sqSecret(zi)
+    val z3 = F.mulSecret(z2, zi)
+    t[1] = AffSecretPoint(F.mulSecret(t[1].x, z2), F.mulSecret(t[1].y, z3))
+  }
+
+  // [k] (px, py) in Jacobian coordinates for affine (px, py) on A_MINUS3 & SAFE_LAST_ADD
+  // curves, via Co-Z affine table and mixed Jacobian+affine addition (madd-1998-cmo-2, 8M + 3S).
+  fun mulAffCoZToJacSecret(px: Array<Secret<U64>, F.W>, py: Array<Secret<U64>, F.W>,
+    k0: Array<Secret<U64>, S.W>): SecretPoint {
+    var d: Array<Secret<U64>, S.W> = [0u64; S.W]
+    var bo: Secret<Bool> = false
+    for (i in 0u32 until S.W) {
+      val (v, o) = subBorrow(k0[i], S.M[i], bo)
+      d[i] = v
+      bo = o
+    }
+    val k = S.chooseSecret(bo, k0, d)
+    var t: Array<AffSecretPoint, 16> = [AffSecretPoint(F.ZERO, F.ZERO); 16]
+    tableAffCoZSecretMut(t, px, py)
+    val q0 = lookupAffSecret(t, windowSecret(k, NW - 1))
+    val m0 = 0u64 -% q0.zero.toU64()
+    var rx: Array<Secret<U64>, F.W> = [0u64; F.W]
+    var ry: Array<Secret<U64>, F.W> = [0u64; F.W]
+    var rz: Array<Secret<U64>, F.W> = [0u64; F.W]
+    for (j in 0u32 until F.W) {
+      rx[j] = q0.p.x[j] & ~m0
+      ry[j] = (q0.p.y[j] & ~m0) | (F.ONE[j] & m0)
+      rz[j] = F.ONE[j] & ~m0
+    }
+    for (w in 1u32 until NW) {
+      for (i in 0u32 until 5) {
+        val s = F.dblSecret(ry)
+        val zz = F.sqSecret(rz)
+        val m = if (F.P256SHAPE) { F.addWeakP256Secret(rx, zz) } else { F.addSecret(rx, zz) }
+        val d2 = F.subSecret(rx, zz)
+        val s2 = F.sqSecret(s)
+        val z3 = F.mulSecret(s, rz)
+        val y8 = F.halfSecret(F.sqSecret(s2))
+        val tt = F.mulSecret(m, d2)
+        val a2 = if (F.P256SHAPE) { F.addWeakP256Secret(tt, tt) } else { F.dblSecret(tt) }
+        val alpha = F.addSecret(a2, tt)
+        val b4 = F.mulSecret(s2, rx)
+        val x3 = F.subSecret(F.subSecret(F.sqSecret(alpha), b4), b4)
+        ry = F.subSecret(F.mulSecret(F.subSecret(b4, x3), alpha), y8)
+        rx = x3
+        rz = z3
+      }
+      val qi = lookupAffSecret(t, windowSecret(k, NW - 1 - w))
+      val z1z1 = F.sqSecret(rz)
+      val z1z1z1 = F.mulSecret(rz, z1z1)
+      val u2 = F.mulSecret(qi.p.x, z1z1)
+      val s2 = F.mulSecret(qi.p.y, z1z1z1)
+      val h = F.subSecret(u2, rx)
+      val r = F.subSecret(s2, ry)
+      val hh = F.sqSecret(h)
+      val hhh = F.mulSecret(h, hh)
+      val v = F.mulSecret(rx, hh)
+      val x3 = F.subSecret(F.subSecret(F.subSecret(F.sqSecret(r), hhh), v), v)
+      val y3 = F.subSecret(F.mulSecret(r, F.subSecret(v, x3)), F.mulSecret(ry, hhh))
+      val z3 = F.mulSecret(rz, h)
+      val m1 = 0u64 -% F.isZeroSecret(rz).toU64()
+      val m2 = 0u64 -% qi.zero.toU64()
+      for (j in 0u32 until F.W) {
+        val qx1 = (qi.p.x[j] & m1) | (x3[j] & ~m1)
+        val qy1 = (qi.p.y[j] & m1) | (y3[j] & ~m1)
+        val qz1 = (F.ONE[j] & m1) | (z3[j] & ~m1)
+        rx[j] = (rx[j] & m2) | (qx1 & ~m2)
+        ry[j] = (ry[j] & m2) | (qy1 & ~m2)
+        rz[j] = (rz[j] & m2) | (qz1 & ~m2)
+      }
+    }
+    SecretPoint(rx, ry, rz)
   }
 
   // Public-key SEC 1 uncompressed encoding from a secret-scalar point product: explicit
@@ -1060,11 +1328,20 @@ module ShortWeierstrass(F: MontField, S: MontField, A: Array<U64, F.W>, B: Array
       val j = S.BYTES - 1 - i
       k[j / 8] = k[j / 8] | (d[i].toU64() << (8 * (j % 8)).toU64())
     }
-    val a = toAffineSecret(mulSecret(toSecretPoint(q.p), k))
-    val ok: Secret<Bool> = q.ok & a.ok
-    val x = F.toBytesSecret(a.p.x)
-    for (i in 0u32 until F.BYTES) { out[i] = select(ok, x[i], 0u8) }
-    declassify(ok)
+    if (HAS_GLV || (JAC && A_MINUS3 && SAFE_LAST_ADD)) {
+      val r = if (HAS_GLV) { mulGlvJacSecret(toSecretPoint(q.p), k) }
+        else { mulAffCoZToJacSecret(q.p.x, q.p.y, k) }
+      val ok: Secret<Bool> = q.ok & !F.isZeroSecret(r.z)
+      val x = F.divSqToBytesSecret(r.x, r.z)
+      for (i in 0u32 until F.BYTES) { out[i] = select(ok, x[i], 0u8) }
+      declassify(ok)
+    } else {
+      val a = toAffineSecret(mulSecret(toSecretPoint(q.p), k))
+      val ok: Secret<Bool> = q.ok & a.ok
+      val x = F.toBytesSecret(a.p.x)
+      for (i in 0u32 until F.BYTES) { out[i] = select(ok, x[i], 0u8) }
+      declassify(ok)
+    }
   }
 }
 
@@ -1082,6 +1359,48 @@ private fun boothSignMagMatches(x: U64): Secret<Bool> {
 
 law booth_sign_mag_spec(x: U64):
   (x >= 64u64) | boothSignMagMatches(x)
+  proof by
+    simp
+    bv
+
+// Word-aligned 6-bit window extraction matches 6-bit concatenation of bit extraction
+// across a 4-limb (256-bit) scalar for i = 0 (bits [-1..4] with low bit 0) and i = 1..51.
+private fun scalarBit256(k0: U64, k1: U64, k2: U64, k3: U64, p: U32): U64 {
+  if (p == 0u32 || p >= 257u32) { return 0u64 }
+  val b = p - 1u32
+  val w = b / 64u32
+  val s = (b % 64u32).toU64()
+  val word = if (w == 0u32) { k0 } else if (w == 1u32) { k1 } else if (w == 2u32) { k2 } else { k3 }
+  (word >> s) & 1u64
+}
+
+private fun windowBitMatches(k0: U64, k1: U64, k2: U64, k3: U64, i: U32): Bool {
+  if (i > 51u32) { return false }
+  val got = if (i == 0u32) {
+    (k0 & 0x1Fu64) << 1
+  } else {
+    val b = 5 * i - 1
+    val w = b / 64
+    val s = b % 64
+    val wlo = if (w == 0u32) { k0 } else if (w == 1u32) { k1 } else if (w == 2u32) { k2 } else { k3 }
+    val whi = if (w == 0u32) { k1 } else if (w == 1u32) { k2 } else if (w == 2u32) { k3 } else { 0u64 }
+    var x = wlo >> s.toU64()
+    if (s > 58u32 && w + 1 < 4u32) { x = x | (whi << (64 - s).toU64()) }
+    x & 0x3Fu64
+  }
+  val p = 5 * i
+  val ref = scalarBit256(k0, k1, k2, k3, p) |
+    (scalarBit256(k0, k1, k2, k3, p + 1) << 1u64) |
+    (scalarBit256(k0, k1, k2, k3, p + 2) << 2u64) |
+    (scalarBit256(k0, k1, k2, k3, p + 3) << 3u64) |
+    (scalarBit256(k0, k1, k2, k3, p + 4) << 4u64) |
+    (scalarBit256(k0, k1, k2, k3, p + 5) << 5u64)
+  got == ref
+}
+
+law window_secret_spec(k0: U64, k1: U64, k2: U64, k3: U64):
+  windowBitMatches(k0, k1, k2, k3, 0u32) && windowBitMatches(k0, k1, k2, k3, 12u32) &&
+    windowBitMatches(k0, k1, k2, k3, 13u32) && windowBitMatches(k0, k1, k2, k3, 51u32)
   proof by
     simp
     bv

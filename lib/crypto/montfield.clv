@@ -42,6 +42,8 @@ module MontField(N: U32, M: Array<U64, N>) {
   const ONE: Array<U64, N> = powTwo(RB)               // R mod m: 1 in Montgomery form
   const R2: Array<U64, N> = powTwo(2 * RB)            // R^2 mod m
   const R3: Array<U64, N> = powTwo(3 * RB)            // R^3 mod m
+  // R^(3/2) mod m (2^(96 N) mod m for even N, 1 for PM): seeds safegcd so sq(zi)*x gives plain residue
+  const R15: Array<U64, N> = if (PM) { ONE } else { powTwo(RB + RB / 2) }
   const ZERO: Array<U64, N> = [0; N]
   const NN: U32 = 2 * N
   const M_MINUS_2: Array<U64, N> = subSmall(M, 2)     // exponent of Fermat's inverse
@@ -836,6 +838,7 @@ module MontField(N: U32, M: Array<U64, N>) {
   // r <- r - m if (carry, r) >= m, else r (secret-typed, branch-free).
   inline fun condSubSecret(r: &mut Array<Secret<U64>, N>, carry: Secret<Bool>) {
     if (P256SHAPE) { return condSubP256Secret(r, carry) }
+    if (PM) { return condSubPmSecret(r, carry) }
     var d: Array<Secret<U64>, N> = [0u64; N]
     var b: Secret<Bool> = false
     for (j in 0u32 until N) {
@@ -843,8 +846,24 @@ module MontField(N: U32, M: Array<U64, N>) {
       d[j] = x
       b = bo
     }
-    val keep = 0u64 -% (select(b, 1u64, 0u64) & select(carry, 0u64, 1u64))
+    val keep = 0u64 -% (b & !carry).toU64()
     for (j in 0u32 until N) { r[j] = (r[j] & keep) | (d[j] & ~keep) }
+  }
+
+  // r <- r - m for m = 2^(64 N) - PMC: adding PMC overflows iff r >= m (or carry is set),
+  // leaving (r + PMC) mod 2^(64 N) = r - m without loading M.
+  inline fun condSubPmSecret(r: &mut Array<Secret<U64>, N>, carry: Secret<Bool>) {
+    var d: Array<Secret<U64>, N> = [0u64; N]
+    val (x0, c0) = addCarry(r[0], PMC, false)
+    d[0] = x0
+    var c: Secret<Bool> = c0
+    for (j in 1u32 until N) {
+      val (x, co) = addCarry(r[j], 0u64, c)
+      d[j] = x
+      c = co
+    }
+    val mask = 0u64 -% (carry | c).toU64()
+    for (j in 0u32 until N) { r[j] = (d[j] & mask) | (r[j] & ~mask) }
   }
 
   inline fun addSecret(a: &Array<Secret<U64>, N>, b: &Array<Secret<U64>, N>): Array<Secret<U64>, N> {
@@ -867,7 +886,7 @@ module MontField(N: U32, M: Array<U64, N>) {
       d[j] = x
       b0 = bo
     }
-    val mask = 0u64 -% select(b0, 1u64, 0u64)
+    val mask = 0u64 -% b0.toU64()
     var c: Secret<Bool> = false
     for (j in 0u32 until N) {
       val (x, co) = addCarry(d[j], M[j] & mask, c)
@@ -879,6 +898,42 @@ module MontField(N: U32, M: Array<U64, N>) {
 
   inline fun negSecret(a: &Array<Secret<U64>, N>): Array<Secret<U64>, N> = subSecret(ZERO, a)
   inline fun dblSecret(a: &Array<Secret<U64>, N>): Array<Secret<U64>, N> = addSecret(a, a)
+  // Weak addition for P-256: returns s in [0, 2^(64 N)) congruent to a + b mod M when
+  // a + b < 2^(64 N) + M (holds for canonical a, b < M; ONE equals 2^256 - M for P-256).
+  // Safe for one factor of `mulSecret` when the other factor is canonical (< M).
+  inline fun addWeakP256Secret(a: &Array<Secret<U64>, N>,
+    b: &Array<Secret<U64>, N>): Array<Secret<U64>, N> {
+    if (!P256SHAPE) { return addSecret(a, b) }
+    var s: Array<Secret<U64>, N> = [0u64; N]
+    var c: Secret<Bool> = false
+    for (j in 0u32 until N) {
+      val (x, co) = addCarry(a[j], b[j], c)
+      s[j] = x
+      c = co
+    }
+    val mask = 0u64 -% c.toU64()
+    var c2: Secret<Bool> = false
+    for (j in 0u32 until N) {
+      val (x, co) = addCarry(s[j], ONE[j] & mask, c2)
+      s[j] = x
+      c2 = co
+    }
+    s
+  }
+  inline fun halfSecret(a: &Array<Secret<U64>, N>): Array<Secret<U64>, N> {
+    val mask = 0u64 -% (a[0] & 1u64)
+    var s: Array<Secret<U64>, N> = [0u64; N]
+    var c: Secret<Bool> = false
+    for (j in 0u32 until N) {
+      val (x, co) = addCarry(a[j], M[j] & mask, c)
+      s[j] = x
+      c = co
+    }
+    var r: Array<Secret<U64>, N> = [0u64; N]
+    for (j in 0u32 until N - 1) { r[j] = (s[j] >> 1) | (s[j + 1] << 63) }
+    r[N - 1] = (s[N - 1] >> 1) | (c.toU64() << 63)
+    r
+  }
 
   inline fun wideSecret(a: &Array<Secret<U64>, N>, b: &Array<Secret<U64>, N>): Array<Secret<U64>, NN> {
     var t: Array<Secret<U64>, NN> = [0u64; NN]
@@ -896,7 +951,7 @@ module MontField(N: U32, M: Array<U64, N>) {
         t[i + j + 1] = s
         d = co
       }
-      val (h, _) = addCarry(mulHi(a[N - 1], bi), select(c, 1u64, 0u64), d)
+      val (h, _) = addCarry(mulHi(a[N - 1], bi), c.toU64(), d)
       t[i + N] = h
     }
     t
@@ -916,7 +971,7 @@ module MontField(N: U32, M: Array<U64, N>) {
       x[j + 1] = s
       d = co
     }
-    val (h0, _) = addCarry(mulHi(t[NN - 1], PMC), select(c, 1u64, 0u64), d)
+    val (h0, _) = addCarry(mulHi(t[NN - 1], PMC), c.toU64(), d)
     val (l1, e0) = addCarry(x[0], h0 *% PMC, false)
     x[0] = l1
     val (l2, e1) = addCarry(x[1], mulHi(h0, PMC), e0)
@@ -927,7 +982,7 @@ module MontField(N: U32, M: Array<U64, N>) {
       x[j] = s
       e = co
     }
-    val (z0, f0) = addCarry(x[0], select(e, PMC, 0u64), false)
+    val (z0, f0) = addCarry(x[0], (0u64 -% e.toU64()) & PMC, false)
     x[0] = z0
     var f: Secret<Bool> = f0
     for (j in 1u32 until N) {
@@ -958,7 +1013,7 @@ module MontField(N: U32, M: Array<U64, N>) {
         d = co
       }
       val (h1, d1) = addCarry(h0, mulHi(a[N - 1], bi), d)
-      val top = select(c1, 1u64, 0u64) +% select(d1, 1u64, 0u64)
+      val top = c1.toU64() +% d1.toU64()
       val k = t[0] *% PINV
       val (_, e0) = addCarry(t[0], k *% M[0], false)
       var e: Secret<Bool> = e0
@@ -976,23 +1031,30 @@ module MontField(N: U32, M: Array<U64, N>) {
       }
       val (h3, f1) = addCarry(h2, mulHi(k, M[N - 1]), f)
       t[N - 1] = h3
-      hi = top +% select(e1, 1u64, 0u64) +% select(f1, 1u64, 0u64)
+      hi = top +% e1.toU64() +% f1.toU64()
     }
     condSubSecret(t, hi != 0u64)
     t
   }
 
-  // a * b / R mod m and a^2 / R mod m on secret limbs: for P-256's prime inlined at every
-  // use, the full product or square and then the shift reduction, as `mul` and `sq` do;
-  // for every other modulus one function per instance.
+  // a * b / R mod m and a^2 / R mod m on secret limbs: inlined up to 4 limbs for P-256 and
+  // pseudo-Mersenne primes (secp256k1), with dedicated squaring for both; larger moduli
+  // share one function per instance.
   inline fun mulSecret(a: &Array<Secret<U64>, N>,
     b: &Array<Secret<U64>, N>): Array<Secret<U64>, N> =
-    if (P256SHAPE) { redcP256Secret(wideSecret(a, b)) } else { mulSecretCall(a, b) }
+    if (P256SHAPE) { redcP256Secret(wideSecret(a, b)) }
+    else if (PM && N <= 4u32) { foldPmSecret(wideSecret(a, b)) }
+    else { mulSecretCall(a, b) }
   fun mulSecretCall(a: &Array<Secret<U64>, N>,
     b: &Array<Secret<U64>, N>): Array<Secret<U64>, N> =
     if (PM) { foldPmSecret(wideSecret(a, b)) } else { mulCarrySecret(a, b) }
+  fun sqSecretCall(a: &Array<Secret<U64>, N>): Array<Secret<U64>, N> =
+    foldPmSecret(wideSqSecret(a))
   inline fun sqSecret(a: &Array<Secret<U64>, N>): Array<Secret<U64>, N> =
-    if (P256SHAPE) { redcP256Secret(wideSqSecret(a)) } else { mulSecretCall(a, a) }
+    if (P256SHAPE) { redcP256Secret(wideSqSecret(a)) }
+    else if (PM && N <= 4u32) { foldPmSecret(wideSqSecret(a)) }
+    else if (PM) { sqSecretCall(a) }
+    else { mulSecretCall(a, a) }
 
   // ---- P-256 on secret limbs: the twins of `wideSq` and `redcP256` ---------------------
   //
@@ -1017,7 +1079,7 @@ module MontField(N: U32, M: Array<U64, N>) {
         t[i + j + 1] = s
         d = co
       }
-      val (h, _) = addCarry(mulHi(a[N - 1], ai), select(c, 1u64, 0u64), d)
+      val (h, _) = addCarry(mulHi(a[N - 1], ai), c.toU64(), d)
       t[i + N] = h
     }
     var top: Secret<U64> = 0u64
@@ -1065,9 +1127,7 @@ module MontField(N: U32, M: Array<U64, N>) {
 
   // r <- r - m if (carry, r) >= m (`condSubSecret`) for P-256's prime: r - m, then m added
   // back under a mask if (carry, r) < m, that is if r - m borrowed and carry is 0. One
-  // select's barrier and an `adcs` chain instead of a select per limb, whose ctSelect masks
-  // clang keeps as three operations a limb (public code gets one csel): in the products and
-  // additions of an ECDH, 38k fewer instructions and 6% fewer cycles.
+  // barrier (`toU64`) and an `adcs` chain instead of per-limb selects.
   inline fun condSubP256Secret(r: &mut Array<Secret<U64>, N>, carry: Secret<Bool>) {
     var b: Secret<Bool> = false
     for (j in 0u32 until N) {
@@ -1075,7 +1135,7 @@ module MontField(N: U32, M: Array<U64, N>) {
       r[j] = x
       b = bo
     }
-    val mask = 0u64 -% select(b & !carry, 1u64, 0u64)
+    val mask = 0u64 -% (b & !carry).toU64()
     var c: Secret<Bool> = false
     for (j in 0u32 until N) {
       val (x, co) = addCarry(r[j], M[j] & mask, c)
@@ -1098,8 +1158,9 @@ module MontField(N: U32, M: Array<U64, N>) {
 
   inline fun chooseSecret(c: Secret<Bool>, a: &Array<Secret<U64>, N>,
     b: &Array<Secret<U64>, N>): Array<Secret<U64>, N> {
+    val mask = 0u64 -% c.toU64()
     var out: Array<Secret<U64>, N> = [0u64; N]
-    for (j in 0u32 until N) { out[j] = select(c, a[j], b[j]) }
+    for (j in 0u32 until N) { out[j] = (a[j] & mask) | (b[j] & ~mask) }
     out
   }
 
@@ -1113,8 +1174,7 @@ module MontField(N: U32, M: Array<U64, N>) {
     mulSecret(a, one)
   }
 
-  fun toBytesSecret(a: Array<Secret<U64>, N>): Array<Secret<U8>, BYTES> {
-    val x = fromMontSecret(a)
+  fun toBytesPlainSecret(x: Array<Secret<U64>, N>): Array<Secret<U8>, BYTES> {
     var out: Array<Secret<U8>, BYTES> = [0u8; BYTES]
     for (i in 0u32 until BYTES) {
       val k = BYTES - 1 - i
@@ -1122,6 +1182,9 @@ module MontField(N: U32, M: Array<U64, N>) {
     }
     out
   }
+
+  fun toBytesSecret(a: Array<Secret<U64>, N>): Array<Secret<U8>, BYTES> =
+    toBytesPlainSecret(fromMontSecret(a))
 
   fun toSigned62Secret(a: Array<Secret<U64>, N>): Array<Secret<I64>, L> {
     var r: Array<Secret<I64>, L> = [0i64; L]
@@ -1149,7 +1212,7 @@ module MontField(N: U32, M: Array<U64, N>) {
     x
   }
 
-  fun updateFgSecret(f: &mut Array<Secret<I64>, L>, g: &mut Array<Secret<I64>, L>,
+  inline fun updateFgSecret(f: &mut Array<Secret<I64>, L>, g: &mut Array<Secret<I64>, L>,
     t: &Array<Secret<I64>, 5>) {
     val u = t[1]
     val v = t[2]
@@ -1171,7 +1234,7 @@ module MontField(N: U32, M: Array<U64, N>) {
     g[L - 1] = cg.truncI64()
   }
 
-  fun updateDeSecret(d: &mut Array<Secret<I64>, L>, e: &mut Array<Secret<I64>, L>,
+  inline fun updateDeSecret(d: &mut Array<Secret<I64>, L>, e: &mut Array<Secret<I64>, L>,
     t: &Array<Secret<I64>, 5>) {
     val sd = d[L - 1] >> 63
     val se = e[L - 1] >> 63
@@ -1219,15 +1282,18 @@ module MontField(N: U32, M: Array<U64, N>) {
     fromSigned62Secret(r)
   }
 
-  fun invPlainSecret(a: Array<Secret<U64>, N>): Array<Secret<U64>, N> {
+  // e0 / a mod m for secret a in [0, m) and public e0 in [0, m) (0 for a = 0),
+  // compiler-verified constant time. Uses Pornin 20+20+19 packed divsteps when N <= 4.
+  fun invPlainScaledSecret(a: Array<Secret<U64>, N>,
+    e0: Array<U64, N>): Array<Secret<U64>, N> {
     var f: Array<Secret<I64>, L> = P62
     var g = toSigned62Secret(a)
     var d: Array<Secret<I64>, L> = [0i64; L]
-    var e: Array<Secret<I64>, L> = [0i64; L]
-    e[0] = 1i64
+    var e: Array<Secret<I64>, L> = toSigned62(e0)
     var zeta: Secret<I64> = -1i64
     for (i in 0u32 until BATCHES) {
-      val t = gcdStepsSecret(zeta, f[0], g[0])
+      val t = if (N <= 4u32) { gcdSteps59PackedSecret(zeta, f[0], g[0]) }
+        else { gcdStepsSecret(zeta, f[0], g[0]) }
       zeta = t[0]
       updateDeSecret(d, e, t)
       updateFgSecret(f, g, t)
@@ -1235,8 +1301,28 @@ module MontField(N: U32, M: Array<U64, N>) {
     normalizeSecret(d, f[L - 1])
   }
 
-  fun invSecret(a: Array<Secret<U64>, N>): Array<Secret<U64>, N> =
-    if (PM) { invPlainSecret(a) } else { mulSecret(invPlainSecret(a), R3) }
+  fun invPlainSecret(a: Array<Secret<U64>, N>): Array<Secret<U64>, N> {
+    var one: Array<U64, N> = [0; N]
+    one[0] = 1
+    invPlainScaledSecret(a, one)
+  }
+
+  // Big-endian canonical bytes of (x / z^2) for Montgomery-form x, z.
+  // When N is even, seeding safegcd with R15 = 2^(96 N) mod m makes sq(zi) = Z^-2
+  // and mul(x, sq(zi)) = X * Z^-2 directly in plain form, saving a fromMont pass.
+  inline fun divSqToBytesSecret(x: &Array<Secret<U64>, N>,
+    z: &Array<Secret<U64>, N>): Array<Secret<U8>, BYTES> =
+    if (N % 2u32 == 0u32) {
+      val zi = invPlainScaledSecret(z, R15)
+      toBytesPlainSecret(mulSecret(x, sqSecret(zi)))
+    } else {
+      toBytesSecret(mulSecret(x, sqSecret(invSecret(z))))
+    }
+
+  // 1 / a in Montgomery form directly: safegcd seeded with e0 = R^2 gives
+  // R^2 * (a R)^-1 = a^-1 R mod m (for PM, R2 = ONE = 1), avoiding the trailing R^3 mul.
+  inline fun invSecret(a: Array<Secret<U64>, N>): Array<Secret<U64>, N> =
+    invPlainScaledSecret(a, R2)
 
   // ---- for tests: one operation on plain (canonical, not Montgomery) integers ----------
 
@@ -1655,3 +1741,36 @@ law redc_p256_top_word(k: U64):
   ((((k.toU128() << 64) | k.toU128()) -% (k.toU128() << 32)) >> 64).truncU64() <=
     0xFFFFFFFF00000000u64
   proof by bv
+
+// Weak reduction used by addWeakP256Secret: P256 + ONE == 2^256 (per-limb and 256-bit),
+// and for any canonical a, b < P256 whose sum carries out of 256 bits, adding ONE wraps
+// cleanly into [0, 2^256) without a second carry.
+private fun addWeakP256Ok(alo: U128, ahi: U128, blo: U128, bhi: U128): Bool {
+  val pLo = 0x00000000FFFFFFFFFFFFFFFFFFFFFFFFu128
+  val pHi = 0xFFFFFFFF000000010000000000000000u128
+  val oLo = 0xFFFFFFFF000000000000000000000001u128
+  val oHi = 0x00000000FFFFFFFEFFFFFFFFFFFFFFFFu128
+  val inRange = (ahi < pHi || (ahi == pHi && alo < pLo)) &&
+    (bhi < pHi || (bhi == pHi && blo < pLo))
+  if (!inRange) { return true }
+  val slo = alo +% blo
+  val c0 = if (slo < alo) { 1u128 } else { 0u128 }
+  val shi = ahi +% bhi +% c0
+  val c1 = (shi < ahi) || (c0 == 1u128 && shi == ahi)
+  if (!c1) { return true }
+  val rlo = slo +% oLo
+  val c2 = if (rlo < slo) { 1u128 } else { 0u128 }
+  val rhi = shi +% oHi +% c2
+  val noSecondCarry = (rhi >= shi) && !(c2 == 1u128 && rhi == shi)
+  noSecondCarry && (rhi < pHi || (rhi == pHi && rlo < pLo))
+}
+
+law add_weak_p256_spec(alo: U128, ahi: U128, blo: U128, bhi: U128):
+  ((TP256.M[0].toU128() + TP256.ONE[0].toU128()) == (1u128 << 64) &&
+    ((TP256.M[1].toU128() + TP256.ONE[1].toU128() + 1u128) >> 64) == 1u128 &&
+    ((TP256.M[2].toU128() + TP256.ONE[2].toU128() + 1u128) >> 64) == 1u128 &&
+    (TP256.M[3].toU128() + TP256.ONE[3].toU128() + 1u128) == (1u128 << 64) &&
+    addWeakP256Ok(alo, ahi, blo, bhi))
+  proof by
+    simp
+    bv
