@@ -3409,8 +3409,8 @@ semantics, and CUDA computes it faster.
   reduction runs one warp per iteration: lane `l` evaluates the lane function at `l`,
   `__shfl_down_sync` at offsets 1, 2, 4, 8, 16 combines exactly the tree's pairs in lane 0,
   and `__shfl_sync` gives every lane lane 0's value; a trap in any lane is every lane's before
-  the shuffles. `warpSumF32x2 { l -> (e0, e1) }`, `warpSumF32x3` and `warpSumF32x4` reduce
-  two, three and four `F32` values of one lane function, evaluated once per lane; component c
+  the shuffles. `warpSumF32x2 { l -> (e0, e1) }`, `warpSumF32x3`, `x4`, `x6` and `x8` reduce
+  two, three, four, six and eight `F32` values of one lane function, evaluated once per lane; component c
   is exactly `warpSumF32 { l -> ec(l) }`, the same tree, bit for bit, on every target (on CUDA
   each component takes the one-value shuffles; `tests/cases/gpu_warp` compares them). The
   lane function of one is a lambda with a tuple result (§3.5: since 2026-11-23 a lambda whose
