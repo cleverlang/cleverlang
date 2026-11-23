@@ -165,31 +165,12 @@ const HASH_LANE_K5: U64 = 0xb8e1afed6a267e96u64
 // the 8 bytes at `i` (in range at every call), little-endian
 inline fun foldLd(b: &Bytes, i: U64): U64 = b.loadLe64(i)
 
-// A byte string into the state `a`, in foldhash's layout (Orson Peters, 2024): the state is
-// first rotated by the length; up to 16 bytes are two (overlapping) words folded by one
-// multiply; longer strings fold pairs of words (one from the front, one from the back) into
-// two lanes, and past 128 bytes into four lanes 64 bytes at a time, past 256 six lanes 96
-// bytes at a time. Every byte is read by some word, so the result depends on all of them.
-// The keys are foldhash's masked by `key`.
-fun hashFoldBytes(a0: U64, key: U64, b: &Bytes): U64 {
+// Long byte strings (> 16 bytes) folded out of line so the short fast path stays inlineable.
+fun hashFoldBytesLong(a0: U64, key: U64, b: &Bytes): U64 {
   val n = b.len
+  if (n <= 16u64) { return a0 }
   val k0 = HASH_LANE_K0 ^ key
   val a = rotr(a0, (n & 63u64).truncU32())
-  if (n <= 16u64) {
-    var lo = 0u64
-    var hi = 0u64
-    if (n >= 8u64) {
-      lo = foldLd(b, 0u64)
-      hi = foldLd(b, n - 8u64)
-    } else if (n >= 4u64) {
-      lo = b.loadLe32(0u64).toU64()
-      hi = b.loadLe32(n - 4u64).toU64()
-    } else if (n > 0u64) {
-      lo = b[0u64].toU64()
-      hi = (b[n - 1u64].toU64() << 8) | b[n / 2u64].toU64()
-    }
-    return foldMul(a ^ lo, hi ^ (HASH_LANE_K1 ^ key))
-  }
   var s0 = a
   var s1 = a +% (HASH_LANE_K1 ^ key)
   var o = 0u64
@@ -240,6 +221,33 @@ fun hashFoldBytes(a0: U64, key: U64, b: &Bytes): U64 {
   s0 ^ s1
 }
 
+// A byte string into the state `a`, in foldhash's layout (Orson Peters, 2024): the state is
+// first rotated by the length; up to 16 bytes are two (overlapping) words folded by one
+// multiply; longer strings fold pairs of words (one from the front, one from the back) into
+// two lanes, and past 128 bytes into four lanes 64 bytes at a time, past 256 six lanes 96
+// bytes at a time. Every byte is read by some word, so the result depends on all of them.
+// The keys are foldhash's masked by `key`.
+inline fun hashFoldBytes(a0: U64, key: U64, b: &Bytes): U64 {
+  val n = b.len
+  if (n <= 16u64) {
+    val a = rotr(a0, (n & 63u64).truncU32())
+    var lo = 0u64
+    var hi = 0u64
+    if (n >= 8u64) {
+      lo = foldLd(b, 0u64)
+      hi = foldLd(b, n - 8u64)
+    } else if (n >= 4u64) {
+      lo = b.loadLe32(0u64).toU64()
+      hi = b.loadLe32(n - 4u64).toU64()
+    } else if (n > 0u64) {
+      lo = b[0u64].toU64()
+      hi = (b[n - 1u64].toU64() << 8) | b[n / 2u64].toU64()
+    }
+    return foldMul(a ^ lo, hi ^ (HASH_LANE_K1 ^ key))
+  }
+  hashFoldBytesLong(a0, key, b)
+}
+
 impl Hasher for FoldHasher {
   // the word joins the sponge; a sponge that would overflow is folded in first
   fun writeWord(&mut this, x: U64, n: U64) {
@@ -261,14 +269,14 @@ impl Hasher for FoldHasher {
 }
 
 // The fold hash of a value under a seed (keys masked by `foldKeyOf(seed)`).
-fun <T: Hash> foldHash(x: &T, seed: U64): U64 {
+inline fun <T: Hash> foldHash(x: &T, seed: U64): U64 {
   var h = foldHasherOf(seed)
   x.hash(h)
   h.finish()
 }
 
 // The fold hash under a seed and an explicit key mask (a hash table keeps both).
-fun <T: Hash> foldHashKeyed(x: &T, seed: U64, key: U64): U64 {
+inline fun <T: Hash> foldHashKeyed(x: &T, seed: U64, key: U64): U64 {
   var h = foldHasherKeyed(seed, key)
   x.hash(h)
   h.finish()
