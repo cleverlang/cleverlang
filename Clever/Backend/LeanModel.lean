@@ -1590,6 +1590,15 @@ partial def tyRecords : Ty → List String
   | .adt n as => (if n == "Option" || n == "Result" then [] else [n]) ++ as.flatMap tyRecords
   | _ => []
 
+/-- The records a field of type `t` names, also through `Buf<..>` (an `Array` field in the
+model, so the element's structure must be declared first). `tyRecords` leaves a `Buf` out:
+its value needs no element (`#[]`), which the `Inhabited` search relies on. -/
+partial def tyRecordsDecl : Ty → List String
+  | .buf e => tyRecordsDecl e
+  | .array e _ | .slice e => tyRecordsDecl e
+  | .adt n as => (if n == "Option" || n == "Result" then [] else [n]) ++ as.flatMap tyRecordsDecl
+  | t => tyRecords t
+
 /-- The heads `T` whose `Eq` impl proves its laws with `clever_eq_laws` (derived impls of
 `Core.Derive.lawfulEq` and the signed integers' impls): the model states and proves
 `Eq.lawful<T>` for each (SPEC-v3 §3.4). -/
@@ -4169,9 +4178,21 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
   let dataDeps (r : String) : List String :=
     ((p.findData? r).map fun d =>
       (d.fields ++ d.variants.flatMap (·.fields)).flatMap (tyRecords ·.ty)).getD [] |>.map env.generic
-  let groups := Recursion.sccs dataNames dataDeps
+  -- the declaration order also follows `Buf<T>` fields (`data Mid(val l: Buf<Leaf>)` was
+  -- emitted before `Leaf` when `Leaf` came later, e.g. from another file of the package);
+  -- a type holding a `Buf` of itself stays a plain structure
+  let orderDeps (r : String) : List String :=
+    dataDeps r ++ ((((p.findData? r).map fun d =>
+      (d.fields ++ d.variants.flatMap (·.fields)).flatMap (tyRecordsDecl ·.ty)).getD []).map
+        env.generic).filter (· != r)
+  let groups := Recursion.sccs dataNames orderDeps
   let noDec := noDecEq p env groups
   let feat := features p
+  -- records that hold each other through `Buf` fields (Elab rejects a cycle by value) would
+  -- need a nested inductive of structures
+  for g in groups do
+    if g.length > 1 && g.all fun n => (p.findData? n).any (!·.isEnum) then
+      throw s!"LeanModel: records that hold each other through `Buf` fields are not modelled ({", ".intercalate g})"
   let records := groups.map fun g =>
     let ds := g.filterMap p.findData?
     let recursive := g.length > 1 || ds.any fun d => (dataDeps d.name).contains d.name

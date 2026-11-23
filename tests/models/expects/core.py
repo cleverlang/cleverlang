@@ -607,3 +607,15 @@ def register(m):
         ("clampSum", clamp_sum, [[1, 2], [100, 101], [M64, M64], [0, 100]]),
         ("nested", nested_inl, [[0], [3], [2**31], [2**32], [3037000500]]),
     ]
+
+    # ------------------------------------------------------------------ lean_names_order
+    def names_total(x, n):
+        s = 0
+        for i in range(n):
+            s = wadd(64, s, wadd(64, x, i))
+        return s
+
+    CASE["lean_names_order"] = [
+        ("total", names_total, [[5, 4], [2**64 - 1, 3], [0, 0]]),
+        ("bag", lambda x: wadd(64, 9, wadd(64, x, 1)), [[10], [2**64 - 1]]),
+    ]
