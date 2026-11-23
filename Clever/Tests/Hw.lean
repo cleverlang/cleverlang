@@ -74,18 +74,36 @@ def trapCounts : Except String (List (String × Nat)) := do
 
 /-! ## 3. Constant time: every value secret -/
 
-/-- The prelude with every `U32` / `U64` type and every vector type of them `Secret`
-(vector constructors `Vec<..>(lanes)` stay as they are). -/
+/-- The prelude with every `U8` / `U32` / `U64` type and every vector type of them `Secret`
+(vector constructors `Vec<..>(lanes)` and conversion/function names stay as they are). -/
 def secretPrelude : String :=
-  let s := Driver.hwPrelude
-  let s := (s.replace "Vec<U32, 4>(" "CONS32(").replace "Vec<U64, 2>(" "CONS64("
-  let s := (s.replace "Vec<U32, 4>" "VEC32").replace "Vec<U64, 2>" "VEC64"
-  let s := (s.replace "U32" "Secret<U32>").replace "U64" "Secret<U64>"
-  let s := (s.replace "VEC32" "Secret<Vec<U32, 4>>").replace "VEC64" "Secret<Vec<U64, 2>>"
-  (s.replace "CONS32(" "Vec<U32, 4>(").replace "CONS64(" "Vec<U64, 2>("
+  Driver.hwPrelude
+    |>.replace "Vec<U8, 16>(" "CONS8("
+    |>.replace "Vec<U32, 4>(" "CONS32("
+    |>.replace "Vec<U64, 2>(" "CONS64("
+    |>.replace "Vec<U8, 16>" "VEC8"
+    |>.replace "Vec<U32, 4>" "VEC32"
+    |>.replace "Vec<U64, 2>" "VEC64"
+    |>.replace ".toU32" ".TO32"
+    |>.replace ".truncU32" ".TRUNC32"
+    |>.replace "udotU8" "UDOT8"
+    |>.replace "U8" "Secret<U8>"
+    |>.replace "U32" "Secret<U32>"
+    |>.replace "U64" "Secret<U64>"
+    |>.replace "VEC8" "Secret<Vec<U8, 16>>"
+    |>.replace "VEC32" "Secret<Vec<U32, 4>>"
+    |>.replace "VEC64" "Secret<Vec<U64, 2>>"
+    |>.replace ".TO32" ".toU32"
+    |>.replace ".TRUNC32" ".truncU32"
+    |>.replace "UDOT8" "udotU8"
+    |>.replace "CONS8(" "Vec<U8, 16>("
+    |>.replace "CONS32(" "Vec<U32, 4>("
+    |>.replace "CONS64(" "Vec<U64, 2>("
 
 #guard (secretPrelude.splitOn "abcd: Secret<Vec<U32, 4>>").length == 2
 #guard (secretPrelude.splitOn "kw: Secret<U64>").length == 2
+#guard (secretPrelude.splitOn "v: Secret<U8>").length == 2
+#guard (secretPrelude.splitOn "a: Secret<Vec<U8, 16>>").length == 2
 #guard (secretPrelude.splitOn "Vec<U64, 2>(a2, a1)").length == 2
 #guard isOk (frontendOf secretPrelude)
 -- the check has teeth: a branch on a secret is rejected

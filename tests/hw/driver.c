@@ -11,6 +11,11 @@ void hw_sha256Sched4(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_
 void hw_sha512Rounds2(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
 void hw_sha512Sched2(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
 void hw_clmulLo(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
+void hw_clmulHi(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
+void hw_crc32u8(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
+void hw_crc32u32(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
+void hw_crc32u64(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
+void hw_udotU8(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
 
 static const struct {
   const char *name;
@@ -22,6 +27,11 @@ static const struct {
   {"sha512Rounds2", hw_sha512Rounds2, 80, 64},
   {"sha512Sched2", hw_sha512Sched2, 80, 16},
   {"clmulLo", hw_clmulLo, 32, 16},
+  {"clmulHi", hw_clmulHi, 32, 16},
+  {"crc32u8", hw_crc32u8, 5, 4},
+  {"crc32u32", hw_crc32u32, 8, 4},
+  {"crc32u64", hw_crc32u64, 12, 4},
+  {"udotU8", hw_udotU8, 48, 16},
 };
 
 int main(int argc, char **argv) {

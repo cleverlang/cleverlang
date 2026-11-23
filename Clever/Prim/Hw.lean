@@ -33,17 +33,28 @@ namespace Clever.Prim.Hw
 
 /-- One intrinsic's hardware arm. -/
 structure Intrinsic where
-  name    : String
+  name         : String
   /-- The C feature macro (ACLE) that must be defined for the hardware arm. -/
-  feature : String
+  feature      : String
   /-- The ACLE functions the arm calls (for the build report). -/
-  uses    : List String
+  uses         : List String
+  /-- Whether the hardware arm requires `<arm_neon.h>`. -/
+  usesNeon     : Bool := true
+  /-- Whether the hardware arm requires `<arm_acle.h>` (CRC32 intrinsics). -/
+  usesAcle     : Bool := false
+  /-- Whether the C wrapper should be `static inline __attribute__((always_inline))`. -/
+  alwaysInline : Bool := true
   /-- The C statements of the hardware arm, given the C names of the parameters (in order)
   and the C result type (`struct clv_ret_…` with fields `r0, r1, …` for a tuple). -/
-  body    : List String → String → List String
+  body         : List String → String → List String
 
+private def u8x16 (x : String) : String := s!"(uint8x16_t){x}"
 private def u32x4 (x : String) : String := s!"(uint32x4_t){x}"
 private def u64x2 (x : String) : String := s!"(uint64x2_t){x}"
+
+/-- `#include <arm_acle.h>` under its feature test (CRC32). -/
+def acleInclude : List String :=
+  ["#if defined(__ARM_FEATURE_CRC32) && !defined(CLEVER_NO_HW)", "#include <arm_acle.h>", "#endif"]
 
 def sha256Rounds4 : Intrinsic where
   name := "sha256Rounds4"
@@ -155,6 +166,7 @@ def keccakP1600 : Intrinsic where
   name := "keccakP1600"
   feature := "__ARM_FEATURE_SHA3"
   uses := ["veor3q_u64", "vrax1q_u64", "vxarq_u64", "vbcaxq_u64"]
+  alwaysInline := false
   body ps _ := match ps with
     | [s] =>
       (List.range 25).map (fun i => s!"  uint64x2_t hw_a{i} = vdupq_n_u64(clv_ld64({s} + {8*i}));") ++
@@ -166,6 +178,7 @@ def keccakP1600x2 : Intrinsic where
   name := "keccakP1600x2"
   feature := "__ARM_FEATURE_SHA3"
   uses := ["veor3q_u64", "vrax1q_u64", "vxarq_u64", "vbcaxq_u64"]
+  alwaysInline := false
   body ps _ := match ps with
     | [s0, s1] =>
       (List.range 25).map (fun i =>
@@ -188,8 +201,63 @@ def clmulLo : Intrinsic where
       [s!"  return (clv_v2u64)vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64({u64x2 a}, 0), (poly64_t)vgetq_lane_u64({u64x2 b}, 0)));"]
     | _ => ["#error \"clmulLo: wrong arity\""]
 
+/-- The carry-less product of the high lanes: PMULL2 `Vd.1Q, Vn.2D, Vm.2D`. ACLE:
+`vmull_high_p64(poly64x2_t, poly64x2_t)` returns a `poly128_t`. -/
+def clmulHi : Intrinsic where
+  name := "clmulHi"
+  feature := "__ARM_FEATURE_AES"
+  uses := ["vmull_high_p64"]
+  body ps _ := match ps with
+    | [a, b] =>
+      [s!"  return (clv_v2u64)vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64({u64x2 a}), vreinterpretq_p64_u64({u64x2 b})));"]
+    | _ => ["#error \"clmulHi: wrong arity\""]
+
+/-- IEEE 802.3 CRC-32 byte step: CRC32B (`__crc32b`). -/
+def crc32u8 : Intrinsic where
+  name := "crc32u8"
+  feature := "__ARM_FEATURE_CRC32"
+  uses := ["__crc32b"]
+  usesNeon := false
+  usesAcle := true
+  body ps _ := match ps with
+    | [crc, data] => [s!"  return __crc32b({crc}, {data});"]
+    | _ => ["#error \"crc32u8: wrong arity\""]
+
+/-- IEEE 802.3 CRC-32 32-bit word step: CRC32W (`__crc32w`). -/
+def crc32u32 : Intrinsic where
+  name := "crc32u32"
+  feature := "__ARM_FEATURE_CRC32"
+  uses := ["__crc32w"]
+  usesNeon := false
+  usesAcle := true
+  body ps _ := match ps with
+    | [crc, data] => [s!"  return __crc32w({crc}, {data});"]
+    | _ => ["#error \"crc32u32: wrong arity\""]
+
+/-- IEEE 802.3 CRC-32 64-bit word step: CRC32X (`__crc32d`). -/
+def crc32u64 : Intrinsic where
+  name := "crc32u64"
+  feature := "__ARM_FEATURE_CRC32"
+  uses := ["__crc32d"]
+  usesNeon := false
+  usesAcle := true
+  body ps _ := match ps with
+    | [crc, data] => [s!"  return __crc32d({crc}, {data});"]
+    | _ => ["#error \"crc32u64: wrong arity\""]
+
+/-- Unsigned 8-bit 4-way dot product accumulating into 4xU32: UDOT (`vdotq_u32`). -/
+def udotU8 : Intrinsic where
+  name := "udotU8"
+  feature := "__ARM_FEATURE_DOTPROD"
+  uses := ["vdotq_u32"]
+  body ps _ := match ps with
+    | [acc, a, b] =>
+      [s!"  return (clv_v4u32)vdotq_u32({u32x4 acc}, {u8x16 a}, {u8x16 b});"]
+    | _ => ["#error \"udotU8: wrong arity\""]
+
 def table : List Intrinsic :=
-  [sha256Rounds4, sha256Sched4, sha512Rounds2, sha512Sched2, keccakP1600, keccakP1600x2, clmulLo]
+  [sha256Rounds4, sha256Sched4, sha512Rounds2, sha512Sched2, keccakP1600, keccakP1600x2,
+   clmulLo, clmulHi, crc32u8, crc32u32, crc32u64, udotU8]
 
 def find? (name : String) : Option Intrinsic := table.find? (·.name == name)
 

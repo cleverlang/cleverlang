@@ -31,6 +31,6 @@ echo "== keccakF1600x2 with and without the SHA-3 instructions = model (tests/hw
 python3 tests/hw/keccak.py
 echo "== SHA-256 / SHA-512 known answers (tests/crypto/sha2_kat.py)"
 python3 tests/crypto/sha2_kat.py
-echo "== assembly (tests/asm/sha256_hw.toml, sha512_hw.toml)"
-python3 tools/check_asm.py sha256_hw sha512_hw keccak_x2 clmul
+echo "== assembly (tests/asm/sha256_hw.toml, sha512_hw.toml, keccak_x2.toml, clmul.toml, crc32_hw.toml, udot_hw.toml)"
+python3 tools/check_asm.py sha256_hw sha512_hw keccak_x2 clmul crc32_hw udot_hw
 echo "hw: all checks passed"

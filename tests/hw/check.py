@@ -27,13 +27,14 @@ import random
 import re
 import subprocess
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "out", "hw")
 CLEVER = os.path.join(ROOT, ".lake", "build", "bin", "clever")
 ARM64 = platform.machine() in ("arm64", "aarch64")
-HW_ARCH = ["-march=armv8.2-a+sha2+sha3+aes"] if ARM64 else []
+HW_ARCH = ["-march=armv8.2-a+sha2+sha3+aes+crc+dotprod"] if ARM64 else []
 
 # ---- FIPS 180-4 model ------------------------------------------------------------------
 
@@ -114,6 +115,48 @@ def m_clmulLo(r):
     return p.to_bytes(16, "little")
 
 
+def m_clmulHi(r):
+    # the polynomial product over GF(2) of lane 1 of each operand, schoolbook
+    a, b = words(r[8:16], 8)[0], words(r[24:32], 8)[0]
+    p = 0
+    for i in range(64):
+        if (b >> i) & 1:
+            p ^= a << i
+    return p.to_bytes(16, "little")
+
+
+def crc32_raw(crc, data):
+    # Independent IEEE 802.3 CRC-32 oracle via zlib (zlib pre- and post-inverts the state).
+    return (~zlib.crc32(data, (~crc) & M32)) & M32
+
+
+def m_crc32u8(r):
+    crc = int.from_bytes(r[0:4], "little")
+    return crc32_raw(crc, r[4:5]).to_bytes(4, "little")
+
+
+def m_crc32u32(r):
+    crc = int.from_bytes(r[0:4], "little")
+    return crc32_raw(crc, r[4:8]).to_bytes(4, "little")
+
+
+def m_crc32u64(r):
+    crc = int.from_bytes(r[0:4], "little")
+    return crc32_raw(crc, r[4:12]).to_bytes(4, "little")
+
+
+def m_udotU8(r):
+    acc = words(r[0:16], 4)
+    a, b = r[16:32], r[32:48]
+    out = []
+    for k in range(4):
+        s = acc[k]
+        for j in range(4):
+            s = (s + a[4 * k + j] * b[4 * k + j]) & M32
+        out.append(s)
+    return pack(out, 4)
+
+
 # (name, input bytes per record, output bytes per record, model, lane bytes)
 INTRINSICS = [
     ("sha256Rounds4", 48, 32, m_sha256Rounds4, 4),
@@ -121,6 +164,11 @@ INTRINSICS = [
     ("sha512Rounds2", 80, 64, m_sha512Rounds2, 8),
     ("sha512Sched2", 80, 16, m_sha512Sched2, 8),
     ("clmulLo", 32, 16, m_clmulLo, 8),
+    ("clmulHi", 32, 16, m_clmulHi, 8),
+    ("crc32u8", 5, 4, m_crc32u8, 1),
+    ("crc32u32", 8, 4, m_crc32u32, 4),
+    ("crc32u64", 12, 4, m_crc32u64, 4),
+    ("udotU8", 48, 16, m_udotU8, 1),
 ]
 
 

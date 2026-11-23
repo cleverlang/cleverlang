@@ -1446,10 +1446,11 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
       -- would pass vectors through the ABI and hide them from the caller's schedule
       let isVec (t : VTy) : Bool := t matches .vec ..
-      -- and so is a non-recursive `inline fun` (v1 §4.7) that is still a function: the
-      -- optimizer inlines every call it sees, and LLVM must not undo that at a call that
-      -- remains (a large caller makes it decline)
-      if f.results.any isVec || f.paramTys.any isVec || (f.inline_ && !recursive.contains f.name) then
+      -- and so is a non-recursive `inline fun` (v1 §4.7) that is still a function, or a
+      -- small `@hw` intrinsic wrapper (such as scalar CRC-32) so tight loops inline directly
+      -- to the instruction with zero call overhead
+      let hwInline := f.hw.any fun n => (Prim.Hw.find? n).any (·.alwaysInline)
+      if f.results.any isVec || f.paramTys.any isVec || (f.inline_ && !recursive.contains f.name) || hwInline then
         protos := protos ++ ["static inline " ++ sig ++ " __attribute__((unused, always_inline));"]
       else protos := protos ++ ["static " ++ sig ++ " __attribute__((unused));"]
   let importSig (im : Import) (cname : String) : String :=
@@ -1577,7 +1578,10 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if parNames.isEmpty || wasm then [] else parPrelude ++ [""]) ++
     (if tasksPar then tasksPrelude ++ [""] else []) ++
     (let hws := (m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.Hw.find?
-     if hws.isEmpty then [] else VecPrim.neonInclude ++ Prim.Hw.report hws ++ [""])
+     if hws.isEmpty then [] else
+       (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
+       (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
+       Prim.Hw.report hws ++ [""])
   let parTramps := if wasm then [] else parNames.flatMap fun c =>
     [s!"static void clv_par_{c}(void *ctx, uint64_t lo, uint64_t hi) \{ {c}((uint8_t *)ctx, lo, hi); }", ""]
   let header := header ++ extras ++ (if count then countingPrelude m else [])

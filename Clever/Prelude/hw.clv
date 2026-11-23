@@ -255,18 +255,16 @@ fun keccakP1600x2(s0: &mut Array<U64, 25>, s1: &mut Array<U64, 25>) {
   hwKeccakF1600(s1)
 }
 
-// ---- Carry-less multiplication (PMULL) -----------------------------------------------
+// ---- Carry-less multiplication (PMULL / PMULL2) --------------------------------------
 
-// The carry-less (GF(2)[x]) product of lane 0 of `a` and lane 0 of `b`: bit k of the
-// 128-bit result is the xor of a_i b_j over i + j = k; the low 64 bits in lane 0, the high
-// in lane 1. Lane 1 of each operand is ignored. The body shifts the 128-bit `(xh, x)` =
-// `a << i` one place per bit of `b` and adds it where that bit is set, with masks, so it
-// is constant time. Arm: PMULL (`vmull_p64`).
-@hw("clmulLo")
-fun clmulLo(a: Vec<U64, 2>, b: Vec<U64, 2>): Vec<U64, 2> {
-  var x: U64 = a.lane(0)
+// Carry-less (GF(2)[x]) product of two 64-bit polynomials: bit k of the 128-bit result is
+// the xor of x_i y_j over i + j = k; the low 64 bits in lane 0, the high in lane 1. Shifts
+// the 128-bit `(xh, x)` = `x0 << i` one place per bit of `y0` and adds it where that bit is
+// set, with masks, so it is constant time and has no trap site.
+inline fun hwClmul64(x0: U64, y0: U64): Vec<U64, 2> {
+  var x: U64 = x0
   var xh: U64 = 0u64
-  var y: U64 = b.lane(0)
+  var y: U64 = y0
   var lo: U64 = 0u64
   var hi: U64 = 0u64
   for (i in 0 until 64) {
@@ -279,3 +277,73 @@ fun clmulLo(a: Vec<U64, 2>, b: Vec<U64, 2>): Vec<U64, 2> {
   }
   Vec<U64, 2>(lo, hi)
 }
+
+// Carry-less product of lane 0 of `a` and lane 0 of `b`. Arm: PMULL (`vmull_p64`).
+@hw("clmulLo")
+fun clmulLo(a: Vec<U64, 2>, b: Vec<U64, 2>): Vec<U64, 2> = hwClmul64(a.lane(0), b.lane(0))
+
+// Carry-less product of lane 1 of `a` and lane 1 of `b`. Arm: PMULL2 (`vmull_high_p64`).
+@hw("clmulHi")
+fun clmulHi(a: Vec<U64, 2>, b: Vec<U64, 2>): Vec<U64, 2> = hwClmul64(a.lane(1), b.lane(1))
+
+// ---- IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320) -----------------------------
+
+// 32-bit reflected CRC-32 step (4 little-endian bytes), branchless and constant time.
+inline fun hwCrc32Step32(crc: U32, v: U32): U32 {
+  var c = crc ^ v
+  for (i in 0 until 32) {
+    val m = 0u32 -% (c & 1u32)
+    c = (c >> 1) ^ (0xEDB88320u32 & m)
+  }
+  c
+}
+
+// Update IEEE 802.3 CRC-32 with one byte. Arm: CRC32B (`__crc32b`).
+@hw("crc32u8")
+fun crc32u8(crc: U32, v: U8): U32 {
+  var c = crc ^ v.toU32()
+  for (i in 0 until 8) {
+    val m = 0u32 -% (c & 1u32)
+    c = (c >> 1) ^ (0xEDB88320u32 & m)
+  }
+  c
+}
+
+// Update IEEE 802.3 CRC-32 with 4 little-endian bytes. Arm: CRC32W (`__crc32w`).
+@hw("crc32u32")
+fun crc32u32(crc: U32, v: U32): U32 = hwCrc32Step32(crc, v)
+
+// Update IEEE 802.3 CRC-32 with 8 little-endian bytes (low 32 bits, then high 32 bits).
+// Arm: CRC32X (`__crc32d`).
+@hw("crc32u64")
+fun crc32u64(crc: U32, v: U64): U32 {
+  val lo = hwCrc32Step32(crc, v.truncU32())
+  hwCrc32Step32(lo, (v >> 32).truncU32())
+}
+
+// ---- Unsigned 8-bit 4-way dot product (UDOT) -----------------------------------------
+
+inline fun hwUdotLane(
+  acc: U32,
+  a0: U8,
+  a1: U8,
+  a2: U8,
+  a3: U8,
+  b0: U8,
+  b1: U8,
+  b2: U8,
+  b3: U8
+): U32 =
+  acc +% (a0.toU32() *% b0.toU32()) +% (a1.toU32() *% b1.toU32()) +%
+    (a2.toU32() *% b2.toU32()) +% (a3.toU32() *% b3.toU32())
+
+// For each lane k in 0..3: acc[k] +% sum_{j=0..3} (a[4k+j] * b[4k+j]) (zero-extended U32).
+// Arm: UDOT (`vdotq_u32`).
+@hw("udotU8")
+fun udotU8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> =
+  Vec<U32, 4>(
+    hwUdotLane(acc.lane(0), a.lane(0), a.lane(1), a.lane(2), a.lane(3), b.lane(0), b.lane(1), b.lane(2), b.lane(3)),
+    hwUdotLane(acc.lane(1), a.lane(4), a.lane(5), a.lane(6), a.lane(7), b.lane(4), b.lane(5), b.lane(6), b.lane(7)),
+    hwUdotLane(acc.lane(2), a.lane(8), a.lane(9), a.lane(10), a.lane(11), b.lane(8), b.lane(9), b.lane(10), b.lane(11)),
+    hwUdotLane(acc.lane(3), a.lane(12), a.lane(13), a.lane(14), a.lane(15), b.lane(12), b.lane(13), b.lane(14), b.lane(15))
+  )

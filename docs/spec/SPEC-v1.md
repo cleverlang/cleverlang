@@ -1080,6 +1080,10 @@ is the first variable named.
 | `aesInvMixColumns(s)` | `Vec<U8,16> → Vec<U8,16>` | `InvMixColumns(s)` | `vaesimcq_u8(s)` | `__ARM_FEATURE_AES` |
 | `clmulLo(a, b)` | `(Vec<U64,2>, Vec<U64,2>) → Vec<U64,2>` | carry-less product of lane 0 of `a` and lane 0 of `b`; low 64 bits in lane 0, high in lane 1 | `vmull_p64` | `__ARM_FEATURE_AES` |
 | `clmulHi(a, b)` | same | the same for lane 1 of each | `vmull_high_p64` | `__ARM_FEATURE_AES` |
+| `crc32u8(crc, data)` | `(U32, U8) → U32` | IEEE 802.3 CRC-32 (reflected polynomial `0xEDB88320`) update with 1 byte | `__crc32b(crc, data)` | `__ARM_FEATURE_CRC32` |
+| `crc32u32(crc, data)` | `(U32, U32) → U32` | IEEE 802.3 CRC-32 update with 4 little-endian bytes | `__crc32w(crc, data)` | `__ARM_FEATURE_CRC32` |
+| `crc32u64(crc, data)` | `(U32, U64) → U32` | IEEE 802.3 CRC-32 update with 8 little-endian bytes | `__crc32d(crc, data)` | `__ARM_FEATURE_CRC32` |
+| `udotU8(acc, a, b)` | `(Vec<U32,4>, Vec<U8,16>, Vec<U8,16>) → Vec<U32,4>` | 4-way unsigned byte dot product per `U32` lane, wrapping accumulate | `vdotq_u32(acc, a, b)` | `__ARM_FEATURE_DOTPROD` |
 | `sha256Rounds4(abcd, efgh, wk)` | `(Vec<U32,4>)³ → (Vec<U32,4>, Vec<U32,4>)` | four rounds of FIPS 180-4 §6.2.2 step 3 with `wk` lane `i` = `W[t+i] + K[t+i]`; returns the new `(abcd, efgh)` | `vsha256hq_u32(abcd, efgh, wk)`, `vsha256h2q_u32(efgh, abcd, wk)` | `__ARM_FEATURE_SHA2` |
 | `sha256Sched4(w0, w1, w2, w3)` | `(Vec<U32,4>)⁴ → Vec<U32,4>` | `W[16..19]` from `w_i = W[4i..4i+3]` (§6.2.2 step 1) | `vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3)` | `__ARM_FEATURE_SHA2` |
 | `sha512Rounds2(ab, cd, ef, gh, wk)` | `(Vec<U64,2>)⁵ → (Vec<U64,2>)⁴` | two rounds of FIPS 180-4 §6.4.2 step 3 with `wk` lane `i` = `W[t+i] + K[t+i]`; returns the new `(ab, cd, ef, gh)` | `x = vaddq_u64(vextq_u64(wk, wk, 1), gh)`, `T = vsha512hq_u64(x, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1))`; result `(vsha512h2q_u64(T, cd, ab), ab, vaddq_u64(cd, T), ef)` (derivation below) | `__ARM_FEATURE_SHA512` |
@@ -1137,7 +1141,7 @@ a secret-AES program fails to compile with `-DCLEVER_NO_HW` alone.
 
 | Claim | Status |
 |---|---|
-| Reference body is the AES / SHA / GHASH primitive | SHA: tested against an independent FIPS 180-4 model and, through `lib/crypto`, the NIST vectors. `clmulLo`: tested against a schoolbook GF(2) product. AES, `clmulHi`, GHASH: not implemented |
+| Reference body is the AES / SHA / GHASH / CRC / DotProd primitive | SHA: tested against an independent FIPS 180-4 model and, through `lib/crypto`, the NIST vectors. `clmulLo`/`clmulHi`: tested against a schoolbook GF(2) product. `crc32u8`/`crc32u32`/`crc32u64`: tested against `zlib.crc32`. `udotU8`: tested against exact integer lane dot products. AES, GHASH: not implemented |
 | Instruction equals reference | **assumed**, tested as below; listed by `clever trust` (C target) |
 | Fallback is used when the feature is absent | tested with `-DCLEVER_NO_HW` |
 
