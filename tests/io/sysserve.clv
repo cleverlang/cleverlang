@@ -1,0 +1,331 @@
+// Net's multi-core server members (SPEC-v3 §4.4, 2026-11-24): `listenOnReuse`, `send2`
+// and `sendFile`, under the network oracle on every host (`oracle`) and natively over
+// loopback TCP (`loopback`). tests/io/serve.sh runs both.
+
+fun put(out: &mut Out, label: &Bytes, v: U64) {
+  out.write(label)
+  out.printU64(v)
+}
+
+// byte `i` of the test file and of the large body
+fun fileByte(i: U64): U8 = ((i *% 131u64) +% (i >> 8)).truncU8()
+fun bodyByte(i: U64): U8 = ((i *% 29u64) ^ (i >> 11)).truncU8()
+
+// a file of `n` bytes `fileByte(0 ..)`, written through the view; 0 on success
+partial fun makeFile(fs: &mut Fs, path: &Bytes, n: U64): U64 {
+  val h = fs.open(path, 1u64)
+  if (h == 0u64) { return 1u64 }
+  var chunk = Bytes.zeros(65536u64)
+  var at = 0u64
+  while (at < n) {
+    var k = n - at
+    if (k > chunk.len) { k = chunk.len }
+    var part = Bytes()
+    for (j in 0u64 until k) { part.push(fileByte(at + j)) }
+    if (fs.write(h, part) != k) { return 2u64 }
+    at = at + k
+  }
+  fs.close(h)
+  0u64
+}
+
+partial fun runOracle(fs: &mut Fs, net: &mut Net, out: &mut Out, err: &mut Out): U8 {
+  var page = Bytes()
+  page.append(b"<h1>static page</h1>\n")
+  val w = fs.open(b"page.html", 1u64)
+  if (w == 0u64 || fs.write(w, page) != page.len) {
+    err.println(b"cannot write page.html")
+    return 1u8
+  }
+  val f = fs.open(b"page.html", 0u64)
+  // the listener, the connection (the oracle's peer 0) and its request
+  val l = net.listenOnReuse(b"127.0.0.1", 8080u64)
+  val lport = net.port(l)
+  put(out, b"listener port ", lport)
+  val c = net.accept(l)
+  var req = Bytes.zeros(64u64)
+  val n = net.recv(c, req)
+  out.write(b"request ")
+  out.write(req.sub(0u64, n))
+  put(out, b"send2 ", net.send2(c, b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n", page))
+  put(out, b"file all ", net.sendFile(fs, f, c, 0u64, 1000u64))
+  put(out, b"file slice ", net.sendFile(fs, f, c, 4u64, 6u64))
+  put(out, b"file tail ", net.sendFile(fs, f, c, 18u64, 100u64))
+  put(out, b"file past end ", net.sendFile(fs, f, c, 999u64, 10u64))
+  put(out, b"file len 0 ", net.sendFile(fs, f, c, 0u64, 0u64))
+  put(out, b"send2 empty ", net.send2(c, b"", b""))
+  // what is refused: no file, a file opened to write, a listener as the connection, a
+  // send after shutdown, a closed connection
+  put(out, b"file handle 0 ", net.sendFile(fs, 0u64, c, 0u64, 10u64))
+  put(out, b"file opened to write ", net.sendFile(fs, w, c, 0u64, 10u64))
+  put(out, b"file to a listener ", net.sendFile(fs, f, l, 0u64, 10u64))
+  put(out, b"send2 to a listener ", net.send2(l, b"a", b"b"))
+  net.shutdown(c)
+  put(out, b"send2 after shutdown ", net.send2(c, b"a", b"b"))
+  put(out, b"file after shutdown ", net.sendFile(fs, f, c, 0u64, 10u64))
+  net.close(c)
+  put(out, b"send2 closed ", net.send2(c, b"a", b"b"))
+  0u8
+}
+
+// connections accepted from `l` without blocking (a watched listener answers 0 when none
+// is waiting)
+partial fun drainAccept(net: &mut Net, l: U64, conns: &mut Buf<U64>): U64 {
+  var k = 0u64
+  while (true) {
+    val c = net.accept(l)
+    if (c == 0u64) { break }
+    conns.push(c)
+    k = k + 1u64
+  }
+  k
+}
+
+// SO_REUSEPORT: two listeners on one port, both accepting; a port held without it refused
+partial fun testReuse(net: &mut Net, out: &mut Out, err: &mut Out): U8 {
+  val l1 = net.listenOnReuse(b"127.0.0.1", 0u64)
+  val port = net.port(l1)
+  val l2 = net.listenOnReuse(b"127.0.0.1", port)
+  if (l1 == 0u64 || l2 == 0u64) {
+    err.println(b"listenOnReuse failed")
+    return 1u8
+  }
+  if (net.listenOn(b"127.0.0.1", port) != 0u64) {
+    err.println(b"listenOn took a port held with SO_REUSEPORT")
+    return 1u8
+  }
+  val plain = net.listenOn(b"127.0.0.1", 0u64)
+  val plainPort = net.port(plain)
+  if (net.listenOnReuse(b"127.0.0.1", plainPort) != 0u64) {
+    err.println(b"listenOnReuse took a port held without SO_REUSEPORT")
+    return 1u8
+  }
+  net.close(plain)
+  val p = net.poller()
+  net.watch(p, l1, 1u64)
+  net.watch(p, l2, 1u64)
+  val want = 64u64
+  var clients = Buf<U64>()
+  for (i in 0u64 until want) {
+    val c = net.connect(b"127.0.0.1", port)
+    if (c == 0u64) {
+      err.println(b"connect failed")
+      return 1u8
+    }
+    clients.push(c)
+  }
+  var conns = Buf<U64>()
+  var a1 = 0u64
+  var a2 = 0u64
+  var events = Bytes.zeros(64u64)
+  var rounds = 0u64
+  while (a1 + a2 < want && rounds < 400u64) {
+    net.wait(p, events, 25u64)
+    a1 = a1 + drainAccept(net, l1, conns)
+    a2 = a2 + drainAccept(net, l2, conns)
+    rounds = rounds + 1u64
+  }
+  if (a1 + a2 != want) {
+    err.println(b"not every connection was accepted")
+    return 1u8
+  }
+  // how the kernel spread them (not checked: the kernel's choice)
+  out.write(b"split ")
+  out.printU64(a1)
+  out.write(b"split ")
+  out.printU64(a2)
+  for (i in 0u64 until conns.len) { net.close(conns[i]) }
+  for (i in 0u64 until clients.len) { net.close(clients[i]) }
+  net.close(l1)
+  net.close(l2)
+  out.println(b"reuse ok")
+  0u8
+}
+
+// a connected pair over loopback: (server side, client side), 0 on failure
+partial fun pairUp(net: &mut Net): (U64, U64) {
+  val l = net.listen(0u64)
+  val lp = net.port(l)
+  val cc = net.connect(b"127.0.0.1", lp)
+  val sc = net.accept(l)
+  net.close(l)
+  (sc, cc)
+}
+
+// everything `c` receives until the peer closes
+partial fun recvAll(net: &mut Net, c: U64): Bytes {
+  var all = Bytes()
+  var buf = Bytes.zeros(65536u64)
+  while (true) {
+    val n = net.recv(c, buf)
+    if (n == 0u64 || n == fsFail) { break }
+    all.append(buf.sub(0u64, n))
+  }
+  all
+}
+
+// the exact bytes of send2 and of file slices, and what is refused
+partial fun testExact(fs: &mut Fs, net: &mut Net, out: &mut Out, err: &mut Out): U8 {
+  if (makeFile(fs, b"page.bin", 3000u64) != 0u64) {
+    err.println(b"cannot write page.bin")
+    return 1u8
+  }
+  val f = fs.open(b"page.bin", 0u64)
+  val wf = fs.open(b"other.bin", 1u64)
+  val (sc, cc) = pairUp(net)
+  if (f == 0u64 || wf == 0u64 || sc == 0u64 || cc == 0u64) {
+    err.println(b"setup failed")
+    return 1u8
+  }
+  var bad = 0u64
+  if (net.send2(sc, b"HDR", b"BODY") != 7u64) { bad = bad + 1u64 }
+  if (net.sendFile(fs, f, sc, 10u64, 100u64) != 100u64) { bad = bad + 1u64 }
+  if (net.sendFile(fs, f, sc, 2990u64, 50u64) != 10u64) { bad = bad + 1u64 }
+  if (net.sendFile(fs, f, sc, 5000u64, 5u64) != 0u64) { bad = bad + 1u64 }
+  if (net.sendFile(fs, f, sc, 0u64, 0u64) != 0u64) { bad = bad + 1u64 }
+  if (net.send2(sc, b"", b"!") != 1u64) { bad = bad + 1u64 }
+  // the kinds of handle: a listener, a file handle as the connection, a socket as the file,
+  // a file opened to write
+  val l = net.listen(0u64)
+  if (net.sendFile(fs, f, l, 0u64, 1u64) != fsFail) { bad = bad + 1u64 }
+  if (net.send2(f, b"a", b"b") != fsFail) { bad = bad + 1u64 }
+  if (net.sendFile(fs, sc, sc, 0u64, 1u64) != fsFail) { bad = bad + 1u64 }
+  if (net.sendFile(fs, wf, sc, 0u64, 1u64) != fsFail) { bad = bad + 1u64 }
+  net.close(l)
+  net.shutdown(sc)
+  val got = recvAll(net, cc)
+  var want = Bytes()
+  want.append(b"HDRBODY")
+  for (i in 10u64 until 110u64) { want.push(fileByte(i)) }
+  for (i in 2990u64 until 3000u64) { want.push(fileByte(i)) }
+  want.push(33u8)
+  if (got != want) {
+    err.println(b"received bytes differ")
+    bad = bad + 1u64
+  }
+  net.close(sc)
+  net.close(cc)
+  fs.close(f)
+  fs.close(wf)
+  if (bad != 0u64) {
+    put(err, b"exact: failed checks ", bad)
+    return 1u8
+  }
+  out.println(b"exact ok")
+  0u8
+}
+
+// a large file and a large body on a non-blocking connection, the reader slower than the
+// writer: partial sends, `netAgain`, and resumption
+partial fun testLarge(fs: &mut Fs, net: &mut Net, out: &mut Out, err: &mut Out): U8 {
+  val size = 4194304u64
+  if (makeFile(fs, b"big.bin", size) != 0u64) {
+    err.println(b"cannot write big.bin")
+    return 1u8
+  }
+  val f = fs.open(b"big.bin", 0u64)
+  val (sc, cc) = pairUp(net)
+  val p = net.poller()
+  net.watch(p, sc, 2u64)
+  var hdr = Bytes()
+  for (i in 0u64 until 1000u64) { hdr.push(65u8 + (i % 26u64).truncU8()) }
+  var body = Bytes()
+  for (i in 0u64 until 3145728u64) { body.push(bodyByte(i)) }
+  var buf = Bytes.zeros(262144u64)
+  var recvd = 0u64
+  var hash = 1469598103934665603u64
+  var agains = 0u64
+  var off = 0u64
+  while (off < size) {
+    val r = net.sendFile(fs, f, sc, off, size - off)
+    if (r == fsFail) {
+      err.println(b"sendFile failed")
+      return 1u8
+    }
+    if (r == netAgain) {
+      agains = agains + 1u64
+      val n = net.recv(cc, buf)
+      for (j in 0u64 until n) { hash = (hash ^ buf[j].toU64()) *% 1099511628211u64 }
+      recvd = recvd + n
+    } else {
+      off = off + r
+    }
+  }
+  val total = hdr.len + body.len
+  var sent = 0u64
+  while (sent < total) {
+    var h = Bytes()
+    var b = Bytes()
+    if (sent < hdr.len) {
+      h.append(hdr.sub(sent, hdr.len - sent))
+      b.append(body)
+    } else {
+      b.append(body.sub(sent - hdr.len, body.len - (sent - hdr.len)))
+    }
+    val r = net.send2(sc, h, b)
+    if (r == fsFail) {
+      err.println(b"send2 failed")
+      return 1u8
+    }
+    if (r == netAgain) {
+      agains = agains + 1u64
+      val n = net.recv(cc, buf)
+      for (j in 0u64 until n) { hash = (hash ^ buf[j].toU64()) *% 1099511628211u64 }
+      recvd = recvd + n
+    } else {
+      sent = sent + r
+    }
+  }
+  net.shutdown(sc)
+  while (true) {
+    val n = net.recv(cc, buf)
+    if (n == 0u64 || n == fsFail) { break }
+    for (j in 0u64 until n) { hash = (hash ^ buf[j].toU64()) *% 1099511628211u64 }
+    recvd = recvd + n
+  }
+  var want = 1469598103934665603u64
+  for (i in 0u64 until size) { want = (want ^ fileByte(i).toU64()) *% 1099511628211u64 }
+  for (i in 0u64 until hdr.len) { want = (want ^ hdr[i].toU64()) *% 1099511628211u64 }
+  for (i in 0u64 until body.len) { want = (want ^ body[i].toU64()) *% 1099511628211u64 }
+  if (recvd != size + total || hash != want) {
+    put(err, b"large: received ", recvd)
+    return 1u8
+  }
+  if (agains == 0u64) {
+    err.println(b"large: the writer never had to wait")
+    return 1u8
+  }
+  out.println(b"large ok")
+  0u8
+}
+
+// `under`: a file outside the view cannot be opened, so it cannot be sent
+partial fun testUnder(fs: Fs, net: &mut Net, out: &mut Out, err: &mut Out): U8 {
+  var fs1 = fs
+  fs1.mkdir(b"sub")
+  var sub = fs1.under(b"sub")
+  val outside = sub.open(b"../page.bin", 0u64)
+  val (sc, cc) = pairUp(net)
+  if (outside != 0u64 || net.sendFile(sub, outside, sc, 0u64, 10u64) != fsFail) {
+    err.println(b"under: a file outside the view was sent")
+    return 1u8
+  }
+  net.close(sc)
+  net.close(cc)
+  out.println(b"under ok")
+  0u8
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() < 1u64) {
+    err.println(b"usage: sysserve oracle | sysserve loopback")
+    return 2u8
+  }
+  val mode = args.bytes(0u64)
+  if (mode == b"oracle") { return runOracle(fs, net, out, err) }
+  if (testReuse(net, out, err) != 0u8) { return 1u8 }
+  if (testExact(fs, net, out, err) != 0u8) { return 1u8 }
+  if (testLarge(fs, net, out, err) != 0u8) { return 1u8 }
+  testUnder(fs, net, out, err)
+}

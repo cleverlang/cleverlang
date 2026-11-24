@@ -2469,6 +2469,15 @@ walker, Lower and the backends are right.
     port, ms)`, `recvTimeout(c, buf, ms)` (`netAgain` when the time passed; poll(2));
     `shutdown(c)` (the write half); `setNoDelay(c, on)`; `peerAddr(c, buf)` (`1.2.3.4:5`,
     `[::1]:5`).
+  - Multi-core servers (2026-11-24): `Net.listenOnReuse(addr, port)` is `listenOn` with
+    SO_REUSEPORT, so every worker holds its own listener on one port and runs its own
+    accept loop (how the kernel spreads connections is the kernel's); `send2(c, hdr, body)`
+    sends two buffers in one `writev`, uncopied (bytes sent, `netAgain`, fsFail);
+    `sendFile(fs, f, c, off, len)` sends up to `len` bytes of an open file from `off` by
+    `sendfile` (pread + send where the kernel refuses; `CLEVER_NET_NO_SENDFILE=1` forces
+    that path). It takes both capabilities: `f` must be a file a file system view opened
+    to read (modes 0 or 3), read as `readAt` reads it (an operation of `fs` too), and `c` a
+    connection, so neither capability alone moves file bytes to the network.
   - `Args.env(name): Bytes?` over the pure externs `ioEnvLen` / `ioEnvByte` (read only,
     fixed for a run like the arguments). `Io.env(..)` as a method is not possible: a
     function taking an `Io` other than `main` is refused (§4.5 rule 1), so the String form is
@@ -2825,6 +2834,7 @@ an ordinary model.
   | `In.read` | `ioInput` bytes | standard input | `fread` | standard input |
   | `Args.env` | `ioEnvLen`/`ioEnvByte` | only `--env NAME=VALUE` (hermetic) | `getenv` | `process.env` |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |
+  | `Net.listenOnReuse/send2/sendFile` | `answer` (`sendFile` also counts an `Fs` operation) | oracle: `send2` and `sendFile` write their bytes to the transcript | SO_REUSEPORT, writev, sendfile (macOS, Linux; else pread + send), or the oracle | oracle only |
   | exit status of `main(io: Io): U8` | — | exit code | `return` of `main` | `process.exitCode` |
 
   **Determinism.** Under the oracles every new member is a function of the world: the

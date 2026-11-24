@@ -350,6 +350,13 @@ fun NetAt.udpRecvFrom(&mut this, s: U64, buf: &mut Bytes, peer: &mut Bytes): U64
 }
 fun NetAt.udpPort(&mut this, s: U64): U64 = this.answer()
 fun NetAt.udpClose(&mut this, s: U64): U64 = this.answer()
+fun NetAt.listenOnReuse(&mut this, addr: &Bytes, port: U64): U64 = this.answer()
+fun NetAt.send2(&mut this, c: U64, hdr: &Bytes, body: &Bytes): U64 = this.answer()
+// reads the file through the file system view: one of its operations, and one of the network's
+fun NetAt.sendFile(&mut this, fs: &mut FsAt, f: U64, c: U64, off: U64, len: U64): U64 {
+  fs = FsAt(fs.dir, fs.ro, fs.ops + 1)
+  this.answer()
+}
 
 // TCP. Handles are numbers; 0 is a failure. A handle made non-blocking by `watch` never
 // blocks: `recv` and `send` answer `netAgain` and `accept` answers 0 when they would.
@@ -416,6 +423,29 @@ cap class Net models NetAt {
   extern fun udpPort(&mut this, s: U64): U64 = "clever_net_udp_port"
   // closes a UDP socket (0 on success, `fsFail` on error)
   extern fun udpClose(&mut this, s: U64): U64 = "clever_net_udp_close"
+
+  // Multi-core servers (2026-11-24).
+  // `listenOn` with SO_REUSEPORT: every worker opens its own listener on the same `addr` and
+  // `port` and runs its own accept loop, with no shared listener (how the kernel spreads the
+  // connections over the listeners is its own; Linux balances them). Port 0 picks a free
+  // port for the first; the others pass that port. A port held by a listener without
+  // SO_REUSEPORT is refused. 0 on failure.
+  @symbol("clever_net_listen_on_reuse")
+  extern fun listenOnReuse(&mut this, addr: &Bytes, port: U64): U64
+  // `hdr` then `body` on connection `c` in one system call (writev), neither copied: how many
+  // bytes were sent, counting `hdr` first (all of both unless non-blocking); `netAgain` when
+  // non-blocking and nothing could be sent; fsFail on error
+  extern fun send2(&mut this, c: U64, hdr: &Bytes, body: &Bytes): U64 = "clever_net_send2"
+  // up to `len` bytes of the file `f` from offset `off` (as far as the file goes) sent on
+  // connection `c` by the kernel (sendfile), without passing through the program: how many
+  // (0 at or past the end); `netAgain` when non-blocking and nothing could be sent; fsFail on
+  // error, and when `f` is not a file of `fs` opened to read (mode 0 or 3) or `c` not a
+  // connection. The file is read as `readAt` reads it, with the same guarantee: `f` must be
+  // a file handle that a file system view opened (through `under`, only files below it can
+  // be opened), and both capabilities are needed, so `Net` alone cannot read a file and `Fs`
+  // alone cannot write to the network.
+  @symbol("clever_net_send_file")
+  extern fun sendFile(&mut this, fs: &mut Fs, f: U64, c: U64, off: U64, len: U64): U64
 
   // two networks for two concurrent users (attenuation: consumes this one); the model
   // divides the answers into two independent sequences

@@ -1276,7 +1276,32 @@ def netCall (name : String) (args : List Val) (M : Mem)
   | "clever_net_pair", [] => ret ws M 0
   | "clever_net_listen_on", [.ptr _, .bv _ _, .bv _ port] =>
     ret { ws with netH := ws.netH.push (some (.listener (if port == 0 then 40000 else port))) } M (ws.netH.size + 1)
+  | "clever_net_listen_on_reuse", [.ptr _, .bv _ _, .bv _ port] =>
+    ret { ws with netH := ws.netH.push (some (.listener (if port == 0 then 40000 else port))) } M (ws.netH.size + 1)
   | "clever_net_connect_timeout", [.ptr _, .bv _ _, .bv _ _, .bv _ _] => peer ws
+  -- `send2`: one transcript line of `hdr` then `body`
+  | "clever_net_send2", [.bv _ c, .ptr x, .bv _ n, .ptr y, .bv _ m] =>
+    match (ws.netH[c - 1]?).join with
+    | some (.conn _ _ _ sh) =>
+      if c == 0 || sh then return ← ret ws M fsFail
+      let bs := (← rd x n) ++ (← rd y m)
+      let line := s!"net {c}: {netEscape bs}\n"
+      ret ws { M with err := M.err ++ line.toUTF8 } bs.size
+    | _ => ret ws M fsFail
+  -- `sendFile`: also an operation of the file system view (its count moves); the bytes of an
+  -- open file of the view at `off`, as `readAt` reads them, go to the transcript
+  | "clever_net_send_file", [.ptr fo, .bv _ f, .bv _ c, .bv _ off, .bv _ len] =>
+    let fst ← rd fo 24
+    let M ← wr M (fo + 16) (le64Bytes ((le64 fst 16 + 1) % 2 ^ 64))
+    let file := if f == 0 then none else (ws.fileH[f - 1]?).join
+    match file, (ws.netH[c - 1]?).join with
+    | some (p, _, fm), some (.conn _ _ _ sh) =>
+      if (fm != 0 && fm != 3) || c == 0 || sh || off ≥ 2 ^ 63 then return ← ret ws M fsFail
+      let content := ((ws.files.find? (·.1 == p)).map (·.2)).getD .empty
+      let bs := content.extract (min off content.size) (min content.size (off + len))
+      let line := s!"net {c}: {netEscape bs}\n"
+      ret ws { M with err := M.err ++ line.toUTF8 } bs.size
+    | _, _ => ret ws M fsFail
   | "clever_net_shutdown", [.bv _ c] =>
     match (ws.netH[c - 1]?).join with
     | some (.conn b pos i _) =>

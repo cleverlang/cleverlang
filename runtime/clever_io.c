@@ -69,10 +69,12 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/epoll.h>
+#include <sys/sendfile.h>
 #else
 #include <sys/event.h>
 #endif
@@ -1205,7 +1207,9 @@ uint64_t clever_net_listen(uint8_t *net, uint64_t port) {
   return (uint64_t)fd + 1;
 }
 
-uint64_t clever_net_listen_on(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port) {
+/* `listenOn`, and with `reuse` `listenOnReuse`: SO_REUSEPORT before the bind, so several
+   listeners (one per worker) share the address and port; 0 where the host has no SO_REUSEPORT */
+static uint64_t clv_net_listen_addr(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port, int reuse) {
   if (clv_net_op(net) == 1) {
     clv_net_h h = {1, port ? port : 40000, 0, 0, 0, 1, 0, 0, 0, 0};
     pthread_mutex_lock(&clv_net_mu);
@@ -1235,6 +1239,17 @@ uint64_t clever_net_listen_on(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t 
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   if (ss.ss_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+  if (reuse) {
+#ifdef SO_REUSEPORT
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
+      close(fd);
+      return 0;
+    }
+#else
+    close(fd);
+    return 0;
+#endif
+  }
   if (bind(fd, (struct sockaddr *)&ss, sl) != 0 || listen(fd, 1024) != 0) {
     close(fd);
     return 0;
@@ -1244,6 +1259,14 @@ uint64_t clever_net_listen_on(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t 
     return 0;
   }
   return (uint64_t)fd + 1;
+}
+
+uint64_t clever_net_listen_on(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port) {
+  return clv_net_listen_addr(net, addr, n, port, 0);
+}
+
+uint64_t clever_net_listen_on_reuse(uint8_t *net, uint8_t *addr, uint64_t n, uint64_t port) {
+  return clv_net_listen_addr(net, addr, n, port, 1);
 }
 
 uint64_t clever_net_port(uint8_t *net, uint64_t l) {
@@ -1319,6 +1342,25 @@ uint64_t clever_net_recv(uint8_t *net, uint64_t c, uint8_t *buf, uint64_t n) {
   return (uint64_t)r;
 }
 
+/* the oracle's transcript of what the program sends on `c` (`a` then `b`): one line
+   `net C: <bytes>` on standard error, escaped */
+static void clv_net_transcript(uint64_t c, const uint8_t *a, uint64_t an, const uint8_t *b, uint64_t bn) {
+  fflush(stdout);
+  fprintf(stderr, "net %llu: ", (unsigned long long)c);
+  for (int part = 0; part < 2; part++) {
+    const uint8_t *src = part ? b : a;
+    uint64_t n = part ? bn : an;
+    for (uint64_t i = 0; i < n; i++) {
+      uint8_t x = src[i];
+      if (x == 10) fputs("\\n", stderr);
+      else if (x == 92) fputs("\\\\", stderr);
+      else if (x >= 32 && x < 127) fputc(x, stderr);
+      else fprintf(stderr, "\\x%02x", x);
+    }
+  }
+  fputc('\n', stderr);
+}
+
 uint64_t clever_net_send(uint8_t *net, uint64_t c, uint8_t *src, uint64_t n) {
   if (clv_net_op(net) == 1) {
     pthread_mutex_lock(&clv_net_mu);
@@ -1327,16 +1369,7 @@ uint64_t clever_net_send(uint8_t *net, uint64_t c, uint8_t *src, uint64_t n) {
       pthread_mutex_unlock(&clv_net_mu);
       return CLV_FAIL;
     }
-    fflush(stdout);
-    fprintf(stderr, "net %llu: ", (unsigned long long)c);
-    for (uint64_t i = 0; i < n; i++) {
-      uint8_t b = src[i];
-      if (b == 10) fputs("\\n", stderr);
-      else if (b == 92) fputs("\\\\", stderr);
-      else if (b >= 32 && b < 127) fputc(b, stderr);
-      else fprintf(stderr, "\\x%02x", b);
-    }
-    fputc('\n', stderr);
+    clv_net_transcript(c, src, n, 0, 0);
     pthread_mutex_unlock(&clv_net_mu);
     return n;
   }
@@ -1347,6 +1380,179 @@ uint64_t clever_net_send(uint8_t *net, uint64_t c, uint8_t *src, uint64_t n) {
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return put ? put : CLV_AGAIN;
     if (r <= 0) return put ? put : CLV_FAIL;
+    put += (uint64_t)r;
+  }
+  return put;
+}
+
+/* the most bytes one writev / sendfile call is asked for (a partial write resumes) */
+#define CLV_NET_CHUNK ((uint64_t)1 << 30)
+
+uint64_t clever_net_send2(uint8_t *net, uint64_t c, uint8_t *hdr, uint64_t hn, uint8_t *body, uint64_t bn) {
+  /* a count is below CLV_AGAIN */
+  if (bn > UINT64_MAX - 2 || hn > UINT64_MAX - 2 - bn) {
+    clv_net_op(net);
+    return CLV_FAIL;
+  }
+  if (clv_net_op(net) == 1) {
+    pthread_mutex_lock(&clv_net_mu);
+    clv_net_h *h = clv_net_get_locked(c);
+    if (!h || h->listener || h->shut) {
+      pthread_mutex_unlock(&clv_net_mu);
+      return CLV_FAIL;
+    }
+    clv_net_transcript(c, hdr, hn, body, bn);
+    pthread_mutex_unlock(&clv_net_mu);
+    return hn + bn;
+  }
+  if (clv_net_fd_kind(c) != 1 || hn > (uint64_t)SIZE_MAX || bn > (uint64_t)SIZE_MAX) return CLV_FAIL;
+  uint64_t total = hn + bn, put = 0;
+  while (put < total) {
+    struct iovec iov[2];
+    int k = 0;
+    uint64_t room = CLV_NET_CHUNK;
+    if (put < hn) {
+      uint64_t m = hn - put < room ? hn - put : room;
+      iov[k].iov_base = hdr + put;
+      iov[k].iov_len = (size_t)m;
+      room -= m;
+      k++;
+    }
+    uint64_t boff = put < hn ? 0 : put - hn;
+    if (room && bn > boff) {
+      uint64_t m = bn - boff < room ? bn - boff : room;
+      iov[k].iov_base = body + boff;
+      iov[k].iov_len = (size_t)m;
+      k++;
+    }
+    ssize_t r = writev((int)(c - 1), iov, k);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return put ? put : CLV_AGAIN;
+    if (r <= 0) return put ? put : CLV_FAIL;
+    put += (uint64_t)r;
+  }
+  return put;
+}
+
+/* CLEVER_NET_NO_SENDFILE=1: `sendFile` always takes the pread + send path (the tests run it) */
+static int clv_net_no_sendfile(void) {
+  static _Atomic int v = -1;
+  int x = atomic_load_explicit(&v, memory_order_relaxed);
+  if (x < 0) {
+    const char *e = getenv("CLEVER_NET_NO_SENDFILE");
+    x = e && *e && strcmp(e, "0") != 0;
+    atomic_store_explicit(&v, x, memory_order_relaxed);
+  }
+  return x;
+}
+
+/* `n` bytes of file `fd` from `off` sent on socket `s` through a buffer: how many were sent
+   (stops early when the socket would block), or -1 with errno */
+static int64_t clv_net_copy_send(int fd, int s, uint64_t off, uint64_t n) {
+  uint8_t buf[65536];
+  uint64_t put = 0;
+  while (put < n) {
+    size_t want = n - put < sizeof buf ? (size_t)(n - put) : sizeof buf;
+    ssize_t r = pread(fd, buf, want, (off_t)(off + put));
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) return put ? (int64_t)put : -1;
+    if (r == 0) break;
+    size_t got = (size_t)r, sent = 0;
+    while (sent < got) {
+      ssize_t w = send(s, buf + sent, got - sent, 0);
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0) {
+        int e = errno;
+        put += sent;
+        if (put) return (int64_t)put;
+        errno = e;
+        return -1;
+      }
+      if (w == 0) return (int64_t)(put + sent);
+      sent += (size_t)w;
+    }
+    put += got;
+  }
+  return (int64_t)put;
+}
+
+uint64_t clever_net_send_file(uint8_t *net, uint8_t *fs, uint64_t f, uint64_t c, uint64_t off, uint64_t len) {
+  int mode = clv_net_op(net);
+  clv_fs_op(fs);
+  int fm = clv_fs_mode(f);
+  if ((fm != 0 && fm != 3) || off > (uint64_t)INT64_MAX) return CLV_FAIL;
+  int fd = (int)(f - 1);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return CLV_FAIL;
+  uint64_t size = (uint64_t)st.st_size;
+  uint64_t avail = off >= size ? 0 : (size - off < len ? size - off : len);
+  if (mode == 1) {
+    pthread_mutex_lock(&clv_net_mu);
+    clv_net_h *h = clv_net_get_locked(c);
+    int ok = h && !h->listener && !h->shut;
+    pthread_mutex_unlock(&clv_net_mu);
+    if (!ok || avail > (uint64_t)SIZE_MAX) return CLV_FAIL;
+    uint8_t *b = malloc(avail ? (size_t)avail : 1);
+    if (!b) return CLV_FAIL;
+    uint64_t got = 0;
+    while (got < avail) {
+      ssize_t r = pread(fd, b + got, (size_t)(avail - got), (off_t)(off + got));
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) break;
+      got += (uint64_t)r;
+    }
+    pthread_mutex_lock(&clv_net_mu);
+    clv_net_transcript(c, b, got, 0, 0);
+    pthread_mutex_unlock(&clv_net_mu);
+    free(b);
+    return got;
+  }
+  if (clv_net_fd_kind(c) != 1) return CLV_FAIL;
+  int s = (int)(c - 1);
+  uint64_t put = 0;
+  int fallback = clv_net_no_sendfile();
+  while (put < avail && !fallback) {
+    uint64_t want = avail - put < CLV_NET_CHUNK ? avail - put : CLV_NET_CHUNK;
+#if defined(__APPLE__)
+    off_t sb = (off_t)want; /* 0 would mean "to the end of the file": `want` is never 0 */
+    int r = sendfile(fd, s, (off_t)(off + put), &sb, NULL, 0);
+    if (sb > 0) put += (uint64_t)sb; /* also the partial count of an EAGAIN or EINTR */
+    if (r == 0) {
+      if (sb == 0) break; /* the file ended (it shrank) */
+      continue;
+    }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return put ? put : CLV_AGAIN;
+    if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EINVAL || errno == ENOTSOCK) {
+      fallback = 1;
+      break;
+    }
+    return put ? put : CLV_FAIL;
+#elif defined(__linux__)
+    off_t o = (off_t)(off + put); /* by pointer: the handle's position does not move */
+    ssize_t r = sendfile(s, fd, &o, (size_t)want);
+    if (r > 0) {
+      put += (uint64_t)r;
+      continue;
+    }
+    if (r == 0) break;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return put ? put : CLV_AGAIN;
+    if (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP) {
+      fallback = 1;
+      break;
+    }
+    return put ? put : CLV_FAIL;
+#else
+    fallback = 1;
+#endif
+  }
+  if (fallback && put < avail) {
+    int64_t r = clv_net_copy_send(fd, s, off + put, avail - put);
+    if (r < 0) {
+      if (put) return put;
+      return errno == EAGAIN || errno == EWOULDBLOCK ? CLV_AGAIN : CLV_FAIL;
+    }
     put += (uint64_t)r;
   }
   return put;

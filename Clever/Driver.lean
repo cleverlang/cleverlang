@@ -392,7 +392,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return (⟨prog.decls ++ pre.decls⟩, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clv`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 17). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 18). -/
 def ioPrelude : String := include_str "Prelude/io.clv"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -1522,7 +1522,7 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
 /-- `runtime/clever_io.c`: the C host of the standard capabilities. Lake does not track
-`include_str`: change this comment when the file changes (rev 4). -/
+`include_str`: change this comment when the file changes (rev 5). -/
 def ioRuntimeC : String := include_str "../runtime/clever_io.c"
 
 /-- A native executable's C (`clever c F --exe`): the program's C, the standard

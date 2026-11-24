@@ -66,3 +66,4 @@ echo "io: $n runs agree (interp, native, wasm, native --caps=host); ledger.clv's
 tests/io/world.sh
 tests/io/sys.sh
 bash tests/io/udp.sh
+bash tests/io/serve.sh

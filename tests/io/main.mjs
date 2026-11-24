@@ -334,6 +334,30 @@ const imports = { env: {
     writeSync(2, `net ${c}: ${escape(bytes(b, n))}\n`);
     return n;
   },
+  clever_net_listen_on_reuse: (o, a, an, port) => imports.env.clever_net_listen(o, port),
+  clever_net_send2: (o, c, h, hn, b, bn) => {
+    netOp(o);
+    const x = netGet(c);
+    if (!x || x.listener || x.poller || x.udp || x.shut) return FAIL;
+    const all = Buffer.concat([bytes(h, hn), bytes(b, bn)]);
+    writeSync(2, `net ${c}: ${escape(all)}\n`);
+    return BigInt(all.length);
+  },
+  // the file is read as clever_fs_read_at reads it (an operation of the file system view too)
+  clever_net_send_file: (o, fo, f, c, off, len) => {
+    netOp(o);
+    fsOp(fo);
+    const fl = fdOf.get(Number(f));
+    if (fl === undefined || (fl.mode !== 0 && fl.mode !== 3)) return FAIL;
+    const x = netGet(c);
+    if (!x || x.listener || x.poller || x.udp || x.shut || off >= 2n ** 63n) return FAIL;
+    const size = BigInt(fs.fstatSync(fl.fd).size);
+    const avail = off >= size ? 0n : (size - off < len ? size - off : len);
+    const buf = Buffer.alloc(Number(avail));
+    const got = preadAll(fl.fd, buf, Number(off));
+    writeSync(2, `net ${c}: ${escape(buf.subarray(0, got))}\n`);
+    return BigInt(got);
+  },
   clever_net_close: (o, h) => {
     netOp(o);
     const x = netGet(h);
