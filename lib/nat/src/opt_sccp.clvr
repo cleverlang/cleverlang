@@ -1,0 +1,402 @@
+package nat
+
+// =============================================================================================
+// Sparse Conditional Constant Propagation (Wegman & Zadeck 1991): values on a three-level
+// lattice (unknown / constant / varying), only along CFG edges proven executable. Constant
+// branches become jumps, constant values become constants, unreachable blocks disappear.
+// Plus the constant folder shared with the algebraic simplifier.
+// =============================================================================================
+
+const LT_TOP: U8 = 0u8
+const LT_CONST: U8 = 1u8
+const LT_BOT: U8 = 2u8
+
+// sign-extend the low `bits` of x
+@noabort(strict)
+fun sx(x: U64, bits: U64): U64 {
+  if (bits >= 64u64 || bits == 0u64) { return x }
+  val m = 1u64 << (bits - 1u64)
+  val v = x & ((1u64 << bits) - 1u64)
+  (v ^ m) -% m
+}
+
+// signed comparison of 64-bit two's complement values
+@noabort(strict)
+fun slt64(a: U64, b: U64): Bool = (a ^ 0x8000000000000000u64) < (b ^ 0x8000000000000000u64)
+
+// fold op over constants (ok = false when it cannot be folded)
+partial fun foldOp(op: U8, t: U8, at: U8, a: U64, b: U64, c: U64, imm: U64, ok: &mut Bool): U64 {
+  ok = true
+  val mk = tyMask(t)
+  val w = tyBits(t)
+  if (isVecTy(t)) {
+    ok = false
+    return 0u64
+  }
+  if (op == O_ADD) { return (a +% b) & mk }
+  if (op == O_SUB) { return (a -% b) & mk }
+  if (op == O_MUL) { return (a *% b) & mk }
+  if (op == O_AND) { return a & b }
+  if (op == O_OR) { return a | b }
+  if (op == O_XOR) { return (a ^ b) & mk }
+  if (op == O_UDIV || op == O_UREM) {
+    if (b == 0u64) {
+      ok = false
+      return 0u64
+    }
+    return if (op == O_UDIV) a / b else a % b
+  }
+  if (op == O_SDIV || op == O_SREM) {
+    if (b == 0u64) {
+      ok = false
+      return 0u64
+    }
+    val sa = sx(a, w)
+    val sb = sx(b, w)
+    val na = slt64(sa, 0u64)
+    val nb = slt64(sb, 0u64)
+    val ua = if (na) 0u64 -% sa else sa
+    val ub = if (nb) 0u64 -% sb else sb
+    if (op == O_SDIV) {
+      val q = ua / ub
+      return (if (na != nb) 0u64 -% q else q) & mk
+    }
+    val r = ua % ub
+    return (if (na) 0u64 -% r else r) & mk
+  }
+  if (op == O_SHL) { return if (b >= w) 0u64 else ((a << b) & mk) }
+  if (op == O_LSHR) { return if (b >= w) 0u64 else (a >> b) }
+  if (op == O_ASHR) {
+    val sa = sx(a, w)
+    val k = if (b >= w) w - 1u64 else b
+    val r = if (slt64(sa, 0u64)) ~((~sa) >> k) else (sa >> k)
+    return r & mk
+  }
+  if (op == O_ROTR || op == O_ROTL) {
+    val k0 = b % w
+    val k = if (op == O_ROTL) (w - k0) % w else k0
+    if (k == 0u64) { return a }
+    return ((a >> k) | (a << (w - k))) & mk
+  }
+  if (op == O_UMULH) { return mulHi(a, b) }
+  if (op == O_ICMP) {
+    val ww = tyBits(at)
+    var r = false
+    if (imm == CC_EQ) { r = a == b }
+    if (imm == CC_NE) { r = a != b }
+    if (imm == CC_ULT) { r = a < b }
+    if (imm == CC_ULE) { r = a <= b }
+    if (imm == CC_UGT) { r = a > b }
+    if (imm == CC_UGE) { r = a >= b }
+    if (imm == CC_SLT) { r = slt64(sx(a, ww), sx(b, ww)) }
+    if (imm == CC_SLE) { r = !slt64(sx(b, ww), sx(a, ww)) }
+    if (imm == CC_SGT) { r = slt64(sx(b, ww), sx(a, ww)) }
+    if (imm == CC_SGE) { r = !slt64(sx(a, ww), sx(b, ww)) }
+    return if (r) 1u64 else 0u64
+  }
+  if (op == O_SELECT) { return if (a != 0u64) b else c }
+  if (op == O_ZEXT) { return a }
+  if (op == O_SEXT) { return sx(a, tyBits(at)) & mk }
+  if (op == O_TRUNC) { return a & mk }
+  if (op == O_ADC) { return (a +% b +% c) & mk }
+  if (op == O_SBC) { return (a -% b -% c) & mk }
+  if (op == O_ADCO) {
+    val wa = tyBits(at)
+    if (wa == 64u64) {
+      val s1 = a +% b
+      val c1 = s1 < a
+      val s2 = s1 +% c
+      return if (c1 || s2 < s1) 1u64 else 0u64
+    }
+    return if ((a + b + c) > tyMask(at)) 1u64 else 0u64
+  }
+  if (op == O_SBCO) {
+    // borrow out of a - b - c
+    if (b == 0xFFFFFFFFFFFFFFFFu64 && c != 0u64) { return 1u64 }
+    return if (a < b +% c || (b +% c) < b) 1u64 else 0u64
+  }
+  if (op == O_CLZ) {
+    val wa = tyBits(at)
+    if (a == 0u64) { return wa }
+    return clz(a) - (64u64 - wa)
+  }
+  if (op == O_CTZ) {
+    val wa = tyBits(at)
+    if (a == 0u64) { return wa }
+    return ctz(a)
+  }
+  if (op == O_POPCNT) {
+    var x = a
+    var cnt = 0u64
+    while (x != 0u64) {
+      x = x & (x - 1u64)
+      cnt = cnt + 1u64
+    }
+    return cnt
+  }
+  if (op == O_UMIN) { return if (a < b) a else b }
+  if (op == O_UMAX) { return if (a > b) a else b }
+  if (op == O_BSWAP) {
+    var r = 0u64
+    val nb = tyBits(t) / 8u64
+    for (k in 0u64 until nb) { r = r | (((a >> (8u64 * k)) & 255u64) << (8u64 * (nb - 1u64 - k))) }
+    return r
+  }
+  // floats (IEEE semantics of the host, identical to the target's)
+  if (t == T_F64 && (op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV)) {
+    val x = F64.fromBits(a)
+    val y = F64.fromBits(b)
+    val r = if (op == O_FADD) x + y else if (op == O_FSUB) x - y else if (op == O_FMUL) x * y else x / y
+    return r.toBits()
+  }
+  if (t == T_F32 && (op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV)) {
+    val x = F32.fromBits(a.truncU32())
+    val y = F32.fromBits(b.truncU32())
+    val r = if (op == O_FADD) x + y else if (op == O_FSUB) x - y else if (op == O_FMUL) x * y else x / y
+    return r.toBits().toU64()
+  }
+  if (op == O_FNEG && (t == T_F64 || t == T_F32)) { return a ^ (if (t == T_F64) 0x8000000000000000u64 else 0x80000000u64) }
+  if (op == O_BITCAST && !isVecTy(t) && !isVecTy(at)) { return a & mk }
+  ok = false
+  0u64
+}
+
+// def -> users (CSR)
+partial fun M.users(&this, f: U32, uStart: &mut Buf<U32>, uList: &mut Buf<U32>) {
+  val n = this.iOp.len
+  var cnt = Buf<U32>.zeros(n)
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ops = this.operands(i)
+      for (j in 0u64 until ops.len) { if (ops[j] != NONE) { cnt[ops[j].toU64()] = cnt[ops[j].toU64()] + 1u32 } }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  uStart.clear()
+  uList.clear()
+  var acc = 0u32
+  for (v in 0u64 until n) {
+    uStart.push(acc)
+    acc = acc + cnt[v]
+    cnt[v] = 0u32
+  }
+  uStart.push(acc)
+  for (q in 0u64 until acc.toU64()) { uList.push(NONE) }
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ops = this.operands(i)
+      for (j in 0u64 until ops.len) {
+        val o = ops[j]
+        if (o != NONE) {
+          val oi = o.toU64()
+          // one entry per (use, user): duplicates are harmless for the worklists
+          uList[(uStart[oi] + cnt[oi]).toU64()] = i
+          cnt[oi] = cnt[oi] + 1u32
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+}
+
+partial fun M.sccp(&mut this, f: U32): Bool {
+  val n = this.iOp.len
+  val nb = this.bFirst.len
+  var lat = Buf<U8>.zeros(n)
+  var val0 = Buf<U64>.zeros(n)
+  var reach = Buf<U8>.zeros(nb)
+  // executable edges: (from, to) pairs as a set in a flat list (edges per function are few)
+  var exFrom = Buf<U32>()
+  var exTo = Buf<U32>()
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  this.users(f, uStart, uList)
+  var cfgWork = Buf<U32>()   // pairs (from, to)
+  var ssaWork = Buf<U32>()
+  val e = this.fEntry[f.toU64()]
+  cfgWork.push(NONE)
+  cfgWork.push(e)
+  var iter = 0u64
+  while ((cfgWork.len > 0u64 || ssaWork.len > 0u64) && iter < 10000000u64) {
+    iter = iter + 1u64
+    if (cfgWork.len > 0u64) {
+      val to = cfgWork[cfgWork.len - 1u64]
+      val from = cfgWork[cfgWork.len - 2u64]
+      cfgWork.pop()
+      cfgWork.pop()
+      // already executable?
+      var seen = false
+      for (q in 0u64 until exFrom.len) { if (exFrom[q] == from && exTo[q] == to) { seen = true } }
+      if (!seen) {
+        exFrom.push(from)
+        exTo.push(to)
+        val first = reach[to.toU64()] == 0u8
+        reach[to.toU64()] = 1u8
+        var i = this.bFirst[to.toU64()]
+        while (i != NONE) {
+          if (this.iOp[i.toU64()] == O_PHI || first) { this.sccpVisit(i, lat, val0, reach, exFrom, exTo, cfgWork, ssaWork) }
+          i = this.iNext[i.toU64()]
+        }
+      }
+    } else {
+      val v = ssaWork[ssaWork.len - 1u64]
+      ssaWork.pop()
+      val vi = v.toU64()
+      for (q in uStart[vi].toU64() until uStart[vi + 1u64].toU64()) {
+        val u = uList[q]
+        if (u != NONE && this.iBlk[u.toU64()] != NONE && reach[this.iBlk[u.toU64()].toU64()] == 1u8) {
+          this.sccpVisit(u, lat, val0, reach, exFrom, exTo, cfgWork, ssaWork)
+        }
+      }
+    }
+  }
+  // rewrite
+  var changed = false
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    val b = bs[k]
+    if (reach[b.toU64()] == 0u8) {
+      this.bDead[b.toU64()] = 1u8
+      changed = true
+    }
+  }
+  val live = this.blocksOf(f)
+  for (k in 0u64 until live.len) {
+    var i = this.bFirst[live[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (ii < lat.len && lat[ii] == LT_CONST && op != O_CONST && this.iTy[ii] != T_VOID && !isVecTy(this.iTy[ii])) {
+        val c = this.mkInst(O_CONST, this.iTy[ii], NONE, NONE, NONE, val0[ii], 0u32)
+        this.insertBefore(i, c)
+        this.replaceAllUses(f, i, c)
+        if (!this.hasEffect(i)) { this.remove(i) }
+        changed = true
+        this.regs[R_SCCP] = this.regs[R_SCCP] + 1u64
+      } else if (op == O_CBR) {
+        val ci = this.iA[ii].toU64()
+        // a condition replaced by a new constant above has no lattice entry
+        val isK = if (ci >= lat.len) this.iOp[ci] == O_CONST else lat[ci] == LT_CONST
+        val kv = if (ci >= lat.len) this.iImm[ci] else val0[ci]
+        if (isK) {
+          val t = if (kv != 0u64) this.iB[ii] else this.iC[ii]
+          this.iOp[ii] = O_BR
+          this.iB[ii] = t
+          this.iA[ii] = NONE
+          this.iC[ii] = NONE
+          changed = true
+        }
+      } else if (op == O_TRAPIF) {
+        val ci = this.iA[ii].toU64()
+        val isK = if (ci >= lat.len) this.iOp[ci] == O_CONST else lat[ci] == LT_CONST
+        val kv = if (ci >= lat.len) this.iImm[ci] else val0[ci]
+        if (isK && kv == 0u64) {
+          this.remove(i)
+          changed = true
+        }
+      }
+      i = nx
+    }
+  }
+  if (changed) {
+    // phis lose inputs from removed / no longer branching blocks
+    for (k in 0u64 until live.len) {
+      var i = this.bFirst[live[k].toU64()]
+      while (i != NONE) {
+        if (this.iOp[i.toU64()] == O_PHI) { this.prunePhi(i) }
+        i = this.iNext[i.toU64()]
+      }
+    }
+  }
+  changed
+}
+
+partial fun edgeExec(exFrom: &Buf<U32>, exTo: &Buf<U32>, from: U32, to: U32): Bool {
+  for (q in 0u64 until exFrom.len) { if (exFrom[q] == from && exTo[q] == to) { return true } }
+  false
+}
+
+partial fun M.sccpVisit(&this, i: U32, lat: &mut Buf<U8>, val0: &mut Buf<U64>, reach: &Buf<U8>, exFrom: &Buf<U32>,
+    exTo: &Buf<U32>, cfgWork: &mut Buf<U32>, ssaWork: &mut Buf<U32>) {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  val b = this.iBlk[ii]
+  if (op == O_CBR) {
+    val ci = this.iA[ii].toU64()
+    if (lat[ci] == LT_CONST) {
+      cfgWork.push(b)
+      cfgWork.push(if (val0[ci] != 0u64) this.iB[ii] else this.iC[ii])
+    } else if (lat[ci] == LT_BOT) {
+      cfgWork.push(b)
+      cfgWork.push(this.iB[ii])
+      cfgWork.push(b)
+      cfgWork.push(this.iC[ii])
+    }
+    return
+  }
+  if (op == O_BR) {
+    cfgWork.push(b)
+    cfgWork.push(this.iB[ii])
+    return
+  }
+  if (this.iTy[ii] == T_VOID || lat[ii] == LT_BOT) { return }
+  var nl = LT_BOT
+  var nv = 0u64
+  if (op == O_CONST) {
+    nl = LT_CONST
+    nv = this.iImm[ii]
+  } else if (op == O_PHI) {
+    val l = this.iX[ii]
+    nl = LT_TOP
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val p = this.listAt(l, 2u64 * q)
+      val v = this.listAt(l, 2u64 * q + 1u64)
+      if (edgeExec(exFrom, exTo, p, b)) {
+        val vl = lat[v.toU64()]
+        if (vl == LT_BOT) { nl = LT_BOT }
+        else if (vl == LT_CONST) {
+          if (nl == LT_TOP) {
+            nl = LT_CONST
+            nv = val0[v.toU64()]
+          } else if (nl == LT_CONST && nv != val0[v.toU64()]) { nl = LT_BOT }
+        }
+      }
+    }
+  } else if (this.isPure(i) && !isVecTy(this.iTy[ii])) {
+    val a = this.iA[ii]
+    val bb = this.iB[ii]
+    val c = this.iC[ii]
+    val la = if (a == NONE) LT_CONST else lat[a.toU64()]
+    val lb = if (bb == NONE) LT_CONST else lat[bb.toU64()]
+    val lc = if (c == NONE) LT_CONST else lat[c.toU64()]
+    if (op == O_SELECT && la == LT_CONST) {
+      // only the chosen operand matters
+      val pick = if (val0[a.toU64()] != 0u64) bb else c
+      nl = lat[pick.toU64()]
+      nv = val0[pick.toU64()]
+    } else if ((op == O_AND || op == O_MUL) && ((la == LT_CONST && val0[a.toU64()] == 0u64) || (lb == LT_CONST && bb != NONE && val0[bb.toU64()] == 0u64))) {
+      nl = LT_CONST
+      nv = 0u64
+    } else if (la == LT_BOT || lb == LT_BOT || lc == LT_BOT) {
+      nl = LT_BOT
+    } else if (la == LT_TOP || lb == LT_TOP || lc == LT_TOP) {
+      nl = LT_TOP
+    } else {
+      var ok = true
+      val at = if (a == NONE) T_VOID else this.iTy[a.toU64()]
+      nv = foldOp(op, this.iTy[ii], at, if (a == NONE) 0u64 else val0[a.toU64()], if (bb == NONE) 0u64 else val0[bb.toU64()],
+        if (c == NONE) 0u64 else val0[c.toU64()], this.iImm[ii], ok)
+      nl = if (ok) LT_CONST else LT_BOT
+    }
+  }
+  if (nl != lat[ii] || (nl == LT_CONST && nv != val0[ii])) {
+    if (lat[ii] == LT_CONST && nl == LT_CONST) { nl = LT_BOT }
+    lat[ii] = nl
+    val0[ii] = nv
+    ssaWork.push(i)
+  }
+}

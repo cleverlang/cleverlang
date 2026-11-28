@@ -1,0 +1,409 @@
+package nat
+
+// =============================================================================================
+// CFG simplification, block layout, loop-invariant code motion and bounds-check elimination.
+//
+// Alias model (Clever's guarantee): distinct parameters never alias a written one (`&mut` is
+// exclusive, second-class borrows cannot be stored), stack slots and globals are distinct
+// objects, and a buffer's elements never overlap its header. Two addresses may alias unless
+// their roots are provably distinct objects. Runtime functions (__*) are not given this.
+// =============================================================================================
+
+// the root object of an address: strips constant / variable additions. Kinds: 1 param, 2 slot,
+// 3 global, 4 load (the data of the object at root `iA` + imm), 0 unknown
+partial fun M.rootOf(&this, v0: U32): U32 {
+  var v = v0
+  var steps = 0u64
+  while (steps < 64u64) {
+    val op = this.iOp[v.toU64()]
+    if (op == O_ADD || op == O_SUB) {
+      // the pointer side: the operand that is not a scaled index
+      val a = this.iA[v.toU64()]
+      val b = this.iB[v.toU64()]
+      if (this.isAddrLike(a)) { v = a } else if (this.isAddrLike(b) && op == O_ADD) { v = b } else { return v }
+    } else {
+      return v
+    }
+    steps = steps + 1u64
+  }
+  v
+}
+
+// is v a pointer (a param / slot / global / loaded pointer or an addition on one)?
+partial fun M.isAddrLike(&this, v: U32): Bool {
+  val op = this.iOp[v.toU64()]
+  op == O_PARAM || op == O_SLOTADDR || op == O_GADDR || (op == O_LOAD && this.iTy[v.toU64()] == T_I64) ||
+  ((op == O_ADD || op == O_SUB) && this.isAddrLike(this.iA[v.toU64()]))
+}
+
+partial fun M.isRtFn(&this, f: U32): Bool {
+  val s = this.fName[f.toU64()].toU64()
+  this.symLen[s] > 2u32 && this.symPool[this.symOff[s].toU64()] == 95u8 && this.symPool[this.symOff[s].toU64() + 1u64] == 95u8
+}
+
+// may the memory at addresses p and q overlap?
+partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
+  if (this.isRtFn(f)) { return true }
+  val rp = this.rootOf(p)
+  val rq = this.rootOf(q)
+  if (rp == rq) { return true }
+  val op = this.iOp[rp.toU64()]
+  val oq = this.iOp[rq.toU64()]
+  val known = (op == O_PARAM || op == O_SLOTADDR || op == O_GADDR || op == O_LOAD) && (oq == O_PARAM || oq == O_SLOTADDR || oq == O_GADDR || oq == O_LOAD)
+  if (!known) { return true }
+  if (op != oq) {
+    // a param / slot / global versus the data loaded through a (different) object
+    return false
+  }
+  if (op == O_LOAD) {
+    // data pointers loaded from distinct objects, or from distinct fields
+    val pa = this.iA[rp.toU64()]
+    val qa = this.iA[rq.toU64()]
+    if (this.iImm[rp.toU64()] != this.iImm[rq.toU64()]) { return false }
+    return this.mayAlias(f, pa, qa)
+  }
+  if (op == O_GADDR) { return this.iImm[rp.toU64()] == this.iImm[rq.toU64()] }
+  if (op == O_SLOTADDR) { return this.iImm[rp.toU64()] == this.iImm[rq.toU64()] }
+  // two different parameters
+  false
+}
+
+// ---- CFG simplification ----
+partial fun M.retarget(&mut this, p: U32, from: U32, to: U32) {
+  val t = this.bLast[p.toU64()]
+  if (t == NONE) { return }
+  val ti = t.toU64()
+  if (this.iOp[ti] == O_BR && this.iB[ti] == from) { this.iB[ti] = to }
+  if (this.iOp[ti] == O_CBR) {
+    if (this.iB[ti] == from) { this.iB[ti] = to }
+    if (this.iC[ti] == from) { this.iC[ti] = to }
+  }
+}
+
+partial fun M.simplifyCfg(&mut this, f: U32): Bool {
+  var changed = false
+  var again = true
+  var rounds = 0u64
+  while (again && rounds < 50u64) {
+    again = false
+    rounds = rounds + 1u64
+    this.removeUnreachable(f)
+    var c = newCfg()
+    this.predLists(f, c)
+    val bs = this.blocksOf(f)
+    val e = this.fEntry[f.toU64()]
+    var k = 0u64
+    while (k < bs.len && !again) {
+      val b = bs[k]
+      val bi = b.toU64()
+      val t = this.bLast[bi]
+      // CBR to the same block twice -> BR
+      if (t != NONE && this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] == this.iC[t.toU64()]) {
+        this.iOp[t.toU64()] = O_BR
+        this.iA[t.toU64()] = NONE
+        this.iC[t.toU64()] = NONE
+        again = true
+      } else if (t != NONE && this.iOp[t.toU64()] == O_BR) {
+        val s = this.iB[t.toU64()]
+        val si = s.toU64()
+        if (s != b && s != e && c.pCnt[si] == 1u32) {
+          // merge s into b
+          this.remove(t)
+          var i = this.bFirst[si]
+          while (i != NONE) {
+            val nx = this.iNext[i.toU64()]
+            if (this.iOp[i.toU64()] == O_PHI) {
+              val l = this.iX[i.toU64()]
+              val v = this.listAt(l, 1u64)
+              this.replaceAllUses(f, i, v)
+              this.remove(i)
+            } else {
+              this.unlink(i)
+              this.append(b, i)
+            }
+            i = nx
+          }
+          this.bDead[si] = 1u8
+          // successors' phis: s -> b
+          val ss = this.succs(b)
+          for (q in 0u64 until ss.len) { this.renamePhiPred(ss[q], s, b) }
+          again = true
+        } else if (s != b && this.bFirst[bi] == t && b != e) {
+          // an empty forwarding block: predecessors jump straight to s
+          var ok = true
+          val first = this.bFirst[si]
+          val sHasPhi = first != NONE && this.iOp[first.toU64()] == O_PHI
+          for (q in 0u64 until c.pCnt[bi].toU64()) {
+            val p = c.preds[(c.pStart[bi] + q.truncU32()).toU64()]
+            val pss = this.succs(p)
+            for (j in 0u64 until pss.len) { if (pss[j] == s && sHasPhi) { ok = false } }
+            if (p == b) { ok = false }
+          }
+          if (ok && c.pCnt[bi] > 0u32) {
+            for (q in 0u64 until c.pCnt[bi].toU64()) {
+              val p = c.preds[(c.pStart[bi] + q.truncU32()).toU64()]
+              this.retarget(p, b, s)
+            }
+            if (sHasPhi) {
+              var j = first
+              while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+                val l = this.iX[j.toU64()]
+                var items = Buf<U32>()
+                for (q in 0u64 until this.listLen(l) / 2u64) {
+                  val pb = this.listAt(l, 2u64 * q)
+                  val pv = this.listAt(l, 2u64 * q + 1u64)
+                  if (pb == b) {
+                    for (r in 0u64 until c.pCnt[bi].toU64()) {
+                      items.push(c.preds[(c.pStart[bi] + r.truncU32()).toU64()])
+                      items.push(pv)
+                    }
+                  } else {
+                    items.push(pb)
+                    items.push(pv)
+                  }
+                }
+                val nl = this.newList(items)
+                this.iX[j.toU64()] = nl
+                j = this.iNext[j.toU64()]
+              }
+            }
+            this.bDead[bi] = 1u8
+            again = true
+          }
+        }
+      }
+      k = k + 1u64
+    }
+    if (again) { changed = true }
+  }
+  changed
+}
+
+partial fun M.renamePhiPred(&mut this, s: U32, from: U32, to: U32) {
+  var j = this.bFirst[s.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val l = this.iX[j.toU64()]
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val p = l.toU64() + 1u64 + 2u64 * q
+      if (this.lst[p] == from) { this.lst[p] = to }
+    }
+    j = this.iNext[j.toU64()]
+  }
+}
+
+// lay blocks out in reverse postorder, visiting the second successor first so that the first
+// (the loop body / then branch) falls through
+partial fun M.layoutBlocks(&mut this, f: U32) {
+  val nb = this.bFirst.len
+  var post = Buf<U32>()
+  var visited = Buf<U8>.zeros(nb)
+  var stB = Buf<U32>()
+  var stK = Buf<U32>()
+  val e = this.fEntry[f.toU64()]
+  stB.push(e)
+  stK.push(0u32)
+  visited[e.toU64()] = 1u8
+  while (stB.len > 0u64) {
+    val top = stB.len - 1u64
+    val b = stB[top]
+    val ss = this.succs(b)
+    val k = stK[top].toU64()
+    if (k < ss.len) {
+      stK[top] = stK[top] + 1u32
+      val s = ss[ss.len - 1u64 - k]
+      if (visited[s.toU64()] == 0u8) {
+        visited[s.toU64()] = 1u8
+        stB.push(s)
+        stK.push(0u32)
+      }
+    } else {
+      post.push(b)
+      stB.pop()
+      stK.pop()
+    }
+  }
+  // relink: live blocks in RPO; unreachable ones are dropped
+  var prev = NONE
+  var r = post.len
+  while (r > 0u64) {
+    r = r - 1u64
+    val b = post[r]
+    if (prev == NONE) { this.fEntry[f.toU64()] = b } else { this.bNext[prev.toU64()] = b }
+    prev = b
+  }
+  if (prev != NONE) {
+    this.bNext[prev.toU64()] = NONE
+    this.fLastBlk[f.toU64()] = prev
+  }
+}
+
+// ---- preheaders ----
+// make sure every loop header has a single outside predecessor ending in BR header; true when
+// the CFG changed
+partial fun M.ensurePreheaders(&mut this, f: U32): Bool {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var lp = newLoops()
+  this.findLoops(f, c, lp)
+  for (l in 0u64 until lp.header.len) {
+    val h = lp.header[l]
+    val hi = h.toU64()
+    var outs = Buf<U32>()
+    for (q in 0u64 until c.pCnt[hi].toU64()) {
+      val p = c.preds[(c.pStart[hi] + q.truncU32()).toU64()]
+      if (!lp.contains(l.truncU32(), p)) { outs.push(p) }
+    }
+    if (outs.len == 1u64) {
+      val t = this.bLast[outs[0].toU64()]
+      if (!(t != NONE && this.iOp[t.toU64()] == O_BR)) {
+        this.makePreheader(f, h, outs)
+        return true
+      }
+    } else if (outs.len > 1u64) {
+      this.makePreheader(f, h, outs)
+      return true
+    }
+  }
+  false
+}
+
+partial fun M.makePreheader(&mut this, f: U32, h: U32, outs: &Buf<U32>) {
+  val p = this.newBlock(f)
+  for (k in 0u64 until outs.len) { this.retarget(outs[k], h, p) }
+  // header phis: the outside inputs move to the preheader
+  var j = this.bFirst[h.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val l = this.iX[j.toU64()]
+    var inside = Buf<U32>()
+    var outsideItems = Buf<U32>()
+    for (q in 0u64 until this.listLen(l) / 2u64) {
+      val pb = this.listAt(l, 2u64 * q)
+      val pv = this.listAt(l, 2u64 * q + 1u64)
+      var isOut = false
+      for (k in 0u64 until outs.len) { if (outs[k] == pb) { isOut = true } }
+      if (isOut) {
+        outsideItems.push(pb)
+        outsideItems.push(pv)
+      } else {
+        inside.push(pb)
+        inside.push(pv)
+      }
+    }
+    var v = NONE
+    if (outsideItems.len == 2u64) { v = outsideItems[1] } else {
+      val nl = this.newList(outsideItems)
+      v = this.mkInst(O_PHI, this.iTy[j.toU64()], NONE, NONE, NONE, 0u64, nl)
+      this.append(p, v)
+    }
+    inside.push(p)
+    inside.push(v)
+    val nl2 = this.newList(inside)
+    this.iX[j.toU64()] = nl2
+    j = this.iNext[j.toU64()]
+  }
+  this.br(p, h)
+}
+
+// ---- LICM ----
+partial fun M.preheaderOf(&this, c: &Cfg, lp: &Loops, l: U32): U32 {
+  val h = lp.header[l.toU64()].toU64()
+  var pre = NONE
+  for (q in 0u64 until c.pCnt[h].toU64()) {
+    val p = c.preds[(c.pStart[h] + q.truncU32()).toU64()]
+    if (!lp.contains(l, p)) { pre = p }
+  }
+  pre
+}
+
+partial fun M.licm(&mut this, f: U32): U64 {
+  var guard = 0u64
+  while (this.ensurePreheaders(f) && guard < 100u64) { guard = guard + 1u64 }
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var lp = newLoops()
+  this.findLoops(f, c, lp)
+  val nb = this.bFirst.len
+  var moved = 0u64
+  var l = lp.header.len
+  while (l > 0u64) {
+    l = l - 1u64
+    val lu = l.truncU32()
+    val pre = this.preheaderOf(c, lp, lu)
+    if (pre != NONE) {
+      var inL = Buf<U8>.zeros(nb)
+      val s0 = lp.bodyStart[l].toU64()
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) { inL[lp.body[s0 + k].toU64()] = 1u8 }
+      // memory effects of the loop: stores (their addresses) and calls
+      var stores = Buf<U32>()
+      var hasCall = false
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) {
+        var i = this.bFirst[lp.body[s0 + k].toU64()]
+        while (i != NONE) {
+          val op = this.iOp[i.toU64()]
+          if (op == O_STORE) { stores.push(this.iB[i.toU64()]) }
+          if (op == O_CALL || op == O_SYSCALL) { hasCall = true }
+          i = this.iNext[i.toU64()]
+        }
+      }
+      val term = this.bLast[pre.toU64()]
+      // iterate the body in RPO until nothing moves
+      var again = true
+      while (again) {
+        again = false
+        for (r in 0u64 until c.rpo.len) {
+          val b = c.rpo[r]
+          if (inL[b.toU64()] == 1u8) {
+            var i = this.bFirst[b.toU64()]
+            while (i != NONE) {
+              val nx = this.iNext[i.toU64()]
+              if (this.hoistable(f, i, inL, stores, hasCall, b == lp.header[l])) {
+                this.unlink(i)
+                this.insertBefore(term, i)
+                moved = moved + 1u64
+                again = true
+              }
+              i = nx
+            }
+          }
+        }
+      }
+    }
+  }
+  this.regs[R_LICM] = this.regs[R_LICM] + moved
+  moved
+}
+
+partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>, hasCall: Bool, inHeader: Bool): Bool {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op == O_PHI || op == O_PARAM) { return false }
+  val isLoad = op == O_LOAD
+  if (!this.isPure(i) && !isLoad) { return false }
+  // division may fault on some targets: only by a non-zero constant (and never signed -1)
+  if (op == O_UDIV || op == O_UREM || op == O_SDIV || op == O_SREM) {
+    val d = this.iB[ii]
+    if (!this.isC(d) || this.cv(d) == 0u64) { return false }
+    if ((op == O_SDIV || op == O_SREM) && (this.cv(d) & tyMask(this.iTy[ii])) == tyMask(this.iTy[ii])) { return false }
+  }
+  val ops = this.operands(i)
+  for (k in 0u64 until ops.len) {
+    val o = ops[k]
+    if (o != NONE) {
+      val ob = this.iBlk[o.toU64()]
+      if (ob != NONE && inL[ob.toU64()] == 1u8) { return false }
+    }
+  }
+  if (isLoad) {
+    if (hasCall) { return false }
+    val addr = this.iA[ii]
+    for (k in 0u64 until stores.len) { if (this.mayAlias(f, addr, stores[k])) { return false } }
+    // speculation: header loads execute whenever the loop is entered; otherwise only object
+    // headers (a parameter / slot / global root, small offset) are always readable
+    if (!inHeader) {
+      val r = this.rootOf(addr)
+      val ro = this.iOp[r.toU64()]
+      if (!((ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR) && r == addr && this.iImm[ii] < 24u64)) { return false }
+    }
+  }
+  true
+}

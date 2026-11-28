@@ -2,21 +2,51 @@ package nat
 
 // ---- the per-function pipeline and the module build ----
 
+// the scalar optimizer on one function (passes selectable by mask for debugging)
+partial fun optimizeFn(m: &mut M, f: U32, loops: Bool) {
+  val pm = m.regs[R_PASSMASK]
+  for (round in 0u64 until 2u64) {
+    if ((pm & 1u64) != 0u64) { val a = m.sccp(f) }
+    if ((pm & 2u64) != 0u64) { val b = m.simplify(f) }
+    val c = m.simplifyPhis(f)
+    if ((pm & 4u64) != 0u64) { val d = m.gvn(f) }
+    val e = m.dce(f)
+    if ((pm & 8u64) != 0u64) { val g = m.simplifyCfg(f) }
+    if (loops) {
+      if ((pm & 16u64) != 0u64) { val h = m.licm(f) }
+      if ((pm & 32u64) != 0u64) { val i = m.bce(f) }
+      if ((pm & 2u64) != 0u64) { val j = m.simplify(f) }
+      if ((pm & 4u64) != 0u64) { val k = m.gvn(f) }
+      val l = m.dce(f)
+      if ((pm & 8u64) != 0u64) { val n = m.simplifyCfg(f) }
+    }
+  }
+}
+
 // SSA construction and the scalar optimizer for every defined function
 partial fun optimizeModule(m: &mut M, opt: U64) {
   val nf = m.fName.len
   for (f in 0u64 until nf) {
-    if (!(m.fDefined[f] == 0u8)) {
-    val fu = f.truncU32()
-    m.mem2reg(fu)
-    val c = m.simplifyPhis(fu)
-    val d = m.dce(fu)
+    if (m.fDefined[f] == 1u8) {
+      val fu = f.truncU32()
+      m.mem2reg(fu)
+      val c = m.simplifyPhis(fu)
+      val d = m.dce(fu)
     }
+  }
+  if (opt == 0u64) { return }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) { optimizeFn(m, f.truncU32(), false) }
+  }
+  if (opt >= 2u64 && (m.regs[R_PASSMASK] & 64u64) != 0u64) { m.inlineModule() }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) { optimizeFn(m, f.truncU32(), opt >= 2u64) }
   }
 }
 
 partial fun backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>): Bool {
   m.splitCriticalEdges(f)
+  m.layoutBlocks(f)
   var c = newCfg()
   m.computeCfg(f, c)
   var lp = newLoops()
@@ -49,13 +79,13 @@ partial fun buildModule(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mu
   val nf = m.fName.len
   for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
   for (f in 0u64 until nf) {
-    if (!(m.fDefined[f] == 0u8)) {
-    if (target == 0u64) {
-      if (!backendA64(m, f.truncU32(), o, errs)) { return false }
-    } else {
-      errs.append(b"x86-64 backend not built yet\n")
-      return false
-    }
+    if (m.fDefined[f] == 1u8) {
+      if (target == 0u64) {
+        if (!backendA64(m, f.truncU32(), o, errs)) { return false }
+      } else {
+        errs.append(b"x86-64 backend not built yet\n")
+        return false
+      }
     }
   }
   true

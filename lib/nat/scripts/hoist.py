@@ -4,7 +4,7 @@
 Only arguments that themselves contain a call on `this.` or `m.` are hoisted, in order."""
 import re, sys
 
-RECV = re.compile(r'\b(this|m|mf|o|fe|lx|g|sel)\.[A-Za-z_][A-Za-z0-9_]*\(')
+RECV = re.compile(r'\b(this|m|mf|o|fe|lx|g|sel)\.(?!to[UIF]|trunc|len\b)[A-Za-z_][A-Za-z0-9_]*\(')
 counter = [0]
 
 def match_paren(s, i):
@@ -53,7 +53,7 @@ def process_line(line):
         names = {recv} | set(a.strip() for a in args if a.strip() in ('m', 'mf', 'o', 'this', 'fe'))
         def conflicts(a):
             if a.strip() in ('m', 'lx', 'mf', 'o', 'fe'): return False
-            if not re.search(r'\b(this|m|mf|o|fe|lx|g|sel)\.[A-Za-z_]\w*\(', a): return False
+            if not re.search(r'\b(this|m|mf|o|fe|lx|g|sel)\.(?!to[UIF]|trunc)[A-Za-z_]\w*\(', a): return False
             for n in names:
                 if n == 'this' and re.search(r'\bthis\.[A-Za-z_]\w*\(', a): return True
                 if n != 'this' and re.search(r'\b%s\b' % n, a): return True
@@ -66,7 +66,7 @@ def process_line(line):
         for i in range(len(args)):
             a = args[i]
             if a.strip() in ('m', 'lx', 'mf', 'o', 'fe'): continue
-            if re.search(r'\b(this|m|mf|o|fe|lx|g|sel)\.[A-Za-z_]\w*\(', a) and i <= max(bad):
+            if re.search(r'\b(this|m|mf|o|fe|lx|g|sel)\.(?!to[UIF]|trunc)[A-Za-z_]\w*\(', a) and i <= max(bad):
                 counter[0] += 1
                 nm = '__h%d' % counter[0]
                 pre.append('%sval %s = %s' % (indent, nm, a.strip()))

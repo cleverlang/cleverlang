@@ -1,0 +1,243 @@
+package nat
+
+// =============================================================================================
+// Function inlining (callees already in SSA form): the call's block is split, the callee's
+// blocks are cloned with values, blocks and stack slots remapped, parameters become the
+// arguments, returns branch to the continuation where phis join the results.
+// Cost model: callees of at most INLINE_MAX instructions (more for leaf callees called in loops),
+// never self-recursive, bounded growth of the caller.
+// =============================================================================================
+
+const INLINE_MAX: U64 = 60u64
+const INLINE_GROWTH: U64 = 4000u64
+
+partial fun M.callsItself(&this, g: U32): Bool {
+  val bs = this.blocksOf(g)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] == O_CALL && this.iImm[i.toU64()] == g.toU64()) { return true }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  false
+}
+
+partial fun M.hasCalls(&this, g: U32): Bool {
+  val bs = this.blocksOf(g)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] == O_CALL) { return true }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  false
+}
+
+// inline call instruction `call` (in f) of g
+partial fun M.inlineCall(&mut this, f: U32, call: U32) {
+  val ci = call.toU64()
+  val g = this.iImm[ci].truncU32()
+  val b = this.iBlk[ci]
+  // 1. split: everything after the call moves to a continuation block
+  val cont = this.newBlock(f)
+  var i = this.iNext[ci]
+  while (i != NONE) {
+    val nx = this.iNext[i.toU64()]
+    this.unlink(i)
+    this.append(cont, i)
+    i = nx
+  }
+  val ss = this.succs(cont)
+  for (q in 0u64 until ss.len) { this.renamePhiPred(ss[q], b, cont) }
+  // 2. clone g
+  val gbs = this.blocksOf(g)
+  var bmap = Buf<U32>.zeros(this.bFirst.len)
+  for (k in 0u64 until gbs.len) {
+    val nb = this.newBlock(f)
+    bmap[gbs[k].toU64()] = nb
+  }
+  // slots
+  var smap = Buf<U64>()
+  for (s in 0u64 until this.sFn.len) { smap.push(0xFFFFFFFFFFFFFFFFu64) }
+  for (s in 0u64 until smap.len) {
+    if (this.sFn[s] == g) {
+      smap[s] = this.sFn.len
+      this.sFn.push(f)
+      this.sSize.push(this.sSize[s])
+      this.sAlign.push(this.sAlign[s])
+    }
+  }
+  val args = this.iX[ci]
+  val n0 = this.iOp.len
+  var vmap = Buf<U32>()   // old id - base -> new id (for ids of g's instructions)
+  var olds = Buf<U32>()
+  var rets = Buf<U32>()   // pairs (block, value)
+  var rets2 = Buf<U32>()
+  for (k in 0u64 until gbs.len) {
+    var j = this.bFirst[gbs[k].toU64()]
+    while (j != NONE) {
+      olds.push(j)
+      j = this.iNext[j.toU64()]
+    }
+  }
+  // a map from old instruction id to new (sparse: sized to the module)
+  var map = Buf<U32>()
+  for (q in 0u64 until n0) { map.push(NONE) }
+  for (q in 0u64 until olds.len) {
+    val o = olds[q]
+    val oi = o.toU64()
+    val op = this.iOp[oi]
+    if (op == O_PARAM) {
+      map[oi] = this.listAt(args, this.iImm[oi])
+    } else {
+      var x = this.iX[oi]
+      if (op == O_PHI || op == O_CALL || op == O_SYSCALL) {
+        // copy the list (patched below)
+        val len = this.listLen(x)
+        var items = Buf<U32>()
+        for (r in 0u64 until len) { items.push(this.listAt(x, r)) }
+        x = this.newList(items)
+      }
+      val imm = if (op == O_SLOTADDR) smap[this.iImm[oi]] else this.iImm[oi]
+      val ni = this.mkInst(op, this.iTy[oi], this.iA[oi], this.iB[oi], this.iC[oi], imm, x)
+      map.push(NONE)
+      map[oi] = ni
+      this.append(bmap[this.iBlk[oi].toU64()], ni)
+    }
+  }
+  // remap operands and targets of the clones
+  for (q in 0u64 until olds.len) {
+    val o = olds[q]
+    val oi = o.toU64()
+    if (this.iOp[oi] != O_PARAM) {
+      val ni = map[oi]
+      val nii = ni.toU64()
+      val op = this.iOp[nii]
+      if (op == O_PHI) {
+        val l = this.iX[nii]
+        for (r in 0u64 until this.listLen(l) / 2u64) {
+          val pb = l.toU64() + 1u64 + 2u64 * r
+          this.lst[pb] = bmap[this.lst[pb].toU64()]
+          val pv = this.lst[pb + 1u64]
+          if (pv != NONE && pv.toU64() < n0 && map[pv.toU64()] != NONE) { this.lst[pb + 1u64] = map[pv.toU64()] }
+        }
+      } else if (op == O_CALL || op == O_SYSCALL) {
+        val l = this.iX[nii]
+        for (r in 0u64 until this.listLen(l)) {
+          val p = l.toU64() + 1u64 + r
+          val pv = this.lst[p]
+          if (pv != NONE && pv.toU64() < n0 && map[pv.toU64()] != NONE) { this.lst[p] = map[pv.toU64()] }
+        }
+      } else {
+        if (op == O_BR) { this.iB[nii] = bmap[this.iB[nii].toU64()] }
+        else if (op == O_CBR) {
+          this.iB[nii] = bmap[this.iB[nii].toU64()]
+          this.iC[nii] = bmap[this.iC[nii].toU64()]
+        }
+        val a = this.iA[nii]
+        if (a != NONE && a.toU64() < n0 && map[a.toU64()] != NONE) { this.iA[nii] = map[a.toU64()] }
+        if (op != O_BR && op != O_CBR) {
+          val bb = this.iB[nii]
+          if (bb != NONE && bb.toU64() < n0 && map[bb.toU64()] != NONE) { this.iB[nii] = map[bb.toU64()] }
+          val cc = this.iC[nii]
+          if (cc != NONE && cc.toU64() < n0 && map[cc.toU64()] != NONE) { this.iC[nii] = map[cc.toU64()] }
+        }
+      }
+      if (op == O_RET) {
+        // return -> branch to the continuation
+        val rb = this.iBlk[nii]
+        rets.push(rb)
+        rets.push(this.iA[nii])
+        rets2.push(rb)
+        rets2.push(this.iB[nii])
+        this.iOp[nii] = O_BR
+        this.iA[nii] = NONE
+        this.iB[nii] = cont
+        this.iC[nii] = NONE
+      }
+    }
+  }
+  // 3. the call becomes a branch into the clone of g's entry
+  val entryClone = bmap[this.fEntry[g.toU64()].toU64()]
+  this.unlink(call)
+  this.br(b, entryClone)
+  // 4. results
+  val rt = this.fRet[g.toU64()]
+  if (rt != T_VOID && rets.len > 0u64) {
+    var res = NONE
+    if (rets.len == 2u64) { res = rets[1] } else {
+      val l = this.newList(rets)
+      res = this.mkInst(O_PHI, rt, NONE, NONE, NONE, 0u64, l)
+      this.prepend(cont, res)
+    }
+    // the second result (pairs)
+    var res2 = NONE
+    if (this.fRet2[g.toU64()] != T_VOID) {
+      if (rets2.len == 2u64) { res2 = rets2[1] } else {
+        val l2 = this.newList(rets2)
+        res2 = this.mkInst(O_PHI, this.fRet2[g.toU64()], NONE, NONE, NONE, 0u64, l2)
+        this.prepend(cont, res2)
+      }
+    }
+    // uses of the call: RES2 instructions take res2; everything else res
+    val bs = this.blocksOf(f)
+    for (k in 0u64 until bs.len) {
+      var j = this.bFirst[bs[k].toU64()]
+      while (j != NONE) {
+        val nx = this.iNext[j.toU64()]
+        if (this.iOp[j.toU64()] == O_RES2 && this.iA[j.toU64()] == call) {
+          this.replaceAllUses(f, j, res2)
+          this.remove(j)
+        } else {
+          this.replaceIn(j, call, res)
+        }
+        j = nx
+      }
+    }
+  }
+  this.iOp[ci] = O_NOP
+  this.regs[R_INLINED] = this.regs[R_INLINED] + 1u64
+}
+
+// inline small callees everywhere (rounds, bottom-up by repetition)
+partial fun M.inlineModule(&mut this) {
+  val nf = this.fName.len
+  var size = Buf<U64>()
+  for (f in 0u64 until nf) { size.push(if (this.fDefined[f] == 1u8) this.instCount(f.truncU32()) else 0u64) }
+  for (round in 0u64 until 3u64) {
+    for (f in 0u64 until nf) {
+      if (this.fDefined[f] == 1u8) {
+        val fu = f.truncU32()
+        val start = size[f]
+        var progress = true
+        while (progress) {
+          progress = false
+          val bs = this.blocksOf(fu)
+          var k = 0u64
+          while (k < bs.len && !progress) {
+            var i = this.bFirst[bs[k].toU64()]
+            while (i != NONE && !progress) {
+              val nx = this.iNext[i.toU64()]
+              if (this.iOp[i.toU64()] == O_CALL) {
+                val g = this.iImm[i.toU64()].truncU32()
+                val gi = g.toU64()
+                val gs = this.instCount(g)
+                val limit = if (!this.hasCalls(g)) INLINE_MAX * 2u64 else INLINE_MAX
+                if (g != fu && this.fDefined[gi] == 1u8 && (this.fFlags[gi] & FF_NOINLINE) == 0u64 && gs <= limit &&
+                    !this.callsItself(g) && this.instCount(fu) < start + INLINE_GROWTH) {
+                  this.inlineCall(fu, i)
+                  progress = true
+                }
+              }
+              i = nx
+            }
+            k = k + 1u64
+          }
+        }
+        size[f] = this.instCount(fu)
+      }
+    }
+  }
+}

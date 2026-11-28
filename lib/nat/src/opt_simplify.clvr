@@ -1,0 +1,387 @@
+package nat
+
+// =============================================================================================
+// Algebraic simplification and strength reduction (incl. unsigned division by constants as a
+// multiply-high: Granlund & Montgomery, "Division by Invariant Integers using Multiplication",
+// PLDI 1994), and global value numbering over the dominator tree.
+// =============================================================================================
+
+partial fun isPow2(x: U64): Bool = x != 0u64 && (x & (x - 1u64)) == 0u64
+partial fun log2u(x: U64): U64 = 63u64 - clz(x)
+
+// q = floor((hi:lo) / d) for hi < d (128-by-64 long division, bit by bit); remainder in r
+partial fun div128(hi0: U64, lo0: U64, d: U64, r: &mut U64): U64 {
+  var hi = hi0
+  var lo = lo0
+  var q = 0u64
+  for (k in 0u64 until 64u64) {
+    val top = hi >> 63u64
+    hi = (hi << 1u64) | (lo >> 63u64)
+    lo = lo << 1u64
+    q = q << 1u64
+    if (top == 1u64 || hi >= d) {
+      hi = hi -% d
+      q = q | 1u64
+    }
+  }
+  r = hi
+  q
+}
+
+// the magic multiplier for x / d (w = 32 or 64, d >= 3 not a power of two):
+// returns m, sets sh (post-shift) and add (needs the (x - t) / 2 + t fixup)
+partial fun magicU(d: U64, w: U64, sh: &mut U64, add: &mut Bool): U64 {
+  val l = log2u(d) + 1u64           // 2^(l-1) < d < 2^l
+  // try the plain form: m = floor(2^(w+s) / d) + 1, s = l - 1 .. l
+  var s = l - 1u64
+  while (s <= l) {
+    var r = 0u64
+    var m = 0u64
+    var fits = true
+    if (w == 64u64) {
+      // 2^(64 + s) / d: (2^s : 0) / d, needs 2^s < d
+      if ((1u64 << s) >= d) { fits = false } else {
+        m = div128(1u64 << s, 0u64, d, r)
+        if (m == 0xFFFFFFFFFFFFFFFFu64) { fits = false } else { m = m + 1u64 }
+        // condition: m * d - 2^(64+s) <= 2^s, i.e. d - r <= 2^s (since m*d = 2^(64+s) - r + d)
+        if (fits && d - r > (1u64 << s)) { fits = false }
+      }
+    } else {
+      val num = 1u64 << (32u64 + s)
+      m = num / d + 1u64
+      r = num % d
+      if (m > 0xFFFFFFFFu64 || d - r > (1u64 << s)) { fits = false }
+    }
+    if (fits) {
+      sh = s
+      add = false
+      return m
+    }
+    s = s + 1u64
+  }
+  // the general form: m' = floor(2^w (2^l - d) / d) + 1; q = (t + ((x - t) >> 1)) >> (l - 1)
+  var r2 = 0u64
+  var mp = 0u64
+  if (w == 64u64) {
+    mp = div128((1u64 << l) -% d, 0u64, d, r2) +% 1u64
+  } else {
+    mp = ((((1u64 << l) - d) << 32u64) / d + 1u64) & 0xFFFFFFFFu64
+  }
+  sh = l - 1u64
+  add = true
+  mp
+}
+
+// a new instruction before `at` (same block)
+partial fun M.before(&mut this, at: U32, op: U8, ty: U8, a: U32, b: U32, imm: U64): U32 {
+  val i = this.mkInst(op, ty, a, b, NONE, imm, 0u32)
+  this.insertBefore(at, i)
+  i
+}
+
+partial fun M.isC(&this, v: U32): Bool = v != NONE && this.iOp[v.toU64()] == O_CONST
+partial fun M.cv(&this, v: U32): U64 = this.iImm[v.toU64()]
+
+// one pass over f; returns the number of rewrites
+partial fun M.simplify(&mut this, f: U32): U64 {
+  var n = 0u64
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      val r = this.simplifyInst(f, i)
+      if (r != NONE) {
+        if (r != i) {
+          this.replaceAllUses(f, i, r)
+          this.remove(i)
+        }
+        n = n + 1u64
+      }
+      i = nx
+    }
+  }
+  this.regs[R_SR] = this.regs[R_SR] + n
+  n
+}
+
+// the replacement value of i (NONE: unchanged; i itself: rewritten in place)
+partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  val t = this.iTy[ii]
+  if (isVecTy(t) || isFltTy(t)) { return NONE }
+  var a = this.iA[ii]
+  var b = this.iB[ii]
+  val mk = tyMask(t)
+  // canonical: constants on the right of commutative operators
+  if ((op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_UMULH) && this.isC(a) && !this.isC(b)) {
+    this.iA[ii] = b
+    this.iB[ii] = a
+    a = this.iA[ii]
+    b = this.iB[ii]
+  }
+  val bc = this.isC(b)
+  // constants are masked by the operand type (for compares, not the i1 result type)
+  val omk = if (op == O_ICMP && a != NONE) tyMask(this.iTy[a.toU64()]) else mk
+  val bv = if (bc) this.cv(b) & omk else 0u64
+  if (op == O_ADD || op == O_SUB || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ROTL || op == O_ROTR) {
+    if (bc && bv == 0u64) { return a }
+  }
+  if (op == O_SUB && a == b) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if (op == O_XOR && a == b) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if ((op == O_AND || op == O_OR) && a == b) { return a }
+  if (op == O_AND && bc && bv == mk) { return a }
+  if (op == O_AND && bc && bv == 0u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if (op == O_MUL && bc) {
+    if (bv == 0u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+    if (bv == 1u64) { return a }
+    if (isPow2(bv)) {
+      this.iOp[ii] = O_SHL
+      val __v101 = this.before(i, O_CONST, t, NONE, NONE, log2u(bv))
+      this.iB[ii] = __v101
+      return i
+    }
+  }
+  // (x + c1) + c2 -> x + (c1 + c2); (x - c1) + c2 likewise
+  if ((op == O_ADD || op == O_SUB) && bc && t == T_I64) {
+    val ai = a.toU64()
+    if ((this.iOp[ai] == O_ADD) && this.isC(this.iB[ai])) {
+      val c1 = this.cv(this.iB[ai])
+      val tot = if (op == O_ADD) c1 +% bv else c1 -% bv
+      this.iOp[ii] = O_ADD
+      this.iA[ii] = this.iA[ai]
+      val __v102 = this.before(i, O_CONST, t, NONE, NONE, tot)
+      this.iB[ii] = __v102
+      return i
+    }
+  }
+  if (op == O_UDIV && bc && bv != 0u64) {
+    if (bv == 1u64) { return a }
+    if (isPow2(bv)) {
+      this.iOp[ii] = O_LSHR
+      val __v103 = this.before(i, O_CONST, t, NONE, NONE, log2u(bv))
+      this.iB[ii] = __v103
+      return i
+    }
+    if (t == T_I64 || t == T_I32) { return this.magicDiv(i, a, bv, t) }
+  }
+  if (op == O_UREM && bc && bv != 0u64) {
+    if (bv == 1u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+    if (isPow2(bv)) {
+      this.iOp[ii] = O_AND
+      val __v104 = this.before(i, O_CONST, t, NONE, NONE, bv - 1u64)
+      this.iB[ii] = __v104
+      return i
+    }
+    if (t == T_I64 || t == T_I32) {
+      // x - (x / d) * d
+      val q = this.magicDiv(i, a, bv, t)
+      val dc = this.before(i, O_CONST, t, NONE, NONE, bv)
+      val p = this.before(i, O_MUL, t, q, dc, 0u64)
+      return this.before(i, O_SUB, t, a, p, 0u64)
+    }
+  }
+  if (op == O_SELECT && this.iB[ii] == this.iC[ii]) { return this.iB[ii] }
+  if (op == O_SELECT && this.isC(a)) { return if (this.cv(a) != 0u64) this.iB[ii] else this.iC[ii] }
+  if (op == O_ICMP && a == b) {
+    val cc = this.iImm[ii]
+    val r = cc == CC_EQ || cc == CC_ULE || cc == CC_UGE || cc == CC_SLE || cc == CC_SGE
+    return this.before(i, O_CONST, T_I1, NONE, NONE, if (r) 1u64 else 0u64)
+  }
+  if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_ULT) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
+  if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_UGE) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+  if (op == O_TRUNC && this.iOp[a.toU64()] == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == t) { return this.iA[a.toU64()] }
+  if (op == O_ZEXT && this.iTy[a.toU64()] == t) { return a }
+  // xor(xor(x, c1), c2)
+  if (op == O_XOR && bc && this.iOp[a.toU64()] == O_XOR && this.isC(this.iB[a.toU64()])) {
+    val c1 = this.cv(this.iB[a.toU64()])
+    this.iA[ii] = this.iA[a.toU64()]
+    val __v105 = this.before(i, O_CONST, t, NONE, NONE, (c1 ^ bv) & mk)
+    this.iB[ii] = __v105
+    return i
+  }
+  NONE
+}
+
+// x / d for a constant d: a multiply-high and shifts
+partial fun M.magicDiv(&mut this, at: U32, x: U32, d: U64, t: U8): U32 {
+  var sh = 0u64
+  var add = false
+  val w = tyBits(t)
+  val mg = magicU(d, w, sh, add)
+  if (t == T_I64) {
+    val mc = this.before(at, O_CONST, T_I64, NONE, NONE, mg)
+    val hi = this.before(at, O_UMULH, T_I64, x, mc, 0u64)
+    if (!add) {
+      if (sh == 0u64) { return hi }
+      val __h1 = this.before(at, O_CONST, T_I64, NONE, NONE, sh)
+      return this.before(at, O_LSHR, T_I64, hi, __h1, 0u64)
+    }
+    val df = this.before(at, O_SUB, T_I64, x, hi, 0u64)
+    val __h2 = this.before(at, O_CONST, T_I64, NONE, NONE, 1u64)
+    val h1 = this.before(at, O_LSHR, T_I64, df, __h2, 0u64)
+    val s = this.before(at, O_ADD, T_I64, h1, hi, 0u64)
+    if (sh == 0u64) { return s }
+    val __h3 = this.before(at, O_CONST, T_I64, NONE, NONE, sh)
+    return this.before(at, O_LSHR, T_I64, s, __h3, 0u64)
+  }
+  // 32-bit: in 64-bit arithmetic
+  val wx = this.before(at, O_ZEXT, T_I64, x, NONE, 0u64)
+  val mc = this.before(at, O_CONST, T_I64, NONE, NONE, mg)
+  val p = this.before(at, O_MUL, T_I64, wx, mc, 0u64)
+  if (!add) {
+    val __h4 = this.before(at, O_CONST, T_I64, NONE, NONE, 32u64 + sh)
+    val q = this.before(at, O_LSHR, T_I64, p, __h4, 0u64)
+    return this.before(at, O_TRUNC, T_I32, q, NONE, 0u64)
+  }
+  val __h5 = this.before(at, O_CONST, T_I64, NONE, NONE, 32u64)
+  val hi = this.before(at, O_LSHR, T_I64, p, __h5, 0u64)
+  val df = this.before(at, O_SUB, T_I64, wx, hi, 0u64)
+  val __h6 = this.before(at, O_CONST, T_I64, NONE, NONE, 1u64)
+  val h1 = this.before(at, O_LSHR, T_I64, df, __h6, 0u64)
+  val s = this.before(at, O_ADD, T_I64, h1, hi, 0u64)
+  val __h7 = this.before(at, O_CONST, T_I64, NONE, NONE, sh)
+  val q = this.before(at, O_LSHR, T_I64, s, __h7, 0u64)
+  this.before(at, O_TRUNC, T_I32, q, NONE, 0u64)
+}
+
+// ---- global value numbering over the dominator tree ----
+partial fun gvnHash(op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64): U64 {
+  var h = 0xcbf29ce484222325u64
+  h = (h ^ op.toU64()) *% 0x100000001b3u64
+  h = (h ^ ty.toU64()) *% 0x100000001b3u64
+  h = (h ^ a.toU64()) *% 0x100000001b3u64
+  h = (h ^ b.toU64()) *% 0x100000001b3u64
+  h = (h ^ c.toU64()) *% 0x100000001b3u64
+  h = (h ^ imm) *% 0x100000001b3u64
+  h
+}
+
+partial fun isCommut(op: U8): Bool =
+  op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_UMULH || op == O_SMULH ||
+  op == O_FADD || op == O_FMUL || op == O_UMIN || op == O_UMAX
+
+partial fun M.gvn(&mut this, f: U32): U64 {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  val cap = 1u64 << 16u64
+  var tab = Buf<U32>()
+  for (k in 0u64 until cap) { tab.push(NONE) }
+  var undo = Buf<U64>()   // slots filled (to clear on leaving a block)
+  var repl = Buf<U32>()
+  for (q in 0u64 until this.iOp.len) { repl.push(NONE) }
+  var removed = 0u64
+  var stB = Buf<U32>()
+  var stMark = Buf<U64>()
+  stB.push(this.fEntry[f.toU64()])
+  stMark.push(0xFFFFFFFFFFFFFFFFu64)
+  while (stB.len > 0u64) {
+    val top = stB.len - 1u64
+    val b = stB[top]
+    if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
+      val mark = stMark[top]
+      while (undo.len > mark) {
+        tab[undo[undo.len - 1u64]] = NONE
+        undo.pop()
+      }
+      stB.pop()
+      stMark.pop()
+    } else {
+      stMark[top] = undo.len
+      var memGen = 0u64
+      var i = this.bFirst[b.toU64()]
+      while (i != NONE) {
+        val nx = this.iNext[i.toU64()]
+        val ii = i.toU64()
+        // operands through replacements
+        val ops = this.operands(i)
+        for (k in 0u64 until ops.len) {
+          val o = ops[k]
+          if (o != NONE && o.toU64() < repl.len && repl[o.toU64()] != NONE) {
+            val r = repl[o.toU64()]
+            this.replaceIn(i, o, r)
+          }
+        }
+        val op = this.iOp[ii]
+        if (op == O_STORE || op == O_CALL || op == O_SYSCALL) { memGen = memGen + 1u64 }
+        val isLoad = op == O_LOAD
+        if ((this.isPure(i) && op != O_SLOTADDR) || isLoad) {
+          var a = this.iA[ii]
+          var bb = this.iB[ii]
+          if (isCommut(op) && bb != NONE && a > bb) {
+            val tmp = a
+            a = bb
+            bb = tmp
+          }
+          // loads are numbered only within a block between memory writes
+          val imm = if (isLoad) (this.iImm[ii] ^ ((memGen +% 1u64) << 40u64) ^ (b.toU64() << 20u64)) else this.iImm[ii]
+          val h = gvnHash(op, this.iTy[ii], a, bb, this.iC[ii], imm)
+          var slot = h & (cap - 1u64)
+          var found = NONE
+          var probes = 0u64
+          while (tab[slot] != NONE && probes < cap) {
+            val e = tab[slot]
+            val ei = e.toU64()
+            var ea = this.iA[ei]
+            var eb = this.iB[ei]
+            if (isCommut(this.iOp[ei]) && eb != NONE && ea > eb) {
+              val tmp = ea
+              ea = eb
+              eb = tmp
+            }
+            val eimm = if (isLoad) (this.iImm[ei] ^ ((memGen +% 1u64) << 40u64) ^ (b.toU64() << 20u64)) else this.iImm[ei]
+            if (this.iOp[ei] == op && this.iTy[ei] == this.iTy[ii] && ea == a && eb == bb && this.iC[ei] == this.iC[ii] &&
+                this.iImm[ei] == this.iImm[ii] && this.iBlk[ei] != NONE && (!isLoad || (this.iBlk[ei] == b && this.loadGen(ei) == memGen))) {
+              found = e
+            }
+            if (found != NONE) { probes = cap } else {
+              slot = (slot + 1u64) & (cap - 1u64)
+              probes = probes + 1u64
+            }
+          }
+          if (found != NONE) {
+            repl[ii] = found
+            this.remove(i)
+            removed = removed + 1u64
+          } else if (probes < cap) {
+            tab[slot] = i
+            undo.push(slot)
+            if (isLoad) { this.setLoadGen(ii, memGen) }
+          }
+        }
+        i = nx
+      }
+      val bi = b.toU64()
+      var kk = c.kidCnt[bi].toU64()
+      while (kk > 0u64) {
+        kk = kk - 1u64
+        stB.push(c.kids[(c.kidStart[bi] + kk.truncU32()).toU64()])
+        stMark.push(0xFFFFFFFFFFFFFFFFu64)
+      }
+    }
+  }
+  // phi operands (in other blocks) through replacements
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ops = this.operands(i)
+      for (q in 0u64 until ops.len) {
+        var o = ops[q]
+        if (o != NONE && o.toU64() < repl.len && repl[o.toU64()] != NONE) {
+          var r = repl[o.toU64()]
+          while (r.toU64() < repl.len && repl[r.toU64()] != NONE) { r = repl[r.toU64()] }
+          this.replaceIn(i, o, r)
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  this.regs[R_GVN] = this.regs[R_GVN] + removed
+  removed
+}
+
+// the memory generation a load was numbered in (kept in its iX field, unused by loads)
+partial fun M.loadGen(&this, i: U64): U64 = this.iX[i].toU64()
+partial fun M.setLoadGen(&mut this, i: U64, g: U64) { this.iX[i] = g.truncU32() }

@@ -1,0 +1,173 @@
+package nat
+
+// =============================================================================================
+// Induction variables and bounds-check elimination.
+//
+// A canonical counted loop: header phi i = [preheader: start, latch: i + 1], header branch
+// `i < n` (unsigned or signed) into the loop, n loop-invariant, a single latch. Then inside the
+// loop start <= i < n, so:
+//   * a bounds check `trapif (i >= len)` is removed when len is n itself or a constant >= n;
+//   * in a *clean* loop (single exit at the header, no calls / system calls, every trap in the
+//     loop a bounds trap) the checks `i >= len` (len invariant) become one preheader check
+//     `start < n && n > len` — the same trap, before the same unobservable memory effects;
+//   * the overflow check of `i + 1` is removed (i < n <= MAX).
+// =============================================================================================
+
+data Iv(val v: Buf<U32>)
+const IV_PHI: U64 = 0u64
+const IV_START: U64 = 1u64
+const IV_NEXT: U64 = 2u64
+const IV_N: U64 = 3u64
+const IV_PRE: U64 = 4u64
+const IV_LATCH: U64 = 5u64
+const IV_CMP: U64 = 6u64
+const IV_BODY: U64 = 7u64    // the in-loop target of the header branch
+const IV_EXIT: U64 = 8u64
+const IV_SIGNED: U64 = 9u64
+
+partial fun newIv(): Iv {
+  var v = Buf<U32>()
+  for (k in 0u64 until 10u64) { v.push(NONE) }
+  Iv(v)
+}
+
+// recognize the canonical counted loop l
+partial fun M.findIV(&this, c: &Cfg, lp: &Loops, l: U32, iv: &mut Iv): Bool {
+  val li = l.toU64()
+  if (lp.nLatch[li] != 1u32) { return false }
+  val h = lp.header[li]
+  val latch = lp.latch[li]
+  val pre = this.preheaderOf(c, lp, l)
+  if (pre == NONE) { return false }
+  val t = this.bLast[h.toU64()]
+  if (t == NONE || this.iOp[t.toU64()] != O_CBR) { return false }
+  val cnd = this.iA[t.toU64()]
+  if (this.iOp[cnd.toU64()] != O_ICMP) { return false }
+  val cc = this.iImm[cnd.toU64()]
+  if (cc != CC_ULT && cc != CC_SLT) { return false }
+  val inT = this.iB[t.toU64()]
+  val outT = this.iC[t.toU64()]
+  if (!lp.contains(l, inT) || lp.contains(l, outT)) { return false }
+  val phi = this.iA[cnd.toU64()]
+  val n = this.iB[cnd.toU64()]
+  if (this.iOp[phi.toU64()] != O_PHI || this.iBlk[phi.toU64()] != h) { return false }
+  val nb = this.iBlk[n.toU64()]
+  if (nb != NONE && lp.contains(l, nb)) { return false }
+  val pl = this.iX[phi.toU64()]
+  if (this.listLen(pl) != 4u64) { return false }
+  var start = NONE
+  var next = NONE
+  for (q in 0u64 until 2u64) {
+    val pb = this.listAt(pl, 2u64 * q)
+    val pv = this.listAt(pl, 2u64 * q + 1u64)
+    if (pb == pre) { start = pv } else if (pb == latch) { next = pv }
+  }
+  if (start == NONE || next == NONE) { return false }
+  val ni = next.toU64()
+  if (this.iOp[ni] != O_ADD || this.iA[ni] != phi || !this.isC(this.iB[ni]) || this.cv(this.iB[ni]) != 1u64) { return false }
+  iv.v[IV_PHI] = phi
+  iv.v[IV_START] = start
+  iv.v[IV_NEXT] = next
+  iv.v[IV_N] = n
+  iv.v[IV_PRE] = pre
+  iv.v[IV_LATCH] = latch
+  iv.v[IV_CMP] = cnd
+  iv.v[IV_BODY] = inT
+  iv.v[IV_EXIT] = outT
+  iv.v[IV_SIGNED] = if (cc == CC_SLT) 1u32 else 0u32
+  true
+}
+
+// is the loop clean: only the header exits, no calls / system calls, only bounds traps?
+partial fun M.cleanLoop(&this, lp: &Loops, l: U32, iv: &Iv): Bool {
+  val li = l.toU64()
+  val s0 = lp.bodyStart[li].toU64()
+  for (k in 0u64 until lp.bodyCnt[li].toU64()) {
+    val b = lp.body[s0 + k]
+    if (b != lp.header[li]) {
+      val ss = this.succs(b)
+      for (j in 0u64 until ss.len) { if (!lp.contains(l, ss[j])) { return false } }
+    }
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (op == O_CALL || op == O_SYSCALL || op == O_TRAP) { return false }
+      if (op == O_TRAPIF && this.iImm[i.toU64()] != TR_BOUNDS) {
+        // the IV's own overflow check is fine (removed below)
+        if (!this.isIvOverflowCheck(i, iv)) { return false }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  true
+}
+
+// trapif (icmp ult next, phi) on the IV increment
+partial fun M.isIvOverflowCheck(&this, i: U32, iv: &Iv): Bool {
+  val c = this.iA[i.toU64()]
+  this.iOp[c.toU64()] == O_ICMP && this.iImm[c.toU64()] == CC_ULT && this.iA[c.toU64()] == iv.v[IV_NEXT] && this.iB[c.toU64()] == iv.v[IV_PHI]
+}
+
+partial fun M.bce(&mut this, f: U32): U64 {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var lp = newLoops()
+  this.findLoops(f, c, lp)
+  var removed = 0u64
+  for (l in 0u64 until lp.header.len) {
+    var iv = newIv()
+    val lu = l.truncU32()
+    if (this.findIV(c, lp, lu, iv)) {
+      val clean = this.cleanLoop(lp, lu, iv)
+      val pre = iv.v[IV_PRE]
+      val s0 = lp.bodyStart[l].toU64()
+      var hoistLens = Buf<U32>()
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) {
+        var i = this.bFirst[lp.body[s0 + k].toU64()]
+        while (i != NONE) {
+          val nx = this.iNext[i.toU64()]
+          val ii = i.toU64()
+          if (this.iOp[ii] == O_TRAPIF) {
+            val cnd = this.iA[ii]
+            val ci = cnd.toU64()
+            if (this.isIvOverflowCheck(i, iv) && iv.v[IV_SIGNED] == 0u32) {
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE && this.iA[ci] == iv.v[IV_PHI] && iv.v[IV_SIGNED] == 0u32) {
+              val len = this.iB[ci]
+              val n = iv.v[IV_N]
+              val lb = this.iBlk[len.toU64()]
+              val lenInv = lb == NONE || !lp.contains(lu, lb)
+              if (len == n || (this.isC(len) && this.isC(n) && this.cv(n) <= this.cv(len))) {
+                this.remove(i)
+                removed = removed + 1u64
+              } else if (clean && lenInv && dominates(c, this.iBlk[ii], iv.v[IV_LATCH])) {
+                var dup = false
+                for (q in 0u64 until hoistLens.len) { if (hoistLens[q] == len) { dup = true } }
+                if (!dup) { hoistLens.push(len) }
+                this.remove(i)
+                removed = removed + 1u64
+              }
+            }
+          }
+          i = nx
+        }
+      }
+      // the hoisted checks: start < n && n > len
+      if (hoistLens.len > 0u64) {
+        val term = this.bLast[pre.toU64()]
+        val start = iv.v[IV_START]
+        val n = iv.v[IV_N]
+        val runs = this.before(term, O_ICMP, T_I1, start, n, CC_ULT)
+        for (q in 0u64 until hoistLens.len) {
+          val over = this.before(term, O_ICMP, T_I1, n, hoistLens[q], CC_UGT)
+          val both = this.before(term, O_AND, T_I1, runs, over, 0u64)
+          val tr = this.mkInst(O_TRAPIF, T_VOID, both, NONE, NONE, TR_BOUNDS, 0u32)
+          this.insertBefore(term, tr)
+        }
+      }
+    }
+  }
+  this.regs[R_BCE] = this.regs[R_BCE] + removed
+  removed
+}
