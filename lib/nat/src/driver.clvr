@@ -1,0 +1,156 @@
+package nat
+
+// =============================================================================================
+// The compiler driver: .clvr source (+ runtime + generated entry) -> NatIR -> optimizer ->
+// target backend -> executable image. Zero external tools.
+// =============================================================================================
+
+const MODE_EXE: U64 = 0u64
+const MODE_HARNESS: U64 = 1u64
+
+// the source text of a harness entry: `PROG fn args..` calls exported function fn and prints
+// its result like `clever run`
+partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
+  out.append(b"\nfun __nat_start(argc: U64, argv: U64): U64 {\n  if (argc < 2) { return 2 }\n  val name = __peek64(argv + 8)\n")
+  for (fi in 0u64 until fe.fnSym.len) {
+    if (!(fe.fnExport[fi] == 0u8)) {
+    // supported: scalar parameters and a scalar / pair / unit result
+    var ok = true
+    val p0 = fe.fnPar0[fi].toU64()
+    val np = fe.fnNPar[fi].toU64()
+    for (k in 0u64 until np) {
+      val t = fe.parSt[p0 + k]
+      if (!(t == ST_BOOL || (t >= ST_U8 && t <= ST_I64)) || fe.parMode[p0 + k] == 2u8) { ok = false }
+    }
+    val rt = fe.fnRet[fi]
+    var isPair = false
+    if (fe.stK[rt.toU64()] == SK_TUPLE) {
+      val a = fe.stA[rt.toU64()]
+      val b = fe.stB[rt.toU64()]
+      isPair = true
+      if (!((a == ST_BOOL || (a >= ST_U8 && a <= ST_I64)) && (b == ST_BOOL || (b >= ST_U8 && b <= ST_I64)))) { ok = false }
+    } else if (!(rt == ST_UNIT || rt == ST_BOOL || (rt >= ST_U8 && rt <= ST_I64))) { ok = false }
+    if (!(!ok)) {
+    val name = lx.symText(fe.fnSym[fi])
+    out.append(b"  if (__rt_cstr_eq(name, b\"")
+    out.append(name)
+    out.append(b"\")) {\n")
+    for (k in 0u64 until np) {
+      val t = fe.parSt[p0 + k]
+      out.append(b"    val a")
+      appendU64(out, k)
+      out.append(b" = ")
+      val src = Bytes()
+      if (t == ST_BOOL) { out.append(b"__rt_parse_bool(__peek64(argv + ") }
+      else if (stIsSigned(t)) { out.append(b"__rt_parse_i64(__peek64(argv + ") }
+      else { out.append(b"__rt_parse_u64(__peek64(argv + ") }
+      appendU64(out, 16u64 + 8u64 * k)
+      out.append(b"))")
+      if (t == ST_U8) { out.append(b".truncU8()") }
+      if (t == ST_U16) { out.append(b".truncU16()") }
+      if (t == ST_U32) { out.append(b".truncU32()") }
+      if (t == ST_I8) { out.append(b".truncI8()") }
+      if (t == ST_I16) { out.append(b".truncI16()") }
+      if (t == ST_I32) { out.append(b".truncI32()") }
+      out.append(b"\n")
+    }
+    if (isPair) { out.append(b"    val (r, r2) = ") } else if (rt == ST_UNIT) { out.append(b"    ") } else { out.append(b"    val r = ") }
+    out.append(name)
+    out.push(40u8)
+    for (k in 0u64 until np) {
+      if (k > 0u64) { out.append(b", ") }
+      out.append(b"a")
+      appendU64(out, k)
+    }
+    out.append(b")\n")
+    if (isPair) {
+      out.append(b"    __rt_write_buf(1, b\"(\", 0)\n")
+      printText(out, fe.stA[rt.toU64()], b"r", false)
+      out.append(b"    __rt_write_buf(1, b\", \", 0)\n")
+      printText(out, fe.stB[rt.toU64()], b"r2", false)
+      out.append(b"    __rt_write_buf(1, b\")\", 1)\n")
+    } else if (rt == ST_UNIT) {
+      out.append(b"    __rt_write_buf(1, b\"()\", 1)\n")
+    } else {
+      printText(out, rt, b"r", true)
+    }
+    out.append(b"    return 0\n  }\n")
+    }
+    }
+  }
+  out.append(b"  __rt_write_buf(1, b\"unknown function\", 1)\n  2\n}\n")
+}
+
+partial fun printText(out: &mut Buf<U8>, t: U32, v: &Bytes, nl: Bool) {
+  if (t == ST_BOOL) {
+    out.append(b"    __rt_print_bool(1, ")
+    out.append(v)
+    out.append(b")\n")
+  } else if (stIsSigned(t)) {
+    out.append(b"    __rt_print_i64(1, ")
+    out.append(v)
+    out.append(b".toI64())\n")
+    if (!nl) { return }
+    out.append(b"    __rt_nl(1)\n")
+    return
+  } else {
+    out.append(b"    __rt_print_u64_raw(1, ")
+    out.append(v)
+    out.append(b".toU64())\n")
+  }
+  if (nl) { out.append(b"    __rt_nl(1)\n") }
+}
+
+partial fun targetHeader(out: &mut Buf<U8>, target: U64) {
+  if (target == 0u64) {
+    out.append(b"\nconst SYS_EXIT: U64 = 1\nconst SYS_WRITE: U64 = 4\nconst SYS_MMAP: U64 = 197\nconst MAP_FLAGS: U64 = 0x1002\n")
+  } else {
+    out.append(b"\nconst SYS_EXIT: U64 = 60\nconst SYS_WRITE: U64 = 1\nconst SYS_MMAP: U64 = 9\nconst MAP_FLAGS: U64 = 0x22\n")
+  }
+}
+
+// the whole text: user source, target header, runtime, entry
+partial fun composeSource(user: &Bytes, rtSrc: &Bytes, mode: U64, target: U64, errs: &mut Buf<U8>, ok: &mut Bool): Bytes {
+  var text = Bytes()
+  text.append(user)
+  targetHeader(text, target)
+  text.append(rtSrc)
+  // scan the user file alone for its signatures
+  var fe0 = newFe()
+  var lx0 = newLx()
+  var m0 = newM()
+  var e0 = Buf<U8>()
+  if (!lexAll(lx0, user, e0)) {
+    errs.append(e0)
+    ok = false
+    return text
+  }
+  fe0.scanDecls(lx0, m0)
+  if (fe0.regs[P_NERR] != 0u64) {
+    errs.append(fe0.errs)
+    ok = false
+    return text
+  }
+  if (mode == MODE_HARNESS) {
+    harnessText(fe0, lx0, text)
+  } else {
+    var mi = 0xFFFFFFFFFFFFFFFFu64
+    for (fi in 0u64 until fe0.fnSym.len) {
+      if (lx0.symIs(fe0.fnSym[fi], b"main")) { mi = fi }
+    }
+    if (mi == 0xFFFFFFFFFFFFFFFFu64) {
+      errs.append(b"no main function\n")
+      ok = false
+      return text
+    }
+    val np = fe0.fnNPar[mi]
+    text.append(b"\nfun __nat_start(argc: U64, argv: U64): U64 {\n")
+    val rt = fe0.fnRet[mi]
+    if (rt == ST_UNIT) {
+      text.append(if (np == 0u32) b"  main()\n  0\n}\n" else b"  main(0)\n  0\n}\n")
+    } else {
+      text.append(if (np == 0u32) b"  main().toU64()\n}\n" else b"  main(0).toU64()\n}\n")
+    }
+  }
+  text
+}

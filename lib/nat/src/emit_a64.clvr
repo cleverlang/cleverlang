@@ -1,0 +1,489 @@
+package nat
+import natenc.*
+
+// =============================================================================================
+// AArch64 code emission: frame layout, prologue / epilogue, MIR -> machine words, branch
+// fixups inside a function, call / address fixups across the module (resolved by the image
+// writer). Spill slots and IR stack slots are addressed from sp.
+//
+// Frame (sp grows down):   [fp, lr] at x29 | callee-saved | spill slots | IR slots | <- sp
+// Leaf functions without calls, spills, slots or callee-saved registers get no frame.
+// =============================================================================================
+
+data Obj(
+  val text: Bytes,
+  val fnOff: Buf<U64>,      // per IR function: offset in text (NONE when not emitted)
+  val fixOff: Buf<U64>,
+  val fixKind: Buf<U8>,     // 1 = bl (call), 2 = adrp+add (global), 3 = x86 rel32 call, 4 = x86 rip-rel lea
+  val fixTgt: Buf<U64>,
+  val stats: Buf<U64>
+)
+
+const FX_BL: U8 = 1u8
+const FX_ADRP: U8 = 2u8
+const FX_REL32: U8 = 3u8
+const FX_RIPLEA: U8 = 4u8
+
+partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64))
+
+partial fun Obj.w32(&mut this, x: U32) { put32(this.text, x.toU64()) }
+
+// the hardware register number of an allocated register (0..31 for both classes)
+partial fun hw(r: U32): U32 = r & 31u32
+
+data Frame(val v: Buf<U64>)
+const FR_SIZE: U64 = 0u64      // bytes below the fp/lr pair
+const FR_SAVEG: U64 = 1u64     // offset of the callee-saved general area
+const FR_SPILL: U64 = 2u64
+const FR_SLOTS: U64 = 3u64
+const FR_HAS: U64 = 4u64       // 1 = has a frame
+const FR_NSAVEG: U64 = 5u64
+const FR_NSAVEF: U64 = 6u64
+const FR_SAVEF: U64 = 7u64
+
+// callee-saved registers the function uses (general x19..x28, vector v8..v15)
+partial fun savedRegs(mf: &Mf, g: &mut Buf<U32>, fl: &mut Buf<U32>) {
+  for (r in 19u64 until 29u64) { if (mf.usedPhys[r] == 1u8) { g.push(r.truncU32()) } }
+  for (r in 8u64 until 16u64) { if (mf.usedPhys[32u64 + r] == 1u8) { fl.push((32u64 + r).truncU32()) } }
+}
+
+partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
+  var g = Buf<U32>()
+  var fl = Buf<U32>()
+  savedRegs(mf, g, fl)
+  // IR slots of f
+  var slotBytes = 0u64
+  mf.slotOff.clear()
+  for (s in 0u64 until m.sFn.len) {
+    if (m.sFn[s] == f) {
+      val al = if (m.sAlign[s] < 8u64) 8u64 else m.sAlign[s]
+      slotBytes = alignUp(slotBytes, al)
+      mf.slotOff.push(slotBytes)
+      slotBytes = slotBytes + m.sSize[s]
+    } else { mf.slotOff.push(0xFFFFFFFFFFFFFFFFu64) }
+  }
+  slotBytes = alignUp(slotBytes, 16u64)
+  val ng = alignUp(g.len, 2u64)
+  val saveG = ng * 8u64
+  val saveF = fl.len * 16u64
+  val spill = mf.regs[MR_NSPILL] * 16u64
+  // from sp: [saves G][saves F][spills][slots]
+  fr.v.clear()
+  for (k in 0u64 until 8u64) { fr.v.push(0u64) }
+  fr.v[FR_SAVEG] = 0u64
+  fr.v[FR_SAVEF] = saveG
+  fr.v[FR_SPILL] = saveG + saveF
+  fr.v[FR_SLOTS] = saveG + saveF + spill
+  fr.v[FR_SIZE] = alignUp(saveG + saveF + spill + slotBytes, 16u64)
+  fr.v[FR_NSAVEG] = g.len
+  fr.v[FR_NSAVEF] = fl.len
+  val leaf = mf.regs[MR_HASCALL] == 0u64 && fr.v[FR_SIZE] == 0u64
+  fr.v[FR_HAS] = if (leaf) 0u64 else 1u64
+}
+
+// sp adjust by n bytes (sub when down)
+partial fun emitSpAdjust(o: &mut Obj, n: U64, down: Bool) {
+  var rest = n
+  if (rest >= 4096u64) {
+    val hi = rest >> 12u64
+    o.w32(if (down) encSubImm(1u32, 31u32, 31u32, hi.truncU32(), 1u32) else encAddImm(1u32, 31u32, 31u32, hi.truncU32(), 1u32))
+    rest = rest & 0xFFFu64
+  }
+  if (rest > 0u64) {
+    o.w32(if (down) encSubImm(1u32, 31u32, 31u32, rest.truncU32(), 0u32) else encAddImm(1u32, 31u32, 31u32, rest.truncU32(), 0u32))
+  }
+}
+
+// materialize a 64-bit constant into general register rd (movz / movn / movk; or bitmask orr)
+partial fun emitMovImm(o: &mut Obj, rd: U32, v: U64, sf: U32) {
+  val vv = if (sf == 1u32) v else (v & 0xFFFFFFFFu64)
+  val nh = if (sf == 1u32) 4u64 else 2u64
+  // count zero / ones halfwords
+  var zeros = 0u64
+  var ones = 0u64
+  for (h in 0u64 until nh) {
+    val part = (vv >> (16u64 * h)) & 0xFFFFu64
+    if (part == 0u64) { zeros = zeros + 1u64 }
+    if (part == 0xFFFFu64) { ones = ones + 1u64 }
+  }
+  if (zeros >= nh - 1u64 || zeros >= ones) {
+    var first = true
+    for (h in 0u64 until nh) {
+      val part = (vv >> (16u64 * h)) & 0xFFFFu64
+      if (part != 0u64) {
+        o.w32(if (first) encMovz(sf, rd, part.truncU32(), h.truncU32()) else encMovk(sf, rd, part.truncU32(), h.truncU32()))
+        first = false
+      }
+    }
+    if (first) { o.w32(encMovz(sf, rd, 0u32, 0u32)) }
+    return
+  }
+  // try a single orr with a bitmask immediate
+  val bm = bitmaskImm(vv, sf == 1u32)
+  if (bm != 0xFFFFu32) {
+    o.w32(encLogImm(sf, 1u32, rd, 31u32, (bm >> 12u32) & 1u32, (bm >> 6u32) & 63u32, bm & 63u32))
+    return
+  }
+  // movn then movk the halfwords that are not 0xFFFF
+  var first = true
+  for (h in 0u64 until nh) {
+    val part = (vv >> (16u64 * h)) & 0xFFFFu64
+    if (part != 0xFFFFu64) {
+      if (first) {
+        o.w32(encMovn(sf, rd, ((~part) & 0xFFFFu64).truncU32(), h.truncU32()))
+        first = false
+      } else {
+        o.w32(encMovk(sf, rd, part.truncU32(), h.truncU32()))
+      }
+    }
+  }
+  if (first) { o.w32(encMovn(sf, rd, 0u32, 0u32)) }
+}
+
+// load / store of register rt at [sp + off] (size log2 szl; fp = vector register file)
+partial fun emitSpMem(o: &mut Obj, load: Bool, rt: U32, off: U64, szl: U64, fp: Bool) {
+  var base = 31u32
+  var o2 = off
+  if ((off >> szl) >= 4096u64 || (off & ((1u64 << szl) - 1u64)) != 0u64) {
+    emitMovImm(o, 17u32, off, 1u32)
+    o.w32(0x8B206000u32 | (17u32 << 16u32) | (31u32 << 5u32) | 17u32)   // add x17, sp, x17 (uxtx)
+    base = 17u32
+    o2 = 0u64
+  }
+  emitMem(o, load, rt, base, o2, szl, fp, false)
+}
+
+partial fun emitMem(o: &mut Obj, load: Bool, rt: U32, rn: U32, off: U64, szl: U64, fp: Bool, signed: Bool) {
+  val imm = (off >> szl).truncU32()
+  if (fp) {
+    if (szl == 4u64) {
+      o.w32(if (load) encLdrQImm(rt, rn, imm) else encStrQImm(rt, rn, imm))
+    } else {
+      o.w32(if (load) encLdrFImm(szl.truncU32(), rt, rn, imm) else encStrFImm(szl.truncU32(), rt, rn, imm))
+    }
+    return
+  }
+  if (load) {
+    o.w32(encLdrImm(szl.truncU32(), rt, rn, imm))
+  } else {
+    o.w32(encStrImm(szl.truncU32(), rt, rn, imm))
+  }
+}
+
+// emit function f's MIR (registers allocated) into o
+partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
+  var fr = Frame(Buf<U64>())
+  layoutFrame(m, f, mf, fr)
+  val start = o.text.len
+  o.fnOff[f.toU64()] = start
+  var g = Buf<U32>()
+  var fl = Buf<U32>()
+  savedRegs(mf, g, fl)
+  val hasFrame = fr.v[FR_HAS] == 1u64
+  val size = fr.v[FR_SIZE]
+  if (hasFrame) {
+    o.w32(encStpPre(29u32, 30u32, 31u32, ((0u64 -% 2u64) & 127u64).truncU32()))
+    o.w32(encAddImm(1u32, 29u32, 31u32, 0u32, 0u32))   // mov x29, sp
+    emitSpAdjust(o, size, true)
+    var k = 0u64
+    while (k < g.len) {
+      val r1 = g[k]
+      val r2 = if (k + 1u64 < g.len) g[k + 1u64] else 31u32
+      if (r2 == 31u32) { emitMem(o, false, r1, 31u32, k * 8u64, 3u64, false, false) }
+      else { o.w32(encStpOff(r1, r2, 31u32, k.truncU32())) }
+      k = k + 2u64
+    }
+    for (q in 0u64 until fl.len) { emitMem(o, false, hw(fl[q]), 31u32, fr.v[FR_SAVEF] + 16u64 * q, 4u64, true, false) }
+  }
+  // blocks
+  var bOff = Buf<U64>()
+  var brOff = Buf<U64>()
+  var brBlk = Buf<U32>()
+  var brKind = Buf<U8>()
+  for (b in 0u64 until mf.bStart.len) {
+    bOff.push(o.text.len)
+    for (i in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
+      emitA64Inst(m, mf, o, i, fr, g, fl, brOff, brBlk, brKind)
+    }
+  }
+  // patch branches
+  for (k in 0u64 until brOff.len) {
+    val at = brOff[k]
+    val tgt = bOff[brBlk[k].toU64()]
+    val d = tgt -% at
+    val old = get32(o.text, at).truncU32()
+    var nw = old
+    if (brKind[k] == 0u8) { nw = (old & 0xFC000000u32) | dispImm26(d) }
+    else { nw = (old & 0xFF00001Fu32) | (dispImm19(d) << 5u32) }
+    patch32(o.text, at, nw.toU64())
+  }
+}
+
+partial fun emitEpilogue(o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>) {
+  if (fr.v[FR_HAS] == 0u64) { return }
+  var k = 0u64
+  while (k < g.len) {
+    val r1 = g[k]
+    val r2 = if (k + 1u64 < g.len) g[k + 1u64] else 31u32
+    if (r2 == 31u32) { emitMem(o, true, r1, 31u32, k * 8u64, 3u64, false, false) }
+    else { o.w32(encLdpOff(r1, r2, 31u32, k.truncU32())) }
+    k = k + 2u64
+  }
+  for (q in 0u64 until fl.len) { emitMem(o, true, hw(fl[q]), 31u32, fr.v[FR_SAVEF] + 16u64 * q, 4u64, true, false) }
+  o.w32(encAddImm(1u32, 31u32, 29u32, 0u32, 0u32))   // mov sp, x29
+  o.w32(encLdpPost(29u32, 30u32, 31u32, 2u32))
+}
+
+partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>,
+    brOff: &mut Buf<U64>, brBlk: &mut Buf<U32>, brKind: &mut Buf<U8>) {
+  val op = mf.mOp[i]
+  val d = mf.mD[i]
+  val a = mf.mA[i]
+  val b = mf.mB[i]
+  val c = mf.mC[i]
+  val imm = mf.mImm[i]
+  val aux = mf.mAux[i]
+  val sf = (aux & 1u64).truncU32()
+  val rd = if (d == NONE) 31u32 else hw(d)
+  val ra = if (a == NONE) 31u32 else hw(a)
+  val rb = if (b == NONE) 31u32 else hw(b)
+  val rc = if (c == NONE) 31u32 else hw(c)
+  if (op == A_MOV) {
+    if (rd != ra) { o.w32(encMovReg(1u32, rd, ra)) }
+    return
+  }
+  if (op == A_FMOV) {
+    if (rd != ra) { o.w32(encVMov(rd, ra)) }
+    return
+  }
+  if (op == A_MOVI) {
+    emitMovImm(o, rd, imm, 1u32)
+    return
+  }
+  if (op == A_ADD) { o.w32(encAddReg(sf, rd, ra, rb)); return }
+  if (op == A_SUB) { o.w32(encSubReg(sf, rd, ra, rb)); return }
+  if (op == A_ADDSHL) { o.w32(encAddReg(sf, rd, ra, rb) | ((imm & 63u64).truncU32() << 10u32)); return }
+  if (op == A_SUBSHL) { o.w32(encSubReg(sf, rd, ra, rb) | ((imm & 63u64).truncU32() << 10u32)); return }
+  if (op == A_AND) { o.w32(encAndReg(sf, rd, ra, rb)); return }
+  if (op == A_ORR) { o.w32(encOrrReg(sf, rd, ra, rb)); return }
+  if (op == A_EOR) { o.w32(encEorReg(sf, rd, ra, rb)); return }
+  if (op == A_BIC) { o.w32(encBicReg(sf, rd, ra, rb)); return }
+  if (op == A_ORN) { o.w32(encOrnReg(sf, rd, ra, rb)); return }
+  if (op == A_UDIV) { o.w32(encUdiv(sf, rd, ra, rb)); return }
+  if (op == A_SDIV) { o.w32(encSdiv(sf, rd, ra, rb)); return }
+  if (op == A_LSLV) { o.w32(encLslv(sf, rd, ra, rb)); return }
+  if (op == A_LSRV) { o.w32(encLsrv(sf, rd, ra, rb)); return }
+  if (op == A_ASRV) { o.w32(encAsrv(sf, rd, ra, rb)); return }
+  if (op == A_RORV) { o.w32(encRorv(sf, rd, ra, rb)); return }
+  if (op == A_UMULH) { o.w32(encUmulh(rd, ra, rb)); return }
+  if (op == A_SMULH) { o.w32(encSmulh(rd, ra, rb)); return }
+  if (op == A_MADD) { o.w32(encMadd(sf, rd, ra, rb, rc)); return }
+  if (op == A_MSUB) { o.w32(encMsub(sf, rd, ra, rb, rc)); return }
+  if (op == A_ADDI || op == A_SUBI) {
+    val sh = ((aux >> 1u64) & 1u64).truncU32()
+    o.w32(if (op == A_ADDI) encAddImm(sf, rd, ra, imm.truncU32(), sh) else encSubImm(sf, rd, ra, imm.truncU32(), sh))
+    return
+  }
+  if (op == A_LOGI) {
+    val opc = ((aux >> 4u64) & 3u64).truncU32()
+    val e = imm.truncU32()
+    o.w32(encLogImm(sf, opc, rd, ra, (e >> 12u32) & 1u32, (e >> 6u32) & 63u32, e & 63u32))
+    return
+  }
+  if (op == A_UBFM || op == A_SBFM) {
+    val immr = ((imm >> 8u64) & 63u64).truncU32()
+    val imms = (imm & 63u64).truncU32()
+    // N = sf
+    val n = sf << 22u32
+    o.w32((if (op == A_UBFM) encUbfm(sf, rd, ra, immr, imms) else encSbfm(sf, rd, ra, immr, imms)) | n)
+    return
+  }
+  if (op == A_EXTR) {
+    o.w32(encExtr(sf, rd, ra, ra, imm.truncU32()) | (sf << 22u32))
+    return
+  }
+  if (op == A_CMP) { o.w32(encSubsReg(sf, 31u32, ra, rb)); return }
+  if (op == A_CMPI) { o.w32(encSubsImm(sf, 31u32, ra, imm.truncU32(), 0u32)); return }
+  if (op == A_CSET) { o.w32(encCset(0u32, rd, imm.truncU32())); return }
+  if (op == A_CSEL) { o.w32(encCsel(sf, rd, ra, rb, imm.truncU32())); return }
+  if (op == A_ADDS) { o.w32(encAddsReg(sf, rd, ra, rb)); return }
+  if (op == A_SUBS) { o.w32(encSubsReg(sf, rd, ra, rb)); return }
+  if (op == A_ADCS) { o.w32(encAdcs(sf, rd, ra, rb)); return }
+  if (op == A_SBCS) { o.w32(encSbcs(sf, rd, ra, rb)); return }
+  if (op == A_CLZ) { o.w32(encClz(sf, rd, ra)); return }
+  if (op == A_RBIT) { o.w32(encRbit(sf, rd, ra)); return }
+  if (op == A_REV) {
+    if ((aux & 4u64) != 0u64) { o.w32(encRev16w(rd, ra)) }
+    else if (sf == 1u32) { o.w32(encRev64(rd, ra)) } else { o.w32(encRev32(rd, ra)) }
+    return
+  }
+  if (op == A_LDR || op == A_STR) {
+    val load = op == A_LDR
+    val rt = if (load) rd else ra
+    if (aux == 0xFFFFu64) {
+      // a spill slot (16 bytes each): whole register
+      val cls = mf.vClass[(if (load) d else a).toU64()]
+      val off = fr.v[FR_SPILL] + 16u64 * imm
+      emitSpMem(o, load, rt, off, if (cls == 1u8) 4u64 else 3u64, cls == 1u8)
+      return
+    }
+    val szl = aux & 7u64
+    val fp = (aux & 8u64) != 0u64
+    emitMem(o, load, rt, if (load) ra else rb, imm, szl, fp, false)
+    return
+  }
+  if (op == A_LDRR || op == A_STRR) {
+    val load = op == A_LDRR
+    val szl = aux & 7u64
+    val fp = (aux & 8u64) != 0u64
+    val s = if ((aux & 32u64) != 0u64) 1u32 else 0u32
+    val rt = if (load) rd else ra
+    val rn = if (load) ra else rb
+    val rm = if (load) rb else rc
+    if (fp) {
+      if (szl == 4u64) { o.w32(if (load) encLdrQReg(rt, rn, rm, s) else encStrQReg(rt, rn, rm, s)) }
+      else { o.w32(if (load) encLdrFReg(szl.truncU32(), rt, rn, rm, s) else encStrFReg(szl.truncU32(), rt, rn, rm, s)) }
+    } else {
+      o.w32(if (load) encLdrReg(szl.truncU32(), rt, rn, rm, s) else encStrReg(szl.truncU32(), rt, rn, rm, s))
+    }
+    return
+  }
+  if (op == A_SLOTADDR) {
+    val off = fr.v[FR_SLOTS] + mf.slotOff[imm]
+    if (off < 4096u64) {
+      o.w32(encAddImm(1u32, rd, 31u32, off.truncU32(), 0u32))
+    } else {
+      emitMovImm(o, 17u32, off, 1u32)
+      // add rd, sp, x17 (extended register form: uxtx)
+      o.w32(0x8B206000u32 | (17u32 << 16u32) | (31u32 << 5u32) | rd)
+    }
+    return
+  }
+  if (op == A_ADRG) {
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_ADRP)
+    o.fixTgt.push(imm)
+    o.w32(encAdrp(rd, 0u32, 0u32))
+    o.w32(encAddImm(1u32, rd, rd, 0u32, 0u32))
+    return
+  }
+  if (op == A_B) {
+    brOff.push(o.text.len)
+    brBlk.push(imm.truncU32())
+    brKind.push(0u8)
+    o.w32(encB(0u32))
+    return
+  }
+  if (op == A_BCC) {
+    brOff.push(o.text.len)
+    brBlk.push(imm.truncU32())
+    brKind.push(1u8)
+    o.w32(encBcond(0u32, c))
+    return
+  }
+  if (op == A_CBZ || op == A_CBNZ) {
+    brOff.push(o.text.len)
+    brBlk.push(imm.truncU32())
+    brKind.push(1u8)
+    o.w32(if (op == A_CBZ) encCbz(1u32, ra, 0u32) else encCbnz(1u32, ra, 0u32))
+    return
+  }
+  if (op == A_BL) {
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_BL)
+    o.fixTgt.push(imm)
+    o.w32(encBl(0u32))
+    return
+  }
+  if (op == A_TRAPCALL) {
+    o.w32(encMovz(0u32, 0u32, imm.truncU32(), 0u32))
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_BL)
+    o.fixTgt.push(m.findFn(b"__rt_trap").toU64())
+    o.w32(encBl(0u32))
+    return
+  }
+  if (op == A_RET) {
+    emitEpilogue(o, fr, g, fl)
+    o.w32(encRet())
+    return
+  }
+  if (op == A_SVC) {
+    o.w32(encSvc(imm.truncU32()))
+    return
+  }
+  // floating point
+  val ty = (aux & 1u64).truncU32()
+  if (op == A_FADD) { o.w32(encFadd(ty, rd, ra, rb)); return }
+  if (op == A_FSUB) { o.w32(encFsub(ty, rd, ra, rb)); return }
+  if (op == A_FMUL) { o.w32(encFmul(ty, rd, ra, rb)); return }
+  if (op == A_FDIV) { o.w32(encFdiv(ty, rd, ra, rb)); return }
+  if (op == A_FMIN) { o.w32(encFmin(ty, rd, ra, rb)); return }
+  if (op == A_FMAX) { o.w32(encFmax(ty, rd, ra, rb)); return }
+  if (op == A_FMADD) { o.w32(encFmadd(ty, rd, ra, rb, rc)); return }
+  if (op == A_FSQRT) { o.w32(encFsqrt(ty, rd, ra)); return }
+  if (op == A_FNEG) { o.w32(encFneg(ty, rd, ra)); return }
+  if (op == A_FABS) { o.w32(encFabs(ty, rd, ra)); return }
+  if (op == A_FCMP) { o.w32(encFcmp(ty, ra, rb)); return }
+  if (op == A_FCVT) { o.w32(if (aux == 0u64) encFcvtSD(rd, ra) else encFcvtDS(rd, ra)); return }
+  val fsf = (aux & 1u64).truncU32()
+  val fty = ((aux >> 1u64) & 1u64).truncU32()
+  if (op == A_SCVTF) { o.w32(encScvtf(fsf, fty, rd, ra)); return }
+  if (op == A_UCVTF) { o.w32(encUcvtf(fsf, fty, rd, ra)); return }
+  if (op == A_FCVTZS) { o.w32(encFcvtzs(fsf, fty, rd, ra)); return }
+  if (op == A_FCVTZU) { o.w32(encFcvtzu(fsf, fty, rd, ra)); return }
+  if (op == A_FMOVG2F) { o.w32(encFmovToF(fsf, fty, rd, ra)); return }
+  if (op == A_FMOVF2G) { o.w32(encFmovToG(fsf, fty, rd, ra)); return }
+  // vectors
+  val sz = (aux & 3u64).truncU32()
+  if (op == A_VADD) { o.w32(encVAdd(sz, rd, ra, rb)); return }
+  if (op == A_VSUB) { o.w32(encVSub(sz, rd, ra, rb)); return }
+  if (op == A_VMUL) { o.w32(encVMul(sz, rd, ra, rb)); return }
+  if (op == A_VUMIN) { o.w32(encVUmin(sz, rd, ra, rb)); return }
+  if (op == A_VUMAX) { o.w32(encVUmax(sz, rd, ra, rb)); return }
+  if (op == A_VUSHL) { o.w32(encVUshl(sz, rd, ra, rb)); return }
+  if (op == A_VAND) { o.w32(encVAnd(rd, ra, rb)); return }
+  if (op == A_VORR) { o.w32(encVOrr(rd, ra, rb)); return }
+  if (op == A_VEOR) { o.w32(encVEor(rd, ra, rb)); return }
+  val fz = (aux & 1u64).truncU32()
+  if (op == A_VFADD) { o.w32(encVFadd(fz, rd, ra, rb)); return }
+  if (op == A_VFSUB) { o.w32(encVFsub(fz, rd, ra, rb)); return }
+  if (op == A_VFMUL) { o.w32(encVFmul(fz, rd, ra, rb)); return }
+  if (op == A_VFDIV) { o.w32(encVFdiv(fz, rd, ra, rb)); return }
+  if (op == A_VFMIN) { o.w32(encVFmin(fz, rd, ra, rb)); return }
+  if (op == A_VFMAX) { o.w32(encVFmax(fz, rd, ra, rb)); return }
+  if (op == A_VFMLA) { o.w32(encVFmla(fz, rd, ra, rb)); return }
+  if (op == A_VDUP) {
+    val imm5 = (1u32 << sz)
+    o.w32(encVDupG(imm5, rd, ra))
+    return
+  }
+  if (op == A_VINS) {
+    val imm5 = (1u32 << sz) | (imm.truncU32() << (sz + 1u32))
+    o.w32(encVInsG(imm5, rd, ra))
+    return
+  }
+  if (op == A_VUMOV) {
+    val imm5 = (1u32 << sz) | (imm.truncU32() << (sz + 1u32))
+    o.w32(encVUmov(if (sz == 3u32) 1u32 else 0u32, imm5, rd, ra))
+    return
+  }
+  if (op == A_VADDV) { o.w32(encVAddv(sz, rd, ra)); return }
+  if (op == A_VADDPD) { o.w32(encVAddpD(rd, ra)); return }
+  if (op == A_VCNT) {
+    o.w32(encVCnt8(rd, ra))
+    o.w32(encVAddv8b(rd, rd))
+    return
+  }
+  if (op == A_VSHL || op == A_VUSHR || op == A_VSLI) {
+    val esize = 8u32 << sz
+    val k = imm.truncU32()
+    // immh:immb = esize + shift (shl / sli) or 2 * esize - shift (ushr)
+    val immhb = if (op == A_VUSHR) (2u32 * esize - k) else (esize + k)
+    o.w32(if (op == A_VSHL) encVShl(immhb, rd, ra) else if (op == A_VUSHR) encVUshr(immhb, rd, ra) else encVSli(immhb, rd, ra))
+    return
+  }
+  if (op == A_VREV32_16) { o.w32(encVRev32_16(rd, ra)); return }
+  // unknown: brk
+  o.w32(encBrk(op.toU32()))
+}

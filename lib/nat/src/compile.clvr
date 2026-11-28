@@ -1,0 +1,62 @@
+package nat
+
+// ---- the per-function pipeline and the module build ----
+
+// SSA construction and the scalar optimizer for every defined function
+partial fun optimizeModule(m: &mut M, opt: U64) {
+  val nf = m.fName.len
+  for (f in 0u64 until nf) {
+    if (!(m.fDefined[f] == 0u8)) {
+    val fu = f.truncU32()
+    m.mem2reg(fu)
+    val c = m.simplifyPhis(fu)
+    val d = m.dce(fu)
+    }
+  }
+}
+
+partial fun backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>): Bool {
+  m.splitCriticalEdges(f)
+  var c = newCfg()
+  m.computeCfg(f, c)
+  var lp = newLoops()
+  m.findLoops(f, c, lp)
+  var mf = newMf()
+  setupA64(mf)
+  var sel = newIsel()
+  selectA64(m, f, mf, sel, lp)
+  if (mf.regs[15u64] != 0u64) {
+    errs.append(b"instruction selection failed (code ")
+    appendU64(errs, mf.regs[15u64])
+    errs.append(b") in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  if (!mf.allocate()) {
+    errs.append(b"register allocation failed in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  o.stats[0] = o.stats[0] + mf.regs[MR_SPILLED]
+  emitA64(m, f, mf, o)
+  true
+}
+
+partial fun buildModule(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>): Bool {
+  optimizeModule(m, opt)
+  val nf = m.fName.len
+  for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
+  for (f in 0u64 until nf) {
+    if (!(m.fDefined[f] == 0u8)) {
+    if (target == 0u64) {
+      if (!backendA64(m, f.truncU32(), o, errs)) { return false }
+    } else {
+      errs.append(b"x86-64 backend not built yet\n")
+      return false
+    }
+    }
+  }
+  true
+}

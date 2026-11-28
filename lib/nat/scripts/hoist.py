@@ -4,7 +4,7 @@
 Only arguments that themselves contain a call on `this.` or `m.` are hoisted, in order."""
 import re, sys
 
-RECV = re.compile(r'\b(this|m)\.[A-Za-z_][A-Za-z0-9_]*\(')
+RECV = re.compile(r'\b(this|m|mf|o|fe|lx|g|sel)\.[A-Za-z_][A-Za-z0-9_]*\(')
 counter = [0]
 
 def match_paren(s, i):
@@ -50,13 +50,13 @@ def process_line(line):
         if cl < 0: return None
         args = split_args(line[op+1:cl])
         # the call mutably borrows its receiver and any `m` argument
-        names = {recv} | ({'m'} if any(a.strip() == 'm' for a in args) else set())
-        names = names | ({'m'} if recv == 'm' else set())
+        names = {recv} | set(a.strip() for a in args if a.strip() in ('m', 'mf', 'o', 'this', 'fe'))
         def conflicts(a):
-            if a.strip() in ('m', 'lx'): return False
-            if not re.search(r'\b(this|m)\.[A-Za-z_]\w*\(', a): return False
-            if 'this' in names and re.search(r'\bthis\.[A-Za-z_]\w*\(', a): return True
-            if 'm' in names and re.search(r'\bm\b', a): return True
+            if a.strip() in ('m', 'lx', 'mf', 'o', 'fe'): return False
+            if not re.search(r'\b(this|m|mf|o|fe|lx|g|sel)\.[A-Za-z_]\w*\(', a): return False
+            for n in names:
+                if n == 'this' and re.search(r'\bthis\.[A-Za-z_]\w*\(', a): return True
+                if n != 'this' and re.search(r'\b%s\b' % n, a): return True
             return False
         bad = [i for i, a in enumerate(args) if conflicts(a)]
         if not bad: continue
@@ -65,8 +65,8 @@ def process_line(line):
         new_args = list(args)
         for i in range(len(args)):
             a = args[i]
-            if a.strip() in ('m', 'lx'): continue
-            if re.search(r'\b(this|m)\.[A-Za-z_]\w*\(', a) and i <= max(bad):
+            if a.strip() in ('m', 'lx', 'mf', 'o', 'fe'): continue
+            if re.search(r'\b(this|m|mf|o|fe|lx|g|sel)\.[A-Za-z_]\w*\(', a) and i <= max(bad):
                 counter[0] += 1
                 nm = '__h%d' % counter[0]
                 pre.append('%sval %s = %s' % (indent, nm, a.strip()))

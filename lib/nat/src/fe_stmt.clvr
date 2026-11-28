@@ -599,6 +599,10 @@ partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
 // ---- functions ----
 partial fun Fe.lowerFn(&mut this, lx: &Lx, m: &mut M, fi: U64) {
   val f = this.fnIr[fi]
+  // runtime intrinsics only inside the runtime / harness (functions named __*, outside user text)
+  val nm = lx.symText(this.fnSym[fi])
+  val isRt = nm.len > 2u64 && nm[0] == 95u8 && nm[1] == 95u8
+  this.regs[P_RT] = if (isRt) 1u64 else 0u64
   this.regs[P_FN] = f.toU64()
   this.regs[P_SFN] = fi
   this.regs[P_RETST] = this.fnRet[fi].toU64()
@@ -664,8 +668,19 @@ partial fun lowerSource(fe: &mut Fe, lx: &mut Lx, m: &mut M, src: &Bytes, rt: Bo
     fe.errs.append(errs)
     return false
   }
-  fe.regs[P_RT] = if (rt) 1u64 else 0u64
+  fe.regs[P_RT] = 0u64
   fe.scanDecls(lx, m)
+  if (fe.regs[P_NERR] == 0u64 && fe.regs[P_USERLEN] > 0u64) {
+    // user code may not define runtime names
+    for (fi in 0u64 until fe.fnSym.len) {
+      val nm = lx.symText(fe.fnSym[fi])
+      val at = lx.start[fe.fnBody[fi].toU64()].toU64()
+      if (nm.len > 2u64 && nm[0] == 95u8 && nm[1] == 95u8 && at < fe.regs[P_USERLEN]) {
+        fe.errs.append(b"names starting with __ are reserved for the runtime\n")
+        return false
+      }
+    }
+  }
   if (fe.regs[P_NERR] != 0u64) { return false }
   for (fi in 0u64 until fe.fnSym.len) {
     fe.lowerFn(lx, m, fi)

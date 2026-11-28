@@ -1,0 +1,172 @@
+// clever-nat runtime (compiled by clever-nat itself from this CleverLang source; the raw memory
+// and system-call intrinsics `__peek*`, `__poke*`, `__syscall`, `__global` are accepted only in
+// functions named `__*`). The target header (SYS_*, MAP_*) is prepended by the compiler.
+//
+// Memory: a bump allocator over 64 MiB anonymous mappings (never freed: benchmarks and tests are
+// short-lived processes). Buffers: a 24-byte header {data, len, cap}.
+
+fun __rt_alloc(n: U64): U64 {
+  val st = __global(0)
+  var p = __peek64(st)
+  var e = __peek64(st + 8)
+  val sz = (n + 15) / 16 * 16
+  if (p + sz > e) {
+    var chunk = 67108864u64
+    if (sz > chunk) { chunk = (sz + 65535) / 65536 * 65536 }
+    p = __syscall(SYS_MMAP, 0, chunk, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
+    e = p + chunk
+  }
+  __poke64(st, p + sz)
+  __poke64(st + 8, e)
+  p
+}
+
+fun __rt_copy(dst: U64, src: U64, n: U64) {
+  var i = 0u64
+  while (i + 8 <= n) {
+    __poke64(dst + i, __peek64(src + i))
+    i = i + 8
+  }
+  while (i < n) {
+    __poke8(dst + i, __peek8(src + i))
+    i = i + 1
+  }
+}
+
+fun __rt_zero(dst: U64, n: U64) {
+  var i = 0u64
+  while (i + 8 <= n) {
+    __poke64(dst + i, 0)
+    i = i + 8
+  }
+  while (i < n) {
+    __poke8(dst + i, 0u8)
+    i = i + 1
+  }
+}
+
+fun __rt_buf_new(n: U64, esz: U64): U64 {
+  val cap = if (n < 8) 8u64 else n
+  val h = __rt_alloc(24 + cap * esz)
+  __poke64(h, h + 24)
+  __poke64(h + 8, n)
+  __poke64(h + 16, cap)
+  h
+}
+
+// the address of a new last element (growing the buffer when full)
+fun __rt_buf_push(h: U64, esz: U64): U64 {
+  val len = __peek64(h + 8)
+  val cap = __peek64(h + 16)
+  if (len >= cap) {
+    val ncap = if (cap < 8) 16u64 else cap * 2
+    val nd = __rt_alloc(ncap * esz)
+    __rt_copy(nd, __peek64(h), len * esz)
+    __poke64(h, nd)
+    __poke64(h + 16, ncap)
+  }
+  __poke64(h + 8, len + 1)
+  __peek64(h) + len * esz
+}
+
+fun __rt_write(fd: U64, p: U64, n: U64) {
+  var off = 0u64
+  while (off < n) {
+    val r = __syscall(SYS_WRITE, fd, p + off, n - off)
+    if (r == 0 || r > n - off) { return }
+    off = off + r
+  }
+}
+
+fun __rt_nl(fd: U64) {
+  val nl = b"\n"
+  __rt_write(fd, __peek64(nl), 1)
+}
+
+fun __rt_write_buf(fd: U64, h: U64, nl: U64) {
+  __rt_write(fd, __peek64(h), __peek64(h + 8))
+  if (nl != 0) { __rt_nl(fd) }
+}
+
+fun __rt_print_u64_raw(fd: U64, x: U64) {
+  var buf = [0u8; 24]
+  var i = 24u64
+  var y = x
+  if (y == 0) {
+    i = 23
+    buf[23] = 48u8
+  }
+  while (y > 0) {
+    i = i - 1
+    buf[i] = (y % 10).truncU8() + 48u8
+    y = y / 10
+  }
+  __rt_write(fd, buf + i, 24 - i)
+}
+
+fun __rt_print_u64(fd: U64, x: U64) {
+  __rt_print_u64_raw(fd, x)
+  __rt_nl(fd)
+}
+
+fun __rt_print_i64(fd: U64, x: I64) {
+  if (x < 0) {
+    val minus = b"-"
+    __rt_write(fd, __peek64(minus), 1)
+    __rt_print_u64_raw(fd, 0u64 -% x.truncU64())
+  } else {
+    __rt_print_u64_raw(fd, x.truncU64())
+  }
+}
+
+fun __rt_print_bool(fd: U64, b: Bool) {
+  if (b) { __rt_write_buf(fd, b"true", 0) } else { __rt_write_buf(fd, b"false", 0) }
+}
+
+fun __rt_trap(code: U64) {
+  if (code == 1) { __rt_write_buf(1, b"trap: overflow", 1) }
+  else if (code == 2) { __rt_write_buf(1, b"trap: division by zero", 1) }
+  else if (code == 3) { __rt_write_buf(1, b"trap: shift amount out of range", 1) }
+  else if (code == 4) { __rt_write_buf(1, b"trap: index out of bounds", 1) }
+  else if (code == 6) { __rt_write_buf(1, b"trap: unwrapped an empty value", 1) }
+  else if (code == 8) { __rt_write_buf(1, b"trap: precondition failed", 1) }
+  else { __rt_write_buf(1, b"trap: unreachable", 1) }
+  __rt_exit(3)
+}
+
+fun __rt_exit(code: U64) {
+  val r = __syscall(SYS_EXIT, code)
+}
+
+// ---- harness helpers: C strings from argv ----
+fun __rt_cstr_eq(s: U64, lit: U64): Bool {
+  val n = __peek64(lit + 8)
+  val d = __peek64(lit)
+  var i = 0u64
+  while (i < n) {
+    if (__peek8(s + i) != __peek8(d + i)) { return false }
+    i = i + 1
+  }
+  __peek8(s + n) == 0u8
+}
+
+fun __rt_parse_u64(s: U64): U64 {
+  var v = 0u64
+  var i = 0u64
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    v = v *% 10 +% (c - 48u8).toU64()
+    i = i + 1
+  }
+  v
+}
+
+fun __rt_parse_i64(s: U64): I64 {
+  if (__peek8(s) == 45u8) {
+    val v = __rt_parse_u64(s + 1)
+    return (0u64 -% v).truncI64()
+  }
+  __rt_parse_u64(s).truncI64()
+}
+
+fun __rt_parse_bool(s: U64): Bool = __peek8(s) == 116u8

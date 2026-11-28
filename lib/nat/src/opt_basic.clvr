@@ -1,0 +1,89 @@
+package nat
+
+// ---- basic cleanups: dead code elimination, trivial phis, copies ------------------------------
+
+// mark-and-sweep DCE: everything reachable (through operands) from an effectful instruction is
+// live; the rest is removed (dead phi cycles included)
+partial fun M.dce(&mut this, f: U32): U64 {
+  var live = Buf<U8>.zeros(this.iOp.len)
+  var work = Buf<U32>()
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      if (this.hasEffect(i) || this.iOp[i.toU64()] == O_PARAM) {
+        live[i.toU64()] = 1u8
+        work.push(i)
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  while (work.len > 0u64) {
+    val i = work[work.len - 1u64]
+    work.pop()
+    val ops = this.operands(i)
+    for (j in 0u64 until ops.len) {
+      val o = ops[j]
+      if (o != NONE && live[o.toU64()] == 0u8) {
+        live[o.toU64()] = 1u8
+        work.push(o)
+      }
+    }
+  }
+  var removed = 0u64
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      if (live[i.toU64()] == 0u8) {
+        this.remove(i)
+        removed = removed + 1u64
+      }
+      i = nx
+    }
+  }
+  this.regs[R_DCE] = this.regs[R_DCE] + removed
+  removed
+}
+
+// replace phis whose inputs are all one value (or the phi itself) by that value; copies by their
+// source. Returns true when something changed.
+partial fun M.simplifyPhis(&mut this, f: U32): Bool {
+  var changed = false
+  var again = true
+  while (again) {
+    again = false
+    val bs = this.blocksOf(f)
+    for (k in 0u64 until bs.len) {
+      var i = this.bFirst[bs[k].toU64()]
+      while (i != NONE) {
+        val nx = this.iNext[i.toU64()]
+        val op = this.iOp[i.toU64()]
+        if (op == O_PHI) {
+          val l = this.iX[i.toU64()]
+          var same = NONE
+          var ok = true
+          for (q in 0u64 until this.listLen(l) / 2u64) {
+            val v = this.listAt(l, 2u64 * q + 1u64)
+            if (v != i) {
+              if (same == NONE) { same = v } else if (same != v) { ok = false }
+            }
+          }
+          if (ok && same != NONE) {
+            this.replaceAllUses(f, i, same)
+            this.remove(i)
+            again = true
+            changed = true
+          }
+        } else if (op == O_COPY) {
+          this.replaceAllUses(f, i, this.iA[i.toU64()])
+          this.remove(i)
+          again = true
+          changed = true
+        }
+        i = nx
+      }
+    }
+  }
+  changed
+}
