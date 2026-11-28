@@ -55,6 +55,13 @@ partial fun Fe.lowerBlock(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect
 partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect: U32): U32 {
   this.setTy(ST_UNIT)
   if (this.closed(m)) { this.deadBlk(m) }
+  while (this.pk(lx) == K_AT) {
+    // a statement attribute (`@unroll`, `@vectorize`, ..): a hint only
+    this.bump()
+    val a = this.ident(lx)
+    if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
+    this.skipNlOnly(lx)
+  }
   val p = this.regs[P_POS]
   val k = lx.kind[p]
   if (k == K_LB) {
@@ -484,12 +491,72 @@ partial fun Fe.exIf(&mut this, lx: &Lx, m: &mut M, expect: U32, wantValue: Bool)
   NONE
 }
 
+// loop clauses after the header: `invariant (..)`, `decreases (..)`, `proof ..` (a proof
+// block up to the body's `{`), in any order and across lines; the measure's token position
+// (0 when none)
+partial fun Fe.loopClauses(&mut this, lx: &Lx): U64 {
+  var meas = 0u64
+  while (this.regs[P_NERR] == 0u64) {
+    var q = this.regs[P_POS]
+    while (lx.kind[q] == K_NL) { q = q + 1u64 }
+    if (lx.kind[q] != K_IDENT) { break }
+    if (lx.symIs(lx.sym[q], b"invariant") || lx.symIs(lx.sym[q], b"decreases")) {
+      val isD = lx.symIs(lx.sym[q], b"decreases")
+      this.regs[P_POS] = q + 1u64
+      if (isD) { meas = q + 1u64 }
+      if (this.pk(lx) == K_LP) { this.skipGroup(lx) } else { this.skipExprBody(lx) }
+    } else if (lx.symIs(lx.sym[q], b"proof")) {
+      this.regs[P_POS] = q
+      while (this.pk(lx) != K_LB && this.pk(lx) != K_EOF) { this.bump() }
+    } else { break }
+  }
+  meas
+}
+
+// check a loop measure at token position mp: each iteration's value must be below the previous
+// one's (from the second iteration on); prev / first are IR variables
+partial fun Fe.checkMeasure(&mut this, lx: &Lx, m: &mut M, mp: U64, prev: U32, first: U32) {
+  val save = this.regs[P_POS]
+  this.regs[P_POS] = mp
+  if (this.pk(lx) != K_LP) {
+    this.err(lx, b"unsupported measure")
+    return
+  }
+  this.bump()
+  val v0 = this.exExpr(lx, m, NONE)
+  var t = this.ty()
+  var v = v0
+  if (t == ST_LIT) {
+    v = this.coerce(lx, m, v0, t, ST_U64)
+    t = ST_U64
+  }
+  if (this.pk(lx) != K_RP || !stIsInt(t)) {
+    this.err(lx, b"unsupported: lexicographic or non-integer measure")
+    return
+  }
+  this.regs[P_POS] = save
+  val ir = this.irTy(t)
+  var wv = v
+  if (ir != T_I64) { wv = this.op1(m, if (stIsSigned(t)) O_SEXT else O_ZEXT, T_I64, v) }
+  val pv = this.vget(m, prev)
+  val fv = this.vget(m, first)
+  val notLess = this.icmp(m, if (stIsSigned(t)) CC_SGE else CC_UGE, wv, pv)
+  val __h2 = this.cst(m, T_I1, 1u64)
+  val notFirst = this.op2(m, O_XOR, T_I1, fv, __h2)
+  val bad = this.op2(m, O_AND, T_I1, notFirst, notLess)
+  this.trapIf(m, bad, TR_MEASURE)
+  this.vset(m, prev, wv)
+  val __h3 = this.cst(m, T_I1, 0u64)
+  this.vset(m, first, __h3)
+}
+
 // `while (c) [decreases (..)] body`
 partial fun Fe.lowerWhile(&mut this, lx: &Lx, m: &mut M) {
   this.bump()
   val h = this.newBlk(m)
   val body = this.newBlk(m)
   val exit = this.newBlk(m)
+  this.regs[P_LOOPPRE] = this.blk().toU64()
   m.br(this.blk(), h)
   this.setBlk(h)
   this.expect(lx, K_LP, b"`(`")
@@ -499,16 +566,28 @@ partial fun Fe.lowerWhile(&mut this, lx: &Lx, m: &mut M) {
   val c = this.coerce(lx, m, c0, __h69, ST_BOOL)
   this.skipNl(lx)
   this.expect(lx, K_RP, b"`)`")
+  // the measure: prev / first live from before the loop
+  val mp = this.loopClauses(lx)
+  var prevV = NONE
+  var firstV = NONE
+  if (mp != 0u64) {
+    prevV = this.tmpVar(m, T_I64)
+    firstV = this.tmpVar(m, T_I1)
+    // initialized in the block before the header
+    val t0 = m.mkInst(O_CONST, T_I64, NONE, NONE, NONE, 0u64, 0u32)
+    val t1 = m.mkInst(O_CONST, T_I1, NONE, NONE, NONE, 1u64, 0u32)
+    val s0 = m.mkInst(O_VSET, T_VOID, t0, NONE, NONE, prevV.toU64(), 0u32)
+    val s1 = m.mkInst(O_VSET, T_VOID, t1, NONE, NONE, firstV.toU64(), 0u32)
+    // the branch into the header is the last instruction of the entry block of the loop
+    val into = this.regs[P_LOOPPRE].truncU32()
+    m.insertBefore(m.bLast[into.toU64()], t0)
+    m.insertBefore(m.bLast[into.toU64()], t1)
+    m.insertBefore(m.bLast[into.toU64()], s0)
+    m.insertBefore(m.bLast[into.toU64()], s1)
+  }
   m.cbr(this.blk(), c, body, exit)
-  if (this.isId(lx, b"decreases")) {
-    this.bump()
-    if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
-  }
-  if (this.isId(lx, b"invariant")) {
-    this.bump()
-    if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
-  }
   this.setBlk(body)
+  if (mp != 0u64) { this.checkMeasure(lx, m, mp, prevV, firstV) }
   m.bLoopHint[h.toU64()] = 1u32
   this.brk.push(exit)
   this.cont.push(h)
@@ -527,12 +606,17 @@ partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
   this.bump()
   this.expect(lx, K_LP, b"`(`")
   val s = this.ident(lx)
+  var vt = NONE
+  if (this.pk(lx) == K_COLON) {
+    this.bump()
+    vt = this.parseType(lx)
+  }
   if (!this.isId(lx, b"in")) {
     this.err(lx, b"unsupported for loop")
     return
   }
   this.bump()
-  val a0 = this.exExpr(lx, m, NONE)
+  val a0 = this.exExpr(lx, m, vt)
   var at = this.ty()
   var inclusive = false
   if (this.isId(lx, b"until")) { this.bump() }
@@ -543,10 +627,16 @@ partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
     this.err(lx, b"unsupported for loop range")
     return
   }
-  val b0 = this.exExpr(lx, m, if (at == ST_LIT) NONE else at)
+  val b0 = this.exExpr(lx, m, if (at == ST_LIT) vt else at)
   var bt = this.ty()
   var a = a0
   var b = b0
+  if (vt != NONE) {
+    a = this.coerce(lx, m, a0, at, vt)
+    b = this.coerce(lx, m, b0, bt, vt)
+    at = vt
+    bt = vt
+  }
   if (at == ST_LIT && bt == ST_LIT) {
     a = this.coerce(lx, m, a, at, ST_U64)
     b = this.coerce(lx, m, b, bt, ST_U64)
@@ -568,9 +658,10 @@ partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
     return
   }
   this.expect(lx, K_RP, b"`)`")
-  if (this.isId(lx, b"invariant")) {
-    this.bump()
-    if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
+  val mp = this.loopClauses(lx)
+  if (mp != 0u64) {
+    this.err(lx, b"unsupported: for-loop measure")
+    return
   }
   val ir = this.irTy(at)
   val sg = stIsSigned(at)
@@ -648,6 +739,18 @@ partial fun Fe.lowerFn(&mut this, lx: &Lx, m: &mut M, fi: U64) {
     else if (mode == 2u8) { kind = LK_REF }
     val li = this.addLocal(m, this.parSym[p0 + k], t, kind, false)
     if (kind != LK_CAP) { this.vset(m, this.lVar[li], pv) }
+  }
+  // preconditions
+  for (q in 0u64 until this.reqFn.len) {
+    if (this.reqFn[q].toU64() == fi) {
+      this.regs[P_POS] = this.reqPos[q].toU64()
+      val c0 = this.exExpr(lx, m, ST_BOOL)
+      val __t = this.ty()
+      val c = this.coerce(lx, m, c0, __t, ST_BOOL)
+      val __h4 = this.cst(m, T_I1, 1u64)
+      val nc = this.op2(m, O_XOR, T_I1, c, __h4)
+      this.trapIf(m, nc, TR_REQUIRES)
+    }
   }
   this.regs[P_POS] = this.fnBody[fi].toU64()
   val ret = this.fnRet[fi]

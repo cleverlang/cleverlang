@@ -12,6 +12,16 @@ const MODE_HARNESS: U64 = 1u64
 // its result like `clever run`
 partial fun harnessScalar(t: U32): Bool = t == ST_BOOL || (t >= ST_U8 && t <= ST_I64) || t == ST_F32 || t == ST_F64
 
+// an array / slice / buffer of scalars, passed from a `[a, b, ..]` argument
+partial fun harnessAgg(fe: &Fe, t: U32): Bool {
+  val k = fe.stK[t.toU64()]
+  (k == SK_ARRAY || k == SK_SLICE || k == SK_BUF) && harnessScalar(fe.stA[t.toU64()])
+}
+
+partial fun stName(out: &mut Buf<U8>, t: U32) {
+  pickWord(out, b"Unit Bool U8 U16 U32 U64 I8 I16 I32 I64 F32 F64", t.toU64())
+}
+
 partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
   out.append(b"\nfun __nat_start(argc: U64, argv: U64): U64 {\n  if (argc < 2) { return 2 }\n  val name = __peek64(argv + 8)\n")
   for (fi in 0u64 until fe.fnSym.len) {
@@ -22,7 +32,7 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
     val np = fe.fnNPar[fi].toU64()
     for (k in 0u64 until np) {
       val t = fe.parSt[p0 + k]
-      if (!harnessScalar(t) || fe.parMode[p0 + k] == 2u8) { ok = false }
+      if (!harnessScalar(t) && !harnessAgg(fe, t)) { ok = false }
     }
     val rt = fe.fnRet[fi]
     val isTup = fe.isTuple(rt)
@@ -39,7 +49,46 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
       out.append(b") { return 2 }\n")
       for (k in 0u64 until np) {
         val t = fe.parSt[p0 + k]
-        out.append(b"    val a")
+        if (harnessAgg(fe, t)) {
+          val et = fe.stA[t.toU64()]
+          val kk = fe.stK[t.toU64()]
+          out.append(b"    val s")
+          appendU64(out, k)
+          out.append(b" = __peek64(argv + ")
+          appendU64(out, 16u64 + 8u64 * k)
+          out.append(b")\n")
+          if (kk == SK_ARRAY) {
+            out.append(b"    var a")
+            appendU64(out, k)
+            out.append(if (et == ST_BOOL) b" = [false; " else if (et == ST_F64) b" = [0.0f64; " else if (et == ST_F32) b" = [0.0f32; " else b" = [0")
+            if (et != ST_BOOL && et != ST_F64 && et != ST_F32) { stLower(out, et); out.append(b"; ") }
+            appendU64(out, fe.stN[t.toU64()])
+            out.append(b"]\n    if (__rt_count_elems(s")
+            appendU64(out, k)
+            out.append(b") != ")
+            appendU64(out, fe.stN[t.toU64()])
+            out.append(b") { return 2 }\n    __rt_parse_elems(s")
+            appendU64(out, k)
+            out.append(b", a")
+            appendU64(out, k)
+          } else {
+            out.append(b"    var a")
+            appendU64(out, k)
+            out.append(b" = Buf<")
+            stName(out, et)
+            out.append(b">.zeros(__rt_count_elems(s")
+            appendU64(out, k)
+            out.append(b"))\n    __rt_parse_elems(s")
+            appendU64(out, k)
+            out.append(b", __peek64(a")
+            appendU64(out, k)
+            out.append(b")")
+          }
+          out.append(b", ")
+          appendU64(out, fe.stSize(et))
+          out.append(b")\n")
+        } else {
+        out.append(if (fe.parMode[p0 + k] == 2u8) b"    var a" else b"    val a")
         appendU64(out, k)
         out.append(b" = ")
         if (t == ST_BOOL) { out.append(b"__rt_parse_bool(__peek64(argv + ") }
@@ -58,6 +107,7 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
         if (t == ST_I16) { out.append(b".truncI16()") }
         if (t == ST_I32) { out.append(b".truncI32()") }
         out.append(b"\n")
+        }
       }
       if (isTup) {
         out.append(b"    val (")
@@ -92,10 +142,50 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
         printText(out, rt, b"r0")
         out.append(b"    __rt_nl(1)\n")
       }
+      // `&mut` arguments after the call: `name = value`
+      for (k in 0u64 until np) {
+        if (fe.parMode[p0 + k] == 2u8) {
+          val t = fe.parSt[p0 + k]
+          out.append(b"    __rt_write_buf(1, b\"")
+          out.append(lx.symText(fe.parSym[p0 + k]))
+          out.append(b" = \", 0)\n")
+          var nm = Bytes()
+          nm.append(b"a")
+          appendU64(nm, k)
+          if (harnessAgg(fe, t)) {
+            val et = fe.stA[t.toU64()]
+            out.append(b"    __rt_print_elems(")
+            if (fe.stK[t.toU64()] == SK_ARRAY) {
+              out.append(nm)
+              out.append(b", ")
+              appendU64(out, fe.stN[t.toU64()])
+            } else {
+              out.append(b"__peek64(")
+              out.append(nm)
+              out.append(b"), __peek64(")
+              out.append(nm)
+              out.append(b" + 8)")
+            }
+            out.append(b", ")
+            appendU64(out, fe.stSize(et))
+            out.append(b", ")
+            appendU64(out, if (et == ST_BOOL) 2u64 else if (et == ST_F32) 3u64 else if (et == ST_F64) 4u64 else if (stIsSigned(et)) 1u64 else 0u64)
+            out.append(b")\n")
+          } else {
+            printText(out, t, nm)
+          }
+          out.append(b"    __rt_nl(1)\n")
+        }
+      }
       out.append(b"    return 0\n  }\n")
     }
   }
   out.append(b"  __rt_write_buf(1, b\"unknown function\", 1)\n  2\n}\n")
+}
+
+// the literal suffix of an integer type
+partial fun stLower(out: &mut Buf<U8>, t: U32) {
+  pickWord(out, b"- - u8 u16 u32 u64 i8 i16 i32 i64", t.toU64())
 }
 
 // print value v of source type t (no newline), in `clever run` rendering

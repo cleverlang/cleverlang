@@ -358,7 +358,7 @@ partial fun Fe.binop(&mut this, lx: &Lx, m: &mut M, op: U8, a0: U32, at0: U32, b
       val c1 = this.icmp(m, CC_EQ, a, mn)
       val c2 = this.icmp(m, CC_EQ, b, m1)
       val __h5 = this.op2(m, O_AND, T_I1, c1, c2)
-      if (op == K_SLASH) { this.trapIf(m, __h5, TR_OVERFLOW) }
+      this.trapIf(m, __h5, TR_OVERFLOW)
       return this.op2(m, if (op == K_SLASH) O_SDIV else O_SREM, t, a, b)
     }
     return this.op2(m, if (op == K_SLASH) O_UDIV else O_UREM, t, a, b)
@@ -432,6 +432,33 @@ partial fun Fe.binop(&mut this, lx: &Lx, m: &mut M, op: U8, a0: U32, at0: U32, b
 // ---- unary ----
 partial fun Fe.exUnary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
   val k = this.pk(lx)
+  if (k == K_MINUS && this.pkAt(lx, 1u64) == K_INT) {
+    // a negative literal: range-checked after the negation (`-128i8`)
+    val p = this.regs[P_POS] + 1u64
+    val suf = lx.val1[p] & 255u64
+    if ((lx.val1[p] >> 8u64) == 0u64 && suf != 15u64 && suf != 19u64 && lx.kind[p + 1u64] != K_DOT && lx.kind[p + 1u64] != K_LS) {
+      this.bump()
+      this.bump()
+      val c = this.cst(m, T_VOID, 0u64 -% lx.val0[p])
+      this.setTy(ST_LIT)
+      if (suf != 0u64) {
+        val r = this.coerce(lx, m, c, ST_LIT, suf.truncU32())
+        this.setTy(suf.truncU32())
+        return r
+      }
+      if (expect != NONE && stIsInt(expect) && expect != ST_LIT) {
+        val r = this.coerce(lx, m, c, ST_LIT, expect)
+        this.setTy(expect)
+        return r
+      }
+      if (expect == ST_F64 || expect == ST_F32) {
+        val r = this.coerce(lx, m, c, ST_LIT, expect)
+        this.setTy(expect)
+        return r
+      }
+      return c
+    }
+  }
   if (k == K_MINUS) {
     this.bump()
     val v = this.exUnary(lx, m, expect)

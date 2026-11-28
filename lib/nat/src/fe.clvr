@@ -52,6 +52,7 @@ const P_RT: U64 = 6u64        // compiling the runtime (raw memory intrinsics al
 const P_LITI: U64 = 7u64      // the CONST instruction of the last untyped literal
 const P_HARNESS: U64 = 8u64
 const P_RETST: U64 = 9u64     // the current function's result type
+const P_LOOPPRE: U64 = 13u64  // the block that branches into the loop being lowered
 const P_USERLEN: U64 = 12u64  // bytes of user source at the start of the text (the rest is runtime)
 const P_COUNT: U64 = 16u64
 
@@ -84,6 +85,8 @@ data Fe(
   val lMut: Buf<U8>,
   val brk: Buf<U32>,
   val tupEl: Buf<U32>,
+  val reqFn: Buf<U32>,
+  val reqPos: Buf<U32>,
   val tupV: Buf<U32>,
   val cont: Buf<U32>,
   val errs: Bytes
@@ -95,7 +98,7 @@ partial fun newFe(): Fe {
   var fe = Fe(regs, Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
     Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
-    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Bytes())
+    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Bytes())
   for (i in 0u64 until 21u64) {
     fe.stK.push(if (i == 13u64 || i == 14u64) SK_CAP else SK_SCALAR)
     fe.stA.push(NONE)
@@ -554,10 +557,16 @@ partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool) {
   }
   // contracts (requires / ensures / decreases) are skipped: not checked by clever-nat
   while (this.pk(lx) != K_LB && this.pk(lx) != K_ASSIGN && this.pk(lx) != K_EOF) {
-    if (this.isId(lx, b"requires")) {
-      this.err(lx, b"unsupported: requires")
-      return
-    }
+    if (this.isId(lx, b"requires") || this.isId(lx, b"ensures")) {
+      // requires: checked at entry (trap: precondition failed); ensures: a proof obligation
+      if (this.isId(lx, b"requires")) {
+        this.reqFn.push(this.fnSym.len.truncU32())
+        this.reqPos.push((this.regs[P_POS] + 1u64).truncU32())
+      }
+      this.bump()
+      this.skipExprBody(lx)
+      this.skipNlOnly(lx)
+    } else 
     if (this.pk(lx) == K_LP) { this.skipGroup(lx) } else { this.bump() }
   }
   this.fnSym.push(name)
