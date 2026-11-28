@@ -13,6 +13,7 @@ partial fun Fe.bytesLit(&mut this, m: &mut M, lx: &Lx, off: U64, n: U64): U32 {
   m.gOff.push(m.gData.len)
   m.gLen.push(n)
   m.gAlign.push(16u64)
+  m.gMut.push(0u8)
   for (k in 0u64 until n) { m.gData.push(lx.strs[off + k]) }
   if (n == 0u64) { m.gData.push(0u8) }
   val ga = m.emit(this.blk(), O_GADDR, T_I64, NONE, NONE, g)
@@ -387,6 +388,30 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
     if (bytesEq(name, b"__peek64")) { this.setTy(ST_U64); return this.load(m, T_I64, vals[0], 0u64) }
     if (bytesEq(name, b"__poke8")) { this.store(m, vals[1], vals[0], 0u64); this.setTy(ST_UNIT); return NONE }
     if (bytesEq(name, b"__poke64")) { this.store(m, vals[1], vals[0], 0u64); this.setTy(ST_UNIT); return NONE }
+    if (bytesEq(name, b"__peek16")) {
+      val l16 = this.load(m, T_I16, vals[0], 0u64)
+      this.setTy(ST_U64)
+      return this.op1(m, O_ZEXT, T_I64, l16)
+    }
+    if (bytesEq(name, b"__peek32")) {
+      val l32 = this.load(m, T_I32, vals[0], 0u64)
+      this.setTy(ST_U64)
+      return this.op1(m, O_ZEXT, T_I64, l32)
+    }
+    if (bytesEq(name, b"__poke16") || bytesEq(name, b"__poke32")) {
+      val nt = if (bytesEq(name, b"__poke16")) T_I16 else T_I32
+      val v = if (m.iTy[vals[1].toU64()] == nt) vals[1] else this.op1(m, O_TRUNC, nt, vals[1])
+      this.store(m, v, vals[0], 0u64)
+      this.setTy(ST_UNIT)
+      return NONE
+    }
+    if (bytesEq(name, b"__mrs")) {
+      // read an AArch64 system register (the generic timer); 0 on x86-64
+      val i = m.mkInst(O_SYSCALL, T_I64, NONE, NONE, NONE, 0x10000000u64 + m.iImm[vals[0].toU64()], 0u32)
+      m.append(this.blk(), i)
+      this.setTy(ST_U64)
+      return i
+    }
     if (bytesEq(name, b"__syscall")) {
       var as = Buf<U32>()
       for (k in 1u64 until n) { as.push(vals[k]) }
@@ -420,7 +445,8 @@ partial fun isIntrinsicName(n: &Bytes): Bool =
   bytesEq(n, b"popcnt") || bytesEq(n, b"byteSwap") || bytesEq(n, b"likely") || bytesEq(n, b"unlikely") ||
   bytesEq(n, b"select") || bytesEq(n, b"min") || bytesEq(n, b"max") || bytesEq(n, b"addCarry") ||
   bytesEq(n, b"subBorrow") || bytesEq(n, b"uabs") || bytesEq(n, b"mulWide") || bytesEq(n, b"__peek8") || bytesEq(n, b"__peek64") ||
-  bytesEq(n, b"__poke8") || bytesEq(n, b"__poke64") || bytesEq(n, b"__syscall") || bytesEq(n, b"__global")
+  bytesEq(n, b"__poke8") || bytesEq(n, b"__poke64") || bytesEq(n, b"__syscall") || bytesEq(n, b"__global") ||
+  bytesEq(n, b"__peek16") || bytesEq(n, b"__peek32") || bytesEq(n, b"__poke16") || bytesEq(n, b"__poke32") || bytesEq(n, b"__mrs")
 
 // scalar type named by an identifier (for `U64.MAX`, `F64.fromBits`)
 partial fun scalarByName(n: &Bytes): U32 {
