@@ -118,6 +118,8 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
             q = this.iNext[q.toU64()]
           }
           if (ok) {
+            if (px != b) { this.hoistSide(px, t) }
+            if (py != b) { this.hoistSide(py, t) }
             val cond = this.iA[t.toU64()]
             q = this.bFirst[j.toU64()]
             while (q != NONE && this.iOp[q.toU64()] == O_PHI) {
@@ -157,10 +159,35 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
   n
 }
 
-// the target of an empty block that only jumps (NONE otherwise)
+// the target of a block that only jumps, possibly after a few cheap pure instructions that may
+// be speculated (NONE otherwise)
 partial fun M.forwardOf(&this, x: U32): U32 {
-  val f = this.bFirst[x.toU64()]
-  if (f != NONE && f == this.bLast[x.toU64()] && this.iOp[f.toU64()] == O_BR) { this.iB[f.toU64()] } else { NONE }
+  val l = this.bLast[x.toU64()]
+  if (l == NONE || this.iOp[l.toU64()] != O_BR) { return NONE }
+  var n = 0u64
+  var i = this.bFirst[x.toU64()]
+  while (i != l) {
+    val op = this.iOp[i.toU64()]
+    val cheap = op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR ||
+      op == O_CONST || op == O_ZEXT || op == O_TRUNC || op == O_SELECT || op == O_ICMP
+    if (!cheap || isVecTy(this.iTy[i.toU64()])) { return NONE }
+    n = n + 1u64
+    i = this.iNext[i.toU64()]
+  }
+  if (n > 4u64) { return NONE }
+  this.iB[l.toU64()]
+}
+
+// move the speculated instructions of side block x in front of `at`
+partial fun M.hoistSide(&mut this, x: U32, at: U32) {
+  val l = this.bLast[x.toU64()]
+  var i = this.bFirst[x.toU64()]
+  while (i != NONE && i != l) {
+    val nx = this.iNext[i.toU64()]
+    this.unlink(i)
+    this.insertBefore(at, i)
+    i = nx
+  }
 }
 
 // ---- CFG simplification ----

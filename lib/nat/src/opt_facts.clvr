@@ -1,0 +1,110 @@
+package nat
+
+// =============================================================================================
+// Check elimination from dominating facts. Walking the dominator tree we collect unsigned
+// facts p < q from
+//   * a branch `cbr (icmp ult p q), T, F` into T when T's only predecessor is the branch block
+//     (and the swapped / negated forms: ugt, uge into F, ...), and
+//   * an earlier check `trapif (icmp uge p q)` (after it, p < q holds).
+// Then a check is removed when a fact proves it false:
+//   * `trapif (icmp ult (x + 1) x)` (overflow of x + 1) when some fact x < y holds;
+//   * `trapif (icmp ult a b)` (underflow of a - b) when b < a or b <= a holds;
+//   * `trapif (icmp uge p q)` when the fact p < q holds already.
+// =============================================================================================
+
+partial fun M.factsElim(&mut this, f: U32): U64 {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var fp = Buf<U32>()      // facts: fp[k] < fq[k] (fstrict[k] = 1) or <= (0)
+  var fq = Buf<U32>()
+  var fs = Buf<U8>()
+  var removed = 0u64
+  var stB = Buf<U32>()
+  var stMark = Buf<U64>()
+  stB.push(this.fEntry[f.toU64()])
+  stMark.push(0xFFFFFFFFFFFFFFFFu64)
+  while (stB.len > 0u64) {
+    val top = stB.len - 1u64
+    val b = stB[top]
+    if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
+      val mark = stMark[top]
+      fp.truncate(mark)
+      fq.truncate(mark)
+      fs.truncate(mark)
+      stB.pop()
+      stMark.pop()
+    } else {
+      stMark[top] = fp.len
+      val bi = b.toU64()
+      // facts from the branch into b
+      if (c.pCnt[bi] == 1u32) {
+        val p = c.preds[c.pStart[bi].toU64()]
+        val t = this.bLast[p.toU64()]
+        if (t != NONE && this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] != this.iC[t.toU64()]) {
+          val cnd = this.iA[t.toU64()].toU64()
+          if (this.iOp[cnd] == O_ICMP) {
+            val onTrue = this.iB[t.toU64()] == b
+            val cc = this.iImm[cnd]
+            val x = this.iA[cnd]
+            val y = this.iB[cnd]
+            // normalize to x < y (strict) or x <= y
+            if (onTrue) {
+              if (cc == CC_ULT) { fp.push(x); fq.push(y); fs.push(1u8) }
+              if (cc == CC_UGT) { fp.push(y); fq.push(x); fs.push(1u8) }
+              if (cc == CC_ULE) { fp.push(x); fq.push(y); fs.push(0u8) }
+              if (cc == CC_UGE) { fp.push(y); fq.push(x); fs.push(0u8) }
+            } else {
+              if (cc == CC_ULT) { fp.push(y); fq.push(x); fs.push(0u8) }
+              if (cc == CC_UGT) { fp.push(x); fq.push(y); fs.push(0u8) }
+              if (cc == CC_ULE) { fp.push(y); fq.push(x); fs.push(1u8) }
+              if (cc == CC_UGE) { fp.push(x); fq.push(y); fs.push(1u8) }
+            }
+          }
+        }
+      }
+      var i = this.bFirst[bi]
+      while (i != NONE) {
+        val nx = this.iNext[i.toU64()]
+        val ii = i.toU64()
+        if (this.iOp[ii] == O_TRAPIF && this.iOp[this.iA[ii].toU64()] == O_ICMP) {
+          val cnd = this.iA[ii].toU64()
+          val cc = this.iImm[cnd]
+          val x = this.iA[cnd]
+          val y = this.iB[cnd]
+          var dead = false
+          if (cc == CC_ULT && this.iOp[x.toU64()] == O_ADD && this.iA[x.toU64()] == y && this.isC(this.iB[x.toU64()]) && this.cv(this.iB[x.toU64()]) == 1u64) {
+            // overflow of y + 1: y < anything
+            for (k in 0u64 until fp.len) { if (fp[k] == y && fs[k] == 1u8) { dead = true } }
+          } else if (cc == CC_ULT) {
+            // x < y traps: dead when y < x or y <= x is known
+            for (k in 0u64 until fp.len) { if (fp[k] == y && fq[k] == x) { dead = true } }
+          } else if (cc == CC_UGE) {
+            for (k in 0u64 until fp.len) { if (fp[k] == x && fq[k] == y && fs[k] == 1u8) { dead = true } }
+          }
+          if (dead) {
+            this.remove(i)
+            removed = removed + 1u64
+          } else if (cc == CC_UGE) {
+            fp.push(x)
+            fq.push(y)
+            fs.push(1u8)
+          } else if (cc == CC_ULT && !(this.iOp[x.toU64()] == O_ADD && this.iA[x.toU64()] == y)) {
+            // after `trapif (x < y)`: y <= x
+            fp.push(y)
+            fq.push(x)
+            fs.push(0u8)
+          }
+        }
+        i = nx
+      }
+      var kk = c.kidCnt[bi].toU64()
+      while (kk > 0u64) {
+        kk = kk - 1u64
+        stB.push(c.kids[(c.kidStart[bi] + kk.truncU32()).toU64()])
+        stMark.push(0xFFFFFFFFFFFFFFFFu64)
+      }
+    }
+  }
+  this.regs[R_BCE] = this.regs[R_BCE] + removed
+  removed
+}
