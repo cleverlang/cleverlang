@@ -47,6 +47,23 @@ def run_case(name):
     if r.returncode != 0 or not os.path.exists(prog):
         msg = (r.stderr or r.stdout).strip().split('\n')[0][:150]
         return name, 'CFAIL', msg, len(calls)
+    if args.target == 'x64':
+        # all calls of the case in one container: outputs separated by a marker line
+        script = os.path.join(work, name + '.sh')
+        with open(script, 'w') as fh:
+            for call, want in calls:
+                fh.write('%s %s\necho "@@@END@@@"\n' % (prog, ' '.join(shlex.quote(a) for a in shlex.split(call))))
+        try:
+            p = subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '-v', work + ':' + work, 'alpine:3.20', 'sh', script],
+                               capture_output=True, timeout=1200)
+            outs = p.stdout.decode('utf-8', 'replace').split('@@@END@@@\n')
+        except subprocess.TimeoutExpired:
+            outs = []
+        for k, (call, want) in enumerate(calls):
+            got = outs[k].rstrip('\n') if k < len(outs) else '<missing>'
+            if got != want:
+                return name, 'FAIL', '%s: got %r want %r' % (call[:60], got[:80], want[:80]), len(calls)
+        return name, 'PASS', '', len(calls)
     for call, want in calls:
         if '~ulp' in want:
             return name, 'FAIL', 'float formatting (~ulp) not supported', len(calls)

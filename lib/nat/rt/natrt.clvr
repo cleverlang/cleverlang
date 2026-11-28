@@ -130,6 +130,7 @@ fun __rt_trap(code: U64) {
   else if (code == 4) { __rt_write_buf(1, b"trap: index out of bounds", 1) }
   else if (code == 6) { __rt_write_buf(1, b"trap: unwrapped an empty value", 1) }
   else if (code == 8) { __rt_write_buf(1, b"trap: precondition failed", 1) }
+  else if (code == 9) { __rt_write_buf(1, b"trap: loop measure did not decrease", 1) }
   else { __rt_write_buf(1, b"trap: unreachable", 1) }
   __rt_exit(3)
 }
@@ -170,3 +171,385 @@ fun __rt_parse_i64(s: U64): I64 {
 }
 
 fun __rt_parse_bool(s: U64): Bool = __peek8(s) == 116u8
+
+fun __rt_print_hex(fd: U64, x: U64, digits: U64) {
+  var buf = [0u8; 16]
+  var i = 0u64
+  while (i < digits) {
+    val d = ((x >> (4 * (digits - 1 - i))) & 15).truncU8()
+    buf[i] = if (d < 10u8) d + 48u8 else d + 87u8
+    i = i + 1
+  }
+  __rt_write(fd, buf, digits)
+}
+
+fun __rt_print_fbits(fd: U64, x: U64) {
+  __rt_write_buf(fd, b"f64:0x", 0)
+  __rt_print_hex(fd, x, 16)
+}
+
+fun __rt_print_f32bits(fd: U64, x: U64) {
+  __rt_write_buf(fd, b"f32:0x", 0)
+  __rt_print_hex(fd, x, 8)
+}
+
+// "f64:0x..." / "f32:0x..." / "0x..." / decimal: the bits
+fun __rt_parse_hexbits(s: U64): U64 {
+  var i = 0u64
+  while (__peek8(s + i) != 0u8 && __peek8(s + i) != 120u8) { i = i + 1 }
+  if (__peek8(s + i) == 0u8) { return __rt_parse_u64(s) }
+  i = i + 1
+  var v = 0u64
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    var d = 0u64
+    if (c >= 48u8 && c <= 57u8) { d = (c - 48u8).toU64() }
+    else if (c >= 97u8 && c <= 102u8) { d = (c - 87u8).toU64() }
+    else if (c >= 65u8 && c <= 70u8) { d = (c - 55u8).toU64() }
+    v = (v << 4) | d
+    i = i + 1
+  }
+  v
+}
+
+// the number of elements of a `[a, b, ..]` argument
+fun __rt_count_elems(s: U64): U64 {
+  var i = 0u64
+  var n = 0u64
+  var any = false
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    if (c == 44u8) { n = n + 1 }
+    else if (c != 91u8 && c != 93u8 && c != 32u8) { any = true }
+    i = i + 1
+  }
+  if (any) { n + 1 } else { 0u64 }
+}
+
+// parse the elements of `[a, b, ..]` (decimal, negative, true/false, f64:0x..) into dst, esz
+// bytes each, little-endian
+fun __rt_parse_elems(s: U64, dst: U64, esz: U64) {
+  var i = 0u64
+  var k = 0u64
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    if (c == 91u8 || c == 93u8 || c == 44u8 || c == 32u8) {
+      i = i + 1
+    } else {
+      // one element: up to , or ]
+      var v = 0u64
+      var neg = false
+      if (c == 116u8 || c == 102u8) {
+        v = if (c == 116u8) 1u64 else 0u64
+        while (__peek8(s + i) != 0u8 && __peek8(s + i) != 44u8 && __peek8(s + i) != 93u8) { i = i + 1 }
+      } else {
+        var hex = false
+        if (c == 45u8) {
+          neg = true
+          i = i + 1
+        }
+        while (__peek8(s + i) != 0u8 && __peek8(s + i) != 44u8 && __peek8(s + i) != 93u8) {
+          val d = __peek8(s + i)
+          if (d == 120u8) {
+            hex = true
+            v = 0
+          } else if (hex) {
+            var dv = 0u64
+            if (d >= 48u8 && d <= 57u8) { dv = (d - 48u8).toU64() }
+            else if (d >= 97u8 && d <= 102u8) { dv = (d - 87u8).toU64() }
+            else if (d >= 65u8 && d <= 70u8) { dv = (d - 55u8).toU64() }
+            v = (v << 4) | dv
+          } else if (d >= 48u8 && d <= 57u8) {
+            v = v *% 10 +% (d - 48u8).toU64()
+          }
+          i = i + 1
+        }
+      }
+      if (neg) { v = 0u64 -% v }
+      var b = 0u64
+      while (b < esz) {
+        __poke8(dst + k * esz + b, (v >> (8 * b)).truncU8())
+        b = b + 1
+      }
+      k = k + 1
+    }
+  }
+}
+
+// `[a, b, ..]` of n elements at p (esz bytes; kind 0 unsigned, 1 signed, 2 Bool, 3 F32, 4 F64)
+fun __rt_print_elems(p: U64, n: U64, esz: U64, kind: U64) {
+  __rt_write_buf(1, b"[", 0)
+  var k = 0u64
+  while (k < n) {
+    if (k > 0) { __rt_write_buf(1, b", ", 0) }
+    var v = 0u64
+    var b = 0u64
+    while (b < esz) {
+      v = v | (__peek8(p + k * esz + b).toU64() << (8 * b))
+      b = b + 1
+    }
+    if (kind == 2) { __rt_print_bool(1, v != 0) }
+    else if (kind == 3) { __rt_print_f32bits(1, __rt_canon32(v)) }
+    else if (kind == 4) { __rt_print_fbits(1, F64.fromBits(v).toBits()) }
+    else if (kind == 1) {
+      // sign-extend from esz bytes
+      val sh = 64 - 8 * esz
+      val sv = if (sh == 0) v.truncI64() else ((v << sh).truncI64() >> sh.truncI64())
+      __rt_print_i64(1, sv)
+    } else { __rt_print_u64_raw(1, v) }
+    k = k + 1
+  }
+  __rt_write_buf(1, b"]", 0)
+}
+
+fun __rt_canon32(v: U64): U64 = F32.fromBits(v.truncU32()).toBits().toU64()
+
+// n elements of esz bytes at dst := the low bytes of v
+fun __rt_fill(dst: U64, n: U64, esz: U64, v: U64) {
+  var k = 0u64
+  while (k < n) {
+    var b = 0u64
+    while (b < esz) {
+      __poke8(dst + k * esz + b, (v >> (8 * b)).truncU8())
+      b = b + 1
+    }
+    k = k + 1
+  }
+}
+
+// ---- 128-bit helpers (64-bit words; used by the frontend's U128 / I128 lowering) ----
+
+// unsigned 128 x 128 -> (lo, hi, overflow?)
+fun __rt_umul128(al: U64, ah: U64, bl: U64, bh: U64): (U64, U64, U64) {
+  if (ah != 0 && bh != 0) { return (al *% bl, 0u64, 1u64) }
+  val c1 = ah *% bl
+  val c1h = mulHi(ah, bl)
+  val c2 = al *% bh
+  val c2h = mulHi(al, bh)
+  var ov = 0u64
+  if (c1h != 0 || c2h != 0) { ov = 1 }
+  val (cr, cc) = addCarry(c1, c2, false)
+  if (cc) { ov = 1 }
+  val (hi, hc) = addCarry(mulHi(al, bl), cr, false)
+  if (hc) { ov = 1 }
+  (al *% bl, hi, ov)
+}
+
+fun __rt_neg128(lo: U64, hi: U64): (U64, U64) {
+  val nl = 0u64 -% lo
+  val nh = ~hi +% (if (lo == 0) 1u64 else 0u64)
+  (nl, nh)
+}
+
+fun __rt_mul128(al0: U64, ah0: U64, bl0: U64, bh0: U64, sg: U64): (U64, U64, U64) {
+  if (sg == 0) { return __rt_umul128(al0, ah0, bl0, bh0) }
+  var al = al0
+  var ah = ah0
+  var bl = bl0
+  var bh = bh0
+  val an = (ah >> 63) == 1
+  val bn = (bh >> 63) == 1
+  if (an) {
+    val (x, y) = __rt_neg128(al, ah)
+    al = x
+    ah = y
+  }
+  if (bn) {
+    val (x, y) = __rt_neg128(bl, bh)
+    bl = x
+    bh = y
+  }
+  val (pl, ph, pov) = __rt_umul128(al, ah, bl, bh)
+  var ov = pov
+  val neg = an != bn
+  // magnitude limit: 2^127 for a negative result, 2^127 - 1 otherwise
+  if ((ph >> 63) == 1) {
+    if (!(neg && ph == 0x8000000000000000u64 && pl == 0)) { ov = 1 }
+  }
+  if (neg) {
+    val (rl, rh) = __rt_neg128(pl, ph)
+    return (rl, rh, ov)
+  }
+  (pl, ph, ov)
+}
+
+// unsigned (q, r) of a / b, b != 0: shift-subtract
+fun __rt_udiv128(al: U64, ah: U64, bl: U64, bh: U64): (U64, U64, U64, U64) {
+  var ql = 0u64
+  var qh = 0u64
+  var rl = 0u64
+  var rh = 0u64
+  var i = 128u64
+  while (i > 0) {
+    i = i - 1
+    // r = r << 1 | bit i of a (the top bit of r is zero: r < b)
+    val top = rh >> 63
+    rh = (rh << 1) | (rl >> 63)
+    val bit = if (i >= 64) (ah >> (i - 64)) & 1 else (al >> i) & 1
+    rl = (rl << 1) | bit
+    if (top == 1 || rh > bh || (rh == bh && rl >= bl)) {
+      val (sl, br) = subBorrow(rl, bl, false)
+      val (sh, br2) = subBorrow(rh, bh, br)
+      rl = sl
+      rh = sh
+      if (i >= 64) { qh = qh | (1u64 << (i - 64)) } else { ql = ql | (1u64 << i) }
+    }
+  }
+  (ql, qh, rl, rh)
+}
+
+// (lo, hi, flag): flag 2 = division by zero, 1 = overflow (MIN / -1, MIN % -1)
+fun __rt_divrem128(al0: U64, ah0: U64, bl0: U64, bh0: U64, sg: U64, wantRem: U64): (U64, U64, U64) {
+  if (bl0 == 0 && bh0 == 0) { return (0u64, 0u64, 2u64) }
+  if (sg == 0) {
+    val (ql, qh, rl, rh) = __rt_udiv128(al0, ah0, bl0, bh0)
+    if (wantRem != 0) { return (rl, rh, 0u64) }
+    return (ql, qh, 0u64)
+  }
+  if (al0 == 0 && ah0 == 0x8000000000000000u64 && bl0 == 0xFFFFFFFFFFFFFFFFu64 && bh0 == 0xFFFFFFFFFFFFFFFFu64) {
+    return (0u64, 0u64, 1u64)
+  }
+  var al = al0
+  var ah = ah0
+  var bl = bl0
+  var bh = bh0
+  val an = (ah >> 63) == 1
+  val bn = (bh >> 63) == 1
+  if (an) {
+    val (x, y) = __rt_neg128(al, ah)
+    al = x
+    ah = y
+  }
+  if (bn) {
+    val (x, y) = __rt_neg128(bl, bh)
+    bl = x
+    bh = y
+  }
+  val (ql, qh, rl, rh) = __rt_udiv128(al, ah, bl, bh)
+  if (wantRem != 0) {
+    if (an) {
+      val (x, y) = __rt_neg128(rl, rh)
+      return (x, y, 0u64)
+    }
+    return (rl, rh, 0u64)
+  }
+  if (an != bn) {
+    val (x, y) = __rt_neg128(ql, qh)
+    return (x, y, 0u64)
+  }
+  (ql, qh, 0u64)
+}
+
+fun __rt_shl128(lo: U64, hi: U64, k: U64, ar: U64): (U64, U64) {
+  if (k == 0) { return (lo, hi) }
+  if (k >= 64) { return (0u64, lo << (k - 64)) }
+  (lo << k, (hi << k) | (lo >> (64 - k)))
+}
+
+fun __rt_shr128(lo: U64, hi: U64, k: U64, ar: U64): (U64, U64) {
+  if (k == 0) { return (lo, hi) }
+  val fill = if (ar != 0 && (hi >> 63) == 1) 0xFFFFFFFFFFFFFFFFu64 else 0u64
+  if (k >= 64) {
+    val s = k - 64
+    val nl = if (s == 0) hi else ((hi >> s) | (fill << (64 - s)))
+    return (nl, fill)
+  }
+  val nh = if (fill == 0) (hi >> k) else ((hi >> k) | (fill << (64 - k)))
+  ((lo >> k) | (hi << (64 - k)), nh)
+}
+
+fun __rt_print_u128(fd: U64, lo: U64, hi: U64) {
+  if (hi == 0) {
+    __rt_print_u64_raw(fd, lo)
+    return
+  }
+  // x = q * 10^19 + r
+  val (ql, qh, rl, rh) = __rt_udiv128(lo, hi, 10000000000000000000u64, 0)
+  __rt_print_u128(fd, ql, qh)
+  var buf = [48u8; 19]
+  var i = 19u64
+  var y = rl
+  while (y > 0) {
+    i = i - 1
+    buf[i] = (y % 10).truncU8() + 48u8
+    y = y / 10
+  }
+  __rt_write(fd, buf, 19)
+}
+
+fun __rt_print_i128(fd: U64, lo: U64, hi: U64) {
+  if ((hi >> 63) == 1) {
+    __rt_write_buf(fd, b"-", 0)
+    val (x, y) = __rt_neg128(lo, hi)
+    __rt_print_u128(fd, x, y)
+  } else { __rt_print_u128(fd, lo, hi) }
+}
+
+fun __rt_wide(s: U64): U128 {
+  var lo = 0u64
+  var hi = 0u64
+  var i = 0u64
+  if (__peek8(s) == 45u8) { i = 1 }
+  while (__peek8(s + i) != 0u8) {
+    val d = (__peek8(s + i) - 48u8).toU64()
+    val nh = hi *% 10 +% mulHi(lo, 10)
+    val (nl, c) = addCarry(lo *% 10, d, false)
+    lo = nl
+    hi = nh +% (if (c) 1u64 else 0u64)
+    i = i + 1
+  }
+  if (__peek8(s) == 45u8) {
+    val (x, y) = __rt_neg128(lo, hi)
+    lo = x
+    hi = y
+  }
+  (hi.toU128() << 64) | lo.toU128()
+}
+
+fun __rt_widei(s: U64): I128 = __rt_wide(s).truncI128()
+
+// an independent copy of buffer h (elements of esz bytes)
+fun __rt_buf_clone(h: U64, esz: U64): U64 {
+  val n = __peek64(h + 8)
+  val c = __rt_buf_new(n, esz)
+  __rt_copy(__peek64(c), __peek64(h), n * esz)
+  c
+}
+
+// append n elements (esz bytes each) at src to buffer h
+fun __rt_buf_append(h: U64, src: U64, n: U64, esz: U64) {
+  var k = 0u64
+  while (k < n) {
+    val dst = __rt_buf_push(h, esz)
+    __rt_copy(dst, src + k * esz, esz)
+    k = k + 1
+  }
+}
+
+// set the length of buffer h to n: new elements (esz bytes) are the low bytes of v
+fun __rt_buf_resize(h: U64, n: U64, esz: U64, v: U64) {
+  var len = __peek64(h + 8)
+  if (n <= len) {
+    __poke64(h + 8, n)
+    return
+  }
+  while (len < n) {
+    val dst = __rt_buf_push(h, esz)
+    var b = 0u64
+    while (b < esz) {
+      __poke8(dst + b, (v >> (8 * b)).truncU8())
+      b = b + 1
+    }
+    len = len + 1
+  }
+}
+
+// rotate (lo, hi) left (left = 1) or right by k mod 128
+fun __rt_rot128(lo: U64, hi: U64, k0: U64, left: U64): (U64, U64) {
+  var k = k0 % 128
+  if (left == 0) { k = (128 - k) % 128 }
+  if (k == 0) { return (lo, hi) }
+  val (a, b) = __rt_shl128(lo, hi, k, 0)
+  val (c, d) = __rt_shr128(lo, hi, 128 - k, 0)
+  (a | c, b | d)
+}

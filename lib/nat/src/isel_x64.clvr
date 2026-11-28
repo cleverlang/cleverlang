@@ -32,10 +32,10 @@ partial fun setupX64(mf: &mut Mf) {
     mf.tArgG.push(args[k])
     mf.tArgF.push((32u64 + k).truncU32())
   }
-  mf.tRetG.push(0u32)
-  mf.tRetG.push(2u32)
-  mf.tRetF.push(32u32)
-  mf.tRetF.push(33u32)
+  // results: rax rdx rcx rsi rdi r8 r9 r10 r11 (tuples / 128-bit values), xmm0..
+  val rets = [0u32, 2u32, 1u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32]
+  for (k in 0u64 until 9u64) { mf.tRetG.push(rets[k]) }
+  for (k in 0u64 until 8u64) { mf.tRetF.push((32u64 + k).truncU32()) }
   // Linux system calls: rdi rsi rdx r10 r8 r9, number in rax; clobbers rax rcx r11
   val sys = [7u32, 6u32, 2u32, 10u32, 8u32, 9u32, 0u32]
   for (k in 0u64 until 7u64) { mf.tSys.push(sys[k]) }
@@ -495,6 +495,24 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       this.xmovOrConst(m, mf, XR_RDX, b)
       ng = 2u64
     }
+    // tuple results: by class into the result registers (temporaries first)
+    val rl = m.iX[ii]
+    var tmpsR = Buf<U32>()
+    var clsR = Buf<U8>()
+    for (k in 0u64 until m.listLen(rl)) {
+      val v = m.listAt(rl, k)
+      tmpsR.push(this.xreg(m, mf, v))
+      clsR.push(clsOf(m.iTy[v.toU64()]))
+    }
+    for (k in 0u64 until tmpsR.len) {
+      if (clsR[k] == 0u8) {
+        if (ng < mf.tRetG.len) { this.xmov(mf, mf.tRetG[ng], tmpsR[k]) } else { mf.regs[15u64] = 1u64 }
+        ng = ng + 1u64
+      } else {
+        if (nf < 8u64) { this.xmov(mf, (32u64 + nf).truncU32(), tmpsR[k]) } else { mf.regs[15u64] = 1u64 }
+        nf = nf + 1u64
+      }
+    }
     val z = mf.add(X_RET, SH_RET, NONE, NONE, NONE, NONE, 0u64, ng | (nf << 8u64))
     return
   }
@@ -538,8 +556,12 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_RES2) {
+    // result register number imm of its class
     val r = this.xreg(m, mf, i)
-    if (clsOf(t) == 0u8) { this.xmov(mf, r, XR_RDX) } else { this.xmov(mf, r, 33u32) }
+    val k = m.iImm[ii]
+    if (clsOf(t) == 0u8) {
+      if (k < mf.tRetG.len) { this.xmov(mf, r, mf.tRetG[k]) } else { mf.regs[15u64] = 1u64 }
+    } else { this.xmov(mf, r, (32u64 + k).truncU32()) }
     return
   }
   if (op == O_LOAD) {

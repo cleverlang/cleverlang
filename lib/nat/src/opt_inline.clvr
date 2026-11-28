@@ -73,8 +73,9 @@ partial fun M.inlineCall(&mut this, f: U32, call: U32) {
   val n0 = this.iOp.len
   var vmap = Buf<U32>()   // old id - base -> new id (for ids of g's instructions)
   var olds = Buf<U32>()
-  var rets = Buf<U32>()   // pairs (block, value)
-  var rets2 = Buf<U32>()
+  var retBlk = Buf<U32>()   // per return: its block, and its results in retVals[retStart..]
+  var retStart = Buf<U64>()
+  var retVals = Buf<U32>()
   for (k in 0u64 until gbs.len) {
     var j = this.bFirst[gbs[k].toU64()]
     while (j != NONE) {
@@ -93,7 +94,7 @@ partial fun M.inlineCall(&mut this, f: U32, call: U32) {
       map[oi] = this.listAt(args, this.iImm[oi])
     } else {
       var x = this.iX[oi]
-      if (op == O_PHI || op == O_CALL || op == O_SYSCALL) {
+      if (op == O_PHI || op == O_CALL || op == O_SYSCALL || op == O_RET) {
         // copy the list (patched below)
         val len = this.listLen(x)
         var items = Buf<U32>()
@@ -123,7 +124,7 @@ partial fun M.inlineCall(&mut this, f: U32, call: U32) {
           val pv = this.lst[pb + 1u64]
           if (pv != NONE && pv.toU64() < n0 && map[pv.toU64()] != NONE) { this.lst[pb + 1u64] = map[pv.toU64()] }
         }
-      } else if (op == O_CALL || op == O_SYSCALL) {
+      } else if (op == O_CALL || op == O_SYSCALL || op == O_RET) {
         val l = this.iX[nii]
         for (r in 0u64 until this.listLen(l)) {
           val p = l.toU64() + 1u64 + r
@@ -146,13 +147,18 @@ partial fun M.inlineCall(&mut this, f: U32, call: U32) {
         }
       }
       if (op == O_RET) {
-        // return -> branch to the continuation
+        val a = this.iA[nii]
+        if (a != NONE && a.toU64() < n0 && map[a.toU64()] != NONE) { this.iA[nii] = map[a.toU64()] }
+        val bb = this.iB[nii]
+        if (bb != NONE && bb.toU64() < n0 && map[bb.toU64()] != NONE) { this.iB[nii] = map[bb.toU64()] }
+        // return -> branch to the continuation; remember the results in order
         val rb = this.iBlk[nii]
-        rets.push(rb)
-        rets.push(this.iA[nii])
-        rets2.push(rb)
-        rets2.push(this.iB[nii])
+        retBlk.push(rb)
+        retStart.push(retVals.len)
+        val rv = this.operands(ni)
+        for (q2 in 0u64 until rv.len) { retVals.push(rv[q2]) }
         this.iOp[nii] = O_BR
+        this.iX[nii] = 0u32
         this.iA[nii] = NONE
         this.iB[nii] = cont
         this.iC[nii] = NONE
@@ -163,37 +169,41 @@ partial fun M.inlineCall(&mut this, f: U32, call: U32) {
   val entryClone = bmap[this.fEntry[g.toU64()].toU64()]
   this.unlink(call)
   this.br(b, entryClone)
-  // 4. results
-  val rt = this.fRet[g.toU64()]
-  if (rt != T_VOID && rets.len > 0u64) {
-    var res = NONE
-    if (rets.len == 2u64) { res = rets[1] } else {
-      val l = this.newList(rets)
-      res = this.mkInst(O_PHI, rt, NONE, NONE, NONE, 0u64, l)
-      this.prepend(cont, res)
-    }
-    // the second result (pairs)
-    var res2 = NONE
-    if (this.fRet2[g.toU64()] != T_VOID) {
-      if (rets2.len == 2u64) { res2 = rets2[1] } else {
-        val l2 = this.newList(rets2)
-        res2 = this.mkInst(O_PHI, this.fRet2[g.toU64()], NONE, NONE, NONE, 0u64, l2)
-        this.prepend(cont, res2)
+  // 4. results: result k of every return joins in a phi (or is the single return's value)
+  val nret = retBlk.len
+  if (nret > 0u64) {
+    val nres = if (nret == 1u64) retVals.len else retVals.len / nret
+    var res = Buf<U32>()
+    for (k in 0u64 until nres) {
+      if (nret == 1u64) { res.push(retVals[k]) } else {
+        var items = Buf<U32>()
+        for (r in 0u64 until nret) {
+          items.push(retBlk[r])
+          items.push(retVals[retStart[r] + k])
+        }
+        val l = this.newList(items)
+        val ph = this.mkInst(O_PHI, this.iTy[retVals[k].toU64()], NONE, NONE, NONE, 0u64, l)
+        this.prepend(cont, ph)
+        res.push(ph)
       }
     }
-    // uses of the call: RES2 instructions take res2; everything else res
-    val bs = this.blocksOf(f)
-    for (k in 0u64 until bs.len) {
-      var j = this.bFirst[bs[k].toU64()]
-      while (j != NONE) {
-        val nx = this.iNext[j.toU64()]
-        if (this.iOp[j.toU64()] == O_RES2 && this.iA[j.toU64()] == call) {
-          this.replaceAllUses(f, j, res2)
-          this.remove(j)
-        } else {
-          this.replaceIn(j, call, res)
+    if (nres > 0u64) {
+      val bs = this.blocksOf(f)
+      for (k in 0u64 until bs.len) {
+        var j = this.bFirst[bs[k].toU64()]
+        while (j != NONE) {
+          val nx = this.iNext[j.toU64()]
+          if (this.iOp[j.toU64()] == O_RES2 && this.iA[j.toU64()] == call) {
+            val idx = this.iImm[j.toU64()]
+            if (idx < res.len) {
+              this.replaceAllUses(f, j, res[idx])
+              this.remove(j)
+            }
+          } else {
+            this.replaceIn(j, call, res[0])
+          }
+          j = nx
         }
-        j = nx
       }
     }
   }

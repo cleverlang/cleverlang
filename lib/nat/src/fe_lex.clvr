@@ -58,6 +58,7 @@ data Lx(
   val end: Buf<U32>,
   val val0: Buf<U64>,
   val val1: Buf<U64>,
+  val val2: Buf<U64>,
   val lineStart: Buf<U8>,
   val sym: Buf<U32>,
   val strs: Bytes,
@@ -70,7 +71,7 @@ data Lx(
 partial fun newLx(): Lx {
   var tab = Buf<U32>()
   for (i in 0u64 until 8192u64) { tab.push(0u32) }
-  Lx(Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Bytes(),
+  Lx(Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Bytes(),
     Bytes(), Buf<U32>(), Buf<U32>(), tab)
 }
 
@@ -122,6 +123,7 @@ partial fun Lx.tok(&mut this, k: U8, s: U64, e: U64, v0: U64, v1: U64, ls: Bool,
   this.end.push(e.truncU32())
   this.val0.push(v0)
   this.val1.push(v1)
+  this.val2.push(0u64)
   this.lineStart.push(if (ls) 1u8 else 0u8)
   this.sym.push(sy)
 }
@@ -192,8 +194,8 @@ partial fun lexAll(lx: &mut Lx, src: &Bytes, errs: &mut Buf<U8>): Bool {
       var hi = 0u64
       var isFloat = false
       var fl = 0.0f64
-      if (c == 48u8 && i + 1u64 < n && (src[i + 1u64] == 120u8 || src[i + 1u64] == 98u8)) {
-        val base = if (src[i + 1u64] == 120u8) 16u64 else 2u64
+      if (c == 48u8 && i + 1u64 < n && (src[i + 1u64] == 120u8 || src[i + 1u64] == 98u8 || src[i + 1u64] == 88u8 || src[i + 1u64] == 66u8)) {
+        val base = if (src[i + 1u64] == 120u8 || src[i + 1u64] == 88u8) 16u64 else 2u64
         i = i + 2u64
         while (i < n && (isIdentChar(src[i]))) {
           val d = src[i]
@@ -271,8 +273,36 @@ partial fun lexAll(lx: &mut Lx, src: &Bytes, errs: &mut Buf<U8>): Bool {
         val bits = if (isFloat) fl.toBits() else v.toF64().toBits()
         lx.tok(K_FLOAT, s, i, bits, suf, atLine, NONE)
       } else {
-        lx.tok(K_INT, s, i, v, suf + (hi << 8u64), atLine, NONE)
+        lx.tok(K_INT, s, i, v, suf, atLine, NONE)
+        lx.val2[lx.val2.len - 1u64] = hi
       }
+      atLine = false
+    } else if (c == 120u8 && i + 1u64 < n && src[i + 1u64] == 34u8) {
+      // x"0102ff": bytes in hex
+      val s = i
+      i = i + 2u64
+      val off = lx.strs.len
+      var acc = 0u8
+      var half = false
+      while (i < n && src[i] != 34u8) {
+        val d = src[i]
+        var dv = 255u8
+        if (d >= 48u8 && d <= 57u8) { dv = d - 48u8 }
+        else if (d >= 97u8 && d <= 102u8) { dv = d - 87u8 }
+        else if (d >= 65u8 && d <= 70u8) { dv = d - 55u8 }
+        if (dv != 255u8) {
+          if (half) {
+            lx.strs.push(acc *% 16u8 +% dv)
+            half = false
+          } else {
+            acc = dv
+            half = true
+          }
+        }
+        i = i + 1u64
+      }
+      i = i + 1u64
+      lx.tok(K_STR, s, i, off, lx.strs.len - off, atLine, NONE)
       atLine = false
     } else if ((c == 98u8 && i + 1u64 < n && src[i + 1u64] == 34u8) || c == 34u8) {
       // b"..." or "..."
@@ -397,5 +427,10 @@ partial fun lexAll(lx: &mut Lx, src: &Bytes, errs: &mut Buf<U8>): Bool {
   }
   lx.tok(K_NL, n, n, 0u64, 0u64, false, NONE)
   lx.tok(K_EOF, n, n, 0u64, 0u64, true, NONE)
+  // a declaration starts at column 0: indented first tokens (proof blocks, continuations) do not
+  for (k in 0u64 until lx.kind.len) {
+    val st = lx.start[k].toU64()
+    if (lx.lineStart[k] == 1u8 && st > 0u64 && st < n && src[st - 1u64] != 10u8) { lx.lineStart[k] = 0u8 }
+  }
   true
 }
