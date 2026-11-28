@@ -33,6 +33,7 @@ partial fun M.rootOf(&this, v0: U32): U32 {
 partial fun M.isAddrLike(&this, v: U32): Bool {
   val op = this.iOp[v.toU64()]
   op == O_PARAM || op == O_SLOTADDR || op == O_GADDR || (op == O_LOAD && this.iTy[v.toU64()] == T_I64) ||
+  (op == O_CALL && (this.fFlags[this.iImm[v.toU64()]] & FF_ALLOC) != 0u64) ||
   ((op == O_ADD || op == O_SUB) && this.isAddrLike(this.iA[v.toU64()]))
 }
 
@@ -49,7 +50,9 @@ partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
   if (rp == rq) { return true }
   val op = this.iOp[rp.toU64()]
   val oq = this.iOp[rq.toU64()]
-  val known = (op == O_PARAM || op == O_SLOTADDR || op == O_GADDR || op == O_LOAD) && (oq == O_PARAM || oq == O_SLOTADDR || oq == O_GADDR || oq == O_LOAD)
+  val fp = op == O_CALL && (this.fFlags[this.iImm[rp.toU64()]] & FF_ALLOC) != 0u64
+  val fq = oq == O_CALL && (this.fFlags[this.iImm[rq.toU64()]] & FF_ALLOC) != 0u64
+  val known = (op == O_PARAM || op == O_SLOTADDR || op == O_GADDR || op == O_LOAD || fp) && (oq == O_PARAM || oq == O_SLOTADDR || oq == O_GADDR || oq == O_LOAD || fq)
   if (!known) { return true }
   if (op != oq) {
     // a param / slot / global versus the data loaded through a (different) object
@@ -63,6 +66,7 @@ partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
     return this.mayAlias(f, pa, qa)
   }
   if (op == O_GADDR) { return this.iImm[rp.toU64()] == this.iImm[rq.toU64()] }
+  if (op == O_CALL) { return false }   // two different fresh allocations
   if (op == O_SLOTADDR) { return this.iImm[rp.toU64()] == this.iImm[rq.toU64()] }
   // two different parameters
   false
@@ -515,7 +519,8 @@ partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>,
     if (!inHeader) {
       val r = this.rootOf(addr)
       val ro = this.iOp[r.toU64()]
-      val headerField = (ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR) && r == addr && this.iImm[ii] < 24u64
+      val fresh = ro == O_CALL && (this.fFlags[this.iImm[r.toU64()]] & FF_ALLOC) != 0u64
+      val headerField = (ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR || fresh) && r == addr && this.iImm[ii] < 24u64
       if (!headerField && !this.derefBefore(addr, this.iImm[ii], c, pre)) { return false }
     }
   }
