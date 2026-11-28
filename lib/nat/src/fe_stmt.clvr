@@ -77,7 +77,7 @@ partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect:
         val vt = this.ty()
         val vv = this.coerce(lx, m, v, vt, rt)
         if (this.stK[rt.toU64()] == SK_TUPLE) {
-          val r = m.emit(this.blk(), O_RET, T_VOID, vv, this.regs[P_T2].truncU32(), 0u64)
+          this.retTuple(lx, m, vt, rt)
         } else {
           val r = m.emit(this.blk(), O_RET, T_VOID, if (rt == ST_UNIT) NONE else vv, NONE, 0u64)
         }
@@ -124,28 +124,54 @@ partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect:
   v
 }
 
+// return the elements of the last tuple expression (type have, coerced to want)
+partial fun Fe.retTuple(&mut this, lx: &Lx, m: &mut M, have: U32, want: U32) {
+  var vals = Buf<U32>()
+  for (k in 0u64 until this.tupV.len) { vals.push(this.tupV[k]) }
+  if (this.tupN(have) != this.tupN(want) || vals.len != this.tupN(want)) {
+    this.err(lx, b"tuple size mismatch")
+    return
+  }
+  for (k in 0u64 until vals.len) {
+    val __h = this.tupAt(have, k)
+    val __w = this.tupAt(want, k)
+    vals[k] = this.coerce(lx, m, vals[k], __h, __w)
+  }
+  val l = m.newList(vals)
+  val r = m.mkInst(O_RET, T_VOID, NONE, NONE, NONE, 0u64, l)
+  m.append(this.blk(), r)
+}
+
 // `val x [: T] = e`, `val (a, b) = e`
 partial fun Fe.lowerLet(&mut this, lx: &Lx, m: &mut M, mu: Bool) {
   this.bump()
   if (this.pk(lx) == K_LP) {
     this.bump()
-    val s1 = this.ident(lx)
-    this.expect(lx, K_COMMA, b"`,`")
-    val s2 = this.ident(lx)
+    var names = Buf<U32>()
+    while (this.regs[P_NERR] == 0u64) {
+      names.push(this.ident(lx))
+      if (this.pk(lx) != K_COMMA) { break }
+      this.bump()
+    }
     this.expect(lx, K_RP, b"`)`")
     this.expect(lx, K_ASSIGN, b"`=`")
     this.skipNl(lx)
     val v = this.exExpr(lx, m, NONE)
     val t = this.ty()
-    if (this.stK[t.toU64()] != SK_TUPLE) {
-      this.err(lx, b"destructuring a non-pair")
+    if (this.stK[t.toU64()] != SK_TUPLE || this.tupN(t) != names.len) {
+      this.err(lx, b"destructuring: not a tuple of that size")
       return
     }
-    val v2 = this.regs[P_T2].truncU32()
-    val l1 = this.addLocal(m, s1, this.stA[t.toU64()], LK_VAL, mu)
-    this.vset(m, this.lVar[l1], v)
-    val l2 = this.addLocal(m, s2, this.stB[t.toU64()], LK_VAL, mu)
-    this.vset(m, this.lVar[l2], v2)
+    var vals = Buf<U32>()
+    for (k in 0u64 until this.tupV.len) { vals.push(this.tupV[k]) }
+    for (k in 0u64 until names.len) {
+      if (!lx.symIs(names[k], b"_")) {
+        val et = this.tupAt(t, k)
+        val __h5 = if (this.isAgg(et)) LK_AGG else LK_VAL
+        val li = this.addLocal(m, names[k], et, __h5, mu)
+        this.vset(m, this.lVar[li], vals[k])
+      }
+    }
     return
   }
   val s = this.ident(lx)
@@ -642,15 +668,17 @@ partial fun Fe.lowerFn(&mut this, lx: &Lx, m: &mut M, fi: U64) {
         return
       }
       val vv = this.coerce(lx, m, v, t, ret)
-      val r2 = if (this.stK[ret.toU64()] == SK_TUPLE) this.regs[P_T2].truncU32() else NONE
-      val r = m.emit(this.blk(), O_RET, T_VOID, vv, r2, 0u64)
+      if (this.stK[ret.toU64()] == SK_TUPLE) {
+        this.retTuple(lx, m, t, ret)
+      } else {
+        val r = m.emit(this.blk(), O_RET, T_VOID, vv, NONE, 0u64)
+      }
     } else if (!wantValue) {
       val r = m.emit(this.blk(), O_RET, T_VOID, NONE, NONE, 0u64)
     } else {
       val r = m.emit(this.blk(), O_TRAP, T_VOID, NONE, NONE, TR_UNREACH)
     }
   }
-  if (this.stK[ret.toU64()] == SK_TUPLE) { m.fRet2[f.toU64()] = this.irTy(this.stB[ret.toU64()]) }
   // close any open block (unreachable continuations)
   val bs = m.blocksOf(f)
   for (k in 0u64 until bs.len) {

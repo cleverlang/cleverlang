@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Differential test of clever-nat against tests/cases/*.expect (the reference interpreter's
+outputs). Every case NAME.clvr with NAME.expect is compiled with `clever-nat build --harness`
+(zero clang); every `>>> fn args` call is run as `./prog fn args` and its stdout compared byte
+for byte with the expected block (trap reasons included).
+  PASS   every call identical
+  FAIL   compiled, some call differs
+  CFAIL  not compiled (unsupported feature or compiler error)
+Usage: run_cases.py [--target a64|x64] [--cases DIR] [--jobs N] [--out RECEIPT]"""
+import os, sys, subprocess, concurrent.futures as cf, argparse, shlex, tempfile, shutil
+
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ap = argparse.ArgumentParser()
+ap.add_argument('--cases', default='/Users/betterclever/projects/cleverlang/tests/cases')
+ap.add_argument('--jobs', type=int, default=12)
+ap.add_argument('--target', default='a64')
+ap.add_argument('--out', default=None)
+ap.add_argument('only', nargs='*')
+args = ap.parse_args()
+
+def parse_expect(path):
+    calls = []
+    cur = None
+    for line in open(path, encoding='utf-8', errors='replace').read().split('\n'):
+        if line.startswith('>>> '):
+            if cur: calls.append(cur)
+            cur = [line[4:], []]
+        elif cur is not None:
+            cur[1].append(line)
+    if cur: calls.append(cur)
+    res = []
+    for c, out in calls:
+        while out and out[-1] == '': out.pop()
+        res.append((c, '\n'.join(out)))
+    return res
+
+work = tempfile.mkdtemp(prefix='natcases-')
+
+def run_case(name):
+    src = os.path.join(args.cases, name + '.clvr')
+    exp = os.path.join(args.cases, name + '.expect')
+    calls = parse_expect(exp)
+    if not calls: return name, 'SKIP', 'no calls', 0
+    prog = os.path.join(work, name)
+    r = subprocess.run([os.path.join(here, 'bin/clever-nat'), 'build', src, '-o', prog, '--harness', '--target', args.target],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or not os.path.exists(prog):
+        msg = (r.stderr or r.stdout).strip().split('\n')[0][:150]
+        return name, 'CFAIL', msg, len(calls)
+    for call, want in calls:
+        if '~ulp' in want:
+            return name, 'FAIL', 'float formatting (~ulp) not supported', len(calls)
+        try:
+            cmd = [prog] + shlex.split(call)
+            if args.target == 'x64':
+                cmd = ['docker', 'run', '--rm', '--platform', 'linux/amd64', '-v', work + ':' + work, 'alpine:3.20'] + cmd
+            p = subprocess.run(cmd, capture_output=True, timeout=60)
+            got = p.stdout.decode('utf-8', 'replace').rstrip('\n')
+        except subprocess.TimeoutExpired:
+            got = '<timeout>'
+        except Exception as e:
+            got = '<error %s>' % e
+        if got != want:
+            return name, 'FAIL', '%s: got %r want %r' % (call[:60], got[:80], want[:80]), len(calls)
+    return name, 'PASS', '', len(calls)
+
+names = sorted(f[:-7] for f in os.listdir(args.cases) if f.endswith('.expect') and not f.endswith('.native.expect')
+               and not f.startswith('err_') and os.path.exists(os.path.join(args.cases, f[:-7] + '.clvr')))
+if args.only: names = [n for n in names if n in args.only]
+results = []
+with cf.ThreadPoolExecutor(args.jobs) as ex:
+    for res in ex.map(run_case, names):
+        results.append(res)
+cnt = {}
+calls_pass = 0
+lines = []
+for name, st, msg, nc in results:
+    cnt[st] = cnt.get(st, 0) + 1
+    if st == 'PASS': calls_pass += nc
+    lines.append('%-6s %s %s' % (st, name, msg))
+summary = 'clever-nat (%s) differential cases: PASS %d / %d  (FAIL %d, CFAIL %d, SKIP %d); %d calls identical in passing cases' % (
+    args.target, cnt.get('PASS', 0), len(results), cnt.get('FAIL', 0), cnt.get('CFAIL', 0), cnt.get('SKIP', 0), calls_pass)
+text = '\n'.join(lines) + '\n' + summary + '\n'
+if args.out: open(args.out, 'w').write(text)
+print(text)
+shutil.rmtree(work, ignore_errors=True)

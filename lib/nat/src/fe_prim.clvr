@@ -140,9 +140,20 @@ partial fun Fe.callUser(&mut this, lx: &Lx, m: &mut M, fi: U64): U32 {
     this.vset(m, this.lVar[li], v)
   }
   if (this.stK[ret.toU64()] == SK_TUPLE) {
-    val r2 = m.emit(this.blk(), O_RES2, this.irTy(this.stB[ret.toU64()]), i, NONE, 0u64)
-    this.regs[P_T2] = r2.toU64()
-    this.regs[P_T2TY] = this.stB[ret.toU64()].toU64()
+    // the other results: result registers by class (x0.. / v0..)
+    this.tupV.clear()
+    this.tupV.push(i)
+    val __h1 = this.tupAt(ret, 0u64)
+    var ng = if (isFltTy(this.irTy(__h1))) 0u64 else 1u64
+    var nf = 1u64 - ng
+    for (k in 1u64 until this.tupN(ret)) {
+      val __h2 = this.tupAt(ret, k)
+      val et = this.irTy(__h2)
+      val idx = if (isFltTy(et)) nf else ng
+      val r = m.emit(this.blk(), O_RES2, et, i, NONE, idx)
+      if (isFltTy(et)) { nf = nf + 1u64 } else { ng = ng + 1u64 }
+      this.tupV.push(r)
+    }
   }
   this.setTy(ret)
   i
@@ -202,10 +213,19 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
     if (kt != ir) { k = this.op1(m, if (tyBits(kt) < tyBits(ir)) O_ZEXT else O_TRUNC, ir, k) }
     return this.op2(m, if (bytesEq(name, b"rotl")) O_ROTL else O_ROTR, ir, vals[0], k)
   }
-  if (bytesEq(name, b"clz") && n == 1u64) { this.setTy(ST_U32); return this.clzLike(m, O_CLZ, ir, vals[0]) }
-  if (bytesEq(name, b"ctz") && n == 1u64) { this.setTy(ST_U32); return this.clzLike(m, O_CTZ, ir, vals[0]) }
-  if (bytesEq(name, b"popcnt") && n == 1u64) { this.setTy(ST_U32); return this.clzLike(m, O_POPCNT, ir, vals[0]) }
+  if (bytesEq(name, b"clz") && n == 1u64) { this.setTy(t); return this.clzLike(m, O_CLZ, ir, vals[0]) }
+  if (bytesEq(name, b"ctz") && n == 1u64) { this.setTy(t); return this.clzLike(m, O_CTZ, ir, vals[0]) }
+  if (bytesEq(name, b"popcnt") && n == 1u64) { this.setTy(t); return this.clzLike(m, O_POPCNT, ir, vals[0]) }
   if (bytesEq(name, b"byteSwap") && n == 1u64) { return this.op1(m, O_BSWAP, ir, vals[0]) }
+  if (bytesEq(name, b"uabs") && n == 1u64 && stIsSigned(t)) {
+    // |x| as the unsigned type of the same width (never traps)
+    val __h3 = this.cst(m, ir, 0u64)
+    val neg = this.icmp(m, CC_SLT, vals[0], __h3)
+    val z = this.cst(m, ir, 0u64)
+    val ng = this.op2(m, O_SUB, ir, z, vals[0])
+    this.setTy(t - 4u32)
+    return m.emit3(this.blk(), O_SELECT, ir, neg, ng, vals[0], 0u64)
+  }
   if ((bytesEq(name, b"likely") || bytesEq(name, b"unlikely")) && n == 1u64) { return vals[0] }
   if (bytesEq(name, b"select") && n == 3u64) {
     val ct = tys[1]
@@ -224,9 +244,10 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
     val cin = this.op1(m, O_ZEXT, ir, vals[2])
     val lo = m.emit3(this.blk(), if (add) O_ADC else O_SBC, ir, vals[0], vals[1], cin, 0u64)
     val co = m.emit3(this.blk(), if (add) O_ADCO else O_SBCO, T_I1, vals[0], vals[1], cin, 0u64)
-    this.regs[P_T2] = co.toU64()
-    this.regs[P_T2TY] = ST_BOOL.toU64()
-    val __h29 = this.mkType(SK_TUPLE, t, ST_BOOL, 0u64)
+    this.tupV.clear()
+    this.tupV.push(lo)
+    this.tupV.push(co)
+    val __h29 = this.mkTuple2(t, ST_BOOL)
     this.setTy(__h29)
     return lo
   }
@@ -234,9 +255,10 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
     // (lo, hi) as a tuple
     val lo = this.op2(m, O_MUL, T_I64, vals[0], vals[1])
     val hi = this.op2(m, O_UMULH, T_I64, vals[0], vals[1])
-    this.regs[P_T2] = hi.toU64()
-    this.regs[P_T2TY] = t.toU64()
-    val __h30 = this.mkType(SK_TUPLE, t, t, 0u64)
+    this.tupV.clear()
+    this.tupV.push(lo)
+    this.tupV.push(hi)
+    val __h30 = this.mkTuple2(t, t)
     this.setTy(__h30)
     return lo
   }
@@ -270,17 +292,15 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
 }
 
 partial fun Fe.clzLike(&mut this, m: &mut M, op: U8, ir: U8, v: U32): U32 {
-  val r = this.op1(m, op, ir, v)
-  if (ir == T_I32) { return r }
-  if (tyBits(ir) > 32u64) { return this.op1(m, O_TRUNC, T_I32, r) }
-  this.op1(m, O_ZEXT, T_I32, r)
+  // the count has the operand's type (SPEC: ctz / clz of U8 .. U64)
+  this.op1(m, op, ir, v)
 }
 
 partial fun isIntrinsicName(n: &Bytes): Bool =
   bytesEq(n, b"mulHi") || bytesEq(n, b"rotl") || bytesEq(n, b"rotr") || bytesEq(n, b"clz") || bytesEq(n, b"ctz") ||
   bytesEq(n, b"popcnt") || bytesEq(n, b"byteSwap") || bytesEq(n, b"likely") || bytesEq(n, b"unlikely") ||
   bytesEq(n, b"select") || bytesEq(n, b"min") || bytesEq(n, b"max") || bytesEq(n, b"addCarry") ||
-  bytesEq(n, b"subBorrow") || bytesEq(n, b"mulWide") || bytesEq(n, b"__peek8") || bytesEq(n, b"__peek64") ||
+  bytesEq(n, b"subBorrow") || bytesEq(n, b"uabs") || bytesEq(n, b"mulWide") || bytesEq(n, b"__peek8") || bytesEq(n, b"__peek64") ||
   bytesEq(n, b"__poke8") || bytesEq(n, b"__poke64") || bytesEq(n, b"__syscall") || bytesEq(n, b"__global")
 
 // scalar type named by an identifier (for `U64.MAX`, `F64.fromBits`)
@@ -367,25 +387,41 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
     var t = this.ty()
     this.skipNl(lx)
     if (this.pk(lx) == K_COMMA) {
-      // a pair
-      this.bump()
-      this.skipNl(lx)
-      val ea = if (expect != NONE && this.stK[expect.toU64()] == SK_TUPLE) this.stA[expect.toU64()] else NONE
-      val eb = if (expect != NONE && this.stK[expect.toU64()] == SK_TUPLE) this.stB[expect.toU64()] else NONE
-      val a = this.coerce(lx, m, v, t, if (ea != NONE) ea else t)
-      val at = if (ea != NONE) ea else t
-      val b0 = this.exExpr(lx, m, eb)
-      val __h33 = this.ty()
-      val __h34 = if (eb != NONE) eb else this.ty()
-      val b = this.coerce(lx, m, b0, __h33, __h34)
-      val bt = if (eb != NONE) eb else this.ty()
-      this.skipNl(lx)
+      // a tuple: elements typed by the expected tuple type, else settled
+      val et = this.isTuple(expect)
+      var vals = Buf<U32>()
+      var tys = Buf<U32>()
+      var k = 0u64
+      var cur = v
+      var ct = t
+      while (true) {
+        val want = if (et && k < this.tupN(expect)) this.tupAt(expect, k) else NONE
+        var x = cur
+        var xt = ct
+        if (want != NONE) {
+          x = this.coerce(lx, m, cur, ct, want)
+          xt = want
+        } else {
+          x = this.settle(lx, m, cur, ct)
+          xt = this.ty()
+        }
+        vals.push(x)
+        tys.push(xt)
+        k = k + 1u64
+        if (this.pk(lx) != K_COMMA) { break }
+        this.bump()
+        this.skipNl(lx)
+        val w2 = if (et && k < this.tupN(expect)) this.tupAt(expect, k) else NONE
+        cur = this.exExpr(lx, m, w2)
+        ct = this.ty()
+        this.skipNl(lx)
+      }
       this.expect(lx, K_RP, b"`)`")
-      this.regs[P_T2] = b.toU64()
-      this.regs[P_T2TY] = bt.toU64()
-      val __h35 = this.mkType(SK_TUPLE, at, bt, 0u64)
-      this.setTy(__h35)
-      return a
+      this.tupV.clear()
+      for (q in 0u64 until vals.len) { this.tupV.push(vals[q]) }
+      val tt = this.mkTuple(tys)
+      this.setTy(tt)
+      return vals[0]
     }
     this.expect(lx, K_RP, b"`)`")
     this.setTy(t)
@@ -665,7 +701,38 @@ partial fun Fe.convert(&mut this, lx: &Lx, m: &mut M, v0: U32, t0: U32, to: U32,
     return this.op1(m, if (stIsSigned(t)) O_SITOFP else O_UITOFP, ti, v)
   }
   if (stIsFloat(t)) {
-    // float to integer: truncation toward zero (out of range traps in Clever; not checked here)
+    // float to integer: truncation toward zero; NaN or out of range traps (overflow)
+    val w = tyBits(ti)
+    val f64 = fi == T_F64
+    // the exclusive upper bound 2^w (unsigned) / 2^(w-1) (signed), as a float constant
+    val hiExp = if (stIsSigned(to)) w - 1u64 else w
+    val hiBits = if (f64) ((1023u64 + hiExp) << 52u64) else ((127u64 + hiExp) << 23u64)
+    val hiC = this.cst(m, fi, hiBits)
+    val okHi = m.emit(this.blk(), O_FCMP, T_I1, v, hiC, CC_ULT)
+    var okLo = NONE
+    if (!stIsSigned(to)) {
+      // x > -1.0
+      val m1 = this.cst(m, fi, if (f64) 0xBFF0000000000000u64 else 0xBF800000u64)
+      okLo = m.emit(this.blk(), O_FCMP, T_I1, v, m1, CC_UGT)
+    } else {
+      // x > -2^(w-1) - 1 when exact in the float type, else x >= -2^(w-1)
+      val exact = (f64 && w <= 32u64) || (!f64 && w <= 16u64)
+      if (exact) {
+        val lo = 0.0f64 - ((1u64 << (w - 1u64)) + 1u64).toF64()
+        val lb = if (f64) lo.toBits() else lo.toF32().toBits().toU64()
+        val lc = this.cst(m, fi, lb)
+        okLo = m.emit(this.blk(), O_FCMP, T_I1, v, lc, CC_UGT)
+      } else {
+        val lb = if (f64) ((1023u64 + w - 1u64) << 52u64) | 0x8000000000000000u64 else ((127u64 + w - 1u64) << 23u64) | 0x80000000u64
+        val lc = this.cst(m, fi, lb)
+        okLo = m.emit(this.blk(), O_FCMP, T_I1, v, lc, CC_UGE)
+      }
+    }
+    val both = this.op2(m, O_AND, T_I1, okHi, okLo)
+    val __h4 = this.cst(m, T_I1, 1u64)
+    val bad = this.op2(m, O_XOR, T_I1, both, __h4)
+    this.trapIf(m, bad, TR_OVERFLOW)
+    this.setTy(to)
     return this.op1(m, if (stIsSigned(to)) O_FPTOSI else O_FPTOUI, ti, v)
   }
   if (t == ST_BOOL) { return if (ti == T_I1) v else this.op1(m, O_ZEXT, ti, v) }
@@ -833,7 +900,13 @@ partial fun Fe.member(&mut this, lx: &Lx, m: &mut M, v0: U32, t0: U32, mn: &Byte
     this.expect(lx, K_LP, b"`(`")
     this.expect(lx, K_RP, b"`)`")
     this.setTy(if (t == ST_F32) ST_U32 else ST_U64)
-    return this.op1(m, O_BITCAST, if (t == ST_F32) T_I32 else T_I64, v)
+    // NaN payloads are never observable: toBits of any NaN is the canonical quiet NaN
+    val it = if (t == ST_F32) T_I32 else T_I64
+    val raw = this.op1(m, O_BITCAST, it, v)
+    val isNan = m.emit(this.blk(), O_FCMP, T_I1, v, v, CC_NE)
+    val canon = this.cst(m, it, if (t == ST_F32) 0x7FC00000u64 else 0x7FF8000000000000u64)
+    this.setTy(if (t == ST_F32) ST_U32 else ST_U64)
+    return m.emit3(this.blk(), O_SELECT, it, isNan, canon, raw, 0u64)
   }
   if (stIsFloat(t)) {
     var vals = Buf<U32>()

@@ -31,7 +31,7 @@ const ST_FIXED: U32 = 20u32
 const SK_SCALAR: U8 = 0u8
 const SK_ARRAY: U8 = 1u8      // stA elem, stN length
 const SK_BUF: U8 = 2u8        // stA elem (heap header: data, len, cap)
-const SK_TUPLE: U8 = 3u8      // stA, stB
+const SK_TUPLE: U8 = 3u8      // elements tupEl[stA .. stA + stN)
 const SK_CAP: U8 = 4u8
 const SK_SLICE: U8 = 5u8      // stA elem (a header: data, len)
 
@@ -83,6 +83,8 @@ data Fe(
   val lVar: Buf<U32>,
   val lMut: Buf<U8>,
   val brk: Buf<U32>,
+  val tupEl: Buf<U32>,
+  val tupV: Buf<U32>,
   val cont: Buf<U32>,
   val errs: Bytes
 )
@@ -93,7 +95,7 @@ partial fun newFe(): Fe {
   var fe = Fe(regs, Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
     Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
-    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes())
+    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Bytes())
   for (i in 0u64 until 21u64) {
     fe.stK.push(if (i == 13u64 || i == 14u64) SK_CAP else SK_SCALAR)
     fe.stA.push(NONE)
@@ -115,6 +117,34 @@ partial fun Fe.mkType(&mut this, k: U8, a: U32, b: U32, n: U64): U32 {
   this.stN.push(n)
   (this.stK.len - 1u64).truncU32()
 }
+
+// tuple types: element lists
+partial fun Fe.mkTuple(&mut this, el: &Buf<U32>): U32 {
+  for (i in 21u64 until this.stK.len) {
+    if (this.stK[i] == SK_TUPLE && this.stN[i] == el.len) {
+      var same = true
+      for (k in 0u64 until el.len) {
+        if (this.tupEl[this.stA[i].toU64() + k] != el[k]) { same = false }
+      }
+      if (same) { return i.truncU32() }
+    }
+  }
+  this.stK.push(SK_TUPLE)
+  this.stA.push(this.tupEl.len.truncU32())
+  this.stB.push(NONE)
+  this.stN.push(el.len)
+  for (k in 0u64 until el.len) { this.tupEl.push(el[k]) }
+  (this.stK.len - 1u64).truncU32()
+}
+partial fun Fe.mkTuple2(&mut this, a: U32, b: U32): U32 {
+  var el = Buf<U32>()
+  el.push(a)
+  el.push(b)
+  this.mkTuple(el)
+}
+partial fun Fe.tupN(&this, t: U32): U64 = this.stN[t.toU64()]
+partial fun Fe.tupAt(&this, t: U32, k: U64): U32 = this.tupEl[this.stA[t.toU64()].toU64() + k]
+partial fun Fe.isTuple(&this, t: U32): Bool = t != NONE && this.stK[t.toU64()] == SK_TUPLE
 
 @noabort(strict)
 fun stIsInt(t: U32): Bool = (t >= ST_U8 && t <= ST_I64) || t == ST_LIT
@@ -219,10 +249,17 @@ partial fun Fe.parseType(&mut this, lx: &Lx): U32 {
       this.bump()
       return a
     }
-    this.expect(lx, K_COMMA, b"`,` in a tuple type")
-    val b = this.parseType(lx)
+    var el = Buf<U32>()
+    el.push(a)
+    while (this.pk(lx) == K_COMMA && this.regs[P_NERR] == 0u64) {
+      this.bump()
+      this.skipNl(lx)
+      val b = this.parseType(lx)
+      el.push(b)
+      this.skipNl(lx)
+    }
     this.expect(lx, K_RP, b"`)`")
-    return this.mkType(SK_TUPLE, a, b, 0u64)
+    return this.mkTuple(el)
   }
   val s = this.ident(lx)
   if (s == NONE) { return ST_UNIT }
@@ -539,7 +576,11 @@ partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool) {
     else { pts.push(this.irTy(t).toU32()) }
   }
   var nm = lx.symText(name)
-  val rt = if (this.stK[ret.toU64()] == SK_TUPLE) T_I64 else this.irTy(ret)
+  var rt = this.irTy(ret)
+  if (this.stK[ret.toU64()] == SK_TUPLE) {
+    val e0 = this.tupAt(ret, 0u64)
+    rt = this.irTy(e0)
+  }
   val f = m.newFn(nm, rt, pts)
   m.fExport[f.toU64()] = if (ex) 1u8 else 0u8
   this.fnIr.push(f)
