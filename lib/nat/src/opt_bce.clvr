@@ -108,6 +108,22 @@ partial fun M.isIvOverflowCheck(&this, i: U32, iv: &Iv): Bool {
   this.iOp[c.toU64()] == O_ICMP && this.iImm[c.toU64()] == CC_ULT && this.iA[c.toU64()] == iv.v[IV_NEXT] && this.iB[c.toU64()] == iv.v[IV_PHI]
 }
 
+// v = inv + i (wrapping add, either order) with inv invariant in loop l: inv, else NONE
+partial fun M.invPlusIv(&this, v: U32, iv: &Iv, lp: &Loops, l: U32): U32 {
+  val vi = v.toU64()
+  if (this.iOp[vi] != O_ADD || this.iTy[vi] != T_I64) { return NONE }
+  val p = iv.v[IV_PHI]
+  if (this.iTy[p.toU64()] != T_I64) { return NONE }
+  if (this.iA[vi] == p && this.invariantIn(this.iB[vi], lp, l)) { return this.iB[vi] }
+  if (this.iB[vi] == p && this.invariantIn(this.iA[vi], lp, l)) { return this.iA[vi] }
+  NONE
+}
+
+partial fun M.invariantIn(&this, v: U32, lp: &Loops, l: U32): Bool {
+  val b = this.iBlk[v.toU64()]
+  b == NONE || !lp.contains(l, b)
+}
+
 partial fun M.bce(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
@@ -122,6 +138,8 @@ partial fun M.bce(&mut this, f: U32): U64 {
       val pre = iv.v[IV_PRE]
       val s0 = lp.bodyStart[l].toU64()
       var hoistLens = Buf<U32>()
+      var hoistInv = Buf<U32>()
+      var hoistInvLen = Buf<U32>()
       for (k in 0u64 until lp.bodyCnt[l].toU64()) {
         var i = this.bFirst[lp.body[s0 + k].toU64()]
         while (i != NONE) {
@@ -131,6 +149,15 @@ partial fun M.bce(&mut this, f: U32): U64 {
             val cnd = this.iA[ii]
             val ci = cnd.toU64()
             if (this.isIvOverflowCheck(i, iv) && iv.v[IV_SIGNED] == 0u32) {
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE && iv.v[IV_SIGNED] == 0u32 &&
+                       this.invPlusIv(this.iA[ci], iv, lp, lu) != NONE && this.iA[ci] != iv.v[IV_PHI] && clean &&
+                       dominates(c, this.iBlk[ii], iv.v[IV_LATCH]) && this.invariantIn(this.iB[ci], lp, lu)) {
+              // idx = inv + i: traps iff start < n and inv + n > len (or inv + n wraps)
+              val inv = this.invPlusIv(this.iA[ci], iv, lp, lu)
+              hoistInv.push(inv)
+              hoistInvLen.push(this.iB[ci])
               this.remove(i)
               removed = removed + 1u64
             } else if (this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE && this.iA[ci] == iv.v[IV_PHI] && iv.v[IV_SIGNED] == 0u32) {
@@ -151,6 +178,21 @@ partial fun M.bce(&mut this, f: U32): U64 {
             }
           }
           i = nx
+        }
+      }
+      if (hoistInv.len > 0u64) {
+        val term = this.bLast[pre.toU64()]
+        val start = iv.v[IV_START]
+        val n = iv.v[IV_N]
+        val runs = this.before(term, O_ICMP, T_I1, start, n, CC_ULT)
+        for (q in 0u64 until hoistInv.len) {
+          val end = this.before(term, O_ADD, T_I64, hoistInv[q], n, 0u64)
+          val over = this.before(term, O_ICMP, T_I1, end, hoistInvLen[q], CC_UGT)
+          val wraps = this.before(term, O_ICMP, T_I1, end, hoistInv[q], CC_ULT)
+          val bad = this.before(term, O_OR, T_I1, over, wraps, 0u64)
+          val both = this.before(term, O_AND, T_I1, runs, bad, 0u64)
+          val tr = this.mkInst(O_TRAPIF, T_VOID, both, NONE, NONE, TR_BOUNDS, 0u32)
+          this.insertBefore(term, tr)
         }
       }
       // the hoisted checks: start < n && n > len
