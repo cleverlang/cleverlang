@@ -345,9 +345,80 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
           }
         }
       }
+      if (op == O_LOAD || op == O_STORE) {
+        // address arithmetic folded into the access (single use, same block) emits nothing
+        val ii = i.toU64()
+        val addr = if (op == O_LOAD) m.iA[ii] else m.iB[ii]
+        val vt = if (op == O_LOAD) m.iTy[ii] else m.iTy[m.iA[ii].toU64()]
+        var am = Buf<U32>()
+        val kind = addrMode(m, addr, m.iImm[ii], sizeLog(vt), am)
+        if (kind == 1u64) {
+          val add = am[3]
+          if (this.uses[add.toU64()] == 1u32 && m.iBlk[add.toU64()] == m.iBlk[ii]) {
+            this.fused[add.toU64()] = 1u8
+            val sh = am[4]
+            if (sh != NONE && this.uses[sh.toU64()] == 1u32 && m.iBlk[sh.toU64()] == m.iBlk[ii]) { this.fused[sh.toU64()] = 1u8 }
+          }
+        } else if (am[2] != NONE) {
+          val add = am[2]
+          if (this.uses[add.toU64()] == 1u32 && m.iBlk[add.toU64()] == m.iBlk[ii]) { this.fused[add.toU64()] = 1u8 }
+        }
+      }
       i = m.iNext[i.toU64()]
     }
   }
+}
+
+// the addressing decision for a load / store at IR address addr (+ off), shared by the pre-pass
+// and memOp: kind 0 = [base + imm] (out: base, off, folded add), 1 = [base + index (<< s)]
+// (out: base, index, scaled, the add, the shift)
+partial fun addrMode(m: &M, addr: U32, off0: U64, szl: U64, out: &mut Buf<U32>): U64 {
+  out.clear()
+  var base = addr
+  var off = off0
+  val ai = addr.toU64()
+  var foldedAdd = NONE
+  if (m.iOp[ai] == O_ADD && m.iTy[ai] == T_I64 && m.iOp[m.iB[ai].toU64()] == O_CONST) {
+    val c = m.iImm[m.iB[ai].toU64()]
+    val tot = off +% c
+    if (tot < 0x8000u64 && (tot & ((1u64 << szl) - 1u64)) == 0u64 && (tot >> szl) < 4096u64) {
+      base = m.iA[ai]
+      off = tot
+      foldedAdd = addr
+    }
+  }
+  if (off == 0u64 && m.iOp[base.toU64()] == O_ADD && m.iTy[base.toU64()] == T_I64 && m.iOp[m.iB[base.toU64()].toU64()] != O_CONST) {
+    val bi = base.toU64()
+    var x = m.iA[bi]
+    var y = m.iB[bi]
+    var idx = y
+    var scaled = 0u32
+    var shiftInst = NONE
+    val yi = y.toU64()
+    val xi = x.toU64()
+    if (szl > 0u64 && ((m.iOp[yi] == O_SHL && m.iOp[m.iB[yi].toU64()] == O_CONST && m.iImm[m.iB[yi].toU64()] == szl) ||
+        (m.iOp[yi] == O_MUL && m.iOp[m.iB[yi].toU64()] == O_CONST && m.iImm[m.iB[yi].toU64()] == (1u64 << szl)))) {
+      idx = m.iA[yi]
+      scaled = 1u32
+      shiftInst = y
+    } else if (szl > 0u64 && ((m.iOp[xi] == O_SHL && m.iOp[m.iB[xi].toU64()] == O_CONST && m.iImm[m.iB[xi].toU64()] == szl) ||
+        (m.iOp[xi] == O_MUL && m.iOp[m.iB[xi].toU64()] == O_CONST && m.iImm[m.iB[xi].toU64()] == (1u64 << szl)))) {
+      idx = m.iA[xi]
+      x = y
+      scaled = 1u32
+      shiftInst = m.iA[bi]
+    }
+    out.push(x)
+    out.push(idx)
+    out.push(scaled)
+    out.push(base)
+    out.push(shiftInst)
+    return 1u64
+  }
+  out.push(base)
+  out.push(off.truncU32())
+  out.push(foldedAdd)
+  0u64
 }
 
 // a block of IR b in MIR
@@ -787,59 +858,23 @@ partial fun sizeLog(t: U8): U64 {
 
 // a load (d) or store (value sv) at address IR value addr + off
 partial fun Isel.memOp(&mut this, m: &M, mf: &mut Mf, opI: U8, opR: U8, d: U32, sv: U32, addr: U32, off0: U64, szl: U64, aux: U64, user: U32) {
-  var base = addr
-  var off = off0
-  // fold base + constant
-  val ai = addr.toU64()
-  if (m.iOp[ai] == O_ADD && this.isConst(m, m.iB[ai]) && m.iTy[ai] == T_I64) {
-    val c = this.cval(m, m.iB[ai])
-    val tot = off +% c
-    if (tot < 0x8000u64 && (tot & ((1u64 << szl) - 1u64)) == 0u64 && (tot >> szl) < 4096u64) {
-      base = m.iA[ai]
-      off = tot
+  var am = Buf<U32>()
+  val kind = addrMode(m, addr, off0, szl, am)
+  if (kind == 1u64) {
+    val rb = this.reg(m, mf, am[0])
+    val ri = this.reg(m, mf, am[1])
+    val sc = if (am[2] == 1u32) 32u64 else 0u64
+    if (opR == A_LDRR) {
+      val z = this.e3(mf, A_LDRR, d, rb, ri, NONE, 0u64, aux | sc)
+    } else {
+      val z = this.e3(mf, A_STRR, NONE, sv, rb, ri, 0u64, aux | sc)
     }
+    return
   }
-  if (off == 0u64 && m.iOp[base.toU64()] == O_ADD && m.iTy[base.toU64()] == T_I64) {
-    // base + index (<< scale)?
-    val bi = base.toU64()
-    var x = m.iA[bi]
-    var y = m.iB[bi]
-    if (!this.isConst(m, y)) {
-      var idx = y
-      var scaled = false
-      val yi = y.toU64()
-      if (m.iOp[yi] == O_SHL && this.isConst(m, m.iB[yi]) && this.cval(m, m.iB[yi]) == szl && szl > 0u64) {
-        idx = m.iA[yi]
-        scaled = true
-      } else if (m.iOp[yi] == O_MUL && this.isConst(m, m.iB[yi]) && this.cval(m, m.iB[yi]) == (1u64 << szl) && szl > 0u64) {
-        idx = m.iA[yi]
-        scaled = true
-      } else {
-        // the other order: (idx << s) + base
-        val xi = x.toU64()
-        if (m.iOp[xi] == O_SHL && this.isConst(m, m.iB[xi]) && this.cval(m, m.iB[xi]) == szl && szl > 0u64) {
-          idx = m.iA[xi]
-          x = y
-          scaled = true
-        } else if (m.iOp[xi] == O_MUL && this.isConst(m, m.iB[xi]) && this.cval(m, m.iB[xi]) == (1u64 << szl) && szl > 0u64) {
-          idx = m.iA[xi]
-          x = y
-          scaled = true
-        }
-      }
-      val rb = this.reg(m, mf, x)
-      val ri = this.reg(m, mf, idx)
-      if (opR == A_LDRR) {
-        val z = this.e3(mf, A_LDRR, d, rb, ri, NONE, 0u64, aux | (if (scaled) 32u64 else 0u64))
-      } else {
-        val z = this.e3(mf, A_STRR, NONE, sv, rb, ri, 0u64, aux | (if (scaled) 32u64 else 0u64))
-      }
-      return
-    }
-  }
+  val base = am[0]
+  val off = am[1].toU64()
   val rb = this.reg(m, mf, base)
   if ((off & ((1u64 << szl) - 1u64)) != 0u64 || (off >> szl) >= 4096u64) {
-    // an unencodable offset: compute the address
     val ad = mf.newVreg(0u8)
     val k = mf.newVreg(0u8)
     this.movi(mf, k, off)

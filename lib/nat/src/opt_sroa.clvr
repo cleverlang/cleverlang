@@ -1,0 +1,119 @@
+package nat
+
+// =============================================================================================
+// Scalar replacement of aggregates: a stack array whose every access is a load / store at a
+// constant offset (of one element type, never escaping into a call or a stored pointer) becomes
+// one variable per element; mem2reg then puts them in SSA registers.
+// =============================================================================================
+
+partial fun M.sroa(&mut this, f: U32): U64 {
+  var promoted = 0u64
+  val bs = this.blocksOf(f)
+  for (s in 0u64 until this.sFn.len) {
+    if (this.sFn[s] == f && this.sSize[s] <= 512u64) {
+      // all instructions taking this slot's address
+      var addrs = Buf<U32>()
+      for (k in 0u64 until bs.len) {
+        var i = this.bFirst[bs[k].toU64()]
+        while (i != NONE) {
+          if (this.iOp[i.toU64()] == O_SLOTADDR && this.iImm[i.toU64()] == s) { addrs.push(i) }
+          i = this.iNext[i.toU64()]
+        }
+      }
+      if (addrs.len > 0u64) {
+        // check every use; derived addresses (slot + const) join the set
+        var ok = true
+        var elTy = T_VOID
+        var k = 0u64
+        var derived = Buf<U32>()   // addresses
+        var offs = Buf<U64>()      // their constant offsets
+        for (q in 0u64 until addrs.len) {
+          derived.push(addrs[q])
+          offs.push(0u64)
+        }
+        var accesses = Buf<U32>()
+        for (q in 0u64 until bs.len) {
+          var i = this.bFirst[bs[q].toU64()]
+          while (i != NONE && ok) {
+            val ii = i.toU64()
+            val op = this.iOp[ii]
+            val ops = this.operands(i)
+            for (j in 0u64 until ops.len) {
+              val o = ops[j]
+              var di = NONE.toU64()
+              for (r in 0u64 until derived.len) { if (derived[r] == o) { di = r } }
+              if (di != NONE.toU64()) {
+                if (op == O_LOAD && this.iA[ii] == o) {
+                  accesses.push(i)
+                } else if (op == O_STORE && this.iB[ii] == o && this.iA[ii] != o) {
+                  accesses.push(i)
+                } else if (op == O_ADD && this.iA[ii] == o && this.isC(this.iB[ii])) {
+                  derived.push(i)
+                  offs.push(offs[di] + this.cv(this.iB[ii]))
+                } else {
+                  ok = false
+                }
+              }
+            }
+            i = this.iNext[i.toU64()]
+          }
+        }
+        // types and offsets
+        if (ok && accesses.len > 0u64) {
+          for (q in 0u64 until accesses.len) {
+            val a = accesses[q].toU64()
+            val t = if (this.iOp[a] == O_LOAD) this.iTy[a] else this.iTy[this.iA[a].toU64()]
+            if (elTy == T_VOID) { elTy = t }
+            if (t != elTy || isVecTy(t)) { ok = false }
+          }
+        }
+        if (ok && accesses.len > 0u64 && elTy != T_VOID) {
+          val esz = tySize(elTy)
+          val nel = this.sSize[s] / esz
+          // one variable per element
+          val v0 = this.vTy.len
+          for (e in 0u64 until nel) {
+            this.vTy.push(elTy)
+            this.vFn.push(f)
+          }
+          // offsets must be element-aligned and in range
+          for (q in 0u64 until accesses.len) {
+            val a = accesses[q].toU64()
+            val adr = if (this.iOp[a] == O_LOAD) this.iA[a] else this.iB[a]
+            var off = 0xFFFFFFFFFFFFFFFFu64
+            for (r in 0u64 until derived.len) { if (derived[r] == adr) { off = offs[r] } }
+            off = off + this.iImm[a]
+            if (off % esz != 0u64 || off / esz >= nel) { ok = false }
+          }
+          if (ok) {
+            for (q in 0u64 until accesses.len) {
+              val a = accesses[q]
+              val ai = a.toU64()
+              val adr = if (this.iOp[ai] == O_LOAD) this.iA[ai] else this.iB[ai]
+              var off = 0u64
+              for (r in 0u64 until derived.len) { if (derived[r] == adr) { off = offs[r] } }
+              off = off + this.iImm[ai]
+              val var0 = v0 + off / esz
+              if (this.iOp[ai] == O_LOAD) {
+                this.iOp[ai] = O_VGET
+                this.iA[ai] = NONE
+                this.iImm[ai] = var0
+              } else {
+                this.iOp[ai] = O_VSET
+                this.iB[ai] = NONE
+                this.iImm[ai] = var0
+              }
+            }
+            promoted = promoted + 1u64
+          }
+        }
+      }
+    }
+  }
+  if (promoted > 0u64) {
+    this.mem2reg(f)
+    val c = this.simplifyPhis(f)
+    val d = this.dce(f)
+  }
+  promoted
+}

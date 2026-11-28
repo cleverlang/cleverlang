@@ -305,6 +305,28 @@ partial fun M.makePreheader(&mut this, f: U32, h: U32, outs: &Buf<U32>) {
 }
 
 // ---- LICM ----
+// is [addr + off] known readable at the end of `pre`: an access to the same base within the
+// same 24-byte object header exists in pre or a block dominating it
+partial fun M.derefBefore(&this, addr: U32, off: U64, c: &Cfg, pre: U32): Bool {
+  if (off >= 24u64) { return false }
+  var b = pre
+  var steps = 0u64
+  while (b != NONE && steps < 64u64) {
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (op == O_LOAD && this.iA[i.toU64()] == addr && this.iImm[i.toU64()] < 24u64) { return true }
+      if (op == O_STORE && this.iB[i.toU64()] == addr && this.iImm[i.toU64()] < 24u64) { return true }
+      i = this.iNext[i.toU64()]
+    }
+    val d = c.idom[b.toU64()]
+    if (d == b) { return false }
+    b = d
+    steps = steps + 1u64
+  }
+  false
+}
+
 partial fun M.preheaderOf(&this, c: &Cfg, lp: &Loops, l: U32): U32 {
   val h = lp.header[l.toU64()].toU64()
   var pre = NONE
@@ -356,7 +378,7 @@ partial fun M.licm(&mut this, f: U32): U64 {
             var i = this.bFirst[b.toU64()]
             while (i != NONE) {
               val nx = this.iNext[i.toU64()]
-              if (this.hoistable(f, i, inL, stores, hasCall, b == lp.header[l])) {
+              if (this.hoistable(f, i, inL, stores, hasCall, b == lp.header[l], c, pre)) {
                 this.unlink(i)
                 this.insertBefore(term, i)
                 moved = moved + 1u64
@@ -373,7 +395,7 @@ partial fun M.licm(&mut this, f: U32): U64 {
   moved
 }
 
-partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>, hasCall: Bool, inHeader: Bool): Bool {
+partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>, hasCall: Bool, inHeader: Bool, c: &Cfg, pre: U32): Bool {
   val ii = i.toU64()
   val op = this.iOp[ii]
   if (op == O_PHI || op == O_PARAM) { return false }
@@ -402,7 +424,8 @@ partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>,
     if (!inHeader) {
       val r = this.rootOf(addr)
       val ro = this.iOp[r.toU64()]
-      if (!((ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR) && r == addr && this.iImm[ii] < 24u64)) { return false }
+      val headerField = (ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR) && r == addr && this.iImm[ii] < 24u64
+      if (!headerField && !this.derefBefore(addr, this.iImm[ii], c, pre)) { return false }
     }
   }
   true
