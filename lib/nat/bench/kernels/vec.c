@@ -28,7 +28,7 @@ int main(void) {
   uint32_t *a = calloc(n, 4), *b = calloc(n, 4);
   fillU32(a, n, 1); fillU32(b, n, 2);
   uint32_t s = 0, d = 0;
-  for (int r = 0; r < 300; r++) { s += sumU32(a, n); d += dotU32(a, b, n); }
+  for (int r = 0; r < 300; r++) { a[r] += 1; s += sumU32(a, n); d += dotU32(a, b, n); }
   float *x = calloc(n, 4), *y = calloc(n, 4);
   fillF32(x, n, 3); fillF32(y, n, 4);
   for (int r = 0; r < 300; r++) saxpy(y, x, n, 0.999f);
