@@ -68,6 +68,97 @@ partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
   false
 }
 
+// ---- if-conversion ----
+// B: cbr c, X, Y where each side is the join J itself or an empty block that only jumps to J,
+// and J's predecessors are exactly those two paths: J's phis become selects in B, B jumps to J
+partial fun M.ifConvert(&mut this, f: U32): U64 {
+  var n = 0u64
+  var again = true
+  while (again) {
+    again = false
+    var c = newCfg()
+    this.predLists(f, c)
+    val bs = this.blocksOf(f)
+    var k = 0u64
+    while (k < bs.len && !again) {
+      val b = bs[k]
+      val t = this.bLast[b.toU64()]
+      if (t != NONE && this.iOp[t.toU64()] == O_CBR) {
+        val x = this.iB[t.toU64()]
+        val y = this.iC[t.toU64()]
+        val jx = this.forwardOf(x)
+        val jy = this.forwardOf(y)
+        // the join reached from each side (a side may be the join itself)
+        var j = NONE
+        var px = NONE
+        var py = NONE
+        if (jx != NONE && jx == y) {
+          j = y
+          px = x
+          py = b
+        } else if (jy != NONE && jy == x) {
+          j = x
+          px = b
+          py = y
+        } else if (jx != NONE && jx == jy && x != y) {
+          j = jx
+          px = x
+          py = y
+        }
+        if (j != NONE && j != b && c.pCnt[j.toU64()] == 2u32) {
+          // every phi of j: [px: vt], [py: vf] -> select(c, vt, vf) in b
+          var ok = true
+          var q = this.bFirst[j.toU64()]
+          while (q != NONE && this.iOp[q.toU64()] == O_PHI) {
+            if (this.listLen(this.iX[q.toU64()]) != 4u64) { ok = false }
+            q = this.iNext[q.toU64()]
+          }
+          if (ok) {
+            val cond = this.iA[t.toU64()]
+            q = this.bFirst[j.toU64()]
+            while (q != NONE && this.iOp[q.toU64()] == O_PHI) {
+              val nx = this.iNext[q.toU64()]
+              val l = this.iX[q.toU64()]
+              var vt = NONE
+              var vf = NONE
+              for (r in 0u64 until 2u64) {
+                val pb = this.listAt(l, 2u64 * r)
+                val pv = this.listAt(l, 2u64 * r + 1u64)
+                if (pb == px) { vt = pv } else if (pb == py) { vf = pv }
+              }
+              if (vt == NONE || vf == NONE) { ok = false }
+              if (ok) {
+                val sel = this.mkInst(O_SELECT, this.iTy[q.toU64()], cond, vt, vf, 0u64, 0u32)
+                this.insertBefore(t, sel)
+                this.replaceAllUses(f, q, sel)
+                this.remove(q)
+              }
+              q = nx
+            }
+            if (ok) {
+              this.iOp[t.toU64()] = O_BR
+              this.iA[t.toU64()] = NONE
+              this.iB[t.toU64()] = j
+              this.iC[t.toU64()] = NONE
+              n = n + 1u64
+              again = true
+            }
+          }
+        }
+      }
+      k = k + 1u64
+    }
+    if (again) { this.removeUnreachable(f) }
+  }
+  n
+}
+
+// the target of an empty block that only jumps (NONE otherwise)
+partial fun M.forwardOf(&this, x: U32): U32 {
+  val f = this.bFirst[x.toU64()]
+  if (f != NONE && f == this.bLast[x.toU64()] && this.iOp[f.toU64()] == O_BR) { this.iB[f.toU64()] } else { NONE }
+}
+
 // ---- CFG simplification ----
 partial fun M.retarget(&mut this, p: U32, from: U32, to: U32) {
   val t = this.bLast[p.toU64()]
