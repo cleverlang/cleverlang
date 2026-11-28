@@ -110,7 +110,9 @@ partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect:
       this.lowerWhile(lx, m)
       return NONE
     }
-    if (lx.symIs(s, b"for")) {
+    if (lx.symIs(s, b"for") || (lx.symIs(s, b"lanes") && this.pkAt(lx, 1u64) == K_IDENT && lx.symIs(lx.sym[p + 1u64], b"for"))) {
+      // `lanes for`: the sequential loop over a constant range (SPEC-v2 6.3)
+      if (lx.symIs(s, b"lanes")) { this.bump() }
       this.lowerFor(lx, m)
       return NONE
     }
@@ -252,7 +254,8 @@ partial fun Fe.lowerLet(&mut this, lx: &Lx, m: &mut M, mu: Bool) {
   if (t == ST_NEVER) {
     // the initializer diverges: the binding is unreachable (a placeholder keeps the name bound)
     val pt = if (dt != NONE && stIsScalar(dt) && !is128(dt)) dt else ST_U64
-    val z = this.cst(m, this.irTy(pt), 0u64)
+    val __h1 = this.irTy(pt)
+    val z = this.cst(m, __h1, 0u64)
     val li = this.addLocal(m, s, pt, LK_VAL, mu)
     this.vset(m, this.lVar[li], z)
     return
@@ -719,11 +722,94 @@ partial fun Fe.lowerWhile(&mut this, lx: &Lx, m: &mut M) {
   this.setTy(ST_UNIT)
 }
 
+// `for ([i,] c in x.chunksExact(k)) body`: views of k elements (the last one shorter with chunks)
+partial fun Fe.lowerChunkFor(&mut this, lx: &Lx, m: &mut M, si: U32, sc: U32) {
+  val b = this.regs[P_CHB].truncU32()
+  val bt = this.regs[P_CHT].truncU32()
+  val k = this.regs[P_CHK].truncU32()
+  val exact = this.regs[P_CHEX] == 1u64
+  this.expect(lx, K_RP, b"`)`")
+  val mp = this.loopClauses(lx)
+  val et = this.stA[bt.toU64()]
+  val esz = this.stSize(et)
+  val dat = if (this.stK[bt.toU64()] == SK_ARRAY) b else this.load(m, T_I64, b, 0u64)
+  val len = this.aggLen(m, b, bt)
+  var n = this.op2(m, O_UDIV, T_I64, len, k)
+  if (!exact) {
+    // ceil(len / k)
+    val __h2 = this.cst(m, T_I64, 1u64)
+    val km1 = this.op2(m, O_SUB, T_I64, k, __h2)
+    val l2 = this.op2(m, O_ADD, T_I64, len, km1)
+    n = this.op2(m, O_UDIV, T_I64, l2, k)
+  }
+  val h = this.slot(m, 24u64, 8u64)
+  val iv = this.tmpVar(m, T_I64)
+  val nv = this.tmpVar(m, T_I64)
+  val __h3 = this.cst(m, T_I64, 0u64)
+  this.vset(m, iv, __h3)
+  this.vset(m, nv, n)
+  val hd = this.newBlk(m)
+  val body = this.newBlk(m)
+  val latch = this.newBlk(m)
+  val exit = this.newBlk(m)
+  m.br(this.blk(), hd)
+  this.setBlk(hd)
+  val i = this.vget(m, iv)
+  val nn = this.vget(m, nv)
+  val c = this.icmp(m, CC_ULT, i, nn)
+  m.cbr(this.blk(), c, body, exit)
+  this.setBlk(body)
+  val i2 = this.vget(m, iv)
+  val off = this.op2(m, O_MUL, T_I64, i2, k)
+  val __h4 = this.cst(m, T_I64, esz)
+  val boff = this.op2(m, O_MUL, T_I64, off, __h4)
+  val cd = this.op2(m, O_ADD, T_I64, dat, boff)
+  var cl = k
+  if (!exact) {
+    // min(k, len - off)
+    val rest = this.op2(m, O_SUB, T_I64, len, off)
+    val lt = this.icmp(m, CC_ULT, rest, k)
+    cl = m.emit3(this.blk(), O_SELECT, T_I64, lt, rest, k, 0u64)
+  }
+  this.store(m, cd, h, 0u64)
+  this.store(m, cl, h, 8u64)
+  this.store(m, cl, h, 16u64)
+  val mark = this.lSym.len
+  if (si != NONE) {
+    val li = this.addLocal(m, si, ST_U64, LK_VAL, false)
+    this.vset(m, this.lVar[li], i2)
+  }
+  val vt = this.mkType(SK_SLICE, et, NONE, 0u64)
+  val lc = this.addLocal(m, sc, vt, LK_AGG, false)
+  this.vset(m, this.lVar[lc], h)
+  this.brk.push(exit)
+  this.cont.push(latch)
+  val r = this.branchBody(lx, m, false, NONE)
+  this.brk.pop()
+  this.cont.pop()
+  this.popLocals(mark)
+  if (!this.closed(m)) { m.br(this.blk(), latch) }
+  this.setBlk(latch)
+  val i3 = this.vget(m, iv)
+  val __h6 = this.cst(m, T_I64, 1u64)
+  val __h5 = this.op2(m, O_ADD, T_I64, i3, __h6)
+  this.vset(m, iv, __h5)
+  m.br(this.blk(), hd)
+  this.setBlk(exit)
+  this.setTy(ST_UNIT)
+}
+
 // `for (i in a until b)` / `for (i in a..b)`
 partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
   this.bump()
   this.expect(lx, K_LP, b"`(`")
   val s = this.ident(lx)
+  var s2 = NONE
+  if (this.pk(lx) == K_COMMA) {
+    // `for (i, c in x.chunksExact(k))`
+    this.bump()
+    s2 = this.ident(lx)
+  }
   var vt = NONE
   if (this.pk(lx) == K_COLON) {
     this.bump()
@@ -736,6 +822,14 @@ partial fun Fe.lowerFor(&mut this, lx: &Lx, m: &mut M) {
   this.bump()
   val a0 = this.exExpr(lx, m, vt)
   var at = this.ty()
+  if (at != ST_LIT && at != ST_LITF && this.stK[at.toU64()] == SK_CHUNKS) {
+    this.lowerChunkFor(lx, m, if (s2 == NONE) NONE else s, if (s2 == NONE) s else s2)
+    return
+  }
+  if (s2 != NONE) {
+    this.err(lx, b"unsupported for loop")
+    return
+  }
   var inclusive = false
   if (this.isId(lx, b"until")) { this.bump() }
   else if (this.pk(lx) == K_DOTDOT) {

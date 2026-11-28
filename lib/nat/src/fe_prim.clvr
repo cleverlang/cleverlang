@@ -540,6 +540,7 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
     return v
   }
   if (k == K_LS) { return this.arrayLit(lx, m, expect) }
+  if (k == K_LB) { return this.lowerBlock(lx, m, true, expect) }
   if (k != K_IDENT) {
     this.err(lx, b"expected an expression")
     return NONE
@@ -649,6 +650,14 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
       this.expect(lx, K_RP, b"`)`")
       return this.newBuf(lx, m, et, NONE)
     }
+    if (this.pk(lx) == K_DOT && lx.symIs(lx.sym[this.regs[P_POS] + 1u64], b"withCapacity")) {
+      this.bump()
+      this.bump()
+      this.expect(lx, K_LP, b"`(`")
+      val nv = this.exExpr(lx, m, ST_U64)
+      this.expect(lx, K_RP, b"`)`")
+      return this.newBuf(lx, m, et, NONE)
+    }
     if (this.pk(lx) == K_DOT && lx.symIs(lx.sym[this.regs[P_POS] + 1u64], b"zeros")) {
       this.bump()
       this.bump()
@@ -664,6 +673,15 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
     val sc = if (bytesEq(name, b"Bytes")) ST_U8 else scalarByName(name)
     val mem = lx.symText(lx.sym[p + 2u64])
     if (sc != NONE) {
+      if (bytesEq(name, b"Bytes") && bytesEq(mem, b"withCapacity")) {
+        this.bump()
+        this.bump()
+        this.bump()
+        this.expect(lx, K_LP, b"`(`")
+        val nv = this.exExpr(lx, m, ST_U64)
+        this.expect(lx, K_RP, b"`)`")
+        return this.newBuf(lx, m, ST_U8, NONE)
+      }
       if (bytesEq(name, b"Bytes") && bytesEq(mem, b"zeros")) {
         this.bump()
         this.bump()
@@ -1035,7 +1053,105 @@ partial fun Fe.member(&mut this, lx: &Lx, m: &mut M, v0: U32, t0: U32, mn: &Byte
     if (bytesEq(mn, b"share")) {
       if (this.pk(lx) == K_LP) { this.bump(); this.expect(lx, K_RP, b"`)`") }
       this.setTy(t)
+      if (sk != SK_BUF) { return v }
+      // copy-on-write sharing, observably an independent copy: copied eagerly here
+      var args = Buf<U32>()
+      args.push(v)
+      val __h7 = this.stSize(this.stA[t.toU64()])
+      args.push(this.cst(m, T_I64, __h7))
+      val c = this.rtCall(lx, m, b"__rt_buf_clone", args)
+      this.setTy(t)
+      return c
+    }
+    if (bytesEq(mn, b"chunksExact") || bytesEq(mn, b"chunks")) {
+      this.expect(lx, K_LP, b"`(`")
+      val k0 = this.exExpr(lx, m, ST_U64)
+      val __kt = this.ty()
+      val k = this.coerce(lx, m, k0, __kt, ST_U64)
+      this.expect(lx, K_RP, b"`)`")
+      // chunksExact(0) traps
+      val z = this.cst(m, T_I64, 0u64)
+      val isz = this.icmp(m, CC_EQ, k, z)
+      this.trapIf(m, isz, TR_DIV)
+      this.regs[P_CHB] = v.toU64()
+      this.regs[P_CHT] = t.toU64()
+      this.regs[P_CHK] = k.toU64()
+      this.regs[P_CHEX] = if (bytesEq(mn, b"chunksExact")) 1u64 else 0u64
+      val ct = this.mkType(SK_CHUNKS, this.stA[t.toU64()], NONE, 0u64)
+      this.setTy(ct)
       return v
+    }
+    if (sk == SK_BUF && bytesEq(mn, b"resize")) {
+      val et = this.stA[t.toU64()]
+      this.expect(lx, K_LP, b"`(`")
+      val n0 = this.exExpr(lx, m, ST_U64)
+      val __nt = this.ty()
+      val n = this.coerce(lx, m, n0, __nt, ST_U64)
+      this.expect(lx, K_COMMA, b"`,`")
+      this.skipNl(lx)
+      val x0 = this.exExpr(lx, m, et)
+      val __xt = this.ty()
+      val x = this.coerce(lx, m, x0, __xt, et)
+      this.expect(lx, K_RP, b"`)`")
+      if (this.isAgg(et) || is128(et)) {
+        this.err(lx, b"unsupported resize element")
+        return NONE
+      }
+      var bits = x
+      val ir = this.irTy(et)
+      if (isFltTy(ir)) { bits = this.op1(m, O_BITCAST, if (ir == T_F32) T_I32 else T_I64, x) }
+      val __bi = m.iTy[bits.toU64()]
+      if (__bi != T_I64) { bits = this.op1(m, O_ZEXT, T_I64, bits) }
+      var args = Buf<U32>()
+      args.push(v)
+      args.push(n)
+      val __h1 = this.stSize(et)
+      args.push(this.cst(m, T_I64, __h1))
+      args.push(bits)
+      val c = this.rtCall(lx, m, b"__rt_buf_resize", args)
+      this.setTy(ST_UNIT)
+      return NONE
+    }
+    if (sk == SK_BUF && bytesEq(mn, b"append")) {
+      this.expect(lx, K_LP, b"`(`")
+      val x0 = this.exExpr(lx, m, NONE)
+      val xt = this.ty()
+      this.expect(lx, K_RP, b"`)`")
+      val sk2 = this.stK[xt.toU64()]
+      if (!(sk2 == SK_ARRAY || sk2 == SK_BUF || sk2 == SK_SLICE) || this.stA[xt.toU64()] != this.stA[t.toU64()]) {
+        this.err(lx, b"append of another element type")
+        return NONE
+      }
+      val sd = if (sk2 == SK_ARRAY) x0 else this.load(m, T_I64, x0, 0u64)
+      val sl = this.aggLen(m, x0, xt)
+      var args = Buf<U32>()
+      args.push(v)
+      args.push(sd)
+      args.push(sl)
+      val __h8 = this.stSize(this.stA[t.toU64()])
+      args.push(this.cst(m, T_I64, __h8))
+      val c = this.rtCall(lx, m, b"__rt_buf_append", args)
+      this.setTy(ST_UNIT)
+      return NONE
+    }
+    if (bytesEq(mn, b"swap")) {
+      var vals = Buf<U32>()
+      var tys = Buf<U32>()
+      this.argsOf(lx, m, vals, tys, ST_U64)
+      val et = this.stA[t.toU64()]
+      val a1 = this.elemAddr(lx, m, v, t, vals[0], tys[0])
+      val a2 = this.elemAddr(lx, m, v, t, vals[1], tys[1])
+      if (this.isAgg(et) || is128(et)) {
+        this.err(lx, b"unsupported swap element")
+        return NONE
+      }
+      val ir = this.irTy(et)
+      val x1 = this.load(m, ir, a1, 0u64)
+      val x2 = this.load(m, ir, a2, 0u64)
+      this.store(m, x2, a1, 0u64)
+      this.store(m, x1, a2, 0u64)
+      this.setTy(ST_UNIT)
+      return NONE
     }
     if (bytesEq(mn, b"copyFrom") || bytesEq(mn, b"fill")) {
       val et = this.stA[t.toU64()]

@@ -35,6 +35,7 @@ const SK_BUF: U8 = 2u8        // stA elem (heap header: data, len, cap)
 const SK_TUPLE: U8 = 3u8      // elements tupEl[stA .. stA + stN)
 const SK_CAP: U8 = 4u8
 const SK_SLICE: U8 = 5u8      // stA elem (a header: data, len)
+const SK_CHUNKS: U8 = 6u8     // `x.chunksExact(k)`: only a `for` source (P_CHB / P_CHT / P_CHK)
 
 // local kinds
 const LK_VAL: U8 = 0u8        // a scalar in IR variable lVar
@@ -57,6 +58,10 @@ const P_LOOPPRE: U64 = 13u64  // the block that branches into the loop being low
 const P_RETPTR: U64 = 14u64   // the IR variable holding the array-result pointer
 const P_USERLEN: U64 = 12u64  // bytes of user source at the start of the text (the rest is runtime)
 const P_COUNT: U64 = 24u64
+const P_CHB: U64 = 18u64      // chunksExact: the aggregate
+const P_CHT: U64 = 19u64      // its type
+const P_CHK: U64 = 20u64      // the chunk length value
+const P_CHEX: U64 = 21u64     // 1 exact, 0 with a final partial chunk
 const P_FLAG: U64 = 17u64     // a runtime call's third result (128-bit operator status)
 
 data Fe(
@@ -511,6 +516,25 @@ partial fun Fe.skipExprBody(&mut this, lx: &Lx) {
   }
 }
 
+// skip a contract clause's expression: up to a newline, `{` or `=` at depth 0
+partial fun Fe.skipClause(&mut this, lx: &Lx) {
+  var depth = 0u64
+  while (this.pk(lx) != K_EOF) {
+    val k = this.pk(lx)
+    if (depth == 0u64 && (k == K_LB || k == K_ASSIGN)) { return }
+    if (depth == 0u64 && k == K_NL) {
+      // a continuation on the next line (`&& ..`) belongs to the clause
+      var q = this.regs[P_POS]
+      while (lx.kind[q] == K_NL) { q = q + 1u64 }
+      val nk = lx.kind[q]
+      if (!(isBinTok(nk) && nk != K_MINUS && nk != K_DOT)) { return }
+    }
+    if (k == K_LP || k == K_LS) { depth = depth + 1u64 }
+    if ((k == K_RP || k == K_RS) && depth > 0u64) { depth = depth - 1u64 }
+    this.bump()
+  }
+}
+
 // skip to the next top-level declaration (a token at the start of a line, at depth 0)
 partial fun Fe.skipDecl(&mut this, lx: &Lx) {
   this.bump()
@@ -637,7 +661,7 @@ partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool) {
         this.reqPos.push((this.regs[P_POS] + 1u64).truncU32())
       }
       this.bump()
-      this.skipExprBody(lx)
+      this.skipClause(lx)
       this.skipNlOnly(lx)
     } else 
     if (this.pk(lx) == K_LP) { this.skipGroup(lx) } else { this.bump() }
