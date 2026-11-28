@@ -86,7 +86,7 @@ partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect:
         if (this.stK[rt.toU64()] == SK_TUPLE) {
           this.retTuple(lx, m, vt, rt)
         } else {
-          val r = m.emit(this.blk(), O_RET, T_VOID, if (rt == ST_UNIT) NONE else vv, NONE, 0u64)
+          this.retValue(lx, m, if (rt == ST_UNIT) NONE else vv, rt)
         }
       }
       this.setTy(ST_NEVER)
@@ -129,6 +129,22 @@ partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect:
   // an expression statement
   val v = this.exExpr(lx, m, if (wantValue) expect else NONE)
   v
+}
+
+// return v (source type t): an array result is copied to the caller's slot
+partial fun Fe.retValue(&mut this, lx: &Lx, m: &mut M, v: U32, t: U32) {
+  if (t != NONE && this.stK[t.toU64()] == SK_ARRAY) {
+    val rp = this.vget(m, this.regs[P_RETPTR].truncU32())
+    var args = Buf<U32>()
+    args.push(rp)
+    args.push(v)
+    val __h2 = this.stSize(t)
+    args.push(this.cst(m, T_I64, __h2))
+    val c = this.rtCall(lx, m, b"__rt_copy", args)
+    val r = m.emit(this.blk(), O_RET, T_VOID, rp, NONE, 0u64)
+    return
+  }
+  val r = m.emit(this.blk(), O_RET, T_VOID, v, NONE, 0u64)
 }
 
 // return the elements of the last tuple expression (type have, coerced to want)
@@ -740,6 +756,13 @@ partial fun Fe.lowerFn(&mut this, lx: &Lx, m: &mut M, fi: U64) {
     val li = this.addLocal(m, this.parSym[p0 + k], t, kind, false)
     if (kind != LK_CAP) { this.vset(m, this.lVar[li], pv) }
   }
+  if (this.stK[this.fnRet[fi].toU64()] == SK_ARRAY) {
+    val np = this.fnNPar[fi].toU64()
+    val rp = m.emit(entry, O_PARAM, T_I64, NONE, NONE, np)
+    val rv = this.tmpVar(m, T_I64)
+    this.vset(m, rv, rp)
+    this.regs[P_RETPTR] = rv.toU64()
+  }
   // preconditions
   for (q in 0u64 until this.reqFn.len) {
     if (this.reqFn[q].toU64() == fi) {
@@ -774,7 +797,7 @@ partial fun Fe.lowerFn(&mut this, lx: &Lx, m: &mut M, fi: U64) {
       if (this.stK[ret.toU64()] == SK_TUPLE) {
         this.retTuple(lx, m, t, ret)
       } else {
-        val r = m.emit(this.blk(), O_RET, T_VOID, vv, NONE, 0u64)
+        this.retValue(lx, m, vv, ret)
       }
     } else if (!wantValue) {
       val r = m.emit(this.blk(), O_RET, T_VOID, NONE, NONE, 0u64)

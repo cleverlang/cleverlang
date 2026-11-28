@@ -53,6 +53,7 @@ const P_LITI: U64 = 7u64      // the CONST instruction of the last untyped liter
 const P_HARNESS: U64 = 8u64
 const P_RETST: U64 = 9u64     // the current function's result type
 const P_LOOPPRE: U64 = 13u64  // the block that branches into the loop being lowered
+const P_RETPTR: U64 = 14u64   // the IR variable holding the array-result pointer
 const P_USERLEN: U64 = 12u64  // bytes of user source at the start of the text (the rest is runtime)
 const P_COUNT: U64 = 16u64
 
@@ -332,6 +333,10 @@ partial fun Fe.constPrim(&mut this, lx: &Lx): U64 {
     this.bump()
     return ~this.constPrim(lx)
   }
+  if (k == K_IDENT && (lx.symIs(lx.sym[p], b"true") || lx.symIs(lx.sym[p], b"false"))) {
+    this.bump()
+    return if (lx.symIs(lx.sym[p], b"true")) 1u64 else 0u64
+  }
   if (k == K_IDENT) {
     this.bump()
     val ci = this.findConst(lx.sym[p])
@@ -387,6 +392,61 @@ partial fun Fe.constOr(&mut this, lx: &Lx): U64 {
   v
 }
 partial fun Fe.constExpr(&mut this, lx: &Lx): U64 = this.constOr(lx)
+
+// the elements of an array constant `[..]` of type t, little-endian into m.gData
+partial fun Fe.constElems(&mut this, lx: &Lx, m: &mut M, t: U32) {
+  this.skipNlOnly(lx)
+  this.expect(lx, K_LS, b"`[`")
+  val et = this.stA[t.toU64()]
+  val n = this.stN[t.toU64()]
+  var k = 0u64
+  while (this.regs[P_NERR] == 0u64 && this.pk(lx) != K_RS) {
+    this.skipNlOnly(lx)
+    if (this.stK[et.toU64()] == SK_ARRAY) {
+      this.constElems(lx, m, et)
+    } else {
+      val v = this.constExpr(lx)
+      val sz = this.stSize(et)
+      for (b in 0u64 until sz) { m.gData.push((v >> (8u64 * b)).truncU8()) }
+    }
+    k = k + 1u64
+    this.skipNlOnly(lx)
+    if (this.pk(lx) == K_SEMI) {
+      // [v; n]: the remaining copies of the element just written
+      this.bump()
+      val rep = this.constExpr(lx)
+      val esz = this.stSize(et)
+      val start = m.gData.len - esz
+      for (r in 1u64 until rep) {
+        for (b in 0u64 until esz) { m.gData.push(m.gData[start + b]) }
+      }
+      k = rep
+      this.skipNlOnly(lx)
+    }
+    if (this.pk(lx) == K_COMMA) { this.bump() }
+    this.skipNlOnly(lx)
+  }
+  this.expect(lx, K_RS, b"`]`")
+  if (k != n) { this.err(lx, b"array constant length differs from its type") }
+}
+
+// the global holding array constant ci
+partial fun Fe.constArray(&mut this, lx: &Lx, m: &mut M, ci: U64): U64 {
+  if (this.cDone[ci] == 1u8) { return this.cVal[ci] }
+  val save = this.regs[P_POS]
+  this.regs[P_POS] = this.cTok[ci].toU64()
+  val g = m.gOff.len
+  while (m.gData.len % 16u64 != 0u64) { m.gData.push(0u8) }
+  m.gOff.push(m.gData.len)
+  val t = this.cSt[ci]
+  m.gLen.push(this.stSize(t))
+  m.gAlign.push(16u64)
+  this.constElems(lx, m, t)
+  this.regs[P_POS] = save
+  this.cVal[ci] = g
+  this.cDone[ci] = 1u8
+  g
+}
 
 partial fun Fe.evalConst(&mut this, lx: &Lx, ci: U64) {
   val save = this.regs[P_POS]
@@ -511,7 +571,8 @@ partial fun Fe.scanDecls(&mut this, lx: &Lx, m: &mut M) {
   }
   // evaluate constants
   for (ci in 0u64 until this.cSym.len) {
-    if (this.cDone[ci] == 0u8) { this.evalConst(lx, ci) }
+    // array constants become read-only data when first used (see constArray)
+    if (this.cDone[ci] == 0u8 && this.stK[this.cSt[ci].toU64()] != SK_ARRAY) { this.evalConst(lx, ci) }
   }
 }
 
@@ -584,6 +645,8 @@ partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool) {
     if (mode == 2u8 || this.isAgg(t) || this.stK[t.toU64()] == SK_CAP) { pts.push(T_I64.toU32()) }
     else { pts.push(this.irTy(t).toU32()) }
   }
+  // an array result: written through a hidden last parameter (the caller's slot)
+  if (this.stK[ret.toU64()] == SK_ARRAY) { pts.push(T_I64.toU32()) }
   var nm = lx.symText(name)
   var rt = this.irTy(ret)
   if (this.stK[ret.toU64()] == SK_TUPLE) {
