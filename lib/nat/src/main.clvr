@@ -24,9 +24,12 @@ partial fun main(io: Io): U8 {
   var showAll = false
   var showMap = false
   var showStats = false
+  var showTime = false
   var passMask = 0xFFFFFFFFu64
   var vectest = false
   var longBr = false
+  var forceLs = false
+  var lsv = 0u64
   var vecstop = 0u64
   var i = 1u64
   while (i < argc) {
@@ -58,6 +61,18 @@ partial fun main(io: Io): U8 {
       i = i + 2u64
     } else if (bytesEq(a, b"--long-branches")) {
       longBr = true
+      i = i + 1u64
+    } else if (bytesEq(a, b"--ls-vregs") && i + 1u64 < argc) {
+      val sv = io.args.bytes(i + 1u64)
+      var pv = 0u64
+      for (q in 0u64 until sv.len) { pv = pv * 10u64 + (sv[q] - 48u8).toU64() }
+      lsv = pv
+      i = i + 2u64
+    } else if (bytesEq(a, b"--linear-scan")) {
+      forceLs = true
+      i = i + 1u64
+    } else if (bytesEq(a, b"--time")) {
+      showTime = true
       i = i + 1u64
     } else if (bytesEq(a, b"--stats")) {
       showStats = true
@@ -106,11 +121,15 @@ partial fun main(io: Io): U8 {
     return 2u8
   }
   var errs = Buf<U8>()
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  val tParse = io.clock.now()
   var m = newM()
   m.regs[R_TARGET] = target
   m.regs[R_OPT] = opt
   m.regs[R_PASSMASK] = passMask
   m.regs[R_LONGBR] = if (longBr) 1u64 else 0u64
+  m.regs[R_FORCELS] = if (forceLs) 1u64 else 0u64
+  m.regs[R_LSVREGS] = lsv
   var fe = newFe()
   var lx = newLx()
   if (bytesEq(cmd, b"compile-ir")) {
@@ -138,6 +157,7 @@ partial fun main(io: Io): U8 {
       return 1u8
     }
   }
+  pt[PT_PARSE] = io.clock.now() - tParse
   if (bytesEq(cmd, b"emit-ir")) {
     var nt = Buf<U8>()
     m.writeNatIR(nt, true)
@@ -154,7 +174,7 @@ partial fun main(io: Io): U8 {
     return 1u8
   }
   if (bytesEq(cmd, b"ir")) {
-    if (showOpt) { optimizeModule(m, opt) }
+    if (showOpt) { optimizeModule(m, opt, io.clock, pt) }
     var out = Buf<U8>()
     for (f in 0u64 until m.fName.len) {
       val nm = m.symBytes(m.fName[f])
@@ -164,10 +184,11 @@ partial fun main(io: Io): U8 {
     return 0u8
   }
   var o = newObj()
-  if (!buildModule(m, target, opt, o, errs)) {
+  if (!buildModule(m, target, opt, o, errs, io.clock, pt)) {
     io.err.write(errs)
     return 1u8
   }
+  val tImg = io.clock.now()
   val entry = m.findFn(b"__nat_start")
   var img = Bytes()
   if (target == 0u64) {
@@ -201,6 +222,12 @@ partial fun main(io: Io): U8 {
     appendU64(st, m.regs[R_DCE])
     st.append(b", spilled vregs ")
     appendU64(st, o.stats[0])
+    st.append(b", most vregs in a function ")
+    appendU64(st, o.stats[1])
+    st.append(b", functions allocated by linear scan ")
+    appendU64(st, o.stats[2])
+    st.append(b", unreachable functions dropped ")
+    appendU64(st, o.stats[3])
     io.out.println(st)
   }
   if (showMap) {
@@ -220,5 +247,42 @@ partial fun main(io: Io): U8 {
     io.err.println(b"clever-nat: cannot write the output")
     return 2u8
   }
+  pt[PT_IMAGE] = pt[PT_IMAGE] + (io.clock.now() - tImg)
+  if (showTime) {
+    // milliseconds per pass, with three decimals
+    var tm = Buf<U8>()
+    var total = 0u64
+    for (k in 0u64 until PT_COUNT) {
+      total = total + pt[k]
+      passName(tm, k)
+      tm.append(b" ")
+      appendMs(tm, pt[k])
+      tm.push(10u8)
+    }
+    tm.append(b"total ")
+    appendMs(tm, total)
+    tm.push(10u8)
+    io.out.write(tm)
+  }
   0u8
+}
+
+partial fun appendMs(b: &mut Buf<U8>, ns: U64) {
+  appendU64(b, ns / 1000000u64)
+  b.push(46u8)
+  val f = (ns % 1000000u64) / 1000u64
+  if (f < 100u64) { b.push(48u8) }
+  if (f < 10u64) { b.push(48u8) }
+  appendU64(b, f)
+  b.append(b" ms")
+}
+
+partial fun passName(b: &mut Buf<U8>, k: U64) {
+  b.append(if (k == PT_PARSE) b"parse+lower (text and runtime)" else if (k == PT_PRUNE) b"dead functions" else if (k == PT_MEM2REG) b"mem2reg"
+    else if (k == PT_SCCP) b"sccp" else if (k == PT_SIMPLIFY) b"simplify" else if (k == PT_PHIS) b"trivial phis" else if (k == PT_GVN) b"gvn"
+    else if (k == PT_DCE) b"dce" else if (k == PT_FACTS) b"dominating facts" else if (k == PT_CFG) b"cfg cleanup / if-conversion"
+    else if (k == PT_LICM) b"licm" else if (k == PT_BCE) b"bce" else if (k == PT_INLINE) b"inline" else if (k == PT_SROA) b"sroa"
+    else if (k == PT_UNROLL) b"unroll" else if (k == PT_VEC) b"loop vectorizer" else if (k == PT_SLP) b"slp vectorizer"
+    else if (k == PT_ROTATE) b"loop rotation" else if (k == PT_ISEL) b"isel (+ cfg, loops)" else if (k == PT_REGALLOC) b"register allocation"
+    else if (k == PT_EMIT) b"emit" else b"image + write")
 }

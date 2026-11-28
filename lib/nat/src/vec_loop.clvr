@@ -19,7 +19,7 @@ const VC_RED: U8 = 3u8      // a reduction update
 const VC_INV: U8 = 4u8      // defined outside the loop
 
 data Vz(
-  val cls: Buf<U8>,          // per instruction (module-sized)
+  val cls: Buf<U8>,          // per instruction (local number, M.li)
   val vmap: Buf<U32>,        // per (instruction, copy u): its vector value  [id * 4 + u]
   val splat: Buf<U32>,       // invariant -> its splat
   val accPhi: Buf<U32>,      // per reduction: the scalar phi, op, update, init
@@ -64,7 +64,7 @@ partial fun M.strideBase(&this, addr: U32, ivp: U32, esz: U64, inL: &Buf<U8>): U
   }
   if (!this.isIvIndex(idx, ivp, esz)) { return NONE }
   val bb = this.iBlk[base.toU64()]
-  if (bb != NONE && inL[bb.toU64()] == 1u8) { return NONE }
+  if (bb != NONE && inL[this.lb(bb.toU64())] == 1u8) { return NONE }
   base
 }
 
@@ -126,11 +126,11 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   val next = iv.v[IV_NEXT]
   val n = iv.v[IV_N]
   if (iv.v[IV_SIGNED] == 1u32) { return false }
-  val nb = this.bFirst.len
+  val nb = this.nLocB(f)
   var inL = Buf<U8>.zeros(nb)
-  inL[h.toU64()] = 1u8
-  inL[b.toU64()] = 1u8
-  var vz = newVz(this.iOp.len)
+  inL[this.lb(h.toU64())] = 1u8
+  inL[this.lb(b.toU64())] = 1u8
+  var vz = newVz(this.nLoc(f))
   // 1. the header: phis, the compare, the branch
   var i = this.bFirst[h.toU64()]
   while (i != NONE) {
@@ -154,7 +154,7 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         vz.accOp.push(this.iOp[ui])
         vz.accUpd.push(upd)
         vz.accInit.push(init)
-        vz.cls[ui] = VC_RED
+        vz.cls[this.li(ui)] = VC_RED
       }
     } else if (i != iv.v[IV_CMP] && op != O_CBR) {
       return false
@@ -178,8 +178,8 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
       i = this.iNext[ii]
     } else {
       if (i == next) {
-        vz.cls[ii] = VC_SCALAR
-      } else if (vz.cls[ii] == VC_RED) {
+        vz.cls[this.li(ii)] = VC_SCALAR
+      } else if (vz.cls[this.li(ii)] == VC_RED) {
         // checked below with the operands
       } else if (op == O_LOAD || op == O_STORE) {
         val t = if (op == O_LOAD) this.iTy[ii] else this.iTy[this.iA[ii].toU64()]
@@ -189,21 +189,21 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         val addr = if (op == O_LOAD) this.iA[ii] else this.iB[ii]
         if (this.strideBase(addr, phi, tySize(t), inL) == NONE) { return false }
         if (op == O_LOAD) { loads.push(i) } else { stores.push(i) }
-        vz.cls[ii] = if (op == O_LOAD) VC_VECTOR else VC_SCALAR
+        vz.cls[this.li(ii)] = if (op == O_LOAD) VC_VECTOR else VC_SCALAR
       } else if (this.isPure(i) && op != O_CONST) {
         // address arithmetic (only feeds addresses) stays scalar; the rest is lane-wise
         if (this.onlyAddressUse(i, uStart, uList)) {
-          vz.cls[ii] = VC_SCALAR
+          vz.cls[this.li(ii)] = VC_SCALAR
         } else {
           val t = this.iTy[ii]
           if (lt == T_VOID) { lt = t }
           if (t != lt) { return false }
           val bconst = this.iB[ii] != NONE && this.isC(this.iB[ii])
           if (!vecOpOk(op, t, bconst)) { return false }
-          vz.cls[ii] = VC_VECTOR
+          vz.cls[this.li(ii)] = VC_VECTOR
         }
       } else if (op == O_CONST) {
-        vz.cls[ii] = VC_INV
+        vz.cls[this.li(ii)] = VC_INV
       } else {
         return false
       }
@@ -216,11 +216,11 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
     val u = vz.accUpd[k].toU64()
     if (this.iTy[u] != lt) { return false }
     val p = vz.accPhi[k].toU64()
-    for (q in uStart[p].toU64() until uStart[p + 1u64].toU64()) {
+    for (q in uStart[this.li(p)].toU64() until uStart[this.li(p) + 1u64].toU64()) {
       val us = uList[q]
-      if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.iBlk[us.toU64()].toU64()] == 1u8 && us != vz.accUpd[k]) { return false }
+      if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 1u8 && us != vz.accUpd[k]) { return false }
     }
-    for (q in uStart[u].toU64() until uStart[u + 1u64].toU64()) {
+    for (q in uStart[this.li(u)].toU64() until uStart[this.li(u) + 1u64].toU64()) {
       val us = uList[q]
       if (us != NONE && us != vz.accPhi[k]) { return false }
     }
@@ -228,37 +228,37 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   // lane-wise values (loads included) must not be used outside the loop
   for (q in 0u64 until loads.len) {
     val li = loads[q].toU64()
-    for (r in uStart[li].toU64() until uStart[li + 1u64].toU64()) {
+    for (r in uStart[this.li(li)].toU64() until uStart[this.li(li) + 1u64].toU64()) {
       val us = uList[r]
-      if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.iBlk[us.toU64()].toU64()] == 0u8) { return false }
+      if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 0u8) { return false }
     }
   }
   // lane-wise values must not be used outside the loop, the IV only by scalar code
   i = this.bFirst[b.toU64()]
   while (i != NONE) {
     val ii = i.toU64()
-    if (vz.cls[ii] == VC_VECTOR && this.iOp[ii] != O_LOAD) {
-      for (q in uStart[ii].toU64() until uStart[ii + 1u64].toU64()) {
+    if (vz.cls[this.li(ii)] == VC_VECTOR && this.iOp[ii] != O_LOAD) {
+      for (q in uStart[this.li(ii)].toU64() until uStart[this.li(ii) + 1u64].toU64()) {
         val us = uList[q]
-        if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.iBlk[us.toU64()].toU64()] == 0u8) { return false }
+        if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 0u8) { return false }
       }
       // operands: lane-wise, invariant, or a reduction phi (only for updates)
       val ops = this.operands(i)
       for (q in 0u64 until ops.len) {
         val o = ops[q]
         val ob = this.iBlk[o.toU64()]
-        val inside = ob != NONE && inL[ob.toU64()] == 1u8
-        if (inside && vz.cls[o.toU64()] != VC_VECTOR && !(this.iOp[ii] == O_STORE && q == 1u64) && !this.isC(o)) { return false }
+        val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8
+        if (inside && vz.cls[this.li(o.toU64())] != VC_VECTOR && !(this.iOp[ii] == O_STORE && q == 1u64) && !this.isC(o)) { return false }
         if (o == phi) { return false }
       }
     }
     i = this.iNext[ii]
   }
-  for (q in uStart[phi.toU64()].toU64() until uStart[phi.toU64() + 1u64].toU64()) {
+  for (q in uStart[this.li(phi.toU64())].toU64() until uStart[this.li(phi.toU64()) + 1u64].toU64()) {
     val us = uList[q]
-    if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.iBlk[us.toU64()].toU64()] == 1u8) {
+    if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 1u8) {
       val uo = us.toU64()
-      if (!(vz.cls[uo] == VC_SCALAR || us == iv.v[IV_CMP])) { return false }
+      if (!(vz.cls[this.li(uo)] == VC_SCALAR || us == iv.v[IV_CMP])) { return false }
     }
   }
   // 3. dependences
@@ -292,13 +292,13 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   var ptrInits = Buf<U32>()   // initial pointer value in pre: base + ((inv + start) * esz)
   var ptrPhis = Buf<U32>()    // pointer phi in vh
   var ptrIdx = Buf<U32>()     // for each addr inst in b -> index into ptrPhis (or NONE)
-  for (q in 0u64 until this.iOp.len) { ptrIdx.push(NONE) }
+  for (q in 0u64 until this.nLoc(f)) { ptrIdx.push(NONE) }
   var allMem = Buf<U32>()
   for (q in 0u64 until loads.len) { allMem.push(this.iA[loads[q].toU64()]) }
   for (q in 0u64 until stores.len) { allMem.push(this.iB[stores[q].toU64()]) }
   for (q in 0u64 until allMem.len) {
     val ad = allMem[q]
-    if (ptrIdx[ad.toU64()] == NONE) {
+    if (ptrIdx[this.li(ad.toU64())] == NONE) {
       val ai = ad.toU64()
       var base = this.iA[ai]
       var idx = this.iB[ai]
@@ -323,7 +323,7 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         startBytes = this.before(term, O_SHL, T_I64, startEl, sc, 0u64)
       }
       val p0 = this.before(term, O_ADD, T_I64, base, startBytes, 0u64)
-      ptrIdx[ad.toU64()] = ptrAddrs.len.truncU32()
+      ptrIdx[this.li(ad.toU64())] = ptrAddrs.len.truncU32()
       ptrAddrs.push(ad)
       ptrInits.push(p0)
     }
@@ -332,17 +332,17 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   i = this.bFirst[b.toU64()]
   while (i != NONE) {
     val ii = i.toU64()
-    if (vz.cls[ii] == VC_VECTOR || vz.cls[ii] == VC_RED) {
+    if (vz.cls[this.li(ii)] == VC_VECTOR || vz.cls[this.li(ii)] == VC_RED) {
       val ops = this.operands(i)
       val shiftAmt = this.iOp[ii] == O_SHL || this.iOp[ii] == O_LSHR || this.iOp[ii] == O_ROTL || this.iOp[ii] == O_ROTR
       for (q in 0u64 until ops.len) {
         val o = ops[q]
         val ob = this.iBlk[o.toU64()]
-        val inside = ob != NONE && inL[ob.toU64()] == 1u8 && !this.isC(o)
-        if (!inside && !(shiftAmt && q == 1u64) && !(this.iOp[ii] == O_STORE && q == 1u64) && vz.splat[o.toU64()] == NONE &&
-            !(vz.cls[ii] == VC_RED && this.isAccPhi(vz, o))) {
+        val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8 && !this.isC(o)
+        if (!inside && !(shiftAmt && q == 1u64) && !(this.iOp[ii] == O_STORE && q == 1u64) && vz.splat[this.li(o.toU64())] == NONE &&
+            !(vz.cls[this.li(ii)] == VC_RED && this.isAccPhi(vz, o))) {
           val sp = this.before(term, O_SPLAT, vt, o, NONE, 0u64)
-          vz.splat[o.toU64()] = sp
+          vz.splat[this.li(o.toU64())] = sp
         }
       }
     }
@@ -412,27 +412,27 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   while (i != NONE) {
     val ii = i.toU64()
     val op = this.iOp[ii]
-    if (vz.cls[ii] == VC_VECTOR && op == O_LOAD) {
-      val ad = ptrPhis[ptrIdx[this.iA[ii].toU64()].toU64()]
+    if (vz.cls[this.li(ii)] == VC_VECTOR && op == O_LOAD) {
+      val ad = ptrPhis[ptrIdx[this.li(this.iA[ii].toU64())].toU64()]
       for (u in 0u64 until uf) {
         val ld = this.emit(vb, O_LOAD, vt, ad, NONE, this.iImm[ii] + u * vf * esz)
-        vz.vmap[ii * 4u64 + u] = ld
+        vz.vmap[this.li(ii) * 4u64 + u] = ld
       }
-    } else if (vz.cls[ii] == VC_VECTOR) {
+    } else if (vz.cls[this.li(ii)] == VC_VECTOR) {
       for (u in 0u64 until uf) {
         val a = this.vecOperand(vz, this.iA[ii], u, true, op)
         val bb = if (this.iB[ii] == NONE) NONE else this.vecOperand(vz, this.iB[ii], u, false, op)
         val r = this.emit(vb, op, vt, a, bb, this.iImm[ii])
-        vz.vmap[ii * 4u64 + u] = r
+        vz.vmap[this.li(ii) * 4u64 + u] = r
       }
     } else if (op == O_STORE) {
-      val ad = ptrPhis[ptrIdx[this.iB[ii].toU64()].toU64()]
+      val ad = ptrPhis[ptrIdx[this.li(this.iB[ii].toU64())].toU64()]
       for (u in 0u64 until uf) {
         val v = this.vecOperand(vz, this.iA[ii], u, true, op)
         val st = this.mkInst(O_STORE, T_VOID, v, ad, NONE, this.iImm[ii] + u * vf * esz, 0u32)
         this.append(vb, st)
       }
-    } else if (vz.cls[ii] == VC_RED) {
+    } else if (vz.cls[this.li(ii)] == VC_RED) {
       var k = 0u64
       for (q in 0u64 until vz.accUpd.len) { if (vz.accUpd[q] == i) { k = q } }
       val other = if (this.iA[ii] == vz.accPhi[k]) this.iB[ii] else this.iA[ii]
@@ -440,7 +440,7 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         val ap = accPhis[k * uf + u]
         val ov = this.vecOperand(vz, other, u, false, op)
         val r = this.emit(vb, op, vt, ap, ov, 0u64)
-        vz.vmap[ii * 4u64 + u] = r
+        vz.vmap[this.li(ii) * 4u64 + u] = r
         accLast[k * uf + u] = r
         val pl = this.iX[ap.toU64()]
         this.lst[pl.toU64() + 4u64] = r
@@ -523,10 +523,10 @@ partial fun M.vectorizeCountByte(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32,
   val n = iv.v[IV_N]
   val st0 = iv.v[IV_START]
   if (iv.v[IV_SIGNED] == 1u32 || this.iTy[phi.toU64()] != T_I64) { return false }
-  val nb = this.bFirst.len
+  val nb = this.nLocB(f)
   var inL = Buf<U8>.zeros(nb)
-  inL[h.toU64()] = 1u8
-  inL[b.toU64()] = 1u8
+  inL[this.lb(h.toU64())] = 1u8
+  inL[this.lb(b.toU64())] = 1u8
   // header must have phi + exactly 1 I64 counter phi
   var accPhi = NONE
   var accInit = NONE
@@ -573,7 +573,7 @@ partial fun M.vectorizeCountByte(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32,
   val ldi = ld.toU64()
   if (this.iOp[ldi] != O_LOAD || this.iBlk[ldi] != b || this.iTy[ldi] != T_I8 || this.iImm[ldi] != 0u64) { return false }
   val kb = this.iBlk[key.toU64()]
-  if (kb != NONE && inL[kb.toU64()] == 1u8 && !this.isC(key)) { return false }
+  if (kb != NONE && inL[this.lb(kb.toU64())] == 1u8 && !this.isC(key)) { return false }
   val base = this.strideBase(this.iA[ldi], phi, 1u64, inL)
   if (base == NONE) { return false }
   // body must contain no side effects (stores, calls, traps)
@@ -702,9 +702,9 @@ partial fun M.isAccPhi(&this, vz: &Vz, v: U32): Bool {
 // the vector value of scalar operand v in copy u
 partial fun M.vecOperand(&this, vz: &Vz, v: U32, u: U64, first: Bool, op: U8): U32 {
   val vi = v.toU64()
-  if (vz.vmap[vi * 4u64 + u] != NONE) { return vz.vmap[vi * 4u64 + u] }
+  if (vz.vmap[this.li(vi) * 4u64 + u] != NONE) { return vz.vmap[this.li(vi) * 4u64 + u] }
   if ((op == O_SHL || op == O_LSHR || op == O_ROTL || op == O_ROTR) && !first) { return v }
-  if (vz.splat[vi] != NONE) { return vz.splat[vi] }
+  if (vz.splat[this.li(vi)] != NONE) { return vz.splat[this.li(vi)] }
   v
 }
 
@@ -722,7 +722,7 @@ partial fun M.cloneWith(&mut this, b: U32, i: U32, amap: &Buf<U32>): U32 {
 partial fun M.onlyAddressUse(&this, i: U32, uStart: &Buf<U32>, uList: &Buf<U32>): Bool {
   val ii = i.toU64()
   var any = false
-  for (q in uStart[ii].toU64() until uStart[ii + 1u64].toU64()) {
+  for (q in uStart[this.li(ii)].toU64() until uStart[this.li(ii) + 1u64].toU64()) {
     val u = uList[q]
     if (u != NONE && this.iBlk[u.toU64()] != NONE) {
       any = true

@@ -83,7 +83,9 @@ partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
 
 // ---- if-conversion ----
 // B: cbr c, X, Y where each side is the join J itself or an empty block that only jumps to J,
-// and J's predecessors are exactly those two paths: J's phis become selects in B, B jumps to J
+// and J's predecessors are exactly those two paths: J's phis become selects in B, B jumps to J.
+// Every round converts all diamonds that do not share a block with one already converted in it
+// (those are `dirty`: their predecessor lists are stale); phi replacements are forwarded.
 partial fun M.ifConvert(&mut this, f: U32): U64 {
   var n = 0u64
   var again = true
@@ -92,11 +94,14 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
     var c = newCfg()
     this.predLists(f, c)
     val bs = this.blocksOf(f)
+    var dirty = Buf<U8>.zeros(this.nLocB(f))
+    var fw = this.fwdNew(f)
     var k = 0u64
-    while (k < bs.len && !again) {
+    while (k < bs.len) {
       val b = bs[k]
       val t = this.bLast[b.toU64()]
-      if (t != NONE && this.iOp[t.toU64()] == O_CBR) {
+      if (t != NONE && this.iOp[t.toU64()] == O_CBR && dirty[this.lb(b.toU64())] == 0u8 &&
+          dirty[this.lb(this.iB[t.toU64()].toU64())] == 0u8 && dirty[this.lb(this.iC[t.toU64()].toU64())] == 0u8) {
         val x = this.iB[t.toU64()]
         val y = this.iC[t.toU64()]
         val jx = this.forwardOf(x)
@@ -118,7 +123,7 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
           px = x
           py = y
         }
-        if (j != NONE && j != b && c.pCnt[j.toU64()] == 2u32) {
+        if (j != NONE && j != b && dirty[this.lb(j.toU64())] == 0u8 && c.pCnt[this.lb(j.toU64())] == 2u32) {
           // every phi of j: [px: vt], [py: vf] -> select(c, vt, vf) in b
           var ok = true
           var q = this.bFirst[j.toU64()]
@@ -143,9 +148,9 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
               }
               if (vt == NONE || vf == NONE) { ok = false }
               if (ok) {
-                val sel = this.mkInst(O_SELECT, this.iTy[q.toU64()], cond, vt, vf, 0u64, 0u32)
+                val sel = this.mkInst(O_SELECT, this.iTy[q.toU64()], cond, this.fwdGet(fw, vt), this.fwdGet(fw, vf), 0u64, 0u32)
                 this.insertBefore(t, sel)
-                this.replaceAllUses(f, q, sel)
+                this.fwdSet(fw, q, sel)
                 this.remove(q)
               }
               q = nx
@@ -158,11 +163,16 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
               n = n + 1u64
               again = true
             }
+            dirty[this.lb(b.toU64())] = 1u8
+            dirty[this.lb(j.toU64())] = 1u8
+            dirty[this.lb(x.toU64())] = 1u8
+            dirty[this.lb(y.toU64())] = 1u8
           }
         }
       }
       k = k + 1u64
     }
+    this.fwdFinish(f, fw)
     if (again) { this.removeUnreachable(f) }
   }
   n
@@ -222,7 +232,7 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
         val bodyOnTrue = tb == b
         val exit = if (bodyOnTrue) fb else tb
         val cond = this.iA[t.toU64()]
-        if ((tb == b || fb == b) && exit != h && exit != b && c.pCnt[exit.toU64()] == 1u32 &&
+        if ((tb == b || fb == b) && exit != h && exit != b && c.pCnt[this.lb(exit.toU64())] == 1u32 &&
             this.iOp[cond.toU64()] == O_ICMP && this.iBlk[cond.toU64()] == h) {
           // check header has ONLY phis + cond + cbr
           var phis = Buf<U32>()
@@ -253,7 +263,7 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
           // cond must only be used by t
           val ci = cond.toU64()
           if (ok) {
-            for (q in uStart[ci].toU64() until uStart[ci + 1u64].toU64()) {
+            for (q in uStart[this.li(ci)].toU64() until uStart[this.li(ci) + 1u64].toU64()) {
               val us = uList[q]
               if (us != NONE && us != t) { ok = false }
             }
@@ -353,22 +363,26 @@ partial fun M.retarget(&mut this, p: U32, from: U32, to: U32) {
 }
 
 partial fun M.simplifyCfg(&mut this, f: U32): Bool {
+  // Every round applies all the rewrites that do not depend on each other: a block whose
+  // predecessors or terminator a rewrite changed is `dirty` (its predecessor lists are stale)
+  // and waits for the next round. Each rewrite removes a block or a two-way branch, so the
+  // rounds end; each costs O(blocks + instructions).
   var changed = false
   var again = true
-  var rounds = 0u64
-  while (again && rounds < 50u64) {
+  while (again) {
     again = false
-    rounds = rounds + 1u64
     this.removeUnreachable(f)
     var c = newCfg()
     this.predLists(f, c)
     val bs = this.blocksOf(f)
     val e = this.fEntry[f.toU64()]
-    var k = 0u64
-    while (k < bs.len && !again) {
+    var dirty = Buf<U8>.zeros(this.nLocB(f))
+    var fw = this.fwdNew(f)
+    for (k in 0u64 until bs.len) {
       val b = bs[k]
       val bi = b.toU64()
       val t = this.bLast[bi]
+      if (this.bDead[bi] == 0u8 && dirty[this.lb(bi)] == 0u8) {
       // CBR to the same block twice -> BR
       if (t != NONE && this.iOp[t.toU64()] == O_CBR && this.iB[t.toU64()] == this.iC[t.toU64()]) {
         this.iOp[t.toU64()] = O_BR
@@ -378,8 +392,8 @@ partial fun M.simplifyCfg(&mut this, f: U32): Bool {
       } else if (t != NONE && this.iOp[t.toU64()] == O_BR) {
         val s = this.iB[t.toU64()]
         val si = s.toU64()
-        if (s != b && s != e && c.pCnt[si] == 1u32) {
-          // merge s into b
+        if (s != b && s != e && dirty[this.lb(si)] == 0u8 && c.pCnt[this.lb(si)] == 1u32) {
+          // merge s into b (s's single-input phis become their input)
           this.remove(t)
           var i = this.bFirst[si]
           while (i != NONE) {
@@ -387,7 +401,7 @@ partial fun M.simplifyCfg(&mut this, f: U32): Bool {
             if (this.iOp[i.toU64()] == O_PHI) {
               val l = this.iX[i.toU64()]
               val v = this.listAt(l, 1u64)
-              this.replaceAllUses(f, i, v)
+              this.fwdSet(fw, i, v)
               this.remove(i)
             } else {
               this.unlink(i)
@@ -396,25 +410,30 @@ partial fun M.simplifyCfg(&mut this, f: U32): Bool {
             i = nx
           }
           this.bDead[si] = 1u8
-          // successors' phis: s -> b
+          // successors' phis: s -> b; their predecessor lists are stale now
           val ss = this.succs(b)
-          for (q in 0u64 until ss.len) { this.renamePhiPred(ss[q], s, b) }
+          for (q in 0u64 until ss.len) {
+            this.renamePhiPred(ss[q], s, b)
+            dirty[this.lb(ss[q].toU64())] = 1u8
+          }
+          dirty[this.lb(bi)] = 1u8
           again = true
-        } else if (s != b && this.bFirst[bi] == t && b != e) {
+        } else if (s != b && this.bFirst[bi] == t && b != e && dirty[this.lb(si)] == 0u8) {
           // an empty forwarding block: predecessors jump straight to s
           var ok = true
           val first = this.bFirst[si]
           val sHasPhi = first != NONE && this.iOp[first.toU64()] == O_PHI
-          for (q in 0u64 until c.pCnt[bi].toU64()) {
-            val p = c.preds[(c.pStart[bi] + q.truncU32()).toU64()]
+          for (q in 0u64 until c.pCnt[this.lb(bi)].toU64()) {
+            val p = c.preds[(c.pStart[this.lb(bi)] + q.truncU32()).toU64()]
             val pss = this.succs(p)
             for (j in 0u64 until pss.len) { if (pss[j] == s && sHasPhi) { ok = false } }
-            if (p == b) { ok = false }
+            if (p == b || dirty[this.lb(p.toU64())] == 1u8) { ok = false }
           }
-          if (ok && c.pCnt[bi] > 0u32) {
-            for (q in 0u64 until c.pCnt[bi].toU64()) {
-              val p = c.preds[(c.pStart[bi] + q.truncU32()).toU64()]
+          if (ok && c.pCnt[this.lb(bi)] > 0u32) {
+            for (q in 0u64 until c.pCnt[this.lb(bi)].toU64()) {
+              val p = c.preds[(c.pStart[this.lb(bi)] + q.truncU32()).toU64()]
               this.retarget(p, b, s)
+              dirty[this.lb(p.toU64())] = 1u8
             }
             if (sHasPhi) {
               var j = first
@@ -425,8 +444,8 @@ partial fun M.simplifyCfg(&mut this, f: U32): Bool {
                   val pb = this.listAt(l, 2u64 * q)
                   val pv = this.listAt(l, 2u64 * q + 1u64)
                   if (pb == b) {
-                    for (r in 0u64 until c.pCnt[bi].toU64()) {
-                      items.push(c.preds[(c.pStart[bi] + r.truncU32()).toU64()])
+                    for (r in 0u64 until c.pCnt[this.lb(bi)].toU64()) {
+                      items.push(c.preds[(c.pStart[this.lb(bi)] + r.truncU32()).toU64()])
                       items.push(pv)
                     }
                   } else {
@@ -440,12 +459,14 @@ partial fun M.simplifyCfg(&mut this, f: U32): Bool {
               }
             }
             this.bDead[bi] = 1u8
+            dirty[this.lb(si)] = 1u8
             again = true
           }
         }
       }
-      k = k + 1u64
+      }
     }
+    this.fwdFinish(f, fw)
     if (again) { changed = true }
   }
   changed
@@ -466,7 +487,7 @@ partial fun M.renamePhiPred(&mut this, s: U32, from: U32, to: U32) {
 // lay blocks out in reverse postorder, visiting the second successor first so that the first
 // (the loop body / then branch) falls through
 partial fun M.layoutBlocks(&mut this, f: U32) {
-  val nb = this.bFirst.len
+  val nb = this.nLocB(f)
   var post = Buf<U32>()
   var visited = Buf<U8>.zeros(nb)
   var stB = Buf<U32>()
@@ -474,7 +495,7 @@ partial fun M.layoutBlocks(&mut this, f: U32) {
   val e = this.fEntry[f.toU64()]
   stB.push(e)
   stK.push(0u32)
-  visited[e.toU64()] = 1u8
+  visited[this.lb(e.toU64())] = 1u8
   while (stB.len > 0u64) {
     val top = stB.len - 1u64
     val b = stB[top]
@@ -483,8 +504,8 @@ partial fun M.layoutBlocks(&mut this, f: U32) {
     if (k < ss.len) {
       stK[top] = stK[top] + 1u32
       val s = ss[ss.len - 1u64 - k]
-      if (visited[s.toU64()] == 0u8) {
-        visited[s.toU64()] = 1u8
+      if (visited[this.lb(s.toU64())] == 0u8) {
+        visited[this.lb(s.toU64())] = 1u8
         stB.push(s)
         stK.push(0u32)
       }
@@ -521,8 +542,8 @@ partial fun M.ensurePreheaders(&mut this, f: U32): Bool {
     val h = lp.header[l]
     val hi = h.toU64()
     var outs = Buf<U32>()
-    for (q in 0u64 until c.pCnt[hi].toU64()) {
-      val p = c.preds[(c.pStart[hi] + q.truncU32()).toU64()]
+    for (q in 0u64 until c.pCnt[this.lb(hi)].toU64()) {
+      val p = c.preds[(c.pStart[this.lb(hi)] + q.truncU32()).toU64()]
       if (!lp.contains(l.truncU32(), p)) { outs.push(p) }
     }
     if (outs.len == 1u64) {
@@ -591,7 +612,7 @@ partial fun M.derefBefore(&this, addr: U32, off: U64, c: &Cfg, pre: U32): Bool {
       if (op == O_STORE && this.iB[i.toU64()] == addr && this.iImm[i.toU64()] < 24u64) { return true }
       i = this.iNext[i.toU64()]
     }
-    val d = c.idom[b.toU64()]
+    val d = c.idom[this.lb(b.toU64())]
     if (d == b) { return false }
     b = d
     steps = steps + 1u64
@@ -602,8 +623,8 @@ partial fun M.derefBefore(&this, addr: U32, off: U64, c: &Cfg, pre: U32): Bool {
 partial fun M.preheaderOf(&this, c: &Cfg, lp: &Loops, l: U32): U32 {
   val h = lp.header[l.toU64()].toU64()
   var pre = NONE
-  for (q in 0u64 until c.pCnt[h].toU64()) {
-    val p = c.preds[(c.pStart[h] + q.truncU32()).toU64()]
+  for (q in 0u64 until c.pCnt[this.lb(h)].toU64()) {
+    val p = c.preds[(c.pStart[this.lb(h)] + q.truncU32()).toU64()]
     if (!lp.contains(l, p)) { pre = p }
   }
   pre
@@ -616,17 +637,30 @@ partial fun M.licm(&mut this, f: U32): U64 {
   this.computeCfg(f, c)
   var lp = newLoops()
   this.findLoops(f, c, lp)
-  val nb = this.bFirst.len
+  val nb = this.nLocB(f)
   var moved = 0u64
+  // the blocks of the current loop (set for its body, cleared after it)
+  var inL = Buf<U8>.zeros(nb)
   var l = lp.header.len
   while (l > 0u64) {
     l = l - 1u64
     val lu = l.truncU32()
     val pre = this.preheaderOf(c, lp, lu)
     if (pre != NONE) {
-      var inL = Buf<U8>.zeros(nb)
       val s0 = lp.bodyStart[l].toU64()
-      for (k in 0u64 until lp.bodyCnt[l].toU64()) { inL[lp.body[s0 + k].toU64()] = 1u8 }
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) { inL[this.lb(lp.body[s0 + k].toU64())] = 1u8 }
+      // the body in RPO (instead of scanning every block of the function per loop)
+      var rk = Buf<U64>()
+      var rb = Buf<U64>()
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) {
+        val bb = lp.body[s0 + k]
+        val ri = c.rpoIdx[this.lb(bb.toU64())]
+        if (ri != NONE) {
+          rk.push(ri.toU64())
+          rb.push(bb.toU64())
+        }
+      }
+      sortKV(rk, rb)
       // memory effects of the loop: stores (their addresses) and calls
       var stores = Buf<U32>()
       var hasCall = false
@@ -644,9 +678,9 @@ partial fun M.licm(&mut this, f: U32): U64 {
       var again = true
       while (again) {
         again = false
-        for (r in 0u64 until c.rpo.len) {
-          val b = c.rpo[r]
-          if (inL[b.toU64()] == 1u8) {
+        for (r in 0u64 until rb.len) {
+          val b = rb[r].truncU32()
+          if (inL[this.lb(b.toU64())] == 1u8) {
             var i = this.bFirst[b.toU64()]
             while (i != NONE) {
               val nx = this.iNext[i.toU64()]
@@ -661,6 +695,7 @@ partial fun M.licm(&mut this, f: U32): U64 {
           }
         }
       }
+      for (k in 0u64 until lp.bodyCnt[l].toU64()) { inL[this.lb(lp.body[s0 + k].toU64())] = 0u8 }
     }
   }
   this.regs[R_LICM] = this.regs[R_LICM] + moved
@@ -684,7 +719,7 @@ partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>,
     val o = ops[k]
     if (o != NONE) {
       val ob = this.iBlk[o.toU64()]
-      if (ob != NONE && inL[ob.toU64()] == 1u8) { return false }
+      if (ob != NONE && inL[this.lb(ob.toU64())] == 1u8) { return false }
     }
   }
   if (isLoad) {

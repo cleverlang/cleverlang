@@ -200,6 +200,16 @@ partial fun M.writeNatIR(&this, out: &mut Buf<U8>, skipRt: Bool) {
     varLoc.push(cnt[f])
     cnt[f] = cnt[f] + 1u32
   }
+  // the variables of each function (CSR, ascending ids)
+  var vKey = Buf<U32>()
+  var vVal = Buf<U32>()
+  for (v in 0u64 until this.vTy.len) {
+    vKey.push(this.vFn[v])
+    vVal.push(v.truncU32())
+  }
+  var vStart = Buf<U32>()
+  var vList = Buf<U32>()
+  csrGroup(vKey, vVal, nf, vStart, vList)
   var printed = Buf<U8>.zeros(nf)
   for (f in 0u64 until nf) {
     if (this.fDefined[f] == 1u8 && !(skipRt && isRtName(this, f))) { printed[f] = 1u8 }
@@ -230,25 +240,24 @@ partial fun M.writeNatIR(&this, out: &mut Buf<U8>, skipRt: Bool) {
       out.push(10u8)
       this.writeFnHeader(out, f)
       out.append(b" {\n")
-      for (s in 0u64 until this.sFn.len) {
-        if (this.sFn[s].toU64() == f) {
-          out.append(b"  slot #")
-          appendU64(out, slotLoc[s].toU64())
-          out.append(b" size ")
-          appendU64(out, this.sSize[s])
-          out.append(b" align ")
-          appendU64(out, this.sAlign[s])
-          out.push(10u8)
-        }
+      val fslots = this.slotsOf(f.truncU32())
+      for (q in 0u64 until fslots.len) {
+        val s = fslots[q]
+        out.append(b"  slot #")
+        appendU64(out, slotLoc[s].toU64())
+        out.append(b" size ")
+        appendU64(out, this.sSize[s])
+        out.append(b" align ")
+        appendU64(out, this.sAlign[s])
+        out.push(10u8)
       }
-      for (v in 0u64 until this.vTy.len) {
-        if (this.vFn[v].toU64() == f) {
-          out.append(b"  var #")
-          appendU64(out, varLoc[v].toU64())
-          out.push(32u8)
-          tyName(out, this.vTy[v])
-          out.push(10u8)
-        }
+      for (q in vStart[f].toU64() until vStart[f + 1u64].toU64()) {
+        val v = vList[q].toU64()
+        out.append(b"  var #")
+        appendU64(out, varLoc[v].toU64())
+        out.push(32u8)
+        tyName(out, this.vTy[v])
+        out.push(10u8)
       }
       val bs = this.blocksOf(f.truncU32())
       for (k in 0u64 until bs.len) {
@@ -591,6 +600,8 @@ partial fun M.newBlockDetached(&mut this, f: U32): U32 {
   this.bNext.push(NONE)
   this.bDead.push(0u8)
   this.bLoopHint.push(0u32)
+  this.bLoc.push(this.fNB[f.toU64()])
+  this.fNB[f.toU64()] = this.fNB[f.toU64()] + 1u32
   b
 }
 partial fun M.linkBlock(&mut this, f: U32, b: U32) {
@@ -1091,9 +1102,7 @@ partial fun Np.body(&mut this, m: &mut M, f: U32) {
       if (this.kw(b"align")) { al = this.num(b"expected the slot alignment") }
       if (al == 0u64 || (al & (al - 1u64)) != 0u64 || al > 4096u64) { this.fail(b"slot alignment must be a power of two <= 4096") }
       this.smap.push(m.sFn.len.truncU32())
-      m.sFn.push(f)
-      m.sSize.push(sz)
-      m.sAlign.push(al)
+      val ns = m.newSlot(f, sz, al)
     } else if (this.kw(b"var")) {
       val v = this.hashNum()
       if (v != this.varmap.len) { this.fail(b"variables must be numbered 0, 1, 2, .. in order") }

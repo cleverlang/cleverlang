@@ -1,0 +1,487 @@
+package nat
+
+// =============================================================================================
+// Register allocation that scales: linear scan over live intervals, for functions with many
+// virtual registers (graph coloring, in mir.clvr, keeps every function below LS_VREGS).
+//
+// Everything here is O(N log N) or better in the number of instructions N, with memory
+// proportional to N plus the size of the live sets:
+//   1. liveness one variable at a time: each upward-exposed use is propagated backwards through
+//      the predecessors until the blocks that define the register (the work and the memory
+//      are the size of the live-out sets, not blocks x registers);
+//   2. live ranges block by block, backwards (Wimmer & Franz, "Linear Scan Register Allocation
+//      on SSA Form", CGO 2010, BuildIntervals, without SSA): a range per block a register is
+//      live in, a point for a dead definition. Positions: a use at instruction i is 2i, a def
+//      is 2i + 1, so an instruction may write the register of an operand it reads last;
+//   3. physical registers (argument / result registers, call and system-call clobbers, x86-64
+//      fixed operands) keep their exact ranges, sorted per register, and constrain the scan:
+//      a virtual register never takes a physical register that is live anywhere inside its
+//      interval (a binary search over that register's ranges);
+//   4. linear scan (Poletto & Sarkar, TOPLAS 1999) over intervals = the hull of each virtual
+//      register's ranges, sorted by start (radix sort), with copy hints and a spill choice by
+//      weight (uses and defs scaled by 8^loop depth) per unit of length; spilled registers are
+//      rewritten into short reload / store ranges (Mf.rewriteSpills) and the scan repeats.
+// =============================================================================================
+
+// functions with more virtual registers than this use the linear scan (graph coloring's
+// interference matrix is registers^2 bits, and its select loops are quadratic)
+const LS_VREGS: U64 = 3000u64
+
+const POS_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+// radix sort of 64-bit keys carrying a 64-bit payload (LSD, 8 bits per pass; passes whose digit
+// is the same in every key are skipped); stable
+partial fun sortKV(keys: &mut Buf<U64>, vals: &mut Buf<U64>) {
+  val n = keys.len
+  if (n < 2u64) { return }
+  var tk = Buf<U64>.zeros(n)
+  var tv = Buf<U64>.zeros(n)
+  var cnt = Buf<U64>.zeros(256u64)
+  var any = 0u64
+  var all = 0xFFFFFFFFFFFFFFFFu64
+  for (k in 0u64 until n) {
+    any = any | keys[k]
+    all = all & keys[k]
+  }
+  val varying = any ^ all
+  var inTmp = false
+  for (pass in 0u64 until 8u64) {
+    val sh = pass * 8u64
+    if (((varying >> sh) & 255u64) != 0u64) {
+      for (d in 0u64 until 256u64) { cnt[d] = 0u64 }
+      for (k in 0u64 until n) {
+        val x = if (inTmp) tk[k] else keys[k]
+        val d = (x >> sh) & 255u64
+        cnt[d] = cnt[d] + 1u64
+      }
+      var sum = 0u64
+      for (d in 0u64 until 256u64) {
+        val c = cnt[d]
+        cnt[d] = sum
+        sum = sum + c
+      }
+      for (k in 0u64 until n) {
+        if (inTmp) {
+          val x = tk[k]
+          val d = (x >> sh) & 255u64
+          keys[cnt[d]] = x
+          vals[cnt[d]] = tv[k]
+          cnt[d] = cnt[d] + 1u64
+        } else {
+          val x = keys[k]
+          val d = (x >> sh) & 255u64
+          tk[cnt[d]] = x
+          tv[cnt[d]] = vals[k]
+          cnt[d] = cnt[d] + 1u64
+        }
+      }
+      inTmp = !inTmp
+    }
+  }
+  if (inTmp) {
+    for (k in 0u64 until n) {
+      keys[k] = tk[k]
+      vals[k] = tv[k]
+    }
+  }
+}
+
+// predecessors of every block, compressed: preds of b are pList[pStart[b] .. pStart[b + 1]]
+partial fun Mf.predsCsr(&this, pStart: &mut Buf<U32>, pList: &mut Buf<U32>) {
+  val nb = this.bStart.len
+  var cnt = Buf<U32>.zeros(nb + 1u64)
+  var su = Buf<U32>()
+  var eFrom = Buf<U32>()
+  var eTo = Buf<U32>()
+  for (b in 0u64 until nb) {
+    this.succsOf(b, su)
+    for (k in 0u64 until su.len) {
+      val s = su[k].toU64()
+      if (s < nb) {
+        eFrom.push(b.truncU32())
+        eTo.push(su[k])
+        cnt[s] = cnt[s] + 1u32
+      }
+    }
+  }
+  pStart.clear()
+  var sum = 0u32
+  for (b in 0u64 until nb) {
+    pStart.push(sum)
+    sum = sum + cnt[b]
+  }
+  pStart.push(sum)
+  pList.clear()
+  for (k in 0u64 until sum.toU64()) { pList.push(0u32) }
+  var fill = Buf<U32>.zeros(nb)
+  for (k in 0u64 until eFrom.len) {
+    val t = eTo[k].toU64()
+    pList[(pStart[t] + fill[t]).toU64()] = eFrom[k]
+    fill[t] = fill[t] + 1u32
+  }
+}
+
+// group (key, value) pairs by key: values of key k are out[start[k] .. start[k + 1]]
+partial fun csrGroup(keys: &Buf<U32>, vals: &Buf<U32>, nk: U64, start: &mut Buf<U32>, out: &mut Buf<U32>) {
+  var cnt = Buf<U32>.zeros(nk + 1u64)
+  for (k in 0u64 until keys.len) { cnt[keys[k].toU64()] = cnt[keys[k].toU64()] + 1u32 }
+  start.clear()
+  var sum = 0u32
+  for (k in 0u64 until nk) {
+    start.push(sum)
+    sum = sum + cnt[k]
+  }
+  start.push(sum)
+  out.clear()
+  for (k in 0u64 until keys.len) { out.push(0u32) }
+  var fill = Buf<U32>.zeros(nk)
+  for (k in 0u64 until keys.len) {
+    val g = keys[k].toU64()
+    out[(start[g] + fill[g]).toU64()] = vals[k]
+    fill[g] = fill[g] + 1u32
+  }
+}
+
+// live-out sets of every block, compressed (registers live out of b: loList[loStart[b] ..
+// loStart[b + 1]]), computed one register at a time from its upward-exposed uses
+partial fun Mf.liveOutSparse(&this, loStart: &mut Buf<U32>, loList: &mut Buf<U32>) {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  // upward-exposed uses (register, block) and defining blocks (register, block)
+  var ueR = Buf<U32>()
+  var ueB = Buf<U32>()
+  var dfR = Buf<U32>()
+  var dfB = Buf<U32>()
+  var defStamp = Buf<U32>.zeros(nv)
+  var ueStamp = Buf<U32>.zeros(nv)
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  for (b in 0u64 until nb) {
+    val st = (b + 1u64).truncU32()
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      this.usesOf(i, us)
+      for (k in 0u64 until us.len) {
+        val r = us[k].toU64()
+        if (r < nv && defStamp[r] != st && ueStamp[r] != st) {
+          ueStamp[r] = st
+          ueR.push(us[k])
+          ueB.push(b.truncU32())
+        }
+      }
+      this.defsOf(i, ds)
+      for (k in 0u64 until ds.len) {
+        val r = ds[k].toU64()
+        if (r < nv && defStamp[r] != st) {
+          defStamp[r] = st
+          dfR.push(ds[k])
+          dfB.push(b.truncU32())
+        }
+      }
+    }
+  }
+  var ueStart = Buf<U32>()
+  var ueList = Buf<U32>()
+  csrGroup(ueR, ueB, nv, ueStart, ueList)
+  var dfStart = Buf<U32>()
+  var dfList = Buf<U32>()
+  csrGroup(dfR, dfB, nv, dfStart, dfList)
+  var pStart = Buf<U32>()
+  var pList = Buf<U32>()
+  this.predsCsr(pStart, pList)
+  // per register: a backward walk from its upward-exposed uses
+  var inSt = Buf<U32>.zeros(nb)
+  var outSt = Buf<U32>.zeros(nb)
+  var defSt = Buf<U32>.zeros(nb)
+  var work = Buf<U32>()
+  var loR = Buf<U32>()
+  var loB = Buf<U32>()
+  for (r in 0u64 until nv) {
+    val u0 = ueStart[r].toU64()
+    val u1 = ueStart[r + 1u64].toU64()
+    if (u1 > u0) {
+      val st = (r + 1u64).truncU32()
+      for (k in dfStart[r].toU64() until dfStart[r + 1u64].toU64()) { defSt[dfList[k].toU64()] = st }
+      work.clear()
+      for (k in u0 until u1) {
+        val b = ueList[k].toU64()
+        if (inSt[b] != st) {
+          inSt[b] = st
+          work.push(ueList[k])
+        }
+      }
+      while (work.len > 0u64) {
+        val b = work[work.len - 1u64].toU64()
+        work.pop()
+        for (q in pStart[b].toU64() until pStart[b + 1u64].toU64()) {
+          val p = pList[q].toU64()
+          if (outSt[p] != st) {
+            outSt[p] = st
+            loR.push(r.truncU32())
+            loB.push(pList[q])
+            if (defSt[p] != st && inSt[p] != st) {
+              inSt[p] = st
+              work.push(pList[q])
+            }
+          }
+        }
+      }
+    }
+  }
+  csrGroup(loB, loR, nb, loStart, loList)
+}
+
+// may physical register r (sorted ranges prS/prE of r between pStart[r] and pStart[r + 1],
+// prefix maxima of the ends in prMax) be live anywhere in [s, e]?
+partial fun physBusy(pStart: &Buf<U32>, prS: &Buf<U64>, prMax: &Buf<U64>, r: U64, s: U64, e: U64): Bool {
+  val lo0 = pStart[r].toU64()
+  val hi0 = pStart[r + 1u64].toU64()
+  if (lo0 == hi0) { return false }
+  // the last range with start <= e
+  var lo = lo0
+  var hi = hi0
+  while (lo < hi) {
+    val mid = (lo + hi) / 2u64
+    if (prS[mid] <= e) { lo = mid + 1u64 } else { hi = mid }
+  }
+  if (lo == lo0) { return false }
+  prMax[lo - 1u64] >= s
+}
+
+// linear-scan allocation of every virtual register; spilled ones go to `spilled`; colors in
+// this.color (physical registers map to themselves)
+partial fun Mf.linearScan(&mut this, spilled: &mut Buf<U32>): U64 {
+  val nb = this.bStart.len
+  val nv = this.vClass.len
+  var loStart = Buf<U32>()
+  var loList = Buf<U32>()
+  this.liveOutSparse(loStart, loList)
+  // ---- intervals: hulls of the virtual registers, exact ranges of the physical ones ----
+  var hs = Buf<U64>()
+  var he = Buf<U64>()
+  for (v in 0u64 until nv) {
+    hs.push(POS_NONE)
+    he.push(0u64)
+  }
+  var cost = Buf<U64>.zeros(nv)
+  var phR = Buf<U32>()
+  var phS = Buf<U64>()
+  var phE = Buf<U64>()
+  var openEnd = Buf<U64>()
+  for (v in 0u64 until nv) { openEnd.push(POS_NONE) }
+  var openList = Buf<U32>()
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  for (b in 0u64 until nb) {
+    val bs = this.bStart[b].toU64()
+    val be = this.bEnd[b].toU64()
+    var wgt = 1u64
+    for (d in 0u64 until this.bDepth[b].toU64()) { if (wgt < 1000000u64) { wgt = wgt * 8u64 } }
+    openList.clear()
+    if (be > bs) {
+      for (k in loStart[b].toU64() until loStart[b + 1u64].toU64()) {
+        val r = loList[k].toU64()
+        openEnd[r] = 2u64 * be - 1u64
+        openList.push(loList[k])
+      }
+    }
+    var i = be
+    while (i > bs) {
+      i = i - 1u64
+      this.defsOf(i, ds)
+      this.usesOf(i, us)
+      val dp = 2u64 * i + 1u64
+      for (k in 0u64 until ds.len) {
+        val d = ds[k].toU64()
+        if (d < nv) {
+          val e = if (openEnd[d] != POS_NONE) openEnd[d] else dp
+          openEnd[d] = POS_NONE
+          if (d < RG_FIRSTV.toU64()) {
+            phR.push(ds[k])
+            phS.push(dp)
+            phE.push(e)
+          } else {
+            if (dp < hs[d]) { hs[d] = dp }
+            if (e > he[d]) { he[d] = e }
+            cost[d] = cost[d] +% wgt
+          }
+        }
+      }
+      for (k in 0u64 until us.len) {
+        val u = us[k].toU64()
+        if (u < nv) {
+          if (openEnd[u] == POS_NONE) {
+            openEnd[u] = 2u64 * i
+            openList.push(us[k])
+          }
+          if (u >= RG_FIRSTV.toU64()) { cost[u] = cost[u] +% wgt }
+        }
+      }
+    }
+    for (k in 0u64 until openList.len) {
+      val r = openList[k].toU64()
+      if (openEnd[r] != POS_NONE) {
+        val s = 2u64 * bs
+        val e = openEnd[r]
+        openEnd[r] = POS_NONE
+        if (r < RG_FIRSTV.toU64()) {
+          phR.push(openList[k])
+          phS.push(s)
+          phE.push(e)
+        } else {
+          if (s < hs[r]) { hs[r] = s }
+          if (e > he[r]) { he[r] = e }
+        }
+      }
+    }
+  }
+  // physical ranges sorted by (register, start); prefix maxima of the ends per register
+  var pk = Buf<U64>()
+  var pe = Buf<U64>()
+  var cnt = Buf<U32>.zeros(RG_FIRSTV.toU64())
+  for (k in 0u64 until phR.len) {
+    pk.push((phR[k].toU64() << 58u64) | phS[k])
+    pe.push(phE[k])
+    cnt[phR[k].toU64()] = cnt[phR[k].toU64()] + 1u32
+  }
+  sortKV(pk, pe)
+  var pStart = Buf<U32>.zeros(RG_FIRSTV.toU64() + 1u64)
+  var prS = Buf<U64>()
+  var prMax = Buf<U64>()
+  var sum = 0u32
+  for (r in 0u64 until RG_FIRSTV.toU64()) {
+    pStart[r] = sum
+    sum = sum + cnt[r]
+  }
+  pStart[RG_FIRSTV.toU64()] = sum
+  for (r in 0u64 until RG_FIRSTV.toU64()) {
+    var mx = 0u64
+    for (k in pStart[r].toU64() until pStart[r + 1u64].toU64()) {
+      prS.push(pk[k] & 0x3FFFFFFFFFFFFFFu64)
+      if (pe[k] > mx) { mx = pe[k] }
+      prMax.push(mx)
+    }
+  }
+  // ---- copy hints: the other side of each register-to-register move ----
+  var hint = Buf<U32>()
+  for (v in 0u64 until nv) { hint.push(NONE) }
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mShape[i] == SH_MOV && this.mD[i] != NONE && this.mA[i] != NONE) {
+      val d = this.mD[i]
+      val a = this.mA[i]
+      if (d.toU64() < nv && a.toU64() < nv && this.vClass[d.toU64()] == this.vClass[a.toU64()]) {
+        if (d >= RG_FIRSTV && hint[d.toU64()] == NONE) { hint[d.toU64()] = a }
+        if (a >= RG_FIRSTV && hint[a.toU64()] == NONE) { hint[a.toU64()] = d }
+      }
+    }
+  }
+  // ---- the scan ----
+  var keys = Buf<U64>()
+  var kv = Buf<U64>()
+  for (v in RG_FIRSTV.toU64() until nv) {
+    if (hs[v] != POS_NONE) {
+      keys.push(hs[v])
+      kv.push(v)
+    }
+  }
+  sortKV(keys, kv)
+  this.color.clear()
+  for (v in 0u64 until nv) { this.color.push(if (v < RG_FIRSTV.toU64()) v.truncU32() else NONE) }
+  var busy = Buf<U32>()          // active interval holding each physical register (NONE: free)
+  for (r in 0u64 until RG_FIRSTV.toU64()) { busy.push(NONE) }
+  var act = Buf<U32>()           // active virtual registers
+  var nspill = 0u64
+  for (q in 0u64 until keys.len) {
+    val v = kv[q].truncU32()
+    val vi = v.toU64()
+    val s = hs[vi]
+    val e = he[vi]
+    val cls = this.vClass[vi]
+    // expire
+    var k = 0u64
+    while (k < act.len) {
+      val x = act[k].toU64()
+      if (he[x] < s) {
+        busy[this.color[x].toU64()] = NONE
+        act[k] = act[act.len - 1u64]
+        act.pop()
+      } else { k = k + 1u64 }
+    }
+    var chosen = NONE
+    // the hint: a physical register, or the register of an already colored copy partner
+    val h = hint[vi]
+    if (h != NONE) {
+      val hc = this.color[h.toU64()]
+      if (hc != NONE && this.isAllocatable(hc) && busy[hc.toU64()] == NONE && !physBusy(pStart, prS, prMax, hc.toU64(), s, e)) { chosen = hc }
+    }
+    if (chosen == NONE) {
+      for (j in 0u64 until this.ordLen(cls)) {
+        val r = this.ordAt(cls, j)
+        if (chosen == NONE && busy[r.toU64()] == NONE && !physBusy(pStart, prS, prMax, r.toU64(), s, e)) { chosen = r }
+      }
+    }
+    if (chosen == NONE) {
+      // spill the cheapest of v and the active intervals whose register v could take
+      val myW = if (this.vNoSpill[vi] == 1u8) 0xFFFFFFFFFFFFFFFFu64 else (if (this.vRemat[vi] == 1u8) cost[vi] / 4u64 else cost[vi]) *% 1024u64 / (e - s + 1u64)
+      var victim = NONE
+      var vw = myW
+      for (j in 0u64 until act.len) {
+        val x = act[j].toU64()
+        val r = this.color[x]
+        if (this.vClass[x] == cls && this.vNoSpill[x] == 0u8 && !physBusy(pStart, prS, prMax, r.toU64(), s, e)) {
+          val xw = (if (this.vRemat[x] == 1u8) cost[x] / 4u64 else cost[x]) *% 1024u64 / (he[x] - hs[x] + 1u64)
+          if (xw < vw || (victim == NONE && this.vNoSpill[vi] == 1u8)) {
+            vw = xw
+            victim = act[j]
+          }
+        }
+      }
+      if (victim == NONE) {
+        if (this.vNoSpill[vi] == 1u8) { return 0xFFFFFFFFFFFFFFFFu64 }
+        spilled.push(v)
+        nspill = nspill + 1u64
+      } else {
+        val x = victim.toU64()
+        val r = this.color[x]
+        this.color[x] = NONE
+        spilled.push(victim)
+        nspill = nspill + 1u64
+        var j = 0u64
+        while (j < act.len) {
+          if (act[j] == victim) {
+            act[j] = act[act.len - 1u64]
+            act.pop()
+          } else { j = j + 1u64 }
+        }
+        busy[r.toU64()] = NONE
+        chosen = r
+      }
+    }
+    if (chosen != NONE) {
+      this.color[vi] = chosen
+      busy[chosen.toU64()] = v
+      act.push(v)
+    }
+  }
+  nspill
+}
+
+// the linear-scan allocator: scan, spill, rewrite, repeat; then replace registers by colors
+partial fun Mf.allocateLinear(&mut this): Bool {
+  var rounds = 0u64
+  while (rounds < 16u64) {
+    rounds = rounds + 1u64
+    var spilled = Buf<U32>()
+    val ns = this.linearScan(spilled)
+    this.regs[MR_ROUNDS] = rounds
+    if (ns == 0xFFFFFFFFFFFFFFFFu64) { return false }
+    if (ns == 0u64) {
+      this.applyColors()
+      return true
+    }
+    this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + ns
+    var ident = Buf<U32>()
+    for (v in 0u64 until this.vClass.len) { ident.push(v.truncU32()) }
+    this.rewriteSpills(spilled, ident)
+  }
+  false
+}

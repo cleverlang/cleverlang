@@ -5,14 +5,18 @@ rt/natrt.clvr is linked automatically) and run; stdout must equal NAME.expect.
   x64: -O2 static ELF, run in an amd64 container (docker --platform linux/amd64)
 Optional per test: NAME.args (command-line arguments), NAME.ulp (float lines `f64:0x..` may differ
 by up to that many units in the last place), NAME.env (`KEY=VALUE` lines added to the environment).
-Usage: test_bridge.py [--target a64|x64|all] [NAME ...]"""
+--flags "..." adds compile-ir flags to every build (e.g. --flags=--linear-scan: every function through
+the linear-scan register allocator).
+Usage: test_bridge.py [--target a64|x64|all] [--flags F] [NAME ...]"""
 import os, sys, subprocess, argparse, glob, shlex, struct, tempfile
 
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser()
 ap.add_argument('--target', default='all')
+ap.add_argument('--flags', default='')
 ap.add_argument('only', nargs='*')
 args = ap.parse_args()
+extra = shlex.split(args.flags)
 nat = os.path.join(here, 'bin/clever-nat')
 work = tempfile.mkdtemp(prefix='natbridge-')
 # generated tests (scripts/gen_bridge.py) live in the work directory
@@ -65,7 +69,7 @@ if args.target in ('a64', 'all'):
         argv = shlex.split(rd(name, '.args') or '')
         for mode, flags in (('a64 -O2', ['-O2']), ('a64 -O0', ['-O0']), ('a64 long-br', ['-O2', '--long-branches'])):
             exe = os.path.join(work, name + '_' + mode.replace(' ', '_'))
-            r = subprocess.run([nat, 'compile-ir', os.path.join(src[name], name + '.natir'), '-o', exe] + flags,
+            r = subprocess.run([nat, 'compile-ir', os.path.join(src[name], name + '.natir'), '-o', exe] + flags + extra,
                                capture_output=True, text=True)
             if r.returncode != 0:
                 record(name, mode, False, 'compile: ' + (r.stderr or r.stdout).strip()[:200]); continue
@@ -83,7 +87,7 @@ if args.target in ('x64', 'all'):
         fh.write('cd /w\n')
         for name in tests:
             exe = os.path.join(xdir, name)
-            r = subprocess.run([nat, 'compile-ir', os.path.join(src[name], name + '.natir'), '-o', exe, '--target', 'x64'],
+            r = subprocess.run([nat, 'compile-ir', os.path.join(src[name], name + '.natir'), '-o', exe, '--target', 'x64'] + extra,
                                capture_output=True, text=True)
             if r.returncode != 0:
                 record(name, 'x64 -O2', False, 'compile: ' + (r.stderr or r.stdout).strip()[:200]); continue

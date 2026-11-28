@@ -168,6 +168,8 @@ const R_BCE: U64 = 12u64
 const R_AVX2: U64 = 13u64
 const R_PASSMASK: U64 = 14u64   // optimizer passes enabled (bits; debugging)
 const R_LONGBR: U64 = 15u64     // force long conditional branches (testing branch relaxation)
+const R_FORCELS: U64 = 16u64    // allocate every function with the linear scan (testing)
+const R_LSVREGS: U64 = 17u64    // linear scan above this many virtual registers (0: LS_VREGS)
 const R_COUNT: U64 = 24u64
 
 data M(
@@ -214,7 +216,24 @@ data M(
   val symOff: Buf<U32>,
   val symLen: Buf<U32>,
   val errs: Bytes,
-  val log: Bytes
+  val log: Bytes,
+  // per-function local numbers (passes size their per-instruction / per-block arrays by the
+  // function, not by the module): instruction i of function iLocF[i] is number iLoc[i] there,
+  // block b is number bLoc[b] of its function; fNI / fNB count the numbers handed out. A
+  // number is given when an instruction first enters a block of a function and is never
+  // reused, so an instruction created during a pass is numbered after every older one
+  val iLoc: Buf<U32>,
+  val iLocF: Buf<U32>,
+  val bLoc: Buf<U32>,
+  val fNI: Buf<U32>,
+  val fNB: Buf<U32>,
+  // the stack slots of each function, in creation order: a chain fSlot0 -> sNext -> .. ->
+  // fSlotN; sLoc[s] = the slot's number within its function (fNS: how many)
+  val sLoc: Buf<U32>,
+  val sNext: Buf<U32>,
+  val fSlot0: Buf<U32>,
+  val fSlotN: Buf<U32>,
+  val fNS: Buf<U32>
 )
 
 partial fun newM(): M {
@@ -225,7 +244,8 @@ partial fun newM(): M {
     Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
     Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes(), Buf<U64>(),
     Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U32>(), Buf<U32>(),
-    Bytes(), Bytes())
+    Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
   m.lst.push(0u32)   // list 0 is the empty list
   m
 }
@@ -332,7 +352,38 @@ partial fun M.newFn(&mut this, name: &Bytes, ret: U8, pars: &Buf<U32>): U32 {
   this.fFlags.push(0u64)
   this.fCost.push(0u32)
   this.fDefined.push(0u8)
+  this.fNI.push(0u32)
+  this.fNB.push(0u32)
+  this.fSlot0.push(NONE)
+  this.fSlotN.push(NONE)
+  this.fNS.push(0u32)
   f
+}
+
+// a new stack slot of f (size bytes, alignment al); its id
+partial fun M.newSlot(&mut this, f: U32, size: U64, al: U64): U64 {
+  val s = this.sFn.len
+  this.sFn.push(f)
+  this.sSize.push(size)
+  this.sAlign.push(al)
+  val fi = f.toU64()
+  this.sLoc.push(this.fNS[fi])
+  this.fNS[fi] = this.fNS[fi] + 1u32
+  this.sNext.push(NONE)
+  if (this.fSlotN[fi] == NONE) { this.fSlot0[fi] = s.truncU32() } else { this.sNext[this.fSlotN[fi].toU64()] = s.truncU32() }
+  this.fSlotN[fi] = s.truncU32()
+  s
+}
+
+// the slots of f in creation order (ascending ids)
+partial fun M.slotsOf(&this, f: U32): Buf<U64> {
+  var r = Buf<U64>()
+  var s = this.fSlot0[f.toU64()]
+  while (s != NONE) {
+    r.push(s.toU64())
+    s = this.sNext[s.toU64()]
+  }
+  r
 }
 
 partial fun M.findFn(&this, name: &Bytes): U32 {
@@ -356,6 +407,8 @@ partial fun M.newBlock(&mut this, f: U32): U32 {
   this.bNext.push(NONE)
   this.bDead.push(0u8)
   this.bLoopHint.push(0u32)
+  this.bLoc.push(this.fNB[f.toU64()])
+  this.fNB[f.toU64()] = this.fNB[f.toU64()] + 1u32
   val fi = f.toU64()
   if (this.fEntry[fi] == NONE) {
     this.fEntry[fi] = b
@@ -390,14 +443,33 @@ partial fun M.mkInst(&mut this, op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64
   this.iBlk.push(NONE)
   this.iPrev.push(NONE)
   this.iNext.push(NONE)
+  this.iLoc.push(NONE)
+  this.iLocF.push(NONE)
   i
 }
+
+// give instruction i a local number in the function of block b (unless it has one there)
+partial fun M.locate(&mut this, i: U64, b: U32) {
+  val f = this.bFn[b.toU64()]
+  if (this.iLocF[i] != f) {
+    this.iLoc[i] = this.fNI[f.toU64()]
+    this.fNI[f.toU64()] = this.fNI[f.toU64()] + 1u32
+    this.iLocF[i] = f
+  }
+}
+
+// the local number of instruction i / block b, and how many f has handed out (array sizes)
+partial fun M.li(&this, i: U64): U64 = this.iLoc[i].toU64()
+partial fun M.lb(&this, b: U64): U64 = this.bLoc[b].toU64()
+partial fun M.nLoc(&this, f: U32): U64 = this.fNI[f.toU64()].toU64()
+partial fun M.nLocB(&this, f: U32): U64 = this.fNB[f.toU64()].toU64()
 
 // append instruction i at the end of block b
 partial fun M.append(&mut this, b: U32, i: U32) {
   val bi = b.toU64()
   val ii = i.toU64()
   this.iBlk[ii] = b
+  this.locate(ii, b)
   this.iPrev[ii] = this.bLast[bi]
   this.iNext[ii] = NONE
   if (this.bLast[bi] == NONE) { this.bFirst[bi] = i } else { this.iNext[this.bLast[bi].toU64()] = i }
@@ -410,6 +482,7 @@ partial fun M.insertBefore(&mut this, at: U32, i: U32) {
   val ii = i.toU64()
   val b = this.iBlk[ai]
   this.iBlk[ii] = b
+  this.locate(ii, b)
   val p = this.iPrev[ai]
   this.iPrev[ii] = p
   this.iNext[ii] = at
@@ -577,17 +650,63 @@ partial fun M.replaceAllUses(&mut this, f: U32, old: U32, nw: U32) {
   }
 }
 
-// use counts of every instruction of f (indexed by instruction id)
+// ---- deferred replacement (forwarding) for passes that replace many values ----
+// replaceAllUses scans the whole function, so calling it once per rewrite is quadratic. A pass
+// instead records old -> new in a forwarding table (indexed by local number), forwards the
+// operands of each instruction when it reaches it (fwdOperands: chains are followed), and
+// forwards the whole function once at the end (fwdFinish): O(n) per pass.
+// (entries hold the new value + 1; 0: not replaced, so a fresh table is zero-filled memory)
+partial fun M.fwdNew(&this, f: U32): Buf<U32> = Buf<U32>.zeros(this.nLoc(f))
+partial fun M.fwdSet(&this, fw: &mut Buf<U32>, old: U32, nw: U32) {
+  val l = this.li(old.toU64())
+  while (fw.len <= l) { fw.push(0u32) }
+  fw[l] = nw + 1u32
+}
+// the value v stands for now (v itself when it was not replaced)
+partial fun M.fwdGet(&this, fw: &Buf<U32>, v: U32): U32 {
+  var r = v
+  var steps = 0u64
+  while (r != NONE && this.iLoc[r.toU64()] != NONE && this.li(r.toU64()) < fw.len && fw[this.li(r.toU64())] != 0u32) {
+    r = fw[this.li(r.toU64())] - 1u32
+    steps = steps + 1u64
+    if (steps > fw.len) { return r }   // (a cycle cannot arise: operands are forwarded first)
+  }
+  r
+}
+partial fun M.fwdOperands(&mut this, fw: &Buf<U32>, i: U32) {
+  val ops = this.operands(i)
+  for (k in 0u64 until ops.len) {
+    val o = ops[k]
+    if (o != NONE) {
+      val r = this.fwdGet(fw, o)
+      if (r != o) { this.replaceIn(i, o, r) }
+    }
+  }
+}
+partial fun M.fwdFinish(&mut this, f: U32, fw: &Buf<U32>) {
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      this.fwdOperands(fw, i)
+      i = this.iNext[i.toU64()]
+    }
+  }
+}
+
+// use counts of every instruction of f (indexed by local number, M.li)
 partial fun M.useCounts(&this, f: U32): Buf<U32> {
-  var uses = Buf<U32>.zeros(this.iOp.len)
+  var uses = Buf<U32>.zeros(this.nLoc(f))
   val bs = this.blocksOf(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
       val ops = this.operands(i)
       for (j in 0u64 until ops.len) {
-        val o = ops[j].toU64()
-        if (ops[j] != NONE) { uses[o] = uses[o] +% 1u32 }
+        if (ops[j] != NONE) {
+          val o = this.li(ops[j].toU64())
+          uses[o] = uses[o] +% 1u32
+        }
       }
       i = this.iNext[i.toU64()]
     }

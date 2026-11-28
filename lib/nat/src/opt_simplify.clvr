@@ -86,6 +86,8 @@ partial fun M.cv(&this, v: U32): U64 = this.iImm[v.toU64()]
 partial fun M.simplify(&mut this, f: U32): U64 {
   var n = 0u64
   val bs = this.blocksOf(f)
+  val cons = this.isRtFn(f) || (this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64
+  var fw = this.fwdNew(f)
   for (k in 0u64 until bs.len) {
     // dead-store elimination for same-block stores to the exact same stack slot + constant offset
     var stSlot = Buf<U64>()
@@ -95,12 +97,22 @@ partial fun M.simplify(&mut this, f: U32): U64 {
     while (i != NONE) {
       val nx = this.iNext[i.toU64()]
       val ii = i.toU64()
+      this.fwdOperands(fw, i)
       val op = this.iOp[ii]
       if (isCallOp(op)) {
         stSlot.clear(); stOff.clear(); stInst.clear()
       } else if (op == O_LOAD) {
+        // a load that may read a pending store keeps it. The decision of M.mayAlias between the
+        // load's address and a slot, made once per load: in `mayalias` and runtime functions,
+        // and for an address whose root is not a known object (or is a writable global), every
+        // slot; a slot root, that slot; a parameter / global / loaded pointer / allocation, none
         val r = this.rootOf(this.iA[ii])
-        if (this.iOp[r.toU64()] == O_SLOTADDR) {
+        val ro = this.iOp[r.toU64()]
+        val known = ro == O_PARAM || ro == O_SLOTADDR || ro == O_LOAD || (ro == O_GADDR && !this.isMutGlobal(r)) ||
+          (ro == O_CALL && (this.fFlags[this.iImm[r.toU64()]] & FF_ALLOC) != 0u64)
+        if (cons || !known) {
+          stSlot.clear(); stOff.clear(); stInst.clear()
+        } else if (ro == O_SLOTADDR) {
           val rsl = this.iImm[r.toU64()]
           for (q in 0u64 until stSlot.len) { if (stSlot[q] == rsl) { stSlot[q] = 0xFFFFFFFFFFFFFFFFu64 } }
         }
@@ -136,7 +148,7 @@ partial fun M.simplify(&mut this, f: U32): U64 {
         val r = this.simplifyInst(f, i)
         if (r != NONE) {
           if (r != i) {
-            this.replaceAllUses(f, i, r)
+            this.fwdSet(fw, i, r)
             this.remove(i)
           }
           n = n + 1u64
@@ -145,6 +157,7 @@ partial fun M.simplify(&mut this, f: U32): U64 {
       i = nx
     }
   }
+  this.fwdFinish(f, fw)
   this.regs[R_SR] = this.regs[R_SR] + n
   n
 }
@@ -248,6 +261,8 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       this.iB[ii] = __v103
       return i
     }
+    // d >= 2^(w-1): the quotient is 0 or 1 (and magicU would need 2^w)
+    if ((t == T_I64 || t == T_I32) && (bv >> (tyBits(t) - 1u64)) != 0u64) { return this.divTop(i, a, b, t) }
     if (t == T_I64 || t == T_I32) { return this.magicDiv(i, a, bv, t) }
   }
   if (op == O_UREM && bc && bv != 0u64) {
@@ -260,7 +275,7 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
     }
     if (t == T_I64 || t == T_I32) {
       // x - (x / d) * d
-      val q = this.magicDiv(i, a, bv, t)
+      val q = if ((bv >> (tyBits(t) - 1u64)) != 0u64) this.divTop(i, a, b, t) else this.magicDiv(i, a, bv, t)
       val dc = this.before(i, O_CONST, t, NONE, NONE, bv)
       val p = this.before(i, O_MUL, t, q, dc, 0u64)
       return this.before(i, O_SUB, t, a, p, 0u64)
@@ -322,9 +337,11 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
       var x3 = NONE; var o3 = 0u64; val p3 = this.byteAddrParts(l3, x3, o3)
       if (p0 == p1 && p0 == p2 && p0 == p3 && x0 == x1 && x0 == x2 && x0 == x3 &&
           o1 == o0 + 1u64 && o2 == o0 + 2u64 && o3 == o0 + 3u64) {
-        // verify no intervening store or call between l0 and i
+        // verify no store or call between the first of the four loads and i (the fused load
+        // reads memory at i)
         var safe = true
-        var sc = l0
+        var sc = this.bFirst[blk.toU64()]
+        while (sc != NONE && sc != l0 && sc != l1 && sc != l2 && sc != l3) { sc = this.iNext[sc.toU64()] }
         while (sc != NONE && sc != i && safe) {
           val sop = this.iOp[sc.toU64()]
           if (sop == O_STORE || isCallOp(sop)) { safe = false }
@@ -346,6 +363,12 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
     return i
   }
   NONE
+}
+
+// x / d for a constant d >= 2^(w-1): zext(x >= d)
+partial fun M.divTop(&mut this, at: U32, x: U32, d: U32, t: U8): U32 {
+  val c = this.before(at, O_ICMP, T_I1, x, d, CC_UGE)
+  this.before(at, O_ZEXT, t, c, NONE, 0u64)
 }
 
 // x / d for a constant d: a multiply-high and shifts
@@ -399,7 +422,11 @@ partial fun gvnHash(op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64): U64 {
   h = (h ^ b.toU64()) *% 0x100000001b3u64
   h = (h ^ c.toU64()) *% 0x100000001b3u64
   h = (h ^ imm) *% 0x100000001b3u64
-  h
+  // finalize: the table takes the low bits, and a multiply only carries low bits upwards (a
+  // load's memory generation and block sit in high bits of imm), so fold the high bits down
+  h = h ^ (h >> 32u64)
+  h = h *% 0xd6e8feb86659fd93u64
+  h ^ (h >> 32u64)
 }
 
 partial fun isCommut(op: U8): Bool =
@@ -411,13 +438,13 @@ partial fun M.gvn(&mut this, f: U32): U64 {
   this.computeCfg(f, c)
   // open-addressing table: at least 4 slots per instruction of f (large functions stay O(n))
   val ni = this.instCount(f)
-  var cap = 1u64 << 16u64
+  var cap = 64u64
   while (cap < 4u64 * ni && cap < (1u64 << 26u64)) { cap = cap * 2u64 }
   var tab = Buf<U32>()
   for (k in 0u64 until cap) { tab.push(NONE) }
   var undo = Buf<U64>()   // slots filled (to clear on leaving a block)
   var repl = Buf<U32>()
-  for (q in 0u64 until this.iOp.len) { repl.push(NONE) }
+  for (q in 0u64 until this.nLoc(f)) { repl.push(NONE) }
   var removed = 0u64
   var stB = Buf<U32>()
   var stMark = Buf<U64>()
@@ -445,8 +472,8 @@ partial fun M.gvn(&mut this, f: U32): U64 {
         val ops = this.operands(i)
         for (k in 0u64 until ops.len) {
           val o = ops[k]
-          if (o != NONE && o.toU64() < repl.len && repl[o.toU64()] != NONE) {
-            val r = repl[o.toU64()]
+          if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != NONE) {
+            val r = repl[this.li(o.toU64())]
             this.replaceIn(i, o, r)
           }
         }
@@ -489,7 +516,7 @@ partial fun M.gvn(&mut this, f: U32): U64 {
             }
           }
           if (found != NONE) {
-            if (!isTrap) { repl[ii] = found }
+            if (!isTrap) { repl[this.li(ii)] = found }
             this.remove(i)
             removed = removed + 1u64
           } else if (probes < cap) {
@@ -501,10 +528,10 @@ partial fun M.gvn(&mut this, f: U32): U64 {
         i = nx
       }
       val bi = b.toU64()
-      var kk = c.kidCnt[bi].toU64()
+      var kk = c.kidCnt[this.lb(bi)].toU64()
       while (kk > 0u64) {
         kk = kk - 1u64
-        stB.push(c.kids[(c.kidStart[bi] + kk.truncU32()).toU64()])
+        stB.push(c.kids[(c.kidStart[this.lb(bi)] + kk.truncU32()).toU64()])
         stMark.push(0xFFFFFFFFFFFFFFFFu64)
       }
     }
@@ -517,9 +544,9 @@ partial fun M.gvn(&mut this, f: U32): U64 {
       val ops = this.operands(i)
       for (q in 0u64 until ops.len) {
         var o = ops[q]
-        if (o != NONE && o.toU64() < repl.len && repl[o.toU64()] != NONE) {
-          var r = repl[o.toU64()]
-          while (r.toU64() < repl.len && repl[r.toU64()] != NONE) { r = repl[r.toU64()] }
+        if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != NONE) {
+          var r = repl[this.li(o.toU64())]
+          while (this.li(r.toU64()) < repl.len && repl[this.li(r.toU64())] != NONE) { r = repl[this.li(r.toU64())] }
           this.replaceIn(i, o, r)
         }
       }

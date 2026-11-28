@@ -54,6 +54,12 @@ bin/clever-nat emit-ir F.clvr [-o OUT.natir] [--harness] [--target a64|x64]   # 
 - Pointers are `i64`.
 - Integer arithmetic wraps modulo 2^N.
 - A value narrower than 64 bits is kept zero-extended in its register.
+- **Shift amounts must be less than the width.** `shl` / `lshr` / `ashr` of an `iN` by `N` or
+  more give an unspecified value (the constant folder and the two targets disagree). Rotates
+  take the amount modulo `N`. A producer that cannot prove the bound must check it, as
+  CleverLang does with `trapif #3`.
+- `udiv` / `urem` / `sdiv` / `srem` by zero, and `sdiv` / `srem` of the most negative value by
+  -1, are unspecified (x86-64 faults); check with `trapif #2` / `#1`.
 
 ## 3. Module grammar
 

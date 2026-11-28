@@ -14,7 +14,8 @@ import natenc.*
 // (Briggs for virtual pairs, George for virtual/physical pairs); simplify/select with optimistic
 // coloring, biased toward copy partners; actual spills get stack slots and are rewritten into
 // short live ranges (load before use, store after def, or rematerialized constants), then the
-// whole process repeats.
+// whole process repeats. Functions with more than LS_VREGS virtual registers use the linear scan
+// of regalloc.clvr instead (O(N log N) time, memory proportional to the live sets).
 // =============================================================================================
 
 const SH_DEF: U8 = 1u8     // def mD; uses mA, mB, mC
@@ -79,7 +80,12 @@ const MR_MOVOP: U64 = 10u64
 const MR_FMOVOP: U64 = 11u64
 const MR_FORCEFRAME: U64 = 12u64  // needs a frame pointer (parameters passed on the stack)
 const MR_OUTARGS: U64 = 13u64     // bytes of the outgoing argument area at the bottom of the frame
-const MR_COUNT: U64 = 16u64
+// 14: x86-64 carry chains fused (isel_x64), 15: instruction selection failure code
+const MR_LINEAR: U64 = 17u64      // allocated by the linear scan (regalloc.clvr)
+const MR_MAXV: U64 = 18u64        // virtual registers before allocation
+const MR_FORCELS: U64 = 19u64     // use the linear scan whatever the size (--linear-scan)
+const MR_LSVREGS: U64 = 20u64     // --ls-vregs N (0: LS_VREGS)
+const MR_COUNT: U64 = 21u64
 
 partial fun newMf(): Mf {
   var regs = Buf<U64>()
@@ -288,8 +294,7 @@ partial fun Mf.buildGraph(&this, g: &mut Ig) {
   g.n.clear()
   g.n.push(nv)
   g.n.push(words)
-  g.adj.clear()
-  for (k in 0u64 until nv * words) { g.adj.push(0u64) }
+  g.adj = Buf<U64>.zeros(nv * words)
   g.deg.clear()
   g.alias.clear()
   g.cost.clear()
@@ -305,6 +310,9 @@ partial fun Mf.buildGraph(&this, g: &mut Ig) {
   g.mvW.clear()
   var liveOut = Buf<U64>()
   this.liveness(liveOut, words)
+  // the registers of class 1 (floating point / vector), as a bit set: edges join one class
+  var fcls = Buf<U64>.zeros(words)
+  for (v in 0u64 until nv) { if (this.vClass[v] == 1u8) { bsSet(fcls, 0u64, v) } }
   var live = Buf<U64>.zeros(words)
   var ds = Buf<U32>()
   var us = Buf<U32>()
@@ -342,14 +350,28 @@ partial fun Mf.buildGraph(&this, g: &mut Ig) {
         bsSet(live, 0u64, d.toU64())
         g.cost[d.toU64()] = g.cost[d.toU64()] +% wgt
       }
-      for (k in 0u64 until ds.len) {
-        val d = ds[k]
-        for (w in 0u64 until words) {
-          var x = live[w]
-          while (x != 0u64) {
-            val bit = ctz(x)
-            x = dropLowest(x)
-            g.addEdge(d, (w * 64u64 + bit).truncU32(), this.vClass)
+      // (word at a time, skipping empty words: the live registers of d's class not yet adjacent
+      // to d; the same edges as Ig.addEdge for every live register)
+      for (w in 0u64 until words) {
+        val lw = live[w]
+        if (lw != 0u64) {
+          for (k in 0u64 until ds.len) {
+            val d = ds[k].toU64()
+            val dRow = d * words
+            val dw = d / 64u64
+            val dBit = 1u64 << (d % 64u64)
+            var x = lw & (if (this.vClass[d] == 1u8) fcls[w] else ~fcls[w]) & ~g.adj[dRow + w]
+            if (w == dw) { x = x & ~dBit }
+            if (x != 0u64) {
+              g.adj[dRow + w] = g.adj[dRow + w] | x
+              while (x != 0u64) {
+                val v = w * 64u64 + ctz(x)
+                x = dropLowest(x)
+                g.adj[v * words + dw] = g.adj[v * words + dw] | dBit
+                g.deg[d] = g.deg[d] + 1u32
+                g.deg[v] = g.deg[v] + 1u32
+              }
+            }
           }
         }
       }
@@ -371,6 +393,43 @@ partial fun Mf.isAllocatable(&this, r: U32): Bool {
   val cls = if (r < 32u32) 0u8 else 1u8
   for (k in 0u64 until this.ordLen(cls)) { if (this.ordAt(cls, k) == r) { return true } }
   false
+}
+
+// a binary min-heap of U32
+partial fun heapPush(h: &mut Buf<U32>, x: U32) {
+  h.push(x)
+  var i = h.len - 1u64
+  while (i > 0u64) {
+    val p = (i - 1u64) / 2u64
+    if (h[p] <= h[i]) { return }
+    val t = h[p]
+    h[p] = h[i]
+    h[i] = t
+    i = p
+  }
+}
+partial fun heapPop(h: &mut Buf<U32>): U32 {
+  val top = h[0u64]
+  val last = h[h.len - 1u64]
+  h.pop()
+  if (h.len == 0u64) { return top }
+  h[0u64] = last
+  var i = 0u64
+  var go = true
+  while (go) {
+    val l = 2u64 * i + 1u64
+    val r = l + 1u64
+    var m = i
+    if (l < h.len && h[l] < h[m]) { m = l }
+    if (r < h.len && h[r] < h[m]) { m = r }
+    if (m == i) { go = false } else {
+      val t = h[m]
+      h[m] = h[i]
+      h[i] = t
+      i = m
+    }
+  }
+  top
 }
 
 // conservative coalescing; returns moves eliminated
@@ -488,13 +547,18 @@ partial fun Mf.colorGraph(&mut this, g: &mut Ig, spilled: &mut Buf<U32>): U64 {
   var stack = Buf<U32>()
   var remaining = 0u64
   for (v in 64u64 until nv) { if (removed[v] == 0u8) { remaining = remaining + 1u64 } }
+  // the nodes of insignificant degree (< K), smallest number first: a min-heap. Degrees only
+  // fall, so a node stays a candidate until it is removed; the pick order is the one of a scan
+  // from the lowest number, without the scan per pick
+  var low = Buf<U32>()
+  for (v in 64u64 until nv) {
+    if (removed[v] == 0u8 && deg[v].toU64() < this.kOf(this.vClass[v])) { heapPush(low, v.truncU32()) }
+  }
   while (remaining > 0u64) {
     var pick = NONE
-    for (v in 64u64 until nv) {
-      if (removed[v] == 0u8 && deg[v].toU64() < this.kOf(this.vClass[v])) {
-        pick = v.truncU32()
-        break
-      }
+    while (pick == NONE && low.len > 0u64) {
+      val v = heapPop(low)
+      if (removed[v.toU64()] == 0u8) { pick = v }
     }
     if (pick == NONE) {
       // a spill candidate: lowest cost / degree, never an unspillable one
@@ -524,7 +588,10 @@ partial fun Mf.colorGraph(&mut this, g: &mut Ig, spilled: &mut Buf<U32>): U64 {
         val bit = ctz(x)
         x = dropLowest(x)
         val t = ww * 64u64 + bit
-        if (t >= 64u64 && removed[t] == 0u8 && deg[t] > 0u32) { deg[t] = deg[t] - 1u32 }
+        if (t >= 64u64 && removed[t] == 0u8 && deg[t] > 0u32) {
+          deg[t] = deg[t] - 1u32
+          if (deg[t].toU64() + 1u64 == this.kOf(this.vClass[t])) { heapPush(low, t.truncU32()) }
+        }
       }
     }
   }
@@ -533,6 +600,22 @@ partial fun Mf.colorGraph(&mut this, g: &mut Ig, spilled: &mut Buf<U32>): U64 {
   for (v in 0u64 until nv) { this.color.push(if (v < 64u64) v.truncU32() else NONE) }
   var nspill = 0u64
   var taken = Buf<U8>.zeros(64u64)
+  // the copies of each representative (ascending move number), for the biased choice
+  var mk = Buf<U32>()
+  var mv = Buf<U32>()
+  for (k in 0u64 until g.mvA.len) {
+    val a = g.find(g.mvA[k])
+    val b = g.find(g.mvB[k])
+    if (a != b) {
+      mk.push(a)
+      mv.push(k.truncU32())
+      mk.push(b)
+      mv.push(k.truncU32())
+    }
+  }
+  var mStart = Buf<U32>()
+  var mList = Buf<U32>()
+  csrGroup(mk, mv, nv, mStart, mList)
   while (stack.len > 0u64) {
     val v = stack[stack.len - 1u64]
     stack.pop()
@@ -553,7 +636,8 @@ partial fun Mf.colorGraph(&mut this, g: &mut Ig, spilled: &mut Buf<U32>): U64 {
     }
     // biased choice: a color of a copy partner
     var chosen = NONE
-    for (k in 0u64 until g.mvA.len) {
+    for (mq in mStart[vi].toU64() until mStart[vi + 1u64].toU64()) {
+      val k = mList[mq].toU64()
       if (chosen == NONE) {
         val a = g.find(g.mvA[k])
         val b = g.find(g.mvB[k])
@@ -602,21 +686,26 @@ partial fun Mf.isCaller(&this, r: U32): Bool {
 }
 
 // rewrite spilled registers into short ranges: load before each use, store after each def
-partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, g: &Ig) {
+// (alias: the representative of every register after coalescing; one pass over the registers)
+partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
   val nv0 = this.vClass.len
   var isSp = Buf<U8>.zeros(nv0)
   var slotOf = Buf<U32>.zeros(nv0)
+  var repSlot = Buf<U32>()
+  for (v in 0u64 until nv0) { repSlot.push(NONE) }
   for (k in 0u64 until spilled.len) {
-    // every register coalesced into a spilled representative spills with it
-    val r = spilled[k]
-    for (v in 64u64 until nv0) {
-      if (g.find(v.truncU32()) == r) {
-        isSp[v] = 1u8
-      }
-    }
     val slot = this.regs[MR_NSPILL]
     this.regs[MR_NSPILL] = slot + 1u64
-    for (v in 64u64 until nv0) { if (g.find(v.truncU32()) == r) { slotOf[v] = slot.truncU32() } }
+    repSlot[spilled[k].toU64()] = slot.truncU32()
+  }
+  // every register coalesced into a spilled representative spills with it
+  for (v in 64u64 until nv0) {
+    var r = v.truncU32()
+    while (alias[r.toU64()] != r) { r = alias[r.toU64()] }
+    if (repSlot[r.toU64()] != NONE) {
+      isSp[v] = 1u8
+      slotOf[v] = repSlot[r.toU64()]
+    }
   }
   // rebuild the instruction arrays
   val n = this.mOp.len
@@ -806,8 +895,32 @@ partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
   removed
 }
 
-// allocate registers: color, spill and retry; then replace every register by its color
+// replace every register by its color; record the physical registers written
+partial fun Mf.applyColors(&mut this) {
+  val nv = this.vClass.len
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mD[i] != NONE && this.mD[i].toU64() < nv) { this.mD[i] = this.color[this.mD[i].toU64()] }
+    if (this.mA[i] != NONE && this.mA[i].toU64() < nv) { this.mA[i] = this.color[this.mA[i].toU64()] }
+    if (this.mB[i] != NONE && this.mB[i].toU64() < nv) { this.mB[i] = this.color[this.mB[i].toU64()] }
+    if (this.mC[i] != NONE && this.mC[i].toU64() < nv) { this.mC[i] = this.color[this.mC[i].toU64()] }
+  }
+  for (i in 0u64 until this.mOp.len) {
+    if (this.mD[i] != NONE && this.mD[i] < 64u32) { this.usedPhys[this.mD[i].toU64()] = 1u8 }
+    if (this.mC[i] != NONE && this.mC[i] < 64u32 && this.mShape[i] == SH_DEF2) { this.usedPhys[this.mC[i].toU64()] = 1u8 }
+  }
+}
+
+// allocate registers: graph coloring (color, spill and retry) for functions of up to LS_VREGS
+// virtual registers, the linear scan of regalloc.clvr above that; then replace every register
+// by its color
 partial fun Mf.allocate(&mut this): Bool {
+  val nvr = this.vClass.len - RG_FIRSTV.toU64()
+  if (nvr > this.regs[MR_MAXV]) { this.regs[MR_MAXV] = nvr }
+  val lim = if (this.regs[MR_LSVREGS] != 0u64) this.regs[MR_LSVREGS] else LS_VREGS
+  if (nvr > lim || this.regs[MR_FORCELS] == 1u64) {
+    this.regs[MR_LINEAR] = 1u64
+    return this.allocateLinear()
+  }
   var rounds = 0u64
   while (rounds < 12u64) {
     rounds = rounds + 1u64
@@ -818,22 +931,11 @@ partial fun Mf.allocate(&mut this): Bool {
     val ns = this.colorGraph(g, spilled)
     this.regs[MR_ROUNDS] = rounds
     if (ns == 0u64) {
-      // apply
-      val nv = this.vClass.len
-      for (i in 0u64 until this.mOp.len) {
-        if (this.mD[i] != NONE && this.mD[i].toU64() < nv) { this.mD[i] = this.color[this.mD[i].toU64()] }
-        if (this.mA[i] != NONE && this.mA[i].toU64() < nv) { this.mA[i] = this.color[this.mA[i].toU64()] }
-        if (this.mB[i] != NONE && this.mB[i].toU64() < nv) { this.mB[i] = this.color[this.mB[i].toU64()] }
-        if (this.mC[i] != NONE && this.mC[i].toU64() < nv) { this.mC[i] = this.color[this.mC[i].toU64()] }
-      }
-      for (i in 0u64 until this.mOp.len) {
-        if (this.mD[i] != NONE && this.mD[i] < 64u32) { this.usedPhys[this.mD[i].toU64()] = 1u8 }
-        if (this.mC[i] != NONE && this.mC[i] < 64u32 && this.mShape[i] == SH_DEF2) { this.usedPhys[this.mC[i].toU64()] = 1u8 }
-      }
+      this.applyColors()
       return true
     }
     this.regs[MR_SPILLED] = this.regs[MR_SPILLED] + ns
-    this.rewriteSpills(spilled, g)
+    this.rewriteSpills(spilled, g.alias)
   }
   false
 }
