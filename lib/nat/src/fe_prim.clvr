@@ -226,11 +226,13 @@ partial fun Fe.callUser(&mut this, lx: &Lx, m: &mut M, fi: U64): U32 {
 // the first typed argument
 partial fun Fe.intrinsicArgs(&mut this, lx: &Lx, m: &mut M, vals: &mut Buf<U32>, tys: &mut Buf<U32>, expect: U32) {
   this.expect(lx, K_LP, b"`(`")
+  var his = Buf<U32>()
   while (this.pk(lx) != K_RP && this.regs[P_NERR] == 0u64) {
     this.skipNl(lx)
     val v = this.exExpr(lx, m, NONE)
     vals.push(v)
     tys.push(this.ty())
+    his.push(this.regs[P_HI].truncU32())
     this.skipNl(lx)
     if (this.pk(lx) == K_COMMA) { this.bump() }
   }
@@ -245,8 +247,13 @@ partial fun Fe.intrinsicArgs(&mut this, lx: &Lx, m: &mut M, vals: &mut Buf<U32>,
     if (tys[k] == ST_LIT || tys[k] == ST_LITF) {
       vals[k] = this.coerce(lx, m, vals[k], tys[k], tt)
       tys[k] = tt
+      if (is128(tt)) { his[k] = this.hiV() }
     }
   }
+  // the high words of 128-bit arguments
+  this.argHi.clear()
+  for (k in 0u64 until his.len) { this.argHi.push(his[k]) }
+  if (his.len > 0u64) { this.setHi(his[0]) }
 }
 
 partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U32): U32 {
@@ -304,6 +311,15 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
   if ((bytesEq(name, b"likely") || bytesEq(name, b"unlikely")) && n == 1u64) { return vals[0] }
   if (bytesEq(name, b"select") && n == 3u64) {
     val ct = tys[1]
+    if (is128(ct)) {
+      val hb = this.argHi[1]
+      val hc = this.argHi[2]
+      val h = m.emit3(this.blk(), O_SELECT, T_I64, vals[0], hb, hc, 0u64)
+      val l = m.emit3(this.blk(), O_SELECT, T_I64, vals[0], vals[1], vals[2], 0u64)
+      this.setHi(h)
+      this.setTy(ct)
+      return l
+    }
     this.setTy(ct)
     return m.emit3(this.blk(), O_SELECT, this.irTy(ct), vals[0], vals[1], vals[2], 0u64)
   }
