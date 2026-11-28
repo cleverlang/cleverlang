@@ -10,7 +10,7 @@ const MODE_HARNESS: U64 = 1u64
 
 // the source text of a harness entry: `PROG fn args..` calls exported function fn and prints
 // its result like `clever run`
-partial fun harnessScalar(t: U32): Bool = t == ST_BOOL || (t >= ST_U8 && t <= ST_I64) || t == ST_F32 || t == ST_F64
+partial fun harnessScalar(t: U32): Bool = t == ST_BOOL || (t >= ST_U8 && t <= ST_I64) || t == ST_F32 || t == ST_F64 || t == ST_U128 || t == ST_I128
 
 // an array / slice / buffer of scalars, passed from a `[a, b, ..]` argument
 partial fun harnessAgg(fe: &Fe, t: U32): Bool {
@@ -36,7 +36,10 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
     }
     val rt = fe.fnRet[fi]
     val isTup = fe.isTuple(rt)
-    if (isTup) {
+    if (rt == ST_INFER) {
+      // an inferred result type is only known after lowering: not callable from the harness
+      ok = false
+    } else if (isTup) {
       for (k in 0u64 until fe.tupN(rt)) { if (!harnessScalar(fe.tupAt(rt, k))) { ok = false } }
     } else if (!(rt == ST_UNIT || harnessScalar(rt) || (fe.stK[rt.toU64()] == SK_ARRAY && harnessScalar(fe.stA[rt.toU64()])))) { ok = false }
     if (ok) {
@@ -91,6 +94,11 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
         out.append(if (fe.parMode[p0 + k] == 2u8) b"    var a" else b"    val a")
         appendU64(out, k)
         out.append(b" = ")
+        if (t == ST_U128 || t == ST_I128) {
+          out.append(if (t == ST_U128) b"__rt_wide(__peek64(argv + " else b"__rt_widei(__peek64(argv + ")
+          appendU64(out, 16u64 + 8u64 * k)
+          out.append(b"))\n")
+        } else {
         if (t == ST_BOOL) { out.append(b"__rt_parse_bool(__peek64(argv + ") }
         else if (t == ST_F64) { out.append(b"F64.fromBits(__rt_parse_hexbits(__peek64(argv + ") }
         else if (t == ST_F32) { out.append(b"F32.fromBits(__rt_parse_hexbits(__peek64(argv + ") }
@@ -107,6 +115,7 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
         if (t == ST_I16) { out.append(b".truncI16()") }
         if (t == ST_I32) { out.append(b".truncI32()") }
         out.append(b"\n")
+        }
         }
       }
       if (isTup) {
@@ -199,7 +208,13 @@ partial fun stLower(out: &mut Buf<U8>, t: U32) {
 
 // print value v of source type t (no newline), in `clever run` rendering
 partial fun printText(out: &mut Buf<U8>, t: U32, v: &Bytes) {
-  if (t == ST_BOOL) {
+  if (t == ST_U128 || t == ST_I128) {
+    out.append(if (t == ST_U128) b"    __rt_print_u128(1, " else b"    __rt_print_i128(1, ")
+    out.append(v)
+    out.append(b".truncU64(), (")
+    out.append(v)
+    out.append(b" >> 64).truncU64())\n")
+  } else if (t == ST_BOOL) {
     out.append(b"    __rt_print_bool(1, ")
     out.append(v)
     out.append(b")\n")

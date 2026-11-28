@@ -26,6 +26,7 @@ const ST_LITF: U32 = 17u32    // an untyped float literal
 const ST_NEVER: U32 = 18u32   // a diverging expression (return / break)
 const ST_I128: U32 = 19u32
 const ST_FIXED: U32 = 20u32
+const ST_INFER: U32 = 0xFFFFFFFEu32  // a result type inferred from an expression body
 
 // kinds of source types
 const SK_SCALAR: U8 = 0u8
@@ -55,7 +56,8 @@ const P_RETST: U64 = 9u64     // the current function's result type
 const P_LOOPPRE: U64 = 13u64  // the block that branches into the loop being lowered
 const P_RETPTR: U64 = 14u64   // the IR variable holding the array-result pointer
 const P_USERLEN: U64 = 12u64  // bytes of user source at the start of the text (the rest is runtime)
-const P_COUNT: U64 = 16u64
+const P_COUNT: U64 = 24u64
+const P_FLAG: U64 = 17u64     // a runtime call's third result (128-bit operator status)
 
 data Fe(
   val regs: Buf<U64>,
@@ -86,6 +88,9 @@ data Fe(
   val lMut: Buf<U8>,
   val brk: Buf<U32>,
   val tupEl: Buf<U32>,
+  val tupH: Buf<U32>,
+  val litInst: Buf<U32>,
+  val litHi: Buf<U64>,
   val reqFn: Buf<U32>,
   val reqPos: Buf<U32>,
   val tupV: Buf<U32>,
@@ -99,7 +104,7 @@ partial fun newFe(): Fe {
   var fe = Fe(regs, Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
     Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
-    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Bytes())
+    Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Bytes())
   for (i in 0u64 until 21u64) {
     fe.stK.push(if (i == 13u64 || i == 14u64) SK_CAP else SK_SCALAR)
     fe.stA.push(NONE)
@@ -148,23 +153,23 @@ partial fun Fe.mkTuple2(&mut this, a: U32, b: U32): U32 {
 }
 partial fun Fe.tupN(&this, t: U32): U64 = this.stN[t.toU64()]
 partial fun Fe.tupAt(&this, t: U32, k: U64): U32 = this.tupEl[this.stA[t.toU64()].toU64() + k]
-partial fun Fe.isTuple(&this, t: U32): Bool = t != NONE && this.stK[t.toU64()] == SK_TUPLE
+partial fun Fe.isTuple(&this, t: U32): Bool = t != NONE && t != ST_INFER && this.stK[t.toU64()] == SK_TUPLE
 
 @noabort(strict)
-fun stIsInt(t: U32): Bool = (t >= ST_U8 && t <= ST_I64) || t == ST_LIT
+fun stIsInt(t: U32): Bool = (t >= ST_U8 && t <= ST_I64) || t == ST_LIT || t == ST_U128 || t == ST_I128
 
 @noabort(strict)
-fun stIsSigned(t: U32): Bool = t >= ST_I8 && t <= ST_I64
+fun stIsSigned(t: U32): Bool = (t >= ST_I8 && t <= ST_I64) || t == ST_I128
 
 @noabort(strict)
 fun stIsFloat(t: U32): Bool = t == ST_F32 || t == ST_F64 || t == ST_LITF
 
 @noabort(strict)
-fun stIsScalar(t: U32): Bool = t <= ST_F64 || t == ST_LIT || t == ST_LITF
+fun stIsScalar(t: U32): Bool = t <= ST_F64 || t == ST_LIT || t == ST_LITF || t == ST_U128 || t == ST_I128
 
 // the IR type of a source type
 partial fun Fe.irTy(&this, t: U32): U8 {
-  if (t == ST_UNIT || t == ST_NEVER) { return T_VOID }
+  if (t == ST_UNIT || t == ST_NEVER || t == ST_INFER) { return T_VOID }
   if (t == ST_BOOL) { return T_I1 }
   if (t == ST_U8 || t == ST_I8) { return T_I8 }
   if (t == ST_U16 || t == ST_I16) { return T_I16 }
@@ -187,6 +192,7 @@ partial fun Fe.stSize(&this, t: U32): U64 {
   if (t == ST_U16 || t == ST_I16) { return 2u64 }
   if (t == ST_U32 || t == ST_I32 || t == ST_F32) { return 4u64 }
   if (this.stK[t.toU64()] == SK_ARRAY) { return this.stN[t.toU64()] * this.stSize(this.stA[t.toU64()]) }
+  if (t == ST_U128 || t == ST_I128) { return 16u64 }
   8u64
 }
 
@@ -278,6 +284,8 @@ partial fun Fe.parseType(&mut this, lx: &Lx): U32 {
   if (bytesEq(n, b"I16")) { return ST_I16 }
   if (bytesEq(n, b"I32")) { return ST_I32 }
   if (bytesEq(n, b"I64")) { return ST_I64 }
+  if (bytesEq(n, b"U128")) { return ST_U128 }
+  if (bytesEq(n, b"I128")) { return ST_I128 }
   if (bytesEq(n, b"F32")) { return ST_F32 }
   if (bytesEq(n, b"F64")) { return ST_F64 }
   if (bytesEq(n, b"Io")) { return ST_IO }
@@ -615,6 +623,8 @@ partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool) {
   if (this.pk(lx) == K_COLON) {
     this.bump()
     ret = this.parseType(lx)
+  } else if (this.pk(lx) == K_ASSIGN) {
+    ret = ST_INFER
   }
   // contracts (requires / ensures / decreases) are skipped: not checked by clever-nat
   while (this.pk(lx) != K_LB && this.pk(lx) != K_ASSIGN && this.pk(lx) != K_EOF) {
@@ -644,12 +654,13 @@ partial fun Fe.scanFun(&mut this, lx: &Lx, m: &mut M, ex: Bool) {
     val mode = this.parMode[k]
     if (mode == 2u8 || this.isAgg(t) || this.stK[t.toU64()] == SK_CAP) { pts.push(T_I64.toU32()) }
     else { pts.push(this.irTy(t).toU32()) }
+    if (mode != 2u8 && is128(t)) { pts.push(T_I64.toU32()) }
   }
   // an array result: written through a hidden last parameter (the caller's slot)
-  if (this.stK[ret.toU64()] == SK_ARRAY) { pts.push(T_I64.toU32()) }
+  if (ret != ST_INFER && this.stK[ret.toU64()] == SK_ARRAY) { pts.push(T_I64.toU32()) }
   var nm = lx.symText(name)
   var rt = this.irTy(ret)
-  if (this.stK[ret.toU64()] == SK_TUPLE) {
+  if (ret != ST_INFER && this.stK[ret.toU64()] == SK_TUPLE) {
     val e0 = this.tupAt(ret, 0u64)
     rt = this.irTy(e0)
   }
@@ -690,6 +701,11 @@ partial fun Fe.addLocal(&mut this, m: &mut M, s: U32, t: U32, kind: U8, mu: Bool
   this.lKind.push(kind)
   this.lVar.push(v)
   this.lMut.push(if (mu) 1u8 else 0u8)
+  if (kind == LK_VAL && (t == ST_U128 || t == ST_I128)) {
+    // the high word: variable lVar + 1
+    m.vTy.push(T_I64)
+    m.vFn.push(this.regs[P_FN].truncU32())
+  }
   this.lSym.len - 1u64
 }
 

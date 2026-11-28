@@ -68,6 +68,13 @@ partial fun Fe.loadSt(&mut this, m: &mut M, et: U32, addr: U32): U32 {
     // an array inside an array: its address
     return addr
   }
+  if (is128(et)) {
+    val lo = this.load(m, T_I64, addr, 0u64)
+    val hi = this.load(m, T_I64, addr, 8u64)
+    this.setHi(hi)
+    this.setTy(et)
+    return lo
+  }
   val __h25 = this.irTy(et)
   this.load(m, __h25, addr, 0u64)
 }
@@ -112,9 +119,13 @@ partial fun Fe.callUser(&mut this, lx: &Lx, m: &mut M, fi: U64): U32 {
       } else if (this.lKind[li] == LK_REF) {
         args.push(this.vget(m, this.lVar[li]))
       } else {
-        val sl = this.slot(m, 8u64, 8u64)
+        val sl = this.slot(m, 16u64, 8u64)
         val cur = this.vget(m, this.lVar[li])
         this.store(m, cur, sl, 0u64)
+        if (is128(this.lSt[li])) {
+          val curh = this.vget(m, this.lVar[li] + 1u32)
+          this.store(m, curh, sl, 8u64)
+        }
         args.push(sl)
         wbLocal.push(li)
         wbSlot.push(sl)
@@ -145,7 +156,9 @@ partial fun Fe.callUser(&mut this, lx: &Lx, m: &mut M, fi: U64): U32 {
         vv = h
         t = pt
       }
-      args.push(this.coerce(lx, m, vv, t, pt))
+      val cv = this.coerce(lx, m, vv, t, pt)
+      args.push(cv)
+      if (is128(pt)) { args.push(this.hiV()) }
     }
     this.skipNl(lx)
     if (k + 1u64 < np) { this.expect(lx, K_COMMA, b"`,`") }
@@ -169,21 +182,40 @@ partial fun Fe.callUser(&mut this, lx: &Lx, m: &mut M, fi: U64): U32 {
     val __h27 = this.irTy(this.lSt[li])
     val v = this.load(m, __h27, wbSlot[k], 0u64)
     this.vset(m, this.lVar[li], v)
+    if (is128(this.lSt[li])) {
+      val vh = this.load(m, T_I64, wbSlot[k], 8u64)
+      this.vset(m, this.lVar[li] + 1u32, vh)
+    }
+  }
+  if (is128(ret)) {
+    val h = m.emit(this.blk(), O_RES2, T_I64, i, NONE, 1u64)
+    this.setHi(h)
   }
   if (this.stK[ret.toU64()] == SK_TUPLE) {
-    // the other results: result registers by class (x0.. / v0..)
+    // the other results: result registers by class (x0.. / v0..); 128-bit ones take two
     this.tupV.clear()
+    this.tupH.clear()
     this.tupV.push(i)
     val __h1 = this.tupAt(ret, 0u64)
     var ng = if (isFltTy(this.irTy(__h1))) 0u64 else 1u64
     var nf = 1u64 - ng
+    if (is128(__h1)) {
+      val h0 = m.emit(this.blk(), O_RES2, T_I64, i, NONE, 1u64)
+      this.tupH.push(h0)
+      ng = 2u64
+    } else { this.tupH.push(NONE) }
     for (k in 1u64 until this.tupN(ret)) {
-      val __h2 = this.tupAt(ret, k)
-      val et = this.irTy(__h2)
+      val st = this.tupAt(ret, k)
+      val et = this.irTy(st)
       val idx = if (isFltTy(et)) nf else ng
       val r = m.emit(this.blk(), O_RES2, et, i, NONE, idx)
       if (isFltTy(et)) { nf = nf + 1u64 } else { ng = ng + 1u64 }
       this.tupV.push(r)
+      if (is128(st)) {
+        val rh = m.emit(this.blk(), O_RES2, T_I64, i, NONE, ng)
+        ng = ng + 1u64
+        this.tupH.push(rh)
+      } else { this.tupH.push(NONE) }
     }
   }
   this.setTy(ret)
@@ -248,6 +280,18 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
   if (bytesEq(name, b"ctz") && n == 1u64) { this.setTy(t); return this.clzLike(m, O_CTZ, ir, vals[0]) }
   if (bytesEq(name, b"popcnt") && n == 1u64) { this.setTy(t); return this.clzLike(m, O_POPCNT, ir, vals[0]) }
   if (bytesEq(name, b"byteSwap") && n == 1u64) { return this.op1(m, O_BSWAP, ir, vals[0]) }
+  if (bytesEq(name, b"uabs") && n == 1u64 && t == ST_I128) {
+    val hi = this.hiV()
+    val z = this.cst(m, T_I64, 0u64)
+    val neg = this.icmp(m, CC_SLT, hi, z)
+    val nl0 = this.wideBinop(lx, m, K_MINUSW, z, z, vals[0], hi, ST_I128)
+    val nh0 = this.hiV()
+    val lo = m.emit3(this.blk(), O_SELECT, T_I64, neg, nl0, vals[0], 0u64)
+    val h2 = m.emit3(this.blk(), O_SELECT, T_I64, neg, nh0, hi, 0u64)
+    this.setHi(h2)
+    this.setTy(ST_U128)
+    return lo
+  }
   if (bytesEq(name, b"uabs") && n == 1u64 && stIsSigned(t)) {
     // |x| as the unsigned type of the same width (never traps)
     val __h3 = this.cst(m, ir, 0u64)
@@ -276,8 +320,11 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
     val lo = m.emit3(this.blk(), if (add) O_ADC else O_SBC, ir, vals[0], vals[1], cin, 0u64)
     val co = m.emit3(this.blk(), if (add) O_ADCO else O_SBCO, T_I1, vals[0], vals[1], cin, 0u64)
     this.tupV.clear()
+    this.tupH.clear()
     this.tupV.push(lo)
     this.tupV.push(co)
+    this.tupH.push(NONE)
+    this.tupH.push(NONE)
     val __h29 = this.mkTuple2(t, ST_BOOL)
     this.setTy(__h29)
     return lo
@@ -294,15 +341,12 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
     val __h1 = this.irTy(wt)
     return this.op1(m, O_TRUNC, __h1, p)
   }
-  if (bytesEq(name, b"mulWide") && n == 2u64 && ir == T_I64 && !stIsSigned(t)) {
-    // (lo, hi) as a tuple
+  if (bytesEq(name, b"mulWide") && n == 2u64 && ir == T_I64 && !is128(t)) {
+    // the exact product of 64-bit words: a U128 / I128
     val lo = this.op2(m, O_MUL, T_I64, vals[0], vals[1])
-    val hi = this.op2(m, O_UMULH, T_I64, vals[0], vals[1])
-    this.tupV.clear()
-    this.tupV.push(lo)
-    this.tupV.push(hi)
-    val __h30 = this.mkTuple2(t, t)
-    this.setTy(__h30)
+    val hi = this.op2(m, if (stIsSigned(t)) O_SMULH else O_UMULH, T_I64, vals[0], vals[1])
+    this.setHi(hi)
+    this.setTy(if (stIsSigned(t)) ST_I128 else ST_U128)
     return lo
   }
   // runtime-only raw memory intrinsics (the embedded runtime, never user programs)
@@ -356,6 +400,8 @@ partial fun scalarByName(n: &Bytes): U32 {
   if (bytesEq(n, b"I16")) { return ST_I16 }
   if (bytesEq(n, b"I32")) { return ST_I32 }
   if (bytesEq(n, b"I64")) { return ST_I64 }
+  if (bytesEq(n, b"U128")) { return ST_U128 }
+  if (bytesEq(n, b"I128")) { return ST_I128 }
   if (bytesEq(n, b"F32")) { return ST_F32 }
   if (bytesEq(n, b"F64")) { return ST_F64 }
   NONE
@@ -381,12 +427,13 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
   if (k == K_INT) {
     this.bump()
     val suf = lx.val1[p] & 255u64
-    if ((lx.val1[p] >> 8u64) != 0u64) {
-      this.err(lx, b"unsupported: 128-bit literal")
-      return NONE
-    }
+    val hiw = lx.val2[p]
     if (suf == 0u64) {
       val c = this.cst(m, T_I64, lx.val0[p])
+      if (hiw != 0u64) {
+        this.litInst.push(c)
+        this.litHi.push(hiw)
+      }
       this.setTy(ST_LIT)
       if (expect != NONE && (stIsInt(expect) || stIsFloat(expect)) && expect != ST_LIT && expect != ST_LITF) {
         val r = this.coerce(lx, m, c, ST_LIT, expect)
@@ -395,12 +442,12 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
       }
       return c
     }
-    if (suf == 15u64 || suf == 19u64) {
-      this.err(lx, b"unsupported: 128-bit integers")
-      return NONE
-    }
     val t = suf.truncU32()
     val c = this.cst(m, T_I64, lx.val0[p])
+    if (hiw != 0u64) {
+      this.litInst.push(c)
+      this.litHi.push(hiw)
+    }
     this.setTy(ST_LIT)
     val r = this.coerce(lx, m, c, ST_LIT, t)
     this.setTy(t)
@@ -434,6 +481,7 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
       val et = this.isTuple(expect)
       var vals = Buf<U32>()
       var tys = Buf<U32>()
+      var hs = Buf<U32>()
       var k = 0u64
       var cur = v
       var ct = t
@@ -450,6 +498,7 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
         }
         vals.push(x)
         tys.push(xt)
+        hs.push(if (is128(xt)) this.hiV() else NONE)
         k = k + 1u64
         if (this.pk(lx) != K_COMMA) { break }
         this.bump()
@@ -461,7 +510,11 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
       }
       this.expect(lx, K_RP, b"`)`")
       this.tupV.clear()
-      for (q in 0u64 until vals.len) { this.tupV.push(vals[q]) }
+      this.tupH.clear()
+      for (q in 0u64 until vals.len) {
+        this.tupV.push(vals[q])
+        this.tupH.push(hs[q])
+      }
       val tt = this.mkTuple(tys)
       this.setTy(tt)
       return vals[0]
@@ -493,7 +546,19 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
     this.bump()
     val lk = this.lKind[li]
     this.setTy(this.lSt[li])
+    if (lk == LK_VAL && is128(this.lSt[li])) {
+      val lo = this.vget(m, this.lVar[li])
+      val __hv = this.lVar[li] + 1u32
+      val hi = this.vget(m, __hv)
+      this.setHi(hi)
+      this.setTy(this.lSt[li])
+      return lo
+    }
     if (lk == LK_VAL || lk == LK_AGG) { return this.vget(m, this.lVar[li]) }
+    if (lk == LK_REF && is128(this.lSt[li])) {
+      val a = this.vget(m, this.lVar[li])
+      return this.loadSt(m, this.lSt[li], a)
+    }
     if (lk == LK_REF) {
       val a = this.vget(m, this.lVar[li])
       this.setTy(this.lSt[li])
@@ -507,6 +572,19 @@ partial fun Fe.exPrimary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
   if (ci != 0xFFFFFFFFFFFFFFFFu64) {
     this.bump()
     val t = this.cSt[ci]
+    if (is128(t)) {
+      // a 128-bit constant: lowered from its initializer
+      val save = this.regs[P_POS]
+      this.regs[P_POS] = this.cTok[ci].toU64()
+      val v0 = this.exExpr(lx, m, t)
+      val vt = this.ty()
+      val v = this.coerce(lx, m, v0, vt, t)
+      val h = this.hiV()
+      this.regs[P_POS] = save
+      this.setHi(h)
+      this.setTy(t)
+      return v
+    }
     if (this.stK[t.toU64()] == SK_ARRAY) {
       val g = this.constArray(lx, m, ci)
       this.setTy(t)
@@ -628,6 +706,13 @@ partial fun Fe.storeElem(&mut this, lx: &Lx, m: &mut M, v: U32, addr: U32, off: 
     val c = this.rtCall(lx, m, b"__rt_copy", args)
     return
   }
+  if (is128(et)) {
+    // a 128-bit element: the high word (regs[P_HI]) at off + 8
+    val h = this.hiV()
+    this.store(m, v, addr, off)
+    this.store(m, h, addr, off + 8u64)
+    return
+  }
   this.store(m, v, addr, off)
 }
 
@@ -638,11 +723,13 @@ partial fun Fe.arrayLit(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
   if (expect != NONE && this.stK[expect.toU64()] == SK_ARRAY) { et = this.stA[expect.toU64()] }
   var vals = Buf<U32>()
   var tys = Buf<U32>()
+  var his = Buf<U32>()
   var rep = 0u64
   while (this.pk(lx) != K_RS && this.regs[P_NERR] == 0u64) {
     val v = this.exExpr(lx, m, et)
     vals.push(v)
     tys.push(this.ty())
+    his.push(this.regs[P_HI].truncU32())
     if (et == NONE && this.ty() != ST_LIT && this.ty() != ST_LITF) { et = this.ty() }
     this.skipNlOnly(lx)
     if (this.pk(lx) == K_SEMI) {
@@ -656,7 +743,11 @@ partial fun Fe.arrayLit(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
   }
   this.expect(lx, K_RS, b"`]`")
   if (et == NONE) { et = if (tys.len > 0u64 && tys[0] == ST_LITF) ST_F64 else ST_U64 }
-  for (k in 0u64 until vals.len) { vals[k] = this.coerce(lx, m, vals[k], tys[k], et) }
+  for (k in 0u64 until vals.len) {
+    val c = this.coerce(lx, m, vals[k], tys[k], et)
+    vals[k] = c
+    if (is128(et) && tys[k] == ST_LIT) { his[k] = this.hiV() }
+  }
   val n = if (rep > 0u64) rep else vals.len
   val esz = this.stSize(et)
   val at = this.mkType(SK_ARRAY, et, NONE, n)
@@ -664,7 +755,8 @@ partial fun Fe.arrayLit(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
   if (rep > 0u64) {
     val v = vals[0]
     val isZero = m.iOp[v.toU64()] == O_CONST && m.iImm[v.toU64()] == 0u64
-    if (isZero && n * esz >= 64u64 && !this.isAgg(et)) {
+    this.setHi(his[0])
+    if (isZero && n * esz >= 64u64 && !this.isAgg(et) && !is128(et)) {
       // a zeroed slot: one runtime call
       var args = Buf<U32>()
       args.push(a)
@@ -692,6 +784,7 @@ partial fun Fe.arrayLit(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
       val __h54 = this.cst(m, T_I64, esz)
       val __h44 = this.op2(m, O_MUL, T_I64, i2, __h54)
       val ad = this.op2(m, O_ADD, T_I64, a, __h44)
+      this.setHi(his[0])
       this.storeElem(lx, m, v, ad, 0u64, et)
       val __h55 = this.cst(m, T_I64, 1u64)
       val __h45 = this.op2(m, O_ADD, T_I64, i2, __h55)
@@ -700,7 +793,10 @@ partial fun Fe.arrayLit(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
       this.setBlk(exit)
     }
   } else {
-    for (k in 0u64 until n) { this.storeElem(lx, m, vals[k], a, k * esz, et) }
+    for (k in 0u64 until n) {
+      this.setHi(his[k])
+      this.storeElem(lx, m, vals[k], a, k * esz, et)
+    }
   }
   this.setTy(at)
   a
@@ -748,6 +844,14 @@ partial fun Fe.exPostfix(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
 partial fun Fe.convert(&mut this, lx: &Lx, m: &mut M, v0: U32, t0: U32, to: U32, trunc: Bool): U32 {
   var v = v0
   var t = t0
+  if (is128(to) || is128(t)) {
+    if (t == ST_LIT) {
+      v = this.coerce(lx, m, v0, t0, to)
+      this.setTy(to)
+      return v
+    }
+    return this.convert128(lx, m, v, t, to, trunc)
+  }
   if (t == ST_LIT) {
     v = this.coerce(lx, m, v, t, if (stIsFloat(to)) ST_U64 else to)
     t = if (stIsFloat(to)) ST_U64 else to
@@ -846,7 +950,11 @@ partial fun convTarget(n: &Bytes, trunc: &mut Bool): U32 {
     trunc = true
     return scalarByName(sliceBytes(n, 5u64, n.len - 5u64))
   }
-  if (bytesEqAt(n, 0u64, b"to") && n.len <= 5u64) {
+  if (n.len > 7u64 && bytesEqAt(n, 0u64, b"checked")) {
+    trunc = false
+    return scalarByName(sliceBytes(n, 7u64, n.len - 7u64))
+  }
+  if (bytesEqAt(n, 0u64, b"to") && n.len <= 6u64) {
     trunc = false
     return scalarByName(sliceBytes(n, 2u64, n.len - 2u64))
   }
