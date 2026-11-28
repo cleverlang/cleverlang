@@ -763,6 +763,44 @@ partial fun Mf.reload(&mut this, r: U32, slot: U64, op: &mut Buf<U8>, sh: &mut B
   t
 }
 
+// remove definitions of virtual registers nobody reads (dead csets / copies left by fusion);
+// only pure shapes (SH_DEF, SH_MOV) of opcodes without side effects
+partial fun Mf.deadDefs(&mut this, sideEffectOps: &Buf<U8>): U64 {
+  var removed = 0u64
+  var again = true
+  while (again) {
+    again = false
+    val nv = this.vClass.len
+    var uses = Buf<U32>.zeros(nv)
+    var us = Buf<U32>()
+    for (i in 0u64 until this.mOp.len) {
+      this.usesOf(i, us)
+      for (k in 0u64 until us.len) { if (us[k].toU64() < nv) { uses[us[k].toU64()] = uses[us[k].toU64()] + 1u32 } }
+    }
+    for (i in 0u64 until this.mOp.len) {
+      val sh = this.mShape[i]
+      val d = this.mD[i]
+      if ((sh == SH_DEF || sh == SH_MOV) && d != NONE && d >= RG_FIRSTV && uses[d.toU64()] == 0u32) {
+        var se = false
+        for (k in 0u64 until sideEffectOps.len) { if (sideEffectOps[k] == this.mOp[i]) { se = true } }
+        if (!se) {
+          // becomes a no-op: no def, no uses
+          this.mShape[i] = SH_NONE
+          this.mD[i] = NONE
+          this.mA[i] = NONE
+          this.mB[i] = NONE
+          this.mC[i] = NONE
+          this.mOp[i] = 0u8
+          this.mAux[i] = 0u64
+          removed = removed + 1u64
+          again = true
+        }
+      }
+    }
+  }
+  removed
+}
+
 // allocate registers: color, spill and retry; then replace every register by its color
 partial fun Mf.allocate(&mut this): Bool {
   var rounds = 0u64
