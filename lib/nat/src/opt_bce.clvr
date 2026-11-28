@@ -124,6 +124,43 @@ partial fun M.invariantIn(&this, v: U32, lp: &Loops, l: U32): Bool {
   b == NONE || !lp.contains(l, b)
 }
 
+// is phi `ap` in loop header `h` a bounded counter starting at 0 that increments by at most 1 per iter?
+// Returns the increment instruction `ap + 1`, else NONE.
+partial fun M.boundedCounterInc(&this, h: U32, pre: U32, latch: U32, ap: U32): U32 {
+  val ai = ap.toU64()
+  if (this.iOp[ai] != O_PHI || this.iBlk[ai] != h) { return NONE }
+  val pl = this.iX[ai]
+  if (this.listLen(pl) != 4u64) { return NONE }
+  var init = NONE
+  var upd = NONE
+  for (q in 0u64 until 2u64) {
+    if (this.listAt(pl, 2u64 * q) == pre) { init = this.listAt(pl, 2u64 * q + 1u64) }
+    else if (this.listAt(pl, 2u64 * q) == latch) { upd = this.listAt(pl, 2u64 * q + 1u64) }
+  }
+  if (init == NONE || upd == NONE || !this.isC(init) || this.cv(init) != 0u64) { return NONE }
+  val ui = upd.toU64()
+  if (this.iOp[ui] == O_ADD && this.iA[ui] == ap && this.isC(this.iB[ui]) && this.cv(this.iB[ui]) == 1u64) { return upd }
+  if (this.iOp[ui] == O_SELECT) {
+    val sb = this.iB[ui]
+    val sc = this.iC[ui]
+    if (sc == ap && this.iOp[sb.toU64()] == O_ADD && this.iA[sb.toU64()] == ap && this.isC(this.iB[sb.toU64()]) && this.cv(this.iB[sb.toU64()]) == 1u64) { return sb }
+    if (sb == ap && this.iOp[sc.toU64()] == O_ADD && this.iA[sc.toU64()] == ap && this.isC(this.iB[sc.toU64()]) && this.cv(this.iB[sc.toU64()]) == 1u64) { return sc }
+  }
+  if (this.iOp[ui] == O_PHI) {
+    val l2 = this.iX[ui]
+    var inc = NONE
+    var ok = this.listLen(l2) >= 4u64
+    for (q in 0u64 until this.listLen(l2) / 2u64) {
+      val v = this.listAt(l2, 2u64 * q + 1u64)
+      if (v == ap) { }
+      else if (this.iOp[v.toU64()] == O_ADD && this.iA[v.toU64()] == ap && this.isC(this.iB[v.toU64()]) && this.cv(this.iB[v.toU64()]) == 1u64) { inc = v }
+      else { ok = false }
+    }
+    if (ok && inc != NONE) { return inc }
+  }
+  NONE
+}
+
 partial fun M.bce(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
@@ -137,9 +174,29 @@ partial fun M.bce(&mut this, f: U32): U64 {
       val clean = this.cleanLoop(lp, lu, iv)
       val pre = iv.v[IV_PRE]
       val s0 = lp.bodyStart[l].toU64()
+      val h = lp.header[l]
+      // collect bounded counter increments (acc starts at 0, increments <= 1 per iter of 0..n)
+      var cntIncs = Buf<U32>()
+      var cntPhis = Buf<U32>()
+      if (iv.v[IV_SIGNED] == 0u32 && this.isC(iv.v[IV_START]) && this.cv(iv.v[IV_START]) == 0u64) {
+        var hp = this.bFirst[h.toU64()]
+        while (hp != NONE && this.iOp[hp.toU64()] == O_PHI) {
+          if (hp != iv.v[IV_PHI]) {
+            val inc = this.boundedCounterInc(h, pre, iv.v[IV_LATCH], hp)
+            if (inc != NONE && this.iTy[hp.toU64()] == this.iTy[iv.v[IV_PHI].toU64()]) {
+              cntPhis.push(hp)
+              cntIncs.push(inc)
+            }
+          }
+          hp = this.iNext[hp.toU64()]
+        }
+      }
       var hoistLens = Buf<U32>()
       var hoistInv = Buf<U32>()
       var hoistInvLen = Buf<U32>()
+      val hasConstRange = iv.v[IV_SIGNED] == 0u32 && this.isC(iv.v[IV_START]) && this.isC(iv.v[IV_N])
+      val rStart = if (hasConstRange) this.cv(iv.v[IV_START]) else 0u64
+      val rEnd = if (hasConstRange) this.cv(iv.v[IV_N]) else 0u64
       for (k in 0u64 until lp.bodyCnt[l].toU64()) {
         var i = this.bFirst[lp.body[s0 + k].toU64()]
         while (i != NONE) {
@@ -148,7 +205,26 @@ partial fun M.bce(&mut this, f: U32): U64 {
           if (this.iOp[ii] == O_TRAPIF) {
             val cnd = this.iA[ii]
             val ci = cnd.toU64()
-            if (this.isIvOverflowCheck(i, iv) && iv.v[IV_SIGNED] == 0u32) {
+            var cntDead = false
+            if (this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_ULT) {
+              for (q in 0u64 until cntIncs.len) {
+                if (this.iA[ci] == cntIncs[q] && this.iB[ci] == cntPhis[q]) { cntDead = true }
+              }
+            }
+            if (cntDead || (this.isIvOverflowCheck(i, iv) && iv.v[IV_SIGNED] == 0u32)) {
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (hasConstRange && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_ULT &&
+                       this.iA[ci] == iv.v[IV_PHI] && this.isC(this.iB[ci]) && this.cv(this.iB[ci]) <= rStart) {
+              // underflow check t < K when start >= K
+              this.remove(i)
+              removed = removed + 1u64
+            } else if (hasConstRange && this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE &&
+                       this.iOp[this.iA[ci].toU64()] == O_SUB && this.iA[this.iA[ci].toU64()] == iv.v[IV_PHI] &&
+                       this.isC(this.iB[this.iA[ci].toU64()]) && this.cv(this.iB[this.iA[ci].toU64()]) <= rStart &&
+                       this.isC(this.iB[ci]) && rEnd >= this.cv(this.iB[this.iA[ci].toU64()]) &&
+                       rEnd - this.cv(this.iB[this.iA[ci].toU64()]) <= this.cv(this.iB[ci])) {
+              // bounds check (t - K) >= len when K <= start and end - K <= len
               this.remove(i)
               removed = removed + 1u64
             } else if (this.iImm[ii] == TR_BOUNDS && this.iOp[ci] == O_ICMP && this.iImm[ci] == CC_UGE && iv.v[IV_SIGNED] == 0u32 &&

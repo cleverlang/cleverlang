@@ -195,6 +195,71 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
     }
     for (q in 0u64 until fl.len) { emitMem(o, false, hw(fl[q]), 31u32, fr.v[FR_SAVEF] + 16u64 * q, 4u64, true, false) }
   }
+  // peephole: collapse empty single-B forwarding blocks and `b.cc B+2; [B+1: b tgt]` -> `b.!cc tgt`
+  val nmb = mf.bStart.len
+  var fwd = Buf<U32>()
+  var lastReal = Buf<U64>()
+  var realCnt = Buf<U64>()
+  for (b in 0u64 until nmb) {
+    var cnt = 0u64
+    var last = 0xFFFFFFFFFFFFFFFFu64
+    for (ii in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
+      val op = mf.mOp[ii]
+      val noop = op == 0u8 || ((op == A_MOV || op == A_FMOV) && mf.mD[ii] != NONE && mf.mA[ii] != NONE && hw(mf.mD[ii]) == hw(mf.mA[ii]))
+      if (!noop) {
+        cnt = cnt + 1u64
+        last = ii
+      }
+    }
+    realCnt.push(cnt)
+    lastReal.push(last)
+    if (cnt == 1u64 && mf.mOp[last] == A_B) { fwd.push(mf.mImm[last].truncU32()) }
+    else { fwd.push(NONE) }
+  }
+  // redirect branches through pure forwarding blocks
+  for (b in 0u64 until nmb) {
+    for (ii in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
+      val op = mf.mOp[ii]
+      if (op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) {
+        var tgt = mf.mImm[ii].truncU32()
+        var hops = 0u64
+        while (hops < 8u64 && tgt.toU64() < nmb && fwd[tgt.toU64()] != NONE && fwd[tgt.toU64()] != tgt) {
+          tgt = fwd[tgt.toU64()]
+          hops = hops + 1u64
+        }
+        mf.mImm[ii] = tgt.toU64()
+        // drop redundant jump to immediate fallthrough block
+        if (op == A_B && tgt.toU64() == b + 1u64) { mf.mOp[ii] = 0u8 }
+      }
+    }
+  }
+  // invert `b.cc B+2` followed by single-`b tgt` block B+1 into a single `b.!cc tgt`
+  var refCnt = Buf<U64>.zeros(nmb)
+  for (b in 0u64 until nmb) {
+    for (ii in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
+      val op = mf.mOp[ii]
+      if (op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) {
+        val tgt = mf.mImm[ii]
+        if (tgt < nmb) { refCnt[tgt] = refCnt[tgt] + 1u64 }
+      }
+    }
+  }
+  for (b in 0u64 until nmb) {
+    if (b + 2u64 < nmb && realCnt[b] > 0u64 && realCnt[b + 1u64] == 1u64 && refCnt[b + 1u64] == 0u64) {
+      val li = lastReal[b]
+      val ni = lastReal[b + 1u64]
+      if (mf.mOp[li] == A_BCC && mf.mOp[ni] == A_B) {
+        val t1 = mf.mImm[li]
+        val t2 = mf.mImm[ni]
+        val nextReal = if (fwd[b + 2u64] != NONE) fwd[b + 2u64].toU64() else (b + 2u64)
+        if (t1 == b + 2u64 || t1 == nextReal) {
+          mf.mC[li] = (mf.mC[li].toU64() ^ 1u64).truncU32()
+          mf.mImm[li] = t2
+          mf.mOp[ni] = 0u8
+        }
+      }
+    }
+  }
   // blocks
   var bOff = Buf<U64>()
   var brOff = Buf<U64>()
@@ -202,8 +267,33 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   var brKind = Buf<U8>()
   for (b in 0u64 until mf.bStart.len) {
     bOff.push(o.text.len)
-    for (i in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
-      emitA64Inst(m, mf, o, i, fr, g, fl, brOff, brBlk, brKind)
+    var ii = mf.bStart[b].toU64()
+    val bend = mf.bEnd[b].toU64()
+    while (ii < bend) {
+      // pair adjacent 16-byte vector loads/stores [rn, off] + [rn, off+16] into LDP/STP Q
+      val op1 = mf.mOp[ii]
+      var paired = false
+      if ((op1 == A_LDR || op1 == A_STR) && mf.mAux[ii] == 12u64 && ii + 1u64 < bend) {
+        val op2 = mf.mOp[ii + 1u64]
+        if (op2 == op1 && mf.mAux[ii + 1u64] == 12u64) {
+          val rn1 = if (op1 == A_LDR) hw(mf.mA[ii]) else hw(mf.mB[ii])
+          val rn2 = if (op1 == A_LDR) hw(mf.mA[ii + 1u64]) else hw(mf.mB[ii + 1u64])
+          val imm1 = mf.mImm[ii]
+          val imm2 = mf.mImm[ii + 1u64]
+          val rt1 = if (op1 == A_LDR) hw(mf.mD[ii]) else hw(mf.mA[ii])
+          val rt2 = if (op1 == A_LDR) hw(mf.mD[ii + 1u64]) else hw(mf.mA[ii + 1u64])
+          if (rn1 == rn2 && imm2 == imm1 + 16u64 && (imm1 & 15u64) == 0u64 && imm1 <= 1008u64 && (op1 == A_STR || rt1 != rt2)) {
+            val imm7 = (imm1 >> 4u64).truncU32()
+            o.w32(if (op1 == A_LDR) encLdpQOff(rt1, rt2, rn1, imm7) else encStpQOff(rt1, rt2, rn1, imm7))
+            ii = ii + 2u64
+            paired = true
+          }
+        }
+      }
+      if (!paired) {
+        emitA64Inst(m, mf, o, ii, fr, g, fl, brOff, brBlk, brKind)
+        ii = ii + 1u64
+      }
     }
   }
   // patch branches
@@ -265,6 +355,8 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_SUB) { o.w32(encSubReg(sf, rd, ra, rb)); return }
   if (op == A_ADDSHL) { o.w32(encAddReg(sf, rd, ra, rb) | ((imm & 63u64).truncU32() << 10u32)); return }
   if (op == A_SUBSHL) { o.w32(encSubReg(sf, rd, ra, rb) | ((imm & 63u64).truncU32() << 10u32)); return }
+  if (op == A_ADDLSR) { o.w32(encAddReg(sf, rd, ra, rb) | (1u32 << 22u32) | ((imm & 63u64).truncU32() << 10u32)); return }
+  if (op == A_ADC) { o.w32(encAdc(sf, rd, ra, rb)); return }
   if (op == A_AND) { o.w32(encAndReg(sf, rd, ra, rb)); return }
   if (op == A_ORR) { o.w32(encOrrReg(sf, rd, ra, rb)); return }
   if (op == A_EOR) { o.w32(encEorReg(sf, rd, ra, rb)); return }
@@ -307,6 +399,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_CMPI) { o.w32(encSubsImm(sf, 31u32, ra, imm.truncU32(), ((aux >> 1u64) & 1u64).truncU32())); return }
   if (op == A_CSET) { o.w32(encCset(0u32, rd, imm.truncU32())); return }
   if (op == A_CSEL) { o.w32(encCsel(sf, rd, ra, rb, imm.truncU32())); return }
+  if (op == A_CSINC) { o.w32(encCsinc(sf, rd, ra, rb, imm.truncU32())); return }
   if (op == A_ADDS) { o.w32(encAddsReg(sf, rd, ra, rb)); return }
   if (op == A_SUBS) { o.w32(encSubsReg(sf, rd, ra, rb)); return }
   if (op == A_ADCS) { o.w32(encAdcs(sf, rd, ra, rb)); return }
@@ -443,6 +536,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_VUMIN) { o.w32(encVUmin(sz, rd, ra, rb)); return }
   if (op == A_VUMAX) { o.w32(encVUmax(sz, rd, ra, rb)); return }
   if (op == A_VUSHL) { o.w32(encVUshl(sz, rd, ra, rb)); return }
+  if (op == A_VCMEQ) { o.w32(encVCmeq(sz, rd, ra, rb)); return }
   if (op == A_VAND) { o.w32(encVAnd(rd, ra, rb)); return }
   if (op == A_VORR) { o.w32(encVOrr(rd, ra, rb)); return }
   if (op == A_VEOR) { o.w32(encVEor(rd, ra, rb)); return }

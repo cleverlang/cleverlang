@@ -87,22 +87,106 @@ partial fun M.simplify(&mut this, f: U32): U64 {
   var n = 0u64
   val bs = this.blocksOf(f)
   for (k in 0u64 until bs.len) {
+    // dead-store elimination for same-block stores to the exact same stack slot + constant offset
+    var stSlot = Buf<U64>()
+    var stOff = Buf<U64>()
+    var stInst = Buf<U32>()
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
       val nx = this.iNext[i.toU64()]
-      val r = this.simplifyInst(f, i)
-      if (r != NONE) {
-        if (r != i) {
-          this.replaceAllUses(f, i, r)
-          this.remove(i)
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (op == O_CALL || op == O_SYSCALL) {
+        stSlot.clear(); stOff.clear(); stInst.clear()
+      } else if (op == O_LOAD) {
+        val r = this.rootOf(this.iA[ii])
+        if (this.iOp[r.toU64()] == O_SLOTADDR) {
+          val rsl = this.iImm[r.toU64()]
+          for (q in 0u64 until stSlot.len) { if (stSlot[q] == rsl) { stSlot[q] = 0xFFFFFFFFFFFFFFFFu64 } }
         }
+      } else if (op == O_STORE) {
+        val adr = this.iB[ii]
+        val adri = adr.toU64()
+        var sl = 0xFFFFFFFFFFFFFFFFu64
+        var off = this.iImm[ii]
+        if (this.iOp[adri] == O_SLOTADDR) { sl = this.iImm[adri] }
+        else if (this.iOp[adri] == O_ADD && this.iOp[this.iA[adri].toU64()] == O_SLOTADDR && this.isC(this.iB[adri])) {
+          sl = this.iImm[this.iA[adri].toU64()]
+          off = off + this.cv(this.iB[adri])
+        }
+        if (sl != 0xFFFFFFFFFFFFFFFFu64) {
+          var found = 0xFFFFFFFFFFFFFFFFu64
+          for (q in 0u64 until stSlot.len) { if (stSlot[q] == sl && stOff[q] == off) { found = q } }
+          if (found != 0xFFFFFFFFFFFFFFFFu64) {
+            val prev = stInst[found]
+            if (this.iTy[this.iA[prev.toU64()].toU64()] == this.iTy[this.iA[ii].toU64()]) {
+              this.remove(prev)
+              n = n + 1u64
+            }
+            stInst[found] = i
+          } else {
+            stSlot.push(sl); stOff.push(off); stInst.push(i)
+          }
+        }
+      }
+      if (this.iOp[ii] == O_TRAPIF && this.isC(this.iA[ii]) && this.cv(this.iA[ii]) == 0u64) {
+        this.remove(i)
         n = n + 1u64
+      } else {
+        val r = this.simplifyInst(f, i)
+        if (r != NONE) {
+          if (r != i) {
+            this.replaceAllUses(f, i, r)
+            this.remove(i)
+          }
+          n = n + 1u64
+        }
       }
       i = nx
     }
   }
   this.regs[R_SR] = this.regs[R_SR] + n
   n
+}
+
+// match a shifted byte load `zext(load i8 [addr]) << sh` (or unshifted if sh == 0); returns load inst, else NONE
+partial fun M.byteLoadShift(&this, v: U32, sh: U64): U32 {
+  var x = v
+  if (sh != 0u64) {
+    val xi = x.toU64()
+    if (this.iOp[xi] != O_SHL || !this.isC(this.iB[xi]) || this.cv(this.iB[xi]) != sh) { return NONE }
+    x = this.iA[xi]
+  }
+  val xi2 = x.toU64()
+  if (this.iOp[xi2] != O_ZEXT) { return NONE }
+  val ld = this.iA[xi2]
+  if (this.iOp[ld.toU64()] != O_LOAD || this.iTy[ld.toU64()] != T_I8) { return NONE }
+  ld
+}
+
+// decompose byte address `addr + imm` into (ptrBase, idxBase, constOff): handles base + (idx + c) or base + idx
+partial fun M.byteAddrParts(&this, ld: U32, outIdx: &mut U32, outOff: &mut U64): U32 {
+  val ldi = ld.toU64()
+  val ad = this.iA[ldi]
+  val adi = ad.toU64()
+  outOff = this.iImm[ldi]
+  outIdx = NONE
+  if (this.iOp[adi] == O_ADD && this.iTy[adi] == T_I64) {
+    val a = this.iA[adi]
+    val b = this.iB[adi]
+    if (this.isC(b)) {
+      outOff = outOff + this.cv(b)
+      return a
+    }
+    if (this.iOp[b.toU64()] == O_ADD && this.isC(this.iB[b.toU64()])) {
+      outIdx = this.iA[b.toU64()]
+      outOff = outOff + this.cv(this.iB[b.toU64()])
+      return a
+    }
+    outIdx = b
+    return a
+  }
+  ad
 }
 
 // the replacement value of i (NONE: unchanged; i itself: rewritten in place)
@@ -184,15 +268,75 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   }
   if (op == O_SELECT && this.iB[ii] == this.iC[ii]) { return this.iB[ii] }
   if (op == O_SELECT && this.isC(a)) { return if (this.cv(a) != 0u64) this.iB[ii] else this.iC[ii] }
+  if (op == O_SELECT && this.iTy[a.toU64()] == T_I1 && this.isC(this.iB[ii]) && this.isC(this.iC[ii])) {
+    val tv = this.cv(this.iB[ii]) & mk
+    val fv = this.cv(this.iC[ii]) & mk
+    if (tv == 1u64 && fv == 0u64) {
+      return if (t == T_I1) a else this.before(i, O_ZEXT, t, a, NONE, 0u64)
+    }
+  }
+  if ((op == O_ADC || op == O_ADCO) && this.isC(this.iC[ii]) && this.cv(this.iC[ii]) == 0u64) {
+    val amk = tyMask(this.iTy[a.toU64()])
+    if (this.isC(a) && (this.cv(a) & amk) == 0u64) {
+      return if (op == O_ADC) b else this.before(i, O_CONST, T_I1, NONE, NONE, 0u64)
+    }
+    if (this.isC(b) && (this.cv(b) & amk) == 0u64) {
+      return if (op == O_ADC) a else this.before(i, O_CONST, T_I1, NONE, NONE, 0u64)
+    }
+  }
   if (op == O_ICMP && a == b) {
     val cc = this.iImm[ii]
     val r = cc == CC_EQ || cc == CC_ULE || cc == CC_UGE || cc == CC_SLE || cc == CC_SGE
     return this.before(i, O_CONST, T_I1, NONE, NONE, if (r) 1u64 else 0u64)
   }
+  if (op == O_ICMP && bc && this.iOp[a.toU64()] == O_ZEXT) {
+    val st = this.iTy[this.iA[a.toU64()].toU64()]
+    val dt = this.iTy[a.toU64()]
+    if (tyBits(st) < tyBits(dt)) {
+      val mx = tyMask(st)
+      val cc = this.iImm[ii]
+      if (cc == CC_UGE && bv > mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
+      if (cc == CC_ULT && bv > mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+      if (cc == CC_UGT && bv >= mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
+      if (cc == CC_ULE && bv >= mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+    }
+  }
   if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_ULT) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
   if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_UGE) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
   if (op == O_TRUNC && this.iOp[a.toU64()] == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == t) { return this.iA[a.toU64()] }
   if (op == O_ZEXT && this.iTy[a.toU64()] == t) { return a }
+  // 4-byte big-endian load fusion: (((b0 << 24) | (b1 << 16)) | (b2 << 8)) | b3 -> bswap32(load i32 [p0])
+  if (op == O_OR && t == T_I32 && this.iOp[a.toU64()] == O_OR && this.iOp[this.iA[a.toU64()].toU64()] == O_OR) {
+    val or1 = a.toU64()
+    val or0 = this.iA[or1].toU64()
+    val l0 = this.byteLoadShift(this.iA[or0], 24u64)
+    val l1 = this.byteLoadShift(this.iB[or0], 16u64)
+    val l2 = this.byteLoadShift(this.iB[or1], 8u64)
+    val l3 = this.byteLoadShift(b, 0u64)
+    val blk = this.iBlk[ii]
+    if (l0 != NONE && l1 != NONE && l2 != NONE && l3 != NONE &&
+        this.iBlk[l0.toU64()] == blk && this.iBlk[l1.toU64()] == blk && this.iBlk[l2.toU64()] == blk && this.iBlk[l3.toU64()] == blk) {
+      var x0 = NONE; var o0 = 0u64; val p0 = this.byteAddrParts(l0, x0, o0)
+      var x1 = NONE; var o1 = 0u64; val p1 = this.byteAddrParts(l1, x1, o1)
+      var x2 = NONE; var o2 = 0u64; val p2 = this.byteAddrParts(l2, x2, o2)
+      var x3 = NONE; var o3 = 0u64; val p3 = this.byteAddrParts(l3, x3, o3)
+      if (p0 == p1 && p0 == p2 && p0 == p3 && x0 == x1 && x0 == x2 && x0 == x3 &&
+          o1 == o0 + 1u64 && o2 == o0 + 2u64 && o3 == o0 + 3u64) {
+        // verify no intervening store or call between l0 and i
+        var safe = true
+        var sc = l0
+        while (sc != NONE && sc != i && safe) {
+          val sop = this.iOp[sc.toU64()]
+          if (sop == O_STORE || sop == O_CALL || sop == O_SYSCALL) { safe = false }
+          sc = this.iNext[sc.toU64()]
+        }
+        if (safe) {
+          val wld = this.before(i, O_LOAD, T_I32, this.iA[l0.toU64()], NONE, this.iImm[l0.toU64()])
+          return this.before(i, O_BSWAP, T_I32, wld, NONE, 0u64)
+        }
+      }
+    }
+  }
   // xor(xor(x, c1), c2)
   if (op == O_XOR && bc && this.iOp[a.toU64()] == O_XOR && this.isC(this.iB[a.toU64()])) {
     val c1 = this.cv(this.iB[a.toU64()])

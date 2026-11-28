@@ -109,6 +109,10 @@ const A_SUBSHL: U8 = 96u8
 const A_VFMIN: U8 = 97u8
 const A_VFMAX: U8 = 98u8
 const A_VMOVQ: U8 = 99u8    // unused
+const A_ADC: U8 = 100u8     // d = a + b + C (does not set flags)
+const A_ADDLSR: U8 = 101u8  // d = a + (b >> imm)
+const A_VCMEQ: U8 = 102u8   // vector lane equality (aux = size)
+const A_CSINC: U8 = 103u8   // d = cond ? a : b + 1, imm = cond
 
 // AArch64 condition codes
 const AC_EQ: U64 = 0u64
@@ -369,6 +373,36 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
         }
         if (seen != this.uses[i.toU64()]) { onlyFlags = false }
         if (onlyFlags) { this.fused[i.toU64()] = 2u8 }
+      }
+      if (op == O_ADD) {
+        val ii = i.toU64()
+        val t = m.iTy[ii]
+        if (t == T_I64 || t == T_I32) {
+          val a = m.iA[ii]
+          val b = m.iB[ii]
+          val bi = b.toU64()
+          if (!this.isConst(m, a) && m.iOp[bi] == O_LSHR && this.isConst(m, m.iB[bi]) &&
+              this.uses[bi] == 1u32 && m.iBlk[bi] == m.iBlk[ii] && this.cval(m, m.iB[bi]) < tyBits(t) && this.fused[bi] == 0u8) {
+            this.fused[bi] = 1u8
+          }
+        }
+      }
+      if (op == O_SELECT) {
+        val ii = i.toU64()
+        val t = m.iTy[ii]
+        val ci = m.iA[ii].toU64()
+        val flagCond = (m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && ((this.uses[ci] == 1u32 && m.iNext[ci] == i) || this.fused[ci] == 2u8)
+        if (flagCond && (t == T_I64 || t == T_I32)) {
+          val b = m.iB[ii]
+          val c = m.iC[ii]
+          val bi = b.toU64()
+          val ci2 = c.toU64()
+          if (m.iOp[bi] == O_ADD && this.isConst(m, m.iB[bi]) && this.cval(m, m.iB[bi]) == 1u64 && this.uses[bi] == 1u32 && m.iBlk[bi] == m.iBlk[ii] && this.fused[bi] == 0u8) {
+            this.fused[bi] = 3u8
+          } else if (m.iOp[ci2] == O_ADD && this.isConst(m, m.iB[ci2]) && this.cval(m, m.iB[ci2]) == 1u64 && this.uses[ci2] == 1u32 && m.iBlk[ci2] == m.iBlk[ii] && this.fused[ci2] == 0u8) {
+            this.fused[ci2] = 3u8
+          }
+        }
       }
       if (op == O_LOAD || op == O_STORE) {
         // address arithmetic folded into the access (single use, same block) emits nothing
@@ -824,6 +858,20 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     var cond = AC_NE
     val ci = a.toU64()
     if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && ((this.uses[ci] == 1u32 && m.iNext[ci] == i) || this.fused[ci] == 2u8)) {
+      if (clsOf(t) == 0u8 && this.fused[b.toU64()] == 3u8) {
+        val rx = this.reg(m, mf, m.iA[b.toU64()])
+        val rc = this.reg(m, mf, c)
+        cond = this.flagsFor(m, mf, a)
+        val z = this.e3(mf, A_CSINC, d, rc, rx, NONE, cond ^ 1u64, sfOf(t))
+        return
+      }
+      if (clsOf(t) == 0u8 && this.fused[c.toU64()] == 3u8) {
+        val rb = this.reg(m, mf, b)
+        val rx = this.reg(m, mf, m.iA[c.toU64()])
+        cond = this.flagsFor(m, mf, a)
+        val z = this.e3(mf, A_CSINC, d, rb, rx, NONE, cond, sfOf(t))
+        return
+      }
       // operands first (materializing them must not clobber the flags afterwards)
       val rb = this.reg(m, mf, b)
       val rc = this.reg(m, mf, c)
@@ -1004,7 +1052,7 @@ partial fun Isel.selCarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (pt != NONE) {
     this.regs[IS_FLAGS] = pt.toU64()
     // the carry out as a value only if something other than the next link of the chain needs it
-    if (this.uses[pt.toU64()] > 0u32 && !this.chainOnly(m, pt)) {
+    if (this.uses[pt.toU64()] > 0u32 && !this.chainOnlyA64(m, pt)) {
       val co = this.reg(m, mf, pt)
       val z = this.e(mf, A_CSET, co, NONE, NONE, if (add) AC_HS else AC_LO, 0u64)
       this.regs[IS_FLAGS] = pt.toU64()
@@ -1023,11 +1071,9 @@ partial fun Isel.selCarry(&mut this, m: &M, mf: &mut Mf, i: U32) {
   mf.regs[14u64] = mf.regs[14u64] + 1u64
 }
 
-// is the carry value only consumed (through a zext) as the carry input of the next ADC/SBC that
-// immediately follows its own pair?
+// is the carry value only consumed (through a zext) as the carry input of the next ADC/SBC
+// (used by x86-64 xcarry, which does not fuse O_ADD + zext(adco))
 partial fun Isel.chainOnly(&this, m: &M, co: U32): Bool {
-  // the users: a single ZEXT whose single user is the next ADC/SBC's c operand, nothing between
-  // that could clobber the flags at selection time (other carry pairs, moves, constants are fine)
   var j = m.iNext[co.toU64()]
   var steps = 0u64
   while (j != NONE && steps < 12u64) {
@@ -1035,7 +1081,6 @@ partial fun Isel.chainOnly(&this, m: &M, co: U32): Bool {
     val op = m.iOp[ji]
     if (op == O_ZEXT && m.iA[ji] == co) {
       if (this.uses[co.toU64()] != 1u32 || this.uses[ji] != 1u32) { return false }
-      // its user must be the next ADC/SBC
       var q = m.iNext[ji]
       var s2 = 0u64
       while (q != NONE && s2 < 12u64) {
@@ -1050,6 +1095,36 @@ partial fun Isel.chainOnly(&this, m: &M, co: U32): Bool {
     }
     if ((op == O_ADC || op == O_SBC) && m.iC[ji] == co) { return this.uses[co.toU64()] == 1u32 }
     if (!(op == O_CONST || op == O_LOAD || op == O_GADDR)) { return false }
+    j = m.iNext[ji]
+    steps = steps + 1u64
+  }
+  false
+}
+
+// AArch64: also allows a single O_ADD consuming zext(adco) via `adc d, x, xzr`
+partial fun Isel.chainOnlyA64(&this, m: &M, co: U32): Bool {
+  var j = m.iNext[co.toU64()]
+  var steps = 0u64
+  while (j != NONE && steps < 12u64) {
+    val ji = j.toU64()
+    val op = m.iOp[ji]
+    if (op == O_ZEXT && m.iA[ji] == co) {
+      if (this.uses[co.toU64()] != 1u32 || this.uses[ji] != 1u32) { return false }
+      var q = m.iNext[ji]
+      var s2 = 0u64
+      while (q != NONE && s2 < 12u64) {
+        val qi = q.toU64()
+        val qo = m.iOp[qi]
+        if ((qo == O_ADC || qo == O_SBC) && m.iC[qi] == j) { return true }
+        if (qo == O_ADD && m.iTy[qi] != T_I8 && m.iTy[qi] != T_I16 && (m.iA[qi] == j || m.iB[qi] == j)) { return true }
+        if (!(qo == O_CONST || qo == O_LOAD || qo == O_ZEXT || qo == O_GADDR || qo == O_ADD || qo == O_MUL || qo == O_UMULH)) { return false }
+        q = m.iNext[qi]
+        s2 = s2 + 1u64
+      }
+      return false
+    }
+    if ((op == O_ADC || op == O_SBC) && m.iC[ji] == co) { return this.uses[co.toU64()] == 1u32 }
+    if (!(op == O_CONST || op == O_LOAD || op == O_GADDR || op == O_ADD || op == O_MUL || op == O_UMULH)) { return false }
     j = m.iNext[ji]
     steps = steps + 1u64
   }

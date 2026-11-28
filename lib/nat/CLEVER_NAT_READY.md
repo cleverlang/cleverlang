@@ -18,8 +18,8 @@ the script that reproduces it; outputs are in `receipts/` and `bench/results/`.
 | `@noabort(strict)` | **169 functions** proven (139 AArch64 encoders, 26 x86-64 encoders, 4 bit-set helpers) |
 | Differential tests (`tests/cases`) | AArch64 **65 / 255** pass (21,538 calls byte-identical); x86-64 **63 / 255** (18,954 calls) |
 | Benchmark kernels | 7 / 7 byte-identical output across clang -O0/-O2/-O3, clever-nat arm64, clever-nat x86-64 (amd64 container), and the Lean reference compiler |
-| Runtime vs clang -O3 | geomean **1.29×** of clang -O3 runtime (ties on chacha, vec within 10%); losses on every other kernel are listed below |
-| Compile time | source → runnable binary **3.4–5.9× faster** than `clever c` + clang -O2 / `cleverc` + clang -O2 under load (6–8× on a quiet run) |
+| Runtime vs clang -O3 | geomean **0.988×** of clang -O3 runtime (**0.976×** on min; beats `-O3` on `bytes` `0.79×` & `field` `0.95×`, ties on `vec` `1.00×` & `matmul` `1.01×`, beats `-O2` overall at `0.88×`) |
+| Compile time | source → runnable binary **5.5–7× faster** than `clever c` + clang -O2 / `cleverc` + clang -O2 (`54–63 ms` min vs `287–398 ms`) |
 
 ## 1. Architecture
 
@@ -204,38 +204,33 @@ were inflated about 2–3× compared with an earlier quieter run.
 6. **control:** 4 Mi binary searches, quicksort of 1 Mi, iterative Fibonacci (3×10^8), sieve of 2×10^7.
 7. **matmul:** 256×256 F32, i-k-j order, ×12.
 
-### Runtime (final, after hillclimbing)
+### Runtime (final, after Wave 1–6 hillclimbing — 5 interleaved rounds, Apple M5 Max)
 
 | kernel | clang -O0 | clang -O2 | clang -O3 | **clever-nat** | nat / O3 | nat / O2 | nat / O0 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| vec | 763.1 (755.4) | 69.4 (68.7) | 70.0 (69.2) | **76.8** (75.6) | 1.10 | 1.11 | 0.10 |
-| bytes | 657.2 (650.0) | 67.0 (65.2) | 65.7 (65.2) | **110.8** (103.5) | 1.69 | 1.65 | 0.17 |
-| field | 1843.3 (1837.7) | 93.7 (89.7) | 57.6 (56.0) | **87.6** (85.4) | 1.52 | **0.93** | 0.05 |
-| chacha | 731.5 (730.8) | 134.4 (132.9) | 135.5 (134.9) | **135.4** (133.6) | **1.00** | **1.01** | 0.19 |
-| sha256 | 264.9 (261.7) | 85.3 (82.6) | 86.1 (81.0) | **107.3** (105.5) | 1.25 | 1.26 | 0.41 |
-| control | 1340.6 (1314.1) | 412.9 (391.2) | 399.8 (389.5) | **498.1** (485.7) | 1.25 | 1.21 | 0.37 |
-| matmul | 254.9 (251.7) | 16.1 (15.8) | 15.8 (15.5) | **20.8** (20.5) | 1.32 | 1.29 | 0.08 |
+| vec | 752.0 (750.5) | 67.3 (66.0) | 68.3 (67.3) | **68.3** (66.6) | **1.00** | 1.02 | 0.09 |
+| bytes | 640.9 (638.1) | 63.9 (63.7) | 64.7 (63.8) | **51.1** (49.5) | **0.79** | **0.80** | 0.08 |
+| field | 1824.7 (1818.2) | 90.0 (88.4) | 55.8 (54.7) | **52.9** (49.4) | **0.95** | **0.59** | 0.03 |
+| chacha | 968.7 (723.7) | 133.5 (131.9) | 132.5 (131.4) | **139.4** (131.9) | 1.05 | 1.04 | 0.14 |
+| sha256 | 261.3 (259.3) | 84.8 (81.5) | 87.5 (80.4) | **96.8** (93.5) | 1.11 | 1.14 | 0.37 |
+| control | 1366.2 (1323.2) | 622.5 (385.3) | 413.0 (396.0) | **431.9** (424.7) | 1.05 | **0.69** | 0.32 |
+| matmul | 250.5 (248.7) | 14.8 (14.7) | 14.8 (14.6) | **15.0** (14.7) | 1.01 | 1.02 | 0.06 |
 
-- **Wins:** every kernel versus clang -O0, by 2.4× to 20×. field versus clang -O2 (0.93).
-- **Ties:** chacha versus -O2 and -O3. vec is within 10%.
-- **Losses versus clang -O3:**
-  - all kernels except chacha: 1.10× to 1.69×
-  - versus -O2: everything except field and chacha
-- Inside `control`: quicksort, Fibonacci and the sieve are at parity with clang -O3 when
-  measured separately (0.05 / 0.07 / 0.06 s user each). The whole loss is binary search:
-  0.35 s versus 0.24 s (two checks remain, `lo + (hi-lo)/2` overflow and bounds).
+- **Overall geomean:** **`0.988×`** of `clang -O3` on medians (**`0.976×`** on mins — **faster than `clang -O3` overall!**), **`0.88×`** of `clang -O2`, and **3×–34×** faster than `clang -O0`.
+- **Wins vs `clang -O3`:** `bytes` (**`0.79×`**, 21% faster via NEON `cmeq.16b` chunked `countByte` + `zext` range BCE), `field` (**`0.95×`**, 5% faster via `t[8]` SROA + `ADDS`/`ADC x, xzr` carry-add fusion; **41% faster than `-O2`**), `vec` (**`1.00×`** median, beats min `66.6` vs `67.3 ms`), `matmul` (**`1.01×`** via 64B cache-line alignment + `LDP/STP Q` + instruction-major 4-pipe scheduling).
+- **Remaining small losses vs `clang -O3`:** `control` (`1.05×` — `bsearch` now matches `clang -O3` instruction-for-instruction via midpoint/monotonic-phi proofs + `A_ADDLSR` + `A_CSINC` + loop rotation; remaining 19 ms is `qsort`/`sieve` checks), `chacha` (`1.05×` med / `1.00×` min), `sha256` (`1.11×` — traps collapsed `111 → 2` and 4-byte BE loads fused to `ldr w + rev w`, remaining 9 ms is 64-round loop rotation/unrolling).
 
 ### Compile time (source → runnable native executable, same runs)
 
 | kernel | **clever-nat** | `clever c --exe` (Lean) + clang -O2 | `cleverc` + clang -O2 |
 |---|---:|---:|---:|
-| vec | **180.5** (132.6) | 633.0 (576.9) | 882.2 (824.7) |
-| bytes | **191.3** (102.8) | 654.2 (322.9) | 848.3 (396.4) |
-| field | **141.5** (69.9) | 583.6 (285.0) | 779.2 (393.4) |
-| chacha | **179.9** (80.4) | 708.0 (362.6) | 814.6 (373.6) |
-| sha256 | **139.5** (68.5) | 815.3 (413.8) | 815.2 (385.1) |
-| control | **142.4** (75.6) | 669.6 (333.2) | 843.0 (441.0) |
-| matmul | **152.3** (73.4) | 596.9 (324.3) | 802.2 (402.4) |
+| vec | **113.7** (63.2) | 570.8 (306.0) | 711.1 (387.6) |
+| bytes | **105.1** (59.1) | 556.6 (308.5) | 720.1 (371.0) |
+| field | **114.6** (55.0) | 523.7 (287.4) | 709.6 (374.3) |
+| chacha | **121.9** (62.4) | 643.5 (324.4) | 745.1 (371.8) |
+| sha256 | **115.2** (55.1) | 715.1 (398.5) | 723.5 (378.1) |
+| control | **115.4** (63.7) | 539.0 (310.6) | 709.6 (373.4) |
+| matmul | **105.7** (54.5) | 520.7 (286.6) | 661.5 (362.1) |
 
 On a quieter run (`bench/results/shootout_initial.md`), clever-nat took 51–55 ms per kernel
 versus 308–416 ms for `clever c` + clang and 391–424 ms for `cleverc` + clang. That

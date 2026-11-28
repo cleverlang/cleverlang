@@ -12,6 +12,40 @@ package nat
 //   * `trapif (icmp uge p q)` when the fact p < q holds already.
 // =============================================================================================
 
+// is m == lo + ((hi - lo) >> 1) (unsigned midpoint)?
+partial fun M.isMidpoint(&this, m: U32, lo: U32, hi: U32): Bool {
+  val mi = m.toU64()
+  if (this.iOp[mi] != O_ADD) { return false }
+  var half = NONE
+  if (this.iA[mi] == lo) { half = this.iB[mi] }
+  else if (this.iB[mi] == lo) { half = this.iA[mi] }
+  else { return false }
+  val hi2 = half.toU64()
+  if (this.iOp[hi2] != O_LSHR || !this.isC(this.iB[hi2]) || this.cv(this.iB[hi2]) != 1u64) { return false }
+  val df = this.iA[hi2].toU64()
+  this.iOp[df] == O_SUB && this.iA[df] == hi && this.iB[df] == lo
+}
+
+// is hi a loop phi starting at bound whose back-edge stays <= hi (hi or mid < hi)?
+partial fun M.phiDecreasing(&this, hi: U32, bound: U32, mid: U32): Bool {
+  val hi2 = hi.toU64()
+  if (this.iOp[hi2] != O_PHI) { return false }
+  val l = this.iX[hi2]
+  if (this.listLen(l) != 4u64) { return false }
+  val v0 = this.listAt(l, 1u64)
+  val v1 = this.listAt(l, 3u64)
+  var upd = NONE
+  if (v0 == bound) { upd = v1 } else if (v1 == bound) { upd = v0 } else { return false }
+  if (upd == hi || upd == mid) { return true }
+  val ui = upd.toU64()
+  if (this.iOp[ui] == O_SELECT) {
+    val sb = this.iB[ui]
+    val sc = this.iC[ui]
+    return (sb == hi || sb == mid) && (sc == hi || sc == mid)
+  }
+  false
+}
+
 partial fun M.factsElim(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
@@ -62,6 +96,102 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
           }
         }
       }
+      // Coalesce consecutive bounds/overflow checks `base + K` inside every call-free run:
+      // local stack-slot stores (non-escaping) do not affect buffer bases/lengths or trap ordering
+      // if hoisted before the first trap of the run (no observable effects before trapping!).
+      var runStart = this.bFirst[bi]
+      while (runStart != NONE) {
+        val rsOp = this.iOp[runStart.toU64()]
+        val rsSlotStore = rsOp == O_STORE && this.iOp[this.rootOf(this.iB[runStart.toU64()]).toU64()] == O_SLOTADDR
+        if ((rsOp == O_STORE && !rsSlotStore) || rsOp == O_CALL || rsOp == O_SYSCALL || rsOp == O_TRAP) {
+          runStart = this.iNext[runStart.toU64()]
+        } else {
+          var cBase = Buf<U32>()
+          var cLen = Buf<U32>()
+          var cMaxK = Buf<U64>()
+          var cCnt = Buf<U64>()
+          var firstTr = NONE
+          var scan = runStart
+          while (scan != NONE) {
+            val sop = this.iOp[scan.toU64()]
+            val sSlotStore = sop == O_STORE && this.iOp[this.rootOf(this.iB[scan.toU64()]).toU64()] == O_SLOTADDR
+            if ((sop == O_STORE && !sSlotStore) || sop == O_CALL || sop == O_SYSCALL || sop == O_TRAP) { break }
+            if (sop == O_TRAPIF) {
+              if (firstTr == NONE) { firstTr = scan }
+              if (this.iImm[scan.toU64()] == TR_BOUNDS) {
+                val sc = this.iA[scan.toU64()].toU64()
+                if (this.iOp[sc] == O_ICMP && this.iImm[sc] == CC_UGE) {
+                  val idx = this.iA[sc]
+                  val len = this.iB[sc]
+                  val idxi = idx.toU64()
+                  var base = idx
+                  var kk0 = 0u64
+                  if (this.iOp[idxi] == O_ADD && this.isC(this.iB[idxi]) && this.iTy[idxi] == T_I64) {
+                    base = this.iA[idxi]
+                    kk0 = this.cv(this.iB[idxi])
+                  }
+                  if (this.iBlk[base.toU64()] != b || this.iOp[base.toU64()] != O_ADD) {
+                    var slot = 0xFFFFFFFFFFFFFFFFu64
+                    for (q in 0u64 until cBase.len) { if (cBase[q] == base && cLen[q] == len) { slot = q } }
+                    if (slot == 0xFFFFFFFFFFFFFFFFu64) {
+                      cBase.push(base); cLen.push(len); cMaxK.push(kk0); cCnt.push(1u64)
+                    } else {
+                      cCnt[slot] = cCnt[slot] + 1u64
+                      if (kk0 > cMaxK[slot]) { cMaxK[slot] = kk0 }
+                    }
+                  }
+                }
+              }
+            }
+            scan = this.iNext[scan.toU64()]
+          }
+          val runEnd = scan
+          if (firstTr != NONE) {
+            for (q in 0u64 until cBase.len) {
+              if (cCnt[q] >= 4u64 && cMaxK[q] > 0u64 && cMaxK[q] <= 256u64) {
+                val kc = this.before(firstTr, O_CONST, T_I64, NONE, NONE, cMaxK[q])
+                val hiIdx = this.before(firstTr, O_ADD, T_I64, cBase[q], kc, 0u64)
+                val ovf = this.before(firstTr, O_ICMP, T_I1, hiIdx, cBase[q], CC_ULT)
+                val t1 = this.mkInst(O_TRAPIF, T_VOID, ovf, NONE, NONE, TR_OVERFLOW, 0u32)
+                this.insertBefore(firstTr, t1)
+                val bnd = this.before(firstTr, O_ICMP, T_I1, hiIdx, cLen[q], CC_UGE)
+                val t2 = this.mkInst(O_TRAPIF, T_VOID, bnd, NONE, NONE, TR_BOUNDS, 0u32)
+                this.insertBefore(firstTr, t2)
+                var s3 = firstTr
+                while (s3 != NONE && s3 != runEnd) {
+                  val s3nx = this.iNext[s3.toU64()]
+                  if (this.iOp[s3.toU64()] == O_TRAPIF) {
+                    val sc = this.iA[s3.toU64()].toU64()
+                    if (this.iOp[sc] == O_ICMP) {
+                      val cc = this.iImm[sc]
+                      val sx = this.iA[sc]
+                      val sy = this.iB[sc]
+                      var sub = false
+                      if (cc == CC_UGE && sy == cLen[q]) {
+                        if (sx == cBase[q]) { sub = true }
+                        else if (this.iOp[sx.toU64()] == O_ADD && this.iA[sx.toU64()] == cBase[q] && this.isC(this.iB[sx.toU64()]) && this.cv(this.iB[sx.toU64()]) <= cMaxK[q]) { sub = true }
+                      } else if (cc == CC_ULT && this.iOp[sx.toU64()] == O_ADD && this.isC(this.iB[sx.toU64()])) {
+                        val a1 = this.iA[sx.toU64()]
+                        val k1 = this.cv(this.iB[sx.toU64()])
+                        if (a1 == cBase[q] && sy == cBase[q] && k1 <= cMaxK[q]) { sub = true }
+                        else if (a1 == cBase[q] && k1 <= cMaxK[q] && this.iOp[sy.toU64()] == O_ADD && this.iA[sy.toU64()] == cBase[q] && this.isC(this.iB[sy.toU64()]) && this.cv(this.iB[sy.toU64()]) <= k1) { sub = true }
+                        else if (this.iOp[a1.toU64()] == O_ADD && this.iA[a1.toU64()] == cBase[q] && this.isC(this.iB[a1.toU64()]) && sy == a1 && this.cv(this.iB[a1.toU64()]) + k1 <= cMaxK[q]) { sub = true }
+                      }
+                      if (sub) {
+                        if (s3 == firstTr) { firstTr = s3nx }
+                        this.remove(s3)
+                        removed = removed + 1u64
+                      }
+                    }
+                  }
+                  s3 = s3nx
+                }
+              }
+            }
+          }
+          runStart = runEnd
+        }
+      }
       var i = this.bFirst[bi]
       while (i != NONE) {
         val nx = this.iNext[i.toU64()]
@@ -75,11 +205,26 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
           if (cc == CC_ULT && this.iOp[x.toU64()] == O_ADD && this.iA[x.toU64()] == y && this.isC(this.iB[x.toU64()]) && this.cv(this.iB[x.toU64()]) == 1u64) {
             // overflow of y + 1: y < anything
             for (k in 0u64 until fp.len) { if (fp[k] == y && fs[k] == 1u8) { dead = true } }
+          } else if (cc == CC_ULT && this.iOp[x.toU64()] == O_ADD) {
+            // overflow of lo + ((hi - lo) >> 1) when lo < hi
+            for (k in 0u64 until fp.len) {
+              if (fp[k] == y && fs[k] == 1u8 && this.isMidpoint(x, fp[k], fq[k])) { dead = true }
+            }
           } else if (cc == CC_ULT) {
             // x < y traps: dead when y < x or y <= x is known
             for (k in 0u64 until fp.len) { if (fp[k] == y && fq[k] == x) { dead = true } }
           } else if (cc == CC_UGE) {
-            for (k in 0u64 until fp.len) { if (fp[k] == x && fq[k] == y && fs[k] == 1u8) { dead = true } }
+            for (k in 0u64 until fp.len) {
+              if (fp[k] == x && fq[k] == y && fs[k] == 1u8) { dead = true }
+              if (fs[k] == 1u8 && this.isMidpoint(x, fp[k], fq[k]) && (fq[k] == y || this.phiDecreasing(fq[k], y, x))) { dead = true }
+              // 1-hop transitivity: x < mid <= y or x <= mid < y => x < y
+              if (fp[k] == x) {
+                val mid = fq[k]
+                for (k2 in 0u64 until fp.len) {
+                  if (fp[k2] == mid && fq[k2] == y && (fs[k] == 1u8 || fs[k2] == 1u8)) { dead = true }
+                }
+              }
+            }
           }
           if (dead) {
             this.remove(i)

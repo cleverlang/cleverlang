@@ -190,6 +190,147 @@ partial fun M.hoistSide(&mut this, x: U32, at: U32) {
   }
 }
 
+// ---- loop rotation for 2-block loops {h, b} -> pre-guard h + bottom-tested b ----
+partial fun M.rotateLoops(&mut this, f: U32): U64 {
+  var count = 0u64
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var lp = newLoops()
+  this.findLoops(f, c, lp)
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  this.users(f, uStart, uList)
+  for (l in 0u64 until lp.header.len) {
+    if (lp.bodyCnt[l] == 2u32 && lp.nLatch[l] == 1u32) {
+      val h = lp.header[l]
+      val b = lp.latch[l]
+      val pre = this.preheaderOf(c, lp, l.truncU32())
+      val t = this.bLast[h.toU64()]
+      val bt = this.bLast[b.toU64()]
+      if (pre != NONE && b != h && t != NONE && this.iOp[t.toU64()] == O_CBR && bt != NONE && this.iOp[bt.toU64()] == O_BR && this.iB[bt.toU64()] == h) {
+        val tb = this.iB[t.toU64()]
+        val fb = this.iC[t.toU64()]
+        val bodyOnTrue = tb == b
+        val exit = if (bodyOnTrue) fb else tb
+        val cond = this.iA[t.toU64()]
+        if ((tb == b || fb == b) && exit != h && exit != b && c.pCnt[exit.toU64()] == 1u32 &&
+            this.iOp[cond.toU64()] == O_ICMP && this.iBlk[cond.toU64()] == h) {
+          // check header has ONLY phis + cond + cbr
+          var phis = Buf<U32>()
+          var inits = Buf<U32>()
+          var upds = Buf<U32>()
+          var ok = true
+          var i = this.bFirst[h.toU64()]
+          while (i != NONE && ok) {
+            val op = this.iOp[i.toU64()]
+            if (op == O_PHI) {
+              val pl = this.iX[i.toU64()]
+              if (this.listLen(pl) != 4u64) { ok = false }
+              else {
+                var ini = NONE
+                var upd = NONE
+                for (q in 0u64 until 2u64) {
+                  if (this.listAt(pl, 2u64 * q) == pre) { ini = this.listAt(pl, 2u64 * q + 1u64) }
+                  else if (this.listAt(pl, 2u64 * q) == b) { upd = this.listAt(pl, 2u64 * q + 1u64) }
+                }
+                if (ini == NONE || upd == NONE) { ok = false }
+                else { phis.push(i); inits.push(ini); upds.push(upd) }
+              }
+            } else if (i != cond && i != t) {
+              ok = false
+            }
+            i = this.iNext[i.toU64()]
+          }
+          // cond must only be used by t
+          val ci = cond.toU64()
+          if (ok) {
+            for (q in uStart[ci].toU64() until uStart[ci + 1u64].toU64()) {
+              val us = uList[q]
+              if (us != NONE && us != t) { ok = false }
+            }
+          }
+          // exit must not have phis (c.pCnt == 1 already guarantees no multi-pred phis; skip if any phi exists)
+          if (ok && this.bFirst[exit.toU64()] != NONE && this.iOp[this.bFirst[exit.toU64()].toU64()] == O_PHI) { ok = false }
+          if (ok && phis.len > 0u64) {
+            // 1. rewrite cond in h to test init values
+            var ca = this.iA[ci]
+            var cb = this.iB[ci]
+            var ua = ca
+            var ub = cb
+            for (k in 0u64 until phis.len) {
+              if (ca == phis[k]) { ca = inits[k]; ua = upds[k] }
+              if (cb == phis[k]) { cb = inits[k]; ub = upds[k] }
+            }
+            this.iA[ci] = ca
+            this.iB[ci] = cb
+            // 2. move phis from h to top of b with preds [h: init, b: upd]
+            var k = phis.len
+            while (k > 0u64) {
+              k = k - 1u64
+              val p = phis[k]
+              this.unlink(p)
+              var it = Buf<U32>(); it.push(h); it.push(inits[k]); it.push(b); it.push(upds[k])
+              val nl = this.newList(it)
+              this.iX[p.toU64()] = nl
+              this.prepend(b, p)
+            }
+            // 3. replace trailing `br h` in b with bottom-tested `cbr cond2, b, exit`
+            this.remove(bt)
+            val cond2 = this.emit(b, O_ICMP, T_I1, ua, ub, this.iImm[ci])
+            if (bodyOnTrue) { this.cbr(b, cond2, b, exit) } else { this.cbr(b, cond2, exit, b) }
+            // 4. any outside use of a moved phi gets a join phi in exit: [h: init, b: upd]
+            // Create ALL exit phis first so one exit phi's [b: upd] never gets rewritten to another exit phi!
+            val bs = this.blocksOf(f)
+            var epList = Buf<U32>()
+            var epFor = Buf<U32>()
+            for (pk in 0u64 until phis.len) {
+              val p = phis[pk]
+              var usedOut = false
+              for (bi2 in 0u64 until bs.len) {
+                val bk = bs[bi2]
+                if (bk != h && bk != b) {
+                  var j = this.bFirst[bk.toU64()]
+                  while (j != NONE) {
+                    val ops = this.operands(j)
+                    for (q in 0u64 until ops.len) { if (ops[q] == p) { usedOut = true } }
+                    j = this.iNext[j.toU64()]
+                  }
+                }
+              }
+              if (usedOut) {
+                var eIt = Buf<U32>(); eIt.push(h); eIt.push(inits[pk]); eIt.push(b); eIt.push(upds[pk])
+                val eL = this.newList(eIt)
+                val ep = this.mkInst(O_PHI, this.iTy[p.toU64()], NONE, NONE, NONE, 0u64, eL)
+                this.prepend(exit, ep)
+                epList.push(ep)
+                epFor.push(p)
+              }
+            }
+            for (ek in 0u64 until epList.len) {
+              val ep = epList[ek]
+              val p = epFor[ek]
+              for (bi2 in 0u64 until bs.len) {
+                val bk = bs[bi2]
+                if (bk != h && bk != b) {
+                  var j = this.bFirst[bk.toU64()]
+                  while (j != NONE) {
+                    var isNewEp = false
+                    for (q in 0u64 until epList.len) { if (epList[q] == j) { isNewEp = true } }
+                    if (!isNewEp) { this.replaceIn(j, p, ep) }
+                    j = this.iNext[j.toU64()]
+                  }
+                }
+              }
+            }
+            count = count + 1u64
+          }
+        }
+      }
+    }
+  }
+  count
+}
+
 // ---- CFG simplification ----
 partial fun M.retarget(&mut this, p: U32, from: U32, to: U32) {
   val t = this.bLast[p.toU64()]
