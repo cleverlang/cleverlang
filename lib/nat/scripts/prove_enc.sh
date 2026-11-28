@@ -13,5 +13,5 @@ for n in $names; do
   noab=$(grep -c 'noabort: proven' "$here/out/$n.prove.txt" || true)
   bad=$(grep -v '^proven\|noabort: proven\|laws; Lean\|^wrote' "$here/out/$n.prove.txt" | head -5)
   echo "$n: $laws laws proven (clever kernel), $noab @noabort(strict) functions proven"
-  [ -n "$bad" ] && echo "$bad"
+  if [ -n "$bad" ]; then echo "$bad"; fi
 done
