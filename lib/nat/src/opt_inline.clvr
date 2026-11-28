@@ -35,16 +35,17 @@ partial fun M.hasCalls(&this, g: U32): Bool {
   false
 }
 
-// inline call instruction `call` (in f) of g; returns the change in f's instruction count.
+// inline call instruction `call` (in f) of g; returns the instructions added to f and sets
+// `dropped` to the ones removed (the call, res2 instructions): the change may be negative.
 // Uses of the call's results are not rewritten here: they are recorded in fw (forwarding, see
 // M.fwdSet; the caller applies it once per function). r2Head / r2Next: the res2 instructions of
 // each call of f (linked by local number), kept up to date for the clones.
-partial fun M.inlineCall(&mut this, f: U32, call: U32, fw: &mut Buf<U32>, r2Head: &mut Buf<U32>, r2Next: &mut Buf<U32>): U64 {
+partial fun M.inlineCall(&mut this, f: U32, call: U32, fw: &mut Buf<U32>, r2Head: &mut Buf<U32>, r2Next: &mut Buf<U32>, dropped: &mut U64): U64 {
   val ci = call.toU64()
   val g = this.iImm[ci].truncU32()
   val b = this.iBlk[ci]
   var added = 0u64
-  var dropped = 0u64
+  dropped = 0u64
   // 1. split: everything after the call moves to a continuation block
   val cont = this.newBlock(f)
   var i = this.iNext[ci]
@@ -213,8 +214,9 @@ partial fun M.inlineCall(&mut this, f: U32, call: U32, fw: &mut Buf<U32>, r2Head
   }
   this.iOp[ci] = O_NOP
   this.regs[R_INLINED] = this.regs[R_INLINED] + 1u64
-  // + clones and phis, + the branch, - the call, - the res2 instructions removed
-  added + 1u64 - 1u64 - dropped
+  // + clones and phis, + the branch; - the call (and the res2 instructions counted above)
+  dropped = dropped + 1u64
+  added + 1u64
 }
 
 // is v an instruction of function g?
@@ -289,8 +291,9 @@ partial fun M.inlineModule(&mut this) {
                 val limit = if (gblks > 3u64) 35u64 else if (hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
                 if (g != fu && this.fDefined[gi] == 1u8 && (this.fFlags[gi] & FF_NOINLINE) == 0u64 && gs <= limit &&
                     selfc[gi] == 0u8 && size[f] < start + INLINE_GROWTH) {
-                  val d = this.inlineCall(fu, i, fw, r2Head, r2Next)
-                  size[f] = size[f] + d
+                  var dropped = 0u64
+                  val added = this.inlineCall(fu, i, fw, r2Head, r2Next, dropped)
+                  size[f] = size[f] + added - dropped
                   changed = true
                   if ((this.fFlags[gi] & FF_MAYALIAS) != 0u64) { this.fFlags[f] = this.fFlags[f] | FF_MAYALIAS }
                   // the rest of this block moved to the continuation (visited later)

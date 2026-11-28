@@ -28,6 +28,7 @@ const SH_DU: U8 = 7u8      // mD is used and defined; uses mA, mB, mC
 const SH_BR: U8 = 8u8      // a branch to block mImm (uses mA, mB if not NONE)
 const SH_DEF2: U8 = 9u8    // defs mD and mC (two results, e.g. x86 mul/div); uses mA, mB
 const SH_NONE: U8 = 10u8
+const SH_DEF2U: U8 = 11u8   // defs mD and mC; uses mA, mB and mC (x86 div: rdx is the dividend's high half)
 
 const RG_FIRSTV: U32 = 64u32
 
@@ -143,7 +144,7 @@ partial fun Mf.defsOf(&this, i: U64, out: &mut Buf<U32>) {
   val sh = this.mShape[i]
   if (sh == SH_DEF || sh == SH_MOV || sh == SH_DU) {
     if (this.mD[i] != NONE) { out.push(this.mD[i]) }
-  } else if (sh == SH_DEF2) {
+  } else if (sh == SH_DEF2 || sh == SH_DEF2U) {
     if (this.mD[i] != NONE) { out.push(this.mD[i]) }
     if (this.mC[i] != NONE) { out.push(this.mC[i]) }
   } else if (sh == SH_CALL) {
@@ -174,9 +175,10 @@ partial fun Mf.usesOf(&this, i: U64, out: &mut Buf<U32>) {
     return
   }
   if (sh == SH_DU && this.mD[i] != NONE) { out.push(this.mD[i]) }
-  if (sh == SH_DEF2) {
+  if (sh == SH_DEF2 || sh == SH_DEF2U) {
     if (this.mA[i] != NONE) { out.push(this.mA[i]) }
     if (this.mB[i] != NONE) { out.push(this.mB[i]) }
+    if (sh == SH_DEF2U && this.mC[i] != NONE) { out.push(this.mC[i]) }
     return
   }
   if (sh == SH_NONE) { return }
@@ -742,7 +744,7 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
         if (rd == rb && usesD) { rd = t }
         rb = t
       }
-      if (rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8 && s != SH_CALL && s != SH_RET && s != SH_SYS && s != SH_DEF2) {
+      if (rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8 && s != SH_CALL && s != SH_RET && s != SH_SYS && s != SH_DEF2 && s != SH_DEF2U) {
         val t = this.reload(rc, slotOf[rc.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
         if (rd == rc && usesD) { rd = t }
         rc = t
@@ -765,7 +767,7 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
       }
       var storeC = NONE
       var storeCOrig = NONE
-      if (s == SH_DEF2 && rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8) {
+      if ((s == SH_DEF2 || s == SH_DEF2U) && rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8) {
         val t = this.newVreg(this.vClass[rc.toU64()])
         this.vNoSpill[t.toU64()] = 1u8
         storeCOrig = rc
@@ -906,7 +908,7 @@ partial fun Mf.applyColors(&mut this) {
   }
   for (i in 0u64 until this.mOp.len) {
     if (this.mD[i] != NONE && this.mD[i] < 64u32) { this.usedPhys[this.mD[i].toU64()] = 1u8 }
-    if (this.mC[i] != NONE && this.mC[i] < 64u32 && this.mShape[i] == SH_DEF2) { this.usedPhys[this.mC[i].toU64()] = 1u8 }
+    if (this.mC[i] != NONE && this.mC[i] < 64u32 && (this.mShape[i] == SH_DEF2 || this.mShape[i] == SH_DEF2U)) { this.usedPhys[this.mC[i].toU64()] = 1u8 }
   }
 }
 
