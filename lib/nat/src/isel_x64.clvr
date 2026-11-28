@@ -69,6 +69,9 @@ const XC_FNE: U64 = 17u64   // unordered or not equal (ZF = 0 or PF = 1)
 
 partial fun xw(t: U8): U64 = if (t == T_I64) 1u64 else 0u64
 
+// X_STARG / X_LDARG aux of a stack argument of type t
+partial fun xArgAux(t: U8): U64 = if (isVecTy(t)) 9u64 else if (clsOf(t) == 1u8) 8u64 else 0u64
+
 // MIR emission helpers. Every instruction except the flag-neutral ones forgets the carry flag.
 partial fun Isel.xe(&mut this, mf: &mut Mf, op: U8, sh: U8, d: U32, a: U32, b: U32, c: U32, imm: U64, aux: U64): U32 {
   val neutral = op == X_MOV || op == X_MOVNC || op == X_MOVI || op == X_LEA || op == X_LEARIP || op == X_SLOTADDR ||
@@ -211,7 +214,7 @@ partial fun Isel.prepareX(&mut this, m: &M, f: U32) {
         if (v != NONE && m.iOp[v.toU64()] == O_CONST) {
           var pos = 9u64
           if (m.iA[i.toU64()] == v) { pos = 0u64 } else if (m.iB[i.toU64()] == v) { pos = 1u64 }
-          if (op == O_PHI || op == O_CALL || op == O_SYSCALL || op == O_RET || pos == 9u64 || !immFormX(m, i, pos)) {
+          if (op == O_PHI || isCallOp(op) || op == O_RET || pos == 9u64 || !immFormX(m, i, pos)) {
             this.needReg[v.toU64()] = 1u8
           }
         }
@@ -238,19 +241,21 @@ partial fun selectX64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
     sel.regs[IS_NEXTMB] = k + 1u64
     sel.regs[IS_FLAGS] = NONE.toU64()
     if (k == 0u64) {
-      var ng = 0u64
-      var nf = 0u64
+      var ptys = Buf<U8>()
+      for (q in 0u64 until m.fNPar[f.toU64()].toU64()) { ptys.push(m.parTy(f, q)) }
+      var loc = Buf<U64>()
+      val stk = argLayout(ptys, 8u64, 8u64, loc)
       var i = m.bFirst[b.toU64()]
       while (i != NONE) {
         if (m.iOp[i.toU64()] == O_PARAM) {
           val t = m.iTy[i.toU64()]
           val r = sel.xreg(m, mf, i)
-          if (clsOf(t) == 0u8) {
-            sel.xmov(mf, r, mf.tArgG[ng])
-            ng = ng + 1u64
-          } else {
-            sel.xmov(mf, r, (32u64 + nf).truncU32())
-            nf = nf + 1u64
+          val q = m.iImm[i.toU64()]
+          if (q < loc.len && (loc[q] & ARG_STACK) != 0u64) {
+            val z = sel.xdef(mf, X_LDARG, r, NONE, loc[q] & 0xFFFFFFFFu64, xArgAux(t))
+            mf.regs[MR_FORCEFRAME] = 1u64
+          } else if (q < loc.len) {
+            sel.xmov(mf, r, if (clsOf(t) == 0u8) mf.tArgG[loc[q]] else (32u64 + loc[q]).truncU32())
           }
         }
         i = m.iNext[i.toU64()]
@@ -413,7 +418,7 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     }
     return
   }
-  if (isVecTy(t) || (op == O_STORE && isVecTy(m.iTy[a.toU64()])) || op == O_REDADD || op == O_REDXOR || op == O_EXTRACT || op == O_SPLAT) {
+  if (isVecTy(t) || (op == O_STORE && isVecTy(m.iTy[a.toU64()])) || op == O_REDADD || op == O_REDXOR || op == O_EXTRACT || op == O_SPLAT || op == O_VBITMASK) {
     this.xvec(m, mf, i)
     return
   }
@@ -516,28 +521,44 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val z = mf.add(X_RET, SH_RET, NONE, NONE, NONE, NONE, 0u64, ng | (nf << 8u64))
     return
   }
-  if (op == O_CALL || op == O_SYSCALL) {
+  if (op == O_SYSCALL && m.iImm[ii] >= 0x10000000u64) {
+    // runtime-internal system-register read (arm64 only): 0 on x86-64
+    val r = this.xreg(m, mf, i)
+    this.xmovi(mf, r, 0u64)
+    return
+  }
+  if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
     val l = m.iX[ii]
     var ng = 0u64
     var nf = 0u64
     var tmps = Buf<U32>()
-    var cls = Buf<U8>()
+    var tys = Buf<U8>()
     for (k in 0u64 until m.listLen(l)) {
       val v = m.listAt(l, k)
       val rv = this.xreg(m, mf, v)
       tmps.push(rv)
-      cls.push(clsOf(m.iTy[v.toU64()]))
+      tys.push(m.iTy[v.toU64()])
     }
+    var loc = Buf<U64>()
+    val stk = argLayout(tys, if (op == O_SYSCALL) 6u64 else 8u64, 8u64, loc)
+    if (op != O_SYSCALL && stk > mf.regs[MR_OUTARGS]) { mf.regs[MR_OUTARGS] = stk }
     for (k in 0u64 until tmps.len) {
-      if (cls[k] == 0u8) {
-        if (op == O_SYSCALL) { this.xmov(mf, mf.tSys[ng], tmps[k]) } else { this.xmov(mf, mf.tArgG[ng], tmps[k]) }
-        ng = ng + 1u64
-      } else {
-        this.xmov(mf, (32u64 + nf).truncU32(), tmps[k])
-        nf = nf + 1u64
+      if ((loc[k] & ARG_STACK) != 0u64) {
+        if (op == O_SYSCALL) { mf.regs[15u64] = 1u64 }
+        val z = this.xe(mf, X_STARG, SH_USE, NONE, tmps[k], NONE, NONE, loc[k] & 0xFFFFFFFFu64, xArgAux(tys[k]))
       }
     }
-    if (ng > 8u64 || nf > 8u64 || (op == O_SYSCALL && ng > 6u64)) { mf.regs[15u64] = 1u64 }
+    for (k in 0u64 until tmps.len) {
+      if ((loc[k] & ARG_STACK) == 0u64) {
+        if (clsOf(tys[k]) == 0u8) {
+          if (op == O_SYSCALL) { this.xmov(mf, mf.tSys[loc[k]], tmps[k]) } else { this.xmov(mf, mf.tArgG[loc[k]], tmps[k]) }
+          ng = ng + 1u64
+        } else {
+          this.xmov(mf, (32u64 + loc[k]).truncU32(), tmps[k])
+          nf = nf + 1u64
+        }
+      }
+    }
     if (op == O_SYSCALL) {
       this.xmovi(mf, XR_RAX, m.iImm[ii])
       val z = this.xe(mf, X_SYSCALL, SH_SYS, NONE, NONE, NONE, NONE, 0u64, 7u64)
@@ -547,7 +568,8 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       }
       return
     }
-    val z = this.xe(mf, X_CALL, SH_CALL, NONE, NONE, NONE, NONE, m.iImm[ii], ng | (nf << 8u64))
+    val tgt = if (op == O_CALLI) this.xreg(m, mf, m.iA[ii]) else NONE
+    val z = this.xe(mf, if (op == O_CALLI) X_CALLR else X_CALL, SH_CALL, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64))
     mf.regs[MR_HASCALL] = 1u64
     if (t != T_VOID) {
       val r = this.xreg(m, mf, i)
@@ -575,6 +597,11 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (op == O_GADDR) {
     val r = this.xreg(m, mf, i)
     val z = this.xdef(mf, X_LEARIP, r, NONE, m.iImm[ii], 0u64)
+    return
+  }
+  if (op == O_FADDR) {
+    val r = this.xreg(m, mf, i)
+    val z = this.xdef(mf, X_LEAFN, r, NONE, m.iImm[ii], 0u64)
     return
   }
   if (op == O_SLOTADDR) {

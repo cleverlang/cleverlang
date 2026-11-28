@@ -42,14 +42,23 @@ partial fun M.isRtFn(&this, f: U32): Bool {
   this.symLen[s] > 2u32 && this.symPool[this.symOff[s].toU64()] == 95u8 && this.symPool[this.symOff[s].toU64() + 1u64] == 95u8
 }
 
+// is v the address of a writable global (a `global mut` or a runtime global)?
+partial fun M.isMutGlobal(&this, v: U32): Bool {
+  if (this.iOp[v.toU64()] != O_GADDR) { return false }
+  val g = this.iImm[v.toU64()]
+  g >= 0xFFFF0000u64 || (g < this.gMut.len && this.gMut[g] == 1u8)
+}
+
 // may the memory at addresses p and q overlap?
 partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
-  if (this.isRtFn(f)) { return true }
+  if (this.isRtFn(f) || (this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64) { return true }
   val rp = this.rootOf(p)
   val rq = this.rootOf(q)
   if (rp == rq) { return true }
   val op = this.iOp[rp.toU64()]
   val oq = this.iOp[rq.toU64()]
+  // a writable global may be reached through any pointer value
+  if ((this.isMutGlobal(rp) && oq != O_GADDR) || (this.isMutGlobal(rq) && op != O_GADDR)) { return true }
   val fp = op == O_CALL && (this.fFlags[this.iImm[rp.toU64()]] & FF_ALLOC) != 0u64
   val fq = oq == O_CALL && (this.fFlags[this.iImm[rq.toU64()]] & FF_ALLOC) != 0u64
   val known = (op == O_PARAM || op == O_SLOTADDR || op == O_GADDR || op == O_LOAD || fp) && (oq == O_PARAM || oq == O_SLOTADDR || oq == O_GADDR || oq == O_LOAD || fq)
@@ -626,7 +635,7 @@ partial fun M.licm(&mut this, f: U32): U64 {
         while (i != NONE) {
           val op = this.iOp[i.toU64()]
           if (op == O_STORE) { stores.push(this.iB[i.toU64()]) }
-          if (op == O_CALL || op == O_SYSCALL) { hasCall = true }
+          if (isCallOp(op)) { hasCall = true }
           i = this.iNext[i.toU64()]
         }
       }

@@ -113,6 +113,15 @@ const A_ADC: U8 = 100u8     // d = a + b + C (does not set flags)
 const A_ADDLSR: U8 = 101u8  // d = a + (b >> imm)
 const A_VCMEQ: U8 = 102u8   // vector lane equality (aux = size)
 const A_CSINC: U8 = 103u8   // d = cond ? a : b + 1, imm = cond
+const A_VCMGT: U8 = 104u8   // vector signed a > b (aux = size)
+const A_VCMHI: U8 = 105u8   // vector unsigned a > b (aux = size)
+const A_VBSL: U8 = 106u8    // d (DU, the mask) <- (d & a) | (~d & b)
+const A_VTBL: U8 = 107u8    // d <- table a [indices b] (16 bytes)
+const A_BLR: U8 = 108u8     // indirect call through register a (SH_CALL)
+const A_ADRF: U8 = 109u8    // d <- address of function imm
+const A_STARG: U8 = 110u8   // [sp + imm] <- a (outgoing stack argument); aux as LDR
+const A_LDARG: U8 = 111u8   // d <- [x29 + 16 + imm] (incoming stack argument); aux as LDR
+const A_MRS: U8 = 112u8     // d <- system register imm
 
 // AArch64 condition codes
 const AC_EQ: U64 = 0u64
@@ -222,6 +231,40 @@ partial fun setupA64(mf: &mut Mf) {
 }
 
 partial fun clsOf(t: U8): U8 = if (isFltTy(t) || isVecTy(t)) 1u8 else 0u8
+
+const ARG_STACK: U64 = 0x8000000000000000u64
+
+// where each argument of a call goes: register k of its class (k < nG / nF), or a stack slot
+// (ARG_STACK | byte offset; 8 bytes per scalar, 16-aligned 16 bytes per vector) in argument
+// order. Returns the stack bytes used (a multiple of 16). Caller and callee use the same layout.
+partial fun argLayout(tys: &Buf<U8>, nG: U64, nF: U64, loc: &mut Buf<U64>): U64 {
+  var ng = 0u64
+  var nf = 0u64
+  var so = 0u64
+  loc.clear()
+  for (k in 0u64 until tys.len) {
+    val t = tys[k]
+    if (clsOf(t) == 0u8 && ng < nG) {
+      loc.push(ng)
+      ng = ng + 1u64
+    } else if (clsOf(t) == 1u8 && nf < nF) {
+      loc.push(nf)
+      nf = nf + 1u64
+    } else if (isVecTy(t)) {
+      so = alignUp(so, 16u64)
+      loc.push(ARG_STACK | so)
+      so = so + 16u64
+    } else {
+      loc.push(ARG_STACK | so)
+      so = so + 8u64
+    }
+  }
+  alignUp(so, 16u64)
+}
+
+// LDR / STR aux word of a stack argument of type t (size log2, fp bit 3)
+partial fun argAux(t: U8): U64 =
+  if (isVecTy(t)) (4u64 | 8u64) else if (t == T_F64) (3u64 | 8u64) else if (t == T_F32) (2u64 | 8u64) else 3u64
 partial fun sfOf(t: U8): U64 = if (t == T_I64) 1u64 else 0u64
 
 // ---- emission helpers ----
@@ -347,7 +390,7 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
         if (v != NONE && m.iOp[v.toU64()] == O_CONST) {
           var pos = 9u64
           if (m.iA[i.toU64()] == v) { pos = 0u64 } else if (m.iB[i.toU64()] == v) { pos = 1u64 }
-          if (op == O_PHI || op == O_CALL || op == O_SYSCALL || op == O_RET || pos == 9u64 || !immForm(m, i, pos)) {
+          if (op == O_PHI || isCallOp(op) || op == O_RET || pos == 9u64 || !immForm(m, i, pos)) {
             this.needReg[v.toU64()] = 1u8
           }
         }
@@ -501,20 +544,22 @@ partial fun selectA64(m: &M, f: U32, mf: &mut Mf, sel: &mut Isel, lp: &Loops) {
     sel.regs[IS_FLAGS] = NONE.toU64()
     sel.regs[IS_CMP] = NONE.toU64()
     if (k == 0u64) {
-      // parameters: copy out of the argument registers first
-      var ng = 0u64
-      var nf = 0u64
+      // parameters: copy out of the argument registers (or the caller's stack area) first
+      var ptys = Buf<U8>()
+      for (q in 0u64 until m.fNPar[f.toU64()].toU64()) { ptys.push(m.parTy(f, q)) }
+      var loc = Buf<U64>()
+      val stk = argLayout(ptys, 8u64, 8u64, loc)
       var i = m.bFirst[b.toU64()]
       while (i != NONE) {
         if (m.iOp[i.toU64()] == O_PARAM) {
           val t = m.iTy[i.toU64()]
           val r = sel.reg(m, mf, i)
-          if (clsOf(t) == 0u8) {
-            sel.mov(mf, r, ng.truncU32())
-            ng = ng + 1u64
-          } else {
-            sel.mov(mf, r, (32u64 + nf).truncU32())
-            nf = nf + 1u64
+          val q = m.iImm[i.toU64()]
+          if (q < loc.len && (loc[q] & ARG_STACK) != 0u64) {
+            val z = sel.e(mf, A_LDARG, r, NONE, NONE, loc[q] & 0xFFFFFFFFu64, argAux(t))
+            mf.regs[MR_FORCEFRAME] = 1u64
+          } else if (q < loc.len) {
+            sel.mov(mf, r, (if (clsOf(t) == 0u8) loc[q] else 32u64 + loc[q]).truncU32())
           }
         }
         i = m.iNext[i.toU64()]
@@ -653,7 +698,7 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     }
     return
   }
-  if (isVecTy(t) || (op == O_STORE && isVecTy(m.iTy[a.toU64()])) || op == O_REDADD || op == O_REDXOR || op == O_EXTRACT || op == O_SPLAT) {
+  if (isVecTy(t) || (op == O_STORE && isVecTy(m.iTy[a.toU64()])) || op == O_REDADD || op == O_REDXOR || op == O_EXTRACT || op == O_SPLAT || op == O_VBITMASK) {
     this.vecInst(m, mf, i)
     return
   }
@@ -780,30 +825,30 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val z = mf.add(A_RET, SH_RET, NONE, NONE, NONE, NONE, 0u64, ng | (nf << 8u64))
     return
   }
-  if (op == O_CALL || op == O_SYSCALL) {
+  if (op == O_SYSCALL && m.iImm[ii] >= 0x10000000u64) {
+    // runtime-internal: read a system register (CNTVCT_EL0 / CNTFRQ_EL0 for the clock)
+    val __hm = this.reg(m, mf, i)
+    val z = this.e(mf, A_MRS, __hm, NONE, NONE, m.iImm[ii] & 0x7FFFu64, 0u64)
+    return
+  }
+  if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
     val l = m.iX[ii]
     var ng = 0u64
     var nf = 0u64
-    // arguments into temporaries first, then into the argument registers
+    // arguments into temporaries first, then into the argument registers / stack area
     var tmps = Buf<U32>()
-    var cls = Buf<U8>()
+    var tys = Buf<U8>()
     for (k in 0u64 until m.listLen(l)) {
       val v = m.listAt(l, k)
       val tv = m.iTy[v.toU64()]
       tmps.push(this.reg(m, mf, v))
-      cls.push(clsOf(tv))
+      tys.push(tv)
     }
-    for (k in 0u64 until tmps.len) {
-      if (cls[k] == 0u8) {
-        if (op == O_SYSCALL) { this.mov(mf, mf.tSys[ng], tmps[k]) } else { this.mov(mf, ng.truncU32(), tmps[k]) }
-        ng = ng + 1u64
-      } else {
-        this.mov(mf, (32u64 + nf).truncU32(), tmps[k])
-        nf = nf + 1u64
-      }
-    }
-    if (ng > 8u64 || nf > 8u64) { mf.regs[15u64] = 1u64 }
     if (op == O_SYSCALL) {
+      for (k in 0u64 until tmps.len) {
+        if (ng < 6u64) { this.mov(mf, mf.tSys[ng], tmps[k]) } else { mf.regs[15u64] = 1u64 }
+        ng = ng + 1u64
+      }
       this.movi(mf, 16u32, m.iImm[ii])
       val z = mf.add(A_SVC, SH_SYS, NONE, NONE, NONE, NONE, 0x80u64, 7u64)
       this.regs[IS_FLAGS] = NONE.toU64()
@@ -811,7 +856,27 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       if (t != T_VOID) { this.mov(mf, __h3, 0u32) }
       return
     }
-    val z = mf.add(A_BL, SH_CALL, NONE, NONE, NONE, NONE, m.iImm[ii], ng | (nf << 8u64))
+    var loc = Buf<U64>()
+    val stk = argLayout(tys, 8u64, 8u64, loc)
+    if (stk > mf.regs[MR_OUTARGS]) { mf.regs[MR_OUTARGS] = stk }
+    for (k in 0u64 until tmps.len) {
+      if ((loc[k] & ARG_STACK) != 0u64) {
+        val z = mf.add(A_STARG, SH_USE, NONE, tmps[k], NONE, NONE, loc[k] & 0xFFFFFFFFu64, argAux(tys[k]))
+      }
+    }
+    for (k in 0u64 until tmps.len) {
+      if ((loc[k] & ARG_STACK) == 0u64) {
+        if (clsOf(tys[k]) == 0u8) {
+          this.mov(mf, loc[k].truncU32(), tmps[k])
+          ng = ng + 1u64
+        } else {
+          this.mov(mf, (32u64 + loc[k]).truncU32(), tmps[k])
+          nf = nf + 1u64
+        }
+      }
+    }
+    val tgt = if (op == O_CALLI) this.reg(m, mf, m.iA[ii]) else NONE
+    val z = mf.add(if (op == O_CALLI) A_BLR else A_BL, SH_CALL, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64))
     mf.regs[MR_HASCALL] = 1u64
     this.regs[IS_FLAGS] = NONE.toU64()
     if (t != T_VOID) {
@@ -840,6 +905,11 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (op == O_GADDR) {
     val __h6 = this.reg(m, mf, i)
     val z = this.e(mf, A_ADRG, __h6, NONE, NONE, m.iImm[ii], 0u64)
+    return
+  }
+  if (op == O_FADDR) {
+    val __hf = this.reg(m, mf, i)
+    val z = this.e(mf, A_ADRF, __hf, NONE, NONE, m.iImm[ii], 0u64)
     return
   }
   if (op == O_SLOTADDR) {

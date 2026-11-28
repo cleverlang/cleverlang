@@ -2,7 +2,8 @@
 
 NatIR is a typed SSA IR in the style of QBE / Cranelift, kept in one arena record (`M`,
 `src/ir.clvr`, structure-of-arrays, every entity a `U32` id). An instruction id is also the
-SSA value it defines. Text form (printed by `clever-nat ir FILE.clvr [--opt] [--all]`):
+SSA value it defines. Text form (printed by `clever-nat ir FILE.clvr [--opt] [--all]`; the exact, parseable interchange
+format read by `clever-nat compile-ir` and written by `clever-nat emit-ir` is docs/NATIR_FORMAT.md):
 
 ```
 fun @sumU32(i64): i32 {
@@ -42,9 +43,9 @@ invariant); arithmetic on `iN` wraps modulo 2^N.
 | float | `fadd fsub fmul fdiv fneg fsqrt fma fmin fmax fabs` |
 | memory | `load T addr #off`, `store v addr #off`, `gaddr #g` (global), `slotaddr #s` (stack slot) |
 | pre-SSA variables | `vget #v`, `vset v #v` (removed by mem2reg) |
-| calls | `call @f args...` (`res2 %call`: the second result register of a pair-returning call), `syscall #n args...` |
+| calls | `call @f args...`, `calli %fn, args...` (indirect), `faddr @f` (function address), `res2 #k %call` (result register k), `syscall #n args...` |
 | control | `br b`, `cbr c b1 b2`, `ret [a [b]]`, `trap #code`, `trapif c #code`, `phi [b: v]...` |
-| vectors | lane-wise integer / float ops on vector types, `splat`, `extract #lane`, `insert #lane`, `redadd`, `redxor` |
+| vectors | lane-wise integer / float ops on vector types, `splat`, `extract #lane`, `insert #lane`, `redadd`, `redxor`, `vcmpeq vcmgt vcmhi vbsl vtbl1 vbitmask` |
 
 Checked Clever arithmetic is lowered to explicit operations plus `trapif` (e.g. `a + b` on
 `U32` = `add i32` then `trapif (icmp ult sum a), overflow`). Trap codes: 1 overflow, 2 division

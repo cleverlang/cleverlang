@@ -53,6 +53,10 @@ const X_UCOMI: U8 = 38u8     // SH_USE: ucomis a, b; aux 1 = double
 const X_VEXDU: U8 = 39u8     // SH_DU: d op= (a, b) VEX 3-operand (FMA231); imm = op; aux = mm | pp << 8 | W << 10
 const X_U2F: U8 = 40u8       // SH_DEF: d (xmm) <- U64 a, temps mB, mC clobbered; aux 1 = double
 const X_SSEU: U8 = 41u8      // SH_DU with a use of mB too (pinsr*, insert: d, a)
+const X_CALLR: U8 = 42u8     // SH_CALL: call through register a
+const X_LEAFN: U8 = 43u8     // SH_DEF: d <- address of function imm (lea rip-relative)
+const X_STARG: U8 = 44u8     // SH_USE: [rsp + imm] <- a (outgoing stack argument); aux: 0 general, 8 xmm 64-bit, 9 xmm 128-bit
+const X_LDARG: U8 = 45u8     // SH_DEF: d <- [rbp + 16 + imm] (incoming stack argument); aux as X_STARG
 
 // condition codes
 const XC_O: U64 = 0u64
@@ -156,14 +160,17 @@ partial fun layoutFrameX(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   slotBytes = alignUp(slotBytes, 16u64)
   val saveG = alignUp(g.len * 8u64, 16u64)
   val spill = mf.regs[MR_NSPILL] * 16u64
+  val out = alignUp(mf.regs[MR_OUTARGS], 16u64)
+  // from rsp: [outgoing stack arguments][saves][spills][slots]
   fr.v.clear()
-  for (k in 0u64 until 8u64) { fr.v.push(0u64) }
-  fr.v[FR_SAVEG] = 0u64
-  fr.v[FR_SPILL] = saveG
-  fr.v[FR_SLOTS] = saveG + spill
-  fr.v[FR_SIZE] = alignUp(saveG + spill + slotBytes, 16u64)
+  for (k in 0u64 until 9u64) { fr.v.push(0u64) }
+  fr.v[FR_OUT] = out
+  fr.v[FR_SAVEG] = out
+  fr.v[FR_SPILL] = out + saveG
+  fr.v[FR_SLOTS] = out + saveG + spill
+  fr.v[FR_SIZE] = alignUp(out + saveG + spill + slotBytes, 16u64)
   fr.v[FR_NSAVEG] = g.len
-  val leaf = mf.regs[MR_HASCALL] == 0u64 && fr.v[FR_SIZE] == 0u64
+  val leaf = mf.regs[MR_HASCALL] == 0u64 && fr.v[FR_SIZE] == 0u64 && mf.regs[MR_FORCEFRAME] == 0u64
   fr.v[FR_HAS] = if (leaf) 0u64 else 1u64
 }
 
@@ -179,7 +186,7 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
     o.wb(0x55u64, 1u64)                                  // push rbp
     o.wb(xRR(1u32, 0x89u32, 4u32, 5u32).toU64(), 3u64)   // mov rbp, rsp
     xRspAdjust(o, fr.v[FR_SIZE], true)
-    for (k in 0u64 until g.len) { xSpMem(o, false, g[k], 8u64 * k, false) }
+    for (k in 0u64 until g.len) { xSpMem(o, false, g[k], fr.v[FR_SAVEG] + 8u64 * k, false) }
   }
   var bOff = Buf<U64>()
   var brAt = Buf<U64>()
@@ -200,7 +207,7 @@ partial fun emitX64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
 
 partial fun emitEpilogueX(o: &mut Obj, fr: &Frame, g: &Buf<U32>) {
   if (fr.v[FR_HAS] == 0u64) { return }
-  for (k in 0u64 until g.len) { xSpMem(o, true, g[k], 8u64 * k, false) }
+  for (k in 0u64 until g.len) { xSpMem(o, true, g[k], fr.v[FR_SAVEG] + 8u64 * k, false) }
   o.wb(xRR(1u32, 0x89u32, 5u32, 4u32).toU64(), 3u64)     // mov rsp, rbp
   o.wb(0x5Du64, 1u64)                                    // pop rbp
 }
@@ -439,6 +446,36 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     o.wb(xJcc32(c, 0u32), 6u64)
     brAt.push(o.text.len - 4u64)
     brBlk.push(imm.truncU32())
+    return
+  }
+  if (op == X_CALLR) {
+    // call r/m64: FF /2
+    o.wb(xRR(0u32, 0xFFu32, 2u32, ra).toU64(), 3u64)
+    return
+  }
+  if (op == X_LEAFN) {
+    o.wb(xRex(1u32, rd >> 3u32, 0u32, 0u32).toU64(), 1u64)
+    o.wb(0x8Du64, 1u64)
+    o.wb(xModrm(0u32, rd, 5u32).toU64(), 1u64)
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_RIPFN)
+    o.fixTgt.push(imm)
+    o.wb(0u64, 4u64)
+    return
+  }
+  if (op == X_STARG || op == X_LDARG) {
+    val load = op == X_LDARG
+    val r = if (load) rd else ra
+    val base = if (load) 5u32 else 4u32
+    val off = if (load) 16u64 + imm else imm
+    if (aux == 0u64) {
+      xMemOp(o, 0u64, 1u32, 0u64, if (load) 0x8Bu64 else 0x89u64, r, base, NONE, 0u64, off)
+    } else if (aux == 9u64) {
+      xMemOp(o, 0xF3u64, 0u32, 1u64, if (load) 0x6Fu64 else 0x7Fu64, r, base, NONE, 0u64, off)
+    } else {
+      // movq xmm, m64 (F3 0F 7E) / movq m64, xmm (66 0F D6)
+      xMemOp(o, if (load) 0xF3u64 else 0x66u64, 0u32, 1u64, if (load) 0x7Eu64 else 0xD6u64, r, base, NONE, 0u64, off)
+    }
     return
   }
   if (op == X_CALL) {

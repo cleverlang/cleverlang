@@ -369,6 +369,75 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
     if (isFltTy(st)) { this.xsplatX(mf, d, ra, st) } else { this.xsplatG(mf, d, ra, st) }
     return
   }
+  if ((op == O_BITCAST || op == O_COPY) && isVecTy(m.iTy[a.toU64()])) {
+    val ra = this.xreg(m, mf, a)
+    this.xmov(mf, d, ra)
+    return
+  }
+  if (op == O_VBITMASK) {
+    // bit k = high bit of lane k: pmovmskb / movmskps / movmskpd; 16-bit lanes packed to bytes first
+    val vt = m.iTy[a.toU64()]
+    val vb = tyBits(laneTy(vt))
+    val ra = this.xreg(m, mf, a)
+    if (vb == 8u64) { this.sdef(mf, d, ra, 0xD7u64, p66) }
+    else if (vb == 32u64) { this.sdef(mf, d, ra, 0x50u64, 0u64) }
+    else if (vb == 64u64) { this.sdef(mf, d, ra, 0x50u64, p66) }
+    else {
+      val pk = mf.newVreg(1u8)
+      this.s2(mf, pk, ra, ra, 0x63u64, p66)          // packsswb: the sign of each word in a byte
+      val g = mf.newVreg(0u8)
+      this.sdef(mf, g, pk, 0xD7u64, p66)
+      this.xmov(mf, d, g)
+      val z = this.xdu(mf, X_ALUI, d, NONE, 0xFFu64, 1u64 | (4u64 << 4u64))
+    }
+    return
+  }
+  if (op == O_VCMGT || op == O_VCMHI) {
+    var ra = this.xreg(m, mf, a)
+    var rb = this.xreg(m, mf, b)
+    if (op == O_VCMHI) {
+      // unsigned: flip the sign bit of every lane, then compare signed
+      val g = mf.newVreg(0u8)
+      this.xmovi(mf, g, 1u64 << (bits - 1u64))
+      val sm = mf.newVreg(1u8)
+      this.xsplatG(mf, sm, g, lt)
+      val fa = mf.newVreg(1u8)
+      this.s2(mf, fa, ra, sm, 0xEFu64, p66)
+      val fb = mf.newVreg(1u8)
+      this.s2(mf, fb, rb, sm, 0xEFu64, p66)
+      ra = fa
+      rb = fb
+    }
+    if (bits == 64u64) { this.s2(mf, d, ra, rb, 0x37u64, sseAux(0x66u64, 2u64)) }     // pcmpgtq (SSE4.2)
+    else { this.s2(mf, d, ra, rb, if (bits == 8u64) 0x64u64 else if (bits == 16u64) 0x65u64 else 0x66u64, p66) }
+    return
+  }
+  if (op == O_VBSL) {
+    // (mask & b) | (~mask & c): pand, pandn, por
+    val rm = this.xreg(m, mf, a)
+    val rb = this.xreg(m, mf, b)
+    val rc = this.xreg(m, mf, m.iC[ii])
+    val t1 = mf.newVreg(1u8)
+    this.s2(mf, t1, rm, rb, 0xDBu64, p66)
+    val t2 = mf.newVreg(1u8)
+    this.s2(mf, t2, rm, rc, 0xDFu64, p66)
+    this.s2(mf, d, t1, t2, 0xEBu64, p66)
+    return
+  }
+  if (op == O_VTBL1) {
+    // pshufb zeroes a lane only when the index has bit 7: indices >= 16 are pushed there by a
+    // saturating add of 0x70 (0..15 keep their low 4 bits)
+    val rt = this.xreg(m, mf, a)
+    val ri = this.xreg(m, mf, b)
+    val g = mf.newVreg(0u8)
+    this.xmovi(mf, g, 0x70u64)
+    val k = mf.newVreg(1u8)
+    this.xsplatG(mf, k, g, T_I8)
+    val ix = mf.newVreg(1u8)
+    this.s2(mf, ix, ri, k, 0xDCu64, p66)                // paddusb
+    this.s2(mf, d, rt, ix, 0x00u64, sseAux(0x66u64, 2u64))   // pshufb
+    return
+  }
   if (op == O_REDADD || op == O_REDXOR) {
     val vt = m.iTy[a.toU64()]
     val vb = tyBits(laneTy(vt))
@@ -529,6 +598,12 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
     if (op == O_OR) { opc = 0xEBu64 }
     if (op == O_XOR) { opc = 0xEFu64 }
     if (op == O_VCMPEQ && bits == 8u64) { opc = 0x74u64 }
+    if (op == O_VCMPEQ && bits == 16u64) { opc = 0x75u64 }
+    if (op == O_VCMPEQ && bits == 32u64) { opc = 0x76u64 }
+    if (op == O_VCMPEQ && bits == 64u64) {
+      opc = 0x29u64
+      aux = sseAux(0x66u64, 2u64)
+    }
     if (op == O_MUL && bits == 16u64) { opc = 0xD5u64 }
     if (op == O_MUL && bits == 32u64) {
       opc = 0x40u64

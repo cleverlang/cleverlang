@@ -520,10 +520,55 @@ partial fun Isel.vecInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val z2 = mf.add(A_VSLI, SH_DU, d, ra, NONE, NONE, k, sz)
     return
   }
+  if ((op == O_BITCAST || op == O_COPY) && isVecTy(m.iTy[a.toU64()])) {
+    // a vector reinterpreted as another lane shape: the same 128 bits
+    val ra0 = this.reg(m, mf, a)
+    this.mov(mf, d, ra0)
+    return
+  }
+  if (op == O_VBITMASK) {
+    // bit k = high bit of lane k: ushr each lane to 0/1, then per 64-bit half gather the L lanes
+    // with one multiply by sum 2^(64 - L + k - esize*k) (no carries: distinct exponents) and lsr
+    val vt = m.iTy[a.toU64()]
+    val vs = vecSize(vt)
+    val es = 8u64 << vs
+    val nl = 64u64 / es
+    val ra = this.reg(m, mf, a)
+    val s = mf.newVreg(1u8)
+    val z0 = this.e(mf, A_VUSHR, s, ra, NONE, es - 1u64, vs)
+    var magic = 0u64
+    for (k in 0u64 until nl) { magic = magic | (1u64 << (64u64 - nl + k - es * k)) }
+    val mg = mf.newVreg(0u8)
+    this.movi(mf, mg, magic)
+    var halves = Buf<U32>()
+    for (h in 0u64 until 2u64) {
+      val x = mf.newVreg(0u8)
+      val z1 = this.e(mf, A_VUMOV, x, s, NONE, h, 3u64)
+      val p = mf.newVreg(0u8)
+      val z2 = mf.add(A_MADD, SH_DEF, p, x, mg, NONE, 0u64, 1u64)
+      val q = mf.newVreg(0u8)
+      val z3 = this.e(mf, A_UBFM, q, p, NONE, ((64u64 - nl) << 8u64) | 63u64, 1u64)
+      halves.push(q)
+    }
+    val z4 = this.e(mf, A_ADDSHL, d, halves[0], halves[1], nl, 1u64)
+    return
+  }
+  if (op == O_VBSL) {
+    // d <- mask a; bsl d, b, c
+    val rm = this.reg(m, mf, a)
+    this.mov(mf, d, rm)
+    val rb2 = this.reg(m, mf, b)
+    val rc2 = this.reg(m, mf, m.iC[ii])
+    val z = mf.add(A_VBSL, SH_DU, d, rb2, rc2, NONE, 0u64, 0u64)
+    return
+  }
   val ra = this.reg(m, mf, a)
   val rb = this.reg(m, mf, b)
   var aop = 0u8
   var aux = sz
+  if (op == O_VCMGT && !fl) { aop = A_VCMGT }
+  if (op == O_VCMHI && !fl) { aop = A_VCMHI }
+  if (op == O_VTBL1) { aop = A_VTBL }
   if (op == O_ADD) { aop = A_VADD }
   if (op == O_SUB) { aop = A_VSUB }
   if (op == O_MUL && sz < 3u64) { aop = A_VMUL }

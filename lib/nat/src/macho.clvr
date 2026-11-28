@@ -12,7 +12,44 @@ import natenc.*
 
 const MO_PAGE: U64 = 0x4000u64
 const MO_BASE: U64 = 0x100000000u64
-const RT_GLOBALS: U64 = 512u64      // bytes of writable runtime globals (__data)
+const RT_GLOBALS: U64 = 4096u64     // bytes of writable runtime globals (start of __data)
+const OS_DATAFILE: U64 = 8u64       // Obj.stats: file-backed bytes of the writable data segment
+const OS_DATAMEM: U64 = 9u64        // Obj.stats: its size in memory (zero-filled tail)
+
+// the writable data segment: [runtime globals][initialized `global mut`s][zero `global mut`s];
+// sets o.gMOff and the sizes OS_DATAFILE / OS_DATAMEM
+partial fun layoutData(m: &M, o: &mut Obj) {
+  o.gMOff.clear()
+  for (g in 0u64 until m.gMut.len) { o.gMOff.push(0xFFFFFFFFFFFFFFFFu64) }
+  var off = RT_GLOBALS
+  for (pass in 1u64 until 3u64) {
+    for (g in 0u64 until m.gMut.len) {
+      if (m.gMut[g].toU64() == pass) {
+        off = alignUp(off, if (m.gAlign[g] < 8u64) 8u64 else m.gAlign[g])
+        o.gMOff[g] = off
+        off = off + m.gLen[g]
+      }
+    }
+    if (pass == 1u64) { o.stats[OS_DATAFILE] = off }
+  }
+  o.stats[OS_DATAMEM] = off
+}
+
+// the file bytes of the writable data segment
+partial fun dataBytes(m: &M, o: &Obj): Bytes {
+  var d = Bytes.zeros(o.stats[OS_DATAFILE])
+  for (g in 0u64 until m.gMut.len) {
+    if (m.gMut[g] == 1u8) {
+      val at = o.gMOff[g]
+      for (k in 0u64 until m.gLen[g]) { d[at + k] = m.gData[m.gOff[g] + k] }
+    }
+  }
+  d
+}
+
+// the address of global g (read-only ones in the constant area, writable ones in the data segment)
+partial fun globalVa(m: &M, o: &Obj, g: U64, constVa: U64, dataVa: U64): U64 =
+  if (g < m.gMut.len && m.gMut[g] != 0u8) dataVa + o.gMOff[g] else constVa + m.gOff[g]
 
 partial fun putSeg(b: &mut Buf<U8>, name: &Bytes, vmaddr: U64, vmsize: U64, fileoff: U64, filesize: U64, maxp: U64, initp: U64, nsect: U64) {
   put32(b, 0x19u64)
@@ -55,10 +92,15 @@ partial fun resolveA64(m: &M, o: &mut Obj, textVa: U64, constVa: U64, dataVa: U6
       if (fo == 0xFFFFFFFFFFFFFFFFu64) { return false }
       val d = fo -% at
       patch32(o.text, at, encBl(dispImm26(d)).toU64())
-    } else if (kind == FX_ADRP) {
+    } else if (kind == FX_ADRP || kind == FX_ADRF) {
       var addr = 0u64
-      if (tgt >= 0xFFFF0000u64) { addr = dataVa + 8u64 * (tgt - 0xFFFF0000u64) }
-      else { addr = constVa + m.gOff[tgt] }
+      if (kind == FX_ADRF) {
+        val fo = o.fnOff[tgt]
+        if (fo == 0xFFFFFFFFFFFFFFFFu64) { return false }
+        addr = textVa + fo
+      }
+      else if (tgt >= 0xFFFF0000u64) { addr = dataVa + 8u64 * (tgt - 0xFFFF0000u64) }
+      else { addr = globalVa(m, o, tgt, constVa, dataVa) }
       val pc = textVa + at
       val pages = (addr >> 12u64) -% (pc >> 12u64)
       val rd = get32(o.text, at).truncU32() & 31u32
@@ -88,7 +130,10 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   val constLen = m.gData.len
   val textSegSize = alignUp(constOff + constLen, MO_PAGE)
   val dataOff = textSegSize
-  val dataSize = MO_PAGE
+  layoutData(m, o)
+  val dataFile = o.stats[OS_DATAFILE]
+  val dataSize = alignUp(dataFile, MO_PAGE)
+  val dataVm = alignUp(o.stats[OS_DATAMEM], MO_PAGE)
   val linkOff = dataOff + dataSize
   val textVa = MO_BASE + textOff
   val constVa = MO_BASE + constOff
@@ -116,9 +161,9 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   putSeg(img, b"__TEXT", MO_BASE, textSegSize, 0u64, textSegSize, 5u64, 5u64, 2u64)
   putSect(img, b"__text", b"__TEXT", textVa, codeLen, textOff, 2u64, 0x80000400u64)
   putSect(img, b"__const", b"__TEXT", constVa, constLen, constOff, 4u64, 0u64)
-  putSeg(img, b"__DATA", dataVa, dataSize, dataOff, dataSize, 3u64, 3u64, 1u64)
-  putSect(img, b"__data", b"__DATA", dataVa, RT_GLOBALS, dataOff, 3u64, 0u64)
-  putSeg(img, b"__LINKEDIT", MO_BASE + linkOff, alignUp(linkSize, MO_PAGE), linkOff, linkSize, 1u64, 1u64, 0u64)
+  putSeg(img, b"__DATA", dataVa, dataVm, dataOff, dataSize, 3u64, 3u64, 1u64)
+  putSect(img, b"__data", b"__DATA", dataVa, dataFile, dataOff, 3u64, 0u64)
+  putSeg(img, b"__LINKEDIT", dataVa + dataVm, alignUp(linkSize, MO_PAGE), linkOff, linkSize, 1u64, 1u64, 0u64)
   // LC_LOAD_DYLINKER
   put32(img, 0xEu64)
   put32(img, 32u64)
@@ -172,6 +217,8 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   img.append(o.text)
   padTo(img, constOff)
   img.append(m.gData)
+  padTo(img, dataOff)
+  img.append(dataBytes(m, o))
   padTo(img, dataOff + dataSize)
   // __LINKEDIT
   for (k in 0u64 until 16u64) { img.push(0u8) }
