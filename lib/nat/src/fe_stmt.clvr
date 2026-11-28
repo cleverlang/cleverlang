@@ -120,6 +120,18 @@ partial fun Fe.lowerStmt(&mut this, lx: &Lx, m: &mut M, wantValue: Bool, expect:
       val v = this.exIf(lx, m, expect, wantValue)
       return v
     }
+    if (lx.symIs(s, b"par") && (this.pkAt(lx, 1u64) == K_LP || (this.pkAt(lx, 1u64) == K_IDENT && lx.symIs(lx.sym[p + 1u64], b"for")))) {
+      // `par for` / `par(gpu) for`: race-free and equal to its sequential loop (SPEC-v1 10.1),
+      // which is what runs here
+      this.bump()
+      if (this.pk(lx) == K_LP) { this.skipGroup(lx) }
+      if (!this.isId(lx, b"for")) {
+        this.err(lx, b"unsupported par form")
+        return NONE
+      }
+      this.lowerFor(lx, m)
+      return NONE
+    }
     if (lx.symIs(s, b"par") || lx.symIs(s, b"scope") || lx.symIs(s, b"when")) {
       this.err(lx, b"unsupported statement")
       return NONE
@@ -722,31 +734,76 @@ partial fun Fe.lowerWhile(&mut this, lx: &Lx, m: &mut M) {
   this.setTy(ST_UNIT)
 }
 
-// `for ([i,] c in x.chunksExact(k)) body`: views of k elements (the last one shorter with chunks)
+// `for ([i,] c in x.chunksExact(k)[, d in y.chunksExact(k2)..]) body`: views of k elements (the
+// last one shorter with chunks); several sources must have equal chunk counts (trap: index out of
+// bounds, before any chunk runs). The first source was parsed by the caller (regs P_CH*).
 partial fun Fe.lowerChunkFor(&mut this, lx: &Lx, m: &mut M, si: U32, sc: U32) {
-  val b = this.regs[P_CHB].truncU32()
-  val bt = this.regs[P_CHT].truncU32()
-  val k = this.regs[P_CHK].truncU32()
-  val exact = this.regs[P_CHEX] == 1u64
+  var names = Buf<U32>()
+  var bases = Buf<U32>()
+  var tys = Buf<U32>()
+  var ks = Buf<U32>()
+  var exs = Buf<U8>()
+  names.push(sc)
+  bases.push(this.regs[P_CHB].truncU32())
+  tys.push(this.regs[P_CHT].truncU32())
+  ks.push(this.regs[P_CHK].truncU32())
+  exs.push(this.regs[P_CHEX].truncU8())
+  while (this.pk(lx) == K_COMMA && this.regs[P_NERR] == 0u64) {
+    this.bump()
+    this.skipNl(lx)
+    val nm = this.ident(lx)
+    if (!this.isId(lx, b"in")) {
+      this.err(lx, b"expected `in`")
+      return
+    }
+    this.bump()
+    val e = this.exExpr(lx, m, NONE)
+    val et0 = this.ty()
+    if (this.stK[et0.toU64()] != SK_CHUNKS) {
+      this.err(lx, b"unsupported loop source")
+      return
+    }
+    names.push(nm)
+    bases.push(this.regs[P_CHB].truncU32())
+    tys.push(this.regs[P_CHT].truncU32())
+    ks.push(this.regs[P_CHK].truncU32())
+    exs.push(this.regs[P_CHEX].truncU8())
+  }
+  this.skipNl(lx)
   this.expect(lx, K_RP, b"`)`")
   val mp = this.loopClauses(lx)
-  val et = this.stA[bt.toU64()]
-  val esz = this.stSize(et)
-  val dat = if (this.stK[bt.toU64()] == SK_ARRAY) b else this.load(m, T_I64, b, 0u64)
-  val len = this.aggLen(m, b, bt)
-  var n = this.op2(m, O_UDIV, T_I64, len, k)
-  if (!exact) {
-    // ceil(len / k)
-    val __h2 = this.cst(m, T_I64, 1u64)
-    val km1 = this.op2(m, O_SUB, T_I64, k, __h2)
-    val l2 = this.op2(m, O_ADD, T_I64, len, km1)
-    n = this.op2(m, O_UDIV, T_I64, l2, k)
+  // per source: data pointer, length, chunk count
+  var dats = Buf<U32>()
+  var lens = Buf<U32>()
+  var n = NONE
+  for (q in 0u64 until names.len) {
+    val bq = bases[q]
+    val btq = tys[q]
+    val kq = ks[q]
+    val d = if (this.stK[btq.toU64()] == SK_ARRAY) bq else this.load(m, T_I64, bq, 0u64)
+    val len = this.aggLen(m, bq, btq)
+    var nq = this.op2(m, O_UDIV, T_I64, len, kq)
+    if (exs[q] == 0u8) {
+      // len / k + (len % k != 0): no overflow for any k (SPEC-v1 S11)
+      val r = this.op2(m, O_UREM, T_I64, len, kq)
+      val z = this.cst(m, T_I64, 0u64)
+      val nz = this.icmp(m, CC_NE, r, z)
+      val nzw = this.op1(m, O_ZEXT, T_I64, nz)
+      nq = this.op2(m, O_ADD, T_I64, nq, nzw)
+    }
+    dats.push(d)
+    lens.push(len)
+    if (n == NONE) { n = nq } else {
+      val ne = this.icmp(m, CC_NE, nq, n)
+      this.trapIf(m, ne, TR_BOUNDS)
+    }
   }
-  val h = this.slot(m, 24u64, 8u64)
+  var hs = Buf<U32>()
+  for (q in 0u64 until names.len) { hs.push(this.slot(m, 24u64, 8u64)) }
   val iv = this.tmpVar(m, T_I64)
   val nv = this.tmpVar(m, T_I64)
-  val __h3 = this.cst(m, T_I64, 0u64)
-  this.vset(m, iv, __h3)
+  val z0 = this.cst(m, T_I64, 0u64)
+  this.vset(m, iv, z0)
   this.vset(m, nv, n)
   val hd = this.newBlk(m)
   val body = this.newBlk(m)
@@ -760,28 +817,39 @@ partial fun Fe.lowerChunkFor(&mut this, lx: &Lx, m: &mut M, si: U32, sc: U32) {
   m.cbr(this.blk(), c, body, exit)
   this.setBlk(body)
   val i2 = this.vget(m, iv)
-  val off = this.op2(m, O_MUL, T_I64, i2, k)
-  val __h4 = this.cst(m, T_I64, esz)
-  val boff = this.op2(m, O_MUL, T_I64, off, __h4)
-  val cd = this.op2(m, O_ADD, T_I64, dat, boff)
-  var cl = k
-  if (!exact) {
-    // min(k, len - off)
-    val rest = this.op2(m, O_SUB, T_I64, len, off)
-    val lt = this.icmp(m, CC_ULT, rest, k)
-    cl = m.emit3(this.blk(), O_SELECT, T_I64, lt, rest, k, 0u64)
-  }
-  this.store(m, cd, h, 0u64)
-  this.store(m, cl, h, 8u64)
-  this.store(m, cl, h, 16u64)
   val mark = this.lSym.len
   if (si != NONE) {
     val li = this.addLocal(m, si, ST_U64, LK_VAL, false)
     this.vset(m, this.lVar[li], i2)
   }
-  val vt = this.mkType(SK_SLICE, et, NONE, 0u64)
-  val lc = this.addLocal(m, sc, vt, LK_AGG, false)
-  this.vset(m, this.lVar[lc], h)
+  for (q in 0u64 until names.len) {
+    val et = this.stA[tys[q].toU64()]
+    val esz = this.stSize(et)
+    val kq = ks[q]
+    val off = this.op2(m, O_MUL, T_I64, i2, kq)
+    val ec = this.cst(m, T_I64, esz)
+    val boff = this.op2(m, O_MUL, T_I64, off, ec)
+    val cd = this.op2(m, O_ADD, T_I64, dats[q], boff)
+    var cl = kq
+    if (exs[q] == 0u8) {
+      // min(k, len - off)
+      val rest = this.op2(m, O_SUB, T_I64, lens[q], off)
+      val lt = this.icmp(m, CC_ULT, rest, kq)
+      cl = m.emit3(this.blk(), O_SELECT, T_I64, lt, rest, kq, 0u64)
+    }
+    this.store(m, cd, hs[q], 0u64)
+    this.store(m, cl, hs[q], 8u64)
+    this.store(m, cl, hs[q], 16u64)
+    if (exs[q] == 2u8) {
+      // `elements()`: the element itself, a `&mut` place
+      val lc = this.addLocal(m, names[q], et, LK_REF, true)
+      this.vset(m, this.lVar[lc], cd)
+    } else {
+      val vt = this.mkType(SK_SLICE, et, NONE, 0u64)
+      val lc = this.addLocal(m, names[q], vt, LK_AGG, false)
+      this.vset(m, this.lVar[lc], hs[q])
+    }
+  }
   this.brk.push(exit)
   this.cont.push(latch)
   val r = this.branchBody(lx, m, false, NONE)
@@ -791,9 +859,9 @@ partial fun Fe.lowerChunkFor(&mut this, lx: &Lx, m: &mut M, si: U32, sc: U32) {
   if (!this.closed(m)) { m.br(this.blk(), latch) }
   this.setBlk(latch)
   val i3 = this.vget(m, iv)
-  val __h6 = this.cst(m, T_I64, 1u64)
-  val __h5 = this.op2(m, O_ADD, T_I64, i3, __h6)
-  this.vset(m, iv, __h5)
+  val one2 = this.cst(m, T_I64, 1u64)
+  val inc = this.op2(m, O_ADD, T_I64, i3, one2)
+  this.vset(m, iv, inc)
   m.br(this.blk(), hd)
   this.setBlk(exit)
   this.setTy(ST_UNIT)
