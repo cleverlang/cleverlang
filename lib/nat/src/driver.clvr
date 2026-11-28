@@ -15,7 +15,41 @@ partial fun harnessScalar(t: U32): Bool = t == ST_BOOL || (t >= ST_U8 && t <= ST
 // an array / slice / buffer of scalars, passed from a `[a, b, ..]` argument
 partial fun harnessAgg(fe: &Fe, t: U32): Bool {
   val k = fe.stK[t.toU64()]
-  (k == SK_ARRAY || k == SK_SLICE || k == SK_BUF) && harnessScalar(fe.stA[t.toU64()])
+  val lt = harnessLeaf(fe, t)
+  (k == SK_ARRAY || k == SK_SLICE || k == SK_BUF) && harnessScalar(lt) && !is128(lt) &&
+    (k == SK_ARRAY || fe.stK[fe.stA[t.toU64()].toU64()] != SK_ARRAY)
+}
+
+// the scalar element type under nested arrays, and their total count
+partial fun harnessLeaf(fe: &Fe, t: U32): U32 {
+  var x = fe.stA[t.toU64()]
+  while (x != NONE && fe.stK[x.toU64()] == SK_ARRAY) { x = fe.stA[x.toU64()] }
+  x
+}
+partial fun harnessLeafCount(fe: &Fe, t: U32): U64 {
+  var n = fe.stN[t.toU64()]
+  var x = fe.stA[t.toU64()]
+  while (x != NONE && fe.stK[x.toU64()] == SK_ARRAY) {
+    n = n * fe.stN[x.toU64()]
+    x = fe.stA[x.toU64()]
+  }
+  n
+}
+// a zero literal of array type t: `[[0u32; m]; n]`
+partial fun zeroArrayText(fe: &Fe, t: U32, out: &mut Buf<U8>) {
+  val et = fe.stA[t.toU64()]
+  out.append(b"[")
+  if (fe.stK[et.toU64()] == SK_ARRAY) { zeroArrayText(fe, et, out) }
+  else if (et == ST_BOOL) { out.append(b"false") }
+  else if (et == ST_F64) { out.append(b"0.0f64") }
+  else if (et == ST_F32) { out.append(b"0.0f32") }
+  else {
+    out.append(b"0")
+    stLower(out, et)
+  }
+  out.append(b"; ")
+  appendU64(out, fe.stN[t.toU64()])
+  out.append(b"]")
 }
 
 partial fun stName(out: &mut Buf<U8>, t: U32) {
@@ -33,6 +67,8 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
     for (k in 0u64 until np) {
       val t = fe.parSt[p0 + k]
       if (!harnessScalar(t) && !harnessAgg(fe, t)) { ok = false }
+      // printing a mutated nested array is not supported
+      if (ok && fe.parMode[p0 + k] == 2u8 && harnessAgg(fe, t) && fe.stK[fe.stA[t.toU64()].toU64()] == SK_ARRAY) { ok = false }
     }
     val rt = fe.fnRet[fi]
     val isTup = fe.isTuple(rt)
@@ -53,7 +89,7 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
       for (k in 0u64 until np) {
         val t = fe.parSt[p0 + k]
         if (harnessAgg(fe, t)) {
-          val et = fe.stA[t.toU64()]
+          val et = harnessLeaf(fe, t)
           val kk = fe.stK[t.toU64()]
           out.append(b"    val s")
           appendU64(out, k)
@@ -63,13 +99,12 @@ partial fun harnessText(fe: &Fe, lx: &Lx, out: &mut Buf<U8>) {
           if (kk == SK_ARRAY) {
             out.append(b"    var a")
             appendU64(out, k)
-            out.append(if (et == ST_BOOL) b" = [false; " else if (et == ST_F64) b" = [0.0f64; " else if (et == ST_F32) b" = [0.0f32; " else b" = [0")
-            if (et != ST_BOOL && et != ST_F64 && et != ST_F32) { stLower(out, et); out.append(b"; ") }
-            appendU64(out, fe.stN[t.toU64()])
-            out.append(b"]\n    if (__rt_count_elems(s")
+            out.append(b" = ")
+            zeroArrayText(fe, t, out)
+            out.append(b"\n    if (__rt_count_elems(s")
             appendU64(out, k)
             out.append(b") != ")
-            appendU64(out, fe.stN[t.toU64()])
+            appendU64(out, harnessLeafCount(fe, t))
             out.append(b") { return 2 }\n    __rt_parse_elems(s")
             appendU64(out, k)
             out.append(b", a")
