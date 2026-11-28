@@ -1,0 +1,1353 @@
+package nat
+
+// =============================================================================================
+// NatIR text: the serializer (`clever-nat emit-ir`) and the parser (`clever-nat compile-ir`).
+// The grammar and the runtime ABI are specified in docs/NATIR_FORMAT.md; in short:
+//
+//   global [mut] #G align A (hex "0a1b.." | zero N)
+//   fun @name(ty, ..): ty [noinline] [alloc] [mayalias] [export]      ; a declaration
+//   fun @name(ty, ..): ty [attrs] {                                     ; a definition
+//     slot #S size N align A
+//     var #V ty
+//   bN:
+//     %N = op ty operands..        (one instruction per line; `;` starts a comment)
+//   }
+//
+// Values (%N) and blocks (bN) are local to a function and may be used before they are defined
+// (phis, loops); function names and global numbers are module-wide and may be used before their
+// declaration (the parser makes two passes). Runtime functions (`__rt_*`) are linked from
+// rt/natrt.clvr, lowered into the same module before the text is parsed.
+// =============================================================================================
+
+// ---- the serializer ----------------------------------------------------------------------
+
+partial fun isRtName(m: &M, f: U64): Bool {
+  val s = m.fName[f].toU64()
+  val off = m.symOff[s].toU64()
+  m.symLen[s] > 5u32 && m.symPool[off] == 95u8 && m.symPool[off + 1u64] == 95u8 && m.symPool[off + 2u64] == 114u8 &&
+    m.symPool[off + 3u64] == 116u8 && m.symPool[off + 4u64] == 95u8
+}
+
+partial fun writeVal(out: &mut Buf<U8>, v: U32) {
+  out.push(37u8)
+  appendU64(out, v.toU64())
+}
+
+partial fun M.writeFnHeader(&this, out: &mut Buf<U8>, f: U64) {
+  out.append(b"fun @")
+  this.appendSym(out, this.fName[f])
+  out.push(40u8)
+  for (k in 0u64 until this.fNPar[f].toU64()) {
+    if (k > 0u64) { out.append(b", ") }
+    tyName(out, this.parTy(f.truncU32(), k))
+  }
+  out.append(b"): ")
+  tyName(out, this.fRet[f])
+  val fl = this.fFlags[f]
+  if ((fl & FF_NOINLINE) != 0u64) { out.append(b" noinline") }
+  if ((fl & FF_ALLOC) != 0u64) { out.append(b" alloc") }
+  if ((fl & FF_MAYALIAS) != 0u64) { out.append(b" mayalias") }
+  if (this.fExport[f] != 0u8 || (fl & FF_EXPORT) != 0u64) { out.append(b" export") }
+}
+
+// one instruction; slots and variables by their function-local numbers
+partial fun M.writeInst(&this, out: &mut Buf<U8>, i: U32, slotLoc: &Buf<U32>, varLoc: &Buf<U32>) {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op == O_NOP) { return }
+  out.append(b"    ")
+  val t = this.iTy[ii]
+  if (t != T_VOID) {
+    writeVal(out, i)
+    out.append(b" = ")
+  }
+  opName(out, op)
+  if (t != T_VOID) {
+    out.push(32u8)
+    tyName(out, t)
+  }
+  val a = this.iA[ii]
+  val b = this.iB[ii]
+  val c = this.iC[ii]
+  val imm = this.iImm[ii]
+  if (op == O_CONST || op == O_PARAM || op == O_TRAP || op == O_GADDR) {
+    out.append(b" #")
+    appendU64(out, imm)
+  } else if (op == O_ICMP || op == O_FCMP) {
+    out.push(32u8)
+    ccName(out, imm)
+    out.push(32u8)
+    writeVal(out, a)
+    out.append(b", ")
+    writeVal(out, b)
+  } else if (op == O_LOAD || op == O_TRAPIF || op == O_EXTRACT || op == O_RES2) {
+    out.append(b" #")
+    appendU64(out, imm)
+    out.push(32u8)
+    writeVal(out, a)
+  } else if (op == O_STORE || op == O_INSERT) {
+    out.append(b" #")
+    appendU64(out, imm)
+    out.push(32u8)
+    writeVal(out, a)
+    out.append(b", ")
+    writeVal(out, b)
+  } else if (op == O_SLOTADDR) {
+    out.append(b" #")
+    appendU64(out, slotLoc[imm].toU64())
+  } else if (op == O_VGET || op == O_VSET) {
+    out.append(b" #")
+    appendU64(out, varLoc[imm].toU64())
+    if (op == O_VSET) {
+      out.push(32u8)
+      writeVal(out, a)
+    }
+  } else if (op == O_CALL || op == O_FADDR || op == O_SYSCALL || op == O_CALLI) {
+    if (op == O_SYSCALL) {
+      out.append(b" #")
+      appendU64(out, imm)
+    } else if (op == O_CALLI) {
+      out.push(32u8)
+      writeVal(out, a)
+    } else {
+      out.append(b" @")
+      this.appendSym(out, this.fName[imm])
+    }
+    val l = this.iX[ii]
+    for (k in 0u64 until this.listLen(l)) {
+      out.append(if (k == 0u64 && op != O_CALLI) b" " else b", ")
+      writeVal(out, this.listAt(l, k))
+    }
+  } else if (op == O_BR) {
+    out.append(b" b")
+    appendU64(out, b.toU64())
+  } else if (op == O_CBR) {
+    out.push(32u8)
+    writeVal(out, a)
+    out.append(b", b")
+    appendU64(out, b.toU64())
+    out.append(b", b")
+    appendU64(out, c.toU64())
+  } else if (op == O_PHI) {
+    val l = this.iX[ii]
+    for (k in 0u64 until this.listLen(l) / 2u64) {
+      out.append(if (k == 0u64) b" [b" else b", [b")
+      appendU64(out, this.listAt(l, 2u64 * k).toU64())
+      out.append(b": ")
+      writeVal(out, this.listAt(l, 2u64 * k + 1u64))
+      out.push(93u8)
+    }
+  } else {
+    // ret and the plain operators: every operand in order
+    val ops = this.operands(i)
+    for (k in 0u64 until ops.len) {
+      out.append(if (k == 0u64) b" " else b", ")
+      writeVal(out, ops[k])
+    }
+  }
+  out.push(10u8)
+}
+
+// the whole module as NatIR text; with skipRt the runtime's own functions (`__rt_*`) are left
+// out (compile-ir links them again) and only declared
+partial fun M.writeNatIR(&this, out: &mut Buf<U8>, skipRt: Bool) {
+  out.append(b"; NatIR module written by `clever-nat emit-ir` (grammar: docs/NATIR_FORMAT.md)\n")
+  val nf0 = this.fName.len
+  // globals: the ones the printed functions use (numbers kept)
+  var gUsed = Buf<U8>.zeros(this.gOff.len)
+  for (f in 0u64 until nf0) {
+    if (this.fDefined[f] == 1u8 && !(skipRt && isRtName(this, f))) {
+      val bs = this.blocksOf(f.truncU32())
+      for (k in 0u64 until bs.len) {
+        var i = this.bFirst[bs[k].toU64()]
+        while (i != NONE) {
+          if (this.iOp[i.toU64()] == O_GADDR && this.iImm[i.toU64()] < this.gOff.len) { gUsed[this.iImm[i.toU64()]] = 1u8 }
+          i = this.iNext[i.toU64()]
+        }
+      }
+    }
+  }
+  for (g in 0u64 until this.gOff.len) {
+   if (gUsed[g] == 1u8) {
+    out.append(if (this.gMut[g] != 0u8) b"global mut #" else b"global #")
+    appendU64(out, g)
+    out.append(b" align ")
+    appendU64(out, this.gAlign[g])
+    if (this.gMut[g] == 2u8) {
+      out.append(b" zero ")
+      appendU64(out, this.gLen[g])
+    } else {
+      out.append(b" hex \"")
+      for (k in 0u64 until this.gLen[g]) { appendHex(out, this.gData[this.gOff[g] + k].toU64(), 2u64) }
+      out.push(34u8)
+    }
+    out.push(10u8)
+   }
+  }
+  val nf = this.fName.len
+  // function-local numbers of slots and variables
+  var cnt = Buf<U32>.zeros(nf)
+  var slotLoc = Buf<U32>()
+  for (s in 0u64 until this.sFn.len) {
+    val f = this.sFn[s].toU64()
+    slotLoc.push(cnt[f])
+    cnt[f] = cnt[f] + 1u32
+  }
+  for (f in 0u64 until nf) { cnt[f] = 0u32 }
+  var varLoc = Buf<U32>()
+  for (v in 0u64 until this.vTy.len) {
+    val f = this.vFn[v].toU64()
+    varLoc.push(cnt[f])
+    cnt[f] = cnt[f] + 1u32
+  }
+  var printed = Buf<U8>.zeros(nf)
+  for (f in 0u64 until nf) {
+    if (this.fDefined[f] == 1u8 && !(skipRt && isRtName(this, f))) { printed[f] = 1u8 }
+  }
+  // declarations of the functions referenced but not printed
+  var refd = Buf<U8>.zeros(nf)
+  for (f in 0u64 until nf) {
+    if (printed[f] == 1u8) {
+      val bs = this.blocksOf(f.truncU32())
+      for (k in 0u64 until bs.len) {
+        var i = this.bFirst[bs[k].toU64()]
+        while (i != NONE) {
+          val op = this.iOp[i.toU64()]
+          if (op == O_CALL || op == O_FADDR) { refd[this.iImm[i.toU64()]] = 1u8 }
+          i = this.iNext[i.toU64()]
+        }
+      }
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (refd[f] == 1u8 && printed[f] == 0u8) {
+      this.writeFnHeader(out, f)
+      out.push(10u8)
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (printed[f] == 1u8) {
+      out.push(10u8)
+      this.writeFnHeader(out, f)
+      out.append(b" {\n")
+      for (s in 0u64 until this.sFn.len) {
+        if (this.sFn[s].toU64() == f) {
+          out.append(b"  slot #")
+          appendU64(out, slotLoc[s].toU64())
+          out.append(b" size ")
+          appendU64(out, this.sSize[s])
+          out.append(b" align ")
+          appendU64(out, this.sAlign[s])
+          out.push(10u8)
+        }
+      }
+      for (v in 0u64 until this.vTy.len) {
+        if (this.vFn[v].toU64() == f) {
+          out.append(b"  var #")
+          appendU64(out, varLoc[v].toU64())
+          out.push(32u8)
+          tyName(out, this.vTy[v])
+          out.push(10u8)
+        }
+      }
+      val bs = this.blocksOf(f.truncU32())
+      for (k in 0u64 until bs.len) {
+        out.append(b"  b")
+        appendU64(out, bs[k].toU64())
+        out.append(b":\n")
+        var i = this.bFirst[bs[k].toU64()]
+        while (i != NONE) {
+          this.writeInst(out, i, slotLoc, varLoc)
+          i = this.iNext[i.toU64()]
+        }
+      }
+      out.append(b"}\n")
+    }
+  }
+}
+
+// ---- the parser ----------------------------------------------------------------------------
+
+const NP_POS: U64 = 0u64
+const NP_ERR: U64 = 1u64
+const NP_FN: U64 = 2u64      // the function being parsed
+const NP_BLK: U64 = 3u64     // the block being filled (NONE before the first label)
+const NP_TS: U64 = 4u64      // the last word / number token: [start, end)
+const NP_TE: U64 = 5u64
+const NP_NUM: U64 = 6u64     // the last number
+const NP_NFH: U64 = 7u64     // functions in the name hash table
+const NP_NGLOB: U64 = 8u64   // globals the text declared
+const NP_COUNT: U64 = 12u64
+
+const NP_UNDEF: U8 = 0u8
+const NP_DEFD: U8 = 1u8
+
+data Np(
+  val regs: Buf<U64>,
+  val src: Bytes,
+  val words: Bytes,         // op names (0 .. O_COUNT-1), type names (O_COUNT ..), cc names
+  val wOff: Buf<U32>,
+  val wLen: Buf<U32>,
+  val vmap: Buf<U32>,       // value name -> instruction (per function)
+  val vstate: Buf<U8>,
+  val vtouch: Buf<U32>,
+  val bmap: Buf<U32>,       // block name -> block (per function)
+  val bstate: Buf<U8>,
+  val btouch: Buf<U32>,
+  val smap: Buf<U32>,       // local slot -> module slot (per function)
+  val varmap: Buf<U32>,     // local variable -> module variable (per function)
+  val gmap: Buf<U32>,       // global number of the text -> module global
+  val fhash: Buf<U32>,      // open-addressing table of function ids by name
+  val fdef: Buf<U8>,        // per module function: 1 = defined by the text
+  val errs: Bytes
+)
+
+const NP_OPW: U64 = 0u64
+const NP_TYW: U64 = 82u64    // O_COUNT
+const NP_CCW: U64 = 96u64    // NP_TYW + 14 type names
+
+partial fun newNp(src: &Bytes): Np {
+  var regs = Buf<U64>()
+  for (k in 0u64 until NP_COUNT) { regs.push(0u64) }
+  var p = Np(regs, sliceBytes(src, 0u64, src.len), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Bytes())
+  for (k in 0u64 until O_COUNT.toU64()) {
+    p.wOff.push(p.words.len.truncU32())
+    opName(p.words, k.truncU8())
+    p.wLen.push((p.words.len - p.wOff[k].toU64()).truncU32())
+  }
+  for (k in 0u64 until 14u64) {
+    p.wOff.push(p.words.len.truncU32())
+    tyName(p.words, k.truncU8())
+    p.wLen.push((p.words.len - p.wOff[NP_TYW + k].toU64()).truncU32())
+  }
+  for (k in 0u64 until 10u64) {
+    p.wOff.push(p.words.len.truncU32())
+    ccName(p.words, k)
+    p.wLen.push((p.words.len - p.wOff[NP_CCW + k].toU64()).truncU32())
+  }
+  p.regs[NP_BLK] = NONE.toU64()
+  p
+}
+
+// ---- errors ----
+partial fun Np.fail(&mut this, msg: &Bytes) {
+  if (this.regs[NP_ERR] != 0u64) { return }
+  this.regs[NP_ERR] = 1u64
+  var line = 1u64
+  val pos = this.regs[NP_POS]
+  for (k in 0u64 until pos) { if (k < this.src.len && this.src[k] == 10u8) { line = line + 1u64 } }
+  this.errs.append(b"natir:")
+  appendU64(this.errs, line)
+  this.errs.append(b": ")
+  this.errs.append(msg)
+  this.errs.push(10u8)
+}
+partial fun Np.ok(&this): Bool = this.regs[NP_ERR] == 0u64
+
+// ---- characters and tokens ----
+partial fun Np.at(&this): U8 = if (this.regs[NP_POS] < this.src.len) this.src[this.regs[NP_POS]] else 0u8
+partial fun Np.adv(&mut this) { this.regs[NP_POS] = this.regs[NP_POS] + 1u64 }
+
+// skip blanks and comments on this line (not the newline)
+partial fun Np.sp(&mut this) {
+  var go = true
+  while (go) {
+    val c = this.at()
+    if (c == 32u8 || c == 9u8 || c == 13u8) { this.adv() }
+    else if (c == 59u8) {
+      while (this.at() != 10u8 && this.at() != 0u8) { this.adv() }
+    } else { go = false }
+  }
+}
+// skip blanks, comments and newlines
+partial fun Np.ws(&mut this) {
+  var go = true
+  while (go) {
+    this.sp()
+    if (this.at() == 10u8) { this.adv() } else { go = false }
+  }
+}
+partial fun Np.atEol(&mut this): Bool {
+  this.sp()
+  this.at() == 10u8 || this.at() == 0u8
+}
+partial fun Np.eat(&mut this, c: U8): Bool {
+  this.sp()
+  if (this.at() == c) {
+    this.adv()
+    return true
+  }
+  false
+}
+partial fun Np.need(&mut this, c: U8, what: &Bytes) {
+  if (!this.eat(c)) {
+    var mm = Bytes()
+    mm.append(b"expected ")
+    mm.append(what)
+    this.fail(mm)
+  }
+}
+
+partial fun isNameChar(c: U8): Bool = isIdentChar(c) || c == 46u8 || c == 36u8
+
+// a word ([A-Za-z_][A-Za-z0-9_.$]*): its bounds in NP_TS / NP_TE; false if none
+partial fun Np.word(&mut this): Bool {
+  this.sp()
+  val s = this.regs[NP_POS]
+  if (!isIdentStart(this.at())) { return false }
+  while (isNameChar(this.at())) { this.adv() }
+  this.regs[NP_TS] = s
+  this.regs[NP_TE] = this.regs[NP_POS]
+  true
+}
+partial fun Np.wordIs(&this, w: &Bytes): Bool {
+  val s = this.regs[NP_TS]
+  val n = this.regs[NP_TE] - s
+  n == w.len && bytesEqAt(this.src, s, w)
+}
+// the next word, if it is w (otherwise nothing is consumed)
+partial fun Np.kw(&mut this, w: &Bytes): Bool {
+  this.sp()
+  val save = this.regs[NP_POS]
+  if (this.word() && this.wordIs(w)) { return true }
+  this.regs[NP_POS] = save
+  false
+}
+// index of the last word in the table range [lo, hi), or NONE
+partial fun Np.lookup(&this, lo: U64, hi: U64): U64 {
+  val s = this.regs[NP_TS]
+  val n = this.regs[NP_TE] - s
+  for (k in lo until hi) {
+    if (this.wLen[k].toU64() == n) {
+      var same = true
+      var q = 0u64
+      while (same && q < n) {
+        if (this.words[this.wOff[k].toU64() + q] != this.src[s + q]) { same = false }
+        q = q + 1u64
+      }
+      if (same) { return k - lo }
+    }
+  }
+  0xFFFFFFFFFFFFFFFFu64
+}
+
+// an unsigned decimal / 0x hex number with an optional leading `-` (two's complement)
+partial fun Np.number(&mut this): Bool {
+  this.sp()
+  var neg = false
+  if (this.at() == 45u8) {
+    neg = true
+    this.adv()
+  }
+  if (!isDigit(this.at())) { return false }
+  var v = 0u64
+  if (this.at() == 48u8 && this.regs[NP_POS] + 1u64 < this.src.len && (this.src[this.regs[NP_POS] + 1u64] == 120u8 || this.src[this.regs[NP_POS] + 1u64] == 88u8)) {
+    this.adv()
+    this.adv()
+    var any = false
+    var go = true
+    while (go) {
+      val c = this.at()
+      var d = 16u64
+      if (c >= 48u8 && c <= 57u8) { d = (c - 48u8).toU64() }
+      else if (c >= 97u8 && c <= 102u8) { d = (c - 87u8).toU64() }
+      else if (c >= 65u8 && c <= 70u8) { d = (c - 55u8).toU64() }
+      else if (c == 95u8) { d = 17u64 }
+      if (d == 16u64) { go = false }
+      else {
+        if (d < 16u64) {
+          v = (v << 4u64) | d
+          any = true
+        }
+        this.adv()
+      }
+    }
+    if (!any) { return false }
+  } else {
+    while (isDigit(this.at()) || this.at() == 95u8) {
+      if (this.at() != 95u8) { v = v *% 10u64 +% (this.at() - 48u8).toU64() }
+      this.adv()
+    }
+  }
+  this.regs[NP_NUM] = if (neg) 0u64 -% v else v
+  true
+}
+// `#n`
+partial fun Np.hashNum(&mut this): U64 {
+  this.need(35u8, b"`#number`")
+  if (!this.number()) { this.fail(b"expected a number after `#`") }
+  this.regs[NP_NUM]
+}
+// a plain number
+partial fun Np.num(&mut this, what: &Bytes): U64 {
+  if (!this.number()) { this.fail(what) }
+  this.regs[NP_NUM]
+}
+
+// a type name
+partial fun Np.ty(&mut this): U8 {
+  if (!this.word()) {
+    this.fail(b"expected a type")
+    return T_VOID
+  }
+  if (this.wordIs(b"ptr")) { return T_I64 }
+  val k = this.lookup(NP_TYW, NP_TYW + 14u64)
+  if (k == 0xFFFFFFFFFFFFFFFFu64) {
+    this.fail(b"unknown type")
+    return T_VOID
+  }
+  k.truncU8()
+}
+// an optional type name at the cursor
+partial fun Np.optTy(&mut this): U8 {
+  this.sp()
+  val save = this.regs[NP_POS]
+  if (this.word()) {
+    if (this.wordIs(b"ptr")) { return T_I64 }
+    val k = this.lookup(NP_TYW, NP_TYW + 14u64)
+    if (k != 0xFFFFFFFFFFFFFFFFu64) { return k.truncU8() }
+  }
+  this.regs[NP_POS] = save
+  T_VOID
+}
+
+// ---- function names ----
+partial fun nameHash(src: &Bytes, s: U64, n: U64): U64 {
+  var h = 14695981039346656037u64
+  for (k in 0u64 until n) { h = (h ^ src[s + k].toU64()) *% 1099511628211u64 }
+  h
+}
+partial fun Np.fhashInsert(&mut this, m: &M, f: U32) {
+  val cap = this.fhash.len
+  val sy = m.fName[f.toU64()].toU64()
+  var slot = nameHash(m.symPool, m.symOff[sy].toU64(), m.symLen[sy].toU64()) & (cap - 1u64)
+  while (this.fhash[slot] != NONE) { slot = (slot + 1u64) & (cap - 1u64) }
+  this.fhash[slot] = f
+  this.regs[NP_NFH] = this.regs[NP_NFH] + 1u64
+}
+partial fun Np.rehash(&mut this, m: &M) {
+  var cap = 1024u64
+  while (cap < 4u64 * (m.fName.len + 16u64)) { cap = cap * 2u64 }
+  this.fhash.clear()
+  for (k in 0u64 until cap) { this.fhash.push(NONE) }
+  this.regs[NP_NFH] = 0u64
+  for (f in 0u64 until m.fName.len) { this.fhashInsert(m, f.truncU32()) }
+}
+// the function named by src[s, s+n), or NONE
+partial fun Np.findFn(&this, m: &M, s: U64, n: U64): U32 {
+  val cap = this.fhash.len
+  var slot = nameHash(this.src, s, n) & (cap - 1u64)
+  while (this.fhash[slot] != NONE) {
+    val f = this.fhash[slot]
+    val sy = m.fName[f.toU64()].toU64()
+    if (m.symLen[sy].toU64() == n) {
+      val off = m.symOff[sy].toU64()
+      var same = true
+      var q = 0u64
+      while (same && q < n) {
+        if (m.symPool[off + q] != this.src[s + q]) { same = false }
+        q = q + 1u64
+      }
+      if (same) { return f }
+    }
+    slot = (slot + 1u64) & (cap - 1u64)
+  }
+  NONE
+}
+// `@name`: bounds in NP_TS / NP_TE
+partial fun Np.fnName(&mut this): Bool {
+  this.sp()
+  if (this.at() != 64u8) { return false }
+  this.adv()
+  val s = this.regs[NP_POS]
+  while (isNameChar(this.at())) { this.adv() }
+  if (this.regs[NP_POS] == s) { return false }
+  this.regs[NP_TS] = s
+  this.regs[NP_TE] = this.regs[NP_POS]
+  true
+}
+partial fun Np.fnRef(&mut this, m: &M): U32 {
+  if (!this.fnName()) {
+    this.fail(b"expected `@function`")
+    return NONE
+  }
+  val f = this.findFn(m, this.regs[NP_TS], this.regs[NP_TE] - this.regs[NP_TS])
+  if (f == NONE) {
+    var mm = Bytes()
+    mm.append(b"unknown function @")
+    mm.append(sliceBytes(this.src, this.regs[NP_TS], this.regs[NP_TE] - this.regs[NP_TS]))
+    this.fail(mm)
+  }
+  f
+}
+
+// ---- blocks and values (function-local names) ----
+partial fun M.newBlockDetached(&mut this, f: U32): U32 {
+  val b = this.bFirst.len.truncU32()
+  this.bFirst.push(NONE)
+  this.bLast.push(NONE)
+  this.bFn.push(f)
+  this.bNext.push(NONE)
+  this.bDead.push(0u8)
+  this.bLoopHint.push(0u32)
+  b
+}
+partial fun M.linkBlock(&mut this, f: U32, b: U32) {
+  val fi = f.toU64()
+  if (this.fEntry[fi] == NONE) { this.fEntry[fi] = b } else { this.bNext[this.fLastBlk[fi].toU64()] = b }
+  this.fLastBlk[fi] = b
+}
+
+partial fun Np.blockOf(&mut this, m: &mut M, n: U64): U32 {
+  if (n > 0xFFFFFFF0u64) {
+    this.fail(b"block number too large")
+    return NONE
+  }
+  while (this.bmap.len <= n) {
+    this.bmap.push(NONE)
+    this.bstate.push(NP_UNDEF)
+  }
+  if (this.bmap[n] == NONE) {
+    this.bmap[n] = m.newBlockDetached(this.regs[NP_FN].truncU32())
+    this.btouch.push(n.truncU32())
+  }
+  this.bmap[n]
+}
+// `bN`
+partial fun Np.blockRef(&mut this, m: &mut M): U32 {
+  this.sp()
+  if (this.at() != 98u8) {
+    this.fail(b"expected a block `bN`")
+    return NONE
+  }
+  this.adv()
+  if (!this.number()) {
+    this.fail(b"expected a block number")
+    return NONE
+  }
+  this.blockOf(m, this.regs[NP_NUM])
+}
+
+// the instruction for value name n (a placeholder until it is defined)
+partial fun Np.valOf(&mut this, m: &mut M, n: U64): U32 {
+  if (n > 0xFFFFFFF0u64) {
+    this.fail(b"value number too large")
+    return NONE
+  }
+  while (this.vmap.len <= n) {
+    this.vmap.push(NONE)
+    this.vstate.push(NP_UNDEF)
+  }
+  if (this.vmap[n] == NONE) {
+    this.vmap[n] = m.mkInst(O_NOP, T_VOID, NONE, NONE, NONE, 0u64, 0u32)
+    this.vtouch.push(n.truncU32())
+  }
+  this.vmap[n]
+}
+// `%N`
+partial fun Np.valRef(&mut this, m: &mut M): U32 {
+  this.sp()
+  if (this.at() != 37u8) {
+    this.fail(b"expected a value `%N`")
+    return NONE
+  }
+  this.adv()
+  if (!this.number()) {
+    this.fail(b"expected a value number")
+    return NONE
+  }
+  this.valOf(m, this.regs[NP_NUM])
+}
+// a list of values: `%a, %b, ..` (possibly empty: nothing before the end of the line)
+partial fun Np.valList(&mut this, m: &mut M, out: &mut Buf<U32>, leadComma: Bool) {
+  this.sp()
+  if (leadComma) {
+    if (!this.eat(44u8)) { return }
+  } else if (this.at() != 37u8) { return }
+  out.push(this.valRef(m))
+  while (this.ok() && this.eat(44u8)) { out.push(this.valRef(m)) }
+}
+
+// ---- module-level pass 1: globals and function headers ----
+
+// `(ty, ..): ty [attrs]` after `fun @name`; creates or checks the function
+partial fun Np.header(&mut this, m: &mut M): U32 {
+  if (!this.fnName()) {
+    this.fail(b"expected `@name` after `fun`")
+    return NONE
+  }
+  val ns = this.regs[NP_TS]
+  val nn = this.regs[NP_TE] - ns
+  this.need(40u8, b"`(`")
+  var pars = Buf<U32>()
+  this.sp()
+  if (this.at() != 41u8) {
+    pars.push(this.ty().toU32())
+    while (this.ok() && this.eat(44u8)) { pars.push(this.ty().toU32()) }
+  }
+  this.need(41u8, b"`)`")
+  this.need(58u8, b"`:`")
+  var rt = T_VOID
+  if (this.eat(40u8)) {
+    // several results: the first one is the function's type; the rest come back by res2
+    rt = this.ty()
+    while (this.ok() && this.eat(44u8)) { val r2 = this.ty() }
+    this.need(41u8, b"`)`")
+  } else {
+    rt = this.ty()
+  }
+  var flags = 0u64
+  var go = this.ok()
+  while (go) {
+    if (this.kw(b"noinline")) { flags = flags | FF_NOINLINE }
+    else if (this.kw(b"alloc")) { flags = flags | FF_ALLOC }
+    else if (this.kw(b"mayalias")) { flags = flags | FF_MAYALIAS }
+    else if (this.kw(b"export")) { flags = flags | FF_EXPORT }
+    else { go = false }
+  }
+  if (!this.ok()) { return NONE }
+  var f = this.findFn(m, ns, nn)
+  if (f == NONE) {
+    val name = sliceBytes(this.src, ns, nn)
+    f = m.newFn(name, rt, pars)
+    this.fdef.push(0u8)
+    if (4u64 * (this.regs[NP_NFH] + 1u64) > this.fhash.len) { this.rehash(m) } else { this.fhashInsert(m, f) }
+  } else {
+    // a function the runtime (or an earlier declaration) already has: the signatures must agree
+    var same = m.fRet[f.toU64()] == rt && m.fNPar[f.toU64()].toU64() == pars.len
+    if (same) { for (k in 0u64 until pars.len) { if (m.parTy(f, k).toU32() != pars[k]) { same = false } } }
+    if (!same) {
+      var mm = Bytes()
+      mm.append(b"signature of @")
+      mm.append(sliceBytes(this.src, ns, nn))
+      mm.append(b" differs from its earlier declaration")
+      this.fail(mm)
+    }
+  }
+  m.fFlags[f.toU64()] = m.fFlags[f.toU64()] | flags
+  if ((flags & FF_EXPORT) != 0u64) { m.fExport[f.toU64()] = 1u8 }
+  f
+}
+
+// skip a `{ .. }` body (pass 1)
+partial fun Np.skipBody(&mut this) {
+  var depth = 0u64
+  var go = true
+  while (go) {
+    val c = this.at()
+    if (c == 0u8) {
+      this.fail(b"unterminated function body")
+      go = false
+    } else if (c == 59u8) {
+      while (this.at() != 10u8 && this.at() != 0u8) { this.adv() }
+    } else {
+      this.adv()
+      if (c == 123u8) { depth = depth + 1u64 }
+      if (c == 125u8) {
+        depth = depth - 1u64
+        if (depth == 0u64) { go = false }
+      }
+    }
+  }
+}
+
+partial fun hexVal(c: U8): U64 =
+  if (c >= 48u8 && c <= 57u8) (c - 48u8).toU64() else if (c >= 97u8 && c <= 102u8) (c - 87u8).toU64()
+  else if (c >= 65u8 && c <= 70u8) (c - 55u8).toU64() else 16u64
+
+// `global [mut] #G [mut] align A (hex "..." | zero N)`
+partial fun Np.globalDecl(&mut this, m: &mut M) {
+  var mu = this.kw(b"mut")
+  val gn = this.hashNum()
+  if (this.kw(b"mut")) { mu = true }
+  var al = 16u64
+  if (this.kw(b"align")) { al = this.num(b"expected the alignment") }
+  if (al == 0u64 || (al & (al - 1u64)) != 0u64 || al > 4096u64) {
+    this.fail(b"global alignment must be a power of two <= 4096")
+    return
+  }
+  if (gn > 0xFFFFFFF0u64) {
+    this.fail(b"global number too large")
+    return
+  }
+  while (this.gmap.len <= gn) { this.gmap.push(NONE) }
+  if (this.gmap[gn] != NONE) {
+    this.fail(b"global declared twice")
+    return
+  }
+  val g = m.gOff.len
+  this.gmap[gn] = g.truncU32()
+  this.regs[NP_NGLOB] = this.regs[NP_NGLOB] + 1u64
+  while (m.gData.len % (if (al < 16u64) 16u64 else al) != 0u64) { m.gData.push(0u8) }
+  m.gAlign.push(al)
+  if (this.kw(b"zero")) {
+    val n = this.num(b"expected the size after `zero`")
+    m.gOff.push(m.gData.len)
+    m.gLen.push(n)
+    if (mu) { m.gMut.push(2u8) } else {
+      m.gMut.push(0u8)
+      for (k in 0u64 until n) { m.gData.push(0u8) }
+      if (n == 0u64) { m.gData.push(0u8) }
+    }
+    return
+  }
+  if (this.kw(b"str")) {
+    // a string with escapes \n \t \r \0 \\ \" \xNN (no terminating NUL is added)
+    this.need(34u8, b"`\"`")
+    m.gOff.push(m.gData.len)
+    m.gMut.push(if (mu) 1u8 else 0u8)
+    var n = 0u64
+    var go = this.ok()
+    while (go) {
+      val c = this.at()
+      if (c == 0u8 || c == 10u8) {
+        this.fail(b"unterminated string")
+        go = false
+      } else if (c == 34u8) {
+        this.adv()
+        go = false
+      } else {
+        var v = c
+        this.adv()
+        if (c == 92u8) {
+          val e = this.at()
+          this.adv()
+          if (e == 110u8) { v = 10u8 }
+          else if (e == 116u8) { v = 9u8 }
+          else if (e == 114u8) { v = 13u8 }
+          else if (e == 48u8) { v = 0u8 }
+          else if (e == 120u8) {
+            val h = hexVal(this.at())
+            this.adv()
+            val l = hexVal(this.at())
+            this.adv()
+            if (h > 15u64 || l > 15u64) { this.fail(b"bad \\x escape") }
+            v = ((h * 16u64 + l) & 255u64).truncU8()
+          } else { v = e }
+        }
+        m.gData.push(v)
+        n = n + 1u64
+      }
+    }
+    m.gLen.push(n)
+    if (n == 0u64) { m.gData.push(0u8) }
+    return
+  }
+  if (!this.kw(b"hex")) {
+    this.fail(b"expected `hex \"..\"`, `str \"..\"` or `zero N`")
+    return
+  }
+  this.need(34u8, b"`\"`")
+  m.gOff.push(m.gData.len)
+  m.gMut.push(if (mu) 1u8 else 0u8)
+  var n = 0u64
+  var go = this.ok()
+  while (go) {
+    val c = this.at()
+    if (c == 34u8) {
+      this.adv()
+      go = false
+    } else if (c == 32u8 || c == 95u8) {
+      this.adv()
+    } else {
+      val h = hexVal(c)
+      this.adv()
+      val l = hexVal(this.at())
+      if (h > 15u64 || l > 15u64) {
+        this.fail(b"bad hex byte in a global")
+        go = false
+      } else {
+        this.adv()
+        m.gData.push((h * 16u64 + l).truncU8())
+        n = n + 1u64
+      }
+    }
+  }
+  m.gLen.push(n)
+  if (n == 0u64) { m.gData.push(0u8) }
+}
+
+partial fun Np.pass1(&mut this, m: &mut M) {
+  this.regs[NP_POS] = 0u64
+  this.ws()
+  while (this.ok() && this.at() != 0u8) {
+    if (this.kw(b"global")) {
+      this.globalDecl(m)
+    } else if (this.kw(b"fun")) {
+      val f = this.header(m)
+      this.ws()
+      if (this.ok() && this.at() == 123u8) {
+        if (this.fdef[f.toU64()] != 0u8 || m.fDefined[f.toU64()] != 0u8) {
+          this.fail(b"function defined twice (runtime functions are linked automatically)")
+        }
+        this.fdef[f.toU64()] = 1u8
+        this.skipBody()
+      }
+    } else {
+      this.fail(b"expected `global` or `fun`")
+    }
+    this.ws()
+  }
+}
+
+// ---- pass 2: function bodies ----
+
+// define value name n as an instruction (a placeholder from a forward use is filled in)
+partial fun Np.defVal(&mut this, m: &mut M, n: U64): U32 {
+  val i = this.valOf(m, n)
+  if (this.ok()) {
+    if (this.vstate[n] == NP_DEFD) { this.fail(b"value defined twice") }
+    this.vstate[n] = NP_DEFD
+  }
+  i
+}
+
+// fill instruction i and append it to the current block
+partial fun Np.put(&mut this, m: &mut M, i: U32, op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64, x: U32) {
+  val ii = i.toU64()
+  m.iOp[ii] = op
+  m.iTy[ii] = ty
+  m.iA[ii] = a
+  m.iB[ii] = b
+  m.iC[ii] = c
+  m.iImm[ii] = imm
+  m.iX[ii] = x
+  val blk = this.regs[NP_BLK]
+  if (blk == NONE.toU64()) {
+    this.fail(b"instruction before the first block label")
+    return
+  }
+  m.append(blk.truncU32(), i)
+}
+
+partial fun Np.inst(&mut this, m: &mut M) {
+  // optional `%N =`
+  var dst = NONE
+  this.sp()
+  if (this.at() == 37u8) {
+    this.adv()
+    val n = this.num(b"expected a value number")
+    this.need(61u8, b"`=`")
+    dst = this.defVal(m, n)
+  }
+  if (!this.word()) {
+    this.fail(b"expected an operation")
+    return
+  }
+  val opk = this.lookup(NP_OPW, NP_TYW)
+  if (opk == 0xFFFFFFFFFFFFFFFFu64 || opk == O_NOP.toU64() || opk >= O_COUNT.toU64()) {
+    var mm = Bytes()
+    mm.append(b"unknown operation `")
+    mm.append(sliceBytes(this.src, this.regs[NP_TS], this.regs[NP_TE] - this.regs[NP_TS]))
+    mm.append(b"`")
+    this.fail(mm)
+    return
+  }
+  val op = opk.truncU8()
+  var ty = this.optTy()
+  if ((op == O_ICMP || op == O_FCMP) && ty == T_VOID) { ty = T_I1 }
+  // a value-producing instruction needs a name, and the other way round
+  val voidOp = op == O_STORE || op == O_VSET || op == O_BR || op == O_CBR || op == O_RET || op == O_TRAP || op == O_TRAPIF
+  if (voidOp && (ty != T_VOID || dst != NONE)) {
+    this.fail(b"this operation has no result")
+    return
+  }
+  if (!voidOp && (op != O_CALL && op != O_CALLI && op != O_SYSCALL) && (ty == T_VOID || dst == NONE)) {
+    this.fail(b"this operation needs `%N = op type`")
+    return
+  }
+  if ((ty == T_VOID) != (dst == NONE)) {
+    this.fail(b"a call with a result needs `%N = call type`, a void call neither")
+    return
+  }
+  val i = if (dst != NONE) dst else m.mkInst(O_NOP, T_VOID, NONE, NONE, NONE, 0u64, 0u32)
+  var a = NONE
+  var b = NONE
+  var c = NONE
+  var imm = 0u64
+  var x = 0u32
+  if (op == O_CONST || op == O_PARAM || op == O_TRAP) {
+    imm = this.hashNum()
+    if (op == O_PARAM) {
+      val f = this.regs[NP_FN].truncU32()
+      if (imm >= m.fNPar[f.toU64()].toU64() || m.parTy(f, imm) != ty) { this.fail(b"param: index or type does not match the signature") }
+    }
+  } else if (op == O_GADDR) {
+    val gn = this.hashNum()
+    if (gn >= 0xFFFF0000u64) { imm = gn }
+    else if (gn < this.gmap.len && this.gmap[gn] != NONE) { imm = this.gmap[gn].toU64() }
+    else { this.fail(b"unknown global") }
+  } else if (op == O_ICMP || op == O_FCMP) {
+    if (!this.word()) { this.fail(b"expected a condition (eq ne ult ule ugt uge slt sle sgt sge)") }
+    else {
+      imm = this.lookup(NP_CCW, NP_CCW + 10u64)
+      if (imm == 0xFFFFFFFFFFFFFFFFu64) { this.fail(b"unknown condition") }
+    }
+    a = this.valRef(m)
+    this.need(44u8, b"`,`")
+    b = this.valRef(m)
+  } else if (op == O_LOAD || op == O_TRAPIF || op == O_EXTRACT || op == O_RES2) {
+    this.sp()
+    if (this.at() == 35u8 || op != O_LOAD) { imm = this.hashNum() }
+    a = this.valRef(m)
+  } else if (op == O_STORE || op == O_INSERT) {
+    this.sp()
+    if (this.at() == 35u8 || op != O_STORE) { imm = this.hashNum() }
+    a = this.valRef(m)
+    this.need(44u8, b"`,`")
+    b = this.valRef(m)
+  } else if (op == O_SLOTADDR) {
+    val s = this.hashNum()
+    if (s < this.smap.len) { imm = this.smap[s].toU64() } else { this.fail(b"unknown slot") }
+  } else if (op == O_VGET || op == O_VSET) {
+    val v = this.hashNum()
+    if (v < this.varmap.len) { imm = this.varmap[v].toU64() } else { this.fail(b"unknown variable") }
+    if (op == O_VSET) { a = this.valRef(m) }
+    else if (this.ok() && m.vTy[imm] != ty) { this.fail(b"vget type differs from the variable") }
+  } else if (op == O_CALL || op == O_FADDR) {
+    val f = this.fnRef(m)
+    imm = f.toU64()
+    if (op == O_CALL) {
+      var args = Buf<U32>()
+      this.valList(m, args, false)
+      x = m.newList(args)
+      if (this.ok() && (m.fRet[f.toU64()] != ty || m.fNPar[f.toU64()].toU64() != args.len)) {
+        this.fail(b"call: result type or argument count differs from the callee")
+      }
+    } else if (ty != T_I64) { this.fail(b"faddr has type i64") }
+  } else if (op == O_CALLI) {
+    a = this.valRef(m)
+    var args = Buf<U32>()
+    this.valList(m, args, true)
+    x = m.newList(args)
+  } else if (op == O_SYSCALL) {
+    imm = this.hashNum()
+    var args = Buf<U32>()
+    this.valList(m, args, false)
+    if (args.len > 6u64) { this.fail(b"syscall: at most 6 arguments") }
+    x = m.newList(args)
+  } else if (op == O_BR) {
+    b = this.blockRef(m)
+  } else if (op == O_CBR) {
+    a = this.valRef(m)
+    this.need(44u8, b"`,`")
+    b = this.blockRef(m)
+    this.need(44u8, b"`,`")
+    c = this.blockRef(m)
+  } else if (op == O_RET) {
+    var rs = Buf<U32>()
+    this.valList(m, rs, false)
+    if (rs.len == 1u64) { a = rs[0] }
+    else if (rs.len > 1u64) { x = m.newList(rs) }
+  } else if (op == O_PHI) {
+    var items = Buf<U32>()
+    var go = true
+    while (go && this.ok()) {
+      this.need(91u8, b"`[`")
+      items.push(this.blockRef(m))
+      this.need(58u8, b"`:`")
+      items.push(this.valRef(m))
+      this.need(93u8, b"`]`")
+      go = this.eat(44u8)
+    }
+    x = m.newList(items)
+  } else {
+    // plain operators: 1 to 3 operands
+    var vs = Buf<U32>()
+    this.valList(m, vs, false)
+    if (vs.len == 0u64 || vs.len > 3u64) { this.fail(b"expected 1 to 3 operands") }
+    if (vs.len > 0u64) { a = vs[0] }
+    if (vs.len > 1u64) { b = vs[1] }
+    if (vs.len > 2u64) { c = vs[2] }
+  }
+  if (!this.atEol()) { this.fail(b"unexpected text after the instruction") }
+  if (this.ok()) { this.put(m, i, op, ty, a, b, c, imm, x) }
+}
+
+// a function body after its header (the cursor on `{`)
+partial fun Np.body(&mut this, m: &mut M, f: U32) {
+  this.need(123u8, b"`{`")
+  this.regs[NP_FN] = f.toU64()
+  this.regs[NP_BLK] = NONE.toU64()
+  m.fDefined[f.toU64()] = 1u8
+  this.smap.clear()
+  this.varmap.clear()
+  var go = true
+  while (go && this.ok()) {
+    this.ws()
+    val save = this.regs[NP_POS]
+    if (this.at() == 125u8) {
+      this.adv()
+      go = false
+    } else if (this.at() == 0u8) {
+      this.fail(b"unterminated function body")
+    } else if (this.kw(b"slot")) {
+      val s = this.hashNum()
+      if (s != this.smap.len) { this.fail(b"slots must be numbered 0, 1, 2, .. in order") }
+      if (!this.kw(b"size")) { this.fail(b"expected `size`") }
+      val sz = this.num(b"expected the slot size")
+      var al = 8u64
+      if (this.kw(b"align")) { al = this.num(b"expected the slot alignment") }
+      if (al == 0u64 || (al & (al - 1u64)) != 0u64 || al > 4096u64) { this.fail(b"slot alignment must be a power of two <= 4096") }
+      this.smap.push(m.sFn.len.truncU32())
+      m.sFn.push(f)
+      m.sSize.push(sz)
+      m.sAlign.push(al)
+    } else if (this.kw(b"var")) {
+      val v = this.hashNum()
+      if (v != this.varmap.len) { this.fail(b"variables must be numbered 0, 1, 2, .. in order") }
+      val t = this.ty()
+      this.varmap.push(m.vTy.len.truncU32())
+      m.vTy.push(t)
+      m.vFn.push(f)
+    } else if (this.at() == 98u8 && this.regs[NP_POS] + 1u64 < this.src.len && isDigit(this.src[this.regs[NP_POS] + 1u64])) {
+      // a block label `bN:`
+      this.adv()
+      val n = this.num(b"expected a block number")
+      this.need(58u8, b"`:` after the block label")
+      val b = this.blockOf(m, n)
+      if (this.ok()) {
+        if (this.bstate[n] == NP_DEFD) { this.fail(b"block defined twice") }
+        this.bstate[n] = NP_DEFD
+        m.linkBlock(f, b)
+        this.regs[NP_BLK] = b.toU64()
+      }
+    } else {
+      this.regs[NP_POS] = save
+      this.inst(m)
+    }
+  }
+  if (!this.ok()) { return }
+  // every used value / block defined; every block terminated
+  for (k in 0u64 until this.vtouch.len) {
+    val n = this.vtouch[k].toU64()
+    if (this.vstate[n] != NP_DEFD) {
+      var mm = Bytes()
+      mm.append(b"value %")
+      appendU64(mm, n)
+      mm.append(b" is used but never defined in @")
+      m.appendSym(mm, m.fName[f.toU64()])
+      this.fail(mm)
+    }
+  }
+  for (k in 0u64 until this.btouch.len) {
+    val n = this.btouch[k].toU64()
+    if (this.bstate[n] != NP_DEFD) {
+      var mm = Bytes()
+      mm.append(b"block b")
+      appendU64(mm, n)
+      mm.append(b" is used but never defined in @")
+      m.appendSym(mm, m.fName[f.toU64()])
+      this.fail(mm)
+    } else {
+      val bb = this.bmap[n]
+      val l = m.bLast[bb.toU64()]
+      if (l == NONE || !isTerm(m.iOp[l.toU64()])) {
+        var mm = Bytes()
+        mm.append(b"block b")
+        appendU64(mm, n)
+        mm.append(b" does not end with br / cbr / ret / trap in @")
+        m.appendSym(mm, m.fName[f.toU64()])
+        this.fail(mm)
+      }
+    }
+  }
+  if (m.fEntry[f.toU64()] == NONE) { this.fail(b"a function body needs at least one block") }
+  if (!this.ok()) { return }
+  // phis: one incoming value per predecessor edge, from predecessors only, all at block heads
+  val vbs = m.blocksOf(f)
+  var npred = Buf<U32>.zeros(m.bFirst.len)
+  for (k in 0u64 until vbs.len) {
+    val ss = m.succs(vbs[k])
+    for (q in 0u64 until ss.len) { npred[ss[q].toU64()] = npred[ss[q].toU64()] + 1u32 }
+  }
+  for (k in 0u64 until vbs.len) {
+    val bb = vbs[k]
+    var seenOther = false
+    var i = m.bFirst[bb.toU64()]
+    while (i != NONE && this.ok()) {
+      if (m.iOp[i.toU64()] == O_PHI) {
+        if (seenOther) { this.fail(b"a phi after a non-phi instruction") }
+        val l = m.iX[i.toU64()]
+        val n = m.listLen(l) / 2u64
+        var cnt = 0u64
+        for (q in 0u64 until n) {
+          val pb = m.listAt(l, 2u64 * q)
+          // pb must branch to bb
+          val ss = m.succs(pb)
+          var edge = false
+          for (r in 0u64 until ss.len) { if (ss[r] == bb) { edge = true } }
+          if (!edge) {
+            var mm = Bytes()
+            mm.append(b"phi in a block that is not a successor of its incoming block, in @")
+            m.appendSym(mm, m.fName[f.toU64()])
+            this.fail(mm)
+          }
+          cnt = cnt + 1u64
+        }
+        if (this.ok() && cnt != npred[bb.toU64()].toU64()) {
+          var mm = Bytes()
+          mm.append(b"phi needs one incoming value per predecessor, in @")
+          m.appendSym(mm, m.fName[f.toU64()])
+          this.fail(mm)
+        }
+      } else { seenOther = true }
+      i = m.iNext[i.toU64()]
+    }
+  }
+  if (!this.ok()) { return }
+  // parameters first, in index order, in the entry block (instruction selection reads them there)
+  var pars = Buf<U32>()
+  val bs = m.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = m.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = m.iNext[i.toU64()]
+      if (m.iOp[i.toU64()] == O_PARAM) {
+        m.unlink(i)
+        pars.push(i)
+      }
+      i = nx
+    }
+  }
+  // insertion sort by index (few parameters)
+  var q = 1u64
+  while (q < pars.len) {
+    var r = q
+    while (r > 0u64 && m.iImm[pars[r - 1u64].toU64()] > m.iImm[pars[r].toU64()]) {
+      val tmp = pars[r]
+      pars[r] = pars[r - 1u64]
+      pars[r - 1u64] = tmp
+      r = r - 1u64
+    }
+    q = q + 1u64
+  }
+  val entry = m.fEntry[f.toU64()]
+  var k = pars.len
+  while (k > 0u64) {
+    k = k - 1u64
+    m.prepend(entry, pars[k])
+  }
+  // reset the local name maps
+  for (k2 in 0u64 until this.vtouch.len) {
+    val n = this.vtouch[k2].toU64()
+    this.vmap[n] = NONE
+    this.vstate[n] = NP_UNDEF
+  }
+  this.vtouch.clear()
+  for (k2 in 0u64 until this.btouch.len) {
+    val n = this.btouch[k2].toU64()
+    this.bmap[n] = NONE
+    this.bstate[n] = NP_UNDEF
+  }
+  this.btouch.clear()
+}
+
+partial fun Np.pass2(&mut this, m: &mut M) {
+  this.regs[NP_POS] = 0u64
+  this.ws()
+  while (this.ok() && this.at() != 0u8) {
+    if (this.kw(b"global")) {
+      // already declared in pass 1: skip the line
+      while (this.at() != 10u8 && this.at() != 0u8) { this.adv() }
+    } else if (this.kw(b"fun")) {
+      if (!this.fnName()) { this.fail(b"expected `@name`") }
+      val f = this.findFn(m, this.regs[NP_TS], this.regs[NP_TE] - this.regs[NP_TS])
+      // the rest of the header was checked in pass 1
+      while (this.at() != 123u8 && this.at() != 10u8 && this.at() != 0u8 && this.at() != 59u8) { this.adv() }
+      this.ws()
+      if (this.at() == 123u8) { this.body(m, f) }
+    } else {
+      this.fail(b"expected `global` or `fun`")
+    }
+    this.ws()
+  }
+}
+
+// parse NatIR text into m (which may already hold the runtime); false on error (in errs)
+partial fun parseNatIR(m: &mut M, src: &Bytes, errs: &mut Buf<U8>): Bool {
+  var p = newNp(src)
+  p.rehash(m)
+  for (f in 0u64 until m.fName.len) { p.fdef.push(0u8) }
+  p.pass1(m)
+  if (p.ok()) { p.pass2(m) }
+  if (p.ok()) {
+    // every function called must have a body somewhere (the text or the runtime)
+    for (f in 0u64 until m.fName.len) {
+      if (m.fDefined[f] == 0u8) {
+        var used = false
+        for (i in 0u64 until m.iOp.len) {
+          val op = m.iOp[i]
+          if ((op == O_CALL || op == O_FADDR) && m.iImm[i] == f && m.iBlk[i] != NONE) { used = true }
+        }
+        if (used) {
+          var mm = Bytes()
+          mm.append(b"@")
+          m.appendSym(mm, m.fName[f])
+          mm.append(b" is declared and used but has no body (and is not in the runtime)")
+          p.fail(mm)
+        }
+      }
+    }
+  }
+  if (!p.ok()) {
+    errs.append(p.errs)
+    return false
+  }
+  true
+}
+
+// the process entry when the text has none: __nat_start(argc, argv) runs the runtime's init,
+// then @main() or @main(argc, argv), and exits with its result (0 for void)
+partial fun synthStart(m: &mut M, errs: &mut Buf<U8>): Bool {
+  if (m.findFn(b"__nat_start") != NONE) {
+    val s = m.findFn(b"__nat_start")
+    if (m.fDefined[s.toU64()] == 1u8) { return true }
+  }
+  val mn = m.findFn(b"main")
+  if (mn == NONE || m.fDefined[mn.toU64()] == 0u8) {
+    errs.append(b"natir: no @main and no @__nat_start\n")
+    return false
+  }
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  pars.push(T_I64.toU32())
+  var f = m.findFn(b"__nat_start")
+  if (f == NONE) { f = m.newFn(b"__nat_start", T_I64, pars) }
+  m.fDefined[f.toU64()] = 1u8
+  val b = m.newBlock(f)
+  val p0 = m.emit(b, O_PARAM, T_I64, NONE, NONE, 0u64)
+  val p1 = m.emit(b, O_PARAM, T_I64, NONE, NONE, 1u64)
+  val ini = m.findFn(b"__rt_init")
+  if (ini != NONE) {
+    var ia = Buf<U32>()
+    ia.push(p0)
+    ia.push(p1)
+    val il = m.newList(ia)
+    val ci = m.mkInst(O_CALL, T_VOID, NONE, NONE, NONE, ini.toU64(), il)
+    m.append(b, ci)
+  }
+  var args = Buf<U32>()
+  val np = m.fNPar[mn.toU64()].toU64()
+  if (np == 2u64) {
+    args.push(p0)
+    args.push(p1)
+  } else if (np != 0u64) {
+    errs.append(b"natir: @main takes no parameters or (i64 argc, i64 argv)\n")
+    return false
+  }
+  val rt = m.fRet[mn.toU64()]
+  val al = m.newList(args)
+  val c = m.mkInst(O_CALL, rt, NONE, NONE, NONE, mn.toU64(), al)
+  m.append(b, c)
+  var r = c
+  if (rt == T_VOID) { r = m.konst(b, T_I64, 0u64) }
+  else if (isIntTy(rt) && rt != T_I64) { r = m.emit(b, O_ZEXT, T_I64, c, NONE, 0u64) }
+  else if (rt != T_I64) {
+    errs.append(b"natir: @main returns void or an integer\n")
+    return false
+  }
+  val z = m.emit(b, O_RET, T_VOID, r, NONE, 0u64)
+  true
+}

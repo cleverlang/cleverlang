@@ -15,6 +15,7 @@ ap.add_argument('--cases', default='/Users/betterclever/projects/cleverlang/test
 ap.add_argument('--jobs', type=int, default=12)
 ap.add_argument('--target', default='a64')
 ap.add_argument('--out', default=None)
+ap.add_argument('--via-ir', action='store_true', help='emit-ir --harness, then compile-ir (the NatIR round trip)')
 ap.add_argument('only', nargs='*')
 args = ap.parse_args()
 
@@ -42,8 +43,16 @@ def run_case(name):
     calls = parse_expect(exp)
     if not calls: return name, 'SKIP', 'no calls', 0
     prog = os.path.join(work, name)
-    r = subprocess.run([os.path.join(here, 'bin/clever-nat'), 'build', src, '-o', prog, '--harness', '--target', args.target],
-                       capture_output=True, text=True, timeout=300)
+    if args.via_ir:
+        nir = prog + '.natir'
+        r = subprocess.run([os.path.join(here, 'bin/clever-nat'), 'emit-ir', src, '-o', nir, '--harness'],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode == 0:
+            r = subprocess.run([os.path.join(here, 'bin/clever-nat'), 'compile-ir', nir, '-o', prog, '--target', args.target],
+                               capture_output=True, text=True, timeout=300)
+    else:
+        r = subprocess.run([os.path.join(here, 'bin/clever-nat'), 'build', src, '-o', prog, '--harness', '--target', args.target],
+                           capture_output=True, text=True, timeout=300)
     if r.returncode != 0 or not os.path.exists(prog):
         msg = (r.stderr or r.stdout).strip().split('\n')[0][:150]
         return name, 'CFAIL', msg, len(calls)
@@ -95,8 +104,8 @@ for name, st, msg, nc in results:
     cnt[st] = cnt.get(st, 0) + 1
     if st == 'PASS': calls_pass += nc
     lines.append('%-6s %s %s' % (st, name, msg))
-summary = 'clever-nat (%s) differential cases: PASS %d / %d  (FAIL %d, CFAIL %d, SKIP %d); %d calls identical in passing cases' % (
-    args.target, cnt.get('PASS', 0), len(results), cnt.get('FAIL', 0), cnt.get('CFAIL', 0), cnt.get('SKIP', 0), calls_pass)
+summary = 'clever-nat (%s%s) differential cases: PASS %d / %d  (FAIL %d, CFAIL %d, SKIP %d); %d calls identical in passing cases' % (
+    args.target, ', via NatIR text' if args.via_ir else '', cnt.get('PASS', 0), len(results), cnt.get('FAIL', 0), cnt.get('CFAIL', 0), cnt.get('SKIP', 0), calls_pass)
 text = '\n'.join(lines) + '\n' + summary + '\n'
 if args.out: open(args.out, 'w').write(text)
 print(text)
