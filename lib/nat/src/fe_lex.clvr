@@ -1,0 +1,401 @@
+package nat
+
+// ---- the .clvr lexer (the subset clever-nat compiles directly; docs/FRONTEND.md) -------------
+
+const K_EOF: U8 = 0u8
+const K_NL: U8 = 1u8
+const K_IDENT: U8 = 2u8
+const K_INT: U8 = 3u8
+const K_FLOAT: U8 = 4u8
+const K_STR: U8 = 5u8
+const K_LP: U8 = 6u8
+const K_RP: U8 = 7u8
+const K_LB: U8 = 8u8
+const K_RB: U8 = 9u8
+const K_LS: U8 = 10u8
+const K_RS: U8 = 11u8
+const K_COMMA: U8 = 12u8
+const K_COLON: U8 = 13u8
+const K_SEMI: U8 = 14u8
+const K_DOT: U8 = 15u8
+const K_QUEST: U8 = 16u8
+const K_ASSIGN: U8 = 17u8
+const K_EQEQ: U8 = 18u8
+const K_NE: U8 = 19u8
+const K_LT: U8 = 20u8
+const K_LE: U8 = 21u8
+const K_GT: U8 = 22u8
+const K_GE: U8 = 23u8
+const K_PLUS: U8 = 24u8
+const K_MINUS: U8 = 25u8
+const K_STAR: U8 = 26u8
+const K_SLASH: U8 = 27u8
+const K_PERCENT: U8 = 28u8
+const K_PLUSW: U8 = 29u8
+const K_MINUSW: U8 = 30u8
+const K_STARW: U8 = 31u8
+const K_AMP: U8 = 32u8
+const K_PIPE: U8 = 33u8
+const K_CARET: U8 = 34u8
+const K_TILDE: U8 = 35u8
+const K_BANG: U8 = 36u8
+const K_ANDAND: U8 = 37u8
+const K_OROR: U8 = 38u8
+const K_SHL: U8 = 39u8
+const K_SHR: U8 = 40u8
+const K_ARROW: U8 = 41u8
+const K_AT: U8 = 42u8
+const K_ELVIS: U8 = 43u8
+const K_BANGBANG: U8 = 44u8
+const K_QDOT: U8 = 45u8
+const K_DOTDOT: U8 = 46u8
+// compound assignments: K_OPEQ + binary operator kind
+const K_OPEQ: U8 = 100u8
+
+data Lx(
+  val kind: Buf<U8>,
+  val start: Buf<U32>,
+  val end: Buf<U32>,
+  val val0: Buf<U64>,
+  val val1: Buf<U64>,
+  val lineStart: Buf<U8>,
+  val sym: Buf<U32>,
+  val strs: Bytes,
+  val symPool: Bytes,
+  val symOff: Buf<U32>,
+  val symLen: Buf<U32>,
+  val symTab: Buf<U32>
+)
+
+partial fun newLx(): Lx {
+  var tab = Buf<U32>()
+  for (i in 0u64 until 8192u64) { tab.push(0u32) }
+  Lx(Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Bytes(),
+    Bytes(), Buf<U32>(), Buf<U32>(), tab)
+}
+
+partial fun fnvHash(src: &Bytes, start: U64, n: U64): U32 {
+  var h = 2166136261u32
+  for (i in 0u64 until n) { h = (h ^ src[start + i].toU32()) *% 16777619u32 }
+  h
+}
+
+partial fun Lx.intern(&mut this, src: &Bytes, start: U64, n: U64): U32 {
+  val h = fnvHash(src, start, n)
+  val mask = this.symTab.len - 1u64
+  var slot = h.toU64() & mask
+  while (true) {
+    val e = this.symTab[slot]
+    if (e == 0u32) { break }
+    val id = (e - 1u32).toU64()
+    if (this.symLen[id].toU64() == n) {
+      val off = this.symOff[id].toU64()
+      var same = true
+      var k = 0u64
+      while (same && k < n) {
+        if (this.symPool[off + k] != src[start + k]) { same = false }
+        k = k + 1u64
+      }
+      if (same) { return id.truncU32() }
+    }
+    slot = (slot + 1u64) & mask
+  }
+  val id = this.symOff.len
+  this.symOff.push(this.symPool.len.truncU32())
+  this.symLen.push(n.truncU32())
+  for (k in 0u64 until n) { this.symPool.push(src[start + k]) }
+  this.symTab[slot] = id.truncU32() + 1u32
+  id.truncU32()
+}
+
+partial fun Lx.symIs(&this, s: U32, t: &Bytes): Bool {
+  if (s == NONE) { return false }
+  this.symLen[s.toU64()].toU64() == t.len && bytesEqAt(this.symPool, this.symOff[s.toU64()].toU64(), t)
+}
+
+partial fun Lx.symText(&this, s: U32): Bytes =
+  sliceBytes(this.symPool, this.symOff[s.toU64()].toU64(), this.symLen[s.toU64()].toU64())
+
+partial fun Lx.tok(&mut this, k: U8, s: U64, e: U64, v0: U64, v1: U64, ls: Bool, sy: U32) {
+  this.kind.push(k)
+  this.start.push(s.truncU32())
+  this.end.push(e.truncU32())
+  this.val0.push(v0)
+  this.val1.push(v1)
+  this.lineStart.push(if (ls) 1u8 else 0u8)
+  this.sym.push(sy)
+}
+
+// integer suffix codes (val1 of K_INT): 0 none, else the source type id (ST_*)
+partial fun suffixCode(src: &Bytes, s: U64, e: U64): U64 {
+  if (e <= s) { return 0u64 }
+  val n = e - s
+  val c = src[s]
+  var w = 0u64
+  for (i in s + 1u64 until e) { w = w * 10u64 + (src[i] - 48u8).toU64() }
+  if (c == 117u8) {
+    if (w == 8u64) { return 2u64 }
+    if (w == 16u64) { return 3u64 }
+    if (w == 32u64) { return 4u64 }
+    if (w == 64u64) { return 5u64 }
+    if (w == 128u64) { return 15u64 }
+  }
+  if (c == 105u8) {
+    if (w == 8u64) { return 6u64 }
+    if (w == 16u64) { return 7u64 }
+    if (w == 32u64) { return 8u64 }
+    if (w == 64u64) { return 9u64 }
+    if (w == 128u64) { return 19u64 }
+  }
+  if (c == 102u8) {
+    if (w == 32u64) { return 10u64 }
+    if (w == 64u64) { return 11u64 }
+  }
+  99u64
+}
+
+partial fun pow10f(e: U64): F64 {
+  var r = 1.0f64
+  for (i in 0u64 until e) { r = r * 10.0f64 }
+  r
+}
+
+// lex all of src; false on an error (message in errs)
+partial fun lexAll(lx: &mut Lx, src: &Bytes, errs: &mut Buf<U8>): Bool {
+  var i = 0u64
+  val n = src.len
+  var atLine = true
+  while (i < n) {
+    val c = src[i]
+    if (c == 32u8 || c == 9u8 || c == 13u8) {
+      i = i + 1u64
+    } else if (c == 10u8) {
+      lx.tok(K_NL, i, i + 1u64, 0u64, 0u64, false, NONE)
+      atLine = true
+      i = i + 1u64
+    } else if (c == 47u8 && i + 1u64 < n && src[i + 1u64] == 47u8) {
+      while (i < n && src[i] != 10u8) { i = i + 1u64 }
+    } else if (c == 47u8 && i + 1u64 < n && src[i + 1u64] == 42u8) {
+      var depth = 1u64
+      i = i + 2u64
+      while (i < n && depth > 0u64) {
+        if (src[i] == 47u8 && i + 1u64 < n && src[i + 1u64] == 42u8) { depth = depth + 1u64; i = i + 2u64 }
+        else if (src[i] == 42u8 && i + 1u64 < n && src[i + 1u64] == 47u8) { depth = depth - 1u64; i = i + 2u64 }
+        else {
+          if (src[i] == 10u8) { lx.tok(K_NL, i, i + 1u64, 0u64, 0u64, false, NONE) }
+          i = i + 1u64
+        }
+      }
+    } else if (isDigit(c)) {
+      val s = i
+      var v = 0u64
+      var hi = 0u64
+      var isFloat = false
+      var fl = 0.0f64
+      if (c == 48u8 && i + 1u64 < n && (src[i + 1u64] == 120u8 || src[i + 1u64] == 98u8)) {
+        val base = if (src[i + 1u64] == 120u8) 16u64 else 2u64
+        i = i + 2u64
+        while (i < n && (isIdentChar(src[i]))) {
+          val d = src[i]
+          var dv = 99u64
+          if (d >= 48u8 && d <= 57u8) { dv = (d - 48u8).toU64() }
+          else if (d >= 97u8 && d <= 102u8) { dv = (d - 87u8).toU64() }
+          else if (d >= 65u8 && d <= 70u8) { dv = (d - 55u8).toU64() }
+          if (d == 95u8) { i = i + 1u64 }
+          else if (dv < base) {
+            hi = (hi << (if (base == 16u64) 4u64 else 1u64)) | (v >> (if (base == 16u64) 60u64 else 63u64))
+            v = (v << (if (base == 16u64) 4u64 else 1u64)) | dv
+            i = i + 1u64
+          } else { break }
+        }
+      } else {
+        var mant = 0u64
+        var nd = 0u64
+        while (i < n && (isDigit(src[i]) || src[i] == 95u8)) {
+          if (src[i] != 95u8) {
+            val d = (src[i] - 48u8).toU64()
+            // 128-bit accumulate: (hi:v) * 10 + d
+            val lo10 = v *% 10u64
+            val carryHi = mulHi(v, 10u64)
+            val (nv, cy) = addCarry(lo10, d, false)
+            hi = hi *% 10u64 +% carryHi +% (if (cy) 1u64 else 0u64)
+            v = nv
+            nd = nd + 1u64
+          }
+          i = i + 1u64
+        }
+        mant = v
+        var fracDigits = 0u64
+        if (i + 1u64 < n && src[i] == 46u8 && isDigit(src[i + 1u64])) {
+          isFloat = true
+          i = i + 1u64
+          while (i < n && (isDigit(src[i]) || src[i] == 95u8)) {
+            if (src[i] != 95u8) {
+              if (mant < 100000000000000000u64) {
+                mant = mant * 10u64 + (src[i] - 48u8).toU64()
+                fracDigits = fracDigits + 1u64
+              }
+            }
+            i = i + 1u64
+          }
+        }
+        var expo = 0i64
+        if (i < n && (src[i] == 101u8 || src[i] == 69u8) && i + 1u64 < n && (isDigit(src[i + 1u64]) || src[i + 1u64] == 45u8 || src[i + 1u64] == 43u8)) {
+          isFloat = true
+          i = i + 1u64
+          var neg = false
+          if (src[i] == 45u8) { neg = true; i = i + 1u64 } else if (src[i] == 43u8) { i = i + 1u64 }
+          var ev = 0i64
+          while (i < n && isDigit(src[i])) {
+            ev = ev * 10i64 + (src[i] - 48u8).toU64().truncI64()
+            i = i + 1u64
+          }
+          expo = if (neg) -ev else ev
+        }
+        if (isFloat) {
+          val e10 = expo - fracDigits.truncI64()
+          var f = mant.toF64()
+          if (e10 >= 0i64) { f = f * pow10f(e10.truncU64()) } else { f = f / pow10f((-e10).truncU64()) }
+          fl = f
+        }
+      }
+      // suffix
+      val ss = i
+      while (i < n && isIdentChar(src[i])) { i = i + 1u64 }
+      val suf = suffixCode(src, ss, i)
+      if (suf == 99u64) {
+        errs.append(b"bad literal suffix\n")
+        return false
+      }
+      if (isFloat || suf == 10u64 || suf == 11u64) {
+        val bits = if (isFloat) fl.toBits() else v.toF64().toBits()
+        lx.tok(K_FLOAT, s, i, bits, suf, atLine, NONE)
+      } else {
+        lx.tok(K_INT, s, i, v, suf + (hi << 8u64), atLine, NONE)
+      }
+      atLine = false
+    } else if ((c == 98u8 && i + 1u64 < n && src[i + 1u64] == 34u8) || c == 34u8) {
+      // b"..." or "..."
+      val s = i
+      if (c == 98u8) { i = i + 1u64 }
+      i = i + 1u64
+      val off = lx.strs.len
+      while (i < n && src[i] != 34u8) {
+        var ch = src[i]
+        if (ch == 92u8 && i + 1u64 < n) {
+          i = i + 1u64
+          val e = src[i]
+          if (e == 110u8) { ch = 10u8 }
+          else if (e == 116u8) { ch = 9u8 }
+          else if (e == 114u8) { ch = 13u8 }
+          else if (e == 48u8) { ch = 0u8 }
+          else if (e == 120u8 && i + 2u64 < n) {
+            var hv = 0u8
+            for (k in 1u64 until 3u64) {
+              val d = src[i + k]
+              val dv = if (d >= 48u8 && d <= 57u8) d - 48u8 else if (d >= 97u8 && d <= 102u8) d - 87u8 else if (d >= 65u8 && d <= 70u8) d - 55u8 else 0u8
+              hv = hv *% 16u8 +% dv
+            }
+            ch = hv
+            i = i + 2u64
+          }
+          else { ch = e }
+        } else if (ch == 36u8) {
+          errs.append(b"unsupported: string templates\n")
+          return false
+        }
+        lx.strs.push(ch)
+        i = i + 1u64
+      }
+      i = i + 1u64
+      lx.tok(K_STR, s, i, off, lx.strs.len - off, atLine, NONE)
+      atLine = false
+    } else if (isIdentStart(c)) {
+      val s = i
+      while (i < n && isIdentChar(src[i])) { i = i + 1u64 }
+      val sy = lx.intern(src, s, i - s)
+      lx.tok(K_IDENT, s, i, 0u64, 0u64, atLine, sy)
+      atLine = false
+    } else if (c == 39u8) {
+      // 'c' character literal: a U32 code point (ASCII only here)
+      val s = i
+      var ch = 0u64
+      if (i + 1u64 < n && src[i + 1u64] == 92u8 && i + 2u64 < n) {
+        val e = src[i + 2u64]
+        ch = (if (e == 110u8) 10u8 else if (e == 116u8) 9u8 else if (e == 48u8) 0u8 else e).toU64()
+        i = i + 4u64
+      } else {
+        ch = src[i + 1u64].toU64()
+        i = i + 3u64
+      }
+      lx.tok(K_INT, s, i, ch, 4u64, atLine, NONE)
+      atLine = false
+    } else {
+      val s = i
+      val c1 = if (i + 1u64 < n) src[i + 1u64] else 0u8
+      val c2 = if (i + 2u64 < n) src[i + 2u64] else 0u8
+      var k = 255u8
+      var len = 1u64
+      if (c == 40u8) { k = K_LP }
+      else if (c == 41u8) { k = K_RP }
+      else if (c == 123u8) { k = K_LB }
+      else if (c == 125u8) { k = K_RB }
+      else if (c == 91u8) { k = K_LS }
+      else if (c == 93u8) { k = K_RS }
+      else if (c == 44u8) { k = K_COMMA }
+      else if (c == 58u8) { k = K_COLON }
+      else if (c == 59u8) { k = K_SEMI }
+      else if (c == 64u8) { k = K_AT }
+      else if (c == 126u8) { k = K_TILDE }
+      else if (c == 46u8) { if (c1 == 46u8) { k = K_DOTDOT; len = 2u64 } else { k = K_DOT } }
+      else if (c == 63u8) {
+        if (c1 == 58u8) { k = K_ELVIS; len = 2u64 } else if (c1 == 46u8) { k = K_QDOT; len = 2u64 } else { k = K_QUEST }
+      }
+      else if (c == 61u8) { if (c1 == 61u8) { k = K_EQEQ; len = 2u64 } else { k = K_ASSIGN } }
+      else if (c == 33u8) {
+        if (c1 == 61u8) { k = K_NE; len = 2u64 } else if (c1 == 33u8) { k = K_BANGBANG; len = 2u64 } else { k = K_BANG }
+      }
+      else if (c == 60u8) {
+        if (c1 == 60u8) { if (c2 == 61u8) { k = K_OPEQ + K_SHL; len = 3u64 } else { k = K_SHL; len = 2u64 } }
+        else if (c1 == 61u8) { k = K_LE; len = 2u64 } else { k = K_LT }
+      }
+      else if (c == 62u8) {
+        // `>>` is lexed as two `>` when closing type arguments; the parser rejoins them
+        if (c1 == 62u8 && c2 == 61u8) { k = K_OPEQ + K_SHR; len = 3u64 }
+        else if (c1 == 61u8) { k = K_GE; len = 2u64 } else { k = K_GT }
+      }
+      else if (c == 43u8) {
+        if (c1 == 37u8) { if (c2 == 61u8) { k = K_OPEQ + K_PLUSW; len = 3u64 } else { k = K_PLUSW; len = 2u64 } }
+        else if (c1 == 61u8) { k = K_OPEQ + K_PLUS; len = 2u64 } else { k = K_PLUS }
+      }
+      else if (c == 45u8) {
+        if (c1 == 37u8) { if (c2 == 61u8) { k = K_OPEQ + K_MINUSW; len = 3u64 } else { k = K_MINUSW; len = 2u64 } }
+        else if (c1 == 61u8) { k = K_OPEQ + K_MINUS; len = 2u64 }
+        else if (c1 == 62u8) { k = K_ARROW; len = 2u64 } else { k = K_MINUS }
+      }
+      else if (c == 42u8) {
+        if (c1 == 37u8) { if (c2 == 61u8) { k = K_OPEQ + K_STARW; len = 3u64 } else { k = K_STARW; len = 2u64 } }
+        else if (c1 == 61u8) { k = K_OPEQ + K_STAR; len = 2u64 } else { k = K_STAR }
+      }
+      else if (c == 47u8) { if (c1 == 61u8) { k = K_OPEQ + K_SLASH; len = 2u64 } else { k = K_SLASH } }
+      else if (c == 37u8) { if (c1 == 61u8) { k = K_OPEQ + K_PERCENT; len = 2u64 } else { k = K_PERCENT } }
+      else if (c == 38u8) {
+        if (c1 == 38u8) { k = K_ANDAND; len = 2u64 } else if (c1 == 61u8) { k = K_OPEQ + K_AMP; len = 2u64 } else { k = K_AMP }
+      }
+      else if (c == 124u8) {
+        if (c1 == 124u8) { k = K_OROR; len = 2u64 } else if (c1 == 61u8) { k = K_OPEQ + K_PIPE; len = 2u64 } else { k = K_PIPE }
+      }
+      else if (c == 94u8) { if (c1 == 61u8) { k = K_OPEQ + K_CARET; len = 2u64 } else { k = K_CARET } }
+      if (k == 255u8) {
+        errs.append(b"unexpected character\n")
+        return false
+      }
+      i = i + len
+      lx.tok(k, s, i, 0u64, 0u64, atLine, NONE)
+      atLine = false
+    }
+  }
+  lx.tok(K_NL, n, n, 0u64, 0u64, false, NONE)
+  lx.tok(K_EOF, n, n, 0u64, 0u64, true, NONE)
+  true
+}
