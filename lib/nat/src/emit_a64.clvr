@@ -242,7 +242,40 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
       }
     }
   }
-  // invert `b.cc B+2` followed by single-`b tgt` block B+1 into a single `b.!cc tgt`
+  // invert intra-block `b.cc/cbz/cbnz next; b tgt` into a single inverted branch to tgt,
+  // and cross-block `b.cc/cbz/cbnz B+2` followed by single-`b tgt` block B+1
+  for (b in 0u64 until nmb) {
+    if (realCnt[b] >= 2u64) {
+      val li = lastReal[b]
+      if (mf.mOp[li] == A_B) {
+        var pi = li
+        var prev = NONE.toU64()
+        while (pi > mf.bStart[b].toU64()) {
+          pi = pi - 1u64
+          val pop = mf.mOp[pi]
+          val pnoop = pop == 0u8 || ((pop == A_MOV || pop == A_FMOV) && mf.mD[pi] != NONE && mf.mA[pi] != NONE && hw(mf.mD[pi]) == hw(mf.mA[pi]))
+          if (!pnoop) { prev = pi; break }
+        }
+        if (prev != NONE.toU64()) {
+          val pop = mf.mOp[prev]
+          if (pop == A_BCC || pop == A_CBZ || pop == A_CBNZ) {
+            var nxt = b + 1u64
+            while (nxt < nmb && realCnt[nxt] == 0u64) { nxt = nxt + 1u64 }
+            val t1 = mf.mImm[prev]
+            if (t1 == nxt) {
+              if (pop == A_BCC) { mf.mC[prev] = (mf.mC[prev].toU64() ^ 1u64).truncU32() }
+              else if (pop == A_CBZ) { mf.mOp[prev] = A_CBNZ }
+              else { mf.mOp[prev] = A_CBZ }
+              mf.mImm[prev] = mf.mImm[li]
+              mf.mOp[li] = 0u8
+              realCnt[b] = realCnt[b] - 1u64
+              lastReal[b] = prev
+            }
+          }
+        }
+      }
+    }
+  }
   var refCnt = Buf<U64>.zeros(nmb)
   for (b in 0u64 until nmb) {
     for (ii in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
@@ -257,14 +290,20 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
     if (b + 2u64 < nmb && realCnt[b] > 0u64 && realCnt[b + 1u64] == 1u64 && refCnt[b + 1u64] == 0u64) {
       val li = lastReal[b]
       val ni = lastReal[b + 1u64]
-      if (mf.mOp[li] == A_BCC && mf.mOp[ni] == A_B) {
+      val lop = mf.mOp[li]
+      if ((lop == A_BCC || lop == A_CBZ || lop == A_CBNZ) && mf.mOp[ni] == A_B) {
         val t1 = mf.mImm[li]
         val t2 = mf.mImm[ni]
-        val nextReal = if (fwd[b + 2u64] != NONE) fwd[b + 2u64].toU64() else (b + 2u64)
-        if (t1 == b + 2u64 || t1 == nextReal) {
-          mf.mC[li] = (mf.mC[li].toU64() ^ 1u64).truncU32()
+        var nxt = b + 2u64
+        while (nxt < nmb && realCnt[nxt] == 0u64) { nxt = nxt + 1u64 }
+        val nextReal = if (fwd[b + 2u64] != NONE) fwd[b + 2u64].toU64() else nxt
+        if (t1 == b + 2u64 || t1 == nxt || t1 == nextReal) {
+          if (lop == A_BCC) { mf.mC[li] = (mf.mC[li].toU64() ^ 1u64).truncU32() }
+          else if (lop == A_CBZ) { mf.mOp[li] = A_CBNZ }
+          else { mf.mOp[li] = A_CBZ }
           mf.mImm[li] = t2
           mf.mOp[ni] = 0u8
+          realCnt[b + 1u64] = 0u64
         }
       }
     }
@@ -500,6 +539,11 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     val opc = ((aux >> 4u64) & 3u64).truncU32()
     val e = imm.truncU32()
     o.w32(encLogImm(sf, opc, rd, ra, (e >> 12u32) & 1u32, (e >> 6u32) & 63u32, e & 63u32))
+    return
+  }
+  if (op == A_TSTI) {
+    val e = imm.truncU32()
+    o.w32(encLogImm(sf, 3u32, 31u32, ra, (e >> 12u32) & 1u32, (e >> 6u32) & 63u32, e & 63u32))
     return
   }
   if (op == A_UBFM || op == A_SBFM) {

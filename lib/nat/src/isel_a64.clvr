@@ -123,6 +123,7 @@ const A_STARG: U8 = 110u8   // [sp + imm] <- a (outgoing stack argument); aux as
 const A_LDARG: U8 = 111u8   // d <- [x29 + 16 + imm] (incoming stack argument); aux as LDR
 const A_MRS: U8 = 112u8     // d <- system register imm
 const A_TAIL: U8 = 113u8    // sibling tail call: epilogue + B imm (SH_RET)
+const A_TSTI: U8 = 114u8    // tst a, #bitmask (ands xzr, a, #imm; SH_USE)
 
 // AArch64 condition codes
 const AC_EQ: U64 = 0u64
@@ -419,6 +420,24 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
         }
         if (seen != this.uses[m.li(i.toU64())]) { onlyFlags = false }
         if (onlyFlags) { this.fused[m.li(i.toU64())] = 2u8 }
+        // fuse single-use `x & #bitmask` into `tst x, #bitmask` when compared == 0 / != 0
+        if (op == O_ICMP) {
+          val cc = m.iImm[i.toU64()]
+          val a = m.iA[i.toU64()]
+          val b = m.iB[i.toU64()]
+          val ai = a.toU64()
+          val at = m.iTy[ai]
+          if ((cc == CC_EQ || cc == CC_NE) && (at == T_I64 || at == T_I32) &&
+              this.isConst(m, b) && (this.cval(m, b) & tyMask(at)) == 0u64 &&
+              m.iOp[ai] == O_AND && this.uses[m.li(ai)] == 1u32 && m.iBlk[ai] == m.iBlk[i.toU64()] &&
+              this.fused[m.li(ai)] == 0u8) {
+            val aa = m.iA[ai]
+            val ab = m.iB[ai]
+            if (!this.isConst(m, aa) && this.isConst(m, ab) && bitmaskImm(this.cval(m, ab) & tyMask(at), at == T_I64) != 0xFFFFu32) {
+              this.fused[m.li(ai)] = 4u8
+            }
+          }
+        }
       }
       if (op == O_ADD) {
         val ii = i.toU64()
@@ -690,6 +709,13 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
   if (this.isConst(m, y)) {
     val tm = tyMask(t)
     val c = this.cval(m, y) & tm
+    if ((cc == CC_EQ || cc == CC_NE) && c == 0u64 && this.fused[m.li(x.toU64())] == 4u8) {
+      val xi = x.toU64()
+      val r0 = this.reg(m, mf, m.iA[xi])
+      val enc = bitmaskImm(this.cval(m, m.iB[xi]) & tm, t == T_I64)
+      val z = mf.add(A_TSTI, SH_USE, NONE, r0, NONE, NONE, enc.toU64(), sf)
+      return a64cc(cc)
+    }
     val neg = (0u64 -% c) & tm
     if (addImmOk(c) && !(signed && (t == T_I8 || t == T_I16) && c >= (1u64 << (tyBits(t) - 1u64)))) {
       val z = if (c >= 4096u64) this.e(mf, A_CMPI, NONE, rx, NONE, c >> 12u64, sf | 2u64) else this.e(mf, A_CMPI, NONE, rx, NONE, c, sf)
@@ -745,7 +771,8 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     return
   }
   if (op == O_ICMP || op == O_FCMP) {
-    // fused into a single following branch / trap / select in this block?
+    // fused into a following branch / trap / select in this block?
+    if (this.fused[m.li(ii)] == 2u8) { return }
     if (this.uses[m.li(ii)] == 1u32) {
       val nx = m.iNext[ii]
       if (nx != NONE && (m.iOp[nx.toU64()] == O_CBR || m.iOp[nx.toU64()] == O_TRAPIF) && m.iA[nx.toU64()] == i) { return }
@@ -768,13 +795,15 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       val cc = m.iImm[ci]
       val x = m.iA[ci]
       val y = m.iB[ci]
-      if (m.iOp[ci] == O_ICMP && (cc == CC_EQ || cc == CC_NE) && this.isConst(m, y) && this.cval(m, y) == 0u64 && this.regs[IS_CMP] != ci) {
+      if (m.iOp[ci] == O_ICMP && (cc == CC_EQ || cc == CC_NE) && this.isConst(m, y) && this.cval(m, y) == 0u64 && this.regs[IS_CMP] != ci && this.fused[m.li(x.toU64())] != 4u8) {
         useCbz = this.reg(m, mf, x)
         cbzNz = cc == CC_NE
         if (m.iTy[x.toU64()] == T_I8 || m.iTy[x.toU64()] == T_I16 || m.iTy[x.toU64()] == T_I1) { }
       } else {
         cond = this.flagsFor(m, mf, a)
       }
+    } else if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && this.regs[IS_CMP] == ci) {
+      cond = this.regs[IS_FLAGS]
     } else {
       useCbz = this.reg(m, mf, a)
       cbzNz = true
@@ -814,8 +843,16 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       return
     }
     if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && ((this.uses[m.li(ci)] == 1u32 && m.iNext[ci] == i) || this.fused[m.li(ci)] == 2u8)) {
-      val cc = this.flagsFor(m, mf, a)
-      val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, cc.truncU32(), stub.toU64(), 1u64)
+      val cc = m.iImm[ci]
+      val x = m.iA[ci]
+      val y = m.iB[ci]
+      if (m.iOp[ci] == O_ICMP && (cc == CC_EQ || cc == CC_NE) && this.isConst(m, y) && this.cval(m, y) == 0u64 && this.regs[IS_CMP] != ci && this.fused[m.li(x.toU64())] != 4u8) {
+        val rx = this.reg(m, mf, x)
+        val z = mf.add(if (cc == CC_NE) A_CBNZ else A_CBZ, SH_BR, NONE, rx, NONE, NONE, stub.toU64(), 1u64)
+        return
+      }
+      val acc = this.flagsFor(m, mf, a)
+      val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, acc.truncU32(), stub.toU64(), 1u64)
       return
     }
     val __h1 = this.reg(m, mf, a)
