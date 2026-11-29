@@ -1,8 +1,9 @@
 # clever-nat-tv
 
-A standalone Lean 4.34 translation validator for scalar NatIR SSA. The checker compares two
-compiled functions. When it accepts, Lean proves equality of their return values, faults, and
-observable byte memory for every input and block-fuel bound.
+A standalone Lean 4.34 translation validator for scalar NatIR SSA, with a register-only
+ARM64 lowering checker. The main NatIR theorem compares final return values, faults, and
+byte memory for all inputs, allowing the two functions to take different numbers of
+internal CFG steps.
 
 ```lean
 theorem validate_sound {pre post : Function}
@@ -17,36 +18,46 @@ lake build
 ./scripts/check.sh
 ```
 
-The build uses Lean's bundled libraries and the checked-in diagnostic dumps. The audit also
-uses ripgrep. With the sibling `cleverlang` and `clever-nat` checkouts and the existing
-`clever-nat` binary, run `python3 scripts/capture.py` to regenerate the function sections in a
-temporary directory and compare them byte-for-byte with the fixtures.
+The build uses Lean's bundled libraries and the checked-in captures. The audit additionally
+uses ripgrep. Run `python3 scripts/capture.py` with the sibling compiler and app checkouts to
+reproduce the NatIR function sections and ARM64 instruction rows byte-for-byte. ARM64
+capture uses the existing `clever-nat` binary and Apple's `xcrun llvm-objdump`.
 
-## What the checker covers
+## NatIR validation
 
-- Scalar `i1`, `i8`, `i16`, `i32`, and `i64`. Arithmetic wraps at the result width.
-  The model includes add, subtract, multiply, high-half multiply, signed and unsigned
-  division and remainder, bitwise operations, shifts, rotates, integer comparisons,
-  unsigned min/max, byte swap, select, copy, and integer extensions and truncation.
-- Unconditional and conditional branches, simultaneous phi selection from the actual
-  predecessor, tuple returns, and explicit traps. The proof covers cyclic CFGs by
-  induction on block fuel. It compares the memory state even on a trap or fuel exhaustion.
-- Bounds-checked little-endian loads and stores in flat byte memory. Global and slot base
-  addresses and the initial memory are shared inputs to the two functions.
-- Block-local symbolic substitution handles dead pure definitions, copies, and duplicated
-  pure expressions. The checker folds constant arithmetic, comparisons, casts, and selects,
-  removes constant-false guards, and normalizes selected algebraic forms. A bitvector lemma
-  justifies multiplication by a power of two versus a left shift.
+- The block checker proves `PrefixEquiv`, including identical results, faults, and memory
+  at every block-fuel bound. It supports cyclic CFGs and ordered, bounds-checked
+  little-endian loads and stores when the normalized blocks match.
+- Path replay carries symbolic values across blocks and selects phi inputs using the actual
+  edge. It discharges cross-block CSE, copy and constant propagation, constant-branch
+  folding, jump threading, and dead-block elimination by comparing the resulting symbolic
+  return and fault trees. The same method checks pure LICM when every symbolic path
+  terminates within the replay budget. The default is the greater of 64 and the block count
+  plus one. `validateFlowAt` accepts caller-supplied budgets with the same soundness guarantee.
+- Both modes cover scalar `i1`, `i8`, `i16`, `i32`, and `i64`, including wrapping arithmetic,
+  high-half multiply, signed and unsigned division and remainder, bitwise operations,
+  shifts, rotates, comparisons, byte swap, unsigned min/max, integer width changes,
+  select, copy, branches, tuple returns, and traps. Invalid shifts and divisions are
+  modeled as undefined-arithmetic faults.
 
-Acceptance requires matching normalized blocks, phi edges, cross-block values, and effect
-order. The checker is incomplete for arbitrary bitvector identities, CFG restructuring,
-load forwarding, alias-based rewrites, and other memory transformations. Calls, syscalls,
-floating point, vectors, pre-SSA variables, global initialization, stack layout, and native
-code generation are outside the model. Out-of-range shifts and exceptional divisions are
-modeled as an undefined-arithmetic fault. NatIR leaves their target behavior unspecified.
+Replay accepts memory-free paths and proves termination when it succeeds. LICM across
+symbolically unbounded loops, alias-based rewrites, and CFG changes involving ordered
+memory effects are outside replay's coverage. The language model treats global and slot
+base addresses and initial bytes as shared inputs. Calls, syscalls, pre-SSA variables,
+floating point, SIMD, global initialization, and stack layout are outside the model.
+Diagnostic dump parsing checks widths, definitions, branch targets, and phi predecessor
+lists. SSA dominance comes from the compiler's verified input.
 
-`NatIR.Dump.parseFunction` reads a single function from the compiler's diagnostic `ir --opt`
-output and interns its SSA names. It checks operand widths, definitions, block targets, and
-phi predecessor lists. SSA dominance is a property of the verified compiler dumps. The
-fixture elaborator loads the dump into Lean constructors, and the kernel checks the
-validation witness on those constructors. [Pass deltas, provenance, and axiom audit](RECEIPTS.md)
+## ARM64 lowering
+
+`NatIR.Arm64.validate_arm64_sound` equates a one-block NatIR function with a straight-line
+AArch64 leaf ending in `RET`, for all arguments and arbitrary incoming scratch registers.
+The model covers `ADD`, `SUB`, `EOR`, `ORR`, `AND`, immediate `LSL`/`LSR`/`ROR`,
+`MOV`, `MOVZ`, and `MOVK`. It models `W` writes clearing the upper half of `X` and
+checks the compiler's internal integer result convention, including all eight
+ChaCha20 results.
+
+The lowering checker compares decoded instruction operands. Trusted capture tooling
+extracts the function range and disassembles it. Binary decoding, relocation, flags,
+stack accesses, calls, and control flow beyond the final return are outside this checker.
+[Pass deltas, provenance, and proof audit](RECEIPTS.md)

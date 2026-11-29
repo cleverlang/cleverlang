@@ -135,12 +135,20 @@ def Code.run (input : Inputs) (carry : List Reg) (localRegs outgoing : Regs)
     if cond.eval input localRegs != 0 then .stop (.failed fault mem)
     else next.run input carry localRegs outgoing mem
 
+def applyPhisFrom (pred : Option Label) (incoming regs : Regs) : List Phi → Option Regs
+  | [] => some regs
+  | phi :: rest =>
+    match pred with
+    | none => none
+    | some label =>
+      match phi.incoming.find? (fun edge => edge.1 == label) with
+      | none => none
+      | some (_, value) =>
+        applyPhisFrom pred incoming (regs.set phi.dst (narrow phi.width (incoming value))) rest
+
 /-- The phi list is evaluated against the same predecessor register file. -/
 def applyPhis (phis : List Phi) (pred : Option Label) (incoming : Regs) : Option Regs :=
-  phis.foldlM (fun regs phi => do
-    let label ← pred
-    let (_, value) ← phi.incoming.find? (fun (b, _) => b == label)
-    pure (regs.set phi.dst (narrow phi.width (incoming value)))) incoming
+  applyPhisFrom pred incoming incoming phis
 
 /-- Fuel counts block entries, so equality at all fuel bounds also covers looping CFGs. -/
 def runCFG (blocks : List (Label × (List Phi × α))) (step : α → Regs → Memory → Step) :
@@ -162,8 +170,20 @@ def Function.run (f : Function) (fuel : Nat) (input : Inputs) (mem : Memory) : O
     (fun code regs mem => code.run input f.carry regs regs mem)
     fuel f.entry none (fun _ => 0) mem
 
-def SemEquiv (pre post : Function) : Prop :=
+def PrefixEquiv (pre post : Function) : Prop :=
   pre.signature = post.signature ∧
   ∀ fuel input mem, pre.run fuel input mem = post.run fuel input mem
+
+def Outcome.final : Outcome → Prop
+  | .outOfFuel _ => False
+  | _ => True
+
+def Function.observes (f : Function) (input : Inputs) (mem : Memory) (outcome : Outcome) : Prop :=
+  outcome.final ∧ ∃ fuel, f.run fuel input mem = outcome
+
+/-- Matching terminal observations, allowing a different count of internal CFG steps. -/
+def SemEquiv (pre post : Function) : Prop :=
+  pre.signature = post.signature ∧
+  ∀ input mem outcome, pre.observes input mem outcome ↔ post.observes input mem outcome
 
 end NatIR
