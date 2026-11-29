@@ -277,52 +277,80 @@ fun __rt_memcmp(a: U64, b: U64, n: U64): I64 {
   0i64
 }
 
-// ---- buffers: a header {data, len, cap, rc, header bytes}. __rt_buf_new makes a 64-byte header
-// followed by the first elements; the frontend also builds 24-byte {data, len, cap} headers on
-// the stack (literals). Bit 63 of cap marks data in its own allocator block (the buffer grew):
-// only such blocks are ever freed, so foreign / inline data never is. ----
+// ---- buffers: a 32-byte compact header {data, len, capw, rc} followed inline by the first
+// elements (16-byte aligned; fits small buffers in a single 64-byte cache line!). Bit 63 of capw
+// marks data in its own allocator block (the buffer grew); bits 56..62 store the initial header's
+// size class (0..31). Value 32 (RT_DIRECT) denotes a 64-byte header with explicit hb at h + 32
+// (used for > 64 MiB initial buffers and @limits(heap=...) metadata). ----
 const BUF_OWNED: U64 = 0x8000000000000000u64
-const BUF_CAP: U64 = 0x7FFFFFFFFFFFFFFFu64
+const BUF_ICLS_SHIFT: U64 = 56u64
+const BUF_ICLS_MASK: U64 = 0x7F00000000000000u64
+const BUF_CAP: U64 = 0x00FFFFFFFFFFFFFFu64
+
+fun __rt_buf_cap0(n: U64, esz: U64): U64 {
+  val m = if (esz <= 1) 32u64 else if (esz <= 2) 16u64 else if (esz <= 4) 8u64 else if (esz <= 8) 4u64 else if (esz <= 16) 2u64 else 1u64
+  if (n < m) m else n
+}
 
 fun __rt_buf_new(n: U64, esz: U64): U64 {
-  val cap = if (n < 8) 8u64 else n
-  val hb = 64 + cap * esz
+  val cap = __rt_buf_cap0(n, esz)
+  val hb0 = 32 +% cap *% esz
+  val icls = __rt_class(hb0)
+  if (icls < RT_DIRECT) {
+    val h = __rt_calloc(hb0)
+    __poke64(h, h +% 32)
+    __poke64(h +% 8, n)
+    __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
+    __poke64(h +% 24, 1)
+    return h
+  }
+  val hb = 64 +% cap *% esz
   val h = __rt_calloc(hb)
-  __poke64(h, h + 64)
-  __poke64(h + 8, n)
-  __poke64(h + 16, cap)
-  __poke64(h + 24, 1)
-  __poke64(h + 32, hb)
+  __poke64(h, h +% 64)
+  __poke64(h +% 8, n)
+  __poke64(h +% 16, cap | (RT_DIRECT << BUF_ICLS_SHIFT))
+  __poke64(h +% 24, 1)
+  __poke64(h +% 32, hb)
   h
 }
 
 // empty buffer (len = 0) with at least cap0 element slots reserved upfront
 fun __rt_buf_with_cap(cap0: U64, esz: U64): U64 {
-  val cap = if (cap0 < 8) 8u64 else cap0
-  val hb = 64 + cap * esz
+  val cap = __rt_buf_cap0(cap0, esz)
+  val hb0 = 32 +% cap *% esz
+  val icls = __rt_class(hb0)
+  if (icls < RT_DIRECT) {
+    val h = __rt_alloc(hb0)
+    __poke64(h, h +% 32)
+    __poke64(h +% 8, 0)
+    __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
+    __poke64(h +% 24, 1)
+    return h
+  }
+  val hb = 64 +% cap *% esz
   val h = __rt_alloc(hb)
-  __poke64(h, h + 64)
-  __poke64(h + 8, 0)
-  __poke64(h + 16, cap)
-  __poke64(h + 24, 1)
-  __poke64(h + 32, hb)
+  __poke64(h, h +% 64)
+  __poke64(h +% 8, 0)
+  __poke64(h +% 16, cap | (RT_DIRECT << BUF_ICLS_SHIFT))
+  __poke64(h +% 24, 1)
+  __poke64(h +% 32, hb)
   h
 }
 
 // ensure buffer h has room for at least `need` elements (elements of esz bytes)
 fun __rt_buf_reserve(h: U64, need: U64, esz: U64) {
-  val capw = __peek64(h + 16)
+  val capw = __peek64(h +% 16)
   val cap = capw & BUF_CAP
   if (need <= cap) { return }
-  var ncap = if (cap < 8) 16u64 else cap * 2
-  while (ncap < need) { ncap = ncap * 2 }
-  val len = __peek64(h + 8)
+  var ncap = if (cap < 4) 8u64 else cap *% 2
+  while (ncap < need) { ncap = ncap *% 2 }
+  val len = __peek64(h +% 8)
   val od = __peek64(h)
-  val nd = __rt_alloc(ncap * esz)
-  __rt_copy(nd, od, len * esz)
-  if ((capw & BUF_OWNED) != 0) { __rt_free(od, cap * esz) }
+  val nd = __rt_alloc(ncap *% esz)
+  __rt_copy(nd, od, len *% esz)
+  if ((capw & BUF_OWNED) != 0) { __rt_free(od, cap *% esz) }
   __poke64(h, nd)
-  __poke64(h + 16, ncap | BUF_OWNED)
+  __poke64(h +% 16, ncap | BUF_OWNED | (capw & BUF_ICLS_MASK))
 }
 
 // the address of a new last element (growing the buffer when full via cold preserve_most reserve)
@@ -337,9 +365,11 @@ fun __rt_buf_push(h: U64, esz: U64): U64 {
 // release buffer h made by __rt_buf_new (elements of esz bytes)
 fun __rt_buf_free(h: U64, esz: U64) {
   if (h == 0) { return }
-  val capw = __peek64(h + 16)
-  if ((capw & BUF_OWNED) != 0) { __rt_free(__peek64(h), (capw & BUF_CAP) * esz) }
-  __rt_free(h, __peek64(h + 32))
+  val capw = __peek64(h +% 16)
+  if ((capw & BUF_OWNED) != 0) { __rt_free(__peek64(h), (capw & BUF_CAP) *% esz) }
+  val icls = (capw & BUF_ICLS_MASK) >> BUF_ICLS_SHIFT
+  if (icls == RT_DIRECT) { __rt_free(h, __peek64(h +% 32)) }
+  else { __rt_free(h, __rt_class_size(icls)) }
 }
 
 // copy-on-write: h itself when it is the only reference, else a private copy (one reference less
@@ -849,10 +879,11 @@ fun __rt_wide(s: U64): U128 {
 
 fun __rt_widei(s: U64): I128 = __rt_wide(s).truncI128()
 
-// an independent copy of buffer h (elements of esz bytes)
+// an independent copy of buffer h (elements of esz bytes; skips zeroing since __rt_copy fills all)
 fun __rt_buf_clone(h: U64, esz: U64): U64 {
   val n = __peek64(h +% 8)
-  val c = __rt_buf_new(n, esz)
+  val c = __rt_buf_with_cap(n, esz)
+  __poke64(c +% 8, n)
   __rt_copy(__peek64(c), __peek64(h), n *% esz)
   c
 }
@@ -1025,7 +1056,7 @@ fun __rt_read_file(path: U64, plen: U64): U64 {
     __rt_close(fd)
     return sz
   }
-  val h = __rt_buf_new(sz, 1)
+  val h = __rt_buf_with_cap(sz, 1)
   val got = __rt_read_full(fd, __peek64(h), sz)
   __rt_close(fd)
   if (__rt_is_err(got)) {
