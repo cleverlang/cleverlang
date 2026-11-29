@@ -19,8 +19,16 @@ def Alu.bin : Alu → Bin
   | .eor => .bxor | .orr => .bor | .and => .band
   | .lsl => .shl | .lsr => .lshr | .ror => .rotr
 
+inductive Shift where
+  | lsl | lsr | asr | ror
+  deriving DecidableEq, Repr
+
+def Shift.bin : Shift → Bin
+  | .lsl => .shl | .lsr => .lshr | .asr => .ashr | .ror => .rotr
+
 inductive Operand where
   | reg (index : Nat)
+  | shifted (kind : Shift) (index amount : Nat)
   | imm (value : Word)
   deriving DecidableEq, Repr
 
@@ -28,7 +36,9 @@ inductive Instr where
   | alu (op : Alu) (size : Size) (dst lhs : Nat) (rhs : Operand)
   | mov (size : Size) (dst : Nat) (src : Operand)
   | movz (size : Size) (dst imm16 shift : Nat)
+  | movn (size : Size) (dst imm16 shift : Nat)
   | movk (size : Size) (dst imm16 shift : Nat)
+  | extr (size : Size) (dst high low lsb : Nat)
   | ret
   deriving DecidableEq, Repr
 
@@ -39,16 +49,36 @@ def usable (reg : Nat) : Bool := reg < 18 || reg == 31
 
 def read (reg : Nat) : Expr Reg := if reg == 31 then .lit 0 else .var reg
 
-def Operand.expr : Operand → Option (Expr Reg)
+def Operand.expr (size : Size) : Operand → Option (Expr Reg)
   | .reg r => if usable r then some (read r) else none
+  | .shifted kind r amount =>
+    if usable r && amount < size.width then
+      some (.bin kind.bin size.width (read r) (.lit (BitVec.ofNat 64 amount)))
+    else none
   | .imm v => some (.lit v)
 
+def Alu.isShift : Alu → Bool
+  | .lsl | .lsr | .ror => true
+  | _ => false
+
 def Alu.checkRhs (op : Alu) (size : Size) (rhs : Operand) : Bool :=
-  match op, rhs with
-  | .lsl, .imm value | .lsr, .imm value | .ror, .imm value => value.toNat < size.width
-  | .lsl, _ | .lsr, _ | .ror, _ => false
-  | .add, .imm value | .sub, .imm value => value.toNat < 4096
-  | _, _ => true
+  match rhs with
+  | .imm value =>
+    if op.isShift then value.toNat < size.width
+    else if op == .add || op == .sub then
+      value.toNat < 4096 || (value.toNat % 4096 == 0 && value.toNat / 4096 < 4096)
+    else value.toNat < 2 ^ size.width
+  | .reg _ => true
+  | .shifted kind _ _ => !op.isShift && !((op == .add || op == .sub) && kind == .ror)
+
+private def Alu.rhsExpr (op : Alu) (size : Size) (rhs : Operand) : Option (Expr Reg) := do
+  let x ← rhs.expr size
+  match rhs with
+  | .reg _ =>
+    if op.isShift then
+      pure (.bin .band size.width x (.lit (BitVec.ofNat 64 (size.width - 1))))
+    else pure x
+  | _ => pure x
 
 def write (dst : Nat) (value : Expr Reg) (next : Code) : Option Code :=
   if !usable dst then none
@@ -63,19 +93,29 @@ the upper 32 bits, including when the preceding instruction wrote an X register.
 def Instr.prepend (next : Code) : Instr → Option Code
   | .alu op size dst lhs rhs => do
     if !usable lhs || !op.checkRhs size rhs then none
-    else write dst (.bin op.bin size.width (read lhs) (← rhs.expr)) next
+    else write dst (.bin op.bin size.width (read lhs) (← op.rhsExpr size rhs)) next
   | .mov size dst src => do
-    let value ← src.expr
+    let value ← src.expr size
     write dst (if size.width == 64 then value else .cast .unsigned 64 32 value) next
   | .movz size dst imm shift =>
     if wideLane size imm shift then
       write dst (.lit (narrow size.width (BitVec.ofNat 64 (imm <<< shift)))) next
+    else none
+  | .movn size dst imm shift =>
+    if wideLane size imm shift then
+      write dst (.lit (narrow size.width (~~~(BitVec.ofNat 64 (imm <<< shift))))) next
     else none
   | .movk size dst imm shift =>
     if wideLane size imm shift then
       let mask := ~~~(BitVec.ofNat 64 (65535 <<< shift))
       let part := BitVec.ofNat 64 (imm <<< shift)
       write dst (.bin .bor size.width (.bin .band size.width (read dst) (.lit mask)) (.lit part)) next
+    else none
+  | .extr size dst high low lsb =>
+    if usable high && usable low && lsb < size.width then
+      let hi := .bin .shl size.width (read high) (.lit (BitVec.ofNat 64 (size.width - lsb)))
+      let lo := .bin .lshr size.width (read low) (.lit (BitVec.ofNat 64 lsb))
+      write dst (.bin .bor size.width hi lo) next
     else none
   | .ret => none
 

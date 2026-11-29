@@ -1,7 +1,7 @@
 # clever-nat-tv
 
 A standalone Lean 4.34 translation validator for scalar NatIR SSA, with a register-only
-ARM64 lowering checker. The main NatIR theorem compares final return values, faults, and
+ARM64 machine-code validator. The main NatIR theorem compares final return values, faults, and
 byte memory for all inputs, allowing the two functions to take different numbers of
 internal CFG steps.
 
@@ -20,8 +20,9 @@ lake build
 
 The build uses Lean's bundled libraries and the checked-in captures. The audit additionally
 uses ripgrep. Run `python3 scripts/capture.py` with the sibling compiler and app checkouts to
-reproduce the NatIR function sections and ARM64 instruction rows byte-for-byte. ARM64
-capture uses the existing `clever-nat` binary and Apple's `xcrun llvm-objdump`.
+reproduce the NatIR function sections and raw ARM64 byte ranges. The script extracts the
+bytes directly from the compiled Mach-O `__TEXT,__text` section. Add
+`--include-disassembly` to also reproduce the historical LLVM instruction listings.
 
 ## NatIR validation
 
@@ -48,16 +49,28 @@ floating point, SIMD, global initialization, and stack layout are outside the mo
 Diagnostic dump parsing checks widths, definitions, branch targets, and phi predecessor
 lists. SSA dominance comes from the compiler's verified input.
 
-## ARM64 lowering
+## ARM64 machine-code validation
 
-`NatIR.Arm64.validate_arm64_sound` equates a one-block NatIR function with a straight-line
-AArch64 leaf ending in `RET`, for all arguments and arbitrary incoming scratch registers.
-The model covers `ADD`, `SUB`, `EOR`, `ORR`, `AND`, immediate `LSL`/`LSR`/`ROR`,
-`MOV`, `MOVZ`, and `MOVK`. It models `W` writes clearing the upper half of `X` and
-checks the compiler's internal integer result convention, including all eight
-ChaCha20 results.
+`ARM64/Decode.lean` groups the raw little-endian bytes into A64 words and decodes the
+instruction fields in Lean. The supported forms are non-flag-setting `ADD` and `SUB`
+(immediate and shifted register), `AND`, `ORR`, and `EOR` (logical immediate and shifted
+register), `EXTR` and the `ROR` alias, the immediate and register forms of `LSL`, `LSR`,
+and `ROR`, `MOVZ`, `MOVN`, `MOVK`, and `RET X30`. Both `W` and `X` forms are
+modeled. A `W` write zeroes the upper half of the corresponding `X` register.
+[Arm A64 encoding reference](https://support.arm.com/documentation/ddi0602/2023-12/Index-by-Encoding)
 
-The lowering checker compares decoded instruction operands. Trusted capture tooling
-extracts the function range and disassembles it. Binary decoding, relocation, flags,
-stack accesses, calls, and control flow beyond the final return are outside this checker.
+`validate_arm64_bytes_sound` proves the decoded leaf agrees with the optimized NatIR.
+`natir_pre_to_arm64_bytes_sound` composes that proof with `validate_sound` and equates
+the original NatIR's terminal observations with execution of the exact byte sequence.
+The three kernel-checked examples are the paired ChaCha20 quarter-rounds, the arithmetic
+kernel, and SHA-256 `smallSigma1`.
+
+The leaf model uses the compiler's internal integer calling convention with arguments in
+`x0..x7`, results in `x0..x15`, and arbitrary incoming scratch registers. It covers
+register-only code with a final return. Stack-pointer operands, flags, other control flow,
+memory instructions, linking, and platform execution are outside its scope. The compiler
+map and capture script establish where the bytes came from. The byte proofs start with
+those exact bytes and run the Lean decoder without disassembler input.
 [Pass deltas, provenance, and proof audit](RECEIPTS.md)
+
+Released under the MIT license. [LICENSE](LICENSE)

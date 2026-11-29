@@ -1,4 +1,5 @@
 import NatIR.Arm64Fixture
+import ARM64.Fixture
 
 namespace NatIR.RealPasses
 
@@ -114,5 +115,29 @@ theorem arithmetic_arm64 : Arm64.LoweringEquiv arithmeticPost arithmeticArm64 :=
 
 theorem chacha_quarter_round_arm64 : Arm64.LoweringEquiv chachaPost chachaArm64 :=
   Arm64.validate_arm64_sound (by decide +kernel)
+
+
+def sha256SmallSigma1Pre := natir_dump "../fixtures/sha256-small-sigma1.pre.ssa"
+def sha256SmallSigma1Post := natir_dump "../fixtures/sha256-small-sigma1.post.ssa"
+
+theorem sha256_small_sigma1 : SemEquiv sha256SmallSigma1Pre sha256SmallSigma1Post :=
+  validate_sound (by decide +kernel)
+
+def arithmeticBytes := arm64_bytes "../fixtures/arithmetic.arm64.bin"
+def chachaBytes := arm64_bytes "../fixtures/chacha-quarter-round.arm64.bin"
+def sha256SmallSigma1Bytes := arm64_bytes "../fixtures/sha256-small-sigma1.arm64.bin"
+
+theorem arithmetic_to_arm64_bytes : Arm64.TranslationEquiv arithmeticPre arithmeticBytes :=
+  Arm64.natir_pre_to_arm64_bytes_sound (post := arithmeticPost)
+    (by decide +kernel) (by decide +kernel)
+
+theorem chacha_quarter_round_to_arm64_bytes : Arm64.TranslationEquiv chachaPre chachaBytes :=
+  Arm64.natir_pre_to_arm64_bytes_sound (post := chachaPost)
+    (by decide +kernel) (by decide +kernel)
+
+theorem sha256_small_sigma1_to_arm64_bytes :
+    Arm64.TranslationEquiv sha256SmallSigma1Pre sha256SmallSigma1Bytes :=
+  Arm64.natir_pre_to_arm64_bytes_sound (post := sha256SmallSigma1Post)
+    (by decide +kernel) (by decide +kernel)
 
 end NatIR.RealPasses

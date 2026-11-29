@@ -52,12 +52,14 @@ private def instruction : List String → Option Instr
     let (size, dst) ← reg dst
     let imm ← integer imm
     if op == "movz" then some (.movz size dst imm 0)
+    else if op == "movn" then some (.movn size dst imm 0)
     else if op == "movk" then some (.movk size dst imm 0) else none
   | [op, dst, imm, "lsl", shift] => do
     let (size, dst) ← reg dst
     let imm ← integer imm
     let shift ← integer shift
     if op == "movz" then some (.movz size dst imm shift)
+    else if op == "movn" then some (.movn size dst imm shift)
     else if op == "movk" then some (.movk size dst imm shift) else none
   | [op, dst, lhs, rhs] => do
     let (size, dst) ← reg dst
@@ -80,6 +82,7 @@ def parseAssembly (text : String) : Except String Program :=
 
 deriving instance Lean.ToExpr for Size
 deriving instance Lean.ToExpr for Alu
+deriving instance Lean.ToExpr for Shift
 deriving instance Lean.ToExpr for Operand
 deriving instance Lean.ToExpr for Instr
 

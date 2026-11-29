@@ -2,7 +2,7 @@
 
 ## NatIR optimizer
 
-There are 16 checked compiler pairs. Each fixture is a complete function from
+There are 17 checked compiler pairs. Each fixture is a complete function from
 `clever-nat ir --opt --verify`. Line counts include block labels and the function envelope.
 The `-O0` baseline runs mem2reg, phi simplification, and DCE before printing the SSA.
 
@@ -12,6 +12,7 @@ The `-O0` baseline runs mem2reg, phi simplification, and DCE before printing the
 | `signedShift` | `-O0` → `-O1 --passes 7` | 33 → 26 | Removes two constant-false shift checks and shares the shift constant across a signed branch and phi |
 | ChaCha20 `qrs2` | `-O0` → `-O1 --passes 7` | 44 → 40 | Merges four rotation constants. Checks all eight results from the two quarter-rounds |
 | SHA-256 benchmark `compress` | `-O0` → `-O1 --passes 2` | 521 → 522 | Replaces 33 multiplies with shifts across the message schedule, round loop, and state update |
+| SHA-256 `smallSigma1` | `-O0` → `-O1 --passes 7` | 16 → 13 | Removes the constant-false shift guard from the SHA-256 schedule helper |
 | SHA-256 portable `compress` | `-O2 --passes 64` → `-O2 --passes 66` | 1000 → 1002 | Replaces 48 multiplies with shifts in the full post-inlining compression function |
 | `domCse` | `-O0` → `-O1 --passes 4` | 19 → 17 | Reuses an entry-block XOR in both dominated arms |
 | `constantBranch` | `-O0` → `-O1 --passes 9` | 20 → 7 | Folds a constant test, removes the untaken arm, and bypasses the join |
@@ -34,19 +35,35 @@ iterations, while the existing block checker still covers matching cyclic graphs
 Copy propagation is modeled by symbolic substitution across edges and phi bindings. The
 captured compiler pairs exercise that substitution without a standalone `copy` pass receipt.
 
-## ARM64 lowering
+## ARM64 machine-code validation
 
-| Function | Compiler build | Captured instructions | Proven outputs |
-| --- | --- | ---: | --- |
-| ChaCha20 `qrs2` | `build --target a64 -O1 --passes 7 --verify --map` | 25 | Eight 32-bit words in `w0..w7`, including right rotations implementing NatIR left rotations |
-| `mix` | `build --target a64 -O1 --passes 7 --verify --map` | 6 | One 64-bit word in `x0` |
+All three images were built with `clever-nat build --target a64 -O1 --passes 7 --verify --map`.
+The capture exports the leaf, checks that the exported source emits the same optimized
+diagnostic NatIR, then uses adjacent symbols in the compiler's map to identify the byte
+range. The Python capture copies that range directly from Mach-O `__TEXT,__text`.
 
-The capture changes the two declarations to export the leaves, checks that their optimized
-diagnostic NatIR remains byte-identical to the proved candidate, and uses the compiler's map
-to identify the corresponding Mach-O instruction ranges. Each fixture retains the absolute
-instruction addresses and machine words beside the LLVM disassembly. The Lean theorem is over
-the parsed instructions. The audit also checks rejection of a left-shift mutation and the
-32-bit register write behavior after `MOVZ` and `MOVK`.
+| Function | Bytes | A64 words | SHA-256 of the byte fixture |
+| --- | ---: | ---: | --- |
+| ChaCha20 `qrs2` | 100 | 25 | `67d09d441ac2ad93cb7f75451990fc658f76e63e743bd9183b03e889c5bf515b` |
+| `mix` | 24 | 6 | `79c94bd10ec2c3feba0a99f627a537542773bad7235ef6e00a32f4d77f5fe973` |
+| SHA-256 `smallSigma1` | 24 | 6 | `f863904c4671148e08b163e3ab6e36585c980a0468ec21ea730ebb4fa25062ca` |
+
+Lean decodes these bytes and checks the optimizer and lowering witnesses from the unoptimized
+SSA. The proofs compare every result word, including all eight ChaCha20 outputs. The
+17 optimizer pairs include the full SHA-256 compression proofs from the prior waves.
+The SHA-256 byte proof is for the schedule helper.
+
+The framing proof establishes that decoding consumes exactly four bytes per instruction.
+The audit tests reserved encodings, a truncated word, reversed byte order, and valid bytes
+that change the arithmetic leaf's `LSL` to `LSR`. It also checks representative assembler
+words and the register semantics of `EXTR`, `MOVN`, `MOVZ`, and `MOVK`.
+
+The capture script and compiler map are the provenance boundary. The theorem starts at the
+byte slice and the parsed NatIR, with no premise about LLVM's reading of the machine words.
+The older two assembly fixtures remain available for regression checks.
+`python3 scripts/capture.py --include-disassembly` compares those listings and checks that
+their displayed machine words serialize to exactly the same bytes. LLVM 21.0.0 was used
+for that optional comparison.
 
 ## Source provenance
 
@@ -55,6 +72,7 @@ the parsed instructions. The audit also checks rejection of a left-shift mutatio
   wrappers, places the ChaCha return annotation on the parameter line, omits the SHA round's
   source-level contract and proof block, and adds empty `main` functions. The portable SHA
   capture includes the constants, schedule, 64 rounds, and chaining-state update.
+  The separate schedule-helper capture extracts `smallSigma1` from the same file.
 - `clever-nat` at `453d7beff7b4f863e6d70cc6650c116fa1fadde6` provided
   `bench/kernels/sha256.clvr`, the diagnostic format, and the backend driver.
   Existing `out/nat-core` SHA-256 is
@@ -76,12 +94,20 @@ the parsed instructions. The audit also checks rejection of a left-shift mutatio
 Lean 4.34.0 commit `293d5d0c0c3f3dded4688b3ccd6a33939ac5102b` checks the fixture witnesses
 with `decide +kernel`. `scripts/check.sh` builds the package, searches the Lean sources for
 unchecked proof markers, prints the transitive axiom sets, and checks the declared
-dependencies of all 1,932 imported NatIR declarations.
+dependencies of all 2,114 imported NatIR and ARM64 declarations.
 
 | Printed declarations | Axioms |
 | --- | --- |
-| `validate_sound`, `validate_blocks_prefix`, `validate_flow_sound`, `validate_flow_at_sound`, `validate_dumps_sound`, `validate_arm64_sound`, all 18 fixture theorems, and the other printed simulation theorems | `propext`, `Classical.choice`, `Quot.sound` |
-| `SymExpr.eval_lift` | `propext`, `Quot.sound` |
-| `runCFG_map`, `runCFG_stable` | `propext` |
+| `validate_sound`, `validate_blocks_prefix`, `validate_flow_sound`, `validate_flow_at_sound`, `validate_dumps_sound`, `validate_arm64_sound`, `validate_arm64_bytes_sound`, `natir_pre_to_arm64_bytes_sound`, all 22 fixture theorems, and the other printed simulation theorems | `propext`, `Classical.choice`, `Quot.sound` |
+| `SymExpr.eval_lift`, `wordLE_toNat` | `propext`, `Quot.sound` |
+| `runCFG_map`, `runCFG_stable`, `decodeBytes_size` | `propext` |
 
-The AArch64 captures were regenerated with Apple LLVM 21.0.0.
+The audit printed these end-to-end entries.
+
+```text
+'NatIR.Arm64.validate_arm64_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.Arm64.natir_pre_to_arm64_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.arithmetic_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.chacha_quarter_round_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.sha256_small_sigma1_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+```

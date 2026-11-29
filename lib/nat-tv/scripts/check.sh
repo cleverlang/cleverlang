@@ -21,5 +21,18 @@ else
     fi
 fi
 
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    home_prefix="/Users"
+    if git grep -a -l -F "$home_prefix/"; then
+        echo "Found an absolute user path in tracked files" >&2
+        exit 1
+    else
+        status=$?
+        if [ "$status" -ne 1 ]; then
+            exit "$status"
+        fi
+    fi
+fi
+
 lake build
 lake env lean scripts/Audit.lean

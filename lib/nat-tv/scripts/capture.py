@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Reproduce the checked diagnostic SSA dumps using existing sibling checkouts."""
+"""Reproduce the checked SSA and ARM64 byte fixtures from sibling checkouts."""
 
 import argparse
 import hashlib
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -33,6 +34,12 @@ def portable_sha_source(cleverlang):
     return (constants + helpers + "{\n" + body + "fun main() {}\n").replace(
         "Secret<U32>", "U32"
     ).replace("Secret<U8>", "U8")
+
+
+def sha_sigma_source(cleverlang):
+    source = (cleverlang / "lib/crypto/sha256.clvr").read_text()
+    kernel = section(source, "private inline fun smallSigma1(", "\n")
+    return kernel.replace("Secret<U32>", "U32") + "\n\nfun main() {}\n"
 
 
 def extract_functions(path, names):
@@ -65,7 +72,7 @@ def dump_function(driver, source, name, flags):
     return matches[0]
 
 
-def dump_arm64(driver, source, name, flags):
+def build_arm64_leaf(driver, source, name, flags):
     image = source.with_suffix(".arm64")
     load_map = run_compiler([
         driver, "build", source, "-o", image, "--map", "--target", "a64", "--verify", *flags
@@ -79,6 +86,60 @@ def dump_arm64(driver, source, name, flags):
         raise SystemExit(f"cannot find function extent for {name}")
     i = matches[0]
     start, stop = symbols[i][0], symbols[i + 1][0]
+    return image, start, stop
+
+
+def text_range(path, start, stop):
+    """Copy a VM address range from __TEXT,__text of a thin ARM64 Mach-O image."""
+    image = path.read_bytes()
+    if len(image) < 32:
+        raise SystemExit(f"{path}: truncated Mach-O header")
+    magic, cpu, _, file_type, ncmds, commands_size, _, _ = struct.unpack_from("<8I", image)
+    if (magic, cpu, file_type) != (0xFEEDFACF, 0x0100000C, 2):
+        raise SystemExit(f"{path}: expected a little-endian ARM64 Mach-O executable")
+    if stop <= start or (start | stop) & 3:
+        raise SystemExit(f"{path}: invalid function address range")
+
+    offset = 32
+    commands_end = offset + commands_size
+    if commands_end > len(image):
+        raise SystemExit(f"{path}: truncated load command table")
+    sections = []
+    for _ in range(ncmds):
+        if offset + 8 > commands_end:
+            raise SystemExit(f"{path}: truncated load command header")
+        command, size = struct.unpack_from("<II", image, offset)
+        end = offset + size
+        if size < 8 or end > commands_end:
+            raise SystemExit(f"{path}: invalid load command size")
+        if command == 0x19:  # LC_SEGMENT_64
+            if size < 72:
+                raise SystemExit(f"{path}: truncated segment command")
+            segment, _, _, file_offset, file_size, _, _, nsects, _ = struct.unpack_from(
+                "<16sQQQQiiII", image, offset + 8
+            )
+            if size != 72 + nsects * 80:
+                raise SystemExit(f"{path}: invalid section table size")
+            if segment.rstrip(b"\0") == b"__TEXT":
+                for section_offset in range(offset + 72, end, 80):
+                    name, segname, addr, length, section_file_offset = struct.unpack_from(
+                        "<16s16sQQI", image, section_offset
+                    )
+                    if (segname.rstrip(b"\0"), name.rstrip(b"\0")) == (b"__TEXT", b"__text"):
+                        if not (file_offset <= section_file_offset and
+                                section_file_offset + length <= file_offset + file_size <= len(image)):
+                            raise SystemExit(f"{path}: __text is outside its file-backed segment")
+                        sections.append((addr, length, section_file_offset))
+        offset = end
+    if offset != commands_end or len(sections) != 1:
+        raise SystemExit(f"{path}: expected one __TEXT,__text section and a complete command table")
+    addr, length, file_offset = sections[0]
+    if not addr <= start < stop <= addr + length:
+        raise SystemExit(f"{path}: function is outside __text")
+    return image[file_offset + start - addr : file_offset + stop - addr]
+
+
+def dump_arm64_disassembly(image, start, stop, name, code):
     asm = subprocess.check_output([
         "xcrun", "llvm-objdump", "--disassemble",
         f"--start-address={start:#x}", f"--stop-address={stop:#x}", image
@@ -86,6 +147,9 @@ def dump_arm64(driver, source, name, flags):
     rows = re.findall(r"^([0-9a-f]+): ([0-9a-f]{8})[ \t]+(.+)$", asm, re.MULTILINE)
     if [int(address, 16) for address, _, _ in rows] != list(range(start, stop, 4)):
         raise SystemExit(f"incomplete ARM64 instruction range for {name}")
+    encoded = b"".join(int(word, 16).to_bytes(4, "little") for _, word, _ in rows)
+    if encoded != code:
+        raise SystemExit(f"{name}: disassembler words disagree with the Mach-O bytes")
     if not rows or rows[-1][2].strip() != "ret":
         raise SystemExit(f"expected a leaf RET at the end of {name}")
     return "".join(
@@ -111,6 +175,8 @@ def main():
     parser.add_argument("--cleverlang", type=Path, default=ROOT.parent / "cleverlang")
     for app in ("clever-sqlite", "clever-sat", "clever-redis"):
         parser.add_argument(f"--{app}", type=Path, default=ROOT.parent / app)
+    parser.add_argument("--include-disassembly", action="store_true",
+                        help="also compare the Wave 2 LLVM disassembly fixtures")
     parser.add_argument("--write", action="store_true", help="refresh checked-in dump fixtures")
     options = parser.parse_args()
     nat = options.clever_nat.resolve()
@@ -129,6 +195,8 @@ def main():
         sha = Path(temp) / "sha256.clvr"
         sha.write_text(portable_sha_source(lang))
         unit = Path(temp)
+        sigma = unit / "sha-sigma.clvr"
+        sigma.write_text(sha_sigma_source(lang))
         serial = unit / "serial.clvr"
         serial.write_text(extract_functions(options.clever_sqlite / "src/core/serial.clvr",
                                             ["stLen", "maskN"]))
@@ -154,6 +222,7 @@ def main():
             ("arithmetic", FIXTURES / "arithmetic.clvr", "mix", ["-O0"], ["-O1", "--passes", "7"]),
             ("signed-branch", FIXTURES / "arithmetic.clvr", "signedShift",
              ["-O0"], ["-O1", "--passes", "7"]),
+            ("sha256-small-sigma1", sigma, "smallSigma1", o0, only(7)),
             ("dominator-cse", control, "domCse", o0, only(4)),
             ("constant-branch", control, "constantBranch", o0, only(9)),
             ("jump-threading", control, "threaded", o0, only(8)),
@@ -179,6 +248,7 @@ def main():
         leaves = [
             ("chacha-quarter-round", chacha, "qrs2", "private inline fun"),
             ("arithmetic", FIXTURES / "arithmetic.clvr", "mix", "fun"),
+            ("sha256-small-sigma1", sigma, "smallSigma1", "private inline fun"),
         ]
         for fixture, source, name, prefix in leaves:
             exported = unit / f"{name}-exported.clvr"
@@ -189,9 +259,14 @@ def main():
             ssa = dump_function(driver, exported, name, flags)
             if ssa != (FIXTURES / f"{fixture}.post.ssa").read_bytes():
                 raise SystemExit(f"{name}: native build source changed the checked SSA")
-            asm = dump_arm64(driver, exported, name, flags)
-            write_or_compare(FIXTURES / f"{fixture}.arm64", asm, options.write, failures)
-            print(f"{fixture} ARM64 {len(asm.splitlines())} instructions")
+            image, start, stop = build_arm64_leaf(driver, exported, name, flags)
+            code = text_range(image, start, stop)
+            path = FIXTURES / f"{fixture}.arm64.bin"
+            write_or_compare(path, code, options.write, failures)
+            print(f"{fixture} ARM64 {len(code)} bytes SHA-256 {hashlib.sha256(code).hexdigest()}")
+            if options.include_disassembly and fixture != "sha256-small-sigma1":
+                asm = dump_arm64_disassembly(image, start, stop, name, code)
+                write_or_compare(FIXTURES / f"{fixture}.arm64", asm, options.write, failures)
 
     if failures:
         raise SystemExit(f"fixture mismatch: {', '.join(failures)}")
