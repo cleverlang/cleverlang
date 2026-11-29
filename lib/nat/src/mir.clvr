@@ -738,27 +738,27 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
       var rd = this.mD[i]
       val s = this.mShape[i]
       // uses
+      var storeD = NONE
+      var storeOrig = NONE
       var usesD = s == SH_DU
       if (ra != NONE && ra.toU64() < nv0 && isSp[ra.toU64()] == 1u8 && s != SH_RET && s != SH_SYS) {
         val t = this.reload(ra, slotOf[ra.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
         if (rb == ra) { rb = t }
         if (rc == ra) { rc = t }
-        if (rd == ra && usesD) { rd = t }
+        if (rd == ra && usesD) { storeOrig = rd; rd = t; storeD = t }
         ra = t
       }
       if (rb != NONE && rb.toU64() < nv0 && isSp[rb.toU64()] == 1u8 && s != SH_CALL && s != SH_RET && s != SH_SYS && s != SH_BR || (rb != NONE && s == SH_BR && rb.toU64() < nv0 && isSp[rb.toU64()] == 1u8)) {
         val t = this.reload(rb, slotOf[rb.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
         if (rc == rb) { rc = t }
-        if (rd == rb && usesD) { rd = t }
+        if (rd == rb && usesD) { storeOrig = rd; rd = t; storeD = t }
         rb = t
       }
       if (rc != NONE && rc.toU64() < nv0 && isSp[rc.toU64()] == 1u8 && s != SH_CALL && s != SH_RET && s != SH_SYS && s != SH_DEF2 && s != SH_DEF2U) {
         val t = this.reload(rc, slotOf[rc.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
-        if (rd == rc && usesD) { rd = t }
+        if (rd == rc && usesD) { storeOrig = rd; rd = t; storeD = t }
         rc = t
       }
-      var storeD = NONE
-      var storeOrig = NONE
       var skipRematDef = false
       if (rd != NONE && rd.toU64() < nv0 && isSp[rd.toU64()] == 1u8) {
         if (this.vRemat[rd.toU64()] == 1u8 && s == SH_DEF && this.mOp[i] == this.vRematOp[rd.toU64()] && ra == NONE && rb == NONE && rc == NONE) {
@@ -925,10 +925,34 @@ partial fun Mf.applyColors(&mut this) {
   }
 }
 
+// Only vregs defined by a single pure SH_DEF of their vRematOp (no SH_DU / multi-def PHI)
+// may be rematerialized; clear vRemat on any other vreg so spilling allocates a real stack slot.
+partial fun Mf.sanitizeRemat(&mut this) {
+  val nv = this.vClass.len
+  var defs = Buf<U32>.zeros(nv)
+  for (i in 0u64 until this.mOp.len) {
+    val s = this.mShape[i]
+    val d = this.mD[i]
+    if (d != NONE && d.toU64() < nv && (s == SH_DEF || s == SH_MOV || s == SH_DU || s == SH_DEF2 || s == SH_DEF2U)) {
+      val di = d.toU64()
+      defs[di] = defs[di] + 1u32
+      if (this.vRemat[di] == 1u8 && (s != SH_DEF || this.mOp[i] != this.vRematOp[di] || this.mA[i] != NONE || this.mB[i] != NONE || this.mC[i] != NONE)) {
+        this.vRemat[di] = 0u8
+      }
+    }
+    val c = this.mC[i]
+    if (c != NONE && c.toU64() < nv && (s == SH_DEF2 || s == SH_DEF2U)) { this.vRemat[c.toU64()] = 0u8 }
+  }
+  for (v in RG_FIRSTV.toU64() until nv) {
+    if (this.vRemat[v] == 1u8 && defs[v] != 1u32) { this.vRemat[v] = 0u8 }
+  }
+}
+
 // allocate registers: graph coloring (color, spill and retry) for functions of up to LS_VREGS
 // virtual registers, the linear scan of regalloc.clvr above that; then replace every register
 // by its color
 partial fun Mf.allocate(&mut this): Bool {
+  this.sanitizeRemat()
   val nvr = this.vClass.len - RG_FIRSTV.toU64()
   if (nvr > this.regs[MR_MAXV]) { this.regs[MR_MAXV] = nvr }
   val lim = if (this.regs[MR_LSVREGS] != 0u64) this.regs[MR_LSVREGS] else LS_VREGS
