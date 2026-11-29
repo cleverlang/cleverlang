@@ -433,9 +433,59 @@ partial fun isCommut(op: U8): Bool =
   op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_UMULH || op == O_SMULH ||
   op == O_FADD || op == O_FMUL || op == O_UMIN || op == O_UMAX
 
+// true when block b is the slow path of an inlined __rt_buf_cow: single predecessor par, and
+// its only memory/call effects are storing the decremented refcount at #24 and calling cloneFn
+partial fun M.isCowSlowBlk(&this, c: &Cfg, b: U32, par: U32, cloneFn: U32): Bool {
+  if (cloneFn == NONE) { return false }
+  val bl = this.lb(b.toU64())
+  if (c.pCnt[bl] != 1u32 || c.preds[c.pStart[bl].toU64()] != par) { return false }
+  var i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_STORE) {
+      val adr = this.iB[ii].toU64()
+      val isRc = this.iImm[ii] == 24u64 || (this.iImm[ii] == 0u64 && this.iOp[adr] == O_ADD && this.isC(this.iB[adr]) && this.cv(this.iB[adr]) == 24u64)
+      if (!isRc) { return false }
+    }
+    if (isCallOp(op) && !(op == O_CALL && this.iImm[ii] == cloneFn.toU64())) { return false }
+    i = this.iNext[ii]
+  }
+  true
+}
+
+// if p is the buffer handle produced by an inlined __rt_buf_cow (phi [par: h, slow: clone(h, _)])
+// or a direct call to cowFn / cloneFn, return h; else NONE
+partial fun M.cowBase(&this, p: U32, par: U32, slow: U32, cowFn: U32, cloneFn: U32): U32 {
+  val pi = p.toU64()
+  val op = this.iOp[pi]
+  if (op == O_CALL && ((cowFn != NONE && this.iImm[pi] == cowFn.toU64()) || (cloneFn != NONE && this.iImm[pi] == cloneFn.toU64()))) {
+    val args = this.iX[pi]
+    if (this.listLen(args) >= 1u64) { return this.listAt(args, 0u64) }
+  }
+  if (op == O_PHI && slow != NONE && cloneFn != NONE) {
+    val l = this.iX[pi]
+    if (this.listLen(l) == 4u64) {
+      val b0 = this.listAt(l, 0u64); val v0 = this.listAt(l, 1u64)
+      val b1 = this.listAt(l, 2u64); val v1 = this.listAt(l, 3u64)
+      var h = NONE
+      var cl = NONE
+      if (b0 == par && b1 == slow) { h = v0; cl = v1 }
+      else if (b1 == par && b0 == slow) { h = v1; cl = v0 }
+      if (h != NONE && cl != NONE && this.iOp[cl.toU64()] == O_CALL && this.iImm[cl.toU64()] == cloneFn.toU64()) {
+        val args = this.iX[cl.toU64()]
+        if (this.listLen(args) >= 1u64 && this.listAt(args, 0u64) == h) { return h }
+      }
+    }
+  }
+  NONE
+}
+
 partial fun M.gvn(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
+  val cowFn = this.findFn(b"__rt_buf_cow")
+  val cloneFn = this.findFn(b"__rt_buf_clone")
   // open-addressing table: at least 4 slots per instruction of f (large functions stay O(n))
   val ni = this.instCount(f)
   var cap = 64u64
@@ -474,12 +524,22 @@ partial fun M.gvn(&mut this, f: U32): U64 {
       val par = stPar[top]
       // Preserve memory generation across a direct single-predecessor edge `par -> b` (no other
       // path can enter b, so dominating loads from par's tail remain valid in b until a store/call).
+      // Also recognize the 2-pred join of an inlined __rt_buf_cow diamond: buffer lengths (#8) from
+      // par's tail survive intact until the first store/call in b.
       var memGen = 0u64
+      var cowSlow = NONE
+      var cowGen = 0u64
       if (par != NONE && c.pCnt[this.lb(bi)] == 1u32 && c.preds[c.pStart[this.lb(bi)].toU64()] == par) {
         memGen = stGen[top]
       } else {
         nextMemGen = nextMemGen + 1u64
         memGen = nextMemGen
+        if (par != NONE && c.pCnt[this.lb(bi)] == 2u32) {
+          val p0 = c.preds[c.pStart[this.lb(bi)].toU64()]
+          val p1 = c.preds[c.pStart[this.lb(bi)].toU64() + 1u64]
+          if (p0 == par && this.isCowSlowBlk(c, p1, par, cloneFn)) { cowSlow = p1; cowGen = stGen[top] }
+          else if (p1 == par && this.isCowSlowBlk(c, p0, par, cloneFn)) { cowSlow = p0; cowGen = stGen[top] }
+        }
       }
       var i = this.bFirst[bi]
       while (i != NONE) {
@@ -495,7 +555,31 @@ partial fun M.gvn(&mut this, f: U32): U64 {
           }
         }
         val op = this.iOp[ii]
-        if (op == O_STORE || isCallOp(op)) {
+        if (op == O_STORE) {
+          nextMemGen = nextMemGen + 1u64
+          memGen = nextMemGen
+          cowSlow = NONE
+          cowGen = 0u64
+          // store-to-load forwarding: record the stored value under the new memGen
+          val sval = this.iA[ii]
+          val sty = this.iTy[sval.toU64()]
+          val simm = this.iImm[ii] ^ (memGen << 32u64)
+          val sh = gvnHash(O_LOAD, sty, this.iB[ii], NONE, NONE, simm)
+          var sslot = sh & (cap - 1u64)
+          var sprobes = 0u64
+          while (tab[sslot] != NONE && sprobes < cap) {
+            sslot = (sslot + 1u64) & (cap - 1u64)
+            sprobes = sprobes + 1u64
+          }
+          if (sprobes < cap) {
+            tab[sslot] = i
+            undo.push(sslot)
+            this.setLoadGen(ii, memGen)
+          }
+        } else if (isCallOp(op)) {
+          val keepCow = op == O_CALL && ((cowFn != NONE && this.iImm[ii] == cowFn.toU64()) || (cloneFn != NONE && this.iImm[ii] == cloneFn.toU64()))
+          if (keepCow && cowGen == 0u64) { cowGen = memGen }
+          else if (!keepCow) { cowSlow = NONE; cowGen = 0u64 }
           nextMemGen = nextMemGen + 1u64
           memGen = nextMemGen
         }
@@ -509,25 +593,52 @@ partial fun M.gvn(&mut this, f: U32): U64 {
             a = bb
             bb = tmp
           }
+          // post-COW buffer length (#8) equals pre-COW buffer length from cowGen
+          var found = NONE
+          if (isLoad && this.iTy[ii] == T_I64 && this.iImm[ii] == 8u64 && cowGen != 0u64) {
+            val cb = this.cowBase(a, par, cowSlow, cowFn, cloneFn)
+            if (cb != NONE) {
+              val cimm = 8u64 ^ (cowGen << 32u64)
+              val ch = gvnHash(O_LOAD, T_I64, cb, NONE, NONE, cimm)
+              var cslot = ch & (cap - 1u64)
+              var cprobes = 0u64
+              while (tab[cslot] != NONE && cprobes < cap && found == NONE) {
+                val e = tab[cslot]
+                val ei = e.toU64()
+                if (this.iBlk[ei] != NONE && this.loadGen(ei) == cowGen && this.iImm[ei] == 8u64) {
+                  if (this.iOp[ei] == O_LOAD && this.iTy[ei] == T_I64 && this.iA[ei] == cb) { found = e }
+                  else if (this.iOp[ei] == O_STORE && this.iTy[this.iA[ei].toU64()] == T_I64 && this.iB[ei] == cb) { found = this.iA[ei] }
+                }
+                cslot = (cslot + 1u64) & (cap - 1u64)
+                cprobes = cprobes + 1u64
+              }
+            }
+          }
           // loads are numbered by their memory generation (valid across single-pred CFG edges)
           val imm = if (isLoad) (this.iImm[ii] ^ (memGen << 32u64)) else this.iImm[ii]
           val h = gvnHash(op, this.iTy[ii], a, bb, this.iC[ii], imm)
           var slot = h & (cap - 1u64)
-          var found = NONE
           var probes = 0u64
-          while (tab[slot] != NONE && probes < cap) {
+          while (found == NONE && tab[slot] != NONE && probes < cap) {
             val e = tab[slot]
             val ei = e.toU64()
-            var ea = this.iA[ei]
-            var eb = this.iB[ei]
-            if (isCommut(this.iOp[ei]) && eb != NONE && ea > eb) {
-              val tmp = ea
-              ea = eb
-              eb = tmp
-            }
-            if (this.iOp[ei] == op && this.iTy[ei] == this.iTy[ii] && ea == a && eb == bb && this.iC[ei] == this.iC[ii] &&
-                this.iImm[ei] == this.iImm[ii] && this.iBlk[ei] != NONE && (!isLoad || this.loadGen(ei) == memGen)) {
-              found = e
+            if (isLoad && this.iOp[ei] == O_STORE) {
+              if (this.iBlk[ei] != NONE && this.loadGen(ei) == memGen && this.iImm[ei] == this.iImm[ii] &&
+                  this.iB[ei] == a && this.iTy[this.iA[ei].toU64()] == this.iTy[ii]) {
+                found = this.iA[ei]
+              }
+            } else {
+              var ea = this.iA[ei]
+              var eb = this.iB[ei]
+              if (isCommut(this.iOp[ei]) && eb != NONE && ea > eb) {
+                val tmp = ea
+                ea = eb
+                eb = tmp
+              }
+              if (this.iOp[ei] == op && this.iTy[ei] == this.iTy[ii] && ea == a && eb == bb && this.iC[ei] == this.iC[ii] &&
+                  this.iImm[ei] == this.iImm[ii] && this.iBlk[ei] != NONE && (!isLoad || this.loadGen(ei) == memGen)) {
+                found = e
+              }
             }
             if (found != NONE) { probes = cap } else {
               slot = (slot + 1u64) & (cap - 1u64)
