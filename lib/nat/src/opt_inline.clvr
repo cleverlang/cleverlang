@@ -35,6 +35,41 @@ partial fun M.hasCalls(&this, g: U32): Bool {
   false
 }
 
+// true iff g's CFG contains a cycle (back-edge in DFS)
+partial fun M.hasLoop(&this, g: U32): Bool {
+  val nb = this.nLocB(g)
+  var color = Buf<U8>.zeros(nb)
+  var stB = Buf<U32>()
+  var stK = Buf<U64>()
+  val e = this.fEntry[g.toU64()]
+  if (e == NONE) { return false }
+  stB.push(e)
+  stK.push(0u64)
+  color[this.lb(e.toU64())] = 1u8
+  while (stB.len > 0u64) {
+    val top = stB.len - 1u64
+    val b = stB[top]
+    val ss = this.succs(b)
+    val k = stK[top]
+    if (k < ss.len) {
+      stK[top] = k + 1u64
+      val s = ss[k]
+      val c = color[this.lb(s.toU64())]
+      if (c == 1u8) { return true }
+      if (c == 0u8) {
+        color[this.lb(s.toU64())] = 1u8
+        stB.push(s)
+        stK.push(0u64)
+      }
+    } else {
+      color[this.lb(b.toU64())] = 2u8
+      stB.pop()
+      stK.pop()
+    }
+  }
+  false
+}
+
 // inline call instruction `call` (in f) of g; returns the instructions added to f and sets
 // `dropped` to the ones removed (the call, res2 instructions): the change may be negative.
 // Uses of the call's results are not rewritten here: they are recorded in fw (forwarding, see
@@ -241,13 +276,13 @@ partial fun M.linkRes2(&this, r2Head: &mut Buf<U32>, r2Next: &mut Buf<U32>, c: U
 partial fun M.inlineModule(&mut this) {
   val nf = this.fName.len
   var size = Buf<U64>()       // current instruction count
-  var nblk = Buf<U64>()       // facts of each function, valid while dirty == 0
+  var hasLp = Buf<U8>()       // facts of each function, valid while dirty == 0
   var selfc = Buf<U8>()
   var hcall = Buf<U8>()
   var dirty = Buf<U8>()
   for (f in 0u64 until nf) {
     size.push(if (this.fDefined[f] == 1u8) this.instCount(f.truncU32()) else 0u64)
-    nblk.push(0u64)
+    hasLp.push(0u8)
     selfc.push(0u8)
     hcall.push(0u8)
     dirty.push(1u8)
@@ -280,15 +315,15 @@ partial fun M.inlineModule(&mut this) {
                 val g = this.iImm[i.toU64()].truncU32()
                 val gi = g.toU64()
                 if (this.fDefined[gi] == 1u8 && dirty[gi] == 1u8) {
-                  nblk[gi] = this.blocksOf(g).len
+                  hasLp[gi] = if (this.hasLoop(g)) 1u8 else 0u8
                   selfc[gi] = if (this.callsItself(g)) 1u8 else 0u8
                   hcall[gi] = if (this.hasCalls(g)) 1u8 else 0u8
                   dirty[gi] = 0u8
                 }
                 val gs = size[gi]
-                val gblks = nblk[gi]
-                // avoid inlining multi-block looping functions into a caller (keeps 0 spills & clean param noalias)
-                val limit = if (gblks > 3u64) 35u64 else if (hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
+                // avoid inlining looping functions into callers (keeps 0 spills & clean param noalias),
+                // while allowing small acyclic helpers (e.g. s32/s64/g32/vset) to inline freely
+                val limit = if (hasLp[gi] == 1u8) 35u64 else if (hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
                 if (g != fu && this.fDefined[gi] == 1u8 && (this.fFlags[gi] & FF_NOINLINE) == 0u64 && gs <= limit &&
                     selfc[gi] == 0u8 && size[f] < start + INLINE_GROWTH) {
                   var dropped = 0u64

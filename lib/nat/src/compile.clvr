@@ -80,11 +80,26 @@ partial fun optimizeFn(m: &mut M, f: U32, loops: Bool, clk: &mut Clock, pt: &mut
 // SSA construction and the scalar optimizer for every defined function
 partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U64>) {
   val nf = m.fName.len
-  // the runtime's allocators stay calls: their results are fresh objects for alias analysis
+  // the runtime's allocators and cold slow paths stay out-of-line: allocators return fresh objects
+  // for alias analysis, and keeping slow paths out-of-line lets hot helpers (s32/s64/cow) inline cleanly
   val ba = m.findFn(b"__rt_buf_new")
   if (ba != NONE) { m.fFlags[ba.toU64()] = m.fFlags[ba.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val bw = m.findFn(b"__rt_buf_with_cap")
+  if (bw != NONE) { m.fFlags[bw.toU64()] = m.fFlags[bw.toU64()] | FF_ALLOC | FF_NOINLINE }
   val al = m.findFn(b"__rt_alloc")
   if (al != NONE) { m.fFlags[al.toU64()] = m.fFlags[al.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val bc = m.findFn(b"__rt_buf_clone")
+  if (bc != NONE) { m.fFlags[bc.toU64()] = m.fFlags[bc.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val br = m.findFn(b"__rt_buf_reserve")
+  if (br != NONE) { m.fFlags[br.toU64()] = m.fFlags[br.toU64()] | FF_NOINLINE }
+  val bf = m.findFn(b"__rt_buf_free")
+  if (bf != NONE) { m.fFlags[bf.toU64()] = m.fFlags[bf.toU64()] | FF_NOINLINE }
+  val bap = m.findFn(b"__rt_buf_append")
+  if (bap != NONE) { m.fFlags[bap.toU64()] = m.fFlags[bap.toU64()] | FF_NOINLINE }
+  val bcp = m.findFn(b"__rt_copy")
+  if (bcp != NONE) { m.fFlags[bcp.toU64()] = m.fFlags[bcp.toU64()] | FF_NOINLINE }
+  val bmm = m.findFn(b"__rt_memmove")
+  if (bmm != NONE) { m.fFlags[bmm.toU64()] = m.fFlags[bmm.toU64()] | FF_NOINLINE }
   var t = clk.now()
   for (f in 0u64 until nf) {
     if (m.fDefined[f] == 1u8) {
@@ -97,7 +112,11 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
   t = tick(clk, pt, PT_MEM2REG, t)
   if (opt == 0u64) { return }
   for (f in 0u64 until nf) {
-    if (m.fDefined[f] == 1u8) { optimizeFn(m, f.truncU32(), false, clk, pt) }
+    if (m.fDefined[f] == 1u8) {
+      val fu = f.truncU32()
+      if (opt >= 2u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { val s0 = m.sroa(fu) }
+      optimizeFn(m, fu, false, clk, pt)
+    }
   }
   t = clk.now()
   if (opt >= 2u64 && (m.regs[R_PASSMASK] & 64u64) != 0u64) { m.inlineModule() }

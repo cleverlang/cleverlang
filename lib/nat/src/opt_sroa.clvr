@@ -88,52 +88,64 @@ partial fun M.sroa(&mut this, f: U32): U64 {
     var ok = bad[sl] == 0u8 && this.sSize[s] <= 512u64
     val a0 = aStart[sl].toU64()
     val a1 = aStart[sl + 1u64].toU64()
-    var elTy = T_VOID
+    // Collect distinct non-overlapping (offset, type) scalar slices (handles heterogeneous
+    // structs, tuples, enums, T?, Result as well as homogeneous stack arrays).
+    var fOff = Buf<U64>()
+    var fTy = Buf<U8>()
+    var accField = Buf<U64>()
     if (ok && a1 > a0) {
       for (q in a0 until a1) {
         val a = aList[q].toU64()
         val t = if (this.iOp[a] == O_LOAD) this.iTy[a] else this.iTy[this.iA[a].toU64()]
-        if (elTy == T_VOID) { elTy = t }
-        if (t != elTy || isVecTy(t)) { ok = false }
-      }
-    }
-    if (ok && a1 > a0 && elTy != T_VOID) {
-      val esz = tySize(elTy)
-      val nel = this.sSize[s] / esz
-      if (nel > 20u64) { ok = false }
-      if (ok) {
-        // one variable per element
-        val v0 = this.vTy.len
-        for (e in 0u64 until nel) {
-          this.vTy.push(elTy)
-          this.vFn.push(f)
-        }
-        // offsets must be element-aligned and in range
-        for (q in a0 until a1) {
-          val a = aList[q].toU64()
-          val adr = if (this.iOp[a] == O_LOAD) this.iA[a] else this.iB[a]
-          val off = dof[this.li(adr.toU64())] + this.iImm[a]
-          if (off % esz != 0u64 || off / esz >= nel) { ok = false }
-        }
-        if (ok) {
-          for (q in a0 until a1) {
-            val ai = aList[q].toU64()
-            val adr = if (this.iOp[ai] == O_LOAD) this.iA[ai] else this.iB[ai]
-            val off = dof[this.li(adr.toU64())] + this.iImm[ai]
-            val var0 = v0 + off / esz
-            if (this.iOp[ai] == O_LOAD) {
-              this.iOp[ai] = O_VGET
-              this.iA[ai] = NONE
-              this.iImm[ai] = var0
-            } else {
-              this.iOp[ai] = O_VSET
-              this.iB[ai] = NONE
-              this.iImm[ai] = var0
+        val adr = if (this.iOp[a] == O_LOAD) this.iA[a] else this.iB[a]
+        val off = dof[this.li(adr.toU64())] + this.iImm[a]
+        val sz = tySize(t)
+        if (t == T_VOID || isVecTy(t) || sz == 0u64 || off + sz > this.sSize[s]) {
+          ok = false
+        } else {
+          var hit = 0xFFFFFFFFFFFFFFFFu64
+          for (fi in 0u64 until fOff.len) {
+            val o2 = fOff[fi]
+            val s2 = tySize(fTy[fi])
+            if (o2 == off && fTy[fi] == t) {
+              hit = fi
+            } else if (!(off + sz <= o2 || o2 + s2 <= off)) {
+              ok = false
             }
           }
-          promoted = promoted + 1u64
+          if (ok && hit == 0xFFFFFFFFFFFFFFFFu64) {
+            if (fOff.len >= 20u64) { ok = false }
+            else {
+              hit = fOff.len
+              fOff.push(off)
+              fTy.push(t)
+            }
+          }
+          accField.push(hit)
         }
       }
+    }
+    if (ok && a1 > a0 && fOff.len > 0u64) {
+      val v0 = this.vTy.len
+      for (fi in 0u64 until fOff.len) {
+        this.vTy.push(fTy[fi])
+        this.vFn.push(f)
+      }
+      for (q in a0 until a1) {
+        val ai = aList[q].toU64()
+        val var0 = v0 + accField[q - a0]
+        if (this.iOp[ai] == O_LOAD) {
+          this.iOp[ai] = O_VGET
+          this.iA[ai] = NONE
+          this.iImm[ai] = var0
+        } else {
+          this.iOp[ai] = O_VSET
+          this.iB[ai] = NONE
+          this.iImm[ai] = var0
+        }
+      }
+      this.sSize[s] = 0u64
+      promoted = promoted + 1u64
     }
   }
   if (promoted > 0u64) {

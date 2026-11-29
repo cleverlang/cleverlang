@@ -446,10 +446,15 @@ partial fun M.gvn(&mut this, f: U32): U64 {
   var repl = Buf<U32>()
   for (q in 0u64 until this.nLoc(f)) { repl.push(NONE) }
   var removed = 0u64
+  var nextMemGen = 1u64
   var stB = Buf<U32>()
   var stMark = Buf<U64>()
+  var stPar = Buf<U32>()
+  var stGen = Buf<U64>()
   stB.push(this.fEntry[f.toU64()])
   stMark.push(0xFFFFFFFFFFFFFFFFu64)
+  stPar.push(NONE)
+  stGen.push(0u64)
   while (stB.len > 0u64) {
     val top = stB.len - 1u64
     val b = stB[top]
@@ -461,10 +466,22 @@ partial fun M.gvn(&mut this, f: U32): U64 {
       }
       stB.pop()
       stMark.pop()
+      stPar.pop()
+      stGen.pop()
     } else {
       stMark[top] = undo.len
+      val bi = b.toU64()
+      val par = stPar[top]
+      // Preserve memory generation across a direct single-predecessor edge `par -> b` (no other
+      // path can enter b, so dominating loads from par's tail remain valid in b until a store/call).
       var memGen = 0u64
-      var i = this.bFirst[b.toU64()]
+      if (par != NONE && c.pCnt[this.lb(bi)] == 1u32 && c.preds[c.pStart[this.lb(bi)].toU64()] == par) {
+        memGen = stGen[top]
+      } else {
+        nextMemGen = nextMemGen + 1u64
+        memGen = nextMemGen
+      }
+      var i = this.bFirst[bi]
       while (i != NONE) {
         val nx = this.iNext[i.toU64()]
         val ii = i.toU64()
@@ -478,7 +495,10 @@ partial fun M.gvn(&mut this, f: U32): U64 {
           }
         }
         val op = this.iOp[ii]
-        if (op == O_STORE || isCallOp(op)) { memGen = memGen + 1u64 }
+        if (op == O_STORE || isCallOp(op)) {
+          nextMemGen = nextMemGen + 1u64
+          memGen = nextMemGen
+        }
         val isLoad = op == O_LOAD
         val isTrap = op == O_TRAPIF
         if ((this.isPure(i) && op != O_SLOTADDR) || isLoad || isTrap) {
@@ -489,8 +509,8 @@ partial fun M.gvn(&mut this, f: U32): U64 {
             a = bb
             bb = tmp
           }
-          // loads are numbered only within a block between memory writes
-          val imm = if (isLoad) (this.iImm[ii] ^ ((memGen +% 1u64) << 40u64) ^ (b.toU64() << 20u64)) else this.iImm[ii]
+          // loads are numbered by their memory generation (valid across single-pred CFG edges)
+          val imm = if (isLoad) (this.iImm[ii] ^ (memGen << 32u64)) else this.iImm[ii]
           val h = gvnHash(op, this.iTy[ii], a, bb, this.iC[ii], imm)
           var slot = h & (cap - 1u64)
           var found = NONE
@@ -505,9 +525,8 @@ partial fun M.gvn(&mut this, f: U32): U64 {
               ea = eb
               eb = tmp
             }
-            val eimm = if (isLoad) (this.iImm[ei] ^ ((memGen +% 1u64) << 40u64) ^ (b.toU64() << 20u64)) else this.iImm[ei]
             if (this.iOp[ei] == op && this.iTy[ei] == this.iTy[ii] && ea == a && eb == bb && this.iC[ei] == this.iC[ii] &&
-                this.iImm[ei] == this.iImm[ii] && this.iBlk[ei] != NONE && (!isLoad || (this.iBlk[ei] == b && this.loadGen(ei) == memGen))) {
+                this.iImm[ei] == this.iImm[ii] && this.iBlk[ei] != NONE && (!isLoad || this.loadGen(ei) == memGen)) {
               found = e
             }
             if (found != NONE) { probes = cap } else {
@@ -527,12 +546,13 @@ partial fun M.gvn(&mut this, f: U32): U64 {
         }
         i = nx
       }
-      val bi = b.toU64()
       var kk = c.kidCnt[this.lb(bi)].toU64()
       while (kk > 0u64) {
         kk = kk - 1u64
         stB.push(c.kids[(c.kidStart[this.lb(bi)] + kk.truncU32()).toU64()])
         stMark.push(0xFFFFFFFFFFFFFFFFu64)
+        stPar.push(b)
+        stGen.push(memGen)
       }
     }
   }
