@@ -17,7 +17,7 @@ package nat
 const SLP_MAXNODES: U64 = 64u64
 
 data Slp(
-  val lanes: Buf<U32>,      // node k: lanes[k*4 .. k*4+vf)
+  val lanes: Buf<U32>,      // node k: lanes[k*16 .. k*16+vf)
   val kind: Buf<U8>,        // 1 op, 2 load, 3 splat, 4 const, 5 gather
   val vec: Buf<U32>         // emitted vector value per node
 )
@@ -42,7 +42,7 @@ partial fun M.overlaps(&this, f: U32, p: U32, po: U64, ps: U64, q: U32, qo: U64,
   var c = 0u64
   val pb = this.baseOff(p, po, a)
   val qb = this.baseOff(q, qo, c)
-  if (pb == qb) { return a < c + qs && c < a + ps }
+  if (pb == qb) { return (a -% c) < qs || (c -% a) < ps }
   this.mayAlias(f, p, q)
 }
 
@@ -116,7 +116,7 @@ partial fun M.slpBlock(&mut this, f: U32, b: U32, pos: &mut Buf<U64>): U64 {
       for (lane in 0u64 until vf) {
         // the last unused candidate at (base, offset + esz * lane, type)
         var found = NONE.toU64()
-        val wo = so[k] + esz * lane
+        val wo = so[k] +% esz * lane
         var h = gvnHash(0u8, t, sb[k], 0u32, 0u32, wo) & (cap - 1u64)
         var e = tab[h]
         while (e != NONE && !(sb[e.toU64()] == sb[k] && so[e.toU64()] == wo && this.iTy[this.iA[st[e.toU64()].toU64()].toU64()] == t)) {
@@ -170,7 +170,7 @@ partial fun M.slpGroup(&mut this, f: U32, b: U32, grp: &Buf<U32>, t: U8, pos: &B
     if (sl.kind[k] == 1u8) {
       ops = ops + 1u64
       cost = cost - (vf - 1u64).truncI64()
-      val l0 = sl.lanes[k * 4u64]
+      val l0 = sl.lanes[k * 16u64]
       val l0i = l0.toU64()
       val nops = if (this.iB[l0i] == NONE) 1u64 else 2u64
       val isShift = this.iOp[l0i] == O_SHL || this.iOp[l0i] == O_LSHR || this.iOp[l0i] == O_ROTL || this.iOp[l0i] == O_ROTR
@@ -178,7 +178,7 @@ partial fun M.slpGroup(&mut this, f: U32, b: U32, grp: &Buf<U32>, t: U8, pos: &B
         if (!(isShift && opn == 1u64)) {
           var ls = Buf<U32>()
           for (q in 0u64 until vf) {
-            val li = sl.lanes[k * 4u64 + q].toU64()
+            val li = sl.lanes[k * 16u64 + q].toU64()
             ls.push(if (opn == 0u64) this.iA[li] else this.iB[li])
           }
           if (sl.kind.len >= SLP_MAXNODES) { return false }
@@ -188,7 +188,7 @@ partial fun M.slpGroup(&mut this, f: U32, b: U32, grp: &Buf<U32>, t: U8, pos: &B
       }
     } else if (sl.kind[k] == 2u8) {
       cost = cost - (vf - 1u64).truncI64()
-      for (q in 0u64 until vf) { loads.push(sl.lanes[k * 4u64 + q]) }
+      for (q in 0u64 until vf) { loads.push(sl.lanes[k * 16u64 + q]) }
     } else if (sl.kind[k] == 5u8) {
       cost = cost + vf.truncI64()
     } else if (sl.kind[k] == 4u8) {
@@ -257,7 +257,7 @@ partial fun M.slpGroup(&mut this, f: U32, b: U32, grp: &Buf<U32>, t: U8, pos: &B
 // classify a bundle of lane values into a new node; returns its index
 partial fun M.slpNode(&this, sl: &mut Slp, ls: &Buf<U32>, vf: U64): U64 {
   val k = sl.kind.len
-  for (q in 0u64 until 4u64) { sl.lanes.push(if (q < ls.len) ls[q] else NONE) }
+  for (q in 0u64 until 16u64) { sl.lanes.push(if (q < ls.len) ls[q] else NONE) }
   sl.vec.push(NONE)
   val l0 = ls[0]
   val l0i = l0.toU64()
@@ -286,7 +286,7 @@ partial fun M.slpNode(&this, sl: &mut Slp, ls: &Buf<U32>, vf: U64): U64 {
       var oq = 0u64
       if (this.iOp[li] != O_LOAD || this.iTy[li] != t) { ok = false } else {
         val bq = this.baseOff(this.iA[li], this.iImm[li], oq)
-        if (bq != b0 || oq != o0 + tySize(t) * q) { ok = false }
+        if (bq != b0 || oq != o0 +% tySize(t) * q) { ok = false }
       }
     }
     if (ok) {
@@ -315,7 +315,7 @@ partial fun M.slpNode(&this, sl: &mut Slp, ls: &Buf<U32>, vf: U64): U64 {
 
 partial fun M.slpEmit(&mut this, f: U32, sl: &mut Slp, k: U64, vf: U64, vt: U8, t: U8, at: U32) {
   val kind = sl.kind[k]
-  val l0 = sl.lanes[k * 4u64]
+  val l0 = sl.lanes[k * 16u64]
   val l0i = l0.toU64()
   var v = NONE
   if (kind == 3u8) {
@@ -330,7 +330,7 @@ partial fun M.slpEmit(&mut this, f: U32, sl: &mut Slp, k: U64, vf: U64, vt: U8, 
     this.gMut.push(0u8)
     val esz = tySize(t)
     for (q in 0u64 until vf) {
-      val c = this.iImm[sl.lanes[k * 4u64 + q].toU64()]
+      val c = this.iImm[sl.lanes[k * 16u64 + q].toU64()]
       for (bb in 0u64 until esz) { this.gData.push((c >> (8u64 * bb)).truncU8()) }
     }
     val ga = this.before(at, O_GADDR, T_I64, NONE, NONE, g)
@@ -341,7 +341,7 @@ partial fun M.slpEmit(&mut this, f: U32, sl: &mut Slp, k: U64, vf: U64, vt: U8, 
     val z = this.before(at, O_CONST, t, NONE, NONE, 0u64)
     v = this.before(at, O_SPLAT, vt, z, NONE, 0u64)
     for (q in 0u64 until vf) {
-      val ins = this.mkInst(O_INSERT, vt, v, sl.lanes[k * 4u64 + q], NONE, q, 0u32)
+      val ins = this.mkInst(O_INSERT, vt, v, sl.lanes[k * 16u64 + q], NONE, q, 0u32)
       this.insertBefore(at, ins)
       v = ins
     }
@@ -363,9 +363,9 @@ partial fun M.slpChild(&this, sl: &Slp, k: U64, vf: U64, opn: U64): U32 {
   for (c in k + 1u64 until sl.kind.len) {
     var match = true
     for (q in 0u64 until vf) {
-      val li = sl.lanes[k * 4u64 + q].toU64()
+      val li = sl.lanes[k * 16u64 + q].toU64()
       val want = if (opn == 0u64) this.iA[li] else this.iB[li]
-      if (sl.lanes[c * 4u64 + q] != want) { match = false }
+      if (sl.lanes[c * 16u64 + q] != want) { match = false }
     }
     if (match && sl.vec[c] != NONE) { return sl.vec[c] }
   }
