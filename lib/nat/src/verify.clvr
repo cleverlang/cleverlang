@@ -1,0 +1,261 @@
+package nat
+
+// =============================================================================================
+// SSA IR Verifier (--verify): validates CFG, instruction lists, dominance, PHI incoming
+// invariants, and operand/result types after every optimization pass. Any malformed IR aborts
+// compilation with the exact function, pass tag, and failing instruction id.
+// =============================================================================================
+
+partial fun vLaneTy(t: U8): U8 {
+  if (t == T_V8X16) { return T_I8 }
+  if (t == T_V16X8) { return T_I16 }
+  if (t == T_V32X4) { return T_I32 }
+  if (t == T_V64X2) { return T_I64 }
+  if (t == T_VF32X4) { return T_F32 }
+  if (t == T_VF64X2) { return T_F64 }
+  T_VOID
+}
+
+partial fun M.vFail(&mut this, f: U32, tag: &Bytes, inst: U32, msg: &Bytes): Bool {
+  this.errs.append(b"verify failed [")
+  this.errs.append(tag)
+  this.errs.append(b"] in ")
+  val fnm = this.symBytes(this.fName[f.toU64()])
+  this.errs.append(fnm)
+  if (inst != NONE) {
+    this.errs.append(b" %")
+    appendU64(this.errs, inst.toU64())
+  }
+  this.errs.append(b": ")
+  this.errs.append(msg)
+  this.errs.push(10u8)
+  this.regs[R_NERR] = this.regs[R_NERR] + 1u64
+  false
+}
+
+partial fun M.vCheckUse(&mut this, f: U32, tag: &Bytes, useI: U32, useB: U32, u: U32,
+                        c: &Cfg, inBlk: &Buf<U8>, pos: &Buf<U64>): Bool {
+  if (u == NONE) { return true }
+  val ui = u.toU64()
+  if (ui >= this.iOp.len) { return this.vFail(f, tag, useI, b"operand id out of range") }
+  val db = this.iBlk[ui]
+  if (db == NONE || db.toU64() >= this.bDead.len || this.bDead[db.toU64()] != 0u8 || this.bFn[db.toU64()] != f) {
+    return this.vFail(f, tag, useI, b"operand belongs to dead or foreign block")
+  }
+  val li = this.li(ui)
+  if (li >= inBlk.len || inBlk[li] == 0u8) {
+    return this.vFail(f, tag, useI, b"operand is unlinked/removed from its block")
+  }
+  if (c.rpoIdx[this.lb(db.toU64())] == NONE) {
+    return this.vFail(f, tag, useI, b"operand defined in unreachable block")
+  }
+  if (!this.dominates(c, db, useB)) {
+    return this.vFail(f, tag, useI, b"operand definition does not dominate use")
+  }
+  if (db == useB && pos[li] >= pos[this.li(useI.toU64())]) {
+    return this.vFail(f, tag, useI, b"same-block operand used before definition")
+  }
+  true
+}
+
+partial fun M.verifyFn(&mut this, f: U32, tag: &Bytes): Bool {
+  if (this.regs[R_VERIFY] == 0u64 || this.fDefined[f.toU64()] == 0u8) { return true }
+  val bs = this.blocksOf(f)
+  if (bs.len == 0u64) { return this.vFail(f, tag, NONE, b"function has no live blocks") }
+  val entry = this.fEntry[f.toU64()]
+  if (entry == NONE || this.bDead[entry.toU64()] != 0u8 || this.bFn[entry.toU64()] != f) {
+    return this.vFail(f, tag, NONE, b"invalid entry block")
+  }
+  val ni = this.nLoc(f)
+  var inBlk = Buf<U8>.zeros(ni)
+  var pos = Buf<U64>.zeros(ni)
+  // 1. Check doubly-linked instruction chains, terminators, PHI placement, branch targets
+  for (k in 0u64 until bs.len) {
+    val b = bs[k]
+    val bi = b.toU64()
+    if (this.bDead[bi] != 0u8 || this.bFn[bi] != f) {
+      return this.vFail(f, tag, NONE, b"dead or foreign block in blocksOf")
+    }
+    val first = this.bFirst[bi]
+    val last = this.bLast[bi]
+    if (first == NONE || last == NONE) {
+      return this.vFail(f, tag, NONE, b"empty live block")
+    }
+    if (this.iPrev[first.toU64()] != NONE) {
+      return this.vFail(f, tag, first, b"bFirst has non-NONE iPrev")
+    }
+    if (this.iNext[last.toU64()] != NONE) {
+      return this.vFail(f, tag, last, b"bLast has non-NONE iNext")
+    }
+    var sawNonPhi = false
+    var prev = NONE
+    var cur = first
+    var p = 0u64
+    while (cur != NONE) {
+      val ci = cur.toU64()
+      if (this.iBlk[ci] != b) { return this.vFail(f, tag, cur, b"iBlk mismatch") }
+      if (this.iPrev[ci] != prev) { return this.vFail(f, tag, cur, b"broken iPrev link") }
+      val li = this.li(ci)
+      if (li >= ni) { return this.vFail(f, tag, cur, b"local instruction id out of range") }
+      if (inBlk[li] != 0u8) { return this.vFail(f, tag, cur, b"instruction linked twice") }
+      inBlk[li] = 1u8
+      pos[li] = p
+      p = p + 1u64
+      val op = this.iOp[ci]
+      if (op == O_VGET || op == O_VSET) { return this.vFail(f, tag, cur, b"VGET/VSET remains after mem2reg") }
+      if (op == O_PHI) {
+        if (sawNonPhi) { return this.vFail(f, tag, cur, b"PHI appears after non-PHI instruction") }
+      } else {
+        sawNonPhi = true
+      }
+      val nxt = this.iNext[ci]
+      if (nxt != NONE && isTerm(op)) { return this.vFail(f, tag, cur, b"terminator in middle of block") }
+      if (nxt == NONE) {
+        if (cur != last) { return this.vFail(f, tag, cur, b"chain end does not match bLast") }
+        if (!isTerm(op)) { return this.vFail(f, tag, cur, b"block does not end with terminator") }
+        if (op == O_BR) {
+          val tb = this.iB[ci]
+          if (tb == NONE || tb.toU64() >= this.bDead.len || this.bDead[tb.toU64()] != 0u8 || this.bFn[tb.toU64()] != f) {
+            return this.vFail(f, tag, cur, b"BR target is dead or foreign")
+          }
+        } else if (op == O_CBR) {
+          val tb = this.iB[ci]
+          val eb = this.iC[ci]
+          if (tb == NONE || tb.toU64() >= this.bDead.len || this.bDead[tb.toU64()] != 0u8 || this.bFn[tb.toU64()] != f) {
+            return this.vFail(f, tag, cur, b"CBR then-target is dead or foreign")
+          }
+          if (eb == NONE || eb.toU64() >= this.bDead.len || this.bDead[eb.toU64()] != 0u8 || this.bFn[eb.toU64()] != f) {
+            return this.vFail(f, tag, cur, b"CBR else-target is dead or foreign")
+          }
+        }
+      }
+      prev = cur
+      cur = nxt
+    }
+  }
+  // 2. Compute CFG & dominators; verify dominance, PHI incoming edges, and operand/result types
+  var c = newCfg()
+  this.computeCfg(f, c)
+  for (rk in 0u64 until c.rpo.len) {
+    val b = c.rpo[rk]
+    val lb = this.lb(b.toU64())
+    val ps = c.pStart[lb].toU64()
+    val pc = c.pCnt[lb].toU64()
+    var cur = this.bFirst[b.toU64()]
+    while (cur != NONE) {
+      val ci = cur.toU64()
+      val op = this.iOp[ci]
+      val ty = this.iTy[ci]
+      if (op == O_PHI) {
+        val xl = this.iX[ci]
+        val llen = this.listLen(xl)
+        if ((llen & 1u64) != 0u64) { return this.vFail(f, tag, cur, b"PHI list has odd length") }
+        val np = llen / 2u64
+        // every reachable predecessor of b must have an incoming entry in this PHI
+        for (pi in 0u64 until pc) {
+          val pred = c.preds[ps + pi]
+          if (c.rpoIdx[this.lb(pred.toU64())] != NONE) {
+            var found = false
+            for (q in 0u64 until np) {
+              if (this.listAt(xl, 2u64 * q) == pred) { found = true; break }
+            }
+            if (!found) { return this.vFail(f, tag, cur, b"PHI missing reachable predecessor") }
+          }
+        }
+        // every incoming pair (pred, v) must have valid type and dominate pred
+        for (q in 0u64 until np) {
+          val pred = this.listAt(xl, 2u64 * q)
+          val v = this.listAt(xl, 2u64 * q + 1u64)
+          if (pred == NONE || pred.toU64() >= this.bDead.len || this.bDead[pred.toU64()] != 0u8) {
+            return this.vFail(f, tag, cur, b"PHI references dead predecessor")
+          }
+          if (c.rpoIdx[this.lb(pred.toU64())] != NONE) {
+            // pred must actually branch to b
+            val ss = this.succs(pred)
+            var edge = false
+            for (sj in 0u64 until ss.len) { if (ss[sj] == b) { edge = true } }
+            if (!edge) { return this.vFail(f, tag, cur, b"PHI incoming block does not branch here") }
+            if (v == NONE || v.toU64() >= this.iOp.len) { return this.vFail(f, tag, cur, b"PHI incoming value invalid") }
+            val vb = this.iBlk[v.toU64()]
+            val vli = this.li(v.toU64())
+            if (vb == NONE || this.bDead[vb.toU64()] != 0u8 || vli >= ni || inBlk[vli] == 0u8) {
+              return this.vFail(f, tag, cur, b"PHI incoming value unlinked or dead")
+            }
+            if (!this.dominates(c, vb, pred)) {
+              return this.vFail(f, tag, cur, b"PHI incoming value does not dominate predecessor")
+            }
+            if (this.iTy[v.toU64()] != ty) {
+              return this.vFail(f, tag, cur, b"PHI incoming value type mismatch")
+            }
+          }
+        }
+      } else if (op == O_BR) {
+        // iB is target block, already verified
+      } else if (op == O_CBR) {
+        if (this.iA[ci] == NONE) { return this.vFail(f, tag, cur, b"CBR missing condition") }
+        if (!this.vCheckUse(f, tag, cur, b, this.iA[ci], c, inBlk, pos)) { return false }
+        if (this.iTy[this.iA[ci].toU64()] != T_I1) { return this.vFail(f, tag, cur, b"CBR condition is not i1") }
+      } else if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
+        if (op == O_CALLI) {
+          if (this.iA[ci] == NONE) { return this.vFail(f, tag, cur, b"CALLI missing target") }
+          if (!this.vCheckUse(f, tag, cur, b, this.iA[ci], c, inBlk, pos)) { return false }
+          if (this.iTy[this.iA[ci].toU64()] != T_I64) { return this.vFail(f, tag, cur, b"CALLI target not i64") }
+        }
+        val xl = this.iX[ci]
+        val na = this.listLen(xl)
+        for (q in 0u64 until na) {
+          val a = this.listAt(xl, q)
+          if (a == NONE || !this.vCheckUse(f, tag, cur, b, a, c, inBlk, pos)) { return false }
+        }
+      } else {
+        if (!this.vCheckUse(f, tag, cur, b, this.iA[ci], c, inBlk, pos)) { return false }
+        if (!this.vCheckUse(f, tag, cur, b, this.iB[ci], c, inBlk, pos)) { return false }
+        if (!this.vCheckUse(f, tag, cur, b, this.iC[ci], c, inBlk, pos)) { return false }
+        // Key opcode type invariants
+        if (op == O_STORE) {
+          if (this.iA[ci] == NONE || this.iB[ci] == NONE) { return this.vFail(f, tag, cur, b"STORE missing operand") }
+          if (this.iTy[this.iA[ci].toU64()] == T_VOID) { return this.vFail(f, tag, cur, b"STORE of void value") }
+          if (this.iTy[this.iB[ci].toU64()] != T_I64) { return this.vFail(f, tag, cur, b"STORE address not i64") }
+        } else if (op == O_LOAD) {
+          if (this.iA[ci] == NONE) { return this.vFail(f, tag, cur, b"LOAD missing address") }
+          if (this.iTy[this.iA[ci].toU64()] != T_I64) { return this.vFail(f, tag, cur, b"LOAD address not i64") }
+          if (ty == T_VOID) { return this.vFail(f, tag, cur, b"LOAD of void type") }
+        } else if (op == O_SELECT) {
+          if (this.iA[ci] == NONE || this.iB[ci] == NONE || this.iC[ci] == NONE) { return this.vFail(f, tag, cur, b"SELECT missing operand") }
+          if (this.iTy[this.iA[ci].toU64()] != T_I1) { return this.vFail(f, tag, cur, b"SELECT cond not i1") }
+          if (this.iTy[this.iB[ci].toU64()] != ty || this.iTy[this.iC[ci].toU64()] != ty) {
+            return this.vFail(f, tag, cur, b"SELECT arm type mismatch")
+          }
+        } else if (op == O_SPLAT) {
+          if (!isVecTy(ty) || this.iA[ci] == NONE || this.iTy[this.iA[ci].toU64()] != vLaneTy(ty)) {
+            return this.vFail(f, tag, cur, b"SPLAT operand/vector lane type mismatch")
+          }
+        } else if (op == O_INSERT) {
+          if (!isVecTy(ty) || this.iA[ci] == NONE || this.iB[ci] == NONE || this.iTy[this.iA[ci].toU64()] != ty || this.iTy[this.iB[ci].toU64()] != vLaneTy(ty)) {
+            return this.vFail(f, tag, cur, b"INSERT vector/lane type mismatch")
+          }
+        } else if (op == O_EXTRACT) {
+          if (this.iA[ci] == NONE || !isVecTy(this.iTy[this.iA[ci].toU64()]) || ty != vLaneTy(this.iTy[this.iA[ci].toU64()])) {
+            return this.vFail(f, tag, cur, b"EXTRACT vector/lane type mismatch")
+          }
+        } else if (op == O_ADD || op == O_SUB || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR) {
+          if (this.iA[ci] == NONE || this.iB[ci] == NONE || this.iTy[this.iA[ci].toU64()] != ty || this.iTy[this.iB[ci].toU64()] != ty) {
+            return this.vFail(f, tag, cur, b"binary ALU type mismatch")
+          }
+        }
+      }
+      cur = this.iNext[ci]
+    }
+  }
+  true
+}
+
+partial fun M.verifyModule(&mut this, tag: &Bytes): Bool {
+  if (this.regs[R_VERIFY] == 0u64) { return true }
+  for (f in 0u64 until this.fName.len) {
+    if (this.fDefined[f] == 1u8) {
+      if (!this.verifyFn(f.truncU32(), tag)) { return false }
+    }
+  }
+  true
+}
