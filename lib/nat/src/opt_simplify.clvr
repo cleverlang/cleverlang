@@ -141,6 +141,39 @@ partial fun M.simplify(&mut this, f: U32): U64 {
           }
         }
       }
+      if (op == O_CBR && this.iB[ii] != this.iC[ii]) {
+        val cnd = this.iA[ii]
+        if (cnd != NONE && !this.isC(cnd) && this.iTy[cnd.toU64()] == T_I1) {
+          val curB = bs[k]
+          for (side in 0u64 until 2u64) {
+            val succ = if (side == 0u64) this.iB[ii] else this.iC[ii]
+            var p = this.bFirst[succ.toU64()]
+            var kc = NONE
+            while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+              val pl = this.iX[p.toU64()]
+              val plen = this.listLen(pl)
+              var hit = false
+              for (q in 0u64 until plen / 2u64) {
+                if (this.listAt(pl, 2u64 * q) == curB && this.listAt(pl, 2u64 * q + 1u64) == cnd) { hit = true }
+              }
+              if (hit) {
+                if (kc == NONE) { kc = this.before(i, O_CONST, T_I1, NONE, NONE, if (side == 0u64) 1u64 else 0u64) }
+                var items = Buf<U32>()
+                for (q in 0u64 until plen / 2u64) {
+                  val pb = this.listAt(pl, 2u64 * q)
+                  val pv = this.listAt(pl, 2u64 * q + 1u64)
+                  items.push(pb)
+                  items.push(if (pb == curB && pv == cnd) kc else pv)
+                }
+                val nl = this.newList(items)
+                this.iX[p.toU64()] = nl
+                n = n + 1u64
+              }
+              p = this.iNext[p.toU64()]
+            }
+          }
+        }
+      }
       if (this.iOp[ii] == O_TRAPIF && this.isC(this.iA[ii]) && this.cv(this.iA[ii]) == 0u64) {
         this.remove(i)
         n = n + 1u64
@@ -207,6 +240,42 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   val ii = i.toU64()
   val op = this.iOp[ii]
   val t = this.iTy[ii]
+  if (op == O_LOAD) {
+    val ad = this.iA[ii]
+    val adi = ad.toU64()
+    val sz = tySize(t)
+    if (ad != NONE && sz > 0u64 && this.iOp[adi] == O_ADD && this.iTy[adi] == T_I64 && this.isC(this.iB[adi])) {
+      val c1 = this.cv(this.iB[adi])
+      val c2 = this.iImm[ii]
+      if (c1 < 0x8000u64 && c2 < 0x8000u64) {
+        val tot = c1 + c2
+        if (tot < 0x8000u64 && (tot & (sz - 1u64)) == 0u64 && (tot / sz) < 4096u64) {
+          this.iA[ii] = this.iA[adi]
+          this.iImm[ii] = tot
+          return i
+        }
+      }
+    }
+    return NONE
+  }
+  if (op == O_STORE) {
+    val ad = this.iB[ii]
+    val adi = ad.toU64()
+    val sz = tySize(this.iTy[this.iA[ii].toU64()])
+    if (ad != NONE && sz > 0u64 && this.iOp[adi] == O_ADD && this.iTy[adi] == T_I64 && this.isC(this.iB[adi])) {
+      val c1 = this.cv(this.iB[adi])
+      val c2 = this.iImm[ii]
+      if (c1 < 0x8000u64 && c2 < 0x8000u64) {
+        val tot = c1 + c2
+        if (tot < 0x8000u64 && (tot & (sz - 1u64)) == 0u64 && (tot / sz) < 4096u64) {
+          this.iB[ii] = this.iA[adi]
+          this.iImm[ii] = tot
+          return i
+        }
+      }
+    }
+    return NONE
+  }
   if (isVecTy(t) || isFltTy(t)) { return NONE }
   var a = this.iA[ii]
   var b = this.iB[ii]
@@ -299,6 +368,11 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
     val fv = this.cv(this.iC[ii]) & mk
     if (tv == 1u64 && fv == 0u64) {
       return if (t == T_I1) a else this.before(i, O_ZEXT, t, a, NONE, 0u64)
+    }
+    if (tv == 0u64 && fv == 1u64) {
+      val k1 = this.before(i, O_CONST, T_I1, NONE, NONE, 1u64)
+      val inv = this.before(i, O_XOR, T_I1, a, k1, 0u64)
+      return if (t == T_I1) inv else this.before(i, O_ZEXT, t, inv, NONE, 0u64)
     }
   }
   if ((op == O_ADC || op == O_ADCO) && this.isC(this.iC[ii]) && this.cv(this.iC[ii]) == 0u64) {

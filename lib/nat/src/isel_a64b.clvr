@@ -109,6 +109,25 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       y = a
     }
     val d = this.reg(m, mf, i)
+    // x & ~y -> bic, ~x & y -> bic, x | ~y -> orn, ~x | y -> orn
+    val yi = y.toU64()
+    val xi = x.toU64()
+    if ((op == O_AND || op == O_OR) && !this.isConst(m, x) && !this.isConst(m, y)) {
+      if (m.iOp[yi] == O_XOR && this.fused[m.li(yi)] == 1u8) {
+        val rx0 = this.reg(m, mf, x)
+        val __h26 = this.reg(m, mf, m.iA[yi])
+        val z = this.e(mf, if (op == O_AND) A_BIC else A_ORN, d, rx0, __h26, 0u64, sf)
+        if (op == O_OR && (narrowT || t == T_I1)) { this.narrow(mf, d, d, t) }
+        return
+      }
+      if (m.iOp[xi] == O_XOR && this.fused[m.li(xi)] == 1u8) {
+        val ry0 = this.reg(m, mf, y)
+        val __h26b = this.reg(m, mf, m.iA[xi])
+        val z = this.e(mf, if (op == O_AND) A_BIC else A_ORN, d, ry0, __h26b, 0u64, sf)
+        if (op == O_OR && (narrowT || t == T_I1)) { this.narrow(mf, d, d, t) }
+        return
+      }
+    }
     val rx = this.reg(m, mf, x)
     if (this.isConst(m, y)) {
       val cv = this.cval(m, y) & tyMask(t)
@@ -118,15 +137,6 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         val z = this.e(mf, A_LOGI, d, rx, NONE, enc.toU64(), sf | (opc << 4u64))
         return
       }
-    }
-    // x & ~y -> bic, x | ~y -> orn
-    val yi = y.toU64()
-    if ((op == O_AND || op == O_OR) && m.iOp[yi] == O_XOR && this.isConst(m, m.iB[yi]) && (this.cval(m, m.iB[yi]) & tyMask(t)) == tyMask(t) && this.fusable(m, y, i) && this.vr[m.li(yi)] == NONE) {
-      this.fused[m.li(yi)] = 1u8
-      val __h26 = this.reg(m, mf, m.iA[yi])
-      val z = this.e(mf, if (op == O_AND) A_BIC else A_ORN, d, rx, __h26, 0u64, sf)
-      if (op == O_OR && (narrowT || t == T_I1)) { this.narrow(mf, d, d, t) }
-      return
     }
     val __h27 = this.reg(m, mf, y)
     val z = this.e(mf, if (op == O_AND) A_AND else if (op == O_OR) A_ORR else A_EOR, d, rx, __h27, 0u64, sf)
@@ -264,7 +274,7 @@ partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val d = this.reg(m, mf, i)
     val ra = this.reg(m, mf, a)
     if (t == T_I32) {
-      if (zero32(m, a, 0u64)) { this.mov(mf, d, ra) }
+      if (zero32(m, a, 0u64) || this.trunc32NoExt(m, i)) { this.mov(mf, d, ra) }
       else { val z = this.e(mf, A_UBFM, d, ra, NONE, 31u64, 0u64) }
       return
     }
@@ -345,9 +355,38 @@ partial fun zero32(m: &M, v: U32, d: U64): Bool {
   if (op == O_CONST) { return m.iImm[vi] <= 0xFFFFFFFFu64 }
   if (op == O_LSHR && m.iTy[vi] == T_I64) { return (m.isC(m.iB[vi]) && (m.cv(m.iB[vi]) & 63u64) >= 32u64) || zero32(m, m.iA[vi], d + 1u64) }
   if (op == O_AND && m.iTy[vi] == T_I64) { return (m.isC(m.iB[vi]) && m.cv(m.iB[vi]) <= 0xFFFFFFFFu64) || zero32(m, m.iA[vi], d + 1u64) || zero32(m, m.iB[vi], d + 1u64) }
+  if ((op == O_OR || op == O_XOR) && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) && zero32(m, m.iB[vi], d + 1u64) }
   if (op == O_UMIN && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) || zero32(m, m.iB[vi], d + 1u64) }
   if ((op == O_UDIV || op == O_UREM) && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) }
   op == O_CLZ || op == O_CTZ || op == O_POPCNT || (op == O_SELECT && zero32(m, m.iB[vi], d + 1u64) && zero32(m, m.iC[vi], d + 1u64))
+}
+
+// true when every use of a T_I32 trunc lives in the same block and only reads its low 32 bits
+partial fun Isel.trunc32NoExt(&this, m: &M, i: U32): Bool {
+  val u = this.uses[m.li(i.toU64())]
+  if (u == 0u32) { return true }
+  var seen = 0u32
+  var j = m.iNext[i.toU64()]
+  while (j != NONE) {
+    val ji = j.toU64()
+    val ops = m.operands(j)
+    var hit = false
+    for (q in 0u64 until ops.len) { if (ops[q] == i) { seen = seen + 1u32; hit = true } }
+    if (hit) {
+      val jo = m.iOp[ji]
+      val ok = jo == O_ADD || jo == O_SUB || jo == O_MUL || jo == O_AND || jo == O_OR || jo == O_XOR ||
+        jo == O_SHL || jo == O_LSHR || jo == O_ASHR || jo == O_ROTL || jo == O_ROTR ||
+        jo == O_UDIV || jo == O_UREM || jo == O_SDIV || jo == O_SREM ||
+        jo == O_CLZ || jo == O_CTZ || jo == O_BSWAP || jo == O_UMIN || jo == O_UMAX ||
+        jo == O_SEXT || jo == O_TRUNC || jo == O_UITOFP || jo == O_SITOFP || jo == O_SPLAT ||
+        (jo == O_STORE && m.iA[ji] == i && m.iB[ji] != i) ||
+        (jo == O_INSERT && m.iB[ji] == i && m.iA[ji] != i) ||
+        (jo == O_SELECT && m.iA[ji] != i)
+      if (!ok) { return false }
+    }
+    j = m.iNext[ji]
+  }
+  seen == u
 }
 
 partial fun fty(t: U8): U64 = if (t == T_F64) 1u64 else 0u64

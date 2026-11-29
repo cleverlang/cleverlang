@@ -124,6 +124,8 @@ const A_LDARG: U8 = 111u8   // d <- [x29 + 16 + imm] (incoming stack argument); 
 const A_MRS: U8 = 112u8     // d <- system register imm
 const A_TAIL: U8 = 113u8    // sibling tail call: epilogue + B imm (SH_RET)
 const A_TSTI: U8 = 114u8    // tst a, #bitmask (ands xzr, a, #imm; SH_USE)
+const A_ADDSI: U8 = 115u8   // adds d, a, #imm (sets flags; SH_DEF)
+const A_SUBSI: U8 = 116u8   // subs d, a, #imm (sets flags; SH_DEF)
 
 // AArch64 condition codes
 const AC_EQ: U64 = 0u64
@@ -271,7 +273,7 @@ partial fun sfOf(t: U8): U64 = if (t == T_I64) 1u64 else 0u64
 
 // ---- emission helpers ----
 partial fun Isel.e(&mut this, mf: &mut Mf, op: U8, d: U32, a: U32, b: U32, imm: U64, aux: U64): U32 {
-  if (op == A_CMP || op == A_CMPI || op == A_ADDS || op == A_SUBS || op == A_ADCS || op == A_SBCS || op == A_FCMP) {
+  if (op == A_CMP || op == A_CMPI || op == A_TSTI || op == A_ADDS || op == A_SUBS || op == A_ADCS || op == A_SBCS || op == A_ADDSI || op == A_SUBSI || op == A_FCMP) {
     this.regs[IS_FLAGS] = NONE.toU64()
     this.regs[IS_CMP] = NONE.toU64()
   }
@@ -435,6 +437,19 @@ partial fun Isel.prepare(&mut this, m: &M, f: U32) {
             val ab = m.iB[ai]
             if (!this.isConst(m, aa) && this.isConst(m, ab) && bitmaskImm(this.cval(m, ab) & tyMask(at), at == T_I64) != 0xFFFFu32) {
               this.fused[m.li(ai)] = 4u8
+            }
+          }
+        }
+      }
+      if (op == O_AND || op == O_OR) {
+        val ii = i.toU64(); val t = m.iTy[ii]
+        if (!isVecTy(t) && !isFltTy(t)) {
+          val a = m.iA[ii]; val b = m.iB[ii]; val ai = a.toU64(); val bi = b.toU64()
+          if (!this.isConst(m, a) && !this.isConst(m, b)) {
+            if (m.iOp[bi] == O_XOR && this.isConst(m, m.iB[bi]) && (this.cval(m, m.iB[bi]) & tyMask(t)) == tyMask(t) && this.fusable(m, b, i) && this.fused[m.li(bi)] == 0u8) {
+              this.fused[m.li(bi)] = 1u8
+            } else if (m.iOp[ai] == O_XOR && this.isConst(m, m.iB[ai]) && (this.cval(m, m.iB[ai]) & tyMask(t)) == tyMask(t) && this.fusable(m, a, i) && this.fused[m.li(ai)] == 0u8) {
+              this.fused[m.li(ai)] = 1u8
             }
           }
         }
@@ -684,6 +699,15 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
         (mf.mA[li] == this.vr[m.li(b.toU64())] || mf.mB[li] == this.vr[m.li(b.toU64())]) && mf.mAux[li] == sfo) {
       mf.mOp[li] = A_ADDS
       this.regs[IS_FLAGS] = NONE.toU64()
+      this.regs[IS_CMP] = NONE.toU64()
+      return AC_HS
+    }
+    if (lop == A_ADDI && m.iOp[ai] == O_ADD && m.iTy[ai] == t && this.isConst(m, m.iB[ai]) && this.vr[m.li(ai)] != NONE &&
+        mf.mD[li] == this.vr[m.li(ai)] && m.iA[ai] == b && this.vr[m.li(b.toU64())] != NONE &&
+        mf.mA[li] == this.vr[m.li(b.toU64())] && (mf.mAux[li] & 1u64) == sfo) {
+      mf.mOp[li] = A_ADDSI
+      this.regs[IS_FLAGS] = NONE.toU64()
+      this.regs[IS_CMP] = NONE.toU64()
       return AC_HS
     }
     if (lop == A_SUB && this.vr[m.li(ai)] != NONE && mf.mA[li] == this.vr[m.li(ai)] && this.vr[m.li(b.toU64())] != NONE &&
@@ -691,7 +715,18 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
       // the sub's own operands are a and b (its result is the difference a - b)
       mf.mOp[li] = A_SUBS
       this.regs[IS_FLAGS] = NONE.toU64()
+      this.regs[IS_CMP] = NONE.toU64()
       return AC_LO
+    }
+    if (lop == A_SUBI && this.isConst(m, b) && this.vr[m.li(ai)] != NONE && mf.mA[li] == this.vr[m.li(ai)] &&
+        (mf.mAux[li] & 1u64) == sfo && mf.mD[li] != NONE && mf.mD[li] >= RG_FIRSTV) {
+      val encImm = if ((mf.mAux[li] & 2u64) != 0u64) (mf.mImm[li] << 12u64) else mf.mImm[li]
+      if ((this.cval(m, b) & tyMask(t)) == encImm) {
+        mf.mOp[li] = A_SUBSI
+        this.regs[IS_FLAGS] = NONE.toU64()
+        this.regs[IS_CMP] = NONE.toU64()
+        return AC_LO
+      }
     }
   }
   var x = a
@@ -713,6 +748,8 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
       val xi = x.toU64()
       val r0 = this.reg(m, mf, m.iA[xi])
       val enc = bitmaskImm(this.cval(m, m.iB[xi]) & tm, t == T_I64)
+      this.regs[IS_FLAGS] = NONE.toU64()
+      this.regs[IS_CMP] = NONE.toU64()
       val z = mf.add(A_TSTI, SH_USE, NONE, r0, NONE, NONE, enc.toU64(), sf)
       return a64cc(cc)
     }
@@ -779,6 +816,8 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       if (nx != NONE && m.iOp[nx.toU64()] == O_SELECT && m.iA[nx.toU64()] == i) { return }
     }
     val cc = this.emitCmp(m, mf, a, b, m.iImm[ii])
+    this.regs[IS_CMP] = ii
+    this.regs[6u64] = cc
     val d = this.reg(m, mf, i)
     val x = this.e(mf, A_CSET, d, NONE, NONE, cc, 0u64)
     return
@@ -803,7 +842,7 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         cond = this.flagsFor(m, mf, a)
       }
     } else if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && this.regs[IS_CMP] == ci) {
-      cond = this.regs[IS_FLAGS]
+      cond = this.regs[6u64]
     } else {
       useCbz = this.reg(m, mf, a)
       cbzNz = true
@@ -853,6 +892,10 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       }
       val acc = this.flagsFor(m, mf, a)
       val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, acc.truncU32(), stub.toU64(), 1u64)
+      return
+    }
+    if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && this.regs[IS_CMP] == ci) {
+      val z = mf.add(A_BCC, SH_BR, NONE, NONE, NONE, this.regs[6u64].truncU32(), stub.toU64(), 1u64)
       return
     }
     val __h1 = this.reg(m, mf, a)
@@ -931,6 +974,7 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       this.movi(mf, 16u32, m.iImm[ii])
       val z = mf.add(A_SVC, SH_SYS, NONE, NONE, NONE, NONE, 0x80u64, 7u64)
       this.regs[IS_FLAGS] = NONE.toU64()
+      this.regs[IS_CMP] = NONE.toU64()
       val __h3 = this.reg(m, mf, i)
       if (t != T_VOID) { this.mov(mf, __h3, 0u32) }
       return
@@ -971,6 +1015,7 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val z = mf.add(if (op == O_CALLI) A_BLR else A_BL, SH_CALL, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64) | pres)
     mf.regs[MR_HASCALL] = 1u64
     this.regs[IS_FLAGS] = NONE.toU64()
+    this.regs[IS_CMP] = NONE.toU64()
     if (t != T_VOID) {
       val __h4 = this.reg(m, mf, i)
       val __h13 = this.reg(m, mf, i)
@@ -1044,6 +1089,14 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         return
       }
       val z = this.e3(mf, A_CSEL, d, rb, rc, NONE, cond, sfOf(t))
+      return
+    }
+    if ((m.iOp[ci] == O_ICMP || m.iOp[ci] == O_FCMP) && this.regs[IS_CMP] == ci) {
+      val rb = this.reg(m, mf, b)
+      val rc = this.reg(m, mf, c)
+      val scond = this.regs[6u64]
+      if (clsOf(t) == 1u8) { this.fselect(m, mf, d, scond, rb, rc, t); return }
+      val z = this.e3(mf, A_CSEL, d, rb, rc, NONE, scond, sfOf(t))
       return
     }
     if (a != NONE && this.regs[IS_FLAGS] == a.toU64() && (m.iOp[ci] == O_ADCO || m.iOp[ci] == O_SBCO)) {
@@ -1159,6 +1212,15 @@ partial fun Isel.memOp(&mut this, m: &M, mf: &mut Mf, opI: U8, opR: U8, d: U32, 
   }
   val base = am[0]
   val off = am[1].toU64()
+  if (m.iOp[base.toU64()] == O_SLOTADDR && off < 0x100000000u64) {
+    val slImm = (m.iImm[base.toU64()] << 32u64) | off
+    if (opI == A_LDR) {
+      val z = this.e(mf, A_LDR, d, NONE, NONE, slImm, aux | 64u64)
+    } else {
+      val z = this.e3(mf, A_STR, NONE, sv, NONE, NONE, slImm, aux | 64u64)
+    }
+    return
+  }
   val rb = this.reg(m, mf, base)
   if ((off & ((1u64 << szl) - 1u64)) != 0u64 || (off >> szl) >= 4096u64) {
     val ad = mf.newVreg(0u8)
