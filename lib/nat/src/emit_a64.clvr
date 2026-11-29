@@ -268,7 +268,14 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
 
 // prologue, blocks and branch patching; false when a short branch is out of range
 partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>, long: Bool): Bool {
-  if (fr.v[FR_HAS] == 1u64) {
+  if (fr.v[FR_HAS] == 1u64 && fusedFrame(fr, g)) {
+    // the first callee-saved pair allocates the whole frame; fp / lr go on top (same layout)
+    val total = fr.v[FR_SIZE] + 16u64
+    o.w32(encStpPre(g[0], g[1], 31u32, ((0u64 -% (total / 8u64)) & 127u64).truncU32()))
+    o.w32(encStpOff(29u32, 30u32, 31u32, (fr.v[FR_SIZE] / 8u64).truncU32()))
+    o.w32(encAddImm(1u32, 29u32, 31u32, fr.v[FR_SIZE].truncU32(), 0u32))   // add x29, sp, #size
+    saveRegsFrom(o, fr, g, fl, false, 2u64)
+  } else if (fr.v[FR_HAS] == 1u64) {
     o.w32(encStpPre(29u32, 30u32, 31u32, ((0u64 -% 2u64) & 127u64).truncU32()))
     o.w32(encAddImm(1u32, 29u32, 31u32, 0u32, 0u32))   // mov x29, sp
     emitSpAdjust(o, fr.v[FR_SIZE], true)
@@ -339,9 +346,19 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
 }
 
 // store (load = false) or reload the callee-saved registers of the frame
-partial fun saveRegsA64(o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>, load: Bool) {
+// a frame whose first callee-saved pair is at sp (no outgoing argument area) and small enough
+// for pre / post-indexed stp / ldp of the whole frame: sp moves only in the prologue and the
+// epilogue, so `stp g0, g1, [sp, #-(size + 16)]!` / `ldp g0, g1, [sp], #(size + 16)` allocate
+// and free it (the layout of the frame does not change)
+partial fun fusedFrame(fr: &Frame, g: &Buf<U32>): Bool =
+  g.len >= 2u64 && fr.v[FR_SAVEG] == 0u64 && fr.v[FR_SIZE] + 16u64 <= 496u64
+
+partial fun saveRegsA64(o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>, load: Bool) { saveRegsFrom(o, fr, g, fl, load, 0u64) }
+
+// the callee-saved registers from g[k0] on (pairs), then the float ones
+partial fun saveRegsFrom(o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>, load: Bool, k0: U64) {
   val base = fr.v[FR_SAVEG]
-  var k = 0u64
+  var k = k0
   while (k < g.len) {
     val r1 = g[k]
     val r2 = if (k + 1u64 < g.len) g[k + 1u64] else 31u32
@@ -359,6 +376,12 @@ partial fun saveRegsA64(o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>, lo
 
 partial fun emitEpilogue(o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>) {
   if (fr.v[FR_HAS] == 0u64) { return }
+  if (fusedFrame(fr, g)) {
+    saveRegsFrom(o, fr, g, fl, true, 2u64)
+    o.w32(encLdpOff(29u32, 30u32, 31u32, (fr.v[FR_SIZE] / 8u64).truncU32()))
+    o.w32(encLdpPost(g[0], g[1], 31u32, ((fr.v[FR_SIZE] + 16u64) / 8u64).truncU32()))
+    return
+  }
   saveRegsA64(o, fr, g, fl, true)
   o.w32(encAddImm(1u32, 31u32, 29u32, 0u32, 0u32))   // mov sp, x29
   o.w32(encLdpPost(29u32, 30u32, 31u32, 2u32))

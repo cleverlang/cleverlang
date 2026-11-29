@@ -9,8 +9,98 @@ package nat
 // Then a check is removed when a fact proves it false:
 //   * `trapif (icmp ult (x + 1) x)` (overflow of x + 1) when some fact x < y holds;
 //   * `trapif (icmp ult a b)` (underflow of a - b) when b < a or b <= a holds;
-//   * `trapif (icmp uge p q)` when the fact p < q holds already.
+//   * `trapif (icmp uge p q)` when the fact p < q holds already;
+//   * against constants (a stronger guard dominates): `x < c2` cannot hold under c1 <= x with
+//     c1 >= c2 (or c1 < x with c1 + 1 >= c2): `n - 1` after `n >= 2`; `x >= c2` cannot hold
+//     under x < c1 with c1 <= c2 (or x <= c1 with c1 < c2): a check against a larger bound.
+// Facts are indexed by both of their operands (chains per local value number, undone when the
+// dominator-tree walk leaves a block), so every query visits only the facts about its values.
 // =============================================================================================
+
+data Facts(
+  val fp: Buf<U32>,      // fact k: fp[k] < fq[k] (fs[k] = 1) or fp[k] <= fq[k] (0)
+  val fq: Buf<U32>,
+  val fs: Buf<U8>,
+  val nP: Buf<U32>,      // the previous fact with the same fp / fq (chains), NONE at the end
+  val nQ: Buf<U32>,
+  val hP: Buf<U32>,      // per local value number: its latest fact as fp / as fq
+  val hQ: Buf<U32>
+)
+
+partial fun M.factAdd(&this, fa: &mut Facts, p: U32, q: U32, strict: U8) {
+  val pl = this.li(p.toU64())
+  val ql = this.li(q.toU64())
+  while (fa.hP.len <= pl || fa.hP.len <= ql) {
+    fa.hP.push(NONE)
+    fa.hQ.push(NONE)
+  }
+  val k = fa.fp.len.truncU32()
+  fa.fp.push(p)
+  fa.fq.push(q)
+  fa.fs.push(strict)
+  fa.nP.push(fa.hP[pl])
+  fa.nQ.push(fa.hQ[ql])
+  fa.hP[pl] = k
+  fa.hQ[ql] = k
+}
+
+// drop the facts added after the first `mark`
+partial fun M.factUndo(&this, fa: &mut Facts, mark: U64) {
+  while (fa.fp.len > mark) {
+    val k = fa.fp.len - 1u64
+    fa.hP[this.li(fa.fp[k].toU64())] = fa.nP[k]
+    fa.hQ[this.li(fa.fq[k].toU64())] = fa.nQ[k]
+    fa.fp.pop()
+    fa.fq.pop()
+    fa.fs.pop()
+    fa.nP.pop()
+    fa.nQ.pop()
+  }
+}
+
+// the latest fact with fp == v / fq == v (NONE: none)
+partial fun M.factHeadP(&this, fa: &Facts, v: U32): U32 {
+  val l = this.li(v.toU64())
+  if (l < fa.hP.len) { fa.hP[l] } else { NONE }
+}
+partial fun M.factHeadQ(&this, fa: &Facts, v: U32): U32 {
+  val l = this.li(v.toU64())
+  if (l < fa.hQ.len) { fa.hQ[l] } else { NONE }
+}
+
+// is the check `x < y` (y a constant c2) known false: c1 <= x with c1 >= c2, or c1 < x with
+// c1 + 1 >= c2?
+partial fun M.factNotBelowConst(&this, fa: &Facts, x: U32, c2: U64): Bool {
+  var k = this.factHeadQ(fa, x)
+  while (k != NONE) {
+    val ki = k.toU64()
+    val p = fa.fp[ki]
+    if (this.isC(p) && this.iTy[p.toU64()] == this.iTy[x.toU64()]) {
+      val c1 = this.cv(p) & tyMask(this.iTy[x.toU64()])
+      if (c1 >= c2) { return true }
+      if (fa.fs[ki] == 1u8 && c1 +% 1u64 >= c2 && c1 != 0xFFFFFFFFFFFFFFFFu64) { return true }
+    }
+    k = fa.nQ[ki]
+  }
+  false
+}
+
+// is the check `x >= y` (y a constant c2) known false: x < c1 with c1 <= c2, or x <= c1 with
+// c1 < c2?
+partial fun M.factBelowConst(&this, fa: &Facts, x: U32, c2: U64): Bool {
+  var k = this.factHeadP(fa, x)
+  while (k != NONE) {
+    val ki = k.toU64()
+    val q = fa.fq[ki]
+    if (this.isC(q) && this.iTy[q.toU64()] == this.iTy[x.toU64()]) {
+      val c1 = this.cv(q) & tyMask(this.iTy[x.toU64()])
+      if (fa.fs[ki] == 1u8 && c1 <= c2) { return true }
+      if (fa.fs[ki] == 0u8 && c1 < c2) { return true }
+    }
+    k = fa.nP[ki]
+  }
+  false
+}
 
 // is m == lo + ((hi - lo) >> 1) (unsigned midpoint)?
 partial fun M.isMidpoint(&this, m: U32, lo: U32, hi: U32): Bool {
@@ -49,9 +139,7 @@ partial fun M.phiDecreasing(&this, hi: U32, bound: U32, mid: U32): Bool {
 partial fun M.factsElim(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
-  var fp = Buf<U32>()      // facts: fp[k] < fq[k] (fstrict[k] = 1) or <= (0)
-  var fq = Buf<U32>()
-  var fs = Buf<U8>()
+  var fa = Facts(Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
   var removed = 0u64
   var stB = Buf<U32>()
   var stMark = Buf<U64>()
@@ -61,14 +149,11 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
     val top = stB.len - 1u64
     val b = stB[top]
     if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
-      val mark = stMark[top]
-      fp.truncate(mark)
-      fq.truncate(mark)
-      fs.truncate(mark)
+      this.factUndo(fa, stMark[top])
       stB.pop()
       stMark.pop()
     } else {
-      stMark[top] = fp.len
+      stMark[top] = fa.fp.len
       val bi = b.toU64()
       // facts from the branch into b
       if (c.pCnt[this.lb(bi)] == 1u32) {
@@ -83,15 +168,15 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
             val y = this.iB[cnd]
             // normalize to x < y (strict) or x <= y
             if (onTrue) {
-              if (cc == CC_ULT) { fp.push(x); fq.push(y); fs.push(1u8) }
-              if (cc == CC_UGT) { fp.push(y); fq.push(x); fs.push(1u8) }
-              if (cc == CC_ULE) { fp.push(x); fq.push(y); fs.push(0u8) }
-              if (cc == CC_UGE) { fp.push(y); fq.push(x); fs.push(0u8) }
+              if (cc == CC_ULT) { this.factAdd(fa, x, y, 1u8) }
+              if (cc == CC_UGT) { this.factAdd(fa, y, x, 1u8) }
+              if (cc == CC_ULE) { this.factAdd(fa, x, y, 0u8) }
+              if (cc == CC_UGE) { this.factAdd(fa, y, x, 0u8) }
             } else {
-              if (cc == CC_ULT) { fp.push(y); fq.push(x); fs.push(0u8) }
-              if (cc == CC_UGT) { fp.push(x); fq.push(y); fs.push(0u8) }
-              if (cc == CC_ULE) { fp.push(y); fq.push(x); fs.push(1u8) }
-              if (cc == CC_UGE) { fp.push(x); fq.push(y); fs.push(1u8) }
+              if (cc == CC_ULT) { this.factAdd(fa, y, x, 0u8) }
+              if (cc == CC_UGT) { this.factAdd(fa, x, y, 0u8) }
+              if (cc == CC_ULE) { this.factAdd(fa, y, x, 1u8) }
+              if (cc == CC_UGE) { this.factAdd(fa, x, y, 1u8) }
             }
           }
         }
@@ -110,15 +195,16 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
           var cLen = Buf<U32>()
           var cMaxK = Buf<U64>()
           var cCnt = Buf<U64>()
-          var firstTr = NONE
+          var cFirst = Buf<U32>()
           var scan = runStart
           while (scan != NONE) {
             val sop = this.iOp[scan.toU64()]
             val sSlotStore = sop == O_STORE && this.iOp[this.rootOf(this.iB[scan.toU64()]).toU64()] == O_SLOTADDR
             if ((sop == O_STORE && !sSlotStore) || isCallOp(sop) || sop == O_TRAP) { break }
             if (sop == O_TRAPIF) {
-              if (firstTr == NONE) { firstTr = scan }
-              if (this.iImm[scan.toU64()] == TR_BOUNDS) {
+              val trk = this.iImm[scan.toU64()]
+              if (trk != TR_BOUNDS && trk != TR_OVERFLOW) { break }
+              if (trk == TR_BOUNDS) {
                 val sc = this.iA[scan.toU64()].toU64()
                 if (this.iOp[sc] == O_ICMP && this.iImm[sc] == CC_UGE) {
                   val idx = this.iA[sc]
@@ -134,7 +220,7 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
                     var slot = 0xFFFFFFFFFFFFFFFFu64
                     for (q in 0u64 until cBase.len) { if (cBase[q] == base && cLen[q] == len) { slot = q } }
                     if (slot == 0xFFFFFFFFFFFFFFFFu64) {
-                      cBase.push(base); cLen.push(len); cMaxK.push(kk0); cCnt.push(1u64)
+                      cBase.push(base); cLen.push(len); cMaxK.push(kk0); cCnt.push(1u64); cFirst.push(scan)
                     } else {
                       cCnt[slot] = cCnt[slot] + 1u64
                       if (kk0 > cMaxK[slot]) { cMaxK[slot] = kk0 }
@@ -146,18 +232,21 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
             scan = this.iNext[scan.toU64()]
           }
           val runEnd = scan
-          if (firstTr != NONE) {
+          // Only coalesce when a single (base, len) family owns the run (preserves trap ordering)
+          // and insert right before cFirst[q], which is guaranteed dominated by cBase[q] & cLen[q].
+          if (cBase.len == 1u64) {
             for (q in 0u64 until cBase.len) {
               if (cCnt[q] >= 4u64 && cMaxK[q] > 0u64 && cMaxK[q] <= 256u64) {
-                val kc = this.before(firstTr, O_CONST, T_I64, NONE, NONE, cMaxK[q])
-                val hiIdx = this.before(firstTr, O_ADD, T_I64, cBase[q], kc, 0u64)
-                val ovf = this.before(firstTr, O_ICMP, T_I1, hiIdx, cBase[q], CC_ULT)
+                val insAt = cFirst[q]
+                val kc = this.before(insAt, O_CONST, T_I64, NONE, NONE, cMaxK[q])
+                val hiIdx = this.before(insAt, O_ADD, T_I64, cBase[q], kc, 0u64)
+                val ovf = this.before(insAt, O_ICMP, T_I1, hiIdx, cBase[q], CC_ULT)
                 val t1 = this.mkInst(O_TRAPIF, T_VOID, ovf, NONE, NONE, TR_OVERFLOW, 0u32)
-                this.insertBefore(firstTr, t1)
-                val bnd = this.before(firstTr, O_ICMP, T_I1, hiIdx, cLen[q], CC_UGE)
+                this.insertBefore(insAt, t1)
+                val bnd = this.before(insAt, O_ICMP, T_I1, hiIdx, cLen[q], CC_UGE)
                 val t2 = this.mkInst(O_TRAPIF, T_VOID, bnd, NONE, NONE, TR_BOUNDS, 0u32)
-                this.insertBefore(firstTr, t2)
-                var s3 = firstTr
+                this.insertBefore(insAt, t2)
+                var s3 = insAt
                 while (s3 != NONE && s3 != runEnd) {
                   val s3nx = this.iNext[s3.toU64()]
                   if (this.iOp[s3.toU64()] == O_TRAPIF) {
@@ -178,7 +267,6 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
                         else if (this.iOp[a1.toU64()] == O_ADD && this.iA[a1.toU64()] == cBase[q] && this.isC(this.iB[a1.toU64()]) && sy == a1 && this.cv(this.iB[a1.toU64()]) + k1 <= cMaxK[q]) { sub = true }
                       }
                       if (sub) {
-                        if (s3 == firstTr) { firstTr = s3nx }
                         this.remove(s3)
                         removed = removed + 1u64
                       }
@@ -189,7 +277,7 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
               }
             }
           }
-          runStart = runEnd
+          runStart = if (runEnd == runStart && runEnd != NONE) this.iNext[runEnd.toU64()] else runEnd
         }
       }
       var i = this.bFirst[bi]
@@ -204,40 +292,64 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
           var dead = false
           if (cc == CC_ULT && this.iOp[x.toU64()] == O_ADD && this.iA[x.toU64()] == y && this.isC(this.iB[x.toU64()]) && this.cv(this.iB[x.toU64()]) == 1u64) {
             // overflow of y + 1: y < anything
-            for (k in 0u64 until fp.len) { if (fp[k] == y && fs[k] == 1u8) { dead = true } }
+            var k = this.factHeadP(fa, y)
+            while (k != NONE && !dead) {
+              if (fa.fs[k.toU64()] == 1u8) { dead = true }
+              k = fa.nP[k.toU64()]
+            }
           } else if (cc == CC_ULT && this.iOp[x.toU64()] == O_ADD) {
             // overflow of lo + ((hi - lo) >> 1) when lo < hi
-            for (k in 0u64 until fp.len) {
-              if (fp[k] == y && fs[k] == 1u8 && this.isMidpoint(x, fp[k], fq[k])) { dead = true }
+            var k = this.factHeadP(fa, y)
+            while (k != NONE && !dead) {
+              val ki = k.toU64()
+              if (fa.fs[ki] == 1u8 && this.isMidpoint(x, fa.fp[ki], fa.fq[ki])) { dead = true }
+              k = fa.nP[ki]
             }
           } else if (cc == CC_ULT) {
-            // x < y traps: dead when y < x or y <= x is known
-            for (k in 0u64 until fp.len) { if (fp[k] == y && fq[k] == x) { dead = true } }
+            // x < y traps: dead when y < x or y <= x is known, or when y is a constant c2 and
+            // c1 <= x is known with c1 >= c2
+            var k = this.factHeadP(fa, y)
+            while (k != NONE && !dead) {
+              if (fa.fq[k.toU64()] == x) { dead = true }
+              k = fa.nP[k.toU64()]
+            }
+            if (!dead && this.isC(y)) { dead = this.factNotBelowConst(fa, x, this.cv(y) & tyMask(this.iTy[x.toU64()])) }
           } else if (cc == CC_UGE) {
-            for (k in 0u64 until fp.len) {
-              if (fp[k] == x && fq[k] == y && fs[k] == 1u8) { dead = true }
-              if (fs[k] == 1u8 && this.isMidpoint(x, fp[k], fq[k]) && (fq[k] == y || this.phiDecreasing(fq[k], y, x))) { dead = true }
+            var k = this.factHeadP(fa, x)
+            while (k != NONE && !dead) {
+              val ki = k.toU64()
+              if (fa.fq[ki] == y && fa.fs[ki] == 1u8) { dead = true }
               // 1-hop transitivity: x < mid <= y or x <= mid < y => x < y
-              if (fp[k] == x) {
-                val mid = fq[k]
-                for (k2 in 0u64 until fp.len) {
-                  if (fp[k2] == mid && fq[k2] == y && (fs[k] == 1u8 || fs[k2] == 1u8)) { dead = true }
+              val mid = fa.fq[ki]
+              var k2 = this.factHeadP(fa, mid)
+              while (k2 != NONE && !dead) {
+                if (fa.fq[k2.toU64()] == y && (fa.fs[ki] == 1u8 || fa.fs[k2.toU64()] == 1u8)) { dead = true }
+                k2 = fa.nP[k2.toU64()]
+              }
+              k = fa.nP[ki]
+            }
+            // x = lo + ((hi - lo) >> 1) with lo < hi: x < hi <= y
+            if (!dead && this.iOp[x.toU64()] == O_ADD) {
+              for (side in 0u64 until 2u64) {
+                val lo = if (side == 0u64) this.iA[x.toU64()] else this.iB[x.toU64()]
+                var k3 = this.factHeadP(fa, lo)
+                while (k3 != NONE && !dead) {
+                  val ki = k3.toU64()
+                  if (fa.fs[ki] == 1u8 && this.isMidpoint(x, fa.fp[ki], fa.fq[ki]) && (fa.fq[ki] == y || this.phiDecreasing(fa.fq[ki], y, x))) { dead = true }
+                  k3 = fa.nP[ki]
                 }
               }
             }
+            if (!dead && this.isC(y)) { dead = this.factBelowConst(fa, x, this.cv(y) & tyMask(this.iTy[x.toU64()])) }
           }
           if (dead) {
             this.remove(i)
             removed = removed + 1u64
           } else if (cc == CC_UGE) {
-            fp.push(x)
-            fq.push(y)
-            fs.push(1u8)
+            this.factAdd(fa, x, y, 1u8)
           } else if (cc == CC_ULT && !(this.iOp[x.toU64()] == O_ADD && this.iA[x.toU64()] == y)) {
             // after `trapif (x < y)`: y <= x
-            fp.push(y)
-            fq.push(x)
-            fs.push(0u8)
+            this.factAdd(fa, y, x, 0u8)
           }
         }
         i = nx

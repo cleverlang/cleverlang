@@ -648,6 +648,30 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
     val x = this.e(mf, A_FCMP, NONE, ra, rb, 0u64, if (t == T_F64) 1u64 else 0u64)
     return a64fcc(cc)
   }
+  // an unsigned overflow / underflow check right after its add / sub (the last instruction
+  // emitted, so nothing in between touches the flags): the add / sub sets the flags itself.
+  //   d = a + b; d <u a  (or d <u b)  ->  adds d, a, b; carry set (HS)
+  //   d = a - b; a <u b              ->  subs d, a, b; borrow (LO)
+  if (cc0 == CC_ULT && (t == T_I64 || t == T_I32) && mf.mOp.len > 0u64) {
+    val li = mf.mOp.len - 1u64
+    val lop = mf.mOp[li]
+    val ai = a.toU64()
+    val sfo = if (t == T_I64) 1u64 else 0u64
+    if (lop == A_ADD && m.iOp[ai] == O_ADD && m.iTy[ai] == t && this.vr[m.li(ai)] != NONE && mf.mD[li] == this.vr[m.li(ai)] &&
+        (m.iA[ai] == b || m.iB[ai] == b) && this.vr[m.li(b.toU64())] != NONE &&
+        (mf.mA[li] == this.vr[m.li(b.toU64())] || mf.mB[li] == this.vr[m.li(b.toU64())]) && mf.mAux[li] == sfo) {
+      mf.mOp[li] = A_ADDS
+      this.regs[IS_FLAGS] = NONE.toU64()
+      return AC_HS
+    }
+    if (lop == A_SUB && this.vr[m.li(ai)] != NONE && mf.mA[li] == this.vr[m.li(ai)] && this.vr[m.li(b.toU64())] != NONE &&
+        mf.mB[li] == this.vr[m.li(b.toU64())] && mf.mAux[li] == sfo && mf.mD[li] != NONE && mf.mD[li] >= RG_FIRSTV) {
+      // the sub's own operands are a and b (its result is the difference a - b)
+      mf.mOp[li] = A_SUBS
+      this.regs[IS_FLAGS] = NONE.toU64()
+      return AC_LO
+    }
+  }
   var x = a
   var y = b
   if (this.isConst(m, x) && !this.isConst(m, y)) {
