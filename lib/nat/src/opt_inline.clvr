@@ -303,10 +303,17 @@ partial fun M.inlineModule(&mut this) {
             i = this.iNext[i.toU64()]
           }
         }
+        var c = newCfg()
+        this.computeCfg(fu, c)
+        var lp = newLoops()
+        this.findLoops(fu, c, lp)
+        var inLp = Buf<U8>()
+        for (q in 0u64 until this.nLocB(fu)) { inLp.push(if (lp.depth[q] > 0u32) 1u8 else 0u8) }
         var changed = false
         var b = this.fEntry[f]
         while (b != NONE) {
           if (this.bDead[b.toU64()] == 0u8) {
+            val bLoop = inLp[this.lb(b.toU64())] == 1u8
             var i = this.bFirst[b.toU64()]
             var stop = false
             while (i != NONE && !stop) {
@@ -322,12 +329,15 @@ partial fun M.inlineModule(&mut this) {
                 }
                 val gs = size[gi]
                 // avoid inlining looping functions into callers (keeps 0 spills & clean param noalias),
-                // while allowing small acyclic helpers (e.g. s32/s64/g32/vset) to inline freely
-                val limit = if (hasLp[gi] == 1u8) 35u64 else if (hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
+                // while boosting acyclic helpers called inside hot loops (e.g. assignLit/bumpVar/buf helpers)
+                val limit = if (hasLp[gi] == 1u8) 35u64
+                  else if (bLoop) (if (hcall[gi] == 0u8) 180u64 else 140u64)
+                  else if (hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
                 if (g != fu && this.fDefined[gi] == 1u8 && (this.fFlags[gi] & FF_NOINLINE) == 0u64 && gs <= limit &&
                     selfc[gi] == 0u8 && size[f] < start + INLINE_GROWTH) {
                   var dropped = 0u64
                   val added = this.inlineCall(fu, i, fw, r2Head, r2Next, dropped)
+                  while (inLp.len < this.nLocB(fu)) { inLp.push(if (bLoop) 1u8 else 0u8) }
                   size[f] = size[f] + added - dropped
                   changed = true
                   if ((this.fFlags[gi] & FF_MAYALIAS) != 0u64) { this.fFlags[f] = this.fFlags[f] | FF_MAYALIAS }

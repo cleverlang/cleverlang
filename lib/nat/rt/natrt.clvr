@@ -129,26 +129,56 @@ fun __rt_heap_peak(): U64 = __peek64(__global(7))
 fun __rt_heap_limit(n: U64) { __poke64(__global(6), n) }
 
 fun __rt_copy(dst: U64, src: U64, n: U64) {
-  var i = 0u64
-  while (i + 8 <= n) {
-    __poke64(dst + i, __peek64(src + i))
-    i = i + 8
+  var d = dst
+  var s = src
+  var rem = n
+  while (rem >= 32) {
+    val a = __peek64(s)
+    val b = __peek64(s +% 8)
+    val c = __peek64(s +% 16)
+    val e = __peek64(s +% 24)
+    __poke64(d, a)
+    __poke64(d +% 8, b)
+    __poke64(d +% 16, c)
+    __poke64(d +% 24, e)
+    s = s +% 32
+    d = d +% 32
+    rem = rem -% 32
   }
-  while (i < n) {
-    __poke8(dst + i, __peek8(src + i))
-    i = i + 1
+  while (rem >= 8) {
+    __poke64(d, __peek64(s))
+    s = s +% 8
+    d = d +% 8
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    __poke8(d, __peek8(s))
+    s = s +% 1
+    d = d +% 1
+    rem = rem -% 1
   }
 }
 
 fun __rt_zero(dst: U64, n: U64) {
-  var i = 0u64
-  while (i + 8 <= n) {
-    __poke64(dst + i, 0)
-    i = i + 8
+  var d = dst
+  var rem = n
+  while (rem >= 32) {
+    __poke64(d, 0)
+    __poke64(d +% 8, 0)
+    __poke64(d +% 16, 0)
+    __poke64(d +% 24, 0)
+    d = d +% 32
+    rem = rem -% 32
   }
-  while (i < n) {
-    __poke8(dst + i, 0u8)
-    i = i + 1
+  while (rem >= 8) {
+    __poke64(d, 0)
+    d = d +% 8
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    __poke8(d, 0u8)
+    d = d +% 1
+    rem = rem -% 1
   }
 }
 
@@ -159,33 +189,63 @@ fun __rt_memcpy(dst: U64, src: U64, n: U64): U64 {
 }
 
 fun __rt_memmove(dst: U64, src: U64, n: U64): U64 {
-  if (dst <= src || dst >= src + n) {
+  if (dst <= src || dst >= src +% n) {
     __rt_copy(dst, src, n)
     return dst
   }
   // overlapping with dst above src: backwards
-  var i = n
-  while (i >= 8) {
-    i = i - 8
-    __poke64(dst + i, __peek64(src + i))
+  var d = dst +% n
+  var s = src +% n
+  var rem = n
+  while (rem >= 32) {
+    s = s -% 32
+    d = d -% 32
+    val a = __peek64(s)
+    val b = __peek64(s +% 8)
+    val c = __peek64(s +% 16)
+    val e = __peek64(s +% 24)
+    __poke64(d, a)
+    __poke64(d +% 8, b)
+    __poke64(d +% 16, c)
+    __poke64(d +% 24, e)
+    rem = rem -% 32
   }
-  while (i > 0) {
-    i = i - 1
-    __poke8(dst + i, __peek8(src + i))
+  while (rem >= 8) {
+    s = s -% 8
+    d = d -% 8
+    __poke64(d, __peek64(s))
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    s = s -% 1
+    d = d -% 1
+    __poke8(d, __peek8(s))
+    rem = rem -% 1
   }
   dst
 }
 
 fun __rt_memset(dst: U64, b: U64, n: U64): U64 {
-  val w = (b & 255) * 0x0101010101010101u64
-  var i = 0u64
-  while (i + 8 <= n) {
-    __poke64(dst + i, w)
-    i = i + 8
+  val w = (b & 255) *% 0x0101010101010101u64
+  var d = dst
+  var rem = n
+  while (rem >= 32) {
+    __poke64(d, w)
+    __poke64(d +% 8, w)
+    __poke64(d +% 16, w)
+    __poke64(d +% 24, w)
+    d = d +% 32
+    rem = rem -% 32
   }
-  while (i < n) {
-    __poke8(dst + i, b.truncU8())
-    i = i + 1
+  while (rem >= 8) {
+    __poke64(d, w)
+    d = d +% 8
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    __poke8(d, b.truncU8())
+    d = d +% 1
+    rem = rem -% 1
   }
   dst
 }
@@ -256,22 +316,13 @@ fun __rt_buf_reserve(h: U64, need: U64, esz: U64) {
   __poke64(h + 16, ncap | BUF_OWNED)
 }
 
-// the address of a new last element (growing the buffer when full)
+// the address of a new last element (growing the buffer when full via cold preserve_most reserve)
 fun __rt_buf_push(h: U64, esz: U64): U64 {
-  val len = __peek64(h + 8)
-  val capw = __peek64(h + 16)
-  val cap = capw & BUF_CAP
-  if (len >= cap) {
-    val ncap = if (cap < 8) 16u64 else cap * 2
-    val od = __peek64(h)
-    val nd = __rt_alloc(ncap * esz)
-    __rt_copy(nd, od, len * esz)
-    if ((capw & BUF_OWNED) != 0) { __rt_free(od, cap * esz) }
-    __poke64(h, nd)
-    __poke64(h + 16, ncap | BUF_OWNED)
-  }
-  __poke64(h + 8, len + 1)
-  __peek64(h) + len * esz
+  val len = __peek64(h +% 8)
+  val cap = __peek64(h +% 16) & BUF_CAP
+  if (len >= cap) { __rt_buf_reserve(h, len +% 1, esz) }
+  __poke64(h +% 8, len +% 1)
+  __peek64(h) +% len *% esz
 }
 
 // release buffer h made by __rt_buf_new (elements of esz bytes)
@@ -791,33 +842,32 @@ fun __rt_widei(s: U64): I128 = __rt_wide(s).truncI128()
 
 // an independent copy of buffer h (elements of esz bytes)
 fun __rt_buf_clone(h: U64, esz: U64): U64 {
-  val n = __peek64(h + 8)
+  val n = __peek64(h +% 8)
   val c = __rt_buf_new(n, esz)
-  __rt_copy(__peek64(c), __peek64(h), n * esz)
+  __rt_copy(__peek64(c), __peek64(h), n *% esz)
   c
 }
 
 // append n elements (esz bytes each) at src to buffer h (single reserve + bulk copy; aliasing-safe)
 fun __rt_buf_append(h: U64, src0: U64, n: U64, esz: U64) {
   if (n == 0) { return }
-  val len = __peek64(h + 8)
-  val need = len + n
-  val bytes = n * esz
+  val len = __peek64(h +% 8)
+  val need = len +% n
+  val bytes = n *% esz
   var src = src0
   val od = __peek64(h)
-  val capw = __peek64(h + 16)
-  val cap = capw & BUF_CAP
+  val cap = __peek64(h +% 16) & BUF_CAP
   if (need > cap) {
     // if src points inside h's own data block, preserve its relative offset across reallocation
-    val ob = len * esz
-    val self = src >= od && src < od + ob
-    val rel = if (self) src - od else 0u64
+    val ob = len *% esz
+    val self = src >= od && src < od +% ob
+    val rel = if (self) src -% od else 0u64
     __rt_buf_reserve(h, need, esz)
-    if (self) { src = __peek64(h) + rel }
+    if (self) { src = __peek64(h) +% rel }
   }
-  val dst = __peek64(h) + len * esz
+  val dst = __peek64(h) +% len *% esz
   __rt_memmove(dst, src, bytes)
-  __poke64(h + 8, need)
+  __poke64(h +% 8, need)
 }
 
 // set the length of buffer h to n: new elements (esz bytes) are the low bytes of v

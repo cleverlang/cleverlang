@@ -122,6 +122,7 @@ const A_ADRF: U8 = 109u8    // d <- address of function imm
 const A_STARG: U8 = 110u8   // [sp + imm] <- a (outgoing stack argument); aux as LDR
 const A_LDARG: U8 = 111u8   // d <- [x29 + 16 + imm] (incoming stack argument); aux as LDR
 const A_MRS: U8 = 112u8     // d <- system register imm
+const A_TAIL: U8 = 113u8    // sibling tail call: epilogue + B imm (SH_RET)
 
 // AArch64 condition codes
 const AC_EQ: U64 = 0u64
@@ -917,6 +918,18 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       }
     }
     val tgt = if (op == O_CALLI) this.reg(m, mf, m.iA[ii]) else NONE
+    val fcur = this.regs[IS_FN].truncU32()
+    val nx = m.iNext[ii]
+    val tailRet = op == O_CALL && stk == 0u64 && m.fDefined[m.iImm[ii]] == 1u8 &&
+      (m.fFlags[fcur.toU64()] & FF_PRESERVE) == 0u64 && (m.fFlags[m.iImm[ii]] & FF_PRESERVE) == 0u64 &&
+      m.slotsOf(fcur).len == 0u64 && nx != NONE && m.iOp[nx.toU64()] == O_RET &&
+      m.iB[nx.toU64()] == NONE && m.listLen(m.iX[nx.toU64()]) == 0u64 &&
+      ((t == T_VOID && m.iA[nx.toU64()] == NONE) || (t != T_VOID && m.iA[nx.toU64()] == i))
+    if (tailRet) {
+      this.fused[m.li(nx.toU64())] = 1u8
+      val z = mf.add(A_TAIL, SH_RET, NONE, NONE, NONE, NONE, m.iImm[ii], ng | (nf << 8u64))
+      return
+    }
     val pres = if (op == O_CALL && (m.fFlags[m.iImm[ii]] & FF_PRESERVE) != 0u64) (1u64 << 16u64) else 0u64
     val z = mf.add(if (op == O_CALLI) A_BLR else A_BL, SH_CALL, NONE, tgt, NONE, NONE, m.iImm[ii], ng | (nf << 8u64) | pres)
     mf.regs[MR_HASCALL] = 1u64
@@ -994,6 +1007,14 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
         return
       }
       val z = this.e3(mf, A_CSEL, d, rb, rc, NONE, cond, sfOf(t))
+      return
+    }
+    if (a != NONE && this.regs[IS_FLAGS] == a.toU64() && (m.iOp[ci] == O_ADCO || m.iOp[ci] == O_SBCO)) {
+      val rb = this.reg(m, mf, b)
+      val rc = this.reg(m, mf, c)
+      val ccond = if (m.iOp[ci] == O_ADCO) AC_HS else AC_LO
+      if (clsOf(t) == 1u8) { this.fselect(m, mf, d, ccond, rb, rc, t); return }
+      val z = this.e3(mf, A_CSEL, d, rb, rc, NONE, ccond, sfOf(t))
       return
     }
     val rc0 = this.reg(m, mf, a)
@@ -1243,7 +1264,7 @@ partial fun Isel.chainOnlyA64(&this, m: &M, co: U32): Bool {
       }
       return false
     }
-    if ((op == O_ADC || op == O_SBC) && m.iC[ji] == co) { return this.uses[m.li(co.toU64())] == 1u32 }
+    if (((op == O_ADC || op == O_SBC) && m.iC[ji] == co) || (op == O_SELECT && m.iA[ji] == co)) { return this.uses[m.li(co.toU64())] == 1u32 }
     if (!(op == O_CONST || op == O_LOAD || op == O_GADDR || op == O_ADD || op == O_MUL || op == O_UMULH)) { return false }
     j = m.iNext[ji]
     steps = steps + 1u64

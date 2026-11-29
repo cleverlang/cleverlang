@@ -481,11 +481,61 @@ partial fun M.cowBase(&this, p: U32, par: U32, slow: U32, cowFn: U32, cloneFn: U
   NONE
 }
 
+// true when every CFG path from immediate dominator `par` to `b` contains zero stores/calls
+partial fun M.memCleanFrom(&this, c: &Cfg, blkW: &Buf<U8>, par: U32, b: U32): Bool {
+  val bl = this.lb(b.toU64())
+  val pc = c.pCnt[bl].toU64()
+  if (pc == 0u64) { return false }
+  if (pc == 1u64 && c.preds[c.pStart[bl].toU64()] == par) { return true }
+  var vis = Buf<U32>()
+  var work = Buf<U32>()
+  val ps = c.pStart[bl].toU64()
+  for (q in 0u64 until pc) {
+    val p = c.preds[ps + q]
+    if (p != par && c.rpoIdx[this.lb(p.toU64())] != NONE) {
+      if (blkW[this.lb(p.toU64())] != 0u8) { return false }
+      vis.push(p)
+      work.push(p)
+    }
+  }
+  while (work.len > 0u64) {
+    if (vis.len > 24u64) { return false }
+    val x = work[work.len - 1u64]
+    work.pop()
+    val xl = this.lb(x.toU64())
+    val xps = c.pStart[xl].toU64()
+    for (q in 0u64 until c.pCnt[xl].toU64()) {
+      val p = c.preds[xps + q]
+      if (p != par && c.rpoIdx[this.lb(p.toU64())] != NONE) {
+        if (blkW[this.lb(p.toU64())] != 0u8) { return false }
+        var seen = false
+        for (k in 0u64 until vis.len) { if (vis[k] == p) { seen = true } }
+        if (!seen) {
+          vis.push(p)
+          work.push(p)
+        }
+      }
+    }
+  }
+  true
+}
+
 partial fun M.gvn(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
   val cowFn = this.findFn(b"__rt_buf_cow")
   val cloneFn = this.findFn(b"__rt_buf_clone")
+  var blkW = Buf<U8>.zeros(this.nLocB(f))
+  val bsW = this.blocksOf(f)
+  for (k in 0u64 until bsW.len) {
+    val bk = bsW[k]
+    var j = this.bFirst[bk.toU64()]
+    while (j != NONE) {
+      val jo = this.iOp[j.toU64()]
+      if (jo == O_STORE || isCallOp(jo)) { blkW[this.lb(bk.toU64())] = 1u8; j = NONE }
+      else { j = this.iNext[j.toU64()] }
+    }
+  }
   // open-addressing table: at least 4 slots per instruction of f (large functions stay O(n))
   val ni = this.instCount(f)
   var cap = 64u64
@@ -529,7 +579,7 @@ partial fun M.gvn(&mut this, f: U32): U64 {
       var memGen = 0u64
       var cowSlow = NONE
       var cowGen = 0u64
-      if (par != NONE && c.pCnt[this.lb(bi)] == 1u32 && c.preds[c.pStart[this.lb(bi)].toU64()] == par) {
+      if (par != NONE && this.memCleanFrom(c, blkW, par, b)) {
         memGen = stGen[top]
       } else {
         nextMemGen = nextMemGen + 1u64

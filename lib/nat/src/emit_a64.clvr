@@ -26,6 +26,7 @@ const FX_REL32: U8 = 3u8
 const FX_RIPLEA: U8 = 4u8
 const FX_ADRF: U8 = 5u8      // adrp+add of a function's address (arm64)
 const FX_RIPFN: U8 = 6u8     // rip-relative lea of a function's address (x86-64)
+const FX_B: U8 = 7u8         // tail-call b (arm64)
 
 partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64), Buf<U64>())
 
@@ -89,8 +90,9 @@ partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   fr.v[FR_SAVEG] = out
   fr.v[FR_SAVEF] = out + saveG
   fr.v[FR_SPILL] = out + saveG + saveF
-  fr.v[FR_SLOTS] = out + saveG + saveF + spill
-  fr.v[FR_SIZE] = alignUp(out + saveG + saveF + spill + slotBytes, 16u64)
+  val sl0 = out + saveG + saveF + spill
+  fr.v[FR_SLOTS] = if (slotBytes >= 32u64) alignUp(sl0, 32u64) else sl0
+  fr.v[FR_SIZE] = alignUp(fr.v[FR_SLOTS] + slotBytes, 16u64)
   fr.v[FR_NSAVEG] = g.len
   fr.v[FR_NSAVEF] = fl.len
   val leaf = mf.regs[MR_HASCALL] == 0u64 && fr.v[FR_SIZE] == 0u64 && mf.regs[MR_FORCEFRAME] == 0u64
@@ -307,16 +309,17 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
     var ii = mf.bStart[b].toU64()
     val bend = mf.bEnd[b].toU64()
     while (ii < bend) {
-      // pair adjacent 16-byte vector or 8-byte scalar loads/stores into LDP/STP Q or X
+      // pair adjacent 16B vector, 8B scalar, or 4B scalar loads/stores into LDP/STP Q, X, or W
       val op1 = mf.mOp[ii]
       val ax1 = mf.mAux[ii]
       var paired = false
-      if ((op1 == A_LDR || op1 == A_STR) && (ax1 == 12u64 || ax1 == 3u64) && ii + 1u64 < bend) {
+      if ((op1 == A_LDR || op1 == A_STR) && (ax1 == 12u64 || ax1 == 3u64 || ax1 == 2u64) && ii + 1u64 < bend) {
         if (mf.mOp[ii + 1u64] == op1 && mf.mAux[ii + 1u64] == ax1) {
           val isQ = ax1 == 12u64
-          val step = if (isQ) 16u64 else 8u64
-          val maxO = if (isQ) 1008u64 else 504u64
-          val sh = if (isQ) 4u64 else 3u64
+          val isW = ax1 == 2u64
+          val step = if (isQ) 16u64 else if (isW) 4u64 else 8u64
+          val maxO = if (isQ) 1008u64 else if (isW) 252u64 else 504u64
+          val sh = if (isQ) 4u64 else if (isW) 2u64 else 3u64
           val rn1 = if (op1 == A_LDR) hw(mf.mA[ii]) else hw(mf.mB[ii])
           val rn2 = if (op1 == A_LDR) hw(mf.mA[ii + 1u64]) else hw(mf.mB[ii + 1u64])
           val imm1 = mf.mImm[ii]
@@ -331,7 +334,10 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
             val p2 = if (fwdP) rt2 else rt1
             val imm7 = (lo >> sh).truncU32()
             if (isQ) { o.w32(if (op1 == A_LDR) encLdpQOff(p1, p2, rn1, imm7) else encStpQOff(p1, p2, rn1, imm7)) }
-            else { o.w32(if (op1 == A_LDR) encLdpOff(p1, p2, rn1, imm7) else encStpOff(p1, p2, rn1, imm7)) }
+            else {
+              val w = if (op1 == A_LDR) encLdpOff(p1, p2, rn1, imm7) else encStpOff(p1, p2, rn1, imm7)
+              o.w32(if (isW) (w & 0x7FFFFFFFu32) else w)
+            }
             ii = ii + 2u64
             paired = true
           }
@@ -608,6 +614,14 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     o.fixKind.push(FX_BL)
     o.fixTgt.push(imm)
     o.w32(encBl(0u32))
+    return
+  }
+  if (op == A_TAIL) {
+    emitEpilogue(o, fr, g, fl)
+    o.fixOff.push(o.text.len)
+    o.fixKind.push(FX_B)
+    o.fixTgt.push(imm)
+    o.w32(encB(0u32))
     return
   }
   if (op == A_TRAPCALL) {

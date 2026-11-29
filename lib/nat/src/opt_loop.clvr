@@ -530,15 +530,58 @@ partial fun M.renamePhiPred(&mut this, s: U32, from: U32, to: U32) {
   }
 }
 
-// lay blocks out in reverse postorder, visiting the second successor first so that the first
-// (the loop body / then branch) falls through
+// true when block b should be placed at the cold tail: trap block, FF_PRESERVE slow-path call
+// (__rt_buf_clone/reserve/free), or single-pred empty OOB fallback feeding a constant phi
+partial fun M.isColdBlk(&this, c: &Cfg, b: U32, e: U32): Bool {
+  if (b == e) { return false }
+  val bi = b.toU64()
+  val tl = this.bLast[bi]
+  if (tl == NONE) { return false }
+  val top = this.iOp[tl.toU64()]
+  if (top == O_TRAP) { return true }
+  var i = this.bFirst[bi]
+  while (i != NONE) {
+    val ii = i.toU64()
+    if (this.iOp[ii] == O_CALL && (this.fFlags[this.iImm[ii]] & FF_PRESERVE) != 0u64) { return true }
+    i = this.iNext[ii]
+  }
+  if (this.bFirst[bi] == tl && top == O_BR && c.pCnt[this.lb(bi)] == 1u32) {
+    val p = c.preds[c.pStart[this.lb(bi)].toU64()]
+    val pt = this.bLast[p.toU64()]
+    val j = this.iB[tl.toU64()]
+    if (pt != NONE && this.iOp[pt.toU64()] == O_CBR && j != b && j != p) {
+      val other = if (this.iB[pt.toU64()] == b) this.iC[pt.toU64()] else this.iB[pt.toU64()]
+      val ot = this.bLast[other.toU64()]
+      if (other != b && other != j && ot != NONE && this.iOp[ot.toU64()] == O_BR && this.iB[ot.toU64()] == j) {
+        var hasLd = false
+        var q = this.bFirst[other.toU64()]
+        while (q != NONE) { if (this.iOp[q.toU64()] == O_LOAD) { hasLd = true }; q = this.iNext[q.toU64()] }
+        val jf = this.bFirst[j.toU64()]
+        if (hasLd && jf != NONE && this.iOp[jf.toU64()] == O_PHI && this.isC(this.phiIn(jf, b))) { return true }
+      }
+    }
+  }
+  false
+}
+
+// lay blocks out in reverse postorder, keeping loop members contiguous (visiting exits and cold
+// blocks first so in-loop hot successors fall through) and placing cold blocks at the tail
 partial fun M.layoutBlocks(&mut this, f: U32) {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  var lp = newLoops()
+  this.findLoops(f, c, lp)
   val nb = this.nLocB(f)
+  val e = this.fEntry[f.toU64()]
+  var isCold = Buf<U8>.zeros(nb)
+  val bs0 = this.blocksOf(f)
+  for (q in 0u64 until bs0.len) {
+    if (this.isColdBlk(c, bs0[q], e)) { isCold[this.lb(bs0[q].toU64())] = 1u8 }
+  }
   var post = Buf<U32>()
   var visited = Buf<U8>.zeros(nb)
   var stB = Buf<U32>()
   var stK = Buf<U32>()
-  val e = this.fEntry[f.toU64()]
   stB.push(e)
   stK.push(0u32)
   visited[this.lb(e.toU64())] = 1u8
@@ -549,7 +592,16 @@ partial fun M.layoutBlocks(&mut this, f: U32) {
     val k = stK[top].toU64()
     if (k < ss.len) {
       stK[top] = stK[top] + 1u32
-      val s = ss[ss.len - 1u64 - k]
+      var idx = ss.len - 1u64 - k
+      if (ss.len == 2u64) {
+        val dB = lp.depth[this.lb(b.toU64())]
+        val l0 = this.lb(ss[0].toU64()); val l1 = this.lb(ss[1].toU64())
+        val sc0 = (if (isCold[l0] == 1u8) 0u64 else 2u64) + (if (lp.depth[l0] >= dB) 1u64 else 0u64)
+        val sc1 = (if (isCold[l1] == 1u8) 0u64 else 2u64) + (if (lp.depth[l1] >= dB) 1u64 else 0u64)
+        // visit lower-score (cold / loop-exit) successor first so higher-score falls through
+        if (sc1 > sc0) { idx = k }
+      }
+      val s = ss[idx]
       if (visited[this.lb(s.toU64())] == 0u8) {
         visited[this.lb(s.toU64())] = 1u8
         stB.push(s)
@@ -561,15 +613,14 @@ partial fun M.layoutBlocks(&mut this, f: U32) {
       stK.pop()
     }
   }
-  // relink: hot blocks first in RPO, then cold trap-only blocks at the tail (unreachable dropped)
+  // relink: hot blocks first in RPO, then cold blocks at the tail (unreachable dropped)
   var prev = NONE
   var cold = Buf<U32>()
   var r = post.len
   while (r > 0u64) {
     r = r - 1u64
     val b = post[r]
-    val tl = this.bLast[b.toU64()]
-    if (b != e && tl != NONE && this.iOp[tl.toU64()] == O_TRAP) {
+    if (isCold[this.lb(b.toU64())] == 1u8) {
       cold.push(b)
     } else {
       if (prev == NONE) { this.fEntry[f.toU64()] = b } else { this.bNext[prev.toU64()] = b }
