@@ -237,19 +237,23 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
   i = this.bFirst[b.toU64()]
   while (i != NONE) {
     val ii = i.toU64()
-    if (vz.cls[this.li(ii)] == VC_VECTOR && this.iOp[ii] != O_LOAD) {
-      for (q in uStart[this.li(ii)].toU64() until uStart[this.li(ii) + 1u64].toU64()) {
-        val us = uList[q]
-        if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 0u8) { return false }
+    if ((vz.cls[this.li(ii)] == VC_VECTOR && this.iOp[ii] != O_LOAD) || this.iOp[ii] == O_STORE) {
+      if (this.iOp[ii] != O_STORE) {
+        for (q in uStart[this.li(ii)].toU64() until uStart[this.li(ii) + 1u64].toU64()) {
+          val us = uList[q]
+          if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 0u8) { return false }
+        }
       }
       // operands: lane-wise, invariant, or a reduction phi (only for updates)
       val ops = this.operands(i)
       for (q in 0u64 until ops.len) {
-        val o = ops[q]
-        val ob = this.iBlk[o.toU64()]
-        val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8
-        if (inside && vz.cls[this.li(o.toU64())] != VC_VECTOR && !(this.iOp[ii] == O_STORE && q == 1u64) && !this.isC(o)) { return false }
-        if (o == phi) { return false }
+        if (!(this.iOp[ii] == O_STORE && q == 1u64)) {
+          val o = ops[q]
+          val ob = this.iBlk[o.toU64()]
+          val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8
+          if (inside && vz.cls[this.li(o.toU64())] != VC_VECTOR && !this.isC(o)) { return false }
+          if (o == phi) { return false }
+        }
       }
     }
     i = this.iNext[ii]
@@ -328,11 +332,11 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
       ptrInits.push(p0)
     }
   }
-  // splats of invariant operands and constants (in the preheader)
+  // splats of invariant operands and constants (in the preheader; clone in-loop constants for SSA dom)
   i = this.bFirst[b.toU64()]
   while (i != NONE) {
     val ii = i.toU64()
-    if (vz.cls[this.li(ii)] == VC_VECTOR || vz.cls[this.li(ii)] == VC_RED) {
+    if (vz.cls[this.li(ii)] == VC_VECTOR || vz.cls[this.li(ii)] == VC_RED || this.iOp[ii] == O_STORE) {
       val ops = this.operands(i)
       val shiftAmt = this.iOp[ii] == O_SHL || this.iOp[ii] == O_LSHR || this.iOp[ii] == O_ROTL || this.iOp[ii] == O_ROTR
       for (q in 0u64 until ops.len) {
@@ -341,7 +345,8 @@ partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: 
         val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8 && !this.isC(o)
         if (!inside && !(shiftAmt && q == 1u64) && !(this.iOp[ii] == O_STORE && q == 1u64) && vz.splat[this.li(o.toU64())] == NONE &&
             !(vz.cls[this.li(ii)] == VC_RED && this.isAccPhi(vz, o))) {
-          val sp = this.before(term, O_SPLAT, vt, o, NONE, 0u64)
+          val src = if (this.isC(o) && ob != NONE && inL[this.lb(ob.toU64())] == 1u8) this.before(term, O_CONST, this.iTy[o.toU64()], NONE, NONE, this.iImm[o.toU64()]) else o
+          val sp = this.before(term, O_SPLAT, vt, src, NONE, 0u64)
           vz.splat[this.li(o.toU64())] = sp
         }
       }
