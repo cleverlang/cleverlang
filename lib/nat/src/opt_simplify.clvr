@@ -211,10 +211,20 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   var a = this.iA[ii]
   var b = this.iB[ii]
   val mk = tyMask(t)
-  // canonical: constants on the right of commutative operators
+  // canonical: constants on the right of commutative operators and integer compares
   if ((op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_UMULH) && this.isC(a) && !this.isC(b)) {
     this.iA[ii] = b
     this.iB[ii] = a
+    a = this.iA[ii]
+    b = this.iB[ii]
+  }
+  if (op == O_ICMP && this.isC(a) && !this.isC(b)) {
+    val cc = this.iImm[ii]
+    val sw = if (cc == CC_ULT) CC_UGT else if (cc == CC_UGT) CC_ULT else if (cc == CC_ULE) CC_UGE else if (cc == CC_UGE) CC_ULE
+      else if (cc == CC_SLT) CC_SGT else if (cc == CC_SGT) CC_SLT else if (cc == CC_SLE) CC_SGE else if (cc == CC_SGE) CC_SLE else cc
+    this.iA[ii] = b
+    this.iB[ii] = a
+    this.iImm[ii] = sw
     a = this.iA[ii]
     b = this.iB[ii]
   }
@@ -230,6 +240,7 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   if ((op == O_AND || op == O_OR) && a == b) { return a }
   if (op == O_AND && bc && bv == mk) { return a }
   if (op == O_AND && bc && bv == 0u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if (op == O_OR && bc && bv == mk) { return b }
   if (op == O_MUL && bc) {
     if (bv == 0u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
     if (bv == 1u64) { return a }
@@ -318,6 +329,31 @@ partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
   }
   if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_ULT) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
   if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_UGE) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+  // invert icmp through xor(icmp, 1) or icmp(icmp/zext(i1), 0, eq/ne) so cbr fuses to b.cond / cbz
+  if (op == O_XOR && t == T_I1 && bc && bv == 1u64 && this.iOp[a.toU64()] == O_ICMP) {
+    val ic = this.iImm[a.toU64()]
+    val inv = if (ic == CC_EQ) CC_NE else if (ic == CC_NE) CC_EQ else if (ic == CC_ULT) CC_UGE else if (ic == CC_UGE) CC_ULT
+      else if (ic == CC_ULE) CC_UGT else if (ic == CC_UGT) CC_ULE else if (ic == CC_SLT) CC_SGE else if (ic == CC_SGE) CC_SLT
+      else if (ic == CC_SLE) CC_SGT else CC_SLE
+    return this.before(i, O_ICMP, T_I1, this.iA[a.toU64()], this.iB[a.toU64()], inv)
+  }
+  if (op == O_ICMP && bc && bv == 0u64 && (this.iImm[ii] == CC_EQ || this.iImm[ii] == CC_NE)) {
+    val aop = this.iOp[a.toU64()]
+    if (aop == O_ICMP) {
+      if (this.iImm[ii] == CC_NE) { return a }
+      val ic = this.iImm[a.toU64()]
+      val inv = if (ic == CC_EQ) CC_NE else if (ic == CC_NE) CC_EQ else if (ic == CC_ULT) CC_UGE else if (ic == CC_UGE) CC_ULT
+        else if (ic == CC_ULE) CC_UGT else if (ic == CC_UGT) CC_ULE else if (ic == CC_SLT) CC_SGE else if (ic == CC_SGE) CC_SLT
+        else if (ic == CC_SLE) CC_SGT else CC_SLE
+      return this.before(i, O_ICMP, T_I1, this.iA[a.toU64()], this.iB[a.toU64()], inv)
+    }
+    if (aop == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == T_I1) {
+      val x1 = this.iA[a.toU64()]
+      if (this.iImm[ii] == CC_NE) { return x1 }
+      val k1 = this.before(i, O_CONST, T_I1, NONE, NONE, 1u64)
+      return this.before(i, O_XOR, T_I1, x1, k1, 0u64)
+    }
+  }
   if (op == O_TRUNC && this.iOp[a.toU64()] == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == t) { return this.iA[a.toU64()] }
   if (op == O_ZEXT && this.iTy[a.toU64()] == t) { return a }
   // 4-byte big-endian load fusion: (((b0 << 24) | (b1 << 16)) | (b2 << 8)) | b3 -> bswap32(load i32 [p0])

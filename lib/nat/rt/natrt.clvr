@@ -19,17 +19,17 @@
 // 64 MiB (powers of two, carved from the arenas), 32 = a direct mapping
 const RT_DIRECT: U64 = 32u64
 fun __rt_class(n: U64): U64 {
-  if (n <= 1024) { return if (n == 0) 0u64 else (n - 1) / 64 }
-  if (n <= 67108864) { return 16 + (64 - clz(n - 1)) - 11 }
+  if (n <= 1024) { return if (n == 0) 0u64 else (n -% 1) >> 6 }
+  if (n <= 67108864) { return (69u64 -% clz(n -% 1)) }
   RT_DIRECT
 }
 
-fun __rt_class_size(c: U64): U64 = if (c < 16) (c + 1) * 64 else (1u64 << (c - 16 + 11))
+fun __rt_class_size(c: U64): U64 = if (c < 16) (c +% 1) << 6 else (1u64 << (c -% 5))
 
-fun __rt_big_size(n: U64): U64 = (n + 16383) / 16384 * 16384
+fun __rt_big_size(n: U64): U64 = (n +% 16383) & 0xFFFFFFFFFFFFC000u64
 
 fun __rt_account(sz: U64) {
-  val used = __peek64(__global(5)) + sz
+  val used = __peek64(__global(5)) +% sz
   val lim = __peek64(__global(6))
   if (lim != 0 && used > lim) { __rt_trap(10) }
   __poke64(__global(5), used)
@@ -40,15 +40,15 @@ fun __rt_account(sz: U64) {
 fun __rt_carve(sz: U64): U64 {
   val st = __global(0)
   var p = __peek64(st)
-  var e = __peek64(st + 8)
-  if (p + sz > e) {
+  var e = __peek64(st +% 8)
+  if (p +% sz > e) {
     val chunk = if (sz > 16777216) sz else 67108864u64
     p = __syscall(SYS_MMAP, 0, chunk, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
     if (p >= 0x8000000000000000u64) { __rt_trap(10) }
-    e = p + chunk
+    e = p +% chunk
   }
-  __poke64(st, p + sz)
-  __poke64(st + 8, e)
+  __poke64(st, p +% sz)
+  __poke64(st +% 8, e)
   p
 }
 
@@ -59,18 +59,18 @@ fun __rt_alloc2(n: U64, zero: U64): U64 {
     // a direct mapping, its start staggered by a cache colour (a multiple of 64 below 4 KiB,
     // different for consecutive mappings) so that big arrays used together do not all share
     // one offset modulo the page size (cache-set conflicts and 4K aliasing in streaming loops)
-    val sz = __rt_big_size(n + 4096)
+    val sz = __rt_big_size(n +% 4096)
     __rt_account(sz)
     val p = __syscall(SYS_MMAP, 0, sz, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
     if (p >= 0x8000000000000000u64) { __rt_trap(10) }
     val k = __peek64(__global(9))
-    __poke64(__global(9), k + 1)
-    __poke64(__global(8), __peek64(__global(8)) + 1)
-    return p + ((k * 832) & 4032)
+    __poke64(__global(9), k +% 1)
+    __poke64(__global(8), __peek64(__global(8)) +% 1)
+    return p +% ((k *% 832) & 4032)
   }
   val sz = __rt_class_size(c)
   __rt_account(sz)
-  val head = __global(16) + 8 * c
+  val head = __global(16) +% (c << 3)
   val p = __peek64(head)
   if (p != 0) {
     __poke64(head, __peek64(p))
@@ -82,8 +82,8 @@ fun __rt_alloc2(n: U64, zero: U64): U64 {
     // blocks) so that big arrays used together do not share one offset modulo the page size;
     // the block keeps its colour when it is recycled
     val k = __peek64(__global(9))
-    __poke64(__global(9), k + 1)
-    return __rt_carve(sz + 4096) + ((k * 832) & 4032)
+    __poke64(__global(9), k +% 1)
+    return __rt_carve(sz +% 4096) +% ((k *% 832) & 4032)
   }
   __rt_carve(sz)
 }
@@ -97,15 +97,15 @@ fun __rt_free(p: U64, n: U64) {
   if (p == 0) { return }
   val c = __rt_class(n)
   if (c == RT_DIRECT) {
-    val sz = __rt_big_size(n + 4096)
-    __poke64(__global(5), __peek64(__global(5)) - sz)
-    __poke64(__global(8), __peek64(__global(8)) - 1)
+    val sz = __rt_big_size(n +% 4096)
+    __poke64(__global(5), __peek64(__global(5)) -% sz)
+    __poke64(__global(8), __peek64(__global(8)) -% 1)
     val r = __syscall(SYS_MUNMAP, p & 0xFFFFFFFFFFFFF000u64, sz)
     return
   }
   val sz = __rt_class_size(c)
-  __poke64(__global(5), __peek64(__global(5)) - sz)
-  val head = __global(16) + 8 * c
+  __poke64(__global(5), __peek64(__global(5)) -% sz)
+  val head = __global(16) +% (c << 3)
   __poke64(p, __peek64(head))
   __poke64(head, p)
 }

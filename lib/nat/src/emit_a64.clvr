@@ -54,7 +54,7 @@ partial fun savedRegs(m: &M, f: U32, mf: &Mf, g: &mut Buf<U32>, fl: &mut Buf<U32
     for (r in 3u64 until 16u64) { g.push(r.truncU32()) }
   }
   for (r in 19u64 until 29u64) { if (mf.usedPhys[r] == 1u8) { g.push(r.truncU32()) } }
-  if (pres) {
+  if (pres && (m.fFlags[f.toU64()] & FF_NOVEC) == 0u64) {
     for (r in 0u64 until 32u64) { fl.push((32u64 + r).truncU32()) }
   } else {
     for (r in 8u64 until 16u64) { if (mf.usedPhys[32u64 + r] == 1u8) { fl.push((32u64 + r).truncU32()) } }
@@ -309,11 +309,35 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
     var ii = mf.bStart[b].toU64()
     val bend = mf.bEnd[b].toU64()
     while (ii < bend) {
-      // pair adjacent 16B vector, 8B scalar, or 4B scalar loads/stores into LDP/STP Q, X, or W
+      // forward adjacent same-slot store -> load (spill/reload or 64-bit [base, #imm])
       val op1 = mf.mOp[ii]
       val ax1 = mf.mAux[ii]
       var paired = false
-      if ((op1 == A_LDR || op1 == A_STR) && (ax1 == 12u64 || ax1 == 3u64 || ax1 == 2u64) && ii + 1u64 < bend) {
+      if (op1 == A_STR && ii + 1u64 < bend && mf.mOp[ii + 1u64] == A_LDR && mf.mAux[ii + 1u64] == ax1 && mf.mImm[ii] == mf.mImm[ii + 1u64]) {
+        if (ax1 == 0xFFFFu64) {
+          val c1 = mf.vClass[mf.mA[ii].toU64()]
+          val c2 = mf.vClass[mf.mD[ii + 1u64].toU64()]
+          if (c1 == c2) {
+            emitA64Inst(m, mf, o, ii, fr, g, fl, brOff, brBlk, brKind)
+            val rt1 = hw(mf.mA[ii])
+            val rt2 = hw(mf.mD[ii + 1u64])
+            if (rt2 != rt1) {
+              o.w32(if (c1 == 1u8) encVMov(rt2, rt1) else encMovReg(1u32, rt2, rt1))
+            }
+            ii = ii + 2u64
+            paired = true
+          }
+        } else if (ax1 == 3u64 && hw(mf.mB[ii]) == hw(mf.mA[ii + 1u64])) {
+          emitA64Inst(m, mf, o, ii, fr, g, fl, brOff, brBlk, brKind)
+          val rt1 = hw(mf.mA[ii])
+          val rt2 = hw(mf.mD[ii + 1u64])
+          if (rt2 != rt1) { o.w32(encMovReg(1u32, rt2, rt1)) }
+          ii = ii + 2u64
+          paired = true
+        }
+      }
+      // pair adjacent 16B vector, 8B scalar, or 4B scalar loads/stores into LDP/STP Q, X, or W
+      if (!paired && (op1 == A_LDR || op1 == A_STR) && (ax1 == 12u64 || ax1 == 3u64 || ax1 == 2u64) && ii + 1u64 < bend) {
         if (mf.mOp[ii + 1u64] == op1 && mf.mAux[ii + 1u64] == ax1) {
           val isQ = ax1 == 12u64
           val isW = ax1 == 2u64

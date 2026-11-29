@@ -160,6 +160,58 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
       }
     }
   }
+  markNoVec(m)
+}
+
+// mark functions whose transitive call graph uses no float/vector registers (FF_NOVEC) so
+// FF_PRESERVE cold helpers skip saving/restoring v0..v31 (64 insns + 512 B frame traffic)
+partial fun markNoVec(m: &mut M) {
+  val nf = m.fName.len
+  var usesV = Buf<U8>.zeros(nf)
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 0u8) {
+      usesV[f] = 1u8
+    } else {
+      val bs = m.blocksOf(f.truncU32())
+      var uv = false
+      for (k in 0u64 until bs.len) {
+        var i = m.bFirst[bs[k].toU64()]
+        while (i != NONE && !uv) {
+          val ii = i.toU64()
+          val op = m.iOp[ii]
+          val ty = m.iTy[ii]
+          if (isVecTy(ty) || isFltTy(ty) || op == O_CALLI) { uv = true }
+          val a = m.iA[ii]; if (!uv && a != NONE && (isVecTy(m.iTy[a.toU64()]) || isFltTy(m.iTy[a.toU64()]))) { uv = true }
+          val b = m.iB[ii]; if (!uv && b != NONE && (isVecTy(m.iTy[b.toU64()]) || isFltTy(m.iTy[b.toU64()]))) { uv = true }
+          if (!uv && op == O_CALL && m.fDefined[m.iImm[ii]] == 0u8) { uv = true }
+          i = m.iNext[ii]
+        }
+        if (uv) { break }
+      }
+      if (uv) { usesV[f] = 1u8 }
+    }
+  }
+  var ch = true
+  while (ch) {
+    ch = false
+    for (f in 0u64 until nf) {
+      if (m.fDefined[f] == 1u8 && usesV[f] == 0u8) {
+        val bs = m.blocksOf(f.truncU32())
+        for (k in 0u64 until bs.len) {
+          var i = m.bFirst[bs[k].toU64()]
+          while (i != NONE) {
+            val ii = i.toU64()
+            if (m.iOp[ii] == O_CALL && usesV[m.iImm[ii]] != 0u8) { usesV[f] = 1u8; ch = true; break }
+            i = m.iNext[ii]
+          }
+          if (usesV[f] != 0u8) { break }
+        }
+      }
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && usesV[f] == 0u8) { m.fFlags[f] = m.fFlags[f] | FF_NOVEC }
+  }
 }
 
 partial fun backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut Clock, pt: &mut Buf<U64>): Bool {
