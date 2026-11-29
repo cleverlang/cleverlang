@@ -45,16 +45,25 @@ const FR_NSAVEF: U64 = 6u64
 const FR_SAVEF: U64 = 7u64
 const FR_OUT: U64 = 8u64       // outgoing stack-argument bytes (at sp)
 
-// callee-saved registers the function uses (general x19..x28, vector v8..v15)
-partial fun savedRegs(mf: &Mf, g: &mut Buf<U32>, fl: &mut Buf<U32>) {
+// callee-saved registers the function uses (general x19..x28, vector v8..v15; FF_PRESERVE cold
+// runtime helpers additionally save x3..x15 and all vector registers v0..v31 so hot loops keep them live)
+partial fun savedRegs(m: &M, f: U32, mf: &Mf, g: &mut Buf<U32>, fl: &mut Buf<U32>) {
+  val pres = (m.fFlags[f.toU64()] & FF_PRESERVE) != 0u64
+  if (pres) {
+    for (r in 3u64 until 16u64) { g.push(r.truncU32()) }
+  }
   for (r in 19u64 until 29u64) { if (mf.usedPhys[r] == 1u8) { g.push(r.truncU32()) } }
-  for (r in 8u64 until 16u64) { if (mf.usedPhys[32u64 + r] == 1u8) { fl.push((32u64 + r).truncU32()) } }
+  if (pres) {
+    for (r in 0u64 until 32u64) { fl.push((32u64 + r).truncU32()) }
+  } else {
+    for (r in 8u64 until 16u64) { if (mf.usedPhys[32u64 + r] == 1u8) { fl.push((32u64 + r).truncU32()) } }
+  }
 }
 
 partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   var g = Buf<U32>()
   var fl = Buf<U32>()
-  savedRegs(mf, g, fl)
+  savedRegs(m, f, mf, g, fl)
   // IR slots of f
   var slotBytes = 0u64
   mf.slotOff.clear()
@@ -185,7 +194,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   o.fnOff[f.toU64()] = start
   var g = Buf<U32>()
   var fl = Buf<U32>()
-  savedRegs(mf, g, fl)
+  savedRegs(m, f, mf, g, fl)
   // peephole: collapse empty single-B forwarding blocks and `b.cc B+2; [B+1: b tgt]` -> `b.!cc tgt`
   val nmb = mf.bStart.len
   var fwd = Buf<U32>()
