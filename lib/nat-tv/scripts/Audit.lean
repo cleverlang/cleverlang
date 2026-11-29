@@ -19,6 +19,17 @@ import NatIR
 #print axioms NatIR.Arm64.wordLE_toNat
 #print axioms NatIR.Arm64.decodeBytes_size
 #print axioms NatIR.Arm64.validate_arm64_bytes_sound
+#print axioms NatIR.Arm64.Program.controlReplay_sound
+#print axioms NatIR.Arm64.Program.controlRun_stable
+#print axioms NatIR.Arm64.validate_control_sound
+#print axioms NatIR.Arm64.validate_arm64_control_bytes_sound
+#print axioms NatIR.Arm64.natir_pre_to_arm64_control_bytes_sound
+#print axioms NatIR.X64.Frame.slot_offset
+#print axioms NatIR.X64.Frame.slot_injective
+#print axioms NatIR.X64.Program.runFull_symbolic
+#print axioms NatIR.X64.validate_x64_sound
+#print axioms NatIR.X64.validate_x64_bytes_sound
+#print axioms NatIR.X64.natir_pre_to_x64_bytes_sound
 #print axioms NatIR.Arm64.natir_pre_to_arm64_bytes_sound
 #print axioms NatIR.validate_dumps_sound
 #print axioms NatIR.RealPasses.arithmetic
@@ -43,6 +54,14 @@ import NatIR
 #print axioms NatIR.RealPasses.arithmetic_to_arm64_bytes
 #print axioms NatIR.RealPasses.chacha_quarter_round_to_arm64_bytes
 #print axioms NatIR.RealPasses.sha256_small_sigma1_to_arm64_bytes
+#print axioms NatIR.RealPasses.arithmetic_to_x64_bytes
+#print axioms NatIR.RealPasses.chacha_quarter_round_to_x64_bytes
+#print axioms NatIR.RealPasses.sha256_small_sigma1_to_x64_bytes
+#print axioms NatIR.RealPasses.arithmetic_dual_arch
+#print axioms NatIR.RealPasses.chacha_quarter_round_dual_arch
+#print axioms NatIR.RealPasses.sha256_small_sigma1_dual_arch
+#print axioms NatIR.RealPasses.scalar_licm_to_arm64_bytes
+#print axioms NatIR.RealPasses.redis_ascii_lower_to_arm64_bytes
 
 open NatIR NatIR.Arm64 in
 example : validateArm64 RealPasses.arithmeticPost (RealPasses.arithmeticArm64.map fun
@@ -116,6 +135,45 @@ example : runBytes ⟨#[0, 0, 0x80, 0x12, 0xc0, 0x03, 0x5f, 0xd6]⟩ ⟨[], [32]
 
 end BinaryDecoderChecks
 
+section ControlAndX64Checks
+
+open NatIR
+
+example : Arm64.decodeWord 0x17fffffb = some (.branch (-5)) := by decide +kernel
+example : Arm64.decodeWord 0x540000a2 = some (.bcond .uge 5) := by decide +kernel
+example : Arm64.decodeWord 0xf100105f = some (.cmp .x 2 (.imm 4)) := by decide +kernel
+example : Arm64.decodeWord 0x34000040 = some (.cbz .w 0 false 2) := by decide +kernel
+example : Arm64.decodeWord 0xb5ffffe1 = some (.cbz .x 1 true (-1)) := by decide +kernel
+
+-- A W-register compare-and-branch ignores high bits without changing the tested register.
+example : Arm64.runControlBytes
+    ⟨#[0x40, 0, 0, 0x34, 0x20, 0, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]⟩
+    ⟨[64], [64]⟩ 3 ⟨fun _ => 0x100000000, fun _ => 0, fun _ => 0⟩ (fun _ => 0) #[] =
+    some (Outcome.returned [0x100000000] #[]) := by decide +kernel
+
+example : Arm64.validateArm64ControlBytes RealPasses.arithmeticPost
+    ⟨#[0xff, 0xff, 0xff, 0x17]⟩ = false := by decide +kernel
+
+example : X64.decodeOne [0x48, 0x83, 0xf6, 0xff, 0xc3] =
+    some (.alu .bxor .qword 6 (.imm (-1)), [0xc3]) := by decide +kernel
+example : X64.decodeOne [0x47, 0x8d, 0x0c, 0x10] =
+    some (.lea .dword 9 ⟨some 8, some (10, 1), 0⟩, []) := by decide +kernel
+example : X64.decodeOne [0x48, 0x8b, 0x5d, 0xf8] =
+    some (.mov .qword (.reg 3) (.mem ⟨some 5, none, -8⟩), []) := by decide +kernel
+example : X64.decodeOne [0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff] =
+    some (.mov .qword (.reg 8) (.imm (-1)), []) := by decide +kernel
+example : X64.decodeOne [0x48, 0x8d, 0x05, 0, 0, 0, 0] = none := by decide +kernel
+example : X64.decodeBytes ⟨#[0x48, 0xc1, 0xe7]⟩ = none := by decide +kernel
+example : X64.decodeBytes ⟨#[0xc3, 0xcc, 0xcc]⟩ = some [.ret] := by decide +kernel
+example : X64.decodeBytes ⟨#[0xc3, 0x90]⟩ = none := by decide +kernel
+
+-- Change the ChaCha epilogue's POP RBP to POP RBX, retaining the instruction length.
+private def wrongRestore : ByteArray := ⟨RealPasses.chachaX64Bytes.data.set! 147 0x5b⟩
+example : (X64.decodeBytes wrongRestore).isSome = true := by decide +kernel
+example : X64.validateX64Bytes RealPasses.chachaPost wrongRestore = false := by decide +kernel
+
+end ControlAndX64Checks
+
 
 open Lean Elab Command in
 run_cmd do
@@ -126,9 +184,10 @@ run_cmd do
   for (decl, _) in env.constants.toList do
     if let some idx := env.getModuleIdxFor? decl then
       let moduleName := modules[idx.toNat]!
-      if (`NatIR).isPrefixOf moduleName || (`ARM64).isPrefixOf moduleName then
+      if (`NatIR).isPrefixOf moduleName || (`ARM64).isPrefixOf moduleName ||
+          (`X64).isPrefixOf moduleName then
         for dependency in ← collectAxioms decl do
           unless allowed.contains dependency do
             throwError "{decl} depends on disallowed axiom {dependency}"
         count := count + 1
-  logInfo m!"Audited {count} NatIR and ARM64 declarations. No placeholders or custom axioms."
+  logInfo m!"Audited {count} NatIR, ARM64, and X64 declarations. No placeholders or custom axioms."

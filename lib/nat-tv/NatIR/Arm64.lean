@@ -39,6 +39,10 @@ inductive Instr where
   | movn (size : Size) (dst imm16 shift : Nat)
   | movk (size : Size) (dst imm16 shift : Nat)
   | extr (size : Size) (dst high low lsb : Nat)
+  | cmp (size : Size) (lhs : Reg) (rhs : Operand)
+  | bcond (condition : Cmp) (displacement : Int)
+  | cbz (size : Size) (tested : Reg) (nonzero : Bool) (displacement : Int)
+  | branch (displacement : Int)
   | ret
   deriving DecidableEq, Repr
 
@@ -117,7 +121,7 @@ def Instr.prepend (next : Code) : Instr → Option Code
       let lo := .bin .lshr size.width (read low) (.lit (BitVec.ofNat 64 lsb))
       write dst (.bin .bor size.width hi lo) next
     else none
-  | .ret => none
+  | _ => none
 
 def Program.code (resultCount : Nat) : Program → Option Code
   | [.ret] => some (.exit (.ret ((List.range resultCount).map read)))

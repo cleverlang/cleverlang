@@ -322,6 +322,18 @@ theorem Function.final_unique (f : Function) (input : Inputs) (mem : Memory)
     runCFG_stable _ _ fuel extra f.entry none (fun _ => 0) mem h
   rw [← stable a b ha, ← stable b a hb, Nat.add_comm a b]
 
+theorem Function.observes_iff_terminal (f : Function) (input : Inputs) (mem : Memory)
+    (fuel : Nat) (result outcome : Outcome) (run : f.run fuel input mem = result)
+    (final : result.final) : f.observes input mem outcome ↔ result = outcome := by
+  constructor
+  · rintro ⟨otherFinal, otherFuel, otherRun⟩
+    have same := f.final_unique input mem fuel otherFuel (run.symm ▸ final)
+      (otherRun.symm ▸ otherFinal)
+    exact run.symm.trans (same.trans otherRun)
+  · intro eq
+    subst outcome
+    exact ⟨final, fuel, run⟩
+
 theorem PrefixEquiv.semEquiv {pre post : Function} (h : PrefixEquiv pre post) :
     SemEquiv pre post := by
   refine ⟨h.1, fun input mem outcome => ?_⟩

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce the checked SSA and ARM64 byte fixtures from sibling checkouts."""
+"""Reproduce the checked SSA and Mach-O / ELF64 byte fixtures from sibling checkouts."""
 
 import argparse
 import hashlib
@@ -72,10 +72,10 @@ def dump_function(driver, source, name, flags):
     return matches[0]
 
 
-def build_arm64_leaf(driver, source, name, flags):
-    image = source.with_suffix(".arm64")
+def build_native(driver, source, name, flags, target):
+    image = source.with_suffix(f".{target}")
     load_map = run_compiler([
-        driver, "build", source, "-o", image, "--map", "--target", "a64", "--verify", *flags
+        driver, "build", source, "-o", image, "--map", "--target", target, "--verify", *flags
     ]).decode()
     symbols = sorted(
         (int(address, 16), symbol)
@@ -137,6 +137,42 @@ def text_range(path, start, stop):
     if not addr <= start < stop <= addr + length:
         raise SystemExit(f"{path}: function is outside __text")
     return image[file_offset + start - addr : file_offset + stop - addr]
+
+
+def elf_text_range(path, start, stop):
+    """Copy section-relative offsets from the compiler's x64 map out of ELF64 .text."""
+    image = path.read_bytes()
+    if len(image) < 64 or image[:7] != b"\x7fELF\x02\x01\x01":
+        raise SystemExit(f"{path}: expected a little-endian ELF64 image")
+    header = struct.unpack_from("<HHIQQQIHHHHHH", image, 16)
+    file_type, cpu, version, _, _, offset, _, _, _, _, entry_size, count, string_index = header
+    if (file_type, cpu, version) != (2, 62, 1) or entry_size != 64:
+        raise SystemExit(f"{path}: expected an x86-64 ELF executable")
+    if offset < 64 or offset + count * entry_size > len(image) or string_index >= count:
+        raise SystemExit(f"{path}: invalid ELF section table")
+
+    def header_at(i):
+        return struct.unpack_from("<IIQQQQIIQQ", image, offset + i * entry_size)
+
+    strings = header_at(string_index)
+    string_offset, string_size = strings[4:6]
+    if strings[1] != 3 or string_offset + string_size > len(image):
+        raise SystemExit(f"{path}: invalid ELF section string table")
+    names = image[string_offset:string_offset + string_size]
+    sections = []
+    for i in range(count):
+        name_offset, kind, flags, _, file_offset, length, *_ = header_at(i)
+        end = names.find(b"\0", name_offset)
+        if end == -1:
+            raise SystemExit(f"{path}: invalid ELF section name")
+        if names[name_offset:end] == b".text" and kind == 1 and flags & 4:
+            sections.append((file_offset, length))
+    if len(sections) != 1:
+        raise SystemExit(f"{path}: expected exactly one executable .text section")
+    file_offset, length = sections[0]
+    if not 0 <= start < stop <= length or file_offset + length > len(image):
+        raise SystemExit(f"{path}: function is outside .text")
+    return image[file_offset + start:file_offset + stop]
 
 
 def dump_arm64_disassembly(image, start, stop, name, code):
@@ -250,23 +286,35 @@ def main():
             ("arithmetic", FIXTURES / "arithmetic.clvr", "mix", "fun"),
             ("sha256-small-sigma1", sigma, "smallSigma1", "private inline fun"),
         ]
-        for fixture, source, name, prefix in leaves:
+        controls = [
+            ("scalar-licm", control, "invariantLoop", "fun", only(16, "-O2")),
+            ("redis-ascii-lower", redis, "lower", "inline fun", only(8)),
+        ]
+        targets = [(*leaf, only(7), True) for leaf in leaves]
+        targets += [(*case, False) for case in controls]
+        for fixture, source, name, prefix, flags, dual in targets:
             exported = unit / f"{name}-exported.clvr"
             exported.write_text(source.read_text().replace(
                 f"{prefix} {name}(", f"export fun {name}(", 1
             ))
-            flags = only(7)
-            ssa = dump_function(driver, exported, name, flags)
-            if ssa != (FIXTURES / f"{fixture}.post.ssa").read_bytes():
-                raise SystemExit(f"{name}: native build source changed the checked SSA")
-            image, start, stop = build_arm64_leaf(driver, exported, name, flags)
-            code = text_range(image, start, stop)
-            path = FIXTURES / f"{fixture}.arm64.bin"
-            write_or_compare(path, code, options.write, failures)
-            print(f"{fixture} ARM64 {len(code)} bytes SHA-256 {hashlib.sha256(code).hexdigest()}")
-            if options.include_disassembly and fixture != "sha256-small-sigma1":
-                asm = dump_arm64_disassembly(image, start, stop, name, code)
-                write_or_compare(FIXTURES / f"{fixture}.arm64", asm, options.write, failures)
+            before = (FIXTURES / f"{fixture}.pre.ssa").read_bytes()
+            after = (FIXTURES / f"{fixture}.post.ssa").read_bytes()
+            for target in (["a64", "x64"] if dual else ["a64"]):
+                target_flag = ["--target", target]
+                if dump_function(driver, exported, name, [*o0, *target_flag]) != before:
+                    raise SystemExit(f"{name} {target}: -O0 differs from the checked source SSA")
+                if dump_function(driver, exported, name, [*flags, *target_flag]) != after:
+                    raise SystemExit(f"{name} {target}: optimized dump differs from checked SSA")
+                image, start, stop = build_native(driver, exported, name, flags, target)
+                code = (text_range if target == "a64" else elf_text_range)(image, start, stop)
+                arch = "arm64" if target == "a64" else "x64"
+                path = FIXTURES / f"{fixture}.{arch}.bin"
+                write_or_compare(path, code, options.write, failures)
+                print(f"{fixture} {arch} {len(code)} bytes SHA-256 {hashlib.sha256(code).hexdigest()}")
+                if (options.include_disassembly and target == "a64" and
+                    fixture in {"chacha-quarter-round", "arithmetic"}):
+                    asm = dump_arm64_disassembly(image, start, stop, name, code)
+                    write_or_compare(FIXTURES / f"{fixture}.arm64", asm, options.write, failures)
 
     if failures:
         raise SystemExit(f"fixture mismatch: {', '.join(failures)}")

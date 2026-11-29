@@ -26,4 +26,13 @@ elab "natir_dump " relative:str : term => do
   | .ok f => pure (Lean.toExpr f)
   | .error message => throwError "invalid NatIR dump {path}\n{message}"
 
+
+open Lean Elab Term in
+/-- Embed a binary fixture verbatim as a Lean ByteArray literal. -/
+elab "byte_fixture " relative:str : term => do
+  let source := System.FilePath.mk (← readThe Core.Context).fileName
+  let some dir := source.parent | throwError "cannot locate binary fixture directory"
+  let bytes ← IO.FS.readBinFile (dir / relative.getString)
+  pure (mkApp (mkConst ``ByteArray.mk) (toExpr bytes.data))
+
 end NatIR

@@ -1,9 +1,10 @@
 # clever-nat-tv
 
-A standalone Lean 4.34 translation validator for scalar NatIR SSA, with a register-only
-ARM64 machine-code validator. The main NatIR theorem compares final return values, faults, and
-byte memory for all inputs, allowing the two functions to take different numbers of
-internal CFG steps.
+A standalone Lean 4.34 translation validator for scalar NatIR SSA and machine-code slices
+from ARM64 Mach-O and x86-64 ELF64. The NatIR theorem compares final return values,
+faults, and byte memory for all inputs, allowing different numbers of internal CFG steps.
+Three kernels have end-to-end proofs from the same unoptimized NatIR to both architectures.
+Two additional kernels exercise ARM64 branching and looping.
 
 ```lean
 theorem validate_sound {pre post : Function}
@@ -20,9 +21,9 @@ lake build
 
 The build uses Lean's bundled libraries and the checked-in captures. The audit additionally
 uses ripgrep. Run `python3 scripts/capture.py` with the sibling compiler and app checkouts to
-reproduce the NatIR function sections and raw ARM64 byte ranges. The script extracts the
-bytes directly from the compiled Mach-O `__TEXT,__text` section. Add
-`--include-disassembly` to also reproduce the historical LLVM instruction listings.
+reproduce 17 NatIR pairs and eight raw machine-code slices. The capture reads Mach-O
+`__TEXT,__text` and ELF64 `.text` directly. Add `--include-disassembly` to also reproduce
+the historical LLVM instruction listings.
 
 ## NatIR validation
 
@@ -49,28 +50,40 @@ floating point, SIMD, global initialization, and stack layout are outside the mo
 Diagnostic dump parsing checks widths, definitions, branch targets, and phi predecessor
 lists. SSA dominance comes from the compiler's verified input.
 
-## ARM64 machine-code validation
+## Machine-code validation
 
-`ARM64/Decode.lean` groups the raw little-endian bytes into A64 words and decodes the
-instruction fields in Lean. The supported forms are non-flag-setting `ADD` and `SUB`
-(immediate and shifted register), `AND`, `ORR`, and `EOR` (logical immediate and shifted
-register), `EXTR` and the `ROR` alias, the immediate and register forms of `LSL`, `LSR`,
-and `ROR`, `MOVZ`, `MOVN`, `MOVK`, and `RET X30`. Both `W` and `X` forms are
-modeled. A `W` write zeroes the upper half of the corresponding `X` register.
+`natir_pre_to_arm64_bytes_sound` and `natir_pre_to_x64_bytes_sound` compose the optimizer
+and byte-checking proofs. Each target's build produces the same checked `-O0` and optimized
+NatIR for ChaCha20 `qrs2`, arithmetic `mix`, and SHA-256 `smallSigma1`. Lean checks both
+architectures against the common source of each pair.
+
+### ARM64
+
+The decoder reads little-endian A64 words and covers the scalar `W` and `X` forms of
+`ADD`, `SUB`, `AND`, `ORR`, `EOR`, `EXTR` and `ROR`, `LSL`, `LSR`, wide moves, and
+`RET X30`. The control model adds `CMP`, `B`, comparison-based `B.cond`, and
+`CBZ`/`CBNZ`. Signed PC-relative destinations stay inside the byte slice. The terminating
+path checker proves the compiled four-iteration `invariantLoop` and Redis's ASCII
+`lower` routine preserve the original NatIR observations.
 [Arm A64 encoding reference](https://support.arm.com/documentation/ddi0602/2023-12/Index-by-Encoding)
 
-`validate_arm64_bytes_sound` proves the decoded leaf agrees with the optimized NatIR.
-`natir_pre_to_arm64_bytes_sound` composes that proof with `validate_sound` and equates
-the original NatIR's terminal observations with execution of the exact byte sequence.
-The three kernel-checked examples are the paired ChaCha20 quarter-rounds, the arithmetic
-kernel, and SHA-256 `smallSigma1`.
+### x86-64
 
-The leaf model uses the compiler's internal integer calling convention with arguments in
-`x0..x7`, results in `x0..x15`, and arbitrary incoming scratch registers. It covers
-register-only code with a final return. Stack-pointer operands, flags, other control flow,
-memory instructions, linking, and platform execution are outside its scope. The compiler
-map and capture script establish where the bytes came from. The byte proofs start with
-those exact bytes and run the Lean decoder without disassembler input.
+The variable-length decoder covers an optional REX prefix, register and immediate
+`MOV`, `ADD`, `SUB`, `XOR`, `OR`, `AND`, `SHL`, `SHR`, `ROL`, `ROR`, address-only
+`LEA` with ModR/M and SIB, and near `RET`. A 32-bit register write clears the upper
+half. The ChaCha20 function also uses `PUSH`/`POP`, frame-pointer setup, and 64-bit
+private stack loads and stores. The checker tracks aligned slots within a 4 KiB
+frame below the entry RSP, verifies RSP restoration before return, and compares the
+callee-saved registers against their entry values. The ABI is the compiler's internal
+SysV-derived convention, including its `r10`/`r11` argument extension and multi-register
+tuple returns. [Intel instruction-set reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
+
+The compiler map and container parser establish the provenance of each slice. Proofs
+start from the exact bytes and use the Lean decoders. The x86-64 validator covers
+straight-line functions with private stack traffic. ARM64 control replay covers
+memory-free runs within its instruction budget. General application memory accesses,
+calls, relocation, and executable loading are outside the native models.
 [Pass deltas, provenance, and proof audit](RECEIPTS.md)
 
 Released under the MIT license. [LICENSE](LICENSE)

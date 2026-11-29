@@ -1,5 +1,7 @@
 import NatIR.Arm64Fixture
 import ARM64.Fixture
+import ARM64.ControlValidation
+import X64.Validator
 
 namespace NatIR.RealPasses
 
@@ -138,6 +140,52 @@ theorem chacha_quarter_round_to_arm64_bytes : Arm64.TranslationEquiv chachaPre c
 theorem sha256_small_sigma1_to_arm64_bytes :
     Arm64.TranslationEquiv sha256SmallSigma1Pre sha256SmallSigma1Bytes :=
   Arm64.natir_pre_to_arm64_bytes_sound (post := sha256SmallSigma1Post)
+    (by decide +kernel) (by decide +kernel)
+
+
+def arithmeticX64Bytes := byte_fixture "../fixtures/arithmetic.x64.bin"
+def chachaX64Bytes := byte_fixture "../fixtures/chacha-quarter-round.x64.bin"
+def sha256SmallSigma1X64Bytes := byte_fixture "../fixtures/sha256-small-sigma1.x64.bin"
+
+theorem arithmetic_to_x64_bytes : X64.TranslationEquiv arithmeticPre arithmeticX64Bytes :=
+  X64.natir_pre_to_x64_bytes_sound (post := arithmeticPost)
+    (by decide +kernel) (by decide +kernel)
+
+theorem chacha_quarter_round_to_x64_bytes : X64.TranslationEquiv chachaPre chachaX64Bytes :=
+  X64.natir_pre_to_x64_bytes_sound (post := chachaPost)
+    (by decide +kernel) (by decide +kernel)
+
+theorem sha256_small_sigma1_to_x64_bytes :
+    X64.TranslationEquiv sha256SmallSigma1Pre sha256SmallSigma1X64Bytes :=
+  X64.natir_pre_to_x64_bytes_sound (post := sha256SmallSigma1Post)
+    (by decide +kernel) (by decide +kernel)
+
+theorem arithmetic_dual_arch :
+    Arm64.TranslationEquiv arithmeticPre arithmeticBytes ∧
+    X64.TranslationEquiv arithmeticPre arithmeticX64Bytes :=
+  ⟨arithmetic_to_arm64_bytes, arithmetic_to_x64_bytes⟩
+
+theorem chacha_quarter_round_dual_arch :
+    Arm64.TranslationEquiv chachaPre chachaBytes ∧
+    X64.TranslationEquiv chachaPre chachaX64Bytes :=
+  ⟨chacha_quarter_round_to_arm64_bytes, chacha_quarter_round_to_x64_bytes⟩
+
+theorem sha256_small_sigma1_dual_arch :
+    Arm64.TranslationEquiv sha256SmallSigma1Pre sha256SmallSigma1Bytes ∧
+    X64.TranslationEquiv sha256SmallSigma1Pre sha256SmallSigma1X64Bytes :=
+  ⟨sha256_small_sigma1_to_arm64_bytes, sha256_small_sigma1_to_x64_bytes⟩
+
+def scalarLicmArm64Bytes := byte_fixture "../fixtures/scalar-licm.arm64.bin"
+def redisAsciiLowerArm64Bytes := byte_fixture "../fixtures/redis-ascii-lower.arm64.bin"
+
+theorem scalar_licm_to_arm64_bytes :
+    Arm64.ControlTranslationEquiv scalarLicmPre scalarLicmArm64Bytes :=
+  Arm64.natir_pre_to_arm64_control_bytes_sound (post := scalarLicmPost)
+    (by decide +kernel) (by decide +kernel)
+
+theorem redis_ascii_lower_to_arm64_bytes :
+    Arm64.ControlTranslationEquiv redisAsciiLowerPre redisAsciiLowerArm64Bytes :=
+  Arm64.natir_pre_to_arm64_control_bytes_sound (post := redisAsciiLowerPost)
     (by decide +kernel) (by decide +kernel)
 
 end NatIR.RealPasses

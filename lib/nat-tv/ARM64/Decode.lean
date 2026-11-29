@@ -43,6 +43,18 @@ private def logicalMask (size : Size) (n immr imms : Nat) : Option Word := do
         (fun bits i => bits ||| (element <<< (i * elementWidth))) 0
       some (BitVec.ofNat 64 repeated)
 
+/-- Branch immediates are signed offsets in instruction words from the branch's PC. -/
+private def signedOffset (bits value : Nat) : Int :=
+  if value < 2 ^ (bits - 1) then Int.ofNat value else Int.ofNat value - Int.ofNat (2 ^ bits)
+
+private def decodeCondition : Nat → Option Cmp
+  | 0 => some .eq | 1 => some .ne
+  | 2 => some .uge | 3 => some .ult
+  | 8 => some .ugt | 9 => some .ule
+  | 10 => some .sge | 11 => some .slt
+  | 12 => some .sgt | 13 => some .sle
+  | _ => none
+
 /-- Decode a single A64 word. Opcode masks fix the instruction-class bits, including
 the flag-setting and inverted-operand bits where those variants are outside this AST. -/
 def decodeWord (word : UInt32) : Option Instr := do
@@ -61,6 +73,18 @@ def decodeWord (word : UInt32) : Option Instr := do
   if word == 0xd65f03c0 then
     -- The leaf ABI returns through X30.
     some .ret
+  else if matchesOpcode word 0xfc000000 0x14000000 then
+    some (.branch (signedOffset 26 (field word 0 26)))
+  else if matchesOpcode word 0xff000010 0x54000000 then
+    some (.bcond (← decodeCondition (field word 0 4)) (signedOffset 19 (field word 5 19)))
+  else if matchesOpcode word 0x7e000000 0x34000000 then
+    some (.cbz size rd (field word 24 1 == 1) (signedOffset 19 (field word 5 19)))
+  else if matchesOpcode word 0x7f80001f 0x7100001f then
+    if rn == 31 then none
+    else some (.cmp size rn (.imm (BitVec.ofNat 64 (field word 10 12 <<< (12 * n)))))
+  else if matchesOpcode word 0x7f20001f 0x6b00001f then
+    if shift == 3 || imm6 ≥ w then none
+    else some (.cmp size rn (shifted shift rm imm6))
   else if matchesOpcode word 0x3f800000 0x11000000 then
     -- ADD/SUB (immediate) treats register 31 as SP for both fields.
     if rd == 31 || rn == 31 then none

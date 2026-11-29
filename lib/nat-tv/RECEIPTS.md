@@ -35,35 +35,51 @@ iterations, while the existing block checker still covers matching cyclic graphs
 Copy propagation is modeled by symbolic substitution across edges and phi bindings. The
 captured compiler pairs exercise that substitution without a standalone `copy` pass receipt.
 
-## ARM64 machine-code validation
+## Dual-architecture machine-code validation
 
-All three images were built with `clever-nat build --target a64 -O1 --passes 7 --verify --map`.
-The capture exports the leaf, checks that the exported source emits the same optimized
-diagnostic NatIR, then uses adjacent symbols in the compiler's map to identify the byte
-range. The Python capture copies that range directly from Mach-O `__TEXT,__text`.
+The three shared kernels use `clever-nat build --target a64|x64 -O1 --passes 7 --verify
+--map`. Both targets' exported source is checked against the same `-O0` and optimized
+diagnostic SSA. The capture script slices Mach-O `__TEXT,__text` by VM address and
+ELF64 `.text` by section-relative offset, using the next function in the compiler
+map as the boundary. The proofs compare every result word, including all eight
+ChaCha20 outputs. The SHA-256 machine-code proofs cover the schedule helper.
 
-| Function | Bytes | A64 words | SHA-256 of the byte fixture |
-| --- | ---: | ---: | --- |
-| ChaCha20 `qrs2` | 100 | 25 | `67d09d441ac2ad93cb7f75451990fc658f76e63e743bd9183b03e889c5bf515b` |
-| `mix` | 24 | 6 | `79c94bd10ec2c3feba0a99f627a537542773bad7235ef6e00a32f4d77f5fe973` |
-| SHA-256 `smallSigma1` | 24 | 6 | `f863904c4671148e08b163e3ab6e36585c980a0468ec21ea730ebb4fa25062ca` |
+| Function | Target | Bytes | SHA-256 of the byte fixture |
+| --- | --- | ---: | --- |
+| ChaCha20 `qrs2` | ARM64 | 100 | `67d09d441ac2ad93cb7f75451990fc658f76e63e743bd9183b03e889c5bf515b` |
+| ChaCha20 `qrs2` | x86-64 | 160 | `c4fbaf6ab0f730461eb70a273f45208a54d3321d8c6376f7962bc4dcb0cbb841` |
+| `mix` | ARM64 | 24 | `79c94bd10ec2c3feba0a99f627a537542773bad7235ef6e00a32f4d77f5fe973` |
+| `mix` | x86-64 | 16 | `a6997c5af8542ef67a242c4abea31dad23917a40ac1b12da953683731cc0722d` |
+| SHA-256 `smallSigma1` | ARM64 | 24 | `f863904c4671148e08b163e3ab6e36585c980a0468ec21ea730ebb4fa25062ca` |
+| SHA-256 `smallSigma1` | x86-64 | 32 | `f4e0504991c06cd2a14d5ba451784f2b607b6bf7feb5b72fb821cd13806d2ee7` |
 
-Lean decodes these bytes and checks the optimizer and lowering witnesses from the unoptimized
-SSA. The proofs compare every result word, including all eight ChaCha20 outputs. The
-17 optimizer pairs include the full SHA-256 compression proofs from the prior waves.
-The SHA-256 byte proof is for the schedule helper.
+The x86-64 ranges include 11 bytes of `INT3` padding after the ChaCha20 return and seven
+after the SHA-256 helper's return. The decoder checks those suffix bytes after decoding
+the final `RET`. The ChaCha20 checker covers the 24-byte frame, including the pushed RBP
+and the RBX and R12 save/restore slots. The model assumes private writable stack storage
+and observes caller-visible results, unchanged application memory, and callee-saved registers.
+The first six integer argument registers and the preserved register set follow SysV AMD64.
+The eight-argument and eight-result ChaCha20 case uses `clever-nat`'s internal extensions.
 
-The framing proof establishes that decoding consumes exactly four bytes per instruction.
-The audit tests reserved encodings, a truncated word, reversed byte order, and valid bytes
-that change the arithmetic leaf's `LSL` to `LSR`. It also checks representative assembler
-words and the register semantics of `EXTR`, `MOVN`, `MOVZ`, and `MOVK`.
+## ARM64 control flow
 
-The capture script and compiler map are the provenance boundary. The theorem starts at the
-byte slice and the parsed NatIR, with no premise about LLVM's reading of the machine words.
-The older two assembly fixtures remain available for regression checks.
-`python3 scripts/capture.py --include-disassembly` compares those listings and checks that
-their displayed machine words serialize to exactly the same bytes. LLVM 21.0.0 was used
-for that optional comparison.
+| Function | Build flags | Bytes | SHA-256 of the byte fixture |
+| --- | --- | ---: | --- |
+| `invariantLoop` | `-O2 --passes 16` | 40 | `d5c75c5f8b39352558f36f16afad243bb8070386b2a9d59b99fad0c15a082ddf` |
+| Redis `lower` | `-O1 --passes 8` | 28 | `745dbfd47b2360abd1227e432acbae7e933b7eb5630b62ccf37942508dba3e54` |
+
+The loop contains a signed backward `B` and a `CMP`/`B.HS` exit. Its saved baseline
+`-O2 --passes 0` dump is byte-identical to its `-O0` dump, as the capture checks.
+The Redis routine branches on the two ASCII range comparisons. The checker replays
+all symbolic paths with a budget of at least 128 machine instructions and proves that
+each accepted path terminates within that budget.
+
+Container parsing and the compiler map establish the byte provenance. Both proofs use
+Lean decoders. The optional `--include-disassembly` audit also reproduces the older two
+ARM64 listings with Apple LLVM 21.0.0 and compares the displayed words to the raw bytes.
+The regression suite checks truncated and unsupported encodings, signed branch
+displacements, W-register `CBZ`, a valid arithmetic shift mutation, and rejection of an
+x86-64 epilogue that restores the wrong register.
 
 ## Source provenance
 
@@ -93,21 +109,28 @@ for that optional comparison.
 
 Lean 4.34.0 commit `293d5d0c0c3f3dded4688b3ccd6a33939ac5102b` checks the fixture witnesses
 with `decide +kernel`. `scripts/check.sh` builds the package, searches the Lean sources for
-unchecked proof markers, prints the transitive axiom sets, and checks the declared
-dependencies of all 2,114 imported NatIR and ARM64 declarations.
-
-| Printed declarations | Axioms |
-| --- | --- |
-| `validate_sound`, `validate_blocks_prefix`, `validate_flow_sound`, `validate_flow_at_sound`, `validate_dumps_sound`, `validate_arm64_sound`, `validate_arm64_bytes_sound`, `natir_pre_to_arm64_bytes_sound`, all 22 fixture theorems, and the other printed simulation theorems | `propext`, `Classical.choice`, `Quot.sound` |
-| `SymExpr.eval_lift`, `wordLE_toNat` | `propext`, `Quot.sound` |
-| `runCFG_map`, `runCFG_stable`, `decodeBytes_size` | `propext` |
+unchecked proof markers and machine-specific home paths, prints the transitive axiom
+sets, and audits 2,554 declarations in NatIR, ARM64, and X64. Every end-to-end theorem
+uses only `propext`, `Classical.choice`, and `Quot.sound`.
 
 The audit printed these end-to-end entries.
 
 ```text
 'NatIR.Arm64.validate_arm64_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
 'NatIR.Arm64.natir_pre_to_arm64_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.Arm64.validate_arm64_control_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.Arm64.natir_pre_to_arm64_control_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.X64.validate_x64_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.X64.natir_pre_to_x64_bytes_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
 'NatIR.RealPasses.arithmetic_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
 'NatIR.RealPasses.chacha_quarter_round_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
 'NatIR.RealPasses.sha256_small_sigma1_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.arithmetic_to_x64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.chacha_quarter_round_to_x64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.sha256_small_sigma1_to_x64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.arithmetic_dual_arch' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.chacha_quarter_round_dual_arch' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.sha256_small_sigma1_dual_arch' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.scalar_licm_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
+'NatIR.RealPasses.redis_ascii_lower_to_arm64_bytes' depends on axioms: [propext, Classical.choice, Quot.sound]
 ```
