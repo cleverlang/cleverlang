@@ -95,6 +95,7 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
     this.predLists(f, c)
     val bs = this.blocksOf(f)
     var dirty = Buf<U8>.zeros(this.nLocB(f))
+    val uses = this.useCounts(f)
     var fw = this.fwdNew(f)
     var k = 0u64
     while (k < bs.len) {
@@ -104,8 +105,11 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
           dirty[this.lb(this.iB[t.toU64()].toU64())] == 0u8 && dirty[this.lb(this.iC[t.toU64()].toU64())] == 0u8) {
         val x = this.iB[t.toU64()]
         val y = this.iC[t.toU64()]
-        val jx = this.forwardOf(x)
-        val jy = this.forwardOf(y)
+        // thread short-circuit boolean && / || feeding a cbr instead of if-converting to cset/csel
+        val threaded = x != y && (this.threadBoolEdge(b, t, x, 0u64, c, uses, dirty, fw) || this.threadBoolEdge(b, t, y, 1u64, c, uses, dirty, fw))
+        if (threaded) { n = n + 1u64; again = true }
+        val jx = if (threaded) NONE else this.forwardOf(x)
+        val jy = if (threaded) NONE else this.forwardOf(y)
         // the join reached from each side (a side may be the join itself)
         var j = NONE
         var px = NONE
@@ -123,7 +127,8 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
           px = x
           py = y
         }
-        if (j != NONE && j != b && dirty[this.lb(j.toU64())] == 0u8 && c.pCnt[this.lb(j.toU64())] == 2u32) {
+        if (j != NONE && j != b && dirty[this.lb(j.toU64())] == 0u8 && c.pCnt[this.lb(j.toU64())] == 2u32 &&
+            (px == b || c.pCnt[this.lb(px.toU64())] == 1u32) && (py == b || c.pCnt[this.lb(py.toU64())] == 1u32)) {
           // every phi of j: [px: vt], [py: vf] -> select(c, vt, vf) in b
           var ok = true
           var q = this.bFirst[j.toU64()]
@@ -176,6 +181,47 @@ partial fun M.ifConvert(&mut this, f: U32): U64 {
     if (again) { this.removeUnreachable(f) }
   }
   n
+}
+
+// thread edge b -> sj (true side = 0, false = 1) past a single-phi i1 branch block sj
+partial fun M.threadBoolEdge(&mut this, b: U32, t: U32, sj: U32, side: U64, c: &Cfg, uses: &Buf<U32>, dirty: &mut Buf<U8>, fw: &mut Buf<U32>): Bool {
+  if (sj == b || c.pCnt[this.lb(sj.toU64())] != 2u32) { return false }
+  val q = this.bFirst[sj.toU64()]
+  if (q == NONE || this.iOp[q.toU64()] != O_PHI || this.iTy[q.toU64()] != T_I1 ||
+      this.listLen(this.iX[q.toU64()]) != 4u64 || uses[this.li(q.toU64())] != 1u32) { return false }
+  val n1 = this.iNext[q.toU64()]; val jl = this.bLast[sj.toU64()]
+  val flip = n1 != NONE && this.iOp[n1.toU64()] == O_XOR && this.iA[n1.toU64()] == q &&
+      this.isC(this.iB[n1.toU64()]) && (this.cv(this.iB[n1.toU64()]) & 1u64) == 1u64 &&
+      uses[this.li(n1.toU64())] == 1u32 && this.iNext[n1.toU64()] == jl
+  if (jl == NONE || this.iOp[jl.toU64()] != O_CBR || this.iA[jl.toU64()] != (if (flip) n1 else q) || (!flip && n1 != jl)) { return false }
+  val ql = this.iX[q.toU64()]
+  var bv = NONE; var ov = NONE; var op = NONE
+  for (r in 0u64 until 2u64) {
+    val pb = this.listAt(ql, 2u64 * r); val pv = this.listAt(ql, 2u64 * r + 1u64)
+    if (pb == b) { bv = pv } else { op = pb; ov = pv }
+  }
+  if (bv == NONE || op == NONE || op == sj) { return false }
+  val kval = if (bv == this.iA[t.toU64()]) (1u64 - side) else if (this.isC(bv)) (if (this.cv(bv) != 0u64) 1u64 else 0u64) else 2u64
+  if (kval > 1u64) { return false }
+  val tgt = if (if (flip) (kval == 0u64) else (kval == 1u64)) this.iB[jl.toU64()] else this.iC[jl.toU64()]
+  if (tgt == sj || tgt == b || dirty[this.lb(tgt.toU64())] != 0u8) { return false }
+  val tf = this.bFirst[tgt.toU64()]
+  if (tf != NONE && this.iOp[tf.toU64()] == O_PHI) {
+    for (pr in 0u64 until c.pCnt[this.lb(tgt.toU64())].toU64()) {
+      if (c.preds[(c.pStart[this.lb(tgt.toU64())] + pr.truncU32()).toU64()] == b) { return false }
+    }
+    var tp = tf
+    while (tp != NONE && this.iOp[tp.toU64()] == O_PHI) {
+      val tl = this.iX[tp.toU64()]; var items = Buf<U32>()
+      for (r in 0u64 until this.listLen(tl)) { items.push(this.listAt(tl, r)) }
+      items.push(b); items.push(this.phiIn(tp, sj))
+      val nl = this.newList(items); this.iX[tp.toU64()] = nl; tp = this.iNext[tp.toU64()]
+    }
+  }
+  if (side == 0u64) { this.iB[t.toU64()] = tgt } else { this.iC[t.toU64()] = tgt }
+  this.fwdSet(fw, q, this.fwdGet(fw, ov)); this.remove(q)
+  dirty[this.lb(b.toU64())] = 1u8; dirty[this.lb(sj.toU64())] = 1u8; dirty[this.lb(tgt.toU64())] = 1u8; dirty[this.lb(op.toU64())] = 1u8
+  true
 }
 
 // the target of a block that only jumps, possibly after a few cheap pure instructions that may

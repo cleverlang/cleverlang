@@ -136,6 +136,60 @@ partial fun M.phiDecreasing(&this, hi: U32, bound: U32, mid: U32): Bool {
   false
 }
 
+partial fun M.strictDom(&this, c: &Cfg, a: U32, b: U32): Bool {
+  if (a == NONE || b == NONE || a == b) { return false }
+  var cur = b
+  for (s in 0u64 until 256u64) {
+    val d = c.idom[this.lb(cur.toU64())]
+    if (d == a) { return true } else if (d == NONE || d == cur) { return false }
+    cur = d
+  }
+  false
+}
+
+partial fun M.phiIn(&this, p: U32, pred: U32): U32 {
+  val l = this.iX[p.toU64()]
+  for (r in 0u64 until this.listLen(l) / 2u64) { if (this.listAt(l, 2u64 * r) == pred) { return this.listAt(l, 2u64 * r + 1u64) } }
+  NONE
+}
+
+// is a TR_MEASURE check `seen & (m >= prevM)` provably false because m strictly decreases each iteration?
+partial fun M.measureDecreasing(&this, c: &Cfg, fa: &Facts, b: U32, cond: U32): Bool {
+  val ci = cond.toU64()
+  if (this.iOp[ci] != O_AND) { return false }
+  var seen = this.iA[ci]; var cmp = this.iB[ci]
+  if (this.iOp[seen.toU64()] == O_ICMP) { val t = seen; seen = cmp; cmp = t }
+  val si = seen.toU64(); val cmpi = cmp.toU64()
+  if (this.iOp[si] != O_PHI || this.iOp[cmpi] != O_ICMP || this.iImm[cmpi] != CC_UGE) { return false }
+  val m = this.iA[cmpi]; val prevM = this.iB[cmpi]; val pi = prevM.toU64(); val h = this.iBlk[si]
+  if (this.iOp[pi] != O_PHI || this.iBlk[pi] != h || this.listLen(this.iX[si]) != 4u64 || this.listLen(this.iX[pi]) != 4u64) { return false }
+  var pre = NONE; var latch = NONE
+  for (r in 0u64 until 2u64) {
+    val pb = this.listAt(this.iX[si], 2u64 * r); val pv = this.listAt(this.iX[si], 2u64 * r + 1u64)
+    if (this.isC(pv) && this.cv(pv) == 0u64) { pre = pb } else if (this.isC(pv) && this.cv(pv) == 1u64) { latch = pb }
+  }
+  if (pre == NONE || latch == NONE || pre == latch || this.phiIn(prevM, latch) != m) { return false }
+  val mi = m.toU64()
+  if (this.iOp[mi] == O_PHI && this.iBlk[mi] == h && this.listLen(this.iX[mi]) == 4u64) {
+    val u = this.phiIn(m, latch)
+    if (u != NONE && this.iOp[u.toU64()] == O_SUB && this.iA[u.toU64()] == m &&
+        this.isC(this.iB[u.toU64()]) && this.cv(this.iB[u.toU64()]) == 1u64 && this.factNotBelowConst(fa, m, 1u64)) { return true }
+  }
+  if (this.iOp[mi] == O_SUB && this.iBlk[mi] == b) {
+    val n = this.iA[mi]; val iv = this.iB[mi]; val ivi = iv.toU64()
+    val u = if (this.iOp[ivi] == O_PHI && this.iBlk[ivi] == h && this.listLen(this.iX[ivi]) == 4u64 &&
+        (this.isC(n) || this.strictDom(c, this.iBlk[n.toU64()], h))) this.phiIn(iv, latch) else NONE
+    if (u != NONE && this.iOp[u.toU64()] == O_ADD) {
+      val ua = this.iA[u.toU64()]; val ub = this.iB[u.toU64()]
+      if ((ua == iv && this.isC(ub) && this.cv(ub) == 1u64) || (ub == iv && this.isC(ua) && this.cv(ua) == 1u64)) {
+        var k = this.factHeadP(fa, iv)
+        while (k != NONE) { if (fa.fq[k.toU64()] == n && fa.fs[k.toU64()] == 1u8) { return true }; k = fa.nP[k.toU64()] }
+      }
+    }
+  }
+  false
+}
+
 partial fun M.factsElim(&mut this, f: U32): U64 {
   var c = newCfg()
   this.computeCfg(f, c)
@@ -351,6 +405,9 @@ partial fun M.factsElim(&mut this, f: U32): U64 {
             // after `trapif (x < y)`: y <= x
             this.factAdd(fa, y, x, 0u8)
           }
+        } else if (this.iOp[ii] == O_TRAPIF && this.iImm[ii] == TR_MEASURE && this.measureDecreasing(c, fa, b, this.iA[ii])) {
+          this.remove(i)
+          removed = removed + 1u64
         }
         i = nx
       }

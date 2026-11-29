@@ -307,21 +307,31 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
     var ii = mf.bStart[b].toU64()
     val bend = mf.bEnd[b].toU64()
     while (ii < bend) {
-      // pair adjacent 16-byte vector loads/stores [rn, off] + [rn, off+16] into LDP/STP Q
+      // pair adjacent 16-byte vector or 8-byte scalar loads/stores into LDP/STP Q or X
       val op1 = mf.mOp[ii]
+      val ax1 = mf.mAux[ii]
       var paired = false
-      if ((op1 == A_LDR || op1 == A_STR) && mf.mAux[ii] == 12u64 && ii + 1u64 < bend) {
-        val op2 = mf.mOp[ii + 1u64]
-        if (op2 == op1 && mf.mAux[ii + 1u64] == 12u64) {
+      if ((op1 == A_LDR || op1 == A_STR) && (ax1 == 12u64 || ax1 == 3u64) && ii + 1u64 < bend) {
+        if (mf.mOp[ii + 1u64] == op1 && mf.mAux[ii + 1u64] == ax1) {
+          val isQ = ax1 == 12u64
+          val step = if (isQ) 16u64 else 8u64
+          val maxO = if (isQ) 1008u64 else 504u64
+          val sh = if (isQ) 4u64 else 3u64
           val rn1 = if (op1 == A_LDR) hw(mf.mA[ii]) else hw(mf.mB[ii])
           val rn2 = if (op1 == A_LDR) hw(mf.mA[ii + 1u64]) else hw(mf.mB[ii + 1u64])
           val imm1 = mf.mImm[ii]
           val imm2 = mf.mImm[ii + 1u64]
           val rt1 = if (op1 == A_LDR) hw(mf.mD[ii]) else hw(mf.mA[ii])
           val rt2 = if (op1 == A_LDR) hw(mf.mD[ii + 1u64]) else hw(mf.mA[ii + 1u64])
-          if (rn1 == rn2 && imm2 == imm1 + 16u64 && (imm1 & 15u64) == 0u64 && imm1 <= 1008u64 && (op1 == A_STR || rt1 != rt2)) {
-            val imm7 = (imm1 >> 4u64).truncU32()
-            o.w32(if (op1 == A_LDR) encLdpQOff(rt1, rt2, rn1, imm7) else encStpQOff(rt1, rt2, rn1, imm7))
+          val fwdP = imm2 == imm1 + step && (imm1 & (step - 1u64)) == 0u64 && imm1 <= maxO
+          val revP = imm1 == imm2 + step && (imm2 & (step - 1u64)) == 0u64 && imm2 <= maxO
+          if (rn1 == rn2 && (fwdP || revP) && (op1 == A_STR || (rt1 != rt2 && (isQ || rt1 != rn1)))) {
+            val lo = if (fwdP) imm1 else imm2
+            val p1 = if (fwdP) rt1 else rt2
+            val p2 = if (fwdP) rt2 else rt1
+            val imm7 = (lo >> sh).truncU32()
+            if (isQ) { o.w32(if (op1 == A_LDR) encLdpQOff(p1, p2, rn1, imm7) else encStpQOff(p1, p2, rn1, imm7)) }
+            else { o.w32(if (op1 == A_LDR) encLdpOff(p1, p2, rn1, imm7) else encStpOff(p1, p2, rn1, imm7)) }
             ii = ii + 2u64
             paired = true
           }
@@ -475,7 +485,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     return
   }
   if (op == A_CMP) { o.w32(encSubsReg(sf, 31u32, ra, rb)); return }
-  if (op == A_CMPI) { o.w32(encSubsImm(sf, 31u32, ra, imm.truncU32(), ((aux >> 1u64) & 1u64).truncU32())); return }
+  if (op == A_CMPI) { val sh = ((aux >> 1u64) & 1u64).truncU32(); o.w32(if ((aux & 4u64) != 0u64) encAddsImm(sf, 31u32, ra, imm.truncU32(), sh) else encSubsImm(sf, 31u32, ra, imm.truncU32(), sh)); return }
   if (op == A_CSET) { o.w32(encCset(0u32, rd, imm.truncU32())); return }
   if (op == A_CSEL) { o.w32(encCsel(sf, rd, ra, rb, imm.truncU32())); return }
   if (op == A_CSINC) { o.w32(encCsinc(sf, rd, ra, rb, imm.truncU32())); return }

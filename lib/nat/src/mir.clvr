@@ -517,6 +517,7 @@ partial fun Mf.coalesce(&mut this, g: &mut Ig): U64 {
         if (this.vNoSpill[b.toU64()] == 1u8 && a >= RG_FIRSTV) { this.vNoSpill[a.toU64()] = 1u8 }
         // a remat value merged with something else is no longer a plain constant
         this.vRemat[a.toU64()] = 0u8
+        this.vRemat[b.toU64()] = 0u8
         merged = merged + 1u64
         changed = true
       }
@@ -702,9 +703,10 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
   var repSlot = Buf<U32>()
   for (v in 0u64 until nv0) { repSlot.push(NONE) }
   for (k in 0u64 until spilled.len) {
-    val slot = this.regs[MR_NSPILL]
-    this.regs[MR_NSPILL] = slot + 1u64
-    repSlot[spilled[k].toU64()] = slot.truncU32()
+    val sr = spilled[k].toU64()
+    if (this.vRemat[sr] == 1u8) { repSlot[sr] = 0xFFFFFFFEu32 } else {
+      val slot = this.regs[MR_NSPILL]; this.regs[MR_NSPILL] = slot + 1u64; repSlot[sr] = slot.truncU32()
+    }
   }
   // every register coalesced into a spilled representative spills with it
   for (v in 64u64 until nv0) {
@@ -757,8 +759,11 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
       }
       var storeD = NONE
       var storeOrig = NONE
+      var skipRematDef = false
       if (rd != NONE && rd.toU64() < nv0 && isSp[rd.toU64()] == 1u8) {
-        if (usesD) {
+        if (this.vRemat[rd.toU64()] == 1u8 && s == SH_DEF && this.mOp[i] == this.vRematOp[rd.toU64()] && ra == NONE && rb == NONE && rc == NONE) {
+          skipRematDef = true
+        } else if (usesD) {
           val t = this.reload(rd, slotOf[rd.toU64()].toU64(), op, sh, d, a, b, c, im, ax)
           storeOrig = rd
           rd = t
@@ -780,14 +785,16 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
         rc = t
         storeC = t
       }
-      op.push(this.mOp[i])
-      sh.push(s)
-      d.push(rd)
-      a.push(ra)
-      b.push(rb)
-      c.push(rc)
-      im.push(this.mImm[i])
-      ax.push(this.mAux[i])
+      if (!skipRematDef) {
+        op.push(this.mOp[i])
+        sh.push(s)
+        d.push(rd)
+        a.push(ra)
+        b.push(rb)
+        c.push(rc)
+        im.push(this.mImm[i])
+        ax.push(this.mAux[i])
+      }
       if (storeD != NONE) {
         val cl = this.vClass[storeD.toU64()]
         op.push((if (cl == 0u8) this.regs[MR_STOREOP] else this.regs[MR_FSTOREOP]).truncU8())

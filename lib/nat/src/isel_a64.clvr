@@ -360,7 +360,9 @@ partial fun immForm(m: &M, u: U32, pos: U64): Bool {
   if (op == O_ICMP) {
     val ot = m.iTy[a.toU64()]
     if (isFltTy(ot)) { return false }
-    return addImmOk(cv) || cv == 0u64
+    val tm = tyMask(ot)
+    val neg = (0u64 -% cv) & tm
+    return addImmOk(cv & tm) || ((ot == T_I32 || ot == T_I64) && neg > 0u64 && addImmOk(neg))
   }
   if (op == O_STORE && pos == 0u64) { return cv == 0u64 && !isFltTy(m.iTy[a.toU64()]) && !isVecTy(m.iTy[a.toU64()]) }
   if (op == O_TRAPIF || op == O_CBR) { return true }
@@ -684,11 +686,18 @@ partial fun Isel.emitCmp(&mut this, m: &M, mf: &mut Mf, a: U32, b: U32, cc0: U64
   val sf = if (t == T_I64) 1u64 else 0u64
   var rx = this.reg(m, mf, x)
   if (signed && (t == T_I8 || t == T_I16)) { rx = this.sext(mf, rx, t) }
-  if (this.isConst(m, y) && this.cval(m, y) < 4096u64 && !(signed && (t == T_I8 || t == T_I16) && this.cval(m, y) >= (1u64 << (tyBits(t) - 1u64)))) {
-    val c = this.cval(m, y)
-    // imm12, or imm12 << 12 (aux bit 1)
-    val z = if (c >= 4096u64) this.e(mf, A_CMPI, NONE, rx, NONE, c >> 12u64, sf | 2u64) else this.e(mf, A_CMPI, NONE, rx, NONE, c, sf)
-    return a64cc(cc)
+  if (this.isConst(m, y)) {
+    val tm = tyMask(t)
+    val c = this.cval(m, y) & tm
+    val neg = (0u64 -% c) & tm
+    if (addImmOk(c) && !(signed && (t == T_I8 || t == T_I16) && c >= (1u64 << (tyBits(t) - 1u64)))) {
+      val z = if (c >= 4096u64) this.e(mf, A_CMPI, NONE, rx, NONE, c >> 12u64, sf | 2u64) else this.e(mf, A_CMPI, NONE, rx, NONE, c, sf)
+      return a64cc(cc)
+    }
+    if ((t == T_I32 || t == T_I64) && neg > 0u64 && addImmOk(neg)) {
+      val z = if (neg >= 4096u64) this.e(mf, A_CMPI, NONE, rx, NONE, neg >> 12u64, sf | 6u64) else this.e(mf, A_CMPI, NONE, rx, NONE, neg, sf | 4u64)
+      return a64cc(cc)
+    }
   }
   var ry = this.reg(m, mf, y)
   if (signed && (t == T_I8 || t == T_I16)) { ry = this.sext(mf, ry, t) }
@@ -948,6 +957,7 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (op == O_SLOTADDR) {
     val __h7 = this.reg(m, mf, i)
     val z = this.e(mf, A_SLOTADDR, __h7, NONE, NONE, m.iImm[ii], 0u64)
+    if (__h7 >= RG_FIRSTV) { mf.vRemat[__h7.toU64()] = 1u8; mf.vRematOp[__h7.toU64()] = A_SLOTADDR; mf.vRematImm[__h7.toU64()] = m.iImm[ii] }
     return
   }
   if (op == O_COPY) {
