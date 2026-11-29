@@ -29,11 +29,12 @@ fun __rt_class_size(c: U64): U64 = if (c < 16) (c +% 1) << 6 else (1u64 << (c -%
 fun __rt_big_size(n: U64): U64 = (n +% 16383) & 0xFFFFFFFFFFFFC000u64
 
 fun __rt_account(sz: U64) {
-  val used = __peek64(__global(5)) +% sz
-  val lim = __peek64(__global(6))
+  val g = __global(0)
+  val used = __peek64(g +% 40) +% sz
+  val lim = __peek64(g +% 48)
   if (lim != 0 && used > lim) { __rt_trap(10) }
-  __poke64(__global(5), used)
-  if (used > __peek64(__global(7))) { __poke64(__global(7), used) }
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
 }
 
 // a fresh (zero) block of sz bytes (a multiple of 64) from the arena
@@ -52,25 +53,16 @@ fun __rt_carve(sz: U64): U64 {
   p
 }
 
-// n bytes, 64-byte aligned; zeroed when zero != 0 (fresh memory already is)
-fun __rt_alloc2(n: U64, zero: U64): U64 {
-  val c = __rt_class(n)
-  if (c == RT_DIRECT) {
-    // a direct mapping, its start staggered by a cache colour (a multiple of 64 below 4 KiB,
-    // different for consecutive mappings) so that big arrays used together do not all share
-    // one offset modulo the page size (cache-set conflicts and 4K aliasing in streaming loops)
-    val sz = __rt_big_size(n +% 4096)
-    __rt_account(sz)
-    val p = __syscall(SYS_MMAP, 0, sz, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
-    if (p >= 0x8000000000000000u64) { __rt_trap(10) }
-    val k = __peek64(__global(9))
-    __poke64(__global(9), k +% 1)
-    __poke64(__global(8), __peek64(__global(8)) +% 1)
-    return p +% ((k *% 832) & 4032)
-  }
+// allocate a block from size class c (< RT_DIRECT), 64-byte aligned; zeroed when zero != 0
+fun __rt_alloc_cls(c: U64, zero: U64): U64 {
+  val g = __global(0)
   val sz = __rt_class_size(c)
-  __rt_account(sz)
-  val head = __global(16) +% (c << 3)
+  val used = __peek64(g +% 40) +% sz
+  val lim = __peek64(g +% 48)
+  if (lim != 0 && used > lim) { __rt_trap(10) }
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+  val head = g +% 128 +% (c << 3)
   val p = __peek64(head)
   if (p != 0) {
     __poke64(head, __peek64(p))
@@ -90,11 +82,31 @@ fun __rt_alloc2(n: U64, zero: U64): U64 {
     // >= 128 KiB: a cache colour (a multiple of 64 below 4 KiB, different for consecutive
     // blocks) so that big arrays used together do not share one offset modulo the page size;
     // the block keeps its colour when it is recycled
-    val k = __peek64(__global(9))
-    __poke64(__global(9), k +% 1)
+    val k = __peek64(g +% 72)
+    __poke64(g +% 72, k +% 1)
     return __rt_carve(sz +% 4096) +% ((k *% 832) & 4032)
   }
   __rt_carve(sz)
+}
+
+// n bytes, 64-byte aligned; zeroed when zero != 0 (fresh memory already is)
+fun __rt_alloc2(n: U64, zero: U64): U64 {
+  val c = __rt_class(n)
+  if (c == RT_DIRECT) {
+    // a direct mapping, its start staggered by a cache colour (a multiple of 64 below 4 KiB,
+    // different for consecutive mappings) so that big arrays used together do not all share
+    // one offset modulo the page size (cache-set conflicts and 4K aliasing in streaming loops)
+    val g = __global(0)
+    val sz = __rt_big_size(n +% 4096)
+    __rt_account(sz)
+    val p = __syscall(SYS_MMAP, 0, sz, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
+    if (p >= 0x8000000000000000u64) { __rt_trap(10) }
+    val k = __peek64(g +% 72)
+    __poke64(g +% 72, k +% 1)
+    __poke64(g +% 64, __peek64(g +% 64) +% 1)
+    return p +% ((k *% 832) & 4032)
+  }
+  __rt_alloc_cls(c, zero)
 }
 
 fun __rt_alloc(n: U64): U64 = __rt_alloc2(n, 0)
@@ -104,17 +116,18 @@ fun __rt_calloc(n: U64): U64 = __rt_alloc2(n, 1)
 // return block p of n bytes (the n it was allocated with)
 fun __rt_free(p: U64, n: U64) {
   if (p == 0) { return }
+  val g = __global(0)
   val c = __rt_class(n)
   if (c == RT_DIRECT) {
     val sz = __rt_big_size(n +% 4096)
-    __poke64(__global(5), __peek64(__global(5)) -% sz)
-    __poke64(__global(8), __peek64(__global(8)) -% 1)
+    __poke64(g +% 40, __peek64(g +% 40) -% sz)
+    __poke64(g +% 64, __peek64(g +% 64) -% 1)
     val r = __syscall(SYS_MUNMAP, p & 0xFFFFFFFFFFFFF000u64, sz)
     return
   }
   val sz = __rt_class_size(c)
-  __poke64(__global(5), __peek64(__global(5)) -% sz)
-  val head = __global(16) +% (c << 3)
+  __poke64(g +% 40, __peek64(g +% 40) -% sz)
+  val head = g +% 128 +% (c << 3)
   __poke64(p, __peek64(head))
   __poke64(head, p)
 }
@@ -297,7 +310,7 @@ fun __rt_buf_new(n: U64, esz: U64): U64 {
   val hb0 = 32 +% cap *% esz
   val icls = __rt_class(hb0)
   if (icls < RT_DIRECT) {
-    val h = __rt_calloc(hb0)
+    val h = __rt_alloc_cls(icls, 1)
     __poke64(h, h +% 32)
     __poke64(h +% 8, n)
     __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
@@ -320,7 +333,7 @@ fun __rt_buf_with_cap(cap0: U64, esz: U64): U64 {
   val hb0 = 32 +% cap *% esz
   val icls = __rt_class(hb0)
   if (icls < RT_DIRECT) {
-    val h = __rt_alloc(hb0)
+    val h = __rt_alloc_cls(icls, 0)
     __poke64(h, h +% 32)
     __poke64(h +% 8, 0)
     __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
@@ -362,14 +375,29 @@ fun __rt_buf_push(h: U64, esz: U64): U64 {
   __peek64(h) +% len *% esz
 }
 
-// release buffer h made by __rt_buf_new (elements of esz bytes)
-fun __rt_buf_free(h: U64, esz: U64) {
-  if (h == 0) { return }
+// cold slow path for freeing grown (BUF_OWNED) or >64 MiB (RT_DIRECT) buffers
+fun __rt_buf_free_slow(h: U64, esz: U64) {
   val capw = __peek64(h +% 16)
   if ((capw & BUF_OWNED) != 0) { __rt_free(__peek64(h), (capw & BUF_CAP) *% esz) }
   val icls = (capw & BUF_ICLS_MASK) >> BUF_ICLS_SHIFT
   if (icls == RT_DIRECT) { __rt_free(h, __peek64(h +% 32)) }
   else { __rt_free(h, __rt_class_size(icls)) }
+}
+
+// release buffer h made by __rt_buf_new (elements of esz bytes); leaf/tail fast path for inline buffers
+fun __rt_buf_free(h: U64, esz: U64) {
+  if (h == 0) { return }
+  val tag = __peek64(h +% 16) >> BUF_ICLS_SHIFT
+  if (tag >= RT_DIRECT) {
+    __rt_buf_free_slow(h, esz)
+    return
+  }
+  val g = __global(0)
+  val sz = __rt_class_size(tag)
+  __poke64(g +% 40, __peek64(g +% 40) -% sz)
+  val head = g +% 128 +% (tag << 3)
+  __poke64(h, __peek64(head))
+  __poke64(head, h)
 }
 
 // copy-on-write: h itself when it is the only reference, else a private copy (one reference less
