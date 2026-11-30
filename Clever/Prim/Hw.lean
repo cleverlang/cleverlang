@@ -55,6 +55,8 @@ structure Intrinsic where
   usesAcle     : Bool := false
   /-- Whether an x86 arm requires `<nmmintrin.h>` (the SSE4.2 CRC32 instruction). -/
   usesSse42    : Bool := false
+  /-- Whether the hardware arm requires `<immintrin.h>` for AVX-512 VNNI. -/
+  usesImmintrin : Bool := false
   /-- Whether the C wrapper should be `static inline __attribute__((always_inline))`. -/
   alwaysInline : Bool := true
   /-- The C statements of the hardware arm, given the C names of the parameters (in order)
@@ -419,11 +421,27 @@ def aesSubWord : Intrinsic where
     | [w] => [s!"  return (uint32_t)_mm_cvtsi128_si32(_mm_aesenclast_si128(_mm_set1_epi32((int){w}), _mm_setzero_si128()));"]
     | _ => ["#error \"aesSubWord: wrong arity\""] }]
 
+/-- Include the x86 VNNI declarations only when the hardware arm can be used. -/
+def vnniInclude : List String :=
+  ["#if defined(__AVX512VNNI__) && !defined(CLEVER_NO_HW)", "#include <immintrin.h>", "#endif"]
+
+/-- Sixteen unsigned-by-signed packed byte dots, with wrapping U32 accumulation. -/
+def dotU8I8x16 : Intrinsic where
+  name := "dotU8I8x16"
+  feature := "__AVX512VNNI__"
+  usesNeon := false
+  usesImmintrin := true
+  uses := ["_mm512_dpbusd_epi32"]
+  body ps _ := match ps with
+    | [acc, a, b] =>
+      [s!"  return (clv_v16u32)_mm512_dpbusd_epi32((__m512i){acc}, (__m512i){a}, (__m512i){b});"]
+    | _ => ["#error \"dotU8I8x16: wrong arity\""]
+
 def table : List Intrinsic :=
   [sha256Rounds4, sha256Sched4, sha512Rounds2, sha512Sched2, keccakP1600, keccakP1600x2,
    clmulLo, clmulHi, aesEncRound, aesEncLastRound, aesDecRound, aesDecLastRound,
    aesInvMixColumns, aesSubWord, aesEncRound4, aesEncLastRound4,
-   crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8]
+   crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8, dotU8I8x16]
 
 def find? (name : String) : Option Intrinsic := table.find? (·.name == name)
 

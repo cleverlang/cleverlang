@@ -121,4 +121,21 @@ def declNames (src : String) : List String := match Driver.parse src with
 #guard errorHas (Driver.parse ("fun hwSha256SmallSigma0(x: U32): U32 = x\n" ++
   "fun f(a: Vec<U32, 4>): Vec<U32, 4> = sha256Sched4(a, a, a, a)")) "rename the program's"
 
+-- Native packed float instructions can have operand-dependent timing.
+#guard errorHas (Driver.parse ("fun f(a: Vec<U32, 8>, b: Vec<U32, 8>, s: Secret<U32>): Vec<U32, 8> = " ++
+    "addScaledI32x8(a, b, F32.fromBits(s), 1.0f32)") >>= Core.Elab.elabProgram >>= Core.Secrecy.check)
+  "secret argument for the public parameter"
+#guard errorHas (Driver.parse ("fun f(w: Secret<U32>, d: &Array<F32, 16>) {\n" ++
+    "var sums = [0.0f32; 16]\n" ++
+    "accumulateBiasedI32x16(sums, Vec<U32, 16>.splat(0u32), d, d, F32.fromBits(w))\n}") >>=
+  Core.Elab.elabProgram >>= Core.Secrecy.check) "secret argument for the public parameter"
+#guard errorHas (Driver.parse ("fun f(w: Secret<U32>, d: Vec<U32, 8>) {\n" ++
+    "var sums = [0.0f32; 16]\n" ++
+    "accumulateScaledF16x16(sums, d, F32.fromBits(w))\n}") >>=
+  Core.Elab.elabProgram >>= Core.Secrecy.check) "secret argument for the public parameter"
+#guard errorHas (Driver.parse ("fun f(q: &Array<F32, 16>, d: Secret<Vec<U32, 8>>) {\n" ++
+    "var sums = [0.0f32; 16]\n" ++
+    "accumulateF16F32x16(sums, d, q)\n}") >>= Core.Elab.elabProgram >>= Core.Secrecy.check)
+  "secret argument for the public parameter"
+
 end HwTest

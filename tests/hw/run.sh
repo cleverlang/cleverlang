@@ -29,6 +29,8 @@ echo "== prelude: names, trap sites, secrecy, @hw outside the prelude (Clever/Te
 lake env lean Clever/Tests/Hw.lean
 echo "== instruction = reference body = model (tests/hw/check.py)"
 python3 tests/hw/check.py
+echo "== native C half conversion, packed dot and scaled accumulation = reference"
+python3 tests/hw/check_gpu_scalars.py
 echo "== keccakF1600x2 with and without the SHA-3 instructions = model (tests/hw/keccak.py)"
 python3 tests/hw/keccak.py
 echo "== SHA-256 / SHA-512 known answers (tests/crypto/sha2_kat.py)"

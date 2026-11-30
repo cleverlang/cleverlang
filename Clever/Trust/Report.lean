@@ -712,10 +712,12 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                   ("laws", .arr ((lawsOf f g).map .str))] } rs
   if i.route == .c then
     let hw := core.funcs.filterMap fun f => f.hw.bind Prim.Hw.find?
-    unless hw.isEmpty do
+    let cpu := (m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.GpuHw.cpuNative?
+    unless hw.isEmpty && cpu.isEmpty do
       rs := add { sec := "assumed", label := "intrinsics",
-                  text := s!"{hw.length}: the instruction computes its reference body (tests/hw)",
-                  items := hw.map fun h => .str (Prim.Hw.trustLine h) } rs
+                  text := s!"{hw.length + cpu.length}: the instruction computes its reference body (tests/hw)",
+                  items := (hw.map fun h => .str (Prim.Hw.trustLine h)) ++
+                    (cpu.map fun h => .str h.trustLine) } rs
     -- shared state (SPEC-v3 §10.12): in Flow the lock and the atomics are plain code on one
     -- thread; in C they are a spin lock and `__atomic` builtins, which nothing proves
     let lockedFns := m.funcs.filter fun f =>

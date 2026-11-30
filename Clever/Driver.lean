@@ -205,12 +205,11 @@ its own declaration, unless a prelude function it uses needs that name (an error
 `@hw` is accepted only in the prelude. -/
 
 /-- The text of `Clever/Prelude/hw.clv`. (`include_str` is not a tracked input: edit this
-comment with the file, rev 7.) -/
+comment with the file, rev 8.) -/
 def hwPrelude : String := include_str "Prelude/hw.clv"
 
-/-- The text of `Clever/Prelude/gpu.clv`: the GPU intrinsics (warp reductions, half
-precision; `Prim/GpuHw.lean`), part of the same prelude. (`include_str` is not a tracked
-input: edit this comment with the file, rev 6.) -/
+/-- The text of `Clever/Prelude/gpu.clv`: GPU intrinsics and public arithmetic intrinsics
+(`Prim/GpuHw.lean`). (`include_str` is not tracked: edit this comment with the file, rev 11.) -/
 def gpuPrelude : String := include_str "Prelude/gpu.clv"
 
 /-- Identifiers of a token stream. -/

@@ -158,3 +158,62 @@ fun dp4a(a: U32, b: U32, c: I32): I32 {
   }
   s
 }
+
+// ---- Packed public float arithmetic (native CPU lowering) ---------------------------------
+
+inline fun hwAddScaledI32(sum: U32, term: U32, scale: F32): U32 =
+  (F32.fromBits(sum) + scale * term.truncI32().toF32()).toBits()
+
+// Eight floating-point accumulators, represented as raw F32 bits. Convert
+// signed integer terms to F32, multiply by each half's scale, and then add.
+@hw("addScaledI32x8")
+fun addScaledI32x8(sums: Vec<U32, 8>, terms: Vec<U32, 8>, lowScale: F32, highScale: F32): Vec<U32, 8> {
+  Vec<U32, 8>(
+    hwAddScaledI32(sums.lane(0), terms.lane(0), lowScale),
+    hwAddScaledI32(sums.lane(1), terms.lane(1), lowScale),
+    hwAddScaledI32(sums.lane(2), terms.lane(2), lowScale),
+    hwAddScaledI32(sums.lane(3), terms.lane(3), lowScale),
+    hwAddScaledI32(sums.lane(4), terms.lane(4), highScale),
+    hwAddScaledI32(sums.lane(5), terms.lane(5), highScale),
+    hwAddScaledI32(sums.lane(6), terms.lane(6), highScale),
+    hwAddScaledI32(sums.lane(7), terms.lane(7), highScale))
+}
+
+// Convert the signed integer lanes, apply the per-lane scale and bias, and
+// accumulate after scaling by the common weight. Each operation rounds to F32.
+@hw("accumulateBiasedI32x16")
+fun accumulateBiasedI32x16(sums: &mut Array<F32, 16>, terms: Vec<U32, 16>,
+    scales: &Array<F32, 16>, biases: &Array<F32, 16>, weight: F32) {
+  var integers = [0u32; 16]
+  terms.store(integers, 0u64)
+  for (i in 0u64 until 16u64) {
+    val scaled = integers[i].truncI32().toF32() * scales[i] - biases[i]
+    sums[i] = sums[i] + weight * scaled
+  }
+}
+
+// Each word holds two binary16 values, low half first. Round each scaled
+// value to F32 before adding it to its accumulator.
+@hw("accumulateScaledF16x16")
+fun accumulateScaledF16x16(sums: &mut Array<F32, 16>, values: Vec<U32, 8>, scale: F32) {
+  var packed = [0u32; 8]
+  values.store(packed, 0u64)
+  for (k in 0u64 until 8u64) {
+    val word = packed[k]
+    sums[2u64 * k] = sums[2u64 * k] + f16ToF32(word.truncU16()) * scale
+    sums[2u64 * k + 1u64] = sums[2u64 * k + 1u64] + f16ToF32((word >> 16).truncU16()) * scale
+  }
+}
+
+// Scale the packed binary16 values by sixteen independent F32 coefficients.
+@hw("accumulateF16F32x16")
+fun accumulateF16F32x16(sums: &mut Array<F32, 16>, values: Vec<U32, 8>, scales: &Array<F32, 16>) {
+  var packed = [0u32; 8]
+  values.store(packed, 0u64)
+  for (k in 0u64 until 8u64) {
+    val word = packed[k]
+    val i = 2u64 * k
+    sums[i] = sums[i] + f16ToF32(word.truncU16()) * scales[i]
+    sums[i + 1u64] = sums[i + 1u64] + f16ToF32((word >> 16).truncU16()) * scales[i + 1u64]
+  }
+}

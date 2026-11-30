@@ -1062,9 +1062,15 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
   | none => return [hdr, sig ++ " {"] ++ reference ++ ["}"] ++
       (if mc.debugFile.isSome then [lineResetMarker] else []) ++ wrapper ++ [""]
   | some n =>
-    -- a GPU intrinsic (Prim/GpuHw.lean): no CPU has the instruction, the body is the code
-    if Prim.GpuHw.names.contains n then
-      return [hdr, sig ++ " {"] ++ reference ++ ["}", ""]
+    let cpu := Prim.GpuHw.cpuNative? n
+    if Prim.GpuHw.names.contains n || cpu.isSome then
+      let body := if mc.wasm || mc.freestanding then reference else
+        match cpu with
+        | some a =>
+          let ps := f.params.filterMap fun p => (locals.get? p).map lname
+          [s!"#if {a.condition}"] ++ a.body ps ++ ["#else"] ++ reference ++ ["#endif"]
+        | none => reference
+      return [hdr, sig ++ " {"] ++ body ++ ["}", ""]
     -- a hardware intrinsic (SPEC-v1 §8.1): the instruction, and the reference body as the
     -- fallback when the target lacks the feature or `CLEVER_NO_HW` is defined
     let some i := Prim.Hw.find? n
@@ -2065,12 +2071,15 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if guarded.isEmpty then [] else stackPrelude (stackReserve m guarded)) ++
     (if parNames.isEmpty || wasm then [] else parPrelude ++ [""]) ++
     (if tasksPar then tasksPrelude ++ [""] else []) ++
+    (if wasm || freestanding then [] else
+      Prim.GpuHw.cpuPrelude ((m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.GpuHw.cpuNative?)) ++
     (let hws := (m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.Hw.find?
      if hws.isEmpty then [] else
        (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
        (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
        (if hws.any (!·.x86.isEmpty) then Prim.Hw.wmmInclude else []) ++
        (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++
+       (if hws.any (·.usesImmintrin) then Prim.Hw.vnniInclude else []) ++
        Prim.Hw.report hws ++ [""])
   let parTramps := if wasm then [] else parNames.flatMap fun c =>
     [s!"static void clv_par_{c}(void *ctx, uint64_t lo, uint64_t hi) \{ {c}((uint8_t *)ctx, lo, hi); }", ""]
