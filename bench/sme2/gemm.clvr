@@ -1,0 +1,50 @@
+// Safe rectangular GEMM over the intrinsic's packed 16-row/column panels.
+// Each row/column panel contains ceil(K/4) consecutive 64-byte groups; pad
+// edge rows, columns and K with zeros. Output is ordinary row-major M×N.
+// Explicit guards make every sub-borrow total, including invalid dimensions.
+@noabort(strict)
+export fun packedGemm(
+  m: U64,
+  n: U64,
+  k: U64,
+  out: &mut Slice<U32>,
+  lhs: &Bytes,
+  rhs: &Bytes
+): Bool {
+  // Bound products before computing lengths. This exceeds the benchmark sizes.
+  if (m > 1048576u64 || n > 1048576u64 || k > 1048576u64) { return false }
+  val panel = ((k +% 3u64) / 4u64) *% 64u64
+  val rows = (m +% 15u64) / 16u64
+  val cols = (n +% 15u64) / 16u64
+  if (out.len < m *% n || lhs.len < rows *% panel || rhs.len < cols *% panel) { return false }
+  var tile: Array<U32, 256> = [0; 256]
+  for (r in 0u64 until rows) {
+    for (c in 0u64 until cols) {
+      val roff = r *% panel
+      val coff = c *% panel
+      if (roff > lhs.len || panel > lhs.len - roff) { return false }
+      if (coff > rhs.len || panel > rhs.len - coff) { return false }
+      smeGemmI8(tile, lhs.sub(roff, panel), rhs.sub(coff, panel))
+      val cb = c *% 16u64
+      val width = if (n -% cb < 16u64) { n -% cb } else { 16u64 }
+      for (i in 0u64 until 16u64) {
+        val row = r *% 16u64 +% i
+        if (row < m) {
+          val off = row *% n +% cb
+          if (off > out.len || width > out.len - off) { return false }
+          val tileOff = i *% 16u64
+          if (tileOff > tile.len || width > tile.len - tileOff) { return false }
+          out.sub(off, width).copyFrom(tile.sub(tileOff, width))
+        }
+      }
+    }
+  }
+  true
+}
+
+// Benchmark adapter: same ABI and row-major output as SDOT/SMMLA baselines.
+// Allocation and packing are untimed; the complete safe rectangular wrapper is timed.
+@noabort(strict)
+export fun smeGemm(n: U64, out: &mut Slice<U32>, lhs: &Bytes, rhs: &Bytes) {
+  packedGemm(n, n, n, out, lhs, rhs)
+}

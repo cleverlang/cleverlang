@@ -1,5 +1,11 @@
 # Signed int8 matrix tile receipts
 
+> **Port to 0.5 (2026-12-25, `feat/05-simd-sme2-i8mm`, base `76c1fc6c`).** The text below is the
+> original record on the older base. Measured again after the port, on an M5 Max, macOS 27.4,
+> Apple Clang 21.0.0, load average 6 to 18: `tests/hw/i8mm.py` passes on all seven paths with the
+> same two output hashes. `bash bench/i8mm/run.sh 15`, SMMLA against SDOT: 256³ 0.483 / 0.577 ms
+> (1.195×), 1024³ 24.441 / 29.770 ms (1.218×), register compute 2.777 / 2.779 ms (a tie).
+
 Date: 2026-12-01. Branch: `feat/simd-i8mm-smmla`. Base: `b03bf0fc`.
 Host: Apple M5 Max, arm64 Darwin 27.3.0, Apple Clang 21.0.0
 (`clang-2100.3.34.2`), Lean 4.34.0. `hw.optional.arm.FEAT_I8MM = 1`.

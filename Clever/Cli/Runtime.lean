@@ -15,7 +15,7 @@ compiler was built with:
     cc -O3 -I$(RT) out.c $(RT)/clever_cuda.c -lcuda -lnvrtc -lm -lpthread
 
 Lake does not track `include_str`: after editing a runtime or `lib/std` file, edit this
-comment too (rev 86) so the binary is rebuilt with it.
+comment too (rev 87) so the binary is rebuilt with it.
 
 -/
 
@@ -31,6 +31,7 @@ def files : List (String × String) := [
   ("clever_heap.h", include_str "../../runtime/clever_heap.h"),
   ("clever_heap_host.h", include_str "../../runtime/clever_heap_host.h"),
   ("clever_sys.c", include_str "../../runtime/clever_sys.c"),
+  ("clever_sme.h", include_str "../../runtime/clever_sme.h"),
   ("clever_io.c", include_str "../../runtime/clever_io.c"),
   ("clever_uring.c", include_str "../../runtime/clever_uring.c"),
   ("clever_addon.c", include_str "../../runtime/clever_addon.c"),

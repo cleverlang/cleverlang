@@ -69,6 +69,8 @@ structure Intrinsic where
   usesNeon     : Bool := true
   /-- Whether the hardware arm requires `<arm_acle.h>` (CRC32 intrinsics). -/
   usesAcle     : Bool := false
+  /-- Whether the hardware arm requires the SME streaming tile helper. -/
+  usesSme      : Bool := false
   /-- Whether an x86 arm requires `<nmmintrin.h>` (the SSE4.2 CRC32 instruction). -/
   usesSse42    : Bool := false
   /-- Whether the C wrapper should be `static inline __attribute__((always_inline))`. -/
@@ -102,6 +104,22 @@ def nmmInclude : List String :=
 /-- `#include <wmmintrin.h>` (AES-NI and PCLMULQDQ) under its feature test. -/
 def wmmInclude : List String :=
   x86Include "(defined(__AES__) || defined(__PCLMUL__)) && !defined(CLEVER_NO_HW)" "wmmintrin.h"
+
+/-- SME helper (include_str dependency: bump this revision when editing, rev 2). -/
+def smeInclude : List String :=
+  (include_str "../../runtime/clever_sme.h").splitOn "\n"
+
+/-- Signed-byte 16×16 GEMM over complete packed four-byte reduction panels. -/
+def smeGemmI8 : Intrinsic where
+  name := "smeGemmI8"
+  feature := "__ARM_FEATURE_SME"
+  uses := ["svmopa_za32_s8_m"]
+  usesNeon := false
+  usesSme := true
+  body ps _ := match ps with
+    | [out, lhs, lhsLen, rhs, rhsLen] =>
+      [s!"  clv_sme_gemm_i8({out}, {lhs}, {lhsLen}, {rhs}, {rhsLen});"]
+    | _ => ["#error \"smeGemmI8: wrong arity\""]
 
 def sha256Rounds4 : Intrinsic where
   name := "sha256Rounds4"
@@ -756,7 +774,7 @@ def table : List Intrinsic :=
    clmulLo, clmulHi, aesEncRound, aesEncLastRound, aesDecRound, aesDecLastRound,
    aesInvMixColumns, aesSubWord, aesEncRound4, aesEncLastRound4,
    crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8,
-   smmlaI8, sdotI8, aesHardware]
+   smmlaI8, sdotI8, smeGemmI8, aesHardware]
 
 def find? (name : String) : Option Intrinsic := table.find? (·.name == name)
 

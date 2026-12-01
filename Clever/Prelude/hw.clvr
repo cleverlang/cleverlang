@@ -812,6 +812,36 @@ fun sdotI8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> {
   )
 }
 
+// ---- SME signed int8 GEMM: fixed 16×16 output, variable reduction -------------------
+// Each complete 64-byte panel stores 16 rows (lhs) or columns (rhs), four
+// consecutive signed bytes per row/column. Panel q holds K=4*q..4*q+3.
+// The result overwrites all 256 row-major U32 bit carriers, modulo 2^32.
+// Complete-panel counts must agree; a mismatch produces zeros. Partial
+// panels are ignored; empty inputs produce zeros. Zero-pad edge rows/columns/K
+// when packing arbitrary matrix sizes. Lengths and fixed loop bounds are public;
+// values remain constant time. No allocation, raw pointers or unsafe operations.
+@noabort(strict)
+@hw("smeGemmI8")
+fun smeGemmI8(out: &mut Array<U32, 256>, lhs: &Bytes, rhs: &Bytes) {
+  out.fill(0u32)
+  if (lhs.len / 64u64 != rhs.len / 64u64) { return }
+  for (q, a in lhs.chunksExact(64)) {
+    var b: Array<U8, 64> = [0; 64]
+    b.copyFrom(rhs.sub(q *% 64u64, 64u64))
+    for (r in 0u64 until 16u64) {
+      for (c in 0u64 until 16u64) {
+        val i = 16u64 * r + c
+        val x = 4u64 * r
+        val y = 4u64 * c
+        out[i] = out[i] +% hwMulI8(a[x], b[y]) +%
+          hwMulI8(a[x + 1u64], b[y + 1u64]) +%
+          hwMulI8(a[x + 2u64], b[y + 2u64]) +%
+          hwMulI8(a[x + 3u64], b[y + 3u64])
+      }
+    }
+  }
+}
+
 // ---- Queries ----------------------------------------------------------------------------
 //
 // Not a computation: the arms answer a question about the build and differ from the body by
