@@ -758,6 +758,60 @@ fun udotU8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> {
   acc +% shuffle2(s, t, 0, 2, 4, 6) +% shuffle2(s, t, 1, 3, 5, 7)
 }
 
+// ---- Signed 8-bit 2×8×2 matrix multiply-accumulate (I8MM) -----------------------------
+
+// Sign-extend each packed byte in U32 arithmetic: (byte ^ 128) -% 128 has exactly
+// the two's-complement bits of its I8 value. Products and sums wrap modulo 2^32.
+inline fun hwMulI8(a: U8, b: U8): U32 {
+  val x = (a ^ 128u8).toU32() -% 128u32
+  val y = (b ^ 128u8).toU32() -% 128u32
+  x *% y
+}
+
+inline fun hwDotI8x8(a: U64, b: U64): U32 {
+  hwMulI8(a.truncU8(), b.truncU8()) +%
+    hwMulI8((a >> 8).truncU8(), (b >> 8).truncU8()) +%
+    hwMulI8((a >> 16).truncU8(), (b >> 16).truncU8()) +%
+    hwMulI8((a >> 24).truncU8(), (b >> 24).truncU8()) +%
+    hwMulI8((a >> 32).truncU8(), (b >> 32).truncU8()) +%
+    hwMulI8((a >> 40).truncU8(), (b >> 40).truncU8()) +%
+    hwMulI8((a >> 48).truncU8(), (b >> 48).truncU8()) +%
+    hwMulI8((a >> 56).truncU8(), (b >> 56).truncU8())
+}
+
+// a is a row-major 2×8 tile; b holds the two columns of an 8×2 tile (B transposed).
+// Result lane 2*r+c = acc[2*r+c] +% sum(k=0..7, signed(a[8*r+k])*signed(b[8*c+k])).
+// Like sar/mulHiDbl, the signed operation uses Clever's unsigned Vec bit carriers:
+// byte 0x80 means -128; result 0x80000000 means -2147483648. No checked arithmetic.
+// Arm: SMMLA (vmmlaq_s32), selected by __ARM_FEATURE_MATMUL_INT8.
+@noabort(strict)
+@hw("smmlaI8")
+fun smmlaI8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> {
+  val rows = Vec<U64, 2>.from(a)
+  val cols = Vec<U64, 2>.from(b)
+  acc +% Vec<U32, 4>(
+    hwDotI8x8(rows.lane(0), cols.lane(0)),
+    hwDotI8x8(rows.lane(0), cols.lane(1)),
+    hwDotI8x8(rows.lane(1), cols.lane(0)),
+    hwDotI8x8(rows.lane(1), cols.lane(1))
+  )
+}
+
+// Four independent signed four-byte dots, accumulating with wrapping i32 semantics.
+// The zero-extended words make the upper four products of hwDotI8x8 zero.
+@noabort(strict)
+@hw("sdotI8")
+fun sdotI8(acc: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> {
+  val x = Vec<U32, 4>.from(a)
+  val y = Vec<U32, 4>.from(b)
+  acc +% Vec<U32, 4>(
+    hwDotI8x8(x.lane(0).toU64(), y.lane(0).toU64()),
+    hwDotI8x8(x.lane(1).toU64(), y.lane(1).toU64()),
+    hwDotI8x8(x.lane(2).toU64(), y.lane(2).toU64()),
+    hwDotI8x8(x.lane(3).toU64(), y.lane(3).toU64())
+  )
+}
+
 // ---- Queries ----------------------------------------------------------------------------
 //
 // Not a computation: the arms answer a question about the build and differ from the body by

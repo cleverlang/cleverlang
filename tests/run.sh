@@ -191,6 +191,7 @@ inputs: Clever/Tests/Hw.lean tests/hw/ tests/models/crypto/aes_model.py tests/mo
 lake env lean Clever/Tests/Hw.lean
 python3 tests/hw/check.py
 python3 tests/hw/keccak.py
+python3 tests/hw/i8mm.py -n 320
 
 @@ CUDA host fences: where the host waits for queued launches (SPEC-v3 §5.12)
 inputs: Clever/Tests/GpuFence.lean Clever/Flow/GpuFence.lean

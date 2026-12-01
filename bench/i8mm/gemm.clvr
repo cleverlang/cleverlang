@@ -1,0 +1,131 @@
+// Safe packed int8 GEMM: 2×2 output tiles, K in groups of eight.
+// Each lhs block is [row0 K..K+7, row1 K..K+7]; rhs is [col0, col1] in the same form.
+// Packing is done before timing. Both kernels consume identical data and write all N²
+// outputs. Vec<U8/U32> carry signed two's-complement bits, as in smmlaI8/sdotI8.
+
+inline fun smmlaTile(lhs: &Bytes, rhs: &Bytes): Vec<U32, 4> {
+  var acc = Vec<U32, 4>.splat(0)
+  for (k, a in lhs.chunksExact(16), b in rhs.chunksExact(16)) {
+    acc = smmlaI8(acc, Vec<U8, 16>.loadLe(a, 0), Vec<U8, 16>.loadLe(b, 0))
+  }
+  acc
+}
+
+inline fun sdotTile(lhs: &Bytes, rhs: &Bytes): Vec<U32, 4> {
+  var acc = Vec<U32, 4>.splat(0)
+  for (k, av in lhs.chunksExact(16), bv in rhs.chunksExact(16)) {
+    val a = Vec<U32, 4>.loadLe(av, 0)
+    val b = Vec<U32, 4>.loadLe(bv, 0)
+    acc =
+      sdotI8(acc, Vec<U8, 16>.from(a.shuffle(0, 0, 2, 2)), Vec<U8, 16>.from(b.shuffle(0, 2, 0, 2)))
+    acc =
+      sdotI8(acc, Vec<U8, 16>.from(a.shuffle(1, 1, 3, 3)), Vec<U8, 16>.from(b.shuffle(1, 3, 1, 3)))
+  }
+  acc
+}
+
+export fun smmlaGemm(n: U64, out: &mut Slice<U32>, lhs: &Bytes, rhs: &Bytes) {
+  if ((n != 256u64 && n != 1024u64) || out.len < n * n || lhs.len < n * n || rhs.len < n * n) { return }
+  for (r in 0u64 until n / 2u64) {
+    for (c in 0u64 until n / 2u64) {
+      val acc = smmlaTile(lhs.sub(r * (2u64 * n), 2u64 * n), rhs.sub(c * (2u64 * n), 2u64 * n))
+      out[(2u64 * r) * n + 2u64 * c] = acc.lane(0)
+      out[(2u64 * r) * n + 2u64 * c + 1u64] = acc.lane(1)
+      out[(2u64 * r + 1u64) * n + 2u64 * c] = acc.lane(2)
+      out[(2u64 * r + 1u64) * n + 2u64 * c + 1u64] = acc.lane(3)
+    }
+  }
+}
+
+export fun sdotGemm(n: U64, out: &mut Slice<U32>, lhs: &Bytes, rhs: &Bytes) {
+  if ((n != 256u64 && n != 1024u64) || out.len < n * n || lhs.len < n * n || rhs.len < n * n) { return }
+  for (r in 0u64 until n / 2u64) {
+    for (c in 0u64 until n / 2u64) {
+      val acc = sdotTile(lhs.sub(r * (2u64 * n), 2u64 * n), rhs.sub(c * (2u64 * n), 2u64 * n))
+      out[(2u64 * r) * n + 2u64 * c] = acc.lane(0)
+      out[(2u64 * r) * n + 2u64 * c + 1u64] = acc.lane(1)
+      out[(2u64 * r + 1u64) * n + 2u64 * c] = acc.lane(2)
+      out[(2u64 * r + 1u64) * n + 2u64 * c + 1u64] = acc.lane(3)
+    }
+  }
+}
+
+// Register-resident compute ceiling: eight independent accumulators, no memory in the loop.
+@noabort(strict)
+export fun smmlaCompute(
+  rounds: U64,
+  out: &mut Array<U32, 32>,
+  lhs: &Array<U8, 16>,
+  rhs: &Array<U8, 16>
+) {
+  val a = Vec<U8, 16>.loadLe(lhs, 0)
+  val b = Vec<U8, 16>.loadLe(rhs, 0)
+  var acc0 = Vec<U32, 4>.splat(0)
+  var acc1 = Vec<U32, 4>.splat(1)
+  var acc2 = Vec<U32, 4>.splat(2)
+  var acc3 = Vec<U32, 4>.splat(3)
+  var acc4 = Vec<U32, 4>.splat(4)
+  var acc5 = Vec<U32, 4>.splat(5)
+  var acc6 = Vec<U32, 4>.splat(6)
+  var acc7 = Vec<U32, 4>.splat(7)
+  for (i in 0u64 until rounds) {
+    acc0 = smmlaI8(acc0, a, b)
+    acc1 = smmlaI8(acc1, a, b)
+    acc2 = smmlaI8(acc2, a, b)
+    acc3 = smmlaI8(acc3, a, b)
+    acc4 = smmlaI8(acc4, a, b)
+    acc5 = smmlaI8(acc5, a, b)
+    acc6 = smmlaI8(acc6, a, b)
+    acc7 = smmlaI8(acc7, a, b)
+  }
+  acc0.store(out, 0)
+  acc1.store(out, 4)
+  acc2.store(out, 8)
+  acc3.store(out, 12)
+  acc4.store(out, 16)
+  acc5.store(out, 20)
+  acc6.store(out, 24)
+  acc7.store(out, 28)
+}
+@noabort(strict)
+export fun sdotCompute(
+  rounds: U64,
+  out: &mut Array<U32, 32>,
+  lhs: &Array<U8, 16>,
+  rhs: &Array<U8, 16>
+) {
+  val a = Vec<U8, 16>.loadLe(lhs, 0)
+  val b = Vec<U8, 16>.loadLe(rhs, 0)
+  val x = Vec<U32, 4>.from(a)
+  val y = Vec<U32, 4>.from(b)
+  val x0 = Vec<U8, 16>.from(x.shuffle(0, 0, 2, 2))
+  val x1 = Vec<U8, 16>.from(x.shuffle(1, 1, 3, 3))
+  val y0 = Vec<U8, 16>.from(y.shuffle(0, 2, 0, 2))
+  val y1 = Vec<U8, 16>.from(y.shuffle(1, 3, 1, 3))
+  var acc0 = Vec<U32, 4>.splat(0)
+  var acc1 = Vec<U32, 4>.splat(1)
+  var acc2 = Vec<U32, 4>.splat(2)
+  var acc3 = Vec<U32, 4>.splat(3)
+  var acc4 = Vec<U32, 4>.splat(4)
+  var acc5 = Vec<U32, 4>.splat(5)
+  var acc6 = Vec<U32, 4>.splat(6)
+  var acc7 = Vec<U32, 4>.splat(7)
+  for (i in 0u64 until rounds) {
+    acc0 = sdotI8(sdotI8(acc0, x0, y0), x1, y1)
+    acc1 = sdotI8(sdotI8(acc1, x0, y0), x1, y1)
+    acc2 = sdotI8(sdotI8(acc2, x0, y0), x1, y1)
+    acc3 = sdotI8(sdotI8(acc3, x0, y0), x1, y1)
+    acc4 = sdotI8(sdotI8(acc4, x0, y0), x1, y1)
+    acc5 = sdotI8(sdotI8(acc5, x0, y0), x1, y1)
+    acc6 = sdotI8(sdotI8(acc6, x0, y0), x1, y1)
+    acc7 = sdotI8(sdotI8(acc7, x0, y0), x1, y1)
+  }
+  acc0.store(out, 0)
+  acc1.store(out, 4)
+  acc2.store(out, 8)
+  acc3.store(out, 12)
+  acc4.store(out, 16)
+  acc5.store(out, 20)
+  acc6.store(out, 24)
+  acc7.store(out, 28)
+}

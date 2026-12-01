@@ -628,6 +628,27 @@ def udotU8 : Intrinsic where
       [s!"  return (clv_v4u32)vdotq_u32({u32x4 acc}, {u8x16 a}, {u8x16 b});"]
     | _ => ["#error \"udotU8: wrong arity\""]
 
+/-- Signed 2×8 by 8×2 matrix multiply-accumulate, with wrapping 32-bit lanes.
+The second operand holds the two columns consecutively, eight bytes each. -/
+def smmlaI8 : Intrinsic where
+  name := "smmlaI8"
+  feature := "__ARM_FEATURE_MATMUL_INT8"
+  uses := ["vmmlaq_s32"]
+  body ps _ := match ps with
+    | [acc, a, b] =>
+      [s!"  return (clv_v4u32)vmmlaq_s32((int32x4_t){acc}, (int8x16_t){a}, (int8x16_t){b});"]
+    | _ => ["#error \"smmlaI8: wrong arity\""]
+
+/-- Signed four-way byte dots, the SDOT baseline for the matrix tile. -/
+def sdotI8 : Intrinsic where
+  name := "sdotI8"
+  feature := "__ARM_FEATURE_DOTPROD"
+  uses := ["vdotq_s32"]
+  body ps _ := match ps with
+    | [acc, a, b] =>
+      [s!"  return (clv_v4u32)vdotq_s32((int32x4_t){acc}, (int8x16_t){a}, (int8x16_t){b});"]
+    | _ => ["#error \"sdotI8: wrong arity\""]
+
 /-! ### AES rounds
 
 The round key is added last, as AESENC does. AESE adds its key first, so the Arm arm passes it
@@ -734,7 +755,8 @@ def table : List Intrinsic :=
    keccakP1600x4, keccak256_32, keccak256_64,
    clmulLo, clmulHi, aesEncRound, aesEncLastRound, aesDecRound, aesDecLastRound,
    aesInvMixColumns, aesSubWord, aesEncRound4, aesEncLastRound4,
-   crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8, aesHardware]
+   crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8,
+   smmlaI8, sdotI8, aesHardware]
 
 def find? (name : String) : Option Intrinsic := table.find? (·.name == name)
 

@@ -51,6 +51,12 @@ def hwNames : List String := match prelude with
 #guard isOk prelude
 #guard hwNames.length == Prim.Hw.table.length
 #guard Prim.Hw.table.all fun i => hwNames.contains i.name
+-- Signed matrix/dot operations use the established unsigned vector bit carriers. The
+-- ordinary function typechecker enforces all three shapes; no new unchecked primitive.
+#guard isOk (Driver.frontend "fun f(c: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> = smmlaI8(c, a, b)")
+#guard !(isOk (Driver.frontend "fun f(c: Vec<U32, 4>, a: Vec<U8, 32>): Vec<U32, 4> = smmlaI8(c, a, a)"))
+#guard !(isOk (Driver.frontend "fun f(c: Vec<U64, 2>, a: Vec<U8, 16>): Vec<U32, 4> = smmlaI8(c, a, a)"))
+#guard !(isOk (Driver.frontend "fun f(c: Vec<U32, 4>, a: Vec<U8, 16>): Vec<U32, 4> = smmlaI8(c, a)"))
 -- the intrinsic's name is its function's name
 #guard match prelude with
   | .ok c => c.funcs.all fun f => f.hw.all (· == f.name)
