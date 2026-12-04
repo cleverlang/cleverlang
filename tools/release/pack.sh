@@ -1,6 +1,7 @@
 #!/bin/sh
 # Pack the CleverLang toolchain for this platform: one directory, one archive.
 #   tools/release/pack.sh [CLEVERC_DIR] [OUT_DIR]
+#   INSTALLER_DIR=../clever-install tools/release/pack.sh ...   also builds clever-install
 #
 #   clever-VERSION-PLATFORM/
 #     bin/clever          the Lean compiler and trust root (check, prove, run, build, ...)
@@ -14,8 +15,10 @@
 #     lib/cleverc.wasm    cleverc for the package registry and the browser
 #     toolchain.toml      what is in it, with hashes
 #
-# Writes OUT_DIR/clever-PLATFORM.tar.gz (+ .sha256), the archive install.sh installs, and a
-# copy named with the version. `bin/clever` must be built (`lake build clever`); cleverc's
+# Writes OUT_DIR/clever-PLATFORM.tar.gz (+ .sha256: `HASH SIZE TOP`), the archive install.sh
+# installs, and a copy named with the version. With INSTALLER_DIR (the clever-install
+# package) it also writes OUT_DIR/clever-install-PLATFORM (+ .sha256), built by this
+# toolchain's clever with its kernel sandbox (`@sandbox`). `bin/clever` must be built (`lake build clever`); cleverc's
 # core and wasm come from CLEVERC_DIR (out/stage2 or out/dev, out/wasm).
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -114,9 +117,19 @@ archive=clever-$platform.tar.gz
 (cd "$stage" && find "$name" -print | LC_ALL=C sort > "$stage/members" && \
   COPYFILE_DISABLE=1 tar -czf "$OUT/$archive" --no-recursion -T "$stage/members" 2>/dev/null || \
   COPYFILE_DISABLE=1 tar -czf "$OUT/$archive" "$name")
-sha "$OUT/$archive" > "$OUT/$archive.sha256"
+printf '%s %s %s\n' "$(sha "$OUT/$archive")" "$(wc -c < "$OUT/$archive" | tr -d ' ')" "$name" > "$OUT/$archive.sha256"
 cp "$OUT/$archive" "$OUT/$name.tar.gz"
 cp "$OUT/$archive.sha256" "$OUT/$name.tar.gz.sha256"
 echo "$v"
 echo "$OUT/$archive  $(wc -c < "$OUT/$archive" | tr -d ' ') bytes  sha256 $(cat "$OUT/$archive.sha256")"
 echo "std $std_hash  cleverc.wasm $(sha "$T/lib/cleverc.wasm")"
+
+if [ -n "${INSTALLER_DIR:-}" ]; then
+  ib=$(cd "$INSTALLER_DIR" && "$T/bin/clever" build . --release --no-lock > /dev/null && pwd)/build/clever-install
+  [ -x "$ib" ] || { echo "pack: no clever-install built in $INSTALLER_DIR" >&2; exit 1; }
+  nm "$ib" | grep -q sandbox_init || { echo "pack: clever-install has no kernel sandbox" >&2; exit 1; }
+  cp "$ib" "$OUT/clever-install-$platform"
+  strip -x "$OUT/clever-install-$platform" 2>/dev/null || true
+  sha "$OUT/clever-install-$platform" > "$OUT/clever-install-$platform.sha256"
+  echo "$OUT/clever-install-$platform  $(wc -c < "$OUT/clever-install-$platform" | tr -d ' ') bytes  sha256 $(cat "$OUT/clever-install-$platform.sha256")"
+fi

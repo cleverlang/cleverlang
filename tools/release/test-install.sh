@@ -4,6 +4,9 @@
 # which DENY_DIR (default: the directory holding this checkout) cannot be read, so the
 # toolchain cannot fall back on a source tree.
 #   tools/release/test-install.sh ARCHIVE [DENY_DIR]
+# With clever-install-PLATFORM (+ .sha256) beside ARCHIVE it installs through it, and also
+# checks that a tampered archive installs nothing and that a failing clever-install falls
+# back to tar.
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
 archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -12,7 +15,34 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/clever-install-test.XXXXXX"); T=$(cd "$T" && pwd 
 H=$T/home; W=$T/work
 mkdir -p "$H" "$W"
 
-env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" sh "$here/tools/release/install.sh"
+platform=$(basename "$archive" .tar.gz); platform=${platform#clever-}
+inst=$(dirname "$archive")/clever-install-$platform
+if [ -f "$inst" ]; then
+  # a tampered archive (one byte flipped, the sidecar unchanged): status 2, nothing installed
+  B=$T/bad; mkdir -p "$B/home"
+  cp "$archive.sha256" "$B/a.tar.gz.sha256"
+  python3 -c "import sys; b=bytearray(open(sys.argv[1],'rb').read()); b[len(b)//2]^=1; open(sys.argv[2],'wb').write(b)" "$archive" "$B/a.tar.gz"
+  if env -i HOME="$B/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$B/a.tar.gz" CLEVER_INSTALLER="$inst" sh "$here/tools/release/install.sh" > "$B/out" 2>&1; then
+    echo "FAIL: a tampered archive installed"; cat "$B/out"; exit 1; fi
+  grep -q "FAIL Verify: sha256 mismatch" "$B/out" && grep -q "nothing was installed" "$B/out" \
+    || { echo "FAIL: tampered archive:"; cat "$B/out"; exit 1; }
+  [ -z "$(ls -A "$B/home/.clever/toolchains")" ] || { echo "FAIL: a tampered archive left files:"; ls -A "$B/home/.clever/toolchains"; exit 1; }
+  echo "  ok    a tampered archive: sha256 mismatch, exit status 2, nothing left in ~/.clever/toolchains"
+  # a clever-install that fails: install.sh unpacks with tar instead
+  F=$T/fallback; mkdir -p "$F/home"
+  printf '#!/bin/sh\nexit 1\n' > "$F/clever-install"
+  shasum -a 256 "$F/clever-install" | cut -d' ' -f1 > "$F/clever-install.sha256"
+  env -i HOME="$F/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$F/clever-install" sh "$here/tools/release/install.sh" > "$F/out" 2>&1 \
+    && grep -q "unpacking with tar instead" "$F/out" && [ -x "$F/home/.local/bin/clever" ] \
+    || { echo "FAIL: fallback to tar:"; cat "$F/out"; exit 1; }
+  echo "  ok    a failing clever-install: install.sh falls back to tar"
+  # the real install, through clever-install
+  env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$inst" sh "$here/tools/release/install.sh" | tee "$T/install.out"
+  grep -q "ok   Unpack" "$T/install.out" || { echo "FAIL: clever-install did not unpack"; exit 1; }
+  echo "  ok    installed through clever-install (sandboxed)"
+else
+  env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" sh "$here/tools/release/install.sh"
+fi
 
 # ---- the programs ------------------------------------------------------------------------
 cat > "$W/clamp.clvr" <<'EOF'
