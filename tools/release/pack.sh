@@ -127,7 +127,7 @@ echo "std $std_hash  cleverc.wasm $(sha "$T/lib/cleverc.wasm")"
 if [ -n "${INSTALLER_DIR:-}" ]; then
   ib=$(cd "$INSTALLER_DIR" && "$T/bin/clever" build . --release --no-lock > /dev/null && pwd)/build/clever-install
   [ -x "$ib" ] || { echo "pack: no clever-install built in $INSTALLER_DIR" >&2; exit 1; }
-  nm "$ib" | grep -q sandbox_init || { echo "pack: clever-install has no kernel sandbox" >&2; exit 1; }
+  grep -q "not running without the kernel sandbox" "$ib" || { echo "pack: clever-install has no kernel sandbox" >&2; exit 1; }
   cp "$ib" "$OUT/clever-install-$platform"
   strip -x "$OUT/clever-install-$platform" 2>/dev/null || true
   sha "$OUT/clever-install-$platform" > "$OUT/clever-install-$platform.sha256"

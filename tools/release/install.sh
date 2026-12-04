@@ -4,7 +4,7 @@
 # directory on PATH.
 #
 # Where the platform has one, the archive is streamed into clever-install, a small program
-# written in CleverLang (tools/installer). It shows the download, the hash check, gunzip, the
+# written in CleverLang (the `install` package, clever-install). It shows the download, the hash check, gunzip, the
 # member check and the unpacking as they happen. It runs in the kernel sandbox: it can read
 # and write files only under ~/.clever, has no network (curl, below, downloads) and cannot
 # start a process. This script does the rest in plain sight: the move into place, chmod,
@@ -65,12 +65,14 @@ fetch() {
     curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --connect-timeout 15 --retry 2 --output "$2" "${base%/}/$1" && [ -s "$2" ]
 }
-# the archive to standard output: curl, or the local CLEVER_ARCHIVE
+# the archive to standard output (curl, or the local CLEVER_ARCHIVE); the status of the
+# download into $tmp/stream.status, since a pipeline reports only its last command's
 stream() {
     if [ -n "${CLEVER_ARCHIVE:-}" ]; then cat "$CLEVER_ARCHIVE"
     else curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-        --connect-timeout 15 "${base%/}/$archive"
+        --connect-timeout 15 "${base%/}/$1"
     fi
+    echo $? > "$tmp/stream.status"
 }
 # the SHA-256 of a sidecar: its first line's first field
 sidecar_hash() {
@@ -120,14 +122,17 @@ if [ "${CLEVER_INSTALL_PLAIN:-0}" != 1 ] && [ -n "$size" ] && [ -n "$top" ]; the
             printf '\033[?25l'
         fi
         set +e
-        stream | CLEVER_ROOT="$home" "$inst" size="$size" sha256="$expected" top="$top" \
+        # the versioned name the sidecar gives: it cannot be a newer release than the sidecar
+        stream "$top.tar.gz" | CLEVER_ROOT="$home" "$inst" size="$size" sha256="$expected" top="$top" \
             into="$stage" width="$width" $ui
         status=$?
+        dl=$(cat "$tmp/stream.status" 2>/dev/null || echo 1)
         set -e
         if [ "$tty" = 1 ]; then printf '\033[?25h'; fi
         case "$status" in
             0) new=$home/toolchains/$stage/$top ;;
-            2) die 'the archive is not the one the release names; nothing was installed' ;;
+            2) [ "$dl" = 0 ] || die "the download failed (curl status $dl); nothing was installed"
+               die 'the archive is not the one the release names; nothing was installed' ;;
             *) printf 'clever install: clever-install stopped (status %s); unpacking with tar instead\n' "$status"
                rm -rf "$home/toolchains/$stage" ;;
         esac
@@ -139,8 +144,10 @@ if [ -z "$new" ]; then
     if [ -n "${CLEVER_ARCHIVE:-}" ]; then
         cp "$CLEVER_ARCHIVE" "$tmp/$archive" || die 'could not read the archive'
     else
-        printf 'Downloading %s\n' "${base%/}/$archive"
-        fetch "$archive" "$tmp/$archive" || die 'could not download the release archive'
+        name=$archive
+        [ -z "$top" ] || name=$top.tar.gz
+        printf 'Downloading %s\n' "${base%/}/$name"
+        fetch "$name" "$tmp/$archive" || die 'could not download the release archive'
     fi
     actual=$(digest < "$tmp/$archive") || die 'could not hash the archive'
     [ "${actual%% *}" = "$expected" ] || die 'SHA-256 mismatch'
