@@ -90,7 +90,13 @@ if [ -n "${CLEVER_ARCHIVE:-}" ]; then
     [ -r "$CLEVER_ARCHIVE" ] && [ -f "$CLEVER_ARCHIVE.sha256" ] || die "CLEVER_ARCHIVE needs the archive and its .sha256"
     cp "$CLEVER_ARCHIVE.sha256" "$tmp/checksum" || die 'could not read the checksum'
 else
-    fetch "$archive.sha256" "$tmp/checksum" || die 'could not download the checksum'
+    if ! fetch "$archive.sha256" "$tmp/checksum" 2>/dev/null; then
+        # a 404: no release for this platform yet (asked again, since curl --retry can exit 0 on one)
+        code=$(curl -q --silent --location --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+            --output /dev/null --write-out '%{http_code}' "${base%/}/$archive.sha256" 2>/dev/null) || code=
+        [ "$code" != 404 ] || die "there is no prebuilt clever for $platform yet; build it from source: https://cleverlang.org/book/01-quickstart.html#building-from-source"
+        die "could not download ${base%/}/$archive.sha256${code:+ (HTTP $code)}"
+    fi
 fi
 expected=$(sidecar_hash "$tmp/checksum") || die 'invalid SHA-256 sidecar'
 # a sidecar of `HASH SIZE TOP` (tools/release/pack.sh) lets clever-install show progress

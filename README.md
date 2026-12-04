@@ -97,10 +97,18 @@ More waves follow: the network, the foundations, data and media. The compiler it
 
 ## Get started
 
-Hand it to your agent. Paste this into any coding agent:
+On macOS (Apple silicon):
+
+```sh
+curl -fsSL https://cleverlang.org/install.sh | sh
+```
+
+The installer is itself a CleverLang program, and it runs in the kernel sandbox: files under `~/.clever` only, no network, no processes. It checks the release before it unpacks anything, and offers to install the Lean that `clever prove` uses with elan if you do not have it. Other platforms: build from source, below.
+
+Or hand it to your agent. Paste this into any coding agent:
 
 ```text
-Set up CleverLang and try it out. Clone https://github.com/cleverlang/cleverlang and follow docs/book/01-quickstart.md: install Lean with elan if it's missing, run `lake build`, and use .lake/build/bin/clever. Then write a small function of your own with a law (like the clamp example in the quickstart), run `clever check` and `clever prove` on it, and show me what was proved, or the input that breaks it.
+Set up CleverLang and try it out. On macOS on Apple silicon, install it with `curl -fsSL https://cleverlang.org/install.sh | sh` and use ~/.local/bin/clever; elsewhere, clone https://github.com/cleverlang/cleverlang and follow "Building from source" in docs/book/01-quickstart.md. Then write a small function of your own with a law (like the clamp example in the quickstart), run `clever check` and `clever prove` on it, and show me what was proved, or the input that breaks it.
 ```
 
 Or build it yourself from source with [Lean 4.34](lean-toolchain) (via [elan](https://github.com/leanprover/elan)), `clang` and Node 24:

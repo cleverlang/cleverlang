@@ -1,10 +1,24 @@
 # 1. Quickstart
 
-This chapter takes you from a fresh checkout to compiling, running, proving, and auditing your first Clever program across C, WebAssembly, and JavaScript.
+This chapter takes you from installing `clever` to compiling, running, proving, and auditing your first Clever program across C, WebAssembly, and JavaScript.
 
 ---
 
-## Prerequisites & Building `clever`
+## Install
+
+On macOS (Apple silicon):
+
+```sh
+curl -fsSL https://cleverlang.org/install.sh | sh
+```
+
+The script downloads the release archive and hands it to `clever-install`, an installer written in CleverLang that runs in the kernel sandbox: it can read and write files under `~/.clever` only, with no network and no processes. It checks the archive's size and SHA-256 before it unpacks anything, then checks every file in it, and shows each step as it goes. The toolchain goes into `~/.clever/toolchains/`, and `clever` and `cleverc` are linked into `~/.local/bin`; add that to your `PATH` if it is not there.
+
+`clever prove` runs Lean 4.34.0 for laws that Clever's own kernel does not prove and that it has no cached result for. The script looks for that Lean in [elan](https://github.com/leanprover/elan)'s toolchains; if it is missing, it offers to install it with elan (about 560 MB to download). Set `CLEVER_INSTALL_LEAN=yes` or `no` to answer without the question. `sh install.sh --help` lists the other settings.
+
+Other platforms have no prebuilt release yet: build from source, as below.
+
+## Building from source
 
 Clever's compiler is written in **Lean 4.34.0** (core Lean only — no Mathlib). You will need:
 
@@ -20,7 +34,7 @@ export PATH="$HOME/.elan/bin:$PATH"
 lake build
 ```
 
-This produces `.lake/build/bin/clever`. For convenience in this book, we assume:
+This produces `.lake/build/bin/clever`. If you built from source rather than installing, the rest of this book assumes:
 
 ```sh
 alias clever="$PWD/.lake/build/bin/clever"

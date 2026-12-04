@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Toolchain
+- **Install with one command:** the README and the quickstart lead with `curl -fsSL https://cleverlang.org/install.sh | sh` (macOS on Apple silicon); building from source is the quickstart's second section. On a platform with no release yet, `install.sh` says so and links to it, instead of failing on the checksum download.
 - **An installable toolchain:** `tools/release/pack.sh` packs `clever`, `cleverc` (driver and core), the SAT solver of `proof by bv` (CaDiCaL, as Lean ships it), `lib/std`, the C runtime, the intrinsic prelude, `proof_audit.lean` and `cleverc.wasm` into `clever-PLATFORM.tar.gz` with a `toolchain.toml` of hashes; `tools/release/install.sh` installs it into `~/.clever/toolchains/VERSION-PLATFORM` and links `clever` and `cleverc` into `~/.local/bin`; `tools/release/test-install.sh` checks an archive with no source checkout readable.
 - **`clever --version`** prints the version, the build and the hash of the toolchain's `std`.
 - **`std` comes with the toolchain** (one version per toolchain, as Rust's `std` does): a package that imports `std` gets the toolchain's `lib/std` without a `[deps]` entry, a `std` in `[deps]` is replaced by it, and a single file that imports only `std` needs no `clever.toml`.
