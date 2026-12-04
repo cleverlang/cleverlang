@@ -26,7 +26,7 @@ def cadical : IO String := do
     let p := r / "bin" / "cadical"
     if (← Toolchain.installed r) && (← p.pathExists) then return p.toString
   try
-    let lean := (← IO.getEnv "CLEVER_LEAN").getD "lean"
+    let lean ← Toolchain.leanExe
     let pre := (← IO.Process.output { cmd := lean, args := #["--print-prefix"] }).stdout.trimAscii.toString
     let p : System.FilePath := pre ++ "/bin/cadical"
     if !pre.isEmpty && (← p.pathExists) then return p.toString

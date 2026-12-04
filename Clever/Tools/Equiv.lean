@@ -185,7 +185,7 @@ def cmdEquiv (file fName gName : String) (n seed timeout : Nat) : IO UInt32 := d
       let _ ← Proof.leanVersion
       Proof.leanBinary
     catch e =>
-      IO.eprintln s!"clever equiv: {agreeText}, but Lean cannot be run for the proof step (set CLEVER_LEAN or PATH): {e}"
+      IO.eprintln s!"clever equiv: {agreeText}, but Lean cannot be run for the proof step (install it with elan, or set CLEVER_LEAN): {e}"
       return 2
   let dir ← IO.FS.createTempDir
   let thm := "clever_equiv"

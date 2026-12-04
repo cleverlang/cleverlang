@@ -184,8 +184,8 @@ def kernelDeps (core : Core.Program) (parts : ModelParts) (entries : List Entry)
 def leanNotFound (why : String) : String :=
   s!"lean not found: {why}. `clever prove` runs Lean {Lean.versionString} (the version this \
   clever was built with) on the laws it has no cached result for. Install it with elan \
-  (`elan toolchain install leanprover/lean4:v{Lean.versionString}`) and put `lean` on PATH, \
-  or set CLEVER_LEAN to a lean executable. Laws whose results are in the cache need no Lean."
+  (`elan toolchain install leanprover/lean4:v{Lean.versionString}`: clever finds it in elan's \
+  toolchains), or set CLEVER_LEAN to a lean executable. Laws whose results are in the cache need no Lean."
 
 /-- `leanVersion?`, or the error `leanNotFound`. -/
 def leanVersion : IO String := do
@@ -205,7 +205,8 @@ def leanBinary : IO String := do
 the file inside its working directory, so it runs in `dir`. -/
 def compileModel (dir : System.FilePath) : IO String := do
   let o ← IO.Process.output {
-    cmd := ← leanBinary, args := #["-o", "Model.olean", "Model.lean"], cwd := some dir }
+    cmd := ← leanBinary, args := #["-o", "Model.olean", "Model.lean"], cwd := some dir,
+    env := ← Toolchain.leanEnv }
   pure (o.stdout ++ o.stderr)
 
 /-- Lines `(line, message)` of the errors in Lean's output for `Model.lean`. -/
@@ -266,6 +267,7 @@ def runModel (parts : ModelParts) (laws : List (String × String)) :
     throw (IO.userError s!"the Lean model does not check (compiler bug):\n{outS}")
   let audit ← IO.Process.output {
     cmd := ← leanCmd
+    env := ← Toolchain.leanEnv
     args := #["--run", ← findAudit, real.toString, skel.toString] ++
       (laws.map fun (_, lean) => s!"{modelName}.{lean}").toArray }
   IO.FS.removeDirAll tmp

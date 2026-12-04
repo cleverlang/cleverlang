@@ -83,7 +83,7 @@ def compilerFingerprint : IO (Option String) := do
 
 /-! ## Running Lean -/
 
-def leanCmd : IO String := do pure ((← IO.getEnv "CLEVER_LEAN").getD "lean")
+def leanCmd : IO String := Toolchain.leanExe
 
 /-- `4.34.0` from `Lean (version 4.34.0, ...)`; `.error why` when Lean cannot be run. -/
 def leanVersion? : IO (Except String String) := do

@@ -21,7 +21,8 @@ if [ "${1:-}" = "--help" ] && [ "$#" -eq 1 ]; then
         'CLEVER_RELEASE_URL overrides the HTTPS release directory.' \
         'CLEVER_ARCHIVE installs a local archive (its .sha256 sidecar beside it) instead.' \
         'CLEVER_INSTALLER uses a local clever-install (its .sha256 sidecar beside it).' \
-        'CLEVER_INSTALL_PLAIN=1 unpacks with tar instead of clever-install.'
+        'CLEVER_INSTALL_PLAIN=1 unpacks with tar instead of clever-install.' \
+        'CLEVER_INSTALL_LEAN=yes|no installs Lean for clever prove with elan, or not, without asking.'
     exit 0
 fi
 [ "$#" -eq 0 ] || die 'usage: sh install.sh [--help]'
@@ -195,5 +196,48 @@ case ":${PATH:-}:" in
 esac
 command -v clang >/dev/null 2>&1 || command -v cc >/dev/null 2>&1 ||
     printf 'Note: building executables needs a C compiler (clang); none is on PATH.\n'
-command -v lean >/dev/null 2>&1 ||
-    printf 'Note: `clever prove` runs Lean 4 for laws it has no cached proof of; install it with elan (https://lean-lang.org).\n'
+
+# ---- Lean, for `clever prove` -----------------------------------------------------------------
+# clever runs the Lean it was built with (toolchain.toml `lean`) for laws it has no cached
+# proof of, and finds it in elan's toolchains. Found: nothing to do. Missing: with
+# CLEVER_INSTALL_LEAN=yes, or a yes at the prompt, elan installs it into its usual place
+# (and elan itself, with its official installer, if it is not there).
+lean_ver=$(sed -n 's/^lean = "\(v[0-9][0-9A-Za-z.+-]*\)"$/\1/p' "$dest/toolchain.toml")
+elan_home=${ELAN_HOME:-"${HOME:-}/.elan"}
+lean_dir=$elan_home/toolchains/leanprover--lean4---$lean_ver
+if [ -z "$lean_ver" ]; then
+    :
+elif [ -n "${CLEVER_LEAN:-}" ]; then
+    ok "Lean: CLEVER_LEAN=$CLEVER_LEAN"
+elif [ -x "$lean_dir/bin/lean" ]; then
+    ok "Lean ${lean_ver#v} for clever prove: found in $(tilde "$lean_dir")"
+else
+    answer=${CLEVER_INSTALL_LEAN:-}
+    if [ -z "$answer" ] && [ "$tty" = 1 ] && [ -r /dev/tty ]; then
+        printf '\n`clever prove` runs Lean %s for laws it has no cached proof of. It is not installed.\n' "${lean_ver#v}"
+        printf 'Install it with elan into %s? (about 560 MB to download, 2.7 GB on disk) [Y/n] ' "$(tilde "$lean_dir")"
+        read -r answer < /dev/tty || answer=n
+        [ -n "$answer" ] || answer=y
+    fi
+    case "$answer" in
+        [Yy]*)
+            elan=$(command -v elan 2>/dev/null || true)
+            [ -n "$elan" ] || [ ! -x "$elan_home/bin/elan" ] || elan=$elan_home/bin/elan
+            if [ -z "$elan" ]; then
+                printf 'Installing elan, the Lean toolchain manager (https://github.com/leanprover/elan)\n'
+                curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                    --output "$tmp/elan-init.sh" https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh ||
+                    die 'could not download the elan installer'
+                sh "$tmp/elan-init.sh" -y --default-toolchain none || die 'the elan installer failed'
+                elan=$elan_home/bin/elan
+            fi
+            "$elan" toolchain install "leanprover/lean4:$lean_ver" || die "elan could not install Lean $lean_ver"
+            [ -x "$lean_dir/bin/lean" ] || die "elan installed Lean $lean_ver, but not in $lean_dir"
+            ok "Lean ${lean_ver#v} for clever prove: installed by elan in $(tilde "$lean_dir")"
+            ;;
+        *)
+            printf 'Note: `clever prove` runs Lean %s for laws it has no cached proof of. Install it later with\n' "${lean_ver#v}"
+            printf '      elan toolchain install leanprover/lean4:%s   (https://lean-lang.org; clever finds it there)\n' "$lean_ver"
+            ;;
+    esac
+fi

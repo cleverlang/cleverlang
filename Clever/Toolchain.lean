@@ -76,4 +76,34 @@ def versionLine : IO String := do
   let parts := (build.map (s!"build {·}")).toList ++ (std.map (s!"std {·}")).toList
   return s!"clever {version}" ++ (if parts.isEmpty then "" else s!" ({", ".intercalate parts})")
 
+/-- The elan toolchain directory of the Lean this compiler was built with:
+`leanprover--lean4---v4.34.0` under `$ELAN_HOME/toolchains` (default `~/.elan`). -/
+def elanLeanDir : IO (Option FilePath) := do
+  let home ← match ← IO.getEnv "ELAN_HOME" with
+    | some h => pure (some (h : FilePath))
+    | none => pure ((← IO.getEnv "HOME").map (fun h => (h : FilePath) / ".elan"))
+  return home.map (· / "toolchains" / s!"leanprover--lean4---v{Lean.versionString}")
+
+/-- The `lean` that `clever prove` runs: `CLEVER_LEAN`; else that version's `bin/lean` in
+elan's toolchains (elan's `lean` on PATH runs its default toolchain, or the one the working
+directory pins, which need not be this version); else `lean` on PATH. -/
+def leanExe : IO String := do
+  if let some p ← IO.getEnv "CLEVER_LEAN" then return p
+  if let some d ← elanLeanDir then
+    let p := d / "bin" / "lean"
+    if ← p.pathExists then return p.toString
+  return "lean"
+
+/-- The environment for a process that runs `leanExe`: when it is a path, its toolchain as
+`LEAN_SYSROOT` and its `bin` first on `PATH`, so what that Lean starts in turn (a script's
+`findSysroot`, which runs `lean --print-prefix`) finds the same Lean, not one on `PATH`. -/
+def leanEnv : IO (Array (String × Option String)) := do
+  let exe : FilePath := ← leanExe
+  if !exe.isAbsolute then return #[]
+  let some bin := exe.parent | return #[]
+  let some root := bin.parent | return #[]
+  let path := (← IO.getEnv "PATH").getD ""
+  return #[("LEAN_SYSROOT", some root.toString),
+    ("PATH", some (if path.isEmpty then bin.toString else s!"{bin}:{path}"))]
+
 end Clever.Toolchain

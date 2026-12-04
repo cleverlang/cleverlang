@@ -102,6 +102,8 @@ version = "$version"
 platform = "$platform"
 build = "cleverlang $(rev "$here"), cleverc $(rev "$CC_DIR"), $(date -u +%Y-%m-%d)"
 std = "$std_hash"
+# the Lean `clever prove` runs (lean-toolchain); install.sh finds it in elan's toolchains or installs it with elan
+lean = "$(sed -n 's|^leanprover/lean4:||p' "$here/lean-toolchain")"
 
 [sha256]
 clever = "$(sha "$T/bin/clever")"
