@@ -20,6 +20,21 @@ cp tests/interop/rust_driver.rs "$OUT/main.rs"
 ar rcs "$OUT/libinterop.a" "$OUT/interop.o"
 "$RUSTC" --edition 2021 -O -D warnings "$OUT/main.rs" -L "$OUT" -l static=interop -o "$OUT/rust_driver"
 r=$("$OUT/rust_driver")
+# the same declarations under edition 2024 (which wants `unsafe extern`), pulled in with include!
+# as a build.rs that writes them to OUT_DIR would, with no warning
+cat > "$OUT/include2024.rs" <<'RS'
+mod ffi { include!("interop.rs"); }
+fn main() { let _ = ffi::clv_reset as unsafe extern "C" fn(); }
+RS
+if grep -q 'pub fn clv_reset' "$OUT/interop.rs"; then :; else
+  printf 'mod ffi { include!("interop.rs"); }\nfn main() {}\n' > "$OUT/include2024.rs"; fi
+"$RUSTC" --edition 2024 -D warnings -A dead_code "$OUT/include2024.rs" -o "$OUT/include2024"
+# and the C header from C++, which needs its extern "C" block to link
+if command -v "${CXX:-clang++}" >/dev/null; then
+  printf '#include "interop.h"\nint main() { return 0; }\n' > "$OUT/cpp_host.cpp"
+  "${CXX:-clang++}" -std=c++17 -Wall -Werror -fsyntax-only -I "$OUT" "$OUT/cpp_host.cpp"
+  grep -q '^extern "C" {$' "$OUT/interop.h" || { echo "interop: the header has no extern \"C\" block for C++"; exit 1; }
+fi
 # the --trap=return declarations match the wrappers
 "$CLEVER" c tests/heap/reset/reset.clvr --trap=return -o "$OUT/reset.c"
 "$CLEVER" header tests/heap/reset/reset.clvr --trap=return -o "$OUT/reset.h"
