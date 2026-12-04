@@ -191,19 +191,47 @@ def rangeC (sg : Bool) (src d : W) (x : String) : String :=
       else s!"{x} >= {lit (-(2 ^ (n - 1) : Int))}"
     s!"({lo} && {x} < {lit (2 ^ (n - 1))})"
 
-def emitC (p : FloatPrim) (wasm : Bool) (dsts args : List String) : Except String (List String) :=
+/-- The width of the C float that argument `i` of `p` is read as (`fIn`), if it is read as
+one. The C backend may hold such an argument in a `float`/`double` local (`emitC`'s
+`fltArgs`). -/
+def cFloatArg : FloatPrim → Nat → Option W
+  | .add w, i | .sub w, i | .mul w, i | .div w, i | .cmp _ w, i => if i < 2 then some w else none
+  | .sqrt w, 0 | .rsqrt w, 0 => some w
+  | .cvt s _, 0 | .toInt _ s _, 0 | .toIntOk _ s _, 0 => some s
+  | .fast p, i => cFloatArg p i
+  | _, _ => none
+
+/-- The width of the C float `p`'s result is computed as (`fOut`), if it is one. The C
+backend may write such a result into a `float`/`double` local (`emitC`'s `fltDst`). -/
+def cFloatResult : FloatPrim → Option W
+  | .add w | .sub w | .mul w | .div w | .sqrt w | .rsqrt w => some w
+  | .cvt _ t | .ofInt _ _ t => some t
+  | .fast p => cFloatResult p
+  | _ => none
+
+/-- The C statements of `p`. An argument flagged in `fltArgs` is already a C float of the
+width `cFloatArg` gives (no `clv_f32`/`clv_f64` around it), and with `fltDst` the result is
+stored as a C float (no `clv_b32`/`clv_b64`): the C backend keeps a float that is only ever
+used as one in a `float`/`double` local (`Backend/C.lean`, `floatLocals`). Flags on slots
+that `cFloatArg`/`cFloatResult` do not name are ignored. -/
+def emitC (p : FloatPrim) (wasm : Bool) (dsts args : List String) (fltDst : Bool := false)
+    (fltArgs : List Bool := []) : Except String (List String) :=
+  let fi (k : Nat) (w : W) (a : String) : String :=
+    if fltArgs.getD k false && cFloatArg p k == some w then a else fIn w a
+  let fo (w : W) (e : String) : String :=
+    if fltDst && cFloatResult p == some w then e else fOut w e
   match p, dsts, args with
-  | .add w, [d], [a, c] => .ok [s!"{d} = {fOut w s!"{fIn w a} + {fIn w c}"};"]
-  | .sub w, [d], [a, c] => .ok [s!"{d} = {fOut w s!"{fIn w a} - {fIn w c}"};"]
-  | .mul w, [d], [a, c] => .ok [s!"{d} = {fOut w s!"{fIn w a} * {fIn w c}"};"]
-  | .div w, [d], [a, c] => .ok [s!"{d} = {fOut w s!"{fIn w a} / {fIn w c}"};"]
+  | .add w, [d], [a, c] => .ok [s!"{d} = {fo w s!"{fi 0 w a} + {fi 1 w c}"};"]
+  | .sub w, [d], [a, c] => .ok [s!"{d} = {fo w s!"{fi 0 w a} - {fi 1 w c}"};"]
+  | .mul w, [d], [a, c] => .ok [s!"{d} = {fo w s!"{fi 0 w a} * {fi 1 w c}"};"]
+  | .div w, [d], [a, c] => .ok [s!"{d} = {fo w s!"{fi 0 w a} / {fi 1 w c}"};"]
   | .sqrt w, [d], [a] =>
     let fn := if w == .w32 then "__builtin_sqrtf" else "__builtin_sqrt"
-    .ok [s!"{d} = {fOut w s!"{fn}({fIn w a})"};"]
+    .ok [s!"{d} = {fo w s!"{fn}({fi 0 w a})"};"]
   | .rsqrt w, [d], [a] =>
     let fn := if w == .w32 then "__builtin_sqrtf" else "__builtin_sqrt"
     let one := if w == .w32 then "1.0f" else "1.0"
-    .ok [s!"{d} = {fOut w s!"({one} / {fn}({fIn w a}))"};"]
+    .ok [s!"{d} = {fo w s!"({one} / {fn}({fi 0 w a}))"};"]
   | .fma w, [d], [a, c, e] =>
     -- wasm has no fused multiply-add: the integer algorithm of the prelude; natively the
     -- hardware instruction where the target has one
@@ -211,20 +239,20 @@ def emitC (p : FloatPrim) (wasm : Bool) (dsts args : List String) : Except Strin
     else .ok [s!"{d} = clv_fmah{w.bits}({a}, {c}, {e});"]
   | .neg w, [d], [a] => .ok [s!"{d} = ({uT w})({a}) ^ {sgn w};"]
   | .abs w, [d], [a] => .ok [s!"{d} = ({uT w})({a}) & {magMask w};"]
-  | .cmp op w, [d], [a, c] => .ok [s!"{d} = {fIn w a} {op.cOp} {fIn w c};"]
-  | .cvt s t, [d], [a] => .ok [s!"{d} = {fOut t s!"({cF t}){fIn s a}"};"]
+  | .cmp op w, [d], [a, c] => .ok [s!"{d} = {fi 0 w a} {op.cOp} {fi 1 w c};"]
+  | .cvt s t, [d], [a] => .ok [s!"{d} = {fo t s!"({cF t}){fi 0 s a}"};"]
   | .ofInt sg s t, [d], [a] =>
     let it := if sg then iT s else uT s
-    .ok [s!"{d} = {fOut t s!"({cF t})({it})({a})"};"]
+    .ok [s!"{d} = {fo t s!"({cF t})({it})({a})"};"]
   | .toInt sg s t, [d], [a] =>
     let it := if sg then iT t else uT t
-    .ok [s!"\{ {cF s} clv_x = {fIn s a}; {d} = {rangeC sg s t "clv_x"} ? ({uT t})({it})clv_x : 0; }"]
+    .ok [s!"\{ {cF s} clv_x = {fi 0 s a}; {d} = {rangeC sg s t "clv_x"} ? ({uT t})({it})clv_x : 0; }"]
   | .toIntOk sg s t, [d], [a] =>
-    .ok [s!"\{ {cF s} clv_x = {fIn s a}; {d} = {rangeC sg s t "clv_x"}; }"]
+    .ok [s!"\{ {cF s} clv_x = {fi 0 s a}; {d} = {rangeC sg s t "clv_x"}; }"]
   | .toBits w, [d], [a] =>
     .ok [s!"{d} = ((({uT w})({a})) & {magMask w}) > {infBits w} ? {qnanBits w} : ({uT w})({a});"]
   | .fromBits _, [d], [a] | .relabel _, [d], [a] => .ok [s!"{d} = {a};"]
-  | .fast p, ds, as => emitC p wasm ds as
+  | .fast p, ds, as => emitC p wasm ds as fltDst fltArgs
   | _, _, _ => .error s!"C backend: primitive {p.name}: wrong number of operands"
 
 /-- The integer fused multiply-add of the wasm C dialect (and of native targets without an

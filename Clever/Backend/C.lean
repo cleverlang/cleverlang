@@ -274,6 +274,9 @@ structure FCtx where
   /-- `@musttail`: the calls of these functions, each followed by its `ret`
   (`TailCall.normalize`), are printed as guaranteed tail calls. -/
   tailCalls : List String := []
+  /-- Locals held as a C float (`float`/`double` of this width) instead of their bits
+  (`floatLocals`). -/
+  flt : Std.HashMap LocalId W := {}
 
 /-- Module-level context. -/
 structure MCtx where
@@ -368,12 +371,23 @@ def opndTy (fc : FCtx) : Operand → M VTy
 
 /-- Name of a local as an rvalue: a `const` (`&`) parameter is cast to `uint8_t *`. -/
 def rname (fc : FCtx) (l : Local) : String :=
-  if fc.readOnly.contains l.id then s!"((uint8_t *){lname l})" else lname l
+  if fc.readOnly.contains l.id then s!"((uint8_t *){lname l})" else
+  match fc.flt.get? l.id with
+  | some w => s!"clv_b{w.bits}({lname l})"
+  | none => lname l
 
 /-- Plain rendering (assignment / argument / condition context). -/
 def plain (fc : FCtx) : Operand → M String
   | .local id => return rname fc (← localOf fc id)
   | .imm w n => do checkImm fc w n; return lit w n
+
+/-- An operand stored into a float local of width `w` (`FCtx.flt`): a float local as it is,
+anything else (bits) through `clv_f32`/`clv_f64`. -/
+def fltOpnd (fc : FCtx) (w : W) : Operand → M String
+  | .local id => do
+    if fc.flt.contains id then return lname (← localOf fc id)
+    return s!"clv_f{w.bits}({← plain fc (.local id)})"
+  | o => do return s!"clv_f{w.bits}({← plain fc o})"
 
 /-- Operand of an op of width `w`, rendered in the op type (`uint32_t` for `w ≤ 32`,
 `uint64_t`, `clv_u128`); checks it is a `bv w`. -/
@@ -383,7 +397,7 @@ def opnd (fc : FCtx) (w : W) (o : Operand) (what : String := "operand") : M Stri
     fail s!"C backend: function {fc.fname}: {what} has type {t}, expected {VTy.bv w}"
   match o with
   | .local id =>
-    let n := lname (← localOf fc id)
+    let n := rname fc (← localOf fc id)
     return if w.bits < 32 then s!"(uint32_t){n}" else n
   | .imm w n => return lit w n
 
@@ -420,8 +434,12 @@ def iteCond (fc : FCtx) (o : Operand) (t e : List Inst) : M String := do
     return s!"__builtin_expect(!!({← cond fc o}), {if traps t then 0 else 1})"
   branchCond fc o
 
-def expectDst (fc : FCtx) (id : LocalId) (t : VTy) (what : String) : M String := do
+def expectDst (fc : FCtx) (id : LocalId) (t : VTy) (what : String) (fltOk : Bool := false) :
+    M String := do
   let l ← localOf fc id
+  -- only the writers that print a float local's C type may name one (`FCtx.flt`)
+  if fc.flt.contains id && !fltOk then
+    fail s!"C backend: function {fc.fname}: {what} writes the float local {lname l} as bits"
   unless l.ty == t do
     fail s!"C backend: function {fc.fname}: {what}: destination {lname l} has type {l.ty}, expected {t}"
   return lname l
@@ -660,11 +678,13 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       fail s!"C backend: function {fc.fname}: sext to i128 is not legal on wasm32"
     emit s!"{ind}{d} = ({wTy toW})({sTy toW})({sTy fromW}){← plain fc a};"
   | .select dst ty c a b => do
-    let d ← expectDst fc dst ty "select"
+    let d ← expectDst fc dst ty "select" (fltOk := true)
     let ta ← opndTy fc a; let tb ← opndTy fc b
     unless ta == ty && tb == ty do
       fail s!"C backend: function {fc.fname}: select operands have types {ta}, {tb}, expected {ty}"
-    emit s!"{ind}{d} = {← cond fc c} ? {← plain fc a} : {← plain fc b};"
+    match fc.flt.get? dst with
+    | some w => emit s!"{ind}{d} = {← cond fc c} ? {← fltOpnd fc w a} : {← fltOpnd fc w b};"
+    | none => emit s!"{ind}{d} = {← cond fc c} ? {← plain fc a} : {← plain fc b};"
   | .mov dst src => do
     let l ← localOf fc dst
     let t ← opndTy fc src
@@ -673,7 +693,9 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
     -- `x = x` (a source self-assignment the optimizer keeps) changes nothing and is a
     -- `-Wself-assign` warning, which optimized C must not have: print nothing
     unless src == .local dst do
-      emit s!"{ind}{lname l} = {← plain fc src};"
+      match fc.flt.get? dst with
+      | some w => emit s!"{ind}{lname l} = {← fltOpnd fc w src};"
+      | none => emit s!"{ind}{lname l} = {← plain fc src};"
   | .alloca dst size align => do
     let d ← expectDst fc dst .ptr "alloca"
     let st ← get
@@ -701,7 +723,9 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
     | .bv dw =>
       unless w.bits ≤ dw.bits do
         fail s!"C backend: function {fc.fname}: load {w} into narrower {lname l} : {l.ty}"
-      emit s!"{ind}{lname l} = clv_ld{w.bits}({← addrExpr fc a});"
+      match fc.flt.get? dst with
+      | some fw => emit s!"{ind}{lname l} = clv_f{fw.bits}(clv_ld{w.bits}({← addrExpr fc a}));"
+      | none => emit s!"{ind}{lname l} = clv_ld{w.bits}({← addrExpr fc a});"
     | .ptr =>
       -- a pointer slot of a `par for` context block (IR.lean, *Typing rules*)
       unless w == .w64 do
@@ -747,10 +771,29 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
         unless ta == t do
           fail s!"C backend: function {fc.fname}: primitive {p.name}: argument of type {ta}, expected {t}"
       for (d, t) in dsts.zip sig.results do
-        let _ ← expectDst fc d t s!"primitive {p.name}"
+        let _ ← expectDst fc d t s!"primitive {p.name}" (fltOk := true)
     let ds ← dsts.mapM fun d => do pure (lname (← localOf fc d))
-    let as_ ← args.mapM (plain fc)
-    match p.emitC fc.wasm ds as_ with
+    -- a float local (`FCtx.flt`) is passed as the C float it is where the primitive reads
+    -- a float of its width, and anywhere else as its bits (`plain`)
+    let fltAt (k : Nat) (o : Operand) : Bool := match p, o with
+      | .float fp, .local id => (fc.flt.get? id).isSome && fp.cFloatArg k == fc.flt.get? id
+      | _, _ => false
+    let as_ ← (args.zipIdx).mapM fun (o, k) => match o with
+      | .local id => do
+        if fltAt k o then return lname (← localOf fc id) else plain fc o
+      | _ => plain fc o
+    let fltDst ← match dsts.filterMap fc.flt.get? with
+      | [] => pure false
+      | [w] => match p with
+        | .float fp =>
+          if dsts.length == 1 && fp.cFloatResult == some w then pure true
+          else fail s!"C backend: function {fc.fname}: primitive {p.name} writes the float local {dsts} as bits"
+        | _ => fail s!"C backend: function {fc.fname}: primitive {p.name} writes the float local {dsts} as bits"
+      | _ => fail s!"C backend: function {fc.fname}: primitive {p.name} writes several float locals"
+    let out := match p with
+      | .float fp => fp.emitC fc.wasm ds as_ fltDst ((args.zipIdx).map fun (o, k) => fltAt k o)
+      | _ => p.emitC fc.wasm ds as_
+    match out with
     | .ok lines => lines.forM fun l => emit s!"{ind}{l}"
     | .error e => fail e
   | .vload dst lane n a => do
@@ -825,14 +868,17 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
     let as_ ← callArgs fc callee ps args
     unless dsts.length == rs.length do
       fail s!"C backend: function {fc.fname}: call to {callee} binds {dsts.length} results, it returns {rs.length}"
-    let ds ← (dsts.zip rs).mapM fun (d, r) => expectDst fc d r s!"call to {callee}"
+    let ds ← (dsts.zip rs).mapM fun (d, r) =>
+      expectDst fc d r s!"call to {callee}" (fltOk := dsts.length == 1)
     -- from a function with a stack check to another one: pass the thread's limit on
     let (cname, as_) := if fc.guarded && kind == .direct && mc.guarded.contains callee then
         (guardName cname, if as_.isEmpty then "clv_sl" else as_ ++ ", clv_sl")
       else (cname, as_)
     match ds with
     | [] => emit s!"{ind}{cname}({as_});"
-    | [d] => emit s!"{ind}{d} = {cname}({as_});"
+    | [d] => match dsts.head?.bind fc.flt.get? with
+      | some w => emit s!"{ind}{d} = clv_f{w.bits}({cname}({as_}));"
+      | none => emit s!"{ind}{d} = {cname}({as_});"
     | ds =>
       emit s!"{ind}\{ {retTyName rs} clv_r = {cname}({as_});"
       for (d, k) in ds.zipIdx do
@@ -963,6 +1009,84 @@ partial def usesDefs : List Inst → List LocalId × List LocalId
       | .trap .. | .br _ => ([], [])
     (r' ++ r, w' ++ w)
 
+/-- The locals of `f` printed as a C float (`float`/`double`) instead of their bits
+(`FCtx.flt`), with their width. Floats live in `uint32_t`/`uint64_t` locals and every float
+operation converts with `clv_f32`/`clv_b32`; clang then keeps a value that is only ever a
+float, such as the running minimum of a search, in integer registers, selects it there and
+moves it between register files (a sphere raytracer was 1.16x C, 0.96x with this). A local
+qualifies when it is a 32- or 64-bit bitvector, not a parameter, every write to it is a float
+result of its width (`FloatPrim.cFloatResult`), a `mov`, a `select`, a `load` or the single
+result of a call, and every
+read is a float argument of its width (`FloatPrim.cFloatArg`) or the source of a `mov` or
+`select` into another qualifying local of the same width: the greatest such set. Writes
+from bits go through `clv_f32`/`clv_f64`, so only the C type of the local changes, never a
+value. -/
+partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
+  -- reads: (local, how): `some w` a float argument of width `w`, `none` anything else;
+  -- copies: (source, destination) of `mov`/`select`
+  let rec walk (xs : List Inst) (acc : Array (LocalId × Option W) × Array (LocalId × LocalId) × List LocalId) :
+      Array (LocalId × Option W) × Array (LocalId × LocalId) × List LocalId :=
+    xs.foldl (fun (rd, cp, bad) i =>
+      let other (ls : List LocalId) (rd : Array (LocalId × Option W)) := ls.foldl (fun r l => r.push (l, none)) rd
+      match i with
+      | .block _ b | .loop _ b => walk b (rd, cp, bad)
+      | .ite c t e => walk e (walk t (other (opLocals c) rd, cp, bad))
+      | .mov d src =>
+        match src with
+        | .local x => (rd, cp.push (x, d), bad)
+        | _ => (rd, cp, bad)
+      | .select d _ c a b =>
+        let cp := [a, b].foldl (fun cp o => match o with | .local x => cp.push (x, d) | _ => cp) cp
+        (other (opLocals c) rd, cp, bad)
+      | .load d w _ =>
+        let (r, _) := usesDefs [i]
+        (other r rd, cp, if w == .w32 || w == .w64 then bad else d :: bad)
+      | .prim ds p as_ =>
+        let rd := (as_.zipIdx).foldl (fun rd (o, k) => match o with
+          | .local x => rd.push (x, match p with | .float fp => fp.cFloatArg k | _ => none)
+          | _ => rd) rd
+        let bad := match p, ds with
+          | .float fp, [d] => if fp.cFloatResult.isSome then bad else d :: bad
+          | _, _ => ds ++ bad
+        (rd, cp, bad)
+      -- a call's single result is written as bits and converted (`clv_f32`/`clv_f64`)
+      | .call _ [_] _ as_ => (other (as_.flatMap opLocals) rd, cp, bad)
+      | _ =>
+        let (r, w) := usesDefs [i]
+        (other r rd, cp, w ++ bad)) acc
+  let (reads, copies, bad) := walk f.body (#[], #[], f.params)
+  let width (l : Local) : Option W := match l.ty with
+    | .bv .w32 => some .w32 | .bv .w64 => some .w64 | _ => none
+  -- float results of the wrong width disqualify their destination
+  let rec resW (xs : List Inst) (acc : List LocalId) : List LocalId :=
+    xs.foldl (fun acc i => match i with
+      | .block _ b | .loop _ b => resW b acc
+      | .ite _ t e => resW e (resW t acc)
+      | .prim [d] (.float fp) _ =>
+        if (f.findLocal? d).bind width == fp.cFloatResult then acc else d :: acc
+      | _ => acc) acc
+  let bad := resW f.body bad
+  let mut cand : Std.HashMap LocalId W := {}
+  for l in f.locals do
+    if let some w := width l then
+      unless bad.contains l.id do cand := cand.insert l.id w
+  -- a local that is never read stays as it is (`usesDefs` declares it)
+  let used : Std.HashMap LocalId Unit := reads.foldl (fun m (x, _) => m.insert x ()) {}
+  let used := copies.foldl (fun m (x, _) => m.insert x ()) used
+  cand := cand.filter fun id _ => used.contains id
+  let mut changed := true
+  while changed do
+    changed := false
+    for (x, how) in reads do
+      if let some w := cand.get? x then
+        unless how == some w do
+          cand := cand.erase x; changed := true
+    for (x, d) in copies do
+      if let some w := cand.get? x then
+        unless cand.get? d == some w do
+          cand := cand.erase x; changed := true
+  return cand
+
 /-- May control fall off the end of this instruction list? (Conservative: `true` unless the
 last instruction is `ret` / `trap` / `br`, or an `ite` whose arms both exit.) -/
 partial def mayFallOff (is : List Inst) : Bool :=
@@ -1055,7 +1179,8 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
                      freestanding := mc.freestanding,
                      readOnly := f.readOnly, trapRet := mc.trapRet, mayTrap := mc.mayTrap,
                      guarded := mc.guarded.contains f.name,
-                     aligned := dataAligned mc f, tailCalls }
+                     aligned := dataAligned mc f, tailCalls,
+                     flt := if mc.wasm then {} else floatLocals f }
   let body : M Unit := do
     if let some k := mc.count.bind (·.get? f.name) then emit s!"  __atomic_fetch_add(&clv_fcnt[{k}], 1, __ATOMIC_RELAXED);"
     insts mc fc "  " [] f.body
@@ -1077,7 +1202,10 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
     if declared.contains l.id then continue
     if readSet.contains l.id || writeSet.contains l.id then
       declared := declared.insert l.id ()
-      decls := decls.push s!"  {declare l.ty (lname l)} = {if l.ty matches .vec .. then "{0}" else "0"};"
+      let ty := match fc.flt.get? l.id with
+        | some w => if w == W.w32 then "float " ++ lname l else "double " ++ lname l
+        | none => declare l.ty (lname l)
+      decls := decls.push s!"  {ty} = {if l.ty matches .vec .. then "{0}" else "0"};"
       unless readSet.contains l.id do voids := voids.push s!"  (void){lname l};"
   for p in f.params do
     unless readSet.contains p do

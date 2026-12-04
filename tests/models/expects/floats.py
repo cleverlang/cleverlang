@@ -288,6 +288,16 @@ def register(m):
             return F(32, hi)
         return F(32, x)
 
+    def nearest(x):
+        x = fm.bits(32, x)
+        bt, bi = fm.bits(32, "1e30"), 6
+        for i, v in enumerate(("5", "-3", "9", "0.1", "-7.5", "2")):
+            d = fm.sub(32, fm.bits(32, v), x)
+            d = fm.mul(32, d, d)
+            if fm.cmp(32, "lt", d, bt):
+                bt, bi = d, i
+        return Tup((F(32, fm.sqrt(32, bt)), bi))
+
     vecs = [("[f64:0x3ff0000000000000,f64:0x4000000000000000,f64:0x4008000000000000]",
              "[f64:0x3fb999999999999a,f64:0x3fc999999999999a,f64:0x3fd3333333333333]"),
             ("[]", "[]"),
@@ -307,6 +317,7 @@ def register(m):
           ["[f32:0x3f800000,f32:0x7fc00000,f32:0x00800000,f32:0x3dcccccd]", "f32:0x3f000000"]]),
         ("poly", poly, [[a(64, fm.bits(64, v))] for v in ("0", "1", "1.5", "-2.25", "1e300")]),
         ("clamp", clamp, [[a(32, fm.bits(32, v))] for v in ("0.5", "-7", "7", "nan", "-0.0")]),
+        ("nearest", nearest, [[a(32, fm.bits(32, v))] for v in ("0", "4.9", "-100", "1e30", "nan", "0.1")]),
     ]
 
     # ---- gpu_flt (SPEC-v3 §5.7 on Metal): elementwise kernels and F32 reductions
