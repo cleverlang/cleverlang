@@ -14,6 +14,8 @@
 #   * Seatbelt (macOS) does not mediate socket(AF_INET) itself; bind/connect/sendto on it fail.
 #     On Linux the seccomp filter makes socket() itself fail (tests/sandbox/linux.sh).
 #
+# ports.clvr: `@sandbox(connect = [47123], listen = [47123])`, built without --sandbox: TCP on
+# 47123 only (bind EPERM, connect to port 9 EPERM), the host found by name.
 # Also: the same executables without --sandbox (the control: the probe succeeds everywhere);
 # fail-closed (an Fs root that does not exist: exit 70 before main); --print-sandbox;
 # `clever build --sandbox` and `sandbox = true` in a [[bin]]; the trust report's row.
@@ -56,6 +58,18 @@ for p in pure fs net fsnet; do
     || { echo "FAIL $p without --sandbox: $open"; fail=1; }
 done
 echo "ok   control: without --sandbox the probe succeeds in all four (open, create, bind, connect, fork, exec)"
+# @sandbox(connect = [..], listen = [..]): only those TCP ports, and no --sandbox needed
+"$CLEVER" c tests/sandbox/ports.clvr --exe --link tests/sandbox/probe.c -o "$OUT/ports"
+set +e
+got=$("$OUT/ports"); code=$?
+set -e
+want="probe open_outside=EPERM create_root=EPERM socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
+if [[ $code == 0 && $got == *"echoed: allowed port"* && $got == *"$want"* ]]; then
+  echo "ok   @sandbox ports: port 47123 by name (localhost) works; bind of port 0 and connect to port 9 denied | ${want#probe }"
+else echo "FAIL @sandbox ports (exit $code): $got"; fail=1; fi
+"$CLEVER" trust tests/sandbox/ports.clvr --no-env > "$OUT/trust-ports.txt"
+grep -q "kernel sandbox .*Net, Out (@sandbox: TCP connect \[47123\], listen \[47123\])" "$OUT/trust-ports.txt" \
+  || { echo "FAIL clever trust @sandbox:"; grep -i sandbox "$OUT/trust-ports.txt"; fail=1; }
 # fail-closed: the sandbox cannot be installed (an Fs root that does not exist), main never runs
 set +e
 msg=$(CLEVER_ROOT="$OUT/no-such-dir" "$OUT/fs" 2>&1); code=$?

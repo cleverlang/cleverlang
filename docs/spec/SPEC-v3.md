@@ -2616,6 +2616,20 @@ walker, Lower and the backends are right.
    Not covered: what the runtime opened before `main` (the standard descriptors); a custom
    `cap class` linked with `--caps=host` gets no kernel permission of its own, so its host
    code runs under the standard capabilities' profile; other platforms refuse to run.
+6. **`@sandbox`: the network, port by port** (2026-12-04). A top-level
+   `@sandbox(connect = [443], listen = [8080])` names the TCP ports the program's executable
+   may connect to and listen on (each list optional, ports 1 to 65535, each once; at most one
+   `@sandbox` per program). A program that declares it always installs the kernel sandbox
+   (`clever c --exe` and `clever build` need no `--sandbox`). With `Net` reachable from
+   `main`, macOS allows `network-outbound (remote tcp "*:P")` for each `connect` port and
+   `network-bind`/`network-inbound (local tcp "*:P")` for each `listen` port instead of
+   `network*`; Linux adds Landlock `LANDLOCK_RULE_NET_PORT` rules (`CONNECT_TCP`,
+   `BIND_TCP`) with TCP handled, and a kernel without Landlock ABI 4 (Linux 6.7) makes the
+   program exit 70. Without `Net` the ports are moot: the network is denied as in item 5.
+   Name resolution keeps working (macOS: mDNSResponder; Linux: the resolver's files).
+   Hosts are not filtered, only ports; Linux does not restrict UDP. Tested:
+   tests/sandbox/ports.clvr in run.sh and linux.sh (the allowed port works by name, the probe's
+   bind of another port and connect to port 9 are denied).
 
 ### 4.6 State passing: `&mut Storage` is provable
 

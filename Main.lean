@@ -467,9 +467,9 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.printSandbox then
     let some file := (pos.drop 1).head? | IO.eprintln usage; return 2
     let src ← Driver.loadSource file
-    match (do let core ← Driver.frontend src o.host.caps; Driver.toFlow core .c o.optimizes) with
+    match (do let core ← Driver.frontend src o.host.caps; pure (core, ← Driver.toFlow core .c o.optimizes)) with
     | .error e => IO.eprintln (Driver.formatError file e); return 1
-    | .ok m => IO.print (Backend.Sandbox.describe (Backend.Sandbox.capsOf m)); return 0
+    | .ok (core, m) => IO.print (Backend.Sandbox.describe (Backend.Sandbox.capsOf m) core.netPolicy); return 0
   let debugCFile := match out with
     | some p => if p.endsWith ".c" then p else p ++ ".c"
     | none => "clever.c"

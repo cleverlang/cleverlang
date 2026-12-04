@@ -607,6 +607,11 @@ inductive Decl where
   | limits (pos : Pos) (heap : Option Nat) (stack : Option Nat)
   /-- `@budget(code = N unit)` (SPEC-v3 §6.7): the code-size budget in bytes. -/
   | budget (pos : Pos) (code : Nat)
+  /-- `@sandbox(connect = [443], listen = [8080])`: the network the program's executable may
+  use, which the kernel sandbox enforces (`Backend.Sandbox`): outbound TCP to the `connect`
+  ports, binding and accepting TCP on the `listen` ports, nothing else. A program that says it
+  always installs the sandbox (`clever c --exe`, `clever build`). -/
+  | sandbox (pos : Pos) (connect : List Nat) (listen : List Nat)
   /-- `@consensus` (SPEC-v3 §5.7): the program is consensus code; floats are rejected. -/
   | consensus (pos : Pos)
   /-- `@unroll` (`true`) / `@rolled` (`false`) of the range loops, by the position of their
@@ -624,6 +629,7 @@ def Decl.name : Decl → String
   | .const d => d.name | .data d => d.name | .func d => d.name | .law d => d.name
   | .module _ n .. => n | .inst d => d.name | .enum d => d.name | .limits .. => "@limits"
   | .budget .. => "@budget"
+  | .sandbox .. => "@sandbox"
   | .consensus .. => "@consensus"
   | .loopHints .. => "@unroll"
   | .trait d => d.name | .impl d => s!"impl {d.trait}"
@@ -633,6 +639,7 @@ def Decl.pos : Decl → Pos
   | .const d => d.pos | .data d => d.pos | .func d => d.pos | .law d => d.pos
   | .module p .. => p | .inst d => d.pos | .enum d => d.pos | .limits p .. => p
   | .budget p _ => p
+  | .sandbox p .. => p
   | .consensus p => p
   | .loopHints hs => (hs.head?.map (·.1)).getD {}
   | .trait d => d.pos | .impl d => d.pos

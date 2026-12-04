@@ -474,7 +474,7 @@ def lexAttr (s : LState) : Except String LState :=
     let j := wordEnd src a
     let name := sliceStr src a j
     -- `@limits(heap = 64 MiB)` (SPEC-v3 §2.1), `@budget(code = 200 KiB)` (§6.7): ordinary tokens
-    if name == "limits" || name == "budget" then .ok ((s.advTo j).push (.attr name none) p) else
+    if name == "limits" || name == "budget" || name == "sandbox" then .ok ((s.advTo j).push (.attr name none) p) else
     -- `@derive(Eq, Ord)` (SPEC-v3 §3.6): the argument is the text up to `)` on the line
     if name == "derive" && src[j]? == some '(' then
       let rec closeParen (k : Nat) (fuel : Nat) : Option Nat :=

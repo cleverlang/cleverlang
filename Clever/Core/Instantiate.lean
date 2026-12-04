@@ -217,6 +217,7 @@ def renameBody (env : Env) : FunBody → M FunBody
 def renameDecl (env : Env) : Decl → M Decl
   | .limits p h s => pure (.limits p h s)
   | .budget p c => pure (.budget p c)
+  | .sandbox p c l => pure (.sandbox p c l)
   | .consensus p => pure (.consensus p)
   | .loopHints hs => pure (.loopHints hs)
   | .const d => do

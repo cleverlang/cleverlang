@@ -875,6 +875,13 @@ structure Const where
   value : Value
   deriving Repr, BEq, Inhabited
 
+/-- `@sandbox(connect = [..], listen = [..])`: the TCP ports the kernel sandbox allows the
+program's executable (`Backend.Sandbox`). -/
+structure NetPolicy where
+  connect : List Nat := []
+  listen : List Nat := []
+  deriving Repr, BEq, Inhabited
+
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
@@ -896,6 +903,9 @@ structure Program where
   concSeed : Nat := 0
   /-- The code-size budget of `@budget(code = ..)` in bytes (SPEC-v3 §6.7). -/
   codeBudget : Option Nat := none
+  /-- `@sandbox(..)`: the program's network, enforced by the kernel sandbox its executable
+  always installs; `none`: no `@sandbox` (then `--sandbox` allows all of `Net`, if used). -/
+  netPolicy : Option NetPolicy := none
   /-- `@unroll` (`true`) and `@rolled` (`false`) range loops, by the position of their `for`
   (SPEC-v2 §7.2): hints to loop expansion in `Flow.Lower`; no meaning of their own. -/
   loopHints : List (Pos × Bool) := []

@@ -404,7 +404,7 @@ def build (rq : Request) : IO Result := do
     | .ok _ => pure ()
     | .error e => fail e
   let entry ← if rq.kind == .exe then
-      match Driver.exeEntryLines core (if host.sandbox then some (Backend.Sandbox.capsOf m) else none) with
+      match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none) with
       | .ok l => pure l
       | .error e => fail e
     else pure []

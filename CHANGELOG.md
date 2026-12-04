@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Security
+- **`@sandbox(connect = [443], listen = [8080])`:** a program names the TCP ports its executable may use, and the kernel sandbox allows only those (macOS Seatbelt port rules; Linux Landlock TCP port rules, ABI 4 or the program exits 70). A program that declares it always installs the sandbox, with or without `--sandbox`. `--print-sandbox` and `clever trust` show the ports.
+- **Fixed:** `--sandbox` executables with `Net` could not resolve host names on macOS (only numeric addresses worked): the profile now allows the metadata of the `/var` and `/etc` symlinks the resolver goes through.
+
 ## [0.1.0] — 2026-12-03
 
 First public release of Clever, a verified systems language implemented in Lean 4 (`v4.34.0`, core Lean only, no Mathlib). 0.1 is a beta: the language, standard library and tools are tested and used to build real programs, but names and interfaces may still change before 1.0.

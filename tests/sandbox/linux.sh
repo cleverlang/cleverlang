@@ -2,6 +2,8 @@
 # `--sandbox` on Linux (Landlock + no_new_privs + seccomp-bpf, Clever/Backend/Sandbox.lean),
 # run on a real Linux kernel in a container: the C that `clever c --exe --sandbox` writes for
 # tests/sandbox/{pure,fs,net,fsnet}.clvr is compiled there by gcc (musl) with probe.c and run.
+# Also ports.clvr (`@sandbox(connect = [47123], listen = [47123])`, no --sandbox flag): TCP
+# only on 47123 (Landlock ABI >= 4; an older kernel refuses to run it, exit 70).
 # Expected (EPERM from the kernel; unlike Seatbelt, seccomp makes socket() itself fail):
 #
 #               open /etc/passwd  create in root  socket  bind   connect  fork   exec
@@ -34,6 +36,8 @@ for p in pure fs net fsnet; do
   test -s "$OUT/$p.c"
   "$CLEVER" c tests/sandbox/$p.clvr --exe -o "$OUT/$p-open" 2> /dev/null || true
 done
+"$CLEVER" c tests/sandbox/ports.clvr --exe -o "$OUT/ports" 2> /dev/null || true   # @sandbox: no flag
+test -s "$OUT/ports.c"
 cp tests/sandbox/probe.c "$OUT/"
 cat > "$OUT/in.sh" <<'IN'
 set -e
@@ -46,6 +50,8 @@ for p in pure fs net fsnet; do
   echo "== $p"; CLEVER_ROOT=root-$p ./$p || echo " [exit $?]"; echo
   echo "== $p-open"; CLEVER_ROOT=root-$p-open ./$p-open || echo " [exit $?]"; echo
 done
+gcc -std=c11 -O2 -w -D_GNU_SOURCE ports.c probe.c -o ports -lpthread
+echo "== ports"; ./ports || echo " [exit $?]"; echo
 echo "== fail-closed"; CLEVER_ROOT=/no/such/dir ./fs || echo " [exit $?]"
 IN
 docker run --rm -v "$PWD/$OUT:/w" "$IMG" sh /w/in.sh > "$OUT/log.txt" 2>&1 || true
@@ -60,6 +66,8 @@ check pure "fib(90) = 2880067194370816120" "probe open_outside=EACCES create_roo
 check fs "read back: sandboxed hello" "probe open_outside=EACCES create_root=ok socket=EPERM bind=no-socket connect=EPERM fork=EPERM exec=EPERM"
 check net "echoed: ping over loopback" "probe open_outside=EACCES create_root=EACCES socket=ok bind=ok connect=ok(ECONNREFUSED) fork=EPERM exec=EPERM"
 check fsnet "stored 22" "probe open_outside=EACCES create_root=ok socket=ok bind=ok connect=ok(ECONNREFUSED) fork=EPERM exec=EPERM"
+# @sandbox(connect = [47123], listen = [47123]): Landlock's TCP port rules (ABI >= 4)
+check ports "echoed: allowed port" "probe open_outside=EACCES create_root=EACCES socket=ok bind=EACCES connect=EACCES fork=EPERM exec=EPERM"
 for p in pure fs net fsnet; do
   check $p-open "" "probe open_outside=ok create_root=ok socket=ok bind=ok connect=ok(ECONNREFUSED) fork=ok"
   # exec succeeded in the control: the process became `true`, so no exec= field follows

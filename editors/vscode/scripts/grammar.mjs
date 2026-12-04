@@ -48,12 +48,12 @@ export const contextual = {
   language: ["this", "it", "result"],
   // `once (..) -> R` function types (v3 §3.5)
   typeWord: ["once"],
-  // `@limits(heap = 64 MiB, stack = 1 MiB)`, `@budget(code = 200 KiB)`
+  // `@limits(heap = 64 MiB, stack = 1 MiB)`, `@budget(code = 200 KiB)`, `@sandbox(connect = [443])`
   limitsWord: ["heap", "stack", "code", "B", "KiB", "MiB"],
 };
 
 // ---- attributes (Lexer.lean `lexAttr`, Parser.lean `parseDecl`, statement attributes) ------
-export const attributes = ["hw", "align", "native", "limits", "budget", "derive", "noabort", "world",
+export const attributes = ["hw", "align", "native", "limits", "budget", "sandbox", "derive", "noabort", "world",
   "consensus", "symbol", "unroll", "rolled", "cold", "inline", "musttail"];
 
 // ---- literal suffixes (Lexer.lean `suffixOf?`, `floatAt?`) --------------------------------

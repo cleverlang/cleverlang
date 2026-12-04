@@ -1838,6 +1838,36 @@ partial def parseDecl : P Decl := do
       if (← peekTok) == .comma then bump_ else break
     expect_ .rparen "`)` to close `@limits(..)`"
     return .limits t.pos heap stack
+  | .attr "sandbox" _ =>
+    -- `@sandbox(connect = [443, 80], listen = [8080])`: the TCP ports the kernel sandbox allows
+    bump_
+    expect_ .lparen "`(` after `@sandbox`"
+    let mut connect : Option (List Nat) := none
+    let mut listen : Option (List Nat) := none
+    if (← peekTok) != .rparen then
+      repeat
+        let (q, key) ← expectIdent "`connect` or `listen` in `@sandbox(..)`"
+        unless key == "connect" || key == "listen" do
+          failAt q s!"`@sandbox` sets `connect` and `listen` (TCP ports), not `{key}`"
+        if (key == "connect" && connect.isSome) || (key == "listen" && listen.isSome) then
+          failAt q s!"`{key}` is set twice in `@sandbox`"
+        expect_ .assign s!"`=` after `{key}`"
+        expect_ .lbracket s!"`[` to start the ports of `{key}`"
+        let mut ports : List Nat := []
+        if (← peekTok) != .rbracket then
+          repeat
+            let n ← peek
+            let .intLit v none _ := n.tok | failAt n.pos "expected a TCP port such as `443`"
+            unless 0 < v && v < 65536 do failAt n.pos s!"a TCP port is 1 to 65535, not {v}"
+            if ports.contains v then failAt n.pos s!"port {v} is listed twice"
+            bump_
+            ports := ports ++ [v]
+            if (← peekTok) == .comma then bump_ else break
+        expect_ .rbracket s!"`]` to close the ports of `{key}`"
+        if key == "connect" then connect := some ports else listen := some ports
+        if (← peekTok) == .comma then bump_ else break
+    expect_ .rparen "`)` to close `@sandbox(..)`"
+    return .sandbox t.pos (connect.getD []) (listen.getD [])
   | .attr "budget" _ =>
     -- `@budget(code = N unit)` (SPEC-v3 §6.7)
     bump_

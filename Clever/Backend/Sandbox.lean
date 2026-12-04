@@ -74,15 +74,28 @@ def capsOf (m : Module) : Caps := Id.run do
 
 /-- The Seatbelt profile as `clv_install_sandbox` builds it, with `ROOT` standing for the real
 path of the `Fs` root (`--print-sandbox`, the trust report). -/
-def seatbeltProfile (c : Caps) : String :=
+def seatbeltProfile (c : Caps) (net : Option Core.NetPolicy := none) : String :=
   "(version 1)\n(deny default)\n" ++
   "(allow sysctl-read (sysctl-name \"hw.optional.arm.FEAT_DIT\"))\n" ++
   (if c.fs then "(allow file-read* file-write* (subpath \"ROOT\"))\n" else "") ++
-  (if c.net then netRules.replace ")(" ")\n(" ++ "\n" else "")
+  (if c.net then (netRulesFor net).replace ")(" ")\n(" ++ "\n" else "")
 where
-  netRules : String :=
-    "(allow network*)(allow system-socket)" ++
+  /-- `Net` with no `@sandbox`: all of the network. -/
+  netRules : String := "(allow network*)(allow system-socket)" ++ dnsRules
+  /-- `Net` with `@sandbox(connect = [..], listen = [..])`: TCP to and on those ports only. -/
+  netRulesFor : Option Core.NetPolicy → String
+    | none => netRules
+    | some p => "(allow system-socket)" ++
+        String.join (p.connect.map fun n => s!"(allow network-outbound (remote tcp \"*:{n}\"))") ++
+        String.join (p.listen.map fun n =>
+          s!"(allow network-bind (local tcp \"*:{n}\"))(allow network-inbound (local tcp \"*:{n}\"))") ++
+        dnsRules
+  /-- What name resolution needs: mDNSResponder (the system resolver) and its files. -/
+  dnsRules : String :=
     "(allow mach-lookup (global-name \"com.apple.dnssd.service\"))" ++
+    -- the resolver reaches /var/run/mDNSResponder and /etc/hosts through the /var and /etc
+    -- symlinks: without their metadata getaddrinfo fails (EPERM) and only numeric hosts work
+    "(allow file-read-metadata (literal \"/var\") (literal \"/etc\"))" ++
     "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))" ++
     "(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/etc/services\") " ++
     "(literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))"
@@ -90,8 +103,11 @@ where
 /-- A C string literal of `s` (the profile rules contain only `"` and printable ASCII). -/
 def cStr (s : String) : String := "\"" ++ (s.replace "\\" "\\\\").replace "\"" "\\\"" ++ "\""
 
+/-- A C initializer of TCP ports, ended by 0. -/
+def portList (ns : List Nat) : String := ", ".intercalate (ns.map toString ++ ["0"])
+
 /-- The C of `clv_install_sandbox()` for the capabilities `c` (module doc). -/
-def installLines (c : Caps) : List String := [
+def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String := [
   "",
   s!"/* clever --sandbox: the kernel enforces the capabilities this build can exercise: {", ".intercalate c.names}",
   "   (Clever/Backend/Sandbox.lean). Fail-closed: no sandbox, no run (exit 70). */",
@@ -103,6 +119,7 @@ def installLines (c : Caps) : List String := [
   "#include <unistd.h>",
   s!"#define CLV_SB_FS {if c.fs then 1 else 0}",
   s!"#define CLV_SB_NET {if c.net then 1 else 0}",
+  s!"#define CLV_SB_PORTS {if c.net && net.isSome then 1 else 0}",
   "static __attribute__((noreturn, cold, unused)) void clv_sandbox_fail(const char *what, const char *why) {",
   "  fprintf(stderr, \"clever: --sandbox: %s%s%s; not running without the kernel sandbox\\n\", what, why ? \": \" : \"\", why ? why : \"\");",
   "  fflush(stderr);",
@@ -134,7 +151,7 @@ def installLines (c : Caps) : List String := [
   "  }",
   "#endif",
   "#if CLV_SB_NET",
-  s!"  clv_sb_add({cStr seatbeltProfile.netRules});",
+  s!"  clv_sb_add({cStr (seatbeltProfile.netRulesFor net)});",
   "#endif",
   "  char *err = 0;",
   "  if (sandbox_init(clv_sb_prof, 0, &err) != 0) clv_sandbox_fail(\"sandbox_init failed\", err ? err : \"no reason given\");",
@@ -149,6 +166,7 @@ def installLines (c : Caps) : List String := [
   "   5: IOCTL_DEV; 4: TCP bind and connect) */",
   "struct clv_ll_ruleset_attr { uint64_t handled_access_fs; uint64_t handled_access_net; };",
   "struct clv_ll_path_beneath { uint64_t allowed_access; int32_t parent_fd; } __attribute__((packed));",
+  "struct clv_ll_net_port { uint64_t allowed_access; uint64_t port; };",
   "#define CLV_LL_CREATE 444",
   "#define CLV_LL_ADD 445",
   "#define CLV_LL_RESTRICT 446",
@@ -158,6 +176,10 @@ def installLines (c : Caps) : List String := [
   "  struct clv_ll_path_beneath pb = { rights, fd };",
   "  if (syscall(CLV_LL_ADD, rs, 1 /* LANDLOCK_RULE_PATH_BENEATH */, &pb, 0) != 0) clv_sandbox_fail(\"landlock_add_rule failed\", strerror(errno));",
   "  close(fd);",
+  "}",
+  "static __attribute__((unused)) void clv_ll_port(int rs, uint64_t port, uint64_t rights) {",
+  "  struct clv_ll_net_port np = { rights, port };",
+  "  if (syscall(CLV_LL_ADD, rs, 2 /* LANDLOCK_RULE_NET_PORT */, &np, 0) != 0) clv_sandbox_fail(\"landlock_add_rule (port) failed\", strerror(errno));",
   "}",
   "/* seccomp-bpf, without <linux/filter.h>: classic BPF over struct seccomp_data */",
   "struct clv_bpf { uint16_t code; uint8_t jt, jf; uint32_t k; };",
@@ -181,7 +203,10 @@ def installLines (c : Caps) : List String := [
   "  if (abi >= 2) fs |= 1ull << 13;",
   "  if (abi >= 3) fs |= 1ull << 14;",
   "  if (abi >= 5) fs |= 1ull << 15;",
-  "  struct clv_ll_ruleset_attr attr = { fs, (!CLV_SB_NET && abi >= 4) ? 3u : 0u };",
+  "#if CLV_SB_PORTS",
+  "  if (abi < 4) clv_sandbox_fail(\"@sandbox ports need Landlock ABI 4 (Linux 6.7)\", 0);",
+  "#endif",
+  "  struct clv_ll_ruleset_attr attr = { fs, ((!CLV_SB_NET || CLV_SB_PORTS) && abi >= 4) ? 3u : 0u };",
   "  size_t asz = abi >= 4 ? sizeof attr : offsetof(struct clv_ll_ruleset_attr, handled_access_net);",
   "  int rs = (int)syscall(CLV_LL_CREATE, &attr, asz, 0);",
   "  if (rs < 0) clv_sandbox_fail(\"landlock_create_ruleset failed\", strerror(errno));",
@@ -195,6 +220,11 @@ def installLines (c : Caps) : List String := [
   "#if CLV_SB_NET",
   "  { static const char *const rd[] = {\"/etc/hosts\", \"/etc/resolv.conf\", \"/etc/nsswitch.conf\", \"/etc/services\", \"/etc/gai.conf\"};",
   "    for (size_t i = 0; i < sizeof rd / sizeof rd[0]; i++) clv_ll_allow(rs, rd[i], 1ull << 2 /* READ_FILE */, 0); }",
+  "#endif",
+  "#if CLV_SB_PORTS",
+  s!"  \{ static const uint64_t cp[] = \{{portList ((net.map (·.connect)).getD [])}}, lp[] = \{{portList ((net.map (·.listen)).getD [])}};",
+  "    for (size_t i = 0; cp[i]; i++) clv_ll_port(rs, cp[i], 2u /* CONNECT_TCP */);",
+  "    for (size_t i = 0; lp[i]; i++) clv_ll_port(rs, lp[i], 1u /* BIND_TCP */); }",
   "#endif",
   "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) clv_sandbox_fail(\"PR_SET_NO_NEW_PRIVS failed\", strerror(errno));",
   "  if (syscall(CLV_LL_RESTRICT, rs, 0) != 0) clv_sandbox_fail(\"landlock_restrict_self failed\", strerror(errno));",
@@ -242,12 +272,19 @@ def installLines (c : Caps) : List String := [
   ""]
 
 /-- What `--print-sandbox` prints. -/
-def describe (c : Caps) : String :=
+def describe (c : Caps) (net : Option Core.NetPolicy := none) : String :=
   s!"capabilities this build can exercise (host calls reachable from main): {", ".intercalate c.names}\n" ++
-  "macOS Seatbelt profile (ROOT = realpath($CLEVER_ROOT), default `.`):\n" ++ seatbeltProfile c ++
+  (match net with
+   | some p => s!"@sandbox: TCP connect to ports {p.connect}, bind and accept on ports {p.listen}\n"
+   | none => "") ++
+  "macOS Seatbelt profile (ROOT = realpath($CLEVER_ROOT), default `.`):\n" ++ seatbeltProfile c net ++
   "Linux: Landlock handles every file right of the running ABI" ++
   (if c.fs then ", allows them (but EXECUTE) beneath $CLEVER_ROOT" else ", allows none") ++
-  (if c.net then "; resolver files readable; TCP not restricted" else "; TCP bind/connect denied (ABI >= 4)") ++
+  (if c.net then
+     (match net with
+      | some p => s!"; resolver files readable; TCP connect only to {p.connect}, bind only on {p.listen} (Landlock ABI >= 4, else exit 70); UDP not restricted"
+      | none => "; resolver files readable; TCP not restricted")
+   else "; TCP bind/connect denied (ABI >= 4)") ++
   "; no_new_privs; seccomp: execve, execveat, fork, vfork, clone without CLONE_THREAD -> EPERM, clone3 -> ENOSYS" ++
   (if c.net then "" else ", socket(non-AF_UNIX) -> EPERM") ++ "\n"
 

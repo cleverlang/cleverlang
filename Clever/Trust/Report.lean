@@ -633,10 +633,13 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                 text := erase ++ "; machine code: `clever secrets F --verify-bin`",
                 items := names.map .str } rs
   -- `--sandbox` (Backend.Sandbox): the kernel enforces the capabilities this build can exercise
-  if i.host.sandbox then
+  if i.host.sandbox || core.netPolicy.isSome then
     let caps := Backend.Sandbox.capsOf m
+    let ports := match core.netPolicy with
+      | some p => if caps.net then s!" (@sandbox: TCP connect {p.connect}, listen {p.listen})" else ""
+      | none => ""
     rs := add { sec := "tested", label := "kernel sandbox",
-                text := s!"{", ".intercalate caps.names}: what main's reachable code can call; the executable installs it before main (macOS Seatbelt, tests/sandbox/run.sh; Linux Landlock + seccomp-bpf, tests/sandbox/linux.sh) and exits 70 if it cannot",
+                text := s!"{", ".intercalate caps.names}{ports}: what main's reachable code can call; the executable installs it before main (macOS Seatbelt, tests/sandbox/run.sh; Linux Landlock + seccomp-bpf, tests/sandbox/linux.sh) and exits 70 if it cannot",
                 items := caps.names.map .str } rs
   -- assumed
   let notProven := statuses.filter fun (_, st, _) => !isProven st && st != "failed"

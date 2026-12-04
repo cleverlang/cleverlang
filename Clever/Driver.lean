@@ -1736,7 +1736,7 @@ def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps :
       ", ".intercalate (bytes.toList.map (toString ·.toNat)) ++ "};"]
     names := names ++ [n]
   let sb := match sandbox with
-    | some c => Backend.Sandbox.installLines c
+    | some c => Backend.Sandbox.installLines c core.netPolicy
     | none => []
   pure (sb ++ ["", "/* clever c --exe (SPEC-v3 §4.5): the process entry point */",
     "int main(int argc, char **argv) {"] ++ (if sandbox.isSome then ["  clv_install_sandbox();"] else []) ++
@@ -1755,7 +1755,7 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   let m ← toFlow core .c optimize proven opts
   if noabort then checkNoAbortBuild core m
   let c ← Backend.C.emitCWith .native m false host
-  let entry ← exeEntryLines core (if host.sandbox then some (Backend.Sandbox.capsOf m) else none)
+  let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
   pure (c ++ "
 /* runtime/clever_io.c */
 " ++ ioRuntimeC ++ "
