@@ -1,3 +1,4 @@
+import Clever.Toolchain
 import Clever.Kernel.Kernel
 import Clever.Kernel.FromCore
 
@@ -16,10 +17,14 @@ namespace Clever.Proof.Tactic
 
 open Clever.Kernel Std.Tactic.BVDecide Std.Sat
 
-/-- The solver: `CLEVER_CADICAL`, else the `cadical` beside the Lean toolchain, else `cadical`
+/-- The solver: `CLEVER_CADICAL`, else the toolchain's `bin/cadical`, else the `cadical` beside the Lean toolchain, else `cadical`
 on the `PATH`. -/
 def cadical : IO String := do
   if let some p ← IO.getEnv "CLEVER_CADICAL" then return p
+  -- an installed toolchain ships it in bin/
+  if let some r ← Toolchain.root then
+    let p := r / "bin" / "cadical"
+    if (← Toolchain.installed r) && (← p.pathExists) then return p.toString
   try
     let lean := (← IO.getEnv "CLEVER_LEAN").getD "lean"
     let pre := (← IO.Process.output { cmd := lean, args := #["--print-prefix"] }).stdout.trimAscii.toString

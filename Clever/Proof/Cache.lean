@@ -1,3 +1,4 @@
+import Clever.Toolchain
 import Lean.Data.Json
 import Clever.Proof.Key
 
@@ -105,9 +106,7 @@ def findAudit : IO String := do
   if let some p ← IO.getEnv "CLEVER_PROOF_AUDIT" then return p
   let here : System.FilePath := "tools" / "proof_audit.lean"
   if ← here.pathExists then return here.toString
-  let app ← IO.appPath
-  let cand := (app.parent.bind (·.parent) |>.bind (·.parent) |>.bind (·.parent)).map
-    (· / "tools" / "proof_audit.lean")
+  let cand ← Toolchain.libFile ("tools" / "proof_audit.lean") ("tools" / "proof_audit.lean")
   match cand with
   | some p => if ← p.pathExists then return p.toString
   | none => pure ()

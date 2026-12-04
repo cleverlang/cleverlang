@@ -1,3 +1,4 @@
+import Clever.Toolchain
 import Clever.Syntax.Parser
 import Clever.Pkg.Load
 import Clever.Macro
@@ -114,9 +115,8 @@ def declaresPublic (line n : String) : Bool := Id.run do
 
 /-- The library packages: `(package name, directory)` of each `lib/*/clever.toml`. -/
 def libPackages : IO (List (String × System.FilePath)) := do
-  let app ← IO.appPath
-  let roots : List System.FilePath :=
-    ["lib", (app.parent.bind (·.parent) |>.bind (·.parent) |>.bind (·.parent)).getD "." / "lib"]
+  let tc ← Toolchain.root
+  let roots : List System.FilePath := [("lib" : System.FilePath)] ++ (tc.map (fun r => r / "lib")).toList
   let mut out := []
   for r in roots do
     unless ← r.isDir do continue

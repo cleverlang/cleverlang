@@ -3,6 +3,7 @@ import Clever.Syntax.Parse.Packages
 import Clever.Proof.Sha256
 import Clever.Pkg.Manifest
 import Clever.Pkg.Resolve
+import Clever.Toolchain
 
 /-!
 # Clever.Pkg.Load — finding the packages of a build (SPEC-v3 §8.1–§8.3, §8.5)
@@ -109,12 +110,30 @@ def storeRoot : IO FilePath := do
 def storeDir (hash : String) : IO FilePath := do
   return (← storeRoot) / ("sha256-" ++ (hash.drop 7).toString)
 
+/-- Does a source of `dir` import `std`? -/
+def importsStd (dir : FilePath) : IO Bool := do
+  for f in ← clvFiles dir do
+    let t ← IO.FS.readFile f
+    if t.startsWith "import std" || (t.splitOn "\nimport std").length > 1 then return true
+  return false
+
+/-- The toolchain's `std` (SPEC-v3 §8.1): one version per toolchain. When the toolchain has
+one, a `std` in `[deps]` is replaced by it, and a package that imports `std` without listing
+it gets it, as every Rust crate gets the `std` of its compiler. Package `std` itself and
+builds with no toolchain `std` keep their manifests. -/
+def withToolchainStd (dir : FilePath) (m : Manifest) : IO Manifest := do
+  if m.name == some "std" then return m
+  let some s ← Toolchain.stdDir | return m
+  let others := m.deps.filter (·.name != "std")
+  let wants := m.deps.any (·.name == "std") || (← importsStd dir)
+  return { m with deps := others ++ (if wants then [{ name := "std", path := some s.toString }] else []) }
+
 def readManifest (dir : FilePath) : IO Manifest := do
   let f := dir / manifestFile
   let shown ← display f
   unless ← f.pathExists do throw (IO.userError s!"{shown}: no such file")
   match parseManifest shown (← IO.FS.readFile f) with
-  | .ok m => pure m
+  | .ok m => withToolchainStd dir m
   | .error e => throw (IO.userError e)
 
 /-- The nearest directory at or above `dir` that has a `clever.toml`. -/
@@ -128,7 +147,7 @@ partial def findManifestUp (dir : FilePath) : IO (Option FilePath) := do
 /-- Where a dependency of the package in `fromDir` lives, its hash checked. -/
 def depDir (fromDir : FilePath) (d : Dep) : IO FilePath := do
   let dir ← match d.path with
-    | some p => pure (fromDir / p)
+    | some p => pure (if (p : FilePath).isAbsolute then (p : FilePath) else fromDir / p)
     | none =>
       let s ← storeDir (d.hash.getD "")
       unless ← (s / manifestFile).pathExists do
@@ -340,9 +359,16 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
     return r
   | none =>
-    let some mdir ← findManifestUp dir
-      | throw (IO.userError s!"{← display path}: `import` needs a {manifestFile} with [deps] in this directory or above")
-    let m ← readManifest mdir
+    let found ← findManifestUp dir
+    -- a single file that imports only `std` needs no manifest: the toolchain's `std` is its dependency
+    let (mdir, m) ← match found with
+      | some mdir => pure (mdir, ← readManifest mdir)
+      | none =>
+        let std ← Toolchain.stdDir
+        if std.isSome && (text.startsWith "import std" || (text.splitOn "\nimport std").length > 1) then
+          pure (dir, ← withToolchainStd dir {})
+        else
+          throw (IO.userError s!"{← display path}: `import` needs a {manifestFile} with [deps] in this directory or above")
     let t0 ← IO.monoNanosNow
     let pkgs ← collect mdir m override
     let t1 ← IO.monoNanosNow

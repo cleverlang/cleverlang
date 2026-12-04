@@ -364,11 +364,14 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
       -- `par for` and the task executor need the parallel runtime, beside the compiler's
       -- build tree
       let rt ← if (csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1 then do
-          let app ← IO.appPath
-          let root := (app.parent.bind (·.parent) |>.bind (·.parent) |>.bind (·.parent))
-          match root with
-          | some r => pure [(r / "runtime" / "clever_rt.c").toString]
-          | none => pure []
+          -- the runtime embedded in this compiler (`clever runtime`), written beside the C
+          let dir : System.FilePath := p ++ ".rt"
+          IO.FS.createDirAll dir
+          for (n, t) in Cli.Runtime.files do
+            let f := dir / n
+            let same ← if ← f.pathExists then pure ((← IO.FS.readFile f) == t) else pure false
+            unless same do IO.FS.writeFile f t
+          pure [(dir / "clever_rt.c").toString]
         else pure []
       -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
       let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O2"]
@@ -579,6 +582,9 @@ def mainCompiler (argv : List String) : IO UInt32 := do
             return 2
 
 def main (argv0 : List String) : IO UInt32 := do
+  if argv0 == ["--version"] || argv0 == ["version"] || argv0 == ["-V"] then
+    IO.println (← Toolchain.versionLine)
+    return 0
   -- `--consensus` (SPEC-v3 §5.7) applies to every command that reads a program
   if argv0.contains "--consensus" then Driver.consensusBuild.set true
   let argv := argv0.filter (· != "--consensus")

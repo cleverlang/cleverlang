@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Toolchain
+- **An installable toolchain:** `tools/release/pack.sh` packs `clever`, `cleverc` (driver and core), the SAT solver of `proof by bv` (CaDiCaL, as Lean ships it), `lib/std`, the C runtime, the intrinsic prelude, `proof_audit.lean` and `cleverc.wasm` into `clever-PLATFORM.tar.gz` with a `toolchain.toml` of hashes; `tools/release/install.sh` installs it into `~/.clever/toolchains/VERSION-PLATFORM` and links `clever` and `cleverc` into `~/.local/bin`; `tools/release/test-install.sh` checks an archive with no source checkout readable.
+- **`clever --version`** prints the version, the build and the hash of the toolchain's `std`.
+- **`std` comes with the toolchain** (one version per toolchain, as Rust's `std` does): a package that imports `std` gets the toolchain's `lib/std` without a `[deps]` entry, a `std` in `[deps]` is replaced by it, and a single file that imports only `std` needs no `clever.toml`.
+- The compiler finds its files from its own location (symlinks resolved, or `CLEVER_TOOLCHAIN`) instead of the layout of a source checkout; `par for` executables use the runtime embedded in `clever`.
+
 ### Security
 - **`@sandbox(connect = [443], listen = [8080])`:** a program names the TCP ports its executable may use, and the kernel sandbox allows only those (macOS Seatbelt port rules; Linux Landlock TCP port rules, ABI 4 or the program exits 70). A program that declares it always installs the sandbox, with or without `--sandbox`. `--print-sandbox` and `clever trust` show the ports.
 - **Fixed:** `--sandbox` executables with `Net` could not resolve host names on macOS (only numeric addresses worked): the profile now allows the metadata of the `/var` and `/etc` symlinks the resolver goes through.
