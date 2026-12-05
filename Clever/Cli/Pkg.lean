@@ -442,7 +442,7 @@ def cmdFetch (dir : FilePath) : IO UInt32 := withErrors do
           if r.exitCode != 0 then throw (IO.userError s!"git checkout {rev}: {r.stderr}")
         pure tmp
       | none, none =>
-        if d.url.isSome then throw (IO.userError s!"dependency `{d.name}`: not implemented yet: fetching a tarball `url`")
+        if d.url.isSome then throw (IO.userError s!"dependency `{d.name}`: a tarball `url` is fetched by clever-pkg: run `clever pkg fetch` (or `clever-pkg fetch`), then this command again")
         -- only a hash: it must already be in the store
         let s ← storeDir (d.hash.getD "")
         unless ← (s / manifestFile).pathExists do

@@ -25,7 +25,9 @@ if [ "${1:-}" = "--help" ] && [ "$#" -eq 1 ]; then
         'CLEVER_ARCHIVE installs a local archive (its .sha256 sidecar beside it) instead.' \
         'CLEVER_INSTALLER uses a local clever-install (its .sha256 sidecar beside it).' \
         'CLEVER_INSTALL_PLAIN=1 unpacks with tar instead of clever-install.' \
-        'CLEVER_INSTALL_LEAN=yes|no installs Lean for clever prove with elan, or not, without asking.'
+        'CLEVER_INSTALL_LEAN=yes|no installs Lean for clever prove with elan, or not, without asking.' \
+        'CLEVER_INSTALL_PKG=no skips clever-pkg, the package manager (default: installed, except with CLEVER_ARCHIVE).' \
+        'clever-pkg alone, without the toolchain: curl -fsSL https://pkg.cleverlang.org/install-pkg.sh | sh'
     exit 0
 fi
 [ "$#" -eq 0 ] || die 'usage: sh install.sh [--help]'
@@ -261,7 +263,8 @@ done
 #   CLEVER_TOOLCHAIN_VERSION       that version, for a shell
 #   clever-toolchain               a file naming the version, here or in a parent directory
 #   the default                    clever toolchain default VERSION
-# and `clever toolchain ...` / `clever self uninstall` manage the toolchains.
+# and `clever toolchain ...` / `clever self uninstall` manage the toolchains; `clever pkg ...`
+# runs clever-pkg, the package manager.
 set -u
 self=${0##*/}
 [ "$self" = cleverc ] || self=clever
@@ -424,7 +427,7 @@ self_uninstall() {
     [ "${1:-}" != -y ] || yes=1
     if [ "$yes" = 0 ]; then
         [ -r /dev/tty ] || die 'clever self uninstall -y, to run without asking'
-        printf 'Remove %s, %s and %s, and the PATH lines in your shell profiles? [y/N] ' \
+        printf 'Remove %s, %s (clever-pkg too) and %s, and the PATH lines in your shell profiles? [y/N] ' \
             "$home/toolchains" "$bin_dir" "$home/env" > /dev/tty
         read -r a < /dev/tty || a=
         case "$a" in [Yy]*) ;; *) echo 'nothing removed'; return 1 ;; esac
@@ -441,6 +444,10 @@ self_uninstall() {
         [ -L "$l" ] && [ "$(readlink "$l")" = "$bin_dir/$b" ] && rm -f "$l" && echo "removed $l"
     done
     rm -rf "$home/toolchains" "$home/env" "$home/env.fish"
+    # clever-pkg (installed with the toolchain or by install-pkg.sh); ~/.clever/pkgs, the
+    # programs installed with it, stays and is listed below
+    rm -f "$home/bin/clever-pkg" "$home/libexec/clever-pkg" "$bin_dir/clever-pkg"
+    rmdir "$home/libexec" 2>/dev/null || true
     if [ "$bin_dir" = "$home/bin" ]; then rm -rf "$bin_dir"; else rm -f "$bin_dir/cleverc" "$bin_dir/clever"; fi
     echo "removed the clever toolchains and $bin_dir"
     rest=$(ls -A "$home" 2>/dev/null)
@@ -456,6 +463,13 @@ self_uninstall() {
 if [ "$self" = clever ]; then
     case "${1:-}" in
         toolchain) shift; toolchain "$@"; exit $? ;;
+        pkg)
+            shift
+            for p in "$home/bin/clever-pkg" "$bin_dir/clever-pkg"; do
+                [ -x "$p" ] && exec "$p" "$@"
+            done
+            p=$(command -v clever-pkg 2>/dev/null) && exec "$p" "$@"
+            die 'clever-pkg is not installed; run: curl -fsSL https://pkg.cleverlang.org/install-pkg.sh | sh' ;;
         self)
             [ "${2:-}" = uninstall ] || die 'usage: clever self uninstall [-y]'
             shift 2; self_uninstall "$@"; exit $? ;;
@@ -497,10 +511,13 @@ fishq() { printf "'%s'" "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'
 {
     printf '# put the clever programs on PATH (written by install.sh; `clever self uninstall` removes it)\n'
     printf 'case ":${PATH}:" in\n    *:%s:*) ;;\n    *) export PATH=%s:"$PATH" ;;\nesac\n' "$(sq "$bin_dir")" "$(sq "$bin_dir")"
+    # and the programs clever-pkg installs (clever-pkg install NAME)
+    printf 'case ":${PATH}:" in\n    *:%s:*) ;;\n    *) export PATH=%s:"$PATH" ;;\nesac\n' "$(sq "$home/pkgs/bin")" "$(sq "$home/pkgs/bin")"
 } > "$home/env" || die "could not write $home/env"
 {
     printf '# put the clever programs on PATH (written by install.sh)\n'
     printf 'if not contains -- %s $PATH\n    set -gx PATH %s $PATH\nend\n' "$(fishq "$bin_dir")" "$(fishq "$bin_dir")"
+    printf 'if not contains -- %s $PATH\n    set -gx PATH %s $PATH\nend\n' "$(fishq "$home/pkgs/bin")" "$(fishq "$home/pkgs/bin")"
 } > "$home/env.fish" || die "could not write $home/env.fish"
 path_note=
 case ":${PATH:-}:" in
@@ -546,6 +563,32 @@ esac
 [ -z "$path_note" ] || printf '%s\n' "$path_note"
 command -v clang >/dev/null 2>&1 || command -v cc >/dev/null 2>&1 ||
     printf 'Note: building executables needs a C compiler (clang); none is on PATH.\n'
+
+# ---- clever-pkg, the package manager ----------------------------------------------------------
+# Its own installer (install-pkg.sh: the archive checked against its .sha256, then
+# ~/.clever/bin/clever-pkg and ~/.clever/libexec/clever-pkg); `clever pkg ARGS` runs it.
+# Skipped with CLEVER_INSTALL_PKG=no, for a local CLEVER_ARCHIVE (unless CLEVER_INSTALL_PKG=yes),
+# and for a CLEVER_HOME other than ~/.clever (clever-pkg lives there). A failure is a note, not
+# a failed install.
+want_pkg=${CLEVER_INSTALL_PKG:-}
+[ -n "$want_pkg" ] || { [ -n "${CLEVER_ARCHIVE:-}" ] && want_pkg=no || want_pkg=yes; }
+case "$want_pkg" in
+    [Yy]*)
+        if [ "$home" != "$real_home/.clever" ] && [ "$home" != "${HOME:-/nonexistent}/.clever" ]; then
+            printf 'Note: clever-pkg installs into ~/.clever only; with CLEVER_HOME=%s it was skipped\n' "$home"
+        else
+            pkg_url=${CLEVER_PKG_INSTALL_URL:-https://pkg.cleverlang.org/install-pkg.sh}
+            case "$pkg_url" in https://?*) ;; *) die 'CLEVER_PKG_INSTALL_URL must use HTTPS' ;; esac
+            if curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                    --connect-timeout 15 --output "$tmp/install-pkg.sh" "$pkg_url" &&
+                CLEVER_MODIFY_PATH=no sh "$tmp/install-pkg.sh" > "$tmp/install-pkg.out" 2>&1; then
+                ok "$(grep -o 'clever-pkg [0-9][^:]*' "$tmp/install-pkg.out" | head -n 1): the package manager (clever pkg ..., clever-pkg ...)"
+            else
+                printf 'Note: clever-pkg was not installed:\n'; tail -n 3 "$tmp/install-pkg.out" 2>/dev/null || true
+                printf '      install it later with: curl -fsSL %s | sh\n' "$pkg_url"
+            fi
+        fi ;;
+esac
 
 # ---- Lean, for `clever prove` -----------------------------------------------------------------
 # clever runs the Lean it was built with (toolchain.toml `lean`) for laws it has no cached

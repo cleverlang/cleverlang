@@ -148,6 +148,14 @@ if PATH=/usr/bin:/bin CLEVER_INSTALL_SCRIPT="$DIST/install.sh" CLEVER_ARCHIVE="$
   ok "toolchain install $V (through install.sh): installed, and the default stays 0.0.9"
 else bad "toolchain install: $(cat o.txt)"; fi
 [ "$(grep -cxF '. "$HOME/.clever/env"' "$HOME/.profile")" = 1 ] && ok "the PATH line is in ~/.profile once" || bad "profile: $(cat "$HOME/.profile")"
+# clever pkg: runs ~/.clever/bin/clever-pkg (a stand-in here) with the same arguments, or says how to get it
+if r=$(clever pkg search x 2>&1); then bad "clever pkg ran with no clever-pkg: $r"
+else case "$r" in *"install-pkg.sh"*) ok "clever pkg with no clever-pkg: says how to install it" ;; *) bad "no clever-pkg: $r" ;; esac; fi
+printf '#!/bin/sh\necho "pkg $*"\n' > "$HOME/.clever/bin/clever-pkg"; chmod 755 "$HOME/.clever/bin/clever-pkg"
+[ "$(clever pkg search "a b" 2>&1)" = "pkg search a b" ] && ok "clever pkg ARGS runs clever-pkg ARGS" || bad "clever pkg: $(clever pkg search x 2>&1)"
+[ "$(env -i HOME="$HOME" PATH=/usr/bin:/bin sh -c '. "$HOME/.clever/env"; echo "$PATH"')" = "$HOME/.clever/pkgs/bin:$HOME/.clever/bin:/usr/bin:/bin" ] \
+  && ok "~/.clever/env puts ~/.clever/bin and ~/.clever/pkgs/bin on PATH" || bad "env: $(cat "$HOME/.clever/env")"
+rm -f "$HOME/.clever/bin/clever-pkg"
 clever toolchain default "$V" > /dev/null 2>&1 || true
 clever toolchain uninstall 0.0.9 > /dev/null 2>&1 || true
 [ "$(clever toolchain list 2>&1)" = "* $V (default)" ] && ok "back to $V the default; 0.0.9 removed" || bad "cleanup: $(clever toolchain list 2>&1)"
