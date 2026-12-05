@@ -8,15 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-05
+
+Install with one command on macOS (Apple silicon) and Linux (x86-64, ARM64), through an installer that runs in the kernel sandbox; per-port network rules for `@sandbox`; and fixes for Linux, the C backend and the Rust and C++ bindings.
+
 ### Toolchain
-- **Linux releases:** `linux-x86_64` and `linux-arm64` toolchains and installers, built on AlmaLinux 8 (glibc 2.28); `install.sh` and `pack.sh` know `linux-arm64`, and fall back to `sha256sum` where `shasum` is missing.
-- **Install with one command:** the README and the quickstart lead with `curl -fsSL https://cleverlang.org/install.sh | sh` (macOS on Apple silicon); building from source is the quickstart's second section. On a platform with no release yet, `install.sh` says so and links to it, instead of failing on the checksum download.
+- **Linux releases:** `linux-x86_64` and `linux-arm64` toolchains and installers, built in Ubuntu 20.04 containers (glibc 2.31; no binary needs a symbol newer than GLIBC_2.25). `install.sh` and `pack.sh` know `linux-arm64`, and fall back to `sha256sum` where `shasum` is missing. On Linux the toolchain ships the libc++, libc++abi and libunwind that `bin/cadical` loads.
+- **`clever prove` finds Lean in elan's toolchains** (the version it was built with), with no `lean` on PATH needed; `install.sh` offers to install it with elan when it is missing (`CLEVER_INSTALL_LEAN=yes|no`).
+- **Install with one command:** the README and the quickstart lead with `curl -fsSL https://cleverlang.org/install.sh | sh` (macOS on Apple silicon, Linux on x86-64 and ARM64); building from source is the quickstart's second section. On a platform with no release yet, `install.sh` says so and links to it, instead of failing on the checksum download.
 - **An installable toolchain:** `tools/release/pack.sh` packs `clever`, `cleverc` (driver and core), the SAT solver of `proof by bv` (CaDiCaL, as Lean ships it), `lib/std`, the C runtime, the intrinsic prelude, `proof_audit.lean` and `cleverc.wasm` into `clever-PLATFORM.tar.gz` with a `toolchain.toml` of hashes; `tools/release/install.sh` installs it into `~/.clever/toolchains/VERSION-PLATFORM` and links `clever` and `cleverc` into `~/.local/bin`; `tools/release/test-install.sh` checks an archive with no source checkout readable.
 - **`clever --version`** prints the version, the build and the hash of the toolchain's `std`.
 - **`std` comes with the toolchain** (one version per toolchain, as Rust's `std` does): a package that imports `std` gets the toolchain's `lib/std` without a `[deps]` entry, a `std` in `[deps]` is replaced by it, and a single file that imports only `std` needs no `clever.toml`.
 - The compiler finds its files from its own location (symlinks resolved, or `CLEVER_TOOLCHAIN`) instead of the layout of a source checkout; `par for` executables use the runtime embedded in `clever`.
 
 - **An interactive, sandboxed install:** `install.sh` streams the archive into `clever-install` (written in CleverLang with clever-tui), which shows the download, the SHA-256 check, gunzip, the member check and the unpacking as they happen. It runs in the kernel sandbox with files under `~/.clever` only, no network (curl downloads) and no processes; `install.sh` moves the result into place, makes it executable and links it. A tampered archive installs nothing (status 2); any other failure of `clever-install` falls back to tar. `pack.sh` with `INSTALLER_DIR` builds it, and the archive's `.sha256` sidecar now reads `HASH SIZE TOP` (the old script reads only the hash).
+
+### Compiler and runtime
+- **Linux:** a checked 128-bit multiply no longer fails to link with clang, whose `__muloti4` is in compiler-rt but not in libgcc: the runtime has a weak fallback. `clever build --release` links its thin LTO with lld (`-fuse-ld=lld`) when `ld.lld` is on PATH, and builds without LTO otherwise, instead of failing. `cleverc` links with `-lpthread -lm` (pthreads are in libc only from glibc 2.34), and on Linux with `-lBlocksRuntime` for its lambdas.
+- **C backend:** a local that is only ever a float is declared `float`/`double`, so clang keeps it in float registers (a raytracer's running minimum had become 44 integer selects, and the shading next to it was no longer vectorised). Only the C type changes, never a value.
+- **Interop:** `clever rust` writes `unsafe extern "C"`, which edition 2024 requires, and puts its `allow` on each item so the file works through `include!`; `clever header` has the `extern "C"` guard for C++.
 
 ### Security
 - **`@sandbox(connect = [443], listen = [8080])`:** a program names the TCP ports its executable may use, and the kernel sandbox allows only those (macOS Seatbelt port rules; Linux Landlock TCP port rules, ABI 4 or the program exits 70). A program that declares it always installs the sandbox, with or without `--sandbox`. `--print-sandbox` and `clever trust` show the ports.
