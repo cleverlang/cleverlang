@@ -14,7 +14,8 @@
 #      `--no-zeroize-secrets`; with the default, code without secrets is unchanged and code
 #      with them gets the entry wrappers; tests/sec/zeroize_driver.c finds the expanded key of
 #      tests/sec/zeroize.clvr on the stack after a `--no-zeroize-secrets` call and nothing
-#      after a default one (-O1, -O2, -O3, -Os); `clv_stack_scrub` and its `memset_s` /
+#      after a default one (-O0, -O1, -O2, -O3, -Os), and the same for zeroize_deep.clvr, whose
+#      key lies deeper than a static 64 KiB erasure reaches; `clv_stack_scrub` and its `memset_s` /
 #      `explicit_bzero` survive -O3 in zeroize.clvr, x25519.clvr and ed25519.clvr.
 #   7. `clever secrets --verify-bin` on lib/crypto/{x25519,ed25519,chacha20poly1305,aes,safegcd}
 #      and the secret test programs at -O1..-Os: PASS; on a udiv in secret code and on
@@ -91,14 +92,14 @@ for cmd in c wasm-c; do
     || { echo "FAIL clever $cmd: erasure changed a program without secrets"; exit 1; }
   # secret data: an entry wrapper with the erasure, and nothing else differs in kind
   "$CLEVER" $cmd "$OUT/labels_secret.clvr" -o "$OUT/labels_secret_z.$cmd.c"
-  n=$(grep -c 'clv_stack_scrub([0-9]*u);' "$OUT/labels_secret_z.$cmd.c" || true)
+  n=$(grep -cE 'clv_stack_scrub\(((CLV_SCRUB_LOW\(\)|0u), )?[0-9]+u\);' "$OUT/labels_secret_z.$cmd.c" || true)
   [[ $n -ge 1 ]] && ! grep -q clv_stack_scrub "$OUT/labels_secret.$cmd.c" \
     || { echo "FAIL clever $cmd: the secret-labelled copy has no erasure by default"; exit 1; }
   echo "ok   clever $cmd: same C without secrets; $n secret entries erase their stack by default"
 done
 "$CLEVER" c tests/sec/zeroize.clvr -o "$OUT/zeroize.c"
 "$CLEVER" c tests/sec/zeroize.clvr --no-zeroize-secrets -o "$OUT/zeroize_off.c"
-for lv in -O1 -O2 -O3 -Os; do
+for lv in -O0 -O1 -O2 -O3 -Os; do
   "$CC" -std=c11 $lv -c "$OUT/zeroize.c" -o "$OUT/zeroize.o"
   "$CC" -std=c11 $lv -c "$OUT/zeroize_off.c" -o "$OUT/zeroize_off.o"
   "$CC" -O1 tests/sec/zeroize_driver.c "$OUT/zeroize.o" -o "$OUT/zeroize_drv"
@@ -106,6 +107,22 @@ for lv in -O1 -O2 -O3 -Os; do
   a=$("$OUT/zeroize_off_drv" residue) || { echo "FAIL $lv control: $a"; exit 1; }
   b=$("$OUT/zeroize_drv" clean) || { echo "FAIL $lv: $b"; exit 1; }
   echo "ok   $lv: ${a%% below*}; ${b%% below*}"
+done
+# deeper than a static estimate: zeroize_deep.clvr keeps its key about 96 KiB down at -O0;
+# the erasure measured at run time reaches it (on other architectures the wrapper erases its
+# static amount, which does not: the -O0 case is then skipped)
+"$CLEVER" c tests/sec/zeroize_deep.clvr -o "$OUT/zeroize_deep.c"
+"$CLEVER" c tests/sec/zeroize_deep.clvr --no-zeroize-secrets -o "$OUT/zeroize_deep_off.c"
+grep -q 'clv_scrub_enter()' "$OUT/zeroize_deep.c" || { echo "FAIL zeroize_deep.clvr: no run-time erasure"; exit 1; }
+for lv in -O0 -O1 -O2 -O3 -Os; do
+  case $(uname -m) in arm64|aarch64|x86_64) ;; *) [[ $lv == -O0 ]] && continue ;; esac
+  "$CC" -std=c11 $lv -c "$OUT/zeroize_deep.c" -o "$OUT/zeroize_deep.o"
+  "$CC" -std=c11 $lv -c "$OUT/zeroize_deep_off.c" -o "$OUT/zeroize_deep_off.o"
+  "$CC" -O1 -DSEAL=sealDeep -DSCAN_BYTES=262144 tests/sec/zeroize_driver.c "$OUT/zeroize_deep.o" -o "$OUT/zeroize_deep_drv"
+  "$CC" -O1 -DSEAL=sealDeep -DSCAN_BYTES=262144 tests/sec/zeroize_driver.c "$OUT/zeroize_deep_off.o" -o "$OUT/zeroize_deep_off_drv"
+  a=$("$OUT/zeroize_deep_off_drv" residue) || { echo "FAIL deep $lv control: $a"; exit 1; }
+  b=$("$OUT/zeroize_deep_drv" clean) || { echo "FAIL deep $lv: $b"; exit 1; }
+  echo "ok   deep $lv: ${a%% below*}; ${b%% below*}"
 done
 if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
   # lib/crypto/ed25519.clvr exports only verification (public data): its C has no secret

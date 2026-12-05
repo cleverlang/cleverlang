@@ -1473,7 +1473,23 @@ C11 Annex K) or `explicit_bzero` (glibc ≥ 2.25, the BSDs, musl) in hosted nati
 path's `frameEstimate` sum, rounded up to 4 KiB and clamped to [4 KiB, 64 KiB]; on wasm32
 (`--stack-first`, 64 KiB stack) it is further clamped to the room left minus 4 KiB. Inner
 secret functions need nothing of their own: their frames, buffers and spilled registers lie in
-the erased region. A program without secret data prints the same C as before, byte for byte.
+the erased region.
+
+**Measured erasure (hosted native C in one unit, AArch64 and x86-64).** `N` is an estimate,
+and not a bound: unoptimized code gives every temporary its own slot, and the record path of
+a TLS engine used about 92 KiB at `-O0` against `N` = 64 KiB, leaving its traffic key below
+the erased region. Where every function a call of the entry can reach is in the module and is
+neither `@musttail` nor allocating (`Backend.C.measuredEntries`), the erasure is measured
+instead: every function that is not always inlined starts with `CLV_SCRUB_MARK()`, which takes
+the address of a local (so the frame exists, even under shrink-wrapping), reads the stack
+pointer and lowers a thread-local mark to it without a branch; the wrapper sets the mark to its
+own stack pointer before the call (`clv_scrub_enter`) and calls `clv_stack_scrub(low, N)` with
+`low` the mark less `CLV_SCRUB_MARGIN` (512 bytes: the x86-64 red zone and C library leaves
+such as `memcpy`), which erases every byte from `low` up to its caller's frame, then gives an
+enclosing entry its mark back (`clv_scrub_leave`). The erasure then covers what the call used
+at every optimization level, and costs what it used: a few KiB for a TLS record instead of
+64 KiB. On other targets, with `-DCLV_SCRUB_STATIC`, in split units, freestanding and wasm32
+C, and for the other entries, `N` is erased as above. A program without secret data prints the same C as before, byte for byte.
 Buffers on the heap cannot hold secrets (`Buf<Secret<T>>` is rejected, §2.13 of SPEC-v3).
 
 Not covered (stated in the report): registers that still hold secret values after the return

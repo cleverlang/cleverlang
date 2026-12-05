@@ -56,8 +56,10 @@ def parseAsm (asm : String) : Std.HashMap String AsmFn := Id.run do
   for raw in asm.splitOn "\n" do
     -- a comment (`;` on Mach-O, `//` on ELF) ends the line, except clang's InlineAsm marker
     let marker := (raw.splitOn "InlineAsm Start").length > 1
+    let endMarker := (raw.splitOn "InlineAsm End").length > 1
     let code := ((raw.splitOn ";").headD raw).splitOn "//" |>.headD raw
-    let line := if marker then "; InlineAsm Start" else code.trimAscii.toString
+    let line := if marker then "; InlineAsm Start" else if endMarker then "; InlineAsm End"
+      else code.trimAscii.toString
     if line.isEmpty then continue
     -- a global function label starts a function (`_name:` on Mach-O, `name:` on ELF)
     if !raw.startsWith " " && !raw.startsWith "\t" && line.endsWith ":" && !line.startsWith "L" &&
@@ -77,6 +79,13 @@ def parseAsm (asm : String) : Std.HashMap String AsmFn := Id.run do
     if line.startsWith ";" || line.startsWith "//" then
       if (line.splitOn "InlineAsm Start").length > 1 then
         cur := some (n, { f with insts := f.insts.push "#barrier" })
+      -- a value barrier is an empty asm statement: a block with instructions (the stack
+      -- pointer read of the run-time erasure, `CLV_SCRUB_SP`) is not one
+      else if (line.splitOn "InlineAsm End").length > 1 then
+        match (f.insts.toList.reverse.findIdx? (· == "#barrier")) with
+        | some k => if k > 0 then
+            cur := some (n, { f with insts := f.insts.set! (f.insts.size - 1 - k) "#asm" })
+        | none => pure ()
       continue
     if line.startsWith "." then continue
     cur := some (n, { f with insts := f.insts.push line })

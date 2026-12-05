@@ -307,6 +307,12 @@ structure MCtx where
   /-- The entry points of secret computations (`secretEntries`) ↦ the bytes of stack their
   wrapper erases after the call (0: no erasure, only DIT). -/
   scrubFns : Std.HashMap String Nat := {}
+  /-- The entries of `scrubFns` whose wrapper erases the stack the call actually used,
+  measured at run time (`measuredEntries`); the others erase their static amount. -/
+  scrubMeasured : Std.HashSet String := {}
+  /-- Run-time erasure is printed (`scrubMeasured` is not empty): every function that is not
+  always inlined records its stack pointer (`CLV_SCRUB_MARK`). -/
+  scrubMarks : Bool := false
   /-- The entry points run with the DIT bit set (`HostOpts.dit`). -/
   ditFns : Std.HashSet String := {}
 
@@ -1224,7 +1230,15 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
     let args := (f.params.filterMap fun p => (locals.get? p).map lname) ++ ["clv_stack_limit()"]
     let call := s!"{guardName cname}({", ".intercalate args});"
     pure [(← signature cname f locals) ++ " {", (if f.results.isEmpty then "  " else "  return ") ++ call, "}"]
-  let reference := entryLine ++ decls.toList ++ st.stackDecl.toList ++ check ++ voids.toList ++ st.out.toList
+  -- run-time erasure (`measuredEntries`): the function records how deep the stack went. A
+  -- function that is always inlined (`Vec` in its signature, `@inline(always)`) lives in the
+  -- frame of a caller that records it; a `musttail` function hands its frame on.
+  let isVec (t : VTy) : Bool := t matches .vec ..
+  let marked := mc.scrubMarks && !f.alwaysInline && !f.musttail &&
+    !(f.results.any isVec || f.paramTys.any isVec) &&
+    !(f.hw.any fun n => (Prim.Hw.find? n).any (·.alwaysInline))
+  let mark := if marked then ["  CLV_SCRUB_MARK();"] else []
+  let reference := entryLine ++ decls.toList ++ st.stackDecl.toList ++ check ++ voids.toList ++ mark ++ st.out.toList
   -- an entry point of a secret computation (SPEC-v1 §9.7): the function is printed under
   -- `secretBodyName`, never inlined, behind a wrapper with its own name that sets the DIT bit,
   -- calls it, erases the stack the call used and restores the DIT bit
@@ -1247,11 +1261,15 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
     let args := ", ".intercalate (f.params.filterMap fun p => (locals.get? p).map lname)
     let dit := mc.ditFns.contains f.name
     let scrub := (mc.scrubFns.get? f.name).getD 0
+    let measured := scrub > 0 && mc.scrubMeasured.contains f.name
     let wsig := (if mc.freestanding then "CLV_FREESTANDING_FN " else "") ++ (← signature cname f locals)
     let wrap := [s!"/* {commentSafe f.name}: entry of a secret computation (SPEC-v1 §9.7) */", wsig ++ " {"] ++
       (if dit then ["  uint64_t clv_dit_s = clv_dit_enter();"] else []) ++
+      (if measured then ["  uintptr_t clv_scrub_s = clv_scrub_enter();"] else []) ++
       [if f.results.isEmpty then s!"  {bname}({args});" else s!"  {retTyName f.results} clv_r = {bname}({args});"] ++
-      (if scrub > 0 then [s!"  clv_stack_scrub({scrub}u);"] else []) ++
+      (if measured then [s!"  clv_stack_scrub(CLV_SCRUB_LOW(), {scrub}u);", "  clv_scrub_leave(clv_scrub_s);"]
+       else if scrub > 0 then [if mc.scrubMarks then s!"  clv_stack_scrub(0u, {scrub}u);" else s!"  clv_stack_scrub({scrub}u);"]
+       else []) ++
       (if dit then ["  clv_dit_leave(clv_dit_s);"] else []) ++
       (if f.results.isEmpty then [] else ["  return clv_r;"]) ++ ["}"]
     return first ++ (if mc.debugFile.isSome then [lineResetMarker] else []) ++ guardWrap ++ wrap ++ [""]
@@ -2128,6 +2146,103 @@ def secretEntries (m : Flow.Module) (host : HostOpts) (dit : Bool) :
   let d : Std.HashSet String := if useDit then es.foldl (fun h f => h.insert f.name) {} else {}
   (z, d)
 
+/-- The entries of `scrubFns` (with bytes to erase) whose erasure can be measured at run time
+(`scrubMeasuredPrelude`): every function a call of the entry can reach is in the module and
+records its stack pointer or is inlined into one that does. An entry that reaches code
+outside the module (a host import, the task scheduler), the heap runtime or a `musttail`
+function keeps its static amount: their frames record nothing. -/
+partial def measuredEntries (m : Flow.Module) (scrubFns : Std.HashMap String Nat) : Std.HashSet String := Id.run do
+  let byName : Std.HashMap String Func := m.funcs.foldl (fun h g => h.insert g.name g) {}
+  let usesHeap (g : Func) : Bool := (flatInsts g.body).any fun
+    | .halloc .. | .hfree .. | .hrealloc .. => true
+    | _ => false
+  -- memo: name ↦ every function it reaches is measurable
+  let rec ok (n : String) (path : List String) : StateM (Std.HashMap String Bool) Bool := do
+    if path.contains n then return true
+    if let some b := (← get).get? n then return b
+    let some g := byName.get? n | return false
+    let mut good := !g.musttail && !usesHeap g
+    if good then
+      for c in (CallGraph.callees g).eraseDups do
+        if !(← ok c (n :: path)) then good := false; break
+    modify (·.insert n good)
+    return good
+  let mut memo : Std.HashMap String Bool := {}
+  let mut out : Std.HashSet String := {}
+  for (n, bytes) in scrubFns.toList do
+    if bytes == 0 then continue
+    let (b, memo') := (ok n []).run memo
+    memo := memo'
+    if b then out := out.insert n
+  return out
+
+/-- Run-time erasure (`measuredEntries`, hosted native C): the stack a secret computation
+actually used, not an estimate. Every function that is not always inlined records its stack
+pointer in `clv_scrub_low` (`CLV_SCRUB_MARK`, thread-local), after taking the address of a
+local so that its frame is made before the read even when the compiler shrink-wraps the
+prologue; the entry's wrapper sets the mark to its own stack pointer before the call
+(`clv_scrub_enter`) and erases from the lowest mark, less `CLV_SCRUB_MARGIN` bytes (the
+x86-64 red zone, C library leaves such as `memcpy`), up to its own frame
+(`clv_stack_scrub(low, n)`), then gives an enclosing entry its mark back (`clv_scrub_leave`).
+Unoptimized builds, whose frames are far larger than any estimate, are covered as well as
+optimized ones. Off AArch64 and x86-64 (or with `-DCLV_SCRUB_STATIC`) the marks are empty and
+`CLV_SCRUB_LOW()` is 0: the wrapper erases its static `n` bytes, as before. -/
+def scrubMeasuredPrelude (wasm : Bool) : List String :=
+  ["#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(CLV_SCRUB_STATIC)",
+   "#ifndef CLV_SCRUB_MARGIN",
+   "#define CLV_SCRUB_MARGIN 512u",
+   "#endif",
+   "static _Thread_local uintptr_t clv_scrub_low;",
+   "#if defined(__aarch64__)",
+   "#define CLV_SCRUB_SP(s, p) __asm__ __volatile__(\"mov %0, sp\" : \"=r\"(s) : \"r\"(p) : \"memory\")",
+   "#else",
+   "#define CLV_SCRUB_SP(s, p) __asm__ __volatile__(\"mov %%rsp, %0\" : \"=r\"(s) : \"r\"(p) : \"memory\")",
+   "#endif",
+   "/* the lower of two addresses without a branch (the checkers count every conditional branch) */",
+   "static inline __attribute__((always_inline, unused)) uintptr_t clv_scrub_min(uintptr_t a, uintptr_t b) {",
+   "  uintptr_t m = (uintptr_t)0 - (uintptr_t)(a < b);",
+   "  return (a & m) | (b & ~m);",
+   "}",
+   "#define CLV_SCRUB_MARK() do { volatile uint8_t clv_sp_p = 0; uintptr_t clv_sp_s; \\",
+   "  CLV_SCRUB_SP(clv_sp_s, &clv_sp_p); clv_scrub_low = clv_scrub_min(clv_sp_s, clv_scrub_low); } while (0)",
+   "static inline __attribute__((always_inline, unused)) uintptr_t clv_scrub_enter(void) {",
+   "  volatile uint8_t p = 0;",
+   "  uintptr_t s;",
+   "  CLV_SCRUB_SP(s, &p);",
+   "  uintptr_t saved = clv_scrub_low;",
+   "  clv_scrub_low = s;",
+   "  return saved;",
+   "}",
+   "static inline __attribute__((always_inline, unused)) void clv_scrub_leave(uintptr_t saved) {",
+   "  clv_scrub_low = clv_scrub_min(saved, clv_scrub_low);",
+   "}",
+   "#define CLV_SCRUB_LOW() (clv_scrub_low - CLV_SCRUB_MARGIN)",
+   "#else",
+   "#define CLV_SCRUB_MARK() ((void)0)",
+   "static inline __attribute__((always_inline, unused)) uintptr_t clv_scrub_enter(void) { return 0; }",
+   "static inline __attribute__((always_inline, unused)) void clv_scrub_leave(uintptr_t saved) { (void)saved; }",
+   "#define CLV_SCRUB_LOW() ((uintptr_t)0)",
+   "#endif",
+   "/* `low` (run-time erasure): frames of 4 KiB below the caller, down past `low`, each erasing",
+   "   its bytes at or above `low`. `low` 0: `n` bytes below the caller's stack pointer, in",
+   "   frames of 4 KiB, one below the other, each zeroed on the way back. No alloca, no heap. */",
+   "static __attribute__((noinline, unused)) void clv_stack_scrub(uintptr_t low, size_t n) {",
+   "  uint8_t buf[4096];",
+   "  if (low != 0u) {",
+   "    uintptr_t b = (uintptr_t)buf;",
+   "    if (b > low) clv_stack_scrub(low, 0u);",
+   "    uintptr_t from = b < low ? low : b;",
+   "    if (from < b + sizeof buf) clv_zeroize((void *)from, (size_t)(b + sizeof buf - from));",
+   "    return;",
+   "  }"] ++
+  (if wasm then [
+   "  size_t room = (size_t)(uintptr_t)buf;",
+   "  room = room > 4096u ? room - 4096u : 0u;",
+   "  if (n > room) n = room;"] else []) ++
+  ["  if (n > sizeof buf) clv_stack_scrub(0u, n - sizeof buf);",
+   "  clv_zeroize(buf, sizeof buf);",
+   "}"]
+
 /-- `clv_zeroize(p, n)`: `n` zero bytes at `p` that no optimizer may remove (the frame of a
 function that handled secret data, erased before it returns). Hosted native C calls the C
 library's erasure function, `memset_s` (Apple, C11 Annex K) or `explicit_bzero` (glibc ≥
@@ -2135,7 +2250,7 @@ library's erasure function, `memset_s` (Apple, C11 Annex K) or `explicit_bzero` 
 wasm32 C write the zeros with `__builtin_memset`. Either way an empty `asm` statement then
 takes the pointer and clobbers memory, so the zeros are observable and stay
 (`-DCLV_ZEROIZE_BUILTIN` forces the builtin route everywhere). -/
-def zeroizePrelude (wasm freestanding : Bool) : List String :=
+def zeroizePrelude (wasm freestanding : Bool) (measured : Bool := false) : List String :=
   let libc := !wasm && !freestanding
   ["/* Secret data (SPEC-v1 §9.7): a function that handled Secret<..> values erases its stack",
    "   buffers before every return. `clever c --no-zeroize-secrets` builds without it. */"] ++
@@ -2153,7 +2268,8 @@ def zeroizePrelude (wasm freestanding : Bool) : List String :=
   ["static inline __attribute__((always_inline, unused)) void clv_zeroize(void *p, size_t n) {",
    "  CLV_ZEROIZE_CALL(p, n);",
    "  __asm__ __volatile__(\"\" : : \"r\"(p) : \"memory\");",
-   "}",
+   "}"] ++
+  (if measured then scrubMeasuredPrelude wasm else [
    "/* `n` bytes below the caller's stack pointer, where the frames of the call that just",
    "   returned were (every frame, spilled register and buffer of the secret computation):",
    "   frames of 4 KiB, one below the other (the call is not a tail call, so each frame stays",
@@ -2168,7 +2284,7 @@ def zeroizePrelude (wasm freestanding : Bool) : List String :=
    "  if (n > room) n = room;"] else []) ++
   ["  if (n > sizeof buf) clv_stack_scrub(n - sizeof buf);",
    "  clv_zeroize(buf, sizeof buf);",
-   "}"]
+   "}"])
 
 /-- `clv_dit_enter()` / `clv_dit_leave(s)` (`--dit`): set PSTATE.DIT (ARMv8.4 FEAT_DIT: the
 CPU executes the data-processing instructions in data-independent time) and put back the
@@ -2250,6 +2366,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   -- only what an export reaches: the unit is entered through its exports alone
   let m := dropUnreachable m
   let (scrubFns, ditFns) := secretEntries m host (dit := !wasm && !freestanding)
+  -- run-time erasure: hosted native C in one unit (`scrubMeasuredPrelude`)
+  let scrubMeasured := if wasm || freestanding then {} else measuredEntries m scrubFns
   -- `--trap=return` (SPEC-v3 §2.4): each export becomes an internal function behind a
   -- wrapper that returns the status; the heap ABI functions keep their signatures
   let abiNames := ["clv_bytes_new", "clv_bytes_data", "clv_bytes_len", "clv_drop"]
@@ -2315,7 +2433,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
                      count := if count then some fidx else none,
                      trapRet := host.trapReturn, mayTrap, guarded
                      funcList := if m.funcs.any (·.musttail) then m.funcs else [],
-                     scrubFns, ditFns }
+                     scrubFns, ditFns, scrubMeasured, scrubMarks := !scrubMeasured.isEmpty }
   -- structs for multi-result functions / imports
   let multi := (m.funcs.map (·.results) ++ m.imports.map (·.results)).filter (·.length ≥ 2)
   let mut structNames : List String := []
@@ -2442,7 +2560,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       musttailPrelude ++ [""] else []) ++
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
-      zeroizePrelude wasm freestanding ++ [""]) ++
+      zeroizePrelude wasm freestanding (measured := !scrubMeasured.isEmpty) ++ [""]) ++
     (if ditFns.isEmpty then [] else ditPrelude ++ [""]) ++
     (if allInsts.any (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false) then
       if host.trapReturn || host.heapHost then heapHostPrelude m host

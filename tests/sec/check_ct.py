@@ -78,6 +78,21 @@ def sh(cmd):
     return p.stdout
 
 
+def barrier_count(body):
+    """The value barriers: empty asm statements (`InlineAsm Start` then `InlineAsm End` with no
+    instruction between). A block with an instruction, such as the stack pointer read of the
+    run-time erasure, is not one."""
+    n, start = 0, None
+    for i, l in enumerate(body):
+        if "InlineAsm Start" in l:
+            start = i
+        elif "InlineAsm End" in l and start is not None:
+            inner = [x for x in body[start + 1:i] if x.strip() and not x.strip().startswith((";", "//"))]
+            n += not inner
+            start = None
+    return n
+
+
 def native_function(asm, name):
     """The body of `name`: `clv_s_NAME` when `name` is the wrapper of a secret entry."""
     body = native_function1(asm, "clv_s_" + name)
@@ -157,7 +172,7 @@ def main():
                     notes.append(f"{lv}: function not found")
                     continue
                 br = [l for l in body if l.split()[0].startswith(COND)]
-                nb = sum(1 for l in body if "InlineAsm Start" in l)
+                nb = barrier_count(body)
                 if len(br) > max_br:
                     notes.append(f"{lv}: {len(br)} conditional branches (at most {max_br}): "
                                  + "; ".join(br))

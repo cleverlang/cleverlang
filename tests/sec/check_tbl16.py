@@ -394,7 +394,10 @@ def wasm_c_scalar(stem):
 def main():
     os.makedirs(OUT, exist_ok=True)
     stem = os.path.join(OUT, "sec_tbl16")
-    sh([CLEVER, "c", SRC, "-o", stem + ".c"])
+    # the lowering of tbl16 alone: without the run-time erasure, whose marks (a thread-local
+    # load, an indirect call on Darwin x86-64, a select) are public code these scans would flag;
+    # tests/sec/check_ct.py and `clever secrets --verify-bin` check the default build
+    sh([CLEVER, "c", SRC, "--no-zeroize-secrets", "-o", stem + ".c"])
     native(stem + ".c")
 
     sh([CLEVER, "wasm", SRC, "-o", stem + ".wasm"])
@@ -418,7 +421,7 @@ def main():
     # the scans see what they are for
     ctl = os.path.join(OUT, "tbl16_control")
     open(ctl + ".clvr", "w").write(CONTROL)
-    sh([CLEVER, "c", ctl + ".clvr", "-o", ctl + ".c"])
+    sh([CLEVER, "c", ctl + ".clvr", "--no-zeroize-secrets", "-o", ctl + ".c"])
     for name, flags, scan, _ in arms():
         if "-DCLEVER_NO_HW" in flags:
             # -O1: at -O2 clang 21 makes the loop over the lanes a TBL on arm64

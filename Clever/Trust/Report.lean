@@ -628,7 +628,15 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
     let maxKiB := (secretScrub.fold (fun a _ n => max a n) 0) / 1024
     let erase := if !i.host.zeroize then "off (--no-zeroize-secrets): secret values stay in freed stack memory"
       else if names.isEmpty then "no entry of a secret computation in this build"
-      else s!"{names.length} {if names.length == 1 then "entry" else "entries"} of secret computations zero up to {maxKiB} KiB of the stack they used when they return (clv_stack_scrub: memset_s / explicit_bzero behind a barrier; not registers, caller memory or deeper frames)"
+      else
+        let measured := if i.route == .c && !i.host.freestanding then
+            (Backend.C.measuredEntries secretLive secretScrub).size else 0
+        let how := if measured == 0 then s!"zero up to {maxKiB} KiB of the stack they used"
+          else if measured == names.length then
+            s!"zero the stack they used, measured at run time (every function records its stack pointer; on AArch64 and x86-64, elsewhere up to {maxKiB} KiB)"
+          else
+            s!"zero the stack they used, {measured} of them measured at run time (every function records its stack pointer; on AArch64 and x86-64), the others and other targets up to {maxKiB} KiB"
+        s!"{names.length} {if names.length == 1 then "entry" else "entries"} of secret computations {how} when they return (clv_stack_scrub: memset_s / explicit_bzero behind a barrier; not registers, caller memory or deeper frames)"
     rs := add { sec := "tested", label := "secret erasure",
                 text := erase ++ "; machine code: `clever secrets F --verify-bin`",
                 items := names.map .str } rs
