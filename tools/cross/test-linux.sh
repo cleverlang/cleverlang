@@ -43,6 +43,21 @@ for pl in $platforms; do
   (cd "$pkg" && "$CLEVER" lock --accept > /dev/null && "$CLEVER" build --release --platform "$pl" > build.log 2>&1) \
     || bad "$pl: clever build --release --platform: $(cat "$pkg/build.log")"
   cp "$pkg/build/$pl/app" "$d/app" 2> /dev/null || true
+  # the package again, from another directory with another build cache, without caches: the
+  # same bytes (dev and release; ThinLTO names promoted symbols by a hash of each module)
+  for prof in dev release; do
+    for k in a b; do
+      p2=$d/same-$k/x/app; mkdir -p "$p2"; cp "$pkg/clever.toml" "$pkg/main.clvr" "$p2/"
+      (cd "$p2" && "$CLEVER" lock --accept > /dev/null &&
+        CLEVER_BUILD_CACHE=$d/cache-$k "$CLEVER" build --$prof --no-cache --platform "$pl" > /dev/null 2>&1) ||
+        bad "$pl: building the package in $p2"
+    done
+    cmp -s "$d/same-a/x/app/build/$pl/app" "$d/same-b/x/app/build/$pl/app" &&
+      ok "$pl: the package ($prof) from two directories and caches: the same bytes" ||
+      bad "$pl: the package ($prof) differs between two directories"
+  done
+  # SIMD: the backend's NEON and SSSE3 paths need clang's intrinsics headers
+  b tests/io/sysfs.clvr sysfs || true
   # the same bytes when built again, in another directory (the C file's name is in the
   # executable's symbol table, so the same -o name)
   mkdir -p "$d/again"

@@ -14,9 +14,10 @@ Two inputs, neither from the machine:
 * **the target pack** `lib/targets/P/` of the toolchain (`CLEVER_TARGETS/P` overrides; in a
   checkout `out/targets/P`, from `tools/cross/build-linux-targets.sh`): musl's headers,
   `libc.a` and start files, compiler-rt's builtins, and `target.toml` (its triple, the LLVM
-  commit it was built with, extra C flags);
+  commit it was built with, extra C flags); beside the packs, `clang/include`: all of that
+  clang's own headers (the intrinsics headers too, such as `arm_neon.h`, which Lean leaves out);
 * **LLVM**: clang and lld of exactly that commit, from `CLEVER_CROSS_LLVM` (a directory with
-  `bin/clang`, `include/clang` and `bin/ld.lld` or `bin/ld64.lld`), else the toolchain's
+  `bin/clang` and `bin/ld.lld` or `bin/ld64.lld`), else the toolchain's
   `lib/llvm`, else the Lean the compiler was built with (elan's toolchain directory: Lean
   ships that clang and lld).
 
@@ -121,6 +122,9 @@ def load (platform : String) (scratch : FilePath) : IO Target := do
     throw (IO.userError s!"--platform {platform}: {cc} is not LLVM {commit.take 12}, which the target pack was built with:\n{(v.stdout.splitOn "\n").headD ""}")
   let ld ← elfLinker llvm scratch
   let lib := dir / "lib"
+  let clangInc := (dir.parent.getD ".") / "clang" / "include"
+  unless ← (clangInc / "stddef.h").pathExists do
+    throw (IO.userError s!"--platform {platform}: no clang headers in {clangInc} (tools/cross/build-linux-targets.sh builds them)")
   let mut packHash := tomlText
   for f in ["libc.a", "libclang_rt.builtins.a", "rcrt1.o", "crti.o", "crtn.o"] do
     let p := lib / f
@@ -128,7 +132,7 @@ def load (platform : String) (scratch : FilePath) : IO Target := do
     packHash := packHash ++ f ++ " " ++ Hash.Fast.hexBytes (← IO.FS.readBinFile p) ++ "\n"
   let compileFlags := [s!"--target={triple}"] ++ get "cflags" ++
     ["-fPIE", "-fstack-protector-strong", "-nostdinc",
-     "-isystem", (llvm / "include" / "clang").toString, "-isystem", (dir / "include").toString]
+     "-isystem", clangInc.toString, "-isystem", (dir / "include").toString]
   return {
     platform, cc := cc.toString
     id := Hash.Fast.hexStr (s!"cross v1 {platform}\n" ++ v.stdout ++ packHash)

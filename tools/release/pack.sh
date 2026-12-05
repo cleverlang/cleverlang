@@ -13,8 +13,9 @@
 #     lib/prelude/        the intrinsic prelude, as source (cleverc --prelude)
 #     lib/tools/          proof_audit.lean (`clever prove --verify`)
 #     lib/cleverc.wasm    cleverc for the package registry and the browser
-#     lib/targets/P/      the target packs of `--platform P` (musl, compiler-rt builtins), from
-#                         TARGETS_DIR (default out/targets; tools/cross/build-linux-targets.sh)
+#     lib/targets/P/      the target packs of `--platform P` (musl, compiler-rt builtins), and
+#     lib/targets/clang/  clang's headers for them, from TARGETS_DIR (default out/targets;
+#                         tools/cross/build-linux-targets.sh)
 #     toolchain.toml      what is in it, with hashes
 #
 # Writes OUT_DIR/clever-PLATFORM.tar.gz (+ .sha256: `HASH SIZE TOP`), the archive install.sh
@@ -61,15 +62,15 @@ cp "$here"/runtime/* "$T/lib/runtime/"
 cp "$here"/Clever/Prelude/*.clvr "$T/lib/prelude/"
 cp "$here/tools/proof_audit.lean" "$T/lib/tools/"
 cp "$wasm" "$T/lib/cleverc.wasm"
-# the target packs of `--platform` (Clever/Cross.lean): each Linux target, or none
+# the target packs of `--platform` (Clever/Cross.lean): both Linux targets and clang's
+# headers, from tools/cross/build-linux-targets.sh (pinned: the same bytes from any machine,
+# so packs built on one machine serve every platform's toolchain)
 targets=${TARGETS_DIR:-$here/out/targets}
-for pl in linux-x86_64 linux-arm64; do
-  if [ -f "$targets/$pl/target.toml" ]; then
-    mkdir -p "$T/lib/targets"
-    cp -R "$targets/$pl" "$T/lib/targets/$pl"
-  elif [ -n "${TARGETS_DIR:-}" ]; then
-    echo "pack: no target pack $targets/$pl" >&2; exit 2
-  fi
+for d in clang linux-x86_64 linux-arm64; do
+  [ -f "$targets/$d/target.toml" ] || [ -f "$targets/$d/include/stddef.h" ] ||
+    { echo "pack: no $targets/$d: tools/cross/build-linux-targets.sh $targets (or TARGETS_DIR)" >&2; exit 2; }
+  mkdir -p "$T/lib/targets"
+  cp -R "$targets/$d" "$T/lib/targets/$d"
 done
 # the SAT solver of `proof by bv` (CaDiCaL, MIT): the one Lean ships, or CADICAL
 cad=${CADICAL:-$(lean --print-prefix 2>/dev/null)/bin/cadical}

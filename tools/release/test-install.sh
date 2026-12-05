@@ -175,7 +175,7 @@ cleverc exe hello.clvr -o hello2 > o.txt 2>&1 && [ "\$(./hello2)" = "hello, worl
 # --platform: a Linux executable from the toolchain's target pack (with the Lean of this
 # clever, for its clang and lld), or, with no such Lean (this HOME has none), how to get it
 for pl in linux-x86_64 linux-arm64; do
-  if [ ! -f "\$HOME/.clever/toolchains/current/lib/targets/\$pl/target.toml" ]; then bad "no target pack \$pl"; continue; fi
+  if [ ! -f "\$HOME/.clever/toolchains/current/lib/targets/\$pl/target.toml" ] || [ ! -f "\$HOME/.clever/toolchains/current/lib/targets/clang/include/arm_neon.h" ]; then bad "no target pack \$pl"; continue; fi
   if clever c hello.clvr --exe --platform \$pl -o hello-\$pl > o.txt 2>&1; then
     head -c 4 hello-\$pl | grep -q ELF && ok "--platform \$pl: an ELF executable" || bad "--platform \$pl: not ELF"
   elif grep -q "needs clang and lld of LLVM" o.txt; then ok "--platform \$pl without Lean: says how to get clang and lld"

@@ -267,7 +267,12 @@ def compileUnit (cc : String) (flags : List String) (work : FilePath) (stem text
   IO.FS.writeFile cfile text
   if let some d := obj.parent then IO.FS.createDirAll d
   let tmp : FilePath := obj.toString ++ (← tmpSuffix)
-  let r ← IO.Process.output { cmd := cc, args := (flags ++ ["-c", cfile.toString, "-o", tmp.toString]).toArray }
+  let tmp ← if tmp.isAbsolute then pure tmp else (· / tmp) <$> IO.currentDir
+  -- run in `work` on the file's bare name: the module records the source path, and ThinLTO
+  -- names promoted locals by a hash of the module, so a path of the cache would make the
+  -- executable depend on where the cache is
+  let args := (flags ++ ["-c", stem ++ ".c", "-o", tmp.toString]).toArray
+  let r ← IO.Process.output { cmd := cc, args, cwd := some work }
   if r.exitCode != 0 then
     try IO.FS.removeFile tmp catch _ => pure ()
     return .error s!"{cc} failed on {cfile} (exit {r.exitCode}):\n{r.stderr}"

@@ -481,6 +481,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.host.freestanding && countChecks then
     IO.eprintln "clever c: --freestanding cannot be combined with --count-checks"
     return 2
+  if o.platform.isSome && !(pos.head? == some "c" && o.exe) then
+    IO.eprintln "clever: --platform is an option of `clever c F --exe` (and `clever build`): it builds an executable for another machine"
+    return 2
+  if o.platform.isSome && o.debug then
+    IO.eprintln "clever c: --platform cannot be combined with --debug (debugging runs on this machine)"
+    return 2
   if (o.host.sandbox || o.printSandbox) && !(pos.head? == some "c" && o.exe) then
     IO.eprintln "clever: --sandbox and --print-sandbox are options of `clever c F --exe` (and `clever build`): the kernel sandbox is installed by an executable's main"
     return 2

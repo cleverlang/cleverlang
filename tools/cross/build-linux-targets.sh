@@ -2,23 +2,32 @@
 # Build the Linux target packs for `--platform linux-x86_64|linux-arm64`: musl (the C library,
 # static) and compiler-rt's builtins, compiled by Lean's clang, from pinned sources.
 #   tools/cross/build-linux-targets.sh OUT [PLATFORM...]
-# writes OUT/<platform>/{include,lib,licenses,target.toml}. Runs on macOS or Linux, on either
+# writes OUT/<platform>/{include,lib,licenses,target.toml} and OUT/clang/ (clang's own headers,
+# for every target). Runs on macOS or Linux, on either
 # CPU: the packs do not depend on the machine that builds them (tools/cross/test-linux.sh
 # compares their hashes across machines).
 #
 # Inputs, all pinned:
 #   clang        Lean's (LEAN_PREFIX, default `lean --print-prefix`), whose LLVM commit must be
 #                LLVM_COMMIT: the builtins are that commit's, and clang uses the packs
-#   musl         MUSL_VERSION from musl.libc.org, checked against MUSL_SHA256
-# Archives are GNU format whatever the host (llvm-ar picks BSD on macOS for an empty one).
+#   musl         MUSL_VERSION from musl.libc.org, checked against MUSL_SHA256 (the same as
+#                Buildroot's, which checks the release's PGP signature)
 #   compiler-rt  lib/builtins of llvm-project at LLVM_COMMIT (a sparse git checkout); the
 #                source list is the one compiler-rt's CMakeLists.txt gives a Linux build
+#   clang's headers  lib/clang/22/include of lean-llvm LEAN_LLVM (the LLVM build Lean's clang
+#                is from; Lean ships 32 of them, which must be identical): the intrinsics
+#                headers, such as arm_neon.h (generated, not in llvm-project's sources)
+# Archives are GNU format whatever the host (llvm-ar picks BSD on macOS for an empty one).
+# Needs curl, git, python3, zstd.
 set -eu
 
-MUSL_VERSION=1.2.5
-MUSL_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+MUSL_VERSION=1.2.6
+MUSL_SHA256=d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
 LLVM_TAG=llvmorg-22.1.4
 LLVM_COMMIT=35990504507d79e0b9deb809c8ee5e1b34ceef20
+LEAN_LLVM=22.1.4
+LEAN_LLVM_ASSET=lean-llvm-aarch64-apple-darwin.tar.zst
+LEAN_LLVM_SHA256=a251392355a86f7a4f49652856c525cd419c010409ac7a3ff25844f3b2663c9b
 
 die() { printf 'build-linux-targets: %s\n' "$*" >&2; exit 1; }
 [ "$#" -ge 1 ] || die 'usage: tools/cross/build-linux-targets.sh OUT [linux-x86_64] [linux-arm64]'
@@ -46,16 +55,34 @@ if [ ! -f "$musl_tgz" ]; then
     "https://musl.libc.org/releases/musl-$MUSL_VERSION.tar.gz"
 fi
 [ "$(sha "$musl_tgz")" = "$MUSL_SHA256" ] || die "musl-$MUSL_VERSION.tar.gz: SHA-256 mismatch"
+ll_zst=$work/$LEAN_LLVM_ASSET
+if [ ! -f "$ll_zst" ]; then
+  curl -q --fail --silent --show-error --location --proto '=https' -o "$ll_zst" \
+    "https://github.com/leanprover/lean-llvm/releases/download/$LEAN_LLVM/$LEAN_LLVM_ASSET"
+fi
+[ "$(sha "$ll_zst")" = "$LEAN_LLVM_SHA256" ] || die "$LEAN_LLVM_ASSET: SHA-256 mismatch"
+command -v zstd > /dev/null || die 'no zstd (to unpack lean-llvm)'
 llvm=$work/llvm-project
-if [ ! -d "$llvm/compiler-rt/lib/builtins" ] || [ ! -d "$llvm/clang/lib/Headers" ]; then
+if [ ! -d "$llvm/compiler-rt/lib/builtins" ] || [ ! -f "$llvm/clang/LICENSE.TXT" ]; then
   [ -d "$llvm/.git" ] || git clone -q --depth 1 --filter=blob:none --sparse --branch "$LLVM_TAG" \
     https://github.com/llvm/llvm-project "$llvm" 2>/dev/null
   git -C "$llvm" sparse-checkout set compiler-rt/lib/builtins clang/lib/Headers
 fi
 [ "$(git -C "$llvm" rev-parse HEAD)" = "$LLVM_COMMIT" ] || die "$LLVM_TAG is not $LLVM_COMMIT"
 rt=$llvm/compiler-rt/lib/builtins
-# clang's own headers at that commit (Lean ships a subset): cpu_model/x86.c needs <cpuid.h>
-clang_headers=$llvm/clang/lib/Headers
+
+# ---- clang's headers (OUT/clang), for every target -------------------------------------
+[ ! -e "$out/clang" ] || die "$out/clang exists"
+llx=$work/lean-llvm-x
+mkdir -p "$llx" "$out/clang/licenses"
+zstd -dc "$ll_zst" | tar -x -C "$llx" lean-llvm/lib/clang/22/include || die "no lib/clang/22/include in $LEAN_LLVM_ASSET"
+cp -R "$llx/lean-llvm/lib/clang/22/include" "$out/clang/include"
+# the same build as Lean's clang: the headers Lean ships are these, byte for byte
+for f in $(cd "$prefix/include/clang" && find . -type f); do
+  cmp -s "$prefix/include/clang/$f" "$out/clang/include/$f" || die "lean-llvm $LEAN_LLVM's $f is not Lean's: not the LLVM of $cc"
+done
+cp "$llvm/clang/LICENSE.TXT" "$out/clang/licenses/llvm.txt"
+clang_headers=$out/clang/include
 
 for platform in $platforms; do
   case "$platform" in
@@ -110,12 +137,12 @@ done
 # the lines of these platforms after a deliberate change of inputs)
 pins=$here/linux-targets.sha256
 got=$work/hashes.txt
-(cd "$out" && for platform in $platforms; do find "$platform" -type f; done | LC_ALL=C sort |
+(cd "$out" && for platform in clang $platforms; do find "$platform" -type f; done | LC_ALL=C sort |
   while read -r f; do printf '%s  %s\n' "$(sha "$f")" "$f"; done) > "$got"
 want=$work/want.txt
-for platform in $platforms; do grep "  $platform/" "$pins" || true; done | LC_ALL=C sort -k2 > "$want"
+for platform in clang $platforms; do grep "  $platform/" "$pins" || true; done | LC_ALL=C sort -k2 > "$want"
 if [ "${UPDATE_PINS:-0}" = 1 ]; then
-  { grep '^#' "$pins"; grep -v '^#' "$pins" | grep -v -F "$(for p in $platforms; do printf '  %s/\n' "$p"; done)" ;
+  { grep '^#' "$pins"; grep -v '^#' "$pins" | grep -v -F "$(for p in clang $platforms; do printf '  %s/\n' "$p"; done)" ;
     cat "$got"; } > "$work/pins.new" && mv "$work/pins.new" "$pins"
   echo "pinned $(wc -l < "$got" | tr -d ' ') hashes in $pins"
 elif LC_ALL=C sort -k2 "$got" > "$work/got.sorted" && ! cmp -s "$want" "$work/got.sorted"; then
