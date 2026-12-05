@@ -20,7 +20,7 @@ if [ "${1:-}" = "--help" ] && [ "$#" -eq 1 ]; then
         "CLEVER_BIN_DIR overrides where clever and cleverc go (default: \$CLEVER_HOME/bin)." \
         'CLEVER_VERSION installs that version (default: the latest release).' \
         'CLEVER_DEFAULT=no installs it without making it the default toolchain.' \
-        'CLEVER_MODIFY_PATH=yes|no adds the bin directory to PATH in your shell profiles, or not, without asking.' \
+        'CLEVER_MODIFY_PATH=yes|no adds the bin directory to PATH in your shell profiles, or not, without asking (with no terminal: not).' \
         'CLEVER_RELEASE_URL overrides the HTTPS release directory.' \
         'CLEVER_ARCHIVE installs a local archive (its .sha256 sidecar beside it) instead.' \
         'CLEVER_INSTALLER uses a local clever-install (its .sha256 sidecar beside it).' \
@@ -506,12 +506,14 @@ path_note=
 case ":${PATH:-}:" in
     *":$bin_dir:"*) ;;
     *)
+        # asked at a terminal (Enter is yes); with none and no CLEVER_MODIFY_PATH, nothing is
+        # edited and the line to add is printed, as for Lean below
         answer=${CLEVER_MODIFY_PATH:-}
         if [ -z "$answer" ] && [ "$tty" = 1 ] && [ -r /dev/tty ]; then
             printf '\nAdd %s to PATH in your shell profiles? [Y/n] ' "$(tilde "$bin_dir")"
             read -r answer < /dev/tty || answer=n
+            [ -n "$answer" ] || answer=y
         fi
-        [ -n "$answer" ] || answer=y
         case "$answer" in
             [Yy]*)
                 changed=

@@ -27,7 +27,7 @@ if [ -f "$inst" ]; then
   B=$T/bad; mkdir -p "$B/home"
   cp "$archive.sha256" "$B/a.tar.gz.sha256"
   python3 -c "import sys; b=bytearray(open(sys.argv[1],'rb').read()); b[len(b)//2]^=1; open(sys.argv[2],'wb').write(b)" "$archive" "$B/a.tar.gz"
-  if env -i HOME="$B/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$B/a.tar.gz" CLEVER_INSTALLER="$inst" sh "$here/tools/release/install.sh" > "$B/out" 2>&1; then
+  if env -i HOME="$B/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$B/a.tar.gz" CLEVER_INSTALLER="$inst" CLEVER_MODIFY_PATH=yes sh "$here/tools/release/install.sh" > "$B/out" 2>&1; then
     echo "FAIL: a tampered archive installed"; cat "$B/out"; exit 1; fi
   grep -q "FAIL Verify: sha256 mismatch" "$B/out" && grep -q "nothing was installed" "$B/out" \
     || { echo "FAIL: tampered archive:"; cat "$B/out"; exit 1; }
@@ -39,7 +39,7 @@ if [ -f "$inst" ]; then
   ln -s "$F/home/.clever/toolchains/current/bin/clever" "$F/home/.local/bin/clever"
   printf '#!/bin/sh\nexit 1\n' > "$F/clever-install"
   { sha256sum "$F/clever-install" 2>/dev/null || shasum -a 256 "$F/clever-install"; } | cut -d' ' -f1 > "$F/clever-install.sha256"
-  env -i HOME="$F/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$F/clever-install" sh "$here/tools/release/install.sh" > "$F/out" 2>&1 \
+  env -i HOME="$F/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$F/clever-install" CLEVER_MODIFY_PATH=yes sh "$here/tools/release/install.sh" > "$F/out" 2>&1 \
     && grep -q "unpacking with tar instead" "$F/out" && [ -x "$F/home/.clever/bin/clever" ] \
     || { echo "FAIL: fallback to tar:"; cat "$F/out"; exit 1; }
   echo "  ok    a failing clever-install: install.sh falls back to tar"
@@ -53,11 +53,11 @@ if [ -f "$inst" ]; then
     || { echo "FAIL: clever self uninstall:"; cat "$F/un"; ls -A "$F/home" "$F/home/.clever"; exit 1; }
   echo "  ok    clever self uninstall removes the toolchains, ~/.clever/bin and the PATH lines"
   # the real install, through clever-install
-  env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$inst" sh "$here/tools/release/install.sh" | tee "$T/install.out"
+  env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$inst" CLEVER_MODIFY_PATH=yes sh "$here/tools/release/install.sh" | tee "$T/install.out"
   grep -q "ok   Unpack" "$T/install.out" || { echo "FAIL: clever-install did not unpack"; exit 1; }
   echo "  ok    installed through clever-install (sandboxed)"
 else
-  env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" sh "$here/tools/release/install.sh"
+  env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_MODIFY_PATH=yes sh "$here/tools/release/install.sh"
 fi
 
 # ---- the programs ------------------------------------------------------------------------
