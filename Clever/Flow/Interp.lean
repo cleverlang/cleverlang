@@ -154,8 +154,8 @@ structure WState where
   fsInit : Bool := false
   files  : Array (String × ByteArray) := #[]
   dirs   : Array String := #[]
-  /-- Directory handle `k` ↦ its path (`""`: the root). -/
-  dirH   : Array String := #[""]
+  /-- Directory handle `k` ↦ its path (`""`: the root), `none` once released (`Fs.release`). -/
+  dirH   : Array (Option String) := #[some ""]
   /-- File handle `k + 1` ↦ (path, position, mode), `none` once closed. -/
   fileH  : Array (Option (String × Nat × Nat)) := #[]
   /-- Listing `k + 1` (`Fs.scanOpen`) ↦ (the folder's path, how many of its entries were
@@ -1049,7 +1049,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
   let M ← wr { M with ws } (o + 16) (le64Bytes ((le64 st 16 + 1) % 2 ^ 64))
   let ret (M : Mem) (ws : WState) (v : Nat) : Except String (Outcome × Mem) :=
     pure (.returned [.bv .w64 v], { M with ws })
-  let base? : Option String := ws.dirH[dir]?
+  let base? : Option String := (ws.dirH[dir]?).join
   let isDir (ws : WState) (p : String) : Bool := p.isEmpty || ws.dirs.contains p
   let fileAt (ws : WState) (p : String) : Option ByteArray := (ws.files.find? (·.1 == p)).map (·.2)
   let touch (ws : WState) (p : String) : WState :=
@@ -1153,7 +1153,11 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
       ret M ws bs.size
   | "clever_fs_open_dir", [.ptr x, .bv _ n] =>
     let some p ← path x n | ret M ws fsFail
-    if ws.dirs.contains p then ret M { ws with dirH := ws.dirH.push p } ws.dirH.size
+    if ws.dirs.contains p then ret M { ws with dirH := ws.dirH.push (some p) } ws.dirH.size
+    else ret M ws fsFail
+  -- `Fs.release`: the view's handle given back; the root's is never (fsFail), nor one already
+  | "clever_fs_close_dir", [] =>
+    if dir != 0 && base?.isSome then ret M { ws with dirH := ws.dirH.set! dir none } 0
     else ret M ws fsFail
   -- listings (`Fs.scanOpen`/`scanRead`/`scanClose`): the entries in name order, each a record
   -- kind u8 (1 file, 2 folder), name length u16, links u32 (1), device u32 (1), allocated
@@ -1215,6 +1219,19 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
       ret M { ws with files := ws.files.filter (·.1 != q)
                       mapH := ws.mapH.map (·.map fun (r, c) => (if r == q then "" else r, c)) } 0
     else ret M ws fsFail
+  -- `Fs.scanOpenFile`: the file `name` (one component) in the folder of scan `h` (0: the
+  -- view's) opened to read, as `open` with mode 0; fsFail - 2 when there is no such entry
+  -- (the world has no links, and no limit on open files)
+  | "clever_fs_scan_open_file", [.bv _ h, .ptr x, .bv _ n] =>
+    let raw ← rd x n
+    if raw.toList.contains 47 then return ← ret M ws fsFail
+    let base : Option String := if h == 0 then base? else ((ws.scanH[h - 1]?).join).map (·.1)
+    let some b := base | ret M ws fsFail
+    let some q := fsJoin b raw | ret M ws fsFail
+    if (fileAt ws q).isSome then
+      ret M { ws with fileH := ws.fileH.push (some (q, 0, 0)) } (ws.fileH.size + 1)
+    else if isDir ws q then ret M ws fsFail
+    else ret M ws (fsFail - 2)
   -- `Fs.moveTo`: the entry `from` of this view into the folder of the view at `t` as `name`;
   -- one device, so never fsFail - 2
   | "clever_fs_move_to", [.ptr x, .bv _ n, .ptr t, .ptr y, .bv _ m] =>
@@ -1223,7 +1240,7 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     if ro || le64 tst 8 != 0 then return ← ret M ws fsFail
     let raw ← rd y m
     if raw.toList.contains 47 then return ← ret M ws fsFail
-    let some tb := ws.dirH[le64 tst 0]? | ret M ws fsFail
+    let some tb := (ws.dirH[le64 tst 0]?).join | ret M ws fsFail
     let some q := fsJoin tb raw | ret M ws fsFail
     let some p ← path x n | ret M ws fsFail
     if (fileAt ws q).isSome || isDir ws q then return ← ret M ws (fsFail - 1)

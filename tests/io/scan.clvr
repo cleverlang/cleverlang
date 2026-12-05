@@ -3,7 +3,10 @@
 // a file, 2 a folder); then what `Out.term` and `In.raw` answer when neither is a terminal;
 // then moves a file into the folder of another view (`Fs.moveTo`: a taken name is fsFail - 1,
 // a read-only view fails) and removes entries by name in an open folder (`Fs.scanUnlink`: the
-// kind must match, a path with `/` fails). The tree left is scan.tree.
+// kind must match, a path with `/` fails). Then opens files in a listing's folder
+// (`Fs.scanOpenFile`: one name, a regular file, in a read-only view too) and releases views
+// (`Fs.release`: a released view's halves fail, the root's view is never released). The tree
+// left is scan.tree.
 
 fun ld16(b: &Bytes, k: U64): U64 = b[k].toU64() | (b[k + 1].toU64() << 8)
 fun ld64(b: &Bytes, k: U64): U64 {
@@ -79,7 +82,17 @@ fun say(out: &mut Out, what: &Bytes, v: U64) {
   out.write(b" ")
   if (v == fsFail) { out.println(b"fail") }
   else if (v == fsFail - 1u64) { out.println(b"taken") }
+  else if (v == fsFail - 2u64) { out.println(b"missing") }
+  else if (v == fsFail - 3u64) { out.println(b"link") }
   else { out.printU64(v) }
+}
+
+// a file opened (its handle closed again) or why not
+fun opened(fs: &mut Fs, out: &mut Out, what: &Bytes, h: U64) {
+  if (h >= fsFail - 3u64) { say(out, what, h) } else {
+    say(out, what, 0u64)
+    fs.close(h)
+  }
 }
 
 partial fun main(io: Io) {
@@ -113,4 +126,32 @@ partial fun main(io: Io) {
   val h2 = fs.scanOpen(0u64, b".")
   tree(fs, out, h2, b"")
   fs.scanClose(h2)
+  val d2 = fs.scanOpen(0u64, b"docs")
+  val f = fs.scanOpenFile(d2, b"moved")
+  var buf = Bytes.zeros(64)
+  val got = fs.read(f, buf)
+  out.write(buf.sub(0u64, got))
+  say(out, b"close the file", fs.close(f))
+  say(out, b"open what is gone", fs.scanOpenFile(d2, b"two"))
+  val o0 = fs.scanOpenFile(0u64, b"docs")
+  opened(fs, out, b"open a folder", o0)
+  val o1 = fs.scanOpenFile(0u64, b"docs/one")
+  opened(fs, out, b"open a path", o1)
+  val o2 = fs.scanOpenFile(d2, b"..")
+  opened(fs, out, b"open ..", o2)
+  val o3 = fs.scanOpenFile(d2, b".")
+  opened(fs, out, b"open .", o3)
+  val o4 = ro.scanOpenFile(d2, b"one")
+  opened(ro, out, b"open in a read-only view", o4)
+  fs.scanClose(d2)
+  val o5 = fs.scanOpenFile(d2, b"one")
+  opened(fs, out, b"open in a closed listing", o5)
+  val o6 = docs.scanOpenFile(0u64, b"one")
+  opened(docs, out, b"open in a view's folder", o6)
+  val (p1, p2) = docs.split()
+  var half = p2
+  say(out, b"release", p1.release())
+  val o7 = half.scanOpenFile(0u64, b"one")
+  opened(half, out, b"open after release", o7)
+  say(out, b"release the root's view", ro.release())
 }

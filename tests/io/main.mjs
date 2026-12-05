@@ -46,17 +46,20 @@ const fdOf = new Map();   // handle -> { fd, mode, pos }
 const scans = new Map();  // listing handle -> { rel, names, pos }
 let nextScan = 1;
 let nextH = 1;
+// directory handle `d`'s path ("": the root), or null (no such handle, or released)
+const dirOf = (d) => (Number(d) < dirs.length ? dirs[Number(d)] : null);
 function relPath(dir, p, n) {
   const rel = Buffer.from(bytes(p, n)).toString("utf8");
-  if (Number(dir) >= dirs.length || rel.length === 0) return null;
+  const base = dirOf(dir);
+  if (base === null || rel.length === 0) return null;
   if (rel.split("/").some((c) => c === "" || c === "." || c === ".." || c.includes("\0"))) return null;
-  return dirs[Number(dir)] ? dirs[Number(dir)] + "/" + rel : rel;
+  return base ? base + "/" + rel : rel;
 }
 const host = (rel) => join(root, rel);
 // the view's own directory for `.`, else the path below it
 const selfOrPath = (o, p, n) => {
   const raw = Buffer.from(bytes(p, n));
-  if (raw.length === 1 && raw[0] === 46) return Number(ld(o)) < dirs.length ? dirs[Number(ld(o))] : null;
+  if (raw.length === 1 && raw[0] === 46) return dirOf(ld(o));
   return relPath(ld(o), p, n);
 };
 // up to buf.length bytes at `pos` (as far as the file goes)
@@ -321,10 +324,8 @@ const imports = { env: {
   },
   clever_fs_entry: (o, p, n, k, nm, m) => {
     fsOp(o);
-    const dir = Number(ld(o));
-    if (dir >= dirs.length) return FAIL;
     const raw = Buffer.from(bytes(p, n));
-    const rel = raw.length === 1 && raw[0] === 46 ? dirs[dir] : relPath(ld(o), p, n);
+    const rel = raw.length === 1 && raw[0] === 46 ? dirOf(ld(o)) : relPath(ld(o), p, n);
     if (rel === null) return FAIL;
     let names;
     try { names = fs.readdirSync(rel ? host(rel) : root).map((x) => Buffer.from(x)); } catch { return FAIL; }
@@ -342,11 +343,37 @@ const imports = { env: {
     dirs.push(rel);
     return BigInt(dirs.length - 1);
   },
+  // `Fs.release`: the view's handle given back (never the root's, nor one already given back)
+  clever_fs_close_dir: (o) => {
+    fsOp(o);
+    const d = Number(ld(o));
+    if (d === 0 || dirOf(d) === null) return FAIL;
+    dirs[d] = null;
+    return 0n;
+  },
+  // `Fs.scanOpenFile`: the file `name` (one component) in the folder of scan `h` (0: the view's),
+  // opened to read without following a link; fsFail - 1 too many files open, - 2 missing, - 3 a link
+  clever_fs_scan_open_file: (o, h, p, n) => {
+    fsOp(o);
+    const nm = Buffer.from(bytes(p, n)).toString("utf8");
+    const base = h === 0n ? dirOf(ld(o)) : scans.get(Number(h))?.rel;
+    if (base === null || base === undefined || nm === "" || nm === "." || nm === ".." || nm.includes("/") || nm.includes("\0")) return FAIL;
+    const full = host(base ? base + "/" + nm : nm);
+    let fd;
+    try { fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+    catch (e) {
+      return e.code === "EMFILE" || e.code === "ENFILE" ? FAIL - 1n : e.code === "ENOENT" ? FAIL - 2n
+        : e.code === "ELOOP" || e.code === "EMLINK" ? FAIL - 3n : FAIL;
+    }
+    if (!fs.fstatSync(fd).isFile()) { fs.closeSync(fd); return FAIL; }
+    fdOf.set(nextH, { fd, mode: 0, pos: 0 });
+    return BigInt(nextH++);
+  },
   // listings: records as runtime/clever_io.c's clever_fs_scan_read writes them, in name order
   clever_fs_scan_open: (o, h, p, n) => {
     fsOp(o);
     const raw = Buffer.from(bytes(p, n));
-    const base = h === 0n ? (Number(ld(o)) < dirs.length ? dirs[Number(ld(o))] : null) : scans.get(Number(h))?.rel;
+    const base = h === 0n ? dirOf(ld(o)) : scans.get(Number(h))?.rel;
     if (base === null || base === undefined) return FAIL;
     let rel;
     if (raw.length === 1 && raw[0] === 46) rel = base;
@@ -398,7 +425,7 @@ const imports = { env: {
   clever_fs_scan_unlink: (o, h, p, n, dir) => {
     const ro = fsOp(o);
     if (ro || dir > 1n) return FAIL;
-    const base = h === 0n ? (Number(ld(o)) < dirs.length ? dirs[Number(ld(o))] : null) : scans.get(Number(h))?.rel;
+    const base = h === 0n ? dirOf(ld(o)) : scans.get(Number(h))?.rel;
     const nm = Buffer.from(bytes(p, n)).toString("utf8");
     if (base === null || base === undefined || nm === "" || nm === "." || nm === ".." || nm.includes("/")) return FAIL;
     const full = host(base ? base + "/" + nm : nm);
@@ -414,8 +441,8 @@ const imports = { env: {
     if (ro || tro) return FAIL;
     const from = relPath(ld(o), p, n);
     const nm = Buffer.from(bytes(q, m)).toString("utf8");
-    if (from === null || Number(ld(t)) >= dirs.length || nm === "" || nm === "." || nm === ".." || nm.includes("/")) return FAIL;
-    const tb = dirs[Number(ld(t))];
+    const tb = dirOf(ld(t));
+    if (from === null || tb === null || nm === "" || nm === "." || nm === ".." || nm.includes("/")) return FAIL;
     const to = host(tb ? tb + "/" + nm : nm);
     try { fs.lstatSync(to); return FAIL - 1n; } catch (e) { if (e.code !== "ENOENT") return FAIL; }
     try { fs.renameSync(host(from), to); return 0n; }

@@ -14,9 +14,12 @@
  *
  * Files (`Fs`, model FsAt {dir, ro, ops}): confined to the run's root, CLEVER_ROOT or else the
  * current directory; a path is relative, its components neither empty, `.` nor `..` (as in the
- * interpreter). Directory handle 0 is the root, `under` adds one per directory. All path
- * traversal uses step-by-step openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC) from pinned
- * directory fds so symlinks inside CLEVER_ROOT can never escape the sandbox.
+ * interpreter). Directory handle 0 is the root, `under` adds one per directory (one per
+ * distinct directory: the same directory again gives the same handle). All path traversal
+ * starts at pinned directory fds and follows no symbolic link: one openat with O_NOFOLLOW_ANY
+ * (macOS 11+) or openat2 RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS (Linux 5.6+), else step-by-step
+ * openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC), so symlinks inside CLEVER_ROOT can never
+ * escape the sandbox.
  * Network (`Net`, model NetAt {stream, ops}): TCP over IPv4/IPv6, listeners on loopback or an
  * explicit address; handles are tracked file descriptors + 1. With CLEVER_NET=FILE set, the
  * network is the oracle the interpreter runs (`clever run --net FILE`): one peer per line of
@@ -460,13 +463,30 @@ static uint8_t clv_fdtbl_clear(_Atomic(clv_fd_chunk_t *) *chunks, uint64_t h) {
   return atomic_exchange_explicit(&ch->entries[idx & CLV_FD_CHUNK_MASK], 0, memory_order_acq_rel);
 }
 
+/* Directory handles (`openDir`, what `under` and `withUnder` are built on). A handle is
+ * (generation << 32 | slot); slot 0 is the run's root, never released. A slot's `st` holds
+ * its generation (bits 32..62), CLV_DIR_ALIVE while a view holds it (`views` > 0, counted
+ * under clv_fs_mu: one per `openDir` that answered it, one less per `Fs.release`) and how
+ * many operations use its descriptor now (bits 0..30). An operation takes a use when it
+ * looks the handle up and gives it back when this thread starts its next file operation
+ * (clv_fs_op), so a descriptor is never closed while an operation works below it; the slot
+ * is freed (descriptor closed, slot reused with the next generation) by whoever sees it
+ * neither alive nor used. A released handle, or one of an older generation, fails. */
+#define CLV_DIR_ALIVE (1ull << 31)
+#define CLV_DIR_USES 0x7fffffffull
 typedef struct {
   _Atomic int fds[CLV_FD_CHUNK_SIZE]; /* stored as dirfd + 1; 0 = unassigned */
+  _Atomic uint64_t st[CLV_FD_CHUNK_SIZE];
+  size_t views[CLV_FD_CHUNK_SIZE];    /* under clv_fs_mu */
+  dev_t dev[CLV_FD_CHUNK_SIZE];       /* under clv_fs_mu: the directory, for the pin table */
+  ino_t ino[CLV_FD_CHUNK_SIZE];
+  uint8_t pinned[CLV_FD_CHUNK_SIZE];  /* under clv_fs_mu: in the pin table */
 } clv_dir_chunk_t;
 
 static pthread_mutex_t clv_fs_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic(clv_dir_chunk_t *) clv_fs_dir_chunks[CLV_FD_MAX_CHUNKS]; /* dir handle -> pinned dirfd + 1 */
-static _Atomic size_t clv_fs_ndirs = 0;
+static _Atomic size_t clv_fs_ndirs = 0;   /* slots ever used */
+static size_t *clv_fs_dir_frees, clv_fs_ndir_free, clv_fs_capdir_free; /* under clv_fs_mu */
 static _Atomic(clv_fd_chunk_t *) clv_fs_mode_chunks[CLV_FD_MAX_CHUNKS]; /* fd -> mode + 1 */
 
 /* Per-thread directory listing cache (pthread TLS) to avoid O(N^2 log N) re-scans when
@@ -484,6 +504,7 @@ typedef struct {
   int64_t ctime_sec, ctime_nsec;
   char **names;
   size_t count;
+  uint64_t last_k;  /* the entry answered last */
 } clv_fs_dir_cache_t;
 
 static _Atomic uint64_t clv_fs_dcache_gen = 1;
@@ -530,7 +551,14 @@ static inline void clv_fs_dcache_invalidate(void) {
   atomic_fetch_add_explicit(&clv_fs_dcache_gen, 1, memory_order_release);
 }
 
-static int clv_fs_dir_set_locked(size_t idx, int fd) {
+static clv_dir_chunk_t *clv_fs_dir_chunk(size_t idx) {
+  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
+  if (c >= CLV_FD_MAX_CHUNKS) return 0;
+  return atomic_load_explicit(&clv_fs_dir_chunks[c], memory_order_acquire);
+}
+
+/* slot `idx` holds `fd` with generation `gen`, one view, no use (clv_fs_mu held) */
+static int clv_fs_dir_set_locked(size_t idx, int fd, uint64_t gen) {
   if (fd < 0) return 0;
   size_t c = idx >> CLV_FD_CHUNK_SHIFT;
   if (c >= CLV_FD_MAX_CHUNKS) return 0;
@@ -540,7 +568,11 @@ static int clv_fs_dir_set_locked(size_t idx, int fd) {
     if (!ch) return 0;
     atomic_store_explicit(&clv_fs_dir_chunks[c], ch, memory_order_release);
   }
-  atomic_store_explicit(&ch->fds[idx & CLV_FD_CHUNK_MASK], fd + 1, memory_order_release);
+  size_t i = idx & CLV_FD_CHUNK_MASK;
+  ch->views[i] = 1;
+  ch->pinned[i] = 0;
+  atomic_store_explicit(&ch->fds[i], fd + 1, memory_order_release);
+  atomic_store_explicit(&ch->st[i], (gen << 32) | CLV_DIR_ALIVE, memory_order_release);
   return 1;
 }
 
@@ -568,7 +600,7 @@ static int clv_fs_init_root(void) {
       pthread_mutex_unlock(&clv_fs_mu);
       return -1;
     }
-    if (!clv_fs_dir_set_locked(0, rfd)) {
+    if (!clv_fs_dir_set_locked(0, rfd, 0)) {
       close(rfd);
       pthread_mutex_unlock(&clv_fs_mu);
       return -1;
@@ -579,22 +611,78 @@ static int clv_fs_init_root(void) {
   return 0;
 }
 
-/* Return a borrowed (never-closed) pinned dirfd for directory handle `dir`, or -1.
- * Completely lock-free on the hot path (zero mutexes, zero syscalls). */
-static inline int clv_fs_pin_dirfd(uint64_t dir) {
+/* What this thread's current file operation uses (directory handles and scans), given back
+ * when it starts its next one (clv_fs_op) or ends. At most a few per operation; past
+ * CLV_HELD_MAX a use is kept for good (its descriptor stays open: never closed in use). */
+#define CLV_HELD_MAX 8
+typedef struct { uint64_t id; int scan; } clv_held_t;
+static _Thread_local clv_held_t clv_held[CLV_HELD_MAX];
+static _Thread_local int clv_nheld;
+static pthread_key_t clv_held_key;
+static pthread_once_t clv_held_once = PTHREAD_ONCE_INIT;
+static void clv_fs_drop_held(void);
+static void clv_held_exit(void *p) { (void)p; clv_fs_drop_held(); }
+static void clv_held_init(void) { (void)pthread_key_create(&clv_held_key, clv_held_exit); }
+static void clv_fs_hold(uint64_t id, int scan) {
+  if (clv_nheld == 0) {
+    /* the key's destructor gives the uses back when the thread ends */
+    pthread_once(&clv_held_once, clv_held_init);
+    (void)pthread_setspecific(clv_held_key, (void *)1);
+  }
+  if (clv_nheld < CLV_HELD_MAX) clv_held[clv_nheld++] = (clv_held_t){id, scan};
+}
+
+static void clv_fs_dir_free(uint64_t id);
+
+/* the descriptor of directory handle `dir`, used by this thread's operation until its next
+ * one, or -1 (no such handle, or released). Lock-free: no mutex, no system call. */
+static int clv_fs_pin_dirfd(uint64_t dir) {
   size_t n = atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire);
   if (n == 0) {
     if (clv_fs_init_root() != 0) return -1;
     n = atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire);
   }
-  if (dir >= n) return -1;
-  size_t idx = (size_t)dir;
-  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
-  if (c >= CLV_FD_MAX_CHUNKS) return -1;
-  clv_dir_chunk_t *ch = atomic_load_explicit(&clv_fs_dir_chunks[c], memory_order_acquire);
+  size_t idx = (size_t)(dir & 0xffffffffu);
+  uint64_t gen = dir >> 32;
+  if (idx >= n || gen > 0x7fffffffu) return -1;
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
   if (!ch) return -1;
-  int v = atomic_load_explicit(&ch->fds[idx & CLV_FD_CHUNK_MASK], memory_order_acquire);
+  size_t i = idx & CLV_FD_CHUNK_MASK;
+  if (idx == 0) { /* the root: never released */
+    if (dir != 0) return -1;
+    int v = atomic_load_explicit(&ch->fds[0], memory_order_acquire);
+    return v > 0 ? v - 1 : -1;
+  }
+  uint64_t s = atomic_load_explicit(&ch->st[i], memory_order_acquire);
+  for (;;) {
+    if ((s >> 32) != gen || !(s & CLV_DIR_ALIVE) || (s & CLV_DIR_USES) == CLV_DIR_USES) return -1;
+    if (atomic_compare_exchange_weak_explicit(&ch->st[i], &s, s + 1, memory_order_acq_rel,
+                                              memory_order_acquire))
+      break;
+  }
+  clv_fs_hold(dir, 0);
+  int v = atomic_load_explicit(&ch->fds[i], memory_order_acquire);
   return v > 0 ? v - 1 : -1;
+}
+
+/* is directory handle `dir` a view's (not released)? */
+static int clv_fs_dir_live(uint64_t dir) {
+  if (dir == 0) return 1;
+  size_t idx = (size_t)(dir & 0xffffffffu);
+  if (idx == 0 || idx >= atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire)) return 0;
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+  if (!ch) return 0;
+  uint64_t s = atomic_load_explicit(&ch->st[idx & CLV_FD_CHUNK_MASK], memory_order_acquire);
+  return (s >> 32) == (dir >> 32) && (s & CLV_DIR_ALIVE);
+}
+
+/* a use of directory handle `dir` given back: the last one of a released handle frees it */
+static void clv_fs_dir_unuse(uint64_t dir) {
+  size_t idx = (size_t)(dir & 0xffffffffu);
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+  if (!ch || idx == 0) return;
+  uint64_t old = atomic_fetch_sub_explicit(&ch->st[idx & CLV_FD_CHUNK_MASK], 1, memory_order_acq_rel);
+  if ((old & CLV_DIR_USES) == 1 && !(old & CLV_DIR_ALIVE)) clv_fs_dir_free(dir);
 }
 
 /* Validate relative path `rel` (n bytes): non-empty, no NUL, no leading/trailing/double '/',
@@ -629,9 +717,90 @@ static char *clv_fs_copy_comp(const uint8_t *p, uint64_t len, char *stack_buf, s
   return buf;
 }
 
-/* Step-by-step traversal from `base_fd` to the parent dirfd of `rel` (n bytes), storing
- * the final component in *leaf_out (using leaf_stack if it fits).
- * Every intermediate component is opened with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC.
+/* One directory component below `dir`: O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, and
+ * for a folder that may be entered but not listed (mode 0311, or macOS's ~/.Trash without Full
+ * Disk Access) a search-only handle, enough for names below it, not for listing it. */
+static int clv_fs_openat_dir(int dir, const char *comp) {
+  int fd = openat(dir, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#if defined(O_SEARCH)
+  if (fd < 0 && (errno == EACCES || errno == EPERM))
+    fd = openat(dir, comp, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#elif defined(O_PATH)
+  if (fd < 0 && (errno == EACCES || errno == EPERM))
+    fd = openat(dir, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#endif
+  return fd;
+}
+
+/* A directory several components below `base` opened in one system call that refuses every
+ * symbolic link on the way, the last component included, and never leaves `base` (the path is
+ * relative and holds no `.` or `..`, clv_fs_valid_rel): O_NOFOLLOW_ANY on macOS 11 and later,
+ * openat2 with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS on Linux 5.6 and later. It reaches what
+ * the component walk below reaches, with one open in place of one per component (and one
+ * close each). Answers the handle, or -1 with errno for an answer the walk would give too
+ * (missing, not a folder, a link, no permission, out of descriptors or memory), or -2 when the
+ * call is not there or answered otherwise (the caller walks: same answers as before). */
+#if defined(__APPLE__) && !defined(O_NOFOLLOW_ANY)
+#define O_NOFOLLOW_ANY 0x20000000
+#endif
+#if defined(__linux__) && !defined(SYS_openat2) && defined(__NR_openat2)
+#define SYS_openat2 __NR_openat2
+#endif
+#if defined(__APPLE__) || (defined(__linux__) && defined(SYS_openat2))
+#define CLV_FS_BENEATH 1
+#include <sys/utsname.h>
+static _Atomic int clv_fs_beneath_ok = -1; /* -1 untried, 0 unavailable, 1 available */
+static int clv_fs_beneath_avail(void) {
+  int ok = atomic_load_explicit(&clv_fs_beneath_ok, memory_order_relaxed);
+  if (ok >= 0) return ok;
+#if defined(__APPLE__)
+  /* an older kernel may ignore an unknown open flag: only Darwin 20 (macOS 11) and later */
+  struct utsname u;
+  ok = uname(&u) == 0 && atoi(u.release) >= 20;
+#else
+  ok = 1; /* the first ENOSYS turns it off */
+#endif
+  const char *w = getenv("CLEVER_FS_WALK"); /* tests: the component walk alone */
+  if (w && *w && *w != '0') ok = 0;
+  atomic_store_explicit(&clv_fs_beneath_ok, ok, memory_order_relaxed);
+  return ok;
+}
+static int clv_fs_beneath_once(int base, const char *path, int search) {
+#if defined(__APPLE__)
+  /* O_NOFOLLOW_ANY covers the last component too (with O_NOFOLLOW the call is refused) */
+  return openat(base, path, (search ? O_SEARCH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW_ANY |
+                O_CLOEXEC);
+#else
+  struct { uint64_t flags, mode, resolve; } how = {
+    (uint64_t)((search ? O_PATH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), 0,
+    0x08 /* RESOLVE_BENEATH */ | 0x04 /* RESOLVE_NO_SYMLINKS */ | 0x02 /* RESOLVE_NO_MAGICLINKS */};
+  long r;
+  do r = syscall(SYS_openat2, base, path, &how, sizeof how);
+  while (r < 0 && errno == EINTR);
+  /* not this kernel's, or a filter refuses it (seccomp): the walk from now on */
+  if (r < 0 && (errno == ENOSYS || errno == E2BIG || errno == EPERM))
+    atomic_store_explicit(&clv_fs_beneath_ok, 0, memory_order_relaxed);
+  return (int)r;
+#endif
+}
+static int clv_fs_open_beneath(int base, const char *path) {
+  if (!clv_fs_beneath_avail()) return -2;
+  int fd = clv_fs_beneath_once(base, path, 0);
+  if (fd < 0 && errno == EACCES) fd = clv_fs_beneath_once(base, path, 1);
+  if (fd >= 0) return fd;
+  switch (errno) {
+  case ENOENT: case ENOTDIR: case ELOOP: case EACCES: case EMFILE: case ENFILE: case ENOMEM:
+    return -1;
+  default: /* EPERM (a sandbox or filter), EAGAIN (a rename raced it), ENAMETOOLONG, ... */
+    return -2;
+  }
+}
+#endif
+
+/* Traversal from `base_fd` to the parent dirfd of `rel` (n bytes), storing the final
+ * component in *leaf_out (using leaf_stack if it fits): the parent opened in one call
+ * (clv_fs_open_beneath) where it can be, else step by step, every intermediate component
+ * opened with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC (search-only when it cannot be listed).
  * If `own_base` is non-zero, `base_fd` is owned and consumed; if 0, `base_fd` is borrowed
  * and never closed. Sets *own_out = 1 iff the caller must close the returned dirfd.
  * Returns parent dirfd >= 0 on success, or -1 (errno preserved) on error. */
@@ -648,6 +817,40 @@ static int clv_fs_resolve_parent_from(int base_fd, int own_base, const uint8_t *
   int cur = base_fd;
   int own = own_base;
   uint64_t start = 0;
+#ifdef CLV_FS_BENEATH
+  {
+    uint64_t slash = n;
+    while (slash > 0 && rel[slash - 1] != '/') slash--;
+    if (slash > 0) { /* two components or more: the parent `rel[0, slash - 1)` in one call */
+      char pstack[512];
+      char *par = clv_fs_copy_comp(rel, slash - 1, pstack, sizeof pstack);
+      if (!par) {
+        if (own) close(cur);
+        errno = ENOMEM;
+        return -1;
+      }
+      int pfd = clv_fs_open_beneath(cur, par);
+      int saved = errno;
+      if (par != pstack) free(par);
+      if (pfd != -2) {
+        if (own) close(cur);
+        if (pfd < 0) {
+          errno = saved;
+          return -1;
+        }
+        char *leaf = clv_fs_copy_comp(rel + slash, n - slash, leaf_stack, leaf_stack_sz);
+        if (!leaf) {
+          close(pfd);
+          errno = ENOMEM;
+          return -1;
+        }
+        *leaf_out = leaf;
+        *own_out = 1;
+        return pfd;
+      }
+    }
+  }
+#endif
   for (uint64_t i = 0; i <= n; i++) {
     if (i == n) {
       uint64_t len = i - start;
@@ -670,7 +873,7 @@ static int clv_fs_resolve_parent_from(int base_fd, int own_base, const uint8_t *
         errno = ENOMEM;
         return -1;
       }
-      int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      int next = clv_fs_openat_dir(cur, comp);
       int saved = errno;
       if (comp != cstack) free(comp);
       if (own) close(cur);
@@ -705,20 +908,31 @@ static int clv_fs_resolve_parent(uint64_t dir, const uint8_t *rel, uint64_t n,
 /* Open the directory at `p` (n bytes) strictly below `dir` with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC.
  * Returns owned dirfd >= 0 or -1. */
 static int clv_fs_open_subdir_owned(uint64_t dir, const uint8_t *p, uint64_t n) {
+#ifdef CLV_FS_BENEATH
+  /* the whole path in one call (the walk below opens and closes one folder per component) */
+  if (n > 1 && clv_fs_valid_rel(p, n) && memchr(p, '/', (size_t)n)) {
+    int base = clv_fs_pin_dirfd(dir);
+    if (base < 0) return -1;
+    char pstack[512];
+    char *path = clv_fs_copy_comp(p, n, pstack, sizeof pstack);
+    if (!path) {
+      errno = ENOMEM;
+      return -1;
+    }
+    int fd = clv_fs_open_beneath(base, path);
+    int saved = errno;
+    if (path != pstack) free(path);
+    if (fd != -2) {
+      errno = saved;
+      return fd;
+    }
+  }
+#endif
   char lstack[256], *leaf = 0;
   int own_pfd = 0;
   int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
   if (pfd < 0) return -1;
-  int dfd = openat(pfd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  /* a folder that may be entered but not listed (mode 0311, or macOS's ~/.Trash without Full
-   * Disk Access): a search-only handle, enough for names below it, not for listing it */
-#if defined(O_SEARCH)
-  if (dfd < 0 && (errno == EACCES || errno == EPERM))
-    dfd = openat(pfd, leaf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#elif defined(O_PATH)
-  if (dfd < 0 && (errno == EACCES || errno == EPERM))
-    dfd = openat(pfd, leaf, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-#endif
+  int dfd = clv_fs_openat_dir(pfd, leaf);
   int saved = errno;
   if (leaf != lstack) free(leaf);
   if (own_pfd) close(pfd);
@@ -726,7 +940,16 @@ static int clv_fs_open_subdir_owned(uint64_t dir, const uint8_t *p, uint64_t n) 
   return dfd;
 }
 
+static void clv_scan_unuse(uint64_t slot);
+/* the uses of this thread's previous file operation given back */
+static void clv_fs_drop_held(void) {
+  while (clv_nheld > 0) {
+    clv_held_t h = clv_held[--clv_nheld];
+    if (h.scan) clv_scan_unuse(h.id); else clv_fs_dir_unuse(h.id);
+  }
+}
 static uint64_t clv_fs_op(uint8_t *fs) { /* counts the operation; is the view read only? */
+  if (clv_nheld) clv_fs_drop_held();
   clv_io_st(fs + 16, clv_io_ld(fs + 16) + 1);
   return clv_io_ld(fs + 8);
 }
@@ -1349,6 +1572,15 @@ static void clv_fs_stat_times(const struct stat *st, int64_t *ms, int64_t *mn,
 #endif
 }
 
+static uint64_t clv_fs_dcache_answer(clv_fs_dir_cache_t *c, uint64_t k, uint8_t *name, uint64_t m) {
+  c->last_k = k;
+  if (k >= c->count) return CLV_FAIL;
+  uint64_t r = strlen(c->names[k]);
+  size_t cp = (size_t)(r < m ? r : m);
+  if (cp) memcpy(name, c->names[k], cp);
+  return r;
+}
+
 static int clv_fs_dcache_lookup(clv_fs_dir_cache_t *c, uint64_t gen, uint64_t dir,
                                 const uint8_t *p, size_t n, const struct stat *st,
                                 int64_t ms, int64_t mn, int64_t cs, int64_t cn,
@@ -1359,13 +1591,7 @@ static int clv_fs_dcache_lookup(clv_fs_dir_cache_t *c, uint64_t gen, uint64_t di
       c->mtime_sec != ms || c->mtime_nsec != mn ||
       c->ctime_sec != cs || c->ctime_nsec != cn)
     return 0;
-  uint64_t r = CLV_FAIL;
-  if (k < c->count) {
-    r = strlen(c->names[k]);
-    size_t cp = (size_t)(r < m ? r : m);
-    if (cp) memcpy(name, c->names[k], cp);
-  }
-  *out = r;
+  *out = clv_fs_dcache_answer(c, k, name, m);
   return 1;
 }
 
@@ -1381,6 +1607,12 @@ uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_
   if (n == 1 && p && p[0] == '.') {
     int base = clv_fs_pin_dirfd(dir);
     if (base < 0) return CLV_FAIL;
+    /* the next entry of the listing just read through this view's own handle (a listing
+     * loop, k = 0, 1, 2, ...) comes from it without checking the folder again: k = 0, any
+     * other k, and any write by this program (the generation) read the folder afresh */
+    if (k > 0 && c && c->valid && c->gen == gen && c->dir == dir && c->path_len == 1 &&
+        c->path[0] == '.' && k == c->last_k + 1)
+      return clv_fs_dcache_answer(c, k, name, m);
     if (k > 0 && c && c->valid) {
       struct stat st;
       if (fstat(base, &st) == 0) {
@@ -1481,6 +1713,7 @@ uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_
       c->ctime_nsec = cn;
       c->names = names;
       c->count = count;
+      c->last_k = k;
       return r;
     }
   }
@@ -1489,21 +1722,206 @@ uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_
   return r;
 }
 
+/* The directories `openDir` (`under`, `withUnder`) holds, by (device, inode), under
+ * clv_fs_mu: a directory opened again gives the handle it already has (one more view of it),
+ * so a program that enters the same folders again and again (`withUnder` in a loop) holds one
+ * descriptor per folder, not one per call. Only live handles are in the table: a handle's
+ * entry goes when its last view is released, before its descriptor is closed, so (dev, ino)
+ * names no other directory while it is in the table. */
+typedef struct { dev_t dev; ino_t ino; uint64_t id; } clv_fs_pin_t;
+static clv_fs_pin_t *clv_fs_pins;
+static size_t clv_fs_npins, clv_fs_cappins; /* cap: 0 or a power of two */
+static size_t clv_fs_pin_slot(dev_t dev, ino_t ino) {
+  uint64_t h = ((uint64_t)ino * 0x9E3779B97F4A7C15u) ^ ((uint64_t)dev * 0xC2B2AE3D27D4EB4Fu);
+  return (size_t)(h ^ (h >> 29)) & (clv_fs_cappins - 1);
+}
+/* the live handle of (dev, ino), with one more view of it */
+static int clv_fs_pin_take_locked(dev_t dev, ino_t ino, uint64_t *id) {
+  if (!clv_fs_cappins) return 0;
+  for (size_t i = clv_fs_pin_slot(dev, ino);; i = (i + 1) & (clv_fs_cappins - 1)) {
+    clv_fs_pin_t *e = &clv_fs_pins[i];
+    if (e->id == 0) return 0; /* id 0 is the root, never in the table: an empty slot */
+    if (e->dev == dev && e->ino == ino) {
+      size_t idx = (size_t)(e->id & 0xffffffffu);
+      clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+      if (!ch) return 0;
+      ch->views[idx & CLV_FD_CHUNK_MASK]++;
+      *id = e->id;
+      return 1;
+    }
+  }
+}
+static void clv_fs_pin_add_locked(dev_t dev, ino_t ino, uint64_t id) {
+  if (2 * (clv_fs_npins + 1) > clv_fs_cappins) {
+    size_t nc = clv_fs_cappins ? 2 * clv_fs_cappins : 64;
+    clv_fs_pin_t *nt = calloc(nc, sizeof *nt);
+    if (!nt) return; /* only the sharing is lost */
+    clv_fs_pin_t *old = clv_fs_pins;
+    size_t oc = clv_fs_cappins;
+    clv_fs_pins = nt;
+    clv_fs_cappins = nc;
+    for (size_t i = 0; i < oc; i++)
+      if (old[i].id) {
+        size_t j = clv_fs_pin_slot(old[i].dev, old[i].ino);
+        while (nt[j].id) j = (j + 1) & (nc - 1);
+        nt[j] = old[i];
+      }
+    free(old);
+  }
+  size_t j = clv_fs_pin_slot(dev, ino);
+  while (clv_fs_pins[j].id) j = (j + 1) & (clv_fs_cappins - 1);
+  clv_fs_pins[j] = (clv_fs_pin_t){dev, ino, id};
+  clv_fs_npins++;
+  size_t idx = (size_t)(id & 0xffffffffu);
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+  if (ch) {
+    size_t i = idx & CLV_FD_CHUNK_MASK;
+    ch->pinned[i] = 1;
+    ch->dev[i] = dev;
+    ch->ino[i] = ino;
+  }
+}
+/* the entry of handle `id` out of the table (backward shift: no tombstones) */
+static void clv_fs_pin_del_locked(dev_t dev, ino_t ino, uint64_t id) {
+  if (!clv_fs_cappins) return;
+  size_t mask = clv_fs_cappins - 1, i = clv_fs_pin_slot(dev, ino);
+  for (;; i = (i + 1) & mask) {
+    if (clv_fs_pins[i].id == 0) return;
+    if (clv_fs_pins[i].id == id) break;
+  }
+  for (;;) {
+    size_t j = i;
+    for (;;) {
+      j = (j + 1) & mask;
+      if (clv_fs_pins[j].id == 0) {
+        clv_fs_pins[i] = (clv_fs_pin_t){0, 0, 0};
+        clv_fs_npins--;
+        return;
+      }
+      size_t k = clv_fs_pin_slot(clv_fs_pins[j].dev, clv_fs_pins[j].ino);
+      /* entry j may stay when its home k lies cyclically in (i, j] */
+      if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
+      clv_fs_pins[i] = clv_fs_pins[j];
+      i = j;
+      break;
+    }
+  }
+}
+
+/* a handle neither alive nor used: its descriptor closed, its slot free for the next
+ * generation */
+static void clv_fs_dir_free(uint64_t id) {
+  size_t idx = (size_t)(id & 0xffffffffu);
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+  if (!ch || idx == 0) return;
+  size_t i = idx & CLV_FD_CHUNK_MASK;
+  pthread_mutex_lock(&clv_fs_mu);
+  int v = atomic_exchange_explicit(&ch->fds[i], 0, memory_order_acq_rel);
+  if (clv_fs_ndir_free == clv_fs_capdir_free) {
+    size_t nc = clv_fs_capdir_free ? 2 * clv_fs_capdir_free : 64;
+    size_t *nf = realloc(clv_fs_dir_frees, nc * sizeof *nf);
+    if (nf) { clv_fs_dir_frees = nf; clv_fs_capdir_free = nc; }
+  }
+  /* without room the slot is not reused (its generation stays dead) */
+  if (clv_fs_ndir_free < clv_fs_capdir_free) clv_fs_dir_frees[clv_fs_ndir_free++] = idx;
+  pthread_mutex_unlock(&clv_fs_mu);
+  if (v > 0) close(v - 1);
+}
+
+static void clv_fs_raise_nofile_once(void);
+
 uint64_t clever_fs_open_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
   clv_fs_op(fs);
+  clv_fs_raise_nofile_once(); /* a pinned directory holds a descriptor */
   uint64_t dir = clv_io_ld(fs);
+  struct stat st;
+  uint64_t id;
+#if defined(__APPLE__) && defined(CLV_FS_BENEATH)
+  /* already pinned? one stat that follows no link (AT_SYMLINK_NOFOLLOW_ANY) and no descriptor */
+  if (n < 1024 && clv_fs_valid_rel(p, n) && clv_fs_beneath_avail()) {
+    int base = clv_fs_pin_dirfd(dir);
+    if (base < 0) return CLV_FAIL;
+    char path[1024];
+    memcpy(path, p, (size_t)n);
+    path[n] = 0;
+    if (fstatat(base, path, &st, AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY) == 0 &&
+        S_ISDIR(st.st_mode)) {
+      pthread_mutex_lock(&clv_fs_mu);
+      int hit = clv_fs_pin_take_locked(st.st_dev, st.st_ino, &id);
+      pthread_mutex_unlock(&clv_fs_mu);
+      if (hit) return id;
+    }
+  }
+#endif
   int fd = clv_fs_open_subdir_owned(dir, p, n);
   if (fd < 0) return CLV_FAIL;
+  int has_st = fstat(fd, &st) == 0;
   pthread_mutex_lock(&clv_fs_mu);
-  size_t id = atomic_load_explicit(&clv_fs_ndirs, memory_order_relaxed);
-  if (!clv_fs_dir_set_locked(id, fd)) {
+  if (has_st && clv_fs_pin_take_locked(st.st_dev, st.st_ino, &id)) {
+    pthread_mutex_unlock(&clv_fs_mu);
+    close(fd);
+    return id;
+  }
+  size_t idx;
+  uint64_t gen = 0;
+  int reuse = clv_fs_ndir_free > 0;
+  if (reuse) {
+    idx = clv_fs_dir_frees[clv_fs_ndir_free - 1];
+    clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+    gen = ((atomic_load_explicit(&ch->st[idx & CLV_FD_CHUNK_MASK], memory_order_acquire) >> 32) + 1) &
+          0x7fffffffu;
+  } else {
+    idx = atomic_load_explicit(&clv_fs_ndirs, memory_order_relaxed);
+    if (idx > 0xffffffffu) {
+      pthread_mutex_unlock(&clv_fs_mu);
+      close(fd);
+      return CLV_FAIL;
+    }
+  }
+  if (!clv_fs_dir_set_locked(idx, fd, gen)) {
     pthread_mutex_unlock(&clv_fs_mu);
     close(fd);
     return CLV_FAIL;
   }
-  atomic_store_explicit(&clv_fs_ndirs, id + 1, memory_order_release);
+  if (reuse) clv_fs_ndir_free--;
+  else atomic_store_explicit(&clv_fs_ndirs, idx + 1, memory_order_release);
+  id = (gen << 32) | (uint64_t)idx;
+  if (has_st) clv_fs_pin_add_locked(st.st_dev, st.st_ino, id);
   pthread_mutex_unlock(&clv_fs_mu);
-  return (uint64_t)id;
+  return id;
+}
+
+/* The view's directory handle released (`Fs.release`): one view less. When none is left the
+ * handle fails from now on and its descriptor is closed as soon as no operation uses it. The
+ * root (handle 0) is never released. 0, or fsFail (the root, or a handle already released). */
+uint64_t clever_fs_close_dir(uint8_t *fs) {
+  clv_fs_op(fs);
+  uint64_t dir = clv_io_ld(fs);
+  size_t idx = (size_t)(dir & 0xffffffffu);
+  uint64_t gen = dir >> 32;
+  if (idx == 0 || idx >= atomic_load_explicit(&clv_fs_ndirs, memory_order_acquire)) return CLV_FAIL;
+  clv_dir_chunk_t *ch = clv_fs_dir_chunk(idx);
+  if (!ch) return CLV_FAIL;
+  size_t i = idx & CLV_FD_CHUNK_MASK;
+  pthread_mutex_lock(&clv_fs_mu);
+  uint64_t s = atomic_load_explicit(&ch->st[i], memory_order_acquire);
+  if ((s >> 32) != gen || !(s & CLV_DIR_ALIVE) || ch->views[i] == 0) {
+    pthread_mutex_unlock(&clv_fs_mu);
+    return CLV_FAIL;
+  }
+  if (--ch->views[i] > 0) {
+    pthread_mutex_unlock(&clv_fs_mu);
+    return 0;
+  }
+  if (ch->pinned[i]) {
+    clv_fs_pin_del_locked(ch->dev[i], ch->ino[i], dir);
+    ch->pinned[i] = 0;
+  }
+  uint64_t old = atomic_fetch_and_explicit(&ch->st[i], ~CLV_DIR_ALIVE, memory_order_acq_rel);
+  pthread_mutex_unlock(&clv_fs_mu);
+  clv_fs_dcache_invalidate(); /* no listing kept for a handle that is gone */
+  if ((old & CLV_DIR_USES) == 0) clv_fs_dir_free(dir);
+  return 0;
 }
 
 /* ---- directory scans (Fs.scanOpen / scanRead / scanClose) ---------------------------------
@@ -1517,31 +1935,114 @@ uint64_t clever_fs_open_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
 #include <sys/attr.h>
 #include <sys/vnode.h>
 #endif
+#define CLV_SCAN_ALIVE (1ull << 31)
+#define CLV_SCAN_USES  0x7fffffffull
 typedef struct {
-  int fd;            /* -1: free */
-  uint32_t gen;
-  uint64_t view;     /* the view directory id it was opened through */
-  DIR *dir;          /* fallback listing (readdir + fstatat), opened on first use */
+  int fd;            /* -1: free (immutable while CLV_SCAN_ALIVE) */
+  uint32_t gen;      /* bits 32..62 of st (1..0x7fffffff) */
+  uint64_t view;     /* the view directory id it was opened through (immutable while ALIVE) */
+  DIR *dir;          /* fallback listing (readdir + fstatat), opened on first use (under clv_scan_mu) */
   int bulk;          /* macOS: 1 getattrlistbulk works, 0 untried, -1 unsupported here */
   int done;
 } clv_scan_t;
+typedef struct {
+  _Atomic uint64_t st[CLV_FD_CHUNK_SIZE]; /* (gen << 32) | CLV_SCAN_ALIVE | busy */
+  clv_scan_t s[CLV_FD_CHUNK_SIZE];
+} clv_scan_chunk_t;
 static pthread_mutex_t clv_scan_mu = PTHREAD_MUTEX_INITIALIZER;
-static clv_scan_t *clv_scans;
-static size_t clv_nscans, clv_capscans, *clv_scan_free, clv_nfree;
+static _Atomic(clv_scan_chunk_t *) clv_scan_chunks[CLV_FD_MAX_CHUNKS];
+static _Atomic size_t clv_nscans = 0;
+static size_t *clv_scan_free, clv_nfree, clv_capfree; /* under clv_scan_mu */
 
-static int clv_scan_get(uint64_t h, uint64_t view, clv_scan_t *out, size_t *slot) {
-  uint32_t s = (uint32_t)h, g = (uint32_t)(h >> 32);
-  if (s == 0) return 0;
-  pthread_mutex_lock(&clv_scan_mu);
-  int ok = s - 1 < clv_nscans && clv_scans[s - 1].fd >= 0 && clv_scans[s - 1].gen == g &&
-           clv_scans[s - 1].view == view;
-  if (ok) { *out = clv_scans[s - 1]; *slot = s - 1; }
-  pthread_mutex_unlock(&clv_scan_mu);
-  return ok;
+static clv_scan_chunk_t *clv_scan_chunk(size_t idx) {
+  size_t c = idx >> CLV_FD_CHUNK_SHIFT;
+  if (c >= CLV_FD_MAX_CHUNKS) return 0;
+  return atomic_load_explicit(&clv_scan_chunks[c], memory_order_acquire);
 }
-static void clv_scan_put(size_t slot, const clv_scan_t *v) {
+
+/* slot freed (clv_scan_mu held, CLV_SCAN_ALIVE == 0 and busy == 0): descriptor to close */
+static int clv_scan_free_locked(size_t slot, DIR **d) {
+  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
+  if (!ch) return -1;
+  clv_scan_t *e = &ch->s[slot & CLV_FD_CHUNK_MASK];
+  int fd = e->fd;
+  *d = e->dir;
+  e->fd = -1;
+  e->dir = 0;
+  if (clv_nfree == clv_capfree) {
+    size_t nc = clv_capfree ? clv_capfree * 2 : 256;
+    size_t *nf = realloc(clv_scan_free, nc * sizeof *nf);
+    if (nf) { clv_scan_free = nf; clv_capfree = nc; }
+  }
+  if (clv_nfree < clv_capfree) clv_scan_free[clv_nfree++] = slot;
+  return fd;
+}
+
+static void clv_scan_unuse(uint64_t slot) {
+  clv_scan_chunk_t *ch = clv_scan_chunk((size_t)slot);
+  if (!ch) return;
+  size_t i = (size_t)slot & CLV_FD_CHUNK_MASK;
+  uint64_t old = atomic_fetch_sub_explicit(&ch->st[i], 1, memory_order_acq_rel);
+  if ((old & CLV_SCAN_USES) != 1 || (old & CLV_SCAN_ALIVE)) return;
+  DIR *d = 0;
   pthread_mutex_lock(&clv_scan_mu);
-  clv_scans[slot] = *v;
+  int fd = clv_scan_free_locked((size_t)slot, &d);
+  pthread_mutex_unlock(&clv_scan_mu);
+  if (d) closedir(d); else if (fd >= 0) close(fd);
+}
+
+/* Lock-free lookup of scan `h` through `view`: pins its descriptor until this thread's next
+ * file operation (so it stays open whatever other threads close). Returns fd >= 0, or -1. */
+static int clv_scan_get_fd(uint64_t h, uint64_t view, size_t *slot) {
+  uint32_t sl = (uint32_t)h;
+  uint64_t g = h >> 32;
+  if (sl == 0 || g == 0 || g > 0x7fffffffu || !clv_fs_dir_live(view)) return -1;
+  size_t idx = (size_t)(sl - 1);
+  if (idx >= atomic_load_explicit(&clv_nscans, memory_order_acquire)) return -1;
+  clv_scan_chunk_t *ch = clv_scan_chunk(idx);
+  if (!ch) return -1;
+  size_t i = idx & CLV_FD_CHUNK_MASK;
+  uint64_t st = atomic_load_explicit(&ch->st[i], memory_order_acquire);
+  for (;;) {
+    if ((st >> 32) != g || !(st & CLV_SCAN_ALIVE) || (st & CLV_SCAN_USES) == CLV_SCAN_USES)
+      return -1;
+    if (atomic_compare_exchange_weak_explicit(&ch->st[i], &st, st + 1, memory_order_acq_rel,
+                                              memory_order_acquire))
+      break;
+  }
+  clv_scan_t *e = &ch->s[i];
+  if (e->view != view || e->fd < 0) {
+    clv_scan_unuse((uint64_t)idx);
+    return -1;
+  }
+  int fd = e->fd;
+  clv_fs_hold((uint64_t)idx, 1);
+  if (slot) *slot = idx;
+  return fd;
+}
+
+/* scan `h` through `view` with its mutable listing state (used by scanRead) */
+static int clv_scan_get(uint64_t h, uint64_t view, clv_scan_t *out, size_t *slot) {
+  size_t idx = 0;
+  int fd = clv_scan_get_fd(h, view, &idx);
+  if (fd < 0) return 0;
+  clv_scan_chunk_t *ch = clv_scan_chunk(idx);
+  pthread_mutex_lock(&clv_scan_mu);
+  *out = ch->s[idx & CLV_FD_CHUNK_MASK];
+  pthread_mutex_unlock(&clv_scan_mu);
+  *slot = idx;
+  return 1;
+}
+
+/* the listing state of a scan in use written back */
+static void clv_scan_put(size_t slot, const clv_scan_t *v) {
+  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
+  if (!ch) return;
+  size_t i = slot & CLV_FD_CHUNK_MASK;
+  pthread_mutex_lock(&clv_scan_mu);
+  ch->s[i].dir = v->dir;
+  ch->s[i].bulk = v->bulk;
+  ch->s[i].done = v->done;
   pthread_mutex_unlock(&clv_scan_mu);
 }
 
@@ -1558,8 +2059,9 @@ static void clv_scan_raise_nofile(void) { /* scans hold many directories open: a
     if (want > rl.rlim_cur) { rl.rlim_cur = want; setrlimit(RLIMIT_NOFILE, &rl); }
   }
 }
+static void clv_fs_raise_nofile_once(void) { pthread_once(&clv_scan_once, clv_scan_raise_nofile); }
 uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
-  pthread_once(&clv_scan_once, clv_scan_raise_nofile);
+  clv_fs_raise_nofile_once();
   clv_fs_op(fs);
   uint64_t view = clv_io_ld(fs);
   int base;
@@ -1567,9 +2069,8 @@ uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
     base = clv_fs_pin_dirfd(view);
     if (base < 0) return CLV_FAIL;
   } else {
-    clv_scan_t s; size_t slot;
-    if (!clv_scan_get(h, view, &s, &slot)) return CLV_FAIL;
-    base = s.fd;
+    base = clv_scan_get_fd(h, view, 0);
+    if (base < 0) return CLV_FAIL;
   }
   int fd;
   if (n == 1 && p[0] == '.') {
@@ -1584,42 +2085,67 @@ uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
   if (fd < 0) return (errno == EMFILE || errno == ENFILE) ? CLV_FAIL - 1 : CLV_FAIL;
   pthread_mutex_lock(&clv_scan_mu);
   size_t slot;
-  if (clv_nfree) slot = clv_scan_free[--clv_nfree];
-  else {
-    if (clv_nscans == clv_capscans) {
-      size_t nc = clv_capscans ? clv_capscans * 2 : 256;
-      clv_scan_t *ns = realloc(clv_scans, nc * sizeof *ns);
-      size_t *nf = realloc(clv_scan_free, nc * sizeof *nf);
-      if (!ns || !nf) {
-        if (ns) clv_scans = ns;
-        if (nf) clv_scan_free = nf;
-        pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL;
-      }
-      clv_scans = ns; clv_scan_free = nf; clv_capscans = nc;
+  int fresh = 0;
+  if (clv_nfree) {
+    slot = clv_scan_free[--clv_nfree];
+  } else {
+    slot = atomic_load_explicit(&clv_nscans, memory_order_relaxed);
+    size_t c = slot >> CLV_FD_CHUNK_SHIFT;
+    if (c >= CLV_FD_MAX_CHUNKS) {
+      pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL;
     }
-    slot = clv_nscans++;
-    clv_scans[slot].gen = 0;
+    clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[c], memory_order_relaxed);
+    if (!ch) {
+      ch = calloc(1, sizeof(clv_scan_chunk_t));
+      if (!ch) { pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL; }
+      for (size_t k = 0; k < CLV_FD_CHUNK_SIZE; k++) ch->s[k].fd = -1;
+      atomic_store_explicit(&clv_scan_chunks[c], ch, memory_order_release);
+    }
+    fresh = 1;
   }
-  clv_scan_t *s = &clv_scans[slot];
-  s->fd = fd; s->gen = s->gen + 1; s->view = view; s->dir = 0; s->bulk = 0; s->done = 0;
-  uint64_t r = ((uint64_t)s->gen << 32) | (uint64_t)(slot + 1);
+  clv_scan_chunk_t *ch = atomic_load_explicit(&clv_scan_chunks[slot >> CLV_FD_CHUNK_SHIFT], memory_order_relaxed);
+  size_t i = slot & CLV_FD_CHUNK_MASK;
+  clv_scan_t *s = &ch->s[i];
+  uint32_t gen = (s->gen + 1u) & 0x7fffffffu;
+  if (gen == 0) gen = 1;
+  s->fd = fd; s->gen = gen; s->view = view; s->dir = 0; s->bulk = 0; s->done = 0;
+  atomic_store_explicit(&ch->st[i], ((uint64_t)gen << 32) | CLV_SCAN_ALIVE, memory_order_release);
+  if (fresh) atomic_store_explicit(&clv_nscans, slot + 1, memory_order_release);
+  uint64_t r = ((uint64_t)gen << 32) | (uint64_t)(slot + 1);
   pthread_mutex_unlock(&clv_scan_mu);
   return r;
 }
 
+/* closed now, or by the last operation that uses it (another thread's, still working) */
 uint64_t clever_fs_scan_close(uint8_t *fs, uint64_t h) {
   clv_fs_op(fs);
   uint64_t view = clv_io_ld(fs);
-  clv_scan_t s; size_t slot;
-  if (!clv_scan_get(h, view, &s, &slot)) return CLV_FAIL;
+  uint32_t sl = (uint32_t)h;
+  uint64_t g = h >> 32;
+  if (sl == 0 || g == 0 || g > 0x7fffffffu) return CLV_FAIL;
+  size_t slot = (size_t)(sl - 1);
+  if (slot >= atomic_load_explicit(&clv_nscans, memory_order_acquire)) return CLV_FAIL;
+  clv_scan_chunk_t *ch = clv_scan_chunk(slot);
+  if (!ch) return CLV_FAIL;
+  size_t i = slot & CLV_FD_CHUNK_MASK;
+  DIR *d = 0;
+  int fd = -1;
   pthread_mutex_lock(&clv_scan_mu);
-  if (clv_scans[slot].gen == s.gen && clv_scans[slot].fd >= 0) {
-    clv_scans[slot].fd = -1;
-    clv_scan_free[clv_nfree++] = slot;
-  } else s.fd = -1;
+  uint64_t st = atomic_load_explicit(&ch->st[i], memory_order_acquire);
+  if ((st >> 32) != g || !(st & CLV_SCAN_ALIVE) || ch->s[i].view != view) {
+    pthread_mutex_unlock(&clv_scan_mu);
+    return CLV_FAIL;
+  }
+  while (!atomic_compare_exchange_weak_explicit(&ch->st[i], &st, st & ~CLV_SCAN_ALIVE,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+    if ((st >> 32) != g || !(st & CLV_SCAN_ALIVE)) {
+      pthread_mutex_unlock(&clv_scan_mu);
+      return CLV_FAIL;
+    }
+  }
+  if ((st & CLV_SCAN_USES) == 0) fd = clv_scan_free_locked(slot, &d);
   pthread_mutex_unlock(&clv_scan_mu);
-  if (s.fd < 0) return CLV_FAIL;
-  if (s.dir) closedir(s.dir); else close(s.fd);
+  if (d) closedir(d); else if (fd >= 0) close(fd);
   return 0;
 }
 
@@ -1662,9 +2188,8 @@ uint64_t clever_fs_scan_unlink(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n, 
     base = clv_fs_pin_dirfd(view);
     if (base < 0) return CLV_FAIL;
   } else {
-    clv_scan_t s; size_t slot;
-    if (!clv_scan_get(h, view, &s, &slot)) return CLV_FAIL;
-    base = s.fd;
+    base = clv_scan_get_fd(h, view, 0);
+    if (base < 0) return CLV_FAIL;
   }
   struct stat st;
   if (fstatat(base, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) return CLV_FAIL;
@@ -1672,6 +2197,47 @@ uint64_t clever_fs_scan_unlink(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n, 
   if (unlinkat(base, nm, dir ? AT_REMOVEDIR : 0) != 0) return CLV_FAIL;
   clv_fs_dcache_invalidate();
   return 0;
+}
+
+/* The file `name` (one component: no `/`, not `.` or `..`) in the directory of scan `h` (0: the
+ * view's own) opened to read, never following a symbolic link (O_NOFOLLOW): one `openat` on
+ * the scan's descriptor. A handle as `open` gives with mode 0 (read, readAt, seek, close),
+ * in a read-only view too; only a regular file is opened. fsFail - 1: too many files open;
+ * fsFail - 2: no such entry; fsFail - 3: a symbolic link; fsFail otherwise. */
+uint64_t clever_fs_scan_open_file(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
+  clv_fs_op(fs);
+  char nm[1024];
+  if (!clv_fs_one_name(p, n, nm)) return CLV_FAIL;
+  uint64_t view = clv_io_ld(fs);
+  int base;
+  if (h == 0) {
+    base = clv_fs_pin_dirfd(view);
+    if (base < 0) return CLV_FAIL;
+  } else {
+    base = clv_scan_get_fd(h, view, 0);
+    if (base < 0) return CLV_FAIL;
+  }
+  int fd;
+  do fd = openat(base, nm, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    switch (errno) {
+    case EMFILE: case ENFILE: return CLV_FAIL - 1;
+    case ENOENT: return CLV_FAIL - 2;
+    case ELOOP:
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+    case EMLINK: /* their answer for O_NOFOLLOW on a link */
+#endif
+      return CLV_FAIL - 3;
+    default: return CLV_FAIL;
+    }
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !clv_fs_set_mode(fd, 1)) {
+    close(fd);
+    return CLV_FAIL;
+  }
+  return (uint64_t)fd + 1;
 }
 
 uint64_t clever_fs_move_to(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *to, uint8_t *q, uint64_t m) {

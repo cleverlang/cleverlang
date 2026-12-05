@@ -20,6 +20,8 @@ echo "== 1. test_runtime (ASan + UBSan)"
   tests/runtime/test_runtime.c runtime/clever_io.c runtime/clever_rt.c \
   -o "$OUT/test_runtime_asan" -lpthread
 CLEVER_THREADS=4 "$OUT/test_runtime_asan"
+# paths of several components through the component walk alone (no O_NOFOLLOW_ANY / openat2)
+CLEVER_FS_WALK=1 CLEVER_THREADS=4 "$OUT/test_runtime_asan"
 
 echo "== 2. test_runtime (TSan)"
 "$CC" "${WFLAGS[@]}" "${TSAN_FLAGS[@]}" \
