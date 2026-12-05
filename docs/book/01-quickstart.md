@@ -40,6 +40,19 @@ clever toolchain show               # the version used here, and why
 
 A project pins its version with a file named `clever-toolchain` holding just the version (`0.1.1`); `clever` and `cleverc` run that version anywhere under its directory, and say how to install it if it is missing. `clever +0.1.0 build` runs one command with another version, and `CLEVER_TOOLCHAIN_VERSION` sets one for a shell. `clever self uninstall` removes the toolchains, `~/.clever/bin` and the `PATH` lines again.
 
+### Building for another machine
+
+`--platform` builds an executable for another machine, the way Go's `GOOS`/`GOARCH` do:
+
+```sh
+clever c app.clvr --exe --platform linux-x86_64 -o app       # one file
+clever build --release --platform linux-arm64                # a package, into build/linux-arm64/
+```
+
+A Linux executable is static (musl, position-independent, RELRO, stack protector): one file that runs on any Linux kernel of that CPU, with nothing installed there, including programs with `--sandbox` or `@sandbox`. The toolchain carries what it is built from (`lib/targets/`: musl and LLVM's compiler-rt, built from pinned sources by `tools/cross/build-linux-targets.sh`), and it is compiled by the clang and lld of the Lean that `clever prove` uses, so install that Lean (`elan toolchain install leanprover/lean4:v4.34.0`, or yes at the installer's question). Nothing of the machine's own C compiler or libraries takes part, so the same program gives the same bytes on every machine that builds it. Native builds, without `--platform`, are unchanged.
+
+Not with `--platform`: `--asan`, tests (they run on this machine), and `--link` of objects already compiled for this machine (C sources are compiled for the target). macOS as a target comes later.
+
 An install made before the toolchain commands existed linked `clever` straight into `~/.local/bin`, so `clever toolchain` is not there yet: run the install command once more. It puts `~/.clever/bin` in place and points those links at it.
 
 ## Building from source

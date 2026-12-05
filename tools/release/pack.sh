@@ -13,6 +13,8 @@
 #     lib/prelude/        the intrinsic prelude, as source (cleverc --prelude)
 #     lib/tools/          proof_audit.lean (`clever prove --verify`)
 #     lib/cleverc.wasm    cleverc for the package registry and the browser
+#     lib/targets/P/      the target packs of `--platform P` (musl, compiler-rt builtins), from
+#                         TARGETS_DIR (default out/targets; tools/cross/build-linux-targets.sh)
 #     toolchain.toml      what is in it, with hashes
 #
 # Writes OUT_DIR/clever-PLATFORM.tar.gz (+ .sha256: `HASH SIZE TOP`), the archive install.sh
@@ -59,6 +61,16 @@ cp "$here"/runtime/* "$T/lib/runtime/"
 cp "$here"/Clever/Prelude/*.clvr "$T/lib/prelude/"
 cp "$here/tools/proof_audit.lean" "$T/lib/tools/"
 cp "$wasm" "$T/lib/cleverc.wasm"
+# the target packs of `--platform` (Clever/Cross.lean): each Linux target, or none
+targets=${TARGETS_DIR:-$here/out/targets}
+for pl in linux-x86_64 linux-arm64; do
+  if [ -f "$targets/$pl/target.toml" ]; then
+    mkdir -p "$T/lib/targets"
+    cp -R "$targets/$pl" "$T/lib/targets/$pl"
+  elif [ -n "${TARGETS_DIR:-}" ]; then
+    echo "pack: no target pack $targets/$pl" >&2; exit 2
+  fi
+done
 # the SAT solver of `proof by bv` (CaDiCaL, MIT): the one Lean ships, or CADICAL
 cad=${CADICAL:-$(lean --print-prefix 2>/dev/null)/bin/cadical}
 [ -x "$cad" ] || { echo "pack: no cadical (set CADICAL, or put lean on PATH)" >&2; exit 2; }

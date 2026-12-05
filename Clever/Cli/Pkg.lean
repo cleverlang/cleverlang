@@ -12,6 +12,7 @@ Owner: `packages`.
 
     clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--dev|--release|--asan|--freestanding]
                  [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests]
+                 [--platform linux-x86_64|linux-arm64]
         a workspace (`[workspace] members`): every member, or the one `--package` names.
         A package with `[[bin]]` targets, a profile flag or `--target exe`: each executable,
         built by `Pkg.Build` (split C units compiled in parallel, `--jobs N` at a time; the
@@ -19,7 +20,9 @@ Owner: `packages`.
         one C unit), into OUT/<bin>; the lock is checked first (`--no-lock` skips the lock
         but never the `caps` budgets). `--tests` (or `clever test-pkg`) builds every
         `[[test]]` and runs them in parallel, printing PASS/FAIL. `--target wasm` links the
-        package's wasm32 C with clang. Otherwise, as before:
+        package's wasm32 C with clang. `--platform P` builds the executables for another
+        machine (`Cross`: static, from the toolchain's target pack and LLVM) into OUT/P/.
+        Otherwise, as before:
         build the package in DIR (default `.`): every file is a root and every file's
         `export`s are exports. Fails when the trust surface of the dependencies differs from
         DIR/clever.lock (§8.4), printing each difference. Writes OUT/<name>.c (or .wasm.c)
@@ -51,7 +54,7 @@ open System (FilePath)
 open Clever.Pkg
 
 def usage : List String :=
-  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests]",
+  ["clever build [DIR] [-o OUT] [--target c|exe|wasm|wasm-c] [--dev|--release|--asan|--freestanding] [--dit] [--no-zeroize-secrets] [--sandbox] [--jobs N] [--package NAME] [--all] [--no-lock] [--no-cache] [--single-tu] [--tests] [--platform linux-x86_64|linux-arm64]",
    "clever test-pkg [DIR] [--dev|--release|--asan] [--jobs N] [--package NAME]   (= clever build --tests)",
    "clever lock [DIR] [--accept]",
    "clever fetch [DIR]",
@@ -180,15 +183,17 @@ def cmdLock (dir : FilePath) (accept : Bool) : IO UInt32 := withErrors do
 
 /-- Compile `[link]` objects with fixed flags, in the package directory (relative paths, so
 the object does not depend on where the package is). -/
-def compileObjects (out : FilePath) (pkgs : List PkgInfo) : IO (List FilePath) := do
+def compileObjects (out : FilePath) (pkgs : List PkgInfo) (target : Option Cross.Target := none) :
+    IO (List FilePath) := do
   let mut made : List FilePath := []
   for p in pkgs do
     for o in p.manifest.objects do
       let stem := (o : FilePath).fileStem.getD o
       let outAbs ← IO.FS.realPath out
       let obj := outAbs / (p.name.replace "." "_" ++ "-" ++ stem ++ ".o")
-      let cc ← ccCmd
-      let args := #["-O2", "-std=c11", "-ffreestanding", "-fno-ident", "-c", o, "-o", obj.toString]
+      let cc ← match target with | some t => pure t.cc | none => ccCmd
+      let args := (target.map (·.compileFlags.toArray)).getD #[] ++
+        #["-O2", "-std=c11", "-ffreestanding", "-fno-ident", "-c", o, "-o", obj.toString]
       let r ← IO.Process.output { cmd := cc, cwd := some p.dir, args }
       if r.exitCode != 0 then
         throw (IO.userError s!"compiling {o} of package `{p.name}`: {r.stderr}")
@@ -242,11 +247,13 @@ structure BuildOpts where
   dit : Bool := false
   /-- `--sandbox`: every `[[bin]]` installs the kernel sandbox (`Backend.Sandbox`). -/
   sandbox : Bool := false
+  /-- `--platform P`: the executables are for that machine (`Cross`), into OUT/P/. -/
+  platform : Option String := none
 
 /-- Is this the legacy `clever build` (one C file of the package, SPEC-v3 §8.3)? -/
 def BuildOpts.legacy (o : BuildOpts) (m : Manifest) : Bool :=
   o.target == some "c" || o.target == some "wasm-c" ||
-    (o.target.isNone && o.profile.isNone && m.bins.isEmpty && !o.tests)
+    (o.target.isNone && o.profile.isNone && m.bins.isEmpty && !o.tests && o.platform.isNone)
 
 /-- The lock check of an executable build, remembered: the lock and budgets are a function
 of the package sources, the manifests, the lock file, the compiler and (with `[link]`
@@ -306,10 +313,19 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
       IO.println s!"package `{name}`: no [[test]] targets"
       return 0
     throw (IO.userError s!"package `{name}` has no [[bin]] targets and no main.clvr")
+  -- `--platform P`: built for that machine, into OUT/P (never over this machine's executables)
+  let target ← match o.platform with
+    | none => pure none
+    | some pl =>
+      if o.tests then throw (IO.userError s!"--platform {pl}: tests run on this machine; build them natively, or copy OUT/{pl}/<test> there")
+      if prof.name == "asan" || prof.freestanding then
+        throw (IO.userError s!"--platform {pl}: not with the {prof.name} profile")
+      some <$> Cross.load pl (← Build.cacheRoot)
   let outDir : FilePath := (o.out.map (· : String → FilePath)).getD (dir / "build")
+  let outDir := match o.platform with | some pl => outDir / pl | none => outDir
   IO.FS.createDirAll outDir
   let outReal ← IO.FS.realPath outDir
-  let objects ← compileObjects outDir (← (do let (_, _, ps) ← loadPackage dir; pure ps))
+  let objects ← compileObjects outDir (← (do let (_, _, ps) ← loadPackage dir; pure ps)) target
   let mut built : List (String × FilePath) := []
   for t in targets do
     let entry := dir / t.entry
@@ -328,7 +344,7 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
       opts := opts, host := { freestanding := isObj, zeroize := o.zeroize, dit := o.dit,
                               sandbox := !isObj && (o.sandbox || t.sandbox) },
       links := if isObj then [] else objects,
-      extraKey := s!"clever build {name} {t.name} {t.entry}" }
+      extraKey := s!"clever build {name} {t.name} {t.entry}", platform := o.platform }
     let r ← try Build.build rq catch e =>
       throw (IO.userError (Driver.formatError (← display entry) (Pkg.relocate src (toString e))))
     IO.println (r.summary t.name prof.name (← display out))
@@ -547,12 +563,15 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
   let (noZ, rest) := flag "--no-zeroize-secrets" rest
   let (dit, rest) := flag "--dit" rest
   let (sbx, rest) := flag "--sandbox" rest
+  let (platform, rest) := Cli.Core.takeOpt "--platform" rest
   let profs := (if dev then ["dev"] else []) ++ (if rel then ["release"] else []) ++
     (if asan then ["asan"] else []) ++ (if fs then ["freestanding"] else [])
   if profs.length > 1 then some (do IO.eprintln "clever build: give one of --dev, --release, --asan, --freestanding"; return 2) else
+  if platform.isSome && (t.isSome && t != some "exe") then
+    some (do IO.eprintln s!"clever build: --platform builds executables (--target exe), not --target {t.getD ""}"; return 2) else
   let o : BuildOpts := { out, target := t, profile := profs.head?, jobs := (jobs.bind (·.toNat?)).getD 0,
                          package := pkg, all, noLock, noCache, singleTU := single, tests := tests || tst,
-                         zeroize := !noZ, dit, sandbox := sbx }
+                         zeroize := !noZ, dit, sandbox := sbx, platform }
   match rest with
   | [] => some (cmdBuildWith "." o)
   | [d] => some (cmdBuildWith d o)

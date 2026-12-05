@@ -2,6 +2,7 @@ import Clever.Driver
 import Clever.Flow.Cache
 import Clever.Hash.Fast
 import Clever.Cli.Runtime
+import Clever.Cross
 
 /-!
 # Clever.Pkg.Build — the incremental, content-addressed native build
@@ -227,6 +228,8 @@ structure Request where
   /-- Extra text that must be part of the whole-build key (the lock, the manifest...). -/
   extraKey : String := ""
   quiet : Bool := false
+  /-- `--platform`: build for that machine (`Cross`); none is this machine. -/
+  platform : Option String := none
 
 structure Result where
   out : FilePath
@@ -321,12 +324,19 @@ def build (rq : Request) : IO Result := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
-  let cc ← ccCmd
+  -- `--platform`: clang and the target pack of `Cross`, whose identity joins the C compiler's
+  let target ← match rq.platform with
+    | some pl => some <$> Cross.load pl root
+    | none => pure none
+  let cc ← match target with | some t => pure t.cc | none => ccCmd
   let (ccid, clang) ← ccInfo root cc
-  let ltoLink ← if rq.profile.lto && clang && rq.kind == .exe then ltoLinkFlags else pure none
+  let ccid := match target with | some t => ccid ++ " " ++ t.id | none => ccid
+  -- a target links with lld, which does LTO itself
+  let ltoLink ← if rq.profile.lto && clang && rq.kind == .exe then
+      (if target.isSome then pure (some []) else ltoLinkFlags) else pure none
   let lto := ltoLink.isSome
   let cid ← compilerId root
-  let flags := rq.profile.compileFlags lto
+  let flags := rq.profile.compileFlags lto ++ (target.map (·.compileFlags)).getD []
   let host := { rq.host with freestanding := rq.host.freestanding || rq.profile.freestanding }
   let opts := match rq.profile.tv with
     | some tv => { rq.opts with validate := tv != "off", tvStrict := tv == "strict", tvLog := tv == "log" }
@@ -472,7 +482,8 @@ def build (rq : Request) : IO Result := do
   let objPaths : List String := objs.toList.map fun (p : FilePath) => p.toString
   let linkPaths : List String := rq.links.map fun (p : FilePath) => p.toString
   let linkArgs : List String := match rq.kind with
-    | .exe => flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++ ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"]
+    | .exe => (target.map (·.linkPre)).getD [] ++ flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++
+        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++ (target.map (·.linkPost)).getD []
     | .object => ["-r", "-nostdlib"] ++ objPaths ++ ["-o", tmpOut.toString]
   let lr ← phase timing "link" <| IO.Process.output { cmd := cc, args := linkArgs.toArray }
   if lr.exitCode != 0 then

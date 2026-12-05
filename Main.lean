@@ -349,16 +349,27 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
 the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O2`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) : IO UInt32 :=
+    (noabort verify : Bool := false) (platform : Option String := none) : IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
+    -- `--platform`: clang and the target pack (Cross), resolved before compiling anything
+    let target ← match platform with
+      | none => pure none
+      | some pl =>
+        if let some why := Cross.unsupported links then
+          IO.eprintln s!"clever c --exe --platform {pl}: {why}"; return 2
+        try pure (some (← Cross.load pl (← Pkg.Build.cacheRoot)))
+        catch e => IO.eprintln s!"clever c --exe: {e}"; return 2
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
     match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort with
     | .error e => reportError file e
     | .ok csrc =>
-      let cc := ((← IO.getEnv "CC").filter (· != "")).getD "cc"
+      let envCC := ((← IO.getEnv "CC").filter (· != "")).getD "cc"
+      let cc := match target with
+        | some t => t.cc
+        | none => envCC
       let cfile := p ++ ".c"
       IO.FS.writeFile cfile csrc
       -- `par for` and the task executor need the parallel runtime, beside the compiler's
@@ -376,6 +387,9 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
       -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
       let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O2"]
       let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
+      let ccArgs := match target with
+        | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
+        | none => ccArgs
       let r ← IO.Process.output { cmd := cc, args := ccArgs }
       unless r.stderr.isEmpty do IO.eprint r.stderr
       if r.exitCode != 0 then
@@ -390,9 +404,12 @@ the C compiler flags are those of `cmdExe` (`-O2`). -/
 def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
     (noabort verify split noCache : Bool) (jobs : Nat) (profile : Option String)
-    (_tv : String) (tvGiven : Bool) : IO UInt32 :=
+    (_tv : String) (tvGiven : Bool) (platform : Option String := none) : IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
+    if let some pl := platform then
+      if let some why := Cross.unsupported links (profile == some "asan") then
+        IO.eprintln s!"clever c --exe --platform {pl}: {why}"; return 2
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
@@ -409,7 +426,7 @@ def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (m
       name := file, src := src, out := p, profile := prof, jobs := jobs,
       useCache := !noCache, split := split, optimize := optimize, proven := proven, opts := opts,
       host := { host with debugFile := none }, links := links.map System.FilePath.mk,
-      extraKey := s!"clever c --exe {file}" }
+      extraKey := s!"clever c --exe {file}", platform := platform }
     try
       let r ← Pkg.Build.build rq
       IO.eprintln (r.summary file prof.name p)
@@ -508,7 +525,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     if o.exe && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
-    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify
+        o.platform
+    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1
