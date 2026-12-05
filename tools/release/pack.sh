@@ -77,6 +77,21 @@ if [ "$(uname -s)" = Linux ]; then
 ' "lib/libc++.so.1, lib/libc++abi.so.1 and lib/libunwind.so.1 (for bin/cadical) are LLVM's," \
     "Apache License 2.0 with LLVM Exceptions, https://llvm.org/LICENSE.txt, as distributed with Lean 4." \
     > "$T/lib/licenses/llvm-runtimes.txt"
+  # on ARM64 it also needs libatomic (GCC's outlined atomics), which a minimal system lacks
+  if [ -e "$(dirname "$cad")/../lib/libatomic.so.1" ]; then
+    cp -L "$(dirname "$cad")/../lib/libatomic.so.1" "$T/lib/libatomic.so.1"
+    printf '%s\n' "lib/libatomic.so.1 (for bin/cadical) is GCC's, GPL 3 with the GCC Runtime Library Exception," \
+      "https://www.gnu.org/licenses/gcc-exception-3.1.html, as distributed with Lean 4." \
+      > "$T/lib/licenses/libatomic.txt"
+  fi
+  # every library cadical and those libraries need is glibc's or in lib/ (libc++ is the one
+  # that needs libatomic), so a machine with nothing else installed runs it
+  for f in "$T/bin/cadical" "$T"/lib/*.so.*; do
+    objdump -p "$f" | awk '/NEEDED/ { print $2 }' | while read -r l; do
+      case "$l" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*) continue ;; esac
+      [ -e "$T/lib/$l" ] || { echo "pack: ${f#"$T"/} needs $l, which is not in lib/" >&2; exit 2; }
+    done || exit 2
+  done
 fi
 cp "$here/LICENSE" "$here/NOTICE" "$T/"
 
