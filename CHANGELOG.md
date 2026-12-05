@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Toolchain
+- **Fixed:** on macOS, an install whose home went through a symlink (`/tmp` is `/private/tmp`) could not be sandboxed, because Seatbelt matches resolved paths, and `install.sh` unpacked with `tar` instead. It now gives `clever-install` the real path.
+
 ## [0.1.1] — 2026-12-05
 
 Install with one command on macOS (Apple silicon) and Linux (x86-64, ARM64), through an installer that runs in the kernel sandbox; per-port network rules for `@sandbox`; and fixes for Linux, the C backend and the Rust and C++ bindings.

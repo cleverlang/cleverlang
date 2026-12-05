@@ -52,6 +52,9 @@ case "$home" in /*) ;; *) die 'CLEVER_HOME must be an absolute path' ;; esac
 case "$bin_dir" in /*) ;; *) die 'CLEVER_BIN_DIR must be an absolute path' ;; esac
 umask 022
 mkdir -p "$home/toolchains" "$bin_dir" || die 'could not create the install directories'
+# the real path: macOS's sandbox matches paths after symlinks are resolved (/tmp is /private/tmp,
+# a home can be a link), so clever-install is given ~/.clever as the kernel will see it
+home=$(cd "$home" && pwd -P) || die "could not resolve $home"
 tmp=$(mktemp -d "$home/toolchains/.install.XXXXXXXX") || die 'could not create a staging directory'
 stage=.staging-$$
 tty=0
@@ -192,7 +195,14 @@ for b in clever cleverc; do
 done
 
 # paths under $HOME as ~
-tilde() { case "$1" in "${HOME:-/nonexistent}"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
+real_home=$(cd "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || real_home=/nonexistent
+tilde() {
+    case "$1" in
+        "${HOME:-/nonexistent}"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+        "$real_home"/*) printf '~/%s' "${1#"$real_home"/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
 std=${version##*std }
 ok "${version%% (*} installed in $(tilde "$dest")"
 ok "clever and cleverc linked in $(tilde "$bin_dir")"
