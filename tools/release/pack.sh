@@ -28,6 +28,7 @@ OUT=${2:-$here/out/release}
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64) platform=darwin-arm64 ;;
   Linux:x86_64) platform=linux-x86_64 ;;
+  Linux:aarch64|Linux:arm64) platform=linux-arm64 ;;
   *) echo "pack: unsupported platform $(uname -s) $(uname -m)" >&2; exit 2 ;;
 esac
 version=$(sed -n 's/^def version : String := "\(.*\)"$/\1/p' "$here/Clever/Toolchain.lean")
@@ -65,6 +66,18 @@ cp "$cad" "$T/bin/cadical"
 mkdir -p "$T/lib/licenses"
 printf '%s\n' "bin/cadical is CaDiCaL $("$cad" --version) by Armin Biere and contributors," \
   "MIT License, https://github.com/arminbiere/cadical, as distributed with Lean 4." > "$T/lib/licenses/cadical.txt"
+# On Linux, Lean's cadical links libc++, libc++abi and libunwind from ../lib (its RUNPATH):
+# ship the copies Lean ships beside it, as plain files, in the toolchain's lib/.
+if [ "$(uname -s)" = Linux ]; then
+  for l in libc++.so.1 libc++abi.so.1 libunwind.so.1; do
+    [ -e "$(dirname "$cad")/../lib/$l" ] || { echo "pack: no $l beside $cad" >&2; exit 2; }
+    cp -L "$(dirname "$cad")/../lib/$l" "$T/lib/$l"
+  done
+  printf '%s
+' "lib/libc++.so.1, lib/libc++abi.so.1 and lib/libunwind.so.1 (for bin/cadical) are LLVM's," \
+    "Apache License 2.0 with LLVM Exceptions, https://llvm.org/LICENSE.txt, as distributed with Lean 4." \
+    > "$T/lib/licenses/llvm-runtimes.txt"
+fi
 cp "$here/LICENSE" "$here/NOTICE" "$T/"
 
 # The compiler embeds std and the runtime (include_str, which Lake does not track): what it
@@ -92,7 +105,7 @@ for n in names:
 print('sha256:' + hashlib.sha256(buf).hexdigest())
 PY
 }
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 rev() { r=$(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo unknown); git -C "$1" status --porcelain 2>/dev/null | grep -q . && r="$r+dirty"; printf '%s' "$r"; }
 
 std_hash=$(pkghash "$T/lib/std")
@@ -102,7 +115,7 @@ version = "$version"
 platform = "$platform"
 build = "cleverlang $(rev "$here"), cleverc $(rev "$CC_DIR"), $(date -u +%Y-%m-%d)"
 std = "$std_hash"
-# the Lean `clever prove` runs (lean-toolchain); install.sh finds it in elan's toolchains or installs it with elan
+# the Lean that clever prove runs (lean-toolchain); install.sh finds it in elan's toolchains or installs it with elan
 lean = "$(sed -n 's|^leanprover/lean4:||p' "$here/lean-toolchain")"
 
 [sha256]

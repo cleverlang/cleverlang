@@ -87,6 +87,28 @@
 #include <sys/event.h>
 #endif
 
+/* clang lowers a checked 128-bit signed multiply (__builtin_mul_overflow on __int128) to a
+   call of __muloti4, which compiler-rt has and libgcc, the default runtime library of clang
+   on Linux, does not: a weak definition here links where the platform lacks one, and gives
+   way to compiler-rt's where it is there. The result wraps; *overflow is set when the exact
+   product does not fit. */
+#if defined(__linux__) && defined(__clang__) && defined(__SIZEOF_INT128__)
+__attribute__((weak)) __int128 __muloti4(__int128 a, __int128 b, int *overflow) {
+  const __int128 min = (__int128)((unsigned __int128)1 << 127);
+  const __int128 max = ~min;
+  __int128 result = (__int128)((unsigned __int128)a * (unsigned __int128)b);
+  *overflow = 0;
+  if (a == min) { if (b != 0 && b != 1) *overflow = 1; return result; }
+  if (b == min) { if (a != 0 && a != 1) *overflow = 1; return result; }
+  __int128 sa = a >> 127, aa = (a ^ sa) - sa;
+  __int128 sb = b >> 127, ab = (b ^ sb) - sb;
+  if (aa < 2 || ab < 2) return result;
+  if (sa == sb) { if (aa > max / ab) *overflow = 1; }
+  else if (aa > min / -ab) *overflow = 1;
+  return result;
+}
+#endif
+
 static uint64_t clv_io_ld(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static void clv_io_st(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static char *clv_io_strdup(const char *s) {

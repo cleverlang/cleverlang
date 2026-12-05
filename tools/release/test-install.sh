@@ -31,7 +31,7 @@ if [ -f "$inst" ]; then
   # a clever-install that fails: install.sh unpacks with tar instead
   F=$T/fallback; mkdir -p "$F/home"
   printf '#!/bin/sh\nexit 1\n' > "$F/clever-install"
-  shasum -a 256 "$F/clever-install" | cut -d' ' -f1 > "$F/clever-install.sha256"
+  { sha256sum "$F/clever-install" 2>/dev/null || shasum -a 256 "$F/clever-install"; } | cut -d' ' -f1 > "$F/clever-install.sha256"
   env -i HOME="$F/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$F/clever-install" sh "$here/tools/release/install.sh" > "$F/out" 2>&1 \
     && grep -q "unpacking with tar instead" "$F/out" && [ -x "$F/home/.local/bin/clever" ] \
     || { echo "FAIL: fallback to tar:"; cat "$F/out"; exit 1; }

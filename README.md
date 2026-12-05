@@ -97,7 +97,7 @@ More waves follow: the network, the foundations, data and media. The compiler it
 
 ## Get started
 
-On macOS (Apple silicon):
+On macOS (Apple silicon) and Linux (x86-64 and ARM64):
 
 ```sh
 curl -fsSL https://cleverlang.org/install.sh | sh
@@ -108,7 +108,7 @@ The installer is itself a CleverLang program, and it runs in the kernel sandbox:
 Or hand it to your agent. Paste this into any coding agent:
 
 ```text
-Set up CleverLang and try it out. On macOS on Apple silicon, install it with `curl -fsSL https://cleverlang.org/install.sh | sh` and use ~/.local/bin/clever; elsewhere, clone https://github.com/cleverlang/cleverlang and follow "Building from source" in docs/book/01-quickstart.md. Then write a small function of your own with a law (like the clamp example in the quickstart), run `clever check` and `clever prove` on it, and show me what was proved, or the input that breaks it.
+Set up CleverLang and try it out. On macOS (Apple silicon) or Linux (x86-64 or ARM64), install it with `curl -fsSL https://cleverlang.org/install.sh | sh` and use ~/.local/bin/clever; elsewhere, clone https://github.com/cleverlang/cleverlang and follow "Building from source" in docs/book/01-quickstart.md. Then write a small function of your own with a law (like the clamp example in the quickstart), run `clever check` and `clever prove` on it, and show me what was proved, or the input that breaks it.
 ```
 
 Or build it yourself from source with [Lean 4.34](lean-toolchain) (via [elan](https://github.com/leanprover/elan)), `clang` and Node 24:

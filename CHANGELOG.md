@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Toolchain
+- **Linux releases:** `linux-x86_64` and `linux-arm64` toolchains and installers, built on AlmaLinux 8 (glibc 2.28); `install.sh` and `pack.sh` know `linux-arm64`, and fall back to `sha256sum` where `shasum` is missing.
 - **Install with one command:** the README and the quickstart lead with `curl -fsSL https://cleverlang.org/install.sh | sh` (macOS on Apple silicon); building from source is the quickstart's second section. On a platform with no release yet, `install.sh` says so and links to it, instead of failing on the checksum download.
 - **An installable toolchain:** `tools/release/pack.sh` packs `clever`, `cleverc` (driver and core), the SAT solver of `proof by bv` (CaDiCaL, as Lean ships it), `lib/std`, the C runtime, the intrinsic prelude, `proof_audit.lean` and `cleverc.wasm` into `clever-PLATFORM.tar.gz` with a `toolchain.toml` of hashes; `tools/release/install.sh` installs it into `~/.clever/toolchains/VERSION-PLATFORM` and links `clever` and `cleverc` into `~/.local/bin`; `tools/release/test-install.sh` checks an archive with no source checkout readable.
 - **`clever --version`** prints the version, the build and the hash of the toolchain's `std`.

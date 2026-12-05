@@ -6,7 +6,7 @@ This chapter takes you from installing `clever` to compiling, running, proving, 
 
 ## Install
 
-On macOS (Apple silicon):
+On macOS (Apple silicon) and Linux (x86-64 and ARM64):
 
 ```sh
 curl -fsSL https://cleverlang.org/install.sh | sh
@@ -15,6 +15,8 @@ curl -fsSL https://cleverlang.org/install.sh | sh
 The script downloads the release archive and hands it to `clever-install`, an installer written in CleverLang that runs in the kernel sandbox: it can read and write files under `~/.clever` only, with no network and no processes. It checks the archive's size and SHA-256 before it unpacks anything, then checks every file in it, and shows each step as it goes. The toolchain goes into `~/.clever/toolchains/`, and `clever` and `cleverc` are linked into `~/.local/bin`; add that to your `PATH` if it is not there.
 
 `clever prove` runs Lean 4.34.0 for laws that Clever's own kernel does not prove and that it has no cached result for. The script looks for that Lean in [elan](https://github.com/leanprover/elan)'s toolchains; if it is missing, it offers to install it with elan (about 560 MB to download). Set `CLEVER_INSTALL_LEAN=yes` or `no` to answer without the question. `sh install.sh --help` lists the other settings.
+
+The sandbox is Seatbelt on macOS and Landlock with seccomp on Linux. A Linux kernel without Landlock (before 5.13, or with it turned off) cannot sandbox the installer, so the script unpacks with `tar` instead, after the same SHA-256 check. The Linux builds need glibc 2.31 or newer (Debian 11, Ubuntu 20.04, RHEL 9 and later). Building native executables needs a C compiler (`clang`), and on Linux `cleverc exe` also needs the blocks runtime (`libblocksruntime-dev` on Debian and Ubuntu).
 
 Other platforms have no prebuilt release yet: build from source, as below.
 

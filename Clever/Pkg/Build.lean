@@ -305,6 +305,17 @@ def phase {α} (on : Bool) (name : String) (act : IO α) : IO α := do
   IO.eprintln s!"  [time] {name}: {((← IO.monoNanosNow) - t) / 1000000} ms"
   return r
 
+/-- The extra link flags thin LTO needs here, or `none` when it cannot link: nothing on macOS
+(its linker reads LLVM bitcode); on Linux clang needs lld (`-fuse-ld=lld`) or the gold plugin,
+so `-fuse-ld=lld` when `ld.lld` is on the PATH, else no LTO (the build still succeeds, a little
+slower). -/
+def ltoLinkFlags : IO (Option (List String)) := do
+  if System.Platform.isOSX then return some []
+  try
+    let o ← IO.Process.output { cmd := "ld.lld", args := #["--version"] }
+    return if o.exitCode == 0 then some ["-fuse-ld=lld"] else none
+  catch _ => return none
+
 /-- Build one program. Errors are `IO.userError` with the message to print. -/
 def build (rq : Request) : IO Result := do
   let t0 ← IO.monoNanosNow
@@ -312,7 +323,8 @@ def build (rq : Request) : IO Result := do
   let root ← cacheRoot
   let cc ← ccCmd
   let (ccid, clang) ← ccInfo root cc
-  let lto := rq.profile.lto && clang && rq.kind == .exe
+  let ltoLink ← if rq.profile.lto && clang && rq.kind == .exe then ltoLinkFlags else pure none
+  let lto := ltoLink.isSome
   let cid ← compilerId root
   let flags := rq.profile.compileFlags lto
   let host := { rq.host with freestanding := rq.host.freestanding || rq.profile.freestanding }
@@ -460,7 +472,7 @@ def build (rq : Request) : IO Result := do
   let objPaths : List String := objs.toList.map fun (p : FilePath) => p.toString
   let linkPaths : List String := rq.links.map fun (p : FilePath) => p.toString
   let linkArgs : List String := match rq.kind with
-    | .exe => flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++ ["-o", tmpOut.toString, "-lpthread"]
+    | .exe => flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++ ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"]
     | .object => ["-r", "-nostdlib"] ++ objPaths ++ ["-o", tmpOut.toString]
   let lr ← phase timing "link" <| IO.Process.output { cmd := cc, args := linkArgs.toArray }
   if lr.exitCode != 0 then

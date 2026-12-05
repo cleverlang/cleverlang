@@ -30,7 +30,8 @@ fi
 case "$(uname -s):$(uname -m)" in
     Darwin:arm64) platform=darwin-arm64 ;;
     Linux:x86_64) platform=linux-x86_64 ;;
-    *) die 'supported platforms are macOS ARM64 and Linux x86-64' ;;
+    Linux:aarch64|Linux:arm64) platform=linux-arm64 ;;
+    *) die 'supported platforms are macOS ARM64, Linux x86-64 and Linux ARM64' ;;
 esac
 for tool in curl tar mktemp awk mkdir chmod mv rm ln cat; do
     command -v "$tool" >/dev/null 2>&1 || die "missing $tool"
