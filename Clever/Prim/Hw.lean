@@ -41,6 +41,9 @@ structure Arm where
   uses    : List String
   /-- The C statements, as `Intrinsic.body`. -/
   body    : List String → String → List String
+  /-- Further feature macros that must also be defined (`aesHardware`'s x86 arm needs both
+  `__AES__` and `__PCLMUL__`). -/
+  also    : List String := []
 
 /-- One intrinsic: its Arm hardware arm, and the arms of other instruction sets. -/
 structure Intrinsic where
@@ -62,9 +65,13 @@ structure Intrinsic where
   body         : List String → String → List String
   /-- The x86 arms, tried after the Arm one. Each requires `<wmmintrin.h>`. -/
   x86          : List Arm := []
+  /-- A build-time query rather than a computation: the arms return what the target has, and
+  differ from the reference body by design (§8.2, `aesHardware`). -/
+  query        : Bool := false
 
 /-- All arms, in the order they are tried. -/
-def Intrinsic.arms (i : Intrinsic) : List Arm := ⟨i.feature, i.uses, i.body⟩ :: i.x86
+def Intrinsic.arms (i : Intrinsic) : List Arm :=
+  { feature := i.feature, uses := i.uses, body := i.body } :: i.x86
 
 private def u8x16 (x : String) : String := s!"(uint8x16_t){x}"
 private def u32x4 (x : String) : String := s!"(uint32x4_t){x}"
@@ -419,17 +426,43 @@ def aesSubWord : Intrinsic where
     | [w] => [s!"  return (uint32_t)_mm_cvtsi128_si32(_mm_aesenclast_si128(_mm_set1_epi32((int){w}), _mm_setzero_si128()));"]
     | _ => ["#error \"aesSubWord: wrong arity\""] }]
 
+/-! ### Queries
+
+`aesHardware()` is not a computation but a question about the build: does AES-GCM run on the
+AES and carry-less multiply instructions? Its reference body returns `false`, which is what the
+interpreter, the Lean model, both wasm routes and `-DCLEVER_NO_HW` run; its arms return `true`
+where the AES intrinsics and `clmulLo`/`clmulHi` all take their instructions. A program uses
+it to choose between equally correct paths (TLS 1.3 prefers ChaCha20-Poly1305 over AES-GCM
+when AES runs on the constant-time reference, which is far slower). -/
+
+def aesHardware : Intrinsic where
+  name := "aesHardware"
+  feature := "__ARM_FEATURE_AES"
+  uses := []
+  usesNeon := false
+  query := true
+  body ps _ := match ps with
+    | [] => ["  return true;"]
+    | _ => ["#error \"aesHardware: wrong arity\""]
+  x86 := [{ feature := "__AES__", also := ["__PCLMUL__"], uses := [], body := fun ps _ => match ps with
+    | [] => ["  return true;"]
+    | _ => ["#error \"aesHardware: wrong arity\""] }]
+
 def table : List Intrinsic :=
   [sha256Rounds4, sha256Sched4, sha512Rounds2, sha512Sched2, keccakP1600, keccakP1600x2,
    clmulLo, clmulHi, aesEncRound, aesEncLastRound, aesDecRound, aesDecLastRound,
    aesInvMixColumns, aesSubWord, aesEncRound4, aesEncLastRound4,
-   crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8]
+   crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8, aesHardware]
 
 def find? (name : String) : Option Intrinsic := table.find? (·.name == name)
 
 /-- The condition of a hardware arm. `-DCLEVER_NO_HW` selects the reference body, which is
 how the two are tested against each other. -/
-def Arm.cond (a : Arm) : String := s!"defined({a.feature}) && !defined(CLEVER_NO_HW)"
+def Arm.cond (a : Arm) : String :=
+  " && ".intercalate ((a.feature :: a.also).map fun m => s!"defined({m})") ++ " && !defined(CLEVER_NO_HW)"
+
+/-- The feature macros of an arm, for messages: `__AES__ and __PCLMUL__`. -/
+def Arm.features (a : Arm) : String := " and ".intercalate (a.feature :: a.also)
 
 /-- `#if arm 1 / #elif arm 2 / .. / #else otherwise / #endif`. -/
 def selectArm (i : Intrinsic) (arm : Arm → List String) (otherwise : List String) : List String :=
@@ -449,7 +482,11 @@ def report (used : List Intrinsic) : List String :=
 
 /-- The trust report line of an intrinsic (§12). -/
 def trustLine (i : Intrinsic) : String :=
-  let arms := " or ".intercalate (i.arms.map fun a => s!"{", ".intercalate a.uses} (under {a.feature})")
+  if i.query then
+    let arms := " or ".intercalate (i.arms.map (·.features))
+    s!"assumed     intrinsic {i.name}: a build-time query, true under {arms} and false in its reference body in Clever/Prelude/hw.clvr (interpreter, Lean model, wasm, -DCLEVER_NO_HW), so proofs and the interpreter cover the false case only (tested by tests/hw/run.sh)"
+  else
+  let arms := " or ".intercalate (i.arms.map fun a => s!"{", ".intercalate a.uses} (under {a.features})")
   s!"assumed     intrinsic {i.name}: {arms} compute its reference body in Clever/Prelude/hw.clvr (tested by tests/hw/run.sh)"
 
 end Clever.Prim.Hw

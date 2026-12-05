@@ -56,6 +56,14 @@ def hwNames : List String := match prelude with
   | .ok c => c.funcs.all fun f => f.hw.all (· == f.name)
   | .error _ => false
 
+-- `aesHardware` is a query (§8.2): its x86 arm needs both macros, and its trust line does not
+-- claim the arms compute the body
+#guard (Prim.Hw.find? "aesHardware").any fun i => i.query && i.arms.length == 2 &&
+  i.arms.getLast?.any (·.cond == "defined(__AES__) && defined(__PCLMUL__) && !defined(CLEVER_NO_HW)")
+#guard (Prim.Hw.find? "aesHardware").any fun i =>
+  ((Prim.Hw.trustLine i).splitOn "a build-time query").length > 1
+#guard Prim.Hw.table.all fun i => i.query == (i.name == "aesHardware")
+
 /-! ## 2. No trap site in a reference body after `Optimize` -/
 
 /-- `(function, trap sites)` of every intrinsic in the optimized C module. -/

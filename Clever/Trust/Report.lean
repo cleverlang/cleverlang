@@ -746,10 +746,18 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                   ("laws", .arr ((lawsOf f g).map .str))] } rs
   if i.route == .c then
     let hw := core.funcs.filterMap fun f => f.hw.bind Prim.Hw.find?
-    unless hw.isEmpty do
+    let (qs, cs) := hw.partition (·.query)
+    unless cs.isEmpty do
       rs := add { sec := "assumed", label := "intrinsics",
-                  text := s!"{hw.length}: the instruction computes its reference body (tests/hw)",
-                  items := hw.map fun h => .str (Prim.Hw.trustLine h) } rs
+                  text := s!"{cs.length}: the instruction computes its reference body (tests/hw)",
+                  items := cs.map fun h => .str (Prim.Hw.trustLine h) } rs
+    -- a query (SPEC-v1 §8.2) differs from its reference body by design
+    unless qs.isEmpty do
+      rs := add { sec := "assumed", label := "hardware queries",
+                  text := s!"{qs.length}: answered by the C compiler's target, not by the reference " ++
+                    "body that the interpreter, the model and wasm see; proofs cover the reference " ++
+                    "answer only (SPEC-v1 §8.2; tests/hw): " ++ ", ".intercalate (qs.map (·.name)),
+                  items := qs.map fun h => .str (Prim.Hw.trustLine h) } rs
     -- shared state (SPEC-v3 §10.12): in Flow the lock and the atomics are plain code on one
     -- thread; in C they are a spin lock and `__atomic` builtins, which nothing proves
     let lockedFns := m.funcs.filter fun f =>

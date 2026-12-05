@@ -1091,6 +1091,11 @@ programs are unaffected. `@hw` is rejected in user files.
   run-time dispatch in v1.
 - **"The instruction computes the reference" is assumed.** It is tested (§8.4) and listed in
   the trust report once per intrinsic used.
+- **Queries** are the exception: `aesHardware()` (§8.2) does not compute anything; its arms
+  answer a question about the build and differ from its reference body by design. The
+  reference answer (`false`) is what the interpreter, the Lean model and wasm see, so proofs
+  cover that answer only, and a program may use a query only to choose between paths that
+  are each correct.
 
 ### 8.2 The intrinsics
 
@@ -1121,6 +1126,7 @@ is the first variable named.
 | `sha256Sched4(w0, w1, w2, w3)` | `(Vec<U32,4>)⁴ → Vec<U32,4>` | `W[16..19]` from `w_i = W[4i..4i+3]` (§6.2.2 step 1) | `vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3)` | `__ARM_FEATURE_SHA2` |
 | `sha512Rounds2(ab, cd, ef, gh, wk)` | `(Vec<U64,2>)⁵ → (Vec<U64,2>)⁴` | two rounds of FIPS 180-4 §6.4.2 step 3 with `wk` lane `i` = `W[t+i] + K[t+i]`; returns the new `(ab, cd, ef, gh)` | `x = vaddq_u64(vextq_u64(wk, wk, 1), gh)`, `T = vsha512hq_u64(x, vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1))`; result `(vsha512h2q_u64(T, cd, ab), ab, vaddq_u64(cd, T), ef)` (derivation below) | `__ARM_FEATURE_SHA512` |
 | `sha512Sched2(w0, w1, w4, w5, w7)` | `(Vec<U64,2>)⁵ → Vec<U64,2>` | `W[16..17]` from `w_i = W[2i..2i+1]` (§6.4.2 step 1) | `vsha512su1q_u64(vsha512su0q_u64(w0, w1), w7, vextq_u64(w4, w5, 1))` | `__ARM_FEATURE_SHA512` |
+| `aesHardware()` | `() → Bool` | `false` (a query, below) | `true` | `__ARM_FEATURE_AES`; x86: `__AES__` and `__PCLMUL__` |
 
 **The SHA lowerings** (confirmed by §8.4 on the M5). ACLE passes SHA512H / SHA512H2
 `Qd, Qn, Vm.2D` as `vsha512h(2)q_u64(x, n, m)`, the accumulator `x` first. From the Arm ARM
@@ -1153,6 +1159,18 @@ per round call: `-DCLEVER_NO_HW` 88 and 273, `clever wasm` (Node 24) 91 and 270,
 --direct` 89 and 269. With the instructions, AES-128-CTR over 16 KiB (`lib/crypto/aes.clvr`,
 `aes128_ctr32`): 18.6 GB/s, OpenSSL 18.4, a loop of eight blocks in C with the same
 instructions 20.0.
+
+**The query `aesHardware`** (2026-12-05). Whether AES-GCM built from the AES intrinsics and
+`clmulLo`/`clmulHi` runs on the instructions: `true` under `__ARM_FEATURE_AES` (which covers
+PMULL) or under both `__AES__` and `__PCLMUL__`, `false` in the reference body, which is what
+the interpreter, the Lean model, both wasm routes and `-DCLEVER_NO_HW` run. It is not
+"instruction equals reference": the arms differ from the body by design, the trust report says
+so, and `tests/hw/check.py` checks the answer of each build instead (1 in the Arm and the
+`-maes -mpclmul` x86 builds; 0 with `-DCLEVER_NO_HW`, with `-maes` alone and in the
+interpreter). It is answered when the C is compiled, not at run time (§8.1): a Linux release
+build without CPU flags answers `false`. Use it only to choose between correct paths: TLS 1.3
+prefers ChaCha20-Poly1305 when it is `false`, because the reference AES-GCM is about 16 times
+slower.
 
 **x86.** The AES intrinsics use `AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST` and `AESIMC`
 (`<wmmintrin.h>`) under `__AES__`, and `clmulLo` / `clmulHi` use `PCLMULQDQ` (selectors `0x00`,
@@ -1240,6 +1258,10 @@ body runs at the speed of the scalar code. Status of the tests below:
   several; a tuple component; a public `&mut` state beside a secret one; a wrapper, a helper
   and a GPU intrinsic, which stay monomorphic. ML-KEM-768 hashes its secrets this way
   (`lib/crypto/keccak.clvr`, the `..Secret` functions).
+- **`aesHardware` (2026-12-05).** A query (§8.2), not a computation: `tests/hw/check.py`
+  checks its answer per build (hw 1, `-DCLEVER_NO_HW` 0, x86 `-maes -mpclmul` 1, x86 `-maes`
+  0, interpreter 0) instead of comparing it with the reference; `Clever/Tests/Hw.lean` checks
+  that its x86 arm needs both macros and that its trust line calls it a query.
 - Not done: x86 arms of the SHA, CRC and dot product intrinsics; AES on a GPU (`Vec` values
   and CPU intrinsics are outside the kernel profile, §10.5).
 

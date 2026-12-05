@@ -27,6 +27,7 @@ void hw_aesInvMixColumns(uint8_t *out, uint64_t out_len, const uint8_t *inp, uin
 void hw_aesSubWord(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
 void hw_aesEncRound4(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
 void hw_aesEncLastRound4(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
+void hw_aesHardware(uint8_t *out, uint64_t out_len, const uint8_t *inp, uint64_t inp_len);
 
 static const struct {
   const char *name;
@@ -54,6 +55,7 @@ static const struct {
   {"aesSubWord", hw_aesSubWord, 4, 4},
   {"aesEncRound4", hw_aesEncRound4, 80, 64},
   {"aesEncLastRound4", hw_aesEncLastRound4, 80, 64},
+  {"aesHardware", hw_aesHardware, 1, 1},
 };
 
 int main(int argc, char **argv) {

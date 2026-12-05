@@ -13,6 +13,11 @@ and on a Mac whose CPU is arm64, once more:
   x86    clang -O2 -target x86_64-apple-macos -maes -mpclmul, run by Rosetta 2: the x86 arm
          of the AES and carry-less intrinsics (the others have none)
 
+(and with -maes alone, for the query aesHardware, which needs both).
+
+A query (aesHardware) is not compared with its reference body: it must answer 1 in the hw
+and x86 builds and 0 in the no-hw build, the -maes-only x86 build and the interpreter.
+
 All builds run on N seeded random records per intrinsic (edge records first: all-zero,
 all-one, single top bits; for the AES ones also every byte value, in every lane) and must
 agree with each other byte for byte and with the independent Python model below (FIPS 180-4
@@ -235,7 +240,12 @@ INTRINSICS = [
     ("aesEncRound4", 80, 64, m_aes4(aes_model.enc_round), 1),
     ("aesEncLastRound4", 80, 64, m_aes4(aes_model.enc_last), 1),
 ]
-X86 = {n for n, *_ in INTRINSICS if n.startswith(("aes", "clmul", "crc32c"))}
+# Queries (SPEC-v1 §8.2): the arms answer a question about the build and differ from the
+# reference body by design, so they are not compared with it. Each record is one byte in and
+# the answer out; the expected answer per build is below (`main`).
+QUERIES = ["aesHardware"]
+NAMES = [i[0] for i in INTRINSICS] + QUERIES
+X86 = {n for n in NAMES if n.startswith(("aes", "clmul", "crc32c"))}
 
 
 def records(rng, n, size, lane, aes):
@@ -271,7 +281,7 @@ def build(cfile, label, flags, arm, only=None):
     if code != 0:
         return None, f"{label}: clang failed:\n{err}"
     took = dict(re.findall(r"clever hw: (\w+): ([a-z ]+)", err))
-    names = [i[0] for i in INTRINSICS]
+    names = NAMES
     if sorted(took) != sorted(names):
         return None, f"{label}: the build log names {sorted(took)}, expected {names}"
     print(f"  build {label:<6} {' '.join(flags) or '(default flags)'}: " +
@@ -310,10 +320,13 @@ def main(argv):
         hw, e1 = build(cfile, "hw", X86_ARCH if X86_64 else [], "instructions" if X86_64 else None,
                        X86 if X86_64 else None)
     nohw, e2 = build(cfile, "no-hw", [*HW_ARCH, "-DCLEVER_NO_HW"], "reference body")
-    x86, e3 = None, None
+    x86, e3, x86aes = None, None, None
     if ARM64 and platform.system() == "Darwin":
         if sh(["arch", "-x86_64", "/usr/bin/true"])[0] == 0:
             x86, e3 = build(cfile, "x86", ["-target", "x86_64-apple-macos", *X86_ARCH], "instructions", X86)
+            # AES-NI without PCLMULQDQ: aesHardware needs both
+            if not e3:
+                x86aes, e3 = build(cfile, "x86-aes", ["-target", "x86_64-apple-macos", "-maes"], None)
         else:
             print("  note: Rosetta 2 is not installed; the x86 arms are not run")
     if e1 or e2 or e3:
@@ -351,6 +364,32 @@ def main(argv):
         bad |= bool(problems)
         print(f"  {name:<16} {'ok' if not problems else 'FAIL'}  {o.n} records, {' = '.join(l for l, _ in builds)} = model; "
               f"interpreter on {len(recs[:ninterp])}" + "".join("\n      " + p for p in problems))
+    # the queries: (build, expected answer); the interpreter answers like the reference body
+    expect = [("hw", 1 if ARM64 or X86_64 else None), ("no-hw", 0)] + \
+        ([("x86", 1), ("x86-aes", 0)] if x86 else [])
+    exes = dict(builds + ([("x86-aes", x86aes)] if x86aes else []))
+    for name in QUERIES:
+        recs = [bytes([i & 255]) for i in range(16)]
+        inpath = os.path.join(OUT, name + ".in")
+        open(inpath, "wb").write(b"".join(recs))
+        problems, seen = [], []
+        for label, want in expect:
+            outpath = os.path.join(OUT, f"{name}.{label}.out")
+            code, _, se = sh([exes[label], name, inpath, outpath])
+            got = open(outpath, "rb").read() if code == 0 else None
+            if got is None or len(set(got)) != 1 or len(got) != len(recs):
+                problems.append(f"{label}: driver failed or answers vary: {se or got}")
+                continue
+            seen.append(f"{label} {got[0]}")
+            if want is not None and got[0] != want:
+                problems.append(f"{label} answers {got[0]}, expected {want}")
+        interp = run_interp(name, recs, 1, 1)
+        seen.append(f"interpreter {interp[0] if interp else '?'}")
+        if interp != bytes(len(recs)):
+            problems.append("the interpreter does not answer 0 (the reference body)")
+        bad |= bool(problems)
+        print(f"  {name:<16} {'ok' if not problems else 'FAIL'}  query: " + ", ".join(seen) +
+              "".join("\n      " + p for p in problems))
     return 1 if bad else 0
 
 
