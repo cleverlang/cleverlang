@@ -8,15 +8,24 @@ is built twice:
          so each intrinsic is its instruction
   no-hw  the same with -DCLEVER_NO_HW, so each intrinsic is its reference body
 
-and on a Mac whose CPU is arm64, once more:
+and, naming no CPU (as a --platform release build), twice more (SPEC-v1 §8.6):
 
-  x86    clang -O2 -target x86_64-apple-macos -maes -mpclmul, run by Rosetta 2: the x86 arm
-         of the AES and carry-less intrinsics (the others have none)
+  rt      no AES in the target (on arm64: -march=armv8-a): the AES and carry-less intrinsics
+          are chosen at run time, by the CPU probe; the binary has their instructions
+  rt-ref  the same with -DCLEVER_HW_DETECT=0: the reference copy; the binary has none
 
-(and with -maes alone, for the query aesHardware, which needs both).
+and on a Mac whose CPU is arm64, through Rosetta 2:
+
+  x86         clang -O2 -target x86_64-apple-macos -maes -mpclmul: the x86 arm of the AES and
+              carry-less intrinsics (the others have none)
+  x86-rt      no -maes: chosen at run time by cpuid
+  x86-rt-ref  the same with -DCLEVER_HW_DETECT=0
+  x86-aes     -maes alone (not both of what aesHardware needs): chosen at run time
 
 A query (aesHardware) is not compared with its reference body: it must answer 1 in the hw
-and x86 builds and 0 in the no-hw build, the -maes-only x86 build and the interpreter.
+and x86 builds, what the probe finds in the run-time builds (1 on a Mac: Apple's arm64
+CPUs and Rosetta 2 have both), and 0 in the no-hw build, the forced ones and the
+interpreter.
 
 All builds run on N seeded random records per intrinsic (edge records first: all-zero,
 all-one, single top bits; for the AES ones also every byte value, in every lane) and must
@@ -246,6 +255,9 @@ INTRINSICS = [
 QUERIES = ["aesHardware"]
 NAMES = [i[0] for i in INTRINSICS] + QUERIES
 X86 = {n for n in NAMES if n.startswith(("aes", "clmul", "crc32c"))}
+# chosen at run time where the build names no CPU with them (SPEC-v1 §8.6)
+RT = {n for n in NAMES if n.startswith(("aes", "clmul"))}
+RT_ARM = "chosen at run time"
 
 
 def records(rng, n, size, lane, aes):
@@ -271,7 +283,7 @@ def sh(cmd, **kw):
     return p.returncode, p.stdout, p.stderr
 
 
-def build(cfile, label, flags, arm, only=None):
+def build(cfile, label, flags, arm, only=None, want=None):
     """Compile the driver with `flags`; check the build log names `arm` for every intrinsic
     (None: no requirement) or, with `only`, for exactly those. Returns (exe, error)."""
     exe = os.path.join(OUT, "driver_" + label)
@@ -288,6 +300,13 @@ def build(cfile, label, flags, arm, only=None):
           ", ".join(f"{k} {v.strip()}" for k, v in sorted(took.items())))
     if arm is not None and {k for k, v in took.items() if v.strip() == arm} != set(only or names):
         return None, f"{label}: expected {sorted(only) if only else 'every intrinsic'} to take the {arm} arm"
+    if want is not None:
+        # the run-time builds: the AES and carry-less code is in the binary as instructions
+        # (the $hw copies) or, forced to the reference, not at all
+        _, dis, _ = sh(["objdump", "-d", exe])
+        n = len(re.findall(r"\b(aese|aesd|pmull2?|aesenc|aesdec|aesenclast|aesdeclast|aesimc|pclmulqdq|pclmullqlqdq|pclmulhqhqdq)\b", dis))
+        if (n > 0) != want:
+            return None, f"{label}: {n} AES / carry-less instructions in the binary, expected {'some' if want else 'none'}"
     return exe, None
 
 
@@ -320,19 +339,31 @@ def main(argv):
         hw, e1 = build(cfile, "hw", X86_ARCH if X86_64 else [], "instructions" if X86_64 else None,
                        X86 if X86_64 else None)
     nohw, e2 = build(cfile, "no-hw", [*HW_ARCH, "-DCLEVER_NO_HW"], "reference body")
-    x86, e3, x86aes = None, None, None
+    # the run-time choice (§8.6): no CPU named, so the AES and carry-less intrinsics (and
+    # aesHardware) are chosen by the probe (`rt`) or by -DCLEVER_HW_DETECT=0 (`rt-ref`)
+    base = ["-march=armv8-a"] if ARM64 else []
+    extra, x86aes, e3 = [], None, None
+    if ARM64 or X86_64:
+        extra.append(build(cfile, "rt", base, RT_ARM, RT, want=True) + ("rt",))
+        extra.append(build(cfile, "rt-ref", [*base, "-DCLEVER_HW_DETECT=0"], RT_ARM, RT, want=False) + ("rt-ref",))
+    x86 = False
     if ARM64 and platform.system() == "Darwin":
         if sh(["arch", "-x86_64", "/usr/bin/true"])[0] == 0:
-            x86, e3 = build(cfile, "x86", ["-target", "x86_64-apple-macos", *X86_ARCH], "instructions", X86)
-            # AES-NI without PCLMULQDQ: aesHardware needs both
-            if not e3:
-                x86aes, e3 = build(cfile, "x86-aes", ["-target", "x86_64-apple-macos", "-maes"], None)
+            x86 = True
+            extra.append(build(cfile, "x86", ["-target", "x86_64-apple-macos", *X86_ARCH], "instructions", X86) + ("x86",))
+            extra.append(build(cfile, "x86-rt", ["-target", "x86_64-apple-macos"], RT_ARM, RT, want=True) + ("x86-rt",))
+            extra.append(build(cfile, "x86-rt-ref", ["-target", "x86_64-apple-macos", "-DCLEVER_HW_DETECT=0"],
+                               RT_ARM, RT, want=False) + ("x86-rt-ref",))
+            # AES-NI without PCLMULQDQ: not both at compile time, so the group is chosen at run
+            # time (and Rosetta 2 has both)
+            x86aes, e3 = build(cfile, "x86-aes", ["-target", "x86_64-apple-macos", "-maes"], RT_ARM, RT)
         else:
             print("  note: Rosetta 2 is not installed; the x86 arms are not run")
-    if e1 or e2 or e3:
-        print("\n".join(e for e in (e1, e2, e3) if e))
+    errs = [e for e in (e1, e2, e3, *(e for _, e, _ in extra)) if e]
+    if errs:
+        print("\n".join(errs))
         return 1
-    builds = [("hw", hw), ("no-hw", nohw)] + ([("x86", x86)] if x86 else [])
+    builds = [("hw", hw), ("no-hw", nohw)] + [(label, exe) for exe, _, label in extra]
     rng = random.Random(o.seed)
     bad = 0
     for name, insize, outsize, model, lane in INTRINSICS:
@@ -365,8 +396,12 @@ def main(argv):
         print(f"  {name:<16} {'ok' if not problems else 'FAIL'}  {o.n} records, {' = '.join(l for l, _ in builds)} = model; "
               f"interpreter on {len(recs[:ninterp])}" + "".join("\n      " + p for p in problems))
     # the queries: (build, expected answer); the interpreter answers like the reference body
+    # the run-time builds answer what the probe found (an Apple arm64 CPU and Rosetta 2 have
+    # AES and the carry-less multiply; a Linux CPU may not: None) or the forced 0
+    probed = 1 if platform.system() == "Darwin" else None
     expect = [("hw", 1 if ARM64 or X86_64 else None), ("no-hw", 0)] + \
-        ([("x86", 1), ("x86-aes", 0)] if x86 else [])
+        ([("rt", probed), ("rt-ref", 0)] if ARM64 or X86_64 else []) + \
+        ([("x86", 1), ("x86-rt", 1), ("x86-rt-ref", 0), ("x86-aes", 1)] if x86 else [])
     exes = dict(builds + ([("x86-aes", x86aes)] if x86aes else []))
     for name in QUERIES:
         recs = [bytes([i & 255]) for i in range(16)]

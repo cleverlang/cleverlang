@@ -1087,8 +1087,10 @@ programs are unaffected. `@hw` is rejected in user files.
 - **A reference body cannot trap**, because the instruction cannot. `Clever/Tests/Hw.lean`
   fails the compiler build if any `@hw` function has a trap site left after `Optimize`
   (write the bodies with `+%`, constant loop bounds and constant shifts). "No trap site" rests on interval analysis, so it is *tested*.
-- The instruction is chosen at C compile time from the target's feature macros. There is no
-  run-time dispatch in v1.
+- The instruction is chosen at C compile time from the target's feature macros, except
+  for the AES and carry-less multiply intrinsics where the build names no CPU with them:
+  there the code that reaches them is printed twice and the CPU picks a copy at run time
+  (§8.6).
 - **"The instruction computes the reference" is assumed.** It is tested (§8.4) and listed in
   the trust report once per intrinsic used.
 - **Queries** are the exception: `aesHardware()` (§8.2) does not compute anything; its arms
@@ -1166,9 +1168,10 @@ PMULL) or under both `__AES__` and `__PCLMUL__`, `false` in the reference body, 
 the interpreter, the Lean model, both wasm routes and `-DCLEVER_NO_HW` run. It is not
 "instruction equals reference": the arms differ from the body by design, the trust report says
 so, and `tests/hw/check.py` checks the answer of each build instead (1 in the Arm and the
-`-maes -mpclmul` x86 builds; 0 with `-DCLEVER_NO_HW`, with `-maes` alone and in the
-interpreter). It is answered when the C is compiled, not at run time (§8.1): a Linux release
-build without CPU flags answers `false`. Use it only to choose between correct paths: TLS 1.3
+`-maes -mpclmul` x86 builds; 0 with `-DCLEVER_NO_HW` and in the interpreter). Where the
+build names no CPU with both (a Linux release build, or `-maes` alone) it is one of the
+intrinsics chosen at run time (§8.6) and answers what the CPU probe found, which is also the
+path AES-GCM then takes. Use it only to choose between correct paths: TLS 1.3
 prefers ChaCha20-Poly1305 when it is `false`, because the reference AES-GCM is about 16 times
 slower.
 
@@ -1342,6 +1345,71 @@ constant, the mark of an unfinished character dropped in three places): the case
 law fail on every one.
 
 ---
+
+### 8.6 Run-time selection of the AES group (2026-12-05)
+
+A C build that names no CPU (`clever build --platform linux-arm64` or `linux-x86_64`, the
+release builds) has none of the feature macros, so §8.1 alone would run every reference body:
+AES-GCM about 45x slower than on the instructions. For the intrinsics of
+`Prim.Hw.rtNames` (the AES rounds, `aesInvMixColumns`, `aesSubWord`, `clmulLo`, `clmulHi`,
+and `aesHardware` where it exists) the C backend chooses at run time instead
+(`Backend.C.hwDispatch`, after `dropUnreachable`, on hosted native C only):
+
+- **Marking.** A function is marked if it is one of those intrinsics or calls a marked
+  function that C inlines (a `Vec` in its signature, an `always_inline` intrinsic,
+  `@inline(always)`, as the prototypes decide). Every caller of an inlined marked function is
+  marked, so inlined code never crosses between the copies below; the marking stops at the
+  first function C calls (in TLS: `gcmSeal`, `gcmOpen`, `gcmExpand`).
+- **Copies.** Each marked `f` gets a copy `f$hw` whose calls go to the `$hw` copies, printed
+  with `__attribute__((target("aes,pclmul")))` on x86-64 and `target("aes")` (GCC:
+  `"+crypto"`) on AArch64; an intrinsic's copy takes its Arm or x86 arm by architecture,
+  since the target attribute defines no feature macro. A marked function C does not inline is
+  a **dispatcher**: its body moves to `f$ref` and `f` becomes
+  `if (clv$hw$aes()) return f$hw(..); return f$ref(..)`, a call rather than a prologue, so a
+  call uses one copy's frame and the stack-erasure estimate (§9.7), which sees both calls,
+  holds. Copies keep their original's secrecy (`Module.secretFns`).
+- **The probe.** `clv_hw_aes()` reads a per-unit cache, filled once by `cpuid` leaf 1 (ECX
+  bits 25 and 1: AES-NI and PCLMULQDQ) on x86-64, `getauxval(AT_HWCAP)` (`HWCAP_AES` and
+  `HWCAP_PMULL`) on Linux AArch64, and is 1 on Apple arm64 (every such CPU has both). The
+  choice depends on the CPU alone, never on data; the cost is a load and a predictable branch
+  per call of a dispatcher (one per TLS record).
+- **One C file for every build.** The preprocessor decides: with `-DCLEVER_NO_HW`, or with the
+  feature macros (`__ARM_FEATURE_AES`, or `__AES__` and `__PCLMUL__`: macOS arm64,
+  `-mcpu=native`), or on another architecture or compiler, `CLV_HW_RT_AES` is not defined,
+  `clv_hw_aes()` is the constant 0 and the dispatcher always calls `f$ref`, which is §8.1's
+  code (clang folds the rest away). `-DCLEVER_HW_DETECT=0|1` replaces the probe's answer
+  (the tests run both copies on one machine). Under `CLV_HW_RT_AES` the two copies of a
+  dispatcher are `noinline`, so a dispatcher is the probe and one call.
+- **Unchanged.** `--freestanding`, wasm and the interpreter keep §8.1. A module that uses no
+  intrinsic of the group prints the same C as before, byte for byte (checked on the 295
+  programs of `tests/cases`, `tests/hw`, `tests/sec`, `lib/crypto` and `bench/json` that
+  compile); only the eight that use the group differ. The other intrinsics (SHA, CRC, Keccak, UDOT) stay
+  compile-time; they would need a run-time group of their own each, and a function marked by
+  two groups a combined target.
+- **`clever secrets --verify-bin`** builds the module as the printer does, checks each copy as
+  a function of its own (judged as its original), and counts a dispatcher's forward branches
+  to a block whose first call is the probe or one of its copies apart (`cpu`), as it counts the
+  stack protector's.
+- **Tests.** `tests/hw/check.py` builds `rt` and `rt-ref` (no CPU named; the probe, and
+  `-DCLEVER_HW_DETECT=0`) beside the others, and on a Mac `x86-rt` and `x86-rt-ref` under
+  Rosetta 2; all agree with the model, and the binaries have AES and carry-less instructions
+  exactly when the probe can pick them. `tests/hw/run.sh` builds `tests/hw/rt_pkg` (split
+  units, `--release`) both ways. `tests/sec/run.sh` runs `--verify-bin` on `lib/crypto/aes`
+  and `tests/cases/sec_hw` with no CPU named.
+- **Measured** (clever-tls13 `ea89440`, a static linux-arm64 executable of its records
+  workload in an OrbStack VM on the M5, the host under load): 16 KiB records 58 to 67 MB/s
+  before (the reference bodies), 2,830 to 3,460 MB/s with the probe, 63 MB/s with
+  `-DCLEVER_HW_DETECT=0`, 3,320 MB/s for the same C built with `-march=armv8-a+crypto` (no
+  dispatch); 1 KiB records 50 to 55, 1,480 to 1,610 and 1,620 MB/s. The linux-x86_64
+  executable under Rosetta 2: 38 MB/s before, about 1,500 MB/s with the probe. Baseline:
+  `-O2 -march=armv8-a` (no CPU named), as a `--platform` release build compiles. At
+  `6a51e7a`, which prefers ChaCha20-Poly1305 when `aesHardware()` is false, the probe build
+  negotiates AES-128-GCM (3,470 MB/s for 16 KiB records) and the forced reference
+  ChaCha20-Poly1305 (1,320 MB/s). Its handshake functions that call `aesHardware()` are
+  cloned with the rest (three more dispatchers): the object's text grows by 28.5 KB (5%).
+- **Entries.** A copy can be the entry of a secret computation (§9.7) when a public marked
+  function calls a secret one; its body keeps the target attribute (`tests/hw/rt_pkg`,
+  `encSecret`).
 
 ## 9. Secret data
 

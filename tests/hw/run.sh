@@ -15,6 +15,8 @@
 #      the instructions, without them, and on wasm.
 #   4. clever prove of the AES kernels: `@noabort(strict)`.
 #   5. tools/check_asm.py: the kernels are the expected instruction sequences.
+#   6. The run-time choice (§8.6): check.py builds `rt` and `rt-ref` (and x86-64 ones under
+#      Rosetta) with no CPU named; tests/hw/rt_pkg through split units, probe and forced.
 #
 #   tests/hw/run.sh            SKIP_BUILD=1 to reuse the compiler binary
 set -euo pipefail
@@ -33,6 +35,27 @@ echo "== keccakF1600x2 with and without the SHA-3 instructions = model (tests/hw
 python3 tests/hw/keccak.py
 echo "== SHA-256 / SHA-512 known answers (tests/crypto/sha2_kat.py)"
 python3 tests/crypto/sha2_kat.py
+echo "== the run-time choice through split units (tests/hw/rt_pkg: clever build --release, no CPU named)"
+# SPEC-v1 §8.6: a C compiler that names no AES (as a --platform release build), the probe's
+# answer and the reference forced by -DCLEVER_HW_DETECT=0: FIPS 197 C.1 either way, and the
+# AES instructions in the binary only when the probe can pick them
+mkdir -p out/hw
+case "$(uname -m)" in arm64|aarch64) noaes="-march=armv8-a" ;; *) noaes="" ;; esac
+want=$'7621463689521726512\n15622344444692710746'
+for detect in probe 0; do
+  cc=$PWD/out/hw/cc-rt-$detect
+  printf '#!/bin/sh\nexec clang %s %s "$@"\n' "$noaes" "$([[ $detect == probe ]] || echo -DCLEVER_HW_DETECT=$detect)" > "$cc"
+  chmod +x "$cc"
+  rm -rf out/hw/rt_pkg_src && cp -R tests/hw/rt_pkg out/hw/rt_pkg_src
+  (cd out/hw/rt_pkg_src && ../../../.lake/build/bin/clever lock --accept > /dev/null &&
+     CLEVER_CC=$cc ../../../.lake/build/bin/clever build --release --no-cache -o ../rt_pkg_$detect > /dev/null)
+  got=$(out/hw/rt_pkg_$detect/app)
+  [[ $got == "$want" ]] || { echo "FAIL rt_pkg ($detect): $got"; exit 1; }
+  n=$(objdump -d out/hw/rt_pkg_$detect/app | grep -cE '\b(aese|aesenc)\b' || true)
+  if [[ $detect == probe ]]; then [[ $n -gt 0 ]] || { echo "FAIL rt_pkg (probe): no AES instructions"; exit 1; }
+  else [[ $n -eq 0 ]] || { echo "FAIL rt_pkg (reference): $n AES instructions"; exit 1; }; fi
+  echo "ok   rt_pkg, ${detect/0/reference forced}: FIPS 197 C.1, $n AES instructions"
+done
 echo "== no trap in the AES kernels (clever prove)"
 mkdir -p out/hw
 .lake/build/bin/clever prove tests/hw/aes_kernel.clvr -o out/hw/aes_kernel.proofs.json

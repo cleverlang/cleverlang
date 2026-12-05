@@ -61,7 +61,7 @@ def hwNames : List String := match prelude with
 #guard (Prim.Hw.find? "aesHardware").any fun i => i.query && i.arms.length == 2 &&
   i.arms.getLast?.any (·.cond == "defined(__AES__) && defined(__PCLMUL__) && !defined(CLEVER_NO_HW)")
 #guard (Prim.Hw.find? "aesHardware").any fun i =>
-  ((Prim.Hw.trustLine i).splitOn "a build-time query").length > 1
+  ((Prim.Hw.trustLine i).splitOn "a query of the build, or of the CPU at run time").length > 1
 #guard Prim.Hw.table.all fun i => i.query == (i.name == "aesHardware")
 
 /-! ## 2. No trap site in a reference body after `Optimize` -/

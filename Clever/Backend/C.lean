@@ -279,6 +279,18 @@ structure FCtx where
   flt : Std.HashMap LocalId W := {}
 
 /-- Module-level context. -/
+structure HwPlan where
+  /-- The `$hw` copies (`Prim.Hw.rtTarget`). -/
+  copies : Std.HashSet String := {}
+  /-- The two copies of each dispatcher: never inlined into it under `CLV_HW_RT_AES`
+  (`CLV_HW_SPLIT`), so the dispatcher is the probe and one call (`clever secrets
+  --verify-bin` reads it so) and each copy is a function of its own. -/
+  split : Std.HashSet String := {}
+  /-- Dispatcher ↦ its `$ref` and `$hw` copies. -/
+  dispatchers : List (String × String × String) := []
+
+def HwPlan.isEmpty (p : HwPlan) : Bool := p.copies.isEmpty
+
 structure MCtx where
   /-- Flow function name ↦ (C symbol, function). -/
   funcs   : Std.HashMap String (String × Func)
@@ -315,6 +327,9 @@ structure MCtx where
   scrubMarks : Bool := false
   /-- The entry points run with the DIT bit set (`HostOpts.dit`). -/
   ditFns : Std.HashSet String := {}
+  /-- The copies compiled for the instructions of the run-time group (`hwDispatch`): printed
+  with `Prim.Hw.rtTarget`, an intrinsic's copy with `Prim.Hw.selectRt`. -/
+  hw : HwPlan := {}
 
 structure PState where
   out       : Array String := #[]
@@ -325,6 +340,11 @@ structure PState where
   dbgLine   : Option Nat := none
 
 abbrev M := StateT PState (Except String)
+
+/-- The attribute prefix of a function's C declarations: the `target` of a run-time copy. -/
+def hwAttr (p : HwPlan) (n : String) : String :=
+  (if p.split.contains n then "CLV_HW_SPLIT " else "") ++
+  (if p.copies.contains n then Prim.Hw.rtTarget ++ " " else "")
 
 /-- `-g` (SPEC-v3 §6.6): the marker after which lines are the C file's own again. -/
 def lineResetMarker : String := "/*clv:line-reset*/"
@@ -1197,7 +1217,8 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
         emit "  __builtin_trap(); /* unreachable: fell off the end */"
   let ((), st) ← body.run {}
   let sig0 ← if fc.guarded then guardSignature cname f locals else signature cname f locals
-  let sig := if mc.freestanding then "CLV_FREESTANDING_FN " ++ sig0 else sig0
+  let hwA := hwAttr mc.hw f.name
+  let sig := (if mc.freestanding then "CLV_FREESTANDING_FN " else "") ++ hwA ++ sig0
   let (reads, writes) := usesDefs f.body
   let readSet : Std.HashMap LocalId Unit := reads.foldl (fun m i => m.insert i ()) {}
   let writeSet : Std.HashMap LocalId Unit := writes.foldl (fun m i => m.insert i ()) {}
@@ -1229,7 +1250,7 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
   let wrapper ← if !fc.guarded then pure [] else
     let args := (f.params.filterMap fun p => (locals.get? p).map lname) ++ ["clv_stack_limit()"]
     let call := s!"{guardName cname}({", ".intercalate args});"
-    pure [(← signature cname f locals) ++ " {", (if f.results.isEmpty then "  " else "  return ") ++ call, "}"]
+    pure [hwA ++ (← signature cname f locals) ++ " {", (if f.results.isEmpty then "  " else "  return ") ++ call, "}"]
   -- run-time erasure (`measuredEntries`): the function records how deep the stack went. A
   -- function that is always inlined (`Vec` in its signature, `@inline(always)`) lives in the
   -- frame of a caller that records it; a `musttail` function hands its frame on.
@@ -1247,7 +1268,9 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
     let bname := secretBodyName cname
     -- external, hidden linkage: a static body called once could have its signature rewritten
     -- (clang's argument promotion), which no reader of the object code could follow
-    let fsAttr := if mc.freestanding then "CLV_FREESTANDING_FN " else ""
+    -- a `$hw` copy that is an entry keeps its target attribute on the body, which is what calls
+    -- the always-inline intrinsics (§8.6)
+    let fsAttr := (if mc.freestanding then "CLV_FREESTANDING_FN " else "") ++ hwA
     let bsig ← signature bname f locals
     let bproto := fsAttr ++ bsig ++ " __attribute__((noinline, visibility(\"hidden\")));"
     let bodyAttr := fsAttr
@@ -1285,8 +1308,9 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
     let some i := Prim.Hw.find? n
       | throw s!"C backend: function {f.name}: unknown hardware intrinsic `{n}`"
     let ps := f.params.filterMap fun p => (locals.get? p).map lname
+    let select := if mc.hw.copies.contains f.name then Prim.Hw.selectRt else Prim.Hw.selectArm
     return [hdr, sig ++ " {"] ++
-      Prim.Hw.selectArm i (·.body ps (retTyName f.results)) reference ++ ["}", ""]
+      select i (·.body ps (retTyName f.results)) reference ++ ["}", ""]
 
 /-- The heap runtime (`runtime/clever_heap.h`, SPEC-v3 §2.4: size-class slabs and calloc
 natively, calloc under sanitizers, free lists on wasm32), printed into every unit that allocates, after its limit.
@@ -2059,6 +2083,10 @@ def funcDefLines (mc : MCtx) (funcs : Std.HashMap String (String × Func)) (wasm
     | "clv$sched$sigptr" => some "clv_tasks_signal((uint64_t)(uintptr_t)KEY);"
     | _ => none
   let pnames := f.params.map fun k => ((locals.get? k).map lname).getD "0"
+  if f.name == Prim.Hw.rtPredName && !mc.hw.isEmpty then
+    let sig ← signature cname f locals
+    return [s!"/* Flow function {f.name}: does the CPU have the run-time group (SPEC-v1 §8.6) */",
+      sig ++ " {", "  return (uint8_t)clv_hw_aes();", "}", ""]
   if let (false, some body) := (wasm, (Atomic.cBody? f.name pnames).orElse fun _ => Locked.cBody? f.name pnames) then
     -- an operation of `Atomic<T>` (SPEC-v3 §10.12): the C11 builtin, on every native build
     let sig ← signature cname f locals
@@ -2328,6 +2356,100 @@ def ditPrelude : List String := [
   "static inline __attribute__((always_inline, unused)) void clv_dit_leave(uint64_t s) { (void)s; }",
   "#endif"]
 
+/-! ## Hardware intrinsics chosen at run time (SPEC-v1 §8.6, `Prim.Hw.rtPrelude`) -/
+
+/-- The name of a function's copy compiled for the instructions. -/
+def hwCopyName (n : String) : String := n ++ "$hw"
+
+/-- The name of a dispatcher's reference copy. -/
+def hwRefName (n : String) : String := n ++ "$ref"
+
+/-- Rename the callees of `xs` (`call` and `par`) by `r`. -/
+partial def renameCalls (r : String → String) (xs : List Inst) : List Inst := xs.map fun i => match i with
+  | .call k ds c as => .call k ds (r c) as
+  | .par c x n => .par (r c) x n
+  | .block l b => .block l (renameCalls r b)
+  | .loop l b => .loop l (renameCalls r b)
+  | .ite c t e => .ite c (renameCalls r t) (renameCalls r e)
+  | i => i
+
+/-- `m` with the run-time group of `Prim.Hw.rtNames` printed twice. A function is *marked* if
+it is one of those intrinsics or calls a marked function that C inlines (a `Vec` in its
+signature, an `always_inline` intrinsic, `@inline(always)`: the rule of the prototypes); every
+caller of an inlined marked function is then marked too, so the inlined code never crosses
+from one copy to the other. Each marked `f` gets a copy `f$hw` that calls the `$hw` copies of
+the marked functions and is printed with `Prim.Hw.rtTarget`. A marked function C does not
+inline is a dispatcher: its body moves to `f$ref`, and `f` becomes
+`if (clv$hw$aes()) return f$hw(..); return f$ref(..);` (a call, not a prologue in the
+reference body, so the stack the call uses is one copy's frame and the secret-erasure
+estimate, which sees both calls, holds). The copies keep the secrecy of their original.
+Returns the module and the plan; `m` unchanged (and an empty plan) when no marked function
+exists or one of them is `@musttail`. -/
+def hwDispatch (m : Flow.Module) : Flow.Module × HwPlan := Id.run do
+  let isVec (t : VTy) : Bool := t matches .vec ..
+  let inlined (f : Func) : Bool := f.export_.isNone &&
+    (f.results.any isVec || f.paramTys.any isVec || f.alwaysInline ||
+     f.hw.any fun n => (Prim.Hw.find? n).any (·.alwaysInline))
+  let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
+  let callers : Std.HashMap String (List String) := m.funcs.foldl (fun h f =>
+    (CallGraph.callees f).eraseDups.foldl (fun h c => h.insert c (f.name :: h.getD c [])) h) {}
+  let mut marked : Std.HashSet String := {}
+  let mut todo : List String :=
+    (m.funcs.filter fun f => f.hw.any Prim.Hw.rtMember).map (·.name)
+  -- each function is expanded at most once
+  for _ in [0:m.funcs.length + 1] do
+    let mut next : List String := []
+    for n in todo do
+      if marked.contains n then continue
+      marked := marked.insert n
+      if (byName.get? n).any inlined then next := callers.getD n [] ++ next
+    if next.isEmpty then break
+    todo := next
+  if marked.isEmpty || m.funcs.any (fun f => marked.contains f.name && f.musttail) then
+    return (m, {})
+  let dispatch : Std.HashSet String :=
+    m.funcs.foldl (fun h f => if marked.contains f.name && !inlined f then h.insert f.name else h) {}
+  let toHw (c : String) := if marked.contains c then hwCopyName c else c
+  let toRef (c : String) := if dispatch.contains c then hwRefName c else c
+  let pred : Func := { name := Prim.Hw.rtPredName, params := [], results := [.bv .w8], locals := [],
+                       body := [.ret [.imm .w8 0]], alwaysInline := true }
+  let secret : Std.HashSet String := m.secretFns.foldl (·.insert ·) {}
+  let mut funcs : Array Func := #[]
+  let mut copies : Std.HashSet String := {}
+  let mut split : Std.HashSet String := {}
+  let mut dispatchers : List (String × String × String) := []
+  let mut secretFns := m.secretFns
+  for f in m.funcs do
+    if !marked.contains f.name then
+      funcs := funcs.push f
+      continue
+    let hw : Func := { f with name := hwCopyName f.name, export_ := none,
+                              body := renameCalls toHw f.body }
+    copies := copies.insert hw.name
+    let isS := isSecretFn secret f.name
+    if isS then secretFns := secretFns ++ [hw.name]
+    if !dispatch.contains f.name then
+      funcs := (funcs.push { f with body := renameCalls toRef f.body }).push hw
+      continue
+    -- the dispatcher: the parameters, the probe's answer and the results
+    let ref : Func := { f with name := hwRefName f.name, export_ := none,
+                               body := renameCalls toRef f.body }
+    if isS then secretFns := secretFns ++ [ref.name]
+    split := (split.insert ref.name).insert hw.name
+    dispatchers := dispatchers ++ [(f.name, ref.name, hw.name)]
+    let paramLocals := f.locals.filter fun l => f.params.contains l.id
+    let k0 := f.nextLocalId
+    let p : Local := { id := k0, name := "hw", ty := .bv .w8 }
+    let rs : List Local := f.results.zipIdx.map fun (t, k) => { id := k0 + 1 + k, name := s!"r{k}", ty := t }
+    let args := f.params.map Operand.local
+    let arm (callee : String) : List Inst :=
+      [.call .direct (rs.map (·.id)) callee args, .ret (rs.map (.local ·.id))]
+    let tramp : Func := { f with
+      locals := paramLocals ++ [p] ++ rs, inline_ := false, alwaysInline := false, musttail := false,
+      body := [.call .direct [p.id] Prim.Hw.rtPredName [], .ite (.local p.id) (arm hw.name) (arm ref.name)] }
+    funcs := ((funcs.push tramp).push ref).push hw
+  return ({ m with funcs := (funcs.push pred).toList, secretFns }, { copies, split, dispatchers })
+
 /-- Print a legalized module as one self-contained C11 translation unit.
 
 `.native` (`emitC`): the module must be legalized for `Target.c`; compiles with
@@ -2365,6 +2487,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   else if m.target != some .c then throw "C backend: module not legalized for target c"
   -- only what an export reaches: the unit is entered through its exports alone
   let m := dropUnreachable m
+  -- the AES group chosen at run time (SPEC-v1 §8.6): hosted native C only
+  let (m, hwPlan) := if wasm || freestanding then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !wasm && !freestanding)
   -- run-time erasure: hosted native C in one unit (`scrubMeasuredPrelude`)
   let scrubMeasured := if wasm || freestanding then {} else measuredEntries m scrubFns
@@ -2433,7 +2557,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
                      count := if count then some fidx else none,
                      trapRet := host.trapReturn, mayTrap, guarded
                      funcList := if m.funcs.any (·.musttail) then m.funcs else [],
-                     scrubFns, ditFns, scrubMeasured, scrubMarks := !scrubMeasured.isEmpty }
+                     scrubFns, ditFns, scrubMeasured, scrubMarks := !scrubMeasured.isEmpty,
+                     hw := hwPlan }
   -- structs for multi-result functions / imports
   let multi := (m.funcs.map (·.results) ++ m.imports.map (·.results)).filter (·.length ≥ 2)
   let mut structNames : List String := []
@@ -2451,7 +2576,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
     let sig ← signature cname f locals
-    let fsAttr := if freestanding then "CLV_FREESTANDING_FN " else ""
+    let fsAttr := (if freestanding then "CLV_FREESTANDING_FN " else "") ++ hwAttr hwPlan f.name
     match f.export_ with
     | some e =>
       if wasm then
@@ -2477,7 +2602,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     if guarded.contains f.name then
       -- the body of a function with a stack check (`guardName`) has its layout attributes too
       let attrs := ", ".intercalate ("unused" :: layoutAttrs f)
-      protos := protos ++ ["static " ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));"]
+      protos := protos ++ ["static " ++ hwAttr hwPlan f.name ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));"]
   let allInsts0 := m.funcs.flatMap fun f => flatInsts f.body
   let usedExt : Std.HashMap String Unit := allInsts0.foldl (fun h i => match i with
     | .call .extern _ n _ => h.insert n () | _ => h) {}
@@ -2576,11 +2701,12 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if tasksPar then tasksPrelude ++ [""] else []) ++
     (let hws := (m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.Hw.find?
      if hws.isEmpty then [] else
+       (if hwPlan.isEmpty then [] else Prim.Hw.rtPrelude) ++
        (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
        (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
        (if hws.any (!·.x86.isEmpty) then Prim.Hw.wmmInclude else []) ++
        (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++
-       Prim.Hw.report hws ++ [""])
+       Prim.Hw.report hws (rt := !hwPlan.isEmpty) ++ [""])
   let parTramps := if wasm then [] else parNames.flatMap fun c =>
     [s!"static void clv_par_{c}(void *ctx, uint64_t lo, uint64_t hi) \{ {c}((uint8_t *)ctx, lo, hi); }", ""]
   let header := header ++ extras ++ (if count then countingPrelude m else [])
@@ -2682,6 +2808,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   if host.debugFile.isSome then throw "split units: not with -g"
   if m.target != some .c then throw "C backend: module not legalized for target c"
   let m := dropUnreachable m
+  let (m, hwPlan) := if freestanding then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !freestanding)
   let guarded := stackGuarded m
   if freestanding && !guarded.isEmpty then
@@ -2720,8 +2847,8 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let mc : MCtx := { funcs, imports, datas, dataAlign, wasm := false, freestanding,
                      count := none, trapRet := false, mayTrap := {}, guarded,
                      funcList := if m.funcs.any (·.musttail) then m.funcs else [],
-                     scrubFns, ditFns }
-  let fsAttr := if freestanding then "CLV_FREESTANDING_FN " else ""
+                     scrubFns, ditFns, hw := hwPlan }
+  let fsAttr0 := if freestanding then "CLV_FREESTANDING_FN " else ""
   let isVec (t : VTy) : Bool := t matches .vec ..
   -- functions copied into every unit that calls them
   let inlineCopy (f : Func) : Bool :=
@@ -2736,6 +2863,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
     let sig ← signature cname f locals
+    let fsAttr := fsAttr0 ++ hwAttr hwPlan f.name
     let mut ps : List String := []
     match f.export_ with
     | some e =>
@@ -2758,7 +2886,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     if guarded.contains f.name then
       let attrs := ", ".intercalate ("unused" :: "visibility(\"hidden\")" ::
         (layoutAttrs f).filter (· != "always_inline"))
-      ps := ps ++ [(← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));"]
+      ps := ps ++ [hwAttr hwPlan f.name ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));"]
     protoOf := protoOf.insert f.name ps
   let tasksPar := !freestanding && m.funcs.any (·.name == "clv$sched$run")
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
@@ -2915,12 +3043,15 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
          "#error \"built with --check-elisions: compile with -DCLEVER_CHECK_ASSUMES\"",
          "#endif", ""] else []) ++
       (if parNames.isEmpty then [] else parPrelude ++ [""]) ++
+      -- a unit that declares a `$hw` copy or calls the probe has the run-time prelude
+      (if hwPlan.isEmpty || !(declared.any (fun n => hwPlan.copies.contains n || hwPlan.split.contains n) || declared.contains Prim.Hw.rtPredName)
+       then [] else Prim.Hw.rtPrelude ++ [""]) ++
       (if hws.isEmpty then [] else
         (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
         (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
         (if hws.any (!·.x86.isEmpty) then Prim.Hw.wmmInclude else []) ++
         (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++
-        Prim.Hw.report hws ++ [""])
+        Prim.Hw.report hws (rt := !hwPlan.isEmpty) ++ [""])
     let parTramps := parNames.flatMap fun c =>
       [s!"static void clv_par_{c}(void *ctx, uint64_t lo, uint64_t hi) \{ {c}((uint8_t *)ctx, lo, hi); }", ""]
     let lines := [s!"/* Clever split-unit build: unit {u} */", "#include \"shared.h\"", ""] ++ extras ++

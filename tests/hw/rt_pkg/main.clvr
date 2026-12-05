@@ -1,0 +1,63 @@
+package app
+
+// AES-128 (FIPS 197 C.1) on the intrinsics, through split units: the key schedule and the
+// block cipher are dispatchers (SPEC-v1 §8.6); prints the ciphertext as two U64 words when a
+// secret entry reached from cloned code (`encryptVia`) agrees with it.
+private inline fun rk16(rk: &Array<U8, 176>, r: U64): Vec<U8, 16> = Vec<U8, 16>.loadLe(rk, 16u64 * r)
+
+fun expand(rk: &mut Array<U8, 176>, key: &Array<U8, 16>) {
+  var w0 = key.loadLe32(0)
+  var w1 = key.loadLe32(4)
+  var w2 = key.loadLe32(8)
+  var w3 = key.loadLe32(12)
+  rk.storeLe32(0, w0)
+  rk.storeLe32(4, w1)
+  rk.storeLe32(8, w2)
+  rk.storeLe32(12, w3)
+  var rcon = 1u32
+  for (r in 1u64 until 11u64) {
+    w0 = w0 ^ aesSubWord(rotr(w3, 8)) ^ rcon
+    w1 = w1 ^ w0
+    w2 = w2 ^ w1
+    w3 = w3 ^ w2
+    rcon = (rcon << 1) ^ (0x11Bu32 & (0u32 -% (rcon >> 7)))
+    rk.storeLe32(16u64 * r, w0)
+    rk.storeLe32(16u64 * r + 4u64, w1)
+    rk.storeLe32(16u64 * r + 8u64, w2)
+    rk.storeLe32(16u64 * r + 12u64, w3)
+  }
+}
+
+fun encrypt(out: &mut Array<U8, 16>, rk: &Array<U8, 176>, inp: &Array<U8, 16>) {
+  var s = Vec<U8, 16>.loadLe(inp, 0) ^ rk16(rk, 0)
+  for (r in 1u64 until 10u64) { s = aesEncRound(s, rk16(rk, r)) }
+  aesEncLastRound(s, rk16(rk, 10)).storeLe(out, 0)
+}
+
+// A secret computation called from cloned code: `encSecret$hw` is the entry of a secret
+// computation (SPEC-v1 §9.7), and its body keeps the AES target attribute.
+@cold fun encSecret(s0: Secret<Vec<U8, 16>>, rk: &Array<Secret<U8>, 176>): Secret<Vec<U8, 16>> {
+  var s = s0 ^ Vec<U8, 16>.loadLe(rk, 0)
+  for (r in 1u64 until 10u64) { s = aesEncRound(s, Vec<U8, 16>.loadLe(rk, 16u64 * r)) }
+  aesEncLastRound(s, Vec<U8, 16>.loadLe(rk, 160))
+}
+
+fun encryptVia(out: &mut Array<U8, 16>, rk: &Array<U8, 176>, inp: &Array<U8, 16>): Bool {
+  declassify(encSecret(Vec<U8, 16>.loadLe(inp, 0), rk)).storeLe(out, 0)
+  aesHardware()
+}
+
+fun main(io: Io) {
+  var key: Array<U8, 16> = [0; 16]
+  var pt: Array<U8, 16> = [0; 16]
+  for (i in 0u64 until 16u64) { key[i] = i.truncU8(); pt[i] = (17u64 * i).truncU8() }
+  var rk: Array<U8, 176> = [0; 176]
+  expand(rk, key)
+  var ct: Array<U8, 16> = [0; 16]
+  encrypt(ct, rk, pt)
+  var ct2: Array<U8, 16> = [0; 16]
+  encryptVia(ct2, rk, pt)
+  val same = ct.loadBe64(0) == ct2.loadBe64(0) && ct.loadBe64(8) == ct2.loadBe64(8)
+  io.out.printU64(if (same) ct.loadBe64(0) else 0u64)
+  io.out.printU64(if (same) ct.loadBe64(8) else 0u64)
+}

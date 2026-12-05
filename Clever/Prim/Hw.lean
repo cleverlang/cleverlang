@@ -469,22 +469,131 @@ def selectArm (i : Intrinsic) (arm : Arm → List String) (otherwise : List Stri
   (i.arms.zipIdx.flatMap fun (a, k) => s!"{if k == 0 then "#if" else "#elif"} {a.cond}" :: arm a) ++
   ["#else"] ++ otherwise ++ ["#endif"]
 
+/-! ### Selection at run time (§8.6)
+
+A C build without the feature macros (a release build for `linux-arm64` or `linux-x86_64`, which
+names no CPU) would take every reference body. For the AES rounds and the carry-less multiply
+(and `aesHardware`) the C backend instead prints two versions of the code that reaches them:
+the functions as always, and a copy of each, `f$hw`, compiled for the instructions with a
+`target` attribute (`CLV_HW_TARGET_AES`). The first function on the way up that C does not
+inline (`gcmSeal`, say) becomes a dispatcher that tests `clv_hw_aes()` once and calls `f$hw` or
+`f$ref` (`Backend.C.hwDispatch`). The test is a load and a branch on a per-unit cache of one
+probe of the CPU (`cpuid` leaf 1 on x86-64, `getauxval(AT_HWCAP)` on Linux AArch64; every
+Apple arm64 CPU has AES and PMULL), so it depends on the CPU alone, never on data.
+
+The same C still serves every build: with the feature macros (`-mcpu=native`, macOS arm64)
+`CLV_HW_RT_AES` is not defined, `clv_hw_aes()` is `0` and the dispatcher always calls `f$ref`,
+which is the code of before; `-DCLEVER_NO_HW` forces the reference bodies as before;
+`-DCLEVER_HW_DETECT=0` or `=1` replaces the probe's answer (tests: both copies on one CPU).
+`--freestanding` and wasm get none of this. -/
+
+/-- The intrinsics chosen at run time: one group, the instructions AES-GCM needs. -/
+def rtNames : List String :=
+  ["clmulLo", "clmulHi", "aesEncRound", "aesEncLastRound", "aesDecRound", "aesDecLastRound",
+   "aesInvMixColumns", "aesSubWord", "aesEncRound4", "aesEncLastRound4", "aesHardware"]
+
+def rtMember (n : String) : Bool := rtNames.contains n
+
+/-- The Flow function that answers whether the CPU has the group (`bv 8`, 0 or 1): its
+reference body returns 0; the C printer prints `clv_hw_aes()`. -/
+def rtPredName : String := "clv$hw$aes"
+
+/-- The attribute of every `$hw` copy. -/
+def rtTarget : String := "CLV_HW_TARGET_AES"
+
+/-- File-level lines of a unit with `$hw` copies, before the includes and the report: whether
+the group is chosen at run time, the target attribute, and the probe. -/
+def rtPrelude : List String := [
+  "/* AES and carry-less multiply chosen at run time (SPEC-v1 §8.6): where the build names no",
+  "   CPU with them, the code that reaches them is printed twice and `clv_hw_aes()` picks the",
+  "   copy compiled for the instructions or the reference, once per call of the dispatcher.",
+  "   -DCLEVER_NO_HW forces the reference; -DCLEVER_HW_DETECT=0|1 replaces the probe. */",
+  "#if !defined(CLEVER_NO_HW) && !defined(__ARM_FEATURE_AES) && !(defined(__AES__) && defined(__PCLMUL__)) && \\",
+  "    (defined(__clang__) || defined(__GNUC__)) && \\",
+  "    (defined(__x86_64__) || (defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))))",
+  "#define CLV_HW_RT_AES 1",
+  "#endif",
+  "#if defined(CLV_HW_RT_AES) && defined(__x86_64__)",
+  "#include <wmmintrin.h>",
+  "#include <cpuid.h>",
+  "#define CLV_HW_TARGET_AES __attribute__((target(\"aes,pclmul\")))",
+  "#elif defined(CLV_HW_RT_AES)",
+  "#include <arm_neon.h>",
+  "#if defined(__linux__)",
+  "#include <sys/auxv.h>",
+  "#endif",
+  "#if defined(__clang__)",
+  "#define CLV_HW_TARGET_AES __attribute__((target(\"aes\")))",
+  "#else",
+  "#define CLV_HW_TARGET_AES __attribute__((target(\"+crypto\")))",
+  "#endif",
+  "#else",
+  "#define CLV_HW_TARGET_AES",
+  "#endif",
+  "#if defined(CLV_HW_RT_AES)",
+  "#define CLV_HW_SPLIT __attribute__((noinline))",
+  "#else",
+  "#define CLV_HW_SPLIT",
+  "#endif",
+  "#if defined(CLV_HW_RT_AES)",
+  "static int clv_hw_aes_s; /* 0: not probed, 1: absent, 2: present */",
+  "static __attribute__((noinline, cold)) int clv_hw_aes_probe(void) {",
+  "#if defined(CLEVER_HW_DETECT)",
+  "  int ok = (CLEVER_HW_DETECT) != 0;",
+  "#elif defined(__x86_64__)",
+  "  unsigned a = 0, b = 0, c = 0, d = 0;",
+  "  int ok = __get_cpuid(1, &a, &b, &c, &d) && (c >> 25 & 1u) && (c >> 1 & 1u); /* AES, PCLMULQDQ */",
+  "#elif defined(__APPLE__)",
+  "  int ok = 1; /* every Apple arm64 CPU */",
+  "#else",
+  "  unsigned long h = getauxval(16 /* AT_HWCAP */);",
+  "  int ok = (h >> 3 & 1u) && (h >> 4 & 1u); /* HWCAP_AES, HWCAP_PMULL */",
+  "#endif",
+  "  __atomic_store_n(&clv_hw_aes_s, ok ? 2 : 1, __ATOMIC_RELAXED);",
+  "  return ok;",
+  "}",
+  "static inline __attribute__((always_inline, unused)) int clv_hw_aes(void) {",
+  "  int s = __atomic_load_n(&clv_hw_aes_s, __ATOMIC_RELAXED);",
+  "  return __builtin_expect(s != 0, 1) ? s == 2 : clv_hw_aes_probe();",
+  "}",
+  "#else",
+  "#define clv_hw_aes() 0",
+  "#endif"]
+
+/-- The body of an intrinsic's `$hw` copy: the Arm or the x86 arm where the group is chosen at
+run time (the feature macros are not defined there; the `target` attribute enables the
+instructions), else what `selectArm` prints. -/
+def selectRt (i : Intrinsic) (arm : Arm → List String) (otherwise : List String) : List String :=
+  let x86 := match i.x86.head? with
+    | some a => "#elif defined(CLV_HW_RT_AES) && defined(__x86_64__)" :: arm a
+    | none => []
+  match i.arms.head? with
+  | some a0 => ["#if defined(CLV_HW_RT_AES) && defined(__aarch64__)"] ++ arm a0 ++ x86 ++
+      ["#else"] ++ selectArm i arm otherwise ++ ["#endif"]
+  | none => selectArm i arm otherwise
+
 /-- File-level lines for the intrinsics a module uses: under `-DCLEVER_HW_REPORT` the build
 log says which arm each one took (§8.4). -/
-def report (used : List Intrinsic) : List String :=
+def report (used : List Intrinsic) (rt : Bool := false) : List String :=
   if used.isEmpty then [] else
   ["#if defined(CLEVER_HW_REPORT)"] ++
   used.flatMap (fun i =>
+    (if rt && rtMember i.name then
+      ["#if defined(CLV_HW_RT_AES)",
+       (let us := ", ".intercalate (i.arms.flatMap (·.uses))
+        s!"#pragma message(\"clever hw: {i.name}: chosen at run time{if us.isEmpty then "" else s!" ({us} or the reference body)"}\")"),
+       "#else"] else []) ++
     selectArm i
       (fun a => [s!"#pragma message(\"clever hw: {i.name}: instructions ({", ".intercalate a.uses})\")"])
-      [s!"#pragma message(\"clever hw: {i.name}: reference body\")"]) ++
+      [s!"#pragma message(\"clever hw: {i.name}: reference body\")"] ++
+    (if rt && rtMember i.name then ["#endif"] else [])) ++
   ["#endif"]
 
 /-- The trust report line of an intrinsic (§12). -/
 def trustLine (i : Intrinsic) : String :=
   if i.query then
     let arms := " or ".intercalate (i.arms.map (·.features))
-    s!"assumed     intrinsic {i.name}: a build-time query, true under {arms} and false in its reference body in Clever/Prelude/hw.clvr (interpreter, Lean model, wasm, -DCLEVER_NO_HW), so proofs and the interpreter cover the false case only (tested by tests/hw/run.sh)"
+    s!"assumed     intrinsic {i.name}: a query of the build, or of the CPU at run time where the AES group is chosen at run time (SPEC-v1 §8.6), true under {arms} or when the CPU has the instructions, and false in its reference body in Clever/Prelude/hw.clvr (interpreter, Lean model, wasm, -DCLEVER_NO_HW), so proofs and the interpreter cover the false case only (tested by tests/hw/run.sh)"
   else
   let arms := " or ".intercalate (i.arms.map fun a => s!"{", ".intercalate a.uses} (under {a.features})")
   s!"assumed     intrinsic {i.name}: {arms} compute its reference body in Clever/Prelude/hw.clvr (tested by tests/hw/run.sh)"

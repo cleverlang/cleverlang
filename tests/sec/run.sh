@@ -175,6 +175,15 @@ if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
     rows=$(grep -cE ' PASS$' "$OUT/verify-bin.txt" || true)
     echo "ok   $src: PASS ($rows function x level rows)"
   done
+  # the run-time choice of SPEC-v1 §8.6 (a C compiler that names no AES): the dispatchers
+  # branch only on the CPU probe, and both copies are checked as functions of their own
+  printf '#!/bin/sh\nexec clang -march=armv8-a "$@"\n' > "$OUT/cc-rt"; chmod +x "$OUT/cc-rt"
+  for src in lib/crypto/aes.clvr tests/cases/sec_hw.clvr; do
+    CC=$OUT/cc-rt "$CLEVER" secrets "$src" --verify-bin --opt O1,O2,O3,Os > "$OUT/verify-bin.txt" \
+      || { echo "FAIL clever secrets $src --verify-bin (run-time choice):"; cat "$OUT/verify-bin.txt"; exit 1; }
+    grep -qE '\$hw +-O' "$OUT/verify-bin.txt" || { echo "FAIL $src: no \$hw copy was checked"; cat "$OUT/verify-bin.txt"; exit 1; }
+    echo "ok   $src, no CPU named: PASS ($(grep -cE ' PASS$' "$OUT/verify-bin.txt") rows, $(grep -cE '\$(hw|ref) ' "$OUT/verify-bin.txt") of them copies)"
+  done
   "$CLEVER" secrets lib/crypto/x25519.clvr --verify-bin --dit --json > "$OUT/verify-bin.json"
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["verify_bin"]; assert d["verdict"]=="PASS" and d["dit"]; fs=[f for x in d["files"] for f in x["functions"] if f["entry"]]; assert fs and all(f["wrapper"]["sets_dit"] and f["wrapper"]["calls_stack_scrub"] for f in fs), fs; print(f"ok   --json --dit: {len(fs)} entries set DIT and call the scrub")' "$OUT/verify-bin.json"
   # it must fail where it should: a division in secret code, and the barriers stripped

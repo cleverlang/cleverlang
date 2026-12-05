@@ -20,7 +20,11 @@ import Clever.Pkg.Load
      public, so it is listed as one. A forward conditional branch in a function whose every
      parameter is secret has nothing public to test (the checker allows `if` only on public
      values): a FAIL. In a function with public parameters it is listed, not judged — this
-     tool cannot tell which register a branch tests;
+     tool cannot tell which register a branch tests. Two kinds of forward branch test public
+     values by construction and are counted apart: the stack protector's (to a block that
+     calls `__stack_chk_fail`) and a dispatcher's of the run-time group (SPEC-v1 §8.6: to a
+     block whose first call is `clv_hw_aes_probe` or one of the dispatcher's two copies,
+     which are themselves checked as functions of their own);
    * **barriers**: the `ctBool` value barriers clang still has (`InlineAsm Start`); a function
      for which the checker inserted barriers but whose code has none is a FAIL;
    * **erasure**: the wrapper of every entry of a secret computation must call
@@ -110,6 +114,9 @@ structure Counts where
   /-- Forward branches to a block that calls `__stack_chk_fail`: the stack protector's
   comparison of the canary (public), not the program's. -/
   stackChk : Nat := 0
+  /-- Forward branches of a dispatcher (SPEC-v1 §8.6) to a block whose first call is the CPU
+  probe or one of the dispatcher's two copies: the choice tests the CPU, not the data. -/
+  cpu : Nat := 0
   divs : List String := []
   barriers : Nat := 0
   selects : Nat := 0
@@ -117,7 +124,20 @@ structure Counts where
   ditSet : Bool := false
   deriving Inhabited
 
-def count (f : AsmFn) : Counts := Id.run do
+def strip_ (s : String) : String := if s.startsWith "_" then (s.drop 1).toString else s
+
+/-- The target of the first call or jump at or after instruction `k` (none if a conditional
+branch or a return comes first). -/
+def firstCall (f : AsmFn) (k : Nat) : Option String := Id.run do
+  for j in [k:f.insts.size] do
+    let i := f.insts[j]!
+    let m := mnemonic i
+    if m == "bl" || m == "b" then return some (strip_ (lastOperand i))
+    if isCondBranch m || m == "ret" || m == "br" || m == "blr" then return none
+  return none
+
+/-- `cpuTargets`: for a dispatcher, the probe and its copies (`Backend.C.HwPlan`). -/
+def count (f : AsmFn) (cpuTargets : List String := []) : Counts := Id.run do
   let mut c : Counts := {}
   for (i, k) in f.insts.toList.zipIdx do
     if i == "#barrier" then c := { c with barriers := c.barriers + 1 }; continue
@@ -137,11 +157,10 @@ def count (f : AsmFn) : Counts := Id.run do
         if at_ ≤ k then c := { c with backEdges := c.backEdges + 1 }
         else if (f.insts[at_]?.any fun j => mnemonic j == "bl" &&
             (lastOperand j).endsWith "stack_chk_fail") then c := { c with stackChk := c.stackChk + 1 }
+        else if (firstCall f at_).any cpuTargets.contains then c := { c with cpu := c.cpu + 1 }
         else c := { c with forward := c.forward ++ [i] }
       | none => c := { c with forward := c.forward ++ [i] }
   return c
-
-def strip_ (s : String) : String := if s.startsWith "_" then (s.drop 1).toString else s
 
 /-- The C symbol of each Flow function, read from the generated C: each definition follows
 `/* Flow function NAME */`. -/
@@ -184,7 +203,7 @@ def Row.json (r : Row) : String :=
     | none => ""
   s!"\{\"function\": {esc r.fn}, \"opt\": {esc r.level}, \"symbol\": {esc r.sym}, \"entry\": {r.entry}, " ++
   s!"\"all_parameters_secret\": {r.allSecret}, \"instructions\": {r.c.insts}, " ++
-  s!"\"conditional_branches\": {r.c.backEdges + r.c.forward.length + r.c.stackChk}, \"loop_back_edges\": {r.c.backEdges}, \"stack_protector_checks\": {r.c.stackChk}, " ++
+  s!"\"conditional_branches\": {r.c.backEdges + r.c.forward.length + r.c.stackChk + r.c.cpu}, \"loop_back_edges\": {r.c.backEdges}, \"stack_protector_checks\": {r.c.stackChk}, \"cpu_dispatch\": {r.c.cpu}, " ++
   s!"\"forward_branches\": [{", ".intercalate (r.c.forward.map esc)}], \"divisions\": [{", ".intercalate (r.c.divs.map esc)}], " ++
   s!"\"barriers\": {r.c.barriers}, \"checker_barriers\": {r.wantBarriers}, \"selects\": {r.c.selects}{w}, " ++
   s!"\"verdict\": {esc (if r.fails.isEmpty then "PASS" else "FAIL")}, \"failures\": [{", ".intercalate (r.fails.map esc)}]}"
@@ -232,8 +251,19 @@ def verifyFile (file : String) (levels : List String) (dit json : Bool) (outDir 
   -- the C comments name each function with every character outside [A-Za-z0-9_] as `_`
   let syms0 := cSymbols c
   let key (n : String) : String := Backend.C.commentSafe n
+  -- the module as the C printer has it: with the copies of the run-time group (§8.6)
+  let (m, plan) := Backend.C.hwDispatch (Backend.C.dropUnreachable m)
   let syms : Std.HashMap String String := m.funcs.foldl (fun h f =>
     match syms0.get? (key f.name) with | some s => h.insert f.name s | none => h) {}
+  -- a copy is judged as the function it copies
+  let source (n : String) : String :=
+    match plan.dispatchers.find? (fun (_, r, h) => r == n || h == n) with
+    | some (d, _, _) => d
+    | none => if plan.copies.contains n then (n.dropEnd "$hw".length).toString else n
+  let cpuTargets (n : String) : List String :=
+    match plan.dispatchers.find? (·.1 == n) with
+    | some (_, r, h) => "clv_hw_aes_probe" :: ([r, h].filterMap syms.get?)
+    | none => []
   let secret := (m.secretFns ++ (reps.filter fun r => !r.secretParams.isEmpty || r.secretResult).map (·.name)).eraseDups
   let present := secret.filter syms.contains
   let mut notes : List String := []
@@ -260,7 +290,7 @@ def verifyFile (file : String) (levels : List String) (dit json : Bool) (outDir 
       let entry := sym.startsWith "clv_s_"
       let wsym := if entry then (sym.drop "clv_s_".length).toString else sym
       let some af := fns.get? sym | continue
-      let k := count af
+      let k := count af (cpuTargets fn)
       -- the wrapper of an entry that is not exported may be inlined into its public caller:
       -- then the caller is the function that calls both the body and the erasure
       let w := if !entry then none else match fns.get? wsym with
@@ -268,8 +298,8 @@ def verifyFile (file : String) (levels : List String) (dit json : Bool) (outDir 
         | none => (fns.toList.find? fun (_, f) =>
             let k := count f
             k.calls.any (strip_ · == sym) && k.calls.any (strip_ · == "clv_stack_scrub")).map (count ·.2)
-      let cf := core0.funcs.find? (·.name == fn)
-      let rep := reps.find? (·.name == fn)
+      let cf := core0.funcs.find? (·.name == source fn)
+      let rep := reps.find? (·.name == source fn)
       let nParams := (cf.map (·.params.length)).getD 0
       -- every input secret: every parameter labelled, and none with a public length (a slice)
       let allSecret := nParams > 0 && (rep.map (·.secretParams.length)).getD 0 == nParams &&
@@ -293,12 +323,12 @@ def verifyFile (file : String) (levels : List String) (dit json : Bool) (outDir 
 def table (rows : List Row) : List String :=
   let pad (s : String) (n : Nat) : String := s ++ String.ofList (List.replicate (n - s.length) ' ')
   let w := (rows.map (·.fn.length)).foldl max 8
-  [s!"  {pad "function" w}  opt  insts  branches(back/fwd/ssp)  div  barriers(code/checker)  csel  erasure  verdict"] ++
+  [s!"  {pad "function" w}  opt  insts  branches(back/fwd/ssp/cpu)  div  barriers(code/checker)  csel  erasure  verdict"] ++
   rows.map fun r =>
     let er := match r.wrapper with
       | some wc => if wc.calls.any (strip_ · == "clv_stack_scrub") then (if wc.ditSet then "scrub+dit" else "scrub") else "MISSING"
       | none => if r.entry then "MISSING" else "-"
-    s!"  {pad r.fn w}  {pad r.level 3}  {pad (toString r.c.insts) 5}  {pad s!"{r.c.backEdges + r.c.forward.length + r.c.stackChk} ({r.c.backEdges}/{r.c.forward.length}/{r.c.stackChk})" 22}  {pad (toString r.c.divs.length) 3}  {pad s!"{r.c.barriers}/{r.wantBarriers}" 22}  {pad (toString r.c.selects) 4}  {pad er 7}  {if r.fails.isEmpty then "PASS" else "FAIL"}" ++
+    s!"  {pad r.fn w}  {pad r.level 3}  {pad (toString r.c.insts) 5}  {pad s!"{r.c.backEdges + r.c.forward.length + r.c.stackChk + r.c.cpu} ({r.c.backEdges}/{r.c.forward.length}/{r.c.stackChk}/{r.c.cpu})" 26}  {pad (toString r.c.divs.length) 3}  {pad s!"{r.c.barriers}/{r.wantBarriers}" 22}  {pad (toString r.c.selects) 4}  {pad er 7}  {if r.fails.isEmpty then "PASS" else "FAIL"}" ++
     String.join (r.fails.map fun f => s!"\n      FAIL: {f}")
 
 /-- `clever secrets PATH --verify-bin ...`. -/
@@ -326,7 +356,7 @@ def cmd (path : String) (levels : List String) (dit json : Bool) (strip : Bool :
       else
         for l in table rows do IO.println l
       for n in notes do IO.println s!"  FAIL: {n}"
-    IO.println s!"verdict: {if fails == 0 then "PASS" else s!"FAIL ({fails})"} — AArch64 code from {(← IO.getEnv "CC").getD "clang"} at {", ".intercalate levels}; back = loop back edges (the checker's public loop bounds), fwd = other forward branches (a FAIL where every parameter is secret, listed otherwise), ssp = the stack protector's canary check"
+    IO.println s!"verdict: {if fails == 0 then "PASS" else s!"FAIL ({fails})"} — AArch64 code from {(← IO.getEnv "CC").getD "clang"} at {", ".intercalate levels}; back = loop back edges (the checker's public loop bounds), fwd = other forward branches (a FAIL where every parameter is secret, listed otherwise), ssp = the stack protector's canary check, cpu = a dispatcher's choice of copy by the CPU probe (SPEC-v1 §8.6)"
   return (if fails == 0 then 0 else 1)
 
 end Clever.Sec.VerifyBin
