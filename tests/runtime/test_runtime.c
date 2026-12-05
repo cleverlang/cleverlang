@@ -47,6 +47,8 @@ extern uint64_t clever_fs_mkdir(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_remove(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_t *name, uint64_t m);
 extern uint64_t clever_fs_open_dir(uint8_t *fs, uint8_t *p, uint64_t n);
+extern uint64_t clever_fs_scan_unlink(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n, uint64_t dir);
+extern uint64_t clever_fs_move_to(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *to, uint8_t *q, uint64_t m);
 
 extern uint64_t clever_net_connect(uint8_t *net, uint8_t *host, uint64_t n, uint64_t port);
 extern uint64_t clever_net_connect_timeout(uint8_t *net, uint8_t *host, uint64_t n, uint64_t port, uint64_t ms);
@@ -183,6 +185,46 @@ static void test_symlink_sandbox(void) {
   assert(clever_fs_is_dir(fs, (uint8_t *)"sym_abs_dir", 11) == 0);
   assert(clever_fs_mtime(fs, (uint8_t *)"sym_abs_file", 12) == CLV_FAIL);
   assert(clever_fs_mtime(fs, (uint8_t *)"sym_abs_dir/secret.txt", 22) == CLV_FAIL);
+
+  /* scanUnlink: one name, never through a link, a link itself never what it points to */
+  assert(clever_fs_scan_unlink(fs, 0, (uint8_t *)"sym_abs_dir/secret.txt", 22, 0) == CLV_FAIL);
+  assert(clever_fs_scan_unlink(fs, 0, (uint8_t *)"sym_abs_dir", 11, 1) == CLV_FAIL);
+  assert(clever_fs_scan_unlink(fs, 0, (uint8_t *)"..", 2, 1) == CLV_FAIL);
+  assert(clever_fs_scan_unlink(fs, 0, (uint8_t *)"empty_dir", 9, 0) == CLV_FAIL);
+  assert(clever_fs_scan_unlink(fs, 0, (uint8_t *)"sym_abs_dir", 11, 0) == 0);
+  snprintf(path, sizeof path, "%s/secret.txt", outside);
+  assert(access(path, F_OK) == 0);
+  snprintf(path, sizeof path, "%s/sym_abs_dir", root);
+  assert(symlink(outside, path) == 0);
+  {
+    uint8_t ro[24] = {0};
+    ro[8] = 1;
+    assert(clever_fs_scan_unlink(ro, 0, (uint8_t *)"inside.txt", 10, 0) == CLV_FAIL);
+  }
+
+  /* moveTo: from a path below the view (never through a link) to one name in another view's
+   * folder, never replacing, both views writable */
+  {
+    uint8_t box[24] = {0};
+    assert(clever_fs_mkdir(fs, (uint8_t *)"box", 3) == 0);
+    uint64_t bd = clever_fs_open_dir(fs, (uint8_t *)"box", 3);
+    assert(bd != CLV_FAIL);
+    memcpy(box, &bd, 8);
+    assert(clever_fs_move_to(fs, (uint8_t *)"sym_abs_dir/secret.txt", 22, box, (uint8_t *)"s", 1) == CLV_FAIL);
+    assert(clever_fs_move_to(fs, (uint8_t *)"inside.txt", 10, box, (uint8_t *)"../x", 4) == CLV_FAIL);
+    assert(clever_fs_move_to(fs, (uint8_t *)"inside.txt", 10, box, (uint8_t *)"..", 2) == CLV_FAIL);
+    box[8] = 1;
+    assert(clever_fs_move_to(fs, (uint8_t *)"inside.txt", 10, box, (uint8_t *)"in", 2) == CLV_FAIL);
+    box[8] = 0;
+    assert(clever_fs_move_to(fs, (uint8_t *)"sym_abs_file", 12, box, (uint8_t *)"link", 4) == 0);
+    snprintf(path, sizeof path, "%s/box/link", root);
+    struct stat lst;
+    assert(lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode));
+    snprintf(path, sizeof path, "%s/secret.txt", outside);
+    assert(access(path, F_OK) == 0);
+    assert(clever_fs_move_to(fs, (uint8_t *)"sym_rel_file", 12, box, (uint8_t *)"link", 4) == CLV_FAIL - 1);
+    assert(clever_fs_move_to(box, (uint8_t *)"link", 4, fs, (uint8_t *)"sym_abs_file", 12) == 0);
+  }
   uint8_t namebuf[64];
   assert(clever_fs_entry(fs, (uint8_t *)"sym_abs_dir", 11, 0, namebuf, sizeof namebuf) == CLV_FAIL);
   assert(clever_fs_entry(fs, (uint8_t *)"sym_rel_dir", 11, 0, namebuf, sizeof namebuf) == CLV_FAIL);

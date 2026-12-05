@@ -438,7 +438,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return (⟨prog.decls ++ pre.decls⟩, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 21). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 22). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -1705,7 +1705,7 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
 /-- `runtime/clever_io.c`: the C host of the standard capabilities. Lake does not track
-`include_str`: change this comment when the file changes (rev 9). -/
+`include_str`: change this comment when the file changes (rev 14). -/
 def ioRuntimeC : String := include_str "../runtime/clever_io.c"
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
@@ -1740,6 +1740,7 @@ def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps :
     | none => []
   pure (sb ++ ["", "/* clever c --exe (SPEC-v3 §4.5): the process entry point */",
     "int main(int argc, char **argv) {"] ++ (if sandbox.isSome then ["  clv_install_sandbox();"] else []) ++
+    ["  clv_install_trap_report();"] ++
     ["  clv_io_argc = argc - 1;", "  clv_io_argv = argv + 1;"] ++ decls ++
     (if status then [s!"  int clv_status = (int)clever_main({", ".intercalate names});", "  fflush(stdout);", "  return clv_status;", "}", ""]
      else [s!"  clever_main({", ".intercalate names});", "  fflush(stdout);", "  return 0;", "}", ""]))

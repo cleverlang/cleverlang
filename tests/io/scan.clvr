@@ -1,0 +1,116 @@
+// SPEC-v3 §4.4: listings and moves. `scan` prints the tree below its view, each folder's
+// entries in name order (a listing's own order is the host's), as `path kind length` (kind 1
+// a file, 2 a folder); then what `Out.term` and `In.raw` answer when neither is a terminal;
+// then moves a file into the folder of another view (`Fs.moveTo`: a taken name is fsFail - 1,
+// a read-only view fails) and removes entries by name in an open folder (`Fs.scanUnlink`: the
+// kind must match, a path with `/` fails). The tree left is scan.tree.
+
+fun ld16(b: &Bytes, k: U64): U64 = b[k].toU64() | (b[k + 1].toU64() << 8)
+fun ld64(b: &Bytes, k: U64): U64 {
+  var v = 0u64
+  for (j in 0u64 until 8u64) { v = v | (b[k + j].toU64() << (8u64 * j)) }
+  v
+}
+
+// name order, byte by byte
+fun less(a: &Bytes, b: &Bytes): Bool {
+  val n = if (a.len < b.len) a.len else b.len
+  var r = 2u64
+  for (k in 0u64 until n) {
+    if (r == 2u64) { if (a[k] < b[k]) { r = 1u64 } else if (a[k] > b[k]) { r = 0u64 } }
+  }
+  if (r == 2u64) a.len < b.len else r == 1u64
+}
+
+// the entries of the folder of listing `h`, in name order, and below each folder its entries
+partial fun tree(fs: &mut Fs, out: &mut Out, h: U64, prefix: &Bytes) {
+  var buf = Bytes.zeros(4096)
+  var recs = Bytes()        // the folder's records, back to back
+  var at = Buf<U64>()       // where each starts
+  var more = true
+  while (more) {
+    val n = fs.scanRead(h, buf)
+    if (n == 0u64 || n == fsFail) { more = false } else {
+      var k = 0u64
+      while (k + 43u64 <= n) {
+        val nl = ld16(buf, k + 1u64)
+        at.push(recs.len)
+        recs.append(buf.sub(k, 43u64 + nl))
+        k = k + 43u64 + nl
+      }
+    }
+  }
+  // selection sort by name
+  for (i in 0u64 until at.len) {
+    var m = i
+    for (j in i + 1u64 until at.len) {
+      if (less(recs.sub(at[j] + 43u64, ld16(recs, at[j] + 1u64)), recs.sub(at[m] + 43u64, ld16(recs, at[m] + 1u64)))) { m = j }
+    }
+    at.swap(i, m)
+  }
+  for (i in 0u64 until at.len) {
+    val r = at[i]
+    val kind = recs[r]
+    var name = Bytes()
+    name.append(recs.sub(r + 43u64, ld16(recs, r + 1u64)))
+    var line = Bytes()
+    line.append(prefix)
+    line.append(name)
+    line.push(32u8)
+    line.append(if (kind == 2u8) b"2 " else b"1 ")
+    out.write(line)
+    out.printU64(if (kind == 2u8) 0u64 else ld64(recs, r + 19u64))
+    if (kind == 2u8) {
+      val c = fs.scanOpen(h, name)
+      var p = Bytes()
+      p.append(prefix)
+      p.append(name)
+      p.push(47u8)
+      if (c != fsFail) {
+        tree(fs, out, c, p)
+        fs.scanClose(c)
+      }
+    }
+  }
+}
+
+fun say(out: &mut Out, what: &Bytes, v: U64) {
+  out.write(what)
+  out.write(b" ")
+  if (v == fsFail) { out.println(b"fail") }
+  else if (v == fsFail - 1u64) { out.println(b"taken") }
+  else { out.printU64(v) }
+}
+
+partial fun main(io: Io) {
+  val (out0, err, inp0, fs0, clock, rng, net, args) = io
+  var out = out0
+  var inp = inp0
+  val (f1, rest) = fs0.split()
+  val (f2, f3) = rest.split()
+  var fs = f1
+  var docs = f2.under(b"docs")
+  var ro = f3.readOnly()
+  val h = fs.scanOpen(0u64, b".")
+  tree(fs, out, h, b"")
+  say(out, b"close", fs.scanClose(h))
+  say(out, b"close again", fs.scanClose(h))
+  val t = out.term()
+  say(out, b"term", t)
+  say(out, b"raw", inp.raw(1u64))
+  say(out, b"move to a taken name", fs.moveTo(b"a.txt", docs, b"one"))
+  say(out, b"move from a read-only view", ro.moveTo(b"a.txt", docs, b"moved"))
+  say(out, b"move", fs.moveTo(b"a.txt", docs, b"moved"))
+  say(out, b"move what is gone", fs.moveTo(b"a.txt", docs, b"again"))
+  val d = fs.scanOpen(0u64, b"docs")
+  say(out, b"unlink a path", fs.scanUnlink(0u64, b"docs/two", 0u64))
+  say(out, b"unlink in a read-only view", ro.scanUnlink(0u64, b"a.txt", 0u64))
+  say(out, b"unlink a file as a folder", fs.scanUnlink(d, b"two", 1u64))
+  say(out, b"unlink", fs.scanUnlink(d, b"two", 0u64))
+  say(out, b"unlink again", fs.scanUnlink(d, b"two", 0u64))
+  say(out, b"unlink a full folder", fs.scanUnlink(0u64, b"docs", 1u64))
+  fs.scanClose(d)
+  val h2 = fs.scanOpen(0u64, b".")
+  tree(fs, out, h2, b"")
+  fs.scanClose(h2)
+}

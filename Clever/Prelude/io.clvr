@@ -30,6 +30,8 @@ fun ioDigits(x: U64): U64 {
   n
 }
 
+// the model's output is not a terminal
+fun OutLog.term(&mut this): U64 = 0u64
 fun OutLog.write(&mut this, b: &Bytes) {
   this = OutLog(this.stream, this.bytes +% b.len, this.lines)
 }
@@ -51,6 +53,8 @@ cap class Out models OutLog {
   // `x` in decimal and a line break
   @symbol("clever_io_print_u64")
   extern fun printU64(&mut this, x: U64)
+  // the terminal this stream writes to: rows << 32 | columns, or 0 when it is not a terminal
+  extern fun term(&mut this): U64 = "clever_io_term"
 }
 
 // ---- input ----------------------------------------------------------------------------
@@ -62,6 +66,8 @@ pure extern fun ioInput(stream: U64, pos: U64): U64
 // an input stream (0 standard input), and how many bytes were read from it
 data InPos(val stream: U64, val pos: U64)
 
+// the model's input is not a terminal
+fun InPos.raw(&mut this, on: U64): U64 = 0xffffffffffffffffu64
 fun InPos.readByte(&mut this): U64 {
   val b = ioInput(this.stream, this.pos)
   if (b < 256) { this = InPos(this.stream, this.pos + 1) }
@@ -95,6 +101,9 @@ cap class In models InPos {
   // standard input as a stream: `buf` filled from it, as far as the input goes; how many
   // bytes (0 at the end)
   extern fun read(&mut this, buf: &mut Bytes): U64 = "clever_io_read"
+  // `on` != 0: keys arrive one at a time, unechoed (a terminal's raw mode); 0: as before.
+  // Restored at exit. fsFail when the input is not a terminal.
+  extern fun raw(&mut this, on: U64): U64 = "clever_io_raw"
 }
 
 // ---- time and randomness ----------------------------------------------------------------
@@ -239,6 +248,11 @@ fun FsAt.mkdir(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.remove(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.entry(&mut this, path: &Bytes, k: U64, name: &mut Bytes): U64 = this.answerInto(name)
 fun FsAt.openDir(&mut this, path: &Bytes): U64 = this.answer()
+fun FsAt.scanOpen(&mut this, h: U64, name: &Bytes): U64 = this.answer()
+fun FsAt.scanRead(&mut this, h: U64, buf: &mut Bytes): U64 = this.answerInto(buf)
+fun FsAt.scanClose(&mut this, h: U64): U64 = this.answer()
+fun FsAt.scanUnlink(&mut this, h: U64, name: &Bytes, dir: U64): U64 = this.answer()
+fun FsAt.moveTo(&mut this, from: &Bytes, to: &mut FsAt, name: &Bytes): U64 = this.answer()
 fun FsAt.readAt(&mut this, h: U64, off: U64, buf: &mut Bytes): U64 = this.answerInto(buf)
 fun FsAt.writeAt(&mut this, h: U64, off: U64, src: &Bytes): U64 = this.answer()
 fun FsAt.seek(&mut this, h: U64, off: U64): U64 = this.answer()
@@ -295,6 +309,26 @@ cap class Fs models FsAt {
   extern fun entry(&mut this, path: &Bytes, k: U64, name: &mut Bytes): U64 = "clever_fs_entry"
   // a directory's handle (fsFail: not a directory); what `under` is built on
   extern fun openDir(&mut this, path: &Bytes): U64 = "clever_fs_open_dir"
+  // directory scans (a disk-usage walk): the directory `name`, one component, in scan `h` (0:
+  // this view's directory) without following a symbolic link: a handle usable only through a
+  // view of the same directory (fsFail on failure; fsFail - 1: too many files open, try later)
+  extern fun scanOpen(&mut this, h: U64, name: &Bytes): U64 = "clever_fs_scan_open"
+  // records of the scan's next entries into `buf` (at least 4096 bytes): kind u8 (1 file, 2
+  // directory, 3 symbolic link, 4 other), name length u16, link count u32, device u32,
+  // allocated bytes u64, length u64, inode u64, mtime ns u64, the name. How many bytes, 0 at
+  // the end, fsFail on failure.
+  extern fun scanRead(&mut this, h: U64, buf: &mut Bytes): U64 = "clever_fs_scan_read"
+  extern fun scanClose(&mut this, h: U64): U64 = "clever_fs_scan_close"
+  // the entry `name` in the directory of scan handle `h` (0: the view's own directory) removed:
+  // a directory (empty) when `dir` is 1, else anything but a directory (a symbolic link
+  // itself, never what it points to). 0, or fsFail (also when the entry is of the other kind,
+  // or the view is read-only).
+  extern fun scanUnlink(&mut this, h: U64, name: &Bytes, dir: U64): U64 = "clever_fs_scan_unlink"
+  // the entry `from` (below this view; a file, directory or symbolic link) moved into the
+  // directory of the view `to` as `name` (one component), never replacing anything there.
+  // Both views must be writable. 0; fsFail - 1 when `name` exists in `to`; fsFail - 2 when
+  // the two are on different file systems; fsFail otherwise.
+  extern fun moveTo(&mut this, from: &Bytes, to: &mut Fs, name: &Bytes): U64 = "clever_fs_move_to"
 
   // random access (SPEC-v3 §4.13, 2026-11-15): up to `buf.len` bytes at offset `off` of a
   // file opened to read (mode 0 or 3) into `buf`, as far as the file goes; how many. The

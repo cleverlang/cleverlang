@@ -191,6 +191,14 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
 
 #include <stdlib.h>
 
+/* 1 once a trap was the heap limit's (`out of memory`): an executable's trap report says so
+ * (runtime/clever_io.c). Weak: one variable however many units include this header. */
+__attribute__((weak)) volatile int clv_trap_reason;
+static __attribute__((noinline, cold, noreturn, unused)) void clv_heap_abort(void) {
+  clv_trap_reason = 1;
+  __builtin_trap();
+}
+
 /* A module whose suspend tasks run on several threads (SPEC-v3 §10.9 C5; the C backend
  * defines CLV_HEAP_TASKS for it, CLEVER_SIM turns it off) counts with atomic operations:
  * the check and the addition are one compare-and-swap, so the limit holds; which
@@ -370,14 +378,14 @@ static inline __attribute__((unused)) void clv_heap_charge_cost(uint64_t cost, u
         continue;
       }
 #endif
-      __builtin_trap();
+      clv_heap_abort();
     }
   } while (!__atomic_compare_exchange_n(&clv_heap_used, &old,
                                         old + cost - refund, 1,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
   (void)flushed;
 #else
-  if (cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used) __builtin_trap();
+  if (cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used) clv_heap_abort();
   clv_heap_used = clv_heap_used + cost - refund;
 #endif
 }
@@ -459,13 +467,13 @@ static __attribute__((unused)) uint8_t *clv_halloc(uint64_t size, uint32_t align
     }
     uint64_t rsize = (uint64_t)(c + 1u) * 16u;
     uint64_t cost;
-    if (!clv_heap_cost_checked(rsize, &cost)) __builtin_trap();
+    if (!clv_heap_cost_checked(rsize, &cost)) clv_heap_abort();
     clv_heap_charge_cost(cost, 0);
     return clv_hblock(rsize, 16u, 1);
   }
 #endif
   uint64_t cost;
-  if (!clv_heap_cost_checked(size, &cost)) __builtin_trap();
+  if (!clv_heap_cost_checked(size, &cost)) clv_heap_abort();
   clv_heap_charge_cost(cost, 0);
   return clv_hblock(size, align, 1);
 }
@@ -530,7 +538,7 @@ static __attribute__((unused)) void clv_hfree(uint8_t *p) {
 /* `Inst.hrealloc` (the comment at the top). */
 static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) {
   uint64_t cost;
-  if (!clv_heap_cost_checked(size, &cost)) __builtin_trap();
+  if (!clv_heap_cost_checked(size, &cost)) clv_heap_abort();
   if (!p) {
     clv_heap_charge_cost(cost, 0);
     return clv_hblock(size, 16u, 0);

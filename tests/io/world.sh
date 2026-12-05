@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPEC-v3 §4.4: programs over the files, the network and the arguments of `Io`. Each line of
 # tests/io/world/cases runs a program of tests/io (copy.clvr, a file-copy tool; wc.clvr, a
-# line-count tool; du.clvr, through `withUnder`; echo_server.clvr and echo_client.clvr, a TCP echo
-# server and its client) with
+# line-count tool; du.clvr, through `withUnder`; scan.clvr, listings, moves and removal by
+# name; echo_server.clvr and echo_client.clvr, a TCP echo server and its client) with
 # its arguments, on a fresh copy of tests/io/root, in the interpreter (`clever run --root
 # --net -- ARGS`), natively (`clever c --exe`, CLEVER_ROOT / CLEVER_NET) and on wasm
 # (tests/io/main.mjs). Standard output and standard error must equal NAME.out and NAME.err,
@@ -34,7 +34,7 @@ check() {  # check <case> <host> <dir>
   fi
   n=$((n + 1))
 }
-for p in copy wc du echo_server echo_client poll_echo; do
+for p in copy wc du scan echo_server echo_client poll_echo; do
   "$CLEVER" c tests/io/$p.clvr --exe -o "$OUT/$p"
   "$CLEVER" wasm tests/io/$p.clvr -o "$OUT/$p.wasm"
 done

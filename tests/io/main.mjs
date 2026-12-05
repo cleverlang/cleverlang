@@ -43,6 +43,8 @@ const progArgs = process.argv.slice(3).map((a) => Buffer.from(a));
 const root = process.env.CLEVER_ROOT || ".";
 const dirs = [""];
 const fdOf = new Map();   // handle -> { fd, mode, pos }
+const scans = new Map();  // listing handle -> { rel, names, pos }
+let nextScan = 1;
 let nextH = 1;
 function relPath(dir, p, n) {
   const rel = Buffer.from(bytes(p, n)).toString("utf8");
@@ -340,6 +342,85 @@ const imports = { env: {
     dirs.push(rel);
     return BigInt(dirs.length - 1);
   },
+  // listings: records as runtime/clever_io.c's clever_fs_scan_read writes them, in name order
+  clever_fs_scan_open: (o, h, p, n) => {
+    fsOp(o);
+    const raw = Buffer.from(bytes(p, n));
+    const base = h === 0n ? (Number(ld(o)) < dirs.length ? dirs[Number(ld(o))] : null) : scans.get(Number(h))?.rel;
+    if (base === null || base === undefined) return FAIL;
+    let rel;
+    if (raw.length === 1 && raw[0] === 46) rel = base;
+    else {
+      const nm = raw.toString("utf8");
+      if (nm === "" || nm === ".." || nm.includes("/") || nm.includes("\0")) return FAIL;
+      rel = base ? base + "/" + nm : nm;
+    }
+    let names;
+    try {
+      if (!fs.lstatSync(rel ? host(rel) : root).isDirectory()) return FAIL;
+      names = fs.readdirSync(rel ? host(rel) : root).map((x) => Buffer.from(x));
+    } catch { return FAIL; }
+    names.sort(Buffer.compare);
+    scans.set(nextScan, { rel, names, pos: 0 });
+    return BigInt(nextScan++);
+  },
+  clever_fs_scan_read: (o, h, b, m) => {
+    fsOp(o);
+    const sc = scans.get(Number(h));
+    if (!sc) return FAIL;
+    const out = [];
+    let size = 0;
+    while (sc.pos < sc.names.length) {
+      const nm = sc.names[sc.pos];
+      const full = host(sc.rel ? sc.rel + "/" + nm.toString("utf8") : nm.toString("utf8"));
+      let l;
+      try { l = fs.lstatSync(full, { bigint: true }); } catch { sc.pos++; continue; }
+      const r = Buffer.alloc(43 + nm.length);
+      r[0] = l.isFile() ? 1 : l.isDirectory() ? 2 : l.isSymbolicLink() ? 3 : 4;
+      r.writeUInt16LE(nm.length, 1);
+      r.writeUInt32LE(Number(l.nlink & 0xffffffffn), 3);
+      r.writeUInt32LE(Number(l.dev & 0xffffffffn), 7);
+      r.writeBigUInt64LE(l.blocks * 512n, 11);
+      r.writeBigUInt64LE(l.size, 19);
+      r.writeBigUInt64LE(l.ino, 27);
+      r.writeBigUInt64LE(l.mtimeNs, 35);
+      nm.copy(r, 43);
+      if (size + r.length > Number(m)) break;
+      out.push(r);
+      size += r.length;
+      sc.pos++;
+    }
+    if (size === 0 && sc.pos < sc.names.length) return FAIL;
+    bytes(b, size).set(Buffer.concat(out));
+    return BigInt(size);
+  },
+  clever_fs_scan_close: (o, h) => { fsOp(o); return scans.delete(Number(h)) ? 0n : FAIL; },
+  clever_fs_scan_unlink: (o, h, p, n, dir) => {
+    const ro = fsOp(o);
+    if (ro || dir > 1n) return FAIL;
+    const base = h === 0n ? (Number(ld(o)) < dirs.length ? dirs[Number(ld(o))] : null) : scans.get(Number(h))?.rel;
+    const nm = Buffer.from(bytes(p, n)).toString("utf8");
+    if (base === null || base === undefined || nm === "" || nm === "." || nm === ".." || nm.includes("/")) return FAIL;
+    const full = host(base ? base + "/" + nm : nm);
+    try {
+      const l = fs.lstatSync(full);
+      if (l.isDirectory() !== (dir === 1n)) return FAIL;
+      if (dir === 1n) fs.rmdirSync(full); else fs.unlinkSync(full);
+      return 0n;
+    } catch { return FAIL; }
+  },
+  clever_fs_move_to: (o, p, n, t, q, m) => {
+    const ro = fsOp(o), tro = fsOp(t);
+    if (ro || tro) return FAIL;
+    const from = relPath(ld(o), p, n);
+    const nm = Buffer.from(bytes(q, m)).toString("utf8");
+    if (from === null || Number(ld(t)) >= dirs.length || nm === "" || nm === "." || nm === ".." || nm.includes("/")) return FAIL;
+    const tb = dirs[Number(ld(t))];
+    const to = host(tb ? tb + "/" + nm : nm);
+    try { fs.lstatSync(to); return FAIL - 1n; } catch (e) { if (e.code !== "ENOENT") return FAIL; }
+    try { fs.renameSync(host(from), to); return 0n; }
+    catch (e) { return e.code === "EXDEV" ? FAIL - 2n : FAIL; }
+  },
   clever_net_connect: (o) => { netOp(o); return peer(); },
   clever_net_listen: (o, port) => {
     netOp(o);
@@ -511,6 +592,8 @@ const imports = { env: {
     netHs[Number(s) - 1] = null;
     return 0n;
   },
+  clever_io_term: (o) => 0n,
+  clever_io_raw: (o, on) => FAIL,
   clever_io_write: (o, d, n) => out(o, bytes(d, n), false),
   clever_io_println: (o, d, n) => out(o, bytes(d, n), true),
   clever_io_print_u64: (o, x) => out(o, Buffer.from(BigInt.asUintN(64, x).toString()), true),

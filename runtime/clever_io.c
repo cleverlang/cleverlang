@@ -78,11 +78,15 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
+#include <sys/syscall.h>
 #else
 #include <sys/event.h>
 #endif
@@ -142,6 +146,102 @@ void clever_io_print_u64(uint8_t *a0, uint64_t a1) {
   int n = snprintf(buf, sizeof buf, "%llu", (unsigned long long)a1);
   if (n < 0) return;
   clv_io_out(a0, (const uint8_t *)buf, (uint64_t)n, 1);
+}
+
+/* the terminal behind an output stream: rows << 32 | columns, or 0 when it is not a terminal */
+uint64_t clever_io_term(uint8_t *log) {
+  int fd = clv_io_ld(log) == 2 ? 2 : 1;
+  if (!isatty(fd)) return 0;
+  struct winsize ws;
+  if (ioctl(fd, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0) return (24ull << 32) | 80u;
+  return ((uint64_t)ws.ws_row << 32) | ws.ws_col;
+}
+
+/* standard input in raw mode (on != 0: no echo, no line editing, no signals from keys) or back
+ * to how it was; the original mode is restored at exit. 0, or fsFail when it is not a terminal */
+static struct termios clv_tty_orig;
+static int clv_tty_saved;
+static volatile sig_atomic_t clv_tty_raw;
+static void clv_tty_restore(void) {
+  if (clv_tty_saved) tcsetattr(0, TCSAFLUSH, &clv_tty_orig);
+}
+
+/* A trap (`__builtin_trap()`: SIGTRAP on arm64, SIGILL on x86-64) or a terminating signal
+ * while standard input is raw. The handler restores the terminal: its original mode, and,
+ * since raw mode is for full-screen programs, the main screen and a visible cursor. On a trap
+ * it says so on standard error (the heap runtime marks a trap at its limit as out of memory).
+ * Then the signal's default action: the exit status is unchanged. Only async-signal-safe
+ * calls. Installed by an executable's `main` (clever c --exe), never in an embedder's
+ * process. */
+/* set by the heap runtime (clever_heap.h); weak there and here: one variable */
+__attribute__((weak)) volatile int clv_trap_reason;
+static void clv_io_say(const char *s) {
+  size_t n = strlen(s);
+  while (n > 0) {
+    ssize_t r = write(2, s, n);
+    if (r <= 0) return;
+    s += r;
+    n -= (size_t)r;
+  }
+}
+static void clv_on_fatal(int sig) {
+  if (clv_tty_raw && clv_tty_saved) {
+    tcsetattr(0, TCSAFLUSH, &clv_tty_orig);
+    static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    if (isatty(1)) { ssize_t r = write(1, leave, sizeof leave - 1); (void)r; }
+    clv_tty_raw = 0;
+  }
+  if (sig == SIGTRAP || sig == SIGILL) {
+    if (clv_trap_reason == 1)
+      clv_io_say("trap: out of memory (the program's heap limit, @limits(heap = ..), was reached)\n");
+    else
+      clv_io_say("trap: a run-time check failed (index out of bounds, overflow, division by zero, a "
+                 "shift, a precondition or a measure); build with -g and run it in a debugger to "
+                 "see where\n");
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+static void clv_on_signal(int sig, int only_default) {
+  struct sigaction old;
+  if (only_default && (sigaction(sig, 0, &old) != 0 || old.sa_handler != SIG_DFL)) return;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = clv_on_fatal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESETHAND;
+  sigaction(sig, &sa, 0);
+}
+void clv_install_trap_report(void) {
+  clv_on_signal(SIGTRAP, 0);
+  clv_on_signal(SIGILL, 0);
+}
+uint64_t clever_io_raw(uint8_t *in, uint64_t on) {
+  (void)in;
+  if (!isatty(0)) return UINT64_MAX;
+  if (!clv_tty_saved) {
+    if (tcgetattr(0, &clv_tty_orig) != 0) return UINT64_MAX;
+    clv_tty_saved = 1;
+    atexit(clv_tty_restore);
+  }
+  if (!on) {
+    clv_tty_raw = 0;
+    return tcsetattr(0, TCSAFLUSH, &clv_tty_orig) == 0 ? 0 : UINT64_MAX;
+  }
+  /* a terminating signal now leaves the terminal as it was (a handler the program set, as
+   * Net.trapSignals does, is kept) */
+  clv_on_signal(SIGTERM, 1);
+  clv_on_signal(SIGHUP, 1);
+  clv_on_signal(SIGQUIT, 1);
+  clv_on_signal(SIGINT, 1);
+  clv_tty_raw = 1;
+  struct termios r = clv_tty_orig;
+  r.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+  r.c_oflag &= ~(tcflag_t)OPOST;
+  r.c_cflag |= CS8;
+  r.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
+  r.c_cc[VMIN] = 1; r.c_cc[VTIME] = 0;
+  return tcsetattr(0, TCSAFLUSH, &r) == 0 ? 0 : UINT64_MAX;
 }
 
 uint64_t clever_io_read(uint8_t *a0, uint8_t *buf, uint64_t n) {
@@ -610,6 +710,15 @@ static int clv_fs_open_subdir_owned(uint64_t dir, const uint8_t *p, uint64_t n) 
   int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
   if (pfd < 0) return -1;
   int dfd = openat(pfd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  /* a folder that may be entered but not listed (mode 0311, or macOS's ~/.Trash without Full
+   * Disk Access): a search-only handle, enough for names below it, not for listing it */
+#if defined(O_SEARCH)
+  if (dfd < 0 && (errno == EACCES || errno == EPERM))
+    dfd = openat(pfd, leaf, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#elif defined(O_PATH)
+  if (dfd < 0 && (errno == EACCES || errno == EPERM))
+    dfd = openat(pfd, leaf, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#endif
   int saved = errno;
   if (leaf != lstack) free(leaf);
   if (own_pfd) close(pfd);
@@ -1395,6 +1504,285 @@ uint64_t clever_fs_open_dir(uint8_t *fs, uint8_t *p, uint64_t n) {
   atomic_store_explicit(&clv_fs_ndirs, id + 1, memory_order_release);
   pthread_mutex_unlock(&clv_fs_mu);
   return (uint64_t)id;
+}
+
+/* ---- directory scans (Fs.scanOpen / scanRead / scanClose) ---------------------------------
+ * A scan handle is a directory opened one component at a time below a view, never following a
+ * symbolic link, and tied to that view's directory: a handle is only usable through a view with
+ * the same directory, so a handle cannot carry one view's reach into another. `scanRead` lists
+ * many entries per call, each with its kind, sizes, inode, link count, device and mtime, which
+ * is what a disk-usage walk needs without one `stat` per entry. Handles are (generation << 32 |
+ * slot + 1), so a closed handle never names a reopened slot. */
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#include <sys/vnode.h>
+#endif
+typedef struct {
+  int fd;            /* -1: free */
+  uint32_t gen;
+  uint64_t view;     /* the view directory id it was opened through */
+  DIR *dir;          /* fallback listing (readdir + fstatat), opened on first use */
+  int bulk;          /* macOS: 1 getattrlistbulk works, 0 untried, -1 unsupported here */
+  int done;
+} clv_scan_t;
+static pthread_mutex_t clv_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+static clv_scan_t *clv_scans;
+static size_t clv_nscans, clv_capscans, *clv_scan_free, clv_nfree;
+
+static int clv_scan_get(uint64_t h, uint64_t view, clv_scan_t *out, size_t *slot) {
+  uint32_t s = (uint32_t)h, g = (uint32_t)(h >> 32);
+  if (s == 0) return 0;
+  pthread_mutex_lock(&clv_scan_mu);
+  int ok = s - 1 < clv_nscans && clv_scans[s - 1].fd >= 0 && clv_scans[s - 1].gen == g &&
+           clv_scans[s - 1].view == view;
+  if (ok) { *out = clv_scans[s - 1]; *slot = s - 1; }
+  pthread_mutex_unlock(&clv_scan_mu);
+  return ok;
+}
+static void clv_scan_put(size_t slot, const clv_scan_t *v) {
+  pthread_mutex_lock(&clv_scan_mu);
+  clv_scans[slot] = *v;
+  pthread_mutex_unlock(&clv_scan_mu);
+}
+
+/* the directory `name` (one component) in the scan `h` (0: the view's own directory): a handle,
+ * or fsFail */
+static pthread_once_t clv_scan_once = PTHREAD_ONCE_INIT;
+static void clv_scan_raise_nofile(void) { /* scans hold many directories open: as many as allowed */
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+    rlim_t want = rl.rlim_max;
+#if defined(__APPLE__) && defined(OPEN_MAX)
+    if (want > 10240) want = 10240; /* setrlimit refuses more than OPEN_MAX-ish on macOS */
+#endif
+    if (want > rl.rlim_cur) { rl.rlim_cur = want; setrlimit(RLIMIT_NOFILE, &rl); }
+  }
+}
+uint64_t clever_fs_scan_open(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n) {
+  pthread_once(&clv_scan_once, clv_scan_raise_nofile);
+  clv_fs_op(fs);
+  uint64_t view = clv_io_ld(fs);
+  int base;
+  if (h == 0) {
+    base = clv_fs_pin_dirfd(view);
+    if (base < 0) return CLV_FAIL;
+  } else {
+    clv_scan_t s; size_t slot;
+    if (!clv_scan_get(h, view, &s, &slot)) return CLV_FAIL;
+    base = s.fd;
+  }
+  int fd;
+  if (n == 1 && p[0] == '.') {
+    fd = openat(base, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } else {
+    if (n == 0 || n > 1023 || memchr(p, '/', (size_t)n) || memchr(p, 0, (size_t)n) ||
+        (n == 2 && p[0] == '.' && p[1] == '.')) return CLV_FAIL;
+    char nm[1024];
+    memcpy(nm, p, (size_t)n); nm[n] = 0;
+    fd = openat(base, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  }
+  if (fd < 0) return (errno == EMFILE || errno == ENFILE) ? CLV_FAIL - 1 : CLV_FAIL;
+  pthread_mutex_lock(&clv_scan_mu);
+  size_t slot;
+  if (clv_nfree) slot = clv_scan_free[--clv_nfree];
+  else {
+    if (clv_nscans == clv_capscans) {
+      size_t nc = clv_capscans ? clv_capscans * 2 : 256;
+      clv_scan_t *ns = realloc(clv_scans, nc * sizeof *ns);
+      size_t *nf = realloc(clv_scan_free, nc * sizeof *nf);
+      if (!ns || !nf) {
+        if (ns) clv_scans = ns;
+        if (nf) clv_scan_free = nf;
+        pthread_mutex_unlock(&clv_scan_mu); close(fd); return CLV_FAIL;
+      }
+      clv_scans = ns; clv_scan_free = nf; clv_capscans = nc;
+    }
+    slot = clv_nscans++;
+    clv_scans[slot].gen = 0;
+  }
+  clv_scan_t *s = &clv_scans[slot];
+  s->fd = fd; s->gen = s->gen + 1; s->view = view; s->dir = 0; s->bulk = 0; s->done = 0;
+  uint64_t r = ((uint64_t)s->gen << 32) | (uint64_t)(slot + 1);
+  pthread_mutex_unlock(&clv_scan_mu);
+  return r;
+}
+
+uint64_t clever_fs_scan_close(uint8_t *fs, uint64_t h) {
+  clv_fs_op(fs);
+  uint64_t view = clv_io_ld(fs);
+  clv_scan_t s; size_t slot;
+  if (!clv_scan_get(h, view, &s, &slot)) return CLV_FAIL;
+  pthread_mutex_lock(&clv_scan_mu);
+  if (clv_scans[slot].gen == s.gen && clv_scans[slot].fd >= 0) {
+    clv_scans[slot].fd = -1;
+    clv_scan_free[clv_nfree++] = slot;
+  } else s.fd = -1;
+  pthread_mutex_unlock(&clv_scan_mu);
+  if (s.fd < 0) return CLV_FAIL;
+  if (s.dir) closedir(s.dir); else close(s.fd);
+  return 0;
+}
+
+/* one record: kind u8 (1 file, 2 directory, 3 symbolic link, 4 other), name length u16, link
+ * count u32, device u32, allocated bytes u64, length u64, inode u64, mtime ns u64, the name */
+#define CLV_SCAN_HDR 43u
+static void clv_io_st16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static void clv_io_st32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static uint64_t clv_scan_rec(uint8_t *o, unsigned kind, const char *nm, size_t nl, uint32_t nlink,
+                             uint32_t dev, uint64_t alloc, uint64_t len, uint64_t ino, uint64_t mt) {
+  o[0] = (uint8_t)kind;
+  clv_io_st16(o + 1, (uint16_t)nl);
+  clv_io_st32(o + 3, nlink); clv_io_st32(o + 7, dev);
+  clv_io_st(o + 11, alloc); clv_io_st(o + 19, len); clv_io_st(o + 27, ino); clv_io_st(o + 35, mt);
+  memcpy(o + CLV_SCAN_HDR, nm, nl);
+  return CLV_SCAN_HDR + nl;
+}
+static unsigned clv_scan_kind(mode_t m) {
+  return S_ISREG(m) ? 1 : S_ISDIR(m) ? 2 : S_ISLNK(m) ? 3 : 4;
+}
+
+/* records of the next entries of scan `h` into `buf` (`.` and `..` left out): how many bytes, 0
+ * at the end, fsFail on failure. `buf` must hold at least 4096 bytes. */
+static int clv_fs_one_name(const uint8_t *p, uint64_t n, char *out) {
+  if (n == 0 || n > 1023 || memchr(p, '/', (size_t)n) || memchr(p, 0, (size_t)n) ||
+      (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return 0;
+  memcpy(out, p, (size_t)n);
+  out[n] = 0;
+  return 1;
+}
+
+uint64_t clever_fs_scan_unlink(uint8_t *fs, uint64_t h, uint8_t *p, uint64_t n, uint64_t dir) {
+  uint64_t ro = clv_fs_op(fs);
+  if (ro || dir > 1) return CLV_FAIL;
+  char nm[1024];
+  if (!clv_fs_one_name(p, n, nm)) return CLV_FAIL;
+  uint64_t view = clv_io_ld(fs);
+  int base;
+  if (h == 0) {
+    base = clv_fs_pin_dirfd(view);
+    if (base < 0) return CLV_FAIL;
+  } else {
+    clv_scan_t s; size_t slot;
+    if (!clv_scan_get(h, view, &s, &slot)) return CLV_FAIL;
+    base = s.fd;
+  }
+  struct stat st;
+  if (fstatat(base, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) return CLV_FAIL;
+  if ((S_ISDIR(st.st_mode) ? 1u : 0u) != dir) return CLV_FAIL;
+  if (unlinkat(base, nm, dir ? AT_REMOVEDIR : 0) != 0) return CLV_FAIL;
+  clv_fs_dcache_invalidate();
+  return 0;
+}
+
+uint64_t clever_fs_move_to(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *to, uint8_t *q, uint64_t m) {
+  uint64_t ro = clv_fs_op(fs);
+  uint64_t ro2 = clv_fs_op(to);
+  if (ro || ro2) return CLV_FAIL;
+  char nm[1024];
+  if (!clv_fs_one_name(q, m, nm)) return CLV_FAIL;
+  int tdir = clv_fs_pin_dirfd(clv_io_ld(to));
+  if (tdir < 0) return CLV_FAIL;
+  char fstack[256], *fleaf = 0;
+  int own_fdir = 0;
+  int fdir = clv_fs_resolve_parent(clv_io_ld(fs), p, n, fstack, sizeof fstack, &fleaf, &own_fdir);
+  if (fdir < 0) return CLV_FAIL;
+  int r;
+#if defined(__APPLE__)
+  r = renameatx_np(fdir, fleaf, tdir, nm, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+  r = (int)syscall(SYS_renameat2, fdir, fleaf, tdir, nm, 1u /* RENAME_NOREPLACE */);
+#else
+  r = -1; errno = ENOSYS;
+#endif
+  int err = errno;
+  if (fleaf != fstack) free(fleaf);
+  if (own_fdir) close(fdir);
+  if (r == 0) { clv_fs_dcache_invalidate(); return 0; }
+  return err == EEXIST ? CLV_FAIL - 1 : err == EXDEV ? CLV_FAIL - 2 : CLV_FAIL;
+}
+
+uint64_t clever_fs_scan_read(uint8_t *fs, uint64_t h, uint8_t *buf, uint64_t m) {
+  clv_fs_op(fs);
+  uint64_t view = clv_io_ld(fs);
+  clv_scan_t s; size_t slot;
+  if (!clv_scan_get(h, view, &s, &slot) || m < 4096) return CLV_FAIL;
+  if (s.done) return 0;
+  uint64_t w = 0;
+#if defined(__APPLE__)
+  if (s.bulk >= 0) {
+    struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT,
+                          .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID |
+                                        ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID,
+                          .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE};
+    /* a raw entry is longer than its record, so a raw batch that fits in m encodes into m */
+    size_t cap = m > (1u << 18) ? (1u << 18) : (size_t)m;
+    static _Thread_local char *raw;   /* one buffer per thread: no mmap per call */
+    if (!raw && !(raw = malloc(1u << 18))) return CLV_FAIL;
+    int got = getattrlistbulk(s.fd, &al, raw, cap, 0);
+    if (got < 0 && s.bulk == 0 && (errno == ENOTSUP || errno == EINVAL)) {
+      s.bulk = -1;
+    } else if (got < 0) {
+      return CLV_FAIL;
+    } else {
+      s.bulk = 1;
+      char *e = raw;
+      for (int i = 0; i < got; i++) {
+        uint32_t len; memcpy(&len, e, 4);
+        char *q = e + 4;
+        attribute_set_t rs; memcpy(&rs, q, sizeof rs); q += sizeof rs;
+        attrreference_t nr; memcpy(&nr, q, sizeof nr);
+        const char *nm = q + nr.attr_dataoffset; q += sizeof nr;
+        size_t nl = nr.attr_length ? strnlen(nm, nr.attr_length) : 0;
+        dev_t dev = 0; fsobj_type_t t = VNON; struct timespec mt = {0, 0}; uint64_t ino = 0;
+        if (rs.commonattr & ATTR_CMN_DEVID) { memcpy(&dev, q, sizeof dev); q += sizeof dev; }
+        if (rs.commonattr & ATTR_CMN_OBJTYPE) { memcpy(&t, q, sizeof t); q += sizeof t; }
+        if (rs.commonattr & ATTR_CMN_MODTIME) { memcpy(&mt, q, sizeof mt); q += sizeof mt; }
+        if (rs.commonattr & ATTR_CMN_FILEID) { memcpy(&ino, q, sizeof ino); q += sizeof ino; }
+        uint32_t nlink = 1; off_t tot = 0, alloc = 0;
+        if (rs.fileattr & ATTR_FILE_LINKCOUNT) { memcpy(&nlink, q, 4); q += 4; }
+        if (rs.fileattr & ATTR_FILE_TOTALSIZE) { memcpy(&tot, q, sizeof tot); q += sizeof tot; }
+        if (rs.fileattr & ATTR_FILE_ALLOCSIZE) { memcpy(&alloc, q, sizeof alloc); q += sizeof alloc; }
+        unsigned kind = t == VREG ? 1 : t == VDIR ? 2 : t == VLNK ? 3 : 4;
+        if (nl > 0xffff || w + CLV_SCAN_HDR + nl > m) return CLV_FAIL;
+        w += clv_scan_rec(buf + w, kind, nm, nl, nlink, (uint32_t)dev, (uint64_t)alloc,
+                          (uint64_t)tot, ino,
+                          (uint64_t)mt.tv_sec * 1000000000ull + (uint64_t)mt.tv_nsec);
+        e += len;
+      }
+      if (got == 0) { s.done = 1; clv_scan_put(slot, &s); }
+      else if (s.bulk == 1) clv_scan_put(slot, &s);
+      return w;
+    }
+  }
+#endif
+  if (!s.dir) {
+    /* the handle's own descriptor: still the base of `*at` calls below it (as `dirfd` would
+     * give), closed by `closedir` in clever_fs_scan_close. A `dup` here would hold a second
+     * descriptor for every open folder (and leak the first one at close). */
+    s.dir = fdopendir(s.fd);
+    if (!s.dir) return errno == EMFILE || errno == ENFILE ? CLV_FAIL - 1 : CLV_FAIL;
+  }
+  for (;;) {
+    if (w + CLV_SCAN_HDR + 1024 > m) break;
+    errno = 0;
+    struct dirent *d = readdir(s.dir);
+    if (!d) { if (errno) { clv_scan_put(slot, &s); return CLV_FAIL; } s.done = 1; break; }
+    if (d->d_name[0] == '.' && (d->d_name[1] == 0 || (d->d_name[1] == '.' && d->d_name[2] == 0)))
+      continue;
+    struct stat st;
+    size_t nl = strlen(d->d_name);
+    if (fstatat(s.fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      w += clv_scan_rec(buf + w, 4, d->d_name, nl, 0, 0, 0, 0, (uint64_t)d->d_ino, 0);
+      continue;
+    }
+    int64_t ms = 0, mn = 0, cs = 0, cn = 0;
+    clv_fs_stat_times(&st, &ms, &mn, &cs, &cn);
+    w += clv_scan_rec(buf + w, clv_scan_kind(st.st_mode), d->d_name, nl, (uint32_t)st.st_nlink,
+                      (uint32_t)st.st_dev, (uint64_t)st.st_blocks * 512u, (uint64_t)st.st_size,
+                      (uint64_t)st.st_ino, (uint64_t)ms * 1000000000ull + (uint64_t)mn);
+  }
+  clv_scan_put(slot, &s);
+  return w;
 }
 
 /* ---- network ------------------------------------------------------------------------ */
