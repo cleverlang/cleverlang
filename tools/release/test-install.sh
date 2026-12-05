@@ -13,7 +13,12 @@ archive=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 deny=${2:-$(dirname "$here")}
 T=$(mktemp -d "${TMPDIR:-/tmp}/clever-install-test.XXXXXX"); T=$(cd "$T" && pwd -P)
 H=$T/home; W=$T/work
-mkdir -p "$H" "$W"
+mkdir -p "$H" "$W" "$T/dist"
+# install.sh, the archive and clever-install where the sandboxed checks can read them
+cp "$here/tools/release/install.sh" "$T/dist/"
+for f in "$archive" "$archive.sha256" "$(dirname "$archive")/clever-install-"*; do
+  [ ! -f "$f" ] || cp "$f" "$T/dist/"
+done
 
 platform=$(basename "$archive" .tar.gz); platform=${platform#clever-}
 inst=$(dirname "$archive")/clever-install-$platform
@@ -28,14 +33,25 @@ if [ -f "$inst" ]; then
     || { echo "FAIL: tampered archive:"; cat "$B/out"; exit 1; }
   [ -z "$(ls -A "$B/home/.clever/toolchains")" ] || { echo "FAIL: a tampered archive left files:"; ls -A "$B/home/.clever/toolchains"; exit 1; }
   echo "  ok    a tampered archive: sha256 mismatch, exit status 2, nothing left in ~/.clever/toolchains"
-  # a clever-install that fails: install.sh unpacks with tar instead
-  F=$T/fallback; mkdir -p "$F/home"
+  # a clever-install that fails: install.sh unpacks with tar instead (and an earlier install's
+  # ~/.local/bin/clever link is pointed at the shim)
+  F=$T/fallback; mkdir -p "$F/home/.local/bin"
+  ln -s "$F/home/.clever/toolchains/current/bin/clever" "$F/home/.local/bin/clever"
   printf '#!/bin/sh\nexit 1\n' > "$F/clever-install"
   { sha256sum "$F/clever-install" 2>/dev/null || shasum -a 256 "$F/clever-install"; } | cut -d' ' -f1 > "$F/clever-install.sha256"
   env -i HOME="$F/home" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$F/clever-install" sh "$here/tools/release/install.sh" > "$F/out" 2>&1 \
-    && grep -q "unpacking with tar instead" "$F/out" && [ -x "$F/home/.local/bin/clever" ] \
+    && grep -q "unpacking with tar instead" "$F/out" && [ -x "$F/home/.clever/bin/clever" ] \
     || { echo "FAIL: fallback to tar:"; cat "$F/out"; exit 1; }
   echo "  ok    a failing clever-install: install.sh falls back to tar"
+  [ "$(readlink "$F/home/.local/bin/clever")" = "$F/home/.clever/bin/clever" ] \
+    || { echo "FAIL: ~/.local/bin/clever was not pointed at the shim"; ls -l "$F/home/.local/bin"; exit 1; }
+  echo "  ok    an earlier ~/.local/bin/clever link now points at ~/.clever/bin/clever"
+  # clever self uninstall: the toolchains, the bin directory, the profile lines and the old link go
+  env -i HOME="$F/home" PATH=/usr/bin:/bin "$F/home/.clever/bin/clever" self uninstall -y > "$F/un" 2>&1 \
+    && [ ! -e "$F/home/.clever/toolchains" ] && [ ! -e "$F/home/.clever/bin" ] && [ ! -e "$F/home/.clever/env" ] \
+    && [ ! -e "$F/home/.local/bin/clever" ] && ! grep -q clever "$F/home/.profile" \
+    || { echo "FAIL: clever self uninstall:"; cat "$F/un"; ls -A "$F/home" "$F/home/.clever"; exit 1; }
+  echo "  ok    clever self uninstall removes the toolchains, ~/.clever/bin and the PATH lines"
   # the real install, through clever-install
   env -i HOME="$H" PATH=/usr/bin:/bin CLEVER_ARCHIVE="$archive" CLEVER_INSTALLER="$inst" sh "$here/tools/release/install.sh" | tee "$T/install.out"
   grep -q "ok   Unpack" "$T/install.out" || { echo "FAIL: clever-install did not unpack"; exit 1; }
@@ -95,6 +111,48 @@ import std.*
 export fun big(): U64 = "abc".trim().charCount() + 1u64
 EOF
 
+# ---- the toolchain manager: the shim in ~/.clever/bin, with a stand-in toolchain 0.0.9 ------
+cat > "$T/manager.sh" <<'EOF'
+P=$(basename "$(readlink "$HOME/.clever/toolchains/current")"); V=${P%-*-*}; plat=${P#"$V"-}
+fake() {
+  f=$HOME/.clever/toolchains/0.0.9-$plat; mkdir -p "$f/bin"; echo 'lean = "v0"' > "$f/toolchain.toml"
+  printf '#!/bin/sh\necho "fake 0.0.9 $$ $*"\n' > "$f/bin/clever"; chmod 755 "$f/bin/clever"
+}
+fake
+clever toolchain list > o.txt 2>&1 && grep -qx "\* $V (default)" o.txt && grep -qx "  0.0.9" o.txt \
+  && ok "toolchain list: 0.0.9, and $V the default" || bad "list: $(cat o.txt)"
+mkdir -p pinned/sub missing; printf '0.0.9  # pinned\n' > pinned/clever-toolchain; echo 0.0.8 > missing/clever-toolchain
+r=$(cd pinned/sub && clever a b 2>&1) || true
+case "$r" in "fake 0.0.9 "*" a b") ok "a clever-toolchain file in a parent directory picks 0.0.9" ;; *) bad "pin: $r" ;; esac
+r=$(cd pinned/sub && clever toolchain show 2>&1 | head -n 1) || true
+[ "$r" = "0.0.9 ($PWD/pinned/clever-toolchain)" ] && ok "toolchain show: 0.0.9 (.../pinned/clever-toolchain)" || bad "show: $r"
+r=$(clever +0.0.9 x 2>&1) || true
+case "$r" in "fake 0.0.9 "*" x") ok "clever +0.0.9 runs 0.0.9 for one command" ;; *) bad "+V: $r" ;; esac
+r=$(CLEVER_TOOLCHAIN_VERSION=0.0.9 clever y 2>&1) || true
+case "$r" in "fake 0.0.9 "*" y") ok "CLEVER_TOOLCHAIN_VERSION picks 0.0.9" ;; *) bad "env: $r" ;; esac
+clever +0.0.9 > o.txt 2>&1 & p=$!; wait $p || true
+[ "$(cat o.txt)" = "fake 0.0.9 $p " ] && ok "the shim execs the toolchain: one process, the same pid" || bad "exec: $(cat o.txt), pid $p"
+if r=$(cd missing && clever --version 2>&1); then bad "a pin to a missing version ran: $r"
+else case "$r" in *"clever toolchain install 0.0.8"*) ok "a pin to a missing version fails and says: clever toolchain install 0.0.8" ;; *) bad "missing: $r" ;; esac; fi
+if clever toolchain uninstall "$V" > o.txt 2>&1; then bad "the default was removed"
+elif grep -q "is the default" o.txt; then ok "the default cannot be uninstalled"; else bad "uninstall the default: $(cat o.txt)"; fi
+if clever toolchain uninstall ../0.0.9 > o.txt 2>&1; then bad "uninstall took a path"; else ok "uninstall takes only a version"; fi
+clever toolchain default 0.0.9 > /dev/null 2>&1 || true
+case "$(clever z 2>&1)" in "fake 0.0.9 "*" z") ok "toolchain default 0.0.9" ;; *) bad "default 0.0.9" ;; esac
+# install through the shim while the stand-in is the default: the default stays
+if clever toolchain uninstall "$V" > o.txt 2>&1 && [ ! -e "$HOME/.clever/toolchains/$P" ]; then :; else bad "uninstall $V: $(cat o.txt)"; fi
+inst=; [ ! -f "$DIST/clever-install-$plat" ] || inst=$DIST/clever-install-$plat
+if PATH=/usr/bin:/bin CLEVER_INSTALL_SCRIPT="$DIST/install.sh" CLEVER_ARCHIVE="$DIST/$ARCH" CLEVER_INSTALLER="$inst" \
+     CLEVER_INSTALL_LEAN=no CLEVER_MODIFY_PATH=yes "$HOME/.clever/bin/clever" toolchain install "$V" > o.txt 2>&1 \
+   && [ "$(clever toolchain default)" = 0.0.9 ] && clever +"$V" --version | grep -q "^clever $V "; then
+  ok "toolchain install $V (through install.sh): installed, and the default stays 0.0.9"
+else bad "toolchain install: $(cat o.txt)"; fi
+[ "$(grep -cxF '. "$HOME/.clever/env"' "$HOME/.profile")" = 1 ] && ok "the PATH line is in ~/.profile once" || bad "profile: $(cat "$HOME/.profile")"
+clever toolchain default "$V" > /dev/null 2>&1 || true
+clever toolchain uninstall 0.0.9 > /dev/null 2>&1 || true
+[ "$(clever toolchain list 2>&1)" = "* $V (default)" ] && ok "back to $V the default; 0.0.9 removed" || bad "cleanup: $(clever toolchain list 2>&1)"
+EOF
+
 # ---- the checks --------------------------------------------------------------------------
 cat > "$T/run.sh" <<EOF
 set -eu
@@ -103,7 +161,8 @@ fail=0
 ok() { printf '  ok    %s\n' "\$1"; }
 bad() { printf '  FAIL  %s\n' "\$1"; fail=1; }
 v=\$(clever --version) && case "\$v" in "clever "[0-9]*) ok "clever --version: \$v";; *) bad "--version: \$v";; esac
-[ "\$(readlink "\$HOME/.local/bin/clever")" = "\$HOME/.clever/toolchains/current/bin/clever" ] && ok "clever is linked into ~/.local/bin" || bad "link"
+[ "\$(command -v clever)" = "\$HOME/.clever/bin/clever" ] && [ "\$(readlink "\$HOME/.clever/bin/cleverc")" = clever ] && ok "clever and cleverc run from ~/.clever/bin" || bad "bin: \$(command -v clever)"
+[ "\$(env -i HOME="\$HOME" PATH=/usr/bin:/bin sh -c '. "\$HOME/.profile"; command -v clever')" = "\$HOME/.clever/bin/clever" ] && ok "~/.profile puts ~/.clever/bin on PATH" || bad "profile: \$(cat "\$HOME/.profile")"
 clever check clamp.clvr > o.txt 2>&1 && ok "check: \$(cat o.txt)" || bad "check: \$(cat o.txt)"
 [ "\$(clever run clamp.clvr clamp 42 10 20 2>&1)" = 20 ] && ok "run: clamp 42 10 20 = 20" || bad "run"
 clever prove clamp.clvr -o clamp.proofs.json > o.txt 2>&1 && grep -q proven o.txt && ok "prove (no Lean on PATH): \$(grep -c proven o.txt) proven" || bad "prove: \$(cat o.txt)"
@@ -113,9 +172,11 @@ r=\$(clever run single/words.clvr count 2>&1) && [ "\$r" = 5 ] && ok "single fil
 r=\$(clever run app/app.clvr big 2>&1) && [ "\$r" = 4 ] && ok "package with a stale std path gets the toolchain std: \$r" || bad "stale std dep: \$r"
 r=\$(cleverc check app/app.clvr 2>&1) && ok "cleverc (self-hosted) on the same package: \$r" || bad "cleverc: \$r"
 cleverc exe hello.clvr -o hello2 > o.txt 2>&1 && [ "\$(./hello2)" = "hello, world" ] && ok "cleverc exe: hello, world" || bad "cleverc exe: \$(cat o.txt)"
+DIST="$T/dist"; ARCH="$(basename "$archive")"
+. "$T/manager.sh"
 exit \$fail
 EOF
-PATHS="$H/.local/bin:/usr/bin:/bin"
+PATHS="$H/.clever/bin:/usr/bin:/bin"
 if [ "$(uname -s)" = Darwin ] && command -v sandbox-exec >/dev/null 2>&1; then
   echo "sandbox: no reads under $deny"
   env -i HOME="$H" PATH="$PATHS" TMPDIR="$T/tmp" sh -c "mkdir -p '$T/tmp'; exec sandbox-exec -p '(version 1)(allow default)(deny file-read* (subpath \"$deny\"))' sh '$T/run.sh'"

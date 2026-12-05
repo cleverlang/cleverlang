@@ -585,6 +585,11 @@ def main (argv0 : List String) : IO UInt32 := do
   if argv0 == ["--version"] || argv0 == ["version"] || argv0 == ["-V"] then
     IO.println (← Toolchain.versionLine)
     return 0
+  -- `clever toolchain ...` and `clever self ...` are answered by the shim in ~/.clever/bin
+  -- (install.sh); reaching the compiler means this `clever` is not that shim
+  if ["toolchain", "self"].contains (argv0.headD "") then
+    IO.eprintln s!"clever {argv0.headD ""}: answered by ~/.clever/bin/clever, which an install before the toolchain commands does not have; run the install command again:\n  curl -fsSL https://cleverlang.org/install.sh | sh"
+    return 2
   -- `--consensus` (SPEC-v3 §5.7) applies to every command that reads a program
   if argv0.contains "--consensus" then Driver.consensusBuild.set true
   let argv := argv0.filter (· != "--consensus")

@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Toolchain
+- **`clever toolchain update`, and toolchains side by side** (as rustup): `clever` and `cleverc` in `~/.clever/bin` run the version a project pins in a `clever-toolchain` file, `clever +VERSION`, `CLEVER_TOOLCHAIN_VERSION`, or else the default, with `exec`. `clever toolchain list|show|update|install|default|uninstall` and `clever self uninstall` manage them; installs go through `install.sh` (`CLEVER_VERSION`, `CLEVER_DEFAULT=no`).
+- **`~/.clever/bin` on PATH:** `install.sh` asks once, then adds a line sourcing `~/.clever/env` to the shell profiles (and fish's `conf.d`); `CLEVER_MODIFY_PATH=yes|no` answers without asking. An earlier install's `~/.local/bin` links are pointed at `~/.clever/bin`.
 - **Fixed:** on Linux without `libatomic1` (minimal Debian and Ubuntu images), `bin/cadical` did not load (exit 127) and `proof by bv` failed: Lean's `libc++` needs `libatomic.so.1`, which the toolchain now ships, and `pack.sh` checks that every library `cadical` needs is glibc's or in `lib/`.
 - **Fixed:** on macOS, an install whose home went through a symlink (`/tmp` is `/private/tmp`) could not be sandboxed, because Seatbelt matches resolved paths, and `install.sh` unpacked with `tar` instead. It now gives `clever-install` the real path.
 

@@ -6,8 +6,8 @@ An installed toolchain is a directory:
     lib/std/  lib/runtime/  lib/tools/  lib/cleverc.wasm  lib/prelude/
     toolchain.toml
 
-`root` finds it from the running executable (symlinks resolved), so `~/.local/bin/clever`
-linking into `~/.clever/toolchains/<version>/bin/clever` works. In a source checkout the
+`root` finds it from the running executable (symlinks resolved). `~/.clever/bin/clever` is a
+shim (written by `install.sh`) that execs `~/.clever/toolchains/<version>/bin/clever`. In a source checkout the
 executable is `.lake/build/bin/clever` and the checkout itself is the root (it has
 `lib/std` and `runtime/`). `CLEVER_TOOLCHAIN` names a root explicitly.
 
