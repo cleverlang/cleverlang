@@ -341,9 +341,9 @@ private def outcomeText (r : Except String Flow.Interp.RunResult) : String :=
 
 /-- Classify the mutant `d'` of function `fn`. -/
 def Campaign.classify (c : Campaign) (fn : String) (d' : FunDecl) : Fate := Id.run do
-  let ast' : Syntax.Program := ⟨c.ast.decls.map fun
+  let ast' : Syntax.Program := { c.ast with decls := c.ast.decls.map fun
     | .func d => if d.name == fn then .func d' else .func d
-    | d => d⟩
+    | d => d }
   let core' ← match elabChecked ast' with
     | .ok p => pure p
     | .error e => return .stillborn e

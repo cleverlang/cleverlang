@@ -220,7 +220,7 @@ def analyze (path text : String) (prev : Option Good := none) : IO Analysis := d
     let ast : Option Syntax.Program := (Syntax.Parser.parseScript text).toOption.map (·.1)
     match Script.elaborate text with
     | .ok el =>
-      let a : Syntax.Program := ⟨el.decls⟩
+      let a : Syntax.Program := { decls := el.decls }
       let good := some { text, core := el.core, index := el.index, ast := a, mainLines : Good }
       return { text, full := text, mainLines, core := some el.core, index := el.index, toks,
                ast := some a, path, good }

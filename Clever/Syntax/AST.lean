@@ -45,9 +45,11 @@ inductive TypeExpr where
   | tuple (pos : Pos) (elems : List TypeExpr)
   /-- `T?`: `Option<T>` (SPEC-v3 §1.2). -/
   | optional (pos : Pos) (inner : TypeExpr)
-  /-- `(A1, &A2) -> R` / `once (..) -> R` (SPEC-v3 §3.5): the type of a function parameter
-  of a template; each parameter type with its borrow mode. -/
+  /-- `(A1, &A2) -> R` / `once (..) -> R` / `(&mut T).(A1) -> R` (SPEC-v3 §3.5): the type of a
+  function parameter of a template; each parameter type with its borrow mode. When `hasRecv` is
+  true, `params` is non-empty and its head is the receiver type. -/
   | fn (pos : Pos) (params : List (BorrowKind × TypeExpr)) (ret : TypeExpr) (once : Bool)
+      (hasRecv : Bool := false)
   deriving Repr, BEq, Inhabited
 
 def TypeExpr.pos : TypeExpr → Pos
@@ -662,6 +664,12 @@ def Decl.expandMembers : Decl → List Decl
 /-- A parsed `.clv` file: declarations in source order (declarations may refer to later ones). -/
 structure Program where
   decls : List Decl
+  /-- Deferred hidden-declaration visibility errors from `Pkg.Resolve` for value positions,
+  reported by `Elab` only if a local or `this` receiver does not resolve the name. -/
+  hiddenErrs : List (Pos × String × String) := []
+  /-- Original source alias names for aliased imports (`import pkg.{orig as alias}`) from
+  `Pkg.Resolve`, keyed by `(pos, gname)`. -/
+  aliasSrc : List (Pos × String × String) := []
   deriving Repr, BEq, Inhabited
 
 end Clever.Syntax

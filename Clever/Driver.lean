@@ -334,7 +334,7 @@ def withPrelude (prog : Syntax.Program) (src : String)
       (s!"internal error in the helpers of {if v.isSome then "Map" else "Set"}<{k}, ..>: " ++ ·)
     maps := maps ++ p.decls
   if taken.isEmpty && maps.isEmpty then return prog
-  return ⟨prog.decls ++ (decls.filter fun (d, _) => taken.contains d.name).map (·.1) ++ maps⟩
+  return { prog with decls := prog.decls ++ (decls.filter fun (d, _) => taken.contains d.name).map (·.1) ++ maps }
 
 /-- The text of `Clever/Prelude/ord.clvr`: `Ordering`, `Eq`, `Ord` (with their laws) and their impls for
 integers and `Bool` (SPEC-v3 §3.4, §3.6); the `Eq` laws of `Bool` and the unsigned impls carry
@@ -371,8 +371,8 @@ def withOrdPrelude (prog : Syntax.Program) (src : String)
        (userToks[i + 1]?.map (·.tok)) == some (.ident "Bytes"))
   let text ← if textArg then
       (Syntax.Parser.parseProgram ordTextPrelude).mapError (s!"Clever/Prelude/ord_text.clvr:" ++ ·)
-    else pure ⟨[]⟩
-  return ⟨prog.decls ++ pre.decls ++ text.decls⟩
+    else pure { decls := [] }
+  return { prog with decls := prog.decls ++ pre.decls ++ text.decls }
 
 /-- The text of `Clever/Prelude/show.clvr`: `Show` and its impls for integers and `Bool`
 (SPEC-v3 §3.4, §3.6). (rev 2) -/
@@ -393,7 +393,7 @@ def withShowPrelude (prog : Syntax.Program) (src : String)
     | none => Syntax.Lexer.tokenize src
   unless derives || mentions ids? userToks ["Show"] do return prog
   let pre ← (Syntax.Parser.parseProgram showPrelude).mapError (s!"Clever/Prelude/show.clvr:" ++ ·)
-  return ⟨prog.decls ++ pre.decls⟩
+  return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/codec.clvr`: `Codec<F>`, the format `Scale` and its impls,
 `Compact`, `Decoded` and `DecodeError` (SPEC-v3 §3.6), and the impls for heap values.
@@ -417,7 +417,7 @@ def withCodecPrelude (prog : Syntax.Program) (src : String)
     | none => Syntax.Lexer.tokenize src
   unless derives || mentions ids? userToks names do return prog
   let pre ← (Syntax.Parser.parseProgram codecPrelude).mapError (s!"Clever/Prelude/codec.clvr:" ++ ·)
-  return ⟨prog.decls ++ pre.decls⟩
+  return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/json.clvr`: `Json` and the helpers of `@derive(Codec<Json>)`
 (SPEC-v3 §17.5). (`include_str` is not a tracked input: edit this comment with the file, rev 7.) -/
@@ -436,7 +436,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   if prog.decls.any (·.name == "Json") then return (prog, toks)
   let pt ← Syntax.Lexer.tokenize jsonPrelude
   let pre ← (Syntax.Parser.parseTokens pt).mapError (s!"Clever/Prelude/json.clvr:" ++ ·)
-  return (⟨prog.decls ++ pre.decls⟩, toks ++ pt)
+  return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
 Lake does not track `include_str`: change this file when the prelude changes (rev 23). -/
@@ -458,7 +458,7 @@ def withIoPrelude (prog : Syntax.Program) (src : String)
     | none => Syntax.Lexer.tokenize src
   let used := mentions ids? userToks names
   if !used then return prog
-  return ⟨prog.decls ++ pre.decls⟩
+  return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/unsafe.clvr`: permission tokens (SPEC-v3 §11.4). (rev 2) -/
 def unsafePrelude : String := include_str "Prelude/unsafe.clvr"
@@ -471,7 +471,7 @@ def withUnsafePrelude (prog : Syntax.Program) (toks : Array Syntax.Token)
   let names := pre.decls.map (·.name)
   if prog.decls.any (names.contains ·.name) then return prog
   unless mentions ids? toks ["Perm", "RawPtr", "unsafe"] do return prog
-  return ⟨prog.decls ++ pre.decls⟩
+  return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/mmio.clvr`: hardware MMIO capability and barriers.
 Lake does not track `include_str`: change this file when the prelude changes (rev 5). -/
@@ -485,7 +485,7 @@ def withMmioPrelude (prog : Syntax.Program) (toks : Array Syntax.Token)
   let names := pre.decls.map (·.name)
   if prog.decls.any (names.contains ·.name) then return prog
   unless mentions ids? toks ["Mmio", "MmioRegion"] do return prog
-  return ⟨prog.decls ++ pre.decls⟩
+  return { prog with decls := prog.decls ++ pre.decls }
 
 /-- A resolved package build (`Pkg.resolve`) as a surface AST with the prelude
 declarations it uses, checked for `@hw` outside the prelude and for `@native` outside the

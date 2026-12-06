@@ -91,7 +91,7 @@ def elaborate (src : String) : Except String Elaborated := do
     decls := decls ++ [.func { pos := p, name := "main", params, ret := none,
                                body := .expr (.block p stmts) }]
   -- the preludes a script uses (the standard capabilities when it names `io`)
-  let ast ← Driver.finishParse ⟨decls⟩ (if usesIo then src ++ "\nIo" else src)
+  let ast ← Driver.finishParse { decls } (if usesIo then src ++ "\nIo" else src)
   let (core, index) ← Driver.checkAstWith ast true (some (infoOf toks))
   return { core, index, decls := prog.decls, stmts, usesIo }
 

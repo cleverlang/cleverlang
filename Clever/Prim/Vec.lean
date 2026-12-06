@@ -148,6 +148,10 @@ def names : List String :=
    "blend", "min", "max", "minS", "maxS", "addSat", "subSat", "addSatS", "subSatS",
    "countBits", "concat", "lowHalf", "highHalf", "compressLanes", "maskBits"]
 
+/-- Method names handled by `VecPrim` under `.method` dispatch. -/
+def methodNames : List String :=
+  ["eq", "lt", "ltS", "lane", "withLane", "shuffle"]
+
 def binName : VBin → String
   | .add => "+%" | .sub => "-%" | .mul => "*%" | .and => "&" | .or => "|" | .xor => "^"
   | .eq => "eq" | .lt => "lt" | .mulHi => "mulHi" | .mulHiDbl => "mulHiDbl"

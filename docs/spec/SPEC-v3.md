@@ -669,8 +669,12 @@ Files: `Clever/Core/Elab/Data.lean`, `Clever/Flow/Lower/Data.lean`,
   Inside a function whose receiver is a record or value class, a field is reachable
   unqualified; it hides a constant of the same name (locals hide it). A duplicate extension
   and an extension named like a built-in method of its head (`U64.toU32`, `copy`, the slice
-  and `Buf` methods, ...) are errors at the declaration. Member *calls* still need the
-  receiver (`this.copy(..)`, not `copy(..)`).
+  and `Buf` methods, ...) are errors at the declaration. Unqualified method calls on `this`
+  are also resolved in all `this` scopes (member functions, extension functions, inherent and
+  trait `impl` blocks, and receiver lambdas) after existing lookup precedence (locals →
+  template parameters → builtins/primitives → in-scope top-level declarations →
+  `this.m(args...)`; a top-level declaration silently wins on collision, and `this.m(...)`
+  disambiguates).
 - **Value classes** `value class C(val v: T) requires .. { .. }`: a distinct one-field record
   type (`C(x)` renders like a record). Every construction (`C(e)`, `copy`) goes through the
   generated checked constructor `C$new` whose `requires` are the class's (trap
@@ -1975,6 +1979,17 @@ without an annotation is therefore an error; `val b: Buf<U8> = Buf()` and `Buf<U
 - Lambda syntax `{ x, y -> body }`, `{ body }` with the implicit parameter `it` when the
   expected type has one parameter; a lambda as the last argument may follow the call's
   parentheses (trailing lambda), and `f { .. }` omits empty parentheses.
+- **Receiver function parameters** (`(&mut T).(A1, ..) -> R`, `(&T).(A1, ..) -> R`,
+  `(T).(A1, ..) -> R`, unparenthesized `T.(A1, ..) -> R`, `Box<T>.(..) -> R`,
+  `Mod.T.(..) -> R`, `T?.(..) -> R`, and `once` variants) bind `this` implicitly to the
+  receiver inside a lambda argument (innermost receiver only; an outer `this` is shadowed,
+  and a lambda parameter cannot be named `this`). The remaining parameters bind explicitly
+  (`{ a, b -> .. }`) or to implicit `it` when there is exactly one non-receiver parameter
+  (a 0-arg receiver lambda does not bind `it`, so an enclosing `it` remains visible).
+  Receiver function types are Kotlin-style compatible in calls and forwarding with their
+  explicit-receiver counterparts (`(&mut T).(A) -> R` ↔ `(&mut T, A) -> R`: invoked as
+  `f(recv, args..)` inside the template, and freely forwarded between both parameter forms).
+  Receiver function types are template-parameter only and cannot be stored (`Fn<..>`).
 - **Captures** are by borrow: a name read inside is a `&` capture, a `var` assigned inside
   is a `&mut` capture. The aliasing rules of call arguments apply to captures for the
   duration of the template call (a `&mut`-captured root may not be another argument).

@@ -1,0 +1,352 @@
+// Receiver lambdas (`(&mut T).() -> R`, `T.() -> R`, etc.) and unqualified `this` method calls:
+// DSL builders with inherent `impl` blocks, nested `this` shadowing with outer `it` capture,
+// all receiver/parameter/once forms, scope and precedence rules, built-in method unqualified
+// calls, Kotlin-style forwarding compatibility, and formal proofs via `law ... proof by simp`.
+
+// --- 1. DSL Builder + Inherent `impl` + Nested `this` & `it` capture ---
+
+data Ui(val sum: U64, val items: U32, val rows: U32)
+
+data Row(val tag: U32, val acc: U64, val count: U32)
+
+fun repeat(n: U32, f: (U32) -> Unit) {
+  for (i in 0u32 until n) { f(i) }
+}
+
+fun build(ui: &mut Ui, f: (&mut Ui).() -> U64): U64 = f(ui)
+
+impl Row {
+  fun addRaw(&mut this, v: U64) {
+    this = Row(tag, acc + v, count + 1u32)
+  }
+
+  fun item(&mut this, weight: U32, idx: U32) {
+    // Unqualified mutual method call inside inherent `impl`
+    addRaw(weight.toU64() * 10u64 + idx.toU64())
+  }
+
+  fun weightedTotal(&this): U64 = acc + tag.toU64() * 1000u64 + count.toU64()
+}
+
+impl Ui {
+  fun record(&mut this, delta: U64, n: U32) {
+    this = Ui(sum + delta, items + n, rows + 1u32)
+  }
+
+  fun row(&mut this, f: (&mut Row).() -> Unit) {
+    var r = Row(rows + 1u32, 0u64, 0u32)
+    f(r)
+    // Unqualified mutual method call inside inherent `impl`
+    record(r.weightedTotal(), r.count)
+  }
+
+  fun summary(&this): U64 = sum * 100u64 + items.toU64() * 10u64 + rows.toU64()
+}
+
+export fun dslNested(base: U32): U64 {
+  var ui = Ui(0u64, 0u32, 0u32)
+  build(ui) {
+    // 0-arg receiver lambda `row { ... }` does NOT bind `it`; captures outer `it` from `repeat`
+    // while innermost `this` (`Row`) cleanly shadows outer `this` (`Ui`).
+    repeat(3u32) {
+      row {
+        item(base, it)
+        item(base + 1u32, it)
+      }
+    }
+    summary()
+  }
+}
+
+// --- 2. All parameter & receiver forms ---
+
+fun withUiArg(ui: &Ui, x: U32, f: (&Ui).(U32) -> U64): U64 = f(ui, x)
+
+fun withUiPair(ui: &mut Ui, a: U32, b: U32, f: (&mut Ui).(U32, U32) -> U64): U64 = f(ui, a, b)
+
+fun <T, R> withVal(x: T, f: T.() -> R): R = f(x)
+
+data Box<T>(val inner: T)
+
+impl<T> Box<T> {
+  fun unwrap(&this): T = inner
+  fun getInner(&this): T = unwrap()
+}
+
+fun <T, R> withBox(b: Box<T>, f: Box<T>.() -> R): R = f(b)
+
+module Mod(K: U32) {
+  data T(val v: U32)
+  fun T.scaled(this): U32 = v * K
+}
+
+instance M10 = Mod(10u32)
+
+fun withMod(x: M10.T, f: M10.T.() -> U32): U32 = f(x)
+
+fun withOpt(x: U32?, f: U32?.() -> U32): U32 = f(x)
+
+fun consumeMut(ui: &mut Ui, f: once(&mut Ui).() -> U64): U64 = f(ui)
+
+fun consumeOwn(x: U32, f: once U32.() -> U64): U64 = f(x)
+
+fun takeBytes(b: Bytes): U64 = b.len
+
+export fun paramForms(a: U32, b: U32): U64 {
+  var ui = Ui(a.toU64(), 1u32, 0u32)
+  // Parenthesized arrow-less receiver lambda
+  val p0 = build(ui, {
+    record(b.toU64(), 2u32)
+    summary()
+  })
+  // Explicit zero-arg arrow `{ -> ... }`
+  val p1 = build(ui) { -> summary() }
+  // `(&T).(A) -> R` with implicit `it` and explicit `{ x -> ... }`
+  val p2 = withUiArg(ui, b) { summary() + it.toU64() }
+  val p3 = withUiArg(ui, b) { x -> summary() + x.toU64() * 2u64 }
+  // `(&mut T).(A, B) -> R` with `{ x, y -> ... }`
+  val p4 = withUiPair(ui, a, b) { x, y ->
+      record(x.toU64() + y.toU64(), 1u32)
+    summary()
+  }
+  p0 + p1 + p2 + p3 + p4
+}
+
+export fun unparenReceivers(x: U32, hasOpt: Bool): U64 {
+  // Unparenthesized owned receiver `T.() -> R` and built-in `U32.toU64()`
+  val r1 = withVal<U32, U64>(x) { toU64() + 5u64 }
+  // Generic record `Box<T>.() -> R` with unqualified field and method reads
+  val r2 = withBox<U32, U64>(Box(x)) { inner.toU64() + getInner().toU64() }
+  // Module instance `M10.T.() -> U32`
+  val r3 = withMod(M10.T(x)) { scaled() + v }.toU64()
+  // Optional receiver `U32?.() -> U32`
+  val opt: U32? = if (hasOpt) x else null
+  val r4 = withOpt(opt) {
+    val flag = if (isSome()) 100u32 else 0u32
+    flag + unwrapOr(7u32)
+  }.toU64()
+  r1 + r2 + r3 + r4
+}
+
+export fun onceForms(n: U64, base: U32): U64 {
+  val b1 = Bytes.zeros(n)
+  val b2 = Bytes.zeros(n + 2u64)
+  var ui = Ui(1u64, 0u32, 0u32)
+  val a = consumeMut(ui) {
+    val k = takeBytes(b1)
+    record(k, 1u32)
+    summary()
+  }
+  val c = consumeOwn(base) { toU64() + takeBytes(b2) }
+  a + c
+}
+
+// --- 3. All unqualified `this` scopes & precedence ---
+
+// `data` member function + extension function + inherent `impl` + top-level collision
+fun bump(x: U32): U32 = x + 100u32
+
+data Acc(val n: U32) {
+  fun step(&this, k: U32): U32 = n + k
+  fun stepTwice(&this, k: U32): U32 = step(k) + step(k)
+  fun bump(&this, k: U32): U32 = n + k * 2u32
+}
+
+fun Acc.extCall(&this, k: U32): U32 {
+  // Top-level `bump` silently wins over `this.bump`; explicit `this.bump` calls member.
+  // `stepTwice` is unqualified member call inside extension function.
+  bump(k) + this.bump(k) + stepTwice(k)
+}
+
+fun withAcc(a: &Acc, f: (&Acc).() -> U32): U32 = f(a)
+
+// Trait `impl`: sibling receiver trait method (>=1 arg) + inherent/other trait methods
+trait Measurable {
+  fun baseWeight(&this): U32
+  fun measure(&this, factor: U32): U32
+  fun doubledMeasure(&this, factor: U32): U32
+}
+
+trait Bonus {
+  fun bonus(&this): U32
+}
+
+data Item(val v: U32)
+
+impl Item {
+  fun inherentBoost(&this): U32 = v + 3u32
+}
+
+impl Bonus for Item {
+  fun bonus(&this): U32 = v + 1u32
+}
+
+impl Measurable for Item {
+  fun baseWeight(&this): U32 = v * 2u32
+  fun measure(&this, factor: U32): U32 = baseWeight() * factor + inherentBoost() + bonus()
+  fun doubledMeasure(&this, factor: U32): U32 = measure(factor) + measure(factor)
+}
+
+// Static trait method coexistence: `Foo` implements `Empty` (static `empty()`)
+// AND defines `fun Foo.empty(&this)` -> unqualified `empty()` resolves to `Foo.empty`.
+trait Empty {
+  fun empty(): This
+}
+
+data Foo(val x: U32)
+
+impl Empty for Foo {
+  fun empty(): Foo = Foo(0u32)
+}
+
+fun Foo.empty(&this): U32 = x + 42u32
+
+fun withFoo(f: &Foo, body: (&Foo).() -> U32): U32 = body(f)
+
+export fun scopesAndPrecedence(n: U32, k: U32): U32 {
+  val a = Acc(n)
+  val s1 = a.extCall(k) + withAcc(a) { bump(k) + this.bump(k) }
+  val item = Item(n)
+  val s2 = item.doubledMeasure(k)
+  val f = Foo(n)
+  val s3 = withFoo(f) { empty() }
+  val s4 = Foo.empty().x
+  s1 + s2 + s3 + s4
+}
+
+// --- 4. Built-in method unqualified calls ---
+
+fun takeSliceLen(s: &Slice<U32>): U64 = s.len
+
+fun withBuf(b: &mut Buf<U32>, f: (&mut Buf<U32>).() -> U64): U64 = f(b)
+
+fun <T> withShared(x: &T, f: (&T).() -> T): T = f(x)
+
+fun <T> genericShare(x: &T): T = withShared(x) { share() }
+
+export fun builtinUnqualified(a: U32, b: U32, c: U32): U64 {
+  var buf = Buf<U32>()
+  val r1 = withBuf(buf) {
+    push(a)
+    push(b)
+    push(c)
+    val subLen = takeSliceLen(sub(0u64, 2u64))
+    val subLen2 = sub(0u64, 2u64).len
+    val last = pop() ?: 0u32
+    val afterPop = len()
+    clear()
+    val afterClear = len()
+    (subLen + subLen2) * 1000u64 + last.toU64() * 10u64 + afterPop + afterClear
+  }
+  val r2 = withVal<U32, U64>(a) { toU64() }
+  val cloned = genericShare(Box(b))
+  var bs = Bytes.zeros(2u64)
+  val bsCopy = genericShare(bs)
+  bs.push(1u8)
+  r1 + r2 + cloned.inner.toU64() + bs.len + bsCopy.len
+}
+
+// --- 5. Kotlin-style forwarding compatibility ---
+
+fun applyPlainMut(ui: &mut Ui, k: U32, f: (&mut Ui, U32) -> Unit) {
+  f(ui, k)
+}
+
+fun applyRecvMut(ui: &mut Ui, k: U32, f: (&mut Ui).(U32) -> Unit) {
+  f(ui, k)
+}
+
+fun forwardRecvToPlain(ui: &mut Ui, k: U32, f: (&mut Ui).(U32) -> Unit) {
+  applyPlainMut(ui, k, f)
+}
+
+fun forwardPlainToRecv(ui: &mut Ui, k: U32, f: (&mut Ui, U32) -> Unit) {
+  applyRecvMut(ui, k, f)
+}
+
+fun evalRecvUi(ui: &Ui, k: U32, f: (&Ui).(U32) -> U32): U32 = f(ui, k)
+
+fun readUiWith(ui: &Ui, k: U32): U32 = ui.items + ui.rows + k
+
+export fun forwardingCompat(a: U32, b: U32): U64 {
+  var ui = Ui(0u64, 0u32, 0u32)
+  forwardRecvToPlain(ui, a) {
+    record(it.toU64(), 1u32)
+  }
+  forwardPlainToRecv(ui, b) { u, v ->
+      u.record(v.toU64() * 2u64, 2u32)
+  }
+  val stored: Fn<(&Ui, U32) -> U32> = readUiWith
+  val v1 = evalRecvUi(ui, a, stored)
+  val storedLam: Fn<(&Ui, U32) -> U32> = { u, k -> u.items * 10u32 + k }
+  val v2 = evalRecvUi(ui, b, storedLam)
+  ui.summary() + v1.toU64() + v2.toU64()
+}
+
+// --- 6. Pure-value receiver lambda DSL + Formal Proof ---
+
+data PureAcc(val v: U32)
+
+impl PureAcc {
+  fun inc(&mut this, d: U32) {
+    this = PureAcc(v +% d)
+  }
+}
+
+fun runPure(a: &mut PureAcc, f: (&mut PureAcc).() -> Unit) {
+  f(a)
+}
+
+fun pureDslAdd(x: U32, y: U32): U32 {
+  var a = PureAcc(x)
+  runPure(a) {
+    inc(y)
+  }
+  a.v
+}
+
+law pure_dsl_add_eq(x: U32, y: U32): pureDslAdd(x, y) == x +% y
+  proof by simp
+
+export fun pureDsl(x: U32, y: U32): U32 = pureDslAdd(x, y)
+
+// --- 7. Trait default-method lambdas (SPEC §3.1 + receiver lambda inside default body) ---
+
+fun <R> runThunk(f: () -> R): R = f()
+
+data Helper(val k: U32)
+
+impl Helper {
+  fun cmp(&this, x: U32): U32 = k + x
+}
+
+fun withHelper(h: &Helper, f: (&Helper).() -> U32): U32 = f(h)
+
+trait MyCmp {
+  fun cmp(&this, other: &This): I32
+  fun lt(&this, other: &This): Bool = runThunk { cmp(this, other) < 0i32 }
+  fun withHelperCmp(&this, x: U32): U32 {
+    val h = Helper(x)
+    withHelper(h) { cmp(10u32) }
+  }
+}
+
+data Score(val s: U32)
+
+impl MyCmp for Score {
+  fun cmp(&this, other: &Score): I32 {
+    when {
+      s < other.s -> -1i32
+      s > other.s -> 1i32
+      else -> 0i32
+    }
+  }
+}
+
+export fun traitDefaultLambda(a: U32, b: U32): U32 {
+  val sa = Score(a)
+  val sb = Score(b)
+  val isLt = if (sa.lt(sb)) 1000u32 else 0u32
+  val hVal = sa.withHelperCmp(a)
+  isLt + hVal
+}

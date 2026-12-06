@@ -136,6 +136,8 @@ def register(m):
     register_show(m)
     register_stored(m)
     register_codec(m)
+    register_receiver_lambda(m)
+    register_std_receiver_lambda(m)
 
 
 def register_generic(m):
@@ -1353,4 +1355,234 @@ def register_stored(m):
         ("heapResult", heap_result, [[3], [0]]),
         ("traps", sq, [[4], [2**32 - 1], [2**32]]),
         ("thunk", lambda a: add(64, mul(64, a, 2), mul(64, a, 2)), [[3], [2**62], [2**63]]),
+    ]
+
+
+def register_receiver_lambda(m):
+    """poly_receiver_lambda: independent operation-by-operation reference model for
+    receiver lambdas, unqualified `this` resolution, built-in receiver methods,
+    Kotlin-style forwarding compatibility, and pure-value DSL laws."""
+    CASE = m.CASE
+    add, mul, wadd = m.add, m.mul, m.wadd
+    M32 = 2**32 - 1
+
+    def ui_summary(ui):
+        s, items, rows = ui
+        return add(64, add(64, mul(64, s, 100), mul(64, items, 10)), rows)
+
+    def ui_record(ui, delta, n):
+        s, items, rows = ui
+        return (add(64, s, delta), add(32, items, n), add(32, rows, 1))
+
+    def dsl_nested(base):
+        ui = (0, 0, 0)
+        for it in range(3):
+            r_tag = add(32, ui[2], 1)
+            r_acc, r_count = 0, 0
+            # item(base, it)
+            v1 = add(64, mul(64, base, 10), it)
+            r_acc = add(64, r_acc, v1)
+            r_count = add(32, r_count, 1)
+            # item(base + 1, it)
+            w = add(32, base, 1)
+            v2 = add(64, mul(64, w, 10), it)
+            r_acc = add(64, r_acc, v2)
+            r_count = add(32, r_count, 1)
+            wt = add(64, add(64, r_acc, mul(64, r_tag, 1000)), r_count)
+            ui = ui_record(ui, wt, r_count)
+        return ui_summary(ui)
+
+    def param_forms(a, b):
+        ui = (a, 1, 0)
+        ui = ui_record(ui, b, 2)
+        p0 = ui_summary(ui)
+        p1 = ui_summary(ui)
+        p2 = add(64, ui_summary(ui), b)
+        p3 = add(64, ui_summary(ui), mul(64, b, 2))
+        ui = ui_record(ui, add(64, a, b), 1)
+        p4 = ui_summary(ui)
+        return add(64, add(64, add(64, add(64, p0, p1), p2), p3), p4)
+
+    def unparen_receivers(x, has_opt):
+        r1 = add(64, x, 5)
+        r2 = add(64, x, x)
+        r3 = add(32, mul(32, x, 10), x)
+        flag = 100 if has_opt else 0
+        r4 = add(32, flag, x if has_opt else 7)
+        return add(64, add(64, add(64, r1, r2), r3), r4)
+
+    def once_forms(n, base):
+        b1_len = n
+        b2_len = add(64, n, 2)
+        ui = (1, 0, 0)
+        ui = ui_record(ui, b1_len, 1)
+        a = ui_summary(ui)
+        c = add(64, base, b2_len)
+        return add(64, a, c)
+
+    def scopes_and_precedence(n, k):
+        bump_top = add(32, k, 100)
+        bump_mem = add(32, n, mul(32, k, 2))
+        step = add(32, n, k)
+        step_twice = add(32, step, step)
+        ext_call = add(32, add(32, bump_top, bump_mem), step_twice)
+        with_acc = add(32, bump_top, bump_mem)
+        s1 = add(32, ext_call, with_acc)
+        # Item.doubledMeasure(k)
+        bw = mul(32, n, 2)
+        meas = add(32, add(32, mul(32, bw, k), add(32, n, 3)), add(32, n, 1))
+        s2 = add(32, meas, meas)
+        # Foo.empty(&this) vs Foo.empty()
+        s3 = add(32, n, 42)
+        s4 = 0
+        return add(32, add(32, add(32, s1, s2), s3), s4)
+
+    def builtin_unqualified(a, b, c):
+        buf = [a, b, c]
+        sub_len = len(buf[0:2])
+        sub_len2 = len(buf[0:2])
+        last = buf.pop()
+        after_pop = len(buf)
+        buf.clear()
+        after_clear = len(buf)
+        r1 = add(64, add(64, add(64, mul(64, add(64, sub_len, sub_len2), 1000),
+                                 mul(64, last, 10)), after_pop), after_clear)
+        bs = [0, 0]
+        bs_copy = list(bs)
+        bs.append(1)
+        return add(64, add(64, add(64, add(64, r1, a), b), len(bs)), len(bs_copy))
+
+    def forwarding_compat(a, b):
+        ui = (0, 0, 0)
+        ui = ui_record(ui, a, 1)
+        ui = ui_record(ui, mul(64, b, 2), 2)
+        v1 = add(32, add(32, ui[1], ui[2]), a)
+        v2 = add(32, mul(32, ui[1], 10), b)
+        return add(64, add(64, ui_summary(ui), v1), v2)
+
+    def trait_default_lambda(a, b):
+        is_lt = 1000 if a < b else 0
+        h_val = add(32, a, 10)
+        return add(32, is_lt, h_val)
+
+    CASE["poly_receiver_lambda"] = [
+        ("dslNested", dsl_nested, [[0], [5], [100], [M32]]),
+        ("paramForms", param_forms, [[0, 0], [3, 5], [100, 250]]),
+        ("unparenReceivers", unparen_receivers,
+         [[0, False], [0, True], [7, True], [7, False], [1000, True], [M32, True]]),
+        ("onceForms", once_forms, [[0, 0], [4, 10], [17, 3]]),
+        ("scopesAndPrecedence", scopes_and_precedence, [[0, 0], [3, 4], [10, 5], [100, 7]]),
+        ("builtinUnqualified", builtin_unqualified, [[1, 2, 3], [0, 0, 0], [10, 20, 30], [M32, 7, 9]]),
+        ("forwardingCompat", forwarding_compat, [[0, 0], [5, 7], [12, 34]]),
+        ("pureDsl", lambda x, y: wadd(32, x, y), [[0, 0], [3, 4], [M32, 1], [M32, M32]]),
+        ("traitDefaultLambda", trait_default_lambda, [[1, 2], [5, 5], [10, 3], [0, 1]]),
+    ]
+
+
+def register_std_receiver_lambda(m):
+    """std_receiver_lambda: independent Python reference model for cross-package `std`
+    extension calls inside receiver lambdas (`std.strings`, `std.collections`, `std.math`)."""
+    import json
+    CASE = m.CASE
+    add, mul = m.add, m.mul
+    DIG = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+    class StrV:
+        def __init__(self, text):
+            self.text = text
+
+        def __str__(self):
+            return json.dumps(self.text, ensure_ascii=False)
+
+    def js(text):
+        return json.dumps(text).replace(" ", "\\u0020")
+
+    def str_ops(s_arg, p_arg):
+        s = json.loads(s_arg)
+        prefix = json.loads(p_arg)
+        t = s.strip()
+        has_pre = t.startswith(prefix)
+        n = len(s.encode("utf-8"))
+        tn = len(t.encode("utf-8"))
+        tag = "yes" if has_pre else "no"
+        return StrV(f"{tag}:{t}:{n}:{tn}")
+
+    def buf_ops(a, b, c, d):
+        xs = sorted(set([a, b, c, d]))[::-1]
+        n = len(xs)
+        h = 1
+        for v in xs:
+            h = add(64, mul(64, h, 100), v)
+        return add(64, mul(64, h, 10), n)
+
+    def radix_ops(x, base):
+        if x == 0:
+            return StrV("0")
+        out = ""
+        v = x
+        while v:
+            out = DIG[v % base] + out
+            v //= base
+        return StrV(out)
+
+    def bytes_ops(b, prefix_len):
+        n = len(b)
+        first = b[0] if n > 0 else 0
+        sub_n = prefix_len if prefix_len <= n else 0
+        try:
+            bytes(b).decode("utf-8")
+            ok = 1
+        except UnicodeDecodeError:
+            ok = 0
+        return add(64, add(64, add(64, mul(64, first, 10000), mul(64, sub_n, 1000)), mul(64, n, 10)), ok)
+
+    def math_coexist(v, x):
+        fv = add(64, mul(64, v, 3), 1)
+        return add(64, add(64, fv, fv), x)
+
+    def codepoints_ops(s_arg):
+        s = json.loads(s_arg)
+        total = 0
+        count = 0
+        for ch in s:
+            total = add(64, total, ord(ch))
+            count = add(64, count, 1)
+        return add(64, mul(64, total, 100), count)
+
+    CASE["std_receiver_lambda"] = [
+        ("strOps", str_ops, [
+            [js("  hello world  "), js("hello")],
+            [js("\tclever\n"), js("rust")],
+            [js("   "), js("")],
+            [js(" café "), js("caf")],
+        ]),
+        ("bufOps", buf_ops, [
+            [5, 2, 5, 1],
+            [9, 9, 9, 9],
+            [1, 2, 3, 4],
+            [40, 10, 30, 20],
+        ]),
+        ("radixOps", radix_ops, [
+            [0, 10],
+            [255, 16],
+            [35, 36],
+            [42, 2],
+        ]),
+        ("bytesOps", bytes_ops, [
+            [list(b"clever"), 3],
+            [list(b"clever"), 99],
+            [[0xFF, 0xFE, 0x01], 2],
+            [[], 0],
+        ]),
+        ("mathCoexist", math_coexist, [
+            [0, 0],
+            [4, 7],
+            [100, 42],
+        ]),
+        ("codepointsOps", codepoints_ops, [
+            [js("")],
+            [js("abc")],
+            [js("café")],
+            [js("λx")],
+        ]),
     ]
