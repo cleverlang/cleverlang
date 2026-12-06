@@ -59,6 +59,6 @@ done
 echo "== no trap in the AES kernels (clever prove)"
 mkdir -p out/hw
 .lake/build/bin/clever prove tests/hw/aes_kernel.clvr -o out/hw/aes_kernel.proofs.json
-echo "== assembly (tests/asm/sha256_hw.toml, sha512_hw.toml, keccak_x2.toml, clmul.toml, crc32_hw.toml, crc32c_hw.toml, udot_hw.toml, aes_ctr.toml, aes_dec.toml)"
-python3 tools/check_asm.py sha256_hw sha512_hw keccak_x2 clmul crc32_hw crc32c_hw udot_hw aes_ctr aes_dec
+echo "== assembly (tests/asm/sha256_hw.toml, sha512_hw.toml, keccak_x1.toml, keccak_x2.toml, keccak_32.toml, keccak_64.toml, clmul.toml, crc32_hw.toml, crc32c_hw.toml, udot_hw.toml, aes_ctr.toml, aes_dec.toml)"
+python3 tools/check_asm.py sha256_hw sha512_hw keccak_x1 keccak_x2 keccak_32 keccak_64 clmul crc32_hw crc32c_hw udot_hw aes_ctr aes_dec
 echo "hw: all checks passed"
