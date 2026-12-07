@@ -183,6 +183,10 @@ lake env lean Clever/Tests/WasmCheck.lean || exit 1
 python3 tests/wasm_direct/check.py || exit 1
 python3 tests/wasm_direct/gen.py --quick
 
+@@ vector multiply and compaction: values, native instructions and secret operands (tests/vec)
+inputs: tests/vec/ tests/sec/check_tbl16.py Clever/Prim/Vec.lean Clever/Core/Secrecy.lean Clever/Flow/Scalarize.lean Clever/Backend/WasmIsel.lean
+tests/vec/run.sh
+
 @@ method names: a method may have any name, in every position (tests/names)
 inputs: tests/names/ Clever/Core/
 python3 tests/names/check.py

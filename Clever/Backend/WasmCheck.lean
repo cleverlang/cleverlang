@@ -62,11 +62,11 @@ def Shape.scalar : Shape → VT
 /-- Operand and result types of a vector operation; `none`: there is no such instruction. -/
 def VOp.sig? : VOp → Option (List VT × VT)
   | .not | .popcnt8 => some ([.v128], .v128)
-  | .and | .or | .xor | .andnot | .swizzle => some ([.v128, .v128], .v128)
+  | .and | .or | .xor | .andnot | .swizzle | .q15MulRSat => some ([.v128, .v128], .v128)
   | .bitselect => some ([.v128, .v128, .v128], .v128)
   | .add _ | .sub _ | .eq _ | .ltS _ => some ([.v128, .v128], .v128)
   | .mul s => if s == .i8x16 then none else some ([.v128, .v128], .v128)
-  | .ltU s | .minU s | .maxU s | .minS s | .maxS s | .extmulU _ s =>
+  | .ltU s | .minU s | .maxU s | .minS s | .maxS s | .extmulU _ s | .extmulS _ s =>
     if s == .i64x2 then none else some ([.v128, .v128], .v128)
   | .addSatU s | .subSatU s | .addSatS s | .subSatS s =>
     if s == .i8x16 || s == .i16x8 then some ([.v128, .v128], .v128) else none

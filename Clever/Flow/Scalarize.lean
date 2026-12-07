@@ -126,6 +126,12 @@ def scalarOf (xs : List Operand) : SM Operand := do
   | [x] => pure x
   | _ => throw "Scalarize: expected a scalar operand"
 
+private def signExtendLane (l w : W) (x : Operand) : SM Operand := do
+  let top := imm w (2 ^ (l.bits - 1))
+  let z ← fresh (.bv w) "lane"
+  emit (.zext z l w x)
+  bin .sub w (← bin .xor w (.local z) top) top
+
 /-- `mulHiDbl` / `mulHiDblRound` on one lane (`l` is `w16` or `w32`), as the portable C
 computes it: the lanes sign-extended to twice the width, `2ab (+ 2^(bits-1))` there, its
 upper half; the one product that overflows (`a = b = -2^(bits-1)`) gives `-2^(bits-1)`,
@@ -133,11 +139,7 @@ and flipping every bit of it gives the saturated `2^(bits-1) - 1`. -/
 def mulHiDbl (round : Bool) (l : W) (a b : Operand) : SM Operand := do
   let w := VecPrim.dbl l
   let top := 2 ^ (l.bits - 1)
-  let sext (x : Operand) : SM Operand := do
-    let z ← fresh (.bv w) "lane"
-    emit (.zext z l w x)
-    bin .sub w (← bin .xor w (.local z) (imm w top)) (imm w top)
-  let prod ← bin .mul w (← sext a) (← sext b)
+  let prod ← bin .mul w (← signExtendLane l w a) (← signExtendLane l w b)
   let t ← bin .add w prod prod
   let t ← if round then bin .add w t (imm w top) else pure t
   let r ← fresh (.bv l) "lane"
@@ -296,6 +298,14 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
           let sign ← bin .lshr l a (imm l (l.bits - 1))
           sel l ovf (← bin .add l (imm l (l.modulus / 2 - 1)) sign) r
       set i r
+  | .mulLane roundHigh l n idx =>
+    for i in List.range n do
+      let (a, b) := (lane 0 i, lane 1 idx)
+      set i (← if roundHigh then mulHiDbl true l a b else bin .mul l a b)
+  | .mulAcc sub l n idx =>
+    for i in List.range n do
+      let product ← bin .mul l (lane 1 i) (lane 2 (idx.getD i))
+      set i (← bin (if sub then .sub else .add) l (lane 0 i) product)
   | .not l n =>
     for i in List.range n do
       let d ← fresh (.bv l) "lane"
@@ -327,6 +337,15 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
       let zb ← fresh (.bv w) "lane"
       emit (.zext zb l w (lane 1 i))
       set j (← bin .mul w (.local za) (.local zb))
+  | .mulWideS accumulate hi l n =>
+    let w := VecPrim.dbl l
+    let a := if accumulate then 1 else 0
+    for j in List.range (n / 2) do
+      let i := (if hi then n / 2 else 0) + j
+      let x ← signExtendLane l w (lane a i)
+      let y ← signExtendLane l w (lane (a + 1) i)
+      let product ← bin .mul w x y
+      set j (← if accumulate then bin .add w (lane 0 j) product else pure product)
   | .lane _ _ i =>
     let some d := ds.head? | throw "Scalarize: `lane` without a result"
     emit (.mov d (lane 0 i))
@@ -468,6 +487,24 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
         acc ← sel .w8 c (lane 0 i) acc
       set j acc
     let some cd := (outs[1]?.getD []).head? | throw "Scalarize: `compressLanes` without a count"
+    emit (.mov cd cnt)
+  | .compressWide l n =>
+    let k ← scalarOf (as[1]?.getD [])
+    let mut cnt := imm .w64 0
+    let mut packed := #[imm l 0]
+    for i in (List.range n).reverse do
+      let keep ← bin .and .w64 (← bin .lshr .w64 k (imm .w64 i)) (imm .w64 1)
+      cnt ← bin .add .w64 cnt keep
+      let bit ← fresh (.bv l) "lane"
+      emit (.trunc bit .w64 l keep)
+      let mask ← bin .sub l (imm l 0) (.local bit)
+      packed ← (Array.range (n - i)).mapM fun j => do
+        let a := packed[j]?.getD (imm l 0)
+        let b := if j == 0 then lane 0 i else packed[j - 1]!
+        let delta ← bin .xor l a b
+        bin .xor l a (← bin .and l mask delta)
+    for (x, i) in packed.toList.zipIdx do set i x
+    let some cd := (outs[1]?.getD []).head? | throw s!"Scalarize: `{p.name}` without a count"
     emit (.mov cd cnt)
   | .concat _ n =>
     for i in List.range (2 * n) do set i (if i < n then lane 0 i else lane 1 (i - n))

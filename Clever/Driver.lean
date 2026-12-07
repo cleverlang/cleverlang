@@ -959,7 +959,7 @@ def compileWasmC (src : String) (optimize : Bool := true)
 for `Target.wasm` (innermost literal loops expanded, small scalar helpers flattened, if-
 conversion: the wasm-only steps of docs/guides/OPTIMIZER.md, tuned for V8), then legalized by
 `Legalize.legalizeWasmDirect`, which keeps `mulhiU 64` and, when the emitter can map them to
-`simd128` (`Backend.WasmDirect.vecOk`), the 128-bit vectors. Last, self tail calls become
+`simd128` (`Backend.WasmDirect.keepVecFns`), the 128-bit vectors. Last, self tail calls become
 loops (`Flow.TailRec`, as LLVM's tail-recursion elimination on the other route). -/
 def toFlowWasmDirect (core : Core.Program) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})

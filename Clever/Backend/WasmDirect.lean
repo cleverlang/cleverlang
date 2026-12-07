@@ -140,6 +140,7 @@ def _root_.Clever.Backend.Wasm.VOp.code : VOp → List UInt8
   | .not => Enc.simd 0x4D | .and => Enc.simd 0x4E | .andnot => Enc.simd 0x4F
   | .or => Enc.simd 0x50 | .xor => Enc.simd 0x51 | .bitselect => Enc.simd 0x52
   | .anyTrue => Enc.simd 0x53 | .swizzle => Enc.simd 0x0E | .popcnt8 => Enc.simd 0x62
+  | .q15MulRSat => Enc.simd 0x82
   | .add s => Enc.simd (shaped s [0x6E, 0x8E, 0xAE, 0xCE])
   | .sub s => Enc.simd (shaped s [0x71, 0x91, 0xB1, 0xD1])
   | .mul s => Enc.simd (shaped s [0, 0x95, 0xB5, 0xD5])
@@ -165,6 +166,8 @@ def _root_.Clever.Backend.Wasm.VOp.code : VOp → List UInt8
   | .bitmask s => Enc.simd (shaped s [0x64, 0x84, 0xA4, 0xC4])
   | .extmulU hi s => Enc.simd (shaped s
       (if hi then [0x9F, 0xBF, 0xDF, 0] else [0x9E, 0xBE, 0xDE, 0]))
+  | .extmulS hi s => Enc.simd (shaped s
+      (if hi then [0x9D, 0xBD, 0xDD, 0] else [0x9C, 0xBC, 0xDC, 0]))
 
 def _root_.Clever.Backend.Wasm.NumOp.code : NumOp → List UInt8
   | .ibin w op => [IOp.code w op]

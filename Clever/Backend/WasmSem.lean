@@ -103,11 +103,13 @@ inductive VOp where
   | shuffle (idx : List Nat)
   | swizzle
   | popcnt8
+  | q15MulRSat
   | anyTrue
   | allTrue (s : Shape)
   | bitmask (s : Shape)
-  /-- `extmul_low/high_*_u`: `s` is the shape of the operands (8, 16 or 32 bits). -/
+  /-- `extmul_low/high_*`: `s` is the shape of the operands (8, 16 or 32 bits). -/
   | extmulU (high : Bool) (s : Shape)
+  | extmulS (high : Bool) (s : Shape)
   deriving Repr, BEq, Inhabited, DecidableEq
 
 /-- Numeric instructions: pop `arity` values, push one. -/
@@ -298,6 +300,8 @@ def VOp.eval : VOp → List Nat → Nat
   | .swizzle, [a, b] =>
     lanemap .i8x16 (fun j => if j < 16 then lane 8 a j else 0) b
   | .popcnt8, [a] => lanemap .i8x16 (popcount 8) a
+  | .q15MulRSat, [a, b] =>
+    lanewise .i16x8 (fun x y => satS 16 (Int.fdiv (sval 16 x * sval 16 y + 16384) 32768)) a b
   | .anyTrue, [a] => bool (a % 2 ^ 128 != 0)
   | .allTrue s, [a] => bool ((lanesOf s a).all (· != 0))
   | .bitmask s, [a] =>
@@ -306,6 +310,11 @@ def VOp.eval : VOp → List Nat → Nat
     let h := s.lanes / 2
     let pick (v : Nat) : List Nat := ((lanesOf s v).drop (if high then h else 0)).take h
     ofLanes (2 * s.bits) ((pick a).zipWith (· * ·) (pick b))
+  | .extmulS high s, [a, b] =>
+    let h := s.lanes / 2
+    let pick (v : Nat) := ((lanesOf s v).drop (if high then h else 0)).take h
+    ofLanes (2 * s.bits) ((pick a).zipWith
+      (fun x y => ofInt (2 * s.bits) (sval s.bits x * sval s.bits y)) (pick b))
   | _, _ => 0
 
 def NumOp.arity : NumOp → Nat

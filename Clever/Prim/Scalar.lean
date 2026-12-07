@@ -1,4 +1,4 @@
-import Clever.Prim.Base
+import Clever.Prim.Limb
 
 /-!
 # Clever.Prim.Scalar — carry arithmetic and scalar builtins (SPEC-v1 §5)
@@ -18,6 +18,8 @@ inductive ScalarPrim where
   | addCarry (w : W)
   /-- `subBorrow(a, b, c)`: `(W, W, Bool) → (W, Bool)`. -/
   | subBorrow (w : W)
+  /-- Four-word unsigned carry chains and full products. -/
+  | limb (p : LimbPrim)
   /-- `byteSwap(x)` at `U16`, `U32` or `U64`. -/
   | byteSwap (w : W)
   /-- `select(c, x, y)`: `x` if `c` else `y`; both operands are already evaluated. -/
@@ -36,7 +38,7 @@ namespace ScalarPrim
 
 /-- Surface names (reserved like `mulHi`). -/
 def names : List String := ["addCarry", "subBorrow", "byteSwap", "select", "ctz", "clz",
-  "likely", "unlikely"]
+  "likely", "unlikely"] ++ LimbPrim.names
 
 /-- An upper bound of result `k`, where it is below the type's: `ctz` and `clz` are at
 most the width (SPEC-v1 §5). Used by the optimizer's intervals, the linear engine and the
@@ -48,6 +50,7 @@ def resultMax : ScalarPrim → Nat → Option Nat
 
 def name : ScalarPrim → String
   | .addCarry _ => "addCarry" | .subBorrow _ => "subBorrow" | .byteSwap _ => "byteSwap"
+  | .limb p => p.name
   | .select _ => "select" | .ctz _ => "ctz" | .clz _ => "clz"
   | .expect v => if v then "likely" else "unlikely"
 
@@ -56,7 +59,10 @@ private def firstTy (as : List ArgInfo) : Option Core.Ty := as.findSome? (·.ty)
 /-- Type an application (`none`: not a scalar primitive). -/
 def typeOf (name : String) (form : Form) (args : List ArgInfo) :
     Option (Except String (Typing ScalarPrim)) :=
-  if form != .call || !names.contains name then none else some <|
+  if form != .call || !names.contains name then none else
+  if let some r := LimbPrim.typeOf name args then
+    some (r.map fun t => { prim := .limb t.prim, argTys := t.argTys, constArgs := t.constArgs, ret := t.ret })
+  else some <|
   match name with
   | "addCarry" | "subBorrow" =>
     if args.length != 3 then .error s!"`{name}` takes 3 arguments, got {args.length}" else
@@ -109,6 +115,7 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) :
 
 def flowSig : ScalarPrim → Sig
   | .addCarry w | .subBorrow w => ⟨[.bv w, .bv w, .bv .w1], [.bv w, .bv .w1]⟩
+  | .limb p => p.flowSig
   | .byteSwap w | .ctz w | .clz w => ⟨[.bv w], [.bv w]⟩
   | .select t => ⟨[.bv .w1, t, t], [t]⟩
   | .expect _ => ⟨[.bv .w1], [.bv .w1]⟩
@@ -133,6 +140,7 @@ def eval : ScalarPrim → List PVal → List PVal
     [.bv w (t % w.modulus), .bv .w1 (if t ≥ w.modulus then 1 else 0)]
   | .subBorrow w, [.bv _ a, .bv _ b, .bv _ c] =>
     [.bv w ((a + 2 * w.modulus - b - c) % w.modulus), .bv .w1 (if a < b + c then 1 else 0)]
+  | .limb p, args => p.eval args
   | .byteSwap w, [.bv _ a] => [.bv w (swapBytes w.bytes a)]
   | .select _, [.bv _ c, x, y] => [if c != 0 then x else y]
   | .ctz w, [.bv _ a] => [.bv w (trailingZeros w.bits a)]
@@ -150,6 +158,7 @@ def emitC (p : ScalarPrim) (_wasm : Bool) (dsts args : List String) : Except Str
     let (fn, ty) := if w == .w64 then (s!"__builtin_{op}cll", "unsigned long long")
       else (s!"__builtin_{op}c", "unsigned int")
     .ok [s!"\{ {ty} clv_co; {s} = {fn}({a}, {b}, {c}, &clv_co); {co} = clv_co != 0; }"]
+  | .limb p, ds, args => p.emitC ds args
   | .byteSwap w, [d], [a] => .ok [s!"{d} = __builtin_bswap{w.bits}({a});"]
   | .select _, [d], [c, a, b] => .ok [s!"{d} = CLV_SELECT({c}, {a}, {b});"]
   -- AArch64: rbit + clz and clz, which give the width for 0 themselves (clang folds the test)
@@ -194,6 +203,7 @@ def emitLean (p : ScalarPrim) (args : List String) : String :=
   match p, args with
   | .addCarry w, [a, b, c] => s!"(addCarry{w.bits} {a} {b} {c})"
   | .subBorrow w, [a, b, c] => s!"(subBorrow{w.bits} {a} {b} {c})"
+  | .limb p, args => p.emitLean args
   | .byteSwap w, [a] => s!"(byteSwap{w.bits} {a})"
   | .select _, [c, a, b] => s!"(if {c} then {a} else {b})"
   | .ctz w, [a] => s!"(Prim.ctz{w.bits} {a})"
@@ -241,7 +251,8 @@ def leanPrelude (used : List ScalarPrim) : List String :=
   (ws8.flatMap fun w => if used.contains (.clz w) then count true w else []) ++
   (ws.flatMap fun w => if used.contains (.addCarry w) then carry w else []) ++
   (ws.flatMap fun w => if used.contains (.subBorrow w) then borrow w else []) ++
-  (ws.flatMap fun w => if used.contains (.byteSwap w) then swap w else [])
+  (ws.flatMap fun w => if used.contains (.byteSwap w) then swap w else []) ++
+  LimbPrim.leanPrelude (used.filterMap fun | .limb p => some p | _ => none)
 
 /-- Rewrite into plain scalar Flow (used for both wasm routes). -/
 def expand? (p : ScalarPrim) (dsts : List LocalId) (args : List Operand) (fresh : LocalId) :
@@ -264,6 +275,7 @@ def expand? (p : ScalarPrim) (dsts : List LocalId) (args : List Operand) (fresh 
     let (b, b2) := b.bin .ult w d (.local cz)
     let b := b.push (.bin s .sub w d (.local cz))
     some (b.push (.bin bo .or .w1 b1 b2)).done
+  | .limb p, ds, args => p.expand? ds args fresh
   | .byteSwap w, [d], [x] =>
     -- in log steps: swap the bytes of every 16-bit unit (`(v >> 8) & m | (v & m) << 8`), at
     -- 64 bits then the 16-bit units of every 32-bit one, then rotate by half the width

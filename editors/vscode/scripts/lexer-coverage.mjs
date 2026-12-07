@@ -94,6 +94,7 @@ const probes = {
   class: "value class V(val v: U32)", models: "cap class C models M {",
   module: "module M(N: U64) {", instance: "instance X = M(4)", trait: "trait T {", impl: "impl T for H {",
   type: "type E = U64", package: "package crypto", import: "import crypto.sha256",
+  test: 'test "identity" {', public: "public import crypto.sha256", as: "import crypto.{digest as hash}",
   private: "private fun f() {}", internal: "internal fun f() {}", transparent: "transparent fun f() {}",
   requires: "  requires a < b", ensures: "  ensures result > a", decreases: "while (c) decreases (n) {", invariant: "  invariant (i <= n)",
   par: "par for (i in 0u64 until n) {", reduce: "par reduce for (i, c in xs.chunks(4)) {",

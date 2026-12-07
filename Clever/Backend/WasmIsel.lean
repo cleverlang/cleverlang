@@ -330,7 +330,10 @@ def vecPrimOk : VecPrim → Bool
       | .mul => s != .i8x16
       | .lt | .min | .max | .minS | .maxS => s != .i64x2
       | .addSat | .subSat | .addSatS | .subSatS => s == .i8x16 || s == .i16x8
+      | .mulHiDblRound => s == .i16x8 || s == .i32x4
       | _ => false
+  | .mulLane _ l n _ | .mulAcc _ l n _ | .mulWideS _ _ l n =>
+    l.bits * n == 128 && (l == .w16 || l == .w32)
   | .mulWide _ l n => match shapeOf? l n with
     | some s => s != .i64x2
     | none => false
@@ -341,6 +344,16 @@ def vecPrimOk : VecPrim → Bool
   | .popcount l n => l == .w8 && n == 16
   | _ => false
 
+/-- The Q31 counterpart of `i16x8.q15mulr_sat_s`. Widen first to avoid overflow in
+`a * b + 2^30`. The shifted value is always above −2^31 and at most 2^31. The
+exceptional 2^31 becomes `0x80000000` in the shuffle, and xor saturates it to `0x7fffffff`. -/
+private def q31MulRSat (scratch : Nat) (a b : List Instr) : List Instr :=
+  let half (hi : Bool) :=
+    a ++ b ++ [vop (.extmulS hi .i32x4), .const .v128 (ofLanes 64 [2 ^ 30, 2 ^ 30]),
+      vop (.add .i64x2), .const .i32 31, vop (.shrS .i64x2)]
+  half false ++ half true ++ [vop (.shuffle (byteIdx 4 [0, 2, 4, 6])), .tee scratch, .get scratch,
+    .const .v128 (ofLanes 32 (List.replicate 4 (2 ^ 31))), vop (.eq .i32x4), vop .xor]
+
 /-- A vector primitive as `simd128` code that leaves its results on the stack, first result
 deepest (`none`: not one of `vecPrimOk`). -/
 def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
@@ -350,6 +363,14 @@ def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
   let shape (l : W) (n : Nat) : R Shape := match shapeOf? l n with
     | some s => pure s
     | none => bad
+  let broadcast (l : W) (n idx : Nat) (b : Operand) : R (List Instr) := do
+    let gb ← v b
+    pure (gb ++ gb ++ [vop (.shuffle (byteIdx l.bytes (List.replicate n idx)))])
+  let rounded (s : Shape) (a b : List Instr) : R (List Instr) :=
+    match s with
+    | .i16x8 => pure (a ++ b ++ [vop .q15MulRSat])
+    | .i32x4 => pure (q31MulRSat E.scratch.vt a b)
+    | _ => bad
   match p, args with
   | .cons l n, xs => do
     let s ← shape l n
@@ -362,6 +383,7 @@ def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
       pure ((← scal l x) ++ [vop (.replace s (i + 1))])
     pure (x0 ++ [vop (.splat s)] ++ rest.flatten)
   | .splat l n, [x] => do pure ((← scal l x) ++ [vop (.splat (← shape l n))])
+  | .bin .mulHiDblRound l n, [a, b] => rounded (← shape l n) (← v a) (← v b)
   | .bin op l n, [a, b] => do
     let s ← shape l n
     let o ← match op with
@@ -374,6 +396,17 @@ def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
       | .addSatS => pure (.addSatS s) | .subSatS => pure (.subSatS s)
       | _ => bad
     pure ((← v a) ++ (← v b) ++ [vop o])
+  | .mulLane roundHigh l n idx, [a, b] => do
+    let s ← shape l n
+    let ga ← v a
+    let gb ← broadcast l n idx b
+    if roundHigh then rounded s ga gb else pure (ga ++ gb ++ [vop (.mul s)])
+  | .mulAcc sub l n idx, [acc, a, b] => do
+    let s ← shape l n
+    let gb ← match idx with
+      | none => v b
+      | some i => broadcast l n i b
+    pure ((← v acc) ++ (← v a) ++ gb ++ [vop (.mul s), vop (if sub then .sub s else .add s)])
   | .not _ _, [a] => do pure ((← v a) ++ [vop .not])
   | .shift op l n k, [a] => do
     let s ← shape l n
@@ -389,6 +422,11 @@ def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
   | .mulWide hi l n, [a, b] => do
     let s ← shape l n
     pure ((← v a) ++ (← v b) ++ [vop (.extmulU hi s)])
+  | .mulWideS false hi l n, [a, b] => do
+    pure ((← v a) ++ (← v b) ++ [vop (.extmulS hi (← shape l n))])
+  | .mulWideS true hi l n, [acc, a, b] => do
+    pure ((← v acc) ++ (← v a) ++ (← v b) ++
+      [vop (.extmulS hi (← shape l n)), vop (.add (← shape (VecPrim.dbl l) (n / 2)))])
   | .lane l n i, [a] => do pure ((← v a) ++ [vop (.extract (← shape l n) i)])
   | .withLane l n i, [a, x] => do pure ((← v a) ++ (← scal l x) ++ [vop (.replace (← shape l n) i)])
   | .shuffle l n idx, [a] => do

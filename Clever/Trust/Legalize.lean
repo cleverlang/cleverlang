@@ -85,6 +85,7 @@ def classify (direct : Bool) : Inst → List (String × Option String)
   | .load _ w _ | .store w _ _ =>
     if w == .w128 then [("128-bit memory access as two 64-bit accesses", none)]
     else if narrow w then [("narrow memory access (relaxed form)", none)] else []
+  | .prim _ (.scalar (.limb .sqrNModPM256)) _ => [("public-count primitive loop expansion", none)]
   | .prim ds p args =>
     if (p.expand? ds args 0).isSome then [("primitive expansion", none)] else []
   | .vload .. | .vstore .. => if direct then [("vector scalarization", none)] else []

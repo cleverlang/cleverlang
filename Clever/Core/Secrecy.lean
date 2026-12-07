@@ -335,15 +335,28 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
         modify fun s => { s with ctSelects := s.ctSelects + 1 }
         pure (.prim t (.ct (.ctSelect vt)) [← maskExpr c, a, b], norm t (.leaf true))
       else pure (.prim t p args', norm t (.leaf all))
+    | .scalar (.limb .sqrNModPM256), _, _ =>
+      if rs.getLast?.any (fun r => sec r.2) then
+        reject "no secret control flow" "`sqrNModPM256` requires a public iteration count"
+      pure (.prim t p args', norm t (.leaf all))
+    | .scalar (.limb _), _, _ =>
+      -- The carry and borrow are words. All lowerings use fixed register arithmetic.
+      pure (.prim t p args', norm t (.leaf all))
     | .vec .compress, _, _ =>
       if all then
         reject "no secret addresses"
           s!"`{p.name}` with a secret operand (its lowering indexes lookup tables and branches on the mask)"
       pure (.prim t p args', norm t (.leaf all))
+    | .vec (.compressWide ..), _, [_, (_, mask)] =>
+      -- Compaction uses register lookups or fixed lanes. Only the count depends solely on the mask.
+      pure (.prim t p args', norm t (.tuple [.leaf all, mask]))
     | .vec (.lookup _ _), _, [_, (_, li)] =>
       if sec li then
         reject "no secret addresses"
           s!"`{p.name}` with a secret index (its lowering may index a table by the index lanes{if p.name == "lookup16" then "; `tbl16` does not" else ""})"
+      pure (.prim t p args', norm t (.leaf all))
+    | .vec (.mulLane ..), _, _ | .vec (.mulAcc ..), _, _ | .vec (.mulWideS ..), _, _ =>
+      -- Register arithmetic with compile-time lane indices, also in portable lowering.
       pure (.prim t p args', norm t (.leaf all))
     | _, _, _ => pure (.prim t p args', norm t (.leaf all))
   | .tuple t es =>

@@ -104,27 +104,32 @@ theorem clz_le (w : Flow.W) (args : List PVal) (w' : Flow.W) (n : Nat)
     | vec _ _ => simp [ScalarPrim.eval] at h
   · cases x <;> simp [ScalarPrim.eval] at h
 
-theorem compress_count_le (args : List PVal) (w' : Flow.W) (n : Nat)
-    (h : (VecPrim.eval .compress args)[1]? = some (.bv w' n)) : n ≤ 16 := by
+theorem evalCompress_count_le (l : Flow.W) (lanes : Nat) (args : List PVal) (w' : Flow.W) (n : Nat)
+    (h : (VecPrim.evalCompress l lanes args)[1]? = some (.bv w' n)) : n ≤ lanes := by
   rcases args with _ | ⟨x, _ | ⟨y, _ | ⟨z, rest⟩⟩⟩
-  · simp [VecPrim.eval] at h
-  · cases x <;> simp [VecPrim.eval] at h
+  · simp [VecPrim.evalCompress] at h
+  · cases x <;> simp [VecPrim.evalCompress] at h
   · cases x with
-    | bv _ _ => cases y <;> simp [VecPrim.eval] at h
+    | bv _ _ => cases y <;> simp [VecPrim.evalCompress] at h
     | vec _ v =>
       cases y with
-      | vec _ _ => simp [VecPrim.eval] at h
+      | vec _ _ => simp [VecPrim.evalCompress] at h
       | bv _ k =>
-        simp only [VecPrim.eval] at h
+        simp only [VecPrim.evalCompress] at h
         simp at h
         obtain ⟨-, rfl⟩ := h
-        have := foldl_push_size (List.range 16) (fun i => (k >>> i) % 2 == 1) (fun i => v[i]!) #[]
+        have := foldl_push_size (List.range lanes) (fun i => (k >>> i) % 2 == 1) (fun i => v[i]!) #[]
         simp at this
-        show (Array.foldl (fun acc i => if k >>> i % 2 = 1 then acc.push v[i]! else acc) #[]
-          (Array.range 16)).size ≤ 16
-        rw [← Array.foldl_toList, Array.toList_range]
-        exact this
-  · cases x <;> cases y <;> simp [VecPrim.eval] at h
+        have bound : (Array.foldl (fun acc i => if k >>> i % 2 = 1 then acc.push v[i]! else acc) #[]
+            (Array.range lanes)).size ≤ lanes := by
+          rw [← Array.foldl_toList, Array.toList_range]
+          exact this
+        simpa only [Array.size_range] using bound
+  · cases x <;> cases y <;> simp [VecPrim.evalCompress] at h
+
+theorem compress_count_le (args : List PVal) (w' : Flow.W) (n : Nat)
+    (h : (VecPrim.eval .compress args)[1]? = some (.bv w' n)) : n ≤ 16 :=
+  evalCompress_count_le .w8 16 args w' n h
 
 theorem laneMask_lt (l : Flow.W) (n : Nat) (args : List PVal) (w' : Flow.W) (r : Nat)
     (hwf : ∀ l' a, args = [.vec l' a] → a.size ≤ n ∧ ∀ x ∈ a.toList, x < 2 ^ l.bits)
@@ -170,6 +175,9 @@ theorem resultMax_sound (p : Prim) (args : List PVal) (k m : Nat) (w : Flow.W) (
     case compress =>
       rcases k with _ | _ | k <;> simp at hm
       subst hm; exact compress_count_le args w n h
+    case compressWide l lanes =>
+      rcases k with _ | _ | k <;> simp at hm
+      subst hm; exact evalCompress_count_le l lanes args w n h
     case reduce op l n' =>
       cases op <;> rcases k with _ | k <;> simp at hm
       subst hm; exact laneMask_lt l n' args w n hwf h

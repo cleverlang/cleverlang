@@ -9,7 +9,8 @@ never traps. `eval` is **the reference semantics**; `emitC` (clang vector extens
 intrinsics only inside `#if` blocks with the portable expression as the other arm) and
 `emitLean` are tested against it per primitive (`tests/vec/run.sh`).
 
-There is no `expand?`: the reference wasm emitter rejects `Vec` (§7.4).
+Direct Wasm selects supported 128-bit operations in `Backend/WasmIsel.lean` and
+uses `Flow/Scalarize.lean` for the other vector operations.
 -/
 
 namespace Clever
@@ -63,12 +64,20 @@ inductive VecPrim where
   /-- `Vec<T,N>.splat(x)`. -/
   | splat (l : W) (n : Nat)
   | bin (op : VBin) (l : W) (n : Nat)
+  /-- Wrapping multiply, or signed saturating rounding doubling multiply-high, using
+  one compile-time lane of the second operand for every product. -/
+  | mulLane (roundHigh : Bool) (l : W) (n idx : Nat)
+  /-- Wrapping `acc ± a * b`. When `lane` is present, broadcast that lane of `b`. -/
+  | mulAcc (sub : Bool) (l : W) (n : Nat) (lane : Option Nat)
   /-- `~a`. -/
   | not (l : W) (n : Nat)
   | shift (op : VShift) (l : W) (n : Nat) (k : Nat)
   /-- `mulWideLo` / `mulWideHi`: full products of lanes `0..n/2-1` / `n/2..n-1`, as
   `n/2` lanes of twice the width. -/
   | mulWide (hi : Bool) (l : W) (n : Nat)
+  /-- Signed products of one half, sign-extended into twice-wide lanes. With `accumulate`,
+  add them to the wide accumulator modulo the wide lane width. -/
+  | mulWideS (accumulate hi : Bool) (l : W) (n : Nat)
   /-- `a.lane(i)`. -/
   | lane (l : W) (n : Nat) (i : Nat)
   /-- `a.withLane(i, x)`. -/
@@ -130,6 +139,9 @@ inductive VecPrim where
   is their number, the population count of `keep`'s low 16 bits (bits 16 .. 63 are
   ignored). -/
   | compress
+  /-- `compressU16` / `compressU32`: stable compaction of a 128-bit vector followed by
+  zero lanes, and the number of lanes kept. Both inputs may be secret. -/
+  | compressWide (l : W) (n : Nat)
   /-- `maskBits(a)`: bit `i` of the `U64` result is bit `i % 8` of byte lane `i` of a
   `Vec<U8, n>` (`n` is 16, 32 or 64); the bits from `n` on are 0. On lanes that are 0 or
   0xFF it is `laneMask`; it costs no test of the top bit. -/
@@ -141,12 +153,14 @@ namespace VecPrim
 /-- Reserved function names (call form). Operators and methods are not identifiers a user
 could declare, so they are not listed. -/
 def names : List String :=
-  ["mulWideLo", "mulWideHi", "mulHiDbl", "mulHiDblRound", "sar", "shuffle2",
+  ["mulWideLo", "mulWideHi", "mulWideSLo", "mulWideSHi", "mlaWideSLo", "mlaWideSHi",
+   "mulHiDbl", "mulHiDblRound", "mla", "mls", "mulLane",
+   "mlaLane", "mlsLane", "mulHiDblRoundLane", "sar", "shuffle2",
    "eor3", "rax1", "xar", "bcax", "lookup16", "lookup32", "lookup64", "tbl16", "deinterleave3", "interleave4",
    "deinterleave4", "interleave3",
    "anyNonZero", "allNonZero", "orLanes", "maxLane", "minLane", "laneMask",
    "blend", "min", "max", "minS", "maxS", "addSat", "subSat", "addSatS", "subSatS",
-   "countBits", "concat", "lowHalf", "highHalf", "compressLanes", "maskBits"]
+   "countBits", "concat", "lowHalf", "highHalf", "compressLanes", "compressU16", "compressU32", "maskBits"]
 
 /-- Method names handled by `VecPrim` under `.method` dispatch. -/
 def methodNames : List String :=
@@ -176,8 +190,11 @@ def shiftName : VShift → String
 
 def name : VecPrim → String
   | .cons .. => "Vec" | .splat .. => "splat" | .bin op .. => binName op | .not .. => "~"
+  | .mulLane roundHigh .. => if roundHigh then "mulHiDblRoundLane" else "mulLane"
+  | .mulAcc sub _ _ idx => (if sub then "mls" else "mla") ++ (if idx.isSome then "Lane" else "")
   | .shift op .. => shiftName op
   | .mulWide hi .. => if hi then "mulWideHi" else "mulWideLo"
+  | .mulWideS acc hi .. => (if acc then "mlaWideS" else "mulWideS") ++ (if hi then "Hi" else "Lo")
   | .lane .. => "lane" | .withLane .. => "withLane" | .shuffle .. => "shuffle"
   | .shuffle2 .. => "shuffle2" | .cast .. => "from" | .eor3 => "eor3" | .rax1 => "rax1"
   | .xar _ => "xar" | .bcax => "bcax" | .lookup tn _ => s!"lookup{tn}"
@@ -187,6 +204,7 @@ def name : VecPrim → String
   | .reduce op .. => redName op | .blend .. => "blend" | .popcount .. => "countBits"
   | .concat .. => "concat" | .half hi .. => if hi then "highHalf" else "lowHalf"
   | .compress => "compressLanes"
+  | .compressWide l _ => s!"compressU{l.bits}"
   | .maskBits _ => "maskBits"
 
 /-- Flow width ↦ Core width (lanes are never `w1`). -/
@@ -281,6 +299,55 @@ private def eor3Op (args : List ArgInfo) : R :=
 
 private def hasVec (args : List ArgInfo) : Bool := args.any fun a => (vecOf? a).isSome
 
+/-- The multiply forms with a 128-bit U16 or U32 NEON register per operand. -/
+private def mulForm (name : String) (args : List ArgInfo) : R :=
+  let indexed := name.endsWith "Lane"
+  let acc := name.startsWith "mla" || name.startsWith "mls"
+  let arity := if acc then 3 else 2
+  let count := arity + (if indexed then 1 else 0)
+  if args.length != count then err s!"`{name}` takes {count} arguments, got {args.length}"
+  else
+    let vals := args.take arity
+    match vals.head?.bind vecOf? with
+    | some (l, n) =>
+      if (l == .w16 || l == .w32) && l.bits * n == 128 &&
+          vals.all (fun a => vecOf? a == some (l, n)) then
+        let t := vty l n
+        let ts := List.replicate arity t
+        let sub := name.startsWith "mls"
+        if indexed then
+          match constsBelow (args.drop arity) n "the lane index" with
+          | .ok [i] =>
+            let p := if acc then .mulAcc sub l n (some i)
+                else .mulLane (name == "mulHiDblRoundLane") l n i
+            okC p (ts ++ [.u64]) t (List.replicate arity false ++ [true])
+          | .ok _ => err "internal error: lane index"
+          | .error m => err m
+        else ok (.mulAcc sub l n none) ts t
+      else err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
+    | none => err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
+
+private def signedWideForm (name : String) (args : List ArgInfo) : R :=
+  let acc := name.startsWith "mla"
+  let count := if acc then 3 else 2
+  if args.length != count then err s!"`{name}` takes {count} arguments, got {args.length}"
+  else
+    let operands := args.drop (if acc then 1 else 0)
+    let bad := err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> multiplicands"
+    match operands.head?.bind vecOf? with
+    | some (l, n) =>
+      if (l == .w16 || l == .w32) && l.bits * n == 128 &&
+          operands.all (fun a => vecOf? a == some (l, n)) then
+        let wide := vty (dbl l) (n / 2)
+        let narrow := vty l n
+        if acc && (args.head?.bind (·.ty)) != some wide then
+          err s!"`{name}` needs an accumulator of type {wide}"
+        else
+          ok (.mulWideS acc (name.endsWith "Hi") l n)
+            (if acc then [wide, narrow, narrow] else [narrow, narrow]) wide
+      else bad
+    | none => bad
+
 /-- Type an application (`none`: not a vector primitive). -/
 def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
   match form with
@@ -339,11 +406,13 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
             | .error m => err m
         | m =>
           -- the functions of SPEC-v1 §7.1 are not methods: say how to write them
-          if ["rotl", "rotr", "sar", "mulHi", "mulWideLo", "mulWideHi", "mulHiDbl",
-              "mulHiDblRound", "shuffle2", "eor3", "rax1", "xar", "bcax", "select", "blend",
-              "countBits", "concat", "lowHalf", "highHalf", "compressLanes", "maskBits",
-              "lookup16", "lookup32", "lookup64", "tbl16"].contains m ||
-              (binFns.lookup m).isSome || (redFns.lookup m).isSome then
+          if ["rotl", "rotr", "sar", "mulHi", "mulWideLo", "mulWideHi", "mulWideSLo", "mulWideSHi",
+              "mlaWideSLo", "mlaWideSHi", "mulHiDbl",
+              "mulHiDblRound", "mla", "mls", "mulLane", "mlaLane", "mlsLane", "mulHiDblRoundLane",
+              "shuffle2", "eor3", "rax1", "xar", "bcax", "select", "blend", "countBits", "concat",
+              "lowHalf", "highHalf", "compressLanes", "compressU16", "compressU32", "maskBits",
+              "lookup16", "lookup32", "lookup64",
+              "tbl16"].contains m || (binFns.lookup m).isSome || (redFns.lookup m).isSome then
             err s!"`{m}` on {t} is a function, not a method: write `{m}(a, ...)` (SPEC-v1 §7.1)"
           else err s!"unknown method `{m}` on {t}"
     | [] => none
@@ -352,6 +421,8 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
     | "+%" => binOp args .add | "-%" => binOp args .sub | "*%" => binOp args .mul
     | "&" => binOp args .and | "|" => binOp args .or | "^" => binOp args .xor
     | "mulHi" => binOp args .mulHi
+    | "mla" | "mls" | "mulLane" | "mlaLane" | "mlsLane" | "mulHiDblRoundLane" => mulForm name args
+    | "mulWideSLo" | "mulWideSHi" | "mlaWideSLo" | "mlaWideSHi" => signedWideForm name args
     | "mulHiDbl" | "mulHiDblRound" =>
       match binOp args (if name == "mulHiDbl" then .mulHiDbl else .mulHiDblRound) with
       | some r => some r
@@ -476,15 +547,20 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
           else err s!"`{name}` needs a vector of 256 or 512 bits, found {vty l n}"
         | none => err s!"`{name}` needs a vector, found {tyName a}"
       | _ => err s!"`{name}` takes 1 argument, got {args.length}"
-    | "compressLanes" =>
+    | "compressLanes" | "compressU16" | "compressU32" =>
+      let (l, n, prim) := match name with
+        | "compressU16" => (W.w16, 8, VecPrim.compressWide .w16 8)
+        | "compressU32" => (.w32, 4, .compressWide .w32 4)
+        | _ => (.w8, 16, .compress)
+      let t := vty l n
       match args with
       | [v, k] =>
-        if vecOf? v != some (.w8, 16) then
-          err s!"`compressLanes` needs a Vec<U8, 16>, found {tyName v}"
+        if vecOf? v != some (l, n) then
+          err s!"`{name}` needs a {t}, found {tyName v}"
         else if !(k.ty == some .u64 || k.ty == none) then
-          err s!"`compressLanes` needs the lanes to keep as a U64 bit mask (bit i keeps lane i), found {tyName k}"
-        else ok .compress [vty .w8 16, .u64] (.tuple [vty .w8 16, .u64])
-      | _ => err s!"`compressLanes` takes a vector and a U64 bit mask, got {args.length} arguments"
+          err s!"`{name}` needs the lanes to keep as a U64 bit mask (bit i keeps lane i), found {tyName k}"
+        else ok prim [t, .u64] (.tuple [t, .u64])
+      | _ => err s!"`{name}` takes a vector and a U64 bit mask, got {args.length} arguments"
     | "maskBits" =>
       match args with
       | [a] =>
@@ -533,6 +609,7 @@ optimizer's intervals, the linear engine and the translation validator; proven a
 `Clever/Tests/PrimBounds.lean`. -/
 def resultMax : VecPrim → Nat → Option Nat
   | .compress, 1 => some 16
+  | .compressWide _ n, 1 => some n
   | .reduce .mask _ n, 0 => some (2 ^ n - 1)
   | _, _ => none
 
@@ -540,9 +617,14 @@ def flowSig : VecPrim → Sig
   | .cons l n => ⟨List.replicate n (.bv l), [.vec l n]⟩
   | .splat l n => ⟨[.bv l], [.vec l n]⟩
   | .bin _ l n => ⟨[.vec l n, .vec l n], [.vec l n]⟩
+  | .mulLane _ l n _ => ⟨[.vec l n, .vec l n], [.vec l n]⟩
+  | .mulAcc _ l n _ => ⟨List.replicate 3 (.vec l n), [.vec l n]⟩
   | .not l n => ⟨[.vec l n], [.vec l n]⟩
   | .shift _ l n _ => ⟨[.vec l n], [.vec l n]⟩
   | .mulWide _ l n => ⟨[.vec l n, .vec l n], [.vec (dbl l) (n / 2)]⟩
+  | .mulWideS acc _ l n =>
+    let wide := VTy.vec (dbl l) (n / 2)
+    ⟨(if acc then [wide] else []) ++ [.vec l n, .vec l n], [wide]⟩
   | .lane l n _ => ⟨[.vec l n], [.bv l]⟩
   | .withLane l n _ => ⟨[.vec l n, .bv l], [.vec l n]⟩
   | .shuffle l n _ => ⟨[.vec l n], [.vec l n]⟩
@@ -565,6 +647,7 @@ def flowSig : VecPrim → Sig
   | .concat l n => ⟨[.vec l n, .vec l n], [.vec l (2 * n)]⟩
   | .half _ l n => ⟨[.vec l n], [.vec l (n / 2)]⟩
   | .compress => ⟨[.vec .w8 16, .bv .w64], [.vec .w8 16, .bv .w64]⟩
+  | .compressWide l n => ⟨[.vec l n, .bv .w64], [.vec l n, .bv .w64]⟩
   | .maskBits n => ⟨[.vec .w8 n], [.bv .w64]⟩
 
 /-! ## Reference semantics -/
@@ -635,6 +718,14 @@ def evalShift (op : VShift) (bits k a : Nat) : Nat :=
 def image (bits : Nat) (xs : Array Nat) : Nat :=
   (xs.toList.zipIdx.map fun (x, i) => x <<< (i * bits)).foldl (· + ·) 0
 
+/-- Keep lanes selected by the low `n` bits and pad the result with zeros. -/
+def evalCompress (l : W) (n : Nat) : List PVal → List PVal
+  | [.vec _ v, .bv _ k] =>
+    let kept := (Array.range n).foldl (fun acc i =>
+      if (k >>> i) % 2 == 1 then acc.push v[i]! else acc) #[]
+    [.vec l (kept ++ Array.replicate (n - kept.size) 0), .bv .w64 kept.size]
+  | _ => []
+
 /-- **Reference semantics.** Ill-typed argument lists give `[]` (the interpreter's checker
 rules them out). -/
 def eval : VecPrim → List PVal → List PVal
@@ -643,12 +734,30 @@ def eval : VecPrim → List PVal → List PVal
     if xs.length == n && args.length == n then [.vec l xs.toArray] else []
   | .splat l n, [.bv _ x] => [.vec l (Array.replicate n x)]
   | .bin op l _, [.vec _ a, .vec _ b] => [.vec l (Array.zipWith (evalBin op l.bits) a b)]
+  | .mulLane roundHigh l _ idx, [.vec _ a, .vec _ b] =>
+    let op := if roundHigh then VBin.mulHiDblRound else .mul
+    [.vec l (a.map fun x => evalBin op l.bits x b[idx]!)]
+  | .mulAcc sub l n idx, [.vec _ acc, .vec _ a, .vec _ b] =>
+    let op := if sub then VBin.sub else .add
+    [.vec l ((Array.range n).map fun i =>
+      evalBin op l.bits acc[i]! (evalBin .mul l.bits a[i]! b[idx.getD i]!))]
   | .not l _, [.vec _ a] => [.vec l (a.map fun x => l.modulus - 1 - x)]
   | .shift op l _ k, [.vec _ a] => [.vec l (a.map (evalShift op l.bits k))]
   | .mulWide hi l n, [.vec _ a, .vec _ b] =>
     let h := n / 2
     let base := if hi then h else 0
     [.vec (dbl l) ((Array.range h).map fun i => a[base + i]! * b[base + i]!)]
+  | .mulWideS accumulate hi l n, args =>
+    let h := n / 2
+    let base := if hi then h else 0
+    let product (acc a b : Array Nat) : PVal :=
+      .vec (dbl l) ((Array.range h).map fun i =>
+        ofSigned (dbl l).bits (((acc[i]?.getD 0 : Nat) : Int) +
+          toSigned l.bits a[base + i]! * toSigned l.bits b[base + i]!))
+    match accumulate, args with
+    | false, [.vec _ a, .vec _ b] => [product #[] a b]
+    | true, [.vec _ acc, .vec _ a, .vec _ b] => [product acc a b]
+    | _, _ => []
   | .lane l _ i, [.vec _ a] => [.bv l a[i]!]
   | .withLane l _ i, [.vec _ a, .bv _ x] => [.vec l (a.set! i x)]
   | .shuffle l _ idx, [.vec _ a] => [.vec l (idx.map (a[·]!)).toArray]
@@ -690,10 +799,8 @@ def eval : VecPrim → List PVal → List PVal
   | .concat l _, [.vec _ a, .vec _ b] => [.vec l (a ++ b)]
   | .half hi l n, [.vec _ a] =>
     [.vec l ((Array.range (n / 2)).map fun i => a[(if hi then n / 2 else 0) + i]!)]
-  | .compress, [.vec _ v, .bv _ k] =>
-    let kept := (Array.range 16).foldl (fun acc i =>
-      if (k >>> i) % 2 == 1 then acc.push v[i]! else acc) #[]
-    [.vec .w8 (kept ++ Array.replicate (16 - kept.size) 0), .bv .w64 kept.size]
+  | .compress, args => evalCompress .w8 16 args
+  | .compressWide l n, args => evalCompress l n args
   | .maskBits n, [.vec _ a] =>
     [.bv .w64 ((List.range n).foldl (fun acc i =>
       if (a[i]?.getD 0).testBit (i % 8) then acc + 2 ^ i else acc) 0)]
@@ -718,7 +825,8 @@ def cTypedefs (l : W) (n : Nat) : List String :=
 /-- Vector shapes a primitive's C needs beyond the types of the module's locals. -/
 def cTypes : VecPrim → List (W × Nat)
   | .bin .mulHi l n | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => [(l, n), (dbl l, n)]
-  | .mulWide _ l n => [(l, n), (dbl l, n / 2)]
+  | .mulLane true l n _ => [(l, n), (dbl l, n)]
+  | .mulWide _ l n | .mulWideS _ _ l n => [(l, n), (dbl l, n / 2)]
   | .cast l n l2 n2 => [(l, n), (l2, n2)]
   | .lookup tn n => [(.w8, tn), (.w8, n), (.w8, 16), (.w8, 32)]
   | .tbl16 => [(.w8, 16)]
@@ -730,6 +838,7 @@ def cTypes : VecPrim → List (W × Nat)
   | .concat l n => [(l, n), (l, 2 * n)]
   | .half _ l n => [(l, n), (l, n / 2)]
   | .compress => [(.w8, 16)]
+  | .compressWide l n => [(l, n)]
   | .maskBits n => [(.w8, 16), (.w8, n)]
   | _ => []
 
@@ -753,10 +862,16 @@ private def redHelperName (op : VRed) (l : W) (n : Nat) : String :=
 /-- Does the primitive's C use a NEON intrinsic (inside an `#if`)? -/
 def usesNeon : VecPrim → Bool
   | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => l.bits * n == 128
+  | .mulLane .. | .mulAcc .. | .mulWideS .. => true
   | .eor3 | .rax1 | .xar _ | .bcax => true
-  | .lookup .. | .tbl16 | .compress | .maskBits _ => true
+  | .lookup .. | .tbl16 | .compress | .compressWide .. | .maskBits _ => true
   | .reduce .mask .w8 n => n == 32 || n == 64
   | _ => false
+
+private def aarch64If : String := "#if defined(__aarch64__) && !defined(CLEVER_NO_HW)"
+
+private def cBroadcast (n idx : Nat) (b : String) : String :=
+  s!"__builtin_shufflevector({b}, {b}, {commas (List.replicate n (toString idx))})"
 
 /-- C statements computing `dsts` from `args` (C expressions of the Flow types; in the
 `wasm32` dialect a narrow scalar is a `uint32_t` holding the value, so scalar arguments are
@@ -783,6 +898,25 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
       | .lt => s!"{d} = ({t})({a} < {b});"
       | .ltS => s!"{d} = ({t})(({cTyS l n}){a} < ({cTyS l n}){b});"
       | _ => s!"{d} = {helperName op l n}({a}, {b});"]
+  | .mulLane roundHigh l n idx, [d], [a, b] =>
+    let t := cTy l n
+    let sign := if roundHigh then "s" else "u"
+    let nt := s!"{if roundHigh then "" else "u"}int{l.bits}x{n}_t"
+    let op := if roundHigh then "vqrdmulhq" else "vmulq"
+    let broadcast := cBroadcast n idx b
+    let portable := if roundHigh then s!"{helperName .mulHiDblRound l n}({a}, {broadcast})"
+      else s!"{a} * {broadcast}"
+    .ok [aarch64If, s!"{d} = ({t}){op}_laneq_{sign}{l.bits}(({nt}){a}, ({nt}){b}, {idx});",
+      "#else", s!"{d} = {portable};", "#endif"]
+  | .mulAcc sub l n idx, [d], [acc, a, b] =>
+    let t := cTy l n
+    let nt := s!"uint{l.bits}x{n}_t"
+    let op := if sub then "vmlsq" else "vmlaq"
+    let (suffix, idx, rhs) := match idx with
+      | none => ("", "", b)
+      | some i => ("_laneq", s!", {i}", cBroadcast n i b)
+    .ok [aarch64If, s!"{d} = ({t}){op}{suffix}_u{l.bits}(({nt}){acc}, ({nt}){a}, ({nt}){b}{idx});",
+      "#else", s!"{d} = {acc} {if sub then "-" else "+"} ({a} * {rhs});", "#endif"]
   | .not _ _, [d], [a] => .ok [s!"{d} = ~{a};"]
   | .shift op l n k, [d], [a] =>
     let rot (k : Nat) : String :=
@@ -800,6 +934,25 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let t := cTy (dbl l) h
     .ok [s!"{d} = __builtin_convertvector(__builtin_shufflevector({a}, {a}, {idx}), {t}) * " ++
          s!"__builtin_convertvector(__builtin_shufflevector({b}, {b}, {idx}), {t});"]
+  | .mulWideS accumulate hi l n, [d], _ =>
+    let h := n / 2
+    let w := dbl l
+    let wide := cTy w h
+    let signedWide := cTyS w h
+    let nt := s!"int{l.bits}x{n}_t"
+    let wt := s!"int{w.bits}x{h}_t"
+    let part (x : String) := if hi then s!"({nt}){x}" else s!"vget_low_s{l.bits}(({nt}){x})"
+    let op := (if accumulate then "vmlal" else "vmull") ++ (if hi then "_high" else "")
+    let idx := commas ((List.range h).map fun i => toString ((if hi then h else 0) + i))
+    let sx (x : String) :=
+      s!"({wide})__builtin_convertvector(__builtin_shufflevector(({cTyS l n}){x}, ({cTyS l n}){x}, {idx}), {signedWide})"
+    let emit (accArg add a b : String) : Except String (List String) :=
+      .ok [aarch64If, s!"{d} = ({wide}){op}_s{l.bits}({accArg}{part a}, {part b});", "#else",
+        s!"{d} = {add}({sx a} * {sx b});", "#endif"]
+    match accumulate, args with
+    | false, [a, b] => emit "" "" a b
+    | true, [acc, a, b] => emit s!"({wt}){acc}, " s!"{acc} + " a b
+    | _, _ => bad
   | .lane _ _ i, [d], [a] => .ok [s!"{d} = {a}[{i}];"]
   | .withLane l _ i, [d], [a, x] => .ok [s!"{d} = {a};", s!"{d}[{i}] = ({cLane l})({x});"]
   | .shuffle _ _ idx, [d], [a] =>
@@ -849,6 +1002,8 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
   | .compress, [d, c], [v, k] =>
     .ok [s!"{c} = (uint64_t)clv_compress_count[(uint64_t)({k}) & 255] + clv_compress_count[((uint64_t)({k}) >> 8) & 255];",
          s!"{d} = clv_compress16({v}, (uint64_t)({k}));"]
+  | .compressWide l _, [d, c], [v, k] =>
+    .ok [s!"{d} = clv_compress_u{l.bits}({v}, (uint64_t)({k}), &{c});"]
   | _, _, _ => bad
 
 private def inl : String := "static inline __attribute__((always_inline, unused))"
@@ -1007,16 +1162,55 @@ def tbl16Helper : List String :=
    "  return d;",
    "#endif", "}"]
 
+/-- For each of four output ranks, a 16-byte table maps the keep nibble to the source
+byte offset of that rank. Missing ranks use an out-of-range index. Both halves of the
+eight-lane form do this in parallel, then a second shuffle joins them at the low count.
+The only reads are of fixed constants or operands. The portable path inserts each lane
+under a bit mask, scanning from the highest lane down so the ordering is stable. -/
+private def compressWideHelper (l : W) (n : Nat) : List String :=
+  let t := cTy l n
+  let byteOffsets := List.range 16
+  let vecBytes (f : Nat → Nat) := s!"\{{commas (byteOffsets.map (toString ∘ f))}}"
+  let byteIndex (rank mask : Nat) : Nat :=
+    let kept := (List.range 4).filter (fun i => mask.testBit i)
+    (kept[rank]?.map (· * l.bytes)).getD 128
+  let table := (List.range 4).map fun r => vecBytes (byteIndex r)
+  let join := if n == 8 then
+    ["  const uint8x16_t bytes = " ++ vecBytes id ++ ";",
+     "  uint8x16_t cut = vdupq_n_u8((uint8_t)(2 * __builtin_popcount((unsigned)keep & 15u)));",
+     "  uint8x16_t high = vaddq_u8(bytes, vsubq_u8(vdupq_n_u8(8), cut));",
+     "  packed = vqtbl1q_u8(packed, vbslq_u8(vcltq_u8(bytes, cut), bytes, high));"] else []
+  let insert (i : Nat) : String :=
+    let sources := commas ((i :: (List.range (n - 1)).map (· + n)).map toString)
+    s!"  packed ^= (packed ^ __builtin_shufflevector(v, packed, {sources})) & " ++
+      s!"({cLane l})(0u - ((keep >> {i}) & 1u));"
+  [s!"{inl} {t} clv_compress_u{l.bits}({t} v, uint64_t keep, uint64_t *count) \{",
+   s!"  *count = (uint64_t)__builtin_popcount((unsigned)keep & {2 ^ n - 1}u);",
+   aarch64If,
+   s!"  const uint8x16x4_t table = \{ .val = \{{commas table}} };",
+   "  const uint8x16_t ranks = " ++ vecBytes (fun j => 16 * (j / l.bytes % 4)) ++ ";",
+   "  const uint8x16_t offsets = " ++ vecBytes (fun j => (if n == 8 && j >= 8 then 8 else 0) + j % l.bytes) ++ ";",
+   "  uint8_t lo = (uint8_t)(keep & 15u);"] ++
+  (if n == 8 then
+    ["  uint8_t hi = (uint8_t)((keep >> 4) & 15u);",
+     "  uint8x16_t mask = vcombine_u8(vdup_n_u8(lo), vdup_n_u8(hi));"]
+   else ["  uint8x16_t mask = vdupq_n_u8(lo);"]) ++
+  ["  uint8x16_t idx = vqtbl4q_u8(table, vaddq_u8(mask, ranks));",
+   "  uint8x16_t packed = vqtbl1q_u8((uint8x16_t)v, vaddq_u8(idx, offsets));"] ++ join ++
+  [s!"  return ({t})packed;", "#else", s!"  {t} packed = ({t})\{0};"] ++
+  ((List.range n).reverse.map insert) ++ ["  return packed;", "#endif", "}"]
+
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
 C printer, see `cTypes`). -/
 def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
   let incl := (if used.any usesNeon then neonInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p == .compress) then
       [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
-  let muls := used.flatMap fun
+  let muls := (used.filterMap fun
     | .bin op l n => if op == .mulHi || op == .mulHiDbl || op == .mulHiDblRound
-        then mulHelper op l n else []
-    | _ => []
+        then some (op, l, n) else none
+    | .mulLane true l n _ => some (.mulHiDblRound, l, n)
+    | _ => none).eraseDups.flatMap fun (op, l, n) => mulHelper op l n
   let t := cTy .w64 2
   let nv (x : String) : String := s!"(uint64x2_t){x}"
   let fn3 (name neon portable : String) : List String :=
@@ -1220,12 +1414,27 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
      "  return r;", "#endif", "}"]
   incl ++ muls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++
     (if used.contains .tbl16 then tbl16Helper else []) ++ binHelpers ++ redHelpers ++ popcounts ++ maskBitsH ++
-    (if used.contains .compress then compressHelper else [])
+    (if used.contains .compress then compressHelper else []) ++
+    ((used.filterMap fun | .compressWide l n => some (l, n) | _ => none).eraseDups.flatMap
+      fun (l, n) => compressWideHelper l n)
 
 /-! ## Lean model -/
 
 private def lu (l : W) : String := s!"UInt{l.bits}"
 private def lvec (l : W) (n : Nat) : String := s!"(Vector {lu l} {n})"
+
+private def signedWideLean (hi : Bool) (l : W) (n : Nat) (acc : Option String)
+    (a b : String) : String :=
+  let h := n / 2
+  let w := dbl l
+  let base := if hi then h else 0
+  let sx (v : String) (i : Nat) :=
+    s!"((BitVec.ofNat {l.bits} (idxU {v} {i}).toNat).signExtend {w.bits}).toNat"
+  let lanes := (List.range h).map fun i =>
+    let add := if acc.isSome then s!"(idxU vacc {i}).toNat + " else ""
+    s!"{lu w}.ofNat ({add}{sx "va" (base + i)} * {sx "vb" (base + i)})"
+  let bindAcc := (acc.map fun x => s!"let vacc := {x}; ").getD ""
+  s!"({bindAcc}let va := {a}; let vb := {b}; (#v[{commas lanes}] : {lvec w h}))"
 
 /-- Model term for an application: a `Vector UIntN n` (or a lane). The terms use only core
 `Vector` functions, the model's `idxU` / `vset` and the helpers of `leanPrelude`. -/
@@ -1260,6 +1469,17 @@ def emitLean (p : VecPrim) (args : List String) : String :=
       | .subSat => "if x < y then 0 else x - y"
       | .addSatS => s!"{u}.ofNat (clvSatS {l.bits} false x.toNat y.toNat)"
       | .subSatS => s!"{u}.ofNat (clvSatS {l.bits} true x.toNat y.toNat)") a b
+  | .mulLane roundHigh l n idx, [a, b] =>
+    let u := lu l
+    let term := if roundHigh then s!"{u}.ofNat (clvMulHiDbl {l.bits} true x.toNat y.toNat)"
+      else "x * y"
+    zip u term a s!"(Vector.replicate {n} (idxU {b} {idx}))"
+  | .mulAcc sub l n idx, [acc, a, b] =>
+    let u := lu l
+    let b := match idx with
+      | none => b
+      | some idx => s!"(Vector.replicate {n} (idxU {b} {idx}))"
+    zip u (if sub then "x - y" else "x + y") acc (zip u "x * y" a b)
   | .not l _, [a] => s!"(Vector.map (fun (x : {lu l}) => ~~~x) {a})"
   | .shift op l _ k, [a] =>
     let u := lu l
@@ -1280,6 +1500,8 @@ def emitLean (p : VecPrim) (args : List String) : String :=
     let lanes := (List.range h).map fun i =>
       s!"{u2}.ofNat ((idxU va {base + i}).toNat * (idxU vb {base + i}).toNat)"
     s!"(let va := {a}; let vb := {b}; (#v[{commas lanes}] : {lvec (dbl l) h}))"
+  | .mulWideS false hi l n, [a, b] => signedWideLean hi l n none a b
+  | .mulWideS true hi l n, [acc, a, b] => signedWideLean hi l n (some acc) a b
   | .lane _ _ i, [a] => s!"(idxU {a} {i})"
   | .withLane _ _ i, [a, x] => s!"(vset {a} {i} {x})"
   | .shuffle l n idx, [a] =>
@@ -1337,6 +1559,10 @@ def emitLean (p : VecPrim) (args : List String) : String :=
     s!"(let vv := {v}; let kk := ({k}).toNat; " ++
       s!"(clvVecOf 16 UInt8.ofNat (clvCompress (vv.toList.map (·.toNat)) kk), " ++
       "UInt64.ofNat (16 - clvZeros kk)))"
+  | .compressWide l n, [v, k] =>
+    s!"(let vv := {v}; let kk := ({k}).toNat; " ++
+      s!"(clvVecOf {n} {lu l}.ofNat (clvCompress (vv.toList.map (·.toNat)) kk), " ++
+      s!"UInt64.ofNat (clvPopcount (kk % {2 ^ n}))))"
   | .blend l _, [m, a, b] =>
     let u := lu l
     s!"(let vm := {m}; {zip u "x ||| y" (zip u "x &&& y" "vm" a) (zip u "~~~x &&& y" "vm" b)})"
@@ -1406,7 +1632,7 @@ def leanPrelude (used : List VecPrim) : List String :=
    "/-- The lanes `xs[i]` with bit `i` of `k` set, in order, then 0 up to 16 lanes. -/",
    "def clvCompress (xs : List Nat) (k : Nat) : List Nat :=",
    "  let kept := (xs.zipIdx.filter fun (_, i) => (k >>> i) % 2 == 1).map (·.1)",
-   "  kept ++ List.replicate (16 - kept.length) 0",
+   "  kept ++ List.replicate (xs.length - kept.length) 0",
    "",
    "/-- Bit `i` is bit `i % 8` of the `i`-th byte lane. -/",
    "def clvMaskBits (xs : List Nat) : Nat :=",
