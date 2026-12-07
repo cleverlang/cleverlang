@@ -4,8 +4,8 @@ import Clever.Prim.PseudoMersenne
 /-!
 # Four-limb arithmetic
 
-All words are `U64`, least significant first. The C lowering on AArch64 keeps the carry
-in NZCV. It uses non-volatile register-only asm with a `cc` clobber, so the compiler can
+All words are `U64`, least significant first. The C lowerings carry through NZCV on
+AArch64 and CF/OF on x86-64. They use non-volatile register-only asm with a `cc` clobber, so the compiler can
 remove an unused operation and schedule independent work around it. Wasm and JS expand
 the operations into total scalar Flow.
 -/
@@ -259,6 +259,134 @@ private def armC (p : LimbPrim) : List String :=
   (asm.map fun line => s!"    \"{line}\\n\\t\"") ++
   ["    : " ++ ", ".intercalate outs, "    : " ++ ", ".intercalate ins, "    : \"cc\");"]
 
+private def x86Bin (op src dst : String) : String := s!"{op} {src}, {dst}"
+
+private def x86Mov := x86Bin "movq"
+
+private def x86Zero (dst : String) : String := x86Bin "xorq" dst dst
+
+private def x86Mul (src lo hi : String) : String := s!"mulxq {src}, {lo}, {hi}"
+
+private def x86DX := asmReg "dx"
+private def x86Low := s 0
+
+private def x86Chain (sub : Bool) (rhs : Nat → String) : List String :=
+  let ops := if sub then ["subq", "sbbq", "sbbq", "sbbq"] else ["addq", "adcq", "adcq", "adcq"]
+  ops.zipIdx.map fun (op, i) => x86Bin op (rhs i) (r i)
+
+/-- Add one four-word product row. CF carries the low halves, OF the shifted high halves.
+The new top word doubles as the high-half scratch until the last MULX. -/
+private def x86MulRow (dst src : Nat → String) (top zero : String) : List String :=
+  [x86Zero x86Low] ++
+  ((List.range 4).flatMap fun j =>
+    [x86Mul (src j) x86Low top, x86Bin "adcxq" x86Low (dst j)] ++
+    if j < 3 then [x86Bin "adoxq" top (dst (j + 1))] else []) ++
+  [x86Mov "$0" zero, x86Bin "adoxq" zero top, x86Bin "adcxq" zero top]
+
+/-- The first row initializes the accumulator directly. Each subsequent row consumes
+an input word from the same register that will hold its new top word. -/
+private def x86Product : List String :=
+  [x86Mul (b 0) (r 0) (r 4), x86Mul (b 1) (r 1) x86Low,
+   x86Bin "addq" (r 4) (r 1), x86Mul (b 2) (r 2) (r 4),
+   x86Bin "adcxq" x86Low (r 2), x86Mul (b 3) (r 3) x86Low,
+   x86Bin "adcxq" (r 4) (r 3), x86Mov x86Low (r 4), x86Bin "adcq" "$0" (r 4)] ++
+  ((List.range 3).flatMap fun j =>
+    let i := j + 1
+    [x86Mov (r (i + 4)) x86DX] ++ x86MulRow (fun k => r (k + i)) b (r (i + 4)) x86DX)
+
+/-- Six off-diagonal products form the triangle in words 1–6. Then CF doubles that
+triangle while OF adds the four diagonal products. Retire a0 into the high-half
+scratch after its diagonal and retire a3 into the final result word. -/
+private def x86Square (word : Nat → String) : List String :=
+  [x86Mov (word 0) x86DX, x86Mul (word 1) (r 1) (r 4), x86Mul (word 2) (r 2) x86Low,
+   x86Bin "addq" (r 4) (r 2), x86Mul (r 7) (r 3) (r 4), x86Bin "adcxq" x86Low (r 3),
+   x86Bin "adcq" "$0" (r 4),
+   x86Mov (word 1) x86DX, x86Zero (r 0), x86Mul (word 2) x86Low (r 5),
+   x86Bin "adcxq" x86Low (r 3), x86Bin "adoxq" (r 5) (r 4),
+   x86Mul (r 7) x86Low (r 5), x86Bin "adcxq" x86Low (r 4),
+   x86Bin "adoxq" (r 0) (r 5), x86Bin "adcxq" (r 0) (r 5),
+   x86Mov (word 2) x86DX, x86Mul (r 7) x86Low (r 6),
+   x86Bin "addq" x86Low (r 5), x86Bin "adcq" "$0" (r 6),
+   x86Zero (r 0), x86Mov (word 0) x86DX, x86Mul (word 0) (r 0) x86Low,
+   x86Bin "adcxq" (r 1) (r 1), x86Bin "adoxq" x86Low (r 1)] ++
+  ((List.range 2).flatMap fun j =>
+    let i := j + 1
+    let lo := r (2 * i)
+    let hi := r (2 * i + 1)
+    [x86Mov (word i) x86DX, x86Mul (word i) x86Low (word 0),
+     x86Bin "adcxq" lo lo, x86Bin "adoxq" x86Low lo,
+     x86Bin "adcxq" hi hi, x86Bin "adoxq" (word 0) hi]) ++
+  [x86Mov (r 7) x86DX, x86Mul (r 7) x86Low (r 7),
+   x86Bin "adcxq" (r 6) (r 6), x86Bin "adoxq" x86Low (r 6),
+   x86Mov "$0" x86DX, x86Bin "adcxq" x86DX (r 7), x86Bin "adoxq" x86DX (r 7)]
+
+private def x86CarryMask (k tmp : String) : List String :=
+  [x86Bin "sbbq" tmp tmp, x86Bin "andq" k tmp]
+
+private def x86PMAddSub (sub : Bool) : List String :=
+  x86Chain sub b ++ x86CarryMask c x86Low ++
+  x86Chain sub (fun i => if i == 0 then x86Low else "$0") ++ x86CarryMask c x86Low ++
+  [x86Bin (if sub then "subq" else "addq") x86Low (r 0)]
+
+private def x86PMHalf : List String :=
+  let top := s 1
+  [x86Mov (r 0) top, x86Bin "andq" "$1" top, x86Mov top x86Low, s!"negq {x86Low}",
+   x86Bin "andq" c x86Low] ++
+  x86Chain true (fun i => if i == 0 then x86Low else "$0") ++ [x86Bin "sbbq" "$0" top] ++
+  ((List.range 4).map fun i => s!"shrdq $1, {if i == 3 then top else r (i + 1)}, {r i}")
+
+/-- The fifth MULX folds the carry word from the high-half multiply. The final
+carry-bit correction needs only two words, as in the portable reduction. -/
+private def x86PMFold : List String :=
+  [x86Mov c x86DX] ++
+  x86MulRow r (fun i => r (i + 4)) (r 4) (r 5) ++
+  [x86Mul (r 4) x86Low (r 4)] ++
+  x86Chain false (fun i => if i == 0 then x86Low else if i == 1 then r 4 else "$0") ++
+  x86CarryMask x86DX x86Low ++ [x86Bin "addq" x86Low (r 0), x86Bin "adcq" "$0" (r 1)]
+
+private def x86C (p : LimbPrim) : List String :=
+  let words (stem : String) := (List.range 4).map fun i => s!"{stem}{i}"
+  let product := p == .mul256 || p == .mulModPM256
+  let square := p == .sqr256 || p == .sqrModPM256 || p == .sqrNModPM256
+  let repeated := p == .sqrNModPM256
+  let fold := p == .mulModPM256 || p == .sqrModPM256 || repeated
+  let v (i : Nat) := asmReg s!"v{i}"
+  let remaining := asmReg "remaining"
+  let tied := if product then [("dx", "a0"), ("r5", "a1"), ("r6", "a2"), ("r7", "a3")]
+    else if repeated then (words "r").zip (words "a") ++ [("remaining", "count")]
+    else if square then [("v0", "a0"), ("r7", "a3")]
+    else if p == .mulAdd4x1 then (words "r").zip (words "c") ++ [("dx", "k")]
+    else (words "r").zip (words "a")
+  let high := if fold then (List.range 4).map (fun i => s!"r{i + 4}") else []
+  let scratch := high ++
+    (if product || square || p == .mulAdd4x1 then ["dx", "s0"]
+     else if p == .halfModPM256 then ["s0", "s1"]
+     else if p.isPM then ["s0"] else []) ++
+    (if repeated then ["v0", "v1", "v2", "remaining"] else if square then ["v0"] else [])
+  let outs := (p.outNames ++ scratch).map fun n =>
+    let rw := if (tied.lookup n).isSome then "+&" else "=&"
+    s!"[{n}] \"{rw}{if n == "dx" then "d" else "r"}\" ({localC n})"
+  -- Keep c in an XMM register during products to leave a GPR for the output pointer.
+  let ins := (p.argsOf.filter fun n => !(tied.any (·.2 == n))).map fun n =>
+    s!"[{n}] \"{if fold && n == "c" then "x" else "r"}\" ({localC n})"
+  let code := match p with
+    | .add256c | .sub256b => x86Chain (p == LimbPrim.sub256b) b ++ ["setc %b[r4]", "movzbq %b[r4], %[r4]"]
+    | .mulAdd4x1 => x86MulRow r a (r 4) x86DX
+    | .mul256 => x86Product
+    | .sqr256 => x86Square (fun i => if i == 0 then v 0 else a i)
+    | .addModPM256 | .subModPM256 => x86PMAddSub (p == LimbPrim.subModPM256)
+    | .halfModPM256 => x86PMHalf
+    | .mulModPM256 => x86Product ++ x86PMFold
+    | .sqrModPM256 => x86Square (fun i => if i == 0 then v 0 else a i) ++ x86PMFold
+    | .sqrNModPM256 =>
+      [x86Bin "testq" remaining remaining, "jz 2f", ".p2align 6", "1:"] ++
+      ((List.range 3).map fun i => x86Mov (r i) (v i)) ++ [x86Mov (r 3) (r 7)] ++
+      x86Square v ++ x86PMFold ++ [s!"decq {remaining}", "jnz 1b", "2:"]
+  (if scratch.isEmpty then [] else [s!"  uint64_t {", ".intercalate (scratch.map localC)};"]) ++
+  (tied.map fun (dst, src) => s!"  {localC dst} = {localC src};") ++ ["  __asm__("] ++
+  (code.map fun line => s!"    \"{line}\\n\\t\"") ++
+  ["    : " ++ ", ".intercalate outs, "    : " ++ ", ".intercalate ins, "    : \"cc\");"]
+
 private def cWord (stem : String) (i : Nat) : String := s!"clv_{stem}{i}"
 
 private def portableAddSub (sub : Bool) : List String :=
@@ -371,7 +499,10 @@ def emitC (p : LimbPrim) (dsts args : List String) : Except String (List String)
     | .sqrModPM256 => portablePMProduct true
     | .sqrNModPM256 => portablePMSqrN
   return ["{"] ++ ins ++ [s!"  uint64_t {", ".intercalate (p.outNames.map localC)};",
-    "#if defined(__aarch64__) && !defined(CLEVER_NO_HW)"] ++ armC p ++ ["#else"] ++ portable ++
+    "#if defined(__aarch64__) && !defined(CLEVER_NO_HW)"] ++ armC p ++
+    [s!"#elif defined(__x86_64__) && !defined(CLEVER_NO_HW){if p == .add256c || p == .sub256b ||
+        p == .addModPM256 || p == .subModPM256 || p == .halfModPM256 then ""
+        else " && defined(__BMI2__) && defined(__ADX__)"}"] ++ x86C p ++ ["#else"] ++ portable ++
     ["#endif"] ++ outs ++ ["}"]
 
 def emitLean (p : LimbPrim) (args : List String) : String :=

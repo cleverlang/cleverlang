@@ -5,7 +5,7 @@ import Clever.Prim.Base
 
 Owner: Vector. Every operation on `Vec<T, N>` except the loads and stores (which touch
 memory and are `Core.SliceOp.vload` / `vstore`) is a primitive of this family: pure, total,
-never traps. `eval` is **the reference semantics**; `emitC` (clang vector extensions, NEON
+never traps. `eval` is **the reference semantics**; `emitC` (C vector extensions, hardware
 intrinsics only inside `#if` blocks with the portable expression as the other arm) and
 `emitLean` are tested against it per primitive (`tests/vec/run.sh`).
 
@@ -870,6 +870,31 @@ def usesNeon : VecPrim → Bool
 
 private def aarch64If : String := "#if defined(__aarch64__) && !defined(CLEVER_NO_HW)"
 
+private def x86Elif (features : String) : String :=
+  "#elif defined(__x86_64__) && !defined(CLEVER_NO_HW) && " ++ features
+
+private def avx2Elif : String := x86Elif "defined(__AVX2__)"
+private def avx512Elif : String := x86Elif "defined(__AVX512F__) && defined(__AVX512VL__)"
+private def vbmi2Elif : String :=
+  x86Elif "defined(__AVX512VBMI2__) && defined(__AVX512VL__) && defined(__AVX512BW__)"
+
+private def x86Ssse3If : String :=
+  "#if defined(__x86_64__) && defined(__SSSE3__) && !defined(CLEVER_NO_HW)"
+
+private def m128 (x : String) : String := s!"(__m128i)({x})"
+
+private def x86MulLo (l : W) (a b : String) : String :=
+  s!"_mm_mullo_epi{l.bits}({m128 a}, {m128 b})"
+
+private def x86MulWideS (hi : Bool) (l : W) (a b : String) : String :=
+  let x := m128 a
+  let y := m128 b
+  let part := if hi then "hi" else "lo"
+  if l == .w16 then
+    s!"_mm_unpack{part}_epi16(_mm_mullo_epi16({x}, {y}), _mm_mulhi_epi16({x}, {y}))"
+  else
+    s!"_mm_mul_epi32(_mm_unpack{part}_epi32({x}, {x}), _mm_unpack{part}_epi32({y}, {y}))"
+
 private def cBroadcast (n idx : Nat) (b : String) : String :=
   s!"__builtin_shufflevector({b}, {b}, {commas (List.replicate n (toString idx))})"
 
@@ -907,6 +932,7 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let portable := if roundHigh then s!"{helperName .mulHiDblRound l n}({a}, {broadcast})"
       else s!"{a} * {broadcast}"
     .ok [aarch64If, s!"{d} = ({t}){op}_laneq_{sign}{l.bits}(({nt}){a}, ({nt}){b}, {idx});",
+      avx2Elif, s!"{d} = {if roundHigh then portable else s!"({t}){x86MulLo l a broadcast}"};",
       "#else", s!"{d} = {portable};", "#endif"]
   | .mulAcc sub l n idx, [d], [acc, a, b] =>
     let t := cTy l n
@@ -915,7 +941,9 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let (suffix, idx, rhs) := match idx with
       | none => ("", "", b)
       | some i => ("_laneq", s!", {i}", cBroadcast n i b)
+    let x86Op := if sub then "sub" else "add"
     .ok [aarch64If, s!"{d} = ({t}){op}{suffix}_u{l.bits}(({nt}){acc}, ({nt}){a}, ({nt}){b}{idx});",
+      avx2Elif, s!"{d} = ({t})_mm_{x86Op}_epi{l.bits}({m128 acc}, {x86MulLo l a rhs});",
       "#else", s!"{d} = {acc} {if sub then "-" else "+"} ({a} * {rhs});", "#endif"]
   | .not _ _, [d], [a] => .ok [s!"{d} = ~{a};"]
   | .shift op l n k, [d], [a] =>
@@ -946,12 +974,17 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let idx := commas ((List.range h).map fun i => toString ((if hi then h else 0) + i))
     let sx (x : String) :=
       s!"({wide})__builtin_convertvector(__builtin_shufflevector(({cTyS l n}){x}, ({cTyS l n}){x}, {idx}), {signedWide})"
-    let emit (accArg add a b : String) : Except String (List String) :=
-      .ok [aarch64If, s!"{d} = ({wide}){op}_s{l.bits}({accArg}{part a}, {part b});", "#else",
-        s!"{d} = {add}({sx a} * {sx b});", "#endif"]
+    let emit (acc : Option String) (a b : String) : Except String (List String) :=
+      let armAcc := (acc.map fun x => s!"({wt}){x}, ").getD ""
+      let portableAcc := (acc.map fun x => s!"{x} + ").getD ""
+      let product := x86MulWideS hi l a b
+      let x86 := (acc.map fun x => s!"_mm_add_epi{w.bits}({m128 x}, {product})").getD product
+      .ok [aarch64If, s!"{d} = ({wide}){op}_s{l.bits}({armAcc}{part a}, {part b});",
+        avx2Elif, s!"{d} = ({wide}){x86};", "#else",
+        s!"{d} = {portableAcc}({sx a} * {sx b});", "#endif"]
     match accumulate, args with
-    | false, [a, b] => emit "" "" a b
-    | true, [acc, a, b] => emit s!"({wt}){acc}, " s!"{acc} + " a b
+    | false, [a, b] => emit none a b
+    | true, [acc, a, b] => emit (some acc) a b
     | _, _ => bad
   | .lane _ _ i, [d], [a] => .ok [s!"{d} = {a}[{i}];"]
   | .withLane l _ i, [d], [a, x] => .ok [s!"{d} = {a};", s!"{d}[{i}] = ({cLane l})({x});"]
@@ -1000,7 +1033,9 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     .ok [s!"{d} = __builtin_shufflevector({a}, {a}, {commas ((List.range (n / 2)).map fun i => toString (base + i))});"]
   | .maskBits n, [d], [a] => .ok [s!"{d} = clv_maskbits_{n}({a});"]
   | .compress, [d, c], [v, k] =>
-    .ok [s!"{c} = (uint64_t)clv_compress_count[(uint64_t)({k}) & 255] + clv_compress_count[((uint64_t)({k}) >> 8) & 255];",
+    .ok [x86Ssse3If, s!"{c} = clv_x86_count16((unsigned)({k}) & 65535u);", "#else",
+         s!"{c} = (uint64_t)clv_compress_count[(uint64_t)({k}) & 255] + clv_compress_count[((uint64_t)({k}) >> 8) & 255];",
+         "#endif",
          s!"{d} = clv_compress16({v}, (uint64_t)({k}));"]
   | .compressWide l _, [d, c], [v, k] =>
     .ok [s!"{d} = clv_compress_u{l.bits}({v}, (uint64_t)({k}), &{c});"]
@@ -1023,6 +1058,11 @@ def builtinIf : String :=
 
 /-- `#include <arm_neon.h>` under its feature test. -/
 def neonInclude : List String := [neonIf, "#include <arm_neon.h>", "#endif"]
+
+/-- The x86-64 SIMD intrinsics, available only to hardware-enabled builds. -/
+def immintrinInclude : List String :=
+  ["#if defined(__x86_64__) && !defined(CLEVER_NO_HW)",
+   "#include <immintrin.h>", "#endif"]
 
 /-- The condition of the x86 arm of the byte-table lookups (`PSHUFB`, SSSE3 and later). -/
 def ssse3If : String := "#if defined(__SSSE3__) && !defined(CLEVER_NO_HW)"
@@ -1051,11 +1091,62 @@ private def mulHelper (op : VBin) (l : W) (n : Nat) : List String :=
     if b * n == 128 then
       let q := s!"vq{if round then "r" else ""}dmulhq_s{b}"
       let nt := s!"int{b}x{n}_t"
-      [head, neonIf, s!"  return ({t}){q}(({nt})a, ({nt})b);", "#else"] ++ portable ++
+      let x86 := if !round then [] else
+        (if l == .w16 then
+          [x86Elif "defined(__SSSE3__)",
+           "  __m128i p = _mm_mulhrs_epi16((__m128i)a, (__m128i)b);"]
+        else
+          [avx2Elif,
+           "  __m128i x = (__m128i)a, y = (__m128i)b;",
+           "  __m128i bias = _mm_set1_epi64x(1LL << 30);",
+           "  __m128i even = _mm_mul_epi32(x, y);",
+           "  __m128i odd = _mm_mul_epi32(_mm_srli_epi64(x, 32), _mm_srli_epi64(y, 32));",
+           "  even = _mm_srli_epi64(_mm_add_epi64(even, bias), 31);",
+           "  odd = _mm_srli_epi64(_mm_add_epi64(odd, bias), 31);",
+           "  __m128i p = _mm_blend_epi16(even, _mm_slli_epi64(odd, 32), 0xCC);"]) ++
+        -- The sole overflowing product is min * min, which saturates to max.
+        [s!"  return ({t})p ^ ({t})((a == {mins}) & (b == {mins}));"]
+      [head, neonIf, s!"  return ({t}){q}(({nt})a, ({nt})b);"] ++ x86 ++ ["#else"] ++ portable ++
       ["#endif", "}"]
     else [head] ++ portable ++ ["}"]
 
-/-- `compressLanes` in C. On NEON (and x86 with SSSE3) it is two table lookups of the data,
+/-- Compact four lanes at a time by shuffling each rank's fixed 16-entry table in a
+register. The resulting byte indices refer to the original group, or have bit 7
+set for an absent lane. Join adjacent groups in one shuffle per level. -/
+private def x86CompressShuffle (l : W) : List String :=
+  let size := l.bytes
+  let group := 4 * size
+  let bytes := List.range 16
+  let vec (f : Nat → Nat) := s!"_mm_setr_epi8({commas (bytes.map (toString ∘ f))})"
+  let masks := (List.range (16 / group)).map fun i =>
+    s!"_mm_set1_epi8((keep >> {4 * i}) & 15u)"
+  let mask := if size == 4 then masks[0]!
+    else if size == 2 then s!"_mm_unpacklo_epi64({masks[0]!}, {masks[1]!})"
+    else
+      let nibble (i : Nat) := s!"(((unsigned)(keep >> {4 * i}) & 15u) * 0x01010101u)"
+      s!"_mm_setr_epi32({commas ((List.range 4).map nibble)})"
+  let rank (r : Nat) := vec fun k =>
+    let kept := (List.range 4).filter (fun j => k.testBit j)
+    (kept[r]?.map (· * size)).getD 128
+  let parts := (List.range 4).map fun r =>
+    s!"_mm_and_si128(_mm_shuffle_epi8({rank r}, mask), {vec fun j => if j / size % 4 == r then 255 else 0})"
+  let idx := parts.foldl (fun x y => s!"_mm_or_si128({x}, {y})") "_mm_setzero_si128()"
+  let offsets := vec fun j => j / group * group + j % size
+  [s!"  __m128i mask = {mask};",
+   s!"  __m128i idx = _mm_add_epi8({idx}, {offsets});",
+   "  __m128i packed = _mm_shuffle_epi8((__m128i)v, idx);"] ++
+  (if size < 4 then [s!"  const __m128i bytes = {vec id};"] else []) ++
+  (if size == 1 then
+    [s!"  __m128i counts = _mm_shuffle_epi8({vec fun k => (List.range 4).countP (k.testBit ·)}, mask);",
+     "  __m128i cuts = _mm_shuffle_epi32(counts, _MM_SHUFFLE(2, 2, 0, 0));",
+     s!"  packed = clv_x86_compress_join(packed, bytes, {vec (· % 8)}, cuts, 4);"]
+   else []) ++
+  (if size < 4 then
+    [s!"  __m128i cut = _mm_set1_epi8({size} * clv_x86_count16((unsigned)keep & {if size == 1 then 255 else 15}u));",
+     "  packed = clv_x86_compress_join(packed, bytes, bytes, cut, 8);"]
+   else [])
+
+/-- `compressLanes` in C. On NEON it is two table lookups of the data,
 as in simdjson's minifier: each half of the 16-bit mask selects from `clv_compress_thin` the
 eight indices of its kept lanes, in order, followed by `0x80` (an index beyond the table:
 `TBL` and `PSHUFB` both give 0); the high half's indices get 8 added. The first `TBL`
@@ -1092,6 +1183,11 @@ def compressHelper : List String :=
    "  uint64_t hi = clv_compress_thin[(k >> 8) & 255] + 0x0808080808080808ull;",
    "  uint8x16_t t = vqtbl1q_u8((uint8x16_t)v, vcombine_u8(vcreate_u8(lo), vcreate_u8(hi)));",
    s!"  return ({cTy .w8 16})vqtbl1q_u8(t, vld1q_u8(clv_compress_join[clv_compress_count[k & 255]]));",
+   vbmi2Elif,
+   s!"  return ({cTy .w8 16})_mm_maskz_compress_epi8((__mmask16)k, (__m128i)v);",
+   x86Elif "defined(__SSSE3__)",
+   "  uint64_t keep = k;"] ++ x86CompressShuffle .w8 ++
+  [s!"  return ({cTy .w8 16})packed;",
    "#el" ++ ssse3If.drop 1,
    "  uint64_t lo = clv_compress_thin[k & 255];",
    "  uint64_t hi = clv_compress_thin[(k >> 8) & 255] + 0x0808080808080808ull;",
@@ -1185,7 +1281,8 @@ private def compressWideHelper (l : W) (n : Nat) : List String :=
     s!"  packed ^= (packed ^ __builtin_shufflevector(v, packed, {sources})) & " ++
       s!"({cLane l})(0u - ((keep >> {i}) & 1u));"
   [s!"{inl} {t} clv_compress_u{l.bits}({t} v, uint64_t keep, uint64_t *count) \{",
-   s!"  *count = (uint64_t)__builtin_popcount((unsigned)keep & {2 ^ n - 1}u);",
+   x86Ssse3If, s!"  *count = clv_x86_count16((unsigned)keep & {2 ^ n - 1}u);",
+   "#else", s!"  *count = (uint64_t)__builtin_popcount((unsigned)keep & {2 ^ n - 1}u);", "#endif",
    aarch64If,
    s!"  const uint8x16x4_t table = \{ .val = \{{commas table}} };",
    "  const uint8x16_t ranks = " ++ vecBytes (fun j => 16 * (j / l.bytes % 4)) ++ ";",
@@ -1197,13 +1294,16 @@ private def compressWideHelper (l : W) (n : Nat) : List String :=
    else ["  uint8x16_t mask = vdupq_n_u8(lo);"]) ++
   ["  uint8x16_t idx = vqtbl4q_u8(table, vaddq_u8(mask, ranks));",
    "  uint8x16_t packed = vqtbl1q_u8((uint8x16_t)v, vaddq_u8(idx, offsets));"] ++ join ++
+  [s!"  return ({t})packed;", if l == .w16 then vbmi2Elif else avx512Elif,
+   s!"  return ({t})_mm_maskz_compress_epi{l.bits}((__mmask8)keep, (__m128i)v);",
+   x86Elif "defined(__SSSE3__)"] ++ x86CompressShuffle l ++
   [s!"  return ({t})packed;", "#else", s!"  {t} packed = ({t})\{0};"] ++
   ((List.range n).reverse.map insert) ++ ["  return packed;", "#endif", "}"]
 
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
 C printer, see `cTypes`). -/
 def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
-  let incl := (if used.any usesNeon then neonInclude else []) ++
+  let incl := (if used.any usesNeon then neonInclude ++ immintrinInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p == .compress) then
       [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
   let muls := (used.filterMap fun
@@ -1213,15 +1313,24 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
     | _ => none).eraseDups.flatMap fun (op, l, n) => mulHelper op l n
   let t := cTy .w64 2
   let nv (x : String) : String := s!"(uint64x2_t){x}"
-  let fn3 (name neon portable : String) : List String :=
+  let fn3 (name neon ternary avx2 portable : String) : List String :=
     [s!"{inl} {t} clv_{name}({t} a, {t} b, {t} c) \{", sha3If,
-     s!"  return ({t}){neon}({nv "a"}, {nv "b"}, {nv "c"});", "#else",
+     s!"  return ({t}){neon}({nv "a"}, {nv "b"}, {nv "c"});",
+     avx512Elif, s!"  return ({t})_mm_ternarylogic_epi64({ternary});",
+     avx2Elif, s!"  return ({t})_mm_xor_si128((__m128i)a, {avx2});", "#else",
      s!"  return {portable};", "#endif", "}"]
-  let eor3 := if used.contains .eor3 then fn3 "eor3" "veor3q_u64" "a ^ b ^ c" else []
-  let bcax := if used.contains .bcax then fn3 "bcax" "vbcaxq_u64" "a ^ (b & ~c)" else []
+  let eor3 := if used.contains .eor3 then
+    fn3 "eor3" "veor3q_u64" "(__m128i)a, (__m128i)b, (__m128i)c, 0x96"
+      "_mm_xor_si128((__m128i)b, (__m128i)c)" "a ^ b ^ c" else []
+  let bcax := if used.contains .bcax then
+    fn3 "bcax" "vbcaxq_u64" "(__m128i)a, (__m128i)c, (__m128i)b, 0xD2"
+      "_mm_andnot_si128((__m128i)c, (__m128i)b)" "a ^ (b & ~c)" else []
   let rax1 := if used.contains .rax1 then
     [s!"{inl} {t} clv_rax1({t} a, {t} b) \{", sha3If,
-     s!"  return ({t})vrax1q_u64({nv "a"}, {nv "b"});", "#else",
+     s!"  return ({t})vrax1q_u64({nv "a"}, {nv "b"});",
+     avx512Elif, s!"  return ({t})_mm_xor_si128((__m128i)a, _mm_rol_epi64((__m128i)b, 1));",
+     avx2Elif, s!"  return ({t})_mm_xor_si128((__m128i)a, _mm_or_si128(_mm_slli_epi64((__m128i)b, 1), _mm_srli_epi64((__m128i)b, 63)));",
+     "#else",
      "  return a ^ ((b << 1) | (b >> 63));", "#endif", "}"] else []
   let xar := if used.any (· matches .xar _) then
     [s!"{inl} {t} clv_xar({t} a, {t} b, unsigned k) \{",
@@ -1229,6 +1338,14 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
      "  return (x >> (k & 63)) | (x << ((64 - k) & 63));", "}",
      sha3If,
      s!"#define CLV_XAR(a, b, k) (({t})vxarq_u64((uint64x2_t)(a), (uint64x2_t)(b), (k)))",
+     avx512Elif,
+     s!"#define CLV_XAR(a, b, k) (({t})_mm_ror_epi64(_mm_xor_si128({m128 "a"}, {m128 "b"}), (k)))",
+     avx2Elif,
+     s!"{inl} {t} clv_xar_avx2({t} a, {t} b, unsigned k) \{",
+     "  __m128i x = _mm_xor_si128((__m128i)a, (__m128i)b);",
+     s!"  return ({t})_mm_or_si128(_mm_srl_epi64(x, _mm_cvtsi32_si128(k)), _mm_sll_epi64(x, _mm_cvtsi32_si128(64 - k)));",
+     "}",
+     "#define CLV_XAR(a, b, k) clv_xar_avx2((a), (b), (k))",
      "#else",
      "#define CLV_XAR(a, b, k) clv_xar((a), (b), (k))",
      "#endif"] else []
@@ -1412,7 +1529,25 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
     ["#else", "  uint64_t r = 0;",
      s!"  for (int k = 0; k < {n}; k++) r |= (uint64_t)((a[k] >> (k % 8)) & 1u) << k;",
      "  return r;", "#endif", "}"]
-  incl ++ muls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++
+  let compressCount := if used.any (· matches .compress | .compressWide ..) then
+    [x86Ssse3If, s!"{inl} unsigned clv_x86_count16(unsigned v) \{",
+     "#if defined(__POPCNT__)", "  return (unsigned)__builtin_popcount(v);", "#else",
+     "  v -= (v >> 1) & 0x5555u;",
+     "  v = (v & 0x3333u) + ((v >> 2) & 0x3333u);",
+     "  v = (v + (v >> 4)) & 0x0f0fu;",
+     "  return (v + (v >> 8)) & 31u;",
+     "#endif", "}", "#endif"] else []
+  let compressJoin := if used.any (fun p => p == .compress || p == .compressWide .w16 8) then
+    [x86Ssse3If,
+     s!"{inl} __m128i clv_x86_compress_join(__m128i packed, __m128i bytes, __m128i local, __m128i cut, int half) \{",
+     "  __m128i offset = _mm_sub_epi8(_mm_set1_epi8(half), cut);",
+     "  __m128i within = _mm_add_epi8(local, offset);",
+     "  __m128i past = _mm_cmpgt_epi8(within, _mm_set1_epi8(2 * half - 1));",
+     "  __m128i upper = _mm_or_si128(_mm_add_epi8(bytes, offset), past);",
+     "  __m128i lower = _mm_cmpgt_epi8(cut, local);",
+     "  return _mm_shuffle_epi8(packed, _mm_or_si128(_mm_and_si128(lower, bytes), _mm_andnot_si128(lower, upper)));",
+     "}", "#endif"] else []
+  incl ++ muls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++ compressCount ++ compressJoin ++
     (if used.contains .tbl16 then tbl16Helper else []) ++ binHelpers ++ redHelpers ++ popcounts ++ maskBitsH ++
     (if used.contains .compress then compressHelper else []) ++
     ((used.filterMap fun | .compressWide l n => some (l, n) | _ => none).eraseDups.flatMap
