@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""The Keccak intrinsics with and without the SHA-3 instructions against the model (SPEC-v1 §8.4).
+"""The Keccak intrinsics with and without hardware lowering against the model (SPEC-v1 §8.4).
 
-The prelude intrinsics keccakP1600 and keccakP1600x2 (Clever/Prelude/hw.clvr; their
-hardware arms in Clever/Prim/Hw.lean use EOR3, RAX1, XAR and BCAX under
-__ARM_FEATURE_SHA3) are exported by tests/hw/keccak_kernel.clvr, whose C is built twice:
+The permutation and short digest intrinsics in Clever/Prelude/hw.clvr are
+exported by tests/hw/keccak_kernel.clvr and compiled for these feature sets:
 
-  hw     clang -O2 for a CPU with the extensions (on arm64: -march=armv8.2-a+sha2+sha3);
-         the build log (-DCLEVER_HW_REPORT) must name the instructions for both
+  hw     -O2 with Arm SHA-3 or the native x86-64 features, as applicable
   no-hw  the same with -DCLEVER_NO_HW: the reference bodies (the scalar FIPS 202 round)
+  bmi    a separate BMI1/BMI2 build on x86-64 hosts that also have AVX-512F/VL
 
-Both run on N seeded pairs of random states (edge states first: all zero, all ones, one
+All builds run on N seeded pairs of random states (edge states first: all zero, all ones, one
 top bit, alternating), through keccakP1600x2 pair by pair and through keccakP1600 state by
 state, and must agree with each other and with the independent Python model of FIPS 202
 §3.2 in tests/models/crypto/keccak_ref.py. The interpreter (the reference semantics) must agree
@@ -32,7 +31,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "out", "hw")
 CLEVER = os.path.join(ROOT, ".lake", "build", "bin", "clever")
 ARM64 = platform.machine() in ("arm64", "aarch64")
-HW_ARCH = ["-march=armv8.2-a+sha2+sha3"] if ARM64 else []
+X86_64 = platform.machine() in ("x86_64", "AMD64")
+HW_ARCH = ["-march=armv8.2-a+sha2+sha3"] if ARM64 else ["-march=native"] if X86_64 else []
+INTRINSICS = ("keccak256_32", "keccak256_64", "keccakP1600", "keccakP1600x2")
 sys.path.insert(0, os.path.join(ROOT, "tests", "models", "crypto"))
 from keccak_ref import _keccak_f as keccak_f  # noqa: E402  (the model, without memoization)
 
@@ -133,25 +134,35 @@ def main(argv):
     drv = os.path.join(OUT, "keccak_driver.c")
     open(drv, "w").write(DRIVER)
     cc = os.environ.get("CC", "clang")
+    code, macros, err = sh([cc, *HW_ARCH, "-dM", "-E", "-x", "c", os.devnull])
+    if code != 0:
+        print(f"could not read C feature macros:\n{err}")
+        return 1
+    features = set(re.findall(r"^#define (\w+)\b", macros, re.M))
+    bmi = X86_64 and {"__BMI__", "__BMI2__"} <= features
+    all_hw = ARM64 or (X86_64 and {"__AVX512F__", "__AVX512VL__"} <= features)
+    single = set(INTRINSICS) - {"keccakP1600x2"}
+    builds = [("hw", HW_ARCH, set(INTRINSICS) if all_hw else single if bmi else set()),
+              ("no-hw", [*HW_ARCH, "-DCLEVER_NO_HW"], set())]
+    if bmi and all_hw:
+        builds.append(("bmi", ["-march=x86-64", "-mbmi", "-mbmi2"], single))
+    warnings = ["-Wno-everything", "-W#pragma-messages"] if "__clang__" in features else []
     exes = {}
-    for label, flags, arm in (("hw", HW_ARCH, "instructions" if ARM64 else None),
-                              ("no-hw", [*HW_ARCH, "-DCLEVER_NO_HW"], "reference body")):
+    for label, flags, hardware in builds:
         exe = os.path.join(OUT, "keccak_" + label)
-        code, _, err = sh([cc, "-std=c11", "-O2", *flags, "-DCLEVER_HW_REPORT", "-Wno-everything",
-                           "-W#pragma-messages", drv, cfile, "-o", exe])
+        code, _, err = sh([cc, "-std=c11", "-O2", *flags, "-DCLEVER_HW_REPORT", *warnings,
+                           drv, cfile, "-o", exe])
         if code != 0:
-            print(f"{label}: clang failed:\n{err}")
+            print(f"{label}: {cc} failed:\n{err}")
             return 1
         took = {k: v.strip() for k, v in re.findall(r"clever hw: (\w+): ([a-z ]+)", err)}
-        if sorted(took) != ["keccak256_32", "keccak256_64", "keccakP1600", "keccakP1600x2"] or \
-                (arm is not None and any(v != arm for v in took.values())):
-            print(f"{label}: the build log names {took}, expected all 4 Keccak intrinsics on the {arm} arm")
+        expected = {k: "instructions" if k in hardware else "reference body" for k in INTRINSICS}
+        if took != expected:
+            print(f"{label}: the build log names {took}, expected {expected}")
             return 1
         print(f"  build {label:<6} {' '.join(flags) or '(default flags)'}: " +
               ", ".join(f"{k} {v}" for k, v in sorted(took.items())))
         exes[label] = exe
-    if not ARM64:
-        print(f"  note: {platform.machine()} has no SHA-3 arm; both builds use the reference body")
     rng = random.Random(o.seed)
     sts = states(rng, 2 * o.n)
     inp = os.path.join(OUT, "keccak_x2.in")
