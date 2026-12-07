@@ -335,6 +335,10 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
         modify fun s => { s with ctSelects := s.ctSelects + 1 }
         pure (.prim t (.ct (.ctSelect vt)) [← maskExpr c, a, b], norm t (.leaf true))
       else pure (.prim t p args', norm t (.leaf all))
+    | .scalar (.limb .sqrNModPM256), _, _ =>
+      if rs.getLast?.any (fun r => sec r.2) then
+        reject "no secret control flow" "`sqrNModPM256` requires a public iteration count"
+      pure (.prim t p args', norm t (.leaf all))
     | .scalar (.limb _), _, _ =>
       -- The carry and borrow are words. All lowerings use fixed register arithmetic.
       pure (.prim t p args', norm t (.leaf all))

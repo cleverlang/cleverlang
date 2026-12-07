@@ -1,4 +1,5 @@
 import Clever.Prim.Base
+import Clever.Prim.PseudoMersenne
 
 /-!
 # Four-limb arithmetic
@@ -16,27 +17,42 @@ open Clever.Prim
 
 inductive LimbPrim where
   | add256c | sub256b | mulAdd4x1 | mul256 | sqr256
+  | addModPM256 | subModPM256 | halfModPM256 | mulModPM256 | sqrModPM256 | sqrNModPM256
   deriving Repr, BEq, Inhabited, DecidableEq
 
 namespace LimbPrim
 
-def names : List String := ["add256c", "sub256b", "mulAdd4x1", "mul256", "sqr256"]
+private def all : List LimbPrim :=
+  [.add256c, .sub256b, .mulAdd4x1, .mul256, .sqr256,
+   .addModPM256, .subModPM256, .halfModPM256, .mulModPM256, .sqrModPM256, .sqrNModPM256]
 
 def name : LimbPrim → String
   | .add256c => "add256c" | .sub256b => "sub256b" | .mulAdd4x1 => "mulAdd4x1"
   | .mul256 => "mul256" | .sqr256 => "sqr256"
+  | .addModPM256 => "addModPM256" | .subModPM256 => "subModPM256"
+  | .halfModPM256 => "halfModPM256" | .mulModPM256 => "mulModPM256"
+  | .sqrModPM256 => "sqrModPM256" | .sqrNModPM256 => "sqrNModPM256"
+
+def names : List String := all.map name
+
+private def isPM : LimbPrim → Bool
+  | .addModPM256 | .subModPM256 | .halfModPM256 | .mulModPM256 | .sqrModPM256 | .sqrNModPM256 => true
+  | _ => false
 
 def operands : LimbPrim → Nat
   | .add256c | .sub256b | .mul256 => 8
-  | .mulAdd4x1 => 9
+  | .mulAdd4x1 | .addModPM256 | .subModPM256 | .mulModPM256 => 9
   | .sqr256 => 4
+  | .halfModPM256 | .sqrModPM256 => 5
+  | .sqrNModPM256 => 6
 
 def results : LimbPrim → Nat
   | .add256c | .sub256b | .mulAdd4x1 => 5
   | .mul256 | .sqr256 => 8
+  | _ => 4
 
 def typeOf (name : String) (args : List ArgInfo) : Option (Except String (Typing LimbPrim)) := do
-  let p ← ([.add256c, .sub256b, .mulAdd4x1, .mul256, .sqr256] : List LimbPrim).find? (·.name == name)
+  let p ← all.find? (·.name == name)
   if args.length != p.operands then
     return .error s!"`{name}` takes {p.operands} U64 arguments, got {args.length}"
   return .ok { prim := p, argTys := List.replicate p.operands .u64,
@@ -60,13 +76,20 @@ def eval (p : LimbPrim) (args : List PVal) : List PVal :=
   let xs := args.filterMap fun | .bv .w64 x => some x | _ => none
   if args.length != p.operands || xs.length != p.operands then [] else
   let a := join base (xs.take 4)
-  let b := join base (xs.drop 4)
+  let b := join base ((xs.drop 4).take 4)
+  let n := base ^ 4
   let rs := match p with
     | .add256c => split base 5 (a + b)
     | .sub256b => split base 4 (a + base ^ 4 - b) ++ [if a < b then 1 else 0]
     | .mulAdd4x1 => split base 5 (a * xs[4]! + join base (xs.drop 5))
     | .mul256 => split base 8 (a * b)
     | .sqr256 => split base 8 (a * a)
+    | .addModPM256 => split base 4 (PseudoMersenne.add base n a b xs[8]!)
+    | .subModPM256 => split base 4 (PseudoMersenne.sub base n a b xs[8]!)
+    | .halfModPM256 => split base 4 (PseudoMersenne.half n a xs[4]!)
+    | .mulModPM256 => split base 4 (PseudoMersenne.reduce n xs[8]! (a * b))
+    | .sqrModPM256 => split base 4 (PseudoMersenne.reduce n xs[4]! (a * a))
+    | .sqrNModPM256 => split base 4 (PseudoMersenne.sqrN n a xs[4]! xs[5]!)
   rs.map (.bv .w64)
 
 /-- `a_i * b_j` terms in one product column. Descending `i` consumes the last use of
@@ -82,6 +105,9 @@ private def argsOf (p : LimbPrim) : List String :=
   words "a" ++ (match p with
     | .mulAdd4x1 => "k" :: words "c"
     | .sqr256 => []
+    | .halfModPM256 | .sqrModPM256 => ["c"]
+    | .sqrNModPM256 => ["c", "count"]
+    | .addModPM256 | .subModPM256 | .mulModPM256 => words "b" ++ ["c"]
     | _ => words "b")
 
 private def outNames (p : LimbPrim) : List String := (List.range p.results).map fun i => s!"r{i}"
@@ -93,18 +119,25 @@ private def b (i : Nat) : String := asmReg s!"b{i}"
 private def r (i : Nat) : String := asmReg s!"r{i}"
 private def s (i : Nat) : String := asmReg s!"s{i}"
 
-private def asmAddSub (sub : Bool) : List String :=
+private def asmChain (sub : Bool) (lhs rhs : Nat → String) : List String :=
   let mn := if sub then ["subs", "sbcs", "sbcs", "sbcs"] else ["adds", "adcs", "adcs", "adcs"]
-  (mn.zipIdx.map fun (op, i) => instruction op (r i) (r i) (b i)) ++
+  mn.zipIdx.map fun (op, i) => instruction op (r i) (lhs i) (rhs i)
+
+private def c := asmReg "c"
+
+private def asmAddSub (sub : Bool) : List String :=
+  asmChain sub r b ++
   [s!"cset {r 4}, {if sub then "cc" else "cs"}"]
 
-private def asmMulAdd : List String :=
-  let k := asmReg "k"
+private def asmMulByWord (word : Nat → String) (k top : String) : List String :=
   let parts := (List.range 4).flatMap fun i =>
-    [instruction "umulh" (s (i % 2)) (r i) k, instruction "mul" (r i) (r i) k] ++
+    [instruction "umulh" (s (i % 2)) (word i) k, instruction "mul" (word i) (word i) k] ++
     (if i == 0 then [] else
-      [instruction (if i == 1 then "adds" else "adcs") (r i) (r i) (s ((i - 1) % 2))])
-  parts ++ [instruction "adc" (r 4) (s 1) "xzr"] ++
+      [instruction (if i == 1 then "adds" else "adcs") (word i) (word i) (s ((i - 1) % 2))])
+  parts ++ [instruction "adc" top (s 1) "xzr"]
+
+private def asmMulAdd : List String :=
+  asmMulByWord r (asmReg "k") (r 4) ++
   (List.range 4).map (fun i => instruction (if i == 0 then "adds" else "adcs")
     (r i) (r i) (asmReg s!"c{i}")) ++ [instruction "adc" (r 4) (r 4) "xzr"]
 
@@ -116,13 +149,16 @@ private def asmColumns (cross : Bool) (lhs rhs : Nat → String) : List String :
   let last := if cross then 5 else 6
   let (i, j) := (products cross first).headD (0, 0)
   let mut code := #[instruction "mul" (r first) (lhs i) (rhs j), instruction "umulh" (s 0) (lhs i) (rhs j)]
+  -- The low and high result registers are empty throughout the cross-term scan.
+  let accum := if cross then #[s 0, r 0, r 7] else #[s 0, s 1, s 2]
+  let (pl, ph) := if cross then (s 1, s 2) else (s 3, s 4)
   let mut middleLive := false
   for k in List.range (last - first) do
     let col := k + first + 1
     let rotation := col - first - 1
-    let lo := s (rotation % 3)
-    let mid := s ((rotation + 1) % 3)
-    let hi := s ((rotation + 2) % 3)
+    let lo := accum[rotation % 3]!
+    let mid := accum[(rotation + 1) % 3]!
+    let hi := accum[(rotation + 2) % 3]!
     let terms := products cross col
     let mut highLive := false
     for ((i, j), term) in terms.zipIdx do
@@ -130,9 +166,9 @@ private def asmColumns (cross : Bool) (lhs rhs : Nat → String) : List String :
       let midDst := if col == last then r (col + 1) else mid
       let midSrc := if middleLive then mid else "xzr"
       let highNeeded := col != last && middleLive
-      code := code ++ #[instruction "mul" (s 3) (lhs i) (rhs j),
-        instruction "umulh" (s 4) (lhs i) (rhs j), instruction "adds" lowDst lo (s 3),
-        instruction (if highNeeded then "adcs" else "adc") midDst midSrc (s 4)]
+      code := code ++ #[instruction "mul" pl (lhs i) (rhs j),
+        instruction "umulh" ph (lhs i) (rhs j), instruction "adds" lowDst lo pl,
+        instruction (if highNeeded then "adcs" else "adc") midDst midSrc ph]
       if highNeeded then
         code := code.push (instruction "adc" hi (if highLive then hi else "xzr") "xzr")
         highLive := true
@@ -140,40 +176,84 @@ private def asmColumns (cross : Bool) (lhs rhs : Nat → String) : List String :
     middleLive := highLive
   return code.toList
 
-private def asmSquare : List String :=
+private def asmSquare (a : Nat → String) : List String :=
   asmColumns true a a ++
   ((List.range 6).map fun i => instruction (if i == 0 then "adds" else "adcs")
     (r (i + 1)) (r (i + 1)) (r (i + 1))) ++ [instruction "adc" (r 7) "xzr" "xzr",
-    instruction "mul" (r 0) (a 0) (a 0), instruction "umulh" (s 3) (a 0) (a 0),
-    instruction "adds" (r 1) (r 1) (s 3)] ++
+    instruction "mul" (r 0) (a 0) (a 0), instruction "umulh" (s 1) (a 0) (a 0),
+    instruction "adds" (r 1) (r 1) (s 1)] ++
   ((List.range 3).flatMap fun j =>
     let i := j + 1
-    [instruction "mul" (s 3) (a i) (a i), instruction "umulh" (s 4) (a i) (a i),
-     instruction "adcs" (r (2 * i)) (r (2 * i)) (s 3),
-     instruction (if i == 3 then "adc" else "adcs") (r (2 * i + 1)) (r (2 * i + 1)) (s 4)])
+    [instruction "mul" (s 1) (a i) (a i), instruction "umulh" (s 2) (a i) (a i),
+     instruction "adcs" (r (2 * i)) (r (2 * i)) (s 1),
+     instruction (if i == 3 then "adc" else "adcs") (r (2 * i + 1)) (r (2 * i + 1)) (s 2)])
+
+private def asmPMAddSub (sub : Bool) : List String :=
+  let cond := if sub then "lo" else "hs"
+  let correction := s!"csel {s 0}, {c}, xzr, {cond}"
+  asmChain sub a b ++ [correction] ++ asmChain sub r (fun i => if i == 0 then s 0 else "xzr") ++
+  [correction, instruction (if sub then "sub" else "add") (r 0) (r 0) (s 0)]
+
+private def asmPMHalf : List String :=
+  [s!"tst {a 0}, #1", s!"csel {s 0}, {c}, xzr, ne"] ++
+  asmChain true a (fun i => if i == 0 then s 0 else "xzr") ++
+  [s!"cset {s 0}, hs", instruction "and" (s 0) (s 0) (a 0)] ++
+  (List.range 4).map fun i => s!"extr {r i}, {if i == 3 then s 0 else r (i + 1)}, {r i}, #1"
+
+/-- Fold the high half into the low half. The first carry is a full word; the second
+carry is a bit. When the latter is set, the final correction fits in two words. -/
+private def asmPMFold : List String :=
+  asmMulByWord (fun i => r (i + 4)) c (s 2) ++
+  asmChain false r (fun i => r (i + 4)) ++
+  [instruction "adc" (s 2) (s 2) "xzr",
+   instruction "mul" (s 0) (s 2) c, instruction "umulh" (s 1) (s 2) c] ++
+  asmChain false r (fun i => if i < 2 then s i else "xzr") ++
+  [s!"csel {s 0}, {c}, xzr, hs", instruction "adds" (r 0) (r 0) (s 0),
+   instruction "adc" (r 1) (r 1) "xzr"]
 
 private def localC (name : String) : String := "clv_" ++ name
 
 private def armC (p : LimbPrim) : List String :=
-  let ties := match p with
-    | .add256c | .sub256b | .mulAdd4x1 => (List.range 4).map fun i => (s!"r{i}", s!"a{i}")
-    | .mul256 => ((List.range 4).map fun i => (s!"r{i + 3}", s!"a{i}")) ++ [("r7", "b3")]
-    | .sqr256 => []
+  let ties : List (String × String) := match p with
+    | .add256c | .sub256b | .mulAdd4x1 | .sqrNModPM256 =>
+      (List.range 4).map (fun i => (s!"r{i}", s!"a{i}")) ++
+      (if p == LimbPrim.sqrNModPM256 then [("remaining", "count")] else [])
+    | .mul256 | .mulModPM256 =>
+      ((List.range 4).map fun i => (s!"r{i + 3}", s!"a{i}")) ++ [("r7", "b3")]
+    | _ => []
   let scratch := match p with
     | .add256c | .sub256b => 0
+    | .addModPM256 | .subModPM256 | .halfModPM256 => 1
     | .mulAdd4x1 => 2
+    | .sqr256 | .sqrModPM256 | .sqrNModPM256 => 3
     | _ => 5
-  let ss := (List.range scratch).map fun i => s!"s{i}"
+  let high := match p with
+    | .mulModPM256 | .sqrModPM256 | .sqrNModPM256 => ["r4", "r5", "r6", "r7"]
+    | _ => []
+  let ss := high ++ (List.range scratch).map (fun i => s!"s{i}") ++
+    (if p == LimbPrim.sqrNModPM256 then ["v0", "v1", "v2", "v3", "remaining"] else [])
   let outs := (p.outNames ++ ss).map fun n =>
     let constraint := if (ties.lookup n).isSome then "+&r" else "=&r"
     s!"[{n}] \"{constraint}\" ({localC n})"
   let ins := (p.argsOf.filter fun n => !(ties.any (·.2 == n))).map fun n => s!"[{n}] \"r\" ({localC n})"
+  let product := asmColumns false (fun i => r (i + 3)) (fun i => if i == 3 then r 7 else b i)
   let asm := match p with
     | .add256c => asmAddSub false
     | .sub256b => asmAddSub true
     | .mulAdd4x1 => asmMulAdd
-    | .mul256 => asmColumns false (fun i => r (i + 3)) (fun i => if i == 3 then r 7 else b i)
-    | .sqr256 => asmSquare
+    | .mul256 => product
+    | .sqr256 => asmSquare a
+    | .addModPM256 => asmPMAddSub false
+    | .subModPM256 => asmPMAddSub true
+    | .halfModPM256 => asmPMHalf
+    | .mulModPM256 => product ++ asmPMFold
+    | .sqrModPM256 => asmSquare a ++ asmPMFold
+    | .sqrNModPM256 =>
+      let n := asmReg "remaining"
+      let v (i : Nat) := asmReg s!"v{i}"
+      [s!"cbz {n}, 2f", ".p2align 6", "1:"] ++
+      ((List.range 4).map fun i => s!"mov {v i}, {r i}") ++
+      asmSquare v ++ asmPMFold ++ [s!"subs {n}, {n}, #1", "b.ne 1b", "2:"]
   (if ss.isEmpty then [] else [s!"  uint64_t {", ".intercalate (ss.map localC)};"]) ++
   (ties.map fun (dst, src) => s!"  {localC dst} = {localC src};") ++ ["  __asm__("] ++
   (asm.map fun line => s!"    \"{line}\\n\\t\"") ++
@@ -226,6 +306,53 @@ private def portableSquare : List String :=
      s!"  clv_sum = (__uint128_t){hi} + (clv_product >> 64) + (clv_sum >> 64);",
      s!"  {hi} = (uint64_t)clv_sum;"])
 
+private def portablePMAdjust (sub : Bool) (carry : String) : List String :=
+  let op := if sub then "-" else "+"
+  let bit := if sub then " & 1" else ""
+  [s!"  clv_t = (__uint128_t)clv_r0 {op} (clv_c & (0ULL - {carry}));",
+   "  clv_r0 = (uint64_t)clv_t;"] ++
+  ((List.range 3).flatMap fun j =>
+    let d := cWord "r" (j + 1)
+    [s!"  clv_t = (__uint128_t){d} {op} ((clv_t >> 64){bit});", s!"  {d} = (uint64_t)clv_t;"])
+
+private def portablePMAddSub (sub : Bool) : List String :=
+  ["  uint64_t clv_r4;"] ++ portableAddSub sub ++ portablePMAdjust sub "clv_r4" ++
+  [s!"  clv_r0 {if sub then "-" else "+"}= clv_c & (0ULL - (uint64_t)((clv_t >> 64) & 1));"]
+
+private def portablePMHalf : List String :=
+  ["  uint64_t clv_odd = clv_a0 & 1;", "  __uint128_t clv_t;"] ++
+  ((List.range 4).map fun i => s!"  {cWord "r" i} = {cWord "a" i};") ++
+  portablePMAdjust true "clv_odd" ++
+  ["  uint64_t clv_top = clv_odd - (uint64_t)((clv_t >> 64) & 1);"] ++
+  ((List.range 4).map fun i =>
+    let d := cWord "r" i
+    let hi := if i == 3 then "clv_top" else cWord "r" (i + 1)
+    s!"  {d} = ({d} >> 1) | ({hi} << 63);")
+
+private def portablePMFold : List String :=
+  ["  __uint128_t clv_t = 0;"] ++
+  ((List.range 4).flatMap fun i =>
+    let d := cWord "r" i
+    [s!"  clv_t = (__uint128_t){cWord "r" (i + 4)} * clv_c + {d} + (clv_t >> 64);",
+     s!"  {d} = (uint64_t)clv_t;"]) ++
+  ["  __uint128_t clv_k = (clv_t >> 64) * clv_c;", "  clv_t = 0;"] ++
+  ((List.range 4).flatMap fun i =>
+    let d := cWord "r" i
+    let k := if i == 0 then " + (uint64_t)clv_k" else if i == 1 then " + (clv_k >> 64)" else ""
+    [s!"  clv_t = (__uint128_t){d}{k} + (clv_t >> 64);", s!"  {d} = (uint64_t)clv_t;"]) ++
+  ["  clv_t = (__uint128_t)clv_r0 + (clv_c & (0ULL - (uint64_t)(clv_t >> 64)));",
+   "  clv_r0 = (uint64_t)clv_t;", "  clv_r1 += (uint64_t)(clv_t >> 64);"]
+
+private def portablePMProduct (square : Bool) : List String :=
+  ["  uint64_t clv_r4, clv_r5, clv_r6, clv_r7;"] ++
+  (if square then portableSquare else portableColumns false) ++ portablePMFold
+
+private def portablePMSqrN : List String :=
+  ((List.range 4).map fun i => s!"  {cWord "r" i} = {cWord "a" i};") ++
+  ["  for (uint64_t clv_n = clv_count; clv_n != 0; --clv_n) {"] ++
+  ((List.range 4).map fun i => s!"    uint64_t {cWord "a" i} = {cWord "r" i};") ++
+  ((portablePMProduct true).map ("  " ++ ·)) ++ ["  }"]
+
 def emitC (p : LimbPrim) (dsts args : List String) : Except String (List String) := do
   unless dsts.length == p.results && args.length == p.operands do
     throw s!"C backend: primitive {p.name}: wrong number of operands"
@@ -237,6 +364,12 @@ def emitC (p : LimbPrim) (dsts args : List String) : Except String (List String)
     | .mulAdd4x1 => portableMulAdd
     | .mul256 => portableColumns false
     | .sqr256 => portableSquare
+    | .addModPM256 => portablePMAddSub false
+    | .subModPM256 => portablePMAddSub true
+    | .halfModPM256 => portablePMHalf
+    | .mulModPM256 => portablePMProduct false
+    | .sqrModPM256 => portablePMProduct true
+    | .sqrNModPM256 => portablePMSqrN
   return ["{"] ++ ins ++ [s!"  uint64_t {", ".intercalate (p.outNames.map localC)};",
     "#if defined(__aarch64__) && !defined(CLEVER_NO_HW)"] ++ armC p ++ ["#else"] ++ portable ++
     ["#endif"] ++ outs ++ ["}"]
@@ -244,12 +377,34 @@ def emitC (p : LimbPrim) (dsts args : List String) : Except String (List String)
 def emitLean (p : LimbPrim) (args : List String) : String :=
   s!"(clvLimb_{p.name} {" ".intercalate args})"
 
+private def leanPMPrelude (used : List LimbPrim) : List String :=
+  (if used.any isPM then
+    [s!"def clvPMBase : Nat := {base}", s!"def clvPMN : Nat := {base ^ 4}",
+     "def clvPMFold (c x : Nat) : Nat := x % clvPMN + c * (x / clvPMN)"]
+   else []) ++
+  (if used.any (fun p => p == .mulModPM256 || p == .sqrModPM256 || p == LimbPrim.sqrNModPM256) then
+    ["def clvPMReduce (c x : Nat) : Nat := clvPMFold c (clvPMFold c (clvPMFold c x))"]
+   else []) ++
+  (if used.contains .addModPM256 then
+    ["def clvPMAdd (a b c : Nat) : Nat :=",
+     "  let t := clvPMFold c (a + b)",
+     "  let lo := t % clvPMN",
+     "  lo - lo % clvPMBase + (lo % clvPMBase + c * (t / clvPMN)) % clvPMBase"] else []) ++
+  (if used.contains .subModPM256 then
+    ["def clvPMSub (a b c : Nat) : Nat :=",
+     "  let r := (a + clvPMN - b) % clvPMN",
+     "  let k := if a < b then c else 0",
+     "  let lo := (r + clvPMN - k) % clvPMN",
+     "  let k' := if r < k then c else 0",
+     "  lo - lo % clvPMBase + (lo % clvPMBase + clvPMBase - k') % clvPMBase"] else [])
+
 def leanPrelude (used : List LimbPrim) : List String :=
   if used.isEmpty then [] else
   ["@[simp] def clvLimbJoin (a0 a1 a2 a3 : UInt64) : Nat :=",
    s!"  let base : Nat := {base}",
    "  a0.toNat + base * (a1.toNat + base * (a2.toNat + base * a3.toNat))",
    "@[simp] def clvLimbWord (n i : Nat) : UInt64 := UInt64.ofNat (n >>> (64 * i))"] ++
+  leanPMPrelude used ++
   used.eraseDups.flatMap fun p =>
     let bn := if p == .mulAdd4x1 then "c" else "b"
     let rhs := s!"clvLimbJoin {bn}0 {bn}1 {bn}2 {bn}3"
@@ -259,11 +414,17 @@ def leanPrelude (used : List LimbPrim) : List String :=
       | .mulAdd4x1 => "a * k.toNat + b"
       | .mul256 => "a * b"
       | .sqr256 => "a * a"
+      | .addModPM256 => "clvPMAdd a b c.toNat"
+      | .subModPM256 => "clvPMSub a b c.toNat"
+      | .halfModPM256 => "(a + (a % 2) * (clvPMN - c.toNat)) / 2"
+      | .mulModPM256 => "clvPMReduce c.toNat (a * b)"
+      | .sqrModPM256 => "clvPMReduce c.toNat (a * a)"
+      | .sqrNModPM256 => "Nat.repeat (fun x => clvPMReduce c.toNat (x * x)) count.toNat a"
     let fields := (List.range p.results).map fun i =>
       if p == .sub256b && i == 4 then "(if a < b then 1 else 0)" else s!"clvLimbWord t {i}"
     [s!"@[simp] def clvLimb_{p.name} ({" ".intercalate p.argsOf} : UInt64) : {" × ".intercalate (List.replicate p.results "UInt64")} :=",
      "  let a := clvLimbJoin a0 a1 a2 a3"] ++
-    (if p == .sqr256 then [] else [s!"  let b := {rhs}"]) ++
+    (if p.operands < 8 then [] else [s!"  let b := {rhs}"]) ++
     [s!"  let t : Nat := {body}", s!"  ({", ".intercalate fields})"]
 
 private abbrev Build := StateM XB
@@ -317,31 +478,69 @@ private def flowColumns (cross : Bool) (xs ys : List Operand) : Build (List Oper
     mid := hi
   return rs.toList ++ [lo]
 
+private def flowMulAdd (xs : List Operand) (k : Operand) (ys : List Operand) : Build (List Operand) := do
+  let products ← xs.mapM (flowProduct · k)
+  let low := products.map (·.1)
+  let high := products.map (·.2)
+  let product ← flowChain false (low ++ [zero]) (zero :: high)
+  return (← flowChain false (product.take 5) (ys ++ [zero])).take 5
+
+private def flowSquare (a : List Operand) : Build (List Operand) := do
+  let cross ← flowColumns true a a
+  let twice ← flowChain false cross cross
+  let diag ← a.mapM fun x => do
+    let (lo, hi) ← flowProduct x x
+    return [lo, hi]
+  return (← flowChain false twice diag.flatten).take 8
+
+private def flowCorrection (c bit : Operand) : Build Operand := do
+  wordBin .and c (← wordBin .sub zero bit)
+
+private def flowPMFold (x : List Operand) (c : Operand) : Build (List Operand) := do
+  let t ← flowMulAdd (x.drop 4) c (x.take 4)
+  let (lo, hi) ← flowProduct (t[4]?.getD zero) c
+  let u ← flowChain false (t.take 4) [lo, hi, zero, zero]
+  let k ← flowCorrection c (u[4]?.getD zero)
+  let r ← flowChain false (u.take 2) [k, zero]
+  return r.take 2 ++ (u.drop 2).take 2
+
+private def flowPMAddSub (sub : Bool) (a b : List Operand) (c : Operand) : Build (List Operand) := do
+  let t ← flowChain sub a b
+  let k ← flowCorrection c (t[4]?.getD zero)
+  let u ← flowChain sub (t.take 4) [k, zero, zero, zero]
+  let k' ← flowCorrection c (u[4]?.getD zero)
+  let lo ← wordBin (if sub then .sub else .add) (u.headD zero) k'
+  return lo :: (u.drop 1).take 3
+
+private def flowPMHalf (a : List Operand) (c : Operand) : Build (List Operand) := do
+  let odd ← wordBin .and (a.headD zero) (.imm .w64 1)
+  let k ← flowCorrection c odd
+  let t ← flowChain true a [k, zero, zero, zero]
+  let top ← wordBin .sub odd (t[4]?.getD zero)
+  (t.take 4).zip ((t.drop 1).take 3 ++ [top]) |>.mapM fun (lo, hi) => do
+    wordBin .or (← wordBin .lshr lo (.imm .w64 1)) (← wordBin .shl hi (.imm .w64 63))
+
 private def flowWords (p : LimbPrim) (args : List Operand) : Build (List Operand) := do
   let a := args.take 4
-  let b := args.drop 4
+  let b := (args.drop 4).take 4
+  let c := args[p.operands - 1]?.getD zero
   match p with
   | .add256c => flowChain false a b
   | .sub256b => flowChain true a b
   | .mul256 => flowColumns false a b
-  | .mulAdd4x1 => do
-    let products ← a.mapM (flowProduct · (b.headD zero))
-    let low := products.map (·.1)
-    let high := products.map (·.2)
-    let product ← flowChain false (low ++ [zero]) (zero :: high)
-    return (← flowChain false (product.take 5) (b.drop 1 ++ [zero])).take 5
-  | .sqr256 => do
-    let cross ← flowColumns true a a
-    let twice ← flowChain false cross cross
-    let diag ← a.mapM fun x => do
-      let (lo, hi) ← flowProduct x x
-      return [lo, hi]
-    return (← flowChain false twice diag.flatten).take 8
+  | .mulAdd4x1 => flowMulAdd a (b.headD zero) (args.drop 5)
+  | .sqr256 => flowSquare a
+  | .addModPM256 => flowPMAddSub false a b c
+  | .subModPM256 => flowPMAddSub true a b c
+  | .halfModPM256 => flowPMHalf a c
+  | .mulModPM256 => flowPMFold (← flowColumns false a b) c
+  | .sqrModPM256 => flowPMFold (← flowSquare a) c
+  | .sqrNModPM256 => pure []
 
 /-- Straight-line scalar expansion for Wasm, JS and other targets without the C lowering. -/
 def expand? (p : LimbPrim) (dsts : List LocalId) (args : List Operand) (fresh : LocalId) :
     Option Expansion :=
-  if dsts.length != p.results || args.length != p.operands then none else
+  if p == LimbPrim.sqrNModPM256 || dsts.length != p.results || args.length != p.operands then none else
   let (words, builder) := (flowWords p args).run { next := fresh }
   some ((dsts.zip words).foldl (fun b (d, x) => b.push (.mov d x)) builder).done
 

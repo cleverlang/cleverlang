@@ -1176,6 +1176,27 @@ private def keepNativePrim : Prim → Bool
   | .scalar (.select (.bv w)) => w == .w32 || w == .w64
   | _ => false
 
+/-- Repeated squaring expands to the scalar square inside a public-count loop.
+Keep the working limbs distinct from the destinations and the modulus operand. -/
+private def expandPMSqrN (ds : List LocalId) (args : List Operand) (fresh : LocalId) :
+    Option (List Local × List Inst) := do
+  let [d0, d1, d2, d3] := ds | none
+  let [a0, a1, a2, a3, c, count] := args | none
+  let words := (List.range 4).map (fresh + ·)
+  let remaining := fresh + 4
+  let done := fresh + 5
+  let work := words.map Operand.local
+  let sq ← LimbPrim.expand? .sqrModPM256 words (work ++ [c]) (fresh + 6)
+  let slots := (words ++ [remaining]).map fun id => { id, name := "pm", ty := .bv .w64, mutable := true : Local }
+  let test : Local := { id := done, name := "pmDone", ty := .bv .w1 }
+  let exit := s!"lg_pm_exit_{fresh}"
+  let loop := s!"lg_pm_loop_{fresh}"
+  let body := [.bin done .eq .w64 (.local remaining) (.imm .w64 0), .brIf (.local done) exit] ++
+    sq.insts.map xinst ++ [.bin remaining .sub .w64 (.local remaining) (.imm .w64 1), .br loop]
+  return (slots ++ [test] ++ sq.locals,
+    (words.zip [a0, a1, a2, a3]).map (fun (w, a) => .mov w a) ++ [.mov remaining count,
+      .block exit [.loop loop body]] ++ (([d0, d1, d2, d3].zip work).map fun (d, w) => .mov d w))
+
 /-- Replace every primitive that has an `expand?` rewrite by that rewrite (plain scalar
 Flow). Both wasm routes do this before the limb rewrite, so a scalar primitive needs no
 wasm-specific code: wasm has no carry flag, and LLVM compiles the expansion of `addCarry` as
@@ -1190,6 +1211,10 @@ where
     | [], st, out => (out, st)
     | i :: is, st, out =>
       match i with
+      | .prim ds (.scalar (.limb .sqrNModPM256)) args =>
+        match expandPMSqrN ds args st.2 with
+        | some (locals, code) => go is (st.1 ++ locals.toArray, st.2 + locals.length) (out ++ code.toArray)
+        | none => go is st (out.push i)
       | .prim ds p args =>
         if keepNative && keepNativePrim p then
           go is st (out.push i)
