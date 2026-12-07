@@ -296,6 +296,14 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
           let sign ← bin .lshr l a (imm l (l.bits - 1))
           sel l ovf (← bin .add l (imm l (l.modulus / 2 - 1)) sign) r
       set i r
+  | .mulLane roundHigh l n idx =>
+    for i in List.range n do
+      let (a, b) := (lane 0 i, lane 1 idx)
+      set i (← if roundHigh then mulHiDbl true l a b else bin .mul l a b)
+  | .mulAcc sub l n idx =>
+    for i in List.range n do
+      let product ← bin .mul l (lane 1 i) (lane 2 (idx.getD i))
+      set i (← bin (if sub then .sub else .add) l (lane 0 i) product)
   | .not l n =>
     for i in List.range n do
       let d ← fresh (.bv l) "lane"

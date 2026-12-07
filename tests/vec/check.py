@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Check vector primitives against integer arithmetic, including every indexed lane."""
+import ctypes
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sec"))
+from check_tbl16 import arm_scan, body_of
+
+OUT = Path("out/vec")
+CLEVER = os.environ.get("CLEVER", ".lake/build/bin/clever")
+CC = os.environ.get("CC", "clang")
+ARM = platform.machine() in ("arm64", "aarch64")
+
+
+def run(*args):
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"{' '.join(map(str, args))}\n{result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def signed(x, bits):
+    return x - (1 << bits) if x >> (bits - 1) else x
+
+
+def encode(xs, bits):
+    return b"".join((x % (1 << bits)).to_bytes(bits // 8, "little") for x in xs)
+
+
+def mul_cases(bits, lanes, rng):
+    top = 1 << (bits - 1)
+    edge = [top, 1, top - 1, 2 * top - 1, 0, top + 1, top // 2, top + top // 2]
+    mixed = [edge[i:i + lanes] for i in range(0, len(edge), lanes)]
+    yield [mixed[0], [top] * lanes, [top] * lanes]
+    yield [[2 * top - 1] * lanes, mixed[-1], mixed[0]]
+    yield [[0] * lanes, [1, 2 * top - 1] * (lanes // 2), [top // 2] * lanes]
+    for _ in range(6):
+        yield [[rng.getrandbits(bits) for _ in range(lanes)] for _ in range(3)]
+
+
+def multiply_functions(bits):
+    lanes = 128 // bits
+    vec = f"Vec<U{bits}, {lanes}>"
+    for op, mnemonic, indexed in [("mla", "mla", False), ("mls", "mls", False),
+                                 ("mulLane", "mul", True), ("mlaLane", "mla", True),
+                                 ("mlsLane", "mls", True), ("mulHiDblRoundLane", "sqrdmulh", True)]:
+        accumulates = mnemonic in ("mla", "mls")
+        for idx in range(lanes) if indexed else [None]:
+            name = f"{op}{bits}" + (f"_{idx}" if indexed else "")
+            args = ["acc", "a", "b"] if accumulates else ["a", "b"]
+            if indexed:
+                args.append(f"LAST{bits}" if idx == lanes - 1 else str(idx))
+            expr = f"{op}({', '.join(args)})"
+            source = f"""@noabort(strict)
+export fun {name}(out: &mut Array<Secret<U8>, 16>, inp: &Array<Secret<U8>, 48>) {{
+  val a = {vec}.loadLe(inp, 16)
+  val b = {vec}.loadLe(inp, 32)
+"""
+            if accumulates:
+                source += f"  val acc = {vec}.loadLe(inp, 0)\n"
+            source += f"  {expr}.storeLe(out, 0)\n}}"
+            yield name, mnemonic, idx, source
+
+
+def result(bits, mnemonic, idx, operands):
+    acc, a, b = operands
+    if idx is not None:
+        b = [b[idx]] * len(a)
+    if mnemonic == "sqrdmulh":
+        top = 1 << (bits - 1)
+        return [min(top - 1, (signed(x, bits) * signed(y, bits) + top // 2) // top)
+                for x, y in zip(a, b)]
+    prod = [x * y for x, y in zip(a, b)]
+    if mnemonic == "mul":
+        return prod
+    sign = 1 if mnemonic == "mla" else -1
+    return [z + sign * p for z, p in zip(acc, prod)]
+
+
+def clvr_bytes(xs):
+    return "[" + ",".join(map(str, xs)) + "]"
+
+
+def check_models(src, cases):
+    calls = OUT / "calls.txt"
+    inp = [f"{name} {clvr_bytes(bytes(16))} {clvr_bytes(data)}" for name, data, _ in cases]
+    calls.write_text("\n".join(inp) + "\n")
+    expect = [f"out = {list(want)}" for _, _, want in cases]
+    ref = run(CLEVER, "run", src, "--interp=spec", "--calls", calls)
+    assert re.findall(r"^out = .*", ref, re.M) == expect, "reference evaluator"
+    model = OUT / "VecModel.lean"
+    run(CLEVER, "lean", src, "-o", model, "--calls", calls)
+    got = run("lake", "env", "lean", model)
+    assert re.findall(r"^out = .*", got, re.M) == expect, "Lean model"
+
+
+def check_native(src, functions, cases):
+    c = OUT / "multiply.c"
+    # Keep erasure and its wrapper out of the straight-line assembly scan.
+    run(CLEVER, "c", src, "--require-noabort", "--no-zeroize-secrets", "-o", c)
+    for label, flags in [("default", []), ("portable", ["-DCLEVER_NO_HW"])]:
+        shared = OUT / f"multiply-{label}.so"
+        run(CC, "-O3", "-shared", "-fPIC", *flags, c, "-o", shared)
+        lib = ctypes.CDLL(str(shared))
+        for name, _, _, _ in functions:
+            fn = getattr(lib, name)
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            fn.restype = None
+        for name, data, want in cases:
+            out = ctypes.create_string_buffer(16)
+            getattr(lib, name)(out, data)
+            assert out.raw == want, (label, name, data.hex(), out.raw.hex(), want.hex())
+        if ARM:
+            asm = OUT / f"multiply-{label}.s"
+            run(CC, "-O3", "-S", *flags, c, "-o", asm)
+            code = asm.read_text()
+            for name, mnemonic, idx, _ in functions:
+                body = body_of(code, name)
+                assert body and not arm_scan(body, 2), (label, name, body)
+                if label == "default":
+                    matches = [line for line in body if line.startswith(mnemonic + "\t")]
+                    assert len(matches) == 1, (name, body)
+                    if idx is not None:
+                        assert matches[0].endswith(f"[{idx}]"), (name, matches)
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    src = OUT / "multiply.clvr"
+    functions, cases = [], []
+    rng = random.Random(0xCAC7)
+    for bits in (16, 32):
+        batch = list(multiply_functions(bits))
+        functions.extend(batch)
+        for operands in mul_cases(bits, 128 // bits, rng):
+            data = b"".join(encode(xs, bits) for xs in operands)
+            cases += [(name, data, encode(result(bits, op, idx, operands), bits))
+                      for name, op, idx, _ in batch]
+    src.write_text("const LAST16: U64 = 7\nconst LAST32: U64 = 3\n\n" +
+                   "\n\n".join(text for _, _, _, text in functions) + "\n")
+    for body, diagnostic in [("mulLane(a, b, i)", "must be a literal or a `const`"),
+                             ("mlaLane(a, a, b, 8)", "out of range"),
+                             ("mls(a, b, c)", "needs matching Vec<U16, 8> or Vec<U32, 4>")]:
+        bad = OUT / "invalid.clvr"
+        bad.write_text(f"fun f(a: Vec<U16, 8>, b: Vec<U16, 8>, c: Vec<U32, 4>, i: U64): Vec<U16, 8> = {body}\n")
+        check = subprocess.run([CLEVER, "check", bad], capture_output=True, text=True)
+        assert check.returncode and diagnostic in check.stderr, check.stderr
+    check_native(src, functions, cases)
+    check_models(src, cases)
+    print(f"vector multiply: {len(cases)} cases each in reference, Lean, native C and portable C")
+
+
+if __name__ == "__main__":
+    main()

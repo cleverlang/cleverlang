@@ -345,6 +345,9 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
         reject "no secret addresses"
           s!"`{p.name}` with a secret index (its lowering may index a table by the index lanes{if p.name == "lookup16" then "; `tbl16` does not" else ""})"
       pure (.prim t p args', norm t (.leaf all))
+    | .vec (.mulLane ..), _, _ | .vec (.mulAcc ..), _, _ =>
+      -- Register arithmetic with compile-time lane indices, also in portable lowering.
+      pure (.prim t p args', norm t (.leaf all))
     | _, _, _ => pure (.prim t p args', norm t (.leaf all))
   | .tuple t es =>
     let rs ← es.mapM expr

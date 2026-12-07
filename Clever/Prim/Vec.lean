@@ -63,6 +63,11 @@ inductive VecPrim where
   /-- `Vec<T,N>.splat(x)`. -/
   | splat (l : W) (n : Nat)
   | bin (op : VBin) (l : W) (n : Nat)
+  /-- Wrapping multiply, or signed saturating rounding doubling multiply-high, using
+  one compile-time lane of the second operand for every product. -/
+  | mulLane (roundHigh : Bool) (l : W) (n idx : Nat)
+  /-- Wrapping `acc ± a * b`. When `lane` is present, broadcast that lane of `b`. -/
+  | mulAcc (sub : Bool) (l : W) (n : Nat) (lane : Option Nat)
   /-- `~a`. -/
   | not (l : W) (n : Nat)
   | shift (op : VShift) (l : W) (n : Nat) (k : Nat)
@@ -141,7 +146,8 @@ namespace VecPrim
 /-- Reserved function names (call form). Operators and methods are not identifiers a user
 could declare, so they are not listed. -/
 def names : List String :=
-  ["mulWideLo", "mulWideHi", "mulHiDbl", "mulHiDblRound", "sar", "shuffle2",
+  ["mulWideLo", "mulWideHi", "mulHiDbl", "mulHiDblRound", "mla", "mls", "mulLane",
+   "mlaLane", "mlsLane", "mulHiDblRoundLane", "sar", "shuffle2",
    "eor3", "rax1", "xar", "bcax", "lookup16", "lookup32", "lookup64", "tbl16", "deinterleave3", "interleave4",
    "deinterleave4", "interleave3",
    "anyNonZero", "allNonZero", "orLanes", "maxLane", "minLane", "laneMask",
@@ -172,6 +178,8 @@ def shiftName : VShift → String
 
 def name : VecPrim → String
   | .cons .. => "Vec" | .splat .. => "splat" | .bin op .. => binName op | .not .. => "~"
+  | .mulLane roundHigh .. => if roundHigh then "mulHiDblRoundLane" else "mulLane"
+  | .mulAcc sub _ _ idx => (if sub then "mls" else "mla") ++ (if idx.isSome then "Lane" else "")
   | .shift op .. => shiftName op
   | .mulWide hi .. => if hi then "mulWideHi" else "mulWideLo"
   | .lane .. => "lane" | .withLane .. => "withLane" | .shuffle .. => "shuffle"
@@ -277,6 +285,34 @@ private def eor3Op (args : List ArgInfo) : R :=
 
 private def hasVec (args : List ArgInfo) : Bool := args.any fun a => (vecOf? a).isSome
 
+/-- The multiply forms with a 128-bit U16 or U32 NEON register per operand. -/
+private def mulForm (name : String) (args : List ArgInfo) : R :=
+  let indexed := name.endsWith "Lane"
+  let acc := name.startsWith "mla" || name.startsWith "mls"
+  let arity := if acc then 3 else 2
+  let count := arity + (if indexed then 1 else 0)
+  if args.length != count then err s!"`{name}` takes {count} arguments, got {args.length}"
+  else
+    let vals := args.take arity
+    match vals.head?.bind vecOf? with
+    | some (l, n) =>
+      if (l == .w16 || l == .w32) && l.bits * n == 128 &&
+          vals.all (fun a => vecOf? a == some (l, n)) then
+        let t := vty l n
+        let ts := List.replicate arity t
+        let sub := name.startsWith "mls"
+        if indexed then
+          match constsBelow (args.drop arity) n "the lane index" with
+          | .ok [i] =>
+            let p := if acc then .mulAcc sub l n (some i)
+                else .mulLane (name == "mulHiDblRoundLane") l n i
+            okC p (ts ++ [.u64]) t (List.replicate arity false ++ [true])
+          | .ok _ => err "internal error: lane index"
+          | .error m => err m
+        else ok (.mulAcc sub l n none) ts t
+      else err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
+    | none => err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
+
 /-- Type an application (`none`: not a vector primitive). -/
 def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
   match form with
@@ -336,10 +372,10 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
         | m =>
           -- the functions of SPEC-v1 §7.1 are not methods: say how to write them
           if ["rotl", "rotr", "sar", "mulHi", "mulWideLo", "mulWideHi", "mulHiDbl",
-              "mulHiDblRound", "shuffle2", "eor3", "rax1", "xar", "bcax", "select", "blend",
-              "countBits", "concat", "lowHalf", "highHalf", "compressLanes", "maskBits",
-              "lookup16", "lookup32", "lookup64", "tbl16"].contains m ||
-              (binFns.lookup m).isSome || (redFns.lookup m).isSome then
+              "mulHiDblRound", "mla", "mls", "mulLane", "mlaLane", "mlsLane", "mulHiDblRoundLane",
+              "shuffle2", "eor3", "rax1", "xar", "bcax", "select", "blend", "countBits", "concat",
+              "lowHalf", "highHalf", "compressLanes", "maskBits", "lookup16", "lookup32", "lookup64",
+              "tbl16"].contains m || (binFns.lookup m).isSome || (redFns.lookup m).isSome then
             err s!"`{m}` on {t} is a function, not a method: write `{m}(a, ...)` (SPEC-v1 §7.1)"
           else err s!"unknown method `{m}` on {t}"
     | [] => none
@@ -348,6 +384,7 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
     | "+%" => binOp args .add | "-%" => binOp args .sub | "*%" => binOp args .mul
     | "&" => binOp args .and | "|" => binOp args .or | "^" => binOp args .xor
     | "mulHi" => binOp args .mulHi
+    | "mla" | "mls" | "mulLane" | "mlaLane" | "mlsLane" | "mulHiDblRoundLane" => mulForm name args
     | "mulHiDbl" | "mulHiDblRound" =>
       match binOp args (if name == "mulHiDbl" then .mulHiDbl else .mulHiDblRound) with
       | some r => some r
@@ -536,6 +573,8 @@ def flowSig : VecPrim → Sig
   | .cons l n => ⟨List.replicate n (.bv l), [.vec l n]⟩
   | .splat l n => ⟨[.bv l], [.vec l n]⟩
   | .bin _ l n => ⟨[.vec l n, .vec l n], [.vec l n]⟩
+  | .mulLane _ l n _ => ⟨[.vec l n, .vec l n], [.vec l n]⟩
+  | .mulAcc _ l n _ => ⟨List.replicate 3 (.vec l n), [.vec l n]⟩
   | .not l n => ⟨[.vec l n], [.vec l n]⟩
   | .shift _ l n _ => ⟨[.vec l n], [.vec l n]⟩
   | .mulWide _ l n => ⟨[.vec l n, .vec l n], [.vec (dbl l) (n / 2)]⟩
@@ -639,6 +678,13 @@ def eval : VecPrim → List PVal → List PVal
     if xs.length == n && args.length == n then [.vec l xs.toArray] else []
   | .splat l n, [.bv _ x] => [.vec l (Array.replicate n x)]
   | .bin op l _, [.vec _ a, .vec _ b] => [.vec l (Array.zipWith (evalBin op l.bits) a b)]
+  | .mulLane roundHigh l _ idx, [.vec _ a, .vec _ b] =>
+    let op := if roundHigh then VBin.mulHiDblRound else .mul
+    [.vec l (a.map fun x => evalBin op l.bits x b[idx]!)]
+  | .mulAcc sub l n idx, [.vec _ acc, .vec _ a, .vec _ b] =>
+    let op := if sub then VBin.sub else .add
+    [.vec l ((Array.range n).map fun i =>
+      evalBin op l.bits acc[i]! (evalBin .mul l.bits a[i]! b[idx.getD i]!))]
   | .not l _, [.vec _ a] => [.vec l (a.map fun x => l.modulus - 1 - x)]
   | .shift op l _ k, [.vec _ a] => [.vec l (a.map (evalShift op l.bits k))]
   | .mulWide hi l n, [.vec _ a, .vec _ b] =>
@@ -714,6 +760,7 @@ def cTypedefs (l : W) (n : Nat) : List String :=
 /-- Vector shapes a primitive's C needs beyond the types of the module's locals. -/
 def cTypes : VecPrim → List (W × Nat)
   | .bin .mulHi l n | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => [(l, n), (dbl l, n)]
+  | .mulLane true l n _ => [(l, n), (dbl l, n)]
   | .mulWide _ l n => [(l, n), (dbl l, n / 2)]
   | .cast l n l2 n2 => [(l, n), (l2, n2)]
   | .lookup tn n => [(.w8, tn), (.w8, n), (.w8, 16), (.w8, 32)]
@@ -749,10 +796,16 @@ private def redHelperName (op : VRed) (l : W) (n : Nat) : String :=
 /-- Does the primitive's C use a NEON intrinsic (inside an `#if`)? -/
 def usesNeon : VecPrim → Bool
   | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => l.bits * n == 128
+  | .mulLane .. | .mulAcc .. => true
   | .eor3 | .rax1 | .xar _ | .bcax => true
   | .lookup .. | .tbl16 | .compress | .maskBits _ => true
   | .reduce .mask .w8 n => n == 32 || n == 64
   | _ => false
+
+private def aarch64If : String := "#if defined(__aarch64__) && !defined(CLEVER_NO_HW)"
+
+private def cBroadcast (n idx : Nat) (b : String) : String :=
+  s!"__builtin_shufflevector({b}, {b}, {commas (List.replicate n (toString idx))})"
 
 /-- C statements computing `dsts` from `args` (C expressions of the Flow types; in the
 `wasm32` dialect a narrow scalar is a `uint32_t` holding the value, so scalar arguments are
@@ -779,6 +832,25 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
       | .lt => s!"{d} = ({t})({a} < {b});"
       | .ltS => s!"{d} = ({t})(({cTyS l n}){a} < ({cTyS l n}){b});"
       | _ => s!"{d} = {helperName op l n}({a}, {b});"]
+  | .mulLane roundHigh l n idx, [d], [a, b] =>
+    let t := cTy l n
+    let sign := if roundHigh then "s" else "u"
+    let nt := s!"{if roundHigh then "" else "u"}int{l.bits}x{n}_t"
+    let op := if roundHigh then "vqrdmulhq" else "vmulq"
+    let broadcast := cBroadcast n idx b
+    let portable := if roundHigh then s!"{helperName .mulHiDblRound l n}({a}, {broadcast})"
+      else s!"{a} * {broadcast}"
+    .ok [aarch64If, s!"{d} = ({t}){op}_laneq_{sign}{l.bits}(({nt}){a}, ({nt}){b}, {idx});",
+      "#else", s!"{d} = {portable};", "#endif"]
+  | .mulAcc sub l n idx, [d], [acc, a, b] =>
+    let t := cTy l n
+    let nt := s!"uint{l.bits}x{n}_t"
+    let op := if sub then "vmlsq" else "vmlaq"
+    let (suffix, idx, rhs) := match idx with
+      | none => ("", "", b)
+      | some i => ("_laneq", s!", {i}", cBroadcast n i b)
+    .ok [aarch64If, s!"{d} = ({t}){op}{suffix}_u{l.bits}(({nt}){acc}, ({nt}){a}, ({nt}){b}{idx});",
+      "#else", s!"{d} = {acc} {if sub then "-" else "+"} ({a} * {rhs});", "#endif"]
   | .not _ _, [d], [a] => .ok [s!"{d} = ~{a};"]
   | .shift op l n k, [d], [a] =>
     let rot (k : Nat) : String :=
@@ -1009,10 +1081,11 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
   let incl := (if used.any usesNeon then neonInclude else []) ++
     (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p == .compress) then
       [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
-  let muls := used.flatMap fun
+  let muls := (used.filterMap fun
     | .bin op l n => if op == .mulHi || op == .mulHiDbl || op == .mulHiDblRound
-        then mulHelper op l n else []
-    | _ => []
+        then some (op, l, n) else none
+    | .mulLane true l n _ => some (.mulHiDblRound, l, n)
+    | _ => none).eraseDups.flatMap fun (op, l, n) => mulHelper op l n
   let t := cTy .w64 2
   let nv (x : String) : String := s!"(uint64x2_t){x}"
   let fn3 (name neon portable : String) : List String :=
@@ -1256,6 +1329,17 @@ def emitLean (p : VecPrim) (args : List String) : String :=
       | .subSat => "if x < y then 0 else x - y"
       | .addSatS => s!"{u}.ofNat (clvSatS {l.bits} false x.toNat y.toNat)"
       | .subSatS => s!"{u}.ofNat (clvSatS {l.bits} true x.toNat y.toNat)") a b
+  | .mulLane roundHigh l n idx, [a, b] =>
+    let u := lu l
+    let term := if roundHigh then s!"{u}.ofNat (clvMulHiDbl {l.bits} true x.toNat y.toNat)"
+      else "x * y"
+    zip u term a s!"(Vector.replicate {n} (idxU {b} {idx}))"
+  | .mulAcc sub l n idx, [acc, a, b] =>
+    let u := lu l
+    let b := match idx with
+      | none => b
+      | some idx => s!"(Vector.replicate {n} (idxU {b} {idx}))"
+    zip u (if sub then "x - y" else "x + y") acc (zip u "x * y" a b)
   | .not l _, [a] => s!"(Vector.map (fun (x : {lu l}) => ~~~x) {a})"
   | .shift op l _ k, [a] =>
     let u := lu l
