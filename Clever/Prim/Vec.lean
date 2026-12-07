@@ -74,6 +74,9 @@ inductive VecPrim where
   /-- `mulWideLo` / `mulWideHi`: full products of lanes `0..n/2-1` / `n/2..n-1`, as
   `n/2` lanes of twice the width. -/
   | mulWide (hi : Bool) (l : W) (n : Nat)
+  /-- Signed products of one half, sign-extended into twice-wide lanes. With `accumulate`,
+  add them to the wide accumulator modulo the wide lane width. -/
+  | mulWideS (accumulate hi : Bool) (l : W) (n : Nat)
   /-- `a.lane(i)`. -/
   | lane (l : W) (n : Nat) (i : Nat)
   /-- `a.withLane(i, x)`. -/
@@ -146,7 +149,8 @@ namespace VecPrim
 /-- Reserved function names (call form). Operators and methods are not identifiers a user
 could declare, so they are not listed. -/
 def names : List String :=
-  ["mulWideLo", "mulWideHi", "mulHiDbl", "mulHiDblRound", "mla", "mls", "mulLane",
+  ["mulWideLo", "mulWideHi", "mulWideSLo", "mulWideSHi", "mlaWideSLo", "mlaWideSHi",
+   "mulHiDbl", "mulHiDblRound", "mla", "mls", "mulLane",
    "mlaLane", "mlsLane", "mulHiDblRoundLane", "sar", "shuffle2",
    "eor3", "rax1", "xar", "bcax", "lookup16", "lookup32", "lookup64", "tbl16", "deinterleave3", "interleave4",
    "deinterleave4", "interleave3",
@@ -182,6 +186,7 @@ def name : VecPrim → String
   | .mulAcc sub _ _ idx => (if sub then "mls" else "mla") ++ (if idx.isSome then "Lane" else "")
   | .shift op .. => shiftName op
   | .mulWide hi .. => if hi then "mulWideHi" else "mulWideLo"
+  | .mulWideS acc hi .. => (if acc then "mlaWideS" else "mulWideS") ++ (if hi then "Hi" else "Lo")
   | .lane .. => "lane" | .withLane .. => "withLane" | .shuffle .. => "shuffle"
   | .shuffle2 .. => "shuffle2" | .cast .. => "from" | .eor3 => "eor3" | .rax1 => "rax1"
   | .xar _ => "xar" | .bcax => "bcax" | .lookup tn _ => s!"lookup{tn}"
@@ -313,6 +318,27 @@ private def mulForm (name : String) (args : List ArgInfo) : R :=
       else err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
     | none => err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
 
+private def signedWideForm (name : String) (args : List ArgInfo) : R :=
+  let acc := name.startsWith "mla"
+  let count := if acc then 3 else 2
+  if args.length != count then err s!"`{name}` takes {count} arguments, got {args.length}"
+  else
+    let operands := args.drop (if acc then 1 else 0)
+    let bad := err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> multiplicands"
+    match operands.head?.bind vecOf? with
+    | some (l, n) =>
+      if (l == .w16 || l == .w32) && l.bits * n == 128 &&
+          operands.all (fun a => vecOf? a == some (l, n)) then
+        let wide := vty (dbl l) (n / 2)
+        let narrow := vty l n
+        if acc && (args.head?.bind (·.ty)) != some wide then
+          err s!"`{name}` needs an accumulator of type {wide}"
+        else
+          ok (.mulWideS acc (name.endsWith "Hi") l n)
+            (if acc then [wide, narrow, narrow] else [narrow, narrow]) wide
+      else bad
+    | none => bad
+
 /-- Type an application (`none`: not a vector primitive). -/
 def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
   match form with
@@ -371,7 +397,8 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
             | .error m => err m
         | m =>
           -- the functions of SPEC-v1 §7.1 are not methods: say how to write them
-          if ["rotl", "rotr", "sar", "mulHi", "mulWideLo", "mulWideHi", "mulHiDbl",
+          if ["rotl", "rotr", "sar", "mulHi", "mulWideLo", "mulWideHi", "mulWideSLo", "mulWideSHi",
+              "mlaWideSLo", "mlaWideSHi", "mulHiDbl",
               "mulHiDblRound", "mla", "mls", "mulLane", "mlaLane", "mlsLane", "mulHiDblRoundLane",
               "shuffle2", "eor3", "rax1", "xar", "bcax", "select", "blend", "countBits", "concat",
               "lowHalf", "highHalf", "compressLanes", "maskBits", "lookup16", "lookup32", "lookup64",
@@ -385,6 +412,7 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
     | "&" => binOp args .and | "|" => binOp args .or | "^" => binOp args .xor
     | "mulHi" => binOp args .mulHi
     | "mla" | "mls" | "mulLane" | "mlaLane" | "mlsLane" | "mulHiDblRoundLane" => mulForm name args
+    | "mulWideSLo" | "mulWideSHi" | "mlaWideSLo" | "mlaWideSHi" => signedWideForm name args
     | "mulHiDbl" | "mulHiDblRound" =>
       match binOp args (if name == "mulHiDbl" then .mulHiDbl else .mulHiDblRound) with
       | some r => some r
@@ -578,6 +606,9 @@ def flowSig : VecPrim → Sig
   | .not l n => ⟨[.vec l n], [.vec l n]⟩
   | .shift _ l n _ => ⟨[.vec l n], [.vec l n]⟩
   | .mulWide _ l n => ⟨[.vec l n, .vec l n], [.vec (dbl l) (n / 2)]⟩
+  | .mulWideS acc _ l n =>
+    let wide := VTy.vec (dbl l) (n / 2)
+    ⟨(if acc then [wide] else []) ++ [.vec l n, .vec l n], [wide]⟩
   | .lane l n _ => ⟨[.vec l n], [.bv l]⟩
   | .withLane l n _ => ⟨[.vec l n, .bv l], [.vec l n]⟩
   | .shuffle l n _ => ⟨[.vec l n], [.vec l n]⟩
@@ -691,6 +722,17 @@ def eval : VecPrim → List PVal → List PVal
     let h := n / 2
     let base := if hi then h else 0
     [.vec (dbl l) ((Array.range h).map fun i => a[base + i]! * b[base + i]!)]
+  | .mulWideS accumulate hi l n, args =>
+    let h := n / 2
+    let base := if hi then h else 0
+    let product (acc a b : Array Nat) : PVal :=
+      .vec (dbl l) ((Array.range h).map fun i =>
+        ofSigned (dbl l).bits (((acc[i]?.getD 0 : Nat) : Int) +
+          toSigned l.bits a[base + i]! * toSigned l.bits b[base + i]!))
+    match accumulate, args with
+    | false, [.vec _ a, .vec _ b] => [product #[] a b]
+    | true, [.vec _ acc, .vec _ a, .vec _ b] => [product acc a b]
+    | _, _ => []
   | .lane l _ i, [.vec _ a] => [.bv l a[i]!]
   | .withLane l _ i, [.vec _ a, .bv _ x] => [.vec l (a.set! i x)]
   | .shuffle l _ idx, [.vec _ a] => [.vec l (idx.map (a[·]!)).toArray]
@@ -761,7 +803,7 @@ def cTypedefs (l : W) (n : Nat) : List String :=
 def cTypes : VecPrim → List (W × Nat)
   | .bin .mulHi l n | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => [(l, n), (dbl l, n)]
   | .mulLane true l n _ => [(l, n), (dbl l, n)]
-  | .mulWide _ l n => [(l, n), (dbl l, n / 2)]
+  | .mulWide _ l n | .mulWideS _ _ l n => [(l, n), (dbl l, n / 2)]
   | .cast l n l2 n2 => [(l, n), (l2, n2)]
   | .lookup tn n => [(.w8, tn), (.w8, n), (.w8, 16), (.w8, 32)]
   | .tbl16 => [(.w8, 16)]
@@ -796,7 +838,7 @@ private def redHelperName (op : VRed) (l : W) (n : Nat) : String :=
 /-- Does the primitive's C use a NEON intrinsic (inside an `#if`)? -/
 def usesNeon : VecPrim → Bool
   | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => l.bits * n == 128
-  | .mulLane .. | .mulAcc .. => true
+  | .mulLane .. | .mulAcc .. | .mulWideS .. => true
   | .eor3 | .rax1 | .xar _ | .bcax => true
   | .lookup .. | .tbl16 | .compress | .maskBits _ => true
   | .reduce .mask .w8 n => n == 32 || n == 64
@@ -868,6 +910,25 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let t := cTy (dbl l) h
     .ok [s!"{d} = __builtin_convertvector(__builtin_shufflevector({a}, {a}, {idx}), {t}) * " ++
          s!"__builtin_convertvector(__builtin_shufflevector({b}, {b}, {idx}), {t});"]
+  | .mulWideS accumulate hi l n, [d], _ =>
+    let h := n / 2
+    let w := dbl l
+    let wide := cTy w h
+    let signedWide := cTyS w h
+    let nt := s!"int{l.bits}x{n}_t"
+    let wt := s!"int{w.bits}x{h}_t"
+    let part (x : String) := if hi then s!"({nt}){x}" else s!"vget_low_s{l.bits}(({nt}){x})"
+    let op := (if accumulate then "vmlal" else "vmull") ++ (if hi then "_high" else "")
+    let idx := commas ((List.range h).map fun i => toString ((if hi then h else 0) + i))
+    let sx (x : String) :=
+      s!"({wide})__builtin_convertvector(__builtin_shufflevector(({cTyS l n}){x}, ({cTyS l n}){x}, {idx}), {signedWide})"
+    let emit (accArg add a b : String) : Except String (List String) :=
+      .ok [aarch64If, s!"{d} = ({wide}){op}_s{l.bits}({accArg}{part a}, {part b});", "#else",
+        s!"{d} = {add}({sx a} * {sx b});", "#endif"]
+    match accumulate, args with
+    | false, [a, b] => emit "" "" a b
+    | true, [acc, a, b] => emit s!"({wt}){acc}, " s!"{acc} + " a b
+    | _, _ => bad
   | .lane _ _ i, [d], [a] => .ok [s!"{d} = {a}[{i}];"]
   | .withLane l _ i, [d], [a, x] => .ok [s!"{d} = {a};", s!"{d}[{i}] = ({cLane l})({x});"]
   | .shuffle _ _ idx, [d], [a] =>
@@ -1296,6 +1357,19 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
 private def lu (l : W) : String := s!"UInt{l.bits}"
 private def lvec (l : W) (n : Nat) : String := s!"(Vector {lu l} {n})"
 
+private def signedWideLean (hi : Bool) (l : W) (n : Nat) (acc : Option String)
+    (a b : String) : String :=
+  let h := n / 2
+  let w := dbl l
+  let base := if hi then h else 0
+  let sx (v : String) (i : Nat) :=
+    s!"((BitVec.ofNat {l.bits} (idxU {v} {i}).toNat).signExtend {w.bits}).toNat"
+  let lanes := (List.range h).map fun i =>
+    let add := if acc.isSome then s!"(idxU vacc {i}).toNat + " else ""
+    s!"{lu w}.ofNat ({add}{sx "va" (base + i)} * {sx "vb" (base + i)})"
+  let bindAcc := (acc.map fun x => s!"let vacc := {x}; ").getD ""
+  s!"({bindAcc}let va := {a}; let vb := {b}; (#v[{commas lanes}] : {lvec w h}))"
+
 /-- Model term for an application: a `Vector UIntN n` (or a lane). The terms use only core
 `Vector` functions, the model's `idxU` / `vset` and the helpers of `leanPrelude`. -/
 def emitLean (p : VecPrim) (args : List String) : String :=
@@ -1360,6 +1434,8 @@ def emitLean (p : VecPrim) (args : List String) : String :=
     let lanes := (List.range h).map fun i =>
       s!"{u2}.ofNat ((idxU va {base + i}).toNat * (idxU vb {base + i}).toNat)"
     s!"(let va := {a}; let vb := {b}; (#v[{commas lanes}] : {lvec (dbl l) h}))"
+  | .mulWideS false hi l n, [a, b] => signedWideLean hi l n none a b
+  | .mulWideS true hi l n, [acc, a, b] => signedWideLean hi l n (some acc) a b
   | .lane _ _ i, [a] => s!"(idxU {a} {i})"
   | .withLane _ _ i, [a, x] => s!"(vset {a} {i} {x})"
   | .shuffle l n idx, [a] =>

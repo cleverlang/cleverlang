@@ -44,9 +44,20 @@ def mul_cases(bits, lanes, rng):
         yield [[rng.getrandbits(bits) for _ in range(lanes)] for _ in range(3)]
 
 
+def arithmetic_source(name, bits, expr, acc_bits=None):
+    vec = f"Vec<U{bits}, {128 // bits}>"
+    source = f"""@noabort(strict)
+export fun {name}(out: &mut Array<Secret<U8>, 16>, inp: &Array<Secret<U8>, 48>) {{
+  val a = {vec}.loadLe(inp, 16)
+  val b = {vec}.loadLe(inp, 32)
+"""
+    if acc_bits:
+        source += f"  val acc = Vec<U{acc_bits}, {128 // acc_bits}>.loadLe(inp, 0)\n"
+    return source + f"  {expr}.storeLe(out, 0)\n}}"
+
+
 def multiply_functions(bits):
     lanes = 128 // bits
-    vec = f"Vec<U{bits}, {lanes}>"
     for op, mnemonic, indexed in [("mla", "mla", False), ("mls", "mls", False),
                                  ("mulLane", "mul", True), ("mlaLane", "mla", True),
                                  ("mlsLane", "mls", True), ("mulHiDblRoundLane", "sqrdmulh", True)]:
@@ -57,15 +68,7 @@ def multiply_functions(bits):
             if indexed:
                 args.append(f"LAST{bits}" if idx == lanes - 1 else str(idx))
             expr = f"{op}({', '.join(args)})"
-            source = f"""@noabort(strict)
-export fun {name}(out: &mut Array<Secret<U8>, 16>, inp: &Array<Secret<U8>, 48>) {{
-  val a = {vec}.loadLe(inp, 16)
-  val b = {vec}.loadLe(inp, 32)
-"""
-            if accumulates:
-                source += f"  val acc = {vec}.loadLe(inp, 0)\n"
-            source += f"  {expr}.storeLe(out, 0)\n}}"
-            yield name, mnemonic, idx, source
+            yield name, mnemonic, idx, arithmetic_source(name, bits, expr, bits if accumulates else None)
 
 
 def result(bits, mnemonic, idx, operands):
@@ -81,6 +84,26 @@ def result(bits, mnemonic, idx, operands):
         return prod
     sign = 1 if mnemonic == "mla" else -1
     return [z + sign * p for z, p in zip(acc, prod)]
+
+
+def widening_tests(bits, rng):
+    half = 64 // bits
+    for accumulate, stem, mnemonic in [(False, "mulWideS", "smull"), (True, "mlaWideS", "smlal")]:
+        for hi, suffix in [(False, "Lo"), (True, "Hi")]:
+            name = f"{stem}{suffix}{bits}"
+            args = "acc, a, b" if accumulate else "a, b"
+            expr = f"{stem}{suffix}({args})"
+            source = arithmetic_source(name, bits, expr, 2 * bits if accumulate else None)
+            function = (name, mnemonic + ("2" if hi else ""), None, source)
+            cases = []
+            start = half if hi else 0
+            for i, (_, a, b) in enumerate(mul_cases(bits, 2 * half, rng)):
+                acc = [(1 << (2 * bits)) - 1] * half if i < 3 else [rng.getrandbits(2 * bits) for _ in range(half)]
+                data = encode(acc, 2 * bits) + encode(a, bits) + encode(b, bits)
+                result = [signed(a[start + j], bits) * signed(b[start + j], bits) + (acc[j] if accumulate else 0)
+                          for j in range(half)]
+                cases.append((name, data, encode(result, 2 * bits)))
+            yield function, cases
 
 
 def clvr_bytes(xs):
@@ -142,11 +165,15 @@ def main():
             data = b"".join(encode(xs, bits) for xs in operands)
             cases += [(name, data, encode(result(bits, op, idx, operands), bits))
                       for name, op, idx, _ in batch]
+        for fn, batch_cases in widening_tests(bits, rng):
+            functions.append(fn)
+            cases.extend(batch_cases)
     src.write_text("const LAST16: U64 = 7\nconst LAST32: U64 = 3\n\n" +
                    "\n\n".join(text for _, _, _, text in functions) + "\n")
     for body, diagnostic in [("mulLane(a, b, i)", "must be a literal or a `const`"),
                              ("mlaLane(a, a, b, 8)", "out of range"),
-                             ("mls(a, b, c)", "needs matching Vec<U16, 8> or Vec<U32, 4>")]:
+                             ("mls(a, b, c)", "needs matching Vec<U16, 8> or Vec<U32, 4>"),
+                             ("mlaWideSHi(a, a, b)", "needs an accumulator of type Vec<U32, 4>")]:
         bad = OUT / "invalid.clvr"
         bad.write_text(f"fun f(a: Vec<U16, 8>, b: Vec<U16, 8>, c: Vec<U32, 4>, i: U64): Vec<U16, 8> = {body}\n")
         check = subprocess.run([CLEVER, "check", bad], capture_output=True, text=True)
