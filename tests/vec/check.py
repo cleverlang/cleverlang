@@ -48,16 +48,21 @@ def mul_cases(bits, lanes, rng):
         yield [[rng.getrandbits(bits) for _ in range(lanes)] for _ in range(3)]
 
 
-def arithmetic_source(name, bits, expr, acc_bits=None):
+def arithmetic_source(name, bits, expr, acc_bits=None, high_half=False):
     vec = f"Vec<U{bits}, {128 // bits}>"
+    out_size = 32 if high_half else 16
     source = f"""@noabort(strict)
-export fun {name}(out: &mut Array<Secret<U8>, 16>, inp: &Array<Secret<U8>, 48>) {{
+export fun {name}(out: &mut Array<Secret<U8>, {out_size}>, inp: &Array<Secret<U8>, 48>) {{
   val a = {vec}.loadLe(inp, 16)
   val b = {vec}.loadLe(inp, 32)
 """
     if acc_bits:
         source += f"  val acc = Vec<U{acc_bits}, {128 // acc_bits}>.loadLe(inp, 0)\n"
-    return source + f"  {expr}.storeLe(out, 0)\n}}"
+    source += f"  {expr}.storeLe(out, 0)\n"
+    if high_half:
+        # Keep both halves live so Clang uses a full register load and the high-half instruction.
+        source += "  mulWideSLo(a, b).storeLe(out, 16)\n"
+    return source + "}"
 
 
 def multiply_functions(bits):
@@ -97,7 +102,7 @@ def widening_tests(bits, rng):
             name = f"{stem}{suffix}{bits}"
             args = "acc, a, b" if accumulate else "a, b"
             expr = f"{stem}{suffix}({args})"
-            source = arithmetic_source(name, bits, expr, 2 * bits if accumulate else None)
+            source = arithmetic_source(name, bits, expr, 2 * bits if accumulate else None, high_half=hi)
             function = (name, mnemonic + ("2" if hi else ""), None, source)
             cases = []
             start = half if hi else 0
@@ -106,7 +111,10 @@ def widening_tests(bits, rng):
                 data = encode(acc, 2 * bits) + encode(a, bits) + encode(b, bits)
                 result = [signed(a[start + j], bits) * signed(b[start + j], bits) + (acc[j] if accumulate else 0)
                           for j in range(half)]
-                cases.append((name, data, encode(result, 2 * bits)))
+                want = encode(result, 2 * bits)
+                if hi:
+                    want += encode([signed(a[j], bits) * signed(b[j], bits) for j in range(half)], 2 * bits)
+                cases.append((name, data, want))
             yield function, cases
 
 
@@ -189,7 +197,7 @@ def check_native(src, functions, cases):
                 body = body_of(code, name)
                 assert body and not arm_scan(body, 2), (label, name, body)
                 if label == "default":
-                    matches = [line for line in body if line.startswith(mnemonic + "\t")]
+                    matches = [line for line in body if line.split()[0].split(".")[0] == mnemonic]
                     count = {"pack16": 3, "pack32": 2}.get(name, 1)
                     assert len(matches) == count, (name, body)
                     if idx is not None:
