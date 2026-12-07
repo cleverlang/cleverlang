@@ -170,31 +170,108 @@ def keccakRC : List String :=
    "0x8000000000008002", "0x8000000000000080", "0x000000000000800a", "0x800000008000000a",
    "0x8000000080008081", "0x8000000000008080", "0x0000000080000001", "0x8000000080008008"]
 
-/-- The 24 rounds on `hw_a0 .. hw_a24` (declared by the caller). -/
-def keccakRounds : List String := Id.run do
+/-- The single 24-lane Pi cycle `1 → 10 → 7 → … → 6 → 1` (`dst = y + 5*((2x+3y)%5)`). -/
+private def keccakPiCycle : Array Nat :=
+  #[1, 10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6]
+
+/-- In-place per-row Chi on `hw_a0 .. hw_a24` (at most 27 live SIMD vectors). -/
+private def keccakChiInPlace (indent : String) : List String := Id.run do
+  let a (i : Nat) := s!"hw_a{i}"
+  let mut out : Array String := #[]
+  for y in [0:5] do
+    let b := 5 * y
+    out := out.push s!"{indent}\{ uint64x2_t hw_t0 = {a b}, hw_t1 = {a (b+1)};"
+    out := out.push s!"{indent}  {a b} = vbcaxq_u64(hw_t0, {a (b+2)}, hw_t1);"
+    out := out.push s!"{indent}  {a (b+1)} = vbcaxq_u64(hw_t1, {a (b+3)}, {a (b+2)});"
+    out := out.push s!"{indent}  {a (b+2)} = vbcaxq_u64({a (b+2)}, {a (b+4)}, {a (b+3)});"
+    out := out.push s!"{indent}  {a (b+3)} = vbcaxq_u64({a (b+3)}, hw_t0, {a (b+4)});"
+    out := out.push s!"{indent}  {a (b+4)} = vbcaxq_u64({a (b+4)}, hw_t1, hw_t0); }"
+  return out.toList
+
+/-- Rounds `lo .. hi - 1` on `hw_a0 .. hw_a24`, walking the 24-lane Pi cycle in reverse
+in-place so peak live SIMD vectors stay at 31 (within `v0..v31`, avoiding register spills). -/
+def keccakRoundsRange (lo hi : Nat) : List String := Id.run do
   let a (i : Nat) := s!"hw_a{i}"
   let mut out : Array String := #[
     s!"  static const uint64_t hw_rc[24] = \{{", ".intercalate keccakRC}};",
-    "  for (int hw_r = 0; hw_r < 24; hw_r++) {"]
+    s!"  for (int hw_r = {lo}; hw_r < {hi}; hw_r++) \{"]
   for x in [0:5] do
     out := out.push s!"    uint64x2_t hw_c{x} = veor3q_u64(veor3q_u64({a x}, {a (x+5)}, {a (x+10)}), {a (x+15)}, {a (x+20)});"
   for x in [0:5] do
     out := out.push s!"    uint64x2_t hw_d{x} = vrax1q_u64(hw_c{(x+4)%5}, hw_c{(x+1)%5});"
-  -- b[y + 5 ((2x + 3y) mod 5)] from a[x + 5y]
-  let mut bs : Array String := Array.replicate 25 ""
-  for x in [0:5] do
-    for y in [0:5] do
-      let r := keccakRho[x]![y]!
-      let dst := y + 5 * ((2 * x + 3 * y) % 5)
-      let e := if r == 0 then s!"veorq_u64({a (x + 5*y)}, hw_d{x})"
-        else s!"vxarq_u64({a (x + 5*y)}, hw_d{x}, {64 - r})"
-      bs := bs.set! dst s!"    uint64x2_t hw_b{dst} = {e};"
-  out := out ++ bs
-  for y in [0:5] do
-    for x in [0:5] do
-      out := out.push s!"    {a (x + 5*y)} = vbcaxq_u64(hw_b{x + 5*y}, hw_b{(x+2)%5 + 5*y}, hw_b{(x+1)%5 + 5*y});"
+  out := out.push "    hw_a0 = veorq_u64(hw_a0, hw_d0);"
+  let first := keccakPiCycle[0]!
+  let rFirst := keccakRho[first % 5]![first / 5]!
+  out := out.push s!"    uint64x2_t hw_t = vxarq_u64({a first}, hw_d{first % 5}, {64 - rFirst});"
+  -- Walk the cycle in reverse: dst = cycle[k], src = cycle[k-1] (wrapping k=0 from cycle[23]).
+  for step in [0:23] do
+    let dstIdx := (24 - step) % 24
+    let srcIdx := (23 - step) % 24
+    let dst := keccakPiCycle[dstIdx]!
+    let src := keccakPiCycle[srcIdx]!
+    let r := keccakRho[src % 5]![src / 5]!
+    out := out.push s!"    {a dst} = vxarq_u64({a src}, hw_d{src % 5}, {64 - r});"
+  out := out.push s!"    {a keccakPiCycle[1]!} = hw_t;"
+  out := out ++ keccakChiInPlace "    "
   out := out.push "    hw_a0 = veorq_u64(hw_a0, vdupq_n_u64(hw_rc[hw_r]));"
   out := out.push "  }"
+  return out.toList
+
+/-- The 24 rounds on `hw_a0 .. hw_a24` (declared by the caller). -/
+def keccakRounds : List String := keccakRoundsRange 0 24
+
+/-- Specialized Round 0 when only `nonzero` lanes are initialized (`hw_i{k}`); declares all
+25 `hw_a0 .. hw_a24` after Round 0 with zero unused lane loads or `EOR3`s on zero lanes. -/
+private def keccakShortRound0 (nonzero : List Nat) : List String := Id.run do
+  let mut out : Array String := #["  uint64x2_t hw_z = vdupq_n_u64(0);"]
+  for x in [0:5] do
+    let col := ([0, 1, 2, 3, 4].map (fun y => x + 5 * y)).filter (nonzero.contains ·)
+    let expr := match col with
+      | [] => "hw_z"
+      | [i] => s!"hw_i{i}"
+      | [i, j] => s!"veorq_u64(hw_i{i}, hw_i{j})"
+      | [i, j, k] => s!"veor3q_u64(hw_i{i}, hw_i{j}, hw_i{k})"
+      | i :: j :: k :: rest =>
+        rest.foldl (fun acc m => s!"veorq_u64({acc}, hw_i{m})") s!"veor3q_u64(hw_i{i}, hw_i{j}, hw_i{k})"
+    out := out.push s!"  uint64x2_t hw_c{x} = {expr};"
+  for x in [0:5] do
+    out := out.push s!"  uint64x2_t hw_d{x} = vrax1q_u64(hw_c{(x+4)%5}, hw_c{(x+1)%5});"
+  let mut lanes : Array String := Array.replicate 25 ""
+  for x in [0:5] do
+    for y in [0:5] do
+      let idx := x + 5 * y
+      let r := keccakRho[x]![y]!
+      let dst := y + 5 * ((2 * x + 3 * y) % 5)
+      let e :=
+        if r == 0 then
+          if nonzero.contains idx then s!"veorq_u64(hw_i{idx}, hw_d{x})" else s!"hw_d{x}"
+        else if nonzero.contains idx then
+          s!"vxarq_u64(hw_i{idx}, hw_d{x}, {64 - r})"
+        else
+          s!"vxarq_u64(hw_z, hw_d{x}, {64 - r})"
+      lanes := lanes.set! dst s!"  uint64x2_t hw_a{dst} = {e};"
+  out := out ++ lanes
+  out := out ++ keccakChiInPlace "  "
+  out := out.push "  hw_a0 = veorq_u64(hw_a0, vdupq_n_u64(0x0000000000000001ULL));"
+  return out.toList
+
+/-- Row-0-only Round 23: computes only `hw_a0 .. hw_a3` (skipping 19 XARs and 21 BCAXs). -/
+private def keccakFinalRow0 : List String := Id.run do
+  let a (i : Nat) := s!"hw_a{i}"
+  let mut out : Array String := #[]
+  for x in [0:5] do
+    out := out.push s!"  uint64x2_t hw_f{x} = veor3q_u64(veor3q_u64({a x}, {a (x+5)}, {a (x+10)}), {a (x+15)}, {a (x+20)});"
+  for x in [0:5] do
+    out := out.push s!"  uint64x2_t hw_g{x} = vrax1q_u64(hw_f{(x+4)%5}, hw_f{(x+1)%5});"
+  out := out.push "  uint64x2_t hw_r0 = veorq_u64(hw_a0, hw_g0);"
+  out := out.push "  uint64x2_t hw_r1 = vxarq_u64(hw_a6, hw_g1, 20);"
+  out := out.push "  uint64x2_t hw_r2 = vxarq_u64(hw_a12, hw_g2, 21);"
+  out := out.push "  uint64x2_t hw_r3 = vxarq_u64(hw_a18, hw_g3, 43);"
+  out := out.push "  uint64x2_t hw_r4 = vxarq_u64(hw_a24, hw_g4, 50);"
+  out := out.push "  hw_a0 = veorq_u64(vbcaxq_u64(hw_r0, hw_r2, hw_r1), vdupq_n_u64(0x8000000080008008ULL));"
+  out := out.push "  hw_a1 = vbcaxq_u64(hw_r1, hw_r3, hw_r2);"
+  out := out.push "  hw_a2 = vbcaxq_u64(hw_r2, hw_r4, hw_r3);"
+  out := out.push "  hw_a3 = vbcaxq_u64(hw_r3, hw_r0, hw_r4);"
   return out.toList
 
 def keccakP1600 : Intrinsic where
@@ -223,6 +300,38 @@ def keccakP1600x2 : Intrinsic where
         [s!"  clv_st64({s0} + {8*i}, vgetq_lane_u64(hw_a{i}, 0));",
          s!"  clv_st64({s1} + {8*i}, vgetq_lane_u64(hw_a{i}, 1));"])
     | _ => ["#error \"keccakP1600x2: wrong arity\""]
+
+def keccak256_32 : Intrinsic where
+  name := "keccak256_32"
+  feature := "__ARM_FEATURE_SHA3"
+  uses := ["veor3q_u64", "vrax1q_u64", "vxarq_u64", "vbcaxq_u64"]
+  alwaysInline := false
+  body ps _ := match ps with
+    | [src, out] =>
+      (List.range 4).map (fun i => s!"  uint64x2_t hw_i{i} = vdupq_n_u64(clv_ld64({src} + {8*i}));") ++
+      ["  uint64x2_t hw_i4 = vdupq_n_u64(1ULL);",
+       "  uint64x2_t hw_i16 = vdupq_n_u64(0x8000000000000000ULL);"] ++
+      keccakShortRound0 [0, 1, 2, 3, 4, 16] ++
+      keccakRoundsRange 1 23 ++
+      keccakFinalRow0 ++
+      (List.range 4).map (fun i => s!"  clv_st64({out} + {8*i}, vgetq_lane_u64(hw_a{i}, 0));")
+    | _ => ["#error \"keccak256_32: wrong arity\""]
+
+def keccak256_64 : Intrinsic where
+  name := "keccak256_64"
+  feature := "__ARM_FEATURE_SHA3"
+  uses := ["veor3q_u64", "vrax1q_u64", "vxarq_u64", "vbcaxq_u64"]
+  alwaysInline := false
+  body ps _ := match ps with
+    | [src, out] =>
+      (List.range 8).map (fun i => s!"  uint64x2_t hw_i{i} = vdupq_n_u64(clv_ld64({src} + {8*i}));") ++
+      ["  uint64x2_t hw_i8 = vdupq_n_u64(1ULL);",
+       "  uint64x2_t hw_i16 = vdupq_n_u64(0x8000000000000000ULL);"] ++
+      keccakShortRound0 [0, 1, 2, 3, 4, 5, 6, 7, 8, 16] ++
+      keccakRoundsRange 1 23 ++
+      keccakFinalRow0 ++
+      (List.range 4).map (fun i => s!"  clv_st64({out} + {8*i}, vgetq_lane_u64(hw_a{i}, 0));")
+    | _ => ["#error \"keccak256_64: wrong arity\""]
 
 /-- The carry-less product of the low lanes: PMULL `Vd.1Q, Vn.1D, Vm.1D`, whose 128-bit result
 is the low 64 bits in lane 0 and the high in lane 1. ACLE: `vmull_p64(poly64_t, poly64_t)`
@@ -450,6 +559,7 @@ def aesHardware : Intrinsic where
 
 def table : List Intrinsic :=
   [sha256Rounds4, sha256Sched4, sha512Rounds2, sha512Sched2, keccakP1600, keccakP1600x2,
+   keccak256_32, keccak256_64,
    clmulLo, clmulHi, aesEncRound, aesEncLastRound, aesDecRound, aesDecLastRound,
    aesInvMixColumns, aesSubWord, aesEncRound4, aesEncLastRound4,
    crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8, aesHardware]

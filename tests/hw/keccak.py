@@ -45,10 +45,12 @@ DRIVER = r"""
 #include <string.h>
 void keccak_x1(uint8_t *s);
 void keccak_x2(uint8_t *s0, uint8_t *s1);
-/* driver x1|x2 IN OUT: IN holds pairs of 200-byte states; OUT gets them permuted */
+void keccak_32(const uint8_t *src, uint8_t *out);
+void keccak_64(const uint8_t *src, uint8_t *out);
+/* driver x1|x2|h32|h64 IN OUT */
 int main(int argc, char **argv) {
   if (argc != 4) return 2;
-  int two = !strcmp(argv[1], "x2");
+  const char *mode = argv[1];
   argv++;
   FILE *f = fopen(argv[1], "rb");
   if (!f) return 2;
@@ -58,6 +60,29 @@ int main(int argc, char **argv) {
   uint8_t *b = malloc((size_t)n + 1);
   if (fread(b, 1, (size_t)n, f) != (size_t)n) return 2;
   fclose(f);
+  if (!strcmp(mode, "h32")) {
+    long count = n / 32;
+    uint8_t *out = malloc((size_t)count * 32 + 1);
+    for (long i = 0; i < count; i++) keccak_32(b + i * 32, out + i * 32);
+    f = fopen(argv[2], "wb");
+    if (!f || fwrite(out, 1, (size_t)count * 32, f) != (size_t)count * 32) return 2;
+    fclose(f);
+    free(out);
+    free(b);
+    return 0;
+  }
+  if (!strcmp(mode, "h64")) {
+    long count = n / 64;
+    uint8_t *out = malloc((size_t)count * 32 + 1);
+    for (long i = 0; i < count; i++) keccak_64(b + i * 64, out + i * 32);
+    f = fopen(argv[2], "wb");
+    if (!f || fwrite(out, 1, (size_t)count * 32, f) != (size_t)count * 32) return 2;
+    fclose(f);
+    free(out);
+    free(b);
+    return 0;
+  }
+  int two = !strcmp(mode, "x2");
   for (long k = 0; k + 400 <= n; k += 400) {
     if (two) keccak_x2(b + k, b + k + 200);
     else { keccak_x1(b + k); keccak_x1(b + k + 200); }
@@ -65,6 +90,7 @@ int main(int argc, char **argv) {
   f = fopen(argv[2], "wb");
   if (!f || fwrite(b, 1, (size_t)n, f) != (size_t)n) return 2;
   fclose(f);
+  free(b);
   return 0;
 }
 """
@@ -117,9 +143,9 @@ def main(argv):
             print(f"{label}: clang failed:\n{err}")
             return 1
         took = {k: v.strip() for k, v in re.findall(r"clever hw: (\w+): ([a-z ]+)", err)}
-        if sorted(took) != ["keccakP1600", "keccakP1600x2"] or \
+        if sorted(took) != ["keccak256_32", "keccak256_64", "keccakP1600", "keccakP1600x2"] or \
                 (arm is not None and any(v != arm for v in took.values())):
-            print(f"{label}: the build log names {took}, expected both Keccak intrinsics on the {arm} arm")
+            print(f"{label}: the build log names {took}, expected all 4 Keccak intrinsics on the {arm} arm")
             return 1
         print(f"  build {label:<6} {' '.join(flags) or '(default flags)'}: " +
               ", ".join(f"{k} {v}" for k, v in sorted(took.items())))
@@ -145,6 +171,27 @@ def main(argv):
                 problems.append(f"{fn} {label} differs from the model at state {k}")
         if outs["hw"] != outs["no-hw"]:
             problems.append(f"{fn}: the two builds differ")
+    # keccak256_32 and keccak256_64 against FIPS 202 model
+    for mode, nwords in (("h32", 4), ("h64", 8)):
+        msgs = [s[:nwords] for s in sts[:o.n]]
+        minp = os.path.join(OUT, f"keccak_{mode}.in")
+        open(minp, "wb").write(b"".join(pack(m) for m in msgs))
+        mwant = b"".join(
+            pack(keccak_f(m + [1] + [0] * (16 - nwords - 1) + [1 << 63] + [0] * 8)[:4])
+            for m in msgs
+        )
+        mouts = {}
+        for label, exe in exes.items():
+            outp = os.path.join(OUT, f"keccak_{mode}.{label}.out")
+            code, _, _ = sh([exe, mode, minp, outp])
+            mouts[label] = open(outp, "rb").read() if code == 0 else None
+        for label, got in mouts.items():
+            if got != mwant:
+                k = next((i for i in range(len(msgs)) if got is None or
+                          got[32 * i:32 * i + 32] != mwant[32 * i:32 * i + 32]), None)
+                problems.append(f"{mode} {label} differs from the model at message {k}")
+        if mouts["hw"] != mouts["no-hw"]:
+            problems.append(f"{mode}: the two builds differ")
     # the interpreter on the first pairs
     for k in range(min(o.interp, o.n)):
         s0, s1 = sts[2 * k], sts[2 * k + 1]
@@ -154,7 +201,7 @@ def main(argv):
         if code != 0 or got != [keccak_f(s0), keccak_f(s1)]:
             problems.append(f"the interpreter differs from the model on pair {k}")
             break
-    print(f"  keccakP1600, keccakP1600x2  {'ok' if not problems else 'FAIL'}  {o.n} pairs of states, "
+    print(f"  keccakP1600, keccakP1600x2, keccak256_32, keccak256_64  {'ok' if not problems else 'FAIL'}  {o.n} pairs/msgs, "
           f"hw = no-hw = model; interpreter on {o.interp}" + "".join("\n      " + p for p in problems))
     return 1 if problems else 0
 
