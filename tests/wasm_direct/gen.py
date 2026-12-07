@@ -142,7 +142,13 @@ def simd_ops(t):
         "&": [0x4E] * 4, "|": [0x50] * 4, "^": [0x51] * 4, "~": [0x4D] * 4, "blend": [0x52] * 4,
         "shuffle": [0x0D] * 4,
     }
-    return {o: [opcode(c[k])] for o, c in table.items() if c[k] is not None}
+    ops = {o: [opcode(c[k])] for o, c in table.items() if c[k] is not None}
+    if t in ("U16", "U32"):
+        lo = 0xBC if t == "U16" else 0xDC
+        ops["mulWideSLo"] = [opcode(lo)]
+        ops["mulWideSHi"] = [opcode(lo + 1)]
+        ops["mulHiDblRound"] = [opcode(0x82)] if t == "U16" else [opcode(lo), opcode(lo + 1), opcode(0xCC)]
+    return ops
 
 
 def vec_ops(m, t, n, ops, native):
@@ -174,6 +180,17 @@ def vec_ops(m, t, n, ops, native):
     if t in WIDEN:
         for f in ("mulWideLo", "mulWideHi"):
             put(f, f"{f}(a, b)", f, rt=WIDEN[t], rn=n // 2)
+    if bits * n == 128 and t in ("U16", "U32"):
+        for half in ("Lo", "Hi"):
+            key = "mulWideS" + half
+            put(key, f"{key}(a, b)", key, rt=WIDEN[t], rn=n // 2)
+            f = "mlaWideS" + half
+            put(f, f"{f}(Vec<{WIDEN[t]}, {n // 2}>.from(c), a, b)", key, rt=WIDEN[t], rn=n // 2)
+        for f in ("mla", "mls"):
+            put(f, f"{f}(c, a, b)", "*%")
+            put(f + "Lane", f"{f}Lane(c, a, b, {n - 1})", "*%")
+        put("mulLane", f"mulLane(a, b, {n - 1})", "*%")
+        put("mulHiDblRoundLane", f"mulHiDblRoundLane(a, b, {n - 1})", "mulHiDblRound")
     for u, (ub, _) in SHAPES.items():
         put(f"cast{u}", f"Vec<{u}, {bits * n // ub}>.from(a +% b)", "+%", rt=u, rn=bits * n // ub)
     if not native:
@@ -181,7 +198,9 @@ def vec_ops(m, t, n, ops, native):
             m.vec("mulHi", t, n, "mulHi(a, b)")
         if t in ("U16", "U32"):
             m.vec("mulHiDbl", t, n, "mulHiDbl(a, b)")
-            m.vec("mulHiDblRound", t, n, "mulHiDblRound(a, b)")
+    if t in ("U16", "U32"):
+        put("mulHiDblRound", "mulHiDblRound(a, b)", "mulHiDblRound")
+    if not native:
         m.vec("countBits", t, n, "countBits(a)")
         if n * bits in (128, 256) and n != 48:
             m.vec("concat", t, n, "concat(a, b)", rn=2 * n)

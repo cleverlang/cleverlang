@@ -9,7 +9,8 @@ never traps. `eval` is **the reference semantics**; `emitC` (clang vector extens
 intrinsics only inside `#if` blocks with the portable expression as the other arm) and
 `emitLean` are tested against it per primitive (`tests/vec/run.sh`).
 
-There is no `expand?`: the reference wasm emitter rejects `Vec` (§7.4).
+Direct Wasm selects supported 128-bit operations in `Backend/WasmIsel.lean` and
+uses `Flow/Scalarize.lean` for the other vector operations.
 -/
 
 namespace Clever

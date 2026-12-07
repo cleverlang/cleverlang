@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Check vector primitives against integer arithmetic, including every indexed lane."""
 import ctypes
+import json
 import os
 from pathlib import Path
 import platform
 import random
 import re
+import shutil
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sec"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from check_tbl16 import arm_scan, body_of
+from clvsig import signatures
 
 OUT = Path("out/vec")
 CLEVER = os.environ.get("CLEVER", ".lake/build/bin/clever")
@@ -18,8 +22,8 @@ CC = os.environ.get("CC", "clang")
 ARM = platform.machine() in ("arm64", "aarch64")
 
 
-def run(*args):
-    result = subprocess.run(args, capture_output=True, text=True)
+def run(*args, **env):
+    result = subprocess.run(args, capture_output=True, text=True, env={**os.environ, **env})
     if result.returncode:
         sys.exit(f"{' '.join(map(str, args))}\n{result.stdout}{result.stderr}")
     return result.stdout
@@ -144,6 +148,23 @@ def check_models(src, cases):
     assert re.findall(r"^out = .*", got, re.M) == expect, "Lean model"
 
 
+def check_wasm(src, cases):
+    if not shutil.which("node"):
+        print("vector Wasm: skipped (node unavailable)")
+        return
+    sigs = signatures(src.read_text())
+    calls = [[name, [clvr_bytes(bytes(len(want))), clvr_bytes(data)]] for name, data, want in cases]
+    expect = [f"R () ; out = {list(want)}" for _, _, want in cases]
+    for simd in ("1", "0"):
+        wasm = OUT / f"vec-{simd}.wasm"
+        run(CLEVER, "wasm", "--direct", src, "--require-noabort", "-o", wasm, CLEVER_WASM_DIRECT_SIMD=simd)
+        spec = OUT / "wasm.json"
+        spec.write_text(json.dumps({"wasm": str(wasm), "sigs": {k: v.json() for k, v in sigs.items()}, "calls": calls}))
+        got = run("node", "tools/wasm_run.mjs", spec).splitlines()
+        assert got == expect, next(((call, w, g) for call, w, g in zip(calls, expect, got) if w != g), len(got))
+    print(f"vector Wasm: {len(cases)} cases each with direct SIMD enabled and disabled")
+
+
 def check_native(src, functions, cases):
     c = OUT / "multiply.c"
     # Keep erasure and its wrapper out of the straight-line assembly scan.
@@ -205,6 +226,7 @@ def main():
         assert check.returncode and diagnostic in check.stderr, check.stderr
     check_native(src, functions, cases)
     check_models(src, cases)
+    check_wasm(src, cases)
     print(f"vector multiply and compaction: {len(cases)} cases each in reference, Lean, native C and portable C")
 
 
