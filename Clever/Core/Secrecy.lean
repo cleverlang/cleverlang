@@ -335,6 +335,9 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
         modify fun s => { s with ctSelects := s.ctSelects + 1 }
         pure (.prim t (.ct (.ctSelect vt)) [← maskExpr c, a, b], norm t (.leaf true))
       else pure (.prim t p args', norm t (.leaf all))
+    | .scalar (.limb _), _, _ =>
+      -- The carry and borrow are words. All lowerings use fixed register arithmetic.
+      pure (.prim t p args', norm t (.leaf all))
     | .vec .compress, _, _ =>
       if all then
         reject "no secret addresses"
