@@ -333,7 +333,7 @@ fi
 
 echo "== fromCore against the interpreter (clever kernel diff)"
 # every program in parallel (tests/kernel/sweep.py adds up the per-program summaries)
-if out=$(python3 tests/kernel/sweep.py diff "$CLEVER" lib/crypto/*.clvr examples/*.clvr tests/cases/*.clvr); then
+if out=$(python3 tests/kernel/sweep.py diff "$CLEVER" lib/crypto/src/*/*.clvr examples/*.clvr tests/cases/*.clvr); then
   echo "ok (${out##*$'\n'})"
 else echo "$out"; echo "FAIL: fromCore disagrees with the interpreter"; fail=1; fi
 
@@ -342,11 +342,11 @@ echo "== the data kernel's translation against the interpreter (clever kernel re
 # each. Programs whose sweep takes over a minute (the kernel's evaluator on field loops and
 # deep recursion) are left out by name, not by a timeout: a timeout made the checked set
 # depend on the host's load and burned a minute of CPU per program on every run.
-SLOW_REC="lib/crypto/bls12381.clvr lib/crypto/ecdsa.clvr lib/crypto/ed448.clvr lib/crypto/montfield.clvr
-  lib/crypto/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr
+SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
+  lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr
   tests/cases/heap_map.clvr tests/cases/poly_rec_measure.clvr"
 rec_files=()
-for f in lib/crypto/*.clvr lib/std/*.clvr examples/*.clvr tests/cases/*.clvr apps/kv/*.clvr tests/kernel/data.clvr \
+for f in lib/crypto/src/*/*.clvr lib/std/src/*.clvr lib/std/src/*/*.clvr examples/*.clvr tests/cases/*.clvr apps/kv/*.clvr tests/kernel/data.clvr \
     tests/kernel/imperative.clvr tests/kernel/invariant.clvr; do
   [[ " $(echo $SLOW_REC) " == *" $f "* ]] || rec_files+=("$f")
 done

@@ -83,7 +83,7 @@ def frontendMutant (d d' : FunDecl) (text : String) : Except String Core.Program
     let swap : Syntax.Decl → Syntax.Decl
       | .func x => if x.name == d.name && x.pos == d.pos then .func d' else .func x
       | x => x
-    let ast : Syntax.Program := ⟨ast.decls.map swap⟩
+    let ast : Syntax.Program := { ast with decls := ast.decls.map swap }
     Driver.sealPackages text (← Driver.checkAst ast) r?).mapError (Pkg.relocate text)
 
 def loadMutProgram (file src : String) : Except String MutProgram := do

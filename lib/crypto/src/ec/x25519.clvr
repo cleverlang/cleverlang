@@ -1,0 +1,379 @@
+package crypto
+
+import self.field.Safegcd
+
+// X25519 (RFC 7748): the Diffie-Hellman function on Curve25519.
+//
+// Field elements mod p = 2^255 - 19 are four 64-bit limbs, value = sum l[i] * 2^(64 i).
+// Every operation accepts any four limbs ("loose", value below 2^256) and returns a loose
+// result congruent mod p; only feCanon reduces fully. 2^256 = 38 and 2^255 = 19 (mod p).
+// Products are written as two carry chains per row (low halves `x *% y` in one `addCarry`
+// chain, high halves `mulHi(x, y)` in a second), the form SPEC-v1 §5.1 recommends so that
+// LLVM keeps the carries in flags.
+//
+// The scalar and the shared secret are secret data (`Secret<..>`, SPEC-v1 §9). The compiler
+// checks that nothing here branches, indexes memory, or traps on a secret: arithmetic is
+// wrapping or carry arithmetic, choices are constant-time `select`, and inversion runs a
+// fixed number of steps via `Inv.invSecret`. Only `x25519_base` declassifies its public-key
+// output `X25519(k, 9)`.
+//
+// Performance notes (docs/perf/X25519.md): the ladder step is written in the RFC's order and
+// the scheduling pass of `clever c` (SPEC-v2 §6) interleaves its independent multiplies,
+// which is worth about 12% (tests/sched/bench.py compares it with the hand-interleaved
+// order); the inversion is Bernstein-Yang safegcd instead of a 254-squaring exponentiation.
+
+// r + c * 2^256 mod p for small c (below 2^59), with a result below 2^255 + 2^64: split at
+// bit 255 (2^255 = 19 mod p), so h = 2 c + bit 255 and r' = (r mod 2^255) + 19 h, which is
+// below 2^256 and needs no further carry.
+inline fun feFold(r0: Secret<U64>, r1: Secret<U64>, r2: Secret<U64>, r3: Secret<U64>,
+  c: Secret<U64>): Array<Secret<U64>, 4> {
+  val h = (c << 1) | (r3 >> 63)
+  val (s0, k0) = addCarry(r0, h *% 19, false)
+  val (s1, k1) = addCarry(r1, 0, k0)
+  val (s2, k2) = addCarry(r2, 0, k1)
+  val (s3, _) = addCarry(r3 & 0x7FFFFFFFFFFFFFFF, 0, k2)
+  [s0, s1, s2, s3]
+}
+
+// Reduce an eight-limb product t (t < 2^512) to four loose limbs: t_lo + 38 * t_hi.
+inline fun feReduce(t: &Array<Secret<U64>, 8>): Array<Secret<U64>, 4> {
+  // low halves of 38 * t_hi through one chain, high halves (below 38) through a second
+  val (a0, c0) = addCarry(t[0], t[4] *% 38, false)
+  val (a1, c1) = addCarry(t[1], t[5] *% 38, c0)
+  val (a2, c2) = addCarry(t[2], t[6] *% 38, c1)
+  val (a3, c3) = addCarry(t[3], t[7] *% 38, c2)
+  val (b1, d1) = addCarry(a1, mulHi(t[4], 38), false)
+  val (b2, d2) = addCarry(a2, mulHi(t[5], 38), d1)
+  val (b3, d3) = addCarry(a3, mulHi(t[6], 38), d2)
+  // the top word: carries plus the high half of 38 * t[7]; below 40
+  val top = mulHi(t[7], 38) +% select(c3, 1u64, 0u64) +% select(d3, 1u64, 0u64)
+  feFold(a0, b1, b2, b3, top)
+}
+
+// t[i..i+4] += a * bi, where t[i+4] is zero on entry.
+inline fun feRow(
+  t: &mut Array<Secret<U64>, 8>,
+  a: &Array<Secret<U64>, 4>,
+  bi: Secret<U64>,
+  i: U32
+) {
+  var c: Secret<Bool> = false
+  for (j in 0u32 until 4) {
+    val (s, co) = addCarry(t[i + j], a[j] *% bi, c)
+    t[i + j] = s
+    c = co
+  }
+  val (hi0, _) = addCarry(mulHi(a[3], bi), 0, c)
+  var d: Secret<Bool> = false
+  for (j in 0u32 until 3) {
+    val (s, co) = addCarry(t[i + j + 1], mulHi(a[j], bi), d)
+    t[i + j + 1] = s
+    d = co
+  }
+  val (hi, _) = addCarry(hi0, 0, d)
+  t[i + 4] = hi
+}
+
+// a * b mod p, loose in and out.
+private inline fun feMul(
+  a: Array<Secret<U64>, 4>,
+  b: Array<Secret<U64>, 4>
+): Array<Secret<U64>, 4> {
+  var t: Array<Secret<U64>, 8> = [0; 8]
+  for (i in 0u32 until 4) { feRow(t, a, b[i], i) }
+  feReduce(t)
+}
+
+// a * a mod p, loose in and out: the six cross products once, doubled, plus the squares.
+private inline fun feSq(a: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  // cross products a[i] * a[j], i < j, at limb i + j
+  val p01 = mulWide(a[0], a[1])
+  val p02 = mulWide(a[0], a[2])
+  val p03 = mulWide(a[0], a[3])
+  val p12 = mulWide(a[1], a[2])
+  val p13 = mulWide(a[1], a[3])
+  val p23 = mulWide(a[2], a[3])
+  // x = sum of cross products, limbs 1..6 (limb 7 is the final carry)
+  val (x1, _) = addCarry(p01.truncU64(), 0, false)
+  val (x2, e2) = addCarry((p01 >> 64).truncU64(), p02.truncU64(), false)
+  val (x3, e3) = addCarry((p02 >> 64).truncU64(), p03.truncU64(), e2)
+  val (x4, e4) = addCarry((p03 >> 64).truncU64(), p13.truncU64(), e3)
+  val (x5, e5) = addCarry((p13 >> 64).truncU64(), p23.truncU64(), e4)
+  val (x6, e6) = addCarry((p23 >> 64).truncU64(), 0, e5)
+  val (y3, f3) = addCarry(x3, p12.truncU64(), false)
+  val (y4, f4) = addCarry(x4, (p12 >> 64).truncU64(), f3)
+  val (y5, f5) = addCarry(x5, 0, f4)
+  val (y6, f6) = addCarry(x6, 0, f5)
+  val x7 = select(e6, 1u64, 0u64) +% select(f6, 1u64, 0u64)
+  // double: shift the six limbs left by one
+  val z1 = x1 << 1
+  val z2 = (x2 << 1) | (x1 >> 63)
+  val z3 = (y3 << 1) | (x2 >> 63)
+  val z4 = (y4 << 1) | (y3 >> 63)
+  val z5 = (y5 << 1) | (y4 >> 63)
+  val z6 = (y6 << 1) | (y5 >> 63)
+  val z7 = (x7 << 1) | (y6 >> 63)
+  // add the squares a[i]^2 at limb 2 i
+  val s0 = mulWide(a[0], a[0])
+  val s1 = mulWide(a[1], a[1])
+  val s2 = mulWide(a[2], a[2])
+  val s3 = mulWide(a[3], a[3])
+  val (t1, g1) = addCarry(z1, (s0 >> 64).truncU64(), false)
+  val (t2, g2) = addCarry(z2, s1.truncU64(), g1)
+  val (t3, g3) = addCarry(z3, (s1 >> 64).truncU64(), g2)
+  val (t4, g4) = addCarry(z4, s2.truncU64(), g3)
+  val (t5, g5) = addCarry(z5, (s2 >> 64).truncU64(), g4)
+  val (t6, g6) = addCarry(z6, s3.truncU64(), g5)
+  val (t7, _) = addCarry(z7, (s3 >> 64).truncU64(), g6)
+  val t: Array<Secret<U64>, 8> = [s0.truncU64(), t1, t2, t3, t4, t5, t6, t7]
+  feReduce(t)
+}
+
+// a + b mod p, loose.
+private inline fun feAdd(
+  a: Array<Secret<U64>, 4>,
+  b: Array<Secret<U64>, 4>
+): Array<Secret<U64>, 4> {
+  val (s0, c0) = addCarry(a[0], b[0], false)
+  val (s1, c1) = addCarry(a[1], b[1], c0)
+  val (s2, c2) = addCarry(a[2], b[2], c1)
+  val (s3, c3) = addCarry(a[3], b[3], c2)
+  feFold(s0, s1, s2, s3, select(c3, 1u64, 0u64))
+}
+
+// a - b mod p. Needs b below 2^256 - 38 (every result of feMul, feSq, feAdd and
+// feFold is below 2^255 + 2^64). A borrow out of limb 3 means the difference wrapped by
+// 2^256 = 38 (mod p), so subtract 38; then a - b + 2^256 >= 2^256 - b > 38, so that
+// subtraction cannot borrow again. The result is below 2^256.
+private inline fun feSub(
+  a: Array<Secret<U64>, 4>,
+  b: Array<Secret<U64>, 4>
+): Array<Secret<U64>, 4> {
+  val (s0, c0) = subBorrow(a[0], b[0], false)
+  val (s1, c1) = subBorrow(a[1], b[1], c0)
+  val (s2, c2) = subBorrow(a[2], b[2], c1)
+  val (s3, c3) = subBorrow(a[3], b[3], c2)
+  val (u0, k0) = subBorrow(s0, select(c3, 38u64, 0u64), false)
+  val (u1, k1) = subBorrow(s1, 0, k0)
+  val (u2, k2) = subBorrow(s2, 0, k1)
+  val (u3, _) = subBorrow(s3, 0, k2)
+  [u0, u1, u2, u3]
+}
+
+// a * 121666 mod p, loose.
+inline fun feMul121666(a: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  val (s1, c1) = addCarry(mulHi(a[0], 121666), a[1] *% 121666, false)
+  val (s2, c2) = addCarry(mulHi(a[1], 121666), a[2] *% 121666, c1)
+  val (s3, c3) = addCarry(mulHi(a[2], 121666), a[3] *% 121666, c2)
+  val top = mulHi(a[3], 121666) +% select(c3, 1u64, 0u64)
+  feFold(a[0] *% 121666, s1, s2, s3, top)
+}
+
+// The little-endian 32 bytes as a field element; bit 255 is ignored (RFC 7748 §5).
+private fun feFromBytes(b: &Array<Secret<U8>, 32>): Array<Secret<U64>, 4> =
+  [b.loadLe64(0), b.loadLe64(8), b.loadLe64(16), b.loadLe64(24) & 0x7FFFFFFFFFFFFFFF]
+
+// The unique representative below p of a loose element.
+fun feCanon(a: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> {
+  // fold bit 255 (2^255 = 19 mod p): r < 2^255 + 19 < 2 p
+  val q = a[3] >> 63
+  val (r0, k0) = addCarry(a[0], q *% 19, false)
+  val (r1, k1) = addCarry(a[1], 0, k0)
+  val (r2, k2) = addCarry(a[2], 0, k1)
+  val (r3, _) = addCarry(a[3] & 0x7FFFFFFFFFFFFFFF, 0, k2)
+  // subtract p iff r >= p, i.e. iff r + 19 has bit 255 set
+  val (t0, j0) = addCarry(r0, 19, false)
+  val (t1, j1) = addCarry(r1, 0, j0)
+  val (t2, j2) = addCarry(r2, 0, j1)
+  val (t3, _) = addCarry(r3, 0, j2)
+  val ge = (t3 >> 63) == 1u64
+  [
+    select(ge, t0, r0),
+    select(ge, t1, r1),
+    select(ge, t2, r2),
+    select(ge, t3 & 0x7FFFFFFFFFFFFFFF, r3)
+  ]
+}
+
+// The canonical encoding, little endian.
+private fun feToBytes(out: &mut Array<Secret<U8>, 32>, a: Array<Secret<U64>, 4>) {
+  val c = feCanon(a)
+  out.storeLe64(0, c[0])
+  out.storeLe64(8, c[1])
+  out.storeLe64(16, c[2])
+  out.storeLe64(24, c[3])
+}
+
+// Inversion by Bernstein-Yang "safegcd", constant time (lib/crypto/safegcd.clvr).
+instance Inv = Safegcd([0xFFFFFFFFFFFFFFED, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF,
+  0x7FFFFFFFFFFFFFFF])
+
+// 1 / z mod p (0 for z = 0).
+private fun feInvert(z: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> = Inv.invSecret(feCanon(z))
+
+// Limbwise choice: x if c else y (no branch on c).
+inline fun feSelect(c: Secret<Bool>, x: Array<Secret<U64>, 4>,
+  y: Array<Secret<U64>, 4>): Array<Secret<U64>, 4> =
+  [select(c, x[0], y[0]), select(c, x[1], y[1]), select(c, x[2], y[2]), select(c, x[3], y[3])]
+
+// Doubling on the u-line: (x : z) -> (s^2 d^2 : p (d^2 + 121666 p)) with s = x + z,
+// d = x - z, p = s^2 - d^2 = 4 x z.
+inline fun feDbl(s: Array<Secret<U64>, 4>,
+  d: Array<Secret<U64>, 4>): Array<Array<Secret<U64>, 4>, 2> {
+  val ss = feSq(s)
+  val dd = feSq(d)
+  val p = feSub(ss, dd)
+  [feMul(ss, dd), feMul(p, feAdd(dd, feMul121666(p)))]
+}
+
+// The ladder keeps a pair (m, n) of projective points whose difference is always +-u:
+// every step replaces m by m + n and n by 2 m or 2 n. Which point to double follows from
+// the scalar: with k_i the clamped bits from 254 down, the multiple k' = k >> i is n after
+// a 0 bit and m after a 1 bit, and the step must double k' P (bit 0) or (k' + 1) P (bit 1),
+// i.e. double m exactly when the bit differs from the previous one. The addition is
+// symmetric in m and n, so only the doubling's inputs are chosen; nothing is swapped.
+// Bit 254 is always 1 (start: m = P, n = 2 P) and bits 2..0 are always 0 (finish: pick
+// k P and double three times).
+export fun x25519(out: &mut Array<Secret<U8>, 32>, k: &Array<Secret<U8>, 32>,
+  u: &Array<Secret<U8>, 32>) {
+  val x1 = feFromBytes(u)
+  val one: Array<Secret<U64>, 4> = [1, 0, 0, 0]
+  var xm = x1
+  var zm = one
+  val first = feDbl(feAdd(x1, one), feSub(x1, one))
+  var xn = first[0]
+  var zn = first[1]
+  var prev: Secret<Bool> = true
+  for (j in 0u32 until 251) {
+    val t = 253 - j
+    val bit = ((k[t >> 3] >> (t & 7).truncU8()) & 1) == 1u8
+    val pickM = bit != prev
+    prev = bit
+    // the step in RFC 7748's order: doubling (A, AA, B, BB, E), then adding (DA, CB); the
+    // scheduling pass (SPEC-v2 §6) interleaves the two for the multipliers
+    val sm = feAdd(xm, zm)
+    val dm = feSub(xm, zm)
+    val sn = feAdd(xn, zn)
+    val dn = feSub(xn, zn)
+    val s = feSelect(pickM, sm, sn)
+    val d = feSelect(pickM, dm, dn)
+    val ss = feSq(s)
+    val dd = feSq(d)
+    val p = feSub(ss, dd)                          // 4 x z
+    val dmsn = feMul(dm, sn)
+    val dnsm = feMul(dn, sm)
+    xm = feSq(feAdd(dmsn, dnsm))
+    zm = feMul(feSq(feSub(dmsn, dnsm)), x1)
+    xn = feMul(ss, dd)
+    zn = feMul(p, feAdd(dd, feMul121666(p)))
+  }
+  // k' P is m after a 1 bit, n after a 0 bit; the last three bits are 0: double it thrice
+  var x = feSelect(prev, xm, xn)
+  var z = feSelect(prev, zm, zn)
+  for (j in 0u32 until 3) {
+    val r = feDbl(feAdd(x, z), feSub(x, z))
+    x = r[0]
+    z = r[1]
+  }
+  feToBytes(out, feMul(x, feInvert(z)))
+}
+
+// out = X25519(k, 9): the public key for the secret key k.
+export fun x25519_base(out: &mut Array<U8, 32>, k: &Array<Secret<U8>, 32>) {
+  val base: Array<U8, 32> = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  var pk: Array<Secret<U8>, 32> = [0; 32]
+  x25519(pk, k, base)
+  for (i in 0u32 until 32) { out[i] = declassify(pk[i]) }
+}
+
+// The iteration of RFC 7748 §5.2: start from k = u = 9 and repeat (k, u) <- (X25519(k, u), k)
+// n times; out = k. The RFC publishes k after 1, 1000 and 1000000 iterations.
+export fun x25519_iter(out: &mut Array<Secret<U8>, 32>, n: U32) {
+  var k: Array<Secret<U8>, 32> = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  var u = k
+  for (i in 0u32 until n) {
+    var r: Array<Secret<U8>, 32> = [0u8; 32]
+    x25519(r, k, u)
+    u = k
+    k = r
+  }
+  out.copyFrom(k)
+}
+
+// ---- laws ----------------------------------------------------------------------------
+
+// Constant-time feSelect picks x when c is true and y when c is false.
+private fun feSelectCorrect(c: Bool, x0: U64, x1: U64, x2: U64, x3: U64,
+  y0: U64, y1: U64, y2: U64, y3: U64): Secret<Bool> {
+  val r = feSelect(c, [x0, x1, x2, x3], [y0, y1, y2, y3])
+  (r[0] == (if (c) { x0 } else { y0 })) &
+    (r[1] == (if (c) { x1 } else { y1 })) &
+    (r[2] == (if (c) { x2 } else { y2 })) &
+    (r[3] == (if (c) { x3 } else { y3 }))
+}
+
+law feSelect_spec(c: Bool, x0: U64, x1: U64, x2: U64, x3: U64,
+  y0: U64, y1: U64, y2: U64, y3: U64): feSelectCorrect(c, x0, x1, x2, x3, y0, y1, y2, y3)
+  proof by
+    simp
+    bv
+
+// feFold keeps its output strictly below 2^255 + 2^64 (hence below 2^256 - 38 for feSub)
+// for every carry c < 2^58.
+private fun feFoldBounded(r0: U64, r1: U64, r2: U64, r3: U64, c: U64): Secret<Bool> {
+  val f = feFold(r0, r1, r2, r3, c)
+  (f[3] < 0x8000000000000000u64) |
+    ((f[3] == 0x8000000000000000u64) & (f[2] == 0u64) & (f[1] == 0u64))
+}
+
+law feFold_bound(r0: U64, r1: U64, r2: U64, r3: U64, c: U64):
+  (c >= 0x0400000000000000u64) | feFoldBounded(r0, r1, r2, r3, c)
+  proof by
+    simp
+    bv
+
+// feCanon's second pass: for r < 2^255 + 19, testing bit 255 of r + 19 decides r >= p = 2^255 - 19
+// and selecting (r + 19) mod 2^255 when ge produces a canonical representative < p.
+private fun feCanonStepBelowP(r0: U64, r1: U64, r2: U64, r3: U64): Bool {
+  val validR = r3 < 0x8000000000000000u64 ||
+    (r3 == 0x8000000000000000u64 && r2 == 0u64 && r1 == 0u64 && r0 < 19u64)
+  val t0 = r0 +% 19u64
+  val j0 = t0 < r0
+  val t1 = r1 +% (if (j0) { 1u64 } else { 0u64 })
+  val j1 = j0 && t1 == 0u64
+  val t2 = r2 +% (if (j1) { 1u64 } else { 0u64 })
+  val j2 = j1 && t2 == 0u64
+  val t3 = r3 +% (if (j2) { 1u64 } else { 0u64 })
+  val ge = (t3 >> 63) == 1u64
+  val c0 = if (ge) { t0 } else { r0 }
+  val c1 = if (ge) { t1 } else { r1 }
+  val c2 = if (ge) { t2 } else { r2 }
+  val c3 = if (ge) { t3 & 0x7FFFFFFFFFFFFFFFu64 } else { r3 }
+  val topZero = c3 < 0x8000000000000000u64
+  val atOrAboveP = c3 == 0x7FFFFFFFFFFFFFFFu64 && c2 == 0xFFFFFFFFFFFFFFFFu64 &&
+    c1 == 0xFFFFFFFFFFFFFFFFu64 && c0 >= 0xFFFFFFFFFFFFFFEDu64
+  !validR || (topZero && !atOrAboveP)
+}
+
+law feCanon_step_lt_p(r0: U64, r1: U64, r2: U64, r3: U64): feCanonStepBelowP(r0, r1, r2, r3)
+  proof by bv
+
+// feCanon's first pass: folding bit 255 (2^255 = 19 mod p) yields r < 2^255 + 19.
+private fun feCanonFoldRange(a0: U64, a1: U64, a2: U64, a3: U64): Bool {
+  val q = a3 >> 63
+  val add0 = q *% 19u64
+  val r0 = a0 +% add0
+  val k0 = r0 < a0
+  val r1 = a1 +% (if (k0) { 1u64 } else { 0u64 })
+  val k1 = k0 && r1 == 0u64
+  val r2 = a2 +% (if (k1) { 1u64 } else { 0u64 })
+  val k2 = k1 && r2 == 0u64
+  val r3 = (a3 & 0x7FFFFFFFFFFFFFFFu64) +% (if (k2) { 1u64 } else { 0u64 })
+  r3 < 0x8000000000000000u64 ||
+    (r3 == 0x8000000000000000u64 && r2 == 0u64 && r1 == 0u64 && r0 < 19u64)
+}
+
+law feCanon_fold_range(a0: U64, a1: U64, a2: U64, a3: U64): feCanonFoldRange(a0, a1, a2, a3)
+  proof by bv

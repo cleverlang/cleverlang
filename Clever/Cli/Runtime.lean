@@ -14,7 +14,7 @@ compiler was built with:
     cc -O3 -I$(RT) out.c $(RT)/clever_cuda.c -lcuda -lnvrtc -lm -lpthread
 
 Lake does not track `include_str`: after editing a runtime or `lib/std` file, edit this
-comment too (rev 31) so the binary is rebuilt with it.
+comment too (rev 32) so the binary is rebuilt with it.
 -/
 
 namespace Clever.Cli.Runtime
@@ -36,32 +36,34 @@ def files : List (String × String) := [
   ("clever_metal.m", include_str "../../runtime/clever_metal.m"),
   ("clever_rt.mjs", include_str "../../runtime/clever_rt.mjs")]
 
-/-- `(file name, contents)` of package `std` (`lib/std`). -/
+/-- `(relative path, contents)` of package `std` (`lib/std`, directory modules under `src/`). -/
 def stdFiles : List (String × String) := [
-  ("algebra.clvr", include_str "../../lib/std/algebra.clvr"),
-  ("async.clvr", include_str "../../lib/std/async.clvr"),
-  ("base64.clvr", include_str "../../lib/std/base64.clvr"),
-  ("bignum.clvr", include_str "../../lib/std/bignum.clvr"),
   ("clever.toml", include_str "../../lib/std/clever.toml"),
-  ("collections.clvr", include_str "../../lib/std/collections.clvr"),
-  ("dma.clvr", include_str "../../lib/std/dma.clvr"),
-  ("floattext.clvr", include_str "../../lib/std/floattext.clvr"),
-  ("hash.clvr", include_str "../../lib/std/hash.clvr"),
-  ("hashmap.clvr", include_str "../../lib/std/hashmap.clvr"),
-  ("io.clvr", include_str "../../lib/std/io.clvr"),
-  ("json.clvr", include_str "../../lib/std/json.clvr"),
-  ("log.clvr", include_str "../../lib/std/log.clvr"),
-  ("math.clvr", include_str "../../lib/std/math.clvr"),
-  ("path.clvr", include_str "../../lib/std/path.clvr"),
-  ("strings.clvr", include_str "../../lib/std/strings.clvr"),
-  ("time.clvr", include_str "../../lib/std/time.clvr"),
-  ("unsafe_buf.clvr", include_str "../../lib/std/unsafe_buf.clvr")]
+  ("src/algebra.clvr", include_str "../../lib/std/src/algebra.clvr"),
+  ("src/std.clvr", include_str "../../lib/std/src/std.clvr"),
+  ("src/async/async.clvr", include_str "../../lib/std/src/async/async.clvr"),
+  ("src/base64/base64.clvr", include_str "../../lib/std/src/base64/base64.clvr"),
+  ("src/collections/collections.clvr", include_str "../../lib/std/src/collections/collections.clvr"),
+  ("src/collections/hashmap.clvr", include_str "../../lib/std/src/collections/hashmap.clvr"),
+  ("src/hash/hash.clvr", include_str "../../lib/std/src/hash/hash.clvr"),
+  ("src/io/io.clvr", include_str "../../lib/std/src/io/io.clvr"),
+  ("src/json/json.clvr", include_str "../../lib/std/src/json/json.clvr"),
+  ("src/log/log.clvr", include_str "../../lib/std/src/log/log.clvr"),
+  ("src/math/bignum.clvr", include_str "../../lib/std/src/math/bignum.clvr"),
+  ("src/math/floattext.clvr", include_str "../../lib/std/src/math/floattext.clvr"),
+  ("src/math/math.clvr", include_str "../../lib/std/src/math/math.clvr"),
+  ("src/mem/dma.clvr", include_str "../../lib/std/src/mem/dma.clvr"),
+  ("src/mem/unsafe_buf.clvr", include_str "../../lib/std/src/mem/unsafe_buf.clvr"),
+  ("src/path/path.clvr", include_str "../../lib/std/src/path/path.clvr"),
+  ("src/strings/strings.clvr", include_str "../../lib/std/src/strings/strings.clvr"),
+  ("src/time/time.clvr", include_str "../../lib/std/src/time/time.clvr")]
 
 def run (dir : String) : IO UInt32 := do
   try
     IO.FS.createDirAll (System.FilePath.mk dir / "std")
     for (name, text) in files ++ stdFiles.map fun (n, t) => ("std/" ++ n, t) do
       let path := System.FilePath.mk dir / name
+      if let some p := path.parent then IO.FS.createDirAll p
       -- unchanged files keep their time stamps, so builds that depend on them stay fresh
       let old ← if ← path.pathExists then IO.FS.readFile path else pure ""
       if old != text then IO.FS.writeFile path text

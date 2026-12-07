@@ -5,8 +5,8 @@ each with and without the scheduler, in one alternating run.
 Builds (all `clever c` + clang -O3, linked into bench/crypto/x25519/driver.c):
   hand+sched       tests/sched/x25519_hand.clvr
   hand             tests/sched/x25519_hand.clvr, --opt-off sched
-  textbook+sched   lib/crypto/x25519.clvr
-  textbook         lib/crypto/x25519.clvr, --opt-off sched
+  textbook+sched   lib/crypto/src/ec/x25519.clvr
+  textbook         lib/crypto/src/ec/x25519.clvr, --opt-off sched
 
 Fresh processes, order alternating and reversed every other round, one discarded warm-up
 round; medians and the median of paired ratios. All four must print the RFC 7748 value
@@ -29,8 +29,8 @@ RFC_1000 = "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
 BUILDS = [
     ("hand+sched", "tests/sched/x25519_hand.clvr", []),
     ("hand", "tests/sched/x25519_hand.clvr", ["--opt-off", "sched"]),
-    ("textbook+sched", "lib/crypto/x25519.clvr", []),
-    ("textbook", "lib/crypto/x25519.clvr", ["--opt-off", "sched"]),
+    ("textbook+sched", "lib/crypto/src/ec/x25519.clvr", []),
+    ("textbook", "lib/crypto/src/ec/x25519.clvr", ["--opt-off", "sched"]),
 ]
 PAIRS = [("textbook+sched", "hand+sched"), ("textbook+sched", "hand"),
          ("textbook", "hand"), ("hand+sched", "hand"), ("textbook+sched", "textbook")]

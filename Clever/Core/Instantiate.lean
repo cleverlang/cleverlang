@@ -96,12 +96,12 @@ partial def renameTy (env : Env) : TypeExpr → M TypeExpr
     | some t => pure t
     | none => pure (.named p q)
   | .array p e l => return .array p (← renameTy env e) (← renameLen env l)
-  | .app p n as => return .app p n (← as.mapM (renameTy env))
+  | .app p n as => return .app p (← env.dotted p n) (← as.mapM (renameTy env))
   | .intArg p v => pure (.intArg p v)
   | .tuple p ts => return .tuple p (← ts.mapM (renameTy env))
   | .optional p t => return .optional p (← renameTy env t)
-  | .fn p ps r o =>
-    return .fn p (← ps.mapM fun (m, t) => do pure (m, ← renameTy env t)) (← renameTy env r) o
+  | .fn p ps r o hr =>
+    return .fn p (← ps.mapM fun (m, t) => do pure (m, ← renameTy env t)) (← renameTy env r) o hr
 
 /-- A qualified variant name `E.V` in a pattern: the enum name is qualified (SPEC-v3 §1). -/
 def renameQual (env : Env) (q : String) : String :=
@@ -160,7 +160,7 @@ partial def renameE (env : Env) : Expr → M Expr
     let inner := env.bind (idx :: srcs.map (·.name))
     return .parReduce p g (← gr.mapM (renameE env)) idx srcs' (← renameE inner body)
   | .lambda p ps body => do
-    let inner := env.bind ((ps.map (·.map (·.2))).getD ["it"])
+    let inner := env.bind ("this" :: (ps.map (·.map (·.2))).getD ["it"])
     return .lambda p ps (← renameSs inner body)
   | e => pure e
 
@@ -418,6 +418,6 @@ def run (prog : Program) : Except String Program := do
         if let .typeAlias .. := md then continue
         out := out.push (← renameDecl env md)
     | d => out := out.push (← renameDecl top d)
-  return ⟨out.toList⟩
+  return { prog with decls := out.toList }
 
 end Clever.Core.Instantiate

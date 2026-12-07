@@ -37,9 +37,9 @@ build() {  # build <c|wasm> <src>
 }
 export -f build
 JOBS=${CLEVER_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
-for src in lib/crypto/*.clvr; do printf '%s\0%s\0' c "$src" wasm "$src"; done \
-  | CLEVER="$CLEVER" OUT="$OUT" xargs -0 -n 2 -P "$JOBS" bash -c 'build "$0" "$1"' || bad=1
-for src in lib/crypto/*.clvr; do
+for src in lib/crypto/src/*/*.clvr; do printf '%s\0%s\0' c "$src" wasm "$src"; done \
+  | CLEVER="$CLEVER" OUT="$OUT" xargs -0 -n 2 -P"$JOBS" bash -c 'build "$0" "$1"' || bad=1
+for src in lib/crypto/src/*/*.clvr; do
   name=$(basename "$src" .clvr)
   for t in c wasm; do
     [[ -f $OUT/$name.$t.txt ]] && golden "$name.$t.txt" "$OUT/$name.$t.txt"
@@ -76,7 +76,7 @@ done
 echo "golden trust reports: $n compared"
 
 # environment rows
-"$CLEVER" wasm lib/crypto/sha256.clvr -o "$OUT/env.wasm" --trust-report "$OUT/env.txt" 2> "$OUT/env.log"
+"$CLEVER" wasm lib/crypto/src/hash/sha256.clvr -o "$OUT/env.wasm" --trust-report "$OUT/env.txt" 2> "$OUT/env.log"
 want_size=$(python3 tests/trust/wasm_code_size.py "$OUT/env.wasm")
 grep -q "^size  *wasm code section  *$want_size B$" "$OUT/env.txt" \
   || { echo "size row: expected $want_size B (tests/trust/wasm_code_size.py)"; grep '^size' "$OUT/env.txt" || true; bad=1; }

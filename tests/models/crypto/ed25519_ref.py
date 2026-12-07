@@ -259,7 +259,7 @@ def vcall(pk, sig, msg, ok):
 
 
 def hcall(msg):
-    return f">>> sha512 {arr(bytes(64))} {arr(msg)}\n()\nout = {show(hashlib.sha512(msg).digest())}"
+    return f">>> ed25519Sha512 {arr(bytes(64))} {arr(msg)}\n()\nout = {show(hashlib.sha512(msg).digest())}"
 
 
 def rcall(x):

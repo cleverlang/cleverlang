@@ -1,0 +1,395 @@
+package std
+
+import self.strings.byteFindTo
+import self.time.{DateTime, dateTimeOfUnix}
+
+// Buffered I/O (SPEC-v3 §17.12) over the standard capabilities of Clever/Prelude/io.clvr.
+// `Read` and `Write` are the byte streams: a file of `Fs` (`h` its handle), a connection of
+// `Net` (`h` the connection), standard input `In` and an output stream `Out` (`h` unused), and
+// `MemStream`, a stream in memory. `BufReader` reads lines, delimited records, exact counts
+// and everything up to the end through a buffer; `BufWriter` collects small writes and hands
+// them on in large ones; `writeAll` loops over short writes. Both keep only numbers and their
+// buffer: the stream is an argument of every call (`r.readLine(fs, line)`), since a
+// capability cannot be stored in a record. Every loop is bounded (by the stream's end or by
+// a budget of 2^64 - 1 steps), so the functions are in the logic fragment and laws can state
+// what they do over a `MemStream` (tested; proofs over run-time-bounded loops wait for loop
+// invariants, SPEC-v3 §9.7).
+
+// A byte stream that can be read: up to `buf.len` bytes of stream `h` into `buf`, how many
+// (0 at the end of the stream, `fsFail` on an error, `netAgain` when a non-blocking stream has
+// nothing now).
+trait Read {
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64
+}
+
+// A byte stream that can be written: how many bytes of `src` went to stream `h` (`fsFail` on
+// an error, `netAgain` when a non-blocking stream takes nothing now); fewer than `src.len` is
+// a short write.
+trait Write {
+  fun writeSome(&mut this, h: U64, src: &Bytes): U64
+}
+
+impl Read for Fs {
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.read(h, buf)
+}
+impl Write for Fs {
+  fun writeSome(&mut this, h: U64, src: &Bytes): U64 = this.write(h, src)
+}
+impl Read for Net {
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.recv(h, buf)
+}
+impl Write for Net {
+  fun writeSome(&mut this, h: U64, src: &Bytes): U64 = this.send(h, src)
+}
+impl Read for In {
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 = this.read(buf)
+}
+impl Write for Out {
+  fun writeSome(&mut this, h: U64, src: &Bytes): U64 {
+    this.write(src)
+    src.len
+  }
+}
+
+// The value of environment variable `name` as a string: null when it is not set or not
+// UTF-8 (`io.args.envString("HOME")`; the bytes are `io.args.env(b"HOME")`).
+fun Args.envString(&this, name: &String): String? {
+  val b = this.env(name.utf8)
+  if (b == null) { return null }
+  String.fromUtf8(b)
+}
+
+// The calendar time (UTC) of a wall-clock reading in nanoseconds since the Unix epoch
+// (`Clock.wallNow`, `Fs.mtime`).
+fun dateTimeOfNanos(ns: U64): DateTime =
+  dateTimeOfUnix((ns / 1000000000u64).truncI64(), (ns % 1000000000u64).truncU32())
+
+// The current calendar time (UTC) from the wall clock.
+fun Clock.wallDateTime(&mut this): DateTime = dateTimeOfNanos(this.wallNow())
+
+// ---- a stream in memory -------------------------------------------------------------------
+
+// Bytes as a stream: reads start at `pos` and take at most `chunk` bytes each (0: no limit),
+// so short reads can be tested; writes put bytes at `pos` (overwriting, then growing) and
+// take at most `chunk` each.
+data MemStream(val bytes: Bytes, val pos: U64, val chunk: U64)
+
+fun memStream(b: &Bytes, chunk: U64): MemStream {
+  var c = Bytes()
+  c.append(b)
+  MemStream(c, 0u64, chunk)
+}
+
+impl Read for MemStream {
+  fun readSome(&mut this, h: U64, buf: &mut Bytes): U64 {
+    var n = this.bytes.len - this.pos
+    if (n > buf.len) { n = buf.len }
+    if (this.chunk > 0u64 && n > this.chunk) { n = this.chunk }
+    buf.sub(0u64, n).copyFrom(this.bytes.sub(this.pos, n))
+    this = this.copy(pos = this.pos + n)
+    n
+  }
+}
+
+impl Write for MemStream {
+  fun writeSome(&mut this, h: U64, src: &Bytes): U64 {
+    var n = src.len
+    if (this.chunk > 0u64 && n > this.chunk) { n = this.chunk }
+    val pos = this.pos
+    val available = if (pos < this.bytes.len) { this.bytes.len - pos } else { 0u64 }
+    val k = if (n < available) { n } else { available }
+    if (k > 0u64) { this.bytes.sub(pos, k).copyFrom(src.sub(0u64, k)) }
+    if (k < n) { this.bytes.append(src.sub(k, n - k)) }
+    this = this.copy(pos = pos + n)
+    n
+  }
+}
+
+// ---- writing everything -------------------------------------------------------------------
+
+// All of `src` to stream `h`, a write after each short one: how many bytes went (`src.len`,
+// or fewer when the stream failed or, non-blocking, took nothing: then the rest is the
+// caller's to send once the stream is writable again).
+fun <W: Write> writeAll(dst: &mut W, h: U64, src: &Bytes): U64 {
+  var put = 0u64
+  var go = true
+  while (go && put < src.len) decreases (src.len - put) {
+    val n = dst.writeSome(h, src.sub(put, src.len - put))
+    if (n == 0u64 || n > src.len - put) { go = false } else { put = put + n }
+  }
+  put
+}
+
+// ---- buffered reading ---------------------------------------------------------------------
+
+// A buffer over stream `h`: the bytes [start, end) of `buf` were read and not yet taken.
+data BufReader(val h: U64, val buf: Bytes, val start: U64, val end: U64)
+
+// a reader of stream `h` with an 8 KiB buffer
+fun bufReader(h: U64): BufReader = BufReader(h, Bytes.zeros(8192u64), 0u64, 0u64)
+// with a buffer of `cap` bytes (at least 1)
+fun bufReaderWith(h: U64, cap: U64): BufReader =
+  BufReader(h, Bytes.zeros(if (cap == 0u64) { 1u64 } else { cap }), 0u64, 0u64)
+
+// how many bytes are buffered
+fun BufReader.buffered(&this): U64 = this.end - this.start
+
+// the steps a loop of the reader may take: the loops end at the stream's end, this keeps
+// them total (2^64 - 1 reads are never reached)
+const ioBudget: U64 = 18446744073709551615u64
+
+// an empty buffer refilled from the stream: what `readSome` answered
+fun <R: Read> BufReader.refill(&mut this, src: &mut R): U64 {
+  val h = this.h
+  val n = src.readSome(h, this.buf)
+  val got = if (n > this.buf.len) { 0u64 } else { n }
+  this = this.copy(start = 0u64, end = got)
+  n
+}
+
+// Up to `buf.len` bytes into `buf`: buffered ones first, else one read of the stream (into
+// `buf` directly when it is at least as large as the buffer). How many, 0 at the end,
+// `fsFail` / `netAgain` as the stream answered.
+fun <R: Read> BufReader.read(&mut this, src: &mut R, buf: &mut Bytes): U64 {
+  if (this.start == this.end) {
+    if (buf.len >= this.buf.len) { return src.readSome(this.h, buf) }
+    val n = this.refill(src)
+    if (n == 0u64 || n > this.buf.len) { return n }
+  }
+  var k = this.end - this.start
+  if (k > buf.len) { k = buf.len }
+  buf.sub(0u64, k).copyFrom(this.buf.sub(this.start, k))
+  this = this.copy(start = this.start + k)
+  k
+}
+
+// Bytes appended to `out` up to and including the first `delim`, or up to the end of the
+// stream: how many (0 at the end). `fsFail` or `netAgain` when the stream answered that
+// before `delim`; the bytes taken so far are in `out` then, and a later call goes on.
+fun <R: Read> BufReader.readUntil(&mut this, src: &mut R, delim: U8, out: &mut Buf<U8>): U64 {
+  var total = 0u64
+  var steps = ioBudget
+  while (steps > 0u64) decreases (steps) {
+    steps = steps - 1u64
+    if (this.start == this.end) {
+      val n = this.refill(src)
+      if (n == 0u64) { return total }
+      if (n > this.buf.len) { return n }
+    }
+    val start = this.start
+    val end = this.end
+    val hit = byteFindTo(this.buf, delim, start, end)
+    val found = hit < end
+    val i = if (found) { hit + 1u64 } else { end }
+    out.append(this.buf.sub(start, i - start))
+    total = total + (i - start)
+    this = this.copy(start = i)
+    if (found) { return total }
+  }
+  total
+}
+
+// A line appended to `out`, with its `\n` (the last line may have none): how many bytes, 0 at
+// the end of the stream; as `readUntil`.
+fun <R: Read> BufReader.readLine(&mut this, src: &mut R, out: &mut Buf<U8>): U64 =
+  this.readUntil(src, 10u8, out)
+
+// Exactly `n` bytes appended to `out`: `n`, or fewer when the stream ended first; `fsFail` /
+// `netAgain` as `readUntil`.
+fun <R: Read> BufReader.readExact(&mut this, src: &mut R, out: &mut Buf<U8>, n: U64): U64 {
+  var total = 0u64
+  while (total < n) decreases (n - total) {
+    if (this.start == this.end) {
+      val r = this.refill(src)
+      if (r == 0u64) { return total }
+      if (r > this.buf.len) { return r }
+    }
+    var k = this.end - this.start
+    if (k > n - total) { k = n - total }
+    out.append(this.buf.sub(this.start, k))
+    this = this.copy(start = this.start + k)
+    total = total + k
+  }
+  total
+}
+
+// Everything up to the end of the stream appended to `out`: how many bytes; `fsFail` /
+// `netAgain` as `readUntil`.
+fun <R: Read> BufReader.readAll(&mut this, src: &mut R, out: &mut Buf<U8>): U64 {
+  var total = 0u64
+  var steps = ioBudget
+  while (steps > 0u64) decreases (steps) {
+    steps = steps - 1u64
+    if (this.start == this.end) {
+      val r = this.refill(src)
+      if (r == 0u64) { return total }
+      if (r > this.buf.len) { return r }
+    }
+    out.append(this.buf.sub(this.start, this.end - this.start))
+    total = total + (this.end - this.start)
+    this = this.copy(start = this.end)
+  }
+  total
+}
+
+// ---- buffered writing ---------------------------------------------------------------------
+
+// Bytes for stream `h` collected in `buf` until `cap` of them are there.
+data BufWriter(val h: U64, val buf: Bytes, val cap: U64)
+
+// a writer to stream `h` with an 8 KiB buffer
+fun bufWriter(h: U64): BufWriter = bufWriterWith(h, 8192u64)
+// with a buffer of `cap` bytes (at least 1)
+fun bufWriterWith(h: U64, cap: U64): BufWriter {
+  val limit = if (cap == 0u64) { 1u64 } else { cap }
+  val reserve = if (limit > 65536u64) { 65536u64 } else { limit }
+  BufWriter(h, Bytes.withCapacity(reserve), limit)
+}
+
+fun BufWriter.buffered(&this): U64 = this.buf.len
+
+// The buffered bytes written to the stream (`writeAll`): 0 when all went, else `fsFail`, and
+// the bytes that did not go stay buffered.
+fun <W: Write> BufWriter.flush(&mut this, dst: &mut W): U64 {
+  val n = writeAll(dst, this.h, this.buf)
+  if (n == this.buf.len) {
+    this.buf.clear()
+    return 0u64
+  }
+  if (n > 0u64) {
+    var rest = Bytes()
+    rest.append(this.buf.sub(n, this.buf.len - n))
+    this = this.copy(buf = rest)
+  }
+  fsFail
+}
+
+// `src` for the stream: buffered, after a flush when it does not fit; written directly when
+// it is at least as large as the buffer. `src.len`, or `fsFail` when a flush or the direct
+// write failed (what was not written stays buffered).
+fun <W: Write> BufWriter.write(&mut this, dst: &mut W, src: &Bytes): U64 {
+  if (this.buf.len + src.len > this.cap) {
+    if (this.flush(dst) != 0u64) { return fsFail }
+  }
+  if (src.len >= this.cap) {
+    val n = writeAll(dst, this.h, src)
+    if (n == src.len) { return n }
+    this.buf.append(src.sub(n, src.len - n))
+    return fsFail
+  }
+  this.buf.append(src)
+  src.len
+}
+
+// ---- laws ---------------------------------------------------------------------------------
+
+// Over a `MemStream` of `bs` that answers at most `chunk` bytes per read or write (0: no
+// limit), with a buffer of `cap` bytes; tested by `clever test` (tests/std/run.sh) and at
+// chosen inputs by tests/cases/std_io_buf.clvr.
+
+// the lines read one by one, put back together, are the stream
+law io_lines_concat(bs: Bytes, chunk: U8, cap: U8): ioLinesConcat(bs, chunk.toU64(), cap.toU64())
+// `n` exact bytes, then the rest, are the stream
+law io_exact_rest(bs: Bytes, n: U8, chunk: U8, cap: U8): ioExactRest(
+  bs,
+  n.toU64(),
+  chunk.toU64(),
+  cap.toU64()
+)
+// buffered writes of `bs` in pieces of `piece` bytes, then a flush, leave exactly `bs`
+law io_writer_concat(bs: Bytes, piece: U8, chunk: U8, cap: U8): ioWriterConcat(
+  bs,
+  piece.toU64(),
+  chunk.toU64(),
+  cap.toU64()
+)
+// `writeAll` writes everything to a stream with short writes
+law io_write_all(bs: Bytes, chunk: U8): ioWriteAll(bs, chunk.toU64())
+// the line law where lines are short and many: bytes from `seed`, small chunks and buffers
+law io_lines_seeded(seed: U64, chunk: U8, cap: U8): ioLinesConcat(
+  ioBytesOfSeed(seed),
+  (chunk % 5u8).toU64(),
+  (cap % 7u8).toU64()
+)
+
+law io_mem_overwrite_ref(input: Bytes, src: Bytes, pos: U8, chunk: U8):
+  ioMemOverwriteAsRef(input, src, pos.toU64(), chunk.toU64())
+
+private fun ioMemOverwriteAsRef(input: &Bytes, src: &Bytes, pos: U64, chunk: U64): Bool {
+  val start = if (pos < input.len) { pos } else { input.len }
+  var expected = input.sub(0u64, input.len).toBuf()
+  val n = if (chunk > 0u64 && chunk < src.len) { chunk } else { src.len }
+  for (i in 0u64 until n) {
+    val off = start + i
+    if (off < expected.len) { expected[off] = src[i] } else { expected.push(src[i]) }
+  }
+  var stream = MemStream(input.sub(0u64, input.len).toBuf(), start, chunk)
+  val written = stream.writeSome(0u64, src)
+  written == n && stream.pos == start + n && stream.bytes == expected
+}
+
+// `seed % 23` bytes, each a line break or `x` by a bit of `seed / 23`
+fun ioBytesOfSeed(seed: U64): Bytes {
+  var b = Bytes()
+  var c = seed / 23u64
+  for (i in 0u64 until seed % 23u64) {
+    b.push(if (c % 2u64 == 0u64) { 120u8 } else { 10u8 })
+    c = c / 2u64
+  }
+  b
+}
+
+fun ioLinesConcat(bs: &Bytes, chunk: U64, cap: U64): Bool {
+  var s = memStream(bs, chunk)
+  var r = bufReaderWith(0u64, cap)
+  var all = Bytes()
+  var ok = true
+  var go = true
+  var lines = 0u64
+  while (go) decreases (bs.len + 1u64 - lines) {
+    var line = Bytes()
+    val n = r.readLine(s, line)
+    if (n == 0u64) { go = false } else {
+      // a line ends with its only `\n`, unless it is the last one
+      for (i in 0u64 until line.len) {
+        if (line[i] == 10u8 && i + 1u64 != line.len) { ok = false }
+      }
+      if (n != line.len) { ok = false }
+      all.append(line)
+      lines = lines + 1u64
+      if (lines > bs.len) { go = false }
+    }
+  }
+  ok && all == bs
+}
+
+fun ioExactRest(bs: &Bytes, n: U64, chunk: U64, cap: U64): Bool {
+  var s = memStream(bs, chunk)
+  var r = bufReaderWith(0u64, cap)
+  var out = Bytes()
+  val got = r.readExact(s, out, n)
+  val want = if (n < bs.len) { n } else { bs.len }
+  val first = got == want && out.len == want
+  val rest = r.readAll(s, out)
+  first && rest == bs.len - want && out == bs
+}
+
+fun ioWriterConcat(bs: &Bytes, piece: U64, chunk: U64, cap: U64): Bool {
+  var s = memStream(b"", chunk)
+  var w = bufWriterWith(0u64, cap)
+  val p = if (piece == 0u64) { 1u64 } else { piece }
+  var off = 0u64
+  var ok = true
+  while (off < bs.len) decreases (bs.len - off) {
+    var k = bs.len - off
+    if (k > p) { k = p }
+    if (w.write(s, bs.sub(off, k)) != k) { ok = false }
+    off = off + k
+  }
+  ok && w.flush(s) == 0u64 && w.buffered() == 0u64 && s.bytes == bs
+}
+
+fun ioWriteAll(bs: &Bytes, chunk: U64): Bool {
+  var s = memStream(b"", chunk)
+  writeAll(s, 0u64, bs) == bs.len && s.bytes == bs
+}

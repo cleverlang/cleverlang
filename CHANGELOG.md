@@ -8,6 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-06
+
+Modular `std` and `crypto` libraries under `src/` directory modules (`SPEC-v3 §8.10`), directory-module support in the self-hosted `cleverc` compiler, `cleverc.wasm`, `clever-pkg`, and `clever-registry`, and a cross-module trait-bound resolution fix.
+
+### Libraries
+- **Modular `lib/std` (`src/`):** Reorganized the standard library into directory modules under `lib/std/src/`: root `algebra.clvr` (`Monoid`) + `std.clvr` (`public import` re-exports for backwards compatibility with `0.1.x` packages), and 12 submodules: `std.async`, `std.base64`, `std.collections`, `std.hash`, `std.io`, `std.json`, `std.log`, `std.math` (`math`, `floattext`, `bignum`), `std.mem` (`dma`, `unsafe_buf`), `std.path`, `std.strings`, and `std.time`.
+- **Grouped modular `lib/crypto` (`src/`):** Reorganized `lib/crypto` into 6 domain module groups under `lib/crypto/src/`: `crypto.hash`, `crypto.aead`, `crypto.field`, `crypto.ec`, `crypto.pq`, and `crypto.zk`, with root `crypto.clvr` re-exports. Renamed `ed25519`'s private `sha512` test export to `ed25519Sha512` to avoid a cross-module C export collision with `crypto.hash.sha512`.
+
+### Compiler & Toolchain
+- **Cross-module trait bounds & supertraits (`Clever/Pkg/Resolve.lean`):** Fixed `Resolve` to resolve trait names in `impl` type-parameter bounds (`impl <K: Eq + Hash> ...`) and `trait` supertraits across package modules.
+- **Self-hosted `cleverc` & `cleverc.wasm` directory modules:** Implemented `SPEC-v3 §8.10` `src/` directory modules, `public import` transitive re-exports, `self`, `as` aliases, recursive `contentHash`, `test "..."` skipping, and virtual-FS subdirectory traversal in `cleverc.wasm`.
+- **Packaging & runtime export:** Updated `Clever/Cli/Runtime.lean` (`clever runtime`) and `tools/release/pack.sh` (including recursive `pkghash`) to embed and package `lib/std/src/**`.
+- **Tests:** Fixed `tests/io/sys.sh` redirecting `< /dev/null` on `sysfs links` so `tests/io/main.mjs` never blocks on interactive stdin; migrated `cleverlang` tests and examples to explicit `std.<mod>` / `crypto.<group>` imports.
+
 ## [0.2.0] — 2026-12-06
 
 Directory modules (`src/`) and in-source tests (`test "..."`), runtime AES/carry-less CPU dispatch for portable builds, static Linux cross-compilation (`--platform`), side-by-side toolchain management (`clever toolchain`) with native `clever-pkg`, bulk confined filesystem scanning, and kernel/wasm/formatter fixes.

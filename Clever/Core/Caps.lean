@@ -49,7 +49,7 @@ def desugar (p : Syntax.Program) : Except String Syntax.Program := do
           Syntax.Decl.func { f with name := dd.name ++ "$" ++ f.name }
         out := out.push (.data { dd with fields := md.fields, capMembers := [] }) ++ members.toArray
     | _ => out := out.push d
-  pure { decls := out.toList }
+  pure { p with decls := out.toList }
 
 /-! ## Core: substitution of the model -/
 

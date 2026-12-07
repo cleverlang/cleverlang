@@ -255,7 +255,7 @@ def expect_lines(alg):
 
 def check_consts(alg):
     """The K and IV tables in the .clvr source are the ones FIPS 180-4 defines."""
-    src = open(os.path.join(ROOT, "lib", "crypto", alg.name + ".clvr")).read()
+    src = open(os.path.join(ROOT, "lib", "crypto", "src", "hash", alg.name + ".clvr")).read()
     ok = True
     for cname, want in (("K", alg.k), ("IV", alg.iv)):
         m = re.search(r"const %s: Array<U%d, %d> = \[(.*?)\]" % (cname, alg.w, len(want)), src, re.S)

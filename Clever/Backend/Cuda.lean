@@ -1608,8 +1608,17 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
         emit s!"{ind}__syncthreads();"
       emit s!"{ind}l{d} = m{d};"
     else
-      if size > 0 then
-        emit s!"{ind}for (clv_u32 clv_i = 0u; clv_i < {n}u; clv_i++) m{d}[clv_i] = 0;"
+      -- `m{d}` is zero-initialized (`= {}`) at function entry, so re-zeroing is only
+      -- needed when the `.alloca` sits inside a loop and can execute multiple times.
+      let inLoop := frames.any fun
+        | .loop _ | .merged _ _ => true
+        | .block _ => false
+      if size > 0 && inLoop then
+        if n ≤ 8 then
+          let zs := (List.range n).map fun i => s!"m{d}[{i}] = 0;"
+          emit (ind ++ " ".intercalate zs)
+        else
+          emit s!"{ind}for (clv_u32 clv_i = 0u; clv_i < {n}u; clv_i++) m{d}[clv_i] = 0;"
       emit s!"{ind}l{d} = m{d};"
   | .dataAddr d seg =>
     let e := fc.elems.getD (.data seg) 1
@@ -1913,8 +1922,16 @@ def printInstance (pfx : String) (pos : Pos) (what : String) (m : Module)
         emit s!"  __shared__ {elemTy e} m{d}[{max 1 (size / e)}];"
       else
         emit s!"  {elemTy e} m{d}[{max 1 (size / e)}] = \{};"
-  let (_, uses) := labelsOf f.body
-  unless uses.isEmpty do emit "  clv_u32 clv_br = 0u;"
+  let rec needsBr : List Inst → Bool
+    | [] => false
+    | i :: rest =>
+      (match i with
+        | .block l [.loop lp b] => !(escaping [l, lp] b).isEmpty || needsBr b
+        | .block l b => !(escaping [l] b).isEmpty || needsBr b
+        | .loop l b => !(escaping [l] b).isEmpty || needsBr b
+        | .ite _ t e => needsBr t || needsBr e
+        | _ => false) || needsBr rest
+  if needsBr f.body then emit "  clv_u32 clv_br = 0u;"
   insts fc [] "  " f.body
   let falls := match f.body.getLast? with
     | some (.ret _) => false

@@ -147,8 +147,8 @@ for ref in tests/models/crypto/*_ref.py; do
 done
 # the constant tables of ed25519.clvr are the ones the Python model computes
 python3 tests/models/crypto/ed25519_ref.py consts \
-  | diff -q - <(sed -n '/^\/\/ BEGIN CONSTANTS/,/^\/\/ END CONSTANTS$/p' lib/crypto/ed25519.clvr) >/dev/null \
-  || { echo "the CONSTANTS block of lib/crypto/ed25519.clvr is out of date (tests/models/crypto/ed25519_ref.py consts)"; exit 1; }
+  | diff -q - <(sed -n '/^\/\/ BEGIN CONSTANTS/,/^\/\/ END CONSTANTS$/p' lib/crypto/src/ec/ed25519.clvr) >/dev/null \
+  || { echo "the CONSTANTS block of lib/crypto/src/ec/ed25519.clvr is out of date (tests/models/crypto/ed25519_ref.py consts)"; exit 1; }
 # the K and IV tables of sha256.clvr and sha512.clvr are the FIPS 180-4 ones
 python3 tests/models/crypto/sha256_ref.py consts && python3 tests/models/crypto/sha512_ref.py consts || exit 1
 # the IV and SIGMA tables of blake2b.clvr are RFC 7693's
@@ -341,7 +341,7 @@ inputs: tests/sandbox/ Clever/Backend/Sandbox.lean runtime/clever_io.c
 tests/sandbox/run.sh
 
 @@ generic code shares borrowed heap values: keyList, toBuf, lambdas, ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.13)
-inputs: tests/heap/ tests/cases/heap_generic_borrow_share.clvr Clever/Core/Mono.lean lib/std/hashmap.clvr
+inputs: tests/heap/ tests/cases/heap_generic_borrow_share.clvr Clever/Core/Mono.lean lib/std/src/collections/hashmap.clvr
 tests/heap/borrow_share/run.sh
 
 @@ C and Rust call Clever: clever header, clever rust (SPEC-v3 §4.8)
@@ -349,7 +349,7 @@ inputs: tests/interop/ tests/heap/
 tests/interop/run.sh
 
 @@ main(io: Io): interpreter, native and wasm hosts, the end-to-end example (SPEC-v3 §4.5)
-inputs: tests/io/ runtime/clever_io.c Clever/Prelude/io.clvr lib/std/io.clvr lib/std/log.clvr lib/std/path.clvr
+inputs: tests/io/ runtime/clever_io.c Clever/Prelude/io.clvr lib/std/src/io/io.clvr lib/std/src/log/log.clvr lib/std/src/path/path.clvr
 tests/io/run.sh
 
 @@ mapped files: every host and sanitizer build (SPEC-v3 §4.13, tests/io/mapfile.sh)
@@ -364,12 +364,12 @@ tests/sim/run.sh
 
 @@ async runtime: extern models, non-blocking Net and Fs, 1,024 TCP connections, ASan/UBSan/TSan (tests/io/async_runtime.sh)
 tier: full
-inputs: tests/io/ tests/caps/extern_models_host.clvr runtime/ Clever/Prelude/io.clvr lib/std/async.clvr
+inputs: tests/io/ tests/caps/extern_models_host.clvr runtime/ Clever/Prelude/io.clvr lib/std/src/async/async.clvr
 bash tests/io/async_runtime.sh
 
 @@ freestanding C and drivers: no libc, no heap, no traps, MMIO laws, device emulators (tests/drivers)
 tier: full
-inputs: tests/drivers/ examples/drivers/ Clever/Prelude/mmio.clvr lib/std/dma.clvr Clever/Backend/C.lean
+inputs: tests/drivers/ examples/drivers/ Clever/Prelude/mmio.clvr lib/std/src/mem/dma.clvr Clever/Backend/C.lean
 bash tests/drivers/run.sh
 
 @@ thread runtime: par for, nested fork-join, work stealing, TSan (SPEC-v1 §10.7, SPEC-v3 §10.9)
@@ -429,7 +429,7 @@ tests/std/run.sh
 
 @@ standard library proofs: clever prove of hash.clvr and hashmap.clvr (SPEC-v3 §17.11)
 tier: full
-inputs: lib/std/hash.clvr lib/std/hashmap.clvr tests/std/run.sh Clever/Proof/
+inputs: lib/std/src/hash/hash.clvr lib/std/src/collections/hashmap.clvr tests/std/run.sh Clever/Proof/
 tests/std/run.sh --proofs
 
 @@ scoreboard rows: every bench/scoreboard.py row names an existing export (docs/perf/SCOREBOARD.md)

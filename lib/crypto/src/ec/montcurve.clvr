@@ -1,0 +1,114 @@
+package crypto
+
+import self.field.MontField
+
+// Montgomery curves B v^2 = u^3 + A u^2 + u over a field F and their x-only scalar
+// multiplication, the Montgomery ladder of RFC 7748 §5: `module MontgomeryLadder(F, A24,
+// BITS)` with A24 = (A - 2) / 4 (plain integer, F.W limbs) and BITS the number of scalar
+// bits the ladder walks (255 for X25519, 448 for X448). SPEC-v3 §16.4. Instances:
+// X448 and a generic X25519 (lib/crypto/x448.clvr), against RFC 7748's vectors.
+//
+// Constant time in the scalar and the point: every step does the same field operations and
+// swaps by `F.choose` (masks, no branch); `F.inv` is safegcd, constant time. The scalar is
+// taken as it is: clamping belongs to the protocol (the instance's file).
+//
+// Encodings are RFC 7748 §5's: u little-endian in ENC = F.BYTES bytes, bits above F.BITS
+// ignored ("implementations MUST mask the most significant bit" when F.BITS is not a
+// multiple of 8), values at or above p accepted and reduced.
+
+// Constant-time scalar bit extraction and top-byte masking helpers for Montgomery ladders
+// (RFC 7748 §5, SPEC-v1 §9).
+inline fun montLadderBitSecret(byte: Secret<U8>, bit: U32): Secret<Bool> =
+  ((byte.toU64() >> bit.toU64()) & 1u64) == 1u64
+
+inline fun montMaskByteSecret(byte: Secret<U8>, keep: U32): Secret<U64> =
+  byte.toU64() & ((1u64 << keep.toU64()) -% 1u64)
+
+module MontgomeryLadder(F: MontField, A24: Array<U64, F.W>, BITS: U32) {
+  const ENC: U32 = F.BYTES
+  const A24M: Array<U64, F.W> = F.cmont(A24)
+
+  // RFC 7748 decodeUCoordinate: little-endian, the bits above F.BITS masked, reduced
+  // mod p (to Montgomery form; u < 2^BITS(F) < 2 p for the RFC's primes, and the
+  // Montgomery product reduces any u < 2^(64 W) by m into the canonical range)
+  fun decodeU(b: &Array<Secret<U8>, ENC>): Array<Secret<U64>, F.W> {
+    var w: Array<Secret<U64>, F.W> = [0u64; F.W]
+    for (i in 0u32 until ENC) {
+      var v: Secret<U64> = b[i].toU64()
+      if (8 * i + 8 > F.BITS) {
+        // the bits of this byte at or above F.BITS
+        val keep = F.BITS - 8 * i                        // 0 < keep < 8
+        v = montMaskByteSecret(b[i], keep)
+      }
+      w[i / 8] = w[i / 8] | (v << (8 * (i % 8)).toU64())
+    }
+    F.toMontSecret(w)
+  }
+
+  // RFC 7748 encodeUCoordinate: the canonical value, little-endian
+  fun encodeU(x: Array<Secret<U64>, F.W>): Array<Secret<U8>, ENC> {
+    val be = F.toBytesSecret(x)                          // big-endian, canonical
+    var out: Array<Secret<U8>, ENC> = [0u8; ENC]
+    for (i in 0u32 until ENC) { out[i] = be[ENC - 1 - i] }
+    out
+  }
+
+  // The ladder of RFC 7748 §5 over the bits BITS - 1 .. 0 of the little-endian scalar k:
+  // the u-coordinate of [k] (u, _) in Montgomery form (0 for the point at infinity).
+  fun ladder(k: &Array<Secret<U8>, ENC>, x1: Array<Secret<U64>, F.W>): Array<Secret<U64>, F.W> {
+    var x2: Array<Secret<U64>, F.W> = F.ONE
+    var z2: Array<Secret<U64>, F.W> = F.ZERO
+    var x3 = x1
+    var z3: Array<Secret<U64>, F.W> = F.ONE
+    var swap: Secret<Bool> = false
+    for (s in 0u32 until BITS) {
+      val t = BITS - 1 - s
+      val kt = montLadderBitSecret(k[t / 8], t % 8)
+      val sw = swap != kt
+      swap = kt
+      val nx2 = F.chooseSecret(sw, x3, x2)
+      val nx3 = F.chooseSecret(sw, x2, x3)
+      val nz2 = F.chooseSecret(sw, z3, z2)
+      val nz3 = F.chooseSecret(sw, z2, z3)
+      val a = F.addSecret(nx2, nz2)
+      val aa = F.sqSecret(a)
+      val b = F.subSecret(nx2, nz2)
+      val bb = F.sqSecret(b)
+      val e = F.subSecret(aa, bb)
+      val c = F.addSecret(nx3, nz3)
+      val d = F.subSecret(nx3, nz3)
+      val da = F.mulSecret(d, a)
+      val cb = F.mulSecret(c, b)
+      x3 = F.sqSecret(F.addSecret(da, cb))
+      z3 = F.mulSecret(x1, F.sqSecret(F.subSecret(da, cb)))
+      x2 = F.mulSecret(aa, bb)
+      z2 = F.mulSecret(e, F.addSecret(aa, F.mulSecret(A24M, e)))
+    }
+    val fx2 = F.chooseSecret(swap, x3, x2)
+    val fz2 = F.chooseSecret(swap, z3, z2)
+    F.mulSecret(fx2, F.invSecret(fz2))
+  }
+
+  // the whole function: decode u, run the ladder, encode
+  fun scalarMul(k: &Array<Secret<U8>, ENC>, u: &Array<Secret<U8>, ENC>): Array<Secret<U8>, ENC> =
+    encodeU(ladder(k, decodeU(u)))
+}
+
+// ---- laws ----------------------------------------------------------------------------
+
+// Masking the top byte keeps only the low `keep` bits (0 < keep < 8) and never exceeds 2^keep - 1.
+law mont_mask_byte_bound(b: U8, keep: U32):
+  keep == 0u32 || keep >= 8u32 ||
+  (montMaskByteSecret(b, keep) < (1u64 << keep.toU64()) &&
+      montMaskByteSecret(b, keep) == (b.toU64() & ((1u64 << keep.toU64()) -% 1u64)))
+  proof by
+    simp
+    bv
+
+// Extracting bit `bit < 8` matches `(b & (1 << bit)) != 0`.
+law mont_ladder_bit_spec(b: U8, bit: U32):
+  bit >= 8u32 ||
+  montLadderBitSecret(b, bit) == ((b.toU64() & (1u64 << bit.toU64())) != 0u64)
+  proof by
+    simp
+    bv

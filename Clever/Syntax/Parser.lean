@@ -324,6 +324,53 @@ def parseArrayLen : P ArrayLen := do
     return .name t.pos n
   | _ => expected "an array length (an integer literal or a constant name)"
 
+/-- Format a surface type for parser diagnostic hints. -/
+partial def tyStr : TypeExpr → String
+  | .named _ n => n
+  | .array _ e (.lit n) => s!"Array<{tyStr e}, {n}>"
+  | .array _ e (.name _ n) => s!"Array<{tyStr e}, {n}>"
+  | .app _ n args => s!"{n}<{", ".intercalate (args.map tyStr)}>"
+  | .intArg _ v => toString v
+  | .tuple _ ts => s!"({", ".intercalate (ts.map tyStr)})"
+  | .optional _ i => s!"{tyStr i}?"
+  | .fn _ ps r once hr =>
+    let fmt (m : BorrowKind) (t : TypeExpr) :=
+      (match m with | .own => "" | .ref => "&" | .refMut => "&mut ") ++ tyStr t
+    let pre := if once then "once " else ""
+    match hr, ps with
+    | true, (rm, rt) :: rest =>
+      s!"{pre}({fmt rm rt}).({", ".intercalate (rest.map fun (m, t) => fmt m t)}) -> {tyStr r}"
+    | _, _ =>
+      s!"{pre}({", ".intercalate (ps.map fun (m, t) => fmt m t)}) -> {tyStr r}"
+
+/-- Hint when a borrowed receiver in a function type omits parentheses (`&mut Ui.() -> Unit`). -/
+def recvParensHint (mode : BorrowKind) (rt : TypeExpr) (rest : List (BorrowKind × TypeExpr))
+    (ret : TypeExpr) (once : Bool) : String :=
+  let fixed := TypeExpr.fn {} ((mode, rt) :: rest) ret once true
+  s!"a borrowed receiver in a function type needs parentheses: write `{tyStr fixed}`"
+
+/-- Consume trailing `?` optional suffixes (`T?`, `T??`, ...) on a base type. When `splitRecvDot`
+is true, also splits `?.` before `(` into `?` + `.` for receiver function types `T?.(..) -> R`. -/
+def parseOptChain (startPos : Pos) (base : TypeExpr) (splitRecvDot : Bool := false) : P TypeExpr := do
+  let mut ty := base
+  while (← peekTok) == .question do
+    bump_
+    ty := .optional startPos ty
+  if splitRecvDot then
+    let t ← peek
+    if t.tok == .questionDot then
+      let s ← get
+      let nextIdx := if s.ignoreNl then skipNlFrom s (s.i + 1) else s.i + 1
+      if (tokAt s nextIdx).tok == .lparen then
+        let dotTok : Token := { tok := .dot, pos := ⟨t.pos.line, t.pos.col + 1⟩, stop := t.stop }
+        set { s with toks := s.toks.set! s.i dotTok }
+        ty := .optional startPos ty
+  return ty
+
+/-- Contextual clause keywords that may follow a type or expression without continuing it. -/
+def clauseKeywords : List String :=
+  ["decreases", "requires", "ensures", "models", "by"]
+
 mutual
 /-- One argument of `Name<...>`: an integer literal or a type (a bare name may also be a
 constant; Elab decides by position). -/
@@ -336,40 +383,102 @@ partial def parseTypeArg : P TypeExpr := do
 partial def parseType : P TypeExpr := do
   let t ← peek
   let base ← parseTypeBase
-  -- `T?` is `Option<T>` (SPEC-v3 §1.2); `T??` is parsed and rejected by Elab
-  let mut ty := base
-  while (← peekTok) == .question do
-    bump_
-    ty := .optional t.pos ty
-  return ty
+  -- `T?` is `Option<T>` (SPEC-v3 §1.2); `T??` is parsed and rejected by Elab.
+  -- Function types already consume any trailing `?` on their return type via `ret ← parseType`.
+  if base matches .fn .. then
+    return base
+  parseOptChain t.pos base
+
+/-- One parameter type inside a function type `(A1, &A2, &mut A3) -> R`. -/
+partial def parseFnParam : P (BorrowKind × TypeExpr) := do
+  let t ← peek
+  let mode : BorrowKind ← match t.tok with
+    | .amp =>
+      bump_
+      if (← peekTok) == .kw .mut then bump_; pure .refMut else pure .ref
+    | .andAnd => failAt t.pos "`&&`: a parameter cannot borrow a borrow"
+    | _ => pure .own
+  let ty ← parseType
+  if mode != .own then
+    if let .fn _ ((.own, rt) :: rest) ret fOnce true := ty then
+      failAt t.pos (recvParensHint mode rt rest ret fOnce)
+  return (mode, ty)
+
+/-- Parse `.(params) -> ret` immediately following a receiver type. -/
+partial def parseRecvFnTail? (startPos : Pos) (recv : BorrowKind × TypeExpr) : P (Option TypeExpr) := do
+  if (← peekTok) != .dot then return none
+  let s ← get
+  let nextIdx := if s.ignoreNl then skipNlFrom s (s.i + 1) else s.i + 1
+  if (tokAt s nextIdx).tok != .lparen then return none
+  bump_
+  bump_
+  let rest ← withNl true (commaList .rparen parseFnParam)
+  expect_ .arrow "`->` and the result type of a receiver function type `(&mut T).(..) -> R`"
+  let ret ← parseType
+  return some (.fn startPos (recv :: rest) ret false true)
 
 partial def parseTypeBase : P TypeExpr := do
   let t ← peek
   match t.tok with
   | .ident "once" =>
-    -- `once (..) -> R` (SPEC-v3 §3.5); `once` is contextual
+    -- `once (..) -> R` / `once (&mut T).(..) -> R` / `once T.(..) -> R` (SPEC-v3 §3.5);
+    -- `once` is contextual
     let s ← get
-    if (tokAt s (s.i + 1)).tok != .lparen then
+    let nextIdx := if s.ignoreNl then skipNlFrom s (s.i + 1) else s.i + 1
+    let nt := tokAt s nextIdx
+    match nt.tok with
+    | .lparen =>
       bump_
-      return .named t.pos "once"
-    bump_
-    match ← parseTypeBase with
-    | .fn p ps r _ => return .fn p ps r true
-    | _ => failAt t.pos "`once` must be followed by a function type `(..) -> R`"
+      match ← parseTypeBase with
+      | .fn p ps r false hr => return .fn p ps r true hr
+      | _ => failAt t.pos "`once` must be followed by a function type `(..) -> R`"
+    | .amp =>
+      let saved ← get
+      bump_
+      let ampPos := (← peek).pos
+      bump_
+      let mode : BorrowKind ← if (← peekTok) == .kw .mut then bump_; pure .refMut else pure .ref
+      let fn? : Option TypeExpr ← try
+          some <$> parseTypeBase
+        catch _ => pure none
+      set saved
+      if let some (.fn _ ((.own, rt) :: rest) ret false true) := fn? then
+        failAt ampPos (recvParensHint mode rt rest ret true)
+      failAt t.pos "`once` must be followed by a function type `(..) -> R`"
+    | .ident m =>
+      let afterNext := tokAt s (skipNlFrom s (nextIdx + 1))
+      if clauseKeywords.contains m || m == "invariant" || afterNext.tok == .colon then
+        bump_
+        return .named t.pos "once"
+      bump_
+      match ← parseTypeBase with
+      | .fn p ps r false hr => return .fn p ps r true hr
+      | _ => failAt t.pos "`once` must be followed by a function type `(..) -> R`"
+    | _ =>
+      bump_
+      let baseTy ← parseOptChain t.pos (.named t.pos "once") true
+      if let some fnTy ← parseRecvFnTail? t.pos (.own, baseTy) then
+        return fnTy
+      return baseTy
   | .lparen =>
-    -- `(T1, ..., Tn)`: a tuple type (v1 §4), or `(A1, &A2) -> R`: a function type (§3.5)
+    -- `(T1, ..., Tn)`: a tuple type (v1 §4), `(A1, &A2) -> R`: a function type (§3.5),
+    -- or `(&mut T).(A1, ..) -> R`: a receiver function type
     bump_
-    let elems ← withNl true (commaList .rparen do
-      let mode : BorrowKind ← match (← peekTok) with
-        | .amp =>
-          bump_
-          if (← peekTok) == .kw .mut then bump_; pure .refMut else pure .ref
-        | _ => pure .own
-      pure (mode, ← parseType))
+    let elems ← withNl true (commaList .rparen parseFnParam)
+    if (← peekTok) == .dot then
+      let s ← get
+      let nextIdx := if s.ignoreNl then skipNlFrom s (s.i + 1) else s.i + 1
+      if (tokAt s nextIdx).tok == .lparen then
+        match elems with
+        | [recv] =>
+          if let some fnTy ← parseRecvFnTail? t.pos recv then
+            return fnTy
+        | _ =>
+          failAt t.pos "a receiver function type takes exactly one receiver before `.(..)`: `(&mut T).(A) -> R`"
     if (← peekTok) == .arrow then
       bump_
       let ret ← parseType
-      return .fn t.pos elems ret false
+      return .fn t.pos elems ret false false
     if elems.any (·.1 != .own) then
       failAt t.pos "borrows (`&T`) are only allowed in the parameters of a function type `(&T) -> R`"
     if elems.length < 2 then
@@ -381,31 +490,55 @@ partial def parseTypeBase : P TypeExpr := do
     if lt.tok != .lt then
       failAt lt.pos s!"expected `<` after `Array` (write `Array<T, N>`), got {lt.tok.describe}"
     bump_
-    withNl true do
+    let arrTy ← withNl true do
       let elem ← parseType
       expect_ .comma "`,` and the length in `Array<T, N>`"
       let len ← parseArrayLen
       expectCloseAngle "`>` to close `Array<T, N>`"
-      return .array t.pos elem len
+      pure (.array t.pos elem len)
+    let baseTy ← parseOptChain t.pos arrTy true
+    if let some fnTy ← parseRecvFnTail? t.pos (.own, baseTy) then
+      return fnTy
+    return baseTy
   | .ident n =>
     bump_
-    -- `X.R`: a record of instance `X` (v2 §3.1)
+    -- `X.R`: a record of instance `X` (v2 §3.1), or `X.Box<T>`
+    let mut name := n
     if (← peekTok) == .dot then
       let s ← get
-      if let .ident m := (tokAt s (s.i + 1)).tok then
+      let nextIdx := if s.ignoreNl then skipNlFrom s (s.i + 1) else s.i + 1
+      if let .ident m := (tokAt s nextIdx).tok then
         bump_; bump_
-        return .named t.pos s!"{n}.{m}"
-    if (← peekTok) != .lt then return .named t.pos n
-    -- `Slice<T>`, `Vec<T, N>`, `Secret<T>` (v1)
-    bump_
-    withNl true do
-      let mut args : Array TypeExpr := #[← parseTypeArg]
-      while (← peekTok) == .comma do
+        name := s!"{n}.{m}"
+    let baseTy ←
+      if (← peekTok) == .lt then
+        -- `Slice<T>`, `Vec<T, N>`, `Secret<T>` (v1)
         bump_
-        args := args.push (← parseTypeArg)
-      expectCloseAngle s!"`>` to close `{n}<...>`"
-      return .app t.pos n args.toList
-  | .amp | .andAnd =>
+        withNl true do
+          let mut args : Array TypeExpr := #[← parseTypeArg]
+          while (← peekTok) == .comma do
+            bump_
+            args := args.push (← parseTypeArg)
+          expectCloseAngle s!"`>` to close `{name}<...>`"
+          pure (.app t.pos name args.toList)
+      else
+        pure (.named t.pos name)
+    let baseTy ← parseOptChain t.pos baseTy true
+    if let some fnTy ← parseRecvFnTail? t.pos (.own, baseTy) then
+      return fnTy
+    return baseTy
+  | .amp =>
+    let saved ← get
+    bump_
+    let mode : BorrowKind ← if (← peekTok) == .kw .mut then bump_; pure .refMut else pure .ref
+    let fn? : Option TypeExpr ← try
+        some <$> parseTypeBase
+      catch _ => pure none
+    set saved
+    if let some (.fn _ ((.own, rt) :: rest) ret fOnce true) := fn? then
+      failAt t.pos (recvParensHint mode rt rest ret fOnce)
+    failAt t.pos "borrow types (`&T`, `&mut T`) are only allowed on function parameters"
+  | .andAnd =>
     failAt t.pos "borrow types (`&T`, `&mut T`) are only allowed on function parameters"
   | _ => expected "a type"
 end
@@ -413,8 +546,10 @@ end
 /-! ## Expressions and statements -/
 
 /-- Contextual words after which a `{` never starts a trailing lambda. -/
-def keywordLike (n : String) : Bool :=
-  ["decreases", "requires", "ensures", "models", "by", "it"].contains n
+def keywordLike : Tok → Bool
+  | .ident "it" => true
+  | .ident n => clauseKeywords.contains n
+  | _ => false
 
 mutual
 
@@ -714,7 +849,7 @@ partial def parsePrimary : P Expr := do
       let args ← parseArgs
       return .call t.pos n (← trailingLambda args)
     -- `f { .. }` (SPEC-v3 §3.5): a call whose one argument is a trailing lambda
-    if (← peekTok) == .lbrace && !keywordLike n && !(← get).noTrailing then
+    if (← peekTok) == .lbrace && !keywordLike t.tok && !(← get).noTrailing then
       return .call t.pos n (← trailingLambda [])
     -- `f<T1, ..>(args)` (SPEC-v3 §3.3): explicit type arguments when what follows `<`
     -- parses as types closed by `>` immediately followed by `(`; otherwise `n` is a name
@@ -1225,6 +1360,9 @@ def parseParam : P Param := do
     | .andAnd => failAt t.pos "`&&`: a parameter cannot borrow a borrow"
     | _ => pure .own
   let ty ← parseType
+  if mode != .own then
+    if let .fn _ ((.own, rt) :: rest) ret fOnce true := ty then
+      failAt t.pos (recvParensHint mode rt rest ret fOnce)
   -- `name: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
   return { pos := p, name, mode, ty, default }
@@ -1337,7 +1475,8 @@ def parseTraitRef (what : String) : P (Pos × String) := do
 Contract clauses (`requires e`, `ensures e [proof by ...]`, v1 §6) sit between the signature
 and the body, one per line. -/
 def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
-    (recv : Option String := none) (inTrait : Bool := false) : P FunDecl := do
+    (recv : Option String := none) (inTrait : Bool := false)
+    (implRecvTy : Option TypeExpr := none) : P FunDecl := do
   let after := if isExport then "after `export`" else if isExtern then "after `extern`"
     else if isInline then "after `inline`" else ""
   expect_ (.kw .fun) s!"`fun` {after}"
@@ -1365,7 +1504,7 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
   -- a receiver type with arguments, `fun Array<U8, 32>.f(this)` (SPEC-v3 §1.2): the
   -- function `Array$f` whose receiver has exactly that type; `fun <T> Box<T>.m(this, ..)`
   -- (SPEC-v3 §3.11 P2): an extension of a generic type, a generic function
-  let recvTy ← if (← peekTok) == .lt then do
+  let recvTy ← if recv.isNone && (← peekTok) == .lt then do
       let s ← get
       jumpTo (s.i - 1)
       let rt ← parseType
@@ -1374,11 +1513,13 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       pure (some rt)
     else pure none
   let (name, params) ← if (← peekTok) == .dot then do
+      if let some r := recv then
+        failAt np s!"inside `{r}`'s body or `impl {r}`, write `fun m(..)` without repeating `{name}.`"
       bump_
       let (_, m) ← expectIdent s!"a member name after `{name}.`"
       pure (name ++ "$" ++ m, ← parseRecvParams np name recvTy)
     else match recv with
-      | some r => pure (name, ← parseRecvParams np r)
+      | some r => pure (name, ← parseRecvParams np r implRecvTy)
       | none => pure (name, ← parseParams)
   -- the result type may start the next line (`fun f(...)\n    : (U64, Bool) {`)
   let (rt, rk) ← peekPastNl
@@ -1473,6 +1614,59 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
   modify fun s => { s with loopInvs := outerInvs }
   return { pos := start, name, params, ret, body, isExport, isExtern, isInline, requires, ensures,
            decreases := dec, decreasesPos := decPos, tparams, bounds, loopInvs }
+
+/-- One method of an inherent `impl Head { .. }` block: `fun`, `inline fun`, `partial fun`,
+`unsafe [partial] fun`, `suspend fun`, `const fun`, `comptime [partial] fun`, or
+`operator fun`. Expands to `headName$method` with the impl's type parameters and bounds. -/
+def parseInherentImplMethod (headName : String) (headTy : TypeExpr)
+    (implTps : List (Pos × String)) (implBounds : List (String × List String)) : P FunDecl := do
+  let n ← peek
+  let mut isInline := false
+  let mut isPartial := false
+  let mut isUnsafe := false
+  let mut isSuspend := false
+  let mut isConst := false
+  let mut isComptime := false
+  let mut isOperator := false
+  match n.tok with
+  | .ident "private" | .ident "internal" | .ident "transparent" =>
+    failAt n.pos s!"visibility modifier `{n.tok.describe}` applies to top-level named declarations, not to methods inside `impl`"
+  | .ident "inline" => bump_; isInline := true
+  | .ident "partial" => bump_; isPartial := true
+  | .ident "unsafe" =>
+    bump_; isUnsafe := true
+    if (← peekTok) == .ident "partial" then bump_; isPartial := true
+  | .ident "suspend" => bump_; isSuspend := true
+  | .kw .const => bump_; isConst := true
+  | .ident "comptime" =>
+    bump_; isComptime := true
+    if (← peekTok) == .ident "partial" then bump_; isPartial := true
+  | .ident "operator" => bump_; isOperator := true
+  | .kw .fun => pure ()
+  | _ =>
+    failAt n.pos s!"expected `fun` or `{"}"}` in `impl {headName}`, got {n.tok.describe}"
+  unless (← peekTok) == .kw .fun do
+    failAt (← peek).pos s!"expected `fun` in `impl {headName}`, got {(← peekTok).describe}"
+  let f ← withNl false (parseFun n.pos false false isInline (some headName) false (some headTy))
+  if isOperator then
+    if ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128", "Vec"].contains headName then
+      failAt f.pos s!"no operator may be declared for the built-in type `{headName}` (SPEC-v3 §3.4)"
+    let ops := ["plus", "minus", "times", "div", "rem", "unaryMinus", "get", "set"]
+    unless ops.contains f.name do
+      failAt f.pos s!"`{f.name}` is not an overloadable operator; they are {ops} (`==` comes from `Eq`, `<` from `Ord`)"
+  for (mp, mn) in f.tparams do
+    if implTps.any (·.2 == mn) then
+      failAt mp s!"method `{f.name}` redeclares type parameter `{mn}` from `impl`"
+  return { f with
+    name := headName ++ "$" ++ f.name,
+    tparams := implTps ++ f.tparams,
+    bounds := implBounds ++ f.bounds,
+    isPartial := f.isPartial || isPartial,
+    isUnsafe := f.isUnsafe || isUnsafe,
+    isSuspend := f.isSuspend || isSuspend,
+    isConst := f.isConst || isConst,
+    isComptime := f.isComptime || isComptime,
+    isOperator := f.isOperator || isOperator }
 
 /-- One member function of a `data`, `enum` or `value class` body (SPEC-v3 §1.2): `fun f(this,
 ..)` (also `inline fun`), the function `Name$f` whose first parameter is the receiver. -/
@@ -1733,10 +1927,9 @@ partial def parseDecl : P Decl := do
       | _ => failAt n.pos s!"expected `fun`, `const`, `law` or `{"}"}` in trait `{name}`, got {n.tok.describe}"
     return .trait { pos := t.pos, name, methods := ms.toList, supers, laws := laws.toList, tparams := tps }
   | .ident "impl" =>
-    -- `impl Trait for Head { fun .. }` (SPEC-v3 §3.4)
+    -- `impl Trait for Head { fun .. }` (SPEC-v3 §3.4) or inherent `impl Head { fun .. }`
     bump_
-    -- `impl<T: B> Tr for H<T>` (SPEC-v3 §3.4): a generic impl; `impl<T> Tr for T` is a
-    -- blanket impl (never allowed)
+    -- `impl<T: B> Tr for H<T>` / `impl<T: B> H<T>`: a generic impl; blanket impls are never allowed
     let mut tps : List (Pos × String) := []
     let mut bounds : List (String × List String) := []
     let lt ← peek
@@ -1754,8 +1947,38 @@ partial def parseDecl : P Decl := do
           bounds := bounds ++ [(tn, bs)]
         if (← peekTok) == .comma then bump_ else break
       expectCloseAngle "`>` to close the impl's type parameters"
+    -- Distinguish inherent `impl Head { .. }` from trait `impl Trait for Head { .. }`.
+    let headStart ← get
+    let inherent? : Option TypeExpr ← try
+        let ty ← parseType
+        let (nx, _) ← peekPastNl
+        if nx.tok == .lbrace then pure (some ty) else pure none
+      catch _ => pure none
+    if let some head := inherent? then
+      let headName ← match head with
+        | .named hp h =>
+          if tps.any (·.2 == h) then
+            failAt hp s!"`impl<..> {h}` with `{h}` a type parameter is not allowed; implement methods on a concrete or generic type"
+          pure h
+        | .app _ h _ => pure h
+        | .array _ _ _ => pure "Array"
+        | _ => failAt head.pos "expected a type name (such as `Ui`, `Box<T>`, or `Array<U8, 32>`) in `impl`"
+      skipNls
+      let ob ← expect .lbrace s!"`{"{"}` and the methods of `impl {headName}`"
+      let ms ← withNl false do
+        let mut ms : Array FunDecl := #[]
+        repeat
+          skipSeps
+          let n ← peek
+          if n.tok == .rbrace then bump_; break
+          if n.tok == .eof then
+            failAt n.pos s!"expected `{"}"}` to close `impl {headName}` opened at {ob.pos}"
+          ms := ms.push (← parseInherentImplMethod headName head tps bounds)
+        return ms.toList
+      return .impl { pos := t.pos, trait := "", head, methods := ms, tparams := tps, bounds }
+    set headStart
     let (_, tr) ← parseTraitRef "a trait name after `impl`"
-    expect_ (.kw .for) s!"`for` and the implementing type in `impl {tr}`"
+    expect_ (.kw .for) s!"`for` (trait impl) or `{"{"}` (inherent impl) after `{tr}`"
     let head ← parseType
     if let .named _ h := head then
       if tps.any (·.2 == h) then
@@ -2141,7 +2364,8 @@ def startsDeclAt (s : PState) (k : Nat) : Bool :=
   match t with
   | .kw .const | .kw .data | .kw .fun | .kw .export | .kw .extern | .kw .law | .kw .enum => true
   | .attr a _ => a != "unroll" && a != "rolled"
-  | .ident "module" | .ident "instance" | .ident "trait" | .ident "impl" => (n matches .ident _)
+  | .ident "module" | .ident "instance" | .ident "trait" => (n matches .ident _)
+  | .ident "impl" => (n matches .ident _) || n == .lt
   | .ident "actor" | .ident "locked" | .ident "value" | .ident "cap" => n == .ident "class"
   | .ident "partial" | .ident "inline" | .ident "pure" | .ident "comptime" | .ident "kernel"
   | .ident "operator" | .ident "macro" | .ident "suspend" => n == .kw .fun || n == .kw .extern || n == .ident "partial"
@@ -2185,7 +2409,7 @@ def parseProgramP : P Program := do
   let s ← get
   unless s.errs.isEmpty do throw (Diag.join s.errs.toList)
   let hints := s.loopHints
-  return ⟨ds.toList ++ (if hints.isEmpty then [] else [.loopHints hints.toList])⟩
+  return { decls := ds.toList ++ (if hints.isEmpty then [] else [.loopHints hints.toList]) }
 
 /-- Does the token at the cursor start a declaration (rather than a statement)? Used by
 script mode, where the two may be mixed at top level. -/
@@ -2196,7 +2420,8 @@ def startsDecl : P Bool := do
   return match t with
   | .kw .const | .kw .data | .kw .fun | .kw .export | .kw .extern | .kw .law | .kw .enum => true
   | .attr a _ => a != "unroll" && a != "rolled"
-  | .ident "module" | .ident "instance" | .ident "trait" | .ident "impl" => (n matches .ident _)
+  | .ident "module" | .ident "instance" | .ident "trait" => (n matches .ident _)
+  | .ident "impl" => (n matches .ident _) || n == .lt
   | .ident "actor" | .ident "locked" | .ident "value" => n == .ident "class"
   | .ident "partial" | .ident "inline" | .ident "pure" | .ident "comptime"
   | .ident "operator" | .ident "macro" | .ident "suspend" => n == .kw .fun || n == .kw .extern || n == .ident "partial"
@@ -2221,7 +2446,7 @@ def parseScriptP : P (Program × List Stmt) := do
   let st ← get
   unless st.errs.isEmpty do throw (Diag.join st.errs.toList)
   let hints := st.loopHints
-  return (⟨ds.toList ++ (if hints.isEmpty then [] else [.loopHints hints.toList])⟩, ss.toList)
+  return ({ decls := ds.toList ++ (if hints.isEmpty then [] else [.loopHints hints.toList]) }, ss.toList)
 
 /-- Lex and parse a script (`.clvs`). -/
 def parseScript (src : String) : Except String (Program × List Stmt) := do

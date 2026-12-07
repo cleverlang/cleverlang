@@ -319,6 +319,12 @@ private def expandTests : IO Unit := do
     "  var s = 0u64\n" ++
     "  @rolled for (i in 0u64 until 8) { s = s +% a[i] }\n" ++
     "  s\n" ++
+    "}\n" ++
+    "fun mixNonInline(a: U64, r: U64): U64 = big4(a, r)\n" ++
+    "export fun nonInlineRounds(x: U64): U64 {\n" ++
+    "  var s = x\n" ++
+    "  for (r in 0u64 until 8) { s = big4(s, mixNonInline(s, r)) }\n" ++
+    "  s\n" ++
     "}\n"
   let .ok core := Clever.Driver.frontend src | throw (IO.userError "frontend failed")
   check (core.loopHints.length == 2) s!"the two hints reach Core ({core.loopHints.length})"
@@ -327,6 +333,7 @@ private def expandTests : IO Unit := do
     ((m.findFunc? name).map fun f => decide (loopCount f.body > 0)).getD false
   check (!rolled "tableRounds") "a round loop indexing a const table is expanded"
   check (rolled "plainRounds") "a large round body that gains no constant stays rolled"
+  check (rolled "nonInlineRounds") "passing a loop variable to a non-inline call must not force unrolling"
   check (!rolled "forced") "@unroll expands the large body"
   check (!rolled "small") "a small body indexing an array is expanded"
   check (rolled "kept") "@rolled keeps the small loop"
@@ -509,6 +516,45 @@ private def factsAndProvenEnsuresTests : IO Unit := do
       s!"useEnsures disagreed for len={len}, x={x}"
   IO.println "facts transitivity, swapped refine, and proven ensures elision: ok"
 
+/-- GPU register-lean passes: uniform `CopySplit` tiling (12B struct -> 3×w32, never w64+w32),
+promoted-only splitting on Metal/CUDA, no redundant prologue zero-init loops, and no unused `clv_br`. -/
+private def gpuRegisterLeanTests : IO Unit := do
+  -- 1. Uniform gap tiling for 12-byte structs (e.g. V3 = 3 × U32/F32)
+  check (CopySplit.plan [] 12 0 0 == some [(0, .w32), (4, .w32), (8, .w32)])
+    s!"12-byte CopySplit.plan must tile uniformly as 3×w32, got {repr (CopySplit.plan [] 12 0 0)}"
+  check (CopySplit.plan [] 16 0 0 == some [(0, .w64), (8, .w64)])
+    s!"16-byte CopySplit.plan should still tile as 2×w64, got {repr (CopySplit.plan [] 16 0 0)}"
+  -- 2. End-to-end Metal & CUDA codegen on a kernel with by-value 12-byte record copies
+  let src :=
+    "data V3(val x: U32, val y: U32, val z: U32)\n" ++
+    "fun add3(a: V3, b: V3): V3 = V3(a.x +% b.x, a.y +% b.y, a.z +% b.z)\n" ++
+    "export fun run(dst: &mut Slice<U32>, src: &Slice<U32>) {\n" ++
+    "  par(gpu) for (i, o in dst.chunksExact(3), s in src.chunksExact(3)) {\n" ++
+    "    var v = V3(s[0], s[1], s[2])\n" ++
+    "    for (k in 0u32 until 4u32) {\n" ++
+    "      v = add3(v, V3(k, k +% 1u32, k +% 2u32))\n" ++
+    "    }\n" ++
+    "    o[0] = v.x; o[1] = v.y; o[2] = v.z\n" ++
+    "  }\n" ++
+    "}\n"
+  let hasSub (hay needle : String) : Bool := (hay.splitOn needle).length > 1
+  let msl ← match Clever.Driver.compileMSL src true with
+    | .ok s => pure s
+    | .error e => throw (IO.userError s!"compileMSL failed: {e}")
+  check (!hasSub msl "uchar*") "Metal kernel degraded 12-byte struct pointer to uchar*"
+  check (!hasSub msl "clv_ld32") "Metal kernel fell back to byte-wise clv_ld32"
+  check (!hasSub msl "for (uint clv_i = 0u;") "Metal kernel emitted redundant prologue alloca zero-init loop"
+  check (!hasSub msl "uint clv_br = 0u;") "Metal kernel emitted unused clv_br variable"
+  check (!hasSub msl "uint m") "Metal kernel failed to promote by-value V3 stack buffers to registers"
+  let cu ← match Clever.Driver.compileCU src true with
+    | .ok s => pure s
+    | .error e => throw (IO.userError s!"compileCU failed: {e}")
+  check (!hasSub cu "clv_u8*") "CUDA kernel degraded 12-byte struct pointer to clv_u8*"
+  check (!hasSub cu "for (clv_u32 clv_i = 0u;") "CUDA kernel emitted redundant prologue alloca zero-init loop"
+  check (!hasSub cu "clv_u32 clv_br = 0u;") "CUDA kernel emitted unused clv_br variable"
+  check (!hasSub cu "clv_u32 m") "CUDA kernel failed to promote by-value V3 stack buffers to registers"
+  IO.println "gpu register-lean (CopySplit uniform tiling, Metal/CUDA codegen): ok"
+
 def main : IO Unit := do
   memoryTests
   shadowTests
@@ -519,4 +565,5 @@ def main : IO Unit := do
   expandTests
   noAbortAndChecksTests
   factsAndProvenEnsuresTests
+  gpuRegisterLeanTests
   IO.println "optimizer tests: ALL OK"

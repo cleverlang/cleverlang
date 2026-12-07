@@ -44,6 +44,7 @@ export fun firstLineSpan(b: &Bytes): Span {
 | Kotlin | Clever | Key difference |
 |---|---|---|
 | `val` / `var`, `fun`, `data class`, `when`, `T?`, `?.`, `?:`, `!!`, smart casts | Nearly identical syntax | Feels immediately familiar! |
+| `T.() -> R` lambdas with receiver | `(&mut T).() -> R`, `(&T).() -> R`, `T.() -> R` | Zero-cost template parameters only (not storable values); borrowed receivers require parentheses, and unqualified `this` calls follow top-level-first lookup (use `this.m()` to disambiguate). |
 | `sealed class` / `sealed interface` | `enum` with payload variants | Value types, no heap vtables or inheritance hierarchy. |
 | `Int` / `Long` (32/64-bit wrapping, signed) | `U8`..`U128`, `I8`..`I128` | Explicit widths and signedness; checked overflow by default (`+%` wraps). |
 | Garbage collector + shared object references | Affine ownership + `.share()` CoW | Passing a `Bytes`/`Buf`/`String`/`Map` by value **moves** it; borrow with `&` or `&mut`, or duplicate explicitly with `.share()`. |

@@ -785,6 +785,6 @@ def run (prog : Program) : Except String Program := do
       for i in ← deriveData dd do out := out.push (withEqLaws lawful dd.name i)
     | .enum ed => for i in ← deriveEnum ed do out := out.push (withEqLaws lawful ed.name i)
     | _ => pure ()
-  return { decls := out.toList }
+  return { prog with decls := out.toList }
 
 end Clever.Core.Derive

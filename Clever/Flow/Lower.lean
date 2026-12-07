@@ -135,6 +135,8 @@ structure Ctx where
   unrollInnermost : Bool := false
   /-- The estimated size of every `inline fun` (`ExpandCost.inlineCosts`). -/
   inlineCost : Std.HashMap String Nat := {}
+  /-- Estimated call cost of every module function (`ExpandCost.callCosts`). -/
+  callCost : Std.HashMap String Nat := {}
   /-- `@unroll` / `@rolled` by the position of the `for` (SPEC-v2 §7.2). -/
   loopHints : Std.HashMap Clever.Pos ExpandCost.Hint := {}
   /-- Emit `Inst.assume` (the optimized pipeline, SPEC-v1 §6.4): the usable `requires`
@@ -3282,8 +3284,8 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
           -- Every iteration gets fresh temps; return/trap retain their original order.
           let ctx ← read
           let hint := ctx.loopHints.get? pos
-          let cost := ExpandCost.stmtsCost (fun g => (ctx.inlineCost.get? g).getD 0) body
-          let gain := ExpandCost.gainOf var body
+          let cost := ExpandCost.stmtsCost (fun g => (ctx.callCost.get? g).getD 0) body
+          let gain := ExpandCost.gainOf var body (fun g => ctx.inlineCost.contains g)
           let left := (← get).unrollLeft
           let yes := ExpandCost.decide hint (b - a) cost gain left
           if yes && !(ctx.unrollInnermost && stmtsHaveLoop body) then
@@ -3810,6 +3812,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   let ctx : Ctx := {
     env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines
     inlineCost := if unroll then ExpandCost.inlineCosts p else {}
+    callCost := if unroll then ExpandCost.callCosts p else {}
     loopHints := p.loopHints.foldl (fun m (q, u) =>
       m.insert q (if u then ExpandCost.Hint.unroll else .rolled)) {}
     funcs := p.funcs.foldl (fun m f => m.insert f.name f) {}

@@ -38,27 +38,35 @@ def candidates (f : Func) : Std.HashMap LocalId Nat :=
     | .alloca id size _ => if size == 0 || size > 256 || m.contains id then m else m.insert id size
     | _ => m) {}
 
-/-- The buffer an address is the base of, without an index. -/
-def bufOf (cands : Std.HashMap LocalId Nat) (a : Addr) : Option LocalId :=
+/-- Pointer base local of an address without an index. -/
+def ptrBase (a : Addr) : Option LocalId :=
   match a.base, a.index with
-  | .local c, none => if cands.contains c then some c else none
+  | .local c, none => some c
   | _, _ => none
 
+/-- The candidate buffer an address is the base of, without an index. -/
+def bufOf (cands : Std.HashMap LocalId Nat) (a : Addr) : Option LocalId :=
+  match ptrBase a with
+  | some c => if cands.contains c then some c else none
+  | none => none
+
 mutual
-/-- Offset and width of every load and store of a candidate buffer. -/
-def fieldsI (cands : Std.HashMap LocalId Nat) (m : Std.HashMap LocalId (List (Nat × W))) :
+/-- Offset and width of every load and store through any fixed-offset pointer local
+(both stack `alloca`s and pointer parameters, so copies to/from parameters match their
+element widths and keep GPU typed pointers uniform). -/
+def fieldsI (m : Std.HashMap LocalId (List (Nat × W))) :
     Inst → Std.HashMap LocalId (List (Nat × W))
-  | .load _ w a | .store w a _ => match bufOf cands a with
+  | .load _ w a | .store w a _ => match ptrBase a with
     | some c => m.insert c ((a.offset, w) :: m.getD c [])
     | none => m
-  | .block _ b | .loop _ b => fieldsL cands m b
-  | .ite _ t e => fieldsL cands (fieldsL cands m t) e
+  | .block _ b | .loop _ b => fieldsL m b
+  | .ite _ t e => fieldsL (fieldsL m t) e
   | _ => m
 
-def fieldsL (cands : Std.HashMap LocalId Nat) (m : Std.HashMap LocalId (List (Nat × W))) :
+def fieldsL (m : Std.HashMap LocalId (List (Nat × W))) :
     List Inst → Std.HashMap LocalId (List (Nat × W))
   | [] => m
-  | i :: is => fieldsL cands (fieldsI cands m i) is
+  | i :: is => fieldsL (fieldsI m i) is
 end
 
 def widthOf : Nat → Option W
@@ -91,7 +99,13 @@ def plan (known : List (Nat × W)) (n alignD alignS : Nat) : Option (List (Nat �
       pos := pos + w.bytes
     | [] =>
       let next := known.foldl (fun m (o, _) => if pos < o && o < m then o else m) n
-      let some k := [8, 4, 2, 1].find? (fun k =>
+      let gap := next - pos
+      -- Prefer a uniform width that tiles the whole gap (e.g. 12 bytes -> 3 × 4B instead of
+      -- 8B + 4B) so GPU pointer-root element-size analysis keeps typed pointers (`uint*`)
+      -- instead of degrading mixed 8B/4B roots to byte pointers (`uchar*`).
+      let uniform := [8, 4, 2].find? (fun k =>
+          gap % k == 0 && (alignD + pos) % k == 0 && (alignS + pos) % k == 0)
+      let some k := uniform.orElse fun _ => [8, 4, 2, 1].find? (fun k =>
           (alignD + pos) % k == 0 && (alignS + pos) % k == 0 && pos + k ≤ next)
         | return none
       out := out.push (pos, (widthOf k).getD .w8)
@@ -103,12 +117,13 @@ structure St where
   next : Nat
   temps : Array Local := #[]
 
-/-- What the split looks at: the fields of the candidate buffers, and the buffers whose
-copies longer than 64 bytes are split too. -/
+/-- What the split looks at: the fields of the pointer locals, the buffers whose copies
+longer than 64 bytes are split too (or all copies when `promotedOnly` is set). -/
 structure Env where
   fields : Std.HashMap LocalId (List (Nat × W))
   cands : Std.HashMap LocalId Nat
   long : Std.HashSet LocalId
+  promotedOnly : Bool := false
 
 /-- `memcpy d s n` as field loads, then field stores. -/
 def split (env : Env) (d s : Addr) (n : Nat) : StateM St (Option (List Inst)) := do
@@ -116,10 +131,13 @@ def split (env : Env) (d s : Addr) (n : Nat) : StateM St (Option (List Inst)) :=
   let bd := bufOf env.cands d
   let bs := bufOf env.cands s
   if bd.isNone && bs.isNone then return none
-  if n > 64 && !([bd, bs].any fun | some c => env.long.contains c | none => false) then
+  let touchesPromoted := [bd, bs].any fun | some c => env.long.contains c | none => false
+  if (env.promotedOnly || n > 64) && !touchesPromoted then
     return none
-  let known := (bd.map fun c => rel (env.fields.getD c []) d.offset n).getD [] ++
-    (bs.map fun c => rel (env.fields.getD c []) s.offset n).getD []
+  let pd := ptrBase d
+  let ps := ptrBase s
+  let known := (pd.map fun c => rel (env.fields.getD c []) d.offset n).getD [] ++
+    (ps.map fun c => rel (env.fields.getD c []) s.offset n).getD []
   let some fs := plan known n d.offset s.offset | return none
   let mut loads : Array Inst := #[]
   let mut stores : Array Inst := #[]
@@ -157,19 +175,22 @@ def splitWith (f : Func) (env : Env) : Func :=
   if st.temps.isEmpty then f else
   Optimize.promote { f with body, locals := f.locals ++ st.temps.toList }
 
-/-- The small copies of `f`'s stack buffers split, then `promote`. -/
-def splitFn (f : Func) : Func :=
+/-- The small copies of `f`'s stack buffers split, then `promote`.
+When `promotedOnly` is true (GPU backends), a `memcpy` is only split when doing so lets
+`promote` eliminate at least one of its stack buffers, keeping remaining copies typed. -/
+def splitFn (promotedOnly : Bool := false) (f : Func) : Func :=
   let cands := candidates f
   if cands.isEmpty then f else
-  let fields := fieldsL cands {} f.body
+  let fields := fieldsL {} f.body
   -- the trial: every copy of up to 256 bytes; the buffers `promote` took have no `alloca`
   let trial := splitWith f { fields, cands, long := cands.fold (fun s c _ => s.insert c) {} }
   let kept : Std.HashSet LocalId := trial.body.foldl (fun s i => match i with
     | .alloca id .. => s.insert id
     | _ => s) {}
   let long := cands.fold (fun s c _ => if kept.contains c then s else s.insert c) {}
-  splitWith f { fields, cands, long }
+  splitWith f { fields, cands, long, promotedOnly }
 
-def run (m : Module) : Module := { m with funcs := m.funcs.map splitFn }
+def run (m : Module) (promotedOnly : Bool := false) : Module :=
+  { m with funcs := m.funcs.map (splitFn promotedOnly) }
 
 end Clever.Flow.CopySplit

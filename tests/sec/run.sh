@@ -127,10 +127,10 @@ done
 if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
   # lib/crypto/ed25519.clvr exports only verification (public data): its C has no secret
   # code, so its secret-scalar functions are audited through tests/sec/ed25519_secret.clvr
-  "$CLEVER" c lib/crypto/ed25519.clvr -o "$OUT/ed25519_pub.c"
+  "$CLEVER" c lib/crypto/src/ec/ed25519.clvr -o "$OUT/ed25519_pub.c"
   ! grep -q clv_stack_scrub "$OUT/ed25519_pub.c" || { echo "FAIL ed25519.clvr: erasure in public code"; exit 1; }
-  echo "ok   lib/crypto/ed25519.clvr: no exported function handles secret data, no erasure emitted"
-  for src in tests/sec/zeroize.clvr lib/crypto/x25519.clvr tests/sec/ed25519_secret.clvr; do
+  echo "ok   lib/crypto/src/ec/ed25519.clvr: no exported function handles secret data, no erasure emitted"
+  for src in tests/sec/zeroize.clvr lib/crypto/src/ec/x25519.clvr tests/sec/ed25519_secret.clvr; do
     stem="$OUT/$(basename "$src" .clvr)_z"
     "$CLEVER" c "$src" -o "$stem.c"
     "$CC" -std=c11 -O3 -S "$stem.c" -o "$stem.s"
@@ -144,7 +144,7 @@ if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
   "$CLEVER" c tests/sec/zeroize.clvr --dit -o "$OUT/zeroize_dit.c"
   "$CC" -std=c11 -O2 -Wall -Wextra -DCLV_GENERATED="\"$PWD/$OUT/zeroize_dit.c\"" tests/sec/dit_driver.c -o "$OUT/dit_drv"
   "$OUT/dit_drv" | sed 's/^/ok   /'
-  "$CLEVER" c lib/crypto/x25519.clvr --dit -o "$OUT/x25519_dit.c"
+  "$CLEVER" c lib/crypto/src/ec/x25519.clvr --dit -o "$OUT/x25519_dit.c"
   "$CC" -std=c11 -O3 -c "$OUT/x25519_dit.c" -o "$OUT/x25519_dit.o"
   printf '#include <stdint.h>\n#include <stdio.h>\nvoid x25519_iter(uint8_t *, uint32_t);\nint main(void) { uint8_t o[32]; x25519_iter(o, 1000); for (int i = 0; i < 32; i++) printf("%%02x", o[i]); printf("\\n"); return 0; }\n' > "$OUT/x25519_iter.c"
   "$CC" -O2 "$OUT/x25519_iter.c" "$OUT/x25519_dit.o" -o "$OUT/x25519_dit"
@@ -167,8 +167,8 @@ fi
 
 if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
   echo "== clever secrets --verify-bin (the AArch64 code of every secret function, -O1 -O2 -O3 -Os)"
-  for src in lib/crypto/x25519.clvr lib/crypto/ed25519.clvr lib/crypto/chacha20poly1305.clvr \
-             lib/crypto/aes.clvr lib/crypto/safegcd.clvr tests/sec/ed25519_secret.clvr \
+  for src in lib/crypto/src/ec/x25519.clvr lib/crypto/src/ec/ed25519.clvr lib/crypto/src/aead/chacha20poly1305.clvr \
+             lib/crypto/src/aead/aes.clvr lib/crypto/src/field/safegcd.clvr tests/sec/ed25519_secret.clvr \
              tests/sec/zeroize.clvr tests/cases/sec_basic.clvr tests/cases/sec_agg.clvr tests/cases/sec_hw.clvr; do
     "$CLEVER" secrets "$src" --verify-bin --opt O1,O2,O3,Os > "$OUT/verify-bin.txt" \
       || { echo "FAIL clever secrets $src --verify-bin:"; cat "$OUT/verify-bin.txt"; exit 1; }
@@ -178,13 +178,13 @@ if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
   # the run-time choice of SPEC-v1 §8.6 (a C compiler that names no AES): the dispatchers
   # branch only on the CPU probe, and both copies are checked as functions of their own
   printf '#!/bin/sh\nexec clang -march=armv8-a "$@"\n' > "$OUT/cc-rt"; chmod +x "$OUT/cc-rt"
-  for src in lib/crypto/aes.clvr tests/cases/sec_hw.clvr; do
+  for src in lib/crypto/src/aead/aes.clvr tests/cases/sec_hw.clvr; do
     CC=$OUT/cc-rt "$CLEVER" secrets "$src" --verify-bin --opt O1,O2,O3,Os > "$OUT/verify-bin.txt" \
       || { echo "FAIL clever secrets $src --verify-bin (run-time choice):"; cat "$OUT/verify-bin.txt"; exit 1; }
     grep -qE '\$hw +-O' "$OUT/verify-bin.txt" || { echo "FAIL $src: no \$hw copy was checked"; cat "$OUT/verify-bin.txt"; exit 1; }
     echo "ok   $src, no CPU named: PASS ($(grep -cE ' PASS$' "$OUT/verify-bin.txt") rows, $(grep -cE '\$(hw|ref) ' "$OUT/verify-bin.txt") of them copies)"
   done
-  "$CLEVER" secrets lib/crypto/x25519.clvr --verify-bin --dit --json > "$OUT/verify-bin.json"
+  "$CLEVER" secrets lib/crypto/src/ec/x25519.clvr --verify-bin --dit --json > "$OUT/verify-bin.json"
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["verify_bin"]; assert d["verdict"]=="PASS" and d["dit"]; fs=[f for x in d["files"] for f in x["functions"] if f["entry"]]; assert fs and all(f["wrapper"]["sets_dit"] and f["wrapper"]["calls_stack_scrub"] for f in fs), fs; print(f"ok   --json --dit: {len(fs)} entries set DIT and call the scrub")' "$OUT/verify-bin.json"
   # it must fail where it should: a division in secret code, and the barriers stripped
   if "$CLEVER" secrets tests/sec/verify_bin_div.clvr --verify-bin > "$OUT/verify-bin-neg.txt"; then

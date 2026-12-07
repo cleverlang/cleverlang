@@ -57,7 +57,8 @@ cp "$core" "$T/bin/cleverc-core"
 cp "$CC_DIR/bin/cleverc" "$T/bin/cleverc"
 strip -x "$T/bin/clever" "$T/bin/cleverc-core" 2>/dev/null || true
 chmod 755 "$T/bin/"*
-cp "$here/lib/std/clever.toml" "$here"/lib/std/*.clvr "$T/lib/std/"
+cp "$here/lib/std/clever.toml" "$T/lib/std/"
+cp -R "$here/lib/std/src" "$T/lib/std/src"
 cp "$here"/runtime/* "$T/lib/runtime/"
 cp "$here"/Clever/Prelude/*.clvr "$T/lib/prelude/"
 cp "$here/tools/proof_audit.lean" "$T/lib/tools/"
@@ -112,8 +113,13 @@ cp "$here/LICENSE" "$here/NOTICE" "$T/"
 # embeds must be what this toolchain ships.
 emb=$stage/embedded
 "$T/bin/clever" runtime "$emb" > /dev/null
-for f in "$emb"/std/*; do
-  cmp -s "$f" "$T/lib/std/$(basename "$f")" || { echo "pack: bin/clever embeds a different std/$(basename "$f"): rebuild it (touch the module that include_str's it)" >&2; exit 1; }
+(cd "$emb/std" && find . -type f | sort) | while read -r rel; do
+  rel=${rel#./}
+  cmp -s "$emb/std/$rel" "$T/lib/std/$rel" || { echo "pack: bin/clever embeds a different std/$rel: rebuild it (touch the module that include_str's it)" >&2; exit 1; }
+done
+(cd "$T/lib/std" && find . -type f | sort) | while read -r rel; do
+  rel=${rel#./}
+  [ -f "$emb/std/$rel" ] || { echo "pack: bin/clever does not embed std/$rel: update Clever/Cli/Runtime.lean" >&2; exit 1; }
 done
 for f in "$emb"/*; do
   [ -f "$f" ] || continue
@@ -125,7 +131,19 @@ pkghash() {
   python3 - "$1" <<'PY'
 import hashlib, os, sys
 d = sys.argv[1]
-names = sorted(n for n in os.listdir(d) if n.endswith(('.clvr', '.clv')) or n == 'clever.toml')
+names = []
+src = os.path.join(d, 'src')
+if os.path.isdir(src) and not any(n.endswith(('.clvr', '.clv')) for n in os.listdir(d)):
+    if os.path.isfile(os.path.join(d, 'clever.toml')):
+        names.append('clever.toml')
+    for root, dirs, files in os.walk(src):
+        dirs[:] = sorted(x for x in dirs if not os.path.isfile(os.path.join(root, x, 'clever.toml')))
+        for f in sorted(files):
+            if f.endswith(('.clvr', '.clv')):
+                names.append(os.path.relpath(os.path.join(root, f), d).replace(os.sep, '/'))
+else:
+    names = [n for n in os.listdir(d) if n.endswith(('.clvr', '.clv')) or n == 'clever.toml']
+names = sorted(names)
 buf = b''
 for n in names:
     b = open(os.path.join(d, n), 'rb').read()

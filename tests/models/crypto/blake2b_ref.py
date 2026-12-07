@@ -199,7 +199,7 @@ def native_lines():
 
 def check_consts():
     """The IV and SIGMA tables of lib/crypto/blake2b.clvr are the ones above."""
-    src = open(os.path.join(ROOT, "lib", "crypto", "blake2b.clvr")).read()
+    src = open(os.path.join(ROOT, "lib", "crypto", "src", "hash", "blake2b.clvr")).read()
 
     def table(name):
         m = re.search(name + r":\s*Array<[^>]*>\s*=\s*\[(.*?)\]", src, re.S)

@@ -341,7 +341,7 @@ def main(argv):
         print(table_text())
         return 0
     if argv[:1] == ["check"]:
-        src = open(os.path.join(ROOT, "lib", "std", "math.clvr")).read()
+        src = open(os.path.join(ROOT, "lib", "std", "src", "math", "math.clvr")).read()
         ok = table_text() in src
         print("math.clvr 2/pi table " + ("matches" if ok else "DIFFERS from tests/models/mathref.py"))
         return 0 if ok else 1

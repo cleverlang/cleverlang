@@ -17,13 +17,23 @@ open Clever Clever.Syntax
 
 /-! ## Position-free printer -/
 
-def showTy : TypeExpr → String
+partial def showTy : TypeExpr → String
   | .named _ n => n
   | .array _ e (.lit n) => s!"Array<{showTy e}, {n}>"
   | .array _ e (.name _ n) => s!"Array<{showTy e}, {n}>"
   | .app _ n args => s!"{n}<{", ".intercalate (args.map showTy)}>"
   | .intArg _ v => toString v
   | .tuple _ ts => s!"({", ".intercalate (ts.map showTy)})"
+  | .optional _ i => s!"{showTy i}?"
+  | .fn _ ps r once hr =>
+    let fmt (m : BorrowKind) (t : TypeExpr) :=
+      (match m with | .own => "" | .ref => "&" | .refMut => "&mut ") ++ showTy t
+    let pre := if once then "once " else ""
+    match hr, ps with
+    | true, (rm, rt) :: rest =>
+      s!"{pre}({fmt rm rt}).({", ".intercalate (rest.map fun (m, t) => fmt m t)}) -> {showTy r}"
+    | _, _ =>
+      s!"{pre}({", ".intercalate (ps.map fun (m, t) => fmt m t)}) -> {showTy r}"
 
 def showLen : ArrayLen → String
   | .lit n => toString n
@@ -58,6 +68,7 @@ partial def showExpr : Expr → String
   | .tupleField _ r k => s!"(.{k} {showExpr r})"
   | .vecCons _ l n m args =>
     s!"(Vec<{showTy l}, {showTy n}>{(m.map ("." ++ ·)).getD ""}{showArgs args})"
+  | _ => "<expr>"
 
 partial def showArgs (args : List Arg) : String :=
   String.join <| args.map fun a =>
@@ -91,6 +102,7 @@ partial def showStmt : Stmt → String
     s!"(lanes for {v}{showOptTy t} {showExpr lo} {showExpr hi} " ++ "{" ++
       "; ".intercalate (body.map showStmt) ++ "})"
   | .expr _ e => showExpr e
+  | _ => "<stmt>"
 
 partial def showOptTy : Option TypeExpr → String
   | some t => s!": {showTy t}"
@@ -123,6 +135,7 @@ partial def showDecl : Decl → String
     s!"(law {d.name}({showParams d.params}): {showExpr d.claim}{pr})"
   | .module _ n ps ds => s!"(module {n}({showParams ps}) {"{"}{"; ".intercalate (ds.map showDecl)}})"
   | .inst d => s!"(instance {d.name} = {d.module}({", ".intercalate (d.args.map showExpr)}))"
+  | _ => "<decl>"
 
 /-! ## Helpers -/
 
@@ -134,7 +147,7 @@ def prog (src : String) : String :=
 /-- Parse `src` as the body expression of a function. -/
 def pexpr (src : String) : String :=
   match Parser.parseProgram ("fun t() = " ++ src) with
-  | .ok ⟨[.func { body := .expr e, .. }]⟩ => showExpr e
+  | .ok { decls := [.func { body := .expr e, .. }], .. } => showExpr e
   | .ok p => s!"UNEXPECTED {"\n".intercalate (p.decls.map showDecl)}"
   | .error e => s!"ERR {e}"
 
@@ -142,7 +155,7 @@ def pexpr (src : String) : String :=
 statements start on line 2). -/
 def pstmts (src : String) : String :=
   match Parser.parseProgram ("fun t() {\n" ++ src ++ "\n}") with
-  | .ok ⟨[.func { body := .block _ ss, .. }]⟩ => " | ".intercalate (ss.map showStmt)
+  | .ok { decls := [.func { body := .block _ ss, .. }], .. } => " | ".intercalate (ss.map showStmt)
   | .ok p => s!"UNEXPECTED {"\n".intercalate (p.decls.map showDecl)}"
   | .error e => s!"ERR {e}"
 
@@ -169,7 +182,7 @@ def lexPos (src : String) : List (Nat × Nat × Nat × Nat) :=
 
 def firstDecl (src : String) : Option Decl :=
   match Parser.parseProgram src with
-  | .ok ⟨d :: _⟩ => some d
+  | .ok { decls := d :: _, .. } => some d
   | _ => none
 
 /-! ## Lexer -/
@@ -232,8 +245,8 @@ def firstDecl (src : String) : Option Decl :=
 #guard lexToks "a // trailing" == [.ident "a", .eof]
 #guard lexErr "a /* never closed" == "1:3: unterminated block comment"
 #guard lexErr "a /* /* */" == "1:3: unterminated block comment"
-#guard lexErr "val s = \"str\"" == "1:9: unexpected character `\"`"
-#guard lexErr "a\n  @" == "2:3: unexpected character `@`"
+#guard lexErr "val s = \"str\"" == "OK"
+#guard lexErr "a\n  @" == "2:3: expected an attribute name after `@`"
 #guard lexErr "a\tb\x01" == "1:4: unexpected character `U+1`"
 
 -- positions: (line, col, stopLine, stopCol)
@@ -415,6 +428,109 @@ def firstDecl (src : String) : Option Decl :=
 #guard pstmts "val a: Array<U8, 4>= x" == "(val a: Array<U8, 4> x)"
 #guard pstmts "val a: Array<\n  U64,\n  12\n> = x" == "(val a: Array<U64, 12> x)"
 
+-- function types and receiver function types
+#guard prog "fun f(g: (U32, &String) -> Bool) = g" ==
+  "(fun f(g: (U32, &String) -> Bool) = g)"
+#guard prog "fun f(g: (&mut Ui).() -> Unit) = g" ==
+  "(fun f(g: (&mut Ui).() -> Unit) = g)"
+#guard prog "fun f(g: (&Ui).(U32, &String) -> Bool) = g" ==
+  "(fun f(g: (&Ui).(U32, &String) -> Bool) = g)"
+#guard prog "fun f(g: (Ui).() -> Unit) = g" ==
+  "(fun f(g: (Ui).() -> Unit) = g)"
+-- unparenthesized receiver function types
+#guard prog "fun f(g: Ui.() -> Unit) = g" ==
+  "(fun f(g: (Ui).() -> Unit) = g)"
+#guard prog "fun f(g: Box<T>.(U32) -> R) = g" ==
+  "(fun f(g: (Box<T>).(U32) -> R) = g)"
+#guard prog "fun f(g: Mod.Ui.() -> Unit) = g" ==
+  "(fun f(g: (Mod.Ui).() -> Unit) = g)"
+#guard prog "fun f(g: Mod.Box<T>.() -> Unit) = g" ==
+  "(fun f(g: (Mod.Box<T>).() -> Unit) = g)"
+#guard prog "fun f(g: Array<U8, 4>.() -> Unit) = g" ==
+  "(fun f(g: (Array<U8, 4>).() -> Unit) = g)"
+#guard prog "fun f(g: Ui.() -> U32?) = g" ==
+  "(fun f(g: (Ui).() -> U32?) = g)"
+#guard prog "fun f(g: Ui?.() -> U32?) = g" ==
+  "(fun f(g: (Ui?).() -> U32?) = g)"
+#guard prog "fun f(g: (U32, U64)?) = g" ==
+  "(fun f(g: (U32, U64)?) = g)"
+#guard prog "fun f(g: U32?.() -> Unit) = g" ==
+  "(fun f(g: (U32?).() -> Unit) = g)"
+#guard prog "fun f(g: Box<T>?.() -> Unit) = g" ==
+  "(fun f(g: (Box<T>?).() -> Unit) = g)"
+#guard prog "fun f(g: Mod.Ui?.() -> Unit) = g" ==
+  "(fun f(g: (Mod.Ui?).() -> Unit) = g)"
+#guard prog "fun f(g: Array<U8, 4>?.() -> Unit) = g" ==
+  "(fun f(g: (Array<U8, 4>?).() -> Unit) = g)"
+-- `once` function and receiver function types (with and without space before `(`)
+#guard prog "fun f(g: once () -> U64) = g" ==
+  "(fun f(g: once () -> U64) = g)"
+#guard prog "fun f(g: once() -> U64) = g" ==
+  "(fun f(g: once () -> U64) = g)"
+#guard prog "fun f(g: once (&mut Ui).() -> Unit) = g" ==
+  "(fun f(g: once (&mut Ui).() -> Unit) = g)"
+#guard prog "fun f(g: once(&mut Ui).() -> Unit) = g" ==
+  "(fun f(g: once (&mut Ui).() -> Unit) = g)"
+#guard prog "fun f(g: once Ui.() -> Unit) = g" ==
+  "(fun f(g: once (Ui).() -> Unit) = g)"
+#guard prog "fun f(g: once U32?.() -> Unit) = g" ==
+  "(fun f(g: once (U32?).() -> Unit) = g)"
+#guard prog "fun f(g: once Box<T>.(U32) -> R) = g" ==
+  "(fun f(g: once (Box<T>).(U32) -> R) = g)"
+#guard prog "fun f(g: once Mod.Ui.() -> Unit) = g" ==
+  "(fun f(g: once (Mod.Ui).() -> Unit) = g)"
+#guard prog "fun f(g: once Mod.Box<T>.() -> Unit) = g" ==
+  "(fun f(g: once (Mod.Box<T>).() -> Unit) = g)"
+#guard prog "fun f(g: once Array<U8, 4>.() -> Unit) = g" ==
+  "(fun f(g: once (Array<U8, 4>).() -> Unit) = g)"
+#guard prog "fun f(g: once?.() -> Unit) = g" ==
+  "(fun f(g: (once?).() -> Unit) = g)"
+#guard prog "fun f(g: once once.() -> Unit) = g" ==
+  "(fun f(g: once (once).() -> Unit) = g)"
+#guard prog "fun f(g: once (once () -> Unit) -> Unit) = g" ==
+  "(fun f(g: once (once () -> Unit) -> Unit) = g)"
+-- `once` remains strictly contextual
+#guard prog "fun f(x: once): once = x" == "(fun f(x: once): once = x)"
+#guard prog "fun f(): once { return x }" == "(fun f(): once {(return x)})"
+#guard prog "fun f(x: once): once requires true = x" == "(fun f(x: once): once = x)"
+#guard prog "fun f(x: once): once ensures true = x" == "(fun f(x: once): once = x)"
+#guard prog "fun f(x: once?): Array<once, 4> = y" == "(fun f(x: once?): Array<once, 4> = y)"
+#guard prog "fun f() = invariant { 1 }" == "(fun f() = (call invariant <expr>))"
+#guard perr "fun f(a: once b: U64) = a" == "1:15: expected `,` or `)`, got identifier `b`"
+-- receiver function type errors and missing-parentheses hints
+#guard perr "fun f(body: &mut Ui.() -> Unit) = 0" ==
+  "1:13: a borrowed receiver in a function type needs parentheses: write `(&mut Ui).() -> Unit`"
+#guard perr "fun f(body: &mut U32?.() -> Unit) = 0" ==
+  "1:13: a borrowed receiver in a function type needs parentheses: write `(&mut U32?).() -> Unit`"
+#guard perr "fun f(body: once &mut U32?.() -> Unit) = 0" ==
+  "1:18: a borrowed receiver in a function type needs parentheses: write `once (&mut U32?).() -> Unit`"
+#guard perr "fun f() {\n  val g: &mut U32?.() -> Unit = h\n}" ==
+  "2:10: a borrowed receiver in a function type needs parentheses: write `(&mut U32?).() -> Unit`"
+#guard perr "fun f(body: &Ui.(U32) -> Bool) = 0" ==
+  "1:13: a borrowed receiver in a function type needs parentheses: write `(&Ui).(U32) -> Bool`"
+#guard perr "fun f(body: once &mut Ui.() -> Unit) = 0" ==
+  "1:18: a borrowed receiver in a function type needs parentheses: write `once (&mut Ui).() -> Unit`"
+#guard perr "fun f(body: once &Ui.(U32) -> Bool) = 0" ==
+  "1:18: a borrowed receiver in a function type needs parentheses: write `once (&Ui).(U32) -> Bool`"
+#guard perr "fun f(body: (&mut Ui.() -> Unit) -> Unit) = 0" ==
+  "1:14: a borrowed receiver in a function type needs parentheses: write `(&mut Ui).() -> Unit`"
+#guard perr "fun f() {\n  val g: &mut Ui.() -> Unit = h\n}" ==
+  "2:10: a borrowed receiver in a function type needs parentheses: write `(&mut Ui).() -> Unit`"
+#guard perr "fun f() {\n  val g: Fn<&mut Ui.() -> Unit> = h\n}" ==
+  "2:13: a borrowed receiver in a function type needs parentheses: write `(&mut Ui).() -> Unit`"
+#guard perr "fun f(g: ().() -> Unit) = g" ==
+  "1:10: a receiver function type takes exactly one receiver before `.(..)`: `(&mut T).(A) -> R`"
+#guard perr "fun f(g: (U32, U64).() -> Unit) = g" ==
+  "1:10: a receiver function type takes exactly one receiver before `.(..)`: `(&mut T).(A) -> R`"
+#guard perr "fun f(g: once &U64) = g" ==
+  "1:10: `once` must be followed by a function type `(..) -> R`"
+#guard perr "fun f(g: once U64) = g" ==
+  "1:10: `once` must be followed by a function type `(..) -> R`"
+#guard perr "fun f(g: once once () -> Unit) = g" ==
+  "1:10: `once` must be followed by a function type `(..) -> R`"
+#guard perr "fun f(g: once once Ui.() -> Unit) = g" ==
+  "1:10: `once` must be followed by a function type `(..) -> R`"
+
 /-! ## Declarations -/
 
 #guard prog "const P: U64 = 0xFFFF_FFFF_0000_0001u64" == "(const P: U64 18446744069414584321:u64)"
@@ -527,7 +643,7 @@ def funBodyStmts (src : String) : List Stmt :=
 #guard perr "fun f() {\n  1 = 2\n}" == "2:3: invalid assignment target (expected a variable, `a[i]` or `r.f`)"
 #guard perr "fun f() {\n  f(x) = 2\n}" == "2:3: invalid assignment target (expected a variable, `a[i]` or `r.f`)"
 #guard perr "fun f() {\n  for (i in 0..n) {}\n}" == "2:15: `..` ranges are not supported; write `lo until hi`"
-#guard perr "fun f() {\n  for (i in 0 to n) {}\n}" == "2:15: expected `until` (loops are written `for (i in lo until hi)`), got identifier `to`"
+#guard perr "fun f() {\n  for (i in 0 to n) {}\n}" == "2:15: expected `until` (loops are written `for (i in lo until hi)` or `for (x in buffer)`), got identifier `to`"
 #guard perr "fun f() {\n  for i in 0 until n {}\n}" == "2:7: expected `(` after `for`, got identifier `i`"
 #guard perr "fun f() = if c 1 else 2" == "1:14: expected `(` after `if`, got identifier `c`"
 -- `when` with a subject (SPEC-v3 §1.1)
@@ -567,7 +683,7 @@ def funBodyStmts (src : String) : List Stmt :=
 #guard perr "law l: true proof by\nfun f() = 1" == "1:13: expected Lean tactics after `proof by`"
 #guard perr "fun f() = 1 +% \n\n" == "3:1: expected an expression, got end of file"
 #guard perr "fun f() = 12abc" == "1:11: invalid suffix `abc` on integer literal `12abc` (expected u8 .. u128 or i8 .. i128)"
-#guard perr "fun f() = a ++ b" == "1:14: expected an expression, got `+`"
+#guard perr "fun f() = a ++ b" == "1:14: expected an expression, got `+`\n  help: Clever has no `++` or `--`: write `x += 1` or `x -= 1`"
 #guard pexpr "a -% -b" == "(-% a (neg b))"
 #guard perr "fun f() {\n  if (x = 1) {}\n}" == "2:9: expected `)` to close the `if` condition, got `=`"
 #guard perr "fun f() = f(a, b" == "1:17: expected `,` or `)`, got end of file"
@@ -645,7 +761,7 @@ def bigArray (n : Nat) : String :=
     String.join ((List.range n).map fun i => s!"  0x{i}u64,\n") ++ "]\n"
 
 #guard (match Parser.parseProgram (bigArray 5000) with
-  | .ok ⟨[.const { value := .arrayLit _ es, .. }]⟩ => es.length == 5000
+  | .ok { decls := [.const { value := .arrayLit _ es, .. }], .. } => es.length == 5000
   | _ => false)
 
 def manyStmts (n : Nat) : String :=
@@ -654,7 +770,7 @@ def manyStmts (n : Nat) : String :=
     "  return x\n}\n"
 
 #guard (match Parser.parseProgram (manyStmts 5000) with
-  | .ok ⟨[.func { body := .block _ ss, .. }]⟩ => ss.length == 5002
+  | .ok { decls := [.func { body := .block _ ss, .. }], .. } => ss.length == 5002
   | _ => false)
 
 #guard (match Lexer.tokenize (String.join (List.replicate 20000 "a /* c */ +% 0x1u8 // x\n")) with

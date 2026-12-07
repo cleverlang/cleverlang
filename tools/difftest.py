@@ -1036,9 +1036,10 @@ def open_regressions():
 
 def expect_stem(src):
     """Path without extension of a program's .expect / .err files: next to the source,
-    except for lib/crypto/NAME.clvr, whose expectations live in tests/crypto/."""
+    except for lib/crypto/src/**/NAME.clvr, whose expectations live in tests/crypto/."""
     stem = os.path.splitext(src)[0]
-    if os.path.dirname(src) == os.path.join(ROOT, "lib", "crypto"):
+    crypto_src = os.path.join(ROOT, "lib", "crypto", "src") + os.sep
+    if src.startswith(crypto_src):
         return os.path.join(ROOT, "tests", "crypto", os.path.basename(stem))
     return stem
 
@@ -1047,7 +1048,8 @@ def collect(opts):
     """(programs to run, open fuzz regressions left out)."""
     progs = sorted(glob.glob(os.path.join(ROOT, "tests", "cases", "*.clvr")))
     progs += sorted(glob.glob(os.path.join(ROOT, "examples", "*.clvr")))
-    progs += sorted(glob.glob(os.path.join(ROOT, "lib", "crypto", "*.clvr")))
+    progs += sorted(p for p in glob.glob(os.path.join(ROOT, "lib", "crypto", "src", "**", "*.clvr"), recursive=True)
+                    if os.path.basename(p) != "crypto.clvr")
     progs += sorted(glob.glob(os.path.join(ROOT, "tests", "sched", "*.clvr")))
     # package programs (SPEC-v3 §8): an entry file with its .expect next to it
     progs += sorted(p for p in glob.glob(os.path.join(ROOT, "tests", "packages", "**", "*.clvr"), recursive=True)

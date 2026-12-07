@@ -41,7 +41,7 @@ def isTest : Decl → Bool
   | _ => false
 
 /-- The program without its tests (every build). -/
-def strip (p : Program) : Program := ⟨p.decls.filter (!isTest ·)⟩
+def strip (p : Program) : Program := { p with decls := p.decls.filter (!isTest ·) }
 
 /-- One check of a test. -/
 structure Check where
@@ -213,6 +213,6 @@ def lower (p : Program) : Except String (Program × List TestCase) := do
       cases := cases.push { name := l.name, fn := fnName, pos := l.pos, params := l.params,
                             checks := st.checks.toList }
     | d => out := out.push d
-  return (⟨out.toList⟩, cases.toList)
+  return ({ p with decls := out.toList }, cases.toList)
 
 end Clever.Syntax.Tests

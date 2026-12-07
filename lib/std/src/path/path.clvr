@@ -1,0 +1,301 @@
+package std
+
+import self.strings.{StringList, stringList}
+
+// Paths (SPEC-v3 §17.12): `/`-separated paths as text, taken apart and put together
+// lexically (nothing here looks at a file system). A path is *absolute* when it starts with
+// `/`. Its *components* are the pieces between the separators that are neither empty nor
+// `.`; `..` is a component. `pathNormalize` resolves `.` and `..` without ever going above
+// the start (the root of an absolute path, the directory a relative one is relative to), so
+// its result can name a file of an `Fs` view (`pathToFs`). The names follow Rust's
+// `std::path` where they agree: `pathParent("a/b") == "a"`, `pathParent("a") == ""`,
+// `pathExtension("x.tar.gz") == "gz"`, `pathStem(".bashrc") == ".bashrc"`.
+
+private fun pathSlash(c: U8): Bool = c == 47u8
+
+// the bytes [from, to) of `b` as a string (they are whole UTF-8 sequences: the cuts are next
+// to a `/` or a `.`)
+private fun pathRange(b: &Bytes, from: U64, to: U64): String {
+  var o = Bytes.withCapacity(to - from)
+  for (j in from until to) { o.push(b[j]) }
+  String(o)
+}
+
+// is [from, to) of `b` the component `.` (1) or `..` (2)? 0 otherwise
+private fun pathDots(b: &Bytes, from: U64, to: U64): U64 {
+  if (to == from + 1u64 && b[from] == 46u8) { return 1u64 }
+  if (to == from + 2u64 && b[from] == 46u8 && b[from + 1u64] == 46u8) { return 2u64 }
+  0u64
+}
+
+// the end of `b` without its trailing separators (a lone `/` stays)
+private fun pathTrimEnd(b: &Bytes): U64 {
+  var e = b.len
+  while (e > 1u64 && pathSlash(b[e - 1u64])) decreases (e) { e = e - 1u64 }
+  e
+}
+
+// the start of the last component of b[0, e) (0 when there is no separator)
+private fun pathLastStart(b: &Bytes, e: U64): U64 {
+  var i = e
+  while (i > 0u64 && !pathSlash(b[i - 1u64])) decreases (i) { i = i - 1u64 }
+  i
+}
+
+fun pathIsAbsolute(p: &String): Bool {
+  val b = p.utf8
+  b.len > 0u64 && pathSlash(b[0u64])
+}
+
+// `b` appended to `a` with one separator between them; `b` itself when it is absolute or
+// `a` is empty, `a` when `b` is empty.
+fun pathJoin(a: &String, b: &String): String {
+  val x = a.utf8
+  val y = b.utf8
+  if (x.len == 0u64 || pathIsAbsolute(b)) { return pathRange(y, 0u64, y.len) }
+  if (y.len == 0u64) { return pathRange(x, 0u64, x.len) }
+  var o = Bytes.withCapacity(x.len + y.len + 1u64)
+  o.append(x)
+  if (!pathSlash(x[x.len - 1u64])) { o.push(47u8) }
+  o.append(y)
+  String(o)
+}
+
+// The path without its last component: `a/b` for `a/b/c`, `/` for `/a`, `` for `a`; null
+// for `` and `/`, which have none. Trailing separators are not a component.
+fun pathParent(p: &String): String? {
+  val b = p.utf8
+  val e = pathTrimEnd(b)
+  if (e == 0u64 || (e == 1u64 && pathSlash(b[0u64]))) { return null }
+  val s = pathLastStart(b, e)
+  if (s == 0u64) { return ("") }
+  // the separators before the last component go too, except a leading `/`
+  var d = s
+  while (d > 0u64 && pathSlash(b[d - 1u64])) decreases (d) { d = d - 1u64 }
+  if (d == 0u64) { return ("/") }
+  pathRange(b, 0u64, d)
+}
+
+// The last component, when it is a name (not empty, `.` or `..`).
+fun pathFileName(p: &String): String? {
+  val b = p.utf8
+  val e = pathTrimEnd(b)
+  val s = pathLastStart(b, e)
+  if (s == e || pathDots(b, s, e) != 0u64) { return null }
+  pathRange(b, s, e)
+}
+
+// where the extension of the name `n` starts (after its last `.`), 0 when it has none: a
+// leading `.` (`.bashrc`) does not start one
+private fun pathExtStart(n: &Bytes): U64 {
+  var k = 0u64
+  for (i in 1u64 until n.len) { if (n[i] == 46u8) { k = i + 1u64 } }
+  k
+}
+
+// The part of the file name after its last `.`: `gz` for `x.tar.gz`, `` for `x.`; null when
+// there is no file name or no such `.`.
+fun pathExtension(p: &String): String? {
+  val n = pathFileName(p)
+  if (n == null) { return null }
+  val b = n.utf8
+  val k = pathExtStart(b)
+  if (k == 0u64) { return null }
+  pathRange(b, k, b.len)
+}
+
+// The file name without its extension (and the `.` before it); null when there is no file
+// name.
+fun pathStem(p: &String): String? {
+  val n = pathFileName(p)
+  if (n == null) { return null }
+  val b = n.utf8
+  val k = pathExtStart(b)
+  if (k == 0u64) { return pathRange(b, 0u64, b.len) }
+  pathRange(b, 0u64, k - 1u64)
+}
+
+// The components, with `/` first for an absolute path: `/`, `a`, `..`, `b` for `/a/./../b/`.
+fun pathComponents(p: &String): StringList {
+  val b = p.utf8
+  var l = stringList()
+  if (pathIsAbsolute(p)) { l.add("/") }
+  var start = 0u64
+  for (i in 0u64 until b.len + 1u64) {
+    if (i == b.len || pathSlash(b[i])) {
+      if (i > start && pathDots(b, start, i) != 1u64) {
+        for (k in start until i) { l.bytes.push(b[k]) }
+        l.ends.push(l.bytes.len)
+      }
+      start = i + 1u64
+    }
+  }
+  l
+}
+
+// The path with `.` and empty components removed and each `..` taking away the component
+// before it; a `..` with nothing before it is dropped, so the result never goes above the
+// start. Absolute paths stay absolute (`/` at least); a relative path may become ``.
+fun pathNormalize(p: &String): String {
+  val b = p.utf8
+  val abs = pathIsAbsolute(p)
+  var o = Bytes.withCapacity(b.len)
+  if (abs) { o.push(47u8) }
+  // where each component kept in `o` starts (its separator before it, if any)
+  var marks = Buf<U64>()
+  var start = 0u64
+  for (i in 0u64 until b.len + 1u64) {
+    if (i == b.len || pathSlash(b[i])) {
+      if (i > start) {
+        val d = pathDots(b, start, i)
+        if (d == 2u64) {
+          val m = marks.pop()
+          if (m != null) { o.truncate(m) }
+        } else if (d == 0u64) {
+          marks.push(o.len)
+          if (o.len > 0u64 && !pathSlash(o[o.len - 1u64])) { o.push(47u8) }
+          for (k in start until i) { o.push(b[k]) }
+        }
+      }
+      start = i + 1u64
+    }
+  }
+  String(o)
+}
+
+// The path as a path of an `Fs` view (SPEC-v3 §4.4: relative, no empty, `.` or `..`
+// component): the normalized path without its leading `/`; null when nothing is left.
+fun pathToFs(p: &String): Bytes? {
+  val n = pathNormalize(p)
+  val b = n.utf8
+  val from = if (pathIsAbsolute(n)) { 1u64 } else { 0u64 }
+  if (from >= b.len) { return null }
+  var o = Bytes.withCapacity(b.len - from)
+  for (i in from until b.len) { o.push(b[i]) }
+  o
+}
+
+// ---- laws ---------------------------------------------------------------------------------
+
+// The laws are stated over any string; `clever test` runs them on generated ones
+// (tests/std/run.sh) and tests/cases/std_path.clvr on chosen ones on every target.
+
+// normalizing twice is normalizing once
+law path_normalize_idempotent(p: String): pathNormalize(pathNormalize(p)) == pathNormalize(p)
+// a normalized path has no `.`, `..` or empty component, and keeps whether it is absolute
+law path_normalize_clean(p: String): pathIsClean(pathNormalize(p)) &&
+  pathIsAbsolute(pathNormalize(p)) == pathIsAbsolute(p)
+// a normalized path is its parent joined with its file name
+law path_join_parent_name(p: String): pathSplitJoins(pathNormalize(p))
+// the stem and the extension give back the file name
+law path_stem_extension(p: String): pathStemExtJoins(p)
+// joining a name gives a path whose file name and parent are what was joined
+law path_join_name(a: String, n: String): pathJoinNameParts(pathNormalize(a), n)
+// the components of a normalized path, joined with `/`, are the path
+law path_components_join(p: String): pathComponentsJoin(pathNormalize(p))
+// a path for an `Fs` view is one it accepts, and normalized
+law path_to_fs(p: String): pathFsOk(p)
+// every law above at a path built from `seed` out of `a`, `b`, `.` and `/` (generated
+// strings rarely hold separators and dots; these always do)
+law path_laws_seeded(seed: U64): pathLawsAt(pathOfSeed(seed), "n.x")
+
+// a path of `seed % 17` characters, each two bits of `seed / 17` picking `a`, `.`, `/` or `b`
+fun pathOfSeed(seed: U64): String {
+  var b = Bytes()
+  var c = seed / 17u64
+  for (i in 0u64 until seed % 17u64) {
+    val d = c % 4u64
+    b.push(if (d == 0u64) { 97u8 } else if (d == 1u64) { 46u8 } else if (d == 2u64) { 47u8 } else { 98u8 })
+    c = c / 4u64
+  }
+  String(b)
+}
+
+// every law of this module at `p` (and at `p` joined with `n`)
+fun pathLawsAt(p: &String, n: &String): Bool {
+  val q = pathNormalize(p)
+  pathSame(pathNormalize(q), q) && pathIsClean(q) && pathIsAbsolute(q) == pathIsAbsolute(p) &&
+    pathSplitJoins(q) && pathStemExtJoins(p) && pathJoinNameParts(q, n) &&
+    pathComponentsJoin(q) && pathFsOk(p)
+}
+
+// no component of `p` is empty, `.` or `..` (one leading `/` allowed; `/` alone is clean)
+fun pathIsClean(p: &String): Bool {
+  val b = p.utf8
+  val from = if (pathIsAbsolute(p)) { 1u64 } else { 0u64 }
+  if (b.len == from) { return true }
+  var ok = true
+  var start = from
+  for (i in from until b.len + 1u64) {
+    if (i == b.len || pathSlash(b[i])) {
+      if (i == start || pathDots(b, start, i) != 0u64) { ok = false }
+      start = i + 1u64
+    }
+  }
+  ok
+}
+
+fun pathSplitJoins(p: &String): Bool {
+  val d = pathParent(p)
+  val f = pathFileName(p)
+  if (d == null || f == null) { return d == null && f == null || p.utf8.len == 0u64 }
+  pathSame(pathJoin(d, f), p)
+}
+
+// the same text
+private fun pathSame(a: &String, b: &String): Bool {
+  val x = a.utf8
+  val y = b.utf8
+  x == y
+}
+
+fun pathStemExtJoins(p: &String): Bool {
+  val n = pathFileName(p)
+  val s = pathStem(p)
+  val e = pathExtension(p)
+  if (n == null) { return s == null && e == null }
+  if (s == null) { return false }
+  if (e == null) { return pathSame(s, n) }
+  val st: String = s
+  val et: String = e
+  pathSame("${st}.${et}", n)
+}
+
+// `n` is a name: not empty, no `/`, not `.` or `..`
+fun pathIsName(n: &String): Bool {
+  val b = n.utf8
+  if (b.len == 0u64 || pathDots(b, 0u64, b.len) != 0u64) { return false }
+  var ok = true
+  for (i in 0u64 until b.len) { if (pathSlash(b[i])) { ok = false } }
+  ok
+}
+
+fun pathJoinNameParts(a: &String, n: &String): Bool {
+  if (!pathIsName(n)) { return true }
+  val j = pathJoin(a, n)
+  val f = pathFileName(j)
+  val d = pathParent(j)
+  if (f == null || d == null) { return false }
+  pathSame(f, n) && pathSame(d, a)
+}
+
+fun pathComponentsJoin(p: &String): Bool {
+  val l = pathComponents(p)
+  if (l.size() == 0u64) { return p.utf8.len == 0u64 }
+  var o = Bytes()
+  for (i in 0u64 until l.size()) {
+    val c = l.at(i)
+    if (i > 0u64 && !(i == 1u64 && pathIsAbsolute(p))) { o.push(47u8) }
+    o.append(c.utf8)
+  }
+  pathSame(String(o), p)
+}
+
+fun pathFsOk(p: &String): Bool {
+  val f = pathToFs(p)
+  val n = pathNormalize(p)
+  if (f == null) { return n.utf8.len <= 1u64 }
+  val s = String.fromUtf8(f)
+  if (s == null) { return false }
+  !pathIsAbsolute(s) && pathIsClean(s) && pathSame(pathNormalize(s), s)
+}

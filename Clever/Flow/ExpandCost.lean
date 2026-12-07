@@ -186,63 +186,65 @@ def ownedArr : Expr → Bool
   | _ => false
 
 mutual
-/-- The gain of `vs` (the loop variable and the values computed from it) in `e`. -/
-partial def exprGain (vs : List String) (e : Expr) : Gain := match e with
+/-- The gain of `vs` (the loop variable and the values computed from it) in `e`.
+`isInline f` holds when `f` is an `inline fun` whose body will see the constant copy of
+the argument; passing a loop variable to a non-inline function gains nothing from unrolling. -/
+partial def exprGain (isInline : String → Bool) (vs : List String) (e : Expr) : Gain := match e with
   | .lit .. | .boolLit .. | .unit _ | .var .. | .const .. | .unreachable _ | .unwrapFail .. => .none
   | .unary _ _ a | .cast _ _ a | .field _ a .. | .variantField _ a .. | .arrayRepeat _ a _ =>
-    exprGain vs a
-  | .binary _ _ _ a b => (exprGain vs a).max (exprGain vs b)
+    exprGain isInline vs a
+  | .binary _ _ _ a b => (exprGain isInline vs a).max (exprGain isInline vs b)
   | .index _ _ a i _ =>
     let here := if derived vs i && ownedArr a then Gain.strong
       else if mentions vs i then .weak else .none
-    here.max ((exprGain vs a).max (exprGain vs i))
+    here.max ((exprGain isInline vs a).max (exprGain isInline vs i))
   | .intrinsic _ _ as | .prim _ _ as | .record _ _ as | .arrayLit _ as | .tuple _ as
-  | .construct _ _ as => gains vs as
-  | .call _ _ _ args => args.foldl (fun g a => g.max (match a with
+  | .construct _ _ as => gains isInline vs as
+  | .call _ _ f args => args.foldl (fun g a => g.max (match a with
     | .val e | .refTemp e =>
-      (if derived vs e then Gain.strong else .none).max (exprGain vs e)
-    | .ref p | .refMut p => placeGain vs p)) .none
+      (if derived vs e && isInline f then Gain.strong else .none).max (exprGain isInline vs e)
+    | .ref p | .refMut p => placeGain isInline vs p)) .none
   | .ite _ c t e =>
     let here := if mentions vs c then Gain.weak else .none
-    here.max ((exprGain vs c).max ((exprGain vs t).max (exprGain vs e)))
-  | .block _ ss r => (stmtsGain vs ss).max (exprGain vs r)
-  | .ofPlace _ p => placeGain vs p
+    here.max ((exprGain isInline vs c).max ((exprGain isInline vs t).max (exprGain isInline vs e)))
+  | .block _ ss r => (stmtsGain isInline vs ss).max (exprGain isInline vs r)
+  | .ofPlace _ p => placeGain isInline vs p
   | .sliceOp _ _ _ ps as _ =>
     let here := if as.any (mentions vs) then Gain.weak else .none
-    ps.foldl (fun g p => g.max (placeGain vs p)) (here.max (gains vs as))
+    ps.foldl (fun g p => g.max (placeGain isInline vs p)) (here.max (gains isInline vs as))
   | .cases _ s arms d =>
-    arms.foldl (fun g a => g.max (exprGain vs a.body))
-      ((exprGain vs s).max ((d.map (exprGain vs)).getD .none))
+    arms.foldl (fun g a => g.max (exprGain isInline vs a.body))
+      ((exprGain isInline vs s).max ((d.map (exprGain isInline vs)).getD .none))
 
-partial def gains (vs : List String) (es : List Expr) : Gain :=
-  es.foldl (fun g e => g.max (exprGain vs e)) .none
+partial def gains (isInline : String → Bool) (vs : List String) (es : List Expr) : Gain :=
+  es.foldl (fun g e => g.max (exprGain isInline vs e)) .none
 
-partial def placeGain (vs : List String) (p : Place) : Gain := match p with
+partial def placeGain (isInline : String → Bool) (vs : List String) (p : Place) : Gain := match p with
   | .var .. | .const .. => .none
   | .index _ _ b i _ =>
     let here := if derived vs i && ownedRoot b then Gain.strong
       else if mentions vs i then .weak else .none
-    here.max ((placeGain vs b).max (exprGain vs i))
-  | .field _ b .. => placeGain vs b
-  | .variantField _ b _ _ => placeGain vs b
+    here.max ((placeGain isInline vs b).max (exprGain isInline vs i))
+  | .field _ b .. => placeGain isInline vs b
+  | .variantField _ b _ _ => placeGain isInline vs b
   | .sub _ _ b o n _ | .records _ _ b o n _ =>
     -- a constant length fixes the trip count of the loops over the view
     let here := if derived vs n then Gain.strong
       else if mentions vs o || mentions vs n then .weak else .none
-    here.max ((placeGain vs b).max ((exprGain vs o).max (exprGain vs n)))
+    here.max ((placeGain isInline vs b).max ((exprGain isInline vs o).max (exprGain isInline vs n)))
 
-partial def stmtsGain (vs : List String) (ss : List Stmt) : Gain :=
+partial def stmtsGain (isInline : String → Bool) (vs : List String) (ss : List Stmt) : Gain :=
   ss.foldl (fun g s => g.max (match s with
-    | .let _ _ _ _ e | .ret _ e | .expr _ e | .letTuple _ _ e => exprGain vs e
-    | .assign _ p e => (placeGain vs p).max (exprGain vs e)
+    | .let _ _ _ _ e | .ret _ e | .expr _ e | .letTuple _ _ e => exprGain isInline vs e
+    | .assign _ p e => (placeGain isInline vs p).max (exprGain isInline vs e)
     | .forRange _ _ _ lo hi body =>
       -- constant bounds give the nested loop a known trip count
       (if (derived vs lo || derived vs hi) && constGiven vs lo && constGiven vs hi then Gain.strong
-       else if mentions vs lo || mentions vs hi then .weak else .none).max (stmtsGain vs body)
+       else if mentions vs lo || mentions vs hi then .weak else .none).max (stmtsGain isInline vs body)
     | .forChunks _ _ _ srcs body =>
-      srcs.foldl (fun g c => g.max (placeGain vs c.src)) (stmtsGain vs body)
+      srcs.foldl (fun g c => g.max (placeGain isInline vs c.src)) (stmtsGain isInline vs body)
     | .while _ c m body =>
-      (if mentions vs c || m.any (mentions vs) then Gain.weak else .none).max (stmtsGain vs body)
+      (if mentions vs c || m.any (mentions vs) then Gain.weak else .none).max (stmtsGain isInline vs body)
     | .brk _ => .none)) .none
 end
 
@@ -269,8 +271,14 @@ partial def taintExpr (vs : List String) : Expr → List String
 end
 
 /-- The gain of expanding a loop over `v` with body `body`. -/
-def gainOf (v : String) (body : List Stmt) : Gain :=
-  stmtsGain (taintStmts [v] body) body
+def gainOf (v : String) (body : List Stmt) (isInline : String → Bool := fun _ => false) : Gain :=
+  stmtsGain isInline (taintStmts [v] body) body
+
+/-- Cap on the estimated size of a non-inline callee: small struct/scalar helpers are often
+auto-inlined later by `Optimize.inlineBody` (up to 180 instructions), and large non-inlined
+calls (ray intersection, heavy helpers) still dominate loop overhead so unrolling around them
+for a weak gain only multiplies register pressure and code size. -/
+def nonInlineCap : Nat := 48
 
 /-- The size of every `inline fun`, callees first; a cycle (rejected elsewhere) counts as 0. -/
 partial def inlineCosts (p : Program) : Std.HashMap String Nat :=
@@ -292,6 +300,28 @@ partial def inlineCosts (p : Program) : Std.HashMap String Nat :=
           (memo.insert n c, c)
       | none => (memo, 0)
   p.funcs.foldl (fun m f => if f.isInline then (go [] m f.name).1 else m) {}
+
+/-- Estimated size of every module function when called from a loop: `inline fun`s get their
+full inlined cost, while non-inline functions are capped at `nonInlineCap`. -/
+partial def callCosts (p : Program) : Std.HashMap String Nat :=
+  let byName : Std.HashMap String Func := p.funcs.foldl (fun m f => m.insert f.name f) {}
+  let rec go (visiting : List String) (memo : Std.HashMap String Nat) (n : String) :
+      Std.HashMap String Nat × Nat :=
+    match memo.get? n with
+    | some c => (memo, c)
+    | none =>
+      match byName.get? n with
+      | some f =>
+        if visiting.contains n then (memo, 0) else
+        match f.body with
+        | none => (memo, 0)
+        | some b =>
+          let memo := b.callees.foldl (fun m c => (go (n :: visiting) m c).1) memo
+          let raw := exprCost (fun g => (memo.get? g).getD 0) b
+          let c := if f.isInline then raw else min nonInlineCap raw
+          (memo.insert n c, c)
+      | none => (memo, 0)
+  p.funcs.foldl (fun m f => (go [] m f.name).1) {}
 
 /-- Expand this loop? `trips` iterations, `body` its estimated size, `gain` what constant
 copies of the variable gain (`gainOf`), `left` the function's remaining budget. -/

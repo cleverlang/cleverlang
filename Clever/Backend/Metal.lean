@@ -480,8 +480,15 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
   | .alloca d size _ => do
     let e := fc.elems.getD (.stack fc.fname d) 1
     let n := max 1 (size / e)
-    if size > 0 then
-      emit s!"{ind}for (uint clv_i = 0u; clv_i < {n}u; clv_i++) m{d}[clv_i] = 0;"
+    let inLoop := frames.any fun
+      | .loop _ | .merged _ _ => true
+      | .block _ => false
+    if size > 0 && inLoop then
+      if n ≤ 8 then
+        let zs := (List.range n).map fun i => s!"m{d}[{i}] = 0;"
+        emit (ind ++ " ".intercalate zs)
+      else
+        emit s!"{ind}for (uint clv_i = 0u; clv_i < {n}u; clv_i++) m{d}[clv_i] = 0;"
     emit s!"{ind}l{d} = m{d};"
   | .dataAddr d seg => emit s!"{ind}l{d} = clv_d_{sanitize seg};"
   | .addr d a => do emit s!"{ind}l{d} = {(← addrExpr fc a).1};"
@@ -739,8 +746,16 @@ def printInstance (m : Module) (k : Kernel) (elems : Std.HashMap Root Nat)
     if let .alloca d size _ := i then
       let e := elems.getD (.stack fname d) 1
       emit s!"  {elemTy e} m{d}[{max 1 (size / e)}] = \{};"
-  let (_, uses) := labelsOf f.body
-  unless uses.isEmpty do emit "  uint clv_br = 0u;"
+  let rec needsBr : List Inst → Bool
+    | [] => false
+    | i :: rest =>
+      (match i with
+        | .block l [.loop lp b] => !(escaping [l, lp] b).isEmpty || needsBr b
+        | .block l b => !(escaping [l] b).isEmpty || needsBr b
+        | .loop l b => !(escaping [l] b).isEmpty || needsBr b
+        | .ite _ t e => needsBr t || needsBr e
+        | _ => false) || needsBr rest
+  if needsBr f.body then emit "  uint clv_br = 0u;"
   insts fc [] "  " f.body
   let falls := match f.body.getLast? with
     | some (.ret _) => false

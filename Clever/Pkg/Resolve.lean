@@ -350,19 +350,22 @@ def Tables.crossReexports (t : Tables) : Except String (List (String × String))
       if d.pkg != r.scope.1 then out := out ++ [(r.scope.1, d.gname)]
   return out.eraseDups
 
-/-- Names written in a file that resolve to a declaration (see the module doc). -/
-def Tables.lookup (t : Tables) (fi : Nat) (p : Pos) (n : String) : Except String (Option GDecl) := do
+/-- Names written in a file that resolve to a declaration (see the module doc). When
+`deferHidden` is true, hidden-declaration visibility errors are returned as `(none, some msg)`
+instead of throwing immediately so `Elab` reports them only if `this` does not resolve the name. -/
+def Tables.lookup (t : Tables) (fi : Nat) (p : Pos) (n : String) (deferHidden : Bool := false) :
+    Except String (Option GDecl × Option String) := do
   let f := t.files[fi]!
   let pkg := f.seg.pkg
   let mod := f.seg.mod
   let cands := t.named n
   -- the file itself
-  if let some d := cands.find? (fun d => d.file == fi && d.name == n) then return some d
+  if let some d := cands.find? (fun d => d.file == fi && d.name == n) then return (some d, none)
   -- the rest of the module
   let same := cands.filter fun d => d.pkg == pkg && d.mod == mod && d.file != fi && d.name == n
-  if let some d := same.find? (·.vis != .priv) then return some d
+  if let some d := same.find? (·.vis != .priv) then return (some d, none)
   -- explicit imports
-  if let some (_, i) := (t.explicit[fi]!).find? (·.1 == n) then return some t.decls[i]!
+  if let some (_, i) := (t.explicit[fi]!).find? (·.1 == n) then return (some t.decls[i]!, none)
   -- wildcard imports
   let ws := t.wild[fi]!
   let mut hits : List (String × String × Nat) := []
@@ -372,17 +375,23 @@ def Tables.lookup (t : Tables) (fi : Nat) (p : Pos) (n : String) : Except String
   if hits.length > 1 then
     let names := hits.map fun (wp, wm, _) => scopeName wp wm
     throw (p.errorAt s!"`{n}` is visible from two wildcard imports ({", ".intercalate names}); import it by name (`import {names[0]!}.{n}`)")
-  if let some (_, _, i) := hits[0]? then return some t.decls[i]!
+  if let some (_, _, i) := hits[0]? then return (some t.decls[i]!, none)
   -- helpful errors for a name that exists but is not visible here
-  if let some d := same[0]? then
-    throw (p.errorAt s!"`{n}` is private to {t.files[d.file]!.seg.path}")
-  let hidden := cands.filter fun d => ws.contains (d.pkg, d.mod) && d.vis != .pub && d.name == n
-  if let some d := hidden[0]? then
-    throw (p.errorAt s!"`{n}` is {d.vis.word} to {if d.vis == .priv then t.files[d.file]!.seg.path else "package `" ++ d.pkg ++ "`"}")
-  if !pkg.isEmpty then
-    if let some d := cands.find? (fun d => d.pkg == pkg && d.mod != mod && d.vis != .priv) then
-      throw (p.errorAt s!"`{n}` is declared in module `{scopeName d.pkg d.mod}`: import it (`import {scopeName d.pkg d.mod}.{n}`)")
-  return none
+  let hiddenMsg? : Option String :=
+    if let some d := same[0]? then
+      some s!"`{n}` is private to {t.files[d.file]!.seg.path}"
+    else
+      let hidden := cands.filter fun d => ws.contains (d.pkg, d.mod) && d.vis != .pub && d.name == n
+      if let some d := hidden[0]? then
+        some s!"`{n}` is {d.vis.word} to {if d.vis == .priv then t.files[d.file]!.seg.path else "package `" ++ d.pkg ++ "`"}"
+      else if !pkg.isEmpty then
+        (cands.find? (fun d => d.pkg == pkg && d.mod != mod && d.vis != .priv)).map fun d =>
+          s!"`{n}` is declared in module `{scopeName d.pkg d.mod}`: import it (`import {scopeName d.pkg d.mod}.{n}`)"
+      else none
+  if let some msg := hiddenMsg? then
+    if deferHidden then return (none, some msg)
+    throw (p.errorAt msg)
+  return (none, none)
 
 /-! ## Renaming -/
 
@@ -390,18 +399,47 @@ structure Env where
   t : Tables
   file : Nat
   locals : List String := []
+  inThis : Bool := false
 
 def Env.bind (env : Env) (ns : List String) : Env := { env with locals := ns ++ env.locals }
 
-/-- Global names referenced, for reachability. -/
-abbrev R := StateT (Array String) (Except String)
+structure RState where
+  refs : Array String := #[]
+  hiddenErrs : Array (Pos × String × String) := #[]
+  aliasSrc : Array (Pos × String × String) := #[]
+
+/-- Global names referenced, for reachability, plus deferred visibility/alias metadata for `Elab`. -/
+abbrev R := StateT RState (Except String)
+
+private def liftR {α} (x : Except String α) : R α := fun s => do return (← x, s)
 
 def Env.name (env : Env) (p : Pos) (n : String) : R String := do
   if env.locals.contains n then return n
-  match ← liftM (env.t.lookup env.file p n) with
-  | some d => modify (·.push d.gname); return d.gname
-  | none => return n
-where liftM {α} (x : Except String α) : R α := fun s => do return (← x, s)
+  match ← liftR (env.t.lookup env.file p n) with
+  | (some d, _) => modify fun s => { s with refs := s.refs.push d.gname }; return d.gname
+  | (none, _) => return n
+
+/-- Resolve a value/callee/lvalue name `n` at `p`, returning `(resolved, hitGlobal)`. Inside
+`env.inThis` (methods/impls with `this` or lambdas/call-blocks whose implicit `this`/`it`
+bindings `Elab` determines), hidden visibility errors are deferred to `hiddenErrs` and aliased
+imports are recorded in `aliasSrc`; outside `env.inThis`, visibility errors fail immediately
+(so unreachable functions in dependency modules are still checked). -/
+def Env.valNameHit (env : Env) (p : Pos) (n : String) : R (String × Bool) := do
+  if env.locals.contains n then return (n, false)
+  match ← liftR (env.t.lookup env.file p n (deferHidden := env.inThis)) with
+  | (some d, _) =>
+    modify fun s =>
+      let refs := s.refs.push d.gname
+      let aliasSrc := if env.inThis && d.name != n then s.aliasSrc.push (p, d.gname, n) else s.aliasSrc
+      { s with refs, aliasSrc }
+    return (d.gname, true)
+  | (none, some msg) =>
+    modify fun s => { s with hiddenErrs := s.hiddenErrs.push (p, n, msg) }
+    return (n, false)
+  | (none, none) => return (n, false)
+
+def Env.valName (env : Env) (p : Pos) (n : String) : R String :=
+  (·.1) <$> env.valNameHit p n
 
 /-- `Y.d` in a type or a length: `Y` resolved. -/
 def Env.dotted (env : Env) (p : Pos) (n : String) : R String := do
@@ -423,7 +461,7 @@ partial def Env.ty (env : Env) : TypeExpr → R TypeExpr
   | .intArg p v => pure (.intArg p v)
   | .tuple p ts => return .tuple p (← ts.mapM env.ty)
   | .optional p t => return .optional p (← env.ty t)
-  | .fn p ps r o => return .fn p (← ps.mapM fun (m, t) => do pure (m, ← env.ty t)) (← env.ty r) o
+  | .fn p ps r o hr => return .fn p (← ps.mapM fun (m, t) => do pure (m, ← env.ty t)) (← env.ty r) o hr
 
 mutual
 partial def Env.expr (env : Env) : Expr → R Expr
@@ -434,11 +472,26 @@ partial def Env.expr (env : Env) : Expr → R Expr
   | .null p => pure (.null p)
   | .bytesLit p bs => pure (.bytesLit p bs)
   | .strLit p ts es => return .strLit p ts (← es.mapM env.expr)
-  | .ident p n => return .ident p (← env.name p n)
+  | .ident p n => return .ident p (← env.valName p n)
   | .unary p op a => return .unary p op (← env.expr a)
   | .binary p op a b => return .binary p op (← env.expr a) (← env.expr b)
-  | .call p f as => return .call p (← env.name p f) (← as.mapM env.arg)
-  | .tyCall p f ts as => return .tyCall p (← env.name p f) (← ts.mapM env.ty) (← as.mapM env.arg)
+  | .call p f as => do
+    let as' ← as.mapM env.arg
+    if env.locals.contains f then return .call p f as'
+    let (resolved, hit) ← env.valNameHit p f
+    -- an unqualified call inside a method, impl or receiver lambda may target an
+    -- extension function of a built-in receiver type (`trim()` on `String`, `triple()` on `U32`)
+    if env.inThis && !hit then
+      modify fun s => { s with refs := s.refs.push ("$" ++ f) }
+    return .call p resolved as'
+  | .tyCall p f ts as => do
+    let ts' ← ts.mapM env.ty
+    let as' ← as.mapM env.arg
+    if env.locals.contains f then return .tyCall p f ts' as'
+    let (resolved, hit) ← env.valNameHit p f
+    if env.inThis && !hit then
+      modify fun s => { s with refs := s.refs.push ("$" ++ f) }
+    return .tyCall p resolved ts' as'
   | .methodCall p r m as => do
     if m.startsWith "records<" && m.endsWith ">" then
       -- The parser stores the record type in the built-in method's name.
@@ -447,7 +500,7 @@ partial def Env.expr (env : Env) : Expr → R Expr
       return .methodCall p (← env.expr r) s!"records<{resolved}>" (← as.mapM env.arg)
     -- a method call may name an extension function of a built-in type (`x.toStr()` on an
     -- F64, `s.trim()` on a String), which no type name in the text brings in
-    modify (·.push ("$" ++ m))
+    modify fun s => { s with refs := s.refs.push ("$" ++ m) }
     return .methodCall p (← env.expr r) m (← as.mapM env.arg)
   | .field p r n => return .field p (← env.expr r) n
   | .index p a i => return .index p (← env.expr a) (← env.expr i)
@@ -462,7 +515,10 @@ partial def Env.expr (env : Env) : Expr → R Expr
   | .tupleField p r k => return .tupleField p (← env.expr r) k
   | .vecCons p l n m as => return .vecCons p (← env.ty l) (← env.ty n) m (← as.mapM env.arg)
   | .bufCons p t m as => return .bufCons p (← env.ty t) m (← as.mapM env.arg)
-  | .safeMember p r n as => return .safeMember p (← env.expr r) n (← as.mapM (·.mapM env.arg))
+  | .safeMember p r n as => do
+    if as.isSome then
+      modify fun s => { s with refs := s.refs.push ("$" ++ n) }
+    return .safeMember p (← env.expr r) n (← as.mapM (·.mapM env.arg))
   | .elvis p a b => return .elvis p (← env.expr a) (← env.expr b)
   | .tryE p e => return .tryE p (← env.expr e)
   | .unwrap p e => return .unwrap p (← env.expr e)
@@ -479,14 +535,16 @@ partial def Env.expr (env : Env) : Expr → R Expr
     let inner := env.bind (idx :: srcs.map (·.name))
     return .parReduce p gpu (← grain.mapM env.expr) idx srcs' (← inner.expr body)
   | .lambda p ps body => do
-    let inner := env.bind ((ps.map (·.map (·.2))).getD ["it"])
+    let inner := { env.bind ((ps.map (·.map (·.2))).getD []) with inThis := true }
     return .lambda p ps (← inner.stmts body)
 
 partial def Env.arg (env : Env) : Arg → R Arg
+  | .mk p n (.block bp ss) =>
+    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss))
   | .mk p n v => return .mk p n (← env.expr v)
 
 partial def Env.lv (env : Env) : LValue → R LValue
-  | .var p n => return .var p (← env.name p n)
+  | .var p n => return .var p (← env.valName p n)
   | .index p b i => return .index p (← env.lv b) (← env.expr i)
   | .field p b n => return .field p (← env.lv b) n
 
@@ -531,7 +589,8 @@ those whose text `keepEnsures` accepts. -/
 def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
     (keepEnsures : String → Bool := fun _ => false) : R FunDecl := do
   let tenv := env.bind ("This" :: f.tparams.map (·.2))
-  let inner := tenv.bind (f.params.map (·.name))
+  let inner := { tenv.bind (f.params.map (·.name)) with
+                 inThis := env.inThis || (match f.params with | p :: _ => p.name == "this" | [] => false) }
   let ens := inner.bind ["result", "old"]
   let params ← f.params.mapM tenv.param
   let ret ← f.ret.mapM tenv.ty
@@ -662,8 +721,8 @@ def isExportDecl : Decl → Bool
 
 def gnameOf (opts : Options) (rootPkg : String) (f : PFile) (d : Decl) (vis : Vis) : String :=
   if isExternDecl d then d.name
-  -- the standard library's names are the language's (`Monoid` is what `par reduce` looks
-  -- up, SPEC-v3 §5.4): package `std` keeps its public names
+  -- the standard library's public/internal names are the language's (`Monoid` for `par reduce`,
+  -- `Hash` for `@derive(Hash)`): visibility and imports are still enforced per module under `src/`
   else if f.seg.pkg == "std" && vis != .priv then d.name
   else if f.seg.isEntry && !opts.wholePackage then d.name
   else if opts.wholePackage && f.seg.pkg == rootPkg && vis != .priv && (f.seg.mod.isEmpty || isExportDecl d) then d.name
@@ -794,9 +853,10 @@ def tables (opts : Options) (files : Array PFile) : Except String Tables := do
     if g.pkg == rootPkg then acc.insert g.name else acc) {}
   return { files, decls, explicit, wild, byName, rootNames, reexps }
 
-/-- One declaration of file `f` renamed, with the gnames it references. -/
+/-- One declaration of file `f` renamed, with the gnames it references and deferred `this`-scope
+visibility/alias metadata. -/
 def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d : Decl) :
-    Except String (Decl × List String) := do
+    Except String (Decl × List String × List (Pos × String × String) × List (Pos × String × String)) := do
   let env : Env := { t, file := f.idx }
   let root := isRoot opts rootPkg f
   let keepProofs := f.seg.isEntry && !opts.wholePackage
@@ -893,21 +953,24 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       let m ← env.name i.modulePos i.module
       return .inst { i with name := gn i.name, module := m, args := ← i.args.mapM env.expr }
     | .trait tr => do
-      let inner := env.bind ["This"]
+      let supers ← tr.supers.mapM (env.name tr.pos)
+      let inner := env.bind ("This" :: tr.tparams.map (·.2))
       let methods ← tr.methods.mapM fun m => inner.func m m.name keepProofs
-      return .trait { tr with name := gn tr.name, methods }
+      return .trait { tr with name := gn tr.name, supers, methods }
     | .impl im => do
       let trait ← env.name im.pos im.trait
-      let head ← env.ty im.head
-      let inner := env.bind ["This"]
+      let tenv := env.bind (im.tparams.map (·.2))
+      let bounds ← im.bounds.mapM fun (tv, trs) => return (tv, ← trs.mapM (env.name im.pos))
+      let head ← tenv.ty im.head
+      let inner := tenv.bind ["This"]
       let methods ← im.methods.mapM fun m => inner.func m m.name keepProofs
       -- the proofs an impl gives for its trait's laws go like those of a `law`: another
       -- file's are dropped (its laws stay stated for this program, unproven), since the
       -- renamed and possibly sealed (SPEC-v3 §8.1) definitions they name do not unfold here
       let laws := if keepProofs || opts.depLaws then im.laws else []
-      return .impl { im with trait, head, methods, laws }
-  let (d', refs) ← act.run #[]
-  return (d', refs.toList.eraseDups)
+      return .impl { im with trait, bounds, head, methods, laws }
+  let (d', st) ← act.run {}
+  return (d', st.refs.toList.eraseDups, st.hiddenErrs.toList, st.aliasSrc.toList)
 
 /-- The name a kept-ness test uses for a declaration (`impl` has none). -/
 private def keyOf (d : Decl) : Option String :=
@@ -1057,7 +1120,7 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       todo := todo.push (d, f)
   let renamed ← Par.parMapE (fun (d, f) => renameDecl t opts rootPkg f d) todo (minChunk := 8)
   let all : Array (Decl × List String × PFile) :=
-    (renamed.zip todo).map fun ((d', refs), (_, f)) => (d', refs, f)
+    (renamed.zip todo).map fun ((d', refs, _, _), (_, f)) => (d', refs, f)
   -- reachability from the root files (a worklist over names)
   let globals : Std.HashSet String := t.decls.foldl (fun s g => s.insert g.gname) {}
   let mut byName : Std.HashMap String (List Nat) := {}
@@ -1130,8 +1193,16 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       let txt := ((txt.splitOn " proof by").headD txt).trimAscii.toString
       some (l.name, txt)
     | _ => none
+  let mut hiddenErrs : Array (Pos × String × String) := #[]
+  let mut aliasSrc : Array (Pos × String × String) := #[]
+  for i in [0:renamed.size] do
+    if kept[i]! then
+      let (_, _, hs, as_) := renamed[i]!
+      for h in hs do hiddenErrs := hiddenErrs.push h
+      for a in as_ do aliasSrc := aliasSrc.push a
   let reexported ← t.crossReexports
   let publicKeys ← t.publicKeys
-  return { prog := ⟨out⟩, owner, transparent, segs, rootPkg, lawText, toks, reexported, publicKeys }
+  return { prog := { decls := out, hiddenErrs := hiddenErrs.toList, aliasSrc := aliasSrc.toList },
+           owner, transparent, segs, rootPkg, lawText, toks, reexported, publicKeys }
 
 end Clever.Pkg

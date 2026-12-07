@@ -24,7 +24,11 @@
 #      feasibility test);
 #   9. modules (SPEC-v3 §8.10): modules/mlib keeps its sources in src/ (modules as
 #      directories, re-exports); modules/app uses it on every target; content hashes (a
-#      flat package's as before modules), the store, and the errors of module imports.
+#      flat package's as before modules), the store, and the errors of module imports;
+#  10. receiver lambdas across packages: built-in extension reachability via unqualified
+#      `this` calls (trailing & parenthesized `.block`), cross-file `this` field shadowing
+#      vs `const`, aliased `const` imports (`as`), and hidden `private` functions vs
+#      visibility errors.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 C=${CLEVER:-.lake/build/bin/clever}
@@ -328,5 +332,571 @@ mkdir -p "$T/mw/mlib/src/net/util2"; printf 'package mlib\n\nfun parse(x: U64): 
 out=$(cd "$T/mw/app" && "$OLDPWD/$C" build . -o "$T/mw/o" 2>&1 || true)
 mwant "a declaration moved between modules" "$out" 'definition mlib::/net::scale moved to mlib::/net/v2::scale (the same code, spec and signature)'
 echo "modules: $mods runs and errors, content hashes, the store, re-exports, budgets, layouts, a package build"
+
+# 10. receiver lambdas across packages and multi-file modules
+R="$T/recv"
+mkdir -p "$R/ext" "$R/app"
+cat > "$R/ext/clever.toml" <<'EOF'
+[package]
+name = "ext"
+EOF
+cat > "$R/ext/types.clvr" <<'EOF'
+package ext
+
+const scale: U32 = 100u32
+const otherConst: U32 = 77u32
+const it: U32 = 42u32
+
+fun U32.triple(this): U32 = this * 3u32
+fun U32.quad(this): U32 = this * 4u32
+fun String.tag(&this): String = "[${this}]"
+fun <T> Buf<T>.countPlus(&this, n: U64): U64 = this.len + n
+
+fun withU32(x: U32, body: U32.() -> U32): U32 = body(x)
+fun withU32Arg(x: U32, y: U32, body: U32.(U32) -> U32): U32 = body(x, y)
+fun runThunk(body: () -> U32): U32 = body()
+fun withStr(s: &String, body: (&String).() -> String): String = body(s)
+fun <T> withBuf(b: &mut Buf<T>, body: (&mut Buf<T>).() -> U64): U64 = body(b)
+fun applyU32(x: U32, body: (U32) -> U32): U32 = body(x)
+
+data Panel(val score: U32, val scale: U32)
+
+fun buildPanel(p: &mut Panel, body: (&mut Panel).() -> Unit) {
+  body(p)
+}
+EOF
+cat > "$R/ext/panel_impl.clvr" <<'EOF'
+package ext
+
+impl Panel {
+  fun add(&mut this, n: U32) {
+    this = Panel(score + n, scale)
+  }
+
+  fun addTriple(&mut this, n: U32) {
+    add(withU32(n) { triple() })
+  }
+
+  fun total(&this): U32 = score * scale
+}
+EOF
+cat > "$R/ext/hidden.clvr" <<'EOF'
+package ext
+
+private fun triple(x: U32): U32 = 999u32
+private fun add(x: U32): U32 = 999u32
+private fun get(x: U32): U32 = 999u32
+private fun secretOnly(x: U32): U32 = 999u32
+EOF
+
+cat > "$R/app/clever.toml" <<'EOF'
+[package]
+name = "app"
+[deps]
+ext = { path = "../ext" }
+EOF
+cat > "$R/app/hidden.clvr" <<'EOF'
+package app
+
+private fun triple(x: U32): U32 = 888u32
+private fun add(x: U32): U32 = 888u32
+private fun get(x: U32): U32 = 888u32
+private fun appSecret(x: U32): U32 = 888u32
+EOF
+cat > "$R/app/wild.clvr" <<'EOF'
+package app
+
+import ext.*
+
+fun wildCheck(x: U32): U32 {
+  val t = withU32(x) { triple() }
+  val s = "ok"
+  val tagged = withStr(s, { tag() })
+  var p = Panel(t, 2u32)
+  buildPanel(p) {
+    add(5u32)
+    addTriple(1u32)
+  }
+  var b = Buf<U32>()
+  val bufSum = withBuf(b) {
+    push(10u32)
+    countPlus(len()) + (get(0u64) ?: 0u32).toU64()
+  }
+  return p.total() + tagged.len.truncU32() + bufSum.truncU32()
+}
+EOF
+cat > "$R/app/main.clvr" <<'EOF'
+package app
+
+import ext.{Panel, buildPanel, withU32, withU32Arg, runThunk, withStr, withBuf, scale, it, otherConst as cap}
+
+data HasOther(val otherConst: U32)
+data HasCap(val cap: U32)
+data HasSecretCap(val cap: Secret<U32>)
+data HofBox(val hof: ((U32) -> U32) -> U32)
+data Counter(val v: U32)
+
+impl Counter {
+  fun update(this, delta: U32): U32 = this.v + delta
+}
+
+fun withOther(h: &HasOther, body: (&HasOther).() -> U32): U32 = body(h)
+fun withCap(h: &HasCap, body: (&HasCap).() -> U32): U32 = body(h)
+fun withSecretCap(h: &HasSecretCap, body: (&HasSecretCap).() -> Secret<U32>): Secret<U32> = body(h)
+fun runParamHof(hof: ((U32) -> U32) -> U32): U32 = hof { it + 1u32 }
+fun takeStored(f: Fn<(U32) -> U32>): U32 = f(10u32)
+
+export fun runTrailing(): U32 = withU32(7u32) { triple() }
+
+export fun runParenBlock(): String {
+  val s = "ok"
+  return withStr(s, { tag() })
+}
+
+export fun runPanel(): U32 {
+  var p = Panel(2u32, 3u32)
+  buildPanel(p) {
+    add(5u32)
+    add(scale)
+  }
+  return p.total() * 1000u32 + scale
+}
+
+export fun runAlias(): U32 {
+  val a = HasOther(999u32)
+  val b = HasCap(12u32)
+  val fromConst = withOther(a) { cap }
+  val fromField = withCap(b) { cap }
+  return fromConst * 100u32 + fromField
+}
+
+export fun runWild(): U32 = wildCheck(7u32)
+
+export fun runBuf(): U64 {
+  var b = Buf<U32>()
+  return withBuf(b) {
+    push(10u32)
+    push(20u32)
+    countPlus(len()) + (get(0u64) ?: 0u32).toU64()
+  }
+}
+
+export fun runZeroArgIt(): U64 {
+  val a = withU32(5u32) { this + it }.toU64()
+  val b = runThunk { it }.toU64()
+  val c = withU32(3u32, { this + it }).toU64()
+  val d = runThunk({ it }).toU64()
+  val e = withU32Arg(5u32, 10u32) { this + it }.toU64()
+  return (((a * 100u64 + b) * 100u64 + c) * 100u64 + d) * 100u64 + e
+}
+
+export fun runSafeExt(): U32 {
+  val someX: U32? = 6u32
+  val noneX: U32? = null
+  return (someX?.quad() ?: 0u32) * 100u32 + (noneX?.quad() ?: 7u32)
+}
+
+export fun runSecretAlias(s: Secret<U32>): Secret<U32> = withSecretCap(HasSecretCap(s)) { cap }
+
+export fun runLocalFieldHof(): U32 {
+  val hof: ((U32) -> U32) -> U32 = { g -> g(10u32) }
+  val b = HofBox(hof)
+  val a = hof { it + 1u32 }
+  val p = runParamHof(hof)
+  val f = b.hof { it + 1u32 }
+  return a * 10000u32 + p * 100u32 + f
+}
+
+export fun runStoredBlock(): U32 = takeStored({ val k = it; { x -> x + k } })
+
+export fun runOverloadUpdate(): U32 {
+  val c = Counter(10u32)
+  val a = c.update({ val tmp = 1u32; tmp + it })
+  var m = Map<U64, U32>()
+  m.set(42u64, 5u32)
+  val ok1 = m.update({ val k = it.toU64(); k }, { it = it + 1u32 })
+  val ok2 = m.update({ val k = it.toU64(); k }) { it = it * 2u32 }
+  val b = if (ok1 && ok2) (m.get(42u64) ?: 0u32) else 0u32
+  return a * 100u32 + b
+}
+EOF
+
+recv_checks=0
+if "$C" lock --accept "$R/app" > "$R/lock.log" 2>&1; then
+  for want in '^dep ext$' '^  def U32\$triple fun ' '^  def U32\$quad fun ' '^  def String\$tag fun ' '^  def Buf\$countPlus generic ' '^  def ext::Panel\$total fun '; do
+    grep -q "$want" "$R/app/clever.lock" \
+      || { echo "FAIL recv: lock missing $want"; cat "$R/app/clever.lock"; fail=1; }
+  done
+  for absent in 'ext::hidden::' 'secretOnly' 'ext::applyU32'; do
+    if grep -q "$absent" "$R/app/clever.lock"; then
+      echo "FAIL recv: lock unexpectedly lists $absent"; cat "$R/app/clever.lock"; fail=1
+    fi
+  done
+  "$C" build "$R/app" -o "$R/out" > "$R/build.log" 2>&1 \
+    || { echo "FAIL recv: clever build failed"; cat "$R/build.log"; fail=1; }
+else
+  echo "FAIL recv: clever lock --accept failed"; cat "$R/lock.log"; fail=1
+fi
+
+expect_recv_run() { # fn want
+  for tgt in "" "--target c" "--target wasm"; do
+    set +e
+    out=$("$C" run "$R/app/main.clvr" "$1" $tgt 2>&1)
+    code=$?
+    set -e
+    got=${out##*$'\n'}
+    if [[ $code != 0 || "$got" != "$2" ]]; then
+      echo "FAIL recv: $1 ${tgt:-interp} (exit $code) gave '$got', want '$2'"
+      echo "  output: $out"
+      fail=1
+    fi
+  done
+  recv_checks=$((recv_checks + 1))
+}
+expect_recv_run runTrailing "21"
+expect_recv_run runParenBlock '"[ok]"'
+expect_recv_run runPanel "30100"
+expect_recv_run runAlias "7712"
+expect_recv_run runWild "74"
+expect_recv_run runBuf "14"
+expect_recv_run runZeroArgIt "4742454215"
+expect_recv_run runSafeExt "2407"
+expect_recv_run runLocalFieldHof "111111"
+expect_recv_run runStoredBlock "52"
+expect_recv_run runOverloadUpdate "5312"
+
+# Sanity: `clever secrets` preserves package aliasSrc (non-vacuous: `cap` must resolve to
+# `HasSecretCap.cap : Secret<U32>`, not aliased `ext::otherConst : U32`, and report runSecretAlias)
+"$C" secrets "$R/app/main.clvr" > "$R/secrets.log" 2>&1 \
+  || { echo "FAIL recv: clever secrets failed on app/main.clvr"; cat "$R/secrets.log"; fail=1; }
+grep -q 'runSecretAlias' "$R/secrets.log" \
+  || { echo "FAIL recv: clever secrets output missing runSecretAlias"; cat "$R/secrets.log"; fail=1; }
+recv_checks=$((recv_checks + 1))
+
+expect_recv_err() { # name body want
+  local d="$R/neg_$1"
+  mkdir -p "$d"
+  cat > "$d/clever.toml" <<'EOF'
+[package]
+name = "neg"
+[deps]
+ext = { path = "../ext" }
+EOF
+  printf '%s\n' "$2" > "$d/main.clvr"
+  set +e
+  out=$("$C" check "$d/main.clvr" 2>&1)
+  code=$?
+  set -e
+  if [[ $code == 0 || "$out" != *"$3"* ]]; then
+    echo "FAIL recv ($1): expected error containing '$3' (exit $code)"
+    echo "  got: $out"
+    fail=1
+  fi
+  recv_checks=$((recv_checks + 1))
+}
+
+# Negative 1: calling a genuinely private non-method from ext inside a receiver lambda
+expect_recv_err priv_nonmethod 'package neg
+import ext.*
+export fun f(): U32 = withU32(1u32) { secretOnly(this) }' '`secretOnly` is private to '
+
+# Negative 2: calling a hidden private `get` inside a plain (non-receiver) lambda via wildcard import
+expect_recv_err priv_plain_lambda 'package neg
+import ext.*
+export fun f(): U32 = applyU32(5u32) { x -> get(x) }' '`get` is private to '
+
+# Negative 3: calling a hidden private `get` inside a parenthesized plain `.block` lambda
+expect_recv_err priv_plain_block 'package neg
+import ext.*
+export fun f(): U32 = applyU32(5u32, { get(it) })' '`get` is private to '
+
+# Negative 4: calling a same-package sibling file's private `get` inside a plain lambda
+mkdir -p "$R/neg_local_plain"
+cat > "$R/neg_local_plain/clever.toml" <<'EOF'
+[package]
+name = "neg"
+[deps]
+ext = { path = "../ext" }
+EOF
+cat > "$R/neg_local_plain/priv.clvr" <<'EOF'
+package neg
+private fun get(x: U32): U32 = 999u32
+EOF
+cat > "$R/neg_local_plain/main.clvr" <<'EOF'
+package neg
+import ext.{applyU32}
+export fun f(): U32 = applyU32(5u32) { x -> get(x) }
+EOF
+set +e; out=$("$C" check "$R/neg_local_plain/main.clvr" 2>&1); code=$?; set -e
+if [[ $code == 0 || "$out" != *'`get` is private to '* ]]; then
+  echo "FAIL recv (local_plain): expected visibility error (exit $code)"; echo "  got: $out"; fail=1
+fi
+recv_checks=$((recv_checks + 1))
+
+# Negative 5: calling a same-package sibling file's private non-method inside a receiver lambda
+mkdir -p "$R/neg_local_recv"
+cp "$R/app/clever.toml" "$R/app/hidden.clvr" "$R/neg_local_recv/"
+cat > "$R/neg_local_recv/main.clvr" <<'EOF'
+package app
+import ext.{withU32}
+export fun f(): U32 = withU32(1u32) { appSecret(this) }
+EOF
+set +e; out=$("$C" check "$R/neg_local_recv/main.clvr" 2>&1); code=$?; set -e
+if [[ $code == 0 || "$out" != *'`appSecret` is private to '* ]]; then
+  echo "FAIL recv (local_recv): expected visibility error (exit $code)"; echo "  got: $out"; fail=1
+fi
+recv_checks=$((recv_checks + 1))
+
+# Negative 6: calling a hidden private `get` inside a `this` scope whose receiver has NO `get` method
+expect_recv_err priv_nonrecv_builtin 'package neg
+import ext.*
+data Ui(val x: U32)
+impl Ui {
+  fun bad(&this): U32 = get(1u32)
+}
+export fun f(): U32 = Ui(0u32).bad()' '`get` is private to '
+
+# Sanity (Finding 1): `clever secrets` preserves package hiddenErrs
+set +e; out=$("$C" secrets "$R/neg_priv_nonmethod/main.clvr" 2>&1); code=$?; set -e
+if [[ $code == 0 || "$out" != *'`secretOnly` is private to '* ]]; then
+  echo "FAIL recv (secrets_hidden): expected visibility error (exit $code)"; echo "  got: $out"; fail=1
+fi
+recv_checks=$((recv_checks + 1))
+
+# Negative 7: private `it` from wildcard import inside 0-arg receiver, plain, and assign lambdas
+mkdir -p "$R/priv_it_ext" "$R/neg_priv_it_recv" "$R/neg_priv_it_plain" "$R/neg_priv_it_assign" "$R/pos_priv_it_hof"
+cat > "$R/priv_it_ext/clever.toml" <<'EOF'
+[package]
+name = "priv_it_ext"
+EOF
+cat > "$R/priv_it_ext/lib.clvr" <<'EOF'
+package priv_it_ext
+
+fun withU32(x: U32, body: U32.() -> U32): U32 = body(x)
+fun runThunk(body: () -> U32): U32 = body()
+private fun it(): U32 = 99u32
+EOF
+for kind in recv plain assign; do
+  d="$R/neg_priv_it_$kind"
+  cat > "$d/clever.toml" <<'EOF'
+[package]
+name = "neg"
+[deps]
+priv_it_ext = { path = "../priv_it_ext" }
+EOF
+done
+cat > "$R/neg_priv_it_recv/main.clvr" <<'EOF'
+package neg
+import priv_it_ext.*
+export fun f(): U32 = withU32(1u32) { it() }
+EOF
+cat > "$R/neg_priv_it_plain/main.clvr" <<'EOF'
+package neg
+import priv_it_ext.*
+export fun f(): U32 = runThunk { it() }
+EOF
+cat > "$R/neg_priv_it_assign/main.clvr" <<'EOF'
+package neg
+import priv_it_ext.*
+export fun f(): U32 = runThunk {
+  it = 1u32
+  0u32
+}
+EOF
+for kind in recv plain assign; do
+  set +e; out=$("$C" check "$R/neg_priv_it_$kind/main.clvr" 2>&1); code=$?; set -e
+  if [[ $code == 0 || "$out" != *'`it` is private to '* ]]; then
+    echo "FAIL recv (priv_it_$kind): expected visibility error (exit $code)"; echo "  got: $out"; fail=1
+  fi
+  recv_checks=$((recv_checks + 1))
+done
+# Positive: wildcard import with private `it` must NOT block implicit `it` in local/field HOF 1-arg lambdas
+cat > "$R/pos_priv_it_hof/clever.toml" <<'EOF'
+[package]
+name = "pos"
+[deps]
+priv_it_ext = { path = "../priv_it_ext" }
+EOF
+cat > "$R/pos_priv_it_hof/main.clvr" <<'EOF'
+package pos
+import priv_it_ext.*
+data HofBox(val hof: ((U32) -> U32) -> U32)
+export fun f(): U32 {
+  val hof: ((U32) -> U32) -> U32 = { g -> g(10u32) }
+  val b = HofBox(hof)
+  return hof { it + 1u32 } * 100u32 + b.hof { it + 2u32 }
+}
+EOF
+for tgt in "" "--target c" "--target wasm"; do
+  set +e
+  out=$("$C" run "$R/pos_priv_it_hof/main.clvr" f $tgt 2>&1)
+  code=$?
+  set -e
+  got=${out##*$'\n'}
+  if [[ $code != 0 || "$got" != "1112" ]]; then
+    echo "FAIL recv (pos_priv_it_hof ${tgt:-interp}): exit $code, got '$got', want '1112'"
+    echo "  output: $out"
+    fail=1
+  fi
+done
+recv_checks=$((recv_checks + 1))
+
+# Positive: aliased `import ext.{otherConst as it}` must NOT shadow implicit `it` in read,
+# write (`m.update`), and place/method (`withBuf`) positions!
+mkdir -p "$R/pos_alias_it"
+cat > "$R/pos_alias_it/clever.toml" <<'EOF'
+[package]
+name = "pos_alias_it"
+[deps]
+ext = { path = "../ext" }
+EOF
+cat > "$R/pos_alias_it/main.clvr" <<'EOF'
+package pos_alias_it
+import ext.{otherConst as it}
+
+fun apply1(x: U32, f: (U32) -> U32): U32 = f(x)
+fun withBufArg(b: &mut Buf<U32>, f: (&mut Buf<U32>) -> U64): U64 = f(b)
+
+export fun f(): U64 {
+  val r1 = apply1(10u32) { it + 5u32 }.toU64()
+  var m = Map<U64, U32>()
+  m.set(1u64, 20u32)
+  m.update(1u64, { it = it + 7u32 })
+  val r2 = (m.get(1u64) ?: 0u32).toU64()
+  var b = Buf<U32>()
+  val r3 = withBufArg(b) {
+    it.push(3u32)
+    it.push(4u32)
+    it.len
+  }
+  r1 * 1000u64 + r2 * 10u64 + r3 + it.toU64()
+}
+EOF
+for tgt in "" "--target c" "--target wasm"; do
+  set +e
+  out=$("$C" run "$R/pos_alias_it/main.clvr" f $tgt 2>&1)
+  code=$?
+  set -e
+  got=${out##*$'\n'}
+  # r1=15, r2=27, r3=2, ext::otherConst=77 => 15000 + 270 + 2 + 77 = 15349
+  if [[ $code != 0 || "$got" != "15349" ]]; then
+    echo "FAIL recv (pos_alias_it ${tgt:-interp}): exit $code, got '$got', want '15349'"
+    echo "  output: $out"
+    fail=1
+  fi
+done
+recv_checks=$((recv_checks + 1))
+
+# Positive: aliased unqualified `std` symbol (`gname` without `::`) must NOT be shadowed by
+# an enclosing local of the target name, and must still yield to implicit `it` in 1-arg lambdas.
+mkdir -p "$R/pos_alias_unqual_it"
+cat > "$R/pos_alias_unqual_it/clever.toml" <<EOF
+[package]
+name = "pos_alias_unqual_it"
+[deps]
+std = { path = "$PWD/lib/std" }
+EOF
+cat > "$R/pos_alias_unqual_it/main.clvr" <<'EOF'
+package pos_alias_unqual_it
+import std.strings.{isScalar as it}
+
+fun mapU64(x: U64, f: (U64) -> U64): U64 = f(x)
+fun runThunkBool(f: () -> Bool): Bool = f()
+
+export fun shadow(isScalar: U64): U64 = mapU64(10u64) { it + 1u64 }
+export fun zero(isScalar: U64): Bool = runThunkBool { it(65u32) }
+EOF
+for tgt in "" "--target c" "--target wasm"; do
+  set +e
+  out1=$("$C" run "$R/pos_alias_unqual_it/main.clvr" shadow 999 $tgt 2>&1)
+  code1=$?
+  out2=$("$C" run "$R/pos_alias_unqual_it/main.clvr" zero 999 $tgt 2>&1)
+  code2=$?
+  set -e
+  got1=${out1##*$'\n'}
+  got2=${out2##*$'\n'}
+  if [[ $code1 != 0 || "$got1" != "11" ]]; then
+    echo "FAIL recv (pos_alias_unqual_it shadow ${tgt:-interp}): exit $code1, got '$got1', want '11'"
+    echo "  output: $out1"
+    fail=1
+  fi
+  if [[ $code2 != 0 || "$got2" != "true" ]]; then
+    echo "FAIL recv (pos_alias_unqual_it zero ${tgt:-interp}): exit $code2, got '$got2', want 'true'"
+    echo "  output: $out2"
+    fail=1
+  fi
+done
+recv_checks=$((recv_checks + 1))
+
+# Positive: aliased record imported as `it` must NOT hijack `it.SIZE` to `Record.SIZE`.
+mkdir -p "$R/pos_alias_size"
+cat > "$R/pos_alias_size/clever.toml" <<'EOF'
+[package]
+name = "pos_alias_size"
+[deps]
+ext = { path = "../ext" }
+EOF
+cat > "$R/pos_alias_size/main.clvr" <<'EOF'
+package pos_alias_size
+import ext.{Panel as it}
+
+data SizeBox(val SIZE: U64)
+fun mapBox(b: SizeBox, f: (SizeBox) -> U64): U64 = f(b)
+
+export fun f(): U64 = mapBox(SizeBox(999u64)) { it.SIZE }
+EOF
+for tgt in "" "--target c" "--target wasm"; do
+  set +e
+  out=$("$C" run "$R/pos_alias_size/main.clvr" f $tgt 2>&1)
+  code=$?
+  set -e
+  got=${out##*$'\n'}
+  if [[ $code != 0 || "$got" != "999" ]]; then
+    echo "FAIL recv (pos_alias_size ${tgt:-interp}): exit $code, got '$got', want '999'"
+    echo "  output: $out"
+    fail=1
+  fi
+done
+recv_checks=$((recv_checks + 1))
+
+# Negative: unknown and private functions inside borrowed `&mut Buf<U8>` receiver lambda
+# must report `unknown function` / `is private to`, NOT `cannot move 'this'`.
+mkdir -p "$R/neg_buf_unknown" "$R/neg_buf_priv"
+for pair in "neg_buf_unknown:nonExistentFunction():unknown function \`nonExistentFunction\`" \
+            "neg_buf_priv:secretOnly(1u32):\`secretOnly\` is private to"; do
+  d=${pair%%:*}
+  rest=${pair#*:}
+  call=${rest%%:*}
+  want=${rest#*:}
+  cat > "$R/$d/clever.toml" <<'EOF'
+[package]
+name = "neg_buf"
+[deps]
+ext = { path = "../ext" }
+EOF
+  cat > "$R/$d/main.clvr" <<EOF
+package neg_buf
+import ext.*
+
+fun withBuf(b: &mut Buf<U8>, body: (&mut Buf<U8>).() -> Unit): Unit = body(b)
+export fun f(): U64 {
+  var b = Bytes()
+  withBuf(b) { $call }
+  b.len
+}
+EOF
+  set +e
+  out=$("$C" check "$R/$d/main.clvr" 2>&1)
+  code=$?
+  set -e
+  if [[ $code == 0 ]] || ! grep -Fq "$want" <<< "$out"; then
+    echo "FAIL recv ($d): expected failure containing '$want' (exit $code)"
+    echo "  output: $out"
+    fail=1
+  fi
+  recv_checks=$((recv_checks + 1))
+done
+
+echo "receiver lambdas: $recv_checks cross-package runs and visibility checks, lock and build"
 
 exit $fail

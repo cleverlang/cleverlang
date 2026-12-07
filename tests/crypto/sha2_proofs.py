@@ -19,6 +19,7 @@ Exit 1 on any difference.
 import concurrent.futures as cf
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -107,20 +108,25 @@ def prove(src, tag):
     return {l["name"]: l["status"] for l in json.load(open(man))["laws"]}
 
 
+def crypto_src_path(name):
+    for root, _, files in os.walk(os.path.join(ROOT, "lib", "crypto", "src")):
+        if name + ".clvr" in files:
+            return os.path.join(root, name + ".clvr")
+    return os.path.join(ROOT, "lib", "crypto", "src", name + ".clvr")
+
+
 def mutant(name, k, old, new):
-    text = open(os.path.join(ROOT, "lib", "crypto", name + ".clvr")).read()
+    orig = crypto_src_path(name)
+    text = open(orig).read()
     if text.count(old) != 1:
         return f"mutant {k}: `{old}` occurs {text.count(old)} times in the source, expected once"
     d = os.path.join(OUT, f"{name}-mutant{k}")
-    os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, name + ".clvr")
+    if os.path.exists(d):
+        shutil.rmtree(d)
+    shutil.copytree(os.path.join(ROOT, "lib", "crypto"), d)
+    rel = os.path.relpath(orig, os.path.join(ROOT, "lib", "crypto"))
+    path = os.path.join(d, rel)
     open(path, "w").write(text.replace(old, new))
-    # the package manifest (SPEC-v3 §8.1: a `package crypto` file needs its clever.toml)
-    open(os.path.join(d, "clever.toml"), "w").write(open(os.path.join(ROOT, "lib", "crypto", "clever.toml")).read())
-    # the rest of the package, unchanged, next to it (`import crypto.keccak`, ...)
-    for dep in os.listdir(os.path.join(ROOT, "lib", "crypto")):
-        if dep.endswith(".clvr") and dep != name + ".clvr":
-            open(os.path.join(d, dep), "w").write(open(os.path.join(ROOT, "lib", "crypto", dep)).read())
     got = prove(path, f"{name}-mutant{k}")
     if isinstance(got, str):
         return f"mutant {k}: {got}"
@@ -134,7 +140,7 @@ def main(argv):
     os.makedirs(OUT, exist_ok=True)
     bad = 0
     for name in names:
-        src = os.path.join(ROOT, "lib", "crypto", name + ".clvr")
+        src = crypto_src_path(name)
         if not os.path.exists(src):
             continue
         got = prove(src, name)

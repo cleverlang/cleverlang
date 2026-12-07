@@ -26,7 +26,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SRC = os.path.join(ROOT, "lib", "std", "floattext.clvr")
+SRC = os.path.join(ROOT, "lib", "std", "src", "math", "floattext.clvr")
 
 K_MIN, K_MAX = -324, 292
 

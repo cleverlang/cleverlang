@@ -48,6 +48,6 @@ def desugar (p : Program) : Except String Program := do
           { pos := f.pos, name := f.name, mode := .refMut, ty := f.ty }
         out := out.push (.func { m with name := dd.name ++ "$" ++ m.name, params := fs ++ m.params })
     | _ => out := out.push d
-  pure { decls := out.toList }
+  pure { p with decls := out.toList }
 
 end Clever.Core.Actors

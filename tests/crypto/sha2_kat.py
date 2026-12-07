@@ -66,7 +66,7 @@ def main(argv):
     bad = 0
     for alg in (sha2_model.Sha2(32), sha2_model.Sha2(64)):
         name = alg.name
-        src = os.path.join(ROOT, "lib", "crypto", name + ".clvr")
+        src = os.path.join(ROOT, "lib", "crypto", "src", "hash", name + ".clvr")
         if (names and name not in names) or not os.path.exists(src):
             continue
         text, nmsg = vectors(alg)

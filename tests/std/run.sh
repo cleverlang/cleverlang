@@ -15,7 +15,7 @@ if [[ ${1:-} == --proofs ]]; then
   # docs/guides/PROOF_STATUS.md lists them): hash.clvr and hashmap.clvr (SPEC-v3 §17.11), the
   # searches of collections.clvr (§17.4), UTF-8 in strings.clvr (§17.2), unix_roundtrip in time.clvr
   # (§17.6); the others are tested
-  for f in lib/std/hash.clvr lib/std/hashmap.clvr lib/std/collections.clvr lib/std/strings.clvr lib/std/time.clvr; do
+  for f in lib/std/src/hash/hash.clvr lib/std/src/collections/hashmap.clvr lib/std/src/collections/collections.clvr lib/std/src/strings/strings.clvr lib/std/src/time/time.clvr; do
     out=$("$CLEVER" prove "$f" 2>&1) || true
     rm -f "${f%.clvr}.proofs.json"
     for l in $(awk '/^law /{n=$2; sub(/\(.*/, "", n)} /^  proof by/{if (n != "") print n; n=""}' "$f"); do
@@ -41,7 +41,7 @@ law() {  # law FILE NAME: the line of one law
 export -f law
 export CLEVER N
 {
-  for f in lib/std/*.clvr; do
+  for f in lib/std/src/*.clvr lib/std/src/*/*.clvr; do
     for l in $(sed -n 's/^law \([A-Za-z0-9_]*\).*/\1/p' "$f"); do echo "law $f $l"; done
   done
   # @derive(Codec<Json>) (SPEC-v3 §17.5): the Codec laws of the derived impls of std_json's records
@@ -60,7 +60,7 @@ export CLEVER N
   # lib/crypto's laws with no proof (docs/guides/PROOF_STATUS.md calls them tested; the proven
   # ones are checked by tests/kernel and proofs/: rot8_is_rotl since 2026-11-22, by
   # tests/crypto/sha2_proofs.py); none at present
-  for f in lib/crypto/*.clvr; do
+  for f in lib/crypto/src/*/*.clvr; do
     for l in $(awk '/^law /{if (n != "") print n; n=$2; sub(/\(.*/, "", n); next}
         /^  proof by/{n=""} END{if (n != "") print n}' "$f"); do echo "law $f $l"; done
   done
