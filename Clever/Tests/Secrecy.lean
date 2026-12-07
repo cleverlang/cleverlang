@@ -209,6 +209,31 @@ def tbl16Fn (t i o : String) : String :=
 #guard accepted (tbl16Fn "Secret<U8>" "Secret<U8>" "Secret<U8>")
 #guard rejectedWith (tbl16Fn "U8" "Secret<U8>" "U8") "no leak by typing"
 #guard rejectedWith (tbl16Fn "Secret<U8>" "U8" "U8") "no leak by typing"
+
+-- Pure secret vector arithmetic has no secret Bool conversion, even across a chain
+-- of multiplications, modular subtraction and Keccak's xor.
+#guard countInC "export fun f(buf: &Array<Secret<U8>, 32>, out: &mut Array<Secret<U8>, 16>) {
+  val x = Vec<U32, 4>.loadLe(buf, 0)
+  val t = Vec<U32, 4>.loadLe(buf, 16)
+  val y = mlsLane(mulLane(x, t, 2), mulHiDblRoundLane(x, t, 3), t, 0)
+  val z = Vec<U64, 2>.from(y)
+  eor3(z, Vec<U64, 2>.from(x), Vec<U64, 2>.from(t)).storeLe(out, 0)
+}" "clv_ct_bool(" == 0
+
+#guard rejectedWith "export fun f(a: &Array<Secret<U8>, 16>, b: &Array<U8, 16>): U64 =
+  mlaWideSHi(Vec<U64, 2>.splat(0), Vec<U32, 4>.loadLe(a, 0), Vec<U32, 4>.loadLe(b, 0)).lane(0)"
+  "no leak by typing"
+
+-- The packed vector depends on both operands. The count only depends on the mask.
+#guard accepted "export fun f(buf: &Array<Secret<U8>, 16>, k: U64): U64 {
+  val (packed, count) = compressU16(Vec<U16, 8>.loadLe(buf, 0), k)
+  count
+}"
+#guard rejectedWith "export fun f(buf: &Array<U8, 16>, k: Secret<U64>): U64 {
+  val (packed, count) = compressU32(Vec<U32, 4>.loadLe(buf, 0), k)
+  count
+}" "no leak by typing"
+
 -- `eor3` of `U64`: a public result only of public operands
 #guard accepted "export fun f(a: U64, b: U64, c: U64): U64 = eor3(a, b, c)"
 #guard accepted "export fun f(a: U64, b: Secret<U64>, c: U64): Secret<U64> = eor3(a, b, c)"
