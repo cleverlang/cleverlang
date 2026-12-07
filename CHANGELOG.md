@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-07
+
+Inherent `impl Type { ... }` blocks, receiver lambdas with unqualified `this` method calls, a spill-free hardware Keccak on ARM64, and NEON / Wasm SIMD128 vector and 4×64-bit multi-limb primitives for post-quantum and 256-bit elliptic-curve code.
+
+### Language
+- **Inherent `impl` blocks (#32):** `impl Type { fun m(&this, ...) ... }` groups methods on `data`, `enum`, `value class`, built-in, array and generic types (`impl<T: Eq> Box<T>`, `impl Array<U32, 4>`), at top level, inside `module`, and in `.clvs` scripts. It is parser desugaring to the same `Head$method` declarations as `fun T.m(...)`. Blanket impls (`impl<T> T`), methods without a `this` receiver, a repeated `Head.` prefix and redeclared `impl` type parameters are rejected.
+- **Receiver lambdas and unqualified `this` calls (#33):** Kotlin-style receiver function types for template parameters (`(&mut T).(A) -> R`, `(&T).(..) -> R`, `T.(..) -> R`, `once` variants). Inside a receiver lambda, `this` is bound (and `it`, for one argument). `m(...)` resolves to `this.m(...)` in every `this` scope: members, extensions, inherent and trait `impl` blocks, and receiver lambdas. Locals, template parameters, builtins and top-level declarations still take precedence. Receiver and plain function types forward to each other when signatures, secrecy labels and `once` match. Stored receiver function types are rejected. Documented in `SPEC-v3` §1.8 and §3.5.
+
+### Code generation & primitives
+- **Zero-spill hardware Keccak-f[1600] on ARM64 (#31):** the `FEAT_SHA3` (`EOR3`/`RAX1`/`XAR`/`BCAX`) rounds walk the Pi cycle in place and update Chi row by row, keeping at most 31 SIMD values live. `keccak_x2` loop memory traffic drops from 3 loads and 6 stores to 1 load and 2 stores. New `@hw("keccak256_32")` and `@hw("keccak256_64")` single-block intrinsics have constant-time reference bodies in `Clever/Prelude/hw.clvr`, plus an ARM64 path that loads only the input lanes and stores only the 4 output lanes.
+- **NEON vector primitives (#34):** wrapping `mla`/`mls`, indexed-lane `mulLane`/`mlaLane`/`mlsLane`/`mulHiDblRoundLane`, signed widening `mulWideSLo/Hi` and `mlaWideSLo/Hi` (`SMULL`/`SMLAL`/`SMLAL2`), and constant-time `U16`/`U32` lane compaction (`compressU16`, `compressU32`). All are `Secret<Vec<..>>`-safe without optimization barriers.
+- **Direct Wasm SIMD128 (#34):** `mulHiDblRound` lowers to `i16x8.q15mulr_sat_s` in the verified Wasm backend instead of being scalarized.
+- **4×64-bit carry chains and pseudo-Mersenne arithmetic (#34):** `add256c`, `sub256b`, `mulAdd4x1`, `mul256` and `sqr256` (`ADDS`/`ADCS`, `SUBS`/`SBCS` and `MUL`/`UMULH` on ARM64), and spill-free fused modular operations for `2^256 - c`: `addModPM256`, `subModPM256`, `halfModPM256`, `mulModPM256`, `sqrModPM256` and `sqrNModPM256`.
+
+### Tests
+- New: `tests/cases/inherent_impl.clvr`, receiver-lambda differential cases with Python models, and a `clever prove` law. Also 15 negative diagnostic fixtures, cross-package receiver-lambda checks in `tests/packages/run.sh`, Keccak checks across 10,000 seeded inputs (hw, no-hw, the FIPS 202 model and the interpreter must agree), 812 vector cases, and a 21,100-case limb differential and disassembly gate (`tests/limbs/run.sh`).
+- Trust golden reports refreshed for the new prelude source locations.
+
 ## [0.2.1] — 2026-12-06
 
 Modular `std` and `crypto` libraries under `src/` directory modules (`SPEC-v3 §8.10`), directory-module support in the self-hosted `cleverc` compiler, `cleverc.wasm`, `clever-pkg`, and `clever-registry`, and a cross-module trait-bound resolution fix.
