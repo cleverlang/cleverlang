@@ -37,9 +37,9 @@ def samples (w : Flow.W) : List Nat :=
 def vec16 : PVal := .vec .w8 ((Array.range 16).map (· + 1))
 
 #guard (List.range 65536).all fun m =>
-  within (.vec .compress) [vec16, .bv .w64 m] &&
-  within (.vec .compress) [vec16, .bv .w64 (m + 0xFFFF_0000)]
-#guard ((VecPrim.eval .compress [vec16, .bv .w64 0xFFFF])[1]?).isEqSome (.bv .w64 16)
+  within (.vec (.compress 16)) [vec16, .bv .w64 m] &&
+  within (.vec (.compress 16)) [vec16, .bv .w64 (m + 0xFFFF_0000)]
+#guard ((VecPrim.eval (.compress 16) [vec16, .bv .w64 0xFFFF])[1]?).isEqSome (.bv .w64 16)
 
 #guard ([(.w16, 8), (.w32, 4)] : List (Flow.W × Nat)).all fun (l, n) =>
   let p := Prim.vec (.compressWide l n)

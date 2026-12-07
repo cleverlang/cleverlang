@@ -342,7 +342,7 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
     | .scalar (.limb _), _, _ =>
       -- The carry and borrow are words. All lowerings use fixed register arithmetic.
       pure (.prim t p args', norm t (.leaf all))
-    | .vec .compress, _, _ =>
+    | .vec (.compress _), _, _ =>
       if all then
         reject "no secret addresses"
           s!"`{p.name}` with a secret operand (its lowering indexes lookup tables and branches on the mask)"

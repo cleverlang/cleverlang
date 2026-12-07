@@ -8,7 +8,7 @@ validator take `Prim.resultMax p k = some m` to mean: result `k` of `p` is at mo
 This file proves it against `Prim.eval`, the reference semantics:
 
 * `ctz_le`, `clz_le`: `ctz` / `clz` of any value are at most the width;
-* `compress_count_le`: the count of `compressLanes` is at most 16, on any arguments;
+* `compress_count_le`: the count of `compressLanes` is at most the lane count;
 * `laneMask_lt`: `laneMask` of `n` lanes is below `2^n`, for well-formed vectors (at most
   `n` lanes, each below `2^bits`, which the interpreter's checker guarantees);
 * `resultMax_sound`: the three together, for every primitive that has a bound.
@@ -127,10 +127,6 @@ theorem evalCompress_count_le (l : Flow.W) (lanes : Nat) (args : List PVal) (w' 
         simpa only [Array.size_range] using bound
   · cases x <;> cases y <;> simp [VecPrim.evalCompress] at h
 
-theorem compress_count_le (args : List PVal) (w' : Flow.W) (n : Nat)
-    (h : (VecPrim.eval .compress args)[1]? = some (.bv w' n)) : n ≤ 16 :=
-  evalCompress_count_le .w8 16 args w' n h
-
 theorem laneMask_lt (l : Flow.W) (n : Nat) (args : List PVal) (w' : Flow.W) (r : Nat)
     (hwf : ∀ l' a, args = [.vec l' a] → a.size ≤ n ∧ ∀ x ∈ a.toList, x < 2 ^ l.bits)
     (h : (VecPrim.eval (.reduce .mask l n) args)[0]? = some (.bv w' r)) : r ≤ 2 ^ n - 1 := by
@@ -172,9 +168,9 @@ theorem resultMax_sound (p : Prim) (args : List PVal) (k m : Nat) (w : Flow.W) (
   | vec vp =>
     cases vp <;> simp only [Prim.resultMax, VecPrim.resultMax] at hm
     all_goals first | (simp at hm) | skip
-    case compress =>
+    case compress lanes =>
       rcases k with _ | _ | k <;> simp at hm
-      subst hm; exact compress_count_le args w n h
+      subst hm; exact evalCompress_count_le .w8 lanes args w n h
     case compressWide l lanes =>
       rcases k with _ | _ | k <;> simp at hm
       subst hm; exact evalCompress_count_le l lanes args w n h

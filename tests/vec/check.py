@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from clvsig import signatures
 OUT = Path("out/vec")
 CLEVER = os.environ.get("CLEVER", ".lake/build/bin/clever")
 CC = os.environ.get("CC", "clang")
+CFLAGS = shlex.split(os.environ.get("CFLAGS", ""))
 ARM = platform.machine() in ("arm64", "aarch64")
 
 
@@ -40,6 +42,7 @@ def encode(xs, bits):
 def mul_cases(bits, lanes, rng):
     top = 1 << (bits - 1)
     edge = [top, 1, top - 1, 2 * top - 1, 0, top + 1, top // 2, top + top // 2]
+    edge *= max(1, lanes // len(edge))
     mixed = [edge[i:i + lanes] for i in range(0, len(edge), lanes)]
     yield [mixed[0], [top] * lanes, [top] * lanes]
     yield [[2 * top - 1] * lanes, mixed[-1], mixed[0]]
@@ -48,36 +51,37 @@ def mul_cases(bits, lanes, rng):
         yield [[rng.getrandbits(bits) for _ in range(lanes)] for _ in range(3)]
 
 
-def arithmetic_source(name, bits, expr, acc_bits=None, high_half=False):
-    vec = f"Vec<U{bits}, {128 // bits}>"
-    out_size = 32 if high_half else 16
+def arithmetic_source(name, bits, expr, acc_bits=None, high_half=False, width=128):
+    vec = f"Vec<U{bits}, {width // bits}>"
+    size = width // 8
+    out_size = 2 * size if high_half else size
     source = f"""@noabort(strict)
-export fun {name}(out: &mut Array<Secret<U8>, {out_size}>, inp: &Array<Secret<U8>, 48>) {{
-  val a = {vec}.loadLe(inp, 16)
-  val b = {vec}.loadLe(inp, 32)
+export fun {name}(out: &mut Array<Secret<U8>, {out_size}>, inp: &Array<Secret<U8>, {3 * size}>) {{
+  val a = {vec}.loadLe(inp, {size})
+  val b = {vec}.loadLe(inp, {2 * size})
 """
     if acc_bits:
-        source += f"  val acc = Vec<U{acc_bits}, {128 // acc_bits}>.loadLe(inp, 0)\n"
-    source += f"  {expr}.storeLe(out, 0)\n"
+        source += f"  val acc = Vec<U{acc_bits}, {width // acc_bits}>.loadLe(inp, 0)\n"
+    source += f"  ({expr}).storeLe(out, 0)\n"
     if high_half:
         # Keep both halves live so Clang uses a full register load and the high-half instruction.
-        source += "  mulWideSLo(a, b).storeLe(out, 16)\n"
+        source += f"  mulWideSLo(a, b).storeLe(out, {size})\n"
     return source + "}"
 
 
-def multiply_functions(bits):
-    lanes = 128 // bits
+def multiply_functions(bits, width=128):
+    lanes = width // bits
     for op, mnemonic, indexed in [("mla", "mla", False), ("mls", "mls", False),
                                  ("mulLane", "mul", True), ("mlaLane", "mla", True),
                                  ("mlsLane", "mls", True), ("mulHiDblRoundLane", "sqrdmulh", True)]:
         accumulates = mnemonic in ("mla", "mls")
         for idx in range(lanes) if indexed else [None]:
-            name = f"{op}{bits}" + (f"_{idx}" if indexed else "")
+            name = f"{op}{bits}" + (f"x{lanes}" if width != 128 else "") + (f"_{idx}" if indexed else "")
             args = ["acc", "a", "b"] if accumulates else ["a", "b"]
             if indexed:
-                args.append(f"LAST{bits}" if idx == lanes - 1 else str(idx))
+                args.append(f"LAST{bits}" if width == 128 and idx == lanes - 1 else str(idx))
             expr = f"{op}({', '.join(args)})"
-            yield name, mnemonic, idx, arithmetic_source(name, bits, expr, bits if accumulates else None)
+            yield name, mnemonic, idx, arithmetic_source(name, bits, expr, bits if accumulates else None, width=width)
 
 
 def result(bits, mnemonic, idx, operands):
@@ -95,14 +99,14 @@ def result(bits, mnemonic, idx, operands):
     return [z + sign * p for z, p in zip(acc, prod)]
 
 
-def widening_tests(bits, rng):
-    half = 64 // bits
+def widening_tests(bits, rng, width=128):
+    half = width // (2 * bits)
     for accumulate, stem, mnemonic in [(False, "mulWideS", "smull"), (True, "mlaWideS", "smlal")]:
         for hi, suffix in [(False, "Lo"), (True, "Hi")]:
-            name = f"{stem}{suffix}{bits}"
+            name = f"{stem}{suffix}{bits}" + (f"x{2 * half}" if width != 128 else "")
             args = "acc, a, b" if accumulate else "a, b"
             expr = f"{stem}{suffix}({args})"
-            source = arithmetic_source(name, bits, expr, 2 * bits if accumulate else None, high_half=hi)
+            source = arithmetic_source(name, bits, expr, 2 * bits if accumulate else None, high_half=hi, width=width)
             function = (name, mnemonic + ("2" if hi else ""), None, source)
             cases = []
             start = half if hi else 0
@@ -177,9 +181,9 @@ def check_native(src, functions, cases):
     c = OUT / "multiply.c"
     # Keep erasure and its wrapper out of the straight-line assembly scan.
     run(CLEVER, "c", src, "--require-noabort", "--no-zeroize-secrets", "-o", c)
-    for label, flags in [("default", []), ("portable", ["-DCLEVER_NO_HW"])]:
+    for label, flags in native_builds():
         shared = OUT / f"multiply-{label}.so"
-        run(CC, "-O3", "-shared", "-fPIC", *flags, c, "-o", shared)
+        run(CC, "-O3", "-shared", "-fPIC", *CFLAGS, *flags, c, "-o", shared)
         lib = ctypes.CDLL(str(shared))
         for name, _, _, _ in functions:
             fn = getattr(lib, name)
@@ -189,11 +193,14 @@ def check_native(src, functions, cases):
             out = ctypes.create_string_buffer(len(want))
             getattr(lib, name)(out, data)
             assert out.raw == want, (label, name, data.hex(), out.raw.hex(), want.hex())
+        print(f"vector {label} C: {len(cases)} cases agree", flush=True)
         if ARM:
             asm = OUT / f"multiply-{label}.s"
-            run(CC, "-O3", "-S", *flags, c, "-o", asm)
+            run(CC, "-O3", "-S", *CFLAGS, *flags, c, "-o", asm)
             code = asm.read_text()
             for name, mnemonic, idx, _ in functions:
+                if not mnemonic:
+                    continue
                 body = body_of(code, name)
                 assert body and not arm_scan(body, 2), (label, name, body)
                 if label == "default":
@@ -204,24 +211,119 @@ def check_native(src, functions, cases):
                         assert matches[0].endswith(f"[{idx}]"), (name, matches)
 
 
+def native_builds():
+    yield "default", []
+    yield "portable", ["-DCLEVER_NO_HW"]
+    if platform.machine() == "x86_64":
+        macros = run(CC, *CFLAGS, "-dM", "-E", "-x", "c", os.devnull)
+        if "#define __AVX512F__ " in macros:
+            yield "avx2", ["-march=x86-64-v3"]
+
+
+def wide_compaction(bits, width, rng):
+    n, size = width // bits, width // 8
+    name = f"compress{bits}x{n}"
+    op = "compressLanes" if bits == 8 else f"compressU{bits}"
+    label = "U8" if bits == 8 else "Secret<U8>"
+    source = f"""@noabort(strict)
+export fun {name}(out: &mut Array<{label}, {size + 16}>, inp: &Array<{label}, {size + 16}>) {{
+  val v = Vec<U{bits}, {n}>.loadLe(inp, 0)
+  val keep = Vec<U64, 2>.loadLe(inp, {size}).lane(0)
+  val (packed, count) = {op}(v, keep)
+  packed.storeLe(out, 0)
+  Vec<U64, 2>(count, 0).storeLe(out, {size})
+}}"""
+    masks = {0, (1 << n) - 1, *[1 << i for i in range(n)],
+             *[((1 << n) - 1) ^ (1 << i) for i in range(n)],
+             *[rng.getrandbits(n) for _ in range(64)]}
+    cases = []
+    for keep in sorted(masks):
+        v = [rng.getrandbits(bits) for _ in range(n)]
+        packed = [x for i, x in enumerate(v) if keep >> i & 1]
+        count = len(packed)
+        data = encode(v, bits) + encode([keep | rng.getrandbits(64 - n) << n, 0], 64)
+        want = encode(packed + [0] * (n - count), bits) + encode([count, 0], 64)
+        cases.append((name, data, want))
+    return (name, "", None, source), cases
+
+
+def wide_sha3(width, rng):
+    n, size = width // 64, width // 8
+    vec = f"Vec<U64, {n}>"
+    name = f"sha3x{n}"
+    source = f"""@noabort(strict)
+export fun {name}(out: &mut Array<Secret<U8>, {6 * size}>, inp: &Array<Secret<U8>, {3 * size}>) {{
+  val a = {vec}.loadLe(inp, 0)
+  val b = {vec}.loadLe(inp, {size})
+  val c = {vec}.loadLe(inp, {2 * size})
+  eor3(a, b, c).storeLe(out, 0)
+  bcax(a, b, c).storeLe(out, {size})
+  rax1(a, b).storeLe(out, {2 * size})
+  xar(a, b, 17).storeLe(out, {3 * size})
+  xar(a, b, 0).storeLe(out, {4 * size})
+  xar(a, b, 63).storeLe(out, {5 * size})
+}}"""
+    cases = []
+    mask = (1 << 64) - 1
+    for c, a, b in mul_cases(64, n, rng):
+        rotate = lambda v, k: ((v >> k) | (v << (64 - k))) & mask
+        result = ([x ^ y ^ z for x, y, z in zip(a, b, c)] +
+                  [x ^ (y & ~z) for x, y, z in zip(a, b, c)] +
+                  [x ^ rotate(y, 63) for x, y in zip(a, b)] +
+                  [rotate(x ^ y, k) for k in (17, 0, 63) for x, y in zip(a, b)])
+        cases.append((name, encode(a + b + c, 64), encode(result, 64)))
+    return (name, "", None, source), cases
+
+
+def fixtures():
+    functions, cases = [], []
+    rng = random.Random(0xCAC7)
+    for width in (128, 256, 512):
+        for bits in (8, 16, 32, 64):
+            if width == 128 and bits not in (16, 32):
+                continue
+            lanes = width // bits
+            batch = []
+            if bits in (16, 32):
+                batch.extend(multiply_functions(bits, width))
+                for fn, batch_cases in widening_tests(bits, rng, width):
+                    functions.append(fn if width == 128 else (fn[0], "", fn[2], fn[3]))
+                    cases.extend(batch_cases)
+            for operands in mul_cases(bits, lanes, rng):
+                data = b"".join(encode(xs, bits) for xs in operands)
+                cases.extend((name, data, encode(result(bits, op, idx, operands), bits))
+                             for name, op, idx, _ in batch)
+            functions.extend(fn if width == 128 else (fn[0], "", fn[2], fn[3]) for fn in batch)
+
+            if width > 128:
+                ops = [("add", "a +% b", lambda x, y: x + y),
+                       ("sub", "a -% b", lambda x, y: x - y),
+                       ("mul", "a *% b", lambda x, y: x * y)]
+                if bits in (16, 32):
+                    top = 1 << (bits - 1)
+                    ops.append(("round", "mulHiDblRound(a, b)",
+                                lambda x, y: min(top - 1, (signed(x, bits) * signed(y, bits) + top // 2) // top)))
+                for op, expr, model in ops:
+                    name = f"{op}{bits}x{lanes}"
+                    functions.append((name, "", None, arithmetic_source(name, bits, expr, width=width)))
+                    for acc, a, b in mul_cases(bits, lanes, rng):
+                        cases.append((name, encode(acc + a + b, bits), encode([model(x, y) for x, y in zip(a, b)], bits)))
+            if bits != 64:
+                fn, batch_cases = (compression_test(bits, rng) if width == 128 else
+                                   wide_compaction(bits, width, rng))
+                functions.append(fn)
+                cases.extend(batch_cases)
+        if width > 128:
+            fn, batch_cases = wide_sha3(width, rng)
+            functions.append(fn)
+            cases.extend(batch_cases)
+    return functions, cases
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     src = OUT / "multiply.clvr"
-    functions, cases = [], []
-    rng = random.Random(0xCAC7)
-    for bits in (16, 32):
-        batch = list(multiply_functions(bits))
-        functions.extend(batch)
-        for operands in mul_cases(bits, 128 // bits, rng):
-            data = b"".join(encode(xs, bits) for xs in operands)
-            cases += [(name, data, encode(result(bits, op, idx, operands), bits))
-                      for name, op, idx, _ in batch]
-        for fn, batch_cases in widening_tests(bits, rng):
-            functions.append(fn)
-            cases.extend(batch_cases)
-        fn, batch_cases = compression_test(bits, rng)
-        functions.append(fn)
-        cases.extend(batch_cases)
+    functions, cases = fixtures()
     src.write_text("const LAST16: U64 = 7\nconst LAST32: U64 = 3\n\n" +
                    "\n\n".join(text for _, _, _, text in functions) + "\n")
     for body, diagnostic in [("mulLane(a, b, i)", "must be a literal or a `const`"),

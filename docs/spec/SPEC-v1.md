@@ -768,7 +768,7 @@ Lane 0 is the lowest-addressed lane in memory.
 | `interleave4(a, b, c, d)` | `Vec<U8, 64>`; four `Vec<U8, 16>` | result lane `4i + k` = lane `i` of the `k`-th operand |
 | `deinterleave4(w)` | `(Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>, Vec<U8, 16>)`; `w: Vec<U8, 64>` | results `a`, `b`, `c`, `d` with `a[i] = w[4i]`, `b[i] = w[4i+1]`, `c[i] = w[4i+2]`, `d[i] = w[4i+3]`: the inverse of `interleave4` |
 | `interleave3(a, b, c)` | `Vec<U8, 48>`; three `Vec<U8, 16>` | result lane `3i + k` = lane `i` of the `k`-th operand: the inverse of `deinterleave3` |
-| `compressLanes(v, keep)` | `(Vec<U8, 16>, U64)`; `v: Vec<U8, 16>`, `keep: U64` | the lanes `i` of `v` with bit `i` of `keep` set, in order, in lanes `0..c-1`, and 0 in lanes `c..15`; and `c`, the number of set bits among bits `0..15` of `keep` (bits `16..63` are ignored) |
+| `compressLanes(v, keep)`, `compressU16(v, keep)`, `compressU32(v, keep)` | `(Vec<T, N>, U64)`; `v: Vec<T, N>` of 128, 256 or 512 bits, `keep: U64` | lanes with bit `i` of `keep` set move to the front in order, followed by zeros. The count is the population count of the low `N` mask bits. |
 | `Vec<U,M>.from(a)` | `Vec<U,M>`, same total bits | reinterpret the little-endian byte image |
 | `select(c, a, b)` | same | scalar `Bool` condition (§5) |
 | `Vec<T,N>.loadLe(b, off)`, `Vec<T,N>.loadBe(b, off)` | | from a byte place; each lane little/big-endian |
@@ -776,7 +776,7 @@ Lane 0 is the lowest-addressed lane in memory.
 | `Vec<T,N>.load(s, i)`, `a.store(s, i)` | | lanes ↔ elements `i..i+N-1` of a slice place of `T` |
 | `Vec<T,N>.loadPartial(s, i, k)` | | lanes `0..k-1` = elements `i..i+k-1` of a slice place of `T`; lanes `k..N-1` = 0; `k <= N` |
 | `a.storePartial(s, i, k)` | | elements `i..i+k-1` of a `&mut` slice place of `T` = lanes `0..k-1`; no other element is written; `k <= N` |
-| `eor3(a, b, c)`, `rax1(a, b)`, `xar(a, b, k)`, `bcax(a, b, c)` | `Vec<U64, 2>`; `eor3` also `U64` | `a^b^c`; `a ^ rotl(b, 1)`; `rotr(a ^ b, k)`, constant `k`; `a ^ (b & ~c)` |
+| `eor3(a, b, c)`, `rax1(a, b)`, `xar(a, b, k)`, `bcax(a, b, c)` | matching `Vec<U64, N>` with `N = 2, 4, 8`; `eor3` also `U64` | `a^b^c`; `a ^ rotl(b, 1)`; `rotr(a ^ b, k)`, constant `k`; `a ^ (b & ~c)` |
 
 The spellings are exactly these: the forms written `f(a, …)` are functions, not methods
 (`a.rotl(7)` is a compile error that names `rotl(a, 7)`), and shuffle indices are separate
@@ -924,15 +924,14 @@ group of 128-bit registers. Tests: `tests/cases/vec_split` (every backend),
 
 `compressLanes` (amendment, 2026-11-14) is the stream compaction of a minifier or a
 tokenizer: the bytes to keep move to the front, in order, and the count says how far the
-output advances; a loop stores all 16 lanes at its running offset and adds the count, so
+output advances; a loop stores all lanes at its running offset and adds the count, so
 the next store overwrites the zero lanes. It is pure and never traps. The lanes to keep are
 a `U64` bit mask, bit `i` for lane `i` (AVX-512's `VPCOMPRESSB` takes the same mask), not a
 vector, because that is the form a scanner has them in: a byte class of 64 bytes is one
 `U64` built from `laneMask` and combined with other masks, such as the inside of strings
 from `clmulLo`, in scalar code; of a comparison `v.eq(x)` the mask is `laneMask(v.eq(x))`.
 The name is not `compress`, which `lib/crypto` and the examples use for their own block
-functions. Only `Vec<U8, 16>` exists, the width of the instructions below; a wider block
-is compressed 16 bytes at a time. In C on NEON it is two `TBL`, as in simdjson's minifier:
+functions. The 128-bit C lowering on NEON uses two `TBL`, as in simdjson's minifier:
 each byte of the mask selects from a 256-entry table the eight indices of its kept lanes
 followed by `0x80` (beyond the table, so `TBL` gives 0), the high byte's with 8 added, and
 the first `TBL` packs each half of `v` in place; the second, by a row chosen by the low
@@ -950,6 +949,11 @@ under ASan and UBSan; `tests/asm/compress.toml` pins the two `TBL`. Tests:
 prefix, masks with upper bits set, a compaction loop that runs out of room),
 `err_vec_compress_type`, `err_vec_compress_mask`, `err_vec_compress_width`,
 `err_vec_compress_method`, `err_vec_compress_reserved`, `err_vec_compress_result`.
+
+AVX-512 compacts vectors with `VPCOMPRESSD` for U32 lanes and `VPCOMPRESSB/W` for U8/U16
+lanes with VBMI2. The AVX2 wide lowering compacts each 128-bit chunk and joins them at their
+prefix counts. `compressU16` and `compressU32` accept secret operands and use fixed-address
+shuffles or masked insertion in their fallbacks.
 
 `maskBits` (amendment, 2026-11-15) packs a byte mask whose lanes are 0 or 0xFF into a
 `U64`, as `laneMask` does, but reads bit `i mod 8` of lane `i` instead of its top bit, so on
@@ -1249,6 +1253,11 @@ body runs at the speed of the scalar code. Status of the tests below:
   `&mut` array parameters rather than the one-line vector primitives the paragraph above
   §8.3 names: a reference body that is the scalar round keeps wasm, JS and the Lean model
   on exactly the code they had (the vector primitives' fallbacks cost 2x there).
+
+  `keccakP1600x4(s: &mut Array<U64, 100>)` permutes four states in place. Word `i` of
+  state `j` is `s[4*i + j]`. The AVX-512F/VL arm holds a word from each state in each
+  of 25 YMM registers. AVX2 uses XOR, AND-NOT and shift-based rotates, and Arm SHA-3
+  processes two pairs. The reference body applies the scalar permutation to each state.
 - **AES (2026-11-25).** The eight intrinsics above, with Arm and x86 arms. Tested by
   `tests/hw/check.py` (10,000 records each: every byte value in every lane, then random ones;
   the Arm build, the `-DCLEVER_NO_HW` build, an x86-64 build run by Rosetta 2 on a Mac, the
