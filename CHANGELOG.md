@@ -8,6 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-08
+
+x86-64 hardware lowering for the 4×64-bit limb, SIMD vector and Keccak primitives that 0.2.2 brought to ARM64: zero-spill BMI2+ADX carry chains, 128/256/512-bit AVX-512 vectors with AVX2/SSSE3 fallbacks, a spill-free four-state Keccak, and an opt-in `preserve_none` convention for `@musttail` bodies. Every path is guarded by exact CPU feature macros and `!defined(CLEVER_NO_HW)`; the portable C fallback is unchanged.
+
+### Code generation & primitives
+- **Zero-spill BMI2+ADX limb arithmetic on x86-64 (#36):** `mulx` with dual `adcx`/`adox` carry chains for `add256c`, `sub256b`, `mulAdd4x1`, `mul256` and `sqr256`, and for all six pseudo-Mersenne `2^256 - c` kernels (`addModPM256`, `subModPM256`, `halfModPM256`, `mulModPM256`, `sqrModPM256`, `sqrNModPM256`). None of the 11 kernels uses a stack slot. On AMD Zen 5 with Clang 23, `mul256` takes 21.75 cycles and `sqr256` 17.22 cycles.
+- **128-bit x86-64 vector lowering (#36):** AVX-512F/VL/VBMI2 (`vpternlogq`, `vprolq`/`vprorq`, `vpcompressb/w/d`, `vpmulhrsw`) with AVX2 and SSSE3 fallbacks (a constant-time `vpshufb` table for lane compaction). All are `Secret<Vec<..>>`-safe without optimization barriers.
+- **x86-64 hardware Keccak (#36):** AVX-512 (`vpternlogq` + `vprolq`) and BMI1/BMI2 (`andn`/`rorx`) lowering for `keccakP1600`, `keccakP1600x2`, `keccak256_32` and `keccak256_64`, with `<immintrin.h>` included only when a guarded path needs it.
+- **256-bit and 512-bit x86-64 vectors (#37):** AVX2 and AVX-512F/VL/BW/VBMI2 lowering of the wide vector types (`vpmulhrsw`, `vpcompressb/w/d`, `vpternlogq`, `vprolq`), with fallbacks and `CLEVER_NO_HW` parity.
+- **Spill-free four-state Keccak (#37):** new `@hw("keccakP1600x4")` permutes four interleaved Keccak-f[1600] states (word `i` of state `j` is `s[4*i + j]`). On x86-64 it keeps all 25 lanes in YMM registers with no stack accesses: 196.91 cycles per state on Zen 5 with Clang 23. It falls back to AVX2, lowers to two `keccakP1600x2` calls on ARM64, and has a constant-time reference body in `Clever/Prelude/hw.clvr`.
+- **Opt-in `preserve_none` for `@musttail` (#37):** compiling the generated C with `-DCLEVER_MUSTTAIL_PRESERVE_NONE` gives the guarded bodies of a tail-call group Clang's `preserve_none` convention on x86-64 and AArch64. Exported entry points and runtime callbacks keep the regular C ABI. Pass the flag to every translation unit of a split build. Documented in `SPEC-v3` (`@musttail`).
+
+### Tests
+- `tests/vec/check.py` covers the 256/512-bit and fallback paths (4,611 vector cases plus all 65,536 byte-compaction masks), `tests/hw/keccak.py` adds 5,000 four-state Keccak cases next to the 10,000 single- and two-state ones, and `tests/layout/run.sh` builds the deep-recursion and `--trap=return` layouts with `-DCLEVER_MUSTTAIL_PRESERVE_NONE`.
+- Checked on AMD EPYC 9B45 (Zen 5) with Clang 23.1.5 and GCC 16.2, native and `CLEVER_NO_HW`: 21,100 limb, 24,546 PM256, 4,611 vector and 5,000 four-state Keccak cases, and 640/640 `clever-pq` ACVP vectors, with `objdump` confirming no spills in the limb kernels.
+
 ## [0.2.2] — 2026-12-07
 
 Inherent `impl Type { ... }` blocks, receiver lambdas with unqualified `this` method calls, a spill-free hardware Keccak on ARM64, and NEON / Wasm SIMD128 vector and 4×64-bit multi-limb primitives for post-quantum and 256-bit elliptic-curve code.
