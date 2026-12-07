@@ -34,9 +34,9 @@ export const contextual = {
   classKind: ["actor", "locked", "value", "cap"],
   classWord: ["class", "models"],
   // top-level declarations named by a contextual word
-  declWord: ["module", "instance", "trait", "impl", "type"],
+  declWord: ["module", "instance", "trait", "impl", "type", "test"],
   // packages (Parse/Packages.lean)
-  packageWord: ["package", "import"],
+  packageWord: ["package", "import", "public", "as"],
   visibility: ["private", "internal", "transparent"],
   // contracts and loop measures (v1 §6, v2 §5)
   contract: ["requires", "ensures", "decreases", "invariant"],
@@ -240,11 +240,24 @@ function grammar() {
       package: {
         patterns: [
           {
-            match: `^\\s*(package|import)\\s+(${ID}(?:\\.${ID})*)`,
+            match: `^\\s*(package)\\s+(${ID}(?:\\.${ID})*)`,
             captures: {
               1: { name: "keyword.other.package.clever" },
               2: { name: "entity.name.namespace.clever" },
             },
+          },
+          {
+            begin: `^\\s*(?:(public)\\s+)?(import)\\s+(${ID}(?:\\.${ID})*)`,
+            beginCaptures: {
+              1: { name: "storage.modifier.visibility.clever" },
+              2: { name: "keyword.other.package.clever" },
+              3: { name: "entity.name.namespace.clever" },
+            },
+            end: "$",
+            patterns: [
+              { match: `(?<=\\s)as\\b(?=\\s+${ID})`, name: "keyword.other.package.clever" },
+              { include: "#statement" },
+            ],
           },
         ],
       },
@@ -312,6 +325,10 @@ function grammar() {
               1: { name: "keyword.other.law.clever keyword.declaration.law.clever" },
               2: { name: "entity.name.function.law.clever" },
             },
+          },
+          {
+            match: '^\\s*(test)\\b(?=\\s+")',
+            captures: { 1: { name: "keyword.declaration.test.clever" } },
           },
           {
             match: `\\b(?:(${alt(contextual.classKind)})\\s+)(class)\\s+(${ID})`,
