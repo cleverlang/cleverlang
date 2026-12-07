@@ -41,6 +41,12 @@ def vec16 : PVal := .vec .w8 ((Array.range 16).map (· + 1))
   within (.vec .compress) [vec16, .bv .w64 (m + 0xFFFF_0000)]
 #guard ((VecPrim.eval .compress [vec16, .bv .w64 0xFFFF])[1]?).isEqSome (.bv .w64 16)
 
+#guard ([(.w16, 8), (.w32, 4)] : List (Flow.W × Nat)).all fun (l, n) =>
+  let p := Prim.vec (.compressWide l n)
+  let v := PVal.vec l (Array.range n)
+  p.resultMax 1 == some n && (List.range (2 ^ n)).all fun m =>
+    within p [v, .bv .w64 (m + 0xFFFF_0000)]
+
 def shapes : List (Flow.W × Nat) :=
   [(.w8, 16), (.w8, 32), (.w8, 48), (.w8, 64), (.w16, 8), (.w16, 16), (.w16, 32), (.w32, 4),
    (.w32, 8), (.w32, 16), (.w64, 2), (.w64, 4), (.w64, 8)]

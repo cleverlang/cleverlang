@@ -488,6 +488,24 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
       set j acc
     let some cd := (outs[1]?.getD []).head? | throw "Scalarize: `compressLanes` without a count"
     emit (.mov cd cnt)
+  | .compressWide l n =>
+    let k ← scalarOf (as[1]?.getD [])
+    let mut cnt := imm .w64 0
+    let mut packed := #[imm l 0]
+    for i in (List.range n).reverse do
+      let keep ← bin .and .w64 (← bin .lshr .w64 k (imm .w64 i)) (imm .w64 1)
+      cnt ← bin .add .w64 cnt keep
+      let bit ← fresh (.bv l) "lane"
+      emit (.trunc bit .w64 l keep)
+      let mask ← bin .sub l (imm l 0) (.local bit)
+      packed ← (Array.range (n - i)).mapM fun j => do
+        let a := packed[j]?.getD (imm l 0)
+        let b := if j == 0 then lane 0 i else packed[j - 1]!
+        let delta ← bin .xor l a b
+        bin .xor l a (← bin .and l mask delta)
+    for (x, i) in packed.toList.zipIdx do set i x
+    let some cd := (outs[1]?.getD []).head? | throw s!"Scalarize: `{p.name}` without a count"
+    emit (.mov cd cnt)
   | .concat _ n =>
     for i in List.range (2 * n) do set i (if i < n then lane 0 i else lane 1 (i - n))
   | .half hi _ n =>

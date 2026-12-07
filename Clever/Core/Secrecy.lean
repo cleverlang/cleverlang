@@ -340,6 +340,9 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
         reject "no secret addresses"
           s!"`{p.name}` with a secret operand (its lowering indexes lookup tables and branches on the mask)"
       pure (.prim t p args', norm t (.leaf all))
+    | .vec (.compressWide ..), _, [_, (_, mask)] =>
+      -- Compaction uses register lookups or fixed lanes. Only the count depends solely on the mask.
+      pure (.prim t p args', norm t (.tuple [.leaf all, mask]))
     | .vec (.lookup _ _), _, [_, (_, li)] =>
       if sec li then
         reject "no secret addresses"

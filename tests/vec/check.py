@@ -106,13 +106,34 @@ def widening_tests(bits, rng):
             yield function, cases
 
 
+def compression_test(bits, rng):
+    lanes = 128 // bits
+    name = f"pack{bits}"
+    source = f"""@noabort(strict)
+export fun {name}(out: &mut Array<Secret<U8>, 32>, inp: &Array<Secret<U8>, 48>) {{
+  val v = Vec<U{bits}, {lanes}>.loadLe(inp, 0)
+  val keep = Vec<U64, 2>.loadLe(inp, 16).lane(0)
+  val (packed, count) = compressU{bits}(v, keep)
+  packed.storeLe(out, 0)
+  Vec<U64, 2>(count, 0).storeLe(out, 16)
+}}"""
+    cases = []
+    for keep in range(1 << lanes):
+        v = [rng.getrandbits(bits) for _ in range(lanes)]
+        packed = [x for i, x in enumerate(v) if keep >> i & 1]
+        want = encode(packed + [0] * (lanes - len(packed)), bits) + encode([len(packed), 0], 64)
+        data = encode(v, bits) + encode([keep | (rng.getrandbits(64 - lanes) << lanes), 0, 0, 0], 64)
+        cases.append((name, data, want))
+    return (name, "tbl", None, source), cases
+
+
 def clvr_bytes(xs):
     return "[" + ",".join(map(str, xs)) + "]"
 
 
 def check_models(src, cases):
     calls = OUT / "calls.txt"
-    inp = [f"{name} {clvr_bytes(bytes(16))} {clvr_bytes(data)}" for name, data, _ in cases]
+    inp = [f"{name} {clvr_bytes(bytes(len(want)))} {clvr_bytes(data)}" for name, data, want in cases]
     calls.write_text("\n".join(inp) + "\n")
     expect = [f"out = {list(want)}" for _, _, want in cases]
     ref = run(CLEVER, "run", src, "--interp=spec", "--calls", calls)
@@ -136,7 +157,7 @@ def check_native(src, functions, cases):
             fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             fn.restype = None
         for name, data, want in cases:
-            out = ctypes.create_string_buffer(16)
+            out = ctypes.create_string_buffer(len(want))
             getattr(lib, name)(out, data)
             assert out.raw == want, (label, name, data.hex(), out.raw.hex(), want.hex())
         if ARM:
@@ -148,7 +169,8 @@ def check_native(src, functions, cases):
                 assert body and not arm_scan(body, 2), (label, name, body)
                 if label == "default":
                     matches = [line for line in body if line.startswith(mnemonic + "\t")]
-                    assert len(matches) == 1, (name, body)
+                    count = {"pack16": 3, "pack32": 2}.get(name, 1)
+                    assert len(matches) == count, (name, body)
                     if idx is not None:
                         assert matches[0].endswith(f"[{idx}]"), (name, matches)
 
@@ -168,6 +190,9 @@ def main():
         for fn, batch_cases in widening_tests(bits, rng):
             functions.append(fn)
             cases.extend(batch_cases)
+        fn, batch_cases = compression_test(bits, rng)
+        functions.append(fn)
+        cases.extend(batch_cases)
     src.write_text("const LAST16: U64 = 7\nconst LAST32: U64 = 3\n\n" +
                    "\n\n".join(text for _, _, _, text in functions) + "\n")
     for body, diagnostic in [("mulLane(a, b, i)", "must be a literal or a `const`"),
@@ -180,7 +205,7 @@ def main():
         assert check.returncode and diagnostic in check.stderr, check.stderr
     check_native(src, functions, cases)
     check_models(src, cases)
-    print(f"vector multiply: {len(cases)} cases each in reference, Lean, native C and portable C")
+    print(f"vector multiply and compaction: {len(cases)} cases each in reference, Lean, native C and portable C")
 
 
 if __name__ == "__main__":
