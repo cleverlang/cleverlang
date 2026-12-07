@@ -88,14 +88,14 @@ inductive VecPrim where
   | shuffle2 (l : W) (n : Nat) (idx : List Nat)
   /-- `Vec<U,M>.from(a)`: reinterpret the little-endian byte image as `n2` lanes of `l2`. -/
   | cast (l : W) (n : Nat) (l2 : W) (n2 : Nat)
-  /-- `eor3(a, b, c) = a ^ b ^ c` on `Vec<U64, 2>`. -/
-  | eor3
+  /-- `eor3(a, b, c) = a ^ b ^ c` on U64 vectors. -/
+  | eor3 (n : Nat)
   /-- `rax1(a, b) = a ^ rotl(b, 1)`. -/
-  | rax1
+  | rax1 (n : Nat)
   /-- `xar(a, b, k) = rotr(a ^ b, k)`. -/
-  | xar (k : Nat)
+  | xar (n k : Nat)
   /-- `bcax(a, b, c) = a ^ (b & ~c)`. -/
-  | bcax
+  | bcax (n : Nat)
   /-- `lookup16` / `lookup32` / `lookup64` `(table, idx)`: a byte-table lookup with indices
   computed at run time. `table` is a `Vec<U8, tn>` (`tn` is 16, 32 or 64), `idx` and the
   result are `Vec<U8, n>`: result lane `j` is table lane `idx[j]` when `idx[j] < tn`, and 0
@@ -134,12 +134,11 @@ inductive VecPrim where
   /-- `lowHalf(a)` / `highHalf(a)`: lanes `0 .. n/2-1` / `n/2 .. n-1` of a vector of `n`
   lanes. -/
   | half (hi : Bool) (l : W) (n : Nat)
-  /-- `compressLanes(v, keep)`: the lanes `i` of a `Vec<U8, 16>` whose bit `i` of the `U64`
+  /-- `compressLanes(v, keep)`: the lanes `i` of a `Vec<U8, n>` whose bit `i` of the `U64`
   `keep` is set, moved in order to the low lanes; the other lanes are 0. The second result
-  is their number, the population count of `keep`'s low 16 bits (bits 16 .. 63 are
-  ignored). -/
-  | compress
-  /-- `compressU16` / `compressU32`: stable compaction of a 128-bit vector followed by
+  is their number, the population count of `keep`'s low `n` bits. -/
+  | compress (n : Nat)
+  /-- `compressU16` / `compressU32`: stable compaction of a vector followed by
   zero lanes, and the number of lanes kept. Both inputs may be secret. -/
   | compressWide (l : W) (n : Nat)
   /-- `maskBits(a)`: bit `i` of the `U64` result is bit `i % 8` of byte lane `i` of a
@@ -196,14 +195,14 @@ def name : VecPrim → String
   | .mulWide hi .. => if hi then "mulWideHi" else "mulWideLo"
   | .mulWideS acc hi .. => (if acc then "mlaWideS" else "mulWideS") ++ (if hi then "Hi" else "Lo")
   | .lane .. => "lane" | .withLane .. => "withLane" | .shuffle .. => "shuffle"
-  | .shuffle2 .. => "shuffle2" | .cast .. => "from" | .eor3 => "eor3" | .rax1 => "rax1"
-  | .xar _ => "xar" | .bcax => "bcax" | .lookup tn _ => s!"lookup{tn}"
+  | .shuffle2 .. => "shuffle2" | .cast .. => "from" | .eor3 _ => "eor3" | .rax1 _ => "rax1"
+  | .xar .. => "xar" | .bcax _ => "bcax" | .lookup tn _ => s!"lookup{tn}"
   | .tbl16 => "tbl16"
   | .deinterleave3 => "deinterleave3" | .interleave4 => "interleave4"
   | .deinterleave4 => "deinterleave4" | .interleave3 => "interleave3"
   | .reduce op .. => redName op | .blend .. => "blend" | .popcount .. => "countBits"
   | .concat .. => "concat" | .half hi .. => if hi then "highHalf" else "lowHalf"
-  | .compress => "compressLanes"
+  | .compress _ => "compressLanes"
   | .compressWide l _ => s!"compressU{l.bits}"
   | .maskBits _ => "maskBits"
 
@@ -284,22 +283,27 @@ private def shiftOp (args : List ArgInfo) (op : VShift) : R :=
     | none => if op == .sar then err s!"`sar` needs a vector, found {tyName a}" else none
   | _ => err s!"`{shiftName op}` takes 2 arguments, got {args.length}"
 
-private def u64x2 : Core.Ty := .vec .w64 2
+private def vecWidthOk (l : W) (n : Nat) : Bool :=
+  let bits := l.bits * n
+  bits == 128 || bits == 256 || bits == 512
 
-private def sha3 (name : String) (args : List ArgInfo) (p : VecPrim) (k : Nat) : R :=
-  if args.length != k then err s!"`{name}` takes {k} arguments, got {args.length}"
-  else if args.all fun a => a.ty == some u64x2 then ok p (args.map fun _ => u64x2) u64x2
-  else err s!"`{name}` needs Vec<U64, 2> operands, found {", ".intercalate (args.map tyName)}"
+private def sha3 (name : String) (args : List ArgInfo) (arity : Nat)
+    (finish : Nat → Core.Ty → R) : R :=
+  if args.length != arity then err s!"`{name}` takes {arity} arguments, got {args.length}"
+  else
+    let bad := err s!"`{name}` needs matching U64 vectors{if name == "eor3" then " or U64 scalars" else ""}, found {", ".intercalate (args.map tyName)}"
+    match args.head?.bind vecOf? with
+    | some (.w64, n) =>
+      let t := vty .w64 n
+      if vecWidthOk .w64 n && args.all (fun a => a.ty == some t) then finish n t else bad
+    | _ => bad
 
-/-- `eor3` of three `U64` is not a primitive: Elab writes it as two `^` (`elabPrimMixed`). -/
-private def eor3Op (args : List ArgInfo) : R :=
-  if args.length == 3 && !args.all fun a => a.ty == some u64x2 then
-    err s!"`eor3` needs Vec<U64, 2> or U64 operands, found {", ".intercalate (args.map tyName)}"
-  else sha3 "eor3" args .eor3 3
+private def sha3Op (name : String) (args : List ArgInfo) (p : Nat → VecPrim) (arity : Nat) : R :=
+  sha3 name args arity fun n t => ok (p n) (List.replicate arity t) t
 
 private def hasVec (args : List ArgInfo) : Bool := args.any fun a => (vecOf? a).isSome
 
-/-- The multiply forms with a 128-bit U16 or U32 NEON register per operand. -/
+/-- Multiply forms over matching U16 or U32 vectors. -/
 private def mulForm (name : String) (args : List ArgInfo) : R :=
   let indexed := name.endsWith "Lane"
   let acc := name.startsWith "mla" || name.startsWith "mls"
@@ -310,7 +314,7 @@ private def mulForm (name : String) (args : List ArgInfo) : R :=
     let vals := args.take arity
     match vals.head?.bind vecOf? with
     | some (l, n) =>
-      if (l == .w16 || l == .w32) && l.bits * n == 128 &&
+      if (l == .w16 || l == .w32) && vecWidthOk l n &&
           vals.all (fun a => vecOf? a == some (l, n)) then
         let t := vty l n
         let ts := List.replicate arity t
@@ -324,8 +328,8 @@ private def mulForm (name : String) (args : List ArgInfo) : R :=
           | .ok _ => err "internal error: lane index"
           | .error m => err m
         else ok (.mulAcc sub l n none) ts t
-      else err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
-    | none => err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands"
+      else err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands, or their 256- or 512-bit forms"
+    | none => err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> operands, or their 256- or 512-bit forms"
 
 private def signedWideForm (name : String) (args : List ArgInfo) : R :=
   let acc := name.startsWith "mla"
@@ -333,10 +337,10 @@ private def signedWideForm (name : String) (args : List ArgInfo) : R :=
   if args.length != count then err s!"`{name}` takes {count} arguments, got {args.length}"
   else
     let operands := args.drop (if acc then 1 else 0)
-    let bad := err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> multiplicands"
+    let bad := err s!"`{name}` needs matching Vec<U16, 8> or Vec<U32, 4> multiplicands, or their 256- or 512-bit forms"
     match operands.head?.bind vecOf? with
     | some (l, n) =>
-      if (l == .w16 || l == .w32) && l.bits * n == 128 &&
+      if (l == .w16 || l == .w32) && vecWidthOk l n &&
           operands.all (fun a => vecOf? a == some (l, n)) then
         let wide := vty (dbl l) (n / 2)
         let narrow := vty l n
@@ -548,18 +552,19 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
         | none => err s!"`{name}` needs a vector, found {tyName a}"
       | _ => err s!"`{name}` takes 1 argument, got {args.length}"
     | "compressLanes" | "compressU16" | "compressU32" =>
-      let (l, n, prim) := match name with
-        | "compressU16" => (W.w16, 8, VecPrim.compressWide .w16 8)
-        | "compressU32" => (.w32, 4, .compressWide .w32 4)
-        | _ => (.w8, 16, .compress)
-      let t := vty l n
+      let l := if name == "compressU16" then W.w16 else if name == "compressU32" then .w32 else .w8
       match args with
       | [v, k] =>
-        if vecOf? v != some (l, n) then
-          err s!"`{name}` needs a {t}, found {tyName v}"
-        else if !(k.ty == some .u64 || k.ty == none) then
-          err s!"`{name}` needs the lanes to keep as a U64 bit mask (bit i keeps lane i), found {tyName k}"
-        else ok prim [t, .u64] (.tuple [t, .u64])
+        match vecOf? v with
+        | some (w, n) =>
+          if w != l || !vecWidthOk l n then
+            err s!"`{name}` needs a {vty l (128 / l.bits)} or its 256- or 512-bit form, found {tyName v}"
+          else if !(k.ty == some .u64 || k.ty == none) then
+            err s!"`{name}` needs the lanes to keep as a U64 bit mask (bit i keeps lane i), found {tyName k}"
+          else
+            let t := vty l n
+            ok (if l == .w8 then .compress n else .compressWide l n) [t, .u64] (.tuple [t, .u64])
+        | none => err s!"`{name}` needs a vector of U{l.bits} lanes, found {tyName v}"
       | _ => err s!"`{name}` takes a vector and a U64 bit mask, got {args.length} arguments"
     | "maskBits" =>
       match args with
@@ -570,18 +575,16 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
           else err s!"`maskBits` needs a Vec<U8, 16>, Vec<U8, 32> or Vec<U8, 64>, found {tyName a}"
         | _ => err s!"`maskBits` needs a Vec<U8, 16>, Vec<U8, 32> or Vec<U8, 64>, found {tyName a}"
       | _ => err s!"`maskBits` takes 1 argument, got {args.length}"
-    | "eor3" => eor3Op args
-    | "rax1" => sha3 name args .rax1 2
-    | "bcax" => sha3 name args .bcax 3
+    | "eor3" => sha3Op name args .eor3 3
+    | "rax1" => sha3Op name args .rax1 2
+    | "bcax" => sha3Op name args .bcax 3
     | "xar" =>
       match args with
-      | [a, b, k] =>
-        if a.ty == some u64x2 && b.ty == some u64x2 then
-          match constsBelow [k] 64 "the amount of `xar`" with
-          | .ok [k] => okC (.xar k) [u64x2, u64x2, .u64] u64x2 [false, false, true]
-          | .ok _ => err "internal error: xar amount"
-          | .error m => err m
-        else err s!"`xar` needs Vec<U64, 2> operands, found {tyName a} and {tyName b}"
+      | [a, b, k] => sha3 name [a, b] 2 fun n t =>
+        match constsBelow [k] 64 "the amount of `xar`" with
+        | .ok [r] => okC (.xar n r) [t, t, .u64] t [false, false, true]
+        | .ok _ => err "internal error: xar amount"
+        | .error m => err m
       | _ => err s!"`xar` takes 3 arguments, got {args.length}"
     | _ =>
       match binFns.lookup name, redFns.lookup name with
@@ -603,12 +606,12 @@ def typeOf (name : String) (form : Form) (args : List ArgInfo) : R :=
       | none, none => none
 
 /-- An upper bound of result `k`, where it is below the type's: the count of
-`compressLanes` is at most 16 and `laneMask` of `n` lanes is below `2^n`. Used by the
+`compressLanes` is at most the lane count and `laneMask` of `n` lanes is below `2^n`. Used by the
 optimizer's intervals, the linear engine and the translation validator; proven against
 `eval` in `Clever/Prim/BoundsProofs.lean` (`resultMax_sound`) and tested by
 `Clever/Tests/PrimBounds.lean`. -/
 def resultMax : VecPrim → Nat → Option Nat
-  | .compress, 1 => some 16
+  | .compress n, 1 => some n
   | .compressWide _ n, 1 => some n
   | .reduce .mask _ n, 0 => some (2 ^ n - 1)
   | _, _ => none
@@ -630,8 +633,8 @@ def flowSig : VecPrim → Sig
   | .shuffle l n _ => ⟨[.vec l n], [.vec l n]⟩
   | .shuffle2 l n _ => ⟨[.vec l n, .vec l n], [.vec l n]⟩
   | .cast l n l2 n2 => ⟨[.vec l n], [.vec l2 n2]⟩
-  | .eor3 | .bcax => ⟨List.replicate 3 (.vec .w64 2), [.vec .w64 2]⟩
-  | .rax1 | .xar _ => ⟨List.replicate 2 (.vec .w64 2), [.vec .w64 2]⟩
+  | .eor3 n | .bcax n => ⟨List.replicate 3 (.vec .w64 n), [.vec .w64 n]⟩
+  | .rax1 n | .xar n _ => ⟨List.replicate 2 (.vec .w64 n), [.vec .w64 n]⟩
   | .lookup tn n => ⟨[.vec .w8 tn, .vec .w8 n], [.vec .w8 n]⟩
   | .tbl16 => ⟨List.replicate 2 (.vec .w8 16), [.vec .w8 16]⟩
   | .deinterleave3 => ⟨[.vec .w8 48], List.replicate 3 (.vec .w8 16)⟩
@@ -646,7 +649,7 @@ def flowSig : VecPrim → Sig
   | .popcount l n => ⟨[.vec l n], [.vec l n]⟩
   | .concat l n => ⟨[.vec l n, .vec l n], [.vec l (2 * n)]⟩
   | .half _ l n => ⟨[.vec l n], [.vec l (n / 2)]⟩
-  | .compress => ⟨[.vec .w8 16, .bv .w64], [.vec .w8 16, .bv .w64]⟩
+  | .compress n => ⟨[.vec .w8 n, .bv .w64], [.vec .w8 n, .bv .w64]⟩
   | .compressWide l n => ⟨[.vec l n, .bv .w64], [.vec l n, .bv .w64]⟩
   | .maskBits n => ⟨[.vec .w8 n], [.bv .w64]⟩
 
@@ -766,14 +769,14 @@ def eval : VecPrim → List PVal → List PVal
   | .cast l _ l2 n2, [.vec _ a] =>
     let img := image l.bits a
     [.vec l2 ((Array.range n2).map fun j => (img >>> (j * l2.bits)) % l2.modulus)]
-  | .eor3, [.vec _ a, .vec _ b, .vec _ c] =>
-    [.vec .w64 ((Array.range 2).map fun i => a[i]! ^^^ b[i]! ^^^ c[i]!)]
-  | .rax1, [.vec _ a, .vec _ b] =>
-    [.vec .w64 ((Array.range 2).map fun i => a[i]! ^^^ rotlNat 64 b[i]! 1)]
-  | .xar k, [.vec _ a, .vec _ b] =>
-    [.vec .w64 ((Array.range 2).map fun i => rotlNat 64 (a[i]! ^^^ b[i]!) (64 - k % 64))]
-  | .bcax, [.vec _ a, .vec _ b, .vec _ c] =>
-    [.vec .w64 ((Array.range 2).map fun i =>
+  | .eor3 n, [.vec _ a, .vec _ b, .vec _ c] =>
+    [.vec .w64 ((Array.range n).map fun i => a[i]! ^^^ b[i]! ^^^ c[i]!)]
+  | .rax1 n, [.vec _ a, .vec _ b] =>
+    [.vec .w64 ((Array.range n).map fun i => a[i]! ^^^ rotlNat 64 b[i]! 1)]
+  | .xar n k, [.vec _ a, .vec _ b] =>
+    [.vec .w64 ((Array.range n).map fun i => rotlNat 64 (a[i]! ^^^ b[i]!) (64 - k % 64))]
+  | .bcax n, [.vec _ a, .vec _ b, .vec _ c] =>
+    [.vec .w64 ((Array.range n).map fun i =>
       a[i]! ^^^ (b[i]! &&& (W.w64.modulus - 1 - c[i]!)))]
   | .lookup tn _, [.vec _ t, .vec _ i] =>
     [.vec .w8 (i.map fun k => if k < tn then t[k]! else 0)]
@@ -799,7 +802,7 @@ def eval : VecPrim → List PVal → List PVal
   | .concat l _, [.vec _ a, .vec _ b] => [.vec l (a ++ b)]
   | .half hi l n, [.vec _ a] =>
     [.vec l ((Array.range (n / 2)).map fun i => a[(if hi then n / 2 else 0) + i]!)]
-  | .compress, args => evalCompress .w8 16 args
+  | .compress n, args => evalCompress .w8 n args
   | .compressWide l n, args => evalCompress l n args
   | .maskBits n, [.vec _ a] =>
     [.bv .w64 ((List.range n).foldl (fun acc i =>
@@ -837,8 +840,8 @@ def cTypes : VecPrim → List (W × Nat)
   | .reduce .mask l _ => [(l, 128 / l.bits)]
   | .concat l n => [(l, n), (l, 2 * n)]
   | .half _ l n => [(l, n), (l, n / 2)]
-  | .compress => [(.w8, 16)]
-  | .compressWide l n => [(l, n)]
+  | .compress n => [(.w8, n), (.w8, 16)]
+  | .compressWide l n => [(l, n), (l, 128 / l.bits)]
   | .maskBits n => [(.w8, 16), (.w8, n)]
   | _ => []
 
@@ -863,8 +866,8 @@ private def redHelperName (op : VRed) (l : W) (n : Nat) : String :=
 def usesNeon : VecPrim → Bool
   | .bin .mulHiDbl l n | .bin .mulHiDblRound l n => l.bits * n == 128
   | .mulLane .. | .mulAcc .. | .mulWideS .. => true
-  | .eor3 | .rax1 | .xar _ | .bcax => true
-  | .lookup .. | .tbl16 | .compress | .compressWide .. | .maskBits _ => true
+  | .eor3 n | .rax1 n | .xar n _ | .bcax n => n == 2
+  | .lookup .. | .tbl16 | .compress .. | .compressWide .. | .maskBits _ => true
   | .reduce .mask .w8 n => n == 32 || n == 64
   | _ => false
 
@@ -877,6 +880,49 @@ private def avx2Elif : String := x86Elif "defined(__AVX2__)"
 private def avx512Elif : String := x86Elif "defined(__AVX512F__) && defined(__AVX512VL__)"
 private def vbmi2Elif : String :=
   x86Elif "defined(__AVX512VBMI2__) && defined(__AVX512VL__) && defined(__AVX512BW__)"
+
+private def x86If (features : String) : String :=
+  "#if defined(__x86_64__) && !defined(CLEVER_NO_HW) && " ++ features
+
+private def avx512Features (bits : Nat) : String :=
+  "defined(__AVX512F__)" ++ (if bits < 512 then " && defined(__AVX512VL__)" else "")
+
+private def wideFeatures (l : W) (bits : Nat) : String :=
+  if bits == 256 then "defined(__AVX2__)"
+  else avx512Features bits ++ (if l.bits < 32 then " && defined(__AVX512BW__)" else "")
+
+private def x86Prefix (bits : Nat) : String := s!"_mm{bits}"
+private def x86Vec (bits : Nat) (x : String) : String := s!"(__m{bits}i)({x})"
+
+private def x86WideBin (op : String) (l : W) (bits : Nat) (a b : String) : String :=
+  s!"{x86Prefix bits}_{op}_epi{l.bits}({x86Vec bits a}, {x86Vec bits b})"
+
+private def x86WideMulName (l : W) (n : Nat) : String := s!"clv_x86_mul_{n}u{l.bits}"
+
+/-- Low products of byte pairs use the two halves of each U16. Without AVX-512DQ,
+a U64 product needs only its low-low and two cross U32 products. -/
+private def x86WideMul (l : W) (n : Nat) : List String :=
+  let bits := l.bits * n
+  let p := x86Prefix bits
+  let t := s!"__m{bits}i"
+  [x86If (wideFeatures l bits),
+   s!"static inline __attribute__((always_inline, unused)) {t} {x86WideMulName l n}({t} a, {t} b) \{"] ++
+  (match l with
+   | .w8 =>
+     [s!"  {t} lo = {p}_mullo_epi16(a, b);",
+      s!"  {t} hi = {p}_mullo_epi16({p}_srli_epi16(a, 8), {p}_srli_epi16(b, 8));",
+      s!"  return {p}_or_si{bits}({p}_and_si{bits}(lo, {p}_set1_epi16(255)), {p}_slli_epi16(hi, 8));"]
+   | .w64 =>
+     ["#if " ++ avx512Features bits ++ " && defined(__AVX512DQ__)",
+      s!"  return {p}_mullo_epi64(a, b);", "#else",
+      s!"  {t} lo = {p}_mul_epu32(a, b);",
+      s!"  {t} cross = {p}_add_epi64({p}_mul_epu32({p}_srli_epi64(a, 32), b), {p}_mul_epu32(a, {p}_srli_epi64(b, 32)));",
+      s!"  return {p}_add_epi64(lo, {p}_slli_epi64(cross, 32));", "#endif"]
+   | _ => [s!"  return {p}_mullo_epi{l.bits}(a, b);"]) ++
+  ["}", "#endif"]
+
+private def wideArm (l : W) (bits : Nat) (hardware portable : String) : List String :=
+  [x86If (wideFeatures l bits), hardware, "#else", portable, "#endif"]
 
 private def x86Ssse3If : String :=
   "#if defined(__x86_64__) && defined(__SSSE3__) && !defined(CLEVER_NO_HW)"
@@ -895,8 +941,46 @@ private def x86MulWideS (hi : Bool) (l : W) (a b : String) : String :=
   else
     s!"_mm_mul_epi32(_mm_unpack{part}_epi32({x}, {x}), _mm_unpack{part}_epi32({y}, {y}))"
 
+private def x86WideSignedProduct (hi : Bool) (l : W) (n : Nat) (a b : String) : String :=
+  let bits := l.bits * n
+  let p := x86Prefix bits
+  let half := n / 2
+  let start := if hi then half else 0
+  let part (x : String) := x86Vec (bits / 2)
+    s!"__builtin_shufflevector({x}, {x}, {commas ((List.range half).map fun i => toString (start + i))})"
+  if l == .w16 then
+    s!"{p}_mullo_epi32({p}_cvtepi16_epi32({part a}), {p}_cvtepi16_epi32({part b}))"
+  else
+    let dup (x : String) := x86Vec bits
+      s!"__builtin_shufflevector({x}, {x}, {commas ((List.range n).map fun i => toString (start + i / 2))})"
+    s!"{p}_mul_epi32({dup a}, {dup b})"
+
+private def wideCompressName (l : W) (n : Nat) : String :=
+  s!"clv_compress_{n}u{l.bits}"
+
 private def cBroadcast (n idx : Nat) (b : String) : String :=
   s!"__builtin_shufflevector({b}, {b}, {commas (List.replicate n (toString idx))})"
+
+/-- SHA-3 vector operations above 128 bits use EVEX ternary logic and rotates.
+The ordinary vector expression splits into the target's native register widths. -/
+private def wideSha3 (n : Nat) (d op : String) (args : List String) (k : Nat := 0) : List String :=
+  let bits := 64 * n
+  let p := x86Prefix bits
+  let t := cTy .w64 n
+  let arg (i : Nat) := args[i]!
+  let v (i : Nat) := x86Vec bits (arg i)
+  let a := arg 0
+  let b := arg 1
+  let xor := s!"({a} ^ {b})"
+  let (hw, portable) := match op with
+    | "eor3" => (s!"{p}_ternarylogic_epi64({v 0}, {v 1}, {v 2}, 0x96)", s!"{xor} ^ {arg 2}")
+    | "bcax" => (s!"{p}_ternarylogic_epi64({v 0}, {v 2}, {v 1}, 0xD2)", s!"{a} ^ ({b} & ~{arg 2})")
+    | "rax1" => (s!"{p}_xor_si{bits}({v 0}, {p}_rol_epi64({v 1}, 1))",
+                  s!"{a} ^ (({b} << 1) | ({b} >> 63))")
+    | _ => (s!"{p}_ror_epi64({p}_xor_si{bits}({v 0}, {v 1}), {k})",
+              s!"({xor} >> {k}) | ({xor} << {64 - k})")
+  if op == "xar" && k == 0 then [s!"{d} = {xor};"]
+  else [x86If (avx512Features bits), s!"{d} = ({t}){hw};", "#else", s!"{d} = {portable};", "#endif"]
 
 /-- C statements computing `dsts` from `args` (C expressions of the Flow types; in the
 `wasm32` dialect a narrow scalar is a `uint32_t` holding the value, so scalar arguments are
@@ -911,8 +995,9 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
   | .splat l n, [d], [x] =>
     .ok [s!"{d} = ({cTy l n})\{{commas (List.replicate n s!"({cLane l})({x})")}};"]
   | .bin op l n, [d], [a, b] =>
+    let bits := l.bits * n
     let t := cTy l n
-    .ok [match op with
+    let portable := match op with
       | .add => s!"{d} = {a} + {b};"
       | .sub => s!"{d} = {a} - {b};"
       | .mul => s!"{d} = {a} * {b};"
@@ -922,7 +1007,18 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
       | .eq => s!"{d} = ({t})({a} == {b});"
       | .lt => s!"{d} = ({t})({a} < {b});"
       | .ltS => s!"{d} = ({t})(({cTyS l n}){a} < ({cTyS l n}){b});"
-      | _ => s!"{d} = {helperName op l n}({a}, {b});"]
+      | _ => s!"{d} = {helperName op l n}({a}, {b});"
+    if bits != 256 && bits != 512 then .ok [portable]
+    else
+      let x86 := match op with
+        | .add => some (x86WideBin "add" l bits a b)
+        | .sub => some (x86WideBin "sub" l bits a b)
+        | .mul => some s!"{x86WideMulName l n}({x86Vec bits a}, {x86Vec bits b})"
+        | _ => none
+      match x86 with
+      | some expr => .ok (wideArm l bits s!"{d} = ({t}){expr};" portable)
+      | none => .ok [portable]
+
   | .mulLane roundHigh l n idx, [d], [a, b] =>
     let t := cTy l n
     let sign := if roundHigh then "s" else "u"
@@ -931,7 +1027,13 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let broadcast := cBroadcast n idx b
     let portable := if roundHigh then s!"{helperName .mulHiDblRound l n}({a}, {broadcast})"
       else s!"{a} * {broadcast}"
-    .ok [aarch64If, s!"{d} = ({t}){op}_laneq_{sign}{l.bits}(({nt}){a}, ({nt}){b}, {idx});",
+    let bits := l.bits * n
+    if bits != 128 then
+      if roundHigh then .ok [s!"{d} = {portable};"]
+      else .ok (wideArm l bits
+        s!"{d} = ({t}){x86WideBin "mullo" l bits a broadcast};" s!"{d} = {portable};")
+    else
+      .ok [aarch64If, s!"{d} = ({t}){op}_laneq_{sign}{l.bits}(({nt}){a}, ({nt}){b}, {idx});",
       avx2Elif, s!"{d} = {if roundHigh then portable else s!"({t}){x86MulLo l a broadcast}"};",
       "#else", s!"{d} = {portable};", "#endif"]
   | .mulAcc sub l n idx, [d], [acc, a, b] =>
@@ -942,9 +1044,15 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
       | none => ("", "", b)
       | some i => ("_laneq", s!", {i}", cBroadcast n i b)
     let x86Op := if sub then "sub" else "add"
-    .ok [aarch64If, s!"{d} = ({t}){op}{suffix}_u{l.bits}(({nt}){acc}, ({nt}){a}, ({nt}){b}{idx});",
+    let bits := l.bits * n
+    let portable := s!"{d} = {acc} {if sub then "-" else "+"} ({a} * {rhs});"
+    if bits != 128 then
+      let product := x86WideBin "mullo" l bits a rhs
+      .ok (wideArm l bits s!"{d} = ({t}){x86WideBin x86Op l bits acc product};" portable)
+    else
+      .ok [aarch64If, s!"{d} = ({t}){op}{suffix}_u{l.bits}(({nt}){acc}, ({nt}){a}, ({nt}){b}{idx});",
       avx2Elif, s!"{d} = ({t})_mm_{x86Op}_epi{l.bits}({m128 acc}, {x86MulLo l a rhs});",
-      "#else", s!"{d} = {acc} {if sub then "-" else "+"} ({a} * {rhs});", "#endif"]
+      "#else", portable, "#endif"]
   | .not _ _, [d], [a] => .ok [s!"{d} = ~{a};"]
   | .shift op l n k, [d], [a] =>
     let rot (k : Nat) : String :=
@@ -977,11 +1085,18 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let emit (acc : Option String) (a b : String) : Except String (List String) :=
       let armAcc := (acc.map fun x => s!"({wt}){x}, ").getD ""
       let portableAcc := (acc.map fun x => s!"{x} + ").getD ""
-      let product := x86MulWideS hi l a b
-      let x86 := (acc.map fun x => s!"_mm_add_epi{w.bits}({m128 x}, {product})").getD product
-      .ok [aarch64If, s!"{d} = ({wide}){op}_s{l.bits}({armAcc}{part a}, {part b});",
-        avx2Elif, s!"{d} = ({wide}){x86};", "#else",
-        s!"{d} = {portableAcc}({sx a} * {sx b});", "#endif"]
+      let bits := l.bits * n
+      let portable := s!"{d} = {portableAcc}({sx a} * {sx b});"
+      if bits != 128 then
+        let product := x86WideSignedProduct hi l n a b
+        let x86 := (acc.map fun x => x86WideBin "add" w bits x product).getD product
+        .ok (wideArm .w32 bits s!"{d} = ({wide}){x86};" portable)
+      else
+        let product := x86MulWideS hi l a b
+        let x86 := (acc.map fun x => s!"_mm_add_epi{w.bits}({m128 x}, {product})").getD product
+        .ok [aarch64If, s!"{d} = ({wide}){op}_s{l.bits}({armAcc}{part a}, {part b});",
+          avx2Elif, s!"{d} = ({wide}){x86};", "#else",
+          portable, "#endif"]
     match accumulate, args with
     | false, [a, b] => emit none a b
     | true, [acc, a, b] => emit (some acc) a b
@@ -993,10 +1108,14 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
   | .shuffle2 _ _ idx, [d], [a, b] =>
     .ok [s!"{d} = __builtin_shufflevector({a}, {b}, {commas (idx.map toString)});"]
   | .cast _ _ l2 n2, [d], [a] => .ok [s!"{d} = ({cTy l2 n2}){a};"]
-  | .eor3, [d], [a, b, c] => .ok [s!"{d} = clv_eor3({a}, {b}, {c});"]
-  | .rax1, [d], [a, b] => .ok [s!"{d} = clv_rax1({a}, {b});"]
-  | .xar k, [d], [a, b] => .ok [s!"{d} = CLV_XAR({a}, {b}, {k});"]
-  | .bcax, [d], [a, b, c] => .ok [s!"{d} = clv_bcax({a}, {b}, {c});"]
+  | .eor3 2, [d], [a, b, c] => .ok [s!"{d} = clv_eor3({a}, {b}, {c});"]
+  | .rax1 2, [d], [a, b] => .ok [s!"{d} = clv_rax1({a}, {b});"]
+  | .xar 2 k, [d], [a, b] => .ok [s!"{d} = CLV_XAR({a}, {b}, {k});"]
+  | .bcax 2, [d], [a, b, c] => .ok [s!"{d} = clv_bcax({a}, {b}, {c});"]
+  | .eor3 n, [d], [a, b, c] => .ok (wideSha3 n d "eor3" [a, b, c])
+  | .rax1 n, [d], [a, b] => .ok (wideSha3 n d "rax1" [a, b])
+  | .xar n k, [d], [a, b] => .ok (wideSha3 n d "xar" [a, b] k)
+  | .bcax n, [d], [a, b, c] => .ok (wideSha3 n d "bcax" [a, b, c])
   | .lookup tn n, [d], [t, i] => .ok [s!"{d} = clv_lookup{tn}_{n}({t}, {i});"]
   | .tbl16, [d], [t, i] => .ok [s!"{d} = clv_tbl16({t}, {i});"]
   -- strided shuffles of one vector: of a loaded value LLVM makes one LD3
@@ -1032,13 +1151,16 @@ def emitC (p : VecPrim) (_wasm : Bool) (dsts args : List String) : Except String
     let base := if hi then n / 2 else 0
     .ok [s!"{d} = __builtin_shufflevector({a}, {a}, {commas ((List.range (n / 2)).map fun i => toString (base + i))});"]
   | .maskBits n, [d], [a] => .ok [s!"{d} = clv_maskbits_{n}({a});"]
-  | .compress, [d, c], [v, k] =>
+  | .compress 16, [d, c], [v, k] =>
     .ok [x86Ssse3If, s!"{c} = clv_x86_count16((unsigned)({k}) & 65535u);", "#else",
          s!"{c} = (uint64_t)clv_compress_count[(uint64_t)({k}) & 255] + clv_compress_count[((uint64_t)({k}) >> 8) & 255];",
          "#endif",
          s!"{d} = clv_compress16({v}, (uint64_t)({k}));"]
-  | .compressWide l _, [d, c], [v, k] =>
-    .ok [s!"{d} = clv_compress_u{l.bits}({v}, (uint64_t)({k}), &{c});"]
+  | .compress n, [d, c], [v, k] =>
+    .ok [s!"{d} = {wideCompressName .w8 n}({v}, (uint64_t)({k}), &{c});"]
+  | .compressWide l n, [d, c], [v, k] =>
+    let f := if l.bits * n == 128 then s!"clv_compress_u{l.bits}" else wideCompressName l n
+    .ok [s!"{d} = {f}({v}, (uint64_t)({k}), &{c});"]
   | _, _, _ => bad
 
 private def inl : String := "static inline __attribute__((always_inline, unused))"
@@ -1108,6 +1230,24 @@ private def mulHelper (op : VBin) (l : W) (n : Nat) : List String :=
         [s!"  return ({t})p ^ ({t})((a == {mins}) & (b == {mins}));"]
       [head, neonIf, s!"  return ({t}){q}(({nt})a, ({nt})b);"] ++ x86 ++ ["#else"] ++ portable ++
       ["#endif", "}"]
+    else if round then
+      let bits := b * n
+      let p := x86Prefix bits
+      let rt := s!"__m{bits}i"
+      let x86 := if l == .w16 then
+        [s!"  {rt} p = {p}_mulhrs_epi16({x86Vec bits "a"}, {x86Vec bits "b"});"]
+      else
+        let bias := if bits == 256 then "_mm256_set1_epi64x(1LL << 30)" else "_mm512_set1_epi64(1LL << 30)"
+        let blend := if bits == 256 then "_mm256_blend_epi32(even, odd, 0xAA)"
+          else "_mm512_mask_blend_epi32(0xAAAA, even, odd)"
+        [s!"  {rt} x = {x86Vec bits "a"}, y = {x86Vec bits "b"};",
+         s!"  {rt} even = {p}_mul_epi32(x, y);",
+         s!"  {rt} odd = {p}_mul_epi32({p}_srli_epi64(x, 32), {p}_srli_epi64(y, 32));",
+         s!"  even = {p}_srli_epi64({p}_add_epi64(even, {bias}), 31);",
+         s!"  odd = {p}_slli_epi64({p}_srli_epi64({p}_add_epi64(odd, {bias}), 31), 32);",
+         s!"  {rt} p = {blend};"]
+      [head, x86If (wideFeatures l bits)] ++ x86 ++
+        [s!"  return ({t})p ^ ({t})((a == {mins}) & (b == {mins}));", "#else"] ++ portable ++ ["#endif", "}"]
     else [head] ++ portable ++ ["}"]
 
 /-- Compact four lanes at a time by shuffling each rank's fixed 16-entry table in a
@@ -1117,7 +1257,8 @@ private def x86CompressShuffle (l : W) : List String :=
   let size := l.bytes
   let group := 4 * size
   let bytes := List.range 16
-  let vec (f : Nat → Nat) := s!"_mm_setr_epi8({commas (bytes.map (toString ∘ f))})"
+  let signedByte (x : Nat) := if x < 128 then toString x else s!"-{256 - x}"
+  let vec (f : Nat → Nat) := s!"_mm_setr_epi8({commas (bytes.map (signedByte ∘ f))})"
   let masks := (List.range (16 / group)).map fun i =>
     s!"_mm_set1_epi8((keep >> {4 * i}) & 15u)"
   let mask := if size == 4 then masks[0]!
@@ -1258,6 +1399,11 @@ def tbl16Helper : List String :=
    "  return d;",
    "#endif", "}"]
 
+private def compressInsert (l : W) (n i : Nat) : String :=
+  let sources := commas ((i :: (List.range (n - 1)).map (· + n)).map toString)
+  s!"  packed ^= (packed ^ __builtin_shufflevector(v, packed, {sources})) & " ++
+    s!"({cLane l})(0u - ((keep >> {i}) & 1u));"
+
 /-- For each of four output ranks, a 16-byte table maps the keep nibble to the source
 byte offset of that rank. Missing ranks use an out-of-range index. Both halves of the
 eight-lane form do this in parallel, then a second shuffle joins them at the low count.
@@ -1276,10 +1422,6 @@ private def compressWideHelper (l : W) (n : Nat) : List String :=
      "  uint8x16_t cut = vdupq_n_u8((uint8_t)(2 * __builtin_popcount((unsigned)keep & 15u)));",
      "  uint8x16_t high = vaddq_u8(bytes, vsubq_u8(vdupq_n_u8(8), cut));",
      "  packed = vqtbl1q_u8(packed, vbslq_u8(vcltq_u8(bytes, cut), bytes, high));"] else []
-  let insert (i : Nat) : String :=
-    let sources := commas ((i :: (List.range (n - 1)).map (· + n)).map toString)
-    s!"  packed ^= (packed ^ __builtin_shufflevector(v, packed, {sources})) & " ++
-      s!"({cLane l})(0u - ((keep >> {i}) & 1u));"
   [s!"{inl} {t} clv_compress_u{l.bits}({t} v, uint64_t keep, uint64_t *count) \{",
    x86Ssse3If, s!"  *count = clv_x86_count16((unsigned)keep & {2 ^ n - 1}u);",
    "#else", s!"  *count = (uint64_t)__builtin_popcount((unsigned)keep & {2 ^ n - 1}u);", "#endif",
@@ -1298,13 +1440,66 @@ private def compressWideHelper (l : W) (n : Nat) : List String :=
    s!"  return ({t})_mm_maskz_compress_epi{l.bits}((__mmask8)keep, (__m128i)v);",
    x86Elif "defined(__SSSE3__)"] ++ x86CompressShuffle l ++
   [s!"  return ({t})packed;", "#else", s!"  {t} packed = ({t})\{0};"] ++
-  ((List.range n).reverse.map insert) ++ ["  return packed;", "#endif", "}"]
+  ((List.range n).reverse.map (compressInsert l n)) ++ ["  return packed;", "#endif", "}"]
+
+/-- AVX2 compacts each 128-bit chunk, then places its bytes at the prefix count.
+PSHUFB sees offsets 0..15 with bit 7 clear and zeroes every other position. Both
+the lookup and the merge for U16/U32 use fixed addresses, even with a secret mask. -/
+private def wideCompressHelper (l : W) (n : Nat) : List String := Id.run do
+  let bits := l.bits * n
+  let t := cTy l n
+  let lanes := 128 / l.bits
+  let half := cTy l lanes
+  let regs := bits / 256
+  let features := avx512Features bits ++
+    (if l == .w32 then "" else " && defined(__AVX512BW__) && defined(__AVX512VBMI2__)")
+  let mask := if n == 64 then "keep" else s!"keep & {2^n - 1}ull"
+  let mut avx2 := #[
+    s!"  const __m256i ranks = _mm256_setr_epi8({commas ((List.range 32).map toString)});",
+    "  const __m256i bound = _mm256_set1_epi8(0x70);",
+    "  unsigned offset = 0;"]
+  for j in [0:regs] do
+    avx2 := avx2.push s!"  __m256i out{j} = _mm256_setzero_si256();"
+  for i in [0:2*regs] do
+    let indices := commas ((List.range lanes).map fun j => toString (i * lanes + j))
+    avx2 := avx2 ++ #["  {",
+      s!"    uint64_t k = (keep >> {lanes*i}) & {2^lanes-1}u;",
+      s!"    {half} chunk = __builtin_shufflevector(v, v, {indices});",
+      "    uint64_t count;"]
+    avx2 := avx2 ++ (if l == .w8 then #["    __m128i packed = (__m128i)clv_compress16(chunk, k);",
+        "    count = clv_x86_count16((unsigned)k);"]
+      else #[s!"    __m128i packed = (__m128i)clv_compress_u{l.bits}(chunk, k, &count);"])
+    avx2 := avx2.push "    __m256i bytes = _mm256_broadcastsi128_si256(packed);"
+    for j in [0:i/2+1] do
+      avx2 := avx2 ++ #[
+        s!"    __m256i r{j} = _mm256_sub_epi8(ranks, _mm256_set1_epi8((char)((int)offset - {32*j})));",
+        s!"    out{j} = _mm256_or_si256(out{j}, _mm256_shuffle_epi8(bytes, _mm256_adds_epu8(r{j}, bound)));"]
+    avx2 := avx2 ++ #[s!"    offset += (unsigned)count * {l.bytes};", "  }"]
+  let joined := if regs == 1 then s!"({t})out0" else
+    let half := cTy l (n / 2)
+    s!"__builtin_shufflevector(({half})out0, ({half})out1, {commas ((List.range n).map toString)})"
+  let portable := if l == .w8 then
+    ["  unsigned c = 0;", s!"  for (unsigned i = 0; i < {n}; i++) if ((keep >> i) & 1) packed[c++] = v[i];"]
+    else (List.range n).reverse.map (compressInsert l n)
+  return [s!"{inl} {t} {wideCompressName l n}({t} v, uint64_t keep, uint64_t *out_count) \{",
+    x86If features, s!"  *out_count = (uint64_t)__builtin_popcountll({mask});",
+    s!"  return ({t}){x86Prefix bits}_maskz_compress_epi{l.bits}((__mmask{max n 8})keep, {x86Vec bits "v"});",
+    avx2Elif] ++ avx2.toList ++
+    [s!"  *out_count = offset / {l.bytes};", s!"  return {joined};",
+     "#else", s!"  *out_count = (uint64_t)__builtin_popcountll({mask});", s!"  {t} packed = \{0};"] ++
+    portable ++ ["  return packed;", "#endif", "}"]
 
 /-- C definitions the emitted statements need (helper functions; the typedefs come from the
 C printer, see `cTypes`). -/
 def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
-  let incl := (if used.any usesNeon then neonInclude ++ immintrinInclude else []) ++
-    (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p == .compress) then
+  let wideX86 := used.any fun
+    | .bin op l n => (l.bits * n == 256 || l.bits * n == 512) &&
+      (op == .add || op == .sub || op == .mul || op == .mulHiDblRound)
+    | .eor3 n | .rax1 n | .xar n _ | .bcax n => n > 2
+    | _ => false
+  let incl := (if used.any usesNeon then neonInclude else []) ++
+    (if wideX86 || used.any usesNeon then immintrinInclude else []) ++
+    (if used.any (fun p => p matches .lookup .. || p == .tbl16 || p matches .compress ..) then
       [ssse3If, "#include <tmmintrin.h>", "#endif"] else [])
   let muls := (used.filterMap fun
     | .bin op l n => if op == .mulHi || op == .mulHiDbl || op == .mulHiDblRound
@@ -1319,20 +1514,20 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
      avx512Elif, s!"  return ({t})_mm_ternarylogic_epi64({ternary});",
      avx2Elif, s!"  return ({t})_mm_xor_si128((__m128i)a, {avx2});", "#else",
      s!"  return {portable};", "#endif", "}"]
-  let eor3 := if used.contains .eor3 then
+  let eor3 := if used.contains (.eor3 2) then
     fn3 "eor3" "veor3q_u64" "(__m128i)a, (__m128i)b, (__m128i)c, 0x96"
       "_mm_xor_si128((__m128i)b, (__m128i)c)" "a ^ b ^ c" else []
-  let bcax := if used.contains .bcax then
+  let bcax := if used.contains (.bcax 2) then
     fn3 "bcax" "vbcaxq_u64" "(__m128i)a, (__m128i)c, (__m128i)b, 0xD2"
       "_mm_andnot_si128((__m128i)c, (__m128i)b)" "a ^ (b & ~c)" else []
-  let rax1 := if used.contains .rax1 then
+  let rax1 := if used.contains (.rax1 2) then
     [s!"{inl} {t} clv_rax1({t} a, {t} b) \{", sha3If,
      s!"  return ({t})vrax1q_u64({nv "a"}, {nv "b"});",
      avx512Elif, s!"  return ({t})_mm_xor_si128((__m128i)a, _mm_rol_epi64((__m128i)b, 1));",
      avx2Elif, s!"  return ({t})_mm_xor_si128((__m128i)a, _mm_or_si128(_mm_slli_epi64((__m128i)b, 1), _mm_srli_epi64((__m128i)b, 63)));",
      "#else",
      "  return a ^ ((b << 1) | (b >> 63));", "#endif", "}"] else []
-  let xar := if used.any (· matches .xar _) then
+  let xar := if used.any (· matches .xar 2 _) then
     [s!"{inl} {t} clv_xar({t} a, {t} b, unsigned k) \{",
      s!"  {t} x = a ^ b;",
      "  return (x >> (k & 63)) | (x << ((64 - k) & 63));", "}",
@@ -1529,7 +1724,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
     ["#else", "  uint64_t r = 0;",
      s!"  for (int k = 0; k < {n}; k++) r |= (uint64_t)((a[k] >> (k % 8)) & 1u) << k;",
      "  return r;", "#endif", "}"]
-  let compressCount := if used.any (· matches .compress | .compressWide ..) then
+  let compressCount := if used.any (· matches .compress .. | .compressWide ..) then
     [x86Ssse3If, s!"{inl} unsigned clv_x86_count16(unsigned v) \{",
      "#if defined(__POPCNT__)", "  return (unsigned)__builtin_popcount(v);", "#else",
      "  v -= (v >> 1) & 0x5555u;",
@@ -1537,7 +1732,7 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
      "  v = (v + (v >> 4)) & 0x0f0fu;",
      "  return (v + (v >> 8)) & 31u;",
      "#endif", "}", "#endif"] else []
-  let compressJoin := if used.any (fun p => p == .compress || p == .compressWide .w16 8) then
+  let compressJoin := if used.any (fun p => p matches .compress .. || p matches .compressWide .w16 _) then
     [x86Ssse3If,
      s!"{inl} __m128i clv_x86_compress_join(__m128i packed, __m128i bytes, __m128i local, __m128i cut, int half) \{",
      "  __m128i offset = _mm_sub_epi8(_mm_set1_epi8(half), cut);",
@@ -1547,11 +1742,20 @@ def cPrelude (_wasm : Bool) (used : List VecPrim) : List String :=
      "  __m128i lower = _mm_cmpgt_epi8(cut, local);",
      "  return _mm_shuffle_epi8(packed, _mm_or_si128(_mm_and_si128(lower, bytes), _mm_andnot_si128(lower, upper)));",
      "}", "#endif"] else []
-  incl ++ muls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++ compressCount ++ compressJoin ++
+  let wideMuls := (used.filterMap fun
+    | .bin .mul l n => if l.bits * n == 256 || l.bits * n == 512 then some (l, n) else none
+    | _ => none).eraseDups.flatMap fun (l, n) => x86WideMul l n
+  let compacts := (used.filterMap fun
+    | .compress n => some (W.w8, n)
+    | .compressWide l n => some (l, n)
+    | _ => none).eraseDups
+  let narrow := (compacts.map Prod.fst).eraseDups.flatMap fun l =>
+    if l == .w8 then compressHelper else compressWideHelper l (128 / l.bits)
+  let wide := compacts.flatMap fun (l, n) =>
+    if l.bits * n > 128 then wideCompressHelper l n else []
+  incl ++ muls ++ wideMuls ++ eor3 ++ rax1 ++ xar ++ bcax ++ lookups ++ compressCount ++ compressJoin ++
     (if used.contains .tbl16 then tbl16Helper else []) ++ binHelpers ++ redHelpers ++ popcounts ++ maskBitsH ++
-    (if used.contains .compress then compressHelper else []) ++
-    ((used.filterMap fun | .compressWide l n => some (l, n) | _ => none).eraseDups.flatMap
-      fun (l, n) => compressWideHelper l n)
+    narrow ++ wide
 
 /-! ## Lean model -/
 
@@ -1647,13 +1851,13 @@ def emitLean (p : VecPrim) (args : List String) : String :=
   | .cast l _ l2 n2, [a] =>
     let lanes := (List.range n2).map fun j => s!"{lu l2}.ofNat (img >>> {j * l2.bits})"
     s!"(let img := clvImage {l.bits} ({a}.toList.map (·.toNat)); (#v[{commas lanes}] : {lvec l2 n2}))"
-  | .eor3, [a, b, c] => zip "UInt64" "x ^^^ y" (zip "UInt64" "x ^^^ y" a b) c
-  | .rax1, [a, b] => zip "UInt64" "x ^^^ ((y <<< (1 : UInt64)) ||| (y >>> (63 : UInt64)))" a b
-  | .xar k, [a, b] =>
+  | .eor3 _, [a, b, c] => zip "UInt64" "x ^^^ y" (zip "UInt64" "x ^^^ y" a b) c
+  | .rax1 _, [a, b] => zip "UInt64" "x ^^^ ((y <<< (1 : UInt64)) ||| (y >>> (63 : UInt64)))" a b
+  | .xar _ k, [a, b] =>
     if k % 64 == 0 then zip "UInt64" "x ^^^ y" a b
     else zip "UInt64"
       s!"((x ^^^ y) >>> ({k} : UInt64)) ||| ((x ^^^ y) <<< ({64 - k} : UInt64))" a b
-  | .bcax, [a, b, c] => zip "UInt64" "x ^^^ y" a (zip "UInt64" "x &&& ~~~y" b c)
+  | .bcax _, [a, b, c] => zip "UInt64" "x ^^^ y" a (zip "UInt64" "x &&& ~~~y" b c)
   -- an index beyond the table's lanes reads the default, 0
   | .lookup _ _, [t, i] =>
     s!"(let vt := {t}; Vector.map (fun (x : UInt8) => vt.toArray.getD x.toNat 0) {i})"
@@ -1690,10 +1894,14 @@ def emitLean (p : VecPrim) (args : List String) : String :=
     let base := if hi then n / 2 else 0
     s!"(let va := {a}; (#v[{commas ((List.range (n / 2)).map fun i => s!"idxU va {base + i}")}] : {lvec l (n / 2)}))"
   | .maskBits _, [a] => s!"(UInt64.ofNat (clvMaskBits ({a}.toList.map (·.toNat))))"
-  | .compress, [v, k] =>
+  | .compress 16, [v, k] =>
     s!"(let vv := {v}; let kk := ({k}).toNat; " ++
       s!"(clvVecOf 16 UInt8.ofNat (clvCompress (vv.toList.map (·.toNat)) kk), " ++
       "UInt64.ofNat (16 - clvZeros kk)))"
+  | .compress n, [v, k] =>
+    s!"(let vv := {v}; let kk := ({k}).toNat; " ++
+      s!"(clvVecOf {n} UInt8.ofNat (clvCompress (vv.toList.map (·.toNat)) kk), " ++
+      s!"UInt64.ofNat (clvPopcount (kk % {2 ^ n}))))"
   | .compressWide l n, [v, k] =>
     s!"(let vv := {v}; let kk := ({k}).toNat; " ++
       s!"(clvVecOf {n} {lu l}.ofNat (clvCompress (vv.toList.map (·.toNat)) kk), " ++
@@ -1764,7 +1972,7 @@ def leanPrelude (used : List VecPrim) : List String :=
    "def clvPopcount (x : Nat) : Nat :=",
    "  (List.range 64).foldl (fun acc i => acc + (x >>> i) % 2) 0",
    "",
-   "/-- The lanes `xs[i]` with bit `i` of `k` set, in order, then 0 up to 16 lanes. -/",
+   "/-- The lanes `xs[i]` with bit `i` of `k` set, in order, then zeros to the original length. -/",
    "def clvCompress (xs : List Nat) (k : Nat) : List Nat :=",
    "  let kept := (xs.zipIdx.filter fun (_, i) => (k >>> i) % 2 == 1).map (·.1)",
    "  kept ++ List.replicate (xs.length - kept.length) 0",

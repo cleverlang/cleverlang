@@ -1153,8 +1153,11 @@ def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
 
 /-- The C prototype of the body of a function with a stack check (module doc). -/
 def guardSignature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local) :
-    Except String String :=
-  signature (guardName cname) f locals ["__UINTPTR_TYPE__ clv_sl"]
+    Except String String := do
+  let sig ← signature (guardName cname) f locals ["__UINTPTR_TYPE__ clv_sl"]
+  -- A musttail edge within the recursive group calls the guarded body directly.
+  -- The ordinary entry point and runtime callbacks still use the C ABI.
+  return (if f.musttail then "CLV_TAIL_CC " else "") ++ sig
 
 /-- The pointer locals of `f` written only by `dataAddr`, with the smallest alignment of the
 segments they get (see `FCtx.aligned`). A local with any other write is left out. -/
@@ -1668,6 +1671,17 @@ def musttailPrelude : List String :=
    "#endif",
    "#if !defined(CLV_MUSTTAIL)",
    "#error \"@musttail: this C compiler has no __attribute__((musttail)) (clang 13, gcc 15); -DCLEVER_NO_MUSTTAIL makes ordinary calls, whose stack is not bounded\"",
+   "#endif"]
+
+/-- Opt in to Clang's convention on the private entry points of a native tail-call group. -/
+private def musttailCCPrelude : List String :=
+  ["#if defined(CLEVER_MUSTTAIL_PRESERVE_NONE) && defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))",
+   "#if __has_attribute(preserve_none)",
+   "#define CLV_TAIL_CC __attribute__((preserve_none))",
+   "#endif",
+   "#endif",
+   "#ifndef CLV_TAIL_CC",
+   "#define CLV_TAIL_CC",
    "#endif"]
 
 /-- `Inst.par` (SPEC-v1 §10.4): the runtime entry point of `runtime/clever_rt.c`. Declared
@@ -2763,6 +2777,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if allInsts.any (· matches .assume ..) then assumePrelude freestanding ++ [""] else []) ++
     (if !wasm && m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
       musttailPrelude ++ [""] else []) ++
+    (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
+      musttailCCPrelude ++ [""] else []) ++
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
       zeroizePrelude wasm freestanding (measured := !scrubMeasured.isEmpty) ++ [""]) ++
@@ -3017,6 +3033,8 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
      "#ifndef CLEVER_SPLIT_SHARED_H", "#define CLEVER_SPLIT_SHARED_H"] ++
     (if freestanding then freestandingPrelude else runtimePrelude) ++
     assumePrelude freestanding ++ [""] ++
+    (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
+      musttailCCPrelude ++ [""] else []) ++
     heapDecls ++ stackLines ++
     (if tasksPar then tasksPrelude ++ [""] else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else

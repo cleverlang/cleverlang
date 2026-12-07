@@ -338,7 +338,8 @@ def vecPrimOk : VecPrim → Bool
     | some s => s != .i64x2
     | none => false
   | .cast l n l2 n2 => (shapeOf? l n).isSome && (shapeOf? l2 n2).isSome
-  | .eor3 | .rax1 | .xar _ | .bcax | .tbl16 => true
+  | .eor3 n | .rax1 n | .xar n _ | .bcax n => n == 2
+  | .tbl16 => true
   | .lookup tn n => tn == 16 && n == 16
   | .reduce op l n => (shapeOf? l n).isSome && (op matches .any | .all | .mask)
   | .popcount l n => l == .w8 && n == 16
@@ -437,15 +438,15 @@ def vecPrim (E : Env) (p : VecPrim) (args : List Operand) : R (List Instr) := do
     let _ ← shape l n
     pure ((← v a) ++ (← v b) ++ [vop (.shuffle (byteIdx l.bytes idx))])
   | .cast .., [a] => v a
-  | .eor3, [a, b, c] => do pure ((← v a) ++ (← v b) ++ [vop .xor] ++ (← v c) ++ [vop .xor])
-  | .rax1, [a, b] => do pure ((← v a) ++ vrotl .i64x2 (← v b) 1 ++ [vop .xor])
-  | .xar k, [a, b] => do
+  | .eor3 2, [a, b, c] => do pure ((← v a) ++ (← v b) ++ [vop .xor] ++ (← v c) ++ [vop .xor])
+  | .rax1 2, [a, b] => do pure ((← v a) ++ vrotl .i64x2 (← v b) 1 ++ [vop .xor])
+  | .xar 2 k, [a, b] => do
     let k := k % 64
     let x := (← v a) ++ (← v b) ++ [vop .xor]
     if k == 0 then return x
     let t := E.scratch.vt
     pure (x ++ [.set t] ++ vrotl .i64x2 [.get t] (64 - k))
-  | .bcax, [a, b, c] => do pure ((← v a) ++ (← v b) ++ (← v c) ++ [vop .andnot, vop .xor])
+  | .bcax 2, [a, b, c] => do pure ((← v a) ++ (← v b) ++ (← v c) ++ [vop .andnot, vop .xor])
   | .lookup 16 16, [t, i] | .tbl16, [t, i] => do pure ((← v t) ++ (← v i) ++ [vop .swizzle])
   | .reduce op l n, [a] => do
     let s ← shape l n

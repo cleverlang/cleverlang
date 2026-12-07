@@ -63,6 +63,9 @@ diff <(python3 tests/layout/model.py 1001) <("$OUT/model" 1001) || fail "model.c
 "$OUT/model" $deep > "$OUT/deep.want"
 "$OUT/layout-O0" $deep > "$OUT/deep.got" || fail "depth $deep at -O0 died"
 diff "$OUT/deep.want" "$OUT/deep.got" || fail "depth $deep at -O0"
+$CC $W -O0 -DCLEVER_MUSTTAIL_PRESERVE_NONE "$C" tests/layout/driver.c -o "$OUT/layout-preserve-none"
+"$OUT/layout-preserve-none" "$deep" > "$OUT/deep.preserve-none" || fail "preserve_none depth $deep at -O0 died"
+diff "$OUT/deep.want" "$OUT/deep.preserve-none" || fail "preserve_none depth $deep at -O0"
 $CC -std=c11 -O0 -DCLEVER_NO_MUSTTAIL "$C" tests/layout/driver.c -o "$OUT/layout-nomt"
 diff <(python3 tests/layout/model.py 1001) <("$OUT/layout-nomt" 1001) || fail "-DCLEVER_NO_MUSTTAIL, depth 1001"
 if bash -c '"$0" "$1" > /dev/null; exit $?' "$OUT/layout-nomt" $deep 2> /dev/null; then
@@ -79,6 +82,8 @@ for o in -O0 -O2; do
   $CC $W $o -DTRAP_RETURN "$OUT/trap.c" tests/layout/driver.c -o "$OUT/trap$o"
   diff <(python3 tests/layout/model.py 1001 trap) <("$OUT/trap$o" 1001) || fail "--trap=return $o"
 done
+$CC $W -O2 -DTRAP_RETURN -DCLEVER_MUSTTAIL_PRESERVE_NONE "$OUT/trap.c" tests/layout/driver.c -o "$OUT/trap-preserve-none"
+diff <(python3 tests/layout/model.py 1001 trap) <("$OUT/trap-preserve-none" 1001) || fail "preserve_none with --trap=return"
 want "$OUT/trap.c" '^ *if \(__builtin_expect\(!!\(v[0-9]+_dz\), 0\)\) \{' 'trap arms under --trap=return'
 if grep -q '__builtin_expect(!!(v[0-9]*_dz)' "$C"; then
   fail "a trap arm is hinted without --trap=return (it ends in __builtin_trap)"

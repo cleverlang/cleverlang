@@ -223,7 +223,7 @@ where loadSourceUncached (file : String) : IO String := do
 
 /-! ## The intrinsic prelude (SPEC-v1 §8.1)
 
-`Clever/Prelude/hw.clv` is embedded in the compiler. A program gets the prelude
+`Clever/Prelude/hw.clvr` is embedded in the compiler. A program gets the prelude
 declarations it names, and the ones those name in turn, appended after its own; a program
 that names none is unchanged. "Names" is decided on tokens: an identifier anywhere in the
 program equal to a prelude declaration's name. A program that declares a name itself keeps

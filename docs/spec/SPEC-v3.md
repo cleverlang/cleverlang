@@ -4268,6 +4268,11 @@ needs no C compiler support; a pointer parameter the loop assigns is not `restri
 the loop cannot express (it has an `alloca`) keeps the C tail call. `decreases` and its check
 stay as they are: they bound the number of calls, `@musttail` the stack.
 
+Compiling the generated C with `-DCLEVER_MUSTTAIL_PRESERVE_NONE` opts into Clang's
+`preserve_none` convention for the guarded bodies in a tail-call group. The compiler
+must advertise the attribute on x86-64 or AArch64. Exported entry points and runtime callback
+signatures use the regular C ABI. Pass the flag to every translation unit of a split build.
+
 **Not built.** Tail calls on wasm (the tail-call proposal) and JS: a mutual cycle is ordinary
 calls there, on the interpreter and in the Lean model. A check of the optimized build that fails
 (`the call of g is not a tail call in this build`) is a compile error; no program is known to

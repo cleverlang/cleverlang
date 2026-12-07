@@ -2,7 +2,7 @@
 # Clever.Prim.Hw — hardware intrinsics: the instruction side (SPEC-v1 §8)
 
 An intrinsic **is** its reference implementation, an ordinary Clever function marked
-`@hw("name")` in the embedded prelude `Clever/Prelude/hw.clv`. The interpreter, the Lean
+`@hw("name")` in the embedded prelude `Clever/Prelude/hw.clvr`. The interpreter, the Lean
 model and both wasm routes compile that body. This file holds what only the C printer
 needs: for each intrinsic name, its hardware arms: the feature macro that selects the instructions
 and the C statements. The printer emits
@@ -210,6 +210,19 @@ private def keccakAvx512 : KeccakOps where
   xar := fun x y k => s!"_mm_rol_epi64(_mm_xor_si128({x}, {y}), {64 - k})"
   chi := fun x y z => s!"_mm_ternarylogic_epi64({x}, {z}, {y}, 0xD2)"
 
+private def keccakAvx2 : KeccakOps :=
+  let xor := call2 "_mm256_xor_si256"
+  let rot (x : String) (k : Nat) :=
+    s!"_mm256_or_si256(_mm256_slli_epi64({x}, {k}), _mm256_srli_epi64({x}, {64-k}))"
+  { ty := "__m256i"
+    splat := fun x => s!"_mm256_set1_epi64x((long long)({x}))"
+    low := fun x => s!"(uint64_t)_mm256_extract_epi64({x}, 0)"
+    xor2 := xor
+    xor3 := fun x y z => xor (xor x y) z
+    rax1 := fun x y => xor x (rot y 1)
+    xar := fun x y k => rot (xor x y) (64 - k)
+    chi := fun x y z => xor x (call2 "_mm256_andnot_si256" z y) }
+
 private def rorx (x : String) (k : Nat) : String :=
   s!"(__extension__ (\{ uint64_t hw_rot; __asm__(\"rorxq ${k}, %1, %0\" : \"=r\"(hw_rot) : \"r\"({x})); hw_rot; }))"
 
@@ -368,6 +381,92 @@ def keccakP1600x2 : Intrinsic where
   x86 := [keccakAvx512Arm fun ops =>
     keccakPair ops (fun x y => s!"_mm_set_epi64x((long long)({y}), (long long)({x}))")
       (fun x => s!"(uint64_t)_mm_extract_epi64({x}, 1)")]
+
+/-- The interleaved buffer holds four words per Keccak lane. Loads and stores allow
+unaligned buffers, as for the scalar and two-state entry points. -/
+private def keccakQuadAvx2 : List String → List String
+  | [s] =>
+    (List.range 25).map (fun i =>
+      s!"  __m256i hw_a{i} = _mm256_loadu_si256((const __m256i_u *)({s} + {32*i}));") ++
+    keccakRoundsRange keccakAvx2 0 24 ++
+    (List.range 25).map (fun i =>
+      s!"  _mm256_storeu_si256((__m256i_u *)({s} + {32*i}), hw_a{i});")
+  | _ => ["#error \"keccakP1600x4: wrong arity\""]
+
+/-- Keep lane i in YMM i across rounds. GCC can spill the intrinsic round despite the
+EVEX register file. This schedule reserves YMM25..29 for column parities, YMM30 for
+the first rotated parity, and YMM31 for the carry around the Pi cycle. Chi reuses
+two of the dead parity registers for the first two original words of each row. -/
+private def keccakQuadAvx512 (state : String) : List String := Id.run do
+  let reg (i : Nat) := s!"%%ymm{i}"
+  let ins (op : String) (args : List String) := op ++ " " ++ ", ".intercalate args
+  let xor (a b d : Nat) := ins "vpxorq" [reg a, reg b, reg d]
+  let rot (k src dst : Nat) := ins "vprolq" [s!"${k}", reg src, reg dst]
+  let tern (lut : String) (a b d : Nat) := ins "vpternlogq" [lut, reg a, reg b, reg d]
+  let mov (a d : Nat) := ins "vmovdqa64" [reg a, reg d]
+  let mem (i : Nat) := s!"{32*i}(%[state])"
+  let theta (x : Nat) := 26 + x
+  let mut code := (List.range 25).map fun i => ins "vmovdqu64" [mem i, reg i]
+  code := code ++ [".p2align 5", "1:"]
+  for x in [0:5] do
+    code := code ++ [xor (x+5) x (25+x)]
+  for x in [0:5] do
+    code := code ++ [tern "$0x96" (x+15) (x+10) (25+x)]
+  for x in [0:5] do
+    code := code ++ [xor (x+20) (25+x) (25+x)]
+  -- This order allows each parity register to be reused after its last read.
+  for x in [4, 2, 0, 3, 1] do
+    code := code ++ [rot 1 (25+(x+1)%5) (theta x), xor (25+(x+4)%5) (theta x) (theta x)]
+  code := code ++ [xor (theta 0) 0 0]
+  let rhoPi (src dst : Nat) := [xor (theta (src%5)) src dst, rot keccakRho[src%5]![src/5]! dst dst]
+  code := code ++ rhoPi keccakPiCycle[0]! 31
+  for step in [0:23] do
+    code := code ++ rhoPi keccakPiCycle[(23-step)%24]! keccakPiCycle[(24-step)%24]!
+  code := code ++ [mov 31 keccakPiCycle[1]!]
+  for y in [0:5] do
+    let lane (x : Nat) := 5*y + x
+    code := code ++ [mov (lane 0) 25, mov (lane 1) 26]
+    for x in [0:5] do
+      let original (j : Nat) := if j < x then 25+j else lane j
+      code := code ++ [tern "$0xD2" (original ((x+2)%5)) (original ((x+1)%5)) (lane x)]
+  code := code ++ ["vpxorq (%[rc])%{1to4%}, %%ymm0, %%ymm0",
+    "addq $8, %[rc]", "cmpq %[end], %[rc]", "jne 1b"]
+  code := code ++ (List.range 25).map (fun i => ins "vmovdqu64" [reg i, mem i])
+  let clobbers := ", ".intercalate ((List.range 32).map fun i => s!"\"ymm{i}\"")
+  return [s!"  static const uint64_t hw_rc[24] = \{{", ".intercalate keccakRC}};",
+    "  const uint64_t *hw_r = hw_rc;",
+    "  __asm__ volatile("] ++
+    code.map (fun line => s!"    \"{line}\\n\\t\"") ++
+    ["    : [rc] \"+&r\"(hw_r)",
+     s!"    : [state] \"r\"({state}), [end] \"r\"(hw_rc + 24)",
+     s!"    : \"cc\", \"memory\", {clobbers});"]
+
+private def keccakQuadNeon : List String → List String
+  | [s] => [0, 16].flatMap fun offset =>
+    let ptr (i : Nat) := s!"{s} + {32*i + offset}"
+    ["  {"] ++
+    (List.range 25).map (fun i =>
+      s!"  uint64x2_t hw_a{i}; __builtin_memcpy(&hw_a{i}, {ptr i}, 16);") ++
+    keccakRoundsRange keccakNeon 0 24 ++
+    (List.range 25).map (fun i => s!"  __builtin_memcpy({ptr i}, &hw_a{i}, 16);") ++
+    ["  }"]
+  | _ => ["#error \"keccakP1600x4: wrong arity\""]
+
+def keccakP1600x4 : Intrinsic where
+  name := "keccakP1600x4"
+  feature := "__ARM_FEATURE_SHA3"
+  uses := keccakNeonUses
+  alwaysInline := false
+  body ps _ := keccakQuadNeon ps
+  x86 :=
+    [{ feature := "__AVX512F__", also := ["__AVX512VL__", "__x86_64__"], usesImmintrin := true,
+       uses := ["vpternlogq", "vprolq"],
+       body := fun ps _ => match ps with
+         | [s] => keccakQuadAvx512 s
+         | _ => ["#error \"keccakP1600x4: wrong arity\""] },
+     { feature := "__AVX2__", also := ["__x86_64__"], usesImmintrin := true,
+       uses := ["_mm256_xor_si256", "_mm256_slli_epi64", "_mm256_srli_epi64", "_mm256_andnot_si256"],
+       body := fun ps _ => keccakQuadAvx2 ps }]
 
 private def keccakShort (words : Nat) (ops : KeccakOps) : List String → List String
   | [src, out] =>
@@ -622,7 +721,7 @@ def aesHardware : Intrinsic where
 
 def table : List Intrinsic :=
   [sha256Rounds4, sha256Sched4, sha512Rounds2, sha512Sched2, keccakP1600, keccakP1600x2,
-   keccak256_32, keccak256_64,
+   keccakP1600x4, keccak256_32, keccak256_64,
    clmulLo, clmulHi, aesEncRound, aesEncLastRound, aesDecRound, aesDecLastRound,
    aesInvMixColumns, aesSubWord, aesEncRound4, aesEncLastRound4,
    crc32u8, crc32u32, crc32u64, crc32cu8, crc32cu32, crc32cu64, udotU8, aesHardware]

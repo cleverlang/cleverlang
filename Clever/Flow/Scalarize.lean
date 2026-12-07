@@ -391,17 +391,17 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
               | none => pure part
               | some a => bin .or l2 a part)
           set j (acc.getD (imm l2 0))
-  | .eor3 =>
-    for i in List.range 2 do
+  | .eor3 n =>
+    for i in List.range n do
       set i (← bin .xor .w64 (← bin .xor .w64 (lane 0 i) (lane 1 i)) (lane 2 i))
-  | .rax1 =>
-    for i in List.range 2 do
+  | .rax1 n =>
+    for i in List.range n do
       set i (← bin .xor .w64 (lane 0 i) (← bin .rotl .w64 (lane 1 i) (imm .w64 1)))
-  | .xar k =>
-    for i in List.range 2 do
+  | .xar n k =>
+    for i in List.range n do
       set i (← bin .rotr .w64 (← bin .xor .w64 (lane 0 i) (lane 1 i)) (imm .w64 (k % 64)))
-  | .bcax =>
-    for i in List.range 2 do
+  | .bcax n =>
+    for i in List.range n do
       let nc ← fresh (.bv .w64) "lane"
       emit (.not nc .w64 (lane 2 i))
       set i (← bin .xor .w64 (lane 0 i) (← bin .and .w64 (lane 1 i) (.local nc)))
@@ -468,21 +468,21 @@ def prim (ds : List LocalId) (p : VecPrim) (args : List Operand) : SM Unit := do
       let sh ← if i == 0 then pure (Operand.local z) else bin .shl .w64 (.local z) (imm .w64 i)
       acc ← bin .or .w64 acc sh
     emit (.mov d acc)
-  | .compress =>
+  | .compress n =>
     -- `before[i]`: how many lanes below `i` are kept; output lane `j` is the kept lane `i`
     -- with `before[i] = j` (only `i >= j` can be), or 0; the count is the last running sum
     let k ← scalarOf (as[1]?.getD [])
     let mut cnt : Operand := imm .w64 0
     let mut keep : Array Operand := #[]
     let mut before : Array Operand := #[]
-    for i in List.range 16 do
+    for i in List.range n do
       let b ← bin .and .w64 (← bin .lshr .w64 k (imm .w64 i)) (imm .w64 1)
       keep := keep.push (← bin .ne .w64 b (imm .w64 0))
       before := before.push cnt
       cnt ← bin .add .w64 cnt b
-    for j in List.range 16 do
+    for j in List.range n do
       let mut acc : Operand := imm .w8 0
-      for i in (List.range 16).drop j do
+      for i in (List.range n).drop j do
         let c ← bin .and .w1 keep[i]! (← bin .eq .w64 before[i]! (imm .w64 j))
         acc ← sel .w8 c (lane 0 i) acc
       set j acc
