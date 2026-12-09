@@ -40,18 +40,25 @@ def pairs (p : Program) : List (String × String) :=
 def callees (f : Func) : List String :=
   (((f.body.map Recursion.callsOf).getD []) ++ f.requires.flatMap (Recursion.callsOf ·.clause)).map (·.1)
 
-/-- Can `src` reach `dst` through calls (zero or more)? -/
-def reaches (p : Program) (src dst : String) : Bool := Id.run do
-  let mut seen : List String := []
+/-- `Program.findFunc?` through a map: the first function of each name. -/
+def funcIndex (p : Program) : Std.HashMap String Func :=
+  p.funcs.foldl (fun h f => if h.contains f.name then h else h.insert f.name f) {}
+
+/-- Can `src` reach `dst` through calls (zero or more)? `ix` is `funcIndex p`. -/
+def reachesIx (ix : Std.HashMap String Func) (src dst : String) : Bool := Id.run do
+  let mut seen : Std.HashSet String := {}
   let mut work := [src]
   while !work.isEmpty do
     let n := work.head!
     work := work.tail
     if n == dst then return true
     if seen.contains n then continue
-    seen := n :: seen
-    if let some f := p.findFunc? n then work := callees f ++ work
+    seen := seen.insert n
+    if let some f := ix.get? n then work := callees f ++ work
   return false
+
+/-- Can `src` reach `dst` through calls (zero or more)? -/
+def reaches (p : Program) (src dst : String) : Bool := reachesIx (funcIndex p) src dst
 
 /-- Every `@native(g) fun f` of the program is a well-formed pair:
 
@@ -65,12 +72,15 @@ def reaches (p : Program) (src dst : String) : Bool := Id.run do
   also the ones under `g`, into a call of `g`, and so it adds no cycle to the call graph
   (`Recursion.check` ran before it). -/
 def check (p : Program) : Except String Unit := do
+  -- nothing to check (and no index to build) without a pair
+  unless p.funcs.any (·.native.isSome) do return
+  let ix := funcIndex p
   for f in p.funcs do
     let some g := f.native | continue
     let err (m : String) : Except String Unit :=
       throw (f.pos.errorAt s!"`@native({g}) fun {f.name}`: {m} (SPEC-v1 §8.5)")
     if g == f.name then err "a function cannot be its own alternative"
-    let some gf := p.findFunc? g
+    let some gf := ix.get? g
       | err s!"the alternative `{g}` is not a function of this program"
     if gf.isExtern || gf.isExport || gf.isPartial || gf.isSuspend || gf.isKernel || gf.hw.isSome ||
         gf.native.isSome || !gf.tparams.isEmpty || gf.instOf.isSome || !gf.requires.isEmpty then
@@ -85,7 +95,7 @@ def check (p : Program) : Except String Unit := do
     if gf.eff.abort && !f.eff.abort then
       err s!"the alternative `{g}` can trap and `{f.name}` cannot"
     if !f.recGroup.isEmpty then err "the reference is recursive"
-    if reaches p g f.name then
+    if reachesIx ix g f.name then
       err s!"the alternative `{g}` calls `{f.name}` (directly or through its callees): on a native target that call would be a call of `{g}`"
   -- Multi-pair mutual recursion & `par` restrictions after `apply` (SPEC-v1 §8.5)
   let ps := pairs p
@@ -102,10 +112,23 @@ def check (p : Program) : Except String Unit := do
         | [x] => (succ x).contains x
         | _ => true
       if !isCycle then continue
-      let alreadyJustified := comp.all fun n =>
-        ((p.findFunc? n).map fun f => !f.recGroup.isEmpty && comp.all f.recGroup.contains).getD false
+      -- every member is in a recursive group of `p` that holds the whole component. The
+      -- groups are the components of `Recursion.check` (each member of one gets that same
+      -- list, `recGroup = []` outside them), so they are disjoint and a function is in its
+      -- own: it is enough that the first member's group holds `comp` and that every
+      -- member's group is a nonempty one with the same first function. (Asking every
+      -- member's group about every member is cubic in the component, and one component can
+      -- be the whole program.)
+      let alreadyJustified := match comp with
+        | [] => true
+        | n0 :: _ => match ix.get? n0 with
+          | none => false
+          | some (f0 : Func) =>
+            let g0 : Std.HashSet String := f0.recGroup.foldl (·.insert ·) {}
+            comp.all fun n => g0.contains n &&
+              ((ix.get? n).map fun (f : Func) => f.recGroup.head? == f0.recGroup.head? && !f.recGroup.isEmpty).getD false
       unless alreadyJustified do
-        let pos := (comp.findSome? fun n => (p.findFunc? n).map (·.pos)).getD {}
+        let pos : Pos := (comp.findSome? fun n => (ix.get? n).map (fun (f : Func) => f.pos)).getD {}
         throw (pos.errorAt s!"`@native`: native alternatives introduce a recursive cycle ({" → ".intercalate (comp.map fun n => s!"`{n}`")}) (SPEC-v1 §8.5)")
     -- If the program has parallel regions (`par for` / `par(..)`), verify that substituting
     -- `@native` alternatives still satisfies `ParOutline` (no forbidden externs) and `Moves`

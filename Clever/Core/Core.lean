@@ -1,6 +1,7 @@
 import Clever.Syntax.Token
 import Clever.Core.Types
 import Clever.Prim
+import Clever.NameIx
 
 /-!
 # Clever.Core.Core — typed Core IR
@@ -941,10 +942,28 @@ structure Program where
   sealed : List String := []
   deriving Repr, BEq, Inhabited
 
+/-- The thread slots of the compiled `Program.findFunc?` (`Clever.NameIx`). -/
+initialize Program.funcSlots : Array (IO.Ref (Array (NameIx.Cached Func))) ←
+  (List.range 64).toArray.mapM fun _ => IO.mkRef #[]
+
+/-- `Program.findFunc?` as compiled: equal to `List.find?` (the index keeps the first function
+of each name). Passes look a callee up at every call site. -/
+unsafe def Program.findFuncImpl (p : Program) (n : String) : Option Func :=
+  NameIx.findImpl Program.funcSlots (·.name) p.funcs n
+
+/-- `fs.find? (·.name == n)`, compiled as `Program.findFunc?` is (for passes that keep only the
+function list). -/
+unsafe def findFuncInImpl (fs : List Func) (n : String) : Option Func :=
+  NameIx.findImpl Program.funcSlots (·.name) fs n
+
+@[implemented_by findFuncInImpl]
+def findFuncIn? (fs : List Func) (n : String) : Option Func := fs.find? (·.name == n)
+
 namespace Program
 
 def recordEnv (p : Program) : RecordEnv := p.datas
 
+@[implemented_by Program.findFuncImpl]
 def findFunc? (p : Program) (n : String) : Option Func := p.funcs.find? (·.name == n)
 def findConst? (p : Program) (n : String) : Option Const := p.consts.find? (·.name == n)
 def findData? (p : Program) (n : String) : Option DataDef := RecordEnv.find? p.datas n

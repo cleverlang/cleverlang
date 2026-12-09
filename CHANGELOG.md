@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Compile time
+- **Near-linear compile time on one large call-graph component.** A program whose functions all
+  call each other (an interpreter and the code it calls back, which CleverLang cannot split: it
+  has no indirect calls) hit five super-linear steps. `Core.Native.check` asked every member's
+  recursive group about every member (cubic; it runs for any program naming `String`); it now
+  checks one group per component. `Core.Recursion.parCallsE` re-walked every block once per
+  enclosing block (2^depth); it now visits each node once. The Flow optimizer's callee lookups
+  and the `Mmio$withWindow` list are built once per module (`Optimize.ModIx`), and the Flow
+  cache's `entryOf` finds the source of an inlined trap site through a per-module index and the
+  call graph's components instead of walking the whole cone of each function. Single-file C
+  emission builds its prototypes and bodies in arrays. `Program.findFunc?` and
+  `Module.findFunc?` keep their definitions (the proofs read them) and are compiled through a
+  per-list name index (`Clever.NameIx`, as `RecordEnv.find?` already was); Elab elaborates the
+  functions of an error-free program without a `try` per function, whose saved state made every
+  function copy the function table. `bench/compiler/scc_scale.py` generates and times the case.
+- **Fix:** locals that are only ever copied into each other are no longer printed as C
+  `double` (`Backend.C.floatLocals`): their writes called `clv_f64`, which a unit without a float
+  operation does not define (a link error under `--split-units --no-opt`). Such locals stay
+  `uint64_t`; `tests/buildsys/run.sh` builds the case.
+
 ## [0.2.3] — 2026-12-08
 
 x86-64 hardware lowering for the 4×64-bit limb, SIMD vector and Keccak primitives that 0.2.2 brought to ARM64: zero-spill BMI2+ADX carry chains, 128/256/512-bit AVX-512 vectors with AVX2/SSSE3 fallbacks, a spill-free four-state Keccak, and an opt-in `preserve_none` convention for `@musttail` bodies. Every path is guarded by exact CPU feature macros and `!defined(CLEVER_NO_HW)`; the portable C fallback is unchanged.

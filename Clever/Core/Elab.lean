@@ -9262,10 +9262,24 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
       if let .const c := d then
         try let _ ← getConst c.pos c.name
         catch e => errs := errs ++ Diag.real e
-    for d in prog.decls do
-      if let .func f := d then
-        try elabFunc f
-        catch e => errs := errs ++ Diag.real e
+    -- Every function, each under `try` so that the errors of all of them are reported. A
+    -- `try` keeps the state from before for its handler, so the state's function table and
+    -- signature maps are shared and the function's first change copies them: quadratic in
+    -- the number of functions. So the functions are first elaborated in one go without it
+    -- (from a saved state, copied once); only when that fails are they elaborated again,
+    -- each under its own `try`. Without an error the two are the same computation.
+    let before ← get
+    let fast : ElabM Unit := do
+      for d in prog.decls do
+        if let .func f := d then elabFunc f
+    match fast.run before with
+    | .ok ((), s') => set s'
+    | .error _ =>
+      set before
+      for d in prog.decls do
+        if let .func f := d then
+          try elabFunc f
+          catch e => errs := errs ++ Diag.real e
     let mut laws : List Law := []
     for d in prog.decls do
       if let .law l := d then

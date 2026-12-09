@@ -74,35 +74,35 @@ partial def measureProblem (ps : List Param) : Expr → Option String
 
 /-- Calls made by `e`, with their positions, in source order. -/
 def callsOf (e : Expr) : List (String × Pos) :=
-  foldExpr (fun acc x => match x with
-    | .call _ p c _ => acc ++ [(c, p)]
-    | _ => acc) [] e
+  (foldExpr (fun acc x => match x with
+    | .call _ p c _ => acc.push (c, p)
+    | _ => acc) #[] e).toList
 
-mutual
 /-- Calls made inside the body of a `par(gpu) for` (a Metal kernel, which cannot recurse).
 A CPU `par for` or parallel `let` may make recursive calls (SPEC-v3 §10.4): its outlined
-body joins the recursive group and carries the measure (`ParOutline.run`). -/
-partial def parCallsS : Stmt → List (String × Pos)
-  | .forChunks _ par _ _ body =>
-    if par == .gpu then body.flatMap fun s => foldStmt (fun acc x => match x with
-        | .call _ p c _ => acc ++ [(c, p)]
-        | _ => acc) [] s
-    else body.flatMap parCallsS
-  | .forRange _ _ _ _ _ body | .while _ _ _ body => body.flatMap parCallsS
-  | .let _ _ _ _ e | .assign _ _ e | .ret _ e | .expr _ e | .letTuple _ _ e => parCallsE e
-  | .brk _ => []
+body joins the recursive group and carries the measure (`ParOutline.run`).
 
+One walk: `foldExpr` visits every node once, and at each `.block` only that block's own
+statements are searched (through the bodies of nested loops, not into their expressions,
+which `foldExpr` reaches on its own) for `par(gpu) for` loops. -/
 partial def parCallsE (e : Expr) : List (String × Pos) :=
-  foldExpr (fun acc x => match x with
-    | .block _ ss _ => acc ++ ss.flatMap parCallsS
-    | _ => acc) [] e
-end
+  let rec gpuLoops (acc : Array (String × Pos)) : Stmt → Array (String × Pos)
+    | .forChunks _ par _ _ body =>
+      if par == .gpu then body.foldl (fun acc s => foldStmt (fun acc x => match x with
+          | .call _ p c _ => acc.push (c, p)
+          | _ => acc) acc s) acc
+      else body.foldl gpuLoops acc
+    | .forRange _ _ _ _ _ body | .while _ _ _ body => body.foldl gpuLoops acc
+    | _ => acc
+  (foldExpr (fun acc x => match x with
+    | .block _ ss _ => ss.foldl gpuLoops acc
+    | _ => acc) #[] e).toList
 
 /-- Calls made by `e` with their arguments, in source order. -/
 def callArgsOf (e : Expr) : List (String × Pos × List CallArg) :=
-  foldExpr (fun acc x => match x with
-    | .call _ p c args => acc ++ [(c, p, args)]
-    | _ => acc) [] e
+  (foldExpr (fun acc x => match x with
+    | .call _ p c args => acc.push (c, p, args)
+    | _ => acc) #[] e).toList
 
 /-- Is the call argument `a` a strict subterm of the parameter `pn`: a field of a smart-cast
 variant of it, borrowed (`&pn.f`) or shared (`pn.f.share()`)? (Elab produces a variant
@@ -132,10 +132,11 @@ def structuralAt (env : RecordEnv) (norm : String → String) (members : List Fu
   for f in members do
     let some q := f.params[i]? | throw none
     unless isRecursiveEnum env q.ty do throw none
+  let names : Std.HashSet String := members.foldl (·.insert ·.name) {}
   for f in members do
     let some q := f.params[i]? | throw none
     for (c, p, args) in ((f.body.map callArgsOf).getD []) do
-      if members.any (·.name == norm c) then
+      if names.contains (norm c) then
         match args[i]? with
         | some a => unless strictSub q.name a do throw (some p)
         | none => throw (some p)
@@ -185,7 +186,12 @@ partial def sccs (names : List String) (succ : String → List String) : List (L
               let comp := stack.takeWhile (· != v) ++ [v]
               stack := (stack.dropWhile (· != v)).drop 1
               for c in comp do onStack := onStack.erase c
-              let idx := (comp.eraseDups.foldl (fun a c => a ++ occ.getD c #[]) #[]).qsort (· < ·)
+              -- (each node is pushed once, so `comp` has no duplicates; the set keeps that
+              -- linear even so)
+              let (idx, _) := comp.foldl (fun (a, seen) c =>
+                if seen.contains c then (a, seen) else (a ++ occ.getD c #[], seen.insert c))
+                ((#[] : Array Nat), ({} : Std.HashSet String))
+              let idx := idx.qsort (· < ·)
               out := out.push (idx.toList.map (namesArr[·]!))
     return out.toList
 
@@ -224,16 +230,19 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
     ix.fold (fun h n f => h.insert n ((bodyCalls f).map (·.1))) {}
   let succ (n : String) : List String := succIx.getD n []
   let comps := sccs names succ
-  let mut groups : List (String × List String) := []
+  let mut groups : Std.HashMap String (List String) := {}
   for comp in comps do
     let recursive := match comp with
       | [f] => (succ f).contains f
       | _ => true
     if !recursive then continue
+    -- membership through a set: the checks below ask it once per call
+    let compSet : Std.HashSet String := comp.foldl (·.insert ·) {}
+    let inComp (n : String) : Bool := compSet.contains n
     let members := comp.filterMap find
     -- the member declared first, and its first call into the group
     let some first := members.head? | continue
-    let callIn (f : Func) := (bodyCalls f).find? fun (c, _) => comp.contains c
+    let callIn (f : Func) := (bodyCalls f).find? fun (c, _) => inComp c
     -- structural recursion over a recursive enum (no member has a measure)
     let arity := (members.map (·.params.length)).foldl min (first.params.length)
     let structural := members.all (·.decreases.isEmpty) &&
@@ -245,9 +254,9 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
         if f.hw.isSome then
           throw (f.pos.errorAt s!"`@hw fun {f.name}` is recursive; an intrinsic cannot be")
         for (c, p) in ((f.body.map parCallsE).getD []) do
-          if comp.contains (norm c) then
+          if inComp (norm c) then
             throw (p.errorAt s!"a recursive call (`{c}`) cannot be inside a `par(gpu) for` body")
-      for f in members do groups := (f.name, comp) :: groups
+      for f in members do groups := groups.insertIfNew f.name comp
       continue
     -- the program fragment (SPEC-v3 §4.2): a group of `partial fun`s may recurse without a
     -- justification (it may diverge anyway); it is still a stack check point (§2.5), so
@@ -257,7 +266,7 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
     if members.any (·.isPartial) then
       if let some f := members.find? (!·.isPartial) then
         let into := (bodyCalls f).find? fun (c, _) =>
-          comp.contains c && (find c).any (·.isPartial)
+          inComp c && (find c).any (·.isPartial)
         let (c, p) := into.getD ((callIn f).getD (f.name, f.pos))
         throw (p.errorAt s!"fun {f.name} is logic and cannot call partial fun {c}")
       if members.all (·.decreases.isEmpty) then
@@ -267,9 +276,9 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
           if f.hw.isSome then
             throw (f.pos.errorAt s!"`@hw fun {f.name}` is recursive; an intrinsic cannot be")
           for (c, p) in ((f.body.map parCallsE).getD []) do
-            if comp.contains (norm c) then
+            if inComp (norm c) then
               throw (p.errorAt s!"a recursive call (`{c}`) cannot be inside a `par(gpu) for` body")
-        for f in members do groups := (f.name, comp) :: groups
+        for f in members do groups := groups.insertIfNew f.name comp
         continue
     -- every member needs a measure
     if let some f := members.find? (·.decreases.isEmpty) then
@@ -301,15 +310,15 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
       -- a `requires` clause runs in the callee, after the caller's measure check; a call
       -- in it would not be guarded
       for r in f.requires do
-        if let some (c, p) := (callsOf r.clause).find? fun (c, _) => comp.contains (norm c) then
+        if let some (c, p) := (callsOf r.clause).find? fun (c, _) => inComp (norm c) then
           throw (p.errorAt s!"the `requires` clause of `{f.name}` calls `{c}`, which is in its own recursive group")
       for (c, p) in ((f.body.map parCallsE).getD []) do
-        if comp.contains (norm c) then
+        if inComp (norm c) then
           throw (p.errorAt s!"a recursive call (`{c}`) cannot be inside a `par(gpu) for` body")
-    for f in members do groups := (f.name, comp) :: groups
+    for f in members do groups := groups.insertIfNew f.name comp
   for f in funcs do
-    if !f.decreases.isEmpty && (groups.lookup f.name).isNone then
+    if !f.decreases.isEmpty && !groups.contains f.name then
       throw (f.pos.errorAt s!"`{f.name}` has a `decreases` measure but is not recursive; remove it")
-  return funcs.map fun f => { f with recGroup := (groups.lookup f.name).getD [] }
+  return funcs.map fun f => { f with recGroup := groups.getD f.name [] }
 
 end Clever.Core.Recursion

@@ -112,6 +112,13 @@ for f in $progs; do
   [[ "$got" == "$want" && $gcode == $wcode ]] || bad "split: $f --cache differs"
 done
 ok "split units: $n builds (--dev, --release, --asan) agree with the single unit, ASan+UBSan clean"
+# locals only ever copied into each other stay integers (no `clv_f64` in a unit without floats)
+f=tests/buildsys/copies/copies.clvr
+"$C" c "$f" --no-opt -o "$T/copies.c" > /dev/null 2>&1 && ! grep -q 'clv_f64' "$T/copies.c" \
+  || bad "copies: --no-opt C names clv_f64"
+"$C" c "$f" --exe --split-units --no-opt -o "$T/copies" > "$T/s.log" 2>&1 \
+  && [[ "$("$T/copies")" == "copies ok" ]] || { bad "copies: --split-units --no-opt"; cat "$T/s.log"; }
+ok "split units: locals only copied into each other build without the optimizer"
 
 # ---- 5. cache soundness and incrementality
 cp -r tests/buildsys/ws "$T/inc"

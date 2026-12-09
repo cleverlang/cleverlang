@@ -2836,7 +2836,8 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
       crossed := crossed ++ here
     pure crossed
   else pure ops
-  if (← read).recGroup.contains callee && !f.decreases.isEmpty then recCheck f ops
+  -- (the measure first: a group can be the whole program, and a `partial fun` has none)
+  if !f.decreases.isEmpty && (← read).recGroup.contains callee then recCheck f ops
   let kind := callKind f
   let aops ← ensuresOps f ops post
   if t.isAggregate then

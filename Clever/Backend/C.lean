@@ -1115,7 +1115,31 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
       if let some w := cand.get? x then
         unless cand.get? d == some w do
           cand := cand.erase x; changed := true
-  return cand
+  -- only the locals a float operation reads or writes, and those copied into or out of them:
+  -- a group of locals that are only ever copied into each other gains nothing as floats, and
+  -- its writes from bits would call `clv_f32`/`clv_f64`, which a unit without a float
+  -- operation does not define (a link error under `--split-units`)
+  let rec fltDefs (xs : List Inst) (acc : Array LocalId) : Array LocalId :=
+    xs.foldl (fun acc i => match i with
+      | .block _ b | .loop _ b => fltDefs b acc
+      | .ite _ t e => fltDefs e (fltDefs t acc)
+      | .prim [d] (.float fp) _ => if fp.cFloatResult.isSome then acc.push d else acc
+      | _ => acc) acc
+  let seeds := (reads.filterMap fun (x, how) => if how.isSome then some x else none) ++ fltDefs f.body #[]
+  let mut adj : Std.HashMap LocalId (Array LocalId) := {}
+  for (x, d) in copies do
+    if cand.contains x && cand.contains d then
+      adj := adj.insert x ((adj.getD x #[]).push d)
+      adj := adj.insert d ((adj.getD d #[]).push x)
+  let mut keep : Std.HashSet LocalId := {}
+  let mut todo := seeds.filter cand.contains
+  while !todo.isEmpty do
+    let x := todo.back!
+    todo := todo.pop
+    if keep.contains x then continue
+    keep := keep.insert x
+    todo := todo ++ adj.getD x #[]
+  return cand.filter fun id _ => keep.contains id
 
 /-- May control fall off the end of this instruction list? (Conservative: `true` unless the
 last instruction is `ret` / `trap` / `br`, or an `ite` whose arms both exit.) -/
@@ -2664,8 +2688,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
       structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
   -- prototypes
-  let mut protos : List String := []
-  let mut exportSigs : List String := []
+  -- (arrays: appending to a list copies it, which is quadratic in the number of functions)
+  let mut protos : Array String := #[]
+  let mut exportSigs : Array String := #[]
   for f in m.funcs do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
@@ -2675,11 +2700,11 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     | some e =>
       if wasm then
         let cold := if f.cold then "cold, noinline, " else ""
-        protos := protos ++ [s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"]
-        exportSigs := exportSigs ++ [s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else "")]
+        protos := protos.push s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"
+        exportSigs := exportSigs.push (s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else ""))
       else
-        protos := protos ++ [fsAttr ++ sig ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
-        exportSigs := exportSigs ++ [sig ++ ";" ++ (if f.sret then "  (sret)" else "")]
+        protos := protos.push (fsAttr ++ sig ++ (if f.cold then " __attribute__((cold, noinline));" else ";"))
+        exportSigs := exportSigs.push (sig ++ ";" ++ (if f.sret then "  (sret)" else ""))
     | none =>
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
       -- would pass vectors through the ABI and hide them from the caller's schedule
@@ -2688,15 +2713,15 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       -- directly to the instruction with zero call overhead
       let hwInline := f.hw.any fun n => (Prim.Hw.find? n).any (·.alwaysInline)
       if f.results.any isVec || f.paramTys.any isVec || hwInline then
-        protos := protos ++ ["static inline " ++ fsAttr ++ sig ++ " __attribute__((unused, always_inline));"]
+        protos := protos.push ("static inline " ++ fsAttr ++ sig ++ " __attribute__((unused, always_inline));")
       else
         let attrs := ", ".intercalate ("unused" :: layoutAttrs f)
-        protos := protos ++ [(if f.alwaysInline then "static inline " else "static ") ++ fsAttr ++ sig ++
-          s!" __attribute__(({attrs}));"]
+        protos := protos.push ((if f.alwaysInline then "static inline " else "static ") ++ fsAttr ++ sig ++
+          s!" __attribute__(({attrs}));")
     if guarded.contains f.name then
       -- the body of a function with a stack check (`guardName`) has its layout attributes too
       let attrs := ", ".intercalate ("unused" :: layoutAttrs f)
-      protos := protos ++ ["static " ++ hwAttr hwPlan f.name ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));"]
+      protos := protos.push ("static " ++ hwAttr hwPlan f.name ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));")
   let allInsts0 := m.funcs.flatMap fun f => flatInsts f.body
   let usedExt : Std.HashMap String Unit := allInsts0.foldl (fun h i => match i with
     | .call .extern _ n _ => h.insert n () | _ => h) {}
@@ -2718,7 +2743,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
     else importSigs
   -- data segments (only referenced ones, to stay warning-free)
-  let refs := m.funcs.flatMap (dataRefs ·.body)
+  let refs : Std.HashSet String := m.funcs.foldl (fun h f => (dataRefs f.body).foldl (·.insert ·) h) {}
   let dataLines := m.datas.zipIdx.flatMap fun (d, k) =>
     if refs.contains d.name then emitData s!"clv_d{k}_{sanitize d.name}" d else []
   -- bodies
@@ -2728,7 +2753,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let tasksPar := !wasm && !freestanding && !host.trapReturn && m.funcs.any (·.name == "clv$sched$run")
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
     throw "C backend (--freestanding): suspend/task runtime is forbidden in freestanding mode"
-  let mut bodies : List String := []
+  let mut bodies : Array String := #[]
   for f in m.funcs do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     bodies := bodies ++ (← funcDefLines mc funcs wasm tasksPar cname f)
@@ -2740,25 +2765,26 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         throw s!"C backend: export name `{e}` is not a usable C identifier (invalid, reserved or taken)"
       let (sig, lines) ← trapWrapper (if wasm then s!"clv_x{k}_{sanitize e}" else e) cname f
       if wasm then
-        bodies := bodies ++ [s!"__attribute__((export_name(\"{e}\"))) {sig};"] ++ lines
-        exportSigs := exportSigs ++ [s!"{e}: {sig};"]
+        bodies := (bodies.push s!"__attribute__((export_name(\"{e}\"))) {sig};") ++ lines
+        exportSigs := exportSigs.push s!"{e}: {sig};"
       else
         bodies := bodies ++ lines
-        exportSigs := exportSigs ++ [sig ++ ";"]
+        exportSigs := exportSigs.push (sig ++ ";")
     let heapReset := (flatInsts (m.funcs.flatMap (·.body))).any fun
       | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false
     let attr (e : String) := if wasm then s!"__attribute__((export_name(\"{e}\"))) " else ""
-    bodies := bodies ++ [
+    bodies := bodies ++ #[
       "/* --trap=return (SPEC-v3 §2.4): the status of the trapped call, 0 when none */",
       attr "clv_trap_status" ++ "uint32_t clv_trap_status(void) { return CLV_TRAP_LOAD(); }",
       "/* the host must call this after a trap, before the next call: it frees every live heap",
       "   block and restores the state right after initialisation */",
       attr "clv_reset" ++ "void clv_reset(void) {" ++ (if heapReset then " clv_heap_reset();" else "") ++
         " CLV_TRAP_CLEAR(); }", ""]
-    exportSigs := exportSigs ++ ["uint32_t clv_trap_status(void);", "void clv_reset(void);"]
-  let header := if wasm then wasm32AbiComment exportSigs importDoc ++ wasm32Prelude
-    else if freestanding then freestandingAbiComment exportSigs ++ freestandingPrelude
-    else abiComment exportSigs importDoc ++ runtimePrelude
+    exportSigs := exportSigs ++ #["uint32_t clv_trap_status(void);", "void clv_reset(void);"]
+  let exportSigL := exportSigs.toList
+  let header := if wasm then wasm32AbiComment exportSigL importDoc ++ wasm32Prelude
+    else if freestanding then freestandingAbiComment exportSigL ++ freestandingPrelude
+    else abiComment exportSigL importDoc ++ runtimePrelude
   -- v1 extras, printed only for modules that use them (v0 programs print as before)
   let allInsts := m.funcs.flatMap fun f => flatInsts f.body
   let hasMmio := allInsts.any fun | .call .extern _ n _ => isMmioSymbol n | _ => false
@@ -2820,8 +2846,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let lines := header ++
     (if structs.isEmpty then [] else structs ++ [""]) ++
     (if importDecls.isEmpty then [] else importDecls ++ [""]) ++
-    (if protos.isEmpty then [] else protos ++ [""]) ++
-    parTramps ++ dataLines ++ bodies
+    (if protos.isEmpty then [] else protos.toList ++ [""]) ++
+    parTramps ++ dataLines ++ bodies.toList
   let lines := match host.debugFile with
     | some f => spreadLines f host.debugCFile lines
     | none => lines
@@ -3112,7 +3138,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
         if inlineCopy g then
           copies := copies.insert n
           todo := callees g.body ++ todo
-    let copyFs := ((m.funcs.filter (copies.contains ·.name)).toArray.qsort (fun a b => a.name < b.name)).toList
+    let copyFs := ((copies.toArray.filterMap byName.get?).qsort (fun a b => a.name < b.name)).toList
     let here := defs ++ copyFs
     let insts := here.flatMap fun f => flatInsts f.body
     let calls := (here.flatMap (callees ·.body)).eraseDups
@@ -3134,7 +3160,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     let dataUsed := (insts.filterMap fun | .dataAddr _ s => some s | _ => none).eraseDups
     let dataDecls := m.datas.filterMap fun d =>
       if dataUsed.contains d.name then (datas.get? d.name).map (dataDecl · d) else none
-    let mut bodies : List String := []
+    let mut bodies : Array String := #[]
     for f in copyFs ++ defs do
       let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
       bodies := bodies ++ (← funcDefLines mc funcs false tasksPar cname f)
@@ -3174,7 +3200,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (if importDecls.isEmpty then [] else importDecls ++ [""]) ++
       (if dataDecls.isEmpty then [] else dataDecls ++ [""]) ++
       (if protos.isEmpty then [] else protos ++ [""]) ++
-      parTramps ++ bodies
+      parTramps ++ bodies.toList
     return (u, "\n".intercalate lines ++ "\n")
   let units := (← Par.parMapE mkUnit unitNames.toArray (minChunk := 1)).toList
   let rtUnit := ("rt", "\n".intercalate rtLines ++ "\n")

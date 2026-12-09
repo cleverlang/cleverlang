@@ -65,6 +65,13 @@ def localSites (f : Func) : Array Nat :=
 def localIndex (tbl : Array Nat) : Std.HashMap Nat Nat :=
   tbl.zipIdx.foldl (fun h (k, i) => h.insert k i) {}
 
+/-- The items of `xs` in order, each once (`List.eraseDups`, linear: a function can call
+thousands of others). -/
+def dedupL (xs : List String) : List String :=
+  (xs.foldl (fun (out, seen) x =>
+    if seen.contains x then (out, seen) else (out.push x, seen.insert x))
+    ((#[] : Array String), ({} : Std.HashSet String))).1.toList
+
 /-- Tarjan: the strongly connected components of the call graph, callees before callers. -/
 structure TSt where
   next    : Nat := 0
@@ -96,7 +103,7 @@ partial def visit (succ : Std.HashMap String (List String)) (v : String) : State
 
 def sccs (m : Module) : Array (List String) :=
   let succ : Std.HashMap String (List String) :=
-    m.funcs.foldl (fun h f => h.insert f.name (CallGraph.callees f).eraseDups) {}
+    m.funcs.foldl (fun h f => h.insert f.name (dedupL (CallGraph.callees f))) {}
   let go : StateM TSt Unit := m.funcs.forM fun f => do
     unless (← get).num.contains f.name do visit succ f.name
   (go.run {}).2.comps
@@ -111,6 +118,8 @@ structure Prep where
   /-- Key of each function, in `m.funcs` order. -/
   keys   : Array String
   prims  : Std.HashMap String Prim
+  /-- The inliners' view of `m` (`Optimize.ModIx`), built once. -/
+  ix     : Optimize.ModIx
 
 def optionsText (o : Optimize.Options) : String :=
   s!"ce={o.checkElisions} lin={o.linear} sched={o.sched} off={o.off} seed={o.seed} cap={o.inlineCap} keep={o.inlineKeep} dbg={o.debugLines} tv={o.validate}/{o.tvStrict}/{o.tvLog}"
@@ -143,7 +152,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
   let hs := Par.parMap (fun f => Hash.Fast.hexBytes (selfBytes kept vkept m.sites f)) fs
   let selfH : Std.HashMap String String := (fs.zip hs).foldl (fun h (f, x) => h.insert f.name x) {}
   let calls : Std.HashMap String (List String) :=
-    m.funcs.foldl (fun h f => h.insert f.name (CallGraph.callees f).eraseDups) {}
+    m.funcs.foldl (fun h f => h.insert f.name (dedupL (CallGraph.callees f))) {}
   -- components come callees first, so each one's callees are hashed already
   let mut compOf : Std.HashMap String Nat := {}
   let mut compH : Array String := #[]
@@ -163,7 +172,7 @@ def prepare (m0 : Module) (wasm : Bool) (opts : Optimize.Options) (compiler : St
     s!"limits={m.limits.heap},{m.limits.stack}\n" ++ reprStr m.imports)
   let keys := m.funcs.toArray.map fun f =>
     Hash.Fast.hexStr (global ++ " " ++ f.name ++ " " ++ (compH[(compOf.getD f.name 0)]?.getD ""))
-  return { m, wasm, opts, kept, vkept, keys, prims := primTable m.funcs }
+  return { m, wasm, opts, kept, vkept, keys, prims := primTable m.funcs, ix := Optimize.ModIx.of m }
 
 /-! ## Entries -/
 
@@ -181,7 +190,7 @@ def pushSrc (b : ByteArray) : Src → ByteArray
 /-- The functions `f` reaches through calls (not `f` unless it is recursive). -/
 def cone (byName : Std.HashMap String Func) (f : Func) : List Func := Id.run do
   let mut seen : Std.HashSet String := {}
-  let mut todo : List String := (CallGraph.callees f).eraseDups
+  let mut todo : List String := dedupL (CallGraph.callees f)
   let mut out : Array Func := #[]
   while !todo.isEmpty do
     let n := todo.head!
@@ -190,7 +199,7 @@ def cone (byName : Std.HashMap String Func) (f : Func) : List Func := Id.run do
     seen := seen.insert n
     if let some g := byName.get? n then
       out := out.push g
-      todo := (CallGraph.callees g).eraseDups ++ todo
+      todo := dedupL (CallGraph.callees g) ++ todo
   return out.toList
 
 /-- Rebuild appended sites from their derivations and decode the function. -/
@@ -248,33 +257,133 @@ def entryFresh (bytes : ByteArray) : Option Nat :=
   | .ok n _ => some n
   | .error _ _ => none
 
+/-- What `entryOf` asks of the module, built once per module (`SiteIx.of`): the functions
+holding a trap site of each text, and the call graph's components, so "the first function of
+`f`'s cone with a site of this text" costs no walk of the cone (in one component every cone
+is the whole program). -/
+structure SiteIx where
+  /-- `reprStr` of a site ↦ the functions with a site of that text, in module order, each
+  with the local index (`localSites`) of its first one. -/
+  byText   : Std.HashMap String (Array (String × Nat)) := {}
+  /-- Function ↦ its component (`sccs`, callees first). -/
+  compOf   : Std.HashMap String Nat := {}
+  /-- Per component: is it a cycle (two or more members, or one that calls itself)? -/
+  cyclic   : Array Bool := #[]
+  /-- Per component: the other components its members call. -/
+  compSucc : Array (Array Nat) := #[]
+
+def SiteIx.of (m : Module) : SiteIx := Id.run do
+  let sites := m.sites
+  let mut byText : Std.HashMap String (Array (String × Nat)) := {}
+  -- `cone` reads functions through `byName`, the last function of a name
+  let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
+  for (n, h) in byName.toList do
+    let mut seen : Std.HashSet String := {}
+    for (a, k) in (localSites h).zipIdx do
+      let t := reprStr (sites[a]?.getD {})
+      unless seen.contains t do
+        seen := seen.insert t
+        byText := byText.insert t ((byText.getD t #[]).push (n, k))
+  let comps := sccs m
+  let mut compOf : Std.HashMap String Nat := {}
+  for (c, i) in comps.zipIdx do
+    for n in c do compOf := compOf.insert n i
+  let mut cyclic : Array Bool := Array.mkEmpty comps.size
+  let mut compSucc : Array (Array Nat) := Array.mkEmpty comps.size
+  for (c, i) in comps.zipIdx do
+    let mut cyc : Bool := c.length > 1
+    let mut succ : Array Nat := #[]
+    let mut seen : Std.HashSet Nat := {}
+    for n in c do
+      let cs : List String := match byName.get? n with
+        | some f => CallGraph.callees f
+        | none => []
+      for g in cs do
+        if !byName.contains g then continue
+        let some j := compOf.get? g | continue
+        if j == i then
+          if g == n then cyc := true
+        else if !seen.contains j then
+          seen := seen.insert j
+          succ := succ.push j
+    cyclic := cyclic.push cyc
+    compSucc := compSucc.push succ
+  -- the per-function lists of `byText` in module order (the first function of each name)
+  let order : Std.HashMap String Nat := m.funcs.zipIdx.foldl (fun h (f, i) =>
+    if h.contains f.name then h else h.insert f.name i) {}
+  let sorted := byText.map fun _ xs => xs.qsort fun (a, _) (b, _) => order.getD a 0 < order.getD b 0
+  return { byText := sorted, compOf, cyclic, compSucc }
+
+/-- The source of a site of text `t` in `f`'s cone, the first one a walk of the cone in
+`cone`'s order meets: the exact rule, for the rare text that several functions of the cone
+hold. -/
+def coneFirst (byName : Std.HashMap String Func) (sites : Array Site) (f : Func) (t : String) :
+    Option Src := Id.run do
+  for h in cone byName f do
+    for (a, k) in (localSites h).zipIdx do
+      if reprStr (sites[a]?.getD {}) == t then return some (.cone h.name k)
+  return none
+
 /-- The entry of `f` optimized to `g`, with `fresh` the sites appended (from `sites.size`),
-or `none` when some appended site has no derivation. -/
-def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
+or `none` when some appended site has no derivation.
+
+Each appended site is derived from a site of the same text with the last callee dropped: one
+of `f`'s own, else one of a function of `f`'s cone (preferably the callee itself, which the
+inliner copied it from), else an earlier appended one. `sx` answers "which functions of the
+cone hold this text" through the module's components, so an entry costs time in `f` and its
+appended sites, not in its cone. -/
+def entryOf (sx : SiteIx) (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
     (fresh : Array Site) : Option ByteArray := Id.run do
   let own := localSites f
   let ownIx := localIndex own
   let base := sites.size
-  -- sources by the text of the site they would become with the callee dropped
-  let mut srcs : Std.HashMap String Src := {}
+  let mut ownT : Std.HashMap String Nat := {}
   for (a, k) in own.zipIdx do
     let t := reprStr (sites[a]?.getD {})
-    unless srcs.contains t do srcs := srcs.insert t (.own k)
-  for h in cone byName f do
-    for (a, k) in (localSites h).zipIdx do
-      let t := reprStr (sites[a]?.getD {})
-      unless srcs.contains t do srcs := srcs.insert t (.cone h.name k)
+    unless ownT.contains t do ownT := ownT.insert t k
+  -- is `h` in `f`'s cone: a direct callee, in `f`'s component when that is a cycle, or in
+  -- a component `f`'s reaches (computed at most once, and only when asked)
+  let fc := sx.compOf.get? f.name
+  let direct : Std.HashSet String := (CallGraph.callees f).foldl (·.insert ·) {}
+  let reach : Thunk (Std.HashSet Nat) := Thunk.mk fun _ => Id.run do
+    let some i := fc | return {}
+    let mut seen : Std.HashSet Nat := {}
+    let mut todo : Array Nat := sx.compSucc[i]!
+    while !todo.isEmpty do
+      let j := todo.back!
+      todo := todo.pop
+      if seen.contains j then continue
+      seen := seen.insert j
+      todo := todo ++ sx.compSucc[j]!
+    return seen
+  let inCone (h : String) : Bool :=
+    direct.contains h || match fc, sx.compOf.get? h with
+      | some i, some j => (i == j && sx.cyclic[i]!) || (i != j && reach.get.contains j)
+      | _, _ => false
+  let mut newT : Std.HashMap String Nat := {}
   let mut b := pushStr .empty "CFC1"
   b := pushNat b own.size
   b := pushNat b fresh.size
   for (s, j) in fresh.zipIdx do
     let some callee := s.inlinedAt.getLast? | return none
     let t := reprStr { s with inlinedAt := s.inlinedAt.dropLast }
-    let some src := srcs.get? t | return none
+    let cands := (sx.byText.getD t #[]).filter fun (h, _) => inCone h
+    let src? : Option Src :=
+      match ownT.get? t with
+      | some k => some (.own k)
+      | none =>
+        match cands.find? (·.1 == callee), cands.toList with
+        | some (h, k), _ => some (.cone h k)
+        | none, [] => (newT.get? t).map .new
+        | none, [(h, k)] => some (.cone h k)
+        | none, _ => coneFirst byName sites f t
+    let some src := src? | return none
     b := pushSrc b src
     b := pushStr b callee
     let t' := reprStr s
-    unless srcs.contains t' do srcs := srcs.insert t' (.new j)
+    -- a later site may come from this one, unless an own or cone site has its text
+    unless ownT.contains t' || newT.contains t' || (sx.byText.getD t' #[]).any (fun (h, _) => inCone h) do
+      newT := newT.insert t' j
   -- the function, its sites as 2k (own) or 2j+1 (appended)
   let mut bad := false
   let site (k : Nat) : Nat :=
@@ -298,12 +407,12 @@ structure Miss where
   fresh : Array Site
   entry : Option ByteArray
 
-def optimizeMiss (p : Prep) (byName : Std.HashMap String Func) (f : Func) : Miss :=
+def optimizeMiss (p : Prep) (sx : SiteIx) (byName : Std.HashMap String Func) (f : Func) : Miss :=
   let base := p.m.sites
-  let (((g, e), l), sites') := Optimize.optimizeFunc p.m p.wasm p.opts base f p.kept p.vkept
+  let (((g, e), l), sites') := Optimize.optimizeFunc p.m p.wasm p.opts base f p.kept p.vkept (some p.ix)
   let fresh := sites'.extract base.size sites'.size
   let entry := if !l.errors.isEmpty then none else
-    match entryOf byName base f g fresh with
+    match entryOf sx byName base f g fresh with
     | some bytes => match replay p byName base f bytes with
       | .ok (g', fresh') => if g' == g && fresh' == fresh then some bytes else none
       | .error _ => none
@@ -326,11 +435,12 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
     Except String (Module × List Elision × Optimize.LinearLog × Stats × Array (String × ByteArray)) := do
   let m := p.m
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
+  let sx := SiteIx.of m
   -- the misses, in parallel against the original site table
   let tasks : Array (Option (Task Miss)) := if !parallel then #[] else
     m.funcs.toArray.zipIdx.map fun (f, i) =>
       if hits.contains (p.keys[i]?.getD "") then none
-      else some (Task.spawn fun _ => optimizeMiss p byName f)
+      else some (Task.spawn fun _ => optimizeMiss p sx byName f)
   -- the usual case: every function has an entry (a hit, or a parallel miss whose entry
   -- reproduces it). The table's length where each function is placed follows from the
   -- entries' headers, so all of them are replayed at once, each with its own base (`replay`
@@ -427,7 +537,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
         | none =>
           -- in order, exactly as `optimizeFull`
           let base := sites
-          let (((g, e), l), sites') := Optimize.optimizeFunc m p.wasm p.opts sites f p.kept p.vkept
+          let (((g, e), l), sites') := Optimize.optimizeFunc m p.wasm p.opts sites f p.kept p.vkept (some p.ix)
           out := out.push g
           els := els ++ e.toArray
           lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
@@ -435,7 +545,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
           sites := sites'
           if l.errors.isEmpty then
             let fresh := sites'.extract base.size sites'.size
-            if let some bytes := entryOf byName base f g fresh then
+            if let some bytes := entryOf sx byName base f g fresh then
               -- the entry must reproduce exactly this result
               match replay p byName base f bytes with
               | .ok (g', fresh') =>

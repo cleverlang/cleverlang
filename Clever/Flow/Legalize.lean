@@ -64,6 +64,21 @@ structure VEnv where
   f          : Func
   tys        : Std.HashMap LocalId Local
   allowIdx64 : Bool := false
+  /-- `m.findFunc?` and `m.findImport?` through maps (the first of each name), built once per
+  module by `validate`: a call costs no walk of the module. -/
+  funcIx     : Std.HashMap String Func := {}
+  importIx   : Std.HashMap String Import := {}
+  dataIx     : Std.HashSet String := {}
+  indexed    : Bool := false
+
+def VEnv.findFunc? (e : VEnv) (n : String) : Option Func :=
+  if e.indexed then e.funcIx.get? n else e.m.findFunc? n
+
+def VEnv.findImport? (e : VEnv) (n : String) : Option Import :=
+  if e.indexed then e.importIx.get? n else e.m.findImport? n
+
+def VEnv.hasData (e : VEnv) (n : String) : Bool :=
+  if e.indexed then e.dataIx.contains n else (e.m.findData? n).isSome
 
 /-- Width of byte counts and heap sizes: `bv 32` on `w32`, else `bv 64`. -/
 def VEnv.countW (e : VEnv) : W := if e.t == some .w32 then .w32 else .w64
@@ -183,7 +198,7 @@ where
       if al == 0 then vfail "alloca: alignment 0"
     | .dataAddr d seg =>
       unless (← dstTy d) == .ptr do vfail "dataAddr: dst not ptr"
-      if (e.m.findData? seg).isNone then vfail s!"unknown data segment {seg}"
+      if !e.hasData seg then vfail s!"unknown data segment {seg}"
     | .addr d a =>
       checkAddr a
       unless (← dstTy d) == .ptr do vfail "addr: dst not ptr"
@@ -234,7 +249,7 @@ where
       expectTy v (.vec lane n) "vstore"
     | .assume c _ => checkCond c
     | .par callee ctx count =>
-      match e.m.findFunc? callee with
+      match e.findFunc? callee with
       | some g =>
         unless g.paramTys == [.ptr, .bv .w64, .bv .w64] && g.results.isEmpty do
           vfail s!"par: `{callee}` must take (ptr, i64, i64) and return nothing"
@@ -252,11 +267,11 @@ where
     | .call kind ds callee args =>
       let (ps, rs) ← match kind with
         | .direct =>
-          match e.m.findFunc? callee with
+          match e.findFunc? callee with
           | some g => pure (g.paramTys, g.results)
           | none => vfail s!"call of unknown function {callee}"
         | .extern =>
-          match e.m.findImport? callee with
+          match e.findImport? callee with
           | some g => pure (g.params, g.results)
           | none => vfail s!"call of unknown import {callee}"
       unless ps.length == args.length do vfail s!"call of {callee}: argument count"
@@ -289,7 +304,9 @@ where
       for (v, r) in vs.zip e.f.results do expectTy v r "ret"
 
 def validateFunc (m : Module) (t : Option Target) (exact : Bool) (f : Func)
-    (allowVec : Bool := false) (allowIdx64 : Bool := false) : Except String Unit := do
+    (allowVec : Bool := false) (allowIdx64 : Bool := false)
+    (ix : Option (Std.HashMap String Func × Std.HashMap String Import × Std.HashSet String) := none) :
+    Except String Unit := do
   let mut tys : Std.HashMap LocalId Local := {}
   for l in f.locals do
     if tys.contains l.id then throw s!"invalid Flow in `{f.name}`: duplicate local {l.id}"
@@ -299,7 +316,10 @@ def validateFunc (m : Module) (t : Option Target) (exact : Bool) (f : Func)
     tys := tys.insert l.id l
   for p in f.params do
     unless tys.contains p do throw s!"invalid Flow in `{f.name}`: undeclared parameter {p}"
-  let env : VEnv := { m, t, exact, f, tys, allowIdx64 }
+  let env : VEnv := match ix with
+    | some (funcIx, importIx, dataIx) =>
+      { m, t, exact, f, tys, allowIdx64, funcIx, importIx, dataIx, indexed := true }
+    | none => { m, t, exact, f, tys, allowIdx64 }
   let ((), writes) ← ((vInsts [] f.body).run env).run {}
   for (id, n) in writes.toList do
     if f.params.contains id then
@@ -316,7 +336,13 @@ def validate (t : Option Target) (m : Module) (allowVec : Bool := false)
   let exact := t == none || t == some .c
   -- every function on its own, in parallel tasks; the first failure in module order is the
   -- error, as one after the other
-  discard <| Par.parMapE (fun f => validateFunc m t exact f allowVec allowIdx64) m.funcs.toArray
+  let funcIx : Std.HashMap String Func :=
+    m.funcs.foldl (fun h f => if h.contains f.name then h else h.insert f.name f) {}
+  let importIx : Std.HashMap String Import :=
+    m.imports.foldl (fun h i => if h.contains i.name then h else h.insert i.name i) {}
+  let dataIx : Std.HashSet String := m.datas.foldl (·.insert ·.name) {}
+  let ix := some (funcIx, importIx, dataIx)
+  discard <| Par.parMapE (fun f => validateFunc m t exact f allowVec allowIdx64 ix) m.funcs.toArray
   if let some t := t then
     for i in m.imports do
       for ty in i.params ++ i.results do

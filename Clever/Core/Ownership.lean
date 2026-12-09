@@ -315,7 +315,7 @@ partial def chkS (p : Pos) (s : Stmt) : OwnM Unit := do
 partial def chkCall (p : Pos) (f : String) (args : List CallArg)
     (pairs : List (Place × Place)) : OwnM Unit := do
   -- the callee's parameter modes must match the argument kinds
-  match (← read).funcs.find? (·.name == f) with
+  match findFuncIn? (← read).funcs f with
   | none => err p s!"call to unknown function `{f}`"
   | some fn =>
     if fn.params.length != args.length then

@@ -2,6 +2,7 @@ import Clever.Flow.Base
 import Clever.Prim
 import Clever.Syntax.Token
 import Std.Data.HashMap
+import Clever.NameIx
 
 /-!
 # Clever.Flow.IR — Flow, the structured low-level IR
@@ -441,8 +442,19 @@ structure Module where
   secretFns : List String := []
   deriving Repr, BEq, Inhabited
 
+/-- The thread slots of the compiled `Module.findFunc?` (`Clever.NameIx`). -/
+initialize Module.funcSlots : Array (IO.Ref (Array (NameIx.Cached Func))) ←
+  (List.range 64).toArray.mapM fun _ => IO.mkRef #[]
+
+/-- `Module.findFunc?` as compiled: equal to `List.find?` (the index keeps the first function
+of each name). The inliners, the translation validator and the Flow checker look a callee up
+at every call site. -/
+unsafe def Module.findFuncImpl (m : Module) (n : String) : Option Func :=
+  NameIx.findImpl Module.funcSlots (·.name) m.funcs n
+
 namespace Module
 
+@[implemented_by Module.findFuncImpl]
 def findFunc? (m : Module) (n : String) : Option Func := m.funcs.find? (·.name == n)
 def findImport? (m : Module) (n : String) : Option Import := m.imports.find? (·.name == n)
 def findData? (m : Module) (n : String) : Option DataSeg := m.datas.find? (·.name == n)
