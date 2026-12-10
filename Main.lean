@@ -40,6 +40,7 @@ clever wgsl F [-o out.wgsl]    emit WebGPU WGSL compute shaders (SPEC-v3 §5.8)
 clever ast F | core F | flow F [--target T]   debug dumps (Repr)
 clever expand F                the program's source: for a file of a package (SPEC-v3 §8.1), the
                                entry file and every other file of its build after a marker line
+clever expand --derive F       the impls `@derive(...)` generates for F's types, as Clever (§3.6)
 ```
 `c`, `wasm`, `wasm-c`, `js` and `flow` run `Flow.Optimize` unless `--no-opt` is given;
 `--no-opt` restores the unoptimized lowering. `--opt-off P1,P2,...` turns off optimizer phases
@@ -75,7 +76,7 @@ def usage : String :=
   clever js F [-o out.mjs] [--no-opt] [--opt-off P1,P2,...]
   clever wgsl F [-o out.wgsl] [--no-opt] [--use-proofs M]
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
-  clever expand F
+  clever expand [--derive] F
     --opt-off phases: inline, fold, facts, linear, promote, shadow, expand, sched (SPEC-v2 §7.2)"
 
 def readSource (file : String) : IO (Option String) := do
@@ -563,6 +564,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | ["wgsl", file] => emitProven file out useProofs o.verify fun src proven =>
       Driver.compileWGSL src optimize proven
   | ["expand", file] => emitWith file out fun src => pure src
+  | ["expand", "--derive", file] | ["expand", file, "--derive"] =>
+    emitWith file out Driver.expandDerive
   | ["ast", file] => emitWith file out fun src => do
       return s!"{repr (← Driver.parse src)}\n"
   | ["core", file] => emitWith file out fun src => do

@@ -772,6 +772,22 @@ private def withEqLaws (lawful : List String) (n : String) : Decl → Decl
     else .impl i
   | d => d
 
+/-- Each declaration that derives traits, with what `run` adds after it (`clever expand
+--derive`, SPEC-v3 §3.6). -/
+def derivedDecls (prog : Program) : Except String (List (Decl × List Decl)) := do
+  let lawful := lawfulEq prog
+  let mut out : Array (Decl × List Decl) := #[]
+  for d in prog.decls do
+    match d with
+    | .data dd =>
+      unless dd.derives.isEmpty do
+        out := out.push (d, (← deriveData dd).map (withEqLaws lawful dd.name))
+    | .enum ed =>
+      unless ed.derives.isEmpty do
+        out := out.push (d, (← deriveEnum ed).map (withEqLaws lawful ed.name))
+    | _ => pure ()
+  return out.toList
+
 /-- Add the derived impls after each deriving declaration. -/
 def run (prog : Program) : Except String Program := do
   let lawful := lawfulEq prog

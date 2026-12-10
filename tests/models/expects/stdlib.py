@@ -2197,12 +2197,14 @@ def _civil(secs):
     # 1970-01-01 is ordinal 719163; extend to any year by whole 400-year cycles (146097 days)
     o = 719163 + days
     shift = 0
-    while o < 1:
-        o += 146097
-        shift -= 400
-    while o > 3652059:
-        o -= 146097
-        shift += 400
+    if o < 1:
+        k = (1 - o + 146096) // 146097
+        o += k * 146097
+        shift -= 400 * k
+    if o > 3652059:
+        k = (o - 3652059 + 146096) // 146097
+        o -= k * 146097
+        shift += 400 * k
     d = _dt.date.fromordinal(o)
     return d.year + shift, d.month, d.day, sod // 3600, sod // 60 % 60, sod % 60, (o - 1) % 7
 
@@ -2332,7 +2334,12 @@ def register_time(m):
         ("iso", lambda s, n: t_iso(s, n), [[s, n] for s in secs[2:12] for n in (0,)] +
          [[1763018465, 5000000], [0, 1], [0, 999999999], [951825600, 120000000]]),
         ("civil", lambda s: StrV("%d %d %d %d %d %d %d" % _civil(s)),
-         [[s] for s in secs + [-100000000000, 100000000000, -62167219201]]),
+         [[s] for s in secs + [-100000000000, 100000000000, -62167219201, -(1 << 63), (1 << 63) - 1]]),
+        # SPEC-v3 §17.6: any I64 second count, the ends of the range included
+        ("back", lambda s: t_unix(*_civil(s)[:6]),
+         [[s] for s in [-(1 << 63), -(1 << 63) + 1, -(1 << 63) + 86399, -(1 << 63) + 86400,
+                        -9223372036854700000, -86401, -86400, -1, 0, 86399, (1 << 63) - 86400,
+                        (1 << 63) - 1]]),
         ("unix", t_unix, [[2000, 2, 29, 12, 0, 0], [1970, 1, 1, 0, 0, 0], [1, 1, 1, 0, 0, 0], [0, 3, 1, 0, 0, 0],
                           [-1, 12, 31, 23, 59, 59], [9999, 12, 31, 23, 59, 59], [2100, 3, 1, 0, 0, 0],
                           [-4713, 11, 24, 12, 0, 0]]),

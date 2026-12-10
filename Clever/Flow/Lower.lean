@@ -354,6 +354,29 @@ def newLabel (pfx : String) : M String := do
   set { s with labels := s.labels + 1 }
   pure s!"{pfx}{s.labels}"
 
+/-- The first source position inside `e`, in source order (Core keeps positions on the nodes
+that can trap or call): the line of an expression body or a block's tail value under `-g`. -/
+def firstPos? (e : Core.Expr) : Option Pos :=
+  Core.foldExpr (fun acc x => if acc.isSome then acc else
+    let p? : Option Pos := match x with
+      | .binary _ p .. | .call _ p .. | .index _ p .. | .sliceOp _ p .. | .unwrapFail _ p => some p
+      | _ => none
+    p?.filter (!·.isNone)) none e
+
+/-- `-g` (SPEC-v3 §6.6, §6.9): `k`, the code of an expression body or of a block's tail value
+`e`, in a block labelled with `e`'s line, as `stmt` wraps a statement, so that a trap in
+`fun f(x) = x * x` maps to its line. A tail that is a block has its own statements. `dflt`:
+the line when nothing in `e` has a position (a conversion such as `x.checkedU8()`); an
+expression body gives its function's. -/
+def atLine {α : Type} (e : Core.Expr) (k : M α) (dflt : Pos := {}) : M α := do
+  if !(← read).debugLines || e matches .block .. then return ← k
+  let p := (firstPos? e).getD dflt
+  if p.isNone then return ← k
+  let lab ← newLabel s!"line${p.line}$"
+  let (r, body) ← collectSeq k
+  emit (.block lab body)
+  pure r
+
 def bindVar (n : String) (b : Binding) : M Unit :=
   modify fun s => { s with vars := s.vars.insert n b, vcFields := s.vcFields.erase n }
 
@@ -3115,7 +3138,7 @@ partial def stmt (s : Core.Stmt) : M Unit := do
 partial def cowBlock {α : Type} (ss : List Core.Stmt) (r : Core.Expr) (k : Core.Expr → M α) :
     M α := withHeapScope do
   ss.forM stmt
-  let v ← cowUnit r (k r)
+  let v ← atLine r (cowUnit r (k r))
   if (← read).cowOn then
     let names := ss.flatMap fun
       | .let _ n .. => [n]
@@ -3606,13 +3629,13 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           for r in f.requires do
             for c in conjuncts r.clause do
               let _ ← assumeGhost "ghost$" c s!"ghost requires {r.text}"
-        if f.recGroup.isEmpty then cowUnit b (retE b)
+        if f.recGroup.isEmpty then atLine b (cowUnit b (retE b)) f.pos
         else
           -- SPEC-v3 §3.7: the caller's measure, compared at every call into the group
           let ms ← f.decreases.mapM fun m => do
             let v ← need (← scalar m)
             pure (← stabilize v, ← wOfTy m.ty)
-          withReader ({ · with recGroup := f.recGroup, measure := ms }) (cowUnit b (retE b))
+          withReader ({ · with recGroup := f.recGroup, measure := ms }) (atLine b (cowUnit b (retE b)) f.pos)
     | .wrapper target kind =>
       -- an export first checks the enums the host passed (SPEC-v3 §1.3)
       if exported then
