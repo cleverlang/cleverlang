@@ -189,9 +189,9 @@ inductive WhenPat where
 inductive WhenSArm where
   | mk (pos : Pos) (pats : List WhenPat) (body : Expr)
 
-/-- A call argument: positional (`name = none`) or named (`f = e`). -/
+/-- A call argument: positional (`name = none`), named (`f = e`), or trailing lambda (`trailing = true`). -/
 inductive Arg where
-  | mk (pos : Pos) (name : Option String) (value : Expr)
+  | mk (pos : Pos) (name : Option String) (value : Expr) (trailing : Bool := false)
 
 /-- One `cond -> body` arm of a `when`. -/
 inductive WhenArm where
@@ -281,9 +281,10 @@ def WhenPat.pos : WhenPat → Pos
   | .name p _ | .isV p _ => p
   | .lit e => e.pos
 
-def Arg.pos : Arg → Pos | .mk p _ _ => p
-def Arg.name : Arg → Option String | .mk _ n _ => n
-def Arg.value : Arg → Expr | .mk _ _ v => v
+def Arg.pos : Arg → Pos | .mk p _ _ _ => p
+def Arg.name : Arg → Option String | .mk _ n _ _ => n
+def Arg.value : Arg → Expr | .mk _ _ v _ => v
+def Arg.trailing : Arg → Bool | .mk _ _ _ tr => tr
 
 def WhenArm.pos : WhenArm → Pos | .mk p _ _ => p
 def WhenArm.cond : WhenArm → Expr | .mk _ c _ => c

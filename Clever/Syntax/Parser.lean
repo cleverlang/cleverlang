@@ -687,7 +687,7 @@ partial def trailingLambda (args : List Arg) : P (List Arg) := do
   let t ← peek
   if t.tok != .lbrace || (← get).noTrailing then return args
   let l ← parseLambda
-  return args ++ [.mk t.pos none l]
+  return args ++ [.mk t.pos none l true]
 
 /-- At a `{`: the parameters of a lambda `{ x, y -> ..`, and the index after its `->`. -/
 partial def lambdaHeader? : P (Option (Nat × List (Pos × String))) := do
@@ -865,11 +865,15 @@ partial def parsePrimary : P Expr := do
           let close ← peek
           if close.tok != .gt then failAt close.pos "not type arguments"
           bump_
-          if (← peekTok) != .lparen then failAt close.pos "not type arguments"
+          let nx ← peekTok
+          unless nx == .lparen || (nx == .lbrace && !(← get).noTrailing) do
+            failAt close.pos "not type arguments"
           pure (some tas.toList)
         catch _ => pure none
       match tyArgs? with
-      | some tas => return .tyCall t.pos n tas (← trailingLambda (← parseArgs))
+      | some tas =>
+        let args ← if (← peekTok) == .lparen then parseArgs else pure []
+        return .tyCall t.pos n tas (← trailingLambda args)
       | none => set saved
     return .ident t.pos n
   | .lparen =>

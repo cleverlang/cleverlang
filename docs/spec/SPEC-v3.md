@@ -655,9 +655,8 @@ Files: `Clever/Core/Elab/Data.lean`, `Clever/Flow/Lower/Data.lean`,
   holds only the earlier parameters' temporaries (the caller's locals are invisible), so
   Core shows the default copied into the call (`elabWithDefaults`). Calls that give every
   argument are elaborated exactly as before. Defaults on enum variant fields, on generic
-  records and generic enum variants, and on generic functions (stream `core-gaps`,
-  2026-11-11; a generic call still takes its arguments in parameter order, so only a
-  trailing run of parameters can be left out; a default whose type mentions a type
+  records and generic enum variants, and on generic functions and templates (stream `core-gaps`,
+  2026-11-11; named arguments and skipped middle defaults are accepted; a default whose type mentions a type
   parameter not fixed by the written arguments or the expected type fixes it) are built the
   same way (`tests/cases/{adt_variant_defaults,poly_defaults}`, `err_poly_default_later`,
   `err_adt_variant_default_type`).
@@ -1977,8 +1976,10 @@ without an annotation is therefore an error; `val b: Buf<U8> = Buf()` and `Buf<U
   argument of another template's function parameter; they cannot be stored in a variable,
   field, collection, returned, or captured by another lambda that escapes.
 - Lambda syntax `{ x, y -> body }`, `{ body }` with the implicit parameter `it` when the
-  expected type has one parameter; a lambda as the last argument may follow the call's
-  parentheses (trailing lambda), and `f { .. }` omits empty parentheses.
+  expected type has one parameter; when the last parameter has a function type (`(..) -> R`
+  or `Fn<(..) -> R>`), a trailing lambda after the call's parentheses binds directly to that
+  last parameter even after omitted or named arguments, and `f { .. }` / `f<T> { .. }` omits
+  empty parentheses.
 - **Receiver function parameters** (`(&mut T).(A1, ..) -> R`, `(&T).(A1, ..) -> R`,
   `(T).(A1, ..) -> R`, unparenthesized `T.(A1, ..) -> R`, `Box<T>.(..) -> R`,
   `Mod.T.(..) -> R`, `T?.(..) -> R`, and `once` variants) bind `this` implicitly to the

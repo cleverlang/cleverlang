@@ -117,7 +117,7 @@ partial def qualE (ms : List (String × Option Nat)) (this : String) (tq : Strin
   | e => e
 
 partial def qualA (ms : List (String × Option Nat)) (this : String) (tq : String) : Arg → Arg
-  | .mk p n v => .mk p n (qualE ms this tq v)
+  | .mk p n v tr => .mk p n (qualE ms this tq v) tr
 
 partial def qualS (ms : List (String × Option Nat)) (this : String) (tq : String) : Stmt → Stmt
   | .valDecl p n t e => .valDecl p n t (qualE ms this tq e)
@@ -176,7 +176,7 @@ partial def substThisE (h : String) (e : Expr) : Expr :=
   | .intLit .. | .floatLit .. | .boolLit .. | .unitLit .. | .ident .. | .bytesLit .. | .null .. => e
 
 partial def substThisA (h : String) : Arg → Arg
-  | .mk p n v => .mk p n (substThisE h v)
+  | .mk p n v tr => .mk p n (substThisE h v) tr
 
 partial def substThisL (h : String) : LValue → LValue
   | .var p n => .var p n
