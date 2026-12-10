@@ -165,7 +165,7 @@ partial def renameE (env : Env) : Expr → M Expr
   | e => pure e
 
 partial def renameA (env : Env) : Arg → M Arg
-  | .mk p n v => return .mk p n (← renameE env v)
+  | .mk p n v tr => return .mk p n (← renameE env v) tr
 
 partial def renameLV (env : Env) : LValue → M LValue
   | .var p n => pure (.var p (env.qualify n))

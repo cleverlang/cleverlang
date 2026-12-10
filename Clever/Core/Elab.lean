@@ -1233,16 +1233,16 @@ def postState? (p : Pos) (r : Syntax.Expr) (n : String) : ElabM (Option Syntax.E
   let some (.func d) ← findDecl? f | return none
   let muts := d.params.zipIdx.filter fun (q, _) => q.mode == .refMut
   if muts.isEmpty then return none
-  if args.any (fun (.mk _ nm _) => nm.isSome) then
+  if args.any (fun (.mk _ nm _ _) => nm.isSome) then
     throwAt cp s!"`{f}(..).{proj?.map (fun _ => "after") |>.getD "result"}`: write the arguments of `{f}` positionally"
   if args.length != d.params.length then return none
   let tmp (q : String) := s!"post${p.line}${p.col}${q}"
-  let vars := muts.filterMap fun (q, i) => args[i]?.map fun (.mk ap _ v) =>
+  let vars := muts.filterMap fun (q, i) => args[i]?.map fun (.mk ap _ v _) =>
     Syntax.Stmt.varDecl ap (tmp q.name) none v
   let args' := args.zipIdx.map fun (a, i) => match a with
-    | .mk ap nm v => match muts.find? (·.2 == i) with
-      | some (q, _) => Syntax.Arg.mk ap nm (.ident ap (tmp q.name))
-      | none => .mk ap nm v
+    | .mk ap nm v tr => match muts.find? (·.2 == i) with
+      | some (q, _) => Syntax.Arg.mk ap nm (.ident ap (tmp q.name)) tr
+      | none => .mk ap nm v tr
   let c' := Syntax.Expr.call cp f args'
   match proj? with
   | some q =>
@@ -1975,28 +1975,40 @@ def arithOp : Syntax.BinOp → BinOp
   | .eq => .eq | .ne => .ne | .lt => .ult | .le => .ule | .gt => .ugt | .ge => .uge
   | .and => .and | .or => .or
 
-/-- Map call arguments (positional prefix, then named) to parameter indices, in source order. -/
+def isStrictlyIncreasing : List Nat → Bool
+  | [] | [_] => true
+  | a :: b :: rest => a < b && isStrictlyIncreasing (b :: rest)
+
+/-- Map call arguments (positional prefix, then named, plus an optional trailing lambda) to
+parameter indices, in source order. When `lastIsFn` is true, a trailing lambda (`a.trailing`)
+binds directly to the last parameter, even after omitted or named arguments (SPEC-v3 §3.5). -/
 def matchArgs (p : Pos) (what : String) (names : List String) (args : List Syntax.Arg)
-    (optional : List Bool := []) : ElabM (List Nat) := do
+    (optional : List Bool := []) (lastIsFn : Bool := false) : ElabM (List Nat) := do
   let mut out : List Nat := []
   let mut seenNamed := false
   let mut i := 0
   for a in args do
-    match a.name with
-    | none =>
-      if seenNamed then throwAt a.pos "positional arguments must come before named arguments"
-      if i ≥ names.length then
-        throwAt a.pos (Diag.withHelp s!"too many arguments for {what}: expected {names.length}"
-          s!"the parameters are ({", ".intercalate names})")
-      out := out ++ [i]
-    | some n =>
-      seenNamed := true
-      match names.findIdx? (· == n) with
-      | some k =>
-        if out.contains k then throwAt a.pos s!"argument `{n}` of {what} is given twice"
-        out := out ++ [k]
-      | none => throwAt a.pos (Diag.withHelp? s!"{what} has no parameter or field named `{n}`"
-          ((Diag.didYouMean? n names).orElse fun _ => some s!"the parameters are ({", ".intercalate names})"))
+    if a.trailing && lastIsFn && !names.isEmpty then
+      let last := names.length - 1
+      if out.contains last then
+        throwAt a.pos s!"argument `{names.getD last ""}` of {what} is given twice"
+      out := out ++ [last]
+    else
+      match a.name with
+      | none =>
+        if seenNamed then throwAt a.pos "positional arguments must come before named arguments"
+        if i ≥ names.length then
+          throwAt a.pos (Diag.withHelp s!"too many arguments for {what}: expected {names.length}"
+            s!"the parameters are ({", ".intercalate names})")
+        out := out ++ [i]
+      | some n =>
+        seenNamed := true
+        match names.findIdx? (· == n) with
+        | some k =>
+          if out.contains k then throwAt a.pos s!"argument `{n}` of {what} is given twice"
+          out := out ++ [k]
+        | none => throwAt a.pos (Diag.withHelp? s!"{what} has no parameter or field named `{n}`"
+            ((Diag.didYouMean? n names).orElse fun _ => some s!"the parameters are ({", ".intercalate names})"))
     i := i + 1
   -- a parameter with a default may be left out (SPEC-v3 §1.2)
   let missing := (List.range names.length).filter fun k => !out.contains k && !optional.getD k false
@@ -4315,7 +4327,7 @@ partial def elabChannelNew (p : Pos) (tas : List Syntax.TypeExpr) (args : List S
   if t == .unit then throwAt p "a channel of Unit carries nothing; use a scalar"
   unless (← get).f.inSuspend do
     throwAt p "a channel is made in a `suspend fun` (SPEC-v3 §10.2)"
-  let [.mk _ none ce] := args | throwAt p "`Channel<T>(capacity)` takes the capacity"
+  let [.mk _ none ce _] := args | throwAt p "`Channel<T>(capacity)` takes the capacity"
   let c ← elabExpr ce (some .u64)
   if let some 0 ← constNat? c then throwAt ce.pos "a channel's capacity must be at least 1"
   let rn := s!"Channel${tag}"
@@ -4335,7 +4347,7 @@ partial def elabAtomicNew (p : Pos) (tas : List Syntax.TypeExpr) (args : List Sy
   let [te] := tas | throwAt p "`Atomic<T>(v)` takes one type argument"
   let rn ← atomicData p (← resolveTy te)
   let some t := atomicElem? rn | throwAt p "internal: atomic type"
-  let [.mk _ none ve] := args | throwAt p "`Atomic<T>(v)` takes the initial value"
+  let [.mk _ none ve _] := args | throwAt p "`Atomic<T>(v)` takes the initial value"
   let v ← elabExpr ve (some t)
   let tt := Ty.record rn
   expectTy p exp tt
@@ -4390,7 +4402,7 @@ partial def elabChannelOp? (p : Pos) (recv : Syntax.Expr) (m : String) (args : L
   let r ← elabExpr recv none
   let id := Expr.field .u64 r rn "id" 0
   if m == "send" then
-    let [.mk _ none ve] := args | throwAt p "`send` takes the value"
+    let [.mk _ none ve _] := args | throwAt p "`send` takes the value"
     let v ← elabExpr ve (some t)
     addConcExtern s!"clv$chsend${tag}" [{ name := "ch", ty := .u64 }, { name := "v", ty := t }] .unit
     expectTy p exp .unit
@@ -4439,7 +4451,7 @@ partial def elabUnsafeBuiltin? (p : Pos) (f : String) (tas : Option (List Syntax
   unless names.contains f && (← findDecl? f).isNone do return none
   if f == "unsafe" then
     forbidUnsafeCtx p "`unsafe { .. }`"
-    let [.mk _ none b@(.block ..)] := args
+    let [.mk _ none b@(.block ..) _] := args
       | throwAt p "`unsafe` takes a block: `unsafe { .. }`"
     let saved := (← get).f.inUnsafe
     modifyF fun st => { st with inUnsafe := true }
@@ -4600,7 +4612,7 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
   if let some e ← elabUnsafeBuiltin? p f none args exp then return e
   if (f == "scope" || f == "spawn") && (← findDecl? f).isNone then
     match args with
-    | [.mk _ none b@(.block ..)] =>
+    | [.mk _ none b@(.block ..) _] =>
       return ← (if f == "scope" then elabScope p b exp else elabSpawn p b exp)
     | _ => throwAt p s!"`{f}` takes a block: `{f} {"{"} .. {"}"}`"
   if (f == "clvWaitRead" || f == "clvWaitWrite" || f == "clvWaitTimer") && (← findDecl? f).isNone then
@@ -4731,7 +4743,10 @@ partial def elabFunCall (p : Pos) (d : Syntax.FunDecl) (args : List Syntax.Arg)
     throwAt p s!"`{d.name}` is not a generic function; it takes no type arguments"
 
   let names := sg.params.map (·.name)
-  let order ← matchArgs p s!"`{d.name}`" names args (d.params.map (·.default.isSome))
+  let lastIsFn ← match sg.params.getLast? with
+    | some prm => pure (← fnSig? prm.ty).isSome
+    | none => pure false
+  let order ← matchArgs p s!"`{d.name}`" names args (d.params.map (·.default.isSome)) lastIsFn
   if order.length < names.length then
     -- some arguments are left out: their defaults (SPEC-v3 §1.2)
     let (lets, cargs) ← elabWithDefaults d.name sg.params (d.params.map (·.default)) order args
@@ -4842,33 +4857,80 @@ partial def elabTemplateCall (p : Pos) (d : Syntax.FunDecl) (args : List Syntax.
       let t ← resolveTy te
       checkTyArg te.pos d.name v t
       σ := σ ++ [(v, t)]
-  let order ← matchArgs p s!"`{d.name}`" (ps.map (·.1.name)) args
-  if order != List.range order.length then
-    throwAt p s!"arguments of the template `{d.name}` must be given in parameter order"
+  let optional := ps.map fun (q, prm?, _) => prm?.isSome && q.default.isSome
+  let lastIsFn ← match ps.getLast? with
+    | some (_, _, some _) => pure true
+    | some (_, some prm, none) => pure (← fnSig? prm.ty).isSome
+    | _ => pure false
+  let order ← matchArgs p s!"`{d.name}`" (ps.map (·.1.name)) args optional lastIsFn
+  let valOrder := order.filter fun k => (ps.getD k default).2.1.isSome
+  if !isStrictlyIncreasing valOrder && ps.any fun (_, prm?, _) => prm?.any (·.mode != .own) then
+    throwAt p s!"named arguments of `{d.name}` must be given in parameter order because it has borrowed (`&`/`&mut`) parameters"
   let closed (t : Ty) (σ : List (String × Ty)) : Bool :=
     (Ty.tvarsOf t).all fun v => !vars.contains v || (σ.lookup v).isSome
-  let mut cargs : Array (Option CallArg) := #[]
-  let mut deferred : List Nat := []
-  for (((_, prm?, _), a), k) in (ps.zip args).zipIdx do
-    let some prm := prm? | cargs := cargs.push none; continue
+  let mut cargs : Array (Option CallArg) := Array.replicate ps.length none
+  let mut fnArgs : Array (Option Syntax.Arg) := Array.replicate ps.length none
+  let mut deferred : List (Nat × Syntax.Arg) := []
+  for (k, a) in order.zip args do
+    let (_, prm?, b?) := ps.getD k default
+    if b?.isSome then
+      fnArgs := fnArgs.set! k (some a)
+      continue
+    let some prm := prm? | continue
     if !closed prm.ty σ && prm.mode == .own && needsContext a.value then
-      deferred := deferred ++ [k]
-      cargs := cargs.push none
+      deferred := deferred ++ [(k, a)]
       continue
     let (c, σ') ← elabGenericArg d.name vars σ prm a
     σ := σ'
-    cargs := cargs.push (some c)
+    cargs := cargs.set! k (some c)
   if let some e := exp then
     if let some σ' := Mono.matchTy vars σ ret e then σ := σ'
-  for k in deferred do
+  for (k, a) in deferred do
     let (_, prm?, _) := ps.getD k default
     let some prm := prm? | continue
-    let a := args.getD k default
     unless closed prm.ty σ do
       throwAt a.value.pos s!"cannot infer the type of this argument of `{d.name}` (parameter `{prm.name}`): add a suffix (e.g. `5u64`) or write {d.name}<{", ".intercalate vars}>(..)"
     let (c, σ') ← elabGenericArg d.name vars σ prm a
     σ := σ'
     cargs := cargs.set! k (some c)
+  -- omitted value defaults and out-of-order value arguments (SPEC-v3 §1.2, §3.5)
+  let mut dlets : List Stmt := []
+  if order.length < ps.length || !isStrictlyIncreasing valOrder then
+    let mut given : List (Nat × CallArg) := []
+    for (k, a) in order.zip args do
+      let some c := cargs.getD k none | continue
+      match c with
+      | .val e =>
+        let n ← freshTemp
+        setRangeOf n e
+        dlets := dlets ++ [.let a.pos n e.ty false e]
+        given := given ++ [(k, .val (.var e.ty n .own))]
+      | c => given := given ++ [(k, c)]
+    let mut finalVals : Array (Option CallArg) := Array.replicate ps.length none
+    for ((q, prm?, _), k) in ps.zipIdx do
+      let some prm := prm? | continue
+      match given.lookup k with
+      | some c => finalVals := finalVals.set! k (some c)
+      | none =>
+        let some dflt := q.default
+          | throwAt p s!"internal error: no default for `{prm.name}` of `{d.name}`"
+        let binds : List (String × Local) := (List.range k).filterMap fun j =>
+          match ps.getD j default, finalVals.getD j none with
+          | (_, some qprm, _), some (.val (.var t u .own)) =>
+            some (qprm.name, { uname := u, ty := t, kind := .val })
+          | _, _ => none
+        let saved := (← get).f
+        modifyF fun f => { f with scopes := [binds], narrow := [] }
+        let e ← elabExpr dflt (if closed prm.ty σ then some (prm.ty.subst σ) else none)
+        modifyF fun f => { f with scopes := saved.scopes, narrow := saved.narrow }
+        match Mono.matchTy vars σ prm.ty e.ty with
+        | some σ' => σ := σ'
+        | none => throwAt dflt.pos s!"type mismatch: the default of `{prm.name}` of `{d.name}` has type {e.ty}, expected {prm.ty.subst σ}"
+        let n ← freshTemp
+        setRangeOf n e
+        dlets := dlets ++ [.let dflt.pos n e.ty false e]
+        finalVals := finalVals.set! k (some (.val (.var e.ty n .own)))
+    cargs := finalVals
   for v in vars do
     match σ.lookup v with
     | some t =>
@@ -4879,8 +4941,10 @@ partial def elabTemplateCall (p : Pos) (d : Syntax.FunDecl) (args : List Syntax.
     | none => throwAt p s!"cannot infer {v} in {d.name}: write {d.name}<{", ".intercalate vars}>(..)"
   -- the function arguments
   let mut binds : List (String × FnBind) := []
-  for ((q, _, b?), a) in ps.zip args do
+  for ((q, _, b?), k) in ps.zipIdx do
     let some b := b? | continue
+    let some a := fnArgs.getD k none
+      | throwAt p s!"internal error: missing function argument `{q.name}` of `{d.name}`"
     let want : FnBind := { b with params := b.params.map (fun (m, t) => (m, t.subst σ)),
                                   ret := b.ret.subst σ }
     binds := binds ++ [(q.name, ← elabFnArg d.name q.name want a)]
@@ -4892,7 +4956,8 @@ partial def elabTemplateCall (p : Pos) (d : Syntax.FunDecl) (args : List Syntax.
   if binds.any (·.2.target.isNone) then
     if once && (← get).tplBusy.contains d.name then
       throwAt p s!"template `{d.name}` has a `once` function parameter, so it cannot be recursive (SPEC-v3 §3.5)"
-    return .call ret' p ("$tpl$" ++ d.name) valArgs
+    let call := Expr.call ret' p ("$tpl$" ++ d.name) valArgs
+    return if dlets.isEmpty then call else .block ret' dlets call
   let tvs := (← get).tvars
   let tbs := (← get).tbounds
   let key := s!"{d.name}|{vars.map fun v => toString ((σ.lookup v).getD .unit)}|{binds.map (·.2.target)}|{tvs}"
@@ -4932,7 +4997,8 @@ partial def elabTemplateCall (p : Pos) (d : Syntax.FunDecl) (args : List Syntax.
     pure inst
   recordIx { pos := p, defPos := some d.pos, what := "fun", name := d.name }
   let capArgs := binds.flatMap fun (_, b) => b.caps.map capArg
-  withOverlapChecks ret' p callee (valArgs ++ capArgs)
+  let call ← withOverlapChecks ret' p callee (valArgs ++ capArgs)
+  pure (if dlets.isEmpty then call else .block ret' dlets call)
 
 /-- A capture passed to a lambda's function: `&mut x`, `&x` or `x`. -/
 partial def capArg : String × Ty × BorrowMode × BorrowMode → CallArg
@@ -5272,69 +5338,77 @@ partial def elabGenericCall (p : Pos) (d : Syntax.FunDecl) (sg : FunSig) (args :
       checkTyArg te.pos d.name v t
       σ := σ ++ [(v, t)]
   let names := sg.params.map (·.name)
-  let order ← matchArgs p s!"`{d.name}`" names args (d.params.map (·.default.isSome))
-  if order != List.range order.length then
-    throwAt p s!"arguments of the generic function `{d.name}` must be given in parameter order"
+  let lastIsFn ← match sg.params.getLast? with
+    | some prm => pure (← fnSig? prm.ty).isSome
+    | none => pure false
+  let order ← matchArgs p s!"`{d.name}`" names args (d.params.map (·.default.isSome)) lastIsFn
+  if !isStrictlyIncreasing order && sg.params.any (·.mode != .own) then
+    throwAt p s!"named arguments of `{d.name}` must be given in parameter order because it has borrowed (`&`/`&mut`) parameters"
   let closed (t : Ty) (σ : List (String × Ty)) : Bool :=
     (Ty.tvarsOf t).all fun v => !vars.contains v || (σ.lookup v).isSome
   -- an argument that needs an expected type (an unsuffixed literal) whose parameter type
   -- is not fixed yet is elaborated after the others and the call's expected type
-  let mut cargs : Array (Option CallArg) := #[]
-  let mut deferred : List Nat := []
-  for (prm, a, k) in (sg.params.zip args).zipIdx.map (fun ((x, y), k) => (x, y, k)) do
+  let mut cargs : Array (Option CallArg) := Array.replicate sg.params.length none
+  let mut deferred : List (Nat × Syntax.Arg) := []
+  for (k, a) in order.zip args do
+    let prm := sg.params.getD k default
     if !closed prm.ty σ && prm.mode == .own && needsContext a.value then
-      deferred := deferred ++ [k]
-      cargs := cargs.push none
+      deferred := deferred ++ [(k, a)]
       continue
     let carg ← elabGenericArg d.name vars σ prm a
     σ := carg.2
-    cargs := cargs.push (some carg.1)
+    cargs := cargs.set! k (some carg.1)
   if let some e := exp then
     if let some σ' := Mono.matchTy vars σ sg.ret e then σ := σ'
-  for k in deferred do
+  for (k, a) in deferred do
     let prm := sg.params.getD k default
-    let a := args.getD k default
     unless closed prm.ty σ do
       throwAt a.value.pos s!"cannot infer the type of this argument of `{d.name}` (parameter `{prm.name}`): add a suffix (e.g. `5u64`) or write {d.name}<{", ".intercalate vars}>(..)"
     let carg ← elabGenericArg d.name vars σ prm a
     σ := carg.2
     cargs := cargs.set! k (some carg.1)
-  let mut cargsL := cargs.toList.filterMap id
-  -- parameters left out take their defaults (SPEC-v3 §1.2): the written by-value arguments
-  -- are evaluated into temporaries first, then each default in parameter order, in a scope
-  -- holding only the earlier parameters
+  -- parameters left out take their defaults (SPEC-v3 §1.2) and out-of-order arguments are
+  -- evaluated in source order into temporaries first, then each omitted default in parameter
+  -- order, in a scope holding only the earlier parameters
   let mut dlets : List Stmt := []
-  if order.length < sg.params.length then
-    let mut given : List CallArg := []
-    for (c, k) in cargsL.zipIdx do
+  let mut cargsL : List CallArg := []
+  if order.length < sg.params.length || !isStrictlyIncreasing order then
+    let mut given : List (Nat × CallArg) := []
+    for (k, a) in order.zip args do
+      let some c := cargs.getD k none | continue
       match c with
       | .val e =>
         let n ← freshTemp
         setRangeOf n e
-        dlets := dlets ++ [.let ((args.getD k default).pos) n e.ty false e]
-        given := given ++ [.val (.var e.ty n .own)]
-      | c => given := given ++ [c]
-    for k in List.range sg.params.length |>.drop order.length do
-      let prm := sg.params.getD k default
-      let some dflt := (d.params.getD k default).default
-        | throwAt p s!"internal error: no default for `{prm.name}` of `{d.name}`"
-      let binds : List (String × Local) := (sg.params.take k).zipIdx.filterMap fun (q, j) =>
-        match given.getD j (.val (.unit .unit)) with
-        | .val (.var t u .own) => some (q.name, { uname := u, ty := t, kind := .val })
-        | _ => none
-      let saved := (← get).f
-      modifyF fun f => { f with scopes := [binds], narrow := [] }
-      let closedNow := (Ty.tvarsOf prm.ty).all fun v => !vars.contains v || (σ.lookup v).isSome
-      let e ← elabExpr dflt (if closedNow then some (prm.ty.subst σ) else none)
-      modifyF fun f => { f with scopes := saved.scopes, narrow := saved.narrow }
-      match Mono.matchTy vars σ prm.ty e.ty with
-      | some σ' => σ := σ'
-      | none => throwAt dflt.pos s!"type mismatch: the default of `{prm.name}` of `{d.name}` has type {e.ty}, expected {prm.ty.subst σ}"
-      let n ← freshTemp
-      setRangeOf n e
-      dlets := dlets ++ [.let dflt.pos n e.ty false e]
-      given := given ++ [.val (.var e.ty n .own)]
-    cargsL := given
+        dlets := dlets ++ [.let a.pos n e.ty false e]
+        given := given ++ [(k, .val (.var e.ty n .own))]
+      | c => given := given ++ [(k, c)]
+    let mut finalArgs : Array CallArg := #[]
+    for (prm, k) in sg.params.zipIdx do
+      match given.lookup k with
+      | some c => finalArgs := finalArgs.push c
+      | none =>
+        let some dflt := (d.params.getD k default).default
+          | throwAt p s!"internal error: no default for `{prm.name}` of `{d.name}`"
+        let binds : List (String × Local) := (sg.params.take k).zipIdx.filterMap fun (q, j) =>
+          match finalArgs.getD j (.val (.unit .unit)) with
+          | .val (.var t u .own) => some (q.name, { uname := u, ty := t, kind := .val })
+          | _ => none
+        let saved := (← get).f
+        modifyF fun f => { f with scopes := [binds], narrow := [] }
+        let closedNow := (Ty.tvarsOf prm.ty).all fun v => !vars.contains v || (σ.lookup v).isSome
+        let e ← elabExpr dflt (if closedNow then some (prm.ty.subst σ) else none)
+        modifyF fun f => { f with scopes := saved.scopes, narrow := saved.narrow }
+        match Mono.matchTy vars σ prm.ty e.ty with
+        | some σ' => σ := σ'
+        | none => throwAt dflt.pos s!"type mismatch: the default of `{prm.name}` of `{d.name}` has type {e.ty}, expected {prm.ty.subst σ}"
+        let n ← freshTemp
+        setRangeOf n e
+        dlets := dlets ++ [.let dflt.pos n e.ty false e]
+        finalArgs := finalArgs.push (.val (.var e.ty n .own))
+    cargsL := finalArgs.toList
+  else
+    cargsL := cargs.toList.filterMap id
   let mut targs : List Ty := []
   for v in vars do
     match σ.lookup v with
@@ -6202,8 +6276,11 @@ partial def elabRecordCons (p : Pos) (rn : String) (args : List Syntax.Arg) (exp
   let t := Ty.record rn
   expectTy p exp t
   let some (.data sd) ← findDecl? rn | throwAt p s!"internal error: no declaration of `{rn}`"
+  let lastIsFn ← match dd.fields.getLast? with
+    | some f => pure (← fnSig? f.ty).isSome
+    | none => pure false
   let order ← matchArgs p s!"record `{rn}`" (dd.fields.map (·.name)) args
-    (sd.fields.map (·.default.isSome))
+    (sd.fields.map (·.default.isSome)) lastIsFn
   -- a value class with `requires` is built by its checked constructor `C$new` (SPEC-v3 §1.2)
   let checked := sd.isValue && !sd.requires.isEmpty && (← get).f.fname != rn ++ "$new"
   let build (es : List Expr) : ElabM Expr :=
@@ -6270,7 +6347,10 @@ partial def elabGenericCons (p : Pos) (d : DataDef) (variant : Option (Nat × Va
       | some sv => sv.fields.map (·.default)
       | none => [])
     | _, _ => pure []
-  let order ← matchArgs p s!"`{what}`" (fields.map (·.name)) args (defaults.map (·.isSome))
+  let lastIsFn ← match fields.getLast? with
+    | some f => pure (← fnSig? f.ty).isSome
+    | none => pure false
+  let order ← matchArgs p s!"`{what}`" (fields.map (·.name)) args (defaults.map (·.isSome)) lastIsFn
   let closed (t : Ty) (σ : List (String × Ty)) : Bool :=
     (Ty.tvarsOf t).all fun v => !vars.contains v || (σ.lookup v).isSome
   -- arguments in the order written; one needing an expected type waits for the others
@@ -8122,7 +8202,7 @@ partial def condNarrow (c : Syntax.Expr) :
     let (aT, aE) ← condNarrow a
     pure (aE, aT)
   -- a branch hint (SPEC-v3 §6.13) is its argument
-  | .call _ "likely" [.mk _ none a] | .call _ "unlikely" [.mk _ none a] => condNarrow a
+  | .call _ "likely" [.mk _ none a _] | .call _ "unlikely" [.mk _ none a _] => condNarrow a
   | .isE p x neg q =>
     let .ident qp nm := x | return ([], [])
     let some l ← lookupLocalAt? qp nm | return ([], [])
@@ -8183,8 +8263,11 @@ partial def elabVariantCons (p : Pos) (t : Ty) (v : Nat) (vd : VariantDef)
         | none => [])
       | _ => pure []
     | _ => pure []
+  let lastIsFn ← match vd.fields.getLast? with
+    | some f => pure (← fnSig? f.ty).isSome
+    | none => pure false
   let order ← matchArgs p s!"variant `{vd.name}`" (vd.fields.map (·.name)) args
-    (defaults.map (·.isSome))
+    (defaults.map (·.isSome)) lastIsFn
   if order.length < vd.fields.length then
     let prms : List Param := vd.fields.map fun f => { name := f.name, ty := f.ty, mode := .own }
     let (lets, cargs) ← elabWithDefaults s!"variant `{vd.name}`" prms defaults order args

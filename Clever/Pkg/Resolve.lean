@@ -539,9 +539,9 @@ partial def Env.expr (env : Env) : Expr → R Expr
     return .lambda p ps (← inner.stmts body)
 
 partial def Env.arg (env : Env) : Arg → R Arg
-  | .mk p n (.block bp ss) =>
-    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss))
-  | .mk p n v => return .mk p n (← env.expr v)
+  | .mk p n (.block bp ss) tr =>
+    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss)) tr
+  | .mk p n v tr => return .mk p n (← env.expr v) tr
 
 partial def Env.lv (env : Env) : LValue → R LValue
   | .var p n => return .var p (← env.valName p n)
