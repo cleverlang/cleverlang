@@ -1715,11 +1715,13 @@ def parseData : P DataDecl := do
   let members ← if (← peekTok) == .lbrace then parseMembers name else pure []
   return { pos := t.pos, name, fields, tparams, delegates, members }
 
-/-- `value class Name(val v: T) [requires e]* [{ member* }]` (SPEC-v3 §1.1), at `value`. -/
+/-- `value class Name[<T, ..>](val v: T) [requires e]* [{ member* }]` (SPEC-v3 §1.1, §3.2),
+at `value`. -/
 def parseValueClass : P DataDecl := do
   let t ← bump
   bump_ -- `class`
   let (_, name) ← expectIdent "a class name after `value class`"
+  let tparams ← parseTypeParams
   expect_ .lparen s!"`(` and the field of `value class {name}` (`value class {name}(val v: T)`)"
   let fields ← withNl true (commaList .rparen parseField)
   unless fields.length == 1 do
@@ -1734,7 +1736,7 @@ def parseValueClass : P DataDecl := do
     reqs := reqs.push (c.pos, ← withoutTrailing parseExpr)
   let (b, k) ← peekPastNl
   let members ← if b.tok == .lbrace then do jumpTo k; parseMembers name else pure []
-  return { pos := t.pos, name, fields, isValue := true, requires := reqs.toList, members }
+  return { pos := t.pos, name, fields, tparams, isValue := true, requires := reqs.toList, members }
 
 /-- `enum Name[: Repr] { V1, V2(val f: T), V3 = 4, ... }` (SPEC-v3 §1.1). -/
 def parseEnum : P EnumDecl := do
