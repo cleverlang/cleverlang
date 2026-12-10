@@ -29,6 +29,9 @@ structure Opts where
   checkElisions : Bool := false
   /-- `--count-checks` (SPEC-v2 §7.3): the counting build of `clever c`. -/
   countChecks : Bool := false
+  /-- `--check-stack` (SPEC-v3 §2.5): `clever c` prints the stack costs of every check point
+  and fails if an export's chain exceeds `@limits(stack = ..)`. -/
+  checkStack : Bool := false
   /-- `--opt-off P1,P2,...` (SPEC-v2 §7.2): optimizer phases to turn off. -/
   optOff : List String := []
   /-- `--seed S` (SPEC-v3 §10.3): the seed of the deterministic task scheduler. -/
@@ -73,9 +76,12 @@ structure Opts where
   /-- `--split-units` (with `clever c F --exe`): the incremental build of `Pkg.Build`: split C
   units compiled in parallel, the Flow and object caches. -/
   splitUnits : Bool := false
-  /-- `--cache` (with `--exe`): the incremental build's caches with one C unit. -/
+  /-- `--cache` (with `--exe`): the incremental build's caches with one C unit. Without `--exe`
+  (`clever c`, `clever check`): the content-hash cache of `Build.Cache` in its default directory
+  when `$CLEVER_CACHE` is not set. -/
   cache : Bool := false
-  /-- `--no-cache`: the incremental build reads and writes no cache. -/
+  /-- `--no-cache`: the incremental build, and `clever c` and `clever check` (`Build.Cache`),
+  read and write no cache. -/
   noCache : Bool := false
   /-- `--jobs N`: parallel C compilations (default: the CPU count). -/
   jobs : Nat := 0
@@ -104,6 +110,7 @@ where
     | "--require-noabort" :: rest, pos, o => go rest pos { o with requireNoabort := true }
     | "--verify" :: rest, pos, o => go rest pos { o with verify := true }
     | "--count-checks" :: rest, pos, o => go rest pos { o with countChecks := true }
+    | "--check-stack" :: rest, pos, o => go rest pos { o with checkStack := true }
     | "--caps=host" :: rest, pos, o => go rest pos { o with host := { o.host with caps := true } }
     | "--caps=model" :: rest, pos, o => go rest pos { o with host := { o.host with caps := false } }
     | "--trap=return" :: rest, pos, o => go rest pos { o with host := { o.host with trapReturn := true } }

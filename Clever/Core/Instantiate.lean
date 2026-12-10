@@ -162,10 +162,11 @@ partial def renameE (env : Env) : Expr → M Expr
   | .lambda p ps body => do
     let inner := env.bind ("this" :: (ps.map (·.map (·.2))).getD ["it"])
     return .lambda p ps (← renameSs inner body)
+  | .arena p body => return .arena p (← renameE env body)
   | e => pure e
 
 partial def renameA (env : Env) : Arg → M Arg
-  | .mk p n v => return .mk p n (← renameE env v)
+  | .mk p n v tr => return .mk p n (← renameE env v) tr
 
 partial def renameLV (env : Env) : LValue → M LValue
   | .var p n => pure (.var p (env.qualify n))

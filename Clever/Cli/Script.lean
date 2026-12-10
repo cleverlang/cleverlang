@@ -28,7 +28,8 @@ def usage : List String :=
   ["clever fmt [--check | --stdout] F...", "clever lsp", "clever const F NAME",
    "clever gen [--update] F.clvr",
    "clever laws F (--explain | --vacuity | --cex) [-n N] [--seed S]",
-   "clever script [--test | --native | --interp=spec] F.clvs [--root DIR] [--net FILE] [-- ARGS]",
+   "clever script [--native | --interp=spec] F.clvs [--root DIR] [--net FILE] [-- ARGS]",
+   "clever script --test F.clvs [--law NAME] [--seed S] [--n N]",
    "clever promote F.clvs [-o F.clvr]"]
 
 /-- `clever gen [--update] F.clv` (SPEC-v3 §7.4): print the expansions of the `generate`
@@ -89,8 +90,23 @@ def dispatch (argv : List String) : Option (IO UInt32) :=
   | ["gen", file] => some (cmdGen file false)
   | ["gen", "--update", file] | ["gen", file, "--update"] => some (cmdGen file true)
   | "laws" :: file :: rest => some (Tools.Laws.cmdLaws file rest)
-  | "script" :: "--test" :: file :: rest =>
-    some (Script.cmdTest file (Tools.Laws.natOpt rest "-n" 1000) (Tools.Laws.natOpt rest "--seed" 1))
+  | "script" :: "--test" :: rest =>
+    -- options before or after the file: `--seed S`, `--n N` (or `-n N`), `--law NAME`
+    let rec goT : List String → Option String → Option String → Option String → Option String →
+        Option (String × Option String × Option String × Option String)
+      | "--law" :: x :: r, f, _, s, k => goT r f (some x) s k
+      | "--seed" :: x :: r, f, l, _, k => goT r f l (some x) k
+      | "--n" :: x :: r, f, l, s, _ | "-n" :: x :: r, f, l, s, _ => goT r f l s (some x)
+      | x :: r, none, l, s, k => if x.startsWith "-" then none else goT r (some x) l s k
+      | _ :: _, some _, _, _, _ => none
+      | [], some f, l, s, k => some (f, l, s, k)
+      | [], none, _, _, _ => none
+    match goT rest none none none none with
+    | some (file, law, s, k) =>
+      match (s.getD "1").toNat?, (k.getD "1000").toNat? with
+      | some seed, some n => some (Script.cmdTest file n seed law)
+      | _, _ => none
+    | none => none
   | "script" :: rest =>
     -- `clever script [--native | --interp=spec] F.clvs [--root DIR] [--net FILE] [-- ARGS]`
     let k := rest.idxOf "--"

@@ -328,6 +328,10 @@ tests/checks/run.sh
 inputs: tests/stack/ Clever/Flow/CallGraph.lean Clever/Backend/C.lean runtime/clever_rt.c runtime/clever_rt.mjs
 python3 tests/stack/check.py
 
+@@ abstract stack limit: `clever c --check-stack` report and exit codes (SPEC-v3 §2.5)
+inputs: tests/stack/ tests/cases/stack_limit.clvr tests/cases/err_stack_limit_chain.clvr tests/cases/err_stack_limit_zero.clvr Clever/Core/StackCost.lean
+tests/stack/check_stack.sh
+
 @@ effect inference: `clever check --effects` (SPEC-v3 §4.3)
 inputs: tests/effects/ tests/cases/
 tests/effects/check.sh
@@ -347,6 +351,14 @@ tests/sandbox/run.sh
 @@ generic code shares borrowed heap values: keyList, toBuf, lambdas, ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.13)
 inputs: tests/heap/ tests/cases/heap_generic_borrow_share.clvr Clever/Core/Mono.lean lib/std/src/collections/hashmap.clvr
 tests/heap/borrow_share/run.sh
+
+@@ scoped arenas: ASan+UBSan, clv_heap_used == 0, out of memory inside arenas then clv_reset on C and wasm (SPEC-v3 §2.6)
+inputs: tests/heap/ tests/cases/heap_arena.clvr tests/cases/mem_limit_arena.clvr runtime/clever_arena.h runtime/clever_heap.h runtime/clever_heap_host.h
+tests/heap/arena/run.sh
+
+@@ heap values in fixed arrays, == on heap records, signed and Ord map keys: ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.2, §2.3, §2.13)
+inputs: tests/heap/collections/ tests/cases/heap_arrays.* tests/cases/heap_record_eq.* tests/cases/heap_map_keys.* Clever/Core/Types.lean Clever/Core/MapGen.lean Clever/Flow/Lower.lean
+tests/heap/collections/run.sh
 
 @@ C and Rust call Clever: clever header, clever rust (SPEC-v3 §4.8)
 inputs: tests/interop/ tests/heap/
@@ -385,6 +397,12 @@ tests/par/run.sh
 tier: full
 inputs: tests/packages/ lib/
 tests/packages/run.sh
+
+@@ content-hash cache of clever c and clever check: hits, invalidation, cached = uncached output (SPEC-v3 §6.5)
+tier: full
+inputs: tests/buildcache/ Clever/Build/Cache.lean Clever/Hash/ Clever/Proof/DepKey.lean Main.lean
+weight: 400
+tests/buildcache/run.sh
 
 @@ trust reports, content hashes, legalization lemmas (SPEC-v3 §6)
 tier: full

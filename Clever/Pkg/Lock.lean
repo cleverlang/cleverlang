@@ -24,11 +24,15 @@ extern <symbol> pure=<b> models=<g|-> sig=(..): R                    every exter
 cap <class> models <model>                                           every capability class
 intrinsic <name>                                                     hardware intrinsics and
                                                                      primitive families used
-law <name> <proven|tested> <statement>                               its laws about used code
+law <name> <claimed|tested> <statement>                              its laws about used code
 ```
 
-`proven` means the law carries a proof, which `clever prove` checks (and `clever update
---review` re-runs); `tested` that it has none. `unsafe` blocks, comptime, macros, floats and
+`claimed` means the law carries a proof clause (`proof by ..`) that the lock has **not**
+checked: the lock is a pure function of the sources (hermetic, §8.5), so it cannot run the
+prover, and a proof clause is only a claim until `clever prove` (or `clever update --review`,
+which re-proves a new version's laws and refuses `--accept` when one fails) checks it.
+`tested` means the law has no proof clause. The lock never says `proven`: a false law with a
+`proof by lean: decide` clause would otherwise be recorded as proven (SPEC-v3 §8.4). `unsafe` blocks, comptime, macros, floats and
 `FastF32` (§8.4) are added by the streams that build them (§15).
 
 **Hashes.** A definition's code and spec hashes are the content hashes of §6.4
@@ -166,7 +170,7 @@ private def rawOpName : Core.SliceOp → Option String
 
 mutual
 private partial def unsafeBlocksE : Syntax.Expr → List Syntax.Expr
-  | .call _ "unsafe" [.mk _ none b@(.block ..)] => b :: unsafeBlocksE b
+  | .call _ "unsafe" [.mk _ none b@(.block ..) _] => b :: unsafeBlocksE b
   | .unary _ _ a | .field _ a _ | .tupleField _ a _ | .tryE _ a | .unwrap _ a | .isE _ a .. =>
     unsafeBlocksE a
   | .binary _ _ l r | .index _ l r | .elvis _ l r =>
@@ -186,6 +190,7 @@ private partial def unsafeBlocksE : Syntax.Expr → List Syntax.Expr
     unsafeBlocksE s ++ arms.flatMap (fun a => unsafeBlocksE a.body) ++
       (e.map unsafeBlocksE |>.getD [])
   | .block _ ss | .lambda _ _ ss => ss.flatMap unsafeBlocksS
+  | .arena _ b => unsafeBlocksE b
   | .arrayLit _ es | .tuple _ es | .strLit _ _ es => es.flatMap unsafeBlocksE
   | .arrayRepeat _ e _ => unsafeBlocksE e
   | .parReduce _ _ g _ srcs b =>
@@ -322,7 +327,8 @@ def surface (r : Resolved) (p : Program) : List (String × List Item) := Id.run 
   for l in p.laws do
     let some k := dep l.name | continue
     let text := ((r.lawText.find? (·.1 == l.name)).map (·.2)).getD ""
-    let st := if l.proof.isSome then "proven" else "tested"
+    -- a proof clause is a claim here: the lock does not run the prover (see above)
+    let st := if l.proof.isSome then "claimed" else "tested"
     let rest := s!"{st} {oneLine text}"
     items := items ++ [(k, { kind := "law", name := l.name, rest })]
   -- a module's public declaration under its public path (`Resolved.publicKeys`)

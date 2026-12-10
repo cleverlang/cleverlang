@@ -1629,6 +1629,14 @@ theorem Grows.legInst : (i : Inst) → Grows c (legInst i)
     unfold Legalize.legInst; dsimp only; grows [Grows.rd, Grows.rdOne, Grows.repOf, Grows.catOf, Grows.cond, Grows.cmpLV, Grows.writeBool,
       Grows.writeOne, Grows.writeTwo, Grows.pairBin, Grows.narrowBin, Grows.nativeBin, Grows.zextL,
       Grows.truncL, Grows.legAddr, Grows.countOf, Grows.bn, Grows.selL, Grows.boolToLimb]
+  | .arenaEnter d => by
+    unfold Legalize.legInst; dsimp only; grows [Grows.rd, Grows.rdOne, Grows.repOf, Grows.catOf, Grows.cond, Grows.cmpLV, Grows.writeBool,
+      Grows.writeOne, Grows.writeTwo, Grows.pairBin, Grows.narrowBin, Grows.nativeBin, Grows.zextL,
+      Grows.truncL, Grows.legAddr, Grows.countOf, Grows.bn, Grows.selL, Grows.boolToLimb]
+  | .arenaExit a => by
+    unfold Legalize.legInst; dsimp only; grows [Grows.rd, Grows.rdOne, Grows.repOf, Grows.catOf, Grows.cond, Grows.cmpLV, Grows.writeBool,
+      Grows.writeOne, Grows.writeTwo, Grows.pairBin, Grows.narrowBin, Grows.nativeBin, Grows.zextL,
+      Grows.truncL, Grows.legAddr, Grows.countOf, Grows.bn, Grows.selL, Grows.boolToLimb]
   | .block l body => by
     have := Grows.legInsts body
     unfold Legalize.legInst; dsimp only; grows [Grows.rd, Grows.rdOne, Grows.repOf, Grows.catOf, Grows.cond, Grows.cmpLV, Grows.writeBool,

@@ -421,6 +421,16 @@ partial def srcRootOf (dir : FilePath) : IO (Option (FilePath × String)) := do
   if ← (real / manifestFile).pathExists then return none
   up real [] 64
 
+/-- `--consensus` (SPEC-v3 §5.7): the build is consensus code, as if the program (the root
+package's entry file) declared `@consensus`. Set by `main` before any command runs; read by
+every load below, so `clever build` and the test runner see it as `clever c` does. -/
+initialize consensusBuild : IO.Ref Bool ← IO.mkRef false
+
+/-- `src` marked as consensus code (`markConsensus`) when the build is: `--consensus`, or
+`[build] consensus = true` in the root package's manifest (`manifest`, SPEC-v3 §8.2). -/
+def withConsensus (manifest : Bool) (src : String) : IO String := do
+  return if manifest || (← consensusBuild.get) then markConsensus src else src
+
 /-- Read the program rooted at `file`: the file itself when it uses no package, else the
 combined source of its build. `override` replaces dependency directories (update review). -/
 def loadSource (file : String) (override : List (String × FilePath) := []) : IO String := do
@@ -429,7 +439,7 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
   let h := headerOf text
   if h.pkg.isNone && h.imports.isEmpty then
     refuseTextual path text
-    return text
+    return ← withConsensus false text
   let dir0 := path.parent.getD "."
   match h.pkg with
   | some (_, name) =>
@@ -452,6 +462,7 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
     let pkgs ← collect dir m override
     let t1 ← IO.monoNanosNow
     let r ← combine path name (m.deps.map (·.name)) "file" pkgs entryMod
+    let r ← withConsensus m.consensus r
     if (← IO.getEnv "CLEVER_LOAD_TIMING") == some "1" then
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
     return r
@@ -472,6 +483,7 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
     let t1 ← IO.monoNanosNow
     let deps := m.deps.map (·.name) ++ (m.name.map ([·])).getD []
     let r ← combine path "" deps "file" pkgs
+    let r ← withConsensus m.consensus r
     if (← IO.getEnv "CLEVER_LOAD_TIMING") == some "1" then
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
     return r
@@ -489,6 +501,7 @@ def loadPackage (dir : FilePath) (override : List (String × FilePath) := []) :
     | throw (IO.userError s!"package `{name}` in {← display dir} has no .clvr file")
   let firstMod := (((pkgs.headD default).mods.find? (·.1 == first)).map (·.2)).getD ""
   let src ← combine first name (m.deps.map (·.name)) "package" pkgs firstMod
+  let src ← withConsensus m.consensus src
   return (src, m, pkgs)
 
 end Clever.Pkg

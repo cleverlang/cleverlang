@@ -211,6 +211,8 @@ inductive FI where
   | hfree (p : USize)
   /-- `hrealloc`: `fresh` means no old block (`p` is then unused). -/
   | hrealloc (d p sz : USize) (fresh : Bool)
+  | arenaEnter (d : USize)
+  | arenaExit (a : USize)
   -- checks: `ite c [trap r] []` (trap when `c ≠ 0`) or `ite c [] [trap r]` (`onZero`)
   | trapIf (c : FD) (onZero : Bool) (r : TrapReason)
   -- superinstructions (`peephole`): each stands for the instructions it replaces, which
@@ -624,6 +626,15 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
     let d ← dstOf dst
     emit (.hrealloc d.o ((fq.map (·.o)).getD fs.o) fs.o fq.isNone)
     wrote dst
+  | .arenaEnter dst =>
+    charge
+    let d ← dstOf dst
+    emit (.arenaEnter d.o)
+    wrote dst
+  | .arenaExit ca =>
+    charge
+    let fa ← opnd ca
+    emit (.arenaExit fa.o)
   | .block body =>
     charge
     let l ← newLabel
@@ -907,7 +918,7 @@ def heapRd (H : @& Heap) (x : UInt64) (n : UInt8) : UInt64 :=
 /-- Store the low `n ∈ {1, 2, 4, 8}` bytes of `v` at heap address `x` (after `heapOk`). -/
 def heapWr (H : Heap) (x : UInt64) (n : UInt8) (v : UInt64) : Heap :=
   match H with
-  | ⟨blocks, used⟩ =>
+  | ⟨blocks, used, ars, arOf⟩ =>
     let r := x - hbase
     let id := (r >>> 32).toNat
     let off := (r &&& 0xFFFFFFFF).toUSize
@@ -915,9 +926,9 @@ def heapWr (H : Heap) (x : UInt64) (n : UInt8) (v : UInt64) : Heap :=
       match blocks[id] with
       | some b =>
         let blocks := blocks.set id none
-        ⟨blocks.set! id (some (stRaw b off n v)), used⟩
-      | none => ⟨blocks, used⟩
-    else ⟨blocks, used⟩
+        ⟨blocks.set! id (some (stRaw b off n v)), used, ars, arOf⟩
+      | none => ⟨blocks, used, ars, arOf⟩
+    else ⟨blocks, used, ars, arOf⟩
 
 /-- `n` bytes at `x` (flat below the stack top, or inside one live heap block). -/
 def readBytes (B : @& ByteArray) (H : @& Heap) (x n sp : UInt64) : Option ByteArray :=
@@ -938,14 +949,14 @@ def writeBytes (B : ByteArray) (H : Heap) (x : UInt64) (bs : ByteArray) (sp roLo
   if x ≥ hbase then
     if heapOk H x n then
       match H with
-      | ⟨blocks, used⟩ =>
+      | ⟨blocks, used, ars, arOf⟩ =>
         let r := x - hbase
         let id := (r >>> 32).toNat
         match blocks[id]! with
         | some b =>
           let blocks := blocks.set! id none
           let o := (r &&& 0xFFFFFFFF).toNat
-          some (B, ⟨blocks.set! id (some (bs.copySlice 0 b o bs.size)), used⟩)
+          some (B, ⟨blocks.set! id (some (bs.copySlice 0 b o bs.size)), used, ars, arOf⟩)
         | none => none
     else none
   else if x < sp && n ≤ sp - x && (x + n ≤ roLo || roHi ≤ x) then
@@ -1480,6 +1491,13 @@ partial def go (C : Ctx) (frs : Array Frame) (fi : Nat) (f : FFunc) (pc bp : USi
         match H.realloc? (if fresh then none else some (rs R bp q).toNat) size with
         | some (H, a) => go C frs fi f (pc + 1) bp vbp (wr64 R (bp + d) a.toUInt64) V B H X sp fuel
         | none => .bail
+    | .arenaEnter d =>
+      let (H, a) := H.enterArena
+      go C frs fi f (pc + 1) bp vbp (wr64 R (bp + d) a.toUInt64) V B H X sp fuel
+    | .arenaExit q =>
+      match H.exitArena (rs R bp q).toNat with
+      | .ok H => go C frs fi f (pc + 1) bp vbp R V B H X sp fuel
+      | .error _ => .bail
     | .trapIf c z r =>
       if isTrueFD R bp c != z then
         let fuel := refund C frs fi pc fuel
@@ -1616,7 +1634,7 @@ def Engine.name : Engine → String
 private def sameBytes (a b : ByteArray) : Bool := a.data == b.data
 
 private def sameHeap (a b : Heap) : Bool :=
-  a.used == b.used && a.blocks.size == b.blocks.size &&
+  a.used == b.used && a.blocks.size == b.blocks.size && a.arenas.size == b.arenas.size &&
   (a.blocks.zip b.blocks).all fun
     | (some x, some y) => sameBytes x y
     | (none, none) => true

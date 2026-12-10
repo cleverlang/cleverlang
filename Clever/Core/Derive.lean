@@ -69,18 +69,36 @@ private def emitText (p : Pos) (k : Nat) (text : String) : List Stmt :=
   [.valDecl p n none (.bytesLit p (text.toUTF8.toList.map (·.toNat))),
    .expr p (.methodCall p (I p "out") "append$" [arg p (I p n)])]
 
-/-- Is a type written as a heap type (`Bytes`, `String`, `Buf`, `Map`, `Set`, or one holding
-them)? Encoding `T?` or `Result` of one reads it through a second reference (`share()`), since
-the field is borrowed in place and cannot be moved out of `this`. -/
-private partial def heapField : TypeExpr → Bool
-  | .named _ n => ["Bytes", "String"].contains n
-  | .app _ n as => ["Buf", "Map", "Set"].contains n || as.any heapField
-  | .array _ e _ | .optional _ e => heapField e
+/-- The built-in scalar types: never a heap value. -/
+private def scalarName (n : String) : Bool :=
+  ["Bool", "Unit", "Char", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128",
+   "F32", "F64", "FastF32"].contains n
+
+/-- May a type written in a field be a heap value (`Bytes`, `String`, `Buf`, `Map`, `Set`, or a
+record or enum of the program, which may hold them)? Encoding `T?` or `Result` of one reads it
+through a second reference (`share()`, a copy for a non-heap record), since the field is
+borrowed in place and cannot be moved out of `this`. The declaration's type parameters `tps`
+are not: an instance at a heap type shares the field in Mono (SPEC-v3 §2.13), and `share()` on
+a type parameter needs a bound. -/
+private partial def heapField (tps : List String) : TypeExpr → Bool
+  | .named _ n => !scalarName n && !tps.contains n
+  | .app _ n as =>
+    -- a generic record at an argument that names a type parameter (`Box<T>?`) is left to
+    -- Mono too
+    ["Buf", "Map", "Set"].contains n || !as.any (mentionsTp tps)
+  | .array _ e _ | .optional _ e => heapField tps e
   | _ => false
+where
+  mentionsTp (tps : List String) : TypeExpr → Bool
+    | .named _ n => tps.contains n
+    | .app _ _ as => as.any (mentionsTp tps)
+    | .array _ e _ | .optional _ e => mentionsTp tps e
+    | .tuple _ ts => ts.any (mentionsTp tps)
+    | _ => false
 
 /-- The statements appending the rendering of the value `e` (a field read) of type `t`;
 `k` keeps the names of the generated locals apart. -/
-private partial def showValue (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
+private partial def showValue (tps : List String) (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
     Except String (List Stmt) := do
   match t with
   | .named _ "Bytes" =>
@@ -91,7 +109,7 @@ private partial def showValue (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
     pure [.expr p (.call p "strFmtJson" [arg p (I p "out"), arg p (.field p e "utf8")])]
   | .array _ et _ =>
     let i := s!"show$i{k}"
-    let body ← showValue p (k * 10 + 3) (.index p e (I p i)) et
+    let body ← showValue tps p (k * 10 + 3) (.index p e (I p i)) et
     pure (emitText p (k * 10) "[" ++
       [Stmt.forRange p i (some (.named p "U64")) (.intLit p 0 (some .u64)) (.field p e "len")
         ([.expr p (.ifE p (.binary p .gt (I p i) (.intLit p 0 (some .u64)))
@@ -101,9 +119,9 @@ private partial def showValue (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
     let o := s!"show$o{k}"
     -- in the `then` branch of `o != null`, `o` is smart-cast to its payload (SPEC-v3 §1.2)
     let v := s!"show$v{k}"
-    let some_ ← showValue p (k * 10 + 3) (I p v) inner
+    let some_ ← showValue tps p (k * 10 + 3) (I p v) inner
     let some_ := Stmt.valDecl p v none (I p o) :: some_
-    let e := if heapField inner then .methodCall p e "share$" [] else e
+    let e := if heapField tps inner then .methodCall p e "share$" [] else e
     pure [.valDecl p o none e,
       .expr p (.ifE p (.binary p .ne (I p o) (.null p))
         (.block p (emitText p (k * 10 + 1) "Some(" ++ some_ ++ emitText p (k * 10 + 2) ")"))
@@ -114,13 +132,13 @@ private partial def showValue (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
   | t => errAt t.pos "not implemented yet: `@derive(Show)` of a field of this type"
 
 /-- `R(a, b)` from the fields `fs` read through `recv`. -/
-private def showFields (p : Pos) (k0 : Nat) (pre : String) (recv : String)
+private def showFields (tps : List String) (p : Pos) (k0 : Nat) (pre : String) (recv : String)
     (fs : List FieldDecl) : Except String (List Stmt) := do
   if fs.isEmpty then return emitText p k0 pre
   let mut out := emitText p k0 (pre ++ "(")
   for (f, k) in fs.zipIdx do
     if k > 0 then out := out ++ emitText p (k0 + 100 * (k + 1)) ", "
-    out := out ++ (← showValue p (k0 + 100 * (k + 1) + 1) (fld p recv f.name) f.ty)
+    out := out ++ (← showValue tps p (k0 + 100 * (k + 1) + 1) (fld p recv f.name) f.ty)
   pure (out ++ emitText p (k0 + 1) ")")
 
 private def showMethod (p : Pos) (body : List Stmt) : FunDecl :=
@@ -171,7 +189,7 @@ private def isBoolTy : TypeExpr → Bool
   | _ => false
 
 /-- The statements appending the encoding of `e` (of type `t`) to `out`. -/
-private partial def encValue (tr : String) (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
+private partial def encValue (tps : List String) (tr : String) (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) :
     Except String (List Stmt) := do
   match t with
   | .array _ (.named _ "U8") _ =>
@@ -180,29 +198,29 @@ private partial def encValue (tr : String) (p : Pos) (k : Nat) (e : Expr) (t : T
       pure [.expr p (.methodCall p (I p "out") "append$" [arg p e])]
     else
       let i := s!"cdc$i{k}"
-      let body ← encValue tr p (k * 10 + 1) (.index p e (I p i)) (.named p "U8")
+      let body ← encValue tps tr p (k * 10 + 1) (.index p e (I p i)) (.named p "U8")
       pure [.forRange p i (some (.named p "U64")) (.intLit p 0 (some .u64)) (lenE p (match t with
         | .array _ _ l => l | _ => .lit 0)) body]
   | .array _ et len =>
     let i := s!"cdc$i{k}"
-    let body ← encValue tr p (k * 10 + 1) (.index p e (I p i)) et
+    let body ← encValue tps tr p (k * 10 + 1) (.index p e (I p i)) et
     pure [.forRange p i (some (.named p "U64")) (.intLit p 0 (some .u64)) (lenE p len) body]
   | .optional _ inner =>
     let o := s!"cdc$o{k}"
     let v := s!"cdc$v{k}"
     let some_ ← if isBoolTy inner then
         pure [pushByte p (.ifE p (I p v) (u8Lit p 1) (some (u8Lit p 2)))]
-      else do pure (pushByte p (u8Lit p 1) :: (← encValue tr p (k * 10 + 1) (I p v) inner))
-    let e := if heapField inner then .methodCall p e "share$" [] else e
+      else do pure (pushByte p (u8Lit p 1) :: (← encValue tps tr p (k * 10 + 1) (I p v) inner))
+    let e := if heapField tps inner then .methodCall p e "share$" [] else e
     pure [.valDecl p o none e,
       .expr p (.ifE p (.binary p .ne (I p o) (.null p))
         (.block p (Stmt.valDecl p v none (I p o) :: some_))
         (some (.block p [pushByte p (u8Lit p 0)])))]
   | .app _ "Result" [a, b] =>
     let r := s!"cdc$r{k}"
-    let ok ← encValue tr p (k * 10 + 1) (.field p (I p r) "value") a
-    let er ← encValue tr p (k * 10 + 2) (.field p (I p r) "error") b
-    let e := if heapField a || heapField b then .methodCall p e "share$" [] else e
+    let ok ← encValue tps tr p (k * 10 + 1) (.field p (I p r) "value") a
+    let er ← encValue tps tr p (k * 10 + 2) (.field p (I p r) "error") b
+    let e := if heapField tps a || heapField tps b then .methodCall p e "share$" [] else e
     pure [.valDecl p r none e,
       .expr p (.whenS p (I p r)
         [.mk p [.isV p "Ok"] (.block p (pushByte p (u8Lit p 0) :: ok ++ [.expr p (.unitLit p)])),
@@ -403,7 +421,7 @@ private def keyBytes (n : String) : List Nat := ([34] ++ n.toUTF8.toList.map (·
 private def jsonKeyOpen (n : String) : List Nat := 123 :: keyBytes n
 
 /-- The statements appending the JSON of `e : t` to `out`. -/
-private partial def jsonEnc (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) : Except String (List Stmt) := do
+private partial def jsonEnc (tps : List String) (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) : Except String (List Stmt) := do
   match t with
   | .named _ "Bool" => pure [callS p "jsonPutBool" [outE p, e]]
   | .named _ "String" =>
@@ -418,15 +436,15 @@ private partial def jsonEnc (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) : Exce
   | .optional _ inner =>
     let o := s!"cdc$o{k}"
     let v := s!"cdc$v{k}"
-    let some_ ← jsonEnc p (k * 10 + 1) (I p v) inner
-    let e := if heapField inner then .methodCall p e "share$" [] else e
+    let some_ ← jsonEnc tps p (k * 10 + 1) (I p v) inner
+    let e := if heapField tps inner then .methodCall p e "share$" [] else e
     pure [.valDecl p o none e,
       .expr p (.ifE p (.binary p .ne (I p o) (.null p))
         (.block p (Stmt.valDecl p v none (I p o) :: some_ ++ [.expr p (.unitLit p)]))
         (some (.block p [callS p "jsonPutNull" [outE p]])))]
   | .array _ et len =>
     let i := s!"cdc$i{k}"
-    let body ← jsonEnc p (k * 10 + 1) (.index p e (I p i)) et
+    let body ← jsonEnc tps p (k * 10 + 1) (.index p e (I p i)) et
     let comma : Stmt := .expr p (.ifE p (.binary p .gt (I p i) (u64Lit p 0))
       (.block p [pushByte p (u8Lit p 44)]) none)
     pure ([pushByte p (u8Lit p 91),
@@ -434,7 +452,7 @@ private partial def jsonEnc (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) : Exce
       pushByte p (u8Lit p 93)])
   | .app _ "Buf" [et] =>
     let i := s!"cdc$i{k}"
-    let body ← jsonEnc p (k * 10 + 1) (.index p e (I p i)) et
+    let body ← jsonEnc tps p (k * 10 + 1) (.index p e (I p i)) et
     let comma : Stmt := .expr p (.ifE p (.binary p .gt (I p i) (u64Lit p 0))
       (.block p [pushByte p (u8Lit p 44)]) none)
     pure ([pushByte p (u8Lit p 91),
@@ -555,6 +573,7 @@ private partial def jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String)
 
 def deriveJsonData (p : Pos) (d : DataDecl) : Except String Decl := do
   let tr := "Codec<Json>"
+  let tps := d.tparams.map (·.2)
   if d.isValue && !d.requires.isEmpty then
     errAt p s!"not implemented yet: `@derive({tr})` on a value class with `requires` (its decoder must check the invariant without trapping, SPEC-v3 §3.6)"
   let mut enc : List Stmt := [pushByte p (u8Lit p 123)]
@@ -565,7 +584,7 @@ def deriveJsonData (p : Pos) (d : DataDecl) : Except String Decl := do
       enc := enc ++ [pushByte p (u8Lit p 44)]
       dec := dec ++ [advance p "jsonExpect" [u8Lit p 44]]
     enc := enc ++ [.valDecl p s!"cdc$k{k}" none key, callS p "jsonPutRaw" [outE p, I p s!"cdc$k{k}"]] ++
-      (← jsonEnc p (k + 1) (fld p "this" f.name) f.ty)
+      (← jsonEnc tps p (k + 1) (fld p "this" f.name) f.ty)
     dec := dec ++ [.valDecl p s!"cdc$k{k}" none key, advance p "jsonExpectRaw" [I p s!"cdc$k{k}"]] ++
       (← jsonDec p (k + 1) f.ty s!"cdc$x{k}")
   enc := enc ++ [pushByte p (u8Lit p 125)]
@@ -678,12 +697,13 @@ def isCodec (tr : String) : Bool := tr.startsWith "Codec<"
 
 def deriveCodecData (p : Pos) (tr : String) (d : DataDecl) : Except String Decl := do
   if tr == "Codec<Json>" then return ← deriveJsonData p d
+  let tps := d.tparams.map (·.2)
   if d.isValue && !d.requires.isEmpty then
     errAt p s!"not implemented yet: `@derive({tr})` on a value class with `requires` (its decoder must check the invariant without trapping, SPEC-v3 §3.6)"
   let mut enc : List Stmt := []
   let mut dec : List Stmt := []
   for (f, k) in d.fields.zipIdx do
-    enc := enc ++ (← encValue tr p (k + 1) (fld p "this" f.name) f.ty)
+    enc := enc ++ (← encValue tps tr p (k + 1) (fld p "this" f.name) f.ty)
     dec := dec ++ (← decValue tr p (k + 1) f.ty s!"cdc$x{k}")
   let v : Expr := .call p d.name (d.fields.zipIdx.map fun (_, k) => arg p (I p s!"cdc$x{k}"))
   pure (codecImpl p tr d.name d.tparams enc (dec ++ [.expr p (okDecoded p v)]))
@@ -740,6 +760,7 @@ def deriveData (d : DataDecl) : Except String (List Decl) := do
   pure ds.flatten
 where
   deriveData1 (d : DataDecl) (fs : List String) (p : Pos) (tr : String) : Except String Decl := do
+    let tps := d.tparams.map (·.2)
     checkFloatFields p tr s!"`{d.name}`" (d.fields.map fun f => (f.name, f.ty))
     let head := headOf p d.name d.tparams
     match tr with
@@ -750,7 +771,7 @@ where
       pure (implOf p "Ord" d.name d.tparams
         (method p "compare" head (.named p "Ordering") (.block p (lexCompare p "this" "other" fs 0))))
     | "Show" =>
-      pure (implOf p "Show" d.name d.tparams (showMethod p (← showFields p 0 d.name "this" d.fields)))
+      pure (implOf p "Show" d.name d.tparams (showMethod p (← showFields tps p 0 d.name "this" d.fields)))
     | "Hash" =>
       pure (implOf p "Hash" d.name d.tparams (hashMethod p (hashFieldStmts p "this" d.fields)))
     | "Codec" =>
@@ -761,6 +782,7 @@ where
 
 def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
   let en := d.name
+  let tps := d.tparams.map (·.2)
   let ds ← d.derives.mapM fun (p, tr) => do
     checkFloatFields p tr s!"`{en}`" (d.variants.flatMap fun v => v.fields.map fun f => (f.name, f.ty))
     let head := headOf p en d.tparams
@@ -801,7 +823,7 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
       -- `E.V` or `E.V(a, b)`, the variant's fields read under the smart cast
       let mut arms : List WhenSArm := []
       for (v, k) in d.variants.zipIdx do
-        let ss ← showFields p (k * 100000) s!"{en}.{v.name}" "this" v.fields
+        let ss ← showFields tps p (k * 100000) s!"{en}.{v.name}" "this" v.fields
         arms := arms ++ [WhenSArm.mk p [pat p en v] (.block p (ss ++ [.expr p (.unitLit p)]))]
       let body : List Stmt := [.expr p (.whenS p (I p "this") arms none)]
       pure [implOf p "Show" en d.tparams (showMethod p body)]
@@ -844,7 +866,7 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
           let mut es : List Stmt := [pushByte p (u8Lit p x)]
           let mut ds : List Stmt := []
           for (f, j) in v.fields.zipIdx do
-            es := es ++ (← encValue tr p ((k + 1) * 1000 + j + 1) (fld p "this" f.name) f.ty)
+            es := es ++ (← encValue tps tr p ((k + 1) * 1000 + j + 1) (fld p "this" f.name) f.ty)
             ds := ds ++ (← decValue tr p ((k + 1) * 1000 + j + 1) f.ty s!"cdc$x{k}_{j}" rec? sameHead)
           encArms := encArms ++ [WhenSArm.mk p [pat p en v] (.block p (es ++ [.expr p (.unitLit p)]))]
           let val : Expr := if v.fields.isEmpty then .field p (I p en) v.name
@@ -936,6 +958,22 @@ private def withEqLaws (lawful : List String) (n : String) : Decl → Decl
         (i.pos, l, "lean: clever_eq_laws", i.pos) }
     else .impl i
   | d => d
+
+/-- Each declaration that derives traits, with what `run` adds after it (`clever expand
+--derive`, SPEC-v3 §3.6). -/
+def derivedDecls (prog : Program) : Except String (List (Decl × List Decl)) := do
+  let lawful := lawfulEq prog
+  let mut out : Array (Decl × List Decl) := #[]
+  for d in prog.decls do
+    match d with
+    | .data dd =>
+      unless dd.derives.isEmpty do
+        out := out.push (d, (← deriveData dd).map (withEqLaws lawful dd.name))
+    | .enum ed =>
+      unless ed.derives.isEmpty do
+        out := out.push (d, (← deriveEnum ed).map (withEqLaws lawful ed.name))
+    | _ => pure ()
+  return out.toList
 
 /-- Add the derived impls after each deriving declaration. -/
 def run (prog : Program) : Except String Program := do

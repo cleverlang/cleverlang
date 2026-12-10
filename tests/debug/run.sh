@@ -20,6 +20,15 @@ fail() { echo "debug: $*"; exit 1; }
 grep -q "^#line 6 \".*sum.clvr\"$" "$out/sum.c" || fail "no #line 6 in the C of clever c -g"
 echo "ok   clever c -g: #line directives"
 
+# an expression body and a block's tail value have their own lines: the overflow checks of
+# `sq`, of the `val` in `ratio` and of `narrow` are under `#line 5`, `8` and `12`, the
+# division trap of `ratio`'s tail under `#line 9`
+"$C" c -g tests/debug/expr.clvr -o "$out/expr.c"
+traplines() { awk -v r="$1" '/^#line /{l=$2} index($0, r) && /__builtin_trap/{printf "%s ", l}' "$out/expr.c"; }
+[[ $(traplines "/* overflow */") == "5 8 12 " ]] || fail "the overflow traps of expr.clvr are at '$(traplines "/* overflow */")', want '5 8 12 '"
+[[ $(traplines "/* division by zero */") == "9 " ]] || fail "the division trap of expr.clvr is at '$(traplines "/* division by zero */")', want '9 '"
+echo "ok   clever c -g: #line for expression bodies and tail values"
+
 "$C" c -g tests/debug/sum.clvr --exe -o "$out/sum"
 "$C" c -g tests/debug/trap.clvr --exe -o "$out/trap"
 want=$("$C" run tests/debug/sum.clvr main </dev/null)

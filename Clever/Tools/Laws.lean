@@ -112,8 +112,8 @@ partial def term (e : Expr) (ctx : Nat := 0) : String :=
 
 partial def argText (a : Arg) : String :=
   match a with
-  | .mk _ (some n) v => s!"{n} = {term v}"
-  | .mk _ none v => term v
+  | .mk _ (some n) v _ => s!"{n} = {term v}"
+  | .mk _ none v _ => term v
 end
 
 /-- `e` without its widening conversions (`x.toU128()` → `x`), and the widest width

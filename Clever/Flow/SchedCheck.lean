@@ -197,6 +197,8 @@ def info (env : Env) : Inst → Info
   | .halloc d n _ => { reads := opLocals n, writes := #[d], barrier := true, trapper := true,
                        ordered := true }
   | .hfree p => { reads := opLocals p, barrier := true, ordered := true }
+  | .arenaEnter d => { writes := #[d], barrier := true, ordered := true }
+  | .arenaExit a => { reads := opLocals a, barrier := true, ordered := true }
   | .hrealloc d p n => { reads := (p.map opLocals).getD #[] ++ opLocals n, writes := #[d], barrier := true,
                          trapper := true, ordered := true }
   | .trap .. => { trapper := true, ordered := true }
@@ -414,6 +416,8 @@ def Inst.eqb : Inst → Inst → Bool
   | .ret vs, .ret vs' => decide (vs = vs')
   | .halloc d n a, .halloc d' n' a' => decide (d = d' ∧ n = n' ∧ a = a')
   | .hfree p, .hfree p' => decide (p = p')
+  | .arenaEnter d, .arenaEnter d' => decide (d = d')
+  | .arenaExit a, .arenaExit a' => decide (a = a')
   | .hrealloc d p n, .hrealloc d' p' n' => decide (d = d' ∧ p = p' ∧ n = n')
   | _, _ => false
 

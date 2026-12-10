@@ -55,6 +55,8 @@ partial def rename (id : LocalId → LocalId) (label : String → String)
   | .halloc d n a => .halloc (id d) (op n) a
   | .hfree p => .hfree (op p)
   | .hrealloc d p n => .hrealloc (id d) (p.map op) (op n)
+  | .arenaEnter d => .arenaEnter (id d)
+  | .arenaExit a => .arenaExit (op a)
   | .call k ds f vs => .call k (ds.map id) f (vs.map op)
   | .block l b => .block (label l) (rename id label b)
   | .loop l b => .loop (label l) (rename id label b)
@@ -639,6 +641,8 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
     | .halloc d n a => emitted := [.halloc d (op n) a]; set (forget s [d])
     | .hfree p => emitted := [.hfree (op p)]
     | .hrealloc d p n => emitted := [.hrealloc d (p.map op) (op n)]; set (forget s [d])
+    | .arenaEnter d => set (forget s [d])
+    | .arenaExit a => emitted := [.arenaExit (op a)]
     | .select d ty c a b =>
       let c := op c
       if let .imm _ n := c then
@@ -793,7 +797,7 @@ partial def accessesAll (isPtr : Operand → Bool) (size : Std.HashMap LocalId N
     | .copyBytes a b n => badAddr a; badAddr b; bad n
     | .fillBytes a b n => badAddr a; bad b; bad n
     | .halloc _ n _ => bad n
-    | .hfree p => bad p
+    | .hfree p | .arenaExit p => bad p
     | .hrealloc _ p n => bad n; if let some p := p then bad p
     | .par _ c n => bad c; bad n
     | .assume c _ => bad c
@@ -950,7 +954,7 @@ def ptrUses (i : Inst) : List (Operand × PUse) :=
   | .copyBytes a b n => ad a true ++ ad b ++ o [n]
   | .fillBytes a b n => ad a true ++ o [b, n]
   | .halloc _ n _ => o [n]
-  | .hfree p => o [p]
+  | .hfree p | .arenaExit p => o [p]
   | .hrealloc _ p n => o (n :: p.toList)
   | .call .direct _ f vs => vs.zipIdx.map fun (v, k) => (v, .arg f k)
   | .call .extern _ _ vs | .ret vs | .prim _ _ vs => o vs

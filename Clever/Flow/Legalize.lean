@@ -269,6 +269,8 @@ where
       unless (← dstTy d) == .ptr do vfail "halloc: dst not ptr"
       unless al ≥ 1 && al ≤ 16 do vfail "halloc: alignment must be 1..16"
     | .hfree p => expectTy p .ptr "hfree operand"
+    | .arenaEnter d => unless (← dstTy d) == .bv .w32 do vfail "arenaEnter: dst not bv 32"
+    | .arenaExit a => expectTy a (.bv .w32) "arenaExit operand"
     | .hrealloc d p n =>
       if let some p := p then expectTy p .ptr "hrealloc operand"
       expectTy n (.bv e.countW) "hrealloc size"
@@ -1011,6 +1013,12 @@ def legInst (i : Inst) : LM Unit := do
   | .hfree p =>
     let .ptr x ← rd p | lfail "hfree: operand is not a pointer"
     emitL (.hfree x)
+  | .arenaEnter dst =>
+    let .one d _ ← repOf dst | lfail "arenaEnter: dst"
+    emitL (.arenaEnter d)
+  | .arenaExit a =>
+    let (a', _) ← rdOne a
+    emitL (.arenaExit a')
   | .hrealloc dst p n =>
     let .ptr d ← repOf dst | lfail "hrealloc: dst"
     let p' ← match p with

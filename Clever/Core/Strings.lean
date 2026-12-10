@@ -22,7 +22,12 @@ namespace Clever.Core.Strings
 partial def eraseTy : Ty → Ty
   -- a wide map (SPEC-v3 §2.13) is its record
   | .adt "std$Map" [k, v] =>
-    if MapGen.wide (MapGen.tyText v) then .record (MapGen.wideRec (toString k) (MapGen.tyText v))
+    -- an ordered map (§2.2) is its record too
+    if MapGen.ordKey (MapGen.tyText k) then .record (MapGen.ordRec (MapGen.tyText k) (some (MapGen.tyText v)))
+    else if MapGen.wide (MapGen.tyText v) then .record (MapGen.wideRec (toString k) (MapGen.tyText v))
+    else .buf .u8
+  | .adt "std$Set" [k] =>
+    if MapGen.ordKey (MapGen.tyText k) then .record (MapGen.ordRec (MapGen.tyText k) none)
     else .buf .u8
   | .str | .adt "std$Set" _ => .buf .u8
   | .array e n => .array (eraseTy e) n

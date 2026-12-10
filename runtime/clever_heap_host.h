@@ -27,6 +27,11 @@
  * A real allocation failure below the limit is a runtime abort (an undersized host), never a
  * trap.
  *
+ * Arenas (SPEC-v3 §2.6, CLV_HEAP_ARENAS, runtime/clever_arena.h printed before this file) work
+ * as in clever_heap.h: arena blocks are counted here, live in the arena's chunks (from the free
+ * lists, the host, or malloc; never on the live list) and are left alone by `hfree`;
+ * `clv_reset` calls `clv_arena_reset` before `clv_heap_reset`.
+ *
  * `clv_hrealloc(p, size)` (`Inst.hrealloc`) is the one of clever_heap.h: the block resized,
  * its new bytes unspecified (0xA5 under `-DCLEVER_HEAP_POISON`), counted and trapping
  * exactly as `halloc(size)` then `hfree(p)`; `p = 0` is a fresh block, nothing cleared. The
@@ -143,11 +148,17 @@ static __attribute__((unused)) uint8_t *clv_halloc(uint64_t size, uint32_t align
   if (!clv_heap_cost_checked(size, &cost) || cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used)
     CLV_HEAP_OOM();
   clv_heap_used += cost;
+#ifdef CLV_HEAP_ARENAS
+  if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 1);
+#endif
   return clv_wblock(size, align, 1);
 }
 
 static __attribute__((unused)) void clv_hfree(uint8_t *p) {
   if (!p) return;
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) return;
+#endif
   unsigned k = clv_u32_ld(p - 16);
   uint32_t off = clv_u32_ld(p - 12);
   uint64_t size;
@@ -164,8 +175,17 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
     CLV_HEAP_OOM();
   if (!p) {
     clv_heap_used += cost;
+#ifdef CLV_HEAP_ARENAS
+    if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 0);
+#endif
     return clv_wblock(size, 16u, 0);
   }
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) {
+    clv_heap_used += cost;
+    return clv_arena_realloc(p, size, cost);
+  }
+#endif
   unsigned k = clv_u32_ld(p - 16);
   uint32_t off = clv_u32_ld(p - 12);
   uint64_t old;
@@ -185,6 +205,17 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
   clv_heap_free[k] = blk;
   return n;
 }
+
+#ifdef CLV_HEAP_ARENAS
+static uint8_t *clv_arena_chunk_new(uint64_t n) { return clv_wblock(n, 16u, 0); }
+static void clv_arena_chunk_del(uint8_t *c) {
+  unsigned k = clv_u32_ld(c - 16);
+  uint8_t *blk = c - clv_u32_ld(c - 12);
+  clv_ptr_st(blk + 16, clv_heap_free[k]);
+  clv_heap_free[k] = blk;
+}
+static void clv_heap_uncharge(uint64_t c) { clv_heap_used -= c; }
+#endif
 
 static __attribute__((unused)) void clv_heap_reset(void) {
   for (unsigned k = 0; k < 32; k++) clv_heap_free[k] = 0;
@@ -308,6 +339,9 @@ static __attribute__((unused)) uint8_t *clv_halloc(uint64_t size, uint32_t align
   }
   clv_heap_used += cost;
   clv_heap_unlock();
+#ifdef CLV_HEAP_ARENAS
+  if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 1);
+#endif
   uint8_t *hdr;
   uint8_t *p = clv_host_alloc_raw(size, align, 1, &hdr);
   clv_heap_lock();
@@ -318,6 +352,9 @@ static __attribute__((unused)) uint8_t *clv_halloc(uint64_t size, uint32_t align
 
 static __attribute__((unused)) void clv_hfree(uint8_t *p) {
   if (!p) return;
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) return;
+#endif
   uint8_t *hdr = p - 32;
   uint64_t size, meta;
   __builtin_memcpy(&size, hdr, 8);
@@ -341,6 +378,9 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
     }
     clv_heap_used += cost;
     clv_heap_unlock();
+#ifdef CLV_HEAP_ARENAS
+    if (CLV_ARENA_OPEN) return clv_arena_alloc(size, cost, 0);
+#endif
     uint8_t *hdr;
     uint8_t *np = clv_host_alloc_raw(size, 16u, 0, &hdr);
     clv_heap_lock();
@@ -349,6 +389,18 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
     CLV_POISON(np, size);
     return np;
   }
+#ifdef CLV_HEAP_ARENAS
+  if (clv_arena_owns(p)) {
+    clv_heap_lock();
+    if (cost > (uint64_t)CLV_HEAP_LIMIT - clv_heap_used) {
+      clv_heap_unlock();
+      CLV_HEAP_OOM();
+    }
+    clv_heap_used += cost;
+    clv_heap_unlock();
+    return clv_arena_realloc(p, size, cost);
+  }
+#endif
   uint8_t *hdr = p - 32;
   uint64_t old, meta;
   __builtin_memcpy(&old, hdr, 8);
@@ -387,6 +439,20 @@ static __attribute__((unused)) uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) 
   if (size > old) CLV_POISON(nr + 32 + old, size - old);
   return nr + 32;
 }
+
+#ifdef CLV_HEAP_ARENAS
+static uint8_t *clv_arena_chunk_new(uint64_t n) {
+  uint8_t *c = clv_raw_alloc(n, 0);
+  if (!c) __builtin_trap();  /* a real allocation failure below the limit: undersized host */
+  return c;
+}
+static void clv_arena_chunk_del(uint8_t *c) { clv_raw_free(c); }
+static void clv_heap_uncharge(uint64_t c) {
+  clv_heap_lock();
+  clv_heap_used -= c;
+  clv_heap_unlock();
+}
+#endif
 
 static __attribute__((unused)) void clv_heap_reset(void) {
   clv_heap_lock();

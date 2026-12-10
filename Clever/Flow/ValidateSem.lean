@@ -742,7 +742,7 @@ theorem dropGI_none : ∀ (i : Inst), dropGI (fun _ => false) i = i
   | .bin .. | .not .. | .zext .. | .trunc .. | .sext .. | .select .. | .mov .. | .alloca ..
   | .dataAddr .. | .addr .. | .load .. | .store .. | .memcpy .. | .memset .. | .prim ..
   | .vload .. | .vstore .. | .assume .. | .par .. | .copyBytes .. | .fillBytes .. | .call ..
-  | .trap .. | .halloc .. | .hfree .. | .hrealloc .. | .br .. | .brIf .. | .ret .. => by
+  | .trap .. | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. | .br .. | .brIf .. | .ret .. => by
     unfold dropGI; rfl
 
 /-- Ruling out no guard changes nothing. -/

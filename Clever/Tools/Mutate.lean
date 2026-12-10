@@ -175,6 +175,7 @@ partial def mutExpr (e : Expr) : List (Change × Expr) :=
   | .parReduce p g gr idx srcs b => (mutExpr b).map fun (c, b') => (c, .parReduce p g gr idx srcs b')
   | .bufCons p t m args => (mutArgs args).map fun (c, as) => (c, .bufCons p t m as)
   | .lambda p ps ss => (mutStmts ss).map fun (c, ss') => (c, .lambda p ps ss')
+  | .arena p b => (mutExpr b).map fun (c, b') => (c, .arena p b')
 
 /-- The argument lists with two neighbouring positional arguments swapped. -/
 partial def swapArgs (args : List Arg) : List (List Arg) :=
@@ -186,7 +187,7 @@ partial def swapArgs (args : List Arg) : List (List Arg) :=
     else none
 
 partial def mutArgs (args : List Arg) : List (Change × List Arg) :=
-  oneOf args fun (a : Arg) => (mutExpr a.value).map fun (c, v) => (c, Arg.mk a.pos a.name v)
+  oneOf args fun (a : Arg) => (mutExpr a.value).map fun (c, v) => (c, Arg.mk a.pos a.name v a.trailing)
 
 partial def mutLValue : LValue → List (Change × LValue)
   | .var .. => []

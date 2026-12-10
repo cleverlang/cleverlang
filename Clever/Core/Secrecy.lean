@@ -415,6 +415,8 @@ partial def exprCore (e : Expr) : M (Expr × Labels) := do
         reject "no leak by typing" "secret memory copied into a Buf (its elements are public)"
       pure (e', .pub)
     | .bufNew | .bufLit _ | .bufShare => pure (e', .pub)
+    -- `arena { body }` (SPEC-v3 §2.6): the body's value and label
+    | .arena => pure (e', al 0)
     -- unsafe code (SPEC-v3 §11.4): no secret address, offset or size; what is loaded is
     -- public (raw memory carries no labels), a stored value must be public
     | .rawAlloc | .rawFree | .rawLoad | .rawStore | .rawOffset =>

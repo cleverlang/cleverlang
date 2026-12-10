@@ -1744,7 +1744,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
     liftM (m := Except String) (profileErr fc.pos fc.what s!"`Vec` values cannot be used on the GPU (in `{fc.fname}`)")
   | .par .. =>
     liftM (m := Except String) (profileErr fc.pos fc.what s!"a `par for` cannot run inside a GPU kernel (in `{fc.fname}`)")
-  | .halloc .. | .hfree .. | .hrealloc .. =>
+  | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. =>
     liftM (m := Except String) (profileErr fc.pos fc.what s!"heap allocation cannot happen inside a GPU kernel (in `{fc.fname}`)")
   | .assume .. => pure ()
   | .call .extern dsts callee args => do

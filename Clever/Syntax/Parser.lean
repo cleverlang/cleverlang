@@ -687,7 +687,7 @@ partial def trailingLambda (args : List Arg) : P (List Arg) := do
   let t ← peek
   if t.tok != .lbrace || (← get).noTrailing then return args
   let l ← parseLambda
-  return args ++ [.mk t.pos none l]
+  return args ++ [.mk t.pos none l true]
 
 /-- At a `{`: the parameters of a lambda `{ x, y -> ..`, and the index after its `->`. -/
 partial def lambdaHeader? : P (Option (Nat × List (Pos × String))) := do
@@ -819,6 +819,11 @@ partial def parsePrimary : P Expr := do
   | .kw .break => bump_; return .block t.pos [.brk t.pos]
   | .ident n =>
     bump_
+    -- `arena { .. }` (SPEC-v3 §2.6): `arena` is contextual, a keyword only before `{` (so
+    -- `arena` stays usable as a name; a function called `arena` cannot take a trailing lambda)
+    if n == "arena" && (← peekTok) == .lbrace then
+      let (bp, ss) ← parseBlock
+      return .arena t.pos (.block bp ss)
     if n == "Vec" && (← peekTok) == .lt then
       -- `Vec<T, N>(lanes)` / `Vec<T, N>.method(args)` (v1 §7); `Vec` is a reserved type name
       bump_
@@ -865,11 +870,15 @@ partial def parsePrimary : P Expr := do
           let close ← peek
           if close.tok != .gt then failAt close.pos "not type arguments"
           bump_
-          if (← peekTok) != .lparen then failAt close.pos "not type arguments"
+          let nx ← peekTok
+          unless nx == .lparen || (nx == .lbrace && !(← get).noTrailing) do
+            failAt close.pos "not type arguments"
           pure (some tas.toList)
         catch _ => pure none
       match tyArgs? with
-      | some tas => return .tyCall t.pos n tas (← trailingLambda (← parseArgs))
+      | some tas =>
+        let args ← if (← peekTok) == .lparen then parseArgs else pure []
+        return .tyCall t.pos n tas (← trailingLambda args)
       | none => set saved
     return .ident t.pos n
   | .lparen =>
@@ -1471,12 +1480,50 @@ def parseTraitRef (what : String) : P (Pos × String) := do
   expectCloseAngle s!"`>` to close `{n}<..>`"
   return (p, s!"{n}<{", ".intercalate args}>")
 
+/-- Merge trait bound lists by type parameter name, preserving trait order without duplicates. -/
+def mergeBounds (base extra : List (String × List String)) : List (String × List String) :=
+  extra.foldl (fun acc (v, bs) =>
+    if acc.any (·.1 == v) then
+      acc.map fun (k, cur) => if k == v then (k, (cur ++ bs).eraseDups) else (k, cur)
+    else acc ++ [(v, bs.eraseDups)]) base
+
+/-- Optional `where T: Tr1 + Tr2, U: Codec<Scale>` clause after a `fun` or `impl` header
+(SPEC-v3 §3.2). -/
+def parseWhereBounds (tparams : List (Pos × String)) (what : String) :
+    P (List (String × List String)) := do
+  let (wt, wk) ← peekPastNl
+  unless wt.tok == .ident "where" do return []
+  jumpTo (wk + 1)
+  skipNls
+  let mut out : List (String × List String) := []
+  repeat
+    let (tp, tn) ← expectIdent "a type parameter name after `where`"
+    unless tparams.any (·.2 == tn) do
+      failAt tp s!"unknown type parameter `{tn}` in `where` clause of {what}"
+    expect_ .colon s!"`:` and a trait bound after `{tn}` in `where` clause"
+    let mut bs : List String := [(← parseTraitRef "a trait name after `:`").2]
+    while (← peekTok) == .plus do
+      bump_
+      bs := bs ++ [(← parseTraitRef "a trait name after `+`").2]
+    out := mergeBounds out [(tn, bs)]
+    let (nt, nk) ← peekPastNl
+    if nt.tok == .comma then
+      jumpTo (nk + 1)
+      skipNls
+      let s ← get
+      let nextIsBound := match (tokAt s s.i).tok, (tokAt s (s.i + 1)).tok with
+        | .ident _, .colon => true
+        | _, _ => false
+      unless nextIsBound do break
+    else break
+  return out
+
 /-- `fun name(params)[: T] contract* body` (`fun` not yet consumed; `start` = first keyword).
 Contract clauses (`requires e`, `ensures e [proof by ...]`, v1 §6) sit between the signature
 and the body, one per line. -/
 def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
     (recv : Option String := none) (inTrait : Bool := false)
-    (implRecvTy : Option TypeExpr := none) : P FunDecl := do
+    (implRecvTy : Option TypeExpr := none) (implTps : List (Pos × String) := []) : P FunDecl := do
   let after := if isExport then "after `export`" else if isExtern then "after `extern`"
     else if isInline then "after `inline`" else ""
   expect_ (.kw .fun) s!"`fun` {after}"
@@ -1531,6 +1578,9 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       let (gp, g) ← expectIdent "the name of the model function after `models`"
       pure (some (gp, g))
     else pure none
+  -- `where T: Codec<Scale>` after the signature (SPEC-v3 §3.2)
+  let whereBs ← parseWhereBounds (implTps ++ tparams) s!"`{name}`"
+  bounds := mergeBounds bounds whereBs
   let mut reqs : Array (Pos × Expr) := #[]
   let mut enss : Array EnsuresDecl := #[]
   let mut existsProof : Option (Pos × String) := none
@@ -1647,7 +1697,7 @@ def parseInherentImplMethod (headName : String) (headTy : TypeExpr)
     failAt n.pos s!"expected `fun` or `{"}"}` in `impl {headName}`, got {n.tok.describe}"
   unless (← peekTok) == .kw .fun do
     failAt (← peek).pos s!"expected `fun` in `impl {headName}`, got {(← peekTok).describe}"
-  let f ← withNl false (parseFun n.pos false false isInline (some headName) false (some headTy))
+  let f ← withNl false (parseFun n.pos false false isInline (some headName) false (some headTy) implTps)
   if isOperator then
     if ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128", "Vec"].contains headName then
       failAt f.pos s!"no operator may be declared for the built-in type `{headName}` (SPEC-v3 §3.4)"
@@ -1660,7 +1710,7 @@ def parseInherentImplMethod (headName : String) (headTy : TypeExpr)
   return { f with
     name := headName ++ "$" ++ f.name,
     tparams := implTps ++ f.tparams,
-    bounds := implBounds ++ f.bounds,
+    bounds := mergeBounds implBounds f.bounds,
     isPartial := f.isPartial || isPartial,
     isUnsafe := f.isUnsafe || isUnsafe,
     isSuspend := f.isSuspend || isSuspend,
@@ -1715,11 +1765,13 @@ def parseData : P DataDecl := do
   let members ← if (← peekTok) == .lbrace then parseMembers name else pure []
   return { pos := t.pos, name, fields, tparams, delegates, members }
 
-/-- `value class Name(val v: T) [requires e]* [{ member* }]` (SPEC-v3 §1.1), at `value`. -/
+/-- `value class Name[<T, ..>](val v: T) [requires e]* [{ member* }]` (SPEC-v3 §1.1, §3.2),
+at `value`. -/
 def parseValueClass : P DataDecl := do
   let t ← bump
   bump_ -- `class`
   let (_, name) ← expectIdent "a class name after `value class`"
+  let tparams ← parseTypeParams
   expect_ .lparen s!"`(` and the field of `value class {name}` (`value class {name}(val v: T)`)"
   let fields ← withNl true (commaList .rparen parseField)
   unless fields.length == 1 do
@@ -1734,7 +1786,7 @@ def parseValueClass : P DataDecl := do
     reqs := reqs.push (c.pos, ← withoutTrailing parseExpr)
   let (b, k) ← peekPastNl
   let members ← if b.tok == .lbrace then do jumpTo k; parseMembers name else pure []
-  return { pos := t.pos, name, fields, isValue := true, requires := reqs.toList, members }
+  return { pos := t.pos, name, fields, tparams, isValue := true, requires := reqs.toList, members }
 
 /-- `enum Name[: Repr] { V1, V2(val f: T), V3 = 4, ... }` (SPEC-v3 §1.1). -/
 def parseEnum : P EnumDecl := do
@@ -1952,7 +2004,7 @@ partial def parseDecl : P Decl := do
     let inherent? : Option TypeExpr ← try
         let ty ← parseType
         let (nx, _) ← peekPastNl
-        if nx.tok == .lbrace then pure (some ty) else pure none
+        if nx.tok == .lbrace || nx.tok == .ident "where" then pure (some ty) else pure none
       catch _ => pure none
     if let some head := inherent? then
       let headName ← match head with
@@ -1963,6 +2015,8 @@ partial def parseDecl : P Decl := do
         | .app _ h _ => pure h
         | .array _ _ _ => pure "Array"
         | _ => failAt head.pos "expected a type name (such as `Ui`, `Box<T>`, or `Array<U8, 32>`) in `impl`"
+      let whereBs ← parseWhereBounds tps s!"`impl {headName}`"
+      bounds := mergeBounds bounds whereBs
       skipNls
       let ob ← expect .lbrace s!"`{"{"}` and the methods of `impl {headName}`"
       let ms ← withNl false do
@@ -1983,6 +2037,8 @@ partial def parseDecl : P Decl := do
     if let .named _ h := head then
       if tps.any (·.2 == h) then
         failAt lt.pos s!"`impl {tr} for {h}` with `{h}` a type parameter is a blanket impl; blanket impls are never allowed (SPEC-v3 §3.4 rule 3)"
+    let whereBs ← parseWhereBounds tps s!"`impl {tr}`"
+    bounds := mergeBounds bounds whereBs
     skipNls
     expect_ .lbrace s!"`{"{"}` and the methods of `impl {tr}`"
     let mut ms : Array FunDecl := #[]
@@ -1992,7 +2048,7 @@ partial def parseDecl : P Decl := do
       let n ← peek
       if n.tok == .rbrace then bump_; break
       match n.tok with
-      | .kw .fun => ms := ms.push (← parseFun n.pos false false)
+      | .kw .fun => ms := ms.push (← parseFun n.pos false false (implTps := tps))
       | .kw .const =>
         -- `const SIZE: U64 = e` (SPEC-v3 §3.4): the method `SIZE()` of this impl
         bump_

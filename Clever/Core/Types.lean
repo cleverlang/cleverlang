@@ -258,7 +258,7 @@ def buf? : Ty → Option Ty
 values are affine: they move, `share()` makes a second reference, drops are implicit. -/
 partial def isHeap : Ty → Bool
   | .buf _ | .str | .adt "std$Map" _ | .adt "std$Set" _ => true
-  | .array e _ | .slice e => isHeap e
+  | .slice e => isHeap e
   | .tuple ts => ts.any isHeap
   | _ => false
 
@@ -718,6 +718,12 @@ partial def RecordEnv.handleOffsets (env : RecordEnv) (t : Ty) : List Nat :=
         else (d.fields.zip (fieldOffsets env d)).flatMap fun (f, o) =>
           (env.handleOffsets f.ty).map (o + ·)
       | none => []
+    | .array e n =>
+      -- a fixed array of heap values (SPEC-v3 §2.3): each element's handles, in index order
+      let hs := env.handleOffsets e
+      if hs.isEmpty then [] else
+      let sz := Ty.sizeOf env e
+      (List.range n).flatMap fun i => hs.map (i * sz + ·)
     | _ => []
 
 /-- A *heap enum* (SPEC-v3 §1.7 D4, §2.3): a sum type with a boxed field (a recursive
@@ -739,6 +745,7 @@ where
        | .record n => match env.find? n with
          | some d => !d.isEnum && d.fields.any fun f => fieldHeap f.ty
          | none => false
+       | .array e _ => fieldHeap e
        | _ => false)
 
 /-- What dropping a value of type `t` releases, by offset (SPEC-v3 §2.3): a handle, or a
@@ -764,6 +771,7 @@ partial def RecordEnv.holdsHeap (env : RecordEnv) (t : Ty) : Bool :=
      | .record n => match env.find? n with
        | some d => !d.isEnum && d.fields.any fun f => env.holdsHeap f.ty
        | none => false
+     | .array e n => n > 0 && env.holdsHeap e
      | _ => false)
 
 /-- A `Buf<E>` whose elements are heap values (SPEC-v3 §2.13): dropping its last reference
@@ -788,6 +796,12 @@ partial def RecordEnv.dropItems (env : RecordEnv) (t : Ty) : List DropItem :=
         else (d.fields.zip (fieldOffsets env d)).flatMap fun (f, o) =>
           (env.dropItems f.ty).map (·.shift o)
       | none => []
+    | .array e n =>
+      -- a fixed array of heap values (SPEC-v3 §2.3): each element's items, in index order
+      let its := env.dropItems e
+      if its.isEmpty then [] else
+      let sz := Ty.sizeOf env e
+      (List.range n).flatMap fun i => its.map (·.shift (i * sz))
     | _ => []
 
 /-- The drop items of the fields of variant `vd` of the enum `d` (offsets from the start of
@@ -811,6 +825,11 @@ partial def RecordEnv.resetOffsets (env : RecordEnv) (t : Ty) : List Nat :=
         else (d.fields.zip (fieldOffsets env d)).flatMap fun (f, o) =>
           (env.resetOffsets f.ty).map (o + ·)
       | none => []
+    | .array e n =>
+      let os := env.resetOffsets e
+      if os.isEmpty then [] else
+      let sz := Ty.sizeOf env e
+      (List.range n).flatMap fun i => os.map (i * sz + ·)
     | .adt .. =>
       if !env.isHeapEnum t then [] else
       match env.enumDef? t with
@@ -820,10 +839,12 @@ partial def RecordEnv.resetOffsets (env : RecordEnv) (t : Ty) : List Nat :=
       | none => []
     | _ => []
 
-/-- A record holding a heap value, directly or in a nested record or enum (SPEC-v3 §2.3). -/
+/-- A record holding a heap value, directly or in a nested record or enum (SPEC-v3 §2.3), or a
+fixed array of heap values (`Array<Bytes, N>`, `Array<HeapRec, N>`): both live in memory,
+move, and drop their items. -/
 def RecordEnv.isHeapRecord (env : RecordEnv) (t : Ty) : Bool :=
   match t with
-  | .record _ => !(env.dropItems t).isEmpty
+  | .record _ | .array _ _ => !(env.dropItems t).isEmpty
   | _ => false
 
 /-- A heap aggregate: a heap record or a heap enum. It lives in memory, moves, and its drop

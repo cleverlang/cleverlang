@@ -482,6 +482,8 @@ inductive CInst where
   | halloc (dst : Nat) (size : COp)
   | hfree (p : COp)
   | hrealloc (dst : Nat) (p : Option COp) (size : COp)
+  | arenaEnter (dst : Nat)
+  | arenaExit (a : COp)
   deriving Inhabited
 
 structure CFunc where
@@ -764,6 +766,13 @@ private partial def cinst (e : CEnv) (labels : List String) : Inst → CM CInst
         pure (some cq)
     expectTy e "hrealloc result" .ptr (← defLocal e dst)
     pure (.hrealloc dst cq cs)
+  | .arenaEnter dst => do
+    expectTy e "arenaEnter result" (.bv .w32) (← defLocal e dst)
+    pure (.arenaEnter dst)
+  | .arenaExit q => do
+    let (cq, tq) ← cop e q
+    expectTy e "arenaExit operand" (.bv .w32) tq
+    pure (.arenaExit cq)
   | .block l body => do
     newLabel e l
     pure (.block (← cbody e (l :: labels) body))
@@ -863,10 +872,16 @@ def heapBase : Nat := 2 ^ 62
 def blockAddr (id : Nat) : Nat := heapBase + (id <<< 32)
 
 /-- The heap: its blocks (`none` once freed) and `heapUsed`, the abstract accounting of
-SPEC-v3 §2.4 (the sum of `heapCost` over the live blocks). -/
+SPEC-v3 §2.4 (the sum of `heapCost` over the live blocks, plus that of the dead blocks of
+the open arenas). -/
 structure Heap where
   blocks : Array (Option ByteArray) := #[]
   used   : Nat := 0
+  /-- The open arenas (SPEC-v3 §2.6), outermost first (arena `k + 1` is `arenas[k]`): the
+  id and cost of each block that belongs to it, live or dead. -/
+  arenas : Array (Array (Nat × Nat)) := #[]
+  /-- The arena (`1 ..= arenas.size`) of each block that belongs to an open one. -/
+  arenaOf : Std.HashMap Nat Nat := {}
   deriving Inhabited
 
 /-- The whole memory: the flat part (caller buffers, data segments, stack) and the heap. -/
@@ -892,11 +907,18 @@ def zeroBytes (n : Nat) : ByteArray := Id.run do
 
 namespace Heap
 
+/-- Make block `id` (of `size` bytes) one of arena `a` (`0`: none). -/
+def claim (H : Heap) (a id size : Nat) : Heap :=
+  if a == 0 || a > H.arenas.size then H
+  else { H with arenas := H.arenas.modify (a - 1) (·.push (id, heapCost size)),
+                arenaOf := H.arenaOf.insert id a }
+
 /-- A fresh zero-filled block of `size` bytes, counted against the accounting (the caller
-checks the limit). -/
+checks the limit). Inside an arena it belongs to the innermost one (SPEC-v3 §2.6). -/
 def alloc (H : Heap) (size : Nat) : Heap × Nat :=
   let id := H.blocks.size
-  ({ blocks := H.blocks.push (some (zeroBytes size)), used := H.used + heapCost size },
+  ({ H with blocks := H.blocks.push (some (zeroBytes size)), used := H.used + heapCost size }
+     |>.claim H.arenas.size id size,
    blockAddr id)
 
 /-- The live block that starts at `x`, if any. -/
@@ -908,10 +930,12 @@ def blockAt? (H : Heap) (x : Nat) : Option (Nat × ByteArray) :=
     | some (some b) => some (id, b)
     | _ => none
 
-/-- Free the live block that starts at `x`. -/
+/-- Free the live block that starts at `x`. A block of an arena becomes dead (any later
+access is an error) but stays counted until its arena exits (SPEC-v3 §2.6). -/
 def free? (H : Heap) (x : Nat) : Option Heap := do
   let (id, b) ← H.blockAt? x
-  pure { blocks := H.blocks.set! id none, used := H.used - heapCost b.size }
+  if H.arenaOf.contains id then pure { H with blocks := H.blocks.set! id none }
+  else pure { H with blocks := H.blocks.set! id none, used := H.used - heapCost b.size }
 
 /-- Block id and offset of a heap address. -/
 @[inline] def loc (x : Nat) : Nat × Nat := ((x - heapBase) >>> 32, (x - heapBase) % (2 ^ 32))
@@ -954,8 +978,35 @@ def realloc? (H : Heap) (x : Option Nat) (size : Nat) : Option (Heap × Nat) :=
     let keep := min size b.size
     let nb := (b.extract 0 keep) ++ zeroBytes (size - keep)
     let nid := H.blocks.size
-    pure ({ blocks := (H.blocks.set! id none).push (some nb),
-            used := H.used - heapCost b.size + heapCost size }, blockAddr nid)
+    match H.arenaOf.get? id with
+    | some a =>
+      -- a block of an arena: the new one belongs to the same arena, and the old one, dead,
+      -- stays counted until that arena exits (SPEC-v3 §2.6)
+      pure ({ H with blocks := (H.blocks.set! id none).push (some nb),
+                     used := H.used + heapCost size }.claim a nid size, blockAddr nid)
+    | none =>
+      pure ({ H with blocks := (H.blocks.set! id none).push (some nb),
+                     used := H.used - heapCost b.size + heapCost size }, blockAddr nid)
+
+/-- `arenaEnter` (SPEC-v3 §2.6): open a new innermost arena; its id is its depth. -/
+def enterArena (H : Heap) : Heap × Nat :=
+  ({ H with arenas := H.arenas.push #[] }, H.arenas.size + 1)
+
+/-- `arenaExit a` (SPEC-v3 §2.6): `a` must be the innermost open arena and every one of its
+blocks dead (else an error: an arena block escaped, a compiler bug); their cost leaves the
+accounting at once. -/
+def exitArena (H : Heap) (a : Nat) : Except String Heap := do
+  unless a != 0 && a == H.arenas.size do
+    throw s!"arenaExit of arena {a}, which is not the innermost open arena ({H.arenas.size} open)"
+  let bs := H.arenas[a - 1]!
+  let mut used := H.used
+  let mut arenaOf := H.arenaOf
+  for (id, cost) in bs do
+    if let some (some _) := H.blocks[id]? then
+      throw s!"arena escape: block {id} of arena {a} is still live when the arena exits (a compiler bug)"
+    used := used - cost
+    arenaOf := arenaOf.erase id
+  pure { H with used, arenaOf, arenas := H.arenas.pop }
 
 /-- Ids of the live blocks. -/
 def live (H : Heap) : List Nat :=
@@ -2005,6 +2056,16 @@ partial def exec (P : Prog) (f : CFunc) (depth : Nat) (body : Array CInst) (i : 
           | some (h, a) => exec P f depth body (i + 1) (L.set! dst (RV.ofNat a)) { M with h } sp fuel
           | none => errR s!"Interp: in `{f.name}`: hrealloc of address {old.getD 0}, which is not a live heap block (a compiler bug)" L M sp fuel
       | _, _ => errR (undefMsg f L [cs]) L M sp fuel
+    | .arenaEnter dst =>
+      let (h, a) := M.h.enterArena
+      exec P f depth body (i + 1) (L.set! dst (RV.ofNat a)) { M with h } sp fuel
+    | .arenaExit cq =>
+      match rd L cq with
+      | .v lo _ =>
+        match M.h.exitArena lo.toNat with
+        | .ok h => exec P f depth body (i + 1) L { M with h } sp fuel
+        | .error msg => errR s!"Interp: in `{f.name}`: {msg}" L M sp fuel
+      | _ => errR (undefMsg f L [cq]) L M sp fuel
     | .block b =>
       let r := exec P f depth b 0 L M sp fuel
       match r.sig with
@@ -2540,6 +2601,8 @@ def runFunctionVia (call : CallFn) (cfg : Config) (core : Core.Program) (m : Mod
       final ← hostDrop final h
     -- leak check (SPEC-v3 §2.9): reference counting is exact, so nothing is left
     let live := final.h.live
+    unless final.h.arenas.isEmpty do
+      throw s!"Interp: {final.h.arenas.size} arena(s) still open after `{fn}` returned (a compiler bug)"
     unless live.isEmpty && final.h.used == 0 do
       throw s!"Interp: heap leak: {live.length} block(s) still live after `{fn}` returned \
         (heapUsed {final.h.used}; a compiler bug)"

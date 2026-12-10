@@ -114,10 +114,11 @@ partial def qualE (ms : List (String × Option Nat)) (this : String) (tq : Strin
     .whenS p (qualE ms this tq subj) (arms.map fun (.mk q ps b) => WhenSArm.mk q ps (qualE ms this tq b))
       (el.map (qualE ms this tq))
   | .lambda p ps ss => .lambda p ps (ss.map (qualS ms this tq))
+  | .arena p b => .arena p (qualE ms this tq b)
   | e => e
 
 partial def qualA (ms : List (String × Option Nat)) (this : String) (tq : String) : Arg → Arg
-  | .mk p n v => .mk p n (qualE ms this tq v)
+  | .mk p n v tr => .mk p n (qualE ms this tq v) tr
 
 partial def qualS (ms : List (String × Option Nat)) (this : String) (tq : String) : Stmt → Stmt
   | .valDecl p n t e => .valDecl p n t (qualE ms this tq e)
@@ -173,10 +174,11 @@ partial def substThisE (h : String) (e : Expr) : Expr :=
     .parReduce p gpu (gr.map (substThisE h)) idx
       (srcs.map fun (.mk q n s sz ex el) => .mk q n (substThisE h s) (substThisE h sz) ex el) (substThisE h b)
   | .lambda p ps ss => .lambda p ps (ss.map (substThisS h))
+  | .arena p b => .arena p (substThisE h b)
   | .intLit .. | .floatLit .. | .boolLit .. | .unitLit .. | .ident .. | .bytesLit .. | .null .. => e
 
 partial def substThisA (h : String) : Arg → Arg
-  | .mk p n v => .mk p n (substThisE h v)
+  | .mk p n v tr => .mk p n (substThisE h v) tr
 
 partial def substThisL (h : String) : LValue → LValue
   | .var p n => .var p n
@@ -388,6 +390,8 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
   for d in prog.decls do
     match d with
     | .trait t =>
+      if t.name == "Share" then
+        errAt t.pos "`Share` is a built-in marker trait (SPEC-v3 §2.3, §3.4) and cannot be redeclared"
       let mut seen : List String := []
       let mut fs : Array Decl := #[]
       for m in t.methods do
@@ -403,6 +407,11 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
           errAt m.pos s!"trait method `{t.name}.{m.name}` cannot be `export`, `extern`, `const`, `@hw` or `@native`"
         if let some q := (m.params.drop 1).find? (·.name == "this") then
           errAt q.pos s!"`this` must be the first parameter of `{t.name}.{m.name}`"
+        -- a function-typed parameter makes the method a template (SPEC-v3 §3.5), and trait
+        -- methods that are templates are not built (§3.11): reject it here, before the later
+        -- passes meet a template call they cannot resolve
+        if let some q := m.params.find? (fun q => q.ty matches .fn ..) then
+          errAt q.pos s!"not implemented yet: trait method `{t.name}.{m.name}` takes the function-typed parameter `{q.name}`; a trait method cannot be a template (SPEC-v3 §3.11). Take the function in a top-level function, or pass a value the impls interpret"
         if m.ret.isNone && !m.traitReq then
           if let .expr _ := m.body then
             errAt m.pos s!"trait method `{t.name}.{m.name}`: declare its result type"
@@ -418,6 +427,8 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
                            consts := (t.methods.filter (·.assocConst)).map (·.name) }]
       out := out ++ fs
     | .impl i =>
+      if i.trait == "Share" then
+        errAt i.pos "`Share` is a built-in marker trait implemented automatically for every non-affine type (SPEC-v3 §2.3, §3.4)"
       let some t := traits.find? (·.name == i.trait)
         | errAt i.pos s!"unknown trait `{i.trait}` in `impl {i.trait} for ..`"
       let tps := i.tparams.map (·.2)
