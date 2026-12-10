@@ -2576,12 +2576,23 @@ partial def heapEnumE (t : Ty) : ElabM Bool := do
 /-- Where a heap record may not be written yet (SPEC-v3 §2.12): constants, law parameters,
 the host boundary, arrays, tuples. -/
 partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
+  -- a locked object or atomic (SPEC-v3 §10.12), directly or in a record or array: a shared
+  -- state, not an element value
+  let rec lockedIn : Ty → ElabM Bool
+    | .record n => do
+      if n.startsWith "Locked$" || n.startsWith "Atomic$" then return true
+      match RecordEnv.find? (← get).datas n with
+      | some d => if d.isEnum then pure false else d.fields.anyM fun f => lockedIn f.ty
+      | none => pure false
+    | .array e _ => lockedIn e
+    | _ => pure false
   let rec inside : Ty → ElabM Bool
-    -- a locked object (SPEC-v3 §10.12) is a shared state, not an element value
-    | .array (.record n) _ => pure (n.startsWith "Locked$" || n.startsWith "Atomic$")
+    | .array e _ => lockedIn e
     | .tuple ts => ts.anyM fun e => do pure ((← heapRecE e) || (← heapEnumE e))
     | _ => pure false
   if ← inside t then
+    if t matches .array .. then
+      throwAt p s!"not implemented yet: an array holding locked objects or atomics ({t})"
     throwAt p s!"not implemented yet: a record holding heap values inside an array or a tuple ({t})"
   if (← heapEnumE t) then
     match u with
@@ -5462,13 +5473,32 @@ partial def elabHeapEq? (p : Pos) (op : Syntax.BinOp) (l r : Syntax.Expr) :
     throwAt p (match t with
       | .array .. => s!"not implemented yet: `{op.toString}` on {t}, an array of heap values (compare the elements)"
       | _ => s!"`{op.toString}` on {t} needs an `Ord` impl (`@derive(Ord)`)")
+  -- a place is read once per field: an index in it that is not a name or a literal is
+  -- evaluated once, first (`ts[next(c)] == t` calls `next` once)
+  let rec hoist (e : Syntax.Expr) (k : Nat) : Syntax.Expr × List Syntax.Stmt × Nat :=
+    match e with
+    | .index q x i =>
+      let (x', bs, k) := hoist x k
+      match i with
+      | .ident .. | .intLit .. => (.index q x' i, bs, k)
+      | _ => (.index q x' (.ident q s!"heq$x{k}"), bs ++ [.valDecl q s!"heq$x{k}" none i], k + 1)
+    | .field q x f => let (x', bs, k) := hoist x k; (.field q x' f, bs, k)
+    | e => (e, [], k)
   let mut binds : List Syntax.Stmt := []
   let mut a := l
   let mut b := r
-  unless ← isPlaceSyntax l do
+  if ← isPlaceSyntax l then
+    let (l', bs, _) := hoist l 0
+    a := l'
+    binds := binds ++ bs
+  else
     binds := binds ++ [.valDecl l.pos "heq$l" none l]
     a := .ident l.pos "heq$l"
-  unless ← isPlaceSyntax r do
+  if ← isPlaceSyntax r then
+    let (r', bs, _) := hoist r 100
+    b := r'
+    binds := binds ++ bs
+  else
     binds := binds ++ [.valDecl r.pos "heq$r" none r]
     b := .ident r.pos "heq$r"
   let eq ← heapEqSyntax p t a b 0
@@ -5482,6 +5512,9 @@ partial def heapEqSyntax (p : Pos) (t : Ty) (a b : Syntax.Expr) (depth : Nat) :
   let leaf (what : String) (ft : Ty) (x y : Syntax.Expr) : ElabM Syntax.Expr := do
     if ft matches .adt "std$Map" _ || ft matches .adt "std$Set" _ then
       throwAt p s!"`==` on {t} needs `==` on {what} of type {ft}"
+    if let .adt "Option" [inner] := ft then
+      if ← heapTyE inner then
+        throwAt p s!"not implemented yet: `==` on {t}: {what} is an optional heap value ({ft}); write an `Eq` impl for {t}"
     if (← heapEnumE ft) && !(← implements ft "Eq") then
       throwAt p s!"`==` on {t} needs `==` on {what} of type {ft} (`@derive(Eq)` on it, or an `Eq` impl)"
     if ft matches .array .. then

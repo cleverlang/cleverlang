@@ -1573,17 +1573,25 @@ field: `a[i].len`, `a[i][j]`, `a[i].push(..)` (through a `var` or `&mut`), `a[i]
 identity), and so does a borrowed heap array read as a value in generic code
 (`Mono.shareOfPlace`). Not built: a heap array at an export or extern boundary, in a
 constant, a channel, an actor's state or a task's `&mut` loan (each `not implemented yet`),
-`<` on one, `for (x in a)` (no array has it), and arrays of locked objects.
-`tests/cases/heap_arrays`, `err_heap_array_*`.
+`<` on one, `for (x in a)` (no array has it), and arrays of locked objects or atomics, also
+inside records or nested arrays (``not implemented yet: an array holding locked objects or
+atomics``). Cost: a heap array's drop and share are unrolled per element (an
+`Array<Bytes, 1000>` makes about 400 KB of C), so a large one belongs in a `Buf`. Generic
+code builds arrays of a type parameter (`[x, y]`, `[x; 3]`) at heap types; reading `a[i]` of
+one as a value is the move error in the instance. `tests/cases/heap_arrays`,
+`err_heap_array_*`, `err_shared_locked_array`.
 
 **`==` on heap records** (2026-12-10). `a == b` and `a != b` on a record (generic ones
 included) or fixed array holding heap values, with no `Eq` impl, compare field by field
 (element by element) over the operands read in place (`Elab.elabHeapEq?`): neither operand
 and no heap field moves; an operand that is not a place (a call's result, a constructor) is
-held in a temporary of the comparison. Buffers and strings compare bytewise, nested heap
+held in a temporary of the comparison, and an index in a place that is not a name or a
+literal is evaluated once, first. Buffers and strings compare bytewise, nested heap
 records and arrays recursively, other fields with their `==`; a heap enum field needs an
 `Eq` impl (``` `==` on R needs `==` on its field `f` of type E (`@derive(Eq)` on it, or an
-`Eq` impl)```), as do `Map`/`Set` fields. With `@derive(Eq)` (or a written impl) `==` is the
+`Eq` impl)```), as do `Map`/`Set` fields; an optional heap field (`String?`) is not built
+(``not implemented yet: `==` on R: its field `s` is an optional heap value``: write an `Eq`
+impl). With `@derive(Eq)` (or a written impl) `==` is the
 impl's. `<` on a heap record needs an `Ord` impl. `tests/cases/heap_record_eq`,
 `err_heap_record_eq*`, `err_heap_array_lt`.
 

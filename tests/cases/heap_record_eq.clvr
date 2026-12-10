@@ -2,7 +2,7 @@
 // `Eq` impl, field by field (element by element) over the operands read in place, so neither
 // operand nor any heap field moves; an operand that is not a place is held in a temporary
 // of the comparison. With `@derive(Eq)`, through the impl. The interpreter reports a leak or
-// a double free on every call; tests/heap/arrays/run.sh runs the C under ASan + UBSan.
+// a double free on every call; tests/heap/collections/run.sh runs the C under ASan + UBSan.
 
 data Acc(val name: Bytes, val bal: U64)
 data Tagged(val acc: Acc, val tag: String, val k: U32)
@@ -15,69 +15,95 @@ enum Sh { Circle(val name: String), Dot }
 enum DSh { Circle(val name: String), Dot }
 data WithEnum(val s: DSh, val n: U64)
 
-fun mk(n: U64): Acc = Acc(b"n", n)
+// (every block a test compares is made at run time, so a missing share or drop shows)
+fun bs(t: String): Bytes {
+  var b = Bytes()
+  b.append(t.utf8)
+  b
+}
+
+fun str(t: String): String = "${t}"
+
+fun mk(n: U64): Acc = Acc(bs("n"), n)
+
+fun bsz(n: U64): Bytes = Bytes.zeros(n + 1u64)
 
 fun bit(b: Bool, k: U64): U64 = if (b) k else 0u64
 
 fun eqRef(a: &Acc, b: &Acc): Bool = a == b
 
 export fun recs(n: U64): U64 {
-  val a = Acc(b"n", n)
-  val b = Acc(b"n", n)
-  val c = Acc(b"m", n)
+  val a = Acc(bs("n"), n)
+  val b = Acc(bs("n"), n)
+  val c = Acc(bs("m"), n)
   var s = bit(a == b, 1u64) + bit(a != c, 2u64) + bit(a == mk(n), 4u64) + bit(mk(n) == a, 8u64)
-  s = s + bit(mk(n) == mk(n), 16u64) + bit(Acc(b"n", n) != mk(n + 1u64), 32u64)
+  s = s + bit(mk(n) == mk(n), 16u64) + bit(Acc(bs("n"), n) != mk(n + 1u64), 32u64)
   s = s + bit(eqRef(a, b), 64u64) + bit(eqRef(a, c), 128u64)
   // the operands are still there
   s + a.name.len * 1000u64 + b.bal * 10000u64
 }
 
 export fun nested(n: U64): U64 {
-  val t1 = Tagged(Acc(b"x", n), "t$n", 1u32)
-  val t2 = Tagged(Acc(b"x", n), "t$n", 1u32)
-  val t3 = Tagged(Acc(b"x", n), "t$n", 2u32)
-  val t4 = Tagged(Acc(b"y", n), "t$n", 1u32)
+  val t1 = Tagged(Acc(bs("x"), n), "t$n", 1u32)
+  val t2 = Tagged(Acc(bs("x"), n), "t$n", 1u32)
+  val t3 = Tagged(Acc(bs("x"), n), "t$n", 2u32)
+  val t4 = Tagged(Acc(bs("y"), n), "t$n", 1u32)
   bit(t1 == t2, 1u64) + bit(t1 == t3, 2u64) + bit(t1 != t4, 4u64) + bit(t1.acc == t2.acc, 8u64)
 }
 
 export fun generic(n: U64): U64 {
-  val a = Box(Acc(b"g", n), 3u32)
-  val b = Box(Acc(b"g", n), 3u32)
+  val a = Box(Acc(bs("g"), n), 3u32)
+  val b = Box(Acc(bs("g"), n), 3u32)
   val c = Box("s$n", 1u32)
   val d = Box("s$n", 1u32)
-  bit(a == b, 1u64) + bit(c == d, 2u64) + bit(c != Box("s", 1u32), 4u64)
+  bit(a == b, 1u64) + bit(c == d, 2u64) + bit(c != Box(str("s"), 1u32), 4u64)
 }
 
 export fun arrays(n: U64): U64 {
-  val a = [b"a", Bytes.zeros(n)]
-  val b = [b"a", Bytes.zeros(n)]
-  val c = [b"a", Bytes.zeros(n + 1u64)]
+  val a = [bs("a"), bsz(n)]
+  val b = [bs("a"), bsz(n)]
+  val c = [bs("a"), bsz(n + 1u64)]
   var bb = Buf<U64>()
   bb.push(n)
-  val m1 = Multi([b"q", b""], bb.share())
-  val m2 = Multi([b"q", b""], bb.share())
+  val m1 = Multi([bs("q"), bs("")], bb.share())
+  val m2 = Multi([bs("q"), bs("")], bb.share())
   bb.push(1u64)
-  val m3 = Multi([b"q", b""], bb.share())
+  val m3 = Multi([bs("q"), bs("")], bb.share())
   bit(a == b, 1u64) + bit(a == c, 2u64) + bit(m1 == m2, 4u64) + bit(m1 != m3, 8u64) +
     a[1].len * 100u64
 }
 
 export fun derived(n: U64): U64 {
-  val a = DAcc(b"d", n)
-  val b = DAcc(b"d", n)
-  val w1 = WithEnum(DSh.Circle("c"), n)
-  val w2 = WithEnum(DSh.Circle("c"), n)
+  val a = DAcc(bs("d"), n)
+  val b = DAcc(bs("d"), n)
+  val w1 = WithEnum(DSh.Circle(str("c")), n)
+  val w2 = WithEnum(DSh.Circle(str("c")), n)
   val w3 = WithEnum(DSh.Dot, n)
-  bit(a == b, 1u64) + bit(a != DAcc(b"e", n), 2u64) + bit(w1 == w2, 4u64) + bit(w1 == w3, 8u64)
+  bit(a == b, 1u64) + bit(a != DAcc(bs("e"), n), 2u64) + bit(w1 == w2, 4u64) + bit(w1 == w3, 8u64)
 }
 
 fun eqArr(a: &Array<Bytes, 2>, b: &Array<Bytes, 2>): Bool = a == b
 
 export fun borrowed(n: U64): U64 {
-  val x = [Bytes.zeros(n), b"k"]
-  val y = [Bytes.zeros(n), b"k"]
-  val z = [Bytes.zeros(n), b"j"]
-  val ts = [Tagged(Acc(b"x", n), "t", 1u32), Tagged(Acc(b"x", 0u64), "t", 1u32)]
+  val x = [bsz(n), bs("k")]
+  val y = [bsz(n), bs("k")]
+  val z = [bsz(n), bs("j")]
+  val ts = [Tagged(Acc(bs("x"), n), str("t"), 1u32), Tagged(Acc(bs("x"), 0u64), str("t"), 1u32)]
   bit(eqArr(x, y), 1u64) + bit(eqArr(x, z), 2u64) + bit(ts[0] == ts[1], 4u64) +
     bit(ts[0] != ts[1], 8u64) + x[0].len * 100u64
+}
+
+fun next(c: &mut U64): U64 {
+  c = c + 1u64
+  c - 1u64
+}
+
+// an index in an operand is evaluated once, not once per compared field
+export fun indexOnce(n: U64): U64 {
+  val ts = [Tagged(Acc(bs("x"), n), str("t"), 1u32), Tagged(Acc(bs("y"), n), str("t"), 1u32)]
+  val t = Tagged(Acc(bs("y"), n), str("t"), 1u32)
+  var c = n % 2u64
+  val e1 = ts[next(c)] == t
+  val e2 = t != ts[next(c) % 2u64]
+  c * 100u64 + bit(e1, 1u64) + bit(e2, 2u64)
 }

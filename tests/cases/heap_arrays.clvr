@@ -3,7 +3,7 @@
 // records and buffers. Construction moves each element in, `[e; N]` shares `e` into every
 // slot after the first, `a[i] = v` drops the old element, reading `a[i]` reads it in place,
 // and every handle is dropped exactly once (the interpreter reports a leak or a double free
-// as an error on every call; tests/heap/arrays/run.sh checks the C under ASan + UBSan).
+// as an error on every call; tests/heap/collections/run.sh checks the C under ASan + UBSan).
 
 enum L { Nil, Cons(val h: U64, val t: L) }
 data Acc(val name: Bytes, val bal: U64)
@@ -179,12 +179,13 @@ fun <T> dup(x: &T): T = x
 
 export fun gen(n: U64): U64 {
   var b = Buf<Array<Bytes, 2>>()
-  val a = [Bytes(), b"xyz"]
+  // (every block here is made at run time, so a missing share or drop shows)
+  val a = [bytesOf(n + 1u64), bytesOf(3u64)]
   keep(b, a)
   keep(b, a)
   val d = dup(a)
   var r = Buf<Array<Acc, 2>>()
-  val ra = [Acc(b"q", n), Acc(b"", 2u64)]
+  val ra = [Acc(bytesOf(1u64), n), Acc(bytesOf(n), 2u64)]
   keep(r, ra)
   b[1][1].len * 100u64 + d[1].len * 10u64 + r[0][0].bal + a[1].len
 }
@@ -209,7 +210,7 @@ export fun bufStr(n: U64): U64 {
 enum E { A(val xs: Array<Bytes, 2>), B }
 
 export fun enumArr(n: U64): U64 {
-  val e = E.A([b"ab", Bytes()])
+  val e = E.A([bytesOf(2u64), bytesOf(n)])
   val f = E.B
   when (e) {
     is E.A -> e.xs[0].len + n
@@ -218,11 +219,52 @@ export fun enumArr(n: U64): U64 {
 }
 
 export fun branchMove(n: U64): U64 {
-  val a = [Bytes(), b"hi"]
+  val a = [bytesOf(n), bytesOf(2u64)]
   var s = 0u64
   if (n > 2u64) {
     val b = a
     s = b[1].len
   }
   s + n
+}
+
+// copy-on-write across the slots of `[x; 3]`: a write through one slot never shows in another
+export fun cowElems(n: U64): U64 {
+  val x = bytesOf(n + 1u64)
+  var a = [x; 3]
+  a[0].push(7u8)
+  a[1].push(8u8)
+  a[0][0] = 9u8
+  a[1][0] = 5u8
+  var h = Holder([bytesOf(n + 2u64), bytesOf(1u64)], n)
+  val hx = h.xs[0].share()
+  h.xs[0].push(1u8)
+  h.xs[0][0] = 6u8
+  val a2 = a[2][0].toU64() * 1000u64 + a[2].len * 100u64
+  val a01 = a[0][0].toU64() * 10u64 + a[1][0].toU64()
+  a2 * 1000000u64 + a01 * 1000u64 + a[0].len * 100u64 + hx[0].toU64() * 10u64 + h.xs[0][0].toU64() +
+    hx.len * 1000000000000u64
+}
+
+fun <T> pair(x: T, y: T): Array<T, 2> = [x, y]
+fun <T> rep3(x: T): Array<T, 3> = [x; 3]
+
+// arrays of a type parameter instantiated at heap types (built in the instance, moved and
+// shared like the concrete arrays)
+export fun genericArr(n: U64): U64 {
+  val p = pair(bytesOf(2u64), bytesOf(n))
+  val r = rep3(bytesOf(n + 1u64))
+  val q = pair("s$n", "t")
+  p[1].len * 1000u64 + r[2].len * 100u64 + r[0].len * 10u64 + q[0].len
+}
+
+locked class Shelf(var b: Array<Bytes, 2>) {
+  fun len(): U64 = b[0].len + b[1].len
+}
+
+// a locked object holding a heap array: each element made unique as the state is made
+export fun lockedArr(n: U64): U64 {
+  val x = bytesOf(n)
+  val c = Shelf([x.share(), bytesOf(3u64)]).share()
+  c.len() * 10u64 + x.len
 }
