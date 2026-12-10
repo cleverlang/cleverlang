@@ -12,6 +12,7 @@ import Clever.Flow.Locked
 import Clever.Flow.HeapEnum
 import Clever.Flow.Coro
 import Clever.Flow.ExpandCost
+import Clever.Flow.StackLimit
 
 /-!
 # Clever.Flow.Lower — typed Core → Flow
@@ -3884,8 +3885,21 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     match p.heapLimit with
     | some h => { heap := h }
     | none => {}
+  -- SPEC-v3 §2.5: the real stacks are at least 8 × the abstract limit + 1 MiB
+  let limits := match p.stackLimit with
+    | some n => { limits with abstractStack := some n, stack := max limits.stack (8 * n + 1024 * 1024) }
+    | none => limits
   let m : Module := { funcs := fs.map (·.1) |>.toList, imports := imps.toList, datas, sites, limits,
                       secretFns := secretFuncs p }
+  -- SPEC-v3 §2.5: the abstract stack count through the functions that reach recursion
+  let m ← match p.stackLimit with
+    | some n =>
+      let pts : Std.HashMap String StackLimit.Point := p.stackPoints.foldl (fun h sp =>
+        h.insert sp.name { cost := sp.chain, recursive := sp.recursive,
+                           site := { pos := sp.pos, reason := .stackOverflow,
+                                     text := s!"stack limit {n} B at `{sp.name}` (chain {sp.chain} B)" } }) {}
+      StackLimit.run m n pts
+    | none => pure m
   -- SPEC-v3 §10.5: `suspend` functions become state machines run by the seeded scheduler
   let susp := (p.funcs.filter fun f => f.isSuspend && !f.isExtern).map (·.name)
   let tasks := susp.filter fun n => p.funcs.any (·.name == n ++ "$spawn")

@@ -882,6 +882,24 @@ structure NetPolicy where
   listen : List Nat := []
   deriving Repr, BEq, Inhabited
 
+/-- A stack check point of the abstract stack limit (SPEC-v3 §2.5, `Core.StackCost`): an
+`export`, `main`, or a member of a recursive strongly connected component of the Core call
+graph. `chain` is `chainCost(f)`: the largest sum of `frameCost`s over the call paths that
+start at `f` and stop before the next check point; `path` is one such path, `f` first. -/
+structure StackPoint where
+  name      : String
+  pos       : Pos := {}
+  frame     : Nat
+  chain     : Nat
+  path      : List String
+  isExport  : Bool := false
+  recursive : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- The largest `@limits(stack = ..)`: 64 MiB, so the real stacks of 8 × the limit + 1 MiB
+(SPEC-v3 §2.5) fit a 32-bit target. -/
+def StackPoint.maxLimit : Nat := 64 * 1024 * 1024
+
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
@@ -898,6 +916,12 @@ structure Program where
   ctFuncs : List (String × Func) := []
   /-- The heap limit of `@limits(heap = ..)` in bytes (SPEC-v3 §2.5); `none`: the default. -/
   heapLimit : Option Nat := none
+  /-- The abstract stack limit of `@limits(stack = ..)` in bytes (SPEC-v3 §2.5); `none`: no
+  abstract stack limit (no check point is instrumented). -/
+  stackLimit : Option Nat := none
+  /-- The stack check points and their costs (`Core.StackCost.run`, after `ParOutline`), set
+  only when `stackLimit` is; `Flow.StackLimit` instruments them. -/
+  stackPoints : List StackPoint := []
   /-- The seed of the deterministic scheduler for the exported `suspend` functions
   (SPEC-v3 §10.3: `clever run --seed S`, default 0). -/
   concSeed : Nat := 0

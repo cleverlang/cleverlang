@@ -2798,6 +2798,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if wasm then
        let need := wasmStaticStack m
        let eff := if host.debugFile.isSome then 2 * need else need
+       -- SPEC-v3 §2.5: with `@limits(stack = N)` the real stack is at least 8 × N + 1 MiB
+       let eff := if m.limits.abstractStack.isSome then max eff m.limits.stack else eff
        if eff > 65536 then
          let pages := ((eff + 65535) / 65536) * 65536
          [s!"{wasmStackSizePrefix}{pages} */", ""]
