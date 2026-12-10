@@ -49,6 +49,16 @@ def func (op : Core.AtomicOp) (w : W) : Func :=
       emit (.store w { base := ps[0]! } new)
       emit (.ret [old])
 
+/-- The futex helpers of the threads of unsafe code (SPEC-v3 §11.4, "Threads of unsafe
+code"): `wait(p, expected)` blocks while the 32-bit word at `p` holds `expected` (it may return
+early), `wake(p)` wakes the threads waiting on `p`. Their Flow bodies do nothing: one thread
+never waits for another. -/
+def waitFn : String := s!"{prefix_}wait$32"
+def wakeFn : String := s!"{prefix_}wake$32"
+
+def waitFunc : Func := mkFunc waitFn [("p", .ptr), ("expected", .bv .w32)] [] fun _ => emit (.ret [])
+def wakeFunc : Func := mkFunc wakeFn [("p", .ptr)] [] fun _ => emit (.ret [])
+
 /-- The names of the functions `xs` calls. -/
 partial def calledNames : List Inst → List String
   | [] => []
@@ -61,14 +71,27 @@ partial def calledNames : List Inst → List String
 
 /-- The helpers a module calls. -/
 def funcsFor (called : List String) : List Func :=
-  ([W.w32, W.w64].flatMap fun w => allOps.map fun op => (op, w)).filterMap fun (op, w) =>
-    if called.contains (fnName op w) then some (func op w) else none
+  (([W.w32, W.w64].flatMap fun w => allOps.map fun op => (op, w)).filterMap fun (op, w) =>
+    if called.contains (fnName op w) then some (func op w) else none) ++
+  ([waitFunc, wakeFunc].filter fun f => called.contains f.name)
 
 /-- The C body of helper `name` with parameter names `ps` (SPEC-v3 §10.12), or none. -/
 def cBody? (name : String) (ps : List String) : Option String := do
   unless name.startsWith prefix_ do none
   let rest := String.ofList (name.toList.drop prefix_.length)
   let [op, bits] := rest.splitOn "$" | none
+  -- the futex helpers: Linux futex (private), a yield elsewhere
+  let sys := "#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))\n" ++
+    "  extern long syscall(long, ...);\n" ++
+    "#if defined(__x86_64__)\n  const long nr = 202;\n#else\n  const long nr = 98;\n#endif\n"
+  match op, ps with
+  | "wait", [p, e] =>
+    return sys ++ s!"  syscall(nr, (void *){p}, 128, (uint32_t){e}, (void *)0, (void *)0, 0);\n" ++
+      "#else\n  extern int sched_yield(void);\n  (void)" ++ p ++ "; (void)" ++ e ++ "; sched_yield();\n#endif"
+  | "wake", [p] =>
+    return sys ++ s!"  syscall(nr, (void *){p}, 129, 0x7fffffff, (void *)0, (void *)0, 0);\n" ++
+      "#else\n  (void)" ++ p ++ ";\n#endif"
+  | _, _ => pure ()
   let ct ← if bits == "32" then some "uint32_t" else if bits == "64" then some "uint64_t" else none
   let decl := s!"typedef {ct} __attribute__((__may_alias__)) clv_a; clv_a *p = (clv_a *)(void *){ps.getD 0 "0"};"
   let sc := "__ATOMIC_SEQ_CST"

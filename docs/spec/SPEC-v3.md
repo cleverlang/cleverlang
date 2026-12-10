@@ -6886,6 +6886,47 @@ modeled.
   made the block unique again, a record element type), `err_unsafe_unchecked` (a call
   outside unsafe code), `err_unsafe_unchecked_reserved`.
 
+- **Threads of unsafe code** (2026-12-10). A parallel `let` (§10.4) written in unsafe code
+  (inside `unsafe { }` or the body of an `unsafe fun`) is a fork-join of threads that the
+  program synchronizes itself. Its components run at once on the `par` pool, as for every
+  parallel `let`, but none of §10.4's checks applies to them: a component may write what it
+  captures (a written capture is passed `&mut`, so two components may hold `&mut` views of
+  one place), allocate, call capabilities and `extern fun`s, and run as long as it likes
+  (another component may wait for it). Elaboration names their index `par$u` and
+  `ParOutline` outlines them as `f$$parU<k>`; the heap-work check of `Moves` skips them, and
+  a C module with such a body uses the thread-safe heap of suspend tasks
+  (`CLV_HEAP_TASKS`). **The contract**, which the program states by writing `unsafe`: the
+  components do not race. A place two components can reach is written by at most one of them
+  while the others do not read it, unless every access to it is one of the atomic operations
+  below; a value one component makes and another uses is handed over through an atomic
+  operation (each is sequentially consistent, so it orders the plain accesses around it).
+  Outside it compiled code is undefined. The reference semantics (`clever run`, the Lean
+  model) runs the components one after the other, in order, so a component that waits for
+  a later one never returns there: such programs are compiled-only.
+  Shared memory goes through `Buf<U64>` (unsafe prelude, names reserved):
+  `bufAlias(b): Buf<T>` is a second handle of `b`'s block whose count is not raised (in the
+  reference semantics, `b.share()`), given up with `bufUnalias(a)` (`a` becomes empty; its
+  block is not dropped) before `b`'s block is freed or moved, and never written through by
+  a checked write (which could copy); `bufAtomicLoad(b, i)`, `bufAtomicSwap(b, i, v)`,
+  `bufAtomicAdd(b, i, v)` (both return the old word), `bufAtomicCas(b, i, expected, v): Bool`
+  and `bufAtomicAdd32(b, i, v: U32): U32` (the low half of the word) compile to the
+  `__atomic_*` builtins of `Atomic<T>` at `handle + 32 + 8i` with no length check (the
+  contract of `bufGetUnchecked`); `bufWait(b, i, expected: U32)` blocks while the low half
+  of word `i` equals `expected` (a private futex wait on Linux, a yield elsewhere; it may
+  return early, so callers wait in a loop) and `bufWake(b, i)` wakes the waiters of word
+  `i`. In the reference semantics the alias is a copy, the waits return at once and the
+  operations are the plain reads and writes; a program whose result depends on writes seen
+  through an alias is compiled-only too. What it is for: a runtime that runs its own
+  threads over one shared heap (cleverlean's parallel tasks: a work queue in heap words,
+  Lean's atomic reference counts on multi-threaded objects, idle workers parked on a futex;
+  cleverlean docs/runtime.md, "Parallel tasks"). Safe code keeps §10.4: its parallel `let`
+  needs no contract because the checks rule races out.
+  `tests/cases/unsafe_par_threads` (a component that pushes to a `&mut` capture while the
+  other allocates; each atomic operation; on every target), `tests/par/unsafe_threads.clvr` in
+  `tests/par/run.sh` (compiled only: three components add 300000 times to one word through
+  an alias and wake a fourth that waits on a futex), `err_unsafe_par_threads_safe` (the same
+  parallel `let` in safe code is still refused).
+
 **Not built:** the Lean model of unsafe code (U2's memory model is not wired to the
 emitter: a program with unsafe code reports `skip: unsafe code` in the Lean column); Lower
 calling `lib/std/unsafe_buf.clvr` instead of the Flow helpers of `Clever/Flow/Heap.lean` (the

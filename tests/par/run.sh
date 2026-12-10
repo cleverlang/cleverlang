@@ -10,7 +10,8 @@
 # the pthread-tsan build is the one that checks the runtime and the loop bodies for races.
 # The same builds run tests/cases/conc_nested.clvr through tests/par/nested_driver.c
 # (recursive fork-join, nested `par for` and parallel `let`, SPEC-v3 §10.4): every output
-# must equal the sequential build's.
+# must equal the sequential build's. tests/par/unsafe_threads.clvr (threads of unsafe code,
+# SPEC-v3 §11.4) runs as an executable with each CLEVER_THREADS and must print ok.
 #
 #   tests/par/run.sh            (needs lake build; CC, default clang)
 set -euo pipefail
@@ -54,6 +55,17 @@ for b in "${builds[@]}"; do
       echo "ok   $label: runtime unit test ok, $(( ${#sizes[@]} / 2 )) sizes match hashlib, conc_nested matches"
     fi
   done
+done
+unset CLEVER_THREADS
+# threads of unsafe code (SPEC-v3 §11.4): atomic words through an alias, a futex wait
+.lake/build/bin/clever c tests/par/unsafe_threads.clvr --exe -o "$OUT/unsafe_threads"
+for threads in "" 1 2 16; do
+  if [[ -n $threads ]]; then export CLEVER_THREADS=$threads; else unset CLEVER_THREADS; fi
+  if r=$(timeout 60 "$OUT/unsafe_threads" 2>&1) && [[ $r == ok ]]; then
+    echo "ok   unsafe_threads, CLEVER_THREADS=${threads:-unset}"
+  else
+    echo "FAIL unsafe_threads (CLEVER_THREADS=${threads:-unset}): $r"; fail=1
+  fi
 done
 unset CLEVER_THREADS
 [[ $fail -eq 0 ]] && echo "ALL OK" || { echo "FAILED"; exit 1; }

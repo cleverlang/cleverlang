@@ -3915,9 +3915,11 @@ partial def elabParComponents (p : Pos) (args : List Syntax.Arg) (exps : List (O
 /-- The Core of `par(..)`: a `par for` without sources over the component index, which
 `ParOutline` outlines and checks (SPEC-v3 §10.4). Component `k` is written into a cell
 `par$rK: Array<T, 1>` (memory, so the parallel run writes it through a pointer); the
-returned expressions read the cells back. -/
+returned expressions read the cells back. In unsafe code the index is named `par$u..`
+(`ParOutline.unsafeIdx`): the components are threads of unsafe code (SPEC-v3 §11.4, "Threads
+of unsafe code"), which `ParOutline` outlines without the checks of §10.4. -/
 partial def parLetLoop (p : Pos) (es : List Expr) : ElabM (List Stmt × List Expr) := do
-  let idx ← freshFrom "par$k"
+  let idx ← freshFrom (if (← get).f.inUnsafe then "par$u" else "par$k")
   let iv : Expr := .var .u64 idx .own
   let mut lets : List Stmt := []
   let mut cells : List (String × Ty) := []

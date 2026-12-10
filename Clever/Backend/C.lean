@@ -1715,6 +1715,12 @@ only in modules that use `par for`, so every other program stays self-contained.
 def parPrelude : List String := [
   "void clv_par_for(uint64_t count, void *ctx, void (*fn)(void *ctx, uint64_t lo, uint64_t hi));"]
 
+/-- Does the module run threads of unsafe code (SPEC-v3 §11.4, "Threads of unsafe code": the
+outlined body of a parallel `let` in `unsafe { }`, `f$$parU<k>`)? They may allocate at once,
+so the heap allocator is the thread-safe one of the task executor (`CLV_HEAP_TASKS`). -/
+def unsafeThreads (m : Module) : Bool :=
+  m.funcs.any fun f => (f.name.splitOn "$$parU").length > 1
+
 /-- The multi-core executor of suspend tasks (SPEC-v3 §10.9 C5), in `runtime/clever_rt.c`.
 `CLV_HEAP_TASKS` makes the heap counter atomic (`runtime/clever_heap.h`). -/
 def tasksPrelude : List String := [
@@ -2823,7 +2829,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if ditFns.isEmpty then [] else ditPrelude ++ [""]) ++
     (if allInsts.any (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false) then
       if host.trapReturn || host.heapHost then heapHostPrelude m host
-      else (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m
+      else (if tasksPar || unsafeThreads m then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m
      else []) ++
     -- SPEC-v2 §1.7: a `--check-elisions` build is a test build; it must check its assumptions
     (if allInsts.any (fun | .assume _ o => o.startsWith "elided:" | _ => false) then
@@ -3116,7 +3122,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     (if !usesHeap then [] else
       ["#define clv_halloc clv_halloc_impl", "#define clv_hfree clv_hfree_impl",
        "#define clv_hrealloc clv_hrealloc_impl"] ++
-      (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m ++
+      (if tasksPar || unsafeThreads m then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m ++
       ["#undef clv_halloc", "#undef clv_hfree", "#undef clv_hrealloc",
        "__attribute__((visibility(\"hidden\"))) uint8_t *clv_halloc(uint64_t size, uint32_t align) { return clv_halloc_impl(size, align); }",
        "__attribute__((visibility(\"hidden\"))) void clv_hfree(uint8_t *p) { clv_hfree_impl(p); }",

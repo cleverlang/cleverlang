@@ -1,0 +1,34 @@
+// SPEC-v3 §11.4, "Threads of unsafe code" (compiled only, tests/par/run.sh): three components
+// add to one word through an alias of `b` while a fourth waits on a futex until all three are
+// done; the alias is given up before `b` is used again. Prints "ok".
+fun spin(b: &mut Buf<U64>, k: U64): U64 {
+  // worker: add k to b[0] 100000 times atomically, then bump b[1] and wake
+  for (i in 0u64 until 100000u64) { unsafe { bufAtomicAdd(b, 0u64, k) } }
+  unsafe { bufAtomicAdd(b, 1u64, 1u64) }
+  unsafe { bufWake(b, 1u64) }
+  k
+}
+partial fun waiter(b: &mut Buf<U64>): U64 {
+  while (true) {
+    val n = unsafe { bufAtomicLoad(b, 1u64) }
+    if (n >= 3u64) { break }
+    unsafe { bufWait(b, 1u64, n.truncU32()) }
+  }
+  unsafe { bufAtomicLoad(b, 0u64) }
+}
+partial fun main(io: Io): U8 {
+  var out = io.out
+  var b = Buf<U64>()
+  b.resize(4u64, 0u64)
+  var a = unsafe { bufAlias(b) }
+  var r = 0u64
+  unsafe {
+    val (y, z, w, x) = par(spin(a, 1u64), spin(a, 2u64), spin(a, 3u64), waiter(b))
+    r = x
+  }
+  unsafe { bufUnalias(a) }
+  unsafe { bufAtomicAdd32(b, 2u64, 0xFFFFFFFFu32) }
+  val lo = b[2u64]
+  if (r == 600000u64 && b[0u64] == 600000u64 && lo == 0xFFFFFFFFu64) { out.write(b"ok\n") } else { out.write(b"bad\n") }
+  0u8
+}

@@ -2806,6 +2806,7 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
   if f.params.length != args.length then
     fail s!"call of {callee}: expected {f.params.length} arguments, got {args.length}"
   if let some r ← uncheckedBufCall? callee args then return r
+  if let some r ← sharedBufCall? callee args then return r
   let (ops, post) ← callArgs (f.params.zip args)
   -- SPEC-v3 §10.11: a heap value sent to another task (a channel element, a message
   -- argument, a value moved into a task at its spawn) is made unique first, so no block is
@@ -2932,6 +2933,74 @@ partial def uncheckedBufCall? (callee : String) (args : List Core.CallArg) :
     let a ← indexAddr { base := h, offset := Heap.offData } i (← sizeOf et)
     storeTy et a (some v)
     return some none
+  | _, _ => return none
+
+/-- Memory shared by the threads of unsafe code (SPEC-v3 §11.4, "Threads of unsafe code";
+`Clever/Prelude/unsafe.clvr`). In compiled code (`assumes` on: the optimized pipeline),
+`bufAlias(b)` is `b`'s handle with its count unchanged, `bufUnalias(b)` stores the empty
+block into `b`'s cell without dropping the old one, the `bufAtomic*` operations are calls of
+the `Flow.Atomic` helpers on element `i`'s address (`bufAtomicAdd32` on its low half), and
+`bufWait`/`bufWake` call the futex helpers. Outside the optimized pipeline (the interpreter's
+code, one thread) every one is an ordinary call of its prelude body, the reference
+semantics. -/
+partial def sharedBufCall? (callee : String) (args : List Core.CallArg) :
+    M (Option (Option Operand)) := do
+  let base := (callee.splitOn "<").headD callee
+  unless ["bufAlias", "bufUnalias", "bufAtomicLoad", "bufAtomicSwap", "bufAtomicAdd",
+          "bufAtomicCas", "bufAtomicAdd32", "bufWait", "bufWake"].contains base do return none
+  unless (← read).assumes do return none
+  let cellOf (pl : Core.Place) (write : Bool) : M Addr := do
+    let .mem cell ← placeLoc pl write | fail s!"{base}: a Buf place that is not in memory"
+    pure cell
+  let elemPtr (pl : Core.Place) (ie : Core.Expr) (write : Bool) : M Operand := do
+    let i ← need (← scalar ie)
+    let i ← stabilize i
+    let h ← cellHandle (← cellOf pl write)
+    let a ← fresh .ptr "el"
+    emit (.addr a { base := h, index := some i, scale := 8, offset := Heap.offData })
+    pure (.local a)
+  let call (fn : String) (res : Option VTy) (ops : List Operand) : M (Option Operand) := do
+    match res with
+    | some t =>
+      let d ← fresh t "atomic"
+      emit (.call .direct [d] fn ops)
+      pure (some (.local d))
+    | none =>
+      emit (.call .direct [] fn ops)
+      pure none
+  match base, args with
+  | "bufAlias", [.ref pl] => return some (some (← cellHandle (← cellOf pl false)))
+  | "bufUnalias", [.refMut pl] =>
+    let cell ← cellOf pl true
+    emit (.store .w64 cell (← emptyBlock))
+    return some none
+  | "bufAtomicLoad", [.ref pl, .val ie] =>
+    let p ← elemPtr pl ie false
+    return some (← call (Atomic.fnName .load .w64) (some (.bv .w64)) [p])
+  | "bufAtomicSwap", [.refMut pl, .val ie, .val ve] =>
+    let p ← elemPtr pl ie true
+    let v ← need (← scalar ve)
+    return some (← call (Atomic.fnName .swap .w64) (some (.bv .w64)) [p, v])
+  | "bufAtomicAdd", [.refMut pl, .val ie, .val ve] =>
+    let p ← elemPtr pl ie true
+    let v ← need (← scalar ve)
+    return some (← call (Atomic.fnName .add .w64) (some (.bv .w64)) [p, v])
+  | "bufAtomicCas", [.refMut pl, .val ie, .val ee, .val ve] =>
+    let p ← elemPtr pl ie true
+    let e ← need (← scalar ee)
+    let v ← need (← scalar ve)
+    return some (← call (Atomic.fnName .cas .w64) (some (.bv .w1)) [p, e, v])
+  | "bufAtomicAdd32", [.refMut pl, .val ie, .val ve] =>
+    let p ← elemPtr pl ie true
+    let v ← need (← scalar ve)
+    return some (← call (Atomic.fnName .add .w32) (some (.bv .w32)) [p, v])
+  | "bufWait", [.ref pl, .val ie, .val ee] =>
+    let p ← elemPtr pl ie false
+    let e ← need (← scalar ee)
+    return some (← call Atomic.waitFn none [p, e])
+  | "bufWake", [.ref pl, .val ie] =>
+    let p ← elemPtr pl ie false
+    return some (← call Atomic.wakeFn none [p])
   | _, _ => return none
 
 /-- SPEC-v3 §3.7: before a call of `f`, a member of the caller's recursive group, with

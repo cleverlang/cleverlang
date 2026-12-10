@@ -474,7 +474,8 @@ def checkProgram (prog : Program) : Except String Unit := do
   let parErr (p : Pos) (what : String) : Except String Unit :=
     throw (p.errorAt s!"par for bodies may not allocate (they read heap values through `&` but may not allocate, move, share or drop one: {what}; SPEC-v3 §2.3)")
   for f in prog.funcs do
-    if ParOutline.isParName f.name then
+    -- the threads of unsafe code (SPEC-v3 §11.4) may do heap work: the program answers for it
+    if ParOutline.isParName f.name && !ParOutline.isUnsafeParName f.name then
       if let some b := f.body then
         if let some what := parBad b.callees (heapWhatE prog.datas b) then parErr f.pos what
     if let some b := f.body then

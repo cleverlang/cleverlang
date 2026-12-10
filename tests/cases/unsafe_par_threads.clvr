@@ -1,0 +1,51 @@
+// Threads of unsafe code (SPEC-v3 §11.4): the components of a parallel `let` written in unsafe
+// code may write what they capture (`s` by `&mut`) and allocate; the program keeps them
+// disjoint. The atomic word operations on one handle (no alias here: the interpreters do not
+// model a second handle of one block). Every target agrees with the reference bodies.
+data St(val mem: Buf<U64>, val regs: Buf<U64>)
+
+fun work(s: &mut St, k: U64): U64 {
+  for (i in 0u64 until k) { s.regs.push(i *% 3u64) }
+  s.regs.len
+}
+fun side(m: &Buf<U64>, k: U64): U64 {
+  var b = Buf<U64>()
+  for (i in 0u64 until k) { b.push(i +% m.len) }
+  var t = 0u64
+  for (i in 0u64 until k) { t = t +% b[i] }
+  t
+}
+unsafe fun both(s: &mut St, m: &Buf<U64>, k: U64): U64 {
+  val (a, b) = par(work(s, k), side(m, k))
+  a *% 1000003u64 +% b
+}
+
+// a component that pushes to a captured place, another that allocates its own buffer
+export fun threads(k: U64): U64 {
+  var s = St(Buf<U64>(), Buf<U64>())
+  var m = Buf<U64>()
+  m.push(1u64)
+  m.push(2u64)
+  val r = unsafe { both(s, m, k) }
+  r *% 31u64 +% s.regs.len
+}
+
+// load, swap, fetch-add, compare-and-swap (one that stores, one that does not), the 32-bit
+// fetch-add (its carry stays in the low half), and a wake and a wait that returns at once
+export fun atomics(x: U64): U64 {
+  var w = Buf<U64>()
+  w.resize(3u64, 0u64)
+  val o1 = unsafe { bufAtomicAdd(w, 0u64, x) }
+  val o2 = unsafe { bufAtomicSwap(w, 0u64, x +% 4u64) }
+  val c1 = unsafe { bufAtomicCas(w, 0u64, x +% 4u64, 11u64) }
+  val c2 = unsafe { bufAtomicCas(w, 0u64, x +% 4u64, 13u64) }
+  val l = unsafe { bufAtomicLoad(w, 0u64) }
+  w[1u64] = 0x00000007FFFFFFFFu64
+  val h = unsafe { bufAtomicAdd32(w, 1u64, 2u32) }
+  unsafe { bufWake(w, 2u64) }
+  unsafe { bufWait(w, 2u64, 1u32) }
+  var r = o1 +% o2 *% 10u64 +% l *% 100u64 +% h.toU64() *% 1000u64 +% w[1u64]
+  if (c1) { r = r +% 1u64 }
+  if (c2) { r = r +% 2u64 }
+  r
+}

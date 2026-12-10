@@ -467,7 +467,10 @@ def unsafePrelude : String := include_str "Prelude/unsafe.clvr"
 /-- The functions of the unsafe prelude that `Lower` compiles as the access itself
 (`Lower.uncheckedBufCall?`): reserved, so no program can give the name to code that is
 not unsafe. -/
-def uncheckedBufNames : List String := ["bufGetUnchecked", "bufSetUnchecked"]
+def uncheckedBufNames : List String := ["bufGetUnchecked", "bufSetUnchecked",
+  -- memory shared by the threads of unsafe code (`Lower.sharedBufCall?`)
+  "bufAlias", "bufUnalias", "bufAtomicLoad", "bufAtomicSwap", "bufAtomicAdd", "bufAtomicCas",
+  "bufAtomicAdd32", "bufWait", "bufWake"]
 
 /-- `prog` with the declarations of the unsafe prelude when it names `Perm`, `RawPtr`,
 `unsafe` or one of `uncheckedBufNames` (and declares none of the prelude's names itself;

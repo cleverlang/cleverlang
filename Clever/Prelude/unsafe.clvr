@@ -28,3 +28,49 @@ cap class Perm models PermGhost {
 // The names are reserved: a program may not declare them.
 unsafe fun <T> bufGetUnchecked(b: &Buf<T>, i: U64): T = b[i]
 unsafe fun <T> bufSetUnchecked(b: &mut Buf<T>, i: U64, v: T) { b[i] = v }
+
+// Memory shared by the threads of unsafe code (SPEC-v3 §11.4, "Threads of unsafe code"): the
+// components of a parallel `let` written in `unsafe { }` run at once and may write what they
+// share, so they need a second handle of one block and atomic word operations. The bodies are
+// the reference semantics (one thread: the interpreters, the Lean model); compiled code does
+// the operation alone (`Flow/Lower.lean`, `sharedBufCall?`). The names are reserved.
+//
+// `bufAlias(b)`: a second handle of `b`'s block whose count is not raised (compiled code; the
+// reference body shares it). The alias must be given up with `bufUnalias` before `b`'s block
+// is freed or reallocated (grown past its capacity, shrunk), and no copy-on-write may happen
+// through it: write through it only with `bufSetUnchecked` and the atomic operations below.
+unsafe fun <T> bufAlias(b: &Buf<T>): Buf<T> = b.share()
+// `b` becomes empty without dropping its block (compiled code; the reference body drops it)
+unsafe fun <T> bufUnalias(b: &mut Buf<T>) { b = Buf<T>() }
+// Sequentially consistent atomic operations on element `i` of a `Buf<U64>` (`i < b.len`, as
+// for `bufGetUnchecked`; no copy-on-write check): load, swap and fetch-add return the old
+// value, compare-and-swap whether it stored.
+unsafe fun bufAtomicLoad(b: &Buf<U64>, i: U64): U64 = b[i]
+unsafe fun bufAtomicSwap(b: &mut Buf<U64>, i: U64, v: U64): U64 {
+  val o = b[i]
+  b[i] = v
+  o
+}
+unsafe fun bufAtomicAdd(b: &mut Buf<U64>, i: U64, v: U64): U64 {
+  val o = b[i]
+  b[i] = o +% v
+  o
+}
+unsafe fun bufAtomicCas(b: &mut Buf<U64>, i: U64, expected: U64, v: U64): Bool {
+  if (b[i] != expected) { return false }
+  b[i] = v
+  true
+}
+// fetch-add on the low 32 bits of element `i` (the high bits never change): the old low half
+unsafe fun bufAtomicAdd32(b: &mut Buf<U64>, i: U64, v: U32): U32 {
+  val o = b[i]
+  val lo = (o & 0xFFFFFFFFu64).truncU32()
+  b[i] = (o & 0xFFFFFFFF00000000u64) | (lo +% v).toU64()
+  lo
+}
+// Block until the low 32 bits of element `i` may differ from `expected` (a futex wait on Linux,
+// a yield elsewhere). It may return early (a spurious wake-up): callers wait in a loop that
+// tests their condition. One thread: it returns at once.
+unsafe fun bufWait(b: &Buf<U64>, i: U64, expected: U32) { }
+// Wake the threads waiting on element `i`.
+unsafe fun bufWake(b: &Buf<U64>, i: U64) { }

@@ -61,6 +61,19 @@ def parMark : String := "$$par"
 /-- Is `n` the name of an outlined `par for` body? -/
 def isParName (n : String) : Bool := (n.splitOn parMark).length > 1
 
+/-- The index variable of a parallel `let` written in unsafe code starts with this
+(`Elab.parLetLoop`): its components are threads of unsafe code (SPEC-v3 §11.4, "Threads of
+unsafe code"), outlined by `outlineParLet` without the checks of §10.4. -/
+def unsafeIdx : String := "par$u"
+
+/-- What follows `parMark` in the name of the outlined body of an unsafe parallel `let`
+(`f$$parU3`): `Moves` does not check it for heap work, and the C backend makes the heap
+allocator thread-safe for a module that has one. -/
+def unsafeMark : String := parMark ++ "U"
+
+/-- Is `n` the name of the outlined body of an unsafe parallel `let`? -/
+def isUnsafeParName (n : String) : Bool := (n.splitOn unsafeMark).length > 1
+
 /-- Is this loop body the call a `par for` was outlined to? -/
 def isParBody : List Stmt → Bool
   | [.expr _ (.call _ _ callee _)] => isParName callee
@@ -316,9 +329,14 @@ partial def outlineParLet (p : Pos) (idx : String) (body : List Stmt) : M (List 
       | [.expr _ e] => parLetArms e
       | _ => none)
     | fail p "internal: malformed parallel `let`"
+  -- unsafe code (SPEC-v3 §11.4, "Threads of unsafe code"): the components may write what is
+  -- declared outside (such a variable is lent `&mut` to the outlined body), use
+  -- capabilities and call any function; the program answers for the absence of races
+  let uns := idx.startsWith unsafeIdx
   let results := arms.map (·.1)
   let mut caps : List (String × Ty × BorrowMode) := []
   let mut roots : List String := []
+  let mut written : List String := []
   for (_, e) in arms do
     let evs := evE e
     if evs.any (· matches .ret) then
@@ -328,13 +346,16 @@ partial def outlineParLet (p : Pos) (idx : String) (body : List Stmt) : M (List 
       match ev with
       | .write r =>
         unless bound.contains r do
-          fail p s!"`{displayName r}` is declared outside this `par(..)`: a component may read it, but not assign it, write through it or borrow it as `&mut` (SPEC-v3 §10.4)"
+          if uns then
+            unless written.contains r do written := written ++ [r]
+          else
+            fail p s!"`{displayName r}` is declared outside this `par(..)`: a component may read it, but not assign it, write through it or borrow it as `&mut` (SPEC-v3 §10.4)"
       | .use n t m =>
         unless bound.contains n || caps.any (·.1 == n) || results.contains n do
           caps := caps ++ [(n, t, m)]
       | .call f => roots := roots ++ [f]
       | _ => pure ()
-  for (g, via) in reachable c.info roots.eraseDups do
+  for (g, via) in if uns then [] else reachable c.info roots.eraseDups do
     let how := if via.isEmpty then "" else s!" (reached through `{via}`)"
     match c.info[g]? with
     | some i =>
@@ -352,7 +373,12 @@ partial def outlineParLet (p : Pos) (idx : String) (body : List Stmt) : M (List 
   let mut modes : Std.HashMap String BorrowMode := {}
   for (r, _) in arms do modes := modes.insert r .refMut
   for (n, t, m) in caps do
-    if m == .own && !t.isAggregate && !t.isSlice && !t.isHeap then
+    if written.contains n then
+      -- unsafe code: a variable some component writes is lent `&mut`
+      params := params ++ [{ pos := p, name := n, ty := t, mode := .refMut }]
+      args := args ++ [.refMut (.var t n m)]
+      modes := modes.insert n .refMut
+    else if m == .own && !t.isAggregate && !t.isSlice && !t.isHeap then
       params := params ++ [{ pos := p, name := n, ty := t }]
       args := args ++ [.val (.var t n .own)]
     else
@@ -362,7 +388,7 @@ partial def outlineParLet (p : Pos) (idx : String) (body : List Stmt) : M (List 
   -- the arguments live in the enclosing body: inside an outlined body (nesting) its
   -- captures are borrows there
   args ← args.mapM rwA
-  let name ← emitOutlined p params body modes
+  let name ← emitOutlined p params body modes (mark := if uns then unsafeMark else parMark)
   let u := Ty.u64
   pure [.forRange p idx .w64 (.lit u 0) (.lit u arms.length)
     [.expr p (.call .unit p name args)]]
@@ -477,10 +503,10 @@ enclosing body's modes are restored afterwards. In a generic definition the body
 in the same type parameters and is called as the instance `f$$parK<T, ..>` at them, so the
 model names its type arguments (a body may use one only in static calls, `V.lit(..)`). -/
 partial def emitOutlined (p : Pos) (params : List Param) (body : List Stmt)
-    (modes : Std.HashMap String BorrowMode) : M String := do
+    (modes : Std.HashMap String BorrowMode) (mark : String := parMark) : M String := do
   let c ← read
   let k := (← get).next
-  let name := s!"{c.fname}{parMark}{k}"
+  let name := s!"{c.fname}{mark}{k}"
   let outer := (← get).modes
   modify fun s => { s with next := k + 1, modes }
   let body' ← withReader ({ · with depth := c.depth + 1 }) (rwS body)
