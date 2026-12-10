@@ -397,3 +397,31 @@ def register(m):
         ("total", lambda a: wadd(64, wadd(64, wadd(64, a[0], a[1]), a[2]), a[3]) ^ popcount(a[0]),
          [[[1, 2, 3, 4]], [[M64, 1, 0, 0]], [[0xFF, 0, 0, 0]]]),
     ]
+
+    # ------------------------------------------------------------------ eff_extern_variadic
+    # `@variadic(N)` changes only the host build's C prototype: in model mode each call runs
+    # the model (`mixRef`, `oneRef`, `TallyM.add`).
+
+    def mix(n, a, b):
+        r = wadd(64, wadd(64, (n * 3) & M64, (a * 5) & M64), b)
+        return r ^ (n ^ 1)
+
+    def tally(t, tag):
+        n = t[1]
+        n = wadd(64, n, 1)
+        x = wadd(64, tag, n)
+        n = wadd(64, n, 1)
+        y = wadd(64, tag, n)
+        return Out(wadd(64, x, y), ("t", ("TallyM", n)))
+
+    CASE["eff_extern_variadic"] = [
+        ("mix", mix, [[1, 2, 3], [0, 0, 0], [M64, M64, M64], [2**63, 7, 2**62]]),
+        ("tally", tally, [[("TallyM", 0), 5], [("TallyM", M64), 2**32 - 1]]),
+    ]
+
+    # ------------------------------------------------------------------ sandbox_read
+    # `@sandbox(read = [..])` is the executable's kernel sandbox only: the program is as written.
+
+    CASE["sandbox_read"] = [
+        ("twice", lambda x: (x * 2) & M64, [[0], [21], [M64]]),
+    ]

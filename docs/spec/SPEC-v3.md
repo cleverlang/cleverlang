@@ -2838,6 +2838,25 @@ walker, Lower and the backends are right.
    Hosts are not filtered, only ports; Linux does not restrict UDP. Tested:
    tests/sandbox/ports.clvr in run.sh and linux.sh (the allowed port works by name, the probe's
    bind of another port and connect to port 9 are denied).
+7. **`@sandbox(read = [..])`: read-only paths** (2026-12-10, issue #57). `read = ["/etc",
+   "/proc", "/sys"]` in the program's `@sandbox` names absolute paths its executable may read
+   beneath and never write (each normalized: no empty, `.` or `..` component, a trailing `/`
+   dropped; printable ASCII without `"` or `\`; each once). macOS adds
+   `(allow file-read* (subpath P))` for each path as written and for its real path (Seatbelt
+   matches resolved paths: `/etc` is `/private/etc`), and `file-read-metadata` of each symlink
+   on the way; no `file-write*` rule names them. Linux adds Landlock `READ_FILE` (and
+   `READ_DIR` on a directory) beneath each, and no other right. A path that does not exist
+   where the program runs allows nothing (`/proc` on macOS). Writing stays confined to the
+   `Fs` root: a `read` path inside the root (`CLEVER_ROOT=/`, say) cannot be read-only
+   (Landlock rights only add up), so the executable exits 70 then; a root inside a `read`
+   path (`read = ["/"]`) stays writable. Like the ports, a key left out allows nothing, so
+   `@sandbox(read = [..])` alone also denies TCP. `Fs` paths are still relative to the root:
+   the paths are for host code (`--caps=host` members, `@variadic` externs such as `open`).
+   Tested: tests/sandbox/read.clvr with probe_read.c in run.sh (Seatbelt: reading and listing
+   a listed directory reached through `/tmp` works, write, create, unlink and mkdir there are
+   `EPERM`, an unlisted directory is `EPERM`, the root stays writable; `read = ["/"]`; the
+   control without `@sandbox`; exit 70 for a path inside the root) and linux.sh (the same on
+   Linux 7.2, `EACCES`).
 
 ### 4.6 State passing: `&mut Storage` is provable
 
@@ -3076,6 +3095,22 @@ Landed by stream `lang-effects` (2026-11-12):
   destructures it (`io` is moved; `err_eff_io_destructured`), and its fields can be borrowed
   as before (`io.out.println(..)`).
 - **`extern fun m(..) = "sym"`** names a member's host symbol (§4.1), like `@symbol("sym")`.
+- **`@variadic(N) extern fun`** (2026-12-10, issue #57): the host function is C variadic, its
+  first `N` parameters fixed (a capability member's receiver not counted; `1 ≤ N ≤` the
+  parameter count) and the rest passed through `...`, as the platform ABI requires (on Apple
+  arm64 variadic arguments go on the stack, fixed ones in registers, so `open`, `fcntl`,
+  `ioctl` or `snprintf` called through a fixed-arity prototype read garbage). On a cap class
+  member it goes with `@symbol("sym")`, in either order; on a `pure extern fun` before
+  `pure`. A parameter after the fixed ones is an integer of at most 64 bits, a `Bool`, a
+  `RawPtr` or a borrow of an array or record (no float: C would promote it to `double`, Clever
+  passes its bits; no slice, no heap value). Native C declares the import
+  `extern R clv_va_f(fixed.., ...) __asm__("f")` (the symbol by an assembler label, so the
+  system headers' own prototype never conflicts) and promotes each variadic argument by its
+  Clever type (`(int)(int8_t)x` for an `I8`, `(unsigned long long)x` for a `U64`); wasm keeps
+  the fixed-arity import (no C varargs across the wasm boundary); model mode runs the model.
+  Tested: tests/variadic/run.sh (a C variadic function reads back every kind of argument,
+  `snprintf`, `open` creating a file of mode 0640; the fixed-arity control reads the stack on
+  Apple arm64), `eff_extern_variadic`, `err_variadic_*`.
 - **`Io` is §4.4's record** `Io(out, err, inp, fs, clock, rng, net, args)` (prelude
   `Clever/Prelude/io.clvr`). `Fs` (model `FsAt(dir, ro, ops)`, an oracle of answers
   `ioFsAnswer`/`ioFsByte`): `open(path, mode)` (0 read, 1 write, 2 append; a handle, 0 on

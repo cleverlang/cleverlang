@@ -98,6 +98,8 @@ Other top-level declarations:
 | `@limits(heap = 64 MiB)` | Sets deterministic heap resource ceiling for the build |
 | `@budget(code = 16384)` | Enforces maximum compiled code size in bytes (`clever c|wasm -o`) |
 | `@symbol("c_name")` | Sets external C/Wasm symbol name on `export` or `extern` |
+| `@variadic(N)` | On an `extern fun`: a C variadic host function, N fixed parameters then `...` (`@variadic(2)` for `open`) |
+| `@sandbox(connect = [443], listen = [8080], read = ["/etc"])` | The executable's kernel sandbox: TCP ports, read-only paths |
 | `@hw("name")` / `@native(alt)` | Prelude/std hardware intrinsics and native SIMD fast paths (listed in `clever trust`) |
 
 ---

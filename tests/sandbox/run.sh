@@ -16,6 +16,7 @@
 #
 # ports.clvr: `@sandbox(connect = [47123], listen = [47123])`, built without --sandbox: TCP on
 # 47123 only (bind EPERM, connect to port 9 EPERM), the host found by name.
+# read.clvr: `@sandbox(read = [..])` (issue #57): read-only paths (probe_read.c; see below).
 # Also: the same executables without --sandbox (the control: the probe succeeds everywhere);
 # an Fs root reached through a symlink (/tmp, $TMPDIR, a link of our own) works;
 # fail-closed (an Fs root that does not exist: exit 70 before main); --print-sandbox;
@@ -96,6 +97,55 @@ for root in "$lnk" "$tmpd" "$OUT/root-link"; do
   else echo "FAIL symlinked root $root (exit $code): $got"; fail=1; fi
 done
 rm -rf "$lnk" "$tmpd"
+# @sandbox(read = [..]) (issue #57): read.clvr (Fs) with a directory of ours listed, reached
+# through the /tmp symlink (its real path is /private/tmp/..), and probe_read.c: reading and
+# listing there works, writing, creating, removing and mkdir are denied by Seatbelt; /etc
+# (a symlink to /private/etc) is readable; an unlisted directory is not; the Fs root stays
+# writable. Control: the same program without @sandbox (everything succeeds). read = ["/"]
+# with the root inside it: everything readable, only the root writable. A read path inside
+# the Fs root: exit 70 before main.
+ro=$(mktemp -d /tmp/clever-ro.XXXXXX); ro2=$(mktemp -d /tmp/clever-ro.XXXXXX)
+echo "readonly data" > "$ro/data.txt"; echo "readonly data" > "$ro2/data.txt"
+mkdir -p "$OUT/read-other" "$OUT/root-read" "$OUT/root-read-open" "$OUT/root-read-all"
+echo other > "$OUT/read-other/other.txt"
+sed "s|/clever-sandbox-ro|$ro|" tests/sandbox/read.clvr > "$OUT/read.clvr"
+sed '/^@sandbox/d' "$OUT/read.clvr" > "$OUT/read-open.clvr"
+sed 's|^@sandbox(read = .*|@sandbox(read = ["/"])|' "$OUT/read.clvr" > "$OUT/read-all.clvr"
+for v in read read-open read-all; do
+  "$CLEVER" c "$OUT/$v.clvr" --exe --link tests/sandbox/probe_read.c -o "$OUT/$v"
+done
+set +e
+got=$(CLEVER_ROOT="$OUT/root-read" PROBE_RO="$ro" PROBE_OUT="$PWD/$OUT/read-other" "$OUT/read"); code=$?
+open=$(CLEVER_ROOT="$OUT/root-read-open" PROBE_RO="$ro2" PROBE_OUT="$PWD/$OUT/read-other" "$OUT/read-open")
+all=$(CLEVER_ROOT="$OUT/root-read-all" PROBE_RO="$ro" PROBE_OUT="$PWD/$OUT/read-other" "$OUT/read-all"); code_all=$?
+inside=$(CLEVER_ROOT=/tmp PROBE_RO="$ro" PROBE_OUT="$PWD/$OUT/read-other" "$OUT/read" 2>&1); code_in=$?
+set -e
+want="probe read_ro=ok(readonly data) list_ro=ok write_ro=EPERM create_ro=EPERM unlink_ro=EPERM mkdir_ro=EPERM read_etc=ok read_other=EPERM create_root=ok"
+if [[ $code == 0 && $got == *"$work_fs"* && $got == *"$want"* && -f "$ro/data.txt" && ! -e "$ro/new.txt" && ! -e "$ro/sub" \
+      && $(cat "$ro/data.txt") == "readonly data" && -f "$OUT/root-read/note.txt" ]]; then
+  echo "ok   @sandbox(read = [..]): $work_fs | ${want#probe }"
+else echo "FAIL @sandbox(read = [..]) (exit $code): $got"; echo "     want: $want"; ls -la "$ro"; fail=1; fi
+want_open="probe read_ro=ok(readonly data) list_ro=ok write_ro=ok create_ro=ok unlink_ro=ok mkdir_ro=ok read_etc=ok read_other=ok create_root=ok"
+[[ $open == *"$want_open"* ]] \
+  && echo "ok   control: without @sandbox the same probe writes, creates, removes and mkdirs there" \
+  || { echo "FAIL control without @sandbox: $open"; fail=1; }
+want_all="probe read_ro=ok(readonly data) list_ro=ok write_ro=EPERM create_ro=EPERM unlink_ro=EPERM mkdir_ro=EPERM read_etc=ok read_other=ok create_root=ok"
+[[ $code_all == 0 && $all == *"$work_fs"* && $all == *"$want_all"* ]] \
+  && echo "ok   @sandbox(read = [\"/\"]): ${want_all#probe }" \
+  || { echo "FAIL @sandbox(read = [\"/\"]) (exit $code_all): $all"; fail=1; }
+[[ $code_in == 70 && $inside == *"a read-only path of @sandbox(read = [..]) is inside the writable Fs root"* && $inside != *"read back"* ]] \
+  && echo "ok   fail-closed: a read path inside the Fs root (CLEVER_ROOT=/tmp): exit 70 before main" \
+  || { echo "FAIL read path inside the root: exit $code_in: $inside"; fail=1; }
+prof=$("$CLEVER" c "$OUT/read.clvr" --exe --print-sandbox)
+if grep -qF "(allow file-read* (subpath \"$ro\"))" <<<"$prof" && grep -qF "read-only paths [/etc, /proc, $ro]" <<<"$prof" \
+    && ! grep "file-write" <<<"$prof" | grep -qv '(subpath "ROOT")'; then
+  echo "ok   --print-sandbox: file-read* only for the read paths, file-write* only for ROOT"
+else echo "FAIL --print-sandbox:"; echo "$prof"; fail=1; fi
+"$CLEVER" trust "$OUT/read.clvr" --no-env > "$OUT/trust-read.txt"
+grep -qF "Fs, Out (@sandbox: read-only [/etc, /proc, $ro])" "$OUT/trust-read.txt" \
+  && echo "ok   clever trust: kernel sandbox Fs, Out (@sandbox: read-only [/etc, /proc, $ro])" \
+  || { echo "FAIL clever trust @sandbox(read):"; grep -i sandbox "$OUT/trust-read.txt"; fail=1; }
+rm -rf "$ro" "$ro2"
 # --sandbox belongs to executables
 if "$CLEVER" c tests/sandbox/pure.clvr --sandbox -o "$OUT/x.c" 2>/dev/null; then
   echo "FAIL clever c --sandbox without --exe was accepted"; fail=1; fi

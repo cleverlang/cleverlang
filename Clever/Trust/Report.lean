@@ -866,7 +866,11 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
   if i.host.sandbox || core.netPolicy.isSome then
     let caps := Backend.Sandbox.capsOf m
     let ports := match core.netPolicy with
-      | some p => if caps.net then s!" (@sandbox: TCP connect {p.connect}, listen {p.listen})" else ""
+      | some p =>
+        let tcp := if caps.net then [s!"TCP connect {p.connect}, listen {p.listen}"] else []
+        -- `read = [..]`: readable beneath, never writable (a path inside the Fs root: exit 70)
+        let rd := if p.read.isEmpty then [] else [s!"read-only {p.read}"]
+        if tcp.isEmpty && rd.isEmpty then "" else s!" (@sandbox: {"; ".intercalate (tcp ++ rd)})"
       | none => ""
     rs := add { sec := "tested", label := "kernel sandbox",
                 text := s!"{", ".intercalate caps.names}{ports}: what main's reachable code can call; the executable installs it before main (macOS Seatbelt, tests/sandbox/run.sh; Linux Landlock + seccomp-bpf, tests/sandbox/linux.sh) and exits 70 if it cannot",
