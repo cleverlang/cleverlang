@@ -4,6 +4,9 @@ import Clever.Proof.ViaLean
 # Clever.Cli.Core — `clever prove` (SPEC-v1 §11.4, §11.5)
 
     clever prove F.clv [-o F.proofs.json] [--cache DIR]
+                                         the laws of F's package: not the impl laws of the prelude
+                                         (`impl Eq for I32`, ..) and of other packages (std's too)
+    clever prove F.clv --all-deps        every law of the program, those of dependencies included
     clever prove F.clv --incremental     take every verdict the proof cache has, Clever's kernel's
                                          and @noabort's too; writes no manifest
     clever prove F.clv --verify M        rerun Lean ignoring the cache; fail on any difference
@@ -16,7 +19,8 @@ import Clever.Proof.ViaLean
 namespace Clever.Cli.Core
 
 def usage : List String :=
-  ["clever prove F [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental]"]
+  ["clever prove F [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental] [--all-deps]",
+   "    --all-deps  also prove the impl laws of the prelude and of dependencies (std included); by default only F's package's laws are proven"]
 
 /-- The value of option `name` and the remaining arguments. -/
 def takeOpt (name : String) : List String → Option String × List String
@@ -33,16 +37,18 @@ def dispatch (argv : List String) : Option (IO UInt32) :=
     let (verify, rest) := takeOpt "--verify" rest
     let (via, rest) := takeOpt "--via" rest
     let inc := rest.contains "--incremental"
-    let rest := rest.filter (· != "--incremental")
+    let allDeps := rest.contains "--all-deps"
+    let rest := rest.filter fun a => a != "--incremental" && a != "--all-deps"
     -- what `--incremental` shows licenses nothing: no manifest, no check of one
     if inc && (out.isSome || verify.isSome || via.isSome) then none else
     match rest, via with
     | [file], none => some do
       -- a package directory: every module's laws (one run per file that states one)
       if (← System.FilePath.isDir file) && out.isNone && verify.isNone then
-        Proof.cmdProveDir file fun f => Proof.cmdProve f none cache none (incremental := inc)
-      else Proof.cmdProve file out cache verify (incremental := inc)
-    | [file], some "lean" => some (Proof.cmdProve file out cache verify Proof.ViaLean.report)
+        Proof.cmdProveDir file fun f => Proof.cmdProve f none cache none (incremental := inc) (allDeps := allDeps)
+      else Proof.cmdProve file out cache verify (incremental := inc) (allDeps := allDeps)
+    | [file], some "lean" =>
+      some (Proof.cmdProve file out cache verify Proof.ViaLean.report (allDeps := allDeps))
     | _, _ => none
   | _ => none
 

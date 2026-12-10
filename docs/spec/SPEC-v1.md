@@ -1893,9 +1893,19 @@ Owner: Safety/Parallel. `f` and `g` must have identical signatures.
 Functions with slice parameters skip step 2 in v1 and can only answer `counterexample` or
 `unknown`.
 
-### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental]`
+### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental] [--all-deps]`
 
 Owner: Core. Runs Lean on the model and writes the **proof manifest**.
+
+- **Scope.** By default the laws of `F`'s own package are decided: not the laws of the impls
+  of the prelude (`impl Eq for I32`, ..) and of other packages, `std` included, which are
+  checked where they are written. An impl's law `Tr.l<H>` is outside when neither `Tr` nor
+  `H` names a declaration of `F`'s package (nor is the impl written there); a law the
+  decided laws' proofs name (as a Lean lemma or in a Clever script) is decided too, and a law
+  with nothing to prove is listed `unproven` as before. `ensures` clauses and loop invariants
+  are always decided. `--all-deps` decides every law of the program. The manifest lists the
+  laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M --verify`
+  (§6.4) tries the default scope, then every law.
 
 - **Key of a law** = SHA-256 of: the string `clever-proof-key-v1`; the Lean version
   (`clever prove` takes it from `lean --version` of the Lean it runs, `CLEVER_LEAN` or the

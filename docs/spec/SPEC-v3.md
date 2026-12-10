@@ -3039,7 +3039,9 @@ Landed by stream `v3c-effects` (2026-11-11):
   cannot be made, copied, stored, or passed to anything but `main`; `main` may take further
   capability parameters (their model's zero value in model mode, the host's with
   `--caps=host`). Hosts: the interpreter (`clever run F main [--clock T] [--seed S]`),
-  `runtime/clever_io.c` (`clever c F --exe -o prog [--link host.c]`) and wasm imports
+  `runtime/clever_io.c` (`clever c F --exe -o prog [--link host.c]`; the generated C is
+  written to a temporary directory and removed once `$CC` has run, unless `--keep-c` or `-g`
+  keeps it as `prog.c`, with the parallel runtime in `prog.rt/`) and wasm imports
   (`tests/io/main.mjs`). `tests/io/run.sh` runs hello, the oracles and the end-to-end example
   `tests/io/ledger.clvr` (commands read through `io.inp` drive a `Storage` capability, results
   printed through `io.out`) on all of them and native `--caps=host`; the example's transfer

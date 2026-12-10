@@ -433,6 +433,16 @@ tier: full
 inputs: tests/proof/cache.py tests/proof/cache/ Clever/Proof/ Clever/Backend/LeanModel.lean
 python3 tests/proof/cache.py --lean | tail -n 1
 
+@@ clever prove scope: the target's own laws by default, the prelude's and dependencies' with --all-deps (issue #55)
+tier: full
+inputs: tests/prove_scope/ Clever/Proof/Prove.lean Clever/Cli/Core.lean
+weight: 400
+tests/prove_scope/run.sh
+
+@@ clever c --exe: the intermediate C in a temporary directory, kept with --keep-c (issue #55)
+inputs: tests/keep_c/ tests/stack/exe.clvr tests/io/mapfile.clvr Main.lean Clever/Cli/Opts.lean
+tests/keep_c/run.sh
+
 @@ pinned performance expectations: static trap sites, check counts (SPEC-v2 §7.5)
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
 python3 tools/perf_expect.py --kinds static,count
