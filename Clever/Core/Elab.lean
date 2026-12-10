@@ -1923,8 +1923,8 @@ partial def needsContext : Syntax.Expr → Bool
     | some (.expr _ e) => needsContext e
     | _ => false
   | .whenE _ arms (some e) => arms.all (fun a => needsContext a.body) && needsContext e
-  -- SPEC-v3 §1.2: `null` (and `None`, `Ok(..)`, `Err(..)`) take their type from context
-  | .null _ | .ident _ "None" | .call _ "Ok" _ | .call _ "Err" _ => true
+  -- SPEC-v3 §1.2, §3.3: `null`, `None`, `Ok(..)`, `Err(..)`, `Buf()` take their type from context
+  | .null _ | .ident _ "None" | .call _ "Ok" _ | .call _ "Err" _ | .call _ "Buf" [] => true
   | .whenS _ _ arms el => arms.all (fun a => needsContext a.body) && (el.map needsContext).getD true
   | _ => false
 
@@ -2521,6 +2521,7 @@ partial def heapRecE (t : Ty) : ElabM Bool := do
 place keeps its own references, dropped with it. -/
 partial def shareOwned (p : Pos) (pl : Place) : ElabM Expr := do
   let t := pl.ty
+  if !(Ty.tvarsOf t).isEmpty then return .sliceOp t p .bufShare [pl] [] false
   if t.isHeap then return .sliceOp t p .bufShare [pl] [] false
   -- a heap enum is shared as a whole: its bytes, and each handle or cell of its variant
   -- (SPEC-v3 §1.7 D4; Lower calls its generated share function)
@@ -2835,10 +2836,10 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       pure [("This", ht)]
     | _, _ => pure tsub
   withTvars tvs (bounds := tbs) (tsubst := tsub) do
-  -- SPEC-v3 §3.4: every bound names a trait
+  -- SPEC-v3 §3.4: every bound names a trait (including the built-in marker `Share`)
   for (v, bs) in d.bounds do
     for b in bs do
-      unless (← get).traits.any (·.name == b) do
+      unless b == "Share" || (← get).traits.any (·.name == b) do
         throwAt d.pos s!"unknown trait `{b}` in the bound `{v}: {b}` of `{d.name}`"
   -- SPEC-v3 §3.2: a type parameter names a type of its own
   for (tp, tn) in d.tparams do
@@ -4583,6 +4584,17 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
       throwAt p "`Bytes()` takes no arguments; use `Bytes.zeros(n)` or `Bytes.withCapacity(n)`"
     expectTy p exp (.buf .u8)
     return .sliceOp (.buf .u8) p .bufNew [] [] false
+  if f == "Buf" && (← findDecl? f).isNone then
+    -- `Buf()` with an expected type `Buf<T>` (SPEC-v3 §3.3)
+    unless args.isEmpty do
+      throwAt p "`Buf()` takes no arguments; use `Buf<T>.zeros(n)` or `Buf<T>.withCapacity(n)`"
+    match exp with
+    | some (.buf et) =>
+      return .sliceOp (.buf et) p .bufNew [] [] false
+    | some t =>
+      throwAt p s!"type mismatch: expected {t}, found `Buf()`"
+    | none =>
+      throwAt p "cannot infer element type of `Buf()`: add a type annotation (e.g. `val b: Buf<U8> = Buf()`) or write `Buf<T>()`"
   if f == "par" && (← findDecl? f).isNone then return ← elabParLet p args exp
   if f == "gpuLoadTile" && (← findDecl? f).isNone then return ← elabGpuLoadTile p args exp
   if let some e ← elabUnsafeBuiltin? p f none args exp then return e
@@ -5480,6 +5492,19 @@ partial def closeBounds (bs : List (String × List String)) : ElabM (List (Strin
 supertraits), any other type by the impl table: the impl for its head, and for a generic
 impl each of its bounds on the head's arguments (strictly smaller types, so this ends). -/
 partial def implements (t : Ty) (tr : String) : ElabM Bool := do
+  -- SPEC-v3 §2.3, §3.4: `Share` is the built-in marker trait for every non-affine type
+  if tr == "Share" then
+    match t with
+    | .tvar u =>
+      let bs ← closeBounds [(u, ((← get).tbounds.lookup u).getD [])]
+      return (bs.head?.map (·.2)).getD [] |>.contains "Share"
+    | _ =>
+      if (← capInTy? t).isSome || t == .record "Perm" then return false
+      let tvs := Ty.tvarsOf t
+      if !tvs.isEmpty then
+        for u in tvs do
+          unless ← implements (.tvar u) "Share" do return false
+      return true
   match t with
   | .tvar u =>
     let bs ← closeBounds [(u, ((← get).tbounds.lookup u).getD [])]
@@ -6614,8 +6639,18 @@ partial def elabBufMethod (p : Pos) (recv : Syntax.Expr) (m : String) (args : Li
   if m == "share" && !pl.ty.isBuf && !pl.ty.isSlice && (← capInTy? pl.ty).isNone &&
       pl.ty != .record "Perm" then
     -- `x.share()` of a heap record or heap enum (SPEC-v3 §2.3); of any other value, a copy
-    -- (SPEC-v3 §2.13: code over values of any type, such as a wide map's, shares them)
+    -- (SPEC-v3 §2.13: code over values of any type, such as a wide map's, shares them).
+    -- A generic `T` has `share()` only under the bound `T: Share` (SPEC-v3 §2.3).
     unless vals.isEmpty do throwAt p "`share` takes no arguments"
+    let tvs := Ty.tvarsOf pl.ty
+    if !tvs.isEmpty then
+      unless ← implements pl.ty "Share" do
+        match pl.ty with
+        | .tvar u => throwAt p s!"cannot call `share()` on `{u}` without the bound `{u}: Share`"
+        | _ =>
+          let missing := (← tvs.filterM fun u => return !(← implements (.tvar u) "Share")).eraseDups
+          let bs := ", ".intercalate (missing.map fun u => s!"`{u}: Share`")
+          throwAt p s!"cannot call `share()` on `{pl.ty}` without the bound {bs}"
     expectTy p exp pl.ty
     return some (← shareOwned p pl)
   if m == "share" && pl.ty.isBuf then

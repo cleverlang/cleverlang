@@ -388,6 +388,8 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
   for d in prog.decls do
     match d with
     | .trait t =>
+      if t.name == "Share" then
+        errAt t.pos "`Share` is a built-in marker trait (SPEC-v3 §2.3, §3.4) and cannot be redeclared"
       let mut seen : List String := []
       let mut fs : Array Decl := #[]
       for m in t.methods do
@@ -418,6 +420,8 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
                            consts := (t.methods.filter (·.assocConst)).map (·.name) }]
       out := out ++ fs
     | .impl i =>
+      if i.trait == "Share" then
+        errAt i.pos "`Share` is a built-in marker trait implemented automatically for every non-affine type (SPEC-v3 §2.3, §3.4)"
       let some t := traits.find? (·.name == i.trait)
         | errAt i.pos s!"unknown trait `{i.trait}` in `impl {i.trait} for ..`"
       let tps := i.tparams.map (·.2)

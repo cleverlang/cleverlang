@@ -555,7 +555,7 @@ def tparamBinders (env : Env) (tps : List String) (bounds : List (String × List
   " ".intercalate (tps.map fun t =>
     s!"\{{env.tv t} : Type} [Inhabited {env.tv t}]" ++
       (if plain then s!" [ElemPlain {env.tv t}] [ElemWord {env.tv t}]" else "") ++
-      String.join (((bounds.lookup t).getD []).map fun b => s!" [{env.tname b} {env.tv t}]"))
+      String.join ((((bounds.lookup t).getD []).filter (· != "Share")).map fun b => s!" [{env.tname b} {env.tv t}]"))
 
 /-- Is `n` a trait method (the generic `Tr.m`, SPEC-v3 §3.4)? Its (trait, method). -/
 def traitMethod? (p : Program) (n : String) : Option (String × String) :=
@@ -1836,7 +1836,7 @@ def buildFields (env : Env) : Env := Id.run do
     let toks := ["Except", "Trap", "Type", "Inhabited", "Unit"] ++ ms.flatMap fun (m, _) =>
       match p.funcs.find? (·.name == s!"{tr}.{m}") with
       | some g => (g.ret :: g.params.map (·.ty)).flatMap (fun t => identTokens (tyStr env t)) ++
-          g.tparams.flatMap fun t => env.tv t :: ((g.bounds.lookup t).getD []).map env.tname
+          g.tparams.flatMap fun t => env.tv t :: (((g.bounds.lookup t).getD []).filter (· != "Share")).map env.tname
       | none => []
     -- a default method is declared as `Tr.m_default`, where the namespace `Tr` is open: a field
     -- may not be spelled like a name its body mentions
@@ -4487,7 +4487,7 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
   -- (a bound of a method's own type parameter names another trait, declared before)
   let traitDeps (tr : String) : List String := ((p.traits.lookup tr).getD []).flatMap fun (m, _) =>
     match p.generics.find? (·.name == s!"{tr}.{m}") with
-    | some g => g.bounds.flatMap fun (t, bs) => if t == "This" then [] else bs
+    | some g => g.bounds.flatMap fun (t, bs) => if t == "This" then [] else bs.filter (· != "Share")
     | none => []
   let traitOrder := (Recursion.sccs (p.traits.map (·.1)) traitDeps).flatten
   for tr in traitOrder do
@@ -4500,7 +4500,7 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
       -- a method's own type parameters (SPEC-v3 §17.11): the field is polymorphic in them
       let own := String.join ((g.tparams.drop 1).map fun t =>
         s!"\{{env.tv t} : Type} → [Inhabited {env.tv t}] → " ++
-          String.join (((g.bounds.lookup t).getD []).map fun b => s!"[{env.tname b} {env.tv t}] → "))
+          String.join ((((g.bounds.lookup t).getD []).filter (· != "Share")).map fun b => s!"[{env.tname b} {env.tv t}] → "))
       fields := fields ++ [s!"  {env.mname tr m} : {own}{String.join (ps.map (· ++ " → "))}Except Trap {res}"]
     fs := fs ++ [s!"/-- Clever: `trait {tr}` (SPEC-v3 §3.4). -/\nclass {env.tname tr} ({env.tv "This"} : Type) where\n" ++
       "\n".intercalate fields ++ "\n"]

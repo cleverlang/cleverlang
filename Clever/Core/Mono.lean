@@ -524,7 +524,12 @@ partial def shareE (env : RecordEnv) (pos : Pos) (val : Bool) (e : Expr) : Expr 
   | .ofPlace t pl => .ofPlace t (shareP env pos pl)
   | .sliceOp t q op ps as c =>
     let q' := if q.isNone then pos else q
-    .sliceOp t q op (ps.map (shareP env q')) (as.map (shareE env q' op.isBuf)) c
+    if op == .bufShare then
+      match ps with
+      | [pl] => shareOfPlace env q' (shareP env q' pl)
+      | _ => .sliceOp t q op (ps.map (shareP env q')) (as.map (shareE env q' op.isBuf)) c
+    else
+      .sliceOp t q op (ps.map (shareP env q')) (as.map (shareE env q' op.isBuf)) c
   | .cases t sc arms d =>
     .cases t (r sc) (arms.map fun | .mk vs b => .mk vs (shareE env pos val b))
       (d.map (shareE env pos val))
