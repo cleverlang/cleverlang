@@ -71,7 +71,7 @@ def needsParens (inner : BinOp) (outer : BinOp) (right : Bool) : Bool :=
 mutual
 
 partial def args (as : List Arg) (ind : Nat) : String :=
-  ", ".intercalate (as.map fun (.mk _ n v) => (n.map (· ++ " = ")).getD "" ++ expr v ind)
+  ", ".intercalate (as.map fun (.mk _ n v _) => (n.map (· ++ " = ")).getD "" ++ expr v ind)
 
 /-- An operand of a postfix form (`e.f`, `e[i]`, `e?`): parenthesized unless atomic. -/
 partial def atom (e : Expr) (ind : Nat) : String :=
@@ -128,6 +128,7 @@ partial def expr (e : Expr) (ind : Nat) : String :=
       pad (ind + 1) ++ s!"{expr c (ind + 1)} -> {body b (ind + 1)}\n") ++
       ((el.map fun x => pad (ind + 1) ++ s!"else -> {body x (ind + 1)}\n").getD "") ++ pad ind ++ "}"
   | .block _ ss => block ss ind
+  | .arena _ b => s!"arena {body b ind}"
   | .arrayLit _ es => s!"[{", ".intercalate (es.map (expr · ind))}]"
   | .arrayRepeat _ x n => s!"[{expr x ind}; {arrayLen n}]"
   | .tuple _ es => s!"({", ".intercalate (es.map (expr · ind))})"
