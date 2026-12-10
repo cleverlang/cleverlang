@@ -252,11 +252,15 @@ function clvRender(k, v) {
   return String(v);
 }
 
-/** The script entry: `sigs[name] = [[[param, kind], ...], resultKind]`. */
-function clvRunMain(instantiate, sigs, argv) {
+/** The script entry: `sigs[name] = [[[param, kind], ...], resultKind]`; `ioMain`: the program
+ * has `main(io: Io)`, which a JS module does not run (SPEC-v3 §11.7). */
+function clvRunMain(instantiate, sigs, argv, ioMain = false) {
   const [fn, ...args] = argv;
   const sig = fn === undefined ? undefined : sigs[fn];
   if (sig === undefined) {
+    if (ioMain && fn === "main")
+      console.error("clever: main(io: Io) does not run in a JS module (it has no world); " +
+                    "use `clever run F main` or `clever c F --exe` (SPEC-v3 §11.7)");
     console.error(`usage: node MODULE.mjs FN ARGS...; FN one of: ${Object.keys(sigs).join(", ")}`);
     return 2;
   }
@@ -281,12 +285,56 @@ function clvRunMain(instantiate, sigs, argv) {
       console.log(`trap: ${e.reason}`);
       return 3;
     }
+    // the engine's own stack ran out (deeper recursion than the thread's stack holds):
+    // the trap `stack overflow`, as on the other targets (SPEC-v3 §11.7)
+    if (clvIsStackExhaustion(e)) {
+      console.log("trap: stack overflow");
+      return 3;
+    }
     throw e;
   }
   const lines = [clvRender(rk, r)];
   ps.forEach(([n, k], i) => { if (k === "mbytes") lines.push(`${n} = ${clvRender(k, vals[i])}`); });
   console.log(lines.join("\n"));
   return 0;
+}
+
+/** Is `e` V8's stack exhaustion (not a DataView range error, which is a bug)? */
+function clvIsStackExhaustion(e) {
+  return e instanceof RangeError && /call stack size/i.test(String(e.message));
+}
+
+/** Thread stack of a script run (SPEC-v3 §11.7: 10^4-deep recursion needs more than node's
+ * default of about 1 MB). */
+const clvScriptStackMb = 60;
+
+/** `node f.mjs FN ARGS...`: `clvRunMain` on a worker thread with a `clvScriptStackMb` stack
+ * (`url`: this module's own URL, which the worker loads; it sees `workerData.clvScript` and
+ * runs the call). Where no worker can be started, the call runs on this thread. */
+async function clvRunScript(instantiate, sigs, url, argv, ioMain = false) {
+  let wt;
+  try { wt = await import("node:worker_threads"); } catch { wt = undefined; }
+  if (wt !== undefined && !wt.isMainThread && wt.workerData?.clvScript) {
+    wt.parentPort.postMessage(clvRunMain(instantiate, sigs, wt.workerData.argv, ioMain));
+    return;
+  }
+  if (wt === undefined) { process.exitCode = clvRunMain(instantiate, sigs, argv, ioMain); return; }
+  let w;
+  try {
+    w = new wt.Worker(new URL(url), { workerData: { clvScript: true, argv },
+                             resourceLimits: { stackSizeMb: clvScriptStackMb } });
+  } catch {
+    process.exitCode = clvRunMain(instantiate, sigs, argv, ioMain);
+    return;
+  }
+  let code;
+  w.on("message", (c) => { code = c; });
+  w.on("error", (e) => {
+    // an uncaught error of the worker (the module's own bug): reported as node reports one
+    console.error(e);
+    code = 1;
+  });
+  w.on("exit", (c) => { process.exitCode = code ?? (c || 1); });
 }
 
 function clvInstanceTemplate(L) {

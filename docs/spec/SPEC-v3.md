@@ -3187,7 +3187,10 @@ Owner `gpu` (floats matter first on GPUs). Types `F32`, `F64`; literals `1.5f32`
   results on the float kernels.
 - **No `F64` on the GPU.** Apple GPUs have no `double` in MSL, so `F64` anywhere in a
   `kernel fun` or `par(gpu)` body is a compile error (`F64 is not available in Metal
-  kernels`). `F32` only.
+  kernels`). `F32` only. The rule is per backend: every command but `clever cuda` and
+  `clever wgsl` checks a program for Metal (`err_gpu_f64`, `err_gpu_kernel_f64`, at the
+  declaration of a `kernel fun`); `clever wgsl` rejects `F64` with its own message (WGSL has
+  no `f64`), and `clever cuda` builds it (CUDA GPUs have `double`).
 - **Subnormals on Metal** are measured, not assumed: G4 runs the `flt_*` subnormal cases
   as Metal kernels on the device in safe mode, and the outcome is recorded in §15. **Measured (G4, 2026-11-12, Apple M5 Max, safe
   math, AOT and `--msl-source` alike): the GPU flushes F32 subnormals to zero**, as
@@ -3782,8 +3785,9 @@ lemmas a build used and every rewrite that has none as `trusted (no lemma)`. Pro
 
 As built (stream `diagnostics`, 2026-11-13; how to use it: `docs/guides/DEBUGGING.md`). `clever c
 -g`, `clever wasm -g` (the C route) and `clever js -g`: `Lower` (`Ctx.debugLines`, carried
-in `Optimize.Options.debugLines`) wraps each statement's code in a Flow block labelled
-`line$N$k`, and the Flow optimizer is off, so every statement keeps its own code. The C
+in `Optimize.Options.debugLines`) wraps each statement's code, and the code of an expression
+body or of a block's tail value (`fun f(x) = x * x`; `Lower.atLine`, at the line of its first
+operation that can trap or call), in a Flow block labelled `line$N$k`, and the Flow optimizer is off, so every statement keeps its own code. The C
 printer puts `#line N "F.clvr"` (the absolute path) before **every** C line of such a block
 (`Backend.C.spreadLines`: a single `#line` would number the statement's later C lines
 `N+1, N+2, ..`), maps a function's declarations to its first statement (where a breakpoint on

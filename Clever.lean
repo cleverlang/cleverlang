@@ -10,6 +10,7 @@ import Clever.Prim.GpuHw
 import Clever.Prim
 import Clever.Syntax.Token
 import Clever.Syntax.AST
+import Clever.Syntax.Print
 import Clever.Syntax.Lexer
 import Clever.Syntax.Parser
 import Clever.Syntax.Parse.Packages

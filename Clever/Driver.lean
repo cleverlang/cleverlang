@@ -1,6 +1,7 @@
 import Clever.Toolchain
 import Clever.Syntax.Parser
 import Clever.Syntax.Tests
+import Clever.Syntax.Print
 import Clever.Pkg.Load
 import Clever.Macro
 import Clever.Pkg.Lock
@@ -536,7 +537,7 @@ def parse (src : String) : Except String Syntax.Program := do
 module is lowered, optimized, scheduled and legalized like the C path; each kernel module is optimized
 the same way and legalized by `Legalize.legalizeWasmC` (64-bit values, `U128` split). -/
 def buildMetal (core : Core.Program) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) :
+    (proven : List (String × Nat × String) := []) (allowF64 : Bool := false) :
     Except String (Flow.Module × List (Flow.GpuKernel.Kernel × String)) := do
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
@@ -551,7 +552,7 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let km := if optimize then Flow.CopySplit.run km true else km
     let km ← Flow.Legalize.legalizeWasmC km
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
-    pure (k, ← Backend.Metal.emitMSL k km)
+    pure (k, ← Backend.Metal.emitMSL k km allowF64)
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/
@@ -658,6 +659,14 @@ def checkLayoutAttrs (core : Core.Program) : Except String Unit := do
     let p := ((f.body.map Core.Recursion.callsOf).getD []).find? (·.1 == callee) |>.map (·.2)
     throw ((p.getD f.pos).errorAt s!"`@musttail fun {f.name}`: the call of `{callee}` is not a tail call: {b.why}")
 
+/-- The GPU backend a command builds for. The frontend checks every `par(gpu) for` and
+`kernel fun` against the kernel profile on every target; the F64 rule is per backend (SPEC-v3
+§5.7): Metal has no `double`, so on `metal` (every command but `clever cuda` and `clever wgsl`)
+F64 is a compile error; CUDA has `double`; WGSL rejects F64 with its own message. -/
+inductive GpuBackend where
+  | metal | cuda | wgsl
+  deriving BEq, Repr, Inhabited
+
 /-- The checks of `frontend` after parsing, as named stages in any monad: `stage name act`
 runs one step (`CLEVER_BUILD_TIMING=1` times each, `Pkg.Build`); `checkAstWith` is this in
 `Except`. `index` turns on the position index (SPEC-v3 §7.6) and `script` script mode (§7.1).
@@ -666,7 +675,8 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (stage : {α : Type} → String → (Unit → Except String α) → m α)
     (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false)
-    (check : Option (String → (Unit → Except String Unit) → m Unit) := none) :
+    (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
+    (gpu : GpuBackend := .metal) :
     m (Core.Program × Array Core.Index.Entry) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
@@ -694,13 +704,13 @@ def checkAstStaged {m : Type → Type} [Monad m]
   check "layout-attrs" fun _ => checkLayoutAttrs core
   check "gpu+kernel" fun _ => do
     if Flow.GpuKernel.programHasGpu core then
-      let (_, ks) ← buildMetal core
+      let (_, ks) ← buildMetal core (allowF64 := gpu != .metal)
       for (k, _) in ks do Flow.GpuWarp.check k
     -- SPEC-v3 §5.2: a `kernel fun` satisfies the profile at its declaration
     if core.funcs.any (·.isKernel) then
       let (m, _) ← Flow.Lower.lowerProgramWith core false false false []
       for f in core.funcs do
-        if f.isKernel then Backend.Metal.checkKernelFun m f
+        if f.isKernel then Backend.Metal.checkKernelFun m f (metal := gpu == .metal)
   check "proofs+lemma-graph" fun _ => do
     -- SPEC-v3 §9.3: a `proof by` text is a Clever proof unless it starts with `lean:`
     for l in core.laws do
@@ -721,13 +731,15 @@ def checkAstStaged {m : Type → Type} [Monad m]
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
-    (hostCaps : Bool := false) (seqPar : Bool := false) :
+    (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal) :
     Except String (Core.Program × Array Core.Index.Entry) :=
   checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
+    (gpu := gpu)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core. -/
-def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) : Except String Core.Program :=
-  (·.1) <$> checkAstWith ast false none hostCaps
+def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal) :
+    Except String Core.Program :=
+  (·.1) <$> checkAstWith ast false none hostCaps (gpu := gpu)
 
 /-- `frontend`, also returning the position index of the elaboration when `index` is set
 (SPEC-v3 §7.6; `clever lsp`). -/
@@ -764,11 +776,13 @@ def sealPackages (src : String) (core : Core.Program) (r? : Option Pkg.Resolved 
 /-- Source → checked Core: parse, elaborate, `Secrecy.check` (SPEC-v1 §9), `ParOutline.run`
 (§10), ownership check, in that order (§2 F5). A program with a `par(gpu) for` must also
 compile for Metal, on every target: a body outside the kernel profile is a compile error
-(§10.5), not something only `clever metal` finds. -/
-def frontend (src : String) (hostCaps : Bool := false) : Except String Core.Program :=
+(§10.5), not something only `clever metal` finds. `gpu` is the GPU backend the command
+builds for (`GpuBackend`): only the F64 rule depends on it. -/
+def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .metal) :
+    Except String Core.Program :=
   (do
     let (ast, r?) ← parseResolved src
-    sealPackages src (← checkAst ast hostCaps) r?).mapError (Pkg.relocate src)
+    sealPackages src (← checkAst ast hostCaps gpu) r?).mapError (Pkg.relocate src)
 
 /-- A compiled module with what the trust report needs (SPEC-v1 §12): the assumptions
 Lower emitted, the proven `ensures` conjuncts it could not use, and every trap site the
@@ -1124,7 +1138,7 @@ optimizer's options (its translation validator's mode: `clever cuda --tv`, `$CLE
 def compileCuda (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
-  let core ← frontend src
+  let core ← frontend src (gpu := .cuda)
   let (host, ks) ← buildCuda core optimize proven opts
   let c ← Backend.C.emitC host
   pure (if ks.isEmpty then c else c ++ Backend.Cuda.emitStubs ks ++ "\n")
@@ -1134,7 +1148,7 @@ standalone `kernel fun` in `src`. -/
 def compileCU (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
-  let core ← frontend src
+  let core ← frontend src (gpu := .cuda)
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
     (if optimize then proven else [])
@@ -1158,13 +1172,52 @@ def compileCU (src : String) (optimize : Bool := true)
       kfs := kfs ++ [(core, cf, km)]
   Backend.Cuda.emitCUModule ks kfs
 
+/-- `clever expand --derive F` (SPEC-v3 §3.6): the impls (and helper functions) that the
+`@derive(...)` attributes of the program's own types generate, as Clever text
+(`Syntax.Print`). The program is checked first, so a program that does not compile prints its
+errors instead. -/
+def expandDerive (src : String) : Except String String := do
+  let _ ← frontend src
+  let (ast, _) ← parseResolved src
+  -- as `Core.Elab` sees the declarations when it derives (module instances expanded, member
+  -- and capability classes desugared)
+  let ast ← Core.Instantiate.run ast
+  let ast ← Core.Caps.desugar ast
+  let ast ← Core.Actors.desugar ast
+  let own (d : Syntax.Decl) : Bool := match d with
+    | .data dd => dd.derivedProofs.role == .own
+    | .enum ed => ed.derivedProofs.role == .own
+    | _ => false
+  let groups := (← Core.Derive.derivedDecls ast).filter (own ·.1)
+  let header :=
+    "// The impls `@derive(...)` generates (SPEC-v3 §3.6), as the compiler adds them after each\n" ++
+    "// type. Names with `$` are the compiler's own (kept apart from the program's names); they\n" ++
+    "// cannot be written in source.\n"
+  if groups.isEmpty then return header ++ "// (no type of this file derives a trait)\n"
+  let parts := groups.map fun (d, gen) =>
+    let (what, derives) := match d with
+      | .data dd => (if dd.isValue then s!"value class {dd.name}" else s!"data {dd.name}", dd.derives)
+      | .enum ed => (s!"enum {ed.name}", ed.derives)
+      | d => (d.name, [])
+    s!"// @derive({", ".intercalate (derives.map (·.2))}) on {what}\n" ++
+      "\n\n".intercalate (gen.map Syntax.Print.decl) ++ "\n"
+  return header ++ "\n" ++ "\n".intercalate parts
+
 /-- `clever js` (SPEC-v3 §11.2): Core → Flow optimized as on the wasm path, legalized for
 `w32` (32-bit limbs), printed as an ES module (`Backend.Js.emitJs`). -/
 def compileJs (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
   let core ← frontend src
+  -- the JS target has no world (SPEC-v3 §11.7: the typed API and `node f.mjs FN ARGS`), so
+  -- the entry `main(io: Io)` (§4.5) is not built for it: a program that is only that entry
+  -- is refused, and the script mode of one with exports says so for `main`
+  let ioMain := core.findFunc? "clever_main"
+  if let some f := ioMain then
+    unless core.funcs.any (fun g => g.isExport && g.name != "clever_main") do
+      throw (f.pos.errorAt "`clever js` cannot build `main(io: Io)`: a JS module has no world to run it with, only its exports (SPEC-v3 §4.5, §11.7); use `clever run F main` or `clever c F --exe`")
   Backend.Js.emitJs (← toFlow core .w32 optimize proven opts) (Backend.Js.apiSigs core)
+    ioMain.isSome
 
 /-! ### Source maps for `clever js -g` (SPEC-v3 §6.6) -/
 
@@ -1256,7 +1309,7 @@ def buildWGSL (core : Core.Program) (optimize : Bool := true)
 WebGPU WGSL 1.0 (32-bit limbs). -/
 def compileWGSL (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) : Except String String := do
-  let core ← frontend src
+  let core ← frontend src (gpu := .wgsl)
   let wks ← buildWGSL core optimize proven
   Backend.WGSL.emitWGSLKernels wks
 
