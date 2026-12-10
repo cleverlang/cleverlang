@@ -340,6 +340,10 @@ tests/effects/check.sh
 inputs: tests/caps/ tests/cases/
 tests/caps/run.sh
 
+@@ variadic C externs: @variadic(N) prototypes and promotions, run natively (issue #57)
+inputs: tests/variadic/ Clever/Backend/C.lean Clever/Flow/Lower.lean
+tests/variadic/run.sh
+
 @@ hosts that keep serving: --trap=return, clv_reset, wasm --heap=host (SPEC-v3 §2.4)
 inputs: tests/heap/
 tests/heap/reset/run.sh

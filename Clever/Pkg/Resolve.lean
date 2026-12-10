@@ -920,7 +920,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
   let act : R Decl := match d with
     | .limits p h s => pure (.limits p h s)
     | .budget p c => pure (.budget p c)
-    | .sandbox p c l => pure (.sandbox p c l)
+    | .sandbox p c l r => pure (.sandbox p c l r)
     | .consensus p => pure (.consensus p)
     | .loopHints hs => pure (.loopHints hs)
     | .typeAlias p n t => return .typeAlias p (gn n) (← env.ty t)

@@ -439,6 +439,10 @@ structure FunDecl where
   /-- `@symbol("sym")` on a capability member (SPEC-v3 §4.4, §4.6): the host symbol a
   `--caps=host` build calls (default `C_m` for member `m` of `cap class C`). -/
   hostSymbol : Option String := none
+  /-- `@variadic(N)` on an `extern fun` (issue #57): the host function is a C variadic
+  function whose first `N` parameters (not counting a capability member's receiver `this`)
+  are its fixed parameters, and the rest are passed through `...`. With its position. -/
+  variadic : Option (Pos × Nat) := none
   /-- A member of `cap class C` (SPEC-v3 §4.4): `some C`. Its first parameter is the
   receiver `this`. -/
   capOf    : Option String := none
@@ -619,11 +623,12 @@ inductive Decl where
   | limits (pos : Pos) (heap : Option Nat) (stack : Option Nat)
   /-- `@budget(code = N unit)` (SPEC-v3 §6.7): the code-size budget in bytes. -/
   | budget (pos : Pos) (code : Nat)
-  /-- `@sandbox(connect = [443], listen = [8080])`: the network the program's executable may
-  use, which the kernel sandbox enforces (`Backend.Sandbox`): outbound TCP to the `connect`
-  ports, binding and accepting TCP on the `listen` ports, nothing else. A program that says it
-  always installs the sandbox (`clever c --exe`, `clever build`). -/
-  | sandbox (pos : Pos) (connect : List Nat) (listen : List Nat)
+  /-- `@sandbox(connect = [443], listen = [8080], read = ["/etc"])`: what the program's
+  executable may use beyond its capabilities' own, which the kernel sandbox enforces
+  (`Backend.Sandbox`): outbound TCP to the `connect` ports, binding and accepting TCP on the
+  `listen` ports, reading (never writing) beneath the absolute `read` paths, nothing else. A
+  program that says it always installs the sandbox (`clever c --exe`, `clever build`). -/
+  | sandbox (pos : Pos) (connect : List Nat) (listen : List Nat) (read : List String)
   /-- `@consensus` (SPEC-v3 §5.7): the program is consensus code; floats are rejected. -/
   | consensus (pos : Pos)
   /-- `@unroll` (`true`) / `@rolled` (`false`) of the range loops, by the position of their

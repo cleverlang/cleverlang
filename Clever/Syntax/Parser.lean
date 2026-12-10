@@ -165,6 +165,31 @@ def expectIdent (what : String) : P (Pos × String) := do
   | .ident n => bump_; return (t.pos, n)
   | _ => expected what
 
+/-- Why `p` cannot be a path of `@sandbox(read = [..])`, if it cannot: the kernel sandbox
+gets it as written, so it is absolute and normalized (no empty, `.` or `..` component, at
+most a trailing `/`), and it goes into a Seatbelt profile string (printable ASCII, no `"` or
+`\`). -/
+def sandboxReadPathError (p : String) : Option String :=
+  let comps := (p.drop 1).toString.splitOn "/"
+  let comps := if p.length > 1 && p.endsWith "/" then comps.dropLast else comps
+  if p.isEmpty then some "a path of `read` cannot be empty"
+  else if !p.startsWith "/" then
+    some s!"a path of `read` is absolute (starts with `/`), not \"{p}\": the kernel sandbox does not know the run's directory"
+  else if p.any fun c => c.toNat < 32 || c.toNat >= 127 || c == '"' || c == '\\' then
+    some s!"a path of `read` is printable ASCII without `\"` or `\\`, not {p.quote}"
+  else if p != "/" && comps.any (fun c => c.isEmpty || c == "." || c == "..") then
+    some s!"a path of `read` is normalized (no empty, `.` or `..` component), not \"{p}\""
+  else none
+
+/-- The `N` of `@variadic(N)` (the attribute token at `p`, its argument `arg`). -/
+def variadicCount (p : Pos) (arg : Option String) : P Nat := do
+  let some a := arg
+    | failAt p "`@variadic` needs the number of fixed parameters: `@variadic(N)`, as `@variadic(2)` for C's `int open(const char *, int, ...)`"
+  let some k := a.toNat?
+    | failAt p s!"`@variadic(N)`: N is the number of fixed parameters (digits), not `{a}`"
+  unless 0 < k do failAt p "`@variadic(0)`: a C variadic function has at least one fixed parameter before `...`"
+  return k
+
 /-- After a syntax error in a statement that starts at token `start` (the error at token
 `j`): skip to the end of the statement, the first newline or `;` outside brackets after the
 error, or to the `}` that closes the enclosing block (left for the block to read). Always
@@ -2140,35 +2165,57 @@ partial def parseDecl : P Decl := do
     expect_ .rparen "`)` to close `@limits(..)`"
     return .limits t.pos heap stack
   | .attr "sandbox" _ =>
-    -- `@sandbox(connect = [443, 80], listen = [8080])`: the TCP ports the kernel sandbox allows
+    -- `@sandbox(connect = [443, 80], listen = [8080], read = ["/etc"])`: the TCP ports the
+    -- kernel sandbox allows, and the absolute paths it allows reading (never writing) beneath
     bump_
     expect_ .lparen "`(` after `@sandbox`"
     let mut connect : Option (List Nat) := none
     let mut listen : Option (List Nat) := none
+    let mut read : Option (List String) := none
     if (← peekTok) != .rparen then
       repeat
-        let (q, key) ← expectIdent "`connect` or `listen` in `@sandbox(..)`"
-        unless key == "connect" || key == "listen" do
-          failAt q s!"`@sandbox` sets `connect` and `listen` (TCP ports), not `{key}`"
-        if (key == "connect" && connect.isSome) || (key == "listen" && listen.isSome) then
+        let (q, key) ← expectIdent "`connect`, `listen` or `read` in `@sandbox(..)`"
+        unless key == "connect" || key == "listen" || key == "read" do
+          failAt q s!"`@sandbox` sets `connect` and `listen` (TCP ports) and `read` (paths), not `{key}`"
+        if (key == "connect" && connect.isSome) || (key == "listen" && listen.isSome) ||
+            (key == "read" && read.isSome) then
           failAt q s!"`{key}` is set twice in `@sandbox`"
         expect_ .assign s!"`=` after `{key}`"
-        expect_ .lbracket s!"`[` to start the ports of `{key}`"
-        let mut ports : List Nat := []
-        if (← peekTok) != .rbracket then
-          repeat
-            let n ← peek
-            let .intLit v none _ := n.tok | failAt n.pos "expected a TCP port such as `443`"
-            unless 0 < v && v < 65536 do failAt n.pos s!"a TCP port is 1 to 65535, not {v}"
-            if ports.contains v then failAt n.pos s!"port {v} is listed twice"
-            bump_
-            ports := ports ++ [v]
-            if (← peekTok) == .comma then bump_ else break
-        expect_ .rbracket s!"`]` to close the ports of `{key}`"
-        if key == "connect" then connect := some ports else listen := some ports
+        if key == "read" then
+          expect_ .lbracket "`[` to start the paths of `read`"
+          let mut paths : List String := []
+          if (← peekTok) != .rbracket then
+            repeat
+              let n ← peek
+              let .strLit [txt] [] := n.tok
+                | failAt n.pos "expected an absolute path such as `\"/etc\"` (a plain string literal)"
+              let path := String.ofList (txt.map Char.ofNat)
+              if let some why := sandboxReadPathError path then failAt n.pos why
+              -- one spelling per directory: a trailing `/` is dropped (`"/etc/"` is `"/etc"`)
+              let path := if path.length > 1 && path.endsWith "/" then path.dropRight 1 else path
+              if paths.contains path then failAt n.pos s!"path \"{path}\" is listed twice in `read`"
+              bump_
+              paths := paths ++ [path]
+              if (← peekTok) == .comma then bump_ else break
+          expect_ .rbracket "`]` to close the paths of `read`"
+          read := some paths
+        else
+          expect_ .lbracket s!"`[` to start the ports of `{key}`"
+          let mut ports : List Nat := []
+          if (← peekTok) != .rbracket then
+            repeat
+              let n ← peek
+              let .intLit v none _ := n.tok | failAt n.pos "expected a TCP port such as `443`"
+              unless 0 < v && v < 65536 do failAt n.pos s!"a TCP port is 1 to 65535, not {v}"
+              if ports.contains v then failAt n.pos s!"port {v} is listed twice"
+              bump_
+              ports := ports ++ [v]
+              if (← peekTok) == .comma then bump_ else break
+          expect_ .rbracket s!"`]` to close the ports of `{key}`"
+          if key == "connect" then connect := some ports else listen := some ports
         if (← peekTok) == .comma then bump_ else break
     expect_ .rparen "`)` to close `@sandbox(..)`"
-    return .sandbox t.pos (connect.getD []) (listen.getD [])
+    return .sandbox t.pos (connect.getD []) (listen.getD []) (read.getD [])
   | .attr "budget" _ =>
     -- `@budget(code = N unit)` (SPEC-v3 §6.7)
     bump_
@@ -2273,9 +2320,17 @@ partial def parseDecl : P Decl := do
         priv := true
         bump_
         n ← peek
-      if let .attr "symbol" arg := n.tok then
-        let some a := arg | failAt n.pos "`@symbol` needs the host symbol: `@symbol(\"name\")`"
-        sym := some a
+      -- `@symbol("sym")` and `@variadic(N)`, in either order
+      let mut var : Option (Pos × Nat) := none
+      repeat
+        if let .attr "symbol" arg := n.tok then
+          if sym.isSome then failAt n.pos "`@symbol` is given twice"
+          let some a := arg | failAt n.pos "`@symbol` needs the host symbol: `@symbol(\"name\")`"
+          sym := some a
+        else if let .attr "variadic" arg := n.tok then
+          if var.isSome then failAt n.pos "`@variadic` is given twice"
+          var := some (n.pos, ← variadicCount n.pos arg)
+        else break
         bump_
         skipNls
         n ← peek
@@ -2287,6 +2342,7 @@ partial def parseDecl : P Decl := do
         failAt n.pos s!"a member of `cap class {name}` is `extern fun m(&this, ...)` or `[inline] fun m(this, ...)`"
       if ext || inl then bump_
       if !ext && sym.isSome then failAt n.pos "`@symbol` names the host symbol of an `extern fun` member"
+      if !ext && var.isSome then failAt n.pos "`@variadic(N)` declares the C prototype of an `extern fun` member"
       let f ← parseFun n.pos false ext inl (some name)
       let ok := match f.params.head? with
         | some q => q.name == "this"
@@ -2304,7 +2360,7 @@ partial def parseDecl : P Decl := do
         bump_
         if sym.isSome then failAt st.pos s!"member `{f.name}` has two host symbols (`@symbol` and `= \"..\"`)"
         sym := some (String.mk (txt.map Char.ofNat))
-      ms := ms.push { f with capOf := some name, hostSymbol := sym, capPrivate := priv }
+      ms := ms.push { f with capOf := some name, hostSymbol := sym, capPrivate := priv, variadic := var }
     return .data { pos := t.pos, name, fields := [], capModel := some (mp, model), capMembers := ms.toList }
   | .ident "value" =>
     -- `value class C(val v: T)` (SPEC-v3 §1.1); `value` is contextual here
@@ -2394,6 +2450,18 @@ partial def parseDecl : P Decl := do
       if dd.capModel.isNone then failAt t.pos "`@world` must be followed by a `cap class`"
       return .data { dd with capWorld := true }
     | d => failAt d.pos "`@world` must be followed by a `cap class`"
+  | .attr "variadic" arg =>
+    -- `@variadic(N) extern fun f(..)` (issue #57): `f` is a C variadic function, its first N
+    -- parameters fixed and the rest passed through `...`
+    let n ← variadicCount t.pos arg
+    bump_
+    skipNls
+    match ← parseDecl with
+    | .func f =>
+      unless f.isExtern do failAt f.pos "`@variadic(N)` must be followed by an `extern fun` (or `pure extern fun`)"
+      if f.variadic.isSome then failAt f.pos "`@variadic` is given twice"
+      return .func { f with variadic := some (t.pos, n) }
+    | d => failAt d.pos "`@variadic(N)` must be followed by an `extern fun` (or `pure extern fun`)"
   | .attr "consensus" _ =>
     -- `@consensus` (SPEC-v3 §5.7): consensus code, no floats
     bump_

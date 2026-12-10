@@ -3736,9 +3736,17 @@ def lowerImport (f : Core.Func) : Import :=
       else .bv .w64 :: (f.params.drop 1).flatMap paramVTys
     { name := f.name, params := ps, results := resultVTys f.ret }
   else
-    { name := f.name
-      params := (if f.ret.isAggregate then [VTy.ptr] else []) ++ f.params.flatMap paramVTys
-      results := resultVTys f.ret }
+    let params := (if f.ret.isAggregate then [VTy.ptr] else []) ++ f.params.flatMap paramVTys
+    match f.varArgs with
+    | none => { name := f.name, params, results := resultVTys f.ret }
+    | some k =>
+      -- `@variadic(N)`: the last `k` parameters go through `...` (Elab allowed only one-word
+      -- types there: integers, Bool, RawPtr and borrows)
+      let vps := f.params.drop (f.params.length - k)
+      let signed := vps.flatMap fun q =>
+        (paramVTys q).map fun _ => q.mode == .own && q.ty matches .sint _
+      { name := f.name, params, results := resultVTys f.ret
+        fixed := some (params.length - (vps.flatMap paramVTys).length), varSigned := signed }
 
 /-- Serialize a folded value with the layout of `Types.lean`. -/
 partial def writeValue (env : RecordEnv) (buf : Array UInt8) (off : Nat) (v : Value) :

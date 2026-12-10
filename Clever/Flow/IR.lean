@@ -380,6 +380,13 @@ structure Import where
   module  : String := "env"
   params  : List VTy
   results : List VTy
+  /-- A C variadic host function (`@variadic(N) extern fun`, issue #57): `some k`, its first
+  `k` entries of `params` are the prototype's fixed parameters and the rest go through
+  `...`. Only the native C backend uses it (a wasm import has no C varargs). -/
+  fixed   : Option Nat := none
+  /-- For each parameter passed through `...`: is its Clever type signed? The C backend
+  promotes it by that (`(int)(int8_t)x`, not `(int)x` of the unsigned bits). -/
+  varSigned : List Bool := []
   deriving Repr, BEq, Inhabited
 
 /-- A read-only constant data segment (folded array/record `const`s). -/

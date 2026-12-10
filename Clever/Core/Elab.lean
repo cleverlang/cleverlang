@@ -3049,6 +3049,26 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   -- no ambient authority (SPEC-v3 §4.5 rule 3): an extern outside a `cap class` is pure
   if d.isExtern && !d.isPure && d.capOf.isNone then
     throwAt d.pos s!"extern fun {d.name} has effects only a capability can grant; declare it in a cap class, or pure extern with a model"
+  -- `@variadic(N)` (issue #57): the C prototype ends in `...` after N fixed parameters
+  let mut varArgs : Option Nat := none
+  if let some (vp, n) := d.variadic then
+    unless d.isExtern do throwAt vp "`@variadic(N)` declares the C prototype of an `extern fun`"
+    -- a capability member's receiver is not a C parameter (erased in a `--caps=host` build)
+    let cParams := if d.capOf.isSome then params.drop 1 else params
+    unless n ≤ cParams.length do
+      throwAt vp s!"`@variadic({n})` on `extern fun {displayFn d.name}`: it has {cParams.length} parameter{if cParams.length == 1 then "" else "s"}{if d.capOf.isSome then " besides the receiver" else ""}, so at most {cParams.length} can be fixed"
+    for q in cParams.drop n do
+      -- what C passes through `...` after the default argument promotions: integers of at
+      -- most 64 bits (promoted at the call, by their signedness), Bool and pointers
+      let ok := match q.mode, q.ty with
+        | .own, .bool | .own, .rawPtr => true
+        | .own, .uint w | .own, .sint w => w.bits ≤ 64
+        | .own, _ => false
+        | _, .slice _ => false
+        | _, _ => true
+      unless ok do
+        throwAt q.pos s!"variadic parameter `{q.name}: {if q.mode == .own then "" else "&"}{q.ty}` of `extern fun {displayFn d.name}`: a value passed through C `...` is an integer of at most 64 bits, a Bool, a RawPtr or a borrow of an array or record (not a float, a slice or a heap value)"
+    varArgs := some (cParams.length - n)
   if d.isExtern && !d.isPure && !d.ensures.isEmpty then
     throwAt (d.ensures.headD default).pos
       s!"`ensures` on `extern fun {d.name}`: nothing could justify it (only `requires` is allowed on an extern)"
@@ -3177,7 +3197,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
                      noabort := d.noabort, noabortStrict := d.noabortStrict,
                      cold := d.cold, inlineAlways := d.inlineAlways, musttail := d.musttail,
                      isPure := d.isPure, models := d.models.map (·.2), comptime := d.isComptime,
-                     existsProof := d.existsProof.map (·.2), hostSymbol := d.hostSymbol,
+                     existsProof := d.existsProof.map (·.2), hostSymbol := d.hostSymbol, varArgs,
                      eff := { «partial» := d.isPartial },
                      bounds := tbs,
                      genericBody := tpl.any (!·.tsubst.isEmpty),
@@ -9944,9 +9964,9 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
     -- `@sandbox` (Backend.Sandbox): the network the executable's kernel sandbox allows
     let mut netPolicy : Option NetPolicy := none
     for d in prog.decls do
-      if let .sandbox p c l := d then
+      if let .sandbox p c l r := d then
         if netPolicy.isSome then throwAt p "`@sandbox` is given twice"
-        netPolicy := some { connect := c, listen := l }
+        netPolicy := some { connect := c, listen := l, read := r }
     let s ← get
     let loopHints := (prog.decls.flatMap fun d => match d with
       | .loopHints hs => hs
