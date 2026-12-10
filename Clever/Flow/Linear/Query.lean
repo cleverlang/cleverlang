@@ -982,7 +982,10 @@ partial def guard (i : Inst) (c : Operand) (trapWhen : Bool) (r : TrapReason) (k
 
 /-- A loop (§1.5): head atoms, candidate invariants, Houdini. -/
 partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) := do
-  let ws := ((← (writesOf b).filterM isSlot)).eraseDups
+  -- (`eraseDups` keeps first occurrences, as this does, but is quadratic in the writes)
+  let ws := ((← (writesOf b).filterM isSlot).foldl (fun (seen, out) x =>
+    if seen.contains x then (seen, out) else (seen.insert x, out.push x))
+    (({} : Std.HashSet LocalId), (#[] : Array LocalId))).2.toList
   let mut heads : List (LocalId × Nat) := []
   let mut curH := s.cur
   for x in ws do

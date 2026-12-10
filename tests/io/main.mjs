@@ -84,6 +84,32 @@ const isMapped = (p) => {
   return s !== null && [...maps.values()].some((m) => sameFile(m, s));
 };
 const statOf = (p) => { try { return fs.statSync(p); } catch { return null; } };
+// `Fs.mapInto` (es 1n) and `mapWordsInto` (es 8n): the file read into the `m` elements at `b`
+// from element `at` on, the last word's bytes past it zero; its length, FAIL - 1 when missing
+const loadInto = (o, p, n, b, m, at, es) => {
+  fsOp(o);
+  const rel = relPath(ld(o), p, n);
+  if (rel === null) return FAIL;
+  let fd = -1;
+  try {
+    const l = fs.lstatSync(host(rel));
+    if (!l.isFile()) return FAIL;
+    fd = fs.openSync(host(rel), "r");
+    const s = fs.fstatSync(fd);
+    const writing = [...fdOf.values()].some((f) => f.mode !== 0 && sameFile(fs.fstatSync(f.fd), s));
+    const len = BigInt(s.size);
+    if (!s.isFile() || writing || at > m || len > (m - at) * es) { fs.closeSync(fd); return FAIL; }
+    const pad = (es - (len % es)) % es;
+    const dst = bytes(b + Number(at * es), len + pad);
+    const got = preadAll(fd, dst.subarray(0, Number(len)), 0);
+    dst.fill(0, Number(len));
+    fs.closeSync(fd);
+    return BigInt(got) === len ? len : FAIL;
+  } catch (error) {
+    if (fd >= 0) fs.closeSync(fd);
+    return error.code === "ENOENT" ? FAIL - 1n : FAIL;
+  }
+};
 // the network oracle
 const peers = (() => {
   const f = process.env.CLEVER_NET;
@@ -271,6 +297,9 @@ const imports = { env: {
     if (!m) return FAIL;
     try { return BigInt(preadAll(m.fd, bytes(b, n), 0)); } catch { return FAIL; }
   },
+  // Fs.mapInto / mapWordsInto (SPEC-v3 §4.13): this host reads the file into the buffer
+  clever_fs_map_into: (o, p, n, b, m, at) => loadInto(o, p, n, b, m, at, 1n),
+  clever_fs_map_words_into: (o, p, n, b, m, at) => loadInto(o, p, n, b, m, at, 8n),
   clever_fs_map_close: (o, id) => {
     fsOp(o);
     const m = maps.get(Number(id));

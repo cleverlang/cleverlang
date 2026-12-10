@@ -23,10 +23,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   per-list name index (`Clever.NameIx`, as `RecordEnv.find?` already was); Elab elaborates the
   functions of an error-free program without a `try` per function, whose saved state made every
   function copy the function table. `bench/compiler/scc_scale.py` generates and times the case.
+- **Optimizer and back end memory and time on large programs** (cleverlean's native build:
+  thousands of generated functions in one component). `clever c --exe --split-units` keeps per
+  function only what the Flow cache stores and the log lines that matter (errors, translation
+  validator rejections; `Flow.Cache.optimizeCached (logs := false)`), not each optimized
+  function, its sites and its full log; the logs are gathered in arrays (the list appends were
+  quadratic: 99.9% of the optimize phase at 5,000 natives). The front end's parse and tokens are
+  dropped once the tables are sealed, and the core program is kept past lowering only for the
+  checks that need it. The optimizer forgets facts through a set of written locals instead of a
+  list per local (`Optimize.forgetSet`, `FactSet.killSet`, `writesInto`), `IR.writes`/`reads`
+  and `Linear.writesOf` accumulate into arrays, `ExpandCost` tracks the functions being visited
+  in a set, and Lower's copy-on-write kill sets merge through a set (`CowKill.union`: lowering
+  went from 48 s to 7 s at 5,000 natives). The translation validator's step budget is 1,000,000
+  (was 4,000,000): a function that exhausts it stays unoptimized as before, and the few that
+  did took 40% of the optimize phase (the largest a test needs is 32,594 steps). The C units
+  of a split build are printed a batch at a time and written to disk at once, so the program's
+  C is never all in memory (`Backend.C.emitCSplitPlan`); C emission no longer lists every
+  instruction of the module. The generated C is byte-identical. `CLEVER_BUILD_TIMING=1` prints
+  each phase's resident and peak memory. `bench/compiler/scc_scale.py --shape native` mimics
+  the native build's code (join loops, cases, a heap of words, calls within the component) and
+  reports peak memory.
+
 - **Fix:** locals that are only ever copied into each other are no longer printed as C
   `double` (`Backend.C.floatLocals`): their writes called `clv_f64`, which a unit without a float
   operation does not define (a link error under `--split-units --no-opt`). Such locals stay
   `uint64_t`; `tests/buildsys/run.sh` builds the case.
+
+### Runtime
+- **Huge pages for large buffers.** A heap block of 2 MiB or more gets
+  `madvise(MADV_HUGEPAGE)`; on Linux it is an anonymous mapping of its own that grows with
+  `mremap`, its elements on a 64 KiB boundary (SPEC-v3 §2.4, "Allocators"). Filling a
+  50M-word `Buf<U64>`: 97,767 page faults and 0.30 s before, about 5,000 and 0.18 s after.
+  `-DCLV_NO_HUGEPAGE` / `-DCLV_NO_BIGMAP` turn it off.
+- **`Fs.mapInto` / `Fs.mapWordsInto`** (SPEC-v3 §4.13, "Mapping into a buffer"): a regular file
+  put into a buffer the program owns (`&mut Bytes`, or `&mut Slice<U64>` little-endian, at an
+  element offset), answering `FileSize`. Its meaning is a copy; natively, into all of a
+  large buffer at a page boundary, the file's pages are mapped copy-on-write instead, and the
+  file is then pinned (not opened for writing) for the rest of the run, a host assumption the
+  trust report lists. `tests/io/mapinto.sh`.
 
 ## [0.2.3] — 2026-12-08
 

@@ -700,6 +700,17 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                   "checks of them included) or truncates it (a read past its new end is SIGBUS); this program " ++
                   "itself cannot open it for writing meanwhile. Fs.readAt copies instead (SPEC-v3 §4.13)",
                 items := mapping.map fun f => .str f.name } rs
+  -- `Fs.mapInto` / `mapWordsInto` map a file's pages into the program's own buffer on the C
+  -- target (copy-on-write): the file is then pinned for the rest of the run
+  let loading := core.funcs.filter fun f => f.body.any fun e =>
+    e.callees.contains "clever_fs_map_into" || e.callees.contains "clever_fs_map_words_into"
+  unless loading.isEmpty || i.route != .c do
+    rs := add { sec := "assumed", label := "mapped files",
+                text := s!"{loading.length} uses of Fs.mapInto: a file whose pages were mapped into a buffer stays " ++
+                  "mapped for the rest of the run; meanwhile no other process writes it (the buffer's pages the " ++
+                  "program has not written would change) or truncates it (SIGBUS); this program itself cannot " ++
+                  "open it for writing. Fs.readAt copies instead (SPEC-v3 §4.13)",
+                items := loading.map fun f => .str f.name } rs
   let axs := (statuses.flatMap (·.2.2)).filter (isExternAxiom core) |>.eraseDups
   unless axs.isEmpty do
     rs := add { sec := "assumed", label := "axioms",

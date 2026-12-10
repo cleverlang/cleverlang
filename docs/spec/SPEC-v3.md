@@ -1173,7 +1173,20 @@ block of a unit whose tasks run on several threads (`CLV_HEAP_TASKS`: the lists 
 shared), a build under AddressSanitizer or MemorySanitizer (so the sanitized differential
 builds keep checking every block), a heap limit above 512 GiB, a host without anonymous `mmap` (`-std=c11` on glibc),
 or a failed reservation use `calloc`/`free` with the size in a 16-byte prefix. Slabs never
-return memory to the system. A recursive-enum cell of 64 bytes takes 64 bytes instead of
+return memory to the system. **Large blocks** (Linux, 2026-12-10): a block of 2 MiB or more
+(`CLV_HUGE_MIN`, align <= 16) is an anonymous mapping of its own, the block 64 KiB - 32
+bytes into it, so the elements of a `Buf` in it (after the value's 32-byte header) start on
+a 64 KiB boundary, a page boundary on every page size; its prefix holds align 16 and that
+offset. It grows and shrinks with `mremap` (no copy while the kernel can move or extend the
+mapping; a copy when it cannot, as after `Fs.mapInto` put a file's pages in it, §4.13), is
+unmapped when freed, and a block that grows past 2 MiB moves into one once (a copy). Every
+block of 2 MiB or more gets `madvise(MADV_HUGEPAGE)` (the mapping whole; a malloc block on its
+2 MiB-aligned part), so where transparent huge pages are on for advised memory a large
+`Buf` filled for the first time takes one page fault per 2 MiB instead of one per 4 KiB
+(50M `push`es into a `Buf<U64>`: 97,767 faults and 0.30 s before, about 5,000 and 0.18 s
+after). Not under the sanitizers, and only where the anonymous-mapping flag is known (x86,
+Arm, RISC-V); `-DCLV_NO_BIGMAP` keeps large blocks in malloc, `-DCLV_NO_HUGEPAGE` turns both
+off. Hints and placement only: the bytes, the accounting and the trap points are unchanged. A recursive-enum cell of 64 bytes takes 64 bytes instead of
 calloc's 80, and allocation and free are a few instructions; programs see nothing (the
 accounting is unchanged). wasm-c: the same file compiled freestanding with size-class free lists
 (powers of two from 32 bytes) over `__builtin_wasm_memory_grow`; its region starts at the
@@ -3036,6 +3049,53 @@ an ordinary model.
     the given length, like `readAt`'s: a law about a function that maps a file holds for
     every contents and length. The host members behind it are private to `Fs` (§4.4).
   - Tests: `tests/io/mapfile.sh` (in `tests/io/run.sh`).
+- **Mapping into a buffer: `fs.mapInto(path, dst, at)`, `fs.mapWordsInto(path, dst, at)`**
+  (2026-12-10). Members of `Fs` that answer `FileSize` and put the bytes of the regular file
+  `path` into a buffer the program owns, so a program that keeps a file's contents in its own
+  memory (an image loaded into a heap of words) neither copies it twice (map, then convert)
+  nor, natively, copies it at all:
+  ```
+  fun mapInto(&mut this, path: &Bytes, dst: &mut Bytes, at: U64): FileSize
+  fun mapWordsInto(&mut this, path: &Bytes, dst: &mut Slice<U64>, at: U64): FileSize
+  ```
+  - **Meaning: a copy.** `Found(n)`: the file has `n` bytes and they are now `dst[at]` ..
+    `dst[at + n - 1]` (`mapWordsInto`: eight to a word, little-endian, as `dst[at]` ..
+    `dst[at + (n + 7) / 8 - 1]`, the last word's bytes past the end zero); the rest of `dst`
+    is unchanged, and the bytes are the program's, to read and write as any others.
+    `Missing`: no entry at the path (`dst` unchanged). `Failed`: an invalid path, a directory,
+    a symbolic link in the last component, a file that is not regular or not readable, one
+    this program has open for writing, one that does not fit (`at` past `dst.len`, or more
+    elements than `dst.len - at`), or a read error; then the elements from `at` on are
+    unspecified. Nothing escapes and nothing is lent, so there is no scope rule: `dst` is an
+    ordinary `&mut` borrow (made unique first, §2.3).
+  - **Natively mapped, copy-on-write.** C (not `-DCLEVER_SIM`): when `dst` is all of a buffer
+    of 2 MiB or more (a large block, §2.4: not a sub-slice of one), the file has 64 KiB or
+    more (`CLV_LOAD_MAP_MIN`) and the range starts on a page boundary (`at` a multiple of
+    65536 for `mapInto`, of 8192 for `mapWordsInto`, does everywhere), the file's whole pages
+    are mapped over the range with `mmap(MAP_PRIVATE | MAP_FIXED, PROT_READ | PROT_WRITE)`
+    and only the last partial page is read: no copy, and pages the program never touches
+    never take memory. A page the program writes is copied then (copy-on-write); growing the
+    buffer later copies it once (`mremap` cannot move a mapping in pieces). Otherwise the file
+    is read (`pread`) straight into `dst`. The answer and the bytes are the same either way;
+    the interpreter and wasm read.
+  - **Pinned for the run.** A file whose pages were mapped stays so as long as the buffer
+    lives, which the host does not track: it is pinned until the process ends, and `open`
+    refuses to write it (0), as during `withMappedFile` (by device and inode). The **host
+    assumption** is the mapped files' one (`clever trust`, `mapped files`), for the rest of the
+    run: no other process writes or truncates it. Here a write by another process changes
+    the program's bytes only in pages it has not written yet, and a truncation is `SIGBUS` at
+    the next read of a page past the new end; where that can happen, read the file
+    (`readAt`) instead, or pass a sub-slice (which is never mapped).
+  - **Model.** One oracle answer and the bytes `ioFsByte` of it from `at` on, as far as `dst`
+    goes (none when the answer is `Missing`; any when it is `Failed`), like `readAt`'s. The
+    host members (`clever_fs_map_into`, `clever_fs_map_words_into`: `(path ptr, len, dst ptr,
+    len, at)`) are private to `Fs`.
+  - **Capabilities.** A member of `Fs` like `readAt`: confined to the view's directory, allowed
+    in a read-only view, nothing new to grant. Deterministic as every `Fs` answer is (an
+    oracle): the host is the world.
+  - Tests: `tests/io/mapinto.sh` (in `tests/io/run.sh`): natively mapped (the mapping and the
+    pin checked), natively read (a sub-slice, a small file, an unaligned `at`), `-DCLEVER_SIM`,
+    the interpreter and wasm agree on the bytes and the answers.
 - Fixed on the way: the Lean model printed an `impl` for a capability (`impl Read for Fs`)
   as an instance for the capability type, which the model does not have; it is now the
   instance for its model (`Read FsAt`).

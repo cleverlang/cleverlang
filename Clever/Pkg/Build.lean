@@ -260,11 +260,11 @@ def ioUnitText (shared : Bool) (entry : List String) (mainProto : Option String)
 
 def rtFile (n : String) : String := ((Cli.Runtime.files.lookup n).getD "")
 
-/-- Compile `unit` (text) to an object in the cache (or `objDir` when not caching). -/
-def compileUnit (cc : String) (flags : List String) (work : FilePath) (stem text : String)
+/-- Compile `work/stem.c` (written by the caller) to an object in the cache (or `objDir` when
+not caching). -/
+def compileUnit (cc : String) (flags : List String) (work : FilePath) (stem : String)
     (obj : FilePath) : IO (Except String Unit) := do
   let cfile := work / (stem ++ ".c")
-  IO.FS.writeFile cfile text
   if let some d := obj.parent then IO.FS.createDirAll d
   let tmp : FilePath := obj.toString ++ (← tmpSuffix)
   let tmp ← if tmp.isAbsolute then pure tmp else (· / tmp) <$> IO.currentDir
@@ -305,12 +305,27 @@ def readFlowHits (dir : FilePath) (keys : Array String) (jobs : Nat := 8) :
 
 def elapsedMs (t0 : Nat) : IO Nat := do return ((← IO.monoNanosNow) - t0) / 1000000
 
-/-- `CLEVER_BUILD_TIMING=1`: print each phase's time on standard error. -/
+/-- Resident and peak resident memory of this process in MB (Linux `/proc/self/status`), as
+` (rss N MB, peak N MB)`, or `""` elsewhere. -/
+def memNote : IO String := do
+  try
+    let s ← IO.FS.readFile "/proc/self/status"
+    let field (k : String) : String :=
+      match (s.splitOn "\n").find? (·.startsWith k) with
+      | some l => match ((l.drop k.length).trimAscii.toString.splitOn " ").head? with
+        | some n => toString (n.toNat! / 1024)
+        | none => "?"
+      | none => "?"
+    return s!" (rss {field "VmRSS:"} MB, peak {field "VmHWM:"} MB)"
+  catch _ => return ""
+
+/-- `CLEVER_BUILD_TIMING=1`: print each phase's time (and, on Linux, the process's resident and
+peak resident memory after it) on standard error. -/
 def phase {α} (on : Bool) (name : String) (act : IO α) : IO α := do
   if !on then return ← act
   let t ← IO.monoNanosNow
   let r ← act
-  IO.eprintln s!"  [time] {name}: {((← IO.monoNanosNow) - t) / 1000000} ms"
+  IO.eprintln s!"  [time] {name}: {((← IO.monoNanosNow) - t) / 1000000} ms{← memNote}"
   return r
 
 /-- The extra link flags thin LTO needs here, or `none` when it cannot link: nothing on macOS
@@ -376,6 +391,9 @@ def build (rq : Request) : IO Result := do
     deferred.modify (·.push (name, t))
   let front ← phase timing "front end" (do
       let (ast, r?) ← stage "parse+resolve" fun _ => Driver.parseResolved rq.src
+      -- the seal reads only the resolution's tables: not its syntax tree and tokens, which
+      -- would otherwise live through the whole front end
+      let r? := r?.map fun (r : Pkg.Resolved) => { r with prog := default, toks := #[] }
       let (core, _) ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
       pure (core, r?)).run
   let (core0, r?) ← match front with
@@ -401,48 +419,65 @@ def build (rq : Request) : IO Result := do
     match ← IO.lazyPure (fun _ => Driver.lowerStage core0 .c rq.optimize rq.proven opts) with
     | .ok l => pure l
     | .error e => failLate e
+  -- The front end's checks ran beside Lower: joined here, so that the Core program is not
+  -- kept through the optimizer and the C printer (on a large program it is as large as the
+  -- Flow module). An error of a later step is reported after them, as before. What the
+  -- steps after the optimizer need of Core is taken now: the entry point's lines (with
+  -- `--sandbox` or a network policy they also need the module's capabilities: Core is kept),
+  -- and Core itself for the `@noabort` and freestanding checks.
+  let core ← phase timing "front-end checks (joined)" joinFront
+  let sandboxed := host.sandbox || core.netPolicy.isSome
+  let coreLate : Option Core.Program :=
+    if noabort || host.freestanding || (rq.kind == .exe && sandboxed) then some core else none
+  let entryNow : Except String (List String) :=
+    if rq.kind == .exe && !sandboxed then Driver.exeEntryLines core none else .ok []
+  -- the module goes to the optimizer; the rest of `lw` is what `finishStage` reads
+  let m0 := lw.module
+  let lw := { lw with module := default, notes := {} }
   let flowDir := root / "flow"
   let (m, fst) ← if lw.enabled then do
-      let prep ← phase timing "flow keys" (IO.lazyPure fun _ => Flow.Cache.prepare lw.module lw.wasmLike lw.opts cid)
+      let prep ← phase timing "flow keys" (IO.lazyPure fun _ => Flow.Cache.prepare m0 lw.wasmLike lw.opts cid)
       let hits ← phase timing "flow cache read" do
         if rq.useCache then readFlowHits flowDir prep.keys (← cpuCount) else pure {}
       -- `CLEVER_FLOW_SEQUENTIAL=1`: optimize the misses one after the other (to compare)
       let par := (← IO.getEnv "CLEVER_FLOW_SEQUENTIAL") != some "1"
-      let r ← phase timing "optimize" (IO.lazyPure fun _ => Flow.Cache.optimizeCached prep hits par)
+      let r ← phase timing "optimize" (IO.lazyPure fun _ => Flow.Cache.optimizeCached prep hits par (logs := false))
       match r with
-      | .error e => failLate e
+      | .error e => fail e
       | .ok (m, _, _, st, store) =>
         if rq.useCache then
           for (k, b) in store do
             try writeAtomic (entryPath flowDir k "") b catch _ => pure ()
         pure (m, st)
-    else pure (lw.module, {})
+    else pure (m0, {})
   let m ← phase timing "sched+legalize" do
     match ← IO.lazyPure (fun _ => Driver.finishStage lw m rq.optimize) with
     | .ok (m, _) => pure m
-    | .error e => failLate e
-  let core ← phase timing "front-end checks (joined)" joinFront
+    | .error e => fail e
   if noabort then
-    match Driver.checkNoAbortBuild core m with
+    match Driver.checkNoAbortBuild coreLate.get! m with
     | .ok _ => pure ()
     | .error e => fail e
   if host.freestanding then
-    match Driver.checkFreestandingBuild core m with
+    match Driver.checkFreestandingBuild coreLate.get! m with
     | .ok _ => pure ()
     | .error e => fail e
   let entry ← if rq.kind == .exe then
-      match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none) with
+      match (match coreLate with
+          | some core => if sandboxed then Driver.exeEntryLines core (some (Backend.Sandbox.capsOf m)) else entryNow
+          | none => entryNow) with
       | .ok l => pure l
       | .error e => fail e
     else pure []
-  -- 3. the C units
-  let split ← phase timing "emit C" (IO.lazyPure fun _ =>
-    if rq.split then Backend.C.emitCSplitWith .native m host rq.maxFnsPerUnit else .error "single")
-  let (units, shared, needsRt, singleTU) ← match split with
+  -- 3. the C units: printed a batch at a time (in parallel), each written to `work` (when its
+  -- object is not cached) and dropped, so the program's C is never all in memory
+  let plan ← phase timing "emit C (plan)" (IO.lazyPure fun _ =>
+    if rq.split then Backend.C.emitCSplitPlan .native m host rq.maxFnsPerUnit else .error "single")
+  let (plan?, after, shared, needsRt, singleTU) ← match plan with
     | .ok s =>
       let mainProto := (s.exportProtos.lookup "clever_main")
       let io := if rq.kind == .exe then [("io_main", ioUnitText true entry mainProto s.tasksPar)] else []
-      pure (s.units ++ [("data", s.dataC)] ++ io, s.sharedH, s.needsRt, false)
+      pure (some s, [s.rtUnit, ("data", s.dataC)] ++ io, s.sharedH, s.needsRt, false)
     | .error _ =>
       match Backend.C.emitCWith .native m false host with
       | .error e => fail e
@@ -451,8 +486,8 @@ def build (rq : Request) : IO Result := do
             c ++ "\n/* runtime/clever_io.c */\n" ++ Driver.ioRuntimeC ++ "\n".intercalate entry
           else c
         let rt := (text.splitOn "clv_par_for(").length > 1 || (text.splitOn "clv_tasks_run(").length > 1
-        pure ([("program", text)], "", rt, true)
-  let units := units ++ (if needsRt then [("clever_rt", rtFile "clever_rt.c")] else [])
+        pure (none, [("program", text)], "", rt, true)
+  let after := after ++ (if needsRt then [("clever_rt", rtFile "clever_rt.c")] else [])
   let objDir := root / "obj"
   let sharedKey := Hash.Fast.hexStr shared
   let rtHeader := rtFile "clever_rt.h"
@@ -464,21 +499,36 @@ def build (rq : Request) : IO Result := do
   IO.FS.writeFile (work / "shared.h") shared
   if needsRt then IO.FS.writeFile (work / "clever_rt.h") rtHeader
   let tmpObjDir := work / "obj"
-  let objs : Array FilePath := units.toArray.map fun (stem, text) =>
-    if rq.useCache then entryPath objDir (keyOf stem text) ".o" else tmpObjDir / (stem ++ ".o")
-  let mut todo : Array (String × String × FilePath) := #[]
-  let mut cached := 0
-  for ((stem, text), o) in units.toArray.zip objs do
-    if rq.useCache && (← o.pathExists) then cached := cached + 1
-    else todo := todo.push (stem, text, o)
   -- `CLEVER_BUILD_DUMP=DIR`: every unit's C, for comparing builds (tests/buildsys/run.sh)
-  if let some d ← IO.getEnv "CLEVER_BUILD_DUMP" then
-    if !d.isEmpty then
-      IO.FS.createDirAll d
-      IO.FS.writeFile ((d : FilePath) / "shared.h") shared
-      for (stem, text) in units do IO.FS.writeFile ((d : FilePath) / (stem ++ ".c")) text
+  let dump? : Option FilePath := match ← IO.getEnv "CLEVER_BUILD_DUMP" with
+    | some d => if d.isEmpty then none else some d
+    | none => none
+  if let some d := dump? then
+    IO.FS.createDirAll d
+    IO.FS.writeFile (d / "shared.h") shared
+  -- a unit: its object, and the stems to compile (their C written to `work`)
+  let unit (acc : Array FilePath × Array (String × FilePath) × Nat) (stem text : String) :
+      IO (Array FilePath × Array (String × FilePath) × Nat) := do
+    let (objs, todo, cached) := acc
+    if let some d := dump? then IO.FS.writeFile (d / (stem ++ ".c")) text
+    let o := if rq.useCache then entryPath objDir (keyOf stem text) ".o" else tmpObjDir / (stem ++ ".o")
+    if rq.useCache && (← o.pathExists) then return (objs.push o, todo, cached + 1)
+    IO.FS.writeFile (work / (stem ++ ".c")) text
+    return (objs.push o, todo.push (stem, o), cached)
   let jobs ← if rq.jobs == 0 then cpuCount else pure rq.jobs
-  let rs ← phase timing s!"cc ({todo.size} units)" <| pool jobs todo fun (stem, text, o) => compileUnit cc flags work stem text o
+  let (objs, todo, cached) ← phase timing "emit C" do
+    let mut acc : Array FilePath × Array (String × FilePath) × Nat := (#[], #[], 0)
+    if let some p := plan? then
+      let batch := max 4 (4 * jobs)
+      let mut i := 0
+      while i < p.unitNames.size do
+        match ← IO.lazyPure (fun _ => Par.parMapE p.mkUnit (p.unitNames.extract i (i + batch)) (minChunk := 1)) with
+        | .error e => fail e
+        | .ok us => for (stem, text) in us do acc ← unit acc stem text
+        i := i + batch
+    for (stem, text) in after do acc ← unit acc stem text
+    pure acc
+  let rs ← phase timing s!"cc ({todo.size} units)" <| pool jobs todo fun (stem, o) => compileUnit cc flags work stem o
   for r in rs do
     if let .error e := r then fail e
   -- 4. link
@@ -504,7 +554,7 @@ def build (rq : Request) : IO Result := do
   IO.FS.rename tmpOut rq.out
   if rq.useCache then
     try copyFile rq.out wholeEntry (rq.kind == .exe) catch _ => pure ()
-  return { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
+  return { out := rq.out, units := objs.size, unitsCached := cached, unitsCompiled := todo.size,
            flow := fst, ms := ← elapsedMs t0, singleTU }
 
 end Clever.Pkg.Build

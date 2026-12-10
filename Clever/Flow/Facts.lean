@@ -68,9 +68,19 @@ def add (fs : FactSet) (op : BinOp) (a b : Operand) (truth : Bool) (origin : Str
     else { facts := { rel, a := x, b := y, origin } :: fs.facts }
   | none => fs
 
-/-- Drop every fact that names one of the locals `ids`. -/
+/-- Drop every fact that names one of the locals in `ids`. -/
+def killSet (fs : FactSet) (ids : Std.HashSet LocalId) : FactSet :=
+  if ids.isEmpty || fs.facts.isEmpty then fs else
+  let hit (o : Operand) : Bool := match o with
+    | .local id => ids.contains id
+    | _ => false
+  { facts := fs.facts.filter fun f => !(hit f.a || hit f.b) }
+
+/-- Drop every fact that names one of the locals `ids` (a block's writes: thousands of
+locals in a large function, so they are looked up in a set). -/
 def kill (fs : FactSet) (ids : List LocalId) : FactSet :=
   if ids.isEmpty || fs.facts.isEmpty then fs else
+  if ids.length > 8 then fs.killSet (ids.foldl (·.insert ·) {}) else
   let hit (o : Operand) : Bool := match o with
     | .local id => ids.contains id
     | _ => false

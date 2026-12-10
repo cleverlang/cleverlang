@@ -276,6 +276,38 @@ fun FsAt.mapView(&mut this, id: U64, len: U64): Bytes {
   b
 }
 fun FsAt.mapClose(&mut this, id: U64): U64 = this.answer()
+// `mapInto`: the answer (the file's length), and the bytes from `at` on, as far as the answer
+// and `dst` go, the oracle's (any bytes when the answer is Failed, none when Missing)
+fun FsAt.mapIntoCode(&mut this, path: &Bytes, dst: &mut Bytes, at: U64): U64 {
+  val r = ioFsAnswer(this.stream, this.ops)
+  if (at <= dst.len && r != fsFail - 1u64) {
+    for (k in 0u64 until dst.len - at) {
+      if (k < r) { dst[at + k] = ioFsByte(this.stream, this.ops, k).truncU8() }
+    }
+  }
+  this = FsAt(this.dir, this.ro, this.ops + 1, this.stream)
+  r
+}
+// `mapWordsInto`: as `mapInto`, eight bytes to a word (little-endian), the last word's bytes
+// past the answer zero
+fun FsAt.mapWordsIntoCode(&mut this, path: &Bytes, dst: &mut Slice<U64>, at: U64): U64 {
+  val r = ioFsAnswer(this.stream, this.ops)
+  if (at <= dst.len && r != fsFail - 1u64) {
+    for (j in 0u64 until dst.len - at) {
+      if (8u64 * j < r) {
+        var w = 0u64
+        for (i in 0u64 until 8u64) {
+          if (8u64 * j + i < r) {
+            w = w | ((ioFsByte(this.stream, this.ops, 8u64 * j + i) & 255u64) << (8u64 * i))
+          }
+        }
+        dst[at + j] = w
+      }
+    }
+  }
+  this = FsAt(this.dir, this.ro, this.ops + 1, this.stream)
+  r
+}
 
 // Paths are relative to the view's directory: components separated by `/`, none empty, `.`
 // or `..`; anything else fails. A failure is `fsFail` (or 0 for `open`).
@@ -438,6 +470,39 @@ cap class Fs models FsAt {
     }
     this.mapClose(id)
     if (whole) { FileMapping.Done(r) } else { FileMapping.Failed }
+  }
+
+  // Loading a file into a buffer (SPEC-v3 §4.13, "Mapping into a buffer"). The host halves of
+  // `mapInto` and `mapWordsInto`: the file's length, fsFail - 1 (missing) or fsFail.
+  private extern fun mapIntoCode(&mut this, path: &Bytes, dst: &mut Bytes, at: U64): U64 = "clever_fs_map_into"
+  private extern fun mapWordsIntoCode(&mut this, path: &Bytes, dst: &mut Slice<U64>, at: U64): U64 =
+    "clever_fs_map_words_into"
+  // The bytes of the regular file `path` (n of them, Found(n)) as `dst[at]` .. `dst[at + n - 1]`:
+  // a copy, the rest of `dst` unchanged. Natively the file's whole pages are mapped there
+  // copy-on-write (MAP_PRIVATE) instead of copied, the rest read, when `dst` is all of a
+  // buffer of 2 MiB or more (not a part of one), the file has 64 KiB or more and the range
+  // starts on a page boundary (`at` a multiple of 65536 does on every system); the bytes are
+  // the same either way. A file mapped so stays pinned as long as the program runs: `open`
+  // refuses to write it (Failed), as during `withMappedFile`, and other processes must not
+  // write or truncate it (SPEC-v3 §4.13). Missing: no such entry (`dst` unchanged). Failed: an
+  // invalid path, not a regular file, a file this program has open for writing, `at + n` past
+  // `dst.len`, or a read error; then the elements from `at` on are unspecified. The final
+  // component is not followed when it is a symbolic link, as in `open`.
+  fun mapInto(&mut this, path: &Bytes, dst: &mut Bytes, at: U64): FileSize {
+    val r = this.mapIntoCode(path, dst, at)
+    if (r == fsFail) { FileSize.Failed } else if (r == fsFail - 1u64) { FileSize.Missing } else {
+      FileSize.Found(r)
+    }
+  }
+  // `mapInto` for a buffer of words: the file's bytes eight to a word, little-endian, as
+  // `dst[at]` .. `dst[at + (n + 7) / 8 - 1]`, the last word's bytes past the file's end zero;
+  // Found(n) is the file's length in bytes. Mapped as `mapInto` is (`at` a multiple of 8192
+  // starts on a page boundary on every system).
+  fun mapWordsInto(&mut this, path: &Bytes, dst: &mut Slice<U64>, at: U64): FileSize {
+    val r = this.mapWordsIntoCode(path, dst, at)
+    if (r == fsFail) { FileSize.Failed } else if (r == fsFail - 1u64) { FileSize.Missing } else {
+      FileSize.Found(r)
+    }
   }
 }
 

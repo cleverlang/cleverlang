@@ -67,3 +67,4 @@ tests/io/world.sh
 tests/io/sys.sh
 bash tests/io/udp.sh
 bash tests/io/mapfile.sh --quick
+bash tests/io/mapinto.sh

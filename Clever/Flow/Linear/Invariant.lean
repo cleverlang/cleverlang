@@ -18,13 +18,19 @@ def forHead? (b : List Inst) : Option (LocalId × Operand) :=
   | .bin c .uge _ (.local i) hi :: .brIf (.local c') _ :: _ => if c == c' then some (i, hi) else none
   | _ => none
 
-partial def writesOf (xs : List Inst) : List LocalId := xs.flatMap fun i => match i with
-  | .bin d .. | .not d .. | .zext d .. | .sext d .. | .trunc d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. => [d]
-  | .call _ ds .. | .prim ds .. => ds
-  | .block _ b | .loop _ b => writesOf b
-  | .ite _ t e => writesOf t ++ writesOf e
-  | _ => []
+/-- `writesOf`, appended to `acc`. -/
+partial def writesOfAcc (xs : List Inst) (acc : Array LocalId) : Array LocalId :=
+  xs.foldl (fun acc i => match i with
+    | .bin d .. | .not d .. | .zext d .. | .sext d .. | .trunc d .. | .select d .. | .mov d ..
+    | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. => acc.push d
+    | .call _ ds .. | .prim ds .. => ds.foldl (·.push ·) acc
+    | .block _ b | .loop _ b => writesOfAcc b acc
+    | .ite _ t e => writesOfAcc e (writesOfAcc t acc)
+    | _ => acc) acc
+
+/-- The locals `xs` writes, at any depth, in order (built in one array: the engine asks this
+of every nested block and branch). -/
+partial def writesOf (xs : List Inst) : List LocalId := (writesOfAcc xs #[]).toList
 
 /-- Locals written inside nested loops of `xs`. -/
 partial def writesInLoops (xs : List Inst) : List LocalId := xs.flatMap fun i => match i with

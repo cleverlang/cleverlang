@@ -1,0 +1,113 @@
+// Fs.mapInto / Fs.mapWordsInto (SPEC-v3 §4.13, "Mapping into a buffer"): a file put into a
+// buffer the program owns. tests/io/mapinto.sh runs it on every host over one tree: natively
+// the large cases are mapped copy-on-write, elsewhere read; the answers and bytes agree.
+
+// every 8th word of `w` from `from` on, wrapping
+fun digest(w: &Slice<U64>, from: U64): U64 {
+  var t = w.len
+  var i = from
+  while (i < w.len) decreases (w.len - i) {
+    t = t *% 31u64 +% w[i]
+    i = i + 8u64
+  }
+  t
+}
+
+fun bdigest(b: &Bytes, from: U64): U64 {
+  var t = b.len
+  var i = from
+  while (i < b.len) decreases (b.len - i) {
+    t = t *% 31u64 +% b[i].toU64()
+    i = i + 61u64
+  }
+  t
+}
+
+fun answer(out: &mut Out, label: &Bytes, r: FileSize) {
+  out.write(label)
+  out.write(b" ")
+  when (r) {
+    is FileSize.Found -> out.printU64(r.bytes)
+    is FileSize.Missing -> out.println(b"missing")
+    is FileSize.Failed -> out.println(b"failed")
+  }
+}
+
+fun word(out: &mut Out, label: &Bytes, v: U64) {
+  out.write(label)
+  out.write(b" ")
+  out.printU64(v)
+}
+
+@limits(heap = 256 MiB)
+fun main(io: Io): U8 {
+  val (out, err, inp, root, clock, rng, net, args) = io
+  val (fs, other) = root.split()
+  // words: a 2.4 MiB buffer, the file from word 8192 on (natively mapped)
+  var w = Buf<U64>()
+  w.resize(300000u64, 7u64)
+  answer(out, b"words", fs.mapWordsInto(b"big.bin", w, 8192u64))
+  word(out, b"before", w[8191u64])
+  word(out, b"first", w[8192u64])
+  word(out, b"last", w[8192u64 + 131087u64])
+  word(out, b"after", w[8192u64 + 131088u64])
+  word(out, b"digest", digest(w, 0u64))
+  // the bytes are the program's: written, then the buffer grows (and moves)
+  w[8192u64] = 1u64
+  w[9000u64] = w[9000u64] +% 2u64
+  for (k in 0u64 until 300000u64) { w.push(k) }
+  word(out, b"grown", digest(w, 3u64))
+  // the file did not change
+  var check = Bytes.zeros(8)
+  val h = other.open(b"big.bin", 0u64)
+  other.readAt(h, 0u64, check)
+  other.close(h)
+  word(out, b"file", check.loadLe64(0u64))
+  // bytes: a 3 MiB buffer from 65536 on (natively mapped); a sub-slice and an unaligned
+  // offset (read)
+  var b = Bytes.zeros(3145728u64)
+  answer(out, b"bytes", fs.mapInto(b"big.bin", b, 65536u64))
+  word(out, b"bytes digest", bdigest(b, 0u64))
+  answer(out, b"unaligned", fs.mapInto(b"mid.bin", b, 65537u64))
+  word(out, b"unaligned digest", bdigest(b, 5u64))
+  answer(out, b"sub", fs.mapInto(b"mid.bin", b.sub(131072u64, 1048576u64), 0u64))
+  word(out, b"sub digest", bdigest(b, 7u64))
+  // small files: the last word's bytes past the end are zero
+  var s = Buf<U64>()
+  s.resize(4u64, 18446744073709551615u64)
+  answer(out, b"small", fs.mapWordsInto(b"small.txt", s, 1u64))
+  word(out, b"small 0", s[0u64])
+  word(out, b"small 1", s[1u64])
+  word(out, b"small 2", s[2u64])
+  word(out, b"small 3", s[3u64])
+  answer(out, b"empty", fs.mapWordsInto(b"empty.bin", s, 4u64))
+  // what does not fit, is not there, or is not a file
+  answer(out, b"too long", fs.mapWordsInto(b"small.txt", s, 3u64))
+  answer(out, b"past the end", fs.mapWordsInto(b"empty.bin", s, 5u64))
+  answer(out, b"missing", fs.mapWordsInto(b"absent.bin", s, 0u64))
+  answer(out, b"dir", fs.mapInto(b"dir", b, 0u64))
+  answer(out, b"escape", fs.mapInto(b"../big.bin", b, 0u64))
+  // a file open for writing is not loaded
+  val wr = other.open(b"new.bin", 3u64)
+  other.write(wr, b"abc")
+  answer(out, b"writing", fs.mapInto(b"new.bin", b, 0u64))
+  other.close(wr)
+  answer(out, b"closed", fs.mapInto(b"new.bin", b, 0u64))
+  word(out, b"new", b[0u64].toU64() + b[2u64].toU64() * 1000u64)
+  other.remove(b"new.bin")
+  // a read-only view loads
+  val ro = other.readOnly()
+  answer(out, b"read-only", ro.mapInto(b"small.txt", b, 0u64))
+  // natively, a file whose pages were mapped is pinned: `pin` prints what opening it to
+  // write gives (0 once it was mapped), and for a file only read (mid.bin) a handle
+  if (args.len() == 1u64 && args.bytes(0u64) == b"pin") {
+    val (o2, o3) = fs.split()
+    var p = o2
+    word(out, b"pin big", p.open(b"big.bin", 2u64))
+    val m = o3
+    var q = m
+    val hm = q.open(b"mid.bin", 2u64)
+    word(out, b"pin mid", if (hm == 0u64) { 0u64 } else { 1u64 })
+  }
+  0u8
+}

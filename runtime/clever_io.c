@@ -981,8 +981,19 @@ uint64_t clever_fs_live_maps(void) {
   return (uint64_t)n;
 }
 
-/* Is the file of `st` mapped? The caller holds clv_map_lock. */
+/* Files whose pages `Fs.mapInto` mapped into a buffer (clv_fs_load): pinned for the rest of
+ * the run, as a mapped file is while it is mapped. Guarded by clv_map_lock. */
+typedef struct {
+  dev_t dev;
+  ino_t ino;
+} clv_pin_t;
+static clv_pin_t *clv_pins;
+static size_t clv_npins, clv_pins_cap;
+
+/* Is the file of `st` mapped (or pinned)? The caller holds clv_map_lock. */
 static int clv_map_has(const struct stat *st) {
+  for (size_t i = 0; i < clv_npins; i++)
+    if (clv_pins[i].dev == st->st_dev && clv_pins[i].ino == st->st_ino) return 1;
   if (clv_maps_live == 0) return 0;
   for (size_t i = 0; i < clv_maps_cap; i++)
     if (clv_maps[i].used && clv_maps[i].dev == st->st_dev && clv_maps[i].ino == st->st_ino) return 1;
@@ -1004,7 +1015,7 @@ uint64_t clever_fs_open(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) {
 
 static uint64_t clv_fs_open_file(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t mode) {
   /* while files are mapped, truncate only after checking that this one is not */
-  int late = mode == 1 && clv_maps_live != 0;
+  int late = mode == 1 && (clv_maps_live != 0 || clv_npins != 0);
   char lstack[256], *leaf = 0;
   int own_pfd = 0;
   int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
@@ -1421,6 +1432,163 @@ uint64_t clever_fs_map_read(uint8_t *fs, uint64_t id, uint8_t *buf, uint64_t n) 
     got += (uint64_t)r;
   }
   return got;
+}
+
+/* The heap's large blocks (runtime/clever_heap.h, CLV_HEAP_BIGMAP): the start addresses of
+ * their live mappings, an open-addressing set (0 empty, 1 removed). `clv_bigmap_note` is the
+ * heap's hook; a mapping is noted after it is made and unnoted before it is given back. */
+static pthread_mutex_t clv_bigmaps_lock = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t *clv_bigmaps;
+static size_t clv_bigmaps_cap, clv_bigmaps_used; /* used: live and removed slots */
+static size_t clv_bigmap_slot(uintptr_t a) { return (size_t)((a >> 16) * UINT64_C(0x9E3779B97F4A7C15) >> 7); }
+void clv_bigmap_note(void *m, int live) {
+  uintptr_t a = (uintptr_t)m;
+  pthread_mutex_lock(&clv_bigmaps_lock);
+  if (!live) {
+    for (size_t k = 0, i = clv_bigmap_slot(a); clv_bigmaps_cap && k < clv_bigmaps_cap; k++, i++) {
+      uintptr_t *e = &clv_bigmaps[i & (clv_bigmaps_cap - 1)];
+      if (*e == 0) break;
+      if (*e == a) {
+        *e = 1;
+        break;
+      }
+    }
+    pthread_mutex_unlock(&clv_bigmaps_lock);
+    return;
+  }
+  if (2 * (clv_bigmaps_used + 1) > clv_bigmaps_cap) {
+    size_t cap = clv_bigmaps_cap ? clv_bigmaps_cap : 64;
+    while (2 * (clv_bigmaps_used + 1) > cap) cap *= 2;
+    uintptr_t *t = calloc(cap, sizeof *t);
+    if (!t) { /* not noted: `mapInto` reads into this block instead */
+      pthread_mutex_unlock(&clv_bigmaps_lock);
+      return;
+    }
+    size_t used = 0;
+    for (size_t j = 0; j < clv_bigmaps_cap; j++) {
+      uintptr_t b = clv_bigmaps[j];
+      if (b <= 1) continue;
+      size_t i = clv_bigmap_slot(b);
+      while (t[i & (cap - 1)]) i++;
+      t[i & (cap - 1)] = b;
+      used++;
+    }
+    free(clv_bigmaps);
+    clv_bigmaps = t;
+    clv_bigmaps_cap = cap;
+    clv_bigmaps_used = used;
+  }
+  size_t i = clv_bigmap_slot(a);
+  while (clv_bigmaps[i & (clv_bigmaps_cap - 1)] > 1) i++;
+  if (clv_bigmaps[i & (clv_bigmaps_cap - 1)] == 0) clv_bigmaps_used++;
+  clv_bigmaps[i & (clv_bigmaps_cap - 1)] = a;
+  pthread_mutex_unlock(&clv_bigmaps_lock);
+}
+static int clv_bigmap_live(uintptr_t a) {
+  int r = 0;
+  pthread_mutex_lock(&clv_bigmaps_lock);
+  for (size_t k = 0, i = clv_bigmap_slot(a); clv_bigmaps_cap && k < clv_bigmaps_cap; k++, i++) {
+    uintptr_t e = clv_bigmaps[i & (clv_bigmaps_cap - 1)];
+    if (e == 0) break;
+    if (e == a) {
+      r = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&clv_bigmaps_lock);
+  return r;
+}
+
+/* `Fs.mapInto` (es = 1) and `Fs.mapWordsInto` (es = 8; SPEC-v3 §4.13, "Mapping into a
+ * buffer"): the regular file `p` copied into the `dlen` elements at `dst` from element `at`
+ * on, the last word's bytes past the file zero; its length, CLV_FAIL - 1 when there is no
+ * such entry, else CLV_FAIL. The whole pages of the file are mapped copy-on-write over the
+ * destination instead of read when it is the elements of one of the heap's large blocks
+ * (they start 64 KiB into its mapping), the range starts on a page boundary and the file
+ * has CLV_LOAD_MAP_MIN bytes or more; the file is then pinned (`open` refuses to write it
+ * for the rest of the run). The bytes are the same either way. */
+#ifndef CLV_LOAD_MAP_MIN
+#define CLV_LOAD_MAP_MIN 65536u
+#endif
+static uint64_t clv_fs_load(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *dst, uint64_t dlen,
+                            uint64_t at, unsigned es) {
+  clv_fs_op(fs);
+  char lstack[256], *leaf = 0;
+  int own_pfd = 0;
+  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
+  if (pfd < 0) return errno == ENOENT ? CLV_FAIL - 1 : CLV_FAIL;
+  int fd;
+  do fd = openat(pfd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  while (fd < 0 && errno == EINTR);
+  int err = errno;
+  if (leaf != lstack) free(leaf);
+  if (own_pfd) close(pfd);
+  if (fd < 0) return err == ENOENT ? CLV_FAIL - 1 : CLV_FAIL;
+  struct stat st;
+  uint64_t len = 0;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || at > dlen ||
+      (len = (uint64_t)st.st_size) > (dlen - at) * es || len > (uint64_t)INT64_MAX) {
+    close(fd);
+    return CLV_FAIL;
+  }
+  uint8_t *d = dst + at * es;
+  uint64_t mlen = 0;
+  pthread_rwlock_wrlock(&clv_map_lock);
+  if (clv_fs_writing(&st)) {
+    pthread_rwlock_unlock(&clv_map_lock);
+    close(fd);
+    return CLV_FAIL;
+  }
+#ifndef CLEVER_SIM
+  long ps = sysconf(_SC_PAGESIZE);
+  if (len >= CLV_LOAD_MAP_MIN && ps >= 4096 && ps <= 65536 && ((uintptr_t)d & (uintptr_t)(ps - 1)) == 0 &&
+      (uintptr_t)dst >= 65536u && clv_bigmap_live((uintptr_t)dst - 65536u)) {
+    mlen = len & ~(uint64_t)(ps - 1);
+    if (!clv_map_has(&st)) {
+      if (clv_npins == clv_pins_cap) {
+        size_t cap = clv_pins_cap ? 2 * clv_pins_cap : 8;
+        clv_pin_t *a = realloc(clv_pins, cap * sizeof *a);
+        if (a) {
+          clv_pins = a;
+          clv_pins_cap = cap;
+        }
+      }
+      if (clv_npins < clv_pins_cap) clv_pins[clv_npins++] = (clv_pin_t){st.st_dev, st.st_ino};
+      else mlen = 0;
+    }
+    if (mlen && mmap(d, (size_t)mlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
+      /* the old pages may be gone: fresh ones in their place (the read below fills them) */
+      if (mmap(d, (size_t)mlen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) ==
+          MAP_FAILED)
+        abort();
+      mlen = 0;
+    }
+  }
+#endif
+  pthread_rwlock_unlock(&clv_map_lock);
+  uint64_t got = mlen;
+  while (got < len) {
+    ssize_t r = pread(fd, d + got, (size_t)(len - got), (off_t)got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    got += (uint64_t)r;
+  }
+  struct stat st2;
+  int ok = got == len && (mlen == 0 || (fstat(fd, &st2) == 0 && st2.st_size == st.st_size));
+  close(fd);
+  if (!ok) return CLV_FAIL;
+  if (es == 8 && (len & 7u)) memset(d + len, 0, (size_t)(8u - (len & 7u)));
+  return len;
+}
+
+uint64_t clever_fs_map_into(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *dst, uint64_t dlen, uint64_t at) {
+  return clv_fs_load(fs, p, n, dst, dlen, at, 1);
+}
+
+uint64_t clever_fs_map_words_into(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *dst, uint64_t dlen,
+                                  uint64_t at) {
+  if (dlen > (uint64_t)SIZE_MAX / 8u) return CLV_FAIL;
+  return clv_fs_load(fs, p, n, dst, dlen, at, 8);
 }
 
 uint64_t clever_fs_map_close(uint8_t *fs, uint64_t id) {

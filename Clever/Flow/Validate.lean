@@ -188,8 +188,11 @@ structure Cfg where
   cert    : Std.HashMap LocalId (LocalId × Nat × W)
   /-- Trap sites the linear engine removed with a checked certificate. -/
   linSites : Std.HashSet Nat
-  /-- The step budget (instructions walked, both sides). -/
-  budget  : Nat := 4000000
+  /-- The step budget (instructions walked, both sides). A function that exhausts it is
+  rejected (it stays unoptimized). 1,000,000: the largest any test needs is 32,594 steps, and
+  a function walking millions (nested loops, each walked again per round) cost tens of
+  seconds and hundreds of MB each (2026-12-10; it was 4,000,000). -/
+  budget  : Nat := 1000000
   /-- For each function of the module, the parameters it may keep a pointer to (bit `k`;
   `keptParams`). A function that is not listed keeps every one. -/
   kept    : Std.HashMap String Nat := {}
@@ -1662,23 +1665,38 @@ set puts the parameters that reach that argument into the caller's set. -/
 def closeUnderCalls (own : Std.HashMap String Nat) (calls : Array (String × String × List Nat)) :
     Std.HashMap String Nat := Id.run do
   let mut set := own
-  let mut grew := true
-  while grew do
-    grew := false
-    for (caller, callee, srcs) in calls do
-      let ck := set.get? callee
-      let mut add := 0
-      let mut k := 0
-      for src in srcs do
-        let has := match ck with
-          | some km => km &&& 2 ^ k != 0
-          | none => true
-        if has then add := add ||| src
-        k := k + 1
-      let have_ := set.getD caller 0
-      if have_ ||| add != have_ then
-        set := set.insert caller (have_ ||| add)
-        grew := true
+  -- the least fixpoint through a work list of calls: a call is looked at again only when its
+  -- callee's set grew (a pass over every call until nothing changes took a pass per step of
+  -- the longest call chain: quadratic on one large component)
+  let mut byCallee : Std.HashMap String (Array Nat) := {}
+  for j in [0:calls.size] do
+    let callee := calls[j]!.2.1
+    byCallee := byCallee.alter callee fun a => some ((a.getD #[]).push j)
+  -- first in, first out, from the given order: as the passes did, but only what changed
+  let mut todo : Array Nat := Array.range calls.size
+  let mut head := 0
+  let mut queued : Array Bool := Array.replicate calls.size true
+  while head < todo.size do
+    let j := todo[head]!
+    head := head + 1
+    queued := queued.set! j false
+    let (caller, callee, srcs) := calls[j]!
+    let ck := set.get? callee
+    let mut add := 0
+    let mut k := 0
+    for src in srcs do
+      let has := match ck with
+        | some km => km &&& 2 ^ k != 0
+        | none => true
+      if has then add := add ||| src
+      k := k + 1
+    let have_ := set.getD caller 0
+    if have_ ||| add != have_ then
+      set := set.insert caller (have_ ||| add)
+      for e in byCallee.getD caller #[] do
+        if !queued[e]! then
+          queued := queued.set! e true
+          todo := todo.push e
   return set
 
 /-- One function's part of `paramUse`: the positions its own instructions keep and write

@@ -1096,10 +1096,11 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
         if (f.findLocal? d).bind width == fp.cFloatResult then acc else d :: acc
       | _ => acc) acc
   let bad := resW f.body bad
+  let badSet : Std.HashSet LocalId := bad.foldl (·.insert ·) {}
   let mut cand : Std.HashMap LocalId W := {}
   for l in f.locals do
     if let some w := width l then
-      unless bad.contains l.id do cand := cand.insert l.id w
+      unless badSet.contains l.id do cand := cand.insert l.id w
   -- a local that is never read stays as it is (`usesDefs` declares it)
   let used : Std.HashMap LocalId Unit := reads.foldl (fun m (x, _) => m.insert x ()) {}
   let used := copies.foldl (fun m (x, _) => m.insert x ()) used
@@ -1347,9 +1348,10 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
       select i (·.body ps (retTyName f.results)) reference ++ ["}", ""]
 
 /-- The heap runtime (`runtime/clever_heap.h`, SPEC-v3 §2.4: size-class slabs and calloc
-natively, calloc under sanitizers, free lists on wasm32), printed into every unit that allocates, after its limit.
+natively, with huge pages advised for blocks of 2 MiB or more on Linux, calloc under
+sanitizers, free lists on wasm32), printed into every unit that allocates, after its limit.
 Lake does not track the file: a change to it needs a change here (or a clean build of this
-module) to reach the binary (rev 5). -/
+module) to reach the binary (rev 11). -/
 def heapRuntime : String := include_str "../../runtime/clever_heap.h"
 
 def heapPrelude (m : Flow.Module) : List String :=
@@ -1735,11 +1737,21 @@ def simd128Marker : String := "/* clever: this module uses Vec; compile with -ms
 frame depth exceeds the default 64 KiB (`Driver.wasmCExtraFlags` passes `-Wl,-z,stack-size=N`). -/
 def wasmStackSizePrefix : String := "/* clever:wasm-stack-size="
 
-/-- Every instruction of a body, nested ones included. -/
-partial def flatInsts (is : List Inst) : List Inst := is.flatMap fun i => match i with
-  | .block _ b | .loop _ b => i :: flatInsts b
-  | .ite _ t e => i :: (flatInsts t ++ flatInsts e)
-  | _ => [i]
+/-- `flatInsts` pushed onto `acc`. -/
+partial def flatInstsAcc (acc : Array Inst) : List Inst → Array Inst
+  | [] => acc
+  | i :: is =>
+    let acc := acc.push i
+    let acc := match i with
+      | .block _ b | .loop _ b => flatInstsAcc acc b
+      | .ite _ t e => flatInstsAcc (flatInstsAcc acc t) e
+      | _ => acc
+    flatInstsAcc acc is
+
+/-- Every instruction of `is`, nested ones included, in order (each block, loop and `ite`
+before its bodies). Through one array: appending the lists of the nested bodies copied every
+instruction once per enclosing block. -/
+def flatInsts (is : List Inst) : List Inst := (flatInstsAcc #[] is).toList
 
 /-- `s` as a JSON string literal (quotes included). -/
 def jsonQuote (s : String) : String :=
@@ -2937,8 +2949,25 @@ def dataDecl (cname : String) (d : DataSeg) : String :=
 /-- Flow instructions above which a function gets a split unit of its own. -/
 def giantInsts : Nat := 1500
 
-def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
-    (maxFnsPerUnit : Nat := 32) : Except String SplitC := do
+/-- The split C of a module before its function units are printed: everything module-wide,
+the units' names in order, and `mkUnit`, which prints one of them (`emitCSplitWith` prints them
+all; `Clever/Pkg/Build.lean` prints them a batch at a time and writes each to disk, so the
+program's C is never all in memory). -/
+structure SplitPlan where
+  sharedH    : String
+  dataC      : String
+  unitNames  : Array String
+  mkUnit     : String → Except String (String × String)
+  /-- the runtime unit `rt`, which follows the function units -/
+  rtUnit     : String × String
+  exportSigs : List String
+  exportProtos : List (String × String) := []
+  needsRt    : Bool := false
+  tasksPar   : Bool := false
+
+/-- `emitCSplitWith` up to its function units (`SplitPlan`). -/
+def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
+    (maxFnsPerUnit : Nat := 32) : Except String SplitPlan := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if wasm then throw "split units: the wasm32 dialect is one unit"
@@ -3029,10 +3058,14 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let tasksPar := !freestanding && m.funcs.any (·.name == "clv$sched$run")
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
     throw "C backend (--freestanding): suspend/task runtime is forbidden in freestanding mode"
-  let allInsts0 := m.funcs.flatMap fun f => flatInsts f.body
-  let usesHeap := allInsts0.any (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false)
+  -- one function's instructions at a time (a list of every instruction of the module, kept
+  -- until the end, was most of this phase's memory on a large program)
+  let anyInst (p : Inst → Bool) : Bool := m.funcs.any fun f => (flatInsts f.body).any p
+  let usesHeap := anyInst (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false)
+  let usesPar := anyInst (· matches .par ..)
   if freestanding then
-    let usedExt := allInsts0.filterMap fun | .call .extern _ n _ => some n | _ => none
+    let usedExt := m.funcs.flatMap fun f =>
+      (flatInsts f.body).filterMap fun | .call .extern _ n _ => some n | _ => none
     let bad := m.imports.filter fun im => !isMmioSymbol im.name && usedExt.contains im.name
     unless bad.isEmpty do
       throw s!"C backend (--freestanding): forbidden external imports: {", ".intercalate (bad.map (·.name))}"
@@ -3109,7 +3142,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   -- the other functions of each group, in order
   let mut byGroup : Std.HashMap String (Array Func) := {}
   for (f, g, giant) in info do
-    if !giant then byGroup := byGroup.insert g ((byGroup.getD g #[]).push f)
+    if !giant then byGroup := byGroup.alter g fun a => some ((a.getD #[]).push f)
   for g in groups do
     let fs := byGroup.getD g #[]
     let mut b := 1
@@ -3122,7 +3155,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let mut byUnit : Std.HashMap String (Array Func) := {}
   for f in placed do
     let u := unitOf.getD f.name ""
-    byUnit := byUnit.insert u ((byUnit.getD u #[]).push f)
+    byUnit := byUnit.alter u fun a => some ((a.getD #[]).push f)
   -- each unit on its own (in parallel tasks; the units stay in name order, and the first
   -- error in that order is the error)
   let mkUnit (u : String) : Except String (String × String) := do
@@ -3202,9 +3235,19 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (if protos.isEmpty then [] else protos ++ [""]) ++
       parTramps ++ bodies.toList
     return (u, "\n".intercalate lines ++ "\n")
-  let units := (← Par.parMapE mkUnit unitNames.toArray (minChunk := 1)).toList
   let rtUnit := ("rt", "\n".intercalate rtLines ++ "\n")
-  let needsRt := !freestanding && (allInsts0.any (· matches .par ..) || tasksPar)
-  return { sharedH, dataC, units := units ++ [rtUnit], exportSigs, exportProtos, needsRt, tasksPar }
+  let needsRt := !freestanding && (usesPar || tasksPar)
+  return { sharedH, dataC, unitNames := unitNames.toArray, mkUnit, rtUnit, exportSigs, exportProtos,
+           needsRt, tasksPar }
+
+/-- The split C of a module (see the section doc): every unit printed (in parallel tasks; the
+units stay in name order, and the first error in that order is the error). -/
+def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
+    (maxFnsPerUnit : Nat := 32) : Except String SplitC := do
+  let p ← emitCSplitPlan dialect m host maxFnsPerUnit
+  let units := (← Par.parMapE p.mkUnit p.unitNames (minChunk := 1)).toList
+  return { sharedH := p.sharedH, dataC := p.dataC, units := units ++ [p.rtUnit],
+           exportSigs := p.exportSigs, exportProtos := p.exportProtos, needsRt := p.needsRt,
+           tasksPar := p.tasksPar }
 
 end Clever.Backend.C

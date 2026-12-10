@@ -112,7 +112,18 @@ structure CowKill where
   deriving Inhabited
 
 def CowKill.add (k : CowKill) (key : CowKey) : CowKill := { k with keys := key :: k.keys }
-def CowKill.union (a b : CowKill) : CowKill := { top := a.top || b.top, keys := a.keys ++ b.keys }
+/-- `a` and `b`'s keys, each once (`hits` does not depend on their order or repeats). The
+statements around a deeply nested one each add their whole kill set to the poison
+(`cowScope`), mostly the same keys again: without repeats the poison stays as small as the
+distinct places, where appending made it grow with the nesting and the code nested. -/
+def CowKill.union (a b : CowKill) : CowKill := Id.run do
+  let mut seen : Std.HashSet CowKey := a.keys.foldl (·.insert ·) {}
+  let mut keys := a.keys
+  for k in b.keys do
+    unless seen.contains k do
+      seen := seen.insert k
+      keys := k :: keys
+  return { top := a.top || b.top, keys }
 def CowKill.hits (k : CowKill) (key : CowKey) : Bool := k.top || k.keys.any (cowRelated key)
 
 /-- A function's copy-on-write summary (above). Keys start with a parameter name. -/
@@ -1199,12 +1210,12 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
 /-- Summarize `n` after its callees (a callee still being summarized, i.e. a recursive call,
 counts as `top`). -/
 partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
-    (st : Std.HashMap String CowSum × List String) : Std.HashMap String CowSum × List String :=
+    (st : Std.HashMap String CowSum × Std.HashSet String) : Std.HashMap String CowSum × Std.HashSet String :=
   if st.1.contains n || st.2.contains n then st else
   match funcs[n]? with
   | none => st
   | some f =>
-    let st := (st.1, n :: st.2)
+    let st := (st.1, st.2.insert n)
     let cs := match f.body with
       | some b => b.callees
       | none => []
@@ -1217,7 +1228,7 @@ partial def cowVisit (funcs : Std.HashMap String Core.Func) (n : String)
 
 /-- The summaries of every function. -/
 def cowSummaries (funcs : Std.HashMap String Core.Func) : Std.HashMap String CowSum :=
-  (funcs.fold (fun st n _ => cowVisit funcs n st) ({}, [])).1
+  (funcs.fold (fun st n _ => cowVisit funcs n st) ({}, {})).1
 
 mutual
 /-- Can evaluating `e` write a local slot? (`false` is conservative: calls and blocks.)
@@ -1519,7 +1530,7 @@ def cowScope {α : Type} (kill : CowKill) (k : M α) : M α := do
   cowKill kill
   let poison := match (← read).cowPoison with
     | some p => p.union kill
-    | none => kill
+    | none => ({} : CowKill).union kill
   withReader ({ · with cowPoison := some poison }) k
 
 /-- `k`, the evaluation of `e` outside any statement of its own (a function body, the result

@@ -400,14 +400,23 @@ def entryOf (sx : SiteIx) (byName : Std.HashMap String Func) (sites : Array Site
   return some (encodeFuncInto site primText b g)
 
 /-- A function optimized against the module's *own* site table (`p.m.sites`), as the parallel
-optimizer runs it: the result and logs, the sites it appended, and the entry that replays it
-(when an entry reproduces the result exactly). -/
+optimizer runs it: its elisions and logs, and the entry that replays it (when an entry
+reproduces the result exactly). The optimized function itself is not kept: it is placed by
+replaying the entry, so thousands of results waiting to be placed hold only their entries. -/
 structure Miss where
-  res   : (Func × List Elision) × Optimize.LinearLog
-  fresh : Array Site
+  els   : List Elision
+  log   : Optimize.LinearLog
   entry : Option ByteArray
 
-def optimizeMiss (p : Prep) (sx : SiteIx) (byName : Std.HashMap String Func) (f : Func) : Miss :=
+/-- The part of a function's log `optimizeCached` returns: everything with `logs`, else only
+what it acts on itself (internal errors, the validator's rejections). The linear engine's
+`kept` log has an entry with two strings for every guard it saw: on a program of thousands of
+functions it is most of the optimizer's memory, and the build paths do not read it. -/
+def trimLog (logs : Bool) (l : Optimize.LinearLog) : Optimize.LinearLog :=
+  if logs then l else { errors := l.errors, tv := l.tv.filter fun v => !v.ok || !v.inlining }
+
+def optimizeMiss (p : Prep) (sx : SiteIx) (byName : Std.HashMap String Func) (logs : Bool)
+    (f : Func) : Miss :=
   let base := p.m.sites
   let (((g, e), l), sites') := Optimize.optimizeFunc p.m p.wasm p.opts base f p.kept p.vkept (some p.ix)
   let fresh := sites'.extract base.size sites'.size
@@ -417,11 +426,28 @@ def optimizeMiss (p : Prep) (sx : SiteIx) (byName : Std.HashMap String Func) (f 
       | .ok (g', fresh') => if g' == g && fresh' == fresh then some bytes else none
       | .error _ => none
     | none => none
-  { res := ((g, e), l), fresh, entry }
+  { els := if logs then e else [], log := trimLog logs l, entry }
+
+/-- The logs of many functions, gathered in arrays (appending lists, one function after the
+other, is quadratic in the module). -/
+structure LogAcc where
+  els    : Array Elision := #[]
+  kept   : Array (String × Nat × Linear.Kept) := #[]
+  errors : Array String := #[]
+  always : Array (String × Nat) := #[]
+  tv     : Array Validate.Verdict := #[]
+
+def LogAcc.add (a : LogAcc) (e : List Elision) (l : Optimize.LinearLog) : LogAcc :=
+  { els := a.els ++ e.toArray, kept := a.kept ++ l.kept.toArray, errors := a.errors ++ l.errors.toArray,
+    always := a.always ++ l.always.toArray, tv := a.tv ++ l.tv.toArray }
+
+def LogAcc.log (a : LogAcc) : Optimize.LinearLog :=
+  { kept := a.kept.toList, errors := a.errors.toList, always := a.always.toList, tv := a.tv.toList }
 
 /-- `Optimize.optimizeFull` with the cache: `hits` holds the entries found for the keys of
 `p`. Returns the module, the elisions and linear log of the functions it optimized, the
-statistics and the entries to store (key, bytes).
+statistics and the entries to store (key, bytes). With `logs := false` the elisions are
+empty and the log holds only internal errors and the validator's rejections (`trimLog`).
 
 With `parallel`, the functions without a hit are optimized concurrently (Lean tasks), each
 against the module's own site table, and then placed in module order by replaying their
@@ -431,7 +457,8 @@ original table, and appends after whatever table it is given). A function whose 
 no entry is optimized again, in order, exactly as `optimizeFull` does. The linear engine's
 `kept` log of a parallel function numbers appended sites from the original table's end (the
 log is only read by the trust report, which this path does not make). -/
-def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : Bool := true) :
+def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : Bool := true)
+    (logs : Bool := true) :
     Except String (Module × List Elision × Optimize.LinearLog × Stats × Array (String × ByteArray)) := do
   let m := p.m
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
@@ -440,14 +467,13 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
   let tasks : Array (Option (Task Miss)) := if !parallel then #[] else
     m.funcs.toArray.zipIdx.map fun (f, i) =>
       if hits.contains (p.keys[i]?.getD "") then none
-      else some (Task.spawn fun _ => optimizeMiss p sx byName f)
+      else some (Task.spawn fun _ => optimizeMiss p sx byName logs f)
   -- the usual case: every function has an entry (a hit, or a parallel miss whose entry
   -- reproduces it). The table's length where each function is placed follows from the
   -- entries' headers, so all of them are replayed at once, each with its own base (`replay`
   -- reads the table only at own and cone sites, which are in the original table); this is
   -- the loop below, step for step, whenever every replay succeeds
-  let fast : Option (Array Func × Array Site × Array Elision × Optimize.LinearLog × Stats ×
-      Array (String × ByteArray)) := Id.run do
+  let fast : Option (Array Func × Array Site × LogAcc × Stats × Array (String × ByteArray)) := Id.run do
     if !parallel then return none
     let fs := m.funcs.toArray
     let orig := m.sites
@@ -472,8 +498,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
       ((fs.zip srcs).zip bases)
     let mut out : Array Func := Array.mkEmpty fs.size
     let mut fresh : Array Site := #[]
-    let mut els : Array Elision := #[]
-    let mut lg : Optimize.LinearLog := {}
+    let mut acc : LogAcc := {}
     let mut st : Stats := { funcs := m.funcs.length }
     let mut store : Array (String × ByteArray) := #[]
     for ((r, (b, miss?)), i) in (rs.zip srcs).zipIdx do
@@ -483,21 +508,17 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
       match miss? with
       | none => st := { st with hits := st.hits + 1 }
       | some miss =>
-        let ((_, e), l) := miss.res
-        els := els ++ e.toArray
-        lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
-                always := lg.always ++ l.always, tv := lg.tv ++ l.tv }
+        acc := acc.add miss.els miss.log
         store := store.push (p.keys[i]!, b)
         st := { st with misses := st.misses + 1, stored := st.stored + 1 }
-    return some (out, orig ++ fresh, els, lg, st, store)
+    return some (out, orig ++ fresh, acc, st, store)
   let mut sites := m.sites
   let mut out : Array Func := #[]
-  let mut els : Array Elision := #[]
-  let mut lg : Optimize.LinearLog := {}
+  let mut acc : LogAcc := {}
   let mut st : Stats := { funcs := m.funcs.length }
   let mut store : Array (String × ByteArray) := #[]
-  if let some (o, si, e, l, s', sto) := fast then
-    out := o; sites := si; els := e; lg := l; st := s'; store := sto
+  if let some (o, si, a, s', sto) := fast then
+    out := o; sites := si; acc := a; st := s'; store := sto
   else
     for (f, i) in m.funcs.zipIdx do
       let key := p.keys[i]!
@@ -526,12 +547,9 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
           | none => none
         match placed with
         | some (g, fresh, miss, bytes) =>
-          let ((_, e), l) := miss.res
           out := out.push g
           sites := sites ++ fresh
-          els := els ++ e.toArray
-          lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
-                  always := lg.always ++ l.always, tv := lg.tv ++ l.tv }
+          acc := acc.add miss.els miss.log
           store := store.push (key, bytes)
           st := { st with stored := st.stored + 1 }
         | none =>
@@ -539,9 +557,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
           let base := sites
           let (((g, e), l), sites') := Optimize.optimizeFunc m p.wasm p.opts sites f p.kept p.vkept (some p.ix)
           out := out.push g
-          els := els ++ e.toArray
-          lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
-                  always := lg.always ++ l.always, tv := lg.tv ++ l.tv }
+          acc := acc.add (if logs then e else []) (trimLog logs l)
           sites := sites'
           if l.errors.isEmpty then
             let fresh := sites'.extract base.size sites'.size
@@ -554,13 +570,13 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
                   st := { st with stored := st.stored + 1 }
               | .error _ => pure ()
   let m := { m with funcs := out.toList, sites }
-  unless lg.errors.isEmpty do
-    throw s!"internal error: {lg.errors.headD ""}"
+  if let some e := acc.errors[0]? then
+    throw s!"internal error: {e}"
   if p.opts.tvStrict then
-    if let some v := lg.tv.find? (fun v => !v.ok || !v.inlining) then
+    if let some v := acc.tv.find? (fun v => !v.ok || !v.inlining) then
       let why := if !v.ok then v.why else s!"inlining: {v.inlWhy}"
       throw s!"translation validation: {v.func}: {why}"
   Legalize.validate none m
-  return (m, els.toList, lg, st, store)
+  return (m, acc.els.toList, acc.log, st, store)
 
 end Clever.Flow.Cache

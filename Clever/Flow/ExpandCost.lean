@@ -280,48 +280,46 @@ calls (ray intersection, heavy helpers) still dominate loop overhead so unrollin
 for a weak gain only multiplies register pressure and code size. -/
 def nonInlineCap : Nat := 48
 
-/-- The size of every `inline fun`, callees first; a cycle (rejected elsewhere) counts as 0. -/
+/-- The size of every `inline fun`, callees first; a cycle (rejected elsewhere) counts as 0.
+The functions on the walk's path are a set threaded through it (a path's list, or a set
+copied per call, is quadratic on a long chain of calls). -/
 partial def inlineCosts (p : Program) : Std.HashMap String Nat :=
   let byName : Std.HashMap String Func := p.funcs.foldl (fun m f => m.insert f.name f) {}
-  let rec go (visiting : List String) (memo : Std.HashMap String Nat) (n : String) :
-      Std.HashMap String Nat × Nat :=
-    match memo.get? n with
-    | some c => (memo, c)
-    | none =>
+  let rec go (st : Std.HashMap String Nat × Std.HashSet String) (n : String) :
+      Std.HashMap String Nat × Std.HashSet String :=
+    if st.1.contains n then st else
       match byName.get? n with
       | some f =>
-        if !f.isInline || visiting.contains n then (memo, 0) else
+        if !f.isInline || st.2.contains n then st else
         match f.body with
-        | none => (memo, 0)
+        | none => st
         | some b =>
           -- callees first, so that `exprCost` can read them from the memo
-          let memo := b.callees.foldl (fun m c => (go (n :: visiting) m c).1) memo
+          let (memo, vis) := b.callees.foldl go (st.1, st.2.insert n)
           let c := exprCost (fun g => (memo.get? g).getD 0) b
-          (memo.insert n c, c)
-      | none => (memo, 0)
-  p.funcs.foldl (fun m f => if f.isInline then (go [] m f.name).1 else m) {}
+          (memo.insert n c, vis.erase n)
+      | none => st
+  (p.funcs.foldl (fun st f => if f.isInline then go st f.name else st) ({}, {})).1
 
 /-- Estimated size of every module function when called from a loop: `inline fun`s get their
 full inlined cost, while non-inline functions are capped at `nonInlineCap`. -/
 partial def callCosts (p : Program) : Std.HashMap String Nat :=
   let byName : Std.HashMap String Func := p.funcs.foldl (fun m f => m.insert f.name f) {}
-  let rec go (visiting : List String) (memo : Std.HashMap String Nat) (n : String) :
-      Std.HashMap String Nat × Nat :=
-    match memo.get? n with
-    | some c => (memo, c)
-    | none =>
+  let rec go (st : Std.HashMap String Nat × Std.HashSet String) (n : String) :
+      Std.HashMap String Nat × Std.HashSet String :=
+    if st.1.contains n then st else
       match byName.get? n with
       | some f =>
-        if visiting.contains n then (memo, 0) else
+        if st.2.contains n then st else
         match f.body with
-        | none => (memo, 0)
+        | none => st
         | some b =>
-          let memo := b.callees.foldl (fun m c => (go (n :: visiting) m c).1) memo
+          let (memo, vis) := b.callees.foldl go (st.1, st.2.insert n)
           let raw := exprCost (fun g => (memo.get? g).getD 0) b
           let c := if f.isInline then raw else min nonInlineCap raw
-          (memo.insert n c, c)
-      | none => (memo, 0)
-  p.funcs.foldl (fun m f => (go [] m f.name).1) {}
+          (memo.insert n c, vis.erase n)
+      | none => st
+  (p.funcs.foldl (fun st f => go st f.name) ({}, {})).1
 
 /-- Expand this loop? `trips` iterations, `body` its estimated size, `gain` what constant
 copies of the variable gain (`gainOf`), `left` the function's remaining budget. -/

@@ -1066,6 +1066,21 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
     pure (base?.bind (fsJoin · (← rd x n)))
   let mapped (p : String) : Bool := ws.mapH.any fun e => e.any (·.1 == p)
   let mapAt (id : Nat) : Option (String × ByteArray) := if id == 0 then none else (ws.mapH[id - 1]?).join
+  -- `Fs.mapInto` (es = 1) and `mapWordsInto` (es = 8): the file copied into the `m` elements
+  -- at `y` from element `at` on, the last word's bytes past it zero (the interpreter never
+  -- maps, so it pins nothing)
+  let loadInto (x n y m off es : Nat) : Except String (Outcome × Mem) := do
+    let some p ← path x n | ret M ws fsFail
+    match fileAt ws p with
+    | some c =>
+      if ws.fileH.any fun e => e.any fun (r, _, md) => r == p && md != 0 then return ← ret M ws fsFail
+      if off > m || c.size > (m - off) * es then return ← ret M ws fsFail
+      let pad := (es - c.size % es) % es
+      let M ← wr M (y + off * es) (c ++ ⟨Array.replicate pad 0⟩)
+      ret M ws c.size
+    | none =>
+      if isDir ws p || ws.files.any (fun f => p.startsWith (f.1 ++ "/")) then ret M ws fsFail
+      else ret M ws (fsFail - 1)
   match name, rest with
   | "clever_fs_open", [.ptr x, .bv _ n, .bv _ mode] =>
     let some p ← path x n | ret M ws 0
@@ -1332,6 +1347,8 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
       let M ← wr M x bs
       ret M ws bs.size
     | none => ret M ws fsFail
+  | "clever_fs_map_into", [.ptr x, .bv _ n, .ptr y, .bv _ m, .bv _ off] => loadInto x n y m off 1
+  | "clever_fs_map_words_into", [.ptr x, .bv _ n, .ptr y, .bv _ m, .bv _ off] => loadInto x n y m off 8
   | "clever_fs_map_close", [.bv _ id] =>
     if (mapAt id).isSome then ret M { ws with mapH := ws.mapH.set! (id - 1) none } 0
     else ret M ws fsFail

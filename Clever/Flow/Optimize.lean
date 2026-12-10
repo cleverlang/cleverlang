@@ -397,9 +397,10 @@ def range (s : Facts) (w : W) (o : Operand) : Range := match resolve s o with
   | .imm _ n => exact n
   | .local id => (s.ranges.get? id).getD (full w)
 
-def forget (s : Facts) (ids : List LocalId) : Facts :=
+/-- Forget everything known about the locals `ids` (erasing is the same in any order). -/
+def forgetSet (s : Facts) (ids : Std.HashSet LocalId) : Facts :=
   if ids.isEmpty then s else
-  let s := ids.foldl (fun s id => { s with
+  let s := ids.fold (fun s id => { s with
     values := s.values.erase id, ranges := s.ranges.erase id,
     comparisons := s.comparisons.erase id, bools := s.bools.erase id,
     cmps := s.cmps.erase id, why := s.why.erase id }) s
@@ -408,7 +409,35 @@ def forget (s : Facts) (ids : List LocalId) : Facts :=
     | .local id => ids.contains id
     | _ => false
   let stale := s.cmps.fold (fun acc d (_, a, b) => if hit a || hit b then d :: acc else acc) []
+  { s with fs := s.fs.killSet ids, cmps := stale.foldl (fun m d => m.erase d) s.cmps }
+
+/-- `forgetSet` of a few locals (an instruction's results), without building a set. -/
+def forget (s : Facts) (ids : List LocalId) : Facts :=
+  if ids.isEmpty then s else
+  if ids.length > 8 then forgetSet s (ids.foldl (·.insert ·) {}) else
+  let s := ids.foldl (fun s id => { s with
+    values := s.values.erase id, ranges := s.ranges.erase id,
+    comparisons := s.comparisons.erase id, bools := s.bools.erase id,
+    cmps := s.cmps.erase id, why := s.why.erase id }) s
+  let hit (o : Operand) : Bool := match o with
+    | .local id => ids.contains id
+    | _ => false
+  let stale := s.cmps.fold (fun acc d (_, a, b) => if hit a || hit b then d :: acc else acc) []
   { s with fs := s.fs.kill ids, cmps := stale.foldl (fun m d => m.erase d) s.cmps }
+
+/-- The locals `xs` writes, at any depth (`writes`), added to `acc`. The folder asks this of
+every block, loop and branch it passes, each nested in the next: walking the code once per
+question keeps that linear in the code times its nesting, where building and flattening the
+lists of `writes` at every level was not. -/
+partial def writesInto (xs : List Inst) (acc : Std.HashSet LocalId) : Std.HashSet LocalId :=
+  xs.foldl (fun acc i => match i with
+    | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
+    | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d ..
+    | .hrealloc d .. => acc.insert d
+    | .call _ ds .. | .prim ds .. => ds.foldl (·.insert ·) acc
+    | .block _ b | .loop _ b => writesInto b acc
+    | .ite _ t e => writesInto e (writesInto t acc)
+    | _ => acc) acc
 
 /-- Add the fact "condition `c` is `truth`", when `c` is a remembered comparison. -/
 def addFact (s : Facts) (c : Operand) (truth : Bool) (origin : String) : Facts :=
@@ -683,18 +712,18 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
           (addFact (refine { s with log := st.log, always := st.always, inArm := true } c false)
             c false "branch")
         emitted := [.ite c t' e']
-        let s' := { (forget s (writes t ++ writes e)) with log := se.log, always := se.always }
+        let s' := { (forgetSet s (writesInto e (writesInto t {}))) with log := se.log, always := se.always }
         -- §6.5: what was added inside an arm is dropped, except that when one arm ends in
         -- `trap` or `ret` on every path the facts at the end of the other arm survive
         -- (the guard `if (!c) trap` leaves `c`)
         if endsInTrapOrRet t' then
           set { (refine s' c false) with fs := se.fs }
         else if endsInTrapOrRet e' then
-          set { (refine s' c true) with fs := (st.fs.kill (writes e)) }
+          set { (refine s' c true) with fs := (st.fs.killSet (writesInto e {})) }
         else set s'
     | .loop l b =>
       -- before the test: every fact naming a slot assigned in the body is killed
-      let s := forget s (writes b)
+      let s := forgetSet s (writesInto b {})
       let (b', sb) := (foldBody f b).run s
       emitted := [.loop l b']
       set { s with log := sb.log, always := sb.always }
@@ -702,7 +731,7 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
       -- Branches can skip writes, so facts from the lexical tail do not escape a block.
       let (b', sb) := (foldBody f b).run s
       emitted := [.block l b']
-      set { (forget s (writes b)) with log := sb.log, always := sb.always }
+      set { (forgetSet s (writesInto b {})) with log := sb.log, always := sb.always }
     | .brIf c l =>
       match op c with
       | .imm _ 0 => emitted := []
@@ -1034,21 +1063,36 @@ def keepInfo (f : Func) : KeepInfo := Id.run do
 callee has in its set puts the parameters that reach the argument into the caller's. A
 callee outside the module has every position. -/
 def closeParams (infos : List (String × KeepInfo)) (own : KeepInfo → Nat) : Std.HashMap String Nat := Id.run do
+  let arr := infos.toArray
   let mut set : Std.HashMap String Nat := infos.foldl (fun h (n, i) => h.insert n (own i)) {}
-  let mut changed := true
-  while changed do
-    changed := false
-    for (n, i) in infos do
-      let old := set.getD n 0
-      let mut k := old
-      for (mask, g, pos) in i.calls do
-        let has := match set.get? g with
-          | some km => km &&& (1 <<< pos) != 0
-          | none => true
-        if has then k := k ||| mask
-      if k != old then
-        set := set.insert n k
-        changed := true
+  -- the least fixpoint through a work list: a function is looked at again only when one of
+  -- its callees' sets grew (a pass over every function until nothing changes took a pass per
+  -- step of the longest call chain: quadratic on one large component)
+  let mut callers : Std.HashMap String (Array Nat) := {}
+  for h : j in [0:arr.size] do
+    for (_, g, _) in arr[j].2.calls do callers := callers.alter g fun a => some ((a.getD #[]).push j)
+  -- first in, first out, from the module order: as the passes did, but only what changed
+  let mut todo : Array Nat := Array.range arr.size
+  let mut head := 0
+  let mut queued : Array Bool := Array.replicate arr.size true
+  while head < todo.size do
+    let j := todo[head]!
+    head := head + 1
+    queued := queued.set! j false
+    let some (n, i) := arr[j]? | continue
+    let old := set.getD n 0
+    let mut k := old
+    for (mask, g, pos) in i.calls do
+      let has := match set.get? g with
+        | some km => km &&& (1 <<< pos) != 0
+        | none => true
+      if has then k := k ||| mask
+    if k != old then
+      set := set.insert n k
+      for c in callers.getD n #[] do
+        if !queued[c]! then
+          queued := queued.set! c true
+          todo := todo.push c
   return set
 
 /-- What the functions of a module may do with their pointer parameters (bit `k`:
