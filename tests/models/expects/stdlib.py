@@ -463,6 +463,7 @@ def register(m):
     register_math(m)
     register_collections(m)
     register_json(m)
+    register_json_enum(m)
     register_fixed(m)
     register_time(m)
     m.CASE["std_strings"] = [
@@ -2113,6 +2114,281 @@ def register_json(m):
         ("numText", lambda b: StrV(fmt(64, b)), [[b] for b in _num_bits() + _num_layout_bits()]),
         ("numBits", lambda t: _num_parse_bits(t), [[js(t)] for t in _num_texts()]),
         ("numAgrees", lambda seed, n: True, [[1, 300], [2, 300], [3, 1500]]),
+    ]
+
+
+# ---- `@derive(Codec<Json>)` on enums and `Result` fields (SPEC-v3 §17.5; tests/cases/derive_json_enum) --
+#
+# serde's external tagging: a variant without fields is `"Name"`, one with fields
+# `{"Name":{fields}}`; a `Result` is `{"Ok":v}` / `{"Err":e}`. The decoder below is written from
+# that description and the prelude's rules (exact text only: no spaces, keys in order, no
+# leading zeros, no `-0`), not from the generated code.
+
+_JE_PT = ("rec", [("x", ("int", True, 32)), ("y", ("int", True, 32))])
+_JE_SHAPE = ("enum", "Shape", [
+    ("Dot", []),
+    ("Circle", [("r", ("int", False, 32))]),
+    ("Rect", [("w", ("int", False, 16)), ("h", ("int", False, 16)), ("label", ("str",))]),
+    ("Tagged", [("tag", ("opt", ("str",))), ("at", _JE_PT)])])
+_JE_KIND = ("enum", "Kind", [("Low", []), ("High", [])])
+_JE_EXPR = ("enum", "Expr", [("Lit", [("v", ("int", True, 64))]), ("Neg", [("e", ("self",))]),
+                             ("Add", [("a", ("self",)), ("b", ("self",))])])
+_JE_MAYBE = ("enum", "Maybe", [("Nope", []), ("Just", [("v", _JE_PT)])])
+_JE_REPLY = ("rec", [("id", ("int", False, 32)), ("res", ("res", ("str",), ("int", True, 16))),
+                     ("shapes", ("buf", _JE_SHAPE)), ("at", ("res", _JE_PT, _JE_KIND)),
+                     ("m", _JE_MAYBE), ("flag", ("opt", ("res", ("int", False, 8), ("bool",))))])
+
+
+class _JEErr(Exception):
+    pass
+
+
+def _je_decode(t, b):
+    """The offset after the value of type `t` at the start of `b`, or `_JEErr(kind)`."""
+    def get(o):
+        return b[o] if o < len(b) else None
+
+    def expect_raw(o, raw):
+        for c in raw:
+            x = get(o)
+            if x is None:
+                raise _JEErr("Eof")
+            if x != c:
+                raise _JEErr("Invalid")
+            o += 1
+        return o
+
+    def match_raw(o, raw):
+        for c in raw:
+            x = get(o)
+            if x is None:
+                return 1
+            if x != c:
+                return 2
+            o += 1
+        return 0
+
+    def get_u(o, mx):
+        first = get(o)
+        if first is None:
+            raise _JEErr("Eof")
+        if not 48 <= first <= 57:
+            raise _JEErr("Invalid")
+        v, p = 0, o
+        while p < len(b) and 48 <= b[p] <= 57:
+            if p > o and first == 48:
+                raise _JEErr("NonCanonical")
+            d = b[p] - 48
+            if v > (mx - d) // 10:
+                raise _JEErr("Overflow")
+            v, p = v * 10 + d, p + 1
+        return v, p
+
+    def get_str(o):
+        p = expect_raw(o, b'"')
+        out = bytearray()
+        while True:
+            c = get(p)
+            if c is None:
+                raise _JEErr("Eof")
+            if c == 34:
+                break
+            if c < 32:
+                raise _JEErr("Invalid")
+            if c == 92:
+                e = get(p + 1)
+                if e is None:
+                    raise _JEErr("Eof")
+                short = {34: 34, 92: 92, 110: 10, 114: 13, 116: 9, 98: 8, 102: 12}
+                if e in short:
+                    out.append(short[e])
+                elif e == 117:
+                    hs = [get(p + 2 + i) for i in range(4)]
+                    if None in hs:
+                        raise _JEErr("Eof")
+                    if hs[0] != 48 or hs[1] != 48:
+                        raise _JEErr("NonCanonical")
+                    hv = lambda h: h - 48 if 48 <= h <= 57 else (h - 87 if 97 <= h <= 102 else 255)
+                    hi, lo = hv(hs[2]), hv(hs[3])
+                    if hi > 1 or lo > 15:
+                        raise _JEErr("NonCanonical")
+                    v = hi * 16 + lo
+                    if v in (8, 9, 10, 12, 13):
+                        raise _JEErr("NonCanonical")
+                    out.append(v)
+                    p += 4
+                else:
+                    raise _JEErr("Invalid")
+                p += 2
+            else:
+                out.append(c)
+                p += 1
+        try:
+            bytes(out).decode("utf-8")
+        except UnicodeDecodeError:
+            raise _JEErr("Invalid")
+        return p + 1
+
+    def key(n, first):
+        return (b"" if first else b",") + b'"' + n.encode() + b'":'
+
+    def dec(t, o, top, fuel):
+        k = t[0]
+        if k == "self":
+            return dec(top, o, top, fuel - 1)
+        if k == "int":
+            _, signed, w = t
+            if not signed:
+                return get_u(o, (1 << w) - 1)[1]
+            if get(o) is None:
+                raise _JEErr("Eof")
+            if b[o] == 45:
+                m, p = get_u(o + 1, 1 << (w - 1))
+                if m == 0:
+                    raise _JEErr("NonCanonical")
+                return p
+            return get_u(o, (1 << (w - 1)) - 1)[1]
+        if k == "bool":
+            if get(o) is None:
+                raise _JEErr("Eof")
+            return expect_raw(o, b"true" if b[o] == 116 else b"false")
+        if k == "str":
+            return get_str(o)
+        if k == "opt":
+            if b[o:o + 4] == b"null":
+                return o + 4
+            return dec(t[1], o, top, fuel)
+        if k == "res":
+            if match_raw(o, b'{"Ok":') == 0:
+                o = dec(t[1], expect_raw(o, b'{"Ok":'), top, fuel)
+            else:
+                o = dec(t[2], expect_raw(o, b'{"Err":'), top, fuel)
+            return expect_raw(o, b"}")
+        if k == "buf":
+            o = expect_raw(o, b"[")
+            more = get(o) != 93
+            while more:
+                o = dec(t[1], o, top, fuel)
+                more = get(o) == 44
+                if more:
+                    o += 1
+            return expect_raw(o, b"]")
+        if k == "rec":
+            o = expect_raw(o, b"{")
+            for j, (f, ft) in enumerate(t[1]):
+                o = dec(ft, expect_raw(o, key(f, j == 0)), top, fuel)
+            return expect_raw(o, b"}")
+        if k == "enum":
+            if fuel == 0:
+                raise _JEErr("Eof")
+            top = t
+            eof = False
+            for vn, fs in t[2]:
+                raw = b'"' + vn.encode() + b'"' if not fs else b'{"' + vn.encode() + b'":{'
+                r = match_raw(o, raw)
+                if r == 0:
+                    o += len(raw)
+                    for j, (f, ft) in enumerate(fs):
+                        o = dec(ft, expect_raw(o, key(f, j == 0)), top, fuel)
+                    return expect_raw(expect_raw(o, b"}"), b"}") if fs else o
+                if r == 1:
+                    eof = True
+            raise _JEErr("Eof" if eof else "Invalid")
+        raise ValueError(t)
+
+    return dec(t, 0, t, len(b) + 1)
+
+
+def _je_dec_show(t):
+    def f(s):
+        b = json.loads(s).encode("utf-8")
+        try:
+            n = _je_decode(t, b)
+        except _JEErr as e:
+            return StrV("err " + e.args[0])
+        # what the decoder accepts is exactly an encoding, so it re-encodes to what it read
+        return StrV("ok %d %s" % (n, b[:n].decode("utf-8")))
+    return f
+
+
+def _je_i32(n):
+    n &= 0xFFFFFFFF
+    return n - (1 << 32) if n >= 1 << 31 else n
+
+
+def _je_pt(x, y):
+    return '{"x":%d,"y":%d}' % (x, y)
+
+
+def _je_shape_of(k, n, s):
+    j = k % 5
+    if j == 0:
+        return '"Dot"'
+    if j == 1:
+        return '{"Circle":{"r":%d}}' % n
+    if j == 2:
+        return '{"Rect":{"w":%d,"h":%d,"label":%s}}' % (n & 0xFFFF, k, _jq(s))
+    if j == 3:
+        return '{"Tagged":{"tag":%s,"at":%s}}' % (_jq(s), _je_pt(-7, _je_i32(n)))
+    return '{"Tagged":{"tag":null,"at":%s}}' % _je_pt(_je_i32(n), 0)
+
+
+def _je_reply(k, n, s):
+    shapes = ",".join(_je_shape_of((k + i) & 0xFF, i * 1000, s) for i in range(k % 4))
+    res = '{"Ok":%s}' % _jq(s) if n % 2 == 0 else '{"Err":%d}' % n
+    at = ['{"Ok":%s}' % _je_pt(n, -1), '{"Err":"Low"}', '{"Err":"High"}'][k % 3]
+    mb = '"Nope"' if k % 2 == 0 else '{"Just":{"v":%s}}' % _je_pt(1, n)
+    flag = ["null", '{"Ok":%d}' % k, '{"Err":%s}' % ("true" if n > 0 else "false")][k % 3]
+    return ('{"id":%d,"res":%s,"shapes":[%s],"at":%s,"m":%s,"flag":%s}'
+            % (k * 1000003, res, shapes, at, mb, flag))
+
+
+def _je_expr(d, v):
+    e = '{"Lit":{"v":%d}}' % v
+    for i in range(d):
+        e = '{"Add":{"a":%s,"b":{"Lit":{"v":%d}}}}' % (e, i) if i % 2 == 0 else '{"Neg":{"e":%s}}' % e
+    return e
+
+
+def register_json_enum(m):
+    strs = ["", "a\"b", "é\n\x01", "x" * 20, "😀\\"]
+    shape_texts = [
+        '"Dot"', '"Dot"x', '"Do', '"Dott"', '"dot"', '"', '', '{', '{"Circle":{"r":5}}', '{"Circle":{"r":05}}',
+        '{"Circle":{"r":4294967296}}', '{"Circle":{"r":-1}}', '{"Circle":{"r":5}', '{"Circle":{"r":5},', '{"Circle":{"r":5}}}',
+        '{"Circle":{"r":}}', '{"Circle":{"x":5}}', '{"Circle": {"r":5}}', '{"Circle"', '{"Circ', '{"Square":{"a":1}}',
+        '{"Rect":{"w":1,"h":2,"label":"hi"}}', '{"Rect":{"h":2,"w":1,"label":"hi"}}', '{"Rect":{"w":1,"h":2,"label":"h\\u0041"}}',
+        '{"Rect":{"w":1,"h":2,"label":"\\u0001"}}', '{"Rect":{"w":65536,"h":2,"label":""}}', '{"Rect":{"w":1,"h":2,"label":"a',
+        '{"Tagged":{"tag":null,"at":{"x":-2147483648,"y":2147483647}}}', '{"Tagged":{"tag":"t","at":{"x":-0,"y":0}}}',
+        '{"Tagged":{"tag":nul', '{"Tagged":{"tag":"t","at":{"x":1,"y":2}}}', '"Circle"', '{"Dot":{}}', '{"Dot":{"x":1}}']
+    reply_ok = [_je_reply(k, n, s) for k, n, s in [(0, 0, ""), (5, -3, "é"), (7, 2, "z"), (2, 9, "")]]
+    reply_texts = reply_ok + [
+        reply_ok[1][:-1], reply_ok[1] + "x", reply_ok[0].replace('{"Ok":""}', '{"Ok" :""}'),
+        reply_ok[0].replace('{"Ok":""}', '{"Ok":1}'), reply_ok[0].replace('{"Ok":""}', '{"Er":1}'),
+        reply_ok[0].replace('{"Ok":""}', '{"Err":1'), reply_ok[0].replace('{"Ok":""}', '{"Err":40000}'),
+        reply_ok[0].replace('{"Ok":""}', '{"Err":-32768}'), reply_ok[1].replace('"High"', '"Middle"'),
+        reply_ok[1].replace('{"Err":false}', '{"Err":fals}'), reply_ok[1].replace('{"Err":false}', '{"Ok":256}'),
+        reply_ok[1].replace('{"Err":false}', 'nul'), reply_ok[2].replace('"Dot"', '"Dot",'),
+        reply_ok[0].replace('"shapes":[]', '"shapes":["Dot",]'), reply_ok[0].replace('"shapes":[]', '"shapes":[{"Circle":{"r":1}},"Dot"]'),
+        '{"id":1,"res":{"Ok":"', '{"id":1,"res":{', '{"id":1,"res":']
+    expr_texts = [_je_expr(3, -5), _je_expr(6, 9223372036854775807), '{"Lit":{"v":-9223372036854775808}}',
+                  '{"Lit":{"v":9223372036854775808}}', '{"Neg":{"e":{"Neg":', '{"Neg":{"e":{"Lit":{"v":1}}}}}',
+                  '{"Add":{"a":{"Lit":{"v":1}},"b":"Lit"}}', '{"Neg":{"e":' * 40 + '{"Lit":{"v":0}}' + '}}' * 40,
+                  '{"Neg":{"e":' * 40]
+    m.CASE["derive_json_enum"] = [
+        ("shape", lambda k, n, s: StrV(_je_shape_of(k, n, json.loads(s)) + " true"),
+         [[k, n, js(s)] for k in range(10) for n, s in [(0, strs[k % 5]), (4294967295, strs[(k + 1) % 5])]]),
+        ("reply", lambda k, n, s: StrV(_je_reply(k, n, json.loads(s)) + " true"),
+         [[k, n, js(s)] for k, n, s in [(0, 0, ""), (1, -1, "a"), (2, 7, "é\t"), (3, -32768, "q\"r"), (4, 32767, ""),
+                                         (5, -3, "é"), (6, 4, "x" * 9), (7, 2, "😀"), (11, -2, "\\"), (255, 1, "z")]]),
+        ("expr", lambda d, v: StrV(_je_expr(d, v) + " true"),
+         [[0, 0], [1, -1], [2, 9223372036854775807], [5, -9223372036854775808], [12, 42]]),
+        ("decShape", _je_dec_show(_JE_SHAPE), [[js(t)] for t in shape_texts]),
+        ("decReply", _je_dec_show(_JE_REPLY), [[js(t)] for t in reply_texts]),
+        ("decExpr", _je_dec_show(_JE_EXPR), [[js(t)] for t in expr_texts]),
+        ("decKind", _je_dec_show(_JE_KIND), [[js(t)] for t in ['"Low"', '"High"', '"Hig"', '"Hi', '2', '"low"', '"High"}']]),
+        ("decMaybe", _je_dec_show(_JE_MAYBE),
+         [[js(t)] for t in ['"Nope"', '{"Just":{"v":{"x":1,"y":2}}}', '{"Just":{"v":{"x":1,"y":2}}', '{"Just":{"v":"Nope"}}',
+                            '"Just"', '{"Nope":{}}']]),
     ]
 
 

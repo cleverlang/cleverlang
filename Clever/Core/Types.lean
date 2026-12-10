@@ -956,6 +956,10 @@ partial def render : Value → String
     else srcName n ++ "(" ++ ", ".intercalate (fs.map render) ++ ")"
   | .slice _ xs => "[" ++ ", ".intercalate (xs.map render) ++ "]"
   | .tuple xs => "(" ++ ", ".intercalate (xs.map render) ++ ")"
+  -- a map or set as the law tools generate it (`Tools.mapEntries`): its entries
+  | .variant _ "map$entries" [.buf _ ks, .buf _ vs] =>
+    "Map{" ++ ", ".intercalate ((ks.zip vs).map fun (k, v) => render k ++ ": " ++ render v) ++ "}"
+  | .variant _ "map$entries" [.buf _ ks] => "Set{" ++ ", ".intercalate (ks.map render) ++ "}"
   | .variant t v fs =>
     -- SPEC-v3 §0.8 F7: `E.V`, `E.V(a, b)`; `Some(x)`, `None`, `Ok(x)`, `Err(e)` unprefixed
     let pre := match t with

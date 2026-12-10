@@ -3,7 +3,7 @@
 #
 #   tests/tools/run.sh              every section (needs lake build; Lean on PATH for equiv
 #                                   and prove; about a minute)
-#   tests/tools/run.sh test mutate  only the named sections: test, heap, mutate, equiv, prove-mutate, gate
+#   tests/tools/run.sh test mutate  only the named sections: test, heap, arbitrary, mutate, equiv, prove-mutate, gate
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.elan/bin:$PATH"
