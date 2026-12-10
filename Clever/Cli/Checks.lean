@@ -58,7 +58,7 @@ def cmdChecks (file : String) (target : Option String) (fn : Option String)
     | "wasm" => pure Flow.Target.wasm
     | s => IO.eprintln s!"clever checks: unknown target {s}"; return 2
   let src ← try Driver.loadSource file catch e => IO.eprintln s!"clever: cannot read {file}: {e}"; return 2
-  let built ← match (do Driver.buildFlow (← Driver.frontend src) t) with
+  let built ← match (do Driver.buildFlow (← Driver.frontend src (platform := Driver.platformOf t)) t) with
     | .ok b => pure b
     | .error e => IO.eprintln (Driver.formatError file e); return 1
   let cnt : Option (Std.HashMap Nat Nat) ← match counts with

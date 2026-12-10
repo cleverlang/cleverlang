@@ -5,7 +5,12 @@
 #     (`js`, through its exports);
 #   * the C of `pick` is one `return` of this machine's value, optimized and with --no-opt:
 #     the other branches and their strings are not compiled;
-#   * a program's own `targetOs` hides the builtin; `targetOs(1)` is an error.
+#   * a dead branch that calls an extern this machine lacks builds and runs (it is not
+#     compiled);
+#   * a program's own `targetOs` hides the builtin; `targetOs(1)` is an error;
+#   * with a Linux target pack (CLEVER_TARGETS or out/targets), `clever c --exe --platform
+#     linux-x86_64` answers for that machine: its C's `pick` is Linux's return (skipped
+#     without one; `clever build --platform` passes the same `Core.Platform` to `Pkg.Build`).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLEVER=${CLEVER:-.lake/build/bin/clever}
@@ -47,8 +52,26 @@ for opt in "" --no-opt; do
     ! grep -q -- "$hex" "$OUT/target.c" || fail "the C ($opt) still holds \"$other\""
   done
 done
+# a branch never taken here may call what this machine lacks: it is not compiled
+for opt in "" --no-opt; do
+  "$CLEVER" c tests/platform/dead_extern.clvr $opt --exe -o "$OUT/dead_extern" > "$OUT/dead_extern.log" 2>&1 \
+    || { cat "$OUT/dead_extern.log"; fail "dead_extern ($opt) does not build"; }
+  [ "$("$OUT/dead_extern")" = 42 ] || fail "dead_extern ($opt)"
+  ! grep -q viaMissing "$OUT/dead_extern.c" 2> /dev/null || fail "dead_extern ($opt): the dead helper is in the C"
+done
+[ "$("$CLEVER" run tests/platform/dead_extern.clvr main < /dev/null)" = 42 ] || fail "dead_extern (interpreter)"
 [ "$("$CLEVER" run tests/platform/shadow.clvr f)" = 1 ] || fail "a program's own targetOs"
 printf 'export fun f(): U64 = targetOs(1).len\n' > "$OUT/bad.clvr"
 if "$CLEVER" check "$OUT/bad.clvr" 2> "$OUT/bad.err"; then fail "targetOs(1) was accepted"; fi
 grep -q 'targetOs()` takes no arguments' "$OUT/bad.err" || { cat "$OUT/bad.err"; fail "targetOs(1): wrong error"; }
+cross=skipped
+if "$CLEVER" c $F --exe --platform linux-x86_64 -o "$OUT/cross" > "$OUT/cross.log" 2>&1; then
+  body=$(sed -n '/^uint64_t pick(void) {/,/^}/p' "$OUT/cross.c")
+  [ "$(printf '%s\n' "$body" | sed -n 2p | tr -d ' ')" = "returnUINT64_C(11);" ] \
+    || { printf '%s\n' "$body"; fail "--platform linux-x86_64: pick is not Linux's"; }
+  cross="linux-x86_64 (--platform)"
+elif ! grep -q "target pack\|clang and lld" "$OUT/cross.log"; then
+  cat "$OUT/cross.log"; fail "--platform linux-x86_64"
+fi
+echo "target: cross build: $cross"
 echo "target: $os $arch on the interpreter and natively, wasm wasm32, js js; one branch compiled"

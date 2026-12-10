@@ -4711,11 +4711,18 @@ builtins, not functions: Elab replaces each call by a `String` literal (a progra
 declaration of the name hides the builtin), and a test of one against a literal or the other
 query (`==`, `!=`, under `!`, `&&`, `||`; not through a variable) by a `Bool` literal. An `if`
 or `when` whose condition (or arm) is such a test keeps only the branch it takes: every branch
-is elaborated and checked, only the kept one is compiled, so a program needs no run-time
-`uname()` to tell systems apart, also with `--no-opt` and `-g`. They may initialize constants.
-`tests/cases/target_query.clvr` (difftest, every target) checks that the folded tests agree
-with comparing the strings at run time; `tests/platform/run.sh` checks each target's values and
-that the C of a function with one branch per system is that system's `return` alone.
+is elaborated (so type-checked), but ownership, moves and the later checks see only the kept
+one, and only it is compiled: a function reached only from a dropped branch is not emitted, so
+a dropped branch may call an extern this machine does not have, and a program needs no
+run-time `uname()` to tell systems apart, also with `--no-opt` and `-g`. A test of them may
+initialize a constant (`const IS_MAC: Bool = targetOs() == "darwin"`); a `String` constant is
+a heap value (§2.12). Commands that build for a named target (`clever flow`, `checks`, `trust`
+with `--target`, `clever run --target`) answer as that target's build. The lock's trust
+surface (`clever lock`) is elaborated for this machine. `tests/cases/target_query.clvr`
+(difftest, every target) checks that the folded tests and constants agree with comparing the
+strings at run time; `tests/platform/run.sh` checks each target's values, that the C of a
+function with one branch per system is that system's `return` alone, and a dropped branch
+calling a missing extern.
 
 ### 7.4 Macros
 

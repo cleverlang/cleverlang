@@ -796,6 +796,13 @@ def sealPackages (src : String) (core : Core.Program) (r? : Option Pkg.Resolved 
       | none => none
   return { core with sealed }
 
+/-- What `targetOs()` / `targetArch()` answer in a module lowered for `t` (`Core.Platform`):
+wasm's for `.wasm`, JS's for `.w32`, this machine's otherwise (C, the interpreter). -/
+def platformOf : Target → Core.Platform
+  | .wasm => Core.Platform.wasm
+  | .w32 => Core.Platform.js
+  | _ => Core.Platform.host
+
 /-- Source → checked Core: parse, elaborate, `Secrecy.check` (SPEC-v1 §9), `ParOutline.run`
 (§10), ownership check, in that order (§2 F5). A program with a `par(gpu) for` must also
 compile for Metal, on every target: a body outside the kernel profile is a compile error
@@ -1619,9 +1626,7 @@ def prepareRun (src : String) (fn : String) (args : List String) (t : Target := 
     (opts : Flow.Optimize.Options := {}) :
     Except String (Core.Program × Flow.Module × List Value) := do
   -- the module of target `t` answers `targetOs()` as that target's build does
-  let platform := match t with
-    | .wasm => Core.Platform.wasm | .w32 => Core.Platform.js | _ => Core.Platform.host
-  let core ← frontend src (platform := platform)
+  let core ← frontend src (platform := platformOf t)
   let vals ← parseCall core fn args
   let m ← toFlow core t optimize proven opts
   pure (core, m, vals)
@@ -1886,8 +1891,9 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
 /-- `compileExeCore` of a source file. -/
 def compileExe (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
-    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) : Except String String := do
-  compileExeCore (← frontend src host.caps) optimize proven opts host noabort
+    (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
+    (platform : Core.Platform := Core.Platform.host) : Except String String := do
+  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort
 
 /-- `clever lean F --calls CALLS`: the Lean model followed by one `#eval` pair per call line
 `fn arg...` of `calls` (blank lines skipped): the first prints `>>> fn arg...`, the second
