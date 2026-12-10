@@ -171,8 +171,9 @@ inductive TrapReason where
   no discriminant, a `Bool` byte above 1 inside an enum; §1.2: a value-class invariant). -/
   | boundary
   /-- The call stack is exhausted at a stack check point, a recursive function (SPEC-v3 §2.5).
-  No Flow instruction has this reason: the interpreter takes it at its call depth limit, the
-  C printer at the stack check of a recursive function. -/
+  The interpreter takes it at its call depth limit, the C printer at the stack check of a
+  recursive function; with `@limits(stack = ..)` it is also the `Inst.trap` of the abstract
+  check that `Flow.StackLimit` puts at the entry of every recursive check point. -/
   | stackOverflow
   deriving Repr, BEq, Inhabited, DecidableEq
 
@@ -415,7 +416,12 @@ end Target
 /-- The deterministic resource limits of a program (SPEC-v3 §2.5), in bytes. -/
 structure Limits where
   heap  : Nat := 64 * 1024 * 1024
+  /-- The real stack the backends reserve where they size one (the wasm shadow stack, the JS
+  runtime's stack memory, wasm-c's `-z stack-size`). -/
   stack : Nat := 1024 * 1024
+  /-- `@limits(stack = N)` (SPEC-v3 §2.5): the abstract limit the check points compare against
+  (`Flow.StackLimit`); `stack` is then at least `8 × N + 1 MiB`. `none`: no abstract limit. -/
+  abstractStack : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 /-- `alignUp(s, 16) + 16`: what a heap block of `s` bytes counts against `Limits.heap`

@@ -27,6 +27,8 @@ import Clever.Core.Ownership
 import Clever.Core.Moves
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
+import Clever.Core.StackCost
+import Clever.Flow.StackLimit
 import Clever.Core.Walk
 import Clever.Core.Effects
 import Clever.Core.Caps

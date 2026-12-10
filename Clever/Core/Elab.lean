@@ -9563,15 +9563,20 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
     let generics ← match Recursion.check (ordered.filter (!·.tparams.isEmpty)) norm st.datas with
       | .ok fs => pure fs
       | .error e => throw e
-    -- `@limits` (SPEC-v3 §2.5): the heap limit; stack check points are not built yet
+    -- `@limits` (SPEC-v3 §2.5): the heap limit and the abstract stack limit (its check
+    -- points and costs are computed after `ParOutline`, `Core.StackCost.run`)
     let mut heapLimit : Option Nat := none
+    let mut stackLimit : Option Nat := none
     for d in prog.decls do
       if let .limits p h st := d then
-        if st.isSome then throwAt p "not implemented yet: `@limits(stack = ..)` (SPEC-v3 §2.5)"
         if let some h := h then
           unless 0 < h && h < 2 ^ 40 do
             throwAt p s!"the heap limit must be at least 1 B and below 1 TiB, got {h} B"
           heapLimit := some h
+        if let some n := st then
+          unless 0 < n && n ≤ StackPoint.maxLimit do
+            throwAt p s!"the stack limit must be at least 1 B and at most 1 MiB, got {n} B"
+          stackLimit := some n
     -- `@budget` (SPEC-v3 §6.7): checked after linking (`Cli.Trust.checkBudget`)
     let mut codeBudget : Option Nat := none
     for d in prog.decls do
@@ -9590,7 +9595,7 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
       | .loopHints hs => hs
       | _ => []) ++ s.extraLoopHints
     let p0 : Program := {
-      heapLimit, codeBudget, netPolicy, loopHints
+      heapLimit, stackLimit, codeBudget, netPolicy, loopHints
       consts := prog.decls.flatMap fun d => match d with
         | .const c => (if s.sfxIx then s.constIx.get? c.name
             else s.consts.find? (·.name == c.name)).toList | _ => []

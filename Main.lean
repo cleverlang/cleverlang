@@ -21,6 +21,10 @@ clever c F [-o out.c]          emit C (stdout if no -o)
 clever c F --count-checks      the counting build (SPEC-v2 §7.3): a 64-bit counter before every
                                guard and at every function entry, written at exit to
                                clever-counts.json (or $CLEVER_COUNTS); never for timing
+clever c F --check-stack       the abstract stack costs (SPEC-v3 §2.5): per check point (export,
+                               `main`, recursive function) its frame and chain in bytes and the
+                               deepest chain; exit 1 if an export's chain exceeds
+                               `@limits(stack = ..)`. Emits no C
 clever wasm F -o out.wasm      emit a wasm binary (-o required) by the LLVM route: wasm32 C
                                (`wasm-c`) linked with clang (`CLEVER_CC`, else the first clang
                                found with the wasm32 target); `CLEVER_WASM_CFLAGS` replaces the
@@ -61,6 +65,7 @@ def usage : String :=
   clever run F fn args... [--target c|wasm|js [--no-opt]] [--interp=fast|spec] [--stats]
   clever run F --calls CALLS [--target c|wasm|js [--no-opt]] [--interp=fast|spec]
   clever c F [-o out.c] [--no-opt] [--opt-off P1,P2,...] [--count-checks] [--freestanding]
+  clever c F --check-stack                      the stack cost of every export and recursive function; exit 1 above @limits(stack = ..)
   clever wasm F -o out.wasm [--no-opt] [--opt-off P1,P2,...] [--via-c | --direct]
   clever wasm-c F [-o out.c] [--no-opt]
     c, wasm, wasm-c: [--caps=host] [--trap=return] [--heap=host (wasm)]
@@ -153,6 +158,16 @@ def cmdCheck (file : String) : IO UInt32 :=
       for w in Driver.frontWarnings file src core do IO.eprintln w
       IO.println s!"ok: {core.funcs.length} functions, {core.laws.length} laws"
       return 0
+    | .error e => reportError file e
+
+/-- `clever c F --check-stack` (SPEC-v3 §2.5): exit 0 when every export's chain is within the
+stack limit (or there is none), 1 when one exceeds it or on a compile error. -/
+def cmdCheckStack (file : String) : IO UInt32 :=
+  withSource file fun src => do
+    match Driver.stackReport src with
+    | .ok (lines, ok) =>
+      for l in lines do IO.println l
+      return if ok then 0 else 1
     | .error e => reportError file e
 
 /-- Everything on standard input. -/
@@ -473,6 +488,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if countChecks && pos.head? != some "c" then
     IO.eprintln "clever: --count-checks is an option of `clever c` (SPEC-v2 §7.3)"
     return 2
+  if o.checkStack && pos.head? != some "c" then
+    IO.eprintln "clever: --check-stack is an option of `clever c` (SPEC-v3 §2.5)"
+    return 2
+  if o.checkStack && (o.exe || countChecks || o.host.freestanding || out.isSome) then
+    IO.eprintln "clever c: --check-stack prints a report and emits no C; it takes no -o, --exe, --count-checks or --freestanding"
+    return 2
   if o.host.freestanding && pos.head? != some "c" then
     IO.eprintln "clever: --freestanding is an option of `clever c`"
     return 2
@@ -529,7 +550,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | "run" :: file :: fnName :: args =>
     cmdRun file fnName args target optimize useProofs opts engine o.stats
   | ["c", file] =>
-    if o.exe && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+    if o.checkStack then cmdCheckStack file
+    else if o.exe && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
         o.platform

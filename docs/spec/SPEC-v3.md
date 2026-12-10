@@ -994,7 +994,7 @@ Flow gains (foundation F4), with these interpreter semantics:
 | `Inst.arenaEnter dst` | push a new arena; `dst : bv 64` := its id |
 | `Inst.arenaExit a` | `a` must be the innermost arena (else error). Every block of the arena must have reference count 0 (else **error**: escape bug). `heapUsed -= Σ cost` of its blocks; pop |
 | `Func.stackCost c` (`c > 0`; not built, §2.5) | at entry: if `stackUsed + c > limits.stack`, trap `stack overflow`; else `stackUsed += c`; at return `stackUsed -= c` |
-| `Module.limits` | `{heap, stack : Nat}`, from `@limits` or the defaults heap 64 MiB, stack 1 MiB; printed into C and wasm as constants |
+| `Module.limits` | `{heap, stack : Nat, abstractStack : Option Nat}`, from `@limits` or the defaults heap 64 MiB, stack 1 MiB (the real stack); `abstractStack` is `@limits(stack = N)`, and then `stack` is at least `8 × N + 1 MiB` (§2.5); printed into C and wasm as constants |
 
 Addresses are not observable (no surface operation compares, prints or hashes them), so
 each backend may place blocks anywhere; the interpreter uses its own allocator.
@@ -1212,39 +1212,75 @@ every backend computes identically:
 - **Heap**: `heapUsed` as in §2.4. It depends only on the sequence of `halloc`/`hfree`/arena
   operations, which the reference semantics fixes (strict left-to-right evaluation, drops
   at specified points, specified growth policy).
-- **Stack** (designed, **not built** as an abstract limit; what is built is below): a check
-  point is (a) every `export` and `main`, and (b) every function in a
-  recursive strongly connected component of the Core call graph. `frameCost(f) = 32 +
-  alignUp(Σ sizeOf(t), 16)` over `f`'s parameters and local bindings (Core types; a heap
-  handle is 8). `chainCost(f)` for a check point `f` is the maximum, over call paths that
-  start at `f` and stop before the next check point, of the sum of `frameCost`s on the path.
-  Lower sets `Func.stackCost = chainCost(f)` for check points and 0 elsewhere. A program
-  without recursion therefore checks once per export call, against a bound computed at
-  compile time.
-- Costs are computed on Core **after Mono** (generic frames have no size before it) and
-  before optimization, and carried by the function through
-  inlining (the optimizer keeps the entry check of an inlined check point as an
-  `Inst.stackEnter`/`stackExit` pair, an F4 addition used only by the optimizer), so the
-  optimized and reference paths trap at the same call.
-- `par for` workers start with the caller's `stackUsed` (the runtime passes it), so a
-  parallel run traps where the sequential one does.
-- **Real stacks must be at least as deep.** The C runtime runs exports on a thread whose
-  stack is `8 × limits.stack + 1 MiB`; wasm-c links with `-z stack-size=` of the same value.
-  `clever c --check-stack` (trust §6.6) compiles with `-fstack-usage` and fails if the real
-  frames along any abstract chain exceed the real stack. A real stack overflow before the
-  abstract one is a bug (`ERROR`).
+- **Stack** (`@limits(stack = N)`, built 2026-12-10 as below; opt-in: a program without it
+  has no abstract stack limit and keeps only the real-stack checks described after this list):
+  a check point is (a) every `export` and `main`, and (b) every function in a recursive
+  strongly connected component of the Core call graph. `frameCost(f) = 32 + alignUp(Σ
+  slot(t), 16)` over `f`'s parameters and local bindings (`val`/`var`, tuple components,
+  loop variables, chunk bindings; Core types; a heap handle or a borrow is 8, a slice 16, a
+  tuple the sum of its components). `chainCost(f)` for a check point `f` is the maximum,
+  over call paths that start at `f` and stop before the next check point, of the sum of
+  `frameCost`s on the path (an `extern` costs 0). A program without recursion therefore
+  checks once per export, at compile time.
+- `N` is per program (one `@limits`, as for the heap), at least 1 B and at most 1 MiB (the
+  default stack). A chain is at least 32 B, so at most 32768 recursive calls fit (65536 Flow
+  calls with `requires` wrappers): the abstract check comes before the interpreter's own limit
+  of 100000 nested calls. Tested at 1 KiB, 64 KiB and 1 MiB (`tests/cases/stack_limit*`) on
+  every target; wasm and JS hosts must give the engine a call stack deep enough for it (the
+  harness runs Node with `--stack-size=50000`), as the engine's stack is the host's.
+- Costs are computed on Core **after Mono and `ParOutline`** (generic frames have no size
+  before it) and before optimization (`Clever/Core/StackCost.lean`, the frontend's `stack`
+  stage), so every target uses the same numbers.
+- **Exports** (`Core.StackCost.run`): `chainCost(e) > N` is a compile error that names the
+  deepest chain (`stack limit exceeded: `top` needs 160 B of stack, the limit is 128 B ..;
+  the deepest call chain: top -> mid -> leaf`). The host's call of an export therefore starts
+  the count at `chainCost(e) ≤ N` and needs no run-time check.
+- **Recursive check points** (`Clever/Flow/StackLimit.lean`, run by Lower before any
+  optimization): the count `stackUsed` is a value, not a global. Every function that can
+  reach a recursive check point, other than an entry (export, `main`), takes one more `bv 64`
+  parameter, the caller's count, and passes it on. A recursive check point `f` computes
+  `s' = s + chainCost(f)` at entry and traps `stack overflow` (an ordinary `Inst.trap`, its
+  site the function) iff `s' > N`. A value needs no release on return, so inlining, tail
+  calls, `Legalize` and every backend keep the check where the reference interpreter takes
+  it, on every thread. A tail call (`@musttail` included) counts like any call. An export that
+  the module also calls gets a copy `e$stk` with the count parameter, so a call from inside
+  continues the count. A function nothing in the module calls (a `test` body, a law) keeps its
+  signature and starts its own count; `clever run F g` of a function that takes the count is
+  an error (run an export). Lambdas and stored functions are direct calls and count as such.
+  A function that reaches recursion keeps its reference body on optimized C instead of its
+  `@native(g)` alternative, so C traps where the interpreter does. Callees of `requires`
+  clauses are not in the chains.
+- Not built yet (rejected with `not implemented yet: ..` under `@limits(stack = ..)`): a `par
+  for` body that reaches a recursive function (a worker would start a new count; the design is
+  that workers start with the caller's `stackUsed`), a task or `suspend` function that reaches
+  recursion, and actors or locked classes in a program with recursion. Drops of recursive values (`HeapEnum`) are runtime helpers outside the count.
+- **Real stacks must be at least as deep.** With `@limits(stack = N)` the wasm shadow stack
+  (`--direct`), the JS runtime's stack memory and wasm-c's `-z stack-size=` are at least
+  `8 × N + 1 MiB` (`Flow.Limits.stack`; the abstract limit is `Flow.Limits.abstractStack`).
+  The native C build runs on the calling thread's stack, still guarded by the real-stack check
+  of recursive functions below; running exports on a thread of `8 × N + 1 MiB` is not built.
+  A real stack overflow before the abstract one is a bug (`ERROR`).
+- `clever c --check-stack F` prints one line per check point: kind (`export`, `recursive`,
+  `recursive export`), `frameCost`, `chainCost` and the deepest chain, `ok` or `EXCEEDS the
+  limit by K B` for exports, and exits 1 if an export exceeds `N` or the program has a shape
+  not built yet (0 otherwise; with no `@limits(stack = ..)` it prints the costs and exits 0).
+  It checks the program without the export check, so the report is printed where `clever
+  check` fails. The trust-report half
+  (compiling with `-fstack-usage` and comparing the real frames along each abstract chain with
+  the real stack) is not built. Tests: `tests/cases/stack_limit*`, `err_stack_limit_*`,
+  `tests/stack/check_stack.sh` (with `limit_tests.clvr`, `limit_main.clvr`).
 - **Lean model**: resources are not modelled (a law says nothing about runs that trap
   `out of memory` or `stack overflow`). `tools/difftest.py` reports the lean target as
   `skip: resource trap` when the interpreter's result is one of these traps.
 
-**Stack: what is built** (2026-11-25). The heap limit is built as above. The abstract stack
-limit is not: there is no `@limits(stack = ..)`, no `frameCost`, `chainCost`, `stackCost` or
-`stackUsed`, no `--check-stack`, and no check at an `export` or `main` (a chain without
-recursion is not checked against the real stack). The trap `stack overflow` exists, at (b) the
-recursive functions; **where it happens is not deterministic**: it depends on the target, the
-C compiler's frames and the thread's stack size, so it is not consensus-safe, and a law says
-nothing about it. A *recursive function* is one on a cycle of the Flow call graph (direct calls
-and `par` thunks) of the emitted module, after optimization (`Flow/CallGraph.lean`).
+**Stack without `@limits(stack = ..)`** (2026-11-25). The heap limit is built as above. A
+program without an abstract stack limit has no `stackUsed` and no check at an `export` or
+`main` (a chain without recursion is not checked against the real stack). The trap `stack
+overflow` exists, at (b) the recursive functions; **where it happens is not deterministic**:
+it depends on the target, the C compiler's frames and the thread's stack size, so it is not
+consensus-safe, and a law says nothing about it. A *recursive function* is one on a cycle of
+the Flow call graph (direct calls and `par` thunks) of the emitted module, after optimization
+(`Flow/CallGraph.lean`). These checks stay under `@limits(stack = ..)` as a backstop.
 
 | Target | An unbounded recursion |
 |---|---|
@@ -1402,8 +1438,8 @@ nested heap values such as `Buf<Bytes>`); the `T?` results (`get`, `pop`, `copyR
 2026-11-12, `lang-data`: a new buffer, `None` out of range),
 `toArray`, the `getLe…` getters), which need `data`'s `Option`; `for (x in b)`; `==` and
 `<` on buffers; heap values in records, arrays, tuples, constants and laws; iterative drops
-of recursive values (none exist before `data` D4); `@limits(stack = ..)` and the abstract
-stack limit (the stack checks of recursive functions are built, 2026-11-25, §2.5), arenas,
+of recursive values (none exist before `data` D4); arenas (`@limits(stack = ..)` and the
+abstract stack limit are built, 2026-12-10, §2.5),
 `--heap=host`, `--trap=return` and `clv_reset` (B2); `Map`, `Set`,
 `String` and templates (B3); yield accessors (B4). Each is rejected with `not implemented
 yet: ..` where the surface allows writing it. *(Refreshed at v0.2.3: most of this list has

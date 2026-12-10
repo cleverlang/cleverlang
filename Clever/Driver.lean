@@ -13,6 +13,7 @@ import Clever.Core.Ownership
 import Clever.Core.Moves
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
+import Clever.Core.StackCost
 import Clever.Flow.Lower
 import Clever.Flow.Legalize
 import Clever.Flow.Optimize
@@ -684,6 +685,8 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let core ← stage "secrecy" fun _ => Core.Secrecy.check core
   let beforeOutline := core
   let core ← stage "par-outline" fun _ => Core.ParOutline.run core
+  -- SPEC-v3 §2.5: the stack check points of `@limits(stack = ..)`, on the outlined program
+  let core ← stage "stack" fun _ => Core.StackCost.run core
   check "ownership" fun _ => Core.Ownership.checkProgram core
   check "moves" fun _ => Core.Moves.checkProgram core
   check "layout-attrs" fun _ => checkLayoutAttrs core
@@ -768,6 +771,24 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
   (do
     let (ast, r?) ← parseResolved src
     sealPackages src (← checkAst ast hostCaps gpu) r?).mapError (Pkg.relocate src)
+
+/-- `clever c --check-stack` (SPEC-v3 §2.5): the stack check points of the program with their
+frame and chain costs, and whether every export's chain is within `@limits(stack = ..)`. The
+program is checked without its stack limit, so an export above it is reported, not an error. -/
+def stackReport (src : String) : Except String (List String × Bool) :=
+  (do
+    let (ast, r?) ← parseResolved src
+    let mut limit : Option Nat := none
+    for d in ast.decls do
+      if let Syntax.Decl.limits p _ (some n) := d then
+        unless 0 < n && n ≤ Core.StackPoint.maxLimit do
+          throw (p.errorAt s!"the stack limit must be at least 1 B and at most 1 MiB, got {n} B")
+        limit := some n
+    let ast := { ast with decls := ast.decls.map fun d => match d with
+      | Syntax.Decl.limits p h _ => Syntax.Decl.limits p h none
+      | d => d }
+    let core ← sealPackages src (← checkAst ast) r?
+    Core.StackCost.report core limit).mapError (Pkg.relocate src)
 
 /-- A compiled module with what the trust report needs (SPEC-v1 §12): the assumptions
 Lower emitted, the proven `ensures` conjuncts it could not use, and every trap site the
@@ -1568,6 +1589,12 @@ def prepareRun (src : String) (fn : String) (args : List String) (t : Target := 
 reference with `--interp=spec`). -/
 def runPrepared (engine : Flow.InterpFast.Engine) (core : Core.Program) (m : Flow.Module)
     (fn : String) (vals : List Value) : Except String Flow.Interp.RunResult := do
+  -- SPEC-v3 §2.5: a function below a stack check point takes the caller's stack count
+  if core.stackLimit.isSome then
+    if let some f := m.findFunc? fn then
+      if f.export_.isNone && f.params.getLast?.any (fun p =>
+          (f.findLocal? p).any (·.name == Flow.StackLimit.paramName)) then
+        throw s!"`{fn}` takes the caller's stack count of `@limits(stack = ..)` (SPEC-v3 §2.5); run an `export` that calls it"
   let r ← Flow.InterpFast.runFunction engine core m fn vals
   -- a `String` result is rendered as a string (SPEC-v3 §0.8 F7)
   match (core.findFunc? fn).bind (·.hostSig) with
