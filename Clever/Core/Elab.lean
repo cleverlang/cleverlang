@@ -5880,16 +5880,35 @@ partial def lentTempField (v : Syntax.Expr) : ElabM Syntax.Expr := do
   if t.isBuf || t == .str then return .methodCall v.pos v "share" []
   return v
 
+/-- A `String` place as the place of its bytes (same representation): lent to a `&Bytes`
+parameter without a second reference. -/
+partial def strBytesPlace? : Place → Option Place
+  | .var .str n m => some (.var (.buf .u8) n m)
+  | .field .str b rn f i => some (.field (.buf .u8) b rn f i)
+  | _ => none
+
 /-- The text printed by the standard output streams (`io.out.println("hello")`, SPEC-v3 §4.1):
 a `String` argument of `Out.println`, `Out.print` or `Out.write` (the world capability, so
-`io.err` too) is passed as its bytes `s.utf8`. Any other `&Bytes` parameter still takes only
-bytes. -/
-partial def outStrArg (fname : String) (prm : Param) (v : Syntax.Expr) : ElabM Syntax.Expr := do
-  unless prm.mode == .ref && prm.ty == .slice .u8 do return v
-  unless ["Out$println", "Out$print", "Out$write"].contains fname do return v
-  unless ← capWorld "Out" do return v
-  if (← peekTy? v) == some .str then return .field v.pos v "utf8"
-  return v
+`io.err` too) is passed as its bytes: a variable or field is lent in place, any other string
+as `s.utf8` (a temporary dropped after the call). Any other `&Bytes` parameter still takes
+only bytes. -/
+partial def outStrArg? (fname : String) (prm : Param) (a : Syntax.Arg) : ElabM (Option CallArg) := do
+  unless prm.mode == .ref && prm.ty == .slice .u8 do return none
+  unless ["Out$println", "Out$print", "Out$write"].contains fname do return none
+  unless ← capWorld "Out" do return none
+  let v ← match a.value with
+    | .ident q n => do
+      -- a field of `this` named bare in a method (`out.println(title)`)
+      if (← lookupLocalAt? q n).isSome then pure a.value
+      else match ← thisFieldName? q n with
+        | some f => pure (Syntax.Expr.field q (.ident q "this") f)
+        | none => pure a.value
+    | e => pure e
+  unless (← peekTy? v) == some .str do return none
+  if ← isPlaceSyntax v then
+    let (pl, _) ← elabPlaceExpr v
+    if let some pl' := strBytesPlace? pl then return some (.ref pl')
+  return some (← elabCallArg fname prm (.mk a.pos a.name (.field v.pos v "utf8")))
 
 /-- An argument whose parameter type still has unfixed type parameters: elaborated without
 an expected type (a borrow as a place). -/
@@ -5913,7 +5932,8 @@ partial def elabCallArgOpen (fname : String) (prm : Param) (a : Syntax.Arg) : El
     | k => throwAt v.pos s!"cannot pass `{displayName pl.root}` as `&mut` to `{fname}`: it is {describeKind k}"
 
 partial def elabCallArg (fname : String) (prm : Param) (a : Syntax.Arg) : ElabM CallArg := do
-  let v ← outStrArg fname prm a.value
+  if let some ca ← outStrArg? fname prm a then return ca
+  let v := a.value
   -- a law is stated over models: a capability parameter takes its model (SPEC-v3 §4.6)
   let prm ← if (← get).f.ctx == .law then pure { prm with ty := ← modelView prm.ty } else pure prm
   match prm.mode with
