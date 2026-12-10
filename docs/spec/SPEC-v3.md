@@ -894,7 +894,9 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
   build it without a run-time check (their bytes are valid by construction, and the
   elaborator proves `isUtf8` of each piece's formatter output by a lemma of the prelude);
   `String.fromUtf8(b: Bytes): String?` validates; `s.len` is the byte length; `s.utf8` the
-  bytes; `codepoints()` iterates `U32`s; `==`, `compareTo` (bytewise = codepoint order).
+  bytes (a second reference; of a string that is not in a variable, `mk().utf8`, the string
+  is held in a temporary dropped at once, and `s.utf8.len` is `s.len`, a read that is not a
+  share of `s`); `codepoints()` iterates `U32`s; `==`, `compareTo` (bytewise = codepoint order).
   No indexing by character.
 - **`Map<K, V>`**: ordered map; iteration in ascending key order; `K` must have the builtin
   order (integers, `Bool`, `Bytes`/`String` lexicographic, arrays, records, enums and value
@@ -2618,7 +2620,7 @@ partial fun serve(out: &mut Out, inp: &mut In) { while (true) { ... } }  // may 
 
 fun main(io: Io) {                                        // the only root of authority
   val (out, err, inp, fs, clock, rng, net, args) = io     // Io is a record of capabilities
-  out.println(b"hello")                                   // println takes &mut this and a &Bytes
+  out.println("hello")                                    // println takes &mut this and a &Bytes (or a String)
 }
 ```
 
@@ -3030,7 +3032,8 @@ Landed by stream `v3c-effects` (2026-11-11):
 
 - **E2 `main(io: Io)`.** The standard capabilities are the compiler's prelude
   `Clever/Prelude/io.clvr` (appended to a program that names any of its declarations):
-  `Out` (`write`, `println`, `printU64`; model `OutLog(stream, bytes, lines)`), `In`
+  `Out` (`write`, `print`, `println`, `printU64`; `write`, `print` and `println` take
+  `&Bytes` or a `String`, `out.println("hello")`; model `OutLog(stream, bytes, lines)`), `In`
   (`readByte`; model `InPos(stream, pos)` over the opaque oracle `ioInput`), `Clock` and
   `Rng` (oracles `ioClock`, `ioRandom`) and `data Io(out, err, inp, clock, rng)`. They are
   *world* capabilities (`@world cap class`, allowed only there): on every target a member

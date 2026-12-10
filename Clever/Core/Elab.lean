@@ -3307,6 +3307,12 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     if n == "utf8" then
       if let some e ← elabStrUtf8? p r exp then return e
     if n == "len" then
+      -- `s.utf8.len` of a `String` is its byte length `s.len`: read in place, without the
+      -- second reference `s.utf8` makes, so it does not count as a share of `s` next to a
+      -- borrow of `s` in the same call (`s.slice(0u64, s.utf8.len)`)
+      if let .field _ b "utf8" := r then
+        if (← peekTy? b) == some .str then
+          return ← elabExpr (.field p b "len") exp
       if let some e ← elabMapMethod? p r "len" [] exp then return e
       if let some e ← elabViaTempRoot? p r (fun x => .field p x "len") exp then return e
       if let some e ← elabLen p r exp then return e
@@ -5866,10 +5872,43 @@ a share of the field is lent instead (made where the argument is, so the evaluat
 unchanged; the record is dropped at once, the share after the call), since the field itself
 cannot be moved out of its record (SPEC-v3 §2.3). Any other argument is returned as it is. -/
 partial def lentTempField (v : Syntax.Expr) : ElabM Syntax.Expr := do
+  -- `mk().s.utf8` is already a second reference of the field's bytes
+  if let .field _ b "utf8" := v then
+    if (← peekTy? b) == some .str then return v
   if (← tempFieldRoot? v).isNone then return v
   let some t ← peekTy? v | return v
   if t.isBuf || t == .str then return .methodCall v.pos v "share" []
   return v
+
+/-- A `String` place as the place of its bytes (same representation): lent to a `&Bytes`
+parameter without a second reference. -/
+partial def strBytesPlace? : Place → Option Place
+  | .var .str n m => some (.var (.buf .u8) n m)
+  | .field .str b rn f i => some (.field (.buf .u8) b rn f i)
+  | _ => none
+
+/-- The text printed by the standard output streams (`io.out.println("hello")`, SPEC-v3 §4.1):
+a `String` argument of `Out.println`, `Out.print` or `Out.write` (the world capability, so
+`io.err` too) is passed as its bytes: a variable or field is lent in place, any other string
+as `s.utf8` (a temporary dropped after the call). Any other `&Bytes` parameter still takes
+only bytes. -/
+partial def outStrArg? (fname : String) (prm : Param) (a : Syntax.Arg) : ElabM (Option CallArg) := do
+  unless prm.mode == .ref && prm.ty == .slice .u8 do return none
+  unless ["Out$println", "Out$print", "Out$write"].contains fname do return none
+  unless ← capWorld "Out" do return none
+  let v ← match a.value with
+    | .ident q n => do
+      -- a field of `this` named bare in a method (`out.println(title)`)
+      if (← lookupLocalAt? q n).isSome then pure a.value
+      else match ← thisFieldName? q n with
+        | some f => pure (Syntax.Expr.field q (.ident q "this") f)
+        | none => pure a.value
+    | e => pure e
+  unless (← peekTy? v) == some .str do return none
+  if ← isPlaceSyntax v then
+    let (pl, _) ← elabPlaceExpr v
+    if let some pl' := strBytesPlace? pl then return some (.ref pl')
+  return some (← elabCallArg fname prm (.mk a.pos a.name (.field v.pos v "utf8")))
 
 /-- An argument whose parameter type still has unfixed type parameters: elaborated without
 an expected type (a borrow as a place). -/
@@ -5893,6 +5932,7 @@ partial def elabCallArgOpen (fname : String) (prm : Param) (a : Syntax.Arg) : El
     | k => throwAt v.pos s!"cannot pass `{displayName pl.root}` as `&mut` to `{fname}`: it is {describeKind k}"
 
 partial def elabCallArg (fname : String) (prm : Param) (a : Syntax.Arg) : ElabM CallArg := do
+  if let some ca ← outStrArg? fname prm a then return ca
   let v := a.value
   -- a law is stated over models: a capability parameter takes its model (SPEC-v3 §4.6)
   let prm ← if (← get).f.ctx == .law then pure { prm with ty := ← modelView prm.ty } else pure prm
@@ -7463,6 +7503,16 @@ partial def elabStrUtf8? (p : Pos) (r : Syntax.Expr) (exp : Option Ty) : ElabM (
           let (pl, _) ← elabPlaceExpr r
           expectTy p exp (.buf .u8)
           return some (.sliceOp (.buf .u8) p .bufShare [pl] [] false)
+  -- a `String` that is not in a place (`mk().utf8`, `render(x).utf8`): held in a temporary
+  -- for the read, which is dropped at once; the bytes are a second reference that outlives it
+  if !(r matches .ident ..) && !(← isPlaceSyntax r) then
+    -- a `String` field of a record that is not in a place (`mkDoc().title.utf8`): the record
+    -- is the temporary, and the field is read in place
+    if let some e ← elabViaTempRoot? p r (fun x => .field p x "utf8") exp then return some e
+    if (← peekTy? r) == some .str then
+      return some (← elabExpr (.block p [.valDecl p "utf8$tmp" none r,
+        .expr p (.field p (.ident p "utf8$tmp") "utf8")]) exp)
+    return none
   let .ident q x := r | return none
   let some l ← lookupLocalAt? q x | return none
   unless l.ty == .str do return none
