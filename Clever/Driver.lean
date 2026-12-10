@@ -169,23 +169,8 @@ def genFileOf (file : String) : String :=
   else if file.endsWith ".clv" then (file.dropEnd 4).toString ++ ".gen.clv"
   else file ++ ".gen.clvr"
 
-/-- `--consensus` (SPEC-v3 §5.7): the build is consensus code, as if the program (the root
-package's entry file) declared `@consensus`. Set by `main` before any command runs. -/
-initialize consensusBuild : IO.Ref Bool ← IO.mkRef false
-
-/-- The source with `@consensus` appended to the program's own text (the entry file of a
-package build), so no position in the user's text moves. -/
-def markConsensus (src : String) : String :=
-  let entry := "\n" ++ Pkg.markerPrefix ++ "entry "
-  match src.splitOn entry with
-  | [whole] => whole ++ "\n@consensus\n"
-  | before :: rest =>
-    let r := entry.intercalate rest
-    match r.splitOn ("\n" ++ Pkg.markerPrefix) with
-    | first :: later =>
-      before ++ entry ++ ("\n" ++ Pkg.markerPrefix).intercalate ((first ++ "\n@consensus") :: later)
-    | [] => src
-  | [] => src
+/-- `--consensus` (SPEC-v3 §5.7): `Pkg.consensusBuild`, which every load reads. -/
+abbrev consensusBuild : IO.Ref Bool := Pkg.consensusBuild
 
 /-- The programs `loadSource` read in this process, when `loadMemoOn` is set (by `main`, for
 the one-shot compile commands `clever c` and `clever wasm`; never for `clever lsp`, which
@@ -206,8 +191,8 @@ def loadSource (file : String) : IO String := do
   loadMemo.modify ((key, src) :: ·)
   return src
 where loadSourceUncached (file : String) : IO String := do
+  -- marked as consensus code there when the build is (`--consensus`, `[build] consensus`)
   let src ← Pkg.loadSource file
-  let src := if ← consensusBuild.get then markConsensus src else src
   if Pkg.isCombined src then
     -- package builds do not run macros yet (SPEC-v3 §7.9)
     return src
