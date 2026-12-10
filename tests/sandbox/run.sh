@@ -17,6 +17,7 @@
 # ports.clvr: `@sandbox(connect = [47123], listen = [47123])`, built without --sandbox: TCP on
 # 47123 only (bind EPERM, connect to port 9 EPERM), the host found by name.
 # Also: the same executables without --sandbox (the control: the probe succeeds everywhere);
+# an Fs root reached through a symlink (/tmp, $TMPDIR, a link of our own) works;
 # fail-closed (an Fs root that does not exist: exit 70 before main); --print-sandbox;
 # `clever build --sandbox` and `sandbox = true` in a [[bin]]; the trust report's row.
 # macOS only (the Seatbelt run); tests/sandbox/linux.sh runs the Linux code in a container.
@@ -77,6 +78,24 @@ set -e
 if [[ $code == 70 && $msg == *"--sandbox: cannot resolve the Fs root"* && $msg != *"read back"* ]]; then
   echo "ok   fail-closed: exit 70 before main ($msg)"
 else echo "FAIL fail-closed: exit $code: $msg"; fail=1; fi
+# a root reached through a symlink: /tmp and $TMPDIR (/var/folders) are symlinks on macOS, and
+# the runtime opens the root's descriptor before sandbox_init, so Fs works beneath it (the
+# profile allows the real path; before, every Fs operation failed silently). The probe still
+# cannot open outside it, fork or exec. (Its own create_root, a raw open() through the symlinked
+# path, is denied: Seatbelt does not resolve the symlink; Clever's Fs never opens that path.)
+lnk=$(mktemp -d /tmp/clever-sandbox.XXXXXX)
+tmpd=$(mktemp -d "${TMPDIR:-/tmp}/clever-sandbox.XXXXXX")
+mkdir -p "$OUT/root-real"; ln -sfn "$PWD/$OUT/root-real" "$OUT/root-link"
+for root in "$lnk" "$tmpd" "$OUT/root-link"; do
+  set +e
+  got=$(CLEVER_ROOT="$root" "$OUT/fs" 2>&1); code=$?
+  set -e
+  if [[ $code == 0 && $got == *"$work_fs"* && -f "$root/note.txt" && $got == *"open_outside=EPERM"* \
+        && $got == *"bind=EPERM connect=EPERM fork=EPERM exec=EPERM"* ]]; then
+    echo "ok   symlinked root $root: $work_fs (note.txt in the root) | open_outside=EPERM fork=EPERM exec=EPERM"
+  else echo "FAIL symlinked root $root (exit $code): $got"; fail=1; fi
+done
+rm -rf "$lnk" "$tmpd"
 # --sandbox belongs to executables
 if "$CLEVER" c tests/sandbox/pure.clvr --sandbox -o "$OUT/x.c" 2>/dev/null; then
   echo "FAIL clever c --sandbox without --exe was accepted"; fail=1; fi
