@@ -3883,6 +3883,21 @@ lemmas a build used and every rewrite that has none as `trusted (no lemma)`. Pro
   one translation unit per SCC under `--split`, so clang work is also incremental.
 - Required: a cached build is **byte-identical** to a clean build (test on every example
   and `lib/`); editing one function rebuilds only it and its dependents (test counts units).
+- **Status (2026-12-10).** Two caches exist. `clever build` and `clever c --exe
+  --split-units|--cache` (`Pkg/Build.lean`, `$CLEVER_CACHE/build`): the whole build by
+  source, the optimizer per function (`Flow/Cache.lean`, keyed by the function's Flow and
+  its callees') and one object per C unit; `tests/buildsys` counts units. `clever c` and
+  `clever check` (`Build/Cache.lean`, `$CLEVER_CACHE/units`, opt-in: `$CLEVER_CACHE` set, or
+  `--cache` for `~/.cache/clever`; `--no-cache` and `-g` bypass it): per program, at two
+  levels: the exact combined source (a hit skips the front end and replays the stored
+  output and warnings), then the checked program by its named canonical form
+  (`Proof.DepKey.defForm` of every declaration in order, the program's tables, the
+  compiler's hash, every output option and the `--use-proofs` manifest), which a
+  reformatted or re-commented program hits after the front end. Names stay in the key
+  because the C prints them (locals, lambdas named by line). Errors and builds with
+  warnings of their own are not stored. `tests/buildcache` checks hits, misses on 9 kinds of
+  edit, 5 options and an edit of std, and byte-identical output against uncached builds.
+  Not done: units smaller than a program with the dependency lists above, and their link.
 
 ### 6.6 Debug information and profiler attribution
 
@@ -9599,18 +9614,18 @@ type a `Buf` holds (§2.13: records, `String`, `Bytes`, buffers).
 | set | `add(k): Bool` (new?), `contains`, `remove(&k): Bool`, `len`, `isEmpty`, `clear`, `reserve`, `forEach`, `toBuf`, `retain`, `sameAs`, `impl Eq` |
 | iteration | slot order, group by group: unspecified, deterministic for the same seed, hasher and history |
 
-- **Layout** (2026-11-17; the `ctrl` part is *superseded* by the hot-path layout of
-  2026-11-18 below: `ctrl: Bytes`, one byte per slot, with the group count derived from its
-  length and the growth budget and tombstone count in private scalar fields). A record of
-  private fields (§8.1): `ctrl: Buf<U64>` (2 header
-  words, tombstones and growth left, then one word per group of 8 slots, byte `j` of word
-  `g` the control byte of slot `8g + j`: `EMPTY` 0xFF, `DELETED` 0x80 or the tag, H2: the
-  top 7 bits of the hash), `ents: Buf<HEntry<K, V>>` (key and value side by side, as
+- **Layout** (2026-11-17; 16-slot groups 2026-12-10). A record of private fields (§8.1):
+  `ctrl: Bytes` (one control byte per slot, groups of 16 slots: `EMPTY` 0xFF, `DELETED` 0x80
+  or the tag, H2: the top 7 bits of the hash; slot `k` of group `g` has byte
+  `16g + (k >> 1) + 8 · (k & 1)`, `ctrlPos`: the even slots in the group's first 8 bytes,
+  the odd ones in its last 8, so a group's 16 matches interleave into one mask with bit
+  `4k + 3` for slot `k`, cheap on every target), `growth` and `tombs` (the growth left and
+  the tombstones), `ents: Buf<HEntry<K, V>>` (key and value side by side, as
   hashbrown's buckets, one element per slot after the first insertion), and the scalars
   `mask` (groups − 1), `k0`, `k1` and `mode` (the hash keys and the hasher), fixed for a
   table: a rebuild makes a new record, so hashing and probing read no header word and pay
-  no bounds check for them. The items are `7 · groups − growth − tombstones`, so an
-  insertion or removal writes one header word. The empty map is two empty buffers and
+  no bounds check for them. The items are `14 · groups − growth − tombstones`, so an
+  insertion or removal writes one counter. The empty map is two empty buffers and
   allocates nothing. **Unwritten slots.** Only full slots are read; since no other file
   can name `ents`, compiled code leaves the other slots unwritten when `K` and `V` hold no
   heap values (`unsafe { resizeUninit }`, §2.2: their contents are unspecified; the
@@ -9621,17 +9636,35 @@ type a `Buf` holds (§2.13: records, `String`, `Bytes`, buffers).
   js with unwritten bytes 0xA5 against the interpreter, and `keyAt`/`valueAt` (public cursor
   reads) carry `requires this.isFull(s)`, so a slot that is not full fails the
   precondition instead of showing its entry.
-- **Probing.** H1 = the low bits of the hash pick the first group; groups are probed with
-  SWAR word operations, 8 slots per step (`matchByte`: `zeroBytes(g ^ repeatByte(tag))`,
-  exact, no false positives; `matchEmpty`, `matchEmptyOrDeleted`, `matchFull`), the same
-  code on every target, including JS, which has no 64-bit SIMD (hashbrown's aarch64 group is
-  8 bytes too; 16-lane `Vec<U8, 16>` groups would need a target switch the language does not
-  have). The sequence is triangular over groups (g, g+1, g+3, ...), which visits every group
-  of a power-of-two table. Insertion probes once (`findOrFree`: the key's slot or the first
-  free one). Growth when the growth budget (7/8 of the slots) is spent: doubling when more
-  than half the slots would be live, else a rebuild in place that clears the tombstones.
-  Removal leaves `EMPTY` (growth back) when the slot's group still has an empty slot (no
-  probe passes such a group), else a tombstone.
+- **Probing** (16 slots per step since 2026-12-10). H1 = the low bits of the hash pick the
+  first group; a group's 16 control bytes are matched at once (`groupProbe`: the tag's
+  slots and the empty ones from one read; `groupMatchEmpty`, `groupMatchFree`,
+  `groupMatchFull`). Each is an `@native` pair (SPEC-v1 §8.5): the optimized C build
+  compares the group as one `Vec<U8, 16>` (NEON `cmeq` + `and` + the two halves or-ed, 5
+  instructions; SSE2 `pcmpeqb`), the interpreter, the Lean model, JS and wasm run the
+  reference, the SWAR word matches on the group's two words (`matchByte`:
+  `zeroBytes(g ^ repeatByte(tag))`, exact, no false positives) joined by `groupMask(lo, hi) =
+  (lo >> 4) | hi`. The reference is proven against the bytewise specification slot by slot;
+  the native one is tested against the reference (`group_native_ref`, run by `clever test`).
+  The sequence is triangular over groups (g, g+1, g+3, ...), which visits every group of a
+  power-of-two table. Insertion probes once (`findOrFree`: the key's slot or the first free
+  one). Growth when the growth budget (14 of 16 slots) is spent: doubling when more than
+  half the slots would be live, else a rebuild in place that clears the tombstones. A
+  rebuild places the items by a count of filled slots per group, without reading control
+  bytes back. Removal leaves `EMPTY` (growth back) when the slot's group still has an empty
+  slot (no probe passes such a group), else a tombstone.
+- **Shrinking** (2026-12-10). A removal that leaves fewer items than groups (under 1/16
+  full) rebuilds the table at the smallest size that holds twice the items (at most 7/16
+  full), and one that leaves 7/2 tombstones per group or more (a quarter of the budget)
+  rebuilds it in place. Hysteresis: after a shrink, the table grows again only after the
+  items more than double, and shrinks again only after they halve, so alternating inserts
+  and removals at any size do not resize (`std_hashmap.shrink` counts 0 resizes in 1000
+  alternations). The work is amortized: at most 2/5 of an item rehashed per removal.
+  `clear` keeps the table; `retain` does not shrink (it needs no `K: Hash`), the next
+  removal does; a removal may give back a `reserve`. Since a removal may move the items, a
+  cursor slot (`nextFull`, `keyAt`, `valueAt`) is valid until the next `set` or `remove`
+  (before, a removal kept every other item in its slot; no caller in this repository
+  removes while walking a cursor).
 - **Model.** The logical meaning of a `HashMap<K, V>` is the finite map `Clever.Model.Map`
   denotes (the same as `Map`'s, §17.1): `hmAgrees(m, r)` relates a table to a `Map`.
 
@@ -9644,7 +9677,10 @@ type a `Buf` holds (§2.13: records, `String`, `Bytes`, buffers).
 | `hash_fin_inv`, `hash_fin_inv2`: `hashUnfin ∘ hashFin = id = hashFin ∘ hashUnfin`, so the finalizer is a bijection of `U64` | hash.clvr | proven (kernel script: `rewrite` with the five laws above) |
 | `sip_round_spec0..3`: the closed-form SipRound the code runs equals the paper's statement-by-statement round, word by word | hash.clvr | proven (kernel, `bv`) |
 | SipHash-2-4 and SipHash-1-3 equal the published vectors (64 messages each), streaming in pieces too | tests/cases/std_hash | tested on every target |
-| `match_byte_spec`, `match_empty_spec` (for words of valid control bytes), `match_empty_or_deleted_spec`, `match_full_spec`: each group match equals its bytewise specification | hashmap.clvr | proven (kernel, `bv`) |
+| `match_byte_spec`, `match_empty_spec` (for words of valid control bytes), `match_empty_or_deleted_spec`, `match_full_spec`: each word match equals its bytewise specification | hashmap.clvr | proven (kernel, `bv`) |
+| `group_match_{byte,empty,free,full}_bits` and `_spec`: each 16-slot group match (the reference, on the group's two words) sets only slot bits, and slot `k`'s bit exactly when its control byte `ctrlPos(k)` qualifies (stated per slot, `k` a variable: `bv` does not refute the 16-iteration loop of a whole-mask statement) | hashmap.clvr | proven (kernel, `bv`) |
+| `ctrl_pos_group`, `ctrl_pos_distinct`, `lowest_slot_first`: `ctrlPos` keeps a slot in its group and is injective; `lowestSlot` of a mask is its first set slot | hashmap.clvr | proven (kernel, `bv`) |
+| `group_native_ref`: the `@native` `Vec<U8, 16>` group matches equal the reference on 32 generated control bytes (valid ones), at both groups | hashmap.clvr | tested (`clever test`, the C build runs the native bodies) |
 | `hash_tag_full`, `hash_split`, `hash_group_range`, `hash_group_tag_free`: H2 is a full control byte, H2 and the low 57 bits give the hash back, H1 is in the table and independent of the tag bits for up to 2^57 groups | hashmap.clvr | proven (kernel, `bv`) |
 | `set_ctrl_byte`: writing a control byte changes that byte only | hashmap.clvr | proven (kernel, `bv`) |
 | `probe_covers_1..32`: the step function `probeNext` visits every group of a table of 1, 2, 4, .., 32 groups in that many steps, from each first group | hashmap.clvr | proven (kernel, `decide`; larger tables unroll past the 100,000-node limit). **Corrected 2026-11-17:** until then `probe_covers_1`, `_2` and `_4` evaluated a table of 16 groups (a copy error the proof audit found), so nothing was proven about 1, 2 or 4 groups; each now evaluates its own size and is proven |
@@ -9667,7 +9703,7 @@ checked); the two laws are checked (2026-11-17, stream `std-proofs`; before, onl
 16 and 32 groups were checked, and 2^16 groups for the bare triangular numbers).
 
 The whole-table laws are still tested. Loop invariants exist now (§9.7), but the table's
-shape (`ctrl.len == 6 + groups`, `ents.len == 8 · groups`) is no invariant of the type (the
+shape (`ctrl.len == 16 · groups`, `ents.len == 16 · groups`) is no invariant of the type (the
 fields are public), and the kernel's `simp` does not yet see through the generic table code;
 the per-step pieces they need are separate functions already (`findSlot`, `findOrFree`, `freeSlot`,
 `putAt`, `eraseAt`, `probeNext`, the matches). The tested laws are stated in the test
@@ -9680,11 +9716,20 @@ not finish in 80 minutes. `tests/std/run.sh` runs the tested laws and checks wit
 `tests/models/expects/hashing.py`, which holds the reference vectors and an independent
 SipHash and fold model checked against them): both SipHash vectors tables, the streaming
 hasher fed a byte, a word and the rest, the byte stream of every impl, derived records and
-enums, the fold hash, the finalizer and its inverse. `tests/cases/std_hashmap` (38 calls
+enums, the fold hash, the finalizer and its inverse. `tests/cases/std_hashmap` (46 calls
 against Python's `dict` and `set`): random churn under each hasher (up to 5,000 operations),
 a key type with a constant hash (every key collides), growth across resizes (up to 5,000
 keys: length, capacity, slots), `String` keys and values, `Bytes` keys under SipHash, record
 keys with `Buf` values, set churn, the surface, and the whole-table laws on chosen inputs.
+
+**16-slot groups and shrinking** (2026-12-10, Apple M5 Max, load 10–12, `bench/hashmap`'s
+driver built against main `a48eafac` and against this layout, 7 alternating rounds, best of
+3 per process; after/before, FoldHasher / SipHash): insert 0.82 / 0.91 at 10^5, 0.88 / 0.98
+at 10^6; lookup 0.81 / 0.90 at 10^5, 0.81 / 0.88 at 10^6; remove (every key, so the table
+shrinks on the way) 0.97 / 1.00 at 10^5, 1.05 / 1.09 at 10^6; iterate 1.12 / 1.09 at 10^5,
+0.90 / 0.95 at 10^6; byte-string keys and `reserve`d inserts 0.94–1.05; 10^3 rows within
+0.85–1.17 (noise at 20 µs). JS (the SWAR reference, 2·10^5 inserts, lookups and removals):
+70–77 ms either way. The numbers below are from before.
 
 **Benchmark** (`bench/hashmap/run.sh 5`, 2026-11-15, Apple M5 Max, load 2.4–2.8, the bench
 lock held): `HashMap<U64, U64>` with random keys (splitmix64), `clever c` + clang -O3,

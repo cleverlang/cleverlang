@@ -386,6 +386,12 @@ tier: full
 inputs: tests/packages/ lib/
 tests/packages/run.sh
 
+@@ content-hash cache of clever c and clever check: hits, invalidation, cached = uncached output (SPEC-v3 §6.5)
+tier: full
+inputs: tests/buildcache/ Clever/Build/Cache.lean Clever/Hash/ Clever/Proof/DepKey.lean Main.lean
+weight: 400
+tests/buildcache/run.sh
+
 @@ trust reports, content hashes, legalization lemmas (SPEC-v3 §6)
 tier: full
 inputs: tests/trust/ tests/cases/ examples/ lib/

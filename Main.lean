@@ -71,6 +71,7 @@ def usage : String :=
     c, wasm, wasm-c: [--caps=host] [--trap=return] [--heap=host (wasm)]
     c, wasm, wasm-c: [--no-zeroize-secrets]  keep the stack of secret computations (erased by default, SPEC-v1 §9.7)
     c: [--dit]  exports that handle Secret<..> data run with the ARMv8.4 DIT bit set
+    c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
@@ -151,12 +152,21 @@ def emitProven (file : String) (out manifest : Option String) (verify : Bool)
       | .ok s => writeText out s
       | .error e => reportError file e
 
-def cmdCheck (file : String) : IO UInt32 :=
+def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 :=
   withSource file fun src => do
+    -- the content-hash cache (`$CLEVER_CACHE`, `Build.Cache`): this exact source checked before
+    if let some d := cache? then
+      if let some (line, ws) ← Build.Cache.checkHit? d file src then
+        for w in ws do IO.eprintln w
+        IO.println line
+        return 0
     match Driver.frontend src with
     | .ok core =>
-      for w in Driver.frontWarnings file src core do IO.eprintln w
-      IO.println s!"ok: {core.funcs.length} functions, {core.laws.length} laws"
+      let ws := Driver.frontWarnings file src core
+      for w in ws do IO.eprintln w
+      let line := s!"ok: {core.funcs.length} functions, {core.laws.length} laws"
+      IO.println line
+      if let some d := cache? then Build.Cache.checkStore d file src line ws
       return 0
     | .error e => reportError file e
 
@@ -535,7 +545,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     IO.eprintln "clever: --interp and --stats are options of `clever run`"
     return 2
   match pos with
-  | ["check", file] => cmdCheck file
+  | ["check", file] => cmdCheck file (← Build.Cache.dir? o.cache o.noCache)
   | ["run", file, "main"] =>
     -- `main(io: Io)` runs with the world; a plain `main()` is an ordinary function
     let plain ← (do
@@ -560,7 +570,13 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1
       | .ok proven =>
-        match Driver.compileCWarn file src optimize proven opts countChecks host o.requireNoabort with
+        -- the content-hash cache (`$CLEVER_CACHE` or `--cache`, `Build.Cache`); not with `-g`,
+        -- whose `#line` directives hold source positions
+        let cache? ← if host.debugFile.isSome then pure none else Build.Cache.dir? o.cache o.noCache
+        let r ← match cache? with
+          | some d => Build.Cache.compileCWarn d file src optimize proven opts countChecks host o.requireNoabort
+          | none => pure (Driver.compileCWarn file src optimize proven opts countChecks host o.requireNoabort)
+        match r with
         | .ok (c, ws) =>
           for w in ws do IO.eprintln w
           writeText out c
