@@ -1,6 +1,7 @@
 import Clever.Core.Core
 import Clever.Core.Walk
 import Clever.Core.Caps
+import Clever.Core.Effects
 import Clever.Core.Recursion
 import Clever.Core.ParOutline
 import Clever.Core.MapGen
@@ -555,7 +556,7 @@ def tparamBinders (env : Env) (tps : List String) (bounds : List (String × List
   " ".intercalate (tps.map fun t =>
     s!"\{{env.tv t} : Type} [Inhabited {env.tv t}]" ++
       (if plain then s!" [ElemPlain {env.tv t}] [ElemWord {env.tv t}]" else "") ++
-      String.join (((bounds.lookup t).getD []).map fun b => s!" [{env.tname b} {env.tv t}]"))
+      String.join ((((bounds.lookup t).getD []).filter (· != "Share")).map fun b => s!" [{env.tname b} {env.tv t}]"))
 
 /-- Is `n` a trait method (the generic `Tr.m`, SPEC-v3 §3.4)? Its (trait, method). -/
 def traitMethod? (p : Program) (n : String) : Option (String × String) :=
@@ -1836,7 +1837,7 @@ def buildFields (env : Env) : Env := Id.run do
     let toks := ["Except", "Trap", "Type", "Inhabited", "Unit"] ++ ms.flatMap fun (m, _) =>
       match p.funcs.find? (·.name == s!"{tr}.{m}") with
       | some g => (g.ret :: g.params.map (·.ty)).flatMap (fun t => identTokens (tyStr env t)) ++
-          g.tparams.flatMap fun t => env.tv t :: ((g.bounds.lookup t).getD []).map env.tname
+          g.tparams.flatMap fun t => env.tv t :: (((g.bounds.lookup t).getD []).filter (· != "Share")).map env.tname
       | none => []
     -- a default method is declared as `Tr.m_default`, where the namespace `Tr` is open: a field
     -- may not be spelled like a name its body mentions
@@ -2978,9 +2979,10 @@ def features (p : Program) : Features :=
     boundary := p.funcs.any (·.requires.any (·.boundary))
     records := tys.any (tyHas fun t => t matches .slice (.record _)) ||
       exprs.any (foldExpr (fun b e => b || exprRecords e) false)
+    -- a field's `Buf<I64>` (`Atomic<I64>`'s cell) renders its elements with `renderI` too
     signed := tys.any (tyHas (·.isSInt)) ||
       p.datas.any (fun d => (d.fields ++ d.variants.flatMap (·.fields)).any fun f =>
-        tyHas (·.isSInt) f.ty) ||
+        tyHas (fun t => t.isSInt || match t with | .buf e => tyHas (·.isSInt) e | _ => false) f.ty) ||
       exprs.any (foldExpr (fun b e => b || tyHas (·.isSInt) e.ty ||
         (match e with | .cast _ .checked _ => true | _ => false)) false)
     prims := (exprs.flatMap primsOf).eraseDups
@@ -3283,13 +3285,32 @@ elab \"clever_unfold_matchers\" : tactic => withMainContext do
     replaceMainGoal [← g.replaceTargetDefEq t']
 "
 
-/-- `g (T := UInt64) ..`: the generic of instance `f` at its type arguments, as a term. -/
-def monoTarget (env : Env) (f : Func) : Option (FnSig × FnSig × String) := do
+/-- The name of the instance of `impl tr for h` when another impl of `tr` has a head with
+the same carrier in the model (`String` and `Bytes` are both `Array UInt8`, `U128` and `I128`
+both `BitVec 128`): Lean cannot tell the two instances apart by type, so they are named and a
+`.mono` theorem picks one by name (`monoTarget`). `none`: the type finds the instance. -/
+def collidingInst? (env : Env) (tr : String) (h : Ty) : Option String :=
+  let c := tyStr env h
+  if env.prog.impls.any fun (tr', h') => tr' == tr && h' != h && tyStr env h' == c then
+    some s!"«inst${tr}${toString h}»"
+  else none
+
+/-- `g (T := UInt64) ..`: the generic of instance `f` at its type arguments (the named
+arguments, and the whole term). When a
+bound's instance at a type argument is one of two with the same carrier (`collidingInst?`),
+the term binds it as a local instance first (`letI := «inst$Show$String»; g ..`), which
+instance resolution prefers to the global ones. -/
+def monoTarget (env : Env) (f : Func) : Option (FnSig × FnSig × String × String) := do
   let (g, args) ← f.instOf
   let isig ← env.sig? f.name
   let gsig ← env.sig? g
   let named := env.namedArgs gsig.tparams (args.map (tyStr env))
-  pure (isig, gsig, named)
+  let bounds := ((env.prog.generics.find? (·.name == g)).map fun gf =>
+    (gf.tparams.zip args).flatMap fun (t, a) =>
+      ((gf.bounds.lookup t).getD []).filterMap fun b => collidingInst? env b a).getD []
+  let rhs := if bounds.isEmpty then s!"{gsig.lname}{named}" else
+    s!"({String.join (bounds.eraseDups.map (s!"letI := {·}; "))}{gsig.lname}{named})"
+  pure (isig, gsig, named, rhs)
 
 /-- The `.mono` theorems of the instances in `funcs` (dependency order): `f$U64.mono :
 f$U64 = f (T := UInt64)`. A non-recursive instance: `rfl`, or, when it calls a recursive
@@ -3310,7 +3331,7 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
   for f in funcs do
     if f.instOf.isNone || done.contains f.name then continue
     if f.recGroup.isEmpty then
-      let some (isig, gsig, named) := monoTarget env f | continue
+      let some (isig, gsig, _, rhs) := monoTarget env f | continue
       let callees := calleeMonos f
       let xs := (binders f).map (·.1)
       let _ := xs
@@ -3322,7 +3343,7 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
           let cs := ", ".intercalate callees
           s!"first | (rw [{cs}]; done) | ((try simp only [{cs}]) <;> clever_unfold_matchers <;> rfl)"
       out := out ++ [s!"/-- `{f.name}` is `{gsig.name}` at its type arguments (SPEC-v3 §3.8). -/\n\
-        theorem {isig.lname}.mono : {isig.lname} = {gsig.lname}{named} := {proof}\n"]
+        theorem {isig.lname}.mono : {isig.lname} = {rhs} := {proof}\n"]
       continue
     -- a recursive group of instances
     let members := f.recGroup.filterMap fun n => funcs.find? (·.name == n)
@@ -3331,7 +3352,7 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
       -- structural recursion (SPEC-v3 §3.7): by induction on the recursive argument, for a
       -- function recursive on its own (a mutual group or a nested inductive is not proved)
       let [m] := members | continue
-      let some (isig, gsig, named) := monoTarget env m | continue
+      let some (isig, gsig, _, rhs) := monoTarget env m | continue
       let datas := env.prog.datas
       let some i := (List.range m.params.length).find? fun i =>
         (Recursion.structuralAt datas id [m] i).toBool | continue
@@ -3347,14 +3368,14 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
       let callees := calleeMonos m |>.filter (· != s!"{isig.lname}.mono")
       let simps := ", ".intercalate ("*" :: callees)
       out := out ++ [s!"/-- `{m.name}` is `{gsig.name}` at its type arguments, by induction on its recursive\n" ++
-        s!"argument (SPEC-v3 §3.8). -/\ntheorem {isig.lname}.mono : {isig.lname} = {gsig.lname}{named} := by\n" ++
+        s!"argument (SPEC-v3 §3.8). -/\ntheorem {isig.lname}.mono : {isig.lname} = {rhs} := by\n" ++
         s!"  funext {" ".intercalate xs}\n  induction _x{i}{gen} <;> (unfold {isig.lname} {gsig.lname}; " ++
         s!"clever_unfold_matchers; first | rfl | (simp (config := \{ contextual := true }) only [{simps}] <;> rfl) | " ++
         s!"simp (config := \{ contextual := true }) only [{simps}])\n"]
       continue
     let mut targets : List (Func × FnSig × FnSig × String) := []
     for m in members do
-      let some (isig, gsig, named) := monoTarget env m
+      let some (isig, gsig, named, _) := monoTarget env m
         | throw s!"LeanModel: `{m.name}` is in a recursive group of instances but is not an instance"
       targets := targets ++ [(m, isig, gsig, named)]
     let some (_, fsig, _, _) := targets.head? | continue
@@ -3464,10 +3485,23 @@ def worldToModel (p : Core.Program) : Core.Program :=
 
 /-- SPEC-v3 §10.5: `suspend` functions, task bodies and scheduler operations are the
 program fragment of concurrency; the model leaves them out (difftest reports their calls as
-`skip: program fragment`), and models the logic they call as usual. -/
+`skip: program fragment`), and models the logic they call as usual. Shared state (SPEC-v3
+§10.12) is left out the same way: the members of a `locked class` (`clv$locked$..`) and every
+function that uses `Atomic` or `Locked` state, directly or through a callee
+(`Core.Effects.inferShared`). No law, contract or invariant may use them (`Core.Effects`), so
+the laws of the rest of the file are modelled and proved as usual. -/
 def dropSuspend (p : Core.Program) : Core.Program :=
   let p := worldToModel p
-  if p.funcs.any (·.isSuspend) then { p with funcs := p.funcs.filter (!·.isSuspend) } else p
+  -- generic definitions too: the model states each once beside its instances (`modelProgram`)
+  let all := p.funcs ++ p.generics
+  let shared : Std.HashSet String :=
+    if all.any (·.name.startsWith "clv$locked$") || all.any (Core.Effects.localOf · |>.shared) then
+      (Core.Effects.inferShared { p with funcs := all }).foldl (fun h (n, b) => if b then h.insert n else h) {}
+    else {}
+  if p.funcs.any (·.isSuspend) || !shared.isEmpty then
+    { p with funcs := p.funcs.filter fun f => !f.isSuspend && !shared.contains f.name,
+             generics := p.generics.filter fun f => !shared.contains f.name }
+  else p
 
 /-- `clever_eq_laws` (SPEC-v3 §3.4): the laws of an `Eq` impl whose `eq` is equality. Every
 call `Eq.eq$T a b` of the goal is rewritten by `Eq.lawful$T` to `decide (a = b)`; what is left
@@ -4451,8 +4485,6 @@ def buildEnv (p : Program) (moduleName : String) : Except String (Env × List Fu
 /-- Build the parts of the Lean 4 model (namespace `moduleName`) of the program; see the
 module documentation for the encoding. -/
 def modelParts (p : Core.Program) (moduleName : String) : Except String ModelParts := do
-  if p.funcs.any (·.name.startsWith "clv$locked$") then
-    throw "LeanModel: shared state (locked classes, SPEC-v3 §10.12) is not modelled"
   let modName := quoteIdent moduleName
   let p ← Core.ParOutline.runGenerics p
   let pc := dropSuspend p
@@ -4487,7 +4519,7 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
   -- (a bound of a method's own type parameter names another trait, declared before)
   let traitDeps (tr : String) : List String := ((p.traits.lookup tr).getD []).flatMap fun (m, _) =>
     match p.generics.find? (·.name == s!"{tr}.{m}") with
-    | some g => g.bounds.flatMap fun (t, bs) => if t == "This" then [] else bs
+    | some g => g.bounds.flatMap fun (t, bs) => if t == "This" then [] else bs.filter (· != "Share")
     | none => []
   let traitOrder := (Recursion.sccs (p.traits.map (·.1)) traitDeps).flatten
   for tr in traitOrder do
@@ -4500,7 +4532,7 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
       -- a method's own type parameters (SPEC-v3 §17.11): the field is polymorphic in them
       let own := String.join ((g.tparams.drop 1).map fun t =>
         s!"\{{env.tv t} : Type} → [Inhabited {env.tv t}] → " ++
-          String.join (((g.bounds.lookup t).getD []).map fun b => s!"[{env.tname b} {env.tv t}] → "))
+          String.join ((((g.bounds.lookup t).getD []).filter (· != "Share")).map fun b => s!"[{env.tname b} {env.tv t}] → "))
       fields := fields ++ [s!"  {env.mname tr m} : {own}{String.join (ps.map (· ++ " → "))}Except Trap {res}"]
     fs := fs ++ [s!"/-- Clever: `trait {tr}` (SPEC-v3 §3.4). -/\nclass {env.tname tr} ({env.tv "This"} : Type) where\n" ++
       "\n".intercalate fields ++ "\n"]
@@ -4524,7 +4556,8 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
     let hm := match h with
       | .record n => ((p.caps.lookup n).map Ty.record).getD h
       | _ => h
-    s!"instance : {env.tname tr} {tyStr env hm} where\n" ++ "\n".intercalate fields ++ "\n"
+    let name := ((collidingInst? env tr h).map (· ++ " ")).getD ""
+    s!"instance {name}: {env.tname tr} {tyStr env hm} where\n" ++ "\n".intercalate fields ++ "\n"
   let mut emitted : List String := []
   let mut instDone : List Nat := []
   let mut plainDone : List Nat := []

@@ -503,6 +503,12 @@ where
     | .field _ b .. | .variantField _ b .. => viaIndex b
     | _ => false
 
+/-- The place of a chain of field reads rooted at a variable (`r.a.b`), if `e` is one. -/
+partial def fieldPlace? : Expr → Option Place
+  | .var t n m => some (.var t n m)
+  | .field t a rn n k => (fieldPlace? a).map fun b => .field t b rn n k
+  | _ => none
+
 mutual
 /-- `e` in a position whose value is moved (`val = true`) or read in place. -/
 partial def shareE (env : RecordEnv) (pos : Pos) (val : Bool) (e : Expr) : Expr :=
@@ -518,7 +524,13 @@ partial def shareE (env : RecordEnv) (pos : Pos) (val : Bool) (e : Expr) : Expr 
   | .intrinsic t op as => .intrinsic t op (as.map r)
   | .prim t p as => .prim t p (as.map r)
   | .call t q c as => .call t q c (as.map (shareArg env (if q.isNone then pos else q)))
-  | .field t a rn n i => .field t (r a) rn n i
+  | .field t a rn n i =>
+    -- a field of type `T` read as a value (`val (v, n) = dec`, a destructured generic record):
+    -- at a heap `T` it is a second reference, as Elab's `shareOwned` makes it in monomorphic
+    -- code (SPEC-v3 §2.3, §2.13); the record keeps its own reference and drops it
+    match val && env.isHeapTy t, fieldPlace? e with
+    | true, some pl => shareOfPlace env pos pl
+    | _, _ => .field t (r a) rn n i
   | .variantField t a vi k => .variantField t (r a) vi k
   | .index t q a i c => .index t q (r a) (r i) c
   | .record t n fs => .record t n (fs.map v)
@@ -531,7 +543,12 @@ partial def shareE (env : RecordEnv) (pos : Pos) (val : Bool) (e : Expr) : Expr 
   | .ofPlace t pl => .ofPlace t (shareP env pos pl)
   | .sliceOp t q op ps as c =>
     let q' := if q.isNone then pos else q
-    .sliceOp t q op (ps.map (shareP env q')) (as.map (shareE env q' op.isBuf)) c
+    if op == .bufShare then
+      match ps with
+      | [pl] => shareOfPlace env q' (shareP env q' pl)
+      | _ => .sliceOp t q op (ps.map (shareP env q')) (as.map (shareE env q' op.isBuf)) c
+    else
+      .sliceOp t q op (ps.map (shareP env q')) (as.map (shareE env q' op.isBuf)) c
   | .cases t sc arms d =>
     .cases t (r sc) (arms.map fun | .mk vs b => .mk vs (shareE env pos val b))
       (d.map (shareE env pos val))
