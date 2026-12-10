@@ -1590,8 +1590,8 @@ literal is evaluated once, first. Buffers and strings compare bytewise, nested h
 records and arrays recursively, other fields with their `==`; a heap enum field needs an
 `Eq` impl (``` `==` on R needs `==` on its field `f` of type E (`@derive(Eq)` on it, or an
 `Eq` impl)```), as do `Map`/`Set` fields; an optional heap field (`String?`) is not built
-(``not implemented yet: `==` on R: its field `s` is an optional heap value``: write an `Eq`
-impl). With `@derive(Eq)` (or a written impl) `==` is the
+(``not implemented yet: `==` on R: its field `s` is an optional heap value``; neither
+`@derive(Eq)` nor a written impl compares one yet). With `@derive(Eq)` (or a written impl) `==` is the
 impl's. `<` on a heap record needs an `Ord` impl. `tests/cases/heap_record_eq`,
 `err_heap_record_eq*`, `err_heap_array_lt`.
 

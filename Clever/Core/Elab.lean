@@ -5514,7 +5514,7 @@ partial def heapEqSyntax (p : Pos) (t : Ty) (a b : Syntax.Expr) (depth : Nat) :
       throwAt p s!"`==` on {t} needs `==` on {what} of type {ft}"
     if let .adt "Option" [inner] := ft then
       if ← heapTyE inner then
-        throwAt p s!"not implemented yet: `==` on {t}: {what} is an optional heap value ({ft}); write an `Eq` impl for {t}"
+        throwAt p s!"not implemented yet: `==` on {t}: {what} is an optional heap value ({ft})"
     if (← heapEnumE ft) && !(← implements ft "Eq") then
       throwAt p s!"`==` on {t} needs `==` on {what} of type {ft} (`@derive(Eq)` on it, or an `Eq` impl)"
     if ft matches .array .. then
