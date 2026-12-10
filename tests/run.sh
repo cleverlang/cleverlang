@@ -348,6 +348,10 @@ tests/sandbox/run.sh
 inputs: tests/heap/ tests/cases/heap_generic_borrow_share.clvr Clever/Core/Mono.lean lib/std/src/collections/hashmap.clvr
 tests/heap/borrow_share/run.sh
 
+@@ heap values in fixed arrays, == on heap records, signed and Ord map keys: ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.2, §2.3, §2.13)
+inputs: tests/heap/collections/ tests/cases/heap_arrays.* tests/cases/heap_record_eq.* tests/cases/heap_map_keys.* Clever/Core/Types.lean Clever/Core/MapGen.lean Clever/Flow/Lower.lean
+tests/heap/collections/run.sh
+
 @@ C and Rust call Clever: clever header, clever rust (SPEC-v3 §4.8)
 inputs: tests/interop/ tests/heap/
 tests/interop/run.sh

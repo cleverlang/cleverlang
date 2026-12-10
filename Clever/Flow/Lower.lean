@@ -2766,8 +2766,14 @@ partial def repeatInto (elem : Core.Expr) (n : Nat) (dst : Addr) (isFresh : Bool
     let agg := elem.ty.isAggregate
     let v ← if agg then do aggInto elem dst isFresh; pure none
             else scalar elem
+    -- heap elements (SPEC-v3 §2.3): every copy after the first is a second reference to
+    -- each handle of the value, so that each slot is dropped on its own
+    let hp ← isHeapRec elem.ty
+    let shareAt (a : Addr) : M Unit := do
+      if elem.ty.isHeap then emit (.call .direct [] Heap.shareFn [← need v])
+      else if hp then shareSlots a elem.ty
     -- a constant whose bytes are all equal (`[0u32; 128]`): one memset of the whole array
-    let fill : Option Nat := match v with
+    let fill : Option Nat := if elem.ty.isHeap || hp then none else match v with
       | some (.imm w k) =>
         let b := k % 256
         if !agg && w.bits % 8 == 0 && w.bytes == sz &&
@@ -2782,6 +2788,7 @@ partial def repeatInto (elem : Core.Expr) (n : Nat) (dst : Addr) (isFresh : Bool
       for k in [1:n] do
         if agg then emit (.memcpy (addOffset dst (k * sz)) dst sz)
         else storeTy elem.ty (addOffset dst (k * sz)) v
+        shareAt (addOffset dst (k * sz))
     else
       let base ← materialize dst
       let iw : W := if n < 2 ^ 32 then .w32 else .w64
@@ -2794,6 +2801,7 @@ partial def repeatInto (elem : Core.Expr) (n : Nat) (dst : Addr) (isFresh : Bool
         emit (.brIf c exit)
         let at_ : Addr := { base, index := some (.local i), scale := sz }
         if agg then emit (.memcpy at_ { base } sz) else storeTy elem.ty at_ v
+        shareAt at_
         emit (.bin i .add iw (.local i) (.imm iw 1))
         emit (.br lp)
       emit (.block exit [.loop lp body])

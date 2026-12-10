@@ -2279,7 +2279,6 @@ partial def resolveTyL : Syntax.TypeExpr → ElabM (Ty × Labels)
   | .array _ el len => do
     let (t, l) ← resolveTyL el
     if t.isSlice then throwAt el.pos sliceMsg
-    if t.isHeap || (← heapEnumE t) then throwAt el.pos "not implemented yet: heap values in arrays"
     if t.isTupleLike then throwAt el.pos "an array element cannot be a tuple"
     let n ← resolveLen len
     pure (.array t n, if l == .pub then .pub else .elems l)
@@ -2533,25 +2532,38 @@ partial def heapRecE (t : Ty) : ElabM Bool := do
     match RecordEnv.genericRecord? (← get).datas t with
     | some dd => dd.fields.anyM fun f => heapTyE f.ty
     | none => pure false
+  -- a fixed array of heap values (`Array<Bytes, N>`, `Array<HeapRec, N>`) is held in place
+  -- like a heap record: it moves, and dropping it drops each element (SPEC-v3 §2.3)
+  | .array e n => if n == 0 then pure false else heapTyE e
   | _ => pure false
 
 /-- An owned second reference to the value at the place `e`: a handle shared, a heap record
 (SPEC-v3 §2.3) rebuilt from second references to its fields, any other value copied. The
 place keeps its own references, dropped with it. -/
-partial def shareOwned (p : Pos) (pl : Place) : ElabM Expr := do
+partial def shareOwned (p : Pos) (pl : Place) (inHeap : Bool := false) : ElabM Expr := do
   let t := pl.ty
   if !(Ty.tvarsOf t).isEmpty then return .sliceOp t p .bufShare [pl] [] false
   if t.isHeap then return .sliceOp t p .bufShare [pl] [] false
   -- a heap enum is shared as a whole: its bytes, and each handle or cell of its variant
   -- (SPEC-v3 §1.7 D4; Lower calls its generated share function)
   if ← heapEnumE t then return .sliceOp t p .bufShare [pl] [] false
-  unless ← heapRecE t do return placeExpr pl
+  -- a part of an element of a fixed array of heap values is read through its place (the
+  -- array is never moved by reading one element)
+  let rec viaIndex : Place → Bool
+    | .index _ _ b .. => (match b.ty with | .array .. => true | _ => false)
+    | .field _ b .. | .variantField _ b .. => viaIndex b
+    | _ => false
+  unless ← heapRecE t do
+    return if inHeap && viaIndex pl then .ofPlace pl.ty pl else placeExpr pl
+  -- a fixed array of heap values is shared as a whole, like a heap enum: its bytes, then a
+  -- second reference to each handle of each element (Lower's `shareSlots`)
+  if t matches .array .. then return .sliceOp t p .bufShare [pl] [] false
   let (rn, dd) ← match t with
     | .record rn => pure (rn, ← getData p rn)
     | _ => match RecordEnv.genericRecord? (← get).datas t with
       | some dd => pure (dd.name, dd)
       | none => throwAt p s!"internal error: no record definition for {t}"
-  let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k)
+  let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k) true
   pure (.record t rn fs)
 
 /-- A heap value of any kind: a handle (`Buf`, `Bytes`, `String`, `Map`, `Set`), a heap
@@ -2584,11 +2596,23 @@ partial def heapEnumE (t : Ty) : ElabM Bool := do
 /-- Where a heap record may not be written yet (SPEC-v3 §2.12): constants, law parameters,
 the host boundary, arrays, tuples. -/
 partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
+  -- a locked object or atomic (SPEC-v3 §10.12), directly or in a record or array: a shared
+  -- state, not an element value
+  let rec lockedIn : Ty → ElabM Bool
+    | .record n => do
+      if n.startsWith "Locked$" || n.startsWith "Atomic$" then return true
+      match RecordEnv.find? (← get).datas n with
+      | some d => if d.isEnum then pure false else d.fields.anyM fun f => lockedIn f.ty
+      | none => pure false
+    | .array e _ => lockedIn e
+    | _ => pure false
   let rec inside : Ty → ElabM Bool
-    | .array e _ => do pure ((← heapRecE e) || (← heapEnumE e))
+    | .array e _ => lockedIn e
     | .tuple ts => ts.anyM fun e => do pure ((← heapRecE e) || (← heapEnumE e))
     | _ => pure false
   if ← inside t then
+    if t matches .array .. then
+      throwAt p s!"not implemented yet: an array holding locked objects or atomics ({t})"
     throwAt p s!"not implemented yet: a record holding heap values inside an array or a tuple ({t})"
   if (← heapEnumE t) then
     match u with
@@ -2605,10 +2629,11 @@ partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
         throwAt p s!"not implemented yet: {t}, a Buf of heap elements, at an export or extern boundary"
       | _ => pure ()
   if (← heapRecE t) then
+    let what := if t matches .array .. then "an array of heap values" else "a record holding heap values"
     match u with
-    | .constTy => throwAt p s!"not implemented yet: constants of {t}, a record holding heap values"
+    | .constTy => throwAt p s!"not implemented yet: constants of {t}, {what}"
     | .paramOwn true | .paramRef true | .result true =>
-      throwAt p s!"not implemented yet: {t}, a record holding heap values, at an export or extern boundary"
+      throwAt p s!"not implemented yet: {t}, {what}, at an export or extern boundary"
     | _ => pure ()
 
 partial def resolveLen : Syntax.ArrayLen → ElabM Nat
@@ -3340,7 +3365,9 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     -- `a[i]` with an `operator fun H.get` for the type of `a` (SPEC-v3 §3.4)
     if let some e ← elabOperator? p "get" [a, i] exp then return e
     if let some e ← elabViaTempRoot? p a (fun x => .index p x i) exp then return e
-    if ← viaSliceSyntax a then
+    -- (an element of a fixed array of heap values is a place too: the array is read in
+    -- place, never moved, SPEC-v3 §2.3)
+    if (← viaSliceSyntax a) || (← heapArrayPlaceSyntax? a) then
       -- an element of a slice place: evaluate the place, then load (Core invariant 10)
       let (pl, _) ← elabPlaceExpr e
       expectTy p exp pl.ty
@@ -3387,7 +3414,6 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
       | some t => throwAt p s!"type mismatch: expected {t}, found an array"
       | none => pure none
     let el' ← elabExpr el et
-    if ← heapTyE el'.ty then throwAt p s!"not implemented yet: heap values in arrays ({el'.ty})"
     pure (.arrayRepeat (.array el'.ty n) el' n)
 
 partial def elabIntLit (p : Pos) (v : Nat) (suf : Option Syntax.IntSuffix) (exp : Option Ty) :
@@ -3689,15 +3715,14 @@ partial def elabBinary (p : Pos) (op : Syntax.BinOp) (l r : Syntax.Expr) (exp : 
   | .eq | .ne | .lt | .le | .gt | .ge =>
     expectTy p exp .bool
     if let some e ← elabBufCompare? p op l r then return e
-    if let .ident q x := l then
-      if let some lv ← lookupLocalAt? q x then
-        if ← heapRecE lv.ty then
-          throwAt p s!"not implemented yet: `{op.toString}` on {lv.ty}, a record holding heap values"
     -- SPEC-v3 §16.9.4: two tuples, component by component
     if let some e ← elabTupleCompare? p op l r then return e
     -- SPEC-v3 §3.4: `==` through `Eq`, `<` through `Ord`, on a record, an enum with an impl,
     -- or a type parameter with the bound
     if let some e ← elabCmpTrait? p op l r then return e
+    -- a record or fixed array holding heap values, without an impl: structurally, reading
+    -- both operands in place (SPEC-v3 §2.3)
+    if let some e ← elabHeapEq? p op l r then return e
     let (l', r') ← elabPair l r none
     -- both operands diverge untyped: the comparison is never reached
     if untypedDiv l' && untypedDiv r' then return retype l' .bool
@@ -3918,7 +3943,6 @@ partial def elabArrayLit (p : Pos) (es : List Syntax.Expr) (exp : Option Ty) : E
     if es.isEmpty then
       throwAt p "cannot infer the element type of an empty array literal; add a type annotation"
     let (es', et) ← elabBranches es none
-    if ← heapTyE et then throwAt p s!"not implemented yet: heap values in arrays ({et})"
     pure (.arrayLit (.array et es.length) es')
 
 -- ### Parallel `let` (SPEC-v3 §10.4, owner `concurrency`)
@@ -5558,6 +5582,99 @@ partial def elabCmpTrait? (p : Pos) (op : Syntax.BinOp) (l r : Syntax.Expr) :
     | _ => .binary p .ne (call "Ord.compare") (ordering "Less")
   some <$> elabExpr e (some .bool)
 
+/-- `l == r` / `l != r` on a record or a fixed array holding heap values (SPEC-v3 §2.3) with
+no `Eq` impl: field by field (element by element), as `@derive(Eq)` would, over the operands
+read in place, so neither operand nor any heap field is moved. An operand that is not a place
+(a call's result, a constructor) is held in a temporary of the comparison, dropped after it.
+`none` when `l` is not such a value. -/
+partial def elabHeapEq? (p : Pos) (op : Syntax.BinOp) (l r : Syntax.Expr) :
+    ElabM (Option Expr) := do
+  if needsContext l then return none
+  let st ← get
+  let t? ← tryCatch (peekTy? l) (fun _ => pure none)
+  set st
+  let some t := t? | return none
+  unless ← heapRecE t do return none
+  unless op == .eq || op == .ne do
+    throwAt p (match t with
+      | .array .. => s!"not implemented yet: `{op.toString}` on {t}, an array of heap values (compare the elements)"
+      | _ => s!"`{op.toString}` on {t} needs an `Ord` impl (`@derive(Ord)`)")
+  -- a place is read once per field: an index in it that is not a name or a literal is
+  -- evaluated once, first (`ts[next(c)] == t` calls `next` once)
+  let rec hoist (e : Syntax.Expr) (k : Nat) : Syntax.Expr × List Syntax.Stmt × Nat :=
+    match e with
+    | .index q x i =>
+      let (x', bs, k) := hoist x k
+      match i with
+      | .ident .. | .intLit .. => (.index q x' i, bs, k)
+      | _ => (.index q x' (.ident q s!"heq$x{k}"), bs ++ [.valDecl q s!"heq$x{k}" none i], k + 1)
+    | .field q x f => let (x', bs, k) := hoist x k; (.field q x' f, bs, k)
+    | e => (e, [], k)
+  let mut binds : List Syntax.Stmt := []
+  let mut a := l
+  let mut b := r
+  if ← isPlaceSyntax l then
+    let (l', bs, _) := hoist l 0
+    a := l'
+    binds := binds ++ bs
+  else
+    binds := binds ++ [.valDecl l.pos "heq$l" none l]
+    a := .ident l.pos "heq$l"
+  if ← isPlaceSyntax r then
+    let (r', bs, _) := hoist r 100
+    b := r'
+    binds := binds ++ bs
+  else
+    binds := binds ++ [.valDecl r.pos "heq$r" none r]
+    b := .ident r.pos "heq$r"
+  let eq ← heapEqSyntax p t a b 0
+  let e : Syntax.Expr := if op == .ne then .unary p .not eq else eq
+  let e := if binds.isEmpty then e else .block p (binds ++ [.expr p e])
+  some <$> elabExpr e (some .bool)
+
+/-- The `==` of the places `a` and `b` of the heap record or array type `t` (`elabHeapEq?`). -/
+partial def heapEqSyntax (p : Pos) (t : Ty) (a b : Syntax.Expr) (depth : Nat) :
+    ElabM Syntax.Expr := do
+  let leaf (what : String) (ft : Ty) (x y : Syntax.Expr) : ElabM Syntax.Expr := do
+    if ft matches .adt "std$Map" _ || ft matches .adt "std$Set" _ then
+      throwAt p s!"`==` on {t} needs `==` on {what} of type {ft}"
+    if let .adt "Option" [inner] := ft then
+      if ← heapTyE inner then
+        throwAt p s!"not implemented yet: `==` on {t}: {what} is an optional heap value ({ft})"
+    if (← heapEnumE ft) && !(← implements ft "Eq") then
+      throwAt p s!"`==` on {t} needs `==` on {what} of type {ft} (`@derive(Eq)` on it, or an `Eq` impl)"
+    if ft matches .array .. then
+      if ← heapRecE ft then return ← heapEqSyntax p ft x y (depth + 1)
+    pure (.binary p .eq x y)
+  match t with
+  | .array et n =>
+    if n == 0 then return .boolLit p true
+    -- `{ var r = true; for (i ..) { if (!(a[i] == b[i])) { r = false; break } }; r }`
+    let rn := s!"heq$r{depth}"
+    let iv := s!"heq$i{depth}"
+    let I (x : String) : Syntax.Expr := .ident p x
+    let c ← leaf "its elements" et (.index p a (I iv)) (.index p b (I iv))
+    pure (.block p [
+      .varDecl p rn none (.boolLit p true),
+      .forRange p iv (some (.named p "U64")) (.intLit p 0 (some .u64)) (.intLit p n (some .u64)) [
+        .expr p (.ifE p (.unary p .not c)
+          (.block p [.assign p (.var p rn) none (.boolLit p false), .brk p]) none)],
+      .expr p (I rn)])
+  | _ =>
+    let dd ← match t with
+      | .record rn => getData p rn
+      | _ => match RecordEnv.genericRecord? (← get).datas t with
+        | some dd => pure dd
+        | none => throwAt p s!"internal error: no record definition for {t}"
+    let mut conj : Option Syntax.Expr := none
+    for f in dd.fields do
+      let ft ← match RecordEnv.genericRecord? (← get).datas t, t with
+        | some _, .adt _ as => pure (f.ty.subst (dd.tparams.zip as))
+        | _, _ => pure f.ty
+      let c ← leaf s!"its field `{f.name}`" ft (.field p a f.name) (.field p b f.name)
+      conj := some (match conj with | none => c | some c0 => .binary p .and c0 c)
+    pure (conj.getD (.boolLit p true))
+
 /-- `a[i] = v` where `a`'s type has an `operator fun H.set(&mut this, i, v)`: the call
 `H$set(&mut a, i, v)`; `none` when there is no such operator. -/
 partial def elabSetOperator? (p : Pos) (lv : Syntax.LValue) (v : Syntax.Expr) :
@@ -5868,10 +5985,29 @@ partial def thisSubSyntax? (p : Pos) : ElabM Bool := do
   | some (.slice _) | some (.array ..) | some (.buf _) => subViewSyntax (.ident p "this")
   | _ => pure false
 
+/-- `a` is a place (rooted at a local) holding a fixed array of heap values. -/
+partial def heapArrayPlaceSyntax? (a : Syntax.Expr) : ElabM Bool := do
+  let rec rooted : Syntax.Expr → ElabM Bool
+    | .ident p n => do pure (← lookupLocalAt? p n).isSome
+    | .index _ b _ | .field _ b _ => rooted b
+    | _ => pure false
+  unless ← rooted a do return false
+  unless ← isPlaceSyntax a do return false
+  let saved ← get
+  let t ← tryCatch (do pure (some (← elabPlaceExpr a).1.ty)) (fun _ => pure none)
+  set saved
+  match t with
+  | some t@(.array ..) => heapRecE t
+  | _ => pure false
+
 /-- Does the syntactic place go through a slice (a slice parameter or a `sub`)? -/
 partial def viaSliceSyntax : Syntax.Expr → ElabM Bool
   | .ident p n => do pure ((← lookupLocalAt? p n).any fun l => l.ty.isSlice || l.ty.isBuf)
-  | .index _ b _ => viaSliceSyntax b
+  | .index _ b _ => do
+    if ← viaSliceSyntax b then return true
+    -- an element of a fixed array of heap values (SPEC-v3 §2.3) is a place too: the array is
+    -- read in place, never moved (`a[i].len`, `a[i].share()`, `a[i][j]`)
+    heapArrayPlaceSyntax? b
   | e@(.field _ b _) => do
     if ← viaSliceSyntax b then return true
     bufFieldSyntax? e
@@ -6798,8 +6934,8 @@ partial def elabBufMethod (p : Pos) (recv : Syntax.Expr) (m : String) (args : Li
   let rec wholeBuf : Place → Bool
     | .var .. => true
     | .field _ b .. | .variantField _ b _ _ => wholeBuf b
-    -- an element of a `Buf` of buffers (SPEC-v3 §2.13)
-    | .index _ _ b _ _ => b.ty.isBuf && wholeBuf b
+    -- an element of a `Buf` of buffers (SPEC-v3 §2.13) or of a fixed array of them
+    | .index _ _ b _ _ => (b.ty.isBuf || b.ty matches .array ..) && wholeBuf b
     | _ => false
   unless wholeBuf pl do
     throwAt p s!"`{m}` needs a whole Buf variable, parameter or record field"
@@ -6951,12 +7087,19 @@ partial def bufPlaceTy? (e : Syntax.Expr) : ElabM (Option Ty) := do
 partial def bufFieldSyntax? (e : Syntax.Expr) : ElabM Bool := do
   let rec rooted : Syntax.Expr → ElabM Bool
     | .ident p n => do pure (← lookupLocalAt? p n).isSome
-    | .field _ b _ => rooted b
+    | .field _ b _ | .index _ b _ => rooted b
     | _ => pure false
   let .field _ b _ := e | return false
   unless ← rooted b do return false
+  -- through elements of fixed arrays only (an element of a fixed array of heap values is a
+  -- place, SPEC-v3 §2.3; a `Buf` element's field keeps its own rules)
+  let rec viaBufElem : Place → Bool
+    | .index _ _ b _ _ => !(b.ty matches .array ..) || viaBufElem b
+    | .field _ b .. | .variantField _ b .. => viaBufElem b
+    | _ => false
   let st ← get
-  let t ← tryCatch (do pure (some (← elabPlaceExpr e).1.ty)) (fun _ => pure none)
+  let t ← tryCatch (do let pl := (← elabPlaceExpr e).1; pure (if viaBufElem pl then none else some pl.ty))
+    (fun _ => pure none)
   set st
   pure (t.any (·.isBuf))
 
@@ -7435,8 +7578,29 @@ partial def elabTemplate (p : Pos) (texts : List (List Nat)) (es : List Syntax.E
 /-- `Map<k, v>` (`v = none`: `Set<k>`): keys and values of the types maps take. -/
 partial def mapTy (p : Pos) (k : Ty) (v : Option Ty) : ElabM Ty := do
   let ok (t : Ty) : Bool := (MapGen.sizeOf? (toString t)).isSome
-  unless ok k || k == .buf .u8 || k == .str do
-    throwAt p s!"not implemented yet: map and set keys of type {k} (U8, U16, U32, U64, Bool, Bytes and String for now)"
+  unless (MapGen.keySizeOf? (toString k)).isSome || k == .buf .u8 || k == .str do
+    -- a record or enum of the program with an `Ord` impl: an ordered map (SPEC-v3 §2.2)
+    let named := match k with
+      | .record n => some n
+      | .adt n [] => if n == "Option" || n == "Result" || n.startsWith "std$" then none else some n
+      | _ => none
+    let some n := named
+      | throwAt p s!"not implemented yet: map and set keys of type {k} (integers up to 64 bits, Bool, Bytes, String, and records and enums with an `Ord` impl, for now)"
+    unless ← implements k "Ord" do
+      throwAt p s!"map and set keys of type {k} need an `Ord` impl: `@derive(Ord)` on `{n}`, or `impl Ord for {n}` (SPEC-v3 §2.2)"
+    if let some c ← capInTy? k then
+      throwAt p s!"capability `{c}` cannot be a map key (SPEC-v3 §4.4)"
+    if let some v := v then
+      if v matches .adt "Option" _ || v.isSlice || v.isTupleLike || v == .unit || v matches .tvar _ then
+        throwAt p s!"not implemented yet: map values of type {v} (an optional value: wrap it in a record)"
+      if let some c ← capInTy? v then
+        throwAt p s!"capability `{c}` cannot be a map value (SPEC-v3 §4.4)"
+    let rn := MapGen.ordRec (MapGen.tyText k) (v.map MapGen.tyText)
+    unless (← findDecl? rn).isSome do
+      throwAt p s!"not implemented yet: {if v.isSome then "maps" else "sets"} of keys of type {k} here (write the type `{if let some v := v then s!"Map<{k}, {v}>" else s!"Set<{k}>"}` with names the program declares)"
+    return match v with
+      | some v => .adt "std$Map" [k, v]
+      | none => .adt "std$Set" [k]
   match v with
   | some v =>
     -- any other value is stored out of line, in a wide map (SPEC-v3 §2.13)
@@ -7464,18 +7628,26 @@ partial def elabMapNew (p : Pos) (f : String) (tas : List Syntax.TypeExpr)
   pure (emptyMapE p t)
 
 /-- The empty map or set of type `t` (no allocation): the empty buffer, or for a wide map
-(SPEC-v3 §2.13) its record of empty buffers. -/
+(SPEC-v3 §2.13) or an ordered one (§2.2) its record of empty buffers. -/
 partial def emptyMapE (p : Pos) (t : Ty) : Expr :=
+  let nb (e : Ty) : Expr := .sliceOp (.buf e) p .bufNew [] [] false
   match t, wideMapRec? t with
-  | .adt _ [_, v], some rn =>
+  | .adt _ [k, v], some rn =>
+    if MapGen.ordKey (MapGen.tyText k) then .record t rn [nb k, nb v] else
     .record t rn [.sliceOp (.buf .u8) p .bufNew [] [] false,
       .sliceOp (.buf (.adt "Option" [v])) p .bufNew [] [] false, .sliceOp (.buf .u64) p .bufNew [] [] false]
+  | .adt _ [k], some rn => .record t rn [nb k]
   | _, _ => .sliceOp t p .bufNew [] [] false
 
-/-- The record of a wide map type (SPEC-v3 §2.13), `none` for any other type. -/
+/-- The record of a wide map type (SPEC-v3 §2.13) or of an ordered map or set type (§2.2),
+`none` for any other type. -/
 partial def wideMapRec? (t : Ty) : Option String :=
   match t with
-  | .adt "std$Map" [k, v] => if MapGen.wide (MapGen.tyText v) then some (MapGen.wideRec (toString k) (MapGen.tyText v)) else none
+  | .adt "std$Map" [k, v] =>
+    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) (some (MapGen.tyText v)))
+    else if MapGen.wide (MapGen.tyText v) then some (MapGen.wideRec (toString k) (MapGen.tyText v)) else none
+  | .adt "std$Set" [k] =>
+    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) none) else none
   | _ => none
 
 /-- Bind `n` to the bytes of the map or set variable `l` (writable when `l` is). -/

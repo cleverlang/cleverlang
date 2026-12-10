@@ -338,10 +338,21 @@ def withPrelude (prog : Syntax.Program) (src : String)
         want := want ++ [m]
   -- the helpers of each `Map<K, V>` / `Set<K>` the program names (SPEC-v3 §2.2)
   let mut maps : List Syntax.Decl := []
-  for (k, v) in Core.MapGen.instancesOf userToks own do
+  -- the types of the program with an `Ord` impl (derived or written): keys of ordered maps
+  let ordered := prog.decls.filterMap fun d => match d with
+    | .data dd => if dd.derives.any (·.2 == "Ord") then some dd.name else none
+    | .enum ed => if ed.derives.any (·.2 == "Ord") then some ed.name else none
+    | .impl i => match i.trait, i.head with
+      | "Ord", .named _ n => some n
+      | _, _ => none
+    | _ => none
+  for (k, v) in Core.MapGen.instancesOf userToks own ordered do
     -- a wide map (SPEC-v3 §2.13): its record and helpers over the tree of `Map<K, U64>`
     let src := match v with
-      | some w => if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
+      | some w =>
+        if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
+        else if w.startsWith "ord:" then Core.MapGen.ordSource k (some (w.drop 4).toString)
+        else if w == "ordset:" then Core.MapGen.ordSource k none
         else Core.MapGen.source k v
       | none => Core.MapGen.source k v
     let p ← (Syntax.Parser.parseProgram src).mapError

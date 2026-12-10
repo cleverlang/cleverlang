@@ -1533,12 +1533,9 @@ it keeps (a nested heap record must be given a new value). `val (a, b) = r` dest
 record (any record, a generic one included) by field position and consumes it; a heap field
 is bound to a second reference and the record is dropped with the scope (a nested heap
 record field cannot be destructured yet; smart-cast payload variants neither). Not built:
-`==` of a heap record, heap records in arrays, tuples, enums (and `Option`/`Result` payloads),
-`Buf` elements, constants, laws and at the host boundary (each `not implemented yet`).
-*(Since built, checked at v0.2.3 on interp and C: heap records in `T?`, tuple results, enum
-payloads, `Buf` elements (§2.13) and laws, which get generators. Still `not implemented yet`:
-`==` of a heap record, heap records in arrays, and heap records at an export or extern
-boundary.)*
+constants and at the host boundary (each `not implemented yet`). *(Since built: heap records
+in `T?`, tuple results, enum payloads, `Buf` elements (§2.13) and laws; `==` of a heap record
+and heap values in fixed arrays are built as of 2026-12-10, §2.13.)*
 | B2 | limits and check points (§2.5), arenas, `--heap=host`, `--trap=return` and `clv_reset` |
 | B3 | `Map`, `Set` (after poly P2), `String` and templates |
 | B4 | yield accessors (after poly P4), `Show` formatting |
@@ -1634,7 +1631,73 @@ value; `remove` moves the value out and frees its slot for reuse (a map emptied 
 releases `v` and `f`, so it is the empty map again); `update(k) { v -> .. }` lends the value
 as `&mut V` (it is taken out of its slot, so it is unique, and put back); iteration is in key
 order and binds each value as a second reference. Costs are §17.1's plus one indexed access;
-a slot is `sizeOf(V?)` bytes. Keys are still `U8`..`U64`, `Bool`, `Bytes` and `String`.
+a slot is `sizeOf(V?)` bytes. Keys: below (signed integers and `Ord` keys, 2026-12-10).
+
+**Heap values in fixed arrays** (stream `heap-collections`, 2026-12-10). `Array<T, N>` takes
+any heap `T` (`Bytes`, `String`, `Buf<U>`, `Map`, heap records and heap enums, arrays of
+them). Such an array is held in place like a heap record (`RecordEnv.isHeapRecord`: its drop
+items are each element's, at `i * sizeOf(T)`): it moves as a whole (use after move is the
+§2.3 error), it is dropped element by element at the end of its scope, and `a = b` drops the
+old elements after the new value is made. An array literal moves each element in;
+`[e; N]` evaluates `e` once and gives every slot after the first a second reference
+(`Lower.repeatInto`), so each slot is dropped on its own. `a[i]` is a place, like a heap
+field: `a[i].len`, `a[i][j]`, `a[i].push(..)` (through a `var` or `&mut`), `a[i].name`,
+`a[i] == s`, `"${a[i]}"`, `&a[i]` and `a[i].share()`; reading it as a value is the error
+``cannot move an element of type T out of an array; borrow it (`&a[i]`) or share it
+(`a[i].share()`)`` (`Core/Moves.lean`); `a[i] = v` drops the old element after `v` is made.
+`a.share()` copies the bytes and shares every handle (Lower's `shareSlots`; the Lean model's
+identity), and so does a borrowed heap array read as a value in generic code
+(`Mono.shareOfPlace`). Not built: a heap array at an export or extern boundary, in a
+constant, a channel, an actor's state or a task's `&mut` loan (each `not implemented yet`),
+`<` on one, `for (x in a)` (no array has it), and arrays of locked objects or atomics, also
+inside records or nested arrays (``not implemented yet: an array holding locked objects or
+atomics``). Cost: a heap array's drop and share are unrolled per element (an
+`Array<Bytes, 1000>` makes about 400 KB of C), so a large one belongs in a `Buf`. Generic
+code builds arrays of a type parameter (`[x, y]`, `[x; 3]`) at heap types; reading `a[i]` of
+one as a value is the move error in the instance. `tests/cases/heap_arrays`,
+`err_heap_array_*`, `err_shared_locked_array`.
+
+**`==` on heap records** (2026-12-10). `a == b` and `a != b` on a record (generic ones
+included) or fixed array holding heap values, with no `Eq` impl, compare field by field
+(element by element) over the operands read in place (`Elab.elabHeapEq?`): neither operand
+and no heap field moves; an operand that is not a place (a call's result, a constructor) is
+held in a temporary of the comparison, and an index in a place that is not a name or a
+literal is evaluated once, first. Buffers and strings compare bytewise, nested heap
+records and arrays recursively, other fields with their `==`; a heap enum field needs an
+`Eq` impl (``` `==` on R needs `==` on its field `f` of type E (`@derive(Eq)` on it, or an
+`Eq` impl)```), as do `Map`/`Set` fields; an optional heap field (`String?`) is not built
+(``not implemented yet: `==` on R: its field `s` is an optional heap value``; neither
+`@derive(Eq)` nor a written impl compares one yet). With `@derive(Eq)` (or a written impl) `==` is the
+impl's. `<` on a heap record needs an `Ord` impl. `tests/cases/heap_record_eq`,
+`err_heap_record_eq*`, `err_heap_array_lt`.
+
+**Map and set keys** (2026-12-10). Besides `U8`..`U64`, `Bool`, `Bytes` and `String`:
+
+- **Signed integers** `I8`..`I64` live in the B+tree like the unsigned ones, each stored with
+  its sign bit flipped (`I32` `x` as the `U32` `x.truncU32() ^ 2^31`, `MapGen.keySizeOf?`):
+  the unsigned order of a slot is the signed order of its key and the all-ones pad stays
+  above every key, so search, iteration and `range` are unchanged.
+- **Records and enums with an `Ord` impl** (derived or written) make an *ordered* map: the
+  generated record `clvMapO_K_V_R(val k: Buf<K>, val v: Buf<V>)` (`clvSetO_K_R(val k:
+  Buf<K>)` for a set) keeps the keys sorted by the impl's `compare`, the values at the same
+  indices (`MapGen.ordSource`); `Core/Strings.lean` erases `Map<K, V>` to it, so moves,
+  drops, `share()` and copy-on-write are a heap record's. Lookup is a binary search
+  (O(log n) comparisons); insertion and removal move O(n) elements by `swap` (no reference
+  count changes); a lookup borrows its key, `set` and `add` take theirs; iteration, `first`,
+  `last` and `get` give second references. The order is the impl's own, not an encoding of
+  the key's bytes, because a written `Ord` need not be lexicographic; the sortedness of the
+  map rests on the impl's total-order laws (§3.4: tested by `clever test`, proven for derived
+  impls in the Lean model). A key type without an impl is the error ``map and set keys of
+  type P need an `Ord` impl: `@derive(Ord)` on `P`, or `impl Ord for P` ``; a generic record
+  key (`Pair<U32, U64>`) is not built. Keys of a record holding a `String` need an `Ord`
+  impl that compares it with `<`/`==` while `@derive(Ord)` over a `String` field depends on
+  the `ord_text` prelude being present (audit item A7).
+
+`tests/cases/heap_map_keys` (signed keys at MIN, -1, 0, MAX, negative `range` bounds, a
+wide map with signed keys, `Set<I8>`; derived and written `Ord` keys, an enum key set, heap
+keys and values with `update`, `share` and `clear`; every result checked against a Python
+model), `err_heap_map_key`, `err_heap_map_key_ord`. `tests/heap/collections/run.sh` runs the
+three test programs' C with ASan + UBSan and checks `clv_heap_used == 0` after every call.
 
 **`Eq` and `Ord` of text** (`Clever/Prelude/ord_text.clvr`): `String` and `Bytes` implement
 `Eq` and `Ord` (bytewise, codepoint order for `String`), so `Buf<String>` sorts, searches and
@@ -1854,9 +1917,10 @@ over two lines (`heap_elem_map` binds the parts to `val`s instead).
   wrap it in a record)``; a wide map whose value type names a type the program does not
   declare itself (a type parameter, a type of another package): ``not implemented yet: map
   values of type T here (write the type `Map<K, T>` with names the program declares)``;
-- map and set keys other than `U8`..`U64`, `Bool`, `Bytes` and `String`: ``not implemented
-  yet: map and set keys of type P (U8, U16, U32, U64, Bool, Bytes and String for now)``
-  (records as keys need an order-preserving encoding of the derived `Ord`);
+- map and set keys other than integers up to 64 bits, `Bool`, `Bytes`, `String` and records
+  and enums with an `Ord` impl (above): ``not implemented yet: map and set keys of type U128
+  (integers up to 64 bits, Bool, Bytes, String, and records and enums with an `Ord` impl, for
+  now)``;
 - `&Slice<T>` parameters of heap elements (`Slice<T>` is still scalars and plain records);
 - heap elements in `par for` bodies (§2.3: no reference counting in parallel regions).
 
