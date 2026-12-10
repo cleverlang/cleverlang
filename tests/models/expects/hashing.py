@@ -382,15 +382,31 @@ def collide(n):
 
 
 def groups_for(n):
+    # groups of 16 slots, 14 items each before growth (7/8)
     g = 1
-    while 7 * g < n:
+    while 14 * g < n:
         g *= 2
     return g
 
 
 def growth(n):
     g = groups_for(n) if n > 0 else 0
-    return ((((n * 1000000 + 7 * g) * 1000000) + 8 * g) * 10 + 1) & M64
+    return ((((n * 1000000 + 14 * g) * 1000000) + 16 * g) * 10 + 1) & M64
+
+
+def shrink(n, keep):
+    # insertions only: the table has groups_for(n) groups (none for n == 0); each removal
+    # that leaves fewer items than groups (and more than one group) rebuilds it at
+    # groups_for(2 * items) groups; tombstones only ever rebuild a table at its own size
+    g = groups_for(n) if n > 0 else 0
+    items = n
+    for _ in range(keep, n):
+        items -= 1
+        if g > 1 and items < g:
+            g = groups_for(2 * items)
+    # the alternation: never more than 7/16 + 1 item full after a shrink, never below 1/16
+    # (a shrink leaves more than 7/32), so no resize
+    return ((items * 1000000 + 16 * g) * 1000000 + 0) * 10 + 1
 
 
 def key_text(i):
@@ -487,7 +503,9 @@ def register_map(m):
         ("churn", churn, [[200, 30, 1, 0], [2000, 100, 2, 0], [2000, 100, 3, 1], [1500, 50, 4, 2],
                           [5000, 2000, 5, 0], [3000, 3000, 6, 2]]),
         ("collide", collide, [[0], [1], [40], [200]]),
-        ("growth", growth, [[0], [1], [7], [8], [56], [57], [1000], [5000]]),
+        ("growth", growth, [[0], [1], [14], [15], [112], [113], [1000], [5000]]),
+        ("shrink", shrink, [[1, 0], [15, 1], [100, 3], [1000, 10], [5000, 100], [5000, 4000],
+                            [20000, 0], [20000, 1500]]),
         ("strings", strings, [[0], [30], [300]]),
         ("bytesKeys", bytes_keys, [[0], [120], [500]]),
         ("records", records, [[0], [50], [300]]),
