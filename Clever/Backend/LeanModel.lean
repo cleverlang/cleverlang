@@ -1,6 +1,7 @@
 import Clever.Core.Core
 import Clever.Core.Walk
 import Clever.Core.Caps
+import Clever.Core.Effects
 import Clever.Core.Recursion
 import Clever.Core.ParOutline
 import Clever.Core.MapGen
@@ -555,7 +556,7 @@ def tparamBinders (env : Env) (tps : List String) (bounds : List (String × List
   " ".intercalate (tps.map fun t =>
     s!"\{{env.tv t} : Type} [Inhabited {env.tv t}]" ++
       (if plain then s!" [ElemPlain {env.tv t}] [ElemWord {env.tv t}]" else "") ++
-      String.join (((bounds.lookup t).getD []).map fun b => s!" [{env.tname b} {env.tv t}]"))
+      String.join ((((bounds.lookup t).getD []).filter (· != "Share")).map fun b => s!" [{env.tname b} {env.tv t}]"))
 
 /-- Is `n` a trait method (the generic `Tr.m`, SPEC-v3 §3.4)? Its (trait, method). -/
 def traitMethod? (p : Program) (n : String) : Option (String × String) :=
@@ -1836,7 +1837,7 @@ def buildFields (env : Env) : Env := Id.run do
     let toks := ["Except", "Trap", "Type", "Inhabited", "Unit"] ++ ms.flatMap fun (m, _) =>
       match p.funcs.find? (·.name == s!"{tr}.{m}") with
       | some g => (g.ret :: g.params.map (·.ty)).flatMap (fun t => identTokens (tyStr env t)) ++
-          g.tparams.flatMap fun t => env.tv t :: ((g.bounds.lookup t).getD []).map env.tname
+          g.tparams.flatMap fun t => env.tv t :: (((g.bounds.lookup t).getD []).filter (· != "Share")).map env.tname
       | none => []
     -- a default method is declared as `Tr.m_default`, where the namespace `Tr` is open: a field
     -- may not be spelled like a name its body mentions
@@ -2978,9 +2979,10 @@ def features (p : Program) : Features :=
     boundary := p.funcs.any (·.requires.any (·.boundary))
     records := tys.any (tyHas fun t => t matches .slice (.record _)) ||
       exprs.any (foldExpr (fun b e => b || exprRecords e) false)
+    -- a field's `Buf<I64>` (`Atomic<I64>`'s cell) renders its elements with `renderI` too
     signed := tys.any (tyHas (·.isSInt)) ||
       p.datas.any (fun d => (d.fields ++ d.variants.flatMap (·.fields)).any fun f =>
-        tyHas (·.isSInt) f.ty) ||
+        tyHas (fun t => t.isSInt || match t with | .buf e => tyHas (·.isSInt) e | _ => false) f.ty) ||
       exprs.any (foldExpr (fun b e => b || tyHas (·.isSInt) e.ty ||
         (match e with | .cast _ .checked _ => true | _ => false)) false)
     prims := (exprs.flatMap primsOf).eraseDups
@@ -3483,10 +3485,23 @@ def worldToModel (p : Core.Program) : Core.Program :=
 
 /-- SPEC-v3 §10.5: `suspend` functions, task bodies and scheduler operations are the
 program fragment of concurrency; the model leaves them out (difftest reports their calls as
-`skip: program fragment`), and models the logic they call as usual. -/
+`skip: program fragment`), and models the logic they call as usual. Shared state (SPEC-v3
+§10.12) is left out the same way: the members of a `locked class` (`clv$locked$..`) and every
+function that uses `Atomic` or `Locked` state, directly or through a callee
+(`Core.Effects.inferShared`). No law, contract or invariant may use them (`Core.Effects`), so
+the laws of the rest of the file are modelled and proved as usual. -/
 def dropSuspend (p : Core.Program) : Core.Program :=
   let p := worldToModel p
-  if p.funcs.any (·.isSuspend) then { p with funcs := p.funcs.filter (!·.isSuspend) } else p
+  -- generic definitions too: the model states each once beside its instances (`modelProgram`)
+  let all := p.funcs ++ p.generics
+  let shared : Std.HashSet String :=
+    if all.any (·.name.startsWith "clv$locked$") || all.any (Core.Effects.localOf · |>.shared) then
+      (Core.Effects.inferShared { p with funcs := all }).foldl (fun h (n, b) => if b then h.insert n else h) {}
+    else {}
+  if p.funcs.any (·.isSuspend) || !shared.isEmpty then
+    { p with funcs := p.funcs.filter fun f => !f.isSuspend && !shared.contains f.name,
+             generics := p.generics.filter fun f => !shared.contains f.name }
+  else p
 
 /-- `clever_eq_laws` (SPEC-v3 §3.4): the laws of an `Eq` impl whose `eq` is equality. Every
 call `Eq.eq$T a b` of the goal is rewritten by `Eq.lawful$T` to `decide (a = b)`; what is left
@@ -4470,8 +4485,6 @@ def buildEnv (p : Program) (moduleName : String) : Except String (Env × List Fu
 /-- Build the parts of the Lean 4 model (namespace `moduleName`) of the program; see the
 module documentation for the encoding. -/
 def modelParts (p : Core.Program) (moduleName : String) : Except String ModelParts := do
-  if p.funcs.any (·.name.startsWith "clv$locked$") then
-    throw "LeanModel: shared state (locked classes, SPEC-v3 §10.12) is not modelled"
   let modName := quoteIdent moduleName
   let p ← Core.ParOutline.runGenerics p
   let pc := dropSuspend p
@@ -4506,7 +4519,7 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
   -- (a bound of a method's own type parameter names another trait, declared before)
   let traitDeps (tr : String) : List String := ((p.traits.lookup tr).getD []).flatMap fun (m, _) =>
     match p.generics.find? (·.name == s!"{tr}.{m}") with
-    | some g => g.bounds.flatMap fun (t, bs) => if t == "This" then [] else bs
+    | some g => g.bounds.flatMap fun (t, bs) => if t == "This" then [] else bs.filter (· != "Share")
     | none => []
   let traitOrder := (Recursion.sccs (p.traits.map (·.1)) traitDeps).flatten
   for tr in traitOrder do
@@ -4519,7 +4532,7 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
       -- a method's own type parameters (SPEC-v3 §17.11): the field is polymorphic in them
       let own := String.join ((g.tparams.drop 1).map fun t =>
         s!"\{{env.tv t} : Type} → [Inhabited {env.tv t}] → " ++
-          String.join (((g.bounds.lookup t).getD []).map fun b => s!"[{env.tname b} {env.tv t}] → "))
+          String.join ((((g.bounds.lookup t).getD []).filter (· != "Share")).map fun b => s!"[{env.tname b} {env.tv t}] → "))
       fields := fields ++ [s!"  {env.mname tr m} : {own}{String.join (ps.map (· ++ " → "))}Except Trap {res}"]
     fs := fs ++ [s!"/-- Clever: `trait {tr}` (SPEC-v3 §3.4). -/\nclass {env.tname tr} ({env.tv "This"} : Type) where\n" ++
       "\n".intercalate fields ++ "\n"]

@@ -1,9 +1,14 @@
-"""Test tiers (tests/README.md, SPEC-v3 §0.3): which files a change touches, and what the
-`land` tier of tests/run.sh runs for them.
+"""Change-based test selection (tests/README.md, SPEC-v3 §0.3): which files a change
+touches, and what to run for them.
 
-The `full` tier runs everything. The `land` tier runs, for the files changed since the
-merge-base with main (committed, staged, unstaged and untracked):
-  * every section of tests/run.sh whose inputs changed (`section_selected`);
+tests/run.sh has two tiers, `fast` (the default) and `full` (tests/README.md, "Tiers").
+Neither looks at what changed, and both are the same every time; `--tier land` and
+`--tier quick` are accepted there as the fast tier. What this module selects is used only
+by `tools/difftest.py --tier land|quick` (and its path-pattern helper `any_match` by other
+parts of difftest). For the files changed since the merge-base with main (committed, staged,
+unstaged and untracked), the `land` selection is:
+  * every section of tests/run.sh whose inputs changed (`section_selected`; no caller uses
+    it since tests/run.sh dropped its land tier);
   * the differential run on every program: `clever check` (every err_ case) and the
     interpreter and C targets always; the Lean model and the wasm / JS routes for a program
     whose own files changed, and for every program when a compiler file those targets
@@ -20,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 ALL_TARGETS = ("interp", "interp-spec", "c", "wasm", "js", "lean")
 LAND_TARGETS = ("interp", "c")
-# The quick tier (the default of tests/run.sh) skips a section that took longer than this
+# The quick selection (`tools/difftest.py --tier quick`; once the default of tests/run.sh) skips a section that took longer than this
 # unless its own inputs changed.
 HEAVY_SECONDS = 30
 

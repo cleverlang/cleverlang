@@ -60,7 +60,7 @@ def run (file : String) (o : Opts) : IO UInt32 := do
   let proven ← match o.useProofs with
     | none => pure []
     | some m =>
-      match Driver.frontend src with
+      match Driver.frontend src (gpu := .cuda) with
       | .error e => IO.eprintln (Driver.formatError file e); return 1
       | .ok core =>
         try pure (← Proof.loadProven core m src).1

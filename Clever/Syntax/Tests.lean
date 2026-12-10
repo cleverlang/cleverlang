@@ -70,7 +70,7 @@ def checkNames : List String := ["check", "checkEq", "checkNe", "checkTrap"]
 check names the program declares itself (calls of those are calls). -/
 def asCheckOf (own : List String) : Stmt → Option (String × Pos × List Expr)
   | .expr _ (.call p fn args) =>
-    if checkNames.contains fn && !own.contains fn then some (fn, p, args.map fun (.mk _ _ v) => v) else none
+    if checkNames.contains fn && !own.contains fn then some (fn, p, args.map fun (.mk _ _ v _) => v) else none
   | _ => none
 
 private def bytesText (bs : List Nat) : String :=

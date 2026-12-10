@@ -123,15 +123,20 @@ def cmdRun (file : String) (engine : Flow.InterpFast.Engine := .fast)
       IO.println r.render
       return (if r.outcome matches .ok _ then 0 else 3)
 
-/-- `clever script --test F.clvs`: `clever test` on the script's laws. -/
-def cmdTest (file : String) (n seed : Nat) : IO UInt32 := do
+/-- `clever script --test F.clvs [--law NAME] [--seed S] [--n N]`: `clever test` on the
+script's laws (or only `only`). -/
+def cmdTest (file : String) (n seed : Nat) (only : Option String := none) : IO UInt32 := do
   let some src ← readScript file | return 2
   match elaborate src >>= fun el => Tools.Harness.build el.core with
   | .error e => IO.eprintln (Driver.formatError file e); return 1
   | .ok h =>
-    let results := h.testAll n seed
+    if let some l := only then
+      unless h.cases.any (·.name == l) do
+        IO.eprintln s!"clever script --test: {file} has no law named `{l}`"
+        return 2
+    let results := h.testAll n seed only
     for r in results do
-      for l in r.lines file n seed do IO.println l
+      for l in r.lines file n seed "clever script --test" do IO.println l
     IO.println s!"{results.length} laws (tested, not proven)"
     return (if results.any (·.status == "fail") then 4 else 0)
 

@@ -33,7 +33,11 @@
 #      the trait's package, in the type's package and its own trait's impls for a foreign and
 #      a built-in type, and the program's own `impl Monoid for U32` (a `std` trait for a
 #      built-in type); the orphan errors, and the file a duplicate impl's first impl is in,
-#      are errors/orphan_impl, orphan_dep, orphan_lang and dup_impl_pos.
+#      are errors/orphan_impl, orphan_dep, orphan_lang and dup_impl_pos;
+#  12. consensus code in packages (SPEC-v3 §5.7, §8.2): `[build] consensus = true` and
+#      `--consensus` reject floats in a package file, through `clever check`, `clever c` and
+#      `clever build` (where the float is in a file that is not the entry); without either,
+#      the same package checks and builds.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 C=${CLEVER:-.lake/build/bin/clever}
@@ -934,5 +938,43 @@ for want in "t 7=93" "g 3=12" "same 4=true" "red 4294967295=4294967294"; do
   [[ "$got" == "$exp" ]] || { echo "FAIL coherence: run $args gave '$got', want '$exp'"; fail=1; }
 done
 echo "coherence: 4 runs of impls in the trait's and the type's packages and the program's own"
+
+# 12. consensus code in packages: `@consensus` is added to the entry file's own text (before
+# the first file marker), where the package reader sees it
+K="$T/consensus"
+mkdir -p "$K/plain" "$K/cons"
+printf '[package]\nname = "plain"\n' > "$K/plain/clever.toml"
+printf '[package]\nname = "cons"\n\n[build]\nconsensus = true\n' > "$K/cons/clever.toml"
+for p in plain cons; do
+  printf 'package %s\n\nexport fun f(x: F64): F64 = x + 1.0f64\n' "$p" > "$K/$p/m.clvr"
+  # a.clvr is the first file, so `clever build` roots the package there and the float is in
+  # a file that is not the entry
+  printf 'package %s\n\nexport fun g(x: U64): U64 = x\n' "$p" > "$K/$p/a.clvr"
+done
+cons_checks=0
+cons_reject() {  # args: label, command...
+  local label=$1; shift
+  set +e
+  out=$("$@" 2>&1)
+  code=$?
+  set -e
+  if [[ $code == 0 ]] || ! grep -Fq "floats are not allowed in consensus code" <<< "$out"; then
+    echo "FAIL consensus ($label): expected the float to be rejected (exit $code)"
+    echo "  output: $out"
+    fail=1
+  fi
+  cons_checks=$((cons_checks + 1))
+}
+cons_reject "manifest, check" "$C" check "$K/cons/m.clvr"
+cons_reject "manifest, c" "$C" c "$K/cons/m.clvr" -o "$K/cons.c"
+cons_reject "manifest, build" "$C" build "$K/cons" -o "$K/out_cons"
+cons_reject "--consensus, check" "$C" check --consensus "$K/plain/m.clvr"
+cons_reject "--consensus, c" "$C" c --consensus "$K/plain/m.clvr" -o "$K/plain.c"
+cons_reject "--consensus, build" "$C" build --consensus "$K/plain" -o "$K/out_plain"
+if ! out=$("$C" check "$K/plain/m.clvr" 2>&1) || ! out=$("$C" lock --accept "$K/plain" 2>&1) \
+   || ! out=$("$C" build "$K/plain" -o "$K/out_plain" 2>&1); then
+  echo "FAIL consensus: the package without consensus does not check and build"; echo "  output: $out"; fail=1
+fi
+echo "consensus in packages: $cons_checks rejections"
 
 exit $fail

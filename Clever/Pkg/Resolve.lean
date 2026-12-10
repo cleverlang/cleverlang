@@ -128,6 +128,16 @@ def nativeReserved : String :=
 def isCombined (src : String) : Bool :=
   (src.splitOn ("\n" ++ markerPrefix ++ "entry ")).length > 1
 
+/-- The program marked as consensus code (SPEC-v3 §5.7): `@consensus` added as the last line
+of the program's own text, so no position in the user's text moves. In a combined source
+that is the entry file's text, which comes before the first marker line (the segment reader
+drops anything after the last marker, so `@consensus` there would be lost). -/
+def markConsensus (src : String) : String :=
+  if !isCombined src then src ++ "\n@consensus\n" else
+  match src.splitOn ("\n" ++ markerPrefix) with
+  | entry :: rest@(_ :: _) => ("\n" ++ markerPrefix).intercalate ((entry ++ "\n@consensus") :: rest)
+  | _ => src
+
 private def field (l key : String) : String :=
   match (l.splitOn s!" {key}=").drop 1 |>.head? with
   | some r =>
@@ -562,9 +572,9 @@ partial def Env.expr (env : Env) : Expr → R Expr
     return .lambda p ps (← inner.stmts body)
 
 partial def Env.arg (env : Env) : Arg → R Arg
-  | .mk p n (.block bp ss) =>
-    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss))
-  | .mk p n v => return .mk p n (← env.expr v)
+  | .mk p n (.block bp ss) tr =>
+    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss)) tr
+  | .mk p n v tr => return .mk p n (← env.expr v) tr
 
 partial def Env.lv (env : Env) : LValue → R LValue
   | .var p n => return .var p (← env.valName p n)

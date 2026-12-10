@@ -170,7 +170,7 @@ private def rawOpName : Core.SliceOp → Option String
 
 mutual
 private partial def unsafeBlocksE : Syntax.Expr → List Syntax.Expr
-  | .call _ "unsafe" [.mk _ none b@(.block ..)] => b :: unsafeBlocksE b
+  | .call _ "unsafe" [.mk _ none b@(.block ..) _] => b :: unsafeBlocksE b
   | .unary _ _ a | .field _ a _ | .tupleField _ a _ | .tryE _ a | .unwrap _ a | .isE _ a .. =>
     unsafeBlocksE a
   | .binary _ _ l r | .index _ l r | .elvis _ l r =>

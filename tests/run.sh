@@ -324,6 +324,10 @@ tests/checks/run.sh
 inputs: tests/stack/ Clever/Flow/CallGraph.lean Clever/Backend/C.lean runtime/clever_rt.c runtime/clever_rt.mjs
 python3 tests/stack/check.py
 
+@@ abstract stack limit: `clever c --check-stack` report and exit codes (SPEC-v3 §2.5)
+inputs: tests/stack/ tests/cases/stack_limit.clvr tests/cases/err_stack_limit_chain.clvr tests/cases/err_stack_limit_zero.clvr Clever/Core/StackCost.lean
+tests/stack/check_stack.sh
+
 @@ effect inference: `clever check --effects` (SPEC-v3 §4.3)
 inputs: tests/effects/ tests/cases/
 tests/effects/check.sh
