@@ -44,6 +44,8 @@ extern uint64_t clever_fs_mtime(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_close(uint8_t *fs, uint64_t h);
 extern uint64_t clever_fs_size(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_file_size(uint8_t *fs, uint8_t *p, uint64_t n);
+extern uint64_t clever_fs_stat(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *rec, uint64_t m);
+extern uint64_t clever_fs_read_link(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *buf, uint64_t m);
 extern uint64_t clever_fs_is_dir(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_mkdir(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_remove(uint8_t *fs, uint8_t *p, uint64_t n);
@@ -247,6 +249,51 @@ static void test_symlink_sandbox(void) {
   assert(clever_fs_file_size(fs, (uint8_t *)"sym_dangling_in", 15) == CLV_FAIL);
   assert(clever_fs_file_size(fs, (uint8_t *)"sym_cyclic", 10) == CLV_FAIL);
   assert(clever_fs_file_size(fs, (uint8_t *)"no_such_file", 12) == CLV_FAIL - 1);
+
+  /* stat / read_link: the last component is a link itself (lstat, readlinkat), and no other
+   * component is ever a link, so nothing outside the root is reached or described */
+  {
+    uint8_t rec[24];
+    const char *as_links[] = { "sym_abs_file", "sym_rel_file", "sym_abs_dir", "sym_rel_dir",
+                               "sym_dangling_out", "sym_internal", "sym_cyclic" };
+    for (size_t i = 0; i < sizeof as_links / sizeof as_links[0]; i++) {
+      memset(rec, 0xA5, sizeof rec);
+      assert(clever_fs_stat(fs, (uint8_t *)as_links[i], strlen(as_links[i]), rec, 24) == 24);
+      assert(rec[0] == 3 && rec[1] == 0 && rec[2] == 0 && rec[3] == 0);
+    }
+    const char *beyond[] = { "sym_abs_dir/secret.txt", "sym_rel_dir/secret.txt",
+                             "sym_abs_dir/victim.txt", "../outside/secret.txt", "/etc/passwd",
+                             "inside.txt/x", "no_such_file", "", "a//b", "./inside.txt" };
+    for (size_t i = 0; i < sizeof beyond / sizeof beyond[0]; i++) {
+      assert(clever_fs_stat(fs, (uint8_t *)beyond[i], strlen(beyond[i]), rec, 24) == CLV_FAIL);
+      assert(clever_fs_read_link(fs, (uint8_t *)beyond[i], strlen(beyond[i]), rec, 24) == CLV_FAIL);
+    }
+    assert(clever_fs_stat(fs, (uint8_t *)"inside.txt", 10, rec, 24) == 24);
+    assert(rec[0] == 1 && ld64(rec + 8) == 7);
+    uint32_t mode;
+    memcpy(&mode, rec + 4, 4);
+    assert(mode == 0600);
+    assert(ld64(rec + 16) == clever_fs_mtime(fs, (uint8_t *)"inside.txt", 10));
+    assert(clever_fs_stat(fs, (uint8_t *)"empty_dir", 9, rec, 24) == 24 && rec[0] == 2);
+    assert(clever_fs_stat(fs, (uint8_t *)".", 1, rec, 24) == 24 && rec[0] == 2);
+    uint8_t one = 0;
+    assert(clever_fs_stat(fs, (uint8_t *)"inside.txt", 10, &one, 1) == 24 && one == 1);
+
+    char lb[600];
+    snprintf(target, sizeof target, "%s/secret.txt", outside);
+    uint64_t r = clever_fs_read_link(fs, (uint8_t *)"sym_abs_file", 12, (uint8_t *)lb, sizeof lb);
+    assert(r == strlen(target) && memcmp(lb, target, r) == 0);
+    r = clever_fs_read_link(fs, (uint8_t *)"sym_rel_dir", 11, (uint8_t *)lb, sizeof lb);
+    assert(r == 10 && memcmp(lb, "../outside", 10) == 0);
+    /* a short buffer: what fits, and the whole length */
+    memset(lb, 0, sizeof lb);
+    assert(clever_fs_read_link(fs, (uint8_t *)"sym_rel_dir", 11, (uint8_t *)lb, 3) == 10);
+    assert(memcmp(lb, "../", 3) == 0 && lb[3] == 0);
+    assert(clever_fs_read_link(fs, (uint8_t *)"sym_cyclic", 10, (uint8_t *)lb, sizeof lb) == 10);
+    assert(clever_fs_read_link(fs, (uint8_t *)"inside.txt", 10, (uint8_t *)lb, sizeof lb) == CLV_FAIL);
+    assert(clever_fs_read_link(fs, (uint8_t *)"empty_dir", 9, (uint8_t *)lb, sizeof lb) == CLV_FAIL);
+    assert(clever_fs_read_link(fs, (uint8_t *)".", 1, (uint8_t *)lb, sizeof lb) == CLV_FAIL);
+  }
 
   /* Verify outside files completely untouched and nothing created outside */
   snprintf(path, sizeof path, "%s/secret.txt", outside);

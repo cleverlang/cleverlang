@@ -2781,6 +2781,29 @@ walker, Lower and the backends are right.
     `io.args.envString(name)` (lib/std/src/io/io.clvr).
   - `main(io: Io): U8`: the value is the process's exit status (interpreter, native, wasm);
     `main(io: Io)` without a result exits 0 as before.
+- **Amended 2026-12-10 (issue #56): metadata.** So that programs need no `@symbol` libc
+  bindings with per-system struct offsets:
+  - `Fs.stat(path): FsStat?`, `data FsStat(val kind: U8, val size: U64, val mode: U32, val
+    mtime: U64)`: the entry itself, a symbolic link in the last component not followed
+    (`lstat`); `kind` is `fsKindFile` (1), `fsKindDir` (2), `fsKindLink` (3) or `fsKindOther`
+    (4), the codes of `scanRead`; `mode` the permission bits (`st_mode & 0o7777`); `mtime` as
+    `Fs.mtime`. `.` is the view's own directory. `null` when there is no such entry or the
+    path breaks §4.13's rules. Over the private host half `statInto(path, rec)` (a 24-byte
+    little-endian record, model `answerInto`).
+  - `Fs.readDir(path): Buf<Bytes>?`: the names of a directory's entries in byte order, as
+    `entry` lists them (and over it); `null` unless `stat` says directory (a link to one is
+    not followed).
+  - `Fs.readLink(path): Bytes?`: a symbolic link's target as written (read with
+    `readlinkat`, never followed or resolved), `null` for anything else; over the private
+    host half `readLinkInto(path, buf)`.
+  - `Out.isTty()`: whether the stream (descriptor 1, or 2 for `io.err`) is a terminal:
+    `term() != 0`, so no new host member; never in the model, the interpreter or wasm.
+  - The environment is `Args.env(name): Bytes?` (above; `io.args.env(b"HOME")`), not a new
+    capability: `Io` keeps its fields (each host builds that record by layout).
+  Every path is confined exactly as the other members' (§4.13: each component but the last
+  opened `O_NOFOLLOW` beneath the view), so neither member reaches or describes anything
+  outside the root; the kernel sandbox counts them as `Fs` (`clever_fs_stat`,
+  `clever_fs_read_link`).
 
 ### 4.5 No ambient authority
 
@@ -3169,6 +3192,8 @@ an ordinary model.
   | `Clock.wallNow` | `ioWall(stream, n)` | `--clock T`: `T + n` | `CLEVER_CLOCK=T`: `T + n`, else `CLOCK_REALTIME` | the same |
   | `In.read` | `ioInput` bytes | standard input | `fread` | standard input |
   | `Args.env` | `ioEnvLen`/`ioEnvByte` | only `--env NAME=VALUE` (hermetic) | `getenv` | `process.env` |
+  | `Fs.stat/readDir/readLink` (2026-12-10) | `answerInto` (`readDir` over `entry`) | in-memory tree: files 0o644, directories 0o755 and size 0, no links | `fstatat(AT_SYMLINK_NOFOLLOW)`, `readlinkat` beneath the view | `lstatSync`, `readlinkSync` |
+  | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |
   | exit status of `main(io: Io): U8` | — | exit code | `return` of `main` | `process.exitCode` |
 
@@ -4674,6 +4699,23 @@ that both Poseidon2 examples call; `tools/check_poseidon2_consts.py` compares th
 table of `Clever/Tests/LazyFieldConstants.lean` with `tests/vectors/poseidon2_constants.json`, and
 the generator is deleted. The C, wasm-c and Lean outputs of `examples/poseidon2.clvr` and
 `examples/poseidon2_lazy.clvr` are byte-identical to the generated version's.
+
+**Target queries** (amended 2026-12-10, issue #56; `Clever/Core/Platform.lean`). `targetOs():
+String` and `targetArch(): String` name the target of the build: `"darwin"` or `"linux"` and
+`"aarch64"` or `"x86_64"` for a native build (this machine's, or the `--platform` of `clever
+build`: `linux-arm64` answers `"linux"`, `"aarch64"`), `"wasm"` and `"wasm32"` for `clever
+wasm` / `wasm-c`, `"js"` and `"js"` for `clever js`. The interpreter (`clever run`, `sim`,
+`script`), the Lean model and `clever prove` answer as the native build of the machine they
+run on, so `clever run` takes the branches the executable of `clever c --exe` takes. They are
+builtins, not functions: Elab replaces each call by a `String` literal (a program's own
+declaration of the name hides the builtin), and a test of one against a literal or the other
+query (`==`, `!=`, under `!`, `&&`, `||`; not through a variable) by a `Bool` literal. An `if`
+or `when` whose condition (or arm) is such a test keeps only the branch it takes: every branch
+is elaborated and checked, only the kept one is compiled, so a program needs no run-time
+`uname()` to tell systems apart, also with `--no-opt` and `-g`. They may initialize constants.
+`tests/cases/target_query.clvr` (difftest, every target) checks that the folded tests agree
+with comparing the strings at run time; `tests/platform/run.sh` checks each target's values and
+that the C of a function with one branch per system is that system's `return` alone.
 
 ### 7.4 Macros
 

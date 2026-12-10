@@ -368,6 +368,10 @@ tests/interop/run.sh
 inputs: tests/io/ runtime/clever_io.c Clever/Prelude/io.clvr lib/std/src/io/io.clvr lib/std/src/log/log.clvr lib/std/src/path/path.clvr
 tests/io/run.sh
 
+@@ targetOs()/targetArch(): this machine's, wasm's and JS's answers, one branch compiled (SPEC-v3 §7.3)
+inputs: tests/platform/ tests/io/main.mjs Clever/Core/Platform.lean Clever/Core/Elab.lean Clever/Driver.lean
+tests/platform/run.sh
+
 @@ mapped files: every host and sanitizer build (SPEC-v3 §4.13, tests/io/mapfile.sh)
 tier: full
 inputs: tests/io/ runtime/ Clever/Prelude/io.clvr
