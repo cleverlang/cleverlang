@@ -1203,7 +1203,12 @@ every backend computes identically:
   over call paths that start at `f` and stop before the next check point, of the sum of
   `frameCost`s on the path (an `extern` costs 0). A program without recursion therefore
   checks once per export, at compile time.
-- `N` is per program (one `@limits`, as for the heap), at least 1 B and at most 64 MiB.
+- `N` is per program (one `@limits`, as for the heap), at least 1 B and at most 1 MiB (the
+  default stack). A chain is at least 32 B, so at most 32768 recursive calls fit (65536 Flow
+  calls with `requires` wrappers): the abstract check comes before the interpreter's own limit
+  of 100000 nested calls. Tested at 1 KiB, 64 KiB and 1 MiB (`tests/cases/stack_limit*`) on
+  every target; wasm and JS hosts must give the engine a call stack deep enough for it (the
+  harness runs Node with `--stack-size=50000`), as the engine's stack is the host's.
 - Costs are computed on Core **after Mono and `ParOutline`** (generic frames have no size
   before it) and before optimization (`Clever/Core/StackCost.lean`, the frontend's `stack`
   stage), so every target uses the same numbers.
@@ -1218,13 +1223,18 @@ every backend computes identically:
   `s' = s + chainCost(f)` at entry and traps `stack overflow` (an ordinary `Inst.trap`, its
   site the function) iff `s' > N`. A value needs no release on return, so inlining, tail
   calls, `Legalize` and every backend keep the check where the reference interpreter takes
-  it, on every thread. An export that the module also calls gets a copy `e$stk` with the count
-  parameter, so a call from inside continues the count. `clever run F g` of a function that
-  takes the count is an error (run an export).
+  it, on every thread. A tail call (`@musttail` included) counts like any call. An export that
+  the module also calls gets a copy `e$stk` with the count parameter, so a call from inside
+  continues the count. A function nothing in the module calls (a `test` body, a law) keeps its
+  signature and starts its own count; `clever run F g` of a function that takes the count is
+  an error (run an export). Lambdas and stored functions are direct calls and count as such.
+  A function that reaches recursion keeps its reference body on optimized C instead of its
+  `@native(g)` alternative, so C traps where the interpreter does. Callees of `requires`
+  clauses are not in the chains.
 - Not built yet (rejected with `not implemented yet: ..` under `@limits(stack = ..)`): a `par
   for` body that reaches a recursive function (a worker would start a new count; the design is
-  that workers start with the caller's `stackUsed`), and programs with tasks, actors or
-  locked classes. Drops of recursive values (`HeapEnum`) are runtime helpers outside the count.
+  that workers start with the caller's `stackUsed`), a task or `suspend` function that reaches
+  recursion, and actors or locked classes in a program with recursion. Drops of recursive values (`HeapEnum`) are runtime helpers outside the count.
 - **Real stacks must be at least as deep.** With `@limits(stack = N)` the wasm shadow stack
   (`--direct`), the JS runtime's stack memory and wasm-c's `-z stack-size=` are at least
   `8 × N + 1 MiB` (`Flow.Limits.stack`; the abstract limit is `Flow.Limits.abstractStack`).
@@ -1233,12 +1243,13 @@ every backend computes identically:
   A real stack overflow before the abstract one is a bug (`ERROR`).
 - `clever c --check-stack F` prints one line per check point: kind (`export`, `recursive`,
   `recursive export`), `frameCost`, `chainCost` and the deepest chain, `ok` or `EXCEEDS the
-  limit by K B` for exports, and exits 1 if an export exceeds `N` (0 otherwise; with no
-  `@limits(stack = ..)` it prints the costs and exits 0). It checks the program without its
-  stack limit, so the report is printed where `clever check` fails. The trust-report half
+  limit by K B` for exports, and exits 1 if an export exceeds `N` or the program has a shape
+  not built yet (0 otherwise; with no `@limits(stack = ..)` it prints the costs and exits 0).
+  It checks the program without the export check, so the report is printed where `clever
+  check` fails. The trust-report half
   (compiling with `-fstack-usage` and comparing the real frames along each abstract chain with
-  the real stack) is not built. Tests: `tests/cases/stack_limit`, `err_stack_limit_*`,
-  `tests/stack/check_stack.sh`.
+  the real stack) is not built. Tests: `tests/cases/stack_limit*`, `err_stack_limit_*`,
+  `tests/stack/check_stack.sh` (with `limit_tests.clvr`, `limit_main.clvr`).
 - **Lean model**: resources are not modelled (a law says nothing about runs that trap
   `out of memory` or `stack overflow`). `tools/difftest.py` reports the lean target as
   `skip: resource trap` when the interpreter's result is one of these traps.

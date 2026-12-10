@@ -21,8 +21,9 @@ s' = s + chainCost(f);  if (s' >u N) trap stackOverflow;  ... calls pass s' ...
 A value needs no release on return, so tail calls, inlining, `Legalize` and every backend
 keep the check where the reference interpreter takes it, and threads share nothing.
 
-Entries keep their signatures: an `export` starts at its own chain, which `Core.StackCost`
-proved to be at most `N`. An export that is also called inside the module gets a copy
+Entries keep their signatures: an `export` (or `main`) starts at its own chain, which
+`Core.StackCost` proved to be at most `N`; a function nothing in the module calls (a `test`
+body, a law) starts at its chain if it is a check point, else at 0. An export that is also called inside the module gets a copy
 `f$stk` with the count parameter, and the module's calls go to the copy, so the count
 continues across them. `par` thunks, task bodies and the runtime's helpers are rejected by
 `Core.StackCost.run` when they can reach a recursive check point; this pass checks again.
@@ -104,7 +105,9 @@ def run (m : Module) (limit : Nat) (points : Std.HashMap String Point) : Except 
     (directCallees f.body).foldl (·.insert ·) s) {}
   let copied : Std.HashSet String := reach.fold (fun s n =>
     if isExport n && called.contains n then s.insert n else s) {}
-  let counted (n : String) : Bool := reach.contains n && !isExport n
+  -- a function nothing in the module calls (a `test` body, a law, one `clever run` names)
+  -- keeps its signature too and starts its own count
+  let counted (n : String) : Bool := reach.contains n && !isExport n && called.contains n
   let target (c : String) : Option String :=
     if copied.contains c then some (c ++ copySuffix)
     else if counted c then some c else none
@@ -147,7 +150,7 @@ def run (m : Module) (limit : Nat) (points : Std.HashMap String Point) : Except 
             if pt.cost > limit then
               throw s!"stack limit exceeded: `{base}` needs {pt.cost} B of stack, the limit is {limit} B (SPEC-v3 §2.5)"
             pure (Operand.imm .w64 pt.cost)
-          | none => throw s!"not implemented yet: `@limits(stack = ..)`: `{g.name}` reaches a recursive function but is called from outside the module (SPEC-v3 §2.5)"
+          | none => pure (Operand.imm .w64 0)
       let body := mapCalls (fun c as => (target c).map fun c' => (c', as ++ [cur])) g.body
       funcs := funcs ++ [{ g with params, locals, body := pre ++ body }]
   return { m with funcs, sites }

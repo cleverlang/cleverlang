@@ -162,18 +162,16 @@ def reaching (g : Graph) : Std.HashSet String := Id.run do
 def showPath (path : List String) : String :=
   " -> ".intercalate (path.map ParOutline.displayName)
 
-/-- SPEC-v3 §2.5 with `@limits(stack = N)`: the check points and their costs, the static check
-of every export's chain against `N`, and the shapes not built yet. Without a stack limit the
-program is returned unchanged. -/
-def run (p : Program) : Except String Program := do
-  let some limit := p.stackLimit | return p
-  let g := graph p
-  -- what the instrumentation does not reach yet: the stack count would start again at 0
-  if p.funcs.any (·.isSuspend) ||
+/-- The shapes of a program with `@limits(stack = ..)` the instrumentation does not reach
+yet, where the stack count would start again at 0: a task body that reaches recursion, the
+bodies of actors and locked classes (made in Flow, after this graph) in a program with
+recursion, and a `par for` body that reaches recursion. -/
+def unsupported (p : Program) (g : Graph) (reach : Std.HashSet String) : Except String Unit := do
+  if let some f := p.funcs.find? (fun f => f.isSuspend && reach.contains f.name) then
+    throw (f.pos.errorAt s!"not implemented yet: `@limits(stack = ..)` where the task or `suspend` function `{ParOutline.displayName f.name}` reaches a recursive function (SPEC-v3 §2.5)")
+  if !g.recursive.isEmpty &&
       p.datas.any (fun d => d.name.startsWith "Locked$" || d.name.startsWith "ActorRef$") then
-    let pos := ((p.funcs.find? (·.isSuspend)).map (·.pos)).getD {}
-    throw (pos.errorAt "not implemented yet: `@limits(stack = ..)` in a program with tasks, actors or locked classes (SPEC-v3 §2.5)")
-  let reach := reaching g
+    throw ((((p.funcs.head?).map (fun (f : Func) => f.pos)).getD {}).errorAt "not implemented yet: `@limits(stack = ..)` in a program with recursion and actors or locked classes (SPEC-v3 §2.5)")
   for f in p.funcs do
     if ParOutline.isParName f.name && reach.contains f.name then
       let r := (g.recursive.toList.find? fun r => (g.succ.getD f.name []).contains r ||
@@ -181,15 +179,31 @@ def run (p : Program) : Except String Program := do
       let owner := ParOutline.displayName ((f.name.splitOn ParOutline.parMark).headD f.name)
       let what := if r.isEmpty then "reaches a recursive function" else s!"calls the recursive `{ParOutline.displayName r}`"
       throw (f.pos.errorAt s!"not implemented yet: `@limits(stack = ..)` where a `par for` body of `{owner}` {what} (a worker would start a new stack count; SPEC-v3 §2.5)")
+
+/-- SPEC-v3 §2.5 with `@limits(stack = N)`: the check points and their costs, the static check
+of every export's chain against `N`, and the shapes not built yet. Without a stack limit the
+program is returned unchanged. -/
+def run (p : Program) : Except String Program := do
+  let some limit := p.stackLimit | return p
+  let g := graph p
+  let reach := reaching g
+  unsupported p g reach
   let points := analyze p
   for sp in points do
     if sp.isExport && sp.chain > limit then
       throw (sp.pos.errorAt s!"stack limit exceeded: `{sp.name}` needs {sp.chain} B of stack, the limit is {limit} B (`@limits(stack = ..)`, SPEC-v3 §2.5); the deepest call chain: {showPath sp.path}")
-  return { p with stackPoints := points }
+  -- `@native(g)` replaces calls on optimized C only (`Native.apply`, before Lower): a function
+  -- that reaches recursion keeps its reference body, so C traps where the interpreter does
+  let funcs := p.funcs.map fun f =>
+    if f.native.isSome && reach.contains f.name then { f with native := none } else f
+  return { p with stackPoints := points, funcs }
 
 /-- `clever c --check-stack` (SPEC-v3 §2.5): one line per check point, and whether every
 export's chain is within `limit`. -/
-def report (p : Program) (limit : Option Nat) : List String × Bool := Id.run do
+def report (p : Program) (limit : Option Nat) : Except String (List String × Bool) := do
+  if limit.isSome then
+    let g := graph p
+    unsupported p g (reaching g)
   let points := analyze p
   let mut lines : List String := [match limit with
     | some n => s!"stack limit: {n} B (@limits(stack = ..))"
@@ -205,6 +219,6 @@ def report (p : Program) (limit : Option Nat) : List String × Bool := Id.run do
       else if sp.recursive then "  (checked at every call: stackUsed + chain ≤ limit)"
       else if limit.isSome then "  ok" else ""
     lines := lines ++ [s!"{kind} {ParOutline.displayName sp.name}: frame {sp.frame} B, chain {sp.chain} B: {showPath sp.path}{verdict}"]
-  return (lines, ok)
+  pure (lines, ok)
 
 end Clever.Core.StackCost

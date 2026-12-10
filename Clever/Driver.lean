@@ -783,13 +783,13 @@ def stackReport (src : String) : Except String (List String × Bool) :=
     for d in ast.decls do
       if let Syntax.Decl.limits p _ (some n) := d then
         unless 0 < n && n ≤ Core.StackPoint.maxLimit do
-          throw (p.errorAt s!"the stack limit must be at least 1 B and at most 64 MiB, got {n} B")
+          throw (p.errorAt s!"the stack limit must be at least 1 B and at most 1 MiB, got {n} B")
         limit := some n
     let ast := { ast with decls := ast.decls.map fun d => match d with
       | Syntax.Decl.limits p h _ => Syntax.Decl.limits p h none
       | d => d }
     let core ← sealPackages src (← checkAst ast) r?
-    pure (Core.StackCost.report core limit)).mapError (Pkg.relocate src)
+    Core.StackCost.report core limit).mapError (Pkg.relocate src)
 
 /-- A compiled module with what the trust report needs (SPEC-v1 §12): the assumptions
 Lower emitted, the proven `ensures` conjuncts it could not use, and every trap site the

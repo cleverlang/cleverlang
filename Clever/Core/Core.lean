@@ -896,9 +896,11 @@ structure StackPoint where
   recursive : Bool := false
   deriving Repr, BEq, Inhabited
 
-/-- The largest `@limits(stack = ..)`: 64 MiB, so the real stacks of 8 × the limit + 1 MiB
-(SPEC-v3 §2.5) fit a 32-bit target. -/
-def StackPoint.maxLimit : Nat := 64 * 1024 * 1024
+/-- The largest `@limits(stack = ..)`: 1 MiB, the default stack (SPEC-v3 §2.5). A chain is at
+least 32 B, so an abstract stack this deep has at most 32768 recursive calls (65536 Flow
+calls with `requires` wrappers): the abstract check comes before the interpreter's limit of
+100000 nested calls, and the real stacks of 8 × the limit + 1 MiB stay small. -/
+def StackPoint.maxLimit : Nat := 1024 * 1024
 
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/

@@ -35,4 +35,17 @@ set +e; "$C" c --check-stack tests/cases/err_stack_limit_zero.clvr > /dev/null 2
 [ "$code" = 1 ] || { echo "check-stack: err_stack_limit_zero.clvr exited $code, want 1"; exit 1; }
 set +e; "$C" wasm --check-stack tests/cases/stack_limit.clvr -o out/x.wasm > /dev/null 2>&1; code=$?; set -e
 [ "$code" = 2 ] || { echo "check-stack: clever wasm --check-stack exited $code, want 2"; exit 1; }
-echo "check-stack: report, exit codes 0 / 1 / 2 ok"
+# a shape that is not built yet fails the report as it fails `clever check`
+set +e; "$C" c --check-stack tests/cases/err_stack_limit_par.clvr > /dev/null 2> out/check_stack_nyi.txt; code=$?; set -e
+[ "$code" = 1 ] || { echo "check-stack: err_stack_limit_par.clvr exited $code, want 1"; exit 1; }
+grep -q "not implemented yet" out/check_stack_nyi.txt || { echo "check-stack: no NYI message"; cat out/check_stack_nyi.txt; exit 1; }
+
+# `test` bodies and laws are entries of their own
+"$C" test tests/stack/limit_tests.clvr > out/check_stack_test.txt || { echo "clever test under @limits(stack) failed"; cat out/check_stack_test.txt; exit 1; }
+grep -q '0 failed' out/check_stack_test.txt || { cat out/check_stack_test.txt; exit 1; }
+# `main(io: Io)` is an entry and a check point
+got=$(printf abc | "$C" run tests/stack/limit_main.clvr main)
+[ "$got" = small ] || { echo "limit_main abc: got '$got', want small"; exit 1; }
+set +e; got=$(printf abcdefghijklmnopqrst | "$C" run tests/stack/limit_main.clvr main 2>&1); code=$?; set -e
+[ "$code" = 3 ] && [ "$got" = "trap: stack overflow" ] || { echo "limit_main 20 bytes: got '$got' ($code), want the trap"; exit 1; }
+echo "check-stack: report, exit codes 0 / 1 / 2, NYI, tests, laws and main ok"

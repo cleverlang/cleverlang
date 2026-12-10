@@ -9359,7 +9359,7 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
           heapLimit := some h
         if let some n := st then
           unless 0 < n && n ≤ StackPoint.maxLimit do
-            throwAt p s!"the stack limit must be at least 1 B and at most 64 MiB, got {n} B"
+            throwAt p s!"the stack limit must be at least 1 B and at most 1 MiB, got {n} B"
           stackLimit := some n
     -- `@budget` (SPEC-v3 §6.7): checked after linking (`Cli.Trust.checkBudget`)
     let mut codeBudget : Option Nat := none
