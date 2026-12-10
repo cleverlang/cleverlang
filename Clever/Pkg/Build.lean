@@ -219,6 +219,9 @@ structure Request where
   useCache : Bool := true
   split : Bool := true
   maxFnsPerUnit : Nat := 32
+  /-- Cut a large group into units of consecutive functions instead of hash buckets
+  (`--unit-order`, `Backend.C.emitCSplitPlan`). -/
+  unitOrder : Bool := false
   optimize : Bool := true
   proven : List (String × Nat × String) := []
   opts : Flow.Optimize.Options := {}
@@ -367,7 +370,7 @@ def build (rq : Request) : IO Result := do
   for l in rq.links do
     linkKey := linkKey ++ l.toString ++ " " ++ Hash.Fast.hexBytes (← IO.FS.readBinFile l) ++ "\n"
   let wholeKey ← phase timing "whole-build key" <| IO.lazyPure fun _ => Hash.Fast.hexStr ("clever-build v1\n" ++ cid ++ "\n" ++ ccid ++ "\n" ++
-    reprStr rq.profile ++ s!"\nlto={lto} kind={reprStr rq.kind} split={rq.split}/{rq.maxFnsPerUnit} opt={rq.optimize}\n" ++
+    reprStr rq.profile ++ s!"\nlto={lto} kind={reprStr rq.kind} split={rq.split}/{rq.maxFnsPerUnit}/{rq.unitOrder} opt={rq.optimize}\n" ++
     Flow.Cache.optionsText opts ++ s!"\ncaps={host.caps} fs={host.freestanding} z={host.zeroize} dit={host.dit} sb={host.sandbox}\n" ++ reprStr rq.proven ++ "\n" ++
     linkKey ++ rq.extraKey ++ "\n" ++ Hash.Fast.hexStr rq.src)
   let artifactName := (rq.out.fileName.getD "out")
@@ -472,7 +475,7 @@ def build (rq : Request) : IO Result := do
   -- 3. the C units: printed a batch at a time (in parallel), each written to `work` (when its
   -- object is not cached) and dropped, so the program's C is never all in memory
   let plan ← phase timing "emit C (plan)" (IO.lazyPure fun _ =>
-    if rq.split then Backend.C.emitCSplitPlan .native m host rq.maxFnsPerUnit else .error "single")
+    if rq.split then Backend.C.emitCSplitPlan .native m host rq.maxFnsPerUnit rq.unitOrder else .error "single")
   let (plan?, after, shared, needsRt, singleTU) ← match plan with
     | .ok s =>
       let mainProto := (s.exportProtos.lookup "clever_main")

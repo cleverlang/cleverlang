@@ -79,6 +79,16 @@ structure Opts where
   noCache : Bool := false
   /-- `--jobs N`: parallel C compilations (default: the CPU count). -/
   jobs : Nat := 0
+  /-- `--unit-fns N` (with `--split-units`): at most about N functions per C unit (default 32). -/
+  unitFns : Nat := 32
+  /-- `--unit-order` (with `--split-units`): a large module is cut into units of consecutive
+  functions (source order) instead of buckets by a hash of the name: callers and callees
+  written next to each other share a unit, where the C compiler can inline them; an edit
+  moves the cut points after it (more units are recompiled). -/
+  unitOrder : Bool := false
+  /-- `--cc-opt L` (with `--split-units` and no profile flag): the C compiler's optimization
+  level `-OL` instead of `-O2` (`0`..`3`, `s`, `z`). -/
+  ccOpt : Option String := none
   /-- `--dev`, `--release`, `--asan`: the build profile of the incremental build. -/
   profile : Option String := none
   /-- `--platform P` (with `--exe`): build the executable for another machine (`Cross`). -/
@@ -123,6 +133,9 @@ where
     | "--cache" :: rest, pos, o => go rest pos { o with cache := true }
     | "--no-cache" :: rest, pos, o => go rest pos { o with noCache := true }
     | "--jobs" :: n :: rest, pos, o => go rest pos { o with jobs := (Driver.parseNat? n).getD o.jobs }
+    | "--unit-fns" :: n :: rest, pos, o => go rest pos { o with unitFns := (Driver.parseNat? n).getD o.unitFns }
+    | "--unit-order" :: rest, pos, o => go rest pos { o with unitOrder := true }
+    | "--cc-opt" :: l :: rest, pos, o => go rest pos { o with ccOpt := some l }
     | "--dev" :: rest, pos, o => go rest pos { o with profile := some "dev" }
     | "--release" :: rest, pos, o => go rest pos { o with profile := some "release" }
     | "--asan" :: rest, pos, o => go rest pos { o with profile := some "asan" }

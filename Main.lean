@@ -400,11 +400,15 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
 /-- `clever c F --exe --split-units` / `--cache` / `--dev|--release|--asan`: the executable built
 by `Pkg.Build` (split C units compiled in parallel, the whole-build, Flow and object caches).
 A profile flag implies split units; `--cache` alone keeps one C unit. Without a profile flag
-the C compiler flags are those of `cmdExe` (`-O2`). -/
+the C compiler flags are those of `cmdExe` (`-O2`). `--unit-fns N` sets how many functions a
+unit holds (default 32); `--unit-order` cuts a large module into runs of consecutive functions
+instead of hash buckets, so that the C compiler can inline between neighbours; `--cc-opt L`
+compiles the units with `-OL`. -/
 def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
     (noabort verify split noCache : Bool) (jobs : Nat) (profile : Option String)
-    (_tv : String) (tvGiven : Bool) (platform : Option String := none) : IO UInt32 :=
+    (_tv : String) (tvGiven : Bool) (platform : Option String := none) (unitFns : Nat := 32)
+    (unitOrder : Bool := false) (ccOpt : Option String := none) : IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
     if let some pl := platform then
@@ -413,7 +417,10 @@ def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (m
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
-    let base : Pkg.Build.Profile := { name := "exe", opt := "-O2" }
+    if let some l := ccOpt then
+      unless ["0", "1", "2", "3", "s", "z"].contains l do
+        IO.eprintln s!"clever c: --cc-opt {l}: expected 0, 1, 2, 3, s or z"; return 2
+    let base : Pkg.Build.Profile := { name := "exe", opt := "-O" ++ ccOpt.getD "2" }
     let prof ← match profile with
       | none => pure base
       | some n => match Pkg.Build.builtinProfile n with
@@ -425,6 +432,7 @@ def cmdExeIncremental (file : String) (out : Option String) (optimize : Bool) (m
     let rq : Pkg.Build.Request := {
       name := file, src := src, out := p, profile := prof, jobs := jobs,
       useCache := !noCache, split := split, optimize := optimize, proven := proven, opts := opts,
+      maxFnsPerUnit := unitFns, unitOrder := unitOrder,
       host := { host with debugFile := none }, links := links.map System.FilePath.mk,
       extraKey := s!"clever c --exe {file}", platform := platform }
     try
@@ -531,7 +539,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     if o.exe && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
-        o.platform
+        o.platform o.unitFns o.unitOrder o.ccOpt
     else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with

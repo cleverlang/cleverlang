@@ -2890,7 +2890,9 @@ compile in parallel and are cached one by one (`Clever/Pkg/Build.lean`):
 * `dataC` — every data segment, named by a hash of its contents (`clv_d_<hash8>_<name>`).
 * units — the functions, grouped by the package their name comes from (`pkg::...`; the root
   package's own names form `main`, compiler-made `clv$...` names `rt_fns`), large packages
-  sharded into `2^k` buckets by a hash of the function name, and every function of more than
+  sharded into `2^k` buckets by a hash of the function name (with `--unit-order`: into runs of
+  consecutive functions, so that callers and callees written together share a unit and the C
+  compiler can inline across them), and every function of more than
   `giantInsts` Flow instructions in a unit of its own. Each unit declares only what it
   uses: the prototypes of its callees, the data segments and imports it reads, its own
   multi-result structs, primitives and vector types; functions that are always inlined
@@ -2974,7 +2976,7 @@ structure SplitPlan where
 
 /-- `emitCSplitWith` up to its function units (`SplitPlan`). -/
 def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
-    (maxFnsPerUnit : Nat := 32) : Except String SplitPlan := do
+    (maxFnsPerUnit : Nat := 32) (unitOrder : Bool := false) : Except String SplitPlan := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if wasm then throw "split units: the wasm32 dialect is one unit"
@@ -3154,6 +3156,12 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     let fs := byGroup.getD g #[]
     let mut b := 1
     while fs.size > b * (max maxFnsPerUnit 1) do b := b * 2
+    if unitOrder && b > 1 then
+      -- consecutive runs of `maxFnsPerUnit` functions (`--unit-order`)
+      let per := max maxFnsPerUnit 1
+      for i in [0:fs.size] do
+        unitOf := unitOf.insert fs[i]!.name s!"{g}_o{i / per}"
+    else
     for f in fs do
       let k := if b == 1 then 0 else ((Hash.Fast.lanes f.name.toUTF8).1.toNat % b)
       unitOf := unitOf.insert f.name (if b == 1 then g else s!"{g}_{k}")

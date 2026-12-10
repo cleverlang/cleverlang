@@ -10,7 +10,7 @@
 #      package whose types stay private coexist (distinct symbols, each caller sees its own);
 #      two versions whose type is in a public API fail with both hashes, the requesters and an
 #      `[override]` snippet, and adding that snippet makes the build pass;
-#   4. split units: --dev, --release and --asan builds of tests/buildsys/equiv (heap, recursion
+#   4. split units: --dev, --release, --asan and --unit-order builds of tests/buildsys/equiv (heap, recursion
 #      with stack checks, `par for`, data) and of tests/io programs print exactly what the
 #      single-unit build prints, with the same exit code;
 #   5. cache soundness: a --no-cache build and a cached build write byte-identical C units,
@@ -101,9 +101,9 @@ for f in $progs; do
   stem=$(basename "$f" .clvr)
   "$C" c "$f" --exe -o "$T/$stem.one" > /dev/null 2>&1 || { bad "split: $f single unit"; continue; }
   set +e; want=$("$T/$stem.one" < /dev/null 2>&1); wcode=$?; set -e
-  for prof in --dev --release --asan; do
-    "$C" c "$f" --exe --split-units $prof -o "$T/$stem$prof" > "$T/s.log" 2>&1 || { bad "split: $f $prof"; cat "$T/s.log"; continue; }
-    set +e; got=$("$T/$stem$prof" < /dev/null 2>&1); gcode=$?; set -e
+  for prof in --dev --release --asan "--dev --unit-fns 2 --unit-order"; do
+    "$C" c "$f" --exe --split-units $prof -o "$T/$stem${prof// /}" > "$T/s.log" 2>&1 || { bad "split: $f $prof"; cat "$T/s.log"; continue; }
+    set +e; got=$("$T/$stem${prof// /}" < /dev/null 2>&1); gcode=$?; set -e
     [[ "$got" == "$want" && $gcode == $wcode ]] || bad "split: $f $prof printed/exit differ (exit $gcode vs $wcode)"
     n=$((n + 1))
   done
@@ -111,7 +111,7 @@ for f in $progs; do
   set +e; got=$("$T/$stem.cache" < /dev/null 2>&1); gcode=$?; set -e
   [[ "$got" == "$want" && $gcode == $wcode ]] || bad "split: $f --cache differs"
 done
-ok "split units: $n builds (--dev, --release, --asan) agree with the single unit, ASan+UBSan clean"
+ok "split units: $n builds (--dev, --release, --asan, --unit-order) agree with the single unit, ASan+UBSan clean"
 # locals only ever copied into each other stay integers (no `clv_f64` in a unit without floats)
 f=tests/buildsys/copies/copies.clvr
 "$C" c "$f" --no-opt -o "$T/copies.c" > /dev/null 2>&1 && ! grep -q 'clv_f64' "$T/copies.c" \

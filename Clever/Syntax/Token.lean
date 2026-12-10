@@ -1,3 +1,4 @@
+import Std.Data.HashSet
 /-!
 # Clever.Syntax.Token — source positions and lexical tokens
 
@@ -149,7 +150,11 @@ def editDistance (a b : String) : Nat := Id.run do
 /-- The candidate closest to `n`, if one is close enough to be a likely misspelling: equal
 ignoring case, or within an edit distance of a third of the name's length (at least 1). -/
 def closest? (n : String) (cands : List String) : Option String :=
-  let cands := cands.eraseDups.filter (· != n)
+  -- duplicates out in one pass (`List.eraseDups` is quadratic: an unknown name in a program
+  -- of 40k functions spent minutes here), the first occurrence kept
+  let cands := (cands.foldl (fun (seen, acc) c =>
+      if c == n || seen.contains c then (seen, acc) else (seen.insert c, c :: acc))
+    ((∅ : Std.HashSet String), ([] : List String))).2.reverse
   match cands.find? (·.toLower == n.toLower) with
   | some c => some c
   | none =>
