@@ -20,12 +20,13 @@ fail() { echo "debug: $*"; exit 1; }
 grep -q "^#line 6 \".*sum.clvr\"$" "$out/sum.c" || fail "no #line 6 in the C of clever c -g"
 echo "ok   clever c -g: #line directives"
 
-# an expression body and a block's tail value have their own lines: the overflow check of
-# `sq` is under `#line 4`, the division-by-zero trap of `ratio`'s tail under `#line 8`
+# an expression body and a block's tail value have their own lines: the overflow checks of
+# `sq`, of the `val` in `ratio` and of `narrow` are under `#line 5`, `8` and `12`, the
+# division trap of `ratio`'s tail under `#line 9`
 "$C" c -g tests/debug/expr.clvr -o "$out/expr.c"
-trapline() { awk -v r="$1" '/^#line /{l=$2} index($0, r) && /__builtin_trap|clv_trap/{print l; exit}' "$out/expr.c"; }
-[[ $(trapline "overflow") == 4 ]] || fail "the overflow trap of sq is not at expr.clvr:4 ($(trapline overflow))"
-[[ $(trapline "division by zero") == 8 ]] || fail "the division trap of ratio is not at expr.clvr:8 ($(trapline "division by zero"))"
+traplines() { awk -v r="$1" '/^#line /{l=$2} index($0, r) && /__builtin_trap/{printf "%s ", l}' "$out/expr.c"; }
+[[ $(traplines "/* overflow */") == "5 8 12 " ]] || fail "the overflow traps of expr.clvr are at '$(traplines "/* overflow */")', want '5 8 12 '"
+[[ $(traplines "/* division by zero */") == "9 " ]] || fail "the division trap of expr.clvr is at '$(traplines "/* division by zero */")', want '9 '"
 echo "ok   clever c -g: #line for expression bodies and tail values"
 
 "$C" c -g tests/debug/sum.clvr --exe -o "$out/sum"

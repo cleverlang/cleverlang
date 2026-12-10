@@ -304,6 +304,10 @@ function clvIsStackExhaustion(e) {
   return e instanceof RangeError && /call stack size/i.test(String(e.message));
 }
 
+/** The worker module's specifier, in a variable so that a bundler for the web does not try
+ * to resolve it (the script entry runs only under node). */
+const clvWorkerThreads = "node:worker_threads";
+
 /** Thread stack of a script run (SPEC-v3 §11.7: 10^4-deep recursion needs more than node's
  * default of about 1 MB). */
 const clvScriptStackMb = 60;
@@ -313,7 +317,7 @@ const clvScriptStackMb = 60;
  * runs the call). Where no worker can be started, the call runs on this thread. */
 async function clvRunScript(instantiate, sigs, url, argv, ioMain = false) {
   let wt;
-  try { wt = await import("node:worker_threads"); } catch { wt = undefined; }
+  try { wt = await import(clvWorkerThreads); } catch { wt = undefined; }
   if (wt !== undefined && !wt.isMainThread && wt.workerData?.clvScript) {
     wt.parentPort.postMessage(clvRunMain(instantiate, sigs, wt.workerData.argv, ioMain));
     return;

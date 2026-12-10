@@ -40,7 +40,7 @@ open Clever.Flow
 
 /-- The runtime (`runtime/clever_rt.mjs`): its module-level part and its instance part.
 Lake does not track `include_str`: after editing the runtime, rebuild this file (any edit
-here, or `lake build` after removing its `.olean`; rev 6: `node f.mjs` runs on a 60 MB worker stack). -/
+here, or `lake build` after removing its `.olean`; rev 7: `node f.mjs` runs on a 60 MB worker stack). -/
 def runtimeText : String := include_str "../../runtime/clever_rt.mjs"
 
 def runtimeParts : String × String :=
@@ -626,7 +626,7 @@ def emitJs (m : Module) (api : List ApiSig := []) (ioMain : Bool := false) :
   out := out.push "    (import.meta.filename !== undefined && import.meta.filename === process.argv?.[1]))) {"
   out := out.push s!"  clvRunScript(instantiate, clvSigs, import.meta.url, process.argv.slice(2), {ioMain});"
   out := out.push "} else if (typeof process === \"object\" && process.versions?.node !== undefined) {"
-  out := out.push "  import(\"node:worker_threads\").then((wt) => {"
+  out := out.push "  import(clvWorkerThreads).then((wt) => {"
   out := out.push "    if (!wt.isMainThread && wt.workerData?.clvScript)"
   out := out.push s!"      clvRunScript(instantiate, clvSigs, import.meta.url, wt.workerData.argv, {ioMain});"
   out := out.push "  }, () => {});"
