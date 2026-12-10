@@ -39,7 +39,9 @@ Owner: `packages`.
     clever update DEP --to PATH [--dir DIR] [--review] [--accept]
         the dependency DEP replaced by the package at PATH: print every change of the
         surface (signatures, contracts, laws and their status, externs, capabilities,
-        intrinsics) and, with --review, re-prove the new version's laws with `clever prove`.
+        intrinsics) and, with --review, re-prove the new version's laws with `clever prove`
+        (the lock records a law with a proof clause as `claimed`, never `proven`: only the
+        prover checks it; --accept is refused when a re-proof fails).
         --accept writes the lock and points DEP in DIR/clever.toml at PATH (with its hash).
 
 Hermetic (§8.5): a build reads the package, its dependencies' directories or the store, and

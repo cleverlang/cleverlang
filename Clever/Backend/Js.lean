@@ -40,7 +40,7 @@ open Clever.Flow
 
 /-- The runtime (`runtime/clever_rt.mjs`): its module-level part and its instance part.
 Lake does not track `include_str`: after editing the runtime, rebuild this file (any edit
-here, or `lake build` after removing its `.olean`; rev 4: an exhausted stack is the trap `stack overflow`). -/
+here, or `lake build` after removing its `.olean`; rev 7: `node f.mjs` runs on a 60 MB worker stack). -/
 def runtimeText : String := include_str "../../runtime/clever_rt.mjs"
 
 def runtimeParts : String × String :=
@@ -537,7 +537,8 @@ def layout (m : Module) : Layout := Id.run do
 
 /-- Print a module legalized for `Target.w32` as an ES module (see the module doc); `api`:
 the exports of the typed API (`apiSigs`). -/
-def emitJs (m : Module) (api : List ApiSig := []) : Except String String := do
+def emitJs (m : Module) (api : List ApiSig := []) (ioMain : Bool := false) :
+    Except String String := do
   if m.target != some .w32 then throw "JS backend: module not legalized for target w32"
   let m := Backend.C.dropUnreachable m
   let lay := layout m
@@ -619,9 +620,16 @@ def emitJs (m : Module) (api : List ApiSig := []) : Except String String := do
   let api := api.filter fun sig => seen.contains sig.name
   out := out.push ""
   out := out.push (scriptSigs api)
+  -- run on a worker thread with a 60 MB stack (`clvRunScript`), which loads this module
+  -- again: there the module is not the main entry, and `workerData` says to run the call
   out := out.push "if (typeof process === \"object\" && (import.meta.main ??"
   out := out.push "    (import.meta.filename !== undefined && import.meta.filename === process.argv?.[1]))) {"
-  out := out.push "  process.exitCode = clvRunMain(instantiate, clvSigs, process.argv.slice(2));"
+  out := out.push s!"  clvRunScript(instantiate, clvSigs, import.meta.url, process.argv.slice(2), {ioMain});"
+  out := out.push "} else if (typeof process === \"object\" && process.versions?.node !== undefined) {"
+  out := out.push "  import(clvWorkerThreads).then((wt) => {"
+  out := out.push "    if (!wt.isMainThread && wt.workerData?.clvScript)"
+  out := out.push s!"      clvRunScript(instantiate, clvSigs, import.meta.url, wt.workerData.argv, {ioMain});"
+  out := out.push "  }, () => {});"
   out := out.push "}"
   pure ("\n".intercalate out.toList ++ "\n")
 

@@ -883,7 +883,11 @@ class Runner:
                 "calls": [[fn, sigs[fn].native_args(a)] for fn, a, _ in calls]}
         sfile = os.path.join(self.out, name + tag + "_wasm.json")
         json.dump(spec, open(sfile, "w"))
-        code, so, se = sh([self.o.node, os.path.join(TOOLS, "wasm_run.mjs"), sfile],
+        # the engine's call stack is the host's (SPEC-v3 §2.5): as for JS, a 60 MB thread stack
+        # where the hard limit allows it, so `@limits(stack = 1 MiB)` recursions end at the
+        # module's abstract check, not at V8's default limit
+        code, so, se = sh(["bash", "-c", 'if ulimit -s 60000 2>/dev/null; then exec "$0" --stack-size=50000 "$@"; '
+                           'else exec "$0" "$@"; fi', self.o.node, os.path.join(TOOLS, "wasm_run.mjs"), sfile],
                           timeout=self.o.timeout * max(1, len(calls) // 10))
         if code != 0 and not so:
             return cell.err(f"node: {short(se)}")

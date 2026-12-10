@@ -1,7 +1,8 @@
 # Gate 0: metatheory of the fragments and of acceleration
 
 A record of the 2026-11 check. `DESIGN.md` and `ROADMAP.md`, cited below by section, were merged
-into [docs/VISION.md](../VISION.md) on 2026-12-03; the originals are in git at `c8cbad41`.
+into [docs/VISION.md](../VISION.md) on 2026-12-03; the originals are in git at
+`c8cbad41:docs/vision/DESIGN.md` and `c8cbad41:docs/vision/ROADMAP.md`.
 
 ROADMAP Gate 0 asks for two checks before anything depends on them:
 
