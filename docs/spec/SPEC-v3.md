@@ -9413,7 +9413,10 @@ type a `Buf` holds (§2.13: records, `String`, `Bytes`, buffers).
   and removals at any size do not resize (`std_hashmap.shrink` counts 0 resizes in 1000
   alternations). The work is amortized: at most 2/5 of an item rehashed per removal.
   `clear` keeps the table; `retain` does not shrink (it needs no `K: Hash`), the next
-  removal does; a removal may give back a `reserve`.
+  removal does; a removal may give back a `reserve`. Since a removal may move the items, a
+  cursor slot (`nextFull`, `keyAt`, `valueAt`) is valid until the next `set` or `remove`
+  (before, a removal kept every other item in its slot; no caller in this repository
+  removes while walking a cursor).
 - **Model.** The logical meaning of a `HashMap<K, V>` is the finite map `Clever.Model.Map`
   denotes (the same as `Map`'s, §17.1): `hmAgrees(m, r)` relates a table to a `Map`.
 
@@ -9465,11 +9468,20 @@ not finish in 80 minutes. `tests/std/run.sh` runs the tested laws and checks wit
 `tests/models/expects/hashing.py`, which holds the reference vectors and an independent
 SipHash and fold model checked against them): both SipHash vectors tables, the streaming
 hasher fed a byte, a word and the rest, the byte stream of every impl, derived records and
-enums, the fold hash, the finalizer and its inverse. `tests/cases/std_hashmap` (38 calls
+enums, the fold hash, the finalizer and its inverse. `tests/cases/std_hashmap` (46 calls
 against Python's `dict` and `set`): random churn under each hasher (up to 5,000 operations),
 a key type with a constant hash (every key collides), growth across resizes (up to 5,000
 keys: length, capacity, slots), `String` keys and values, `Bytes` keys under SipHash, record
 keys with `Buf` values, set churn, the surface, and the whole-table laws on chosen inputs.
+
+**16-slot groups and shrinking** (2026-12-10, Apple M5 Max, load 10–12, `bench/hashmap`'s
+driver built against main `a48eafac` and against this layout, 7 alternating rounds, best of
+3 per process; after/before, FoldHasher / SipHash): insert 0.82 / 0.91 at 10^5, 0.88 / 0.98
+at 10^6; lookup 0.81 / 0.90 at 10^5, 0.81 / 0.88 at 10^6; remove (every key, so the table
+shrinks on the way) 0.97 / 1.00 at 10^5, 1.05 / 1.09 at 10^6; iterate 1.12 / 1.09 at 10^5,
+0.90 / 0.95 at 10^6; byte-string keys and `reserve`d inserts 0.94–1.05; 10^3 rows within
+0.85–1.17 (noise at 20 µs). JS (the SWAR reference, 2·10^5 inserts, lookups and removals):
+70–77 ms either way. The numbers below are from before.
 
 **Benchmark** (`bench/hashmap/run.sh 5`, 2026-11-15, Apple M5 Max, load 2.4–2.8, the bench
 lock held): `HashMap<U64, U64>` with random keys (splitmix64), `clever c` + clang -O3,

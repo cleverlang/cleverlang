@@ -352,7 +352,7 @@ Summary (laws in the module; the prelude's `Eq`/`Ord` laws and loop invariants n
 | module | laws | kernel | Lean | tested | before 2026-11-17 |
 |---|---|---|---|---|---|
 | `hash.clvr` | 11 | 9 | 2 | 0 | the same |
-| `hashmap.clvr` | 33 (+5 in `tests/cases/std_hashmap.clvr`) | 31 | 2 | 6 | 16 kernel, of which 3 checked the wrong table |
+| `hashmap.clvr` | 33 (+5 in `tests/cases/std_hashmap.clvr`) | 30 | 2 | 6 | 16 kernel, of which 3 checked the wrong table |
 | `collections.clvr` | 17 | 2 | 0 | 15 | 4 tested |
 | `strings.clvr` | 43 | 14 | 0 | 29 | 2 kernel, 9 tested |
 | `base64.clvr` | 5 | 2 | 0 | 3 | 3 tested |

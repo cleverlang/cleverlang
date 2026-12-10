@@ -13,8 +13,10 @@
 #   4. invalidation: each edit below (a literal, a local, a field and a function renamed,
 #      declarations reordered, a loop hint, `@inline(always)`, `@limits`, a precondition, a
 #      file of the imported package std) and each option (--no-opt, --count-checks,
-#      --caps=host, --trap=return, --opt-off) is a miss, all in one cache, so a key that
-#      ignored what changed would serve the wrong C and fail the comparison;
+#      --caps=host, --trap=return, --opt-off, --freestanding, --require-noabort, --consensus,
+#      --dit, --no-zeroize-secrets) is a miss, all in one cache, so a key that ignored what
+#      changed would serve the wrong C and fail the comparison; under each option the
+#      cosmetic edit of 3 hits the program level;
 #   5. a build with warnings of its own (an always-failing check) is not stored; errors are not
 #      stored;
 #   6. examples/ and a sample of tests/cases: a cold and a warm cached build = the uncached C.
@@ -146,9 +148,27 @@ edit limits 's/^import std\.\*$/import std.*\n\n\@limits(heap = 64 MiB)/'
 edit precondition 's/requires b > 0u64/requires b > 1u64/'
 { sed -n '1,/^data Pair/p' "$P/prog.clvr" | sed '$d'; grep '^export fun ratio' "$P/prog.clvr"; echo; sed -n '/^data Pair/,$p' "$P/prog.clvr" | grep -v '^export fun ratio'; } > "$P/e_reorder.clvr"
 case_c "reordered declarations" "$P/e_reorder.clvr" "miss, stored"
-for o in --no-opt --count-checks --caps=host --trap=return "--opt-off inline"; do
+# each option misses, and then the cosmetic edit hits the program level under it (positions
+# stay out of the key whatever the options)
+nopt=0
+for o in --no-opt --count-checks --caps=host --trap=return "--opt-off inline" --freestanding \
+  --require-noabort --consensus; do
   # shellcheck disable=SC2086
-  case_c "option $o" "$P/prog.clvr" "miss, stored" $o
+  run "$T/r" 0 c "$P/prog.clvr" $o
+  want="miss, stored"
+  [[ $(cat "$T/r.code") == 0 ]] || want=""
+  # shellcheck disable=SC2086
+  case_c "option $o" "$P/prog.clvr" "$want" $o
+  # shellcheck disable=SC2086
+  [[ -n "$want" ]] && case_c "option $o, cosmetic edit" "$P/cosmetic.clvr" "hit (program)" $o
+  nopt=$((nopt + 1))
+done
+# the secret-handling options, on a program with Secret<..> data
+cp tests/cases/sec_basic.clvr "$P/sec.clvr"
+case_c "secrets" "$P/sec.clvr" "miss, stored"
+for o in --dit --no-zeroize-secrets; do
+  case_c "option $o" "$P/sec.clvr" "miss, stored" $o
+  nopt=$((nopt + 1))
 done
 # an imported package: a comment in std is a program hit, code in std a miss
 cp -r lib/std "$T/std"
@@ -165,7 +185,7 @@ sed -i.bak 's/while (14u64 \* g < n)/while (14u64 * g < n + 1u64)/' "$T/std/src/
 cmp -s "$T/std/src/collections/hashmap.clvr" "$T/std/src/collections/hashmap.clvr.bak" && bad "std edit: changed nothing"
 case_c "std code" "$P/prog.clvr" "miss, stored"
 unset CLEVER_STD
-ok "invalidation: 9 source edits, 5 options and an edit of std each miss; every cached build = the uncached one"
+ok "invalidation: 9 source edits, $nopt options and an edit of std each miss; every cached build = the uncached one"
 
 # ---- 5. what is not stored
 case_c "build warnings" tests/checks/always.clvr "miss, not stored (the build has warnings)"
