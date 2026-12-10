@@ -18,6 +18,7 @@ import Clever.Pkg.Resolve
 import Clever.Pkg.Load
 import Clever.Pkg.Lock
 import Clever.Pkg.Build
+import Clever.Build.Cache
 import Clever.Core.Types
 import Clever.Core.Core
 import Clever.Core.Elab

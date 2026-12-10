@@ -3769,6 +3769,21 @@ lemmas a build used and every rewrite that has none as `trusted (no lemma)`. Pro
   one translation unit per SCC under `--split`, so clang work is also incremental.
 - Required: a cached build is **byte-identical** to a clean build (test on every example
   and `lib/`); editing one function rebuilds only it and its dependents (test counts units).
+- **Status (2026-12-10).** Two caches exist. `clever build` and `clever c --exe
+  --split-units|--cache` (`Pkg/Build.lean`, `$CLEVER_CACHE/build`): the whole build by
+  source, the optimizer per function (`Flow/Cache.lean`, keyed by the function's Flow and
+  its callees') and one object per C unit; `tests/buildsys` counts units. `clever c` and
+  `clever check` (`Build/Cache.lean`, `$CLEVER_CACHE/units`, opt-in: `$CLEVER_CACHE` set, or
+  `--cache` for `~/.cache/clever`; `--no-cache` and `-g` bypass it): per program, at two
+  levels: the exact combined source (a hit skips the front end and replays the stored
+  output and warnings), then the checked program by its named canonical form
+  (`Proof.DepKey.defForm` of every declaration in order, the program's tables, the
+  compiler's hash, every output option and the `--use-proofs` manifest), which a
+  reformatted or re-commented program hits after the front end. Names stay in the key
+  because the C prints them (locals, lambdas named by line). Errors and builds with
+  warnings of their own are not stored. `tests/buildcache` checks hits, misses on 9 kinds of
+  edit, 5 options and an edit of std, and byte-identical output against uncached builds.
+  Not done: units smaller than a program with the dependency lists above, and their link.
 
 ### 6.6 Debug information and profiler attribution
 
