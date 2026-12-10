@@ -60,7 +60,9 @@ $ lldb ./prog
   `b clv_f0_sumTo` stops at its first statement. `main(io: Io)` is `clever_main`.
 - **Traps** are `__builtin_trap()` at the statement that checks: a debugger stops on
   the Clever line of the overflow, the out-of-bounds index or the division by zero.
-- Code that is no statement's (function prologues, the runtime) maps back to the C file.
+- Code that is no statement's (function prologues, the runtime) maps back to the C file,
+  which `-g --exe` keeps beside the executable (`prog.c`; without `-g`, `--exe` removes it
+  unless `--keep-c` is given).
 - gdb reads the same DWARF (tested with lldb only).
 
 ## WebAssembly: `clever wasm -g`
