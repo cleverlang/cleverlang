@@ -414,6 +414,12 @@ private def outE (p : Pos) : Expr := I p "out"
 private def advance (p : Pos) (f : String) (extra : List Expr) : Stmt :=
   .assign p (.var p "o") none (.tryE p (.call p f ((I p "b" :: I p "o" :: extra).map (arg p))))
 
+/-- The bytes of a JSON key with its quotes and the colon: `"name":`. -/
+private def keyBytes (n : String) : List Nat := ([34] ++ n.toUTF8.toList.map (·.toNat) ++ [34, 58])
+
+/-- `{"name":`, the opening of a one-member object (a `Result`, an enum's payload variant). -/
+private def jsonKeyOpen (n : String) : List Nat := 123 :: keyBytes n
+
 /-- The statements appending the JSON of `e : t` to `out`. -/
 private partial def jsonEnc (tps : List String) (p : Pos) (k : Nat) (e : Expr) (t : TypeExpr) : Except String (List Stmt) := do
   match t with
@@ -452,12 +458,39 @@ private partial def jsonEnc (tps : List String) (p : Pos) (k : Nat) (e : Expr) (
     pure ([pushByte p (u8Lit p 91),
       .forRange p i (some (.named p "U64")) (u64Lit p 0) (.field p e "len") (comma :: body),
       pushByte p (u8Lit p 93)])
-  | .app _ "Result" _ => errAt t.pos "not implemented yet: a `Result` field in `@derive(Codec<Json>)`"
+  | .app _ "Result" [a, b] =>
+    -- `{"Ok":v}` or `{"Err":e}` (serde's form of a `Result`)
+    let r := s!"cdc$r{k}"
+    let ok ← jsonEnc p (k * 10 + 1) (.field p (I p r) "value") a
+    let er ← jsonEnc p (k * 10 + 2) (.field p (I p r) "error") b
+    -- read through a second reference (a copy of a value without heap parts): the field is
+    -- borrowed in place, and a payload may be a record or enum holding heap values
+    let e := .methodCall p e "share$" []
+    let tagged (key : String) (j : Nat) (body : List Stmt) : Expr :=
+      let kn := s!"cdc$t{k}_{j}"
+      .block p ([.valDecl p kn none (.bytesLit p (jsonKeyOpen key)), callS p "jsonPutRaw" [outE p, I p kn]] ++
+        body ++ [pushByte p (u8Lit p 125), .expr p (.unitLit p)])
+    pure [.valDecl p r none e,
+      .expr p (.whenS p (I p r)
+        [.mk p [.isV p "Ok"] (tagged "Ok" 1 ok), .mk p [.isV p "Err"] (tagged "Err" 2 er)] none)]
+  | .app _ "Result" _ => errAt t.pos "`@derive(Codec<Json>)`: a field of this type has no JSON form"
   | .app .. => pure [.expr p (.call p "Codec<Json>.encode" [arg p e, arg p (outE p)])]
   | t => errAt t.pos "`@derive(Codec<Json>)`: a field of this type has no JSON form"
 
 /-- The statements decoding the JSON of a `t` at `o` into the new binding `dest`. -/
-private partial def jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String) : Except String (List Stmt) := do
+private partial def jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String)
+    (rec? : Option (String × List TypeExpr) := none) (sameHead : TypeExpr → Bool := fun _ => false) :
+    Except String (List Stmt) := do
+  let jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String) := jsonDec p k t dest rec? sameHead
+  -- the decoder of `t`: a field of the recursive enum being derived is decoded by its fuelled
+  -- decoder with one less fuel (as `Codec<Scale>`'s, SPEC-v3 §1.7 D4)
+  let decodeCall (t : TypeExpr) (bo : List Arg) : Expr := match rec? with
+    | some (fn, tys) =>
+      if sameHead t then
+        let as := bo ++ [arg p (.binary p .sub (I p "fuel") (u64Lit p 1))]
+        if tys.isEmpty then .call p fn as else .tyCall p fn tys as
+      else .tyCall p "Codec<Json>.decode" [t] bo
+    | none => .tyCall p "Codec<Json>.decode" [t] bo
   let viaDecoded (call : Expr) (ty : Option TypeExpr) : List Stmt :=
     let n := s!"cdc$n{k}"
     let x := s!"cdc$w{k}"
@@ -481,7 +514,7 @@ private partial def jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String) :
         .valDecl p dest none conv]
     | none =>
       let n' := s!"cdc$n{k}"
-      pure [.valTuple p [some dest, some n'] (.tryE p (.tyCall p "Codec<Json>.decode" [t] bo)),
+      pure [.valTuple p [some dest, some n'] (.tryE p (decodeCall t bo)),
         .assign p (.var p "o") none (I p n')]
   | .optional _ inner =>
     let v := s!"cdc$v{k}"
@@ -515,15 +548,28 @@ private partial def jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String) :
           .expr p (.ifE p (I p more) (.block p [.assign p (.var p "o") none
             (.binary p .addWrap (I p "o") (u64Lit p 1))]) none)]),
       advance p "jsonExpect" [u8Lit p 93]])
-  | .app _ "Result" _ => errAt t.pos "not implemented yet: a `Result` field in `@derive(Codec<Json>)`"
+  | .app _ "Result" [a, b] =>
+    -- `{"Ok":` then the value, or `{"Err":` then the error, then `}`
+    let x := s!"cdc$x{k}"
+    let y := s!"cdc$y{k}"
+    let da ← jsonDec p (k * 10 + 1) a x
+    let db ← jsonDec p (k * 10 + 2) b y
+    let ko := s!"cdc$t{k}_1"
+    let ke := s!"cdc$t{k}_2"
+    let close := advance p "jsonExpect" [u8Lit p 125]
+    pure [.valDecl p ko none (.bytesLit p (jsonKeyOpen "Ok")),
+      .valDecl p ke none (.bytesLit p (jsonKeyOpen "Err")),
+      .valDecl p dest (some t) (.ifE p (.binary p .eq (.call p "jsonMatchRaw" (bo ++ [arg p (I p ko)])) (u8Lit p 0))
+        (.block p ([advance p "jsonExpectRaw" [I p ko]] ++ da ++ [close, .expr p (.call p "Ok" [arg p (I p x)])]))
+        (some (.block p ([advance p "jsonExpectRaw" [I p ke]] ++ db ++ [close, .expr p (.call p "Err" [arg p (I p y)])]))))]
+  | .app _ "Result" _ => errAt t.pos "`@derive(Codec<Json>)`: a field of this type has no JSON form"
   | .app .. =>
     let n' := s!"cdc$n{k}"
-    pure [.valTuple p [some dest, some n'] (.tryE p (.tyCall p "Codec<Json>.decode" [t] bo)),
+    pure [.valTuple p [some dest, some n'] (.tryE p (decodeCall t bo)),
       .assign p (.var p "o") none (I p n')]
   | t => errAt t.pos "`@derive(Codec<Json>)`: a field of this type has no JSON form"
 
-/-- The bytes of a JSON key with its quotes and the colon: `"name":`. -/
-private def keyBytes (n : String) : List Nat := ([34] ++ n.toUTF8.toList.map (·.toNat) ++ [34, 58])
+
 
 def deriveJsonData (p : Pos) (d : DataDecl) : Except String Decl := do
   let tr := "Codec<Json>"
@@ -546,6 +592,106 @@ def deriveJsonData (p : Pos) (d : DataDecl) : Except String Decl := do
   let v : Expr := .call p d.name (d.fields.zipIdx.map fun (_, k) => arg p (I p s!"cdc$x{k}"))
   pure (codecImpl p tr d.name d.tparams enc (dec ++ [.expr p (okDecoded p v)]))
 
+/-- Does the type mention the type named `n`? -/
+private partial def mentionsName (n : String) : TypeExpr → Bool
+  | .named _ m => m == n
+  | .app _ m as => m == n || as.any (mentionsName n)
+  | .array _ e _ | .optional _ e => mentionsName n e
+  | .tuple _ ts => ts.any (mentionsName n)
+  | _ => false
+
+/-- The pattern of variant `v` in a `when`: `E.V` without fields, `is E.V` with. -/
+private def pat (p : Pos) (en : String) (v : VariantDecl) : WhenPat :=
+  if v.fields.isEmpty then .name p s!"{en}.{v.name}" else .isV p s!"{en}.{v.name}"
+
+/-- `@derive(Codec<Json>)` on an enum (SPEC-v3 §17.5), serde's external tagging: a variant
+without fields is its name as a JSON string (`"Red"`), one with fields a one-member object
+whose key is the name and whose value is the object of the fields, as a record's
+(`{"Rgb":{"r":1,"g":2,"b":3}}`). Names end at their quote, so no key is a prefix of another
+and the encoding stays self-delimiting and canonical. `decode` tries each variant's opening
+(`jsonMatchRaw`, nothing consumed): `Eof` when the input ends inside one, else `Invalid`. A
+recursive enum decodes through `E$jsonDec(b, off, fuel)`, as `Codec<Scale>` does. -/
+def deriveJsonEnum (p : Pos) (d : EnumDecl) : Except String (List Decl) := do
+  let tr := "Codec<Json>"
+  let en := d.name
+  let head := headOf p en d.tparams
+  let recursive := d.variants.any (·.fields.any (mentionsName en ·.ty))
+  let tyArgs := d.tparams.map fun (q, t) => TypeExpr.named q t
+  let recFn := s!"{en}$jsonDec"
+  let rec? := if recursive then some (recFn, tyArgs) else none
+  let sameHead (t : TypeExpr) : Bool := match t with
+    | .named _ n => n == en && d.tparams.isEmpty
+    | .app _ n as => n == en && as.length == d.tparams.length
+    | _ => false
+  let bo := [arg p (I p "b"), arg p (I p "o")]
+  let mut encArms : List WhenSArm := []
+  let mut dec : List Stmt := [.varDecl p "cdc$eof" none (.boolLit p false)]
+  for (v, k) in d.variants.zipIdx do
+    let kn := s!"cdc$k{k}"
+    let m := s!"cdc$m{k}"
+    let nameB := v.name.toUTF8.toList.map (·.toNat)
+    if v.fields.isEmpty then
+      let key := [34] ++ nameB ++ [34]
+      encArms := encArms ++ [WhenSArm.mk p [pat p en v] (.block p
+        [.valDecl p kn none (.bytesLit p key), callS p "jsonPutRaw" [outE p, I p kn], .expr p (.unitLit p)])]
+      dec := dec ++ [.valDecl p kn none (.bytesLit p key),
+        .valDecl p m none (.call p "jsonMatchRaw" (bo ++ [arg p (I p kn)])),
+        .expr p (.ifE p (.binary p .eq (I p m) (u8Lit p 0))
+          (.block p [.ret p (some (.call p "Ok" [arg p (.call p "Decoded"
+            [arg p (.field p (I p en) v.name), arg p (.binary p .addWrap (I p "o") (u64Lit p key.length))])]))]) none),
+        .expr p (.ifE p (.binary p .eq (I p m) (u8Lit p 1))
+          (.block p [.assign p (.var p "cdc$eof") none (.boolLit p true)]) none)]
+    else
+      let key := jsonKeyOpen v.name ++ [123]
+      let mut es : List Stmt := [.valDecl p kn none (.bytesLit p key), callS p "jsonPutRaw" [outE p, I p kn]]
+      let mut ds : List Stmt := [.assign p (.var p "o") none (.binary p .addWrap (I p "o") (u64Lit p key.length))]
+      for (f, j) in v.fields.zipIdx do
+        let base := (k + 1) * 1000 + j + 1
+        let fk := s!"cdc$f{k}_{j}"
+        let fkey := (if j > 0 then [44] else []) ++ keyBytes f.name
+        es := es ++ [.valDecl p fk none (.bytesLit p fkey), callS p "jsonPutRaw" [outE p, I p fk]] ++
+          (← jsonEnc p base (fld p "this" f.name) f.ty)
+        ds := ds ++ [.valDecl p fk none (.bytesLit p fkey), advance p "jsonExpectRaw" [I p fk]] ++
+          (← jsonDec p base f.ty s!"cdc$x{k}_{j}" rec? sameHead)
+      es := es ++ [pushByte p (u8Lit p 125), pushByte p (u8Lit p 125), .expr p (.unitLit p)]
+      ds := ds ++ [advance p "jsonExpect" [u8Lit p 125], advance p "jsonExpect" [u8Lit p 125]]
+      let val : Expr := .methodCall p (I p en) v.name
+        (v.fields.zipIdx.map fun (_, j) => arg p (I p s!"cdc$x{k}_{j}"))
+      encArms := encArms ++ [WhenSArm.mk p [pat p en v] (.block p es)]
+      dec := dec ++ [.valDecl p kn none (.bytesLit p key),
+        .valDecl p m none (.call p "jsonMatchRaw" (bo ++ [arg p (I p kn)])),
+        .expr p (.ifE p (.binary p .eq (I p m) (u8Lit p 0))
+          (.block p (ds ++ [.ret p (some (okDecoded p val))])) none),
+        .expr p (.ifE p (.binary p .eq (I p m) (u8Lit p 1))
+          (.block p [.assign p (.var p "cdc$eof") none (.boolLit p true)]) none)]
+  dec := dec ++ [.expr p (.ifE p (I p "cdc$eof") (.block p [.ret p (some (.call p "Err"
+      [arg p (.field p (I p "DecodeError") "Eof")]))]) none),
+    .expr p (.call p "Err" [arg p (.field p (I p "DecodeError") "Invalid")])]
+  let enc := [Stmt.expr p (.whenS p (I p "this") encArms none)]
+  if !recursive then return [codecImpl p tr en d.tparams enc dec]
+  let resTy : TypeExpr := .app p "Result" [.app p "Decoded" [head], .named p "DecodeError"]
+  let fuelled : FunDecl :=
+    { pos := p, name := recFn, tparams := d.tparams,
+      bounds := d.tparams.map fun (_, t) => (t, [tr]),
+      params := [{ pos := p, name := "b", mode := .ref, ty := .named p "Bytes" },
+                 { pos := p, name := "off", mode := .own, ty := .named p "U64" },
+                 { pos := p, name := "fuel", mode := .own, ty := .named p "U64" }],
+      ret := some resTy, decreases := [I p "fuel"], decreasesPos := p,
+      body := .block p ([.expr p (.ifE p (.binary p .eq (I p "fuel") (u64Lit p 0))
+          (.block p [.ret p (some (.call p "Err" [arg p (.field p (I p "DecodeError") "Eof")]))]) none),
+        .varDecl p "o" none (I p "off")] ++ dec) }
+  let start : List Stmt :=
+    [.expr p (.ifE p (.binary p .gt (I p "off") (.field p (I p "b") "len"))
+       (.block p [.ret p (some (.call p "Err" [arg p (.field p (I p "DecodeError") "Eof")]))]) none),
+     let as := [arg p (I p "b"), arg p (I p "off"),
+       arg p (.binary p .addWrap (.binary p .sub (.field p (I p "b") "len") (I p "off")) (u64Lit p 1))]
+     .expr p (if tyArgs.isEmpty then .call p recFn as else .tyCall p recFn tyArgs as)]
+  let impl := match codecImpl p tr en d.tparams enc [] with
+    | .impl i => Decl.impl { i with methods := i.methods.map fun m =>
+        if m.name == "decode" then { m with body := .block p start } else m }
+    | x => x
+  pure [Decl.func fuelled, impl]
+
 /-- Is `tr` a `Codec<..>` reference? -/
 def isCodec (tr : String) : Bool := tr.startsWith "Codec<"
 
@@ -561,6 +707,32 @@ def deriveCodecData (p : Pos) (tr : String) (d : DataDecl) : Except String Decl 
     dec := dec ++ (← decValue tr p (k + 1) f.ty s!"cdc$x{k}")
   let v : Expr := .call p d.name (d.fields.zipIdx.map fun (_, k) => arg p (I p s!"cdc$x{k}"))
   pure (codecImpl p tr d.name d.tparams enc (dec ++ [.expr p (okDecoded p v)]))
+
+/-! ### `Arbitrary` (SPEC-v3 §3.6, §7.2): the generator of `clever test`.
+
+The generator is the law tools' structural one (`Tools/Gen.lean`), so the derive generates no
+Clever code: it checks that every field has a generator, by type as written. A record is its
+fields' values, an enum a variant chosen uniformly and its fields, a generic type its type
+arguments' generators (the instance a law names, after Mono), a value class with `requires`
+is built through its checked constructor `C$new` (`Tools/Test.lean`: a generated value that
+breaks the invariant is not an input). -/
+
+/-- The first part of a field type that has no generator: a function, a tuple, a `Vec`, a
+`RawPtr`, a map or set inside a record (the host cannot pass one yet). -/
+private partial def noGenerator? : TypeExpr → Option (Pos × String)
+  | .named q n => if ["RawPtr", "Unit"].contains n then some (q, n) else none
+  | .app q n as =>
+    if ["Vec", "Slice", "Map", "Set"].contains n then some (q, n) else as.findSome? noGenerator?
+  | .array _ e _ | .optional _ e => noGenerator? e
+  | .tuple q _ => some (q, "a tuple")
+  | t@(.fn ..) => some (t.pos, "a function")
+  | .intArg .. => none
+
+/-- `@derive(Arbitrary)`: no declaration, an error at a field without a generator. -/
+def checkArbitrary (p : Pos) (what : String) (fs : List (String × TypeExpr)) : Except String Unit := do
+  for (f, ty) in fs do
+    if let some (_, k) := noGenerator? ty then
+      errAt p s!"`@derive(Arbitrary)` on {what}: field `{f}` holds {if k.startsWith "a " then k else s!"a `{k}`"}, which `clever test` cannot generate (SPEC-v3 §7.2)"
 
 /-- Does the type mention `F32`/`F64` (SPEC-v3 §5.7)? Floats implement neither `Eq` nor
 `Ord` (NaN breaks reflexivity and totality), so a type holding one cannot derive them (nor
@@ -580,8 +752,15 @@ def checkFloatFields (p : Pos) (tr : String) (what : String) (fs : List (String 
 
 def deriveData (d : DataDecl) : Except String (List Decl) := do
   let fs := d.fields.map (·.name)
-  let tps := d.tparams.map (·.2)
-  d.derives.mapM fun (p, tr) => do
+  let ds ← d.derives.mapM fun (p, tr) => do
+    if tr == "Arbitrary" then
+      checkArbitrary p s!"`{d.name}`" (d.fields.map fun f => (f.name, f.ty))
+      return []
+    pure [← deriveData1 d fs p tr]
+  pure ds.flatten
+where
+  deriveData1 (d : DataDecl) (fs : List String) (p : Pos) (tr : String) : Except String Decl := do
+    let tps := d.tparams.map (·.2)
     checkFloatFields p tr s!"`{d.name}`" (d.fields.map fun f => (f.name, f.ty))
     let head := headOf p d.name d.tparams
     match tr with
@@ -595,25 +774,11 @@ def deriveData (d : DataDecl) : Except String (List Decl) := do
       pure (implOf p "Show" d.name d.tparams (showMethod p (← showFields tps p 0 d.name "this" d.fields)))
     | "Hash" =>
       pure (implOf p "Hash" d.name d.tparams (hashMethod p (hashFieldStmts p "this" d.fields)))
-    | "Arbitrary" =>
-      errAt p s!"not implemented yet: `@derive({tr})` (SPEC-v3 §3.6)"
     | "Codec" =>
       errAt p "`@derive(Codec)` names its format: `@derive(Codec<Scale>)` (SPEC-v3 §3.6)"
     | _ =>
       if isCodec tr then deriveCodecData p tr d
-      else errAt p s!"`{tr}` cannot be derived; derivable traits are Eq, Ord, Show, Hash and Codec<F> (SPEC-v3 §3.6)"
-
-/-- Does the type mention the type named `n`? -/
-private partial def mentionsName (n : String) : TypeExpr → Bool
-  | .named _ m => m == n
-  | .app _ m as => m == n || as.any (mentionsName n)
-  | .array _ e _ | .optional _ e => mentionsName n e
-  | .tuple _ ts => ts.any (mentionsName n)
-  | _ => false
-
-/-- The pattern of variant `v` in a `when`: `E.V` without fields, `is E.V` with. -/
-private def pat (p : Pos) (en : String) (v : VariantDecl) : WhenPat :=
-  if v.fields.isEmpty then .name p s!"{en}.{v.name}" else .isV p s!"{en}.{v.name}"
+      else errAt p s!"`{tr}` cannot be derived; derivable traits are Eq, Ord, Show, Hash, Arbitrary and Codec<F> (SPEC-v3 §3.6)"
 
 def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
   let en := d.name
@@ -668,10 +833,10 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
           [.expr p (.unitLit p)]))
       pure [implOf p "Hash" en d.tparams (hashMethod p [.expr p (.whenS p (I p "this") arms none)])]
     | "Arbitrary" =>
-      errAt p s!"not implemented yet: `@derive({tr})` (SPEC-v3 §3.6)"
+      checkArbitrary p s!"`{en}`" (d.variants.flatMap fun v => v.fields.map fun f => (f.name, f.ty))
+      pure []
+    | "Codec<Json>" => deriveJsonEnum p d
     | _ =>
-      if tr == "Codec<Json>" then
-        errAt p "not implemented yet: `@derive(Codec<Json>)` on an enum (records only, SPEC-v3 §17.5)"
       if isCodec tr then
         -- a one-byte tag, the variant's discriminant (declared, or one more than the last)
         let mut discrs : List Nat := []
@@ -736,7 +901,7 @@ def deriveEnum (d : EnumDecl) : Except String (List Decl) := do
               if m.name == "decode" then { m with body := .block p start } else m }
           | x => x
         pure [Decl.func fuelled, impl]
-      else errAt p s!"`{tr}` cannot be derived; derivable traits are Eq, Ord, Show, Hash and Codec<F> (SPEC-v3 §3.6)"
+      else errAt p s!"`{tr}` cannot be derived; derivable traits are Eq, Ord, Show, Hash, Arbitrary and Codec<F> (SPEC-v3 §3.6)"
   pure ds.flatten
 
 /-- The types whose derived `Eq` is equality (SPEC-v3 §3.4 `Eq.lawful`): non-generic records

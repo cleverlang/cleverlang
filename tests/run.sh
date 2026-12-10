@@ -300,6 +300,10 @@ tests/laws/run.sh
 inputs: tests/tools/ Clever/Tools/ Clever/Flow/Interp.lean
 tests/tools/run.sh heap
 
+@@ clever test with @derive(Arbitrary), value classes with requires, Map and Set laws (SPEC-v3 §7.2)
+inputs: tests/tools/ Clever/Tools/ Clever/Core/Derive.lean
+tests/tools/run.sh arbitrary
+
 @@ clever mutate: mutants decided by proof, strong and weak laws (SPEC-v1 §11.2)
 inputs: tests/tools/ Clever/Tools/ Clever/Proof/ Clever/Kernel/
 tests/tools/run.sh prove-mutate

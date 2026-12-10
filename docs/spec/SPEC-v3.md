@@ -2248,7 +2248,7 @@ by `clever expand --derive F.clvr`:
 | `Eq` | structural `==` | reflexivity, symmetry, transitivity, `Eq.lawful` (proven in the Lean model by `clever_eq_laws` for non-generic, non-recursive types over integers and `Bool`; tested otherwise) |
 | `Ord` | lexicographic by field order, variants by discriminant | total order laws (proven) |
 | `Show` | rendering of §0.8 F7 | none |
-| `Arbitrary` | generator for `clever test` (§7.2) | none |
+| `Arbitrary` | generator for `clever test` (§7.2): no Clever code; the structural generator of the law tools, a value class through its checked constructor | none |
 | `Codec<F>` | `encode(&this, out: &mut Buf<U8>)`, `decode(b: &Bytes, off: U64): Result<Decoded<This>, DecodeError>` composed field by field from each field type's `Codec<F>` impl; enums encode the tag with `F.encodeTag`; value-class invariants re-checked (§1.2) | `roundtrip`, `canonical` (below) |
 
 Derive is rejected (error at the attribute) on a type with an affine field (§2.3: it would
@@ -2504,8 +2504,8 @@ parity-scale-codec documentation (`tests/models/expects/poly.py`: compact intege
 truncated, invalid and non-canonical input, a second format `Le` for the same types) on interp,
 C, wasm-c, JS and the Lean model (`tests/cases/derive_codec`, `err_derive_codec_*`,
 `err_poly_codec_*`); `clever test` checks both laws of every scalar impl and `canonical` of
-every derived one (`roundtrip` of a derived record or enum needs `Arbitrary`; the case checks it
-on chosen values). **Heap codecs (stream `lang-data`, 2026-11-12):** the prelude's
+every derived one (`roundtrip` of a derived record or enum runs on generated values, §7.2; the
+case also checks it on chosen values). **Heap codecs (stream `lang-data`, 2026-11-12):** the prelude's
 `impl<T: Codec<Scale>> Codec<Scale> for Buf<T>` (a compact count, then each element; so
 `Bytes`, which is `Buf<U8>`, is a compact length and its bytes, SCALE's `Vec<u8>`; a count
 beyond the input is `Eof` before anything is allocated), and derived impls whose fields are
@@ -2558,7 +2558,7 @@ recursive types or with other fields, of hand-written impls, and of a generic im
 **Not built yet:** `Option`/`Result` as
 ordinary prelude enums (they stay the built-in generic enums of §0.7, which behave the same;
 the move is cosmetic and waits for a prelude file), the generic statement of a trait law (each impl's instance is stated) and laws
-of generic impls, `Eq.lawful` and the proofs of the derived laws beyond the types above (they are stated and tested, above), `Arbitrary`, the heap codecs (above), `by` on value classes (they wait for `data` D3) and on generic records,
+of generic impls, `Eq.lawful` and the proofs of the derived laws beyond the types above (they are stated and tested, above), the heap codecs (above), `by` on value classes (they wait for `data` D3) and on generic records,
 the generated proofs of delegated laws (built since, not part of this list: `Eq`/`Ord` for
 arrays and tuples, associated constants in constant expressions and unqualified static calls
 in impls, §16.9.4); for P4: `partial`/`suspend` function
@@ -4596,10 +4596,8 @@ Owner: `script`.
   a loop the variable was declared before (`Script/Mode.lean`); that covers every "used
   after move" and may share where no error would have been reported (only a reference
   count more: heap values are copy-on-write). No heap type is affine yet, so nothing
-  affine is ever shared. `--test` runs `clever test` on the script's laws; generators for
-  heap types were not built then (built since: laws over `Bytes`, `Buf`, `String` and heap
-  records get generators, §2.12); `@derive(Arbitrary)` and `Map` generators are still not
-  built. A script cannot be part of a package or import one yet.
+  affine is ever shared. `--test` runs `clever test` on the script's laws, with its generators
+  (§7.2: heap values, `@derive(Arbitrary)`, `Map` and `Set`). A script cannot be part of a package or import one yet.
   `--native` (`Script/Native.lean`) exports `main` as `clever_script_main`, appends a C
   `main` that prints the result like `clever run` (results of type `Bool`, `U8`..`U128`,
   `I8`..`I128`, `Unit`; others are refused), compiles with `$CC -O2` and caches the binary
@@ -4614,6 +4612,34 @@ Owner: `script`.
 uniformly; collections choose sizes 0..16 with edge sizes (0, 1, 2^k) weighted up.
 Shrinking: integers toward 0 and edges, collections by halving. All seeded and
 reproducible (`--seed`).
+
+As built (2026-12-10, `Core/Derive.lean`, `Tools/Gen.lean`, `Tools/Test.lean`): the derive
+on a `data` record, an `enum` or a `value class` emits no declaration (`clever expand
+--derive` prints nothing for it); it checks that every field has a generator (an error at
+the attribute naming the field otherwise: a function, a tuple, `Vec`, `Slice`, `RawPtr`, or
+a `Map`/`Set` inside a record, which the host cannot pass yet). The generator is the law
+tools' structural one, by the type the law names after Mono, so a generic record or enum is
+generated at its instance (`Box<Even>`: `Even`'s generator in `v`). A value class with
+`requires` is generated through its checked constructor `C$new` (§1.2): `clever test` draws
+its fields, calls `C$new` in the reference interpreter and drops an input on which it traps,
+wherever the class sits (a field, an array element, an enum payload). Such a law draws eight
+times as many inputs and runs as many valid ones as an unfiltered run would; when it finds fewer
+than a tenth of those the law is `untested` (`the requires of `C` too narrow for random
+generation`). Shrinking keeps only valid inputs. This applies to every value class with
+`requires` in `clever test`, derived or not (it used to report false counterexamples such as
+`Even(1)`); the other law tools (`spec-mutate`, `equiv`, `laws --cex`) generate as before.
+
+**`Map<K, V>` and `Set<K>`** law parameters (`clever test`; keys `Bool`, `U8`..`U64`, `Bytes`,
+`String`; values the scalars a map holds inline): a generated map is its entries, 0..16 distinct
+keys, one time in four 0..80 (more than a node's 32, so the tree has internal nodes), with the
+empty map, one entry and four edge keys as edge candidates. Each input is built by the
+program's own `clvMap_K_V_set` / `clvSet_K_add` from the empty map, entry by entry, in the
+reference interpreter, so a law only sees maps the program could make. Shrinking drops
+entries (halving), then shrinks keys and values like scalars and merges keys that met; a
+counterexample prints as `Map{1: 7, 4: 0}` / `Set{"a", "b"}`. An `ensures` or a test whose
+function takes a map is generated the same way (its parameter types from `Func.hostSig`). Not
+yet: maps with wide values (§2.13), a map inside a record or enum, and buffers of elements
+holding heap values (the host cannot pass those yet: `untested: no generator`).
 
 ### 7.3 comptime
 
@@ -4893,8 +4919,8 @@ Not built:
 - The cache of compiled Flow for interpreted runs (needs §6.5;
   `--native` caches its binary by a hash of its C text), and `--native` results other than
   scalars and `Unit`.
-- `@derive(Arbitrary)` (§7.2: user generators; the built-in structural generators below are
-  what `clever test` uses) and generators for `Map`. Built (stream `lang-data`, 2026-11-12):
+- User-written generators (`@derive(Arbitrary)` and `Map`/`Set` generators are built, §7.2).
+  Built (stream `lang-data`, 2026-11-12):
   law parameters of heap types (`Bytes`, `Buf<T>` of scalars, `String`, records and enums
   holding them, recursive enums) elaborate and are generated by the law tools
   (`Tools/Gen.lean`): buffers of length 0..16, one time in four 0..64, with the empty, the
@@ -9258,9 +9284,24 @@ text.
   out inline. The marker type `Json` and the helpers the derived code calls are the
   embedded prelude `Clever/Prelude/json.clvr` (added to a program that names `Json` or
   derives `Codec<Json>`; `Driver.withJsonPrelude` also hands its tokens to the other
-  preludes, so the codec prelude comes with it). Not built: enums (an error naming this
-  section), `Result` fields, floats (rejected by every `Codec`, §5.7), and a lenient typed
-  decoder (whitespace, any key order): read such text with `parseJson` below.
+  preludes, so the codec prelude comes with it).
+  **Enums and `Result`** (2026-12-10, `deriveJsonEnum`): serde's external tagging. A variant
+  without fields is its name as a JSON string (`"Dot"`), a variant with fields a one-member
+  object whose key is the name and whose value is the object of its fields, as a record's
+  (`{"Circle":{"r":5}}`); declared discriminants do not appear. A `Result<T, E>` field (also
+  inside `T?`, `Buf` and arrays) is `{"Ok":v}` or `{"Err":e}`. Every name ends at its quote,
+  so no variant's opening is a prefix of another's and the encoding stays self-delimiting.
+  `decode` tries each variant's opening in declaration order without consuming
+  (`jsonMatchRaw`): `Eof` when the input ends inside one of them, `Invalid` when none
+  matches; then the fields as in a record. A recursive enum decodes through
+  `E$jsonDec(b, off, fuel)` with the bytes left plus one as fuel, as `Codec<Scale>`'s (§3.6);
+  a generic enum's impl is bounded by `Codec<Json>`. `tests/cases/derive_json_enum`
+  (round trips and truncated, unknown, reordered, non-canonical and overflowing text,
+  against a decoder model in `tests/models/expects/stdlib.py`) on every target; the derived
+  laws run under `clever test` on generated values (§7.2, `tests/tools/cases/test_arbitrary`).
+  Not built: a value class with `requires` (its decoder must check the invariant without
+  trapping), floats (rejected by every `Codec`, §5.7), and a lenient typed decoder
+  (whitespace, any key order): read such text with `parseJson` below.
 - **`JsonValue`** (`lib/std/src/json/json.clvr`): one value of a JSON document, of kind
   `JsonKind` (`Null`, `Bool`, `Num`, `Str`, `Arr`, `Obj`; members keep their order and
   repeated keys). `parseJson(s): Result<JsonValue, JsonError>` accepts RFC 8259 text:

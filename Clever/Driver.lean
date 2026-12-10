@@ -250,7 +250,7 @@ def hwPrelude : String := include_str "Prelude/hw.clvr"
 
 /-- The text of `Clever/Prelude/gpu.clvr`: the GPU intrinsics (warp reductions, half
 precision; `Prim/GpuHw.lean`), part of the same prelude. (`include_str` is not a tracked
-input: edit this comment with the file, rev 7.) -/
+input: edit this comment with the file, rev 8.) -/
 def gpuPrelude : String := include_str "Prelude/gpu.clvr"
 
 /-- Identifiers of a token stream. -/
@@ -440,7 +440,7 @@ def withCodecPrelude (prog : Syntax.Program) (src : String)
   return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/json.clvr`: `Json` and the helpers of `@derive(Codec<Json>)`
-(SPEC-v3 §17.5). (`include_str` is not a tracked input: edit this comment with the file, rev 7.) -/
+(SPEC-v3 §17.5). (`include_str` is not a tracked input: edit this comment with the file, rev 8.) -/
 def jsonPrelude : String := include_str "Prelude/json.clvr"
 
 /-- `prog` with the json prelude appended when it names `Json` or derives `Codec<Json>` (and

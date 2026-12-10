@@ -1,0 +1,78 @@
+// `@derive(Arbitrary)` (SPEC-v3 §3.6, §7.2) and laws over `Map` and `Set` (`clever test`):
+// records, enums (one recursive), a generic record over a value class, and value classes
+// whose `requires` every generated value meets (built through the checked constructor);
+// the derived `Codec<Json>` laws of enums and `Result` fields run on generated values; maps
+// are built by the program's own `set` from generated entries and shrunk by their entries.
+
+@derive(Arbitrary, Codec<Json>)
+data Point(val x: I32, val y: I32)
+
+@derive(Arbitrary, Codec<Json>)
+enum Shape { Dot, Circle(val r: U32), Named(val label: String, val at: Point) }
+
+@derive(Arbitrary, Codec<Json>)
+enum Tree { Leaf, Node(val v: I32, val l: Tree, val r: Tree) }
+
+@derive(Arbitrary, Codec<Json>)
+data Reply(val id: U32, val res: Result<String, I16>, val shape: Shape, val flag: Result<U8, Bool>?)
+
+@derive(Arbitrary)
+value class Even(val v: U32) requires v % 2u32 == 0u32
+
+@derive(Arbitrary)
+data Box<T>(val v: T, val n: I32)
+
+// almost no generated value meets this
+@derive(Arbitrary)
+value class Magic(val v: U64) requires v == 12345678901u64
+
+law evenIsEven(e: Even): e.v % 2u32 == 0u32
+
+law boxedEven(b: Box<Even>): b.v.v % 2u32 == 0u32
+
+law evensInArray(xs: Array<Even, 3>): (xs[0].v +% xs[1].v +% xs[2].v) % 2u32 == 0u32
+
+law magic(m: Magic): m.v == 12345678901u64
+
+// false: a counterexample is a named shape
+law noNamed(s: Shape): !(s is Shape.Named)
+
+fun leaves(t: &Tree): U64 = when (t) {
+  Tree.Leaf -> 1u64
+  is Tree.Node -> leaves(t.l) +% leaves(t.r)
+}
+
+law treeHasLeaves(t: Tree): leaves(t) >= 1u64
+
+// `set` then `get` of the same key, and `len` grows by at most one
+fun setGet(m0: Map<U32, U64>, k: U32, v: U64): Bool {
+  var m = m0
+  val n = m.len
+  val had = m.contains(k)
+  m.set(k, v)
+  m.get(k) == v && m.len == (if (had) n else n + 1u64)
+}
+
+law mapSetGet(m: Map<U32, U64>, k: U32, v: U64): setGet(m, k, v)
+
+// iteration visits the keys in strictly increasing order, `len` of them
+fun sortedKeys(m: &Map<U16, Bool>): Bool {
+  var prev = 0u16
+  var first = true
+  var n = 0u64
+  var ok = true
+  for ((k, b) in m) {
+    if (!first && k <= prev) ok = false
+    first = false
+    prev = k
+    n = n + 1u64
+  }
+  ok && n == m.len
+}
+
+law mapSorted(m: Map<U16, Bool>): sortedKeys(m)
+
+law setStrings(s: Set<String>, k: String): s.contains(k) == (s.contains(k))
+
+// false: a counterexample is a map of three entries
+law mapSmall(m: Map<U64, U8>): m.len < 3u64
