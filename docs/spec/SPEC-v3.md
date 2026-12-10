@@ -976,6 +976,16 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
   is not 1 (the handle is a place, so the new block replaces it).
 - **Static values.** `const` and literal `Bytes`/`String` live in data segments and are
   *immortal* (§2.4); sharing and dropping them costs one compare.
+  A top-level constant of type `Bytes`, `String` or a fixed array of those
+  (`const NAMES: Array<String, 3> = ["a", "bc", "d"]`) is written as a literal: `b".."`,
+  `x".."`, a string without `${..}`, an array literal of those, or another such constant
+  (anything else is an error naming the initializer). Every use of it is its literal, so it
+  allocates and copies nothing. Inside a function, a lambda or a task it is read in place
+  like a `val` (indexed, sliced, borrowed, `.utf8`, `.len`), and an element of an array
+  constant read as a value is a second reference (`share()`, a no-op on an immortal block).
+  It is never assigned or lent `&mut`, and is not yet read in place in another constant's
+  initializer or a contract. Its handles are not in a data segment themselves: a body that
+  reads an array constant in place stores one handle per element when it starts.
 - **No heap allocation inside `par for` / `par(gpu) for` / `par reduce` bodies or parallel
   `let` components** (transitively): the allocation order would change the `out of
   memory` point between runs. Error: `par for bodies may not allocate (line:col: <what
@@ -4666,7 +4676,8 @@ non-comptime `partial fun`, checked over everything the evaluation reaches; recu
 allowed (each reached function is elaborated once). A constant computed through a
 comptime function gets no `#guard` in the Lean model (v2 §3.2 had one per `const fun`
 constant), since its initializer calls a function the model does not have. A heap value
-may be used inside the evaluation; a constant *of* heap type is still rejected (§2.12).
+may be used inside the evaluation; a constant *of* heap type is a literal (§2.3, Static
+values), so a computed `Bytes` or `String` constant is still rejected.
 `clever const F NAME` prints a constant's value. The Poseidon2 round constants are
 `comptime fun`s in `examples/poseidon2_rc.clvr` (ChaCha20Rng seeded through PCG32 and
 Plonky3's rejection sampler, as the crate draws them), a file of the `examples` package
