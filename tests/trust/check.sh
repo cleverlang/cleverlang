@@ -64,7 +64,7 @@ done
 # programs without laws to prove: Mono instances (poly), externs with models (effects), the
 # assumed lock and atomics of shared state (SPEC-v3 §10.12)
 for src in tests/cases/poly_generic_fun.clvr tests/cases/eff_extern_models.clvr tests/cases/adt_result.clvr \
-    tests/cases/shared_locked.clvr tests/cases/shared_atomic.clvr tests/trust/reach/std_monoid.clvr; do
+    tests/cases/shared_locked.clvr tests/cases/shared_atomic.clvr; do
   name=$(basename "$src" .clvr)
   "$CLEVER" trust "$src" --no-env > "$OUT/$name.trust.txt"
   golden "$name.trust.txt" "$OUT/$name.trust.txt"
@@ -79,7 +79,9 @@ echo "golden trust reports: $n compared"
 
 # what the build uses (SPEC-v3 §6.1): a std import adds no rows for std code the program does
 # not reach, and a function block names the file that declares the function
+# (no goldens: the Flow rows of these reports count all of std, which other changes move)
 R=tests/trust/reach
+"$CLEVER" trust $R/std_monoid.clvr --no-env > "$OUT/std_monoid.trust.txt"
 if grep -Eq "^assumed|^ +(laws|extern contracts|capability refinements) |^function " "$OUT/std_monoid.trust.txt"; then
   echo "std_monoid: the report lists std code the program does not use:"; cat "$OUT/std_monoid.trust.txt"; bad=1
 fi
@@ -92,7 +94,16 @@ if grep -Eq "^function .*\($R/std_base64.clvr:" "$OUT/std_base64.trust.txt" \
   echo "std_base64: std functions labelled with the program's file, or unused externs listed:"
   grep -E "^function|extern|capab" "$OUT/std_base64.trust.txt"; bad=1
 fi
-echo "reachability: std_monoid lists no std code, std_base64 names std's and the prelude's files"
+"$CLEVER" trust $R/own_decls.clvr --no-env --json > "$OUT/own_decls.trust.json"
+for law in 'Eq.reflexive<P>' 'Eq.lawful<P>' 'Size.nonneg<P>' 'helper_half' 'helper.ensures.0'; do
+  grep -Fq "\"name\": \"$law\"" "$OUT/own_decls.trust.json" \
+    || { echo "own_decls: law $law missing from its trust report"; bad=1; }
+done
+for fn in 'Show.show<P>' 'helper'; do
+  grep -F -A1 "\"name\": \"$fn\"," "$OUT/own_decls.trust.json" | grep -Fq "\"file\": \"$R/own_decls.clvr\"" \
+    || { echo "own_decls: no block for $fn under $R/own_decls.clvr"; bad=1; }
+done
+echo "reachability: std_monoid lists no std code, std_base64 names std's and the prelude's files, own_decls keeps the program's own laws and blocks"
 
 # environment rows
 "$CLEVER" wasm lib/crypto/src/hash/sha256.clvr -o "$OUT/env.wasm" --trust-report "$OUT/env.txt" 2> "$OUT/env.log"

@@ -422,28 +422,62 @@ structure Place where
   own  : Bool
   deriving Inhabited
 
-/-- The names a text declares: the identifier after `fun` (after its type parameters,
-`fun <T> f`; `A` of `fun A.m`), `class`, `enum`, `trait`, `law`, `record`, `object` or
-`instance`, and the identifiers of an `impl` line. Enough to tell which file a declaration's
-position is in (`Files.place`); not a parser. -/
-def declWords (text : String) : Std.HashSet String := Id.run do
-  let kws := ["fun", "class", "enum", "trait", "law", "record", "object", "instance"]
-  let mut h : Std.HashSet String := {}
+/-- The words and single symbols of a text (`\n` kept, other blanks dropped). -/
+def textTokens (text : String) : Array String := Id.run do
+  let mut out : Array String := #[]
   let mut w := ""
-  let mut pending := false
-  let mut angle := 0
-  let mut inImpl := false
-  for c in text.toList ++ ['\n'] do
+  for c in text.toList do
     if c.isAlphanum || c == '_' then w := w.push c
     else
-      if !w.isEmpty then
-        if inImpl || (pending && angle == 0) then h := h.insert w
-        if angle == 0 then pending := kws.contains w
-        if w == "impl" then inImpl := true
-        w := ""
-      if pending && c == '<' then angle := angle + 1
-      else if pending && c == '>' && angle > 0 then angle := angle - 1
-      else if c == '\n' || c == '{' then inImpl := false; pending := false; angle := 0
+      if !w.isEmpty then out := out.push w; w := ""
+      if c == '\n' || !c.isWhitespace then out := out.push (String.singleton c)
+  if !w.isEmpty then out := out.push w
+  return out
+
+/-- The names a text declares: the identifier after `fun` (after its type parameters,
+`fun <T> f`; `A` of `fun A.m`), `data`, `class`, `enum`, `trait`, `law`, `record`, `object` or
+`instance`; the identifiers of an `impl` line; and for `@derive(Eq, Show)` on a type `P`,
+the instance keys `Eq<P` and `Show<P` (`instKey`). Enough to tell which file a declaration's
+position is in (`Files.place`); not a parser. -/
+def declWords (text : String) : Std.HashSet String := Id.run do
+  let kws := ["fun", "data", "class", "enum", "trait", "law", "record", "object", "instance"]
+  let toks := textTokens text
+  let mut h : Std.HashSet String := {}
+  let mut derives : List String := []
+  let mut i := 0
+  while i < toks.size do
+    let t := toks[i]!
+    if t == "@" && toks[i+1]? == some "derive" && toks[i+2]? == some "(" then
+      -- the traits up to the closing parenthesis, for the type the next keyword declares
+      let mut j := i + 3
+      while j < toks.size && toks[j]! != ")" do
+        if (toks[j]!.front).isAlpha then derives := toks[j]! :: derives
+        j := j + 1
+      i := j
+    else if kws.contains t then
+      -- skip the type parameters of `fun <T> f`
+      let mut j := i + 1
+      if toks[j]? == some "<" then
+        let mut depth := 0
+        while j < toks.size do
+          if toks[j]! == "<" then depth := depth + 1
+          if toks[j]! == ">" then depth := depth - 1
+          j := j + 1
+          if depth == 0 then break
+      if let some n := toks[j]? then
+        if (n.front).isAlpha || n.front == '_' then
+          h := h.insert n
+          if t != "fun" && t != "law" then
+            for d in derives do h := h.insert (d ++ "<" ++ n)
+            derives := []
+      i := j
+    else if t == "impl" then
+      let mut j := i + 1
+      while j < toks.size && toks[j]! != "{" && toks[j]! != "\n" do
+        h := h.insert toks[j]!
+        j := j + 1
+      i := j
+    else i := i + 1
   return h
 
 /-- The names a text declares as module-template instances (`instance Fp = PastaField(..)`):
@@ -498,6 +532,16 @@ def Files.ofSrc (file : String) (src : Option String) : Files :=
           h.insert n (isOwn g || h.getD n false)) h) {} }
   | none => { preludes }
 
+/-- The instance a trait member's name is of: `Eq<P` for `Eq.eq<P>`, `Eq.reflexive<P>` or
+`Eq.eq<P<U8>>` (the trait and the head of the type), matched against `@derive` (`declWords`). -/
+def instKey (n : String) : String :=
+  let n := ((n.splitOn "::").getLast?).getD n
+  match n.splitOn "<" with
+  | tr :: rest@(_ :: _) =>
+    let ty := String.ofList (("<".intercalate rest).toList.takeWhile fun c => c.isAlphanum || c == '_')
+    ((tr.splitOn ".").headD tr) ++ "<" ++ ty
+  | _ => ""
+
 /-- The source name a Core name comes from: `A` of a method `A$m`, `Eq` of `Eq.eq<U64>`,
 `pick` of an instance `pick<U64>`, `f` of a dependency's `pkg::file::f`. -/
 def sourceWord (n : String) : String :=
@@ -514,7 +558,8 @@ def Files.place (fs : Files) (name : String) (line : Nat) : Place :=
     | none => { file := "generated", line, own := false }
   match fs.files.find? fun f => f.start ≤ line && line < f.start + f.lines with
   | some f =>
-    if f.decls.contains w then { file := f.path, line := line + 1 - f.start, own := f.own }
+    if f.decls.contains w || f.decls.contains (instKey name) then
+      { file := f.path, line := line + 1 - f.start, own := f.own }
     else match fs.instances.get? w with
       -- a function of a module-template instance: at the template's line, the program's own
       -- when the instance is declared in its own files
