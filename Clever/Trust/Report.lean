@@ -364,12 +364,21 @@ private structure UnsafeUsage where
   rawOps        : List String := []
   rawOpFuns     : List String := []
   resizeUninit  : List String := []
+  /-- Functions calling the unchecked `Buf` access (`bufGetUnchecked`, `bufSetUnchecked`). -/
+  unchecked     : List String := []
 
 private def collectUnsafeUsage (core : Core.Program) (src : Option String) : UnsafeUsage := Id.run do
   let mut rawOps : List String := []
   let mut rawOpFuns : List String := []
   let mut resizeUninit : List String := []
+  let mut unchecked : List String := []
   for f in core.funcs ++ core.generics do
+    let calls := f.codeExprs.any fun e => Core.foldExpr (fun b x => b || match x with
+      | .call _ _ g _ => g.startsWith "bufGetUnchecked<" || g.startsWith "bufSetUnchecked<"
+      | _ => false) false e
+    if calls && !unchecked.contains f.name && !f.name.startsWith "bufGetUnchecked<" &&
+        !f.name.startsWith "bufSetUnchecked<" then
+      unchecked := unchecked ++ [f.name]
     let (ops, hasUninit) := f.codeExprs.foldl (fun (acc : List String × Bool) e =>
       Core.foldExpr (fun (os, ru) x => match x with
         | .sliceOp _ _ op _ _ _ =>
@@ -392,7 +401,7 @@ private def collectUnsafeUsage (core : Core.Program) (src : Option String) : Uns
         | .error _ => ([], [])
       else ([], [])
     | none => ([], [])
-  return { unsafeFuns, unsafeBlocks, rawOps, rawOpFuns, resizeUninit }
+  return { unsafeFuns, unsafeBlocks, rawOps, rawOpFuns, resizeUninit, unchecked }
 
 /-- Does Flow code use a signed op (SPEC-v2 §2.4)? Its C relies on clang's two's-complement
 conversions and arithmetic `>>`. -/
@@ -718,7 +727,7 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
   -- SPEC-v3 §11.4: unsafe code (`unsafe fun`, `unsafe { .. }`, `RawPtr` ops, `resizeUninit`)
   let uu := collectUnsafeUsage core i.src
   unless uu.unsafeFuns.isEmpty && uu.unsafeBlocks.isEmpty && uu.rawOps.isEmpty &&
-      uu.resizeUninit.isEmpty do
+      uu.resizeUninit.isEmpty && uu.unchecked.isEmpty do
     let mut parts : List String := []
     unless uu.unsafeFuns.isEmpty do
       parts := parts ++ [s!"{uu.unsafeFuns.length} unsafe fun ({", ".intercalate uu.unsafeFuns})"]
@@ -730,6 +739,8 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
       parts := parts ++ [s!"RawPtr ops ({", ".intercalate uu.rawOps}) in {", ".intercalate uu.rawOpFuns}"]
     unless uu.resizeUninit.isEmpty do
       parts := parts ++ [s!"resizeUninit in {", ".intercalate uu.resizeUninit}"]
+    unless uu.unchecked.isEmpty do
+      parts := parts ++ [s!"unchecked Buf access in {", ".intercalate uu.unchecked}"]
     rs := add { sec := "assumed", label := "unsafe code",
                 text := "; ".intercalate parts ++ " (SPEC-v3 §11.4; memory safety and initialization assumed, not proven)",
                 items := [.obj [
@@ -738,7 +749,8 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                     .obj [("function", .str fn), ("count", .num cnt)])),
                   ("rawPtrOps", .arr (uu.rawOps.map .str)),
                   ("rawPtrFuns", .arr (uu.rawOpFuns.map .str)),
-                  ("resizeUninit", .arr (uu.resizeUninit.map .str))]] } rs
+                  ("resizeUninit", .arr (uu.resizeUninit.map .str)),
+                  ("uncheckedBuf", .arr (uu.unchecked.map .str))]] } rs
   -- SPEC-v1 §8.5: the optimized C build calls each `@native` alternative in place of its
   -- reference; that the two agree is a tested law, not a proof
   let natives := Core.Native.pairs core

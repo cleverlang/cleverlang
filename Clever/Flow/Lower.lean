@@ -2805,6 +2805,7 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
   let some f := (← read).funcs[callee]? | fail s!"unknown function {callee}"
   if f.params.length != args.length then
     fail s!"call of {callee}: expected {f.params.length} arguments, got {args.length}"
+  if let some r ← uncheckedBufCall? callee args then return r
   let (ops, post) ← callArgs (f.params.zip args)
   -- SPEC-v3 §10.11: a heap value sent to another task (a channel element, a message
   -- argument, a value moved into a task at its spawn) is made unique first, so no block is
@@ -2879,6 +2880,59 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
       emit (.call .direct [c] Heap.cloneFn [.local d, .imm .w64 (← taskEsz t)])
       return some (.local c)
     pure (some (.local d))
+
+/-- The unchecked element access of unsafe code (SPEC-v3 §11.4, `Clever/Prelude/unsafe.clvr`):
+a call of an instance of `bufGetUnchecked(b, i)` / `bufSetUnchecked(b, i, v)` whose element
+type is a word (an integer, `Bool` or a float) is the access itself: the element's address
+from the block in `b`'s cell, with no length check and, for the write, no copy-on-write check
+(the caller guarantees `i < b.len` and, for the write, that `b`'s block is unique). The
+prelude bodies (`b[i]`, `b[i] = v`) are the reference semantics, which the Lean model and the
+kernel read; under the contract both agree. Outside the optimized pipeline (`assumes` off: the
+interpreter's code) the contract is stated as `assume`s, so the interpreter stops with an
+error where compiled code is undefined. Any other instance (a record or heap element type) is
+an ordinary call of the checked body. Arguments are evaluated in order, then the handle is
+read, as for every `Buf` operation. -/
+partial def uncheckedBufCall? (callee : String) (args : List Core.CallArg) :
+    M (Option (Option Operand)) := do
+  let isGet := callee.startsWith "bufGetUnchecked<"
+  let isSet := callee.startsWith "bufSetUnchecked<"
+  unless isGet || isSet do return none
+  let elemOk (pl : Core.Place) : M (Option Ty) := do
+    let .buf et := pl.ty | return none
+    match valTy? et with
+    | some (.bv _) => return some et
+    | _ => return none
+  let contract (h : Operand) (i : Operand) (write : Bool) : M Unit := do
+    if (← read).assumes then return
+    let len ← lenOf h
+    let c ← bin .ult .w64 i len "inb"
+    emit (.assume c "unsafe: index below the length (bufGetUnchecked/bufSetUnchecked)")
+    if write then
+      let rc ← fresh (.bv .w64) "rc"
+      emit (.load rc .w64 { base := h, offset := Heap.offRc })
+      let u ← bin .eq .w64 (.local rc) (.imm .w64 1) "uniq"
+      emit (.assume u "unsafe: a unique block (bufSetUnchecked)")
+  match isGet, args with
+  | true, [.ref pl, .val ie] =>
+    let some et ← elemOk pl | return none
+    let .mem cell ← placeLoc pl | fail "bufGetUnchecked: a Buf place that is not in memory"
+    let i ← need (← scalar ie)
+    let h ← cellHandle cell
+    contract h i false
+    let a ← indexAddr { base := h, offset := Heap.offData } i (← sizeOf et)
+    return some (← loadTy et a)
+  | false, [.refMut pl, .val ie, .val ve] =>
+    let some et ← elemOk pl | return none
+    let .mem cell ← placeLoc pl true | fail "bufSetUnchecked: a Buf place that is not in memory"
+    let i ← need (← scalar ie)
+    let i ← stabilize i
+    let v ← need (← scalar ve)
+    let h ← cellHandle cell
+    contract h i true
+    let a ← indexAddr { base := h, offset := Heap.offData } i (← sizeOf et)
+    storeTy et a (some v)
+    return some none
+  | _, _ => return none
 
 /-- SPEC-v3 §3.7: before a call of `f`, a member of the caller's recursive group, with
 argument operands `ops` (Flow parameter order, no `sret`): evaluate `f`'s measure on them

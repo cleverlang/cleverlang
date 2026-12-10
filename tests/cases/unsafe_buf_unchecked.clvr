@@ -1,0 +1,73 @@
+// `bufGetUnchecked(b, i)` / `bufSetUnchecked(b, i, v)` (SPEC-v3 §11.4, unsafe code only): the
+// element access without the length check and, for the write, without the copy-on-write
+// check. Every call here keeps the contract (`i < b.len`; the block written is unique), so
+// every target agrees with the reference bodies. Words of each width, a `Bool` and a float;
+// a write after a share made the block unique again (`b[0] = ..`, the checked write, copies
+// it first); a record element type, which is an ordinary call of the checked body.
+
+data Pair(val a: U64, val b: U64)
+
+// a running sum through unchecked reads and writes of a U64 buffer
+export fun words(n: U64): U64 {
+  var b = Buf<U64>()
+  for (k in 0u64 until n) { b.push(k *% 7u64) }
+  var t = 0u64
+  for (k in 0u64 until n) {
+    val x = unsafe { bufGetUnchecked(b, k) }
+    unsafe { bufSetUnchecked(b, k, x *% x +% t) }
+    t = t +% unsafe { bufGetUnchecked(b, k) }
+  }
+  t *% 1000u64 +% b.len
+}
+
+// narrow elements: the stored value keeps its width
+export fun narrow(n: U64): U64 {
+  var b8 = Buf<U8>()
+  var b32 = Buf<U32>()
+  for (k in 0u64 until n) {
+    b8.push(k.truncU8())
+    b32.push(k.truncU32())
+  }
+  var t = 0u64
+  for (k in 0u64 until n) {
+    unsafe { bufSetUnchecked(b8, k, bufGetUnchecked(b8, k) +% 200u8) }
+    unsafe { bufSetUnchecked(b32, k, bufGetUnchecked(b32, k) *% 3000000000u32) }
+  }
+  for (k in 0u64 until n) { t = t *% 31u64 +% b8[k].toU64() +% b32[k].toU64() }
+  t
+}
+
+// Bool elements
+export fun flags(n: U64): U64 {
+  var b = Buf<Bool>()
+  for (k in 0u64 until n) { b.push(k % 3u64 == 0u64) }
+  var t = 0u64
+  for (k in 0u64 until n) {
+    val f = unsafe { bufGetUnchecked(b, k) }
+    unsafe { bufSetUnchecked(b, k, !f) }
+    if (b[k]) { t = t + k }
+  }
+  t
+}
+
+// a block written after it was shared: the checked write copies it first (copy-on-write), so
+// the unchecked writes that follow write the unique copy and the shared one keeps its values
+export fun afterShare(n: U64): U64 {
+  var b = Buf<U64>()
+  for (k in 0u64 until n + 1u64) { b.push(k) }
+  val keep = b.share()
+  b[0u64] = 100u64
+  for (k in 1u64 until n + 1u64) { unsafe { bufSetUnchecked(b, k, k *% 10u64) } }
+  var t = 0u64
+  for (k in 0u64 until n + 1u64) { t = t *% 7u64 +% b[k] +% keep[k] }
+  t
+}
+
+// a record element type: the checked body (an out-of-bounds index traps as `b[i]` does)
+export fun records(n: U64, i: U64): U64 {
+  var b = Buf<Pair>()
+  for (k in 0u64 until n) { b.push(Pair(k, k *% k)) }
+  unsafe { bufSetUnchecked(b, i, Pair(1u64, 2u64)) }
+  val p = unsafe { bufGetUnchecked(b, i) }
+  p.a *% 100u64 +% p.b +% b.len
+}

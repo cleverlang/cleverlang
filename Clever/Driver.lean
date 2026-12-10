@@ -460,17 +460,27 @@ def withIoPrelude (prog : Syntax.Program) (src : String)
   if !used then return prog
   return { prog with decls := prog.decls ++ pre.decls }
 
-/-- The text of `Clever/Prelude/unsafe.clvr`: permission tokens (SPEC-v3 §11.4). (rev 2) -/
+/-- The text of `Clever/Prelude/unsafe.clvr`: permission tokens and the unchecked `Buf`
+access (SPEC-v3 §11.4). (rev 3) -/
 def unsafePrelude : String := include_str "Prelude/unsafe.clvr"
 
-/-- `prog` with the declarations of the unsafe prelude when it names `Perm`, `RawPtr` or
-`unsafe` (and declares none of the prelude's names itself). -/
+/-- The functions of the unsafe prelude that `Lower` compiles as the access itself
+(`Lower.uncheckedBufCall?`): reserved, so no program can give the name to code that is
+not unsafe. -/
+def uncheckedBufNames : List String := ["bufGetUnchecked", "bufSetUnchecked"]
+
+/-- `prog` with the declarations of the unsafe prelude when it names `Perm`, `RawPtr`,
+`unsafe` or one of `uncheckedBufNames` (and declares none of the prelude's names itself;
+declaring one of `uncheckedBufNames` is an error). -/
 def withUnsafePrelude (prog : Syntax.Program) (toks : Array Syntax.Token)
     (ids? : Option (Std.HashSet String) := none) : Except String Syntax.Program := do
+  for d in prog.decls do
+    if uncheckedBufNames.contains d.name then
+      throw (d.pos.errorAt s!"`{d.name}` is reserved for the unsafe prelude (Clever/Prelude/unsafe.clvr, SPEC-v3 §11.4)")
   let pre ← (Syntax.Parser.parseProgram unsafePrelude).mapError (s!"Clever/Prelude/unsafe.clvr:" ++ ·)
   let names := pre.decls.map (·.name)
   if prog.decls.any (names.contains ·.name) then return prog
-  unless mentions ids? toks ["Perm", "RawPtr", "unsafe"] do return prog
+  unless mentions ids? toks (["Perm", "RawPtr", "unsafe"] ++ uncheckedBufNames) do return prog
   return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/mmio.clvr`: hardware MMIO capability and barriers.

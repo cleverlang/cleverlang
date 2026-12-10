@@ -903,6 +903,7 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
 | `b.swap(i, j)` | `Unit`: exchanges elements `i` and `j` (`i` checked first, then `j`; then the block is made unique). The elements move: no reference count changes for heap elements (`SliceOp.bufSwap`, every backend and the Lean model; 2026-11-15) | `index out of bounds` |
 | `a.swapWith(i, b, j)` | `Unit`: exchanges `a[i]` and `b[j]` of two buffers of one type with different roots (`b` writable; one root is rejected, use `swap`); `i < a.len` checked first, then `j < b.len`, then both blocks made unique (`a` first). A move, as `swap` (`SliceOp.bufSwap` with two places, every backend and the Lean model; 2026-11-16) | `index out of bounds` |
 | `b.resizeUninit(n, fill)` (unsafe code only, §11.4) | `Unit`: `resize(n, fill)` in the reference semantics (interpreter, Lean model, kernel); compiled code (C, wasm, JS) leaves the added slots unfilled when `T` holds no heap values, so their contents are unspecified until written. A `T` holding heap values is always filled: every slot is dropped with the buffer, so it must hold a value (`SliceOp.bufResizeUninit`; 2026-11-16, `tests/cases/unsafe_resize_uninit`) | `out of memory` |
+| `bufGetUnchecked(b, i)`, `bufSetUnchecked(b, i, v)` (unsafe code only, §11.4) | `T` / `Unit`: `b[i]` / `b[i] = v` in the reference semantics; for a word element type compiled code does the access with no length check and (the write) no copy-on-write check, the caller guaranteeing `i < b.len` and a unique block (2026-12-10, `tests/cases/unsafe_buf_unchecked`) | none (undefined outside the contract) |
 | `b.copyRange(off, n)` | `Buf<T>?` (`None` if out of range) | `out of memory` |
 | `b.share()` | a second reference to the same contents | |
 | `b.toArray()`, `a.toBuf()` | `Array<T, N>?` with `N` taken from the expected type (an annotation or parameter; a builtin rule, since §3.2 has no constant type parameters), `Buf<T>` | `out of memory` (toBuf) |
@@ -6856,6 +6857,34 @@ modeled.
   field) gives different results on different targets, so `resizeUninit` belongs only where
   every slot is written before anything can read it.
   `tests/cases/unsafe_resize_uninit`, `err_unsafe_resize_uninit`.
+
+- **Unchecked `Buf` access** (2026-12-10). `bufGetUnchecked(b, i): T` and
+  `bufSetUnchecked(b, i, v)` (`b: &Buf<T>` / `&mut Buf<T>`, `i: U64`) are `unsafe fun`s of the
+  unsafe prelude (`Clever/Prelude/unsafe.clvr`; a program that names either gets it), so only
+  unsafe code calls them. Their bodies, `b[i]` and `b[i] = v`, are the reference semantics:
+  the Lean model and the kernel read them. For an element type that is a word (an integer,
+  `Bool` or a float), `Lower` compiles a call as the access itself (`uncheckedBufCall?`): the
+  handle is read from `b`'s cell after the arguments, and the element is loaded or stored at
+  `handle + 32 + i * size`, with no length check and, for the write, no copy-on-write check.
+  **The contract**, which the caller states by writing `unsafe`: `i < b.len`, and for
+  `bufSetUnchecked`, `b`'s block is unique (its count is 1: nothing has taken a second
+  reference since it was last written, grown or created). Under the contract compiled code
+  and the reference bodies agree (with a unique block the checked write writes in place
+  too); outside it compiled code is undefined. The interpreter's lowering (`assumes` off)
+  states the contract as `assume`s, so `clever run` stops with an interpreter error
+  (`assume violated: unsafe: index below the length` / `a unique block`) where compiled code
+  is undefined. Any other element type (a record, a heap value) is an ordinary call of the
+  checked body. The names are reserved: a program that declares one is refused (`` `bufGetUnchecked`
+  is reserved for the unsafe prelude ``). The trust report's `unsafe code` row lists the
+  functions that call them (`unchecked Buf access in ...`, JSON `uncheckedBuf`).
+  What it is for: a `Buf` used as a machine's memory, whose indices are addresses the
+  program computed itself and whose block nothing shares (cleverlean's Lean heap `rt.mem`,
+  where the length and uniqueness checks of `rt.mem[w]` cost 10-25% of the time of compiled
+  Lean code; cleverlean docs/perf.md). Safe code keeps `b[i]`: its checks are the facts the
+  optimizer removes where it can prove them.
+  `tests/cases/unsafe_buf_unchecked` (words of each width, `Bool`, a write after a share
+  made the block unique again, a record element type), `err_unsafe_unchecked` (a call
+  outside unsafe code), `err_unsafe_unchecked_reserved`.
 
 **Not built:** the Lean model of unsafe code (U2's memory model is not wired to the
 emitter: a program with unsafe code reports `skip: unsafe code` in the Lean column); Lower
