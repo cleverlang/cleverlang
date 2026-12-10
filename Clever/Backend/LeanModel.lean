@@ -3473,12 +3473,15 @@ function that uses `Atomic` or `Locked` state, directly or through a callee
 the laws of the rest of the file are modelled and proved as usual. -/
 def dropSuspend (p : Core.Program) : Core.Program :=
   let p := worldToModel p
+  -- generic definitions too: the model states each once beside its instances (`modelProgram`)
+  let all := p.funcs ++ p.generics
   let shared : Std.HashSet String :=
-    if p.funcs.any (·.name.startsWith "clv$locked$") || p.funcs.any (Core.Effects.localOf · |>.shared) then
-      (Core.Effects.inferShared p).foldl (fun h (n, b) => if b then h.insert n else h) {}
+    if all.any (·.name.startsWith "clv$locked$") || all.any (Core.Effects.localOf · |>.shared) then
+      (Core.Effects.inferShared { p with funcs := all }).foldl (fun h (n, b) => if b then h.insert n else h) {}
     else {}
   if p.funcs.any (·.isSuspend) || !shared.isEmpty then
-    { p with funcs := p.funcs.filter fun f => !f.isSuspend && !shared.contains f.name }
+    { p with funcs := p.funcs.filter fun f => !f.isSuspend && !shared.contains f.name,
+             generics := p.generics.filter fun f => !shared.contains f.name }
   else p
 
 /-- `clever_eq_laws` (SPEC-v3 §3.4): the laws of an `Eq` impl whose `eq` is equality. Every
