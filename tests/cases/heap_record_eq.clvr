@@ -1,0 +1,83 @@
+// `==` and `!=` on records and fixed arrays holding heap values (SPEC-v3 §2.3, §3.4): with no
+// `Eq` impl, field by field (element by element) over the operands read in place, so neither
+// operand nor any heap field moves; an operand that is not a place is held in a temporary
+// of the comparison. With `@derive(Eq)`, through the impl. The interpreter reports a leak or
+// a double free on every call; tests/heap/arrays/run.sh runs the C under ASan + UBSan.
+
+data Acc(val name: Bytes, val bal: U64)
+data Tagged(val acc: Acc, val tag: String, val k: U32)
+data Box<T>(val v: T, val k: U32)
+data Multi(val xs: Array<Bytes, 2>, val bs: Buf<U64>)
+@derive(Eq)
+data DAcc(val name: Bytes, val bal: U64)
+enum Sh { Circle(val name: String), Dot }
+@derive(Eq)
+enum DSh { Circle(val name: String), Dot }
+data WithEnum(val s: DSh, val n: U64)
+
+fun mk(n: U64): Acc = Acc(b"n", n)
+
+fun bit(b: Bool, k: U64): U64 = if (b) k else 0u64
+
+fun eqRef(a: &Acc, b: &Acc): Bool = a == b
+
+export fun recs(n: U64): U64 {
+  val a = Acc(b"n", n)
+  val b = Acc(b"n", n)
+  val c = Acc(b"m", n)
+  var s = bit(a == b, 1u64) + bit(a != c, 2u64) + bit(a == mk(n), 4u64) + bit(mk(n) == a, 8u64)
+  s = s + bit(mk(n) == mk(n), 16u64) + bit(Acc(b"n", n) != mk(n + 1u64), 32u64)
+  s = s + bit(eqRef(a, b), 64u64) + bit(eqRef(a, c), 128u64)
+  // the operands are still there
+  s + a.name.len * 1000u64 + b.bal * 10000u64
+}
+
+export fun nested(n: U64): U64 {
+  val t1 = Tagged(Acc(b"x", n), "t$n", 1u32)
+  val t2 = Tagged(Acc(b"x", n), "t$n", 1u32)
+  val t3 = Tagged(Acc(b"x", n), "t$n", 2u32)
+  val t4 = Tagged(Acc(b"y", n), "t$n", 1u32)
+  bit(t1 == t2, 1u64) + bit(t1 == t3, 2u64) + bit(t1 != t4, 4u64) + bit(t1.acc == t2.acc, 8u64)
+}
+
+export fun generic(n: U64): U64 {
+  val a = Box(Acc(b"g", n), 3u32)
+  val b = Box(Acc(b"g", n), 3u32)
+  val c = Box("s$n", 1u32)
+  val d = Box("s$n", 1u32)
+  bit(a == b, 1u64) + bit(c == d, 2u64) + bit(c != Box("s", 1u32), 4u64)
+}
+
+export fun arrays(n: U64): U64 {
+  val a = [b"a", Bytes.zeros(n)]
+  val b = [b"a", Bytes.zeros(n)]
+  val c = [b"a", Bytes.zeros(n + 1u64)]
+  var bb = Buf<U64>()
+  bb.push(n)
+  val m1 = Multi([b"q", b""], bb.share())
+  val m2 = Multi([b"q", b""], bb.share())
+  bb.push(1u64)
+  val m3 = Multi([b"q", b""], bb.share())
+  bit(a == b, 1u64) + bit(a == c, 2u64) + bit(m1 == m2, 4u64) + bit(m1 != m3, 8u64) +
+    a[1].len * 100u64
+}
+
+export fun derived(n: U64): U64 {
+  val a = DAcc(b"d", n)
+  val b = DAcc(b"d", n)
+  val w1 = WithEnum(DSh.Circle("c"), n)
+  val w2 = WithEnum(DSh.Circle("c"), n)
+  val w3 = WithEnum(DSh.Dot, n)
+  bit(a == b, 1u64) + bit(a != DAcc(b"e", n), 2u64) + bit(w1 == w2, 4u64) + bit(w1 == w3, 8u64)
+}
+
+fun eqArr(a: &Array<Bytes, 2>, b: &Array<Bytes, 2>): Bool = a == b
+
+export fun borrowed(n: U64): U64 {
+  val x = [Bytes.zeros(n), b"k"]
+  val y = [Bytes.zeros(n), b"k"]
+  val z = [Bytes.zeros(n), b"j"]
+  val ts = [Tagged(Acc(b"x", n), "t", 1u32), Tagged(Acc(b"x", 0u64), "t", 1u32)]
+  bit(eqArr(x, y), 1u64) + bit(eqArr(x, z), 2u64) + bit(ts[0] == ts[1], 4u64) +
+    bit(ts[0] != ts[1], 8u64) + x[0].len * 100u64
+}

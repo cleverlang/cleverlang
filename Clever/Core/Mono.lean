@@ -489,12 +489,19 @@ partial def shareOfPlace (env : RecordEnv) (pos : Pos) (pl : Place) : Expr :=
         else .record t rn (dd.fields.zipIdx.map fun (f, k) =>
           shareOfPlace env pos (.field f.ty pl rn f.name k))
       | none => placeE pl
+    | .array .. =>
+      -- a fixed array of heap values is shared as a whole (Elab's `shareOwned`)
+      if env.isHeapRecord t then .sliceOp t pos .bufShare [pl] [] false else placeE pl
     | _ => placeE pl
 where
   placeE : Place → Expr
     | .var t n m => .var t n m
-    | .field t b rn n k => .field t (placeE b) rn n k
+    | .field t b rn n k => if viaIndex b then .ofPlace t (.field t b rn n k) else .field t (placeE b) rn n k
     | pl => .ofPlace pl.ty pl
+  viaIndex : Place → Bool
+    | .index .. => true
+    | .field _ b .. | .variantField _ b .. => viaIndex b
+    | _ => false
 
 mutual
 /-- `e` in a position whose value is moved (`val = true`) or read in place. -/
