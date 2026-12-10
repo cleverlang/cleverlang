@@ -171,23 +171,46 @@ def segments (src : String) : List Seg × String := Id.run do
   return (segs.toList, mode)
 
 /-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when
-the line is in a file other than the entry (the entry's own positions are unchanged). -/
+the line is in a file other than the entry (the entry's own positions are unchanged). A
+position the message cites in its text, `at L:C` (`the first is at 11:1`, written by a pass
+that sees only the combined source, `Core.Traits`), is moved the same way. -/
 def relocate (src e : String) : String :=
   if !isCombined src then e else
-  Diag.map (relocateOne src) e
-where relocateOne (src e : String) : String :=
-  match e.splitOn ":" with
-  | l :: c :: _ =>
-    match l.toNat?, c.toNat? with
-    | some ln, some _ =>
-      let (segs, _) := segments src
-      let hit := segs.find? fun s =>
-        !s.isEntry && s.start ≤ ln && ln < s.start + (s.text.splitOn "\n").length
-      match hit with
-      | some s => s!"{s.path}:{ln + 1 - s.start}:" ++ (e.drop (l.length + 1)).toString
-      | none => e
-    | _, _ => e
-  | _ => e
+  let (segs, _) := segments src
+  Diag.map (relocateOne segs) e
+where
+  /-- `path:line` of line `ln` of the combined source, when it is in a file other than the entry. -/
+  fileLine? (segs : List Seg) (ln : Nat) : Option (String × Nat) :=
+    let hit := segs.find? fun s =>
+      !s.isEntry && s.start ≤ ln && ln < s.start + (s.text.splitOn "\n").length
+    hit.map fun s => (s.path, ln + 1 - s.start)
+  /-- Every `at L:C` in `t` at a line of another file, as `at path:L':C`. -/
+  inText (segs : List Seg) (t : String) : String :=
+    match t.splitOn "at " with
+    | [] => t
+    | first :: rest => rest.foldl (fun acc part =>
+        let digits (x : String) := x.takeWhile Char.isDigit |>.toString
+        let l := digits part
+        let afterL := (part.drop l.length).toString
+        let c := digits (afterL.drop 1).toString
+        -- the word `at` (not the end of `that`, `format`)
+        let word := acc.isEmpty || acc.endsWith " " || acc.endsWith "("
+        if word && !l.isEmpty && afterL.startsWith ":" && !c.isEmpty then
+          match fileLine? segs l.toNat! with
+          | some (path, ln) => acc ++ "at " ++ s!"{path}:{ln}" ++ afterL
+          | none => acc ++ "at " ++ part
+        else acc ++ "at " ++ part) first
+  relocateOne (segs : List Seg) (e : String) : String :=
+    match e.splitOn ":" with
+    | l :: c :: _ =>
+      match l.toNat?, c.toNat? with
+      | some ln, some _ =>
+        let rest := inText segs (e.drop (l.length + 1)).toString
+        match fileLine? segs ln with
+        | some (path, ln') => s!"{path}:{ln'}:" ++ rest
+        | none => l ++ ":" ++ rest
+      | _, _ => inText segs e
+    | _ => inText segs e
 
 /-! ## Global declarations -/
 
@@ -991,6 +1014,46 @@ private def headName : TypeExpr → Option String
   | .app _ n _ => some n
   | _ => none
 
+/-- The package (as the error names it) of a file: `package P`, or the file itself when it
+has no package. -/
+private def pkgWord (f : PFile) : String :=
+  if f.seg.pkg.isEmpty then s!"file {f.seg.path}" else s!"package `{f.seg.pkg}`"
+
+/-- Coherence rule 2, the orphan rule (SPEC-v3 §3.4): an `impl Tr for H` is in the package
+(for a file without one, the file) that declares `Tr` or the one that declares `H`, so two
+packages that each build cannot clash when a third uses both. A trait or type of the
+language, built in (the prelude's `Eq`, `Ord`, `Show`, `Codec`; the scalars, `String`,
+`Bytes`, `Buf`) or of package `std` (whose names are the language's, §8.1: `Monoid`), is no
+user package's: an impl of a language trait for a language type is in `std` or in the
+build's root package, the program itself, which no other package depends on (`impl Monoid
+for U64` for a `par reduce`, §5.4); in any other package it is an orphan, since two
+libraries could each write one. Checked at every impl of the build, before reachability,
+so the package that wrote it fails on its own. `todo` holds the declarations as written,
+`all` the same ones renamed (gnames). A single-file program (no combined source) never gets
+here: it is one package. -/
+private def checkOrphans (t : Tables) (rootPkg : String) (todo : Array (Decl × PFile))
+    (all : Array (Decl × List String × PFile)) : Except String Unit := do
+  let ownerOf : Std.HashMap String String := t.decls.foldl (fun h g => h.insert g.gname g.pkg) {}
+  for i in [0:all.size] do
+    let (d, _, f) := all[i]!
+    let .impl im := d | continue
+    let .impl src := todo[i]!.1 | continue
+    let here := f.seg.pkg
+    let trPkg := ownerOf.get? ((im.trait.splitOn "<").headD im.trait)
+    let hdPkg := (headName im.head).bind ownerOf.get?
+    if trPkg == some here || hdPkg == some here then continue
+    let lang (k : Option String) : Bool := k.isNone || k == some "std"
+    if lang trPkg && lang hdPkg && (here == "std" || here == rootPkg) then continue
+    let hd := (headName src.head).getD "its type"
+    let whose (what n : String) : Option String → String
+      | some k => if k.isEmpty then s!"{what} `{n}` is declared in the entry file"
+        else s!"{what} `{n}` is declared in package `{k}`"
+      | none => s!"{what} `{n}` is built in"
+    let lib := if lang trPkg && lang hdPkg then
+        "; an impl of a built-in or `std` trait for a built-in or `std` type is written only in the program's own package"
+      else ""
+    throw (src.pos.errorAt s!"orphan impl: `impl {src.trait} for {hd}` is in {pkgWord f}, but {whose "trait" src.trait trPkg} and {whose "type" hd hdPkg}; an impl is written in the package of its trait or of its type (SPEC-v3 §3.4 rule 2){lib}")
+
 /-- Two versions of one package in a build (an isolated `name__<hash8>`, `Load.collect`) may
 coexist only while neither meets the other: no package that requested a version may expose
 that version's types in its public API (a public function's parameter or result, a public
@@ -1121,6 +1184,7 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let renamed ← Par.parMapE (fun (d, f) => renameDecl t opts rootPkg f d) todo (minChunk := 8)
   let all : Array (Decl × List String × PFile) :=
     (renamed.zip todo).map fun ((d', refs, _, _), (_, f)) => (d', refs, f)
+  checkOrphans t rootPkg todo all
   -- reachability from the root files (a worklist over names)
   let globals : Std.HashSet String := t.decls.foldl (fun s g => s.insert g.gname) {}
   let mut byName : Std.HashMap String (List Nat) := {}

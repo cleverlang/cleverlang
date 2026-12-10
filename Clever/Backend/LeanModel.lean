@@ -3283,13 +3283,32 @@ elab \"clever_unfold_matchers\" : tactic => withMainContext do
     replaceMainGoal [← g.replaceTargetDefEq t']
 "
 
-/-- `g (T := UInt64) ..`: the generic of instance `f` at its type arguments, as a term. -/
-def monoTarget (env : Env) (f : Func) : Option (FnSig × FnSig × String) := do
+/-- The name of the instance of `impl tr for h` when another impl of `tr` has a head with
+the same carrier in the model (`String` and `Bytes` are both `Array UInt8`, `U128` and `I128`
+both `BitVec 128`): Lean cannot tell the two instances apart by type, so they are named and a
+`.mono` theorem picks one by name (`monoTarget`). `none`: the type finds the instance. -/
+def collidingInst? (env : Env) (tr : String) (h : Ty) : Option String :=
+  let c := tyStr env h
+  if env.prog.impls.any fun (tr', h') => tr' == tr && h' != h && tyStr env h' == c then
+    some s!"«inst${tr}${toString h}»"
+  else none
+
+/-- `g (T := UInt64) ..`: the generic of instance `f` at its type arguments (the named
+arguments, and the whole term). When a
+bound's instance at a type argument is one of two with the same carrier (`collidingInst?`),
+the term binds it as a local instance first (`letI := «inst$Show$String»; g ..`), which
+instance resolution prefers to the global ones. -/
+def monoTarget (env : Env) (f : Func) : Option (FnSig × FnSig × String × String) := do
   let (g, args) ← f.instOf
   let isig ← env.sig? f.name
   let gsig ← env.sig? g
   let named := env.namedArgs gsig.tparams (args.map (tyStr env))
-  pure (isig, gsig, named)
+  let bounds := ((env.prog.generics.find? (·.name == g)).map fun gf =>
+    (gf.tparams.zip args).flatMap fun (t, a) =>
+      ((gf.bounds.lookup t).getD []).filterMap fun b => collidingInst? env b a).getD []
+  let rhs := if bounds.isEmpty then s!"{gsig.lname}{named}" else
+    s!"({String.join (bounds.eraseDups.map (s!"letI := {·}; "))}{gsig.lname}{named})"
+  pure (isig, gsig, named, rhs)
 
 /-- The `.mono` theorems of the instances in `funcs` (dependency order): `f$U64.mono :
 f$U64 = f (T := UInt64)`. A non-recursive instance: `rfl`, or, when it calls a recursive
@@ -3310,7 +3329,7 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
   for f in funcs do
     if f.instOf.isNone || done.contains f.name then continue
     if f.recGroup.isEmpty then
-      let some (isig, gsig, named) := monoTarget env f | continue
+      let some (isig, gsig, _, rhs) := monoTarget env f | continue
       let callees := calleeMonos f
       let xs := (binders f).map (·.1)
       let _ := xs
@@ -3322,7 +3341,7 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
           let cs := ", ".intercalate callees
           s!"first | (rw [{cs}]; done) | ((try simp only [{cs}]) <;> clever_unfold_matchers <;> rfl)"
       out := out ++ [s!"/-- `{f.name}` is `{gsig.name}` at its type arguments (SPEC-v3 §3.8). -/\n\
-        theorem {isig.lname}.mono : {isig.lname} = {gsig.lname}{named} := {proof}\n"]
+        theorem {isig.lname}.mono : {isig.lname} = {rhs} := {proof}\n"]
       continue
     -- a recursive group of instances
     let members := f.recGroup.filterMap fun n => funcs.find? (·.name == n)
@@ -3331,7 +3350,7 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
       -- structural recursion (SPEC-v3 §3.7): by induction on the recursive argument, for a
       -- function recursive on its own (a mutual group or a nested inductive is not proved)
       let [m] := members | continue
-      let some (isig, gsig, named) := monoTarget env m | continue
+      let some (isig, gsig, _, rhs) := monoTarget env m | continue
       let datas := env.prog.datas
       let some i := (List.range m.params.length).find? fun i =>
         (Recursion.structuralAt datas id [m] i).toBool | continue
@@ -3347,14 +3366,14 @@ def emitMonos (env : Env) (funcs : List Func) : Except String (List String) := d
       let callees := calleeMonos m |>.filter (· != s!"{isig.lname}.mono")
       let simps := ", ".intercalate ("*" :: callees)
       out := out ++ [s!"/-- `{m.name}` is `{gsig.name}` at its type arguments, by induction on its recursive\n" ++
-        s!"argument (SPEC-v3 §3.8). -/\ntheorem {isig.lname}.mono : {isig.lname} = {gsig.lname}{named} := by\n" ++
+        s!"argument (SPEC-v3 §3.8). -/\ntheorem {isig.lname}.mono : {isig.lname} = {rhs} := by\n" ++
         s!"  funext {" ".intercalate xs}\n  induction _x{i}{gen} <;> (unfold {isig.lname} {gsig.lname}; " ++
         s!"clever_unfold_matchers; first | rfl | (simp (config := \{ contextual := true }) only [{simps}] <;> rfl) | " ++
         s!"simp (config := \{ contextual := true }) only [{simps}])\n"]
       continue
     let mut targets : List (Func × FnSig × FnSig × String) := []
     for m in members do
-      let some (isig, gsig, named) := monoTarget env m
+      let some (isig, gsig, named, _) := monoTarget env m
         | throw s!"LeanModel: `{m.name}` is in a recursive group of instances but is not an instance"
       targets := targets ++ [(m, isig, gsig, named)]
     let some (_, fsig, _, _) := targets.head? | continue
@@ -4524,7 +4543,8 @@ def modelParts (p : Core.Program) (moduleName : String) : Except String ModelPar
     let hm := match h with
       | .record n => ((p.caps.lookup n).map Ty.record).getD h
       | _ => h
-    s!"instance : {env.tname tr} {tyStr env hm} where\n" ++ "\n".intercalate fields ++ "\n"
+    let name := ((collidingInst? env tr h).map (· ++ " ")).getD ""
+    s!"instance {name}: {env.tname tr} {tyStr env hm} where\n" ++ "\n".intercalate fields ++ "\n"
   let mut emitted : List String := []
   let mut instDone : List Nat := []
   let mut plainDone : List Nat := []

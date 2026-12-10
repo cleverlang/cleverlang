@@ -135,24 +135,51 @@ def libPackages : IO (List (String × System.FilePath)) := do
         unless out.any (·.1 == n) do out := out ++ [(n, e.path)]
   return out
 
+/-- The source files of a library package directory, recursively (modules are directories
+under `src/`, SPEC-v3 §8.10), sorted, so the first file that declares a name is the same on
+every machine: `(path relative to the package, module path, file)`. -/
+partial def libFiles (dir : System.FilePath) (rel : List String := []) :
+    IO (List (List String × System.FilePath)) := do
+  let es ← try dir.readDir catch _ => pure #[]
+  let es := es.qsort (fun a b => a.fileName < b.fileName)
+  let mut files := []
+  let mut dirs := []
+  for e in es do
+    if ← e.path.isDir then
+      -- at the top only `src/` holds modules; a nested package (its own clever.toml) is
+      -- not part of this one
+      if (!rel.isEmpty || e.fileName == "src") && !(← (e.path / "clever.toml").pathExists) then
+        dirs := dirs ++ [e]
+    else if e.path.extension == some "clvr" || e.path.extension == some "clv" then
+      files := files ++ [(rel ++ [e.fileName], e.path)]
+  for d in dirs do files := files ++ (← libFiles d.path (rel ++ [d.fileName]))
+  return files
+
+/-- The import that brings the public name `n` of package `pn` declared in the file at `rel`
+(relative to the package): `import pn.n` for the package's root module (a file at its top
+or directly in `src/`), `import pn.m.{n}` for module `m` (the directories under `src/`). -/
+def importSuggestion (pn n : String) (rel : List String) : String :=
+  let dirs := rel.dropLast
+  let mods := if dirs.head? == some "src" then dirs.drop 1 else dirs
+  if mods.isEmpty then s!"import {pn}.{n}" else s!"import {pn}.{".".intercalate mods}.\{{n}}"
+
 /-- `e` with a help line on each unknown name some library package declares. -/
 def withImportHelp (e : String) : IO String := do
   let ms := Diag.split e
   unless ms.any (unknownNameIn? · |>.isSome) do return e
   let pkgs ← try libPackages catch _ => pure []
-  let mut files : List (String × System.FilePath × List String) := []
+  let mut files : List (String × List String × List String) := []
   for (pn, dir) in pkgs do
-    for f in ← (try dir.readDir catch _ => pure #[]) do
-      if f.path.extension == some "clvr" || f.path.extension == some "clv" then
-        let lines := (← IO.FS.readFile f.path).splitOn "\n"
-        files := files ++ [(pn, f.path, lines)]
+    for (rel, path) in ← libFiles dir do
+      let lines := (← IO.FS.readFile path).splitOn "\n"
+      files := files ++ [(pn, rel, lines)]
   let ms := ms.map fun m =>
     match unknownNameIn? m with
     | none => m
     | some n =>
       match files.find? (fun (_, _, ls) => ls.any (declaresPublic · n)) with
-      | some (pn, path, _) =>
-        Diag.withHelp m s!"package `{pn}` declares `{n}` ({path.fileName.getD ""}): `import {pn}.{n}`, with `{pn}` in the `[deps]` of clever.toml"
+      | some (pn, rel, _) =>
+        Diag.withHelp m s!"package `{pn}` declares `{n}` ({"/".intercalate rel}): `{importSuggestion pn n rel}`, with `{pn}` in the `[deps]` of clever.toml"
       | none => m
   return Diag.join ms
 
@@ -343,12 +370,12 @@ def ordPrelude : String := include_str "Prelude/ord.clvr"
 
 /-- The text of `Clever/Prelude/ord_text.clvr`: `Eq` and `Ord` of `String` and `Bytes` (SPEC-v3
 §2.13), their laws proven by `clever_text_laws`. (`include_str` is not a tracked input: edit
-this comment with the file, rev 2.) -/
+this comment with the file, rev 3.) -/
 def ordTextPrelude : String := include_str "Prelude/ord_text.clvr"
 
-/-- `prog` with `Clever/Prelude/ord.clvr` appended when it names `Eq`, `Ord` or `Ordering` or
-derives a trait, and declares none of the three itself; a program that does neither is
-unchanged. -/
+/-- `prog` with `Clever/Prelude/ord.clvr` and `Clever/Prelude/ord_text.clvr` appended when it
+names `Eq`, `Ord` or `Ordering` or derives a trait, and declares none of the three itself; a
+program that does neither is unchanged. -/
 def withOrdPrelude (prog : Syntax.Program) (src : String)
     (toks? : Option (Array Syntax.Token) := none) (ids? : Option (Std.HashSet String) := none) :
     Except String Syntax.Program := do
@@ -363,19 +390,14 @@ def withOrdPrelude (prog : Syntax.Program) (src : String)
     | none => Syntax.Lexer.tokenize src
   unless derives || mentions ids? userToks names do return prog
   let pre ← (Syntax.Parser.parseProgram ordPrelude).mapError (s!"Clever/Prelude/ord.clvr:" ++ ·)
-  -- `Eq`/`Ord` of `String` and `Bytes` for a program that names one as a type argument
-  -- (SPEC-v3 §2.13: `Buf<String>` sorts); others are unchanged
-  let textArg := (List.range userToks.size).any fun i =>
-    (userToks[i]?.map (·.tok)) == some .lt &&
-      ((userToks[i + 1]?.map (·.tok)) == some (.ident "String") ||
-       (userToks[i + 1]?.map (·.tok)) == some (.ident "Bytes"))
-  let text ← if textArg then
-      (Syntax.Parser.parseProgram ordTextPrelude).mapError (s!"Clever/Prelude/ord_text.clvr:" ++ ·)
-    else pure { decls := [] }
+  -- `Eq`/`Ord` of `String` and `Bytes` (SPEC-v3 §3.4 builtin impls, §2.13: `Buf<String>`
+  -- sorts) with the rest: whether a program has them must not depend on how its text names
+  -- the types (an inferred `same(a, b)` with `a: String` names none)
+  let text ← (Syntax.Parser.parseProgram ordTextPrelude).mapError (s!"Clever/Prelude/ord_text.clvr:" ++ ·)
   return { prog with decls := prog.decls ++ pre.decls ++ text.decls }
 
-/-- The text of `Clever/Prelude/show.clvr`: `Show` and its impls for integers and `Bool`
-(SPEC-v3 §3.4, §3.6). (rev 2) -/
+/-- The text of `Clever/Prelude/show.clvr`: `Show` and its impls for integers, `Bool`,
+`String` and `Bytes` (SPEC-v3 §3.4, §3.6; arrays: `Core.Elab.ensureArrayImpl`). (rev 3) -/
 def showPrelude : String := include_str "Prelude/show.clvr"
 
 /-- `prog` with `Clever/Prelude/show.clvr` appended when it names `Show` (a derive does) and

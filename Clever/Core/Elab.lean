@@ -5503,25 +5503,33 @@ partial def implements (t : Ty) (tr : String) : ElabM Bool := do
     | none =>
       match t with
       | .array e _ =>
-        -- SPEC-v3 §16.9.4: an array has `Eq` and `Ord` when its elements do
-        if (tr == "Eq" || tr == "Ord") && (← implements e tr) then
+        -- SPEC-v3 §16.9.4: an array has `Eq` and `Ord` when its elements do, and `Show`
+        -- (§3.4 builtin impls) when they do and the program has `Show`
+        if (tr == "Eq" || tr == "Ord" || (tr == "Show" && (← findDecl? "Show.show").isSome)) &&
+            (← implements e tr) then
           if tr == "Ord" then ensureArrayImpl t "Eq"
           ensureArrayImpl t tr
           pure true
         else pure false
       | _ => pure false
 
-/-- The impl of `Eq` or `Ord` for the array type `t` whose elements have it (SPEC-v3
-§16.9.4), written by Elab as the functions Mono takes for the impl's own:
-`Eq.eq<Array<E, n>>` is `a == b` (element by element) and `Ord.compare<Array<E, n>>` the
-`compare` of the first elements that differ, `Equal` if none do. -/
+/-- The impl of `Eq`, `Ord` or `Show` for the array type `t` whose elements have it (SPEC-v3
+§16.9.4, §3.4), written by Elab as the functions Mono takes for the impl's own:
+`Eq.eq<Array<E, n>>` is `a == b` (element by element), `Ord.compare<Array<E, n>>` the
+`compare` of the first elements that differ, `Equal` if none do, and
+`Show.show<Array<E, n>>` the elements' `show`s as `[a, b]` (what a derived `Show` writes for
+an array field, `Core.Derive.showValue`). -/
 partial def ensureArrayImpl (t : Ty) (tr : String) : ElabM Unit := do
   let .array _ n := t | return
-  let m := if tr == "Eq" then "eq" else "compare"
+  let m := if tr == "Eq" then "eq" else if tr == "Show" then "show" else "compare"
   let name := Mono.instName s!"{tr}.{m}" [t]
   if (← get).funcNames.contains name || (← get).funBusy.contains name then return
   let src := if tr == "Eq" then
       s!"fun f(a: &{t}, b: &{t}): Bool = a == b\n"
+    else if tr == "Show" then
+      s!"fun f(a: &{t}, out: &mut Buf<U8>) \{\n  out.push(91u8)\n  for (i in 0u64 until {n}u64) \{\n" ++
+      "    if (i > 0u64) {\n      out.push(44u8)\n      out.push(32u8)\n    }\n" ++
+      "    a[i].show(out)\n  }\n  out.push(93u8)\n}\n"
     else
       s!"fun f(a: &{t}, b: &{t}): Ordering \{\n  for (i in 0u64 until {n}u64) \{\n" ++
       s!"    val c = a[i].compare(b[i])\n    if (!orderingIs(c, 1u8)) \{ return c }\n  }\n" ++
