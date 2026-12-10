@@ -5,7 +5,8 @@
 # tests/prove_scope/app.clvr imports std and names `Eq` and `Ord`, so its program has the
 # prelude's impl laws (`Eq.reflexive<I32>`, `Ord.consistent<U8>`, `Eq.reflexive<String>`, ..)
 # besides its own: a top-level law, the derived laws of its record `Point` (with the model's
-# `Eq.lawful<Point>`) and the law of its trait's impl for `U32`.
+# `Eq.lawful<Point>`), the law of its trait's impl for `U32` and the laws of its impl of the
+# prelude's `Eq` for std's `FoldHasher`.
 #   1. by default its own laws are decided and the prelude's are not listed;
 #   2. with --all-deps the prelude's are proven too, and its own lines are the same;
 #   3. each manifest verifies in its own scope: `clever prove --verify` of the default one, and
@@ -24,7 +25,7 @@ fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 
 own=('double_add' 'Eq.lawful<Point>' 'Eq.reflexive<Point>' 'Eq.symmetric<Point>' 'Eq.transitive<Point>'
-     'Ord.consistent<Point>' 'Halve.small<U32>')
+     'Ord.consistent<Point>' 'Halve.small<U32>' 'Eq.reflexive<FoldHasher>' 'Eq.symmetric<FoldHasher>')
 deps=('Eq.reflexive<I32>' 'Ord.consistent<U8>' 'Eq.reflexive<String>' 'Ord.leTransitive<Bytes>')
 # the law names of a `clever prove` output
 names() { sed -nE 's/^(proven \(clever kernel( \+ lean)?\)|proven|unproven|FAILED) +([^ ]+).*/\3/p' "$1"; }
@@ -44,6 +45,8 @@ done
 grep -q '^proven (clever kernel)  double_add ' "$OUT/local.out" || bad "double_add is not proven by default"
 grep -q '^proven         Eq.reflexive<Point> ' "$OUT/local.out" || bad "Eq.reflexive<Point> is not proven by default"
 grep -q '^proven (clever kernel)  Halve.small<U32> ' "$OUT/local.out" || bad "Halve.small<U32> is not proven by default"
+# an impl of the prelude's trait for std's type, written here: the file's own
+grep -q '^proven (clever kernel)  Eq.reflexive<FoldHasher> ' "$OUT/local.out" || bad "Eq.reflexive<FoldHasher> is not proven by default"
 
 # 2. --all-deps: the prelude's laws too, and the file's own lines exactly as by default
 [[ $code_all == 0 ]] || bad "clever prove $F --all-deps: exit $code_all (log $OUT/all.out)"

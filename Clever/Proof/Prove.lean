@@ -342,6 +342,8 @@ def targetScope (src : String) : String → Bool := Id.run do
       | some e => (segs.filter (·.pkg == e.pkg)).map (·.text)
       | none => [src]
     else [src]
+  -- the first identifier of a trait or type text (`Codec<Scale>`: `Codec`; `eq::R`: `R`)
+  let lead (s : String) : String := (scopeIdents s).getLastD ""
   let mut names : Std.HashSet String := {}
   let mut impls : List (String × String) := []
   for t in texts do
@@ -354,15 +356,16 @@ def targetScope (src : String) : String → Bool := Id.run do
     for d in prog.decls do
       names := (scopeDeclNames d).foldl (·.insert ·) names
       if let .impl i := d then
+        -- (a head that is not a plain name matches every head of the trait)
         let head := match i.head with
-          | .named _ x | .app _ x _ => x
-          | _ => ""
-        impls := ((scopeIdents i.trait).headD "", ((scopeIdents head).headD "")) :: impls
+          | .named _ x | .app _ x _ => lead x
+          | _ => "*"
+        impls := (lead i.trait, head) :: impls
   return fun n => match implLawParts? n with
     | none => true
     | some (tr, h) =>
       (scopeIdents tr ++ scopeIdents h).any names.contains ||
-        impls.contains ((scopeIdents tr).getLastD "", (scopeIdents h).getLastD "")
+        impls.any fun (t, x) => t == lead tr && (x == "*" || x == lead h)
 
 /-- The laws a run with `scope` decides: those in it, every law with nothing to prove (listed
 `unproven` as before, at no cost), and, transitively, the laws their proofs name (Lean's, and
