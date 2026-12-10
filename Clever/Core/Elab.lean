@@ -6171,7 +6171,10 @@ partial def elabRecordCons (p : Pos) (rn : String) (args : List Syntax.Arg) (exp
     (tyArgs : Option (List Syntax.TypeExpr) := none) : ElabM Expr := do
   -- unsafe code mints permission tokens (SPEC-v3 §11.4)
   let minted := rn == "Perm" && (← get).f.inUnsafe
-  if ((← capModelOf? rn).isSome && (← get).f.capMember != some rn && !minted) || (← holdsCap? rn).isSome then
+  -- a record of capabilities other than `Io` (a *capability bundle*, SPEC-v3 §4.4) is built
+  -- from capabilities the caller owns: they move into it (`Caps.affine`), so no capability is
+  -- made and each still has one model value; only the standard capabilities can be fields
+  if ((← capModelOf? rn).isSome && (← get).f.capMember != some rn && !minted) || rn == "Io" then
     throwAt p s!"cannot construct capability `{rn}`: a capability enters a program only as a parameter of `main` or of an `export` (SPEC-v3 §4.4)"
   let dd ← getData p rn
   checkPrivate p dd none

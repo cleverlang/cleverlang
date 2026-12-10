@@ -2551,6 +2551,16 @@ walker, Lower and the backends are right.
     each stream exists once;
   - an oracle is split for concurrent use by consuming it: `net.split(): (Net, Net)`,
     whose model divides the answer sequence into two independent sequences (§10.2).
+  - **Capability bundles** (amended 2026-12-10): a program's own record whose fields are
+    standard capabilities (the fields `Io` has; a record field of any other cap class is
+    still refused) may be constructed, from capabilities the constructing function owns:
+    `var cx = Ctx(out, err, inp)` moves them in (each is gone from its variable, `Moves`),
+    so no capability is made and each resource still has one model value. The bundle is
+    affine like `Io`: lent `&mut cx` to callees, whose `&mut cx.out` lends one field; a
+    capability is never moved out of a borrowed bundle. `Io` itself is still only made by
+    the runtime. A bundle is one pointer where its fields would be one parameter each,
+    which matters to programs that pass several capabilities through every call
+    (`tests/io/bundle.clvr`; `err_eff_bundle_moved`, `err_eff_bundle_field_move`).
 - `cap class C models M { members }`: `M` is an ordinary data type (the **model**). Every
   member is an `extern fun` with a `this`/`&this`/`&mut this` receiver and a host symbol, or
   an ordinary function (an *attenuation*: it consumes this capability and returns another
