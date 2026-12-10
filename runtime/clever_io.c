@@ -81,6 +81,24 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
+/* <sys/wait.h> defines these only when no <stdlib.h> came first, and the generated C includes
+ * <stdlib.h> under -std=c11: the status encoding of Linux and macOS */
+#ifndef WNOHANG
+#define WNOHANG 1
+#endif
+#ifndef WIFEXITED
+#define WIFEXITED(s) (((s) & 0x7f) == 0)
+#endif
+#ifndef WEXITSTATUS
+#define WEXITSTATUS(s) (((s) >> 8) & 0xff)
+#endif
+#ifndef WIFSIGNALED
+#define WIFSIGNALED(s) (((signed char)(((s) & 0x7f) + 1) >> 1) > 0)
+#endif
+#ifndef WTERMSIG
+#define WTERMSIG(s) ((s) & 0x7f)
+#endif
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <termios.h>
@@ -1224,6 +1242,332 @@ uint64_t clever_fs_mtime(uint8_t *fs, uint8_t *p, uint64_t n) {
   if (leaf != lstack) free(leaf);
   if (own_pfd) close(pfd);
   return r;
+}
+
+/* ---- processes (`Fs.spawn`, `Fs.procWait`, `Fs.procKill`; SPEC-v3 §4.4 "Processes") -------
+ * Only the unconfined view starts a child: the run's root view (directory handle 0),
+ * read-write, with the run's root the file system's root (a child runs outside every
+ * confinement of `Fs`). The spec is parsed and everything the child needs (argv, envp, the
+ * candidate paths of the program, the messages) is built before fork, so the child calls
+ * only async-signal-safe functions (dup2, open, chdir, setsid, execve, write, _exit). The
+ * parent's ends of piped streams are file handles of `Fs` (mode 0 for stdout/stderr, mode 1
+ * for stdin), so `read`, `write` and `close` take them. Children are tracked by pid: only a
+ * child this program started and has not waited for can be waited for or killed. */
+extern char **environ;
+
+static pthread_mutex_t clv_proc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pid_t *clv_procs;     /* running children (pid, setsid flag in clv_proc_grp) */
+static uint8_t *clv_proc_grp;
+static size_t clv_nprocs, clv_capprocs;
+static int clv_proc_root = -1; /* is the run's root `/`? -1 unknown */
+
+static int clv_proc_root_is_slash(void) {
+  if (clv_proc_root < 0) {
+    struct stat a, b;
+    clv_proc_root = stat(clv_fs_root(), &a) == 0 && stat("/", &b) == 0 && a.st_dev == b.st_dev &&
+                    a.st_ino == b.st_ino ? 1 : 0;
+  }
+  return clv_proc_root;
+}
+
+static int clv_proc_track(pid_t pid, int grp) {
+  pthread_mutex_lock(&clv_proc_mu);
+  if (clv_nprocs == clv_capprocs) {
+    size_t nc = clv_capprocs ? 2 * clv_capprocs : 16;
+    pid_t *np = realloc(clv_procs, nc * sizeof *np);
+    if (np) clv_procs = np;
+    uint8_t *ng = np ? realloc(clv_proc_grp, nc) : 0;
+    if (ng) clv_proc_grp = ng;
+    if (!np || !ng) {
+      pthread_mutex_unlock(&clv_proc_mu);
+      return 0;
+    }
+    clv_capprocs = nc;
+  }
+  clv_procs[clv_nprocs] = pid;
+  clv_proc_grp[clv_nprocs] = (uint8_t)grp;
+  clv_nprocs++;
+  pthread_mutex_unlock(&clv_proc_mu);
+  return 1;
+}
+
+/* the index of child `pid`, or -1 (clv_proc_mu held) */
+static long clv_proc_find_locked(uint64_t pid) {
+  for (size_t i = 0; i < clv_nprocs; i++)
+    if ((uint64_t)clv_procs[i] == pid) return (long)i;
+  return -1;
+}
+
+typedef struct { const uint8_t *p; uint32_t n; } clv_span_t;
+
+static char *clv_proc_cstr(const uint8_t *p, size_t n) {
+  if (memchr(p, 0, n)) return 0;
+  char *s = malloc(n + 1);
+  if (!s) return 0;
+  memcpy(s, p, n);
+  s[n] = 0;
+  return s;
+}
+
+/* `name=...` of `e` names `nm` (nlen bytes)? */
+static int clv_proc_env_is(const char *e, const char *nm, size_t nlen) {
+  return strncmp(e, nm, nlen) == 0 && e[nlen] == '=';
+}
+
+uint64_t clever_fs_spawn(uint8_t *fs, uint8_t *spec, uint64_t n, uint8_t *hs, uint64_t hn) {
+  uint64_t ro = clv_fs_op(fs);
+  if (hn >= 24) memset(hs, 0, 24);
+  if (ro || clv_io_ld(fs) != 0 || hn < 24 || !clv_proc_root_is_slash()) return CLV_FAIL;
+  /* parse */
+  clv_span_t prog = {0, 0}, cwd = {0, 0}, xmsg = {0, 0}, ymsg = {0, 0};
+  int has_prog = 0, has_cwd = 0, clear = 0, grp = 0;
+  uint8_t mode[3] = {1, 1, 1};
+  size_t nargs = 0, nenv = 0;
+  for (uint64_t i = 0; i < n;) {
+    if (n - i < 5) return CLV_FAIL;
+    uint8_t tag = spec[i];
+    uint32_t len = (uint32_t)spec[i + 1] | (uint32_t)spec[i + 2] << 8 | (uint32_t)spec[i + 3] << 16 |
+                   (uint32_t)spec[i + 4] << 24;
+    if (n - i - 5 < len) return CLV_FAIL;
+    const uint8_t *b = spec + i + 5;
+    switch (tag) {
+    case 'c': prog.p = b; prog.n = len; has_prog = 1; break;
+    case 'a': nargs++; break;
+    case 'E': clear = 1; break;
+    case 'e': case 'u': nenv++; break;
+    case 'd': cwd.p = b; cwd.n = len; has_cwd = 1; break;
+    case 's':
+      if (len != 3 || b[0] > 2 || b[1] > 2 || b[2] > 2) return CLV_FAIL;
+      memcpy(mode, b, 3);
+      break;
+    case 'g': grp = 1; break;
+    case 'x': xmsg.p = b; xmsg.n = len; break;
+    case 'y': ymsg.p = b; ymsg.n = len; break;
+    default: return CLV_FAIL;
+    }
+    i += 5 + (uint64_t)len;
+  }
+  if (!has_prog || prog.n == 0) return CLV_FAIL;
+  uint64_t r = CLV_FAIL;
+  size_t nold = 0;
+  if (!clear)
+    for (char **e = environ; e && *e; e++) nold++;
+  char **argv = calloc(nargs + 2, sizeof(char *));
+  char **envp = calloc(nold + nenv + 1, sizeof(char *));
+  char **cands = 0;
+  size_t ncand = 0, ne = 0;
+  char *prog_s = 0, *cwd_s = 0, *path_s = 0;
+  int fds[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+  int nullfd[3] = {-1, -1, -1};
+  if (!argv || !envp) goto out;
+  prog_s = clv_proc_cstr(prog.p, prog.n);
+  if (!prog_s) goto out;
+  if (has_cwd) {
+    /* relative to the root, which is `/` */
+    cwd_s = malloc((size_t)cwd.n + 2);
+    if (!cwd_s || memchr(cwd.p, 0, cwd.n)) goto out;
+    cwd_s[0] = '/';
+    memcpy(cwd_s + 1, cwd.p, cwd.n);
+    cwd_s[cwd.n + 1] = 0;
+  }
+  /* argv and envp, in spec order */
+  {
+    size_t na = 0;
+    for (size_t k = 0; k < nold; k++) envp[ne++] = environ[k];
+    for (uint64_t i = 0; i < n;) {
+      uint8_t tag = spec[i];
+      uint32_t len = (uint32_t)spec[i + 1] | (uint32_t)spec[i + 2] << 8 | (uint32_t)spec[i + 3] << 16 |
+                     (uint32_t)spec[i + 4] << 24;
+      const uint8_t *b = spec + i + 5;
+      i += 5 + (uint64_t)len;
+      if (tag == 'a') {
+        if (!(argv[na++] = clv_proc_cstr(b, len))) goto out;
+      } else if (tag == 'e' || tag == 'u') {
+        const uint8_t *eq = tag == 'e' ? memchr(b, '=', len) : 0;
+        size_t nlen = tag == 'e' ? (eq ? (size_t)(eq - b) : (size_t)len) : (size_t)len;
+        if ((tag == 'e' && !eq) || nlen == 0 || memchr(b, 0, len)) goto out;
+        /* remove the name, then append the new value */
+        size_t w = 0;
+        for (size_t k = 0; k < ne; k++) {
+          if (!clv_proc_env_is(envp[k], (const char *)b, nlen)) {
+            envp[w++] = envp[k];
+            continue;
+          }
+          int inherited = 0;
+          for (size_t j = 0; j < nold; j++) if (envp[k] == environ[j]) { inherited = 1; break; }
+          if (!inherited) free(envp[k]);
+        }
+        for (size_t k = w; k < ne; k++) envp[k] = 0;
+        ne = w;
+        if (tag == 'e') {
+          char *s = clv_proc_cstr(b, len);
+          if (!s) goto out;
+          envp[ne++] = s; /* freed below: owned strings are those not in environ */
+        }
+      }
+    }
+    if (na == 0) {
+      /* argument 0 is the program */
+      if (!(argv[0] = strdup(prog_s))) goto out;
+    }
+  }
+  /* the program's candidate paths: itself when it has a `/`, else each directory of the
+   * child's PATH (as execvp: the default search path when it is not set) */
+  if (strchr(prog_s, '/')) {
+    cands = calloc(2, sizeof(char *));
+    if (!cands || !(cands[0] = strdup(prog_s))) goto out;
+    ncand = 1;
+  } else {
+    const char *path = "/bin:/usr/bin";
+    for (size_t k = 0; k < ne; k++)
+      if (clv_proc_env_is(envp[k], "PATH", 4)) path = envp[k] + 5;
+    path_s = strdup(path);
+    if (!path_s) goto out;
+    size_t nd = 1;
+    for (const char *q = path_s; *q; q++) nd += *q == ':';
+    cands = calloc(nd + 1, sizeof(char *));
+    if (!cands) goto out;
+    const char *q = path_s;
+    for (;;) {
+      const char *c = strchr(q, ':');
+      size_t dl = c ? (size_t)(c - q) : strlen(q);
+      size_t pl = strlen(prog_s);
+      char *s = malloc(dl + pl + 2);
+      if (!s) goto out;
+      if (dl == 0) {
+        memcpy(s, prog_s, pl + 1); /* an empty entry is the working directory */
+      } else {
+        memcpy(s, q, dl);
+        s[dl] = '/';
+        memcpy(s + dl + 1, prog_s, pl + 1);
+      }
+      cands[ncand++] = s;
+      if (!c) break;
+      q = c + 1;
+    }
+  }
+  /* the streams */
+  for (int k = 0; k < 3; k++) {
+    if (mode[k] == 0) {
+#ifdef __linux__
+      if (pipe2(fds[k], O_CLOEXEC) != 0) goto out;
+#else
+      if (pipe(fds[k]) != 0) goto out;
+      (void)fcntl(fds[k][0], F_SETFD, FD_CLOEXEC);
+      (void)fcntl(fds[k][1], F_SETFD, FD_CLOEXEC);
+#endif
+    } else if (mode[k] == 2) {
+      nullfd[k] = open("/dev/null", (k == 0 ? O_RDONLY : O_WRONLY) | O_CLOEXEC);
+      if (nullfd[k] < 0) goto out;
+    }
+  }
+  signal(SIGPIPE, SIG_IGN); /* a write to a pipe whose reader ended fails instead */
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) goto out;
+  if (pid == 0) {
+    signal(SIGPIPE, SIG_DFL);
+    for (int k = 0; k < 3; k++) {
+      int src = mode[k] == 0 ? fds[k][k == 0 ? 0 : 1] : mode[k] == 2 ? nullfd[k] : -1;
+      if (src >= 0 && dup2(src, k) < 0) _exit(255);
+    }
+    if (cwd_s && chdir(cwd_s) != 0) {
+      if (ymsg.n) (void)!write(2, ymsg.p, ymsg.n);
+      _exit(255);
+    }
+    if (grp) (void)setsid();
+    int err = ENOENT;
+    for (size_t k = 0; k < ncand; k++) {
+      execve(cands[k], argv, envp);
+      if (errno != ENOENT && errno != ENOTDIR) err = errno;
+      if (errno == ENOEXEC) break;
+    }
+    (void)err;
+    if (xmsg.n) (void)!write(2, xmsg.p, xmsg.n);
+    _exit(255);
+  }
+  /* parent */
+  for (int k = 0; k < 3; k++) {
+    if (mode[k] != 0) continue;
+    int mine = fds[k][k == 0 ? 1 : 0];
+    close(fds[k][k == 0 ? 0 : 1]);
+    fds[k][k == 0 ? 0 : 1] = -1;
+    if (!clv_fs_set_mode(mine, k == 0 ? 2 : 1)) {
+      close(mine);
+      fds[k][k == 0 ? 1 : 0] = -1;
+      continue;
+    }
+    if (k == 0) atomic_fetch_add_explicit(&clv_fs_writers, 1, memory_order_relaxed);
+    uint64_t h = (uint64_t)mine + 1;
+    memcpy(hs + 8 * k, &h, 8);
+    fds[k][k == 0 ? 1 : 0] = -1;
+  }
+  clv_proc_track(pid, grp);
+  r = (uint64_t)pid;
+out:
+  for (int k = 0; k < 3; k++) {
+    if (fds[k][0] >= 0) close(fds[k][0]);
+    if (fds[k][1] >= 0) close(fds[k][1]);
+    if (nullfd[k] >= 0) close(nullfd[k]);
+  }
+  if (argv) {
+    for (size_t k = 0; argv[k]; k++) free(argv[k]);
+    free(argv);
+  }
+  if (envp) {
+    for (size_t k = 0; k < ne; k++) {
+      int inherited = 0;
+      for (size_t j = 0; j < nold; j++) if (envp[k] == environ[j]) { inherited = 1; break; }
+      if (!inherited) free(envp[k]);
+    }
+    free(envp);
+  }
+  if (cands) {
+    for (size_t k = 0; k < ncand; k++) free(cands[k]);
+    free(cands);
+  }
+  free(prog_s);
+  free(cwd_s);
+  free(path_s);
+  return r;
+}
+
+uint64_t clever_fs_proc_wait(uint8_t *fs, uint64_t p, uint64_t block) {
+  clv_fs_op(fs);
+  pthread_mutex_lock(&clv_proc_mu);
+  long i = clv_proc_find_locked(p);
+  pthread_mutex_unlock(&clv_proc_mu);
+  if (i < 0) return CLV_FAIL;
+  int status;
+  pid_t r;
+  do r = waitpid((pid_t)p, &status, block ? 0 : WNOHANG);
+  while (r < 0 && errno == EINTR);
+  if (r == 0) return CLV_AGAIN;
+  if (r < 0) return CLV_FAIL;
+  pthread_mutex_lock(&clv_proc_mu);
+  i = clv_proc_find_locked(p);
+  if (i >= 0) {
+    clv_procs[i] = clv_procs[clv_nprocs - 1];
+    clv_proc_grp[i] = clv_proc_grp[clv_nprocs - 1];
+    clv_nprocs--;
+  }
+  pthread_mutex_unlock(&clv_proc_mu);
+  if (WIFEXITED(status)) return (uint64_t)WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + (uint64_t)WTERMSIG(status);
+  return CLV_FAIL;
+}
+
+uint64_t clever_fs_proc_kill(uint8_t *fs, uint64_t p, uint64_t group) {
+  clv_fs_op(fs);
+  pthread_mutex_lock(&clv_proc_mu);
+  long i = clv_proc_find_locked(p);
+  pthread_mutex_unlock(&clv_proc_mu);
+  if (i < 0) return CLV_FAIL;
+  int r = group ? killpg((pid_t)p, SIGKILL) : kill((pid_t)p, SIGKILL);
+  /* a child that has not reached its setsid yet has no group of its own */
+  if (r != 0 && group && errno == ESRCH) r = kill((pid_t)p, SIGKILL);
+  return r == 0 ? 0 : CLV_FAIL;
 }
 
 uint64_t clever_fs_close(uint8_t *fs, uint64_t h) {

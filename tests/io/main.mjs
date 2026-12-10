@@ -269,6 +269,10 @@ const imports = { env: {
     if (rel === null) return FAIL;
     try { return BigInt.asUintN(64, fs.statSync(host(rel), { bigint: true }).mtimeNs); } catch { return FAIL; }
   },
+  // no processes on this host (SPEC-v3 §4.4 "Processes")
+  clever_fs_spawn: (o, p, n, q, m) => { fsOp(o); return FAIL; },
+  clever_fs_proc_wait: (o, p, b) => { fsOp(o); return FAIL; },
+  clever_fs_proc_kill: (o, p, g) => { fsOp(o); return FAIL; },
   clever_fs_map_open: (o, p, n) => {
     fsOp(o);
     const rel = relPath(ld(o), p, n);

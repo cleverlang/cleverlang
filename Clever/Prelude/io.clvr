@@ -265,6 +265,9 @@ fun FsAt.sync(&mut this, h: U64): U64 = this.answer()
 fun FsAt.syncDir(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.rename(&mut this, from: &Bytes, to: &Bytes): U64 = this.answer()
 fun FsAt.mtime(&mut this, path: &Bytes): U64 = this.answer()
+fun FsAt.spawn(&mut this, spec: &Bytes, hs: &mut Bytes): U64 = this.answerInto(hs)
+fun FsAt.procWait(&mut this, p: U64, block: U64): U64 = this.answer()
+fun FsAt.procKill(&mut this, p: U64, group: U64): U64 = this.answer()
 fun FsAt.mapOpen(&mut this, path: &Bytes): U64 = this.answer()
 fun FsAt.mapLen(&mut this, id: U64): U64 = this.answer()
 fun FsAt.mapDirect(&mut this, id: U64): U64 = this.answer()
@@ -407,6 +410,25 @@ cap class Fs models FsAt {
   // (fsFail: no such file)
   extern fun mtime(&mut this, path: &Bytes): U64 = "clever_fs_mtime"
 
+  // ---- processes (SPEC-v3 §4.4, "Processes") ----
+  // A child process runs outside every confinement of `Fs`, so only the unconfined view may
+  // start one: the run's root view (not `under`, not `readOnly`), read-write, with the run's
+  // root the file system's root (`CLEVER_ROOT=/`); any other view answers fsFail.
+  // `spec` describes the child (`procSpec*` below builds it): the program, looked up in the
+  // child's `PATH` when it has no `/`, its arguments, environment changes, working directory
+  // (relative to the root), what its standard streams are, and the bytes it writes to its
+  // standard error before it exits with status 255 when it cannot change to the directory or
+  // execute the program. The child's process id, or fsFail; `hs` (24 bytes) receives the
+  // file handles of the parent's ends of the piped streams (stdin, stdout, stderr; 0 when
+  // not piped), little-endian: `read`, `write` and `close` take them like file handles.
+  extern fun spawn(&mut this, spec: &Bytes, hs: &mut Bytes): U64 = "clever_fs_spawn"
+  // the exit status of child `p` (128 + the signal's number when a signal ended it); with
+  // `block` = 0 procRunning while it runs. A child is waited for once; fsFail for anything
+  // that is not a child this program started and has not yet waited for.
+  extern fun procWait(&mut this, p: U64, block: U64): U64 = "clever_fs_proc_wait"
+  // child `p` (with `group` = 1: its process group) killed (SIGKILL); 0, or fsFail
+  extern fun procKill(&mut this, p: U64, group: U64): U64 = "clever_fs_proc_kill"
+
   // the view confined to the directory `path` (attenuation: consumes this view). A path
   // that is not a directory gives a view in which every operation fails.
   fun under(this, path: &Bytes): Fs {
@@ -510,6 +532,30 @@ cap class Fs models FsAt {
 const fsFail: U64 = 18446744073709551615u64
 // what a non-blocking `recv` or `send` answers when it would block
 const netAgain: U64 = 18446744073709551614u64
+// what `Fs.procWait` answers for a child that is still running
+const procRunning: U64 = 18446744073709551614u64
+
+// A process spec for `Fs.spawn` is a sequence of fields, each a tag byte, the length of its
+// bytes (4 bytes, little-endian) and the bytes. Tags: `c` the program (exactly one), `a` an
+// argument (repeated, in order; the program is argument 0), `E` start from an empty
+// environment (else the parent's), `e` `NAME=VALUE` set, `u` `NAME` removed (in order),
+// `d` the working directory (relative to the run's root; else the parent's), `s` three
+// bytes, how stdin, stdout and stderr are given (procPiped, procInherit, procNull), `g` a
+// new session (setsid), `x` / `y` what the child writes to its standard error when it
+// cannot execute the program / change to the directory. No byte string may contain a NUL.
+fun procSpecPut(spec: &mut Buf<U8>, tag: U8, b: &Bytes) {
+  spec.push(tag)
+  val n = b.len
+  spec.push((n & 255u64).truncU8())
+  spec.push(((n >> 8u64) & 255u64).truncU8())
+  spec.push(((n >> 16u64) & 255u64).truncU8())
+  spec.push(((n >> 24u64) & 255u64).truncU8())
+  spec.append(b)
+}
+// `s` field values
+const procPiped: U64 = 0u64
+const procInherit: U64 = 1u64
+const procNull: U64 = 2u64
 // `wait` without a time limit
 const netForever: U64 = 18446744073709551615u64
 // edge-triggered flag for `Net.watch` / `Net.watchBatch` (`interest | netEdge`)

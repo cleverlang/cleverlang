@@ -2602,6 +2602,41 @@ walker, Lower and the backends are right.
     `io.args.envString(name)` (lib/std/io.clvr).
   - `main(io: Io): U8`: the value is the process's exit status (interpreter, native, wasm);
     `main(io: Io)` without a result exits 0 as before.
+- **Processes** (amended 2026-12-10). Three members of `Fs` start, wait for and kill child
+  processes; their models are oracle answers like every other member (`FsAt.spawn` writes the
+  answer's bytes into the handle buffer):
+  - `spawn(spec: &Bytes, hs: &mut Bytes): U64` — the child's process id, or `fsFail`. A child
+    runs outside every confinement of `Fs` (it is an ordinary process of the user), so **only
+    the unconfined view** may start one: the run's root view (no `under`), not `readOnly`, and
+    the run's root the file system's root (`CLEVER_ROOT=/`). Every other view answers
+    `fsFail`; an attenuated `Fs` still cannot reach beyond its directory. No new field of `Io`
+    and no new authority: a program that holds the unconfined root `Fs` can already read and
+    write every file the user can, programs included.
+  - The spec is a sequence of fields, each a tag byte, a 4-byte little-endian length and that
+    many bytes (`procSpecPut(spec, tag, bytes)` appends one): `c` the program (looked up in the
+    child's `PATH` when it contains no `/`, as `execvp`), `a` the arguments in order
+    (argument 0 included; default: the program), `E` an empty environment instead of the
+    parent's, `e` `NAME=VALUE` and `u` `NAME` applied in order, `d` the working directory
+    (relative to the root), `s` three bytes for stdin, stdout and stderr (`procPiped` 0,
+    `procInherit` 1, `procNull` 2: `/dev/null`), `g` a new session (`setsid`), `x` / `y` the
+    bytes the child writes to its standard error before it exits with status 255 when it
+    cannot execute the program / change to the directory. No byte string may contain a NUL
+    (`fsFail`).
+  - `hs` (at least 24 bytes) receives the handles of the parent's ends of the piped streams
+    (stdin, stdout, stderr; 0 when not piped), little-endian. They are file handles of the
+    view: `read` (stdout, stderr: until the buffer is full or the child closed its end),
+    `write` (stdin) and `close` take them; positional members (`readAt`, `seek`, ...) fail.
+    Writing to a pipe whose reader has ended fails instead of raising `SIGPIPE`.
+  - `procWait(p, block): U64` — the exit status of child `p`, `128 + n` when signal `n`
+    ended it; with `block = 0` `procRunning` while it runs. A child is waited for once.
+    `procKill(p, group): U64` — `SIGKILL` to the child (with `group = 1` to its process group,
+    the child itself when it has not started its session yet); 0 or `fsFail`. Both answer
+    `fsFail` for a process id that is not a child this program started and has not waited for,
+    so no other process of the user can be waited for or signalled.
+  - Hosts: native (runtime/clever_io.c: `fork` + `execve`, everything built before the fork so
+    that the child calls only async-signal-safe functions); the interpreter and wasm have no
+    processes (`spawn` answers `fsFail`, the handles 0). Under `--sandbox` (§4.5 rule 5)
+    `fork` is refused, so `spawn` answers `fsFail`. Test: tests/io/proc.sh.
 
 ### 4.5 No ambient authority
 
@@ -2631,8 +2666,8 @@ walker, Lower and the backends are right.
    in a `[[bin]]` print `clv_install_sandbox()` into the executable and call it first in
    `main`. macOS: a Seatbelt profile, `(deny default)` plus, with `Fs`, read/write beneath the
    real path of `$CLEVER_ROOT` (the directory `Fs` is confined to) and, with `Net`,
-   `network*` and the resolver's files; no `process-fork`/`process-exec` ever (no capability
-   starts a process). Linux: Landlock (every file right of the running ABI handled, allowed
+   `network*` and the resolver's files; no `process-fork`/`process-exec` ever (`Fs.spawn`, §4.4
+   "Processes", answers `fsFail` in a sandboxed program). Linux: Landlock (every file right of the running ABI handled, allowed
    beneath the root with `Fs`; TCP bind/connect handled without `Net`), `no_new_privs`, and a
    seccomp filter (`execve`, `execveat`, `fork`, `vfork`, `clone` without `CLONE_THREAD`:
    `EPERM`; `clone3`: `ENOSYS`; without `Net`, `socket` of anything but `AF_UNIX`: `EPERM`).

@@ -1352,6 +1352,13 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
   | "clever_fs_map_close", [.bv _ id] =>
     if (mapAt id).isSome then ret M { ws with mapH := ws.mapH.set! (id - 1) none } 0
     else ret M ws fsFail
+  -- the interpreter's world has no processes (`Fs.spawn`, SPEC-v3 §4.4 "Processes"): no
+  -- child starts, the handles are 0
+  | "clever_fs_spawn", [.ptr _, .bv _ _, .ptr y, .bv _ m] =>
+    let M ← wr M y ⟨Array.replicate (min m 24) 0⟩
+    ret M ws fsFail
+  | "clever_fs_proc_wait", [.bv _ _, .bv _ _] => ret M ws fsFail
+  | "clever_fs_proc_kill", [.bv _ _, .bv _ _] => ret M ws fsFail
   | _, _ => throw s!"Interp: {name}: bad arguments"
 
 /-- The network of the interpreter (SPEC-v3 §4.4): the oracle `World.peers`. A listener

@@ -1,0 +1,150 @@
+// SPEC-v3 §4.4 "Processes": `Fs.spawn`, `Fs.procWait`, `Fs.procKill` (tests/io/proc.sh).
+// With argument `child` it is the child: it echoes standard input to standard output in upper
+// case, writes `err:` and an environment variable to standard error and exits 7. Otherwise:
+//   1. a child with all three streams piped: input written and closed, output and error read
+//      to the end, exit status 7;
+//   2. environment: a variable set, one removed, the working directory changed (`d`);
+//   3. a missing program: the child writes the `x` message and exits 255;
+//   4. a missing working directory: the `y` message, 255;
+//   5. kill + wait: 128 + 9; wait again: fsFail; a non-child: fsFail; try-wait: procRunning;
+//   6. a confined view (`under`) and a read-only one refuse (fsFail).
+// Standard output must equal tests/io/proc.out.
+
+fun hex(out: &mut Out, what: &Bytes, v: U64) {
+  out.write(what)
+  out.write(b" ")
+  if (v == fsFail) { out.println(b"fsFail") } else if (v == procRunning) { out.println(b"procRunning") } else { out.printU64(v) }
+}
+
+fun le(b: &Bytes, k: U64): U64 {
+  var v = 0u64
+  for (i in 0u64 until 8u64) { v = v | (b[8u64 * k + i].toU64() << (8u64 * i)) }
+  v
+}
+
+// everything from handle `h` (a pipe) until its end, then closed
+partial fun drain(fs: &mut Fs, h: U64): Bytes {
+  var all = Bytes()
+  var buf = Bytes.zeros(7)
+  while (true) {
+    val k = fs.read(h, buf)
+    if (k == fsFail || k == 0u64) { break }
+    all.append(buf.sub(0u64, k))
+    if (k < buf.len) { break }
+  }
+  fs.close(h)
+  all
+}
+
+partial fun child(out: &mut Out, err: &mut Out, inp: &mut In, args: &Args): U8 {
+  var buf = Bytes.zeros(64)
+  var all = Bytes()
+  while (true) {
+    val k = inp.read(buf)
+    for (i in 0u64 until k) {
+      val c = buf[i]
+      all.push(if (c >= 97u8 && c <= 122u8) { c - 32u8 } else { c })
+    }
+    if (k < buf.len) { break }
+  }
+  out.write(all)
+  var e = Bytes()
+  e.append(b"err:")
+  val v = args.env(b"PROC_TEST_VAR")
+  if (v == null) { e.append(b"<unset>") } else { e.append(v) }
+  val g = args.env(b"PROC_TEST_GONE")
+  if (g == null) { e.append(b",gone") } else { e.append(b",still there") }
+  err.println(e)
+  7u8
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() >= 1u64 && args.bytes(0u64) == b"child") { return child(out, err, inp, args) }
+  val self = args.bytes(0u64)       // this program's absolute path
+  var hs = Bytes.zeros(24)
+  // 1. all three streams piped
+  var s = Bytes()
+  procSpecPut(s, 99u8, self)
+  procSpecPut(s, 97u8, self)
+  procSpecPut(s, 97u8, b"child")
+  var st = Bytes()
+  st.push(procPiped.truncU8())
+  st.push(procPiped.truncU8())
+  st.push(procPiped.truncU8())
+  procSpecPut(s, 115u8, st)
+  procSpecPut(s, 101u8, b"PROC_TEST_VAR=one")
+  val p = fs.spawn(s, hs)
+  out.println(if (p != fsFail && p != 0u64) { b"spawned" } else { b"spawn failed" })
+  hex(out, b"write", fs.write(le(hs, 0u64), b"hello, child\n"))
+  fs.close(le(hs, 0u64))
+  out.write(b"stdout ")
+  out.write(drain(fs, le(hs, 1u64)))
+  out.write(b"stderr ")
+  out.write(drain(fs, le(hs, 2u64)))
+  hex(out, b"wait", fs.procWait(p, 1u64))
+  hex(out, b"wait again", fs.procWait(p, 1u64))
+  // 2. environment and working directory; stdin from /dev/null, stderr piped
+  var s2 = Bytes()
+  procSpecPut(s2, 99u8, b"sh")
+  procSpecPut(s2, 97u8, b"sh")
+  procSpecPut(s2, 97u8, b"-c")
+  procSpecPut(s2, 97u8, b"pwd; echo \"[$PROC_TEST_VAR][${PROC_TEST_GONE-unset}]\" >&2; exit 3")
+  procSpecPut(s2, 101u8, b"PROC_TEST_GONE=set, then removed")
+  procSpecPut(s2, 117u8, b"PROC_TEST_GONE")
+  procSpecPut(s2, 101u8, b"PROC_TEST_VAR=two")
+  procSpecPut(s2, 100u8, b"tmp")
+  var st2 = Bytes()
+  st2.push(procNull.truncU8())
+  st2.push(procPiped.truncU8())
+  st2.push(procPiped.truncU8())
+  procSpecPut(s2, 115u8, st2)
+  val p2 = fs.spawn(s2, hs)
+  hex(out, b"stdin handle", le(hs, 0u64))
+  out.write(b"pwd ")
+  out.write(drain(fs, le(hs, 1u64)))
+  out.write(b"env ")
+  out.write(drain(fs, le(hs, 2u64)))
+  hex(out, b"wait", fs.procWait(p2, 1u64))
+  // 3. a missing program
+  var s3 = Bytes()
+  procSpecPut(s3, 99u8, b"no-such-program-anywhere")
+  procSpecPut(s3, 120u8, b"could not execute external process 'no-such-program-anywhere'\n")
+  var st3 = Bytes()
+  st3.push(procNull.truncU8())
+  st3.push(procNull.truncU8())
+  st3.push(procPiped.truncU8())
+  procSpecPut(s3, 115u8, st3)
+  val p3 = fs.spawn(s3, hs)
+  out.write(b"missing ")
+  out.write(drain(fs, le(hs, 2u64)))
+  hex(out, b"wait", fs.procWait(p3, 1u64))
+  // 4. a missing working directory
+  var s4 = Bytes()
+  procSpecPut(s4, 99u8, b"sh")
+  procSpecPut(s4, 100u8, b"no/such/dir")
+  procSpecPut(s4, 121u8, b"could not change directory to /no/such/dir\n")
+  procSpecPut(s4, 115u8, st3)
+  val p4 = fs.spawn(s4, hs)
+  out.write(b"bad cwd ")
+  out.write(drain(fs, le(hs, 2u64)))
+  hex(out, b"wait", fs.procWait(p4, 1u64))
+  // 5. kill
+  var s5 = Bytes()
+  procSpecPut(s5, 99u8, b"sleep")
+  procSpecPut(s5, 97u8, b"sleep")
+  procSpecPut(s5, 97u8, b"30")
+  procSpecPut(s5, 103u8, b"")
+  val p5 = fs.spawn(s5, hs)
+  hex(out, b"try-wait", fs.procWait(p5, 0u64))
+  hex(out, b"kill", fs.procKill(p5, 1u64))
+  hex(out, b"wait", fs.procWait(p5, 1u64))
+  hex(out, b"kill again", fs.procKill(p5, 0u64))
+  hex(out, b"not a child", fs.procWait(1u64, 0u64))
+  // 6. attenuated views refuse
+  var ro = fs.readOnly()
+  hex(out, b"read-only", ro.spawn(s5, hs))
+  var sub = ro.under(b"tmp")
+  hex(out, b"under", sub.spawn(s5, hs))
+  0u8
+}
