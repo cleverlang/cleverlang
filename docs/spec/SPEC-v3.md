@@ -4714,7 +4714,7 @@ server sends both lines). The common errors that have one:
 | type mismatch between integer types | `.toT()` when every value fits, else `.checkedT()` / `.truncT()` |
 | type mismatch: `Bool` expected, an integer found | a comparison |
 | integer literal does not fit | the smallest unsigned type that holds it |
-| field `length`/`size`/`count` of a `String`, `Buf`, slice | `.len()` |
+| field `length`/`size`/`count` of a `String`, `Buf`, slice | `.len` (a field) |
 | missing argument(s), too many arguments | the parameter list |
 | syntax: `fn`/`func`/`def`, `struct`/`class`/`interface`, `let x`, `-> T` after the parameters, `x++`, `e as T`, `c ? a : b`, `*p`, a `}` that closes nothing | `fun`, `data`/`enum`/`trait`, `val`/`var`, `: T`, `x += 1`, the conversions, `if (c) a else b`, the name itself, the braces |
 
