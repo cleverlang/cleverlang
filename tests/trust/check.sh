@@ -12,6 +12,8 @@
 #   (`sha256sum`/`shasum`), and the wasm `size` row equals the code section that
 #   tests/trust/wasm_code_size.py reads from the linked module.
 # * Every lemma Clever/Trust/Legalize.lean names exists in Clever/Flow/LegalizeProofs.lean.
+# * What the build uses (§6.1): tests/trust/reach/ imports std; the report lists only the std
+#   code the program reaches, each function block under the file that declares it.
 # * Hash invariance: tests/trust/hash/check.sh.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -62,7 +64,7 @@ done
 # programs without laws to prove: Mono instances (poly), externs with models (effects), the
 # assumed lock and atomics of shared state (SPEC-v3 §10.12)
 for src in tests/cases/poly_generic_fun.clvr tests/cases/eff_extern_models.clvr tests/cases/adt_result.clvr \
-    tests/cases/shared_locked.clvr tests/cases/shared_atomic.clvr; do
+    tests/cases/shared_locked.clvr tests/cases/shared_atomic.clvr tests/trust/reach/std_monoid.clvr; do
   name=$(basename "$src" .clvr)
   "$CLEVER" trust "$src" --no-env > "$OUT/$name.trust.txt"
   golden "$name.trust.txt" "$OUT/$name.trust.txt"
@@ -74,6 +76,23 @@ for name in shared_locked shared_atomic; do
     || { echo "$name: no 'assumed shared state' row in its trust report"; bad=1; }
 done
 echo "golden trust reports: $n compared"
+
+# what the build uses (SPEC-v3 §6.1): a std import adds no rows for std code the program does
+# not reach, and a function block names the file that declares the function
+R=tests/trust/reach
+if grep -Eq "^assumed|^ +(laws|extern contracts|capability refinements) |^function " "$OUT/std_monoid.trust.txt"; then
+  echo "std_monoid: the report lists std code the program does not use:"; cat "$OUT/std_monoid.trust.txt"; bad=1
+fi
+"$CLEVER" trust $R/std_base64.clvr --no-env > "$OUT/std_base64.trust.txt"
+for want in "function base64Encode  (lib/std/src/base64/base64.clvr:" "function strIsUtf8  (Clever/Prelude/text.clvr:"; do
+  grep -Fq "$want" "$OUT/std_base64.trust.txt" || { echo "std_base64: no '$want' in its trust report"; bad=1; }
+done
+if grep -Eq "^function .*\($R/std_base64.clvr:" "$OUT/std_base64.trust.txt" \
+   || grep -Eq "^ +(extern contracts|capability refinements) " "$OUT/std_base64.trust.txt"; then
+  echo "std_base64: std functions labelled with the program's file, or unused externs listed:"
+  grep -E "^function|extern|capab" "$OUT/std_base64.trust.txt"; bad=1
+fi
+echo "reachability: std_monoid lists no std code, std_base64 names std's and the prelude's files"
 
 # environment rows
 "$CLEVER" wasm lib/crypto/src/hash/sha256.clvr -o "$OUT/env.wasm" --trust-report "$OUT/env.txt" 2> "$OUT/env.log"
