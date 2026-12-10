@@ -6647,8 +6647,9 @@ n.fetchAdd(1u64); n.load(); n.store(5u64); n.compareAndSwap(5u64, 6u64)
 - `locked class A(var ..) { fun .. }` is an `actor class` (§10.2) whose members run **on the
   calling thread under the object's lock** instead of as messages: `A(..).share()` gives a
   `Locked<A>`, and `r.m(args)` locks, runs member `m` against the state, unlocks and
-  returns. It is not a suspension point, so any code may call it (logic and `partial`
-  functions too: a locked call is a function of the state, §10.3), not only `suspend` code.
+  returns. It is not a suspension point, so any function may call it (logic and `partial`
+  functions too: a locked call is a function of the state, §10.3), not only `suspend` code;
+  contracts, laws, invariants and constants may not (Rules, below).
 - `Atomic<T>` for `T` in `U64`, `I64`, `U32`, `I32`: `load`, `store`, `swap`,
   `fetchAdd`, `fetchSub`, `fetchAnd`, `fetchOr`, `compareAndSwap(expected, new): Bool`, all
   sequentially consistent.
@@ -6673,6 +6674,11 @@ n.fetchAdd(1u64); n.load(); n.store(5u64); n.compareAndSwap(5u64, 6u64)
   rule (a cost, not an error).
 - **No lock inside a lock.** A member takes no `Locked<_>` or `Atomic<_>` parameter and the
   state holds none, so no thread waits for a lock while holding one.
+- **Not in claims or `par`.** A contract (`requires`, `ensures`), law, loop invariant or
+  constant may not use a `Locked<_>` or `Atomic<_>`, directly or through a function it calls
+  (a claim over shared mutable state would not be a claim about values), and neither may a
+  `par for` / `par(..)` region. The Lean model leaves the functions that use shared state out,
+  as it does `suspend` code (§10.5), so the laws of the rest of a file are modelled and proven.
 - The state holds scalars, flat heap values and records and arrays of those.
 - `Locked<A>` is the record `Locked$A` (a lock word, then `A`'s state), kept where its maker
   keeps it; tasks reach it through `&` (structured concurrency, §10.2, makes the maker

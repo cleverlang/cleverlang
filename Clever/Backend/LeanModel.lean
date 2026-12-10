@@ -1,6 +1,7 @@
 import Clever.Core.Core
 import Clever.Core.Walk
 import Clever.Core.Caps
+import Clever.Core.Effects
 import Clever.Core.Recursion
 import Clever.Core.ParOutline
 import Clever.Core.MapGen
@@ -2978,9 +2979,10 @@ def features (p : Program) : Features :=
     boundary := p.funcs.any (·.requires.any (·.boundary))
     records := tys.any (tyHas fun t => t matches .slice (.record _)) ||
       exprs.any (foldExpr (fun b e => b || exprRecords e) false)
+    -- a field's `Buf<I64>` (`Atomic<I64>`'s cell) renders its elements with `renderI` too
     signed := tys.any (tyHas (·.isSInt)) ||
       p.datas.any (fun d => (d.fields ++ d.variants.flatMap (·.fields)).any fun f =>
-        tyHas (·.isSInt) f.ty) ||
+        tyHas (fun t => t.isSInt || match t with | .buf e => tyHas (·.isSInt) e | _ => false) f.ty) ||
       exprs.any (foldExpr (fun b e => b || tyHas (·.isSInt) e.ty ||
         (match e with | .cast _ .checked _ => true | _ => false)) false)
     prims := (exprs.flatMap primsOf).eraseDups
@@ -3464,10 +3466,23 @@ def worldToModel (p : Core.Program) : Core.Program :=
 
 /-- SPEC-v3 §10.5: `suspend` functions, task bodies and scheduler operations are the
 program fragment of concurrency; the model leaves them out (difftest reports their calls as
-`skip: program fragment`), and models the logic they call as usual. -/
+`skip: program fragment`), and models the logic they call as usual. Shared state (SPEC-v3
+§10.12) is left out the same way: the members of a `locked class` (`clv$locked$..`) and every
+function that uses `Atomic` or `Locked` state, directly or through a callee
+(`Core.Effects.inferShared`). No law, contract or invariant may use them (`Core.Effects`), so
+the laws of the rest of the file are modelled and proved as usual. -/
 def dropSuspend (p : Core.Program) : Core.Program :=
   let p := worldToModel p
-  if p.funcs.any (·.isSuspend) then { p with funcs := p.funcs.filter (!·.isSuspend) } else p
+  -- generic definitions too: the model states each once beside its instances (`modelProgram`)
+  let all := p.funcs ++ p.generics
+  let shared : Std.HashSet String :=
+    if all.any (·.name.startsWith "clv$locked$") || all.any (Core.Effects.localOf · |>.shared) then
+      (Core.Effects.inferShared { p with funcs := all }).foldl (fun h (n, b) => if b then h.insert n else h) {}
+    else {}
+  if p.funcs.any (·.isSuspend) || !shared.isEmpty then
+    { p with funcs := p.funcs.filter fun f => !f.isSuspend && !shared.contains f.name,
+             generics := p.generics.filter fun f => !shared.contains f.name }
+  else p
 
 /-- `clever_eq_laws` (SPEC-v3 §3.4): the laws of an `Eq` impl whose `eq` is equality. Every
 call `Eq.eq$T a b` of the goal is rewritten by `Eq.lawful$T` to `decide (a = b)`; what is left
@@ -4451,8 +4466,6 @@ def buildEnv (p : Program) (moduleName : String) : Except String (Env × List Fu
 /-- Build the parts of the Lean 4 model (namespace `moduleName`) of the program; see the
 module documentation for the encoding. -/
 def modelParts (p : Core.Program) (moduleName : String) : Except String ModelParts := do
-  if p.funcs.any (·.name.startsWith "clv$locked$") then
-    throw "LeanModel: shared state (locked classes, SPEC-v3 §10.12) is not modelled"
   let modName := quoteIdent moduleName
   let p ← Core.ParOutline.runGenerics p
   let pc := dropSuspend p

@@ -405,6 +405,11 @@ def desugar (prog : Program) : Except String (Program × List TraitInfo × List 
           errAt m.pos s!"trait method `{t.name}.{m.name}` cannot be `export`, `extern`, `const`, `@hw` or `@native`"
         if let some q := (m.params.drop 1).find? (·.name == "this") then
           errAt q.pos s!"`this` must be the first parameter of `{t.name}.{m.name}`"
+        -- a function-typed parameter makes the method a template (SPEC-v3 §3.5), and trait
+        -- methods that are templates are not built (§3.11): reject it here, before the later
+        -- passes meet a template call they cannot resolve
+        if let some q := m.params.find? (fun q => q.ty matches .fn ..) then
+          errAt q.pos s!"not implemented yet: trait method `{t.name}.{m.name}` takes the function-typed parameter `{q.name}`; a trait method cannot be a template (SPEC-v3 §3.11). Take the function in a top-level function, or pass a value the impls interpret"
         if m.ret.isNone && !m.traitReq then
           if let .expr _ := m.body then
             errAt m.pos s!"trait method `{t.name}.{m.name}`: declare its result type"
