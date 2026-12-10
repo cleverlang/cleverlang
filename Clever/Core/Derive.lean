@@ -461,8 +461,8 @@ private partial def jsonEnc (tps : List String) (p : Pos) (k : Nat) (e : Expr) (
   | .app _ "Result" [a, b] =>
     -- `{"Ok":v}` or `{"Err":e}` (serde's form of a `Result`)
     let r := s!"cdc$r{k}"
-    let ok ← jsonEnc p (k * 10 + 1) (.field p (I p r) "value") a
-    let er ← jsonEnc p (k * 10 + 2) (.field p (I p r) "error") b
+    let ok ← jsonEnc tps p (k * 10 + 1) (.field p (I p r) "value") a
+    let er ← jsonEnc tps p (k * 10 + 2) (.field p (I p r) "error") b
     -- read through a second reference (a copy of a value without heap parts): the field is
     -- borrowed in place, and a payload may be a record or enum holding heap values
     let e := .methodCall p e "share$" []
@@ -613,6 +613,7 @@ and the encoding stays self-delimiting and canonical. `decode` tries each varian
 recursive enum decodes through `E$jsonDec(b, off, fuel)`, as `Codec<Scale>` does. -/
 def deriveJsonEnum (p : Pos) (d : EnumDecl) : Except String (List Decl) := do
   let tr := "Codec<Json>"
+  let tps := d.tparams.map (·.2)
   let en := d.name
   let head := headOf p en d.tparams
   let recursive := d.variants.any (·.fields.any (mentionsName en ·.ty))
@@ -650,7 +651,7 @@ def deriveJsonEnum (p : Pos) (d : EnumDecl) : Except String (List Decl) := do
         let fk := s!"cdc$f{k}_{j}"
         let fkey := (if j > 0 then [44] else []) ++ keyBytes f.name
         es := es ++ [.valDecl p fk none (.bytesLit p fkey), callS p "jsonPutRaw" [outE p, I p fk]] ++
-          (← jsonEnc p base (fld p "this" f.name) f.ty)
+          (← jsonEnc tps p base (fld p "this" f.name) f.ty)
         ds := ds ++ [.valDecl p fk none (.bytesLit p fkey), advance p "jsonExpectRaw" [I p fk]] ++
           (← jsonDec p base f.ty s!"cdc$x{k}_{j}" rec? sameHead)
       es := es ++ [pushByte p (u8Lit p 125), pushByte p (u8Lit p 125), .expr p (.unitLit p)]
