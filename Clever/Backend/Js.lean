@@ -40,7 +40,7 @@ open Clever.Flow
 
 /-- The runtime (`runtime/clever_rt.mjs`): its module-level part and its instance part.
 Lake does not track `include_str`: after editing the runtime, rebuild this file (any edit
-here, or `lake build` after removing its `.olean`; rev 4: an exhausted stack is the trap `stack overflow`). -/
+here, or `lake build` after removing its `.olean`; rev 5: arenas, SPEC-v3 §2.6). -/
 def runtimeText : String := include_str "../../runtime/clever_rt.mjs"
 
 def runtimeParts : String × String :=
@@ -361,6 +361,8 @@ where
       | some p => uopnd fc p
       | none => pure "0"
     emit ind s!"{← lname fc d} = hrealloc({q}, {← uopnd fc n});"
+  | .arenaEnter d => do emit ind s!"{← lname fc d} = arenaEnter();"
+  | .arenaExit a => do emit ind s!"arenaExit({← uopnd fc a});"
 
 partial def hasAlloca (is : List Inst) : Bool := is.any fun
   | .alloca .. => true

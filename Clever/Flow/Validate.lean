@@ -926,7 +926,8 @@ mutual
 /-- The locals instruction `i` may write, at any depth. -/
 def writesOfI : Inst → List LocalId
   | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. => [d]
+  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d ..
+  | .arenaEnter d => [d]
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writesOf b
   | .ite _ t e => writesOf t ++ writesOf e
@@ -957,7 +958,8 @@ def memWritesI (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap Stri
         | some g => if (wm.map fun m => m &&& (1 <<< k) != 0).getD true then gs.push g else gs
         | none => gs
       | _ => gs) gs, true)
-  | .halloc .., (gs, _) | .hfree .., (gs, _) | .hrealloc .., (gs, _) | .par .., (gs, _) => (gs, true)
+  | .halloc .., (gs, _) | .hfree .., (gs, _) | .hrealloc .., (gs, _) | .par .., (gs, _)
+  | .arenaEnter .., (gs, _) | .arenaExit .., (gs, _) => (gs, true)
   | .alloca d .., (gs, w) => match roots.get? d with
     | some g => (gs.push g, w)
     | none => (gs, w)
@@ -1075,7 +1077,7 @@ def instName : Inst → String
   | .call _ _ n _ => s!"call {n}" | .ite .. => "ite" | .loop l _ => s!"loop {l}"
   | .block l _ => s!"block {l}" | .br l => s!"br {l}" | .brIf _ l => s!"brIf {l}"
   | .trap r _ => s!"trap {r}" | .ret _ => "ret" | .halloc .. => "halloc" | .hfree .. => "hfree"
-  | .hrealloc .. => "hrealloc"
+  | .hrealloc .. => "hrealloc" | .arenaEnter .. => "arenaEnter" | .arenaExit .. => "arenaExit"
   | .par .. => "par" | .assume .. => "assume" | _ => "an instruction"
 
 def describe (side : Nat) (s : Side) (i : Inst) : M String := do
@@ -1281,6 +1283,22 @@ def walk : Nat → List Inst → List Inst → Side → Side → M (Option (Side
       unless ta == (← use 1 b p') do throw "heap frees differ"
       unless a.world == b.world do throw "memory differs at a heap free"
       let w ← mk (.res (← mk (.op "hfree" [ta, a.world] []) anyRng) 0) anyRng
+      a := { a with world := w }
+      b := { b with world := w }
+      xs := xs'; ys := ys'
+    | .arenaEnter d, .arenaEnter d' =>
+      unless a.world == b.world do throw "memory differs at an arena entry"
+      let e ← mk (.op "arenaEnter" [a.world] []) anyRng
+      let r ← mk (.res e 0) anyRng
+      let w ← mk (.res e 1) anyRng
+      a := { bind a d r with world := w }
+      b := { bind b d' r with world := w }
+      xs := xs'; ys := ys'
+    | .arenaExit q, .arenaExit q' =>
+      let tq ← use 0 a q
+      unless tq == (← use 1 b q') do throw "arena exits differ"
+      unless a.world == b.world do throw "memory differs at an arena exit"
+      let w ← mk (.res (← mk (.op "arenaExit" [tq, a.world] []) anyRng) 0) anyRng
       a := { a with world := w }
       b := { b with world := w }
       xs := xs'; ys := ys'
@@ -1517,7 +1535,7 @@ def readsOfI : Inst → List LocalId
   | .fillBytes a b n =>
     (b :: n :: a.base :: a.index.toList).filterMap fun | .local x => some x | _ => none
   | .halloc _ n _ => [n].filterMap fun | .local x => some x | _ => none
-  | .hfree p => [p].filterMap fun | .local x => some x | _ => none
+  | .hfree p | .arenaExit p => [p].filterMap fun | .local x => some x | _ => none
   | .hrealloc _ p n => (n :: p.toList).filterMap fun | .local x => some x | _ => none
   | .call _ _ _ vs | .ret vs | .prim _ _ vs =>
     vs.filterMap fun | .local x => some x | _ => none
@@ -1632,7 +1650,7 @@ def ptrFlow : Inst → PtrFlow
   | .not _ _ a | .zext _ _ _ a | .trunc _ _ _ a | .sext _ _ _ a => { leaks := [a] }
   | .select _ _ c a b => { leaks := [c, a, b] }
   | .halloc _ n _ => { leaks := [n] }
-  | .hfree p => { leaks := [p] }
+  | .hfree p | .arenaExit p => { leaks := [p] }
   | .hrealloc _ p n => { leaks := n :: p.toList }
   | .par _ c n => { leaks := [c, n] }
   | .ite c .. | .brIf c _ | .assume c _ => { leaks := [c] }
@@ -1803,7 +1821,7 @@ partial def regionScan (f : Func) (kept : Std.HashMap String Nat := {}) :
       | .copyBytes a b n => n :: a.index.toList ++ b.index.toList
       | .fillBytes a b n => b :: n :: a.index.toList
       | .halloc _ n _ => [n]
-      | .hfree p => [p]
+      | .hfree p | .arenaExit p => [p]
       | .hrealloc _ p n => n :: p.toList
       -- an argument of a direct call whose callee keeps no pointer to that parameter is
       -- the buffer lent for the call (`callRegions`): not an escape
@@ -1928,6 +1946,10 @@ def renameCopyI (base : Nat) (pfx : String) (exit : String) (ds : List LocalId) 
   | .hrealloc d p n =>
     let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
     [.hrealloc (base + d) (p.map op) (op n)]
+  | .arenaEnter d => [.arenaEnter (base + d)]
+  | .arenaExit q =>
+    let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
+    [.arenaExit (op q)]
   | .call k ds' g vs =>
     let op : Operand → Operand := fun | .local n => .local (base + n) | o => o
     [.call k (ds'.map (base + ·)) g (vs.map op)]

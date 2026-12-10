@@ -313,6 +313,15 @@ inductive Inst where
   traps; otherwise `heapUsed += cost(size) - cost(size(p))`. Backends may resize in place
   (`realloc`). -/
   | hrealloc (dst : LocalId) (p : Option Operand) (size : Operand)
+  /-- Open an arena (SPEC-v3 §2.6): `dst : bv 32` := its id (its depth, 1 for the outermost
+  open arena). Every block `halloc` (or `hrealloc` of nothing) makes until the matching
+  `arenaExit` belongs to it; `hfree` of an arena block has no effect, and `hrealloc` of one
+  makes a new block of the same arena (the old one, like a freed one, is released at exit). -/
+  | arenaEnter (dst : LocalId)
+  /-- Close the arena `a : bv 32`, which must be the innermost open one: `heapUsed -= Σ cost`
+  of its blocks, all released at once. Every block of the arena must be dead (freed) by then:
+  a live one is an interpreter **error** (a value escaped the arena: a compiler bug). -/
+  | arenaExit (a : Operand)
   deriving Repr, BEq, Inhabited
 
 /-- A Flow function. `params` are the ids of parameter locals, in order; every local
@@ -491,7 +500,7 @@ partial def stripGhost (xs : List Inst) : List Inst := xs.filterMap fun i => mat
 /-- The locals `xs` writes, at any depth, once per write. -/
 partial def writes (xs : List Inst) : List LocalId := xs.flatMap fun i => match i with
   | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. => [d]
+  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. | .arenaEnter d => [d]
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writes b
   | .ite _ t e => writes t ++ writes e
@@ -512,7 +521,7 @@ partial def reads (xs : List Inst) : List LocalId := xs.flatMap fun i =>
     | .copyBytes a b n => n :: addrReads a ++ addrReads b
     | .fillBytes a b n => b :: n :: addrReads a
     | .halloc _ n _ => [n]
-    | .hfree p => [p]
+    | .hfree p | .arenaExit p => [p]
     | .hrealloc _ p n => n :: p.toList
     | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
     | .par _ c n => [c, n]

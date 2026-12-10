@@ -47,7 +47,8 @@ partial def localsOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   | .copyBytes a b n => ad a ++ ad b ++ op n
   | .fillBytes a b n => ad a ++ op b ++ op n
   | .halloc d n _ => d :: op n
-  | .hfree p => op p
+  | .hfree p | .arenaExit p => op p
+  | .arenaEnter d => [d]
   | .hrealloc d p n => d :: (p.map op).getD [] ++ op n
   | .call _ ds _ vs => ds ++ vs.flatMap op
   | .block _ b | .loop _ b => localsOf b
@@ -60,7 +61,7 @@ partial def localsOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
 partial def writesOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   match i with
   | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. => [d]
+  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. | .arenaEnter d => [d]
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writesOf b
   | .ite _ t e => writesOf t ++ writesOf e
@@ -94,6 +95,8 @@ partial def rename (id : LocalId → LocalId) (xs : List Inst) : List Inst := xs
   | .fillBytes a b n => .fillBytes (ad a) (op b) (op n)
   | .halloc d n a => .halloc (id d) (op n) a
   | .hfree p => .hfree (op p)
+  | .arenaEnter d => .arenaEnter (id d)
+  | .arenaExit a => .arenaExit (op a)
   | .hrealloc d p n => .hrealloc (id d) (p.map op) (op n)
   | .call k ds f vs => .call k (ds.map id) f (vs.map op)
   | .block l b => .block l (rename id b)

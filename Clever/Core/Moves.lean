@@ -3,6 +3,7 @@ import Clever.Core.Core
 import Clever.Core.Ownership
 import Clever.Core.ParOutline
 import Clever.Core.Walk
+import Clever.Core.Arenas
 
 /-!
 # Clever.Core.Moves — moves of heap values (SPEC-v3 §2.3, owner `bytes`)
@@ -165,7 +166,8 @@ partial def heapWorkE (env : Ty → Bool) (e : Expr) : Bool :=
     | .block _ ss r => ss.any (heapWorkS env) || heapWorkE env r
     | .ofPlace _ p => heapWorkP env p
     | .sliceOp _ _ op ps as _ =>
-      op.isAtomic || op.isRaw || op == .bufResizeUninit ||
+      -- an arena opens a region of the heap (SPEC-v3 §2.6), whatever its body does
+      op.isAtomic || op.isRaw || op == .bufResizeUninit || op == .arena ||
         ps.any (heapWorkP env) || as.any (heapWorkE env)
     | _ => true
 
@@ -498,6 +500,8 @@ def checkProgram (prog : Program) : Except String Unit := do
       let ctx : Ctx := { where_ := s!"function `{f.name}`", env := (RecordEnv.isHeapTy prog.datas),
                          inst := hasHeapArg || f.genericBody, datas := prog.datas }
       ((expr f.pos b).run ctx).run' {}
+    -- the static rules of `arena { }` (SPEC-v3 §2.6)
+    Arenas.checkFunc prog.datas f
   discard <| Par.parMapE checkFunc prog.funcs.toArray
   -- a heap value cannot be moved by a contract clause (Elab rejects it; checked again here)
   for f in prog.funcs do

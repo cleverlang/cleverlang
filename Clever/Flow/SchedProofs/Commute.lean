@@ -94,7 +94,7 @@ theorem inst_br (σ : Ctx) (env : Env) (fuel : Nat) :
   | .vload .., _, _, _, _, _, h | .vstore .., _, _, _, _, _, h | .assume .., _, _, _, _, _, h
   | .par .., _, _, _, _, _, h | .copyBytes .., _, _, _, _, _, h | .fillBytes .., _, _, _, _, _, h
   | .call .., _, _, _, _, _, h | .trap .., _, _, _, _, _, h | .ret .., _, _, _, _, _, h
-  | .halloc .., _, _, _, _, _, h | .hfree .., _, _, _, _, _, h | .hrealloc .., _, _, _, _, _, h => by
+  | .halloc .., _, _, _, _, _, h | .hfree .., _, _, _, _, _, h | .hrealloc .., _, _, _, _, _, h | .arenaEnter .., _, _, _, _, _, h | .arenaExit .., _, _, _, _, _, h => by
     rcases step_br h with h' | ⟨_, h'⟩ <;> cases h'
 
 theorem list_br (σ : Ctx) (env : Env) (fuel : Nat) :
@@ -153,7 +153,7 @@ theorem infoOk (env : Env) : ∀ (i : Inst), InfoOk (info env i)
     rcases ha with rfl | rfl <;> rw [accLocals_access] at hx <;> simp_all
   | .bin .. | .not .. | .zext .. | .trunc .. | .sext .. | .select .. | .mov .. | .alloca ..
   | .dataAddr .. | .addr .. | .prim .. | .assume .. | .par .. | .call .. | .trap .. | .br ..
-  | .brIf .. | .ret .. | .halloc .. | .hfree .. | .hrealloc .. => by
+  | .brIf .. | .ret .. | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. => by
     refine ⟨by simp [info], by simp [info], by simp [info], by simp [info], by simp [info]⟩
 
 theorem infoListOk (env : Env) : ∀ (acc : Info) (l : List Inst), InfoOk acc → InfoOk (infoList env acc l)
@@ -195,7 +195,7 @@ theorem noLoop_of_instOk : ∀ (bound : List String) (i : Inst), instOk bound i 
   | _, .load .., _ | _, .store .., _ | _, .memcpy .., _ | _, .memset .., _ | _, .prim .., _
   | _, .vload .., _ | _, .vstore .., _ | _, .assume .., _ | _, .par .., _ | _, .copyBytes .., _
   | _, .fillBytes .., _ | _, .call .., _ | _, .trap .., _ | _, .br .., _ | _, .brIf .., _
-  | _, .ret .., _ | _, .halloc .., _ | _, .hfree .., _ | _, .hrealloc .., _ => rfl
+  | _, .ret .., _ | _, .halloc .., _ | _, .hfree .., _ | _, .hrealloc .., _ | _, .arenaEnter .., _ | _, .arenaExit .., _ => rfl
 
 theorem noLoopL_of_unitOk : ∀ (bound : List String) (b : List Inst), unitOk bound b = true →
     noLoopL b = true
@@ -546,7 +546,7 @@ theorem mem_indep (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St) 
   | .call .., _, _, _, hc, _, _ => by simp [info] at hc
   | .alloca .., _, _, _, _, hb, _ | .assume .., _, _, _, _, hb, _ | .par .., _, _, _, _, hb, _
   | .ret .., _, _, _, _, hb, _ | .halloc .., _, _, _, _, hb, _ | .hfree .., _, _, _, _, hb, _
-  | .hrealloc .., _, _, _, _, hb, _ => by simp [info] at hb
+  | .hrealloc .., _, _, _, _, hb, _ | .arenaEnter .., _, _, _, _, hb, _ | .arenaExit .., _, _, _, _, hb, _ => by simp [info] at hb
 
 theorem mem_indepL (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (b : List Inst) (I : Info) (s : St)
     (M' : Mem), (∀ j ∈ b, Sub (info env j) I) → I.mem.toList = [] → I.call = false →
@@ -608,7 +608,7 @@ theorem exec_trap (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St) 
   | .par .., _, _, _, _, _, h | .copyBytes .., _, _, _, _, _, h | .fillBytes .., _, _, _, _, _, h
   | .call .., _, _, _, _, _, h | .trap .., _, _, _, _, _, h | .br .., _, _, _, _, _, h
   | .brIf .., _, _, _, _, _, h | .ret .., _, _, _, _, _, h | .halloc .., _, _, _, _, _, h
-  | .hfree .., _, _, _, _, _, h | .hrealloc .., _, _, _, _, _, h => step_trap (σ := σ) h
+  | .hfree .., _, _, _, _, _, h | .hrealloc .., _, _, _, _, _, h | .arenaEnter .., _, _, _, _, _, h | .arenaExit .., _, _, _, _, _, h => step_trap (σ := σ) h
 
 theorem execL_trap (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (b : List Inst) (I : Info) (s : St)
     (r : TrapReason) (M : Mem), (∀ j ∈ b, Sub (info env j) I) →

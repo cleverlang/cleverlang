@@ -887,6 +887,15 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | none => pure "(uint8_t *)0"
     emit s!"{ind}{d} = clv_hrealloc({q}, (uint64_t){← plain fc size});"
     if fc.trapRet then emit s!"{ind}if (CLV_TRAPPED) {zeroReturn fc.results}"
+  | .arenaEnter dst => do
+    if fc.freestanding then
+      fail s!"C backend (--freestanding): function {fc.fname}: arenas are forbidden in freestanding mode"
+    let d ← expectDst fc dst (.bv .w32) "arenaEnter"
+    emit s!"{ind}{d} = clv_arena_enter();"
+  | .arenaExit a => do
+    if fc.freestanding then
+      fail s!"C backend (--freestanding): function {fc.fname}: arenas are forbidden in freestanding mode"
+    emit s!"{ind}clv_arena_exit((uint32_t){← plain fc a});"
   | .call kind dsts callee args => do
     let (cname, ps, rs) ← match kind with
       | .direct => match mc.funcs.get? callee with
@@ -1028,7 +1037,8 @@ partial def usesDefs : List Inst → List LocalId × List LocalId
       | .copyBytes d s n => (addrLocals d ++ addrLocals s ++ opLocals n, [])
       | .fillBytes d b n => (addrLocals d ++ opLocals b ++ opLocals n, [])
       | .halloc d n _ => (opLocals n, [d])
-      | .hfree p => (opLocals p, [])
+      | .hfree p | .arenaExit p => (opLocals p, [])
+      | .arenaEnter d => ([], [d])
       | .hrealloc d p n => ((p.map opLocals).getD [] ++ opLocals n, [d])
       | .call _ ds _ as_ => (as_.flatMap opLocals, ds)
       | .block _ b | .loop _ b => usesDefs b
@@ -1325,11 +1335,26 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
 /-- The heap runtime (`runtime/clever_heap.h`, SPEC-v3 §2.4: size-class slabs and calloc
 natively, calloc under sanitizers, free lists on wasm32), printed into every unit that allocates, after its limit.
 Lake does not track the file: a change to it needs a change here (or a clean build of this
-module) to reach the binary (rev 5). -/
+module) to reach the binary (rev 6). -/
 def heapRuntime : String := include_str "../../runtime/clever_heap.h"
 
-def heapPrelude (m : Flow.Module) : List String :=
-  [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++
+/-- The arena runtime (`runtime/clever_arena.h`, SPEC-v3 §2.6), printed right before the heap
+runtime into a unit whose program has an arena (rev 2). -/
+def arenaRuntime : String := include_str "../../runtime/clever_arena.h"
+
+/-- Does the program open an arena? -/
+def usesArenas (is : List Inst) : Bool := is.any fun | .arenaEnter .. | .arenaExit .. => true | _ => false
+
+/-- Does the program use the heap runtime (an allocation, a release or an arena)? -/
+def usesHeapRt (is : List Inst) : Bool :=
+  is.any fun | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. => true | _ => false
+
+/-- `#define CLV_HEAP_ARENAS` and the arena runtime, for a program with arenas. -/
+def arenaPrelude (arenas : Bool) : List String :=
+  if arenas then ["#define CLV_HEAP_ARENAS 1"] ++ (arenaRuntime.splitOn "\n") else []
+
+def heapPrelude (m : Flow.Module) (arenas : Bool := false) : List String :=
+  [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++ arenaPrelude arenas ++
     (heapRuntime.splitOn "\n") ++ [""]
 
 def runtimePrelude : List String := [
@@ -1856,12 +1881,12 @@ def plainString (s : String) : Bool :=
   !s.isEmpty && s.all fun c => c.toNat ≥ 0x20 && c.toNat < 0x7f && c != '"' && c != '\\'
 
 /-- The heap runtime of `--trap=return` / `--heap=host` builds
-(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 2). -/
+(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 3). -/
 def heapHostRuntime : String := include_str "../../runtime/clever_heap_host.h"
 
-def heapHostPrelude (m : Flow.Module) (host : HostOpts) : List String :=
+def heapHostPrelude (m : Flow.Module) (host : HostOpts) (arenas : Bool := false) : List String :=
   [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++
-    (if host.heapHost then ["#define CLV_HEAP_HOST 1"] else []) ++
+    (if host.heapHost then ["#define CLV_HEAP_HOST 1"] else []) ++ arenaPrelude arenas ++
     (heapHostRuntime.splitOn "\n") ++ [""]
 
 /-- The functions of the native unit `m` that get a stack check: the recursive ones.
@@ -2271,9 +2296,7 @@ outside the module (a host import, the task scheduler), the heap runtime or a `m
 function keeps its static amount: their frames record nothing. -/
 partial def measuredEntries (m : Flow.Module) (scrubFns : Std.HashMap String Nat) : Std.HashSet String := Id.run do
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h g => h.insert g.name g) {}
-  let usesHeap (g : Func) : Bool := (flatInsts g.body).any fun
-    | .halloc .. | .hfree .. | .hrealloc .. => true
-    | _ => false
+  let usesHeap (g : Func) : Bool := usesHeapRt (flatInsts g.body)
   -- memo: name ↦ every function it reaches is measurable
   let rec ok (n : String) (path : List String) : StateM (Std.HashMap String Bool) Bool := do
     if path.contains n then return true
@@ -2745,15 +2768,16 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       else
         bodies := bodies ++ lines
         exportSigs := exportSigs ++ [sig ++ ";"]
-    let heapReset := (flatInsts (m.funcs.flatMap (·.body))).any fun
-      | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false
+    let heapReset := usesHeapRt (flatInsts (m.funcs.flatMap (·.body)))
+    let arenaReset := usesArenas (flatInsts (m.funcs.flatMap (·.body)))
     let attr (e : String) := if wasm then s!"__attribute__((export_name(\"{e}\"))) " else ""
     bodies := bodies ++ [
       "/* --trap=return (SPEC-v3 §2.4): the status of the trapped call, 0 when none */",
       attr "clv_trap_status" ++ "uint32_t clv_trap_status(void) { return CLV_TRAP_LOAD(); }",
       "/* the host must call this after a trap, before the next call: it frees every live heap",
       "   block and restores the state right after initialisation */",
-      attr "clv_reset" ++ "void clv_reset(void) {" ++ (if heapReset then " clv_heap_reset();" else "") ++
+      attr "clv_reset" ++ "void clv_reset(void) {" ++ (if arenaReset then " clv_arena_reset();" else "") ++
+        (if heapReset then " clv_heap_reset();" else "") ++
         " CLV_TRAP_CLEAR(); }", ""]
     exportSigs := exportSigs ++ ["uint32_t clv_trap_status(void);", "void clv_reset(void);"]
   let header := if wasm then wasm32AbiComment exportSigs importDoc ++ wasm32Prelude
@@ -2783,9 +2807,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
       zeroizePrelude wasm freestanding (measured := !scrubMeasured.isEmpty) ++ [""]) ++
     (if ditFns.isEmpty then [] else ditPrelude ++ [""]) ++
-    (if allInsts.any (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false) then
-      if host.trapReturn || host.heapHost then heapHostPrelude m host
-      else (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m
+    (if usesHeapRt allInsts then
+      if host.trapReturn || host.heapHost then heapHostPrelude m host (usesArenas allInsts)
+      else (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m (usesArenas allInsts)
      else []) ++
     -- SPEC-v2 §1.7: a `--check-elisions` build is a test build; it must check its assumptions
     (if allInsts.any (fun | .assume _ o => o.startsWith "elided:" | _ => false) then
@@ -3004,7 +3028,8 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
     throw "C backend (--freestanding): suspend/task runtime is forbidden in freestanding mode"
   let allInsts0 := m.funcs.flatMap fun f => flatInsts f.body
-  let usesHeap := allInsts0.any (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false)
+  let usesHeap := usesHeapRt allInsts0
+  let arenas := usesArenas allInsts0
   if freestanding then
     let usedExt := allInsts0.filterMap fun | .call .extern _ n _ => some n | _ => none
     let bad := m.imports.filter fun im => !isMmioSymbol im.name && usedExt.contains im.name
@@ -3026,8 +3051,11 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
      "#ifndef CLV_SPLIT_RT_UNIT",
      "uint8_t *clv_halloc(uint64_t size, uint32_t align) __attribute__((visibility(\"hidden\")));",
      "void clv_hfree(uint8_t *p) __attribute__((visibility(\"hidden\")));",
-     "uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) __attribute__((visibility(\"hidden\")));",
-     "#endif", ""]
+     "uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) __attribute__((visibility(\"hidden\")));"] ++
+    (if arenas then
+      ["uint32_t clv_arena_enter(void) __attribute__((visibility(\"hidden\")));",
+       "void clv_arena_exit(uint32_t d) __attribute__((visibility(\"hidden\")));"] else []) ++
+    ["#endif", ""]
   let sharedLines :=
     ["/* Clever split-unit build: the header every unit of this program includes */",
      "#ifndef CLEVER_SPLIT_SHARED_H", "#define CLEVER_SPLIT_SHARED_H"] ++
@@ -3057,7 +3085,13 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     (if !usesHeap then [] else
       ["#define clv_halloc clv_halloc_impl", "#define clv_hfree clv_hfree_impl",
        "#define clv_hrealloc clv_hrealloc_impl"] ++
-      (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m ++
+      (if arenas then ["#define clv_arena_enter clv_arena_enter_impl",
+        "#define clv_arena_exit clv_arena_exit_impl"] else []) ++
+      (if tasksPar then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m arenas ++
+      (if arenas then ["#undef clv_arena_enter", "#undef clv_arena_exit",
+        "__attribute__((visibility(\"hidden\"))) uint32_t clv_arena_enter(void) { return clv_arena_enter_impl(); }",
+        "__attribute__((visibility(\"hidden\"))) void clv_arena_exit(uint32_t d) { clv_arena_exit_impl(d); }"]
+       else []) ++
       ["#undef clv_halloc", "#undef clv_hfree", "#undef clv_hrealloc",
        "__attribute__((visibility(\"hidden\"))) uint8_t *clv_halloc(uint64_t size, uint32_t align) { return clv_halloc_impl(size, align); }",
        "__attribute__((visibility(\"hidden\"))) void clv_hfree(uint8_t *p) { clv_hfree_impl(p); }",

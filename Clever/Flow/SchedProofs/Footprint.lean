@@ -403,7 +403,7 @@ theorem frame (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St),
   | .ret .., _, hb, _ => by simp [info] at hb
   | .halloc .., _, hb, _ => by simp [info] at hb
   | .hfree .., _, hb, _ => by simp [info] at hb
-  | .hrealloc .., _, hb, _ => by simp [info] at hb
+  | .hrealloc .., _, hb, _ | .arenaEnter .., _, hb, _ | .arenaExit .., _, hb, _ => by simp [info] at hb
   | .addr d a, s, _, _ => by
     show FrameR σ _ s (step σ env (.addr d a) s)
     simp only [step]

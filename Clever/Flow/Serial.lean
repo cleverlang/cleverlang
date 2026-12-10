@@ -118,6 +118,8 @@ partial def pushInst (site : Nat → Nat) (prim : Prim → String) (b : ByteArra
   | .halloc d s a => pushNat (pushOp (pushNat (b.push 30) d) s) a
   | .hfree p => pushOp (b.push 31) p
   | .hrealloc d p s => pushOp (pushOpt (pushNat (b.push 32) d) p pushOp) s
+  | .arenaEnter d => pushNat (b.push 33) d
+  | .arenaExit a => pushOp (b.push 34) a
 
 def pushLocal (b : ByteArray) (l : Local) : ByteArray :=
   let b := pushStr (pushNat b l.id) l.name
@@ -274,6 +276,8 @@ partial def inst (site : Nat → Option Nat) (prims : Std.HashMap String Prim) :
   | 30 => let d ← nat bytes; let s ← op bytes; return .halloc d s (← nat bytes)
   | 31 => return .hfree (← op bytes)
   | 32 => let d ← nat bytes; let p ← opt bytes (op bytes); return .hrealloc d p (← op bytes)
+  | 33 => return .arenaEnter (← nat bytes)
+  | 34 => return .arenaExit (← op bytes)
   | _ => throw "bad instruction tag"
 
 def local_ : D Local := do

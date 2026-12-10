@@ -415,6 +415,107 @@ def register(m):
 
     CASE["heap_elem_deep"] = [("deep", d_deep, [[0], [3], [100000]])]
 
+    # ------------------------------------------------------------------ heap_arena
+    # Scoped arenas (SPEC-v3 §2.6) change where blocks live, not what the program computes:
+    # the values are those of the bodies run without them.
+
+    def a_word(i):
+        return f"w{i % 97}x{i}"
+
+    def a_scratch(n):
+        return sum(i & 0xFF for i in range(n)) + n
+
+    def a_strings(n):
+        h = 7
+        for rnd in range(3):
+            ws = [a_word(i + rnd) for i in range(n)]
+            body = sum(len(w) for w in ws)
+            t = 0
+            for w in ws:
+                t = (t * 131 + len(w)) & M64
+            title = len(f"t{rnd}")
+            h = (h * 31 + ((t + body * 1000 + title) & M64)) & M64
+        return h
+
+    def a_map_stats(n, seed):
+        mp, x = {}, seed
+        for i in range(n):
+            x = lcg(x)
+            mp[x % 50] = i & 0xFF
+        total = 0
+        for k in sorted(mp):
+            total = (total + k * 7 + mp[k]) & M64
+        return (len(mp) * 1000000 + total) & M64
+
+    def a_nested(n):
+        outer, t = [], 0
+        for i in range(n):
+            outer.append(i & 0xFF)
+            inner = sum(j & 0xFF for j in range(i + 1))
+            deeper = len(a_word(i)) + sum(outer)
+            t += inner + deeper
+        return t + len(outer)
+
+    def a_outer_read(n):
+        src = [(i * 3) & 0xFF for i in range(n)]
+        r = sum(src) + 1 + sum(src)
+        g = 5 + sum(i & 0xFF for i in range(n))
+        return r * 1000 + g + n
+
+    def a_early(n, stop):
+        t = 0
+        for i in range(n):
+            if i == stop:
+                break
+            if i + 100 == stop:
+                return 999
+            t += i + 1
+        return t
+
+    def a_returns(n):
+        w = len(a_word(n))
+        return w * 100 if n > 5 else w + 1
+
+    def a_repeated(n):
+        return sum(sum((i + rnd) & 0xFF for i in range(5000)) for rnd in range(n)) & M64
+
+    def a_shapes(n):
+        a, b, acc = len(a_word(n)), n + 1, n
+        c = len(a_word(n + 1)) * 2 if n % 2 == 0 else 7
+        d = 2  # i = 0, 1 add one each; i = 2 breaks out of both arenas and the loop
+        return (a * 1000000 + b * 10000 + acc * 100 + c * 10 + d) & M64
+
+    def a_scratch_shared(n):
+        sc = sum(1 for i in range(n) if i % 4 == 3) + 1
+        return sc * 1000 + (1 + sc) + n
+
+    def a_shared_reads(n):
+        out = [i & 0xFF for i in range(n + 4)]
+        t = 2 * sum(out) + out[1] + len(out) + out[1] + out[2] + 1000
+        return t + len(out)
+
+    def a_generic(n):
+        return (1 + n) + (1 + n) + (1 + 3)
+
+    def a_lambda(n):
+        return 1 + n
+
+    CASE["heap_arena"] = [
+        ("scratch", a_scratch, [[0], [10], [300], [100000]]),
+        ("strings", a_strings, [[0], [5], [200]]),
+        ("mapStats", a_map_stats, [[0, 1], [30, 1], [2000, 77]]),
+        ("nested", a_nested, [[0], [6], [120]]),
+        ("outerRead", a_outer_read, [[0], [9], [5000]]),
+        ("early", a_early, [[10, 3], [10, 20], [300, 90], [10, 105], [0, 0]]),
+        ("returns", a_returns, [[3], [9]]),
+        ("repeated", a_repeated, [[0], [4], [40]]),
+        ("shapes", a_shapes, [[0], [4], [5]]),
+        ("scratchShared", a_scratch_shared, [[0], [9], [1000]]),
+        ("sharedReads", a_shared_reads, [[0], [3], [300]]),
+        ("generic", a_generic, [[0], [4]]),
+        ("lambda", a_lambda, [[5]]),
+    ]
+
     # ------------------------------------------------------------------ mem_limit_heap_elem
     # A heap model of its own (SPEC-v3 §2.4 accounting, §2.13 element rules): a block is a
     # list of elements (ints, or blocks for a buffer of buffers) with a capacity, an element

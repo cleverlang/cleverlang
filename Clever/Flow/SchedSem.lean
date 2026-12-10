@@ -355,6 +355,16 @@ def step (σ : Ctx) (env : Env) (i : Inst) (s : St) : Res :=
           | some (h, a) => ⟨.ok { (s.set d (RV.ofNat a)) with M := { s.M with h } }, [.all]⟩
           | none => errR
     | _, _ => errR
+  | .arenaEnter d =>
+    let (h, a) := s.M.h.enterArena
+    ⟨.ok { (s.set d (RV.ofNat a)) with M := { s.M with h } }, [.all]⟩
+  | .arenaExit cq =>
+    match rdOp s cq with
+    | .v lo _ =>
+      match s.M.h.exitArena lo.toNat with
+      | .ok h => ⟨.ok { s with M := { s.M with h } }, [.all]⟩
+      | .error _ => errR
+    | _ => errR
   | .block .. | .loop .. | .ite .. => errR
 
 /-- Run a loop body until it falls off the end or branches outward; a branch to the loop's
@@ -411,6 +421,8 @@ def exec (σ : Ctx) (env : Env) (fuel : Nat) : Inst → St → Res
   | .halloc d n a, s => step σ env (.halloc d n a) s
   | .hfree p, s => step σ env (.hfree p) s
   | .hrealloc d p n, s => step σ env (.hrealloc d p n) s
+  | .arenaEnter d, s => step σ env (.arenaEnter d) s
+  | .arenaExit a, s => step σ env (.arenaExit a) s
 
 /-- Run a list of instructions, first to last, until one does not fall through. -/
 def execL (σ : Ctx) (env : Env) (fuel : Nat) : List Inst → St → Res

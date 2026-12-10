@@ -1,0 +1,244 @@
+// Scoped arenas (SPEC-v3 §2.6): `arena { body }` allocates every block of the body in a
+// fresh arena, released at once when the body ends (also on `return` and `break`); its
+// value is heap-free. `Bytes`, `String`, `Buf<String>`, `Map`, records holding them, nested
+// arenas, reads of an outer `&Bytes`, an outer value moved in and grown, and a scalar or
+// record result. The interpreter checks at every arena exit that every block of the arena is
+// dead and, after every call, that the heap is empty; tests/heap/arena/run.sh runs the C
+// build under ASan + UBSan with `clv_heap_used == 0` after each call.
+import std.*
+
+data Stats(val count: U64, val total: U64)
+data Doc(val title: String, val body: Bytes)
+
+fun lcg(x: U64): U64 = x *% 6364136223846793005u64 +% 1442695040888963407u64
+
+fun word(i: U64): String = "w${i % 97u64}x$i"
+
+fun sumBytes(b: &Bytes): U64 {
+  var s = 0u64
+  for (x in b) { s = s + x.toU64() }
+  s
+}
+
+// a scratch buffer built and summed inside the arena
+export fun scratch(n: U64): U64 = arena {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(i.truncU8()) }
+  sumBytes(b) + b.len
+}
+
+// strings, a buffer of strings and records holding heap values, all released at the end
+export fun strings(n: U64): U64 {
+  var h = 7u64
+  for (round in 0u64 until 3u64) {
+    h = h *% 31u64 +% arena {
+      var ws = Buf<String>()
+      for (i in 0u64 until n) { ws.push(word(i + round)) }
+      var d = Doc("t$round", Bytes())
+      for (w in ws) { d.body.append(w.utf8) }
+      var t = 0u64
+      for (w in ws) { t = t *% 131u64 +% w.len }
+      t +% d.body.len *% 1000u64 +% d.title.len
+    }
+  }
+  h
+}
+
+// a map filled and read inside the arena; the record result is heap-free
+export fun mapStats(n: U64, seed: U64): U64 {
+  val s = arena {
+    var m = Map<U64, Bytes>()
+    var x = seed
+    for (i in 0u64 until n) {
+      x = lcg(x)
+      val k = x % 50u64
+      var v = Bytes()
+      v.push(i.truncU8())
+      m.set(k, v)
+    }
+    var total = 0u64
+    for ((k, v) in m) { total = total +% k *% 7u64 +% sumBytes(v) }
+    Stats(m.len, total)
+  }
+  s.count * 1000000u64 + s.total
+}
+
+// nested arenas: the inner one is released before the outer one continues
+export fun nested(n: U64): U64 = arena {
+  var outer = Bytes()
+  var t = 0u64
+  for (i in 0u64 until n) {
+    outer.push(i.truncU8())
+    t = t + arena {
+      var inner = Bytes()
+      for (j in 0u64 until i + 1u64) { inner.push(j.truncU8()) }
+      val deeper = arena {
+        var s = word(i)
+        s.len + sumBytes(outer)
+      }
+      sumBytes(inner) + deeper
+    }
+  }
+  t + outer.len
+}
+
+// an outer value read through `&` inside the arena, and an outer value moved in and grown
+export fun outerRead(n: U64): U64 {
+  var src = Bytes()
+  for (i in 0u64 until n) { src.push((i * 3u64).truncU8()) }
+  val r = arena {
+    var copy = Bytes()
+    copy.append(src)
+    copy.push(1u8)
+    sumBytes(copy) + sumBytes(src)
+  }
+  var moved = Bytes()
+  moved.push(5u8)
+  val g = arena {
+    var m = moved
+    for (i in 0u64 until n) { m.push(i.truncU8()) }
+    sumBytes(m)
+  }
+  r * 1000u64 + g + src.len
+}
+
+// `break` and `return` out of an arena release it
+export fun early(n: U64, stop: U64): U64 {
+  var t = 0u64
+  for (i in 0u64 until n) {
+    val r = arena {
+      var b = Bytes()
+      for (j in 0u64 until i + 1u64) { b.push(j.truncU8()) }
+      if (i == stop) { break }
+      if (i + 100u64 == stop) { return 999u64 }
+      b.len
+    }
+    t = t + r
+  }
+  t
+}
+
+export fun returns(n: U64): U64 {
+  val r = arena {
+    var s = word(n)
+    if (n > 5u64) { return s.len * 100u64 }
+    s.len
+  }
+  r + 1u64
+}
+
+// the arena allocates again after an earlier arena was released (its chunks are reused)
+export fun repeated(n: U64): U64 {
+  var t = 0u64
+  for (round in 0u64 until n) {
+    t = t +% arena {
+      var b = Bytes()
+      for (i in 0u64 until 5000u64) { b.push((i + round).truncU8()) }
+      sumBytes(b)
+    }
+  }
+  t
+}
+
+// the shapes of an arena: a tuple value, a statement of type Unit that assigns an outer
+// scalar, an arm of `if`, and `break` out of two nested arenas
+export fun shapes(n: U64): U64 {
+  val (a, b) = arena {
+    var s = word(n)
+    (s.len, n + 1u64)
+  }
+  var acc = 0u64
+  arena {
+    var t = Bytes()
+    for (i in 0u64 until n) { t.push(1u8) }
+    acc = acc + t.len
+  }
+  val c = if (n % 2u64 == 0u64) arena {
+    var e = word(n + 1u64)
+    e.len * 2u64
+  } else 7u64
+  var d = 0u64
+  for (i in 0u64 until n + 3u64) {
+    arena {
+      var x = Bytes()
+      x.push(1u8)
+      arena {
+        var y = Bytes()
+        y.append(x)
+        if (i == 2u64) { break }
+        d = d + y.len
+      }
+    }
+  }
+  a * 1000000u64 + b * 10000u64 + acc * 100u64 + c * 10u64 + d
+}
+
+// the example of SPEC-v3 §2.6: everything allocated while counting is freed at once; the
+// input is shared, and reading it inside (by `for`, and a map's entries) copies nothing
+fun splitCount(input: &Bytes): U64 = arena {
+  var parts = Buf<Bytes>()
+  var cur = Bytes()
+  for (x in input) {
+    if (x == 32u8) {
+      parts.push(cur)
+      cur = Bytes()
+    } else { cur.push(x) }
+  }
+  parts.push(cur)
+  parts.len
+}
+
+export fun scratchShared(n: U64): U64 {
+  var text = Bytes()
+  for (i in 0u64 until n) { text.push(if (i % 4u64 == 3u64) 32u8 else 97u8) }
+  val copy = text.share()
+  var m = Map<U64, Bytes>()
+  m.set(1u64, text.share())
+  val viaMap = arena {
+    var t = 0u64
+    for ((k, v) in m) { t = t + k + splitCount(v) }
+    t
+  }
+  splitCount(text) * 1000u64 + viaMap + copy.len
+}
+
+fun sumSlice(b: &Slice<U8>): U64 {
+  var s = 0u64
+  for (i in 0u64 until b.len) { s = s + b[i].toU64() }
+  s
+}
+
+// reads of a shared outer `var` inside an arena (a borrow, `for`, an index, `len`, a view,
+// `==`) copy nothing
+export fun sharedReads(n: U64): U64 {
+  var out = Bytes()
+  for (i in 0u64 until n + 4u64) { out.push(i.truncU8()) }
+  val keep = out.share()
+  val r = arena {
+    var t = sumBytes(out)
+    for (x in out) { t = t + x.toU64() }
+    t = t + out[1u64].toU64() + out.len + sumSlice(out.sub(1u64, 2u64))
+    if (out == keep) { t = t + 1000u64 }
+    t
+  }
+  r + keep.len
+}
+
+// an arena in a generic function, at a scalar and at heap types, and in a lambda
+fun <T> build(x: T, n: U64): U64 = arena {
+  var b = Buf<T>()
+  b.push(x)
+  b.len + n
+}
+
+fun apply(n: U64, f: (U64) -> U64): U64 = f(n)
+
+export fun generic(n: U64): U64 = build(n, n) + build("s$n", n) + build(Bytes(), 3u64)
+
+export fun lambda(n: U64): U64 = apply(n) { x ->
+    arena {
+      var b = Bytes()
+      b.push(x.truncU8())
+      b.len + x
+    }
+}

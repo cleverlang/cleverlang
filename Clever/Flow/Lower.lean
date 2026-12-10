@@ -607,12 +607,19 @@ def cellHandle (cell : Addr) : M Operand := do
   emit (.load d .w64 cell)
   pure (.local d)
 
+/-- The drop function of the entry an arena puts first in its scope (SPEC-v3 §2.6): not a
+function; dropping the entry (its operand the arena's id) is `Inst.arenaExit`, so it comes
+after every drop of the scope and runs on every `return` / `break` that leaves the arena. -/
+def arenaExitMark : String := "$arenaExit"
+
 /-- Drop the cells of one scope, last declared first. -/
 def dropCells (cells : Array (Operand × Option String)) : M Unit := do
   for (c, fn) in cells.reverse do
     match fn with
     | none => dropHandle (← cellHandle { base := c })
-    | some f => emit (.call .direct [] f [c])
+    | some f =>
+      if f == arenaExitMark then emit (.arenaExit c)
+      else emit (.call .direct [] f [c])
 
 /-- Register `entry` in the innermost heap scope. -/
 def pushCell (entry : Operand × Option String) : M Unit :=
@@ -631,6 +638,20 @@ def heapEnumFns (t : Ty) : M (String × String) := do
 which the caller knows) and close it. -/
 def withHeapScope {α : Type} (k : M α) : M α := do
   modify fun s => { s with heapScopes := #[] :: s.heapScopes }
+  let r ← k
+  let st ← get
+  let cells := st.heapScopes.headD #[]
+  set { st with heapScopes := st.heapScopes.drop 1 }
+  dropCells cells
+  pure r
+
+/-- `arena { .. }` (SPEC-v3 §2.6): open an arena, run `k` (the body) in a heap scope of its
+own whose first entry closes the arena, so the body's drops come first and then
+`arenaExit`, also on a `return` or `break` out of the body (`dropScopes`). -/
+def withArena {α : Type} (k : M α) : M α := do
+  let a ← fresh (.bv .w32) "arena"
+  emit (.arenaEnter a)
+  modify fun s => { s with heapScopes := #[(.local a, some arenaExitMark)] :: s.heapScopes }
   let r ← k
   let st ← get
   let cells := st.heapScopes.headD #[]
@@ -1305,7 +1326,7 @@ partial def hasCall : Core.Expr → Bool
   | .binary _ _ _ a b | .index _ _ a b _ => hasCall a || hasCall b
   | .intrinsic _ _ as | .prim _ _ as | .tuple _ as => as.any hasCall
   | .ite _ c a b => hasCall c || hasCall a || hasCall b
-  | .block .. => true
+  | .block .. | .sliceOp _ _ .arena .. => true
   | _ => false
 
 partial def hasLoad : Core.Expr → Bool
@@ -1896,6 +1917,7 @@ partial def scalar (e : Core.Expr) : M (Option Operand) := do
       pure v
     | .val o => pure o
     | .slot id _ => pure (some (.local id))
+  | .sliceOp _ _ .arena [] [b] _ => withArena (scalar b)
   | .sliceOp t pos op places args chk => atSite pos (exprText 4 e) do
     if op.isBuf then bufOp t op places args
     else if op.isRaw then rawOp t op args
@@ -1983,6 +2005,7 @@ partial def multi (e : Core.Expr) : M (List Operand) := do
       emit (.ite cv tb eb)
       pure (slots.map Operand.local)
     | .block _ ss r => cowBlock ss r multi
+    | .sliceOp _ _ .arena [] [b] _ => withArena (multi b)
     | .unreachable _ =>
       trapNow .unreachable
       (← ts.mapM dummy).mapM need
@@ -2726,6 +2749,7 @@ partial def aggInto (e : Core.Expr) (dst : Addr) (isFresh : Bool) : M Unit := do
     let (_, eb) ← collect (withHeapScope (aggInto el dst isFresh))
     emit (.ite cv tb eb)
   | .block _ ss r => cowBlock ss r (aggInto · dst isFresh)
+  | .sliceOp _ _ .arena [] [b] _ => withArena (aggInto b dst isFresh)
   | .unreachable _ => trapNow .unreachable
   | _ => fail "scalar expression in aggregate position"
 

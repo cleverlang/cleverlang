@@ -537,6 +537,7 @@ partial def Env.expr (env : Env) : Expr → R Expr
   | .lambda p ps body => do
     let inner := { env.bind ((ps.map (·.map (·.2))).getD []) with inThis := true }
     return .lambda p ps (← inner.stmts body)
+  | .arena p body => return .arena p (← env.expr body)
 
 partial def Env.arg (env : Env) : Arg → R Arg
   | .mk p n (.block bp ss) =>

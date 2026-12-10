@@ -244,7 +244,7 @@ theorem stable (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s t : St),
   | .ret .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
   | .halloc .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
   | .hfree .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
-  | .hrealloc .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
+  | .hrealloc .., _, _, hb, _, _, _, _, _ | .arenaEnter .., _, _, hb, _, _, _, _, _ | .arenaExit .., _, _, hb, _, _, _, _, _ => by simp [info] at hb
   | .bin d op w a b, s, t, _, _, hL, hsp, hM, _ => by
     have ha : rdOp t a = rdOp s a := rdOp_congr fun x hx => hL x (by simp [info, hx])
     have hb : rdOp t b = rdOp s b := rdOp_congr fun x hx => hL x (by simp [info, hx])

@@ -391,6 +391,11 @@ inductive SliceOp where
   `and`, `or` args `[v]`, the old value; `cas` args `[expected, new]`, whether it stored.
   Not a write of the place (the cell is changed through `&`), but never pure. -/
   | atomic (op : AtomicOp)
+  /-- `arena { body }` (SPEC-v3 §2.6): places `[]`, args `[body]`, the type the body's (heap
+  free, checked by `Clever/Core/Arenas.lean`). Lower opens an arena (`Inst.arenaEnter`), runs
+  the body as a scope of its own (its drops, then `Inst.arenaExit`, also on every `return` or
+  `break` that leaves it), and closes it; everywhere else the body is just evaluated. -/
+  | arena
   deriving Repr, BEq, Inhabited
 
 /-- Does the operation write its first place? -/
@@ -422,6 +427,8 @@ def SliceOp.isBuf : SliceOp → Bool
 def SliceOp.allocates : SliceOp → Bool
   | .bufWithCap | .bufZeros | .bufPush | .bufPushInt .. | .bufAppend | .bufResize
   | .bufResizeUninit | .bufTruncate | .bufSwap | .bufOfSlice | .rawAlloc => true
+  -- opening an arena takes memory of its own (its first chunk)
+  | .arena => true
   | _ => false
 
 mutual

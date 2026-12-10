@@ -819,6 +819,11 @@ partial def parsePrimary : P Expr := do
   | .kw .break => bump_; return .block t.pos [.brk t.pos]
   | .ident n =>
     bump_
+    -- `arena { .. }` (SPEC-v3 §2.6): `arena` is contextual, a keyword only before `{` (so
+    -- `arena` stays usable as a name; a function called `arena` cannot take a trailing lambda)
+    if n == "arena" && (← peekTok) == .lbrace then
+      let (bp, ss) ← parseBlock
+      return .arena t.pos (.block bp ss)
     if n == "Vec" && (← peekTok) == .lt then
       -- `Vec<T, N>(lanes)` / `Vec<T, N>.method(args)` (v1 §7); `Vec` is a reserved type name
       bump_

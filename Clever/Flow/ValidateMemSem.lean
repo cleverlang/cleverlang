@@ -4389,7 +4389,7 @@ private theorem mapSitesVI_rwl (f : Nat → Nat) :
   | .load _ _ _ | .store _ _ _ | .memset _ _ _ | .memcpy _ _ _ | .call _ _ _ _
   | .prim _ _ _ | .vload _ _ _ _ | .vstore _ _ _ _ | .par _ _ _
   | .copyBytes _ _ _ | .fillBytes _ _ _ | .halloc _ _ _ | .hfree _ | .hrealloc _ _ _
-  | .assume _ _ | .br _ | .brIf _ _ | .ret _ =>
+  | .arenaEnter _ | .arenaExit _ | .assume _ _ | .br _ | .brIf _ _ | .ret _ =>
     ⟨rfl, rfl, rfl⟩
 where
   mapSitesV_rwl (f : Nat → Nat) :
@@ -4591,6 +4591,17 @@ private theorem renameCopyI_rwl (base : Nat) (pfx exit : String) (ds : List Loca
     · simp only [Validate.renameCopyI, Validate.writesOf, Validate.writesOfI, List.append_nil, List.mem_singleton] at hx ⊢
       exact Or.inr ⟨d, rfl, hx⟩
   | .hfree p => by
+    refine ⟨fun x hx => ?_, fun x hx => by simp [Validate.renameCopyI, Validate.writesOf, Validate.writesOfI] at hx,
+      fun l hl => by simp [Validate.renameCopyI, Validate.labelsOf, Validate.labelsOfI] at hl⟩
+    simp only [Validate.renameCopyI, Validate.readsOf, Validate.readsOfI, List.append_nil] at hx ⊢
+    exact mem_filterMap_ops_gen base (fun | .local n => .local (base + n) | o => o) (fun _ _ => rfl) (fun _ => rfl)
+      (fun | .local x => some x | _ => none) (fun _ _ => rfl) (fun _ => rfl) [p] _ rfl x hx
+  | .arenaEnter d => by
+    refine ⟨fun x hx => by simp [Validate.renameCopyI, Validate.readsOf, Validate.readsOfI] at hx,
+      fun x hx => ?_, fun l hl => by simp [Validate.renameCopyI, Validate.labelsOf, Validate.labelsOfI] at hl⟩
+    simp only [Validate.renameCopyI, Validate.writesOf, Validate.writesOfI, List.append_nil, List.mem_singleton] at hx ⊢
+    exact Or.inr ⟨d, rfl, hx⟩
+  | .arenaExit p => by
     refine ⟨fun x hx => ?_, fun x hx => by simp [Validate.renameCopyI, Validate.writesOf, Validate.writesOfI] at hx,
       fun l hl => by simp [Validate.renameCopyI, Validate.labelsOf, Validate.labelsOfI] at hl⟩
     simp only [Validate.renameCopyI, Validate.readsOf, Validate.readsOfI, List.append_nil] at hx ⊢
@@ -5405,7 +5416,7 @@ theorem replayI_sim (fuel : Nat) (m : Module) (D : DataEnv) (pfx : String) (hpfx
   | load _ _ _ | store _ _ _ | memset _ _ _ | memcpy _ _ _
   | prim _ _ _ | vload _ _ _ _ | vstore _ _ _ _ | par _ _ _
   | copyBytes _ _ _ | fillBytes _ _ _ | halloc _ _ _ | hfree _ | hrealloc _ _ _
-  | assume _ _ | br _ | brIf _ _ | ret _ | trap _ _ =>
+  | arenaEnter _ | arenaExit _ | assume _ _ | br _ | brIf _ _ | ret _ | trap _ _ =>
     simp only [Validate.replayI, pure, StateT.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
     exact replaySim_id m D S _ st st rfl rfl rfl rfl hS

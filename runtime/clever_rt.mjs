@@ -22,6 +22,12 @@
 // (`copyWithin`), and leaves the new bytes unspecified (never cleared). With the environment
 // variable CLEVER_HEAP_POISON=1 (Node) those bytes are 0xA5, as a `-DCLEVER_HEAP_POISON` C
 // build makes them, for the poison differential tests.
+//
+// Arenas (SPEC-v3 §2.6): `arenaEnter` opens one; while one is open `halloc` (and `hrealloc`
+// of nothing) gives a block of the innermost, marked with the arena's depth in its prefix;
+// `hfree` of an arena block does nothing; `hrealloc` of one makes a new block of the same
+// arena (the old one stays counted); `arenaExit` takes the arena's whole cost off the
+// counter and returns its blocks to the free lists. The same accounting as the interpreter.
 
 /** A Clever trap: `reason` is the interpreter's text (e.g. "overflow"). */
 export class CleverTrap extends Error {
@@ -396,15 +402,45 @@ function clvInstanceTemplate(L) {
   const poison = typeof process !== "undefined" && !!process.env &&
     process.env.CLEVER_HEAP_POISON === "1";
 
+  // the open arenas, innermost last: each its blocks and their cost
+  const arenas = [];
+
+  function arenaEnter() {
+    arenas.push({ blocks: [], charged: 0 });
+    return arenas.length;
+  }
+
+  function arenaExit(d) {
+    if (d !== arenas.length) {
+      throw new Error("clever: arenaExit of an arena that is not the innermost (a compiler bug)");
+    }
+    const a = arenas.pop();
+    heapUsed -= a.charged;
+    for (const p of a.blocks) blockFree(p);
+  }
+
+  /** A block of arena `d` (counted by the caller). */
+  function arenaBlock(d, size, zero) {
+    const a = arenas[d - 1];
+    if (a === undefined) throw new Error("clever: a block of a closed arena (a compiler bug)");
+    const p = blockAlloc(size, zero);
+    dv.setUint32(p - 12, d, true);
+    a.blocks.push(p);
+    a.charged += heapCost(size);
+    return p;
+  }
+
   function halloc(size, align) {
     if (size > L.heapLimit || heapUsed + heapCost(size) > L.heapLimit) {
       throw new CleverTrap("out of memory");
     }
     heapUsed += heapCost(size);
+    if (arenas.length !== 0) return arenaBlock(arenas.length, size, true);
     return blockAlloc(size);
   }
 
   function hfree(p) {
+    if (dv.getUint32(p - 12, true) !== 0) return;
     heapUsed -= heapCost(dv.getFloat64(p - 8, true));
     blockFree(p);
   }
@@ -416,9 +452,17 @@ function clvInstanceTemplate(L) {
     }
     if (p === 0) {
       heapUsed += heapCost(size);
+      if (arenas.length !== 0) return arenaBlock(arenas.length, size, false);
       return blockAlloc(size, false);
     }
     const old = dv.getFloat64(p - 8, true);
+    const d = dv.getUint32(p - 12, true);
+    if (d !== 0) {
+      heapUsed += heapCost(size);
+      const n = arenaBlock(d, size, false);
+      u8.copyWithin(n, p, p + Math.min(old, size));
+      return n;
+    }
     heapUsed += heapCost(size) - heapCost(old);
     if (size + 16 <= 2 ** dv.getUint32(p - 16, true)) {
       dv.setFloat64(p - 8, size, true);
@@ -464,6 +508,7 @@ function clvInstanceTemplate(L) {
       if (!zero && poison) u8.fill(0xa5, blk + 16, blk + need);
     }
     dv.setUint32(blk, k, true);
+    dv.setUint32(blk + 4, 0, true);
     dv.setFloat64(blk + 8, size, true);
     return blk + 16;
   }
@@ -480,7 +525,7 @@ function clvInstanceTemplate(L) {
     grow(pages) { const old = buf.byteLength / 65536; grow(buf.byteLength + pages * 65536); return old; },
   };
   // END INSTANCE
-  return { memory, alloca, halloc, hfree, hrealloc, hostBytes, blockFree, SP };
+  return { memory, alloca, halloc, hfree, hrealloc, arenaEnter, arenaExit, hostBytes, blockFree, SP };
 }
 
 export {
