@@ -5804,7 +5804,7 @@ theorem writesOfI_dropGI (K : Nat → Bool) : ∀ (i : Inst) (x : LocalId),
   | .load .., _, hx | .store .., _, hx | .memcpy .., _, hx | .memset .., _, hx | .prim .., _, hx
   | .vload .., _, hx | .vstore .., _, hx | .assume .., _, hx | .par .., _, hx | .copyBytes .., _, hx
   | .fillBytes .., _, hx | .call .., _, hx | .trap .., _, hx | .halloc .., _, hx | .hfree .., _, hx
-  | .hrealloc .., _, hx | .br .., _, hx | .brIf .., _, hx | .ret .., _, hx => by
+  | .hrealloc .., _, hx | .arenaEnter .., _, hx | .arenaExit .., _, hx | .br .., _, hx | .brIf .., _, hx | .ret .., _, hx => by
     simpa [FlowSem.dropGI] using hx
 
 theorem writesOf_dropG (K : Nat → Bool) : ∀ (xs : List Inst) (x : LocalId),
@@ -5832,7 +5832,7 @@ theorem memWritesI_cfI (roots : Std.HashMap LocalId LocalId) (written : Std.Hash
   | .store .., _, h | .memcpy .., _, h | .memset .., _, h | .prim .., _, h
   | .vload .., _, h | .vstore .., _, h | .par .., _, h | .copyBytes .., _, h
   | .fillBytes .., _, h | .call .., _, h | .halloc .., _, h | .hfree .., _, h
-  | .hrealloc .., _, h => by exact absurd h id
+  | .hrealloc .., _, h | .arenaEnter .., _, h | .arenaExit .., _, h => by exact absurd h id
 
 theorem memWritesL_cfL (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap String Nat) :
     ∀ (xs : List Inst) (acc : Array LocalId × Bool), CfL xs → memWritesL roots written xs acc = acc
@@ -7415,7 +7415,7 @@ theorem dropGI_ghost (K : Nat → Bool) : ∀ (bound : List String) (i : Inst), 
   | _, .load .., _ | _, .store .., _ | _, .memcpy .., _ | _, .memset .., _ | _, .prim .., _
   | _, .vload .., _ | _, .vstore .., _ | _, .assume .., _ | _, .par .., _ | _, .copyBytes .., _
   | _, .fillBytes .., _ | _, .call .., _ | _, .trap .., _ | _, .halloc .., _ | _, .hfree .., _
-  | _, .hrealloc .., _ | _, .br .., _ | _, .brIf .., _ | _, .ret .., _ => by unfold FlowSem.dropGI; rfl
+  | _, .hrealloc .., _ | _, .arenaEnter .., _ | _, .arenaExit .., _ | _, .br .., _ | _, .brIf .., _ | _, .ret .., _ => by unfold FlowSem.dropGI; rfl
 
 /-- Ghost code has no guard to rule out. -/
 theorem dropG_ghost (K : Nat → Bool) : ∀ (bound : List String) (xs : List Inst), ghostPure bound xs = true →

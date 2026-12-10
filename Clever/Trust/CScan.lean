@@ -130,6 +130,6 @@ def heapIdents : List String :=
   ["malloc", "calloc", "realloc", "reallocarray", "free", "aligned_alloc", "posix_memalign",
    "memalign", "valloc", "alloca", "__builtin_alloca", "__builtin_malloc", "__builtin_calloc",
    "__builtin_free", "__builtin_realloc", "strdup", "mmap", "munmap", "sbrk", "brk",
-   "__builtin_wasm_memory_grow", "clv_halloc", "clv_hfree", "clv_hrealloc", "clv_par_for", "clv_tasks_run"]
+   "__builtin_wasm_memory_grow", "clv_halloc", "clv_hfree", "clv_hrealloc", "clv_arena_enter", "clv_arena_exit", "clv_par_for", "clv_tasks_run"]
 
 end Clever.Trust.CScan

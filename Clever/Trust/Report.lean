@@ -104,7 +104,9 @@ def Flow.Module.anyInst (m : Flow.Module) (p : Flow.Inst → Bool) : Bool :=
   m.funcs.any fun f => Clever.Trust.anyInst p f.body
 
 def usesHeap (m : Flow.Module) : Bool :=
-  Flow.Module.anyInst m fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false
+  Flow.Module.anyInst m fun
+    | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. => true
+    | _ => false
 
 def usesPar (m : Flow.Module) : Bool :=
   Flow.Module.anyInst m fun | .par .. => true | _ => false
@@ -300,6 +302,7 @@ private partial def syntaxUnsafeBlocksE : Syntax.Expr → List Syntax.Expr
     syntaxUnsafeBlocksE s ++ arms.flatMap (fun a => syntaxUnsafeBlocksE a.body) ++
       (e.map syntaxUnsafeBlocksE |>.getD [])
   | .block _ ss | .lambda _ _ ss => ss.flatMap syntaxUnsafeBlocksS
+  | .arena _ b => syntaxUnsafeBlocksE b
   | .arrayLit _ es | .tuple _ es | .strLit _ _ es => es.flatMap syntaxUnsafeBlocksE
   | .arrayRepeat _ e _ => syntaxUnsafeBlocksE e
   | .parReduce _ _ g _ srcs b =>

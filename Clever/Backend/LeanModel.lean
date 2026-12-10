@@ -218,6 +218,7 @@ mutual
 `Expr.unreachable` after `return`/`break` does not force pure functions into `Except Trap`. -/
 partial def exprDiverges : Expr → Bool
   | .block _ ss r => ss.any stmtDiverges || exprDiverges r
+  | .sliceOp _ _ .arena [] [b] _ => exprDiverges b
   | .ite _ c t e => exprDiverges c || (exprDiverges t && exprDiverges e)
   | .cases _ sc arms d =>
     exprDiverges sc || (!arms.isEmpty && arms.all (exprDiverges ·.body) && d.all exprDiverges)
@@ -1272,6 +1273,8 @@ partial def compileExpr2 (fc : FCtx) : Expr → CM CE
     pure { lines := pl, term := getPath fc.env root path, stable := !fc.assigned.contains p.root }
   | .sliceOp ty _ op places args checked => do
     match op, places, args with
+    -- `arena { body }` (SPEC-v3 §2.6): arenas are erased in the model (§2.9), the body's value
+    | .arena, [], [b] => compileExpr fc b
     -- `isPlain<T>()` in a generic body (SPEC-v3 §3.2): the type's `ElemPlain` instance (an
     -- instance of the function has the literal Mono put there)
     | .plainTy t, _, _ => pure { term := s!"(ElemPlain.plain (α := {tyStr fc.env t}))" }

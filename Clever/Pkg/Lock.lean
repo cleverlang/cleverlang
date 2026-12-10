@@ -190,6 +190,7 @@ private partial def unsafeBlocksE : Syntax.Expr → List Syntax.Expr
     unsafeBlocksE s ++ arms.flatMap (fun a => unsafeBlocksE a.body) ++
       (e.map unsafeBlocksE |>.getD [])
   | .block _ ss | .lambda _ _ ss => ss.flatMap unsafeBlocksS
+  | .arena _ b => unsafeBlocksE b
   | .arrayLit _ es | .tuple _ es | .strLit _ _ es => es.flatMap unsafeBlocksE
   | .arrayRepeat _ e _ => unsafeBlocksE e
   | .parReduce _ _ g _ srcs b =>

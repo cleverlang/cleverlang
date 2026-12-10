@@ -648,6 +648,8 @@ def selInst (E : Env) (labels : List (Option String)) : Inst → R (List Instr)
       | some p => opnd E .i32 p
       | none => pure [Instr.const .i32 0]
     pure (pc ++ (← opnd E .i64 size) ++ [.call hr] ++ (← setDst E d .i32))
+  | .arenaEnter .. | .arenaExit .. =>
+    E.fail "arenas (SPEC-v3 §2.6) are not supported by the direct wasm emitter (use the C route)"
   | .trap .. => pure [.unreachable]
   | .block l body => do pure [.block (← selList E (some l :: labels) body)]
   | .loop l body => do pure [.loop (← selList E (some l :: labels) body)]

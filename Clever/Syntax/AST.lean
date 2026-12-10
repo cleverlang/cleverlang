@@ -175,6 +175,10 @@ inductive Expr where
   /-- `{ x, y -> body }` (SPEC-v3 §3.5); `params = none` for `{ body }` without an arrow (the
   implicit `it`, or no parameter). Only an argument of a function-typed parameter. -/
   | lambda (pos : Pos) (params : Option (List (Pos × String))) (body : List Stmt)
+  /-- `arena { body }` (SPEC-v3 §2.6): the block `body` (an `Expr.block`) run inside a fresh
+  arena; `arena` is a keyword only right before `{`, so a variable may still be called
+  `arena`. -/
+  | arena (pos : Pos) (body : Expr)
 
 /-- One pattern of a `when` with a subject. -/
 inductive WhenPat where
@@ -271,7 +275,7 @@ def Expr.pos : Expr → Pos
   | .call p .. | .tyCall p .. | .methodCall p .. | .field p .. | .index p .. | .ifE p .. | .whenE p ..
   | .block p .. | .arrayLit p .. | .arrayRepeat p .. | .tuple p .. | .tupleField p ..
   | .vecCons p .. | .null p | .safeMember p .. | .elvis p .. | .tryE p .. | .unwrap p ..
-  | .isE p .. | .whenS p .. | .bytesLit p .. | .strLit p .. | .bufCons p .. | .parReduce p .. | .lambda p .. => p
+  | .isE p .. | .whenS p .. | .bytesLit p .. | .strLit p .. | .bufCons p .. | .parReduce p .. | .lambda p .. | .arena p .. => p
 
 def WhenSArm.pos : WhenSArm → Pos | .mk p _ _ => p
 def WhenSArm.pats : WhenSArm → List WhenPat | .mk _ ps _ => ps

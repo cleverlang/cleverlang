@@ -117,7 +117,7 @@ theorem pure_ne_err (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St
   | .vstore .., _, ho, _, _ | .memcpy .., _, ho, _, _ | .memset .., _, ho, _, _
   | .copyBytes .., _, ho, _, _ | .fillBytes .., _, ho, _, _ | .call .., _, ho, _, _
   | .trap .., _, ho, _, _ | .halloc .., _, ho, _, _ | .hfree .., _, ho, _, _
-  | .hrealloc .., _, ho, _, _ | .par .., _, ho, _, _ => by simp [info] at ho
+  | .hrealloc .., _, ho, _, _ | .arenaEnter .., _, ho, _, _ | .arenaExit .., _, ho, _, _ | .par .., _, ho, _, _ => by simp [info] at ho
   | .alloca .., _, _, hb, _ | .assume .., _, _, hb, _ | .ret .., _, _, hb, _ => by simp [info] at hb
 
 theorem pureL_ne_err (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (b : List Inst) (I : Info) (s : St),

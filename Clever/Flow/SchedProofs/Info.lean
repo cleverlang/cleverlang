@@ -27,7 +27,7 @@ theorem eqb_sound : ∀ (a b : Inst), Inst.eqb a b = true → a = b
   | .load .., b, h | .store .., b, h | .memcpy .., b, h | .memset .., b, h | .prim .., b, h
   | .vload .., b, h | .vstore .., b, h | .assume .., b, h | .par .., b, h
   | .copyBytes .., b, h | .fillBytes .., b, h | .call .., b, h | .trap .., b, h | .br .., b, h
-  | .brIf .., b, h | .ret .., b, h | .halloc .., b, h | .hfree .., b, h | .hrealloc .., b, h => by
+  | .brIf .., b, h | .ret .., b, h | .halloc .., b, h | .hfree .., b, h | .hrealloc .., b, h | .arenaEnter .., b, h | .arenaExit .., b, h => by
     cases b <;> simp only [Inst.eqb, decide_eq_true_eq, reduceCtorEq] at h <;>
       (try obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := h) <;> (try obtain ⟨rfl, rfl, rfl, rfl⟩ := h) <;>
       (try obtain ⟨rfl, rfl, rfl⟩ := h) <;> (try obtain ⟨rfl, rfl⟩ := h) <;>

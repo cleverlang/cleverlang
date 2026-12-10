@@ -199,6 +199,8 @@ def exec (Γ : Ctx) (fuel : Nat) : Inst → St → Out
   | .halloc d n a, s => step Γ (.halloc d n a) s
   | .hfree p, s => step Γ (.hfree p) s
   | .hrealloc d p n, s => step Γ (.hrealloc d p n) s
+  | .arenaEnter d, s => step Γ (.arenaEnter d) s
+  | .arenaExit a, s => step Γ (.arenaExit a) s
 
 def execL (Γ : Ctx) (fuel : Nat) : List Inst → St → Out
   | [], s => .next s

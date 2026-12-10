@@ -75,7 +75,8 @@ partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
       | .call .extern _ callee _ =>
         if isMmioSymbol callee then (r, seen, [])
         else ({ r with hostCalls := r.hostCalls + 1 }, seen, [])
-      | .halloc .. | .hfree .. | .hrealloc .. => ({ r with allocates := true }, seen, [])
+      | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. =>
+        ({ r with allocates := true }, seen, [])
       | .call .direct _ callee _ => (r, seen, [callee])
       | .par callee _ _ => (r, seen, [callee])
       | .block _ b | .loop _ b =>

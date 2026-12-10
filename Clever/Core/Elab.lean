@@ -183,6 +183,7 @@ partial def exprText : Syntax.Expr → String
   | .whenE .. => "when { .. }"
   | .parReduce .. => "par reduce for (..) { .. }"
   | .lambda .. => "{ .. }"
+  | .arena .. => "arena { .. }"
   | .block .. => "{ .. }"
   | .arrayLit _ es => "[" ++ ", ".intercalate (es.map exprText) ++ "]"
   | .arrayRepeat _ e _ => s!"[{exprText e}; ..]"
@@ -1926,6 +1927,7 @@ partial def needsContext : Syntax.Expr → Bool
   -- SPEC-v3 §1.2, §3.3: `null`, `None`, `Ok(..)`, `Err(..)`, `Buf()` take their type from context
   | .null _ | .ident _ "None" | .call _ "Ok" _ | .call _ "Err" _ | .call _ "Buf" [] => true
   | .whenS _ _ arms el => arms.all (fun a => needsContext a.body) && (el.map needsContext).getD true
+  | .arena _ b => needsContext b
   | _ => false
 
 def suffixWidth : Syntax.IntSuffix → Width
@@ -2165,6 +2167,7 @@ partial def onceE (g : String) : Syntax.Expr → Except (Pos × String) Nat
   | .lambda p _ ss => do
     if (← onceS g ss) > 0 then throw (p, s!"the `once` function parameter `{g}` is used inside a lambda, which may run more than once")
     pure 0
+  | .arena _ b => onceE g b
   | .parReduce p _ _ _ _ b => do
     if (← onceE g b) > 0 then throw (p, s!"the `once` function parameter `{g}` is used inside a loop")
     pure 0
@@ -3151,7 +3154,7 @@ partial def elabExpr (e0 : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
   let e ← unwrapHeapRecv e0
   let allowed := (← get).f.tupleOk
   let transparent := match e with
-    | .ifE .. | .whenE .. | .block .. | .whenS .. => true
+    | .ifE .. | .whenE .. | .block .. | .whenS .. | .arena .. => true
     | _ => false
   let core (exp : Option Ty) : ElabM Expr :=
     if transparent then elabExprCore e exp else withTupleOk false (elabExprCore e exp)
@@ -3384,6 +3387,7 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
   | .null p => elabNull p "null" exp
   | .whenS p subj arms el => elabWhenS p subj arms el exp
   | .parReduce p gpu gr idx srcs body => elabParReduce p gpu gr idx srcs body exp
+  | .arena p body => elabArena p body exp
   | .isE p x neg q => elabIs p x neg q exp
   | .elvis p a b => elabElvis p a b exp
   | .unwrap p x => elabUnwrap p x exp
@@ -3823,7 +3827,7 @@ partial def elabIndex (i : Syntax.Expr) : ElabM Expr := do
 /-- An expression in statement position: `if`/`when`/blocks discard their branch values. -/
 partial def elabStmtExpr (e : Syntax.Expr) : ElabM Expr :=
   match e with
-  | .ifE .. | .whenE .. | .block .. | .whenS .. => elabExpr e (some .unit)
+  | .ifE .. | .whenE .. | .block .. | .whenS .. | .arena .. => elabExpr e (some .unit)
   | _ => elabExpr e none
 
 /-- One branch of an `if`/`when`; expected `Unit` means the value is discarded. -/
@@ -6155,6 +6159,13 @@ partial def elabBorrow (v : Syntax.Expr) (want : Ty) : ElabM (Place × Option Lo
     | _, _ => false
   unless ok do throwAt v.pos s!"type mismatch: expected {want}, found {pl.ty}"
   pure (pl, k)
+
+/-- `arena { body }` (SPEC-v3 §2.6): the body, run inside a fresh arena (`SliceOp.arena`).
+Its static rules (a heap-free value, no outer heap value mutated) are checked on the
+monomorphic program by `Core.Arenas`. -/
+partial def elabArena (p : Pos) (body : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
+  let b ← elabExpr body exp
+  pure (.sliceOp b.ty p .arena [] [b] false)
 
 /-- `par [(gpu)] reduce [(grain = G)] for (i, x in X.elements()) { body }` (SPEC-v3 §5.4),
 elaborated as ordinary Core that computes the fixed tree:

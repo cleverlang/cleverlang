@@ -114,6 +114,7 @@ partial def qualE (ms : List (String × Option Nat)) (this : String) (tq : Strin
     .whenS p (qualE ms this tq subj) (arms.map fun (.mk q ps b) => WhenSArm.mk q ps (qualE ms this tq b))
       (el.map (qualE ms this tq))
   | .lambda p ps ss => .lambda p ps (ss.map (qualS ms this tq))
+  | .arena p b => .arena p (qualE ms this tq b)
   | e => e
 
 partial def qualA (ms : List (String × Option Nat)) (this : String) (tq : String) : Arg → Arg
@@ -173,6 +174,7 @@ partial def substThisE (h : String) (e : Expr) : Expr :=
     .parReduce p gpu (gr.map (substThisE h)) idx
       (srcs.map fun (.mk q n s sz ex el) => .mk q n (substThisE h s) (substThisE h sz) ex el) (substThisE h b)
   | .lambda p ps ss => .lambda p ps (ss.map (substThisS h))
+  | .arena p b => .arena p (substThisE h b)
   | .intLit .. | .floatLit .. | .boolLit .. | .unitLit .. | .ident .. | .bytesLit .. | .null .. => e
 
 partial def substThisA (h : String) : Arg → Arg

@@ -26,6 +26,7 @@ import Clever.Core.Elab
 import Clever.Core.RangeProofs
 import Clever.Core.Ownership
 import Clever.Core.Moves
+import Clever.Core.Arenas
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
 import Clever.Core.StackCost

@@ -305,8 +305,9 @@ file under `Clever/Backend/LeanModel/` is `Mem.lean`. The bullets below are the 
   `Lower.lean`.
 - **F1. Grammar** of the whole wave-1 surface (§1.1, §2.1, §3.1, §4.1 grammar blocks), parsed
   to new AST constructors in `Clever/Syntax/AST.lean`. New keywords: `enum`, `value`,
-  `null`, `is`, `trait`, `impl`, `operator`, `partial`, `cap`, `arena`, `where`, `this`,
-  `This` (as built, `arena` is not lexed as a keyword: arenas are not built, §2.12). Contextual: `models`, `by`, `once`, `pure`, `it`. New tokens: `?`, `?.`, `?:`,
+  `null`, `is`, `trait`, `impl`, `operator`, `partial`, `cap`, `where`, `this`,
+  `This`. Contextual: `models`, `by`, `once`, `pure`, `it`, `arena` (a keyword only before `{`,
+  §2.6). New tokens: `?`, `?.`, `?:`,
   `!!`, `->`, `::` (unused, reserved; as built, `::` is not lexed as a token), byte-string literals `b"…"` and `x"…"`, string
   literals with templates. The lexer takes the **longest match**, and `?.` is one token
   only when the two characters are adjacent, so `e?.f` is always a safe call (§1.2 says
@@ -990,9 +991,9 @@ Flow gains (foundation F4), with these interpreter semantics:
 | pointers in memory | `store w64 a v` with `v : ptr` and `load dst w64 a` with `dst : ptr` are allowed anywhere (they were only allowed in `par` context blocks): an address occupies an 8-byte slot on every target (wasm stores the 32-bit address in the low half, zero high half), so layouts are target-independent |
 | `Inst.halloc dst size align` | `size : bv 64`. If `heapUsed + cost(size) > limits.heap`, trap `out of memory`. Else `heapUsed += cost(size)` and `dst : ptr` := a fresh zero-filled block of `size` bytes aligned to `align` (≤ 16). `cost(s) = alignUp(s, 16) + 16`. Inside an arena (below), the block belongs to the innermost arena |
 | `Inst.hfree p` | `p` must be the start of a live non-arena block (else interpreter **error**: compiler bug). `heapUsed -= cost(size)`; the block becomes inaccessible (later access is an error). On an arena block: no effect |
-| `Inst.hrealloc dst p? size` | (2026-11-17) Resize: `dst : ptr` := a block of `size : bv 64` bytes whose first `min(size, size(p))` bytes are those of the live block `p` and whose other bytes are **unspecified** (below), and `p` is released. With no `p`: a fresh block whose bytes are all unspecified. Traps `out of memory` iff `heapUsed + cost(size) > limits.heap` checked while `p` is still counted, exactly where `halloc(size)` followed by `hfree p` traps; else `heapUsed += cost(size) - cost(size(p))`. Backends may resize in place (`realloc`). The interpreter makes the unspecified bytes zero. Arena blocks: not defined yet. Flow has no arena instructions today, so no `hrealloc` meets an arena block; when arenas are lowered, `hrealloc` of an arena block must allocate in the same arena and copy (the old block, like `hfree` of one, has no effect until `arenaExit`), and the interpreter must check this |
-| `Inst.arenaEnter dst` | push a new arena; `dst : bv 64` := its id |
-| `Inst.arenaExit a` | `a` must be the innermost arena (else error). Every block of the arena must have reference count 0 (else **error**: escape bug). `heapUsed -= Σ cost` of its blocks; pop |
+| `Inst.hrealloc dst p? size` | (2026-11-17) Resize: `dst : ptr` := a block of `size : bv 64` bytes whose first `min(size, size(p))` bytes are those of the live block `p` and whose other bytes are **unspecified** (below), and `p` is released. With no `p`: a fresh block whose bytes are all unspecified. Traps `out of memory` iff `heapUsed + cost(size) > limits.heap` checked while `p` is still counted, exactly where `halloc(size)` followed by `hfree p` traps; else `heapUsed += cost(size) - cost(size(p))`. Backends may resize in place (`realloc`). The interpreter makes the unspecified bytes zero. An arena block `p` (2026-12-10): `dst` belongs to `p`'s arena (not necessarily the innermost), the trap condition is the same, and `heapUsed += cost(size)`: the old block, like one given to `hfree`, becomes inaccessible but stays counted until its `arenaExit` (a backend may still grow the arena's last block in place). With no `p`, inside an arena: a block of the innermost arena; a non-arena `p` gives a non-arena block, inside an arena or not |
+| `Inst.arenaEnter dst` | push a new arena; `dst : bv 32` := its id, the number of arenas then open (1 for the outermost) |
+| `Inst.arenaExit a` | `a` must be the innermost arena (else error). Every block of the arena must be dead (released by `hfree`, or the old block of an `hrealloc`; else **error**: escape bug). `heapUsed -= Σ cost` of its blocks, live or dead; pop. An export that returns with an arena open is an error (leak check) |
 | `Func.stackCost c` (`c > 0`; not built, §2.5) | at entry: if `stackUsed + c > limits.stack`, trap `stack overflow`; else `stackUsed += c`; at return `stackUsed -= c` |
 | `Module.limits` | `{heap, stack : Nat, abstractStack : Option Nat}`, from `@limits` or the defaults heap 64 MiB, stack 1 MiB (the real stack); `abstractStack` is `@limits(stack = N)`, and then `stack` is at least `8 × N + 1 MiB` (§2.5); printed into C and wasm as constants |
 
@@ -1330,6 +1331,34 @@ of arena blocks is returned at exit, in one step. The interpreter checks at exit
 arena block is dead (an escape is a compiler bug). Runtime: a bump region per arena
 (C, wasm-c); `hfree` of an arena block is a no-op.
 
+Built 2026-12-10 (`feat/v03-arenas`). `arena` is a contextual word, like `scope`: a keyword
+only right before `{` (an identifier elsewhere, so existing code naming a value `arena`
+keeps compiling). Elab makes `arena { body }` the Core node `sliceOp .arena [] [body]`;
+`Core.Arenas` checks the rules above on the monomorphic program (after Mono, inside
+`Moves.checkProgram`): a value, an assignment to an outer place and a `return` inside an
+arena must have a heap-free type (no heap value, heap record or enum, `RawPtr` or slice
+view, nor an array or tuple holding one); a write through a heap block, a writing buffer
+or `Atomic` operation or a `&mut` borrow of an outer place that is or lies inside a heap
+value is `cannot mutate outer heap value x inside arena; do it before or after the arena`;
+a chunk loop over a writable outer heap value is an error too (the loop makes its source
+unique first, §2.3, which may copy it into the arena: loop in a function that borrows it as
+`&`). A `par for` body or parallel component may not contain an arena (heap work, §2.3). Moving
+an outer value in is allowed (its block is an ordinary one: dropped or grown inside, as
+everywhere). Lower opens the arena with `arenaEnter` and gives the body a heap scope of
+its own whose first entry is the `arenaExit`, so it runs after the body's drops, also on a
+`return` or `break` out of the body. Not built: `arena` in a `suspend` function (another
+task could allocate into it while it is suspended: `not implemented yet`), in a `par for`
+body (it allocates: the error of §2.3), on the direct wasm emitter and on the GPU targets
+(rejected; use the C route). Runtime: `runtime/clever_arena.h` for C and wasm-c (chunks of
+64 KiB doubling to 4 MiB from the heap's raw allocator, the first chunk of the last arena
+kept for the next; every arena block carries a tag before it, so `hfree` and `hrealloc`
+know it; `clv_reset` releases the arenas a trap left open), `clever_rt.mjs` for JS. The
+accounting is that of §2.4 on every target, so `out of memory` comes at the same
+allocation (`mem_limit_arena`). Tests: `heap_arena`, `mem_limit_arena`,
+`err_heap_arena_*`, `tests/heap/arena/run.sh` (ASan + UBSan, `clv_heap_used == 0` after
+every call, out of memory inside nested arenas then `clv_reset` on C, wasm and wasm
+`--heap=host`).
+
 ### 2.7 Strings and templates
 
 A template `"a ${e} b"` elaborates to: a new `Buf<U8>`, `pushStr` of each literal piece,
@@ -1438,8 +1467,8 @@ nested heap values such as `Buf<Bytes>`); the `T?` results (`get`, `pop`, `copyR
 2026-11-12, `lang-data`: a new buffer, `None` out of range),
 `toArray`, the `getLe…` getters), which need `data`'s `Option`; `for (x in b)`; `==` and
 `<` on buffers; heap values in records, arrays, tuples, constants and laws; iterative drops
-of recursive values (none exist before `data` D4); arenas (`@limits(stack = ..)` and the
-abstract stack limit are built, 2026-12-10, §2.5),
+of recursive values (none exist before `data` D4); `@limits(stack = ..)` and the abstract
+stack limit (built 2026-12-10, §2.5), arenas (built 2026-12-10, §2.6),
 `--heap=host`, `--trap=return` and `clv_reset` (B2); `Map`, `Set`,
 `String` and templates (B3); yield accessors (B4). Each is rejected with `not implemented
 yet: ..` where the surface allows writing it. *(Refreshed at v0.2.3: most of this list has

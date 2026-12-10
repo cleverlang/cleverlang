@@ -43,7 +43,8 @@ def touches (x n : Nat) : Loc → Prop
 
 /-- Everything about a memory but its bytes. -/
 def skel (M : Mem) :=
-  (M.b.size, M.h.blocks.toList.map (Option.map ByteArray.size), M.h.used, M.out, M.err, M.ws)
+  (M.b.size, M.h.blocks.toList.map (Option.map ByteArray.size), M.h.used, M.out, M.err, M.ws,
+    M.h.arenas, M.h.arenaOf)
 
 /-- The two memories have the same byte at every location of `P`. -/
 def AgreeOn (P : Loc → Prop) (M1 M2 : Mem) : Prop := ∀ ℓ, P ℓ → byteAt M1 ℓ = byteAt M2 ℓ
@@ -102,11 +103,11 @@ theorem blocks_eq {bl1 bl2 : Array (Option ByteArray)}
 
 theorem mem_ext {M1 M2 : Mem} (hs : skel M1 = skel M2) (hb : ∀ ℓ, byteAt M1 ℓ = byteAt M2 ℓ) :
     M1 = M2 := by
-  obtain ⟨b1, ⟨bl1, u1⟩, o1, e1, w1⟩ := M1
-  obtain ⟨b2, ⟨bl2, u2⟩, o2, e2, w2⟩ := M2
+  obtain ⟨b1, ⟨bl1, u1, a1, ao1⟩, o1, e1, w1⟩ := M1
+  obtain ⟨b2, ⟨bl2, u2, a2, ao2⟩, o2, e2, w2⟩ := M2
   simp only [skel, Prod.mk.injEq] at hs
-  obtain ⟨_, hbl, hu, ho, he, hw⟩ := hs
-  subst hu ho he hw
+  obtain ⟨_, hbl, hu, ho, he, hw, ha, hao⟩ := hs
+  subst hu ho he hw ha hao
   have hbb : b1 = b2 := by
     apply ByteArray.ext
     apply Array.ext_getElem?
@@ -315,6 +316,15 @@ theorem readAt_size {H : Heap} {id off n : Nat} {B : ByteArray}
     · cases h
   · rw [readAt_none (fun b hb' => hb ⟨b, hb'⟩)] at h; cases h
 
+theorem writeAt_ar {H H' : Heap} {id off : Nat} {bs : ByteArray}
+    (h : H.writeAt id off bs = some H') : H'.arenas = H.arenas ∧ H'.arenaOf = H.arenaOf := by
+  unfold Heap.writeAt at h
+  split at h
+  · split at h
+    · cases h; exact ⟨rfl, rfl⟩
+    · cases h
+  · cases h
+
 theorem writeAt_spec {H H' : Heap} {id off : Nat} {bs : ByteArray}
     (h : H.writeAt id off bs = some H') :
     H'.blocks.toList.map (Option.map ByteArray.size) =
@@ -384,7 +394,7 @@ theorem touches_heap {x n id o : Nat} (hx : heapBase ≤ x) :
 theorem read_congr {M1 M2 : Mem} (hs : skel M1 = skel M2) (x n sp : Nat)
     (ha : AgreeOn (touches x n) M1 M2) : Mem.read M1 x n sp = Mem.read M2 x n sp := by
   simp only [skel, Prod.mk.injEq] at hs
-  obtain ⟨hsz, hbl, -, -, -, -⟩ := hs
+  obtain ⟨hsz, hbl, -, -, -, -, -, -⟩ := hs
   by_cases hx : heapBase ≤ x
   · rw [mem_read_heap _ _ _ _ hx, mem_read_heap _ _ _ _ hx, heap_read_eq, heap_read_eq]
     exact readAt_congr _ _ _ hbl fun o h1 h2 =>
@@ -435,8 +445,9 @@ theorem write_spec {M M' : Mem} {x : Nat} {bs : ByteArray} {sp lo hi : Nat}
     simp only [Option.map_eq_some_iff] at h
     obtain ⟨H', hw, rfl⟩ := h
     obtain ⟨hshape, hused, hframe, hnew⟩ := writeAt_spec hw
+    obtain ⟨har, hao⟩ := writeAt_ar hw
     refine ⟨?_, ?_, ?_⟩
-    · simp only [skel, Prod.mk.injEq, hshape, hused, and_self]
+    · simp only [skel, Prod.mk.injEq, hshape, hused, har, hao, and_self]
     · intro ℓ hℓ
       cases ℓ with
       | flat i => rfl
@@ -481,7 +492,7 @@ theorem write_isSome {M1 M2 : Mem} (hs : skel M1 = skel M2) (x : Nat) (bs : Byte
     (sp lo hi : Nat) :
     (Mem.write M1 x bs sp lo hi).isSome = (Mem.write M2 x bs sp lo hi).isSome := by
   simp only [skel, Prod.mk.injEq] at hs
-  obtain ⟨hsz, hbl, -, -, -, -⟩ := hs
+  obtain ⟨hsz, hbl, -, -, -, -, -, -⟩ := hs
   by_cases hx : heapBase ≤ x
   · rw [mem_write_heap _ _ _ _ _ _ hx, mem_write_heap _ _ _ _ _ _ hx, heap_write_eq, heap_write_eq,
       Option.isSome_map, Option.isSome_map]
