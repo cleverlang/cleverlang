@@ -2018,7 +2018,14 @@ without an annotation is therefore an error; `val b: Buf<U8> = Buf()` and `Buf<U
      program: `Codec<Scale> for U32` and `Codec<Le> for U32` coexist, two
      `Codec<Scale> for U32` do not (marker arguments are concrete types, compared exactly);
   2. **orphan rule**: the impl is in the package (file before `packages`) of the trait or
-     of the head type;
+     of the head type. The prelude's traits, the built-in types and the declarations of
+     package `std` (whose names are the language's, §8.1) are the language's: an impl of a
+     language trait for a language type (`impl Monoid for U64`, §5.4) is written in `std`
+     or in the build's root package (the program, which no package depends on), and is an
+     orphan in any other package, where two libraries could each write one
+     (`Pkg.Resolve.checkOrphans`, checked at every impl of a package build, dependencies'
+     included; a single file is one package; tests `tests/packages/errors/orphan_{impl,dep,lang}`,
+     `tests/packages/coherence`);
   3. no blanket impls (`impl<T> Tr for T`);
   4. a generic impl's bounds are on the head's own parameters only.
 - **Resolution** of `T: Tr` for a concrete `T` is a table lookup by (trait, marker
@@ -2027,7 +2034,11 @@ without an annotation is therefore an error; `val b: Buf<U8> = Buf()` and `Buf<U
   strictly smaller, so this terminates and never backtracks. There are no trait objects:
   every call is static after Mono.
 - **Builtin impls**: `Eq`, `Ord`, `Show` for integers, `Bool`, `Unit`, `Bytes`, `String`,
-  arrays and tuples (not for floats, §5.7); the marker `Share` for every non-affine type
+  arrays and tuples (not for floats, §5.7); as built, every program that has `Eq`/`Ord` has
+  them for `String` and `Bytes` (`Prelude/ord_text.clvr`), `Show` renders a `String` quoted
+  and escaped and `Bytes` as `x"..."`, and an `Array<T, N>` has `Eq`, `Ord` and `Show` when
+  `T` does (`[a, b]`), each as a derived `Show` renders such a field (tests
+  `builtin_text_eq_ord`, `builtin_show_text`); the marker `Share` for every non-affine type
   (§2.3); `Monoid`/`CommMonoid` instances are never builtin (they need laws).
 - **Lawful equality and order.** Every `Eq` impl carries the model-level obligation
   `Eq.lawful` (Lean `LawfulBEq`: `a == b ↔ a = b`, stated in the generated model, not in
@@ -2325,8 +2336,9 @@ with measures, and structural recursion over recursive enums (§3.7, `lang-data`
 inference, Mono, the Lean `.mono` theorems including recursive instances); the P3 core:
 traits with receiver (`this`, `&this`, `&mut this`) and static methods, default methods and
 overrides, impls for records, enums and built-in scalars, bounds `T: A + B`, method calls on
-type parameters and concrete types, `T.m(..)` / `H.m(..)`, coherence rules 1 and 3 (rule 2
-holds trivially in one file, rule 4 has no generic impls to apply to), and the operators
+type parameters and concrete types, `T.m(..)` / `H.m(..)`, coherence rules 1 and 3 (rule 2,
+the orphan rule, is checked by package builds, `Pkg.Resolve.checkOrphans`; rule 4 has no
+generic impls to apply to), and the operators
 `plus minus times div rem unaryMinus`. A trait method `m` of `Tr` is the generic function
 `Tr.m` with `This: Tr`; the method of `impl Tr for H` is the function named like its
 instance, `Tr.m<H>`, so resolution is that name lookup; Mono copies a default body for an
@@ -4745,7 +4757,7 @@ server sends both lines). The common errors that have one:
 | Error | Help |
 |---|---|
 | unknown name, function, type, method; record without the field; enum without the variant; call with a named argument that is not a parameter | `did you mean `x`?`: the closest name in scope (locals, constants, functions, records, enums, traits, built-in types, the built-in scalar methods and conversions, extension functions, the fields, the variants, the parameters): equal ignoring case, or within an edit distance (adjacent transpositions count one) of a third of the name's length; never for names of one or two characters |
-| unknown function or type that a library package declares (`lib/*/clever.toml`, next to the compiler's checkout or in the working directory) | `package `crypto` declares `sha256` (sha256.clvr): `import crypto.sha256``, with the package in `[deps]` (`Driver.withImportHelp`, added by `clever check` and the other commands that report through `Main.reportError`) |
+| unknown function or type that a library package declares (`lib/*/clever.toml`, next to the compiler's checkout or in the working directory) | `package `crypto` declares `sha256` (src/hash/sha256.clvr): `import crypto.hash.{sha256}``, with the package in `[deps]`: the package's files are searched recursively (its `src/` modules, §8.10, in sorted order) and the import names the declaring module (`import P.x` for the root module) (`Driver.withImportHelp`, added by `clever check` and the other commands that report through `Main.reportError`) |
 | unknown function `switch`/`match`, `println`/`print`, `assert`, `sizeof`; unknown type `int`, `usize`, `bool`, `string`, `void`, .. | the Clever construct (`when`, the `io` capability, contracts, `U64`, `Bool`, `String`/`Bytes`, `Unit`) |
 | type mismatch between integer types | `.toT()` when every value fits, else `.checkedT()` / `.truncT()` |
 | type mismatch: `Bool` expected, an integer found | a comparison |
@@ -4869,11 +4881,12 @@ the build and the review.
 For each dependency, `clever.lock` records the hashes above and its **trust surface**:
 every `extern` (symbol, signature, `models`/`ensures` text hash), every `cap class` and
 its model, every `unsafe` block (§11.4, by hash), every primitive family and hardware
-intrinsic used, every law with its status (proven / tested / assumed) and the axioms it
+intrinsic used, every law with its status (claimed / tested / assumed; a proof clause is `claimed`, checked
+by `clever prove`, not by the lock, §8.9) and the axioms it
 uses, the capabilities requested by its exports, use of comptime/macros, floats and
 `FastF32`. `clever build` computes the surface and **fails if it differs from the lock**,
 printing the difference (e.g. `codec: new extern ext_foo_version_1`, `std.map: law
-get_set changed from proven to tested`). `clever lock --accept` records the new surface;
+get_set changed from claimed to tested`). `clever lock --accept` records the new surface;
 it is the only command that writes the lock.
 
 A public declaration of a module (§8.10) is named in the lock by its **public path**, the
@@ -5001,13 +5014,15 @@ sources, the `[build]` limits and budget of the manifest (parsed, not applied).
   hash; the C compiler's hash and version line when the build has `[link]` objects), then per
   dependency `def` (code hash, spec hash, signature), `requires`/`ensures` (text as written),
   `extern` (purity, `models`, signature), `cap` (model), `intrinsic` (`@hw` intrinsics,
-  `mulHi`-style intrinsics and primitive families) and `law` (`proven` when it has a proof,
-  `tested` otherwise, and its statement), for what the package uses. Floats, `FastF32`,
-  `unsafe`, comptime and macros join when their streams land. (As built at v0.2.3: float
-  operations are recorded as the `intrinsic prim.float` family and `unsafe` blocks have
+  `mulHi`-style intrinsics and primitive families) and `law` (`claimed` when it has a proof
+  clause, `tested` otherwise, and its statement), for what the package uses. The lock is a
+  pure function of the sources and does not run the prover, so it never records `proven`: a
+  proof clause is a claim until `clever prove` checks it, and `clever update --review`
+  re-proves a new version's laws (refusing `--accept` when one fails). (As built at v0.2.3:
+  float operations are recorded as the `intrinsic prim.float` family and `unsafe` blocks have
   their own entries; comptime and macros are not in the lock yet.) `clever build` prints one line
   per difference (`dep: new extern ext_foo_version_1`, `dep: law dep::scale_zero changed from
-  proven to tested`) and fails; a change to an unused definition is no difference.
+  claimed to tested`) and fails; a change to an unused definition is no difference.
 - **Hermetic** (PK5): the build reads `CLEVER_CC`, `CLEVER_CACHE`, `HOME` (default store) and
   `PATH` only; `[link]` C is compiled in its package directory with fixed flags
   (`-O2 -std=c11 -ffreestanding -fno-ident -c`). Tested: the same workspace in two
