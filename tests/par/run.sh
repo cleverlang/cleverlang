@@ -11,7 +11,8 @@
 # The same builds run tests/cases/conc_nested.clvr through tests/par/nested_driver.c
 # (recursive fork-join, nested `par for` and parallel `let`, SPEC-v3 §10.4): every output
 # must equal the sequential build's. tests/par/unsafe_threads.clvr (threads of unsafe code,
-# SPEC-v3 §11.4) runs as an executable with each CLEVER_THREADS and must print ok.
+# SPEC-v3 §11.4) runs as an executable with each CLEVER_THREADS and must print ok; its C must
+# define CLV_HEAP_TASKS (its components allocate at once).
 #
 #   tests/par/run.sh            (needs lake build; CC, default clang)
 set -euo pipefail
@@ -59,6 +60,10 @@ done
 unset CLEVER_THREADS
 # threads of unsafe code (SPEC-v3 §11.4): atomic words through an alias, a futex wait
 .lake/build/bin/clever c tests/par/unsafe_threads.clvr --exe -o "$OUT/unsafe_threads"
+.lake/build/bin/clever c tests/par/unsafe_threads.clvr -o "$OUT/unsafe_threads.c"
+if ! grep -q "^#define CLV_HEAP_TASKS 1" "$OUT/unsafe_threads.c"; then
+  echo "FAIL unsafe_threads: the module does not get the thread-safe heap"; fail=1
+fi
 for threads in "" 1 2 16; do
   if [[ -n $threads ]]; then export CLEVER_THREADS=$threads; else unset CLEVER_THREADS; fi
   if r=$(timeout 60 "$OUT/unsafe_threads" 2>&1) && [[ $r == ok ]]; then

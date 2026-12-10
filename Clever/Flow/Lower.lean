@@ -871,7 +871,10 @@ def parRegion (count : Operand) (idxName : String) (body0 : Operand → M Unit) 
       emit (.br lp)
     emit (.block exit [.loop lp b])
   let s1 ← get
-  let name := s!"{(← read).fname}$thunk{s1.thunks.size}"
+  -- the threads of unsafe code (SPEC-v3 §11.4; their index is `par$u..`) keep a mark in the
+  -- thunk's name: the C backend gives such a module the thread-safe heap (`C.unsafeThreads`)
+  let name := s!"{(← read).fname}$thunk{s1.thunks.size}" ++
+    (if idxName.startsWith "par$u" then "$parU" else "")
   let moved := (s1.prologue.extract s0.prologue.size s1.prologue.size).toList
   let t ← match ParThunk.build name s1.locals outer lo hi moved code with
     | .ok t => pure t

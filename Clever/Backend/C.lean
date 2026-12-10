@@ -1716,10 +1716,11 @@ def parPrelude : List String := [
   "void clv_par_for(uint64_t count, void *ctx, void (*fn)(void *ctx, uint64_t lo, uint64_t hi));"]
 
 /-- Does the module run threads of unsafe code (SPEC-v3 §11.4, "Threads of unsafe code": the
-outlined body of a parallel `let` in `unsafe { }`, `f$$parU<k>`)? They may allocate at once,
-so the heap allocator is the thread-safe one of the task executor (`CLV_HEAP_TASKS`). -/
+outlined body of a parallel `let` in `unsafe { }`, `f$$parU<k>`, or the thunk of its parallel
+region, `f$thunk<k>$parU`)? They may allocate at once, so the heap allocator is the
+thread-safe one of the task executor (`CLV_HEAP_TASKS`). -/
 def unsafeThreads (m : Module) : Bool :=
-  m.funcs.any fun f => (f.name.splitOn "$$parU").length > 1
+  m.funcs.any fun f => (f.name.splitOn "$parU").length > 1
 
 /-- The multi-core executor of suspend tasks (SPEC-v3 §10.9 C5), in `runtime/clever_rt.c`.
 `CLV_HEAP_TASKS` makes the heap counter atomic (`runtime/clever_heap.h`). -/

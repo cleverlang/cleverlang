@@ -6894,8 +6894,8 @@ modeled.
   one place), allocate, call capabilities and `extern fun`s, and run as long as it likes
   (another component may wait for it). Elaboration names their index `par$u` and
   `ParOutline` outlines them as `f$$parU<k>`; the heap-work check of `Moves` skips them, and
-  a C module with such a body uses the thread-safe heap of suspend tasks
-  (`CLV_HEAP_TASKS`). **The contract**, which the program states by writing `unsafe`: the
+  a C module with such a body (or with the thunk of its parallel region, `f$thunk<k>$parU`)
+  uses the thread-safe heap of suspend tasks (`CLV_HEAP_TASKS`). **The contract**, which the program states by writing `unsafe`: the
   components do not race. A place two components can reach is written by at most one of them
   while the others do not read it, unless every access to it is one of the atomic operations
   below; a value one component makes and another uses is handed over through an atomic
