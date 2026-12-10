@@ -1,0 +1,188 @@
+// Map and Set keys beyond the unsigned integers, Bool, Bytes and String (SPEC-v3 §2.2): signed
+// integers in the B+tree (stored with the sign bit flipped, so the slot order is the signed
+// order), and records and enums of the program with an `Ord` impl, derived or written, in
+// an ordered map: the keys sorted by `compare` in a `Buf<K>`, the values beside them. Every
+// result is checked against a Python model of the same map; the interpreter reports a leak or
+// a double free on every call, and tests/heap/arrays/run.sh runs the C under ASan + UBSan.
+
+@derive(Eq, Ord)
+data P(val x: I32, val y: U8)
+
+// a written order over a String field (bytewise, then by `n`)
+data Name(val first: String, val n: U64)
+impl Eq for Name {
+  fun eq(&this, other: &Name): Bool = this.first == other.first && this.n == other.n
+}
+impl Ord for Name {
+  fun compare(&this, other: &Name): Ordering {
+    if (this.first < other.first) { return Ordering.Less }
+    if (this.first > other.first) { return Ordering.Greater }
+    if (this.n < other.n) Ordering.Less else if (this.n == other.n) Ordering.Equal else Ordering.Greater
+  }
+}
+
+@derive(Eq, Ord)
+enum Color { Red, Green(val shade: U8), Blue }
+
+// a written order: descending by `v`
+data Rev(val v: U64)
+impl Eq for Rev {
+  fun eq(&this, other: &Rev): Bool = this.v == other.v
+}
+impl Ord for Rev {
+  fun compare(&this, other: &Rev): Ordering =
+    if (this.v > other.v) Ordering.Less else if (this.v == other.v) Ordering.Equal else Ordering.Greater
+}
+
+export fun points(n: I32): I64 {
+  var m = Map<P, U64>()
+  m.set(P(n, 1u8), 1u64)
+  m.set(P(-3i32, 2u8), 2u64)
+  m.set(P(-3i32, 1u8), 3u64)
+  m.set(P(7i32, 0u8), 4u64)
+  m.set(P(n, 1u8), 5u64)
+  var h = 0i64
+  for ((k, v) in m) { h = h * 100i64 + k.x.toI64() * 10i64 + k.y.toI64() + v.truncI64() }
+  val g = (m.get(P(-3i32, 2u8)) ?: 0u64).truncI64()
+  val c = if (m.contains(P(7i32, 0u8))) 1i64 else 0i64
+  val r = (m.remove(P(-3i32, 1u8)) ?: 0u64).truncI64()
+  val fx = (m.first() ?: P(0i32, 0u8)).x.toI64()
+  val lx = (m.last() ?: P(0i32, 0u8)).x.toI64()
+  h + g * 1000000000i64 + c * 100000000000i64 + r * 10000000000000i64 + fx + lx * 7i64 +
+    m.len.truncI64() * 3i64
+}
+
+export fun names(n: U64): U64 {
+  var m = Map<Name, String>()
+  m.set(Name("bob", n), "B")
+  m.set(Name("al", 2u64), "A2")
+  m.set(Name("al", 1u64), "A1")
+  m.set(Name("cy", 0u64), "C")
+  m.set(Name("bob", n), "B2")
+  var t = 0u64
+  for ((k, v) in m) { t = t * 10u64 + k.first.len * 3u64 + v.len }
+  val upd = m.update(Name("al", 1u64)) { v -> v = "zzzz" }
+  val got = m.get(Name("al", 1u64)) ?: ""
+  val c = m.share()
+  m.remove(Name("cy", 0u64))
+  var rs = 0u64
+  for ((k, v) in c.range(Name("al", 2u64), Name("cy", 0u64))) { rs = rs + k.n + 1u64 }
+  t * 1000u64 + got.len * 100u64 + (if (upd) 10u64 else 0u64) + c.len - m.len + rs * 100000000u64
+}
+
+export fun colors(n: U8): U64 {
+  var s = Set<Color>()
+  s.add(Color.Blue)
+  s.add(Color.Green(n))
+  s.add(Color.Red)
+  s.add(Color.Green(3u8))
+  val dup = if (s.add(Color.Red)) 1u64 else 0u64
+  var t = 0u64
+  for (c in s) {
+    val d = when (c) {
+      Color.Red -> 1u64
+      is Color.Green -> 2u64 + c.shade.toU64()
+      Color.Blue -> 9u64
+    }
+    t = t * 100u64 + d
+  }
+  val rm = if (s.remove(Color.Green(3u8))) 1u64 else 0u64
+  t * 100u64 + dup * 10u64 + rm + s.len * 1000000000000u64
+}
+
+export fun rev(n: U64): U64 {
+  var m = Map<Rev, U64>()
+  for (i in 0u64 until n) { m.set(Rev(i % 5u64), i) }
+  var t = 0u64
+  for ((k, v) in m) { t = t * 10u64 + k.v }
+  t * 100u64 + m.len
+}
+
+export fun heapKV(n: U64): U64 {
+  var m = Map<Name, Buf<U64>>()
+  for (i in 0u64 until n) {
+    val k = Name("k${i % 3u64}", i % 2u64)
+    val had = m.update(k) { v -> v.push(i) }
+    if (!had) {
+      var b = Buf<U64>()
+      b.push(i)
+      m.set(Name("k${i % 3u64}", i % 2u64), b)
+    }
+  }
+  val snap = m.share()
+  m.set(Name("k0", 0u64), Buf<U64>())
+  var t = 0u64
+  for ((k, v) in snap) { t = t * 10u64 + v.len }
+  val f = m.first() ?: Name("none", 9u64)
+  val l = m.last() ?: Name("none", 9u64)
+  var s = Set<Name>()
+  s.add(f.share())
+  s.add(l.share())
+  s.add(Name("k1", 1u64))
+  val sl = s.len
+  m.clear()
+  t * 1000u64 + f.first.len * 100u64 + l.n * 10u64 + sl + m.len
+}
+
+export fun i32Map(n: I32): I64 {
+  var m = Map<I32, U64>()
+  m.set(-2147483648i32, 1u64)
+  m.set(2147483647i32, 2u64)
+  m.set(-1i32, 3u64)
+  m.set(0i32, 4u64)
+  m.set(n, 5u64)
+  m.set(-7i32, 6u64)
+  // ascending signed order: a digest of (key, value) pairs
+  var h = 0i64
+  for ((k, v) in m) { h = h *% 31i64 +% k.toI64() +% v.truncI64() }
+  var r = 0i64
+  for ((k, v) in m.range(-8i32, 1i32)) { r = r * 10i64 + v.truncI64() }
+  val f = (m.first() ?: 9i32).toI64()
+  val l = (m.last() ?: 9i32).toI64()
+  val g = (m.get(-1i32) ?: 0u64).truncI64()
+  val rm = (m.remove(-7i32) ?: 0u64).truncI64()
+  h +% r * 1000i64 +% f +% l +% g * 7i64 +% rm * 11i64 +% m.len.truncI64() * 13i64
+}
+
+export fun i8Set(n: I8): U64 {
+  var s = Set<I8>()
+  for (i in 0u64 until 20u64) {
+    val x = (i.truncI8() *% 13i8) -% 100i8
+    s.add(x)
+  }
+  s.add(n)
+  var prev = -128i16
+  var sorted = 1u64
+  var c = 0u64
+  for (k in s) {
+    if (k.toI16() < prev) { sorted = 0u64 }
+    prev = k.toI16()
+    c = c + 1u64
+  }
+  val has = if (s.contains(n)) 1u64 else 0u64
+  val rem = if (s.remove(-100i8)) 1u64 else 0u64
+  sorted * 10000u64 + c * 100u64 + has * 10u64 + rem
+}
+
+export fun i16Wide(n: I16): I64 {
+  var m = Map<I16, Acc2>()
+  m.set(n, Acc2("n", 1i64))
+  m.set(-300i16, Acc2("a", -2i64))
+  m.set(300i16, Acc2("b", 3i64))
+  m.set(n, Acc2("n2", 4i64))
+  var t = 0i64
+  for ((k, v) in m) { t = t * 100i64 + k.toI64() + v.bal + v.name.len.truncI64() }
+  t
+}
+
+export fun i64Keys(n: I64): I64 {
+  var m = Map<I64, I64>()
+  m.set(-9223372036854775808i64, 1i64)
+  m.set(9223372036854775807i64, 2i64)
+  m.set(n, 3i64)
+  var s = 0i64
+  for ((k, v) in m) { s = s * 10i64 + v }
+  s
+}
+
+data Acc2(val name: String, val bal: I64)

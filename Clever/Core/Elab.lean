@@ -7341,8 +7341,29 @@ partial def elabTemplate (p : Pos) (texts : List (List Nat)) (es : List Syntax.E
 /-- `Map<k, v>` (`v = none`: `Set<k>`): keys and values of the types maps take. -/
 partial def mapTy (p : Pos) (k : Ty) (v : Option Ty) : ElabM Ty := do
   let ok (t : Ty) : Bool := (MapGen.sizeOf? (toString t)).isSome
-  unless ok k || k == .buf .u8 || k == .str do
-    throwAt p s!"not implemented yet: map and set keys of type {k} (U8, U16, U32, U64, Bool, Bytes and String for now)"
+  unless (MapGen.keySizeOf? (toString k)).isSome || k == .buf .u8 || k == .str do
+    -- a record or enum of the program with an `Ord` impl: an ordered map (SPEC-v3 §2.2)
+    let named := match k with
+      | .record n => some n
+      | .adt n [] => if n == "Option" || n == "Result" || n.startsWith "std$" then none else some n
+      | _ => none
+    let some n := named
+      | throwAt p s!"not implemented yet: map and set keys of type {k} (integers up to 64 bits, Bool, Bytes, String, and records and enums with an `Ord` impl, for now)"
+    unless ← implements k "Ord" do
+      throwAt p s!"map and set keys of type {k} need an `Ord` impl: `@derive(Ord)` on `{n}`, or `impl Ord for {n}` (SPEC-v3 §2.2)"
+    if let some c ← capInTy? k then
+      throwAt p s!"capability `{c}` cannot be a map key (SPEC-v3 §4.4)"
+    if let some v := v then
+      if v matches .adt "Option" _ || v.isSlice || v.isTupleLike || v == .unit || v matches .tvar _ then
+        throwAt p s!"not implemented yet: map values of type {v} (an optional value: wrap it in a record)"
+      if let some c ← capInTy? v then
+        throwAt p s!"capability `{c}` cannot be a map value (SPEC-v3 §4.4)"
+    let rn := MapGen.ordRec (MapGen.tyText k) (v.map MapGen.tyText)
+    unless (← findDecl? rn).isSome do
+      throwAt p s!"not implemented yet: {if v.isSome then "maps" else "sets"} of keys of type {k} here (write the type `{if let some v := v then s!"Map<{k}, {v}>" else s!"Set<{k}>"}` with names the program declares)"
+    return match v with
+      | some v => .adt "std$Map" [k, v]
+      | none => .adt "std$Set" [k]
   match v with
   | some v =>
     -- any other value is stored out of line, in a wide map (SPEC-v3 §2.13)
@@ -7370,18 +7391,26 @@ partial def elabMapNew (p : Pos) (f : String) (tas : List Syntax.TypeExpr)
   pure (emptyMapE p t)
 
 /-- The empty map or set of type `t` (no allocation): the empty buffer, or for a wide map
-(SPEC-v3 §2.13) its record of empty buffers. -/
+(SPEC-v3 §2.13) or an ordered one (§2.2) its record of empty buffers. -/
 partial def emptyMapE (p : Pos) (t : Ty) : Expr :=
+  let nb (e : Ty) : Expr := .sliceOp (.buf e) p .bufNew [] [] false
   match t, wideMapRec? t with
-  | .adt _ [_, v], some rn =>
+  | .adt _ [k, v], some rn =>
+    if MapGen.ordKey (MapGen.tyText k) then .record t rn [nb k, nb v] else
     .record t rn [.sliceOp (.buf .u8) p .bufNew [] [] false,
       .sliceOp (.buf (.adt "Option" [v])) p .bufNew [] [] false, .sliceOp (.buf .u64) p .bufNew [] [] false]
+  | .adt _ [k], some rn => .record t rn [nb k]
   | _, _ => .sliceOp t p .bufNew [] [] false
 
-/-- The record of a wide map type (SPEC-v3 §2.13), `none` for any other type. -/
+/-- The record of a wide map type (SPEC-v3 §2.13) or of an ordered map or set type (§2.2),
+`none` for any other type. -/
 partial def wideMapRec? (t : Ty) : Option String :=
   match t with
-  | .adt "std$Map" [k, v] => if MapGen.wide (MapGen.tyText v) then some (MapGen.wideRec (toString k) (MapGen.tyText v)) else none
+  | .adt "std$Map" [k, v] =>
+    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) (some (MapGen.tyText v)))
+    else if MapGen.wide (MapGen.tyText v) then some (MapGen.wideRec (toString k) (MapGen.tyText v)) else none
+  | .adt "std$Set" [k] =>
+    if MapGen.ordKey (MapGen.tyText k) then some (MapGen.ordRec (MapGen.tyText k) none) else none
   | _ => none
 
 /-- Bind `n` to the bytes of the map or set variable `l` (writable when `l` is). -/
