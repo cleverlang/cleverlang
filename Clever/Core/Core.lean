@@ -833,6 +833,10 @@ structure Func where
   existsProof : Option String := none
   /-- The host symbol of a capability member (`@symbol("sym")`, SPEC-v3 §4.6). -/
   hostSymbol : Option String := none
+  /-- `@variadic(N)` on an extern (issue #57): `some k`, the host function is C variadic and
+  its last `k` parameters are passed through `...` (counted from the end, so the count stays
+  right when a `--caps=host` build erases the receiver). -/
+  varArgs : Option Nat := none
   /-- Type parameters (SPEC-v3 §3.2): `[]` for a monomorphic function. A generic function
   is kept in `Program.generics`; `Program.funcs` holds its instances, made by Mono. -/
   tparams : List String := []
@@ -882,11 +886,14 @@ structure Const where
   value : Value
   deriving Repr, BEq, Inhabited
 
-/-- `@sandbox(connect = [..], listen = [..])`: the TCP ports the kernel sandbox allows the
-program's executable (`Backend.Sandbox`). -/
+/-- `@sandbox(connect = [..], listen = [..], read = [..])`: what the kernel sandbox allows the
+program's executable beyond its capabilities (`Backend.Sandbox`): the TCP ports, and the
+absolute paths it may read beneath (never write). A key left out allows nothing. -/
 structure NetPolicy where
   connect : List Nat := []
   listen : List Nat := []
+  /-- `read = ["/etc", ..]`: absolute, normalized paths, readable (not writable) beneath. -/
+  read : List String := []
   deriving Repr, BEq, Inhabited
 
 /-- A stack check point of the abstract stack limit (SPEC-v3 §2.5, `Core.StackCost`): an

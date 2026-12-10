@@ -14,7 +14,7 @@ In Clever, ordinary functions cannot read the filesystem, open sockets, inspect 
 val (out, err, inp, fs, clock, rng, net, args) = io
 ```
 
-- `Out` (`out`, `err`) — write bytes / lines / `U64` to stdout or stderr
+- `Out` (`out`, `err`) — write bytes or strings / lines / `U64` to stdout or stderr (`out.println("hi")`, `out.print(s)`)
 - `In` (`inp`) — read bytes from stdin
 - `Fs` (`fs`) — confined filesystem access (no symlink or `..` escape outside `--root`)
 - `Clock` (`clock`) — monotonic clock (`now()`) and wall clock (`wallNow()`)

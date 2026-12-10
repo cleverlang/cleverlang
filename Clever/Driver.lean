@@ -459,7 +459,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 25). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 26). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them

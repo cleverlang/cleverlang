@@ -278,19 +278,150 @@ def runModel (parts : ModelParts) (laws : List (String × String)) :
     throw (IO.userError s!"proof audit failed: {audit.stderr}")
   pure (failed, alines, extras)
 
+/-! ## The scope of a run: the target's own laws
+
+`clever prove F` checks the laws of `F`'s own package by default, not those of the prelude
+and of the other packages the build reaches (`impl Eq for I32`, `std`'s impls: 80-odd laws
+for any file that names `Eq` or `Ord`), which are checked where they are written;
+`--all-deps` checks every one. Only laws of impls are ever outside: a top-level law of
+another file is not part of the program (`Pkg.Resolve`), and `ensures` clauses and loop
+invariants are always decided. A law is outside when its name is an impl's, `Tr.l<H>`, and
+neither the trait `Tr` nor the head `H` names a declaration of the target's package (nor is
+the impl written there). What cannot be read is inside: a wrong guess costs time, never a
+law of the target. -/
+
+/-- The trait part and the head of an impl's law name `Tr.l<H>` (`Codec<Scale>.roundtrip<U32>`:
+`Codec<Scale>` and `U32`); `none` for any other name. -/
+def implLawParts? (n : String) : Option (String × String) := Id.run do
+  let cs := n.toList.toArray
+  unless cs.size > 0 && cs[cs.size - 1]! == '>' do return none
+  let mut depth : Nat := 0
+  let mut opening : Option Nat := none
+  for k in [0:cs.size] do
+    let i := cs.size - 1 - k
+    if cs[i]! == '>' then depth := depth + 1
+    else if cs[i]! == '<' then
+      depth := depth - 1
+      if depth == 0 then
+        opening := some i
+        break
+  let some i := opening | return none
+  let segs := (String.ofList (cs.extract 0 i).toList).splitOn "."
+  if segs.length < 2 then return none
+  return some (".".intercalate segs.dropLast, String.ofList (cs.extract (i + 1) (cs.size - 1)).toList)
+
+/-- The identifiers of a type or trait text, each without its package (`eq::R` is `R`). -/
+def scopeIdents (s : String) : List String := Id.run do
+  let mut out : List String := []
+  let mut cur := ""
+  for c in s.toList ++ [' '] do
+    if c.isAlphanum || c == '_' || c == ':' then cur := cur.push c
+    else
+      if !cur.isEmpty then out := ((cur.splitOn "::").getLastD cur) :: out
+      cur := ""
+  return out.filter (· != "")
+
+/-- The names a declaration of the target's package declares that an impl's law can be about. -/
+partial def scopeDeclNames : Syntax.Decl → List String
+  | .module _ n _ ds => n :: ds.flatMap scopeDeclNames
+  | .data d => [d.name]
+  | .enum d => [d.name]
+  | .trait d => [d.name]
+  | .inst d => [d.name]
+  | .typeAlias _ n _ => [n]
+  | _ => []
+
+/-- Which laws are the target's (see above): from the files of the entry's package in the
+program's source `src` (`Pkg.segments`; the whole text of a program of one file). Every law
+when a file does not parse. -/
+def targetScope (src : String) : String → Bool := Id.run do
+  let texts : List String :=
+    if Pkg.isCombined src then
+      let (segs, _) := Pkg.segments src
+      match segs.find? (·.isEntry) with
+      | some e => (segs.filter (·.pkg == e.pkg)).map (·.text)
+      | none => [src]
+    else [src]
+  -- the first identifier of a trait or type text (`Codec<Scale>`: `Codec`; `eq::R`: `R`)
+  let lead (s : String) : String := (scopeIdents s).getLastD ""
+  let mut names : Std.HashSet String := {}
+  let mut impls : List (String × String) := []
+  for t in texts do
+    let parsed : Except String Syntax.Program := do
+      let toks ← Syntax.Lexer.tokenize t
+      let (_, rest) ← Syntax.Parse.Packages.splitHeader toks
+      let (rest, _) ← Syntax.Parse.Packages.stripModifiers rest
+      Syntax.Parser.parseTokens rest
+    let .ok prog := parsed | return fun _ => true
+    for d in prog.decls do
+      names := (scopeDeclNames d).foldl (·.insert ·) names
+      if let .impl i := d then
+        -- (a head that is not a plain name matches every head of the trait)
+        let head := match i.head with
+          | .named _ x | .app _ x _ => lead x
+          | _ => "*"
+        impls := (lead i.trait, head) :: impls
+  return fun n => match implLawParts? n with
+    | none => true
+    | some (tr, h) =>
+      (scopeIdents tr ++ scopeIdents h).any names.contains ||
+        impls.any fun (t, x) => t == lead tr && (x == "*" || x == lead h)
+
+/-- The laws a run with `scope` decides: those in it, every law with nothing to prove (listed
+`unproven` as before, at no cost), and, transitively, the laws their proofs name (Lean's, and
+the lemmas of Clever's scripts, by name; for `Eq.l<H>` proven by `clever_eq_laws`, the
+`Eq.lawful<H>` it uses without naming; the full-model rerun of `checkLawsWithParts` catches
+any other use of a law cut out). Independent of the cache, so a manifest lists the same laws whatever it
+holds. The `ensures` proofs and loop invariant scripts, always decided, are roots too. -/
+def decidedLaws (core : Core.Program) (parts : ModelParts) (scope : String → Bool) :
+    Std.HashSet String := Id.run do
+  -- (a law Clever's kernel proves is `unproved` in the model too: it has something to prove)
+  let mut r : Std.HashSet String := parts.laws.foldl (fun s l =>
+    if (l.unproved && !l.kernel) || l.kind != "law" || scope l.name then s.insert l.name else s) {}
+  if r.size == parts.laws.length then return r
+  let has (hay needle : String) : Bool := !needle.isEmpty && (hay.splitOn needle).length > 1
+  let names (txt : String) (d : LawPart) : Bool :=
+    has txt d.name || has txt d.lean || has txt (stripQuotes d.lean)
+  let rootTexts := core.funcs.flatMap fun f =>
+    f.ensures.filterMap (·.proof) ++ f.loopInvs.flatMap fun li => [li.start, li.step].filterMap id
+  let textOf (l : LawPart) : String :=
+    "\n".intercalate (l.proof ++ (((core.findLaw? l.name).bind (·.proof)).toList))
+  -- `clever_eq_laws` proves `Eq.l<H>` from `Eq.lawful<H>`, which it does not name
+  let lawfulOf (l : LawPart) (txt : String) : String :=
+    match implLawParts? l.name with
+    | some ("Eq", h) => if has txt "clever_eq_laws" then s!"Eq.lawful<{h}>" else ""
+    | _ => ""
+  let mut todo : List String := rootTexts ++ (parts.laws.filter (r.contains ·.name)).map fun l =>
+    let t := textOf l
+    t ++ "\n" ++ lawfulOf l t
+  while !todo.isEmpty do
+    let txt := todo.head!
+    todo := todo.tail
+    for d in parts.laws do
+      if !r.contains d.name && names txt d then
+        r := r.insert d.name
+        let t := textOf d
+        todo := (t ++ "\n" ++ lawfulOf d t) :: todo
+  return r
+
 /-- Check every law of `core` with Lean and the audit. Returns the Lean version, manifest
 entries, whether Lean was started, the emitted `ModelParts` and the laws' keys, and the names of
 the laws whose verdict came from the cache. `withShared`: also from the shared cache (for a run
-that licenses nothing). -/
-def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool := false) :
+that licenses nothing). `scope`: the laws to decide (`decidedLaws`); the others are cut out of
+the model like cached ones and have no entry. -/
+def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool := false)
+    (scope : String → Bool := fun _ => true) :
     IO (String × List Entry × Bool × ModelParts × List Keyed × List String) := do
   let parts ← match modelParts core modelName with
     | .ok p => pure p
     | .error e => throw (IO.userError e)
+  -- the laws this run decides; the keys are those of the whole model
+  let decided := decidedLaws core parts scope
+  let inRun (k : Keyed) : Bool := decided.contains k.law.name
   -- Fast path: if every law is unproved or discharged by Clever's kernel, never start Lean.
-  if parts.laws.all (·.unproved) then
+  if parts.laws.all (fun l => l.unproved || !decided.contains l.name) then
     let ver := Lean.versionString
-    let ks := keys ver parts
+    let ks := (keys ver parts).filter inRun
     let entries := ks.map fun k =>
       { name := k.law.name, kind := k.law.kind, function := k.law.function, key := k.key,
         status := "unproven", axioms := [], message := "" : Entry }
@@ -301,14 +432,15 @@ def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool 
   let ver := match found with
     | .ok v => v
     | .error _ => Lean.versionString
-  let ks := keys ver parts
+  let ksAll := keys ver parts
   let entryOf (k : Keyed) (status : String) (axioms : List String) (message : String := "") : Entry :=
     { name := k.law.name, kind := k.law.kind, function := k.law.function, key := k.key,
       status, axioms, message }
   -- what each verdict depends on (`DepKey`): `none` without a fingerprint
-  let dks : List (Option DepKey.LeanKey) := match cache.off, cache.fingerprint.get with
+  let dksAll : List (Option DepKey.LeanKey) := match cache.off, cache.fingerprint.get with
     | false, some fp => DepKey.leanKeys fp ver cache.audit.get parts
-    | _, _ => ks.map fun _ => none
+    | _, _ => ksAll.map fun _ => none
+  let (ks, dks) := ((ksAll.zip dksAll).filter (inRun ·.1)).unzip
   -- unproved laws need no Lean; the others may be in the cache
   let mut cached : List (Option Entry) := []
   for (k, dk?) in ks.zip dks do
@@ -359,7 +491,9 @@ def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool 
     laws := parts.laws.map fun l =>
       if l.unproved || l.kernel || keepProofs.contains l.name then l
       else { l with unproved := true } }
-  let lawNames := ks.map fun k => (k.law.name, k.law.lean)
+  -- every law of the model, decided or not: the audit allows the declarations each one's
+  -- proof adds (`L._simp_1_1`), and the full-model rerun below elaborates all of them
+  let lawNames := ksAll.map fun k => (k.law.name, k.law.lean)
   let (failed0, alines0, extras0) ← runModel slicedParts lawNames
   -- A proof may use a cut-out law without naming it (`clever_eq_laws` builds `Eq.lawful$T`):
   -- in the sliced model it then rests on `sorry` and fails, which says nothing about the law.
@@ -580,7 +714,8 @@ mutate`, whose programs are changed after parsing, passes a front end that makes
 change (with the plain one the proofs would be checked against the unchanged program). -/
 def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     (cache : Cache) (known : Std.HashMap String Entry := {})
-    (elab_ : String → Except String Core.Program := (Driver.frontend ·)) : IO (List Entry × Bool) := do
+    (elab_ : String → Except String Core.Program := (Driver.frontend ·)) (inScope : Bool := false) :
+    IO (List Entry × Bool) := do
   -- a branch hint means its argument (SPEC-v3 §6.13); the translations see programs without
   let core := Core.Hints.erase core
   -- the scripts
@@ -649,9 +784,12 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
       | [_, ls] => (ls.splitOn ",").map (·.trim)
       | _ => []
     | _ => []
+  -- (`inScope`, a run of `prove` with a `scope`: an impl's law it does not decide has no
+  -- verdict to give, and translating the prelude's took most of the kernel's time)
+  let listed : Std.HashSet String := entries.foldl (fun s e => s.insert e.name) {}
   let kernelUses (l : Core.Law) : Bool :=
     names.contains l.name || used.contains l.name || companions.contains l.name ||
-      l.name.contains '<'
+      (l.name.contains '<' && (!inScope || listed.contains l.name))
   let (recSig, recRes, recFns, recExprRes, recInvs, invRefused, recMeasures) := Kernel.Rec.FromCore.lawsAndExprsInv core'
     (core'.laws.filter fun l => !l.name.startsWith recExprPrefix && kernelUses l)
     (helpers.filterMap fun (_, _, h) => core'.findLaw? h) recEns
@@ -1055,13 +1193,20 @@ With `incremental := false` the verdicts are the ones a manifest may hold: Lean'
 the local cache directory, Clever's kernel checks every law, the `@noabort` obligations are
 computed. With `incremental := true` the kernel's and the `@noabort` verdicts come from the cache
 too when their key (`DepKey`) is there, from either directory: to look at, never to license
-(`Verdicts.licensing`). `elab_` is the front end `core` came from (`kernelEntries`). -/
-def prove (cache : Cache) (src : String) (core : Core.Program) (incremental : Bool := false)
+(`Verdicts.licensing`). `elab_` is the front end `core` came from (`kernelEntries`).
+
+`scope` (`targetScope`, `clever prove` without `--all-deps`): the laws to decide, with those
+`decidedLaws` adds; the others have no entry. A law of the scope that then rests on a verdict
+the run did not decide (a kernel axiom its Lean proof uses without naming it) makes the run
+start again with every law. -/
+partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremental : Bool := false)
     (noabort : Bool := true)
-    (elab_ : String → Except String Core.Program := (Driver.frontend ·)) : IO Verdicts := do
+    (elab_ : String → Except String Core.Program := (Driver.frontend ·))
+    (scope : Option (String → Bool) := none) : IO Verdicts := do
   let trace := (← IO.getEnv "CLEVER_PROVE_STATS").isSome
   let t0 ← IO.monoMsNow
-  let (ver, leanEntries, ranLean, parts, ks, cachedLean) ← checkLawsWithParts core cache incremental
+  let (ver, leanEntries, ranLean, parts, ks, cachedLean) ←
+    checkLawsWithParts core cache incremental (scope.getD fun _ => true)
   let t1 ← IO.monoMsNow
   -- the keys over Core, for the runs that may use them
   let ix? := match incremental && !cache.off, cache.fingerprint.get with
@@ -1099,8 +1244,15 @@ def prove (cache : Cache) (src : String) (core : Core.Program) (incremental : Bo
       if let some v ← cache.get? "kernel-run" key true then
         known := v.entries.foldl (fun m e => m.insert e.name e) known
   let t2 ← IO.monoMsNow
-  let (entries, unsure) ← kernelEntries src core leanEntries cache known elab_
+  let (entries, unsure) ← kernelEntries src core leanEntries cache known elab_ scope.isSome
   let entries := kernelDeps core parts entries
+  let has (hay needle : String) : Bool := (hay.splitOn needle).length > 1
+  let absent := (parts.laws.map (·.name)).filter fun n => !entries.any (·.name == n)
+  if scope.isSome && !absent.isEmpty && entries.any (fun e => e.status == "failed" &&
+      (has e.message "which the Clever kernel did not prove" ||
+        has e.message "depends on unproven or failed law") && absent.any (has e.message ·)) then
+    if trace then IO.eprintln "prove: a law of the scope rests on one outside it; every law again"
+    return ← prove cache src core incremental noabort elab_ none
   let cachedKernel := targets.filterMap fun (n, _) => if known.contains n then some n else none
   let t3 ← IO.monoMsNow
   if ix?.isSome then
@@ -1157,10 +1309,14 @@ def manifestDiff? (core : Core.Program) (file src text ver : String) (entries : 
   else some s!"the manifest does not match what Lean {ver} and Clever's kernel report for {file}"
 
 /-- `clever c|wasm|trust --use-proofs M --verify` (SPEC-v1 §11.4): prove every law of `src`
-again, reading no cache (Lean included), and compare with the manifest file `m`. -/
+again, reading no cache (Lean included), and compare with the manifest file `m`. `clever prove`
+writes a manifest of the target's laws by default and of every law with `--all-deps`: the
+target's are proven first, and when they are not what `m` says, every law. -/
 def verifyManifest (file src : String) (core : Core.Program) (m : String) : IO (Option String) := do
   let text ← IO.FS.readFile m
   let cache ← Cache.openDir none (off := true)
+  let v ← prove cache src core (noabort := false) (scope := some (targetScope src))
+  if (manifestDiff? core file src text v.leanVersion v.entries).isNone then return none
   let v ← prove cache src core (noabort := false)
   pure ((manifestDiff? core file src text v.leanVersion v.entries).map (s!"{m}: " ++ ·))
 
@@ -1183,13 +1339,15 @@ def cmdProveDir (dir : System.FilePath) (one : String → IO UInt32) : IO UInt32
   if n == 0 then IO.println s!"no source file of {dir} states a law"
   return code
 
-/-- `clever prove F.clv [-o M] [--cache DIR] [--verify M] [--incremental]`. Exit 0 if no law
-failed, 4 if one did (and, with `--verify`, if the manifest differs from what Lean says). `after`
-runs on the verdicts (`--via lean`, `Clever/Proof/ViaLean.lean`); `false` makes the exit code 4.
-`--incremental` takes every verdict the cache has (marked `cached`), and writes no manifest. -/
+/-- `clever prove F.clv [-o M] [--cache DIR] [--verify M] [--incremental] [--all-deps]`. Exit 0
+if no law failed, 4 if one did (and, with `--verify`, if the manifest differs from what Lean
+says). `after` runs on the verdicts (`--via lean`, `Clever/Proof/ViaLean.lean`); `false` makes
+the exit code 4. `--incremental` takes every verdict the cache has (marked `cached`), and writes
+no manifest. Without `allDeps` (`--all-deps`) only the laws of `F`'s package are decided
+(`targetScope`): not the prelude's and other packages' impl laws. -/
 def cmdProve (file : String) (out cache verifyAgainst : Option String)
     (after : Core.Program → List Entry → IO Bool := fun _ _ => pure true)
-    (incremental : Bool := false) : IO UInt32 := do
+    (incremental : Bool := false) (allDeps : Bool := false) : IO UInt32 := do
   let trace := (← IO.getEnv "CLEVER_PROVE_STATS").isSome
   let t0 ← IO.monoMsNow
   -- the compiler's fingerprint and Lean's version are computed while the front end runs
@@ -1200,7 +1358,8 @@ def cmdProve (file : String) (out cache verifyAgainst : Option String)
     | .ok c => pure c
     | .error e => IO.eprintln (Driver.formatError file e); return 1
   let t1 ← IO.monoMsNow
-  let v ← try prove cache src core incremental
+  let scope := if allDeps then none else some (targetScope src)
+  let v ← try prove cache src core incremental (scope := scope)
     catch e => IO.eprintln s!"clever prove: {e}"; return 1
   let entries := v.entries
   let ver := v.leanVersion
@@ -1221,9 +1380,15 @@ def cmdProve (file : String) (out cache verifyAgainst : Option String)
   if trace then IO.eprintln s!"prove: front end {t1 - t0} ms, the rest {(← IO.monoMsNow) - t1} ms"
   match verifyAgainst with
   | some m =>
-    match manifestDiff? core file src (← IO.FS.readFile m) ver entries with
+    let text ← IO.FS.readFile m
+    match manifestDiff? core file src text ver entries with
     | none => IO.println s!"manifest verified: {m}"
-    | some why => IO.eprintln s!"clever prove: {m}: {why}"; return 4
+    | some why =>
+      let more := (parseManifest text).2.any fun me => !entries.any (·.name == me.name)
+      let hint := if scope.isSome && more then
+        "; it lists laws outside the target's package: written with `clever prove --all-deps`? verify with --all-deps"
+        else ""
+      IO.eprintln s!"clever prove: {m}: {why}{hint}"; return 4
   | none =>
     if !v.licensing then
       IO.println s!"incremental: {v.cachedLean.length} Lean and {v.cachedKernel.length} kernel verdicts from the cache, not rechecked; no manifest written"

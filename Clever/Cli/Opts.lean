@@ -51,6 +51,11 @@ structure Opts where
   progArgs : List String := []
   /-- `--exe` (SPEC-v3 §4.5): `clever c` builds a native executable of `main(io: Io)`. -/
   exe : Bool := false
+  /-- `--keep-c` (with `--exe`): keep the C source as `<prog>.c` (and the parallel runtime in
+  `<prog>.rt/`) beside the executable; by default they are written to a temporary directory
+  that is removed once `$CC` has run. `-g` keeps them too: its debug information names the C
+  file. -/
+  keepC : Bool := false
   /-- `--link F` (with `--exe`): more C sources or objects for `$CC`, such as the host of a
   `--caps=host` capability. -/
   links : List String := []
@@ -126,6 +131,7 @@ where
     | "--clock" :: s :: rest, pos, o =>
       go rest pos { o with clock := (Driver.parseNat? s).getD o.clock }
     | "--exe" :: rest, pos, o => go rest pos { o with exe := true }
+    | "--keep-c" :: rest, pos, o => go rest pos { o with keepC := true }
     | "--split-units" :: rest, pos, o => go rest pos { o with splitUnits := true }
     | "--cache" :: rest, pos, o => go rest pos { o with cache := true }
     | "--no-cache" :: rest, pos, o => go rest pos { o with noCache := true }

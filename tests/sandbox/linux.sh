@@ -3,7 +3,9 @@
 # run on a real Linux kernel in a container: the C that `clever c --exe --sandbox` writes for
 # tests/sandbox/{pure,fs,net,fsnet}.clvr is compiled there by gcc (musl) with probe.c and run.
 # Also ports.clvr (`@sandbox(connect = [47123], listen = [47123])`, no --sandbox flag): TCP
-# only on 47123 (Landlock ABI >= 4; an older kernel refuses to run it, exit 70).
+# only on 47123 (Landlock ABI >= 4; an older kernel refuses to run it, exit 70), and read.clvr
+# (`@sandbox(read = [..])`, issue #57): read-only paths (probe_read.c), and exit 70 when one
+# is inside the Fs root.
 # Expected (EPERM from the kernel; unlike Seatbelt, seccomp makes socket() itself fail):
 #
 #               open /etc/passwd  create in root  socket  bind   connect  fork   exec
@@ -38,7 +40,10 @@ for p in pure fs net fsnet; do
 done
 "$CLEVER" c tests/sandbox/ports.clvr --exe -o "$OUT/ports" 2> /dev/null || true   # @sandbox: no flag
 test -s "$OUT/ports.c"
-cp tests/sandbox/probe.c "$OUT/"
+# @sandbox(read = [..]) (issue #57): /clever-sandbox-ro is made in the container
+"$CLEVER" c tests/sandbox/read.clvr --exe -o "$OUT/read" 2> /dev/null || true
+test -s "$OUT/read.c"
+cp tests/sandbox/probe.c tests/sandbox/probe_read.c "$OUT/"
 cat > "$OUT/in.sh" <<'IN'
 set -e
 cd /w
@@ -53,6 +58,12 @@ done
 gcc -std=c11 -O2 -w -D_GNU_SOURCE ports.c probe.c -o ports -lpthread
 echo "== ports"; ./ports || echo " [exit $?]"; echo
 echo "== fail-closed"; CLEVER_ROOT=/no/such/dir ./fs || echo " [exit $?]"
+mkdir -p /clever-sandbox-ro other root-read
+echo "readonly data" > /clever-sandbox-ro/data.txt; echo other > other/other.txt
+gcc -std=c11 -O2 -w -D_GNU_SOURCE read.c probe_read.c -o read -lpthread
+echo "== read"; CLEVER_ROOT=root-read PROBE_RO=/clever-sandbox-ro PROBE_OUT=/w/other ./read || echo " [exit $?]"; echo
+echo "== read-intact"; ls /clever-sandbox-ro; cat /clever-sandbox-ro/data.txt
+echo "== read-inside"; CLEVER_ROOT=/ PROBE_RO=/clever-sandbox-ro PROBE_OUT=/w/other ./read 2>&1 || echo " [exit $?]"
 IN
 docker run --rm -v "$PWD/$OUT:/w" "$IMG" sh /w/in.sh > "$OUT/log.txt" 2>&1 || true
 cat "$OUT/log.txt" > /dev/stderr
@@ -76,6 +87,11 @@ for p in pure fs net fsnet; do
 done
 grep -q "cannot open a path to allow: /no/such/dir" "$OUT/log.txt" && grep -q "\[exit 70\]" "$OUT/log.txt" \
   && echo "ok   linux fail-closed: exit 70 before main" || { echo "FAIL linux fail-closed"; fail=1; }
+# @sandbox(read = [..]): READ_FILE | READ_DIR beneath the listed paths, nothing else there
+check read "read back: sandboxed hello" "probe read_ro=ok(readonly data) list_ro=ok write_ro=EACCES create_ro=EACCES unlink_ro=EACCES mkdir_ro=EACCES read_etc=ok read_other=EACCES create_root=ok"
+[[ $(awk '$0 == "== read-intact" {f=1; next} /^== / {f=0} f' "$OUT/log.txt") == $'data.txt\nreadonly data' ]] \
+  && echo "ok   linux read: the read-only directory is as it was" || { echo "FAIL linux read: the read-only directory changed"; fail=1; }
+check read-inside "a read-only path of @sandbox(read = [..]) is inside the writable Fs root" "[exit 70]"
 echo "kernel: $(head -1 "$OUT/log.txt")"
 [[ $fail == 0 ]] && echo "tests/sandbox/linux.sh: all checks passed"
 exit $fail

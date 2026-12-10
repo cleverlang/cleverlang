@@ -18,6 +18,10 @@ clever run F fn args... --target c|wasm|js [--no-opt]
                                interpret the Flow that target's backend prints instead
                                (`js`: the module legalized for `w32`, SPEC-v3 §11.1)
 clever c F [-o out.c]          emit C (stdout if no -o)
+clever c F --exe -o prog [--keep-c]
+                               a native executable of main(io: Io): the C goes to a temporary
+                               directory removed after $CC runs; --keep-c (and -g) keep it as
+                               prog.c, with the parallel runtime in prog.rt/
 clever c F --count-checks      the counting build (SPEC-v2 §7.3): a 64-bit counter before every
                                guard and at every function entry, written at exit to
                                clever-counts.json (or $CLEVER_COUNTS); never for timing
@@ -74,6 +78,7 @@ def usage : String :=
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
   clever c F --exe --sandbox [--print-sandbox]      the kernel denies what main's reachable capabilities do not grant (Seatbelt / Landlock+seccomp)
   clever c F --exe -o prog [--link host.c ...]    a native executable of main(io: Io)
+      [--keep-c]                                   keep the C source as prog.c (removed by default; -g keeps it)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
       [--root DIR] [--net FILE] [-- ARGS...]       its file system, network oracle, arguments
@@ -372,10 +377,12 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
         try IO.FS.removeFile tmp catch _ => pure ()
 
 /-- `clever c F --exe -o prog` (SPEC-v3 §4.5): the program with its `main(io: Io)` entry and
-the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O2`. -/
+the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O2`. The C
+source is an intermediate file, removed after `$CC` runs, unless `keepC` (`--keep-c`) or `-g`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) (platform : Option String := none) : IO UInt32 :=
+    (noabort verify : Bool := false) (platform : Option String := none) (keepC : Bool := false) :
+    IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
     -- `--platform`: clang and the target pack (Cross), resolved before compiling anything
@@ -398,32 +405,38 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
       let cc := match target with
         | some t => t.cc
         | none => envCC
-      let cfile := p ++ ".c"
-      IO.FS.writeFile cfile csrc
-      -- `par for` and the task executor need the parallel runtime, beside the compiler's
-      -- build tree
-      let rt ← if (csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1 then do
-          -- the runtime embedded in this compiler (`clever runtime`), written beside the C
-          let dir : System.FilePath := p ++ ".rt"
-          IO.FS.createDirAll dir
-          for (n, t) in Cli.Runtime.files do
-            let f := dir / n
-            let same ← if ← f.pathExists then pure ((← IO.FS.readFile f) == t) else pure false
-            unless same do IO.FS.writeFile f t
-          pure [(dir / "clever_rt.c").toString]
-        else pure []
-      -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
-      let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O2"]
-      let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
-      let ccArgs := match target with
-        | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
-        | none => ccArgs
-      let r ← IO.Process.output { cmd := cc, args := ccArgs }
-      unless r.stderr.isEmpty do IO.eprint r.stderr
-      if r.exitCode != 0 then
-        IO.eprintln s!"clever c --exe: {cc} failed (exit {r.exitCode})"
-        return 2
-      return 0
+      -- `$CC` on the C source `cfile`, with the parallel runtime in `rtDir` when it needs one
+      let build (cfile : String) (rtDir : System.FilePath) : IO UInt32 := do
+        IO.FS.writeFile cfile csrc
+        -- `par for` and the task executor need the parallel runtime, beside the compiler's
+        -- build tree
+        let rt ← if (csrc.splitOn "clv_par_for(").length > 1 || (csrc.splitOn "clv_tasks_run(").length > 1 then do
+            -- the runtime embedded in this compiler (`clever runtime`), written beside the C
+            IO.FS.createDirAll rtDir
+            for (n, t) in Cli.Runtime.files do
+              let f := rtDir / n
+              let same ← if ← f.pathExists then pure ((← IO.FS.readFile f) == t) else pure false
+              unless same do IO.FS.writeFile f t
+            pure [(rtDir / "clever_rt.c").toString]
+          else pure []
+        -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
+        let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O2"]
+        let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
+        let ccArgs := match target with
+          | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
+          | none => ccArgs
+        let r ← IO.Process.output { cmd := cc, args := ccArgs }
+        unless r.stderr.isEmpty do IO.eprint r.stderr
+        if r.exitCode != 0 then
+          IO.eprintln s!"clever c --exe: {cc} failed (exit {r.exitCode})"
+          return 2
+        return 0
+      -- `--keep-c`, and `-g`, whose debug information names the C file: `<prog>.c` and
+      -- `<prog>.rt/` beside the executable; otherwise a temporary directory, removed whether
+      -- `$CC` succeeded or not
+      if keepC || host.debugFile.isSome then build (p ++ ".c") (p ++ ".rt")
+      else IO.FS.withTempDir fun d =>
+        build (d / (((System.FilePath.mk p).fileName.getD "prog") ++ ".c")).toString (d / "rt")
 
 /-- `clever c F --exe --split-units` / `--cache` / `--dev|--release|--asan`: the executable built
 by `Pkg.Build` (split C units compiled in parallel, the whole-build, Flow and object caches).
@@ -512,6 +525,12 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.host.freestanding && o.exe then
     IO.eprintln "clever c: --freestanding cannot be combined with --exe"
     return 2
+  if o.keepC && !(pos.head? == some "c" && o.exe) then
+    IO.eprintln "clever: --keep-c is an option of `clever c F --exe`: without --exe the C is the output (-o)"
+    return 2
+  if o.keepC && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then
+    IO.eprintln "clever c --exe: --keep-c is not an option of the incremental build (--split-units, --cache, --dev, --release, --asan), whose C units stay in its cache; CLEVER_BUILD_DUMP=DIR writes them to DIR"
+    return 2
   if o.host.freestanding && countChecks then
     IO.eprintln "clever c: --freestanding cannot be combined with --count-checks"
     return 2
@@ -567,7 +586,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
         o.platform
-    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform
+    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.keepC
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1

@@ -1051,6 +1051,9 @@ structure FState where
   /-- Names bound by a statement that had an error (SPEC-v3 §7.10): a use is `Diag.poison`,
   so the statement using it is skipped without a second message. -/
   poisoned : List String := []
+  /-- The `.rodata` heap constants bound as immutable locals of this body (`bindRoConsts`),
+  by unique name: a place use reads the local, which `wrapRoLets` binds to the literal. -/
+  roLocals : List (String × Const) := []
   deriving Inhabited
 
 structure FunSig where
@@ -1087,6 +1090,9 @@ structure St where
   /-- `consts.map fun c => (c.name, c.value)`, kept with `consts` (read for every range). -/
   cvals     : List (String × Value) := []
   constBusy : List String := []
+  /-- The names of the constants declared with a `.rodata` heap type (`Bytes`, `String`,
+  fixed arrays of those; `roConstSyntax`), computed once (`bindRoConsts`). -/
+  roNames   : Option (List String) := none
   datas     : List DataDef := []
   dataBusy  : List String := []
   /-- Function signatures by name, the last one recorded for a name (a map: it was only
@@ -1847,6 +1853,36 @@ partial def checkTupleRecComponent (p : Pos) (t : Ty) : ElabM Unit := do
   unless ok t do
     throwAt p s!"a tuple component of type {t} is not allowed: a tuple holding an array, record, enum or heap value holds no Vec, slice or Unit components"
 
+/-- A type of a `.rodata` heap constant (issue #54): `Bytes`, `String`, or a non-empty fixed
+array of those (nested arrays too). Its value is a literal: every handle is an immortal static
+block (rc = IMMORTAL), so it is read, borrowed, shared and dropped without allocating. -/
+partial def roConstTy : Ty → Bool
+  | .str => true
+  | .buf e => e == .u8
+  | .array e n => n > 0 && roConstTy e
+  | _ => false
+
+/-- An elaborated `.rodata` constant initializer: `b".."`, `x".."`, a string literal without
+`${..}`, or an array literal of those. -/
+partial def roLitE : Expr → Bool
+  | .sliceOp _ _ (.bufLit _) [] [] _ => true
+  | .arrayLit _ es => es.all roLitE
+  | _ => false
+
+/-- The compile-time value of a `.rodata` literal (`roLitE`). -/
+partial def roLitValue : Expr → Value
+  | .sliceOp .str _ (.bufLit bs) _ _ _ => .str bs
+  | .sliceOp _ _ (.bufLit bs) _ _ _ => .buf .u8 (bs.map (.uint .w8 ·))
+  | .arrayLit (.array et _) es => .array et (es.map roLitValue)
+  | _ => .unit
+
+/-- Is the declared type syntax a `.rodata` constant type (`Bytes`, `String`, `Array` of
+those)? Decides, without elaborating, which constants `bindRoConsts` binds. -/
+partial def roConstSyntax : Syntax.TypeExpr → Bool
+  | .named _ n => n == "Bytes" || n == "String"
+  | .array _ e _ => roConstSyntax e
+  | _ => false
+
 /-- Reject a type where the language does not allow it (see `TyUse`). -/
 def checkTyUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
   -- a capability is only ever a borrowed parameter (SPEC-v3 §4.4: affine, never an element
@@ -1927,9 +1963,12 @@ def checkTyUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
   | .array e _ =>
     if tyHasVec e then
       unless u == .localVar && e.isVec do throwAt p vecMsg
-  | .buf _ =>
+  | .buf e =>
     match u with
-    | .constTy => throwAt p "not implemented yet: heap constants (write the literal `b\"..\"` where it is used)"
+    -- a `Bytes` constant is an immortal `.rodata` block (`roConstTy`); a `Buf` of other
+    -- elements has no literal
+    | .constTy =>
+      unless e == .u8 do throwAt p s!"not implemented yet: constants of {t} (only `Bytes`, `String` and fixed arrays of those are heap constants)"
     | _ => pure ()
   | _ => pure ()
 
@@ -2690,7 +2729,8 @@ partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
   if (← heapRecE t) then
     let what := if t matches .array .. then "an array of heap values" else "a record holding heap values"
     match u with
-    | .constTy => throwAt p s!"not implemented yet: constants of {t}, {what}"
+    -- a fixed array of `Bytes` / `String` constants: each element an immortal `.rodata` block
+    | .constTy => unless roConstTy t do throwAt p s!"not implemented yet: constants of {t}, {what}"
     | .paramOwn true | .paramRef true | .result true =>
       throwAt p s!"not implemented yet: {t}, {what}, at an export or extern boundary"
     | _ => pure ()
@@ -2822,7 +2862,11 @@ partial def getConst (p : Pos) (n : String) : ElabM Const := do
   let (init, calls) ← withFState { ctx := .constInit } do
     let e ← elabExpr d.value (some ty)
     pure (e, (← get).f.calls)
-  let value ← if calls.isEmpty then
+  -- a `.rodata` heap constant (issue #54): a literal, never evaluated; each use is a fresh
+  -- copy of it or a place bound to it (`bindRoConsts`), both immortal static blocks
+  if roConstTy ty && !roLitE init then
+    throwAt d.value.pos s!"the initializer of the constant `{n}` of type {ty} must be a literal (`b\"..\"`, `x\"..\"`, a string without `${"{"}..}`, or an array literal of those): a heap constant is immortal static data"
+  let value ← if roConstTy ty then pure (roLitValue init) else if calls.isEmpty then
       let cvals := (← get).cvals
       match Eval.evalClosed cvals init with
       | .ok v => pure v
@@ -2836,6 +2880,51 @@ partial def getConst (p : Pos) (n : String) : ElabM Const := do
                            constBusy := s.constBusy.erase n,
                            ctStack := s.ctStack.erase n }
   return c
+
+/-- Bind every `.rodata` heap constant (issue #54) as an immutable local of the body being
+elaborated, in its outermost scope: a parameter or local of the same name hides it, and so
+does a field of the receiver (as for any constant). A place use (`X[i]`, `X.sub(..)`,
+`X.utf8`, `&X`) reads the local, which `wrapRoLets` binds to the constant's literal: an
+immortal static block, so the binding allocates and copies nothing. -/
+partial def bindRoConsts : ElabM Unit := do
+  let names ← match (← get).roNames with
+    | some ns => pure ns
+    | none =>
+      let ns := (← get).decls.filterMap fun
+        | .const d => if roConstSyntax d.ty then some d.name else none
+        | _ => none
+      modify fun s => { s with roNames := some ns }
+      pure ns
+  if names.isEmpty then return
+  let mut ro : List (String × Local) := []
+  let mut ls : List (String × Const) := []
+  for n in names do
+    if (← get).constBusy.contains n then continue
+    if (← thisFieldName? {} n).isSome then continue
+    let saved ← get
+    -- an erroneous constant is reported where it is declared
+    let c? ← tryCatch (some <$> getConst {} n) (fun _ => do set saved; pure none)
+    let some c := c? | continue
+    unless roConstTy c.ty do continue
+    let u := s!"{n}'ro"
+    ro := ro ++ [(n, { uname := u, ty := c.ty, kind := .val, pos := c.pos })]
+    ls := ls ++ [(u, c)]
+  modifyF fun f => { f with scopes := f.scopes ++ [ro], roLocals := ls ++ f.roLocals }
+
+/-- Bind the `.rodata` heap constants that `e` reads in place (`bindRoConsts`) at its start:
+`val X'ro = <literal>`. -/
+partial def wrapRoLets (e : Expr) : ElabM Expr := do
+  let ro := (← get).f.roLocals
+  if ro.isEmpty then return e
+  let evs := ParOutline.evE e
+  let bound := evs.filterMap fun | .bind n => some n | _ => none
+  let used := evs.filterMap fun | .use n _ _ => some n | _ => none
+  let lets := ((ro.map (·.1)).eraseDups.filter fun u => used.contains u && !bound.contains u)
+    |>.filterMap fun u => (ro.lookup u).map fun c => Stmt.let c.pos u c.ty false c.init
+  if lets.isEmpty then return e
+  pure (match e with
+    | .block t ss r => .block t (lets ++ ss) r
+    | e => .block e.ty lets e)
 
 partial def getData (p : Pos) (n : String) : ElabM DataDef := do
   let s ← get
@@ -3016,6 +3105,26 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   -- no ambient authority (SPEC-v3 §4.5 rule 3): an extern outside a `cap class` is pure
   if d.isExtern && !d.isPure && d.capOf.isNone then
     throwAt d.pos s!"extern fun {d.name} has effects only a capability can grant; declare it in a cap class, or pure extern with a model"
+  -- `@variadic(N)` (issue #57): the C prototype ends in `...` after N fixed parameters
+  let mut varArgs : Option Nat := none
+  if let some (vp, n) := d.variadic then
+    unless d.isExtern do throwAt vp "`@variadic(N)` declares the C prototype of an `extern fun`"
+    -- a capability member's receiver is not a C parameter (erased in a `--caps=host` build)
+    let cParams := if d.capOf.isSome then params.drop 1 else params
+    unless n ≤ cParams.length do
+      throwAt vp s!"`@variadic({n})` on `extern fun {displayFn d.name}`: it has {cParams.length} parameter{if cParams.length == 1 then "" else "s"}{if d.capOf.isSome then " besides the receiver" else ""}, so at most {cParams.length} can be fixed"
+    for q in cParams.drop n do
+      -- what C passes through `...` after the default argument promotions: integers of at
+      -- most 64 bits (promoted at the call, by their signedness), Bool and pointers
+      let ok := match q.mode, q.ty with
+        | .own, .bool | .own, .rawPtr => true
+        | .own, .uint w | .own, .sint w => w.bits ≤ 64
+        | .own, _ => false
+        | _, .slice _ => false
+        | _, _ => true
+      unless ok do
+        throwAt q.pos s!"variadic parameter `{q.name}: {if q.mode == .own then "" else "&"}{q.ty}` of `extern fun {displayFn d.name}`: a value passed through C `...` is an integer of at most 64 bits, a Bool, a RawPtr or a borrow of an array or record (not a float, a slice or a heap value)"
+    varArgs := some (cParams.length - n)
   if d.isExtern && !d.isPure && !d.ensures.isEmpty then
     throwAt (d.ensures.headD default).pos
       s!"`ensures` on `extern fun {d.name}`: nothing could justify it (only `requires` is allowed on an extern)"
@@ -3054,6 +3163,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
         if capLets.isEmpty then modifyF fun f => { f with scopes := [] :: f.scopes }
         let l ← bindLocal q.pos q.name q.ty .var
         capLets := capLets ++ [.let q.pos l.uname q.ty true (.var q.ty q.name .own)]
+    bindRoConsts
     let wrap : Option Expr → Option Expr := fun b =>
       if capLets.isEmpty then b else b.map fun
         | .block t ss r => .block t (capLets ++ ss) r
@@ -3074,6 +3184,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       let b ← withTupleOk true (elabBlock p ss (some r))
       pure (some b, r, (← get).f.calls, (← get).f.bindLabels, (← get).f.invsOut))
     let (b, r, cs, bl, invs) := r
+    let b ← b.mapM wrapRoLets
     pure (wrap b, r, cs, bl, invs)
   -- an inferred result type is subject to the same rules as a written one
   if retAnn.isNone then checkTyUse d.pos (.result host) ret
@@ -3142,7 +3253,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
                      noabort := d.noabort, noabortStrict := d.noabortStrict,
                      cold := d.cold, inlineAlways := d.inlineAlways, musttail := d.musttail,
                      isPure := d.isPure, models := d.models.map (·.2), comptime := d.isComptime,
-                     existsProof := d.existsProof.map (·.2), hostSymbol := d.hostSymbol,
+                     existsProof := d.existsProof.map (·.2), hostSymbol := d.hostSymbol, varArgs,
                      eff := { «partial» := d.isPartial },
                      bounds := tbs,
                      genericBody := tpl.any (!·.tsubst.isEmpty),
@@ -3371,6 +3482,12 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     if n == "utf8" then
       if let some e ← elabStrUtf8? p r exp then return e
     if n == "len" then
+      -- `s.utf8.len` of a `String` is its byte length `s.len`: read in place, without the
+      -- second reference `s.utf8` makes, so it does not count as a share of `s` next to a
+      -- borrow of `s` in the same call (`s.slice(0u64, s.utf8.len)`)
+      if let .field _ b "utf8" := r then
+        if (← peekTy? b) == some .str then
+          return ← elabExpr (.field p b "len") exp
       if let some e ← elabMapMethod? p r "len" [] exp then return e
       if let some e ← elabViaTempRoot? p r (fun x => .field p x "len") exp then return e
       if let some e ← elabLen p r exp then return e
@@ -3438,6 +3555,10 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
       -- an element of a slice place: evaluate the place, then load (Core invariant 10)
       let (pl, _) ← elabPlaceExpr e
       expectTy p exp pl.ty
+      -- an element of a `.rodata` heap constant array read as a value: a second reference
+      -- to its immortal block (a no-op share), never a move out of the constant
+      if ((← get).f.roLocals.lookup pl.root).isSome && (← heapTyE pl.ty) then
+        return ← shareOwned p pl
       return .ofPlace pl.ty pl
     let a' ← elabExpr a none
     if untypedDiv a' then
@@ -3557,6 +3678,12 @@ partial def elabIdent (p : Pos) (n : String) (exp : Option Ty) : ElabM Expr := d
     throwAt p s!"`{n}` is a function parameter: a function-typed value is second class, it can be called or passed on to a template, not stored, returned or used as a value (SPEC-v3 §3.5)"
   match l? with
   | some l =>
+    -- a `.rodata` heap constant read as a value: a fresh copy of its literal (an immortal
+    -- static block, so nothing is allocated, copied or moved; issue #54)
+    if let some c := (← get).f.roLocals.lookup l.uname then
+      recordIx { pos := p, defPos := some c.pos, what := "const", name := n }
+      expectTy p exp c.ty
+      return c.init
     let disp := displayName l.uname
     recordIx { pos := p, defPos := some l.pos, what := "local", name := disp, kind := l.kind.tag }
     if l.ty.isSlice then throwAt p sliceMsg
@@ -3596,6 +3723,9 @@ partial def elabIdent (p : Pos) (n : String) (exp : Option Ty) : ElabM Expr := d
       let c ← getConst p n
       recordIx { pos := p, defPos := some cd.pos, what := "const", name := n }
       expectTy p exp c.ty
+      -- a `.rodata` heap constant outside a function body (another constant's initializer):
+      -- its literal
+      if roConstTy c.ty then return c.init
       pure (.const c.ty n)
     | some (.func d) =>
       if let some t := exp then
@@ -4283,7 +4413,8 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
   let some sv := f0.concScopes.head?
     | throwAt p "`spawn` is only legal directly inside a `scope { }` (SPEC-v3 §10.2)"
   modifyF fun f => { f with concScopes := [], loops := [] }
-  let body ← elabExpr b none
+  -- the `.rodata` constants it reads in place are bound inside it, not captured
+  let body ← wrapRoLets (← elabExpr b none)
   modifyF fun f => { f with concScopes := f0.concScopes, loops := f0.loops }
   let t := body.ty
   let dn ← taskData p t
@@ -5232,6 +5363,8 @@ partial def elabLambda (lp : Pos) (ps? : Option (List (Pos × String))) (body : 
       let b ← elabBlock lp body none
       pure (if b.ty == .unit then b else Expr.block .unit [.expr lp b] (.unit .unit))
     else elabBlock lp body (some want.ret)
+  -- the `.rodata` constants it reads in place are bound inside it, not captured
+  let e ← wrapRoLets e
   let lamBindLabels := (← get).f.bindLabels.drop f0.bindLabels.length
   modifyF fun f => { f with
     inLambda := f0.inLambda, loops := f0.loops, concScopes := f0.concScopes,
@@ -5947,10 +6080,43 @@ a share of the field is lent instead (made where the argument is, so the evaluat
 unchanged; the record is dropped at once, the share after the call), since the field itself
 cannot be moved out of its record (SPEC-v3 §2.3). Any other argument is returned as it is. -/
 partial def lentTempField (v : Syntax.Expr) : ElabM Syntax.Expr := do
+  -- `mk().s.utf8` is already a second reference of the field's bytes
+  if let .field _ b "utf8" := v then
+    if (← peekTy? b) == some .str then return v
   if (← tempFieldRoot? v).isNone then return v
   let some t ← peekTy? v | return v
   if t.isBuf || t == .str then return .methodCall v.pos v "share" []
   return v
+
+/-- A `String` place as the place of its bytes (same representation): lent to a `&Bytes`
+parameter without a second reference. -/
+partial def strBytesPlace? : Place → Option Place
+  | .var .str n m => some (.var (.buf .u8) n m)
+  | .field .str b rn f i => some (.field (.buf .u8) b rn f i)
+  | _ => none
+
+/-- The text printed by the standard output streams (`io.out.println("hello")`, SPEC-v3 §4.1):
+a `String` argument of `Out.println`, `Out.print` or `Out.write` (the world capability, so
+`io.err` too) is passed as its bytes: a variable or field is lent in place, any other string
+as `s.utf8` (a temporary dropped after the call). Any other `&Bytes` parameter still takes
+only bytes. -/
+partial def outStrArg? (fname : String) (prm : Param) (a : Syntax.Arg) : ElabM (Option CallArg) := do
+  unless prm.mode == .ref && prm.ty == .slice .u8 do return none
+  unless ["Out$println", "Out$print", "Out$write"].contains fname do return none
+  unless ← capWorld "Out" do return none
+  let v ← match a.value with
+    | .ident q n => do
+      -- a field of `this` named bare in a method (`out.println(title)`)
+      if (← lookupLocalAt? q n).isSome then pure a.value
+      else match ← thisFieldName? q n with
+        | some f => pure (Syntax.Expr.field q (.ident q "this") f)
+        | none => pure a.value
+    | e => pure e
+  unless (← peekTy? v) == some .str do return none
+  if ← isPlaceSyntax v then
+    let (pl, _) ← elabPlaceExpr v
+    if let some pl' := strBytesPlace? pl then return some (.ref pl')
+  return some (← elabCallArg fname prm (.mk a.pos a.name (.field v.pos v "utf8")))
 
 /-- An argument whose parameter type still has unfixed type parameters: elaborated without
 an expected type (a borrow as a place). -/
@@ -5974,6 +6140,7 @@ partial def elabCallArgOpen (fname : String) (prm : Param) (a : Syntax.Arg) : El
     | k => throwAt v.pos s!"cannot pass `{displayName pl.root}` as `&mut` to `{fname}`: it is {describeKind k}"
 
 partial def elabCallArg (fname : String) (prm : Param) (a : Syntax.Arg) : ElabM CallArg := do
+  if let some ca ← outStrArg? fname prm a then return ca
   let v := a.value
   -- a law is stated over models: a capability parameter takes its model (SPEC-v3 §4.6)
   let prm ← if (← get).f.ctx == .law then pure { prm with ty := ← modelView prm.ty } else pure prm
@@ -6498,9 +6665,16 @@ partial def elabPlaceExpr (e : Syntax.Expr) : ElabM (Place × Option LocalKind) 
     if let some (l, t) ← heapUnwrapped? p n then
       return (.variantField t (.var l.ty l.uname l.mode) 1 0, some l.kind)
     match ← lookupLocalAt? p n with
-    | some l => pure (.var l.ty l.uname l.mode, some l.kind)
+    | some l =>
+      -- a `.rodata` heap constant is read in place through its local (`bindRoConsts`); it
+      -- is still a constant: never assigned or lent `&mut`
+      if ((← get).f.roLocals.lookup l.uname).isSome then
+        return (.var l.ty l.uname l.mode, none)
+      pure (.var l.ty l.uname l.mode, some l.kind)
     | none =>
       let c ← getConst p n
+      if roConstTy c.ty then
+        throwAt p s!"not implemented yet: the heap constant `{n}` read in place outside a function body (in a function, a lambda or a task it can be indexed, sliced and borrowed)"
       pure (.const c.ty n, none)
   | .index p b i => do
     let (b', k) ← elabPlaceExpr b
@@ -7544,6 +7718,16 @@ partial def elabStrUtf8? (p : Pos) (r : Syntax.Expr) (exp : Option Ty) : ElabM (
           let (pl, _) ← elabPlaceExpr r
           expectTy p exp (.buf .u8)
           return some (.sliceOp (.buf .u8) p .bufShare [pl] [] false)
+  -- a `String` that is not in a place (`mk().utf8`, `render(x).utf8`): held in a temporary
+  -- for the read, which is dropped at once; the bytes are a second reference that outlives it
+  if !(r matches .ident ..) && !(← isPlaceSyntax r) then
+    -- a `String` field of a record that is not in a place (`mkDoc().title.utf8`): the record
+    -- is the temporary, and the field is read in place
+    if let some e ← elabViaTempRoot? p r (fun x => .field p x "utf8") exp then return some e
+    if (← peekTy? r) == some .str then
+      return some (← elabExpr (.block p [.valDecl p "utf8$tmp" none r,
+        .expr p (.field p (.ident p "utf8$tmp") "utf8")]) exp)
+    return none
   let .ident q x := r | return none
   let some l ← lookupLocalAt? q x | return none
   unless l.ty == .str do return none
@@ -9186,6 +9370,8 @@ partial def elabLValue : Syntax.LValue → ElabM Place
     | some l =>
       let disp := displayName l.uname
       recordIx { pos := p, defPos := some l.pos, what := "local", name := disp, kind := l.kind.tag }
+      if ((← get).f.roLocals.lookup l.uname).isSome then
+        throwAt p s!"cannot assign to constant `{n}`"
       match l.kind with
       | .var | .param .refMut => pure (.var l.ty l.uname l.mode)
       | k => throwAt p s!"cannot assign to `{disp}`: it is {describeKind (some k)}"
@@ -9859,18 +10045,20 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
     -- `@sandbox` (Backend.Sandbox): the network the executable's kernel sandbox allows
     let mut netPolicy : Option NetPolicy := none
     for d in prog.decls do
-      if let .sandbox p c l := d then
+      if let .sandbox p c l r := d then
         if netPolicy.isSome then throwAt p "`@sandbox` is given twice"
-        netPolicy := some { connect := c, listen := l }
+        netPolicy := some { connect := c, listen := l, read := r }
     let s ← get
     let loopHints := (prog.decls.flatMap fun d => match d with
       | .loopHints hs => hs
       | _ => []) ++ s.extraLoopHints
     let p0 : Program := {
       heapLimit, stackLimit, codeBudget, netPolicy, loopHints
+      -- (a `.rodata` heap constant is not a data segment: every use is its literal or a
+      -- local bound to it, issue #54)
       consts := prog.decls.flatMap fun d => match d with
-        | .const c => (if s.sfxIx then s.constIx.get? c.name
-            else s.consts.find? (·.name == c.name)).toList | _ => []
+        | .const c => ((if s.sfxIx then s.constIx.get? c.name
+            else s.consts.find? (·.name == c.name)).filter (!roConstTy ·.ty)).toList | _ => []
       datas := (let dataIx : Std.HashMap String DataDef :=
           s.datas.foldl (fun h d => if h.contains d.name then h else h.insert d.name d) {}
         prog.decls.flatMap fun d => match d with

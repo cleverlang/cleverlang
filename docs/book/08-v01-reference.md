@@ -98,6 +98,8 @@ Other top-level declarations:
 | `@limits(heap = 64 MiB)` | Sets deterministic heap resource ceiling for the build |
 | `@budget(code = 16384)` | Enforces maximum compiled code size in bytes (`clever c|wasm -o`) |
 | `@symbol("c_name")` | Sets external C/Wasm symbol name on `export` or `extern` |
+| `@variadic(N)` | On an `extern fun`: a C variadic host function, N fixed parameters then `...` (`@variadic(2)` for `open`) |
+| `@sandbox(connect = [443], listen = [8080], read = ["/etc"])` | The executable's kernel sandbox: TCP ports, read-only paths |
 | `@hw("name")` / `@native(alt)` | Prelude/std hardware intrinsics and native SIMD fast paths (listed in `clever trust`) |
 
 ---
@@ -123,7 +125,7 @@ Other top-level declarations:
 clever check F.clvr [--effects]                       # Parse, elaborate, ownership, secrecy check
 clever run F.clvr fn args... [--target c|wasm|js] [--interp=fast|spec|check] [--stats]
 clever run F.clvr main [--clock T] [--seed S] [--root DIR] [--net FILE] [--env K=V] [-- ARGS...]
-clever c F.clvr [-o out.c] [--exe -o prog] [--use-proofs M [--verify]] [--require-noabort] [--trust-report R] [-g]
+clever c F.clvr [-o out.c] [--exe -o prog [--keep-c]] [--use-proofs M [--verify]] [--require-noabort] [--trust-report R] [-g]
 clever wasm F.clvr -o out.wasm [--direct] [--use-proofs M [--verify]] [--require-noabort] [--caps=host] [--trap=return] [--heap=host] [--trust-report R]
 clever wasm-c F.clvr [-o out.c]                       # Freestanding wasm32 C fed to clang
 clever js F.clvr [-o out.mjs] [-g]                    # ES module (32-bit limb legalization)
@@ -134,7 +136,7 @@ clever lean F.clvr [-o Model.lean] [--calls CALLS]    # Lean 4 model + theorem s
 
 ### Verification, Trust & Law Tools
 ```sh
-clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental]
+clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--via lean] [--incremental] [--all-deps]
 clever trust F.clvr [--target c|wasm] [--use-proofs M] [--json] [--no-env]
 clever hash F.clvr                                    # Canonical Core code/spec SHA-256 per def
 clever secrets F.clvr                                 # Secret<T> & declassify audit report

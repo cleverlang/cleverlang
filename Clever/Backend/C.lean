@@ -609,15 +609,59 @@ def nextPow2 (n : Nat) : Nat := Id.run do
     if p < n then p := p * 2
   return p
 
-def callArgs (fc : FCtx) (callee : String) (ps : List VTy) (args : List Operand) : M String := do
+/-- An argument `x` of type `t` passed through C `...` (`@variadic(N) extern fun`, issue
+#57), with the default argument promotions made explicit by the Clever type's signedness: an
+`I8` of bits `0xff` arrives as the `int` -1, a `U8` as 255, a 64-bit value as one 64-bit
+slot, a pointer as `void *`. -/
+def varArg (t : VTy) (signed : Bool) (x : String) : String :=
+  match t with
+  | .bv .w1 => s!"(int){x}"
+  | .bv w =>
+    if signed then
+      (if w.bits ≤ 32 then s!"(int)({sTy w}){x}" else s!"(long long)({sTy w}){x}")
+    else if w.bits < 32 then s!"(int){x}"
+    else if w.bits == 32 then s!"(unsigned){x}"
+    else s!"(unsigned long long){x}"
+  | .ptr => s!"(void *){x}"
+  | .vec .. => x
+
+/-- The C name a module uses for import `im`: its symbol, or for a variadic import a private
+name bound to the symbol by an assembler label (`variadicImportDecl`), so that a system
+header's own prototype of the same function (`open` in `<fcntl.h>`, which the runtime
+includes) never conflicts with Clever's. -/
+def importCName (im : Import) : String :=
+  if im.fixed.isSome then "clv_va_" ++ im.name else im.name
+
+/-- The C declaration of a variadic import (native C): the fixed parameters, then `...`,
+under the private name `importCName`, with the symbol's assembler label (the target's user
+label prefix, `_` on Darwin, prepended as the C compiler would). -/
+def variadicImportDecl (im : Import) (k : Nat) : String :=
+  let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
+  s!"extern {retTyName im.results} {importCName im}({", ".intercalate (fixed ++ ["..."])}) __asm__(CLV_ASM_SYM(\"{im.name}\"));"
+
+/-- The macros `variadicImportDecl` uses. -/
+def variadicImportPrelude : List String := [
+  "#define CLV_ASM_STR2(x) #x",
+  "#define CLV_ASM_STR(x) CLV_ASM_STR2(x)",
+  "#ifdef __USER_LABEL_PREFIX__",
+  "#define CLV_ASM_SYM(s) CLV_ASM_STR(__USER_LABEL_PREFIX__) s",
+  "#else",
+  "#define CLV_ASM_SYM(s) s",
+  "#endif"]
+
+def callArgs (fc : FCtx) (callee : String) (ps : List VTy) (args : List Operand)
+    (variadic : Option (Nat × List Bool) := none) : M String := do
   unless ps.length == args.length do
     fail s!"C backend: function {fc.fname}: call to {callee} with {args.length} arguments, expected {ps.length}"
   let mut out : List String := []
-  for (p, a) in ps.zip args do
+  for ((p, a), k) in (ps.zip args).zipIdx do
     let t ← opndTy fc a
     unless t == p do
       fail s!"C backend: function {fc.fname}: call to {callee}: argument of type {t}, expected {p}"
-    out := out ++ [← plain fc a]
+    let x ← plain fc a
+    out := out ++ [match variadic with
+      | some (n, signed) => if k < n then x else varArg p (signed.getD (k - n) false) x
+      | none => x]
   return ", ".intercalate out
 
 /-- The trap sites directly in a branch: the `ite` holding them is their guard. -/
@@ -904,7 +948,11 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | .extern => match mc.imports.get? callee with
         | some (n, im) => pure (n, im.params, im.results)
         | none => fail s!"C backend: function {fc.fname}: call to unknown import {callee}"
-    let as_ ← callArgs fc callee ps args
+    -- a variadic import (native C): the arguments after the fixed ones promoted explicitly
+    let variadic := if kind == .extern && !mc.wasm then
+        (mc.imports.get? callee).bind fun (_, im) => im.fixed.map (·, im.varSigned)
+      else none
+    let as_ ← callArgs fc callee ps args variadic
     unless dsts.length == rs.length do
       fail s!"C backend: function {fc.fname}: call to {callee} binds {dsts.length} results, it returns {rs.length}"
     let ds ← (dsts.zip rs).mapM fun (d, r) =>
@@ -2637,7 +2685,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         unless validSymbol im.name do
           throw s!"C backend: import name `{im.name}` is not a usable C identifier (invalid or reserved)"
         if globals.contains im.name then throw s!"C backend: duplicate symbol `{im.name}`"
-        pure im.name
+        pure (importCName im)
     globals := globals.insert cname ()
     imports := imports.insert im.name (cname, im)
   let mut funcs : Std.HashMap String (String × Func) := {}
@@ -2736,10 +2784,18 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let importDecls := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) =>
         s!"__attribute__((import_module(\"{im.module}\"), import_name(\"{im.name}\"))) extern {sig};"
-    else importSigs.map (s!"extern " ++ · ++ ";")
+    else
+      (if extImports.any (·.fixed.isSome) then variadicImportPrelude else []) ++
+      (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
+        | some k => variadicImportDecl im k
+        | none => "extern " ++ sig ++ ";")
   let importDoc := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
-    else importSigs
+    else extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
+      | some k =>
+        let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
+        s!"{retTyName im.results} {im.name}({", ".intercalate (fixed ++ ["..."])})"
+      | none => sig
   -- data segments (only referenced ones, to stay warning-free)
   let refs := m.funcs.flatMap (dataRefs ·.body)
   let dataLines := m.datas.zipIdx.flatMap fun (d, k) =>
@@ -2958,7 +3014,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       throw s!"C backend: import name `{im.name}` is not a usable C identifier (invalid or reserved)"
     if globals.contains im.name then throw s!"C backend: duplicate symbol `{im.name}`"
     globals := globals.insert im.name ()
-    imports := imports.insert im.name (im.name, im)
+    imports := imports.insert im.name (importCName im, im)
   let mut funcs : Std.HashMap String (String × Func) := {}
   for f in m.funcs do
     if funcs.contains f.name then throw s!"C backend: duplicate function `{f.name}`"
@@ -3166,7 +3222,10 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
         structNames := structNames ++ [n]
         let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
         structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
-    let importDecls := ims.map fun im => "extern " ++ importSig im ++ ";"
+    let importDecls := (if ims.any (·.fixed.isSome) then variadicImportPrelude else []) ++
+      ims.map fun im => match im.fixed with
+        | some k => variadicImportDecl im k
+        | none => "extern " ++ importSig im ++ ";"
     let dataUsed := (insts.filterMap fun | .dataAddr _ s => some s | _ => none).eraseDups
     let dataDecls := m.datas.filterMap fun d =>
       if dataUsed.contains d.name then (datas.get? d.name).map (dataDecl · d) else none

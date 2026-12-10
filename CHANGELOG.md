@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Language & ergonomics
+- **String DX (#53):** `s.utf8.len` reads a string's byte length in place, so a `&` borrow of `s` and its length in the same call (`line.slice(0u64, line.utf8.len)`) is no longer a false aliasing error (moves, shares and `&mut` conflicts are still rejected). `.utf8` of a string that is not in a variable (`take(mk().utf8)`, `mkDoc().title.utf8`) holds it in a temporary that is dropped at once. `Out.println`, `Out.print` (new) and `Out.write` take a `String` as well as `&Bytes`, so `io.out.println("hello")` and `io.err.print(s)` work (SPEC-v3 §4.1).
+
 ## [0.2.3] — 2026-12-08
 
 x86-64 hardware lowering for the 4×64-bit limb, SIMD vector and Keccak primitives that 0.2.2 brought to ARM64: zero-spill BMI2+ADX carry chains, 128/256/512-bit AVX-512 vectors with AVX2/SSSE3 fallbacks, a spill-free four-state Keccak, and an opt-in `preserve_none` convention for `@musttail` bodies. Every path is guarded by exact CPU feature macros and `!defined(CLEVER_NO_HW)`; the portable C fallback is unchanged.

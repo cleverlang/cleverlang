@@ -311,9 +311,13 @@ def runHost (p : Program) (caps : List (String × String)) : Except String Progr
     let f' := substFunc id callee id args { f with ensures := f.ensures.filter (!mentionsCap affCaps f ·.claim) }
     let ensures := f'.ensures
     let params := f'.params.filter fun q => (capIn affCaps q.ty).isNone
+    -- `@variadic(N)`: the variadic parameters are counted from the end, so only an erased
+    -- capability among them changes the count
+    let varArgs := f'.varArgs.map fun k =>
+      k - ((f'.params.drop (f'.params.length - k)).filter fun q => (capIn affCaps q.ty).isSome).length
     match isMember f with
-    | some _ => funcs := funcs.push { f' with name := callee f.name, params, ensures, isPure := false }
-    | none => funcs := funcs.push { f' with params, ensures }
+    | some _ => funcs := funcs.push { f' with name := callee f.name, params, ensures, isPure := false, varArgs }
+    | none => funcs := funcs.push { f' with params, ensures, varArgs }
   pure { p with
     datas := p.datas.filter fun d => (affCaps.lookup d.name).isNone
     funcs := funcs.toList, laws := [] }

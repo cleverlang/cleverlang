@@ -894,7 +894,9 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
   build it without a run-time check (their bytes are valid by construction, and the
   elaborator proves `isUtf8` of each piece's formatter output by a lemma of the prelude);
   `String.fromUtf8(b: Bytes): String?` validates; `s.len` is the byte length; `s.utf8` the
-  bytes; `codepoints()` iterates `U32`s; `==`, `compareTo` (bytewise = codepoint order).
+  bytes (a second reference; of a string that is not in a variable, `mk().utf8`, the string
+  is held in a temporary dropped at once, and `s.utf8.len` is `s.len`, a read that is not a
+  share of `s`); `codepoints()` iterates `U32`s; `==`, `compareTo` (bytewise = codepoint order).
   No indexing by character.
 - **`Map<K, V>`**: ordered map; iteration in ascending key order; `K` must have the builtin
   order (integers, `Bool`, `Bytes`/`String` lexicographic, arrays, records, enums and value
@@ -976,6 +978,16 @@ attribute `@limits(heap = N unit, stack = N unit)` with units `B`, `KiB`, `MiB`.
   is not 1 (the handle is a place, so the new block replaces it).
 - **Static values.** `const` and literal `Bytes`/`String` live in data segments and are
   *immortal* (§2.4); sharing and dropping them costs one compare.
+  A top-level constant of type `Bytes`, `String` or a fixed array of those
+  (`const NAMES: Array<String, 3> = ["a", "bc", "d"]`) is written as a literal: `b".."`,
+  `x".."`, a string without `${..}`, an array literal of those, or another such constant
+  (anything else is an error naming the initializer). Every use of it is its literal, so it
+  allocates and copies nothing. Inside a function, a lambda or a task it is read in place
+  like a `val` (indexed, sliced, borrowed, `.utf8`, `.len`), and an element of an array
+  constant read as a value is a second reference (`share()`, a no-op on an immortal block).
+  It is never assigned or lent `&mut`, and is not yet read in place in another constant's
+  initializer or a contract. Its handles are not in a data segment themselves: a body that
+  reads an array constant in place stores one handle per element when it starts.
 - **No heap allocation inside `par for` / `par(gpu) for` / `par reduce` bodies or parallel
   `let` components** (transitively): the allocation order would change the `out of
   memory` point between runs. Error: `par for bodies may not allocate (line:col: <what
@@ -2618,7 +2630,7 @@ partial fun serve(out: &mut Out, inp: &mut In) { while (true) { ... } }  // may 
 
 fun main(io: Io) {                                        // the only root of authority
   val (out, err, inp, fs, clock, rng, net, args) = io     // Io is a record of capabilities
-  out.println(b"hello")                                   // println takes &mut this and a &Bytes
+  out.println("hello")                                    // println takes &mut this and a &Bytes (or a String)
 }
 ```
 
@@ -2861,6 +2873,25 @@ walker, Lower and the backends are right.
    Hosts are not filtered, only ports; Linux does not restrict UDP. Tested:
    tests/sandbox/ports.clvr in run.sh and linux.sh (the allowed port works by name, the probe's
    bind of another port and connect to port 9 are denied).
+7. **`@sandbox(read = [..])`: read-only paths** (2026-12-10, issue #57). `read = ["/etc",
+   "/proc", "/sys"]` in the program's `@sandbox` names absolute paths its executable may read
+   beneath and never write (each normalized: no empty, `.` or `..` component, a trailing `/`
+   dropped; printable ASCII without `"` or `\`; each once). macOS adds
+   `(allow file-read* (subpath P))` for each path as written and for its real path (Seatbelt
+   matches resolved paths: `/etc` is `/private/etc`), and `file-read-metadata` of each symlink
+   on the way; no `file-write*` rule names them. Linux adds Landlock `READ_FILE` (and
+   `READ_DIR` on a directory) beneath each, and no other right. A path that does not exist
+   where the program runs allows nothing (`/proc` on macOS). Writing stays confined to the
+   `Fs` root: a `read` path inside the root (`CLEVER_ROOT=/`, say) cannot be read-only
+   (Landlock rights only add up), so the executable exits 70 then; a root inside a `read`
+   path (`read = ["/"]`) stays writable. Like the ports, a key left out allows nothing, so
+   `@sandbox(read = [..])` alone also denies TCP. `Fs` paths are still relative to the root:
+   the paths are for host code (`--caps=host` members, `@variadic` externs such as `open`).
+   Tested: tests/sandbox/read.clvr with probe_read.c in run.sh (Seatbelt: reading and listing
+   a listed directory reached through `/tmp` works, write, create, unlink and mkdir there are
+   `EPERM`, an unlisted directory is `EPERM`, the root stays writable; `read = ["/"]`; the
+   control without `@sandbox`; exit 70 for a path inside the root) and linux.sh (the same on
+   Linux 7.2, `EACCES`).
 
 ### 4.6 State passing: `&mut Storage` is provable
 
@@ -3053,7 +3084,8 @@ Landed by stream `v3c-effects` (2026-11-11):
 
 - **E2 `main(io: Io)`.** The standard capabilities are the compiler's prelude
   `Clever/Prelude/io.clvr` (appended to a program that names any of its declarations):
-  `Out` (`write`, `println`, `printU64`; model `OutLog(stream, bytes, lines)`), `In`
+  `Out` (`write`, `print`, `println`, `printU64`; `write`, `print` and `println` take
+  `&Bytes` or a `String`, `out.println("hello")`; model `OutLog(stream, bytes, lines)`), `In`
   (`readByte`; model `InPos(stream, pos)` over the opaque oracle `ioInput`), `Clock` and
   `Rng` (oracles `ioClock`, `ioRandom`) and `data Io(out, err, inp, clock, rng)`. They are
   *world* capabilities (`@world cap class`, allowed only there): on every target a member
@@ -3062,7 +3094,9 @@ Landed by stream `v3c-effects` (2026-11-11):
   cannot be made, copied, stored, or passed to anything but `main`; `main` may take further
   capability parameters (their model's zero value in model mode, the host's with
   `--caps=host`). Hosts: the interpreter (`clever run F main [--clock T] [--seed S]`),
-  `runtime/clever_io.c` (`clever c F --exe -o prog [--link host.c]`) and wasm imports
+  `runtime/clever_io.c` (`clever c F --exe -o prog [--link host.c]`; the generated C is
+  written to a temporary directory and removed once `$CC` has run, unless `--keep-c` or `-g`
+  keeps it as `prog.c`, with the parallel runtime in `prog.rt/`) and wasm imports
   (`tests/io/main.mjs`). `tests/io/run.sh` runs hello, the oracles and the end-to-end example
   `tests/io/ledger.clvr` (commands read through `io.inp` drive a `Storage` capability, results
   printed through `io.out`) on all of them and native `--caps=host`; the example's transfer
@@ -3099,6 +3133,22 @@ Landed by stream `lang-effects` (2026-11-12):
   destructures it (`io` is moved; `err_eff_io_destructured`), and its fields can be borrowed
   as before (`io.out.println(..)`).
 - **`extern fun m(..) = "sym"`** names a member's host symbol (§4.1), like `@symbol("sym")`.
+- **`@variadic(N) extern fun`** (2026-12-10, issue #57): the host function is C variadic, its
+  first `N` parameters fixed (a capability member's receiver not counted; `1 ≤ N ≤` the
+  parameter count) and the rest passed through `...`, as the platform ABI requires (on Apple
+  arm64 variadic arguments go on the stack, fixed ones in registers, so `open`, `fcntl`,
+  `ioctl` or `snprintf` called through a fixed-arity prototype read garbage). On a cap class
+  member it goes with `@symbol("sym")`, in either order; on a `pure extern fun` before
+  `pure`. A parameter after the fixed ones is an integer of at most 64 bits, a `Bool`, a
+  `RawPtr` or a borrow of an array or record (no float: C would promote it to `double`, Clever
+  passes its bits; no slice, no heap value). Native C declares the import
+  `extern R clv_va_f(fixed.., ...) __asm__("f")` (the symbol by an assembler label, so the
+  system headers' own prototype never conflicts) and promotes each variadic argument by its
+  Clever type (`(int)(int8_t)x` for an `I8`, `(unsigned long long)x` for a `U64`); wasm keeps
+  the fixed-arity import (no C varargs across the wasm boundary); model mode runs the model.
+  Tested: tests/variadic/run.sh (a C variadic function reads back every kind of argument,
+  `snprintf`, `open` creating a file of mode 0640; the fixed-arity control reads the stack on
+  Apple arm64), `eff_extern_variadic`, `err_variadic_*`.
 - **`Io` is §4.4's record** `Io(out, err, inp, fs, clock, rng, net, args)` (prelude
   `Clever/Prelude/io.clvr`). `Fs` (model `FsAt(dir, ro, ops)`, an oracle of answers
   `ioFsAnswer`/`ioFsByte`): `open(path, mode)` (0 read, 1 write, 2 append; a handle, 0 on
@@ -4691,7 +4741,8 @@ non-comptime `partial fun`, checked over everything the evaluation reaches; recu
 allowed (each reached function is elaborated once). A constant computed through a
 comptime function gets no `#guard` in the Lean model (v2 §3.2 had one per `const fun`
 constant), since its initializer calls a function the model does not have. A heap value
-may be used inside the evaluation; a constant *of* heap type is still rejected (§2.12).
+may be used inside the evaluation; a constant *of* heap type is a literal (§2.3, Static
+values), so a computed `Bytes` or `String` constant is still rejected.
 `clever const F NAME` prints a constant's value. The Poseidon2 round constants are
 `comptime fun`s in `examples/poseidon2_rc.clvr` (ChaCha20Rng seeded through PCG32 and
 Plonky3's rejection sampler, as the crate draws them), a file of the `examples` package
