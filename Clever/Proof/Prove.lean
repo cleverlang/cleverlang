@@ -491,7 +491,9 @@ def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool 
     laws := parts.laws.map fun l =>
       if l.unproved || l.kernel || keepProofs.contains l.name then l
       else { l with unproved := true } }
-  let lawNames := ks.map fun k => (k.law.name, k.law.lean)
+  -- every law of the model, decided or not: the audit allows the declarations each one's
+  -- proof adds (`L._simp_1_1`), and the full-model rerun below elaborates all of them
+  let lawNames := ksAll.map fun k => (k.law.name, k.law.lean)
   let (failed0, alines0, extras0) ← runModel slicedParts lawNames
   -- A proof may use a cut-out law without naming it (`clever_eq_laws` builds `Eq.lawful$T`):
   -- in the sliced model it then rests on `sorry` and fails, which says nothing about the law.
