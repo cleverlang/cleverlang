@@ -72,6 +72,14 @@ if ln -s file "$d/root/linked" && ln -s missing "$d/root/dangling" && ln -s cycl
   CLEVER_ROOT="$d/root" "$NODE" tests/io/main.mjs "$OUT/sysfs.wasm" links < /dev/null || fail "sysfs links (wasm)"
   n=$((n + 2))
 fi
+# `isTty` on a real terminal: `script` runs the program on a pseudo-terminal
+if command -v script > /dev/null; then
+  case $(uname -s) in
+    Darwin) script -q /dev/null "$OUT/sysfs" tty < /dev/null > /dev/null || fail "sysfs tty (native)" ;;
+    *) script -qec "$OUT/sysfs tty" /dev/null < /dev/null > /dev/null || fail "sysfs tty (native)" ;;
+  esac
+  n=$((n + 1))
+fi
 # the network oracle, twice in the interpreter
 for h in interp interp2 native wasm; do
   d=$OUT/net.$h

@@ -376,7 +376,10 @@ def build (rq : Request) : IO Result := do
     deferred.modify (·.push (name, t))
   let front ← phase timing "front end" (do
       let (ast, r?) ← stage "parse+resolve" fun _ => Driver.parseResolved rq.src
+      -- `--platform`: `targetOs()` / `targetArch()` answer for that machine (`Core.Platform`)
+      let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
       let (core, _) ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
+        (platform := platform)
       pure (core, r?)).run
   let (core0, r?) ← match front with
     | .ok c => pure c

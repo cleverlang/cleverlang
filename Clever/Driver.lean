@@ -459,7 +459,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 24). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 26). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -695,12 +695,12 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false)
     (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
-    (gpu : GpuBackend := .metal) :
+    (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host) :
     m (Core.Program × Array Core.Index.Entry) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
-  let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script
+  let (core, ix) ← stage "elab" fun _ => Core.Elab.elabProgramWith ast index script platform
   stage "kernel" fun _ => Core.Kernel.check core
   -- SPEC-v3 §6.13: a branch hint outside compiled code says nothing
   let core := Core.Hints.eraseClaims core
@@ -752,15 +752,17 @@ def checkAstStaged {m : Type → Type} [Monad m]
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
-    (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal) :
+    (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal)
+    (platform : Core.Platform := Core.Platform.host) :
     Except String (Core.Program × Array Core.Index.Entry) :=
   checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
-    (gpu := gpu)
+    (gpu := gpu) (platform := platform)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core. -/
-def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal) :
+def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
+    (platform : Core.Platform := Core.Platform.host) :
     Except String Core.Program :=
-  (·.1) <$> checkAstWith ast false none hostCaps (gpu := gpu)
+  (·.1) <$> checkAstWith ast false none hostCaps (gpu := gpu) (platform := platform)
 
 /-- `frontend`, also returning the position index of the elaboration when `index` is set
 (SPEC-v3 §7.6; `clever lsp`). -/
@@ -794,16 +796,26 @@ def sealPackages (src : String) (core : Core.Program) (r? : Option Pkg.Resolved 
       | none => none
   return { core with sealed }
 
+/-- What `targetOs()` / `targetArch()` answer in a module lowered for `t` (`Core.Platform`):
+wasm's for `.wasm`, JS's for `.w32`, this machine's otherwise (C, the interpreter). -/
+def platformOf : Target → Core.Platform
+  | .wasm => Core.Platform.wasm
+  | .w32 => Core.Platform.js
+  | _ => Core.Platform.host
+
 /-- Source → checked Core: parse, elaborate, `Secrecy.check` (SPEC-v1 §9), `ParOutline.run`
 (§10), ownership check, in that order (§2 F5). A program with a `par(gpu) for` must also
 compile for Metal, on every target: a body outside the kernel profile is a compile error
 (§10.5), not something only `clever metal` finds. `gpu` is the GPU backend the command
-builds for (`GpuBackend`): only the F64 rule depends on it. -/
-def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .metal) :
+builds for (`GpuBackend`): only the F64 rule depends on it. `platform` is the target the
+build is for: what `targetOs()` and `targetArch()` fold to (`Core.Platform`; this machine
+unless the command builds wasm, JS or for another `--platform`). -/
+def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
+    (platform : Core.Platform := Core.Platform.host) :
     Except String Core.Program :=
   (do
     let (ast, r?) ← parseResolved src
-    sealPackages src (← checkAst ast hostCaps gpu) r?).mapError (Pkg.relocate src)
+    sealPackages src (← checkAst ast hostCaps gpu platform) r?).mapError (Pkg.relocate src)
 
 /-- `clever c --check-stack` (SPEC-v3 §2.5): the stack check points of the program with their
 frame and chain costs, and whether every export's chain is within `@limits(stack = ..)`. The
@@ -1003,7 +1015,7 @@ def toFlowWasmC (core : Core.Program) (optimize : Bool := true)
 def compileWasmC (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false) : Except String String := do
-  let core ← frontend src host.caps
+  let core ← frontend src host.caps (platform := Core.Platform.wasm)
   let m ← toFlowWasmC core optimize proven opts
   if noabort then checkNoAbortBuild core m
   Backend.C.emitCWith .wasm32 m false host
@@ -1068,7 +1080,7 @@ def compileWasmDirect (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (passes : Bool := true) (flow : String := "hybrid") (simd : Bool := true)
     (noabort : Bool := false) : Except String ByteArray := do
-  let core ← frontend src
+  let core ← frontend src (platform := Core.Platform.wasm)
   let m ← toFlowWasmDirect core optimize proven opts flow simd
   if noabort then checkNoAbortBuild core m
   Backend.WasmDirect.emit m passes
@@ -1079,7 +1091,7 @@ def compileWasmDirectReport (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
     (passes : Bool := true) (flow : String := "hybrid") (simd : Bool := true)
     (noabort : Bool := false) : Except String (ByteArray × List String × Nat) := do
-  let core ← frontend src
+  let core ← frontend src (platform := Core.Platform.wasm)
   let m ← toFlowWasmDirect core optimize proven opts flow simd
   if noabort then checkNoAbortBuild core m
   let out ← Backend.WasmDirect.emitWith
@@ -1247,7 +1259,7 @@ def expandDerive (src : String) : Except String String := do
 def compileJs (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
-  let core ← frontend src
+  let core ← frontend src (platform := Core.Platform.js)
   -- the JS target has no world (SPEC-v3 §11.7: the typed API and `node f.mjs FN ARGS`), so
   -- the entry `main(io: Io)` (§4.5) is not built for it: a program that is only that entry
   -- is refused, and the script mode of one with exports says so for `main`
@@ -1613,7 +1625,8 @@ def prepareRun (src : String) (fn : String) (args : List String) (t : Target := 
     (optimize : Bool := true) (proven : List (String × Nat × String) := [])
     (opts : Flow.Optimize.Options := {}) :
     Except String (Core.Program × Flow.Module × List Value) := do
-  let core ← frontend src
+  -- the module of target `t` answers `targetOs()` as that target's build does
+  let core ← frontend src (platform := platformOf t)
   let vals ← parseCall core fn args
   let m ← toFlow core t optimize proven opts
   pure (core, m, vals)
@@ -1818,7 +1831,7 @@ def runWorld (core : Core.Program) (clock seed : Nat) (engine : Flow.InterpFast.
     | .error reason => IO.eprintln s!"trap: {reason}"; return .ok 3
 
 /-- `runtime/clever_io.c`: the C host of the standard capabilities. Lake does not track
-`include_str`: change this comment when the file changes (rev 19). -/
+`include_str`: change this comment when the file changes (rev 20). -/
 def ioRuntimeC : String := include_str "../runtime/clever_io.c"
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
@@ -1878,8 +1891,9 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
 /-- `compileExeCore` of a source file. -/
 def compileExe (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {})
-    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) : Except String String := do
-  compileExeCore (← frontend src host.caps) optimize proven opts host noabort
+    (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
+    (platform : Core.Platform := Core.Platform.host) : Except String String := do
+  compileExeCore (← frontend src host.caps (platform := platform)) optimize proven opts host noabort
 
 /-- `clever lean F --calls CALLS`: the Lean model followed by one `#eval` pair per call line
 `fn arg...` of `calls` (blank lines skipped): the first prints `>>> fn arg...`, the second

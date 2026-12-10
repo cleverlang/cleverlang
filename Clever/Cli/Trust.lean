@@ -89,7 +89,9 @@ structure Opts where
 def makeReport (file : String) (o : Opts) : IO (Except String String) := do
   let src ← try Driver.loadSource file
     catch e => return .error s!"clever: cannot read {file}: {e}"
-  let core ← match Driver.frontend src o.host.caps with
+  -- `targetOs()` folds as the route's build does (`Core.Platform`)
+  let pf := if o.route == .c then Core.Platform.host else Core.Platform.wasm
+  let core ← match Driver.frontend src o.host.caps (platform := pf) with
     | .ok c => pure c
     | .error e => return .error (Driver.formatError file e)
   -- a manifest is about the program in model mode, as `clever prove` reads it

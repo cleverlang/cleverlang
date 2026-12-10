@@ -17,6 +17,7 @@ import Clever.Core.Derive
 import Clever.Core.Tasks
 import Clever.Core.Walk
 import Clever.Core.Actors
+import Clever.Core.Platform
 import Clever.Flow.Lower
 import Clever.Flow.Legalize
 import Clever.Flow.InterpFast
@@ -298,6 +299,14 @@ def untypedDiv (e : Expr) : Bool := e.ty == .unit && divE e
 def nestIte (ty : Ty) : List Expr → List Expr → Expr → Expr
   | c :: cs, b :: bs, el => .ite ty c b (nestIte ty cs bs el)
   | _, _, el => el
+
+/-- `nestIte` without the arms whose condition is known (`some b`, a target test,
+`staticTarget?`): an arm known false is dropped, an arm known true ends the chain. -/
+def nestItePruned (ty : Ty) : List (Option Bool) → List Expr → List Expr → Expr → Expr
+  | some false :: ks, _ :: cs, _ :: bs, el => nestItePruned ty ks cs bs el
+  | some true :: _, _ :: _, b :: _, _ => b
+  | _ :: ks, c :: cs, b :: bs, el => .ite ty c b (nestItePruned ty ks cs bs el)
+  | _, _, _, el => el
 
 /-! ## Value ranges (check elision) -/
 
@@ -1156,6 +1165,8 @@ structure St where
   hiddenErrs : Std.HashMap (Pos × String) String := {}
   /-- Original source alias names for aliased imports (from `Pkg.Resolve`). -/
   aliasSrc : Std.HashMap (Pos × String) String := {}
+  /-- The target of the build: what `targetOs()` and `targetArch()` fold to (`Platform`). -/
+  platform : Platform := Platform.host
   deriving Inhabited
 
 abbrev ElabM := StateT St (Except String)
@@ -1354,6 +1365,51 @@ def lookupLocalAt? (p : Pos) (n : String) : ElabM (Option Local) := do
       return (← get).f.scopes.findSome? (·.lookup src)
     return none
   lookupLocal? n
+
+/-! ### Target queries (`Platform`) -/
+
+/-- `targetOs()` / `targetArch()` (no argument, not shadowed by a local or a declaration of
+the program): the build's answer as UTF-8 bytes. -/
+def targetQuery? : Syntax.Expr → ElabM (Option (List Nat))
+  | .call p f [] => do
+    unless f == "targetOs" || f == "targetArch" do return none
+    if (← lookupLocalAt? p f).isSome || (← findDecl? f).isSome then return none
+    let pl := (← get).platform
+    let s := if f == "targetOs" then pl.os else pl.arch
+    return some (s.toUTF8.toList.map (·.toNat))
+  | _ => pure none
+
+/-- A condition known at compile time because it tests the target: `q == "lit"` and
+`q != "lit"` with `q` a target query (either side; two queries also), and `!`, `&&`, `||`
+of such tests and `Bool` literals. `none` for anything else, also when no target query is
+in it (a test such as `"a" == "b"` keeps its run-time meaning). -/
+partial def staticTarget? (e : Syntax.Expr) : ElabM (Option Bool) := do
+  let rec go : Syntax.Expr → ElabM (Option (Bool × Bool))  -- (value, mentions a query)
+    | .boolLit _ b => pure (some (b, false))
+    | .unary _ .not a => do
+      let some (b, q) ← go a | return none
+      pure (some (!b, q))
+    | .binary _ op l r => do
+      match op with
+      | .and | .or =>
+        let some (a, qa) ← go l | return none
+        let some (b, qb) ← go r | return none
+        pure (some (if op == .and then a && b else a || b, qa || qb))
+      | .eq | .ne =>
+        let side : Syntax.Expr → ElabM (Option (List Nat × Bool)) := fun e => do
+          if let some bs ← targetQuery? e then return some (bs, true)
+          match e with
+          | .strLit _ [t] [] => pure (some (t, false))
+          | _ => pure none
+        let some (a, qa) ← side l | return none
+        let some (b, qb) ← side r | return none
+        unless qa || qb do return none
+        pure (some (if op == .eq then a == b else a != b, true))
+      | _ => pure none
+    | _ => pure none
+  match ← go e with
+  | some (b, true) => pure (some b)
+  | _ => pure none
 
 def modifyF (g : FState → FState) : ElabM Unit :=
   modify fun s => { s with f := g s.f }
@@ -3305,6 +3361,14 @@ partial def withBlockedCastHint (ops : List Syntax.Expr) (act : ElabM Expr) : El
         throwAt q s!"smart cast impossible: {d} is mutable; bind it with val first"
     throw err
 
+/-- `act` (the elaboration of `e`, which checks it), replaced by a `Bool` literal when `e` is a
+test of the target (`staticTarget?`, `Platform`). -/
+partial def foldTarget (e : Syntax.Expr) (act : ElabM Expr) : ElabM Expr := do
+  let r ← act
+  match ← staticTarget? e with
+  | some b => pure (.boolLit .bool b)
+  | none => pure r
+
 partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
   match e with
   | .intLit p v suf => elabIntLit p v suf exp
@@ -3312,8 +3376,8 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
   | .boolLit p b => do expectTy p exp .bool; pure (.boolLit .bool b)
   | .unitLit p => do expectTy p exp .unit; pure (.unit .unit)
   | .ident p n => elabIdent p n exp
-  | .unary p op a => elabUnary p op a exp
-  | .binary p op l r => withBlockedCastHint [l, r] (elabBinary p op l r exp)
+  | .unary p op a => foldTarget e (elabUnary p op a exp)
+  | .binary p op l r => foldTarget e (withBlockedCastHint [l, r] (elabBinary p op l r exp))
   | .call p f args => elabCall p f args exp
   | .lambda p ps body => do
     if let some t := exp then
@@ -3998,30 +4062,41 @@ partial def elabIf (p : Pos) (c t : Syntax.Expr) (el : Option Syntax.Expr) (exp 
     ElabM Expr := do
   let c' ← elabExpr c (some .bool)
   let (nT, nE) ← condNarrow c
+  -- a test of the target (`Platform`): both branches are checked, only this target's is kept
+  let known ← staticTarget? c
   match el with
   | none =>
     if exp == some .unit then
       let t' ← withNarrow nT (elabBranch t (some .unit))
-      pure (.ite .unit c' t' (.block .unit [] (.unit .unit)))
+      let skip : Expr := .block .unit [] (.unit .unit)
+      pure (match known with
+        | some true => t'
+        | some false => skip
+        | none => .ite .unit c' t' skip)
     else throwAt p "`if` without `else` has no value; add an `else` branch"
   | some e =>
     let (bs, ty) ← elabBranchesN [(t, nT), (e, nE)] exp
     match bs with
-    | [t', e'] => pure (.ite ty c' t' e')
+    | [t', e'] => pure (match known with
+        | some true => t'
+        | some false => e'
+        | none => .ite ty c' t' e')
     | _ => throwAt p "internal error: if branches"
 
 partial def elabWhen (p : Pos) (arms : List Syntax.WhenArm) (el : Option Syntax.Expr)
     (exp : Option Ty) : ElabM Expr := do
   let conds ← arms.mapM fun a => elabExpr a.cond (some .bool)
+  -- arms that test the target (`Platform`): checked, kept only when they can be taken
+  let known ← arms.mapM fun a => staticTarget? a.cond
   match el with
   | none =>
     if exp != some .unit then
       throwAt p "`when` without `else` has no value; add an `else ->` branch"
     let bodies ← arms.mapM fun a => elabBranch a.body (some .unit)
-    pure (nestIte .unit conds bodies (.block .unit [] (.unit .unit)))
+    pure (nestItePruned .unit known conds bodies (.block .unit [] (.unit .unit)))
   | some e =>
     let (bs, ty) ← elabBranches (arms.map (·.body) ++ [e]) exp
-    pure (nestIte ty conds bs.dropLast (bs.getLastD default))
+    pure (nestItePruned ty known conds bs.dropLast (bs.getLastD default))
 
 partial def elabBlock (p : Pos) (ss : List Syntax.Stmt) (exp : Option Ty) : ElabM Expr := do
   pushScope
@@ -4789,6 +4864,12 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
     return placeExpr pl
   if f == "String" && (← findDecl? f).isNone then
     return ← elabStrOfBytes p args exp false
+  -- `targetOs()` / `targetArch()`: the build's target, a literal (`Platform`)
+  if let some bs ← targetQuery? (.call p f args) then
+    expectTy p exp .str
+    return .sliceOp .str p (.bufLit bs) [] [] false
+  if (f == "targetOs" || f == "targetArch") && !args.isEmpty && (← findDecl? f).isNone then
+    throwAt p s!"`{f}()` takes no arguments"
   if f == "Bytes" && (← findDecl? f).isNone then
     -- `Bytes()`: empty, no allocation (SPEC-v3 §2.2)
     unless args.isEmpty do
@@ -9803,7 +9884,7 @@ Responsibilities:
 
 Errors are `"line:col: message"`. -/
 def elabProgramWith (prog : Syntax.Program) (index : Bool)
-    (script : Option Script.Info := none) :
+    (script : Option Script.Info := none) (platform : Platform := Platform.host) :
     Except String (Program × Array Index.Entry) := do
   let hiddenErrs : Std.HashMap (Pos × String) String :=
     prog.hiddenErrs.foldl (fun m (p, k, msg) => m.insert (p, k) msg) {}
@@ -10014,7 +10095,7 @@ def elabProgramWith (prog : Syntax.Program) (index : Bool)
   let (p, s) ← act.run { initSt prog.decls with
     traits := traitInfos, impls := implInfos,
     index := if index || script.isSome then some #[] else none, script := script,
-    hiddenErrs, aliasSrc }
+    hiddenErrs, aliasSrc, platform }
   pure (p, s.index.getD #[])
 
 def elabProgram (prog : Syntax.Program) : Except String Program :=

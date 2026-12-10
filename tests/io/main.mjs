@@ -11,7 +11,8 @@
 // `Clock.wallNow`, mode 3, `readAt`/`writeAt`/`seek`/`truncate`/`sync`/`syncDir`/`rename`/
 // `mtime` (each handle keeps its own position, as a file descriptor does), the environment
 // (`Io.args.env`), the oracle's `listenOn`/`connectTimeout`/`recvTimeout`/`shutdown`/
-// `setNoDelay`/`peerAddr`, and the exit status of `main(io: Io): U8`.
+// `setNoDelay`/`peerAddr`, and the exit status of `main(io: Io): U8`. Added 2026-12-10:
+// `stat` (lstat) and `readLink`.
 import * as fs from "node:fs";
 import { readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -334,6 +335,30 @@ const imports = { env: {
     const name = names[Number(k)];
     bytes(nm, m).set(name.subarray(0, Math.min(Number(m), name.length)));
     return BigInt(name.length);
+  },
+  // `Fs.stat` (lstat) and `Fs.readLink`, as runtime/clever_io.c
+  clever_fs_stat: (o, p, n, r, m) => {
+    fsOp(o);
+    const rel = selfOrPath(o, p, n);
+    if (rel === null) return FAIL;
+    let s;
+    try { s = fs.lstatSync(rel ? host(rel) : root, { bigint: true }); } catch { return FAIL; }
+    const rec = Buffer.alloc(24);
+    rec[0] = s.isFile() ? 1 : s.isDirectory() ? 2 : s.isSymbolicLink() ? 3 : 4;
+    rec.writeUInt32LE(Number(s.mode & 0o7777n), 4);
+    rec.writeBigUInt64LE(s.size, 8);
+    rec.writeBigUInt64LE(BigInt.asUintN(64, s.mtimeNs), 16);
+    bytes(r, m).set(rec.subarray(0, Math.min(Number(m), 24)));
+    return 24n;
+  },
+  clever_fs_read_link: (o, p, n, b, m) => {
+    fsOp(o);
+    const rel = relPath(ld(o), p, n);
+    if (rel === null) return FAIL;
+    let t;
+    try { t = fs.readlinkSync(host(rel), { encoding: "buffer" }); } catch { return FAIL; }
+    bytes(b, m).set(t.subarray(0, Math.min(Number(m), t.length)));
+    return BigInt(t.length);
   },
   clever_fs_open_dir: (o, p, n) => {
     fsOp(o);

@@ -1202,6 +1202,21 @@ def fsCall (w : World) (name : String) (args : List Val) (M : Mem)
       let bs := nm.toUTF8
       let M ← wr M y (bs.extract 0 (min m bs.size))
       ret M ws bs.size
+  -- `Fs.stat`: the tree has files (mode 0o644) and directories (0o755, size 0), no links
+  | "clever_fs_stat", [.ptr x, .bv _ n, .ptr y, .bv _ m] =>
+    let raw ← rd x n
+    let p? ← if raw.toList == [46] then pure base? else path x n
+    let some p := p? | ret M ws fsFail
+    let (kind, size, mode) ← match fileAt ws p with
+      | some c => pure (1, c.size, 0o644)
+      | none => if isDir ws p then pure (2, 0, 0o755) else return ← ret M ws fsFail
+    let t := ((ws.mtimes.find? (·.1 == p)).map (·.2)).getD (w.clock % 2 ^ 64)
+    let r := (ByteArray.empty.push kind.toUInt8 |>.push 0 |>.push 0 |>.push 0) ++
+      (le64Bytes mode).extract 0 4 ++ le64Bytes size ++ le64Bytes t
+    let M ← wr M y (r.extract 0 (min m r.size))
+    ret M ws r.size
+  -- `Fs.readLink`: the tree has no symbolic links
+  | "clever_fs_read_link", [.ptr _, .bv _ _, .ptr _, .bv _ _] => ret M ws fsFail
   | "clever_fs_open_dir", [.ptr x, .bv _ n] =>
     let some p ← path x n | ret M ws fsFail
     if ws.dirs.contains p then ret M { ws with dirH := ws.dirH.push (some p) } ws.dirH.size

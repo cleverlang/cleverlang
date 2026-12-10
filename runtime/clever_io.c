@@ -1215,6 +1215,61 @@ uint64_t clever_fs_mtime(uint8_t *fs, uint8_t *p, uint64_t n) {
   return r;
 }
 
+static void clv_fs_put_le(uint8_t *b, uint64_t v, int n) {
+  for (int i = 0; i < n; i++) b[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* `Fs.stat`: the entry `p` (`.`: the view's own directory) below the view, the last component
+ * not followed (lstat; every other component is opened O_NOFOLLOW beneath the view, as for
+ * every operation), as a 24-byte record into `rec` (as far as `m` bytes): kind u8 (1 file,
+ * 2 directory, 3 symbolic link, 4 other, as `scanRead`), three zero bytes, mode u32 (the
+ * permission bits), size u64, mtime u64 (ns), little-endian. 24, or CLV_FAIL. */
+uint64_t clever_fs_stat(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *rec, uint64_t m) {
+  clv_fs_op(fs);
+  uint64_t dir = clv_io_ld(fs);
+  struct stat st;
+  int ok;
+  if (n == 1 && p && p[0] == '.') {
+    int fd = clv_fs_pin_dirfd(dir);
+    if (fd < 0) return CLV_FAIL;
+    ok = fstat(fd, &st) == 0;
+  } else {
+    char lstack[256], *leaf = 0;
+    int own_pfd = 0;
+    int pfd = clv_fs_resolve_parent(dir, p, n, lstack, sizeof lstack, &leaf, &own_pfd);
+    if (pfd < 0) return CLV_FAIL;
+    ok = fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (leaf != lstack) free(leaf);
+    if (own_pfd) close(pfd);
+  }
+  if (!ok) return CLV_FAIL;
+  uint8_t r[24] = {0};
+  r[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 4;
+  clv_fs_put_le(r + 4, (uint64_t)(st.st_mode & 07777), 4);
+  clv_fs_put_le(r + 8, st.st_size < 0 ? 0 : (uint64_t)st.st_size, 8);
+  clv_fs_put_le(r + 16, clv_fs_stat_mtime(&st), 8);
+  if (rec && m) memcpy(rec, r, (size_t)(m < 24 ? m : 24));
+  return 24;
+}
+
+/* `Fs.readLink`: the target of the symbolic link `p` below the view (its parent reached as for
+ * every operation, the link itself read with readlinkat, never followed) into `buf`, as far as
+ * `m` bytes: the target's length, or CLV_FAIL (not a link, no such entry, an invalid path). */
+uint64_t clever_fs_read_link(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *buf, uint64_t m) {
+  clv_fs_op(fs);
+  char lstack[256], *leaf = 0;
+  int own_pfd = 0;
+  int pfd = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own_pfd);
+  if (pfd < 0) return CLV_FAIL;
+  char target[4096];
+  ssize_t t = readlinkat(pfd, leaf, target, sizeof target);
+  if (leaf != lstack) free(leaf);
+  if (own_pfd) close(pfd);
+  if (t < 0 || (size_t)t >= sizeof target) return CLV_FAIL;
+  if (buf && m) memcpy(buf, target, (size_t)((uint64_t)t < m ? (uint64_t)t : m));
+  return (uint64_t)t;
+}
+
 uint64_t clever_fs_close(uint8_t *fs, uint64_t h) {
   clv_fs_op(fs);
   uint8_t m = clv_fdtbl_clear(clv_fs_mode_chunks, h);

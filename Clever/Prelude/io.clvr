@@ -57,6 +57,9 @@ cap class Out models OutLog {
   extern fun printU64(&mut this, x: U64)
   // the terminal this stream writes to: rows << 32 | columns, or 0 when it is not a terminal
   extern fun term(&mut this): U64 = "clever_io_term"
+  // whether this stream writes to a terminal (`isatty` of its descriptor, 1 or 2); never
+  // in the model, the interpreter or wasm
+  fun isTty(&mut this): Bool = this.term() != 0u64
 }
 
 // ---- input ----------------------------------------------------------------------------
@@ -219,6 +222,19 @@ enum FileSize {
   Failed
 }
 
+// what `Fs.stat` answers: the entry's kind (`fsKindFile`, `fsKindDir`, `fsKindLink` or
+// `fsKindOther`), its size in bytes (a symbolic link's: the length of its target; a
+// directory's is the host's), its permission bits (POSIX `st_mode & 0o7777`; the interpreter's
+// tree has 0o644 for a file, 0o755 for a directory) and when it was last modified (as `mtime`:
+// wall-clock nanoseconds since the Unix epoch)
+data FsStat(val kind: U8, val size: U64, val mode: U32, val mtime: U64)
+
+// the kinds of `FsStat` (and of the records of `Fs.scanRead`)
+const fsKindFile: U8 = 1u8
+const fsKindDir: U8 = 2u8
+const fsKindLink: U8 = 3u8
+const fsKindOther: U8 = 4u8
+
 // what `Fs.withMappedFile` answers
 enum FileMapping {
   // the file was lent to the body; what the body returned
@@ -278,6 +294,8 @@ fun FsAt.mapView(&mut this, id: U64, len: U64): Bytes {
   b
 }
 fun FsAt.mapClose(&mut this, id: U64): U64 = this.answer()
+fun FsAt.statInto(&mut this, path: &Bytes, rec: &mut Bytes): U64 = this.answerInto(rec)
+fun FsAt.readLinkInto(&mut this, path: &Bytes, buf: &mut Bytes): U64 = this.answerInto(buf)
 
 // Paths are relative to the view's directory: components separated by `/`, none empty, `.`
 // or `..`; anything else fails. A failure is `fsFail` (or 0 for `open`).
@@ -376,6 +394,64 @@ cap class Fs models FsAt {
   // when a file or directory was last modified: wall-clock nanoseconds since the Unix epoch
   // (fsFail: no such file)
   extern fun mtime(&mut this, path: &Bytes): U64 = "clever_fs_mtime"
+
+  // metadata (SPEC-v3 §4.4, 2026-12-10). The host half of `stat`: the 24-byte record of the
+  // entry `path` (`.`: the view's own directory) into `rec`, as far as it fits: kind u8, three
+  // zero bytes, mode u32, size u64, mtime u64, little-endian; 24, or fsFail on failure
+  private extern fun statInto(&mut this, path: &Bytes, rec: &mut Bytes): U64 = "clever_fs_stat"
+  // the entry `path` (`.`: the view's own directory) without following a symbolic link in
+  // its last component (`lstat`: a link is `fsKindLink`); `null` when there is none or the
+  // path is not valid
+  fun stat(&mut this, path: &Bytes): FsStat? {
+    var rec = Bytes.zeros(24)
+    if (this.statInto(path, rec) != 24u64) { return null }
+    FsStat(rec[0], rec.loadLe64(8), rec.loadLe32(4), rec.loadLe64(16))
+  }
+  // the names of a directory's entries (`.`: the view's own), in byte order, as `entry`
+  // gives them; `null` when `path` is not a directory (a symbolic link to one neither)
+  fun readDir(&mut this, path: &Bytes): Buf<Bytes>? {
+    val st = this.stat(path)
+    if (st == null) { return null }
+    if (st.kind != fsKindDir) { return null }
+    var names = Buf<Bytes>()
+    var name = Bytes.zeros(256)
+    var k = 0u64
+    var more = true
+    // each step ends, takes the next name or grows `name` for it: `fuel` only bounds the loop
+    var fuel = fsFail
+    while (more && fuel > 0u64) decreases (fuel) {
+      fuel = fuel - 1u64
+      val n = this.entry(path, k, name)
+      if (n == fsFail) {
+        more = false
+      } else if (n > name.len) {
+        name = Bytes.zeros(n)
+      } else {
+        names.push(name.sub(0u64, n).toBuf())
+        k = k + 1
+      }
+    }
+    names
+  }
+  // The host half of `readLink`: the target of the symbolic link `path` into `buf`, as far as
+  // it fits; its length, or fsFail when `path` is not a symbolic link
+  private extern fun readLinkInto(&mut this, path: &Bytes, buf: &mut Bytes): U64 =
+    "clever_fs_read_link"
+  // the target of the symbolic link `path` as it is written in the link (not resolved, and
+  // not confined: reading it follows nothing); `null` when `path` is not a symbolic link
+  fun readLink(&mut this, path: &Bytes): Bytes? {
+    var buf = Bytes.zeros(256)
+    var n = this.readLinkInto(path, buf)
+    if (n == fsFail) { return null }
+    if (n > buf.len) {
+      buf = Bytes.zeros(n)
+      n = this.readLinkInto(path, buf)
+      // the link changed meanwhile
+      if (n == fsFail || n > buf.len) { return null }
+    }
+    buf.truncate(n)
+    buf
+  }
 
   // the view confined to the directory `path` (attenuation: consumes this view). A path
   // that is not a directory gives a view in which every operation fails.

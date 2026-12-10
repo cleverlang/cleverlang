@@ -274,7 +274,7 @@ def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : B
       stdout.flush
     let t0 ← IO.monoMsNow
     let prepared := do
-      let core ← Driver.frontend src
+      let core ← Driver.frontend src (platform := Driver.platformOf t)
       pure (core, Driver.toFlow core t optimize proven opts)
     match prepared with
     | .error e =>
@@ -396,7 +396,9 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
     let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
-    match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort with
+    -- `targetOs()` / `targetArch()` answer for the `--platform` machine (`Core.Platform`)
+    let pf := (platform.bind Core.Platform.ofCross?).getD Core.Platform.host
+    match Driver.compileExe src optimize proven opts { host with debugCFile := p ++ ".c" } noabort pf with
     | .error e => reportError file e
     | .ok csrc =>
       let envCC := ((← IO.getEnv "CC").filter (· != "")).getD "cc"
@@ -637,12 +639,14 @@ def mainCompiler (argv : List String) : IO UInt32 := do
     emitWith file out fun src => do
       match only with
       | some n =>
-        let m ← if direct then Driver.toFlowWasmDirect (← Driver.frontend src) optimize [] opts
-          else Driver.toFlow (← Driver.frontend src) t optimize [] opts
+        let m ← if direct then
+            Driver.toFlowWasmDirect (← Driver.frontend src (platform := Core.Platform.wasm)) optimize [] opts
+          else Driver.toFlow (← Driver.frontend src (platform := Driver.platformOf t)) t optimize [] opts
         match m.findFunc? n with
         | some f => return "\n".intercalate (Flow.Validate.showInsts "" f.body) ++ "\n"
         | none => throw s!"no function {n} (functions: {", ".intercalate (m.funcs.map (·.name))})"
-      | none => return s!"{repr (← Driver.toFlow (← Driver.frontend src) t optimize)}\n"
+      | none =>
+        return s!"{repr (← Driver.toFlow (← Driver.frontend src (platform := Driver.platformOf t)) t optimize)}\n"
   | _ =>
     -- commands of the other implementers (SPEC-v1 §2 F5): they see the raw arguments
     match Cli.Vector.dispatch argv with
