@@ -1,0 +1,157 @@
+// Top-level heap constants (issue #54): `const X: Bytes = b".."`, `const S: String = ".."` and
+// fixed arrays of those are immortal `.rodata` blocks, exactly like the literals they are
+// written with (no malloc, no memcpy, rc = IMMORTAL). They are read as values (a copy of the
+// literal), indexed, sliced, borrowed, shared, returned and dropped like `val` locals, inside
+// functions, lambdas, stored functions, tasks and recursion; a copy may be modified while the
+// constant stays the same.
+
+const HELLO: Bytes = b"hello"
+const HEX: Bytes = x"0a0bff"
+const EMPTY: Bytes = b""
+const NOTHING: String = ""
+const GREET: String = "héllo ✓"
+const NAMES: Array<String, 3> = ["alpha", "be", "gamma!"]
+const BLOBS: Array<Bytes, 2> = [b"hi", HELLO]
+const GRID: Array<Array<String, 2>, 2> = [["a", "bb"], ["ccc", LATER]]
+const LATER: String = "dddd"
+
+fun bytesOf(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(i.truncU8()) }
+  b
+}
+
+fun blen(s: &Bytes): U64 = s.len
+
+fun slen(s: &String): U64 = s.len
+
+fun view(s: &Slice<U8>): U64 = s.len * 1000u64 + s[0].toU64()
+
+fun lens(a: &Array<String, 3>): U64 = a[0].len * 100u64 + a[1].len * 10u64 + a[2].len
+
+fun takeOwned(b: Bytes): U64 = b.len
+
+fun twice(f: (U64) -> U64): U64 = f(0u64) + f(1u64)
+
+export fun byteAt(i: U64): U8 = HELLO[i]
+
+export fun hexAt(i: U64): U8 = HEX[i]
+
+export fun sizes(): U64 = HELLO.len * 100u64 + HEX.len * 10u64 + EMPTY.len + NOTHING.len
+
+export fun slice(off: U64, n: U64): U64 = view(HELLO.sub(off, n))
+
+export fun borrowed(): U64 = blen(HELLO) * 100u64 + blen(BLOBS[0]) * 10u64 + blen(EMPTY)
+
+export fun ownedHello(): Bytes = HELLO
+
+export fun ownedGreet(): String = GREET
+
+export fun ownedName(i: U64): String = NAMES[i]
+
+export fun ownedBlob(i: U64): Bytes = BLOBS[i]
+
+export fun moved(): U64 = takeOwned(HELLO) + takeOwned(BLOBS[1]) + takeOwned(HEX)
+
+// a copy is a new owner: pushing to it copies the immortal block, the constant is unchanged
+export fun shareThenPush(n: U64): U64 {
+  var c = HELLO.share()
+  for (i in 0u64 until n) { c.push(i.truncU8()) }
+  c.len * 100u64 + HELLO.len * 10u64 + c[5].toU64()
+}
+
+export fun copyThenPush(): U64 {
+  var c = HELLO
+  c.push(7u8)
+  var d = BLOBS[0]
+  d.push(8u8)
+  c.len * 100u64 + d.len * 10u64 + HELLO.len
+}
+
+export fun utf8(): U64 = GREET.utf8.len * 100u64 + slen(GREET) + GREET.len * 10u64
+
+export fun interp(n: U64): String = "${GREET}/${NAMES[1]}/${n}/${NAMES[2]}"
+
+export fun nameLen(i: U64): U64 = NAMES[i].len
+
+export fun greetByte(j: U64): U8 {
+  val u = GREET.utf8
+  u[j]
+}
+
+export fun blobByte(i: U64, j: U64): U8 = BLOBS[i][j]
+
+export fun gridLen(i: U64, j: U64): U64 = GRID[i][j].len
+
+export fun gridOwned(i: U64, j: U64): String = GRID[i][j]
+
+export fun allNames(): U64 = lens(NAMES) * 1000u64 + slen(NAMES[2])
+
+export fun eqName(i: U64): Bool = NAMES[i] == "be"
+
+// a copy of the array may be changed (its element dropped and replaced); the constant stays
+export fun copyArray(n: U64): U64 {
+  var a = NAMES
+  a[1] = "${n}${n}${n}"
+  lens(a) * 1000u64 + lens(NAMES)
+}
+
+// constant elements and run-time values in one container, dropped together
+export fun mixed(n: U64): U64 {
+  var xs = Buf<Bytes>()
+  xs.push(HELLO)
+  xs.push(bytesOf(n))
+  xs.push(BLOBS[0])
+  xs.push(BLOBS[1].share())
+  var s = 0u64
+  for (i in 0u64 until xs.len) { s = s * 10u64 + xs[i].len }
+  s
+}
+
+export fun loops(): U64 {
+  var s = 0u64
+  for (i in 0u64 until 3u64) {
+    s = s + NAMES[i].len * 10u64 + BLOBS[i % 2u64].len
+    for (j in 0u64 until HELLO.len) { s = s + HELLO[j].toU64() }
+  }
+  s
+}
+
+export fun viaLambda(): U64 = twice { i -> NAMES[i].len * 10u64 + HELLO[i].toU64() }
+
+export fun stored(i: U64): U64 {
+  val f: (U64) -> U64 = { k -> BLOBS[k].len + GREET.len }
+  f(i)
+}
+
+fun depth(n: U64): U64 decreases (n) =
+  if (n == 0u64) HELLO.len else NAMES[n % 3u64].len + depth(n - 1u64)
+
+export fun recurse(n: U64): U64 = depth(n)
+
+// a parameter or a local of the same name hides the constant
+fun hidden(HELLO: U64): U64 = HELLO + 1u64
+
+export fun shadow(n: U64): U64 {
+  val r = hidden(n)
+  val NAMES = n * 2u64
+  r * 100u64 + NAMES + GREET.len
+}
+
+export fun earlyLater(): U64 = LATER.len * 10u64 + GRID[1][1].len
+
+// a task reads the constants in place too (bound inside it, nothing captured or shared)
+export suspend fun inTask(i: U64): U64 = scope {
+  val t = spawn { NAMES[i].len * 100u64 + HELLO.len * 10u64 + BLOBS[0].len }
+  val u = spawn { GREET }
+  t.await() * 100u64 + u.await().len
+}
+
+// a `par for` body reads them in place (no share, no drop inside the parallel region)
+export fun inParFor(): U64 {
+  var out = [0u64; 3]
+  par for (i, o in out.chunksExact(1)) {
+    o[0] = NAMES[i].len + HELLO[i].toU64()
+  }
+  out[0] + out[1] * 1000u64 + out[2] * 1000000u64
+}
