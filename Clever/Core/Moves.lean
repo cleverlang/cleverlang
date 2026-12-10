@@ -315,6 +315,10 @@ partial def expr (p : Pos) : Expr → MM Unit
     if (← read).env ft && !(← read).caps then
       let okGeneric := (← read).inst && genericBufReadOk (← read).datas pl
       unless okGeneric do
+        -- an element of a fixed array of heap values (SPEC-v3 §2.3) cannot be taken out
+        if let .index _ q b _ _ := pl then
+          if b.ty matches .array .. then
+            err (pick q p) s!"cannot move an element of type {ft} out of an array; borrow it (`&a[i]`) or share it (`a[i].share()`)"
         err p s!"cannot move an element of type {ft} out of `{displayName pl.root}`; share it (`{displayName pl.root}[i].share()`), borrow it (`&{displayName pl.root}[i]`), or take it out (`pop()`, `removeAt(i)`, `swapRemove(i)`)"
     place p pl
   | .construct _ _ as => as.forM (expr p)

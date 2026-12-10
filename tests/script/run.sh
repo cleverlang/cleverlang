@@ -64,7 +64,18 @@ unset CLEVER_CACHE CLEVER_SCRIPT_VERBOSE
 "$C" script --test tests/script/laws.clvs -n 300 > "$tmp/laws.out"
 grep -q "^ok law addMod_comm" "$tmp/laws.out" && grep -q "^ok law addMod_below" "$tmp/laws.out" \
   || { echo "script: --test"; cat "$tmp/laws.out"; exit 1; }
-echo "script: basic, shares run, run --native (cached) and promote as modelled; native scalars and traps; laws.clvs passes --test"
+# a failing law prints a rerun command that works on the script as printed: it runs only that
+# law, with the same seed and count; options may come before the file
+code=0; "$C" script --test tests/script/laws_fail.clvs > "$tmp/fail.out" || code=$?
+rerun=$(sed -n 's/^  rerun: clever //p' "$tmp/fail.out")
+[[ $code == 4 && $rerun == "script --test tests/script/laws_fail.clvs --law short --seed 1 --n 1000" ]] \
+  || { echo "script: --test rerun line (exit $code)"; cat "$tmp/fail.out"; exit 1; }
+code=0; "$C" $rerun > "$tmp/rerun.out" || code=$?
+[[ $code == 4 ]] && grep -q "^FAIL law short" "$tmp/rerun.out" && ! grep -q "first_empty" "$tmp/rerun.out" \
+  && grep -q "^1 laws" "$tmp/rerun.out" || { echo "script: the rerun command (exit $code)"; cat "$tmp/rerun.out"; exit 1; }
+"$C" script --test --seed 5 -n 50 tests/script/laws.clvs | grep -q "^ok law addMod_comm (" \
+  || { echo "script: --test with options before the file"; exit 1; }
+echo "script: basic, shares run, run --native (cached) and promote as modelled; native scalars and traps; laws.clvs passes --test; a failing law's rerun command works"
 # a script over `io` (SPEC-v3 §7.1): its statements form `main(io: Io)`; interpreted, native
 # and promoted, with a root and arguments (the expected lines by hand: three.txt has 3 lines,
 # one.txt 1)

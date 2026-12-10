@@ -12,6 +12,7 @@ import Clever.Flow.Locked
 import Clever.Flow.HeapEnum
 import Clever.Flow.Coro
 import Clever.Flow.ExpandCost
+import Clever.Flow.StackLimit
 
 /-!
 # Clever.Flow.Lower — typed Core → Flow
@@ -353,6 +354,29 @@ def newLabel (pfx : String) : M String := do
   let s ← get
   set { s with labels := s.labels + 1 }
   pure s!"{pfx}{s.labels}"
+
+/-- The first source position inside `e`, in source order (Core keeps positions on the nodes
+that can trap or call): the line of an expression body or a block's tail value under `-g`. -/
+def firstPos? (e : Core.Expr) : Option Pos :=
+  Core.foldExpr (fun acc x => if acc.isSome then acc else
+    let p? : Option Pos := match x with
+      | .binary _ p .. | .call _ p .. | .index _ p .. | .sliceOp _ p .. | .unwrapFail _ p => some p
+      | _ => none
+    p?.filter (!·.isNone)) none e
+
+/-- `-g` (SPEC-v3 §6.6, §6.9): `k`, the code of an expression body or of a block's tail value
+`e`, in a block labelled with `e`'s line, as `stmt` wraps a statement, so that a trap in
+`fun f(x) = x * x` maps to its line. A tail that is a block has its own statements. `dflt`:
+the line when nothing in `e` has a position (a conversion such as `x.checkedU8()`); an
+expression body gives its function's. -/
+def atLine {α : Type} (e : Core.Expr) (k : M α) (dflt : Pos := {}) : M α := do
+  if !(← read).debugLines || e matches .block .. then return ← k
+  let p := (firstPos? e).getD dflt
+  if p.isNone then return ← k
+  let lab ← newLabel s!"line${p.line}$"
+  let (r, body) ← collectSeq k
+  emit (.block lab body)
+  pure r
 
 def bindVar (n : String) (b : Binding) : M Unit :=
   modify fun s => { s with vars := s.vars.insert n b, vcFields := s.vcFields.erase n }
@@ -2766,8 +2790,14 @@ partial def repeatInto (elem : Core.Expr) (n : Nat) (dst : Addr) (isFresh : Bool
     let agg := elem.ty.isAggregate
     let v ← if agg then do aggInto elem dst isFresh; pure none
             else scalar elem
+    -- heap elements (SPEC-v3 §2.3): every copy after the first is a second reference to
+    -- each handle of the value, so that each slot is dropped on its own
+    let hp ← isHeapRec elem.ty
+    let shareAt (a : Addr) : M Unit := do
+      if elem.ty.isHeap then emit (.call .direct [] Heap.shareFn [← need v])
+      else if hp then shareSlots a elem.ty
     -- a constant whose bytes are all equal (`[0u32; 128]`): one memset of the whole array
-    let fill : Option Nat := match v with
+    let fill : Option Nat := if elem.ty.isHeap || hp then none else match v with
       | some (.imm w k) =>
         let b := k % 256
         if !agg && w.bits % 8 == 0 && w.bytes == sz &&
@@ -2782,6 +2812,7 @@ partial def repeatInto (elem : Core.Expr) (n : Nat) (dst : Addr) (isFresh : Bool
       for k in [1:n] do
         if agg then emit (.memcpy (addOffset dst (k * sz)) dst sz)
         else storeTy elem.ty (addOffset dst (k * sz)) v
+        shareAt (addOffset dst (k * sz))
     else
       let base ← materialize dst
       let iw : W := if n < 2 ^ 32 then .w32 else .w64
@@ -2794,6 +2825,7 @@ partial def repeatInto (elem : Core.Expr) (n : Nat) (dst : Addr) (isFresh : Bool
         emit (.brIf c exit)
         let at_ : Addr := { base, index := some (.local i), scale := sz }
         if agg then emit (.memcpy at_ { base } sz) else storeTy elem.ty at_ v
+        shareAt at_
         emit (.bin i .add iw (.local i) (.imm iw 1))
         emit (.br lp)
       emit (.block exit [.loop lp body])
@@ -3139,7 +3171,7 @@ partial def stmt (s : Core.Stmt) : M Unit := do
 partial def cowBlock {α : Type} (ss : List Core.Stmt) (r : Core.Expr) (k : Core.Expr → M α) :
     M α := withHeapScope do
   ss.forM stmt
-  let v ← cowUnit r (k r)
+  let v ← atLine r (cowUnit r (k r))
   if (← read).cowOn then
     let names := ss.flatMap fun
       | .let _ n .. => [n]
@@ -3630,13 +3662,13 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
           for r in f.requires do
             for c in conjuncts r.clause do
               let _ ← assumeGhost "ghost$" c s!"ghost requires {r.text}"
-        if f.recGroup.isEmpty then cowUnit b (retE b)
+        if f.recGroup.isEmpty then atLine b (cowUnit b (retE b)) f.pos
         else
           -- SPEC-v3 §3.7: the caller's measure, compared at every call into the group
           let ms ← f.decreases.mapM fun m => do
             let v ← need (← scalar m)
             pure (← stabilize v, ← wOfTy m.ty)
-          withReader ({ · with recGroup := f.recGroup, measure := ms }) (cowUnit b (retE b))
+          withReader ({ · with recGroup := f.recGroup, measure := ms }) (atLine b (cowUnit b (retE b)) f.pos)
     | .wrapper target kind =>
       -- an export first checks the enums the host passed (SPEC-v3 §1.3)
       if exported then
@@ -3908,8 +3940,21 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     match p.heapLimit with
     | some h => { heap := h }
     | none => {}
+  -- SPEC-v3 §2.5: the real stacks are at least 8 × the abstract limit + 1 MiB
+  let limits := match p.stackLimit with
+    | some n => { limits with abstractStack := some n, stack := max limits.stack (8 * n + 1024 * 1024) }
+    | none => limits
   let m : Module := { funcs := fs.map (·.1) |>.toList, imports := imps.toList, datas, sites, limits,
                       secretFns := secretFuncs p }
+  -- SPEC-v3 §2.5: the abstract stack count through the functions that reach recursion
+  let m ← match p.stackLimit with
+    | some n =>
+      let pts : Std.HashMap String StackLimit.Point := p.stackPoints.foldl (fun h sp =>
+        h.insert sp.name { cost := sp.chain, recursive := sp.recursive,
+                           site := { pos := sp.pos, reason := .stackOverflow,
+                                     text := s!"stack limit {n} B at `{sp.name}` (chain {sp.chain} B)" } }) {}
+      StackLimit.run m n pts
+    | none => pure m
   -- SPEC-v3 §10.5: `suspend` functions become state machines run by the seeded scheduler
   let susp := (p.funcs.filter fun f => f.isSuspend && !f.isExtern).map (·.name)
   let tasks := susp.filter fun n => p.funcs.any (·.name == n ++ "$spawn")

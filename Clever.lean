@@ -10,6 +10,7 @@ import Clever.Prim.GpuHw
 import Clever.Prim
 import Clever.Syntax.Token
 import Clever.Syntax.AST
+import Clever.Syntax.Print
 import Clever.Syntax.Lexer
 import Clever.Syntax.Parser
 import Clever.Syntax.Parse.Packages
@@ -18,6 +19,7 @@ import Clever.Pkg.Resolve
 import Clever.Pkg.Load
 import Clever.Pkg.Lock
 import Clever.Pkg.Build
+import Clever.Build.Cache
 import Clever.Core.Types
 import Clever.Core.Core
 import Clever.Core.Elab
@@ -27,6 +29,8 @@ import Clever.Core.Moves
 import Clever.Core.Arenas
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
+import Clever.Core.StackCost
+import Clever.Flow.StackLimit
 import Clever.Core.Walk
 import Clever.Core.Effects
 import Clever.Core.Caps

@@ -1,6 +1,7 @@
 import Clever.Toolchain
 import Clever.Syntax.Parser
 import Clever.Syntax.Tests
+import Clever.Syntax.Print
 import Clever.Pkg.Load
 import Clever.Macro
 import Clever.Pkg.Lock
@@ -12,6 +13,7 @@ import Clever.Core.Ownership
 import Clever.Core.Moves
 import Clever.Core.Secrecy
 import Clever.Core.ParOutline
+import Clever.Core.StackCost
 import Clever.Flow.Lower
 import Clever.Flow.Legalize
 import Clever.Flow.Optimize
@@ -135,24 +137,51 @@ def libPackages : IO (List (String × System.FilePath)) := do
         unless out.any (·.1 == n) do out := out ++ [(n, e.path)]
   return out
 
+/-- The source files of a library package directory, recursively (modules are directories
+under `src/`, SPEC-v3 §8.10), sorted, so the first file that declares a name is the same on
+every machine: `(path relative to the package, module path, file)`. -/
+partial def libFiles (dir : System.FilePath) (rel : List String := []) :
+    IO (List (List String × System.FilePath)) := do
+  let es ← try dir.readDir catch _ => pure #[]
+  let es := es.qsort (fun a b => a.fileName < b.fileName)
+  let mut files := []
+  let mut dirs := []
+  for e in es do
+    if ← e.path.isDir then
+      -- at the top only `src/` holds modules; a nested package (its own clever.toml) is
+      -- not part of this one
+      if (!rel.isEmpty || e.fileName == "src") && !(← (e.path / "clever.toml").pathExists) then
+        dirs := dirs ++ [e]
+    else if e.path.extension == some "clvr" || e.path.extension == some "clv" then
+      files := files ++ [(rel ++ [e.fileName], e.path)]
+  for d in dirs do files := files ++ (← libFiles d.path (rel ++ [d.fileName]))
+  return files
+
+/-- The import that brings the public name `n` of package `pn` declared in the file at `rel`
+(relative to the package): `import pn.n` for the package's root module (a file at its top
+or directly in `src/`), `import pn.m.{n}` for module `m` (the directories under `src/`). -/
+def importSuggestion (pn n : String) (rel : List String) : String :=
+  let dirs := rel.dropLast
+  let mods := if dirs.head? == some "src" then dirs.drop 1 else dirs
+  if mods.isEmpty then s!"import {pn}.{n}" else s!"import {pn}.{".".intercalate mods}.\{{n}}"
+
 /-- `e` with a help line on each unknown name some library package declares. -/
 def withImportHelp (e : String) : IO String := do
   let ms := Diag.split e
   unless ms.any (unknownNameIn? · |>.isSome) do return e
   let pkgs ← try libPackages catch _ => pure []
-  let mut files : List (String × System.FilePath × List String) := []
+  let mut files : List (String × List String × List String) := []
   for (pn, dir) in pkgs do
-    for f in ← (try dir.readDir catch _ => pure #[]) do
-      if f.path.extension == some "clvr" || f.path.extension == some "clv" then
-        let lines := (← IO.FS.readFile f.path).splitOn "\n"
-        files := files ++ [(pn, f.path, lines)]
+    for (rel, path) in ← libFiles dir do
+      let lines := (← IO.FS.readFile path).splitOn "\n"
+      files := files ++ [(pn, rel, lines)]
   let ms := ms.map fun m =>
     match unknownNameIn? m with
     | none => m
     | some n =>
       match files.find? (fun (_, _, ls) => ls.any (declaresPublic · n)) with
-      | some (pn, path, _) =>
-        Diag.withHelp m s!"package `{pn}` declares `{n}` ({path.fileName.getD ""}): `import {pn}.{n}`, with `{pn}` in the `[deps]` of clever.toml"
+      | some (pn, rel, _) =>
+        Diag.withHelp m s!"package `{pn}` declares `{n}` ({"/".intercalate rel}): `{importSuggestion pn n rel}`, with `{pn}` in the `[deps]` of clever.toml"
       | none => m
   return Diag.join ms
 
@@ -169,23 +198,8 @@ def genFileOf (file : String) : String :=
   else if file.endsWith ".clv" then (file.dropEnd 4).toString ++ ".gen.clv"
   else file ++ ".gen.clvr"
 
-/-- `--consensus` (SPEC-v3 §5.7): the build is consensus code, as if the program (the root
-package's entry file) declared `@consensus`. Set by `main` before any command runs. -/
-initialize consensusBuild : IO.Ref Bool ← IO.mkRef false
-
-/-- The source with `@consensus` appended to the program's own text (the entry file of a
-package build), so no position in the user's text moves. -/
-def markConsensus (src : String) : String :=
-  let entry := "\n" ++ Pkg.markerPrefix ++ "entry "
-  match src.splitOn entry with
-  | [whole] => whole ++ "\n@consensus\n"
-  | before :: rest =>
-    let r := entry.intercalate rest
-    match r.splitOn ("\n" ++ Pkg.markerPrefix) with
-    | first :: later =>
-      before ++ entry ++ ("\n" ++ Pkg.markerPrefix).intercalate ((first ++ "\n@consensus") :: later)
-    | [] => src
-  | [] => src
+/-- `--consensus` (SPEC-v3 §5.7): `Pkg.consensusBuild`, which every load reads. -/
+abbrev consensusBuild : IO.Ref Bool := Pkg.consensusBuild
 
 /-- The programs `loadSource` read in this process, when `loadMemoOn` is set (by `main`, for
 the one-shot compile commands `clever c` and `clever wasm`; never for `clever lsp`, which
@@ -206,8 +220,8 @@ def loadSource (file : String) : IO String := do
   loadMemo.modify ((key, src) :: ·)
   return src
 where loadSourceUncached (file : String) : IO String := do
+  -- marked as consensus code there when the build is (`--consensus`, `[build] consensus`)
   let src ← Pkg.loadSource file
-  let src := if ← consensusBuild.get then markConsensus src else src
   if Pkg.isCombined src then
     -- package builds do not run macros yet (SPEC-v3 §7.9)
     return src
@@ -324,10 +338,21 @@ def withPrelude (prog : Syntax.Program) (src : String)
         want := want ++ [m]
   -- the helpers of each `Map<K, V>` / `Set<K>` the program names (SPEC-v3 §2.2)
   let mut maps : List Syntax.Decl := []
-  for (k, v) in Core.MapGen.instancesOf userToks own do
+  -- the types of the program with an `Ord` impl (derived or written): keys of ordered maps
+  let ordered := prog.decls.filterMap fun d => match d with
+    | .data dd => if dd.derives.any (·.2 == "Ord") then some dd.name else none
+    | .enum ed => if ed.derives.any (·.2 == "Ord") then some ed.name else none
+    | .impl i => match i.trait, i.head with
+      | "Ord", .named _ n => some n
+      | _, _ => none
+    | _ => none
+  for (k, v) in Core.MapGen.instancesOf userToks own ordered do
     -- a wide map (SPEC-v3 §2.13): its record and helpers over the tree of `Map<K, U64>`
     let src := match v with
-      | some w => if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
+      | some w =>
+        if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
+        else if w.startsWith "ord:" then Core.MapGen.ordSource k (some (w.drop 4).toString)
+        else if w == "ordset:" then Core.MapGen.ordSource k none
         else Core.MapGen.source k v
       | none => Core.MapGen.source k v
     let p ← (Syntax.Parser.parseProgram src).mapError
@@ -343,12 +368,12 @@ def ordPrelude : String := include_str "Prelude/ord.clvr"
 
 /-- The text of `Clever/Prelude/ord_text.clvr`: `Eq` and `Ord` of `String` and `Bytes` (SPEC-v3
 §2.13), their laws proven by `clever_text_laws`. (`include_str` is not a tracked input: edit
-this comment with the file, rev 2.) -/
+this comment with the file, rev 3.) -/
 def ordTextPrelude : String := include_str "Prelude/ord_text.clvr"
 
-/-- `prog` with `Clever/Prelude/ord.clvr` appended when it names `Eq`, `Ord` or `Ordering` or
-derives a trait, and declares none of the three itself; a program that does neither is
-unchanged. -/
+/-- `prog` with `Clever/Prelude/ord.clvr` and `Clever/Prelude/ord_text.clvr` appended when it
+names `Eq`, `Ord` or `Ordering` or derives a trait, and declares none of the three itself; a
+program that does neither is unchanged. -/
 def withOrdPrelude (prog : Syntax.Program) (src : String)
     (toks? : Option (Array Syntax.Token) := none) (ids? : Option (Std.HashSet String) := none) :
     Except String Syntax.Program := do
@@ -363,19 +388,14 @@ def withOrdPrelude (prog : Syntax.Program) (src : String)
     | none => Syntax.Lexer.tokenize src
   unless derives || mentions ids? userToks names do return prog
   let pre ← (Syntax.Parser.parseProgram ordPrelude).mapError (s!"Clever/Prelude/ord.clvr:" ++ ·)
-  -- `Eq`/`Ord` of `String` and `Bytes` for a program that names one as a type argument
-  -- (SPEC-v3 §2.13: `Buf<String>` sorts); others are unchanged
-  let textArg := (List.range userToks.size).any fun i =>
-    (userToks[i]?.map (·.tok)) == some .lt &&
-      ((userToks[i + 1]?.map (·.tok)) == some (.ident "String") ||
-       (userToks[i + 1]?.map (·.tok)) == some (.ident "Bytes"))
-  let text ← if textArg then
-      (Syntax.Parser.parseProgram ordTextPrelude).mapError (s!"Clever/Prelude/ord_text.clvr:" ++ ·)
-    else pure { decls := [] }
+  -- `Eq`/`Ord` of `String` and `Bytes` (SPEC-v3 §3.4 builtin impls, §2.13: `Buf<String>`
+  -- sorts) with the rest: whether a program has them must not depend on how its text names
+  -- the types (an inferred `same(a, b)` with `a: String` names none)
+  let text ← (Syntax.Parser.parseProgram ordTextPrelude).mapError (s!"Clever/Prelude/ord_text.clvr:" ++ ·)
   return { prog with decls := prog.decls ++ pre.decls ++ text.decls }
 
-/-- The text of `Clever/Prelude/show.clvr`: `Show` and its impls for integers and `Bool`
-(SPEC-v3 §3.4, §3.6). (rev 2) -/
+/-- The text of `Clever/Prelude/show.clvr`: `Show` and its impls for integers, `Bool`,
+`String` and `Bytes` (SPEC-v3 §3.4, §3.6; arrays: `Core.Elab.ensureArrayImpl`). (rev 3) -/
 def showPrelude : String := include_str "Prelude/show.clvr"
 
 /-- `prog` with `Clever/Prelude/show.clvr` appended when it names `Show` (a derive does) and
@@ -536,7 +556,7 @@ def parse (src : String) : Except String Syntax.Program := do
 module is lowered, optimized, scheduled and legalized like the C path; each kernel module is optimized
 the same way and legalized by `Legalize.legalizeWasmC` (64-bit values, `U128` split). -/
 def buildMetal (core : Core.Program) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) :
+    (proven : List (String × Nat × String) := []) (allowF64 : Bool := false) :
     Except String (Flow.Module × List (Flow.GpuKernel.Kernel × String)) := do
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
@@ -551,7 +571,7 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let km := if optimize then Flow.CopySplit.run km true else km
     let km ← Flow.Legalize.legalizeWasmC km
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
-    pure (k, ← Backend.Metal.emitMSL k km)
+    pure (k, ← Backend.Metal.emitMSL k km allowF64)
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/
@@ -658,6 +678,14 @@ def checkLayoutAttrs (core : Core.Program) : Except String Unit := do
     let p := ((f.body.map Core.Recursion.callsOf).getD []).find? (·.1 == callee) |>.map (·.2)
     throw ((p.getD f.pos).errorAt s!"`@musttail fun {f.name}`: the call of `{callee}` is not a tail call: {b.why}")
 
+/-- The GPU backend a command builds for. The frontend checks every `par(gpu) for` and
+`kernel fun` against the kernel profile on every target; the F64 rule is per backend (SPEC-v3
+§5.7): Metal has no `double`, so on `metal` (every command but `clever cuda` and `clever wgsl`)
+F64 is a compile error; CUDA has `double`; WGSL rejects F64 with its own message. -/
+inductive GpuBackend where
+  | metal | cuda | wgsl
+  deriving BEq, Repr, Inhabited
+
 /-- The checks of `frontend` after parsing, as named stages in any monad: `stage name act`
 runs one step (`CLEVER_BUILD_TIMING=1` times each, `Pkg.Build`); `checkAstWith` is this in
 `Except`. `index` turns on the position index (SPEC-v3 §7.6) and `script` script mode (§7.1).
@@ -666,7 +694,8 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (stage : {α : Type} → String → (Unit → Except String α) → m α)
     (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false)
-    (check : Option (String → (Unit → Except String Unit) → m Unit) := none) :
+    (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
+    (gpu : GpuBackend := .metal) :
     m (Core.Program × Array Core.Index.Entry) := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
@@ -689,18 +718,20 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let core ← stage "secrecy" fun _ => Core.Secrecy.check core
   let beforeOutline := core
   let core ← stage "par-outline" fun _ => Core.ParOutline.run core
+  -- SPEC-v3 §2.5: the stack check points of `@limits(stack = ..)`, on the outlined program
+  let core ← stage "stack" fun _ => Core.StackCost.run core
   check "ownership" fun _ => Core.Ownership.checkProgram core
   check "moves" fun _ => Core.Moves.checkProgram core
   check "layout-attrs" fun _ => checkLayoutAttrs core
   check "gpu+kernel" fun _ => do
     if Flow.GpuKernel.programHasGpu core then
-      let (_, ks) ← buildMetal core
+      let (_, ks) ← buildMetal core (allowF64 := gpu != .metal)
       for (k, _) in ks do Flow.GpuWarp.check k
     -- SPEC-v3 §5.2: a `kernel fun` satisfies the profile at its declaration
     if core.funcs.any (·.isKernel) then
       let (m, _) ← Flow.Lower.lowerProgramWith core false false false []
       for f in core.funcs do
-        if f.isKernel then Backend.Metal.checkKernelFun m f
+        if f.isKernel then Backend.Metal.checkKernelFun m f (metal := gpu == .metal)
   check "proofs+lemma-graph" fun _ => do
     -- SPEC-v3 §9.3: a `proof by` text is a Clever proof unless it starts with `lean:`
     for l in core.laws do
@@ -721,13 +752,15 @@ def checkAstStaged {m : Type → Type} [Monad m]
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
-    (hostCaps : Bool := false) (seqPar : Bool := false) :
+    (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal) :
     Except String (Core.Program × Array Core.Index.Entry) :=
   checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
+    (gpu := gpu)
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core. -/
-def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) : Except String Core.Program :=
-  (·.1) <$> checkAstWith ast false none hostCaps
+def checkAst (ast : Syntax.Program) (hostCaps : Bool := false) (gpu : GpuBackend := .metal) :
+    Except String Core.Program :=
+  (·.1) <$> checkAstWith ast false none hostCaps (gpu := gpu)
 
 /-- `frontend`, also returning the position index of the elaboration when `index` is set
 (SPEC-v3 §7.6; `clever lsp`). -/
@@ -764,11 +797,31 @@ def sealPackages (src : String) (core : Core.Program) (r? : Option Pkg.Resolved 
 /-- Source → checked Core: parse, elaborate, `Secrecy.check` (SPEC-v1 §9), `ParOutline.run`
 (§10), ownership check, in that order (§2 F5). A program with a `par(gpu) for` must also
 compile for Metal, on every target: a body outside the kernel profile is a compile error
-(§10.5), not something only `clever metal` finds. -/
-def frontend (src : String) (hostCaps : Bool := false) : Except String Core.Program :=
+(§10.5), not something only `clever metal` finds. `gpu` is the GPU backend the command
+builds for (`GpuBackend`): only the F64 rule depends on it. -/
+def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .metal) :
+    Except String Core.Program :=
   (do
     let (ast, r?) ← parseResolved src
-    sealPackages src (← checkAst ast hostCaps) r?).mapError (Pkg.relocate src)
+    sealPackages src (← checkAst ast hostCaps gpu) r?).mapError (Pkg.relocate src)
+
+/-- `clever c --check-stack` (SPEC-v3 §2.5): the stack check points of the program with their
+frame and chain costs, and whether every export's chain is within `@limits(stack = ..)`. The
+program is checked without its stack limit, so an export above it is reported, not an error. -/
+def stackReport (src : String) : Except String (List String × Bool) :=
+  (do
+    let (ast, r?) ← parseResolved src
+    let mut limit : Option Nat := none
+    for d in ast.decls do
+      if let Syntax.Decl.limits p _ (some n) := d then
+        unless 0 < n && n ≤ Core.StackPoint.maxLimit do
+          throw (p.errorAt s!"the stack limit must be at least 1 B and at most 1 MiB, got {n} B")
+        limit := some n
+    let ast := { ast with decls := ast.decls.map fun d => match d with
+      | Syntax.Decl.limits p h _ => Syntax.Decl.limits p h none
+      | d => d }
+    let core ← sealPackages src (← checkAst ast) r?
+    Core.StackCost.report core limit).mapError (Pkg.relocate src)
 
 /-- A compiled module with what the trust report needs (SPEC-v1 §12): the assumptions
 Lower emitted, the proven `ensures` conjuncts it could not use, and every trap site the
@@ -1124,7 +1177,7 @@ optimizer's options (its translation validator's mode: `clever cuda --tv`, `$CLE
 def compileCuda (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
-  let core ← frontend src
+  let core ← frontend src (gpu := .cuda)
   let (host, ks) ← buildCuda core optimize proven opts
   let c ← Backend.C.emitC host
   pure (if ks.isEmpty then c else c ++ Backend.Cuda.emitStubs ks ++ "\n")
@@ -1134,7 +1187,7 @@ standalone `kernel fun` in `src`. -/
 def compileCU (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
-  let core ← frontend src
+  let core ← frontend src (gpu := .cuda)
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
     (if optimize then proven else [])
@@ -1158,13 +1211,52 @@ def compileCU (src : String) (optimize : Bool := true)
       kfs := kfs ++ [(core, cf, km)]
   Backend.Cuda.emitCUModule ks kfs
 
+/-- `clever expand --derive F` (SPEC-v3 §3.6): the impls (and helper functions) that the
+`@derive(...)` attributes of the program's own types generate, as Clever text
+(`Syntax.Print`). The program is checked first, so a program that does not compile prints its
+errors instead. -/
+def expandDerive (src : String) : Except String String := do
+  let _ ← frontend src
+  let (ast, _) ← parseResolved src
+  -- as `Core.Elab` sees the declarations when it derives (module instances expanded, member
+  -- and capability classes desugared)
+  let ast ← Core.Instantiate.run ast
+  let ast ← Core.Caps.desugar ast
+  let ast ← Core.Actors.desugar ast
+  let own (d : Syntax.Decl) : Bool := match d with
+    | .data dd => dd.derivedProofs.role == .own
+    | .enum ed => ed.derivedProofs.role == .own
+    | _ => false
+  let groups := (← Core.Derive.derivedDecls ast).filter (own ·.1)
+  let header :=
+    "// The impls `@derive(...)` generates (SPEC-v3 §3.6), as the compiler adds them after each\n" ++
+    "// type. Names with `$` are the compiler's own (kept apart from the program's names); they\n" ++
+    "// cannot be written in source.\n"
+  if groups.isEmpty then return header ++ "// (no type of this file derives a trait)\n"
+  let parts := groups.map fun (d, gen) =>
+    let (what, derives) := match d with
+      | .data dd => (if dd.isValue then s!"value class {dd.name}" else s!"data {dd.name}", dd.derives)
+      | .enum ed => (s!"enum {ed.name}", ed.derives)
+      | d => (d.name, [])
+    s!"// @derive({", ".intercalate (derives.map (·.2))}) on {what}\n" ++
+      "\n\n".intercalate (gen.map Syntax.Print.decl) ++ "\n"
+  return header ++ "\n" ++ "\n".intercalate parts
+
 /-- `clever js` (SPEC-v3 §11.2): Core → Flow optimized as on the wasm path, legalized for
 `w32` (32-bit limbs), printed as an ES module (`Backend.Js.emitJs`). -/
 def compileJs (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (opts : Flow.Optimize.Options := {}) :
     Except String String := do
   let core ← frontend src
+  -- the JS target has no world (SPEC-v3 §11.7: the typed API and `node f.mjs FN ARGS`), so
+  -- the entry `main(io: Io)` (§4.5) is not built for it: a program that is only that entry
+  -- is refused, and the script mode of one with exports says so for `main`
+  let ioMain := core.findFunc? "clever_main"
+  if let some f := ioMain then
+    unless core.funcs.any (fun g => g.isExport && g.name != "clever_main") do
+      throw (f.pos.errorAt "`clever js` cannot build `main(io: Io)`: a JS module has no world to run it with, only its exports (SPEC-v3 §4.5, §11.7); use `clever run F main` or `clever c F --exe`")
   Backend.Js.emitJs (← toFlow core .w32 optimize proven opts) (Backend.Js.apiSigs core)
+    ioMain.isSome
 
 /-! ### Source maps for `clever js -g` (SPEC-v3 §6.6) -/
 
@@ -1256,7 +1348,7 @@ def buildWGSL (core : Core.Program) (optimize : Bool := true)
 WebGPU WGSL 1.0 (32-bit limbs). -/
 def compileWGSL (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) : Except String String := do
-  let core ← frontend src
+  let core ← frontend src (gpu := .wgsl)
   let wks ← buildWGSL core optimize proven
   Backend.WGSL.emitWGSLKernels wks
 
@@ -1530,6 +1622,12 @@ def prepareRun (src : String) (fn : String) (args : List String) (t : Target := 
 reference with `--interp=spec`). -/
 def runPrepared (engine : Flow.InterpFast.Engine) (core : Core.Program) (m : Flow.Module)
     (fn : String) (vals : List Value) : Except String Flow.Interp.RunResult := do
+  -- SPEC-v3 §2.5: a function below a stack check point takes the caller's stack count
+  if core.stackLimit.isSome then
+    if let some f := m.findFunc? fn then
+      if f.export_.isNone && f.params.getLast?.any (fun p =>
+          (f.findLocal? p).any (·.name == Flow.StackLimit.paramName)) then
+        throw s!"`{fn}` takes the caller's stack count of `@limits(stack = ..)` (SPEC-v3 §2.5); run an `export` that calls it"
   let r ← Flow.InterpFast.runFunction engine core m fn vals
   -- a `String` result is rendered as a string (SPEC-v3 §0.8 F7)
   match (core.findFunc? fn).bind (·.hostSig) with

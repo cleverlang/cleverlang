@@ -18,7 +18,9 @@ process prints why and exits with status 70.
 
 * **macOS** (`__APPLE__`): a Seatbelt profile, applied with `sandbox_init(profile, 0, &err)`:
   `(deny default)`; with `Fs`, read and write under the real path of the run's `Fs` root
-  (`$CLEVER_ROOT`, default `.`: the directory `runtime/clever_io.c` confines `Fs` to); with
+  (`$CLEVER_ROOT`, default `.`: the directory `runtime/clever_io.c` confines `Fs` to), whose
+  descriptor the runtime opens before `sandbox_init` (as Landlock is given a descriptor), so a
+  root reached through a symlink (`/tmp`, `$TMPDIR`) works; with
   `Net`, `network*` and what name resolution reads. Nothing else: no other file, no
   `process-fork` or `process-exec` (Clever has no capability that starts a process), no
   `network*` without `Net`. Measured on macOS 27.3 (tests/sandbox/run.sh): `open` outside the
@@ -148,6 +150,10 @@ def installLines (c : Caps) (net : Option Core.NetPolicy := none) : List String 
   "    clv_sb_add(\"(allow file-read* file-write* (subpath \\\"\");",
   "    clv_sb_add(real);",
   "    clv_sb_add(\"\\\"))\");",
+  "    /* the runtime's root descriptor is opened now, by the path as given: under (deny default)",
+  "       a root reached through a symlink (/tmp, $TMPDIR) cannot be resolved any more, and every",
+  "       Fs operation would fail. Later operations are openat() beneath this descriptor. */",
+  "    if (clv_fs_init_root() != 0) clv_sandbox_fail(\"cannot open the Fs root\", r);",
   "  }",
   "#endif",
   "#if CLV_SB_NET",

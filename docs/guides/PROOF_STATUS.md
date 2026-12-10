@@ -352,7 +352,7 @@ Summary (laws in the module; the prelude's `Eq`/`Ord` laws and loop invariants n
 | module | laws | kernel | Lean | tested | before 2026-11-17 |
 |---|---|---|---|---|---|
 | `hash.clvr` | 11 | 9 | 2 | 0 | the same |
-| `hashmap.clvr` | 18 (+5 in `tests/cases/std_hashmap.clvr`) | 16 | 2 | 5 | 16 kernel, of which 3 checked the wrong table |
+| `hashmap.clvr` | 33 (+5 in `tests/cases/std_hashmap.clvr`) | 30 | 2 | 6 | 16 kernel, of which 3 checked the wrong table |
 | `collections.clvr` | 17 | 2 | 0 | 15 | 4 tested |
 | `strings.clvr` | 43 | 14 | 0 | 29 | 2 kernel, 9 tested |
 | `base64.clvr` | 5 | 2 | 0 | 3 | 3 tested |
@@ -384,7 +384,11 @@ correctness needs; SipHash's pseudorandomness (a cryptographic assumption, not a
 
 | law | status | statement | method |
 |---|---|---|---|
-| `match_byte_spec`, `match_empty_spec`, `match_empty_or_deleted_spec`, `match_full_spec` | **kernel** | each SWAR group match equals its bytewise specification (`match_empty_spec` for words of valid control bytes) | `bv` |
+| `match_byte_spec`, `match_empty_spec`, `match_empty_or_deleted_spec`, `match_full_spec` | **kernel** | each SWAR word match equals its bytewise specification (`match_empty_spec` for words of valid control bytes) | `bv` |
+| `group_match_byte_bits`, `_empty_bits`, `_free_bits`, `_full_bits`, `group_match_byte_spec`, `_empty_spec`, `_free_spec`, `_full_spec` | **kernel** | each 16-slot group match (reference, two words) sets only slot bits 4k+3, and slot k's bit exactly when its control byte `ctrlPos(k)` qualifies (`_empty_spec` for valid control bytes) | `bv`, per slot (`k` a variable) |
+| `ctrl_pos_group`, `ctrl_pos_distinct`, `lowest_slot_first`, `ctrl_byte_read` | **kernel** | `ctrlPos` stays in the group and is injective; `lowestSlot` is the first set slot; `ctrlByte` reads byte j | `bv` |
+| `tri_distinct_pow2`, `tri_distinct_pow2_18` | **kernel** | the triangular probe offsets are distinct modulo 2^k for k ≤ 16 / k ≤ 18 | `bv` |
+| `group_native_ref` | tested | the `@native` `Vec<U8, 16>` group matches equal the reference | `clever test` |
 | `hash_tag_full`, `hash_split`, `hash_group_range`, `hash_group_tag_free` | **kernel** | H2 is a full control byte; H2 and the low 57 bits give the hash back; H1 is in the table and independent of the tag for up to 2^57 groups | `bv` |
 | `set_ctrl_byte` | **kernel** | writing a control byte changes that byte only | `bv` |
 | `probe_covers_1`, `_2`, `_4`, `_8`, `_16`, `_32` | **kernel** | `probeNext` visits every group of a table of 1 .. 32 groups in that many steps, from every first group | `decide` (evaluation) |

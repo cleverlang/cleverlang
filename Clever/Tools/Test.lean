@@ -219,8 +219,11 @@ def Harness.testLaw (h : Harness) (c : LawCase) (n seed : Nat) : LawResult := Id
 def Harness.testAll (h : Harness) (n seed : Nat) (only : Option String := none) : List LawResult :=
   (h.cases.filter fun c => only.all (· == c.name)).map (h.testLaw · n seed)
 
-/-- The report lines of one law (SPEC-v1 §11.1). -/
-def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) : List String :=
+/-- The report lines of one law (SPEC-v1 §11.1). `cmd` is the command whose rerun line is
+printed: `clever test`, or `clever script --test` for a script (`clever test` does not
+elaborate a `.clvs`). -/
+def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) (cmd : String := "clever test") :
+    List String :=
   match r.status with
   | "ok" =>
     [if r.kind == "ensures" && r.accepted != r.inputs then
@@ -228,7 +231,7 @@ def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) : List String
      else s!"ok law {r.name} ({r.inputs} inputs)"]
   | "fail" =>
     [s!"FAIL law {r.name}: {r.why}"] ++ r.cex.map (fun (x, v) => s!"  {x} = {v.render}") ++
-    [s!"  rerun: clever test {file} --law {r.name} --seed {seed} --n {n}"]
+    [s!"  rerun: {cmd} {file} --law {r.name} --seed {seed} --n {n}"]
   | "untested" => [s!"untested law {r.name}: {r.why}"]
   | _ => [s!"error law {r.name}: {r.why}"]
 
@@ -280,44 +283,62 @@ def Harness.runTest (h : Harness) (src : String) (t : Syntax.Tests.TestCase) (n 
   let inputs := if f.params.isEmpty then [[]] else h.gen.inputs (f.params.map (·.ty)) n seed
   let shownArgs (args : List Value) : List String :=
     (f.params.zip args).map fun (q, a) => s!"  {q.name} = {a.render}"
-  let mut ran := 0
-  for args0 in inputs do
+  -- the two sides of a check, as its probe returns them: a pair of scalars is a `tuple`, a
+  -- pair with an aggregate (record, array, enum) the record `Tuple$2<..>` (SPEC-v3 §8.11:
+  -- both values are printed, whatever their type)
+  let sidesOf (v : Value) : Option (Value × Value) := match v with
+    | .tuple [a, b] => some (a, b)
+    | .record r [a, b] => if r.startsWith (Core.Ty.tupleRecName 2 ++ "<") then some (a, b) else none
+    | _ => none
+  -- one input (as generated): `none` if the test passes on it, else its result
+  let runOne (args0 : List Value) : Option TestResult := Id.run do
     let args := (f.params.zip args0).map fun (q, x) => fitTo env q.ty x
-    ran := ran + 1
     match h.call t.fn args with
-    | .error e => return { base with status := "error", inputs := ran, lines := [e] }
+    | .error e => return some { base with status := "error", lines := [e] }
     | .ok r =>
       match r.outcome with
       | .error reason =>
-        return { base with status := "fail", inputs := ran,
-                           lines := [placeOf src t.pos s!"the test traps ({reason})"] ++ shownArgs args }
+        return some { base with status := "fail",
+                                lines := [placeOf src t.pos s!"the test traps ({reason})"] ++ shownArgs args }
       | .ok (.uint _ 0) => pure ()
       | .ok (.uint _ code) =>
         let c := (t.checks.find? (·.code == code)).getD default
         let mut ls := [placeOf src c.pos s!"{c.kind} failed"]
         if let some pr := c.probe then
-          match h.call pr args with
-          | .ok { outcome := .ok (.tuple [a, b]), .. } =>
-            ls := ls ++ (if c.kind == "checkEq" then [s!"  got  {a.render}", s!"  want {b.render}"]
-              else [s!"  left  {a.render}", s!"  right {b.render}"])
-          | _ => pure ()
-        return { base with status := "fail", inputs := ran, lines := ls ++ shownArgs args }
-      | .ok v => return { base with status := "error", inputs := ran, lines := [s!"the test returned {v.render} (a compiler bug)"] }
+          if let .ok { outcome := .ok v, .. } := h.call pr args then
+            if let some (a, b) := sidesOf v then
+              ls := ls ++ (if c.kind == "checkEq" then [s!"  got  {a.render}", s!"  want {b.render}"]
+                else [s!"  left  {a.render}", s!"  right {b.render}"])
+        return some { base with status := "fail", lines := ls ++ shownArgs args }
+      | .ok v => return some { base with status := "error", lines := [s!"the test returned {v.render} (a compiler bug)"] }
     -- each `checkTrap`: its probe must trap
     for c in t.checks.filter (·.kind == "checkTrap") do
       let some pr := c.probe | continue
       match h.call pr args with
-      | .error e => return { base with status := "error", inputs := ran, lines := [e] }
+      | .error e => return some { base with status := "error", lines := [e] }
       | .ok r =>
         match r.outcome with
         | .error reason =>
           if let some want := c.reason then
             unless (toString reason).contains want do
               let ls := [placeOf src c.pos s!"checkTrap: it trapped with `{reason}`, not `{want}`"] ++ shownArgs args
-              return { base with status := "fail", inputs := ran, lines := ls }
+              return some { base with status := "fail", lines := ls }
         | .ok v =>
           let ls := [placeOf src c.pos s!"checkTrap: the expression did not trap (it gave {v.render})"] ++ shownArgs args
-          return { base with status := "fail", inputs := ran, lines := ls }
+          return some { base with status := "fail", lines := ls }
+    return none
+  let mut ran := 0
+  for args0 in inputs do
+    ran := ran + 1
+    match runOne args0 with
+    | none => pure ()
+    | some r =>
+      if r.status != "fail" || f.params.isEmpty then return { r with inputs := ran }
+      -- SPEC-v3 §8.11: a test with parameters runs like a law, so its failing input is
+      -- shrunk as a law's is (§7.2: integers toward 0 and the edges)
+      let bad (a : List Value) : Bool := (runOne a).any (·.status == "fail")
+      let small := shrink bad args0
+      return { ((runOne small).getD r) with inputs := ran }
   return { base with inputs := ran }
 
 /-- The laws `clever prove` proved for exactly this source: the proven entries of the

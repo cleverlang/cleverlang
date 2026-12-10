@@ -63,6 +63,17 @@ def sizeOf? : String → Option Nat
   | "U64" => some 8
   | _ => none
 
+/-- Byte size of a scalar key type (the tree's key slot): the value types of `sizeOf?`, and
+the signed integers, stored with the sign bit flipped (`I32` `x` as the `U32`
+`x.truncU32() ^ 2^31`), so the unsigned order of a slot is the signed order of its key and
+the all-ones pad is above every key. `none` for any other key. -/
+def keySizeOf? : String → Option Nat
+  | "I8" => some 1
+  | "I16" => some 2
+  | "I32" => some 4
+  | "I64" => some 8
+  | k => sizeOf? k
+
 /-- The prefix of the helpers of `Map<K, V>` (`v = none`: `Set<K>`). -/
 def prefixOf (k : String) (v : Option String) : String :=
   match v with
@@ -112,15 +123,29 @@ def wideRec (k v : String) : String := widePrefix k v ++ "R"
 `Map<String,U64>`), the form `wide*` names are made from. -/
 def tyText (t : Clever.Core.Ty) : String := String.join ((toString t).splitOn " ")
 
+/-- Is `k` a key of an *ordered* map (SPEC-v3 §2.2): a record or enum of the program with an
+`Ord` impl, derived or written, which the tree's key slots cannot hold? -/
+def ordKey (k : String) : Bool := (keySizeOf? k).isNone && k != "Bytes" && k != "String"
+
+/-- The prefix of the helpers of an ordered `Map<k, v>` (`v = none`: `Set<k>`) and the name
+of its record. -/
+def ordPrefix (k : String) (v : Option String) : String :=
+  match v with
+  | some v => s!"clvMapO_{mangle k}_{mangle v}_"
+  | none => s!"clvSetO_{mangle k}_"
+def ordRec (k : String) (v : Option String) : String := ordPrefix k v ++ "R"
+
 /-- The helper prefix and entry size of a map or set type (Elab's `std$Map` / `std$Set`). -/
 def info? : Clever.Core.Ty → Option (String × Nat)
   | .adt "std$Map" [k, v] =>
-    let ks := (sizeOf? (toString k)).getD 0
+    if ordKey (tyText k) then some (ordPrefix (tyText k) (some (tyText v)), 0) else
+    let ks := (keySizeOf? (toString k)).getD 0
     let vs := (sizeOf? (toString v)).getD 0
     if wide (tyText v) then some (widePrefix (toString k) (tyText v), ks + 8)
     else some (prefixOf (toString k) (some (toString v)), ks + vs)
   | .adt "std$Set" [k] =>
-    some (prefixOf (toString k) none, (sizeOf? (toString k)).getD 0)
+    if ordKey (tyText k) then some (ordPrefix (tyText k) none, 0) else
+    some (prefixOf (toString k) none, (keySizeOf? (toString k)).getD 0)
   | _ => none
 
 /-- Is `k` a byte-string key type (`Bytes`, `String`)? -/
@@ -613,7 +638,7 @@ def padFun (ks : Nat) : String :=
 
 /-- Key helpers for a scalar key type `k` (raw bits in a `U64`). -/
 def scalarKeys (k : String) : String :=
-  let ks := (sizeOf? k).getD 8
+  let ks := (keySizeOf? k).getD 8
   let raw := match ks with
     | 1 => "m[at].toU64()"
     | 8 => "m.loadLe64(at)"
@@ -622,13 +647,19 @@ def scalarKeys (k : String) : String :=
     | 1 => "m[at] = x.truncU8()"
     | 8 => "m.storeLe64(at, x)"
     | n => s!"m.storeLe{n * 8}(at, x.truncU{n * 8}())"
+  -- a signed key's bits with the sign bit flipped (`keySizeOf?`)
+  let sign := s!"{2 ^ (ks * 8 - 1)}u{ks * 8}"
   let dec := match k with
     | "Bool" => "x != 0u64"
     | "U64" => "x"
+    | "I64" => s!"(x ^ {sign}).truncI64()"
+    | "I8" | "I16" | "I32" => s!"(x.truncU{ks * 8}() ^ {sign}).trunc{k}()"
     | _ => s!"x.trunc{k}()"
   let enc := match k with
     | "Bool" => "if (k) { 1u64 } else { 0u64 }"
     | "U64" => "k"
+    | "I64" => s!"k.truncU64() ^ {sign}"
+    | "I8" | "I16" | "I32" => s!"(k.truncU{ks * 8}() ^ {sign}).toU64()"
     | _ => "k.toU64()"
   "\n// the first slot of leaf `nd` whose key is not below `k`\n" ++ nodeSearch "lb" "<" ks ++
   "\n// the child of internal node `nd` for `k`: the number of separators not above `k`\n" ++
@@ -942,7 +973,7 @@ fun @P@update(m: &mut Buf<U8>, k: "# ++ (if kp == "&Bytes" then "&Buf<U8>" else 
 /-- The Clever source of the helpers of `Map<k, v>` (`v = none`: `Set<k>`). -/
 def source (k : String) (v : Option String) : String :=
   let bytes := byteKey k
-  let ks := if bytes then 8 else (sizeOf? k).getD 8
+  let ks := if bytes then 8 else (keySizeOf? k).getD 8
   let vs := (v.bind sizeOf?).getD 0
   let moff := 16 + (cap + 1) * 8
   let kend := if bytes then moff + (cap + 1) * 8 else 16 + (cap + 1) * ks
@@ -1055,6 +1086,149 @@ fun @P@update(m: &mut @R@, k: @KU@, g: (&mut @V@) -> Unit): Bool {
 }
 "#
 
+/-- The Clever source of the helpers of an ordered `Map<k, v>` (`v = none`: `Set<k>`): the
+keys of a record or enum with an `Ord` impl, kept sorted in a `Buf<k>` (and the values at
+the same indices in a `Buf<v>`), searched by binary search through `compare` (SPEC-v3 §2.2).
+So the order is exactly the impl's, which is why these keys are not encoded into the
+tree's bytes: a written `Ord` need not be lexicographic. Lookup is O(log n) comparisons;
+insertion and removal move O(n) elements (by `swap` and `removeAt`, no reference counting).
+Moves, drops, `share()` and copy-on-write are those of the record of buffers; a lookup
+borrows its key, `set` and `add` take theirs. A cursor (for iteration) is an index plus 1,
+0 at the end, as the tree's. -/
+def ordSource (k : String) (v : Option String) : String :=
+  let P := ordPrefix k v
+  let R := ordRec k v
+  let common := r#"
+// the first index whose key is not below `x`
+fun @P@lb(m: &@R@, x: &@K@): U64 {
+  var lo = 0u64
+  var hi = m.k.len
+  while (lo < hi) decreases (hi - lo) {
+    val mid = lo + (hi - lo) / 2u64
+    if (orderingIs(m.k[mid].compare(x), 0u8)) { lo = mid + 1u64 } else { hi = mid }
+  }
+  lo
+}
+
+// the index of `x` plus 1, 0 if it is not there
+fun @P@at(m: &@R@, x: &@K@): U64 {
+  val i = @P@lb(m, x)
+  if (i < m.k.len) {
+    if (orderingIs(m.k[i].compare(x), 1u8)) { return i + 1u64 }
+  }
+  0u64
+}
+
+fun @P@len(m: &@R@): U64 = m.k.len
+fun @P@has(m: &@R@, x: &@K@): Bool = @P@at(m, x) != 0u64
+fun @P@first(m: &@R@): @K@? = if (m.k.len == 0u64) { null } else { Some(m.k[0u64].share()) }
+fun @P@last(m: &@R@): @K@? = if (m.k.len == 0u64) { null } else { Some(m.k[m.k.len - 1u64].share()) }
+fun @P@cur0(m: &@R@): U64 = if (m.k.len == 0u64) { 0u64 } else { 1u64 }
+fun @P@next(m: &@R@, c: U64): U64 = if (c >= m.k.len) { 0u64 } else { c + 1u64 }
+fun @P@key(m: &@R@, c: U64): @K@ = m.k[c - 1u64].share()
+
+// the cursor of the first key not below `x`
+// move element `i` of `b` to its end by swaps (moves: no reference count changes), so
+// `pop()` takes it out
+fun <T> @P@toEnd(b: &mut Buf<T>, i: U64) {
+  var j = i
+  while (j + 1u64 < b.len) decreases (b.len - j) {
+    b.swap(j, j + 1u64)
+    j = j + 1u64
+  }
+}
+
+// move the last element of `b` down to index `i` by swaps
+fun <T> @P@sink(b: &mut Buf<T>, i: U64) {
+  var j = b.len - 1u64
+  while (j > i) decreases (j) {
+    b.swap(j - 1u64, j)
+    j = j - 1u64
+  }
+}
+
+fun @P@seekC(m: &@R@, x: &@K@): U64 {
+  val i = @P@lb(m, x)
+  if (i >= m.k.len) { 0u64 } else { i + 1u64 }
+}
+
+// the cursors of `lo` and `hi` (both of `lo` when `hi < lo`: an empty range)
+fun @P@span(m: &@R@, lo: &@K@, hi: &@K@): (U64, U64) {
+  val a = @P@seekC(m, lo)
+  if (orderingIs(hi.compare(lo), 0u8)) { (a, a) } else { (a, @P@seekC(m, hi)) }
+}
+"#
+  let body := match v with
+    | some _ => r#"
+data @R@(val k: Buf<@K@>, val v: Buf<@V@>)
+"# ++ common ++ r#"
+fun @P@value(m: &@R@, c: U64): @V@ = m.v[c - 1u64].share()
+
+fun @P@get(m: &@R@, x: &@K@): @V@? {
+  val c = @P@at(m, x)
+  if (c == 0u64) { null } else { Some(m.v[c - 1u64].share()) }
+}
+
+// insert or replace (the old value is dropped)
+fun @P@set(m: &mut @R@, x: @K@, y: @V@) {
+  val i = @P@lb(m, x)
+  if (i < m.k.len) {
+    if (orderingIs(m.k[i].compare(x), 1u8)) {
+      m.v[i] = y
+      return
+    }
+  }
+  m.k.push(x)
+  m.v.push(y)
+  @P@sink(m.k, i)
+  @P@sink(m.v, i)
+}
+
+// remove `x`: its value, moved out
+fun @P@remove(m: &mut @R@, x: &@K@): @V@? {
+  val c = @P@at(m, x)
+  if (c == 0u64) { return null }
+  @P@toEnd(m.k, c - 1u64)
+  @P@toEnd(m.v, c - 1u64)
+  val gone = m.k.pop()
+  m.v.pop()
+}
+
+// SPEC-v3 §2.8: lend the value at `x` to `f` as `&mut` in place, if present; whether it was
+fun @P@update(m: &mut @R@, x: &@K@, f: (&mut @V@) -> Unit): Bool {
+  val c = @P@at(m, x)
+  if (c == 0u64) { return false }
+  f(m.v[c - 1u64])
+  true
+}
+"#
+    | none => r#"
+data @R@(val k: Buf<@K@>)
+"# ++ common ++ r#"
+// add `x`; false if it was there
+fun @P@add(m: &mut @R@, x: @K@): Bool {
+  val i = @P@lb(m, x)
+  if (i < m.k.len) {
+    if (orderingIs(m.k[i].compare(x), 1u8)) { return false }
+  }
+  m.k.push(x)
+  @P@sink(m.k, i)
+  true
+}
+
+// remove `x`; false if it was not there
+fun @P@remove(m: &mut @R@, x: &@K@): Bool {
+  val c = @P@at(m, x)
+  if (c == 0u64) { return false }
+  @P@toEnd(m.k, c - 1u64)
+  val gone = m.k.pop()
+  true
+}
+"#
+  let subst : List (String × String) :=
+    [("@P@", P), ("@R@", R), ("@V@", v.getD ""), ("@K@", k)]
+  subst.foldl (fun s (a, b) => s.replace a b) body
+
 /-- `txt` followed by an optional `?` at `j`. -/
 def optAt (toks : Array Syntax.Token) (txt : String) (ns : List String) (j : Nat) :
     String × List String × Nat :=
@@ -1098,8 +1272,8 @@ def builtinTypes : List String :=
 `K` a simple type name and `V` a type whose names are built in or in `known` (the types the
 program declares; others, such as type parameters, are reported by Elab). A wide map also
 needs the tree of `Map<K, U64>`. -/
-def instancesOf (toks : Array Syntax.Token) (known : List String := []) :
-    List (String × Option String) := Id.run do
+def instancesOf (toks : Array Syntax.Token) (known : List String := [])
+    (ordered : List String := []) : List (String × Option String) := Id.run do
   let mut out : List (String × Option String) := []
   -- `Map<K, Buf<Buf<U64>>>` ends in `>>` and `>`: split the `>>`
   let toks := toks.flatMap fun tk => if tk.tok == .shr then #[{ tk with tok := .gt }, { tk with tok := .gt }] else #[tk]
@@ -1107,7 +1281,7 @@ def instancesOf (toks : Array Syntax.Token) (known : List String := []) :
   for i in [0:toks.size] do
     match t i, t (i + 1), t (i + 2), t (i + 3) with
     | .ident "Map", .lt, .ident k, .comma =>
-      if (sizeOf? k).isSome || byteKey k then
+      if (keySizeOf? k).isSome || byteKey k then
         match typeAt toks (i + 4) with
         | some (v0, ns, j) =>
           let v := if v0 == "Buf<U8>" then "Bytes" else v0
@@ -1118,8 +1292,19 @@ def instancesOf (toks : Array Syntax.Token) (known : List String := []) :
               if !out.contains (k, some ("wide:" ++ v)) then out := out ++ [(k, some ("wide:" ++ v))]
             else if !out.contains (k, some v) then out := out ++ [(k, some v)]
         | none => pure ()
+      else if ordered.contains k then
+        -- an ordered map (SPEC-v3 §2.2): a key type of the program with an `Ord` impl
+        match typeAt toks (i + 4) with
+        | some (v0, ns, j) =>
+          let v := if v0 == "Buf<U8>" then "Bytes" else v0
+          if t j == .gt && ns.all (fun n => builtinTypes.contains n || known.contains n) &&
+              !v.endsWith "?" && !out.contains (k, some ("ord:" ++ v)) then
+            out := out ++ [(k, some ("ord:" ++ v))]
+        | none => pure ()
     | .ident "Set", .lt, .ident k, .gt =>
-      if ((sizeOf? k).isSome || byteKey k) && !out.contains (k, none) then out := out ++ [(k, none)]
+      if ((keySizeOf? k).isSome || byteKey k) && !out.contains (k, none) then out := out ++ [(k, none)]
+      else if ordered.contains k && !out.contains (k, some "ordset:") then
+        out := out ++ [(k, some "ordset:")]
     | _, _, _, _ => pure ()
   out
 

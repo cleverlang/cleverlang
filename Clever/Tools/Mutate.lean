@@ -187,7 +187,7 @@ partial def swapArgs (args : List Arg) : List (List Arg) :=
     else none
 
 partial def mutArgs (args : List Arg) : List (Change × List Arg) :=
-  oneOf args fun (a : Arg) => (mutExpr a.value).map fun (c, v) => (c, Arg.mk a.pos a.name v)
+  oneOf args fun (a : Arg) => (mutExpr a.value).map fun (c, v) => (c, Arg.mk a.pos a.name v a.trailing)
 
 partial def mutLValue : LValue → List (Change × LValue)
   | .var .. => []
