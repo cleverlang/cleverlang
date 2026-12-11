@@ -139,9 +139,12 @@ def solve (claim : Tm .bool) (timeout : Nat) : IO SolverResult := do
   IO.FS.writeFile cnf (dimacsOf claim)
   let child ← IO.Process.spawn {
     cmd := ← cadical,
-    args := #[cnf.toString, lrat.toString, "--lrat", "--binary=false", "--quiet", "--shrink=0",
+    args := #[cnf.toString, lrat.toString, "--lrat", "--binary=false", "--quiet", "--shrink=0", "-n",
       "--unsat", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
+  -- drain the pipes while the solver runs: a large model would otherwise fill them and stall it
+  let outT ← IO.asTask (prio := .dedicated) child.stdout.readToEnd
+  let errT ← IO.asTask (prio := .dedicated) child.stderr.readToEnd
   try
     let start ← IO.monoMsNow
     let mut code : Option UInt32 := none
@@ -154,10 +157,10 @@ def solve (claim : Tm .bool) (timeout : Nat) : IO SolverResult := do
           let _ ← child.wait
           return .timeout
         IO.sleep 5
-    let out ← child.stdout.readToEnd
+    let out ← IO.ofExcept outT.get
     if out.startsWith "s UNSATISFIABLE" then return SolverResult.cert (← IO.FS.readFile lrat)
     else if out.startsWith "s SATISFIABLE" then return .sat
-    else return .error s!"the SAT solver failed (exit {code.getD 0}): {(← child.stderr.readToEnd).take 300}"
+    else return .error s!"the SAT solver failed (exit {code.getD 0}): {(← IO.ofExcept errT.get).take 300}"
   finally
     try child.kill catch _ => pure ()
     try let _ ← child.wait catch _ => pure ()
@@ -318,6 +321,8 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search
   let child ← IO.Process.spawn {
     cmd := solver, args := #[cnf.toString, "--quiet", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
+  -- drain stdout while the solver runs: a large model would otherwise fill the pipe and stall it
+  let outT ← IO.asTask (prio := .dedicated) child.stdout.readToEnd
   let out ← try
     let start ← IO.monoMsNow
     let mut code : Option UInt32 := none
@@ -330,7 +335,7 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search
           let _ ← child.wait
           return .timeout
         IO.sleep 5
-    pure (some (code.getD 0, ← child.stdout.readToEnd))
+    pure (some (code.getD 0, ← IO.ofExcept outT.get))
   finally
     try child.kill catch _ => pure ()
     try let _ ← child.wait catch _ => pure ()
