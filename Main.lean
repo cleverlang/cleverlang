@@ -390,7 +390,10 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
         else pure []
       -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
       let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O" ++ ccOpt.getD "2"]
-      let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
+      let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"] ++
+        -- libm: `__builtin_sqrtf` and friends call the library function where the instruction
+        -- cannot set errno (clang at -O3 keeps that call; gcc usually folds it away)
+        (if target.isNone then #["-lm"] else #[])
       let ccArgs := match target with
         | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
         | none => ccArgs

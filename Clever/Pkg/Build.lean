@@ -541,7 +541,9 @@ def build (rq : Request) : IO Result := do
   let linkPaths : List String := rq.links.map fun (p : FilePath) => p.toString
   let linkArgs : List String := match rq.kind with
     | .exe => (target.map (·.linkPre)).getD [] ++ flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++
-        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++ (target.map (·.linkPost)).getD []
+        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++
+        -- libm for the float builtins' library calls (Main.lean, `cmdExe`)
+        (if target.isNone then ["-lm"] else []) ++ (target.map (·.linkPost)).getD []
     | .object => ["-r", "-nostdlib"] ++ objPaths ++ ["-o", tmpOut.toString]
   let lr ← phase timing "link" <| IO.Process.output { cmd := cc, args := linkArgs.toArray }
   if lr.exitCode != 0 then
