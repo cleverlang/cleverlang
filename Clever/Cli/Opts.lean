@@ -86,8 +86,8 @@ structure Opts where
   written next to each other share a unit, where the C compiler can inline them; an edit
   moves the cut points after it (more units are recompiled). -/
   unitOrder : Bool := false
-  /-- `--cc-opt L` (with `--split-units` and no profile flag): the C compiler's optimization
-  level `-OL` instead of `-O2` (`0`..`3`, `s`, `z`). -/
+  /-- `--cc-opt L` (with `--exe`, and with `--split-units` when no profile flag is given): the
+  C compiler's optimization level `-OL` instead of `-O2` (`0`..`3`, `s`, `z`). -/
   ccOpt : Option String := none
   /-- `--dev`, `--release`, `--asan`: the build profile of the incremental build. -/
   profile : Option String := none

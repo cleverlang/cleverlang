@@ -349,9 +349,13 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
 the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O2`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) (platform : Option String := none) : IO UInt32 :=
+    (noabort verify : Bool := false) (platform : Option String := none)
+    (ccOpt : Option String := none) : IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
+    if let some l := ccOpt then
+      unless ["0", "1", "2", "3", "s", "z"].contains l do
+        IO.eprintln s!"clever c: --cc-opt {l}: expected 0, 1, 2, 3, s or z"; return 2
     -- `--platform`: clang and the target pack (Cross), resolved before compiling anything
     let target ← match platform with
       | none => pure none
@@ -385,7 +389,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
           pure [(dir / "clever_rt.c").toString]
         else pure []
       -- `-g` (SPEC-v3 §6.6): debug information, no optimization, so each line steps
-      let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O2"]
+      let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O" ++ ccOpt.getD "2"]
       let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p, "-lpthread"]
       let ccArgs := match target with
         | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
@@ -540,7 +544,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       cmdExeIncremental file out optimize useProofs opts host o.links o.requireNoabort o.verify
         (o.splitUnits || o.profile.isSome) o.noCache o.jobs o.profile (← o.tvMode) (o.tv.isSome || (← IO.getEnv "CLEVER_TV").isSome)
         o.platform o.unitFns o.unitOrder o.ccOpt
-    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform
+    else if o.exe then cmdExe file out optimize useProofs opts host o.links o.requireNoabort o.verify o.platform o.ccOpt
     else withSource file fun src => do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1

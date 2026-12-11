@@ -1165,6 +1165,14 @@ def aliasedParams (f : Func) : List LocalId :=
 def layoutAttrs (f : Func) : List String :=
   (if f.cold then ["cold", "noinline"] else []) ++ (if f.alwaysInline then ["always_inline"] else [])
 
+/-- A `@cold` function that only this program calls (not an export, not in a `@musttail`
+group, no `@hw` target) takes `CLV_COLD_CC` (`coldCCPrelude`): with clang on x86-64 and
+AArch64, `preserve_most`, so a caller keeps its values in registers across the rare call
+instead of saving them in its own frame on every path. No function pointer to such a function
+is ever formed (the runtime's callbacks are the `clv_par_*` and dispatcher wrappers). -/
+def coldCC (f : Func) : Bool :=
+  f.cold && f.export_.isNone && !f.musttail && f.hw.isNone
+
 /-- C prototype of a function. -/
 def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
     (extra : List String := []) : Except String String := do
@@ -1174,7 +1182,7 @@ def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
     | none => .error s!"C backend: function {f.name}: parameter {id} is not a declared local"
   let ps := ps ++ extra
   let ps := if ps.isEmpty then "void" else ", ".intercalate ps
-  return s!"{retTyName f.results} {cname}({ps})"
+  return s!"{if coldCC f then "CLV_COLD_CC " else ""}{retTyName f.results} {cname}({ps})"
 
 /-- The C prototype of the body of a function with a stack check (module doc). -/
 def guardSignature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local) :
@@ -1699,6 +1707,19 @@ def musttailPrelude : List String :=
    "#error \"@musttail: this C compiler has no __attribute__((musttail)) (clang 13, gcc 15); -DCLEVER_NO_MUSTTAIL makes ordinary calls, whose stack is not bounded\"",
    "#endif"]
 
+/-- The calling convention of `@cold` functions (`coldCC`): clang's `preserve_most` on x86-64
+and AArch64 (the callee saves every general register it uses, except x86-64's r11 and
+AArch64's x9-x15 scratch registers), nothing elsewhere. `-DCLEVER_NO_COLD_CC` turns it off. -/
+def coldCCPrelude : List String :=
+  ["#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(CLEVER_NO_COLD_CC)",
+   "#if __has_attribute(preserve_most)",
+   "#define CLV_COLD_CC __attribute__((preserve_most))",
+   "#endif",
+   "#endif",
+   "#ifndef CLV_COLD_CC",
+   "#define CLV_COLD_CC",
+   "#endif"]
+
 /-- Opt in to Clang's convention on the private entry points of a native tail-call group. -/
 private def musttailCCPrelude : List String :=
   ["#if defined(CLEVER_MUSTTAIL_PRESERVE_NONE) && defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))",
@@ -2037,7 +2058,20 @@ def stackPrelude (reserve : Nat) : List String := [
   "#if !defined(CLV_STACK_FOREIGN)",
   "#define CLV_STACK_FOREIGN 262144u",
   "#endif",
-  "#define CLV_STACK_LOW(limit) __builtin_expect((__UINTPTR_TYPE__)__builtin_frame_address(0) < (limit), 0)",
+  "/* the stack pointer: on x86-64 and AArch64 read from the register, so that the check needs",
+  "   no frame pointer (`__builtin_frame_address(0)` makes every checked function set one up) */",
+  "#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)",
+  "static inline __attribute__((always_inline, unused)) __UINTPTR_TYPE__ clv_stack_sp(void) {",
+  "  __UINTPTR_TYPE__ sp; __asm__(\"movq %%rsp, %0\" : \"=r\"(sp)); return sp;",
+  "}",
+  "#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)",
+  "static inline __attribute__((always_inline, unused)) __UINTPTR_TYPE__ clv_stack_sp(void) {",
+  "  __UINTPTR_TYPE__ sp; __asm__(\"mov %0, sp\" : \"=r\"(sp)); return sp;",
+  "}",
+  "#else",
+  "#define clv_stack_sp() ((__UINTPTR_TYPE__)__builtin_frame_address(0))",
+  "#endif",
+  "#define CLV_STACK_LOW(limit) __builtin_expect(clv_stack_sp() < (limit), 0)",
   "#if defined(__APPLE__)",
   "/* declared here, not included: the header's other names may be names of exports, and code",
   "   after this unit (clever_io.c) sets its own feature macros before the headers */",
@@ -2824,6 +2858,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       musttailPrelude ++ [""] else []) ++
     (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
       musttailCCPrelude ++ [""] else []) ++
+    (if m.funcs.any coldCC then coldCCPrelude ++ [""] else []) ++
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
       zeroizePrelude wasm freestanding (measured := !scrubMeasured.isEmpty) ++ [""]) ++
@@ -3103,6 +3138,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     assumePrelude freestanding ++ [""] ++
     (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
       musttailCCPrelude ++ [""] else []) ++
+    (if m.funcs.any coldCC then coldCCPrelude ++ [""] else []) ++
     heapDecls ++ stackLines ++
     (if tasksPar then tasksPrelude ++ [""] else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else

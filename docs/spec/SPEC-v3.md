@@ -1249,7 +1249,7 @@ and `par` thunks) of the emitted module, after optimization (`Flow/CallGraph.lea
 | Target | An unbounded recursion |
 |---|---|
 | interpreter | the call that makes more than 100000 nested Flow calls traps `stack overflow` (the limit is the interpreter's own) |
-| native C | every recursive function compares its frame's address with the thread's limit at entry, and takes the ordinary trap: `__builtin_trap()`, or status 14 with `--trap=return`. No other function has any code for it |
+| native C | every recursive function compares its stack pointer (read with an `asm` on x86-64 and AArch64 under gcc and clang, so no frame pointer is forced; the frame's address elsewhere) with the thread's limit at entry, and takes the ordinary trap: `__builtin_trap()`, or status 14 with `--trap=return`. No other function has any code for it |
 | wasm | no check in the module. The engine's call stack limit ends the call (V8: `RangeError`), which the wasm specification leaves to the engine. A function with stack memory also meets the end of the module's stack: in linear memory it comes first (`--stack-first`) on the LLVM route, so an overflow is an out-of-bounds access, and `--direct` checks it at entry of every such function (`unreachable`); data segments and the heap are not reached. After it the instance must be discarded, also with `--trap=return` (the engine unwinds without setting the status or restoring the stack pointer). On the `--direct` route a self tail call is a loop |
 | JS | the engine's `RangeError`; the runtime's stack memory ends in the trap `stack overflow` |
 | freestanding C | recursion is a compile error (no thread bounds, no trap) |
@@ -4350,7 +4350,11 @@ a guard that traps as unlikely. The default build's text is unchanged.
 
 **`@cold`, `@inline(always)`.** On a plain `fun` (not `extern`, `@hw`, `suspend`, `kernel`,
 `comptime` or `macro`). In C a `@cold` function is `__attribute__((cold, noinline))`, an export
-included, and an `@inline(always)` one is `static inline` with `always_inline`; the Flow
+included; a `@cold` function that is not an export, `@hw` or a `@musttail` target also has the
+calling convention `CLV_COLD_CC`, which is `__attribute__((preserve_most))` under clang on x86-64
+and AArch64 (the callee saves the registers, so a hot caller keeps its values in caller-saved
+registers across the call of its slow path) and nothing elsewhere or with `-DCLEVER_NO_COLD_CC`.
+An `@inline(always)` function is `static inline` with `always_inline`; the Flow
 optimizer inlines no `@cold` function on any target; otherwise both do nothing on the other
 targets. `inline fun` is separate: the compiler itself expands it, before its fact analysis.
 Errors: `@cold` with `inline` or `@inline(always)`; `@inline(always)` with `inline`, `export` or

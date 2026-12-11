@@ -13,10 +13,13 @@ uint32_t wide(uint64_t a, uint64_t b, u128 *out);
 uint32_t clv_trap_status(void);
 void clv_reset(void);
 
-static void show(const char *what, uint32_t st, uint64_t v) {
+static void show_(const char *what, uint32_t st, uint64_t v) {
   if (st == 0) printf("%s: ok %llu\n", what, (unsigned long long)v);
   else printf("%s: status %u\n", what, st);
 }
+/* the call runs before its result is read: function arguments are evaluated in an unspecified
+ * order (gcc reads `r` first, so `show_(.., sum(2, 3, &r), r)` would print the old `r`) */
+#define show(what, call, v) do { uint32_t st_ = (call); show_((what), st_, (v)); } while (0)
 
 int main(void) {
   uint64_t r = 0;

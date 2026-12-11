@@ -27,7 +27,10 @@ want() {  # want <file> <regex> <what>
 
 "$CLEVER" c "$src" -o "$OUT/layout.c"
 C="$OUT/layout.c"
-want "$C" '^static uint64_t clv_f[0-9]+_rare\(.*\) __attribute__\(\(unused, cold, noinline\)\);' '@cold'
+want "$C" '^static CLV_COLD_CC uint64_t clv_f[0-9]+_rare\(.*\) __attribute__\(\(unused, cold, noinline\)\);' '@cold'
+# the cold calling convention: preserve_most under clang on x86-64 and AArch64, else nothing
+want "$C" '^#define CLV_COLD_CC __attribute__\(\(preserve_most\)\)$' 'CLV_COLD_CC under clang'
+want "$C" '^#define CLV_COLD_CC$' 'CLV_COLD_CC elsewhere'
 want "$C" '^static inline uint64_t clv_f[0-9]+_mix\(.*\) __attribute__\(\(unused, always_inline\)\);' '@inline(always)'
 want "$C" '^uint64_t coldExport\(uint64_t .*\) __attribute__\(\(cold, noinline\)\);' '@cold export'
 hinted=$(sed -n '/^uint64_t hinted(uint64_t v[^;]*{/,/^}/p' "$C")
