@@ -458,12 +458,22 @@ static inline __attribute__((unused)) void clv_bigmap_head(uint8_t *p, uint64_t 
   __builtin_memcpy(p - 16, &size, 8);
   __builtin_memcpy(p - 8, &meta, 8);
 }
-/* a fresh (zero) mapped block, or 0 when the system refuses one */
+/* a fresh (zero) mapped block, or 0 when the system refuses one. Its elements (64 KiB into
+ * the mapping) start on a 2 MiB boundary: the mapping is taken 2 MiB larger and trimmed. Then
+ * every 2 MiB of the elements can be one huge page, the anonymous ones and, after
+ * `Fs.mapInto` (runtime/clever_io.c), the file's: a file mapped at an offset that is a
+ * multiple of 2 MiB is mapped with 2 MiB entries where the page cache holds 2 MiB folios of
+ * it (Linux), one page fault and one TLB entry for 512 pages. */
 static __attribute__((unused)) uint8_t *clv_bigmap_new(uint64_t size) {
-  if (size > (uint64_t)PTRDIFF_MAX - 2u * CLV_BIGMAP_HEAD) return 0;
+  if (size > (uint64_t)PTRDIFF_MAX - 2u * CLV_BIGMAP_HEAD - CLV_HUGE_MIN) return 0;
   size_t span = clv_bigmap_span(size);
-  void *m = mmap(0, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (m == MAP_FAILED) return 0;
+  uint8_t *raw = mmap(0, span + (size_t)CLV_HUGE_MIN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED) return 0;
+  uintptr_t el = ((uintptr_t)raw + (uintptr_t)CLV_BIGMAP_HEAD + (uintptr_t)(CLV_HUGE_MIN - 1u)) &
+                 ~(uintptr_t)(CLV_HUGE_MIN - 1u);
+  uint8_t *m = (uint8_t *)(el - (uintptr_t)CLV_BIGMAP_HEAD);
+  if (m > raw) (void)munmap(raw, (size_t)(m - raw));
+  if (raw + span + CLV_HUGE_MIN > m + span) (void)munmap(m + span, (size_t)(raw + span + CLV_HUGE_MIN - (m + span)));
   (void)madvise(m, span, MADV_HUGEPAGE);
   if (clv_bigmap_note) clv_bigmap_note(m, 1);
   uint8_t *p = (uint8_t *)m + CLV_BIGMAP_OFF;

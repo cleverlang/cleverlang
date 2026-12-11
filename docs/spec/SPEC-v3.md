@@ -1178,7 +1178,12 @@ return memory to the system. **Large blocks** (Linux, 2026-12-10): a block of 2 
 (`CLV_HUGE_MIN`, align <= 16) is an anonymous mapping of its own, the block 64 KiB - 32
 bytes into it, so the elements of a `Buf` in it (after the value's 32-byte header) start on
 a 64 KiB boundary, a page boundary on every page size; its prefix holds align 16 and that
-offset. It grows and shrinks with `mremap` (no copy while the kernel can move or extend the
+offset. A fresh mapping is placed so that the elements start on a 2 MiB boundary (2026-12-11:
+taken 2 MiB larger and trimmed), so every 2 MiB of them can be one huge page, and a file that
+`Fs.mapWordsInto` maps over them at a multiple of 2 MiB is mapped with 2 MiB entries where the
+page cache holds 2 MiB folios of it (a 777 MB image read at 200,000 random words: 2,930 page
+faults and 8 ms against 9,925 and 18 ms when only 64 KiB-aligned); a mapping that `mremap`
+moved keeps its 64 KiB alignment only. It grows and shrinks with `mremap` (no copy while the kernel can move or extend the
 mapping; a copy when it cannot, as after `Fs.mapInto` put a file's pages in it, §4.13), is
 unmapped when freed, and a block that grows past 2 MiB moves into one once (a copy). Every
 block of 2 MiB or more gets `madvise(MADV_HUGEPAGE)` (the mapping whole; a malloc block on its
