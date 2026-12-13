@@ -1,0 +1,79 @@
+package nat
+
+// A literal table is initialized completely, in order, in the entry block.
+// Follow addresses only through additions with a scalar offset, to loads.
+// A second root, pointer escape, subsequent store or partial init disqualifies it.
+partial fun M.poolTable(&mut this, f: U32, bs: &Buf<U32>, root: U32, zero: U32, uses: &Buf<U32>) {
+  val r = root.toU64()
+  val slot = this.iImm[r]
+  val n = this.sSize[slot]
+  if (n < 8u64 || n > 1048576u64 || this.sAlign[slot] > 16u64) { return }
+  var packed = Bytes()
+  var drop = Buf<U32>()
+  var derived = Buf<U8>.zeros(this.nLoc(f))
+  derived[this.li(r)] = 1u8
+  // Reject non-entry initializers and reads before the final store, independent
+  // of block layout. Count every accepted use, including across backedges.
+  var expected = uses[this.li(r)].toU64()
+  var seen = 0u64
+  for (k in 0u64 until bs.len) {
+    var cur = this.bFirst[bs[k].toU64()]
+    while (cur != NONE) {
+      val j = cur.toU64()
+      val op = this.iOp[j]
+      val a = this.iA[j]
+      val b = this.iB[j]
+      if (op == O_SLOTADDR && this.iImm[j] == slot && cur != root) { return }
+      if (op == O_STORE && b == root) {
+        if (this.iBlk[j] != this.fEntry[f.toU64()] || this.iImm[j] != packed.len || !this.isC(a)) { return }
+        val t = this.iTy[a.toU64()]
+        if (t < T_I8 || t > T_I64) { return }
+        for (x in 0u64 until tySize(t)) { packed.push((this.cv(a) >> (8u64 * x)).truncU8()) }
+        if (packed.len > n) { return }
+        drop.push(cur)
+        seen = seen + 1u64
+      } else if (op == O_CALL && this.iImm[j] == zero.toU64() && this.listLen(this.iX[j]) == 3u64 &&
+                 this.listAt(this.iX[j], 0u64) == root) {
+        val size = this.listAt(this.iX[j], 2u64)
+        if (this.iBlk[j] != this.fEntry[f.toU64()] || packed.len != 0u64 || uses[this.li(j)] != 0u32 ||
+            !this.isC(size) || this.cv(size) > n) { return }
+        drop.push(cur)
+        seen = seen + 1u64
+      } else if ((op == O_ADD || op == O_LOAD) && derived[this.li(a.toU64())] != 0u8) {
+        if (packed.len != n) { return }
+        if (op == O_ADD) {
+          derived[this.li(j)] = 1u8
+          expected = expected + uses[this.li(j)].toU64()
+        }
+        seen = seen + 1u64
+      }
+      cur = this.iNext[j]
+    }
+  }
+  if (seen != expected || packed.len != n || seen == drop.len) { return }
+  for (k in 0u64 until drop.len) { this.remove(drop[k]) }
+  this.iOp[r] = O_GADDR
+  this.iImm[r] = this.gOff.len
+  while (this.gData.len % 16u64 != 0u64) { this.gData.push(0u8) }
+  this.gOff.push(this.gData.len)
+  this.gLen.push(n)
+  this.gAlign.push(16u64)
+  this.gMut.push(0u8)
+  this.gData.append(packed)
+  this.sSize[slot] = 0u64
+  this.regs[R_POOLED] = this.regs[R_POOLED] + 1u64
+}
+
+partial fun M.poolTables(&mut this, f: U32, zero: U32) {
+  if (this.fNS[f.toU64()] == 0u32) { return }
+  val bs = this.blocksOf(f)
+  val uses = this.useCounts(f)
+  var cur = this.bFirst[this.fEntry[f.toU64()].toU64()]
+  while (cur != NONE) {
+    val j = cur.toU64()
+    if (this.iOp[j] == O_SLOTADDR && uses[this.li(j)] >= 3u32) {
+      this.poolTable(f, bs, cur, zero, uses)
+    }
+    cur = this.iNext[j]
+  }
+}

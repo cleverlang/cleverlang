@@ -1,0 +1,164 @@
+package nat
+
+// Recognize unsigned min/max even if the select arms are reversed.
+partial fun M.recMinOp(&this, i: U64): U8 {
+  if (this.iOp[i] != O_SELECT || (this.iTy[i] != T_I32 && this.iTy[i] != T_I64)) { return O_NOP }
+  val c = this.iA[i].toU64()
+  if (this.iOp[c] != O_ICMP) { return O_NOP }
+  val pred = this.iImm[c]
+  if (pred < CC_ULT || pred > CC_UGE) { return O_NOP }
+  val x = this.iA[c]; val y = this.iB[c]
+  val same = this.iB[i] == x && this.iC[i] == y
+  if (!same && !(this.iB[i] == y && this.iC[i] == x)) { return O_NOP }
+  if (same == (pred == CC_ULT || pred == CC_ULE)) O_UMIN else O_UMAX
+}
+
+// Only move the leaf tied to this very result's backedge.
+partial fun M.feedsSelf(&this, leaf: U32, root: U32): Bool {
+  val k = leaf.toU64()
+  val b = this.iBlk[root.toU64()]
+  if (this.iOp[k] == O_PHI) { return this.iBlk[k] == b && this.phiIn(leaf, b) == root }
+  if (this.iOp[k] != O_ADD && this.iOp[k] != O_SUB) { return false }
+  val p = this.iA[k]
+  this.iOp[p.toU64()] == O_PHI && this.iBlk[p.toU64()] == b && this.phiIn(p, b) == root
+}
+
+partial fun M.optimizeMinChain(&mut this, f: U32) {
+  val bs = this.blocksOf(f)
+  var changed = false
+  if (bs.len > 1u64) {
+    var cfg = newCfg()
+    this.computeCfg(f,cfg)
+    for (k in 0u64 until bs.len) {
+      if (this.promoteNeighbor(f,cfg,bs[k])) { changed = true }
+    }
+  }
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val j = i.toU64()
+      val op = this.recMinOp(j)
+      if (this.iOp[j] == O_UMIN || this.iOp[j] == O_UMAX) { changed = true }
+      if (op != O_NOP) {
+        this.iOp[j] = op
+        this.iA[j] = this.iB[j]
+        this.iB[j] = this.iC[j]
+        this.iC[j] = NONE
+        changed = true
+      }
+      i = this.iNext[j]
+    }
+  }
+  if (!changed) { return }
+  val dead = this.dce(f)
+  val uses = this.useCounts(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val j = i.toU64()
+      val op = this.iOp[j]
+      if ((op == O_UMIN || op == O_UMAX) && (this.iTy[j] == T_I32 || this.iTy[j] == T_I64)) {
+        var inner = this.iA[j]; var other = this.iB[j]
+        if (this.iOp[inner.toU64()] != op) { inner = this.iB[j]; other = this.iA[j] }
+        val h = inner.toU64()
+        if (this.iOp[h] == op && this.iBlk[h] == bs[k] && this.li(h) < uses.len && uses[this.li(h)] == 1u32) {
+          var x = this.iA[h]; var y = this.iB[h]
+          if (!this.feedsSelf(x,i)) { x = this.iB[h]; y = this.iA[h] }
+          if (this.feedsSelf(x,i) && !this.feedsSelf(other,i)) {
+            val v = this.before(i, op, this.iTy[j], y, other, 0u64)
+            this.iA[j] = v
+            this.iB[j] = x
+            this.remove(inner)
+            this.regs[R_REASSOC] = this.regs[R_REASSOC] + 1u64
+          }
+        }
+      }
+      i = this.iNext[j]
+    }
+  }
+}
+
+// Find a dominating seed store on the straight-line entry path.
+// Stop at any intervening possible write, including an unrelated store.
+partial fun M.carrySeed(&this, cfg: &Cfg, pre: U32, base: U32, ty: U8): U32 {
+  var block = pre
+  for (n in 0u64 until 4u64) {
+    var i = this.bLast[block.toU64()]
+    while (i != NONE) {
+      val j = i.toU64()
+      if (this.iOp[j] == O_STORE) {
+        if (this.iB[j] != base || this.iImm[j] != 0u64 || this.iTy[this.iA[j].toU64()] != ty) { return NONE }
+        return this.iA[j]
+      }
+      if (isCallOp(this.iOp[j])) { return NONE }
+      i = this.iPrev[j]
+    }
+    val k = this.lb(block.toU64())
+    if (cfg.pCnt[k] != 1u32) { return NONE }
+    block = cfg.preds[cfg.pStart[k].toU64()]
+  }
+  NONE
+}
+
+// Single-block loop with one write, reading base+(i<<s) before storing
+// base+(next_i<<s). Require the actual backedge SSA value, not a guessed
+// stride. Entry i=0, and base and scale must be invariant.
+partial fun M.promoteNeighbor(&mut this, f: U32, cfg: &Cfg, block: U32): Bool {
+  val b = block.toU64()
+  val head = this.bFirst[b]
+  if (head == NONE || this.iOp[head.toU64()] != O_PHI || cfg.pCnt[this.lb(b)] != 2u32) { return false }
+  val start = cfg.pStart[this.lb(b)].toU64()
+  var pre = cfg.preds[start]
+  if (pre == block) { pre = cfg.preds[start + 1u64] }
+  else if (cfg.preds[start + 1u64] != block) { return false }
+  if (pre == block || !this.dominates(cfg, pre, block)) { return false }
+  var store = NONE
+  var cur = head
+  while (cur != NONE) {
+    val j = cur.toU64()
+    if (isCallOp(this.iOp[j])) { return false }
+    if (this.iOp[j] == O_STORE) {
+      if (store != NONE || this.iImm[j] != 0u64) { return false }
+      store = cur
+    }
+    cur = this.iNext[j]
+  }
+  if (store == NONE) { return false }
+  val dst = this.iB[store.toU64()].toU64()
+  val value = this.iA[store.toU64()]
+  val ty = this.iTy[value.toU64()]
+  if ((ty != T_I32 && ty != T_I64) || this.iOp[dst] != O_ADD || this.iTy[dst] != T_I64) { return false }
+  val base = this.iA[dst]
+  val offset = this.iB[dst].toU64()
+  if (this.iBlk[base.toU64()] == block || this.iOp[offset] != O_SHL || !this.isC(this.iB[offset])) { return false }
+  cur = head
+  while (cur != store) {
+    val j = cur.toU64()
+    if (this.iOp[j] == O_LOAD && this.iTy[j] == ty && this.iImm[j] == 0u64) {
+      val addr = this.iA[j].toU64()
+      if (this.iOp[addr] == O_ADD && this.iTy[addr] == T_I64 && this.iA[addr] == base) {
+        val off = this.iB[addr].toU64()
+        if (this.iOp[off] == O_SHL && this.iB[off] == this.iB[offset]) {
+          val phi = this.iA[off]
+          if (this.iOp[phi.toU64()] == O_PHI && this.iBlk[phi.toU64()] == block && this.phiIn(phi,block) == this.iA[offset]) {
+            val zero = this.phiIn(phi,pre)
+            if (!this.isC(zero) || this.cv(zero) != 0u64) { return false }
+            val seed = this.carrySeed(cfg,pre,base,ty)
+            if (seed == NONE) { return false }
+            var edges = Buf<U32>()
+            edges.push(pre); edges.push(seed); edges.push(block); edges.push(value)
+            val list = this.newList(edges)
+            val carry = this.mkInst(O_PHI,ty,NONE,NONE,NONE,0u64,list)
+            this.insertBefore(head,carry)
+            this.replaceAllUses(f,cur,carry)
+            this.remove(cur)
+            this.regs[R_FORWARDED] = this.regs[R_FORWARDED] + 1u64
+            return true
+          }
+        }
+      }
+    }
+    cur = this.iNext[j]
+  }
+  false
+}
