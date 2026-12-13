@@ -6,13 +6,14 @@ writes it. When this document and the parser (`src/ir_text.clvr`) disagree, that
 of them.
 
 ```sh
-bin/clever-nat compile-ir IN.natir -o OUT [--target a64|x64] [-O0|-O1|-O2] [--stats] [--long-branches]
-bin/clever-nat emit-ir F.clvr [-o OUT.natir] [--harness] [--target a64|x64]   # stdout without -o
+bin/clever-nat compile-ir IN.natir -o OUT [--target darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O1|-O2] [--stats] [--long-branches]
+bin/clever-nat emit-ir F.clvr [-o OUT.natir] [--harness] [--target darwin-arm64|linux-arm64|linux-x86_64]   # stdout without -o
 ```
 
 - `compile-ir` first lowers the runtime `rt/natrt.clvr` into the module. Then it parses the
   text and links it against the runtime by name. It optimizes the whole module and writes a
-  signed Mach-O (`a64`, the default) or a static ELF64 (`x64`).
+  signed Mach-O (`darwin-arm64`, also `a64`, the default) or a static ELF64
+  (`linux-arm64` or `linux-x86_64`, also `x64` for the latter).
 - `emit-ir` writes the frontend's NatIR before optimization, in pre-SSA form with `var`,
   `vget` and `vset`. It leaves out the runtime's own `__rt_*` functions and prints only their
   declarations. Feeding its output to `compile-ir` gives the same program
@@ -105,6 +106,12 @@ block    := 'b'N ':' NL (inst NL)*                     ; the first block is the 
 
 ### The entry point
 
+Linux images have two PT_LOAD segments, RX and RW. The ARM64 entry reads argc
+from the initial stack, passes SP + 8 as argv, calls `__nat_start` and issues
+`exit_group` with its result. Linux returns negative errno directly. The runtime
+maps path operations to the *at calls, fork to clone with SIGCHLD and poll to
+ppoll with a timespec on ARM64.
+
 The process entry is `@__nat_start(i64 argc, i64 argv): i64`, and its result is the exit code.
 If the text does not define it, `compile-ir` synthesizes one when there is a `@main`.
 `@main` may take no parameters or `(i64 argc, i64 argv)`, and may return `void` or an integer.
@@ -144,9 +151,9 @@ inst := ['%'N '=' ] op [type] operands
 | call | `[%v =] call [T] @f %a, %b, ..` | `T` must equal `@f`'s result type and the argument count must match |
 | indirect call | `[%v =] calli [T] %fn, %a, %b, ..` | `fn` = an address from `faddr` (or any code address of a function with this convention) |
 | more results | `%v = res2 T #k %call` | result register `k` of the call's class (section 5.3) |
-| system call | `[%v =] syscall [T] #n %a, ..` | raw: Darwin `svc #0x80`, `x16 = n`; Linux `syscall`, `rax = n`; ≤ 6 arguments; errors come back as `-errno` on both systems |
+| system call | `[%v =] syscall [T] #n %a, ..` | raw: Darwin `svc #0x80`, `x16 = n`; Linux ARM64 `svc #0`, `x8 = n`, Linux x86-64 `syscall`, `rax = n`; ≤ 6 arguments; errors come back as `-errno` on both systems |
 | control | `br bN`, `cbr %c, bT, bF`, `ret`, `ret %a`, `ret %a, %b, ..` | each block ends with exactly one of `br cbr ret trap` |
-| traps | `trap #code`, `trapif #code %c` | prints `trap: <reason>` and exits with status 3. Codes: 1 overflow, 2 division by zero, 3 shift amount, 4 index out of bounds, 5 unreachable, 6 unwrap, 8 precondition, 9 loop measure, 10 out of memory |
+| traps | `trap #code`, `trapif #code %c` | prints `trap: <reason>` and exits with status 3. Codes: 1 overflow, 2 division by zero, 3 shift amount, 4 index out of bounds, 5 unreachable, 6 unwrap, 8 precondition, 9 loop measure, 10 out of memory, 11 overlapping borrows, 12 recursion measure, 13 deadlock, 14 invalid boundary value, 15 stack overflow |
 | phi | `%v = phi T [bA: %x], [bB: %y]` | one entry per predecessor edge; phis come first in a block |
 | vector | `%v = splat V %scalar`, `%v = extract T #lane %vec`, `%v = insert V #lane %vec, %x`, `%v = redadd T %vec`, `%v = redxor T %vec` | |
 | SIMD compare | `%v = vcmpeq V %a, %b`, `vcmgt` (signed `>`), `vcmhi` (unsigned `>`) | all-ones or 0 per lane (integer lanes) |
@@ -270,6 +277,19 @@ Blocks are 64-byte aligned.
 | `__rt_heap_limit(i64 n)` | 0 = unlimited; exceeding it traps with code 10 `trap: out of memory` |
 | `__rt_memcpy(d, s, n): i64`, `__rt_memmove(d, s, n): i64`, `__rt_memset(d, byte, n): i64` | return `d` |
 | `__rt_memcmp(a, b, n): i64` | -1 / 0 / 1 (unsigned bytes) |
+
+### Flow producers
+
+A Flow module calls `__rt_flow_init(heapLimit)` once at entry. Its heap ABI is
+`__rt_flow_alloc(size)`, `__rt_flow_resize(ptr, size)` and `__rt_flow_free(ptr)`.
+The allocation charge is the payload rounded up to 16 plus 16. Resizing first
+charges the new block while the old block is live. `__rt_flow_enter(): i32`
+opens a nested arena and `__rt_flow_exit(depth)` releases its entire list.
+A block resized in a nested scope stays in its original arena.
+
+Flow handles point at a reference count followed by length, capacity, a reserved
+word and inline elements at byte 32. Flow itself implements copy-on-write.
+The standalone frontend uses the separate header below.
 
 ### Buffers
 
