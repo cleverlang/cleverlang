@@ -559,14 +559,14 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val z = this.xe(mf, X_VEXDU, SH_DU, d, ra, rb, NONE, 0xB8u64, 2u64 | (1u64 << 8u64) | (if (lt == T_F64) (1u64 << 10u64) else 0u64))
     return
   }
-  if ((op == O_SHL || op == O_LSHR) && this.isConst(m, b) && bits >= 16u64) {
+  if ((op == O_SHL || op == O_LSHR) && this.isConst(m, b)) {
     val k = this.cval(m, b) % bits
     val ra = this.xreg(m, mf, a)
     if (k == 0u64) { this.xmov(mf, d, ra); return }
     this.xshiftV(mf, d, ra, k, bits, op == O_SHL)
     return
   }
-  if ((op == O_ROTL || op == O_ROTR) && this.isConst(m, b) && bits >= 16u64) {
+  if ((op == O_ROTL || op == O_ROTR) && this.isConst(m, b)) {
     var k = this.cval(m, b) % bits
     if (op == O_ROTR) { k = (bits - k) % bits }
     val ra = this.xreg(m, mf, a)
@@ -632,8 +632,16 @@ partial fun Isel.xvec(&mut this, m: &M, mf: &mut Mf, i: U32) {
 // d <- each lane of a shifted by k (16 / 32 / 64-bit lanes): psll / psrl imm (66 0F 71..73 /6 /2 ib)
 partial fun Isel.xshiftV(&mut this, mf: &mut Mf, d: U32, a: U32, k: U64, bits: U64, left: Bool) {
   this.xmov(mf, d, a)
-  val opc = if (bits == 16u64) 0x71u64 else if (bits == 32u64) 0x72u64 else 0x73u64
+  val opc = if (bits <= 16u64) 0x71u64 else if (bits == 32u64) 0x72u64 else 0x73u64
   // the /n field rides in the register operand: an X_SSE with a fixed reg = n (rm = d)
   val n = if (left) 6u64 else 2u64
   val z = this.xe(mf, X_SSEDEF, SH_DU, d, NONE, NONE, NONE, opc, sseAuxI(0x66u64, 0u64, k) | (1u64 << 27u64) | (n << 28u64))
+  // SSE2 has no packed byte shift. Shift words and clear cross-byte bits.
+  if (bits == 8u64) {
+    val g = mf.newVreg(0u8)
+    val mask = mf.newVreg(1u8)
+    this.xmovi(mf, g, if (left) (255u64 << k) & 255u64 else 255u64 >> k)
+    this.xsplatG(mf, mask, g, T_I8)
+    this.s2(mf, d, d, mask, 0xDBu64, sseAux(0x66u64, 0u64))
+  }
 }
