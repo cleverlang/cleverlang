@@ -1,10 +1,10 @@
 #!/bin/sh
 # clever-nat driver: runs the native core (pure CleverLang, out/nat-core) from `/` because the
 # Fs capability is confined to the working directory and never follows symbolic links.
-#   clever-nat build FILE.clvr -o OUT [--harness] [--target a64|x64] [-O0|-O2]
+#   clever-nat build FILE.clvr -o OUT [--harness] [--target a64|x64|darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O2]
 #   clever-nat ir FILE.clvr [--opt]
 #   clever-nat emit-ir FILE.clvr [-o OUT.natir]
-#   clever-nat compile-ir FILE.natir -o OUT [--target a64|x64] [-O0|-O2] [--stats]   (docs/NATIR_FORMAT.md)
+#   clever-nat compile-ir FILE.natir -o OUT [--target a64|x64|darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O2] [--stats]   (docs/NATIR_FORMAT.md)
 # Paths are made physical and relative to / without forking (cd -P sets PWD to the physical
 # directory): the driver costs a shell start and one chmod (about 4 ms on an M5 Max; it was
 # about 25 ms with a subshell and `sed` per path).
@@ -24,17 +24,22 @@ phys() { # physical absolute path of $1 without the leading / in $P (the file ma
   P=${P#/}
 }
 cmd=$1; shift
-args=""; out=""; prev=""
+# Rotate the original positional arguments so paths retain spaces and glob characters.
+out=""; prev=""
 for a in "$@"; do
-  if [ "$prev" = "-o" ]; then out=$a; phys "$a"; args="$args $P"
-  else case "$a" in
-    -*|a64|x64|[0-9]*) args="$args $a";;
-    *) phys "$a"; args="$args $P";;
-  esac; fi
+  shift
+  case "$prev" in
+    -o) out=$a; phys "$a"; set -- "$@" "$P";;
+    --target|--passes|--ls-vregs|--vecstop) set -- "$@" "$a";;
+    *) case "$a" in
+         -*) set -- "$@" "$a";;
+         *) phys "$a"; set -- "$@" "$P";;
+       esac;;
+  esac
   prev=$a
 done
 phys "$RT"; rtp=$P
 cd / || exit 2
-"$CORE" "$cmd" $args --rt "$rtp" || exit $?
+"$CORE" "$cmd" "$@" --rt "$rtp" || exit $?
 cd "$start" || exit 2
 if [ -n "$out" ] && [ -f "$out" ] && [ ! -x "$out" ]; then chmod +x "$out"; fi

@@ -74,5 +74,5 @@ backend (per target): critical-edge splitting, RPO layout, instruction selection
   MIR dead-definition elimination, Chaitin-Briggs graph coloring (Briggs/George coalescing),
   frame layout + encoding through the proven encoders (src/enc/*.clvr),
   image writer: Mach-O executable with its own ad-hoc code signature (arm64) or a static
-  ELF64 executable (x86-64). No assembler, no linker, no codesign, no clang.
+  ELF64 executable (Linux ARM64 or x86-64). No assembler, no linker, no codesign, no clang.
 ```

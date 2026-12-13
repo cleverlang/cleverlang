@@ -2,17 +2,18 @@
 """Bridge tests: every tests/bridge/NAME.natir is compiled with `clever-nat compile-ir` (the runtime
 rt/natrt.clvr is linked automatically) and run; stdout must equal NAME.expect.
   a64: -O2, -O0 and -O2 --long-branches (every conditional branch relaxed), run natively
+  linux-arm64: -O2 static ELF, run in an arm64 container
   x64: -O2 static ELF, run in an amd64 container (docker --platform linux/amd64)
 Optional per test: NAME.args (command-line arguments), NAME.ulp (float lines `f64:0x..` may differ
 by up to that many units in the last place), NAME.env (`KEY=VALUE` lines added to the environment).
 --flags "..." adds compile-ir flags to every build (e.g. --flags=--linear-scan: every function through
 the linear-scan register allocator).
-Usage: test_bridge.py [--target a64|x64|all] [--flags F] [NAME ...]"""
+Usage: test_bridge.py [--target a64|x64|linux-arm64|all] [--flags F] [NAME ...]"""
 import os, sys, subprocess, argparse, glob, shlex, struct, tempfile
 
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser()
-ap.add_argument('--target', default='all')
+ap.add_argument('--target', choices=['a64','x64','linux-arm64','all'], default='all')
 ap.add_argument('--flags', default='')
 ap.add_argument('only', nargs='*')
 args = ap.parse_args()
@@ -79,30 +80,31 @@ if args.target in ('a64', 'all'):
             if not ok:
                 open(exe + '.out', 'w').write(p.stdout)
 
-if args.target in ('x64', 'all'):
-    xdir = os.path.join(work, 'x64'); os.makedirs(xdir, exist_ok=True)
+for target, platform in [('x64', 'linux/amd64'), ('linux-arm64', 'linux/arm64')]:
+    if args.target not in (target, 'all'): continue
+    xdir = os.path.join(work, target); os.makedirs(xdir, exist_ok=True)
     script = os.path.join(xdir, 'run.sh')
     built = []
     with open(script, 'w') as fh:
         fh.write('cd /w\n')
         for name in tests:
             exe = os.path.join(xdir, name)
-            r = subprocess.run([nat, 'compile-ir', os.path.join(src[name], name + '.natir'), '-o', exe, '--target', 'x64'] + extra,
+            r = subprocess.run([nat, 'compile-ir', os.path.join(src[name], name + '.natir'), '-o', exe, '--target', target] + extra,
                                capture_output=True, text=True)
             if r.returncode != 0:
-                record(name, 'x64 -O2', False, 'compile: ' + (r.stderr or r.stdout).strip()[:200]); continue
+                record(name, target + ' -O2', False, 'compile: ' + (r.stderr or r.stdout).strip()[:200]); continue
             built.append(name)
             envs = ' '.join(shlex.quote(l) for l in (rd(name, '.env') or '').split('\n') if '=' in l)
             fh.write('%s ./%s %s > %s.out 2>/dev/null\n' % (('env ' + envs) if envs else '', name,
                      ' '.join(shlex.quote(a) for a in shlex.split(rd(name, '.args') or '')), name))
-    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '-v', xdir + ':/w', 'alpine:3.20', 'sh', '/w/run.sh'],
-                   capture_output=True, timeout=1800)
+    subprocess.run(['docker', 'run', '--rm', '--platform', platform, '-v', xdir + ':/w', 'alpine:3.20', 'sh', '/w/run.sh'],
+                   check=True, capture_output=True, timeout=1800)
     for name in built:
         want = rd(name, '.expect')
         ulp = rd(name, '.ulp'); ulp = int(ulp) if ulp else None
         op = os.path.join(xdir, name + '.out')
         out = open(op).read() if os.path.exists(op) else ''
-        record(name, 'x64 -O2', same(out, want, ulp))
+        record(name, target + ' -O2', same(out, want, ulp))
 
 npass = sum(1 for r in results if r[2])
 print('bridge tests: %d / %d pass' % (npass, len(results)))

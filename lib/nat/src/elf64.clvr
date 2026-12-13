@@ -2,7 +2,7 @@ package nat
 import natenc.*
 
 // =============================================================================================
-// Direct ELF64 static executable writer for Linux x86-64 (no assembler, no linker, no libc, no
+// Direct ELF64 static executable writer for Linux x86-64 and ARM64 (no assembler, no linker, no libc, no
 // dynamic loader). Layout (base 0x400000):
 //   [ELF header][2 program headers][.text: _start stub + functions][.rodata]   PT_LOAD R+X
 //   [.data: runtime globals]                                                   PT_LOAD R+W
@@ -12,6 +12,18 @@ import natenc.*
 
 const ELF_BASE: U64 = 0x400000u64
 const ELF_PAGE: U64 = 0x1000u64
+
+// Linux AArch64 enters with argc at SP, followed by argv. Keep SP aligned.
+partial fun emitStartLinuxA64(m: &M, o: &mut Obj) {
+  o.w32(encLdrImm(3u32, 0u32, 31u32, 0u32))
+  o.w32(encAddImm(1u32, 1u32, 31u32, 8u32, 0u32))
+  o.fixOff.push(o.text.len)
+  o.fixKind.push(FX_BL)
+  o.fixTgt.push(m.findFn(b"__nat_start").toU64())
+  o.w32(encBl(0u32))
+  o.w32(encMovz(1u32, 8u32, 94u32, 0u32))  // exit_group(x0)
+  o.w32(encSvc(0u32))
+}
 
 // the process entry; the call to __nat_start is a rel32 fixup
 partial fun emitStartX64(m: &M, o: &mut Obj) {
@@ -88,7 +100,10 @@ partial fun elfImage(m: &M, o: &mut Obj): Bytes {
   val constVa = ELF_BASE + constOff
   val dataVa = ELF_BASE + dataOff
   var img = Bytes()
-  if (!resolveX64(m, o, textVa, constVa, dataVa)) { return img }
+  val arm = m.regs[R_TARGET] == 2u64
+  if (arm) {
+    if (!resolveA64(m, o, textVa, constVa, dataVa)) { return img }
+  } else if (!resolveX64(m, o, textVa, constVa, dataVa)) { return img }
   val strOff = dataOff + dataFile
   var shstr = Bytes()
   shstr.push(0u8)
@@ -109,7 +124,7 @@ partial fun elfImage(m: &M, o: &mut Obj): Bytes {
   img.push(1u8)
   for (k in 0u64 until 9u64) { img.push(0u8) }
   put16(img, 2u64)            // ET_EXEC
-  put16(img, 62u64)           // EM_X86_64
+  put16(img, if (arm) 183u64 else 62u64)  // EM_AARCH64 / EM_X86_64
   put32(img, 1u64)
   put64(img, textVa)          // entry: the _start stub at the head of .text
   put64(img, 64u64)

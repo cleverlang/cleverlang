@@ -1246,7 +1246,7 @@ fun __rt_rot128(lo: U64, hi: U64, k0: U64, left: U64): (U64, U64) {
 
 // =============================================================================================
 // Operating system: files, time, entropy, process, network (raw system calls: Darwin arm64
-// `svc #0x80`, Linux x86-64 `syscall`). Paths are (pointer, length) pairs; open flags use the
+// `svc #0x80`, Linux arm64 `svc #0`, Linux x86-64 `syscall`). Paths are (pointer, length) pairs; open flags use the
 // Linux values on both systems (O_RDONLY 0, O_WRONLY 1, O_RDWR 2, O_CREAT 0x40, O_EXCL 0x80,
 // O_TRUNC 0x200, O_APPEND 0x400). Results: >= 0 on success, -errno (as U64) on error.
 // =============================================================================================
@@ -1271,10 +1271,17 @@ fun __rt_oflags(f: U64): U64 {
 const RT_EINTR: U64 = 0xFFFFFFFFFFFFFFFCu64
 
 // ---- files ----
+// Linux arm64 uses the *at family and clone in place of fork.
+const AT_CWD: U64 = 0xFFFFFFFFFFFFFF9Cu64
+fun __rt_open_c(c: U64, flags: U64, mode: U64): U64 {
+  if (TARGET_OS == 2) { return __syscall(SYS_OPEN, AT_CWD, c, flags, mode) }
+  __syscall(SYS_OPEN, c, flags, mode)
+}
+
 fun __rt_open(path: U64, plen: U64, flags: U64, mode: U64): U64 {
   val c = __rt_cpath(path, plen)
-  var r = __syscall(SYS_OPEN, c, __rt_oflags(flags), mode)
-  while (r == RT_EINTR) { r = __syscall(SYS_OPEN, c, __rt_oflags(flags), mode) }
+  var r = __rt_open_c(c, __rt_oflags(flags), mode)
+  while (r == RT_EINTR) { r = __rt_open_c(c, __rt_oflags(flags), mode) }
   __rt_free(c, plen + 1)
   r
 }
@@ -1308,27 +1315,27 @@ fun __rt_fstat_size(fd: U64): U64 {
 }
 fun __rt_unlink(path: U64, plen: U64): U64 {
   val c = __rt_cpath(path, plen)
-  val r = __syscall(SYS_UNLINK, c)
+  val r = if (TARGET_OS == 2) __syscall(SYS_UNLINK, AT_CWD, c, 0) else __syscall(SYS_UNLINK, c)
   __rt_free(c, plen + 1)
   r
 }
 fun __rt_rename(a: U64, alen: U64, b: U64, blen: U64): U64 {
   val ca = __rt_cpath(a, alen)
   val cb = __rt_cpath(b, blen)
-  val r = __syscall(SYS_RENAME, ca, cb)
+  val r = if (TARGET_OS == 2) __syscall(SYS_RENAME, AT_CWD, ca, AT_CWD, cb) else __syscall(SYS_RENAME, ca, cb)
   __rt_free(ca, alen + 1)
   __rt_free(cb, blen + 1)
   r
 }
 fun __rt_mkdir(path: U64, plen: U64, mode: U64): U64 {
   val c = __rt_cpath(path, plen)
-  val r = __syscall(SYS_MKDIR, c, mode)
+  val r = if (TARGET_OS == 2) __syscall(SYS_MKDIR, AT_CWD, c, mode) else __syscall(SYS_MKDIR, c, mode)
   __rt_free(c, plen + 1)
   r
 }
 fun __rt_rmdir(path: U64, plen: U64): U64 {
   val c = __rt_cpath(path, plen)
-  val r = __syscall(SYS_RMDIR, c)
+  val r = if (TARGET_OS == 2) __syscall(SYS_RMDIR, AT_CWD, c, 512) else __syscall(SYS_RMDIR, c)
   __rt_free(c, plen + 1)
   r
 }
@@ -1340,7 +1347,7 @@ fun __rt_munmap(p: U64, n: U64): U64 = __syscall(SYS_MUNMAP, p, n)
 // 1 when path exists, else 0
 fun __rt_exists(path: U64, plen: U64): U64 {
   val c = __rt_cpath(path, plen)
-  val r = __syscall(SYS_ACCESS, c, 0)
+  val r = if (TARGET_OS == 2) __syscall(SYS_ACCESS, AT_CWD, c, 0) else __syscall(SYS_ACCESS, c, 0)
   __rt_free(c, plen + 1)
   if (r == 0) 1u64 else 0u64
 }
@@ -1496,7 +1503,7 @@ fun __rt_system(cmd: U64, clen: U64): U64 {
   __poke64(av + 8, dc)
   __poke64(av + 16, c)
   val me = __syscall(SYS_GETPID)
-  val pid = __syscall(SYS_FORK)
+  val pid = if (TARGET_OS == 2) __syscall(SYS_FORK, 17, 0, 0, 0, 0) else __syscall(SYS_FORK)
   if (__rt_is_err(pid)) { return pid }
   if (__syscall(SYS_GETPID) != me) {
     // the child
@@ -1592,13 +1599,23 @@ fun __rt_recv(fd: U64, p: U64, n: U64): U64 {
 }
 fun __rt_shutdown(fd: U64, how: U64): U64 = __syscall(SYS_SHUTDOWN, fd, how)
 // poll nfds `struct pollfd {i32 fd; i16 events; i16 revents}` at fds; timeout in ms (-1: forever)
-fun __rt_poll(fds: U64, nfds: U64, timeout: U64): U64 = __syscall(SYS_POLL, fds, nfds, timeout)
+fun __rt_poll(fds: U64, nfds: U64, timeout: U64): U64 {
+  if (TARGET_OS != 2) { return __syscall(SYS_POLL, fds, nfds, timeout) }
+  // ppoll accepts a nullable timespec instead of milliseconds.
+  if (timeout >= 0x80000000) { return __syscall(SYS_POLL, fds, nfds, 0, 0, 8) }
+  val ts = __rt_alloc(16)
+  __poke64(ts, timeout / 1000)
+  __poke64(ts + 8, timeout % 1000 * 1000000)
+  val r = __syscall(SYS_POLL, fds, nfds, ts, 0, 8)
+  __rt_free(ts, 16)
+  r
+}
 // poll one descriptor: its revents (POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 16), 0 on timeout
 fun __rt_poll1(fd: U64, events: U64, timeout: U64): U64 {
   val pf = __rt_calloc(64)
   __poke32(pf, fd)
   __poke16(pf + 4, events)
-  val r = __syscall(SYS_POLL, pf, 1, timeout)
+  val r = __rt_poll(pf, 1, timeout)
   val rev = __peek16(pf + 6)
   __rt_free(pf, 64)
   if (__rt_is_err(r)) { return r }
