@@ -57,6 +57,11 @@ const X_CALLR: U8 = 42u8     // SH_CALL: call through register a
 const X_LEAFN: U8 = 43u8     // SH_DEF: d <- address of function imm (lea rip-relative)
 const X_STARG: U8 = 44u8     // SH_USE: [rsp + imm] <- a (outgoing stack argument); aux: 0 general, 8 xmm 64-bit, 9 xmm 128-bit
 const X_LDARG: U8 = 45u8     // SH_DEF: d <- [rbp + 16 + imm] (incoming stack argument); aux as X_STARG
+const X_MFENCE: U8 = 46u8    // SH_NONE: mfence (0F AE F0)
+const X_LOCK_XADD: U8 = 47u8 // SH_DU: lock xadd [a], d; aux bit 0 = 64-bit
+const X_XCHG: U8 = 48u8      // SH_DU: xchg [a], d (implicit LOCK); aux bit 0 = 64-bit
+const X_LOCK_CAS: U8 = 49u8  // SH_DU: d=rax (expected in / old out), a=addr, b=desired; lock cmpxchg [a], b
+const X_LOCK_RMW: U8 = 50u8  // SH_DEF2: d=rax (old out), c=tmp, a=addr, b=val; imm=alu opc (0x21 and / 0x09 or / 0x31 xor)
 
 // condition codes
 const XC_O: U64 = 0u64
@@ -502,6 +507,38 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   }
   if (op == X_SYSCALL) {
     o.wb(xSyscall().toU64(), 2u64)
+    return
+  }
+  if (op == X_MFENCE) {
+    o.wb(0xF0AE0Fu64, 3u64)
+    return
+  }
+  if (op == X_LOCK_XADD) {
+    xMemOp(o, 0xF0u64, w, 1u64, 0xC1u64, rd, ra, NONE, 0u64, 0u64)
+    return
+  }
+  if (op == X_XCHG) {
+    xMemOp(o, 0u64, w, 0u64, 0x87u64, rd, ra, NONE, 0u64, 0u64)
+    return
+  }
+  if (op == X_LOCK_CAS) {
+    xMemOp(o, 0xF0u64, w, 1u64, 0xB1u64, rb, ra, NONE, 0u64, 0u64)
+    return
+  }
+  if (op == X_LOCK_RMW) {
+    val rc = xhw(c)
+    // mov rax, [ra]
+    xMemOp(o, 0u64, w, 0u64, 0x8Bu64, 0u32, ra, NONE, 0u64, 0u64)
+    val loopAt = o.text.len
+    // mov rc, rax
+    o.wb(xRR(w, 0x89u32, 0u32, rc).toU64(), 3u64)
+    // and/or/xor rc, rb
+    o.wb(xRR(w, imm.truncU32(), rb, rc).toU64(), 3u64)
+    // lock cmpxchg [ra], rc
+    xMemOp(o, 0xF0u64, w, 1u64, 0xB1u64, rc, ra, NONE, 0u64, 0u64)
+    // jne loopAt (short rel8: target - (pc + 2))
+    val disp = (loopAt -% (o.text.len +% 2u64)) & 0xFFu64
+    o.wb(0x75u64 | (disp << 8u64), 2u64)
     return
   }
   if (op == X_SSE || op == X_SSEU) {
