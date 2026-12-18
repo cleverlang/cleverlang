@@ -1,4 +1,4 @@
-package clever_wasm
+package ssa
 
 // Track T1: byte fill and byte copy loops, and inline memory.copy /
 // memory.fill, for ARM64 (NEON) and x86_64 (AVX2).
@@ -745,7 +745,7 @@ private fun imAddImm64(code: &mut Slice<U32>, st: &mut JitState, d: U64, x: U64)
 // x16 = live memory bytes; flags HI after `imBoundCheck` when the end
 // `base + len` (64-bit) lies past it.
 private fun imLimit(code: &mut Slice<U32>, st: &mut JitState) {
-  jLdrCtx(code, st, JR_S0, JCTX_MEMLIM)
+  jLdrCtx(code, st, JR_S0, ssaMemLimit(st))
   jAddImm(code, st, false, true, JR_S0, JR_S0, 8u64)
 }
 
@@ -900,7 +900,7 @@ private fun imNeonFill(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState,
   jEmit(code, st, jitEncBcond(JC_HI))
   val f0 = v.fp[0]
   jEmit(code, st, imDupGpr(i64Ctz(width), f0, g2))
-  jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
+  jEmit(code, st, imAddR(g1, g1, jHeap(st)))
   if (dir == IM_DOWN) {
     jEmit(code, st, imCmpI(JR_S2, IM_SMALL_FILL))
     val big = st.pos
@@ -981,8 +981,8 @@ private fun imNeonCopyDir(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitSta
     slow[n & 15u64] = st.pos
     n = n +% 1u64
     jEmit(code, st, jitEncBcond(JC_LO))
-    jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
-    jEmit(code, st, imAddR(g2, g2, JR_MEMBASE))
+    jEmit(code, st, imAddR(g1, g1, jHeap(st)))
+    jEmit(code, st, imAddR(g2, g2, jHeap(st)))
     jEmit(code, st, jitEncLdStImm(JO_LDR_Q, f0, g2, 0u64))
     jEmit(code, st, jitEncAdr(JR_S0, 8u64))
     jEmit(code, st, jitPatchField(JO_B, 5u64))
@@ -1033,8 +1033,8 @@ private fun imNeonCopyDir(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitSta
     jEmit(code, st, imAddR(g1, g1, g0))
     jEmit(code, st, imAddR(g2, g2, g0))
   }
-  jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
-  jEmit(code, st, imAddR(g2, g2, JR_MEMBASE))
+  jEmit(code, st, imAddR(g1, g1, jHeap(st)))
+  jEmit(code, st, imAddR(g2, g2, jHeap(st)))
   jEmit(code, st, imLsl(JR_S2, JR_S1, 4u64))
   val top = st.pos
   if (down) {
@@ -1058,8 +1058,8 @@ private fun imNeonCopyDir(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitSta
     jEmit(code, st, imAddR(g1, g1, g0))
     jEmit(code, st, imAddR(g2, g2, g0))
   }
-  jEmit(code, st, imAddR(g1, g1, JR_MEMBASE))
-  jEmit(code, st, imAddR(g2, g2, JR_MEMBASE))
+  jEmit(code, st, imAddR(g1, g1, jHeap(st)))
+  jEmit(code, st, imAddR(g2, g2, jHeap(st)))
   imNeonMove(code, st, down, g1, g2, g0, f0, f1, f2, f3)
   jMov(code, st, JR_S2, g0)
   outs[o & 7u64] = st.pos
@@ -1155,12 +1155,12 @@ fun imNeonBulkBound(code: &mut Slice<U32>, st: &mut JitState, copy: Bool) {
 
 fun imNeonBulkBody(code: &mut Slice<U32>, st: &mut JitState, copy: Bool) {
   jClearSlots(st)
-  jEmit(code, st, imAddR(0u64, 0u64, JR_MEMBASE))
+  jEmit(code, st, imAddR(0u64, 0u64, jHeap(st)))
   if (!copy) {
     jEmit(code, st, imDupGpr(0u64, 0u64, 1u64))
     imNeonFillBody(code, st, false, 0u64, 2u64, 0u64)
   } else {
-    jEmit(code, st, imAddR(1u64, 1u64, JR_MEMBASE))
+    jEmit(code, st, imAddR(1u64, 1u64, jHeap(st)))
     // dst - src >= n (unsigned): dst below src or no overlap; ascending.
     jEmit(code, st, imSubR(JR_S0, 0u64, 1u64))
     jEmit(code, st, imCmpR(JR_S0, 2u64))
@@ -1189,7 +1189,7 @@ fun imNeonBulkBody(code: &mut Slice<U32>, st: &mut JitState, copy: Bool) {
 private fun imxGpr(code: &mut Slice<U8>, st: &mut JitState, width: U64, load: Bool, reg: U64, base: U64, idx: U64, disp: U64) {
   if (width == 2u64 && !load) { xB(code, st, 0x66u64) }
   val x = if (idx == IR_NONE) { 0u64 } else { idx }
-  xRex(code, st, width == 8u64, reg, x, base, !load && width == 1u64 && reg >= 4u64)
+  xEmitRex(code, st, width == 8u64, reg, x, base, !load && width == 1u64 && reg >= 4u64)
   if (load) {
     if (width >= 4u64) { xB(code, st, 0x8Bu64) }
     else { xB(code, st, 0x0Fu64); xB(code, st, if (width == 2u64) { 0xB7u64 } else { 0xB6u64 }) }
@@ -1214,7 +1214,7 @@ private fun imxAddImm(code: &mut Slice<U8>, st: &mut JitState, d: U64, x: U64) {
 }
 
 private fun imxLimit(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
-  xLdCtx(code, st, r, JCTX_MEMLIM)
+  xLdCtx(code, st, r, ssaMemLimit(st))
   xAluRI(code, st, true, 0u64, r, 8u64)
 }
 
@@ -1343,7 +1343,7 @@ private fun imAvxFill(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, v
   n = n +% 1u64
   xVmovGpr(code, st, true, true, f0, g2)
   xVpbroadcast(code, st, if (width == 1u64) { 0x78u64 } else if (width == 2u64) { 0x79u64 } else if (width == 4u64) { 0x58u64 } else { 0x59u64 }, f0, f0)
-  xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, g1, xHeap(st))
   if (dir == IM_DOWN) {
     xAluRI(code, st, true, 7u64, XR_S1, IM_SMALL_FILL)
     val big = xJccRel(code, st, XC_A)
@@ -1410,8 +1410,8 @@ private fun imAvxCopyDir(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState
     xAluRI(code, st, true, 7u64, g0, 16u64)
     slow[n & 15u64] = xJccRel(code, st, XC_B)
     n = n +% 1u64
-    xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
-    xAluRR(code, st, true, 0x01u64, g2, XR_MEMBASE)
+    xAluRR(code, st, true, 0x01u64, g1, xHeap(st))
+    xAluRR(code, st, true, 0x01u64, g2, xHeap(st))
     xVmovdquDisp(code, st, false, true, f0, g2, 0u64)
     xMovImm(code, st, XR_S0, 0x0706_0504_0302_0100u64)
     xVmovGpr(code, st, true, true, f1, XR_S0)
@@ -1468,8 +1468,8 @@ private fun imAvxCopyDir(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState
     xAluRR(code, st, true, 0x01u64, g1, g0)
     xAluRR(code, st, true, 0x01u64, g2, g0)
   }
-  xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
-  xAluRR(code, st, true, 0x01u64, g2, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, g1, xHeap(st))
+  xAluRR(code, st, true, 0x01u64, g2, xHeap(st))
   xMov64(code, st, XR_S1, XR_S0)
   xShiftImm(code, st, true, 4u64, XR_S1, 4u64)
   val top = st.pos
@@ -1495,8 +1495,8 @@ private fun imAvxCopyDir(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState
     xAluRR(code, st, true, 0x01u64, g1, g0)
     xAluRR(code, st, true, 0x01u64, g2, g0)
   }
-  xAluRR(code, st, true, 0x01u64, g1, XR_MEMBASE)
-  xAluRR(code, st, true, 0x01u64, g2, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, g1, xHeap(st))
+  xAluRR(code, st, true, 0x01u64, g2, xHeap(st))
   imxMove(code, st, down, g1, g2, g0, XR_S0, XR_S1, f0, f1)
   xMov64(code, st, XR_S1, g0)
   outs[o & 7u64] = xJmpRel(code, st)
@@ -1590,13 +1590,13 @@ fun imAvxBulkBound(code: &mut Slice<U8>, st: &mut JitState, copy: Bool) {
 }
 
 fun imAvxBulkBody(code: &mut Slice<U8>, st: &mut JitState, copy: Bool) {
-  xAluRR(code, st, true, 0x01u64, XR_RDI, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, XR_RDI, xHeap(st))
   if (!copy) {
     xVmovGpr(code, st, false, true, 0u64, XR_RSI)
     xVpbroadcast(code, st, 0x78u64, 0u64, 0u64)
     imxFillBody(code, st, false, XR_RDI, XR_RDX, 0u64, XR_S0, XR_S1)
   } else {
-    xAluRR(code, st, true, 0x01u64, XR_RSI, XR_MEMBASE)
+    xAluRR(code, st, true, 0x01u64, XR_RSI, xHeap(st))
     xMov64(code, st, XR_S0, XR_RDI)
     xAluRR(code, st, true, 0x29u64, XR_S0, XR_RSI)
     xAluRR(code, st, true, 0x39u64, XR_S0, XR_RDX)

@@ -1,4 +1,4 @@
-package clever_wasm
+package ssa
 
 fun irBranch(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState,
              word: U64, kind: U64, target: U64) {
@@ -72,15 +72,15 @@ private fun irReadGlobal(code: &mut Slice<U32>, st: &mut JitState, g: U64,
     val base = if (dst >= 32u64) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
                else if (wide) { JO_LDR_X } else { JO_LDR_W }
     val shift = if (wide) { 3u64 } else { 2u64 }
-    jEmit(code, st, jitEncLdStImm(base, dst & 31u64, JR_CTX, jVmOff(g) >> (shift & 63u64)))
+    jEmit(code, st, jitEncLdStImm(base, dst & 31u64, jCtx(st), ssaGlobalOffset(st, g) >> (shift & 63u64)))
   }
 }
 
 private fun irMemOffset(code: &mut Slice<U32>, st: &mut JitState, d: U64, off: U64) {
-  if (jitImm12Ok(off)) { jAddImm(code, st, false, true, d, JR_MEMBASE, off) }
+  if (jitImm12Ok(off)) { jAddImm(code, st, false, true, d, jHeap(st), off) }
   else {
     jMovImm(code, st, d, off)
-    jEmit(code, st, jitEncRRR(JO_ADD_R, true, d, JR_MEMBASE, d, 0u64, 0u64))
+    jEmit(code, st, jitEncRRR(JO_ADD_R, true, d, jHeap(st), d, 0u64, 0u64))
   }
 }
 
@@ -108,7 +108,7 @@ private fun irRebuild(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState,
     base = dst
   }
   if (op == IR_MEM_BASE) {
-    jEmit(code, st, jitEncAddExt(dst, JR_MEMBASE, base, 2u64, 0u64))
+    jEmit(code, st, jitEncAddExt(dst, jHeap(st), base, 2u64, 0u64))
     if (irImmLo(w, i) != 0u64) { jAddImm(code, st, false, true, dst, dst, irImmLo(w, i)) }
   }
 }
@@ -121,10 +121,11 @@ fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst: U64, s
     else if (src >= IRC_CTX) { jLdrCtx(code, st, JR_S1, JCTX_XARGS +% (src -% IRC_CTX) *% 8u64); r = JR_S1 }
     else if (src >= IRC_SLOT) { jLdrSp(code, st, JR_S1, src -% IRC_SLOT); r = JR_S1 }
     val ctx = dst >= IRC_CTX
-    val slot = if (ctx) { (JCTX_XARGS >> (3u64 & 63u64)) +% dst -% IRC_CTX } else { dst -% IRC_SLOT }
+    val base = if (st.native) { st.abi.resultsOff.toU64() } else { JCTX_XARGS }
+    val slot = if (ctx) { (base >> 3u64) +% dst -% IRC_CTX } else { dst -% IRC_SLOT }
     if (ctx || r >= 32u64 || !irPairSpill(code, st, JO_STR_X, r, slot)) {
       jEmit(code, st, jitEncLdStImm(if (r >= 32u64) { 0xFD00_0000u64 } else { JO_STR_X }, r,
-            if (ctx) { JR_CTX } else { JR_SP }, slot))
+            if (ctx) { jCtx(st) } else { JR_SP }, slot))
     }
     // A GPR store leaves the exact 64-bit slot contents in r until r changes.
     if (!ctx && r < 32u64) { jRememberSlot(st, slot, r) } else if (!ctx) { jForgetSlot(st, slot) }
@@ -149,7 +150,7 @@ fun irMove(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, dst: U64, s
     val full = wide || (dst >= 32u64 && !ctx)
     val base = if (dst >= 32u64) { if (full) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } }
                else if (wide) { JO_LDR_X } else { JO_LDR_W }
-    jEmit(code, st, jitEncLdStImm(base, dst, if (ctx) { JR_CTX } else { JR_SP }, if (full) { slot } else { slot *% 2u64 }))
+    jEmit(code, st, jitEncLdStImm(base, dst, if (ctx) { jCtx(st) } else { JR_SP }, if (full) { slot } else { slot *% 2u64 }))
     if (!ctx && wide && dst < 32u64) { jRememberSlot(st, slot, dst) }
   } else if (dst >= 32u64) {
     if (src >= 32u64) { jEmit(code, st, jitEncFpUn(0x1E20_4000u64, wide, dst, src)) }
@@ -1082,7 +1083,7 @@ private fun irMemory(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
     else if (irOp(w, b) == IR_CONST && irImm(w, b) == 0u64) { r = JR_ZR }
     else { r = irReadG(code, w, st, b, JR_S2) }
   }
-  var base = JR_MEMBASE
+  var base = jHeap(st)
   var off = irImmLo(w, i)
   var index = IR_NONE
   if (kind == IR_LOAD_OFF || kind == IR_STORE_OFF) {
@@ -1094,7 +1095,7 @@ private fun irMemory(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
   else {
     val addr = irReadG(code, w, st, a, JR_S0)
     if (off == 0u64) { index = addr; reg = reg ^ 0x2000u64 }
-    else { jEmit(code, st, jitEncAddExt(JR_S0, JR_MEMBASE, addr, 2u64, 0u64)); base = JR_S0 }
+    else { jEmit(code, st, jitEncAddExt(JR_S0, jHeap(st), addr, 2u64, 0u64)); base = JR_S0 }
   }
   val isPre = pre && kind != IR_LOAD_OFF && kind != IR_STORE_OFF
   val proofBefore = if (isPre) { irMemProof(st, w, i, a) } else { 0u64 }
@@ -1108,7 +1109,7 @@ private fun irMemory(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
     // so the STP cannot fault and leave a partial write.
     val proven = !load && isPre && st.lastStPos == st.pos && st.lastStBase == a &&
       st.lastStProof >= st.lastStEnd && st.lastStProof >= off +% width
-    val safeStore = (!load && base == JR_MEMBASE && ir.minBytes >= WASM_PAGE_SIZE) || proven
+    val safeStore = (!load && base == jHeap(st) && ir.minBytes >= WASM_PAGE_SIZE) || proven
     val paired = ir.vectorHead <= IR_NONE && st.pos > irBlockPos(w, irBlock(w, i)) &&
         (safeStore || (load && r != base && (jwRead(code, st.pos -% 1u64) & 31u64) != base)) &&
         jPairMem(code, st, imm, r, base, scaled, safeStore)
@@ -1169,22 +1170,22 @@ private fun irGlobal(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i
   val g = if (op == IR_MEM_SIZE) { HDR_MEM_PAGES } else { OFF_GLOBALS +% irImmLo(w, i) }
   if (op != IR_MEM_SIZE && irImmLo(w, i) >= st.nGlobals) {
     val r = if (op == IR_GSET) { irReadG(code, w, st, irA(w, i), JR_S0) } else { d }
-    jMovImm(code, st, JR_S1, jVmOff(g))
-    jEmit(code, st, jitEncLdStReg(if (op == IR_GSET) { JO_STRX_R } else { JO_LDRX_R }, r, JR_CTX, JR_S1))
+    jMovImm(code, st, JR_S1, ssaGlobalOffset(st, g))
+    jEmit(code, st, jitEncLdStReg(if (op == IR_GSET) { JO_STRX_R } else { JO_LDRX_R }, r, jCtx(st), JR_S1))
     return
   }
   if (op != IR_GSET) {
     irReadGlobal(code, st, g, if (irFp(w, i)) { 32u64 +% d } else { d }, irWide(w, i), pinned)
     return
   }
-  val off = jVmOff(g)
+  val off = ssaGlobalOffset(st, g)
   val v = irA(w, i)
   if (irFp(w, v)) {
     val r = irReadF(code, w, st, v, 7u64)
     if (pinned) { jEmit(code, st, jitEncFmovFromFp(irWide(w, v), JR_GLOB0, r)) }
     else {
       val shift = if (irWide(w, v)) { 3u64 } else { 2u64 }
-      jEmit(code, st, jitEncLdStImm(if (irWide(w, v)) { 0xFD00_0000u64 } else { 0xBD00_0000u64 }, r, JR_CTX,
+      jEmit(code, st, jitEncLdStImm(if (irWide(w, v)) { 0xFD00_0000u64 } else { 0xBD00_0000u64 }, r, jCtx(st),
             off >> (shift & 63u64)))
     }
   } else {
@@ -1206,7 +1207,7 @@ private fun irIndirectChecks(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut
     jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S0, JR_S1, 0u64, 0u64))
   }
   irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, 8u64)
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, JR_CTX, JR_S0, 0u64, 3u64))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S0, jCtx(st), JR_S0, 0u64, 3u64))
   jEmit(code, st, jitEncLdStImm(JO_LDR_X, JR_S0, JR_S0, JCTX_VMWORDS +% OFF_TABLE))
   jEmit(code, st, jitEncAddSubImm(JO_ADDS_I, true, JR_ZR, JR_S0, 1u64, false))
   irBranch(code, w, st, ir, jitEncBcond(JC_EQ), JP_TRAP, 9u64)
@@ -1223,7 +1224,7 @@ private fun irIndirect(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
   irIndirectChecks(code, w, st, ir)
   jMovImm(code, st, JR_S1, (JCTX_VMWORDS +% OFF_FUNCS +% 1u64) *% 8u64)
   jEmit(code, st, jitEncRRR(JO_ADD_R, true, JR_S1, JR_S1, JR_S0, 0u64, 4u64))
-  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S1, JR_CTX, JR_S1))
+  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S1, jCtx(st), JR_S1))
   jEmit(code, st, jitEncBitfield(JO_UBFM, false, JR_S1, JR_S1, 0u64, 15u64))
   if (canon < 4096u64) {
     jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, JR_S1, canon, false))
@@ -1480,7 +1481,7 @@ private fun irCall(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64>, s
 private fun irDataInit(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, i: U64) {
   val len = irImmLo(w, i)
   jMovImm(code, st, JR_S0, len)
-  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S0, JR_CTX, JR_S0))
+  jEmit(code, st, jitEncLdStReg(JO_LDRX_R, JR_S0, jCtx(st), JR_S0))
   jEmit(code, st, jitEncRRR(JO_ORR_R, false, 2u64, JR_ZR, 2u64, 0u64, 0u64))
   jEmit(code, st, jitEncAddExt(JR_S1, 2u64, 1u64, 2u64, 0u64))
   jEmit(code, st, jitEncRRR(JO_SUBS_R, true, JR_ZR, JR_S1, JR_S0, 0u64, 0u64))
@@ -1494,8 +1495,8 @@ private fun irDataInit(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
   irBranch(code, w, st, ir, jitEncBcond(JC_HI), JP_TRAP, 4u64)
   jMovImm(code, st, JR_S0, irImmHi(w, i))
   jEmit(code, st, jitEncAddExt(1u64, JR_S0, 1u64, 2u64, 0u64))
-  jEmit(code, st, jitEncRRR(JO_ADD_R, true, 1u64, JR_CTX, 1u64, 0u64, 0u64))
-  jEmit(code, st, jitEncAddExt(0u64, JR_MEMBASE, 0u64, 2u64, 0u64))
+  jEmit(code, st, jitEncRRR(JO_ADD_R, true, 1u64, jCtx(st), 1u64, 0u64, 0u64))
+  jEmit(code, st, jitEncAddExt(0u64, jHeap(st), 0u64, 2u64, 0u64))
   jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, 2u64, 16u64, false))
   val tail = st.pos
   jEmit(code, st, jitEncBcond(JC_LO))
@@ -1535,7 +1536,7 @@ private fun irHelperCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut Jit
     imNeonBulkBody(code, st, op == IR_MEM_COPY)
     return
   }
-  jMov(code, st, if (irBulk(op)) { 3u64 } else { 1u64 }, JR_CTX)
+  jMov(code, st, if (irBulk(op)) { 3u64 } else { 1u64 }, jCtx(st))
   jLdrCtx(code, st, JR_S0, slot)
   jEmit(code, st, jitEncBlr(JR_S0))
   if (irBulk(op)) { irBranch(code, w, st, ir, jitEncCbz(true, false, 0u64), JP_TRAP, 4u64) }
@@ -1557,7 +1558,7 @@ private fun irEhCall(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitStat
   val kind = if (op == IR_EH_CATCH) { JEH_CATCH } else if (op == IR_EH_THROW_REF) { JEH_THROW_REF }
              else { jitEhKind(JEH_THROW, irImm(w, i) >> (32u64 & 63u64)) }
   jMovImm(code, st, 1u64, kind)
-  jMov(code, st, 0u64, JR_CTX)
+  jMov(code, st, 0u64, jCtx(st))
   jLdrCtx(code, st, JR_S0, JCTX_H_EH)
   jEmit(code, st, jitEncBlr(JR_S0))
   if (op != IR_EH_CATCH) {
@@ -1623,7 +1624,7 @@ private fun irNeon(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, ir:
     tail = st.pos
     jEmit(code, st, jitEncBcond(JC_HS))
   }
-  jEmit(code, st, jitEncAddExt(JR_S0, JR_MEMBASE, d, 2u64, 0u64))
+  jEmit(code, st, jitEncAddExt(JR_S0, jHeap(st), d, 2u64, 0u64))
   jEmit(code, st, jitEncFmovFromFp(true, JR_S1, 6u64))
   jEmit(code, st, jitEncLdStImm(0x3DC0_0000u64, 7u64, JR_S0, irStreamOff(desc, 1u64) >> 4u64))
   for (k in 0u64 until 2u64) {
@@ -1730,14 +1731,14 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_BINOP) { irIntBinary(code, w, st, ir, i, d) }
   else if (op == IR_MEM_BASE) {
     val a = irReadG(code, w, st, irA(w, i), JR_S0)
-    jEmit(code, st, jitEncAddExt(d, JR_MEMBASE, a, 2u64, 0u64))
+    jEmit(code, st, jitEncAddExt(d, jHeap(st), a, 2u64, 0u64))
     if (irImmLo(w, i) != 0u64) { jAddImm(code, st, false, true, d, d, irImmLo(w, i)) }
   } else if (op == IR_MEM_OFF) {
     irMemOffset(code, st, d, irImmLo(w, i))
   } else if (op == IR_LOAD || op == IR_STORE || op == IR_LOAD_OFF || op == IR_STORE_OFF) { irMemory(code, w, st, ir, i, d) }
   else if (op == IR_DATA_DROP) {
     jMovImm(code, st, JR_S0, irImmLo(w, i))
-    jEmit(code, st, jitEncLdStReg(JO_STRX_R, JR_ZR, JR_CTX, JR_S0))
+    jEmit(code, st, jitEncLdStReg(JO_STRX_R, JR_ZR, jCtx(st), JR_S0))
   } else if (op == IR_FRAME_READ) {
     val slot = IR_FRAME_BASE +% c
     val wide = irWide(w, i)
@@ -1760,7 +1761,7 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
     jLdrCtx(code, st, JR_S1, jVmOff(HDR_TABLE_LEN))
     jEmit(code, st, jitEncRRR(JO_SUBS_R, c != 0u64, JR_ZR, idx, JR_S1, 0u64, 0u64))
     irBranch(code, w, st, ir, jitEncBcond(JC_HS), JP_TRAP, TRAP_TABLE_OOB.toU64())
-    jEmit(code, st, jitEncAddExt(JR_S0, JR_CTX, idx, 2u64, 3u64))
+    jEmit(code, st, jitEncAddExt(JR_S0, jCtx(st), idx, 2u64, 3u64))
     val read = op == IR_TABLE_GET
     val valueReg = if (read) { d } else { irReadG(code, w, st, irB(w, i), JR_S1) }
     jEmit(code, st, jitEncLdStImm(if (read) { JO_LDR_X } else { JO_STR_X }, valueReg, JR_S0, JCTX_VMWORDS +% OFF_TABLE))
@@ -1771,13 +1772,13 @@ private fun irEmitInst(code: &mut Slice<U32>, w: &mut Slice<U32>, vm: &Slice<U64
   else if (op == IR_MAP || op == IR_PACK) { irNeon(code, w, st, ir, i, d) }
   else if (op == IR_COPY) { irMove(code, w, st, irHome(w, i), irHome(w, irA(w, i)), irWide(w, i)); return }
   else if (op == IR_EH_STATUS) {
-    jEmit(code, st, jitEncLdStImm(JO_LDR_W, d, JR_CTX, JCTX_EH_STATUS >> 2u64))
-    jEmit(code, st, jitEncLdStImm(JO_STR_W, JR_ZR, JR_CTX, JCTX_EH_STATUS >> 2u64))
+    jEmit(code, st, jitEncLdStImm(JO_LDR_W, d, jCtx(st), JCTX_EH_STATUS >> 2u64))
+    jEmit(code, st, jitEncLdStImm(JO_STR_W, JR_ZR, jCtx(st), JCTX_EH_STATUS >> 2u64))
   } else if (op == IR_EH_PAYLOAD) {
     val off = jitEhPayloadOff(irImm(w, i))
     val wide = irWide(w, i)
     val load = if (fp) { if (wide) { 0xFD40_0000u64 } else { 0xBD40_0000u64 } } else if (wide) { JO_LDR_X } else { JO_LDR_W }
-    jEmit(code, st, jitEncLdStImm(load, d, JR_CTX, if (wide) { off >> 3u64 } else { off >> 2u64 }))
+    jEmit(code, st, jitEncLdStImm(load, d, jCtx(st), if (wide) { off >> 3u64 } else { off >> 2u64 }))
   } else if (op == IR_EH_SET) {
     // A payload word is zero-extended, as the interpreter stores it.
     val a = irA(w, i)
@@ -2156,7 +2157,8 @@ private fun irTerm(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState,
     for (k in 0u64 until JIT_MAX_ARGS) {
       if (k >= s1) { break }
       val v = irArg(w, s0 +% k)
-      n = irCopy(w, n, irAbiRes(resSig, k), irHome(w, v), irWide(w, v))
+      val dest = if (st.native && k != 0u64) { IRC_CTX +% k -% 1u64 } else { irAbiRes(resSig, k) }
+      n = irCopy(w, n, dest, irHome(w, v), irWide(w, v))
     }
     irEmitCopyList(code, w, st, n)
     // The shared epilogue immediately follows the last block unless
@@ -2188,10 +2190,12 @@ private fun armExactGuard(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut Ji
 
 private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitState, ir: &mut IrState, paramSig: U64) {
   val start = st.pos
-  if (irScratch(w, ARM_REC_REG) == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)) {
-    jEmit(code, st, jitEncCmpSp(JR_LIMIT))
-    irBranch(code, w, st, ir, jitEncBcond(JC_LO), JP_FALLBACK, 2u64)
-  } else { armExactGuard(code, w, st, ir) }
+  if (!st.native) {
+    if (irScratch(w, ARM_REC_REG) == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)) {
+      jEmit(code, st, jitEncCmpSp(JR_LIMIT))
+      irBranch(code, w, st, ir, jitEncBcond(JC_LO), JP_FALLBACK, 2u64)
+    } else { armExactGuard(code, w, st, ir) }
+  }
   if (ir.inlined == 0u64 && ir.tailKind == 0u64) { st.fastDelta = st.pos -% start }
   // The fast entry is a label as well.
   jClearSlots(st)
@@ -2206,6 +2210,10 @@ private fun irPrologue(code: &mut Slice<U32>, w: &mut Slice<U32>, st: &mut JitSt
     irSetScratch(w, ARM_REC_EXIT +% 1u64, guard >> 32u64)
   }
   jFrame(code, st, false)
+  if (ir.reservedGpr != 0u64) {
+    jMov(code, st, jCtx(st), 2u64)
+    jMov(code, st, jHeap(st), 3u64)
+  }
   if (rec != 0u64) {
     irSetScratch(w, ARM_REC_BODY, st.pos)
     jMov(code, st, rec, JR_S0)
@@ -2350,8 +2358,8 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
     st.skipDepthUpdate = 1u64
     st.stackCharge = 0u64
   }
-  val paramSig = jParamFp(work, vmBuf, st.curFn)
-  val resSig = jResSig(work, vmBuf, st.curFn)
+  val paramSig = if (st.native) { 0u64 } else { jParamFp(work, vmBuf, st.curFn) }
+  val resSig = if (st.native) { 0u64 } else { jResSig(work, vmBuf, st.curFn) }
   if (ir.regionStart == 0u64) { irPrologue(code, work, st, ir, paramSig) }
   var stubAt: Array<U32, 128> = [0u32; 128]
   var stubFrom: Array<U16, 128> = [0u16; 128]
@@ -2410,7 +2418,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
     jClearSlots(st)
     // The last hot block can fall straight into the epilogue. Emit
     // the cold recheck after it, reserving its trap label here.
-    val cold = ir.regionStart == 0u64 && rec == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)
+    val cold = !st.native && ir.regionStart == 0u64 && rec == 0u64 && jStackSafe(ir.maxH, ir.inlineDepth)
     if (cold && st.guardChildren == 0u64) { st.trapUsed = st.trapUsed | 64u64 }
     jEmitTail(code, work, vmBuf, st, ir.regionStart == 0u64)
     if (st.litN != 0u64) { vaPool(code, st) }
@@ -2466,7 +2474,7 @@ private fun irEmitPass(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Sli
   st.fpCallerMask = (ir.usedCallerFpr & 0xFFFF_0000u64) | (if (ir.explicitSimd) { 0xFC00_0000u64 } else { 0u64 })
   if (ir.inlined == 0u64) { st.maxH = ir.maxH }
   for (k in 0u64 until 4u64) { st.globalWritten[k & 3u64] = ir.globalWritten[k & 3u64] }
-  jPublishLeaf(work, st, st.curFn)
+  if (!st.native) { jPublishLeaf(work, st, st.curFn) }
   (true, false)
 }
 
@@ -2739,6 +2747,21 @@ private fun armIfConvert(w: &mut Slice<U32>, ir: &mut IrState) {
 }
 
 @noabort(strict)
+fun irCompileGraphArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>,
+                        st: &mut JitState, ir: &mut IrState): Bool {
+  irOptimizeFunc(work, st, ir)
+  if (!ir.explicitSimd && ir.failed == 0u64 && ir.hasLoops != 0u64) { armIfConvert(work, ir) }
+  if (!ir.explicitSimd && ir.failed == 0u64) { armSelectInputs(work, ir) }
+  if (ir.failed != 0u64 || !irRegAlloc(work, vmBuf, st, ir)) { return false }
+  irPinLeafConstants(work, ir)
+  armPinLoopConstants(work, ir)
+  irVectorTemps(work, ir, false)
+  irFinishLayout(work, ir)
+  irMarkTailDup(work, ir)
+  ir.failed == 0u64 && irEmitArm64(code, work, vmBuf, st, ir)
+}
+
+@noabort(strict)
 fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice<U64>, st: &mut JitState, f: U64): Bool {
   var ir = irInitState()
   if (st.curFn != f) { return false }
@@ -2749,16 +2772,7 @@ fun irCompileFnArm64(code: &mut Slice<U32>, work: &mut Slice<U32>, vmBuf: &Slice
   val built = irBuildFunc(vmBuf, work, st, ir)
   st.funcNative[f & 32767u64] = flags
   if (!built) { return irRegionsArm64(code, work, vmBuf, st, ir) }
-  irOptimizeFunc(work, st, ir)
-  if (!ir.explicitSimd && ir.failed == 0u64 && ir.hasLoops != 0u64) { armIfConvert(work, ir) }
-  if (!ir.explicitSimd && ir.failed == 0u64) { armSelectInputs(work, ir) }
-  if (ir.failed != 0u64 || !irRegAlloc(work, vmBuf, st, ir)) { return irRegionsArm64(code, work, vmBuf, st, ir) }
-  irPinLeafConstants(work, ir)
-  armPinLoopConstants(work, ir)
-  irVectorTemps(work, ir, false)
-  irFinishLayout(work, ir)
-  irMarkTailDup(work, ir)
-  if (ir.failed == 0u64 && irEmitArm64(code, work, vmBuf, st, ir)) {
+  if (irCompileGraphArm64(code, work, vmBuf, st, ir)) {
     spMoveCommit(st, ir)
     if (spPureLeaf(work, st, ir, jParamFp(work, vmBuf, f) | jResSig(work, vmBuf, f))) { st.funcNative[f & 32767u64] = SP_NATIVE_PURE.truncU8() }
     return true

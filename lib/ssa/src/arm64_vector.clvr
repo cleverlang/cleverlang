@@ -1,0 +1,610 @@
+package ssa
+
+// AArch64 SIMD128 selection, literal pools and memory operations.
+
+const VA_S0: U64 = 31u64
+const VA_S2: U64 = 29u64
+
+@noabort(strict)
+inline fun vaShlImm(w: U64, n: U64): U64 = (w +% (n & (w -% 1u64))) << 16u64
+
+@noabort(strict)
+inline fun vaShrImm(w: U64, n: U64): U64 = (w +% w -% (n & (w -% 1u64))) << 16u64
+
+@noabort(strict)
+inline fun vaImm5(w: U64, lane: U64): U64 =
+  ((((lane *% 2u64 +% 1u64) *% (w >> 3u64)) & 31u64) << 16u64)
+
+@noabort(strict)
+inline fun vaLog2(w: U64): U64 =
+  if (w == 8u64) { 0u64 } else if (w == 16u64) { 1u64 } else if (w == 32u64) { 2u64 } else { 3u64 }
+
+@noabort(strict)
+inline fun vaSize(w: U64): U64 = vaLog2(w) << 22u64
+
+@noabort(strict)
+inline fun vaRegForm(immOp: U64, uxtw: Bool): U64 =
+  (immOp & 0xFEFF_FFFFu64) | 0x0020_0800u64 | (if (uxtw) { 0x4000u64 } else { 0x6000u64 })
+
+const VA_SWAP: U64 = 0x1_0000_0000u64
+const VA_NOT: U64 = 0x2_0000_0000u64
+
+@noabort(strict)
+inline fun vaCmpOp(k: U64): U64 =
+  if (k == 0u64) { 0x6E20_8C00u64 }                        // eq    CMEQ
+  else if (k == 1u64) { 0x6E20_8C00u64 | VA_NOT }           // ne
+  else if (k == 2u64) { 0x4E20_3400u64 | VA_SWAP }          // lt_s  CMGT b, a
+  else if (k == 3u64) { 0x6E20_3400u64 | VA_SWAP }          // lt_u  CMHI b, a
+  else if (k == 4u64) { 0x4E20_3400u64 }                    // gt_s
+  else if (k == 5u64) { 0x6E20_3400u64 }                    // gt_u
+  else if (k == 6u64) { 0x4E20_3C00u64 | VA_SWAP }          // le_s  CMGE b, a
+  else if (k == 7u64) { 0x6E20_3C00u64 | VA_SWAP }          // le_u  CMHS b, a
+  else if (k == 8u64) { 0x4E20_3C00u64 }                    // ge_s
+  else { 0x6E20_3C00u64 }                                   // ge_u
+
+@noabort(strict)
+inline fun vaFcmpOp(k: U64): U64 =
+  if (k == 0u64) { 0x4E20_E400u64 }                         // eq  FCMEQ
+  else if (k == 1u64) { 0x4E20_E400u64 | VA_NOT }           // ne
+  else if (k == 2u64) { 0x6EA0_E400u64 | VA_SWAP }          // lt  FCMGT b, a
+  else if (k == 3u64) { 0x6EA0_E400u64 }                    // gt
+  else if (k == 4u64) { 0x6E20_E400u64 | VA_SWAP }          // le  FCMGE b, a
+  else { 0x6E20_E400u64 }                                   // ge
+
+@noabort(strict)
+inline fun vaAddOp(k: U64): U64 =
+  if (k == 0u64) { 0x4E20_8400u64 } else if (k == 1u64) { 0x4E20_0C00u64 }
+  else if (k == 2u64) { 0x6E20_0C00u64 } else if (k == 3u64) { 0x6E20_8400u64 }
+  else if (k == 4u64) { 0x4E20_2C00u64 } else { 0x6E20_2C00u64 }
+
+@noabort(strict)
+inline fun vaMinOp(k: U64): U64 =
+  if (k == 0u64) { 0x4E20_6C00u64 } else if (k == 1u64) { 0x6E20_6C00u64 }
+  else if (k == 2u64) { 0x4E20_6400u64 } else { 0x6E20_6400u64 }
+
+@noabort(strict)
+inline fun vaFpOp(k: U64): U64 =
+  if (k == 0u64) { 0x4E20_D400u64 } else if (k == 1u64) { 0x4EA0_D400u64 }
+  else if (k == 2u64) { 0x6E20_DC00u64 } else if (k == 3u64) { 0x6E20_FC00u64 }
+  else if (k == 4u64) { 0x4EA0_F400u64 } else { 0x4E20_F400u64 }
+
+@noabort(strict)
+fun vaBinOp(sub: U64): U64 {
+  val s16 = 0x0040_0000u64
+  val s32 = 0x0080_0000u64
+  val s64 = 0x00C0_0000u64
+  if (sub == 14u64) { 0x4E00_0000u64 }  // TBL
+  else if (sub >= 35u64 && sub <= 44u64) { vaCmpOp(sub -% 35u64) }
+  else if (sub >= 45u64 && sub <= 54u64) { vaCmpOp(sub -% 45u64) | s16 }
+  else if (sub >= 55u64 && sub <= 64u64) { vaCmpOp(sub -% 55u64) | s32 }
+  else if (sub >= 65u64 && sub <= 70u64) { vaFcmpOp(sub -% 65u64) }
+  else if (sub >= 71u64 && sub <= 76u64) { vaFcmpOp(sub -% 71u64) | s16 }
+  else if (sub == 78u64) { 0x4E20_1C00u64 }               // AND
+  else if (sub == 79u64) { 0x4E60_1C00u64 }               // BIC
+  else if (sub == 80u64) { 0x4EA0_1C00u64 }               // ORR
+  else if (sub == 81u64) { 0x6E20_1C00u64 }               // EOR
+  else if (sub >= 110u64 && sub <= 115u64) { vaAddOp(sub -% 110u64) }
+  else if (sub >= 118u64 && sub <= 121u64) { vaMinOp(sub -% 118u64) }
+  else if (sub == 123u64) { 0x6E20_1400u64 }              // URHADD
+  else if (sub == 130u64) { 0x6E60_B400u64 }              // SQRDMULH
+  else if (sub >= 142u64 && sub <= 147u64) { vaAddOp(sub -% 142u64) | s16 }
+  else if (sub == 149u64) { 0x4E60_9C00u64 }              // MUL
+  else if (sub >= 150u64 && sub <= 153u64) { vaMinOp(sub -% 150u64) | s16 }
+  else if (sub == 155u64) { 0x6E60_1400u64 }
+  else if (sub == 174u64) { 0x4EA0_8400u64 }
+  else if (sub == 177u64) { 0x6EA0_8400u64 }
+  else if (sub == 181u64) { 0x4EA0_9C00u64 }
+  else if (sub >= 182u64 && sub <= 185u64) { vaMinOp(sub -% 182u64) | s32 }
+  else if (sub == 206u64) { 0x4EE0_8400u64 }
+  else if (sub == 209u64) { 0x6EE0_8400u64 }
+  else if (sub == 214u64) { vaCmpOp(0u64) | s64 }
+  else if (sub == 215u64) { vaCmpOp(1u64) | s64 }
+  else if (sub == 216u64) { vaCmpOp(2u64) | s64 }
+  else if (sub == 217u64) { vaCmpOp(4u64) | s64 }
+  else if (sub == 218u64) { vaCmpOp(6u64) | s64 }
+  else if (sub == 219u64) { vaCmpOp(8u64) | s64 }
+  else if (sub >= 228u64 && sub <= 233u64) { vaFpOp(sub -% 228u64) }
+  else if (sub >= 240u64 && sub <= 245u64) { vaFpOp(sub -% 240u64) | s16 }
+  else { 0u64 }
+}
+
+@noabort(strict)
+inline fun vaLongMul(k: U64, size: U64): U64 =
+  0x0E20_C000u64 | ((k & 1u64) << 30u64) | (((k >> 1u64) & 1u64) << 29u64) | (size << 22u64)
+
+@noabort(strict)
+inline fun vaLong(k: U64, size: U64): U64 =
+  0x0F00_A400u64 | ((k & 1u64) << 30u64) | (((k >> 1u64) & 1u64) << 29u64) | (0x8_0000u64 << (size & 3u64))
+
+@noabort(strict)
+fun vaUnOp(sub: U64): U64 {
+  if (sub == 77u64) { 0x6E20_5800u64 }  // NOT
+  else if (sub == 94u64) { 0x0E61_6800u64 }               // FCVTN
+  else if (sub == 95u64) { 0x0E61_7800u64 }               // FCVTL
+  else if (sub == 96u64) { 0x4E20_B800u64 }               // ABS
+  else if (sub == 97u64) { 0x6E20_B800u64 }               // NEG
+  else if (sub == 98u64) { 0x4E20_5800u64 }               // CNT
+  else if (sub == 103u64) { 0x4EA1_8800u64 }              // FRINTP
+  else if (sub == 104u64) { 0x4E21_9800u64 }              // FRINTM
+  else if (sub == 105u64) { 0x4EA1_9800u64 }              // FRINTZ
+  else if (sub == 106u64) { 0x4E21_8800u64 }              // FRINTN
+  else if (sub == 116u64) { 0x4EE1_8800u64 }
+  else if (sub == 117u64) { 0x4E61_9800u64 }
+  else if (sub == 122u64) { 0x4EE1_9800u64 }
+  else if (sub == 148u64) { 0x4E61_8800u64 }
+  else if (sub == 124u64) { 0x4E20_2800u64 }              // SADDLP
+  else if (sub == 125u64) { 0x6E20_2800u64 }              // UADDLP
+  else if (sub == 126u64) { 0x4E60_2800u64 }
+  else if (sub == 127u64) { 0x6E60_2800u64 }
+  else if (sub == 128u64) { 0x4E60_B800u64 }
+  else if (sub == 129u64) { 0x6E60_B800u64 }
+  else if (sub >= 135u64 && sub <= 138u64) { vaLong(sub -% 135u64, 0u64) }
+  else if (sub == 160u64) { 0x4EA0_B800u64 }
+  else if (sub == 161u64) { 0x6EA0_B800u64 }
+  else if (sub >= 167u64 && sub <= 170u64) { vaLong(sub -% 167u64, 1u64) }
+  else if (sub == 192u64) { 0x4EE0_B800u64 }
+  else if (sub == 193u64) { 0x6EE0_B800u64 }
+  else if (sub >= 199u64 && sub <= 202u64) { vaLong(sub -% 199u64, 2u64) }
+  else if (sub == 224u64) { 0x4EA0_F800u64 }              // FABS
+  else if (sub == 225u64) { 0x6EA0_F800u64 }              // FNEG
+  else if (sub == 227u64) { 0x6EA1_F800u64 }              // FSQRT
+  else if (sub == 236u64) { 0x4EE0_F800u64 }
+  else if (sub == 237u64) { 0x6EE0_F800u64 }
+  else if (sub == 239u64) { 0x6EE1_F800u64 }
+  else if (sub == 248u64) { 0x4EA1_B800u64 }              // FCVTZS
+  else if (sub == 249u64) { 0x6EA1_B800u64 }              // FCVTZU
+  else if (sub == 250u64) { 0x4E21_D800u64 }              // SCVTF
+  else if (sub == 251u64) { 0x6E21_D800u64 }              // UCVTF
+  else { 0u64 }
+}
+
+@noabort(strict)
+inline fun vaMulElem(double: Bool, lane: U64): U64 =
+  if (double) { 0x4FC0_9000u64 | ((lane & 1u64) << 11u64) }
+  else { 0x4F80_9000u64 | ((lane & 1u64) << 21u64) | (((lane >> 1u64) & 1u64) << 11u64) }
+
+@noabort(strict)
+inline fun vaPermOp(kind: U64, e: U64): U64 {
+  val s = e << 22u64
+  if (kind == VP_ZIP1) { 0x4E00_3800u64 | s } else if (kind == VP_ZIP2) { 0x4E00_7800u64 | s }
+  else if (kind == VP_UZP1) { 0x4E00_1800u64 | s } else if (kind == VP_UZP2) { 0x4E00_5800u64 | s }
+  else if (kind == VP_TRN1) { 0x4E00_2800u64 | s } else if (kind == VP_TRN2) { 0x4E00_6800u64 | s }
+  else if (kind == VP_REV16) { 0x4E20_1800u64 } else if (kind == VP_REV32) { 0x6E20_0800u64 | s }
+  else { 0x4E20_0800u64 | s }
+}
+
+@noabort(strict)
+fun vaE(code: &mut Slice<U32>, st: &mut JitState, w: U64) {
+  jEmit(code, st, w)
+}
+
+@noabort(strict)
+private fun vaImm(code: &mut Slice<U32>, st: &mut JitState, d: U64, v: U64) {
+  if ((v >> 32u64) == 0u64) {
+    vaE(code, st, jitMovImm32First(d, v))
+    val w2 = jitMovImm32Second(d, v)
+    if (w2 != 0u64) { vaE(code, st, w2) }
+    return
+  }
+  var ones = 0u64
+  for (hw in 0u64 until 4u64) {
+    if (((v >> (hw *% 16u64)) & 0xFFFFu64) == 0xFFFFu64) { ones = ones +% 1u64 }
+  }
+  val neg = ones >= 2u64
+  val skip = if (neg) { 0xFFFFu64 } else { 0u64 }
+  var first = true
+  for (hw in 0u64 until 4u64) {
+    val part = (v >> (hw *% 16u64)) & 0xFFFFu64
+    if (part != skip) {
+      if (first && neg) { vaE(code, st, jitEncMovWide(JO_MOVN, true, d, part ^ 0xFFFFu64, hw)) }
+      else { vaE(code, st, jitEncMovWide(if (first) { JO_MOVZ } else { JO_MOVK }, true, d, part, hw)) }
+      first = false
+    }
+  }
+  if (first) { vaE(code, st, jitEncMovWide(JO_MOVN, true, d, 0u64, 0u64)) }
+}
+
+@noabort(strict)
+private fun vaMovV(code: &mut Slice<U32>, st: &mut JitState, d: U64, s: U64) {
+  if (d != s) { vaE(code, st, jitEncVec3(JO_VORR_16B, d, s, s)) }
+}
+
+@noabort(strict)
+inline fun vaMovi(v: U64): U64 {
+  val imm = vaImm8(v)
+  if (v == vsDup64(v, 8u64)) { 0x4F00_E400u64 | imm }
+  else if (v == vsDup64(v, 16u64) && (v & 0xFF00u64) == 0u64) { 0x4F00_8400u64 | imm }
+  else if (v == vsDup64(v, 16u64) && (v & 0x00FFu64) == 0u64) { 0x4F00_A400u64 | vaImm8(v >> 8u64) }
+  else if (v != vsDup64(v, 32u64)) { 0u64 }
+  else if ((v & 0xFFFF_FF00u64) == 0u64) { 0x4F00_0400u64 | imm }
+  else if ((v & 0xFFFF_00FFu64) == 0u64) { 0x4F00_2400u64 | vaImm8(v >> 8u64) }
+  else if ((v & 0xFF00_FFFFu64) == 0u64) { 0x4F00_4400u64 | vaImm8(v >> 16u64) }
+  else if ((v & 0x00FF_FFFFu64) == 0u64) { 0x4F00_6400u64 | vaImm8(v >> 24u64) }
+  else { 0u64 }
+}
+
+@noabort(strict)
+inline fun vaImm8(v: U64): U64 = ((v & 0xE0u64) << 11u64) | ((v & 0x1Fu64) << 5u64)
+
+@noabort(strict)
+private fun vaConstV(code: &mut Slice<U32>, st: &mut JitState, d: U64, lo: U64, hi: U64) {
+  if (lo == hi) {
+    val m = vaMovi(lo)
+    if (m != 0u64) { vaE(code, st, m | d); return }
+  }
+  if (vsLiteral(st, lo, hi, st.pos)) { vaE(code, st, 0x9C00_0000u64 | (d & 31u64)); return }
+  vaImm(code, st, JR_S0, lo)
+  vaE(code, st, jitEncFmovToFp(true, d, JR_S0))
+  vaImm(code, st, JR_S0, hi)
+  vaE(code, st, jitEncVec2(0x4E18_1C00u64, d, JR_S0))
+}
+
+@noabort(strict)
+private fun vaSeq(code: &mut Slice<U32>, st: &mut JitState, sub: U64, d: U64, a: U64, b: U64, c: U64) {
+  if (sub == 101u64 || sub == 102u64 || sub == 133u64 || sub == 134u64) {
+    // Narrow with signed / unsigned saturation: SQXTN or SQXTUN, then the "2" form for b.
+    val size = if (sub >= 133u64) { 0x0040_0000u64 } else { 0u64 }
+    val unsigned = sub == 102u64 || sub == 134u64
+    val lo = (if (unsigned) { 0x2E21_2800u64 } else { 0x0E21_4800u64 }) | size
+    vaE(code, st, jitEncVec2(lo, VA_S0, a))
+    vaE(code, st, jitEncVec2(lo | 0x4000_0000u64, VA_S0, b))
+    vaMovV(code, st, d, VA_S0)
+  } else if (sub == 186u64) {
+    // i32x4.dot_i16x8_s: full products, then pairwise add.
+    vaE(code, st, jitEncVec3(vaLongMul(0u64, 1u64), VA_S0, a, b))
+    vaE(code, st, jitEncVec3(vaLongMul(1u64, 1u64), VA_S1, a, b))
+    vaE(code, st, jitEncVec3(0x4EA0_BC00u64, d, VA_S0, VA_S1))
+  } else if (sub == 0x112u64 || sub == 0x113u64) {
+    // Signed bytes, wrapping 16-bit pairwise add (SDOT would keep the 17th bit).
+    vaE(code, st, jitEncVec3(vaLongMul(0u64, 0u64), VA_S0, a, b))
+    vaE(code, st, jitEncVec3(vaLongMul(1u64, 0u64), VA_S1, a, b))
+    if (sub == 0x112u64) { vaE(code, st, jitEncVec3(0x4E60_BC00u64, d, VA_S0, VA_S1)) }
+    else {
+      vaE(code, st, jitEncVec3(0x4E60_BC00u64, VA_S0, VA_S0, VA_S1))
+      vaE(code, st, jitEncVec2(0x4E60_2800u64, VA_S0, VA_S0))
+      vaE(code, st, jitEncVec3(0x4EA0_8400u64, d, VA_S0, c))
+    }
+  } else if (sub == 213u64) {
+    // i64x2.mul = ((a_lo * b_hi + a_hi * b_lo) << 32) + a_lo * b_lo
+    vaE(code, st, jitEncVec2(0x4EA0_0800u64, VA_S0, b))
+    vaE(code, st, jitEncVec3(0x4EA0_9C00u64, VA_S0, VA_S0, a))
+    vaE(code, st, jitEncVec2(0x6EA0_2800u64, VA_S0, VA_S0))
+    vaE(code, st, jitEncVec2(0x4F00_5400u64 | vaShlImm(64u64, 32u64), VA_S0, VA_S0))
+    vaE(code, st, jitEncVec2(0x0EA1_2800u64, VA_S1, a))
+    vaE(code, st, jitEncVec2(0x0EA1_2800u64, VA_S2, b))
+    vaE(code, st, jitEncVec3(0x2EA0_8000u64, VA_S0, VA_S1, VA_S2))
+    vaMovV(code, st, d, VA_S0)
+  } else if (sub == 234u64 || sub == 235u64 || sub == 246u64 || sub == 247u64) {
+    // pmin: b < a ? b : a, pmax: a < b ? b : a, selecting bits.
+    val sz = if (sub >= 246u64) { 0x0040_0000u64 } else { 0u64 }
+    val min = sub == 234u64 || sub == 246u64
+    vaE(code, st, jitEncVec3(0x6EA0_E400u64 | sz, VA_S0, if (min) { a } else { b }, if (min) { b } else { a }))
+    vaE(code, st, jitEncVec3(0x6E60_1C00u64, VA_S0, b, a))
+    vaMovV(code, st, d, VA_S0)
+  } else if (sub == 252u64 || sub == 253u64) {
+    // f64 -> i32 with saturation: through a saturated i64. The high half becomes zero.
+    val u = if (sub == 253u64) { 0x2000_0000u64 } else { 0u64 }
+    vaE(code, st, jitEncVec2(0x4EE1_B800u64 | u, VA_S0, a))
+    vaE(code, st, jitEncVec2(0x0EA1_4800u64 | u, d, VA_S0))
+  } else if (sub == 254u64 || sub == 255u64) {
+    val u = if (sub == 255u64) { 0x2000_0000u64 } else { 0u64 }
+    vaE(code, st, jitEncVec2(0x0F20_A400u64 | u, VA_S0, a))
+    vaE(code, st, jitEncVec2(0x4E61_D800u64 | u, d, VA_S0))
+  } else if (sub >= 0x105u64 && sub <= 0x108u64) {
+    // madd: (a * b) + c, nmadd: c - (a * b), both rounded twice.
+    val sz = if (sub >= 0x107u64) { 0x0040_0000u64 } else { 0u64 }
+    vaE(code, st, jitEncVec3(0x6E20_DC00u64 | sz, VA_S0, a, b))
+    if ((sub & 1u64) == 1u64) { vaE(code, st, jitEncVec3(0x4E20_D400u64 | sz, d, VA_S0, c)) }
+    else { vaE(code, st, jitEncVec3(0x4EA0_D400u64 | sz, d, c, VA_S0)) }
+  } else { st.fnFailed = 1u64 }
+}
+
+@noabort(strict)
+private fun vaBitselect(code: &mut Slice<U32>, st: &mut JitState, d: U64, a: U64, b: U64, c: U64) {
+  if (d == c) { vaE(code, st, jitEncVec3(0x6E60_1C00u64, d, a, b)) }        // BSL
+  else if (d == b) { vaE(code, st, jitEncVec3(0x6EA0_1C00u64, d, a, c)) }   // BIT
+  else if (d == a) { vaE(code, st, jitEncVec3(0x6EE0_1C00u64, d, b, c)) }   // BIF
+  else {
+    vaMovV(code, st, d, c)
+    vaE(code, st, jitEncVec3(0x6E60_1C00u64, d, a, b))
+  }
+}
+
+@noabort(strict)
+inline fun vsBitmaskWeights(w: U64, high: Bool): U64 =
+  if (w == 8u64) { 0x8040_2010_0804_0201u64 }
+  else if (w == 16u64) { if (high) { 0x0080_0040_0020_0010u64 } else { 0x0008_0004_0002_0001u64 } }
+  else { if (high) { 0x0000_0008_0000_0004u64 } else { 0x0000_0002_0000_0001u64 } }
+
+@noabort(strict)
+fun vaPool(code: &mut Slice<U32>, st: &mut JitState) {
+  // 16-byte aligned constant pool.
+  for (k in 0u64 until 3u64) {
+    if ((st.pos & 3u64) == 0u64 || st.litN == 0u64) { break }
+    vaE(code, st, 0xD503_201Fu64)
+  }
+  val pool = st.pos
+  for (k in 0u64 until VS_LITS) {
+    if (k >= st.litN) { break }
+    vaE(code, st, st.litLo[k])
+    vaE(code, st, st.litLo[k] >> 32u64)
+    vaE(code, st, st.litHi[k])
+    vaE(code, st, st.litHi[k] >> 32u64)
+  }
+  for (k in 0u64 until VS_LIT_USES) {
+    if (k >= st.litUses) { break }
+    val at = st.litSite[k].toU64()
+    val delta = pool +% st.litIdx[k].toU64() *% 4u64 -% at
+    if (at >= code.len || !jitDispFits(delta, 19u64)) { st.fnFailed = 1u64; return }
+    code[at] = (code[at].toU64() | ((delta & 0x7_FFFFu64) << 5u64)).truncU32()
+  }
+}
+
+@noabort(strict)
+private fun vaMath(code: &mut Slice<U32>, st: &mut JitState, sub: U64, kind: U32, n: U64,
+                   d: U64, a: U64, b: U64, c: U64) {
+  if (n == 1u64 && vaUnOp(sub) != 0u64) { vaE(code, st, jitEncVec2(vaUnOp(sub), d, a)) }
+  else if (n == 3u64 && kind == SK_TERN) { vaBitselect(code, st, d, a, b, c) }
+  else if (n == 2u64 && sub >= 156u64 && sub <= 159u64) { vaE(code, st, jitEncVec3(vaLongMul(sub -% 156u64, 0u64), d, a, b)) }
+  else if (n == 2u64 && sub >= 188u64 && sub <= 191u64) { vaE(code, st, jitEncVec3(vaLongMul(sub -% 188u64, 1u64), d, a, b)) }
+  else if (n == 2u64 && sub >= 220u64 && sub <= 223u64) { vaE(code, st, jitEncVec3(vaLongMul(sub -% 220u64, 2u64), d, a, b)) }
+  else if (n == 2u64 && vaBinOp(sub) != 0u64) {
+    val op = vaBinOp(sub)
+    val swap = (op & VA_SWAP) != 0u64
+    vaE(code, st, jitEncVec3(op & 0xFFFF_FFFFu64, d, if (swap) { b } else { a }, if (swap) { a } else { b }))
+    if ((op & VA_NOT) != 0u64) { vaE(code, st, jitEncVec2(0x6E20_5800u64, d, d)) }
+  } else { vaSeq(code, st, sub, d, a, b, c) }
+}
+
+@noabort(strict)
+private fun irReadQ(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, i: U64, tmp: U64): U64 {
+  val r = irReg(w, i)
+  if (r < 32u64) { return r }
+  irQMove(code, st, 32u64 +% tmp, irHome(w, i))
+  tmp
+}
+
+@noabort(strict)
+private fun irQShuffle(code: &mut Slice<U32>, st: &mut JitState, d: U64, x0: U64, y0: U64, low: U64, high: U64) {
+  var lo = low & 0x1F1F_1F1F_1F1F_1F1Fu64
+  var hi = high & 0x1F1F_1F1F_1F1F_1F1Fu64
+  val bits = 0x1010_1010_1010_1010u64
+  val onlyA = ((lo | hi) & bits) == 0u64
+  val onlyB = (lo & hi & bits) == bits
+  var a = x0
+  var b = y0
+  if (onlyA) { b = a }
+  if (onlyB) { a = b }
+  val one = a == b
+  val (e, n) = vsBroadcast(lo, hi, one)
+  if (e < 4u64) {
+    val per = 16u64 >> e
+    vaE(code, st, jitEncVec2(0x4E00_0400u64 | vaImm5(8u64 << e, n & (per -% 1u64)), d, if (n >= per) { b } else { a }))
+    return
+  }
+  for (flip in 0u64 until 2u64) {
+    val x = if (flip == 0u64) { a } else { b }
+    val y = if (flip == 0u64) { b } else { a }
+    if (flip != 0u64 && one) { break }
+    for (s in 0u64 until 16u64) {
+      if (vsMatches(lo, hi, VP_EXT, s, flip != 0u64, one)) {
+        if (s == 0u64) { vaMovV(code, st, d, x) }
+        else { vaE(code, st, jitEncVec3(0x6E00_0000u64 | (s << 11u64), d, x, y)) }
+        return
+      }
+    }
+    for (kind in VP_ZIP1 until VP_REV64 +% 1u64) {
+      for (sz in 0u64 until 4u64) {
+        val rev = kind >= VP_REV16
+        if (kind != VP_EXT && !(kind == VP_REV16 && sz > 0u64) && !(kind == VP_REV32 && sz > 1u64) &&
+            !(kind == VP_REV64 && sz > 2u64) && vsMatches(lo, hi, kind, sz, flip != 0u64, one)) {
+          if (rev) { vaE(code, st, jitEncVec2(vaPermOp(kind, sz), d, x)) }
+          else { vaE(code, st, jitEncVec3(vaPermOp(kind, sz), d, x, y)) }
+          return
+        }
+      }
+    }
+  }
+  if (one) {
+    lo = lo & 0x0F0F_0F0F_0F0F_0F0Fu64
+    hi = hi & 0x0F0F_0F0F_0F0F_0F0Fu64
+    vaConstV(code, st, VA_S2, lo, hi)
+    vaE(code, st, jitEncVec3(0x4E00_0000u64, d, a, VA_S2))
+    return
+  }
+  // Two-register TBL reads the consecutive pair v30, v31.
+  vaMovV(code, st, VA_S1, a)
+  vaMovV(code, st, VA_S0, b)
+  vaConstV(code, st, VA_S2, lo, hi)
+  vaE(code, st, jitEncVec3(0x4E00_2000u64, d, VA_S1, VA_S2))
+
+}
+
+@noabort(strict)
+private fun irQShift(code: &mut Slice<U32>, work: &Slice<U32>, st: &mut JitState, d: U64, a: U64, value: U64, sub: U64, w: U64) {
+  val kind = (sub -% 107u64) & 31u64      // shl, shr_s, shr_u at 107, 139, 171, 203
+  if (irOp(work, value) == IR_CONST) {
+    val n = vsShiftCount(irImmLo(work, value), w)
+    if (n == 0u64) { vaMovV(code, st, d, a) }
+    else if (kind == 0u64) { vaE(code, st, jitEncVec2(0x4F00_5400u64 | vaShlImm(w, n), d, a)) }
+    else { vaE(code, st, jitEncVec2((if (kind == 1u64) { 0x4F00_0400u64 } else { 0x6F00_0400u64 }) | vaShrImm(w, n), d, a)) }
+    return
+  }
+  val c = irReadG(code, work, st, value, JR_S0)
+  // SSHL / USHL shift left by a signed lane count, so right shifts negate it.
+  vaE(code, st, jitEncBitfield(JO_UBFM, false, JR_S0, c, 0u64, vaLog2(w) +% 2u64))
+  if (kind != 0u64) { vaE(code, st, jitEncRRR(JO_SUB_R, true, JR_S0, JR_ZR, JR_S0, 0u64, 0u64)) }
+  vaE(code, st, jitEncVec2(0x4E00_0C00u64 | vaImm5(w, 0u64), VA_S0, JR_S0))
+  vaE(code, st, jitEncVec3((if (kind == 1u64) { 0x4E20_4400u64 } else { 0x6E20_4400u64 }) | vaSize(w), d, a, VA_S0))
+
+}
+
+@noabort(strict)
+private fun irQTest(code: &mut Slice<U32>, st: &mut JitState, d: U64, a: U64, sub: U64, w: U64) {
+  if (sub == 83u64 || sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
+    irQFlags(code, st, a, sub, w)
+    jEmit(code, st, jitEncCsel(JO_CSINC, false, d, JR_ZR, JR_ZR, if (sub == 83u64) { JC_EQ } else { JC_NE }))
+    return
+  }
+  if (w == 64u64) {
+    vaE(code, st, jitEncFmovFromFp(true, JR_S0, a))
+    vaE(code, st, jitEncVec2(0x4E18_3C00u64, JR_S1, a))
+    vaE(code, st, jitEncBitfield(JO_UBFM, true, JR_S0, JR_S0, 63u64, 63u64))
+    vaE(code, st, jitEncBitfield(JO_UBFM, true, JR_S1, JR_S1, 63u64, 63u64))
+    vaE(code, st, jitEncRRR(JO_ADD_R, true, d, JR_S0, JR_S1, 0u64, 1u64))
+    return
+  }
+  // Broadcast each sign bit over its lane, keep bit `lane`, add across.
+  vaE(code, st, jitEncVec2(0x4F00_0400u64 | vaShrImm(w, w -% 1u64), VA_S0, a))
+  vaConstV(code, st, VA_S1, vsBitmaskWeights(w, false), vsBitmaskWeights(w, true))
+  vaE(code, st, jitEncVec3(0x4E20_1C00u64, VA_S0, VA_S0, VA_S1))
+  if (w == 8u64) {
+    vaE(code, st, jitEncVec3(0x6E00_4000u64, VA_S1, VA_S0, VA_S0))               // EXT #8
+    vaE(code, st, jitEncVec3(0x4E00_3800u64, VA_S0, VA_S0, VA_S1))               // ZIP1 .16b
+  }
+  vaE(code, st, jitEncVec2(0x4E31_B800u64 | vaSize(if (w == 8u64) { 16u64 } else { w }), VA_S0, VA_S0))
+  vaE(code, st, jitEncFmovFromFp(false, d, VA_S0))
+
+}
+
+@noabort(strict)
+private fun irQMem(code: &mut Slice<U32>, work: &Slice<U32>, st: &mut JitState, i: U64, d: U64, sub: U64, w: U64, lane: U64) {
+  val shift = if (sub == 0u64 || sub == 11u64) { 4u64 } else if (sub <= 6u64) { 3u64 } else { vaLog2(w) }
+  val store = sub == 11u64 || (sub >= 88u64 && sub <= 91u64)
+  val insert = sub >= 84u64 && sub <= 87u64
+  val ldr = if (shift == 4u64) { JO_LDR_Q } else { 0x3D40_0000u64 | (shift << 30u64) }
+  val opc = if (store) { ldr -% 0x0040_0000u64 } else { ldr }
+  val v = if (store || insert) { irReadQ(code, work, st, irB(work, i), 27u64) } else { d }
+  var r = if (insert) { VA_S0 } else { v }
+  if (store && lane != 0u64) {
+    r = VA_S0
+    jEmit(code, st, jitEncVec2(0x5E00_0400u64 | vaImm5(w, lane), r, v))
+  }
+  val a = irA(work, i)
+  var off = irImmLo(work, i)
+  var base = jHeap(st)
+  var index = IR_NONE
+  if (irOp(work, a) == IR_CONST) { off = off +% irImmLo(work, a) }
+  else {
+    val addr = irReadG(code, work, st, a, JR_S0)
+    if (off == 0u64) { index = addr }
+    else { jEmit(code, st, jitEncAddExt(JR_S0, base, addr, 2u64, 0u64)); base = JR_S0 }
+  }
+  val scaled = off >> (shift & 7u64)
+  if (index != IR_NONE) { jEmit(code, st, jitEncLdStReg(vaRegForm(opc, true), r, base, index)) }
+  else if (scaled < 4096u64 && (scaled << (shift & 7u64)) == off) {
+    jEmit(code, st, jitEncLdStImm(opc, r, base, scaled))
+  } else if (off <= 255u64) {
+    jEmit(code, st, (opc & 0xFEFF_FFFFu64) | (off << 12u64) | (base << 5u64) | r)
+  } else {
+    jMovImm(code, st, JR_S1, off)
+    jEmit(code, st, jitEncLdStReg(vaRegForm(opc, false), r, base, JR_S1))
+  }
+  if (insert) {
+    vaMovV(code, st, d, v)
+    jEmit(code, st, jitEncVec2(0x6E00_0400u64 | vaImm5(w, lane), d, r))
+  } else if (sub >= 1u64 && sub <= 6u64) {
+    val k = if ((sub & 1u64) == 1u64) { 0u64 } else { 2u64 }
+    jEmit(code, st, jitEncVec2(vaLong(k, (sub -% 1u64) >> 1u64), d, r))
+  } else if (sub >= 7u64 && sub <= 10u64) {
+    jEmit(code, st, jitEncVec2(0x4E00_0400u64 | vaImm5(w, 0u64), d, r))
+  }
+}
+
+@noabort(strict)
+fun irSelectQ(code: &mut Slice<U32>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val op = irOp(work, i)
+  val x = irA(work, i)
+  val y = irB(work, i)
+  if (op == IR_QJOIN) {
+    if (irOp(work, x) == IR_CONST && irOp(work, y) == IR_CONST) {
+      vaConstV(code, st, d, irImm(work, x), irImm(work, y))
+    } else {
+      val l = irReadG(code, work, st, x, JR_S0)
+      jEmit(code, st, jitEncFmovToFp(true, d, l))
+      val h = irReadG(code, work, st, y, JR_S0)
+      jEmit(code, st, jitEncVec2(0x4E18_1C00u64, d, h))
+    }
+    return
+  }
+  val sub = irQSub(work, i)
+  val kind = irQKind(work, i)
+  val lane = irQLane(work, i)
+  val w = simdShapeW(sub.truncU32())
+  if (kind >= SK_LOAD && kind <= SK_STORELANE) { irQMem(code, work, st, i, d, sub, w, lane); return }
+  if (kind == SK_SPLAT) {
+    if (irOp(work, x) == IR_CONST) {
+      val bits = vsDup64(irImm(work, x), w)
+      vaConstV(code, st, d, bits, bits)
+    } else {
+      val fp = irFp(work, x)
+      val a = if (fp) { irReadF(code, work, st, x, 26u64) } else { irReadG(code, work, st, x, JR_S0) }
+      jEmit(code, st, jitEncVec2((if (fp) { 0x4E00_0400u64 } else { 0x4E00_0C00u64 }) | vaImm5(w, 0u64), d, a))
+    }
+    return
+  }
+  val a = irReadQ(code, work, st, x, 26u64)
+  if (sub == IR_Q_ROL32 || sub == IR_Q_ROL64) {
+    val width = if (sub == IR_Q_ROL32) { 32u64 } else { 64u64 }
+    val n = irImmLo(work, i)
+    if (veArmQ(code, st, sub, n, d, a, a)) { return }
+    jEmit(code, st, jitEncVec2(0x4F00_5400u64 | vaShlImm(width, n), d, a))
+    jEmit(code, st, jitEncVec2(0x6F00_4400u64 | vaShrImm(width, width -% n), d, a))
+    return
+  }
+  if (op == IR_QPART) {
+    jEmit(code, st, jitEncVec2(0x4E00_3C00u64 | vaImm5(64u64, irC(work, i)), d, a))
+  } else if (kind == SK_EXTRACT) {
+    val opc = if (irFp(work, i)) { 0x5E00_0400u64 } else if (w == 64u64) { 0x4E00_3C00u64 }
+              else if (sub == 21u64 || sub == 24u64) { 0x0E00_2C00u64 } else { 0x0E00_3C00u64 }
+    jEmit(code, st, jitEncVec2(opc | vaImm5(w, lane), d, a))
+  } else if (kind == SK_REPLACE) {
+    val fp = irFp(work, y)
+    val b = if (fp) { irReadF(code, work, st, y, 27u64) } else { irReadG(code, work, st, y, JR_S0) }
+    vaMovV(code, st, d, a)
+    jEmit(code, st, jitEncVec2((if (fp) { 0x6E00_0400u64 } else { 0x4E00_1C00u64 }) | vaImm5(w, lane), d, b))
+  } else if (kind == SK_TEST) { irQTest(code, st, d, a, sub, w) }
+  else if (kind == SK_SHIFT) { irQShift(code, work, st, d, a, y, sub, w) }
+  else {
+    val b = if (op == IR_SIMD1) { a } else { irReadQ(code, work, st, y, 27u64) }
+    if (sub == IR_Q_EOR3 || sub == IR_Q_BCAX) {
+      val c = irReadQ(code, work, st, irC(work, i), 28u64)
+      jEmit(code, st, if (sub == IR_Q_EOR3) { jitEncEor3(d, a, b, c) } else { jitEncBcax(d, a, b, c) })
+    } else if (sub == IR_Q_RAX1) {
+      jEmit(code, st, jitEncRax1(d, a, b))
+    } else if (veArmQ(code, st, sub, irImmLo(work, i), d, a, b)) {
+    } else if (sub == IR_Q_MUL32 || sub == IR_Q_MUL64) {
+      jEmit(code, st, jitEncVec3(vaMulElem(sub == IR_Q_MUL64, irImmLo(work, i)), d, a, b))
+    } else if (kind == SK_SHUFFLE) {
+      val pc = irImmLo(work, i)
+      irQShuffle(code, st, d, a, b, jInsnW1(vm, pc -% 2u64), jInsnW1(vm, pc -% 1u64))
+    } else if (sub == SIMD_SELECT2.toU64()) {
+      val c = irReadG(code, work, st, irC(work, i), JR_S0)
+      jEmit(code, st, jitEncAddSubImm(JO_SUBS_I, false, JR_ZR, c, 0u64, false))
+      jEmit(code, st, jitEncCsel(JO_CSINV, true, JR_S1, JR_ZR, JR_ZR, JC_EQ))
+      jEmit(code, st, jitEncVec2(0x4E08_0C00u64, VA_S1, JR_S1))
+      vaBitselect(code, st, d, a, b, VA_S1)
+    } else {
+      val c = if (op == IR_SIMD3) { irReadQ(code, work, st, irC(work, i), 28u64) } else { a }
+      vaMath(code, st, sub, kind, op -% IR_SIMD1 +% 1u64, d, a, b, c)
+    }
+  }
+}
+
+@noabort(strict)
+private fun irQFlags(code: &mut Slice<U32>, st: &mut JitState, a: U64, sub: U64, w: U64) {
+  val all = sub != 83u64
+  if (all) { vaE(code, st, jitEncVec2(0x4E20_9800u64 | vaSize(w), VA_S0, a)) } // CMEQ #0
+  val s = if (all) { VA_S0 } else { a }
+  vaE(code, st, jitEncVec3(0x6EA0_A400u64, VA_S0, s, s))                        // UMAXP .4s
+  vaE(code, st, jitEncFmovFromFp(true, JR_S0, VA_S0))
+  vaE(code, st, jitEncAddSubImm(JO_SUBS_I, true, JR_ZR, JR_S0, 0u64, false))
+}
+
+@noabort(strict)
+fun irQBranch(code: &mut Slice<U32>, w: &Slice<U32>, st: &mut JitState, c: U64): U64 {
+  val a = irReadQ(code, w, st, irA(w, c), 26u64)
+  val sub = irQSub(w, c)
+  irQFlags(code, st, a, sub, simdShapeW(sub.truncU32()))
+  jitEncBcond(if (sub == 83u64) { JC_NE } else { JC_EQ })
+}

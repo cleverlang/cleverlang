@@ -1,0 +1,192 @@
+package ssa
+
+// x86-64 frame, memory and argument conventions.
+
+@noabort(strict)
+inline fun xVmOff(w: U64): U64 = (JCTX_VMWORDS +% w) *% 8u64
+
+@noabort(strict)
+inline fun xMinMaxOpcode(v1IsA: Bool, gt: Bool): U64 =
+  if (v1IsA == gt) { 0x5Fu64 } else { 0x5Du64 }
+
+@noabort(strict)
+inline fun xRmwExt(kind: U64): U64 =
+  if (kind == 0u64) { 0u64 } else if (kind == 1u64) { 5u64 }
+  else if (kind == 7u64) { 4u64 } else if (kind == 8u64) { 1u64 }
+  else if (kind == 9u64) { 6u64 } else { 8u64 }
+
+@noabort(strict)
+fun xEmitMemLoadOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, d: U64, base: U64, idx: U64, scale: U64, disp: U64) {
+  if (op == 0x28u64 || op == 0x35u64) {
+    xEmitRex(code, st, false, d, idx, base, false)
+    xB(code, st, 0x8Bu64)
+  } else if (op == 0x29u64) {
+    xEmitRex(code, st, true, d, idx, base, false)
+    xB(code, st, 0x8Bu64)
+  } else if (op == 0x2Cu64 || op == 0x30u64) {
+    xEmitRex(code, st, op == 0x30u64, d, idx, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xBEu64)
+  } else if (op == 0x2Du64 || op == 0x31u64) {
+    xEmitRex(code, st, false, d, idx, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xB6u64)
+  } else if (op == 0x2Eu64 || op == 0x32u64) {
+    xEmitRex(code, st, op == 0x32u64, d, idx, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xBFu64)
+  } else if (op == 0x2Fu64 || op == 0x33u64) {
+    xEmitRex(code, st, false, d, idx, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xB7u64)
+  } else {
+    xEmitRex(code, st, true, d, idx, base, false)
+    xB(code, st, 0x63u64)
+  }
+  xMemSib(code, st, d, base, idx, scale, disp)
+}
+
+@noabort(strict)
+fun xEmitMemStoreOp(code: &mut Slice<U8>, st: &mut JitState, op: U64, rv: U64, base: U64, idx: U64, scale: U64, disp: U64) {
+  if (op == 0x37u64) {
+    xEmitRex(code, st, true, rv, idx, base, false)
+    xB(code, st, 0x89u64)
+  } else if (op == 0x36u64 || op == 0x3Eu64) {
+    xEmitRex(code, st, false, rv, idx, base, false)
+    xB(code, st, 0x89u64)
+  } else if (op == 0x3Bu64 || op == 0x3Du64) {
+    xB(code, st, 0x66u64)
+    xEmitRex(code, st, false, rv, idx, base, false)
+    xB(code, st, 0x89u64)
+  } else {
+    xEmitRex(code, st, false, rv, idx, base, rv >= 4u64)
+    xB(code, st, 0x88u64)
+  }
+  xMemSib(code, st, rv, base, idx, scale, disp)
+}
+
+@noabort(strict)
+fun xEmitMemLoadDisp(code: &mut Slice<U8>, st: &mut JitState, op: U64, d: U64, base: U64, disp: U64) {
+  if (op == 0x28u64 || op == 0x35u64) {
+    xEmitRex(code, st, false, d, 0u64, base, false)
+    xB(code, st, 0x8Bu64)
+  } else if (op == 0x29u64) {
+    xEmitRex(code, st, true, d, 0u64, base, false)
+    xB(code, st, 0x8Bu64)
+  } else if (op == 0x2Cu64 || op == 0x30u64) {
+    xEmitRex(code, st, op == 0x30u64, d, 0u64, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xBEu64)
+  } else if (op == 0x2Du64 || op == 0x31u64) {
+    xEmitRex(code, st, false, d, 0u64, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xB6u64)
+  } else if (op == 0x2Eu64 || op == 0x32u64) {
+    xEmitRex(code, st, op == 0x32u64, d, 0u64, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xBFu64)
+  } else if (op == 0x2Fu64 || op == 0x33u64) {
+    xEmitRex(code, st, false, d, 0u64, base, false)
+    xB(code, st, 0x0Fu64); xB(code, st, 0xB7u64)
+  } else {
+    xEmitRex(code, st, true, d, 0u64, base, false)
+    xB(code, st, 0x63u64)
+  }
+  xMemDisp(code, st, d, base, disp)
+}
+
+@noabort(strict)
+fun xEmitMemStoreDisp(code: &mut Slice<U8>, st: &mut JitState, op: U64, rv: U64, base: U64, disp: U64) {
+  if (op == 0x37u64) {
+    xEmitRex(code, st, true, rv, 0u64, base, false)
+    xB(code, st, 0x89u64)
+  } else if (op == 0x36u64 || op == 0x3Eu64) {
+    xEmitRex(code, st, false, rv, 0u64, base, false)
+    xB(code, st, 0x89u64)
+  } else if (op == 0x3Bu64 || op == 0x3Du64) {
+    xB(code, st, 0x66u64)
+    xEmitRex(code, st, false, rv, 0u64, base, false)
+    xB(code, st, 0x89u64)
+  } else {
+    xEmitRex(code, st, false, rv, 0u64, base, rv >= 4u64)
+    xB(code, st, 0x88u64)
+  }
+  xMemDisp(code, st, rv, base, disp)
+}
+
+@noabort(strict)
+inline fun xArgOff(k: U64): U64 =
+  if (k < JIT_MAX_ARGS) { JCTX_ARGS +% (k *% 8u64) }
+  else { JCTX_XARGS +% ((k -% JIT_MAX_ARGS) *% 8u64) }
+
+@noabort(strict)
+private fun xConvertAbi(code: &mut Slice<U8>, st: &mut JitState, n: U64, sig: U64,
+                        widths: U64, results: Bool, pack: Bool) {
+  if (sig == 0u64) { return }
+  for (i in 0u64 until JIT_MAX_PARAMS) {
+    if (i >= n) { break }
+    val k = if (pack) { i } else { n -% 1u64 -% i }
+    val fp = jFpCount(sig, k)
+    val gp = k -% fp
+    val floating = jFpBit(sig, k)
+    if (if (floating) { fp < 8u64 } else { gp < XJIT_NCANON }) {
+      val off = if (results) { JCTX_RESULTS +% k *% 8u64 } else { xArgOff(k) }
+      val r = if (k < XJIT_NCANON) { xjitOpReg(k) } else { XR_S0 }
+      if (pack && k >= XJIT_NCANON) { xLdCtx(code, st, r, off) }
+      if (floating) { xVmovGpr(code, st, jFpBit(widths, k), pack, fp, r) }
+      else if (pack) { xMov64(code, st, xjitOpReg(gp), r) }
+      else { xMov64(code, st, r, xjitOpReg(gp)) }
+      if (!pack && k >= XJIT_NCANON) { xStCtx(code, st, off, r) }
+    }
+  }
+}
+
+@noabort(strict)
+fun xCanonicalEntry(code: &mut Slice<U8>, st: &mut JitState, sig: U64, widths: U64, res: U64) {
+  xConvertAbi(code, st, st.nParams, sig, widths, false, true)
+  if ((res & 255u64) != 0u64) {
+    xAluRI(code, st, true, 5u64, XR_RSP, 8u64)
+    val site = xCallRel(code, st)
+    xAluRI(code, st, true, 0u64, XR_RSP, 8u64)
+    xConvertAbi(code, st, st.nResults, res & 255u64, res >> 8u64, true, false)
+    xEmitRet(code, st)
+    xPatchRel32(code, st, site, st.pos)
+  }
+}
+
+@noabort(strict)
+fun xTypedFallback(code: &mut Slice<U8>, st: &mut JitState, sig: U64, widths: U64, res: U64, target: U64) {
+  xConvertAbi(code, st, st.nParams, sig, widths, false, false)
+  if (target == st.commonFb) { xMovImm(code, st, XR_S1, st.curFn) }
+  if ((res & 255u64) != 0u64) {
+    xAluRI(code, st, true, 5u64, XR_RSP, 8u64)
+    val site = xCallRel(code, st)
+    xPatchRel32(code, st, site, target)
+    xAluRI(code, st, true, 0u64, XR_RSP, 8u64)
+    xConvertAbi(code, st, st.nResults, res & 255u64, res >> 8u64, true, true)
+    xEmitRet(code, st)
+  } else {
+    val site = xJmpRel(code, st)
+    xPatchRel32(code, st, site, target)
+  }
+}
+
+const X_LOOP_PLAN: U64 = X_MOD_FP +% 16u64
+const X_LOOP_MAXPLANS: U64 = 16u64
+const XR_BUDGET: U64 = XR_RBP
+const XR_LIMIT: U64 = XR_R13
+
+@noabort(strict)
+fun xReadHeight(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
+  xMov32(code, st, r, XR_BUDGET)
+  xShiftImm(code, st, false, 5u64, r, J_STACK_SHIFT)
+}
+
+@noabort(strict)
+fun xReadDepth(code: &mut Slice<U8>, st: &mut JitState, r: U64) {
+  xMov32(code, st, r, XR_BUDGET)
+  xAluRI(code, st, false, 4u64, r, J_STACK_DEPTH_MASK)
+}
+
+@noabort(strict)
+inline fun xImportFrame(np: U64): U64 =
+  if (np > JIT_MAX_ARGS) { (np | 1u64) *% 8u64 } else { 8u64 }
+
+const X_UNIQUE: U64 = JW_SLOW +% JIT_MAX_FUNCS
+const X_MOD_FP: U64 = X_UNIQUE +% 512u64
+const X_FROZEN: U64 = X_MOD_FP +% 1u64
+const X_TYPED_TABLE: U64 = X_MOD_FP +% 2u64
+const X_LEAF_GUARD: U64 = JW_REGION -% 2048u64

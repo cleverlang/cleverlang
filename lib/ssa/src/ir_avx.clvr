@@ -1,4 +1,4 @@
-package clever_wasm
+package ssa
 
 // AVX2 / AVX-512 lowering of the same IR_RUN plans as NEON. Keep
 // byte and halfword broadcasts on AVX2 even on AVX-512F-only hosts.
@@ -266,7 +266,7 @@ private fun ivAvxBundle(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState,
     val gap = if (dot) { (v.shift -% 1u64) *% ivPitch(w, v, k) } else { 8u64 }
     if (dot || jFpBit(v.shift, k)) {
       xLeaDisp(code, st, true, XR_S0, p, gap)
-      xCmpRM(code, st, true, XR_S0, XR_CTX, JCTX_MEMLIM)
+      xCmpRM(code, st, true, XR_S0, xCtx(st), ssaMemLimit(st))
       slow[n & 15u64] = xJccRel(code, st, XC_G)
       n = n +% 1u64
     }
@@ -280,7 +280,7 @@ private fun ivAvxBundle(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState,
   }
   for (k in 0u64 until 8u64) {
     if (k >= v.count) { break }
-    xAluRR(code, st, true, 0x01u64, v.gp[k], XR_MEMBASE)
+    xAluRR(code, st, true, 0x01u64, v.gp[k], xHeap(st))
   }
   if (v.mode == IV_DOT) {
     val seed = ivHome(v, irxHome(w, ivArg(w, i, 3u64)))
@@ -487,7 +487,7 @@ private fun ivAvxBytes(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
   var slow = [0u64; 4]
   for (k in 0u64 until 2u64) {
     xLeaSib(code, st, true, XR_S1, v.gp[k], XR_S0, 0u64, 0u64 -% 8u64)
-    xCmpRM(code, st, true, XR_S1, XR_CTX, JCTX_MEMLIM)
+    xCmpRM(code, st, true, XR_S1, xCtx(st), ssaMemLimit(st))
     slow[k] = xJccRel(code, st, XC_G)
   }
   // Reject intersection in either direction before the first write.
@@ -498,8 +498,8 @@ private fun ivAvxBytes(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, 
   xNeg(code, st, true, XR_S1)
   xAluRR(code, st, true, 0x39u64, XR_S1, XR_S0)
   slow[3] = xJccRel(code, st, XC_B)
-  xAluRR(code, st, true, 0x01u64, a, XR_MEMBASE)
-  xAluRR(code, st, true, 0x01u64, b, XR_MEMBASE)
+  xAluRR(code, st, true, 0x01u64, a, xHeap(st))
+  xAluRR(code, st, true, 0x01u64, b, xHeap(st))
   ivAvxLoop(code, w, st, v, XR_S0, false, 6u64, false)
   xVzeroupper(code, st)
   ivAvxSave(code, w, st, v, true)
@@ -588,7 +588,7 @@ fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
     else { xLeaDisp(code, st, true, XR_S0, p, v.width -% 8u64) }
     // MEMLIM is the signed length minus eight. Both effective
     // address addition and the exclusive end use full 64-bit arithmetic.
-    xCmpRM(code, st, true, XR_S0, XR_CTX, JCTX_MEMLIM)
+    xCmpRM(code, st, true, XR_S0, xCtx(st), ssaMemLimit(st))
     slow[n & 63u64] = xJccRel(code, st, XC_G)
     n = n +% 1u64
     if (affine && v.writes != 0u64 && k != 0u64) {
@@ -615,7 +615,7 @@ fun ivAvx(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, i: U64, d: U6
   }
   for (k in 0u64 until 8u64) {
     if (k >= v.count) { break }
-    xAluRR(code, st, true, 0x01u64, v.gp[k], XR_MEMBASE)
+    xAluRR(code, st, true, 0x01u64, v.gp[k], xHeap(st))
   }
   ivAvxFolds(code, w, st, v, i, 1u64, full)
   ivAvxSetup(code, w, st, v, i, full)
