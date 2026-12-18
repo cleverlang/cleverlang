@@ -1,0 +1,593 @@
+package clever_wasm
+
+// All operands, links, argument offsets and predecessor indices are U16.
+// Ordinals include one terminator per block and can exceed 65535, so live
+// ranges and spill-slot endpoints use U32. Reserve address space, then
+// initialize each row at creation. No function clears these capacities.
+const IR_MAX_INSTS: U64 = 65534u64
+const IR_MAX_BLOCKS: U64 = 8191u64
+const IR_MAX_VARS: U64 = 448u64
+const IR_MAX_ARGS: U64 = 65535u64
+const IR_MAX_BC: U64 = 98304u64
+const IR_MAX_EDGES: U64 = 32768u64
+const IR_GVN_SIZE: U64 = 65536u64
+const IR_MAX_PATCHES: U64 = 32768u64
+const IR_NONE: U64 = 0xFFFFu64
+const IR_NO_BLK: U64 = 0xFFFFu64
+const IR_BLOCK_BITS: U64 = 13u64
+const IR_BLOCK_MASK: U64 = 8191u64
+const IR_EXPAND_LIMIT: U64 = 16384u64
+
+// Absolute U32 word indices. Leave the sentinel row outside every live
+// column. The arena starts directly after the height and reachability map.
+const IRW_META: U64 = JW_INFO +% JIT_MAX_FN_INSNS
+const IRW_AB: U64 = IRW_META +% 65536u64
+const IRW_CUSE: U64 = IRW_AB +% 65536u64
+const IRW_IMMLO: U64 = IRW_CUSE +% 65536u64
+const IRW_IMMHI: U64 = IRW_IMMLO +% 65536u64
+const IRW_LINK: U64 = IRW_IMMHI +% 65536u64
+const IRW_ALLOC: U64 = IRW_LINK +% 65536u64
+const IRW_LIVE: U64 = IRW_ALLOC +% 65536u64
+const IRW_END: U64 = IRW_LIVE +% 65536u64
+const IRW_ORD: U64 = IRW_END +% 65536u64
+const IRW_ALIAS: U64 = IRW_ORD +% 65536u64
+const IRW_BHEAD: U64 = IRW_ALIAS +% 65536u64
+const IRW_BTERM: U64 = IRW_BHEAD +% 8192u64
+const IRW_BSUCC: U64 = IRW_BTERM +% 8192u64
+const IRW_BDOM: U64 = IRW_BSUCC +% 8192u64
+const IRW_BDOM2: U64 = IRW_BDOM +% 8192u64
+const IRW_BLOOP: U64 = IRW_BDOM2 +% 8192u64
+const IRW_BRANGE: U64 = IRW_BLOOP +% 8192u64
+const IRW_BEND: U64 = IRW_BRANGE +% 8192u64
+const IRW_BPOS: U64 = IRW_BEND +% 8192u64
+const IRW_BPRE: U64 = IRW_BPOS +% 8192u64
+const IRW_PRED: U64 = IRW_BPRE +% 8192u64
+const IRW_ARGS: U64 = IRW_PRED +% IR_MAX_EDGES
+const IRW_UNDO: U64 = IRW_ARGS +% 65536u64
+// UNDO holds either the rename stack and phi worklists or a per-ordinal
+// map. Neither overlaps the DFS intervals in DOMSPAN. The sparse frontier
+// temporarily owns [BCBLK, JW_SLOW), with 13-bit blocks and 19-bit links.
+const IRW_DOMSPAN: U64 = IRW_UNDO +% 73728u64
+const IRW_BCBLK: U64 = IRW_DOMSPAN +% 8192u64
+const IRW_GVN: U64 = IRW_BCBLK +% IR_MAX_BC
+const IRW_PATCH: U64 = IRW_GVN +% IR_GVN_SIZE
+const IRW_SCRATCH: U64 = IRW_PATCH +% 2u64 *% IR_MAX_PATCHES
+
+// Counting sort indexes an ordinal per instruction and per terminator.
+// A separate live range hint survives both integer and FP allocation.
+const IRS_SORT: U64 = 73728u64
+const IRS_HINT: U64 = IRS_SORT +% 65536u64
+const IRS_WORDS: U64 = IRS_HINT +% 65536u64
+
+const IR_TY_VOID: U64 = 0u64
+const IR_TY_I32: U64 = 1u64
+const IR_TY_I64: U64 = 2u64
+const IR_TY_F32: U64 = 3u64
+const IR_TY_F64: U64 = 4u64
+const IR_TY_V128: U64 = 5u64
+
+// IR_CALL names the opcode. Its independent effect bit is IR_CALL_FLAG.
+const IR_PURE: U64 = 1u64
+const IR_MEM_READ: U64 = 2u64
+const IR_MEM_WRITE: U64 = 4u64
+const IR_CALL_FLAG: U64 = 8u64
+const IR_TRAP: U64 = 16u64
+
+const IRA_DEAD: U64 = 1u64
+const IRA_FUSED: U64 = 2u64
+const IRA_CROSS_CALL: U64 = 4u64
+const IRA_PINNED: U64 = 8u64
+
+const IRA_CALL_SAVE: U64 = 16u64
+const IRA_SET_FLAGS: U64 = 32u64
+const IRA_CARRY_CSET: U64 = 64u64
+const IRA_CARRY_ADC: U64 = 128u64
+
+const IRA_COLD_INPUT: U64 = 512u64
+
+const IRB_COLD_TRAP: U64 = 8u64
+const IRB_COLD_EXIT: U64 = 16u64
+const IRB_COLD: U64 = IRB_COLD_TRAP | IRB_COLD_EXIT
+const IRB_COLD_SAVE: U64 = 32u64
+
+const IR_NOP: U64 = 0u64
+const IR_PARAM: U64 = 1u64
+const IR_CONST: U64 = 2u64
+const IR_PHI: U64 = 3u64
+const IR_COPY: U64 = 4u64
+const IR_VGET: U64 = 5u64
+const IR_VSET: U64 = 6u64
+const IR_GGET: U64 = 7u64
+const IR_GSET: U64 = 8u64
+const IR_MEM_SIZE: U64 = 9u64
+const IR_MEM_BASE: U64 = 10u64
+const IR_LOAD: U64 = 11u64
+const IR_STORE: U64 = 12u64
+const IR_UNOP: U64 = 13u64
+const IR_BINOP: U64 = 14u64
+// i64 binop pseudo-opcode: the high 64 bits of the unsigned 128-bit
+// product of A and B (UMULH / MUL), recognized by irMulHiRoot.
+const IR_MULHU: U64 = 0xE2u64
+const IR_MULHS: U64 = 0xE3u64
+// Low 32 bits of a + (b << imm), with operands of either integer width.
+const IR_LEA32: U64 = 0xE4u64
+const IR_CMP: U64 = 15u64
+const IR_SELECT: U64 = 16u64
+const IR_CALL: U64 = 17u64
+const IR_CALL_IND: U64 = 18u64
+const IR_CALL_RES: U64 = 19u64
+
+const IR_MEM_GROW: U64 = 20u64
+const IR_MEM_COPY: U64 = 21u64
+const IR_MEM_FILL: U64 = 22u64
+
+const IR_MEM_OFF: U64 = 23u64
+// Indexed operations carry log2(scale) in immHi. A constant operand A
+// denotes a displacement from linear memory, otherwise A is a native base.
+// B is the load index or store data. Store index is C, opcode is immLo.
+const IR_LOAD_OFF: U64 = 24u64
+const IR_STORE_OFF: U64 = 25u64
+const IR_DEPTH: U64 = 26u64
+const IR_MAP: U64 = 27u64
+const IR_PACK: U64 = 28u64
+// A guarded vector prefix is an SSA tuple. Its first result counts
+// completed iterations. Projections carry ordered scalar reductions.
+const IR_RUN: U64 = 29u64
+const IR_FOLD: U64 = 30u64
+// Explicit cross-region homes are private to this native activation,
+// independent of linear memory. Ordinary SSA spills occupy [0, 480).
+const IR_FRAME_READ: U64 = 31u64
+const IR_FRAME_WRITE: U64 = 32u64
+const IR_MEM_INIT: U64 = 33u64
+const IR_DATA_DROP: U64 = 34u64
+const IR_QJOIN: U64 = 35u64
+const IR_QPART: U64 = 36u64
+const IR_SIMD1: U64 = 37u64
+const IR_SIMD2: U64 = 38u64
+const IR_SIMD3: U64 = 39u64
+const IR_TABLE_GET: U64 = 40u64
+const IR_TABLE_SET: U64 = 41u64
+// BITSET tests index A in the 64-bit set B. LOOKUP reads entry A
+// from an immutable table (immLo argument offset, immHi log2 width,
+// C default index). Table elements are bits, never SSA operands.
+const IR_BITSET: U64 = 42u64
+const IR_LOOKUP: U64 = 43u64
+// Exception handling (src/jit_eh.clvr). Opcodes 60..79 belong to it.
+const IR_EH_STATUS: U64 = 60u64     // i32: status a guarded call left in the context (cleared)
+const IR_EH_CATCH: U64 = 61u64      // helper call, i32: handler position at the site pc imm (vmEhCatch)
+const IR_EH_PAYLOAD: U64 = 62u64    // payload word imm of the exception just caught
+const IR_EH_SET: U64 = 63u64        // payload word imm & 255 := A (of tag imm >> 8)
+const IR_EH_THROW: U64 = 64u64      // helper call: raise tag imm & 0xFFFF_FFFF, imm >> 32 payload words
+const IR_EH_THROW_REF: U64 = 65u64  // helper call: raise the exnref A
+// Operand B of an IR_CALL / IR_CALL_IND inside a try_table region (not an instruction).
+const IR_EH_MARK: U64 = 0xFFFEu64
+inline fun irEhHelper(op: U64): Bool = op == IR_EH_CATCH || op == IR_EH_THROW || op == IR_EH_THROW_REF
+const IR_FRAME_BASE: U64 = 480u64
+const IR_BOUND_LABEL: U64 = 0x8000_0000u64
+
+inline fun irBulk(op: U64): Bool = op == IR_MEM_COPY || op == IR_MEM_FILL || op == IR_MEM_INIT
+inline fun irIsCall(op: U64): Bool = op == IR_CALL || op == IR_CALL_IND || op == IR_MEM_GROW || irBulk(op) || irEhHelper(op)
+inline fun irHasC(op: U64): Bool = op == IR_SELECT || irBulk(op) || op == IR_STORE_OFF || op == IR_SIMD3
+
+const TERM_NONE: U64 = 0u64
+const TERM_JMP: U64 = 1u64
+const TERM_BR_IF: U64 = 2u64
+const TERM_BR_TAB: U64 = 3u64
+const TERM_RET: U64 = 4u64
+const TERM_TRAP: U64 = 5u64
+const TERM_REGION: U64 = 6u64
+
+data IrState(
+  val nInsts: U64,
+  val nBlocks: U64,
+  val nArgs: U64,
+  val nEdges: U64,
+  val nVars: U64,
+  val failed: U64,
+  val hasLoops: U64,
+  val hasCalls: U64,
+  val nSpills: U64,
+  val nGprSaved: U64,
+  val nFprSaved: U64,
+  val usedCallerGpr: U64,
+  val usedCallerFpr: U64,
+  val usedCalleeGpr: U64,
+  val maxCalleeFpr: U64,
+  val gvnStamp: U64,
+  val nPatches: U64,
+  val nTotalOrd: U64,
+  val inlined: U64,
+  val inlineDepth: U64,
+  val maxH: U64,
+  val inlineBudget: U64,
+  val minBytes: U64,
+  val tailKind: U64,
+  val vectorHead: U64, val targetX86: Bool,
+  val globalWritten: Array<U64, 4>,
+  val varTy: Array<U8, 1024>,
+  // A zero upper bound denotes a whole-function graph.
+  val regionStart: U64, val regionEnd: U64, val explicitSimd: Bool,
+  // Branch blocks of in-loop diamonds that latch duplication left for
+  // if-conversion (`irSelectableDiamond`) and their clones, IR_NO_BLK
+  // when unused.
+  val selects: Array<U64, 16>,
+  // Slots [lo, hi) of promoted memory cells (src/ir_vec_ext.clvr), packed lo | hi << 16.
+  val cellRange: U64,
+  // Single-call functions inlined into this graph (ir_specialize.clvr).
+  val nOnce: U64, val onceFn: Array<U64, 16>
+)
+
+fun irInitState(): IrState = IrState(
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, IR_NONE, false, [0u64; 4], [0u8; 1024], 0u64, 0u64, false, [IR_NO_BLK; 16], 0u64, 0u64, [0u64; 16]
+)
+
+inline fun irPair(lo: U64, hi: U64): U64 = (lo & IR_NONE) | (hi << (16u64 & 63u64))
+
+// The destination is a writable register/slot/argument (<1024), but
+// rematerialization sources add a 1024-location bias to a full U16 ID.
+// The low width flag distinguishes 32 and 64 bits. A vector transfer
+// uses bit 31, leaving 20 bits for the source (at most 1024+65533).
+const IR_COPY_Q: U64 = 0x8000_0000u64
+const IR_COPY_DONE: U64 = 0xFFFF_FFFFu64
+inline fun irCopyWord(dst: U64, src: U64, wide: Bool): U64 =
+  dst | (if (wide) { 1024u64 } else { 0u64 }) | (src << 11u64)
+inline fun irCopyDst(word: U64): U64 = word & 1023u64
+inline fun irCopyWide(word: U64): Bool = (word & 1024u64) != 0u64
+inline fun irCopySrc(word: U64): U64 = (word & 0x7FFF_FFFFu64) >> 11u64
+
+// Transient sets of block IDs (also used for signature constraints).
+// The maximum block ID is below 8192. A set occupies 1 KiB.
+inline fun irMarked(set: &Array<U64, 128>, i: U64): Bool =
+  (set[(i >> 6u64) & 127u64] & (1u64 << (i & 63u64))) != 0u64
+inline fun irMarkIndex(set: &mut Array<U64, 128>, i: U64) {
+  val slot = (i >> 6u64) & 127u64
+  set[slot] = set[slot] | (1u64 << (i & 63u64))
+}
+
+private inline fun irPut(w: &mut Slice<U32>, at: U64, shift: U64, mask: U64, x: U64) {
+  val keep = 0xFFFF_FFFFu64 ^ (mask << (shift & 63u64))
+  jwWrite(w, at, (jwRead(w, at) & keep) | ((x & mask) << (shift & 63u64)))
+}
+
+// Transient fields used only during phi placement.
+const IR_QUEUED: U64 = 0u64
+const IR_LIVE_IN: U64 = 10u64
+const IR_PLACED: U64 = 20u64
+inline fun irPhiStamp(w: &Slice<U32>, b: U64, field: U64): U64 =
+  (jwRead(w, IRW_BLOOP +% b) >> (field & 63u64)) & 1023u64
+inline fun irSetPhiStamp(w: &mut Slice<U32>, b: U64, field: U64, v: U64) {
+  irPut(w, IRW_BLOOP +% b, field, 1023u64, v)
+}
+inline fun irSetPhiQueue(w: &mut Slice<U32>, at: U64, field: U64, b: U64) {
+  irPut(w, at, field, IR_NONE, b)
+}
+
+inline fun irOp(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_META +% i) & 255u64
+inline fun irSetOp(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_META +% i, 0u64, 255u64, x) }
+inline fun irTy(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_META +% i) >> (8u64 & 63u64)) & 7u64
+inline fun irSetTy(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_META +% i, 8u64, 7u64, x) }
+inline fun irFlags(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_META +% i) >> (11u64 & 63u64)) & 31u64
+inline fun irSetFlags(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_META +% i, 11u64, 31u64, x) }
+inline fun irBlock(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_META +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetBlock(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_META +% i, 16u64, 65535u64, x) }
+
+inline fun irA(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_AB +% i) & 65535u64
+inline fun irSetA(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_AB +% i, 0u64, 65535u64, x) }
+inline fun irB(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_AB +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetB(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_AB +% i, 16u64, 65535u64, x) }
+
+inline fun irC(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_CUSE +% i) & 65535u64
+inline fun irSetC(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_CUSE +% i, 0u64, 65535u64, x) }
+inline fun irUses(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_CUSE +% i) >> (16u64 & 63u64)) & 65535u64
+// Repeated operands can outnumber instructions. Never wrap to a false single use.
+inline fun irSetUses(w: &mut Slice<U32>, i: U64, x: U64) {
+  irPut(w, IRW_CUSE +% i, 16u64, IR_NONE, if (x > IR_NONE) { IR_NONE } else { x })
+}
+
+inline fun irImmLo(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_IMMLO +% i)
+inline fun irSetImmLo(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_IMMLO +% i, x) }
+
+inline fun irImmHi(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_IMMHI +% i)
+inline fun irSetImmHi(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_IMMHI +% i, x) }
+
+inline fun irPrev(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_LINK +% i) & 65535u64
+inline fun irSetPrev(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_LINK +% i, 0u64, 65535u64, x) }
+inline fun irNext(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_LINK +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetNext(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_LINK +% i, 16u64, 65535u64, x) }
+
+inline fun irReg(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_ALLOC +% i) & 255u64
+inline fun irSetReg(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_ALLOC +% i, 0u64, 255u64, x) }
+inline fun irSpill(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_ALLOC +% i) >> (8u64 & 63u64)) & 4095u64
+inline fun irSetSpill(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_ALLOC +% i, 8u64, 4095u64, x) }
+inline fun irAFlags(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_ALLOC +% i) >> (20u64 & 63u64)) & 4095u64
+inline fun irSetAFlags(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_ALLOC +% i, 20u64, 4095u64, x) }
+
+inline fun irStartOrd(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_LIVE +% i)
+inline fun irSetStartOrd(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_LIVE +% i, x) }
+inline fun irEndOrd(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_END +% i)
+inline fun irSetEndOrd(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_END +% i, x) }
+
+inline fun irAlias(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_ALIAS +% i) & 65535u64
+inline fun irSetAlias(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_ALIAS +% i, 0u64, 65535u64, x) }
+inline fun irOrd(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_ORD +% i)
+inline fun irSetOrd(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_ORD +% i, x) }
+
+inline fun irFirst(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BHEAD +% i) & 65535u64
+inline fun irSetFirst(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BHEAD +% i, 0u64, 65535u64, x) }
+inline fun irLast(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BHEAD +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetLast(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BHEAD +% i, 16u64, 65535u64, x) }
+
+inline fun irTermKind(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BTERM +% i) & 15u64
+inline fun irSetTermKind(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BTERM +% i, 0u64, 15u64, x) }
+inline fun irCondVal(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BTERM +% i) >> (4u64 & 63u64)) & 65535u64
+inline fun irSetCondVal(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BTERM +% i, 4u64, 65535u64, x) }
+inline fun irExtra(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BTERM +% i) >> (20u64 & 63u64)) & 4095u64
+inline fun irSetExtra(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BTERM +% i, 20u64, 4095u64, x) }
+
+inline fun irSucc0(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BSUCC +% i) & 65535u64
+inline fun irSetSucc0(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BSUCC +% i, 0u64, 65535u64, x) }
+inline fun irSucc1(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BSUCC +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetSucc1(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BSUCC +% i, 16u64, 65535u64, x) }
+
+inline fun irIdom(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BDOM +% i) & 65535u64
+inline fun irSetIdom(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BDOM +% i, 0u64, 65535u64, x) }
+inline fun irDomChild(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BDOM +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetDomChild(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BDOM +% i, 16u64, 65535u64, x) }
+
+inline fun irDomSibling(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BDOM2 +% i) & 65535u64
+inline fun irSetDomSibling(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BDOM2 +% i, 0u64, 65535u64, x) }
+inline fun irPredHead(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BDOM2 +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetPredHead(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BDOM2 +% i, 16u64, 65535u64, x) }
+
+inline fun irLoopDepth(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BLOOP +% i) & 255u64
+inline fun irSetLoopDepth(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BLOOP +% i, 0u64, 255u64, x) }
+inline fun irLoopHeader(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BLOOP +% i) >> 16u64
+inline fun irSetLoopHeader(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BLOOP +% i, 16u64, IR_NONE, x) }
+
+inline fun irBlockStart(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BRANGE +% i)
+inline fun irSetBlockStart(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_BRANGE +% i, x) }
+inline fun irBlockEnd(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BEND +% i)
+inline fun irSetBlockEnd(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_BEND +% i, x) }
+
+inline fun irBlockPos(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BPOS +% i)
+inline fun irSetBlockPos(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_BPOS +% i, x) }
+
+inline fun irPreheader(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BPRE +% i) & 65535u64
+inline fun irSetPreheader(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BPRE +% i, 0u64, 65535u64, x) }
+inline fun irBFlags(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BPRE +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetBFlags(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BPRE +% i, 16u64, 65535u64, x) }
+
+inline fun irPredBlk(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_PRED +% i) & 65535u64
+inline fun irSetPredBlk(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_PRED +% i, 0u64, 65535u64, x) }
+inline fun irNextEdge(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_PRED +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetNextEdge(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_PRED +% i, 16u64, 65535u64, x) }
+
+inline fun irArg(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_ARGS +% i)
+inline fun irSetArg(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_ARGS +% i, x) }
+
+inline fun irBcBlk(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_BCBLK +% i) & 65535u64
+inline fun irSetBcBlk(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BCBLK +% i, 0u64, 65535u64, x) }
+inline fun irIsStart(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_BCBLK +% i) >> (16u64 & 63u64)) & 1u64
+inline fun irSetIsStart(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_BCBLK +% i, 16u64, 1u64, x) }
+
+inline fun irGvnVal(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_GVN +% i) & 65535u64
+inline fun irSetGvnVal(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_GVN +% i, 0u64, 65535u64, x) }
+inline fun irStamp(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_GVN +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetStamp(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_GVN +% i, 16u64, 65535u64, x) }
+
+inline fun irOldVal(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_UNDO +% i) & 65535u64
+inline fun irSetOldVal(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_UNDO +% i, 0u64, 65535u64, x) }
+inline fun irUndoVar(w: &Slice<U32>, i: U64): U64 = (jwRead(w, IRW_UNDO +% i) >> (16u64 & 63u64)) & 65535u64
+inline fun irSetUndoVar(w: &mut Slice<U32>, i: U64, x: U64) { irPut(w, IRW_UNDO +% i, 16u64, 65535u64, x) }
+
+inline fun irPatchWord(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_PATCH +% i)
+inline fun irSetPatchWord(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_PATCH +% i, x) }
+
+inline fun irScratch(w: &Slice<U32>, i: U64): U64 = jwRead(w, IRW_SCRATCH +% i)
+inline fun irSetScratch(w: &mut Slice<U32>, i: U64, x: U64) { jwWrite(w, IRW_SCRATCH +% i, x) }
+
+
+inline fun irImm(w: &Slice<U32>, i: U64): U64 = irImmLo(w, i) | (irImmHi(w, i) << (32u64 & 63u64))
+inline fun irSetImm(w: &mut Slice<U32>, i: U64, x: U64) {
+  irSetImmLo(w, i, x)
+  irSetImmHi(w, i, x >> (32u64 & 63u64))
+}
+
+fun irResolve(w: &Slice<U32>, id: U64): U64 {
+  var i = id
+  for (step in 0u64 until IR_MAX_INSTS) {
+    if (i >= IR_MAX_INSTS) { return IR_NONE }
+    val a = irAlias(w, i)
+    if (a == i) { return i }
+    i = a
+  }
+  IR_NONE
+}
+
+fun irNewBlock(w: &mut Slice<U32>, ir: &mut IrState): U64 {
+  val b = ir.nBlocks
+  if (b >= IR_MAX_BLOCKS) { ir.failed = 1u64; return IR_NO_BLK }
+  ir.nBlocks = b +% 1u64
+  jwWrite(w, IRW_BHEAD +% b, 0xFFFF_FFFFu64)
+  jwWrite(w, IRW_BTERM +% b, IR_NONE << (4u64 & 63u64))
+  jwWrite(w, IRW_BSUCC +% b, 0xFFFF_FFFFu64)
+  jwWrite(w, IRW_BDOM +% b, 0xFFFF_FFFFu64)
+  jwWrite(w, IRW_BDOM2 +% b, 0xFFFF_FFFFu64)
+  jwWrite(w, IRW_BLOOP +% b, 0xFFFF_FF00u64)
+  irSetBlockStart(w, b, 0u64)
+  irSetBlockEnd(w, b, 0u64)
+  irSetBlockPos(w, b, 0u64)
+  jwWrite(w, IRW_BPRE +% b, irPair(IR_NO_BLK, 4u64))
+  b
+}
+
+fun irReserveArgs(ir: &mut IrState, n: U64): U64 {
+  val start = ir.nArgs
+  if (n > IR_MAX_ARGS -% start) { ir.failed = 1u64; return IR_NONE }
+  ir.nArgs = start +% n
+  start
+}
+
+// A detached instruction has both links set to IR_NONE.
+fun irUnlinkInst(w: &mut Slice<U32>, i: U64) {
+  val block = irBlock(w, i)
+  val p = irPrev(w, i)
+  val n = irNext(w, i)
+  if (p == IR_NONE) { irSetFirst(w, block, n) } else { irSetNext(w, p, n) }
+  if (n == IR_NONE) { irSetLast(w, block, p) } else { irSetPrev(w, n, p) }
+  jwWrite(w, IRW_LINK +% i, 0xFFFF_FFFFu64)
+}
+
+fun irInsertBefore(w: &mut Slice<U32>, block: U64, before: U64, i: U64) {
+  val p = if (before == IR_NONE) { irLast(w, block) } else { irPrev(w, before) }
+  irSetBlock(w, i, block)
+  jwWrite(w, IRW_LINK +% i, irPair(p, before))
+  if (p == IR_NONE) { irSetFirst(w, block, i) } else { irSetNext(w, p, i) }
+  if (before == IR_NONE) { irSetLast(w, block, i) } else { irSetPrev(w, before, i) }
+}
+
+inline fun irAppendInst(w: &mut Slice<U32>, block: U64, i: U64) {
+  irInsertBefore(w, block, IR_NONE, i)
+}
+
+fun irEmit(w: &mut Slice<U32>, ir: &mut IrState, block: U64, op: U64, ty: U64,
+           flags: U64, a: U64, b: U64, c: U64, imm: U64): U64 {
+  val i = ir.nInsts
+  if (i >= IR_MAX_INSTS || block >= ir.nBlocks || ir.failed != 0u64) { ir.failed = 1u64; return IR_NONE }
+  ir.nInsts = i +% 1u64
+  jwWrite(w, IRW_META +% i, op | (ty << (8u64 & 63u64)) | (flags << (11u64 & 63u64)))
+  jwWrite(w, IRW_AB +% i, irPair(a, b))
+  jwWrite(w, IRW_CUSE +% i, c)
+  irSetImm(w, i, imm)
+  jwWrite(w, IRW_ALLOC +% i, 0xF_FFFFu64)
+  irSetStartOrd(w, i, 0u64)
+  irSetEndOrd(w, i, 0u64)
+  irSetOrd(w, i, 0u64)
+  jwWrite(w, IRW_ALIAS +% i, i)
+  irAppendInst(w, block, i)
+  i
+}
+
+fun irReplace(w: &mut Slice<U32>, i: U64, value: U64) {
+  irSetAlias(w, i, value)
+  // The first instruction initializes this word. The high half is a
+  // dirty bit for the alias table, independent of instruction 0's alias.
+  jwWrite(w, IRW_ALIAS, jwRead(w, IRW_ALIAS) | 0x1_0000u64)
+  irSetAFlags(w, i, irAFlags(w, i) | IRA_DEAD)
+  irUnlinkInst(w, i)
+}
+
+fun irAddPred(w: &mut Slice<U32>, ir: &mut IrState, succ: U64, pred: U64) {
+  if (succ >= ir.nBlocks || pred >= ir.nBlocks) { ir.failed = 1u64; return }
+  val head = irPredHead(w, succ)
+  var e = head
+  for (k in 0u64 until IR_MAX_BLOCKS) {
+    if (e == IR_NONE) { break }
+    if (irPredBlk(w, e) == pred) { return }
+    e = irNextEdge(w, e)
+  }
+  val id = ir.nEdges
+  if (id >= IR_MAX_EDGES) { ir.failed = 1u64; return }
+  jwWrite(w, IRW_PRED +% id, irPair(pred, head))
+  irSetPredHead(w, succ, id)
+  ir.nEdges = id +% 1u64
+}
+
+inline fun irSetTerm(w: &mut Slice<U32>, b: U64, kind: U64, cond: U64, s0: U64, s1: U64, extra: U64) {
+  jwWrite(w, IRW_BTERM +% b, kind | (cond << (4u64 & 63u64)) | (extra << (20u64 & 63u64)))
+  jwWrite(w, IRW_BSUCC +% b, irPair(s0, s1))
+}
+
+inline fun irSuccCount(w: &Slice<U32>, b: U64): U64 {
+  val t = irTermKind(w, b)
+  if (t == TERM_BR_TAB) { irSucc1(w, b) } else if (t == TERM_BR_IF) { 2u64 }
+  else if (t == TERM_JMP) { 1u64 } else { 0u64 }
+}
+
+inline fun irSucc(w: &Slice<U32>, b: U64, k: U64): U64 =
+  if (irTermKind(w, b) == TERM_BR_TAB) { irArg(w, irSucc0(w, b) +% k) }
+  else if (k == 0u64) { irSucc0(w, b) } else { irSucc1(w, b) }
+
+// Only these fields denote SSA values. In particular load.b is a mode bit.
+inline fun irHasA(op: U64): Bool =
+  (op >= IR_QJOIN && op <= IR_LOOKUP) || op == IR_FRAME_WRITE || op == IR_FOLD || op == IR_MAP || op == IR_PACK || op == IR_COPY || op == IR_GSET || (op >= IR_MEM_BASE && op <= IR_SELECT) ||
+  op == IR_LOAD_OFF || op == IR_STORE_OFF || op == IR_CALL_IND || op == IR_CALL_RES || op == IR_VSET || op == IR_MEM_GROW || irBulk(op) ||
+  op == IR_EH_SET || op == IR_EH_THROW_REF
+inline fun irHasB(op: U64): Bool = op == IR_BITSET || op == IR_TABLE_SET || op == IR_QJOIN || op == IR_SIMD2 || op == IR_MAP || op == IR_LOAD_OFF || op == IR_STORE || op == IR_BINOP || op == IR_CMP || irHasC(op)
+inline fun irHasArgs(op: U64): Bool = op == IR_RUN || op == IR_PHI || op == IR_CALL || op == IR_CALL_IND
+
+// During GVN new replacements can be arbitrarily deep. After path
+// compression one table lookup suffices for every remaining operand.
+private inline fun irInput(w: &Slice<U32>, id: U64, flat: Bool): U64 =
+  if (!flat) { irResolve(w, id) } else if (id < IR_MAX_INSTS) { irAlias(w, id) } else { IR_NONE }
+
+// Store a word only when an operand actually changes.
+private inline fun irRewriteInputs(w: &mut Slice<U32>, i: U64, flat: Bool) {
+  val op = irOp(w, i)
+  val hasA = irHasA(op)
+  val hasB = irHasB(op)
+  if (hasA || hasB) {
+    val ab = jwRead(w, IRW_AB +% i)
+    val a = if (hasA) { irInput(w, ab & 65535u64, flat) & 65535u64 } else { ab & 65535u64 }
+    val b = if (hasB) { irInput(w, (ab >> (16u64 & 63u64)) & 65535u64, flat) & 65535u64 } else { (ab >> (16u64 & 63u64)) & 65535u64 }
+    val next = a | (b << (16u64 & 63u64))
+    if (next != ab) { jwWrite(w, IRW_AB +% i, next) }
+  }
+  if (irHasC(op)) {
+    val c = irC(w, i)
+    val x = irInput(w, c, flat) & 65535u64
+    if (x != c) { irSetC(w, i, x) }
+  }
+  if (irHasArgs(op)) {
+    for (k in 0u64 until IR_MAX_BLOCKS) {
+      if (k >= irC(w, i)) { break }
+      val at = irImmLo(w, i) +% k
+      val x = irArg(w, at)
+      val y = (x & 0xFFFF_0000u64) | irInput(w, x & IR_NONE, flat)
+      if (y != x) { irSetArg(w, at, y) }
+    }
+  }
+}
+
+fun irResolveInputs(w: &mut Slice<U32>, i: U64) {
+  irRewriteInputs(w, i, false)
+}
+
+fun irFlatten(w: &mut Slice<U32>, ir: &IrState) {
+  if (ir.nInsts == 0u64 || (jwRead(w, IRW_ALIAS) & 0x1_0000u64) == 0u64) { return }
+  jwWrite(w, IRW_ALIAS, irAlias(w, 0u64))
+  // Collapse the whole path at once, including forward references
+  // from a removed phi. Each non-final link is rewritten at most once.
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    val v = irAlias(w, i)
+    if (v != i && v < IR_MAX_INSTS && irAlias(w, v) != v) {
+      val root = irResolve(w, v)
+      var cur = i
+      for (k in 0u64 until IR_MAX_INSTS) {
+        if (cur >= IR_MAX_INSTS) { break }
+        val next = irAlias(w, cur)
+        if (next == root) { break }
+        irSetAlias(w, cur, root)
+        cur = next
+      }
+    }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    if ((irAFlags(w, i) & IRA_DEAD) == 0u64) { irRewriteInputs(w, i, true) }
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    val cond = irCondVal(w, b)
+    if (cond < IR_MAX_INSTS) { irSetCondVal(w, b, irAlias(w, cond)) }
+    if (irTermKind(w, b) == TERM_RET) {
+      for (k in 0u64 until JIT_MAX_ARGS) {
+        if (k >= irSucc1(w, b)) { break }
+        val at = irSucc0(w, b) +% k
+        irSetArg(w, at, irInput(w, irArg(w, at), true))
+      }
+    }
+  }
+}
