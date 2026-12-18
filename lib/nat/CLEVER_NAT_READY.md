@@ -12,8 +12,8 @@ the script that reproduces it; outputs are in `receipts/` and `bench/results/`.
 
 | | |
 |---|---|
-| Source | **17,618 lines** of CleverLang in 38 files (`src/`, `src/enc/`) plus a 555-line runtime written in CleverLang (`rt/natrt.clvr`) |
-| `unsafe` / `extern` | **0 / 0**: no occurrence in code in `src/` or `rt/` (`grep -nwE "unsafe|extern" src/ src/enc/ rt/` finds nothing) |
+| Source | **17,618 lines** of CleverLang in `src/`, with the encoders in the shared `lib/isa` package plus a 555-line runtime written in CleverLang (`rt/natrt.clvr`) |
+| `unsafe` / `extern` | **0 / 0**: no occurrence in code in `src/` or `rt/` (`grep -nwE "unsafe|extern" src/ ../isa/src/ rt/` finds nothing) |
 | Proofs (Clever kernel, `proof by bv`) | **721 laws** proven: AArch64 encoders 593, x86-64 encoders 121, allocator bit sets 7 |
 | `@noabort(strict)` | **169 functions** proven (139 AArch64 encoders, 26 x86-64 encoders, 4 bit-set helpers) |
 | Differential tests (`tests/cases`) | AArch64 **65 / 255** pass (21,538 calls byte-identical); x86-64 **63 / 255** (18,954 calls) |
@@ -59,7 +59,8 @@ backend          src/mir.clvr        target-neutral MIR; liveness; Chaitin–Bri
                                      (no imports: raw svc #0x80), embedded ad-hoc code signature (SHA-256 per page)
   x86-64         src/isel_x64*.clvr  two-address via SH_DU, mul/div pairs via SH_DEF2, cmp/jcc, adc chains, SSE2/SSE4.1
                  src/emit_x64.clvr, src/elf64.clvr   static ELF64, `_start` → `__nat_start` → `exit_group`
-encoders         src/enc/arm64.clvr, src/enc/x64.clvr, src/enc/bits.clvr   (package natenc, proven)
+encoders         lib/isa/src/arm64.clvr, x64.clvr, bits.clvr   (package isa, shared with lib/ssa; proven)
+library entry    src/api.clvr        natCompileIrBytes: NatIR text -> image bytes in-process (runtime embedded)
 ```
 
 The optimizer uses one Clever guarantee that clang only gets from `restrict`. Second-class
@@ -90,9 +91,9 @@ uses this to hoist buffer headers, and the vectorizer uses it to prove
 ## 2. Proof receipts (`scripts/prove_enc.sh` → `receipts/encoder_proofs.txt`)
 
 ```
-arm64: 593 laws proven (clever kernel), 139 @noabort(strict) functions proven
-x64:   121 laws proven (clever kernel),  26 @noabort(strict) functions proven
-bits:    7 laws proven (clever kernel),   4 @noabort(strict) functions proven
+isa/arm64: 616 laws proven (clever kernel), 160 @noabort(strict) functions proven
+isa/x64:   124 laws proven (clever kernel),  31 @noabort(strict) functions proven
+isa/bits:    7 laws proven (clever kernel),   4 @noabort(strict) functions proven
 ```
 
 **AArch64 encoders.** Every encoder (`encAddReg`, `encAdcs`, `encUmulh`, `encLdrReg`, `encBcond`,
@@ -106,7 +107,7 @@ displacement round-trip laws (`b26_roundtrip`, `b19_roundtrip`).
 **x86-64 encoders.** These are REX/ModRM/SIB composition, the immediate forms, SSE/VEX, and the
 AVX2 256-bit VEX forms.
 
-**Allocator bit sets.** `src/enc/bits.clvr`: set/clear touch exactly one bit; membership and
+**Allocator bit sets.** `lib/isa/src/bits.clvr`: set/clear touch exactly one bit; membership and
 lowest-member enumeration. The allocator's liveness and interference code calls these helpers.
 
 The encoders were also checked against an external oracle (test only, never in the build):
@@ -330,7 +331,8 @@ fault, and re-ran the outputs and differential tests:
 ```sh
 scripts/build.sh                       # build out/nat-core (pure CleverLang, via the Lean clever)
 bin/clever-nat build tests/e2e/hello.clvr -o hello && ./hello
-scripts/prove_enc.sh                   # 721 laws, 169 @noabort(strict)
+scripts/prove_enc.sh                   # lib/isa: 747 laws, 195 @noabort(strict)
+scripts/test_api.sh                    # natCompileIrBytes in-process == compile-ir; live atomics on 3 targets
 python3 scripts/run_cases.py           # 65 / 255 (add --target x64 for the amd64 container: 63 / 255)
 scripts/receipts.sh                    # kernel parity on 4 builds + proofs
 bench/shootout.sh                      # 5-round runtime + compile-time shootout

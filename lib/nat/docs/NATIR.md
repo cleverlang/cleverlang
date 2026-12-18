@@ -72,7 +72,7 @@ headers and lets the vectorizer prove `out[i] = a[i] * k + b[i]` independent —
         -> loop vectorizer (VF x UF interleaved, reductions) -> SLP vectorizer
 backend (per target): critical-edge splitting, RPO layout, instruction selection to MIR,
   MIR dead-definition elimination, Chaitin-Briggs graph coloring (Briggs/George coalescing),
-  frame layout + encoding through the proven encoders (src/enc/*.clvr),
+  frame layout + encoding through the proven encoders (lib/isa/src/*.clvr),
   image writer: Mach-O executable with its own ad-hoc code signature (arm64) or a static
   ELF64 executable (Linux ARM64 or x86-64). No assembler, no linker, no codesign, no clang.
 ```
