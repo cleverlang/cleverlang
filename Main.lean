@@ -533,13 +533,16 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
       let some out := o.out | IO.eprintln "clever c --exe: -o prog is required"; return 2
       let compile (path : String) : IO UInt32 := do
         IO.FS.writeFile path ir
-        -- A local paired checkout can run without modifying the user's PATH.
+        -- Prefer in-tree `lib/nat/bin/clever-nat`, then a paired sibling checkout, then PATH.
         let bin ← IO.appDir
+        let inTree := bin / "../../.." / "lib/nat/bin/clever-nat"
         let sibling := bin / "../../../.." / "clever-nat-04/bin/clever-nat"
         let cmd ← match ← IO.getEnv "CLEVER_NAT" with
           | some path => pure path
           | none => do
-            if ← sibling.pathExists then pure sibling.toString else pure "clever-nat"
+            if ← inTree.pathExists then pure inTree.toString
+            else if ← sibling.pathExists then pure sibling.toString
+            else pure "clever-nat"
         let args := #["compile-ir", path, "-o", out, "--target", target, if o.optimizes then "-O2" else "-O0"]
         try
           let r ← IO.Process.output { cmd, args }
