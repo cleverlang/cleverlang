@@ -1,0 +1,66 @@
+package nat
+
+// =============================================================================================
+// The in-memory library entry: NatIR text -> a standalone executable image, in this process, with
+// no file, no subprocess and no capability, so clever-js, clever-wasm and other hosts can link
+// lib/nat directly. The runtime (rt/natrt.clvr) is embedded (src/rt_embed.clvr) and linked under
+// the NatIR exactly as `clever-nat compile-ir` links it: the bytes are identical to that command's
+// output for the same text, target and optimization level.
+// =============================================================================================
+
+const NAT_DARWIN_ARM64: U32 = 0u32   // Mach-O arm64, ad-hoc signed
+const NAT_LINUX_X86_64: U32 = 1u32   // static ELF64 x86-64
+const NAT_LINUX_ARM64: U32 = 2u32    // static ELF64 AArch64
+
+enum NatError {
+  BadTarget,              // target is none of NAT_DARWIN_ARM64, NAT_LINUX_X86_64, NAT_LINUX_ARM64
+  Ir(val msg: Bytes),     // the NatIR text does not parse, link or verify (messages, one per line)
+  Build(val msg: Bytes),  // optimization, instruction selection or register allocation failed
+  Layout                  // the image could not be laid out
+}
+
+// NatIR text (docs/NATIR_FORMAT.md) -> executable image bytes, at -O2
+partial fun natCompileIrBytes(irBytes: &Bytes, target: U32): Result<Buf<U8>, NatError> =
+  natCompileIrBytesOpt(irBytes, target, 2u64)
+
+// the same at optimization level opt (0, 1 or 2)
+partial fun natCompileIrBytesOpt(irBytes: &Bytes, target: U32, opt: U64): Result<Buf<U8>, NatError> {
+  if (target > NAT_LINUX_ARM64) { return Err(NatError.BadTarget) }
+  val t = target.toU64()
+  var m = natNewModule(t, opt)
+  var errs = Buf<U8>()
+  if (!linkNatIR(m, irBytes, natRuntimeSource(), t, errs)) { return Err(NatError.Ir(errs)) }
+  var o = newObj()
+  var clk = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  if (!buildModule(m, t, opt, o, errs, clk, pt)) { return Err(NatError.Build(errs)) }
+  val img = natImage(m, o, t)
+  if (img.len == 0u64) { return Err(NatError.Layout) }
+  Ok(img)
+}
+
+// an empty module for target t at optimization level opt, every optimizer pass enabled
+partial fun natNewModule(t: U64, opt: U64): M {
+  var m = newM()
+  m.regs[R_TARGET] = t
+  m.regs[R_OPT] = opt
+  m.regs[R_PASSMASK] = 0xFFFFFFFFu64
+  m
+}
+
+// the executable image of a built module: Mach-O for darwin-arm64, ELF64 otherwise (empty if the
+// layout fails)
+partial fun natImage(m: &M, o: &mut Obj, t: U64): Bytes {
+  if (t == 0u64) { return machoImage(m, o, m.findFn(b"__nat_start"), b"clever-nat") }
+  elfImage(m, o)
+}
+
+// a printable description of the error (the compiler's messages for Ir and Build)
+partial fun NatError.message(&this): Bytes {
+  when (this) {
+    is NatError.Ir -> this.msg.share()
+    is NatError.Build -> this.msg.share()
+    is NatError.BadTarget -> b"clever-nat: unknown target (0 darwin-arm64, 1 linux-x86_64, 2 linux-arm64)\n"
+    is NatError.Layout -> b"clever-nat: image layout failed\n"
+  }
+}

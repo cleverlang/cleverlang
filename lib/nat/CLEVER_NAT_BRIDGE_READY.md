@@ -24,7 +24,7 @@ outputs are in `receipts/` and `bench/results/`.
 | encoder proofs (`proof by bv`) | 721 laws, 169 `@noabort(strict)` | **726 laws, 171 `@noabort(strict)`** (+`encBlr`, `encMrs`) | `receipts/encoder_proofs.txt` |
 | bridge feature tests (`tests/bridge`) | — | **52 / 52** (13 programs × a64 `-O2` / `-O0` / `--long-branches` + x64) | `receipts/bridge_tests.txt` |
 | runtime vs clang -O3 | 0.988× | **0.993×** geomean of medians (1.004× of mins; **0.985×** in CPU time), see §5 | `bench/results/shootout_bridge.md` |
-| `unsafe` / `extern` in `src/`, `src/enc/`, `rt/` | 0 / 0 | **0 / 0** | `grep -rnwE "unsafe\|extern" src rt` |
+| `unsafe` / `extern` in `src/`, `../isa/src/`, `rt/` | 0 / 0 | **0 / 0** | `grep -rnwE "unsafe\|extern" src rt` |
 
 ## 1. Milestone 1: production backend features (commit `af6bdf6`)
 
