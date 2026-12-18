@@ -1,0 +1,52 @@
+package nat
+
+// This export is compiled as a library. The caller owns the two mappings
+// and supplies their final addresses. The compiler never dereferences them.
+@limits(heap = 4096 MiB)
+export partial fun natCompile(clk: &mut Clock, user: &Bytes, rt: &Bytes,
+    config: &Array<U64, 7>, code: &mut Buf<U8>, initData: &mut Buf<U8>,
+    errs: &mut Buf<U8>): U64 {
+  val target = config[0]
+  val textVa = config[1]
+  val dataVa = config[2]
+  val limit = config[3]
+  var m = newM()
+  m.regs[R_TARGET] = target
+  m.regs[R_OPT] = 2u64
+  m.regs[R_PASSMASK] = 0xFFFFFFFFu64
+  if (!linkNatIR(m, user, rt, target, errs)) { return limit }
+
+  // Leave I/O and argv in the normal runtime. Only bind leaves whose
+  // lifetime changes when there is no process teardown after main.
+  val symbols = [m.findFn(b"__rt_exit"), m.findFn(b"__rt_map_heap"), m.findFn(b"__rt_unmap_heap")]
+  for (i in 0u64 until symbols.len) {
+    if (symbols[i] == NONE) { errs.append(b"incompatible JIT runtime\n"); return limit }
+    val f = symbols[i].toU64()
+    m.fFlags[f] = m.fFlags[f] | FF_NOINLINE
+  }
+  var o = newObj()
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  if (!buildModule(m, target, 2u64, o, errs, clk, pt)) { return limit }
+  for (i in 0u64 until symbols.len) {
+    // Tail veneer: ldr x16, .+8 / br x16 / .quad address.
+    o.fnOff[symbols[i].toU64()] = o.text.len
+    o.w32(0x58000050u32)
+    o.w32(0xd61f0200u32)
+    put64(o.text, config[4u64 + i])
+  }
+  layoutData(m, o)
+  val pool = alignUp(o.text.len, 16384u64)
+  if (pool + m.gData.len > limit || o.stats[OS_DATAMEM] > limit) {
+    errs.append(b"JIT mapping too small\n")
+    return limit
+  }
+  if (!resolveA64(m, o, textVa, textVa + pool, dataVa)) {
+    errs.append(b"unresolved JIT symbol\n")
+    return limit
+  }
+  code.append(o.text)
+  while (code.len < pool) { code.push(0u8) }
+  code.append(m.gData)
+  initData = dataBytes(m, o)
+  o.fnOff[m.findFn(b"__nat_start").toU64()]
+}

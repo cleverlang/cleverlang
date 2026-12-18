@@ -1,0 +1,224 @@
+package nat
+
+// =============================================================================================
+// A backend test of every vector operation the vectorizers emit (build --vectest): the body of
+// the source function `vectest(seed: U64): U64` is replaced by NatIR built here. The AArch64
+// (NEON) and x86-64 (SSE2 / SSE4.1 / FMA3) builds must print identical checksums
+// (scripts/test_vec_backends.sh).
+// =============================================================================================
+
+partial fun M.vb(&mut this, b: U32, op: U8, ty: U8, a: U32, x: U32, imm: U64): U32 = this.emit(b, op, ty, a, x, imm)
+
+// acc = acc * 31 + zext(v)
+partial fun M.vmix(&mut this, b: U32, acc: U32, v: U32): U32 {
+  val t = this.iTy[v.toU64()]
+  var w = v
+  if (t != T_I64) { w = this.emit(b, O_ZEXT, T_I64, v, NONE, 0u64) }
+  val k = this.konst(b, T_I64, 31u64)
+  val p = this.emit(b, O_MUL, T_I64, acc, k, 0u64)
+  this.emit(b, O_ADD, T_I64, p, w, 0u64)
+}
+
+partial fun buildVecTest(m: &mut M, stop: U64): Bool {
+  val f = m.findFn(b"vectest")
+  if (f == NONE) { return false }
+  // drop the source body
+  val old = m.blocksOf(f)
+  for (k in 0u64 until old.len) { m.bDead[old[k].toU64()] = 1u8 }
+  m.fEntry[f.toU64()] = NONE
+  m.fLastBlk[f.toU64()] = NONE
+  val b = m.newBlock(f)
+  val seed = m.emit(b, O_PARAM, T_I64, NONE, NONE, 0u64)
+  // a 256-byte table of pseudo-random words derived from seed
+  val s = m.newSlot(f, 256u64, 16u64)
+  val buf = m.emit(b, O_SLOTADDR, T_I64, NONE, NONE, s)
+  var x = seed
+  for (i in 0u64 until 32u64) {
+    val mul = m.konst(b, T_I64, 6364136223846793005u64)
+    val inc = m.konst(b, T_I64, 1442695040888963407u64 +% i)
+    val p = m.emit(b, O_MUL, T_I64, x, mul, 0u64)
+    x = m.emit(b, O_ADD, T_I64, p, inc, 0u64)
+    m.emit(b, O_STORE, T_VOID, x, buf, 8u64 * i)
+  }
+  // float lanes at 192..255: small exact values
+  for (i in 0u64 until 4u64) {
+    val k = m.konst(b, T_I64, 1000u64)
+    val r = m.emit(b, O_UREM, T_I64, x, k, 0u64)
+    val sh = m.konst(b, T_I64, 7u64 + i)
+    x = m.emit(b, O_ROTR, T_I64, x, sh, 0u64)
+    val fv = m.emit(b, O_UITOFP, T_F32, r, NONE, 0u64)
+    m.emit(b, O_STORE, T_VOID, fv, buf, 192u64 + 4u64 * i)
+    val dv = m.emit(b, O_UITOFP, T_F64, r, NONE, 0u64)
+    m.emit(b, O_STORE, T_VOID, dv, buf, 224u64 + 8u64 * i)
+  }
+  var acc = m.konst(b, T_I64, 7u64)
+  // ---- 4 x I32 ----
+  val va = m.emit(b, O_LOAD, T_V32X4, buf, NONE, 0u64)
+  val vb = m.emit(b, O_LOAD, T_V32X4, buf, NONE, 16u64)
+  val c1 = m.emit(b, O_ADD, T_V32X4, va, vb, 0u64)
+  val c2 = m.emit(b, O_MUL, T_V32X4, c1, vb, 0u64)
+  val c3 = m.emit(b, O_XOR, T_V32X4, c2, va, 0u64)
+  val __h1 = m.konst(b, T_I32, 5u64)
+  val c4 = m.emit(b, O_SHL, T_V32X4, c3, __h1, 0u64)
+  val __h2 = m.konst(b, T_I32, 3u64)
+  val c5 = m.emit(b, O_LSHR, T_V32X4, c4, __h2, 0u64)
+  val __h3 = m.konst(b, T_I32, 7u64)
+  val c6 = m.emit(b, O_ROTL, T_V32X4, c5, __h3, 0u64)
+  val __h4 = m.konst(b, T_I32, 16u64)
+  val c6b = m.emit(b, O_ROTR, T_V32X4, c6, __h4, 0u64)
+  val c7 = m.emit(b, O_UMIN, T_V32X4, c6b, va, 0u64)
+  val c8 = m.emit(b, O_UMAX, T_V32X4, c7, vb, 0u64)
+  val c9 = m.emit(b, O_SUB, T_V32X4, c8, va, 0u64)
+  val sd = m.emit(b, O_TRUNC, T_I32, seed, NONE, 0u64)
+  val sp = m.emit(b, O_SPLAT, T_V32X4, sd, NONE, 0u64)
+  val c10 = m.emit(b, O_AND, T_V32X4, c9, sp, 0u64)
+  val c11 = m.emit(b, O_OR, T_V32X4, c10, c3, 0u64)
+  val __h5 = m.emit(b, O_REDADD, T_I32, c9, NONE, 0u64)
+  acc = m.vmix(b, acc, __h5)
+  val __h6 = m.emit(b, O_REDXOR, T_I32, c11, NONE, 0u64)
+  acc = m.vmix(b, acc, __h6)
+  val __h7 = m.emit(b, O_EXTRACT, T_I32, c9, NONE, 2u64)
+  acc = m.vmix(b, acc, __h7)
+  val ins = m.emit(b, O_INSERT, T_V32X4, c11, sd, 1u64)
+  val __h8 = m.emit(b, O_REDADD, T_I32, ins, NONE, 0u64)
+  acc = m.vmix(b, acc, __h8)
+  m.emit(b, O_STORE, T_VOID, ins, buf, 64u64)
+  val __h9 = m.emit(b, O_LOAD, T_I32, buf, NONE, 68u64)
+  acc = m.vmix(b, acc, __h9)
+  if (stop == 1u64) {
+    val rr = m.emit(b, O_RET, T_VOID, acc, NONE, 0u64)
+    return true
+  }
+  // ---- 2 x I64 ----
+  val qa = m.emit(b, O_LOAD, T_V64X2, buf, NONE, 32u64)
+  val qb = m.emit(b, O_LOAD, T_V64X2, buf, NONE, 48u64)
+  val q1 = m.emit(b, O_ADD, T_V64X2, qa, qb, 0u64)
+  val __h10 = m.konst(b, T_I64, 13u64)
+  val q2 = m.emit(b, O_SHL, T_V64X2, q1, __h10, 0u64)
+  val q3 = m.emit(b, O_XOR, T_V64X2, q2, qa, 0u64)
+  val __h11 = m.konst(b, T_I64, 29u64)
+  val q4 = m.emit(b, O_ROTL, T_V64X2, q3, __h11, 0u64)
+  val q5 = m.emit(b, O_SUB, T_V64X2, q4, qb, 0u64)
+  val q6 = m.emit(b, O_SPLAT, T_V64X2, seed, NONE, 0u64)
+  val q7 = m.emit(b, O_ADD, T_V64X2, q5, q6, 0u64)
+  val __h12 = m.emit(b, O_REDADD, T_I64, q7, NONE, 0u64)
+  acc = m.vmix(b, acc, __h12)
+  val __h13 = m.emit(b, O_REDXOR, T_I64, q7, NONE, 0u64)
+  acc = m.vmix(b, acc, __h13)
+  val __h14 = m.emit(b, O_EXTRACT, T_I64, q7, NONE, 1u64)
+  acc = m.vmix(b, acc, __h14)
+  val qi = m.emit(b, O_INSERT, T_V64X2, q7, x, 0u64)
+  val __h15 = m.emit(b, O_EXTRACT, T_I64, qi, NONE, 0u64)
+  acc = m.vmix(b, acc, __h15)
+  val __h16 = m.emit(b, O_EXTRACT, T_I64, qi, NONE, 1u64)
+  acc = m.vmix(b, acc, __h16)
+  if (stop == 2u64) {
+    val rr = m.emit(b, O_RET, T_VOID, acc, NONE, 0u64)
+    return true
+  }
+  // ---- 16 x I8 ----
+  val ba = m.emit(b, O_LOAD, T_V8X16, buf, NONE, 80u64)
+  val bb = m.emit(b, O_LOAD, T_V8X16, buf, NONE, 96u64)
+  val b1 = m.emit(b, O_ADD, T_V8X16, ba, bb, 0u64)
+  val b2 = m.emit(b, O_UMIN, T_V8X16, b1, bb, 0u64)
+  val b3 = m.emit(b, O_UMAX, T_V8X16, b2, ba, 0u64)
+  val b4 = m.emit(b, O_XOR, T_V8X16, b3, ba, 0u64)
+  val b5 = m.emit(b, O_SUB, T_V8X16, b4, bb, 0u64)
+  val s8 = m.emit(b, O_TRUNC, T_I8, seed, NONE, 0u64)
+  val __h17 = m.emit(b, O_SPLAT, T_V8X16, s8, NONE, 0u64)
+  val b6 = m.emit(b, O_ADD, T_V8X16, b5, __h17, 0u64)
+  val __h18 = m.emit(b, O_REDADD, T_I8, b6, NONE, 0u64)
+  acc = m.vmix(b, acc, __h18)
+  val __h19 = m.emit(b, O_REDXOR, T_I8, b6, NONE, 0u64)
+  acc = m.vmix(b, acc, __h19)
+  val __h20 = m.emit(b, O_EXTRACT, T_I8, b6, NONE, 13u64)
+  acc = m.vmix(b, acc, __h20)
+  val bi = m.emit(b, O_INSERT, T_V8X16, b6, s8, 7u64)
+  val __h21 = m.emit(b, O_EXTRACT, T_I8, bi, NONE, 7u64)
+  acc = m.vmix(b, acc, __h21)
+  val __h22 = m.emit(b, O_REDADD, T_I8, bi, NONE, 0u64)
+  acc = m.vmix(b, acc, __h22)
+  if (stop == 3u64) {
+    val rr = m.emit(b, O_RET, T_VOID, acc, NONE, 0u64)
+    return true
+  }
+  // ---- 8 x I16 ----
+  val ha = m.emit(b, O_LOAD, T_V16X8, buf, NONE, 112u64)
+  val hb = m.emit(b, O_LOAD, T_V16X8, buf, NONE, 128u64)
+  val h1 = m.emit(b, O_MUL, T_V16X8, ha, hb, 0u64)
+  val h2 = m.emit(b, O_ADD, T_V16X8, h1, ha, 0u64)
+  val __h23 = m.konst(b, T_I16, 3u64)
+  val h3 = m.emit(b, O_SHL, T_V16X8, h2, __h23, 0u64)
+  val __h24 = m.konst(b, T_I16, 1u64)
+  val h4 = m.emit(b, O_LSHR, T_V16X8, h3, __h24, 0u64)
+  val h5 = m.emit(b, O_UMIN, T_V16X8, h4, hb, 0u64)
+  val __h25 = m.konst(b, T_I16, 5u64)
+  val h6 = m.emit(b, O_ROTL, T_V16X8, h5, __h25, 0u64)
+  val __h26 = m.emit(b, O_REDADD, T_I16, h6, NONE, 0u64)
+  acc = m.vmix(b, acc, __h26)
+  val __h27 = m.emit(b, O_REDXOR, T_I16, h6, NONE, 0u64)
+  acc = m.vmix(b, acc, __h27)
+  val __h28 = m.emit(b, O_EXTRACT, T_I16, h6, NONE, 5u64)
+  acc = m.vmix(b, acc, __h28)
+  val s16 = m.emit(b, O_TRUNC, T_I16, seed, NONE, 0u64)
+  val hi = m.emit(b, O_INSERT, T_V16X8, h6, s16, 2u64)
+  val __h29 = m.emit(b, O_REDADD, T_I16, hi, NONE, 0u64)
+  acc = m.vmix(b, acc, __h29)
+  if (stop == 4u64) {
+    val rr = m.emit(b, O_RET, T_VOID, acc, NONE, 0u64)
+    return true
+  }
+  // ---- 4 x F32 ----
+  val fa = m.emit(b, O_LOAD, T_VF32X4, buf, NONE, 192u64)
+  val fb = m.emit(b, O_LOAD, T_VF32X4, buf, NONE, 176u64)
+  val __h30 = m.emit(b, O_CONST, T_VF32X4, NONE, NONE, 0x3FFFFFFFu64)
+  val fb2 = m.emit(b, O_AND, T_VF32X4, fb, __h30, 0u64)
+  val f1 = m.emit(b, O_FADD, T_VF32X4, fa, fa, 0u64)
+  val f2 = m.emit(b, O_FMUL, T_VF32X4, f1, fa, 0u64)
+  val one = m.konst(b, T_F32, 0x3FC00000u64)
+  val fsp = m.emit(b, O_SPLAT, T_VF32X4, one, NONE, 0u64)
+  val f3 = m.emit(b, O_FADD, T_VF32X4, f2, fsp, 0u64)
+  val f4 = m.emit(b, O_FDIV, T_VF32X4, f3, fsp, 0u64)
+  val f5 = m.emit(b, O_FSUB, T_VF32X4, f4, fa, 0u64)
+  val f6 = m.emit(b, O_FMIN, T_VF32X4, f5, f2, 0u64)
+  val f7 = m.emit(b, O_FMAX, T_VF32X4, f6, fa, 0u64)
+  val f8 = m.emit3(b, O_FMA, T_VF32X4, f7, fsp, fa, 0u64)
+  for (l in 0u64 until 4u64) {
+    val e = m.emit(b, O_EXTRACT, T_F32, f8, NONE, l)
+    val __h31 = m.emit(b, O_BITCAST, T_I32, e, NONE, 0u64)
+    acc = m.vmix(b, acc, __h31)
+  }
+  val e2 = m.emit(b, O_EXTRACT, T_F32, fsp, NONE, 2u64)
+  val fi = m.emit(b, O_INSERT, T_VF32X4, f8, e2, 3u64)
+  val __h37 = m.emit(b, O_EXTRACT, T_F32, fi, NONE, 3u64)
+  val __h32 = m.emit(b, O_BITCAST, T_I32, __h37, NONE, 0u64)
+  acc = m.vmix(b, acc, __h32)
+  m.emit(b, O_STORE, T_VOID, fb2, buf, 144u64)
+  val __h38 = m.emit(b, O_LOAD, T_V32X4, buf, NONE, 144u64)
+  val __h33 = m.emit(b, O_REDXOR, T_I32, __h38, NONE, 0u64)
+  acc = m.vmix(b, acc, __h33)
+  if (stop == 5u64) {
+    val rr = m.emit(b, O_RET, T_VOID, acc, NONE, 0u64)
+    return true
+  }
+  // ---- 2 x F64 ----
+  val da = m.emit(b, O_LOAD, T_VF64X2, buf, NONE, 224u64)
+  val db = m.emit(b, O_LOAD, T_VF64X2, buf, NONE, 240u64)
+  val d1 = m.emit(b, O_FMUL, T_VF64X2, da, db, 0u64)
+  val d2 = m.emit(b, O_FADD, T_VF64X2, d1, da, 0u64)
+  val __h39 = m.konst(b, T_F64, 0x4008000000000000u64)
+  val __h34 = m.emit(b, O_SPLAT, T_VF64X2, __h39, NONE, 0u64)
+  val d3 = m.emit(b, O_FDIV, T_VF64X2, d2, __h34, 0u64)
+  val d4 = m.emit(b, O_FSUB, T_VF64X2, d3, db, 0u64)
+  val d5 = m.emit3(b, O_FMA, T_VF64X2, d4, da, db, 0u64)
+  m.emit(b, O_STORE, T_VOID, d5, buf, 0u64)
+  for (l in 0u64 until 2u64) {
+    val e = m.emit(b, O_EXTRACT, T_F64, d5, NONE, l)
+    val __h35 = m.emit(b, O_BITCAST, T_I64, e, NONE, 0u64)
+    acc = m.vmix(b, acc, __h35)
+  }
+  val __h36 = m.emit(b, O_LOAD, T_I64, buf, NONE, 8u64)
+  acc = m.vmix(b, acc, __h36)
+  m.emit(b, O_RET, T_VOID, acc, NONE, 0u64)
+  true
+}

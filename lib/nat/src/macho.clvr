@@ -1,0 +1,263 @@
+package nat
+import natenc.*
+
+// =============================================================================================
+// Direct Mach-O 64 executable writer for macOS arm64 (no assembler, no linker, no codesign):
+//   __PAGEZERO | __TEXT (header + load commands, __text, __const) | __DATA (__data: runtime
+//   globals) | __LINKEDIT (empty symbol table, embedded ad-hoc code signature)
+// The program is dynamically loaded by dyld (LC_LOAD_DYLINKER + libSystem, required by the
+// kernel on arm64) but imports nothing: all I/O is raw system calls. The ad-hoc signature is
+// a SuperBlob with one CodeDirectory (SHA-256 of every 16 KiB page), computed here.
+// =============================================================================================
+
+const MO_PAGE: U64 = 0x4000u64
+const MO_BASE: U64 = 0x100000000u64
+const RT_GLOBALS: U64 = 4096u64     // bytes of writable runtime globals (start of __data)
+const OS_DATAFILE: U64 = 8u64       // Obj.stats: file-backed bytes of the writable data segment
+const OS_DATAMEM: U64 = 9u64        // Obj.stats: its size in memory (zero-filled tail)
+
+// the writable data segment: [runtime globals][initialized `global mut`s][zero `global mut`s];
+// sets o.gMOff and the sizes OS_DATAFILE / OS_DATAMEM
+partial fun layoutData(m: &M, o: &mut Obj) {
+  o.gMOff.clear()
+  for (g in 0u64 until m.gMut.len) { o.gMOff.push(0xFFFFFFFFFFFFFFFFu64) }
+  var off = RT_GLOBALS
+  for (pass in 1u64 until 3u64) {
+    for (g in 0u64 until m.gMut.len) {
+      if (m.gMut[g].toU64() == pass) {
+        off = alignUp(off, if (m.gAlign[g] < 8u64) 8u64 else m.gAlign[g])
+        o.gMOff[g] = off
+        off = off + m.gLen[g]
+      }
+    }
+    if (pass == 1u64) { o.stats[OS_DATAFILE] = off }
+  }
+  o.stats[OS_DATAMEM] = off
+}
+
+// the file bytes of the writable data segment
+partial fun dataBytes(m: &M, o: &Obj): Bytes {
+  var d = Bytes.zeros(o.stats[OS_DATAFILE])
+  for (g in 0u64 until m.gMut.len) {
+    if (m.gMut[g] == 1u8) {
+      val at = o.gMOff[g]
+      for (k in 0u64 until m.gLen[g]) { d[at + k] = m.gData[m.gOff[g] + k] }
+    }
+  }
+  d
+}
+
+// the address of global g (read-only ones in the constant area, writable ones in the data segment)
+partial fun globalVa(m: &M, o: &Obj, g: U64, constVa: U64, dataVa: U64): U64 =
+  if (g < m.gMut.len && m.gMut[g] != 0u8) dataVa + o.gMOff[g] else constVa + m.gOff[g]
+
+partial fun putSeg(b: &mut Buf<U8>, name: &Bytes, vmaddr: U64, vmsize: U64, fileoff: U64, filesize: U64, maxp: U64, initp: U64, nsect: U64) {
+  put32(b, 0x19u64)
+  put32(b, 72u64 + 80u64 * nsect)
+  putName16(b, name)
+  put64(b, vmaddr)
+  put64(b, vmsize)
+  put64(b, fileoff)
+  put64(b, filesize)
+  put32(b, maxp)
+  put32(b, initp)
+  put32(b, nsect)
+  put32(b, 0u64)
+}
+
+partial fun putSect(b: &mut Buf<U8>, sname: &Bytes, segname: &Bytes, addr: U64, size: U64, off: U64, align: U64, flags: U64) {
+  putName16(b, sname)
+  putName16(b, segname)
+  put64(b, addr)
+  put64(b, size)
+  put32(b, off)
+  put32(b, align)
+  put32(b, 0u64)
+  put32(b, 0u64)
+  put32(b, flags)
+  put32(b, 0u64)
+  put32(b, 0u64)
+  put32(b, 0u64)
+}
+
+// resolve the module's fixups for an image whose text starts at virtual address textVa, the
+// read-only globals at constVa and the runtime globals at dataVa
+partial fun resolveA64(m: &M, o: &mut Obj, textVa: U64, constVa: U64, dataVa: U64): Bool {
+  for (k in 0u64 until o.fixOff.len) {
+    val at = o.fixOff[k]
+    val kind = o.fixKind[k]
+    val tgt = o.fixTgt[k]
+    if (kind == FX_BL || kind == FX_B) {
+      val fo = o.fnOff[tgt]
+      if (fo == 0xFFFFFFFFFFFFFFFFu64) { return false }
+      val d = fo -% at
+      patch32(o.text, at, (if (kind == FX_BL) encBl(dispImm26(d)) else encB(dispImm26(d))).toU64())
+    } else if (kind == FX_ADRP || kind == FX_ADRF) {
+      var addr = 0u64
+      if (kind == FX_ADRF) {
+        val fo = o.fnOff[tgt]
+        if (fo == 0xFFFFFFFFFFFFFFFFu64) { return false }
+        addr = textVa + fo
+      }
+      else if (tgt >= 0xFFFF0000u64) { addr = dataVa + 8u64 * (tgt - 0xFFFF0000u64) }
+      else { addr = globalVa(m, o, tgt, constVa, dataVa) }
+      val pc = textVa + at
+      val pages = (addr >> 12u64) -% (pc >> 12u64)
+      val rd = get32(o.text, at).truncU32() & 31u32
+      patch32(o.text, at, encAdrp(rd, (pages & 3u64).truncU32(), ((pages >> 2u64) & 0x7FFFFu64).truncU32()).toU64())
+      val add = get32(o.text, at + 4u64).truncU32()
+      patch32(o.text, at + 4u64, (add | ((addr & 0xFFFu64).truncU32() << 10u32)).toU64())
+    }
+  }
+  true
+}
+
+// the virtual address of text offset 0 in the image (for maps / disassembly)
+partial fun textBase(m: &M, o: &Obj, target: U64): U64 {
+  if (target != 0u64) { return 0u64 }
+  val lcSize = 784u64
+  MO_BASE + alignUp(32u64 + lcSize, 64u64)
+}
+
+// the whole executable image; entry = IR function run by dyld as main(argc, argv)
+partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
+  // load commands first (sizes are fixed), to know where __text starts
+  val ncmds = 10u64
+  val lcSize = (72u64 + 0u64) + (72u64 + 160u64) + (72u64 + 80u64) + 72u64 + 32u64 + 56u64 + 24u64 + 24u64 + 80u64 + 24u64 + 16u64
+  val textOff = alignUp(32u64 + lcSize, 64u64)
+  val codeLen = o.text.len
+  val constOff = alignUp(textOff + codeLen, 16u64)
+  val constLen = m.gData.len
+  val textSegSize = alignUp(constOff + constLen, MO_PAGE)
+  val dataOff = textSegSize
+  layoutData(m, o)
+  val dataFile = o.stats[OS_DATAFILE]
+  val dataSize = alignUp(dataFile, MO_PAGE)
+  val dataVm = alignUp(o.stats[OS_DATAMEM], MO_PAGE)
+  val linkOff = dataOff + dataSize
+  val textVa = MO_BASE + textOff
+  val constVa = MO_BASE + constOff
+  val dataVa = MO_BASE + dataOff
+  var img = Bytes()
+  if (!resolveA64(m, o, textVa, constVa, dataVa)) { return img }
+  // __LINKEDIT: 16 bytes (an empty string table), then the signature at a 16-aligned offset
+  val strOff = linkOff
+  val sigOff = linkOff + 16u64
+  val nPages = (sigOff + MO_PAGE - 1u64) / MO_PAGE
+  val identLen = ident.len + 1u64
+  val cdLen = 88u64 + identLen + 32u64 * nPages
+  val sbLen = 12u64 + 8u64 + cdLen
+  val linkSize = sigOff + sbLen - linkOff
+  // header
+  put32(img, 0xFEEDFACFu64)
+  put32(img, 0x0100000Cu64)
+  put32(img, 0u64)
+  put32(img, 2u64)                 // MH_EXECUTE
+  put32(img, ncmds + 1u64)
+  put32(img, lcSize)
+  put32(img, 0x00200085u64)        // NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+  put32(img, 0u64)
+  putSeg(img, b"__PAGEZERO", 0u64, MO_BASE, 0u64, 0u64, 0u64, 0u64, 0u64)
+  putSeg(img, b"__TEXT", MO_BASE, textSegSize, 0u64, textSegSize, 5u64, 5u64, 2u64)
+  putSect(img, b"__text", b"__TEXT", textVa, codeLen, textOff, 2u64, 0x80000400u64)
+  putSect(img, b"__const", b"__TEXT", constVa, constLen, constOff, 4u64, 0u64)
+  putSeg(img, b"__DATA", dataVa, dataVm, dataOff, dataSize, 3u64, 3u64, 1u64)
+  putSect(img, b"__data", b"__DATA", dataVa, dataFile, dataOff, 3u64, 0u64)
+  putSeg(img, b"__LINKEDIT", dataVa + dataVm, alignUp(linkSize, MO_PAGE), linkOff, linkSize, 1u64, 1u64, 0u64)
+  // LC_LOAD_DYLINKER
+  put32(img, 0xEu64)
+  put32(img, 32u64)
+  put32(img, 12u64)
+  var dl = Bytes()
+  dl.append(b"/usr/lib/dyld")
+  for (k in 0u64 until 20u64) { if (k < dl.len) { img.push(dl[k]) } else { img.push(0u8) } }
+  // LC_LOAD_DYLIB libSystem
+  put32(img, 0xCu64)
+  put32(img, 56u64)
+  put32(img, 24u64)
+  put32(img, 2u64)
+  put32(img, 0x05000000u64)
+  put32(img, 0x00010000u64)
+  var ls = Bytes()
+  ls.append(b"/usr/lib/libSystem.B.dylib")
+  for (k in 0u64 until 32u64) { if (k < ls.len) { img.push(ls[k]) } else { img.push(0u8) } }
+  // LC_MAIN
+  put32(img, 0x80000028u64)
+  put32(img, 24u64)
+  put64(img, textOff + o.fnOff[entry.toU64()])
+  put64(img, 0u64)
+  // LC_SYMTAB (empty)
+  put32(img, 0x2u64)
+  put32(img, 24u64)
+  put32(img, strOff)
+  put32(img, 0u64)
+  put32(img, strOff)
+  put32(img, 16u64)
+  // LC_DYSYMTAB (empty)
+  put32(img, 0xBu64)
+  put32(img, 80u64)
+  for (k in 0u64 until 18u64) { put32(img, 0u64) }
+  // LC_BUILD_VERSION: macOS 14.0, sdk 14.0
+  put32(img, 0x32u64)
+  put32(img, 24u64)
+  put32(img, 1u64)
+  put32(img, 0x000E0000u64)
+  put32(img, 0x000E0000u64)
+  put32(img, 0u64)
+  // LC_CODE_SIGNATURE
+  put32(img, 0x1Du64)
+  put32(img, 16u64)
+  put32(img, sigOff)
+  put32(img, sbLen)
+  if (img.len != 32u64 + lcSize) {
+    var bad = Bytes()
+    return bad
+  }
+  padTo(img, textOff)
+  img.append(o.text)
+  padTo(img, constOff)
+  img.append(m.gData)
+  padTo(img, dataOff)
+  img.append(dataBytes(m, o))
+  padTo(img, dataOff + dataSize)
+  // __LINKEDIT
+  for (k in 0u64 until 16u64) { img.push(0u8) }
+  // code signature: SuperBlob { CodeDirectory }
+  put32be(img, 0xFADE0CC0u64)
+  put32be(img, sbLen)
+  put32be(img, 1u64)
+  put32be(img, 0u64)          // CSSLOT_CODEDIRECTORY
+  put32be(img, 20u64)
+  val cdStart = img.len
+  put32be(img, 0xFADE0C02u64)
+  put32be(img, cdLen)
+  put32be(img, 0x20400u64)
+  put32be(img, 0x20002u64)   // adhoc | linker-signed
+  put32be(img, 88u64 + identLen)    // hashOffset
+  put32be(img, 88u64)        // identOffset
+  put32be(img, 0u64)         // nSpecialSlots
+  put32be(img, nPages)
+  put32be(img, sigOff)       // codeLimit
+  img.push(32u8)             // hashSize
+  img.push(2u8)              // SHA-256
+  img.push(0u8)
+  img.push(14u8)             // 16 KiB pages
+  put32be(img, 0u64)
+  put32be(img, 0u64)
+  put32be(img, 0u64)
+  put32be(img, 0u64)
+  put64be(img, 0u64)
+  put64be(img, 0u64)         // execSegBase
+  put64be(img, textSegSize)  // execSegLimit
+  put64be(img, 1u64)         // CS_EXECSEG_MAIN_BINARY
+  img.append(ident)
+  img.push(0u8)
+  var hs = Bytes()
+  for (p in 0u64 until nPages) {
+    val s = p * MO_PAGE
+    val e = if (s + MO_PAGE < sigOff) s + MO_PAGE else sigOff
+    sha256Into(img, s, e - s, hs)
+  }
+  img.append(hs)
+  img
+}

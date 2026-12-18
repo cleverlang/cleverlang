@@ -1,0 +1,234 @@
+package nat
+
+// ---- small helpers shared by every pass ------------------------------------------------------
+
+const NONE: U32 = 0xFFFFFFFFu32
+
+@noabort(strict)
+fun isDigit(c: U8): Bool = c >= 48u8 && c <= 57u8
+
+@noabort(strict)
+fun isIdentStart(c: U8): Bool =
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+
+@noabort(strict)
+fun isIdentChar(c: U8): Bool = isIdentStart(c) || isDigit(c)
+
+partial fun readFile(fs: &mut Fs, path: &Bytes, ok: &mut Bool): Bytes {
+  val n = fs.size(path)
+  val h = fs.open(path, 0u64)
+  if (h == 0u64 || n == 0xFFFFFFFFFFFFFFFFu64) {
+    ok = false
+    return Bytes()
+  }
+  var buf = Bytes.zeros(n)
+  val got = fs.read(h, buf)
+  fs.close(h)
+  if (got != n) { ok = false }
+  buf
+}
+
+partial fun writeFile(fs: &mut Fs, path: &Bytes, content: &Bytes): Bool {
+  val h = fs.open(path, 1u64)
+  if (h == 0u64) { return false }
+  val put = fs.write(h, content)
+  fs.close(h)
+  put == content.len
+}
+
+partial fun appendU64(out: &mut Buf<U8>, x: U64) {
+  if (x == 0u64) {
+    out.push(48u8)
+    return
+  }
+  var digits = Bytes()
+  var y = x
+  while (y > 0u64) {
+    digits.push((y % 10u64).truncU8() + 48u8)
+    y = y / 10u64
+  }
+  var i = digits.len
+  while (i > 0u64) {
+    i = i - 1u64
+    out.push(digits[i])
+  }
+}
+
+partial fun appendI64(out: &mut Buf<U8>, x: I64) {
+  if (x < 0i64) {
+    out.push(45u8)
+    appendU64(out, 0u64 -% x.truncU64())
+  } else {
+    appendU64(out, x.truncU64())
+  }
+}
+
+partial fun hexDigit(d: U64): U8 = if (d < 10u64) (d.truncU8() + 48u8) else (d.truncU8() + 87u8)
+
+partial fun appendHex(out: &mut Buf<U8>, x: U64, digits: U64) {
+  var i = digits
+  while (i > 0u64) {
+    i = i - 1u64
+    out.push(hexDigit((x >> (4u64 * i)) & 15u64))
+  }
+}
+
+partial fun bytesEqAt(a: &Bytes, off: U64, b: &Bytes): Bool {
+  if (off + b.len > a.len) { return false }
+  for (i in 0u64 until b.len) {
+    if (a[off + i] != b[i]) { return false }
+  }
+  true
+}
+
+partial fun bytesEq(a: &Bytes, b: &Bytes): Bool = a.len == b.len && bytesEqAt(a, 0u64, b)
+
+partial fun endsWith(a: &Bytes, b: &Bytes): Bool = a.len >= b.len && bytesEqAt(a, a.len - b.len, b)
+
+partial fun sliceBytes(a: &Bytes, off: U64, n: U64): Bytes {
+  var r = Bytes()
+  for (i in 0u64 until n) { r.push(a[off + i]) }
+  r
+}
+
+// little-endian byte writers
+partial fun put8(b: &mut Buf<U8>, x: U64) { b.push(x.truncU8()) }
+partial fun put16(b: &mut Buf<U8>, x: U64) {
+  b.push(x.truncU8())
+  b.push((x >> 8u64).truncU8())
+}
+partial fun put32(b: &mut Buf<U8>, x: U64) {
+  for (i in 0u64 until 4u64) { b.push((x >> (8u64 * i)).truncU8()) }
+}
+partial fun put64(b: &mut Buf<U8>, x: U64) {
+  for (i in 0u64 until 8u64) { b.push((x >> (8u64 * i)).truncU8()) }
+}
+partial fun put32be(b: &mut Buf<U8>, x: U64) {
+  var i = 4u64
+  while (i > 0u64) {
+    i = i - 1u64
+    b.push((x >> (8u64 * i)).truncU8())
+  }
+}
+partial fun put64be(b: &mut Buf<U8>, x: U64) {
+  put32be(b, x >> 32u64)
+  put32be(b, x & 0xFFFFFFFFu64)
+}
+partial fun patch32(b: &mut Buf<U8>, off: U64, x: U64) {
+  for (i in 0u64 until 4u64) { b[off + i] = (x >> (8u64 * i)).truncU8() }
+}
+partial fun patch64(b: &mut Buf<U8>, off: U64, x: U64) {
+  for (i in 0u64 until 8u64) { b[off + i] = (x >> (8u64 * i)).truncU8() }
+}
+partial fun get32(b: &Bytes, off: U64): U64 {
+  var r = 0u64
+  for (i in 0u64 until 4u64) { r = r | (b[off + i].toU64() << (8u64 * i)) }
+  r
+}
+partial fun putName16(b: &mut Buf<U8>, s: &Bytes) {
+  for (i in 0u64 until 16u64) {
+    if (i < s.len) { b.push(s[i]) } else { b.push(0u8) }
+  }
+}
+partial fun padTo(b: &mut Buf<U8>, n: U64) {
+  while (b.len < n) { b.push(0u8) }
+}
+partial fun alignUp(x: U64, a: U64): U64 = (x + a - 1u64) / a * a
+
+// ---- SHA-256 (FIPS 180-4) of b[off .. off+n): the raw 32-byte digest, for code signatures -----
+
+partial fun shaK(i: U64): U32 {
+  val k = [0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32]
+  k[i]
+}
+
+partial fun rotr32(x: U32, n: U32): U32 = (x >> n) | (x << (32u32 - n))
+
+partial fun sha256Into(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>) {
+  var h = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+  var tail = Bytes()
+  val full = n / 64u64 * 64u64
+  for (i in full until n) { tail.push(src[off + i]) }
+  tail.push(0x80u8)
+  while (tail.len % 64u64 != 56u64) { tail.push(0u8) }
+  val bits = n *% 8u64
+  for (i in 0u64 until 8u64) { tail.push((bits >> (56u64 - 8u64 * i)).truncU8()) }
+  var w = [0u32; 64]
+  val nblk = full / 64u64 + tail.len / 64u64
+  for (blk in 0u64 until nblk) {
+    for (t in 0u64 until 16u64) {
+      val p = blk * 64u64 + 4u64 * t
+      var bs = [0u8; 4]
+      for (j in 0u64 until 4u64) {
+        val q = p + j
+        bs[j] = if (q < full) src[off + q] else tail[q - full]
+      }
+      w[t] = (bs[0].toU32() << 24u32) | (bs[1].toU32() << 16u32) | (bs[2].toU32() << 8u32) | bs[3].toU32()
+    }
+    for (t in 16u64 until 64u64) {
+      val x = w[t - 15u64]
+      val y = w[t - 2u64]
+      val s0 = rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+      val s1 = rotr32(y, 17u32) ^ rotr32(y, 19u32) ^ (y >> 10u32)
+      w[t] = w[t - 16u64] +% s0 +% w[t - 7u64] +% s1
+    }
+    var a = h[0]
+    var bb = h[1]
+    var cc = h[2]
+    var dd = h[3]
+    var ee = h[4]
+    var ff = h[5]
+    var gg = h[6]
+    var hh = h[7]
+    for (t in 0u64 until 64u64) {
+      val s1 = rotr32(ee, 6u32) ^ rotr32(ee, 11u32) ^ rotr32(ee, 25u32)
+      val ch = (ee & ff) ^ (~ee & gg)
+      val t1 = hh +% s1 +% ch +% shaK(t) +% w[t]
+      val s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+      val mj = (a & bb) ^ (a & cc) ^ (bb & cc)
+      val t2 = s0 +% mj
+      hh = gg
+      gg = ff
+      ff = ee
+      ee = dd +% t1
+      dd = cc
+      cc = bb
+      bb = a
+      a = t1 +% t2
+    }
+    h[0] = h[0] +% a
+    h[1] = h[1] +% bb
+    h[2] = h[2] +% cc
+    h[3] = h[3] +% dd
+    h[4] = h[4] +% ee
+    h[5] = h[5] +% ff
+    h[6] = h[6] +% gg
+    h[7] = h[7] +% hh
+  }
+  for (i in 0u64 until 8u64) { put32be(out, h[i].toU64()) }
+}
+
+// append the k-th space-separated word of `table` (or `?`)
+partial fun pickWord(out: &mut Buf<U8>, table: &Bytes, k: U64) {
+  var w = 0u64
+  var i = 0u64
+  while (i < table.len && w < k) {
+    if (table[i] == 32u8) { w = w + 1u64 }
+    i = i + 1u64
+  }
+  if (i >= table.len) {
+    out.push(63u8)
+    return
+  }
+  while (i < table.len && table[i] != 32u8) {
+    out.push(table[i])
+    i = i + 1u64
+  }
+}

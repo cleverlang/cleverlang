@@ -1,0 +1,2018 @@
+// clever-nat runtime (compiled by clever-nat itself from this CleverLang source; the raw memory
+// and system-call intrinsics `__peek*`, `__poke*`, `__syscall`, `__global`, `__mrs` are accepted
+// only in functions named `__*`). The target header (TARGET_OS, SYS_*, O_*, ...) is prepended by
+// the compiler. The ABI every function here offers to NatIR is docs/NATIR_FORMAT.md section 6.
+//
+// Conventions: pointers and sizes are U64; system-call wrappers return the result or, on error,
+// -errno as a U64 (>= 2^63; `__rt_is_err`). Raw memory from __rt_alloc is NOT zeroed (use
+// __rt_calloc); every block is 64-byte aligned.
+//
+// Runtime globals (`__global(n)`, 8-byte words in the writable data segment):
+//   0, 1  arena cursor / end        2, 3, 4  argc / argv / envp       5  heap bytes in use
+//   6     heap limit (0 = none)     7  peak heap bytes                 8  large mappings live
+//   9     cache colours handed out (blocks >= 128 KiB and direct mappings)
+//   16 .. 47  free-list heads of the 32 size classes
+
+// ---- memory: size-class free lists over 64 MiB arenas; > 64 MiB: direct mmap / munmap ---------
+
+// size class of an n-byte block: 0..15 = 64 .. 1024 bytes (multiples of 64), 16..31 = 2 KiB ..
+// 64 MiB (powers of two, carved from the arenas), 32 = a direct mapping
+const RT_DIRECT: U64 = 32u64
+fun __rt_class(n: U64): U64 {
+  if (n <= 1024) { return if (n == 0) 0u64 else (n -% 1) >> 6 }
+  if (n <= 67108864) { return (69u64 -% clz(n -% 1)) }
+  RT_DIRECT
+}
+
+fun __rt_class_size(c: U64): U64 = if (c < 16) (c +% 1) << 6 else (1u64 << (c -% 5))
+
+fun __rt_big_size(n: U64): U64 = (n +% 16383) & 0xFFFFFFFFFFFFC000u64
+
+fun __rt_account(sz: U64) {
+  val g = __global(0)
+  val used = __peek64(g +% 40) +% sz
+  val lim = __peek64(g +% 48)
+  if (lim != 0 && used > lim) { __rt_trap(10) }
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+}
+
+// a fresh (zero) block of sz bytes (a multiple of 64) from the arena
+// JIT hosts bind these two leaves to track the lifetime of one invocation.
+fun __rt_map_heap(n: U64): U64 = __syscall(SYS_MMAP, 0, n, 3, MAP_FLAGS, 0xFFFFFFFFFFFFFFFFu64, 0)
+fun __rt_unmap_heap(p: U64, n: U64): U64 = __syscall(SYS_MUNMAP, p, n)
+
+fun __rt_carve(sz: U64): U64 {
+  val st = __global(0)
+  var p = __peek64(st)
+  var e = __peek64(st +% 8)
+  if (p +% sz > e) {
+    val chunk = if (sz > 16777216) sz else 67108864u64
+    p = __rt_map_heap(chunk)
+    if (p >= 0x8000000000000000u64) { __rt_trap(10) }
+    e = p +% chunk
+  }
+  __poke64(st, p +% sz)
+  __poke64(st +% 8, e)
+  p
+}
+
+// allocate a block from size class c (< RT_DIRECT), 64-byte aligned; zeroed when zero != 0
+fun __rt_alloc_cls(c: U64, zero: U64): U64 {
+  val g = __global(0)
+  val sz = __rt_class_size(c)
+  val used = __peek64(g +% 40) +% sz
+  val lim = __peek64(g +% 48)
+  if (lim != 0 && used > lim) { __rt_trap(10) }
+  __poke64(g +% 40, used)
+  if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+  val head = g +% 128 +% (c << 3)
+  val p = __peek64(head)
+  if (p != 0) {
+    __poke64(head, __peek64(p))
+    if (zero != 0) {
+      if (sz == 64) {
+        __poke64(p, 0); __poke64(p +% 8, 0); __poke64(p +% 16, 0); __poke64(p +% 24, 0)
+        __poke64(p +% 32, 0); __poke64(p +% 40, 0); __poke64(p +% 48, 0); __poke64(p +% 56, 0)
+      } else {
+        __rt_zero(p, sz)
+      }
+    } else {
+      __poke64(p, 0)
+    }
+    return p
+  }
+  if (c >= 22) {
+    // >= 128 KiB: a cache colour (a multiple of 64 below 4 KiB, different for consecutive
+    // blocks) so that big arrays used together do not share one offset modulo the page size;
+    // the block keeps its colour when it is recycled
+    val k = __peek64(g +% 72)
+    __poke64(g +% 72, k +% 1)
+    return __rt_carve(sz +% 4096) +% ((k *% 832) & 4032)
+  }
+  __rt_carve(sz)
+}
+
+// n bytes, 64-byte aligned; zeroed when zero != 0 (fresh memory already is)
+fun __rt_alloc2(n: U64, zero: U64): U64 {
+  val c = __rt_class(n)
+  if (c == RT_DIRECT) {
+    // a direct mapping, its start staggered by a cache colour (a multiple of 64 below 4 KiB,
+    // different for consecutive mappings) so that big arrays used together do not all share
+    // one offset modulo the page size (cache-set conflicts and 4K aliasing in streaming loops)
+    val g = __global(0)
+    val sz = __rt_big_size(n +% 4096)
+    __rt_account(sz)
+    val p = __rt_map_heap(sz)
+    if (p >= 0x8000000000000000u64) { __rt_trap(10) }
+    val k = __peek64(g +% 72)
+    __poke64(g +% 72, k +% 1)
+    __poke64(g +% 64, __peek64(g +% 64) +% 1)
+    return p +% ((k *% 832) & 4032)
+  }
+  __rt_alloc_cls(c, zero)
+}
+
+fun __rt_alloc(n: U64): U64 = __rt_alloc2(n, 0)
+
+fun __rt_calloc(n: U64): U64 = __rt_alloc2(n, 1)
+
+// return block p of n bytes (the n it was allocated with)
+fun __rt_free(p: U64, n: U64) {
+  if (p == 0) { return }
+  val g = __global(0)
+  val c = __rt_class(n)
+  if (c == RT_DIRECT) {
+    val sz = __rt_big_size(n +% 4096)
+    __poke64(g +% 40, __peek64(g +% 40) -% sz)
+    __poke64(g +% 64, __peek64(g +% 64) -% 1)
+    val r = __rt_unmap_heap(p & 0xFFFFFFFFFFFFF000u64, sz)
+    return
+  }
+  val sz = __rt_class_size(c)
+  __poke64(g +% 40, __peek64(g +% 40) -% sz)
+  val head = g +% 128 +% (c << 3)
+  __poke64(p, __peek64(head))
+  __poke64(head, p)
+}
+
+// block p of old bytes resized to n bytes (contents kept up to the smaller size)
+fun __rt_realloc(p: U64, old: U64, n: U64): U64 {
+  if (p == 0) { return __rt_alloc(n) }
+  val co = __rt_class(old)
+  val cn = __rt_class(n)
+  if (co == cn && co != RT_DIRECT) { return p }
+  if (co == RT_DIRECT && cn == RT_DIRECT && __rt_big_size(old + 4096) == __rt_big_size(n + 4096)) { return p }
+  val q = __rt_alloc(n)
+  __rt_copy(q, p, if (old < n) old else n)
+  __rt_free(p, old)
+  q
+}
+
+fun __rt_heap_used(): U64 = __peek64(__global(5))
+fun __rt_heap_peak(): U64 = __peek64(__global(7))
+// limit the heap to n bytes (0: no limit); exceeding it traps with "out of memory"
+fun __rt_heap_limit(n: U64) { __poke64(__global(6), n) }
+
+fun __rt_copy(dst: U64, src: U64, n: U64) {
+  if (n <= 32) {
+    if (n >= 16) {
+      val a0 = __peek64(src)
+      val a1 = __peek64(src +% 8)
+      val ts = src +% n -% 16
+      val b0 = __peek64(ts)
+      val b1 = __peek64(ts +% 8)
+      __poke64(dst, a0)
+      __poke64(dst +% 8, a1)
+      val td = dst +% n -% 16
+      __poke64(td, b0)
+      __poke64(td +% 8, b1)
+      return
+    }
+    if (n >= 8) {
+      val a = __peek64(src)
+      val b = __peek64(src +% n -% 8)
+      __poke64(dst, a)
+      __poke64(dst +% n -% 8, b)
+      return
+    }
+    if (n >= 4) {
+      val a = __peek32(src)
+      val b = __peek32(src +% n -% 4)
+      __poke32(dst, a)
+      __poke32(dst +% n -% 4, b)
+      return
+    }
+    if (n >= 2) {
+      val a = __peek16(src)
+      val b = __peek16(src +% n -% 2)
+      __poke16(dst, a)
+      __poke16(dst +% n -% 2, b)
+      return
+    }
+    if (n != 0) { __poke8(dst, __peek8(src)) }
+    return
+  }
+  var d = dst
+  var s = src
+  var rem = n
+  while (rem > 32) {
+    val a = __peek64(s)
+    val b = __peek64(s +% 8)
+    val c = __peek64(s +% 16)
+    val e = __peek64(s +% 24)
+    __poke64(d, a)
+    __poke64(d +% 8, b)
+    __poke64(d +% 16, c)
+    __poke64(d +% 24, e)
+    s = s +% 32
+    d = d +% 32
+    rem = rem -% 32
+  }
+  val ts = src +% n -% 32
+  val td = dst +% n -% 32
+  val a = __peek64(ts)
+  val b = __peek64(ts +% 8)
+  val c = __peek64(ts +% 16)
+  val e = __peek64(ts +% 24)
+  __poke64(td, a)
+  __poke64(td +% 8, b)
+  __poke64(td +% 16, c)
+  __poke64(td +% 24, e)
+}
+
+fun __rt_zero(dst: U64, n: U64) {
+  var d = dst
+  var rem = n
+  while (rem >= 32) {
+    __poke64(d, 0)
+    __poke64(d +% 8, 0)
+    __poke64(d +% 16, 0)
+    __poke64(d +% 24, 0)
+    d = d +% 32
+    rem = rem -% 32
+  }
+  while (rem >= 8) {
+    __poke64(d, 0)
+    d = d +% 8
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    __poke8(d, 0u8)
+    d = d +% 1
+    rem = rem -% 1
+  }
+}
+
+// ---- bulk memory (the NatIR intrinsics; leaf, zero-frame overlapping head+tail for <= 32 B) ----
+fun __rt_memcpy(dst: U64, src: U64, n: U64): U64 {
+  if (n <= 32) {
+    if (n >= 16) {
+      val a0 = __peek64(src)
+      val a1 = __peek64(src +% 8)
+      val ts = src +% n -% 16
+      val b0 = __peek64(ts)
+      val b1 = __peek64(ts +% 8)
+      __poke64(dst, a0)
+      __poke64(dst +% 8, a1)
+      val td = dst +% n -% 16
+      __poke64(td, b0)
+      __poke64(td +% 8, b1)
+      return dst
+    }
+    if (n >= 8) {
+      val a = __peek64(src)
+      val b = __peek64(src +% n -% 8)
+      __poke64(dst, a)
+      __poke64(dst +% n -% 8, b)
+      return dst
+    }
+    if (n >= 4) {
+      val a = __peek32(src)
+      val b = __peek32(src +% n -% 4)
+      __poke32(dst, a)
+      __poke32(dst +% n -% 4, b)
+      return dst
+    }
+    if (n >= 2) {
+      val a = __peek16(src)
+      val b = __peek16(src +% n -% 2)
+      __poke16(dst, a)
+      __poke16(dst +% n -% 2, b)
+      return dst
+    }
+    if (n != 0) { __poke8(dst, __peek8(src)) }
+    return dst
+  }
+  var d = dst
+  var s = src
+  var rem = n
+  while (rem > 32) {
+    val a = __peek64(s)
+    val b = __peek64(s +% 8)
+    val c = __peek64(s +% 16)
+    val e = __peek64(s +% 24)
+    __poke64(d, a)
+    __poke64(d +% 8, b)
+    __poke64(d +% 16, c)
+    __poke64(d +% 24, e)
+    s = s +% 32
+    d = d +% 32
+    rem = rem -% 32
+  }
+  val ts = src +% n -% 32
+  val td = dst +% n -% 32
+  val a = __peek64(ts)
+  val b = __peek64(ts +% 8)
+  val c = __peek64(ts +% 16)
+  val e = __peek64(ts +% 24)
+  __poke64(td, a)
+  __poke64(td +% 8, b)
+  __poke64(td +% 16, c)
+  __poke64(td +% 24, e)
+  dst
+}
+
+fun __rt_memmove(dst: U64, src: U64, n: U64): U64 {
+  if (n <= 32) {
+    if (n >= 16) {
+      val a0 = __peek64(src)
+      val a1 = __peek64(src +% 8)
+      val ts = src +% n -% 16
+      val b0 = __peek64(ts)
+      val b1 = __peek64(ts +% 8)
+      __poke64(dst, a0)
+      __poke64(dst +% 8, a1)
+      val td = dst +% n -% 16
+      __poke64(td, b0)
+      __poke64(td +% 8, b1)
+      return dst
+    }
+    if (n >= 8) {
+      val a = __peek64(src)
+      val b = __peek64(src +% n -% 8)
+      __poke64(dst, a)
+      __poke64(dst +% n -% 8, b)
+      return dst
+    }
+    if (n >= 4) {
+      val a = __peek32(src)
+      val b = __peek32(src +% n -% 4)
+      __poke32(dst, a)
+      __poke32(dst +% n -% 4, b)
+      return dst
+    }
+    if (n >= 2) {
+      val a = __peek16(src)
+      val b = __peek16(src +% n -% 2)
+      __poke16(dst, a)
+      __poke16(dst +% n -% 2, b)
+      return dst
+    }
+    if (n != 0) { __poke8(dst, __peek8(src)) }
+    return dst
+  }
+  if (dst == src) { return dst }
+  if (dst +% n <= src || dst >= src +% n) {
+    // non-overlapping: 32B loop + overlapping 32B tail
+    var d = dst
+    var s = src
+    var rem = n
+    while (rem > 32) {
+      val a = __peek64(s)
+      val b = __peek64(s +% 8)
+      val c = __peek64(s +% 16)
+      val e = __peek64(s +% 24)
+      __poke64(d, a)
+      __poke64(d +% 8, b)
+      __poke64(d +% 16, c)
+      __poke64(d +% 24, e)
+      s = s +% 32
+      d = d +% 32
+      rem = rem -% 32
+    }
+    val ts = src +% n -% 32
+    val td = dst +% n -% 32
+    val a = __peek64(ts)
+    val b = __peek64(ts +% 8)
+    val c = __peek64(ts +% 16)
+    val e = __peek64(ts +% 24)
+    __poke64(td, a)
+    __poke64(td +% 8, b)
+    __poke64(td +% 16, c)
+    __poke64(td +% 24, e)
+    return dst
+  }
+  if (dst < src) {
+    // overlapping with dst below src: strict non-re-reading forward chunks
+    var d = dst
+    var s = src
+    var rem = n
+    while (rem >= 32) {
+      val a = __peek64(s)
+      val b = __peek64(s +% 8)
+      val c = __peek64(s +% 16)
+      val e = __peek64(s +% 24)
+      __poke64(d, a)
+      __poke64(d +% 8, b)
+      __poke64(d +% 16, c)
+      __poke64(d +% 24, e)
+      s = s +% 32
+      d = d +% 32
+      rem = rem -% 32
+    }
+    while (rem >= 8) {
+      __poke64(d, __peek64(s))
+      s = s +% 8
+      d = d +% 8
+      rem = rem -% 8
+    }
+    while (rem > 0) {
+      __poke8(d, __peek8(s))
+      s = s +% 1
+      d = d +% 1
+      rem = rem -% 1
+    }
+    return dst
+  }
+  // overlapping with dst above src: strict non-re-reading backward chunks
+  var d = dst +% n
+  var s = src +% n
+  var rem = n
+  while (rem >= 32) {
+    s = s -% 32
+    d = d -% 32
+    val a = __peek64(s)
+    val b = __peek64(s +% 8)
+    val c = __peek64(s +% 16)
+    val e = __peek64(s +% 24)
+    __poke64(d, a)
+    __poke64(d +% 8, b)
+    __poke64(d +% 16, c)
+    __poke64(d +% 24, e)
+    rem = rem -% 32
+  }
+  while (rem >= 8) {
+    s = s -% 8
+    d = d -% 8
+    __poke64(d, __peek64(s))
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    s = s -% 1
+    d = d -% 1
+    __poke8(d, __peek8(s))
+    rem = rem -% 1
+  }
+  dst
+}
+
+fun __rt_memset(dst: U64, b: U64, n: U64): U64 {
+  val w = (b & 255) *% 0x0101010101010101u64
+  var d = dst
+  var rem = n
+  while (rem >= 32) {
+    __poke64(d, w)
+    __poke64(d +% 8, w)
+    __poke64(d +% 16, w)
+    __poke64(d +% 24, w)
+    d = d +% 32
+    rem = rem -% 32
+  }
+  while (rem >= 8) {
+    __poke64(d, w)
+    d = d +% 8
+    rem = rem -% 8
+  }
+  while (rem > 0) {
+    __poke8(d, b.truncU8())
+    d = d +% 1
+    rem = rem -% 1
+  }
+  dst
+}
+
+// -1 / 0 / 1 (as I64) by the first differing byte (unsigned)
+fun __rt_memcmp(a: U64, b: U64, n: U64): I64 {
+  var i = 0u64
+  if (n >= 8) {
+    val lim = n -% 8
+    while (i <= lim && __peek64(a +% i) == __peek64(b +% i)) {
+      i = i +% 8
+    }
+  }
+  while (i < n) {
+    val x = __peek8(a +% i)
+    val y = __peek8(b +% i)
+    if (x != y) { return if (x < y) -1i64 else 1i64 }
+    i = i +% 1
+  }
+  0i64
+}
+
+// ---- buffers: a 32-byte compact header {data, len, capw, rc} followed inline by the first
+// elements (16-byte aligned; fits small buffers in a single 64-byte cache line!). Bit 63 of capw
+// marks data in its own allocator block (the buffer grew); bits 56..62 store the initial header's
+// size class (0..31). Value 32 (RT_DIRECT) denotes a 64-byte header with explicit hb at h + 32
+// (used for > 64 MiB initial buffers and @limits(heap=...) metadata). ----
+const BUF_OWNED: U64 = 0x8000000000000000u64
+const BUF_ICLS_SHIFT: U64 = 56u64
+const BUF_ICLS_MASK: U64 = 0x7F00000000000000u64
+const BUF_CAP: U64 = 0x00FFFFFFFFFFFFFFu64
+
+fun __rt_buf_cap0(n: U64, esz: U64): U64 {
+  val m = if (esz <= 1) 32u64 else if (esz <= 2) 16u64 else if (esz <= 4) 8u64 else if (esz <= 8) 4u64 else if (esz <= 16) 2u64 else 1u64
+  if (n < m) m else n
+}
+
+fun __rt_buf_new_slow(n: U64, cap: U64, icls: U64, esz: U64): U64 {
+  if (icls < RT_DIRECT) {
+    val h = __rt_alloc_cls(icls, 1)
+    __poke64(h, h +% 32)
+    __poke64(h +% 8, n)
+    __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
+    __poke64(h +% 24, 1)
+    return h
+  }
+  val hb = 64 +% cap *% esz
+  val h = __rt_calloc(hb)
+  __poke64(h, h +% 64)
+  __poke64(h +% 8, n)
+  __poke64(h +% 16, cap | (RT_DIRECT << BUF_ICLS_SHIFT))
+  __poke64(h +% 24, 1)
+  __poke64(h +% 32, hb)
+  h
+}
+
+fun __rt_buf_new(n: U64, esz: U64): U64 {
+  val cap = __rt_buf_cap0(n, esz)
+  val hb0 = 32 +% cap *% esz
+  val icls = __rt_class(hb0)
+  if (icls == 0) {
+    val g = __global(0)
+    val h = __peek64(g +% 128)
+    if (h != 0 && __peek64(g +% 48) == 0) {
+      __poke64(g +% 128, __peek64(h))
+      val used = __peek64(g +% 40) +% 64
+      __poke64(g +% 40, used)
+      if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+      __poke64(h, h +% 32)
+      __poke64(h +% 8, n)
+      __poke64(h +% 16, cap)
+      __poke64(h +% 24, 1)
+      __poke64(h +% 32, 0)
+      __poke64(h +% 40, 0)
+      __poke64(h +% 48, 0)
+      __poke64(h +% 56, 0)
+      return h
+    }
+  }
+  __rt_buf_new_slow(n, cap, icls, esz)
+}
+
+fun __rt_buf_with_cap_slow(cap: U64, icls: U64, esz: U64): U64 {
+  if (icls < RT_DIRECT) {
+    val h = __rt_alloc_cls(icls, 0)
+    __poke64(h, h +% 32)
+    __poke64(h +% 8, 0)
+    __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
+    __poke64(h +% 24, 1)
+    return h
+  }
+  val hb = 64 +% cap *% esz
+  val h = __rt_alloc(hb)
+  __poke64(h, h +% 64)
+  __poke64(h +% 8, 0)
+  __poke64(h +% 16, cap | (RT_DIRECT << BUF_ICLS_SHIFT))
+  __poke64(h +% 24, 1)
+  __poke64(h +% 32, hb)
+  h
+}
+
+// empty buffer (len = 0) with at least cap0 element slots reserved upfront; zero-frame leaf on free-list hit
+fun __rt_buf_with_cap(cap0: U64, esz: U64): U64 {
+  val cap = __rt_buf_cap0(cap0, esz)
+  val hb0 = 32 +% cap *% esz
+  val icls = __rt_class(hb0)
+  if (icls < RT_DIRECT) {
+    val g = __global(0)
+    val head = g +% 128 +% (icls << 3)
+    val h = __peek64(head)
+    if (h != 0 && __peek64(g +% 48) == 0) {
+      __poke64(head, __peek64(h))
+      val sz = __rt_class_size(icls)
+      val used = __peek64(g +% 40) +% sz
+      __poke64(g +% 40, used)
+      if (used > __peek64(g +% 56)) { __poke64(g +% 56, used) }
+      __poke64(h, h +% 32)
+      __poke64(h +% 8, 0)
+      __poke64(h +% 16, cap | (icls << BUF_ICLS_SHIFT))
+      __poke64(h +% 24, 1)
+      return h
+    }
+  }
+  __rt_buf_with_cap_slow(cap, icls, esz)
+}
+
+// ensure buffer h has room for at least `need` elements (elements of esz bytes)
+fun __rt_buf_reserve(h: U64, need: U64, esz: U64) {
+  val capw = __peek64(h +% 16)
+  val cap = capw & BUF_CAP
+  if (need <= cap) { return }
+  var ncap = if (cap < 4) 8u64 else cap *% 2
+  while (ncap < need) { ncap = ncap *% 2 }
+  val len = __peek64(h +% 8)
+  val od = __peek64(h)
+  val nd = __rt_alloc(ncap *% esz)
+  __rt_copy(nd, od, len *% esz)
+  if ((capw & BUF_OWNED) != 0) { __rt_free(od, cap *% esz) }
+  __poke64(h, nd)
+  __poke64(h +% 16, ncap | BUF_OWNED | (capw & BUF_ICLS_MASK))
+}
+
+// the address of a new last element (growing the buffer when full via cold preserve_most reserve)
+fun __rt_buf_push(h: U64, esz: U64): U64 {
+  val len = __peek64(h +% 8)
+  val cap = __peek64(h +% 16) & BUF_CAP
+  if (len >= cap) { __rt_buf_reserve(h, len +% 1, esz) }
+  __poke64(h +% 8, len +% 1)
+  __peek64(h) +% len *% esz
+}
+
+// ultra-cold path for >64 MiB (RT_DIRECT) or @limits(heap=...) 64B-header buffers
+fun __rt_buf_free_direct(h: U64, esz: U64) {
+  val capw = __peek64(h +% 16)
+  if ((capw & BUF_OWNED) != 0) { __rt_free(__peek64(h), (capw & BUF_CAP) *% esz) }
+  val icls = (capw & BUF_ICLS_MASK) >> BUF_ICLS_SHIFT
+  if (icls == RT_DIRECT) { __rt_free(h, __peek64(h +% 32)) }
+  else { __rt_free(h, __rt_class_size(icls)) }
+}
+
+// slim path for freeing grown (BUF_OWNED, <64 MiB) buffers: no syscalls/calls -> minimal FF_PRESERVE saves
+fun __rt_buf_free_slow(h: U64, esz: U64) {
+  val capw = __peek64(h +% 16)
+  val icls = (capw & BUF_ICLS_MASK) >> BUF_ICLS_SHIFT
+  if (icls == RT_DIRECT) {
+    __rt_buf_free_direct(h, esz)
+    return
+  }
+  val ob = (capw & BUF_CAP) *% esz
+  val oc = __rt_class(ob)
+  if (oc == RT_DIRECT) {
+    __rt_buf_free_direct(h, esz)
+    return
+  }
+  val g = __global(0)
+  val od = __peek64(h)
+  var dec = __rt_class_size(icls)
+  if (od != 0) {
+    dec = dec +% __rt_class_size(oc)
+    val oh = g +% 128 +% (oc << 3)
+    __poke64(od, __peek64(oh))
+    __poke64(oh, od)
+  }
+  __poke64(g +% 40, __peek64(g +% 40) -% dec)
+  val hh = g +% 128 +% (icls << 3)
+  __poke64(h, __peek64(hh))
+  __poke64(hh, h)
+}
+
+// release buffer h made by __rt_buf_new (elements of esz bytes); leaf/tail fast path for inline buffers
+fun __rt_buf_free(h: U64, esz: U64) {
+  if (h == 0) { return }
+  val tag = __peek64(h +% 16) >> BUF_ICLS_SHIFT
+  if (tag >= RT_DIRECT) {
+    __rt_buf_free_slow(h, esz)
+    return
+  }
+  val g = __global(0)
+  val sz = __rt_class_size(tag)
+  __poke64(g +% 40, __peek64(g +% 40) -% sz)
+  val head = g +% 128 +% (tag << 3)
+  __poke64(h, __peek64(head))
+  __poke64(head, h)
+}
+
+// copy-on-write: h itself when it is the only reference, else a private copy (one reference less
+// on h). Wrapping address offsets avoid spurious overflow traps on the hot path.
+fun __rt_buf_cow(h: U64, esz: U64): U64 {
+  val rc = __peek64(h +% 24)
+  if (rc <= 1) { return h }
+  __poke64(h +% 24, rc -% 1)
+  __rt_buf_clone(h, esz)
+}
+
+fun __rt_buf_retain(h: U64) { __poke64(h +% 24, __peek64(h +% 24) +% 1) }
+
+// one reference less; frees the buffer at zero (returns 1 then)
+fun __rt_buf_release(h: U64, esz: U64): U64 {
+  val rc = __peek64(h +% 24)
+  if (rc <= 1) {
+    __rt_buf_free(h, esz)
+    return 1
+  }
+  __poke64(h +% 24, rc -% 1)
+  0u64
+}
+
+// ---- reference-counted blocks: a 64-byte header {count, size} before the payload ----
+fun __rt_rc_alloc(n: U64): U64 {
+  val p = __rt_calloc(n + 64)
+  __poke64(p, 1)
+  __poke64(p + 8, n)
+  p + 64
+}
+fun __rt_rc_inc(q: U64) { __poke64(q - 64, __peek64(q - 64) + 1) }
+fun __rt_rc_count(q: U64): U64 = __peek64(q - 64)
+// one reference less; frees the block at zero (returns 1 then)
+fun __rt_rc_dec(q: U64): U64 {
+  val c = __peek64(q - 64)
+  if (c <= 1) {
+    __rt_free(q - 64, __peek64(q - 56) + 64)
+    return 1
+  }
+  __poke64(q - 64, c - 1)
+  0u64
+}
+
+// ---- process ----
+fun __rt_init(argc: U64, argv: U64) {
+  __poke64(__global(2), argc)
+  __poke64(__global(3), argv)
+  __poke64(__global(4), argv + 8 * (argc + 1))
+}
+fun __rt_argc(): U64 = __peek64(__global(2))
+// argument i as a NUL-terminated string (0 when out of range)
+fun __rt_argv(i: U64): U64 = if (i < __peek64(__global(2))) __peek64(__peek64(__global(3)) + 8 * i) else 0u64
+fun __rt_envp(): U64 = __peek64(__global(4))
+
+fun __rt_cstrlen(s: U64): U64 {
+  var n = 0u64
+  while (__peek8(s + n) != 0u8) { n = n + 1 }
+  n
+}
+
+fun __rt_is_err(r: U64): Bool = r >= 0xFFFFFFFFFFFFF001u64
+
+// write all n bytes at p to fd: the count written, or -errno
+fun __rt_write(fd: U64, p: U64, n: U64): U64 {
+  var off = 0u64
+  while (off < n) {
+    val r = __syscall(SYS_WRITE, fd, p + off, n - off)
+    if (__rt_is_err(r)) {
+      if (r != 0u64 -% 4) { return r }
+    } else {
+      if (r == 0) { return off }
+      off = off + r
+    }
+  }
+  off
+}
+
+fun __rt_nl(fd: U64) {
+  val nl = b"\n"
+  __rt_write(fd, __peek64(nl), 1)
+}
+
+fun __rt_write_buf(fd: U64, h: U64, nl: U64) {
+  __rt_write(fd, __peek64(h), __peek64(h + 8))
+  if (nl != 0) { __rt_nl(fd) }
+}
+
+fun __rt_print_u64_raw(fd: U64, x: U64) {
+  var buf = [0u8; 24]
+  var i = 24u64
+  var y = x
+  if (y == 0) {
+    i = 23
+    buf[23] = 48u8
+  }
+  while (y > 0) {
+    i = i - 1
+    buf[i] = (y % 10).truncU8() + 48u8
+    y = y / 10
+  }
+  __rt_write(fd, buf + i, 24 - i)
+}
+
+fun __rt_print_u64(fd: U64, x: U64) {
+  __rt_print_u64_raw(fd, x)
+  __rt_nl(fd)
+}
+
+fun __rt_print_i64(fd: U64, x: I64) {
+  if (x < 0) {
+    val minus = b"-"
+    __rt_write(fd, __peek64(minus), 1)
+    __rt_print_u64_raw(fd, 0u64 -% x.truncU64())
+  } else {
+    __rt_print_u64_raw(fd, x.truncU64())
+  }
+}
+
+fun __rt_print_bool(fd: U64, b: Bool) {
+  if (b) { __rt_write_buf(fd, b"true", 0) } else { __rt_write_buf(fd, b"false", 0) }
+}
+
+fun __rt_trap(code: U64) {
+  if (code == 1) { __rt_write_buf(1, b"trap: overflow", 1) }
+  else if (code == 2) { __rt_write_buf(1, b"trap: division by zero", 1) }
+  else if (code == 3) { __rt_write_buf(1, b"trap: shift amount out of range", 1) }
+  else if (code == 4) { __rt_write_buf(1, b"trap: index out of bounds", 1) }
+  else if (code == 6) { __rt_write_buf(1, b"trap: unwrapped an empty value", 1) }
+  else if (code == 8) { __rt_write_buf(1, b"trap: precondition failed", 1) }
+  else if (code == 9) { __rt_write_buf(1, b"trap: loop measure did not decrease", 1) }
+  else if (code == 10) { __rt_write_buf(1, b"trap: out of memory", 1) }
+  else if (code == 11) { __rt_write_buf(1, b"trap: overlapping borrows", 1) }
+  else if (code == 12) { __rt_write_buf(1, b"trap: recursion measure did not decrease", 1) }
+  else if (code == 13) { __rt_write_buf(1, b"trap: deadlock", 1) }
+  else if (code == 14) { __rt_write_buf(1, b"trap: invalid value at a boundary", 1) }
+  else if (code == 15) { __rt_write_buf(1, b"trap: stack overflow", 1) }
+  else { __rt_write_buf(1, b"trap: unreachable", 1) }
+  __rt_exit(3)
+}
+
+fun __rt_exit(code: U64) {
+  val r = __syscall(SYS_EXIT, code)
+}
+
+// ---- harness helpers: C strings from argv ----
+fun __rt_cstr_eq(s: U64, lit: U64): Bool {
+  val n = __peek64(lit + 8)
+  val d = __peek64(lit)
+  var i = 0u64
+  while (i < n) {
+    if (__peek8(s + i) != __peek8(d + i)) { return false }
+    i = i + 1
+  }
+  __peek8(s + n) == 0u8
+}
+
+fun __rt_parse_u64(s: U64): U64 {
+  var v = 0u64
+  var i = 0u64
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    v = v *% 10 +% (c - 48u8).toU64()
+    i = i + 1
+  }
+  v
+}
+
+fun __rt_parse_i64(s: U64): I64 {
+  if (__peek8(s) == 45u8) {
+    val v = __rt_parse_u64(s + 1)
+    return (0u64 -% v).truncI64()
+  }
+  __rt_parse_u64(s).truncI64()
+}
+
+fun __rt_parse_bool(s: U64): Bool = __peek8(s) == 116u8
+
+fun __rt_print_hex(fd: U64, x: U64, digits: U64) {
+  var buf = [0u8; 16]
+  var i = 0u64
+  while (i < digits) {
+    val d = ((x >> (4 * (digits - 1 - i))) & 15).truncU8()
+    buf[i] = if (d < 10u8) d + 48u8 else d + 87u8
+    i = i + 1
+  }
+  __rt_write(fd, buf, digits)
+}
+
+fun __rt_print_fbits(fd: U64, x: U64) {
+  __rt_write_buf(fd, b"f64:0x", 0)
+  __rt_print_hex(fd, x, 16)
+}
+
+fun __rt_print_f32bits(fd: U64, x: U64) {
+  __rt_write_buf(fd, b"f32:0x", 0)
+  __rt_print_hex(fd, x, 8)
+}
+
+// "f64:0x..." / "f32:0x..." / "0x..." / decimal: the bits
+fun __rt_parse_hexbits(s: U64): U64 {
+  var i = 0u64
+  while (__peek8(s + i) != 0u8 && __peek8(s + i) != 120u8) { i = i + 1 }
+  if (__peek8(s + i) == 0u8) { return __rt_parse_u64(s) }
+  i = i + 1
+  var v = 0u64
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    var d = 0u64
+    if (c >= 48u8 && c <= 57u8) { d = (c - 48u8).toU64() }
+    else if (c >= 97u8 && c <= 102u8) { d = (c - 87u8).toU64() }
+    else if (c >= 65u8 && c <= 70u8) { d = (c - 55u8).toU64() }
+    v = (v << 4) | d
+    i = i + 1
+  }
+  v
+}
+
+// the number of elements of a `[a, b, ..]` argument
+fun __rt_count_elems(s: U64): U64 {
+  var i = 0u64
+  var n = 0u64
+  var any = false
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    if (c == 44u8) { n = n + 1 }
+    else if (c != 91u8 && c != 93u8 && c != 32u8) { any = true }
+    i = i + 1
+  }
+  if (any) { n + 1 } else { 0u64 }
+}
+
+// parse the elements of `[a, b, ..]` (decimal, negative, true/false, f64:0x..) into dst, esz
+// bytes each, little-endian
+fun __rt_parse_elems(s: U64, dst: U64, esz: U64) {
+  var i = 0u64
+  var k = 0u64
+  while (__peek8(s + i) != 0u8) {
+    val c = __peek8(s + i)
+    if (c == 91u8 || c == 93u8 || c == 44u8 || c == 32u8) {
+      i = i + 1
+    } else {
+      // one element: up to , or ]
+      var v = 0u64
+      var neg = false
+      if (c == 116u8 || c == 102u8) {
+        v = if (c == 116u8) 1u64 else 0u64
+        while (__peek8(s + i) != 0u8 && __peek8(s + i) != 44u8 && __peek8(s + i) != 93u8) { i = i + 1 }
+      } else {
+        var hex = false
+        if (c == 45u8) {
+          neg = true
+          i = i + 1
+        }
+        while (__peek8(s + i) != 0u8 && __peek8(s + i) != 44u8 && __peek8(s + i) != 93u8) {
+          val d = __peek8(s + i)
+          if (d == 120u8) {
+            hex = true
+            v = 0
+          } else if (hex) {
+            var dv = 0u64
+            if (d >= 48u8 && d <= 57u8) { dv = (d - 48u8).toU64() }
+            else if (d >= 97u8 && d <= 102u8) { dv = (d - 87u8).toU64() }
+            else if (d >= 65u8 && d <= 70u8) { dv = (d - 55u8).toU64() }
+            v = (v << 4) | dv
+          } else if (d >= 48u8 && d <= 57u8) {
+            v = v *% 10 +% (d - 48u8).toU64()
+          }
+          i = i + 1
+        }
+      }
+      if (neg) { v = 0u64 -% v }
+      var b = 0u64
+      while (b < esz) {
+        __poke8(dst + k * esz + b, (v >> (8 * b)).truncU8())
+        b = b + 1
+      }
+      k = k + 1
+    }
+  }
+}
+
+// `[a, b, ..]` of n elements at p (esz bytes; kind 0 unsigned, 1 signed, 2 Bool, 3 F32, 4 F64)
+fun __rt_print_elems(p: U64, n: U64, esz: U64, kind: U64) {
+  __rt_write_buf(1, b"[", 0)
+  var k = 0u64
+  while (k < n) {
+    if (k > 0) { __rt_write_buf(1, b", ", 0) }
+    var v = 0u64
+    var b = 0u64
+    while (b < esz) {
+      v = v | (__peek8(p + k * esz + b).toU64() << (8 * b))
+      b = b + 1
+    }
+    if (kind == 2) { __rt_print_bool(1, v != 0) }
+    else if (kind == 3) { __rt_print_f32bits(1, __rt_canon32(v)) }
+    else if (kind == 4) { __rt_print_fbits(1, F64.fromBits(v).toBits()) }
+    else if (kind == 1) {
+      // sign-extend from esz bytes
+      val sh = 64 - 8 * esz
+      val sv = if (sh == 0) v.truncI64() else ((v << sh).truncI64() >> sh.truncI64())
+      __rt_print_i64(1, sv)
+    } else { __rt_print_u64_raw(1, v) }
+    k = k + 1
+  }
+  __rt_write_buf(1, b"]", 0)
+}
+
+fun __rt_canon32(v: U64): U64 = F32.fromBits(v.truncU32()).toBits().toU64()
+
+// n elements of esz bytes at dst := the low bytes of v
+fun __rt_fill(dst: U64, n: U64, esz: U64, v: U64) {
+  var k = 0u64
+  while (k < n) {
+    var b = 0u64
+    while (b < esz) {
+      __poke8(dst + k * esz + b, (v >> (8 * b)).truncU8())
+      b = b + 1
+    }
+    k = k + 1
+  }
+}
+
+// ---- 128-bit helpers (64-bit words; used by the frontend's U128 / I128 lowering) ----
+
+// unsigned 128 x 128 -> (lo, hi, overflow?)
+fun __rt_umul128(al: U64, ah: U64, bl: U64, bh: U64): (U64, U64, U64) {
+  if (ah != 0 && bh != 0) { return (al *% bl, 0u64, 1u64) }
+  val c1 = ah *% bl
+  val c1h = mulHi(ah, bl)
+  val c2 = al *% bh
+  val c2h = mulHi(al, bh)
+  var ov = 0u64
+  if (c1h != 0 || c2h != 0) { ov = 1 }
+  val (cr, cc) = addCarry(c1, c2, false)
+  if (cc) { ov = 1 }
+  val (hi, hc) = addCarry(mulHi(al, bl), cr, false)
+  if (hc) { ov = 1 }
+  (al *% bl, hi, ov)
+}
+
+fun __rt_neg128(lo: U64, hi: U64): (U64, U64) {
+  val nl = 0u64 -% lo
+  val nh = ~hi +% (if (lo == 0) 1u64 else 0u64)
+  (nl, nh)
+}
+
+fun __rt_mul128(al0: U64, ah0: U64, bl0: U64, bh0: U64, sg: U64): (U64, U64, U64) {
+  if (sg == 0) { return __rt_umul128(al0, ah0, bl0, bh0) }
+  var al = al0
+  var ah = ah0
+  var bl = bl0
+  var bh = bh0
+  val an = (ah >> 63) == 1
+  val bn = (bh >> 63) == 1
+  if (an) {
+    val (x, y) = __rt_neg128(al, ah)
+    al = x
+    ah = y
+  }
+  if (bn) {
+    val (x, y) = __rt_neg128(bl, bh)
+    bl = x
+    bh = y
+  }
+  val (pl, ph, pov) = __rt_umul128(al, ah, bl, bh)
+  var ov = pov
+  val neg = an != bn
+  // magnitude limit: 2^127 for a negative result, 2^127 - 1 otherwise
+  if ((ph >> 63) == 1) {
+    if (!(neg && ph == 0x8000000000000000u64 && pl == 0)) { ov = 1 }
+  }
+  if (neg) {
+    val (rl, rh) = __rt_neg128(pl, ph)
+    return (rl, rh, ov)
+  }
+  (pl, ph, ov)
+}
+
+// unsigned (q, r) of a / b, b != 0: shift-subtract
+fun __rt_udiv128(al: U64, ah: U64, bl: U64, bh: U64): (U64, U64, U64, U64) {
+  var ql = 0u64
+  var qh = 0u64
+  var rl = 0u64
+  var rh = 0u64
+  var i = 128u64
+  while (i > 0) {
+    i = i - 1
+    // r = r << 1 | bit i of a (the top bit of r is zero: r < b)
+    val top = rh >> 63
+    rh = (rh << 1) | (rl >> 63)
+    val bit = if (i >= 64) (ah >> (i - 64)) & 1 else (al >> i) & 1
+    rl = (rl << 1) | bit
+    if (top == 1 || rh > bh || (rh == bh && rl >= bl)) {
+      val (sl, br) = subBorrow(rl, bl, false)
+      val (sh, br2) = subBorrow(rh, bh, br)
+      rl = sl
+      rh = sh
+      if (i >= 64) { qh = qh | (1u64 << (i - 64)) } else { ql = ql | (1u64 << i) }
+    }
+  }
+  (ql, qh, rl, rh)
+}
+
+// (lo, hi, flag): flag 2 = division by zero, 1 = overflow (MIN / -1, MIN % -1)
+fun __rt_divrem128(al0: U64, ah0: U64, bl0: U64, bh0: U64, sg: U64, wantRem: U64): (U64, U64, U64) {
+  if (bl0 == 0 && bh0 == 0) { return (0u64, 0u64, 2u64) }
+  if (sg == 0) {
+    val (ql, qh, rl, rh) = __rt_udiv128(al0, ah0, bl0, bh0)
+    if (wantRem != 0) { return (rl, rh, 0u64) }
+    return (ql, qh, 0u64)
+  }
+  if (al0 == 0 && ah0 == 0x8000000000000000u64 && bl0 == 0xFFFFFFFFFFFFFFFFu64 && bh0 == 0xFFFFFFFFFFFFFFFFu64) {
+    return (0u64, 0u64, 1u64)
+  }
+  var al = al0
+  var ah = ah0
+  var bl = bl0
+  var bh = bh0
+  val an = (ah >> 63) == 1
+  val bn = (bh >> 63) == 1
+  if (an) {
+    val (x, y) = __rt_neg128(al, ah)
+    al = x
+    ah = y
+  }
+  if (bn) {
+    val (x, y) = __rt_neg128(bl, bh)
+    bl = x
+    bh = y
+  }
+  val (ql, qh, rl, rh) = __rt_udiv128(al, ah, bl, bh)
+  if (wantRem != 0) {
+    if (an) {
+      val (x, y) = __rt_neg128(rl, rh)
+      return (x, y, 0u64)
+    }
+    return (rl, rh, 0u64)
+  }
+  if (an != bn) {
+    val (x, y) = __rt_neg128(ql, qh)
+    return (x, y, 0u64)
+  }
+  (ql, qh, 0u64)
+}
+
+fun __rt_shl128(lo: U64, hi: U64, k: U64, ar: U64): (U64, U64) {
+  if (k == 0) { return (lo, hi) }
+  if (k >= 64) { return (0u64, lo << (k - 64)) }
+  (lo << k, (hi << k) | (lo >> (64 - k)))
+}
+
+fun __rt_shr128(lo: U64, hi: U64, k: U64, ar: U64): (U64, U64) {
+  if (k == 0) { return (lo, hi) }
+  val fill = if (ar != 0 && (hi >> 63) == 1) 0xFFFFFFFFFFFFFFFFu64 else 0u64
+  if (k >= 64) {
+    val s = k - 64
+    val nl = if (s == 0) hi else ((hi >> s) | (fill << (64 - s)))
+    return (nl, fill)
+  }
+  val nh = if (fill == 0) (hi >> k) else ((hi >> k) | (fill << (64 - k)))
+  ((lo >> k) | (hi << (64 - k)), nh)
+}
+
+fun __rt_print_u128(fd: U64, lo: U64, hi: U64) {
+  if (hi == 0) {
+    __rt_print_u64_raw(fd, lo)
+    return
+  }
+  // x = q * 10^19 + r
+  val (ql, qh, rl, rh) = __rt_udiv128(lo, hi, 10000000000000000000u64, 0)
+  __rt_print_u128(fd, ql, qh)
+  var buf = [48u8; 19]
+  var i = 19u64
+  var y = rl
+  while (y > 0) {
+    i = i - 1
+    buf[i] = (y % 10).truncU8() + 48u8
+    y = y / 10
+  }
+  __rt_write(fd, buf, 19)
+}
+
+fun __rt_print_i128(fd: U64, lo: U64, hi: U64) {
+  if ((hi >> 63) == 1) {
+    __rt_write_buf(fd, b"-", 0)
+    val (x, y) = __rt_neg128(lo, hi)
+    __rt_print_u128(fd, x, y)
+  } else { __rt_print_u128(fd, lo, hi) }
+}
+
+fun __rt_wide(s: U64): U128 {
+  var lo = 0u64
+  var hi = 0u64
+  var i = 0u64
+  if (__peek8(s) == 45u8) { i = 1 }
+  while (__peek8(s + i) != 0u8) {
+    val d = (__peek8(s + i) - 48u8).toU64()
+    val nh = hi *% 10 +% mulHi(lo, 10)
+    val (nl, c) = addCarry(lo *% 10, d, false)
+    lo = nl
+    hi = nh +% (if (c) 1u64 else 0u64)
+    i = i + 1
+  }
+  if (__peek8(s) == 45u8) {
+    val (x, y) = __rt_neg128(lo, hi)
+    lo = x
+    hi = y
+  }
+  (hi.toU128() << 64) | lo.toU128()
+}
+
+fun __rt_widei(s: U64): I128 = __rt_wide(s).truncI128()
+
+// an independent copy of buffer h (elements of esz bytes; skips zeroing since __rt_copy fills all)
+fun __rt_buf_clone(h: U64, esz: U64): U64 {
+  val n = __peek64(h +% 8)
+  val c = __rt_buf_with_cap(n, esz)
+  __poke64(c +% 8, n)
+  __rt_copy(__peek64(c), __peek64(h), n *% esz)
+  c
+}
+
+// append n elements (esz bytes each) at src to buffer h (single reserve + bulk copy; aliasing-safe)
+fun __rt_buf_append(h: U64, src0: U64, n: U64, esz: U64) {
+  if (n == 0) { return }
+  val len = __peek64(h +% 8)
+  val need = len +% n
+  val bytes = n *% esz
+  var src = src0
+  val od = __peek64(h)
+  val cap = __peek64(h +% 16) & BUF_CAP
+  if (need > cap) {
+    // if src points inside h's own data block, preserve its relative offset across reallocation
+    val ob = len *% esz
+    val self = src >= od && src < od +% ob
+    val rel = if (self) src -% od else 0u64
+    __rt_buf_reserve(h, need, esz)
+    if (self) { src = __peek64(h) +% rel }
+  }
+  val dst = __peek64(h) +% len *% esz
+  __rt_memmove(dst, src, bytes)
+  __poke64(h +% 8, need)
+}
+
+// set the length of buffer h to n: new elements (esz bytes) are the low bytes of v
+fun __rt_buf_resize(h: U64, n: U64, esz: U64, v: U64) {
+  var len = __peek64(h + 8)
+  if (n <= len) {
+    __poke64(h + 8, n)
+    return
+  }
+  __rt_buf_reserve(h, n, esz)
+  val d = __peek64(h)
+  if (esz == 1) {
+    val z = __rt_memset(d + len, v, n - len)
+    __poke64(h + 8, n)
+    return
+  }
+  while (len < n) {
+    val dst = d + len * esz
+    var b = 0u64
+    while (b < esz) {
+      __poke8(dst + b, (v >> (8 * b)).truncU8())
+      b = b + 1
+    }
+    len = len + 1
+  }
+  __poke64(h + 8, n)
+}
+
+// rotate (lo, hi) left (left = 1) or right by k mod 128
+fun __rt_rot128(lo: U64, hi: U64, k0: U64, left: U64): (U64, U64) {
+  var k = k0 % 128
+  if (left == 0) { k = (128 - k) % 128 }
+  if (k == 0) { return (lo, hi) }
+  val (a, b) = __rt_shl128(lo, hi, k, 0)
+  val (c, d) = __rt_shr128(lo, hi, 128 - k, 0)
+  (a | c, b | d)
+}
+
+
+// =============================================================================================
+// Operating system: files, time, entropy, process, network (raw system calls: Darwin arm64
+// `svc #0x80`, Linux arm64 `svc #0`, Linux x86-64 `syscall`). Paths are (pointer, length) pairs; open flags use the
+// Linux values on both systems (O_RDONLY 0, O_WRONLY 1, O_RDWR 2, O_CREAT 0x40, O_EXCL 0x80,
+// O_TRUNC 0x200, O_APPEND 0x400). Results: >= 0 on success, -errno (as U64) on error.
+// =============================================================================================
+
+// a NUL-terminated copy of the n bytes at p (free with __rt_free(q, n + 1))
+fun __rt_cpath(p: U64, n: U64): U64 {
+  val q = __rt_alloc(n + 1)
+  __rt_copy(q, p, n)
+  __poke8(q + n, 0u8)
+  q
+}
+
+fun __rt_oflags(f: U64): U64 {
+  var r = f & 3
+  if ((f & 0x40) != 0) { r = r | O_CREAT }
+  if ((f & 0x80) != 0) { r = r | O_EXCL }
+  if ((f & 0x200) != 0) { r = r | O_TRUNC }
+  if ((f & 0x400) != 0) { r = r | O_APPEND }
+  r
+}
+
+const RT_EINTR: U64 = 0xFFFFFFFFFFFFFFFCu64
+
+// ---- files ----
+// Linux arm64 uses the *at family and clone in place of fork.
+const AT_CWD: U64 = 0xFFFFFFFFFFFFFF9Cu64
+fun __rt_open_c(c: U64, flags: U64, mode: U64): U64 {
+  if (TARGET_OS == 2) { return __syscall(SYS_OPEN, AT_CWD, c, flags, mode) }
+  __syscall(SYS_OPEN, c, flags, mode)
+}
+
+fun __rt_open(path: U64, plen: U64, flags: U64, mode: U64): U64 {
+  val c = __rt_cpath(path, plen)
+  var r = __rt_open_c(c, __rt_oflags(flags), mode)
+  while (r == RT_EINTR) { r = __rt_open_c(c, __rt_oflags(flags), mode) }
+  __rt_free(c, plen + 1)
+  r
+}
+fun __rt_close(fd: U64): U64 = __syscall(SYS_CLOSE, fd)
+// one read (up to n bytes): the count (0 at end of file) or -errno
+fun __rt_read(fd: U64, p: U64, n: U64): U64 {
+  var r = __syscall(SYS_READ, fd, p, n)
+  while (r == RT_EINTR) { r = __syscall(SYS_READ, fd, p, n) }
+  r
+}
+// read until n bytes or end of file: the count or -errno
+fun __rt_read_full(fd: U64, p: U64, n: U64): U64 {
+  var off = 0u64
+  while (off < n) {
+    val r = __rt_read(fd, p + off, n - off)
+    if (__rt_is_err(r)) { return r }
+    if (r == 0) { return off }
+    off = off + r
+  }
+  off
+}
+fun __rt_lseek(fd: U64, off: U64, whence: U64): U64 = __syscall(SYS_LSEEK, fd, off, whence)
+// the size of open file fd, or -errno
+fun __rt_fstat_size(fd: U64): U64 {
+  val st = __rt_calloc(256)
+  val r = __syscall(SYS_FSTAT, fd, st)
+  val sz = __peek64(st + STAT_SIZE)
+  __rt_free(st, 256)
+  if (__rt_is_err(r)) { return r }
+  sz
+}
+fun __rt_unlink(path: U64, plen: U64): U64 {
+  val c = __rt_cpath(path, plen)
+  val r = if (TARGET_OS == 2) __syscall(SYS_UNLINK, AT_CWD, c, 0) else __syscall(SYS_UNLINK, c)
+  __rt_free(c, plen + 1)
+  r
+}
+fun __rt_rename(a: U64, alen: U64, b: U64, blen: U64): U64 {
+  val ca = __rt_cpath(a, alen)
+  val cb = __rt_cpath(b, blen)
+  val r = if (TARGET_OS == 2) __syscall(SYS_RENAME, AT_CWD, ca, AT_CWD, cb) else __syscall(SYS_RENAME, ca, cb)
+  __rt_free(ca, alen + 1)
+  __rt_free(cb, blen + 1)
+  r
+}
+fun __rt_mkdir(path: U64, plen: U64, mode: U64): U64 {
+  val c = __rt_cpath(path, plen)
+  val r = if (TARGET_OS == 2) __syscall(SYS_MKDIR, AT_CWD, c, mode) else __syscall(SYS_MKDIR, c, mode)
+  __rt_free(c, plen + 1)
+  r
+}
+fun __rt_rmdir(path: U64, plen: U64): U64 {
+  val c = __rt_cpath(path, plen)
+  val r = if (TARGET_OS == 2) __syscall(SYS_RMDIR, AT_CWD, c, 512) else __syscall(SYS_RMDIR, c)
+  __rt_free(c, plen + 1)
+  r
+}
+fun __rt_fsync(fd: U64): U64 = __syscall(SYS_FSYNC, fd)
+fun __rt_ftruncate(fd: U64, n: U64): U64 = __syscall(SYS_FTRUNCATE, fd, n)
+// map n bytes of open file fd read-only (private): the address or -errno
+fun __rt_mmap_file(fd: U64, n: U64): U64 = __syscall(SYS_MMAP, 0, n, 1, 2, fd, 0)
+fun __rt_munmap(p: U64, n: U64): U64 = __syscall(SYS_MUNMAP, p, n)
+// 1 when path exists, else 0
+fun __rt_exists(path: U64, plen: U64): U64 {
+  val c = __rt_cpath(path, plen)
+  val r = if (TARGET_OS == 2) __syscall(SYS_ACCESS, AT_CWD, c, 0) else __syscall(SYS_ACCESS, c, 0)
+  __rt_free(c, plen + 1)
+  if (r == 0) 1u64 else 0u64
+}
+// the whole file as a new buffer (header from __rt_buf_new, elements of 1 byte), or -errno
+fun __rt_read_file(path: U64, plen: U64): U64 {
+  val fd = __rt_open(path, plen, 0, 0)
+  if (__rt_is_err(fd)) { return fd }
+  val sz = __rt_fstat_size(fd)
+  if (__rt_is_err(sz)) {
+    __rt_close(fd)
+    return sz
+  }
+  val h = __rt_buf_with_cap(sz, 1)
+  val got = __rt_read_full(fd, __peek64(h), sz)
+  __rt_close(fd)
+  if (__rt_is_err(got)) {
+    __rt_buf_free(h, 1)
+    return got
+  }
+  __poke64(h + 8, got)
+  h
+}
+// create / truncate path with the n bytes at p (mode 0644): n or -errno
+fun __rt_write_file(path: U64, plen: U64, p: U64, n: U64): U64 {
+  val fd = __rt_open(path, plen, 0x241, 420)
+  if (__rt_is_err(fd)) { return fd }
+  val w = __rt_write(fd, p, n)
+  val c = __rt_close(fd)
+  if (__rt_is_err(w)) { return w }
+  if (__rt_is_err(c)) { return c }
+  w
+}
+
+// ---- time and entropy ----
+fun __rt_mul_div(a: U64, b: U64, d: U64): U64 = (a / d) * b + ((a % d) * b) / d
+
+// nanoseconds of a monotonic clock (arm64: the generic timer CNTVCT_EL0 / CNTFRQ_EL0)
+fun __rt_clock_mono_ns(): U64 {
+  if (TARGET_OS == 0) {
+    val t = __mrs(0x5F02)
+    val f = __mrs(0x5F00)
+    if (f == 0) { return t }
+    return __rt_mul_div(t, 1000000000, f)
+  }
+  val ts = __rt_calloc(64)
+  val r = __syscall(SYS_CLOCK_GETTIME, 1, ts)
+  val ns = __peek64(ts) * 1000000000 + __peek64(ts + 8)
+  __rt_free(ts, 64)
+  ns
+}
+
+// nanoseconds since 1970-01-01 UTC
+fun __rt_clock_wall_ns(): U64 {
+  val ts = __rt_calloc(64)
+  var ns = 0u64
+  if (TARGET_OS == 0) {
+    val r = __syscall(SYS_GETTIMEOFDAY, ts, 0, 0)
+    var sec = __peek64(ts)
+    if (sec == 0 && !__rt_is_err(r)) { sec = r }
+    ns = sec * 1000000000 + __peek32(ts + 8) * 1000
+  } else {
+    val r = __syscall(SYS_CLOCK_GETTIME, 0, ts)
+    ns = __peek64(ts) * 1000000000 + __peek64(ts + 8)
+  }
+  __rt_free(ts, 64)
+  ns
+}
+
+// fill n bytes at p from the kernel's entropy source: n or -errno
+fun __rt_getrandom(p: U64, n: U64): U64 {
+  var off = 0u64
+  while (off < n) {
+    val k = if (n - off > 256) 256u64 else n - off
+    if (TARGET_OS == 0) {
+      val r = __syscall(SYS_GETENTROPY, p + off, k)
+      if (__rt_is_err(r)) { return r }
+      off = off + k
+    } else {
+      val r = __syscall(SYS_GETRANDOM, p + off, k, 0)
+      if (__rt_is_err(r)) {
+        if (r != RT_EINTR) { return r }
+      } else { off = off + r }
+    }
+  }
+  n
+}
+
+// ---- process ----
+fun __rt_getpid(): U64 = __syscall(SYS_GETPID)
+
+// the value of environment variable name (n bytes) as a NUL-terminated string, or 0
+fun __rt_getenv(name: U64, n: U64): U64 {
+  var e = __rt_envp()
+  if (e == 0) { return 0 }
+  while (__peek64(e) != 0) {
+    val s = __peek64(e)
+    var k = 0u64
+    while (k < n && __peek8(s + k) == __peek8(name + k)) { k = k + 1 }
+    if (k == n && __peek8(s + n) == 61u8) { return s + n + 1 }
+    e = e + 8
+  }
+  0u64
+}
+
+// the current directory into p (cap bytes, NUL-terminated): its length or -errno
+fun __rt_getcwd(p: U64, cap: U64): U64 {
+  val tmp = __rt_calloc(4096)
+  var r = 0u64
+  if (TARGET_OS == 0) {
+    val dot = __rt_cpath(__peek64(b"."), 1)
+    val fd = __syscall(SYS_OPEN, dot, 0, 0)
+    __rt_free(dot, 2)
+    if (__rt_is_err(fd)) {
+      __rt_free(tmp, 4096)
+      return fd
+    }
+    r = __syscall(SYS_FCNTL, fd, F_GETPATH, tmp)
+    val c = __syscall(SYS_CLOSE, fd)
+  } else {
+    r = __syscall(SYS_GETCWD, tmp, 4096)
+  }
+  if (__rt_is_err(r)) {
+    __rt_free(tmp, 4096)
+    return r
+  }
+  val n = __rt_cstrlen(tmp)
+  if (n + 1 > cap) {
+    __rt_free(tmp, 4096)
+    return 0u64 -% 34
+  }
+  __rt_copy(p, tmp, n + 1)
+  __rt_free(tmp, 4096)
+  n
+}
+
+// peak resident set size in bytes
+fun __rt_maxrss(): U64 {
+  val ru = __rt_calloc(256)
+  val r = __syscall(SYS_GETRUSAGE, 0, ru)
+  val v = __peek64(ru + 32)
+  __rt_free(ru, 256)
+  if (RUSAGE_KB != 0) { v * 1024 } else { v }
+}
+
+// run `/bin/sh -c cmd` (cmd: clen bytes) and wait: its exit status (0..255), 128 + signal when
+// killed, or -errno
+fun __rt_system(cmd: U64, clen: U64): U64 {
+  val c = __rt_cpath(cmd, clen)
+  val sh = __rt_cpath(__peek64(b"/bin/sh"), 7)
+  val dc = __rt_cpath(__peek64(b"-c"), 2)
+  val av = __rt_calloc(64)
+  __poke64(av, sh)
+  __poke64(av + 8, dc)
+  __poke64(av + 16, c)
+  val me = __syscall(SYS_GETPID)
+  val pid = if (TARGET_OS == 2) __syscall(SYS_FORK, 17, 0, 0, 0, 0) else __syscall(SYS_FORK)
+  if (__rt_is_err(pid)) { return pid }
+  if (__syscall(SYS_GETPID) != me) {
+    // the child
+    val e = __syscall(SYS_EXECVE, sh, av, __rt_envp())
+    __rt_exit(127)
+  }
+  val st = __rt_calloc(64)
+  var w = __syscall(SYS_WAIT4, pid, st, 0, 0)
+  while (w == RT_EINTR) { w = __syscall(SYS_WAIT4, pid, st, 0, 0) }
+  val status = __peek32(st)
+  __rt_free(st, 64)
+  __rt_free(av, 64)
+  __rt_free(c, clen + 1)
+  __rt_free(sh, 8)
+  __rt_free(dc, 3)
+  if (__rt_is_err(w)) { return w }
+  if ((status & 0x7F) == 0) { return (status >> 8) & 0xFF }
+  128 + (status & 0x7F)
+}
+
+// ---- network (IPv4 TCP; ip as a host-order U32 such as 0x7F000001) ----
+fun __rt_socket(domain: U64, ty: U64, proto: U64): U64 = __syscall(SYS_SOCKET, domain, ty, proto)
+fun __rt_tcp_socket(): U64 = __syscall(SYS_SOCKET, 2, 1, 0)
+fun __rt_setsockopt(fd: U64, level: U64, name: U64, p: U64, n: U64): U64 = __syscall(SYS_SETSOCKOPT, fd, level, name, p, n)
+fun __rt_set_reuseaddr(fd: U64): U64 {
+  val b = __rt_calloc(64)
+  __poke32(b, 1)
+  val r = __syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET, SO_REUSEADDR, b, 4)
+  __rt_free(b, 64)
+  r
+}
+// a sockaddr_in (16 bytes) at sa
+fun __rt_sockaddr_in(sa: U64, ip: U64, port: U64) {
+  __rt_zero(sa, 16)
+  if (TARGET_OS == 0) {
+    __poke8(sa, 16u8)
+    __poke8(sa + 1, 2u8)
+  } else {
+    __poke16(sa, 2)
+  }
+  __poke8(sa + 2, (port >> 8).truncU8())
+  __poke8(sa + 3, port.truncU8())
+  __poke8(sa + 4, (ip >> 24).truncU8())
+  __poke8(sa + 5, (ip >> 16).truncU8())
+  __poke8(sa + 6, (ip >> 8).truncU8())
+  __poke8(sa + 7, ip.truncU8())
+}
+fun __rt_bind(fd: U64, sa: U64, salen: U64): U64 = __syscall(SYS_BIND, fd, sa, salen)
+fun __rt_connect(fd: U64, sa: U64, salen: U64): U64 {
+  var r = __syscall(SYS_CONNECT, fd, sa, salen)
+  while (r == RT_EINTR) { r = __syscall(SYS_CONNECT, fd, sa, salen) }
+  r
+}
+fun __rt_bind_inet(fd: U64, ip: U64, port: U64): U64 {
+  val sa = __rt_calloc(64)
+  __rt_sockaddr_in(sa, ip, port)
+  val r = __syscall(SYS_BIND, fd, sa, 16)
+  __rt_free(sa, 64)
+  r
+}
+fun __rt_connect_inet(fd: U64, ip: U64, port: U64): U64 {
+  val sa = __rt_calloc(64)
+  __rt_sockaddr_in(sa, ip, port)
+  val r = __rt_connect(fd, sa, 16)
+  __rt_free(sa, 64)
+  r
+}
+fun __rt_listen(fd: U64, backlog: U64): U64 = __syscall(SYS_LISTEN, fd, backlog)
+fun __rt_accept(fd: U64): U64 {
+  var r = __syscall(SYS_ACCEPT, fd, 0, 0)
+  while (r == RT_EINTR) { r = __syscall(SYS_ACCEPT, fd, 0, 0) }
+  r
+}
+// the local port of a bound socket, or -errno
+fun __rt_local_port(fd: U64): U64 {
+  val sa = __rt_calloc(64)
+  __poke32(sa + 32, 16)
+  val r = __syscall(SYS_GETSOCKNAME, fd, sa, sa + 32)
+  val port = (__peek8(sa + 2).toU64() << 8) | __peek8(sa + 3).toU64()
+  __rt_free(sa, 64)
+  if (__rt_is_err(r)) { return r }
+  port
+}
+fun __rt_send(fd: U64, p: U64, n: U64): U64 {
+  var r = __syscall(SYS_SENDTO, fd, p, n, 0, 0, 0)
+  while (r == RT_EINTR) { r = __syscall(SYS_SENDTO, fd, p, n, 0, 0, 0) }
+  r
+}
+fun __rt_recv(fd: U64, p: U64, n: U64): U64 {
+  var r = __syscall(SYS_RECVFROM, fd, p, n, 0, 0, 0)
+  while (r == RT_EINTR) { r = __syscall(SYS_RECVFROM, fd, p, n, 0, 0, 0) }
+  r
+}
+fun __rt_shutdown(fd: U64, how: U64): U64 = __syscall(SYS_SHUTDOWN, fd, how)
+// poll nfds `struct pollfd {i32 fd; i16 events; i16 revents}` at fds; timeout in ms (-1: forever)
+fun __rt_poll(fds: U64, nfds: U64, timeout: U64): U64 {
+  if (TARGET_OS != 2) { return __syscall(SYS_POLL, fds, nfds, timeout) }
+  // ppoll accepts a nullable timespec instead of milliseconds.
+  if (timeout >= 0x80000000) { return __syscall(SYS_POLL, fds, nfds, 0, 0, 8) }
+  val ts = __rt_alloc(16)
+  __poke64(ts, timeout / 1000)
+  __poke64(ts + 8, timeout % 1000 * 1000000)
+  val r = __syscall(SYS_POLL, fds, nfds, ts, 0, 8)
+  __rt_free(ts, 16)
+  r
+}
+// poll one descriptor: its revents (POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 16), 0 on timeout
+fun __rt_poll1(fd: U64, events: U64, timeout: U64): U64 {
+  val pf = __rt_calloc(64)
+  __poke32(pf, fd)
+  __poke16(pf + 4, events)
+  val r = __rt_poll(pf, 1, timeout)
+  val rev = __peek16(pf + 6)
+  __rt_free(pf, 64)
+  if (__rt_is_err(r)) { return r }
+  if (r == 0) { return 0 }
+  rev
+}
+
+// =============================================================================================
+// Math (no libm): fdlibm's algorithms in IEEE-754 binary64. floor / ceil / trunc / round are
+// exact; exp / log / sin / cos are within 1 ulp (sin / cos for |x| < 2^20 * pi/2; larger
+// arguments lose accuracy: no Payne-Hanek reduction); pow is exact by squaring for integer
+// exponents |y| <= 64 and exp(y * log x) otherwise (relative error ~ |y log x| * 2^-53).
+// =============================================================================================
+
+fun __rt_fb(b: U64): F64 = F64.fromBits(b)
+// a small integer (two's complement, |k| < 2^51) as F64
+fun __rt_i2d(k: U64): F64 = F64.fromBits(0x4338000000000000u64 +% k) - F64.fromBits(0x4338000000000000u64)
+
+fun __rt_floor(x: F64): F64 {
+  val b = x.toBits()
+  val e = (b >> 52) & 0x7FF
+  if (e >= 1075) { return x }
+  if (e < 1023) {
+    if ((b >> 63) == 0) { return F64.fromBits(0) }
+    if ((b & 0x7FFFFFFFFFFFFFFFu64) == 0) { return x }
+    return F64.fromBits(0xBFF0000000000000u64)
+  }
+  val mask = (1u64 << (1075 - e)) - 1
+  if ((b & mask) == 0) { return x }
+  if ((b >> 63) != 0) { return F64.fromBits((b + mask) & ~mask) }
+  F64.fromBits(b & ~mask)
+}
+
+fun __rt_ceil(x: F64): F64 {
+  val b = x.toBits()
+  val e = (b >> 52) & 0x7FF
+  if (e >= 1075) { return x }
+  if (e < 1023) {
+    if ((b >> 63) != 0) { return F64.fromBits(0x8000000000000000u64) }
+    if (b == 0) { return x }
+    return F64.fromBits(0x3FF0000000000000u64)
+  }
+  val mask = (1u64 << (1075 - e)) - 1
+  if ((b & mask) == 0) { return x }
+  if ((b >> 63) == 0) { return F64.fromBits((b + mask) & ~mask) }
+  F64.fromBits(b & ~mask)
+}
+
+fun __rt_trunc(x: F64): F64 {
+  val b = x.toBits()
+  val e = (b >> 52) & 0x7FF
+  if (e >= 1075) { return x }
+  if (e < 1023) { return F64.fromBits(b & 0x8000000000000000u64) }
+  F64.fromBits(b & ~((1u64 << (1075 - e)) - 1))
+}
+
+// to nearest, ties away from zero
+fun __rt_round(x: F64): F64 {
+  val b = x.toBits()
+  val e = (b >> 52) & 0x7FF
+  if (e >= 1075) { return x }
+  if (e < 1022) { return F64.fromBits(b & 0x8000000000000000u64) }
+  if (e == 1022) { return F64.fromBits((b & 0x8000000000000000u64) | 0x3FF0000000000000u64) }
+  val mask = (1u64 << (1075 - e)) - 1
+  val half = 1u64 << (1074 - e)
+  F64.fromBits((b + half) & ~mask)
+}
+
+fun __rt_sqrt(x: F64): F64 = x.sqrt()
+fun __rt_fabs(x: F64): F64 = x.abs()
+
+// y * 2^k (k two's complement, |k| < 2200)
+fun __rt_ldexp(y: F64, k0: U64): F64 {
+  var r = y
+  var k = k0.truncI64()
+  while (k > 1023i64) {
+    r = r * F64.fromBits(0x7FE0000000000000u64)
+    k = k - 1023i64
+  }
+  while (k < -1022i64) {
+    r = r * F64.fromBits(0x0010000000000000u64)
+    k = k + 1022i64
+  }
+  r * F64.fromBits((k + 1023i64).truncU64() << 52)
+}
+
+fun __rt_exp(x: F64): F64 {
+  if (x != x) { return x }
+  if (x > F64.fromBits(0x40862E42FEFA39EFu64)) { return F64.fromBits(0x7FF0000000000000u64) }
+  if (x < F64.fromBits(0xC0874910D52D3051u64)) { return F64.fromBits(0) }
+  val magic = F64.fromBits(0x4338000000000000u64)
+  val t = x * F64.fromBits(0x3FF71547652B82FEu64) + magic
+  val k = t.toBits() -% 0x4338000000000000u64
+  val kf = t - magic
+  val hi = x - kf * F64.fromBits(0x3FE62E42FEE00000u64)
+  val lo = kf * F64.fromBits(0x3DEA39EF35793C76u64)
+  val r = hi - lo
+  val z = r * r
+  val c = r - z * (F64.fromBits(0x3FC555555555553Eu64) + z * (F64.fromBits(0xBF66C16C16BEBD93u64) +
+    z * (F64.fromBits(0x3F11566AAF25DE2Cu64) + z * (F64.fromBits(0xBEBBBD41C5D26BF1u64) + z * F64.fromBits(0x3E66376972BEA4D0u64)))))
+  val y = F64.fromBits(0x3FF0000000000000u64) - ((lo - (r * c) / (F64.fromBits(0x4000000000000000u64) - c)) - hi)
+  __rt_ldexp(y, k)
+}
+
+fun __rt_log(x0: F64): F64 {
+  var x = x0
+  var b = x.toBits()
+  if (x != x) { return x }
+  if ((b >> 63) != 0 && (b & 0x7FFFFFFFFFFFFFFFu64) != 0) { return F64.fromBits(0x7FF8000000000000u64) }
+  if ((b & 0x7FFFFFFFFFFFFFFFu64) == 0) { return F64.fromBits(0xFFF0000000000000u64) }
+  if (b == 0x7FF0000000000000u64) { return x }
+  var k = 0u64
+  if (b < 0x0010000000000000u64) {
+    x = x * F64.fromBits(0x4350000000000000u64)
+    b = x.toBits()
+    k = 0u64 -% 54
+  }
+  var hx = b >> 32
+  k = k +% (hx >> 20) -% 1023
+  hx = hx & 0x000FFFFF
+  val i = (hx + 0x95F64) & 0x100000
+  b = ((hx | (i ^ 0x3FF00000)) << 32) | (b & 0xFFFFFFFFu64)
+  k = k +% (i >> 20)
+  val f = F64.fromBits(b) - F64.fromBits(0x3FF0000000000000u64)
+  val ln2hi = F64.fromBits(0x3FE62E42FEE00000u64)
+  val ln2lo = F64.fromBits(0x3DEA39EF35793C76u64)
+  val half = F64.fromBits(0x3FE0000000000000u64)
+  val dk = __rt_i2d(k)
+  if ((0x000FFFFF & (2 + hx)) < 3) {
+    if (f == F64.fromBits(0)) {
+      if (k == 0) { return F64.fromBits(0) }
+      return dk * ln2hi + dk * ln2lo
+    }
+    val rr = f * f * (half - F64.fromBits(0x3FD5555555555555u64) * f)
+    if (k == 0) { return f - rr }
+    return dk * ln2hi - ((rr - dk * ln2lo) - f)
+  }
+  val s = f / (F64.fromBits(0x4000000000000000u64) + f)
+  val z = s * s
+  val w = z * z
+  val t1 = w * (F64.fromBits(0x3FD999999997FA04u64) + w * (F64.fromBits(0x3FCC71C51D8E78AFu64) + w * F64.fromBits(0x3FC39A09D078C69Fu64)))
+  val t2 = z * (F64.fromBits(0x3FE5555555555593u64) + w * (F64.fromBits(0x3FD2492494229359u64) + w * (F64.fromBits(0x3FC7466496CB03DEu64) + w * F64.fromBits(0x3FC2F112DF3E5244u64))))
+  val r = t2 + t1
+  val ii = hx -% 0x6147A
+  val jj = 0x6B851 -% hx
+  if (((ii | jj) >> 63) == 0 && (ii | jj) != 0) {
+    val hfsq = half * f * f
+    if (k == 0) { return f - (hfsq - s * (hfsq + r)) }
+    return dk * ln2hi - ((hfsq - (s * (hfsq + r) + dk * ln2lo)) - f)
+  }
+  if (k == 0) { return f - s * (f - r) }
+  dk * ln2hi - ((s * (f - r) - dk * ln2lo) - f)
+}
+
+fun __rt_ksin(x: F64, y: F64, iy: U64): F64 {
+  val z = x * x
+  val v = z * x
+  val r = F64.fromBits(0x3F8111111110F8A6u64) + z * (F64.fromBits(0xBF2A01A019C161D5u64) + z * (F64.fromBits(0x3EC71DE357B1FE7Du64) +
+    z * (F64.fromBits(0xBE5AE5E68A2B9CEBu64) + z * F64.fromBits(0x3DE5D93A5ACFD57Cu64))))
+  val s1 = F64.fromBits(0xBFC5555555555549u64)
+  if (iy == 0) { return x + v * (s1 + z * r) }
+  x - ((z * (F64.fromBits(0x3FE0000000000000u64) * y - v * r) - y) - v * s1)
+}
+
+fun __rt_kcos(x: F64, y: F64): F64 {
+  val z = x * x
+  val w0 = z * z
+  val r = z * (F64.fromBits(0x3FA555555555554Cu64) + z * (F64.fromBits(0xBF56C16C16C15177u64) + z * F64.fromBits(0x3EFA01A019CB1590u64))) +
+    w0 * w0 * (F64.fromBits(0xBE927E4F809C52ADu64) + z * (F64.fromBits(0x3E21EE9EBDB4B1C4u64) + z * F64.fromBits(0xBDA8FAE9BE8838D4u64)))
+  val hz = F64.fromBits(0x3FE0000000000000u64) * z
+  val one = F64.fromBits(0x3FF0000000000000u64)
+  val w = one - hz
+  w + (((one - w) - hz) + (z * r - x * y))
+}
+
+// sin (cosine = 0) or cos (cosine = 1) of x
+fun __rt_trig(x: F64, cosine: U64): F64 {
+  val b = x.toBits()
+  val ix = (b >> 32) & 0x7FFFFFFF
+  if (ix >= 0x7FF00000) { return x - x }
+  if (ix <= 0x3FE921FB) {
+    if (cosine != 0) { return __rt_kcos(x, F64.fromBits(0)) }
+    return __rt_ksin(x, F64.fromBits(0), 0)
+  }
+  // x = n * pi/2 + (y0 + y1): Cody-Waite in up to three steps (fdlibm __ieee754_rem_pio2)
+  val magic = F64.fromBits(0x4338000000000000u64)
+  val t = x * F64.fromBits(0x3FE45F306DC9C883u64) + magic
+  val n = t.toBits() -% 0x4338000000000000u64
+  val fn = t - magic
+  var r = x - fn * F64.fromBits(0x3FF921FB54400000u64)
+  var w = fn * F64.fromBits(0x3DD0B4611A626331u64)
+  val j = ix >> 20
+  var y0 = r - w
+  var i = j -% ((y0.toBits() >> 52) & 0x7FF)
+  if (i > 16 && i < 0x8000) {
+    var tt = r
+    w = fn * F64.fromBits(0x3DD0B4611A600000u64)
+    r = tt - w
+    w = fn * F64.fromBits(0x3BA3198A2E037073u64) - ((tt - r) - w)
+    y0 = r - w
+    i = j -% ((y0.toBits() >> 52) & 0x7FF)
+    if (i > 49 && i < 0x8000) {
+      tt = r
+      w = fn * F64.fromBits(0x3BA3198A2E000000u64)
+      r = tt - w
+      w = fn * F64.fromBits(0x397B839A252049C1u64) - ((tt - r) - w)
+      y0 = r - w
+    }
+  }
+  val y1 = (r - y0) - w
+  val q = (n +% cosine) & 3
+  if (q == 0) { return __rt_ksin(y0, y1, 1) }
+  if (q == 1) { return __rt_kcos(y0, y1) }
+  if (q == 2) { return -__rt_ksin(y0, y1, 1) }
+  -__rt_kcos(y0, y1)
+}
+
+fun __rt_sin(x: F64): F64 = __rt_trig(x, 0)
+fun __rt_cos(x: F64): F64 = __rt_trig(x, 1)
+
+fun __rt_pow(x: F64, y: F64): F64 {
+  val one = F64.fromBits(0x3FF0000000000000u64)
+  val zero = F64.fromBits(0)
+  if (y == zero || x == one) { return one }
+  if (x != x || y != y) { return F64.fromBits(0x7FF8000000000000u64) }
+  val ay = y.abs()
+  val yt = __rt_trunc(y)
+  val isInt = yt == y
+  var odd = false
+  if (isInt && ay < F64.fromBits(0x4340000000000000u64)) {
+    odd = __rt_trunc(y * F64.fromBits(0x3FE0000000000000u64)) * F64.fromBits(0x4000000000000000u64) != y
+  }
+  if (isInt && ay <= F64.fromBits(0x4050000000000000u64)) {
+    // |y| <= 64: binary powering
+    var nn = (ay + F64.fromBits(0x4338000000000000u64)).toBits() - 0x4338000000000000u64
+    var base = x
+    var acc = one
+    while (nn > 0) {
+      if ((nn & 1) != 0) { acc = acc * base }
+      base = base * base
+      nn = nn >> 1
+    }
+    if (y < zero) { return one / acc }
+    return acc
+  }
+  if (x == zero) {
+    if (y > zero) { return if (odd) x else zero }
+    return if (odd && x.toBits() != 0) F64.fromBits(0xFFF0000000000000u64) else F64.fromBits(0x7FF0000000000000u64)
+  }
+  if (x < zero) {
+    if (!isInt) { return F64.fromBits(0x7FF8000000000000u64) }
+    val m = __rt_exp(y * __rt_log(-x))
+    return if (odd) -m else m
+  }
+  __rt_exp(y * __rt_log(x))
+}
+
+// Flow uses logical bytes (rounded payload + 16), independent of physical size classes.
+// Globals 10..12 hold bytes charged, limit, current arena. An arena stores parent,
+// depth and block list. Each block stores size, owner and next before its payload.
+fun __rt_flow_init(limit: U64) { __poke64(__global(11), limit) }
+fun __rt_flow_used(): U64 = __peek64(__global(10))
+fun __rt_flow_cost(n: U64): U64 = (n + 31) & 0xFFFFFFFFFFFFFFF0u64
+
+fun __rt_flow_new(n: U64, owner: U64): U64 {
+  val avail = __peek64(__global(11)) - __rt_flow_used()
+  if (n > avail || n > 0xFFFFFFFFFFFFFFBFu64 || __rt_flow_cost(n) > avail) { __rt_trap(10) }
+  __poke64(__global(10), __rt_flow_used() + __rt_flow_cost(n))
+  val b = __rt_calloc(n + 32)
+  __poke64(b, n)
+  __poke64(b + 8, owner)
+  if (owner != 0) {
+    __poke64(b + 16, __peek64(owner + 16))
+    __poke64(owner + 16, b)
+  }
+  b + 32
+}
+
+fun __rt_flow_alloc(n: U64): U64 = __rt_flow_new(n, __peek64(__global(12)))
+fun __rt_flow_release(b: U64) {
+  val n = __peek64(b)
+  __poke64(__global(10), __rt_flow_used() - __rt_flow_cost(n))
+  __rt_free(b, n + 32)
+}
+fun __rt_flow_free(p: U64) {
+  if (__peek64(p - 24) == 0) { __rt_flow_release(p - 32) }
+}
+fun __rt_flow_resize(p: U64, n: U64): U64 {
+  val old = __peek64(p - 32)
+  val q = __rt_flow_new(n, __peek64(p - 24))
+  __rt_memcpy(q, p, if (n < old) n else old)
+  __rt_flow_free(p)
+  q
+}
+
+fun __rt_flow_enter(): U32 {
+  val parent = __peek64(__global(12))
+  val a = __rt_calloc(24)
+  val depth = if (parent == 0) 1u64 else __peek64(parent + 8) + 1
+  __poke64(a, parent)
+  __poke64(a + 8, depth)
+  __poke64(__global(12), a)
+  depth.truncU32()
+}
+fun __rt_flow_exit(depth: U32) {
+  val a = __peek64(__global(12))
+  if (a == 0 || __peek64(a + 8) != depth.toU64()) { __rt_trap(5) }
+  var b = __peek64(a + 16)
+  while (b != 0) {
+    val next = __peek64(b + 16)
+    __rt_flow_release(b)
+    b = next
+  }
+  __poke64(__global(12), __peek64(a))
+  __rt_free(a, 24)
+}
+
+fun __rt_flow_args(): U64 = __rt_argc() - 1
+fun __rt_flow_arglen(i: U64): U64 {
+  val s = __rt_argv(i + 1)
+  if (s == 0) { return 0 }
+  __rt_cstrlen(s)
+}
+fun __rt_flow_argbyte(i: U64, k: U64): U64 {
+  if (k >= __rt_flow_arglen(i)) { return 0 }
+  __peek8(__rt_argv(i + 1) + k).toU64()
+}
+fun __rt_flow_envlen(p: U64, n: U64): U64 {
+  val s = __rt_getenv(p, n)
+  if (s == 0) { return 0xFFFFFFFFFFFFFFFFu64 }
+  __rt_cstrlen(s)
+}
+fun __rt_flow_envbyte(p: U64, n: U64, k: U64): U64 {
+  val s = __rt_getenv(p, n)
+  if (s == 0 || k >= __rt_cstrlen(s)) { return 0 }
+  __peek8(s + k).toU64()
+}
+fun __rt_flow_write(o: U64, p: U64, n: U64) { __rt_write(__peek64(o), p, n) }
+fun __rt_flow_println(o: U64, p: U64, n: U64) {
+  __rt_flow_write(o, p, n)
+  __rt_nl(__peek64(o))
+}
+fun __rt_flow_print(o: U64, x: U64) { __rt_print_u64(__peek64(o), x) }
+
+// Flow harness rendering. A buffer handle points to rc,len,cap,reserved,data...
+fun __rt_flow_char(c: U8) {
+  var buf = [0u8; 1]
+  buf[0] = c
+  __rt_write(1, buf, 1)
+}
+fun __rt_flow_bytes(h: U64) {
+  __rt_flow_char(120u8)
+  __rt_flow_char(34u8)
+  for (i in 0u64 until __peek64(h + 8)) {
+    __rt_print_hex(1, __peek8(h + 32 + i).toU64(), 2)
+  }
+  __rt_flow_char(34u8)
+}
+fun __rt_flow_string(h: U64) {
+  __rt_flow_char(34u8)
+  for (i in 0u64 until __peek64(h + 8)) {
+    val c = __peek8(h + 32 + i)
+    if (c == 34u8 || c == 92u8) {
+      __rt_flow_char(92u8)
+      __rt_flow_char(c)
+    } else if (c < 32u8) {
+      __rt_flow_char(92u8)
+      if (c == 10u8) { __rt_flow_char(110u8) }
+      else if (c == 9u8) { __rt_flow_char(116u8) }
+      else if (c == 13u8) { __rt_flow_char(114u8) }
+      else if (c == 8u8) { __rt_flow_char(98u8) }
+      else if (c == 12u8) { __rt_flow_char(102u8) }
+      else {
+        __rt_flow_char(117u8)
+        __rt_print_hex(1, c.toU64(), 4)
+      }
+    } else { __rt_flow_char(c) }
+  }
+  __rt_flow_char(34u8)
+}
+
+fun __rt_flow_read(stream: U64, p: U64, n: U64): U64 {
+  val r = __rt_read(__peek64(stream), p, n)
+  if (__rt_is_err(r)) { return 0 }
+  r
+}
+fun __rt_flow_read_byte(stream: U64): U64 {
+  var buf = [0u8; 1]
+  if (__rt_flow_read(stream, buf, 1) == 0) { return 256 }
+  __peek8(buf).toU64()
+}

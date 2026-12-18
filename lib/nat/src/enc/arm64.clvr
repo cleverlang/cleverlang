@@ -1,0 +1,1694 @@
+package natenc
+
+// =============================================================================================
+// AArch64 (A64) instruction encoders. Every encoder is total (@noabort(strict): no trap can
+// survive), masks each field to its width, and has `proof by bv` laws stating that each
+// operand lands in exactly its bit field and the fixed opcode bits are untouched
+// (no overlap, no truncation). Field layouts: Arm ARM (DDI 0487), section C4.
+// =============================================================================================
+
+// register field helpers
+@noabort(strict)
+fun r5(r: U32): U32 = r & 31u32
+
+@noabort(strict)
+fun encAddReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x0B000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAddReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encAddReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAddReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAddReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAddReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encAddReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x0B000000u32
+  proof by bv
+@noabort(strict)
+fun encSubReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4B000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSubReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encSubReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSubReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSubReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSubReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encSubReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x4B000000u32
+  proof by bv
+@noabort(strict)
+fun encAddsReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x2B000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAddsReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddsReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encAddsReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddsReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAddsReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddsReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAddsReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encAddsReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAddsReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encAddsReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x2B000000u32
+  proof by bv
+@noabort(strict)
+fun encSubsReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6B000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSubsReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubsReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encSubsReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubsReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSubsReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubsReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSubsReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encSubsReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSubsReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encSubsReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x6B000000u32
+  proof by bv
+@noabort(strict)
+fun encAdc(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAdc_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdc(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encAdc_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdc(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAdc_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdc(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAdc_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdc(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAdc_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encAdc(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1A000000u32
+  proof by bv
+@noabort(strict)
+fun encAdcs(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x3A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAdcs_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdcs(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encAdcs_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdcs(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAdcs_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdcs(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAdcs_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encAdcs(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAdcs_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encAdcs(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x3A000000u32
+  proof by bv
+@noabort(strict)
+fun encSbc(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x5A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSbc_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbc(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encSbc_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbc(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSbc_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbc(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSbc_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbc(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSbc_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encSbc(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x5A000000u32
+  proof by bv
+@noabort(strict)
+fun encSbcs(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x7A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSbcs_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbcs(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encSbcs_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbcs(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSbcs_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbcs(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSbcs_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encSbcs(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSbcs_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encSbcs(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x7A000000u32
+  proof by bv
+@noabort(strict)
+fun encAndReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x0A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAndReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encAndReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encAndReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encAndReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAndReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encAndReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAndReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encAndReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAndReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encAndReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x0A000000u32
+  proof by bv
+@noabort(strict)
+fun encOrrReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x2A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encOrrReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrrReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encOrrReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrrReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encOrrReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrrReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encOrrReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrrReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encOrrReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encOrrReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x2A000000u32
+  proof by bv
+@noabort(strict)
+fun encEorReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4A000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encEorReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encEorReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encEorReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encEorReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encEorReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encEorReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encEorReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encEorReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encEorReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encEorReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x4A000000u32
+  proof by bv
+@noabort(strict)
+fun encBicReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x0A200000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encBicReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encBicReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encBicReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encBicReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encBicReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encBicReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encBicReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encBicReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encBicReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encBicReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x0A200000u32
+  proof by bv
+@noabort(strict)
+fun encOrnReg(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x2A200000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encOrnReg_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrnReg(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encOrnReg_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrnReg(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encOrnReg_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrnReg(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encOrnReg_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encOrnReg(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encOrnReg_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encOrnReg(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x2A200000u32
+  proof by bv
+@noabort(strict)
+fun encUdiv(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1AC00800u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encUdiv_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encUdiv(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encUdiv_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encUdiv(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encUdiv_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encUdiv(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encUdiv_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encUdiv(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encUdiv_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encUdiv(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1AC00800u32
+  proof by bv
+@noabort(strict)
+fun encSdiv(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1AC00C00u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSdiv_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encSdiv(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encSdiv_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encSdiv(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSdiv_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encSdiv(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSdiv_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encSdiv(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSdiv_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encSdiv(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1AC00C00u32
+  proof by bv
+@noabort(strict)
+fun encLslv(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1AC02000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encLslv_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encLslv(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encLslv_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encLslv(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLslv_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encLslv(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encLslv_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encLslv(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encLslv_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encLslv(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1AC02000u32
+  proof by bv
+@noabort(strict)
+fun encLsrv(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1AC02400u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encLsrv_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encLsrv(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encLsrv_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encLsrv(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLsrv_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encLsrv(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encLsrv_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encLsrv(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encLsrv_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encLsrv(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1AC02400u32
+  proof by bv
+@noabort(strict)
+fun encAsrv(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1AC02800u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAsrv_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encAsrv(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encAsrv_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encAsrv(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAsrv_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encAsrv(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAsrv_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encAsrv(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAsrv_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encAsrv(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1AC02800u32
+  proof by bv
+@noabort(strict)
+fun encRorv(sf: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1AC02C00u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encRorv_rm(sf: U32, rd: U32, rn: U32, rm: U32): ((encRorv(sf, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encRorv_rn(sf: U32, rd: U32, rn: U32, rm: U32): ((encRorv(sf, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encRorv_rd(sf: U32, rd: U32, rn: U32, rm: U32): ((encRorv(sf, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encRorv_sf(sf: U32, rd: U32, rn: U32, rm: U32): ((encRorv(sf, rd, rn, rm) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encRorv_opcode(sf: U32, rd: U32, rn: U32, rm: U32): (encRorv(sf, rd, rn, rm) & 0x7FE0FC00u32) == 0x1AC02C00u32
+  proof by bv
+@noabort(strict)
+fun encMadd(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): U32 =
+  0x1B000000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((ra & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encMadd_rm(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMadd(sf, rd, rn, rm, ra) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encMadd_ra(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMadd(sf, rd, rn, rm, ra) >> 10u32) & 31u32) == (ra & 31u32)
+  proof by bv
+law encMadd_rn(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMadd(sf, rd, rn, rm, ra) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encMadd_rd(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMadd(sf, rd, rn, rm, ra) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encMadd_sf(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMadd(sf, rd, rn, rm, ra) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encMadd_opcode(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): (encMadd(sf, rd, rn, rm, ra) & 0x7FE08000u32) == 0x1B000000u32
+  proof by bv
+@noabort(strict)
+fun encMsub(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): U32 =
+  0x1B008000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((ra & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encMsub_rm(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMsub(sf, rd, rn, rm, ra) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encMsub_ra(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMsub(sf, rd, rn, rm, ra) >> 10u32) & 31u32) == (ra & 31u32)
+  proof by bv
+law encMsub_rn(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMsub(sf, rd, rn, rm, ra) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encMsub_rd(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMsub(sf, rd, rn, rm, ra) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encMsub_sf(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encMsub(sf, rd, rn, rm, ra) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encMsub_opcode(sf: U32, rd: U32, rn: U32, rm: U32, ra: U32): (encMsub(sf, rd, rn, rm, ra) & 0x7FE08000u32) == 0x1B008000u32
+  proof by bv
+@noabort(strict)
+fun encCsel(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): U32 =
+  0x1A800000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((cond & 15u32) << 12u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encCsel_rm(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsel(sf, rd, rn, rm, cond) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encCsel_cond(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsel(sf, rd, rn, rm, cond) >> 12u32) & 15u32) == (cond & 15u32)
+  proof by bv
+law encCsel_rn(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsel(sf, rd, rn, rm, cond) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encCsel_rd(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsel(sf, rd, rn, rm, cond) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encCsel_sf(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsel(sf, rd, rn, rm, cond) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encCsel_opcode(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): (encCsel(sf, rd, rn, rm, cond) & 0x7FE00C00u32) == 0x1A800000u32
+  proof by bv
+@noabort(strict)
+fun encCsinc(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): U32 =
+  0x1A800400u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((cond & 15u32) << 12u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encCsinc_rm(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsinc(sf, rd, rn, rm, cond) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encCsinc_cond(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsinc(sf, rd, rn, rm, cond) >> 12u32) & 15u32) == (cond & 15u32)
+  proof by bv
+law encCsinc_rn(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsinc(sf, rd, rn, rm, cond) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encCsinc_rd(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsinc(sf, rd, rn, rm, cond) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encCsinc_sf(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsinc(sf, rd, rn, rm, cond) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encCsinc_opcode(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): (encCsinc(sf, rd, rn, rm, cond) & 0x7FE00C00u32) == 0x1A800400u32
+  proof by bv
+@noabort(strict)
+fun encCsneg(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): U32 =
+  0x5A800400u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((cond & 15u32) << 12u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encCsneg_rm(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsneg(sf, rd, rn, rm, cond) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encCsneg_cond(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsneg(sf, rd, rn, rm, cond) >> 12u32) & 15u32) == (cond & 15u32)
+  proof by bv
+law encCsneg_rn(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsneg(sf, rd, rn, rm, cond) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encCsneg_rd(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsneg(sf, rd, rn, rm, cond) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encCsneg_sf(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): ((encCsneg(sf, rd, rn, rm, cond) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encCsneg_opcode(sf: U32, rd: U32, rn: U32, rm: U32, cond: U32): (encCsneg(sf, rd, rn, rm, cond) & 0x7FE00C00u32) == 0x5A800400u32
+  proof by bv
+@noabort(strict)
+fun encClz(sf: U32, rd: U32, rn: U32): U32 =
+  0x5AC01000u32 | ((sf & 1u32) << 31u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encClz_rn(sf: U32, rd: U32, rn: U32): ((encClz(sf, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encClz_rd(sf: U32, rd: U32, rn: U32): ((encClz(sf, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encClz_sf(sf: U32, rd: U32, rn: U32): ((encClz(sf, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encClz_opcode(sf: U32, rd: U32, rn: U32): (encClz(sf, rd, rn) & 0x7FFFFC00u32) == 0x5AC01000u32
+  proof by bv
+@noabort(strict)
+fun encRbit(sf: U32, rd: U32, rn: U32): U32 =
+  0x5AC00000u32 | ((sf & 1u32) << 31u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encRbit_rn(sf: U32, rd: U32, rn: U32): ((encRbit(sf, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encRbit_rd(sf: U32, rd: U32, rn: U32): ((encRbit(sf, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encRbit_sf(sf: U32, rd: U32, rn: U32): ((encRbit(sf, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encRbit_opcode(sf: U32, rd: U32, rn: U32): (encRbit(sf, rd, rn) & 0x7FFFFC00u32) == 0x5AC00000u32
+  proof by bv
+@noabort(strict)
+fun encAddImm(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): U32 =
+  0x11000000u32 | ((sf & 1u32) << 31u32) | ((sh & 1u32) << 22u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAddImm_sh(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddImm(sf, rd, rn, imm12, sh) >> 22u32) & 1u32) == (sh & 1u32)
+  proof by bv
+law encAddImm_imm12(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddImm(sf, rd, rn, imm12, sh) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encAddImm_rn(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddImm(sf, rd, rn, imm12, sh) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAddImm_rd(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddImm(sf, rd, rn, imm12, sh) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAddImm_sf(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddImm(sf, rd, rn, imm12, sh) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAddImm_opcode(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): (encAddImm(sf, rd, rn, imm12, sh) & 0x7F800000u32) == 0x11000000u32
+  proof by bv
+@noabort(strict)
+fun encSubImm(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): U32 =
+  0x51000000u32 | ((sf & 1u32) << 31u32) | ((sh & 1u32) << 22u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSubImm_sh(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubImm(sf, rd, rn, imm12, sh) >> 22u32) & 1u32) == (sh & 1u32)
+  proof by bv
+law encSubImm_imm12(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubImm(sf, rd, rn, imm12, sh) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encSubImm_rn(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubImm(sf, rd, rn, imm12, sh) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSubImm_rd(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubImm(sf, rd, rn, imm12, sh) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSubImm_sf(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubImm(sf, rd, rn, imm12, sh) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSubImm_opcode(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): (encSubImm(sf, rd, rn, imm12, sh) & 0x7F800000u32) == 0x51000000u32
+  proof by bv
+@noabort(strict)
+fun encAddsImm(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): U32 =
+  0x31000000u32 | ((sf & 1u32) << 31u32) | ((sh & 1u32) << 22u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encAddsImm_sh(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddsImm(sf, rd, rn, imm12, sh) >> 22u32) & 1u32) == (sh & 1u32)
+  proof by bv
+law encAddsImm_imm12(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddsImm(sf, rd, rn, imm12, sh) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encAddsImm_rn(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddsImm(sf, rd, rn, imm12, sh) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encAddsImm_rd(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddsImm(sf, rd, rn, imm12, sh) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAddsImm_sf(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encAddsImm(sf, rd, rn, imm12, sh) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encAddsImm_opcode(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): (encAddsImm(sf, rd, rn, imm12, sh) & 0x7F800000u32) == 0x31000000u32
+  proof by bv
+@noabort(strict)
+fun encSubsImm(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): U32 =
+  0x71000000u32 | ((sf & 1u32) << 31u32) | ((sh & 1u32) << 22u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSubsImm_sh(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubsImm(sf, rd, rn, imm12, sh) >> 22u32) & 1u32) == (sh & 1u32)
+  proof by bv
+law encSubsImm_imm12(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubsImm(sf, rd, rn, imm12, sh) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encSubsImm_rn(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubsImm(sf, rd, rn, imm12, sh) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSubsImm_rd(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubsImm(sf, rd, rn, imm12, sh) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSubsImm_sf(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): ((encSubsImm(sf, rd, rn, imm12, sh) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSubsImm_opcode(sf: U32, rd: U32, rn: U32, imm12: U32, sh: U32): (encSubsImm(sf, rd, rn, imm12, sh) & 0x7F800000u32) == 0x71000000u32
+  proof by bv
+@noabort(strict)
+fun encMovz(sf: U32, rd: U32, imm16: U32, hw: U32): U32 =
+  0x52800000u32 | ((sf & 1u32) << 31u32) | ((hw & 3u32) << 21u32) | ((imm16 & 65535u32) << 5u32) | (rd & 31u32)
+law encMovz_hw(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovz(sf, rd, imm16, hw) >> 21u32) & 3u32) == (hw & 3u32)
+  proof by bv
+law encMovz_imm16(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovz(sf, rd, imm16, hw) >> 5u32) & 65535u32) == (imm16 & 65535u32)
+  proof by bv
+law encMovz_rd(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovz(sf, rd, imm16, hw) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encMovz_sf(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovz(sf, rd, imm16, hw) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encMovz_opcode(sf: U32, rd: U32, imm16: U32, hw: U32): (encMovz(sf, rd, imm16, hw) & 0x7F800000u32) == 0x52800000u32
+  proof by bv
+@noabort(strict)
+fun encMovk(sf: U32, rd: U32, imm16: U32, hw: U32): U32 =
+  0x72800000u32 | ((sf & 1u32) << 31u32) | ((hw & 3u32) << 21u32) | ((imm16 & 65535u32) << 5u32) | (rd & 31u32)
+law encMovk_hw(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovk(sf, rd, imm16, hw) >> 21u32) & 3u32) == (hw & 3u32)
+  proof by bv
+law encMovk_imm16(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovk(sf, rd, imm16, hw) >> 5u32) & 65535u32) == (imm16 & 65535u32)
+  proof by bv
+law encMovk_rd(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovk(sf, rd, imm16, hw) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encMovk_sf(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovk(sf, rd, imm16, hw) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encMovk_opcode(sf: U32, rd: U32, imm16: U32, hw: U32): (encMovk(sf, rd, imm16, hw) & 0x7F800000u32) == 0x72800000u32
+  proof by bv
+@noabort(strict)
+fun encMovn(sf: U32, rd: U32, imm16: U32, hw: U32): U32 =
+  0x12800000u32 | ((sf & 1u32) << 31u32) | ((hw & 3u32) << 21u32) | ((imm16 & 65535u32) << 5u32) | (rd & 31u32)
+law encMovn_hw(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovn(sf, rd, imm16, hw) >> 21u32) & 3u32) == (hw & 3u32)
+  proof by bv
+law encMovn_imm16(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovn(sf, rd, imm16, hw) >> 5u32) & 65535u32) == (imm16 & 65535u32)
+  proof by bv
+law encMovn_rd(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovn(sf, rd, imm16, hw) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encMovn_sf(sf: U32, rd: U32, imm16: U32, hw: U32): ((encMovn(sf, rd, imm16, hw) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encMovn_opcode(sf: U32, rd: U32, imm16: U32, hw: U32): (encMovn(sf, rd, imm16, hw) & 0x7F800000u32) == 0x12800000u32
+  proof by bv
+@noabort(strict)
+fun encUbfm(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): U32 =
+  0x53000000u32 | ((sf & 1u32) << 31u32) | ((immr & 63u32) << 16u32) | ((imms & 63u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encUbfm_immr(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encUbfm(sf, rd, rn, immr, imms) >> 16u32) & 63u32) == (immr & 63u32)
+  proof by bv
+law encUbfm_imms(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encUbfm(sf, rd, rn, immr, imms) >> 10u32) & 63u32) == (imms & 63u32)
+  proof by bv
+law encUbfm_rn(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encUbfm(sf, rd, rn, immr, imms) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encUbfm_rd(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encUbfm(sf, rd, rn, immr, imms) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encUbfm_sf(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encUbfm(sf, rd, rn, immr, imms) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encUbfm_opcode(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): (encUbfm(sf, rd, rn, immr, imms) & 0x7FC00000u32) == 0x53000000u32
+  proof by bv
+@noabort(strict)
+fun encSbfm(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): U32 =
+  0x13000000u32 | ((sf & 1u32) << 31u32) | ((immr & 63u32) << 16u32) | ((imms & 63u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSbfm_immr(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encSbfm(sf, rd, rn, immr, imms) >> 16u32) & 63u32) == (immr & 63u32)
+  proof by bv
+law encSbfm_imms(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encSbfm(sf, rd, rn, immr, imms) >> 10u32) & 63u32) == (imms & 63u32)
+  proof by bv
+law encSbfm_rn(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encSbfm(sf, rd, rn, immr, imms) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSbfm_rd(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encSbfm(sf, rd, rn, immr, imms) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSbfm_sf(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): ((encSbfm(sf, rd, rn, immr, imms) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encSbfm_opcode(sf: U32, rd: U32, rn: U32, immr: U32, imms: U32): (encSbfm(sf, rd, rn, immr, imms) & 0x7FC00000u32) == 0x13000000u32
+  proof by bv
+@noabort(strict)
+fun encExtr(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): U32 =
+  0x13800000u32 | ((sf & 1u32) << 31u32) | ((rm & 31u32) << 16u32) | ((lsb & 63u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encExtr_rm(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): ((encExtr(sf, rd, rn, rm, lsb) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encExtr_lsb(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): ((encExtr(sf, rd, rn, rm, lsb) >> 10u32) & 63u32) == (lsb & 63u32)
+  proof by bv
+law encExtr_rn(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): ((encExtr(sf, rd, rn, rm, lsb) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encExtr_rd(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): ((encExtr(sf, rd, rn, rm, lsb) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encExtr_sf(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): ((encExtr(sf, rd, rn, rm, lsb) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encExtr_opcode(sf: U32, rd: U32, rn: U32, rm: U32, lsb: U32): (encExtr(sf, rd, rn, rm, lsb) & 0x7FE00000u32) == 0x13800000u32
+  proof by bv
+@noabort(strict)
+fun encLogImm(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): U32 =
+  0x12000000u32 | ((sf & 1u32) << 31u32) | ((opc & 3u32) << 29u32) | ((n & 1u32) << 22u32) | ((immr & 63u32) << 16u32) | ((imms & 63u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encLogImm_opc(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 29u32) & 3u32) == (opc & 3u32)
+  proof by bv
+law encLogImm_n(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 22u32) & 1u32) == (n & 1u32)
+  proof by bv
+law encLogImm_immr(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 16u32) & 63u32) == (immr & 63u32)
+  proof by bv
+law encLogImm_imms(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 10u32) & 63u32) == (imms & 63u32)
+  proof by bv
+law encLogImm_rn(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLogImm_rd(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encLogImm_sf(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): ((encLogImm(sf, opc, rd, rn, n, immr, imms) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encLogImm_opcode(sf: U32, opc: U32, rd: U32, rn: U32, n: U32, immr: U32, imms: U32): (encLogImm(sf, opc, rd, rn, n, immr, imms) & 0x1F800000u32) == 0x12000000u32
+  proof by bv
+@noabort(strict)
+fun encUmulh(rd: U32, rn: U32, rm: U32): U32 =
+  0x9BC07C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encUmulh_rm(rd: U32, rn: U32, rm: U32): ((encUmulh(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encUmulh_rn(rd: U32, rn: U32, rm: U32): ((encUmulh(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encUmulh_rd(rd: U32, rn: U32, rm: U32): ((encUmulh(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encUmulh_opcode(rd: U32, rn: U32, rm: U32): (encUmulh(rd, rn, rm) & 0xFFE0FC00u32) == 0x9BC07C00u32
+  proof by bv
+@noabort(strict)
+fun encSmulh(rd: U32, rn: U32, rm: U32): U32 =
+  0x9B407C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encSmulh_rm(rd: U32, rn: U32, rm: U32): ((encSmulh(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encSmulh_rn(rd: U32, rn: U32, rm: U32): ((encSmulh(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encSmulh_rd(rd: U32, rn: U32, rm: U32): ((encSmulh(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encSmulh_opcode(rd: U32, rn: U32, rm: U32): (encSmulh(rd, rn, rm) & 0xFFE0FC00u32) == 0x9B407C00u32
+  proof by bv
+@noabort(strict)
+fun encRev64(rd: U32, rn: U32): U32 =
+  0xDAC00C00u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encRev64_rn(rd: U32, rn: U32): ((encRev64(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encRev64_rd(rd: U32, rn: U32): ((encRev64(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encRev64_opcode(rd: U32, rn: U32): (encRev64(rd, rn) & 0xFFFFFC00u32) == 0xDAC00C00u32
+  proof by bv
+@noabort(strict)
+fun encRev32(rd: U32, rn: U32): U32 =
+  0x5AC00800u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encRev32_rn(rd: U32, rn: U32): ((encRev32(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encRev32_rd(rd: U32, rn: U32): ((encRev32(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encRev32_opcode(rd: U32, rn: U32): (encRev32(rd, rn) & 0xFFFFFC00u32) == 0x5AC00800u32
+  proof by bv
+@noabort(strict)
+fun encRev16w(rd: U32, rn: U32): U32 =
+  0x5AC00400u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encRev16w_rn(rd: U32, rn: U32): ((encRev16w(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encRev16w_rd(rd: U32, rn: U32): ((encRev16w(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encRev16w_opcode(rd: U32, rn: U32): (encRev16w(rd, rn) & 0xFFFFFC00u32) == 0x5AC00400u32
+  proof by bv
+@noabort(strict)
+fun encLdrImm(size: U32, rt: U32, rn: U32, imm12: U32): U32 =
+  0x39400000u32 | ((size & 3u32) << 30u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrImm_size(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrImm(size, rt, rn, imm12) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encLdrImm_imm12(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrImm(size, rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encLdrImm_rn(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrImm(size, rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrImm_rt(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrImm(size, rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrImm_opcode(size: U32, rt: U32, rn: U32, imm12: U32): (encLdrImm(size, rt, rn, imm12) & 0x3FC00000u32) == 0x39400000u32
+  proof by bv
+@noabort(strict)
+fun encStrImm(size: U32, rt: U32, rn: U32, imm12: U32): U32 =
+  0x39000000u32 | ((size & 3u32) << 30u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStrImm_size(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrImm(size, rt, rn, imm12) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encStrImm_imm12(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrImm(size, rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encStrImm_rn(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrImm(size, rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStrImm_rt(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrImm(size, rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStrImm_opcode(size: U32, rt: U32, rn: U32, imm12: U32): (encStrImm(size, rt, rn, imm12) & 0x3FC00000u32) == 0x39000000u32
+  proof by bv
+@noabort(strict)
+fun encLdrsImm(size: U32, rt: U32, rn: U32, imm12: U32): U32 =
+  0x39800000u32 | ((size & 3u32) << 30u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrsImm_size(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrsImm(size, rt, rn, imm12) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encLdrsImm_imm12(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrsImm(size, rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encLdrsImm_rn(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrsImm(size, rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrsImm_rt(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrsImm(size, rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrsImm_opcode(size: U32, rt: U32, rn: U32, imm12: U32): (encLdrsImm(size, rt, rn, imm12) & 0x3FC00000u32) == 0x39800000u32
+  proof by bv
+@noabort(strict)
+fun encLdrFImm(size: U32, rt: U32, rn: U32, imm12: U32): U32 =
+  0x3D400000u32 | ((size & 3u32) << 30u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrFImm_size(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrFImm(size, rt, rn, imm12) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encLdrFImm_imm12(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrFImm(size, rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encLdrFImm_rn(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrFImm(size, rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrFImm_rt(size: U32, rt: U32, rn: U32, imm12: U32): ((encLdrFImm(size, rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrFImm_opcode(size: U32, rt: U32, rn: U32, imm12: U32): (encLdrFImm(size, rt, rn, imm12) & 0x3FC00000u32) == 0x3D400000u32
+  proof by bv
+@noabort(strict)
+fun encStrFImm(size: U32, rt: U32, rn: U32, imm12: U32): U32 =
+  0x3D000000u32 | ((size & 3u32) << 30u32) | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStrFImm_size(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrFImm(size, rt, rn, imm12) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encStrFImm_imm12(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrFImm(size, rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encStrFImm_rn(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrFImm(size, rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStrFImm_rt(size: U32, rt: U32, rn: U32, imm12: U32): ((encStrFImm(size, rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStrFImm_opcode(size: U32, rt: U32, rn: U32, imm12: U32): (encStrFImm(size, rt, rn, imm12) & 0x3FC00000u32) == 0x3D000000u32
+  proof by bv
+@noabort(strict)
+fun encLdrQImm(rt: U32, rn: U32, imm12: U32): U32 =
+  0x3DC00000u32 | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrQImm_imm12(rt: U32, rn: U32, imm12: U32): ((encLdrQImm(rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encLdrQImm_rn(rt: U32, rn: U32, imm12: U32): ((encLdrQImm(rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrQImm_rt(rt: U32, rn: U32, imm12: U32): ((encLdrQImm(rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrQImm_opcode(rt: U32, rn: U32, imm12: U32): (encLdrQImm(rt, rn, imm12) & 0xFFC00000u32) == 0x3DC00000u32
+  proof by bv
+@noabort(strict)
+fun encStrQImm(rt: U32, rn: U32, imm12: U32): U32 =
+  0x3D800000u32 | ((imm12 & 4095u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStrQImm_imm12(rt: U32, rn: U32, imm12: U32): ((encStrQImm(rt, rn, imm12) >> 10u32) & 4095u32) == (imm12 & 4095u32)
+  proof by bv
+law encStrQImm_rn(rt: U32, rn: U32, imm12: U32): ((encStrQImm(rt, rn, imm12) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStrQImm_rt(rt: U32, rn: U32, imm12: U32): ((encStrQImm(rt, rn, imm12) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStrQImm_opcode(rt: U32, rn: U32, imm12: U32): (encStrQImm(rt, rn, imm12) & 0xFFC00000u32) == 0x3D800000u32
+  proof by bv
+@noabort(strict)
+fun encLdrReg(size: U32, rt: U32, rn: U32, rm: U32, s: U32): U32 =
+  0x38606800u32 | ((size & 3u32) << 30u32) | ((rm & 31u32) << 16u32) | ((s & 1u32) << 12u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrReg_size(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrReg(size, rt, rn, rm, s) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encLdrReg_rm(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrReg(size, rt, rn, rm, s) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encLdrReg_s(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrReg(size, rt, rn, rm, s) >> 12u32) & 1u32) == (s & 1u32)
+  proof by bv
+law encLdrReg_rn(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrReg(size, rt, rn, rm, s) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrReg_rt(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrReg(size, rt, rn, rm, s) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrReg_opcode(size: U32, rt: U32, rn: U32, rm: U32, s: U32): (encLdrReg(size, rt, rn, rm, s) & 0x3FE0EC00u32) == 0x38606800u32
+  proof by bv
+@noabort(strict)
+fun encStrReg(size: U32, rt: U32, rn: U32, rm: U32, s: U32): U32 =
+  0x38206800u32 | ((size & 3u32) << 30u32) | ((rm & 31u32) << 16u32) | ((s & 1u32) << 12u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStrReg_size(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrReg(size, rt, rn, rm, s) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encStrReg_rm(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrReg(size, rt, rn, rm, s) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encStrReg_s(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrReg(size, rt, rn, rm, s) >> 12u32) & 1u32) == (s & 1u32)
+  proof by bv
+law encStrReg_rn(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrReg(size, rt, rn, rm, s) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStrReg_rt(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrReg(size, rt, rn, rm, s) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStrReg_opcode(size: U32, rt: U32, rn: U32, rm: U32, s: U32): (encStrReg(size, rt, rn, rm, s) & 0x3FE0EC00u32) == 0x38206800u32
+  proof by bv
+@noabort(strict)
+fun encLdrFReg(size: U32, rt: U32, rn: U32, rm: U32, s: U32): U32 =
+  0x3C606800u32 | ((size & 3u32) << 30u32) | ((rm & 31u32) << 16u32) | ((s & 1u32) << 12u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrFReg_size(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrFReg(size, rt, rn, rm, s) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encLdrFReg_rm(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrFReg(size, rt, rn, rm, s) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encLdrFReg_s(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrFReg(size, rt, rn, rm, s) >> 12u32) & 1u32) == (s & 1u32)
+  proof by bv
+law encLdrFReg_rn(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrFReg(size, rt, rn, rm, s) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrFReg_rt(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encLdrFReg(size, rt, rn, rm, s) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrFReg_opcode(size: U32, rt: U32, rn: U32, rm: U32, s: U32): (encLdrFReg(size, rt, rn, rm, s) & 0x3FE0EC00u32) == 0x3C606800u32
+  proof by bv
+@noabort(strict)
+fun encStrFReg(size: U32, rt: U32, rn: U32, rm: U32, s: U32): U32 =
+  0x3C206800u32 | ((size & 3u32) << 30u32) | ((rm & 31u32) << 16u32) | ((s & 1u32) << 12u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStrFReg_size(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrFReg(size, rt, rn, rm, s) >> 30u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encStrFReg_rm(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrFReg(size, rt, rn, rm, s) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encStrFReg_s(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrFReg(size, rt, rn, rm, s) >> 12u32) & 1u32) == (s & 1u32)
+  proof by bv
+law encStrFReg_rn(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrFReg(size, rt, rn, rm, s) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStrFReg_rt(size: U32, rt: U32, rn: U32, rm: U32, s: U32): ((encStrFReg(size, rt, rn, rm, s) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStrFReg_opcode(size: U32, rt: U32, rn: U32, rm: U32, s: U32): (encStrFReg(size, rt, rn, rm, s) & 0x3FE0EC00u32) == 0x3C206800u32
+  proof by bv
+@noabort(strict)
+fun encLdrQReg(rt: U32, rn: U32, rm: U32, s: U32): U32 =
+  0x3CE06800u32 | ((rm & 31u32) << 16u32) | ((s & 1u32) << 12u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdrQReg_rm(rt: U32, rn: U32, rm: U32, s: U32): ((encLdrQReg(rt, rn, rm, s) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encLdrQReg_s(rt: U32, rn: U32, rm: U32, s: U32): ((encLdrQReg(rt, rn, rm, s) >> 12u32) & 1u32) == (s & 1u32)
+  proof by bv
+law encLdrQReg_rn(rt: U32, rn: U32, rm: U32, s: U32): ((encLdrQReg(rt, rn, rm, s) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdrQReg_rt(rt: U32, rn: U32, rm: U32, s: U32): ((encLdrQReg(rt, rn, rm, s) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdrQReg_opcode(rt: U32, rn: U32, rm: U32, s: U32): (encLdrQReg(rt, rn, rm, s) & 0xFFE0EC00u32) == 0x3CE06800u32
+  proof by bv
+@noabort(strict)
+fun encStrQReg(rt: U32, rn: U32, rm: U32, s: U32): U32 =
+  0x3CA06800u32 | ((rm & 31u32) << 16u32) | ((s & 1u32) << 12u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStrQReg_rm(rt: U32, rn: U32, rm: U32, s: U32): ((encStrQReg(rt, rn, rm, s) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encStrQReg_s(rt: U32, rn: U32, rm: U32, s: U32): ((encStrQReg(rt, rn, rm, s) >> 12u32) & 1u32) == (s & 1u32)
+  proof by bv
+law encStrQReg_rn(rt: U32, rn: U32, rm: U32, s: U32): ((encStrQReg(rt, rn, rm, s) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStrQReg_rt(rt: U32, rn: U32, rm: U32, s: U32): ((encStrQReg(rt, rn, rm, s) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStrQReg_opcode(rt: U32, rn: U32, rm: U32, s: U32): (encStrQReg(rt, rn, rm, s) & 0xFFE0EC00u32) == 0x3CA06800u32
+  proof by bv
+@noabort(strict)
+fun encStpPre(rt: U32, rt2: U32, rn: U32, imm7: U32): U32 =
+  0xA9800000u32 | ((imm7 & 127u32) << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStpPre_imm7(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpPre(rt, rt2, rn, imm7) >> 15u32) & 127u32) == (imm7 & 127u32)
+  proof by bv
+law encStpPre_rt2(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpPre(rt, rt2, rn, imm7) >> 10u32) & 31u32) == (rt2 & 31u32)
+  proof by bv
+law encStpPre_rn(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpPre(rt, rt2, rn, imm7) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStpPre_rt(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpPre(rt, rt2, rn, imm7) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStpPre_opcode(rt: U32, rt2: U32, rn: U32, imm7: U32): (encStpPre(rt, rt2, rn, imm7) & 0xFFC00000u32) == 0xA9800000u32
+  proof by bv
+@noabort(strict)
+fun encLdpPost(rt: U32, rt2: U32, rn: U32, imm7: U32): U32 =
+  0xA8C00000u32 | ((imm7 & 127u32) << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdpPost_imm7(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpPost(rt, rt2, rn, imm7) >> 15u32) & 127u32) == (imm7 & 127u32)
+  proof by bv
+law encLdpPost_rt2(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpPost(rt, rt2, rn, imm7) >> 10u32) & 31u32) == (rt2 & 31u32)
+  proof by bv
+law encLdpPost_rn(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpPost(rt, rt2, rn, imm7) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdpPost_rt(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpPost(rt, rt2, rn, imm7) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdpPost_opcode(rt: U32, rt2: U32, rn: U32, imm7: U32): (encLdpPost(rt, rt2, rn, imm7) & 0xFFC00000u32) == 0xA8C00000u32
+  proof by bv
+@noabort(strict)
+fun encStpOff(rt: U32, rt2: U32, rn: U32, imm7: U32): U32 =
+  0xA9000000u32 | ((imm7 & 127u32) << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStpOff_imm7(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpOff(rt, rt2, rn, imm7) >> 15u32) & 127u32) == (imm7 & 127u32)
+  proof by bv
+law encStpOff_rt2(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpOff(rt, rt2, rn, imm7) >> 10u32) & 31u32) == (rt2 & 31u32)
+  proof by bv
+law encStpOff_rn(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpOff(rt, rt2, rn, imm7) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStpOff_rt(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpOff(rt, rt2, rn, imm7) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStpOff_opcode(rt: U32, rt2: U32, rn: U32, imm7: U32): (encStpOff(rt, rt2, rn, imm7) & 0xFFC00000u32) == 0xA9000000u32
+  proof by bv
+@noabort(strict)
+fun encLdpOff(rt: U32, rt2: U32, rn: U32, imm7: U32): U32 =
+  0xA9400000u32 | ((imm7 & 127u32) << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdpOff_imm7(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpOff(rt, rt2, rn, imm7) >> 15u32) & 127u32) == (imm7 & 127u32)
+  proof by bv
+law encLdpOff_rt2(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpOff(rt, rt2, rn, imm7) >> 10u32) & 31u32) == (rt2 & 31u32)
+  proof by bv
+law encLdpOff_rn(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpOff(rt, rt2, rn, imm7) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdpOff_rt(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpOff(rt, rt2, rn, imm7) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdpOff_opcode(rt: U32, rt2: U32, rn: U32, imm7: U32): (encLdpOff(rt, rt2, rn, imm7) & 0xFFC00000u32) == 0xA9400000u32
+  proof by bv
+@noabort(strict)
+fun encStpQOff(rt: U32, rt2: U32, rn: U32, imm7: U32): U32 =
+  0xAD000000u32 | ((imm7 & 127u32) << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encStpQOff_imm7(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpQOff(rt, rt2, rn, imm7) >> 15u32) & 127u32) == (imm7 & 127u32)
+  proof by bv
+law encStpQOff_rt2(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpQOff(rt, rt2, rn, imm7) >> 10u32) & 31u32) == (rt2 & 31u32)
+  proof by bv
+law encStpQOff_rn(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpQOff(rt, rt2, rn, imm7) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encStpQOff_rt(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encStpQOff(rt, rt2, rn, imm7) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encStpQOff_opcode(rt: U32, rt2: U32, rn: U32, imm7: U32): (encStpQOff(rt, rt2, rn, imm7) & 0xFFC00000u32) == 0xAD000000u32
+  proof by bv
+@noabort(strict)
+fun encLdpQOff(rt: U32, rt2: U32, rn: U32, imm7: U32): U32 =
+  0xAD400000u32 | ((imm7 & 127u32) << 15u32) | ((rt2 & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rt & 31u32)
+law encLdpQOff_imm7(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpQOff(rt, rt2, rn, imm7) >> 15u32) & 127u32) == (imm7 & 127u32)
+  proof by bv
+law encLdpQOff_rt2(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpQOff(rt, rt2, rn, imm7) >> 10u32) & 31u32) == (rt2 & 31u32)
+  proof by bv
+law encLdpQOff_rn(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpQOff(rt, rt2, rn, imm7) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encLdpQOff_rt(rt: U32, rt2: U32, rn: U32, imm7: U32): ((encLdpQOff(rt, rt2, rn, imm7) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encLdpQOff_opcode(rt: U32, rt2: U32, rn: U32, imm7: U32): (encLdpQOff(rt, rt2, rn, imm7) & 0xFFC00000u32) == 0xAD400000u32
+  proof by bv
+@noabort(strict)
+fun encB(imm26: U32): U32 =
+  0x14000000u32 | (imm26 & 67108863u32)
+law encB_imm26(imm26: U32): ((encB(imm26) >> 0u32) & 67108863u32) == (imm26 & 67108863u32)
+  proof by bv
+law encB_opcode(imm26: U32): (encB(imm26) & 0xFC000000u32) == 0x14000000u32
+  proof by bv
+@noabort(strict)
+fun encBl(imm26: U32): U32 =
+  0x94000000u32 | (imm26 & 67108863u32)
+law encBl_imm26(imm26: U32): ((encBl(imm26) >> 0u32) & 67108863u32) == (imm26 & 67108863u32)
+  proof by bv
+law encBl_opcode(imm26: U32): (encBl(imm26) & 0xFC000000u32) == 0x94000000u32
+  proof by bv
+@noabort(strict)
+fun encBcond(imm19: U32, cond: U32): U32 =
+  0x54000000u32 | ((imm19 & 524287u32) << 5u32) | (cond & 15u32)
+law encBcond_imm19(imm19: U32, cond: U32): ((encBcond(imm19, cond) >> 5u32) & 524287u32) == (imm19 & 524287u32)
+  proof by bv
+law encBcond_cond(imm19: U32, cond: U32): ((encBcond(imm19, cond) >> 0u32) & 15u32) == (cond & 15u32)
+  proof by bv
+law encBcond_opcode(imm19: U32, cond: U32): (encBcond(imm19, cond) & 0xFF000010u32) == 0x54000000u32
+  proof by bv
+@noabort(strict)
+fun encCbz(sf: U32, rt: U32, imm19: U32): U32 =
+  0x34000000u32 | ((sf & 1u32) << 31u32) | ((imm19 & 524287u32) << 5u32) | (rt & 31u32)
+law encCbz_sf(sf: U32, rt: U32, imm19: U32): ((encCbz(sf, rt, imm19) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encCbz_imm19(sf: U32, rt: U32, imm19: U32): ((encCbz(sf, rt, imm19) >> 5u32) & 524287u32) == (imm19 & 524287u32)
+  proof by bv
+law encCbz_rt(sf: U32, rt: U32, imm19: U32): ((encCbz(sf, rt, imm19) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encCbz_opcode(sf: U32, rt: U32, imm19: U32): (encCbz(sf, rt, imm19) & 0x7F000000u32) == 0x34000000u32
+  proof by bv
+@noabort(strict)
+fun encCbnz(sf: U32, rt: U32, imm19: U32): U32 =
+  0x35000000u32 | ((sf & 1u32) << 31u32) | ((imm19 & 524287u32) << 5u32) | (rt & 31u32)
+law encCbnz_sf(sf: U32, rt: U32, imm19: U32): ((encCbnz(sf, rt, imm19) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encCbnz_imm19(sf: U32, rt: U32, imm19: U32): ((encCbnz(sf, rt, imm19) >> 5u32) & 524287u32) == (imm19 & 524287u32)
+  proof by bv
+law encCbnz_rt(sf: U32, rt: U32, imm19: U32): ((encCbnz(sf, rt, imm19) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encCbnz_opcode(sf: U32, rt: U32, imm19: U32): (encCbnz(sf, rt, imm19) & 0x7F000000u32) == 0x35000000u32
+  proof by bv
+@noabort(strict)
+fun encTbnz(rt: U32, bit: U32, imm14: U32): U32 =
+  0x37000000u32 | ((bit & 31u32) << 19u32) | ((imm14 & 16383u32) << 5u32) | (rt & 31u32)
+law encTbnz_bit(rt: U32, bit: U32, imm14: U32): ((encTbnz(rt, bit, imm14) >> 19u32) & 31u32) == (bit & 31u32)
+  proof by bv
+law encTbnz_imm14(rt: U32, bit: U32, imm14: U32): ((encTbnz(rt, bit, imm14) >> 5u32) & 16383u32) == (imm14 & 16383u32)
+  proof by bv
+law encTbnz_rt(rt: U32, bit: U32, imm14: U32): ((encTbnz(rt, bit, imm14) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encTbnz_opcode(rt: U32, bit: U32, imm14: U32): (encTbnz(rt, bit, imm14) & 0xFF000000u32) == 0x37000000u32
+  proof by bv
+@noabort(strict)
+fun encAdr(rd: U32, immlo: U32, immhi: U32): U32 =
+  0x10000000u32 | ((immlo & 3u32) << 29u32) | ((immhi & 524287u32) << 5u32) | (rd & 31u32)
+law encAdr_immlo(rd: U32, immlo: U32, immhi: U32): ((encAdr(rd, immlo, immhi) >> 29u32) & 3u32) == (immlo & 3u32)
+  proof by bv
+law encAdr_immhi(rd: U32, immlo: U32, immhi: U32): ((encAdr(rd, immlo, immhi) >> 5u32) & 524287u32) == (immhi & 524287u32)
+  proof by bv
+law encAdr_rd(rd: U32, immlo: U32, immhi: U32): ((encAdr(rd, immlo, immhi) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAdr_opcode(rd: U32, immlo: U32, immhi: U32): (encAdr(rd, immlo, immhi) & 0x9F000000u32) == 0x10000000u32
+  proof by bv
+@noabort(strict)
+fun encAdrp(rd: U32, immlo: U32, immhi: U32): U32 =
+  0x90000000u32 | ((immlo & 3u32) << 29u32) | ((immhi & 524287u32) << 5u32) | (rd & 31u32)
+law encAdrp_immlo(rd: U32, immlo: U32, immhi: U32): ((encAdrp(rd, immlo, immhi) >> 29u32) & 3u32) == (immlo & 3u32)
+  proof by bv
+law encAdrp_immhi(rd: U32, immlo: U32, immhi: U32): ((encAdrp(rd, immlo, immhi) >> 5u32) & 524287u32) == (immhi & 524287u32)
+  proof by bv
+law encAdrp_rd(rd: U32, immlo: U32, immhi: U32): ((encAdrp(rd, immlo, immhi) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encAdrp_opcode(rd: U32, immlo: U32, immhi: U32): (encAdrp(rd, immlo, immhi) & 0x9F000000u32) == 0x90000000u32
+  proof by bv
+@noabort(strict)
+fun encSvc(imm16: U32): U32 =
+  0xD4000001u32 | ((imm16 & 65535u32) << 5u32)
+law encSvc_imm16(imm16: U32): ((encSvc(imm16) >> 5u32) & 65535u32) == (imm16 & 65535u32)
+  proof by bv
+law encSvc_opcode(imm16: U32): (encSvc(imm16) & 0xFFE0001Fu32) == 0xD4000001u32
+  proof by bv
+@noabort(strict)
+fun encBrk(imm16: U32): U32 =
+  0xD4200000u32 | ((imm16 & 65535u32) << 5u32)
+law encBrk_imm16(imm16: U32): ((encBrk(imm16) >> 5u32) & 65535u32) == (imm16 & 65535u32)
+  proof by bv
+law encBrk_opcode(imm16: U32): (encBrk(imm16) & 0xFFE0001Fu32) == 0xD4200000u32
+  proof by bv
+@noabort(strict)
+fun encBr(rn: U32): U32 =
+  0xD61F0000u32 | ((rn & 31u32) << 5u32)
+law encBr_rn(rn: U32): ((encBr(rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encBr_opcode(rn: U32): (encBr(rn) & 0xFFFFFC1Fu32) == 0xD61F0000u32
+  proof by bv
+@noabort(strict)
+fun encBlr(rn: U32): U32 =
+  0xD63F0000u32 | ((rn & 31u32) << 5u32)
+law encBlr_rn(rn: U32): ((encBlr(rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encBlr_opcode(rn: U32): (encBlr(rn) & 0xFFFFFC1Fu32) == 0xD63F0000u32
+  proof by bv
+// MRS Xt, <sysreg>: sysreg = o0:op1:CRn:CRm:op2 (15 bits), e.g. CNTVCT_EL0 = 0x5F02
+@noabort(strict)
+fun encMrs(rt: U32, sysreg: U32): U32 =
+  0xD5300000u32 | ((sysreg & 32767u32) << 5u32) | (rt & 31u32)
+law encMrs_rt(rt: U32, sysreg: U32): ((encMrs(rt, sysreg) >> 0u32) & 31u32) == (rt & 31u32)
+  proof by bv
+law encMrs_sysreg(rt: U32, sysreg: U32): ((encMrs(rt, sysreg) >> 5u32) & 32767u32) == (sysreg & 32767u32)
+  proof by bv
+law encMrs_opcode(rt: U32, sysreg: U32): (encMrs(rt, sysreg) & 0xFFF00000u32) == 0xD5300000u32
+  proof by bv
+@noabort(strict)
+fun encRetR(rn: U32): U32 =
+  0xD65F0000u32 | ((rn & 31u32) << 5u32)
+law encRetR_rn(rn: U32): ((encRetR(rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encRetR_opcode(rn: U32): (encRetR(rn) & 0xFFFFFC1Fu32) == 0xD65F0000u32
+  proof by bv
+@noabort(strict)
+fun encFadd(ty: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1E202800u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFadd_ty(ty: U32, rd: U32, rn: U32, rm: U32): ((encFadd(ty, rd, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFadd_rm(ty: U32, rd: U32, rn: U32, rm: U32): ((encFadd(ty, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFadd_rn(ty: U32, rd: U32, rn: U32, rm: U32): ((encFadd(ty, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFadd_rd(ty: U32, rd: U32, rn: U32, rm: U32): ((encFadd(ty, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFadd_opcode(ty: U32, rd: U32, rn: U32, rm: U32): (encFadd(ty, rd, rn, rm) & 0xFF20FC00u32) == 0x1E202800u32
+  proof by bv
+@noabort(strict)
+fun encFsub(ty: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1E203800u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFsub_ty(ty: U32, rd: U32, rn: U32, rm: U32): ((encFsub(ty, rd, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFsub_rm(ty: U32, rd: U32, rn: U32, rm: U32): ((encFsub(ty, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFsub_rn(ty: U32, rd: U32, rn: U32, rm: U32): ((encFsub(ty, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFsub_rd(ty: U32, rd: U32, rn: U32, rm: U32): ((encFsub(ty, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFsub_opcode(ty: U32, rd: U32, rn: U32, rm: U32): (encFsub(ty, rd, rn, rm) & 0xFF20FC00u32) == 0x1E203800u32
+  proof by bv
+@noabort(strict)
+fun encFmul(ty: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1E200800u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmul_ty(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmul(ty, rd, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmul_rm(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmul(ty, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFmul_rn(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmul(ty, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmul_rd(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmul(ty, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmul_opcode(ty: U32, rd: U32, rn: U32, rm: U32): (encFmul(ty, rd, rn, rm) & 0xFF20FC00u32) == 0x1E200800u32
+  proof by bv
+@noabort(strict)
+fun encFdiv(ty: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1E201800u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFdiv_ty(ty: U32, rd: U32, rn: U32, rm: U32): ((encFdiv(ty, rd, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFdiv_rm(ty: U32, rd: U32, rn: U32, rm: U32): ((encFdiv(ty, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFdiv_rn(ty: U32, rd: U32, rn: U32, rm: U32): ((encFdiv(ty, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFdiv_rd(ty: U32, rd: U32, rn: U32, rm: U32): ((encFdiv(ty, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFdiv_opcode(ty: U32, rd: U32, rn: U32, rm: U32): (encFdiv(ty, rd, rn, rm) & 0xFF20FC00u32) == 0x1E201800u32
+  proof by bv
+@noabort(strict)
+fun encFmin(ty: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1E205800u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmin_ty(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmin(ty, rd, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmin_rm(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmin(ty, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFmin_rn(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmin(ty, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmin_rd(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmin(ty, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmin_opcode(ty: U32, rd: U32, rn: U32, rm: U32): (encFmin(ty, rd, rn, rm) & 0xFF20FC00u32) == 0x1E205800u32
+  proof by bv
+@noabort(strict)
+fun encFmax(ty: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x1E204800u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmax_ty(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmax(ty, rd, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmax_rm(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmax(ty, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFmax_rn(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmax(ty, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmax_rd(ty: U32, rd: U32, rn: U32, rm: U32): ((encFmax(ty, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmax_opcode(ty: U32, rd: U32, rn: U32, rm: U32): (encFmax(ty, rd, rn, rm) & 0xFF20FC00u32) == 0x1E204800u32
+  proof by bv
+@noabort(strict)
+fun encFmadd(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): U32 =
+  0x1F000000u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((ra & 31u32) << 10u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmadd_ty(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encFmadd(ty, rd, rn, rm, ra) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmadd_rm(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encFmadd(ty, rd, rn, rm, ra) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFmadd_ra(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encFmadd(ty, rd, rn, rm, ra) >> 10u32) & 31u32) == (ra & 31u32)
+  proof by bv
+law encFmadd_rn(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encFmadd(ty, rd, rn, rm, ra) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmadd_rd(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): ((encFmadd(ty, rd, rn, rm, ra) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmadd_opcode(ty: U32, rd: U32, rn: U32, rm: U32, ra: U32): (encFmadd(ty, rd, rn, rm, ra) & 0xFF208000u32) == 0x1F000000u32
+  proof by bv
+@noabort(strict)
+fun encFsqrt(ty: U32, rd: U32, rn: U32): U32 =
+  0x1E21C000u32 | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFsqrt_ty(ty: U32, rd: U32, rn: U32): ((encFsqrt(ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFsqrt_rn(ty: U32, rd: U32, rn: U32): ((encFsqrt(ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFsqrt_rd(ty: U32, rd: U32, rn: U32): ((encFsqrt(ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFsqrt_opcode(ty: U32, rd: U32, rn: U32): (encFsqrt(ty, rd, rn) & 0xFF3FFC00u32) == 0x1E21C000u32
+  proof by bv
+@noabort(strict)
+fun encFneg(ty: U32, rd: U32, rn: U32): U32 =
+  0x1E214000u32 | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFneg_ty(ty: U32, rd: U32, rn: U32): ((encFneg(ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFneg_rn(ty: U32, rd: U32, rn: U32): ((encFneg(ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFneg_rd(ty: U32, rd: U32, rn: U32): ((encFneg(ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFneg_opcode(ty: U32, rd: U32, rn: U32): (encFneg(ty, rd, rn) & 0xFF3FFC00u32) == 0x1E214000u32
+  proof by bv
+@noabort(strict)
+fun encFabs(ty: U32, rd: U32, rn: U32): U32 =
+  0x1E20C000u32 | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFabs_ty(ty: U32, rd: U32, rn: U32): ((encFabs(ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFabs_rn(ty: U32, rd: U32, rn: U32): ((encFabs(ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFabs_rd(ty: U32, rd: U32, rn: U32): ((encFabs(ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFabs_opcode(ty: U32, rd: U32, rn: U32): (encFabs(ty, rd, rn) & 0xFF3FFC00u32) == 0x1E20C000u32
+  proof by bv
+@noabort(strict)
+fun encFmovR(ty: U32, rd: U32, rn: U32): U32 =
+  0x1E204000u32 | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmovR_ty(ty: U32, rd: U32, rn: U32): ((encFmovR(ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmovR_rn(ty: U32, rd: U32, rn: U32): ((encFmovR(ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmovR_rd(ty: U32, rd: U32, rn: U32): ((encFmovR(ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmovR_opcode(ty: U32, rd: U32, rn: U32): (encFmovR(ty, rd, rn) & 0xFF3FFC00u32) == 0x1E204000u32
+  proof by bv
+@noabort(strict)
+fun encFcmp(ty: U32, rn: U32, rm: U32): U32 =
+  0x1E202000u32 | ((ty & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32)
+law encFcmp_ty(ty: U32, rn: U32, rm: U32): ((encFcmp(ty, rn, rm) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFcmp_rm(ty: U32, rn: U32, rm: U32): ((encFcmp(ty, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encFcmp_rn(ty: U32, rn: U32, rm: U32): ((encFcmp(ty, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFcmp_opcode(ty: U32, rn: U32, rm: U32): (encFcmp(ty, rn, rm) & 0xFF20FC1Fu32) == 0x1E202000u32
+  proof by bv
+@noabort(strict)
+fun encFcvtSD(rd: U32, rn: U32): U32 =
+  0x1E22C000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFcvtSD_rn(rd: U32, rn: U32): ((encFcvtSD(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFcvtSD_rd(rd: U32, rn: U32): ((encFcvtSD(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFcvtSD_opcode(rd: U32, rn: U32): (encFcvtSD(rd, rn) & 0xFFFFFC00u32) == 0x1E22C000u32
+  proof by bv
+@noabort(strict)
+fun encFcvtDS(rd: U32, rn: U32): U32 =
+  0x1E624000u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFcvtDS_rn(rd: U32, rn: U32): ((encFcvtDS(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFcvtDS_rd(rd: U32, rn: U32): ((encFcvtDS(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFcvtDS_opcode(rd: U32, rn: U32): (encFcvtDS(rd, rn) & 0xFFFFFC00u32) == 0x1E624000u32
+  proof by bv
+@noabort(strict)
+fun encScvtf(sf: U32, ty: U32, rd: U32, rn: U32): U32 =
+  0x1E220000u32 | ((sf & 1u32) << 31u32) | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encScvtf_sf(sf: U32, ty: U32, rd: U32, rn: U32): ((encScvtf(sf, ty, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encScvtf_ty(sf: U32, ty: U32, rd: U32, rn: U32): ((encScvtf(sf, ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encScvtf_rn(sf: U32, ty: U32, rd: U32, rn: U32): ((encScvtf(sf, ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encScvtf_rd(sf: U32, ty: U32, rd: U32, rn: U32): ((encScvtf(sf, ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encScvtf_opcode(sf: U32, ty: U32, rd: U32, rn: U32): (encScvtf(sf, ty, rd, rn) & 0x7F3FFC00u32) == 0x1E220000u32
+  proof by bv
+@noabort(strict)
+fun encUcvtf(sf: U32, ty: U32, rd: U32, rn: U32): U32 =
+  0x1E230000u32 | ((sf & 1u32) << 31u32) | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encUcvtf_sf(sf: U32, ty: U32, rd: U32, rn: U32): ((encUcvtf(sf, ty, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encUcvtf_ty(sf: U32, ty: U32, rd: U32, rn: U32): ((encUcvtf(sf, ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encUcvtf_rn(sf: U32, ty: U32, rd: U32, rn: U32): ((encUcvtf(sf, ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encUcvtf_rd(sf: U32, ty: U32, rd: U32, rn: U32): ((encUcvtf(sf, ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encUcvtf_opcode(sf: U32, ty: U32, rd: U32, rn: U32): (encUcvtf(sf, ty, rd, rn) & 0x7F3FFC00u32) == 0x1E230000u32
+  proof by bv
+@noabort(strict)
+fun encFcvtzs(sf: U32, ty: U32, rd: U32, rn: U32): U32 =
+  0x1E380000u32 | ((sf & 1u32) << 31u32) | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFcvtzs_sf(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzs(sf, ty, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encFcvtzs_ty(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzs(sf, ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFcvtzs_rn(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzs(sf, ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFcvtzs_rd(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzs(sf, ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFcvtzs_opcode(sf: U32, ty: U32, rd: U32, rn: U32): (encFcvtzs(sf, ty, rd, rn) & 0x7F3FFC00u32) == 0x1E380000u32
+  proof by bv
+@noabort(strict)
+fun encFcvtzu(sf: U32, ty: U32, rd: U32, rn: U32): U32 =
+  0x1E390000u32 | ((sf & 1u32) << 31u32) | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFcvtzu_sf(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzu(sf, ty, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encFcvtzu_ty(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzu(sf, ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFcvtzu_rn(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzu(sf, ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFcvtzu_rd(sf: U32, ty: U32, rd: U32, rn: U32): ((encFcvtzu(sf, ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFcvtzu_opcode(sf: U32, ty: U32, rd: U32, rn: U32): (encFcvtzu(sf, ty, rd, rn) & 0x7F3FFC00u32) == 0x1E390000u32
+  proof by bv
+@noabort(strict)
+fun encFmovToF(sf: U32, ty: U32, rd: U32, rn: U32): U32 =
+  0x1E270000u32 | ((sf & 1u32) << 31u32) | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmovToF_sf(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToF(sf, ty, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encFmovToF_ty(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToF(sf, ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmovToF_rn(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToF(sf, ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmovToF_rd(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToF(sf, ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmovToF_opcode(sf: U32, ty: U32, rd: U32, rn: U32): (encFmovToF(sf, ty, rd, rn) & 0x7F3FFC00u32) == 0x1E270000u32
+  proof by bv
+@noabort(strict)
+fun encFmovToG(sf: U32, ty: U32, rd: U32, rn: U32): U32 =
+  0x1E260000u32 | ((sf & 1u32) << 31u32) | ((ty & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encFmovToG_sf(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToG(sf, ty, rd, rn) >> 31u32) & 1u32) == (sf & 1u32)
+  proof by bv
+law encFmovToG_ty(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToG(sf, ty, rd, rn) >> 22u32) & 3u32) == (ty & 3u32)
+  proof by bv
+law encFmovToG_rn(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToG(sf, ty, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encFmovToG_rd(sf: U32, ty: U32, rd: U32, rn: U32): ((encFmovToG(sf, ty, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encFmovToG_opcode(sf: U32, ty: U32, rd: U32, rn: U32): (encFmovToG(sf, ty, rd, rn) & 0x7F3FFC00u32) == 0x1E260000u32
+  proof by bv
+@noabort(strict)
+fun encVAdd(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4E208400u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVAdd_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVAdd(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVAdd_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVAdd(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVAdd_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVAdd(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVAdd_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVAdd(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVAdd_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVAdd(size, rd, rn, rm) & 0xFF20FC00u32) == 0x4E208400u32
+  proof by bv
+@noabort(strict)
+fun encVSub(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E208400u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVSub_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVSub(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVSub_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVSub(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVSub_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVSub(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVSub_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVSub(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVSub_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVSub(size, rd, rn, rm) & 0xFF20FC00u32) == 0x6E208400u32
+  proof by bv
+@noabort(strict)
+fun encVMul(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4E209C00u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVMul_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVMul(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVMul_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVMul(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVMul_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVMul(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVMul_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVMul(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVMul_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVMul(size, rd, rn, rm) & 0xFF20FC00u32) == 0x4E209C00u32
+  proof by bv
+@noabort(strict)
+fun encVCmeq(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E208C00u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVCmeq_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmeq(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVCmeq_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmeq(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVCmeq_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmeq(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVCmeq_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmeq(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVCmeq_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVCmeq(size, rd, rn, rm) & 0xFF20FC00u32) == 0x6E208C00u32
+  proof by bv
+@noabort(strict)
+fun encVCmhi(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E203400u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVCmhi_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmhi(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVCmhi_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmhi(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVCmhi_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmhi(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVCmhi_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmhi(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVCmhi_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVCmhi(size, rd, rn, rm) & 0xFF20FC00u32) == 0x6E203400u32
+  proof by bv
+@noabort(strict)
+fun encVCmgt(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4E203400u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVCmgt_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmgt(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVCmgt_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmgt(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVCmgt_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmgt(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVCmgt_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVCmgt(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVCmgt_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVCmgt(size, rd, rn, rm) & 0xFF20FC00u32) == 0x4E203400u32
+  proof by bv
+@noabort(strict)
+fun encVUmin(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E206C00u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVUmin_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmin(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVUmin_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmin(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVUmin_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmin(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVUmin_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmin(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVUmin_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVUmin(size, rd, rn, rm) & 0xFF20FC00u32) == 0x6E206C00u32
+  proof by bv
+@noabort(strict)
+fun encVUmax(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E206400u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVUmax_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmax(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVUmax_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmax(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVUmax_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmax(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVUmax_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVUmax(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVUmax_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVUmax(size, rd, rn, rm) & 0xFF20FC00u32) == 0x6E206400u32
+  proof by bv
+@noabort(strict)
+fun encVAnd(rd: U32, rn: U32, rm: U32): U32 =
+  0x4E201C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVAnd_rm(rd: U32, rn: U32, rm: U32): ((encVAnd(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVAnd_rn(rd: U32, rn: U32, rm: U32): ((encVAnd(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVAnd_rd(rd: U32, rn: U32, rm: U32): ((encVAnd(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVAnd_opcode(rd: U32, rn: U32, rm: U32): (encVAnd(rd, rn, rm) & 0xFFE0FC00u32) == 0x4E201C00u32
+  proof by bv
+@noabort(strict)
+fun encVOrr(rd: U32, rn: U32, rm: U32): U32 =
+  0x4EA01C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVOrr_rm(rd: U32, rn: U32, rm: U32): ((encVOrr(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVOrr_rn(rd: U32, rn: U32, rm: U32): ((encVOrr(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVOrr_rd(rd: U32, rn: U32, rm: U32): ((encVOrr(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVOrr_opcode(rd: U32, rn: U32, rm: U32): (encVOrr(rd, rn, rm) & 0xFFE0FC00u32) == 0x4EA01C00u32
+  proof by bv
+@noabort(strict)
+fun encVEor(rd: U32, rn: U32, rm: U32): U32 =
+  0x6E201C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVEor_rm(rd: U32, rn: U32, rm: U32): ((encVEor(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVEor_rn(rd: U32, rn: U32, rm: U32): ((encVEor(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVEor_rd(rd: U32, rn: U32, rm: U32): ((encVEor(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVEor_opcode(rd: U32, rn: U32, rm: U32): (encVEor(rd, rn, rm) & 0xFFE0FC00u32) == 0x6E201C00u32
+  proof by bv
+@noabort(strict)
+fun encVBic(rd: U32, rn: U32, rm: U32): U32 =
+  0x4E601C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVBic_rm(rd: U32, rn: U32, rm: U32): ((encVBic(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVBic_rn(rd: U32, rn: U32, rm: U32): ((encVBic(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVBic_rd(rd: U32, rn: U32, rm: U32): ((encVBic(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVBic_opcode(rd: U32, rn: U32, rm: U32): (encVBic(rd, rn, rm) & 0xFFE0FC00u32) == 0x4E601C00u32
+  proof by bv
+@noabort(strict)
+fun encVBsl(rd: U32, rn: U32, rm: U32): U32 =
+  0x6E601C00u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVBsl_rm(rd: U32, rn: U32, rm: U32): ((encVBsl(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVBsl_rn(rd: U32, rn: U32, rm: U32): ((encVBsl(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVBsl_rd(rd: U32, rn: U32, rm: U32): ((encVBsl(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVBsl_opcode(rd: U32, rn: U32, rm: U32): (encVBsl(rd, rn, rm) & 0xFFE0FC00u32) == 0x6E601C00u32
+  proof by bv
+@noabort(strict)
+fun encVFadd(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4E20D400u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFadd_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFadd(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFadd_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFadd(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFadd_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFadd(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFadd_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFadd(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFadd_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFadd(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x4E20D400u32
+  proof by bv
+@noabort(strict)
+fun encVFsub(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4EA0D400u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFsub_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFsub(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFsub_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFsub(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFsub_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFsub(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFsub_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFsub(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFsub_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFsub(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x4EA0D400u32
+  proof by bv
+@noabort(strict)
+fun encVFmul(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E20DC00u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFmul_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmul(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFmul_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmul(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFmul_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmul(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFmul_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmul(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFmul_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFmul(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x6E20DC00u32
+  proof by bv
+@noabort(strict)
+fun encVFdiv(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E20FC00u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFdiv_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFdiv(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFdiv_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFdiv(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFdiv_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFdiv(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFdiv_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFdiv(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFdiv_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFdiv(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x6E20FC00u32
+  proof by bv
+@noabort(strict)
+fun encVFmla(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4E20CC00u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFmla_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmla(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFmla_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmla(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFmla_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmla(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFmla_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmla(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFmla_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFmla(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x4E20CC00u32
+  proof by bv
+@noabort(strict)
+fun encVFmin(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4EA0F400u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFmin_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmin(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFmin_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmin(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFmin_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmin(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFmin_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmin(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFmin_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFmin(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x4EA0F400u32
+  proof by bv
+@noabort(strict)
+fun encVFmax(sz: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x4E20F400u32 | ((sz & 1u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVFmax_sz(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmax(sz, rd, rn, rm) >> 22u32) & 1u32) == (sz & 1u32)
+  proof by bv
+law encVFmax_rm(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmax(sz, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVFmax_rn(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmax(sz, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVFmax_rd(sz: U32, rd: U32, rn: U32, rm: U32): ((encVFmax(sz, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVFmax_opcode(sz: U32, rd: U32, rn: U32, rm: U32): (encVFmax(sz, rd, rn, rm) & 0xFFA0FC00u32) == 0x4E20F400u32
+  proof by bv
+@noabort(strict)
+fun encVAddv(size: U32, rd: U32, rn: U32): U32 =
+  0x4E31B800u32 | ((size & 3u32) << 22u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVAddv_size(size: U32, rd: U32, rn: U32): ((encVAddv(size, rd, rn) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVAddv_rn(size: U32, rd: U32, rn: U32): ((encVAddv(size, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVAddv_rd(size: U32, rd: U32, rn: U32): ((encVAddv(size, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVAddv_opcode(size: U32, rd: U32, rn: U32): (encVAddv(size, rd, rn) & 0xFF3FFC00u32) == 0x4E31B800u32
+  proof by bv
+@noabort(strict)
+fun encVAddpD(rd: U32, rn: U32): U32 =
+  0x5EF1B800u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVAddpD_rn(rd: U32, rn: U32): ((encVAddpD(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVAddpD_rd(rd: U32, rn: U32): ((encVAddpD(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVAddpD_opcode(rd: U32, rn: U32): (encVAddpD(rd, rn) & 0xFFFFFC00u32) == 0x5EF1B800u32
+  proof by bv
+@noabort(strict)
+fun encVCnt8(rd: U32, rn: U32): U32 =
+  0x0E205800u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVCnt8_rn(rd: U32, rn: U32): ((encVCnt8(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVCnt8_rd(rd: U32, rn: U32): ((encVCnt8(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVCnt8_opcode(rd: U32, rn: U32): (encVCnt8(rd, rn) & 0xFFFFFC00u32) == 0x0E205800u32
+  proof by bv
+@noabort(strict)
+fun encVAddv8b(rd: U32, rn: U32): U32 =
+  0x0E31B800u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVAddv8b_rn(rd: U32, rn: U32): ((encVAddv8b(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVAddv8b_rd(rd: U32, rn: U32): ((encVAddv8b(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVAddv8b_opcode(rd: U32, rn: U32): (encVAddv8b(rd, rn) & 0xFFFFFC00u32) == 0x0E31B800u32
+  proof by bv
+@noabort(strict)
+fun encVDupG(imm5: U32, rd: U32, rn: U32): U32 =
+  0x4E000C00u32 | ((imm5 & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVDupG_imm5(imm5: U32, rd: U32, rn: U32): ((encVDupG(imm5, rd, rn) >> 16u32) & 31u32) == (imm5 & 31u32)
+  proof by bv
+law encVDupG_rn(imm5: U32, rd: U32, rn: U32): ((encVDupG(imm5, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVDupG_rd(imm5: U32, rd: U32, rn: U32): ((encVDupG(imm5, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVDupG_opcode(imm5: U32, rd: U32, rn: U32): (encVDupG(imm5, rd, rn) & 0xFFE0FC00u32) == 0x4E000C00u32
+  proof by bv
+@noabort(strict)
+fun encVUmov(q: U32, imm5: U32, rd: U32, rn: U32): U32 =
+  0x0E003C00u32 | ((q & 1u32) << 30u32) | ((imm5 & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVUmov_q(q: U32, imm5: U32, rd: U32, rn: U32): ((encVUmov(q, imm5, rd, rn) >> 30u32) & 1u32) == (q & 1u32)
+  proof by bv
+law encVUmov_imm5(q: U32, imm5: U32, rd: U32, rn: U32): ((encVUmov(q, imm5, rd, rn) >> 16u32) & 31u32) == (imm5 & 31u32)
+  proof by bv
+law encVUmov_rn(q: U32, imm5: U32, rd: U32, rn: U32): ((encVUmov(q, imm5, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVUmov_rd(q: U32, imm5: U32, rd: U32, rn: U32): ((encVUmov(q, imm5, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVUmov_opcode(q: U32, imm5: U32, rd: U32, rn: U32): (encVUmov(q, imm5, rd, rn) & 0xBFE0FC00u32) == 0x0E003C00u32
+  proof by bv
+@noabort(strict)
+fun encVInsG(imm5: U32, rd: U32, rn: U32): U32 =
+  0x4E001C00u32 | ((imm5 & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVInsG_imm5(imm5: U32, rd: U32, rn: U32): ((encVInsG(imm5, rd, rn) >> 16u32) & 31u32) == (imm5 & 31u32)
+  proof by bv
+law encVInsG_rn(imm5: U32, rd: U32, rn: U32): ((encVInsG(imm5, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVInsG_rd(imm5: U32, rd: U32, rn: U32): ((encVInsG(imm5, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVInsG_opcode(imm5: U32, rd: U32, rn: U32): (encVInsG(imm5, rd, rn) & 0xFFE0FC00u32) == 0x4E001C00u32
+  proof by bv
+@noabort(strict)
+fun encVShl(immhb: U32, rd: U32, rn: U32): U32 =
+  0x4F005400u32 | ((immhb & 127u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVShl_immhb(immhb: U32, rd: U32, rn: U32): ((encVShl(immhb, rd, rn) >> 16u32) & 127u32) == (immhb & 127u32)
+  proof by bv
+law encVShl_rn(immhb: U32, rd: U32, rn: U32): ((encVShl(immhb, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVShl_rd(immhb: U32, rd: U32, rn: U32): ((encVShl(immhb, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVShl_opcode(immhb: U32, rd: U32, rn: U32): (encVShl(immhb, rd, rn) & 0xFF80FC00u32) == 0x4F005400u32
+  proof by bv
+@noabort(strict)
+fun encVUshr(immhb: U32, rd: U32, rn: U32): U32 =
+  0x6F000400u32 | ((immhb & 127u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVUshr_immhb(immhb: U32, rd: U32, rn: U32): ((encVUshr(immhb, rd, rn) >> 16u32) & 127u32) == (immhb & 127u32)
+  proof by bv
+law encVUshr_rn(immhb: U32, rd: U32, rn: U32): ((encVUshr(immhb, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVUshr_rd(immhb: U32, rd: U32, rn: U32): ((encVUshr(immhb, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVUshr_opcode(immhb: U32, rd: U32, rn: U32): (encVUshr(immhb, rd, rn) & 0xFF80FC00u32) == 0x6F000400u32
+  proof by bv
+@noabort(strict)
+fun encVSshr(immhb: U32, rd: U32, rn: U32): U32 =
+  0x4F000400u32 | ((immhb & 127u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVSshr_immhb(immhb: U32, rd: U32, rn: U32): ((encVSshr(immhb, rd, rn) >> 16u32) & 127u32) == (immhb & 127u32)
+  proof by bv
+law encVSshr_rn(immhb: U32, rd: U32, rn: U32): ((encVSshr(immhb, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVSshr_rd(immhb: U32, rd: U32, rn: U32): ((encVSshr(immhb, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVSshr_opcode(immhb: U32, rd: U32, rn: U32): (encVSshr(immhb, rd, rn) & 0xFF80FC00u32) == 0x4F000400u32
+  proof by bv
+@noabort(strict)
+fun encVSli(immhb: U32, rd: U32, rn: U32): U32 =
+  0x6F005400u32 | ((immhb & 127u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVSli_immhb(immhb: U32, rd: U32, rn: U32): ((encVSli(immhb, rd, rn) >> 16u32) & 127u32) == (immhb & 127u32)
+  proof by bv
+law encVSli_rn(immhb: U32, rd: U32, rn: U32): ((encVSli(immhb, rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVSli_rd(immhb: U32, rd: U32, rn: U32): ((encVSli(immhb, rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVSli_opcode(immhb: U32, rd: U32, rn: U32): (encVSli(immhb, rd, rn) & 0xFF80FC00u32) == 0x6F005400u32
+  proof by bv
+@noabort(strict)
+fun encVUshl(size: U32, rd: U32, rn: U32, rm: U32): U32 =
+  0x6E204400u32 | ((size & 3u32) << 22u32) | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVUshl_size(size: U32, rd: U32, rn: U32, rm: U32): ((encVUshl(size, rd, rn, rm) >> 22u32) & 3u32) == (size & 3u32)
+  proof by bv
+law encVUshl_rm(size: U32, rd: U32, rn: U32, rm: U32): ((encVUshl(size, rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVUshl_rn(size: U32, rd: U32, rn: U32, rm: U32): ((encVUshl(size, rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVUshl_rd(size: U32, rd: U32, rn: U32, rm: U32): ((encVUshl(size, rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVUshl_opcode(size: U32, rd: U32, rn: U32, rm: U32): (encVUshl(size, rd, rn, rm) & 0xFF20FC00u32) == 0x6E204400u32
+  proof by bv
+@noabort(strict)
+fun encVRev32_16(rd: U32, rn: U32): U32 =
+  0x6E600800u32 | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVRev32_16_rn(rd: U32, rn: U32): ((encVRev32_16(rd, rn) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVRev32_16_rd(rd: U32, rn: U32): ((encVRev32_16(rd, rn) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVRev32_16_opcode(rd: U32, rn: U32): (encVRev32_16(rd, rn) & 0xFFFFFC00u32) == 0x6E600800u32
+  proof by bv
+@noabort(strict)
+fun encVTbl1(rd: U32, rn: U32, rm: U32): U32 =
+  0x4E000000u32 | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+law encVTbl1_rm(rd: U32, rn: U32, rm: U32): ((encVTbl1(rd, rn, rm) >> 16u32) & 31u32) == (rm & 31u32)
+  proof by bv
+law encVTbl1_rn(rd: U32, rn: U32, rm: U32): ((encVTbl1(rd, rn, rm) >> 5u32) & 31u32) == (rn & 31u32)
+  proof by bv
+law encVTbl1_rd(rd: U32, rn: U32, rm: U32): ((encVTbl1(rd, rn, rm) >> 0u32) & 31u32) == (rd & 31u32)
+  proof by bv
+law encVTbl1_opcode(rd: U32, rn: U32, rm: U32): (encVTbl1(rd, rn, rm) & 0xFFE0FC00u32) == 0x4E000000u32
+  proof by bv
+
+// fixed instructions
+@noabort(strict)
+fun encRet(): U32 = 0xD65F03C0u32
+@noabort(strict)
+fun encNop(): U32 = 0xD503201Fu32
+
+// MOV Xd, Xm (ORR Xd, XZR, Xm)
+@noabort(strict)
+fun encMovReg(sf: U32, rd: U32, rm: U32): U32 = encOrrReg(sf, rd, 31u32, rm)
+law encMovReg_rd(sf: U32, rd: U32, rm: U32): (encMovReg(sf, rd, rm) & 31u32) == (rd & 31u32)
+  proof by bv
+law encMovReg_rn_zr(sf: U32, rd: U32, rm: U32): ((encMovReg(sf, rd, rm) >> 5u32) & 31u32) == 31u32
+  proof by bv
+
+// MOV Vd.16B, Vn.16B (ORR Vd, Vn, Vn)
+@noabort(strict)
+fun encVMov(rd: U32, rn: U32): U32 = encVOrr(rd, rn, rn)
+
+// CSET Wd/Xd, cond = CSINC Rd, ZR, ZR, invert(cond)
+@noabort(strict)
+fun encCset(sf: U32, rd: U32, cond: U32): U32 = encCsinc(sf, rd, 31u32, 31u32, cond ^ 1u32)
+law encCset_cond(sf: U32, rd: U32, cond: U32): ((encCset(sf, rd, cond) >> 12u32) & 15u32) == ((cond ^ 1u32) & 15u32)
+  proof by bv
+
+// ---- branch displacement helpers (byte offsets, multiples of 4) ----
+// imm26 / imm19 / imm14 fields of a signed byte displacement d (two's complement in U64)
+@noabort(strict)
+fun dispImm26(d: U64): U32 = ((d >> 2u64) & 0x3FFFFFFu64).truncU32()
+@noabort(strict)
+fun dispImm19(d: U64): U32 = ((d >> 2u64) & 0x7FFFFu64).truncU32()
+@noabort(strict)
+fun dispImm14(d: U64): U32 = ((d >> 2u64) & 0x3FFFu64).truncU32()
+
+// the displacement a B instruction encodes (sign-extended back): the inverse of dispImm26 on
+// word-aligned displacements within +-128 MiB
+@noabort(strict)
+fun decodeB26(insn: U32): U64 {
+  val f = (insn & 0x3FFFFFFu32).toU64()
+  val s = if ((f & 0x2000000u64) != 0u64) (f | 0xFFFFFFFFFC000000u64) else f
+  s << 2u64
+}
+law b26_roundtrip(d: U64):
+  (d & 3u64) != 0u64 || (d >= 0x8000000u64 && d < 0xFFFFFFFFF8000000u64) ||
+  decodeB26(encB(dispImm26(d))) == d
+  proof by bv
+
+@noabort(strict)
+fun decodeB19(insn: U32): U64 {
+  val f = ((insn >> 5u32) & 0x7FFFFu32).toU64()
+  val s = if ((f & 0x40000u64) != 0u64) (f | 0xFFFFFFFFFFF80000u64) else f
+  s << 2u64
+}
+law b19_roundtrip(d: U64, c: U32):
+  (d & 3u64) != 0u64 || (d >= 0x100000u64 && d < 0xFFFFFFFFFFF00000u64) ||
+  decodeB19(encBcond(dispImm19(d), c)) == d
+  proof by bv
+
+// ---- logical (bitmask) immediates ----
+// The (N, immr, imms) encoding of a 64-bit (sf = 1) or 32-bit bitmask immediate, packed as
+// N << 12 | immr << 6 | imms, or 0xFFFF when v is not encodable. The pattern is a rotated run of
+// ones replicated with an element size of 2, 4, .., 64 bits.
+@noabort(strict)
+fun rotr64(x: U64, r: U64): U64 = if ((r & 63u64) == 0u64) x else ((x >> (r & 63u64)) | (x << (64u64 - (r & 63u64))))
+
+partial fun bitmaskImm(v0: U64, is64: Bool): U32 {
+  val v = if (is64) v0 else ((v0 & 0xFFFFFFFFu64) | (v0 << 32u64))
+  if (v == 0u64 || v == 0xFFFFFFFFFFFFFFFFu64) { return 0xFFFFu32 }
+  // the element size: the smallest power of two that v is periodic with
+  var size = 64u64
+  while (size > 2u64) {
+    val half = size / 2u64
+    val mask = (1u64 << half) - 1u64
+    if ((v & mask) != ((v >> half) & mask)) { break }
+    size = half
+  }
+  if (!is64 && size == 64u64) { return 0xFFFFu32 }
+  val emask = if (size == 64u64) 0xFFFFFFFFFFFFFFFFu64 else ((1u64 << size) - 1u64)
+  val e = v & emask
+  // rotate the element so that it is a run of ones starting at bit 0
+  var ones = 0u64
+  var t = e
+  while ((t & 1u64) == 1u64) {
+    ones = ones + 1u64
+    t = t >> 1u64
+  }
+  // find rotation r with rotr(e, r) == run of `cnt` low ones
+  var cnt = 0u64
+  for (b in 0u64 until size) {
+    if (((e >> b) & 1u64) == 1u64) { cnt = cnt + 1u64 }
+  }
+  val run = if (cnt == 64u64) 0xFFFFFFFFFFFFFFFFu64 else ((1u64 << cnt) - 1u64)
+  for (r in 0u64 until size) {
+    // rotate right within the element
+    val rot = if (r == 0u64) e else (((e >> r) | (e << (size - r))) & emask)
+    if (rot == run) {
+      // immr = rotation that maps the run back to e: rotate right by (size - r) % size
+      val immr = (size - r) % size
+      val nbit = if (size == 64u64) 1u64 else 0u64
+      // imms: high bits encode the element size (ones pattern), low bits cnt - 1
+      val szbits = (0x7Fu64 & ~((size * 2u64) - 1u64)) & 0x3Fu64
+      val imms = szbits | (cnt - 1u64)
+      return ((nbit << 12u64) | (immr << 6u64) | imms).truncU32()
+    }
+  }
+  0xFFFFu32
+}

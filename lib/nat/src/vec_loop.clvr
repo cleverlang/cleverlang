@@ -1,0 +1,743 @@
+package nat
+
+// =============================================================================================
+// Loop vectorizer. A canonical counted loop {header, body} (see opt_bce) whose body is
+//   contiguous loads / stores  a[i]  (base invariant, stride = element size),
+//   element-wise operations of one lane type, invariant operands (splats), and
+//   reductions  r = r op x  (op in add, xor, or, and, umin, umax: reassociable integer ops),
+// becomes  pre -> [vector loop, VF lanes x UF interleaved copies] -> exit block (horizontal
+// reduction) -> the original scalar loop, which finishes the remaining iterations.
+// Float reductions are never vectorized (reassociation would change results); float
+// element-wise operations are (lane results are bit-identical to scalar ones).
+// Dependences: a store and a load / store whose addresses may alias must be the same access
+// a[i] (an in-place update), otherwise the loop is left alone.
+// =============================================================================================
+
+const VC_SCALAR: U8 = 1u8   // the IV, its increment, address arithmetic (stays scalar)
+const VC_VECTOR: U8 = 2u8   // computed per lane
+const VC_RED: U8 = 3u8      // a reduction update
+const VC_INV: U8 = 4u8      // defined outside the loop
+
+data Vz(
+  val cls: Buf<U8>,          // per instruction (local number, M.li)
+  val vmap: Buf<U32>,        // per (instruction, copy u): its vector value  [id * 4 + u]
+  val splat: Buf<U32>,       // invariant -> its splat
+  val accPhi: Buf<U32>,      // per reduction: the scalar phi, op, update, init
+  val accOp: Buf<U8>,
+  val accUpd: Buf<U32>,
+  val accInit: Buf<U32>
+)
+
+partial fun newVz(n: U64): Vz {
+  var vm = Buf<U32>()
+  for (k in 0u64 until n * 4u64) { vm.push(NONE) }
+  var sp = Buf<U32>()
+  for (k in 0u64 until n) { sp.push(NONE) }
+  Vz(Buf<U8>.zeros(n), vm, sp, Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>())
+}
+
+partial fun redOpOk(op: U8): Bool = op == O_ADD || op == O_XOR || op == O_OR || op == O_AND || op == O_UMIN || op == O_UMAX
+
+// lane-wise operations the targets implement for vector type vt
+partial fun M.vecOpOk(&this, op: U8, lt: U8, bconst: Bool): Bool {
+  val bits = tyBits(lt)
+  if (isFltTy(lt)) { return op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_FMIN || op == O_FMAX }
+  if (op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR) { return true }
+  if (op == O_MUL) { return bits <= 32u64 && (bits != 8u64 || this.regs[R_TARGET] != 1u64) }
+  if (op == O_UMIN || op == O_UMAX) { return bits <= 32u64 }
+  if (op == O_SHL || op == O_LSHR || op == O_ROTL || op == O_ROTR) { return bconst }
+  false
+}
+
+// is `addr` the address of element i of an invariant base: base + (i << k) / base + i * esz /
+// base + i (esz = 1), with i the IV or zext(IV)? Returns the base (or NONE)
+partial fun M.strideBase(&this, addr: U32, ivp: U32, esz: U64, inL: &Buf<U8>): U32 {
+  val ai = addr.toU64()
+  if (this.iOp[ai] != O_ADD || this.iTy[ai] != T_I64) { return NONE }
+  var base = this.iA[ai]
+  var idx = this.iB[ai]
+  // index on either side
+  if (!this.isIvIndex(idx, ivp, esz)) {
+    val t = base
+    base = idx
+    idx = t
+  }
+  if (!this.isIvIndex(idx, ivp, esz)) { return NONE }
+  val bb = this.iBlk[base.toU64()]
+  if (bb != NONE && inL[this.lb(bb.toU64())] == 1u8) { return NONE }
+  base
+}
+
+partial fun M.isIvIndex(&this, v: U32, ivp: U32, esz: U64): Bool {
+  val vi = v.toU64()
+  var x = v
+  var scale = 1u64
+  if (this.iOp[vi] == O_SHL && this.isC(this.iB[vi])) {
+    scale = 1u64 << this.cv(this.iB[vi])
+    x = this.iA[vi]
+  } else if (this.iOp[vi] == O_MUL && this.isC(this.iB[vi])) {
+    scale = this.cv(this.iB[vi])
+    x = this.iA[vi]
+  }
+  if (scale != esz) { return false }
+  if (x == ivp) { return true }
+  if (this.iOp[x.toU64()] == O_ZEXT && this.iA[x.toU64()] == ivp) { return true }
+  // (invariant + i): a row offset plus the IV (the invariant is checked by the caller's class)
+  val xi = x.toU64()
+  this.iOp[xi] == O_ADD && this.iTy[xi] == T_I64 && (this.iA[xi] == ivp || this.iB[xi] == ivp)
+}
+
+partial fun M.vectorizeLoops(&mut this, f: U32): U64 {
+  if (this.isRtFn(f)) { return 0u64 }
+  var count = 0u64
+  var again = true
+  var guard = 0u64
+  while (again && guard < 16u64) {
+    again = false
+    guard = guard + 1u64
+    var c = newCfg()
+    this.computeCfg(f, c)
+    var lp = newLoops()
+    this.findLoops(f, c, lp)
+    var l = lp.header.len
+    while (l > 0u64 && !again) {
+      l = l - 1u64
+      var iv = newIv()
+      if (lp.bodyCnt[l] == 2u32 && this.findIV(c, lp, l.truncU32(), iv) && iv.v[IV_LATCH] == iv.v[IV_BODY] && this.bLoopHint[lp.header[l].toU64()] != 9u32) {
+        if (this.vectorizeLoop(f, c, lp, l.truncU32(), iv) || this.vectorizeCountByte(f, c, lp, l.truncU32(), iv)) {
+          count = count + 1u64
+          again = true
+        } else {
+          // remember the failure (no retry)
+          this.bLoopHint[lp.header[l].toU64()] = 9u32
+        }
+      }
+    }
+  }
+  this.regs[R_VECTORIZED] = this.regs[R_VECTORIZED] + count
+  count
+}
+
+partial fun M.vectorizeLoop(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: &Iv): Bool {
+  val h = lp.header[l.toU64()]
+  val b = iv.v[IV_BODY]
+  val pre = iv.v[IV_PRE]
+  val phi = iv.v[IV_PHI]
+  val next = iv.v[IV_NEXT]
+  val n = iv.v[IV_N]
+  if (iv.v[IV_SIGNED] == 1u32) { return false }
+  val nb = this.nLocB(f)
+  var inL = Buf<U8>.zeros(nb)
+  inL[this.lb(h.toU64())] = 1u8
+  inL[this.lb(b.toU64())] = 1u8
+  var vz = newVz(this.nLoc(f))
+  // 1. the header: phis, the compare, the branch
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_PHI) {
+      if (i != phi) {
+        // a reduction?
+        val pl = this.iX[ii]
+        if (this.listLen(pl) != 4u64) { return false }
+        var init = NONE
+        var upd = NONE
+        for (q in 0u64 until 2u64) {
+          if (this.listAt(pl, 2u64 * q) == pre) { init = this.listAt(pl, 2u64 * q + 1u64) } else { upd = this.listAt(pl, 2u64 * q + 1u64) }
+        }
+        if (init == NONE || upd == NONE) { return false }
+        val ui = upd.toU64()
+        if (this.iBlk[ui] != b || !redOpOk(this.iOp[ui]) || isFltTy(this.iTy[ui])) { return false }
+        if (this.iA[ui] != i && this.iB[ui] != i) { return false }
+        vz.accPhi.push(i)
+        vz.accOp.push(this.iOp[ui])
+        vz.accUpd.push(upd)
+        vz.accInit.push(init)
+        vz.cls[this.li(ui)] = VC_RED
+      }
+    } else if (i != iv.v[IV_CMP] && op != O_CBR) {
+      return false
+    }
+    i = this.iNext[ii]
+  }
+  // uses: reduction phis only by their update inside the loop; the IV only by address math,
+  // its increment and the compare
+  var uStart = Buf<U32>()
+  var uList = Buf<U32>()
+  this.users(f, uStart, uList)
+  // 2. the body: lane type and classes
+  var lt = T_VOID
+  var loads = Buf<U32>()
+  var stores = Buf<U32>()
+  i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_BR) {
+      i = this.iNext[ii]
+    } else {
+      if (i == next) {
+        vz.cls[this.li(ii)] = VC_SCALAR
+      } else if (vz.cls[this.li(ii)] == VC_RED) {
+        // checked below with the operands
+      } else if (op == O_LOAD || op == O_STORE) {
+        val t = if (op == O_LOAD) this.iTy[ii] else this.iTy[this.iA[ii].toU64()]
+        if (isVecTy(t) || t == T_I1) { return false }
+        if (lt == T_VOID) { lt = t }
+        if (t != lt) { return false }
+        val addr = if (op == O_LOAD) this.iA[ii] else this.iB[ii]
+        if (this.strideBase(addr, phi, tySize(t), inL) == NONE) { return false }
+        if (op == O_LOAD) { loads.push(i) } else { stores.push(i) }
+        vz.cls[this.li(ii)] = if (op == O_LOAD) VC_VECTOR else VC_SCALAR
+      } else if (this.isPure(i) && op != O_CONST) {
+        // address arithmetic (only feeds addresses) stays scalar; the rest is lane-wise
+        if (this.onlyAddressUse(i, uStart, uList)) {
+          vz.cls[this.li(ii)] = VC_SCALAR
+        } else {
+          val t = this.iTy[ii]
+          if (lt == T_VOID) { lt = t }
+          if (t != lt) { return false }
+          val bconst = this.iB[ii] != NONE && this.isC(this.iB[ii])
+          if (!this.vecOpOk(op, t, bconst)) { return false }
+          vz.cls[this.li(ii)] = VC_VECTOR
+        }
+      } else if (op == O_CONST) {
+        vz.cls[this.li(ii)] = VC_INV
+      } else {
+        return false
+      }
+      i = this.iNext[ii]
+    }
+  }
+  if (lt == T_VOID || vecOf(lt) == T_VOID) { return false }
+  // reductions: the lane type, the other operand lane-wise, the phi used only by its update
+  for (k in 0u64 until vz.accPhi.len) {
+    val u = vz.accUpd[k].toU64()
+    if (this.iTy[u] != lt) { return false }
+    val p = vz.accPhi[k].toU64()
+    for (q in uStart[this.li(p)].toU64() until uStart[this.li(p) + 1u64].toU64()) {
+      val us = uList[q]
+      if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 1u8 && us != vz.accUpd[k]) { return false }
+    }
+    for (q in uStart[this.li(u)].toU64() until uStart[this.li(u) + 1u64].toU64()) {
+      val us = uList[q]
+      if (us != NONE && us != vz.accPhi[k]) { return false }
+    }
+  }
+  // lane-wise values (loads included) must not be used outside the loop
+  for (q in 0u64 until loads.len) {
+    val li = loads[q].toU64()
+    for (r in uStart[this.li(li)].toU64() until uStart[this.li(li) + 1u64].toU64()) {
+      val us = uList[r]
+      if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 0u8) { return false }
+    }
+  }
+  // lane-wise values must not be used outside the loop, the IV only by scalar code
+  i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    if ((vz.cls[this.li(ii)] == VC_VECTOR && this.iOp[ii] != O_LOAD) || this.iOp[ii] == O_STORE) {
+      if (this.iOp[ii] != O_STORE) {
+        for (q in uStart[this.li(ii)].toU64() until uStart[this.li(ii) + 1u64].toU64()) {
+          val us = uList[q]
+          if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 0u8) { return false }
+        }
+      }
+      // operands: lane-wise, invariant, or a reduction phi (only for updates)
+      val ops = this.operands(i)
+      for (q in 0u64 until ops.len) {
+        if (!(this.iOp[ii] == O_STORE && q == 1u64)) {
+          val o = ops[q]
+          val ob = this.iBlk[o.toU64()]
+          val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8
+          if (inside && vz.cls[this.li(o.toU64())] != VC_VECTOR && !this.isC(o)) { return false }
+          if (o == phi) { return false }
+        }
+      }
+    }
+    i = this.iNext[ii]
+  }
+  for (q in uStart[this.li(phi.toU64())].toU64() until uStart[this.li(phi.toU64()) + 1u64].toU64()) {
+    val us = uList[q]
+    if (us != NONE && this.iBlk[us.toU64()] != NONE && inL[this.lb(this.iBlk[us.toU64()].toU64())] == 1u8) {
+      val uo = us.toU64()
+      if (!(vz.cls[this.li(uo)] == VC_SCALAR || us == iv.v[IV_CMP])) { return false }
+    }
+  }
+  // 3. dependences
+  for (s in 0u64 until stores.len) {
+    val si = stores[s].toU64()
+    val sa = this.iB[si]
+    for (q in 0u64 until loads.len) {
+      val li = loads[q].toU64()
+      val la = this.iA[li]
+      if (this.mayAlias(f, sa, la) && !(la == sa && this.iImm[li] == this.iImm[si])) { return false }
+    }
+    for (q in 0u64 until stores.len) {
+      if (q != s) {
+        val qa = this.iB[stores[q].toU64()]
+        if (this.mayAlias(f, sa, qa) && !(qa == sa && this.iImm[stores[q].toU64()] == this.iImm[si])) { return false }
+      }
+    }
+  }
+  // 4. transform
+  val vt = vecOf(lt)
+  val vf = laneCount(vt)
+  val uf = 4u64
+  val ivt = this.iTy[phi.toU64()]
+  val esz = tySize(lt)
+  val term = this.bLast[pre.toU64()]
+  val vh = this.newBlock(f)
+  val vb = this.newBlock(f)
+  val vx = this.newBlock(f)
+  // build pointer IVs for every load / store address so the vector body does zero add/shl index math
+  var ptrAddrs = Buf<U32>()   // original scalar address instruction in b
+  var ptrInits = Buf<U32>()   // initial pointer value in pre: base + ((inv + start) * esz)
+  var ptrPhis = Buf<U32>()    // pointer phi in vh
+  var ptrIdx = Buf<U32>()     // for each addr inst in b -> index into ptrPhis (or NONE)
+  for (q in 0u64 until this.nLoc(f)) { ptrIdx.push(NONE) }
+  var allMem = Buf<U32>()
+  for (q in 0u64 until loads.len) { allMem.push(this.iA[loads[q].toU64()]) }
+  for (q in 0u64 until stores.len) { allMem.push(this.iB[stores[q].toU64()]) }
+  for (q in 0u64 until allMem.len) {
+    val ad = allMem[q]
+    if (ptrIdx[this.li(ad.toU64())] == NONE) {
+      val ai = ad.toU64()
+      var base = this.iA[ai]
+      var idx = this.iB[ai]
+      if (!this.isIvIndex(idx, phi, esz)) {
+        val t = base
+        base = idx
+        idx = t
+      }
+      var x = idx
+      val idxi = idx.toU64()
+      if ((this.iOp[idxi] == O_SHL || this.iOp[idxi] == O_MUL) && this.isC(this.iB[idxi])) { x = this.iA[idxi] }
+      var startEl = iv.v[IV_START]
+      if (this.iTy[startEl.toU64()] != T_I64) { startEl = this.before(term, O_ZEXT, T_I64, startEl, NONE, 0u64) }
+      val xi = x.toU64()
+      if (this.iOp[xi] == O_ADD && this.iTy[xi] == T_I64 && (this.iA[xi] == phi || this.iB[xi] == phi)) {
+        val inv = if (this.iA[xi] == phi) this.iB[xi] else this.iA[xi]
+        startEl = this.before(term, O_ADD, T_I64, inv, startEl, 0u64)
+      }
+      var startBytes = startEl
+      if (esz > 1u64) {
+        val sc = this.before(term, O_CONST, T_I64, NONE, NONE, log2u(esz))
+        startBytes = this.before(term, O_SHL, T_I64, startEl, sc, 0u64)
+      }
+      val p0 = this.before(term, O_ADD, T_I64, base, startBytes, 0u64)
+      ptrIdx[this.li(ad.toU64())] = ptrAddrs.len.truncU32()
+      ptrAddrs.push(ad)
+      ptrInits.push(p0)
+    }
+  }
+  // splats of invariant operands and constants (in the preheader; clone in-loop constants for SSA dom)
+  i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    if (vz.cls[this.li(ii)] == VC_VECTOR || vz.cls[this.li(ii)] == VC_RED || this.iOp[ii] == O_STORE) {
+      val ops = this.operands(i)
+      val shiftAmt = this.iOp[ii] == O_SHL || this.iOp[ii] == O_LSHR || this.iOp[ii] == O_ROTL || this.iOp[ii] == O_ROTR
+      for (q in 0u64 until ops.len) {
+        val o = ops[q]
+        val ob = this.iBlk[o.toU64()]
+        val inside = ob != NONE && inL[this.lb(ob.toU64())] == 1u8 && !this.isC(o)
+        if (!inside && !(shiftAmt && q == 1u64) && !(this.iOp[ii] == O_STORE && q == 1u64) && vz.splat[this.li(o.toU64())] == NONE &&
+            !(vz.cls[this.li(ii)] == VC_RED && this.isAccPhi(vz, o))) {
+          val src = if (this.isC(o) && ob != NONE && inL[this.lb(ob.toU64())] == 1u8) this.before(term, O_CONST, this.iTy[o.toU64()], NONE, NONE, this.iImm[o.toU64()]) else o
+          val sp = this.before(term, O_SPLAT, vt, src, NONE, 0u64)
+          vz.splat[this.li(o.toU64())] = sp
+        }
+      }
+    }
+    i = this.iNext[ii]
+  }
+  // accumulator identities
+  var accInit = Buf<U32>()
+  for (k in 0u64 until vz.accPhi.len) {
+    val op = vz.accOp[k]
+    val idv = if (op == O_AND || op == O_UMIN) tyMask(lt) else 0u64
+    val kc = this.before(term, O_CONST, lt, NONE, NONE, idv)
+    val sp = this.before(term, O_SPLAT, vt, kc, NONE, 0u64)
+    accInit.push(sp)
+  }
+  this.retarget(pre, h, vh)
+  // the vector trip bound, once in pre: nvec = start + ((n - start) & -(VF*UF)) when start < n, else start
+  val st0 = iv.v[IV_START]
+  val runs = this.before(term, O_ICMP, T_I1, st0, n, CC_ULT)
+  val span = this.before(term, O_SUB, ivt, n, st0, 0u64)
+  val msk = this.before(term, O_CONST, ivt, NONE, NONE, (0u64 -% (vf * uf)) & tyMask(ivt))
+  val whole = this.before(term, O_AND, ivt, span, msk, 0u64)
+  val endv = this.before(term, O_ADD, ivt, st0, whole, 0u64)
+  val nvec = this.mkInst(O_SELECT, ivt, runs, endv, st0, 0u64, 0u32)
+  this.insertBefore(term, nvec)
+  // pre-guard vh: skip vector body completely if st0 >= nvec (rotated bottom-tested loop)
+  val cc0 = this.emit(vh, O_ICMP, T_I1, st0, nvec, CC_ULT)
+  this.cbr(vh, cc0, vb, h)
+  // vector body phis (single-branch rotated loop)
+  var items = Buf<U32>()
+  items.push(vh)
+  items.push(st0)
+  items.push(vb)
+  items.push(NONE)
+  val vl = this.newList(items)
+  val vi = this.mkInst(O_PHI, ivt, NONE, NONE, NONE, 0u64, vl)
+  this.append(vb, vi)
+  var accPhis = Buf<U32>()
+  var accLast = Buf<U32>()
+  for (k in 0u64 until vz.accPhi.len) {
+    for (u in 0u64 until uf) {
+      var it2 = Buf<U32>()
+      it2.push(vh)
+      it2.push(accInit[k])
+      it2.push(vb)
+      it2.push(NONE)
+      val al = this.newList(it2)
+      val ap = this.mkInst(O_PHI, vt, NONE, NONE, NONE, 0u64, al)
+      this.append(vb, ap)
+      accPhis.push(ap)
+      accLast.push(NONE)
+    }
+  }
+  for (p in 0u64 until ptrInits.len) {
+    var itp = Buf<U32>()
+    itp.push(vh)
+    itp.push(ptrInits[p])
+    itp.push(vb)
+    itp.push(NONE)
+    val pl = this.newList(itp)
+    val pp = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, pl)
+    this.append(vb, pp)
+    ptrPhis.push(pp)
+  }
+  // vector body: instruction-major across uf copies (all 4 loads -> all 4 ops -> all 4 stores)
+  // so the OoO core fires all 4 NEON pipes in parallel with zero WAR/WAW register stalls
+  i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (vz.cls[this.li(ii)] == VC_VECTOR && op == O_LOAD) {
+      val ad = ptrPhis[ptrIdx[this.li(this.iA[ii].toU64())].toU64()]
+      for (u in 0u64 until uf) {
+        val ld = this.emit(vb, O_LOAD, vt, ad, NONE, this.iImm[ii] + u * vf * esz)
+        vz.vmap[this.li(ii) * 4u64 + u] = ld
+      }
+    } else if (vz.cls[this.li(ii)] == VC_VECTOR) {
+      for (u in 0u64 until uf) {
+        val a = this.vecOperand(vz, this.iA[ii], u, true, op)
+        val bb = if (this.iB[ii] == NONE) NONE else this.vecOperand(vz, this.iB[ii], u, false, op)
+        val r = this.emit(vb, op, vt, a, bb, this.iImm[ii])
+        vz.vmap[this.li(ii) * 4u64 + u] = r
+      }
+    } else if (op == O_STORE) {
+      val ad = ptrPhis[ptrIdx[this.li(this.iB[ii].toU64())].toU64()]
+      for (u in 0u64 until uf) {
+        val v = this.vecOperand(vz, this.iA[ii], u, true, op)
+        val st = this.mkInst(O_STORE, T_VOID, v, ad, NONE, this.iImm[ii] + u * vf * esz, 0u32)
+        this.append(vb, st)
+      }
+    } else if (vz.cls[this.li(ii)] == VC_RED) {
+      var k = 0u64
+      for (q in 0u64 until vz.accUpd.len) { if (vz.accUpd[q] == i) { k = q } }
+      val other = if (this.iA[ii] == vz.accPhi[k]) this.iB[ii] else this.iA[ii]
+      for (u in 0u64 until uf) {
+        val ap = accPhis[k * uf + u]
+        val ov = this.vecOperand(vz, other, u, false, op)
+        val r = this.emit(vb, op, vt, ap, ov, 0u64)
+        vz.vmap[this.li(ii) * 4u64 + u] = r
+        accLast[k * uf + u] = r
+        val pl = this.iX[ap.toU64()]
+        this.lst[pl.toU64() + 4u64] = r
+      }
+    }
+    i = this.iNext[ii]
+  }
+  val pStep = this.emit(vb, O_CONST, T_I64, NONE, NONE, vf * uf * esz)
+  for (p in 0u64 until ptrPhis.len) {
+    val pp = ptrPhis[p]
+    val p2 = this.emit(vb, O_ADD, T_I64, pp, pStep, 0u64)
+    val pl = this.iX[pp.toU64()]
+    this.lst[pl.toU64() + 4u64] = p2
+  }
+  val stepB = this.emit(vb, O_CONST, ivt, NONE, NONE, vf * uf)
+  val vi2 = this.emit(vb, O_ADD, ivt, vi, stepB, 0u64)
+  this.lst[vl.toU64() + 4u64] = vi2
+  val cc = this.emit(vb, O_ICMP, T_I1, vi2, nvec, CC_ULT)
+  this.cbr(vb, cc, vb, vx)
+  // vector exit: combine the copies, reduce, join the scalar loop
+  var finals = Buf<U32>()
+  for (k in 0u64 until vz.accPhi.len) {
+    val op = vz.accOp[k]
+    var acc = accLast[k * uf]
+    for (u in 1u64 until uf) { acc = this.emit(vx, op, vt, acc, accLast[k * uf + u], 0u64) }
+    var s = NONE
+    if (op == O_ADD) { s = this.emit(vx, O_REDADD, lt, acc, NONE, 0u64) }
+    else if (op == O_XOR) { s = this.emit(vx, O_REDXOR, lt, acc, NONE, 0u64) }
+    else {
+      s = this.emit(vx, O_EXTRACT, lt, acc, NONE, 0u64)
+      for (q in 1u64 until vf) {
+        val e = this.emit(vx, O_EXTRACT, lt, acc, NONE, q)
+        s = this.emit(vx, op, lt, s, e, 0u64)
+      }
+    }
+    val fin = this.emit(vx, op, lt, vz.accInit[k], s, 0u64)
+    finals.push(fin)
+  }
+  this.br(vx, h)
+  // the scalar loop now starts from vh (0 vector iters) or vx (after vector loop)
+  var j = this.bFirst[h.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val pl = this.iX[j.toU64()]
+    var nitems = Buf<U32>()
+    for (q in 0u64 until this.listLen(pl) / 2u64) {
+      val pb = this.listAt(pl, 2u64 * q)
+      val pv = this.listAt(pl, 2u64 * q + 1u64)
+      if (pb == pre) {
+        nitems.push(vh)
+        nitems.push(pv)
+        nitems.push(vx)
+        var fv = pv
+        if (j == phi) { fv = vi2 }
+        for (k in 0u64 until vz.accPhi.len) { if (vz.accPhi[k] == j) { fv = finals[k] } }
+        nitems.push(fv)
+      } else {
+        nitems.push(pb)
+        nitems.push(pv)
+      }
+    }
+    val nl = this.newList(nitems)
+    this.iX[j.toU64()] = nl
+    j = this.iNext[j.toU64()]
+  }
+  // the scalar remainder runs at most VF * UF - 1 iterations: never vectorize it again
+  this.bLoopHint[h.toU64()] = 9u32
+  this.bLoopHint[vh.toU64()] = 9u32
+  this.bLoopHint[vb.toU64()] = 9u32
+  true
+}
+
+// Vectorize byte-match count loop: for (i in start until n) { if (a[i] == key) acc += 1 }
+// Uses 2-level chunked NEON cmeq.16b + sub.16b (15 * 64 = 960 bytes/chunk -> <= 240/acc, no u8 overflow).
+partial fun M.vectorizeCountByte(&mut this, f: U32, c: &Cfg, lp: &Loops, l: U32, iv: &Iv): Bool {
+  val h = lp.header[l.toU64()]
+  val b = iv.v[IV_BODY]
+  val pre = iv.v[IV_PRE]
+  val phi = iv.v[IV_PHI]
+  val next = iv.v[IV_NEXT]
+  val n = iv.v[IV_N]
+  val st0 = iv.v[IV_START]
+  if (iv.v[IV_SIGNED] == 1u32 || this.iTy[phi.toU64()] != T_I64) { return false }
+  val nb = this.nLocB(f)
+  var inL = Buf<U8>.zeros(nb)
+  inL[this.lb(h.toU64())] = 1u8
+  inL[this.lb(b.toU64())] = 1u8
+  // header must have phi + exactly 1 I64 counter phi
+  var accPhi = NONE
+  var accInit = NONE
+  var accUpd = NONE
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_PHI) {
+      if (i != phi) {
+        if (accPhi != NONE || this.iTy[ii] != T_I64) { return false }
+        val pl = this.iX[ii]
+        if (this.listLen(pl) != 4u64) { return false }
+        for (q in 0u64 until 2u64) {
+          if (this.listAt(pl, 2u64 * q) == pre) { accInit = this.listAt(pl, 2u64 * q + 1u64) }
+          else { accUpd = this.listAt(pl, 2u64 * q + 1u64) }
+        }
+        accPhi = i
+      }
+    } else if (i != iv.v[IV_CMP] && op != O_CBR) {
+      return false
+    }
+    i = this.iNext[ii]
+  }
+  if (accPhi == NONE || accInit == NONE || accUpd == NONE) { return false }
+  // accUpd must be select(cmp, acc + 1, acc) with cmp = icmp eq (load i8 base+iv), key
+  val ui = accUpd.toU64()
+  if (this.iBlk[ui] != b || this.iOp[ui] != O_SELECT) { return false }
+  val cmp = this.iA[ui]
+  val sb = this.iB[ui]
+  val sc = this.iC[ui]
+  if (sc != accPhi) { return false }
+  val sbi = sb.toU64()
+  if (this.iOp[sbi] != O_ADD || this.iA[sbi] != accPhi || !this.isC(this.iB[sbi]) || this.cv(this.iB[sbi]) != 1u64) { return false }
+  val ci = cmp.toU64()
+  if (this.iOp[ci] != O_ICMP || this.iImm[ci] != CC_EQ) { return false }
+  var ld = this.iA[ci]
+  var key = this.iB[ci]
+  if (this.iOp[ld.toU64()] != O_LOAD) {
+    val tmp = ld
+    ld = key
+    key = tmp
+  }
+  val ldi = ld.toU64()
+  if (this.iOp[ldi] != O_LOAD || this.iBlk[ldi] != b || this.iTy[ldi] != T_I8 || this.iImm[ldi] != 0u64) { return false }
+  val kb = this.iBlk[key.toU64()]
+  if (kb != NONE && inL[this.lb(kb.toU64())] == 1u8 && !this.isC(key)) { return false }
+  val base = this.strideBase(this.iA[ldi], phi, 1u64, inL)
+  if (base == NONE) { return false }
+  // body must contain no side effects (stores, calls, traps)
+  var bi = this.bFirst[b.toU64()]
+  while (bi != NONE) {
+    val op = this.iOp[bi.toU64()]
+    if (op != O_BR && op != O_LOAD && !this.isPure(bi)) { return false }
+    bi = this.iNext[bi.toU64()]
+  }
+  // transform: pre -> vg -> och -> ib (15 x 64B = 960B) -> ocx -> (och | h)
+  val term = this.bLast[pre.toU64()]
+  val vg = this.newBlock(f)
+  val och = this.newBlock(f)
+  val ib = this.newBlock(f)
+  val ocx = this.newBlock(f)
+  val vt8 = vecOf(T_I8)
+  val vKey = this.before(term, O_SPLAT, vt8, key, NONE, 0u64)
+  val z8 = this.before(term, O_CONST, T_I8, NONE, NONE, 0u64)
+  val vZero = this.before(term, O_SPLAT, vt8, z8, NONE, 0u64)
+  val base0 = this.before(term, O_ADD, T_I64, base, st0, 0u64)
+  val c960 = this.before(term, O_CONST, T_I64, NONE, NONE, 960u64)
+  val c64 = this.before(term, O_CONST, T_I64, NONE, NONE, 64u64)
+  val c1 = this.before(term, O_CONST, T_I64, NONE, NONE, 1u64)
+  val c0 = this.before(term, O_CONST, T_I64, NONE, NONE, 0u64)
+  val c15 = this.before(term, O_CONST, T_I64, NONE, NONE, 15u64)
+  this.retarget(pre, h, vg)
+  // vg: guard st0 < n && (n - st0) >= 960
+  val g1 = this.emit(vg, O_ICMP, T_I1, st0, n, CC_ULT)
+  val sp0 = this.emit(vg, O_SUB, T_I64, n, st0, 0u64)
+  val g2 = this.emit(vg, O_ICMP, T_I1, sp0, c960, CC_UGE)
+  val gok = this.emit(vg, O_AND, T_I1, g1, g2, 0u64)
+  this.cbr(vg, gok, och, h)
+  // och: outer chunk header phis
+  var ovL = Buf<U32>(); ovL.push(vg); ovL.push(st0); ovL.push(ocx); ovL.push(NONE)
+  val oviL = this.newList(ovL)
+  val ovi = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, oviL)
+  this.append(och, ovi)
+  var opL = Buf<U32>(); opL.push(vg); opL.push(base0); opL.push(ocx); opL.push(NONE)
+  val optrL = this.newList(opL)
+  val optr = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, optrL)
+  this.append(och, optr)
+  var oaL = Buf<U32>(); oaL.push(vg); oaL.push(accInit); oaL.push(ocx); oaL.push(NONE)
+  val oaccL = this.newList(oaL)
+  val oacc = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, oaccL)
+  this.append(och, oacc)
+  this.br(och, ib)
+  // ib: inner rotated loop (15 iterations * 64 bytes = 960 bytes, 4 NEON accumulators)
+  var ikL = Buf<U32>(); ikL.push(och); ikL.push(c0); ikL.push(ib); ikL.push(NONE)
+  val ikList = this.newList(ikL)
+  val ik = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, ikList)
+  this.append(ib, ik)
+  var ipL = Buf<U32>(); ipL.push(och); ipL.push(optr); ipL.push(ib); ipL.push(NONE)
+  val ipList = this.newList(ipL)
+  val ip = this.mkInst(O_PHI, T_I64, NONE, NONE, NONE, 0u64, ipList)
+  this.append(ib, ip)
+  var aPhis = Buf<U32>()
+  var aNexts = Buf<U32>()
+  for (u in 0u64 until 4u64) {
+    var aL = Buf<U32>(); aL.push(och); aL.push(vZero); aL.push(ib); aL.push(NONE)
+    val al = this.newList(aL)
+    val ap = this.mkInst(O_PHI, vt8, NONE, NONE, NONE, 0u64, al)
+    this.append(ib, ap)
+    aPhis.push(ap)
+  }
+  for (u in 0u64 until 4u64) {
+    val vl2 = this.emit(ib, O_LOAD, vt8, ip, NONE, u * 16u64)
+    val eq = this.emit(ib, O_VCMPEQ, vt8, vl2, vKey, 0u64)
+    val an = this.emit(ib, O_SUB, vt8, aPhis[u], eq, 0u64)
+    val al = this.iX[aPhis[u].toU64()]
+    this.lst[al.toU64() + 4u64] = an
+    aNexts.push(an)
+  }
+  val ip2 = this.emit(ib, O_ADD, T_I64, ip, c64, 0u64)
+  this.lst[ipList.toU64() + 4u64] = ip2
+  val ik2 = this.emit(ib, O_ADD, T_I64, ik, c1, 0u64)
+  this.lst[ikList.toU64() + 4u64] = ik2
+  val icc = this.emit(ib, O_ICMP, T_I1, ik2, c15, CC_ULT)
+  this.cbr(ib, icc, ib, ocx)
+  // ocx: horizontal sum of each accumulator (<= 240 each, exact in u8!) into 64-bit oacc
+  var curAcc = oacc
+  for (u in 0u64 until 4u64) {
+    val s8 = this.emit(ocx, O_REDADD, T_I8, aNexts[u], NONE, 0u64)
+    val s64 = this.emit(ocx, O_ZEXT, T_I64, s8, NONE, 0u64)
+    curAcc = this.emit(ocx, O_ADD, T_I64, curAcc, s64, 0u64)
+  }
+  val ovi2 = this.emit(ocx, O_ADD, T_I64, ovi, c960, 0u64)
+  this.lst[oviL.toU64() + 4u64] = ovi2
+  this.lst[optrL.toU64() + 4u64] = ip2
+  this.lst[oaccL.toU64() + 4u64] = curAcc
+  val left = this.emit(ocx, O_SUB, T_I64, n, ovi2, 0u64)
+  val more = this.emit(ocx, O_ICMP, T_I1, left, c960, CC_UGE)
+  this.cbr(ocx, more, och, h)
+  // rewire scalar remainder loop h phis to receive from vg (skipped) or ocx (finished chunks)
+  var j = this.bFirst[h.toU64()]
+  while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
+    val pl = this.iX[j.toU64()]
+    var nitems = Buf<U32>()
+    for (q in 0u64 until this.listLen(pl) / 2u64) {
+      val pb = this.listAt(pl, 2u64 * q)
+      val pv = this.listAt(pl, 2u64 * q + 1u64)
+      if (pb == pre) {
+        nitems.push(vg)
+        nitems.push(pv)
+        nitems.push(ocx)
+        nitems.push(if (j == phi) ovi2 else if (j == accPhi) curAcc else pv)
+      } else {
+        nitems.push(pb)
+        nitems.push(pv)
+      }
+    }
+    val nl = this.newList(nitems)
+    this.iX[j.toU64()] = nl
+    j = this.iNext[j.toU64()]
+  }
+  this.bLoopHint[h.toU64()] = 9u32
+  this.bLoopHint[och.toU64()] = 9u32
+  this.bLoopHint[ib.toU64()] = 9u32
+  true
+}
+
+partial fun M.isAccPhi(&this, vz: &Vz, v: U32): Bool {
+  for (k in 0u64 until vz.accPhi.len) { if (vz.accPhi[k] == v) { return true } }
+  false
+}
+
+// the vector value of scalar operand v in copy u
+partial fun M.vecOperand(&this, vz: &Vz, v: U32, u: U64, first: Bool, op: U8): U32 {
+  val vi = v.toU64()
+  if (vz.vmap[this.li(vi) * 4u64 + u] != NONE) { return vz.vmap[this.li(vi) * 4u64 + u] }
+  if ((op == O_SHL || op == O_LSHR || op == O_ROTL || op == O_ROTR) && !first) { return v }
+  if (vz.splat[this.li(vi)] != NONE) { return vz.splat[this.li(vi)] }
+  v
+}
+
+// clone scalar instruction i into block b with operands through amap
+partial fun M.cloneWith(&mut this, b: U32, i: U32, amap: &Buf<U32>): U32 {
+  val ii = i.toU64()
+  var a = this.iA[ii]
+  var bb = this.iB[ii]
+  if (a != NONE && amap[a.toU64()] != NONE) { a = amap[a.toU64()] }
+  if (bb != NONE && amap[bb.toU64()] != NONE) { bb = amap[bb.toU64()] }
+  this.emit(b, this.iOp[ii], this.iTy[ii], a, bb, this.iImm[ii])
+}
+
+// is i used only as (part of) a load / store address?
+partial fun M.onlyAddressUse(&this, i: U32, uStart: &Buf<U32>, uList: &Buf<U32>): Bool {
+  val ii = i.toU64()
+  var any = false
+  for (q in uStart[this.li(ii)].toU64() until uStart[this.li(ii) + 1u64].toU64()) {
+    val u = uList[q]
+    if (u != NONE && this.iBlk[u.toU64()] != NONE) {
+      any = true
+      val uo = u.toU64()
+      val op = this.iOp[uo]
+      if (op == O_LOAD && this.iA[uo] == i) { }
+      else if (op == O_STORE && this.iB[uo] == i && this.iA[uo] != i) { }
+      else if ((op == O_ADD || op == O_SHL || op == O_MUL || op == O_ZEXT) && this.iTy[uo] == T_I64 && this.onlyAddressUse(u, uStart, uList)) { }
+      else { return false }
+    }
+  }
+  any
+}
