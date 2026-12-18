@@ -1,0 +1,137 @@
+package clever_wasm
+
+// Pure `@noabort(strict)` ARM64/x86_64 encoder bridge for standalone `lib/ssa/`.
+// Zero C, zero unsafe — mirrors `lib/isa/` bit-exact encoding primitives.
+
+const JR_SP: U64               = 31u64
+const JCTX_VMWORDS: U64        = 128u64
+const JCTX_XARGS: U64          = 512u64
+const JIT_CSTACK_CAP: U64      = 1024u64
+const JIT_VSTACK_CAP: U64      = 16384u64
+const JIT_MAX_DEPTH: U64       = 256u64
+const JIT_MAX_CODE_WORDS: U64  = 0x0400_0000u64
+const WASM_PAGE_SIZE: U64      = 65536u64
+const XJIT_MAX_CODE_BYTES: U64 = 0x0800_0000u64
+const JO_BIC_R: U64            = 0x0A20_0000u64
+const JO_ORN_R: U64            = 0x2A20_0000u64
+
+const JO_LDR_X: U64      = 0xF940_0000u64
+const JO_STR_X: U64      = 0xF900_0000u64
+const JO_LDR_W: U64      = 0xB940_0000u64
+const JO_STR_W: U64      = 0xB900_0000u64
+const JO_LDRX_R: U64     = 0xF860_6800u64
+const JO_STRX_R: U64     = 0xF820_6800u64
+const JO_LDRW_R: U64     = 0xB860_6800u64
+const JO_STRW_R: U64     = 0xB820_6800u64
+const JO_LDRB_R: U64     = 0x3860_6800u64
+const JO_STRB_R: U64     = 0x3820_6800u64
+const JO_LDRH_R: U64     = 0x7860_6800u64
+const JO_STRH_R: U64     = 0x7820_6800u64
+const JO_LDRSBW_R: U64   = 0x38E0_6800u64
+const JO_LDRSBX_R: U64   = 0x38A0_6800u64
+const JO_LDRSHW_R: U64   = 0x78E0_6800u64
+const JO_LDRSHX_R: U64   = 0x78A0_6800u64
+const JO_LDRSW_R: U64    = 0xB8A0_6800u64
+const JO_BCOND: U64      = 0x5400_0000u64
+const JO_CBZ: U64        = 0x3400_0000u64
+const JO_CBNZ: U64       = 0x3500_0000u64
+const JO_BR: U64         = 0xD61F_0000u64
+const JO_BLR: U64        = 0xD63F_0000u64
+const JO_RET: U64        = 0xD65F_03C0u64
+const JO_ADR: U64        = 0x1000_0000u64
+
+@noabort(strict)
+inline fun jitSf(is64: Bool): U64 = if (is64) { 0x8000_0000u64 } else { 0u64 }
+
+@noabort(strict)
+inline fun jitRotlLsb(sh: U64, size: U64): U64 = (size -% sh) & (size -% 1u64)
+
+@noabort(strict)
+inline fun jitLoadOpc(op: U64): U64 =
+  if (op == 0x28u64 || op == 0x2Au64 || op == 0x35u64) { JO_LDRW_R }
+  else if (op == 0x29u64 || op == 0x2Bu64) { JO_LDRX_R }
+  else if (op == 0x2Cu64) { JO_LDRSBW_R }
+  else if (op == 0x2Du64 || op == 0x31u64) { JO_LDRB_R }
+  else if (op == 0x2Eu64) { JO_LDRSHW_R }
+  else if (op == 0x2Fu64 || op == 0x33u64) { JO_LDRH_R }
+  else if (op == 0x30u64) { JO_LDRSBX_R }
+  else if (op == 0x32u64) { JO_LDRSHX_R }
+  else { JO_LDRSW_R }
+
+@noabort(strict)
+inline fun jitStoreOpc(op: U64): U64 =
+  if (op == 0x37u64 || op == 0x39u64) { JO_STRX_R }
+  else if (op == 0x36u64 || op == 0x38u64 || op == 0x3Eu64) { JO_STRW_R }
+  else if (op == 0x3Bu64 || op == 0x3Du64) { JO_STRH_R }
+  else { JO_STRB_R }
+
+@noabort(strict)
+inline fun jitEncRRR(base: U64, is64: Bool, d: U64, n: U64, m: U64, shiftType: U64, amount: U64): U64 =
+  base | jitSf(is64) | ((shiftType & 3u64) << 22u64) | ((m & 31u64) << 16u64) |
+    ((amount & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncAddSubImm(base: U64, is64: Bool, d: U64, n: U64, imm12: U64, shift12: Bool): U64 =
+  base | jitSf(is64) | (if (shift12) { 0x40_0000u64 } else { 0u64 }) |
+    ((imm12 & 0xFFFu64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncMovWide(base: U64, is64: Bool, d: U64, imm16: U64, hw: U64): U64 =
+  base | jitSf(is64) | ((hw & 3u64) << 21u64) | ((imm16 & 0xFFFFu64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncDp1(base: U64, is64: Bool, d: U64, n: U64): U64 =
+  base | jitSf(is64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncDp2(base: U64, is64: Bool, d: U64, n: U64, m: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncDp3(base: U64, is64: Bool, d: U64, n: U64, m: U64, a: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((a & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncVec2(base: U64, d: U64, n: U64): U64 = base | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncVec3(base: U64, d: U64, n: U64, m: U64): U64 =
+  base | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncEor3(d: U64, n: U64, m: U64, a: U64): U64 = jitEncVec3(0xCE00_0000u64 | ((a & 31u64) << 10u64), d, n, m)
+
+@noabort(strict)
+inline fun jitEncBcax(d: U64, n: U64, m: U64, a: U64): U64 = jitEncVec3(0xCE20_0000u64 | ((a & 31u64) << 10u64), d, n, m)
+
+@noabort(strict)
+inline fun jitEncRax1(d: U64, n: U64, m: U64): U64 = jitEncVec3(0xCE60_8C00u64, d, n, m)
+
+@noabort(strict)
+inline fun jitEncLdStImm(base: U64, t: U64, n: U64, imm12: U64): U64 =
+  base | ((imm12 & 0xFFFu64) << 10u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+
+@noabort(strict)
+inline fun jitEncLdStReg(base: U64, t: U64, n: U64, m: U64): U64 =
+  base | ((m & 31u64) << 16u64) | ((n & 31u64) << 5u64) | (t & 31u64)
+
+@noabort(strict)
+inline fun jitEncPair(base: U64, t1: U64, t2: U64, n: U64, imm7: U64): U64 =
+  base | ((imm7 & 0x7Fu64) << 15u64) | ((t2 & 31u64) << 10u64) | ((n & 31u64) << 5u64) | (t1 & 31u64)
+
+@noabort(strict)
+inline fun jitEncBcond(cond: U64): U64 = JO_BCOND | (cond & 15u64)
+
+@noabort(strict)
+inline fun jitEncCbz(nonZero: Bool, is64: Bool, t: U64): U64 =
+  (if (nonZero) { JO_CBNZ } else { JO_CBZ }) | jitSf(is64) | (t & 31u64)
+
+@noabort(strict)
+inline fun jitEncBr(n: U64): U64 = JO_BR | ((n & 31u64) << 5u64)
+
+@noabort(strict)
+inline fun jitEncBlr(n: U64): U64 = JO_BLR | ((n & 31u64) << 5u64)
+
+@noabort(strict)
+inline fun jitEncAdr(d: U64, delta: U64): U64 =
+  JO_ADR | ((delta & 3u64) << 29u64) | (((delta >> 2u64) & 0x7FFFFu64) << 5u64) | (d & 31u64)
