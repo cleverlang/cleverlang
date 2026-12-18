@@ -1,5 +1,5 @@
 package nat
-import natenc.*
+import isa.*
 
 // =============================================================================================
 // x86-64 instruction selection: NatIR (SSA) -> MIR over virtual registers (shared allocator).
@@ -619,9 +619,15 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
       val z = this.xe(mf, X_LOCK_CAS, SH_DU, XR_RAX, ra, rc, NONE, 0u64, ww)
       this.xmov(mf, d, XR_RAX)
     } else {
+      // and / or / xor: rax = [a]; retry { t = rax; t op= b; lock cmpxchg [a], t }. The loop reads a,
+      // b and the scratch t on every retry, so all three are inputs of the loop instruction (t from a
+      // non-coalescable move) and rax is used and defined: the allocator keeps the four apart. As
+      // defs (SH_DEF2) b or t could share a register with rax or with each other.
       val tmp = mf.newVreg(0u8)
+      val z0 = this.xdef(mf, X_MOVNC, tmp, rb, 0u64, 0u64)
+      val z1 = this.xe(mf, X_LOAD, SH_DEF, XR_RAX, ra, NONE, NONE, 0u64, sizeLog(t))
       val opc = if (op == O_ATAND) 0x21u64 else if (op == O_ATOR) 0x09u64 else 0x31u64
-      val z = this.xe(mf, X_LOCK_RMW, SH_DEF2, XR_RAX, ra, rb, tmp, opc, ww)
+      val z = this.xe(mf, X_LOCK_RMW, SH_DU, XR_RAX, ra, rb, tmp, opc, ww)
       this.xmov(mf, d, XR_RAX)
     }
     return
