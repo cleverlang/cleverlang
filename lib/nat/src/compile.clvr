@@ -27,17 +27,31 @@ const PT_EMIT: U64 = 20u64
 const PT_IMAGE: U64 = 21u64
 const PT_COUNT: U64 = 22u64
 
+// The time source of the pass timers: the command line's monotonic Clock (for --time), or NoClock
+// in the in-memory entry (src/api.clvr), which holds no capability. Dispatch is static (each
+// caller gets its own copy of the pipeline), so the timers cost the CLI nothing new.
+trait NatTime {
+  fun natNow(&mut this): U64
+}
+impl NatTime for Clock {
+  fun natNow(&mut this): U64 = this.now()
+}
+data NoClock(val unused: U8)
+impl NatTime for NoClock {
+  fun natNow(&mut this): U64 = 0u64
+}
+
 // add the time since t to pass k; returns the current time
-partial fun tick(clk: &mut Clock, pt: &mut Buf<U64>, k: U64, t: U64): U64 {
-  val n = clk.now()
+partial fun <C: NatTime> tick(clk: &mut C, pt: &mut Buf<U64>, k: U64, t: U64): U64 {
+  val n = clk.natNow()
   pt[k] = pt[k] + (n - t)
   n
 }
 
 // the scalar optimizer on one function (passes selectable by mask for debugging)
-partial fun optimizeFn(m: &mut M, f: U32, loops: Bool, clk: &mut Clock, pt: &mut Buf<U64>) {
+partial fun <C: NatTime> optimizeFn(m: &mut M, f: U32, loops: Bool, clk: &mut C, pt: &mut Buf<U64>) {
   val pm = m.regs[R_PASSMASK]
-  var t = clk.now()
+  var t = clk.natNow()
   for (round in 0u64 until 2u64) {
     if ((pm & 1u64) != 0u64) { val a = m.sccp(f); if (!m.verifyFn(f, b"sccp")) { return } }
     t = tick(clk, pt, PT_SCCP, t)
@@ -83,7 +97,7 @@ partial fun optimizeFn(m: &mut M, f: U32, loops: Bool, clk: &mut Clock, pt: &mut
 }
 
 // SSA construction and the scalar optimizer for every defined function
-partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U64>) {
+partial fun <C: NatTime> optimizeModule(m: &mut M, opt: U64, clk: &mut C, pt: &mut Buf<U64>) {
   val nf = m.fName.len
   // the runtime's allocators and cold slow paths stay out-of-line: allocators return fresh objects
   // for alias analysis, and keeping slow paths out-of-line lets hot helpers (s32/s64/cow) inline cleanly
@@ -117,7 +131,7 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
   if (bmc != NONE) { m.fFlags[bmc.toU64()] = m.fFlags[bmc.toU64()] | FF_NOINLINE }
   val bmm = m.findFn(b"__rt_memmove")
   if (bmm != NONE) { m.fFlags[bmm.toU64()] = m.fFlags[bmm.toU64()] | FF_NOINLINE }
-  var t = clk.now()
+  var t = clk.natNow()
   for (f in 0u64 until nf) {
     if (m.fDefined[f] == 1u8) {
       val fu = f.truncU32()
@@ -140,7 +154,7 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
       if (m.regs[R_NERR] > 0u64) { return }
     }
   }
-  t = clk.now()
+  t = clk.natNow()
   if (opt >= 2u64 && (m.regs[R_PASSMASK] & 64u64) != 0u64) {
     m.inlineModule()
     if (!m.verifyModule(b"inline")) { return }
@@ -149,13 +163,13 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
   for (f in 0u64 until nf) {
     if (m.fDefined[f] == 1u8) {
       val fu = f.truncU32()
-      t = clk.now()
+      t = clk.natNow()
       if (opt >= 2u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { val s = m.sroa(fu); if (!m.verifyFn(fu, b"sroa")) { return } }
       t = tick(clk, pt, PT_SROA, t)
       optimizeFn(m, fu, opt >= 2u64, clk, pt)
       if (m.regs[R_NERR] > 0u64) { return }
       if (opt >= 2u64 && (m.regs[R_PASSMASK] & 512u64) != 0u64) {
-        t = clk.now()
+        t = clk.natNow()
         val un = m.unrollLoops(fu)
         if (!m.verifyFn(fu, b"unroll")) { return }
         t = tick(clk, pt, PT_UNROLL, t)
@@ -168,14 +182,14 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
         }
       }
       if (opt >= 2u64 && (m.regs[R_PASSMASK] & 256u64) != 0u64) {
-        t = clk.now()
+        t = clk.natNow()
         val v = m.vectorizeLoops(fu)
         if (!m.verifyFn(fu, b"vectorizeLoops")) { return }
         t = tick(clk, pt, PT_VEC, t)
         if (v > 0u64) { optimizeFn(m, fu, false, clk, pt); if (m.regs[R_NERR] > 0u64) { return } }
       }
       if (opt >= 2u64 && (m.regs[R_PASSMASK] & 1024u64) != 0u64) {
-        t = clk.now()
+        t = clk.natNow()
         val sv = m.slpVectorize(fu)
         if (!m.verifyFn(fu, b"slpVectorize")) { return }
         if (sv > 0u64) {
@@ -186,7 +200,7 @@ partial fun optimizeModule(m: &mut M, opt: U64, clk: &mut Clock, pt: &mut Buf<U6
         t = tick(clk, pt, PT_SLP, t)
       }
       if (opt >= 2u64) {
-        t = clk.now()
+        t = clk.natNow()
         val rt = m.rotateLoops(fu)
         if (!m.verifyFn(fu, b"rotateLoops")) { return }
         if (m.regs[R_TARGET] != 1u64 && (m.regs[R_PASSMASK] & 4096u64) != 0u64) {
@@ -251,8 +265,8 @@ partial fun markNoVec(m: &mut M) {
   }
 }
 
-partial fun backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut Clock, pt: &mut Buf<U64>): Bool {
-  var t = clk.now()
+partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  var t = clk.natNow()
   m.splitCriticalEdges(f)
   m.layoutBlocks(f)
   var c = newCfg()
@@ -357,8 +371,8 @@ partial fun pruneUnreachable(m: &mut M): U64 {
   dropped
 }
 
-partial fun buildModule(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut Clock, pt: &mut Buf<U64>): Bool {
-  val t0 = clk.now()
+partial fun <C: NatTime> buildModule(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  val t0 = clk.natNow()
   o.stats[3] = pruneUnreachable(m)
   val t1 = tick(clk, pt, PT_PRUNE, t0)
   optimizeModule(m, opt, clk, pt)
