@@ -118,7 +118,15 @@ const O_VCMHI: U8 = 78u8     // vector lane-wise unsigned a > b
 const O_VBSL: U8 = 79u8      // bitwise select: (a & b) | (~a & c)
 const O_VTBL1: U8 = 80u8     // v16i8 table lookup: lane k = a[b[k]] (0 when b[k] >= 16)
 const O_VBITMASK: U8 = 81u8  // i64: bit k = the high bit of lane k of vector a
-const O_COUNT: U8 = 82u8
+const O_FENCE: U8 = 82u8     // full seq_cst memory barrier (void)
+const O_ATADD: U8 = 83u8     // atomic fetch-add: a = addr, b = val -> old
+const O_ATSUB: U8 = 84u8     // atomic fetch-sub: a = addr, b = val -> old
+const O_ATAND: U8 = 85u8     // atomic fetch-and: a = addr, b = val -> old
+const O_ATOR: U8 = 86u8      // atomic fetch-or:  a = addr, b = val -> old
+const O_ATXOR: U8 = 87u8     // atomic fetch-xor: a = addr, b = val -> old
+const O_ATXCHG: U8 = 88u8    // atomic exchange:  a = addr, b = val -> old
+const O_ATCAS: U8 = 89u8     // atomic cmpxchg:   a = addr, b = expected, c = desired -> old
+const O_COUNT: U8 = 90u8
 
 // ---- condition codes ----
 const CC_EQ: U64 = 0u64
@@ -559,11 +567,14 @@ partial fun M.succs(&this, b: U32): Buf<U32> {
   r
 }
 
+@noabort(strict)
+fun isAtomicOp(op: U8): Bool = op >= O_FENCE && op <= O_ATCAS
+
 // does instruction i have an effect (cannot be removed when unused)?
 partial fun M.hasEffect(&this, i: U32): Bool {
   val op = this.iOp[i.toU64()]
   op == O_STORE || op == O_CALL || op == O_CALLI || op == O_SYSCALL || op == O_BR || op == O_CBR || op == O_RET ||
-  op == O_TRAP || op == O_TRAPIF || op == O_VSET || ((op == O_UDIV || op == O_SDIV || op == O_UREM || op == O_SREM) && false)
+  op == O_TRAP || op == O_TRAPIF || op == O_VSET || isAtomicOp(op) || ((op == O_UDIV || op == O_SDIV || op == O_UREM || op == O_SREM) && false)
 }
 
 // is instruction i a pure computation of its operands (candidate for GVN / LICM / folding)?
@@ -596,7 +607,7 @@ partial fun M.operands(&this, i: U32): Buf<U32> {
     for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
     return r
   }
-  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR) { return r }
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return r }
   if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2) {
     if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
     return r
@@ -637,7 +648,7 @@ partial fun M.replaceIn(&mut this, i: U32, old: U32, nw: U32) {
     if (op == O_CALLI && this.iA[ii] == old) { this.iA[ii] = nw }
     if (op != O_RET) { return }
   }
-  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_FADDR) { return }
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_FADDR || op == O_FENCE) { return }
   if (this.iA[ii] == old) { this.iA[ii] = nw }
   if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2) { return }
   if (this.iB[ii] == old) { this.iB[ii] = nw }
@@ -729,7 +740,7 @@ partial fun M.err(&mut this, msg: &Bytes) {
 // ---- printing (the textual NatIR form) ----
 partial fun tyName(out: &mut Buf<U8>, t: U8) { pickWord(out, b"void i1 i8 i16 i32 i64 f32 f64 v16i8 v8i16 v4i32 v2i64 v4f32 v2f64", t.toU64()) }
 
-partial fun opName(out: &mut Buf<U8>, op: U8) { pickWord(out, b"nop const param add sub mul udiv sdiv urem srem and or xor shl lshr ashr rotr rotl umulh smulh icmp fcmp select zext sext trunc fpext fptrunc uitofp sitofp fptoui fptosi bitcast fadd fsub fmul fdiv fneg fsqrt fma fmin fmax fabs load store gaddr slotaddr vget vset call syscall br cbr ret trap trapif phi adc adco sbc sbco clz ctz popcnt bswap splat redadd extract copy umin umax redxor insert res2 vcmpeq faddr calli vcmgt vcmhi vbsl vtbl1 vbitmask", op.toU64()) }
+partial fun opName(out: &mut Buf<U8>, op: U8) { pickWord(out, b"nop const param add sub mul udiv sdiv urem srem and or xor shl lshr ashr rotr rotl umulh smulh icmp fcmp select zext sext trunc fpext fptrunc uitofp sitofp fptoui fptosi bitcast fadd fsub fmul fdiv fneg fsqrt fma fmin fmax fabs load store gaddr slotaddr vget vset call syscall br cbr ret trap trapif phi adc adco sbc sbco clz ctz popcnt bswap splat redadd extract copy umin umax redxor insert res2 vcmpeq faddr calli vcmgt vcmhi vbsl vtbl1 vbitmask fence atadd atsub atand ator atxor atxchg atcas", op.toU64()) }
 
 partial fun ccName(out: &mut Buf<U8>, cc: U64) { pickWord(out, b"eq ne ult ule ugt uge slt sle sgt sge", cc) }
 

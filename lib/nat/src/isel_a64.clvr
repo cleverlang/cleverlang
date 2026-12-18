@@ -126,6 +126,13 @@ const A_TAIL: U8 = 113u8    // sibling tail call: epilogue + B imm (SH_RET)
 const A_TSTI: U8 = 114u8    // tst a, #bitmask (ands xzr, a, #imm; SH_USE)
 const A_ADDSI: U8 = 115u8   // adds d, a, #imm (sets flags; SH_DEF)
 const A_SUBSI: U8 = 116u8   // subs d, a, #imm (sets flags; SH_DEF)
+const A_DMB: U8 = 117u8     // dmb ish (SH_NONE)
+const A_ATADD: U8 = 118u8   // ldaddal b, d, [a]; aux = size (2=32b, 3=64b)
+const A_ATCLR: U8 = 119u8   // ldclral b, d, [a]
+const A_ATSET: U8 = 120u8   // ldsetal b, d, [a]
+const A_ATEOR: U8 = 121u8   // ldeoral b, d, [a]
+const A_ATSWP: U8 = 122u8   // swpal   b, d, [a]
+const A_ATCAS: U8 = 123u8   // casal   d, b, [a] (SH_DU: d = expected in, old out)
 
 // AArch64 condition codes
 const AC_EQ: U64 = 0u64
@@ -1039,6 +1046,39 @@ partial fun Isel.inst(&mut this, m: &M, mf: &mut Mf, i: U32) {
   }
   if (op == O_STORE) {
     this.selStore(m, mf, i)
+    return
+  }
+  if (op == O_FENCE) {
+    val z = mf.add(A_DMB, SH_NONE, NONE, NONE, NONE, NONE, 0u64, 0u64)
+    return
+  }
+  if (op >= O_ATADD && op <= O_ATCAS) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    val rb = this.reg(m, mf, b)
+    val sz = if (t == T_I64) 3u64 else 2u64
+    val sf = if (t == T_I64) 1u64 else 0u64
+    if (op == O_ATADD) {
+      val z = this.e(mf, A_ATADD, d, ra, rb, 0u64, sz)
+    } else if (op == O_ATSUB) {
+      val neg = mf.newVreg(0u8)
+      val z0 = this.e(mf, A_SUB, neg, 31u32, rb, 0u64, sf)
+      val z1 = this.e(mf, A_ATADD, d, ra, neg, 0u64, sz)
+    } else if (op == O_ATAND) {
+      val inv = mf.newVreg(0u8)
+      val z0 = this.e(mf, A_ORN, inv, 31u32, rb, 0u64, sf)
+      val z1 = this.e(mf, A_ATCLR, d, ra, inv, 0u64, sz)
+    } else if (op == O_ATOR) {
+      val z = this.e(mf, A_ATSET, d, ra, rb, 0u64, sz)
+    } else if (op == O_ATXOR) {
+      val z = this.e(mf, A_ATEOR, d, ra, rb, 0u64, sz)
+    } else if (op == O_ATXCHG) {
+      val z = this.e(mf, A_ATSWP, d, ra, rb, 0u64, sz)
+    } else {
+      val rc = this.reg(m, mf, c)
+      this.mov(mf, d, rb)
+      val z = mf.add(A_ATCAS, SH_DU, d, ra, rc, NONE, 0u64, sz)
+    }
     return
   }
   if (op == O_GADDR) {
