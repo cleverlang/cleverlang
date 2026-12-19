@@ -7,6 +7,13 @@ package nat
 // exclusive, second-class borrows cannot be stored), stack slots and globals are distinct
 // objects, and a buffer's elements never overlap its header. Two addresses may alias unless
 // their roots are provably distinct objects. Runtime functions (__*) are not given this.
+//
+// A `mayalias` function (one of its pointers may be written through another) keeps the
+// per-parameter facts of its header: the memory of a `@param_noalias` parameter is reached only
+// through that parameter, so one aliased parameter no longer makes every access a may-alias;
+// a `@param_ro @param_noalias` parameter is frozen (nothing writes its memory during the call,
+// not even a callee), so its loads are loop-invariant across stores and calls; `@param_extent`
+// bounds which of its loads may be speculated.
 // =============================================================================================
 
 // the root object of an address: strips constant / variable additions. Kinds: 1 param, 2 slot,
@@ -49,9 +56,36 @@ partial fun M.isMutGlobal(&this, v: U32): Bool {
   g >= 0xFFFF0000u64 || (g < this.gMut.len && this.gMut[g] == 1u8)
 }
 
+// is r the value of a `@param_noalias` parameter of f?
+partial fun M.isNoaliasParam(&this, f: U32, r: U32): Bool =
+  this.iOp[r.toU64()] == O_PARAM && this.parNA(f, this.iImm[r.toU64()])
+
+// is r the value of a frozen (`@param_ro @param_noalias`) parameter of f?
+partial fun M.isFrozenParam(&this, f: U32, r: U32): Bool =
+  !this.isRtFn(f) && this.iOp[r.toU64()] == O_PARAM && this.parFrozen(f, this.iImm[r.toU64()])
+
+// mayAlias in a `mayalias` function: only an address rooted at a `@param_noalias` parameter is
+// told apart, from an address rooted at another known object (a pointer of unknown origin may
+// be derived from the parameter, and a writable global may be the parameter's memory)
+partial fun M.mayAliasMixed(&this, f: U32, p: U32, q: U32): Bool {
+  val rp = this.rootOf(p)
+  val rq = this.rootOf(q)
+  if (rp == rq) { return true }
+  val np = this.isNoaliasParam(f, rp)
+  val nq = this.isNoaliasParam(f, rq)
+  if (np && nq) { return false }
+  if (!np && !nq) { return true }
+  val o = if (np) rq else rp
+  val oo = this.iOp[o.toU64()]
+  val fresh = oo == O_CALL && (this.fFlags[this.iImm[o.toU64()]] & FF_ALLOC) != 0u64
+  val known = oo == O_PARAM || oo == O_SLOTADDR || oo == O_GADDR || oo == O_LOAD || fresh
+  !known || this.isMutGlobal(o)
+}
+
 // may the memory at addresses p and q overlap?
 partial fun M.mayAlias(&this, f: U32, p: U32, q: U32): Bool {
-  if (this.isRtFn(f) || (this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64) { return true }
+  if (this.isRtFn(f)) { return true }
+  if ((this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64) { return this.mayAliasMixed(f, p, q) }
   val rp = this.rootOf(p)
   val rq = this.rootOf(q)
   if (rp == rq) { return true }
@@ -851,16 +885,28 @@ partial fun M.hoistable(&this, f: U32, i: U32, inL: &Buf<U8>, stores: &Buf<U32>,
     }
   }
   if (isLoad) {
-    if (hasCall) { return false }
     val addr = this.iA[ii]
-    for (k in 0u64 until stores.len) { if (this.mayAlias(f, addr, stores[k])) { return false } }
+    val r = this.rootOf(addr)
+    // a frozen parameter's memory is written by nothing during the call: neither the loop's
+    // stores nor its calls change the load
+    if (!this.isFrozenParam(f, r)) {
+      if (hasCall) { return false }
+      for (k in 0u64 until stores.len) { if (this.mayAlias(f, addr, stores[k])) { return false } }
+    }
     // speculation: header loads execute whenever the loop is entered; otherwise only object
-    // headers (a parameter / slot / global root, small offset) are always readable
+    // headers (a parameter / slot / global root, small offset) are always readable, and of a
+    // parameter with a `@param_extent` exactly its known bytes (none for a dynamic count)
     if (!inHeader) {
-      val r = this.rootOf(addr)
       val ro = this.iOp[r.toU64()]
       val fresh = ro == O_CALL && (this.fFlags[this.iImm[r.toU64()]] & FF_ALLOC) != 0u64
-      val headerField = (ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR || fresh) && r == addr && this.iImm[ii] < 24u64
+      var headerField = (ro == O_PARAM || ro == O_SLOTADDR || ro == O_GADDR || fresh) && r == addr && this.iImm[ii] < 24u64
+      if (ro == O_PARAM && r == addr) {
+        val db = this.derefBytes(f, this.iImm[r.toU64()])
+        if (db != NONE.toU64()) {
+          val off = this.iImm[ii]
+          headerField = off < db && tySize(this.iTy[ii]) <= db - off
+        }
+      }
       if (!headerField && !this.derefBefore(addr, this.iImm[ii], c, pre)) { return false }
     }
   }

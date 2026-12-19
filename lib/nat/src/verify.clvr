@@ -247,6 +247,43 @@ partial fun M.verifyFn(&mut this, f: U32, tag: &Bytes): Bool {
       cur = this.iNext[ci]
     }
   }
+  this.vCheckFacts(f, tag, bs)
+}
+
+// the per-parameter facts name i64 parameters of f, and every live load bound is a nonzero
+// bound that its integer type can exceed (`@param_ro` / `@param_noalias` / `@param_extent` /
+// `@load_bound`)
+partial fun M.vCheckFacts(&mut this, f: U32, tag: &Bytes, bs: &Buf<U32>): Bool {
+  val np = this.fNPar[f.toU64()].toU64()
+  val facts = this.fParRO[f.toU64()] | this.fParNA[f.toU64()]
+  for (k in 0u64 until 64u64) {
+    if (((facts >> k) & 1u64) != 0u64 && (k >= np || this.parTy(f, k) != T_I64)) {
+      return this.vFail(f, tag, NONE, b"@param_ro / @param_noalias on a parameter that is not an i64 pointer")
+    }
+  }
+  val el = this.fExt[f.toU64()]
+  if (this.listLen(el) % 4u64 != 0u64) { return this.vFail(f, tag, NONE, b"malformed @param_extent list") }
+  var q = 0u64
+  while (q + 4u64 <= this.listLen(el)) {
+    val k = this.listAt(el, q).toU64()
+    val kind = this.listAt(el, q + 1u64)
+    val n = this.listAt(el, q + 2u64).toU64()
+    if (k >= np || this.parTy(f, k) != T_I64 || (kind != EXT_CONST && kind != EXT_PARAM) ||
+        (kind == EXT_PARAM && (n >= np || this.parTy(f, n) != T_I64))) {
+      return this.vFail(f, tag, NONE, b"@param_extent names a parameter that is not i64")
+    }
+    q = q + 4u64
+  }
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val hi = this.loadBound(i)
+      if (hi != 0u64 && this.iTy[i.toU64()] != T_I64 && hi > tyMask(this.iTy[i.toU64()])) {
+        return this.vFail(f, tag, i, b"@load_bound does not fit its load type")
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
   true
 }
 

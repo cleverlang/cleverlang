@@ -5,8 +5,16 @@ package nat
 // The grammar and the runtime ABI are specified in docs/NATIR_FORMAT.md; in short:
 //
 //   global [mut] #G align A (hex "0a1b.." | zero N)
-//   fun @name(ty, ..): ty [noinline] [alloc] [mayalias] [export]      ; a declaration
-//   fun @name(ty, ..): ty [attrs] {                                     ; a definition
+//   fun @name(ty, ..): ty [noinline] [alloc] [mayalias] [export] [facts]  ; a declaration
+//   fun @name(ty, ..): ty [attrs] [facts] {                                 ; a definition
+//
+// The optional per-parameter facts (Flow's borrows; without them a function keeps the
+// function-wide model of its `mayalias` flag, as before), any number in any order:
+//   @param_ro #K                     parameter K (an i64 pointer) is never written through
+//   @param_noalias #K                no other pointer of the call reaches parameter K's memory
+//   @param_extent #K count N stride S        parameter K points to N * S readable bytes
+//   @param_extent #K count param J stride S  .. to (parameter J) * S bytes (possibly none)
+// and on a load, `%N = load ty #off %p @load_bound B`: the loaded integer is below B.
 //     slot #S size N align A
 //     var #V ty
 //   bN:
@@ -48,6 +56,28 @@ partial fun M.writeFnHeader(&this, out: &mut Buf<U8>, f: U64) {
   if ((fl & FF_ALLOC) != 0u64) { out.append(b" alloc") }
   if ((fl & FF_MAYALIAS) != 0u64) { out.append(b" mayalias") }
   if (this.fExport[f] != 0u8 || (fl & FF_EXPORT) != 0u64) { out.append(b" export") }
+  val fu = f.truncU32()
+  for (k in 0u64 until this.fNPar[f].toU64()) {
+    if (this.parRO(fu, k)) {
+      out.append(b" @param_ro #")
+      appendU64(out, k)
+    }
+    if (this.parNA(fu, k)) {
+      out.append(b" @param_noalias #")
+      appendU64(out, k)
+    }
+  }
+  val el = this.fExt[f]
+  var q = 0u64
+  while (q + 4u64 <= this.listLen(el)) {
+    out.append(b" @param_extent #")
+    appendU64(out, this.listAt(el, q).toU64())
+    out.append(if (this.listAt(el, q + 1u64) == EXT_PARAM) b" count param " else b" count ")
+    appendU64(out, this.listAt(el, q + 2u64).toU64())
+    out.append(b" stride ")
+    appendU64(out, this.listAt(el, q + 3u64).toU64())
+    q = q + 4u64
+  }
 }
 
 // one instruction; slots and variables by their function-local numbers
@@ -85,6 +115,11 @@ partial fun M.writeInst(&this, out: &mut Buf<U8>, i: U32, slotLoc: &Buf<U32>, va
     appendU64(out, imm)
     out.push(32u8)
     writeVal(out, a)
+    val lb = this.loadBound(i)
+    if (lb != 0u64) {
+      out.append(b" @load_bound ")
+      appendU64(out, lb)
+    }
   } else if (op == O_STORE || op == O_INSERT) {
     out.append(b" #")
     appendU64(out, imm)
@@ -425,6 +460,17 @@ partial fun Np.kw(&mut this, w: &Bytes): Bool {
   this.regs[NP_POS] = save
   false
 }
+// the next token, if it is `@w` (otherwise nothing is consumed)
+partial fun Np.atKw(&mut this, w: &Bytes): Bool {
+  this.sp()
+  val save = this.regs[NP_POS]
+  if (this.at() == 64u8) {
+    this.adv()
+    if (this.word() && this.wordIs(w)) { return true }
+  }
+  this.regs[NP_POS] = save
+  false
+}
 // index of the last word in the table range [lo, hi), or NONE
 partial fun Np.lookup(&this, lo: U64, hi: U64): U64 {
   val s = this.regs[NP_TS]
@@ -740,7 +786,53 @@ partial fun Np.header(&mut this, m: &mut M): U32 {
   }
   m.fFlags[f.toU64()] = m.fFlags[f.toU64()] | flags
   if ((flags & FF_EXPORT) != 0u64) { m.fExport[f.toU64()] = 1u8 }
+  this.paramFacts(m, f)
   f
+}
+
+// a parameter index of a fact: an i64 parameter of f (the facts are about pointers)
+partial fun Np.factParam(&mut this, m: &M, f: U32): U64 {
+  val k = this.hashNum()
+  this.factIndex(m, f, k)
+}
+partial fun Np.factIndex(&mut this, m: &M, f: U32, k: U64): U64 {
+  if (this.ok() && (k >= m.fNPar[f.toU64()].toU64() || m.parTy(f, k) != T_I64)) {
+    this.fail(b"parameter fact: no i64 parameter with this index")
+  }
+  k
+}
+
+// the optional `@param_ro` / `@param_noalias` / `@param_extent` facts after the attributes
+partial fun Np.paramFacts(&mut this, m: &mut M, f: U32) {
+  var go = this.ok()
+  while (go) {
+    if (this.atKw(b"param_ro")) {
+      val k = this.factParam(m, f)
+      if (this.ok() && k < 64u64) { m.fParRO[f.toU64()] = m.fParRO[f.toU64()] | (1u64 << k) }
+    } else if (this.atKw(b"param_noalias")) {
+      val k = this.factParam(m, f)
+      if (this.ok() && k < 64u64) { m.fParNA[f.toU64()] = m.fParNA[f.toU64()] | (1u64 << k) }
+    } else if (this.atKw(b"param_extent")) {
+      val k = this.factParam(m, f)
+      if (!this.kw(b"count")) { this.fail(b"expected `count` in @param_extent") }
+      var kind = EXT_CONST
+      var n = 0u64
+      if (this.kw(b"param")) {
+        kind = EXT_PARAM
+        val j = this.num(b"expected the parameter of the count")
+        n = this.factIndex(m, f, j)
+      } else {
+        n = this.num(b"expected the element count of @param_extent")
+      }
+      if (!this.kw(b"stride")) { this.fail(b"expected `stride` in @param_extent") }
+      val st = this.num(b"expected the stride of @param_extent")
+      // a declaration and its definition may both state it: the first one counts
+      if (this.ok() && m.extentOf(f, k) == NONE.toU64()) { m.addExtent(f, k, kind, n, st) }
+    } else {
+      go = false
+    }
+    if (!this.ok()) { go = false }
+  }
 }
 
 // skip a `{ .. }` body (pass 1)
@@ -980,6 +1072,7 @@ partial fun Np.inst(&mut this, m: &mut M) {
   var c = NONE
   var imm = 0u64
   var x = 0u32
+  var bound = 0u64
   if (op == O_CONST || op == O_PARAM || op == O_TRAP) {
     imm = this.hashNum()
     if (op == O_PARAM) {
@@ -1004,6 +1097,10 @@ partial fun Np.inst(&mut this, m: &mut M) {
     this.sp()
     if (this.at() == 35u8 || op != O_LOAD) { imm = this.hashNum() }
     a = this.valRef(m)
+    if (op == O_LOAD && this.atKw(b"load_bound")) {
+      bound = this.num(b"expected the bound after @load_bound")
+      if (this.ok() && (bound == 0u64 || !isIntTy(ty))) { this.fail(b"@load_bound needs an integer load and a bound > 0") }
+    }
   } else if (op == O_STORE || op == O_INSERT) {
     this.sp()
     if (this.at() == 35u8 || op != O_STORE) { imm = this.hashNum() }
@@ -1077,7 +1174,10 @@ partial fun Np.inst(&mut this, m: &mut M) {
     if (vs.len > 2u64) { c = vs[2] }
   }
   if (!this.atEol()) { this.fail(b"unexpected text after the instruction") }
-  if (this.ok()) { this.put(m, i, op, ty, a, b, c, imm, x) }
+  if (this.ok()) {
+    this.put(m, i, op, ty, a, b, c, imm, x)
+    if (bound != 0u64) { m.setLoadBound(i, bound) }
+  }
 }
 
 // a function body after its header (the cursor on `{`)
