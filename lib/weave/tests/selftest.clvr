@@ -1,0 +1,219 @@
+package weavetest
+
+import isa.*
+import weave.*
+
+// The self-tests' printing half: it lives outside lib/weave so that the weave package (and so
+// lib/ssa and lib/nat, which depend on it) uses no IO capability at all.
+
+// ==== Stage 1 (moved from src/checker.clvr unchanged) ====
+
+// x in decimal, without a line break
+fun wPutDec(out: &mut Out, x: U64) {
+  var buf = Bytes.zeros(20u64)
+  var i = 20u64
+  var v = x
+  for (j in 0u64 until 20u64) {
+    i = i - 1u64
+    buf[i] = (48u64 + v % 10u64).truncU8()
+    v = v / 10u64
+    if (v == 0u64) { break }
+  }
+  out.print(buf.sub(i, 20u64 - i))
+}
+
+// one expectation: `want` = 0 (accept) or the error class the checker must report
+fun wExpect(out: &mut Out, name: &Bytes, r: U64, want: U64): U64 {
+  val ok = if (want == 0u64) { r == 0u64 } else { (r & 255u64) == want }
+  out.print(if (ok) { b"  [pass] " } else { b"  [FAIL] " })
+  out.print(name)
+  if (r == 0u64) { out.println(b" -> accepted") }
+  else {
+    out.print(b" -> rejected: class ")
+    wPutDec(out, r & 255u64)
+    out.print(b" at step ")
+    wPutDec(out, r >> 8u64)
+    out.println(b"")
+  }
+  if (ok) { 0u64 } else { 1u64 }
+}
+
+// Runs every check; returns the number of failed expectations (0 = all passed).
+fun weaveSelfTest(out: &mut Out, clock: &mut Clock): U64 {
+  var k = wkNew()
+  var t = wtNew()
+  var s = wsNew()
+  var fails = 0u64
+  out.println(b"weave self-test: Boundary 1 side tables")
+  wtProgFrontends(t)
+  var bytes = Buf<U8>()
+  wtSerialize(t, bytes)
+  var t2 = wtNew()
+  val rt = wtDeserialize(bytes, t2) && wtEqual(t, t2) && wtValidate(t)
+  out.print(if (rt) { b"  [pass] " } else { b"  [FAIL] " })
+  out.print(b"Flow/JS/Wasm/SQL/EVM + Seen + Witness16 tables validate and round-trip (")
+  wPutDec(out, bytes.len)
+  out.println(b" bytes)")
+  if (!rt) { fails = fails + 1u64 }
+  wtCert(t, 0u32, 0u32, 0u32, 0u16, WC_RULE_LAST + 1u8, WS_PLAIN)
+  bytes.clear()
+  wtSerialize(t, bytes)
+  val assumeRejected = !wtValidate(t) && !wtDeserialize(bytes, t2)
+  out.println(if (assumeRejected) { b"  [pass] an `Assume` cert (rule 12) is not admissible" } else { b"  [FAIL] Assume admitted" })
+  if (!assumeRejected) { fails = fails + 1u64 }
+
+  out.println(b"weave self-test: valid contracts")
+  wkProgLoop(k, t, false)
+  fails = fails + wExpect(out, b"3-block loop, callee-save x19 spill, temp spill/reload", wkCheck(k, t, s), 0u64)
+  wkProgSwap(k, t, true)
+  fails = fails + wExpect(out, b"back-edge swap through scratch x9", wkCheck(k, t, s), 0u64)
+  wkProgCarry(k, t, false)
+  fails = fails + wExpect(out, b"U128 ADDS/ADCS carry chain + CSEL", wkCheck(k, t, s), 0u64)
+  wkProgCleave(k, t, true, 5u32)
+  fails = fails + wExpect(out, b"Cleave Seen + Witness16 barrier elision, BICS/B.NE barrier", wkCheck(k, t, s), 0u64)
+  wkProgPark(k, t, PK_OK)
+  fails = fails + wExpect(out, b"6x6 NEON codelet with a 344-byte ParkCut", wkCheck(k, t, s), 0u64)
+  wkProgLeaf(k, t)
+  fails = fails + wExpect(out, b"128-node leaf block", wkCheck(k, t, s), 0u64)
+
+  out.println(b"weave self-test: planted semantic mutants (each must be rejected)")
+  var killed = 0u64
+  wkProgLoop(k, t, true)
+  val m1 = wExpect(out, b"M1 wrong spill slot (reload [sp,#16] not [sp,#8])", wkCheck(k, t, s), WX_SPILL)
+  wkProgCarry(k, t, true)
+  val m2 = wExpect(out, b"M2 CMP scheduled between ADDS and ADCS", wkCheck(k, t, s), WX_FLAGS)
+  wkProgPark(k, t, PK_SWAP_AB)
+  val m3 = wExpect(out, b"M3 swapped A/B view (LD1R/LDR Q base registers)", wkCheck(k, t, s), WX_VIEW)
+  wkProgCleave(k, t, false, 5u32)
+  val m4 = wExpect(out, b"M4 dropped Cleave discovery", wkCheck(k, t, s), WX_STRONG)
+  wkProgPark(k, t, PK_LANE)
+  val m5a = wExpect(out, b"M5a ParkCut accumulator lanes 5/6 swapped", wkCheck(k, t, s), WX_PARK)
+  wkProgPark(k, t, PK_ROOT_MASK)
+  val m5b = wExpect(out, b"M5b ParkCut root mask missing slot 17", wkCheck(k, t, s), WX_PARK)
+  killed = (1u64 - m1) + (1u64 - m2) + (1u64 - m3) + (1u64 - m4) + (if (m5a + m5b == 0u64) { 1u64 } else { 0u64 })
+  fails = fails + m1 + m2 + m3 + m4 + m5a + m5b
+  wkProgSwap(k, t, false)
+  fails = fails + wExpect(out, b"edge swap bug r0<-r1; r1<-r0", wkCheck(k, t, s), WX_EDGE)
+  wkProgCleave(k, t, true, 6u32)
+  fails = fails + wExpect(out, b"Seen receipt from another epoch", wkCheck(k, t, s), WX_STRONG)
+  out.print(b"  semantic mutant classes rejected: ")
+  wPutDec(out, killed)
+  out.println(b"/5")
+
+  out.println(b"weave self-test: replay latency")
+  wkProgLeaf(k, t)
+  val iters = 20000u64
+  var bad = 0u64
+  val t0 = clock.now()
+  for (i in 0u64 until iters) { if (wkCheck(k, t, s) != 0u64) { bad = bad + 1u64 } }
+  val t1 = clock.now()
+  val ns = (t1 - t0) / iters
+  val fast = bad == 0u64 && ns < 20000u64
+  out.print(if (fast) { b"  [pass] " } else { b"  [FAIL] " })
+  wPutDec(out, wkNumSteps(k))
+  out.print(b"-node leaf block: ")
+  wPutDec(out, ns / 1000u64)
+  out.print(b".")
+  val frac = (ns % 1000u64) / 10u64
+  if (frac < 10u64) { out.print(b"0") }
+  wPutDec(out, frac)
+  out.print(b" us per check (")
+  wPutDec(out, ns)
+  out.print(b" ns, ")
+  wPutDec(out, ns / wkNumSteps(k))
+  out.println(b" ns/node, mean of 20000; budget 20 us)")
+  if (!fast) { fails = fails + 1u64 }
+  wkProgPark(k, t, PK_OK)
+  val p0 = clock.now()
+  for (i in 0u64 until 2000u64) { if (wkCheck(k, t, s) != 0u64) { bad = bad + 1u64 } }
+  val p1 = clock.now()
+  out.print(b"  [info] ")
+  wPutDec(out, wkNumSteps(k))
+  out.print(b"-node 6x6 ParkCut codelet: ")
+  wPutDec(out, (p1 - p0) / 2000u64)
+  out.println(b" ns per check (mean of 2000)")
+  if (bad != 0u64) { fails = fails + 1u64 }
+  out.print(b"weave self-test: ")
+  wPutDec(out, fails)
+  out.println(if (fails == 0u64) { b" failures -- PASS" } else { b" failures -- FAIL" })
+  fails
+}
+
+// ==== Stage 2 ====
+
+fun wrPutHex(out: &mut Out, x: U64) {
+  out.print(b"0x")
+  var started = false
+  for (i in 0u64 until 16u64) {
+    val d = (x >> (60u64 - 4u64 * i)) & 15u64
+    if (d != 0u64 || started || i == 15u64) {
+      started = true
+      val digits = b"0123456789abcdef"
+      out.print(digits.sub(d, 1u64))
+    }
+  }
+}
+
+// "CLASS at step S (pc 0x..): loc L holds 0x.., wants 0x.."
+fun wrDescribe(out: &mut Out, r: &ReplayState, res: U64) {
+  out.print(wrClassName(wrErrClass(res)))
+  if (res == 0u64) { return }
+  out.print(b" at step ")
+  wPutDec(out, wrErrStep(res))
+  out.print(b" (pc ")
+  wrPutHex(out, wrErrPc(res))
+  out.print(b"): loc ")
+  wPutDec(out, r.errLoc.toU64())
+  out.print(b" has ")
+  wrPutHex(out, r.errHave.toU64())
+  out.print(b" want ")
+  wrPutHex(out, r.errWant.toU64())
+}
+
+// run every program on both ISAs; prints one line per planted bug; returns the failure count
+fun wrSelfTest(out: &mut Out): U64 {
+  var fails = 0u64
+  var r = wrNew()
+  for (arch in 0u32 until 2u32) {
+    for (prog in 0u64 until WRT_PROGS) {
+      val good = wrtBuild(prog, arch, false)
+      val bad = wrtBuild(prog, arch, true)
+      val rg = wrtCheck(good, r)
+      if (rg != 0u64 || good.bad != 0u32) {
+        fails = fails + 1u64
+        out.print(b"  FAIL faithful ")
+        out.print(wrtName(prog))
+        out.print(b": ")
+        wrDescribe(out, r, rg)
+        out.println(b"")
+      }
+      val rb = wrtCheck(bad, r)
+      val got = wrtGot(r, rb)
+      val ok = got == wrtWant(prog, arch) && bad.bad == 0u32
+      if (!ok) { fails = fails + 1u64 }
+      out.print(if (ok) { b"  ok   " } else { b"  FAIL " })
+      out.print(if (arch == ARCH_A64) { b"arm64  " } else { b"x86_64 " })
+      out.print(wrtName(prog))
+      out.print(b": ")
+      wrDescribe(out, r, rb)
+      out.println(b"")
+    }
+  }
+  // decoder: without REX, byte register 7 is BH (rbx bits 8..15, callee-saved), not DIL
+  var u = uNew()
+  var c = Buf<U8>()
+  c.push(0x88u8)
+  c.push(0xC7u8)
+  rdUop(ARCH_X64, c, 0u64, 2u64, u)
+  val bhRejected = u.len == 0u32
+  var c2 = Buf<U8>()
+  c2.push(0x40u8)
+  c2.push(0x88u8)
+  c2.push(0xC7u8)
+  rdUop(ARCH_X64, c2, 0u64, 3u64, u)
+  val dilOk = u.len == 3u32 && u.d0 == 7u32
+  out.println(if (bhRejected && dilOk) { b"  ok   x86_64 mov bh, al rejected (AH..BH unmodelled); mov dil, al decoded" }
+              else { b"  FAIL x86_64 AH..BH byte-register decoding" })
+  if (!(bhRejected && dilOk)) { fails = fails + 1u64 }
+  fails
+}

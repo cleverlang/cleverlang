@@ -1,0 +1,189 @@
+package weavetest
+
+import weave.*
+import ssa.*
+import nat.*
+
+// Weave IR Stage 2 harness: the Stage 1 self-test, the plan-carrying planted bugs, every real
+// lib/ssa and lib/nat unit on ARM64 and x86-64 (accepted, with per-unit replay latency), and four
+// optimizer bugs planted in real final bytes on both ISAs (rejected with the exact diagnostic).
+
+const ITERS: U64 = 2000u64
+const BUDGET_NS: U64 = 30000u64
+
+fun put8(b: &mut Buf<U8>, at: U64, v: U8) { if (at < b.len) { b[at] = v } }
+
+fun putNs(out: &mut Out, ns: U64) {
+  wPutDec(out, ns / 1000u64)
+  out.print(b".")
+  val f = (ns % 1000u64) / 10u64
+  if (f < 10u64) { out.print(b"0") }
+  wPutDec(out, f)
+  out.print(b" us")
+}
+
+data Lat(val units: U64, val maxCheck: U64, val maxLift: U64, val sumCheck: U64, val fails: U64)
+
+// lift + check a valid unit, then time the check (what runs before each execution) and lift + check
+fun timeUnit(out: &mut Out, clock: &mut Clock, name: Bytes, code: &Buf<U8>, abi: &WrAbi, t: &WeaveTables,
+             k: &mut WeaveContract, r: &mut ReplayState, lat: &mut Lat) {
+  val cm = Buf<U32>()
+  wrLiftUnit(code, abi, t, k, r)
+  val res = wrCheck(k, code, abi, t, cm, r)
+  val c0 = clock.now()
+  for (i in 0u64 until ITERS) { if (wrCheck(k, code, abi, t, cm, r) != res) { lat.fails = lat.fails + 1u64 } }
+  val c1 = clock.now()
+  for (i in 0u64 until ITERS / 4u64) {
+    wrLiftUnit(code, abi, t, k, r)
+    if (wrCheck(k, code, abi, t, cm, r) != res) { lat.fails = lat.fails + 1u64 }
+  }
+  val c2 = clock.now()
+  val nc = (c1 - c0) / ITERS
+  val nl = (c2 - c1) / (ITERS / 4u64)
+  val ok = res == 0u64 && nc < BUDGET_NS
+  if (!ok) { lat.fails = lat.fails + 1u64 }
+  lat.units = lat.units + 1u64
+  lat.sumCheck = lat.sumCheck + nc
+  if (nc > lat.maxCheck) { lat.maxCheck = nc }
+  if (nl > lat.maxLift) { lat.maxLift = nl }
+  out.print(if (ok) { b"  ok   " } else { b"  FAIL " })
+  out.print(if (abi.arch == ARCH_A64) { b"arm64  " } else { b"x86_64 " })
+  out.print(name)
+  out.print(b": ")
+  wPutDec(out, code.len)
+  out.print(b" B, ")
+  wPutDec(out, wkNumSteps(k))
+  out.print(b" insns, ")
+  wPutDec(out, wkNumBlocks(k))
+  out.print(b" blocks, ")
+  wPutDec(out, wtNumEffects(t))
+  out.print(b" calls; check ")
+  putNs(out, nc)
+  out.print(b", lift+check ")
+  putNs(out, nl)
+  out.print(b": ")
+  wrDescribe(out, r, res)
+  out.println(b"")
+}
+
+// a planted bug in real bytes: lift + check must reject at exactly (class, loc, step)
+fun expectBug(out: &mut Out, arch: U32, name: Bytes, siteOk: Bool, res: U64, r: &ReplayState,
+              cls: U64, loc: U64, step: U64): U64 {
+  val ok = siteOk && wrErrClass(res) == cls && (r.errLoc.toU64() & 255u64) == loc && wrErrStep(res) == step
+  out.print(if (ok) { b"  ok   " } else { b"  FAIL " })
+  out.print(if (arch == ARCH_A64) { b"arm64  " } else { b"x86_64 " })
+  out.print(name)
+  out.print(b": ")
+  if (!siteOk) { out.print(b"(mutation site moved) ") }
+  wrDescribe(out, r, res)
+  out.println(b"")
+  if (ok) { 0u64 } else { 1u64 }
+}
+
+// every function of the reference NatIR module on target tg (the runtime's included), then the
+// wrong-spill-slot bug planted in w_spill: its result and whether the mutation site was found
+partial fun natTarget(out: &mut Out, clock: &mut Clock, tg: U64, k: &mut WeaveContract, t: &mut WeaveTables,
+                      r: &mut ReplayState, bytes: &mut Buf<U8>, lat: &mut Lat, bugs: &mut U64): Bool {
+  var m = natNewModule(tg, 2u64)
+  var o = newObj()
+  if (!natWeaveBuild(natUnitsSrc(), tg, m, o)) { return false }
+  for (f in 0u64 until o.fnOff.len) {
+    if (o.fnOff[f] != 0xFFFFFFFFFFFFFFFFu64) {
+      val abi = natWeaveUnit(m, o, f, tg, bytes, t)
+      var nm = Buf<U8>()
+      nm.append(b"nat ")
+      m.appendSym(nm, m.fName[f])
+      timeUnit(out, clock, nm, bytes, abi, t, k, r, lat)
+    }
+  }
+  // wrong spill slot: the first spill of the 18-live-value unit goes to the wrong frame slot
+  val a64 = tg == 0u64
+  val abi = natWeaveUnit(m, o, m.findFn(b"w_spill").toU64(), tg, bytes, t)
+  val site = if (a64) { wpGet32(bytes, 0x20u64) == 0xF90047E2u32 } else { bytes[0x2Bu64] == 0xB0u8 }
+  if (a64) { wpPut32(bytes, 0x20u64, 0xF90027E2u32) }   // str x2, [sp, #0x88] -> [sp, #0x48] (x28's save)
+  else { put8(bytes, 0x2Bu64, 0xB8u8) }                 // mov [rsp + 0xb0], rax -> [rsp + 0xb8]
+  val res = natWeaveVerify(bytes, abi, t, k, r)
+  bugs = bugs + expectBug(out, abi.arch, b"planted: wrong spill slot (nat w_spill)", site, res, r, WX_SPILL,
+                          if (a64) { 24u64 } else { 88u64 }, if (a64) { 29u64 } else { 40u64 })
+  true
+}
+
+partial fun main(io: Io): U8 {
+  val (out, _, _, _, clock, _, _, _) = io
+  var fails = weaveSelfTest(out, clock)
+  out.println(b"weave stage 2: planted bugs in plan-carrying programs")
+  fails = fails + wrSelfTest(out)
+  var k = wkNew()
+  var t = wtNew()
+  var r = wrNew()
+  var bytes = Buf<U8>()
+  var lat = Lat(0u64, 0u64, 0u64, 0u64, 0u64)
+  // ---- real lib/ssa units -------------------------------------------------------------------
+  out.println(b"weave stage 2: real lib/ssa units")
+  for (arch in 0u32 until 2u32) {
+    val sa = if (arch == ARCH_A64) { SSA_ARCH_ARM64 } else { SSA_ARCH_X64 }
+    for (unit in 0u64 until SSA_WEAVE_UNITS) {
+      ssaWeaveUnit(unit, sa, bytes, k, t, r)
+      val abi = ssaWeaveAbi(sa)
+      timeUnit(out, clock, if (unit == 0u64) { b"ssa scan" } else if (unit == 1u64) { b"ssa mix" } else { b"ssa gate" },
+               bytes, abi, t, k, r, lat)
+    }
+  }
+  // ---- optimizer bugs planted in real final bytes -------------------------------------------
+  out.println(b"weave stage 2: planted bugs in real lib/ssa bytes")
+  var bugs = 0u64
+  for (arch in 0u32 until 2u32) {
+    val sa = if (arch == ARCH_A64) { SSA_ARCH_ARM64 } else { SSA_ARCH_X64 }
+    val a64 = arch == ARCH_A64
+    // wrong operand register: the compare reads a register nothing defined
+    ssaWeaveUnit(1u64, sa, bytes, k, t, r)
+    var site = if (a64) { wpGet32(bytes, 0x24u64) == 0xEB01001Fu32 } else { wpGet32(bytes, 0x1Fu64) & 0xFFFFFFu32 == 0xF03948u32 }
+    if (a64) { wpPut32(bytes, 0x24u64, 0xEB09001Fu32) }      // cmp x0, x1 -> cmp x0, x9
+    else { put8(bytes, 0x1Fu64, 0x4Cu8)                       // cmp rax, rsi -> cmp rax, r8
+           put8(bytes, 0x21u64, 0xC0u8) }
+    var res = ssaWeaveVerify(bytes, sa, k, t, r)
+    bugs = bugs + expectBug(out, arch, b"planted: wrong operand register (ssa mix)", site, res, r, WX_OPERAND,
+                            if (a64) { 9u64 } else { 8u64 }, if (a64) { 9u64 } else { 10u64 })
+    // invalid branch target: the loop exit lands past the end / inside an instruction
+    ssaWeaveUnit(0u64, sa, bytes, k, t, r)
+    site = if (a64) { (wpGet32(bytes, 0x24u64) & 0xFF00001Fu32) == 0x54000002u32 } else { wpGet32(bytes, 0x15u64) == 0x23u32 }
+    if (a64) { wpPut32(bytes, 0x24u64, (wpGet32(bytes, 0x24u64) & 0xFF00001Fu32) | (0x40u32 << 5u32)) }   // b.hs +0x100
+    else { wpPut32(bytes, 0x15u64, 0x24u32) }                                                              // jae +1 byte
+    res = ssaWeaveVerify(bytes, sa, k, t, r)
+    bugs = bugs + expectBug(out, arch, b"planted: invalid branch target (ssa scan)", site, res, r, WX_BRANCH, 0u64,
+                            if (a64) { 9u64 } else { 8u64 })
+    // wrong callee-save restore: x19/x20 (r12/r13) come back swapped
+    ssaWeaveUnit(0u64, sa, bytes, k, t, r)
+    site = if (a64) { wpGet32(bytes, 0x50u64) == 0xF94003F3u32 && wpGet32(bytes, 0x54u64) == 0xF94007F4u32 }
+           else { wpGet32(bytes, 0x45u64) == 0x5C415D41u32 }
+    if (a64) { wpPut32(bytes, 0x50u64, 0xF94007F3u32)
+               wpPut32(bytes, 0x54u64, 0xF94003F4u32) }
+    else { wpPut32(bytes, 0x45u64, 0x5D415C41u32) }
+    res = ssaWeaveVerify(bytes, sa, k, t, r)
+    bugs = bugs + expectBug(out, arch, b"planted: wrong callee-save restore (ssa scan)", site, res, r, WX_CALLEE,
+                            if (a64) { 19u64 } else { 12u64 }, if (a64) { 23u64 } else { 21u64 })
+  }
+  // ---- real lib/nat units: every function of the module, the runtime's included -------------
+  out.println(b"weave stage 2: real lib/nat units (and a bug planted in their bytes)")
+  for (tg in 0u64 until 2u64) {
+    if (!natTarget(out, clock, tg, k, t, r, bytes, lat, bugs)) {
+      out.println(b"  FAIL nat build")
+      fails = fails + 1u64
+    }
+  }
+  fails = fails + lat.fails
+  out.print(b"  ")
+  wPutDec(out, lat.units)
+  out.print(b" units: check max ")
+  putNs(out, lat.maxCheck)
+  out.print(b", mean ")
+  putNs(out, lat.sumCheck / lat.units)
+  out.print(b"; lift+check max ")
+  putNs(out, lat.maxLift)
+  out.println(b" (budget 30 us/unit)")
+  fails = fails + bugs
+  out.print(b"weave stage 2: ")
+  wPutDec(out, fails)
+  out.println(if (fails == 0u64) { b" failures: PASS" } else { b" failures: FAIL" })
+  if (fails == 0u64) { 0u8 } else { 1u8 }
+}
