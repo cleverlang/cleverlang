@@ -182,7 +182,7 @@ private def simple (c : Context) : Inst → M Unit
   | .addr d a => do assign c d (← addr c a)
   | .load d _ a | .vload d _ _ a => do
     let t := (← lookup c d).ty
-    assign c d (← bindVal s!"load {ty t}, ptr {← addr c a true}{memoryAttrs c a}{loadRange c d t}")
+    assign c d (← bindVal s!"load {ty t}, ptr {← addr c a true}{memoryAttrs c a true}{loadRange c d t}")
   | .store _ a x | .vstore _ _ a x => do
     emit s!"store {← typed c x}, ptr {← addr c a true}{memoryAttrs c a}"
   | .memcpy dst src n => do copy "memmove" (← addr c dst) (← addr c src) (toString n)
@@ -326,7 +326,15 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
   let c := { ctx with locals, tail }
   let names := f.params.map fun i => s!"%a{i}"
   let info ← borrows c f
-  let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
+  -- Both !range and the arithmetic flags derived from it require the
+  -- specific single-assignment load, not later writes to the same slot.
+  let mut bounds : Std.HashMap LocalId Nat := {}
+  for (d,hi) in f.loadBounds do
+    let some l := locals.get? d | continue
+    let .bv w := l.ty | continue
+    if !l.mutable && 0 < hi && hi < w.modulus then
+      bounds := bounds.insert d (min hi (bounds.getD d hi))
+  let c := { c with pointers := info.pointers, bounds }
   let params := ", ".intercalate info.params
   let link := if external c f then (if c.bare then "hidden " else "") else "internal "
   let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
@@ -354,7 +362,13 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
         emit s!"store {ty l.ty} zeroinitializer, ptr %slot{l.id}"
     for (p,v) in f.params.zip names do assign c p v
     if c.guarded && c.bare then stackCheck c
-    instructions c f.body
+    let mut facts : Optimize.Facts := {}
+    for (ln,limit) in info.countLimits do
+      let hi := min limit (Optimize.range facts .w64 (.local ln)).hi
+      let fits ← bindVal s!"icmp ule i64 {← value c (.local ln)}, {hi}"
+      discard <| intrinsic "assume" "void" [("i1",fits)]
+      facts := { facts with ranges := facts.ranges.insert ln ⟨0,hi⟩ }
+    instructions c f.body facts
     unless ← getTheState (·.closed) do
       if f.results.isEmpty then ret c [] else trap c.arm
   line "}\n"

@@ -26,6 +26,9 @@ def symbol (name : String) : String :=
 structure Pointer where
   alignment : Nat := 1
   metadata : String := ""
+  /-- An object base, not merely a pointer carrying an alias scope. -/
+  storage : Bool := false
+  constant : Bool := false
   deriving Inhabited
 
 structure Context where
@@ -151,10 +154,14 @@ def pointer (c : Context) (a : Addr) : Option Pointer := do
   let stride := if a.index.isSome then a.scale else 0
   return { info with alignment := Nat.gcd info.alignment (Nat.gcd stride a.offset) }
 
-/-- Only actual memory accesses through known storage qualify. Raw offset
-arithmetic and formation of empty subviews may be outside an allocation. -/
+/-- Flow.Addr guarantees that an executing access is inside its object.
+Not so for raw address formation, empty subviews, or dead accesses whose
+constant scaled offset can wrap. Keep those GEPs unflagged. -/
 def addr (c : Context) (a : Addr) (access := false) : M String := do
-  let bounded := access && (pointer c a).isSome && a.offset < 2^63 && a.scale < 2^63
+  let bounded := access && (pointer c a).any (·.storage) && a.offset < 2^63 && a.scale < 2^63 &&
+    match a.index with
+    | some (.imm _ n) => decide (n * a.scale + a.offset < 2^63)
+    | _ => true
   let gep := if bounded then "getelementptr inbounds" else "getelementptr"
   let mut p ← value c a.base
   if let some idx := a.index then
