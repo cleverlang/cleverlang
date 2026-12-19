@@ -193,13 +193,19 @@ private def checkNoShared (shared : String → Option Bool) (what : String) (p :
 contracts. No worker failure may abandon a lock or a foreign activation. -/
 def checkWorker (p : Program) : Except String Unit := do
   unless (p.findFunc? "domainWorker").any (·.params.any (·.ty == .record "DomainAt")) do return
-  for n in p.reach ["domainWorker"] do
+  let mut seeds := p.reach ["domainWorker"]
+  for n in seeds do
+    if let some f := p.findFunc? n then
+      if let some g := f.native then
+        for m in p.reach [g] do
+          if !seeds.contains m then seeds := seeds ++ [m]
+  for n in seeds do
     let some f := p.findFunc? n | throw s!"domainWorker: unverified call to `{n}`"
     let forbidden : Ty → Bool := fun
       | .record r => r.startsWith "Locked$" || r == "NativeAddonAt" || r == "NativeModuleAt"
       | _ => false
     let localInfo := localOf f
-    if f.isSuspend || f.usesUnsafe || f.native.isSome || f.hw.isSome || localInfo.parallel ||
+    if f.isSuspend || f.usesUnsafe || f.hw.isSome || localInfo.parallel ||
         n.startsWith "clv$locked$" || localInfo.calls.any (·.1.startsWith "clv$locked$") ||
         f.params.any (forbidden ·.ty) || forbidden f.ret ||
         f.codeExprs.any (foldExpr (fun bad e => bad || forbidden e.ty) false) ||
