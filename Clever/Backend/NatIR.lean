@@ -37,6 +37,8 @@ structure State where
   wide : Bool := false
   stack : Option (Nat × Nat) := none
   indirect : Option String := none
+  /-- `Func.loadBounds` of the function being emitted: a load into a key gets `@load_bound`. -/
+  bounds : Std.HashMap Nat Nat := {}
   deriving Inhabited
 
 abbrev Emit := StateT State (Except String)
@@ -319,7 +321,12 @@ partial def body (is : List Inst) : Emit Unit := do
     | .addr d a => put d (← addr a)
     | .load d w a =>
       let t := if w == .w1 then "i8" else toString w
-      let x ← valOf s!"load {t} #{W.w64.wrap a.offset} {← addr { a with offset := 0 }}"
+      let bits := if w == .w1 then 8 else w.bits
+      -- NatIR keeps a bound only below 2^56 (and below the type's range, else it says nothing)
+      let bound := match (← get).bounds[d]? with
+        | some hi => if 0 < hi && hi < 2 ^ (min bits 56) then s!" @load_bound {hi}" else ""
+        | none => ""
+      let x ← valOf s!"load {t} #{W.w64.wrap a.offset} {← addr { a with offset := 0 }}{bound}"
       put d (← cast (if (← dest d) == "i1" then "trunc" else "zext") t (← dest d) x)
     | .store w a v =>
       let t := if w == .w1 then "i8" else toString w
@@ -524,15 +531,49 @@ private partial def uniqueLoops (params mutableIds : List Nat) (xs : List Inst) 
       | _ => prev.filter fun d => !(writes [inst]).contains d
   return result.toList
 
+/-- The per-parameter borrow facts of `f` (Flow's `readOnly`, `aliased`, `extents`) as NatIR
+header attributes, so that one aliased parameter (the function's `mayalias`) does not erase what
+is known of the others: `@param_ro #K` (never written through), `@param_noalias #K` (no other
+pointer of the call reaches its memory) and `@param_extent #K count (N | param J) stride S`.
+Only stable (never reassigned) pointer parameters get them; `first` is the NatIR index of
+`f.params[0]` (1 behind a hidden result buffer). -/
+def paramFacts (f : Func) (first : Nat) : String := Id.run do
+  let stable (id : LocalId) := (f.findLocal? id).any fun l => !l.mutable && l.ty == .ptr
+  let index (id : LocalId) : Option Nat := (f.params.idxOf? id).map (· + first)
+  let mut out := ""
+  for (id, k) in f.params.zipIdx do
+    if stable id then
+      if f.readOnly.contains id then out := out ++ s!" @param_ro #{k + first}"
+      if !f.aliased.contains id then out := out ++ s!" @param_noalias #{k + first}"
+  let mut seen : List LocalId := []
+  for (id, count, stride) in f.extents do
+    let some k := index id | continue
+    unless stable id && !seen.contains id && stride < 2 ^ 32 do continue
+    let count? : Option String := match count with
+      | .imm _ n => if n < 2 ^ 32 then some s!"{n}" else none
+      | .local ln =>
+        if (f.findLocal? ln).any fun l => !l.mutable && l.ty == .bv .w64 then
+          (index ln).map (s!"param {·}")
+        else none
+    if let some c := count? then
+      out := out ++ s!" @param_extent #{k} count {c} stride {stride}"
+      seen := id :: seen
+  return out
+
 def emitFunc (f : Func) (recursive library : Bool) : Emit String := do
   let alias := if f.aliased.isEmpty then "" else " mayalias"
   -- Inlining reserve propagates mayalias from the cold copy path to the
   -- entire caller, hiding disjoint payload accesses from the vectorizer.
   let noinline := f.noinline || f.cold || f.name == Flow.Heap.reserveFn
-  let attrs := (if library && f.export_.isSome then " export" else "") ++ alias ++ (if noinline then " noinline" else "")
   let indirect := f.results.length > 9
+  let attrs := (if library && f.export_.isSome then " export" else "") ++ alias ++ (if noinline then " noinline" else "") ++
+    paramFacts f (if indirect then 1 else 0)
   let ps := (if indirect then ["i64"] else []) ++ f.paramTys.map ty
   function (← symbol f.name) ps (if indirect then [] else f.results.map ty) attrs do
+    -- A bound describes the one load that defines a temporary, never a reassigned slot.
+    let temp (d : Nat) := (f.findLocal? d).any (!·.mutable)
+    modify fun s => { s with bounds := f.loadBounds.foldl (fun m (d, hi) =>
+      if !temp d then m else m.insert d (match m[d]? with | some h => min h hi | none => hi)) {} }
     if indirect then
       let p ← valOf "param i64 #0"
       modify fun s => { s with indirect := some p }

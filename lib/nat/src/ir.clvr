@@ -247,7 +247,18 @@ data M(
   val sNext: Buf<U32>,
   val fSlot0: Buf<U32>,
   val fSlotN: Buf<U32>,
-  val fNS: Buf<U32>
+  val fNS: Buf<U32>,
+  // per-parameter borrow facts (NatIR `@param_ro` / `@param_noalias`, bit k = parameter k;
+  // parameters 64 and up have none): fParRO - a pointer the function never writes through;
+  // fParNA - a pointer whose memory no other pointer of the call reaches (writes through it, if
+  // any, are its own). Both: nothing writes that memory during the call. fExt[f]: a list of
+  // `@param_extent` quadruples (param, count kind 0 const / 1 param, count, stride), 0: none
+  val fParRO: Buf<U64>,
+  val fParNA: Buf<U64>,
+  val fExt: Buf<U32>,
+  // `@load_bound`: an exclusive unsigned upper bound of an integer load's value, packed with the
+  // load's type (bound | type << 56) so a load retyped in place drops it; 0: unknown
+  val iBound: Buf<U64>
 )
 
 partial fun newM(): M {
@@ -259,7 +270,7 @@ partial fun newM(): M {
     Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes(), Buf<U64>(),
     Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U32>(), Buf<U32>(),
     Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
-    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>())
   m.lst.push(0u32)   // list 0 is the empty list
   m
 }
@@ -371,7 +382,79 @@ partial fun M.newFn(&mut this, name: &Bytes, ret: U8, pars: &Buf<U32>): U32 {
   this.fSlot0.push(NONE)
   this.fSlotN.push(NONE)
   this.fNS.push(0u32)
+  this.fParRO.push(0u64)
+  this.fParNA.push(0u64)
+  this.fExt.push(0u32)
   f
+}
+
+// ---- per-parameter borrow facts ----
+const EXT_CONST: U32 = 0u32
+const EXT_PARAM: U32 = 1u32
+const LB_MAX: U64 = 0x00FFFFFFFFFFFFFFu64   // largest load bound that packs with its type
+
+partial fun M.parRO(&this, f: U32, k: U64): Bool = k < 64u64 && ((this.fParRO[f.toU64()] >> k) & 1u64) != 0u64
+partial fun M.parNA(&this, f: U32, k: U64): Bool = k < 64u64 && ((this.fParNA[f.toU64()] >> k) & 1u64) != 0u64
+// readonly and unaliased: no store of the call (its own, a callee's or another pointer's) changes
+// the parameter's memory
+partial fun M.parFrozen(&this, f: U32, k: U64): Bool = this.parRO(f, k) && this.parNA(f, k)
+
+// record `@param_extent`: parameter k points to count * stride readable bytes, count a constant
+// (kind EXT_CONST) or the value of parameter `count` (EXT_PARAM)
+partial fun M.addExtent(&mut this, f: U32, k: U64, kind: U32, count: U64, stride: U64) {
+  if (k >= 0xFFFFFFFFu64 || count >= 0xFFFFFFFFu64 || stride >= 0xFFFFFFFFu64) { return }
+  val old = this.fExt[f.toU64()]
+  var items = Buf<U32>()
+  for (q in 0u64 until this.listLen(old)) { items.push(this.listAt(old, q)) }
+  items.push(k.truncU32())
+  items.push(kind)
+  items.push(count.truncU32())
+  items.push(stride.truncU32())
+  val l = this.newList(items)
+  this.fExt[f.toU64()] = l
+}
+
+// the `@param_extent` of parameter k: its index in fExt[f] (a multiple of 4), else NONE
+partial fun M.extentOf(&this, f: U32, k: U64): U64 {
+  val l = this.fExt[f.toU64()]
+  var q = 0u64
+  while (q + 4u64 <= this.listLen(l)) {
+    if (this.listAt(l, q).toU64() == k) { return q }
+    q = q + 4u64
+  }
+  NONE.toU64()
+}
+
+// how many bytes from parameter k are known readable: count * stride of a constant extent;
+// 0 for a dynamic count (it may be 0, and an empty slice may be null); NONE if no extent is known
+partial fun M.derefBytes(&this, f: U32, k: U64): U64 {
+  val q = this.extentOf(f, k)
+  if (q == NONE.toU64()) { return NONE.toU64() }
+  val l = this.fExt[f.toU64()]
+  if (this.listAt(l, q + 1u64) != EXT_CONST) { return 0u64 }
+  // both factors are below 2^32: the product does not wrap
+  this.listAt(l, q + 2u64).toU64() * this.listAt(l, q + 3u64).toU64()
+}
+
+// ---- load bounds ----
+// the exclusive upper bound of load i, if still valid (an integer load of the recorded type); 0 if unknown
+partial fun M.loadBound(&this, i: U32): U64 {
+  val ii = i.toU64()
+  if (ii >= this.iBound.len || this.iOp[ii] != O_LOAD) { return 0u64 }
+  val v = this.iBound[ii]
+  if (v == 0u64 || (v >> 56u64) != this.iTy[ii].toU64() || !isIntTy(this.iTy[ii])) { return 0u64 }
+  v & LB_MAX
+}
+
+partial fun M.setLoadBound(&mut this, i: U32, hi: U64) {
+  val ii = i.toU64()
+  val t = this.iTy[ii]
+  // a useless or unrepresentable bound is dropped (conservative)
+  if (hi == 0u64 || hi > LB_MAX || !isIntTy(t) || (t != T_I64 && hi > tyMask(t))) {
+    this.iBound[ii] = 0u64
+    return
+  }
+  this.iBound[ii] = hi | (t.toU64() << 56u64)
 }
 
 // a new stack slot of f (size bytes, alignment al); its id
@@ -459,6 +542,7 @@ partial fun M.mkInst(&mut this, op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64
   this.iNext.push(NONE)
   this.iLoc.push(NONE)
   this.iLocF.push(NONE)
+  this.iBound.push(0u64)
   i
 }
 
