@@ -68,6 +68,9 @@ const XC_FEQ: U64 = 16u64   // ordered equal (ZF = 1 and PF = 0): needs two flag
 const XC_FNE: U64 = 17u64   // unordered or not equal (ZF = 0 or PF = 1)
 
 partial fun xw(t: U8): U64 = if (t == T_I64) 1u64 else 0u64
+// the width aux of an atomic of type t: 0 32, 1 64, 2 8, 3 16 bits
+@noabort(strict)
+fun xAtomicW(t: U8): U64 = if (t == T_I64) 1u64 else if (t == T_I8) 2u64 else if (t == T_I16) 3u64 else 0u64
 
 // X_STARG / X_LDARG aux of a stack argument of type t
 partial fun xArgAux(t: U8): U64 = if (isVecTy(t)) 9u64 else if (clsOf(t) == 1u8) 8u64 else 0u64
@@ -598,11 +601,27 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     val z = mf.add(X_MFENCE, SH_NONE, NONE, NONE, NONE, NONE, 0u64, 0u64)
     return
   }
+  if (op == O_ATLD) {
+    // x86-64 is TSO: a seq_cst load is a plain (zero-extending) load
+    val d = this.xreg(m, mf, i)
+    val ra = this.xreg(m, mf, a)
+    val z = this.xe(mf, X_LOAD, SH_DEF, d, ra, NONE, NONE, 0u64, sizeLog(t))
+    return
+  }
+  if (op == O_ATST) {
+    // a seq_cst store is an xchg (implicitly locked: a full barrier) of a scratch copy
+    val ra = this.xreg(m, mf, a)
+    val rb = this.xreg(m, mf, b)
+    val tmp = mf.newVreg(0u8)
+    val z0 = this.xdef(mf, X_MOVNC, tmp, rb, 0u64, 0u64)
+    val z = this.xe(mf, X_XCHG, SH_DU, tmp, ra, NONE, NONE, 0u64, xAtomicW(m.iTy[b.toU64()]))
+    return
+  }
   if (op >= O_ATADD && op <= O_ATCAS) {
     val d = this.xreg(m, mf, i)
     val ra = this.xreg(m, mf, a)
     val rb = this.xreg(m, mf, b)
-    val ww = xw(t)
+    val ww = xAtomicW(t)
     if (op == O_ATADD) {
       this.xmov(mf, d, rb)
       val z = this.xe(mf, X_LOCK_XADD, SH_DU, d, ra, NONE, NONE, 0u64, ww)

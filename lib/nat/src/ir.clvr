@@ -126,7 +126,9 @@ const O_ATOR: U8 = 86u8      // atomic fetch-or:  a = addr, b = val -> old
 const O_ATXOR: U8 = 87u8     // atomic fetch-xor: a = addr, b = val -> old
 const O_ATXCHG: U8 = 88u8    // atomic exchange:  a = addr, b = val -> old
 const O_ATCAS: U8 = 89u8     // atomic cmpxchg:   a = addr, b = expected, c = desired -> old
-const O_COUNT: U8 = 90u8
+const O_ATLD: U8 = 90u8      // atomic load (seq_cst):  a = addr -> value
+const O_ATST: U8 = 91u8      // atomic store (seq_cst): a = addr, b = val (void)
+const O_COUNT: U8 = 92u8
 
 // ---- condition codes ----
 const CC_EQ: U64 = 0u64
@@ -652,7 +654,33 @@ partial fun M.succs(&this, b: U32): Buf<U32> {
 }
 
 @noabort(strict)
-fun isAtomicOp(op: U8): Bool = op >= O_FENCE && op <= O_ATCAS
+fun isAtomicOp(op: U8): Bool = op >= O_FENCE && op <= O_ATST
+
+// ---- WMem: the shared-memory effect order ----------------------------------------------------------
+// Every instruction has one memory-effect class. The atomics (fence, atld, atst and the seven
+// read-modify-writes, at 8, 16, 32 and 64 bits) are sequentially consistent accesses to memory
+// other threads share, so they are totally ordered with every other access of the thread: a
+// WMEM_SYNC instruction is a full barrier in program order. Every pass that moves, merges,
+// forwards or deletes memory accesses (GVN load CSE, store-to-load forwarding, dead stores, LICM,
+// BCE guard hoisting, the min-chain and carry promotions, load fusion, the vectorizers) asks
+// wmemBarrier: nothing is moved across a barrier and no value is carried over one. An atomic is
+// never pure, never a plain load or store and always has an effect, so it is neither CSE'd,
+// hoisted, speculated, vectorized nor deleted.
+const WMEM_NONE: U8 = 0u8    // no memory access
+const WMEM_READ: U8 = 1u8    // a plain load
+const WMEM_WRITE: U8 = 2u8   // a plain store
+const WMEM_CALL: U8 = 3u8    // call / calli / syscall: any read and write
+const WMEM_SYNC: U8 = 4u8    // fence, atld, atst, atadd .. atcas: seq_cst, shared
+
+@noabort(strict)
+fun wmemOf(op: U8): U8 =
+  if (isAtomicOp(op)) { WMEM_SYNC } else if (isCallOp(op)) { WMEM_CALL }
+  else if (op == O_STORE) { WMEM_WRITE } else if (op == O_LOAD) { WMEM_READ } else { WMEM_NONE }
+
+// may no memory access move across (or be forwarded over) an instruction with operation op?
+@noabort(strict)
+fun wmemBarrier(op: U8): Bool = wmemOf(op) >= WMEM_CALL
+
 
 // does instruction i have an effect (cannot be removed when unused)?
 partial fun M.hasEffect(&this, i: U32): Bool {
@@ -692,7 +720,7 @@ partial fun M.operands(&this, i: U32): Buf<U32> {
     return r
   }
   if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return r }
-  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2) {
+  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) {
     if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
     return r
   }
@@ -734,7 +762,7 @@ partial fun M.replaceIn(&mut this, i: U32, old: U32, nw: U32) {
   }
   if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_FADDR || op == O_FENCE) { return }
   if (this.iA[ii] == old) { this.iA[ii] = nw }
-  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2) { return }
+  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) { return }
   if (this.iB[ii] == old) { this.iB[ii] = nw }
   if (this.iC[ii] == old) { this.iC[ii] = nw }
 }
@@ -824,7 +852,7 @@ partial fun M.err(&mut this, msg: &Bytes) {
 // ---- printing (the textual NatIR form) ----
 partial fun tyName(out: &mut Buf<U8>, t: U8) { pickWord(out, b"void i1 i8 i16 i32 i64 f32 f64 v16i8 v8i16 v4i32 v2i64 v4f32 v2f64", t.toU64()) }
 
-partial fun opName(out: &mut Buf<U8>, op: U8) { pickWord(out, b"nop const param add sub mul udiv sdiv urem srem and or xor shl lshr ashr rotr rotl umulh smulh icmp fcmp select zext sext trunc fpext fptrunc uitofp sitofp fptoui fptosi bitcast fadd fsub fmul fdiv fneg fsqrt fma fmin fmax fabs load store gaddr slotaddr vget vset call syscall br cbr ret trap trapif phi adc adco sbc sbco clz ctz popcnt bswap splat redadd extract copy umin umax redxor insert res2 vcmpeq faddr calli vcmgt vcmhi vbsl vtbl1 vbitmask fence atadd atsub atand ator atxor atxchg atcas", op.toU64()) }
+partial fun opName(out: &mut Buf<U8>, op: U8) { pickWord(out, b"nop const param add sub mul udiv sdiv urem srem and or xor shl lshr ashr rotr rotl umulh smulh icmp fcmp select zext sext trunc fpext fptrunc uitofp sitofp fptoui fptosi bitcast fadd fsub fmul fdiv fneg fsqrt fma fmin fmax fabs load store gaddr slotaddr vget vset call syscall br cbr ret trap trapif phi adc adco sbc sbco clz ctz popcnt bswap splat redadd extract copy umin umax redxor insert res2 vcmpeq faddr calli vcmgt vcmhi vbsl vtbl1 vbitmask fence atadd atsub atand ator atxor atxchg atcas atld atst", op.toU64()) }
 
 partial fun ccName(out: &mut Buf<U8>, cc: U64) { pickWord(out, b"eq ne ult ule ugt uge slt sle sgt sge", cc) }
 
