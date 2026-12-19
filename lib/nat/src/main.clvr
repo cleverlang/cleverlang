@@ -5,6 +5,10 @@ package nat
 //   clever-nat ir FILE.clvr [--opt] --rt RT.clvr        print NatIR (after the optimizer with --opt)
 //   clever-nat emit-ir FILE.clvr [-o OUT.natir] --rt RT.clvr       NatIR text (docs/NATIR_FORMAT.md)
 //   clever-nat compile-ir FILE.natir -o OUT [--target darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O2] [--stats] --rt RT.clvr
+//   clever-nat precompile-rt LIB.natir -o RT.natobj [--target ..] [-O0|-O2] [--time] --rt RT.clvr
+//                                         compile a library NatIR + the runtime once (src/obj_cache.clvr)
+//   clever-nat link-cached APP.natir --cached RT.natobj -o OUT [--target ..] [-O0|-O2] [--time] --rt RT.clvr
+//                                         compile only the app and link it with the cached runtime
 
 @limits(heap = 4096 MiB)
 partial fun main(io: Io): U8 {
@@ -17,6 +21,7 @@ partial fun main(io: Io): U8 {
   var path = Bytes()
   var outp = Bytes()
   var rtp = Bytes()
+  var cachedp = Bytes()
   var mode = MODE_EXE
   var target = 0u64
   var opt = 2u64
@@ -37,6 +42,9 @@ partial fun main(io: Io): U8 {
     val a = io.args.bytes(i)
     if (bytesEq(a, b"-o") && i + 1u64 < argc) {
       outp = io.args.bytes(i + 1u64)
+      i = i + 2u64
+    } else if (bytesEq(a, b"--cached") && i + 1u64 < argc) {
+      cachedp = io.args.bytes(i + 1u64)
       i = i + 2u64
     } else if (bytesEq(a, b"--rt") && i + 1u64 < argc) {
       rtp = io.args.bytes(i + 1u64)
@@ -130,6 +138,10 @@ partial fun main(io: Io): U8 {
   }
   var errs = Buf<U8>()
   var pt = Buf<U64>.zeros(PT_COUNT)
+  if (bytesEq(cmd, b"precompile-rt") || bytesEq(cmd, b"link-cached")) {
+    val (cOut, cErr, _, cFs, cClock, _, _, _) = io
+    return cachedCommand(cOut, cErr, cFs, cClock, cmd, user, rtSrc, cachedp, outp, target, opt, showTime)
+  }
   val tParse = io.clock.now()
   var m = natNewModule(target, opt)
   m.regs[R_PASSMASK] = passMask
@@ -292,4 +304,67 @@ partial fun passName(b: &mut Buf<U8>, k: U64) {
     else if (k == PT_UNROLL) b"unroll" else if (k == PT_VEC) b"loop vectorizer" else if (k == PT_SLP) b"slp vectorizer"
     else if (k == PT_ROTATE) b"loop rotation" else if (k == PT_ISEL) b"isel (+ cfg, loops)" else if (k == PT_REGALLOC) b"register allocation"
     else if (k == PT_EMIT) b"emit" else b"image + write")
+}
+
+// precompile-rt / link-cached (src/obj_cache.clvr); --time prints the in-process milliseconds of
+// the compile or link (the file reads and the write excluded) and of each pass
+partial fun cachedCommand(out: &mut Out, err: &mut Out, fs: &mut Fs, clock: &mut Clock, cmd: &Bytes, user: &Bytes, rtSrc: &Bytes, cachedp: &Bytes, outp: &Bytes, target: U64, opt: U64, showTime: Bool): U8 {
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  var img = Bytes()
+  var total = 0u64
+  if (bytesEq(cmd, b"precompile-rt")) {
+    val t0 = clock.now()
+    val r = natPrecompileWith(user, target.truncU32(), opt, rtSrc, clock, pt)
+    total = clock.now() - t0
+    when (r) {
+      is Ok -> { img = r.value.share() }
+      is Err -> {
+        err.write(r.error.message())
+        return 1u8
+      }
+    }
+  } else {
+    var ok = true
+    val blob = readFile(fs, cachedp, ok)
+    if (!ok) {
+      err.println(b"clever-nat: cannot read the cached runtime (--cached)")
+      return 2u8
+    }
+    val t0 = clock.now()
+    var m = natNewModule(target, opt)
+    var o = newObj()
+    val r = natLinkWith(m, o, user, blob, target.truncU32(), ncAbiHash(rtSrc, target), clock, pt)
+    total = clock.now() - t0
+    when (r) {
+      is Ok -> { img = r.value.share() }
+      is Err -> {
+        err.write(r.error.message())
+        return 1u8
+      }
+    }
+  }
+  if (!writeFile(fs, outp, img)) {
+    err.println(b"clever-nat: cannot write the output")
+    return 2u8
+  }
+  if (showTime) {
+    var tm = Buf<U8>()
+    for (k in 0u64 until PT_COUNT) {
+      if (pt[k] != 0u64) {
+        passName(tm, k)
+        tm.append(b" ")
+        appendMs(tm, pt[k])
+        tm.push(10u8)
+      }
+    }
+    tm.append(cmd)
+    tm.append(b" total ")
+    appendMs(tm, total)
+    tm.append(b" (")
+    appendU64(tm, img.len)
+    tm.append(b" bytes)")
+    tm.push(10u8)
+    out.write(tm)
+  }
+  0u8
 }

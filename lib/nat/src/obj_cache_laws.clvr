@@ -1,0 +1,166 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// Machine-checked BV laws of the cached-runtime linker (src/obj_cache.clvr): the rebase
+// arithmetic of the 7 fixup classes, the PC-relative encodings it patches (B / BL imm26, x86-64
+// rel32, ADRP + ADD), the header check, the bounds checks of the object reader and the disjoint
+// layout of the merged image. Every law quantifies over full words; a law `G || C` has a guard G
+// that is false on part of the inputs (`clever laws src/obj_cache_laws.clvr --vacuity`), so none
+// holds vacuously. Proven with `clever prove src/obj_cache_laws.clvr` (proof by bv).
+// =============================================================================================
+
+// ---- 1. sizes, spans and offsets --------------------------------------------------------------
+
+// rounding up to a power of two (1 .. 2048) lands on the next multiple, less than one step above
+law align_up_bounds(x: U32, k: U8):
+  ncAlign(x.toU64(), 1u64 << (k.toU64() & 11u64)) >= x.toU64() &&
+  ncAlign(x.toU64(), 1u64 << (k.toU64() & 11u64)) -% x.toU64() < (1u64 << (k.toU64() & 11u64)) &&
+  (ncAlign(x.toU64(), 1u64 << (k.toU64() & 11u64)) & ((1u64 << (k.toU64() & 11u64)) -% 1u64)) == 0u64
+  proof by bv
+
+// a rebase inside the 4 GiB window never wraps: the moved offset is above the base, the base
+// can be subtracted back, and the result stays below 8 GiB
+law rebase_no_wrap(off: U64, base: U64):
+  !ncRebaseOk(off, base) ||
+    (ncRebase(off, base) >= base && ncRebase(off, base) -% base == off && ncRebase(off, base) < 0x200000000u64)
+  proof by bv
+
+// the reader's span check is sound (no wrap, inside the buffer) ...
+law span_ok_sound(off: U64, len: U64, total: U64):
+  !ncSpanOk(off, len, total) || (off +% len >= off && off +% len <= total)
+  proof by bv
+
+// ... and complete: every span that fits is accepted
+law span_ok_complete(off: U32, len: U32, total: U64):
+  off.toU64() + len.toU64() > total || ncSpanOk(off.toU64(), len.toU64(), total)
+  proof by bv
+
+// ---- 2. the fixup classes ---------------------------------------------------------------------
+
+// every valid kind is exactly one of: a function reference, a global reference
+law fix_kinds_partition(k: U8): !ncFixKindValid(k) || (ncFixIsFn(k) != ncFixIsGlobal(k))
+  proof by bv
+
+// an unknown kind is neither (the reader rejects it)
+law fix_kinds_closed(k: U8): ncFixKindValid(k) || (!ncFixIsFn(k) && !ncFixIsGlobal(k))
+  proof by bv
+
+// an accepted fixup's patched bytes (4, or 8 for adrp + add) lie inside the text
+law fix_window_in_text(off: U64, k: U8, textLen: U64):
+  !ncFixInBounds(off, k, textLen) || (off +% ncFixWidth(k) > off && off +% ncFixWidth(k) <= textLen)
+  proof by bv
+
+// runtime-word targets keep their marker when the globals are rebased
+law global_tgt_marker(t: U64, gBase: U64): t < NC_RTG || ncGlobalTgt(t, gBase) == t
+  proof by bv
+
+// a numbered global of the runtime lands in [gBase, gBase + n) and never on a runtime word
+law global_tgt_rebased(t: U32, gBase: U32, n: U32):
+  t.toU64() >= n.toU64() || gBase.toU64() + n.toU64() >= NC_RTG ||
+    (ncGlobalTgt(t.toU64(), gBase.toU64()) >= gBase.toU64() &&
+     ncGlobalTgt(t.toU64(), gBase.toU64()) < gBase.toU64() + n.toU64() &&
+     ncGlobalTgt(t.toU64(), gBase.toU64()) < NC_RTG)
+  proof by bv
+
+// a function of the runtime lands in [fBase, fBase + n)
+law fn_tgt_rebased(t: U32, fBase: U32, n: U32):
+  t.toU64() >= n.toU64() ||
+    (ncFnTgt(t.toU64(), fBase.toU64()) >= fBase.toU64() && ncFnTgt(t.toU64(), fBase.toU64()) < fBase.toU64() + n.toU64())
+  proof by bv
+
+// ---- 3. B / BL (FX_BL, FX_B) ------------------------------------------------------------------
+
+// moving a call and its callee by the same base keeps the displacement ...
+law bl_delta_rebase(site: U64, tgt: U64, base: U64):
+  ncDelta(ncRebase(site, base), ncRebase(tgt, base)) == ncDelta(site, tgt)
+  proof by bv
+
+// ... so an internal call of the runtime encodes the same word after the merge
+law bl_encoding_rebase(site: U64, tgt: U64, base: U64):
+  encBl(dispImm26(ncDelta(ncRebase(site, base), ncRebase(tgt, base)))) == encBl(dispImm26(ncDelta(site, tgt)))
+  proof by bv
+law b_encoding_rebase(site: U64, tgt: U64, base: U64):
+  encB(dispImm26(ncDelta(ncRebase(site, base), ncRebase(tgt, base)))) == encB(dispImm26(ncDelta(site, tgt)))
+  proof by bv
+
+// ... and its range check gives the same answer
+law imm26_range_rebase(site: U64, tgt: U64, base: U64):
+  ncImm26InRange(ncDelta(ncRebase(site, base), ncRebase(tgt, base))) == ncImm26InRange(ncDelta(site, tgt))
+  proof by bv
+
+// a call the range check accepts reaches exactly its target (the image check's decoder)
+law bl_roundtrip(site: U64, tgt: U64):
+  !ncImm26InRange(ncDelta(site, tgt)) || site +% ncImm26Decode(encBl(dispImm26(ncDelta(site, tgt)))) == tgt
+  proof by bv
+law b_roundtrip(site: U64, tgt: U64):
+  !ncImm26InRange(ncDelta(site, tgt)) || site +% ncImm26Decode(encB(dispImm26(ncDelta(site, tgt)))) == tgt
+  proof by bv
+
+// ---- 4. x86-64 rel32 (FX_REL32, FX_RIPLEA, FX_RIPFN) ------------------------------------------
+
+law rel32_rebase(tgt: U64, end: U64, base: U64): xRel32(ncRebase(tgt, base), ncRebase(end, base)) == xRel32(tgt, end)
+  proof by bv
+
+law rel32_roundtrip(tgt: U64, end: U64):
+  !ncRel32InRange(ncDelta(end, tgt)) || end +% ncRel32Decode(xRel32(tgt, end)) == tgt
+  proof by bv
+
+// inside a 2 GiB image every rel32 reaches
+law rel32_window(tgt: U32, end: U32):
+  ncRel32InRange(ncDelta((end & 0x7FFFFFFFu32).toU64(), (tgt & 0x7FFFFFFFu32).toU64()))
+  proof by bv
+
+// ---- 5. ADRP + ADD (FX_ADRP, FX_ADRF) ---------------------------------------------------------
+
+// the pair the resolver writes (adrp page delta, add of the low 12 bits into `add rd, rd, #0`)
+// computes exactly the address
+law adrp_add_roundtrip(pc: U64, addr: U64, rd: U32):
+  !ncAdrpInRange(ncAdrpPages(pc, addr)) ||
+    ncAdrpTarget(pc, ncAdrpEnc(rd, pc, addr), encAddImm(1u32, rd, rd, 0u32, 0u32) | ((addr & 0xFFFu64).truncU32() << 10u32)) == addr
+  proof by bv
+
+// moving the site and the target by whole pages keeps the page delta
+law adrp_page_rebase(pc: U32, addr: U32, pages: U32):
+  ncAdrpPages(pc.toU64() + (pages.toU64() << 12u64), addr.toU64() + (pages.toU64() << 12u64)) == ncAdrpPages(pc.toU64(), addr.toU64())
+  proof by bv
+
+// inside the 4 GiB window every adrp reaches
+law adrp_window(pc: U32, addr: U32): ncAdrpInRange(ncAdrpPages(pc.toU64(), addr.toU64()))
+  proof by bv
+
+// ---- 6. the header ----------------------------------------------------------------------------
+
+law header_accepts(t: U64, abi: U64): ncHeaderOk(NATOBJ_MAGIC, NATOBJ_VERSION, t, abi, t, abi)
+  proof by bv
+law header_rejects_magic(mg: U64, v: U64, t: U64, abi: U64): mg == NATOBJ_MAGIC || !ncHeaderOk(mg, v, t, abi, t, abi)
+  proof by bv
+law header_rejects_version(v: U64, t: U64, abi: U64): v == NATOBJ_VERSION || !ncHeaderOk(NATOBJ_MAGIC, v, t, abi, t, abi)
+  proof by bv
+law header_rejects_target(t: U64, wt: U64, abi: U64): t == wt || !ncHeaderOk(NATOBJ_MAGIC, NATOBJ_VERSION, t, abi, wt, abi)
+  proof by bv
+law header_rejects_abi(a: U64, wa: U64, t: U64): a == wa || !ncHeaderOk(NATOBJ_MAGIC, NATOBJ_VERSION, t, a, t, wa)
+  proof by bv
+
+// ---- 7. the merged layout ---------------------------------------------------------------------
+
+// the runtime's text starts on a 64-byte boundary after the app's, less than 64 bytes later, and
+// every runtime offset lands after the app text and inside the runtime's block
+law text_layout_disjoint(appLen: U32, fo: U32, rtLen: U32):
+  fo.toU64() >= rtLen.toU64() ||
+    (ncRebase(fo.toU64(), ncRtBase(appLen.toU64())) >= appLen.toU64() &&
+     ncRebase(fo.toU64(), ncRtBase(appLen.toU64())) < ncRtBase(appLen.toU64()) + rtLen.toU64() &&
+     (ncRtBase(appLen.toU64()) & 63u64) == 0u64 &&
+     ncRtBase(appLen.toU64()) -% appLen.toU64() < 64u64)
+  proof by bv
+
+// text, read-only constants and writable data are ordered, disjoint and aligned (16 bytes for the
+// constants, the page for the data: 16 KiB Mach-O, 4 KiB ELF)
+law image_layout_disjoint(textOff: U32, textLen: U32, constLen: U32, macho: Bool):
+  ncConstOff(textOff.toU64(), textLen.toU64()) >= textOff.toU64() + textLen.toU64() &&
+  (ncConstOff(textOff.toU64(), textLen.toU64()) & 15u64) == 0u64 &&
+  ncDataOff(ncConstOff(textOff.toU64(), textLen.toU64()), constLen.toU64(), if (macho) MO_PAGE else ELF_PAGE) >=
+    ncConstOff(textOff.toU64(), textLen.toU64()) + constLen.toU64() &&
+  (ncDataOff(ncConstOff(textOff.toU64(), textLen.toU64()), constLen.toU64(), if (macho) MO_PAGE else ELF_PAGE) &
+    ((if (macho) MO_PAGE else ELF_PAGE) - 1u64)) == 0u64
+  proof by bv
