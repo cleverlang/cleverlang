@@ -1927,11 +1927,15 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
 /-- Native syscall adapters. Keep in sync with clever_io.c and clever_sys.c (include_str revision 28). -/
-def ioRuntimeC (platform : Core.Platform) : Except String String := do
+def ioRuntimeC (platform : Core.Platform) (addon := false) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
   let host := host.replace "#include \"clever_sys.c\"" sys
-  return host.replace "#include \"clever_sys.inc\"" (← systemC platform)
+  return host.replace "#include \"clever_sys.inc\"" (← systemC platform) ++
+    (if addon then "\n" ++ (include_str "../runtime/clever_addon.c") else "")
+
+def addonLink (platform : Core.Platform) : List String :=
+  if platform.os == "darwin" then ["-Wl,-export_dynamic"] else ["-Wl,--export-dynamic", "-ldl"]
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
 def exeMainCheck (core : Core.Program) : Except String Unit := do
@@ -1947,6 +1951,7 @@ value of every other capability parameter, calls `clever_main`, and exits. With 
 def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps := none) :
     Except String (List String) := do
   exeMainCheck core
+  if let some caps := sandbox then Backend.Sandbox.check core caps
   let some f := core.findFunc? "clever_main" | throw "--exe: no main"
   let status := f.ret == .uint .w8
   let env := core.recordEnv
@@ -1978,6 +1983,8 @@ def ioPreamble (platform : Core.Platform) : String :=
 /-- Both native backends share the checked platform module and foreign-call boundary. -/
 def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) (specializeHeap := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+  let caps := Backend.Sandbox.capsOf m
+  if host.sandbox || core.netPolicy.isSome then Backend.Sandbox.check core caps
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if darwin && host.sandbox then throw "cleverlibc --sandbox requires Linux Landlock"
@@ -1989,7 +1996,9 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
   let app := Backend.C.dropUnreachable m
   let sharedHeap := !specializeHeap || app.funcs.any fun f =>
     f.name == "clv$sched$run" || (Backend.C.flatInsts f.body).any (· matches .par ..)
-  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin
+  if caps.nativeAddon && !darwin && sharedHeap then
+    throw "NativeAddon on Linux requires the single-threaded LLVM host (platform TLS belongs to the dynamic loader)"
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin caps.nativeAddon
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
@@ -2015,12 +2024,61 @@ def initialCapabilities (core : Core.Program) : Except String (List (Array UInt8
     let size := Ty.sizeOf core.recordEnv q.ty
     Flow.Lower.writeValue core.recordEnv (Array.replicate size 0) 0 ((args[k]?).getD .unit)
 
+/-- By-value FP callback parameters use the platform FP register bank at the
+dynamic ABI boundary. Flow's internal convention transports the same bits in
+integer registers. Preserve it for all calls within the application. -/
+def addonFPArgs (core : Core.Program) : List (String × List Nat) := Id.run do
+  let mut fpArgs := []
+  for f in core.funcs do
+    if !f.isExport then continue
+    let mut index := if f.ret.isAggregate then 1 else 0
+    let mut indices := []
+    for p in f.params do
+      if p.mode == .own && (p.ty matches .float ..) then indices := index :: indices
+      index := index + (Flow.Lower.paramVTys p).length
+    if !indices.isEmpty then fpArgs := (f.name, indices) :: fpArgs
+  return fpArgs
+
+def cAddonABI (core : Core.Program) (m : Flow.Module) :
+    Except String (Flow.Module × List String) := do
+  let fp := addonFPArgs core
+  if fp.isEmpty then return (m, [])
+  let mut wrappers := []
+  let mut funcs := #[]
+  for f in m.funcs do
+    let some n := f.export_ | funcs := funcs.push f; continue
+    let some args := fp.lookup n | funcs := funcs.push f; continue
+    unless Backend.C.validSymbol n do throw s!"C backend: invalid callback symbol `{n}`"
+    let impl := "clever_bits_" ++ n
+    let locals := f.locals.foldl (fun h l => h.insert l.id l) ({} : Std.HashMap Flow.LocalId Flow.Local)
+    let proto ← Backend.C.signature impl f locals
+    let mut params := []
+    let mut converts := []
+    let mut argv := []
+    for (t, i) in f.paramTys.zipIdx do
+      let arg := s!"a{i}"
+      if args.contains i then
+        let ft := if Backend.C.retTyName [t] == "uint64_t" then "double" else "float"
+        params := params ++ [s!"{ft} {arg}"]
+        converts := converts ++ [s!"  {Backend.C.declare t s!"v{i}"}; __builtin_memcpy(&v{i}, &{arg}, sizeof v{i});"]
+        argv := argv ++ [s!"v{i}"]
+      else
+        params := params ++ [Backend.C.declare t arg]
+        argv := argv ++ [arg]
+    let ret := Backend.C.retTyName f.results
+    let stmt := if f.results.isEmpty then "" else "return "
+    wrappers := wrappers ++ [proto ++ ";", s!"{ret} {n}({", ".intercalate params}) \{"] ++
+      converts ++ [s!"  {stmt}{impl}({", ".intercalate argv});", "}"]
+    funcs := funcs.push { f with export_ := some impl }
+  return ({ m with funcs := funcs.toList }, wrappers)
+
 def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) : Except String String := do
   let (u, sm) ← linuxModules core m host platform
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true) (darwinBare := darwin)
+  let (m, wrappers) ← if (Backend.Sandbox.capsOf m).nativeAddon then cAddonABI core m else pure (m, [])
   let code ← Backend.C.emitCWith .native m false host (linuxBare := true)
   let some main := core.findFunc? "clever_main" | throw "missing main"
   let mut init := ["static uint64_t sysabi_main(void) {"]
@@ -2064,7 +2122,7 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
   if darwin then
     init := init ++ ["int main(int argc, char **argv, char **env) { return (int)sysio_boot(argc, (uintptr_t)argv, (uintptr_t)env); }"]
   let lines := [defs] ++ Backend.C.runtimePrelude.drop 3 ++
-    [SystemIO.linuxInstructions u arm darwin, rt, code] ++ init
+    [SystemIO.linuxInstructions u arm darwin, rt, code] ++ wrappers ++ init
   let c := "\n".intercalate lines
   if (c.splitOn "\n").any (fun line => line.trimAsciiStart.startsWith "#include") then throw "cleverlibc: unsupported instruction requiring headers"
   return c
@@ -2081,11 +2139,14 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   let m ← toFlow core .c optimize proven opts
   if noabort then checkNoAbortBuild core m
   if cleverlibc then return ← linuxExe core m host platform
+  let caps := Backend.Sandbox.capsOf m
+  let (m, wrappers) ← if caps.nativeAddon then cAddonABI core m else pure (m, [])
   let c ← Backend.C.emitCWith .native m false host
-  let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
+  let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none)
+  let entry := wrappers ++ entry
   pure (ioPreamble platform ++ c ++ "
 /* runtime/clever_io.c */
-" ++ (← ioRuntimeC platform) ++ "
+" ++ (← ioRuntimeC platform caps.nativeAddon) ++ "
 ".intercalate entry)
 
 /-- `compileExeCore` of a source file. -/

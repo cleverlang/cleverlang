@@ -339,12 +339,20 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
   let syms := p.funcs.filterMap fun f => (isMember f).map fun (c, m) =>
     (f.name, hostSymbol c f, modelFn c m f.name)
   let entry := p.funcs.find? fun f => f.name == "main" && f.params.any (·.ty == .record "Io")
+  -- A callback borrowing a NativeAddon environment is an entry point only
+  -- for a library or an executable granted NativeAddon. Otherwise normal
+  -- reachability removes it (including from sandboxed/Wasm-only hosts).
+  let native (t : Ty) := t == .record "NativeAddon" || t == .record "NativeModule" || match t with
+    | .record n => (p.recordEnv.find? n).any (·.fields.head?.any (·.ty == .record "NativeAddon"))
+    | _ => false
+  let noAddon := entry.any fun f => !f.params.any (native ·.ty)
   let callee : String → String := fun n =>
     if n == "main" && entry.isSome then "clever_main"
     else ((syms.find? (·.1 == n)).map (·.2.1)).getD n
   let rec_ : String → String := fun n => instName wc n
   let funcs := p.funcs.map fun f =>
     let f' := substFunc toModel callee rec_ id f
+    let f' := if noAddon && f.isExport && f.params.any (native ·.ty) then { f' with isExport := false } else f'
     match isMember f with
     | some _ => { f' with name := callee f.name, isPure := false }
     | none => if f.name == "main" && entry.isSome then { f' with name := "clever_main", isExport := true } else f'
@@ -368,7 +376,7 @@ def checkPlatformNames (p : Program) : Except String Unit := do
       let sym := match p.caps.find? (fun (c, _) => f.name.startsWith (c ++ "$")) with
         | some (c, _) => hostSymbol c f
         | none => f.name
-      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_"].any (sym.startsWith ·) ||
+      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_", "clever_addon_"].any (sym.startsWith ·) ||
 
           ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then
         throw (f.pos.errorAt s!"private platform symbol `{sym}` is reserved for compiler-embedded I/O")

@@ -18,7 +18,7 @@ def start (arm : Bool) : String :=
     asm ++ "\", \"~{memory}\"()\n  unreachable\n}\n"
 
 private def tls (c : Context) : M String := do
-  if c.darwin then return ← bindVal "load ptr, ptr @clv.local, align 8"
+  if c.darwin || (c.single && !c.system) then return ← bindVal "load ptr, ptr @clv.local, align 8"
   let asm := if c.arm then "mrs $0, tpidr_el0" else "movq %fs:0, $0"
   bindVal ("call ptr asm sideeffect \"" ++ asm ++ "\", \"=r,~{memory}\"()")
 
@@ -76,7 +76,9 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
     if c.darwin then throw "LLVM: Linux syscall in Darwin runtime"
     syscall c.arm (name == "sysabi_clone") args
   | "sysabi_install" =>
-    if c.darwin then
+    -- The dynamic loader owns the platform TLS register. The single-thread
+    -- addon host keeps its Clever scratch in the same slot as Darwin.
+    if c.darwin || c.systemImports.contains "sysabi_loader_dlopen" then
       emit s!"store ptr {args[0]!}, ptr @clv.local, align 8"
       return ""
     if c.arm then
@@ -97,6 +99,9 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   | "sysabi_dispatch" =>
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, ptr {args[2]!}, ptr {args[3]!})"
+  | "sysabi_addon_call" =>
+    let fn ← cast "inttoptr" "i64" "ptr" args[0]!
+    bindVal s!"call i64 {fn}(i64 {args[1]!}, i64 {args[2]!})"
   | "sysabi_jit_call4" =>
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, i64 {args[2]!}, i64 {args[3]!}, i64 {args[4]!})"

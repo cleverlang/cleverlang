@@ -25,8 +25,9 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
       some (caps.fs, caps.net, caps.jit)
     else none
 
+  let fpArgs := if (Backend.Sandbox.capsOf app).nativeAddon then Driver.addonFPArgs core else []
   let rt : Runtime := {
-    sandbox, single := !u.sharedHeap
+    sandbox, fpArgs, single := !u.sharedHeap
     flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
   emitLLVM app arm (some rt) darwin
 
@@ -80,14 +81,28 @@ def build (ir out : String) (platform : Core.Platform) (keep release : Bool) : I
       let archFlags := if arm then #["-mattr=-outline-atomics"] else #[]
       run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
         "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[bc, "-o", obj])
+      let addon := ir.contains "declare ptr @dlopen("
       if darwin then
         let (sdk,version) ← appleSDK
-        run "/usr/bin/ld" #["-arch","arm64","-platform_version","macos","15.0",version,
-          "-syslibroot",sdk,"-pie","-dead_strip",obj,"-lSystem","-o",out]
+        run "/usr/bin/ld" (#["-arch","arm64","-platform_version","macos","15.0",version,
+          "-syslibroot",sdk,"-pie","-dead_strip",obj,"-lSystem","-o",out] ++
+          (if addon then #["-export_dynamic"] else #[]))
       else
         let some linker ← locate "ld.lld" | throw (IO.userError "ld.lld required for Linux LLVM builds")
-        run linker (#["--gc-sections","-static","-pie","--no-dynamic-linker","-z","noexecstack",
-          "-z","relro","-z","now","-e","_start"] ++ (if release then #["-s"] else #[]) ++ #[obj,"-o",out])
+        let mode ← if addon then do
+            let root := (← IO.getEnv "CLEVER_LINUX_SYSROOT").getD ""
+            let arch := if arm then "aarch64" else "x86_64"
+            let loader := if arm then "/lib/ld-linux-aarch64.so.1" else "/lib64/ld-linux-x86-64.so.2"
+            let dirs := ["/lib/" ++ arch ++ "-linux-gnu", "/lib64", "/lib"]
+            let some dir ← dirs.findM? (fun d => (FilePath.mk (root ++ d ++ "/libc.so.6")).pathExists)
+              | throw (IO.userError "NativeAddon requires glibc; set CLEVER_LINUX_SYSROOT to the target sysroot")
+            let lib := root ++ dir
+            let dl := lib ++ "/libdl.so.2"
+            pure (#["--export-dynamic","--dynamic-linker",loader,lib ++ "/libc.so.6"] ++
+              (if ← (FilePath.mk dl).pathExists then #[dl] else #[]))
+          else pure #["-static","--no-dynamic-linker"]
+        run linker (#["--gc-sections","-pie","-z","noexecstack","-z","relro","-z","now","-e","_start"] ++
+          (if release then #["-s"] else #[]) ++ #[obj,"-o",out] ++ mode)
       return 0
   catch e =>
     IO.eprintln s!"clever LLVM: {e}"

@@ -892,6 +892,50 @@ cap class Jit models JitAt {
     (Jit(2u64 *% this.stream +% 1u64, 0), Jit(2u64 *% this.stream +% 2u64, 0))
 }
 
+// Native libraries and their callback ABI have the authority of this process.
+// This capability is never part of Io. The interpreter cannot load libraries.
+pure extern fun ioAddonAnswer(stream: U64, n: U64): U64
+data NativeAddonAt(val stream: U64, val ops: U64)
+fun NativeAddonAt.answer(&mut this): U64 {
+  val r = ioAddonAnswer(this.stream, this.ops)
+  this = NativeAddonAt(this.stream, this.ops +% 1)
+  r
+}
+fun NativeAddonAt.open(&mut this, path: &Bytes): U64 = this.answer()
+fun NativeAddonAt.sym(&mut this, handle: U64, name: &Bytes): U64 = this.answer()
+fun NativeAddonAt.callNapiInit(&mut this, fnPtr: U64, env: U64, exports: U64): U64 = this.answer()
+fun NativeAddonAt.close(&mut this, handle: U64): U64 = this.answer()
+fun NativeAddonAt.registration(&mut this): U64 = this.answer()
+fun NativeAddonAt.address(&mut this): U64 = this.answer()
+fun NativeAddonAt.pin(&mut this, bytes: &mut Bytes): U64 = this.answer()
+fun NativeAddonAt.read(&mut this, p: U64, width: U64): U64 = this.answer()
+fun NativeAddonAt.write(&mut this, p: U64, width: U64, x: U64) { this.answer() }
+
+@world
+cap class NativeAddon models NativeAddonAt {
+  extern fun open(&mut this, path: &Bytes): U64 = "clever_addon_open"
+  extern fun sym(&mut this, handle: U64, name: &Bytes): U64 = "clever_addon_sym"
+  extern fun callNapiInit(&mut this, fnPtr: U64, env: U64, exports: U64): U64 = "clever_addon_call"
+  extern fun close(&mut this, handle: U64): U64 = "clever_addon_close"
+  extern fun registration(&mut this): U64 = "clever_addon_registration"
+
+  // Trusted FFI marshalling only. The receiver and pinned buffer must not
+  // move, resize, share or expire while foreign code holds their addresses.
+  extern fun address(&mut this): U64 = "clever_addon_address"
+  extern fun pin(&mut this, bytes: &mut Bytes): U64 = "clever_addon_pin"
+  extern fun read(&mut this, p: U64, width: U64): U64 = "clever_addon_read"
+  extern fun write(&mut this, p: U64, width: U64, x: U64) = "clever_addon_write"
+}
+
+// A constructor-based addon passes this record instead of exporting its
+// initializer. Only the constructor callback gets this one-way capability.
+data NativeModuleAt(val versionFlags: U64, val filename: U64, val init: U64)
+fun NativeModuleAt.register(&this) {}
+@world
+cap class NativeModule models NativeModuleAt {
+  extern fun register(&this) = "clever_addon_register"
+}
+
 // ---- the root ---------------------------------------------------------------------------
 
 // what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` via `main(io: Io, jit: Jit)`)

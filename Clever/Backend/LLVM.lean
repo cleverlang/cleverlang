@@ -336,7 +336,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
       bounds := bounds.insert d (min hi (bounds.getD d hi))
   let c := { c with pointers := info.pointers, bounds }
   let params := ", ".intercalate info.params
-  let link := if external c f then (if c.bare then "hidden " else "") else "internal "
+  let link := if external c f then (if c.bare && (c.system || f.name == "clever_main") then "hidden " else "") else "internal "
   let attr := if c.coldFns.contains f.name then "cold noinline" else if f.noinline then "noinline"
     else if f.alwaysInline then "alwaysinline" else ""
   let attr := if c.exits then attr ++ " noreturn nounwind" else attr
@@ -399,12 +399,40 @@ private def conventions (m : Flow.Module) (arm system : Bool) :
     cc := Std.HashMap.insert cc f.name conv
   return (cc,cold)
 
-private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String) : M Unit := do
+/-- Flow passes floats as bit vectors. A dynamically linked callback must
+instead use the platform FP argument registers. Keep direct calls in Flow's
+convention and put a C ABI entry point in front of the implementation. -/
+private def callbackABI (f : Func) (name : String) (floats : List Nat) : M Unit := do
+  let mut params := #[]
+  let mut args := #[]
+  let mut casts := #[]
+  for (t,i) in f.paramTys.zipIdx do
+    let bits := ty t
+    if floats.contains i then
+      let fp := if bits == "i64" then "double" else "float"
+      params := params.push s!"{fp} %v{i}"
+      casts := casts.push s!"%a{i} = bitcast {fp} %v{i} to {bits}"
+    else
+      params := params.push s!"{bits} %a{i}"
+    args := args.push s!"{bits} %a{i}"
+  let r := resultTy f.results
+  line s!"define {r} @{name}({", ".intercalate params.toList}) \{"
+  for instr in casts do emit instr
+  let call := s!"call {r} @app.bits.{name}({", ".intercalate args.toList})"
+  if r == "void" then emit call; emit "ret void"
+  else emit ("%r = " ++ call); emit s!"ret {r} %r"
+  line "}"
+
+private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String)
+    (fpArgs : List (String × List Nat) := []) : M Unit := do
   let (cc,coldFns) := conventions m arm system
   let mut systemImports := {}
-  if system && darwin then
+  if system then
     for im in m.imports do
-      if let some abi := Darwin.systemImport im then
+      let abi := if im.name.startsWith "sysabi_loader_" then
+          some { im with name := (im.name.drop "sysabi_loader_".length).toString }
+        else if darwin then Darwin.systemImport im else none
+      if let some abi := abi then
         declare s!"declare {resultTy abi.results} @{abi.name}{prototype abi}"
         systemImports := Std.HashMap.insert systemImports im.name abi
   let tag := if system then "os" else "app"
@@ -413,7 +441,10 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
     let sym ← match f.export_ with
       | some n => do
         unless validName n do throw s!"LLVM: invalid export {n}"
-        pure (symbol n)
+        if let some indices := fpArgs.lookup n then
+          callbackABI f n indices
+          pure ("@app.bits." ++ n)
+        else pure (symbol n)
       | none => pure s!"@{tag}.f{i}"
     names := Std.HashMap.insert names f.name sym
   let mut data := {}
@@ -436,6 +467,7 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
     catch e => throw s!"in {f.name}: {e}"
 
 structure Runtime where
+  fpArgs : List (String × List Nat) := []
   sandbox : Option (Bool × Bool × Bool) := none
 
   single : Bool := false
@@ -474,7 +506,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
       for sig in ["ptr @sysio_alloc(i64, i32)","void @sysio_free(ptr)","ptr @sysio_resize(ptr, i64)",
                   "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
         declare ("declare " ++ sig)
-    unit app arm darwin false runtime.isSome false crypto []
+    unit app arm darwin false runtime.isSome (runtime.any (·.single)) crypto [] ((runtime.map (·.fpArgs)).getD [])
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

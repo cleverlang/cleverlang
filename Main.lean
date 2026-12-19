@@ -430,6 +430,7 @@ def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : O
         let opt := if host.debugFile.isSome then #["-g", "-O0"] else #["-O3"]
         let ccArgs := #["-std=c11"] ++ opt ++ #["-w", cfile] ++ rt.toArray ++ links.toArray ++ #["-o", p] ++
           (if cleverlibc then (if release && pf.os == "linux" then #["-Wl,-s"] else #[]) else #["-lpthread"])
+        let ccArgs := if csrc.contains "clever_addon_open(" then ccArgs ++ (Driver.addonLink pf).toArray else ccArgs
         let ccArgs := match target with
           | some t => t.linkPre.toArray ++ ccArgs ++ t.linkPost.toArray
           | none => ccArgs

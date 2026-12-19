@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 16). -/
+Keep in sync with the embedded files (include_str revision 17). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -98,6 +98,7 @@ def linuxSources : List (String × String) := [
   ("threads.clvr", include_str "../../lib/std/src/sys/cleverlibc/threads.clvr"),
   ("io.clvr", include_str "../../lib/std/src/sys/cleverlibc/io.clvr"),
   ("jit.clvr", include_str "../../lib/std/src/sys/cleverlibc/jit.clvr"),
+  ("addon.clvr", include_str "../../lib/std/src/sys/cleverlibc/addon.clvr"),
   ("fs.clvr", include_str "../../lib/std/src/sys/cleverlibc/fs.clvr"),
   ("mapping.clvr", include_str "../../lib/std/src/sys/cleverlibc/mapping.clvr"),
   ("scan.clvr", include_str "../../lib/std/src/sys/cleverlibc/scan.clvr"),
@@ -109,12 +110,14 @@ def linuxSources : List (String × String) := [
   ("clock.clvr", include_str "../../lib/std/src/sys/clock.clvr"),
   ("args.clvr", include_str "../../lib/std/src/sys/args.clvr")]
 
-def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false) : Except String LinuxUnit := do
+def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false)
+    (addon := false) : Except String LinuxUnit := do
   let mut ds := []
   let mut globals := []
   let mut entry := ""
   let files := if darwin then darwinSources ++ linuxSources.filter (·.1 != "linux.clvr") else linuxSources
   for (file, src) in files do
+    if !addon && file == "addon.clvr" then continue
     let mut lines := #[]
     for line in src.splitOn "\n" do
       match line.splitOn " " with
@@ -145,9 +148,9 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
       -- Shared world routines declare the host adapters as externs. On Linux
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
-        if f.isExtern && file != "abi.clvr" && !file.startsWith "darwin_arm64/" then continue
+        if f.isExtern && file != "abi.clvr" && file != "addon.clvr" && !file.startsWith "darwin_arm64/" then continue
       ds := mark (.system file) d :: ds
-  let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}"
+  let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}\nconst dynamicHost: Bool = {addon}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"
   return { sharedHeap, ast := { decls := limit.decls ++ ds.reverse }, globals := globals.reverse, entry }
 
@@ -222,6 +225,9 @@ static inline void sysabi_invoke(uint64_t fn,uint64_t ctx,uint64_t lo,uint64_t h
 }
 static inline uint64_t sysabi_dispatch(uint64_t cb,uint64_t fn,uint8_t *frame,uint8_t *s) {
   return ((uint64_t(*)(uint64_t,uint8_t *,uint8_t *))cb)(fn,frame,s);
+}
+static inline uint64_t sysabi_addon_call(uint64_t fn,uint64_t env,uint64_t arg) {
+  return (uintptr_t)((void *(*)(void *,void *))fn)((void *)env,(void *)arg);
 }
 static inline uint64_t sysabi_jit_call4(uint64_t fn,uint64_t a0,uint64_t a1,uint64_t a2,uint64_t a3) {
   return ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t))fn)(a0,a1,a2,a3);

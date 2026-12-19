@@ -29,6 +29,17 @@ OUT=out/sandbox
 rm -rf "$OUT"; mkdir -p "$OUT"
 if [[ $(uname -s) != Darwin ]]; then echo "tests/sandbox: the Seatbelt run needs macOS (skipped)"; exit 0; fi
 fail=0
+# Native code cannot be confined by the host-call policy. Check the grant
+# even when the optimizer removes all operations, and before either linker.
+for op in 'addon.open(b"not-loaded.node")' ''; do
+  echo "fun main(io: Io, addon: NativeAddon) { $op }" > "$OUT/native.clvr"
+  for backend in '' '--llvm --cleverlibc --platform darwin-arm64'; do
+    if "$CLEVER" c "$OUT/native.clvr" --exe --sandbox $backend -o "$OUT/native" 2>"$OUT/native.err" ||
+        ! grep -q -- '--sandbox: capability NativeAddon is forbidden' "$OUT/native.err"; then
+      echo "FAIL NativeAddon not rejected before link ($backend)"; fail=1
+    fi
+  done
+done
 want_pure="probe open_outside=EPERM create_root=EPERM socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
 want_fs="probe open_outside=EPERM create_root=ok socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
 want_net="probe open_outside=EPERM create_root=EPERM socket=ok bind=ok connect=ok(ECONNREFUSED) fork=EPERM exec=EPERM"
@@ -42,6 +53,9 @@ echo "== kernel enforcement (macOS $(sw_vers -productVersion) Seatbelt)"
 for p in pure fs net fsnet; do
   "$CLEVER" c tests/sandbox/$p.clvr --exe --sandbox --link tests/sandbox/probe.c -o "$OUT/$p"
   "$CLEVER" c tests/sandbox/$p.clvr --exe --link tests/sandbox/probe.c -o "$OUT/$p-open"
+  if nm -u "$OUT/$p-open" | grep -E '_(dlopen|dlsym|dlclose)$'; then
+    echo "FAIL $p: dynamic loader in a build without NativeAddon"; fail=1
+  fi
   caps=$("$CLEVER" c tests/sandbox/$p.clvr --exe --print-sandbox | head -1 | sed 's/.*: //')
   w="caps_$p"; [[ $caps == "${!w}" ]] || { echo "FAIL $p: capabilities $caps, want ${!w}"; fail=1; }
   mkdir -p "$OUT/root-$p" "$OUT/root-$p-open"

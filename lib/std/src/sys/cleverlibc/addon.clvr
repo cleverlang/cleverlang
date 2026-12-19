@@ -1,0 +1,69 @@
+// This unit is absent from builds without NativeAddon. Only this trusted
+// boundary translates between LP64 words and native addresses.
+extern fun sysabi_loader_dlopen(s: RawPtr, flags: U32): RawPtr
+extern fun sysabi_loader_dlsym(h: RawPtr, s: RawPtr): RawPtr
+extern fun sysabi_loader_dlclose(h: RawPtr): U32
+extern fun sysabi_addon_call(fn: U64, env: U64, arg: U64): U64
+
+unsafe fun addonName(src: RawPtr, n: U64): Bool {
+  if (n == 0 || n >= 4096) { return false }
+  val dst = tls(4096)
+  for (i in 0u64 until n) {
+    val c = byteAt(src, i)
+    if (c == 0) { return false }
+    putByte(dst, i, c)
+  }
+  putByte(dst, n, 0)
+  true
+}
+// Loader scratch (4096..8199) is live only across dlopen and the
+// immediately following registration read; other I/O reuses this space.
+unsafe fun clever_addon_register(mod: RawPtr) { putWord(tls(8192), 0, wordAt(mod, 16)) }
+unsafe fun clever_addon_registration(capPtr: RawPtr): U64 {
+  advance(capPtr, 8, 1)
+  val init = wordAt(tls(8192), 0)
+  putWord(tls(8192), 0, 0)
+  init
+}
+unsafe fun clever_addon_open(capPtr: RawPtr, path: RawPtr, n: U64): U64 {
+  advance(capPtr, 8, 1)
+  putWord(tls(8192), 0, 0)
+  if (!addonName(path, n)) { return 0 }
+  addr(sysabi_loader_dlopen(tls(4096), if (targetOs() == "darwin") 6u32 else 2u32))
+}
+unsafe fun clever_addon_sym(capPtr: RawPtr, h: U64, name: RawPtr, n: U64): U64 {
+  advance(capPtr, 8, 1)
+  if (h == 0 || !addonName(name, n)) { return 0 }
+  addr(sysabi_loader_dlsym(ptr(h), tls(4096)))
+}
+unsafe fun clever_addon_call(capPtr: RawPtr, fn: U64, env: U64, arg: U64): U64 {
+  advance(capPtr, 8, 1)
+  if (fn == 0) 0u64 else sysabi_addon_call(fn, env, arg)
+}
+unsafe fun clever_addon_close(capPtr: RawPtr, h: U64): U64 {
+  advance(capPtr, 8, 1)
+  if (h != 0 && sysabi_loader_dlclose(ptr(h)) == 0) 0u64 else sysFail
+}
+unsafe fun clever_addon_address(capPtr: RawPtr): U64 {
+  advance(capPtr, 8, 1)
+  addr(capPtr)
+}
+unsafe fun clever_addon_pin(capPtr: RawPtr, p: RawPtr, n: U64): U64 {
+  advance(capPtr, 8, 1)
+  if (n == 0) 0u64 else addr(p)
+}
+unsafe fun clever_addon_read(capPtr: RawPtr, p: U64, width: U64): U64 {
+  advance(capPtr, 8, 1)
+  if (p == 0) { return 0 }
+  if (width == 8) { return wordAt(ptr(p), 0) }
+  if (width == 4) { return get32(ptr(p), 0) }
+  if (width == 1) { return byteAt(ptr(p), 0) }
+  0
+}
+unsafe fun clever_addon_write(capPtr: RawPtr, p: U64, width: U64, x: U64) {
+  advance(capPtr, 8, 1)
+  if (p == 0) { return }
+  if (width == 8) { putWord(ptr(p), 0, x) }
+  if (width == 4) { put32(ptr(p), 0, x) }
+  if (width == 1) { putByte(ptr(p), 0, x) }
+}

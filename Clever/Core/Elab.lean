@@ -2747,6 +2747,14 @@ partial def heapEnumE (t : Ty) : ElabM Bool := do
     | none => pure false
   | _ => pure false
 
+/-- A native callback borrows back its own Clever environment. Its first
+field is the actual (affine) authority, not a host-supplied heap handle.
+This does not permit heap records by value, or ordinary aggregate FFI. -/
+partial def addonEnv (t : Ty) : ElabM Bool := do
+  let .record n := t | return false
+  let some d := RecordEnv.find? (← get).datas n | return false
+  return d.fields.head?.any (·.ty == .record "NativeAddon") && (← capWorld "NativeAddon")
+
 /-- Where a heap record may not be written yet (SPEC-v3 §2.12): constants, law parameters,
 the host boundary, arrays, tuples. -/
 partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
@@ -2784,6 +2792,7 @@ partial def checkHeapRecUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
       | _ => pure ()
   if (← heapRecE t) then
     let what := if t matches .array .. then "an array of heap values" else "a record holding heap values"
+    if u == .paramRef true && (← addonEnv t) then return
     match u with
     -- a fixed array of `Bytes` / `String` constants: each element an immortal `.rodata` block
     | .constTy => unless roConstTy t do throwAt p s!"not implemented yet: constants of {t}, {what}"
@@ -6838,7 +6847,10 @@ partial def elabRecordCons (p : Pos) (rn : String) (args : List Syntax.Arg) (exp
     (tyArgs : Option (List Syntax.TypeExpr) := none) : ElabM Expr := do
   -- unsafe code mints permission tokens (SPEC-v3 §11.4)
   let minted := rn == "Perm" && (← get).f.inUnsafe
-  if ((← capModelOf? rn).isSome && (← get).f.capMember != some rn && !minted) || (← holdsCap? rn).isSome then
+  -- Moving a grant into a callback environment does not mint one. Moves
+  -- still checks the constructor arguments, and the holder stays affine.
+  if ((← capModelOf? rn).isSome && (← get).f.capMember != some rn && !minted) ||
+      ((← holdsCap? rn).isSome && !(← addonEnv (.record rn))) then
     throwAt p s!"cannot construct capability `{rn}`: a capability enters a program only as a parameter of `main` or of an `export` (SPEC-v3 §4.4)"
   let dd ← getData p rn
   checkPrivate p dd none
