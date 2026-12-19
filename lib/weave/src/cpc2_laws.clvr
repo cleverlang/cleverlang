@@ -1,0 +1,247 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// Machine-checked BV laws for CPC2 (cpc2.clvr): the receipt encoding round-trips, the defined-set
+// lattice the joins and loop invariants live in, the call / stack rules, and the digest binding.
+// Every law quantifies over full words. Guarded laws (`!G || C`) have guards that fail on most
+// inputs: `clever laws src/cpc2_laws.clvr --vacuity` shows none holds vacuously.
+// =============================================================================================
+
+// ---- 1. encoding -----------------------------------------------------------------------------------
+
+// a cut head keeps its tag, and its pc delta below 2^62
+law cp2_head_tag(dpc: U64, tag: U64): cp2HeadTag(cp2Head(dpc, tag)) == (tag & 3u64)
+  proof by bv
+
+law cp2_head_dpc(dpc: U64, tag: U64): !(dpc < 0x4000000000000000u64) || cp2HeadDpc(cp2Head(dpc, tag)) == dpc
+  proof by bv
+
+// a loop state word keeps the frame-pointer bit, and every 8-byte-aligned depth
+law cp2_state_fp(depth: U32, fp: Bool): cp2StateFp(cp2StateWord(depth, fp)) == fp
+  proof by bv
+
+law cp2_state_depth(depth: U32, fp: Bool): !((depth & 7u32) == 0u32) || cp2StateDepth(cp2StateWord(depth, fp)) == depth
+  proof by bv
+
+// a LEB128 byte holds the low 7 bits and the continuation bit, nothing else
+law cp2_varbyte_low(x: U64, more: Bool): (cp2VarByte(x, more).toU64() & 127u64) == (x & 127u64)
+  proof by bv
+
+law cp2_varbyte_more(x: U64, more: Bool): (cp2VarByte(x, more) >= 128u8) == more
+  proof by bv
+
+// the mask delta of consecutive loop cuts restores the mask
+law cp2_mask_delta(prev: U64, m: U64): (prev ^ (prev ^ m)) == m
+  proof by bv
+
+// the ABI word keeps the four register counts (each <= 15)
+law cp2_abi_fields(a: U32, b: U32, c: U32, d: U32): {
+  val w = cp2Abi(a, b, c, d)
+  (w & 15u64) == (a & 15u32).toU64() && ((w >> 4u64) & 15u64) == (b & 15u32).toU64() &&
+  ((w >> 8u64) & 15u64) == (c & 15u32).toU64() && (w >> 12u64) == (d & 15u32).toU64()
+}
+  proof by bv
+
+// a pending-edge word keeps the depth (30 bits) and the frame-pointer bit, and is present
+law cp2_pend_roundtrip(depth: U32, fp: Bool): {
+  val p = cp2Pend(depth, fp)
+  cp2PendHas(p) && cp2PendFp(p) == fp && (!(depth < 0x40000000u32) || cp2PendDepth(p) == depth)
+}
+  proof by bv
+
+// ---- 2. the defined-set lattice (joins and loop invariants) ------------------------------------------
+
+law cp2_meet_comm(a: U64, b: U64): cp2Meet(a, b) == cp2Meet(b, a)
+  proof by bv
+
+law cp2_meet_assoc(a: U64, b: U64, c: U64): cp2Meet(cp2Meet(a, b), c) == cp2Meet(a, cp2Meet(b, c))
+  proof by bv
+
+law cp2_meet_idem(a: U64): cp2Meet(a, a) == a
+  proof by bv
+
+// a join never claims more than either path defined
+law cp2_meet_lower(a: U64, b: U64): cp2Covers(a, cp2Meet(a, b)) && cp2Covers(b, cp2Meet(a, b))
+  proof by bv
+
+// a join meets a requirement exactly when both paths do: checking each edge against the declared
+// invariant is the same as checking their meet
+law cp2_meet_covers(a: U64, b: U64, n: U64): cp2Covers(cp2Meet(a, b), n) == (cp2Covers(a, n) && cp2Covers(b, n))
+  proof by bv
+
+law cp2_covers_refl(a: U64): cp2Covers(a, a)
+  proof by bv
+
+// an invariant established once stays established along a chain of covers
+law cp2_covers_trans(a: U64, b: U64, c: U64): !(cp2Covers(a, b) && cp2Covers(b, c)) || cp2Covers(a, c)
+  proof by bv
+
+// a state covering a declared one makes every read the declared one allows safe
+law cp2_covers_use(have: U64, need: U64, loc: U32): !(cp2Covers(have, need) && cp2UseOk(need, loc)) || cp2UseOk(have, loc)
+  proof by bv
+
+// state covering: reflexive, and the declared depth must match exactly
+law cp2_state_covers_refl(d: U32, m: U64, fp: Bool): cp2StateCovers(d, m, fp, d, m, fp)
+  proof by bv
+
+law cp2_state_covers_depth(d: U32, m: U64, fp: Bool, cd: U32, cm: U64, cfp: Bool):
+  !cp2StateCovers(d, m, fp, cd, cm, cfp) || d == cd
+  proof by bv
+
+// ---- 3. registers, calls and the stack -------------------------------------------------------------
+
+// a def makes its location readable and keeps every other location's status
+law cp2_def_use(m: U64, loc: U32): cp2UseOk(cp2Def(m, loc), loc)
+  proof by bv
+
+law cp2_def_keeps(m: U64, loc: U32, other: U32): !(other != loc) || cp2UseOk(cp2Def(m, loc), other) == cp2UseOk(m, other)
+  proof by bv
+
+// non-registers (NOREG, RIP) are always readable
+law cp2_use_nonreg(m: U64, loc: U32): !(loc >= 64u32) || cp2UseOk(m, loc)
+  proof by bv
+
+// after a call: the results are defined, the killed registers are not (unless results), the rest kept
+law cp2_call_defines(m: U64, kill: U64, def: U64): cp2Covers(cp2AfterCall(m, kill, def), def)
+  proof by bv
+
+law cp2_call_kills(m: U64, kill: U64, def: U64): (cp2AfterCall(m, kill, def) & kill & ~def) == 0u64
+  proof by bv
+
+law cp2_call_keeps(m: U64, kill: U64, def: U64): (cp2AfterCall(m, kill, def) & ~kill) == ((m | def) & ~kill)
+  proof by bv
+
+// the call contract is monotone: a stronger state before the call is a stronger state after it
+law cp2_call_monotone(a: U64, b: U64, kill: U64, def: U64):
+  !cp2Covers(a, b) || cp2Covers(cp2AfterCall(a, kill, def), cp2AfterCall(b, kill, def))
+  proof by bv
+
+// ARM64 calls need SP 16-byte aligned; x86-64 calls need depth 8 mod 16 (the entry return address)
+law cp2_align_a64(d: U32): cp2CallAligned(ARCH_A64, d) == ((d & 15u32) == 0u32)
+  proof by bv
+
+law cp2_align_x64(d: U32): cp2CallAligned(ARCH_X64, d) == ((d & 15u32) == 8u32)
+  proof by bv
+
+// an x86-64 push of 8 bytes toggles the alignment: push + call is aligned exactly when the frame is not
+law cp2_align_push(d: U32): cp2CallAligned(ARCH_X64, d +% 8u32) == cp2CallAligned(ARCH_A64, d)
+  proof by bv
+
+// sp += imm then sp -= imm returns to the same depth
+law cp2_sp_inverse(d: U32, imm: U64): cp2SpAdd(cp2SpAdd(d, imm), 0u64 -% imm) == d
+  proof by bv
+
+// a frame of n bytes (sub sp, #n) deepens by n
+law cp2_sp_frame(d: U32, n: U32): cp2SpAdd(d, 0u64 -% n.toU64()) == d +% n
+  proof by bv
+
+// ---- 4. the digest binding and edges ---------------------------------------------------------------
+
+// the step multiplies by an odd constant: the low bit of the state is the low bit of h ^ w (so a
+// flipped low code bit always flips the state)
+law cp2_dig_lowbit(h: U64, w: U32): (cp2DigStep(h, w) & 1u64) == ((h ^ w.toU64()) & 1u64)
+  proof by bv
+
+// changing any one code word changes the step's output (the step is a bijection of the word)
+law cp2_dig_injective(h: U64, a: U32, b: U32): !(a != b) || cp2DigStep(h, a) != cp2DigStep(h, b)
+  proof by bv
+
+// back edges are exactly the branches to a point the forward pass has passed
+law cp2_back_edge(t: U64, pc: U64): cp2IsBack(t, pc) == !(t > pc)
+  proof by bv
+
+// a rejection keeps its class and pc
+law cp2_err_roundtrip(c: U64, pc: U64): cp2ErrClass(cp2Err(c, pc)) == (c & 255u64) &&
+  (!(pc < 0x100000000000000u64) || cp2ErrPc(cp2Err(c, pc)) == pc)
+  proof by bv
+
+// ---- 7. the ARM64 fast path -------------------------------------------------------------------------
+// The verifier classifies plain words with cp2A64Pack instead of rdA64. Its dispatcher is a64Group
+// on every word; control flow and SP writes never take it; on the encoders lib/nat emits it reports
+// exactly the registers they read and write.
+
+// the op0-first dispatcher is a64Group, on all 2^32 words
+law cp2_group_exact(w: U32): cp2Group(w) == a64Group(w)
+  proof by bv
+
+// control flow takes the fast path only as CP2_PK_CTRL, and only for direct branches, calls,
+// compare-and-branch and RET (never BR / BLR / SVC / BRK / system words)
+law cp2_pack_control(w: U32): cp2PkKind(cp2A64Pack(w)) == CP2_PK_CTRL || cp2A64Pack(w) == CP2_PK_NONE ||
+  a64Group(w) < 7u32 || a64Group(w) > 17u32
+  proof by bv
+
+law cp2_pack_ctrl_groups(w: U32): cp2PkKind(cp2A64Pack(w)) != CP2_PK_CTRL ||
+  ((cp2A64Pack(w) >> 48u64) == a64Group(w).toU64() && (a64Group(w) == 7u32 || a64Group(w) == 12u32 ||
+   a64Group(w) == 15u32 || a64Group(w) == 16u32 || a64Group(w) == 17u32))
+  proof by bv
+
+// the branch target without a second dispatch is a64Target's
+law cp2_target_exact(w: U32, pc: U64): cp2Target(w, pc, cp2Group(w)) == a64Target(w, pc)
+  proof by bv
+
+// the fast path never writes SP itself (SPSET / SPGET and base writeback go to the full decoder; the
+// frame moves only by the kinds that say so)
+law cp2_pack_no_sp(w: U32): cp2PkD0(cp2A64Pack(w)) != LOC_SP && cp2PkD1(cp2A64Pack(w)) != LOC_SP &&
+  cp2PkKind(cp2A64Pack(w)) <= CP2_PK_CTRL
+  proof by bv
+
+// ADD (shifted register): defines rd, reads rn and rm
+law cp2_pack_add_reg(sf: U32, rd: U32, rn: U32, rm: U32): !(rd < 31u32 && rn < 31u32 && rm < 31u32) ||
+  cp2A64Pack(encAddReg(sf, rd, rn, rm)) == cp2Pk(CP2_PK_PLAIN, rd, rn, rm, NOREG)
+  proof by bv
+
+// MADD: defines rd, reads rn, rm and ra
+// (stated of the word w the encoder returns: the solver sees w once)
+law cp2_pack_madd(w: U32, sf: U32, rd: U32, rn: U32, rm: U32, ra: U32):
+  !(w == encMadd(sf, rd, rn, rm, ra) && rd < 31u32 && rn < 31u32 && rm < 31u32 && ra < 31u32) ||
+  cp2A64Pack(w) == cp2Pk(CP2_PK_PLAIN, rd, rn, rm, ra)
+  proof by bv
+
+// ADD immediate between general registers: an ADDI (an SP-relative value moves through it)
+law cp2_pack_add_imm(w: U32, sf: U32, rd: U32, rn: U32, imm: U32, sh: U32):
+  !(w == encAddImm(sf, rd, rn, imm, sh) && rd < 31u32 && rn < 31u32) ||
+  cp2A64Pack(w) == cp2Pk(CP2_PK_ADDI, rd, rn, NOREG, NOREG)
+  proof by bv
+
+// ADD immediate between SP and a register (mov x29, sp; mov sp, x29): not the fast path
+law cp2_pack_sp_imm(w: U32, sf: U32, rd: U32, rn: U32, imm: U32, sh: U32):
+  !(w == encAddImm(sf, rd, rn, imm, sh) && ((rd & 31u32) == 31u32) != ((rn & 31u32) == 31u32)) ||
+  cp2A64Pack(w) == CP2_PK_NONE
+  proof by bv
+
+// LDR (unsigned offset): defines rt, reads the base (SP: not a register read)
+law cp2_pack_ldr(size: U32, rt: U32, rn: U32, imm: U32): !(rt < 31u32 && rn < 32u32) ||
+  cp2A64Pack(encLdrImm(size, rt, rn, imm)) == cp2Pk(CP2_PK_PLAIN, rt, if (rn == 31u32) { NOREG } else { rn }, NOREG, NOREG)
+  proof by bv
+
+// STR (unsigned offset): reads the value (XZR: none) and the base
+law cp2_pack_str(size: U32, rt: U32, rn: U32, imm: U32): !(rt < 32u32 && rn < 31u32) ||
+  cp2A64Pack(encStrImm(size, rt, rn, imm)) == cp2Pk(CP2_PK_PLAIN, NOREG, rn, if (rt == 31u32) { NOREG } else { rt }, NOREG)
+  proof by bv
+
+// MOVZ: defines rd, reads nothing
+law cp2_pack_movz(sf: U32, rd: U32, imm: U32, hw: U32): !(rd < 31u32 && ((sf & 1u32) == 1u32 || (hw & 3u32) < 2u32)) ||
+  cp2A64Pack(encMovz(sf, rd, imm, hw)) == cp2Pk(CP2_PK_PLAIN, rd, NOREG, NOREG, NOREG)
+  proof by bv
+
+// STP pre-index on SP (a frame push): reads both registers, moves the frame
+law cp2_pack_stp_pre(w: U32, rt: U32, rt2: U32, imm: U32): !(w == encStpPre(rt, rt2, 31u32, imm) && rt < 31u32 && rt2 < 31u32) ||
+  cp2A64Pack(w) == cp2Pk2(CP2_PK_PAIRSP, NOREG, NOREG, NOREG, rt, rt2)
+  proof by bv
+
+// LDP post-index on SP (a frame pop): defines both registers, moves the frame
+law cp2_pack_ldp_post(w: U32, rt: U32, rt2: U32, imm: U32): !(w == encLdpPost(rt, rt2, 31u32, imm) && rt < 31u32 && rt2 < 31u32) ||
+  cp2A64Pack(w) == cp2Pk2(CP2_PK_PAIRSP, rt, rt2, NOREG, NOREG, NOREG)
+  proof by bv
+
+// a pair writing back to a register base: not the fast path
+law cp2_pack_pair_base(w: U32, rt: U32, rt2: U32, rn: U32, imm: U32):
+  !((w == encStpPre(rt, rt2, rn, imm) || w == encLdpPost(rt, rt2, rn, imm)) && rn < 31u32) || cp2A64Pack(w) == CP2_PK_NONE
+  proof by bv
+
+// SUB / ADD SP, SP, #imm: moves the frame (32-bit forms and SP from or to a register: the full decoder)
+law cp2_pack_spadj(w: U32, imm: U32, sh: U32): !(w == encSubImm(1u32, 31u32, 31u32, imm, sh)) ||
+  cp2A64Pack(w) == cp2Pk(CP2_PK_SPADJ, NOREG, NOREG, NOREG, NOREG)
+  proof by bv

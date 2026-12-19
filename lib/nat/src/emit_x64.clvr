@@ -58,8 +58,8 @@ const X_LEAFN: U8 = 43u8     // SH_DEF: d <- address of function imm (lea rip-re
 const X_STARG: U8 = 44u8     // SH_USE: [rsp + imm] <- a (outgoing stack argument); aux: 0 general, 8 xmm 64-bit, 9 xmm 128-bit
 const X_LDARG: U8 = 45u8     // SH_DEF: d <- [rbp + 16 + imm] (incoming stack argument); aux as X_STARG
 const X_MFENCE: U8 = 46u8    // SH_NONE: mfence (0F AE F0)
-const X_LOCK_XADD: U8 = 47u8 // SH_DU: lock xadd [a], d; aux bit 0 = 64-bit
-const X_XCHG: U8 = 48u8      // SH_DU: xchg [a], d (implicit LOCK); aux bit 0 = 64-bit
+const X_LOCK_XADD: U8 = 47u8 // SH_DU: lock xadd [a], d; aux = width (xAtomicW: 0 32, 1 64, 2 8, 3 16 bits)
+const X_XCHG: U8 = 48u8      // SH_DU: xchg [a], d (implicit LOCK); aux = width
 const X_LOCK_CAS: U8 = 49u8  // SH_DU: d=rax (expected in / old out), a=addr, b=desired; lock cmpxchg [a], b
 const X_LOCK_RMW: U8 = 50u8  // SH_DU: d=rax ([a] in, old out), a=addr, b=val, c=scratch (all inputs); imm=alu opc (0x21 and / 0x09 or / 0x31 xor)
 
@@ -112,6 +112,21 @@ partial fun xMemOp(o: &mut Obj, pfx: U64, w: U32, mp: U64, op: U64, reg: U32, ba
   if (mp == 3u64) { o.wb(0x3Au64, 1u64) }
   o.wb(op, 1u64)
   xMemModrm(o, xhw(reg), base, idx, scale, disp)
+}
+
+// an atomic access [base] of width aux (xAtomicW: 0 32, 1 64, 2 8, 3 16 bits) with register reg:
+// [lock] [66] REX [0F] op ModRM; the 8-bit forms are op - 1 (C0 xadd, B0 cmpxchg, 86 xchg); the
+// REX prefix is always present, so reg 4..7 is spl / bpl / sil / dil
+partial fun xAtomicMem(o: &mut Obj, lock: Bool, aux: U64, mp: U64, op: U64, reg: U32, base: U32) {
+  if (lock) { o.wb(xLockPrefix().toU64(), 1u64) }
+  if (aux == 3u64) { o.wb(0x66u64, 1u64) }
+  xMemOp(o, 0u64, if (aux == 1u64) 1u32 else 0u32, mp, if (aux == 2u64) op - 1u64 else op, reg, base, NONE, 0u64, 0u64)
+}
+
+// an 8 / 16-bit atomic leaves the old value in the low bits of rd: zero-extend it (movzx r32, r8 / r16)
+partial fun xAtomicZext(o: &mut Obj, aux: U64, rd: U32) {
+  if (aux == 2u64) { o.wb(x0fRR(0u32, 0xB6u32, rd, rd).toU64(), 4u64) }
+  if (aux == 3u64) { o.wb(x0fRR(0u32, 0xB7u32, rd, rd).toU64(), 4u64) }
 }
 
 // mov reg, imm64 (shortest form)
@@ -514,15 +529,18 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     return
   }
   if (op == X_LOCK_XADD) {
-    xMemOp(o, xLockPrefix().toU64(), w, 1u64, 0xC1u64, rd, ra, NONE, 0u64, 0u64)
+    xAtomicMem(o, true, aux, 1u64, 0xC1u64, rd, ra)
+    xAtomicZext(o, aux, rd)
     return
   }
   if (op == X_XCHG) {
-    xMemOp(o, 0u64, w, 0u64, 0x87u64, rd, ra, NONE, 0u64, 0u64)
+    xAtomicMem(o, false, aux, 0u64, 0x87u64, rd, ra)
+    xAtomicZext(o, aux, rd)
     return
   }
   if (op == X_LOCK_CAS) {
-    xMemOp(o, xLockPrefix().toU64(), w, 1u64, 0xB1u64, rb, ra, NONE, 0u64, 0u64)
+    xAtomicMem(o, true, aux, 1u64, 0xB1u64, rb, ra)
+    xAtomicZext(o, aux, rd)
     return
   }
   if (op == X_LOCK_RMW) {
@@ -533,8 +551,8 @@ partial fun emitX64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     o.wb(xRR(w, 0x89u32, 0u32, rc).toU64(), 3u64)
     // and/or/xor rc, rb
     o.wb(xRR(w, imm.truncU32(), rb, rc).toU64(), 3u64)
-    // lock cmpxchg [ra], rc
-    xMemOp(o, xLockPrefix().toU64(), w, 1u64, 0xB1u64, rc, ra, NONE, 0u64, 0u64)
+    // lock cmpxchg [ra], rc (at the access width; a narrow rax keeps its zero upper bits)
+    xAtomicMem(o, true, aux, 1u64, 0xB1u64, rc, ra)
     // jne loopAt (short rel8: target - (pc + 2))
     val disp = (loopAt -% (o.text.len +% 2u64)) & 0xFFu64
     o.wb(0x75u64 | (disp << 8u64), 2u64)

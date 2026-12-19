@@ -128,7 +128,8 @@ inst := ['%'N '=' ] op [type] operands
 ```
 
 - An instruction that produces a value is written `%N = op type ...`.
-- `store`, `vset`, `br`, `cbr`, `ret`, `trap` and `trapif` produce no value and take no type.
+- `store`, `vset`, `br`, `cbr`, `ret`, `trap`, `trapif`, `fence` and `atst` produce no value and
+  take no type (`atst` stores at its value's type).
 - `call`, `calli` and `syscall` take a type when they produce a value. A call of a `void`
   function is written `call @f %a` with no type.
 - Operands are comma-separated; `#n` is an immediate.
@@ -154,6 +155,7 @@ inst := ['%'N '=' ] op [type] operands
 | system call | `[%v =] syscall [T] #n %a, ..` | raw: Darwin `svc #0x80`, `x16 = n`; Linux ARM64 `svc #0`, `x8 = n`, Linux x86-64 `syscall`, `rax = n`; ≤ 6 arguments; errors come back as `-errno` on both systems |
 | control | `br bN`, `cbr %c, bT, bF`, `ret`, `ret %a`, `ret %a, %b, ..` | each block ends with exactly one of `br cbr ret trap` |
 | traps | `trap #code`, `trapif #code %c` | prints `trap: <reason>` and exits with status 3. Codes: 1 overflow, 2 division by zero, 3 shift amount, 4 index out of bounds, 5 unreachable, 6 unwrap, 8 precondition, 9 loop measure, 10 out of memory, 11 overlapping borrows, 12 recursion measure, 13 deadlock, 14 invalid boundary value, 15 stack overflow |
+| atomics | `%v = atadd T %addr, %x` (also `atsub atand ator atxor atxchg`), `%v = atcas T %addr, %expected, %desired`, `%v = atld T %addr`, `atst %addr, %x`, `fence` | sequentially consistent; `T` (for `atst`, the type of `x`) is `i8 i16 i32 i64`; read-modify-writes and `atcas` yield the old value (zero-extended), `atst` yields nothing. ARM64: LSE `LDADDAL{B,H,}` `LDCLRAL` `LDSETAL` `LDEORAL` `SWPAL` `CASAL{B,H,}`, `LDAR` / `STLR`, `DMB ISH`; x86-64: `LOCK XADD`, `XCHG`, `LOCK CMPXCHG` (a loop for `and or xor`), `MFENCE`, a plain load for `atld` and `XCHG` for `atst`. Section 7.1 gives their order |
 | phi | `%v = phi T [bA: %x], [bB: %y]` | one entry per predecessor edge; phis come first in a block |
 | vector | `%v = splat V %scalar`, `%v = extract T #lane %vec`, `%v = insert V #lane %vec, %x`, `%v = redadd T %vec`, `%v = redxor T %vec` | |
 | SIMD compare | `%v = vcmpeq V %a, %b`, `vcmgt` (signed `>`), `vcmhi` (unsigned `>`) | all-ones or 0 per lane (integer lanes) |
@@ -170,7 +172,8 @@ The parser checks the following and reports the first failure as `natir:LINE: me
 - `call` result types and argument counts match the callee, and `faddr` is `i64`;
 - slots and variables are numbered in order;
 - the entry block holds the parameters (the parser moves them there, in index order);
-- functions that are used but never defined are reported.
+- functions that are used but never defined are reported;
+- atomics have their operand count (`atld` 1, `atcas` 3, the others 2) and an `i8`..`i64` type.
 
 ## 5. Calling convention (internal to clever-nat; direct and indirect calls are the same)
 
@@ -443,6 +446,18 @@ it. Runtime functions (`__*`) are always treated conservatively.
 
 Writable globals (`global mut`, and runtime data) are assumed reachable through any pointer
 value.
+
+### 7.1 Shared memory (WMem)
+
+Every instruction has a shared-memory effect (`wmemOf` in `src/ir.clvr`): none, read (`load`),
+write (`store`), call (`call`, `calli`, `syscall`), or sync (every atomic and `fence`). Call and
+sync are **barriers** (`wmemBarrier`): no pass moves a memory operation across one, forwards a
+stored value over one, or reuses a load from before one after it. That holds whatever the alias
+model says about the addresses, because another thread may write any shared location between two
+atomics. Concretely, GVN and store-to-load forwarding restart their memory state at a barrier,
+LICM and the bounds-check hoister do not hoist out of a loop that contains one, and the loop and
+vector passes treat it as a call. The barriers make `atld` / `atst` and the read-modify-writes
+sequentially consistent at the IR level; the instruction choice above makes them so in hardware.
 
 ## 8. Example
 
