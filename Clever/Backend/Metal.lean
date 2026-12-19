@@ -1,3 +1,4 @@
+import Clever.Gpu.KernelIR
 import Clever.Flow.GpuKernel
 import Clever.Flow.Legalize
 
@@ -258,9 +259,6 @@ structure PSt where
   insts  : Array (String × List PTy) := #[]
   protos : Array String := #[]
   out    : Array String := #[]
-  /-- Print an F64 operation as a placeholder instead of rejecting it: the frontend's check
-  of a program built for another GPU backend (`Driver.GpuBackend`), whose text is dropped. -/
-  allowF64 : Bool := false
 
 abbrev M := StateT PSt (Except String)
 
@@ -547,10 +545,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
     -- CPU targets; F64 is rejected (no `double` on Apple GPUs)
     let err (msg : String) : M Unit :=
       liftM (m := Except String) (profileErr fc.k s!"{msg} (in `{fc.fname}`)")
-    if usesF64 fp then
-      if (← get).allowF64 then
-        return ← emit s!"{ind}/* F64 */"
-      return ← err f64Msg
+    if usesF64 fp then return ← err f64Msg
     let a := args.map (opnd fc)
     let f (k : Nat) : String := s!"as_type<float>((uint){a[k]!})"
     let bitsOf (e : String) : String := s!"as_type<uint>({e})"
@@ -986,7 +981,7 @@ static inline uint clv_f32_sqrt(uint x) {
 
 /-- Print kernel `k` as MSL. `m` is `k.module` after `Optimize` and `Legalize.legalizeWasmC`
 (the entry keeps its name and parameter order). -/
-def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false) : Except String String := do
+def emitMSL (k : Kernel) (m : Module) : Except String String := do
   unless m.target == some .wasm do
     throw "Metal backend: the kernel module is not legalized (Legalize.legalizeWasmC)"
   -- kernels print structured `if`s only: a `switch` becomes its chain of `ite`s
@@ -1009,7 +1004,7 @@ def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false) : Except String
       let (f, ptys) := all[done]!
       printInstance m k elems traps done f ptys
       done := done + 1
-  let ((), st) ← act.run { allowF64 }
+  let ((), st) ← act.run {}
   -- result structs
   let mut structs : List String := []
   for f in m.funcs do
@@ -1162,5 +1157,72 @@ def emitStubs (ks : List (Kernel × String)) (libs : List ByteArray := []) : Str
     out := out ++ [s!"  uint64_t caps[{caps.length}] = \{ {", ".intercalate caps} };",
       s!"  clv_metal_launch(&{k.name}_k, count, bufs, {nb}, caps, {caps.length});", "}", ""]
   return "\n".intercalate out
+
+/-- Portable SSA uses word-addressed buffers, so an ABI field never acquires
+MSL's native vector or struct padding. Reuse the exact binary32 helpers above. -/
+def emitKernel (k : Gpu.GpuKernelIR) : Except String String := do
+  Gpu.verify k
+  let mut params := #[]
+  for i in [:k.bindings.size] do
+    let b := k.bindings[i]!
+    let space := if b.addrSpace == .constant then "constant" else "device"
+    let ty := if b.access == .atomic then "atomic_uint" else if b.access == .read then "const uint" else "uint"
+    params := params.push s!"{space} {ty}* b{i} [[buffer({i})]]"
+  params := params ++ #["uint gid [[thread_position_in_grid]]", "uint lid [[thread_position_in_threadgroup]]",
+    "uint group [[threadgroup_position_in_grid]]"]
+  let mut lines := #["#include <metal_stdlib>", "using namespace metal;"]
+  if k.code.any (fun i => [Gpu.Op.fadd,.fsub,.fmul,.fdiv,.fma].contains i.op) then
+    lines := lines.push floatHelpers
+  lines := lines.push s!"kernel void {k.name}({", ".intercalate params.toList}) \{"
+  for j in [:k.tiles.size] do
+    let tile := k.tiles[j]!
+    lines := lines.push s!"  threadgroup uint t{j}[{tile.count * tile.elemTy.lanes}];"
+  let printLane (v : Gpu.Lane) : StateM (Array String) Unit := do
+    let reg (i : Nat) := s!"r{v.args.getD i 0}"
+    let a := reg 0
+    let b := reg 1
+    let c := reg 2
+    let idx := s!"[{a} * {v.stride}u + {v.offset}u]"
+    let mem := s!"b{v.imm}{idx}"
+    let tile := s!"t{v.imm}{idx}"
+    let write (s : String) := modify (m := StateM (Array String)) (·.push s!"  {s};")
+    let rhs (s : String) := write s!"uint r{v.dst} = {s}"
+    match v.op with
+    | .literal => rhs s!"{v.imm}u"
+    | .globalId => rhs "gid"
+    | .groupId => rhs "group"
+    | .localId => rhs "lid"
+    | .load => rhs mem
+    | .store => write s!"{mem} = {b}"
+    | .tileLoad => rhs tile
+    | .tileStore => write s!"{tile} = {b}"
+    | .barrier =>
+      let cond := if v.args.isEmpty then "" else s!"if ({a} != 0u) "
+      write (cond ++ "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)")
+    | .atomicAdd => rhs s!"atomic_fetch_add_explicit(&{mem}, {b}, memory_order_relaxed)"
+    | .atomicExchange => rhs s!"atomic_exchange_explicit(&{mem}, {b}, memory_order_relaxed)"
+    | .add => rhs s!"{a} + {b}"
+    | .sub => rhs s!"{a} - {b}"
+    | .mul => rhs s!"{a} * {b}"
+    | .band => rhs s!"{a} & {b}"
+    | .bor => rhs s!"{a} | {b}"
+    | .bxor => rhs s!"{a} ^ {b}"
+    | .shl => rhs s!"{a} << {b}"
+    | .shr => rhs s!"{a} >> {b}"
+    | .fadd => rhs s!"clv_f32_add({a}, {b})"
+    | .fsub => rhs s!"clv_f32_add({a}, {b} ^ 0x80000000u)"
+    | .fmul => rhs s!"clv_f32_mul({a}, {b})"
+    | .fdiv => rhs s!"clv_f32_div({a}, {b})"
+    | .fma => rhs s!"clv_f32_fma({a}, {b}, {c})"
+    | .dp4a | .sdot =>
+      let byte (x : String) (j : Nat) :=
+        if v.op == .sdot then s!"uint(int(as_type<char4>({x})[{j}]))"
+        else s!"uint(as_type<uchar4>({x})[{j}])"
+      rhs (c ++ " + " ++ " + ".intercalate ((List.range 4).map fun j => s!"{byte a j} * {byte b j}"))
+    | .lt => rhs s!"uint({a} < {b})"
+    | .select => rhs s!"{a} != 0u ? {b} : {c}"
+    | .bitcast | .splat | .pack | .extract => rhs a
+  let (_, out) := (k.forLanes printLane).run lines
+  return "\n".intercalate (out.push "}").toList ++ "\n"
 
 end Clever.Backend.Metal

@@ -37,6 +37,9 @@ import Clever.Backend.WGSL
 import Clever.Backend.Js
 import Clever.Backend.Metal
 import Clever.Backend.Cuda
+import Clever.Backend.RawGPU
+import Clever.Backend.SPIRV
+import Clever.Gpu.DeviceRows
 import Clever.Core.Kernel
 import Clever.Kernel.Script
 
@@ -558,7 +561,7 @@ def parse (src : String) : Except String Syntax.Program := do
 module is lowered, optimized, scheduled and legalized like the C path; each kernel module is optimized
 the same way and legalized by `Legalize.legalizeWasmC` (64-bit values, `U128` split). -/
 def buildMetal (core : Core.Program) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) (allowF64 : Bool := false) :
+    (proven : List (String × Nat × String) := []) :
     Except String (Flow.Module × List (Flow.GpuKernel.Kernel × String)) := do
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
@@ -575,7 +578,7 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     -- before legalization widens the chain's `bv 1` tests
     let km ← Flow.Legalize.legalizeWasmC (Flow.Unswitch.unswitchModule km)
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
-    pure (k, ← Backend.Metal.emitMSL k km allowF64)
+    pure (k, ← Backend.Metal.emitMSL k km)
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/
@@ -736,14 +739,32 @@ def checkAstStaged {m : Type → Type} [Monad m]
   check "moves" fun _ => Core.Moves.checkProgram core
   check "layout-attrs" fun _ => checkLayoutAttrs core
   check "gpu+kernel" fun _ => do
-    if Flow.GpuKernel.programHasGpu core then
-      let (_, ks) ← buildMetal core (allowF64 := gpu != .metal)
+    let loops := Flow.GpuKernel.programHasGpu core
+    let declarations := core.funcs.any (·.isKernel)
+    if loops && gpu == .metal then
+      let (_, ks) ← buildMetal core
       for (k, _) in ks do Flow.GpuWarp.check k
-    -- SPEC-v3 §5.2: a `kernel fun` satisfies the profile at its declaration
-    if core.funcs.any (·.isKernel) then
-      let (m, _) ← Flow.Lower.lowerProgramWith core false false false []
+    if declarations || (loops && gpu != .metal) then
+      let (m, notes) ← Flow.Lower.lowerProgramWith core false false false []
+      if loops && gpu != .metal then
+        -- Validate the actual launch profile, not a discarded Metal program.
+        let r ← Flow.GpuKernel.extract m notes.gpuLoops
+        for k in r.kernels do
+          Flow.GpuWarp.check k
+          if gpu == .cuda then
+            let _ ← Backend.Cuda.analyseRoots k.pos k.what k.module k.entry (k.strides ++ k.capBufs)
       for f in core.funcs do
-        if f.isKernel then Backend.Metal.checkKernelFun m f (metal := gpu == .metal)
+        if !f.isKernel then continue
+        if gpu == .metal then
+          Backend.Metal.checkKernelFun m f
+        else
+          let who := s!"kernel fun {f.name}"
+          let km := {m with funcs := Flow.GpuKernel.reachable m [f.name], imports := []}
+          Flow.GpuKernel.checkProfile f.pos km who
+          if gpu == .cuda then
+            if let some ff := km.findFunc? f.name then
+              let ptrs := ff.params.filter fun id => Backend.Cuda.isPtr ff (.local id)
+              let _ ← Backend.Cuda.analyseRoots f.pos who km f.name (List.replicate ptrs.length 1)
   check "proofs+lemma-graph" fun _ => do
     -- SPEC-v3 §9.3: a `proof by` text is a Clever proof unless it starts with `lean:`
     for l in core.laws do
@@ -816,10 +837,8 @@ def platformOf : Target → Core.Platform
   | _ => Core.Platform.host
 
 /-- Source → checked Core: parse, elaborate, `Secrecy.check` (SPEC-v1 §9), `ParOutline.run`
-(§10), ownership check, in that order (§2 F5). A program with a `par(gpu) for` must also
-compile for Metal, on every target: a body outside the kernel profile is a compile error
-(§10.5), not something only `clever metal` finds. `gpu` is the GPU backend the command
-builds for (`GpuBackend`): only the F64 rule depends on it. `platform` is the target the
+(§10), ownership check, in that order (§2 F5). A `par(gpu) for` must pass the selected
+backend's kernel profile (§10.5); ordinary builds use Metal. `platform` is the target the
 build is for: what `targetOs()` and `targetArch()` fold to (`Core.Platform`; this machine
 unless the command builds wasm, JS or for another `--platform`). -/
 def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
@@ -1172,6 +1191,23 @@ def compileMSL (src : String) (optimize : Bool := true)
   let (_, ks) ← buildMetal core optimize proven
   pure ("\n".intercalate (ks.map (·.2)))
 
+/-- Standalone compute kernels have an explicit dispatch and byte-extent ABI,
+unlike host-embedded `par(gpu)` launches. All targets consume the same verified SSA. -/
+inductive KernelTarget where
+  | metal | spirv | ptx
+  deriving BEq, Inhabited
+
+def emitGpuKernel (k : Gpu.GpuKernelIR) (target : KernelTarget) : Except String ByteArray :=
+  match target with
+  | .metal => String.toUTF8 <$> Backend.Metal.emitKernel k
+  | .spirv => Backend.SPIRV.emit k
+  | .ptx => String.toUTF8 <$> Backend.Cuda.emitPTX k
+
+def compileGpuKernel (src : String) (target : KernelTarget) (groups groupSize : Nat)
+    (bufferBytes : Array Nat) : Except String ByteArray := do
+  let core ← frontend src (gpu := if target == .ptx then .cuda else .metal)
+  emitGpuKernel (← Backend.RawGPU.lower core groups groupSize bufferBytes) target
+
 /-- The CUDA build of a checked program: the host module (with every `par(gpu) for` replaced
 by a call to its `clever_cuda_*` launch stub) and each kernel paired with its NVRTC-ready
 CUDA C++ source. -/
@@ -1181,7 +1217,7 @@ def buildCuda (core : Core.Program) (optimize : Bool := true)
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
     (if optimize then proven else [])
-  let r ← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda"
+  let r := Gpu.DeviceRows.run (← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda")
   let host ← if optimize then Flow.Optimize.optimize r.host false opts else pure r.host
   let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
   let host ← Flow.Legalize.legalize .c host optimize
@@ -1220,7 +1256,7 @@ def compileCU (src : String) (optimize : Bool := true)
     let km := if optimize then Flow.CopySplit.run km true else km
     let km ← Flow.Legalize.legalizeCuda km
     if optimize then Flow.Optimize.cleanup km (allowIdx64 := true) else pure km
-  let r ← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda"
+  let r := Gpu.DeviceRows.run (← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda")
   let mut ks : List (Flow.GpuKernel.Kernel × Flow.Module) := []
   for k in r.kernels do
     let k ← Flow.GpuWarp.rewrite k
