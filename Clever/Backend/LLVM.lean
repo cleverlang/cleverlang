@@ -478,7 +478,7 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
 
 structure Runtime where
   fpArgs : List (String × List Nat) := []
-  sandbox : Option (Bool × Bool × Bool) := none
+  sandbox : Option (Bool × Bool) := none
 
   single : Bool := false
   flow : Flow.Module

@@ -1939,9 +1939,10 @@ def addonLink (platform : Core.Platform) : List String :=
   if platform.os == "darwin" then ["-Wl,-export_dynamic"] else ["-Wl,--export-dynamic", "-ldl"]
 
 /-- The checks of `main` that `clever c --exe` makes before it builds. -/
-def exeMainCheck (core : Core.Program) : Except String Unit := do
+def exeMainCheck (core : Core.Program) (sandbox := false) : Except String Unit := do
   let some f := core.findFunc? "clever_main"
     | throw "--exe: the program has no `main(io: Io)` (SPEC-v3 §4.5)"
+  if sandbox || core.netPolicy.isSome then Backend.Sandbox.checkEntry core f
   let status := f.ret == .uint .w8
   if !f.ret.isUnit && !status then throw "--exe: `main` returns Unit, or its exit status as U8"
 
@@ -1951,7 +1952,7 @@ value of every other capability parameter, calls `clever_main`, and exits. With 
 (`Backend.Sandbox`), before any Clever code runs. -/
 def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps := none) :
     Except String (List String) := do
-  exeMainCheck core
+  exeMainCheck core sandbox.isSome
   if let some caps := sandbox then Backend.Sandbox.check core caps
   let some f := core.findFunc? "clever_main" | throw "--exe: no main"
   let status := f.ret == .uint .w8
@@ -1983,7 +1984,7 @@ def ioPreamble (platform : Core.Platform) : String :=
 
 /-- Both native backends share the checked platform module and foreign-call boundary. -/
 def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (specializeHeap := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
+    (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
   let caps := Backend.Sandbox.capsOf m
   if host.sandbox || core.netPolicy.isSome then Backend.Sandbox.check core caps
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
@@ -1995,28 +1996,33 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
   -- Only specialize the allocator and TLS when both Core and the complete
   -- lowered module exclude workers. Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
-  let sharedHeap := caps.threads || !specializeHeap || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
+  let sharedHeap := caps.threads || !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
     f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
   let app := Backend.C.dropUnreachable m
   if caps.nativeAddon && !darwin && sharedHeap then
     throw "NativeAddon on Linux requires the single-threaded LLVM host (platform TLS belongs to the dynamic loader)"
-  if caps.threads && !specializeHeap then throw "Threads requires --llvm --cleverlibc"
-  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin caps.nativeAddon caps.threads
+  if caps.threads && !directLLVM then throw "Threads requires --llvm --cleverlibc"
+  -- Use actual foreign calls after lowering, not declarations from the prelude.
+  let mut imports : Std.HashSet String := {}
+  for f in app.funcs do
+    for i in Backend.C.flatInsts f.body do
+      if let .call .extern _ name _ := i then imports := imports.insert name
+  let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin caps.nativeAddon caps.threads guarded
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
     if f.origin.isSystem && !f.isExtern &&
-       (["sysio_", "clever_", "ioArg", "ioEnv", "ioCpu"].any (f.name.startsWith ·))
+       (["sysio_", "clever_", "ioArg", "ioEnv", "ioCpu"].any (f.name.startsWith ·)) &&
+       (!f.name.startsWith "clever_jit_" || imports.contains f.name)
     then { f with isExport := true } else f
   let sm ← toFlow { sys with funcs } .c
   -- Check actual foreign call sites after coroutine lowering. Compiler
   -- generated spawn/await declarations have been resolved by this point.
   let roots := sm.funcs.filterMap (·.export_)
-  for f in app.funcs do
-    for i in Backend.C.flatInsts f.body do
-      if let .call .extern _ name _ := i then
-        unless roots.contains name && !name.startsWith "sysio_" do
-          throw s!"cleverlibc: unavailable foreign import {name}"
+  for name in imports do
+    unless roots.contains name && !name.startsWith "sysio_" do
+      throw s!"cleverlibc: unavailable foreign import {name}"
   return (u, sm)
 
 /-- Serialize initial capability records using the same byte layout as Flow. -/
@@ -2087,7 +2093,7 @@ def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let mut init := ["static uint64_t sysabi_main(void) {"]
   if host.sandbox then
     let caps := Backend.Sandbox.capsOf m
-    init := init ++ [s!"  sysio_sandbox({if caps.fs then 1 else 0}, {if caps.net then 1 else 0}, {if caps.jit then 1 else 0});"]
+    init := init ++ [s!"  sysio_sandbox({if caps.fs then 1 else 0}, {if caps.net then 1 else 0});"]
 
   let mut names := []
   for (bytes, k) in (← initialCapabilities core).zipIdx do
@@ -2138,7 +2144,7 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
     (host : Backend.C.HostOpts := {}) (noabort : Bool := false)
     (platform := Core.Platform.host) (cleverlibc := false) : Except String String := do
   -- the checks of `main` come before the build, as they always did
-  exeMainCheck core
+  exeMainCheck core host.sandbox
   let m ← toFlow core .c optimize proven opts
   if noabort then checkNoAbortBuild core m
   if cleverlibc then return ← linuxExe core m host platform

@@ -6,7 +6,7 @@ namespace Clever.SystemIO
 open Core
 
 /-- The complete allowlist. No source read by the package loader participates.
-Keep in sync with the embedded files (include_str revision 34). -/
+Keep in sync with the embedded files (include_str revision 35). -/
 def sources : List (String × String) := [
   ("memory.clvr", include_str "../../lib/std/src/sys/memory.clvr"),
   ("handles.clvr", include_str "../../lib/std/src/sys/handles.clvr"),
@@ -112,11 +112,13 @@ def linuxSources : List (String × String) := [
   ("args.clvr", include_str "../../lib/std/src/sys/args.clvr")]
 
 def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false)
-    (addon := false) (domains := false) : Except String LinuxUnit := do
+    (addon := false) (domains := false) (guarded := false) : Except String LinuxUnit := do
   let mut ds := []
   let mut globals := []
   let mut entry := ""
   let files := if darwin then darwinSources ++ linuxSources.filter (·.1 != "linux.clvr") else linuxSources
+  let files := if guarded then files ++
+    [("guard.clvr", include_str "../../lib/std/src/sys/cleverlibc/guard.clvr")] else files
   for (file, src) in files do
     if !addon && file == "addon.clvr" then continue
     if !domains && file == "domains.clvr" then continue
@@ -155,7 +157,7 @@ def linuxProgram (arm : Bool) (heap : Nat) (sharedHeap := true) (darwin := false
       -- Shared world routines declare the host adapters as externs. On Linux
       -- their definitions instead come from the checked unit above.
       if let .func f := d then
-        if f.isExtern && file != "abi.clvr" && file != "addon.clvr" && !file.startsWith "darwin_arm64/" then continue
+        if f.isExtern && file != "abi.clvr" && file != "addon.clvr" && file != "guard.clvr" && !file.startsWith "darwin_arm64/" then continue
       ds := mark (.system file) d :: ds
   let limit ← Syntax.Parser.parseProgram s!"const heapLimit: U64 = {heap}u64\nconst sharedHeap: Bool = {sharedHeap}\nconst dynamicHost: Bool = {addon}\nconst withDomains: Bool = {domains}"
   if entry != "sysio_boot" then throw "expected Linux _start entry sysio_boot"

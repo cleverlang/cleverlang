@@ -11,7 +11,7 @@ vector widths. No source printer or native C toolchain is involved here. -/
 def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
     (platform : Core.Platform) (proven : List (String × Nat × String)) : Except String String := do
   let core ← Driver.frontend src o.host.caps (platform := platform)
-  if o.exe then Driver.exeMainCheck core
+  if o.exe then Driver.exeMainCheck core o.host.sandbox
   let m ← Driver.toFlow core .c o.optimizes proven opts
   if o.requireNoabort then Driver.checkNoAbortBuild core m
   let app := Backend.C.dropUnreachable m
@@ -20,11 +20,11 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   if !o.exe then
     if (Backend.Sandbox.capsOf app).threads then throw "Threads requires --exe --llvm --cleverlibc"
     return ← emitLLVM app arm (darwin := darwin)
-  let (u,sm) ← Driver.linuxModules core m o.host platform (specializeHeap := true)
+  let (u,sm) ← Driver.linuxModules core m o.host platform (directLLVM := true)
   let args ← Driver.initialCapabilities core
   let sandbox := if o.host.sandbox then
       let caps := Backend.Sandbox.capsOf m
-      some (caps.fs, caps.net, caps.jit)
+      some (caps.fs, caps.net)
     else none
 
   let fpArgs := if (Backend.Sandbox.capsOf app).nativeAddon then Driver.addonFPArgs core else []
