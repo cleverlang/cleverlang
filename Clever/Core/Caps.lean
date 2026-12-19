@@ -418,8 +418,11 @@ private def checkDomains (p : Program) : Except String Unit := do
         throw (f.pos.errorAt s!"`{c}` is a runtime entry, not a callable function")
   if !enabled then return
   let some main := p.findFunc? "main" | throw "Threads requires main"
-  unless main.params.map (·.ty) == [.record "Io", .record "Threads"] && main.params.all (·.mode == .own) do
-    throw (main.pos.errorAt "expected main(io: Io, threads: Threads)")
+  let allowedMain := [.record "Io", .record "Threads", .record "Jit", .record "NativeAddon"]
+  unless main.params.any (·.ty == .record "Io") && main.params.any (·.ty == .record "Threads") &&
+      main.params.all (fun q => q.mode == .own && allowedMain.contains q.ty) &&
+      (main.params.map (·.ty)).eraseDups.length == main.params.length do
+    throw (main.pos.errorAt "expected main(io: Io, ..., threads: Threads) with owned unique world capabilities")
   for (name, params, ret) in [("domainWorker", [Ty.record "Domain", .uint .w32], Ty.uint .w64),
                                ("domainIngress", [.record "Io", .record "Ports"], .uint .w8)] do
     let some f := p.findFunc? name | if runs then throw s!"threads.run requires `{name}`" else continue
