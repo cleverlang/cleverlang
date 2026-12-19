@@ -300,3 +300,41 @@ unsafe fun jitAllocCopy(src: RawPtr, len: U64, mapped: U64): U64 {
   sysabi_clear_cache(ptr(p), len)
   p
 }
+
+@domains
+unsafe fun domainReadOnly(p: RawPtr, n: U64): Bool = k3(nr(226, 10), addr(p), n, 1) == 0
+unsafe fun domainTimedPark(p: RawPtr, ns: U64) {
+  val ts = tls(112)
+  putWord(ts, 0, ns / 1000000000)
+  putWord(ts, 8, ns % 1000000000)
+  kernel(nr(98, 202), addr(p), 128, 1, addr(ts), 0, 0)
+}
+unsafe fun domainLaunch(d: RawPtr, id: U64): Bool {
+  val size = 8454144u64 +% tlsSize
+  val base = domainMapping(size)
+  if (!sysabi_present(base)) { return false }
+  if (k3(nr(226, 10), addr(base), 65536, 0) != 0) { unmap(base, size); return false }
+  val t = offset(base, 8454144)
+  domainInstall(d, t, id)
+  putWord(d, 32, addr(base))
+  putWord(d, 40, size)
+  val tid = addr(d) +% 8
+  // Both TID arguments point into the stable descriptor. The kernel
+  // publishes the TID before returning; never overwrite an early clear.
+  if (sysabi_cloneJoin(nr(220, 56), 0x3d0f00, addr(t), addr(t), tid, tid) < 0i64) {
+    unmap(base, size)
+    return false
+  }
+  true
+}
+unsafe partial fun domainJoinThread(d: RawPtr) {
+  val tid = offset(d, 8)
+  var v = sysabi_load32(tid, acquire)
+  while (v != 0) {
+    // CHILD_CLEARTID wakes a shared futex, not FUTEX_WAIT_PRIVATE.
+    k3(nr(98, 202), addr(tid), 0, v.toU64())
+    v = sysabi_load32(tid, acquire)
+  }
+  unmap(getPtr(d, 32), wordAt(d, 40))
+}
+unsafe fun domainExitThread() { k3(nr(93, 60), 0, 0, 0) }

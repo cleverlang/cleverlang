@@ -217,3 +217,32 @@ unsafe fun jitAllocCopy(src: RawPtr, len: U64, mapped: U64): U64 {
 // Clang can lower zero initializers to bzero even in a freestanding TU.
 unsafe fun sysio_bzero(p: RawPtr, n: U64) { sysio_memset(p, 0, n) }
 
+@domains
+extern fun sysabi_darwin_pthread_join(t: U64, result: U64): U32
+extern fun sysabi_darwin_pthread_exit(result: U64)
+extern fun sysabi_darwin_mprotect(start: RawPtr, n: U64, prot: U32): U32
+extern fun sysabi_darwin_os_sync_wait_on_address_with_timeout(p: RawPtr, v: U64, n: U64, flags: U32, clock: U32, ns: U64): U32
+
+unsafe fun domainReadOnly(p: RawPtr, n: U64): Bool = sysabi_darwin_mprotect(p, n, 1) == 0
+unsafe fun domainTimedPark(p: RawPtr, ns: U64) {
+  // OS_CLOCK_MACH_ABSOLUTE_TIME, relative nanoseconds.
+  sysabi_darwin_os_sync_wait_on_address_with_timeout(p, 1, 4, 0, 32, ns)
+}
+unsafe fun domainLaunch(d: RawPtr, id: U64): Bool {
+  val t = domainMapping(tlsSize)
+  if (!sysabi_present(t)) { return false }
+  domainInstall(d, t, id)
+  val attr = tls(512)
+  if (sysabi_darwin_pthread_attr_init(attr) != 0) { unmap(t, tlsSize); return false }
+  val started = sysabi_darwin_pthread_attr_setstacksize(attr, 8388608) == 0 &&
+    sysabi_darwin_pthread_create(offset(d, 16), addr(attr), sysabi_callback(), t) == 0
+  sysabi_darwin_pthread_attr_destroy(attr)
+  if (!started) { unmap(t, tlsSize) }
+  started
+}
+unsafe fun domainJoinThread(d: RawPtr) {
+  if (sysabi_darwin_pthread_join(wordAt(d, 16), 0) != 0) { die(126) }
+  unmap(getPtr(d, 24), tlsSize)
+}
+unsafe fun domainExitThread() { sysabi_darwin_pthread_exit(0) }
+

@@ -865,6 +865,10 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
     rs := add { sec := "tested", label := "secret erasure",
                 text := erase ++ "; machine code: `clever secrets F --verify-bin`",
                 items := names.map .str } rs
+  if (core.findFunc? "clever_main").any (·.params.any (·.ty == .record "ThreadsAt")) then
+    rs := add { sec := "trusted", label := "Threads (not sandboxable)",
+                text := "OS launch/join/exit, TLS and stack guards, private mapping disposal, read-only image protection, SC machine atomics, futex compare/park and wake",
+                items := ["Threads", "Domain", "Ports"].map .str } rs
   -- `--sandbox` (Backend.Sandbox): the kernel enforces the capabilities this build can exercise
   if i.host.sandbox || core.netPolicy.isSome then
     let caps := Backend.Sandbox.capsOf m

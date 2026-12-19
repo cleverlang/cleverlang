@@ -206,7 +206,9 @@ private def simple (c : Context) : Inst → M Unit
     let p ← cast "ptrtoint" "ptr" "i64" (← value c ctx)
     emit s!"call void @sysio_parallel(i64 {← value c count}, i64 {p}, i64 ptrtoint (ptr {fn} to i64))"
   | .call kind ds name args => call c kind ds name args
-  | .trap .. => trap c.arm
+  | .trap reason site => do
+    if c.domains then emit s!"call void @sysio_domainFail(i32 {reason.code}, i64 {site + 1})"
+    trap c.arm
   | .ret vs => ret c vs
   | .br l => do jump (← destLabel c l)
   | .brIf cond l => do
@@ -235,6 +237,7 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
     | .loop l body =>
       let top ← fresh "bb"
       label top
+      if c.domains then emit "call void @sysio_domainCut()"
       instructions { c with labels := (l,top) :: c.labels } body (forgetWrites c facts body)
     | .ite cond t e =>
       let yes ← fresh "bb"
@@ -362,6 +365,7 @@ private def function (ctx : Context) (m : Flow.Module) (f : Func) : M Unit := do
         emit s!"store {ty l.ty} zeroinitializer, ptr %slot{l.id}"
     for (p,v) in f.params.zip names do assign c p v
     if c.guarded && c.bare then stackCheck c
+    if c.guarded && c.domains then emit "call void @sysio_domainCut()"
     let mut facts : Optimize.Facts := {}
     for (ln,limit) in info.countLimits do
       let hi := min limit (Optimize.range facts .w64 (.local ln)).hi
@@ -424,8 +428,13 @@ private def callbackABI (f : Func) (name : String) (floats : List Nat) : M Unit 
   line "}"
 
 private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String)
-    (fpArgs : List (String × List Nat) := []) : M Unit := do
+    (fpArgs : List (String × List Nat) := []) (domains := false) : M Unit := do
   let (cc,coldFns) := conventions m arm system
+  -- Only the checked worker closure needs stop cuts. Shared helpers may
+  -- also run on the supervisor, so the failure leaf still checks TLS.
+  let workerFns := if domains then
+      ((CallGraph.visit (CallGraph.edges m) "domainWorker").run {}).2.num
+    else {}
   let mut systemImports := {}
   if system then
     for im in m.imports do
@@ -460,6 +469,7 @@ private def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool)
   for f in m.funcs do
     let c : Context := {
       arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
+      domains := workerFns.contains f.name,
       exits := system && f.name == "die",
       guarded := recs.contains f.name && f.name != "clv$sched$run",
       secret := secretFns.contains f.name || secretFns.contains (f.name.splitOn "$").head! }
@@ -507,6 +517,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
                   "i32 @sysio_enter()","void @sysio_leave(i32)","void @sysio_parallel(i64, i64, i64)"] do
         declare ("declare " ++ sig)
     unit app arm darwin false runtime.isSome (runtime.any (·.single)) crypto [] ((runtime.map (·.fpArgs)).getD [])
+      (runtime.any (·.flow.funcs.any (·.name == "sysio_domainFail")))
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

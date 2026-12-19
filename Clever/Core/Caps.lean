@@ -346,6 +346,8 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
     | .record n => (p.recordEnv.find? n).any (·.fields.head?.any (·.ty == .record "NativeAddon"))
     | _ => false
   let noAddon := entry.any fun f => !f.params.any (native ·.ty)
+  let domains := entry.any fun f => f.params.any (·.ty == .record "Threads") &&
+    f.codeExprs.any (·.callees.contains "Threads$run")
   let callee : String → String := fun n =>
     if n == "main" && entry.isSome then "clever_main"
     else ((syms.find? (·.1 == n)).map (·.2.1)).getD n
@@ -355,7 +357,10 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
     let f' := if noAddon && f.isExport && f.params.any (native ·.ty) then { f' with isExport := false } else f'
     match isMember f with
     | some _ => { f' with name := callee f.name, isPure := false }
-    | none => if f.name == "main" && entry.isSome then { f' with name := "clever_main", isExport := true } else f'
+    | none =>
+      if f.name == "main" && entry.isSome then { f' with name := "clever_main", isExport := true }
+      else if domains && ["domainWorker", "domainIngress"].contains f.name then { f' with isExport := true }
+      else f'
   pure { p with
     datas := substDatas wc (substTy toModel) p.datas
     funcs
@@ -376,15 +381,57 @@ def checkPlatformNames (p : Program) : Except String Unit := do
       let sym := match p.caps.find? (fun (c, _) => f.name.startsWith (c ++ "$")) with
         | some (c, _) => hostSymbol c f
         | none => f.name
-      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_", "clever_addon_"].any (sym.startsWith ·) ||
+      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_", "clever_addon_", "clever_domain_"].any (sym.startsWith ·) ||
 
           ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then
         throw (f.pos.errorAt s!"private platform symbol `{sym}` is reserved for compiler-embedded I/O")
+
+/-- The group is a lexical authority boundary. Check before world substitution:
+the model types themselves are ordinary user-constructible records. -/
+private def checkDomains (p : Program) : Except String Unit := do
+  if !p.worldCaps.contains "Threads" then return
+  let grants := [("Threads", ""), ("Domain", ""), ("Ports", "")]
+  if let n :: _ := capHolders p.datas grants then
+    throw s!"`{n}`: domain capabilities cannot be stored in records or enums"
+  let enabled := (p.findFunc? "main").any (·.params.any (·.ty == .record "Threads"))
+  let mut runs := false
+  for f in p.funcs do
+    if f.origin == .ioPrelude then continue
+    if f.name == "domainIngress" && !enabled && f.params.any (·.ty == .record "Io") then
+      throw (f.pos.errorAt "domainIngress requires an explicit Threads grant")
+    if (capIn grants f.ret).isSome then
+      throw (f.pos.errorAt "domain capabilities may not escape their group")
+    for q in f.params do
+      let some c := capIn grants q.ty | continue
+      let root := match c with
+        | "Domain" => "domainWorker"
+        | "Ports" => "domainIngress"
+        | _ => "main"
+      unless enabled && q.ty == .record c && !f.isExtern && !f.isExport &&
+          (f.name == root || (c != "Threads" && q.mode != .own && !f.isSuspend)) do
+        throw (q.pos.errorAt s!"`{c}` is minted only for `{root}` by a main with Threads; only synchronous reborrows are allowed")
+    for c in f.codeExprs.flatMap Expr.callees do
+      if c == "Threads$run" then
+        if f.name != "main" || f.isSuspend then throw (f.pos.errorAt "only synchronous main may call threads.run")
+        runs := true
+      if enabled && ["main", "domainWorker", "domainIngress"].contains c then
+        throw (f.pos.errorAt s!"`{c}` is a runtime entry, not a callable function")
+  if !enabled then return
+  let some main := p.findFunc? "main" | throw "Threads requires main"
+  unless main.params.map (·.ty) == [.record "Io", .record "Threads"] && main.params.all (·.mode == .own) do
+    throw (main.pos.errorAt "expected main(io: Io, threads: Threads)")
+  for (name, params, ret) in [("domainWorker", [Ty.record "Domain", .uint .w32], Ty.uint .w64),
+                               ("domainIngress", [.record "Io", .record "Ports"], .uint .w8)] do
+    let some f := p.findFunc? name | if runs then throw s!"threads.run requires `{name}`" else continue
+    unless f.params.map (·.ty) == params && f.params.all (·.mode == .own) &&
+        f.ret == ret && !f.isExtern && !f.isSuspend && !f.usesUnsafe do
+      throw (f.pos.errorAt s!"expected synchronous `{name}` with parameters {params} and result {ret}")
 
 /-- Check the members' model functions and affinity, then substitute the models
 (model mode). `p.caps` lists `(capability, model)`. -/
 def run (p : Program) (host : Bool := false) : Except String Program := do
   checkPlatformNames p
+  checkDomains p
   for f in p.funcs do
     if f.existsProof.isSome && !f.isPure then
       throw (f.pos.errorAt s!"extern fun {f.name}: `exists by` is only allowed on a `pure extern fun` (SPEC-v3 §4.7)")
@@ -416,7 +463,7 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
   -- SPEC-v3 §4.5 rule 1: only `main` receives `Io`
   if !p.worldCaps.isEmpty then
     for f in p.funcs do
-      if f.name != "main" && f.params.any (·.ty == .record "Io") then
+      if f.name != "main" && f.name != "domainIngress" && f.origin != .ioPrelude && f.params.any (·.ty == .record "Io") then
         throw (f.pos.errorAt s!"`{f.name}` takes an `Io`: only `main(io: Io)` receives it (SPEC-v3 §4.5); pass the capability it needs, such as `io.out` as `&mut Out`")
   let world := caps.filter fun (c, _) => p.worldCaps.contains c
   let caps := caps.filter fun (c, _) => !p.worldCaps.contains c

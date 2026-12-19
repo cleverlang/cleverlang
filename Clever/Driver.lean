@@ -464,7 +464,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 30). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 31). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -733,6 +733,7 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let core ← stage "secrecy" fun _ => Core.Secrecy.check core
   let beforeOutline := core
   let core ← stage "par-outline" fun _ => Core.ParOutline.run core
+  stage "domain-effects" fun _ => Core.Effects.checkWorker core
   -- SPEC-v3 §2.5: the stack check points of `@limits(stack = ..)`, on the outlined program
   let core ← stage "stack" fun _ => Core.StackCost.run core
   check "ownership" fun _ => Core.Ownership.checkProgram core
@@ -1994,12 +1995,13 @@ def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostO
   -- Only specialize the allocator and TLS when both Core and the complete
   -- lowered module exclude workers. Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
-  let sharedHeap := !specializeHeap || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
+  let sharedHeap := caps.threads || !specializeHeap || core.funcs.any (fun f => f.isSuspend && f.isExport) || m.funcs.any fun f =>
     f.name == Flow.Executor.runFn || (Backend.C.flatInsts f.body).any (· matches .par ..)
   let app := Backend.C.dropUnreachable m
   if caps.nativeAddon && !darwin && sharedHeap then
     throw "NativeAddon on Linux requires the single-threaded LLVM host (platform TLS belongs to the dynamic loader)"
-  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin caps.nativeAddon
+  if caps.threads && !specializeHeap then throw "Threads requires --llvm --cleverlibc"
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin caps.nativeAddon caps.threads
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
   let funcs := sys.funcs.map fun f =>
@@ -2141,6 +2143,8 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   if noabort then checkNoAbortBuild core m
   if cleverlibc then return ← linuxExe core m host platform
   let caps := Backend.Sandbox.capsOf m
+  if host.sandbox || core.netPolicy.isSome then Backend.Sandbox.check core caps
+  if caps.threads then throw "Threads requires --llvm --cleverlibc"
   let (m, wrappers) ← if caps.nativeAddon then cAddonABI core m else pure (m, [])
   let c ← Backend.C.emitCWith .native m false host
   let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none)

@@ -1,0 +1,43 @@
+// Equal total work: partition 64 independent xorshift streams by index.
+partial fun domainWorker(d: Domain, id: U32): U64 {
+  var stride = 0u64
+  if (!d.receive(stride) || d.imageLen() != 16) { return 0 }
+  var sum = 0u64
+  for (lane in 0u64 until 64u64 / stride) {
+    val k = id.toU64() + lane * stride
+    var x = d.imageByte(k & 15).toU32() + k.truncU32() * 257u32
+    for (i in 0u64 until 1000000u64) {
+      x = x ^ (x << 13)
+      x = x ^ (x >> 17)
+      x = x ^ (x << 5)
+    }
+    sum = sum + x.toU64()
+  }
+  if (!d.reply(sum)) { return 0 }
+  sum
+}
+partial fun domainIngress(io: Io, ports: Ports): U8 {
+  val n = ports.count().toU64()
+  for (i in 0u64 until n) { if (!ports.send(i.truncU32(), n)) { return 1 } }
+  var sum = 0u64
+  for (i in 0u64 until n) {
+    var result = 0u64
+    if (!ports.receive(i.truncU32(), result)) { return 2 }
+    val status = ports.join(i.truncU32())
+    if (!status.ok || status.result != result) { return 3 }
+    sum = sum + result
+  }
+  io.out.printU64(sum)
+  if (sum == 139322613890u64) 0u8 else 4u8
+}
+partial fun main(io: Io, threads: Threads): U8 {
+  val start = io.clock.now()
+  val one = threads.run(1, SharedMem(0, 0), b"0123456789abcdef", io)
+  if (one != 0) { return one }
+  val mid = io.clock.now()
+  val eight = threads.run(8, SharedMem(0, 0), b"0123456789abcdef", io)
+  val end = io.clock.now()
+  io.out.printU64(mid - start)
+  io.out.printU64(end - mid)
+  eight
+}

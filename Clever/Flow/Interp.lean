@@ -129,6 +129,7 @@ structure World where
   inputEnds : Array Nat := #[]
   clock : Nat := 0
   seed  : Nat := 0
+  traceDomains : Bool := false
   /-- The program's arguments (`Io.args`). -/
   args  : Array ByteArray := #[]
   /-- Online logical processors, fixed for this run. -/
@@ -175,6 +176,7 @@ structure ScanHandle where
 /-- What the standard capabilities changed in the world during a run: the file system (from
 the world's, on the first file operation), the open files and directories, the network. -/
 structure WState where
+  domainTrace : Array String := #[]
   /-- Nonzero when execution suspended at an unsatisfied stdin request. -/
   inputRequest : Nat := 0
   fsInit : Bool := false
@@ -497,7 +499,7 @@ inductive CInst where
   | fillBytes (dst : CAddr) (byte : COp) (n : COp)
   | call (dsts : Array Nat) (fi : Nat) (args : Array COp)
   | callExt (dsts : Array Nat) (ii : Nat) (args : Array COp)
-  | trap (r : TrapReason)
+  | trap (r : TrapReason) (site : Nat)
   | block (body : Array CInst)
   | loop (body : Array CInst)
   | ite (c : COp) (t e : Array CInst)
@@ -771,7 +773,7 @@ private partial def cinst (e : CEnv) (labels : List String) : Inst → CM CInst
     for (d, t) in dsts.zip rts do
       expectTy e s!"result of `{callee}`" t (← defLocal e d)
     pure (mk dsts.toArray cargs.toArray)
-  | .trap r _ => pure (.trap r)
+  | .trap r site => pure (.trap r site)
   | .halloc dst size align => do
     let (cs, ts) ← cop e size
     expectCount e "halloc size" ts
@@ -2133,7 +2135,7 @@ partial def exec (P : Prog) (f : CFunc) (depth : Nat) (body : Array CInst) (i : 
             ⟨.err s!"Interp: extern `{imp.name}` returned {rs}, expected types {imp.results}",
               L, M', sp, fuel⟩
           else exec P f depth body (i + 1) (setDsts L dsts (rs.map RV.ofVal).toArray) M' sp fuel
-    | .trap r => ⟨.trap r, L, M, sp, fuel⟩
+    | .trap r _ => ⟨.trap r, L, M, sp, fuel⟩
     | .halloc dst cs =>
       match rd L cs with
       | .v lo _ =>

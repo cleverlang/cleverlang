@@ -9,12 +9,42 @@ unsafe fun mapPages(n: U64): RawPtr {
 
 unsafe fun unmap(p: RawPtr, n: U64) { k3(nr(215, 11), addr(p), n, 0) }
 
+// Only allocator mappings go on the worker ledger. Boot, group storage
+// and stack mappings exist before TLS is installed and belong to the host.
+unsafe fun privateHeap(): Bool = withDomains && wordAt(tls(tlsDomain), 0) != 0
+unsafe fun heapTable(): RawPtr = if (privateHeap()) tls(tlsDomainHeap) else sysabi_heap()
+unsafe fun heapExhausted() {
+@domains   if (privateHeap()) { sysio_domainFail(11, 0) }
+  die(125)
+}
+unsafe fun heapMap(n: U64): RawPtr {
+  if (!privateHeap()) { return mapPages(n) }
+  val owner = getPtr(tls(tlsDomain), 0)
+  val base = kernel(nr(222, 9), 0, n +% 32, 3, 34, sysFail, 0)
+  if (failed(base)) { heapExhausted() }
+  val head = wordAt(owner, 88)
+  putWord(ptr(base), 0, head)
+  putWord(ptr(base), 8, addr(owner) +% 88)
+  putWord(ptr(base), 16, n +% 32)
+  if (head != 0) { putWord(ptr(head), 8, base) }
+  putWord(owner, 88, base)
+  ptr(base +% 32)
+}
+unsafe fun heapUnmap(p: RawPtr, n: U64) {
+  if (!privateHeap()) { unmap(p, n); return }
+  val base = ptr(addr(p) -% 32)
+  val next = wordAt(base, 0)
+  val link = wordAt(base, 8)
+  putWord(ptr(link), 0, next)
+  if (next != 0) { putWord(ptr(next), 8, link) }
+  unmap(base, n +% 32)
+}
 unsafe fun charge(n: U64, refund: U64) {
-  val h = sysabi_heap()
+  val h = heapTable()
   // The old value is the exact live charge at the reservation point.
   // An over-budget reservation terminates before returning any storage.
   val before = if (sharedHeap) sysabi_fetchAdd(h, n -% refund, relaxed) else sysabi_load(h, relaxed)
-  if (n > heapLimit || before -% refund > heapLimit -% n) { die(125) }
+  if (n > heapLimit || before -% refund > heapLimit -% n) { heapExhausted() }
   if (!sharedHeap) { sysabi_store(h, before -% refund +% n, relaxed) }
 }
 
@@ -77,9 +107,9 @@ unsafe partial fun refillMagazine(bin: RawPtr, list: RawPtr, k: U64): RawPtr {
 }
 
 unsafe partial fun slab(cost: U64): RawPtr {
-  if (cost > 8192) { return mapPages(cost) }
+  if (cost > 8192) { return heapMap(cost) }
   val k = classOf(cost)
-  val list = offset(sysabi_heap(), k *% 32)
+  val list = offset(heapTable(), k *% 32)
   if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
     val bin = magazine(localDeque(), k)
     val head = wordAt(bin, 0)
@@ -88,24 +118,24 @@ unsafe partial fun slab(cost: U64): RawPtr {
     advance(bin, 8, sysFail)
     return ptr(head)
   }
-  if (sharedHeap) { sysio_lock(list) }
+  if (sharedHeap && !privateHeap()) { sysio_lock(list) }
   var p = wordAt(list, 8)
   if (p != 0) {
     putWord(list, 8, wordAt(ptr(p), 0))
   } else {
     p = wordAt(list, 16)
     if (p == wordAt(list, 24)) {
-      p = addr(mapPages(65536))
+      p = addr(heapMap(65536))
       putWord(list, 24, p +% 65536)
     }
     putWord(list, 16, p +% (1u64 << k))
   }
-  if (sharedHeap) { sysio_unlock(list) }
+  if (sharedHeap && !privateHeap()) { sysio_unlock(list) }
   ptr(p)
 }
 
 unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
-  if (cost > 8192) { unmap(p, cost); return }
+  if (cost > 8192) { heapUnmap(p, cost); return }
   val k = classOf(cost)
   if (sharedHeap && k <= 11 && wordAt(tls(40), 0) != 0) {
     val bin = magazine(localDeque(), k)
@@ -115,11 +145,11 @@ unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
     advance(bin, 8, 1)
     return
   }
-  val list = offset(sysabi_heap(), k *% 32)
-  if (sharedHeap) { sysio_lock(list) }
+  val list = offset(heapTable(), k *% 32)
+  if (sharedHeap && !privateHeap()) { sysio_lock(list) }
   putWord(p, 0, wordAt(list, 8))
   putWord(list, 8, addr(p))
-  if (sharedHeap) { sysio_unlock(list) }
+  if (sharedHeap && !privateHeap()) { sysio_unlock(list) }
 }
 
 // Chunk header {previous, extent}. First chunk also holds the arena
@@ -128,7 +158,7 @@ unsafe partial fun releaseBlock(p: RawPtr, cost: U64) {
 unsafe fun sysio_enter(): U32 {
   val parent = wordAt(tls(16), 0)
   val spare = wordAt(tls(24), 0)
-  val a = if (spare == 0) mapPages(65536) else ptr(spare)
+  val a = if (spare == 0) heapMap(65536) else ptr(spare)
   if (spare != 0) {
     putWord(tls(24), 0, wordAt(a, 0))
     putWord(tls(360), 0, wordAt(tls(360), 0) -% 1)
@@ -154,7 +184,7 @@ unsafe partial fun sysio_leave(depth: U32) {
   var c = getPtr(a, 24)
   while (addr(c) != addr(a)) {
     val prev = getPtr(c, 0)
-    unmap(c, wordAt(c, 8))
+    heapUnmap(c, wordAt(c, 8))
     c = prev
   }
   // Cache up to four first chunks per thread, including nested scopes.
@@ -162,14 +192,14 @@ unsafe partial fun sysio_leave(depth: U32) {
     putWord(a, 0, wordAt(tls(24), 0))
     putWord(tls(24), 0, addr(a))
     advance(tls(360), 0, 1)
-  } else { unmap(a, 65536) }
+  } else { heapUnmap(a, 65536) }
 }
 
 unsafe fun bump(a: RawPtr, cost: U64): RawPtr {
   var base = wordAt(a, 32)
   if (wordAt(a, 40) -% base < cost) {
     val n = if (cost > 65520) cost +% 16 else 65536u64
-    val c = mapPages(n)
+    val c = heapMap(n)
     putWord(c, 0, wordAt(a, 24))
     putWord(c, 8, n)
     putWord(a, 24, addr(c))
@@ -182,7 +212,7 @@ unsafe fun bump(a: RawPtr, cost: U64): RawPtr {
 }
 
 unsafe partial fun allocBlock(n: U64, owner: U64, refund: U64): RawPtr {
-  if (n > sysMax) { die(125) }
+  if (n > sysMax) { heapExhausted() }
   val cost = blockCost(n)
   charge(cost, refund)
   val base = if (owner == 0) slab(cost) else bump(ptr(owner), cost)

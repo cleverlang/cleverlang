@@ -206,7 +206,8 @@ inductive FI where
   | callExt (ii : Nat) (args dsts : Array FD)
   | ret (vals : Array FD)
   | retv
-  | trap (r : TrapReason)
+  | trap (r : TrapReason) (site : Nat)
+  | cut
   | halloc (d sz : USize)
   | hfree (p : USize)
   /-- `hrealloc`: `fresh` means no old block (`p` is then unused). -/
@@ -214,11 +215,11 @@ inductive FI where
   | arenaEnter (d : USize)
   | arenaExit (a : USize)
   -- checks: `ite c [trap r] []` (trap when `c ≠ 0`) or `ite c [] [trap r]` (`onZero`)
-  | trapIf (c : FD) (onZero : Bool) (r : TrapReason)
+  | trapIf (c : FD) (onZero : Bool) (r : TrapReason) (site : Nat)
   -- superinstructions (`peephole`): each stands for the instructions it replaces, which
   -- stay in place unexecuted; `k` is a comparison (0 `eq`, 1 `ne`, 2 `ult`, 3 `ule`)
   /-- `cmp d a b; trapIf d` (continues at `pc + 2`). -/
-  | tcmp (k : UInt8) (d a b : USize) (onZero : Bool) (r : TrapReason)
+  | tcmp (k : UInt8) (d a b : USize) (onZero : Bool) (r : TrapReason) (site : Nat)
   /-- `cmp d a b; brz d t` / `brnz d t n` (continues at `pc + 2`). -/
   | jcmp (k : UInt8) (d a b t : USize) (onZero : Bool) (n : UInt64)
   /-- `mov d a; setz (d + 8)`: zero extension to 128 bits (continues at `pc + 2`). -/
@@ -602,9 +603,9 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
     let fds ← dsts.mapM dstOf
     emit (.callExt ii fas fds)
     for d in dsts do wrote d
-  | .trap r =>
+  | .trap r site =>
     charge
-    emit (.trap r)
+    emit (.trap r site)
     modify fun s => { s with reach := false }
     startBB
   | .halloc dst cs =>
@@ -651,13 +652,14 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
     charge
     let l ← newLabel
     place l
+    if (← read).imports.any (·.name == "clever_domain_run") then emit .cut
     tBody ((l, true) :: ls) body
   | .ite c t e =>
     charge
     let fc ← opnd c
     match t.toList, e.toList with
-    | [.trap r], [] => emit (.trapIf fc false r)
-    | [], [.trap r] => emit (.trapIf fc true r)
+    | [.trap r site], [] => emit (.trapIf fc false r site)
+    | [], [.trap r site] => emit (.trapIf fc true r site)
     | _, _ =>
     let lElse ← newLabel
     match fc with
@@ -792,8 +794,8 @@ private def peephole (code : Array FI) : Array FI := Id.run do
     | .mov d a, some (.setz h) => if h == d + 8 then code := code.set! i (.zext2 d a)
     | x, some y =>
       match cmpOf x, y with
-      | some (k, d, a, b), .trapIf (.s c) z r =>
-        if c == d then code := code.set! i (.tcmp k d a b z r)
+      | some (k, d, a, b), .trapIf (.s c) z r site =>
+        if c == d then code := code.set! i (.tcmp k d a b z r site)
       | some (k, d, a, b), .brz c t n =>
         if c == d then code := code.set! i (.jcmp k d a b t true n)
       | some (k, d, a, b), .brnz c t n =>
@@ -880,6 +882,7 @@ def translate (f : CFunc) (tys : Array VTy) (calleeParams : Array (Array VTy))
 
 /-- Standard output and error so far. -/
 structure Aux where
+  site : Nat := 0
   out : ByteArray := .empty
   err : ByteArray := .empty
   ws  : WState := {}
@@ -896,9 +899,30 @@ structure Frame where
 structure Ctx where
   P  : Prog
   fs : Array FFunc
+  inGroup : Bool := false
+
+/-- A stopped interpreter, not a transformed Clever function. PC already
+points past the import; resume must fill `dsts` before fetching it. -/
+structure Paused where
+  frs : Array Frame
+  fi : Nat
+  pc : USize
+  bp : USize
+  vbp : Nat
+  R : ByteArray
+  V : Array (Array Nat)
+  B : ByteArray
+  H : Heap
+  X : Aux
+  sp : UInt64
+  fuel : UInt64
+  op : String := "cut"
+  args : Array Nat := #[]
+  dsts : Array FD := #[]
 
 inductive Res where
   | done (vals : Array RV) (B : ByteArray) (H : Heap) (X : Aux) (fuel : UInt64)
+  | event (p : Paused)
   | trap (r : TrapReason) (B : ByteArray) (H : Heap) (X : Aux) (fuel : UInt64)
   | bail
 
@@ -1446,8 +1470,13 @@ partial def go (C : Ctx) (frs : Array Frame) (fi : Nat) (f : FFunc) (pc bp : USi
       | none => .bail
     | .assume c =>
       if isTrueFD R bp c then go C frs fi f (pc + 1) bp vbp R V B H X sp fuel else .bail
+    | .cut =>
+      if C.inGroup then .event { frs, fi, pc := pc + 1, bp, vbp, R, V, B, H, X, sp, fuel }
+      else go C frs fi f (pc + 1) bp vbp R V B H X sp fuel
     | .call gi args dsts =>
-      if frs.size + 1 > C.P.maxDepth then .bail else
+      if frs.size + 1 > C.P.maxDepth then
+        if C.inGroup then .trap .stackOverflow B H X fuel else .bail
+      else
       match C.fs[gi]? with
       | none => .bail
       | some g =>
@@ -1457,7 +1486,10 @@ partial def go (C : Ctx) (frs : Array Frame) (fi : Nat) (f : FFunc) (pc bp : USi
         let V := if g.vsize == 0 then V else growV V (nvbp + g.vsize)
         let (R, V) := moveVals R V bp vbp args nbp nvbp g.params
         let R := initSlots R nbp g.init
-        go C (frs.push { fi, pc, bp, vbp, sp, dsts }) gi g 0 nbp nvbp R V B H X sp fuel
+        let callers := frs.push { fi, pc, bp, vbp, sp, dsts }
+        if C.inGroup && (gi == fi || frs.any (·.fi == gi)) then
+          .event { frs := callers, fi := gi, pc := 0, bp := nbp, vbp := nvbp, R, V, B, H, X, sp, fuel }
+        else go C callers gi g 0 nbp nvbp R V B H X sp fuel
     | .ret vals =>
       if frs.isEmpty then .done (vals.map (getRV R V bp vbp)) B H X fuel
       else
@@ -1474,12 +1506,16 @@ partial def go (C : Ctx) (frs : Array Frame) (fi : Nat) (f : FFunc) (pc bp : USi
         match C.fs[fr.fi]? with
         | none => .bail
         | some cf => go C frs.pop fr.fi cf (fr.pc + 1) fr.bp fr.vbp R V B H X fr.sp fuel
-    | .trap r => .trap r B H X (refund C frs fi pc fuel)
+    | .trap r site => .trap r B H { X with site := site + 1 } (refund C frs fi pc fuel)
     | .callExt ii args dsts =>
       match C.P.imports[ii]? with
       | none => .bail
       | some imp =>
         let vals := args.map (getRV R V bp vbp)
+        if imp.name.startsWith "clever_domain_" then
+          .event { frs, fi, pc := pc + 1, bp, vbp, R, V, B, H, X, sp, fuel, dsts,
+                   op := (imp.name.drop "clever_domain_".length).toString, args := vals.map RV.toNat }
+        else
         let vs := (imp.params.zip vals.toList).map fun (t, r) => r.toVal t
         let M : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
         let size := B.size
@@ -1535,16 +1571,16 @@ partial def go (C : Ctx) (frs : Array Frame) (fi : Nat) (f : FFunc) (pc bp : USi
       match H.exitArena (rs R bp q).toNat with
       | .ok H => go C frs fi f (pc + 1) bp vbp R V B H X sp fuel
       | .error _ => .bail
-    | .trapIf c z r =>
+    | .trapIf c z r site =>
       if isTrueFD R bp c != z then
         let fuel := refund C frs fi pc fuel
-        if fuel < 1 then .bail else .trap r B H X (fuel - 1)
+        if fuel < 1 then .bail else .trap r B H { X with site := site + 1 } (fuel - 1)
       else go C frs fi f (pc + 1) bp vbp R V B H X sp fuel
-    | .tcmp k d a b z r =>
+    | .tcmp k d a b z r site =>
       let c := cmpK k (rs R bp a) (rs R bp b)
       if c != z then
         let fuel := refund C frs fi (pc + 1) fuel
-        if fuel < 1 then .bail else .trap r B H X (fuel - 1)
+        if fuel < 1 then .bail else .trap r B H { X with site := site + 1 } (fuel - 1)
       else go C frs fi f (pc + 2) bp vbp (wr64 R (bp + d) (b2u c)) V B H X sp fuel
     | .jcmp k d a b t z n =>
       let c := cmpK k (rs R bp a) (rs R bp b)
@@ -1596,6 +1632,13 @@ def translateModule (P : Prog) (m : Module) (entry : Nat) : Array FFunc :=
   let funcs := m.funcs.toArray
   let calleeParams := P.funcs.map (·.paramTys)
   let live := reachable P entry
+  let live := if P.imports.any (·.name == "clever_domain_run") then Id.run do
+      let mut seen := live
+      for name in ["domainWorker", "domainIngress"] do
+        if let some root := P.funcs.findIdx? (·.name == name) then
+          seen := (seen.zip (reachable P root)).map (fun (a,b) => a || b)
+      return seen
+    else live
   (P.funcs.zip funcs).mapIdx fun i (cf, f) =>
     if !(live[i]?.getD false) then { name := cf.name, code := #[.bail] } else
     let tys := Id.run do
@@ -1604,6 +1647,237 @@ def translateModule (P : Prog) (m : Module) (entry : Nat) : Array FFunc :=
         if l.id < tys.size then tys := tys.set! l.id l.ty
       tys
     translate cf tys calleeParams P.imports
+
+namespace Domains
+
+private structure Port where
+  request : Option Nat := none
+  reply : Option Nat := none
+  closed : Bool := false
+  exit : Option (Array Nat) := none
+  deriving Inhabited
+
+private structure Waiter where
+  id : Nat
+  offset : Nat
+  deadline : Option Nat
+
+/-- The reference backing is sparse *bytes*, not host-width atomics. Each
+transition below is one indivisible SC event, also for overlapping views. -/
+private structure Group where
+  image : ByteArray
+  size : Nat
+  width : Nat
+  memory : Std.HashMap Nat UInt8 := {}
+  ports : Array Port
+  members : Array (Option Paused)
+  fifo : Array Waiter := #[]
+  now : Nat := 0
+  trace : Array String := #[]
+
+private def start (C : Ctx) (name : String) (args : Array Nat) (B : ByteArray)
+    (H : Heap) (X : Aux) (sp fuel : UInt64) : Except String Paused := do
+  let some fi := C.fs.findIdx? (·.name == name) | throw s!"missing domain entry {name}"
+  let f := C.fs[fi]!
+  let some (R,V) := setRVs (growR .empty f.size) (growV #[] f.vsize) 0 0 f.params (args.map RV.ofNat)
+    | throw s!"invalid ABI for {name}"
+  return { frs := #[], fi, pc := 0, bp := 0, vbp := 0, R := initSlots R 0 f.init, V, B, H, X, sp, fuel }
+
+private def resume (C : Ctx) (p : Paused) : Res :=
+  go C p.frs p.fi C.fs[p.fi]! p.pc p.bp p.vbp p.R p.V p.B p.H p.X p.sp p.fuel
+
+private def answer (p : Paused) (n : Nat) : Except String Paused := do
+  let vs := if p.dsts.isEmpty then #[] else #[RV.ofNat n]
+  let some (R,V) := setRVs p.R p.V p.bp p.vbp p.dsts vs | throw "invalid domain result ABI"
+  return { p with R, V, op := "cut", args := #[], dsts := #[] }
+
+private def complete (g : Group) (id tag reason site result : Nat) : Group :=
+  let port := g.ports[id]!
+  { g with members := g.members.set! id none, fifo := g.fifo.filter (·.id != id),
+           ports := g.ports.set! id { port with closed := true, exit := some #[tag,reason,site,result] } }
+
+private def countAt (g : Group) (off : Nat) := g.fifo.foldl (fun n w => if w.offset == off then n+1 else n) 0
+
+private def runnable (g : Group) (i : Nat) (p : Paused) : Bool :=
+  let id := if i == g.ports.size then p.args.getD 1 0 else i
+  let port := g.ports.getD id {}
+  match p.op with
+  | "worker_wait32" | "worker_wait64" => false
+  | "waiters" => countAt g id >= p.args[2]! || (g.ports.filter (·.exit.isNone)).size < p.args[2]!
+  | "exit" => port.exit.isSome
+  | "send" => port.closed || port.request.isNone
+  | "receive" => port.closed || port.reply.isSome
+  | "worker_reply" => port.closed || port.reply.isNone
+  | "worker_receive" => port.closed || port.request.isSome
+  | _ => true
+
+private def finishWait (g : Group) (w : Waiter) (r : Nat) : Except String Group := do
+  let some p := g.members[w.id]! | throw "invalid waiter"
+  return { g with members := g.members.set! w.id (some (← answer p r)) }
+
+private def valid (g : Group) (off w : Nat) :=
+  [1,2,4,8].contains w && (g.width == 0 || g.width == w) && off % w == 0 && off + w <= g.size
+
+private def load (g : Group) (off w : Nat) : Nat :=
+  (List.range w).foldr (fun k v => v * 256 + (g.memory.getD (off+k) 0).toNat) 0
+
+private def event (C : Ctx) (g : Group) (i : Nat) (p : Paused) : Except String Group := do
+  let a := p.args
+  let x := a.getD 1 0
+  let y := a.getD 2 0
+  let z := a.getD 3 0
+  let id := if i == g.ports.size then x else i
+  let finish (g : Group) (r : Nat) := do
+    pure { g with members := g.members.set! i (some (← answer p r)) }
+  let fail (r : TrapReason) := do
+    if i == g.ports.size then throw s!"domainIngress: {r}"
+    pure (complete g i 1 r.code 0 0)
+  if ["send","receive","exit","close","cancel"].contains p.op && id >= g.ports.size then
+    return ← fail .outOfBounds
+  if !runnable g i p && !p.op.startsWith "worker_wait" then
+    return { g with members := g.members.set! i (some p) }
+  match p.op with
+  | "cut" => finish g 0
+  | "count" => finish g g.ports.size
+  | "worker_length" => finish g g.image.size
+  | "worker_byte" =>
+    if x >= g.image.size then fail .outOfBounds else finish g g.image[x]!.toNat
+  | "close" | "cancel" =>
+    let port := g.ports[id]!
+    let g := if p.op == "cancel" && port.exit.isNone then complete g id 2 0 0 0
+      else { g with ports := g.ports.set! id { port with closed := true } }
+    finish g 0
+  | "exit" =>
+    let some payload := g.ports[id]!.exit | throw "unpublished exit"
+    finish g (payload.getD y payload[3]!)
+  | "send" | "worker_reply" =>
+    let port := g.ports[id]!
+    if port.closed then return ← finish g 0
+    let port := if p.op == "send" then { port with request := some y } else { port with reply := some x }
+    finish { g with ports := g.ports.set! id port } 1
+  | "receive" | "worker_receive" =>
+    let port := g.ports[id]!
+    let ingress := p.op == "receive"
+    let some v := (if ingress then port.reply else port.request) | return ← finish g 0
+    let m : Mem := { b := p.B, h := p.H }
+    let some m := m.write (if ingress then y else x) (le64Bytes v) p.sp.toNat C.P.roLo C.P.roHi
+      | throw "invalid receive destination"
+    let port := if ingress then { port with reply := none } else { port with request := none }
+    let p ← answer { p with B := m.b, H := m.h } 1
+    return { g with members := g.members.set! i (some p), ports := g.ports.set! id port }
+  | "worker_atomic" =>
+    if !valid g z y then return ← fail .outOfBounds
+    if x > 8 then return ← fail .boundary
+    let old := load g z y
+    let mask := 2 ^ (8*y) - 1
+    let v := a[4]! &&& mask
+    if x == 0 || (x == 4 && old != (a[5]! &&& mask)) then return ← finish g old
+    let next := match x with
+      | 2 => old + v | 5 => old + mask + 1 - v
+      | 6 => old &&& v | 7 => old ||| v | 8 => old ^^^ v | _ => v
+    let memory := (List.range y).foldl (fun m k => m.insert (z+k) (next >>> (8*k)).toUInt8) g.memory
+    finish { g with memory } (if x == 1 then 0 else old)
+  | "load32" | "load64" | "worker_wait32" | "worker_wait64" =>
+    let w := if p.op.endsWith "32" then 4 else 8
+    if !valid g x w then return ← fail .outOfBounds
+    let value := load g x w
+    if p.op.startsWith "load" then return ← finish g value
+    if value != y then return ← finish g 1
+    if z == 0 then return ← finish g 2
+    let deadline := if z == 2^64-1 then none else some (g.now + z)
+    return { g with members := g.members.set! i (some p), fifo := g.fifo.push ⟨i,x,deadline⟩ }
+  | "waiters" => finish g (countAt g x)
+  | "notify" | "worker_notify" =>
+    if !valid g x (if g.width == 8 then 8 else 4) then return ← fail .outOfBounds
+    let mut next := g
+    let mut n := 0
+    let mut fifo := #[]
+    for w in g.fifo do
+      if w.offset == x && n < y then
+        next ← finishWait next w 0
+        n := n+1
+      else fifo := fifo.push w
+    finish { next with fifo } n
+  | _ => throw s!"unknown domain event {p.op}"
+
+/-- Choose only runnable members. Virtual time advances by one nanosecond
+per event, jumping to the first deadline when all members are parked. -/
+private def group (C : Ctx) (parent : Paused) : Except String Paused := do
+  let #[_, n, spec, img, len, io] := parent.args | throw "invalid Threads.run ABI"
+  let m : Mem := { b := parent.B, h := parent.H }
+  let some layout := m.read spec 16 parent.sp.toNat | throw "invalid SharedMem"
+  let size := le64 layout 0
+  let width := le64 layout 8
+  if n == 0 || n > 64 || size >= 2^63 || ![0,1,2,4,8].contains width then return ← answer parent 126
+  let some image := m.read img len parent.sp.toNat | throw "invalid image extent"
+  let C := { C with inGroup := true }
+  let world := C.P.world.getD {}
+  let base := (Core.alignUp C.P.roHi 16).toUInt64
+  -- Only static data initializes a worker. Never copy the parent's heap,
+  -- mutable argument area or frames into its address space.
+  let init := zeroBytes C.P.roLo ++ parent.B.extract C.P.roLo C.P.roHi
+  let mut members := #[]
+  for i in [0:n] do
+    let b := leWrite (allocaMem init base (base+16)) base.toNat 8 (i+2).toUInt64
+    members := members.push (some (← start C "domainWorker" #[base.toNat,i] b {} {} (base+16) parent.fuel))
+  let top := parent.sp + 8
+  let ingress ← start C "domainIngress" #[io,parent.sp.toNat] (allocaMem parent.B parent.sp top) parent.H parent.X top parent.fuel
+  let mut g : Group := { image, size, width, ports := Array.replicate n {}, members := members.push (some ingress),
+                         trace := parent.X.ws.domainTrace }
+  let mut step := 0
+  while true do
+    let mut ready := #[]
+    for i in [0:n+1] do
+      if let some p := g.members[i]! then
+        if runnable g i p then ready := ready.push i
+    let deadlines := g.fifo.filterMap (·.deadline)
+    if !deadlines.isEmpty && (ready.isEmpty || deadlines.any (· <= g.now)) then
+      let now := max g.now (deadlines.foldl min deadlines[0]!)
+      let mut pending := #[]
+      for w in g.fifo do
+        if w.deadline.any (· <= now) then
+          g ← finishWait g w 2
+          if world.traceDomains then g := { g with trace := g.trace.push s!"{now} {w.id} timeout" }
+        else pending := pending.push w
+      g := { g with now, fifo := pending }
+      continue
+    if ready.isEmpty then throw "domain group deadlock"
+    let i := ready[splitMix64 world.seed step % ready.size]!
+    step := step + 1
+    let some p := g.members[i]! | throw "missing domain continuation"
+    g := { g with now := g.now + 1, members := g.members.set! i none }
+    let next := if p.op == "cut" then resume C p else Res.event p
+    match next with
+    | .bail => throw s!"domain {i}: interpreter limit or unsupported operation"
+    | .event e =>
+      if world.traceDomains then g := { g with trace := g.trace.push s!"{g.now} {i} {e.op} {e.args.toList.drop 1}" }
+      g ← event C g i e
+    | .trap r _ _ x _ =>
+      if i == n then throw s!"domainIngress trapped: {r}"
+      if world.traceDomains then g := { g with trace := g.trace.push s!"{g.now} {i} trap {r.code} {x.site}" }
+      g := complete g i 1 r.code x.site 0
+    | .done vals B H X fuel =>
+      let v := (vals.getD 0 RV.zero).toNat
+      if world.traceDomains then g := { g with trace := g.trace.push s!"{g.now} {i} return {v}" }
+      if i == n then
+        -- No worker is executing here: all live continuations are at cuts.
+        for j in [0:n] do
+          if g.ports[j]!.exit.isNone then
+            g := complete g j 2 0 0 0
+            if world.traceDomains then g := { g with trace := g.trace.push s!"{g.now} {j} cancelled" }
+        let X := { X with ws := { X.ws with domainTrace := g.trace } }
+        return ← answer { parent with B, H, X, fuel } v
+      g := complete g i 0 0 0 v
+  throw "invalid scheduler state"
+
+partial def drive (C : Ctx) (r : Res) : Except String Res := do
+  match r with
+  | .event p =>
+    unless p.op == "run" do throw s!"domain event {p.op} outside group"
+    drive C (resume C (← group C p))
+  | r => return r
+
+end Domains
 
 /-- `Interp.callFuncWith` on the fast machine: the same result, computed by the reference
 whenever the fast machine gives up. -/
@@ -1635,7 +1909,8 @@ def callFuncWith (cfg : Config) (m : Module) (fn : String) (args : List Val) (me
   let V := growV #[] g.vsize
   let some (R, V) := setRVs R V 0 0 g.params (args'.map RV.ofVal).toArray | spec ()
   let R := initSlots R 0 g.init
-  match go C #[] fi g 0 0 0 R V M heap {} sp.toUInt64 cfg.fuel.toUInt64 with
+  match ← Domains.drive C (go C #[] fi g 0 0 0 R V M heap {} sp.toUInt64 cfg.fuel.toUInt64) with
+  | .event _ => throw "unhandled domain event"
   | .bail => spec ()
   | .done vals B H X fuel =>
     let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }

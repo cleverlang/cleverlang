@@ -1,5 +1,6 @@
 import Std.Data.HashMap
 import Clever.Core.Core
+import Clever.Core.Walk
 
 /-!
 # Clever.Core.Effects — effect inference and the fragment rule (SPEC-v3 §4.2, §4.3)
@@ -32,6 +33,7 @@ directly uses `Atomic`/`Locked` shared state, and its direct calls with the posi
 structure Local where
   traps : Bool := false
   shared : Bool := false
+  parallel : Bool := false
   calls : List (String × Pos) := []
   deriving Inhabited
 
@@ -86,8 +88,8 @@ partial def sumS (s : Local) : Stmt → Local
   | .let _ _ _ _ e | .ret _ e | .expr _ e | .letTuple _ _ e => sumE s e
   | .assign _ p v => sumE (sumP s p) v
   | .forRange _ _ _ lo hi body => body.foldl sumS (sumE (sumE s lo) hi)
-  | .forChunks _ _ _ srcs body =>
-    let s := srcs.foldl (fun s c => sumP s c.src) s
+  | .forChunks _ par _ srcs body =>
+    let s := srcs.foldl (fun s c => sumP s c.src) { s with parallel := s.parallel || par.isPar }
     body.foldl sumS (if srcs.length > 1 then { s with traps := true } else s)
   | .while _ c m body =>
     let s := sumE s c
@@ -187,8 +189,26 @@ private def checkNoShared (shared : String → Option Bool) (what : String) (p :
     if (shared c).getD false then
       throw (errAt cp s!"{what} cannot call `{c}`, which uses `Atomic` or `Locked` shared state (SPEC-v3 §10.12)")
 
+/-- Traverse the entire worker closure, including recursive SCCs and runtime
+contracts. No worker failure may abandon a lock or a foreign activation. -/
+def checkWorker (p : Program) : Except String Unit := do
+  unless (p.findFunc? "domainWorker").any (·.params.any (·.ty == .record "DomainAt")) do return
+  for n in p.reach ["domainWorker"] do
+    let some f := p.findFunc? n | throw s!"domainWorker: unverified call to `{n}`"
+    let forbidden : Ty → Bool := fun
+      | .record r => r.startsWith "Locked$" || r == "NativeAddonAt" || r == "NativeModuleAt"
+      | _ => false
+    let localInfo := localOf f
+    if f.isSuspend || f.usesUnsafe || f.native.isSome || f.hw.isSome || localInfo.parallel ||
+        n.startsWith "clv$locked$" || localInfo.calls.any (·.1.startsWith "clv$locked$") ||
+        f.params.any (forbidden ·.ty) || forbidden f.ret ||
+        f.codeExprs.any (foldExpr (fun bad e => bad || forbidden e.ty) false) ||
+        (f.isExtern && !(f.origin == .ioPrelude && n.startsWith "clever_domain_worker_")) then
+      throw (f.pos.errorAt s!"domainWorker reaches `{n}`: suspend, par, Locked, unsafe, NativeAddon and foreign calls are forbidden")
+
 /-- Infer every function's effects, store them in `Func.eff`, and check the fragment rule. -/
 def run (p : Program) : Except String Program := do
+  checkWorker p
   -- `lookup` (the first entry of a name) through maps
   let effIx : Std.HashMap String Eff :=
     (infer p).foldl (fun h (n, e) => if h.contains n then h else h.insert n e) {}

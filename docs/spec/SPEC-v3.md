@@ -2823,8 +2823,13 @@ walker, Lower and the backends are right.
 
 ### 4.5 No ambient authority
 
-1. Only `main(io: Io)` receives `Io`. `main` exists only in programs built as executables
-   (`clever c --exe`, `clever run`, scripts).
+1. Only `main(io: Io)` receives the initial `Io`. `main` exists only in programs built as
+   executables (`clever c --exe`, `clever run`, scripts). `main(io: Io, threads: Threads)`
+   explicitly opts into §10.13. `Threads` is **not** an `Io` field. The synchronous ingress
+   borrows the caller's world for the duration of `run`; no worker receives `Io`.
+   `--sandbox` statically rejects a `Threads` grant **even when unused**, and any reachable
+   domain operation. Permission for the task executor to create kernel threads is not a
+   user grant. A Linux domain executable cannot also grant `NativeAddon`.
 2. An `export` may take capability parameters of any `cap class` except `Io`, **at most one
    per `cap class`** (in host mode two parameters of one class would be the same host
    resource behind two independent model values, and the alias check could not see it).
@@ -7035,6 +7040,120 @@ map in `lib/std` with its law) is not built; `apps/kv` has its own stripes. S4: 
 `--threads N` runs N event loops on 16 locked stripes (`apps/kv/README.md` has the
 measurements against Garnet, Valkey and the share-nothing `--shards N`).
 
+### 10.13 Domains
+
+A `Threads` grant authorizes structured, non-nested groups, not detached threads or
+closures. The synchronous operation
+`threads.run(n, SharedMem(bytes, width), image, io): U8` creates a fixed group of
+1–64 workers. The compiler checks and roots two statically named entry points:
+
+```clever
+partial fun domainWorker(d: Domain, id: U32): U64
+partial fun domainIngress(io: Io, ports: Ports): U8
+```
+
+Indices are `0 .. n-1`. Each native member owns a dedicated joinable OS thread,
+private stack and allocator; no member occupies a task-executor seat. The supervisor
+reserves group storage before launch, opens the start gate only after creation, and
+calls ingress on the initiating thread. Ingress returns the group status. Return closes
+the ports, requests cancellation and joins **every** launched member before releasing
+storage. Invalid configuration or launch failure returns 126; a partial launch cancels
+and joins its prefix without entering user code. `ports.join(id)` can join early and
+returns a stable `DomainExit` on repeated reads. `Domain` and `Ports` are minted only
+at those entries; synchronous helpers may reborrow them, never store, export or
+return them. No direct invocation of an entry is allowed.
+
+### 10.14 Isolation and images
+
+No mutable ordinary heap allocation is reachable from two domains. Local RC, COW,
+arena and drop rules remain unchanged. A message contains copied scalar bytes, not
+a heap reference, pointer, closure or permission token. There are no captures. Worker
+call graphs (including recursive components) exclude `suspend`, `par`, `Locked`,
+unsafe code, native replacements, foreign callbacks and `NativeAddon`.
+
+The group validates the extent of the borrowed `Bytes` image and copies it into
+separate read-only storage before publication. The image is opaque bytes, not a
+serialized native object graph. `imageLen()` and bounds-checked `imageByte(offset)`
+read this single immutable image. A consumer interpreting internal offsets must
+validate its schema before following them. No image address escapes. Protection and
+ownership persist through the last kernel join.
+
+### 10.15 Shared memory
+
+A group has one fixed zero-initialized region. Each access to coherent ordinary RAM is
+a naturally aligned, sequentially consistent event of 1, 2, 4 or 8 bytes. Bounds use
+`width ≤ bytes` and `offset ≤ bytes − width`, not a wrapping end address. In one total
+order respecting program order, a read sees the last preceding write of each byte,
+little endian. An RMW reads and replaces the addressed bytes indivisibly, returning
+the old value; failed comparison returns the observed value without writing. Arithmetic
+wraps at the access width. No torn events, raw aliases or weaker orderings are allowed.
+
+`SharedMem(bytes, W)` for nonzero `W` selects `Uniform<W>` for the region lifetime:
+all accesses must have that byte width. Native operations use width-matched SC
+instructions (ARM64 LSE where available, ordered exclusive sequences otherwise;
+x86-64 locked RMW or exchange). Width zero selects `Mixed`: overlapping views are
+legal. Until a mixed-size hardware and compiler refinement is established, **all**
+Mixed accesses use canonical aligned U64 cells, padded at the end; subword updates
+use masked CAS, preserving neighboring bytes. No ordinary mixed-width LLVM atomic
+accesses may alias those cells. `d.atomic(op, width, offset, value, expected)` numbers
+load, store, add, swap, compare-exchange, subtract, and, or, xor from 0 through 8;
+store returns zero. `fetchAdd32`, `load64` and the other typed methods are shorthands.
+
+### 10.16 Waiting and ports
+
+`wait32` and `wait64` compare the expected value and register indivisibly relative
+to notification under the group mutex. A key is `(regionId, generation, byteOffset)`,
+**not width**; the group scopes the sole region and generation. Each worker has one
+pinned 64-byte wait node. A mismatch returns 1. Otherwise the worker parks on its own
+`u32 phase` using `os_sync_wait_on_address` or `FUTEX_WAIT_PRIVATE`, rechecking phase
+after every return. Timeouts are relative nanoseconds (`~0u64` means indefinite);
+a timeout returns 2. `notify(offset, count)` claims exactly the FIFO prefix of up to
+`count` matching nodes and returns its length, never a kernel wake count. Each claim
+publishes the terminal phase before waking that node; the notified wait returns 0.
+Timeout, cancellation and notification compete under the same mutex. Registration
+checks stop under that mutex, and node reuse waits for the claiming wake to finish.
+No broker, periodic polling, busy waiting or lost wake is permitted; indefinite idle
+waits consume zero CPU. `ports.waiters(offset, n)` blocks for at least `n` registrations
+or fewer than `n` live workers, returning the observed count.
+
+`ports.send(id, word)` and `d.receive(dst)` transfer a U64 request; `d.reply(word)`
+and `ports.receive(id, dst)` transfer a U64 reply. Each direction has one bounded
+FIFO slot per worker with blocking backpressure. `close(id)` prevents further sends,
+wakes blocked participants and permits draining buffered words. Operations return
+false on closed send or drained receive. Only the synchronous supervisor or its
+dedicated workers may park; an executor task shall not synchronously park on a port.
+
+### 10.17 Failure and cancellation
+
+A member publishes exactly one exit: `Exit::Ok(result)`, `Exit::Trapped(reason, site)`
+or `Exit::Cancelled`, exposed as the mutually exclusive `ok`, `trapped`, `cancelled`
+flags on `DomainExit`. The cold checked-failure path `domainFail(reason, site)` writes
+the descriptor payload, publishes completion, wakes ingress and disposes of **only**
+the current worker via `pthread_exit` or Linux `SYS_exit`. Reason 2 denotes division
+by zero and 3 bounds failure; sites are one-based trap-table indices, zero for runtime
+failures without a source site. This is not signal recovery, asynchronous unwinding or
+rollback: published writes survive. Foreign crashes and arbitrary machine faults are
+not checked failures.
+
+`ports.cancel(id)` publishes stop before claiming a registered wait and waking blocked
+ports. Stop is observed at explicit cuts including loop backedges, recursive cycles and
+blocking operations, never inside non-abandonable runtime critical sections. There is
+no wall-clock termination guarantee. The supervisor uses `pthread_join` or waits for
+the kernel-cleared child TID with non-private `FUTEX_WAIT` before releasing the stack,
+TLS and private mapping ledger, including abandoned arenas and cached slabs.
+
+### 10.18 Simulation and portability
+
+`clever sim FILE --seed S` selects a single deterministic event history. The reference
+scheduler stores interpreter frames, PC, registers, private heap and memory per member,
+not a coroutine transform of the source. A seeded SplitMix64 choice selects runnable
+participants at shared, port and stop-cut events; deadlines use virtual time. Fixed
+program, inputs, world oracles, limits and seed determine the same trace and result.
+Native executions must refine legal histories, not reproduce one particular seed;
+replaying an observed native run requires recording its choices. A target without
+the required isolation, ordering, parking and disposal primitives must reject a native
+domain build rather than silently serializing it.
+
 ## 11. js: JS target, unsafe code, assembly validation
 
 Owner: `js`.
@@ -10470,6 +10589,7 @@ Choices this specification makes that the design documents left open, with the r
 | A4 | RC, COW and growth are Lower-generated Flow; backends add only `halloc`/`hfree`/arena/stack instructions (§2.4) | every backend agrees by construction; the refinement target of §11.4 is Clever code |
 | A5 | Resource limits are abstract quantities with specified costs and check points (§2.5) | the only way "every node fails the same way" survives different allocators, stacks and optimisation |
 | A6 | No heap allocation in parallel regions (§2.3, §10.4); tasks allocate from their own budgets; only `ActorRef` has an atomic count (§10.2). *As built:* per-task budgets are not built (every task shares the program's heap limit, §10.8), and `ActorRef` has no count (no count is shared between tasks, §10.11) | allocation order would make the `out of memory` point schedule-dependent; non-atomic counts are touched by one thread only |
+| A6 (domains) | Explicit `Threads` only; `--sandbox` rejects used and unused grants. Dedicated private heaps and join-scoped images (§§10.13–10.18) | Trusted boundaries: pthread or clone launch and TLS installation, guarded stacks and physical stack checks, kernel join/exit and child-TID clearing, mmap/mprotect and private ledger disposal, SC machine atomics, mutexes, monotonic clocks and address-wait/futex compare-and-park and wake. OS disposal is not a sandbox for foreign code. |
 | A7 | Enum layout fixed, no niche optimisation (§1.3) | layout computable locally and identical on every target and ABI |
 | A8 | Smart casts only on immutable names, syntactic scopes (§1.2) | no flow analysis, DESIGN §9.2 |
 | A9 | Generic bodies checked once against bounds; first-order local inference; coherence by head-keyed table with orphan rule (§3.2–§3.4) | no search, errors at definitions, deterministic resolution |

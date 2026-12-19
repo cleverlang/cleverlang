@@ -17,7 +17,9 @@ def compile (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
-  if !o.exe then return ← emitLLVM app arm (darwin := darwin)
+  if !o.exe then
+    if (Backend.Sandbox.capsOf app).threads then throw "Threads requires --exe --llvm --cleverlibc"
+    return ← emitLLVM app arm (darwin := darwin)
   let (u,sm) ← Driver.linuxModules core m o.host platform (specializeHeap := true)
   let args ← Driver.initialCapabilities core
   let sandbox := if o.host.sandbox then
@@ -78,7 +80,8 @@ def build (ir out : String) (platform : Core.Platform) (keep release : Bool) : I
       IO.FS.writeFile ll ir
       let level := if release then "-O3" else "-O2"
       run opt #[level, ll, "-o", bc]
-      let archFlags := if arm then #["-mattr=-outline-atomics"] else #[]
+      let archFlags := if darwin then #["-mattr=+lse,-outline-atomics"]
+        else if arm then #["-mattr=-outline-atomics"] else #[]
       run llc (#[level, "-mtriple=" ++ triple, "-filetype=obj", "-function-sections",
         "-data-sections", "-relocation-model=pic"] ++ archFlags ++ #[bc, "-o", obj])
       let addon := ir.contains "declare ptr @dlopen("

@@ -40,6 +40,15 @@ for op in 'addon.open(b"not-loaded.node")' ''; do
     fi
   done
 done
+echo 'fun main(io: Io, threads: Threads): U8 = 0u8' > "$OUT/unused-threads.clvr"
+for src in "$OUT/unused-threads.clvr" tests/domains/trap_recover.clvr; do
+  for backend in '' '--llvm --cleverlibc --platform darwin-arm64'; do
+    if "$CLEVER" c "$src" --exe --sandbox $backend -o "$OUT/domains" 2>"$OUT/domains.err" ||
+        ! grep -q -- '--sandbox: capability Threads is forbidden' "$OUT/domains.err"; then
+      echo "FAIL Threads not rejected before link ($src, $backend)"; fail=1
+    fi
+  done
+done
 want_pure="probe open_outside=EPERM create_root=EPERM socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
 want_fs="probe open_outside=EPERM create_root=ok socket=ok bind=EPERM connect=EPERM fork=EPERM exec=EPERM"
 want_net="probe open_outside=EPERM create_root=EPERM socket=ok bind=ok connect=ok(ECONNREFUSED) fork=EPERM exec=EPERM"

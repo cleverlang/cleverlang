@@ -765,6 +765,8 @@ def Eff.join (a b : Eff) : Eff :=
 ends in `Expr.unreachable ret` (invariant 8). -/
 structure Func where
   origin : ModuleOrigin := .user
+  /-- Retained through specialization, including an `unsafe` block with no raw operations. -/
+  usesUnsafe : Bool := false
   pos      : Pos := {}
   name     : String
   params   : List Param

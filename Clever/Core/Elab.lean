@@ -1037,6 +1037,7 @@ structure FState where
   capMember : Option String := none
   /-- Elaborating unsafe code (SPEC-v3 §11.4): an `unsafe fun` or an `unsafe { }` block. -/
   inUnsafe : Bool := false
+  usesUnsafe : Bool := false
   /-- The declared secrecy labels of the function's parameters (for lambda captures). -/
   paramLabels : List (String × Labels) := []
   /-- Elaborating a `suspend fun` or a `spawn { }` body (SPEC-v3 §10.2). -/
@@ -3222,7 +3223,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.isExtern && d.isExport then
     throwAt d.pos s!"function `{d.name}` cannot be both `extern` and `export`"
   if d.isSuspend then checkSuspendDecl d
-  let (body, ret, calls, bindLabels, loopInvs) ← withFState
+  let (body, ret, calls, bindLabels, loopInvs, usesUnsafe) ← withFState
       { ctx := .func, ret := retAnn, inConstFun := d.isConst, inPartial := d.isPartial,
         inComptime := d.isComptime, fname := d.name, inSuspend := d.isSuspend,
         capMember := if d.isExtern then none else d.capOf, inUnsafe := d.isUnsafe,
@@ -3260,7 +3261,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       pure (some b, r, (← get).f.calls, (← get).f.bindLabels, (← get).f.invsOut))
     let (b, r, cs, bl, invs) := r
     let b ← b.mapM wrapRoLets
-    pure (wrap b, r, cs, bl, invs)
+    pure (wrap b, r, cs, bl, invs, d.isUnsafe || (← get).f.usesUnsafe)
   -- an inferred result type is subject to the same rules as a written one
   if retAnn.isNone then checkTyUse d.pos (.result host) ret
   -- contracts (v1 §6): clauses over the parameters, elaborated in a scope of their own
@@ -3321,7 +3322,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.params.any (·.default.isSome) then
     checkDefaults s!"`{displayFn d.name}`" ((d.params.zip params).map fun (q, prm) =>
       (q.pos, q.name, q.default, prm))
-  let fn : Func := { pos := d.pos, name := d.name, params, ret, body, origin := d.origin,
+  let fn : Func := { pos := d.pos, name := d.name, params, ret, body, origin := d.origin, usesUnsafe,
                      isExport := d.isExport, isExtern := d.isExtern, isInline := d.isInline,
                      hw := d.hw, native := d.native.map (·.2), requires, ensures, loopInvs, bindLabels, decreases, tparams,
                      isPartial := d.isPartial, isKernel := d.isKernel, isSuspend := d.isSuspend,
@@ -4825,7 +4826,7 @@ partial def elabUnsafeBuiltin? (p : Pos) (f : String) (tas : Option (List Syntax
     let [.mk _ none b@(.block ..) _] := args
       | throwAt p "`unsafe` takes a block: `unsafe { .. }`"
     let saved := (← get).f.inUnsafe
-    modifyF fun st => { st with inUnsafe := true }
+    modifyF fun st => { st with inUnsafe := true, usesUnsafe := true }
     let e ← elabExpr b exp
     modifyF fun st => { st with inUnsafe := saved }
     return some e

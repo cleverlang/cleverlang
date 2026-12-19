@@ -55,6 +55,7 @@ structure Context where
   guarded : Bool := false
   secret : Bool := false
   bare : Bool := false
+  domains : Bool := false
 
 structure State where
   out : Array String := #[]
