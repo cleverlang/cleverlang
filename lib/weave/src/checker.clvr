@@ -1,0 +1,1453 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// Weave IR v2 — Boundary 3: the single-pass O(N) final-byte replay checker.
+//
+// The backend hands over the FINAL ARM64 instruction words together with a packed contract:
+//   WeaveBlock 24 B  pc, end, planBlock, bind0, (nBind | nSucc<<16), frameState
+//   WeaveBind   8 B  (loc | kind<<16 | size<<24), formal
+//   WeaveEdge  16 B  dstBlock, planEdge, actual0, (nActual | flags<<16)
+//   WeaveStep   8 B  (template | byteCount<<16 | planCount<<24), firstPlanOp
+// plus the plan ops (4 words each: dst, a, b, aux) the steps refer to and the edge actuals.
+//
+// The checker makes ONE forward pass over blocks, steps and words: no fixpoint, no solver,
+// no Lean at run time. Each block starts from its declared bindings (its contract); each
+// instruction word is decoded independently against the template the step names (templates
+// are the decoders `weave_laws.clvr` proves inverse to the `lib/isa` encoders), and applied to
+// a generation-stamped, direct-indexed symbolic state: registers, per-bit NZCV flags, 4-byte
+// spill pieces, defined values, address facts, epochs, Cleave discoveries and barriers, and
+// the ParkCut packet. Every outgoing edge is then checked as a SIMULTANEOUS substitution of the
+// successor's formals by the edge's actuals against the state at the branch.
+// Resetting the state between blocks is a generation bump: O(1).
+// =============================================================================================
+
+// ---- templates -----------------------------------------------------------------------------------
+const T_MOV: U32      = 1u32    // ORR Xd, XZR, Xm
+const T_MOVZ: U32     = 2u32    // MOVZ Xd, #imm16
+const T_ADD: U32      = 3u32    // ADD Xd, Xn, Xm
+const T_SUB: U32      = 4u32    // SUB Xd, Xn, Xm
+const T_ADDI: U32     = 5u32    // ADD Xd, Xn, #imm12
+const T_ADDS: U32     = 6u32    // ADDS Xd, Xn, Xm
+const T_ADCS: U32     = 7u32    // ADCS Xd, Xn, Xm
+const T_CMP: U32      = 8u32    // SUBS XZR, Xn, Xm
+const T_BICS: U32     = 9u32    // BICS Xd, Xn, Xm (the Cleave barrier when aux names a target)
+const T_CSEL: U32     = 10u32   // CSEL Xd, Xn, Xm, cond
+const T_LDR: U32      = 11u32   // LDR Xt, [Xn, #imm*8]      (an effect)
+const T_STR: U32      = 12u32   // STR Xt, [Xn, #imm*8]      (an effect)
+const T_LDRQ: U32     = 13u32   // LDR Qt, [Xn, #imm*16]     (an effect)
+const T_STRQ: U32     = 14u32   // STR Qt, [Xn, #imm*16]     (an effect)
+const T_LD1R: U32     = 15u32   // LD1R {Vt.2D}, [Xn]        (an effect)
+const T_FMUL2D: U32   = 16u32   // FMUL Vd.2D, Vn.2D, Vm.2D
+const T_FADD2D: U32   = 17u32   // FADD Vd.2D, Vn.2D, Vm.2D
+const T_BCOND: U32    = 18u32   // B.cond label
+const T_CBZ: U32      = 19u32   // CBZ Xt, label
+const T_CBNZ: U32     = 20u32   // CBNZ Xt, label
+const T_B: U32        = 21u32   // B label
+const T_RET: U32      = 22u32   // RET (x30)
+const T_FRAME: U32    = 23u32   // SUB SP, SP, #imm12
+const T_UNFRAME: U32  = 24u32   // ADD SP, SP, #imm12
+const T_SPILL: U32    = 25u32   // STR Xt, [SP, #imm*8]
+const T_RELOAD: U32   = 26u32   // LDR Xt, [SP, #imm*8]
+const T_SPILLQ: U32   = 27u32   // STR Qt, [SP, #imm*16]
+const T_RELOADQ: U32  = 28u32   // LDR Qt, [SP, #imm*16]
+const T_PARK_HDR: U32 = 29u32   // STR Xt, [Xpkt, #0]          ParkCut root-mask header
+const T_PARK_ST: U32  = 30u32   // STR Qt, [Xpkt, #16+16*slot] ParkCut accumulator park
+const T_PARK_LD: U32  = 31u32   // LDR Qt, [Xpkt, #16+16*slot] ParkCut accumulator restore
+const T_POLL: U32     = 32u32   // LDR Xt, [Xn, #imm*8]       a POLL effect: the cut
+const T_CALL: U32     = 33u32   // BL label                    a CALL / ADVANCE effect
+const T_MOVK: U32     = 34u32   // MOVK Xd, #imm16, LSL #16
+const T_LAST: U32     = 34u32
+
+// fixed bits (mask, match) of each template: the image of the lib/isa encoder with every
+// operand field zero (weave_laws.clvr: encoder image == template, and decode∘encode == id)
+const M_RRR: U32   = 0xFFE0FC00u32
+const M_IMM12: U32 = 0xFFC00000u32
+const M_SPIMM: U32 = 0xFFC003FFu32
+const M_MEMSP: U32 = 0xFFC003E0u32
+
+const K_MOV: U32    = 0xAA0003E0u32
+const K_MOVZ: U32   = 0xD2800000u32
+const K_MOVK: U32   = 0xF2A00000u32
+const K_ADD: U32    = 0x8B000000u32
+const K_SUB: U32    = 0xCB000000u32
+const K_ADDI: U32   = 0x91000000u32
+const K_ADDS: U32   = 0xAB000000u32
+const K_ADCS: U32   = 0xBA000000u32
+const K_CMP: U32    = 0xEB00001Fu32
+const K_BICS: U32   = 0xEA200000u32
+const K_CSEL: U32   = 0x9A800000u32
+const K_LDR: U32    = 0xF9400000u32
+const K_STR: U32    = 0xF9000000u32
+const K_LDRQ: U32   = 0x3DC00000u32
+const K_STRQ: U32   = 0x3D800000u32
+const K_LD1R: U32   = 0x4D40CC00u32
+const K_FMUL2D: U32 = 0x6E60DC00u32
+const K_FADD2D: U32 = 0x4E60D400u32
+const K_BCOND: U32  = 0x54000000u32
+const K_CBZ: U32    = 0xB4000000u32
+const K_CBNZ: U32   = 0xB5000000u32
+const K_B: U32      = 0x14000000u32
+const K_BL: U32     = 0x94000000u32
+const K_RET: U32    = 0xD65F03C0u32
+const K_FRAME: U32  = 0xD10003FFu32
+const K_UNFRAME: U32 = 0x910003FFu32
+
+@noabort(strict)
+fun wTplMask(t: U32): U32 =
+  if (t == T_MOV) { 0xFFE0FFE0u32 }
+  else if (t == T_MOVZ || t == T_MOVK) { 0xFFE00000u32 }
+  else if (t == T_ADD || t == T_SUB || t == T_ADDS || t == T_ADCS || t == T_BICS) { M_RRR }
+  else if (t == T_CMP) { 0xFFE0FC1Fu32 }
+  else if (t == T_CSEL) { 0xFFE00C00u32 }
+  else if (t == T_ADDI || t == T_LDR || t == T_STR || t == T_LDRQ || t == T_STRQ ||
+           t == T_PARK_HDR || t == T_PARK_ST || t == T_PARK_LD || t == T_POLL) { M_IMM12 }
+  else if (t == T_LD1R) { 0xFFFFFC00u32 }
+  else if (t == T_FMUL2D || t == T_FADD2D) { M_RRR }
+  else if (t == T_BCOND) { 0xFF000010u32 }
+  else if (t == T_CBZ || t == T_CBNZ) { 0xFF000000u32 }
+  else if (t == T_B || t == T_CALL) { 0xFC000000u32 }
+  else if (t == T_RET) { 0xFFFFFFFFu32 }
+  else if (t == T_FRAME || t == T_UNFRAME) { M_SPIMM }
+  else if (t == T_SPILL || t == T_RELOAD || t == T_SPILLQ || t == T_RELOADQ) { M_MEMSP }
+  else { 0u32 }
+
+@noabort(strict)
+fun wTplMatch(t: U32): U32 =
+  if (t == T_MOV) { K_MOV } else if (t == T_MOVZ) { K_MOVZ } else if (t == T_MOVK) { K_MOVK } else if (t == T_ADD) { K_ADD }
+  else if (t == T_SUB) { K_SUB } else if (t == T_ADDI) { K_ADDI } else if (t == T_ADDS) { K_ADDS }
+  else if (t == T_ADCS) { K_ADCS } else if (t == T_CMP) { K_CMP } else if (t == T_BICS) { K_BICS }
+  else if (t == T_CSEL) { K_CSEL }
+  else if (t == T_LDR || t == T_POLL) { K_LDR }
+  else if (t == T_STR || t == T_PARK_HDR) { K_STR }
+  else if (t == T_LDRQ || t == T_PARK_LD) { K_LDRQ }
+  else if (t == T_STRQ || t == T_PARK_ST) { K_STRQ }
+  else if (t == T_LD1R) { K_LD1R } else if (t == T_FMUL2D) { K_FMUL2D } else if (t == T_FADD2D) { K_FADD2D }
+  else if (t == T_BCOND) { K_BCOND } else if (t == T_CBZ) { K_CBZ } else if (t == T_CBNZ) { K_CBNZ }
+  else if (t == T_B) { K_B } else if (t == T_CALL) { K_BL } else if (t == T_RET) { K_RET }
+  else if (t == T_FRAME) { K_FRAME } else if (t == T_UNFRAME) { K_UNFRAME }
+  else if (t == T_SPILL) { K_STR | 0x3E0u32 } else if (t == T_RELOAD) { K_LDR | 0x3E0u32 }
+  else if (t == T_SPILLQ) { K_STRQ | 0x3E0u32 } else if (t == T_RELOADQ) { K_LDRQ | 0x3E0u32 }
+  else { 0xFFFFFFFFu32 }   // never matches a mask of 0 with a word of 0..: rejected below
+
+// A word is an instance of template t.
+@noabort(strict)
+fun wTplIs(t: U32, w: U32): Bool = t >= 1u32 && t <= T_LAST && (w & wTplMask(t)) == wTplMatch(t)
+
+// operand fields
+@noabort(strict)
+fun wfRd(w: U32): U32 = w & 31u32
+@noabort(strict)
+fun wfRn(w: U32): U32 = (w >> 5u32) & 31u32
+@noabort(strict)
+fun wfRm(w: U32): U32 = (w >> 16u32) & 31u32
+@noabort(strict)
+fun wImm12(w: U32): U32 = (w >> 10u32) & 4095u32
+@noabort(strict)
+fun wImm16(w: U32): U32 = (w >> 5u32) & 0xFFFFu32
+@noabort(strict)
+fun wCselCond(w: U32): U32 = (w >> 12u32) & 15u32
+
+// LD1R {Vt.2D}, [Xn]: not among the lib/isa encoders, so stated (and proven) here
+@noabort(strict)
+fun wEncLd1r2d(rt: U32, rn: U32): U32 = K_LD1R | ((rn & 31u32) << 5u32) | (rt & 31u32)
+
+// BICS Xd, Xn, Xm (64-bit, LSL #0)
+@noabort(strict)
+fun wEncBics(rd: U32, rn: U32, rm: U32): U32 = K_BICS | ((rm & 31u32) << 16u32) | ((rn & 31u32) << 5u32) | (rd & 31u32)
+
+// ---- tokens and flags ------------------------------------------------------------------------------
+const WT_UNDEF: U32      = 0u32
+const WT_INCOMING: U32   = 0xFFFF0000u32   // | loc: the value a callee-saved register had on entry
+const WT_FLAG_ZERO: U32  = 0xFFFE0000u32   // a flag a template clears (BICS: C = V = 0)
+const WT_MAX_VALUES: U32 = 4096u32
+
+@noabort(strict)
+fun wIncoming(loc: U32): U32 = WT_INCOMING | (loc & 63u32)
+@noabort(strict)
+fun wIsIncoming(v: U32): Bool = (v & 0xFFFFFFC0u32) == WT_INCOMING
+@noabort(strict)
+fun wIsValue(v: U32): Bool = v != WT_UNDEF && v < WT_MAX_VALUES
+
+const WF_N: U32 = 0u32
+const WF_Z: U32 = 1u32
+const WF_C: U32 = 2u32
+const WF_V: U32 = 3u32
+
+// templates that write NZCV
+@noabort(strict)
+fun wWritesFlags(t: U32): Bool = t == T_ADDS || t == T_ADCS || t == T_CMP || t == T_BICS
+
+// the token flag f holds after template t defines value v, from token old
+@noabort(strict)
+fun wNextFlag(t: U32, f: U32, old: U32, v: U32): U32 =
+  if (!wWritesFlags(t)) { old }
+  else if (t == T_BICS && (f == WF_C || f == WF_V)) { WT_FLAG_ZERO }
+  else { v }
+
+// the flags (bit f) condition code `cond` reads
+@noabort(strict)
+fun wCondFlags(cond: U32): U32 {
+  val c = (cond >> 1u32) & 7u32
+  if (c == 0u32) { 2u32 }            // EQ NE: Z
+  else if (c == 1u32) { 4u32 }       // CS CC: C
+  else if (c == 2u32) { 1u32 }       // MI PL: N
+  else if (c == 3u32) { 8u32 }       // VS VC: V
+  else if (c == 4u32) { 6u32 }       // HI LS: C Z
+  else if (c == 5u32) { 9u32 }       // GE LT: N V
+  else if (c == 6u32) { 11u32 }      // GT LE: N Z V
+  else { 0u32 }                      // AL NV
+}
+
+// ADCS consumes the carry of exactly its declared producer
+@noabort(strict)
+fun wCarryOk(cTok: U32, producer: U32): Bool = wIsValue(producer) && cTok == producer
+
+// ---- ParkCut: the 344-byte 6x6 NEON accumulator packet ----------------------------------------------
+//   [0, 16)    header: root mask (U64; bit i = accumulator slot i is live) + epoch
+//   [16, 304)  18 Q slots: the 6x6 F64 tile as 18 .2D accumulators
+//   [304, 344) tail: A, B, C, k, resume
+const WP_SLOTS: U32  = 18u32
+const WP_HDR: U32    = 16u32
+const WP_TAIL: U32   = 304u32
+const WP_BYTES: U32  = 344u32
+
+@noabort(strict)
+fun wpSlotOffset(i: U32): U32 = WP_HDR + 16u32 * (i & 31u32)
+@noabort(strict)
+fun wpSlotValid(off: U32): Bool = off >= WP_HDR && off < WP_TAIL && (off & 15u32) == 0u32
+@noabort(strict)
+fun wpSlotOf(off: U32): U32 = (off >> 4u32) -% 1u32
+@noabort(strict)
+fun wpRootValid(m: U32): Bool = m != 0u32 && (m >> WP_SLOTS) == 0u32
+// park slot i: allowed only if a root and not parked yet; returns the new parked set (or the same
+// set with bit 31 raised as an error marker)
+@noabort(strict)
+fun wpPark(stored: U32, root: U32, slot: U32): U32 {
+  val bit = 1u32 << (slot & 31u32)
+  if (slot < WP_SLOTS && (root & bit) != 0u32 && (stored & bit) == 0u32) { stored | bit } else { stored | 0x80000000u32 }
+}
+
+// ---- contracts -------------------------------------------------------------------------------------
+const WB_WORDS: U64  = 6u64
+const WBI_WORDS: U64 = 2u64
+const WED_WORDS: U64 = 4u64
+const WST_WORDS: U64 = 2u64
+const WP_WORDS: U64  = 4u64
+
+const BIND_GPR: U8   = 0u8
+const BIND_VEC: U8   = 1u8
+const BIND_SPILL: U8 = 2u8
+const BIND_FLAG: U8  = 3u8
+const BIND_ARMED: U8 = 4u8   // a Cleave barrier for target `loc` holds on entry
+const BIND_SAME: U8  = 128u8 // flag: the formal is an earlier value passed through unchanged
+                             // (loop invariants, view bases): every actual must be the formal
+
+// callee-saved locations (AAPCS64): x19..x30 and the low halves of v8..v15. They carry their
+// incoming values across every edge implicitly unless the successor binds them.
+@noabort(strict)
+fun wIsCalleeSaved(loc: U32): Bool = (loc >= 19u32 && loc <= 30u32) || (loc >= 40u32 && loc < 48u32)
+
+const EDGE_TAKEN: U16 = 1u16
+const EDGE_FALL: U16  = 2u16
+
+@noabort(strict)
+fun wbPackCounts(nBind: U16, nSucc: U16): U32 = nBind.toU32() | (nSucc.toU32() << 16u32)
+@noabort(strict)
+fun wbNBind(x: U32): U16 = (x & 0xFFFFu32).truncU16()
+@noabort(strict)
+fun wbNSucc(x: U32): U16 = (x >> 16u32).truncU16()
+@noabort(strict)
+fun wbiPack(loc: U16, kind: U8, size: U8): U32 = loc.toU32() | (kind.toU32() << 16u32) | (size.toU32() << 24u32)
+@noabort(strict)
+fun wbiLoc(x: U32): U16 = (x & 0xFFFFu32).truncU16()
+@noabort(strict)
+fun wbiKind(x: U32): U8 = ((x >> 16u32) & 255u32).truncU8()
+@noabort(strict)
+fun wbiSize(x: U32): U8 = (x >> 24u32).truncU8()
+@noabort(strict)
+fun wedPack(nActual: U16, flags: U16): U32 = nActual.toU32() | (flags.toU32() << 16u32)
+@noabort(strict)
+fun wedNActual(x: U32): U16 = (x & 0xFFFFu32).truncU16()
+@noabort(strict)
+fun wedFlags(x: U32): U16 = (x >> 16u32).truncU16()
+@noabort(strict)
+fun wstPack(tpl: U16, byteCount: U8, planCount: U8): U32 =
+  tpl.toU32() | (byteCount.toU32() << 16u32) | (planCount.toU32() << 24u32)
+@noabort(strict)
+fun wstTpl(x: U32): U16 = (x & 0xFFFFu32).truncU16()
+@noabort(strict)
+fun wstBytes(x: U32): U8 = ((x >> 16u32) & 255u32).truncU8()
+@noabort(strict)
+fun wstPlanCount(x: U32): U8 = (x >> 24u32).truncU8()
+
+data WeaveContract(val blocks: Buf<U32>, val binds: Buf<U32>, val edges: Buf<U32>, val actuals: Buf<U32>,
+                   val steps: Buf<U32>, val plan: Buf<U32>, val code: Buf<U32>,
+                   val fixCode: Buf<U32>, val fixBlock: Buf<U32>, val curBlock: U64)
+
+fun wkNew(): WeaveContract =
+  WeaveContract(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+                Buf<U32>(), Buf<U32>(), 0xFFFFFFFFu64)
+
+fun wkClear(k: &mut WeaveContract) {
+  k.blocks.clear()
+  k.binds.clear()
+  k.edges.clear()
+  k.actuals.clear()
+  k.steps.clear()
+  k.plan.clear()
+  k.code.clear()
+  k.fixCode.clear()
+  k.fixBlock.clear()
+  k.curBlock = 0xFFFFFFFFu64
+}
+
+fun wkNumBlocks(k: &WeaveContract): U64 = k.blocks.len / WB_WORDS
+fun wkNumSteps(k: &WeaveContract): U64 = k.steps.len / WST_WORDS
+fun wkPc(k: &WeaveContract): U32 = (k.code.len * 4u64).truncU32()
+
+// ---- builders --------------------------------------------------------------------------------------
+
+// Open block `blocks.len`; it ends at the next wkEndBlock.
+fun wkBlock(k: &mut WeaveContract, frameState: U32): U32 {
+  val b = wkNumBlocks(k)
+  k.blocks.push(wkPc(k))
+  k.blocks.push(0u32)
+  k.blocks.push(wkNumSteps(k).truncU32())
+  k.blocks.push((k.binds.len / WBI_WORDS).truncU32())
+  k.blocks.push(0u32)
+  k.blocks.push(frameState)
+  k.curBlock = b
+  b.truncU32()
+}
+
+fun wkSetWord(b: &mut Buf<U32>, i: U64, v: U32) { if (i < b.len) { b[i] = v } }
+
+fun wkBind(k: &mut WeaveContract, loc: U32, kind: U8, size: U8, formal: U32) {
+  k.binds.push(wbiPack(loc.truncU16(), kind, size))
+  k.binds.push(formal)
+  val o = k.curBlock * WB_WORDS + 4u64
+  if (o < k.blocks.len) { k.blocks[o] = k.blocks[o] + 1u32 }
+}
+
+// one instruction word with up to two plan ops
+fun wkStep2(k: &mut WeaveContract, tpl: U32, word: U32, d: U32, a: U32, b: U32, x: U32,
+            p0: U32, p1: U32, two: Bool) {
+  val first = (k.plan.len / WP_WORDS).truncU32()
+  k.steps.push(wstPack(tpl.truncU16(), 4u8, if (two) { 2u8 } else { 1u8 }))
+  k.steps.push(first)
+  k.plan.push(d)
+  k.plan.push(a)
+  k.plan.push(b)
+  k.plan.push(x)
+  if (two) {
+    k.plan.push(p0)
+    k.plan.push(p1)
+    k.plan.push(0u32)
+    k.plan.push(0u32)
+  }
+  k.code.push(word)
+}
+
+fun wkStep(k: &mut WeaveContract, tpl: U32, word: U32, d: U32, a: U32, b: U32, x: U32) =
+  wkStep2(k, tpl, word, d, a, b, x, 0u32, 0u32, false)
+
+// a branch step whose displacement is patched to `dstBlock`'s pc by wkFinish
+fun wkBranch(k: &mut WeaveContract, tpl: U32, word: U32, a: U32, x: U32, dstBlock: U32) {
+  k.fixCode.push(k.code.len.truncU32())
+  k.fixBlock.push(dstBlock)
+  wkStep(k, tpl, word, 0u32, a, 0u32, x)
+}
+
+fun wkEdge(k: &mut WeaveContract, dst: U32, flags: U16) {
+  val e = k.edges.len / WED_WORDS
+  k.edges.push(dst)
+  k.edges.push(e.truncU32())
+  k.edges.push(k.actuals.len.truncU32())
+  k.edges.push(wedPack(0u16, flags))
+  val o = k.curBlock * WB_WORDS + 4u64
+  if (o < k.blocks.len) { k.blocks[o] = k.blocks[o] + 0x10000u32 }
+}
+
+// append one actual to the last edge
+fun wkActual(k: &mut WeaveContract, v: U32) {
+  k.actuals.push(v)
+  if (k.edges.len >= WED_WORDS) {
+    val o = k.edges.len - 1u64
+    k.edges[o] = k.edges[o] + 1u32
+  }
+}
+
+fun wkEndBlock(k: &mut WeaveContract) {
+  wkSetWord(k.blocks, k.curBlock * WB_WORDS + 1u64, wkPc(k))
+}
+
+// patch every recorded branch to its destination block's pc
+fun wkFinish(k: &mut WeaveContract) {
+  for (i in 0u64 until k.fixCode.len) {
+    val ci = k.fixCode[i].toU64()
+    val dst = k.fixBlock[i].toU64()
+    if (ci < k.code.len && dst < wkNumBlocks(k)) {
+      val from = ci * 4u64
+      val to = k.blocks[dst * WB_WORDS].toU64()
+      val disp = to -% from
+      val w = k.code[ci]
+      if ((w & 0x7C000000u32) == 0x14000000u32) {
+        k.code[ci] = (w & 0xFC000000u32) | dispImm26(disp)
+      } else {
+        k.code[ci] = (w & 0xFF00001Fu32) | (dispImm19(disp) << 5u32)
+      }
+    }
+  }
+}
+
+// ---- the symbolic state --------------------------------------------------------------------------
+
+data WeaveState(
+  val regTok: Array<U32, 64>, val regGen: Array<U32, 64>,
+  val flagTok: Array<U32, 4>, val flagGen: Array<U32, 4>,
+  val pieceTok: Array<U32, 256>, val pieceTag: Array<U32, 256>, val pieceGen: Array<U32, 256>,
+  val valGen: Array<U32, 4096>, val constVal: Array<U32, 4096>, val constGen: Array<U32, 4096>,
+  val addrBase: Array<U32, 4096>, val addrOff: Array<U32, 4096>, val addrGen: Array<U32, 4096>,
+  val rootEpoch: Array<U32, 64>, val rootGen: Array<U32, 64>,
+  val discGen: Array<U32, 256>, val discPhase: Array<U32, 256>, val discEpoch: Array<U32, 256>,
+  val armGen: Array<U32, 256>, val armFallGen: Array<U32, 256>, val armTakenGen: Array<U32, 256>,
+  val parkTok: Array<U32, 32>,
+  val gen: U32, val ck: U32, val depth: U32,
+  val pendVal: U32, val pendRes: U32, val pendGen: U32,
+  val parkRoot: U32, val parkBase: U32, val parkStored: U32, val parkRestored: U32,
+  val parkPolled: Bool, val parkGen: U32,
+  val term: U32, val brTarget: U64, val brCond: U32, val brVal: U32,
+  val errStep: U64)
+
+fun wsNew(): WeaveState =
+  WeaveState([0u32; 64], [0u32; 64], [0u32; 4], [0u32; 4],
+             [0u32; 256], [0u32; 256], [0u32; 256],
+             [0u32; 4096], [0u32; 4096], [0u32; 4096],
+             [0u32; 4096], [0u32; 4096], [0u32; 4096],
+             [0u32; 64], [0u32; 64],
+             [0u32; 256], [0u32; 256], [0u32; 256],
+             [0u32; 256], [0u32; 256], [0u32; 256],
+             [0u32; 32],
+             0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, false, 0u32,
+             0u32, 0u64, 0u32, 0u32, 0u64)
+
+// errors: the checker returns code | step << 8 (0 = accepted)
+const WE_OK: U64       = 0u64
+const WX_LAYOUT: U64   = 1u64
+const WX_TEMPLATE: U64 = 2u64
+const WX_OPERAND: U64  = 3u64
+const WX_REDEF: U64    = 4u64
+const WX_FLAGS: U64    = 5u64
+const WX_SPILL: U64    = 6u64
+const WX_EFFECT: U64   = 7u64
+const WX_VIEW: U64     = 8u64
+const WX_PERM: U64     = 9u64
+const WX_EPOCH: U64    = 10u64
+const WX_STRONG: U64   = 11u64
+const WX_PARK: U64     = 12u64
+const WX_EDGE: U64     = 13u64
+const WX_BRANCH: U64   = 14u64
+const WX_CALLEE: U64   = 15u64
+const WX_FRAME: U64    = 16u64
+const WX_IMM: U64      = 17u64
+const WX_TABLES: U64   = 18u64
+
+const TERM_FALL: U32 = 0u32
+const TERM_COND: U32 = 1u32
+const TERM_B: U32    = 2u32
+const TERM_RET: U32  = 3u32
+
+// generation bump; on wrap every stamp array is cleared once
+fun wsNextGen(s: &mut WeaveState) {
+  if (s.gen >= 0xFFFFFFF0u32) {
+    for (i in 0u64 until 64u64) { s.regGen[i] = 0u32 }
+    for (i in 0u64 until 4u64) { s.flagGen[i] = 0u32 }
+    for (i in 0u64 until 256u64) {
+      s.pieceGen[i] = 0u32
+      s.discGen[i] = 0u32
+      s.armGen[i] = 0u32
+      s.armFallGen[i] = 0u32
+      s.armTakenGen[i] = 0u32
+    }
+    s.pendGen = 0u32
+    s.parkGen = 0u32
+    s.gen = 0u32
+  }
+  s.gen = s.gen + 1u32
+}
+
+fun wsNextCheck(s: &mut WeaveState) {
+  if (s.ck >= 0xFFFFFFF0u32) {
+    for (i in 0u64 until 4096u64) {
+      s.valGen[i] = 0u32
+      s.constGen[i] = 0u32
+      s.addrGen[i] = 0u32
+    }
+    for (i in 0u64 until 64u64) { s.rootGen[i] = 0u32 }
+    s.ck = 0u32
+  }
+  s.ck = s.ck + 1u32
+}
+
+inline fun wsReg(s: &WeaveState, loc: U32): U32 {
+  val i = (loc & 63u32).toU64()
+  if (s.regGen[i] == s.gen) { s.regTok[i] } else { WT_UNDEF }
+}
+
+inline fun wsSetReg(s: &mut WeaveState, loc: U32, v: U32) {
+  val i = (loc & 63u32).toU64()
+  s.regTok[i] = v
+  s.regGen[i] = s.gen
+}
+
+// operand use: the register holds exactly the declared (defined) value
+inline fun wsUse(s: &WeaveState, loc: U32, v: U32): Bool = v != WT_UNDEF && wsReg(s, loc) == v
+
+// a fresh SSA definition (each value id is defined once per check)
+inline fun wsDefine(s: &mut WeaveState, v: U32): Bool {
+  if (!wIsValue(v)) { return false }
+  val i = v.toU64()
+  if (s.valGen[i] == s.ck) { return false }
+  s.valGen[i] = s.ck
+  true
+}
+
+inline fun wsFlag(s: &WeaveState, f: U32): U32 {
+  val i = (f & 3u32).toU64()
+  if (s.flagGen[i] == s.gen) { s.flagTok[i] } else { WT_UNDEF }
+}
+
+fun wsSetFlags(s: &mut WeaveState, t: U32, v: U32) {
+  for (f in 0u64 until 4u64) {
+    val old = wsFlag(s, f.truncU32())
+    s.flagTok[f] = wNextFlag(t, f.truncU32(), old, v)
+    s.flagGen[f] = s.gen
+  }
+}
+
+// every flag `cond` reads was produced by `producer`
+fun wsFlagsFrom(s: &WeaveState, cond: U32, producer: U32): Bool {
+  if (!wIsValue(producer)) { return false }
+  val m = wCondFlags(cond)
+  for (f in 0u64 until 4u64) {
+    if (((m >> f.truncU32()) & 1u32) == 1u32 && wsFlag(s, f.truncU32()) != producer) { return false }
+  }
+  true
+}
+
+// spill pieces: a value of `size` bytes at frame offset `off` occupies 4-byte pieces tagged k | n<<8
+fun wsSpill(s: &mut WeaveState, off: U32, size: U32, v: U32): Bool {
+  val n = size / 4u32
+  val p0 = (off / 4u32).toU64()
+  if ((off & 3u32) != 0u32 || p0 + n.toU64() > 256u64) { return false }
+  for (j in 0u64 until n.toU64()) {
+    s.pieceTok[p0 + j] = v
+    s.pieceTag[p0 + j] = j.truncU32() | (n << 8u32)
+    s.pieceGen[p0 + j] = s.gen
+  }
+  true
+}
+
+fun wsReloadOk(s: &WeaveState, off: U32, size: U32, v: U32): Bool {
+  val n = size / 4u32
+  val p0 = (off / 4u32).toU64()
+  if (v == WT_UNDEF || (off & 3u32) != 0u32 || p0 + n.toU64() > 256u64) { return false }
+  for (j in 0u64 until n.toU64()) {
+    if (s.pieceGen[p0 + j] != s.gen || s.pieceTok[p0 + j] != v || s.pieceTag[p0 + j] != (j.truncU32() | (n << 8u32))) {
+      return false
+    }
+  }
+  true
+}
+
+fun wsInvalidateSpills(s: &mut WeaveState) {
+  for (i in 0u64 until 256u64) { s.pieceGen[i] = 0u32 }
+}
+
+// a cut or a call drops the caller-saved NEON file (v8..v15 keep only their incoming low halves)
+fun wsClobberVec(s: &mut WeaveState) {
+  for (r in 32u32 until 64u32) {
+    val keep = r >= 40u32 && r < 48u32 && wsReg(s, r) == wIncoming(r)
+    if (!keep) { s.regGen[r.toU64()] = 0u32 }
+  }
+}
+
+// resolve a register token to (view base value, byte offset) through ADDI address facts
+fun wsResolveBase(s: &WeaveState, tok0: U32): U32 {
+  var tok = tok0
+  for (i in 0u64 until 4u64) {
+    if (!wIsValue(tok) || s.addrGen[tok.toU64()] != s.ck) { return tok }
+    tok = s.addrBase[tok.toU64()]
+  }
+  tok
+}
+
+fun wsResolveOff(s: &WeaveState, tok0: U32): U32 {
+  var tok = tok0
+  var off = 0u32
+  for (i in 0u64 until 4u64) {
+    if (!wIsValue(tok) || s.addrGen[tok.toU64()] != s.ck) { return off }
+    off = off +% s.addrOff[tok.toU64()]
+    tok = s.addrBase[tok.toU64()]
+  }
+  off
+}
+
+// ---- memory effects ---------------------------------------------------------------------------------
+
+// The access of `width` bytes at [reg(rn) + imm] is effect e, at this pc, through e's view.
+fun wsMem(t: &WeaveTables, s: &mut WeaveState, e: U64, pc: U64, rnTok: U32, imm: U32, width: U32, store: Bool): U64 {
+  if (e >= wtNumEffects(t)) { return WX_EFFECT }
+  val tail = weTail(t, e)
+  val kind = weKind(tail)
+  if (weSite(t, e).toU64() != pc || weWidth(tail).toU32() != width) { return WX_EFFECT }
+  if (store && kind != WE_WRITE && kind != WE_STRONG_WRITE) { return WX_EFFECT }
+  if (!store && kind != WE_READ && kind != WE_DISCOVER && kind != WE_POLL) { return WX_EFFECT }
+  val v = weResource(t, e).toU64()
+  if (v >= wtNumViews(t)) { return WX_VIEW }
+  val off = wsResolveOff(s, rnTok) +% imm
+  if (wsResolveBase(s, rnTok) != wvBase(t, v) || off != weOffset(t, e)) { return WX_VIEW }
+  if (!wInBounds(off, width, wvBytes(t, v))) { return WX_VIEW }
+  val vt = wvTail(t, v)
+  val al = wvAlignLog2(vt).toU32()
+  if ((off & ((1u32 << al) - 1u32)) != 0u32) { return WX_VIEW }
+  if (wvRank(vt) >= 1u8) {
+    val ax = wvAxis0(t, v).toU64()
+    val stride = waStride(t, ax)
+    if (stride != 0u32 && (off % stride != 0u32 || off / stride >= waCount(t, ax))) { return WX_VIEW }
+  }
+  val perms = wvPerms(vt)
+  if (store && (perms & WV_PERM_W) == 0u8) { return WX_PERM }
+  if (!store && (perms & WV_PERM_R) == 0u8) { return WX_PERM }
+  val root = (wvRoot(t, v) & 63u32).toU64()
+  if (s.rootGen[root] == s.ck && s.rootEpoch[root] != wvEpoch(t, v)) { return WX_EPOCH }
+  WE_OK
+}
+
+// a strong (Cleave) store to view `target`: a BICS barrier holds here, or the target was
+// discovered in this block at (phase, epoch) and cert c is a Seen / Witness16 receipt for it
+fun wsStrongOk(t: &WeaveTables, s: &WeaveState, target: U64, phase: U32, c: U64): Bool {
+  val i = target & 255u64
+  if (s.armGen[i] == s.gen) { return true }
+  val epoch = wvEpoch(t, target)
+  s.discGen[i] == s.gen && s.discPhase[i] == phase && s.discEpoch[i] == epoch &&
+    wtReceiptCovers(t, c, target.truncU32(), phase, epoch)
+}
+
+// ---- one step -----------------------------------------------------------------------------------------
+
+inline fun wkPlan(k: &WeaveContract, op: U64, f: U64): U32 = wRd(k.plan, op * WP_WORDS + f)
+
+fun wsStep(k: &WeaveContract, t: &WeaveTables, s: &mut WeaveState, tpl: U32, w: U32, op: U64, nPlan: U64, pc: U64): U64 {
+  if (!wTplIs(tpl, w)) { return WX_TEMPLATE }
+  val d = wkPlan(k, op, 0u64)
+  val a = wkPlan(k, op, 1u64)
+  val b = wkPlan(k, op, 2u64)
+  val x = wkPlan(k, op, 3u64)
+  val rd = wfRd(w)
+  val rn = wfRn(w)
+  val rm = wfRm(w)
+  if (tpl == T_MOV) {
+    if (rd == 31u32 || !wsUse(s, rm, a)) { return WX_OPERAND }
+    wsSetReg(s, rd, a)
+  } else if (tpl == T_MOVZ) {
+    if (rd == 31u32) { return WX_OPERAND }
+    if (wImm16(w) != x) { return WX_IMM }
+    if (!wsDefine(s, d)) { return WX_REDEF }
+    s.constVal[d.toU64()] = x
+    s.constGen[d.toU64()] = s.ck
+    wsSetReg(s, rd, d)
+  } else if (tpl == T_MOVK) {
+    // MOVK keeps the low half of a known constant and sets bits 16..31
+    if (rd == 31u32 || !wsUse(s, rd, a)) { return WX_OPERAND }
+    if (wImm16(w) != x || s.constGen[a.toU64() & 4095u64] != s.ck) { return WX_IMM }
+    if (!wsDefine(s, d)) { return WX_REDEF }
+    s.constVal[d.toU64()] = (s.constVal[a.toU64() & 4095u64] & 0xFFFFu32) | (x << 16u32)
+    s.constGen[d.toU64()] = s.ck
+    wsSetReg(s, rd, d)
+  } else if (tpl == T_ADD || tpl == T_SUB || tpl == T_ADDS || tpl == T_ADCS || tpl == T_CMP || tpl == T_BICS || tpl == T_CSEL) {
+    if (!wsUse(s, rn, a) || !wsUse(s, rm, b)) { return WX_OPERAND }
+    val discard = rd == 31u32
+    if (discard && tpl != T_CMP && tpl != T_BICS) { return WX_OPERAND }
+    if (tpl == T_ADCS && !wCarryOk(wsFlag(s, WF_C), x)) { return WX_FLAGS }
+    if (tpl == T_CSEL) {
+      if (wCselCond(w) != (x & 15u32) || !wsFlagsFrom(s, x & 15u32, x >> 4u32)) { return WX_FLAGS }
+    }
+    if (!wsDefine(s, d)) { return WX_REDEF }
+    if (wWritesFlags(tpl)) { wsSetFlags(s, tpl, d) }
+    if (tpl == T_BICS && x != 0u32) {
+      s.pendVal = d
+      s.pendRes = x - 1u32
+      s.pendGen = s.gen
+    }
+    if (!discard) { wsSetReg(s, rd, d) }
+  } else if (tpl == T_ADDI) {
+    if (rd == 31u32 || rn == 31u32 || !wsUse(s, rn, a)) { return WX_OPERAND }
+    if (wImm12(w) != x || ((w >> 22u32) & 1u32) != 0u32) { return WX_IMM }
+    if (!wsDefine(s, d)) { return WX_REDEF }
+    s.addrBase[d.toU64()] = a
+    s.addrOff[d.toU64()] = x
+    s.addrGen[d.toU64()] = s.ck
+    wsSetReg(s, rd, d)
+  } else if (tpl == T_FMUL2D || tpl == T_FADD2D) {
+    if (!wsUse(s, 32u32 + rn, a) || !wsUse(s, 32u32 + rm, b)) { return WX_OPERAND }
+    if (!wsDefine(s, d)) { return WX_REDEF }
+    wsSetReg(s, 32u32 + rd, d)
+  } else if (tpl == T_LDR || tpl == T_STR || tpl == T_LDRQ || tpl == T_STRQ || tpl == T_LD1R || tpl == T_POLL) {
+    if (rn == 31u32 || !wsUse(s, rn, a)) { return WX_OPERAND }
+    val q = tpl == T_LDRQ || tpl == T_STRQ || tpl == T_LD1R
+    val store = tpl == T_STR || tpl == T_STRQ
+    val width = if (tpl == T_LDRQ || tpl == T_STRQ) { 16u32 } else { 8u32 }
+    val imm = if (tpl == T_LD1R) { 0u32 } else { wImm12(w) * width }
+    val rt = if (q) { 32u32 + rd } else { rd }
+    val e = x.toU64()
+    val r = wsMem(t, s, e, pc, wsReg(s, rn), imm, width, store)
+    if (r != WE_OK) { return r }
+    val kind = weKind(weTail(t, e))
+    if (tpl == T_POLL && kind != WE_POLL) { return WX_EFFECT }
+    if (tpl != T_POLL && kind == WE_POLL) { return WX_EFFECT }
+    val target = weResource(t, e).toU64()
+    val phase = if (nPlan >= 2u64) { wkPlan(k, op + 1u64, 0u64) } else { 0u32 }
+    if (kind == WE_STRONG_WRITE) {
+      val cert = if (nPlan >= 2u64) { wkPlan(k, op + 1u64, 1u64).toU64() } else { 0xFFFFFFFFu64 }
+      if (!wsStrongOk(t, s, target, phase, cert)) { return WX_STRONG }
+    }
+    if (kind == WE_DISCOVER) {
+      val i = target & 255u64
+      s.discGen[i] = s.gen
+      s.discPhase[i] = phase
+      s.discEpoch[i] = wvEpoch(t, target)
+    }
+    if (store) {
+      if (!wsUse(s, rt, b)) { return WX_OPERAND }
+    } else {
+      if (rt == 31u32) { return WX_OPERAND }
+      if (tpl == T_POLL) {
+        // the cut: the packet must hold every root, then the NEON file is gone
+        if (s.parkGen == s.gen) {
+          if (s.parkStored != s.parkRoot || s.parkPolled) { return WX_PARK }
+          s.parkPolled = true
+        }
+        wsClobberVec(s)
+      }
+      if (!wsDefine(s, d)) { return WX_REDEF }
+      wsSetReg(s, rt, d)
+    }
+  } else if (tpl == T_SPILL || tpl == T_RELOAD || tpl == T_SPILLQ || tpl == T_RELOADQ) {
+    val q = tpl == T_SPILLQ || tpl == T_RELOADQ
+    val size = if (q) { 16u32 } else { 8u32 }
+    val rt = if (q) { 32u32 + rd } else { rd }
+    val off = wImm12(w) * size
+    if (off != x || off + size > s.depth) { return WX_SPILL }
+    if (tpl == T_SPILL || tpl == T_SPILLQ) {
+      if (rt == 31u32 || !wsUse(s, rt, a)) { return WX_OPERAND }
+      if (!wsSpill(s, off, size, a)) { return WX_SPILL }
+    } else {
+      if (rt == 31u32) { return WX_OPERAND }
+      if (!wsReloadOk(s, off, size, d)) { return WX_SPILL }
+      wsSetReg(s, rt, d)
+    }
+  } else if (tpl == T_FRAME || tpl == T_UNFRAME) {
+    val imm = wImm12(w)
+    if (imm != x || ((w >> 22u32) & 1u32) != 0u32 || (imm & 15u32) != 0u32) { return WX_FRAME }
+    if (tpl == T_FRAME) {
+      if (s.depth + imm > 1024u32) { return WX_FRAME }
+      s.depth = s.depth + imm
+    } else {
+      if (imm > s.depth) { return WX_FRAME }
+      s.depth = s.depth - imm
+    }
+    wsInvalidateSpills(s)
+  } else if (tpl == T_PARK_HDR) {
+    if (wImm12(w) != 0u32 || rn == 31u32 || rd == 31u32 || !wsUse(s, rd, a) || !wsUse(s, rn, b)) { return WX_OPERAND }
+    if (s.constGen[a.toU64() & 4095u64] != s.ck || s.constVal[a.toU64() & 4095u64] != x || !wpRootValid(x)) { return WX_PARK }
+    if (s.parkGen == s.gen) { return WX_PARK }
+    s.parkGen = s.gen
+    s.parkRoot = x
+    s.parkBase = b
+    s.parkStored = 0u32
+    s.parkRestored = 0u32
+    s.parkPolled = false
+  } else if (tpl == T_PARK_ST || tpl == T_PARK_LD) {
+    if (s.parkGen != s.gen || rn == 31u32 || !wsUse(s, rn, s.parkBase)) { return WX_PARK }
+    val off = wImm12(w) * 16u32
+    if (!wpSlotValid(off)) { return WX_PARK }
+    val slot = wpSlotOf(off)
+    val bit = 1u32 << slot
+    if (tpl == T_PARK_ST) {
+      if (s.parkPolled) { return WX_PARK }
+      if (!wsUse(s, 32u32 + rd, a)) { return WX_OPERAND }
+      val nx = wpPark(s.parkStored, s.parkRoot, slot)
+      if ((nx & 0x80000000u32) != 0u32) { return WX_PARK }
+      s.parkStored = nx
+      s.parkTok[slot.toU64()] = a
+    } else {
+      if (!s.parkPolled || (s.parkStored & bit) == 0u32 || (s.parkRestored & bit) != 0u32) { return WX_PARK }
+      if (s.parkTok[slot.toU64()] != d) { return WX_PARK }
+      s.parkRestored = s.parkRestored | bit
+      wsSetReg(s, 32u32 + rd, d)
+    }
+  } else if (tpl == T_BCOND) {
+    val cond = w & 15u32
+    if (cond != (x & 15u32) || cond >= 14u32 || !wsFlagsFrom(s, cond, a)) { return WX_FLAGS }
+    // a B.NE / B.EQ on a Cleave barrier arms the target along the edge where Z = 1
+    if (s.pendGen == s.gen && a == s.pendVal && (cond == 0u32 || cond == 1u32)) {
+      val i = s.pendRes.toU64() & 255u64
+      if (cond == 1u32) { s.armFallGen[i] = s.gen } else { s.armTakenGen[i] = s.gen }
+    }
+    s.term = TERM_COND
+    s.brTarget = pc +% decodeB19(w)
+  } else if (tpl == T_CBZ || tpl == T_CBNZ) {
+    if (!wsUse(s, rd, a)) { return WX_OPERAND }
+    s.term = TERM_COND
+    s.brTarget = pc +% decodeB19(w)
+  } else if (tpl == T_B) {
+    s.term = TERM_B
+    s.brTarget = pc +% decodeB26(w)
+  } else if (tpl == T_CALL) {
+    val e = x.toU64()
+    if (e >= wtNumEffects(t) || weSite(t, e).toU64() != pc) { return WX_EFFECT }
+    val kind = weKind(weTail(t, e))
+    if (kind != WE_CALL && kind != WE_ADVANCE) { return WX_EFFECT }
+    if (kind == WE_ADVANCE) {
+      val v = weResource(t, e).toU64()
+      if (v >= wtNumViews(t) || (wvPerms(wvTail(t, v)) & WV_PERM_PINNED) != 0u8) { return WX_EPOCH }
+      val root = (wvRoot(t, v) & 63u32).toU64()
+      s.rootEpoch[root] = weOffset(t, e)
+      s.rootGen[root] = s.ck
+    }
+    // AAPCS64: x0..x18, x30 and the flags die across the call
+    for (r in 0u32 until 19u32) { s.regGen[r.toU64()] = 0u32 }
+    s.regGen[30u64] = 0u32
+    for (f in 0u64 until 4u64) { s.flagGen[f] = 0u32 }
+    wsClobberVec(s)
+    if (!wsDefine(s, d)) { return WX_REDEF }
+    wsSetReg(s, 0u32, d)
+  } else if (tpl == T_RET) {
+    if (s.depth != 0u32) { return WX_FRAME }
+    for (r in 19u32 until 31u32) { if (wsReg(s, r) != wIncoming(r)) { return WX_CALLEE } }
+    for (r in 40u32 until 48u32) { if (wsReg(s, r) != wIncoming(r)) { return WX_CALLEE } }
+    if (a != WT_UNDEF && !wsUse(s, 0u32, a)) { return WX_OPERAND }
+    s.term = TERM_RET
+  } else {
+    return WX_TEMPLATE
+  }
+  WE_OK
+}
+
+// ---- blocks, bindings, edges ----------------------------------------------------------------------
+
+inline fun wkBlk(k: &WeaveContract, b: U64, f: U64): U32 = wRd(k.blocks, b * WB_WORDS + f)
+
+// enter block b: its bindings define its formals
+fun wsEnter(k: &WeaveContract, s: &mut WeaveState, b: U64): U64 {
+  wsNextGen(s)
+  s.depth = wkBlk(k, b, 5u64)
+  s.term = TERM_FALL
+  if (b == 0u64 && s.depth != 0u32) { return WX_FRAME }
+  for (r in 19u32 until 31u32) { wsSetReg(s, r, wIncoming(r)) }
+  for (r in 40u32 until 48u32) { wsSetReg(s, r, wIncoming(r)) }
+  val bind0 = wkBlk(k, b, 3u64).toU64()
+  val n = wbNBind(wkBlk(k, b, 4u64)).toU64()
+  for (j in 0u64 until n) {
+    val h = wRd(k.binds, (bind0 + j) * WBI_WORDS)
+    val formal = wRd(k.binds, (bind0 + j) * WBI_WORDS + 1u64)
+    val loc = wbiLoc(h).toU32()
+    val kind = wbiKind(h) & 127u8
+    if ((wbiKind(h) & BIND_SAME) != 0u8) {
+      // pass-through: defined before this block (in linear order) and never redefined here
+      if (b == 0u64 || !wIsValue(formal) || s.valGen[formal.toU64()] != s.ck) { return WX_REDEF }
+    } else if (kind != BIND_ARMED && !wIsIncoming(formal) && !(kind == BIND_FLAG && formal == WT_FLAG_ZERO)) {
+      if (!wsDefine(s, formal)) { return WX_REDEF }
+    }
+    if (kind == BIND_GPR) {
+      if (loc >= 31u32) { return WX_EDGE }
+      wsSetReg(s, loc, formal)
+    } else if (kind == BIND_VEC) {
+      if (loc >= 32u32) { return WX_EDGE }
+      wsSetReg(s, 32u32 + loc, formal)
+    } else if (kind == BIND_SPILL) {
+      val size = wbiSize(h).toU32()
+      if (loc + size > s.depth || !wsSpill(s, loc, size, formal)) { return WX_SPILL }
+    } else if (kind == BIND_FLAG) {
+      if (loc >= 4u32) { return WX_EDGE }
+      s.flagTok[loc.toU64()] = formal
+      s.flagGen[loc.toU64()] = s.gen
+    } else if (kind == BIND_ARMED) {
+      s.armGen[loc.toU64() & 255u64] = s.gen
+    } else { return WX_EDGE }
+  }
+  WE_OK
+}
+
+// edge e leaves the current state: every successor formal is substituted simultaneously
+fun wsEdge(k: &WeaveContract, s: &WeaveState, e: U64, taken: Bool): U64 {
+  val dst = wRd(k.edges, e * WED_WORDS).toU64()
+  if (dst == 0u64 || dst >= wkNumBlocks(k)) { return WX_EDGE }
+  if (wRd(k.edges, e * WED_WORDS + 1u64).toU64() != e) { return WX_EDGE }
+  if (wkBlk(k, dst, 5u64) != s.depth) { return WX_FRAME }
+  val act0 = wRd(k.edges, e * WED_WORDS + 2u64).toU64()
+  val tail = wRd(k.edges, e * WED_WORDS + 3u64)
+  val n = wedNActual(tail).toU64()
+  val bind0 = wkBlk(k, dst, 3u64).toU64()
+  if (n != wbNBind(wkBlk(k, dst, 4u64)).toU64() || act0 + n > k.actuals.len) { return WX_EDGE }
+  var bound = 0u64
+  for (j in 0u64 until n) {
+    val h = wRd(k.binds, (bind0 + j) * WBI_WORDS)
+    val formal = wRd(k.binds, (bind0 + j) * WBI_WORDS + 1u64)
+    val actual = k.actuals[act0 + j]
+    val loc = wbiLoc(h).toU32()
+    val kind = wbiKind(h) & 127u8
+    // an incoming (callee-saved) value can only flow into itself
+    if (wIsIncoming(formal) && actual != formal) { return WX_CALLEE }
+    if ((wbiKind(h) & BIND_SAME) != 0u8 && actual != formal) { return WX_EDGE }
+    if (kind == BIND_GPR) {
+      if (!wsUse(s, loc, actual)) { return WX_EDGE }
+      bound = bound | (1u64 << (loc.toU64() & 63u64))
+    } else if (kind == BIND_VEC) {
+      if (!wsUse(s, 32u32 + loc, actual)) { return WX_EDGE }
+      bound = bound | (1u64 << ((32u32 + loc).toU64() & 63u64))
+    } else if (kind == BIND_SPILL) {
+      if (!wsReloadOk(s, loc, wbiSize(h).toU32(), actual)) { return WX_SPILL }
+    } else if (kind == BIND_FLAG) {
+      if (actual == WT_UNDEF || wsFlag(s, loc) != actual) { return WX_FLAGS }
+    } else if (kind == BIND_ARMED) {
+      val i = loc.toU64() & 255u64
+      val armed = s.armGen[i] == s.gen || (taken && s.armTakenGen[i] == s.gen) || (!taken && s.armFallGen[i] == s.gen)
+      if (!armed) { return WX_STRONG }
+    } else { return WX_EDGE }
+  }
+  // every callee-saved location the successor does not bind still holds its incoming value
+  for (r in 19u32 until 31u32) {
+    if (((bound >> r.toU64()) & 1u64) == 0u64 && wsReg(s, r) != wIncoming(r)) { return WX_CALLEE }
+  }
+  for (r in 40u32 until 48u32) {
+    if (((bound >> r.toU64()) & 1u64) == 0u64 && wsReg(s, r) != wIncoming(r)) { return WX_CALLEE }
+  }
+  WE_OK
+}
+
+// ---- the checker -------------------------------------------------------------------------------------
+
+inline fun wErr(code: U64, step: U64): U64 = code | (step << 8u64)
+
+// Check the whole contract in one forward pass. Returns 0 when every word is accepted.
+fun wkCheck(k: &WeaveContract, t: &WeaveTables, s: &mut WeaveState): U64 {
+  wsNextCheck(s)
+  if (!wtValidate(t)) { return WX_TABLES }
+  val nb = wkNumBlocks(k)
+  val ns = wkNumSteps(k)
+  if (nb == 0u64) { return WX_LAYOUT }
+  var pc = 0u64
+  var step = 0u64
+  var planCur = 0u64
+  var edgeCur = 0u64
+  var bindCur = 0u64
+  for (b in 0u64 until nb) {
+    val end = wkBlk(k, b, 1u64).toU64()
+    if (wkBlk(k, b, 0u64).toU64() != pc || wkBlk(k, b, 2u64).toU64() != step ||
+        wkBlk(k, b, 3u64).toU64() != bindCur || end <= pc || end > k.code.len * 4u64) {
+      return wErr(WX_LAYOUT, step)
+    }
+    val counts = wkBlk(k, b, 4u64)
+    bindCur = bindCur + wbNBind(counts).toU64()
+    val r0 = wsEnter(k, s, b)
+    if (r0 != WE_OK) { return wErr(r0, step) }
+    while (pc < end) decreases (end - pc) {
+      if (step >= ns || s.term != TERM_FALL) { return wErr(WX_LAYOUT, step) }
+      val sh = wRd(k.steps, step * WST_WORDS)
+      val first = wRd(k.steps, step * WST_WORDS + 1u64).toU64()
+      val np = wstPlanCount(sh).toU64()
+      if (first != planCur || np == 0u64 || wstBytes(sh) != 4u8) { return wErr(WX_LAYOUT, step) }
+      planCur = planCur + np
+      val r = wsStep(k, t, s, wstTpl(sh).toU32(), k.code[pc / 4u64], first, np, pc)
+      if (r != WE_OK) { s.errStep = step
+                        return wErr(r, step) }
+      pc = pc + 4u64
+      step = step + 1u64
+    }
+    if (pc != end) { return wErr(WX_LAYOUT, step) }
+    if (s.parkGen == s.gen && s.parkRestored != s.parkRoot) { return wErr(WX_PARK, step) }
+    val nSucc = wbNSucc(counts).toU64()
+    if (edgeCur + nSucc > k.edges.len / WED_WORDS) { return wErr(WX_EDGE, step) }
+    // the terminator decides which edges exist and where they go
+    for (j in 0u64 until nSucc) {
+      val e = edgeCur + j
+      val flags = wedFlags(wRd(k.edges, e * WED_WORDS + 3u64))
+      val dstPc = wkBlk(k, wRd(k.edges, e * WED_WORDS).toU64(), 0u64).toU64()
+      // edge 0 of a branching block is its taken edge; every other edge falls through
+      val taken = j == 0u64 && (s.term == TERM_COND || s.term == TERM_B)
+      if (s.term == TERM_RET) { return wErr(WX_EDGE, step) }
+      if (flags != (if (taken) { EDGE_TAKEN } else { EDGE_FALL })) { return wErr(WX_EDGE, step) }
+      if (taken && dstPc != s.brTarget) { return wErr(WX_BRANCH, step) }
+      if (!taken && (s.term == TERM_B || dstPc != end)) { return wErr(WX_BRANCH, step) }
+      val r = wsEdge(k, s, e, taken)
+      if (r != WE_OK) { return wErr(r, step) }
+    }
+    val want = if (s.term == TERM_RET) { 0u64 } else if (s.term == TERM_COND) { 2u64 } else { 1u64 }
+    if (nSucc != want) { return wErr(WX_EDGE, step) }
+    edgeCur = edgeCur + nSucc
+  }
+  if (step != ns || planCur * WP_WORDS != k.plan.len || edgeCur * WED_WORDS != k.edges.len ||
+      bindCur * WBI_WORDS != k.binds.len || pc != k.code.len * 4u64) {
+    return wErr(WX_LAYOUT, step)
+  }
+  WE_OK
+}
+
+// =============================================================================================
+// Self-test: valid contracts the checker must accept, the five semantic mutant classes it must
+// reject, and the replay latency of a 128-node leaf block contract.
+// =============================================================================================
+
+// A loop over three blocks with a callee-save spill of x19, a temporary spilled to [sp, #8] and
+// reloaded, and a two-register rotation on the back edge. `wrongSlot` reloads from [sp, #16].
+fun wkProgLoop(k: &mut WeaveContract, t: &mut WeaveTables, wrongSlot: Bool) {
+  wkClear(k)
+  wtClear(t)
+  val inc19 = wIncoming(19u32)
+  // block 0: entry (x0 = n)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 1u32)
+  wkStep(k, T_FRAME, encSubImm(1u32, 31u32, 31u32, 32u32, 0u32), 0u32, 0u32, 0u32, 32u32)
+  wkStep(k, T_SPILL, encStrImm(3u32, 19u32, 31u32, 0u32), 0u32, inc19, 0u32, 0u32)
+  wkStep(k, T_MOV, encMovReg(1u32, 19u32, 0u32), 0u32, 1u32, 0u32, 0u32)
+  wkStep(k, T_MOVZ, encMovz(1u32, 1u32, 0u32, 0u32), 2u32, 0u32, 0u32, 0u32)
+  wkStep(k, T_MOVZ, encMovz(1u32, 2u32, 1u32, 0u32), 3u32, 0u32, 0u32, 1u32)
+  wkStep(k, T_MOVZ, encMovz(1u32, 3u32, 1u32, 0u32), 4u32, 0u32, 0u32, 1u32)
+  wkBranch(k, T_CBZ, encCbz(1u32, 19u32, 0u32), 1u32, 0u32, 2u32)
+  wkEdge(k, 2u32, EDGE_TAKEN)
+  wkActual(k, 2u32)
+  wkActual(k, 1u32)
+  wkActual(k, inc19)
+  wkEdge(k, 1u32, EDGE_FALL)
+  wkActual(k, 1u32)
+  wkActual(k, 2u32)
+  wkActual(k, 3u32)
+  wkActual(k, 4u32)
+  wkActual(k, inc19)
+  wkEndBlock(k)
+  // block 1: loop body (x19 = i, x1 = a, x2 = b, x3 = 1 invariant, [sp] = incoming x19)
+  wkBlock(k, 32u32)
+  wkBind(k, 19u32, BIND_GPR, 8u8, 10u32)
+  wkBind(k, 1u32, BIND_GPR, 8u8, 11u32)
+  wkBind(k, 2u32, BIND_GPR, 8u8, 12u32)
+  wkBind(k, 3u32, BIND_GPR | BIND_SAME, 8u8, 4u32)
+  wkBind(k, 0u32, BIND_SPILL, 8u8, inc19)
+  wkStep(k, T_ADD, encAddReg(1u32, 4u32, 1u32, 2u32), 14u32, 11u32, 12u32, 0u32)
+  wkStep(k, T_SPILL, encStrImm(3u32, 4u32, 31u32, 1u32), 0u32, 14u32, 0u32, 8u32)
+  wkStep(k, T_MOVZ, encMovz(1u32, 4u32, 7u32, 0u32), 15u32, 0u32, 0u32, 7u32)
+  val slot = if (wrongSlot) { 2u32 } else { 1u32 }
+  wkStep(k, T_RELOAD, encLdrImm(3u32, 5u32, 31u32, slot), 14u32, 0u32, 0u32, slot * 8u32)
+  wkStep(k, T_SUB, encSubReg(1u32, 19u32, 19u32, 3u32), 16u32, 10u32, 4u32, 0u32)
+  wkStep(k, T_MOV, encMovReg(1u32, 1u32, 2u32), 0u32, 12u32, 0u32, 0u32)
+  wkStep(k, T_MOV, encMovReg(1u32, 2u32, 5u32), 0u32, 14u32, 0u32, 0u32)
+  wkBranch(k, T_CBNZ, encCbnz(1u32, 19u32, 0u32), 16u32, 0u32, 1u32)
+  wkEdge(k, 1u32, EDGE_TAKEN)
+  wkActual(k, 16u32)
+  wkActual(k, 12u32)
+  wkActual(k, 14u32)
+  wkActual(k, 4u32)
+  wkActual(k, inc19)
+  wkEdge(k, 2u32, EDGE_FALL)
+  wkActual(k, 12u32)
+  wkActual(k, 16u32)
+  wkActual(k, inc19)
+  wkEndBlock(k)
+  // block 2: exit (x1 = result, x19 = junk, [sp] = incoming x19)
+  wkBlock(k, 32u32)
+  wkBind(k, 1u32, BIND_GPR, 8u8, 20u32)
+  wkBind(k, 19u32, BIND_GPR, 8u8, 21u32)
+  wkBind(k, 0u32, BIND_SPILL, 8u8, inc19)
+  wkStep(k, T_RELOAD, encLdrImm(3u32, 19u32, 31u32, 0u32), inc19, 0u32, 0u32, 0u32)
+  wkStep(k, T_UNFRAME, encAddImm(1u32, 31u32, 31u32, 32u32, 0u32), 0u32, 0u32, 0u32, 32u32)
+  wkStep(k, T_MOV, encMovReg(1u32, 0u32, 1u32), 0u32, 20u32, 0u32, 0u32)
+  wkStep(k, T_RET, encRet(), 0u32, 20u32, 0u32, 0u32)
+  wkEndBlock(k)
+  wkFinish(k)
+}
+
+// (x0, x1) = (x1, x0) on every back edge: `scratch` swaps through x9, otherwise r0<-r1; r1<-r0.
+fun wkProgSwap(k: &mut WeaveContract, t: &mut WeaveTables, scratch: Bool) {
+  wkClear(k)
+  wtClear(t)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 1u32)
+  wkBind(k, 1u32, BIND_GPR, 8u8, 2u32)
+  wkBind(k, 2u32, BIND_GPR, 8u8, 3u32)
+  wkStep(k, T_MOVZ, encMovz(1u32, 3u32, 1u32, 0u32), 4u32, 0u32, 0u32, 1u32)
+  wkEdge(k, 1u32, EDGE_FALL)
+  wkActual(k, 1u32)
+  wkActual(k, 2u32)
+  wkActual(k, 3u32)
+  wkActual(k, 4u32)
+  wkEndBlock(k)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 10u32)
+  wkBind(k, 1u32, BIND_GPR, 8u8, 11u32)
+  wkBind(k, 2u32, BIND_GPR, 8u8, 12u32)
+  wkBind(k, 3u32, BIND_GPR, 8u8, 13u32)
+  wkStep(k, T_SUB, encSubReg(1u32, 2u32, 2u32, 3u32), 14u32, 12u32, 13u32, 0u32)
+  if (scratch) {
+    wkStep(k, T_MOV, encMovReg(1u32, 9u32, 0u32), 0u32, 10u32, 0u32, 0u32)
+    wkStep(k, T_MOV, encMovReg(1u32, 0u32, 1u32), 0u32, 11u32, 0u32, 0u32)
+    wkStep(k, T_MOV, encMovReg(1u32, 1u32, 9u32), 0u32, 10u32, 0u32, 0u32)
+  } else {
+    wkStep(k, T_MOV, encMovReg(1u32, 0u32, 1u32), 0u32, 11u32, 0u32, 0u32)
+    wkStep(k, T_MOV, encMovReg(1u32, 1u32, 0u32), 0u32, 11u32, 0u32, 0u32)
+  }
+  wkBranch(k, T_CBNZ, encCbnz(1u32, 2u32, 0u32), 14u32, 0u32, 1u32)
+  wkEdge(k, 1u32, EDGE_TAKEN)
+  wkActual(k, 11u32)
+  wkActual(k, 10u32)
+  wkActual(k, 14u32)
+  wkActual(k, 13u32)
+  wkEdge(k, 2u32, EDGE_FALL)
+  wkActual(k, 11u32)
+  wkEndBlock(k)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 20u32)
+  wkStep(k, T_RET, encRet(), 0u32, 20u32, 0u32, 0u32)
+  wkEndBlock(k)
+  wkFinish(k)
+}
+
+// U128 add: ADDS lo; ADCS hi (carry of the ADDS); CSEL on the ADCS carry. `cmpBetween` schedules
+// a CMP (for a later branch) between the ADDS and the ADCS.
+fun wkProgCarry(k: &mut WeaveContract, t: &mut WeaveTables, cmpBetween: Bool) {
+  wkClear(k)
+  wtClear(t)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 1u32)
+  wkBind(k, 1u32, BIND_GPR, 8u8, 2u32)
+  wkBind(k, 2u32, BIND_GPR, 8u8, 3u32)
+  wkBind(k, 3u32, BIND_GPR, 8u8, 4u32)
+  wkStep(k, T_ADDS, encAddsReg(1u32, 4u32, 0u32, 2u32), 5u32, 1u32, 3u32, 0u32)
+  if (cmpBetween) {
+    wkStep(k, T_CMP, encSubsReg(1u32, 31u32, 0u32, 2u32), 8u32, 1u32, 3u32, 0u32)
+  }
+  wkStep(k, T_ADCS, encAdcs(1u32, 5u32, 1u32, 3u32), 6u32, 2u32, 4u32, 5u32)
+  wkStep(k, T_CSEL, encCsel(1u32, 0u32, 4u32, 5u32, 3u32), 7u32, 5u32, 6u32, 3u32 | (6u32 << 4u32))
+  wkStep(k, T_MOV, encMovReg(1u32, 1u32, 5u32), 0u32, 6u32, 0u32, 0u32)
+  wkStep(k, T_RET, encRet(), 0u32, 7u32, 0u32, 0u32)
+  wkEndBlock(k)
+  wkFinish(k)
+}
+
+// Cleave: two strong stores whose barriers are elided by Seen / Witness16 receipts derived from
+// discoveries, then a BICS barrier + B.NE arming a third strong store on the fall-through.
+// `discover = false` drops the discoveries.
+fun wkProgCleave(k: &mut WeaveContract, t: &mut WeaveTables, discover: Bool, seenEpoch: U32) {
+  wkClear(k)
+  wtClear(t)
+  val v0 = wtView(t, 3u32, 1u32, 64u32, 5u32, 0u32, 0u8, WV_ELEM_U64, 3u8, WV_PERM_R | WV_PERM_W)
+  val v1 = wtView(t, 3u32, 6u32, 64u32, 5u32, 0u32, 0u8, WV_ELEM_U64, 3u8, WV_PERM_R | WV_PERM_W)
+  val seen = wtSeen(t, 7u32, seenEpoch, v0)
+  val wit = wtWitness16(t, 7u32, 5u32, 0u32, 3u16)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 1u32)
+  wkBind(k, 1u32, BIND_GPR, 8u8, 2u32)
+  wkBind(k, 2u32, BIND_GPR, 8u8, 3u32)
+  wkBind(k, 4u32, BIND_GPR, 8u8, 6u32)
+  if (discover) {
+    val e0 = wtEffect(t, wkPc(k), v0, 0u32, 8u16, WE_DISCOVER, WM_PLAIN)
+    wkStep2(k, T_LDR, encLdrImm(3u32, 3u32, 0u32, 0u32), 4u32, 1u32, 0u32, e0, 7u32, 0u32, true)
+    val e1 = wtEffect(t, wkPc(k), v1, 0u32, 8u16, WE_DISCOVER, WM_PLAIN)
+    wkStep2(k, T_LDR, encLdrImm(3u32, 5u32, 4u32, 0u32), 7u32, 6u32, 0u32, e1, 7u32, 0u32, true)
+  }
+  val s0 = wtEffect(t, wkPc(k), v0, 8u32, 8u16, WE_STRONG_WRITE, WM_PLAIN)
+  wkStep2(k, T_STR, encStrImm(3u32, 1u32, 0u32, 1u32), 0u32, 1u32, 2u32, s0, 7u32, seen, true)
+  val s1 = wtEffect(t, wkPc(k), v1, 8u32, 8u16, WE_STRONG_WRITE, WM_PLAIN)
+  wkStep2(k, T_STR, encStrImm(3u32, 1u32, 4u32, 1u32), 0u32, 6u32, 2u32, s1, 7u32, wit, true)
+  val r2 = wtEffect(t, wkPc(k), v0, 16u32, 8u16, WE_READ, WM_PLAIN)
+  wkStep(k, T_LDR, encLdrImm(3u32, 3u32, 0u32, 2u32), 9u32, 1u32, 0u32, r2)
+  wkStep(k, T_BICS, wEncBics(31u32, 3u32, 2u32), 10u32, 9u32, 3u32, v0 + 1u32)
+  wkBranch(k, T_BCOND, encBcond(0u32, 1u32), 10u32, 1u32, 2u32)
+  wkEdge(k, 2u32, EDGE_TAKEN)
+  wkEdge(k, 1u32, EDGE_FALL)
+  wkActual(k, 1u32)
+  wkActual(k, 2u32)
+  wkActual(k, 0u32)
+  wkEndBlock(k)
+  // fast path: the barrier holds for view 0
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR | BIND_SAME, 8u8, 1u32)
+  wkBind(k, 1u32, BIND_GPR | BIND_SAME, 8u8, 2u32)
+  wkBind(k, v0, BIND_ARMED, 0u8, 0u32)
+  val s2 = wtEffect(t, wkPc(k), v0, 24u32, 8u16, WE_STRONG_WRITE, WM_PLAIN)
+  wkStep(k, T_STR, encStrImm(3u32, 1u32, 0u32, 3u32), 0u32, 1u32, 2u32, s2)
+  wkStep(k, T_RET, encRet(), 0u32, 0u32, 0u32, 0u32)
+  wkEndBlock(k)
+  // slow path
+  wkBlock(k, 0u32)
+  wkStep(k, T_RET, encRet(), 0u32, 0u32, 0u32, 0u32)
+  wkEndBlock(k)
+  wkFinish(k)
+}
+
+// the 6x6 F64 tile's accumulator slot s lives in v0..v7, v16..v25 (never the callee-saved v8..v15)
+fun wAccReg(s: U32): U32 = if (s < 8u32) { s } else { s + 8u32 }
+
+const PK_OK: U32         = 0u32
+const PK_SWAP_AB: U32    = 1u32
+const PK_LANE: U32       = 2u32
+const PK_ROOT_MASK: U32  = 3u32
+
+// A 6x6 NEON GEMM codelet: two k-steps (LD1R A broadcasts, LDR Q B rows, FMUL.2D + FADD.2D into
+// 18 accumulators) separated by a ParkCut (root mask, park 18 slots, poll, restore), then C stores.
+fun wkProgPark(k: &mut WeaveContract, t: &mut WeaveTables, mutant: U32) {
+  wkClear(k)
+  wtClear(t)
+  val axA = wtAxis(t, 12u32, 8u32)
+  val axB = wtAxis(t, 6u32, 16u32)
+  val axC = wtAxis(t, 18u32, 16u32)
+  val vA = wtView(t, 1u32, 1u32, 96u32, 0u32, axA, 1u8, WV_ELEM_F64, 3u8, WV_PERM_R)
+  val vB = wtView(t, 1u32, 2u32, 96u32, 0u32, axB, 1u8, WV_ELEM_F64, 4u8, WV_PERM_R)
+  val vC = wtView(t, 1u32, 3u32, 288u32, 0u32, axC, 1u8, WV_ELEM_F64, 4u8, WV_PERM_R | WV_PERM_W)
+  val vX = wtView(t, 2u32, 4u32, 64u32, 0u32, 0u32, 0u8, WV_ELEM_U64, 3u8, WV_PERM_R)
+  wtCert(t, vA, vB, 0u32, 2u16, WC_TILE, WS_PLAIN)
+  wtCert(t, 0u32, 0x3FFFFu32, 0u32, 18u16, WC_PERMUTE, WS_PLAIN)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 1u32)   // A
+  wkBind(k, 1u32, BIND_GPR, 8u8, 2u32)   // B
+  wkBind(k, 2u32, BIND_GPR, 8u8, 3u32)   // C
+  wkBind(k, 3u32, BIND_GPR, 8u8, 4u32)   // poll context
+  wkBind(k, 4u32, BIND_GPR, 8u8, 5u32)   // packet
+  var acc = [0u32; 18]
+  var nv = 100u32
+  for (s in 0u32 until 18u32) {
+    acc[s.toU64()] = nv
+    wkBind(k, wAccReg(s), BIND_VEC, 16u8, nv)
+    nv = nv + 1u32
+  }
+  val swap = mutant == PK_SWAP_AB
+  val aReg = if (swap) { 1u32 } else { 0u32 }
+  val bReg = if (swap) { 0u32 } else { 1u32 }
+  val aTok = if (swap) { 2u32 } else { 1u32 }
+  val bTok = if (swap) { 1u32 } else { 2u32 }
+  for (kk in 0u32 until 3u32) {
+    if (kk == 1u32) {
+      // ParkCut: root mask 0x3FFFF, park every accumulator, poll (the cut), restore
+      val mask = if (mutant == PK_ROOT_MASK) { 0x1FFFFu32 } else { 0x3FFFFu32 }
+      wkStep(k, T_MOVZ, encMovz(1u32, 10u32, 0xFFFFu32, 0u32), nv, 0u32, 0u32, 0xFFFFu32)
+      wkStep(k, T_MOVK, encMovk(1u32, 10u32, mask >> 16u32, 1u32), nv + 1u32, nv, 0u32, mask >> 16u32)
+      wkStep(k, T_PARK_HDR, encStrImm(3u32, 10u32, 4u32, 0u32), 0u32, nv + 1u32, 5u32, mask)
+      nv = nv + 2u32
+      for (s in 0u32 until 18u32) {
+        val slot = if (mutant == PK_LANE && s == 5u32) { 6u32 } else if (mutant == PK_LANE && s == 6u32) { 5u32 } else { s }
+        wkStep(k, T_PARK_ST, encStrQImm(wAccReg(s), 4u32, 1u32 + slot), 0u32, acc[s.toU64()], 5u32, 0u32)
+      }
+      val ep = wtEffect(t, wkPc(k), vX, 0u32, 8u16, WE_POLL, WM_PLAIN)
+      wkStep(k, T_POLL, encLdrImm(3u32, 11u32, 3u32, 0u32), nv, 4u32, 0u32, ep)
+      nv = nv + 1u32
+      for (s in 0u32 until 18u32) {
+        wkStep(k, T_PARK_LD, encLdrQImm(wAccReg(s), 4u32, 1u32 + s), acc[s.toU64()], 0u32, 5u32, 0u32)
+      }
+    } else {
+      val ks = if (kk == 0u32) { 0u32 } else { 1u32 }
+      // B row: three Q loads
+      var bv = [0u32; 3]
+      for (c in 0u32 until 3u32) {
+        val off = ks * 48u32 + c * 16u32
+        val e = wtEffect(t, wkPc(k), vB, off, 16u16, WE_READ, WM_PLAIN)
+        wkStep(k, T_LDRQ, encLdrQImm(28u32 + c, bReg, off / 16u32), nv, bTok, 0u32, e)
+        bv[c.toU64()] = nv
+        nv = nv + 1u32
+      }
+      for (r in 0u32 until 6u32) {
+        val off = ks * 48u32 + r * 8u32
+        wkStep(k, T_ADDI, encAddImm(1u32, 9u32, aReg, off, 0u32), nv, aTok, 0u32, off)
+        val e = wtEffect(t, wkPc(k), vA, off, 8u16, WE_READ, WM_PLAIN)
+        wkStep(k, T_LD1R, wEncLd1r2d(26u32, 9u32), nv + 1u32, nv, 0u32, e)
+        val av = nv + 1u32
+        nv = nv + 2u32
+        for (c in 0u32 until 3u32) {
+          val s = r * 3u32 + c
+          wkStep(k, T_FMUL2D, encVFmul(1u32, 27u32, 26u32, 28u32 + c), nv, av, bv[c.toU64()], 0u32)
+          wkStep(k, T_FADD2D, encVFadd(1u32, wAccReg(s), wAccReg(s), 27u32), nv + 1u32, acc[s.toU64()], nv, 0u32)
+          acc[s.toU64()] = nv + 1u32
+          nv = nv + 2u32
+        }
+      }
+    }
+  }
+  for (s in 0u32 until 18u32) {
+    val e = wtEffect(t, wkPc(k), vC, 16u32 * s, 16u16, WE_WRITE, WM_PLAIN)
+    wkStep(k, T_STRQ, encStrQImm(wAccReg(s), 2u32, s), 0u32, 3u32, acc[s.toU64()], e)
+  }
+  wkStep(k, T_RET, encRet(), 0u32, 0u32, 0u32, 0u32)
+  wkEndBlock(k)
+  wkFinish(k)
+}
+
+// A 128-node leaf block: 31 x (LDR, LDR, ADD, STR) through one view, then ADDS/ADCS and RET.
+fun wkProgLeaf(k: &mut WeaveContract, t: &mut WeaveTables) {
+  wkClear(k)
+  wtClear(t)
+  val v = wtView(t, 4u32, 1u32, 1024u32, 0u32, 0u32, 0u8, WV_ELEM_U64, 3u8, WV_PERM_R | WV_PERM_W)
+  wkBlock(k, 0u32)
+  wkBind(k, 0u32, BIND_GPR, 8u8, 1u32)
+  wkBind(k, 3u32, BIND_GPR, 8u8, 2u32)
+  wkStep(k, T_MOVZ, encMovz(1u32, 9u32, 1u32, 0u32), 3u32, 0u32, 0u32, 1u32)
+  var nv = 10u32
+  for (i in 0u32 until 31u32) {
+    val e0 = wtEffect(t, wkPc(k), v, 16u32 * i, 8u16, WE_READ, WM_PLAIN)
+    wkStep(k, T_LDR, encLdrImm(3u32, 1u32, 0u32, 2u32 * i), nv, 1u32, 0u32, e0)
+    val e1 = wtEffect(t, wkPc(k), v, 16u32 * i + 8u32, 8u16, WE_READ, WM_PLAIN)
+    wkStep(k, T_LDR, encLdrImm(3u32, 2u32, 0u32, 2u32 * i + 1u32), nv + 1u32, 1u32, 0u32, e1)
+    wkStep(k, T_ADD, encAddReg(1u32, 4u32, 1u32, 2u32), nv + 2u32, nv, nv + 1u32, 0u32)
+    val e2 = wtEffect(t, wkPc(k), v, 512u32 + 8u32 * i, 8u16, WE_WRITE, WM_PLAIN)
+    wkStep(k, T_STR, encStrImm(3u32, 4u32, 0u32, 64u32 + i), 0u32, 1u32, nv + 2u32, e2)
+    nv = nv + 3u32
+  }
+  wkStep(k, T_ADDS, encAddsReg(1u32, 5u32, 4u32, 9u32), nv, nv - 1u32, 3u32, 0u32)
+  wkStep(k, T_ADCS, encAdcs(1u32, 6u32, 3u32, 9u32), nv + 1u32, 2u32, 3u32, nv)
+  wkStep(k, T_RET, encRet(), 0u32, 0u32, 0u32, 0u32)
+  wkEndBlock(k)
+  wkFinish(k)
+}
+
+// All five frontend contracts plus Seen / Witness16 receipts in one table set.
+fun wtProgFrontends(t: &mut WeaveTables) {
+  wtClear(t)
+  wtFlowBorrow(t, 0u32, 1u32, 256u32, 0u32, 8u32, 8u16, true)
+  wtJsMayAlias(t, 1u32, 2u32, 3u32, 128u32, 128u32, 4u32)
+  wtWasmMemory(t, 2u32, 4u32, 65536u32, 1u32, 8u32)
+  wtSqlPinnedPage(t, 3u32, 5u32, 8192u32, 9u32, 12u32)
+  wtEvm(t, 4u32, 6u32, 1024u32, 7u32, 68u32, 3u32, 21000u32, 16u32)
+  wtSeen(t, 2u32, 9u32, 0u32)
+  wtWitness16(t, 2u32, 9u32, 0u32, 0x00FFu16)
+}
+
+// x in decimal, without a line break
+fun wPutDec(out: &mut Out, x: U64) {
+  var buf = Bytes.zeros(20u64)
+  var i = 20u64
+  var v = x
+  for (j in 0u64 until 20u64) {
+    i = i - 1u64
+    buf[i] = (48u64 + v % 10u64).truncU8()
+    v = v / 10u64
+    if (v == 0u64) { break }
+  }
+  out.print(buf.sub(i, 20u64 - i))
+}
+
+// one expectation: `want` = 0 (accept) or the error class the checker must report
+fun wExpect(out: &mut Out, name: &Bytes, r: U64, want: U64): U64 {
+  val ok = if (want == 0u64) { r == 0u64 } else { (r & 255u64) == want }
+  out.print(if (ok) { b"  [pass] " } else { b"  [FAIL] " })
+  out.print(name)
+  if (r == 0u64) { out.println(b" -> accepted") }
+  else {
+    out.print(b" -> rejected: class ")
+    wPutDec(out, r & 255u64)
+    out.print(b" at step ")
+    wPutDec(out, r >> 8u64)
+    out.println(b"")
+  }
+  if (ok) { 0u64 } else { 1u64 }
+}
+
+// Runs every check; returns the number of failed expectations (0 = all passed).
+fun weaveSelfTest(out: &mut Out, clock: &mut Clock): U64 {
+  var k = wkNew()
+  var t = wtNew()
+  var s = wsNew()
+  var fails = 0u64
+  out.println(b"weave self-test: Boundary 1 side tables")
+  wtProgFrontends(t)
+  var bytes = Buf<U8>()
+  wtSerialize(t, bytes)
+  var t2 = wtNew()
+  val rt = wtDeserialize(bytes, t2) && wtEqual(t, t2) && wtValidate(t)
+  out.print(if (rt) { b"  [pass] " } else { b"  [FAIL] " })
+  out.print(b"Flow/JS/Wasm/SQL/EVM + Seen + Witness16 tables validate and round-trip (")
+  wPutDec(out, bytes.len)
+  out.println(b" bytes)")
+  if (!rt) { fails = fails + 1u64 }
+  wtCert(t, 0u32, 0u32, 0u32, 0u16, WC_RULE_LAST + 1u8, WS_PLAIN)
+  bytes.clear()
+  wtSerialize(t, bytes)
+  val assumeRejected = !wtValidate(t) && !wtDeserialize(bytes, t2)
+  out.println(if (assumeRejected) { b"  [pass] an `Assume` cert (rule 12) is not admissible" } else { b"  [FAIL] Assume admitted" })
+  if (!assumeRejected) { fails = fails + 1u64 }
+
+  out.println(b"weave self-test: valid contracts")
+  wkProgLoop(k, t, false)
+  fails = fails + wExpect(out, b"3-block loop, callee-save x19 spill, temp spill/reload", wkCheck(k, t, s), 0u64)
+  wkProgSwap(k, t, true)
+  fails = fails + wExpect(out, b"back-edge swap through scratch x9", wkCheck(k, t, s), 0u64)
+  wkProgCarry(k, t, false)
+  fails = fails + wExpect(out, b"U128 ADDS/ADCS carry chain + CSEL", wkCheck(k, t, s), 0u64)
+  wkProgCleave(k, t, true, 5u32)
+  fails = fails + wExpect(out, b"Cleave Seen + Witness16 barrier elision, BICS/B.NE barrier", wkCheck(k, t, s), 0u64)
+  wkProgPark(k, t, PK_OK)
+  fails = fails + wExpect(out, b"6x6 NEON codelet with a 344-byte ParkCut", wkCheck(k, t, s), 0u64)
+  wkProgLeaf(k, t)
+  fails = fails + wExpect(out, b"128-node leaf block", wkCheck(k, t, s), 0u64)
+
+  out.println(b"weave self-test: planted semantic mutants (each must be rejected)")
+  var killed = 0u64
+  wkProgLoop(k, t, true)
+  val m1 = wExpect(out, b"M1 wrong spill slot (reload [sp,#16] not [sp,#8])", wkCheck(k, t, s), WX_SPILL)
+  wkProgCarry(k, t, true)
+  val m2 = wExpect(out, b"M2 CMP scheduled between ADDS and ADCS", wkCheck(k, t, s), WX_FLAGS)
+  wkProgPark(k, t, PK_SWAP_AB)
+  val m3 = wExpect(out, b"M3 swapped A/B view (LD1R/LDR Q base registers)", wkCheck(k, t, s), WX_VIEW)
+  wkProgCleave(k, t, false, 5u32)
+  val m4 = wExpect(out, b"M4 dropped Cleave discovery", wkCheck(k, t, s), WX_STRONG)
+  wkProgPark(k, t, PK_LANE)
+  val m5a = wExpect(out, b"M5a ParkCut accumulator lanes 5/6 swapped", wkCheck(k, t, s), WX_PARK)
+  wkProgPark(k, t, PK_ROOT_MASK)
+  val m5b = wExpect(out, b"M5b ParkCut root mask missing slot 17", wkCheck(k, t, s), WX_PARK)
+  killed = (1u64 - m1) + (1u64 - m2) + (1u64 - m3) + (1u64 - m4) + (if (m5a + m5b == 0u64) { 1u64 } else { 0u64 })
+  fails = fails + m1 + m2 + m3 + m4 + m5a + m5b
+  wkProgSwap(k, t, false)
+  fails = fails + wExpect(out, b"edge swap bug r0<-r1; r1<-r0", wkCheck(k, t, s), WX_EDGE)
+  wkProgCleave(k, t, true, 6u32)
+  fails = fails + wExpect(out, b"Seen receipt from another epoch", wkCheck(k, t, s), WX_STRONG)
+  out.print(b"  semantic mutant classes rejected: ")
+  wPutDec(out, killed)
+  out.println(b"/5")
+
+  out.println(b"weave self-test: replay latency")
+  wkProgLeaf(k, t)
+  val iters = 20000u64
+  var bad = 0u64
+  val t0 = clock.now()
+  for (i in 0u64 until iters) { if (wkCheck(k, t, s) != 0u64) { bad = bad + 1u64 } }
+  val t1 = clock.now()
+  val ns = (t1 - t0) / iters
+  val fast = bad == 0u64 && ns < 20000u64
+  out.print(if (fast) { b"  [pass] " } else { b"  [FAIL] " })
+  wPutDec(out, wkNumSteps(k))
+  out.print(b"-node leaf block: ")
+  wPutDec(out, ns / 1000u64)
+  out.print(b".")
+  val frac = (ns % 1000u64) / 10u64
+  if (frac < 10u64) { out.print(b"0") }
+  wPutDec(out, frac)
+  out.print(b" us per check (")
+  wPutDec(out, ns)
+  out.print(b" ns, ")
+  wPutDec(out, ns / wkNumSteps(k))
+  out.println(b" ns/node, mean of 20000; budget 20 us)")
+  if (!fast) { fails = fails + 1u64 }
+  wkProgPark(k, t, PK_OK)
+  val p0 = clock.now()
+  for (i in 0u64 until 2000u64) { if (wkCheck(k, t, s) != 0u64) { bad = bad + 1u64 } }
+  val p1 = clock.now()
+  out.print(b"  [info] ")
+  wPutDec(out, wkNumSteps(k))
+  out.print(b"-node 6x6 ParkCut codelet: ")
+  wPutDec(out, (p1 - p0) / 2000u64)
+  out.println(b" ns per check (mean of 2000)")
+  if (bad != 0u64) { fails = fails + 1u64 }
+  out.print(b"weave self-test: ")
+  wPutDec(out, fails)
+  out.println(if (fails == 0u64) { b" failures -- PASS" } else { b" failures -- FAIL" })
+  fails
+}

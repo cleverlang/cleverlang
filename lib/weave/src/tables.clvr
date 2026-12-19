@@ -1,0 +1,411 @@
+package weave
+
+// =============================================================================================
+// Weave IR v2 — Boundary 1: the minimal common side tables every frontend hands the backend.
+//
+// Five packed descriptors, each a fixed number of little-endian U32 words:
+//   WeaveView   24 B  root, base, bytes, epoch, axis0, (rank | elem<<8 | alignLog2<<16 | perms<<24)
+//   WeaveAxis    8 B  count, signedByteStride
+//   WeaveEffect 16 B  site, resource, offsetOrArg, (width | kind<<16 | mode<<24)
+//   WeaveCert   16 B  subject, arg0, aux, (argc | rule<<16 | sort<<24)
+// The packed tail words are bijections of their fields (weave_laws.clvr), the 16-byte
+// descriptors are bijections onto U128, and certificates come from a CLOSED rule set:
+// there is no `Assume` rule, so a frontend can only state facts the checker re-derives.
+// =============================================================================================
+
+// ---- view element kinds and permissions -------------------------------------------------------
+const WV_ELEM_U8: U8  = 0u8
+const WV_ELEM_U32: U8 = 2u8
+const WV_ELEM_U64: U8 = 3u8
+const WV_ELEM_F64: U8 = 7u8
+
+const WV_PERM_R: U8      = 1u8
+const WV_PERM_W: U8      = 2u8
+const WV_PERM_PINNED: U8 = 4u8   // SQL pinned page: the epoch cannot advance while pinned
+const WV_PERM_BORROW: U8 = 8u8   // Flow borrow: exclusive while the borrow lives
+const WV_PERM_ALL: U8    = 15u8
+
+// ---- effect kinds and modes -------------------------------------------------------------------
+const WE_READ: U8         = 0u8
+const WE_WRITE: U8        = 1u8
+const WE_STRONG_WRITE: U8 = 2u8   // Cleave store: needs a BICS barrier or a derived Seen receipt
+const WE_DISCOVER: U8     = 3u8   // Cleave discovery: observes (phase, epoch, target)
+const WE_GUARD: U8        = 4u8
+const WE_CALL: U8         = 5u8
+const WE_ADVANCE: U8      = 6u8   // epoch advance (wasm memory.grow, SQL page unpin)
+const WE_POLL: U8         = 7u8   // a ParkCut suspension point
+const WE_EXIT: U8         = 8u8
+const WE_KIND_LAST: U8    = 8u8
+
+const WM_PLAIN: U8   = 0u8
+const WM_ATOMIC: U8  = 1u8
+const WM_GAS: U8     = 2u8   // EVM: the effect charges gas
+const WM_STORAGE: U8 = 3u8   // EVM: persistent storage slot
+
+// ---- certificate rules (closed: no Assume) and sorts --------------------------------------------
+const WC_ENTRY_CONTRACT: U8 = 0u8
+const WC_GUARD_TRUE: U8     = 1u8
+const WC_FRESH: U8          = 2u8
+const WC_SUBVIEW: U8        = 3u8
+const WC_DISJOINT: U8       = 4u8
+const WC_NO_WRAP: U8        = 5u8
+const WC_LOAD_BOUND: U8     = 6u8
+const WC_FRAME: U8          = 7u8
+const WC_PERMUTE: U8        = 8u8
+const WC_TILE: U8           = 9u8
+const WC_SEEN: U8           = 10u8
+const WC_RECOVER: U8        = 11u8
+const WC_RULE_LAST: U8      = 11u8
+
+const WS_PLAIN: U8     = 0u8
+const WS_FLOW: U8      = 1u8
+const WS_JS: U8        = 2u8
+const WS_WASM: U8      = 3u8
+const WS_SQL: U8       = 4u8
+const WS_EVM: U8       = 5u8
+const WS_CLEAVE: U8    = 6u8
+const WS_WITNESS16: U8 = 7u8
+const WS_SORT_LAST: U8 = 7u8
+
+// words per descriptor
+const WV_WORDS: U64 = 6u64
+const WA_WORDS: U64 = 2u64
+const WE_WORDS: U64 = 4u64
+const WC_WORDS: U64 = 4u64
+
+// ---- packed tail words ----------------------------------------------------------------------------
+
+@noabort(strict)
+fun wvPackTail(rank: U8, elem: U8, alignLog2: U8, perms: U8): U32 =
+  rank.toU32() | (elem.toU32() << 8u32) | (alignLog2.toU32() << 16u32) | (perms.toU32() << 24u32)
+@noabort(strict)
+fun wvRank(t: U32): U8 = (t & 255u32).truncU8()
+@noabort(strict)
+fun wvElem(t: U32): U8 = ((t >> 8u32) & 255u32).truncU8()
+@noabort(strict)
+fun wvAlignLog2(t: U32): U8 = ((t >> 16u32) & 255u32).truncU8()
+@noabort(strict)
+fun wvPerms(t: U32): U8 = (t >> 24u32).truncU8()
+
+@noabort(strict)
+fun wePackTail(width: U16, kind: U8, mode: U8): U32 =
+  width.toU32() | (kind.toU32() << 16u32) | (mode.toU32() << 24u32)
+@noabort(strict)
+fun weWidth(t: U32): U16 = (t & 0xFFFFu32).truncU16()
+@noabort(strict)
+fun weKind(t: U32): U8 = ((t >> 16u32) & 255u32).truncU8()
+@noabort(strict)
+fun weMode(t: U32): U8 = (t >> 24u32).truncU8()
+
+@noabort(strict)
+fun wcPackTail(argc: U16, rule: U8, sort: U8): U32 =
+  argc.toU32() | (rule.toU32() << 16u32) | (sort.toU32() << 24u32)
+@noabort(strict)
+fun wcArgc(t: U32): U16 = (t & 0xFFFFu32).truncU16()
+@noabort(strict)
+fun wcRule(t: U32): U8 = ((t >> 16u32) & 255u32).truncU8()
+@noabort(strict)
+fun wcSort(t: U32): U8 = (t >> 24u32).truncU8()
+
+// a 16-byte descriptor as one little-endian U128 (WeaveEffect, WeaveCert, WeaveEdge)
+@noabort(strict)
+fun wPack128(w0: U32, w1: U32, w2: U32, w3: U32): U128 =
+  w0.toU128() | (w1.toU128() << 32u128) | (w2.toU128() << 64u128) | (w3.toU128() << 96u128)
+@noabort(strict)
+fun wWord128(x: U128, k: U64): U32 = (x >> ((k & 3u64).toU128() * 32u128)).truncU32()
+
+// an 8-byte descriptor as one little-endian U64 (WeaveAxis, WeaveBind, WeaveStep)
+@noabort(strict)
+fun wPack64(w0: U32, w1: U32): U64 = w0.toU64() | (w1.toU64() << 32u64)
+@noabort(strict)
+fun wLo64(x: U64): U32 = x.truncU32()
+@noabort(strict)
+fun wHi64(x: U64): U32 = (x >> 32u64).truncU32()
+
+// ---- validity --------------------------------------------------------------------------------------
+
+// A certificate is admissible only under a closed rule and a known sort.
+@noabort(strict)
+fun wcAdmissible(tail: U32): Bool = wcRule(tail) <= WC_RULE_LAST && wcSort(tail) <= WS_SORT_LAST
+
+@noabort(strict)
+fun weAdmissible(tail: U32): Bool =
+  weKind(tail) <= WE_KIND_LAST && weWidth(tail) <= 64u16
+
+// A view's alignment never exceeds 2^12 and its rank is at most 4 axes.
+@noabort(strict)
+fun wvAdmissible(tail: U32): Bool = wvRank(tail) <= 4u8 && wvAlignLog2(tail) <= 12u8
+
+// [a, a+lenA) and [b, b+lenB) do not overlap: the one-comparison guard the backend emits.
+@noabort(strict)
+fun wDisjointGuard(a: U32, lenA: U32, b: U32, lenB: U32): Bool =
+  if (a <= b) { lenA <= b - a } else { lenB <= a - b }
+
+// The access [off, off+width) lies inside a view of `bytes` bytes (LoadBound), without wrap.
+@noabort(strict)
+fun wInBounds(off: U32, width: U32, bytes: U32): Bool = width <= bytes && off <= bytes - width
+
+// ---- Seen receipts (Cleave) and Witness16 batches -------------------------------------------------
+
+// A Seen(phase, epoch, target) receipt is the cert (subject = target, arg0 = phase, aux = epoch).
+// It covers a strong store to `target` only in the very same phase and epoch.
+@noabort(strict)
+fun wSeenCovers(subject: U32, phase: U32, epoch: U32, target: U32, atPhase: U32, atEpoch: U32): Bool =
+  subject == target && phase == atPhase && epoch == atEpoch
+
+// A Witness16 batch receipt: (subject = first target, arg0 = phase, aux = epoch, argc = mask):
+// target t is covered iff 0 <= t - first < 16 and bit (t - first) of the mask is set.
+@noabort(strict)
+fun wWitness16Covers(first: U32, mask: U16, t: U32): Bool =
+  t >= first && t - first < 16u32 && ((mask.toU32() >> (t - first)) & 1u32) == 1u32
+
+// ---- the tables -----------------------------------------------------------------------------------
+
+data WeaveTables(val views: Buf<U32>, val axes: Buf<U32>, val effects: Buf<U32>, val certs: Buf<U32>)
+
+fun wtNew(): WeaveTables = WeaveTables(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+
+fun wtClear(t: &mut WeaveTables) {
+  t.views.clear()
+  t.axes.clear()
+  t.effects.clear()
+  t.certs.clear()
+}
+
+@noabort(strict)
+inline fun wRd(b: &Buf<U32>, i: U64): U32 = if (i < b.len) { b[i] } else { 0u32 }
+
+fun wtNumViews(t: &WeaveTables): U64 = t.views.len / WV_WORDS
+fun wtNumAxes(t: &WeaveTables): U64 = t.axes.len / WA_WORDS
+fun wtNumEffects(t: &WeaveTables): U64 = t.effects.len / WE_WORDS
+fun wtNumCerts(t: &WeaveTables): U64 = t.certs.len / WC_WORDS
+
+// typed builders: each returns the index of the new descriptor
+fun wtAxis(t: &mut WeaveTables, count: U32, signedByteStride: U32): U32 {
+  val k = wtNumAxes(t)
+  t.axes.push(count)
+  t.axes.push(signedByteStride)
+  k.truncU32()
+}
+
+fun wtView(t: &mut WeaveTables, root: U32, base: U32, bytes: U32, epoch: U32, axis0: U32,
+           rank: U8, elem: U8, alignLog2: U8, perms: U8): U32 {
+  val k = wtNumViews(t)
+  t.views.push(root)
+  t.views.push(base)
+  t.views.push(bytes)
+  t.views.push(epoch)
+  t.views.push(axis0)
+  t.views.push(wvPackTail(rank, elem, alignLog2, perms))
+  k.truncU32()
+}
+
+fun wtEffect(t: &mut WeaveTables, site: U32, resource: U32, offsetOrArg: U32, width: U16, kind: U8, mode: U8): U32 {
+  val k = wtNumEffects(t)
+  t.effects.push(site)
+  t.effects.push(resource)
+  t.effects.push(offsetOrArg)
+  t.effects.push(wePackTail(width, kind, mode))
+  k.truncU32()
+}
+
+fun wtCert(t: &mut WeaveTables, subject: U32, arg0: U32, aux: U32, argc: U16, rule: U8, sort: U8): U32 {
+  val k = wtNumCerts(t)
+  t.certs.push(subject)
+  t.certs.push(arg0)
+  t.certs.push(aux)
+  t.certs.push(wcPackTail(argc, rule, sort))
+  k.truncU32()
+}
+
+// field readers
+fun wvRoot(t: &WeaveTables, v: U64): U32 = wRd(t.views, v * WV_WORDS)
+fun wvBase(t: &WeaveTables, v: U64): U32 = wRd(t.views, v * WV_WORDS + 1u64)
+fun wvBytes(t: &WeaveTables, v: U64): U32 = wRd(t.views, v * WV_WORDS + 2u64)
+fun wvEpoch(t: &WeaveTables, v: U64): U32 = wRd(t.views, v * WV_WORDS + 3u64)
+fun wvAxis0(t: &WeaveTables, v: U64): U32 = wRd(t.views, v * WV_WORDS + 4u64)
+fun wvTail(t: &WeaveTables, v: U64): U32 = wRd(t.views, v * WV_WORDS + 5u64)
+fun waCount(t: &WeaveTables, a: U64): U32 = wRd(t.axes, a * WA_WORDS)
+fun waStride(t: &WeaveTables, a: U64): U32 = wRd(t.axes, a * WA_WORDS + 1u64)
+fun weSite(t: &WeaveTables, e: U64): U32 = wRd(t.effects, e * WE_WORDS)
+fun weResource(t: &WeaveTables, e: U64): U32 = wRd(t.effects, e * WE_WORDS + 1u64)
+fun weOffset(t: &WeaveTables, e: U64): U32 = wRd(t.effects, e * WE_WORDS + 2u64)
+fun weTail(t: &WeaveTables, e: U64): U32 = wRd(t.effects, e * WE_WORDS + 3u64)
+fun wcSubject(t: &WeaveTables, c: U64): U32 = wRd(t.certs, c * WC_WORDS)
+fun wcArg0(t: &WeaveTables, c: U64): U32 = wRd(t.certs, c * WC_WORDS + 1u64)
+fun wcAux(t: &WeaveTables, c: U64): U32 = wRd(t.certs, c * WC_WORDS + 2u64)
+fun wcTail(t: &WeaveTables, c: U64): U32 = wRd(t.certs, c * WC_WORDS + 3u64)
+
+// Every descriptor admissible, every view's axis in range, every Subview/Disjoint/LoadBound cert
+// re-derivable from the views it names. Linear in the table sizes.
+fun wtValidate(t: &WeaveTables): Bool {
+  val nv = wtNumViews(t)
+  val na = wtNumAxes(t)
+  for (v in 0u64 until nv) {
+    val tail = wvTail(t, v)
+    if (!wvAdmissible(tail)) { return false }
+    if (wvRank(tail) > 0u8 && wvAxis0(t, v).toU64() + wvRank(tail).toU64() > na) { return false }
+  }
+  for (e in 0u64 until wtNumEffects(t)) {
+    if (!weAdmissible(weTail(t, e))) { return false }
+  }
+  for (c in 0u64 until wtNumCerts(t)) {
+    val tail = wcTail(t, c)
+    if (!wcAdmissible(tail)) { return false }
+    val r = wcRule(tail)
+    if (r == WC_DISJOINT) {
+      // Disjoint(viewA, viewB): same root, spans re-checked with the guard
+      val a = wcSubject(t, c).toU64()
+      val b = wcArg0(t, c).toU64()
+      if (a >= nv || b >= nv || wvRoot(t, a) != wvRoot(t, b)) { return false }
+      if (!wDisjointGuard(wvBase(t, a), wvBytes(t, a), wvBase(t, b), wvBytes(t, b)) &&
+          wcSort(tail) != WS_JS) { return false }
+    } else if (r == WC_SUBVIEW) {
+      // Subview(child, parent, offset): child lies inside parent
+      val a = wcSubject(t, c).toU64()
+      val b = wcArg0(t, c).toU64()
+      if (a >= nv || b >= nv || wvRoot(t, a) != wvRoot(t, b)) { return false }
+      if (!wInBounds(wcAux(t, c), wvBytes(t, a), wvBytes(t, b))) { return false }
+    } else if (r == WC_LOAD_BOUND) {
+      // LoadBound(effect): the effect's access lies inside its view
+      val e = wcSubject(t, c).toU64()
+      if (e >= wtNumEffects(t)) { return false }
+      val v = weResource(t, e).toU64()
+      if (v >= nv || !wInBounds(weOffset(t, e), weWidth(weTail(t, e)).toU32(), wvBytes(t, v))) { return false }
+    }
+  }
+  true
+}
+
+// ---- binary serializer / deserializer ------------------------------------------------------------
+// "WEV2" | nViews nAxes nEffects nCerts | words... — every count bounded by the byte length.
+
+const WT_MAGIC: U32 = 0x32564557u32
+
+fun wPutWords(out: &mut Buf<U8>, b: &Buf<U32>) {
+  for (i in 0u64 until b.len) { out.pushLe32(b[i]) }
+}
+
+fun wtSerialize(t: &WeaveTables, out: &mut Buf<U8>) {
+  out.pushLe32(WT_MAGIC)
+  out.pushLe32(wtNumViews(t).truncU32())
+  out.pushLe32(wtNumAxes(t).truncU32())
+  out.pushLe32(wtNumEffects(t).truncU32())
+  out.pushLe32(wtNumCerts(t).truncU32())
+  wPutWords(out, t.views)
+  wPutWords(out, t.axes)
+  wPutWords(out, t.effects)
+  wPutWords(out, t.certs)
+}
+
+fun wGetLe32(b: &Buf<U8>, off: U64): U32 =
+  if (off + 4u64 > b.len) { 0u32 }
+  else { b[off].toU32() | (b[off + 1u64].toU32() << 8u32) | (b[off + 2u64].toU32() << 16u32) | (b[off + 3u64].toU32() << 24u32) }
+
+fun wGetWords(b: &Buf<U8>, off: U64, n: U64, dst: &mut Buf<U32>) {
+  for (i in 0u64 until n) { dst.push(wGetLe32(b, off + 4u64 * i)) }
+}
+
+// Fails on a bad magic, a short or long buffer, or a table that does not validate.
+fun wtDeserialize(b: &Buf<U8>, t: &mut WeaveTables): Bool {
+  wtClear(t)
+  if (b.len < 20u64 || wGetLe32(b, 0u64) != WT_MAGIC) { return false }
+  val nv = wGetLe32(b, 4u64).toU64()
+  val na = wGetLe32(b, 8u64).toU64()
+  val ne = wGetLe32(b, 12u64).toU64()
+  val nc = wGetLe32(b, 16u64).toU64()
+  val words = nv * WV_WORDS + na * WA_WORDS + ne * WE_WORDS + nc * WC_WORDS
+  if (20u64 + 4u64 * words != b.len) { return false }
+  var off = 20u64
+  wGetWords(b, off, nv * WV_WORDS, t.views)
+  off = off + 4u64 * nv * WV_WORDS
+  wGetWords(b, off, na * WA_WORDS, t.axes)
+  off = off + 4u64 * na * WA_WORDS
+  wGetWords(b, off, ne * WE_WORDS, t.effects)
+  off = off + 4u64 * ne * WE_WORDS
+  wGetWords(b, off, nc * WC_WORDS, t.certs)
+  wtValidate(t)
+}
+
+fun wBufEq(a: &Buf<U32>, b: &Buf<U32>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+
+fun wtEqual(a: &WeaveTables, b: &WeaveTables): Bool =
+  wBufEq(a.views, b.views) && wBufEq(a.axes, b.axes) && wBufEq(a.effects, b.effects) && wBufEq(a.certs, b.certs)
+
+// ---- frontend contracts ---------------------------------------------------------------------------
+// Each builder states its frontend's memory facts in the common vocabulary and returns the
+// index of its first view. `base` values are SSA value ids the checker matches against registers.
+
+// Flow: a borrowed extent `bytes` long; every access carries a LoadBound the checker re-derives.
+fun wtFlowBorrow(t: &mut WeaveTables, root: U32, base: U32, bytes: U32, site: U32, off: U32, width: U16, write: Bool): U32 {
+  val ax = wtAxis(t, bytes / 8u32, 8u32)
+  val perms = if (write) { WV_PERM_R | WV_PERM_W | WV_PERM_BORROW } else { WV_PERM_R | WV_PERM_BORROW }
+  val v = wtView(t, root, base, bytes, 0u32, ax, 1u8, WV_ELEM_U64, 3u8, perms)
+  val e = wtEffect(t, site, v, off, width, if (write) { WE_WRITE } else { WE_READ }, WM_PLAIN)
+  wtCert(t, e, v, 0u32, 1u16, WC_LOAD_BOUND, WS_FLOW)
+  v
+}
+
+// JS: two typed-array views that may alias; the emitted overlap guard is the GuardTrue cert and
+// the fast path's Disjoint cert is conditional on it (sort JS).
+fun wtJsMayAlias(t: &mut WeaveTables, root: U32, baseA: U32, baseB: U32, lenA: U32, lenB: U32, guardSite: U32): U32 {
+  val va = wtView(t, root, baseA, lenA, 0u32, 0u32, 0u8, WV_ELEM_F64, 3u8, WV_PERM_R | WV_PERM_W)
+  val vb = wtView(t, root, baseB, lenB, 0u32, 0u32, 0u8, WV_ELEM_F64, 3u8, WV_PERM_R | WV_PERM_W)
+  val g = wtEffect(t, guardSite, va, vb, 0u16, WE_GUARD, WM_PLAIN)
+  wtCert(t, g, va, vb, 2u16, WC_GUARD_TRUE, WS_JS)
+  wtCert(t, va, vb, g, 2u16, WC_DISJOINT, WS_JS)
+  va
+}
+
+// Wasm: linear memory under an epoch; memory.grow is an ADVANCE effect that retires the epoch.
+fun wtWasmMemory(t: &mut WeaveTables, root: U32, base: U32, bytes: U32, epoch: U32, growSite: U32): U32 {
+  val v = wtView(t, root, base, bytes, epoch, 0u32, 0u8, WV_ELEM_U8, 0u8, WV_PERM_R | WV_PERM_W)
+  wtEffect(t, growSite, v, epoch + 1u32, 0u16, WE_ADVANCE, WM_PLAIN)
+  wtCert(t, v, epoch, 0u32, 1u16, WC_FRESH, WS_WASM)
+  v
+}
+
+// SQL: a buffer-pool page pinned at an epoch; reads are framed by the pin.
+fun wtSqlPinnedPage(t: &mut WeaveTables, root: U32, base: U32, pageBytes: U32, epoch: U32, site: U32): U32 {
+  val v = wtView(t, root, base, pageBytes, epoch, 0u32, 0u8, WV_ELEM_U8, 3u8, WV_PERM_R | WV_PERM_PINNED)
+  wtEffect(t, site, v, 0u32, 8u16, WE_READ, WM_PLAIN)
+  wtCert(t, v, epoch, pageBytes, 1u16, WC_FRAME, WS_SQL)
+  v
+}
+
+// EVM: memory (rw), calldata (r), storage (resource effects) and gas (no-wrap charge).
+fun wtEvm(t: &mut WeaveTables, root: U32, memBase: U32, memBytes: U32, cdBase: U32, cdBytes: U32,
+          slot: U32, gas: U32, site: U32): U32 {
+  val m = wtView(t, root, memBase, memBytes, 0u32, 0u32, 0u8, WV_ELEM_U8, 0u8, WV_PERM_R | WV_PERM_W)
+  val cd = wtView(t, root + 1u32, cdBase, cdBytes, 0u32, 0u32, 0u8, WV_ELEM_U8, 0u8, WV_PERM_R)
+  wtEffect(t, site, cd, 0u32, 32u16, WE_READ, WM_PLAIN)
+  val st = wtEffect(t, site + 4u32, slot, 0u32, 32u16, WE_WRITE, WM_STORAGE)
+  val g = wtEffect(t, site + 8u32, 0u32, gas, 0u16, WE_CALL, WM_GAS)
+  wtCert(t, g, gas, 0u32, 1u16, WC_NO_WRAP, WS_EVM)
+  wtCert(t, st, slot, 0u32, 1u16, WC_FRAME, WS_EVM)
+  m
+}
+
+// Cleave: Seen(phase, epoch, target) — the receipt a discovery derives.
+fun wtSeen(t: &mut WeaveTables, phase: U32, epoch: U32, target: U32): U32 =
+  wtCert(t, target, phase, epoch, 3u16, WC_SEEN, WS_CLEAVE)
+
+// Witness16: one receipt for up to 16 consecutive targets first..first+15 under one (phase, epoch).
+fun wtWitness16(t: &mut WeaveTables, phase: U32, epoch: U32, first: U32, mask: U16): U32 =
+  wtCert(t, first, phase, epoch, mask, WC_SEEN, WS_WITNESS16)
+
+// Does cert c cover a strong store to `target` at (phase, epoch)?
+fun wtReceiptCovers(t: &WeaveTables, c: U64, target: U32, phase: U32, epoch: U32): Bool {
+  if (c >= wtNumCerts(t)) { return false }
+  val tail = wcTail(t, c)
+  if (wcRule(tail) != WC_SEEN) { return false }
+  if (wcSort(tail) == WS_WITNESS16) {
+    wcArg0(t, c) == phase && wcAux(t, c) == epoch && wWitness16Covers(wcSubject(t, c), wcArgc(tail), target)
+  } else {
+    wcSort(tail) == WS_CLEAVE && wSeenCovers(wcSubject(t, c), wcArg0(t, c), wcAux(t, c), target, phase, epoch)
+  }
+}
