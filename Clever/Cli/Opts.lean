@@ -34,6 +34,8 @@ structure Opts where
   checkStack : Bool := false
   /-- `--opt-off P1,P2,...` (SPEC-v2 §7.2): optimizer phases to turn off. -/
   optOff : List String := []
+  /-- `clever c --opt-notes PATH`: JSON Lines optimization decisions. -/
+  optNotes : Option String := none
   /-- `--seed S` (SPEC-v3 §10.3): the seed of the deterministic task scheduler. -/
   seed : Nat := 0
   /-- `--caps=host`, `--trap=return`, `--heap=host` (SPEC-v3 §2.4, §4.6): a build for a
@@ -163,6 +165,7 @@ where
     | "--link" :: f :: rest, pos, o => go rest pos { o with links := o.links ++ [f] }
     | "--seed" :: s :: rest, pos, o =>
       go rest pos { o with seed := (Driver.parseNat? s).getD o.seed }
+    | "--opt-notes" :: file :: rest, pos, o => go rest pos { o with optNotes := some file }
     | "--opt-off" :: ps :: rest, pos, o =>
       go rest pos { o with optOff := o.optOff ++ (ps.splitOn ",").filter (· != "") }
     | a :: rest, pos, o =>
@@ -181,7 +184,7 @@ def Opts.tvMode (o : Opts) : IO String := do
 /-- The optimizer's options of a command line, with the validator's mode `tv`. -/
 def Opts.flow (o : Opts) (tv : String) : Flow.Optimize.Options :=
   { checkElisions := o.checkElisions, off := o.optOff, sched := !o.optOff.contains "sched",
-    seed := o.seed, debugLines := o.debug,
+    seed := o.seed, debugLines := o.debug, optNotes := o.optNotes.isSome,
     validate := tv != "off", tvStrict := tv == "strict", tvLog := tv == "log" }
 
 /-- Does the command line ask for the optimizer? `-g` (SPEC-v3 §6.6) is unoptimized Flow, so

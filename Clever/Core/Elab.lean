@@ -1811,13 +1811,46 @@ partial def tyHasConc (env : RecordEnv) : Nat → Ty → Bool
   | d + 1, .tuple ts | d + 1, .adt _ ts => ts.any (tyHasConc env d)
   | _, _ => false
 
-/-- Does `t` contain an enum, `Option` or `Result`? A generic record (`Ty.adt` until Mono,
-SPEC-v3 §3.2) is a record. -/
-partial def tyHasEnum (env : RecordEnv) : Ty → Bool
-  | t@(.adt _ as) => if (RecordEnv.genericRecord? env t).isSome then as.any (tyHasEnum env) else true
-  | .array e _ | .slice e => tyHasEnum env e
-  | .tuple ts => ts.any (tyHasEnum env)
-  | _ => false
+/-- Does `t` contain an enum, `Option` or `Result` anywhere (including inside records and
+`Buf`/`Slice`)? Exhaustive over `Core.Ty`. A generic record (`Ty.adt` until Mono, SPEC-v3 §3.2)
+is treated as a record. -/
+partial def tyHasEnum (env : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
+  match t with
+  | .adt n as =>
+    if seen.contains n then false
+    else if let some d := RecordEnv.genericRecord? env t then
+      d.fields.any fun f => tyHasEnum env f.ty (n :: seen)
+    else true
+  | .record r =>
+    if seen.contains r then false
+    else match env.find? r with
+      | some d => d.fields.any fun f => tyHasEnum env f.ty (r :: seen)
+      | none => false
+  | .array e _ | .slice e | .buf e => tyHasEnum env e seen
+  | .tuple ts => ts.any fun x => tyHasEnum env x seen
+  | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => false
+
+/-- Does `t` contain a `Map` or `Set` anywhere? Exhaustive over `Core.Ty`. -/
+partial def tyHasMap (env : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
+  if (MapGen.info? t).isSome then true
+  else match t with
+    | .record r =>
+      if seen.contains r then false
+      else match env.find? r with
+        | some d => d.fields.any fun f => tyHasMap env f.ty (r :: seen)
+        | none => false
+    | .adt n as =>
+      if seen.contains n then false
+      else
+        let recHas := match RecordEnv.genericRecord? env t with
+          | some d => d.fields.any fun f => tyHasMap env f.ty (n :: seen)
+          | none => match RecordEnv.enumDef? env t with
+            | some d => d.variants.any fun v => v.fields.any fun f => tyHasMap env f.ty (n :: seen)
+            | none => false
+        recHas || as.any fun x => tyHasMap env x (n :: seen)
+    | .array e _ | .slice e | .buf e => tyHasMap env e seen
+    | .tuple ts => ts.any fun x => tyHasMap env x seen
+    | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => false
 
 /-- The capability class a type is or contains (arrays, slices, tuples), if any. -/
 partial def capInTy? : Ty → ElabM (Option String)
@@ -1922,7 +1955,7 @@ def checkTyUse (p : Pos) (u : TyUse) (t : Ty) : ElabM Unit := do
     | .paramOwn true | .paramRef true | .result true =>
       throwAt p s!"a stored function ({t}) cannot cross an export or extern boundary: its values are the lambdas and functions of this program (SPEC-v3 §3.5 P6)"
     | _ => pure ()
-  if (MapGen.info? t).isSome then
+  if tyHasMap (← get).datas t then
     match u with
     | .paramOwn true | .paramRef true | .result true =>
       throwAt p s!"not implemented yet: {t} at an export or extern boundary (SPEC-v3 §2.4)"
@@ -2664,6 +2697,29 @@ partial def shareOwned (p : Pos) (pl : Place) (inHeap : Bool := false) : ElabM E
   let fs ← dd.fields.zipIdx.mapM fun (f, k) => shareOwned p (.field f.ty pl rn f.name k) true
   pure (.record t rn fs)
 
+/-- Pure heap-type predicate usable during elaboration (before monomorphization): like
+`RecordEnv.isHeapTy`, and also resolves instantiated generic records (`Ty.adt`) via
+`RecordEnv.genericRecord?` without misclassifying scalar fields as heap values. -/
+private partial def isHeapTyElab (datas : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
+  if datas.isHeapTy t then true
+  else match t with
+    | .record n =>
+      if seen.contains n then false
+      else match datas.find? n with
+        | some d => !d.isEnum && d.fields.any fun f => isHeapTyElab datas f.ty (n :: seen)
+        | none => false
+    | .array e n => n > 0 && isHeapTyElab datas e seen
+    | .adt n _ =>
+      if seen.contains n then false
+      else match datas.genericRecord? t with
+        | some d => d.fields.any fun f => isHeapTyElab datas f.ty (n :: seen)
+        | none =>
+          match datas.enumDef? t with
+          | some d => d.variants.any fun v => v.fields.any fun f =>
+              f.boxed || isHeapTyElab datas f.ty (n :: seen)
+          | none => false
+    | _ => false
+
 /-- A heap value of any kind: a handle (`Buf`, `Bytes`, `String`, `Map`, `Set`), a heap
 record or a heap enum. -/
 partial def heapTyE (t : Ty) : ElabM Bool := do
@@ -3132,14 +3188,20 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.isExtern && !d.isPure && !d.ensures.isEmpty then
     throwAt (d.ensures.headD default).pos
       s!"`ensures` on `extern fun {d.name}`: nothing could justify it (only `requires` is allowed on an extern)"
-  -- SPEC-v3 §1.3: an enum from an extern would need its result checked (not built)
-  if d.isExtern && (params.any (tyHasAdt ·.ty) || (retAnn.any tyHasAdt)) then
+  -- SPEC-v3 §1.3: an enum at an extern boundary would need its tags validated (not built)
+  let datasNow := (← get).datas
+  if d.isExtern && (params.any (fun q => tyHasEnum datasNow q.ty) || (retAnn.any (tyHasEnum datasNow))) then
     throwAt d.pos "not implemented yet: enums, Option and Result at an extern boundary (their tags are validated there, SPEC-v3 §1.3)"
-  -- SPEC-v3 §1.2: a value class from an extern would need its invariant checked on return
+  -- SPEC-v3 §1.2: a value class returned from an extern (or written through `&mut`) would need
+  -- its invariant checked on return
   if d.isExtern then
     if let some r := retAnn then
-      unless (← hostValuePaths d.pos (.ident d.pos "result") r).isEmpty do
+      if ← tyHasValueReq d.pos r then
         throwAt d.pos "not implemented yet: a value class with `requires` in the result of an extern (its invariant is checked on return, SPEC-v3 §1.2)"
+    for q in params do
+      if q.mode == .refMut then
+        if ← tyHasValueReq q.pos q.ty then
+          throwAt q.pos s!"not implemented yet: a value class with `requires` in `&mut` parameter `{q.name}` of an extern (its invariant is checked on return, SPEC-v3 §1.2)"
   let tparams := tvs
   if let some r := retAnn then
     if ((← get).sigs.get? d.name).isNone then
@@ -4437,8 +4499,16 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | _ => acc) [] body
   if let some c := caps.find? (fun c => shared.contains c.name) then
     throwAt p s!"`{Tasks.display c.name}` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"
+  let mut capHeaps : List (Tasks.Capture × Bool) := []
   for c in caps do
-    if (← heapTyE c.ty) && c.mode == .refMut && !(← taskLoanOk c.ty) then
+    capHeaps := capHeaps ++ [(c, ← heapTyE c.ty)]
+  let isHeap := isHeapTyElab (← get).datas
+  for (c, cHeap) in capHeaps do
+    if cHeap && c.mode != .own && Moves.movedByVal isHeap c.name body then
+      let x := Tasks.display c.name
+      let how := if c.mode == .refMut then "a `&mut` capture" else "a borrowed capture"
+      throwAt p s!"cannot move `{x}` out of {how} in this task"
+    if cHeap && c.mode == .refMut && !(← taskLoanOk c.ty) then
       throwAt p s!"not implemented yet: a task that changes the heap value `{Tasks.display c.name}` of its parent (a task may change a flat buffer or a record of such buffers)"
   let k := (← get).taskNext
   let base := if f0.fname.isEmpty then "task" else f0.fname
@@ -5386,16 +5456,22 @@ partial def elabLambda (lp : Pos) (ps? : Option (List (Pos × String))) (body : 
     | .ok c => pure (c.filter fun c => !locals.any (·.1 == c.name))
     | .error m => throwAt lp m
   -- an owned heap value read as a value inside is moved into the lambda: captured by value,
-  -- which makes the lambda `once` (§3.5)
-  let ownVars := foldExpr (fun acc x => match x with
-    | .var t n .own => (n, t) :: acc
-    | _ => acc) [] e
-  let mut moved : List String := []
-  for (n, t) in ownVars do
-    if ← heapTyE t then moved := n :: moved
+  -- which makes the lambda `once` (§3.5); a capture that stays borrowed (`&mut` or `&`)
+  -- cannot be moved out of (doing so would alias the outer slot and cause a double-free)
+  let mut capHeaps : List (Tasks.Capture × Bool) := []
+  for c in caps do
+    capHeaps := capHeaps ++ [(c, ← heapTyE c.ty)]
+  let isHeap := isHeapTyElab (← get).datas
+  let moved := capHeaps.filterMap fun (c, cHeap) =>
+    if cHeap && Moves.movedByVal isHeap c.name e then some c.name else none
   let caps := caps.map fun c =>
     if moved.contains c.name && c.binder == .own && c.mode != .refMut then { c with mode := .own }
     else c
+  for c in caps do
+    if c.mode != .own && moved.contains c.name then
+      let x := Tasks.display c.name
+      let how := if c.mode == .refMut then "a `&mut` capture" else "a borrowed capture"
+      throwAt lp s!"cannot move `{x}` out of {how} in this lambda; write `{x}.share()` for a second reference"
   -- a stored function (SPEC-v3 §3.5 P6) outlives the scope it is made in: its captures are
   -- copies held in its environment (a variant of `Fn<sig>`), so every capture is by value
   let caps ← match stored with
@@ -5517,9 +5593,43 @@ partial def elabStoredCall (p : Pos) (fe : Syntax.Expr) (t : Ty) (args : List Sy
   expectTy p exp r
   withOverlapChecks r p apply cargs
 
-/-- The value classes with `requires` inside a value of type `t` (written `e`), outermost
-first (SPEC-v3 §1.2): each class's name and its field's place (`e.f.v`), what an export
-checks on the values the host passes. -/
+/-- Does `t` contain any value class with `requires` anywhere? Exhaustive over `Core.Ty`.
+Used to check `extern` return values and `&mut` out-parameters (SPEC-v3 §1.2). -/
+partial def tyHasValueReq (p : Pos) (t : Ty) (seen : List String := []) : ElabM Bool := do
+  match t with
+  | .record rn =>
+    if seen.contains rn || (← capModelOf? rn).isSome then return false
+    let some (.data sd) ← findDecl? rn | return false
+    if sd.isValue && !sd.requires.isEmpty then return true
+    let dd ← getData p rn
+    for f in dd.fields do
+      if ← tyHasValueReq p f.ty (rn :: seen) then return true
+    pure false
+  | .array et _ | .slice et | .buf et => tyHasValueReq p et seen
+  | .tuple ts =>
+    for et in ts do
+      if ← tyHasValueReq p et seen then return true
+    pure false
+  | .adt n ts =>
+    if seen.contains n then return false
+    let datas := (← get).datas
+    if let some d := RecordEnv.genericRecord? datas t then
+      for f in d.fields do
+        if ← tyHasValueReq p f.ty (n :: seen) then return true
+    else if let some d := RecordEnv.enumDef? datas t then
+      for vd in d.variants do
+        for f in vd.fields do
+          if ← tyHasValueReq p f.ty (n :: seen) then return true
+    for et in ts do
+      if ← tyHasValueReq p et (n :: seen) then return true
+    pure false
+  | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr =>
+    pure false
+
+/-- The value classes with `requires` directly reachable through record fields of `e : t`,
+outermost first (SPEC-v3 §1.2). Value classes nested inside containers (`Buf`, `Slice`,
+`Array`, `Option`/`Result`/enums, tuples) are validated at runtime in `Flow.Lower.checkHostValue`
+(trapping `boundary`), so they return `[]` here. Exhaustive over `Core.Ty`. -/
 partial def hostValuePaths (p : Pos) (e : Syntax.Expr) (t : Ty) :
     ElabM (List (String × Syntax.Expr)) := do
   match t with
@@ -5531,21 +5641,15 @@ partial def hostValuePaths (p : Pos) (e : Syntax.Expr) (t : Ty) :
         [(rn, Syntax.Expr.field p e ((dd.fields.headD default).name))] else []
     let inner ← dd.fields.flatMapM fun f => hostValuePaths p (.field p e f.name) f.ty
     pure (here ++ inner)
-  | .array et _ | .adt _ [et] =>
-    unless (← hostValuePaths p e et).isEmpty do
-      throwAt p s!"not implemented yet: a value class with `requires` inside {t} at an export boundary (SPEC-v3 §1.2)"
+  | .adt _ _ =>
+    -- Instantiated generic records (`Wrap<U8>`) are `Ty.adt` until Mono (issue #76).
+    -- Generic/concrete enums are validated in `Flow.Lower.checkHostValue` under each tag.
+    if let some dd := RecordEnv.genericRecord? (← get).datas t then
+      dd.fields.flatMapM fun f => hostValuePaths p (.field p e f.name) f.ty
+    else pure []
+  | .array _ _ | .slice _ | .buf _ | .tuple _ => pure []
+  | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr =>
     pure []
-  | .adt n ts =>
-    if let some d := RecordEnv.enumDef? (← get).datas t then
-      for vd in d.variants do
-        for f in vd.fields do
-          unless (← hostValuePaths p e f.ty).isEmpty do
-            throwAt p s!"not implemented yet: a value class with `requires` inside {n} at an export boundary (SPEC-v3 §1.2)"
-    for et in ts do
-      unless (← hostValuePaths p e et).isEmpty do
-        throwAt p s!"not implemented yet: a value class with `requires` inside {t} at an export boundary (SPEC-v3 §1.2)"
-    pure []
-  | _ => pure []
 
 /-- A call or construction that leaves out arguments with defaults (SPEC-v3 §1.2). The
 written arguments are evaluated in the order they are written (by-value ones into

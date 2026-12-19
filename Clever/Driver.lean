@@ -885,7 +885,7 @@ def lowerStage (core : Core.Program) (t : Target) (optimize : Bool := true)
   let opts := if t == .w32 then { opts with inlineCap := some 60, off := "inline" :: opts.off } else opts
   let (m, notes) ← Flow.Lower.lowerProgramWith core
     (enabled && (t == .c || t == .wasm) && opts.on "expand") (t == .wasm) enabled (if enabled then proven else [])
-    opts.debugLines
+    opts.debugLines opts.optNotes
   pure { module := m, notes, target := t, enabled, wasmLike, opts }
 
 /-- `buildFlow` after the optimizer: the scheduler, `Legalize`, cleanup and tail calls. -/

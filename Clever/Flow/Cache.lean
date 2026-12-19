@@ -203,7 +203,7 @@ def replay (p : Prep) (byName : Std.HashMap String Func) (sites : Array Site) (f
   let own := localSites f
   let d : D (Func × Array Site) := do
     let magic ← str bytes
-    unless magic == "CFC1" do throw "bad magic"
+    unless magic == "CFC2" do throw "bad magic"
     let nOwn ← nat bytes
     unless nOwn == own.size do throw "own sites differ"
     let nNew ← nat bytes
@@ -245,7 +245,7 @@ def replay (p : Prep) (byName : Std.HashMap String Func) (sites : Array Site) (f
 def entryFresh (bytes : ByteArray) : Option Nat :=
   let d : D Nat := do
     let magic ← str bytes
-    unless magic == "CFC1" do throw "bad magic"
+    unless magic == "CFC2" do throw "bad magic"
     let _ ← nat bytes
     nat bytes
   match d.run 0 with
@@ -268,7 +268,7 @@ def entryOf (byName : Std.HashMap String Func) (sites : Array Site) (f g : Func)
     for (a, k) in (localSites h).zipIdx do
       let t := reprStr (sites[a]?.getD {})
       unless srcs.contains t do srcs := srcs.insert t (.cone h.name k)
-  let mut b := pushStr .empty "CFC1"
+  let mut b := pushStr .empty "CFC2"
   b := pushNat b own.size
   b := pushNat b fresh.size
   for (s, j) in fresh.zipIdx do
@@ -323,9 +323,7 @@ against the module's own site table, and then placed in module order by replayin
 entries — the same replay as a cache hit, so the module is the one the sequential optimizer
 makes (`optimizeFunc` reads only the sites its inputs reference, which are all in the
 original table, and appends after whatever table it is given). A function whose result has
-no entry is optimized again, in order, exactly as `optimizeFull` does. The linear engine's
-`kept` log of a parallel function numbers appended sites from the original table's end (the
-log is only read by the trust report, which this path does not make). -/
+no entry is optimized again, in order, exactly as `optimizeFull` does. -/
 def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : Bool := true) :
     Except String (Module × List Elision × Optimize.LinearLog × Stats × Array (String × ByteArray)) := do
   let m := p.m
@@ -378,6 +376,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
       | none => st := { st with hits := st.hits + 1 }
       | some miss =>
         let ((_, e), l) := miss.res
+        let (e, l) := Optimize.shiftLogs orig.size (bases[i]! - orig.size) e l
         els := els ++ e.toArray
         lg := { kept := lg.kept ++ l.kept, errors := lg.errors ++ l.errors,
                 always := lg.always ++ l.always, tv := lg.tv ++ l.tv }
@@ -421,6 +420,7 @@ def optimizeCached (p : Prep) (hits : Std.HashMap String ByteArray) (parallel : 
         match placed with
         | some (g, fresh, miss, bytes) =>
           let ((_, e), l) := miss.res
+          let (e, l) := Optimize.shiftLogs m.sites.size (sites.size - m.sites.size) e l
           out := out.push g
           sites := sites ++ fresh
           els := els ++ e.toArray

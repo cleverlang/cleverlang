@@ -121,6 +121,55 @@ partial def movesRecv (env : Ty → Bool) (r : String) : Expr → Bool
   | e => movesE env r e
 end
 
+mutual
+/-- Does evaluating `e` move variable `r` by value (as `.var t r .own`, excluding `share()`
+and excluding in-place scalar field or `when`-scrutinee reads)? Used to validate lambda and
+`spawn` captures so a heap variable cannot be moved out of a `&mut` or `&` capture. -/
+partial def movedByVal (env : Ty → Bool) (r : String) : Expr → Bool
+  | .var t n .own => env t && n == r
+  | .sliceOp _ _ _ ps as _ => ps.any (movedByValP env r) || as.any (movedByVal env r)
+  | .field ft a .. | .variantField ft a .. =>
+    if env ft then movedByVal env r a else movedByValRecv env r a
+  | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => movedByVal env r a
+  | .binary _ _ _ a b | .index _ _ a b _ => movedByVal env r a || movedByVal env r b
+  | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as =>
+    as.any (movedByVal env r)
+  | .call _ _ _ args => args.any fun
+    | .val e | .refTemp e => movedByVal env r e
+    | .ref p | .refMut p => movedByValP env r p
+  | .ite _ c a b => movedByVal env r c || movedByVal env r a || movedByVal env r b
+  | .block _ ss res => ss.any (movedByValS env r) || movedByVal env r res
+  | .ofPlace _ p => movedByValP env r p
+  | .construct _ _ as => as.any (movedByVal env r)
+  | .cases _ sc arms d =>
+    movedByValRecv env r sc || arms.any (movedByVal env r ·.body) || d.any (movedByVal env r)
+  | .lit .. | .boolLit .. | .unit _ | .var _ _ .ref | .var _ _ .refMut
+  | .const .. | .unreachable _ | .unwrapFail .. => false
+
+partial def movedByValP (env : Ty → Bool) (r : String) : Place → Bool
+  | .var .. | .const .. => false
+  | .index _ _ b i _ => movedByValP env r b || movedByVal env r i
+  | .field _ b .. | .variantField _ b _ _ => movedByValP env r b
+  | .sub _ _ b o n _ | .records _ _ b o n _ =>
+    movedByValP env r b || movedByVal env r o || movedByVal env r n
+
+partial def movedByValS (env : Ty → Bool) (r : String) : Stmt → Bool
+  | .let _ _ _ _ e | .letTuple _ _ e | .ret _ e | .expr _ e => movedByVal env r e
+  | .assign _ p v => movedByValP env r p || movedByVal env r v
+  | .forRange _ _ _ lo hi body =>
+    movedByVal env r lo || movedByVal env r hi || body.any (movedByValS env r)
+  | .forChunks _ _ _ srcs body =>
+    srcs.any (fun s => movedByValP env r s.src) || body.any (movedByValS env r)
+  | .while _ c m body =>
+    movedByVal env r c || m.any (movedByVal env r) || body.any (movedByValS env r)
+  | .brk _ => false
+
+partial def movedByValRecv (env : Ty → Bool) (r : String) : Expr → Bool
+  | .var .. => false
+  | .field _ a .. | .variantField _ a _ _ => movedByValRecv env r a
+  | e => movedByVal env r e
+end
+
 /-- Writes, moves or shares `r` (anything that may change or free its block). -/
 def touchesE (env : Ty → Bool) (r : String) (e : Expr) : Bool :=
   Ownership.writesE r e || movesE env r e
@@ -412,6 +461,32 @@ partial def loop (p : Pos) (body : MM Unit) : MM Unit := do
     err p "move analysis did not converge on loop (too many chained moves across iterations)"
   modify fun s => { s with cur := join inS exits, brks := outer }
 
+/-- A `while (cond) { body }` loop always evaluates `cond` at least once; when `cond` is false
+control exits with the post-condition state (including any moves performed by `cond`), without
+running `body` (issue #75). -/
+partial def whileLoop (p : Pos) (cond : MM Unit) (body : MM Unit) : MM Unit := do
+  let outer := (← get).brks
+  let mut inS := (← get).cur
+  let mut exits : State := none
+  let mut converged := false
+  for _ in [0:64] do
+    modify fun s => { s with cur := inS, brks := none }
+    let afterC ← withReader ({ · with inLoop := true }) do
+      cond
+      let afterC := (← get).cur
+      body
+      pure afterC
+    let st ← get
+    exits := join exits (join afterC st.brks)
+    let next := join inS st.cur
+    if next == inS then
+      converged := true
+      break
+    inS := next
+  unless converged do
+    err p "move analysis did not converge on loop (too many chained moves across iterations)"
+  modify fun s => { s with cur := exits, brks := outer }
+
 partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
   let q := pick s.pos p
   match s with
@@ -439,8 +514,7 @@ partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
     expr q hi
     loop q (body.forM (stmt q))
   | .while _ c m body => do
-    loop q do
-      expr q c
+    whileLoop q (expr q c) do
       if let some m := m then expr q m
       body.forM (stmt q)
   | .forChunks _ _ _ srcs body => do

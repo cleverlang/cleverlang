@@ -141,6 +141,7 @@ def encodeFuncInto (site : Nat → Nat) (prim : Prim → String) (b : ByteArray)
   let b := pushOpt b f.hw pushStr
   let b := pushIds b f.readOnly
   let b := pushIds b f.aliased
+  let b := pushIds b f.secretParams
   let b := pushList b f.extents fun b (id, len, stride) =>
     pushNat (pushOp (pushNat b id) len) stride
   let b := pushList b f.loadBounds fun b (id, hi) => pushNat (pushNat b id) hi
@@ -313,6 +314,7 @@ def func (site : Nat → Option Nat) (prims : Std.HashMap String Prim) : D Func 
   let hw ← opt bytes (str bytes)
   let readOnly ← ids bytes
   let aliased ← ids bytes
+  let secretParams ← ids bytes
   let extents ← list bytes do
     let id ← nat bytes
     let len ← op bytes
@@ -326,7 +328,7 @@ def func (site : Nat → Option Nat) (prims : Std.HashMap String Prim) : D Func 
   let alwaysInline ← bool bytes
   let musttail ← bool bytes
   let preserveNone ← bool bytes
-  return { name, params, results, locals, body, export_, sret, hw, readOnly, aliased, extents, loadBounds,
+  return { name, params, results, locals, body, export_, sret, hw, readOnly, aliased, secretParams, extents, loadBounds,
            inline_, noinline, cold, alwaysInline, musttail, preserveNone }
 
 end

@@ -430,6 +430,10 @@ structure Func where
   /-- Exclusive unsigned upper bounds for specific typed loads. Never
   attach to the unchecked load that validates a foreign input. -/
   loadBounds : List (LocalId × Nat) := []
+  /-- Parameters that carry secret data (used by `Legalize.checkExportBools` so only
+  `Secret<Bool>` parameters skip boundary branches on Wasm, not public `Bool` parameters
+  of functions that also take another `Secret` parameter; issue #78). -/
+  secretParams : List LocalId := []
   /-- `inline fun` (v1 §4.7): the optimized pipeline replaces every call by the body. -/
   inline_ : Bool := false
   /-- Never inlined: a backend calls this function by name (the lane body of a GPU warp

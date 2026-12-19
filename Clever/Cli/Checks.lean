@@ -118,6 +118,65 @@ def cmdChecks (file : String) (target : Option String) (fn : Option String)
     IO.println s!"total: {rows.length} sites, static cost {fmtNat (rows.foldl (· + ·.cost) 0)} Flow instructions"
   return 0
 
+/-- JSONL v1. Traps use the actual Flow site number (including inlined copies).
+Other decisions have stable, qualified site names; they are not Flow traps. -/
+private def note (h : IO.FS.Handle) (func : String) (site : Json)
+    (kind status reason : String) : IO Unit :=
+  h.putStrLn (Json.mkObj [("v", Json.num 1), ("func", Json.str func), ("site", site),
+    ("kind", Json.str kind), ("status", Json.str status), ("reason", Json.str reason)]).compress
+
+/-- Write decisions from this exact build, not a second compilation with default flags.
+All non-bounds traps contribute to the no-abort analysis. A surviving check is not
+necessarily a failure: only a known failing guard or a failed obligation gets `failed`. -/
+def writeOptNotes (path : String) (core : Core.Program) (b : Driver.Built)
+    (optimize : Bool) (opts : Flow.Optimize.Options) : IO Unit := do
+  let m := b.module
+  let h ← IO.FS.Handle.mk path .write
+  let trap (fn : String) (k : Nat) (r : Flow.TrapReason) (status why : String) : IO Unit := do
+    let info := m.sites[k]?.getD {}
+    let pos := if info.pos.line == 0 then "" else s!" at {info.pos.line}:{info.pos.col}"
+    let what := if info.text.isEmpty then "" else s!" `{info.text}`"
+    let via := if info.inlinedAt.isEmpty then "" else s!" via {", ".intercalate info.inlinedAt.reverse}"
+    note h fn (.num k) (if r == .outOfBounds then "bounds" else "noabort") status
+      s!"{Flow.Checks.kindName r}{what}{pos}{via}: {why}"
+  for e in b.elisions do
+    let why := if e.by_ == "range" then "interval analysis rules out failure" else e.by_
+    trap e.func e.site e.reason "proved" why
+  let kept := b.linear.kept.foldl (fun t (fn, k, why) => t.insert (fn, k) why)
+    ({} : Std.HashMap (String × Nat) Flow.Linear.Kept)
+  let always := Std.HashSet.ofList b.linear.always
+  let rejected := b.linear.tv.foldl (fun t v =>
+    if v.ok && v.inlining then t else t.insert v.func (if v.inlining then v.why else v.inlWhy))
+    ({} : Std.HashMap String String)
+  for f in m.funcs do
+    for (k, r, cond) in Flow.Checks.guards f.body do
+      let failed := always.contains (f.name, k)
+      let why := if failed then "always traps when reached"
+        else if let some why := rejected[f.name]? then s!"translation validation rejected optimization: {why}"
+        else if let some kp := kept[(f.name, k)]? then kp.explain
+        else if r == .boundary then "untrusted host value must be validated"
+        else if !optimize then "optimization disabled"
+        else if cond.isNone then "explicit trap, not a removable guard"
+        else if !opts.linear || !opts.on "linear" then "linear analysis disabled"
+        else "no proof for this runtime guard"
+      trap f.name k r (if failed then "failed" else "kept") why
+    -- Match the C printer, including reassigned @musttail parameters.
+    let aliased := Backend.C.aliasedParams f
+    for id in f.params do
+      let some p := f.findLocal? id | continue
+      unless p.ty == .ptr do continue
+      let shared := aliased.contains id
+      let why := if f.aliased.contains id then "storage may be shared; omit restrict"
+        else if shared then "tail call reassigns pointer; omit restrict"
+        else "ownership permits restrict; host callers must respect the no-alias contract"
+      note h f.name (.str s!"param:{id}") "alias" (if shared then "kept" else "proved") s!"{p.name}: {why}"
+  for ((fn, pos, known, why), i) in b.notes.cow.zipIdx do
+    note h fn (.str s!"cow:{pos.line}:{pos.col}:{i}") "cow" (if known then "proved" else "kept") why
+  for v in Flow.NoAbort.verdicts core m do
+    note h v.func (.str (if v.strict then "@noabort(strict)" else "@noabort")) "noabort"
+      (if v.ok then "proved" else "failed") v.line
+  h.flush
+
 /-- The value of option `name` and the remaining arguments. -/
 def takeOpt (name : String) : List String → Option String × List String
   | a :: v :: rest =>

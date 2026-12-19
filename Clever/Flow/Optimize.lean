@@ -417,7 +417,7 @@ structure Facts where
   /-- Why a comparison result was folded to a constant: `range` or the origins of facts. -/
   why : Std.HashMap LocalId String := {}
   /-- Trap sites removed so far in this function (`Elision.func` is filled in later). -/
-  log : Array (TrapReason × String) := #[]
+  log : Array (Nat × TrapReason × String) := #[]
   /-- Trap sites whose guard folded to "always traps": the check fails whenever execution
   reaches it (reported as a warning, SPEC-v1 §12.1). -/
   always : Array Nat := #[]
@@ -707,11 +707,11 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
       if let .imm _ n := c then
         -- a guard whose condition is known false is a removed check: log it (§6.4, §12)
         if n == 0 then
-          if let ([.trap r _], []) := (t, e) then
+          if let ([.trap r k], []) := (t, e) then
             let just := match c0 with
               | .local id => (s.why.get? id).getD "range"
               | _ => "range"
-            set { s with log := s.log.push (r, just) }
+            set { s with log := s.log.push (k, r, just) }
         else if let ([.trap _ k], []) := (t, e) then
           unless s.inArm do set { s with always := s.always.push k }
         emitted ← foldBody f (if n == 0 then e else t)
@@ -1926,6 +1926,8 @@ structure Options where
   `line$N` (N its source line) for the C printer's `#line`; not an optimizer option, but
   carried with the build options to `Lower` like `seed`. -/
   debugLines : Bool := false
+  /-- Ask lowering to record copy-on-write decisions for the optimization report. -/
+  optNotes : Bool := false
   /-- Run the translation validator on every optimized function (SPEC-v3 §6.12). -/
   validate : Bool := true
   /-- A function the validator rejects is a compile error (tests; `--tv-strict`). -/
@@ -1944,7 +1946,7 @@ def Options.on (o : Options) (p : String) : Bool :=
 sites whose check now always fails (`Facts.always`). -/
 def foldFuncAlways (facts : Facts) (f : Func) : (Func × List Elision) × List Nat :=
   let (body, st) := (foldBody (LocalIx.of f) f.body).run facts
-  (({ f with body }, st.log.toList.map fun (r, by_) => { func := f.name, reason := r, by_ }),
+  (({ f with body }, st.log.toList.map fun (site, reason, by_) => { func := f.name, site, reason, by_ }),
     st.always.toList)
 
 /-- One folding pass over `f`; returns the function and the trap sites it removed. -/
@@ -2018,8 +2020,8 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   -- left; then the ghost `requires` code goes and the folder cleans up after it
   let (f, ll, lg, linSites) := if opts.linear && opts.on "linear" then
       let r := Linear.runFunc f opts.checkElisions
-      (r.func, r.removed.map (fun (_, reason, n) =>
-          ({ func := f.name, reason, by_ := s!"linear ({n} facts, certificate checked)" } : Elision)),
+      (r.func, r.removed.map (fun (site, reason, n) =>
+          ({ func := f.name, site, reason, by_ := s!"linear ({n} facts, certificate checked)" } : Elision)),
         ({ kept := r.kept.map fun (k, kp) => (f.name, k, kp), errors := r.errors } : LinearLog),
         r.removed.map (·.1))
     else (f, [], {}, [])
@@ -2041,17 +2043,24 @@ def optimizeFunc (m : Module) (wasm : Bool) (opts : Options) (sites : Array Site
   let ((f, l4), a4) := foldFunc facts f
   return (((prune f, ls ++ l4), { lg with always := lg.always ++ a4.map (f.name, ·) }), sites)
 
+/-- Rebase reports from independently optimized functions. Cached builds replay
+the instructions directly at their final base, but still need to rebase the logs. -/
+def shiftLogs (base d : Nat) (es : List Elision) (lg : LinearLog) : List Elision × LinearLog :=
+  if d == 0 then (es, lg) else
+  let k (n : Nat) : Nat := if n < base then n else n + d
+  let fn (f : Func) : Func := { f with body := mapSites k f.body }
+  (es.map (fun e => { e with site := k e.site }), { lg with
+    kept := lg.kept.map fun (n, s, why) => (n, k s, why)
+    always := lg.always.map fun (n, s) => (n, k s)
+    tv := lg.tv.map fun v => { v with pair := v.pair.map fun (a, b) => (fn a, fn b) } })
+
 /-- A result of `optimizeFunc` whose appended trap sites (from `base` up) move up by `d`. -/
 def shiftSites (base d : Nat) (r : (Func × List Elision) × LinearLog) :
     (Func × List Elision) × LinearLog :=
   if d == 0 then r else
-  let k (n : Nat) : Nat := if n < base then n else n + d
-  let fn (f : Func) : Func := { f with body := mapSites k f.body }
   let ((f, es), lg) := r
-  ((fn f, es), { lg with
-    kept := lg.kept.map fun (n, s, why) => (n, k s, why)
-    always := lg.always.map fun (n, s) => (n, k s)
-    tv := lg.tv.map fun v => { v with pair := v.pair.map fun (a, b) => (fn a, fn b) } })
+  let (es, lg) := shiftLogs base d es lg
+  (({ f with body := mapSites (fun n => if n < base then n else n + d) f.body }, es), lg)
 
 /-- `optimize` with the elision log (SPEC-v1 §12): every trap site the optimizer removed,
 with the function it was in and the justification. -/

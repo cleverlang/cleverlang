@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import Clever.Par
 import Clever.Core.Core
+import Clever.Core.Strings
 import Clever.Core.ParOutline
 import Clever.Core.Walk
 import Clever.Flow.IR
@@ -199,6 +200,8 @@ structure Ctx where
   /-- Copy-on-write facts are used (the optimized pipeline, not a `suspend` function): a
   write to a `Buf` place another write already made unique skips the check (below). -/
   cowOn : Bool := false
+  /-- Record decisions only when the caller requested `--opt-notes`. -/
+  optNotes : Bool := false
   /-- The copy-on-write summary of every function (`cowSummaries`). -/
   cowSums : Std.HashMap String CowSum := {}
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
@@ -302,6 +305,7 @@ structure St where
   vcFields : Std.HashMap String Operand := {}
   /-- The `Buf` places whose block is unique or empty here (copy-on-write facts). -/
   cowFacts : List CowKey := []
+  cowNotes : Array (String × Pos × Bool × String) := #[]
 
 abbrev M := ReaderT Ctx (StateT St (Except String))
 
@@ -345,11 +349,20 @@ def cowKill (k : CowKill) : M Unit :=
   modify fun s => { s with cowFacts := s.cowFacts.filter (!k.hits ·) }
 
 /-- Is the block of place `key` known to be unique (or empty)? -/
-def cowKnown (key : Option CowKey) : M Bool := do
-  let some key := key | return false
-  unless (← read).cowOn do return false
-  if (← get).ghost then return false
-  return (← get).cowFacts.contains key
+def cowKnown (key : Option CowKey) (parallelSource : Bool := false) : M Bool := do
+  let ctx ← read
+  let st ← get
+  if st.ghost then return false
+  let known := parallelSource || (ctx.cowOn && key.any st.cowFacts.contains)
+  if ctx.optNotes then
+    let place := key.map (".".intercalate ·) |>.getD "indexed buffer"
+    let why := if parallelSource then "made unique before parallel region"
+      else if known then "already unique or empty; no intervening share or replacement"
+      else if !ctx.cowOn then "uniqueness analysis disabled"
+      else if key.isNone then "no stable variable or record field path"
+      else "no surviving uniqueness fact; check reference count before writing"
+    set { st with cowNotes := st.cowNotes.push (ctx.fname, st.here.1, known, s!"{place}: {why}") }
+  return known
 
 /-- The block of place `key` was just made unique (or is empty): a fact, unless an
 enclosing statement may kill it. -/
@@ -1243,7 +1256,11 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
     let ks := cowS look {} s
     est := est.filter (!ks.hits ·)
     if cowRetS s then cap := some ((cap.getD est).filter est.contains)
-    est := est ++ (cowAdds look s).filter (!ks.hits ·)
+    -- Two calls may establish the same fact. Keep each exact path once, not once
+    -- per call-graph path (exponential on diamonds). Unlike kills, a prefix is
+    -- not enough: uniqueness of a buffer says nothing about nested buffers.
+    for key in cowAdds look s do
+      unless ks.hits key || est.contains key do est := key :: est
   let kr := cowE look {} r
   est := est.filter (!kr.hits ·)
   if cowRetE r then cap := some ((cap.getD est).filter est.contains)
@@ -1443,15 +1460,47 @@ a checking/state-preserving wrapper so `Optimize` and translation validation kno
 def isMmioExtern (f : Core.Func) : Bool :=
   f.isExtern && f.name.startsWith "clever_mmio_"
 
-/-- How a call of `f` is emitted. A function with `requires` clauses is called through its
-checking wrapper, which is a Flow function even for an `extern` (v1 §6.3). -/
-def callKind (f : Core.Func) : CallKind :=
-  if f.isExtern && f.requires.isEmpty && !isMmioExtern f then .extern else .direct
+/-- Pre-erasure parameter type of `f`'s `i`-th parameter (preserves `Ty.str`, SPEC-v3 §2.2). -/
+def hostParamTy (f : Core.Func) (i : Nat) (q : Core.Param) : Ty :=
+  (f.hostSig.bind fun (ps, _) => ps[i]?).getD q.ty
 
-/-- The Flow function a call of `f` goes to: `f`, or for an `extern` with `requires` its
-checking wrapper `f$checked` (the import itself keeps the name `f`). -/
-def callTarget (f : Core.Func) : String :=
-  if f.isExtern && (!f.requires.isEmpty || isMmioExtern f) then f.name ++ "$checked" else f.name
+/-- Pre-erasure return type of `f` (preserves `Ty.str`, SPEC-v3 §2.2). -/
+def hostRetTy (f : Core.Func) : Ty :=
+  (f.hostSig.map (·.2)).getD f.ret
+
+/-- Does `t` contain any `Bool` byte, `String` UTF-8 invariant, enum, or value-class that must
+be validated when received back from an `extern fun` (return value or `&mut` out-parameter,
+issues #77, #79)? Exhaustive over `Core.Ty`. -/
+partial def externTypeNeedsCheck (env : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
+  match t with
+  | .bool | .adt .. | .str => true
+  | .record r =>
+    if seen.contains r then false
+    else match env.find? r with
+      | some d => d.fields.any fun f => externTypeNeedsCheck env f.ty (r :: seen)
+      | none => false
+  | .array e _ | .slice e | .buf e => externTypeNeedsCheck env e seen
+  | .tuple ts => ts.any fun x => externTypeNeedsCheck env x seen
+  | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .rawPtr => false
+
+/-- Does `extern fun f` need a `$checked` wrapper to validate its aggregate/heap return value
+or `&mut` out-parameters (e.g. `Record(Bool)`, `Buf<Bool>`, `String`, `&mut Bool`, `&mut String`,
+issues #77, #79)? -/
+def externNeedsCheck (env : RecordEnv) (f : Core.Func) : Bool :=
+  f.isExtern && !f.name.startsWith "clv$" &&
+  (( (f.ret.isAggregate || f.ret.isHeap) && externTypeNeedsCheck env (hostRetTy f) ) ||
+   f.params.zipIdx.any fun (q, i) => q.mode == .refMut && externTypeNeedsCheck env (hostParamTy f i q))
+
+/-- How a call of `f` is emitted. A function with `requires` clauses (or an extern whose
+return/`&mut` out-params need boundary validation) is called through its checking wrapper,
+which is a Flow function even for an `extern` (v1 §6.3). -/
+def callKind (env : RecordEnv) (f : Core.Func) : CallKind :=
+  if f.isExtern && f.requires.isEmpty && !isMmioExtern f && !externNeedsCheck env f then .extern else .direct
+
+/-- The Flow function a call of `f` goes to: `f`, or for an `extern` with `requires`/MMIO/
+boundary checks its checking wrapper `f$checked` (the import itself keeps the name `f`). -/
+def callTarget (env : RecordEnv) (f : Core.Func) : String :=
+  if f.isExtern && (!f.requires.isEmpty || isMmioExtern f || externNeedsCheck env f) then f.name ++ "$checked" else f.name
 
 /-- The Flow operation of a Core operator usable in an assumption's side: the arithmetic,
 bitwise and shift operators, checked or not, as the operation without a check. A proven
@@ -2084,7 +2133,7 @@ partial def callMulti (ts : List Ty) (callee : String) (args : List Core.CallArg
   let (ops, post) ← callArgs (f.params.zip args)
   let ds ← ts.mapM fun t => do fresh (← vtyOf t) "call"
   let aops ← ensuresOps f ops post
-  emit (.call (callKind f) ds (callTarget f) ops)
+  emit (.call (callKind (← read).env f) ds (callTarget (← read).env f) ops)
   post.forM emit
   assumeEnsures f aops (ds.map Operand.local)
   pure (ds.map Operand.local)
@@ -2149,10 +2198,12 @@ partial def slicePlace (p : Core.Place) (write : Bool := false) : M (Addr × Ope
       let h ← cellHandle cell
       -- (the optimized pipeline: not when an earlier write made it unique, `cowFacts`)
       let key := cowChainP p
-      let h ← if write && !(← read).parUniqueBufs && !(← cowKnown key) then do
-          let h' ← uniqueH cell h (← lenOf h) et
-          cowAdd key
-          pure h'
+      let h ← if write then do
+          if ← cowKnown key (← read).parUniqueBufs then pure h
+          else
+            let h' ← uniqueH cell h (← lenOf h) et
+            cowAdd key
+            pure h'
         else pure h
       let len ← lenOf h
       assumeStableLen p len
@@ -2932,26 +2983,28 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
     pure crossed
   else pure ops
   if (← read).recGroup.contains callee && !f.decreases.isEmpty then recCheck f ops
-  let kind := callKind f
+  let env := (← read).env
+  let kind := callKind env f
+  let tgt := callTarget env f
   let aops ← ensuresOps f ops post
   if t.isAggregate then
     let p ← match dst with
       | some d => materialize d
       | none => allocaTy t "ret"
-    emit (.call kind [] (callTarget f) (p :: ops))
+    emit (.call kind [] tgt (p :: ops))
     post.forM emit
     cowAfterCall callee args
     assumeEnsures f aops []
     pure (some p)
   else if t.isUnit then
-    emit (.call kind [] (callTarget f) ops)
+    emit (.call kind [] tgt ops)
     post.forM emit
     cowAfterCall callee args
     assumeEnsures f aops []
     pure none
   else
     let d ← fresh (← vtyOf t) "call"
-    emit (.call kind [d] (callTarget f) ops)
+    emit (.call kind [d] tgt ops)
     post.forM emit
     cowAfterCall callee args
     assumeEnsures f aops [.local d]
@@ -3505,39 +3558,142 @@ def negated (c : Core.Expr) : M Operand := do
     emit (.not d .w1 v)
     pure (.local d)
 
-/-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.3)? It
-does for every enum inside it (its tag), and, inside an enum's payload (`inAdt`), for every
-`Bool` (its byte). `Bool`s outside enums are not checked (v0, unchanged). -/
-partial def hostChecks (env : RecordEnv) (inAdt : Bool) : Ty → Bool
-  | .adt .. => true
-  | .bool => inAdt
-  | .record r => match env.find? r with
-    | some d => d.fields.any (hostChecks env inAdt ·.ty)
+/-- Any secret label in `l`. -/
+partial def labelsSecret : Core.Labels → Bool
+  | .leaf s => s
+  | .elems e => labelsSecret e
+  | .tuple ls => ls.any labelsSecret
+
+/-- A type whose declaration labels some part secret: a record with a `Secret<..>` field, at
+any depth, or an array or tuple of one. -/
+partial def tySecret (env : Core.RecordEnv) (seen : List String := []) : Core.Ty → Bool
+  | .record n =>
+    if seen.contains n then false else
+    match env.find? n with
+    | some d => d.fields.any fun f => labelsSecret f.labels || tySecret env (n :: seen) f.ty
     | none => false
-  | .array e _ => hostChecks env inAdt e
+  | .array e _ | .slice e => tySecret env seen e
+  | .tuple ts => ts.any (tySecret env seen)
   | _ => false
 
-/-- Check a value of type `t` at `a` received from the host (SPEC-v3 §1.3): every enum tag in
-it is a declared discriminant and every `Bool` byte inside an enum is 0 or 1; otherwise trap
-`boundary`. The payload of a variant is checked only under its tag; padding is not read. -/
-partial def checkHostValue (inAdt : Bool) (t : Ty) (a : Addr) : M Unit := do
-  let env := (← read).env
-  unless hostChecks env inAdt t do return
+/-- Does `r` have a generated value-class invariant checker `r$ok` (SPEC-v3 §1.2)? -/
+def vcOkFunc? (funcs : Std.HashMap String Core.Func) (r : String) : Option Core.Func :=
+  funcs[r ++ "$ok"]?
+
+/-- Does checking a value of type `t` received from the host emit code (SPEC-v3 §1.2, §1.3, §2.2)?
+Exhaustive over `Core.Ty`: validates every enum tag, every `Bool` byte, every `String` UTF-8
+invariant (`strIsUtf8`), and (when `checkVc` is set, i.e. inside containers/enums not already
+checked by `Elab.hostValuePaths`) every value-class invariant `C$ok`, at any depth inside
+records, arrays, slices, buffers, tuples and enum payloads. -/
+partial def hostChecks (env : RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (checkVc : Bool) : Ty → Bool
+  | .bool | .adt .. | .str => true
+  | .record r =>
+    (checkVc && (vcOkFunc? funcs r).isSome) ||
+    match env.find? r with
+    | some d => d.fields.any (hostChecks env funcs checkVc ·.ty)
+    | none => false
+  | .array e _ | .slice e | .buf e => hostChecks env funcs true e
+  | .tuple ts => ts.any (hostChecks env funcs true)
+  | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .rawPtr => false
+
+mutual
+/-- Validate `len` contiguous elements of type `e` starting at `dataBase` (SPEC-v3 §1.2, §1.3,
+§2.2). When `len == 0` the loop runs zero iterations and never dereferences `dataBase`. -/
+partial def checkHostElements (e : Ty) (dataBase : Addr) (len : Operand) : M Unit := do
+  let ctx ← read
+  unless hostChecks ctx.env ctx.funcs true e do return
+  let esz ← elemSize (Core.Strings.eraseTy e)
+  let idx ← fresh (.bv .w64) "hi" (mutable := true)
+  emit (.mov idx (.imm .w64 0))
+  let exit ← newLabel "hchk_end"
+  let lp ← newLabel "hchk"
+  let (_, body) ← collect do
+    let done ← bin .uge .w64 (.local idx) len "hdone"
+    emit (.brIf done exit)
+    let ea ← indexAddr dataBase (.local idx) esz
+    checkHostValue true e ea
+    let next ← bin .add .w64 (.local idx) (.imm .w64 1) "hnext"
+    emit (.mov idx next)
+    emit (.br lp)
+  emit (.block exit [.loop lp body])
+
+/-- Check a value of type `t` at `a` received from the host (SPEC-v3 §1.2, §1.3, §2.2): every
+enum tag in it is a declared discriminant, every `Bool` byte is 0 or 1, every `String` holds
+valid UTF-8, and (when `checkVc` is set) every value-class invariant `C$ok` holds; otherwise
+trap `boundary`. The payload of a variant is checked only under its tag; padding is not read.
+Exhaustive over `Core.Ty`. -/
+partial def checkHostValue (checkVc : Bool) (t : Ty) (a : Addr) : M Unit := do
+  let ctx ← read
+  let env := ctx.env
+  unless hostChecks env ctx.funcs checkVc t do return
   match t with
   | .bool =>
     let b ← fresh (.bv .w8) "byte"
     emit (.load b .w8 a)
     trapIf (← bin .ugt .w8 (.local b) (.imm .w8 1) "bad") .boundary
+  | .str =>
+    -- SPEC-v3 §2.2 (issue #79): `String` is `value class String(val utf8: Bytes) requires isUtf8(utf8)`.
+    -- `strIsUtf8(b: &Bytes)` takes `(dataPtr, len)` (the `&Bytes` slice ABI).
+    unless ctx.funcs.contains "strIsUtf8" do
+      fail "Lower: `strIsUtf8` missing for String host-boundary validation"
+    let h ← cellHandle a
+    let len ← lenOf h
+    let dataPtr ← materialize { base := h, offset := Heap.offData }
+    let ok ← fresh (.bv .w1) "utf8ok"
+    emit (.call .direct [ok] "strIsUtf8" [dataPtr, len])
+    let bad ← fresh (.bv .w1) "utf8bad"
+    emit (.not bad .w1 (.local ok))
+    trapIf (.local bad) .boundary
   | .record r =>
     let some d := env.find? r | fail s!"unknown record {r}"
-    for (fd, o) in d.fields.zip (Core.fieldOffsets env d) do
-      checkHostValue inAdt fd.ty (addOffset a o)
+    let offs := Core.fieldOffsets env d
+    for (fd, o) in d.fields.zip offs do
+      checkHostValue checkVc fd.ty (addOffset a o)
+    if checkVc then
+      if let some okFn := vcOkFunc? ctx.funcs r then
+        let [fp] := okFn.params | fail s!"Lower: malformed value-class checker {okFn.name}"
+        let fOff := offs.headD 0
+        let fAddr := addOffset a fOff
+        let args ←
+          if fp.ty.isUnit then pure []
+          else if fp.ty.isHeap then
+            let h ← cellHandle fAddr
+            match ← heapBufFns? fp.ty with
+            | some (_, sh) =>
+              let tmp ← allocaTy (.buf .u8) "vcsh"
+              emit (.store .w64 { base := tmp } h)
+              emit (.call .direct [] sh [tmp])
+            | none => emit (.call .direct [] Heap.shareFn [h])
+            pure [h]
+          else if fp.ty.isAggregate then
+            if ← isHeapRec fp.ty then
+              let tmp ← allocaTy fp.ty "vcarg"
+              let sz ← sizeOf fp.ty
+              emit (.memcpy { base := tmp } fAddr sz)
+              shareSlots { base := tmp } fp.ty
+              pure [tmp]
+            else
+              pure [← materialize fAddr]
+          else
+            let some v ← loadTy fp.ty fAddr
+              | fail s!"Lower: cannot load value-class field of {r}"
+            pure [v]
+        let ok ← fresh (.bv .w1) "vcok"
+        emit (.call .direct [ok] okFn.name args)
+        let bad ← fresh (.bv .w1) "vcbad"
+        emit (.not bad .w1 (.local ok))
+        trapIf (.local bad) .boundary
   | .array e n =>
-    let stride := Core.Ty.sizeOf env e
+    let stride := Core.Ty.sizeOf env (Core.Strings.eraseTy e)
     for i in List.range n do
-      checkHostValue inAdt e (addOffset a (i * stride))
-  | .adt .. =>
-    let d ← enumDef t
+      checkHostValue true e (addOffset a (i * stride))
+  | .buf e =>
+    let h ← cellHandle a
+    let len ← lenOf h
+    checkHostElements e { base := h, offset := Heap.offData } len
+  | .adt adtName adtArgs =>
+    let d ← enumDef (Core.Strings.eraseTy t)
     let tw := wOf d.tagWidth
     let tag ← fresh (.bv tw) "tag"
     emit (.load tag tw a)
@@ -3549,17 +3705,34 @@ partial def checkHostValue (inAdt : Bool) (t : Ty) (a : Addr) : M Unit := do
         | some b0 => some <$> bin .and .w1 b0 c "bad"
     trapIf (← need bad) .boundary
     for vd in d.variants do
-      unless vd.fields.any (hostChecks env true ·.ty) do continue
+      -- Preserve pre-erasure `Ty.str` inside `Option<T>` and `Result<T, E>` payloads (issue #79).
+      let fTys := vd.fields.zipIdx.map fun (fd, idx) =>
+        match adtName, vd.name, idx, adtArgs with
+        | "Option", "Some", 0, [oa] => oa
+        | "Result", "Ok", 0, [oa, _] => oa
+        | "Result", "Err", 0, [_, oe] => oe
+        | _, _, _, _ => fd.ty
+      unless fTys.any (hostChecks env ctx.funcs true) do continue
       let isV ← bin .eq tw (.local tag) (.imm tw vd.discr) "is"
       let (_, code) ← collect do
-        for (fd, o) in vd.fields.zip (Core.variantFieldOffsets env d vd) do
-          checkHostValue true fd.ty (addOffset a o)
+        for (fty, o) in fTys.zip (Core.variantFieldOffsets env d vd) do
+          checkHostValue true fty (addOffset a o)
       emit (.ite isV code [])
-  | _ => pure ()
+  | .slice _ | .tuple _ => pure ()
+  | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .rawPtr => pure ()
+end
 
-/-- Does the export `f` check what the host passes (enums inside its parameters)? -/
-def hostChecked (env : RecordEnv) (f : Core.Func) : Bool :=
-  f.isExport && f.params.any fun q => hostChecks env false q.ty
+/-- Does export parameter `q` (with pre-erasure host type `hostTy`) carry enum tags, `Bool`
+bytes, `String` UTF-8 bytes, or container-nested value-class invariants in memory/heap to
+validate on entry? Owned scalar `Bool` parameters travel by value (`.bv .w1`) and are checked
+after widening in `Flow.Legalize.checkExportBools`. -/
+def hostCheckedParam (env : RecordEnv) (funcs : Std.HashMap String Core.Func)
+    (q : Core.Param) (hostTy : Ty := q.ty) : Bool :=
+  hostChecks env funcs false hostTy && (q.mode != .own || q.ty.isAggregate || q.ty.isHeap)
+
+/-- Does the export `f` check what the host passes in memory/heap? -/
+def hostChecked (env : RecordEnv) (funcs : Std.HashMap String Core.Func) (f : Core.Func) : Bool :=
+  f.isExport && f.params.zipIdx.any fun (q, i) => hostCheckedParam env funcs q (hostParamTy f i q)
 
 /-- Does a value of type `t` hold a `Locked<A>` (the record `Locked$A`, SPEC-v3 §10.12)? -/
 partial def holdsLocked (env : RecordEnv) (t : Ty) : Bool :=
@@ -3594,6 +3767,8 @@ structure Notes where
   notUsed : List (String × String) := []
   /-- Every `par(gpu) for` of the module, for `Flow.GpuKernel` (§10.5). -/
   gpuLoops : List GpuLoop := []
+  /-- Function, source position, check elided?, and uniqueness evidence. -/
+  cow : List (String × Pos × Bool × String) := []
   deriving Repr, Inhabited
 
 def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exported : Bool) :
@@ -3607,18 +3782,21 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
                             if ctx.provenInvs.contains (f.name, k) then
                               some (li.pos, li.claim, s!"invariant {f.name}.invariant.{k}")
                             else none }
-  let act : M (List LocalId × List LocalId × List LocalId) := do
+  let act : M (List LocalId × List LocalId × List LocalId × List LocalId) := do
     let mut ps : Array LocalId := #[]
     let mut ro : Array LocalId := #[]
     let mut al : Array LocalId := #[]
+    let mut sp : Array LocalId := #[]
     if sret then ps := ps.push (← fresh .ptr "sret")
     -- the function's own heap scope: its by-value heap parameters (SPEC-v3 §2.3)
     modify fun s => { s with heapScopes := [#[]] }
     for p in f.params do
+      let pSecret := labelsSecret p.labels || tySecret (← read).env [] p.ty
       if p.mode == .own && p.ty.isHeap then
         let id ← fresh .ptr p.name
         bindVar p.name (.mem (← newCell (.local id) p.name p.ty))
         ps := ps.push id
+        if pSecret then sp := sp.push id
         -- another handle may be a share of the same block, whose count both write
         al := al.push id
         continue
@@ -3627,6 +3805,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
         let id ← fresh .ptr p.name
         bindVar p.name (.val (some (.local id)))
         ps := ps.push id
+        if pSecret then sp := sp.push id
         al := al.push id
         continue
       match paramVTys p with
@@ -3636,6 +3815,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
         let ln ← fresh (.bv .w64) (p.name ++ "_len")
         bindVar p.name (.slice (.local id) (.local ln))
         ps := (ps.push id).push ln
+        if pSecret then sp := (sp.push id).push ln
         if let some et := p.ty.slice? then
           let eb ← sizeOf et
           modify fun s => { s with ptrExtents := s.ptrExtents.push (id, .local ln, eb) }
@@ -3644,6 +3824,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
         let id ← fresh .ptr p.name
         bindVar p.name (.mem (.local id))
         ps := ps.push id
+        if pSecret then sp := sp.push id
         -- a by-value heap record belongs to the callee (SPEC-v3 §2.3)
         if p.mode == .own && (← isHeapRec p.ty) then registerSlots { base := .local id } p.ty
         let sz ← sizeOf p.ty
@@ -3656,6 +3837,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
         let id ← fresh ty p.name
         bindVar p.name (.val (some (.local id)))
         ps := ps.push id
+        if pSecret then sp := sp.push id
       | _ => fail s!"parameter {p.name}: unsupported type {p.ty}"
     match part with
     | .body b =>
@@ -3709,13 +3891,18 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
             pure (← stabilize v, ← wOfTy m.ty)
           withReader ({ · with recGroup := f.recGroup, measure := ms }) (atLine b (cowUnit b (retE b)) f.pos)
     | .wrapper target kind =>
-      -- an export first checks the enums the host passed (SPEC-v3 §1.3)
+      -- an export first checks the enum tags and `Bool` bytes the host passed (SPEC-v3 §1.2, §1.3)
       if exported then
-        for q in f.params do
-          if hostChecks (← read).env false q.ty then
+        for (q, i) in f.params.zipIdx do
+          let hty := hostParamTy f i q
+          if hostCheckedParam (← read).env (← read).funcs q hty then
             atSite f.pos s!"parameter {q.name} from the host" do
               match (← get).vars[q.name]? with
-              | some (.mem ptr) => checkHostValue false q.ty { base := ptr }
+              | some (.mem ptr) => checkHostValue false hty { base := ptr }
+              | some (.slice ptr len) =>
+                match hty with
+                | .slice et => checkHostElements et { base := ptr } len
+                | _ => fail s!"Lower: slice parameter {q.name} of {f.name} has non-slice type {hty}"
               | _ => fail s!"Lower: parameter {q.name} of {f.name} is not in memory"
       for r in f.requires do
         atSite (if r.pos.isNone then f.pos else r.pos) s!"requires {r.text}" do
@@ -3740,9 +3927,35 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
         emit (.store .w64 { base := .local p0, offset := 16 } (.local ops1))
       else
         emit (.call kind (if sret then [] else rs) target (ps.toList.map Operand.local))
+        -- Validate values written or returned by an `extern fun` (issue #77): aggregate/heap
+        -- returns and `&mut` out-parameters carrying `Bool`/enum/value-class bytes.
+        if kind == .extern then
+          let env := (← read).env
+          let funcs := (← read).funcs
+          let retHost := hostRetTy f
+          if sret && hostChecks env funcs true retHost then
+            atSite f.pos s!"result of extern `{f.name}`" do
+              checkHostValue true retHost { base := .local ps[0]! }
+          else if f.ret.isHeap && hostChecks env funcs true retHost then
+            if let [r0] := rs then
+              atSite f.pos s!"result of extern `{f.name}`" do
+                let tmp ← allocaTy (.buf .u8) "extret"
+                emit (.store .w64 { base := tmp } (.local r0))
+                checkHostValue true retHost { base := tmp }
+          for (q, i) in f.params.zipIdx do
+            let hty := hostParamTy f i q
+            if q.mode == .refMut && hostChecks env funcs true hty then
+              atSite f.pos s!"`&mut` parameter {q.name} of extern `{f.name}`" do
+                match (← get).vars[q.name]? with
+                | some (.mem ptr) => checkHostValue true hty { base := ptr }
+                | some (.slice ptr len) =>
+                  match hty with
+                  | .slice et => checkHostElements et { base := ptr } len
+                  | _ => pure ()
+                | _ => pure ()
       emit (.ret (if sret then [] else rs.map Operand.local))
-    pure (ps.toList, ro.toList, al.toList)
-  let ((ps, readOnly, aliased), st) ← (act.run ctx).run {}
+    pure (ps.toList, ro.toList, al.toList, sp.toList)
+  let ((ps, readOnly, aliased, secretParams), st) ← (act.run ctx).run {}
   let locals := if st.locals.any (·.hint.isSome) then negHints st.code.toList st.locals else st.locals
   pure ({
     name
@@ -3750,6 +3963,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     aliased
     extents := st.ptrExtents.toList
     loadBounds := st.loadBounds.toList
+    secretParams
     -- `@cold` and `@inline(always)` are about the body, not the checks in front of it
     cold := f.cold && part matches .body _
     alwaysInline := f.inlineAlways && part matches .body _
@@ -3765,6 +3979,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     inline_ := f.isInline || (part matches .wrapper ..)
     hw := f.hw
     sret }, { assumed := st.assumed.toList.map (name, ·), notUsed := st.notUsed.toList
+              cow := st.cowNotes.toList
               gpuLoops := st.gpuLoops.toList.map ({ · with func := name, extents := st.ptrExtents.toList }) },
     st.thunks.toList, st.sites)
 
@@ -3848,24 +4063,6 @@ def bytesLiterals (p : Core.Program) : List (List Nat) :=
       | .sliceOp _ _ (.bufLit bs) _ _ _ => acc ++ [bs]
       | _ => acc) [] e).eraseDups
 
-/-- Any secret label in `l`. -/
-partial def labelsSecret : Core.Labels → Bool
-  | .leaf s => s
-  | .elems e => labelsSecret e
-  | .tuple ls => ls.any labelsSecret
-
-/-- A type whose declaration labels some part secret: a record with a `Secret<..>` field, at
-any depth, or an array or tuple of one. -/
-partial def tySecret (env : Core.RecordEnv) (seen : List String := []) : Core.Ty → Bool
-  | .record n =>
-    if seen.contains n then false else
-    match env.find? n with
-    | some d => d.fields.any fun f => labelsSecret f.labels || tySecret env (n :: seen) f.ty
-    | none => false
-  | .array e _ | .slice e => tySecret env seen e
-  | .tuple ts => ts.any (tySecret env seen)
-  | _ => false
-
 /-- The functions of `p` that handle secret data (`Module.secretFns`): a secret parameter,
 result or binding (the labels `Core.Secrecy` leaves), or a parameter, result or `val` of a
 type with a secret field. -/
@@ -3908,22 +4105,22 @@ Contract (see `Clever/Flow/IR.lean` for the IR rules):
 Laws are not lowered. Errors (only for unsupported constructs) are plain messages. -/
 def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermost : Bool := false)
     (assumes : Bool := false) (proven : List (String × Nat × String) := [])
-    (debugLines : Bool := false) :
+    (debugLines : Bool := false) (optNotes : Bool := false) :
     Except String (Module × Notes) := do
   let env := p.recordEnv
   -- the kernel's loop invariants travel in the same list, marked by their key
   let provenInvs := proven.filterMap fun (f, k, key) =>
     if key.startsWith "invariant " then some (f, k) else none
   let proven := proven.filter fun (_, _, key) => !key.startsWith "invariant "
+  let funcs := p.funcs.foldl (fun m f => m.insert f.name f) ({} : Std.HashMap String Core.Func)
   let ctx : Ctx := {
-    env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines
+    env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines, optNotes
     inlineCost := if unroll then ExpandCost.inlineCosts p else {}
     callCost := if unroll then ExpandCost.callCosts p else {}
     loopHints := p.loopHints.foldl (fun m (q, u) =>
       m.insert q (if u then ExpandCost.Hint.unroll else .rolled)) {}
-    funcs := p.funcs.foldl (fun m f => m.insert f.name f) {}
-    cowSums := if assumes then cowSummaries (p.funcs.foldl (fun m f => m.insert f.name f) {})
-      else {}
+    funcs
+    cowSums := if assumes then cowSummaries funcs else {}
     consts := p.consts.foldl (fun m c => m.insert c.name c) {}
     lits := (bytesLiterals p).zipIdx.map fun (bs, k) => (bs, s!"clv$bytes{k}")
     heapTb := heapTables p }
@@ -3943,12 +4140,13 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   let lowerOne (f : Core.Func) :
       Except String (Option Import × List (Func × Notes × List Func × Array Site)) := do
     if f.isExtern then
-      -- an extern with `requires` (or an inline MMIO op) is called through a wrapper
-      if f.requires.isEmpty && !isMmioExtern f then return (some (lowerImport f), [])
-      return (some (lowerImport f), [← lowerFunc ctx f (callTarget f) (.wrapper f.name .extern) false])
+      -- an extern with `requires`, MMIO, or boundary-checked return/`&mut` out-params is called through a wrapper
+      if f.requires.isEmpty && !isMmioExtern f && !externNeedsCheck env f then
+        return (some (lowerImport f), [])
+      return (some (lowerImport f), [← lowerFunc ctx f (callTarget env f) (.wrapper f.name .extern) false])
     match f.body with
     | some b =>
-      if f.requires.isEmpty && !hostChecked env f then
+      if f.requires.isEmpty && !hostChecked env ctx.funcs f then
         return (none, [← lowerFunc ctx f f.name (.body b) f.isExport])
       else
         -- v1 §6.3: `f` checks the clauses and calls `f$impl`, the body; `f` keeps the
@@ -4043,6 +4241,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   pure (m,
         { assumed := fs.toList.flatMap (·.2.assumed)
           notUsed := (fs.toList.flatMap (·.2.notUsed)).eraseDups
+          cow := if optNotes then fs.toList.flatMap (·.2.cow) else []
           gpuLoops := fs.toList.flatMap (·.2.gpuLoops) })
 
 /-- `lowerProgramWith` on the reference path: no assumptions (`Core.lean` invariants only). -/

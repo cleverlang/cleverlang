@@ -71,6 +71,7 @@ def usage : String :=
   clever run F fn args... [--target c|wasm|js [--no-opt]] [--interp=fast|spec] [--stats]
   clever run F --calls CALLS [--target c|wasm|js [--no-opt]] [--interp=fast|spec]
   clever c F [-o out.c] [--no-opt] [--opt-off P1,P2,...] [--count-checks] [--freestanding]
+  clever c F --opt-notes PATH                   write JSONL v1 bounds, copy-on-write, alias and noabort decisions
   clever c F --check-stack                      the stack cost of every export and recursive function; exit 1 above @limits(stack = ..)
   clever wasm F -o out.wasm [--no-opt] [--opt-off P1,P2,...] [--via-c | --direct]
   clever wasm-c F [-o out.c] [--no-opt]
@@ -558,6 +559,19 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
 def mainCompiler (argv : List String) : IO UInt32 := do
   let (pos, o) := parseOpts argv
   let { out, target, calls, useProofs, .. } := o
+  if let some path := o.optNotes then
+    if pos.head? != some "c" || o.exe || o.llvm || o.natir || o.checkStack then
+      IO.eprintln "clever: --opt-notes PATH requires `clever c FILE` emitting C source"
+      return 2
+    let canonical (p : String) : IO System.FilePath := do
+      let file := (← IO.currentDir) / p
+      if ← file.pathExists then return ← IO.FS.realPath file
+      return file.normalize
+    let dest ← canonical path
+    let inputs ← (pos[1]?.toList ++ out.toList).mapM canonical
+    if path.startsWith "-" || path.isEmpty || inputs.contains dest then
+      IO.eprintln "clever c: --opt-notes needs a file distinct from the input and C output"
+      return 2
   if o.natir && o.llvm then
     IO.eprintln "clever: choose one backend (--llvm or --natir)"
     return 2
@@ -702,6 +716,26 @@ def mainCompiler (argv : List String) : IO UInt32 := do
       match ← provenOf file src useProofs o.verify with
       | .error e => IO.eprintln e; return 1
       | .ok proven =>
+        -- A cached C string has no optimization evidence. Build once, using the
+        -- same Flow for the report, obligations, warnings and emitted C.
+        if let some path := o.optNotes then
+          let core ← match Driver.frontend src host.caps with
+            | .ok c => pure c
+            | .error e => return ← reportError file e
+          let b ← match Driver.buildFlow core .c optimize proven opts with
+            | .ok b => pure b
+            | .error e => return ← reportError file e
+          try Cli.Checks.writeOptNotes path core b optimize opts
+          catch e => IO.eprintln s!"clever: cannot write {path}: {e}"; return 2
+          let result := do
+            if host.freestanding then Driver.checkFreestandingBuild core b.module
+            else if o.requireNoabort then Driver.checkNoAbortBuild core b.module
+            Backend.C.emitCWith .native b.module countChecks host
+          match result with
+          | .error e => return ← reportError file e
+          | .ok c =>
+            for w in Driver.frontWarnings file src core ++ b.warnings file do IO.eprintln w
+            return ← writeText out c
         -- the content-hash cache (`$CLEVER_CACHE` or `--cache`, `Build.Cache`); not with `-g`,
         -- whose `#line` directives hold source positions
         let cache? ← if host.debugFile.isSome then pure none else Build.Cache.dir? o.cache o.noCache

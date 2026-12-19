@@ -17,7 +17,7 @@ resource traps (`out of memory`, `stack overflow`), `boundary` traps, or traps i
 externs and capability members: those are counted separately (`allocates`, `check points`,
 `host calls`), and `@noabort(strict)` requires all three counts to be zero.
 
-`check points` counts the `boundary` traps and the reachable functions of recursive
+`check points` counts explicit `boundary` and `stack overflow` traps and the reachable functions of recursive
 strongly connected components of the call graph (SPEC-v3 §2.5: each is a stack check point;
 `decreases` bounds termination, not depth, so a recursive function's stack is not bounded
 at compile time). The exception is a total cycle of `@musttail` functions on the C target
@@ -54,11 +54,6 @@ structure Reach where
 CPU fences by the C backend, not external hosted runtime calls. -/
 def isMmioSymbol (n : String) : Bool := n.startsWith "clever_mmio_"
 
-/-- Is this trap reason excluded from the plain `@noabort` obligation (resource and boundary traps)? -/
-def excluded : TrapReason → Bool
-  | .outOfMemory | .stackOverflow | .boundary => true
-  | _ => false
-
 mutual
 partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
     List Inst → Reach × List String × List String
@@ -67,12 +62,11 @@ partial def scan (m : Module) (fn : String) (acc : Reach × List String) :
     let (r, seen) := acc
     let (r, seen, next) : Reach × List String × List String := match i with
       | .trap .outOfMemory _ => ({ r with allocates := true }, seen, [])
-      | .trap .boundary _ => ({ r with checkPoints := r.checkPoints + 1 }, seen, [])
+      | .trap .boundary _ | .trap .stackOverflow _ =>
+        ({ r with checkPoints := r.checkPoints + 1 }, seen, [])
       | .trap reason site =>
-        if excluded reason then (r, seen, [])
-        else
-          let info := (m.sites[site]?).getD {}
-          ({ r with sites := r.sites ++ [{ func := fn, reason, info }] }, seen, [])
+        let info := (m.sites[site]?).getD {}
+        ({ r with sites := r.sites ++ [{ func := fn, reason, info }] }, seen, [])
       | .call .extern _ callee _ =>
         if isMmioSymbol callee then (r, seen, [])
         else ({ r with hostCalls := r.hostCalls + 1 }, seen, [])
