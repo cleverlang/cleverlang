@@ -1,0 +1,134 @@
+package std
+
+// Laws of the fused inflate kernel and IEEE CRC-32 (inflate_fast.clvr), `proof by bv` over every
+// value of their variables. They pin what the decoder's arithmetic relies on: a step entry's
+// fields round-trip; a fused length is 3..258 and a fused distance 1..32768 for every bit buffer
+// (so `inflCopy`'s `requires len <= 258` and the window check hold by construction); the RFC 1951
+// length and distance ranges tile with no gap; the branch-free refill leaves 56..63 valid bits;
+// codes are reversed exactly; the copy stride is a multiple of the distance of at least 8; and
+// the CRC is IEEE 802.3's (not Castagnoli's), linear over GF(2) (what carryless folding needs),
+// equal to the prelude's CRC32B model. Slicing-by-8 is these byte facts composed: by
+// crc32_byte_split and crc32_byte_linear, eight byte steps from register c over word w are
+// the xor over k of Z^(7-k)(T0(byte k of (w xor c))), Z one zero-byte advance and T0 = table 0;
+// crc32IeeeTables builds table k as Z^k(T0) with crc32IeeeByte itself. The composite
+// (64 rounds) is past what `bv` unrolls, so it is tested, against zlib.crc32
+// (tools/x86-oracle/inflate/verify_inflate.py), not proven.
+
+// ---- step entries ---------------------------------------------------------------------------
+
+// pack / unpack: every field comes back; the total is code length + extra bits
+law infl_entry_fields(kind: U32, cl: U32, extra: U32, value: U32): {
+  val e = inflEntry(kind, cl, extra, value)
+  inflKind(e) == (kind & 15u32) && inflCl(e) == (cl & 15u32) && inflValue(e) == (value & 0xFFFFu32) &&
+    inflTotal(e) == (cl & 15u32) + (extra & 15u32)
+}
+  proof by bv
+// a literal consumes exactly its code and carries its byte
+law infl_lit_entry(sym: U32, cl: U32): sym >= 256u32 || {
+  val e = inflModeEntry(0u32, sym, cl)
+  inflKind(e) == 0u32 && inflValue(e) == sym && inflTotal(e) == (cl & 15u32)
+}
+  proof by bv
+// two literals whose codes fit 15 bits share one entry: both bytes, in order, and one shift by
+// the sum of the two codes consumes both
+law infl_pair_entry(a: U32, b: U32, ca: U32, cb: U32): a >= 256u32 || b >= 256u32 || ca == 0u32 || cb == 0u32 ||
+  (ca & 15u32) + (cb & 15u32) > 15u32 || {
+  val e = inflPair(inflModeEntry(0u32, a, ca), inflModeEntry(0u32, b, cb))
+  inflKind(e) == 5u32 && (inflValue(e) & 255u32) == a && (inflValue(e) >> 8u32) == b &&
+    inflTotal(e) == (ca & 15u32) + (cb & 15u32)
+}
+  proof by bv
+// a fused length (symbols 257..285) is 3..258 whatever the bits after the code, and its total is
+// the code plus the RFC's extra bits (at most 15 + 5)
+law infl_len_fused(sym: U32, cl: U32, bb: U64): sym < 257u32 || sym > 285u32 || {
+  val e = inflModeEntry(0u32, sym, cl)
+  inflKind(e) == 1u32 && inflExtraValue(e, bb) >= 3u32 && inflExtraValue(e, bb) <= 258u32 &&
+    inflTotal(e) - inflCl(e) == inflLenExtra(sym - 257u32) && inflTotal(e) <= 20u32
+}
+  proof by bv
+// a fused distance (codes 0..29) is 1..32768 and its total at most 15 + 13 bits: a length and a
+// distance fit the 56 bits of one refill
+law infl_dist_fused(sym: U32, cl: U32, bb: U64): sym >= 30u32 || {
+  val e = inflModeEntry(1u32, sym, cl)
+  inflKind(e) == 1u32 && inflExtraValue(e, bb) >= 1u32 && inflExtraValue(e, bb) <= 32768u32 && inflTotal(e) <= 28u32
+}
+  proof by bv
+// symbols 286, 287 and distance codes 30, 31 decode to "bad"; no entry is ever "longer code"
+law infl_bad_syms(sym: U32, cl: U32): (sym < 286u32 || inflKind(inflModeEntry(0u32, sym, cl)) == 4u32) &&
+  (sym < 30u32 || inflKind(inflModeEntry(1u32, sym, cl)) == 4u32) && inflKind(inflModeEntry(0u32, sym, cl)) != 3u32
+  proof by bv
+law infl_eob_entry(cl: U32): inflKind(inflModeEntry(0u32, 256u32, cl)) == 2u32 && inflTotal(inflModeEntry(0u32, 256u32, cl)) == (cl & 15u32)
+  proof by bv
+
+// ---- RFC 1951 3.2.5 base tables ------------------------------------------------------------------
+
+// length codes 0..27 tile 3..258 with no gap or overlap; code 28 is 258 alone
+law infl_len_tiles(c: U32): c >= 27u32 || inflLenBase(c + 1u32) == inflLenBase(c) + (1u32 << inflLenExtra(c))
+  proof by bv
+law infl_len_ends(): inflLenBase(0u32) == 3u32 && inflLenBase(27u32) + (1u32 << inflLenExtra(27u32)) - 1u32 == 258u32 &&
+  inflLenBase(28u32) == 258u32 && inflLenExtra(28u32) == 0u32 && inflLenExtra(27u32) == 5u32
+  proof by bv
+// distance codes 0..29 tile 1..32768
+law infl_dist_tiles(c: U32): c >= 29u32 || inflDistBase(c + 1u32) == inflDistBase(c) + (1u32 << inflDistExtra(c))
+  proof by bv
+law infl_dist_ends(): inflDistBase(0u32) == 1u32 && inflDistBase(29u32) + (1u32 << inflDistExtra(29u32)) - 1u32 == 32768u32 &&
+  inflDistExtra(29u32) == 13u32
+  proof by bv
+
+// ---- bits, refill, copies ----------------------------------------------------------------------------
+
+// reversing 16 bits twice is the identity
+law infl_rev16_inv(v: U32): inflRev16(inflRev16(v)) == (v & 0xFFFFu32)
+  proof by bv
+// an l-bit code (1..15) reversed is an l-bit table index, and reversing again gives the code
+law infl_revbits(code: U32, l: U32): l == 0u32 || l > 15u32 || {
+  val r = inflRevBits(code, l)
+  r < (1u32 << l) && inflRevBits(r, l) == (code & ((1u32 << l) - 1u32))
+}
+  proof by bv
+// the branch-free refill takes whole bytes only, leaves 56..63 valid bits, and could not take one
+// more byte
+law infl_refill(bc: U64): bc >= 64u64 || {
+  val k = inflRefillTake(bc)
+  (bc | 56u64) == bc + 8u64 * k && (bc | 56u64) >= 56u64 && bc + 8u64 * k + 8u64 > 63u64
+}
+  proof by bv
+// a short-distance match copies words from a multiple of d that is 8..14 back, after fewer than 8
+// single bytes
+law infl_copy_stride(d: U64): d == 0u64 || d >= 8u64 || {
+  val s = inflCopyStride(d)
+  s >= 8u64 && s <= 14u64 && s % d == 0u64 && s - d < 8u64
+}
+  proof by bv
+// a distance-1 match stores the previous byte in all eight lanes
+law infl_splat(b: U8, i: U64): i >= 8u64 || ((inflSplat8(b) >> (i * 8u64)) & 255u64) == b.toU64()
+  proof by bv
+
+// ---- IEEE 802.3 CRC-32 -----------------------------------------------------------------------------
+
+// Castagnoli's CRC-32C byte step, only to state that it is not the one implemented
+private fun inflCrc32cByte(c: U32, b: U32): U32 {
+  var x = c ^ (b & 255u32)
+  for (i in 0 until 8) { x = (x >> 1u32) ^ (0x82F63B78u32 & (0u32 -% (x & 1u32))) }
+  x
+}
+// the polynomial is IEEE 802.3's: flipping data bit 7 xors in 0xEDB88320
+law crc32_ieee_poly(c: U32, b: U32): (crc32IeeeByte(c, b ^ 0x80u32) ^ crc32IeeeByte(c, b)) == 0xEDB88320u32
+  proof by bv
+// and never Castagnoli's: the two differ on every byte whose register-xor-data byte is nonzero
+law crc32_not_castagnoli(c: U32, b: U32): ((c ^ b) & 255u32) == 0u32 || crc32IeeeByte(c, b) != inflCrc32cByte(c, b)
+  proof by bv
+// the table step of the byte loop: shift out a byte, xor in table 0 at (register xor data) & 255
+law crc32_byte_table(c: U32, b: U32): crc32IeeeByte(c, b) == ((c >> 8u32) ^ crc32IeeeByte(0u32, (c ^ b) & 255u32))
+  proof by bv
+// linear over GF(2): registers and data xor (what carryless-multiply folding rests on)
+law crc32_byte_linear(c1: U32, c2: U32, b1: U32, b2: U32):
+  crc32IeeeByte(c1 ^ c2, b1 ^ b2) == (crc32IeeeByte(c1, b1) ^ crc32IeeeByte(c2, b2))
+  proof by bv
+// the register's part and the data's part separate: c advances through a zero byte (a table-k
+// to table-k+1 step), the byte is a table-0 lookup
+law crc32_byte_split(c: U32, b: U32): crc32IeeeByte(c, b) == (crc32IeeeByte(c, 0u32) ^ crc32IeeeByte(0u32, b & 255u32))
+  proof by bv
+// the prelude's CRC32B model (what crc32IeeeHw's byte tail lowers to) computes the same step
+law crc32_hw_byte(c: U32, b: U8): crc32u8(c, b) == crc32IeeeByte(c, b.toU32())
+  proof by bv
