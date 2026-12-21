@@ -487,3 +487,60 @@ export partial fun mirrorComparisonChecks(): Bool {
   if (check is Ok) { return check.value }
   false
 }
+
+// Both lambda bodies below are closed. No free variable requires a capture or rewrite.
+partial fun mirrorTemplateCheck(): Result<Bool,Bytes> {
+  val p = Pos(1u64,1u64)
+  val lp = Pos(5u64,7u64)
+  var sx = syntaxArena()
+  val u = sx.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  var fnPs = Buf<SyntaxFnParam>()
+  fnPs.push(SyntaxFnParam(SyntaxBorrowKind.Own,u))
+  val ft = sx.addType(SyntaxTypeExpr.Fn(p,fnPs.share(),u,false,false))
+  val onceTy = sx.addType(SyntaxTypeExpr.Fn(p,fnPs,u,true,false))
+  val x = sx.addExpr(SyntaxExpr.Ident(p,b"x"))
+  val f = sx.valueCall(p,b"f",coreOne(x))
+  val forty = sx.natLit(p,40u64)
+  var ps = Buf<SyntaxParam>()
+  ps.push(SyntaxParam(p,b"x",SyntaxBorrowKind.Own,u,Some(forty)))
+  ps.push(SyntaxParam(p,b"f",SyntaxBorrowKind.Own,ft,null))
+  val apply = syntaxFunc(p,b"applyTo",ps.share(),Some(u),SyntaxFunBody.Expr(f))
+  val it = sx.addExpr(SyntaxExpr.Ident(lp,b"it"))
+  val two = sx.natLit(lp,2u64)
+  val sum = sx.binaryExpr(lp,SyntaxBinOp.Add,it,two)
+  val stmt = sx.addStmt(SyntaxStmt.Expr(lp,sum))
+  val lam = sx.addExpr(SyntaxExpr.Lambda(lp,null,coreOne(stmt)))
+  var args = Buf<SyntaxArg>()
+  args.push(SyntaxArg(lp,null,lam,true))
+  val call = sx.addExpr(SyntaxExpr.Call(lp,b"applyTo",args))
+  val twice = sx.binaryExpr(lp,SyntaxBinOp.Add,call,call)
+  var ds = Buf<SyntaxDecl>()
+  ds.push(funcDecl(0u64,apply))
+  ds.push(funcDecl(1u64,syntaxFunc(lp,b"calc",Buf<SyntaxParam>(),Some(u),SyntaxFunBody.Expr(twice))))
+  ds.push(funcDecl(2u64,syntaxFunc(lp,b"make",Buf<SyntaxParam>(),Some(ft),SyntaxFunBody.Expr(lam))))
+  var hooks = unitProgramHooks()
+  hooks.resolve.captures = { a, e, types -> Ok(Buf<TaskCapture>()) }
+  hooks.resolve.rewriteBody = { a, e, name, modes -> Ok(e) }
+  val prog = SyntaxProgram(ds,Buf<PosAlias>(),Buf<PosAlias>())
+  val out = elabProgramWith(sx.share(),prog,true,null,Platform(b"linux",b"x86_64"),hooks)?
+  val fs = out.program.funcs.share()
+  if (fs.len != 8u64 || !coreEq(fs[0].name,b"calc") || !coreEq(fs[1].name,b"make")) { return Ok(false) }
+  if (!coreEq(fs[2].name,b"calc$lam5_7") || !coreEq(fs[3].name,b"applyTo$tpl0")) { return Ok(false) }
+  if (!coreEq(fs[4].name,b"calc$lam5_7_1") || !coreEq(fs[5].name,b"applyTo$tpl2")) { return Ok(false) }
+  if (!coreEq(fs[6].name,b"make$lam5_7") || !coreEq(fs[7].name,b"Fn<(U64) -> U64>$apply")) { return Ok(false) }
+  var a = out.arena.share()
+  val r = a.runFunction(out.program,b"calc",Buf<U64>(),EVAL_MAX_STEPS,hooks.resolve.prims.share())?
+  if (!coreEq(a.types.renderValue(a.values,r.result),b"84")) { return Ok(false) }
+  ps[1].ty = onceTy
+  val dup = sx.binaryExpr(p,SyntaxBinOp.Add,f,f)
+  val bad = syntaxFunc(p,b"bad",ps,Some(u),SyntaxFunBody.Expr(dup))
+  var ctx = ElabContext(initSt(Buf<SyntaxDecl>(),Platform(b"linux",b"x86_64")),coreArena(),sx)
+  val check = ctx.elabFunc(hooks.resolve,bad)
+  if (check is Err) { return Ok(coreFindText(check.error,b"may be used 2 times on one path")) }
+  Ok(false)
+}
+export partial fun mirrorTemplateChecks(): Bool {
+  val check = mirrorTemplateCheck()
+  if (check is Ok) { return check.value }
+  false
+}
