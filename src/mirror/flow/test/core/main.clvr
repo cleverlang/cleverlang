@@ -39,6 +39,8 @@ partial fun checkedCore(): MfEnv {
 }
 
 partial fun main(io: Io): U8 {
+  val meta = testMetadata()
+  if (meta.len != 0) { io.err.println(meta); return 21 }
   val stages = testOptStages()
   if (stages.len != 0) { io.err.println(stages); return 20 }
   if (io.args.len() >= 2 && feq(io.args.bytes(0),b"golden")) {
@@ -51,6 +53,7 @@ partial fun main(io: Io): U8 {
       val bytes = readFile(io.fs,path,ok)
       val ref = decodeFlow(bytes.share(),ok)
       if (!ok) { return 13 }
+      if (!mfFreestanding(ref).ok) { return 22 }
       val result = mfBuildNative(goldenCore(laws),ref.triple.share(),true,mfOptOptions())
       if (result.error.len > 0) { io.err.println(result.error); return 14 }
       val unit = mfNativeUnit(result.module)
@@ -83,6 +86,8 @@ partial fun main(io: Io): U8 {
   if (err.len != 0) { io.err.println(err); return 1 }
   if (mfLegalizeC(m).len != 0 || m.funcs.len != 1 || m.funcs[0].locals.len != 4) { return 2 }
   if (m.sites.len != 1 || !feq(m.sites[0].text,b"x + y")) { return 3 }
+  val free = mfFreestanding(m)
+  if (free.ok || free.lines.len != 1 || !feq(free.lines[0],b"freestanding checked: remaining trap sites (checked: overflow at 1:43)")) { return 23 }
   val report = mfReport(env.core.program,m,true)
   if (report.ok || report.lines.len != 1 || !feq(report.lines[0],b"noabort     checked: FAILED (sites checked: overflow at 1:43)")) { return 4 }
   var ok = true
@@ -323,5 +328,46 @@ partial fun testOptStages(): Bytes {
       if (!shifted) { return b"verdict site" }
     }
   }
+  Bytes()
+}
+
+partial fun testMetadata(): Bytes {
+  val old = goldenCore(false)
+  var c = old.core.share()
+  var layout = old.layout.share()
+  c.types.push(MfTy.Slice(0))
+  c.types.push(MfTy.Buf(0))
+  layout.push(MfLayout(16,8,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  layout.push(MfLayout(8,8,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,true))
+  c.labels.push(MfLabels.Leaf(true))
+  c.labels.push(MfLabels.Elems(1))
+  val pos = MfPosCore(1,1)
+  var f = c.program.funcs[0].share()
+  f.name = b"size"
+  f.params[0] = MfParam(pos,b"xs",2,MfBorrowMode.Ref,2)
+  f.params.push(MfParam(pos,b"ys",3,MfBorrowMode.Ref,0))
+  f.musttail = true
+  f.preserveNone = true
+  f.isExport = false
+  f.body = MfOption(true,c.exprs.len)
+  c.program.funcs[0] = f
+  c.places.push(MfPlace.Var(3,b"ys",MfBorrowMode.Ref))
+  c.exprs.push(MfExpr.SliceOp(1,pos,MfSliceOp.Len,mfOne(0),Buf<U64>(),true))
+  var m = mfEmptyModule(Bytes())
+  val err = mfLowerProgram(mfEnv(c,layout),Bytes(),m)
+  if (err.len != 0) { return err }
+  val msg = mfLegalizeC(m)
+  if (msg.len != 0) { return msg }
+  var ok = true
+  val back = decodeFlow(encodeFlow(m,2048),ok)
+  if (!ok) { return b"metadata decode" }
+  val g = back.funcs[0].share()
+  if (!g.musttail || !g.preserveNone || g.readOnly.len != 2 || g.secretParams.len != 2 ||
+      g.secretParams[0] != 0 || g.secretParams[1] != 1 || !mfNamed(back.secretFns,g.name)) { return b"function flags" }
+  if (g.extents.len != 2 || g.extents[0].id != 0 || !leq(g.extents[0].length,lloc(1)) ||
+      g.extents[0].stride != 4 || g.extents[1].id != 2 || g.extents[1].stride != 8) { return b"pointer extents" }
+  if (g.loadBounds.len != 1 || g.loadBounds[0].hi != mfMaxCap().v) { return b"length bounds" }
   Bytes()
 }
