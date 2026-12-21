@@ -1,0 +1,118 @@
+package cleverc
+
+// Elab.lean 4249–4310, 9656–9671.
+data ParCells(val ss: Buf<U64>,val reads: Buf<U64>)
+partial fun ElabContext.elabParComponents(&mut this,h: &ResolveHooks,p: Pos,args: &Buf<SyntaxArg>,exps: &Buf<U64?>): Result<Buf<U64>,Bytes> {
+  if (args.len < 2u64) { return Err(p.errorAt(coreEnclose(b"`par(..)` needs at least two components, found ",coreNat(args.len),b": a parallel `let` evaluates two or more expressions (SPEC-v3 §10.4)"))) }
+  for (i in 0u64 until args.len) {
+    val name = args[i].name.share()
+    if (name != null) { return Err(args[i].pos.errorAt(b"the components of `par(..)` are positional")) }
+  }
+  if (this.s.f.inConstFun) { return Err(p.errorAt(b"a `const fun` cannot contain `par(..)`")) }
+  if (this.s.f.inEnsures) { return Err(p.errorAt(b"`par(..)` is not allowed in a contract")) }
+  var es = Buf<U64>()
+  for (i in 0u64 until args.len) {
+    val saved = this.s.f.loops.share()
+    this.s.f.loops = corePrepend(LoopKind.Par,saved)
+    val e = this.elabExpr(h,args[i].value,exps[i])?
+    this.s.f.loops = saved
+    val t = this.a.exprs[e].typeId()
+    if (this.a.types.ts[t].isTupleLike()) { return Err(args[i].pos.errorAt(b"a component of `par(..)` cannot be a tuple")) }
+    if (this.heapTyE(h,t)?) {
+      return Err(args[i].pos.errorAt(coreEnclose(b"a component of `par(..)` cannot have a heap type (",this.a.types.render(t),b"): the components may not allocate (SPEC-v3 §10.4)")))
+    }
+    val cap = this.s.capInTy(this.sx,this.a.types,t)
+    if (cap != null) { return Err(args[i].pos.errorAt(coreEnclose(b"a component of `par(..)` cannot produce the capability `",cap,b"` (SPEC-v3 §10.4)"))) }
+    es.push(e)
+  }
+  Ok(es)
+}
+partial fun ElabContext.parLetLoop(&mut this,h: &ResolveHooks,p: Pos,es: &Buf<U64>): Result<ParCells,Bytes> {
+  val idx = this.s.f.freshFrom(b"par$k")
+  val word = this.a.types.intern(tyU64())
+  val u = this.a.types.intern(Ty.Unit)
+  val b = this.a.types.intern(Ty.Bool)
+  val iv = this.a.addExpr(Expr.Var(word,idx.share(),BorrowMode.Own))
+  var lets = Buf<U64>()
+  var cells = Buf<NamedTy>()
+  for (i in 0u64 until es.len) {
+    val t = this.a.exprs[es[i]].typeId()
+    val r = this.s.f.freshFrom(b"par$r")
+    val z = this.zeroOf(h,p,t)?
+    if (z == null) { return Err(p.errorAt(coreCat(b"not implemented yet: a `par(..)` component of type ",this.a.types.render(t)))) }
+    val ct = this.a.types.intern(Ty.Array(t,1u64))
+    val init = this.a.addExpr(Expr.ArrayRepeat(ct,z,1u64))
+    lets.push(this.a.addStmt(Stmt.Let(p,r.share(),ct,true,init)))
+    cells.push(NamedTy(r,ct))
+  }
+  var arms = Buf<U64>()
+  val unit = this.a.addExpr(Expr.Unit(u))
+  val zero = this.a.u64(0u128)
+  for (i in 0u64 until cells.len) {
+    val t = this.a.exprs[es[i]].typeId()
+    val x = this.a.addPlace(Place.Var(cells[i].ty,cells[i].name.share(),BorrowMode.Own))
+    val dest = this.a.addPlace(Place.Index(t,p,x,zero,false))
+    val s = this.a.addStmt(Stmt.Assign(p,dest,es[i]))
+    arms.push(this.a.addExpr(Expr.Block(u,coreOne(s),unit)))
+  }
+  var chain = if (arms.len == 0u64) this.a.addExpr(Expr.Block(u,Buf<U64>(),unit)) else arms[arms.len-1u64]
+  for (i in 1u64 until arms.len) {
+    val k = arms.len-i-1u64
+    val n = this.a.u64(k.toU128())
+    val test = this.a.addExpr(Expr.Binary(b,p,BinOp.Eq,iv,n))
+    chain = this.a.addExpr(Expr.Ite(u,test,arms[k],chain))
+  }
+  var reads = Buf<U64>()
+  for (i in 0u64 until cells.len) {
+    val t = this.a.exprs[es[i]].typeId()
+    val x = this.a.addExpr(Expr.Var(cells[i].ty,cells[i].name.share(),BorrowMode.Own))
+    reads.push(this.a.addExpr(Expr.Index(t,p,x,zero,false)))
+  }
+  val stmt = this.a.addStmt(Stmt.Expr(p,chain))
+  lets.push(this.a.addStmt(Stmt.ForChunks(p,ParMode.Cpu,idx,Buf<ChunkBind>(),coreOne(stmt))))
+  Ok(ParCells(lets,reads))
+}
+partial fun ElabContext.elabParLet(&mut this,h: &ResolveHooks,p: Pos,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  var hints = Buf<U64?>()
+  if (exp != null) {
+    val hint = this.a.types.ts[exp].share()
+    if (hint is Ty.Tuple) {
+      if (hint.elems.len == args.len) {
+        for (i in 0u64 until args.len) { hints.push(Some(hint.elems[i])) }
+      }
+    }
+  }
+  if (hints.len == 0u64) { for (i in 0u64 until args.len) { hints.push(null) } }
+  val es = this.elabParComponents(h,p,args,hints)?
+  var ts = Buf<U64>()
+  for (i in 0u64 until es.len) {
+    val t = this.a.exprs[es[i]].typeId()
+    if (!this.a.types.ts[t].isScalar()) {
+      return Err(args[i].pos.errorAt(coreEnclose(b"a component of type ",this.a.types.render(t),b" can only be bound by destructuring: `val (a, b) = par(..)` (a tuple holds scalars)")))
+    }
+    ts.push(t)
+  }
+  val loop = this.parLetLoop(h,p,es)?
+  val ty = this.a.types.intern(Ty.Tuple(ts))
+  val ok = this.expect(p,exp,ty)?
+  val tup = this.a.addExpr(Expr.Tuple(ty,loop.reads.share()))
+  Ok(this.a.addExpr(Expr.Block(ty,loop.ss.share(),tup)))
+}
+partial fun ElabContext.elabParTuple(&mut this,h: &ResolveHooks,p: Pos,pats: &Buf<Bytes?>,cp: Pos,args: &Buf<SyntaxArg>): Result<Buf<U64>,Bytes> {
+  if (pats.len != args.len) { return Err(p.errorAt(coreEnclose(coreEnclose(b"the pattern has ",coreNat(pats.len),b" names but `par(..)` has "),coreNat(args.len),b" components"))) }
+  var hints = Buf<U64?>()
+  for (i in 0u64 until args.len) { hints.push(null) }
+  val es = this.elabParComponents(h,cp,args,hints)?
+  val loop = this.parLetLoop(h,cp,es)?
+  var ss = loop.ss.share()
+  for (i in 0u64 until pats.len) {
+    val n = pats[i].share()
+    if (n != null) {
+      val r = loop.reads[i]
+      val t = this.a.exprs[r].typeId()
+      val l = this.bind(p,n,t,LocalKind.Val)?
+      ss.push(this.a.addStmt(Stmt.Let(p,l.uname.share(),t,false,r)))
+    }
+  }
+  Ok(ss)
+}
