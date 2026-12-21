@@ -115,3 +115,46 @@ partial fun mirrorElabCheck(): Bool {
   false
 }
 export partial fun mirrorElabChecks(): Bool = mirrorElabCheck()
+
+// This test exercises only Core expressions with no primitive calls.
+partial fun mirrorEvalCheck(): Bool {
+  val prims = EvalPrims({ p -> b"" },{ p, xs -> Buf<EvalPVal>() })
+  var a = coreArena()
+  val pos = Pos(0u64,0u64)
+  val one = a.u64(1u128)
+  val t = a.exprs[one].typeId()
+  val x = a.addExpr(Expr.Var(t,b"x",BorrowMode.RefMut))
+  val sum = a.addExpr(Expr.Binary(t,pos,BinOp.AddChecked,x,one))
+  val pl = a.addPlace(Place.Var(t,b"x",BorrowMode.RefMut))
+  val assign = a.addStmt(Stmt.Assign(pos,pl,sum))
+  val ret = a.addStmt(Stmt.Ret(pos,x))
+  val inc = a.addExpr(Expr.Block(t,corePair(assign,ret),one))
+  var ps = Buf<Param>()
+  ps.push(Param(pos,b"x",t,BorrowMode.RefMut,0u64))
+  var p = coreProgram()
+  p.funcs.push(coreFunc(b"inc",ps.share(),t,Some(inc)))
+  var args = Buf<CallArg>()
+  args.push(CallArg.RefMut(pl))
+  val call = a.addExpr(Expr.Call(t,pos,b"inc",args))
+  p.funcs.push(coreFunc(b"test",ps,t,Some(call)))
+  val start = pushValue(a.values,Value.Uint(Width.W64,41u128))
+  val r = a.runFunction(p,b"test",coreOne(start),EVAL_MAX_STEPS,prims)
+  if (r is Ok) {
+    if (r.value.outs.len != 1u64 || r.value.outs[0] != r.value.result) { return false }
+    if (!coreEq(a.types.renderValue(a.values,r.value.result),b"42")) { return false }
+  } else { return false }
+  val overflow = a.litW(Width.W128,Width.W128.maxVal())
+  val t128 = a.exprs[overflow].typeId()
+  val add = a.addExpr(Expr.Binary(t128,pos,BinOp.AddChecked,overflow,overflow))
+  val err = a.evalClosed(Buf<NamedValue>(),add,prims)
+  if (err is Err) { if (!coreEq(err.error,b"trap: overflow")) { return false } }
+  else { return false }
+  val b = a.ff()
+  val boolTy = a.exprs[b].typeId()
+  val sc = a.addExpr(Expr.Binary(boolTy,pos,BinOp.And,b,add))
+  val noTrap = a.evalClosed(Buf<NamedValue>(),sc,prims)
+  if (noTrap is Err) { return false }
+  val m = Width.W128.maxVal()
+  evalMulHi(Width.W128,m,m) == m-1u128
+}
+export partial fun mirrorEvalChecks(): Bool = mirrorEvalCheck()
