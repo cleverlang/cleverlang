@@ -1,0 +1,174 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfLegError(c: MfCfg,name: &Bytes,msg: &Bytes): Bytes =
+  ll6(b"Legalize (",c.target(),b"): in function `",name,b"`: ",msg)
+partial fun mfLegalizeWith(m: &mut FModule,c: MfCfg): Bytes {
+  var needDiv = false
+  var dest = Buf<Buf<FI>>()
+  var keep = Buf<U64>()
+  for (k in 0u64 until 8u64) {
+    val w = 1u64 << k
+    if (mfOfBits(w) != 0 && w != 2*c.limb) { keep.push(w) }
+  }
+  val base = m.bodies.len
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    mfExpandPrims(m.bodies,f,c.keepScalarPrim,false)
+    mfUnswitchFunc(m.bodies,f,keep)
+    mfRewrite(m.bodies,f,c,true,false)
+    var st = mfLeg(c,dest)
+    st.func(m.bodies,f)
+    if (st.error.len != 0) { return mfLegError(c,f.name,st.error) }
+    needDiv = needDiv || st.needDiv
+    dest = st.s.bodies.share()
+    m.bodies.truncate(base)
+    m.funcs[j] = f
+  }
+  if (needDiv) {
+    val name = mfDivName(c.limb)
+    if (mfNames(m).find(name) != 0) { return ll5(b"Legalize (",c.target(),b"): function name ",name,b" is reserved") }
+    var st = mfLeg(c,dest)
+    val helper = st.s.divHelper()
+    m.funcs.push(helper)
+    dest = st.s.bodies.share()
+  }
+  m.bodies = dest
+  for (j in 0u64 until m.imports.len) {
+    var st = mfLeg(c,Buf<Buf<FI>>())
+    val ps = st.flatTy(m.imports[j].params)
+    val rs = st.flatTy(m.imports[j].results)
+    if (st.error.len != 0) { return mfLegError(c,ll2(b"import ",m.imports[j].name),st.error) }
+    m.imports[j].params = ps
+    m.imports[j].results = rs
+  }
+  val table = mfPrimTable(m)
+  m.primitives = table
+  Bytes()
+}
+data MfBoundary(val imports: Buf<Bytes>,val sites: Buf<FSite>,val locals: Buf<FLocal>,val next: U64)
+partial fun MfBoundary.guard(&mut this,bs: &mut Buf<Buf<FI>>,xs: &mut Buf<FI>,r: U64,name: Bytes,msg: Bytes) {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,name,mfBv(32),false,0))
+  val site = this.sites.len
+  this.sites.push(FSite(0,0,msg,12,Buf<Bytes>()))
+  xs.push(FI.Bin(d,17,32,lloc(r),FOp(32,1)))
+  xs.push(mfCoroIf(bs,lloc(d),mfInst(FI.Trap(12,site)),Buf<FI>()))
+}
+partial fun MfBoundary.rwExtBools(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,out: &mut Buf<FI>) {
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    var ids = mfChildren(i)
+    for (k in 0u64 until ids.len) {
+      var arm = Buf<FI>()
+      this.rwExtBools(bs,ids[k],arm)
+      ids[k] = mfBody(bs,arm)
+    }
+    out.push(mfRebuild(i,ids))
+    if (i is FI.Extern && i.ds.len == 1 && mfNamed(this.imports,i.name)) {
+      this.guard(bs,out,i.ds[0],b"bad_ext_bool",ll3(b"result of extern `",i.name,b"`"))
+    }
+  }
+}
+partial fun mfCheckExportBools(orig: &FModule,leg: &mut FModule,skipSecret: Bool) {
+  var imports = Buf<Bytes>()
+  for (j in 0u64 until orig.imports.len) {
+    val imp = orig.imports[j].share()
+    if (imp.results.len == 1 && mfSame(imp.results[0],mfBv(1))) { imports.push(imp.name.share()) }
+  }
+  val names = mfNames(orig)
+  var st = MfBoundary(imports,leg.sites.share(),Buf<FLocal>(),0)
+  leg.sites = Buf<FSite>()
+  for (j in 0u64 until leg.funcs.len) {
+    var f = leg.funcs[j].share()
+    val ix = names.find(f.name)
+    st.next = mfNext(f)
+    st.locals = f.locals.share()
+    var out = Buf<FI>()
+    if (ix != 0 && orig.funcs[ix-1].exportName.present) {
+      val g = orig.funcs[ix-1].share()
+      for (k in 0u64 until g.params.len) {
+        val p = g.params[k]
+        if ((!skipSecret || !mfHas(g.secretParams,p)) && mfHas(f.params,p)) {
+          for (u in 0u64 until g.locals.len) {
+            if (g.locals[u].id == p) {
+              if (mfSame(g.locals[u].t,mfBv(1))) {
+                st.guard(leg.bodies,out,p,b"bad_bool",ll3(b"parameter ",g.locals[u].name,b" from the host"))
+              }
+              break
+            }
+          }
+        }
+      }
+    }
+    if (st.imports.len != 0) { st.rwExtBools(leg.bodies,f.body,out) }
+    else if (out.len != 0) { out.append(leg.bodies[f.body]) }
+    else { out = leg.bodies[f.body].share() }
+    f.body = mfBody(leg.bodies,out)
+    f.locals = st.locals.share()
+    leg.funcs[j] = f
+  }
+  leg.sites = st.sites.share()
+  mfCompact(leg)
+}
+partial fun mfLegFinish(m: &mut FModule,c: MfCfg,w32: Bool): Bytes {
+  val orig = m.share()
+  val err = mfLegalizeWith(m,c)
+  if (err.len != 0) { return err }
+  if (w32) {
+    var cfg = mfW32Cfg()
+    cfg.shortMulhi = c.shortMulhi
+    cfg.keepMulhi = true
+    cfg.keepFloat = true
+    val msg = mfLegalizeWith(m,cfg)
+    if (msg.len != 0) { return msg }
+  }
+  mfCheckExportBools(orig,m,!w32)
+  mfValidateTarget(m,MfValidation(if (w32) 32u64 else 64u64,c.keepVec,false))
+}
+partial fun mfLegalizeWasmC(m: &mut FModule): Bytes {
+  var c = mfWasmCfg()
+  c.keepMulhi = true
+  c.keepVec = true
+  mfLegFinish(m,c,false)
+}
+partial fun mfLegalizeWasmDirect(m: &mut FModule,keepVec: Bool,shortMulhi: Bool): Bytes {
+  mfUnswitchModule(m,Buf<U64>())
+  if (!keepVec) {
+    val err = mfScalarize(m,Buf<Bytes>())
+    if (err.len != 0) { return err }
+  }
+  mfLegFinish(m,MfCfg(64,true,keepVec,false,shortMulhi,false,false),false)
+}
+partial fun mfLegalizeWasmDirectSelective(m: &mut FModule,keep: &Buf<Bytes>,shortMulhi: Bool): Bytes {
+  mfUnswitchModule(m,Buf<U64>())
+  val err = mfScalarize(m,keep)
+  if (err.len != 0) { return err }
+  var keepVec = true
+  if (keep.len == 0) {
+    for (j in 0u64 until m.funcs.len) { if (mfHasVec(m.funcs[j])) { keepVec = false; break } }
+  }
+  mfLegFinish(m,MfCfg(64,true,keepVec,false,shortMulhi,false,false),false)
+}
+partial fun mfLegalizeCuda(m: &mut FModule): Bytes {
+  mfUnswitchModule(m,Buf<U64>())
+  val err = mfLegalizeWith(m,MfCfg(64,true,true,false,true,true,true))
+  if (err.len != 0) { return err }
+  mfValidateTarget(m,MfValidation(64,true,true))
+}
+enum MfTarget { Interp,C,Wasm,W32 }
+partial fun mfLegalize(m: &mut FModule,t: MfTarget,shortMulhi: Bool): Bytes {
+  if (t is MfTarget.Interp) { return Bytes() }
+  if (t is MfTarget.C) { return mfLegalizeC(m) }
+  val w32 = t is MfTarget.W32
+  if (w32 && m.limits.heap >= 4294967296) {
+    return ll3(b"Legalize (w32): a heap limit of ",lnum(m.limits.heap),b" bytes does not fit a 32-bit target")
+  }
+  mfUnswitchModule(m,Buf<U64>())
+  val err = mfScalarize(m,Buf<Bytes>())
+  if (err.len != 0) { return err }
+  mfLegFinish(m,MfCfg(64,w32,false,w32,shortMulhi,false,false),w32)
+}
