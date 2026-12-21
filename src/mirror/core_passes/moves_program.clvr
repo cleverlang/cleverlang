@@ -1,0 +1,252 @@
+package cleverc
+
+partial fun mpRaw(n: &String): Bool =
+  n == "rawAlloc" || n == "rawFree" || n == "rawLoad" || n == "rawStore" || n == "rawOffset"
+partial fun mpAllocates(n: &String): Bool =
+  n == "bufWithCap" ||
+  n == "bufZeros" ||
+  n == "bufPush" ||
+  n == "bufPushInt" || n == "bufAppend" || n == "bufResize" || n == "bufResizeUninit" ||
+  n == "bufTruncate" || n == "bufSwap" || n == "bufOfSlice" || n == "rawAlloc" || n == "arena"
+partial fun mvHeapWork(ir: &MpIR, env: &Buf<Bool>, id: U64, recv: Bool): Bool {
+  val x = ir.node(id)
+  val f = x.form.share()
+  val field = f is MpForm.Field || f is MpForm.VariantField
+  if (recv) {
+    if (f is MpForm.Var) { return f.mode == "own" && env[x.ty] }
+    if (field) { return mvHeapWork(ir, env, x.kids[0], true) }
+  }
+  if ((mpIsExpr(f) || f is MpForm.Let) && env[x.ty]) { return true }
+  if (f is MpForm.SliceOp) {
+    val op = f.op.kind.share()
+    if (op == "atomic" || mpRaw(op) || op == "bufResizeUninit" || op == "arena") { return true }
+  }
+  for (i in 0u64 until x.kids.len) {
+    if (mvHeapWork(ir, env, x.kids[i], i == 0 && (field || f is MpForm.Cases))) { return true }
+  }
+  false
+}
+partial fun mvHeapWhat(ir: &MpIR, env: &Buf<Bool>, id: U64): String {
+  if (!mvHeapWork(ir, env, id, false)) { return "" }
+  var ids = Buf<U64>()
+  mpWalk(ir, id, ids)
+  for (i in 0u64 until ids.len) {
+    val x = ir.node(ids[i])
+    val f = x.form.share()
+    if (f is MpForm.SliceOp) {
+      val op = f.op.kind.share()
+      if (op == "bufShare") { return "a `share()`" }
+      if (op == "atomic") { return "an `Atomic` operation" }
+      if (mpRaw(op) || op == "bufResizeUninit") { return "an unsafe operation" }
+      if (mpAllocates(op) || op == "bufNew") { return "an allocation" }
+    }
+    if (f is MpForm.Var) {
+      if (env[x.ty]) {
+        val n = mpDisplay(f.name)
+        return "a move of `${n}`"
+      }
+    }
+  }
+  "a heap value"
+}
+partial fun mpPropagate(calls: &Buf<MpNames>, out: &mut Buf<String>) {
+  var changed = true
+  while (changed) {
+    changed = false
+    for (i in 0u64 until calls.len) {
+      val a = calls[i].share()
+      if (!mpHas(out, a.name)) {
+        for (j in 0u64 until a.names.len) {
+          if (mpHas(out, a.names[j])) {
+            out.push(a.name.share())
+            changed = true
+            break
+          }
+        }
+      }
+    }
+  }
+}
+partial fun mvHeapFuncs(p: &MpProgram, env: &Buf<Bool>): Buf<String> {
+  var out = Buf<String>()
+  var calls = Buf<MpNames>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val es = mpCode(f, false)
+    var direct = mpStarts(f.name, "clv\$locked\$") || env[f.ret]
+    for (j in 0u64 until f.params.len) { if (env[f.params[j].ty] && f.params[j].mode == "own") { direct = true } }
+    for (j in 0u64 until es.len) { if (mvHeapWork(p.ir, env, es[j], false)) { direct = true } }
+    if (direct) { out.push(f.name.share()) }
+    calls.push(MpNames(f.name.share(), mpCallees(p.ir, es)))
+  }
+  mpPropagate(calls, out)
+  out
+}
+partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
+  var seen = Buf<MpBinding>()
+  for (t in 0u64 until p.funcs.len) {
+    val task = p.funcs[t].share()
+    if (task.flags.isSuspend && mpFuncIdx(p.funcs, "${task.name}\$spawn") != 0) {
+      for (i in 0u64 until task.params.len) {
+        val cap = task.params[i].share()
+        if (cap.mode != "own" && env[cap.ty]) {
+          var work = Buf<MpBinding>()
+          work.push(MpBinding(task.name.share(), i))
+          while (work.len != 0) {
+            val item = work.pop()!!
+            var fresh = true
+            for (j in 0u64 until seen.len) { if (seen[j].name == item.name && seen[j].ty == item.ty) { fresh = false } }
+            val a = mpFuncIdx(p.funcs, item.name)
+            if (fresh) { seen.push(item.share()) }
+            if (fresh && a != 0 && item.ty < p.funcs[a - 1].params.len) {
+              val param = p.funcs[a - 1].params[item.ty].name.share()
+              val es = mpCode(p.funcs[a - 1], false)
+              for (l in 0u64 until es.len) {
+                var ids = Buf<U64>()
+                mpWalk(p.ir, es[l], ids)
+                for (j in 0u64 until ids.len) {
+                  val x = p.ir.node(ids[j])
+                  val f = x.form.share()
+                  if (f is MpForm.SliceOp) {
+                    if (f.op.kind == "bufShare") {
+                      for (k in 0u64 until mpSlicePlaces(p.ir, x)) {
+                        if (mpRoot(p.ir, x.kids[k]) == param) {
+                          val n = mpDisplay(cap.name)
+                          return mpError(
+                            task.pos,
+                            "`${n}` is captured by this task; `share()` through `${item.name}` would change its parent's reference count from another task (SPEC-v3 §10.2)"
+                          )
+                        }
+                      }
+                    }
+                  }
+                  if (f is MpForm.Call) {
+                    for (k in 0u64 until x.kids.len) {
+                      val arg = p.ir.node(x.kids[k])
+                      if ((arg.form is MpForm.RefArg || arg.form is MpForm.RefMutArg) && mpRoot(
+                        p.ir,
+                        arg.kids[0]
+                      ) == param) {
+                        if (!mpStarts(f.callee, "clv\$locked\$")) { work.push(MpBinding(
+                          f.callee.share(),
+                          k
+                        )) }
+                        else if (k != 0) {
+                          val b = f.callee.utf8
+                          val member = mpPart(b, 11, b.len)
+                          val jx = mpFuncIdx(p.funcs, member)
+                          if (jx != 0) {
+                            val total = p.funcs[jx - 1].params.len + k
+                            work.push(MpBinding(
+                              member,
+                              if (total < x.kids.len) 0u64 else total - x.kids.len
+                            ))
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ""
+}
+partial fun mvParBad(
+  ir: &MpIR,
+  env: &Buf<Bool>,
+  heap: &Buf<String>,
+  pos: MpPos,
+  ss: &Buf<U64>
+): String {
+  var what = ""
+  for (i in 0u64 until ss.len) {
+    what = mvHeapWhat(ir, env, ss[i])
+    if (what != "") { break }
+  }
+  if (what == "") {
+    val cs = mpCallees(ir, ss)
+    for (i in 0u64 until cs.len) {
+      if (mpHas(heap, cs[i])) {
+        val n = cs[i].share()
+        what = "a call of `${n}`"
+        break
+      }
+    }
+  }
+  if (what == "") { return "" }
+  mpError(
+    pos,
+    "par for bodies may not allocate (they read heap values through `&` but may not allocate, move, share or drop one: ${what}; SPEC-v3 §2.3)"
+  )
+}
+partial fun mpMovesCheckProgram(p: &MpProgram): String {
+  val env = mpHeapEnv(p)
+  val spawn = mvSpawn(p, env)
+  if (spawn != "") { return spawn }
+  val heap = mvHeapFuncs(p, env)
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (f.body != 0) {
+      if (mpMark(f.name) != 0) {
+        val err = mvParBad(p.ir, env, heap, f.pos, mpOne(f.body))
+        if (err != "") { return err }
+      }
+      var ids = Buf<U64>()
+      mpWalk(p.ir, f.body, ids)
+      for (j in 0u64 until ids.len) {
+        val x = p.ir.node(ids[j])
+        if (x.form is MpForm.Block) {
+          for (k in 0u64 until x.kids.len - 1) {
+            val loop = p.ir.node(x.kids[k])
+            val a = loop.form.share()
+            if (a is MpForm.ForChunks) {
+              if (a.par != "seq") {
+                val ss = mpKids(loop, mpChunkCount(p.ir, loop), loop.kids.len)
+                val err = mvParBad(p.ir, env, heap, loop.pos, ss)
+                if (err != "") { return err }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val inst = f.instOf.share()
+    var generic = f.flags.genericBody
+    if (inst != null) {
+      for (j in 0u64 until inst.args.len) { if (env[inst.args[j]]) { generic = true } }
+    }
+    val c =
+      MvCtx(p.ir.share(), p.datas.share(), env.share(), false, generic, "function `${f.name}`")
+    val err = mvBody(c, f.pos, f.body)
+    if (err != "") { return err }
+    val arena = mpArenaCheckFunc(p.ir, env, f)
+    if (arena != "") { return arena }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    for (j in 0u64 until f.pres.len) {
+      val r = f.pres[j].share()
+      var ids = Buf<U64>()
+      mpWalk(p.ir, r.clause, ids)
+      for (k in 0u64 until ids.len) {
+        val x = p.ir.node(ids[k])
+        val a = x.form.share()
+        if (a is MpForm.Var) {
+          if (a.mode == "own" && env[x.ty]) { return mpError(
+            r.pos,
+            "a `requires` clause of `${f.name}` moves a heap value"
+          ) }
+        }
+      }
+    }
+  }
+  ""
+}
