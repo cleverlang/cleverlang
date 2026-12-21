@@ -1,0 +1,84 @@
+package cleverc
+
+import self.flow.*
+
+fun mfFenceName(): Bytes = b"clever_cuda_sync"
+fun mfFence(): FI = FI.Extern(Buf<U64>(),mfFenceName(),Buf<FOp>())
+
+partial fun mfWaitless(launches: &Buf<Bytes>,pure: &Buf<Bytes>,i: &FI): Bool {
+  if (i is FI.Extern) { return mfNamed(launches,i.name) }
+  if (i is FI.Direct) { return mfNamed(pure,i.name) }
+  (i is FI.Bin) || (i is FI.Not) || (i is FI.Zext) || (i is FI.Trunc) || (i is FI.Sext) ||
+    (i is FI.Select) || (i is FI.Mov) || (i is FI.Addr) || (i is FI.DataAddr) || (i is FI.Alloca) ||
+    (i is FI.Assume) || (i is FI.Prim) || (i is FI.BrIf) || (i is FI.Br) || (i is FI.Ite) ||
+    (i is FI.Switch) || (i is FI.Block) || (i is FI.Loop)
+}
+partial fun mfMemoryFree(m: &FModule): Buf<Bytes> {
+  var pure = Buf<Bytes>()
+  val empty = Buf<Bytes>()
+  for (step in 0u64 until m.funcs.len+1) {
+    var names = Buf<Bytes>()
+    for (k in 0u64 until m.funcs.len) {
+      val xs = mfAll(m.bodies,m.funcs[k].body)
+      var ok = true
+      for (j in 0u64 until xs.len) {
+        val i = m.bodies[xs[j].id][xs[j].index].share()
+        if (!(i is FI.Ret) && !(i is FI.Trap) && !mfWaitless(empty,pure,i)) { ok = false; break }
+      }
+      if (ok) { names.push(m.funcs[k].name.share()) }
+    }
+    if (names.len == pure.len) { break }
+    pure = names
+  }
+  pure
+}
+partial fun mfLaunches(bs: &Buf<Buf<FI>>,id: U64,ls: &Buf<Bytes>): Bool {
+  val xs = mfAll(bs,id)
+  for (j in 0u64 until xs.len) {
+    val i = bs[xs[j].id][xs[j].index].share()
+    if (i is FI.Extern) { if (mfNamed(ls,i.name)) { return true } }
+  }
+  false
+}
+data MfFenceBody(val id: U64,val fall: Bool)
+partial fun mfFenceWalk(bs: &mut Buf<Buf<FI>>,id: U64,ls: &Buf<Bytes>,ps: &Buf<Bytes>,hot: &mut Buf<Bytes>,start: Bool): MfFenceBody {
+  var pending = start
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (pending && !mfWaitless(ls,ps,i)) { out.push(mfFence()); pending = false }
+    if (i is FI.Extern) { pending = pending || mfNamed(ls,i.name) }
+    if (i is FI.Br) {
+      if (pending && !mfNamed(hot,i.label)) { hot.push(i.label.share()) }
+      pending = false
+    }
+    if (i is FI.BrIf) { if (pending && !mfNamed(hot,i.label)) { hot.push(i.label.share()) } }
+    if (i is FI.Loop) { pending = pending || mfLaunches(bs,i.body,ls) }
+    var ids = mfChildren(i)
+    if (ids.len > 0) {
+      var any = false
+      for (k in 0u64 until ids.len) {
+        val r = mfFenceWalk(bs,ids[k],ls,ps,hot,pending)
+        ids[k] = r.id
+        any = any || r.fall
+      }
+      pending = any
+      if (i is FI.Block) { pending = pending || mfNamed(hot,i.label) }
+    }
+    out.push(mfRebuild(i,ids))
+  }
+  MfFenceBody(mfBody(bs,out),pending)
+}
+partial fun mfGpuFence(m: &mut FModule,launchStubs: &Buf<Bytes>) {
+  if (launchStubs.len > 0) {
+    val ps = mfMemoryFree(m)
+    for (k in 0u64 until m.funcs.len) {
+      var hot = Buf<Bytes>()
+      val r = mfFenceWalk(m.bodies,m.funcs[k].body,launchStubs,ps,hot,false)
+      if (r.fall) { m.bodies[r.id].push(mfFence()) }
+      m.funcs[k].body = r.id
+    }
+    m.imports.push(FImport(mfFenceName(),b"env",Buf<FTy>(),Buf<FTy>(),0,Buf<Bool>()))
+    mfCompact(m)
+  }
+}
