@@ -1,0 +1,135 @@
+package cleverc
+
+// Elab.lean 3526–3538 and 8365–8486.
+data VecAccess(val place: Placed,val off: U64,val checked: Bool)
+partial fun ElabContext.elabVecCons(&mut this,h: &ResolveHooks,p: Pos,lane: U64,lanes: U64,method: Bytes?,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val lt = this.resolveTyL(h,lane)?
+  val count = this.sx.types[lanes].share()
+  val n = when (count) {
+    is SyntaxTypeExpr.IntArg -> count.value
+    is SyntaxTypeExpr.Named -> this.resolveLen(h,SyntaxArrayLen.Name(count.pos,count.name.share()))?
+    else -> { return Err(count.position().errorAt(b"the lane count of `Vec<T, N>` must be an integer")) }
+  }
+  val app = this.sx.addType(SyntaxTypeExpr.App(p,b"Vec",corePair(lane,lanes)))
+  val valid = this.resolveTyL(h,app)?
+  val ty = this.a.types.ts[lt.ty].share()
+  if (ty is Ty.Uint) {
+    val m = method.share() ?: b""
+    if (coreEq(m,b"loadLe") || coreEq(m,b"loadBe") || coreEq(m,b"load")) {
+      return this.elabVecLoad(h,p,ty.w,n,m,args,exp)
+    }
+    if (coreEq(m,b"loadPartial")) { return this.elabVecLoadPartial(h,p,ty.w,n,args,exp) }
+    val desc = coreEnclose(coreEnclose(b"Vec<",this.a.types.render(lt.ty),b", "),coreNat(n),b">")
+    val what = if (method == null) coreEnclose(b"`",desc,b"(..)`") else coreEnclose(coreEnclose(b"`",desc,b"."),m,b"`")
+    return this.elabPrim(h,p,m,PrimForm.VecStatic(ty.w,n),args,exp,what)
+  }
+  Err(p.errorAt(coreCat(b"`Vec<T, N>` needs T in U8, U16, U32 or U64, found ",this.a.types.render(lt.ty))))
+}
+partial fun ElabContext.elabVecAccess(&mut this,h: &ResolveHooks,w: Width,n: U64,what: &Bytes,elems: Bool,b: U64,o: U64): Result<VecAccess,Bytes> {
+  val p = this.sx.exprs[b].position()
+  if (!this.isPlaceSyntax(h,b)?) { return Err(p.errorAt(coreCat(what,b" needs a slice or array place (a variable, a parameter, or `X.sub(..)`)"))) }
+  val q = this.elabPlaceExpr(h,b)?
+  val t = this.a.places[q.pl].typeId()
+  val et = this.a.elemTy(q.pl)
+  if (et == null) { return Err(p.errorAt(coreEnclose(what,b" needs a slice or an array, found ",this.a.types.render(t)))) }
+  if (elems) {
+    if (et != this.a.types.intern(Ty.Uint(w))) { return Err(p.errorAt(coreEnclose(coreEnclose(what,b" needs a place with elements of type ",w.typeName()),b", found elements of type ",this.a.types.render(et)))) }
+  } else if (et != this.a.types.intern(tyU8())) {
+    return Err(p.errorAt(coreEnclose(what,b" needs a byte place (elements of type U8), found elements of type ",this.a.types.render(et))))
+  }
+  val u = this.a.types.intern(tyU64())
+  val off = this.elabExpr(h,o,Some(u))?
+  val need = if (elems) n else n*w.bytes()
+  Ok(VecAccess(q,off,this.accessChecked(t,off,need)))
+}
+partial fun ElabContext.elabVecLoad(&mut this,h: &ResolveHooks,p: Pos,w: Width,n: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val t = this.a.types.intern(Ty.Vec(w,n))
+  val name = coreEnclose(this.a.types.render(t),b".",m)
+  val what = coreEnclose(b"`",name,b"`")
+  if (namedArgs(args)) { return Err(p.errorAt(coreCat(what,b" takes positional arguments"))) }
+  val ok = methodArity(p,name,args.len,2u64,coreCat(name,b"(place, offset)"))?
+  val elems = coreEq(m,b"load")
+  val acc = this.elabVecAccess(h,w,n,what,elems,args[0].value,args[1].value)?
+  val check = this.expect(p,exp,t)?
+  val op = SliceOp.Vload(w,n,coreEq(m,b"loadBe"),elems)
+  Ok(this.a.addExpr(Expr.SliceOp(t,p,op,coreOne(acc.place.pl),coreOne(acc.off),acc.checked)))
+}
+partial fun ElabContext.elabVecStore(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val v = this.elabExpr(h,recv,null)?
+  val t = this.a.exprs[v].typeId()
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Vec) {
+    val what = coreEnclose(b"`",m,b"`")
+    if (namedArgs(args)) { return Err(p.errorAt(coreCat(what,b" takes positional arguments"))) }
+    val ok = methodArity(p,m,args.len,2u64,coreEnclose(b"v.",m,b"(place, offset)"))?
+    val elems = coreEq(m,b"store")
+    val acc = this.elabVecAccess(h,ty.lane,ty.n,what,elems,args[0].value,args[1].value)?
+    val err = this.a.writableError(p,acc.place,m)
+    if (err != null) { return Err(err) }
+    val u = this.a.types.intern(Ty.Unit)
+    val check = this.expect(p,exp,u)?
+    val op = SliceOp.Vstore(ty.lane,ty.n,coreEq(m,b"storeBe"),elems)
+    return Ok(this.a.addExpr(Expr.SliceOp(u,p,op,coreOne(acc.place.pl),corePair(v,acc.off),acc.checked)))
+  }
+  Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"unknown method `",m,b"` on a value of type "),this.a.types.render(t),b" (it stores a Vec: `v."),m,b"(place, offset)`)")))
+}
+fun SyntaxArena.partialVector(&mut this,p: Pos,w: Width,n: U64,args: &Buf<SyntaxArg>,recv: U64?): U64 {
+  val zero = this.addExpr(SyntaxExpr.IntLit(p,0u128,null))
+  val lane = this.addType(SyntaxTypeExpr.Named(p,w.typeName()))
+  val array = this.addType(SyntaxTypeExpr.Array(p,lane,SyntaxArrayLen.Lit(n)))
+  var ss = Buf<U64>()
+  if (recv != null) { ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"vp$v",null,recv))) }
+  ss.push(this.uintBinding(p,b"vp$o",args[1].value))
+  ss.push(this.uintBinding(p,b"vp$c",args[2].value))
+  val init = this.addExpr(SyntaxExpr.ArrayRepeat(p,zero,SyntaxArrayLen.Lit(n)))
+  ss.push(this.addStmt(SyntaxStmt.VarDecl(p,b"vp$t",Some(array),init)))
+  val t = this.ident(p,b"vp$t")
+  val o = this.ident(p,b"vp$o")
+  val c = this.ident(p,b"vp$c")
+  if (recv != null) {
+    val v = this.ident(p,b"vp$v")
+    val store = this.valueMethod(p,v,b"store$",corePair(t,zero))
+    ss.push(this.addStmt(SyntaxStmt.Expr(p,store)))
+  }
+  val temp = this.valueMethod(p,t,b"sub$",corePair(zero,c))
+  val source = this.valueMethod(p,args[0].value,b"sub$",corePair(o,c))
+  val copy = if (recv == null) this.valueMethod(p,temp,b"copyFrom$",coreOne(source))
+    else this.valueMethod(p,source,b"copyFrom$",coreOne(temp))
+  ss.push(this.addStmt(SyntaxStmt.Expr(p,copy)))
+  if (recv == null) {
+    val size = this.addType(SyntaxTypeExpr.IntArg(p,n))
+    val actual = this.valueArgs(p,corePair(t,zero))
+    val load = this.addExpr(SyntaxExpr.VecCons(p,lane,size,Some(b"load"),actual))
+    ss.push(this.addStmt(SyntaxStmt.Expr(p,load)))
+  }
+  this.addExpr(SyntaxExpr.Block(p,ss))
+}
+partial fun ElabContext.elabVecLoadPartial(&mut this,h: &ResolveHooks,p: Pos,w: Width,n: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val t = this.a.types.intern(Ty.Vec(w,n))
+  val name = coreCat(this.a.types.render(t),b".loadPartial")
+  val what = coreEnclose(b"`",name,b"`")
+  if (namedArgs(args)) { return Err(p.errorAt(coreCat(what,b" takes positional arguments"))) }
+  val ok = methodArity(p,name,args.len,3u64,coreCat(name,b"(place, index, count)"))?
+  val saved = this.share()
+  val acc = this.elabVecAccess(h,w,n,what,true,args[0].value,args[1].value)?
+  this = saved
+  val block = this.sx.partialVector(p,w,n,args,null)
+  this.elabExpr(h,block,exp)
+}
+partial fun ElabContext.elabVecStorePartial(&mut this,h: &ResolveHooks,p: Pos,recv: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val saved = this.share()
+  val v = this.elabExpr(h,recv,null)?
+  val t = this.a.exprs[v].typeId()
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Vec) {
+    if (namedArgs(args)) { return Err(p.errorAt(b"`storePartial` takes positional arguments")) }
+    val ok = methodArity(p,b"storePartial",args.len,3u64,b"v.storePartial(place, index, count)")?
+    val acc = this.elabVecAccess(h,ty.lane,ty.n,b"`storePartial`",true,args[0].value,args[1].value)?
+    val err = this.a.writableError(p,acc.place,b"storePartial")
+    if (err != null) { return Err(err) }
+    this = saved
+    val block = this.sx.partialVector(p,ty.lane,ty.n,args,Some(recv))
+    return this.elabExpr(h,block,exp)
+  }
+  Err(p.errorAt(coreEnclose(b"unknown method `storePartial` on a value of type ",this.a.types.render(t),b" (it stores a Vec: `v.storePartial(place, index, count)`)")))
+}
