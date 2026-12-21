@@ -1,0 +1,494 @@
+package cleverc
+
+// Instantiate.lean. An immutable projection of Syntax. source identifies the
+// original payload (including unchanged attributes and proof text). kids are
+// the recursive fields, body is the scoped suffix. See INDEX for each split.
+data MiNode(val source: U64, val kind: String, val pos: MpPos, val name: String,
+  val names: Buf<String>, val kids: Buf<U64>, val body: Buf<U64>)
+data MiParam(val pos: MpPos, val name: String, val mode: String, val ty: U64)
+data MiDecl(val source: U64, val kind: String, val pos: MpPos, val name: String,
+  val params: Buf<MiParam>, val types: Buf<U64>, val body: U64, val pres: Buf<U64>, val posts: Buf<U64>, val invs: Buf<U64>,
+  val moduleName: String, val modulePos: MpPos, val args: Buf<U64>, val members: Buf<U64>)
+data MiProgram(val nodes: Buf<MiNode>, val decls: Buf<MiDecl>, val top: Buf<U64>)
+data MiAlias(val name: String, val target: String, val modName: String, val members: Buf<String>)
+data MiEnv(val insts: Buf<MiAlias>, val modName: String, val members: Buf<String>, val pfx: String,
+  val aliases: Buf<MiAlias>, val tyAliases: Buf<MpBinding>)
+data MiState(val nodes: Buf<MiNode>, val errors: Buf<String>)
+partial fun MiState.err(&mut this, p: MpPos, msg: &String) {
+  if (this.errors.len == 0) { this.errors.push(mpError(p, msg)) }
+}
+partial fun miAlias(asList: &Buf<MiAlias>, n: &String): U64 {
+  for (i in 0u64 until asList.len) { if (asList[i].name == n) { return i + 1 } }
+  0
+}
+partial fun miQualify(env: &MiEnv, local: &Buf<String>, n: &String): String =
+  if (!mpHas(local, n) && mpHas(env.members, n)) "${env.pfx}${n}" else n.share()
+
+partial fun miMember(
+  s: &mut MiState,
+  env: &MiEnv,
+  local: &Buf<String>,
+  p: MpPos,
+  y: &String,
+  d: &String
+): String {
+  if (mpHas(local, y)) { return "" }
+  val j = miAlias(env.aliases, y)
+  if (j != 0) {
+    val a = env.aliases[j - 1].share()
+    if (!mpHas(a.members, d)) {
+      val here = if (a.target == y) "" else ", here `${a.target}`"
+      s.err(
+        p,
+        "module parameter `${y}` (an instance of `${a.modName}`${here}) has no member `${d}`"
+      )
+    }
+    return "${a.target}.${d}"
+  }
+  if (mpHas(env.members, y)) { return "" }
+  val i = miAlias(env.insts, y)
+  if (i == 0) { return "" }
+  val a = env.insts[i - 1].share()
+  if (env.modName == a.modName) { s.err(
+    p,
+    "module `${a.modName}` uses its own instance `${y}`; a module cannot use itself (cycle)"
+  ) }
+  if (!mpHas(
+    a.members,
+    d
+  )) { s.err(p, "instance `${y}` (of module `${a.modName}`) has no member `${d}`") }
+  "${y}.${d}"
+}
+partial fun mpPart(b: &Bytes, i: U64, j: U64): String {
+  var out = Bytes()
+  for (k in i until j) { out.push(b[k]) }
+  String.fromUtf8(out)!!
+}
+partial fun mpSplit2(n: &String, c: U8): MpPair? {
+  val b = n.utf8
+  var j = b.len
+  for (i in 0u64 until b.len) {
+    if (b[i] == c) {
+      if (j != b.len) { return null }
+      j = i
+    }
+  }
+  if (j == b.len) { return null }
+  Some(MpPair(mpPart(b, 0, j), mpPart(b, j + 1, b.len)))
+}
+partial fun miDotted(
+  s: &mut MiState,
+  env: &MiEnv,
+  local: &Buf<String>,
+  p: MpPos,
+  n: &String,
+  pat: Bool
+): String {
+  val pair = mpSplit2(n, 46)
+  if (pair != null) {
+    val y = pair.name.share()
+    val d = pair.value.share()
+    if (pat) {
+      val e = miQualify(env, local, y)
+      return "${e}.${d}"
+    }
+    val q = miMember(s, env, local, p, y, d)
+    if (q == "") { s.err(p, "`${y}` is not an instance (in `${n}`)") }
+    return q
+  }
+  if (pat) n.share() else miQualify(env, local, n)
+}
+partial fun miExtend(ns: &mut Buf<String>, more: &Buf<String>) {
+  for (i in 0u64 until more.len) { ns.push(more[i].share()) }
+}
+partial fun miBind(ns: &mut Buf<String>, x: &MiNode) {
+  if (x.kind == "valDecl" || x.kind == "varDecl") { ns.push(x.name.share()) }
+  if (x.kind == "valTuple") { miExtend(ns, x.names) }
+}
+partial fun miStmtNames(s: &MiState, ss: &Buf<U64>, ns: &mut Buf<String>) {
+  for (i in 0u64 until ss.len) {
+    val x = s.nodes[ss[i] - 1].share()
+    miBind(ns, x)
+    val k = x.kind.share()
+    if (k == "forRange" || k == "lanesFor" || k == "forChunks" || k == "forIn" || k == "whileLoop") {
+      miExtend(ns, x.names)
+      miStmtNames(s, x.body, ns)
+    }
+  }
+}
+partial fun miList(s: &mut MiState, env: &MiEnv, local: &Buf<String>, ids: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until ids.len) { out.push(miRename(s, env, local, ids[i])) }
+  out
+}
+partial fun miRename(s: &mut MiState, env: &MiEnv, local: &Buf<String>, id: U64): U64 {
+  if (id == 0 || s.errors.len != 0) { return id }
+  val x = s.nodes[id - 1].share()
+  val k = x.kind.share()
+  var kind = k.share()
+  var n = x.name.share()
+  var kids = Buf<U64>()
+  var body = Buf<U64>()
+  if (k == "named" || k == "app" || k == "lenName") {
+    n = miDotted(s, env, local, x.pos, x.name, false)
+    if (k == "named") {
+      val alias = mpLookup(env.tyAliases, n)
+      if (alias != 0) { return alias }
+    }
+  } else if (k == "ident" || k == "call" || k == "tyCall" || k == "lvVar") {
+    n = miQualify(env, local, x.name)
+  } else if (k == "isE" || k == "patName" || k == "isV") {
+    n = miDotted(s, env, local, x.pos, x.name, true)
+  }
+  if (k == "methodCall" || k == "field") {
+    // Arguments precede the receiver check in renameE.
+    for (i in 1u64 until x.kids.len) { kids.push(miRename(s, env, local, x.kids[i])) }
+    val recv = s.nodes[x.kids[0] - 1].share()
+    var q = ""
+    if (recv.kind == "ident") { q = miMember(s, env, local, x.pos, recv.name, n) }
+    if (q != "") {
+      n = q
+      kind = if (k == "field") "ident" else "call"
+    } else {
+      var all = mpOne(miRename(s, env, local, x.kids[0]))
+      all.append(kids)
+      kids = all
+    }
+  } else if (k == "whenS") {
+    var arms = Buf<U64>()
+    for (i in 1u64 until x.kids.len) { arms.push(miRename(s, env, local, x.kids[i])) }
+    kids.push(miRename(s, env, local, x.kids[0]))
+    kids.append(arms)
+    body = miList(s, env, local, x.body)
+  } else {
+    kids = miList(s, env, local, x.kids)
+    if (x.body.len != 0) {
+      var inner = local.share()
+      if (k == "lambda") { inner.push("this") }
+      miExtend(inner, x.names)
+      for (i in 0u64 until x.body.len) {
+        val a = x.body[i]
+        body.push(miRename(s, env, inner, a))
+        miBind(inner, s.nodes[a - 1])
+      }
+    }
+  }
+  s.nodes.push(MiNode(x.source, kind, x.pos, n, x.names.share(), kids, body))
+  s.nodes.len
+}
+partial fun miRenameDecl(s: &mut MiState, env: &MiEnv, d: &MiDecl): MiDecl {
+  val k = d.kind.share()
+  if (k != "const" && k != "data" && k != "enum" && k != "func" && k != "law" && k != "typeAlias") { return d.share() }
+  val empty = Buf<String>()
+  var ps = Buf<MiParam>()
+  var inner = Buf<String>()
+  for (i in 0u64 until d.params.len) {
+    val q = d.params[i].share()
+    inner.push(q.name.share())
+    ps.push(MiParam(q.pos, q.name.share(), q.mode.share(), miRename(s, env, empty, q.ty)))
+  }
+  val types = miList(s, env, empty, d.types)
+  val body = miRename(s, env, inner, d.body)
+  val pres = miList(s, env, inner, d.pres)
+  var ens = inner.share()
+  ens.push("result")
+  ens.push("old")
+  val posts = miList(s, env, ens, d.posts)
+  if (d.body != 0 && s.nodes[d.body - 1].kind == "funBlock") { miStmtNames(
+    s,
+    s.nodes[d.body - 1].body,
+    inner
+  ) }
+  val invs = miList(s, env, inner, d.invs)
+  MiDecl(
+    d.source,
+    k.share(),
+    d.pos,
+    "${env.pfx}${d.name}",
+    ps,
+    types,
+    body,
+    pres,
+    posts,
+    invs,
+    d.moduleName.share(),
+    d.modulePos,
+    d.args.share(),
+    d.members.share()
+  )
+}
+partial fun miParamOk(s: &MiState, earlier: &Buf<String>, mods: &Buf<String>, t: &MiNode): Bool {
+  if (t.kind == "named") { return mdScalar(t.name) || mpHas(mods, t.name) }
+  if (t.kind != "array") { return false }
+  val e = s.nodes[t.kids[0] - 1].share()
+  if (e.kind != "named" || !mdScalar(e.name)) { return false }
+  val len = s.nodes[t.kids[1] - 1].share()
+  if (len.kind == "lenLit") { return true }
+  val b = len.name.utf8
+  for (i in 0u64 until b.len) { if (b[i] == 46) { return mpHas(earlier, mpPart(b, 0, i)) } }
+  mpHas(earlier, len.name)
+}
+partial fun miCapitalized(n: &String): Bool {
+  val b = n.utf8
+  var j = 0u64
+  var i = 0u64
+  while (i + 1 < b.len) {
+    if (b[i] == 58 && b[i + 1] == 58) { i = i + 2
+      j = i }
+    else { i = i + 1 }
+  }
+  j < b.len && b[j] >= 65 && b[j] <= 90
+}
+partial fun miCapitalize(n: &String): String {
+  var b = n.utf8
+  if (b.len > 0 && b[0] >= 97 && b[0] <= 122) { b[0] = b[0] - 32 }
+  String.fromUtf8(b)!!
+}
+
+partial fun miMembers(p: &MiProgram, d: &MiDecl): Buf<String> {
+  var ns = Buf<String>()
+  for (j in 0u64 until d.params.len) { ns.push(d.params[j].name.share()) }
+  for (j in 0u64 until d.members.len) { ns.push(p.decls[d.members[j] - 1].name.share()) }
+  ns
+}
+partial fun miModule(p: &MiProgram, n: &String): U64 {
+  for (j in 0u64 until p.top.len) {
+    val i = p.top[j] - 1
+    if (p.decls[i].kind == "module" && p.decls[i].name == n) { return i + 1 }
+  }
+  0
+}
+partial fun miDependency(
+  p: &MiProgram,
+  d: &MiDecl,
+  insts: &Buf<MiAlias>,
+  placed: &Buf<String>
+): U64 {
+  val m = p.decls[miModule(p, d.moduleName) - 1].share()
+  for (i in 0u64 until m.params.len) {
+    val t = p.nodes[m.params[i].ty - 1].share()
+    val a = p.nodes[d.args[i] - 1].share()
+    if (t.kind == "named" && miModule(
+      p,
+      t.name
+    ) != 0 && a.kind == "ident" && miAlias(insts, a.name) != 0 && !mpHas(placed, a.name)) {
+      return d.args[i]
+    }
+  }
+  0
+}
+partial fun miInstanceEnv(s: &mut MiState, p: &MiProgram, d: &MiDecl, m: &MiDecl, insts: &Buf<MiAlias>,
+  done: &Buf<MiAlias>, tyAl: &Buf<MpBinding>, checkArgs: Bool): MiEnv {
+  var aliases = Buf<MiAlias>()
+  for (j in 0u64 until m.params.len) {
+    val q = m.params[j].share()
+    val t = p.nodes[q.ty - 1].share()
+    if (t.kind == "named" && miModule(p, t.name) != 0) {
+      val a = p.nodes[d.args[j] - 1].share()
+      val y = a.name.share()
+      val k = miAlias(done, y)
+      if (a.kind != "ident") {
+        if (checkArgs) { s.err(
+          a.pos,
+          "module parameter `${q.name}` of `${d.moduleName}` takes an instance (of a module like `${t.name}`)"
+        ) }
+      } else if (k == 0) {
+        if (checkArgs) { s.err(
+          a.pos,
+          "`${y}` is not an instance (module parameter `${q.name}` of `${d.moduleName}`)"
+        ) }
+      } else {
+        aliases.push(MiAlias(
+          q.name.share(),
+          y.share(),
+          done[k - 1].modName.share(),
+          done[k - 1].members.share()
+        ))
+      }
+    }
+  }
+  MiEnv(insts.share(), m.name.share(), miMembers(p, m), "${d.name}.", aliases, tyAl.share())
+}
+partial fun mpInstantiateRun(p: &MiProgram): Result<MiProgram, String> {
+  var mods = Buf<String>()
+  var tops = Buf<String>()
+  var pending = Buf<U64>()
+  for (j in 0u64 until p.top.len) {
+    val d = p.decls[p.top[j] - 1].share()
+    if (d.kind == "typeAlias") {
+      return Err(mpError(
+        d.pos,
+        "`type ${d.name}` is a module member (SPEC-v3 §16.9.2); at top level write the type itself"
+      ))
+    }
+    if (d.kind == "module") { mods.push(d.name.share()) }
+    else if (d.kind == "inst") { pending.push(p.top[j]) }
+    else { tops.push(d.name.share()) }
+  }
+  if (mods.len == 0 && pending.len == 0) { return Ok(p.share()) }
+  var insts = Buf<MiAlias>()
+  for (j in 0u64 until pending.len) {
+    val d = p.decls[pending[j] - 1].share()
+    val n = d.name.share()
+    if (!miCapitalized(n)) {
+      val fix = miCapitalize(n)
+      return Err(mpError(d.pos, "instance name `${n}` must be capitalized (write `${fix}`)"))
+    }
+    if (mpHas(tops, n) || miAlias(insts, n) != 0) { return Err(mpError(
+      d.pos,
+      "duplicate declaration `${n}`"
+    )) }
+    val k = miModule(p, d.moduleName)
+    if (k == 0) { return Err(mpError(d.modulePos, "unknown module `${d.moduleName}`")) }
+    val m = p.decls[k - 1].share()
+    val arity = m.params.len
+    val got = d.args.len
+    if (arity != got) { return Err(mpError(
+      d.modulePos,
+      "module `${d.moduleName}` takes ${arity} arguments, got ${got}"
+    )) }
+    insts.push(MiAlias(n.share(), n.share(), d.moduleName.share(), miMembers(p, m)))
+  }
+  var seenMods = Buf<String>()
+  for (j in 0u64 until p.top.len) {
+    val m = p.decls[p.top[j] - 1].share()
+    if (m.kind == "module") {
+      val n = m.name.share()
+      if (mpHas(seenMods, n) || mpHas(tops, n)) { return Err(mpError(
+        m.pos,
+        "duplicate declaration `${n}`"
+      )) }
+      seenMods.push(n.share())
+      var seen = Buf<String>()
+      var aliases = Buf<MiAlias>()
+      var walk = MiState(p.nodes.share(), Buf<String>())
+      for (i in 0u64 until m.params.len) {
+        val q = m.params[i].share()
+        if (q.mode != "own") { return Err(mpError(
+          q.pos,
+          "module parameter `${q.name}` is passed by value (no `&` or `&mut`)"
+        )) }
+        val t = p.nodes[q.ty - 1].share()
+        if (!miParamOk(walk, seen, mods, t)) {
+          return Err(mpError(
+            t.pos,
+            "module parameter `${q.name}` must have type `Bool`, an integer type, or an `Array` of one with a literal size"
+          ))
+        }
+        seen.push(q.name.share())
+        val k = miModule(p, t.name)
+        if (t.kind == "named" && k != 0) {
+          aliases.push(MiAlias(
+            q.name.share(),
+            q.name.share(),
+            t.name.share(),
+            miMembers(p, p.decls[k - 1])
+          ))
+        }
+      }
+      for (i in 0u64 until m.members.len) {
+        val d = p.decls[m.members[i] - 1].share()
+        if (mpHas(
+          seen,
+          d.name
+        )) { return Err(mpError(d.pos, "duplicate declaration `${d.name}` in module `${n}`")) }
+        seen.push(d.name.share())
+      }
+      val env = MiEnv(insts.share(), n.share(), seen, "${n}.", aliases, Buf<MpBinding>())
+      for (i in 0u64 until m.members.len) {
+        val discard = miRenameDecl(walk, env, p.decls[m.members[i] - 1])
+        if (walk.errors.len != 0) { return Err(walk.errors[0].share()) }
+      }
+    }
+  }
+  var placed = Buf<String>()
+  var ordered = Buf<U64>()
+  while (pending.len != 0) {
+    var ready = Buf<U64>()
+    var rest = Buf<U64>()
+    for (i in 0u64 until pending.len) {
+      val id = pending[i]
+      if (miDependency(p, p.decls[id - 1], insts, placed) == 0) { ready.push(id) }
+      else { rest.push(id) }
+    }
+    if (ready.len == 0) {
+      val d = p.decls[rest[0] - 1].share()
+      val a = p.nodes[miDependency(p, d, insts, placed) - 1].share()
+      return Err(mpError(
+        a.pos,
+        "`${a.name}` and `${d.name}` are instances of each other (a cycle of module parameters)"
+      ))
+    }
+    for (i in 0u64 until ready.len) { placed.push(p.decls[ready[i] - 1].name.share()) }
+    ordered.append(ready)
+    pending = rest
+  }
+  var decls = Buf<U64>()
+  var emitted = false
+  for (i in 0u64 until p.top.len) {
+    if (p.decls[p.top[i] - 1].kind == "inst") {
+      if (!emitted) { decls.append(ordered)
+        emitted = true }
+    } else { decls.push(p.top[i]) }
+  }
+  var tyAl = Buf<MpBinding>()
+  var s = MiState(p.nodes.share(), Buf<String>())
+  val empty = Buf<String>()
+  for (i in 0u64 until ordered.len) {
+    val d = p.decls[ordered[i] - 1].share()
+    val m = p.decls[miModule(p, d.moduleName) - 1].share()
+    for (j in 0u64 until m.members.len) {
+      val md = p.decls[m.members[j] - 1].share()
+      if (md.kind == "typeAlias") {
+        val env = miInstanceEnv(s, p, d, m, insts, insts, tyAl, false)
+        val ty = miRename(s, env, empty, md.types[0])
+        if (s.errors.len != 0) { return Err(s.errors[0].share()) }
+        tyAl.push(MpBinding("${d.name}.${md.name}", ty))
+      }
+    }
+  }
+  val top = MiEnv(insts.share(), "", Buf<String>(), "", Buf<MiAlias>(), tyAl.share())
+  var out = Buf<MiDecl>()
+  var done = Buf<MiAlias>()
+  for (i in 0u64 until decls.len) {
+    val d = p.decls[decls[i] - 1].share()
+    if (d.kind == "inst") {
+      val m = p.decls[miModule(p, d.moduleName) - 1].share()
+      val env = miInstanceEnv(s, p, d, m, insts, done, tyAl, true)
+      if (s.errors.len != 0) { return Err(s.errors[0].share()) }
+      done.push(insts[miAlias(insts, d.name) - 1].share())
+      for (j in 0u64 until m.params.len) {
+        val q = m.params[j].share()
+        if (miAlias(env.aliases, q.name) == 0) {
+          val ty = miRename(s, env, empty, q.ty)
+          val value = miRename(s, top, empty, d.args[j])
+          val pos = p.nodes[d.args[j] - 1].pos
+          out.push(MiDecl(
+            0,
+            "const",
+            pos,
+            "${d.name}.${q.name}",
+            Buf<MiParam>(),
+            mpOne(ty),
+            value,
+            Buf<U64>(),
+            Buf<U64>(),
+            Buf<U64>(),
+            "",
+            MpPos(0, 0),
+            Buf<U64>(),
+            Buf<U64>()
+          ))
+        }
+      }
+      for (j in 0u64 until m.members.len) {
+        val md = p.decls[m.members[j] - 1].share()
+        if (md.kind != "typeAlias") { out.push(miRenameDecl(s, env, md)) }
+      }
+    } else if (d.kind != "module") { out.push(miRenameDecl(s, top, d)) }
+    if (s.errors.len != 0) { return Err(s.errors[0].share()) }
+  }
+  var ids = Buf<U64>()
+  for (i in 0u64 until out.len) { ids.push(i + 1) }
+  Ok(MiProgram(s.nodes.share(), out, ids))
+}
