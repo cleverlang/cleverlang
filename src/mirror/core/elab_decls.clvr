@@ -1,0 +1,233 @@
+package cleverc
+
+data SavedTvars(val vs: Buf<Bytes>,val bounds: Buf<Bounds>,val subst: Buf<NamedTy>)
+fun St.pushTvars(&mut this,vs: Buf<Bytes>,bounds: Buf<Bounds>,subst: Buf<NamedTy>): SavedTvars {
+  val saved = SavedTvars(this.tvars.share(),this.tbounds.share(),this.tsubst.share())
+  this.tvars = vs
+  this.tbounds = bounds
+  this.tsubst = subst
+  saved
+}
+fun St.popTvars(&mut this,prior: SavedTvars) {
+  this.tvars = prior.vs.share()
+  this.tbounds = prior.bounds.share()
+  this.tsubst = prior.subst.share()
+}
+fun eraseName(xs: &Buf<Bytes>,n: &Bytes): Buf<Bytes> {
+  var r = Buf<Bytes>()
+  var erased = false
+  for (i in 0u64 until xs.len) {
+    if (!erased && coreEq(xs[i],n)) { erased = true }
+    else { r.push(xs[i].share()) }
+  }
+  r
+}
+fun St.checkTparams(&this,ps: &Buf<PosName>,what: &Bytes): Bytes? {
+  for (i in 0u64 until ps.len) {
+    val n = ps[i].name.share()
+    var count = 0u64
+    for (j in 0u64 until ps.len) { if (coreEq(ps[j].name,n)) { count = count+1u64 } }
+    if (count > 1u64) {
+      return Some(ps[i].pos.errorAt(coreEnclose(coreEnclose(b"type parameter `",n,b"` of "),what,b" is declared twice")))
+    }
+    val builtin = builtinTy(n)
+    if (builtin != null || this.findDecl(n) != null || coreEq(n,b"Array") || coreEq(n,b"Slice") ||
+        coreEq(n,b"Bytes") || coreEq(n,b"Vec") || coreEq(n,b"Secret") || coreEq(n,b"Option") ||
+        coreEq(n,b"Result") || coreEq(n,b"Buf") || coreEq(n,b"This")) {
+      return Some(ps[i].pos.errorAt(coreEnclose(coreEnclose(b"type parameter `",n,b"` of "),what,b" has the name of a type")))
+    }
+  }
+  null
+}
+partial fun ElabContext.resolveParams(&mut this,h: &ResolveHooks,ps: &Buf<SyntaxParam>,host: Bool,isLaw: Bool): Result<Buf<Param>,Bytes> {
+  var out = Buf<Param>()
+  for (i in 0u64 until ps.len) {
+    for (j in 0u64 until out.len) {
+      if (coreEq(out[j].name,ps[i].name)) { return Err(ps[i].pos.errorAt(coreEnclose(b"duplicate parameter `",ps[i].name,b"`"))) }
+    }
+    val mode = ps[i].mode.mode()
+    val u = if (isLaw) TyUse.LawParam else if (mode == BorrowMode.Own) TyUse.ParamOwn(host) else TyUse.ParamRef(host)
+    val x = this.resolveTyAt(h,u,ps[i].ty)?
+    out.push(Param(ps[i].pos,ps[i].name.share(),x.ty,mode,x.labels))
+  }
+  Ok(out)
+}
+partial fun ElabContext.getData(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<DataDef,Bytes> {
+  val found = findRecord(this.s.datas,n)
+  if (found != null) { return Ok(this.s.datas[found].share()) }
+  if (coreContains(this.s.dataBusy,n)) { return Err(p.errorAt(coreEnclose(b"record `",n,b"` is defined in terms of itself"))) }
+  val i = this.s.findDecl(n)
+  if (i == null) { return Err(p.errorAt(coreEnclose(b"unknown record `",n,b"`"))) }
+  val d = this.s.decls[i].share()
+  if (d.kind != DeclKind.Data) { return Err(p.errorAt(coreEnclose(b"unknown record `",n,b"`"))) }
+  this.s.dataBusy = corePrepend(d.name.share(),this.s.dataBusy)
+  val ps = tparamNames(d.tparams)
+  val saved = this.s.pushTvars(ps.share(),Buf<Bounds>(),Buf<NamedTy>())
+  val err = this.s.checkTparams(d.tparams,coreEnclose(b"`",n,b"`"))
+  if (err != null) { return Err(err.share()) }
+  var fs = Buf<FieldDef>()
+  for (j in 0u64 until d.fields.len) {
+    val f = d.fields[j].share()
+    if (findField(fs,f.name) != null) { return Err(f.pos.errorAt(coreEnclose(coreEnclose(b"duplicate field `",f.name,b"` in `"),n,b"`"))) }
+    if (f.mutable) { return Err(f.pos.errorAt(coreEnclose(b"field `",f.name,b"`: `var` fields are not supported in v0 (fields are `val`)"))) }
+    val x = this.resolveTyAt(h,TyUse.Field,f.ty)?
+    if (this.mentionsBusyEnum(x.ty)) {
+      return Err(f.pos.errorAt(coreEnclose(coreEnclose(b"not implemented yet: a record field (`",n,b"."),f.name,b"`) inside the definition of a recursive enum; hold the value in an enum variant instead")))
+    }
+    fs.push(FieldDef(f.name.share(),x.ty,x.labels,false,f.priv,f.privLines))
+  }
+  val dd = DataDef(d.name.share(),fs,false,Buf<VariantDef>(),null,ps,null,d.align)
+  this.s.datas.push(dd.share())
+  this.s.dataBusy = eraseName(this.s.dataBusy,n)
+  this.s.popTvars(saved)
+  Ok(dd)
+}
+partial fun ElabContext.mentionsBusyEnum(&this,id: U64): Bool {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreContains(this.s.dataBusy,t.name) && this.isDecl(t.name,DeclKind.Enum)) { return true }
+  }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (this.mentionsBusyEnum(cs[i])) { return true } }
+  false
+}
+fun unboxable(t: &Ty): Bytes? = when (t) {
+  is Ty.Adt -> null
+  is Ty.Array -> Some(b"an array")
+  is Ty.Buf -> Some(b"a buffer")
+  is Ty.Tuple -> Some(b"a tuple")
+  else -> Some(b"not an enum or record")
+}
+
+data DefaultParam(val pos: Pos,val name: Bytes,val fallback: U64?,val param: Param)
+partial fun ElabContext.checkDefaults(&mut this,h: &ResolveHooks,what: &Bytes,ps: &Buf<DefaultParam>): Result<Bool,Bytes> {
+  for (k in 0u64 until ps.len) {
+    val e = ps[k].fallback
+    if (e != null) {
+      if (ps[k].param.mode != BorrowMode.Own) {
+        return Err(ps[k].pos.errorAt(coreEnclose(coreEnclose(b"parameter `",ps[k].name,b"` of "),what,b" is borrowed and cannot have a default")))
+      }
+      val ns = identsOfText(this.sx.exprText(e))
+      for (i in 0u64 until ns.len) {
+        for (j in k+1u64 until ps.len) {
+          if (coreEq(ns[i],ps[j].name)) {
+            val msg = coreEnclose(coreEnclose(coreEnclose(b"the default of `",ps[k].name,b"` refers to `"),ns[i],b"`, a later parameter of "),what,b"; a default may use constants and earlier parameters only")
+            return Err(this.sx.exprs[e].position().errorAt(msg))
+          }
+        }
+      }
+      val saved = this.s.f.share()
+      this.s.f = emptyFState()
+      for (i in 0u64 until k) {
+        if (ps[i].param.mode == BorrowMode.Own) {
+          val sx = this.sx.share()
+          val pool = this.a.types.share()
+          val l = this.s.bindLocal(sx,pool,ps[i].pos,ps[i].name,ps[i].param.ty,LocalKind.Val)?
+        }
+      }
+      val elab = h.elabExpr
+      val x = elab(this,e,Some(ps[k].param.ty))?
+      this.s.f = saved
+    }
+  }
+  Ok(true)
+}
+partial fun ElabContext.getEnum(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<DataDef,Bytes> {
+  val found = findRecord(this.s.datas,n)
+  if (found != null) { return Ok(this.s.datas[found].share()) }
+  if (coreContains(this.s.dataBusy,n)) {
+    return Ok(DataDef(corePart(n,0u64,n.len),Buf<FieldDef>(),true,Buf<VariantDef>(),null,Buf<Bytes>(),null,0u64))
+  }
+  val di = this.s.findDecl(n)
+  if (di == null) { return Err(p.errorAt(coreEnclose(b"unknown enum `",n,b"`"))) }
+  val d = this.s.decls[di].share()
+  if (d.kind != DeclKind.Enum) { return Err(p.errorAt(coreEnclose(b"unknown enum `",n,b"`"))) }
+  this.s.dataBusy = corePrepend(d.name.share(),this.s.dataBusy)
+  val ps = tparamNames(d.tparams)
+  val saved = this.s.pushTvars(ps.share(),Buf<Bounds>(),Buf<NamedTy>())
+  val err = this.s.checkTparams(d.tparams,coreEnclose(b"`enum ",n,b"`"))
+  if (err != null) { return Err(err.share()) }
+  if (ps.len > 0u64 && d.repr != null) { return Err(d.pos.errorAt(b"a generic enum cannot have a repr type")) }
+  if (d.variants.len > 65536u64) {
+    return Err(d.pos.errorAt(coreEnclose(coreEnclose(b"`enum ",n,b"` has "),coreNat(d.variants.len),b" variants; at most 65536 are allowed")))
+  }
+  var repr: Width? = null
+  val te = d.repr
+  if (te != null) {
+    val ty = this.resolveTy(h,te)?
+    val w = this.a.types.ts[ty].width()
+    if (w != Some(Width.W8) && w != Some(Width.W16) && w != Some(Width.W32)) {
+      return Err(this.sx.types[te].position().errorAt(coreCat(coreEnclose(b"the repr type of `enum ",n,b"` must be U8, U16 or U32, found "),this.a.types.render(ty))))
+    }
+    repr = w
+  }
+  var explicitCount = 0u64
+  for (i in 0u64 until d.variants.len) {
+    if (d.variants[i].discr != null) { explicitCount = explicitCount+1u64 }
+  }
+  if (explicitCount != 0u64 && explicitCount != d.variants.len) {
+    return Err(d.pos.errorAt(coreEnclose(b"`enum ",n,b"`: give a discriminant to every variant or to none")))
+  }
+  if (explicitCount != 0u64 && repr == null) {
+    return Err(d.pos.errorAt(coreCat(coreCat(coreEnclose(b"`enum ",n,b"`: explicit discriminants need a repr type (`enum "),n),b": U8 { .. }`)")))
+  }
+  var vs = Buf<VariantDef>()
+  var recursive = 0u64
+  for (k in 0u64 until d.variants.len) {
+    val v = d.variants[k].share()
+    for (j in 0u64 until vs.len) {
+      if (coreEq(vs[j].name,v.name)) { return Err(v.pos.errorAt(coreEnclose(coreEnclose(b"duplicate variant `",v.name,b"` in `enum "),n,b"`"))) }
+    }
+    if (repr != null && v.fields.len != 0u64) {
+      return Err(v.pos.errorAt(coreEnclose(b"`enum ",n,b"` has a repr type, so its variants cannot have fields")))
+    }
+    val discr = v.discr ?: k
+    val width = repr
+    if (width != null) {
+      if (!width.fits(discr.toU128())) {
+        return Err(v.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"discriminant ",coreNat(discr),b" of `"),n,b"."),v.name,b"` does not fit in "),width.typeName(),b" (max "),coreNum(width.maxVal()),b")")))
+      }
+    }
+    for (j in 0u64 until vs.len) {
+      if (vs[j].discr == discr) {
+        return Err(v.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"discriminant ",coreNat(discr),b" of `"),n,b"."),v.name,b"` is already used")))
+      }
+    }
+    var fs = Buf<FieldDef>()
+    var defaults = Buf<DefaultParam>()
+    var hasDefault = false
+    var hasBox = false
+    for (j in 0u64 until v.fields.len) {
+      val f = v.fields[j].share()
+      if (findField(fs,f.name) != null) { return Err(f.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"duplicate field `",f.name,b"` in `"),n,b"."),v.name,b"`"))) }
+      if (f.mutable) { return Err(f.pos.errorAt(coreEnclose(b"field `",f.name,b"`: enum fields are `val`"))) }
+      val x = this.resolveTyAt(h,TyUse.Field,f.ty)?
+      if (x.labels != 0u64) {
+        return Err(f.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"field `",f.name,b"` of `"),n,b"."),v.name,b"`: enum fields are public (no `Secret`)")))
+      }
+      val boxed = this.mentionsBusyEnum(x.ty)
+      if (boxed) {
+        hasBox = true
+        val why = unboxable(this.a.types.ts[x.ty])
+        if (why != null) {
+          return Err(f.pos.errorAt(coreEnclose(coreEnclose(b"not implemented yet: a field of a recursive enum whose type is ",why,b" ("),this.a.types.render(x.ty),b")")))
+        }
+      }
+      fs.push(FieldDef(f.name.share(),x.ty,0u64,boxed,false,null))
+      hasDefault = hasDefault || f.fallback != null
+      val prm = Param(Pos(0u64,0u64),f.name.share(),x.ty,BorrowMode.Own,0u64)
+      defaults.push(DefaultParam(f.pos,f.name.share(),f.fallback,prm))
+    }
+    if (hasDefault) { val checked = this.checkDefaults(h,coreEnclose(coreEnclose(b"`",n,b"."),v.name,b"`"),defaults)? }
+    if (hasBox) { recursive = recursive+1u64 }
+    vs.push(VariantDef(v.name.share(),fs,discr))
+  }
+  if (recursive > 0u64 && recursive == vs.len) {
+    return Err(d.pos.errorAt(coreEnclose(b"recursive enum `",n,b"` needs a variant without a field of its own type (else it has no finite value)")))
+  }
+  val dd = DataDef(d.name.share(),Buf<FieldDef>(),true,vs,repr,ps,null,0u64)
+  this.s.datas.push(dd.share())
+  this.s.dataBusy = eraseName(this.s.dataBusy,n)
+  this.s.popTvars(saved)
+  Ok(dd)
+}
