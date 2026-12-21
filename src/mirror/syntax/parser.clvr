@@ -1,0 +1,1087 @@
+package cleverc
+
+import std.strings.*
+
+data PState(val toks: Buf<Token>, val i: U64, val ignoreNl: Bool, val noTrailing: Bool,
+  val loopHints: Buf<LoopHint>, val loopInvs: Buf<LocatedInv>, val errs: Buf<String>,
+  val arena: SyntaxArena, val edits: Buf<TokenEdit>)
+data TokenEdit(val index: U64, val old: Token)
+data Layout(val ignore: Bool, val noTrailing: Bool)
+data Cursor(val i: U64, val layout: Layout, val edits: U64, val hints: U64,
+  val invs: Buf<LocatedInv>, val errors: U64, val types: U64, val exprs: U64,
+  val lvalues: U64, val stmts: U64, val decls: U64)
+
+partial fun parser(ts: Buf<Token>, arena: SyntaxArena): PState =
+  PState(ts,0,false,false,Buf<LoopHint>(),Buf<LocatedInv>(),Buf<String>(),arena,Buf<TokenEdit>())
+partial fun PState.save(&this): Cursor =
+  Cursor(this.i,Layout(this.ignoreNl,this.noTrailing),this.edits.len,this.loopHints.len,
+    this.loopInvs.share(),this.errs.len,this.arena.types.len,this.arena.exprs.len,
+    this.arena.lvalues.len,this.arena.stmts.len,this.arena.decls.len)
+partial fun PState.layout(&mut this, ignore: Bool): Layout {
+  val old = Layout(this.ignoreNl,this.noTrailing)
+  this.ignoreNl = ignore
+  if (ignore) { this.noTrailing = false }
+  old
+}
+partial fun PState.restore(&mut this, old: Layout) {
+  this.ignoreNl = old.ignore
+  this.noTrailing = old.noTrailing
+}
+partial fun PState.rollback(&mut this, c: &Cursor, errors: Bool) {
+  this.i = c.i
+  this.restore(c.layout)
+  while (this.edits.len > c.edits) {
+    val j = this.edits.len-1
+    val e = this.edits[j].share()
+    this.toks[e.index] = e.old.share()
+    this.edits.truncate(j)
+  }
+  this.loopHints.truncate(c.hints)
+  this.loopInvs = c.invs.share()
+  if (errors) { this.errs.truncate(c.errors) }
+  this.arena.types.truncate(c.types)
+  this.arena.exprs.truncate(c.exprs)
+  this.arena.lvalues.truncate(c.lvalues)
+  this.arena.stmts.truncate(c.stmts)
+  this.arena.decls.truncate(c.decls)
+}
+partial fun PState.posAt(&this, j: U64): Pos {
+  if (j < this.toks.len) { return this.toks[j].pos }
+  if (this.toks.len == 0) { return Pos(1,1) }
+  val t = this.toks[this.toks.len-1].share()
+  if (t.tok.share() is Tok.Eof) t.pos else t.stop
+}
+partial fun PState.at(&this, j: U64): Tok = if (j < this.toks.len) this.toks[j].tok.share() else Tok.Eof
+partial fun PState.skipNlFrom(&this, start: U64): U64 {
+  var j = start
+  while (this.at(j) is Tok.Newline) { j += 1 }
+  j
+}
+partial fun PState.skipNls(&mut this) { val j = this.skipNlFrom(this.i); this.i = j }
+partial fun PState.skipSeps(&mut this) {
+  while (this.at(this.i) is Tok.Newline || this.at(this.i) is Tok.Semi) { this.i += 1 }
+}
+partial fun PState.peek(&mut this): Tok {
+  if (this.ignoreNl) { this.skipNls() }
+  this.at(this.i)
+}
+partial fun PState.here(&mut this): Pos {
+  if (this.ignoreNl) { this.skipNls() }
+  this.posAt(this.i)
+}
+partial fun PState.bump(&mut this): Pos {
+  val p = this.here()
+  if (!(this.at(this.i) is Tok.Eof)) { this.i += 1 }
+  p
+}
+partial fun PState.next(&this): U64 = if (this.ignoreNl) this.skipNlFrom(this.i+1) else this.i+1
+fun Tok.word(&this): String = if (this is Tok.Ident) this.name.share() else ""
+fun Tok.id(&this, n: &String): Bool = this is Tok.Ident && this.name == n
+fun Tok.kw(&this, k: Keyword): Bool = this is Tok.Kw && this.k == k
+partial fun syntaxHelp(prev: &Tok, t: &Tok): String? {
+  val w = t.word()
+  if (w == "as") { return "Clever has no `as` cast: convert with `.toU64()` (widening), `.checkedU32()` (traps when the value does not fit) or `.truncU32()` (keeps the low bits)" }
+  if (t is Tok.Question || prev is Tok.Question) { return "Clever has no `c ? a : b`: write `if (c) a else b`" }
+  if ((prev is Tok.Plus && t is Tok.Plus) || (prev is Tok.Minus && t is Tok.Minus)) { return "Clever has no `++` or `--`: write `x += 1` or `x -= 1`" }
+  if (w == "fn" || w == "func" || w == "function" || w == "def") { return "a function is declared with `fun`: `fun f(x: U64): U64 { .. }`" }
+  if (w == "struct" || w == "class" || w == "record" || w == "union" || w == "interface") { return "a record is `data Name(val x: T, ..)`, a sum type `enum Name { A, B(val x: T) }`, an interface a `trait`" }
+  if (prev.id("let") && w.len > 0) { return "a binding is `val x = ..` (immutable) or `var x = ..` (mutable)" }
+  if (prev is Tok.Rparen && t is Tok.Arrow) { return "the result type follows a colon: `fun f(x: U64): U64 { .. }`" }
+  if (t is Tok.Star && (prev is Tok.Assign || prev is Tok.Lparen || prev is Tok.Comma || prev.kw(Keyword.Return) || prev is Tok.Newline)) { return "Clever has no `*` dereference: a borrowed value is used by its name" }
+  if (t is Tok.Rbrace) { return "this `}` closes nothing: check the braces before it" }
+  null
+}
+partial fun PState.failAt(&mut this, p: Pos, msg: &String) {
+  val lo = this.i-natMin(this.i,3)
+  var help: String? = null
+  for (k in lo until lo+7) {
+    if (k < this.toks.len && this.toks[k].pos == p) {
+      val t = this.at(k)
+      if (k == 0) { help = syntaxHelp(Tok.Newline,t) }
+      else if (!(t is Tok.Rbrace) || msg.contains("after the declaration")) { help = syntaxHelp(this.at(k-1),t) }
+      break
+    }
+  }
+  diagAdd(this.errs,withHelpOpt(p.errorAt(msg),help))
+}
+partial fun PState.expected(&mut this, what: &String) {
+  val t = this.peek()
+  val p = this.here()
+  this.failAt(p,"expected $what, got ${t.describe()}")
+}
+partial fun PState.ident(&mut this, what: &String): String? {
+  val t = this.peek()
+  if (t is Tok.Ident) { this.bump(); return t.name.share() }
+  this.expected(what)
+  null
+}
+partial fun PState.replace(&mut this, t: Tok) {
+  val i = this.i
+  val old = this.toks[i].share()
+  this.toks[i] = Token(t,Pos(old.pos.line,old.pos.col+1),old.stop)
+  this.edits.push(TokenEdit(i,old))
+}
+partial fun PState.closeAngle(&mut this, what: &String): Bool? {
+  val t = this.peek()
+  when (t) {
+    Tok.Gt -> { this.bump() }
+    Tok.Shr -> this.replace(Tok.Gt)
+    Tok.Ge -> this.replace(Tok.Assign)
+    Tok.ShrEq -> this.replace(Tok.Ge)
+    else -> { this.expected(what); return null }
+  }
+  true
+}
+partial fun PState.comma(&mut this): Bool? {
+  val t = this.peek()
+  if (t is Tok.Comma) { this.bump() }
+  else if (!(t is Tok.Rparen)) { this.expected("`,` or `)`"); return null }
+  true
+}
+fun clauseKeyword(n: &String): Bool =
+  n == "decreases" || n == "requires" || n == "ensures" || n == "models" || n == "by"
+fun binOpOf(t: &Tok): BinOp? = when (t) {
+  Tok.Plus -> BinOp.Add
+  Tok.Minus -> BinOp.Sub
+  Tok.Star -> BinOp.Mul
+  Tok.PlusWrap -> BinOp.AddWrap
+  Tok.MinusWrap -> BinOp.SubWrap
+  Tok.StarWrap -> BinOp.MulWrap
+  Tok.Slash -> BinOp.Div
+  Tok.Percent -> BinOp.Rem
+  Tok.Amp -> BinOp.Band
+  Tok.Pipe -> BinOp.Bor
+  Tok.Caret -> BinOp.Bxor
+  Tok.Shl -> BinOp.Shl
+  Tok.Shr -> BinOp.Shr
+  Tok.EqEq -> BinOp.Eq
+  Tok.BangEq -> BinOp.Ne
+  Tok.Lt -> BinOp.Lt
+  Tok.Le -> BinOp.Le
+  Tok.Gt -> BinOp.Gt
+  Tok.Ge -> BinOp.Ge
+  Tok.AndAnd -> BinOp.And
+  Tok.OrOr -> BinOp.Or
+  else -> null
+}
+fun assignOpOf(t: &Tok): BinOp? = when (t) {
+  Tok.PlusEq -> BinOp.Add
+  Tok.MinusEq -> BinOp.Sub
+  Tok.StarEq -> BinOp.Mul
+  Tok.SlashEq -> BinOp.Div
+  Tok.PercentEq -> BinOp.Rem
+  Tok.PlusWrapEq -> BinOp.AddWrap
+  Tok.MinusWrapEq -> BinOp.SubWrap
+  Tok.StarWrapEq -> BinOp.MulWrap
+  Tok.AmpEq -> BinOp.Band
+  Tok.PipeEq -> BinOp.Bor
+  Tok.CaretEq -> BinOp.Bxor
+  Tok.ShlEq -> BinOp.Shl
+  Tok.ShrEq -> BinOp.Shr
+  else -> null
+}
+
+partial fun ArrayLen.text(&this): String = when (this) {
+  is ArrayLen.Lit -> this.n.share()
+  is ArrayLen.Name -> this.n.share()
+}
+partial fun SyntaxArena.tyList(&this, xs: &Buf<U64>): String {
+  var names = Buf<String>()
+  for (i in 0u64 until xs.len) { names.push(this.tyStr(xs[i])) }
+  strJoin(names,", ")
+}
+partial fun SyntaxArena.tyStr(&this, i: U64): String {
+  val t = this.types[i].share()
+  when (t) {
+    is TypeExpr.Named -> t.name.share()
+    is TypeExpr.Array -> "Array<${this.tyStr(t.elem)}, ${t.len.text()}>"
+    is TypeExpr.App -> "${t.name}<${this.tyList(t.args)}>"
+    is TypeExpr.IntArg -> t.value.share()
+    is TypeExpr.Tuple -> "(${this.tyList(t.elems)})"
+    is TypeExpr.Optional -> "${this.tyStr(t.inner)}?"
+    is TypeExpr.Fn -> {
+      var pre = if (t.once) "once " else ""
+      var xs = Buf<String>()
+      for (j in 0u64 until t.params.len) {
+        val q = t.params[j]
+        val m = when (q.mode) { BorrowKind.Own -> ""; BorrowKind.Ref -> "&"; BorrowKind.RefMut -> "&mut " }
+        val name = "$m${this.tyStr(q.ty)}"
+        if (j == 0 && t.hasRecv) { pre = "$pre($name)." } else { xs.push(name) }
+      }
+      val args = strJoin(xs,", ")
+      "$pre($args) -> ${this.tyStr(t.ret)}"
+    }
+  }
+}
+partial fun PState.parseArrayLen(&mut this): ArrayLen? {
+  val p = this.here()
+  val t = this.peek()
+  if (t is Tok.IntLit) { this.bump(); return ArrayLen.Lit(t.value.share()) }
+  val n = this.ident("an array length (an integer literal or a constant name)")?
+  ArrayLen.Name(p,this.qualified(n))
+}
+partial fun PState.qualified(&mut this, n: &String): String {
+  if (this.peek() is Tok.Dot) {
+    val m = this.at(this.i+1)
+    if (m is Tok.Ident) { this.bump(); this.bump(); return "$n.${m.name}" }
+  }
+  n.share()
+}
+partial fun PState.parseTypeArg(&mut this): U64? {
+  val t = this.peek()
+  if (t is Tok.IntLit) { val p = this.bump(); return this.arena.addTypeExpr(TypeExpr.IntArg(p,t.value.share())) }
+  this.parseType()
+}
+partial fun PState.optChain(&mut this, p: Pos, base: U64, split: Bool): U64 {
+  var ty = base
+  while (this.peek() is Tok.Question) { this.bump(); ty = this.arena.addTypeExpr(TypeExpr.Optional(p,ty)) }
+  if (split && this.peek() is Tok.QuestionDot && this.at(this.next()) is Tok.Lparen) {
+    this.replace(Tok.Dot)
+    ty = this.arena.addTypeExpr(TypeExpr.Optional(p,ty))
+  }
+  ty
+}
+partial fun PState.parseType(&mut this): U64? {
+  val p = this.here()
+  val base = this.parseTypeBase()?
+  if (this.arena.types[base].share() is TypeExpr.Fn) { return base }
+  this.optChain(p,base,false)
+}
+partial fun PState.borrow(&mut this): BorrowKind {
+  if (this.peek().kw(Keyword.Mut)) { this.bump(); return BorrowKind.RefMut }
+  BorrowKind.Ref
+}
+partial fun PState.recvHint(&mut this, p: Pos, mode: BorrowKind, id: U64, once: Bool): Bool {
+  val t = this.arena.types[id].share()
+  if (t is TypeExpr.Fn && (!once || !t.once) && t.hasRecv && t.params.len > 0 && t.params[0].mode == BorrowKind.Own) {
+    var ps = t.params.share()
+    ps[0] = FnParam(mode,t.params[0].ty)
+    val i = this.arena.addTypeExpr(TypeExpr.Fn(Pos(),ps,t.ret,once || t.once,true))
+    val ty = this.arena.tyStr(i)
+    this.failAt(p,"a borrowed receiver in a function type needs parentheses: write `$ty`")
+    return true
+  }
+  false
+}
+partial fun PState.fnParams(&mut this, first: FnParam?): Buf<FnParam>? {
+  val old = this.layout(true)
+  var ps = Buf<FnParam>()
+  if (first != null) { ps.push(first) }
+  while (!(this.peek() is Tok.Rparen)) {
+    val p = this.here()
+    var mode = BorrowKind.Own
+    if (this.peek() is Tok.Amp) { this.bump(); mode = this.borrow() }
+    else if (this.peek() is Tok.AndAnd) { this.failAt(p,"`&&`: a parameter cannot borrow a borrow"); return null }
+    val ty = this.parseType()?
+    if (mode != BorrowKind.Own && this.recvHint(p,mode,ty,false)) { return null }
+    ps.push(FnParam(mode,ty))
+    this.comma()?
+  }
+  this.bump()
+  this.restore(old)
+  ps
+}
+partial fun PState.recvTail(&mut this, p: Pos, recv: FnParam): U64? {
+  this.bump(); this.bump()
+  val ps = this.fnParams(recv)?
+  if (!(this.peek() is Tok.Arrow)) { this.expected("`->` and the result type of a receiver function type `(&mut T).(..) -> R`"); return null }; this.bump()
+  val ret = this.parseType()?
+  this.arena.addTypeExpr(TypeExpr.Fn(p,ps,ret,false,true))
+}
+partial fun PState.typeTail(&mut this, p: Pos, i: U64): U64? {
+  val ty = this.optChain(p,i,true)
+  if (this.peek() is Tok.Dot && this.at(this.next()) is Tok.Lparen) { return this.recvTail(p,FnParam(BorrowKind.Own,ty)) }
+  ty
+}
+partial fun PState.parseTypeBase(&mut this): U64? {
+  val p = this.here()
+  val t = this.peek()
+  val once = t.id("once")
+  if (t is Tok.Amp || (once && this.at(this.next()) is Tok.Amp)) {
+    val saved = this.save()
+    if (once) { this.bump() }
+    val amp = this.bump()
+    val mode = this.borrow()
+    val f = this.parseTypeBase()
+    var hint = false
+    if (f != null) { hint = this.recvHint(amp,mode,f,once) }
+    this.rollback(saved,!hint)
+    if (hint) { return null }
+    if (once) { this.failAt(p,"`once` must be followed by a function type `(..) -> R`"); return null }
+  }
+  if (t is Tok.Amp || t is Tok.AndAnd) { this.failAt(p,"borrow types (`&T`, `&mut T`) are only allowed on function parameters"); return null }
+  if (t is Tok.Lparen) {
+    this.bump()
+    val ps = this.fnParams(null)?
+    if (this.peek() is Tok.Dot && this.at(this.next()) is Tok.Lparen) {
+      if (ps.len != 1) { this.failAt(p,"a receiver function type takes exactly one receiver before `.(..)`: `(&mut T).(A) -> R`"); return null }
+      return this.recvTail(p,ps[0])
+    }
+    if (this.peek() is Tok.Arrow) {
+      this.bump()
+      val ret = this.parseType()?
+      return this.arena.addTypeExpr(TypeExpr.Fn(p,ps,ret,false,false))
+    }
+    var xs = Buf<U64>()
+    for (j in 0u64 until ps.len) {
+      if (ps[j].mode != BorrowKind.Own) { this.failAt(p,"borrows (`&T`) are only allowed in the parameters of a function type `(&T) -> R`"); return null }
+      xs.push(ps[j].ty)
+    }
+    if (xs.len < 2) { this.failAt(p,"a tuple type needs at least two components: `(T1, T2)`"); return null }
+    return this.arena.addTypeExpr(TypeExpr.Tuple(p,xs))
+  }
+  if (t !is Tok.Ident) { this.expected("a type"); return null }
+  if (once) {
+    val j = this.next()
+    val nx = this.at(j)
+    this.bump()
+    if (nx is Tok.Ident && (clauseKeyword(nx.name) || nx.name == "invariant" || this.at(this.skipNlFrom(j+1)) is Tok.Colon)) {
+      return this.arena.addTypeExpr(TypeExpr.Named(p,"once"))
+    }
+    if (nx is Tok.Lparen || nx is Tok.Ident) {
+      val i = this.parseTypeBase()?
+      val f = this.arena.types[i].share()
+      if (f is TypeExpr.Fn && !f.once) { return this.arena.addTypeExpr(TypeExpr.Fn(f.pos,f.params.share(),f.ret,true,f.hasRecv)) }
+      this.failAt(p,"`once` must be followed by a function type `(..) -> R`"); return null
+    }
+    val ty = this.arena.addTypeExpr(TypeExpr.Named(p,"once"))
+    return this.typeTail(p,ty)
+  }
+  this.bump()
+  if (t.name == "Array") {
+    if (!(this.peek() is Tok.Lt)) { this.expected("`<` after `Array` (write `Array<T, N>`)"); return null }; this.bump()
+    val old = this.layout(true)
+    val elem = this.parseType()?
+    if (!(this.peek() is Tok.Comma)) { this.expected("`,` and the length in `Array<T, N>`"); return null }; this.bump()
+    val len = this.parseArrayLen()?
+    this.closeAngle("`>` to close `Array<T, N>`")?
+    this.restore(old)
+    val i = this.arena.addTypeExpr(TypeExpr.Array(p,elem,len))
+    return this.typeTail(p,i)
+  }
+  var name = t.name.share()
+  if (this.peek() is Tok.Dot) {
+    val m = this.at(this.next())
+    if (m is Tok.Ident) { this.bump(); this.bump(); name = "$name.${m.name}" }
+  }
+  var base = 0u64
+  if (this.peek() is Tok.Lt) {
+    this.bump()
+    val old = this.layout(true)
+    var args = Buf<U64>()
+    args.push(this.parseTypeArg()?)
+    while (this.peek() is Tok.Comma) { this.bump(); args.push(this.parseTypeArg()?) }
+    this.closeAngle("`>` to close `$name<...>`")?
+    this.restore(old)
+    base = this.arena.addTypeExpr(TypeExpr.App(p,name,args))
+  } else { base = this.arena.addTypeExpr(TypeExpr.Named(p,name)) }
+  this.typeTail(p,base)
+}
+
+fun canStartExpr(t: &Tok): Bool = t is Tok.Ident || t is Tok.IntLit || t is Tok.FloatLit ||
+  t is Tok.StrLit || t is Tok.BytesLit || t.kw(Keyword.True) || t.kw(Keyword.False) ||
+  t.kw(Keyword.If) || t.kw(Keyword.When) || t is Tok.Lparen || t is Tok.Lbracket ||
+  t is Tok.Lbrace || t is Tok.Minus || t is Tok.Bang || t is Tok.Tilde || t.kw(Keyword.Null)
+
+partial fun PState.parseExpr(&mut this): U64? { this.parseBin(1) }
+partial fun PState.parseBin(&mut this, minPrec: U64): U64? {
+  val p = this.here()
+  var lhs = this.parseUnary()?
+  while (true) {
+    val t = this.at(this.i)
+    val j = this.skipNlFrom(this.i)
+    val neg = t is Tok.Bang && this.at(this.i+1).kw(Keyword.Is)
+    if (minPrec <= 4 && this.at(j) is Tok.Elvis) {
+      this.i = j+1
+      this.skipNls()
+      val rhs = this.parseBin(4)?
+      lhs = this.arena.addExpr(Expr.Elvis(p,lhs,rhs))
+    } else if (minPrec <= 4 && (neg || t.kw(Keyword.Is))) {
+      this.bump()
+      if (neg) { this.bump() }
+      val q = this.parseQual()?
+      lhs = this.arena.addExpr(Expr.IsE(p,lhs,neg,q))
+    } else {
+      this.peek()
+      val op = binOpOf(this.at(j)) ?: break
+      if (op.prec() < minPrec || (op == BinOp.Sub && this.i != j)) { break }
+      this.i = j+1
+      this.skipNls()
+      val rhs = this.parseBin(op.prec()+1)?
+      lhs = this.arena.addExpr(Expr.Binary(p,op,lhs,rhs))
+    }
+  }
+  lhs
+}
+partial fun PState.parseQual(&mut this): String? {
+  val n = this.ident("a variant name")?
+  this.qualified(n)
+}
+partial fun PState.parseUnary(&mut this): U64? {
+  val t = this.peek()
+  val op = when (t) {
+    Tok.Minus -> UnOp.Neg
+    Tok.Bang -> UnOp.Not
+    Tok.Tilde -> UnOp.Bnot
+    else -> { return this.parsePostfix() }
+  }
+  val p = this.bump()
+  val a = this.parseUnary()?
+  this.arena.addExpr(Expr.Unary(p,op,a))
+}
+partial fun PState.parsePostfix(&mut this): U64? {
+  val p = this.here()
+  var e = this.parsePrimary()?
+  while (true) {
+    val t = this.peek()
+    val j = this.skipNlFrom(this.i)
+    val nx = this.at(j)
+    if (nx is Tok.Dot || nx is Tok.QuestionDot) {
+      this.i = j+1
+      e = this.parseMember(p,e,nx is Tok.QuestionDot)?
+    } else if (t is Tok.Lbracket) {
+      this.bump()
+      val old = this.layout(true)
+      val x = this.parseExpr()?
+      if (!(this.peek() is Tok.Rbracket)) { this.expected("`]` to close the index"); return null }; this.bump()
+      this.restore(old)
+      e = this.arena.addExpr(Expr.Index(p,e,x))
+    } else if (t is Tok.Question) { this.bump(); e = this.arena.addExpr(Expr.TryE(p,e)) }
+    else if (t is Tok.Bang && this.at(this.i+1) is Tok.Bang) { this.bump(); this.bump(); e = this.arena.addExpr(Expr.Unwrap(p,e)) }
+    else { break }
+  }
+  e
+}
+partial fun PState.parseMember(&mut this, p: Pos, recv: U64, safe: Bool): U64? {
+  if (safe) {
+    val n = this.ident("a field or method name after `?.`")?
+    var args: Buf<Arg>? = null
+    if (this.peek() is Tok.Lparen) { args = this.parseArgs()? }
+    return this.arena.addExpr(Expr.SafeMember(p,recv,n,args))
+  }
+  val t = this.peek()
+  if (t is Tok.Dot) { val q = this.here(); this.failAt(q,"`..` ranges are not supported; write `lo until hi`"); return null }
+  if (t is Tok.IntLit && t.suffix == null) { this.bump(); return this.arena.addExpr(Expr.TupleField(p,recv,t.value.share())) }
+  val n = this.ident("a field or method name after `.`")?
+  if (n == "records" && this.peek() is Tok.Lt) {
+    this.bump()
+    val r = this.ident("a record name in `records<R>`")?
+    this.closeAngle("`>` to close `records<R>`")?
+    if (!(this.peek() is Tok.Lparen)) { val q = this.here(); this.failAt(q,"expected `(off, n)` after `records<R>`"); return null }
+    val args = this.parseArgs()?
+    return this.arena.addExpr(Expr.MethodCall(p,recv,"records<$r>",args))
+  }
+  if (this.peek() is Tok.Lparen || (this.peek() is Tok.Lbrace && !this.noTrailing)) {
+    val args = this.callArgs()?
+    return this.arena.addExpr(Expr.MethodCall(p,recv,n,args))
+  }
+  this.arena.addExpr(Expr.Field(p,recv,n))
+}
+partial fun PState.callArgs(&mut this): Buf<Arg>? {
+  var args = Buf<Arg>()
+  if (this.peek() is Tok.Lparen) { args = this.parseArgs()? }
+  if (this.peek() is Tok.Lbrace && !this.noTrailing) {
+    val p = this.here()
+    val l = this.parseLambda()?
+    args.push(Arg(p,null,l,true))
+  }
+  args
+}
+data LambdaHeader(val next: U64, val params: Buf<Located>)
+partial fun PState.lambdaHeader(&this): LambdaHeader? {
+  var j = this.skipNlFrom(this.i+1)
+  var ps = Buf<Located>()
+  for (fuel in 0u64 until 64u64) {
+    val t = this.at(j)
+    if (t is Tok.Arrow && ps.len == 0) { return LambdaHeader(j+1,ps) }
+    if (t !is Tok.Ident) { return null }
+    ps.push(Located(this.posAt(j),t.name.share()))
+    val nx = this.at(j+1)
+    if (nx is Tok.Arrow) { return LambdaHeader(j+2,ps) }
+    if (nx !is Tok.Comma) { return null }
+    j += 2
+  }
+  null
+}
+partial fun PState.parseLambda(&mut this): U64? {
+  val p = this.here()
+  val h = this.lambdaHeader()
+  var params: Buf<Located>? = null
+  if (h != null) { this.i = h.next; params = h.params.share() } else { this.bump() }
+  val ss = this.stmtsUntil(p)?
+  this.arena.addExpr(Expr.Lambda(p,params,ss))
+}
+partial fun PState.parseArgs(&mut this): Buf<Arg>? {
+  if (!(this.peek() is Tok.Lparen)) { this.expected("`(`"); return null }; this.bump()
+  val old = this.layout(true)
+  var args = Buf<Arg>()
+  while (!(this.peek() is Tok.Rparen)) {
+    val p = this.here()
+    val t = this.peek()
+    val j = this.skipNlFrom(this.i+1)
+    var n: String? = null
+    if (t is Tok.Ident && this.at(j) is Tok.Assign) { n = t.name.share(); this.i = j+1 }
+    args.push(Arg(p,n,this.parseExpr()?))
+    this.comma()?
+  }
+  this.bump()
+  this.restore(old)
+  args
+}
+
+partial fun PState.typeArgs(&mut this): Buf<U64>? {
+  this.bump()
+  var ts = Buf<U64>()
+  ts.push(this.parseType()?)
+  while (this.peek() is Tok.Comma) { this.bump(); ts.push(this.parseType()?) }
+  if (!(this.peek() is Tok.Gt)) { return null }
+  this.bump()
+  if (this.peek() is Tok.Lparen || (this.peek() is Tok.Lbrace && !this.noTrailing)) { return ts }
+  null
+}
+partial fun PState.gpu(&this): Bool =
+  this.at(this.i+1) is Tok.Lparen && this.at(this.i+2).id("gpu") && this.at(this.i+3) is Tok.Rparen
+
+partial fun PState.parseReduce(&mut this, p: Pos, gpu: Bool): U64? {
+  this.i += if (gpu) 5u64 else 2u64
+  var grain: U64? = null
+  if (this.peek() is Tok.Lparen) {
+    this.bump()
+    val gp = this.here()
+    if (this.ident("`grain`")? != "grain") { this.failAt(gp,"`par reduce(...)` takes only `grain = G`"); return null }
+    if (!(this.peek() is Tok.Assign)) { this.expected("`=` after `grain`"); return null }; this.bump()
+    grain = this.parseExpr()?
+    if (!(this.peek() is Tok.Rparen)) { this.expected("`)` after the grain size"); return null }; this.bump()
+  }
+  if (!(this.peek().kw(Keyword.For))) { this.expected("`for` after `par reduce`"); return null }; this.bump()
+  if (!(this.peek() is Tok.Lparen)) { this.expected("`(` after `for`"); return null }; this.bump()
+  val old = this.layout(true)
+  val idx = this.ident("the index variable")?
+  if (!(this.peek() is Tok.Comma)) { this.expected("`,`"); return null }; this.bump()
+  val srcs = this.chunkSrcs()?
+  this.restore(old)
+  this.skipNls()
+  if (!(this.peek() is Tok.Lbrace)) { this.expected("the `{ ... }` body of `par reduce for`"); return null }
+  val b = this.blockExpr()?
+  this.arena.addExpr(Expr.ParReduce(p,gpu,grain,idx,srcs,b))
+}
+partial fun PState.parseNamed(&mut this, p: Pos, n: &String): U64? {
+  if (n == "par") {
+    val gpu = this.gpu() && this.at(this.i+4).id("reduce")
+    if (this.at(this.i+1).id("reduce") || gpu) { return this.parseReduce(p,gpu) }
+  }
+  if ((n == "scope" || n == "spawn" || n == "unsafe") && this.at(this.i+1) is Tok.Lbrace) {
+    this.bump()
+    val bp = this.here()
+    var args = Buf<Arg>()
+    args.push(Arg(bp,null,this.blockExpr()?))
+    return this.arena.addExpr(Expr.Call(p,n.share(),args))
+  }
+  this.bump()
+  if (n == "arena" && this.peek() is Tok.Lbrace) {
+    val e = this.blockExpr()?
+    return this.arena.addExpr(Expr.Arena(p,e))
+  }
+  if ((n == "Vec" || n == "Buf") && this.peek() is Tok.Lt) {
+    this.bump()
+    val old = this.layout(true)
+    val elem = this.parseType()?
+    var lanes = 0u64
+    if (n == "Vec") {
+      if (!(this.peek() is Tok.Comma)) { this.expected("`,` and the lane count in `Vec<T, N>`"); return null }; this.bump()
+      lanes = this.parseTypeArg()?
+      this.closeAngle("`>` to close `Vec<T, N>`")?
+    } else { this.closeAngle("`>` to close `Buf<T>`")? }
+    this.restore(old)
+    var m: String? = null
+    if (this.peek() is Tok.Dot) {
+      this.bump()
+      m = this.ident(if (n == "Vec") "a method name after `Vec<T, N>.`" else "a method name after `Buf<T>.`")?
+    }
+    val args = this.parseArgs()?
+    if (n == "Vec") { return this.arena.addExpr(Expr.VecCons(p,elem,lanes,m,args)) }
+    return this.arena.addExpr(Expr.BufCons(p,elem,m,args))
+  }
+  if (this.peek() is Tok.Lparen || (this.peek() is Tok.Lbrace && n != "it" && !clauseKeyword(n) && !this.noTrailing)) {
+    val args = this.callArgs()?
+    return this.arena.addExpr(Expr.Call(p,n.share(),args))
+  }
+  if (this.peek() is Tok.Lt) {
+    val saved = this.save()
+    val ts = this.typeArgs()
+    if (ts != null) {
+      val args = this.callArgs()?
+      return this.arena.addExpr(Expr.TyCall(p,n.share(),ts.share(),args))
+    }
+    this.rollback(saved,true)
+  }
+  this.arena.addExpr(Expr.Ident(p,n.share()))
+}
+
+partial fun PState.templateExpr(&mut this, code: &CodePiece): U64? {
+  val result = tokenizeAt(code.text,code.line,code.col)
+  val ts = when (result) {
+    is Err -> { diagAdd(this.errs,result.error); return null }
+    is Ok -> result.value.share()
+  }
+  var sub = parser(ts,this.arena.share())
+  this.arena = syntaxArena()
+  sub.ignoreNl = true
+  val e = sub.parseExpr()
+  this.arena = sub.arena.share()
+  if (sub.errs.len > 0) { diagAdd(this.errs,diagJoin(sub.errs)); return null }
+  val n = sub.peek()
+  if (n !is Tok.Eof) { val q = sub.here(); this.failAt(q,"unexpected ${n.describe()} in a string template"); return null }
+  e
+}
+partial fun PState.parsePrimary(&mut this): U64? {
+  val p = this.here()
+  val t = this.peek()
+  if (t is Tok.Ident) { return this.parseNamed(p,t.name) }
+  if (t is Tok.IntLit) { this.bump(); return this.arena.addExpr(Expr.IntLit(p,t.value.share(),t.suffix)) }
+  if (t is Tok.FloatLit) { this.bump(); return this.arena.addExpr(Expr.FloatLit(p,t.mant.share(),t.exp10.share(),t.bits)) }
+  if (t is Tok.BytesLit) { this.bump(); return this.arena.addExpr(Expr.BytesLit(p,t.bytes.share())) }
+  if (t is Tok.StrLit) {
+    this.bump()
+    var es = Buf<U64>()
+    for (i in 0u64 until t.codes.len) { es.push(this.templateExpr(t.codes[i])?) }
+    return this.arena.addExpr(Expr.StrLit(p,t.texts.share(),es))
+  }
+  if (t.kw(Keyword.True) || t.kw(Keyword.False)) { this.bump(); return this.arena.addExpr(Expr.BoolLit(p,t.kw(Keyword.True))) }
+  if (t.kw(Keyword.Null)) { this.bump(); return this.arena.addExpr(Expr.Null(p)) }
+  if (t.kw(Keyword.Break) || t.kw(Keyword.Return)) {
+    var ss = Buf<U64>()
+    ss.push(this.exitStmt()?)
+    return this.arena.addExpr(Expr.Block(p,ss))
+  }
+  if (t is Tok.Lparen || t is Tok.Lbracket) {
+    this.bump()
+    val old = this.layout(true)
+    val x = this.sequence(p,t is Tok.Lparen)?
+    this.restore(old)
+    return x
+  }
+  if (t.kw(Keyword.If)) { return this.parseIf() }
+  if (t.kw(Keyword.When)) { return this.parseWhen() }
+  if (t is Tok.Lbrace) {
+    if (this.lambdaHeader() != null) { return this.parseLambda() }
+    return this.blockExpr()
+  }
+  this.expected("an expression"); return null
+}
+partial fun PState.sequence(&mut this, p: Pos, tuple: Bool): U64? {
+  var es = Buf<U64>()
+  if (tuple && this.peek() is Tok.Rparen) { this.bump(); return this.arena.addExpr(Expr.UnitLit(p)) }
+  if (!tuple && this.peek() is Tok.Rbracket) { this.bump(); return this.arena.addExpr(Expr.ArrayLit(p,es)) }
+  val e = this.parseExpr()?
+  if (tuple && !(this.peek() is Tok.Comma)) { if (!(this.peek() is Tok.Rparen)) { this.expected("`)` to close the `(` at ${p.show()}"); return null }; this.bump(); return e }
+  if (!tuple && this.peek() is Tok.Semi) {
+    this.bump()
+    val len = this.parseArrayLen()?
+    if (!(this.peek() is Tok.Rbracket)) { this.expected("`]` to close `[e; N]`"); return null }; this.bump()
+    return this.arena.addExpr(Expr.ArrayRepeat(p,e,len))
+  }
+  es.push(e)
+  while (this.peek() is Tok.Comma) {
+    this.bump()
+    if ((tuple && this.peek() is Tok.Rparen) || (!tuple && this.peek() is Tok.Rbracket)) { break }
+    es.push(this.parseExpr()?)
+  }
+  if (tuple) {
+    if (!(this.peek() is Tok.Rparen)) { this.expected("`)` to close the tuple opened at ${p.show()}"); return null }; this.bump()
+    if (es.len < 2) { this.failAt(p,"a tuple needs at least two components"); return null }
+    return this.arena.addExpr(Expr.Tuple(p,es))
+  }
+  if (!(this.peek() is Tok.Rbracket)) { this.expected("`,` or `]` in array literal"); return null }; this.bump()
+  this.arena.addExpr(Expr.ArrayLit(p,es))
+}
+
+partial fun PState.cond(&mut this, what: &String, end: &String): U64? {
+  if (!(this.peek() is Tok.Lparen)) { this.expected("`(` after `$what`"); return null }; this.bump()
+  val old = this.layout(true)
+  val c = this.parseExpr()?
+  if (!(this.peek() is Tok.Rparen)) { this.expected("$end"); return null }; this.bump()
+  this.restore(old)
+  c
+}
+partial fun PState.parseIf(&mut this): U64? {
+  val p = this.bump()
+  val c = this.cond("if","`)` to close the `if` condition")?
+  this.skipNls()
+  val yes = this.branch()?
+  var no: U64? = null
+  this.peek()
+  val j = this.skipNlFrom(this.i)
+  if (this.at(j).kw(Keyword.Else) && this.at(this.skipNlFrom(j+1)) !is Tok.Arrow) {
+    this.i = j+1
+    this.skipNls()
+    no = this.branch()?
+  }
+  this.arena.addExpr(Expr.IfE(p,c,yes,no))
+}
+partial fun PState.branch(&mut this): U64? {
+  if (this.peek() is Tok.Lbrace) { return this.blockExpr() }
+  val i = this.parseStmt()?
+  val s = this.arena.stmts[i].share()
+  if (s is Stmt.Expr) { return s.e }
+  var ss = Buf<U64>()
+  ss.push(i)
+  this.arena.addExpr(Expr.Block(s.pos(),ss))
+}
+partial fun PState.parseWhenPat(&mut this): WhenPat? {
+  val p = this.here()
+  if (this.peek().kw(Keyword.Is)) { this.bump(); return WhenPat.IsV(p,this.parseQual()?) }
+  if (this.peek().kw(Keyword.Null)) { this.bump(); return WhenPat.Name(p,"null") }
+  if (this.peek() is Tok.Ident) { return WhenPat.Name(p,this.parseQual()?) }
+  WhenPat.Lit(this.parseUnary()?)
+}
+partial fun PState.parseWhen(&mut this): U64? {
+  val p = this.bump()
+  var subj: U64? = null
+  if (this.peek() is Tok.Lparen) { subj = this.cond("when","`)` to close the `when` condition")? }
+  this.skipNls()
+  val ob = this.here()
+  if (!(this.peek() is Tok.Lbrace)) {
+    this.expected(if (subj == null) "`{` after `when`" else "`{` after `when (...)`")
+    return null
+  }
+  this.bump()
+  val old = this.layout(false)
+  var arms = Buf<WhenArm>()
+  var pats = Buf<WhenSArm>()
+  var other: U64? = null
+  while (true) {
+    this.skipSeps()
+    val a = this.here()
+    if (this.peek() is Tok.Rbrace) { this.bump(); break }
+    if (this.peek() is Tok.Eof) { this.failAt(a,"expected `}` to close the `when` opened at ${ob.show()}, got end of file"); return null }
+    if (this.peek().kw(Keyword.Else)) {
+      if (other != null) { this.failAt(a,"duplicate `else` arm in `when`"); return null }
+      this.bump()
+      if (!(this.peek() is Tok.Arrow)) { this.expected("`->` after `else`"); return null }; this.bump()
+      this.skipNls()
+      other = this.branch()?
+    } else {
+      if (other != null) { this.failAt(a,"the `else` arm must be the last arm of `when`"); return null }
+      if (subj == null) {
+        val c = this.parseExpr()?
+        if (!(this.peek() is Tok.Arrow)) { this.expected("`->` after the `when` condition"); return null }; this.bump()
+        this.skipNls()
+        arms.push(WhenArm(a,c,this.branch()?))
+      } else {
+        var ps = Buf<WhenPat>()
+        ps.push(this.parseWhenPat()?)
+        while (this.peek() is Tok.Comma) { this.bump(); this.skipNls(); ps.push(this.parseWhenPat()?) }
+        if (!(this.peek() is Tok.Arrow)) { this.expected("`->` after the `when` pattern"); return null }; this.bump()
+        this.skipNls()
+        pats.push(WhenSArm(a,ps,this.branch()?))
+      }
+    }
+  }
+  this.restore(old)
+  val subject = subj
+  if (subject != null) { return this.arena.addExpr(Expr.WhenS(p,subject,pats,other)) }
+  this.arena.addExpr(Expr.WhenE(p,arms,other))
+}
+partial fun PState.blockExpr(&mut this): U64? {
+  val p = this.bump()
+  val ss = this.stmtsUntil(p)?
+  this.arena.addExpr(Expr.Block(p,ss))
+}
+
+partial fun PState.errIndex(&this, start: U64): U64 {
+  if (this.errs.len == 0) { return start }
+  val p = diagPos(this.errs[this.errs.len-1]) ?: return start
+  var j = start
+  while (j < this.toks.len && this.posAt(j).lt(p)) { j += 1 }
+  j
+}
+partial fun PState.recoverStmt(&mut this, start: U64) {
+  var k = this.errIndex(start)
+  var depth = 0u64
+  while (k < this.toks.len) {
+    val t = this.at(k)
+    if (t is Tok.Eof || (t is Tok.Rbrace && depth == 0)) { break }
+    k += 1
+    if (t is Tok.Lbrace || t is Tok.Lparen || t is Tok.Lbracket) { depth += 1 }
+    else if (t is Tok.Rbrace || t is Tok.Rparen || t is Tok.Rbracket) {
+      if (depth > 0) { depth -= 1 }
+    } else if ((t is Tok.Newline || t is Tok.Semi) && depth == 0) { break }
+  }
+  if (k == start && this.at(start) !is Tok.Eof && this.at(start) !is Tok.Rbrace) { k += 1 }
+  this.i = k
+  this.ignoreNl = false
+}
+partial fun PState.stmtsUntil(&mut this, p: Pos): Buf<U64>? {
+  val old = this.layout(false)
+  var ss = Buf<U64>()
+  while (true) {
+    this.skipSeps()
+    if (this.peek() is Tok.Rbrace) { this.bump(); break }
+    if (this.peek() is Tok.Eof) { val q = this.here(); this.failAt(q,"expected `}` to close the block opened at ${p.show()}, got end of file"); return null }
+    val c = this.save()
+    val i = this.parseStmt()
+    var ok = false
+    if (i != null) {
+      val n = this.peek()
+      if (n is Tok.Newline || n is Tok.Semi || n is Tok.Rbrace || n is Tok.Eof) {
+        ss.push(i)
+        ok = true
+      } else {
+        val q = this.here()
+        this.failAt(q,"expected a newline, `;` or `}` after the statement, got ${n.describe()}")
+      }
+    }
+    if (!ok) { this.rollback(c,false); this.recoverStmt(c.i) }
+  }
+  this.restore(old)
+  ss
+}
+partial fun PState.exitStmt(&mut this): U64? {
+  if (this.peek().kw(Keyword.Break)) { val q = this.bump(); return this.arena.addStmt(Stmt.Brk(q)) }
+  val p = this.bump()
+  var value: U64? = null
+  if (canStartExpr(this.peek())) { value = this.parseExpr()? }
+  this.arena.addStmt(Stmt.Ret(p,value))
+}
+partial fun PState.parseStmt(&mut this): U64? {
+  val p = this.here()
+  val t = this.peek()
+  if (t.kw(Keyword.Val) || t.kw(Keyword.Var)) { return this.binding(t.kw(Keyword.Var)) }
+  if (t.kw(Keyword.For)) { return this.parseFor(ParMode.Seq) }
+  if (t.kw(Keyword.While)) { return this.parseWhile() }
+  if (t.kw(Keyword.Return) || t.kw(Keyword.Break)) { return this.exitStmt() }
+  if (t.id("par")) {
+    if (this.at(this.i+1).kw(Keyword.For)) { this.bump(); return this.parseFor(ParMode.Cpu) }
+    if (this.gpu() && this.at(this.i+4).kw(Keyword.For)) { this.i += 4; return this.parseFor(ParMode.Gpu) }
+  }
+  if (t.id("lanes") && this.at(this.i+1).kw(Keyword.For)) {
+    this.bump()
+    val id = this.parseFor(ParMode.Seq)?
+    val s = this.arena.stmts[id].share()
+    if (s is Stmt.ForRange) { return this.arena.addStmt(Stmt.LanesFor(p,s.pos,s.variable.share(),s.ty,s.lo,s.hi,s.body.share())) }
+    this.failAt(p,"`lanes for` needs a range loop: `lanes for (l in 0u32 until 4) { ... }`"); return null
+  }
+  if (t is Tok.Attr) {
+    val a = t.name.share()
+    if (a != "unroll" && a != "rolled") { this.failAt(p,"unknown attribute `@$a` on a statement (`@unroll` or `@rolled` before a `for`)"); return null }
+    if (t.arg.share() != null) { this.failAt(p,"`@$a` takes no argument"); return null }
+    this.bump()
+    this.skipNls()
+    if (!this.peek().kw(Keyword.For)) { val q = this.here(); this.failAt(q,"`@$a` must be followed by a range loop `for (i in a until b)`"); return null }
+    val id = this.parseFor(ParMode.Seq)?
+    val s = this.arena.stmts[id].share()
+    if (s is Stmt.ForRange) { this.loopHints.push(LoopHint(s.pos,a == "unroll")); return id }
+    this.failAt(p,"`@$a` applies to a range loop `for (i in a until b)`"); return null
+  }
+  val e = this.parseExpr()?
+  val n = this.peek()
+  val op = assignOpOf(n)
+  if (n is Tok.Assign || op != null) {
+    val lv = this.arena.toLValue(e)
+    if (lv == null) { val q = this.arena.exprs[e].pos(); this.failAt(q,"invalid assignment target (expected a variable, `a[i]` or `r.f`)"); return null }
+    this.bump()
+    this.skipNls()
+    val v = this.parseExpr()?
+    return this.arena.addStmt(Stmt.Assign(p,lv,op,v))
+  }
+  this.arena.addStmt(Stmt.Expr(p,e))
+}
+partial fun SyntaxArena.toLValue(&mut this, id: U64): U64? {
+  val e = this.exprs[id].share()
+  if (e is Expr.Ident) { return this.addLValue(LValue.Var(e.pos,e.name.share())) }
+  if (e is Expr.Index) { val a = this.toLValue(e.arr)?; return this.addLValue(LValue.Index(e.pos,a,e.idx)) }
+  if (e is Expr.Field) { val a = this.toLValue(e.recv)?; return this.addLValue(LValue.Field(e.pos,a,e.name.share())) }
+  null
+}
+partial fun PState.binding(&mut this, mutable: Bool): U64? {
+  val p = this.bump()
+  if (this.peek() is Tok.Lparen) {
+    if (mutable) { this.failAt(p,"tuple patterns bind immutable names: write `val (a, b) = ...`"); return null }
+    this.bump()
+    val old = this.layout(true)
+    var ps = Buf<String?>()
+    while (!(this.peek() is Tok.Rparen)) {
+      val n = this.ident("a name or `_` in the tuple pattern")?
+      if (n == "_") { ps.push(null) } else { ps.push(n) }
+      this.comma()?
+    }
+    this.bump()
+    this.restore(old)
+    if (ps.len < 2) { this.failAt(p,"a tuple pattern needs at least two names"); return null }
+    if (!(this.peek() is Tok.Assign)) { this.expected("`=` and a tuple-valued expression"); return null }; this.bump()
+    this.skipNls()
+    val init = this.parseExpr()?
+    return this.arena.addStmt(Stmt.ValTuple(p,ps,init))
+  }
+  val kw = if (mutable) "var" else "val"
+  val n = this.ident("a variable name after `$kw`")?
+  var ty: U64? = null
+  if (this.peek() is Tok.Colon) { this.bump(); ty = this.parseType()? }
+  if (!(this.peek() is Tok.Assign)) { this.expected("`=` and an initial value for `$n`"); return null }; this.bump()
+  this.skipNls()
+  val e = this.parseExpr()?
+  if (mutable) this.arena.addStmt(Stmt.VarDecl(p,n,ty,e)) else this.arena.addStmt(Stmt.ValDecl(p,n,ty,e))
+}
+partial fun PState.chunkSrcs(&mut this): Buf<ChunkSrc>? {
+  var xs = Buf<ChunkSrc>()
+  while (!(this.peek() is Tok.Rparen)) {
+    val p = this.here()
+    val n = this.ident("a chunk variable name")?
+    if (!(this.peek().kw(Keyword.In))) { this.expected("`in` after chunk variable `$n`"); return null }; this.bump()
+    val i = this.parseExpr()?
+    val e = this.arena.exprs[i].share()
+    var ok = false
+    if (e is Expr.MethodCall) {
+      if ((e.method == "chunksExact" || e.method == "chunks") && e.args.len == 1) {
+        xs.push(ChunkSrc(p,n.share(),e.recv,e.args[0].value,e.method == "chunksExact",false))
+        ok = true
+      } else if (e.method == "elements" && e.args.len == 0) {
+        val one = this.arena.addExpr(Expr.IntLit(e.pos,"1",null))
+        xs.push(ChunkSrc(p,n.share(),e.recv,one,true,true))
+        ok = true
+      }
+    }
+    if (!ok) { this.failAt(e.pos(),"a chunk loop source is written `X.chunksExact(N)` or `X.elements()` (or `X.chunks(n)` after `par for`)"); return null }
+    this.comma()?
+  }
+  this.bump()
+  xs
+}
+partial fun PState.loopBody(&mut this): Buf<U64>? {
+  if (this.peek() is Tok.Lbrace) { val p = this.bump(); return this.stmtsUntil(p) }
+  var ss = Buf<U64>()
+  ss.push(this.parseStmt()?)
+  ss
+}
+partial fun PState.parseFor(&mut this, par: ParMode): U64? {
+  val p = this.bump()
+  if (!(this.peek() is Tok.Lparen)) { this.expected("`(` after `for`"); return null }; this.bump()
+  val j = this.skipNlFrom(this.i)
+  if (this.at(this.skipNlFrom(j+1)) is Tok.Comma) {
+    val old = this.layout(true)
+    val idx = this.ident("the chunk index variable")?
+    if (!(this.peek() is Tok.Comma)) { this.expected("`,`"); return null }; this.bump()
+    val srcs = this.chunkSrcs()?
+    this.restore(old)
+    this.skipNls()
+    val body = this.loopBody()?
+    return this.arena.addStmt(Stmt.ForChunks(p,par,idx,srcs,body))
+  }
+  if (par != ParMode.Seq) { this.failAt(p,"`par for` needs a chunk loop: `par for (i, c in X.chunksExact(N)) { ... }`"); return null }
+  var vs = Buf<String>()
+  if (this.peek() is Tok.Lparen) {
+    val old = this.layout(true)
+    this.bump()
+    vs.push(this.ident("a key variable name")?)
+    if (!(this.peek() is Tok.Comma)) { this.expected("`,` between the key and the value names"); return null }; this.bump()
+    vs.push(this.ident("a value variable name")?)
+    if (!(this.peek() is Tok.Rparen)) { this.expected("`)` to close the `(key, value)` pattern"); return null }; this.bump()
+    if (!(this.peek().kw(Keyword.In))) { this.expected("`in`"); return null }; this.bump()
+    val src = this.parseExpr()?
+    if (!(this.peek() is Tok.Rparen)) { this.expected("`)` to close the `for` header"); return null }; this.bump()
+    this.restore(old)
+    this.skipNls()
+    val body = this.loopBody()?
+    return this.arena.addStmt(Stmt.ForIn(p,vs,src,body))
+  }
+  val old = this.layout(true)
+  val v = this.ident("a loop variable name")?
+  var ty: U64? = null
+  if (this.peek() is Tok.Colon) { this.bump(); ty = this.parseType()? }
+  if (!(this.peek().kw(Keyword.In))) { this.expected("`in`"); return null }; this.bump()
+  val lo = this.parseExpr()?
+  if (ty == null && this.peek() is Tok.Rparen) {
+    this.bump()
+    this.restore(old)
+    this.skipNls()
+    val body = this.loopBody()?
+    vs.push(v)
+    return this.arena.addStmt(Stmt.ForIn(p,vs,lo,body))
+  }
+  if (!(this.peek().kw(Keyword.Until))) { this.expected("`until` (loops are written `for (i in lo until hi)` or `for (x in buffer)`)"); return null }; this.bump()
+  val hi = this.parseExpr()?
+  if (!(this.peek() is Tok.Rparen)) { this.expected("`)` to close the `for` header"); return null }; this.bump()
+  this.restore(old)
+  this.skipNls()
+  this.loopInv(p)?
+  val body = this.loopBody()?
+  this.arena.addStmt(Stmt.ForRange(p,v,ty,lo,hi,body))
+}
+
+
+partial fun PState.invProofs(&mut this, inv: &mut LoopInv, txt: &String): Bool? {
+  val p = inv.proofPos
+  if (!txt.startsWith(invariantBlockMark())) {
+    if (txt.len == 0) { this.failAt(p,"expected tactics after `proof by`"); return null }
+    inv.start = txt.share()
+    inv.step = txt.share()
+    return true
+  }
+  val body = txt.slice(invariantBlockMark().len,txt.len)!!
+  val ls = body.split("\n")
+  var kind = ""
+  var lines = Buf<String>()
+  for (i in 0u64 until ls.size()+1) {
+    val end = i == ls.size()
+    val line = if (end) "" else ls.at(i)
+    val t = line.trim()
+    if (end || (!line.startsWith(" ") && !line.startsWith("\t") && (t.startsWith("start by") || t.startsWith("step by")))) {
+      if (kind.len != 0) {
+        val script = strJoin(lines,"\n").trim()
+        if (script.len == 0) { this.failAt(p,"expected tactics after `$kind by`"); return null }
+        if (kind == "start") {
+          if (inv.start.share() != null) { this.failAt(p,"two `start by` proofs"); return null }
+          inv.start = script
+        } else {
+          if (inv.step.share() != null) { this.failAt(p,"two `step by` proofs"); return null }
+          inv.step = script
+        }
+      }
+      if (end) { break }
+      kind = if (t.startsWith("start")) "start" else "step"
+      val rest = t.slice(kind.len+3,t.len)!!.trim()
+      lines = Buf<String>()
+      if (rest.len != 0) { lines.push(rest) }
+    } else if (kind.len > 0) { lines.push(t) }
+    else if (t.len != 0) { this.failAt(p,"a loop invariant's `proof` block holds `start by ..` and `step by ..` (or write `proof by T` for both)"); return null }
+  }
+  true
+}
+partial fun PState.loopInv(&mut this, loop: Pos): Bool? {
+  this.skipNls()
+  if (!this.peek().id("invariant")) { return true }
+  val p = this.bump()
+  for (k in 0u64 until this.loopInvs.len) {
+    if (this.loopInvs[k].pos == loop) { this.failAt(p,"a loop has one `invariant` clause (join the claims with `&&`)"); return null }
+  }
+  val e = this.cond("invariant","`)` to close the invariant")?
+  var inv = LoopInv(p,e,null,null,p)
+  val j = this.skipNlFrom(this.i)
+  val pt = this.at(j)
+  if (pt is Tok.ProofText) {
+    this.i = j+1
+    inv.proofPos = this.posAt(j)
+    this.invProofs(inv,pt.text)?
+  }
+  this.loopInvs.push(LocatedInv(loop,inv))
+  this.skipNls()
+  true
+}
+partial fun PState.measure(&mut this): U64? {
+  this.bump()
+  val m = this.cond("decreases","`)` to close the `decreases` measure")?
+  this.skipNls()
+  m
+}
+partial fun PState.parseWhile(&mut this): U64? {
+  val p = this.bump()
+  val c = this.cond("while","`)` to close the `while` condition")?
+  this.skipNls()
+  var m: U64? = null
+  if (this.peek().id("decreases")) { m = this.measure()? }
+  this.loopInv(p)?
+  if (m == null && this.peek().id("decreases")) { m = this.measure()? }
+  val body = this.loopBody()?
+  this.arena.addStmt(Stmt.WhileLoop(p,c,m,body))
+}
