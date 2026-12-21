@@ -1,0 +1,327 @@
+package cleverc
+
+import self.mirror.syntax.*
+import std.strings.*
+
+// Clever.Pkg.Build. Request and Result are qualified to avoid collisions
+// with the loader's queue entries and the prelude Result.
+data Profile(val name: String = "dev", val opt: String = "-O1",
+  val cflags: Buf<String> = Buf<String>(), val ldflags: Buf<String> = Buf<String>(),
+  val lto: Bool = false, val debug: Bool = false, val tv: String? = null,
+  val noabort: Bool = false, val freestanding: Bool = false)
+partial fun asanProfile(): Profile {
+  var p = Profile("asan")
+  p.debug = true
+  p.cflags.push("-fno-omit-frame-pointer")
+  p.cflags.push("-fsanitize=address,undefined")
+  p.cflags.push("-fno-sanitize-recover=all")
+  p.ldflags.push("-fsanitize=address,undefined")
+  p
+}
+partial fun freestandingProfile(): Profile {
+  var p = Profile("freestanding","-O2")
+  p.freestanding = true
+  p.cflags.push("-ffreestanding")
+  p.cflags.push("-fno-builtin")
+  p
+}
+partial fun builtinProfile(name: &String): Profile? {
+  if (name == "dev") { return Profile() }
+  if (name == "release") { return Profile("release","-O3",Buf<String>(),Buf<String>(),true,false,"strict") }
+  if (name == "asan") { return asanProfile() }
+  if (name == "freestanding") { return freestandingProfile() }
+  null
+}
+partial fun withOverrides(profile: Profile, kvs: &Buf<StringPair>): Result<Profile,String> {
+  var p = profile
+  for (i in 0u64 until kvs.len) {
+    val k = kvs[i].first.share()
+    val v = kvs[i].second.share()
+    if (k == "opt-level") {
+      if (v != "0" && v != "1" && v != "2" && v != "3" && v != "s" && v != "z") {
+        return Err("[profile.${p.name}] opt-level must be 0, 1, 2, 3, s or z")
+      }
+      p.opt = "-O$v"
+    } else if (k == "lto") { p.lto = v == "true" }
+    else if (k == "debug") { p.debug = v == "true" }
+    else if (k == "tv") {
+      if (v != "off" && v != "on" && v != "strict" && v != "log") {
+        return Err("[profile.${p.name}] tv must be off, on, strict or log")
+      }
+      p.tv = v
+    } else if (k == "require-noabort") { p.noabort = v == "true" }
+    else { return Err("[profile.${p.name}] unknown key `$k` (opt-level, lto, debug, tv, require-noabort)") }
+  }
+  Ok(p)
+}
+partial fun appendStrings(xs: &mut Buf<String>, ys: &Buf<String>) {
+  for (i in 0u64 until ys.len) { xs.push(ys[i].share()) }
+}
+partial fun Profile.compileFlags(&this, lto: Bool): Buf<String> {
+  var xs = Buf<String>()
+  xs.push("-std=c11")
+  xs.push("-w")
+  xs.push(this.opt.share())
+  if (this.debug) { xs.push("-g") }
+  appendStrings(xs,this.cflags)
+  if (lto) { xs.push("-flto=thin") }
+  xs
+}
+partial fun reprStrings(b: &mut Repr, xs: &Buf<String>) {
+  b.begin("[",true)
+  for (i in 0u64 until xs.len) { b.sep(i); b.text(quoteString(xs[i])) }
+  b.close("]")
+}
+partial fun Profile.repr(&this): String {
+  var b = reprBuilder()
+  b.begin("{ ",false)
+  b.field("name",true); b.text(quoteString(this.name))
+  b.field("opt",false); b.text(quoteString(this.opt))
+  b.field("cflags",false); reprStrings(b,this.cflags)
+  b.field("ldflags",false); reprStrings(b,this.ldflags)
+  b.field("lto",false); b.text("${this.lto}")
+  b.field("debug",false); b.text("${this.debug}")
+  b.field("tv",false)
+  val tv = this.tv.share()
+  if (tv == null) { b.text("none") } else { b.text("some ${quoteString(tv)}") }
+  b.field("noabort",false); b.text("${this.noabort}")
+  b.field("freestanding",false); b.text("${this.freestanding}")
+  b.end()
+  b.close(" }")
+  b.render()
+}
+
+// Hash.Fast, used by all three local build caches.
+fun rotateLeft(x: U64, r: U64): U64 = (x << r) | (x >> (64u64-r))
+fun fmix(h: U64): U64 {
+  val x = (h ^ (h >> 33u64)) *% 0xff51afd7ed558ccdu64
+  val y = (x ^ (x >> 33u64)) *% 0xc4ceb9fe1a85ec53u64
+  y ^ (y >> 33u64)
+}
+partial fun hex64(x: U64): String {
+  var b = stringBuilder()
+  for (i in 0u64 until 16u64) { b.addChar(hexChar(((x >> (60u64-4u64*i)) & 15u64).truncU32())) }
+  b.build()
+}
+partial fun hexBytes(b: &Bytes): String {
+  val c1 = 0x87c37b91114253d5u64
+  val c2 = 0x4cf5ad432745937fu64
+  var h1 = 0x9e3779b97f4a7c15u64
+  var h2 = 0xc2b2ae3d27d4eb4fu64
+  val n = b.len/16
+  for (i in 0u64 until n) {
+    val o = i*16
+    val k1 = rotateLeft(b.loadLe64(o) *% c1,31) *% c2
+    h1 = (rotateLeft(h1 ^ k1,27) +% h2) *% 5u64 +% 0x52dce729u64
+    val k2 = rotateLeft(b.loadLe64(o+8) *% c2,33) *% c1
+    h2 = (rotateLeft(h2 ^ k2,31) +% h1) *% 5u64 +% 0x38495ab5u64
+  }
+  var t1 = 0u64
+  var t2 = 0u64
+  for (j in n*16 until b.len) {
+    val v = b[j].toU64()
+    val k = j-n*16
+    if (k < 8) { t1 = t1 | (v << (8u64*k)) } else { t2 = t2 | (v << (8u64*(k-8))) }
+  }
+  h1 = h1 ^ (rotateLeft(t1 *% c1,31) *% c2) ^ b.len
+  h2 = h2 ^ (rotateLeft(t2 *% c2,33) *% c1) ^ b.len
+  h1 = h1 +% h2
+  h2 = h2 +% h1
+  h1 = fmix(h1)
+  h2 = fmix(h2)
+  h1 = h1 +% h2
+  h2 = h2 +% h1
+  "${hex64(h1)}${hex64(h2)}"
+}
+partial fun hexStr(s: &String): String = hexBytes(s.utf8)
+
+partial fun envString(args: &Args, key: &String): String? {
+  val v = args.env(key.utf8) ?: return null
+  String.fromUtf8(v)
+}
+partial fun cacheRoot(args: &Args): String {
+  val build = envString(args,"CLEVER_BUILD_CACHE") ?: ""
+  if (build != "") { return build }
+  val cache = envString(args,"CLEVER_CACHE")
+  if (cache != null) { return joinPath(cache,"build") }
+  joinPath(envString(args,"HOME") ?: ".",".clever/build")
+}
+partial fun entryPath(dir: &String, key: &String, ext: &String): String =
+  joinPath(joinPath(dir,key.slice(0,natMin(2,key.len))!!),"$key$ext")
+fun tmpSuffix(pid: U64, now: U64): String = ".tmp$pid-$now"
+partial fun createDirAll(fs: &mut Fs, dir: &String): Result<Bool,String> {
+  if (dir == "." || dir == "" || fs.isDir(dir.utf8) != 0) { return Ok(true) }
+  val parent = parentDir(dir)
+  if (parent != dir) { createDirAll(fs,parent)? }
+  if (fs.mkdir(dir.utf8) == fsFail && fs.isDir(dir.utf8) == 0) { return Err("$dir: cannot create directory") }
+  Ok(true)
+}
+partial fun writeFile(fs: &mut Fs, path: &String, b: &Bytes): Result<Bool,String> {
+  val h = fs.open(path.utf8,1)
+  if (h == 0) { return Err("$path: cannot open file") }
+  val n = fs.write(h,b)
+  val status = fs.close(h)
+  if (n != b.len || status == fsFail) { return Err("$path: cannot write file") }
+  Ok(true)
+}
+partial fun renameFile(fs: &mut Fs, src: &String, dest: &String): Result<Bool,String> {
+  if (fs.rename(src.utf8,dest.utf8) == fsFail) { return Err("$src: cannot rename to $dest") }
+  Ok(true)
+}
+partial fun writeAtomic(fs: &mut Fs, path: &String, b: &Bytes, suffix: &String): Result<Bool,String> {
+  createDirAll(fs,parentDir(path))?
+  val tmp = "$path$suffix"
+  writeFile(fs,tmp,b)?
+  renameFile(fs,tmp,path)
+}
+partial fun fileStamp(fs: &mut Fs, path: &String): Result<String,String> {
+  val st = fs.stat(path.utf8) ?: return Err("$path: no such file")
+  Ok("$path|${st.size}|${st.mtime/1000000000}|${st.mtime%1000000000}")
+}
+partial fun compilerId(fs: &mut Fs, root: &String, app: &String, suffix: &String): Result<String,String> {
+  val stamp = fileStamp(fs,app)?
+  val path = joinPath(root,"tc/clever-${hexStr(stamp)}")
+  if (exists(fs,path)) {
+    val s = trimAscii(readText(fs,path)?)
+    if (s.charCount() == 32) { return Ok(s) }
+  }
+  val h = hexBytes(readBinary(fs,app)?)
+  writeAtomic(fs,path,h.utf8,suffix)
+  Ok(h)
+}
+partial fun ccCmd(args: &Args): String {
+  val c = envString(args,"CLEVER_CC") ?: ""
+  if (c != "") { return c }
+  val cc = envString(args,"CC") ?: ""
+  if (cc != "") cc else "cc"
+}
+partial fun which(fs: &mut Fs, cmd: &String, path: &String): String? {
+  if (cmd.contains("/")) { return cmd.share() }
+  val ds = path.split(":")
+  for (i in 0u64 until ds.size()) {
+    val d = ds.at(i)
+    if (d != "") {
+      val p = joinPath(d,cmd)
+      if (exists(fs,p)) { return p }
+    }
+  }
+  null
+}
+
+enum Kind { Exe, Object }
+data Proven(val name: String, val index: U64, val hash: String)
+data OptimizeOptions(val checkElisions: Bool = false, val linear: Bool = true, val sched: Bool = true,
+  val off: Buf<String> = Buf<String>(), val seed: U64 = 0, val inlineCap: U64? = null,
+  val inlineKeep: Buf<String> = Buf<String>(), val debugLines: Bool = false, val validate: Bool = true,
+  val tvStrict: Bool = false, val tvLog: Bool = false)
+data HostOpts(val caps: Bool = false, val trapReturn: Bool = false, val heapHost: Bool = false,
+  val freestanding: Bool = false, val debugFile: String? = null, val debugCFile: String = "clever.c",
+  val zeroize: Bool = true, val dit: Bool = false, val sandbox: Bool = false)
+data BuildRequest(val name: String, val src: String, val out: String, val kind: Kind,
+  val profile: Profile, val jobs: U64, val useCache: Bool, val split: Bool,
+  val maxFnsPerUnit: U64, val optimize: Bool, val proven: Buf<Proven>, val opts: OptimizeOptions,
+  val host: HostOpts, val links: Buf<String>, val extraKey: String, val quiet: Bool, val platform: String?)
+fun buildRequest(name: String, src: String, out: String): BuildRequest =
+  BuildRequest(name,src,out,Kind.Exe,Profile(),0,true,true,32,true,Buf<Proven>(),
+    OptimizeOptions(),HostOpts(),Buf<String>(),"",false,null)
+data FlowStats(val funcs: U64 = 0, val hits: U64 = 0, val misses: U64 = 0, val stored: U64 = 0)
+data BuildResult(val out: String, val wholeHit: Bool, val units: U64, val unitsCached: U64,
+  val unitsCompiled: U64, val flow: FlowStats, val ms: U64, val singleTU: Bool)
+fun BuildResult.summary(&this, name: &String, profile: &String, shown: &String): String {
+  val secs = "${this.ms/1000}.${(this.ms%1000)/100}${(this.ms%100)/10}s"
+  if (this.wholeHit) { return "built $name ($profile, up to date) in $secs -> $shown" }
+  val u = if (this.singleTU) "1 unit (single TU)" else "${this.units} units: ${this.unitsCached} cached, ${this.unitsCompiled} compiled"
+  val fl = if (this.flow.funcs == 0) "" else ", Flow cache ${this.flow.hits}/${this.flow.funcs} hits"
+  "built $name ($profile, $u$fl) in $secs -> $shown"
+}
+partial fun ioUnitText(runtime: &String, shared: Bool, entry: &Buf<String>, mainProto: String?, tasks: Bool): String {
+  var ls = Buf<String>()
+  ls.push("/* Clever split-unit build: the standard capabilities' C host and main */")
+  if (shared) { ls.push("#include \"shared.h\"") } else if (tasks) { ls.push("#define CLV_TASKS_RUNTIME 1") }
+  if (mainProto != null) { ls.push(mainProto.share()) }
+  ls.push("")
+  ls.push("/* runtime/clever_io.c */")
+  ls.push(runtime.share())
+  appendStrings(ls,entry)
+  val text = strJoin(ls,"\n")
+  "$text\n"
+}
+partial fun rtFile(files: &Buf<StringPair>, name: &String): String = pairLookup(files,name) ?: ""
+partial fun effectiveOpts(rq: &BuildRequest): OptimizeOptions {
+  var opts = rq.opts.share()
+  val tv = rq.profile.tv.share()
+  if (tv != null) { opts.validate = tv != "off"; opts.tvStrict = tv == "strict"; opts.tvLog = tv == "log" }
+  opts
+}
+partial fun effectiveHost(rq: &BuildRequest): HostOpts {
+  var host = rq.host.share()
+  host.freestanding = host.freestanding || rq.profile.freestanding
+  host
+}
+partial fun optionsText(o: &OptimizeOptions): String {
+  val off = strJoin(o.off,", ")
+  val keep = strJoin(o.inlineKeep,", ")
+  val n = o.inlineCap
+  var cap = "none"
+  if (n != null) { val v: U64 = n; cap = "(some $v)" }
+  "ce=${o.checkElisions} lin=${o.linear} sched=${o.sched} off=[$off] seed=${o.seed} cap=$cap keep=[$keep] dbg=${o.debugLines} tv=${o.validate}/${o.tvStrict}/${o.tvLog}"
+}
+partial fun reprProven(xs: &Buf<Proven>): String {
+  var b = reprBuilder()
+  b.begin("[",false)
+  for (i in 0u64 until xs.len) {
+    b.sep(i)
+    b.begin("(",false)
+    b.text(quoteString(xs[i].name)); b.sep(1)
+    b.text("${xs[i].index}"); b.sep(2)
+    b.text(quoteString(xs[i].hash))
+    b.close(")")
+  }
+  b.close("]")
+  b.render()
+}
+partial fun linkKey(fs: &mut Fs, links: &Buf<String>): Result<String,String> {
+  var b = stringBuilder()
+  for (i in 0u64 until links.len) {
+    val h = hexBytes(readBinary(fs,links[i])?)
+    b.add("${links[i]} $h\n")
+  }
+  Ok(b.build())
+}
+partial fun wholeKey(rq: &BuildRequest, cid: &String, ccid: &String, lto: Bool, links: &String): String {
+  val kind = if (rq.kind == Kind.Exe) "Clever.Pkg.Build.Kind.exe" else "Clever.Pkg.Build.Kind.object"
+  val host = effectiveHost(rq)
+  val opts = optionsText(effectiveOpts(rq))
+  val key = "clever-build v1\n$cid\n$ccid\n${rq.profile.repr()}\nlto=$lto kind=$kind split=${rq.split}/${rq.maxFnsPerUnit} opt=${rq.optimize}\n$opts\ncaps=${host.caps} fs=${host.freestanding} z=${host.zeroize} dit=${host.dit} sb=${host.sandbox}\n${reprProven(rq.proven)}\n$links${rq.extraKey}\n${hexStr(rq.src)}"
+  hexStr(key)
+}
+partial fun keyOf(ccid: &String, flags: &Buf<String>, sharedKey: &String, rtHeader: &String, stem: &String, text: &String): String {
+  val fs = strJoin(flags," ")
+  val header = if (stem == "clever_rt") hexStr(rtHeader) else ""
+  hexStr("clever-obj v1\n$ccid\n$fs\n$sharedKey\n$header\n${hexStr(text)}")
+}
+data FlowEntry(val key: String, val bytes: Bytes)
+partial fun readFlowHits(fs: &mut Fs, dir: &String, keys: &Buf<String>, jobs: U64): Buf<FlowEntry> {
+  val n = if (jobs == 0) 1u64 else jobs
+  val chunk = (keys.len+n-1)/n
+  val width = if (chunk < 64) 64u64 else chunk
+  var out = Buf<FlowEntry>()
+  var start = 0u64
+  while (start < keys.len) {
+    val stop = natMin(start+width,keys.len)
+    for (i in start until stop) {
+      val b = readBinary(fs,entryPath(dir,keys[i],""))
+      if (b is Ok) { out.push(FlowEntry(keys[i].share(),b.value.share())) }
+    }
+    start = stop
+  }
+  out
+}
+fun elapsedMs(t0: U64, now: U64): U64 = (now-natMin(t0,now))/1000000
+partial fun ltoLinkFlags(osx: Bool, lld: Bool): Buf<String>? {
+  var xs = Buf<String>()
+  if (osx) { return xs }
+  if (!lld) { return null }
+  xs.push("-fuse-ld=lld")
+  xs
+}
