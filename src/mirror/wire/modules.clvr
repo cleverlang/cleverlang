@@ -1,0 +1,118 @@
+package cleverc
+
+import self.mirror.syntax.*
+import self.mirror.core_passes.*
+
+partial fun WireTree.params(&mut this,a: &SyntaxArena,ps: &Buf<Param>): Buf<MiParam> {
+  var out = Buf<MiParam>()
+  for (i in 0u64 until ps.len) {
+    val p = ps[i].share()
+    out.push(MiParam(surfacePos(p.pos),p.name.share(),trMode(p.mode),this.ty(a,p.ty)))
+  }
+  out
+}
+partial fun WireTree.readParams(&this,a: &mut SyntaxArena,ps: &Buf<MiParam>,src: &Buf<Param>): Buf<Param> {
+  var out = Buf<Param>()
+  for (i in 0u64 until ps.len) {
+    val p = ps[i].share()
+    val d: U64? = if (i < src.len) src[i].default else null
+    out.push(Param(sourcePos(p.pos),p.name.share(),trBorrow(p.mode),this.readTy(a,p.ty),d))
+  }
+  out
+}
+partial fun WireTree.moduleDecl(&mut this,a: &SyntaxArena,id: U64,ds: &mut Buf<MiDecl>): U64 {
+  val x = a.decls[id].share()
+  var d = MiDecl(id+1,"other",surfacePos(x.pos()),x.name(),Buf<MiParam>(),Buf<U64>(),0,
+    Buf<U64>(),Buf<U64>(),Buf<U64>(),"",MpPos(0,0),Buf<U64>(),Buf<U64>())
+  if (x is Decl.Module) {
+    d.kind = "module"
+    d.params = this.params(a,x.params)
+    for (j in 0u64 until x.decls.len) { d.members.push(this.moduleDecl(a,x.decls[j],ds)) }
+  }
+  if (x is Decl.Inst) {
+    d.kind = "inst"
+    d.moduleName = x.d.module.share()
+    d.modulePos = surfacePos(x.d.modulePos)
+    for (j in 0u64 until x.d.args.len) { d.args.push(this.expr(a,x.d.args[j])) }
+  }
+  if (x is Decl.TypeAlias) { d.kind = "typeAlias"; d.types.push(this.ty(a,x.ty)) }
+  if (x is Decl.Const) { d.kind = "const"; d.types.push(this.ty(a,x.d.ty)); d.body = this.expr(a,x.d.value) }
+  if (x is Decl.Law) { d.kind = "law"; d.params = this.params(a,x.d.params); d.body = this.expr(a,x.d.claim) }
+  if (x is Decl.Data) {
+    d.kind = "data"
+    for (j in 0u64 until x.d.fields.len) { d.types.push(this.ty(a,x.d.fields[j].ty)) }
+  }
+  if (x is Decl.Enum) {
+    d.kind = "enum"
+    for (j in 0u64 until x.d.variants.len) {
+      for (k in 0u64 until x.d.variants[j].fields.len) { d.types.push(this.ty(a,x.d.variants[j].fields[k].ty)) }
+    }
+  }
+  if (x is Decl.Func) {
+    val f = x.d.share()
+    d.kind = "func"
+    d.params = this.params(a,f.params)
+    val ret = f.ret
+    if (ret != null) { d.types.push(this.ty(a,ret)) }
+    d.body = this.block(a,f.body)
+    for (j in 0u64 until f.requires.len) { d.pres.push(this.expr(a,f.requires[j].expr)) }
+    for (j in 0u64 until f.ensures.len) { d.posts.push(this.expr(a,f.ensures[j].claim)) }
+    for (j in 0u64 until f.loopInvs.len) { d.invs.push(this.expr(a,f.loopInvs[j].inv.claim)) }
+  }
+  ds.push(d)
+  ds.len
+}
+partial fun WireTree.readModuleDecl(&this,a: &mut SyntaxArena,d: &MiDecl): U64 {
+  if (d.kind == "const") {
+    val ty = this.readTy(a,d.types[0])
+    val value = this.readExpr(a,d.body)
+    return a.addDecl(Decl.Const(ConstDecl(sourcePos(d.pos),d.name.share(),ty,value)))
+  }
+  val x = a.decls[d.source-1].share()
+  if (x is Decl.Law) {
+    var l = x.d.share()
+    l.name = d.name.share()
+    l.params = this.readParams(a,d.params,x.d.params)
+    l.claim = this.readExpr(a,d.body)
+    return a.addDecl(Decl.Law(l))
+  }
+  if (x is Decl.Func) {
+    var f = x.d.share()
+    f.name = d.name.share()
+    f.params = this.readParams(a,d.params,x.d.params)
+    if (d.types.len != 0) { f.ret = Some(this.readTy(a,d.types[0])) }
+    f.body = this.readBlock(a,d.body)
+    for (j in 0u64 until d.pres.len) { f.requires[j].expr = this.readExpr(a,d.pres[j]) }
+    for (j in 0u64 until d.posts.len) { f.ensures[j].claim = this.readExpr(a,d.posts[j]) }
+    for (j in 0u64 until d.invs.len) { f.loopInvs[j].inv.claim = this.readExpr(a,d.invs[j]) }
+    return a.addDecl(Decl.Func(f))
+  }
+  if (x is Decl.Data) {
+    var v = x.d.share()
+    v.name = d.name.share()
+    for (j in 0u64 until v.fields.len) { v.fields[j].ty = this.readTy(a,d.types[j]) }
+    return a.addDecl(Decl.Data(v))
+  }
+  if (x is Decl.Enum) {
+    var v = x.d.share()
+    v.name = d.name.share()
+    var off = 0u64
+    for (j in 0u64 until v.variants.len) {
+      for (k in 0u64 until v.variants[j].fields.len) { v.variants[j].fields[k].ty = this.readTy(a,d.types[off]); off += 1 }
+    }
+    return a.addDecl(Decl.Enum(v))
+  }
+  d.source-1
+}
+partial fun wireModules(p: &mut Parsed): Result<Bool,String> {
+  var tree = WireTree(Buf<MiNode>())
+  var ds = Buf<MiDecl>()
+  var top = Buf<U64>()
+  for (i in 0u64 until p.program.decls.len) { top.push(tree.moduleDecl(p.arena,p.program.decls[i],ds)) }
+  val r = mpInstantiateRun(MiProgram(tree.ns.share(),ds,top))?
+  val t = WireTree(r.nodes.share())
+  var ids = Buf<U64>()
+  for (i in 0u64 until r.top.len) { ids.push(t.readModuleDecl(p.arena,r.decls[r.top[i]-1])) }
+  p.program.decls = ids
+  Ok(true)
+}
