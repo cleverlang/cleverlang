@@ -1,0 +1,95 @@
+package cleverc
+
+// Elab.lean 160–209. Contract text has its own precedence and placeholders.
+partial fun SyntaxArena.exprTexts(&this, es: &Buf<U64>): Bytes {
+  var r = Bytes()
+  for (i in 0u64 until es.len) {
+    if (i > 0u64) { r.append(b", ") }
+    r.append(this.exprText(es[i]))
+  }
+  r
+}
+partial fun SyntaxArena.argTexts(&this, args: &Buf<SyntaxArg>): Bytes {
+  var es = Buf<U64>()
+  for (i in 0u64 until args.len) { es.push(args[i].value) }
+  coreEnclose(b"(",this.exprTexts(es),b")")
+}
+partial fun SyntaxArena.parenText(&this, id: U64, op: SyntaxBinOp?): Bytes {
+  val e = this.exprs[id].share()
+  val s = this.exprText(id)
+  if (e is SyntaxExpr.Binary) {
+    if (op == null) { return coreEnclose(b"(",s,b")") }
+    if (e.op.prec() < op.prec() || (e.op.prec() == op.prec() && e.op != op)) {
+      return coreEnclose(b"(",s,b")")
+    }
+  }
+  s
+}
+partial fun SyntaxArena.exprText(&this, id: U64): Bytes {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.IntLit -> {
+      val s = e.suffix
+      if (s == null) coreNum(e.value) else coreCat(coreNum(e.value),s.render())
+    }
+    is SyntaxExpr.FloatLit -> {
+      var s = coreCat(coreNum(e.mant),b"e")
+      if (e.exp10 < 0i64) { s.push(45u8); s.append(coreNat(0u64 -% e.exp10.truncU64())) }
+      else { s.append(coreNat(e.exp10.truncU64())) }
+      val b = e.bits
+      if (b != null) { s.push(102u8); s.append(coreNat(b)) }
+      s
+    }
+    is SyntaxExpr.BoolLit -> if (e.value) b"true" else b"false"
+    is SyntaxExpr.UnitLit -> b"()"
+    is SyntaxExpr.Ident -> e.name.share()
+    is SyntaxExpr.Unary -> {
+      val op = if (e.op == SyntaxUnOp.Neg) b"-" else if (e.op == SyntaxUnOp.Not) b"!" else b"~"
+      coreCat(op,this.parenText(e.arg,null))
+    }
+    is SyntaxExpr.Binary -> coreEnclose(this.parenText(e.lhs,Some(e.op)),coreEnclose(b" ",e.op.render(),b" "),
+      this.parenText(e.rhs,Some(e.op)))
+    is SyntaxExpr.Call -> coreCat(e.callee,this.argTexts(e.args))
+    is SyntaxExpr.TyCall -> coreEnclose(e.callee,b"<..>",this.argTexts(e.args))
+    is SyntaxExpr.MethodCall -> coreCat(coreEnclose(this.exprText(e.recv),b".",builtinCall(e.method)),this.argTexts(e.args))
+    is SyntaxExpr.Field -> coreEnclose(this.exprText(e.recv),b".",e.name)
+    is SyntaxExpr.TupleField -> coreEnclose(this.exprText(e.recv),b".",coreNat(e.index))
+    is SyntaxExpr.Index -> coreCat(this.exprText(e.arr),coreEnclose(b"[",this.exprText(e.idx),b"]"))
+    is SyntaxExpr.Tuple -> coreEnclose(b"(",this.exprTexts(e.elems),b")")
+    is SyntaxExpr.IfE -> b"if (..) .."
+    is SyntaxExpr.WhenE -> b"when { .. }"
+    is SyntaxExpr.ParReduce -> b"par reduce for (..) { .. }"
+    is SyntaxExpr.Lambda -> b"{ .. }"
+    is SyntaxExpr.Arena -> b"arena { .. }"
+    is SyntaxExpr.Block -> b"{ .. }"
+    is SyntaxExpr.ArrayLit -> coreEnclose(b"[",this.exprTexts(e.elems),b"]")
+    is SyntaxExpr.ArrayRepeat -> coreEnclose(b"[",this.exprText(e.elem),b"; ..]")
+    is SyntaxExpr.VecCons -> b"Vec<..>(..)"
+    is SyntaxExpr.Null -> b"null"
+    is SyntaxExpr.SafeMember -> coreEnclose(this.exprText(e.recv),b"?.",e.name)
+    is SyntaxExpr.Elvis -> coreEnclose(this.exprText(e.lhs),b" ?: ",this.exprText(e.rhs))
+    is SyntaxExpr.TryE -> coreCat(this.exprText(e.e),b"?")
+    is SyntaxExpr.Unwrap -> coreCat(this.exprText(e.e),b"!!")
+    is SyntaxExpr.IsE -> coreEnclose(this.exprText(e.e),if (e.negated) b" !is " else b" is ",e.qual)
+    is SyntaxExpr.WhenS -> b"when (..) { .. }"
+    is SyntaxExpr.BytesLit -> {
+      var r = b"x\""
+      for (i in 0u64 until e.bytes.len) { coreHex(r,e.bytes[i].toU128(),2u64) }
+      r.push(34u8)
+      r
+    }
+    is SyntaxExpr.BufCons -> b"Buf<..>(..)"
+    is SyntaxExpr.StrLit -> b"\"..\""
+  }
+}
+partial fun SyntaxArena.splitAnd(&this, id: U64): Buf<U64> {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.Binary) {
+    if (e.op == SyntaxBinOp.And) {
+      var r = this.splitAnd(e.lhs)
+      r.append(this.splitAnd(e.rhs))
+      return r
+    }
+  }
+  coreOne(id)
+}
