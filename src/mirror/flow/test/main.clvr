@@ -4,13 +4,29 @@ import self.flow.*
 import self.mirror.flow.*
 import self.base.*
 
+// Read a CF04 module or the application module of a CX04 bundle.
+partial fun appBytes(input: Bytes): Bytes {
+  if (!lprefix(input,b"CX04")) { return input }
+  var r = FReader(input,Buf<U64>.zeros(2),flowIndex(0),false,Buf<Buf<FI>>())
+  r.pos[0] = 4
+  r.readBlob()
+}
+partial fun graphAgrees(m: &FModule): Bool {
+  val e = mfEdges(m)
+  val g = mfGraph(e)
+  val n = m.funcs.len
+  var alt = LGraph(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U64>(),Buf<U64>.zeros(n),Buf<U8>.zeros(n))
+  var counter = 0u64
+  for (j in 0u64 until n) { if (alt.numbers[j] == 0) { alt.visit(e.succ,j,counter) } }
+  feq(g.out,alt.recursive)
+}
 @limits(heap = 1024 MiB)
 partial fun main(io: Io): U8 {
   var failed = false
   for (j in 0u64 until io.args.len()) {
     val file = io.args.bytes(j)
     var ok = true
-    val bytes = readFile(io.fs,file,ok)
+    val bytes = appBytes(readFile(io.fs,file,ok))
     var m = decodeFlow(bytes.share(),ok)
     if (!ok) { io.err.println(ll2(file,b" decode failed")); return 1 }
     val err = mfLegalizeC(m)
@@ -18,9 +34,10 @@ partial fun main(io: Io): U8 {
     val bad = mfTailCheck(m)
     if (bad.len > 0) { io.err.println(ll3(file,b" ",bad[0].why)); failed = true }
     mfTailRec(m,true)
-    val ns = mfRecursiveNames(m)
+    if (!graphAgrees(m)) { io.err.println(ll2(file,b" SCC disagreement")); failed = true }
+    val fs = mfFreestanding(m)
     if (!feq(bytes,encodeFlow(m,bytes.len))) { io.err.println(ll2(file,b" changed")); failed = true }
-    io.out.println(ll3(file,b" recursive functions ",lnum(ns.len)))
+    io.out.println(ll3(file,b" freestanding diagnostics ",lnum(fs.lines.len)))
   }
   if (failed) 1u8 else 0u8
 }
