@@ -1,0 +1,192 @@
+package cleverc
+
+// Elab.lean 4798–4809, 5100–5161 and 5689–5727.
+data CallSetup(val lets: Buf<U64>,val args: Buf<CallArg>,val sigma: Buf<NamedTy>)
+fun FState.forbidUnsafeCtx(&this,p: Pos,what: &Bytes): Bytes? {
+  if (this.ctx != Ctxt.Func || this.inEnsures) {
+    return Some(p.errorAt(coreCat(what,b" is not allowed in a contract, law, loop invariant or constant (SPEC-v3 §11.4)")))
+  }
+  for (i in 0u64 until this.loops.len) {
+    if (this.loops[i] == LoopKind.Par) {
+      return Some(p.errorAt(coreCat(what,b" is not allowed inside `par for` or `par(..)` (SPEC-v3 §11.4)")))
+    }
+  }
+  null
+}
+fun sameOptName(x: Bytes?,y: Bytes?): Bool {
+  if (x == null) { return y == null }
+  if (y == null) { return false }
+  coreEq(x,y)
+}
+fun FState.checkCallCtx(&this,p: Pos,d: &FunDecl): Bytes? {
+  if (d.isUnsafe) {
+    val err = this.forbidUnsafeCtx(p,coreEnclose(b"`unsafe fun ",d.name,b"`"))
+    if (err != null) { return Some(err) }
+    if (!this.inUnsafe) {
+      return Some(p.errorAt(coreEnclose(b"`",d.name,b"` is an `unsafe fun`: call it from unsafe code (`unsafe { .. }` or another `unsafe fun`, SPEC-v3 §11.4)")))
+    }
+  }
+  if (d.capPrivate && !sameOptName(this.capMember.share(),d.capOf.share())) {
+    val c = d.capOf.share() ?: b""
+    val method = corePart(d.name,if (c.len < d.name.len) c.len+1u64 else d.name.len,d.name.len)
+    return Some(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`",method,b"` is a private member of `cap class "),c,b"`: only the members of `"),c,b"` call it (SPEC-v3 §4.4)")))
+  }
+  if (this.ctx == Ctxt.ConstInit) {
+    val why = notCallable(d)
+    if (why != null) { return Some(p.errorAt(why)) }
+  }
+  if (d.isComptime && this.ctx != Ctxt.ConstInit && !this.inComptime) {
+    return Some(p.errorAt(coreEnclose(b"`",d.name,b"` is a `comptime fun`: only constant initializers, array sizes, module arguments and other comptime functions can call it")))
+  }
+  if (this.inConstFun) {
+    val why = notCallable(d)
+    if (why != null) { return Some(p.errorAt(coreCat(coreEnclose(b"a `const fun` may be evaluated at compile time, so it cannot call `",d.name,b"`: "),why))) }
+  }
+  null
+}
+fun ElabContext.callOrder(&this,p: Pos,d: &FunDecl,ps: &Buf<Param>,args: &Buf<SyntaxArg>): Result<Buf<U64>,Bytes> {
+  var names = Buf<Bytes>()
+  var optional = Buf<Bool>()
+  for (i in 0u64 until ps.len) { names.push(ps[i].name.share()) }
+  for (i in 0u64 until d.params.len) { optional.push(d.params[i].fallback != null) }
+  var last = false
+  if (ps.len != 0u64) {
+    val ft = this.s.fnSig(this.a.types.ts[ps[ps.len-1u64].ty])
+    last = ft != null
+  }
+  matchArgs(p,coreEnclose(b"`",d.name,b"`"),names,args,optional,last)
+}
+fun hasBorrow(ps: &Buf<Param>): Bool {
+  for (i in 0u64 until ps.len) { if (ps[i].mode != BorrowMode.Own) { return true } }
+  false
+}
+fun argOrderError(p: Pos,n: &Bytes): Bytes =
+  p.errorAt(coreEnclose(b"named arguments of `",n,b"` must be given in parameter order because it has borrowed (`&`/`&mut`) parameters"))
+partial fun ElabContext.overlapCall(&mut this,t: U64,p: Pos,n: &Bytes,args: Buf<CallArg>): U64 {
+  var st = this.s.share()
+  val r = st.withOverlapChecks(this.a,t,p,corePart(n,0u64,n.len),args)
+  this.s = st
+  r
+}
+partial fun ElabContext.argumentTemp(&mut this,lets: &mut Buf<U64>,p: Pos,e: U64,t: U64): CallArg {
+  val n = this.s.f.freshTemp()
+  val a = this.a.share()
+  this.s.setRangeOf(a,n,e)
+  lets.push(this.a.addStmt(Stmt.Let(p,n.share(),t,false,e)))
+  CallArg.Val(this.a.addExpr(Expr.Var(t,n,BorrowMode.Own)))
+}
+fun CoreArena.defaultScope(&this,ps: &Buf<Param>,out: &Buf<CallArg>): Buf<Buf<NamedLocal>> {
+  var binds = Buf<NamedLocal>()
+  for (j in 0u64 until out.len) {
+    val arg = out[j]
+    if (arg is CallArg.Val) {
+      val x = this.exprs[arg.e].share()
+      if (x is Expr.Var) {
+        if (x.mode == BorrowMode.Own) {
+          binds.push(NamedLocal(ps[j].name.share(),Local(x.name.share(),x.ty,LocalKind.Val,Pos(0u64,0u64))))
+        }
+      }
+    }
+  }
+  var scopes = Buf<Buf<NamedLocal>>()
+  scopes.push(binds)
+  scopes
+}
+partial fun TypePool.closedTy(&this,t: U64,vars: &Buf<Bytes>,sigma: &Buf<NamedTy>): Bool {
+  val vs = this.tvarsOf(t)
+  for (i in 0u64 until vs.len) {
+    if (coreContains(vars,vs[i]) && lookupTy(sigma,vs[i]) == null) { return false }
+  }
+  true
+}
+fun missingArgs(n: U64): Buf<CallArg?> {
+  var xs = Buf<CallArg?>()
+  for (i in 0u64 until n) { xs.push(null) }
+  xs
+}
+partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,sg: &FunSig,
+    given: &Buf<CallArg?>,temps: Buf<U64>,subst: Buf<NamedTy>): Result<CallSetup,Bytes> {
+  var lets = temps
+  var out = Buf<CallArg>()
+  var sigma = subst
+  val generic = sg.tparams.len != 0u64
+  for (k in 0u64 until sg.params.len) {
+    val c = given[k]
+    if (c != null) { out.push(c) }
+    else {
+      val q = sg.params[k].share()
+      val init = if (k < d.params.len) d.params[k].fallback else null
+      if (init == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"internal error: no default for `",q.name,b"` of `"),d.name,b"`"))) }
+      val saved = this.s.f.share()
+      val scopes = this.a.defaultScope(sg.params,out)
+      this.s.f.scopes = scopes
+      this.s.f.narrow = Buf<NamedNarrow>()
+      val hint = if (!generic) Some(q.ty) else if (this.a.types.closedTy(q.ty,sg.tparams,sigma))
+        Some(this.a.types.subst(q.ty,sigma)) else null
+      val e = this.elabExpr(h,init,hint)?
+      this.s.f.scopes = saved.scopes.share()
+      this.s.f.narrow = saved.narrow.share()
+      val pos = this.sx.exprs[init].position()
+      val t = this.a.exprs[e].typeId()
+      if (generic) {
+        val next = this.a.types.matchTy(sg.tparams,sigma,q.ty,t)
+        if (next == null) {
+          val expected = this.a.types.subst(q.ty,sigma)
+          return Err(pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: the default of `",q.name,b"` of `"),d.name,b"` has type "),this.a.types.render(t),b", expected "),this.a.types.render(expected))))
+        }
+        sigma = next
+      }
+      out.push(this.argumentTemp(lets,pos,e,if (generic) t else q.ty))
+    }
+  }
+  Ok(CallSetup(lets,out,sigma))
+}
+partial fun ElabContext.elabWithDefaults(&mut this,h: &ResolveHooks,d: &FunDecl,sg: &FunSig,order: &Buf<U64>,args: &Buf<SyntaxArg>): Result<CallSetup,Bytes> {
+  var lets = Buf<U64>()
+  var given = missingArgs(sg.params.len)
+  for (i in 0u64 until order.len) {
+    val k = order[i]
+    val prm = sg.params[k].share()
+    if (prm.mode == BorrowMode.Own) {
+      val e = this.elabExpr(h,args[i].value,Some(prm.ty))?
+      given[k] = Some(this.argumentTemp(lets,args[i].pos,e,prm.ty))
+    } else {
+      given[k] = Some(this.elabCallArg(h,d.name,prm,args[i])?)
+    }
+  }
+  this.completeDefaults(h,Pos(0u64,0u64),d,sg,given,lets,Buf<NamedTy>())
+}
+partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,args: &Buf<SyntaxArg>,
+    exp: U64?,tas: Buf<U64>?): Result<U64,Bytes> {
+  val err = this.s.f.checkCallCtx(p,d)
+  if (err != null) { return Err(err) }
+  if (this.sx.isTemplate(funcDecl(0u64,d.share()))) {
+    val call = h.templateCall
+    return call(this,p,d,args,exp,tas)
+  }
+  val sg = this.getSig(h,p,d)?
+  this.s.recordIx(IndexEntry(p,null,Some(d.pos),b"fun",d.name.share(),b""))
+  this.s.f.calls = corePrepend(NamePos(d.name.share(),p),this.s.f.calls)
+  if (sg.tparams.len != 0u64) { return this.elabGenericCall(h,p,d,sg,args,exp,tas,Buf<NamedTy>()) }
+  if (tas != null) { return Err(p.errorAt(coreEnclose(b"`",d.name,b"` is not a generic function; it takes no type arguments"))) }
+  val order = this.callOrder(p,d,sg.params,args)?
+  if (order.len < sg.params.len) {
+    val setup = this.elabWithDefaults(h,d,sg,order,args)?
+    val call = this.overlapCall(sg.ret,p,d.name,setup.args.share())
+    val ok = this.expect(p,exp,sg.ret)?
+    return Ok(this.a.addExpr(Expr.Block(sg.ret,setup.lets.share(),call)))
+  }
+  var r = 0u64
+  if (isStrictlyIncreasing(order)) {
+    var cs = Buf<CallArg>()
+    for (i in 0u64 until args.len) { cs.push(this.elabCallArg(h,d.name,sg.params[i],args[i])?) }
+    r = this.overlapCall(sg.ret,p,d.name,cs)
+  } else {
+    if (hasBorrow(sg.params)) { return Err(argOrderError(p,d.name)) }
+    val setup = this.elabWithDefaults(h,d,sg,order,args)?
+    val call = this.a.addExpr(Expr.Call(sg.ret,p,d.name.share(),setup.args.share()))
+    r = this.a.addExpr(Expr.Block(sg.ret,setup.lets.share(),call))
+  }
+  val ok = this.expect(p,exp,sg.ret)?
+  Ok(r)
+}
