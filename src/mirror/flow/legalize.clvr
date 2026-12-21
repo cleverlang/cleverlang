@@ -1,0 +1,254 @@
+package cleverc
+
+import self.flow.*
+
+// Exact forms (target none or C). The target is external to CF04.
+data MfVEnv(val tys: Buf<FTy>,val declared: Bytes,val writes: Buf<U64>,val labels: Buf<Bytes>,val error: Bytes)
+partial fun MfVEnv.fail(&mut this,msg: Bytes) { if (this.error.len == 0) { this.error = msg } }
+partial fun MfVEnv.localTy(&mut this,d: U64): FTy {
+  if (d >= this.tys.len || this.declared[d] == 0) {
+    this.fail(ll2(b"undeclared local ",lnum(d)))
+    return mfPtr()
+  }
+  this.tys[d]
+}
+partial fun MfVEnv.opTy(&mut this,a: FOp): FTy {
+  if (a.w == 0) { return this.localTy(a.v.truncU64()) }
+  if (mfOfBits(a.w) == 0 || a.v > lmask(a.w)) { this.fail(ll4(b"immediate ",lwide(a.v),b" does not fit ",lint(a.w))) }
+  mfBv(a.w)
+}
+partial fun MfVEnv.expect(&mut this,a: FOp,t: FTy,what: &Bytes) {
+  val actual = this.opTy(a)
+  if (!mfSame(actual,t)) {
+    val repr = if (a.w == 0) ll2(b"Clever.Flow.Operand.local ",lwide(a.v))
+      else ll4(b"Clever.Flow.Operand.imm (Clever.Flow.W.w",lnum(a.w),b") ",lwide(a.v))
+    this.fail(ll7(what,b": operand ",repr,b" has type ",mfTy(actual),b", expected ",mfTy(t)))
+  }
+}
+partial fun MfVEnv.bvWidth(&mut this,a: FOp,what: &Bytes): U64 {
+  val t = this.opTy(a)
+  if (t.w == 0 || t.lanes != 0) { this.fail(ll3(what,b": expected a bitvector, got ",mfTy(t))) }
+  t.w
+}
+partial fun MfVEnv.dstTy(&mut this,d: U64): FTy {
+  val t = this.localTy(d)
+  if (d < this.declared.len && this.declared[d] == 1) { this.writes[d] = this.writes[d]+1 }
+  t
+}
+partial fun MfVEnv.dst(&mut this,d: U64,t: FTy,why: &Bytes) {
+  if (!mfSame(this.dstTy(d),t)) { this.fail(lcopy(why)) }
+}
+partial fun MfVEnv.cond(&mut this,a: FOp) {
+  val w = this.bvWidth(a,b"condition")
+  if (w != 1) { this.fail(ll3(b"condition of width ",lint(w),b" in an exact-form module")) }
+}
+partial fun MfVEnv.addr(&mut this,a: FAddr) {
+  this.expect(a.base,mfPtr(),b"address base")
+  if (a.index.w != 255) { this.bvWidth(a.index,b"address index") }
+}
+partial fun MfVEnv.signature(&mut this,args: &Buf<FOp>,ds: &Buf<U64>,ps: &Buf<FTy>,rs: &Buf<FTy>,name: &Bytes,prim: Bool) {
+  val who = ll2(if (prim) b"primitive " else b"call of ",name)
+  if (ps.len != args.len) { this.fail(ll2(who,b": argument count")); return }
+  val what = ll2(if (prim) b"argument of primitive " else b"argument of ",name)
+  for (j in 0u64 until ps.len) { this.expect(args[j],ps[j],what) }
+  if (rs.len != ds.len) { this.fail(ll2(who,b": result count")); return }
+  for (j in 0u64 until rs.len) { this.dst(ds[j],rs[j],ll2(who,b": result type")) }
+}
+partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI) {
+  when (i) {
+    is FI.Bin -> {
+      val op = mfMnemonic(i.op)
+      if (!mfValidAt(i.op,i.w)) { this.fail(ll3(op,b" at width ",lint(i.w))) }
+      this.expect(i.a,mfBv(i.w),op)
+      this.expect(i.b,mfBv(i.w),op)
+      val dt = this.dstTy(i.d)
+      if (lcmp(i.op)) {
+        if (dt.w == 0 || dt.lanes != 0) { this.fail(b"comparison into a ptr or vec") }
+        if (dt.w != 1) { this.fail(b"comparison into a non-bv1 local") }
+      } else if (!mfSame(dt,mfBv(i.w))) { this.fail(ll5(op,b": dst type ",mfTy(dt),b", expected ",lint(i.w))) }
+    }
+    is FI.Not -> { this.expect(i.a,mfBv(i.w),b"not"); this.dst(i.d,mfBv(i.w),b"not: dst type") }
+    is FI.Zext -> {
+      this.expect(i.a,mfBv(i.w),b"zext/trunc")
+      this.dst(i.d,mfBv(i.to),b"zext/trunc: dst type")
+      if (i.w > i.to) { this.fail(b"zext to a narrower width") }
+    }
+    is FI.Trunc -> {
+      this.expect(i.a,mfBv(i.w),b"zext/trunc")
+      this.dst(i.d,mfBv(i.to),b"zext/trunc: dst type")
+      if (i.w < i.to) { this.fail(b"trunc to a wider width") }
+    }
+    is FI.Sext -> {
+      this.expect(i.a,mfBv(i.w),b"sext")
+      this.dst(i.d,mfBv(i.to),b"sext: dst type")
+      if (i.w > i.to || i.w == 1) { this.fail(b"sext to a narrower width or from bv1") }
+    }
+    is FI.Select -> {
+      this.bvWidth(i.cond,b"select condition")
+      this.cond(i.cond)
+      this.expect(i.a,i.t,b"select")
+      this.expect(i.b,i.t,b"select")
+      this.dst(i.d,i.t,b"select: dst type")
+    }
+    is FI.Mov -> {
+      val t = this.opTy(i.a)
+      if (!mfSame(this.dstTy(i.d),t)) { this.fail(ll3(b"mov: dst/src types differ (",mfTy(t),b")")) }
+    }
+    is FI.Alloca -> {
+      this.dst(i.d,mfPtr(),b"alloca: dst not ptr")
+      if (i.align == 0) { this.fail(b"alloca: alignment 0") }
+    }
+    is FI.DataAddr -> {
+      this.dst(i.d,mfPtr(),b"dataAddr: dst not ptr")
+      var found = false
+      for (j in 0u64 until m.datas.len) { if (feq(m.datas[j].name,i.name)) { found = true; break } }
+      if (!found) { this.fail(ll2(b"unknown data segment ",i.name)) }
+    }
+    is FI.Addr -> { this.addr(i.addr); this.dst(i.d,mfPtr(),b"addr: dst not ptr") }
+    is FI.Load -> {
+      this.addr(i.addr)
+      val t = this.dstTy(i.d)
+      if (t.lanes != 0) { this.fail(b"load into a vec") }
+      else if (t.w == 0) { if (i.w != 64) { this.fail(b"load into a ptr: a pointer slot is 64 bits") } }
+      else if (t.w != i.w) { this.fail(b"load: dst width differs (exact form)") }
+    }
+    is FI.Store -> {
+      this.addr(i.addr)
+      if (this.opTy(i.v).w == 0) { if (i.w != 64) { this.fail(b"store of a ptr: a pointer slot is 64 bits") } }
+      else if (this.bvWidth(i.v,b"store value") != i.w) { this.fail(b"store: value width differs (exact form)") }
+    }
+    is FI.Memcpy -> { this.addr(i.dst); this.addr(i.src) }
+    is FI.Memset -> { this.addr(i.dst); if (i.byte >= 256) { this.fail(b"memset: byte ≥ 256") } }
+    is FI.Prim -> {
+      val sig = mfPrimSig(lprim(i.prim))
+      this.signature(i.args,i.ds,sig.params,sig.results,i.prim,true)
+    }
+    is FI.Vload -> { this.addr(i.addr); this.dst(i.d,FTy(i.w,i.n),b"vload: dst type") }
+    is FI.Vstore -> { this.addr(i.addr); this.expect(i.v,FTy(i.w,i.n),b"vstore") }
+    is FI.Assume -> { this.cond(i.cond) }
+    is FI.Par -> {
+      val d = names.find(i.name)
+      if (d == 0) { this.fail(ll2(b"par: unknown function ",i.name)); return }
+      val ps = mfParams(m.funcs[d-1])
+      if (ps.len != 3 || ps[0].w != 0 || !mfSame(ps[1],mfBv(64)) || !mfSame(ps[2],mfBv(64)) || m.funcs[d-1].results.len != 0) {
+        this.fail(ll3(b"par: `",i.name,b"` must take (ptr, i64, i64) and return nothing"))
+      }
+      this.expect(i.ctx,mfPtr(),b"par context")
+      this.expect(i.count,mfBv(64),b"par count")
+    }
+    is FI.CopyBytes -> { this.addr(i.dst); this.addr(i.src); this.expect(i.size,mfBv(64),b"copyBytes count") }
+    is FI.FillBytes -> {
+      this.addr(i.dst)
+      if (this.bvWidth(i.byte,b"fillBytes byte") != 8) { this.fail(b"fillBytes: byte is not a bv 8 (exact form)") }
+      this.expect(i.size,mfBv(64),b"fillBytes count")
+    }
+    is FI.Direct -> {
+      val d = names.find(i.name)
+      if (d == 0) { this.fail(ll2(b"call of unknown function ",i.name)); return }
+      this.signature(i.args,i.ds,mfParams(m.funcs[d-1]),m.funcs[d-1].results,i.name,false)
+    }
+    is FI.Extern -> {
+      for (j in 0u64 until m.imports.len) {
+        if (feq(m.imports[j].name,i.name)) {
+          this.signature(i.args,i.ds,m.imports[j].params,m.imports[j].results,i.name,false)
+          return
+        }
+      }
+      this.fail(ll2(b"call of unknown import ",i.name))
+    }
+    is FI.Halloc -> {
+      this.expect(i.size,mfBv(64),b"halloc size")
+      this.dst(i.d,mfPtr(),b"halloc: dst not ptr")
+      if (i.align == 0 || i.align > 16) { this.fail(b"halloc: alignment must be 1..16") }
+    }
+    is FI.Hfree -> { this.expect(i.p,mfPtr(),b"hfree operand") }
+    is FI.Hrealloc -> {
+      if (i.p.w != 255) { this.expect(i.p,mfPtr(),b"hrealloc operand") }
+      this.expect(i.size,mfBv(64),b"hrealloc size")
+      this.dst(i.d,mfPtr(),b"hrealloc: dst not ptr")
+    }
+    is FI.ArenaEnter -> { this.dst(i.d,mfBv(32),b"arenaEnter: dst not bv 32") }
+    is FI.ArenaExit -> { this.expect(i.a,mfBv(32),b"arenaExit operand") }
+    is FI.Trap -> {}
+    is FI.Block -> { this.labels.push(i.label.share()); this.insts(m,names,f,i.body); this.labels.truncate(this.labels.len-1) }
+    is FI.Loop -> { this.labels.push(i.label.share()); this.insts(m,names,f,i.body); this.labels.truncate(this.labels.len-1) }
+    is FI.Ite -> { this.cond(i.cond); this.insts(m,names,f,i.yes); this.insts(m,names,f,i.no) }
+    is FI.Switch -> {
+      this.expect(i.cond,mfBv(i.w),b"switch scrutinee")
+      var seen = Buf<U128>()
+      for (j in 0u64 until i.arms.len) {
+        for (q in 0u64 until i.arms[j].keys.len) {
+          val k = i.arms[j].keys[q]
+          if (k > lmask(i.w)) { this.fail(ll4(b"switch key ",lwide(k),b" does not fit ",lint(i.w))) }
+          for (u in 0u64 until seen.len) {
+            if (seen[u] == k) { this.fail(ll3(b"switch key ",lwide(k),b" appears twice")) }
+          }
+          seen.push(k)
+        }
+        this.insts(m,names,f,i.arms[j].body)
+      }
+      this.insts(m,names,f,i.fallback)
+    }
+    is FI.Br -> { if (!mfNamed(this.labels,i.label)) { this.fail(ll2(b"br to unknown label ",i.label)) } }
+    is FI.BrIf -> {
+      this.cond(i.cond)
+      if (!mfNamed(this.labels,i.label)) { this.fail(ll2(b"br_if to unknown label ",i.label)) }
+    }
+    is FI.Ret -> {
+      if (i.args.len != f.results.len) { this.fail(b"ret: value count"); return }
+      for (j in 0u64 until i.args.len) { this.expect(i.args[j],f.results[j],b"ret") }
+    }
+  }
+}
+partial fun MfVEnv.insts(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,id: U64) {
+  for (j in 0u64 until m.bodies[id].len) {
+    if (this.error.len != 0) { return }
+    this.inst(m,names,f,m.bodies[id][j])
+  }
+}
+partial fun mfValidateFunc(m: &FModule,names: &FlowIndex,f: &FFunc): Bytes {
+  val n = mfNext(f)
+  var v = MfVEnv(Buf<FTy>(),Buf<U8>.zeros(n),Buf<U64>.zeros(n),Buf<Bytes>(),Bytes())
+  for (j in 0u64 until n) { v.tys.push(mfPtr()) }
+  for (j in 0u64 until f.locals.len) {
+    val d = f.locals[j].id
+    if (v.declared[d] != 0) { return ll2(b"duplicate local ",lnum(d)) }
+    v.tys[d] = f.locals[j].t
+    v.declared[d] = if (f.locals[j].mutable) 2u8 else 1u8
+  }
+  for (j in 0u64 until f.params.len) {
+    val p = f.params[j]
+    if (p >= n || v.declared[p] == 0) { return ll2(b"undeclared parameter ",lnum(p)) }
+  }
+  v.insts(m,names,f,f.body)
+  if (v.error.len != 0) { return v.error.share() }
+  for (d in 0u64 until n) {
+    if (v.writes[d] != 0 && mfHas(f.params,d)) { return ll3(b"parameter ",lnum(d),b" is written") }
+    if (v.writes[d] > 1) { return ll5(b"temp ",lnum(d),b" is written by ",lnum(v.writes[d]),b" instructions") }
+  }
+  Bytes()
+}
+partial fun mfValidate(m: &FModule): Bytes {
+  val names = mfNames(m)
+  for (j in 0u64 until m.funcs.len) {
+    val msg = mfValidateFunc(m,names,m.funcs[j])
+    if (msg.len != 0) { return ll4(b"invalid Flow in `",m.funcs[j].name,b"`: ",msg) }
+  }
+  Bytes()
+}
+partial fun mfCheckMulhi(m: &FModule): Bytes {
+  for (j in 0u64 until m.funcs.len) {
+    val xs = mfAll(m.bodies,m.funcs[j].body)
+    for (q in 0u64 until xs.len) {
+      val i = m.bodies[xs[q].id][xs[q].index].share()
+      if (i is FI.Bin && !mfValidAt(i.op,i.w)) {
+        return ll6(b"Legalize: in `",m.funcs[j].name,b"`: ",mfMnemonic(i.op),b" at ",lint(i.w))
+      }
+    }
+  }
+  Bytes()
+}
+partial fun mfLegalizeC(m: &FModule): Bytes {
+  val msg = mfCheckMulhi(m)
+  if (msg.len == 0) mfValidate(m) else msg
+}
