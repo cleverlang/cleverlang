@@ -83,10 +83,14 @@ partial fun mvHeapFuncs(p: &MpProgram, env: &Buf<Bool>): Buf<String> {
   out
 }
 partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
+  // checkSpawnShares builds its index by insertion, so the last declaration
+  // wins here. Program.findFunc? elsewhere returns the first declaration.
+  var funcs = Map<String, U64>()
+  for (i in 0u64 until p.funcs.len) { funcs.set(p.funcs[i].name, i + 1) }
   var seen = Buf<MpBinding>()
   for (t in 0u64 until p.funcs.len) {
     val task = p.funcs[t].share()
-    if (task.flags.isSuspend && mpFuncIdx(p.funcs, "${task.name}\$spawn") != 0) {
+    if (task.flags.isSuspend && (funcs.get("${task.name}\$spawn") ?: 0u64) != 0) {
       for (i in 0u64 until task.params.len) {
         val cap = task.params[i].share()
         if (cap.mode != "own" && env[cap.ty]) {
@@ -96,7 +100,7 @@ partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
             val item = work.pop()!!
             var fresh = true
             for (j in 0u64 until seen.len) { if (seen[j].name == item.name && seen[j].ty == item.ty) { fresh = false } }
-            val a = mpFuncIdx(p.funcs, item.name)
+            val a = funcs.get(item.name) ?: 0u64
             if (fresh) { seen.push(item.share()) }
             if (fresh && a != 0 && item.ty < p.funcs[a - 1].params.len) {
               val param = p.funcs[a - 1].params[item.ty].name.share()
@@ -134,7 +138,7 @@ partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
                         else if (k != 0) {
                           val b = f.callee.utf8
                           val member = mpPart(b, 11, b.len)
-                          val jx = mpFuncIdx(p.funcs, member)
+                          val jx = funcs.get(member) ?: 0u64
                           if (jx != 0) {
                             val total = p.funcs[jx - 1].params.len + k
                             work.push(MpBinding(
@@ -213,16 +217,18 @@ partial fun mpMovesCheckProgram(p: &MpProgram): String {
     val f = p.funcs[i].share()
     for (j in 0u64 until f.pres.len) {
       val r = f.pres[j].share()
-      var ids = Buf<U64>()
-      mpWalk(p.ir, r.clause, ids)
-      for (k in 0u64 until ids.len) {
-        val x = p.ir.node(ids[k])
-        val a = x.form.share()
-        if (a is MpForm.Var) {
-          if (a.mode == "own" && env[x.ty]) { return mpError(
-            r.pos,
-            "a `requires` clause of `${f.name}` moves a heap value"
-          ) }
+      if (mpHeapExpr(p.ir, env, r.clause)) {
+        var ids = Buf<U64>()
+        mpWalk(p.ir, r.clause, ids)
+        for (k in 0u64 until ids.len) {
+          val x = p.ir.node(ids[k])
+          val a = x.form.share()
+          if (a is MpForm.Var) {
+            if (a.mode == "own" && env[x.ty]) { return mpError(
+              r.pos,
+              "a `requires` clause of `${f.name}` moves a heap value"
+            ) }
+          }
         }
       }
     }
