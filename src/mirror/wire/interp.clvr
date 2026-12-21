@@ -5,7 +5,7 @@ import self.mirror.flow.*
 import self.flow.*
 
 // A compile-time invocation has no host imports. Fuel is shared by all frames.
-data WireMachine(val fuel: U64,val trap: Bytes,val error: Bytes)
+data WireMachine(val fuel: U64,val trap: Bytes,val error: Bytes,val mem: Bytes,val datas: Buf<U64>)
 data WireControl(val returned: Bool,val args: Buf<U128>,val branch: Bytes)
 partial fun wireNext(): WireControl = WireControl(false,Buf<U128>(),Bytes())
 partial fun WireMachine.fail(&mut this,msg: Bytes): WireControl {
@@ -19,7 +19,10 @@ partial fun WireMachine.call(&mut this,m: &FModule,n: &Bytes,args: &Buf<U128>): 
       if (args.len != f.params.len) { return this.fail(b"Interp: unsupported parameter layout") }
       var s = MfBitSt(Buf<U128>(),0)
       for (i in 0u64 until args.len) { s.set(f.params[i],args[i]) }
-      return this.exec(m,s,f.body)
+      val base = this.mem.len
+      val result = this.exec(m,f,s,f.body)
+      this.mem.truncate(base)
+      return result
     }
   }
   this.fail(coreCat(b"Interp: missing function ",n))
@@ -29,7 +32,7 @@ partial fun wireOperands(s: &MfBitSt,args: &Buf<FOp>): Buf<U128> {
   for (j in 0u64 until args.len) { out.push(s.opv(args[j])) }
   out
 }
-partial fun WireMachine.exec(&mut this,m: &FModule,s: &mut MfBitSt,id: U64): WireControl {
+partial fun WireMachine.exec(&mut this,m: &FModule,f: &FFunc,s: &mut MfBitSt,id: U64): WireControl {
   for (j in 0u64 until m.bodies[id].len) {
     if (this.fuel == 0) { return this.fail(b"Interp: out of fuel") }
     this.fuel = this.fuel-1
@@ -43,23 +46,38 @@ partial fun WireMachine.exec(&mut this,m: &FModule,s: &mut MfBitSt,id: U64): Wir
       is FI.Trunc -> s.step(m.bodies,i)
       is FI.Zext -> s.step(m.bodies,i)
       is FI.Select -> { val v = s.opv(if (s.opv(i.cond) != 0) i.a else i.b); s.set(i.d,v) }
+      is FI.Alloca -> { val p = this.reserve(i.size,i.align); s.set(i.d,p.toU128()) }
+      is FI.DataAddr -> {
+        var found = false
+        for (k in 0u64 until m.datas.len) {
+          if (coreEq(m.datas[k].name,i.name)) { s.set(i.d,this.datas[k].toU128()); found = true; break }
+        }
+        if (!found) { return this.fail(b"Interp: missing data segment") }
+      }
+      is FI.Addr -> { val p = wireAddress(s,i.addr); s.set(i.d,p.toU128()) }
+      is FI.Load -> { val v = this.load(wireAddress(s,i.addr),i.w); s.set(i.d,v) }
+      is FI.Store -> this.store(wireAddress(s,i.addr),i.w,s.opv(i.v))
+      is FI.Memcpy -> this.memCopy(wireAddress(s,i.dst),wireAddress(s,i.src),i.size)
+      is FI.Memset -> this.fill(wireAddress(s,i.dst),i.byte.truncU8(),i.size)
+      is FI.CopyBytes -> this.memCopy(wireAddress(s,i.dst),wireAddress(s,i.src),s.opv(i.size).truncU64())
+      is FI.FillBytes -> this.fill(wireAddress(s,i.dst),s.opv(i.byte).truncU8(),s.opv(i.size).truncU64())
       is FI.Assume -> {}
       is FI.Trap -> { this.trap = mfReason(i.reason); return r }
       is FI.Ite -> {
         val child = if (s.opv(i.cond) != 0) i.yes else i.no
-        r = this.exec(m,s,child)
+        r = this.exec(m,f,s,child)
       }
       is FI.Switch -> {
         val child = mfPick(i.arms,i.fallback,s.opv(i.cond))
-        r = this.exec(m,s,child)
+        r = this.exec(m,f,s,child)
       }
       is FI.Block -> {
-        r = this.exec(m,s,i.body)
+        r = this.exec(m,f,s,i.body)
         if (coreEq(r.branch,i.label)) { r.branch = Bytes() }
       }
       is FI.Loop -> {
         while (true) {
-          r = this.exec(m,s,i.body)
+          r = this.exec(m,f,s,i.body)
           if (r.branch.len == 0 || !coreEq(r.branch,i.label)) { break }
         }
       }
@@ -74,7 +92,7 @@ partial fun WireMachine.exec(&mut this,m: &FModule,s: &mut MfBitSt,id: U64): Wir
       }
       is FI.Prim -> {
         var args = Buf<FOp>()
-        for (k in 0u64 until i.args.len) { args.push(FOp(if (i.args[k].w == 0) 64u64 else i.args[k].w,s.opv(i.args[k]))) }
+        for (k in 0u64 until i.args.len) { args.push(FOp(if (i.args[k].w == 0) mfType(f,i.args[k].v.truncU64()).w else i.args[k].w,s.opv(i.args[k]))) }
         val values = mfConstPrim(lprim(i.prim),args)
         if (values.len != i.ds.len) { return this.fail(b"Interp: unsupported primitive") }
         for (k in 0u64 until i.ds.len) { s.set(i.ds[k],values[k].v) }
@@ -94,10 +112,27 @@ partial fun wireInterp(a: &mut CoreArena,p: &Program,n: &Bytes,fuel: U64): Resul
   if (err.len != 0) { return Err(err) }
   val legal = mfLegalize(m,MfTarget.Interp,true)
   if (legal.len != 0) { return Err(legal) }
-  var machine = WireMachine(fuel,Bytes(),Bytes())
-  val r = machine.call(m,n,Buf<U128>())
+  var machine = WireMachine(fuel,Bytes(),Bytes(),Bytes(),Buf<U64>())
+  machine.mem.push(0)
+  for (j in 0u64 until m.datas.len) {
+    val start = machine.reserve(0,m.datas[j].align)
+    machine.datas.push(start)
+    machine.mem.append(m.datas[j].bytes)
+  }
+  val ret = p.funcs[fn].ret
+  var args = Buf<U128>()
+  var result = 0u64
+  if (mfIsAgg(env.core.types[ret])) {
+    result = machine.reserve(env.layout[ret].size,env.layout[ret].align)
+    args.push(result.toU128())
+  }
+  val r = machine.call(m,n,args)
   if (machine.error.len != 0) { return Err(machine.error.share()) }
   if (machine.trap.len != 0) { return Ok(CompileOutcome.Trap(machine.trap.share())) }
+  if (result != 0) {
+    val id = machine.unpack(env,a.values,ret,result)?
+    return Ok(CompileOutcome.Value(id))
+  }
   var v = Value.Unit
   if (t !is Ty.Unit) {
     if (r.args.len != 1) { return Err(b"Interp: unsupported result layout") }
@@ -109,4 +144,86 @@ partial fun wireInterp(a: &mut CoreArena,p: &Program,n: &Bytes,fuel: U64): Resul
     else { return Err(b"Interp: unsupported result type") }
   }
   Ok(CompileOutcome.Value(pushValue(a.values,v)))
+}
+// Offsets into a private little-endian buffer represent interpreter pointers.
+// Static data and the caller's result slot precede the first stack frame.
+partial fun WireMachine.reserve(&mut this,n: U64,align: U64): U64 {
+  val a = if (align == 0) 1u64 else align
+  if (n > 268435456 || a > 268435456 || this.mem.len+n+a > 536870912) {
+    this.error = b"Interp: memory limit"
+    return 0
+  }
+  while (this.mem.len%a != 0) { this.mem.push(0) }
+  val p = this.mem.len
+  for (j in 0u64 until n) { this.mem.push(0) }
+  p
+}
+partial fun WireMachine.valid(&mut this,p: U64,n: U64): Bool {
+  if (p > this.mem.len || n > this.mem.len-p) {
+    this.error = b"Interp: address out of bounds"
+    return false
+  }
+  true
+}
+partial fun WireMachine.load(&mut this,p: U64,w: U64): U128 {
+  val n = (w+7)/8
+  if (!this.valid(p,n)) { return 0 }
+  var v = 0u128
+  for (j in 0u64 until n) { v = v | (this.mem[p+j].toU128() << (8*j).toU128()) }
+  v & lmask(w)
+}
+partial fun WireMachine.store(&mut this,p: U64,w: U64,v: U128) {
+  val n = (w+7)/8
+  if (this.valid(p,n)) {
+    for (j in 0u64 until n) { this.mem[p+j] = (v >> (8*j).toU128()).truncU8() }
+  }
+}
+partial fun WireMachine.memCopy(&mut this,d: U64,s: U64,n: U64) {
+  if (this.valid(s,n) && this.valid(d,n)) {
+    for (j in 0u64 until n) {
+      val k = if (d > s) n-1-j else j
+      val b = this.mem[s+k]
+      this.mem[d+k] = b
+    }
+  }
+}
+partial fun WireMachine.fill(&mut this,d: U64,b: U8,n: U64) {
+  if (this.valid(d,n)) { for (j in 0u64 until n) { this.mem[d+j] = b } }
+}
+partial fun wireAddress(s: &MfBitSt,x: FAddr): U64 {
+  val k = if (x.index.w == 255) 0u64 else s.opv(x.index).truncU64()
+  s.opv(x.base).truncU64() +% (k *% x.scale) +% x.offset
+}
+partial fun WireMachine.unpack(&mut this,c: &MfEnv,vs: &mut Buf<Value>,id: U64,ptr: U64): Result<U64,Bytes> {
+  val t = c.core.types[id].share()
+  val lay = c.layout[id].share()
+  var vals = Buf<U64>()
+  if (t is MfTy.Array) {
+    val stride = c.layout[t.elem].size
+    for (j in 0u64 until t.len) { vals.push(this.unpack(c,vs,t.elem,ptr+j*stride)?) }
+    return Ok(pushValue(vs,Value.Array(t.elem,vals)))
+  }
+  if (t is MfTy.Record) {
+    for (j in 0u64 until lay.fields.len) { vals.push(this.unpack(c,vs,lay.fields[j].ty,ptr+lay.offsets[j])?) }
+    return Ok(pushValue(vs,Value.Record(t.name.share(),vals)))
+  }
+  if (t is MfTy.Adt) {
+    val tag = this.load(ptr,lay.tagWidth)
+    for (j in 0u64 until lay.variants.len) {
+      val v = lay.variants[j].share()
+      if (v.defn.discr == tag) {
+        for (k in 0u64 until v.defn.fields.len) { vals.push(this.unpack(c,vs,v.defn.fields[k].ty,ptr+v.offsets[k])?) }
+        return Ok(pushValue(vs,Value.Variant(id,v.defn.name.share(),vals)))
+      }
+    }
+    return Err(b"Interp: invalid variant tag")
+  }
+  if (t is MfTy.Unit) { return Ok(pushValue(vs,Value.Unit)) }
+  val v = this.load(ptr,mfScalarW(t))
+  if (this.error.len != 0) { return Err(this.error.share()) }
+  if (t is MfTy.Bool) { return Ok(pushValue(vs,Value.Bool(v != 0))) }
+  if (t is MfTy.Uint) { return Ok(pushValue(vs,Value.Uint(widthOfBits(t.w)!!,v))) }
+  if (t is MfTy.Sint) { return Ok(pushValue(vs,Value.Sint(widthOfBits(t.w)!!,v))) }
+  if (t is MfTy.Float) { return Ok(pushValue(vs,Value.Float(widthOfBits(t.w)!!,v))) }
+  Err(b"Interp: unsupported result type")
 }
