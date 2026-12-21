@@ -1,0 +1,110 @@
+package cleverc
+
+import self.flow.*
+
+// Rel is encoded by eq, ne, ult and ule. The newest fact is last.
+data MfFact(val rel: U8,val a: FOp,val b: FOp,val origin: Bytes)
+data MfFactSet(val facts: Buf<MfFact>)
+data MfDecision(val truth: U8,val why: Bytes)
+data MfElision(val func: Bytes,val reason: U8,val by: Bytes)
+
+fun mfNorm(op: U8,a: FOp,b: FOp,truth: Bool): LTest {
+  if (op < 13 || op > 18) { return lnone() }
+  val k = lnorm(op,truth)
+  if (k >= 17) LTest(k-2,b,a,0,0) else LTest(k,a,b,0,0)
+}
+partial fun MfFactSet.add(&mut this,op: U8,a: FOp,b: FOp,truth: Bool,origin: &Bytes) {
+  val t = mfNorm(op,a,b,truth)
+  if (t.op == 255) { return }
+  for (j in 0u64 until this.facts.len) {
+    if (this.facts[j].rel == t.op && leq(this.facts[j].a,t.a) && leq(this.facts[j].b,t.b)) { return }
+  }
+  this.facts.push(MfFact(t.op,t.a,t.b,lcopy(origin)))
+}
+partial fun mfHit(a: FOp,ids: &Buf<U64>): Bool = a.w == 0 && mfHas(ids,a.v.truncU64())
+partial fun MfFactSet.kill(&mut this,ids: &Buf<U64>) {
+  if (ids.len == 0 || this.facts.len == 0) { return }
+  var xs = Buf<MfFact>()
+  for (j in 0u64 until this.facts.len) {
+    if (!mfHit(this.facts[j].a,ids) && !mfHit(this.facts[j].b,ids)) { xs.push(this.facts[j].share()) }
+  }
+  this.facts = xs
+}
+partial fun MfFactSet.copyFact(&mut this,src: FOp,dst: FOp) {
+  if (leq(src,dst)) { return }
+  val n = this.facts.len
+  for (j in 0u64 until n) {
+    val x = leq(this.facts[j].a,src)
+    val y = leq(this.facts[j].b,src)
+    if (x != y) {
+      val f = MfFact(this.facts[j].rel,if (x) dst else this.facts[j].a,
+        if (y) dst else this.facts[j].b,this.facts[j].origin.share())
+      this.facts.push(f)
+    }
+  }
+}
+partial fun MfFactSet.direct(&this,r: U8,x: FOp,y: FOp): FOptStr {
+  var k = this.facts.len
+  while (k != 0) {
+    k = k-1
+
+    val a = this.facts[k].a
+    val b = this.facts[k].b
+    if (this.facts[k].rel == r && ((leq(a,x) && leq(b,y)) || (r <= 14 && leq(a,y) && leq(b,x)))) {
+      return FOptStr(true,this.facts[k].origin.share())
+    }
+  }
+  FOptStr(false,Bytes())
+}
+partial fun MfFactSet.chain(&this,r: U8,s: U8,x: FOp,y: FOp): FOptStr {
+  var k = this.facts.len
+  while (k != 0) {
+    k = k-1
+    val a = this.facts[k].a
+    val b = this.facts[k].b
+    if (this.facts[k].rel == r && (leq(a,x) || (r <= 14 && leq(b,x)))) {
+      val g = this.direct(s,if (leq(a,x)) b else a,y)
+      if (g.present) {
+        if (feq(this.facts[k].origin,g.text)) { return g }
+        return FOptStr(true,ll3(this.facts[k].origin,b", ",g.text))
+      }
+    }
+  }
+  FOptStr(false,Bytes())
+}
+partial fun MfFactSet.holds(&this,r: U8,x: FOp,y: FOp): FOptStr {
+  var z = this.direct(r,x,y)
+  if (z.present) { return z }
+  if (r == 13) { return this.chain(13,13,x,y) }
+  if (r != 15) {
+    z = this.direct(15,x,y)
+    if (!z.present) { z = if (r == 16) this.chain(16,16,x,y) else this.direct(15,y,x) }
+    if (!z.present) { z = this.chain(13,r,x,y) }
+    if (!z.present) { z = this.chain(r,13,x,y) }
+  }
+  if (!z.present) { z = this.chain(15,15,x,y) }
+  if (!z.present) { z = this.chain(15,16,x,y) }
+  if (!z.present) { z = this.chain(16,15,x,y) }
+  if (!z.present) { z = this.chain(13,15,x,y) }
+  if (!z.present) { z = this.chain(15,13,x,y) }
+  z
+}
+partial fun MfFactSet.decide(&this,op: U8,a: FOp,b: FOp): MfDecision {
+  for (j in 0u64 until 2u64) {
+    val t = mfNorm(op,a,b,j == 0)
+    if (t.op == 255 || this.facts.len == 0) { break }
+    val z = this.holds(t.op,t.a,t.b)
+    if (z.present) { return MfDecision(if (j == 0) 2u8 else 1u8,z.text.share()) }
+  }
+  MfDecision(0,Bytes())
+}
+partial fun mfEnds(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  if (bs[id].len == 0) { return false }
+  val j = bs[id].len-1
+  val last = bs[id][j].share()
+  if (last is FI.Trap || last is FI.Ret) { return true }
+  if (!(last is FI.Ite || last is FI.Switch)) { return false }
+  val ids = mfChildren(bs[id][j])
+  for (k in 0u64 until ids.len) { if (!mfEnds(bs,ids[k])) { return false } }
+  true
+}
