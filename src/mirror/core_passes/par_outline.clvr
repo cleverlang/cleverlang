@@ -1,0 +1,492 @@
+package cleverc
+
+partial fun mpEmptyFlags(): MpFlags =
+  MpFlags(
+    "user",
+    false,
+    false,
+    false,
+    null,
+    null,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    null,
+    null,
+    null,
+    null,
+    false
+  )
+partial fun mpReMode(c: &MpParCtx, n: &String, m: &String): String {
+  for (i in 0u64 until c.modes.len) {
+    val j = c.modes.len - 1 - i
+    if (c.modes[j].name == n) { return c.modes[j].value.share() }
+  }
+  m.share()
+}
+partial fun MpIR.u64Ty(&mut this): U64 = this.putTy(MpTy("uint", "", 64, 0, false, Buf<U64>()))
+partial fun MpIR.arrayTy(&mut this, t: U64, n: U64): U64 =
+  this.putTy(MpTy("array", "", 0, n, false, mpOne(t)))
+partial fun MpIR.v(&mut this, t: U64, n: &String): U64 =
+  this.add(t, MpPos(0, 0), MpForm.Var(n.share(), "own"), Buf<U64>())
+partial fun MpIR.num(&mut this, u: U64, n: U64): U64 =
+  this.add(u, MpPos(0, 0), MpForm.Lit(n.toU128()), Buf<U64>())
+partial fun MpIR.bin(&mut this, t: U64, p: MpPos, op: String, a: U64, b: U64): U64 =
+  this.add(t, p, MpForm.Binary(op), mpTwo(a, b))
+partial fun MpIR.castBool(&mut this, u: U64, a: U64): U64 =
+  this.add(u, MpPos(0, 0), MpForm.Cast("boolToUInt"), mpOne(a))
+partial fun MpIR.letE(&mut this, u: U64, p: MpPos, n: &String, a: U64): U64 =
+  this.add(u, p, MpForm.Let(n.share(), false), mpOne(a))
+partial fun MpIR.arg(&mut this, mode: &String, a: U64): U64 =
+  this.add(
+    0,
+    MpPos(0, 0),
+    if (mode == "own") MpForm.ValArg else if (mode == "refMut") MpForm.RefMutArg else MpForm.RefArg,
+    mpOne(a)
+  )
+partial fun MpIR.pvar(&mut this, t: U64, n: &String, m: &String): U64 =
+  this.add(t, MpPos(0, 0), MpForm.PVar(n.share(), m.share()), Buf<U64>())
+partial fun MpIR.callStmt(&mut this, p: MpPos, name: String, args: Buf<U64>): U64 {
+  val t = this.basic("unit", "")
+  val e = this.add(t, p, MpForm.Call(name), args)
+  this.add(0, p, MpForm.Expr, mpOne(e))
+}
+partial fun MpIR.unitBlock(&mut this, body: Buf<U64>): U64 {
+  val t = this.basic("unit", "")
+  var ss = body
+  ss.push(this.add(t, MpPos(0, 0), MpForm.UnitE, Buf<U64>()))
+  this.add(t, MpPos(0, 0), MpForm.Block, ss)
+}
+partial fun mpSeqArms(g: &mut MpIR, arms: &Buf<MpBinding>, q: MpPos): Buf<U64> {
+  val u = g.u64Ty()
+  var out = Buf<U64>()
+  for (i in 0u64 until arms.len) {
+    val a = arms[i].ty
+    val t = g.nodes[a - 1].ty
+    val e1 = g.arrayTy(t, 1)
+    val r = g.pvar(e1, arms[i].name, "own")
+    val e2 = g.num(u, 0)
+    val pl = g.add(t, q, MpForm.PIndex(false), mpTwo(r, e2))
+    val put = g.add(0, q, MpForm.Assign, mpTwo(pl, a))
+    val e3 = g.unitBlock(mpOne(put))
+    out.push(g.add(0, q, MpForm.Expr, mpOne(e3)))
+  }
+  out
+}
+partial fun mpEmitOutlined(
+  g: &mut MpIR,
+  st: &mut MpParState,
+  c: &MpParCtx,
+  p: MpPos,
+  ps: Buf<MpParam>,
+  body: &Buf<U64>,
+  modes: Buf<MpPair>
+): String {
+  val k = st.counter[0]
+  val owner = c.owner.name.share()
+  val name = "${owner}\$\$par${k}"
+  st.counter[0] = k + 1
+  val inner =
+    MpParCtx(c.info.share(), c.owner.share(), c.measure.share(), c.depth + 1, modes, false)
+  val ss = mpRewriteKids(g, st, inner, body)
+  val b = g.unitBlock(ss)
+  val t = g.nodes[b - 1].ty
+  val tp = c.owner.tparams.share()
+  st.funcs.push(MpFunc(p, name.share(), ps, t, b, mpEmptyFlags(), Buf<MpRequires>(), Buf<MpEnsures>(), Buf<MpLoopInv>(),
+    0, Buf<MpBinding>(), Buf<U64>(), Buf<String>(), MpEff(
+      false,
+      false,
+      true
+    ), tp.share(), null, c.owner.bounds.share(), null))
+  st.depths.push(c.depth + 1)
+  if (tp.len == 0) { return name }
+  var args = Buf<U64>()
+  for (i in 0u64 until tp.len) { args.push(g.basic("tvar", tp[i].share())) }
+  val inst = mpInstName(g, name, args)
+  st.insts.push(MpInst(inst.share(), name, args))
+  inst
+}
+partial fun mpDynamicChunks(g: &mut MpIR, st: &mut MpParState, c: &MpParCtx, p: MpPos, idx: &String, srcs: &Buf<U64>,
+  name: String, capArgs: &Buf<U64>, u: U64): Buf<U64> {
+  val bt = g.basic("bool", "")
+  var pre = Buf<U64>()
+  val e4 = g.v(u, idx)
+  var args = mpOne(g.arg("own", e4))
+  var first = ""
+  for (i in 0u64 until srcs.len) {
+    val src = g.node(srcs[i])
+    val f = src.form.share()
+    if (f is MpForm.Chunk) {
+      val sub = g.node(src.kids[0])
+      if (!(sub.form is MpForm.Sub)) {
+        mpParFail(st, c, p, "internal: malformed `chunks(n)` source")
+        return pre
+      }
+      val x = sub.kids[0]
+      if (!mpPureNode(g, x)) {
+        mpParFail(
+          st,
+          c,
+          sub.pos,
+          "the source of `chunks(n)` is evaluated for every chunk: it may not contain a call; bind the offsets to `val`s first"
+        )
+        return pre
+      }
+      val lenN = "${f.name}\$len"
+      val nN = "${f.name}\$n"
+      val cntN = "${f.name}\$cnt"
+      val a = g.v(u, lenN)
+      val b = g.v(u, nN)
+      val quot = g.bin(u, p, "udivChecked", a, b)
+      val e5 = g.bin(u, p, "uremNZ", a, b)
+      val e6 = g.num(u, 0)
+      val odd = g.bin(bt, p, "ne", e5, e6)
+      val e7 = g.castBool(u, odd)
+      val cnt = g.bin(u, p, "addWrap", quot, e7)
+      val op = MpOp("len", 0, 0, false, false, Bytes(), 0, "")
+      val e8 = g.add(u, sub.pos, MpForm.SliceOp(op, false), mpOne(x))
+      pre.push(g.letE(u, p, lenN, e8))
+      pre.push(g.letE(u, p, nN, sub.kids[2]))
+      pre.push(g.letE(u, p, cntN, cnt))
+      if (i == 0) { first = cntN.share() }
+      else {
+        val e9 = g.v(u, cntN)
+        val e10 = g.v(u, first)
+        val e11 = g.bin(bt, p, "ne", e9, e10)
+        val ne = g.castBool(u, e11)
+        val e12 = g.arrayTy(u, 1)
+        val e13 = g.num(u, 0)
+        val arr = g.add(e12, MpPos(0, 0), MpForm.ArrayLit, mpOne(e13))
+        val e14 = g.add(u, p, MpForm.Index(true), mpTwo(arr, ne))
+        pre.push(g.letE(u, p, "${cntN}\$ok", e14))
+      }
+      val e15 = g.v(u, idx)
+      val off = g.bin(u, p, "mulWrap", e15, b)
+      val left = g.bin(u, p, "subWrap", a, off)
+      val e16 = g.bin(bt, p, "ult", left, b)
+      val len = g.add(u, MpPos(0, 0), MpForm.Ite, mpThree(e16, left, b))
+      val slice = g.putTy(MpTy("slice", "", 0, 0, false, mpOne(src.ty)))
+      val chunk = g.add(slice, sub.pos, MpForm.Sub(false), mpThree(x, off, len))
+      args.push(g.arg(f.mode, chunk))
+    }
+  }
+  if (first == "") {
+    mpParFail(st, c, p, "`par for` without a source")
+    return pre
+  }
+  args.append(capArgs)
+  val call = g.callStmt(p, name, args)
+  val e17 = g.num(u, 0)
+  val e18 = g.v(u, first)
+  pre.push(g.add(0, p, MpForm.ForRange(idx.share(), 64), mpThree(e17, e18, call)))
+  pre
+}
+partial fun mpOutline(
+  g: &mut MpIR,
+  st: &mut MpParState,
+  c: &MpParCtx,
+  p: MpPos,
+  idx: &String,
+  srcs: &Buf<U64>,
+  body: &Buf<U64>
+): Buf<U64> {
+  val component = srcs.len == 0
+  var arms = Buf<MpBinding>()
+  var caps = Buf<MpEvent>()
+  var roots = Buf<String>()
+  var results = Buf<String>()
+  if (component) {
+    arms = mpParLetArms(g, body)
+    if (arms.len == 0) {
+      mpParFail(st, c, p, "internal: malformed parallel `let`")
+      return Buf<U64>()
+    }
+    for (i in 0u64 until arms.len) { results.push(arms[i].name.share()) }
+    for (i in 0u64 until arms.len) {
+      var evs = Buf<MpEvent>()
+      mpEvents(g, arms[i].ty, evs)
+      mpCapture(g, st, c, p, idx, srcs, evs, false, results, caps, roots)
+    }
+  } else {
+    var evs = Buf<MpEvent>()
+    for (i in 0u64 until body.len) { mpEvents(g, body[i], evs) }
+    mpCapture(g, st, c, p, idx, srcs, evs, false, results, caps, roots)
+  }
+  mpParReach(st, c, p, roots, component)
+  if (st.errors.len != 0) { return Buf<U64>() }
+  for (i in 0u64 until c.measure.len) {
+    val a = c.measure[i].share()
+    if (!mpHasEv(caps, "use", a.name)) { caps.push(a) }
+  }
+  val u = g.u64Ty()
+  var ps = Buf<MpParam>()
+  ps.push(MpParam(p, idx.share(), u, "own", 0))
+  val e19 = g.v(u, idx)
+  var args = mpOne(g.arg("own", e19))
+  var modes = Buf<MpPair>()
+  for (i in 0u64 until arms.len) {
+    val r = arms[i].name.share()
+    val t = g.nodes[arms[i].ty - 1].ty
+    val ct = g.arrayTy(t, 1)
+    ps.push(MpParam(p, r.share(), ct, "refMut", 0))
+    val e20 = g.pvar(ct, r, "own")
+    args.push(g.arg("refMut", e20))
+    modes.push(MpPair(r, "refMut"))
+  }
+  var dyn = 0u64
+  for (i in 0u64 until srcs.len) {
+    val src = g.node(srcs[i])
+    val f = src.form.share()
+    if (f is MpForm.Chunk) {
+      val t = if (f.n == 0) g.putTy(MpTy(
+        "slice",
+        "",
+        0,
+        0,
+        false,
+        mpOne(src.ty)
+      )) else g.arrayTy(src.ty, f.n)
+      ps.push(MpParam(p, f.name.share(), t, f.mode.share(), 0))
+      if (f.n == 0) { dyn = dyn + 1 }
+      else {
+        val e21 = g.pvar(t, f.name, f.mode)
+        args.push(g.arg(f.mode, e21))
+      }
+    }
+  }
+  var capArgs = Buf<U64>()
+  for (i in 0u64 until caps.len) {
+    val a = caps[i].share()
+    val t = g.ty(a.ty)
+    if (a.mode == "own" && !mpAggregate(t) && t.kind != "slice" && !mpIsHeap(g, a.ty)) {
+      ps.push(MpParam(p, a.name.share(), a.ty, "own", 0))
+      val e22 = g.v(a.ty, a.name)
+      capArgs.push(g.arg("own", e22))
+    } else {
+      ps.push(MpParam(p, a.name.share(), a.ty, "ref", 0))
+      val e23 = g.pvar(a.ty, a.name, a.mode)
+      capArgs.push(g.arg("ref", e23))
+      modes.push(MpPair(a.name.share(), "ref"))
+    }
+  }
+  if (component) {
+    args.append(capArgs)
+    val actual = mpRewriteKids(g, st, c, args)
+    val name = mpEmitOutlined(g, st, c, p, ps, body, modes)
+    val call = g.callStmt(p, name, actual)
+    val e24 = g.num(u, 0)
+    val e25 = g.num(u, arms.len)
+    return mpOne(g.add(0, p, MpForm.ForRange(idx.share(), 64), mpThree(e24, e25, call)))
+  }
+  val actual = mpRewriteKids(g, st, c, capArgs)
+  var src = mpRewriteKids(g, st, c, srcs)
+  val name = mpEmitOutlined(g, st, c, p, ps, body, modes)
+  if (dyn == srcs.len) { return mpDynamicChunks(g, st, c, p, idx, src, name, actual, u) }
+  if (dyn != 0) { mpParFail(st, c, p, "`chunks(n)` takes the only source of a `par for`") }
+  args.append(actual)
+  src.push(g.callStmt(p, name, args))
+  mpOne(g.add(0, p, MpForm.ForChunks("cpu", idx.share()), src))
+}
+
+partial fun mpRewriteKids(
+  g: &mut MpIR,
+  st: &mut MpParState,
+  c: &MpParCtx,
+  ids: &Buf<U64>
+): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until ids.len) {
+    if (st.errors.len != 0) { return out }
+    val x = g.node(ids[i])
+    val f = x.form.share()
+    var handled = false
+    if (f is MpForm.ForChunks) {
+      val n = mpChunkCount(g, x)
+      val srcs = mpKids(x, 0, n)
+      val body = mpKids(x, n, x.kids.len)
+      if (c.seq && f.par == "cpu" && n == 0) {
+        val arms = mpParLetArms(g, body)
+        if (arms.len != 0) {
+          val q = g.nodes[body[0] - 1].pos
+          val ss = mpSeqArms(g, arms, q)
+          out.append(mpRewriteKids(g, st, c, ss))
+          handled = true
+        }
+      } else if (!c.seq && f.par == "cpu") {
+        out.append(mpOutline(g, st, c, x.pos, f.idx, srcs, body))
+        handled = true
+      } else if (!c.seq && f.par == "gpu") {
+        var evs = Buf<MpEvent>()
+        for (j in 0u64 until body.len) { mpEvents(g, body[j], evs) }
+        var caps = Buf<MpEvent>()
+        var roots = Buf<String>()
+        mpCapture(g, st, c, x.pos, f.idx, srcs, evs, true, Buf<String>(), caps, roots)
+      }
+    }
+    if (!handled) {
+      var form = f.share()
+      if (f is MpForm.Var) {
+        val mode = mpReMode(c, f.name, f.mode)
+        form = MpForm.Var(f.name.share(), mode)
+      }
+      if (f is MpForm.PVar) {
+        val mode = mpReMode(c, f.name, f.mode)
+        form = MpForm.PVar(f.name.share(), mode)
+      }
+      val kids = mpRewriteKids(g, st, c, x.kids)
+      out.push(g.add(x.ty, x.pos, form, kids))
+    }
+  }
+  out
+}
+partial fun mpSameNames(a: &Buf<String>, b: &Buf<String>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+partial fun mpParUpdate(f: &MpFunc, group: Buf<String>, dec: Buf<U64>, inst: MpInst?): MpFunc =
+  MpFunc(f.pos, f.name.share(), f.params.share(), f.ret, f.body, f.flags.share(), f.pres.share(), f.posts.share(), f.loopInvs.share(),
+    f.retLabels, f.bindLabels.share(), dec, group, f.eff, f.tparams.share(), inst, f.bounds.share(), f.hostSig.share())
+partial fun mpRecUpdate(
+  g: &mut MpIR,
+  rs: &Buf<MpRecOut>,
+  owner: &MpFunc,
+  f: &MpFunc,
+  depth: U64
+): MpFunc {
+  if (owner.recGroup.len == 0 || owner.decreasesList.len == 0) { return f.share() }
+  var group = owner.recGroup.share()
+  for (i in 0u64 until rs.len) {
+    if (mpSameNames(rs[i].owner.recGroup, owner.recGroup)) { group.push(rs[i].helper.name.share()) }
+  }
+  if (group.len == owner.recGroup.len) { return f.share() }
+  var dec = owner.decreasesList.share()
+  val e26 = g.u64Ty()
+  dec.push(g.num(e26, 4294967296u64 - depth))
+  val inst = f.instOf.share()
+  mpParUpdate(f, group, dec, inst)
+}
+partial fun mpOutlineFuncs(
+  g: &mut MpIR,
+  info: &Buf<MpInfo>,
+  fs: &Buf<MpFunc>,
+  seq: Bool,
+  insts: &mut Buf<MpInst>
+): Result<Buf<MpFunc>, String> {
+  var written = Buf<MpFunc>()
+  var recOut = Buf<MpRecOut>()
+  var marked = false
+  for (i in 0u64 until fs.len) { if (mpMark(fs[i].name) != 0) { marked = true } }
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    if (f.body == 0 || (!seq && !info[info.len - fs.len + i].hasPar)) { written.push(f) }
+    else {
+      if (!seq && marked) { return Err("ParOutline: a function name contains `\$\$par`") }
+      var measure = Buf<MpEvent>()
+      if (f.recGroup.len != 0 && !seq) {
+        var evs = Buf<MpEvent>()
+        for (j in 0u64 until f.decreasesList.len) { mpEvents(g, f.decreasesList[j], evs) }
+        for (j in 0u64 until evs.len) {
+          val e = evs[j].share()
+          if (e.kind == "use" && !mpHasEv(measure, "use", e.name)) {
+            for (l in 0u64 until f.params.len) {
+              if (f.params[l].name == e.name) {
+                measure.push(MpEvent("use", e.name.share(), e.ty, "own"))
+                break
+              }
+            }
+          }
+        }
+      }
+      val c = MpParCtx(info.share(), f.share(), measure, 0, Buf<MpPair>(), seq)
+      var st = MpParState(mpOne(0), Buf<MpFunc>(), Buf<U64>(), Buf<MpInst>(), Buf<String>())
+      val body = mpRewriteKids(g, st, c, mpOne(f.body))
+      if (st.errors.len != 0) { return Err(st.errors[0].share()) }
+      for (j in 0u64 until st.insts.len) { insts.push(st.insts[j].share()) }
+      for (j in 0u64 until st.funcs.len) {
+        if (f.recGroup.len == 0 || f.decreasesList.len == 0) { written.push(st.funcs[j].share()) }
+        else { recOut.push(MpRecOut(f.share(), st.funcs[j].share(), st.depths[j])) }
+      }
+      written.push(mpWithBody(f, body[0]))
+    }
+  }
+  if (recOut.len == 0) { return Ok(written) }
+  var out = Buf<MpFunc>()
+  for (i in 0u64 until recOut.len) {
+    val r = recOut[i].share()
+    out.push(mpRecUpdate(g, recOut, r.owner, r.helper, r.depth))
+  }
+  for (i in 0u64 until written.len) { out.push(mpRecUpdate(g, recOut, written[i], written[i], 0)) }
+  Ok(out)
+}
+partial fun mpParLink(fs: &Buf<MpFunc>, gens: &Buf<MpFunc>, f: &MpFunc): MpFunc {
+  val i = mpMark(f.name)
+  if (i == 0) { return f.share() }
+  val b = f.name.utf8
+  val owner = mpPart(b, 0, i - 1)
+  val k = mpPart(b, i + 4, b.len)
+  if (mpMark(k) != 0) { return f.share() }
+  for (j in 0u64 until fs.len) {
+    val a = fs[fs.len - j - 1].share()
+    if (a.name == owner) {
+      val inst = a.instOf.share()
+      if (inst != null) {
+        val n = "${inst.generic}\$\$par${k}"
+        if (mpFuncIdx(gens, n) != 0) {
+          val link = MpInst(f.name.share(), n, inst.args.share())
+          val group = f.recGroup.share()
+          val dec = f.decreasesList.share()
+          return mpParUpdate(f, group, dec, Some(link))
+        }
+        break
+      }
+    }
+  }
+  f.share()
+}
+partial fun mpParPass(p: &MpProgram, generic: Bool, seq: Bool): Result<MpProgram, String> {
+  if (generic && !seq) {
+    for (i in 0u64 until p.generics.len) { if (mpMark(p.generics[i].name) != 0) { return Ok(p.share()) } }
+  }
+  var info = Buf<MpInfo>()
+  var fs = p.funcs.share()
+  var gs = p.generics.share()
+  var insts = p.instances.share()
+  var discard = Buf<MpInst>()
+  var ir = p.ir.share()
+  if (!seq) {
+    mpInfoOf(ir, p.funcs, info)
+    if (generic) { mpInfoOf(ir, p.generics, info) }
+    var any = false
+    for (i in (if (generic) p.funcs.len else 0u64) until info.len) { if (info[i].hasPar) { any = true } }
+    if (!any) { return Ok(p.share()) }
+  }
+  if (!generic || seq) { fs = mpOutlineFuncs(ir, info, p.funcs, seq, discard)? }
+  if (generic || seq) { gs = mpOutlineFuncs(ir, info, p.generics, seq, insts)? }
+  if (generic && !seq) {
+    var linked = Buf<MpFunc>()
+    for (i in 0u64 until fs.len) { linked.push(mpParLink(fs, gs, fs[i])) }
+    fs = linked
+  }
+  Ok(MpProgram(ir, p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), gs, insts,
+    p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share()))
+}
+partial fun mpParRun(p: &MpProgram): Result<MpProgram, String> = mpParPass(p, false, false)
+partial fun mpParRunGenerics(p: &MpProgram): Result<MpProgram, String> = mpParPass(p, true, false)
+partial fun mpParSequential(p: &MpProgram): MpProgram {
+  val r = mpParPass(p, false, true)
+  // Only outlining can produce errors. The sequential traversal is total.
+  val out: MpProgram? = when (r) {
+    is Ok -> Some(r.value.share())
+    is Err -> null
+  }
+  out!!
+}
