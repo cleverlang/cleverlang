@@ -1,0 +1,61 @@
+package cleverc
+
+import self.flow.*
+
+// Native subset of Optimize.Options. Linear and translation validation
+// require the corresponding external passes.
+data MfOptOptions(val off: Buf<Bytes>,val inlineCap: MfOption,val inlineKeep: Buf<Bytes>)
+data MfOptLog(val folded: Buf<Bytes>,val inlineLog: Buf<MfInlineLog>,val cert: Buf<Buf<MfScalarCell>>,
+  val folds: Buf<MfFoldLog>)
+partial fun mfOptLog(): MfOptLog =
+  MfOptLog(Buf<Bytes>(),Buf<MfInlineLog>(),Buf<Buf<MfScalarCell>>(),Buf<MfFoldLog>())
+partial fun mfOptOptions(): MfOptOptions = MfOptOptions(Buf<Bytes>(),MfOption(false,0),Buf<Bytes>())
+partial fun MfOptOptions.on(&this,phase: &Bytes): Bool = !mfNamed(this.off,phase)
+partial fun mfOptimizeNative(m: &mut FModule,opts: &MfOptOptions,log: &mut MfOptLog): Bytes {
+  if (opts.on(b"switch")) {
+    val count = m.bodies.len
+    var folded = Buf<Buf<FI>>()
+    for (j in 0u64 until m.funcs.len) {
+      var f = m.funcs[j].share()
+      if (mfSwitchFold(m.bodies,f)) { log.folded.push(f.name.share()) }
+      f.body = mfCopyBody(m.bodies,f.body,folded)
+      m.bodies.truncate(count)
+      m.funcs[j] = f
+    }
+    m.bodies = folded
+  }
+  val ix = mfFuncIx(m)
+  val base = m.bodies.len
+  var dest = Buf<Buf<FI>>()
+  val src = m.funcs.share()
+  var sites = m.sites.share()
+  val fold = opts.on(b"fold")
+  val facts = opts.on(b"facts")
+  for (j in 0u64 until src.len) {
+    var f = src[j].share()
+    // Each function starts from the immutable source. Appending sites in
+    // function order assigns their final shifted indices immediately.
+    val inl = mfInlineFunc(m.bodies,src,ix,f,sites,opts.inlineCap,opts.inlineKeep,opts.on(b"inline"))
+    log.inlineLog.push(inl)
+    var report = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+    if (fold) { mfFoldFunc(m.bodies,f,false,facts,report) }
+    mfPrune(m.bodies,f)
+    val cert = if (opts.on(b"promote")) mfPromoteCert(m.bodies,f) else Buf<MfScalarCell>()
+    log.cert.push(cert)
+    if (fold) { mfFoldFunc(m.bodies,f,false,facts,report) }
+    mfPrune(m.bodies,f)
+    f.body = mfPruneBody(m.bodies,f.body,Bytes(),true)
+    if (fold) { mfFoldFunc(m.bodies,f,false,facts,report) }
+    mfPrune(m.bodies,f)
+    if (fold) { mfDropZeroFills(m.bodies,f) }
+    log.folds.push(report)
+    f.body = mfCopyBody(m.bodies,f.body,dest)
+    m.bodies.truncate(base)
+    m.funcs[j] = f
+  }
+  m.sites = sites
+  m.bodies = dest
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  mfValidate(m)
+}
