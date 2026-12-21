@@ -1,0 +1,322 @@
+package cleverc
+
+partial fun trFind(ds: &Buf<TrDecl>, n: &String, generic: Bool): U64 {
+  for (i in 0u64 until ds.len) {
+    if (ds[i].kind == "trait" && ds[i].name == n && (!generic || ds[i].tparams.len != 0)) { return i + 1 }
+  }
+  0
+}
+partial fun trMethod(ms: &Buf<TrFun>, n: &String): U64 {
+  for (i in 0u64 until ms.len) { if (ms[i].name == n) { return i + 1 } }
+  0
+}
+partial fun trLawIndex(ls: &Buf<TrLaw>, n: &String): U64 {
+  for (i in 0u64 until ls.len) { if (ls[i].name == n) { return i + 1 } }
+  0
+}
+partial fun trTps(ts: &Buf<MdName>): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until ts.len) { out.push(ts[i].name.share()) }
+  out
+}
+partial fun trTypes(ds: &Buf<TrDecl>): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until ds.len) {
+    if (ds[i].kind == "data" || ds[i].kind == "enum") { out.push(ds[i].name.share()) }
+  }
+  out
+}
+partial fun trSplit(r: &String): MpNames {
+  val pair = mpSplit2(r, 60) ?: return MpNames(r.share(), Buf<String>())
+  val b = pair.value.utf8
+  var end = b.len
+  if (end != 0) {
+    end = end - 1
+    while (end != 0 && b[end] >= 128 && b[end] < 192) { end = end - 1 }
+  }
+  var args = Buf<String>()
+  var start = 0u64
+  for (i in 0u64 until end) {
+    if (b[i] == 44 && i + 1 < end && b[i + 1] == 32) {
+      if (start < i) { args.push(mpPart(b, start, i)) }
+      start = i + 2
+    }
+  }
+  if (start < end) { args.push(mpPart(b, start, end)) }
+  MpNames(pair.name.share(), args)
+}
+partial fun trRefs(ds: &Buf<TrDecl>): Buf<MdName> {
+  var out = Buf<MdName>()
+  for (i in 0u64 until ds.len) {
+    val d = ds[i].share()
+    if (d.kind == "func" || d.kind == "impl") {
+      if (d.kind == "impl") { out.push(MdName(d.pos, d.name.share())) }
+      for (j in 0u64 until d.bounds.len) {
+        val ns = d.bounds[j].names.share()
+        for (k in 0u64 until ns.len) { out.push(MdName(d.pos, ns[k].share())) }
+      }
+    } else if (d.kind == "trait") {
+      for (j in 0u64 until d.supers.len) { out.push(MdName(d.pos, d.supers[j].share())) }
+    } else if (d.kind == "data") {
+      for (j in 0u64 until d.delegates.len) { out.push(MdName(
+        d.delegates[j].pos,
+        d.delegates[j].tr.share()
+      )) }
+    }
+  }
+  out
+}
+partial fun mpInstMarkers(p: &TrProgram): Result<TrProgram, String> {
+  val ds = p.decls.share()
+  val types = trTypes(ds)
+  val refs = trRefs(ds)
+  var uses = Buf<String>()
+  for (i in 0u64 until refs.len) {
+    val r = refs[i].name.share()
+    val pos = refs[i].pos
+    val ref = trSplit(r)
+    val n = ref.name.share()
+    val j = trFind(ds, n, true)
+    if (j != 0) {
+      val t = ds[j - 1].share()
+      val count = t.tparams.len
+      if (ref.names.len != count) {
+        val names = mpJoin(trTps(t.tparams), ", ", false)
+        return Err(mpError(
+          pos,
+          "trait `${n}` takes ${count} marker type argument(s): write `${n}<${names}>`"
+        ))
+      }
+      for (k in 0u64 until ref.names.len) {
+        val a = ref.names[k].share()
+        if (!mpHas(types, a) && !mdScalar(a) && !mdFloat(a)) {
+          return Err(mpError(pos, "`${r}`: the marker `${a}` is not a type declared here"))
+        }
+      }
+      if (!mpHas(uses, r)) { uses.push(r.share()) }
+    } else if (ref.names.len != 0 && trFind(ds, n, false) != 0) {
+      return Err(mpError(pos, "trait `${n}` takes no type arguments"))
+    }
+  }
+  var ns = p.nodes.share()
+  var out = Buf<TrDecl>()
+  for (i in 0u64 until ds.len) {
+    val t = ds[i].share()
+    if (t.kind != "trait" || t.tparams.len == 0) { out.push(t) }
+    else {
+      for (j in 0u64 until uses.len) {
+        val ref = trSplit(uses[j])
+        if (ref.name == t.name) {
+          var s = Buf<MpBinding>()
+          for (k in 0u64 until t.tparams.len) {
+            if (k < ref.names.len) {
+              val q = t.tparams[k].share()
+              s.push(MpBinding(q.name.share(), trLeaf(ns, "named", q.pos, ref.names[k])))
+            }
+          }
+          var ms = Buf<TrFun>()
+          var ls = Buf<TrLaw>()
+          for (k in 0u64 until t.methods.len) {
+            val m = t.methods[k].share()
+            val ps = trParams(ns, s, m.params)
+            val ret = trSub(ns, s, m.ret)
+            ms.push(TrFun(
+              m.source,
+              m.pos,
+              m.name.share(),
+              m.tparams.share(),
+              m.bounds.share(),
+              ps,
+              ret,
+              m.body,
+              m.flags
+            ))
+          }
+          for (k in 0u64 until t.laws.len) {
+            val l = t.laws[k].share()
+            val ps = trParams(ns, s, l.params)
+            ls.push(TrLaw(
+              l.source,
+              l.pos,
+              l.name.share(),
+              ps,
+              l.claim,
+              l.proof.share(),
+              l.proofPos
+            ))
+          }
+          out.push(TrDecl(
+            t.source,
+            "trait",
+            t.pos,
+            uses[j].share(),
+            Buf<MdName>(),
+            t.bounds.share(),
+            t.head,
+            ms,
+            ls,
+            t.supers.share(),
+            t.fields.share(),
+            t.delegates.share(),
+            t.isActor
+          ))
+        }
+      }
+    }
+  }
+  Ok(TrProgram(ns, out))
+}
+partial fun trClosure(
+  ds: &Buf<TrDecl>,
+  t: &TrDecl,
+  path: &Buf<String>
+): Result<Buf<String>, String> {
+  var stack = path.share()
+  stack.push(t.name.share())
+  if (mpHas(path, t.name)) {
+    val cycle = mpJoin(stack, " : ", false)
+    return Err(mpError(t.pos, "trait `${t.name}` is its own supertrait (${cycle})"))
+  }
+  var out = Buf<String>()
+  for (i in 0u64 until t.supers.len) {
+    val s = t.supers[i].share()
+    val j = trFind(ds, s, false)
+    if (j == 0) { return Err(mpError(t.pos, "unknown supertrait `${s}` of trait `${t.name}`")) }
+    var names = trClosure(ds, ds[j - 1], stack)?
+    names.push(s.share())
+    for (k in 0u64 until names.len) { if (!mpHas(out, names[k])) { out.push(names[k].share()) } }
+  }
+  Ok(out)
+}
+partial fun trOwn(ds: &Buf<TrDecl>, t: &TrDecl, supers: &Buf<String>): Buf<MpBinding> {
+  var out = Buf<MpBinding>()
+  for (i in 0u64 until supers.len + 1) {
+    val d = if (i == 0) t.share() else ds[trFind(ds, supers[i - 1], false) - 1].share()
+    for (j in 0u64 until d.methods.len) {
+      val m = d.methods[j].share()
+      val arity = if (m.params.len != 0 && m.params[0].name == "this") m.params.len + 1 else 1u64
+      out.push(MpBinding(m.name.share(), arity))
+    }
+  }
+  out
+}
+partial fun trDelegate(
+  ns: &mut Buf<TrNode>,
+  ds: &Buf<TrDecl>,
+  d: &TrDecl,
+  a: &TrDelegate
+): Result<TrDecl, String> {
+  val tr = a.tr.share()
+  val f = a.field.share()
+  val p = a.pos
+  val j = trFind(ds, tr, false)
+  if (j == 0) { return Err(mpError(p, "unknown trait `${tr}` in `${tr} by ${f}`")) }
+  val t = ds[j - 1].share()
+  val count = d.fields.len
+  if (count != 1) { return Err(mpError(
+    p,
+    "`${tr} by ${f}`: delegation needs a record with a single field (SPEC-v3 §3.4); `${d.name}` has ${count}"
+  )) }
+  val fd = d.fields[0].share()
+  if (fd.name != f) { return Err(mpError(p, "`${d.name}` has no field `${f}`")) }
+  if (d.tparams.len != 0) { return Err(mpError(
+    p,
+    "not implemented yet: delegation on the generic record `${d.name}`"
+  )) }
+  val head = trLeaf(ns, "named", p, d.name)
+  val s = trThis(head)
+  val fieldTy = ns[fd.ty - 1].share()
+  var ms = Buf<TrFun>()
+  for (i in 0u64 until t.methods.len) {
+    val m = t.methods[i].share()
+    for (k in 0u64 until m.params.len) {
+      val q = m.params[k].share()
+      if (trUses(
+        ns,
+        q.ty,
+        "This"
+      ) && !trNamed(
+        ns,
+        q.ty,
+        "This"
+      )) { return Err(mpError(
+        p,
+        "`${tr}.${m.name}` takes a container of `This`, so `${tr}` cannot be delegated (SPEC-v3 §3.4)"
+      )) }
+    }
+    if (trUses(
+      ns,
+      m.ret,
+      "This"
+    ) && !trNamed(
+      ns,
+      m.ret,
+      "This"
+    )) { return Err(mpError(
+      p,
+      "`${tr}.${m.name}` builds a container of `This`, so `${tr}` cannot be delegated (SPEC-v3 §3.4)"
+    )) }
+    var args = Buf<U64>()
+    if (m.params.len == 0 || m.params[0].name != "this") {
+      args.push(if (fieldTy.kind == "named") trLeaf(
+        ns,
+        "ident",
+        fieldTy.pos,
+        fieldTy.name
+      ) else trLeaf(ns, "ident", p, "This\$field"))
+    }
+    for (k in 0u64 until m.params.len) {
+      val q = m.params[k].share()
+      var x = trLeaf(ns, "ident", p, q.name)
+      if (trNamed(ns, q.ty, "This")) { x = trAdd(ns, "field", p, f.share(), mpOne(x)) }
+      if (args.len != 0) { x = trAdd(ns, "arg", p, "", mpOne(x)) }
+      args.push(x)
+    }
+    var body = trAdd(ns, "methodCall", p, m.name.share(), args)
+    if (trNamed(ns, m.ret, "This")) {
+      val arg = trAdd(ns, "arg", p, "", mpOne(body))
+      body = trAdd(ns, "call", p, d.name.share(), mpOne(arg))
+    }
+    val ps = trParams(ns, s, m.params)
+    val ret = trSub(ns, s, m.ret)
+    val b = m.flags
+    val flags = TrFlags(
+      false,
+      b.assocConst,
+      b.isExport,
+      b.isExtern,
+      b.hw,
+      b.isConst,
+      b.native,
+      b.isSuspend,
+      b.isPartial,
+      b.isInline
+    )
+    ms.push(TrFun(
+      m.source,
+      p,
+      m.name.share(),
+      m.tparams.share(),
+      m.bounds.share(),
+      ps,
+      ret,
+      body,
+      flags
+    ))
+  }
+  Ok(TrDecl(
+    0,
+    "impl",
+    p,
+    tr,
+    Buf<MdName>(),
+    Buf<MpNames>(),
+    head,
+    ms,
+    Buf<TrLaw>(),
+    Buf<String>(),
+    Buf<TrField>(),
+    Buf<TrDelegate>(),
+    false
+  ))
+}

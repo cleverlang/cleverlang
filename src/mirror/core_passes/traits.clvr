@@ -1,0 +1,351 @@
+package cleverc
+
+data TrEnv(
+  val decls: Buf<TrDecl>,
+  val types: Buf<String>,
+  val top: Buf<String>,
+  val supers: Buf<MpNames>
+)
+data TrState(
+  val nodes: Buf<TrNode>,
+  val out: Buf<TrDecl>,
+  val infos: Buf<TrInfo>,
+  val impls: Buf<TrImpl>
+)
+partial fun trSupers(env: &TrEnv, n: &String): Buf<String> {
+  for (i in 0u64 until env.supers.len) { if (env.supers[i].name == n) { return env.supers[i].names.share() } }
+  Buf<String>()
+}
+partial fun trTrait(env: &TrEnv, s: &mut TrState, t: &TrDecl): String {
+  if (t.name == "Share") { return mpError(
+    t.pos,
+    "`Share` is a built-in marker trait (SPEC-v3 §2.3, §3.4) and cannot be redeclared"
+  ) }
+  val sups = trSupers(env, t.name)
+  val own = trOwn(env.decls, t, sups)
+  var seen = Buf<String>()
+  var info = Buf<MpMethod>()
+  var consts = Buf<String>()
+  for (i in 0u64 until t.methods.len) {
+    val m = t.methods[i].share()
+    val b = m.flags
+    val n = "${t.name}.${m.name}"
+    if (mpHas(
+      seen,
+      m.name
+    )) { return mpError(m.pos, "trait `${t.name}` declares `${m.name}` twice") }
+    seen.push(m.name.share())
+    if (mpHas(
+      trTps(m.tparams),
+      "This"
+    )) { return mpError(m.pos, "trait method `${n}`: `This` is not a type parameter name") }
+    if (m.tparams.len != 0 && !b.traitReq) { return mpError(
+      m.pos,
+      "not implemented yet: a default body for `${n}`, which has type parameters of its own (each impl gives it, SPEC-v3 §17.11)"
+    ) }
+    if (b.isExport || b.isExtern || b.hw || b.isConst || b.native) { return mpError(
+      m.pos,
+      "trait method `${n}` cannot be `export`, `extern`, `const`, `@hw` or `@native`"
+    ) }
+    for (j in 1u64 until m.params.len) {
+      if (m.params[j].name == "this") { return mpError(
+        m.params[j].pos,
+        "`this` must be the first parameter of `${n}`"
+      ) }
+    }
+    for (j in 0u64 until m.params.len) {
+      val q = m.params[j].share()
+      if (s.nodes[q.ty - 1].kind == "fn") { return mpError(
+        q.pos,
+        "not implemented yet: trait method `${n}` takes the function-typed parameter `${q.name}`; a trait method cannot be a template (SPEC-v3 §3.11). Take the function in a top-level function, or pass a value the impls interpret"
+      ) }
+    }
+    if (m.ret == 0 && !b.traitReq && m.body != 0 && s.nodes[m.body - 1].kind != "funBlock") { return mpError(
+      m.pos,
+      "trait method `${n}`: declare its result type"
+    ) }
+    var tp = Buf<MdName>()
+    tp.push(MdName(t.pos, "This"))
+    for (j in 0u64 until m.tparams.len) { tp.push(m.tparams[j].share()) }
+    var bs = Buf<MpNames>()
+    var names = sups.share()
+    names.push(t.name.share())
+    bs.push(MpNames("This", names))
+    for (j in 0u64 until m.bounds.len) { bs.push(m.bounds[j].share()) }
+    val body = trQualBody(s.nodes, own, m.body)
+    s.out.push(trFunc(TrFun(m.source, m.pos, n, tp, bs, m.params.share(), m.ret, body, b)))
+    info.push(MpMethod(m.name.share(), !b.traitReq))
+    if (b.assocConst) { consts.push(m.name.share()) }
+  }
+  s.infos.push(TrInfo(t.pos, t.name.share(), info, sups, consts))
+  ""
+}
+partial fun trSame(a: &Buf<String>, b: &Buf<String>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+partial fun trImplCheck(
+  env: &TrEnv,
+  s: &TrState,
+  d: &TrDecl,
+  t: &TrDecl,
+  h: &String,
+  hname: &String,
+  hp: MpPos,
+  tps: &Buf<String>
+): String {
+  val tr = d.name.share()
+  if (!mpHas(
+    env.types,
+    h
+  ) && !mdScalar(h) && !mdFloat(h) && h != "Bytes" && h != "Buf" && h != "String") {
+    return mpError(
+      hp,
+      "`impl ${tr} for ${h}`: `${h}` is not a type declared here or a built-in scalar (impls for type parameters, blanket impls, are not allowed, SPEC-v3 §3.4 rule 3)"
+    )
+  }
+  if (mdFloat(h) && (tr == "Eq" || tr == "Ord")) { return mpError(
+    hp,
+    "`impl ${tr} for ${h}`: floats implement neither `Eq` nor `Ord` (NaN is not equal to itself, SPEC-v3 §5.7)"
+  ) }
+  for (i in 0u64 until d.bounds.len) {
+    val v = d.bounds[i].name.share()
+    if (!mpHas(tps, v)) { return mpError(
+      d.pos,
+      "`impl ${tr} for ${hname}`: the bound on `${v}` is not on a type parameter of the impl"
+    ) }
+  }
+  for (i in 0u64 until d.tparams.len) {
+    val v = d.tparams[i].name.share()
+    if (!trUses(s.nodes, d.head, v)) { return mpError(
+      d.tparams[i].pos,
+      "type parameter `${v}` of `impl ${tr} for ${hname}` does not occur in the head (SPEC-v3 §3.4 rule 4)"
+    ) }
+  }
+  for (i in 0u64 until s.impls.len) {
+    val o = s.impls[i].share()
+    if (o.tr == tr && ((o.head == "Bytes" && h == "Buf") || (o.head == "Buf" && h == "Bytes"))) {
+      val p = o.pos
+      return mpError(
+        d.pos,
+        "`impl ${tr} for ${hname}` overlaps the impl for ${o.head} at ${p.line}:${p.col}: `Bytes` is `Buf<U8>` (SPEC-v3 §3.4 rule 1)"
+      )
+    }
+  }
+  for (i in 0u64 until s.impls.len) {
+    val o = s.impls[i].share()
+    if (o.tr == tr && o.head == h) {
+      val p = o.pos
+      return mpError(
+        d.pos,
+        "a second `impl ${tr} for ${h}` (the first is at ${p.line}:${p.col}); at most one impl per trait and type (SPEC-v3 §3.4 rule 1)"
+      )
+    }
+  }
+  for (i in 0u64 until d.methods.len) {
+    val m = d.methods[i].share()
+    val j = trMethod(t.methods, m.name)
+    if (j == 0) { return mpError(
+      m.pos,
+      "`impl ${tr} for ${h}` defines `${m.name}`, which trait `${tr}` does not declare"
+    ) }
+    for (k in i + 1 until d.methods.len) {
+      if (d.methods[k].name == m.name) { return mpError(
+        m.pos,
+        "`impl ${tr} for ${h}` defines `${m.name}` twice"
+      ) }
+    }
+    val want = trTps(t.methods[j - 1].tparams)
+    if (!trSame(trTps(m.tparams), want)) {
+      val list = mpJoin(want, ", ", false)
+      return mpError(
+        m.pos,
+        "`${m.name}` of `impl ${tr} for ${h}` must have the type parameters of `${tr}.${m.name}`: <${list}>"
+      )
+    }
+  }
+  for (i in 0u64 until t.methods.len) {
+    val m = t.methods[i].share()
+    if (m.flags.traitReq && trMethod(
+      d.methods,
+      m.name
+    ) == 0) { return mpError(
+      d.pos,
+      "`impl ${tr} for ${h}` does not define `${m.name}`, which has no default"
+    ) }
+  }
+  for (i in 0u64 until d.laws.len) {
+    val l = d.laws[i].share()
+    if (trLawIndex(
+      t.laws,
+      l.name
+    ) == 0) { return mpError(l.pos, "trait `${tr}` has no law `${l.name}`") }
+  }
+  ""
+}
+partial fun trImpl(env: &TrEnv, s: &mut TrState, d: &TrDecl): String {
+  val tr = d.name.share()
+  if (tr == "Share") { return mpError(
+    d.pos,
+    "`Share` is a built-in marker trait implemented automatically for every non-affine type (SPEC-v3 §2.3, §3.4)"
+  ) }
+  val idx = trFind(env.decls, tr, false)
+  if (idx == 0) { return mpError(d.pos, "unknown trait `${tr}` in `impl ${tr} for ..`") }
+  val t = env.decls[idx - 1].share()
+  val tps = trTps(d.tparams)
+  val head = s.nodes[d.head - 1].share()
+  val h = head.name.share()
+  if (head.kind != "named" && head.kind != "app") { return mpError(
+    d.pos,
+    "`impl ${tr} for ..`: the head must be a type name or a generic type `H<T, ..>`"
+  ) }
+  val hname = trHeadText(
+    s.nodes,
+    d.head
+  ) ?: return mpError(
+    head.pos,
+    "`impl ${tr} for ..`: the arguments of the head must be type names or type parameters"
+  )
+  val err = trImplCheck(env, s, d, t, h, hname, head.pos, tps)
+  if (err != "") { return err }
+  s.impls.push(TrImpl(
+    d.pos,
+    tr.share(),
+    h.share(),
+    tps.share(),
+    d.bounds.share(),
+    d.head,
+    hname.share()
+  ))
+  val own = trOwn(env.decls, t, trSupers(env, t.name))
+  var ownImpl = Buf<MpBinding>()
+  for (i in 0u64 until own.len) { if (!mpHas(
+    env.top,
+    own[i].name
+  )) { ownImpl.push(own[i].share()) } }
+  var ms = d.methods.share()
+  if (tps.len != 0) {
+    for (i in 0u64 until t.methods.len) {
+      val m = t.methods[i].share()
+      if (!m.flags.traitReq && trMethod(d.methods, m.name) == 0) { ms.push(m) }
+    }
+  }
+  val sigma = trThis(d.head)
+  for (i in 0u64 until ms.len) {
+    val m = ms[i].share()
+    val ps = trParams(s.nodes, sigma, m.params)
+    val name = mpImplName(tr, m.name, hname)
+    val ret = trSub(s.nodes, sigma, m.ret)
+    val body = if (i >= d.methods.len) trQualBody(
+      s.nodes,
+      own,
+      m.body
+    ) else trQualBody(s.nodes, ownImpl, m.body)
+    var tp = d.tparams.share()
+    for (j in 0u64 until m.tparams.len) { tp.push(m.tparams[j].share()) }
+    var bs = d.bounds.share()
+    for (j in 0u64 until m.bounds.len) { bs.push(m.bounds[j].share()) }
+    s.out.push(trFunc(TrFun(m.source, m.pos, name, tp, bs, ps, ret, body, m.flags)))
+  }
+  if (tps.len == 0) {
+    var tq = ""
+    val bytes = t.name.utf8
+    for (i in 0u64 until bytes.len) { if (bytes[i] == 60) { tq = t.name.share() } }
+    val methods = if (tq == "") own.share() else trOwn(env.decls, t, Buf<String>())
+    val qual = TrWalk(methods, h.share(), tq, false)
+    val sub = TrWalk(Buf<MpBinding>(), h.share(), "", true)
+    for (i in 0u64 until t.laws.len) {
+      val l = t.laws[i].share()
+      val j = trLawIndex(d.laws, l.name)
+      val ps = trParams(s.nodes, sigma, l.params)
+      val e = trWalk(s.nodes, qual, l.claim)
+      val claim = trWalk(s.nodes, sub, e)
+      val proof: String? = if (j == 0) null else d.laws[j - 1].proof.share()
+      val pos = if (j == 0) l.proofPos else d.laws[j - 1].proofPos
+      s.out.push(trLaw(TrLaw(
+        l.source,
+        l.pos,
+        mpImplName(tr, l.name, hname),
+        ps,
+        claim,
+        proof,
+        pos
+      )))
+    }
+  }
+  ""
+}
+partial fun mpTraitsDesugar(input: &TrProgram): Result<TrOutput, String> {
+  val p = mpInstMarkers(input)?
+  var ns = p.nodes.share()
+  var ds = Buf<TrDecl>()
+  var top = Buf<String>()
+  for (i in 0u64 until p.decls.len) {
+    val d = p.decls[i].share()
+    ds.push(d.share())
+    if (d.kind == "func") { top.push(d.name.share()) }
+    if (d.kind == "data") {
+      for (j in 0u64 until d.delegates.len) {
+        val a = trDelegate(ns, p.decls, d, d.delegates[j])?
+        ds.push(a)
+      }
+    }
+  }
+  var supers = Buf<MpNames>()
+  for (i in 0u64 until ds.len) {
+    val t = ds[i].share()
+    if (t.kind == "trait") {
+      val sups = trClosure(ds, t, Buf<String>())?
+      supers.push(MpNames(t.name.share(), sups))
+    }
+  }
+  val env = TrEnv(ds.share(), trTypes(ds), top, supers)
+  var s = TrState(ns, Buf<TrDecl>(), Buf<TrInfo>(), Buf<TrImpl>())
+  for (i in 0u64 until ds.len) {
+    val d = ds[i].share()
+    if (d.kind == "trait") {
+      val err = trTrait(env, s, d)
+      if (err != "") { return Err(err) }
+    } else if (d.kind == "impl") {
+      val err = trImpl(env, s, d)
+      if (err != "") { return Err(err) }
+    } else { s.out.push(d) }
+  }
+  for (i in 0u64 until s.impls.len) {
+    val a = s.impls[i].share()
+    val sups = trSupers(env, a.tr)
+    for (j in 0u64 until sups.len) {
+      val sup = sups[j].share()
+      var ok = false
+      for (k in 0u64 until s.impls.len) { if (s.impls[k].tr == sup && s.impls[k].head == a.head) { ok = true } }
+      if (!ok) { return Err(mpError(
+        a.pos,
+        "`impl ${a.tr} for ${a.headName}` needs `impl ${sup} for ${a.head}`: `${sup}` is a supertrait of `${a.tr}`"
+      )) }
+    }
+  }
+  for (i in 0u64 until ds.len) {
+    val t = ds[i].share()
+    if (t.kind == "trait") {
+      for (j in 0u64 until t.laws.len) {
+        val l = t.laws[j].share()
+        var count = 0u64
+        for (k in 0u64 until ds.len) {
+          val o = ds[k].share()
+          if (o.kind == "trait" && o.name == t.name && trLawIndex(
+            o.laws,
+            l.name
+          ) != 0) { count = count + 1 }
+        }
+        var local = 0u64
+        for (k in 0u64 until t.laws.len) { if (t.laws[k].name == l.name) { local = local + 1 } }
+        if (count > 1 || local > 1) { return Err(mpError(
+          l.pos,
+          "trait `${t.name}` declares law `${l.name}` twice"
+        )) }
+      }
+    }
+  }
+  Ok(TrOutput(TrProgram(s.nodes.share(), s.out.share()), s.infos.share(), s.impls.share()))
+}
