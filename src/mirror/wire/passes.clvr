@@ -1,0 +1,203 @@
+package cleverc
+
+import self.mirror.core.*
+import self.mirror.core_passes.*
+
+partial fun passNames(ns: &Buf<Bytes>): Buf<String> {
+  var r = Buf<String>()
+  for (i in 0u64 until ns.len) { r.push(String(ns[i].share())) }
+  r
+}
+partial fun passText(n: &Bytes?): String? {
+  val v = n.share() ?: return null
+  Some(String(v))
+}
+partial fun passOrigin(o: &ModuleOrigin): String = when (o) {
+  is ModuleOrigin.User -> "user"
+  is ModuleOrigin.IoPrelude -> "ioPrelude"
+  is ModuleOrigin.System -> String(coreCat(b"system:",o.file))
+}
+partial fun restoreOrigin(o: &String): ModuleOrigin {
+  if (o == "user") { return ModuleOrigin.User }
+  if (o == "ioPrelude") { return ModuleOrigin.IoPrelude }
+  val b = o.utf8
+  ModuleOrigin.System(corePart(b,7,b.len))
+}
+partial fun passInst(n: &Bytes,x: &InstanceOf?): MpInst? {
+  val v = x.share() ?: return null
+  Some(MpInst(String(corePart(n,0,n.len)),String(v.name.share()),passIds(v.args)))
+}
+partial fun restoreInst(ts: &Buf<U64>,x: &MpInst?): InstanceOf? {
+  val v = x.share() ?: return null
+  Some(InstanceOf(v.generic.utf8,restoreIds(ts,v.args)))
+}
+partial fun passWidth(x: Width?): U64 {
+  val w = x ?: return 0
+  w.bits()
+}
+partial fun passPrivate(x: LineSpan?): MpPos? {
+  val v = x ?: return null
+  Some(MpPos(v.first,v.last))
+}
+partial fun restorePrivate(x: MpPos?): LineSpan? {
+  val v = x ?: return null
+  Some(LineSpan(v.line,v.col))
+}
+partial fun passSig(x: &HostSig?): MpSig? {
+  val v = x.share() ?: return null
+  Some(MpSig(passIds(v.params),v.ret+1))
+}
+partial fun restoreSig(ts: &Buf<U64>,x: &MpSig?): HostSig? {
+  val v = x.share() ?: return null
+  Some(HostSig(restoreIds(ts,v.params),ts[v.ret]))
+}
+partial fun passHost(x: &Buf<U64>?): Buf<U64>? {
+  val v = x.share() ?: return null
+  Some(passIds(v))
+}
+partial fun restoreHost(ts: &Buf<U64>,x: &Buf<U64>?): Buf<U64>? {
+  val v = x.share() ?: return null
+  Some(restoreIds(ts,v))
+}
+partial fun WirePass.passBody(&mut this,a: &CoreArena,x: U64?): U64 {
+  val id = x ?: return 0
+  this.passExpr(a,id)
+}
+partial fun WireRestore.restoreBody(&mut this,ir: &MpIR,x: U64): U64? =
+  if (x == 0) null else Some(this.restoreExpr(ir,x))
+partial fun WirePass.passRoots(&mut this,a: &CoreArena,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>()
+  for (i in 0u64 until xs.len) { r.push(this.passExpr(a,xs[i])) }
+  r
+}
+partial fun WirePass.project(&mut this,a: &CoreArena,x: &Program): MpProgram {
+  val ds = this.passDataDefs(a,x.datas)
+  val fs = this.passFuncs(a,x.funcs)
+  val cs = this.passConsts(a,x.consts)
+  val ls = this.passLaws(a,x.laws)
+  val ct = this.passNamedFuncs(a,x.ctFuncs)
+  val gs = this.passFuncs(a,x.generics)
+  val ins = this.passInstances(a,x.instances)
+  val trs = this.passTraitDefs(a,x.traits)
+  var impls = Buf<MpImpl>()
+  for (i in 0u64 until x.impls.len) {
+    impls.push(MpImpl(String(x.impls[i].name.share()),x.impls[i].ty+1,Buf<String>(),Buf<MpNames>()))
+  }
+  val gens = this.passGenericImpls(a,x.genericImpls)
+  val caps = this.passNamePairs(a,x.caps)
+  MpProgram(this.ir.share(),ds,fs,cs,ls,ct,gs,ins,trs,impls,gens,caps)
+}
+partial fun WireRestore.restore(&mut this,p: &MpProgram,old: &Program): Program {
+  var r = old.share()
+  r.datas = this.restoreDataDefs(p.ir,p.datas)
+  r.funcs = this.restoreFuncs(p.ir,p.funcs)
+  r.consts = this.restoreConsts(p.ir,p.consts)
+  r.laws = this.restoreLaws(p.ir,p.laws)
+  r.ctFuncs = this.restoreNamedFuncs(p.ir,p.ctFuncs)
+  r.generics = this.restoreFuncs(p.ir,p.generics)
+  r.instances = this.restoreInstances(p.ir,p.instances)
+  r.traits = this.restoreTraitDefs(p.ir,p.traits)
+  r.impls = Buf<NamedTy>()
+  for (i in 0u64 until p.impls.len) { r.impls.push(NamedTy(p.impls[i].tr.utf8,this.ts[p.impls[i].head])) }
+  r.genericImpls = this.restoreGenericImpls(p.ir,p.genericImpls)
+  r.caps = this.restoreNamePairs(p.ir,p.caps)
+  r
+}
+
+partial fun wireMono(p: &MpProgram): Result<MpProgram,String> {
+  val m = mpMonoRun(p)?
+  val d = mpMonoRunData(m)?
+  Ok(mpShareBorrowedReads(mpResolvePlain(d)))
+}
+partial fun wireCheck(msg: String): Result<Bool,String> = if (msg == "") Ok(true) else Err(msg)
+partial fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool): Result<ElabOutput,String> {
+  var w = passArena(a)
+  var p = w.project(a,raw)
+  var norm = Buf<MpPair>()
+  for (i in 0u64 until p.instances.len) {
+    val x = p.instances[i].share()
+    norm.push(MpPair(x.name.share(),x.generic.share()))
+  }
+  var generic = p.share()
+  generic.funcs = p.generics.share()
+  p.generics = mpRecursionCheck(generic,norm)?
+  p = wireMono(p)?
+  val fs = mpRecursionCheck(p,Buf<MpPair>())?
+  p.funcs = fs
+  p = mpStringsErase(p)
+  val boundary = wireBoundary(p)?
+  val kernel = wireCheck(mpKernelCheck(p))?
+  p = mpHintsEraseClaims(p)
+  val world = mpCapsRun(McWorld(p,passNames(raw.worldCaps),Buf<MpPair>()),false)?
+  p = mpEffectsRun(world.prog)?
+  val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels))?
+  for (i in 0u64 until raw.reduces.len) {
+    val n = String(raw.reduces[i].name.share())
+    val k = mpFuncIdx(p.funcs,n)
+    if (k != 0 && p.funcs[k-1].eff.abort) {
+      return Err(mpError(passPos(raw.reduces[i].pos),"par reduce: `$n` can trap; the `combine` of a reduction must have no trap site (SPEC-v3 §5.4)"))
+    }
+  }
+  p = mpSecrecyCheck(p,w.meta)?
+  p = mpParRun(p)?
+  val stack = mpStackRun(MpStack(p,raw.stackLimit,Buf<MpStackPoint>()))?
+  p = stack.prog.share()
+  val ownership = wireCheck(mpOwnershipCheckProgram(p))?
+  val moves = wireCheck(mpMovesCheckProgram(p))?
+  var live = Buf<MpFunc>()
+  for (i in 0u64 until p.funcs.len) { if (!p.funcs[i].flags.comptime) { live.push(p.funcs[i].share()) } }
+  p.funcs = live
+  if (opt) { p = mpNativeApply(p) }
+  var r = restoreArena(p.ir,w.prims,a.labels)
+  var core = r.restore(p,raw)
+  core.stackPoints = r.restoreStackPoints(p.ir,stack.points)
+  core.worldModels = r.restoreNamePairs(p.ir,world.worldModels)
+  core.worldCaps = wireListString(world.worldCaps)
+  Ok(ElabOutput(core,Buf<IndexEntry>(),r.a.share()))
+}
+partial fun wireHasAddress(p: &MpProgram,seen: &Buf<String>,id: U64): Bool {
+  val t = p.ir.ty(id)
+  if (t.kind == "rawPtr") { return true }
+  for (i in 0u64 until t.args.len) { if (wireHasAddress(p,seen,t.args[i])) { return true } }
+  if ((t.kind == "record" || t.kind == "adt") && !mpHas(seen,t.name)) {
+    val k = mpDataIdx(p.datas,t.name)
+    if (k != 0) {
+      var ns = seen.share()
+      ns.push(t.name.share())
+      val d = p.datas[k-1].share()
+      for (i in 0u64 until d.fields.len) { if (wireHasAddress(p,ns,d.fields[i].ty)) { return true } }
+      for (i in 0u64 until d.variants.len) {
+        for (j in 0u64 until d.variants[i].fields.len) {
+          if (wireHasAddress(p,ns,d.variants[i].fields[j].ty)) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+partial fun wireBoundary(p: &MpProgram): Result<Bool,String> {
+  var priv = Buf<String>()
+  for (i in 0u64 until p.funcs.len) {
+    if (mpStarts(p.funcs[i].flags.origin,"system")) { priv.push(p.funcs[i].name.share()) }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (!mpStarts(f.flags.origin,"system")) {
+      if (f.flags.isExport || f.flags.isExtern || f.flags.origin == "ioPrelude") {
+        var bad = wireHasAddress(p,Buf<String>(),f.ret)
+        for (j in 0u64 until f.params.len) { bad = bad || wireHasAddress(p,Buf<String>(),f.params[j].ty) }
+        if (bad) { return Err(mpError(f.pos,"a RawPtr cannot cross an export or extern boundary (including nested fields)")) }
+        if (f.flags.origin == "ioPrelude" && p.ir.tys[f.ret-1].kind == "slice") {
+          return Err(mpError(f.pos,"a public system function cannot return borrowed scratch storage"))
+        }
+      }
+      if (priv.len != 0) {
+        val calls = mpCallees(p.ir,mpCode(f,false))
+        for (j in 0u64 until calls.len) {
+          if (mpHas(priv,calls[j])) { return Err(mpError(f.pos,"private platform operation `${calls[j]}` is not available here")) }
+        }
+      }
+    }
+  }
+  Ok(true)
+}

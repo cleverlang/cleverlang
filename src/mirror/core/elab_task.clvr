@@ -1,5 +1,7 @@
 package cleverc
 
+import self.mirror.wire.{wireEvents,wireCaptures,wireMoved,wireLending,wireRewrite}
+
 // Elab.lean 4382–4556.
 partial fun TypePool.hasTaskTyIn(&mut this,env: &Buf<DataDef>,tys: &Buf<NamedTy>,id: U64): Bool {
   var seen = Buf<U64>()
@@ -171,8 +173,7 @@ partial fun ElabContext.elabScope(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: 
   val body = this.elabExpr(h,b,hint)?
   this.s.f.concScopes = saved.concScopes.share()
   this.s.f.loops = saved.loops.share()
-  val events = h.events
-  if (events(this.a,body).hasReturn) { return Err(p.errorAt(b"`return` inside `scope { }`: a scope ends only after its tasks; return after it")) }
+  if (wireEvents(this.a,body).hasReturn) { return Err(p.errorAt(b"`return` inside `scope { }`: a scope ends only after its tasks; return after it")) }
   val t = this.a.exprs[body].typeId()
   val env = this.s.datas.share()
   val tys = this.s.taskTys.share()
@@ -200,8 +201,7 @@ partial fun ElabContext.elabScope(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: 
 }
 
 partial fun ElabContext.captureTypes(&this,h: &ResolveHooks,e: U64,lambda: Bool): Buf<U64> {
-  val events = h.events
-  val evs = events(this.a,e)
+  val evs = wireEvents(this.a,e)
   var caps = Buf<U64>()
   for (i in 0u64 until evs.useTypes.len) {
     val t = evs.useTypes[i]
@@ -257,8 +257,7 @@ partial fun ElabContext.elabSpawn(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: 
   val t = this.a.exprs[body].typeId()
   val dn = this.taskData(p,t)?
   val types = this.captureTypes(h,body,false)
-  val captures = h.captures
-  val result = captures(this.a,body,types)
+  val result = wireCaptures(this.a,body,types)
   val caps = when (result) {
     is Ok -> result.value.share()
     is Err -> { return Err(p.errorAt(result.error.share())) }
@@ -270,10 +269,9 @@ partial fun ElabContext.elabSpawn(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: 
     }
   }
   val heaps = this.captureHeaps(h,caps)?
-  val moved = h.movedByVal
   for (i in 0u64 until caps.len) {
     val c = caps[i].share()
-    if (heaps[i] && c.mode != BorrowMode.Own && moved(this.a,this.s.datas,c.name,body)) {
+    if (heaps[i] && c.mode != BorrowMode.Own && wireMoved(this.a,this.s.datas,c.name,body)) {
       val how = if (c.mode == BorrowMode.RefMut) b"a `&mut` capture" else b"a borrowed capture"
       return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot move `",displayName(c.name),b"` out of "),how,b" in this task")))
     }
@@ -284,12 +282,10 @@ partial fun ElabContext.elabSpawn(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: 
   val base = if (f0.fname.len == 0u64) b"task" else f0.fname.share()
   val name = coreEnclose(base,b"$task",coreNat(this.s.taskNext))
   this.s.taskNext = this.s.taskNext+1u64
-  val rewrite = h.rewriteBody
-  val out = rewrite(this.a,body,name,captureModes(caps,false))?
+  val out = wireRewrite(this.a,body,name,captureModes(caps,false))?
   var ps = Buf<Param>()
   for (i in 0u64 until caps.len) { ps.push(Param(p,caps[i].name.share(),caps[i].ty,caps[i].mode,0u64)) }
-  val check = h.checkLending
-  val valid = check(this.a,this.s.spawnTbl,out,this.s.datas)?
+  val valid = wireLending(this.a,this.s.spawnTbl,out,this.s.datas)?
   var tf = coreFunc(name.share(),ps.share(),t,Some(out))
   tf.pos = p
   tf.isSuspend = true
