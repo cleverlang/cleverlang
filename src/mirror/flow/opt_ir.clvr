@@ -1,0 +1,160 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfReadOp(a: FOp,out: &mut Buf<U64>) {
+  if (a.w == 0) { out.push(a.v.truncU64()) }
+}
+partial fun mfReadAddr(a: FAddr,out: &mut Buf<U64>) {
+  mfReadOp(a.base,out)
+  mfReadOp(a.index,out)
+}
+partial fun mfReadsI(i: &FI,out: &mut Buf<U64>) {
+  if (i is FI.Bin) { mfReadOp(i.a,out); mfReadOp(i.b,out); return }
+  if (i is FI.Not) { mfReadOp(i.a,out); return }
+  if (i is FI.Zext) { mfReadOp(i.a,out); return }
+  if (i is FI.Trunc) { mfReadOp(i.a,out); return }
+  if (i is FI.Sext) { mfReadOp(i.a,out); return }
+  if (i is FI.Select) { mfReadOp(i.cond,out); mfReadOp(i.a,out); mfReadOp(i.b,out); return }
+  if (i is FI.Mov) { mfReadOp(i.a,out); return }
+  if (i is FI.Addr) { mfReadAddr(i.addr,out); return }
+  if (i is FI.Load) { mfReadAddr(i.addr,out); return }
+  if (i is FI.Store) { mfReadOp(i.v,out); mfReadAddr(i.addr,out); return }
+  if (i is FI.Memcpy) { mfReadAddr(i.dst,out); mfReadAddr(i.src,out); return }
+  if (i is FI.Memset) { mfReadAddr(i.dst,out); return }
+  if (i is FI.Prim) { for (j in 0u64 until i.args.len) { mfReadOp(i.args[j],out) }; return }
+  if (i is FI.Vload) { mfReadAddr(i.addr,out); return }
+  if (i is FI.Vstore) { mfReadOp(i.v,out); mfReadAddr(i.addr,out); return }
+  if (i is FI.Assume) { mfReadOp(i.cond,out); return }
+  if (i is FI.Par) { mfReadOp(i.ctx,out); mfReadOp(i.count,out); return }
+  if (i is FI.CopyBytes) { mfReadOp(i.size,out); mfReadAddr(i.dst,out); mfReadAddr(i.src,out); return }
+  if (i is FI.FillBytes) { mfReadOp(i.byte,out); mfReadOp(i.size,out); mfReadAddr(i.dst,out); return }
+  if (i is FI.Direct) { for (j in 0u64 until i.args.len) { mfReadOp(i.args[j],out) }; return }
+  if (i is FI.Extern) { for (j in 0u64 until i.args.len) { mfReadOp(i.args[j],out) }; return }
+  if (i is FI.Ite) { mfReadOp(i.cond,out); return }
+  if (i is FI.BrIf) { mfReadOp(i.cond,out); return }
+  if (i is FI.Ret) { for (j in 0u64 until i.args.len) { mfReadOp(i.args[j],out) }; return }
+  if (i is FI.Halloc) { mfReadOp(i.size,out); return }
+  if (i is FI.Hfree) { mfReadOp(i.p,out); return }
+  if (i is FI.Hrealloc) { mfReadOp(i.size,out); mfReadOp(i.p,out); return }
+  if (i is FI.ArenaExit) { mfReadOp(i.a,out); return }
+  if (i is FI.Switch) { mfReadOp(i.cond,out); return }
+}
+partial fun mfWritesI(i: &FI,out: &mut Buf<U64>) {
+  if (i is FI.Bin) { out.push(i.d); return }
+  if (i is FI.Not) { out.push(i.d); return }
+  if (i is FI.Zext) { out.push(i.d); return }
+  if (i is FI.Trunc) { out.push(i.d); return }
+  if (i is FI.Sext) { out.push(i.d); return }
+  if (i is FI.Select) { out.push(i.d); return }
+  if (i is FI.Mov) { out.push(i.d); return }
+  if (i is FI.Alloca) { out.push(i.d); return }
+  if (i is FI.DataAddr) { out.push(i.d); return }
+  if (i is FI.Addr) { out.push(i.d); return }
+  if (i is FI.Load) { out.push(i.d); return }
+  if (i is FI.Prim) { out.append(i.ds); return }
+  if (i is FI.Vload) { out.push(i.d); return }
+  if (i is FI.Direct) { out.append(i.ds); return }
+  if (i is FI.Extern) { out.append(i.ds); return }
+  if (i is FI.Halloc) { out.push(i.d); return }
+  if (i is FI.Hrealloc) { out.push(i.d); return }
+  if (i is FI.ArenaEnter) { out.push(i.d); return }
+}
+partial fun mfAccess(bs: &Buf<Buf<FI>>,id: U64,write: Bool): Buf<U64> {
+  val ps = mfAll(bs,id)
+  var out = Buf<U64>()
+  for (j in 0u64 until ps.len) {
+    val p = ps[j]
+    if (write) { mfWritesI(bs[p.id][p.index],out) } else { mfReadsI(bs[p.id][p.index],out) }
+  }
+  out
+}
+partial fun mfPick(arms: &Buf<FArm>,fallback: U64,v: U128): U64 {
+  for (j in 0u64 until arms.len) {
+    for (k in 0u64 until arms[j].keys.len) { if (arms[j].keys[k] == v) { return arms[j].body } }
+  }
+  fallback
+}
+
+// Substitutions take precedence over renaming. Address folding is enabled
+// only in foldBody. Body references are handled by the enclosing walk.
+data MfMap(val values: Buf<FOp>,val ids: Buf<U64>,val prefix: Bytes,val fold: Bool)
+partial fun MfMap.dst(&this,d: U64): U64 = if (d < this.ids.len) this.ids[d] else d
+partial fun MfMap.resolve(&this,a: FOp): FOp {
+  if (a.w != 0) { return a }
+  val d = a.v.truncU64()
+  if (d < this.values.len && this.values[d].w != 255) { return this.values[d] }
+  lloc(this.dst(d))
+}
+partial fun MfMap.addr(&this,a: FAddr): FAddr {
+  val p = this.resolve(a.base)
+  val x = this.resolve(a.index)
+  if (this.fold && x.w != 0 && x.w != 255) { return FAddr(p,mfAbsent(),a.scale,a.offset+x.v.truncU64()*a.scale) }
+  FAddr(p,x,a.scale,a.offset)
+}
+partial fun MfMap.outs(&this,ds: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (j in 0u64 until ds.len) { out.push(this.dst(ds[j])) }
+  out
+}
+partial fun MfMap.ops(&this,args: &Buf<FOp>): Buf<FOp> {
+  var out = Buf<FOp>()
+  for (j in 0u64 until args.len) { out.push(this.resolve(args[j])) }
+  out
+}
+partial fun MfMap.apply(&this,i: &FI): FI {
+  if (i is FI.Bin) { return FI.Bin(this.dst(i.d),i.op,i.w,this.resolve(i.a),this.resolve(i.b)) }
+  if (i is FI.Not) { return FI.Not(this.dst(i.d),i.w,this.resolve(i.a)) }
+  if (i is FI.Zext) { return FI.Zext(this.dst(i.d),i.w,i.to,this.resolve(i.a)) }
+  if (i is FI.Trunc) { return FI.Trunc(this.dst(i.d),i.w,i.to,this.resolve(i.a)) }
+  if (i is FI.Sext) { return FI.Sext(this.dst(i.d),i.w,i.to,this.resolve(i.a)) }
+  if (i is FI.Select) { return FI.Select(this.dst(i.d),i.t,this.resolve(i.cond),this.resolve(i.a),this.resolve(i.b)) }
+  if (i is FI.Mov) { return FI.Mov(this.dst(i.d),this.resolve(i.a)) }
+  if (i is FI.Alloca) { return FI.Alloca(this.dst(i.d),i.size,i.align) }
+  if (i is FI.DataAddr) { return FI.DataAddr(this.dst(i.d),i.name.share()) }
+  if (i is FI.Addr) { return FI.Addr(this.dst(i.d),this.addr(i.addr)) }
+  if (i is FI.Load) { return FI.Load(this.dst(i.d),i.w,this.addr(i.addr)) }
+  if (i is FI.Store) { return FI.Store(i.w,this.addr(i.addr),this.resolve(i.v)) }
+  if (i is FI.Memcpy) { return FI.Memcpy(this.addr(i.dst),this.addr(i.src),i.size) }
+  if (i is FI.Memset) { return FI.Memset(this.addr(i.dst),i.byte,i.size) }
+  if (i is FI.Prim) { return FI.Prim(this.outs(i.ds),i.prim.share(),this.ops(i.args)) }
+  if (i is FI.Vload) { return FI.Vload(this.dst(i.d),i.w,i.n,this.addr(i.addr)) }
+  if (i is FI.Vstore) { return FI.Vstore(i.w,i.n,this.addr(i.addr),this.resolve(i.v)) }
+  if (i is FI.Assume) { return FI.Assume(this.resolve(i.cond),i.origin.share()) }
+  if (i is FI.Par) { return FI.Par(i.name.share(),this.resolve(i.ctx),this.resolve(i.count)) }
+  if (i is FI.CopyBytes) { return FI.CopyBytes(this.addr(i.dst),this.addr(i.src),this.resolve(i.size)) }
+  if (i is FI.FillBytes) { return FI.FillBytes(this.addr(i.dst),this.resolve(i.byte),this.resolve(i.size)) }
+  if (i is FI.Direct) { return FI.Direct(this.outs(i.ds),i.name.share(),this.ops(i.args)) }
+  if (i is FI.Extern) { return FI.Extern(this.outs(i.ds),i.name.share(),this.ops(i.args)) }
+  if (i is FI.Block) { return FI.Block(ll2(this.prefix,i.label),i.body) }
+  if (i is FI.Loop) { return FI.Loop(ll2(this.prefix,i.label),i.body) }
+  if (i is FI.Ite) { return FI.Ite(this.resolve(i.cond),i.yes,i.no) }
+  if (i is FI.Br) { return FI.Br(ll2(this.prefix,i.label)) }
+  if (i is FI.BrIf) { return FI.BrIf(this.resolve(i.cond),ll2(this.prefix,i.label)) }
+  if (i is FI.Ret) { return FI.Ret(this.ops(i.args)) }
+  if (i is FI.Halloc) { return FI.Halloc(this.dst(i.d),this.resolve(i.size),i.align) }
+  if (i is FI.Hfree) { return FI.Hfree(this.resolve(i.p)) }
+  if (i is FI.Hrealloc) { return FI.Hrealloc(this.dst(i.d),this.resolve(i.p),this.resolve(i.size)) }
+  if (i is FI.ArenaEnter) { return FI.ArenaEnter(this.dst(i.d)) }
+  if (i is FI.ArenaExit) { return FI.ArenaExit(this.resolve(i.a)) }
+  if (i is FI.Switch) { return FI.Switch(this.resolve(i.cond),i.w,i.arms.share(),i.fallback) }
+  i.share()
+}
+
+partial fun mfCopyBody(bs: &Buf<Buf<FI>>,id: U64,dest: &mut Buf<Buf<FI>>): U64 {
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    var ids = mfChildren(bs[id][j])
+    for (k in 0u64 until ids.len) { ids[k] = mfCopyBody(bs,ids[k],dest) }
+    out.push(mfRebuild(bs[id][j],ids))
+  }
+  mfBody(dest,out)
+}
+partial fun mfCompact(m: &mut FModule) {
+  var dest = Buf<Buf<FI>>()
+  for (j in 0u64 until m.funcs.len) {
+    val id = mfCopyBody(m.bodies,m.funcs[j].body,dest)
+    m.funcs[j].body = id
+  }
+  m.bodies = dest
+}

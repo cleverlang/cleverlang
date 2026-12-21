@@ -1,0 +1,127 @@
+package cleverc
+
+import self.flow.*
+
+// The reference evaluator uses Nat. Store its magnitude in little-endian words.
+data MfNat(val a: Buf<U64>)
+partial fun MfNat.trim(&mut this) {
+  var n = this.a.len
+  while (n != 0 && this.a[n-1] == 0) { n = n-1 }
+  this.a.truncate(n)
+}
+partial fun mfNat(x: U128): MfNat {
+  var a = Buf<U64>()
+  if (x != 0) { a.push(x.truncU64()) }
+  if (x >> 64 != 0) { a.push((x >> 64).truncU64()) }
+  MfNat(a)
+}
+partial fun MfNat.word(&this,i: U64): U64 = if (i < this.a.len) this.a[i] else 0u64
+partial fun MfNat.low(&this): U128 = this.word(0).toU128() | (this.word(1).toU128() << 64)
+partial fun MfNat.bits(&this): U64 {
+  if (this.a.len == 0) { return 0 }
+  var k = (this.a.len-1)*64
+  var x = this.a[this.a.len-1]
+  while (x != 0) { x = x >> 1; k += 1 }
+  k
+}
+partial fun MfNat.bit(&this,n: U64): Bool = ((this.word(n/64) >> (n%64)) & 1) != 0
+partial fun MfNat.anyLow(&this,n: U64): Bool {
+  for (i in 0u64 until n/64) { if (this.word(i) != 0) { return true } }
+  (this.word(n/64) & ((1u64 << (n%64))-1)) != 0
+}
+partial fun MfNat.shl(&this,n: U64): MfNat {
+  if (this.a.len == 0 || n == 0) { return this.share() }
+  var r = Buf<U64>.zeros(n/64)
+  var carry = 0u64
+  for (j in 0u64 until this.a.len) {
+    val t = (this.a[j].toU128() << (n%64).toU128()) | carry.toU128()
+    r.push(t.truncU64())
+    carry = (t >> 64).truncU64()
+  }
+  if (carry != 0) { r.push(carry) }
+  MfNat(r)
+}
+partial fun MfNat.shr(&this,n: U64): MfNat {
+  if (n == 0) { return this.share() }
+  var r = MfNat(Buf<U64>())
+  for (j in n/64 until this.a.len) {
+    val t = this.a[j].toU128() | (this.word(j+1).toU128() << 64)
+    r.a.push((t >> (n%64).toU128()).truncU64())
+  }
+  r.trim()
+  r
+}
+partial fun MfNat.less(&this,b: &MfNat): Bool {
+  if (this.a.len != b.a.len) { return this.a.len < b.a.len }
+  var n = this.a.len
+  while (n > 0) {
+    n = n-1
+    if (this.a[n] != b.a[n]) { return this.a[n] < b.a[n] }
+  }
+  false
+}
+partial fun MfNat.add(&this,b: &MfNat): MfNat {
+  var r = Buf<U64>()
+  var c = 0u128
+  val n = if (this.a.len > b.a.len) this.a.len else b.a.len
+  for (j in 0u64 until n) {
+    val t = this.word(j).toU128()+b.word(j).toU128()+c
+    r.push(t.truncU64())
+    c = t >> 64
+  }
+  if (c != 0) { r.push(c.truncU64()) }
+  MfNat(r)
+}
+partial fun MfNat.sub(&this,b: &MfNat): MfNat {
+  if (this.less(b)) { return mfNat(0) }
+  var r = MfNat(Buf<U64>())
+  var c = 0u128
+  for (j in 0u64 until this.a.len) {
+    val x = this.a[j].toU128()
+    val y = b.word(j).toU128()+c
+    r.a.push((x -% y).truncU64())
+    c = if (x < y) 1u128 else 0u128
+  }
+  r.trim()
+  r
+}
+partial fun MfNat.mul(&this,b: &MfNat): MfNat {
+  if (this.a.len == 0 || b.a.len == 0) { return mfNat(0) }
+  var r = MfNat(Buf<U64>.zeros(this.a.len+b.a.len))
+  for (i in 0u64 until this.a.len) {
+    var c = 0u128
+    for (j in 0u64 until b.a.len) {
+      val t = this.a[i].toU128()*b.a[j].toU128()+r.a[i+j].toU128()+c
+      r.a[i+j] = t.truncU64()
+      c = t >> 64
+    }
+    r.a[i+b.a.len] = c.truncU64()
+  }
+  r.trim()
+  r
+}
+// SoftFloat calls this with a divisor and quotient of at most 110 bits.
+data MfQuot(val q: U128,val r: U128)
+partial fun MfNat.divRem(&this,d: U128): MfQuot {
+  var q = 0u128
+  var r = 0u128
+  var n = this.bits()
+  while (n != 0) {
+    n = n-1
+    r = (r << 1) | (if (this.bit(n)) 1u128 else 0u128)
+    q = q << 1
+    if (r >= d) { r = r-d; q = q+1 }
+  }
+  MfQuot(q,r)
+}
+partial fun MfNat.isqrt(&this): U128 {
+  val n = this.bits()
+  if (n < 2) { return this.low() }
+  var x = 1u128 << ((n+1)/2).toU128()
+  for (k in 0u64 until n+8) {
+    val y = (x+this.divRem(x).q)/2
+    if (y >= x) { break }
+    x = y
+  }
+  x
+}

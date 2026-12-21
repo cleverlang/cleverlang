@@ -1,0 +1,106 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfLocalsOf(bs: &Buf<Buf<FI>>,id: U64): Buf<U64> {
+  val ps = mfAll(bs,id)
+  var out = Buf<U64>()
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    mfWritesI(i,out)
+    if (i is FI.Store) { mfReadAddr(i.addr,out); mfReadOp(i.v,out) }
+    else if (i is FI.Vstore) { mfReadAddr(i.addr,out); mfReadOp(i.v,out) }
+    else if (i is FI.CopyBytes) { mfReadAddr(i.dst,out); mfReadAddr(i.src,out); mfReadOp(i.size,out) }
+    else if (i is FI.FillBytes) { mfReadAddr(i.dst,out); mfReadOp(i.byte,out); mfReadOp(i.size,out) }
+    else if (i is FI.Hrealloc) { mfReadOp(i.p,out); mfReadOp(i.size,out) }
+    else { mfReadsI(i,out) }
+  }
+  out
+}
+partial fun MfMap.rename(&this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    val i = this.apply(xs[j])
+    var ids = mfChildren(i)
+    for (k in 0u64 until ids.len) { ids[k] = this.rename(bs,ids[k]) }
+    out.push(mfRebuild(i,ids))
+  }
+  mfBody(bs,out)
+}
+fun mfSlotSize(t: FTy): U64 = if (t.lanes != 0) (mfBytes(t.w)*t.lanes+7)/8*8 else if (t.w == 128) 16 else 8
+fun mfSlotAccess(pack: Bool,ctx: FOp,t: FTy,id: U64,off: U64): FI {
+  val a = mfAddr(ctx,off)
+  if (t.lanes > 0) { return if (pack) FI.Vstore(t.w,t.lanes,a,lloc(id)) else FI.Vload(id,t.w,t.lanes,a) }
+  val w = if (t.w == 0) 64u64 else t.w
+  if (pack) FI.Store(w,a,lloc(id)) else FI.Load(id,w,a)
+}
+data MfThunk(val func: FFunc,val caps: Buf<FLocal>,val size: U64,val error: Bytes)
+partial fun MfThunk.pack(&this,ctx: FOp): Buf<FI> {
+  var out = Buf<FI>()
+  var off = 0u64
+  for (j in 0u64 until this.caps.len) {
+    out.push(mfSlotAccess(true,ctx,this.caps[j].t,this.caps[j].id,off))
+    off = off+mfSlotSize(this.caps[j].t)
+  }
+  out
+}
+partial fun mfParThunk(bs: &mut Buf<Buf<FI>>,name: &Bytes,locals: &Buf<FLocal>,outer: U64,lo: U64,hi: U64,
+  pro: U64,body: U64): MfThunk {
+  var f = mfFunc(lcopy(name))
+  var writes = mfAccess(bs,pro,true)
+  writes.append(mfAccess(bs,body,true))
+  for (j in 0u64 until writes.len) {
+    val w = writes[j]
+    if (w < outer) {
+      val n = if (w < locals.len) locals[w].name.share() else b"?"
+      return MfThunk(f,Buf<FLocal>(),0,ll7(b"Lower: `par for` thunk ",name,
+        b": the loop writes the outer local `",n,b"` (id ",lnum(w),b")"))
+    }
+  }
+  var ids = mfLocalsOf(bs,pro)
+  ids.append(mfLocalsOf(bs,body))
+  var map = MfMap(Buf<FOp>(),Buf<U64>(),Bytes(),false)
+  for (j in 0u64 until locals.len) { map.ids.push(j) }
+  map.ids[lo] = 1
+  map.ids[hi] = 2
+  f.params = mfOne(0)
+  f.params.push(1)
+  f.params.push(2)
+  f.locals.push(FLocal(0,b"ctx",mfPtr(),false,0))
+  f.locals.push(FLocal(1,b"lo",mfBv(64),false,0))
+  f.locals.push(FLocal(2,b"hi",mfBv(64),false,0))
+  var caps = Buf<FLocal>()
+  var seen = Buf<U8>.zeros(outer)
+  var off = 0u64
+  var unpack = Buf<FI>()
+  for (j in 0u64 until ids.len) {
+    val d = ids[j]
+    if (d < outer && seen[d] == 0) {
+      seen[d] = 1
+      if (d >= locals.len) { return MfThunk(f,caps,0,ll3(b"Lower: `par for` thunk ",name,b": unknown outer local")) }
+      val l = locals[d].share()
+      caps.push(l.share())
+      val dest = f.locals.len
+      map.ids[l.id] = dest
+      f.locals.push(FLocal(dest,l.name.share(),l.t,false,l.hint))
+      unpack.push(mfSlotAccess(false,lloc(0),l.t,dest,off))
+      off = off+mfSlotSize(l.t)
+    }
+  }
+  for (j in outer until locals.len) {
+    var l = locals[j].share()
+    if (l.id != lo && l.id != hi) {
+      map.ids[l.id] = f.locals.len
+      l.id = f.locals.len
+      f.locals.push(l)
+    }
+  }
+  val head = map.rename(bs,pro)
+  val tail = map.rename(bs,body)
+  var code = bs[head].share()
+  code.append(unpack)
+  code.append(bs[tail])
+  f.body = mfBody(bs,code)
+  MfThunk(f,caps,if (off < 8) 8u64 else off,Bytes())
+}

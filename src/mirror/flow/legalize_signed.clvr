@@ -1,0 +1,68 @@
+package cleverc
+
+import self.flow.*
+
+// State shared by the two independent rewrites before legalizing a function.
+data MfRewrite(val locals: Buf<FLocal>,val next: U64,val code: Buf<FI>)
+partial fun MfRewrite.fresh(&mut this,w: U64,name: Bytes,mutable: Bool): U64 {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,name,mfBv(w),mutable,0))
+  d
+}
+partial fun MfRewrite.sg(&mut this,w: U64): U64 = this.fresh(w,b"sg",false)
+partial fun MfRewrite.sgBin(&mut this,op: U8,w: U64,x: FOp,y: FOp): FOp {
+  val d = this.sg(w)
+  this.code.push(FI.Bin(d,op,w,x,y))
+  lloc(d)
+}
+partial fun MfRewrite.signMask(&mut this,w: U64,x: FOp): FOp {
+  val s = this.sgBin(10,w,x,FOp(w,(w-1).toU128()))
+  this.sgBin(1,w,FOp(w,0),s)
+}
+partial fun MfRewrite.condNeg(&mut this,d: U64,w: U64,x: FOp,s: FOp) {
+  val t = this.sgBin(8,w,x,s)
+  this.code.push(FI.Bin(d,1,w,t,s))
+}
+partial fun MfRewrite.signedBin(&mut this,d: U64,op: U8,w: U64,a: FOp,b: FOp) {
+  val mn = FOp(w,mfMinBits(w))
+  if (op >= 22 && op <= 25) {
+    val x = this.sgBin(8,w,a,mn)
+    val y = this.sgBin(8,w,b,mn)
+    this.code.push(FI.Bin(d,op-7,w,x,y))
+  } else if (op == 21) {
+    val m = this.signMask(w,a)
+    val t = this.sgBin(8,w,a,m)
+    val u = this.sgBin(10,w,t,b)
+    this.code.push(FI.Bin(d,8,w,u,m))
+  } else if (op == 19 || op == 20) {
+    val sa = this.signMask(w,a)
+    val sb = this.signMask(w,b)
+    val ma = this.sg(w)
+    val mb = this.sg(w)
+    this.condNeg(ma,w,a,sa)
+    this.condNeg(mb,w,b,sb)
+    val r = this.sgBin(if (op == 19) 4u8 else 5u8,w,lloc(ma),lloc(mb))
+    val sq = if (op == 19) this.sgBin(8,w,sa,sb) else sa
+    this.condNeg(d,w,r,sq)
+  } else if (op == 26) {
+    val h = this.sgBin(3,w,a,b)
+    val sa = this.signMask(w,a)
+    val sb = this.signMask(w,b)
+    val t1 = this.sgBin(6,w,sa,b)
+    val t2 = this.sgBin(6,w,sb,a)
+    val h1 = this.sgBin(1,w,h,t1)
+    this.code.push(FI.Bin(d,1,w,h1,t2))
+  } else { this.code.push(FI.Bin(d,op,w,a,b)) }
+}
+partial fun MfRewrite.desugar(&mut this,i: &FI,c: MfCfg) {
+  if (i is FI.Bin && mfSigned(i.op) && (c.limb == 0 || i.op == 26 || (i.w != 32 && i.w != c.limb))) {
+    this.signedBin(i.d,i.op,i.w,i.a,i.b)
+  } else if (i is FI.Sext && !(c.limb == 64 && i.w == 32 && i.to == 64)) {
+    val z = this.sg(i.to)
+    val m = FOp(i.to,mfMinBits(i.w))
+    this.code.push(if (i.w == i.to) FI.Mov(z,i.a) else FI.Zext(z,i.w,i.to,i.a))
+    val x = this.sgBin(8,i.to,lloc(z),m)
+    this.code.push(FI.Bin(i.d,1,i.to,x,m))
+  } else { this.code.push(i.share()) }
+}

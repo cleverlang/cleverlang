@@ -1,0 +1,177 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfLower.check(&mut this,op: U8,w: U64,x: FOp,y: FOp,name: Bytes,r: U8) {
+  val c = this.bin(op,w,x,y,name)
+  this.trapIf(c,r)
+}
+partial fun MfLower.mul128(&mut this,x: FOp,y: FOp): FOp {
+  val p = this.bn(2,128,x,y)
+  val nz = this.bn(14,128,x,FOp(128,0))
+  val saved = this.begin()
+  val q = this.bn(4,128,p,x)
+  this.check(14,128,q,y,b"ovf",0)
+  val yes = this.collect(saved,false)
+  val no = mfBody(this.bodies,Buf<FI>())
+  this.emit(FI.Ite(nz,yes,no))
+  p
+}
+partial fun MfLower.mag(&mut this,x: FOp): FOp {
+  val n = this.bin(22,128,x,FOp(128,0),b"neg")
+  val m = this.bn(1,128,FOp(128,0),x)
+  val d = this.temp(128)
+  this.emit(FI.Select(d,mfBv(128),n,m,x))
+  lloc(d)
+}
+partial fun MfLower.smul(&mut this,w: U64,x: FOp,y: FOp): FOp {
+  if (w <= 32) {
+    val sa = this.temp(64)
+    this.emit(FI.Sext(sa,w,64,x))
+    val sb = this.temp(64)
+    this.emit(FI.Sext(sb,w,64,y))
+    val p = this.bn(2,64,lloc(sa),lloc(sb))
+    val t = this.temp(w)
+    this.emit(FI.Trunc(t,64,w,p))
+    val s = this.temp(64)
+    this.emit(FI.Sext(s,w,64,lloc(t)))
+    this.check(14,64,p,lloc(s),b"ovf",0)
+    return lloc(t)
+  }
+  if (w == 64) {
+    val r = this.bn(2,w,x,y)
+    val h = this.bn(26,w,x,y)
+    val s = this.bn(21,w,r,lword(63))
+    this.check(14,w,h,s,b"ovf",0)
+    return r
+  }
+  val ua = this.mag(x)
+  val ub = this.mag(y)
+  val p = this.mul128(ua,ub)
+  val na = this.bn(22,w,x,FOp(w,0))
+  val nb = this.bn(22,w,y,FOp(w,0))
+  val ng = this.bn(8,1,na,nb)
+  val ngw = this.temp(w)
+  this.emit(FI.Zext(ngw,1,w,ng))
+  val lim = this.bn(0,w,FOp(w,mfMinBits(w)-1),lloc(ngw))
+  this.check(17,w,p,lim,b"ovf",0)
+  this.bn(2,w,x,y)
+}
+partial fun MfLower.binScheme(&mut this,op: MfBinOp,w: U64,l: FOp,r: FOp): FOp {
+  val zero = FOp(w,0)
+  if (op is MfBinOp.AddChecked) {
+    val s = this.bn(0,w,l,r)
+    this.check(15,w,s,l,b"ovf",0)
+    return s
+  }
+  if (op is MfBinOp.SubChecked) {
+    this.check(15,w,l,r,b"ovf",0)
+    return this.bn(1,w,l,r)
+  }
+  if (op is MfBinOp.MulChecked) {
+    if (w == 128) { return this.mul128(l,r) }
+    val h = this.bn(3,w,l,r)
+    this.check(14,w,h,zero,b"ovf",0)
+    return this.bn(2,w,l,r)
+  }
+  if (op is MfBinOp.UdivChecked || op is MfBinOp.UremChecked) {
+    this.check(13,w,r,zero,b"dz",1)
+    return this.bn(if (op is MfBinOp.UdivChecked) 4u8 else 5u8,w,l,r)
+  }
+  if (op is MfBinOp.ShlChecked || op is MfBinOp.LshrChecked || op is MfBinOp.AshrChecked) {
+    this.check(18,w,r,FOp(w,w.toU128()),b"bs",3)
+    val k = if (op is MfBinOp.ShlChecked) 9u8 else if (op is MfBinOp.LshrChecked) 10u8 else 21u8
+    return this.bn(k,w,l,r)
+  }
+  if (op is MfBinOp.SaddChecked || op is MfBinOp.SsubChecked) {
+    val add = op is MfBinOp.SaddChecked
+    val s = this.bn(if (add) 0u8 else 1u8,w,l,r)
+    val x = this.bn(8,w,l,if (add) s else r)
+    val y = this.bn(8,w,if (add) r else l,s)
+    val a = this.bn(6,w,x,y)
+    this.check(22,w,a,zero,b"ovf",0)
+    return s
+  }
+  if (op is MfBinOp.SmulChecked) { return this.smul(w,l,r) }
+  if (op is MfBinOp.SdivChecked || op is MfBinOp.SremChecked) {
+    this.check(13,w,r,zero,b"dz",1)
+    val m = this.bn(13,w,l,FOp(w,mfMinBits(w)))
+    val n = this.bn(13,w,r,FOp(w,lmask(w)))
+    this.check(6,1,m,n,b"ovf",0)
+    return this.bn(if (op is MfBinOp.SdivChecked) 19u8 else 20u8,w,l,r)
+  }
+  if (op is MfBinOp.AddWrap) { return this.bn(0,w,l,r) }
+  if (op is MfBinOp.SubWrap) { return this.bn(1,w,l,r) }
+  if (op is MfBinOp.MulWrap) { return this.bn(2,w,l,r) }
+  if (op is MfBinOp.UdivNZ) { return this.bn(4,w,l,r) }
+  if (op is MfBinOp.UremNZ) { return this.bn(5,w,l,r) }
+  if (op is MfBinOp.Band) { return this.bn(6,w,l,r) }
+  if (op is MfBinOp.Bor) { return this.bn(7,w,l,r) }
+  if (op is MfBinOp.Bxor) { return this.bn(8,w,l,r) }
+  if (op is MfBinOp.ShlInRange) { return this.bn(9,w,l,r) }
+  if (op is MfBinOp.LshrInRange) { return this.bn(10,w,l,r) }
+  if (op is MfBinOp.Eq) { return this.bn(13,w,l,r) }
+  if (op is MfBinOp.Ne) { return this.bn(14,w,l,r) }
+  if (op is MfBinOp.Ult) { return this.bn(15,w,l,r) }
+  if (op is MfBinOp.Ule) { return this.bn(16,w,l,r) }
+  if (op is MfBinOp.Ugt) { return this.bn(17,w,l,r) }
+  if (op is MfBinOp.Uge) { return this.bn(18,w,l,r) }
+  if (op is MfBinOp.AshrInRange) { return this.bn(21,w,l,r) }
+  if (op is MfBinOp.Slt) { return this.bn(22,w,l,r) }
+  if (op is MfBinOp.Sle) { return this.bn(23,w,l,r) }
+  if (op is MfBinOp.Sgt) { return this.bn(24,w,l,r) }
+  if (op is MfBinOp.Sge) { return this.bn(25,w,l,r) }
+  this.fail(b"unreachable: short-circuit op")
+}
+partial fun MfLower.unaryScheme(&mut this,w: U64,v: FOp): FOp {
+  val d = this.temp(w)
+  this.emit(FI.Not(d,w,v))
+  lloc(d)
+}
+partial fun MfLower.castScheme(&mut this,k: MfCastKind,fw: U64,tw: U64,ss: Bool,ts: Bool,v: FOp): FOp {
+  if (k is MfCastKind.Checked) {
+    var cs = Buf<FOp>()
+    if (ss) {
+      val neg = this.bin(22,fw,v,FOp(fw,0),b"ovf")
+      if (ts) {
+        if (tw < fw) {
+          cs.push(this.bin(22,fw,v,FOp(fw,mfOfInt(fw,MfInt(true,mfMinBits(tw)))),b"ovf"))
+          cs.push(this.bin(24,fw,v,FOp(fw,mfMinBits(tw)-1),b"ovf"))
+        }
+      } else {
+        cs.push(neg)
+        if (tw < fw) { cs.push(this.bin(17,fw,v,FOp(fw,lmask(tw)),b"ovf")) }
+      }
+    } else {
+      val mx = if (ts) mfMinBits(tw)-1 else lmask(tw)
+      if (mx < lmask(fw)) { cs.push(this.bin(17,fw,v,FOp(fw,mx),b"ovf")) }
+    }
+    for (j in 0u64 until cs.len) { this.trapIf(cs[j],0) }
+  }
+  if (fw == tw) { return v }
+  val d = this.temp(tw)
+  if (k is MfCastKind.Trunc || (k is MfCastKind.Checked && tw < fw)) { this.emit(FI.Trunc(d,fw,tw,v)) }
+  else if (k is MfCastKind.Sext || (k is MfCastKind.Checked && ss)) { this.emit(FI.Sext(d,fw,tw,v)) }
+  else { this.emit(FI.Zext(d,fw,tw,v)) }
+  lloc(d)
+}
+partial fun MfLower.intrinsic(&mut this,op: MfIntrinsic,w: U64,aw: U64,vs: &Buf<FOp>): FOp {
+  if (op is MfIntrinsic.Uabs && vs.len == 1) {
+    val m = this.bn(21,w,vs[0],FOp(w,(w-1).toU128()))
+    val t = this.bn(8,w,vs[0],m)
+    return this.bn(1,w,t,m)
+  }
+  if (vs.len != 2) { return this.fail(b"intrinsic: wrong number of arguments") }
+  if (op is MfIntrinsic.Rotl || op is MfIntrinsic.Rotr) {
+    return this.bn(if (op is MfIntrinsic.Rotl) 11u8 else 12u8,w,vs[0],vs[1])
+  }
+  if (op is MfIntrinsic.MulHi || op is MfIntrinsic.SmulHi) {
+    if (w > 64) { return this.fail(b"mulHi at 128 bits is not supported") }
+    return this.bn(if (op is MfIntrinsic.MulHi) 3u8 else 26u8,w,vs[0],vs[1])
+  }
+  val a = this.temp(w)
+  if (op is MfIntrinsic.SmulWide) { this.emit(FI.Sext(a,aw,w,vs[0])) } else { this.emit(FI.Zext(a,aw,w,vs[0])) }
+  val b = this.temp(w)
+  if (op is MfIntrinsic.SmulWide) { this.emit(FI.Sext(b,aw,w,vs[1])) } else { this.emit(FI.Zext(b,aw,w,vs[1])) }
+  this.bn(2,w,lloc(a),lloc(b))
+}

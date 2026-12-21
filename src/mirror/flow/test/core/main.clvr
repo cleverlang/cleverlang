@@ -1,0 +1,373 @@
+package cleverc
+
+import self.flow.*
+
+import self.mirror.flow.*
+import self.base.*
+
+// Core equivalent of checked.txt, with an extra noabort obligation for
+// testing the negative verdict on a reachable overflow.
+partial fun checkedCore(): MfEnv {
+  val none = MfOption(false,0)
+  val pos = MfPosCore(1,43)
+  var ps = Buf<MfParam>()
+  ps.push(MfParam(pos,b"x",0,MfBorrowMode.Own,0))
+  ps.push(MfParam(pos,b"y",0,MfBorrowMode.Own,0))
+  var fs = Buf<MfFunc>()
+  fs.push(MfFunc(MfModuleOrigin.User,pos,b"checked",ps,0,MfOption(true,2),
+    true,false,false,FOptStr(false,Bytes()),FOptStr(false,Bytes()),
+    Buf<MfRequires>(),Buf<MfEnsures>(),Buf<MfLoopInv>(),0,Buf<MfBindLabel>(),Buf<U64>(),Buf<Bytes>(),
+    MfEff(false,false,true),false,false,false,false,true,false,false,false,false,false,false,
+    FOptStr(false,Bytes()),FOptStr(false,Bytes()),FOptStr(false,Bytes()),none,Buf<Bytes>(),
+    MfInstance(false,Bytes(),Buf<U64>()),false,Buf<MfBound>(),MfHostSig(false,Buf<U64>(),0)))
+  val program = MfProgram(Buf<Bytes>(),Buf<MfConst>(),Buf<MfDataDef>(),fs,Buf<MfLaw>(),Buf<MfCtFunc>(),
+    none,none,Buf<MfStackPoint>(),0,none,MfNetwork(false,MfNetPolicy(Buf<U64>(),Buf<U64>(),Buf<Bytes>())),
+    Buf<MfHint>(),Buf<MfNames>(),Buf<Bytes>(),Buf<MfNames>(),Buf<MfFunc>(),Buf<MfImpl>(),Buf<MfTrait>(),
+    Buf<MfNamedTy>(),Buf<MfGenericImpl>(),Buf<MfText>(),Buf<Bytes>())
+  var exprs = Buf<MfExpr>()
+  exprs.push(MfExpr.Var(0,b"x",MfBorrowMode.Own))
+  exprs.push(MfExpr.Var(0,b"y",MfBorrowMode.Own))
+  exprs.push(MfExpr.Binary(0,pos,MfBinOp.AddChecked,0,1))
+  var types = Buf<MfTy>()
+  types.push(MfTy.Uint(32))
+  var labels = Buf<MfLabels>()
+  labels.push(MfLabels.Leaf(false))
+  var layout = Buf<MfLayout>()
+  layout.push(MfLayout(4,4,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  mfEnv(MfCore(program,types,labels,Buf<MfValue>(),exprs,Buf<MfPlace>(),Buf<MfStmt>()),layout)
+}
+
+partial fun main(io: Io): U8 {
+  val meta = testMetadata()
+  if (meta.len != 0) { io.err.println(meta); return 21 }
+  val stages = testOptStages()
+  if (stages.len != 0) { io.err.println(stages); return 20 }
+  if (io.args.len() >= 2 && feq(io.args.bytes(0),b"golden")) {
+    if ((io.args.len()-1)%3 != 0) { return 12 }
+    var j = 1u64
+    while (j < io.args.len()) {
+      val laws = feq(io.args.bytes(j),b"laws")
+      val path = io.args.bytes(j+1)
+      var ok = true
+      val bytes = readFile(io.fs,path,ok)
+      val ref = decodeFlow(bytes.share(),ok)
+      if (!ok) { return 13 }
+      if (!mfFreestanding(ref).ok) { return 22 }
+      val result = mfBuildNative(goldenCore(laws),ref.triple.share(),true,mfOptOptions())
+      if (result.error.len > 0) { io.err.println(result.error); return 14 }
+      val unit = mfNativeUnit(result.module)
+      val ours = encodeFlow(unit,bytes.len)
+      if (!feq(bytes,ours)) { io.err.println(ll2(path,b" flow mismatch")); return 15 }
+      val expected = readFile(io.fs,io.args.bytes(j+2),ok)
+      val ll = emitLLVM(unit,4096,ok)
+      if (!ok || !feq(ll,expected)) { io.err.println(ll2(path,b" LLVM mismatch")); return 16 }
+      io.out.println(ll5(path,b" Flow ",lnum(ours.len),b" LLVM ",lnum(ll.len)))
+      j = j+3
+    }
+    return 0
+  }
+  if (io.args.len() >= 2 && feq(io.args.bytes(0),b"suspend")) {
+    for (j in 1u64 until io.args.len()) {
+      val env = if (j == 3) expandCore() else suspendCore(j == 2)
+      val r = mfBuildNative(env,b"aarch64-unknown-linux-gnu",j == 3,mfOptOptions())
+      if (r.error.len > 0) { io.err.println(r.error); return 18 }
+      var ok = true
+      val ll = emitLLVM(mfNativeUnit(r.module),65536,ok)
+      if (!ok || !writeFile(io.fs,io.args.bytes(j),ll)) { return 19 }
+    }
+    return 0
+  }
+  val gpuErr = testGpu()
+  if (gpuErr.len != 0) { io.err.println(gpuErr); return 17 }
+  val env = checkedCore()
+  var m = mfEmptyModule(Bytes())
+  val err = mfLowerProgram(env,b"aarch64-unknown-linux-gnu",m)
+  if (err.len != 0) { io.err.println(err); return 1 }
+  if (mfLegalizeC(m).len != 0 || m.funcs.len != 1 || m.funcs[0].locals.len != 4) { return 2 }
+  if (m.sites.len != 1 || !feq(m.sites[0].text,b"x + y")) { return 3 }
+  val free = mfFreestanding(m)
+  if (free.ok || free.lines.len != 1 || !feq(free.lines[0],b"freestanding checked: remaining trap sites (checked: overflow at 1:43)")) { return 23 }
+  val report = mfReport(env.core.program,m,true)
+  if (report.ok || report.lines.len != 1 || !feq(report.lines[0],b"noabort     checked: FAILED (sites checked: overflow at 1:43)")) { return 4 }
+  var ok = true
+  val bytes = encodeFlow(m,256)
+  val back = decodeFlow(bytes.share(),ok)
+  if (!ok || !feq(bytes,encodeFlow(back,256))) { return 5 }
+  val ll = emitLLVM(back,4096,ok)
+  if (!ok || io.args.len() < 1 || !writeFile(io.fs,io.args.bytes(0),ll)) { return 6 }
+  if (io.args.len() > 1) {
+    var a = mfEmptyModule(Bytes())
+    val msg = mfLowerProgram(arrayCore(),b"aarch64-unknown-linux-gnu",a)
+    if (msg.len > 0) { io.err.println(msg); return 7 }
+    if (mfLegalizeC(a).len != 0 || a.sites.len != 1 || !feq(a.sites[0].text,b"a[i]")) { return 8 }
+    val output = emitLLVM(a,4096,ok)
+    if (!ok || !writeFile(io.fs,io.args.bytes(1),output)) { return 9 }
+    if (io.args.len() > 2) {
+      var log = mfOptLog()
+      val errOpt = mfOptimizeNative(a,mfOptOptions(),log)
+      if (errOpt.len != 0) { io.err.println(errOpt); return 10 }
+      val optimized = emitLLVM(a,4096,ok)
+      if (!ok || !writeFile(io.fs,io.args.bytes(2),optimized)) { return 11 }
+    }
+  }
+  0u8
+}
+
+partial fun arrayCore(): MfEnv {
+  val old = checkedCore()
+  var core = old.core.share()
+  var layout = old.layout.share()
+  core.types.push(MfTy.Array(0,3))
+  layout.push(MfLayout(12,4,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  core.program.funcs[0].name = b"at"
+  core.program.funcs[0].params.truncate(1)
+  core.program.funcs[0].params[0].name = b"i"
+  core.program.funcs[0].body = MfOption(true,7)
+  var es = Buf<MfExpr>()
+  es.push(MfExpr.Lit(0,7))
+  es.push(MfExpr.Lit(0,11))
+  es.push(MfExpr.Lit(0,23))
+  var elems = mfOne(0)
+  elems.push(1)
+  elems.push(2)
+  es.push(MfExpr.ArrayLit(1,elems))
+  es.push(MfExpr.Var(1,b"a",MfBorrowMode.Own))
+  es.push(MfExpr.Var(0,b"i",MfBorrowMode.Own))
+  es.push(MfExpr.Index(0,MfPosCore(3,3),4,5,true))
+  core.stmts.push(MfStmt.Let(MfPosCore(2,3),b"a",1,false,3))
+  es.push(MfExpr.Block(0,mfOne(0),6))
+  core.exprs = es
+  mfEnv(core,layout)
+}
+
+// Typed bodies of tests/cases/laws and tests/cases/sandbox_read.
+// Law proofs are erased before Flow lowering.
+partial fun goldenCore(laws: Bool): MfEnv {
+  val old = checkedCore()
+  var c = old.core.share()
+  var layout = old.layout.share()
+  c.types.push(MfTy.Uint(64))
+  layout.push(MfLayout(8,8,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  var f = c.program.funcs[0].share()
+  f.params.truncate(1)
+  f.eff = MfEff(false,false,false)
+  f.noabort = false
+  var es = Buf<MfExpr>()
+  var fs = Buf<MfFunc>()
+  if (laws) {
+    es.push(MfExpr.Var(0,b"x",MfBorrowMode.Own))
+    es.push(MfExpr.Binary(0,MfPosCore(4,27),MfBinOp.AddWrap,0,0))
+    f.isExport = false
+    f.name = b"double"
+    f.body = MfOption(true,1)
+    fs.push(f.share())
+    var args = Buf<MfCallArg>()
+    args.push(MfCallArg.Val(0))
+    es.push(MfExpr.Call(0,MfPosCore(19,33),b"double",args))
+    f.name = b"twice"
+    f.isExport = true
+    f.body = MfOption(true,2)
+    fs.push(f.share())
+    es.push(MfExpr.Var(1,b"x",MfBorrowMode.Own))
+    es.push(MfExpr.Binary(1,MfPosCore(20,35),MfBinOp.Bxor,3,3))
+    f.name = b"xorSelf"
+    f.body = MfOption(true,4)
+  } else {
+    es.push(MfExpr.Var(1,b"x",MfBorrowMode.Own))
+    es.push(MfExpr.Lit(1,2))
+    es.push(MfExpr.Binary(1,MfPosCore(1,33),MfBinOp.MulWrap,0,1))
+    f.name = b"twice"
+  }
+  f.ret = 1
+  f.params[0].ty = 1
+  fs.push(f)
+  c.program.funcs = fs
+  c.exprs = es
+  mfEnv(c,layout)
+}
+
+partial fun testGpu(): Bytes {
+  var m = mfEmptyModule(Bytes())
+  var f = mfFunc(b"a$f")
+  f.params = mfOne(0)
+  f.locals.push(FLocal(0,b"p",mfPtr(),false,0))
+  f.locals.push(FLocal(1,b"i",mfBv(64),true,0))
+  f.locals.push(FLocal(2,b"done",mfBv(1),false,0))
+  f.locals.push(FLocal(3,b"chunk",mfPtr(),false,0))
+  var seq = mfInst(FI.Bin(2,18,64,lloc(1),lword(4)))
+  seq.push(FI.BrIf(lloc(2),b"end"))
+  seq.push(FI.Addr(3,FAddr(lloc(0),lloc(1),8,0)))
+  seq.push(FI.Store(64,mfAddr(lloc(3),0),lloc(1)))
+  seq.push(FI.Bin(1,0,64,lloc(1),lword(1)))
+  seq.push(FI.Br(b"lp"))
+  val lp = mfBody(m.bodies,seq)
+  val blk = mfBody(m.bodies,mfInst(FI.Loop(b"lp",lp)))
+  var body = mfInst(FI.Mov(1,lword(0)))
+  body.push(FI.Block(b"end",blk))
+  body.push(FI.Ret(Buf<FOp>()))
+  f.body = mfBody(m.bodies,body)
+  m.funcs.push(f)
+  var loops = Buf<MfGpuLoop>()
+  var ws = Buf<Bool>()
+  ws.push(true)
+  loops.push(MfGpuLoop(b"a$f",b"end",b"lp",MfPosCore(2,2),ws,Buf<FExtent>()))
+  var ks = Buf<MfKernel>()
+  val err = mfExtract(m,loops,b"clever_metal",ks)
+  if (err.len != 0) { return err }
+  if (ks.len != 1 || !feq(ks[0].name,b"clever_metal_a_f_k0") || ks[0].strides[0] != 8) { return b"kernel metadata" }
+  val k = ks[0].module.share()
+  if (k.funcs[0].params.len != 2 || k.funcs[0].params[1] != 3 || k.bodies[k.funcs[0].body].len != 3) { return b"kernel signature or body" }
+  var stubs = Buf<Bytes>()
+  stubs.push(ks[0].name.share())
+  mfGpuFence(m,stubs)
+  val host = m.bodies[m.funcs[0].body].share()
+  if (host.len != 4 || m.imports.len != 2) { return b"host launch" }
+  val launch = host[1].share()
+  val fence = host[2].share()
+  if (launch is FI.Extern && launch.args.len == 2 && launch.args[0].v == 4 && fence is FI.Extern && feq(fence.name,mfFenceName())) { return Bytes() }
+  b"missing fence"
+}
+
+partial fun suspendCore(child: Bool): MfEnv {
+  val env = goldenCore(false)
+  var c = env.core.share()
+  var f = c.program.funcs[0].share()
+  f.name = b"echo"
+  f.isSuspend = true
+  f.isExport = !child
+  f.body = MfOption(true,0)
+  c.program.funcs[0] = f.share()
+  if (child) {
+    var args = Buf<MfCallArg>()
+    args.push(MfCallArg.Val(0))
+    f.name = b"outer"
+    f.isExport = true
+    f.body = MfOption(true,c.exprs.len)
+    c.exprs.push(MfExpr.Call(1,MfPosCore(2,41),b"echo",args))
+    c.program.funcs.push(f)
+  }
+  mfEnv(c,env.layout.share())
+}
+
+partial fun expandCore(): MfEnv {
+  val old = goldenCore(false)
+  var c = old.core.share()
+  var es = Buf<MfExpr>()
+  val pos = MfPosCore(3,3)
+  es.push(MfExpr.Var(1,b"x",MfBorrowMode.Own))
+  es.push(MfExpr.Var(1,b"y",MfBorrowMode.Own))
+  es.push(MfExpr.Var(1,b"i",MfBorrowMode.Own))
+  es.push(MfExpr.Lit(1,0))
+  es.push(MfExpr.Lit(1,4))
+  es.push(MfExpr.Binary(1,MfPosCore(4,11),MfBinOp.AddWrap,1,2))
+  c.places.push(MfPlace.Var(1,b"y",MfBorrowMode.Own))
+  c.stmts.push(MfStmt.Let(MfPosCore(2,3),b"y",1,true,0))
+  c.stmts.push(MfStmt.Assign(MfPosCore(4,5),0,5))
+  c.stmts.push(MfStmt.ForRange(pos,b"i",64,3,4,mfOne(1)))
+  es.push(MfExpr.Block(1,mfTwo(0,2),1))
+  c.exprs = es
+  c.program.funcs[0].body = MfOption(true,6)
+  c.program.funcs[0].name = b"total"
+  mfEnv(c,old.layout.share())
+}
+
+// Two callers clone the same site. The rejected copy still contributes its
+// private site and the diagnostic pair keeps its own body arena.
+partial fun testOptStages(): Bytes {
+  var base = mfEmptyModule(Bytes())
+  base.sites.push(FSite(3,2,b"fail",0,Buf<Bytes>()))
+  var g = mfFunc(b"g")
+  g.inlineHint = true
+  g.body = mfBody(base.bodies,mfInst(FI.Trap(0,0)))
+  base.funcs.push(g)
+  for (j in 0u64 until 2u64) {
+    var f = mfFunc(ll2(b"f",lnum(j)))
+    f.body = mfBody(base.bodies,mfInst(FI.Direct(Buf<U64>(),b"g",Buf<FOp>())))
+    base.funcs.push(f)
+  }
+  for (k in 0u64 until 3u64) {
+    var m = base.share()
+    var opts = mfReleaseOptions()
+    opts.tvStrict = k == 2
+    var plan = mfBeginOptimize(m,false,opts)
+    for (j in 0u64 until m.funcs.len) {
+      var r = plan.prepare(m,j)
+      var kept = Buf<MfKept>()
+      if (j > 0) { kept.push(MfKept(1,b"test",Bytes())) }
+      val lin = MfLinearResult(r.func.share(),0,Buf<MfRemoved>(),kept,Buf<Bytes>(),Buf<Bytes>())
+      r.applyLinear(lin)
+      plan.afterLinear(m,r)
+      var pair = Buf<FFunc>()
+      pair.push(r.pre.share())
+      pair.push(r.func.share())
+      val v = MfTV(r.func.name.share(),j != 2 || k == 0,b"test",true,Bytes(),0,pair,false)
+      plan.verdict(r,v)
+      plan.add(m,r)
+    }
+    var log = mfOptLog()
+    val err = plan.finish(m,log)
+    if (k == 2) {
+      if (!feq(err,b"translation validation: f1: test")) { return b"strict verdict" }
+    } else {
+      if (err.len != 0) { return err }
+      if (m.sites.len != 3 || log.inlineLog[2].always[0].site != 1) { return b"site base" }
+      val ps = mfAll(m.bodies,m.funcs[2].body)
+      val first = m.bodies[ps[0].id][ps[0].index].share()
+      if (k == 1 && (!(first is FI.Direct) || log.linear.kept.len != 1)) { return b"validation fallback" }
+      if (k == 0 && (log.linear.kept.len != 2 || log.linear.kept[1].info.site != 2)) { return b"kept site" }
+      val body = log.linear.tv[2].pair[0].body
+      val refs = mfAll(log.linear.pairBodies,body)
+      var shifted = false
+      for (h in 0u64 until refs.len) {
+        val i = log.linear.pairBodies[refs[h].id][refs[h].index].share()
+        if (i is FI.Trap && i.site == 2) { shifted = true }
+      }
+      if (!shifted) { return b"verdict site" }
+    }
+  }
+  Bytes()
+}
+
+partial fun testMetadata(): Bytes {
+  val old = goldenCore(false)
+  var c = old.core.share()
+  var layout = old.layout.share()
+  c.types.push(MfTy.Slice(0))
+  c.types.push(MfTy.Buf(0))
+  layout.push(MfLayout(16,8,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  layout.push(MfLayout(8,8,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,true))
+  c.labels.push(MfLabels.Leaf(true))
+  c.labels.push(MfLabels.Elems(1))
+  val pos = MfPosCore(1,1)
+  var f = c.program.funcs[0].share()
+  f.name = b"size"
+  f.params[0] = MfParam(pos,b"xs",2,MfBorrowMode.Ref,2)
+  f.params.push(MfParam(pos,b"ys",3,MfBorrowMode.Ref,0))
+  f.musttail = true
+  f.preserveNone = true
+  f.isExport = false
+  f.body = MfOption(true,c.exprs.len)
+  c.program.funcs[0] = f
+  c.places.push(MfPlace.Var(3,b"ys",MfBorrowMode.Ref))
+  c.exprs.push(MfExpr.SliceOp(1,pos,MfSliceOp.Len,mfOne(0),Buf<U64>(),true))
+  var m = mfEmptyModule(Bytes())
+  val err = mfLowerProgram(mfEnv(c,layout),Bytes(),m)
+  if (err.len != 0) { return err }
+  val msg = mfLegalizeC(m)
+  if (msg.len != 0) { return msg }
+  var ok = true
+  val back = decodeFlow(encodeFlow(m,2048),ok)
+  if (!ok) { return b"metadata decode" }
+  val g = back.funcs[0].share()
+  if (!g.musttail || !g.preserveNone || g.readOnly.len != 2 || g.secretParams.len != 2 ||
+      g.secretParams[0] != 0 || g.secretParams[1] != 1 || !mfNamed(back.secretFns,g.name)) { return b"function flags" }
+  if (g.extents.len != 2 || g.extents[0].id != 0 || !leq(g.extents[0].length,lloc(1)) ||
+      g.extents[0].stride != 4 || g.extents[1].id != 2 || g.extents[1].stride != 8) { return b"pointer extents" }
+  if (g.loadBounds.len != 1 || g.loadBounds[0].hi != mfMaxCap().v) { return b"length bounds" }
+  Bytes()
+}

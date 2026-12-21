@@ -1,0 +1,112 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfCore.exprHasLoop(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Block) { return this.stmtsHaveLoop(e.stmts) || this.exprHasLoop(e.result) }
+  if (e is MfExpr.Unary) { return this.exprHasLoop(e.arg) }
+  if (e is MfExpr.Cast) { return this.exprHasLoop(e.arg) }
+  if (e is MfExpr.Field) { return this.exprHasLoop(e.recv) }
+  if (e is MfExpr.ArrayRepeat) { return this.exprHasLoop(e.elem) }
+  if (e is MfExpr.Binary) { return this.exprHasLoop(e.lhs) || this.exprHasLoop(e.rhs) }
+  if (e is MfExpr.Index) { return this.exprHasLoop(e.arr) || this.exprHasLoop(e.idx) }
+  if (e is MfExpr.Ite) { return this.exprHasLoop(e.cond) || this.exprHasLoop(e.thenE) || this.exprHasLoop(e.elseE) }
+  if (e is MfExpr.Call) {
+    for (j in 0u64 until e.args.len) {
+      val a = e.args[j]
+      if (a is MfCallArg.Val && this.exprHasLoop(a.e)) { return true }
+      if (a is MfCallArg.RefTemp && this.exprHasLoop(a.e)) { return true }
+    }
+  }
+  var xs = Buf<U64>()
+  if (e is MfExpr.Intrinsic) { xs = e.args.share() }
+  if (e is MfExpr.Record) { xs = e.fields.share() }
+  if (e is MfExpr.ArrayLit) { xs = e.elems.share() }
+  if (e is MfExpr.Prim) { xs = e.args.share() }
+  if (e is MfExpr.Tuple) { xs = e.elems.share() }
+  if (e is MfExpr.SliceOp) {
+    if (e.op is MfSliceOp.Fill) { return true }
+    xs = e.args.share()
+  }
+  for (j in 0u64 until xs.len) { if (this.exprHasLoop(xs[j])) { return true } }
+  false
+}
+partial fun MfCore.stmtsHaveLoop(&this,ss: &Buf<U64>): Bool {
+  for (j in 0u64 until ss.len) {
+    val s = this.stmts[ss[j]].share()
+    if ((s is MfStmt.ForRange) || (s is MfStmt.ForChunks) || (s is MfStmt.While)) { return true }
+    if (s is MfStmt.Let && this.exprHasLoop(s.init)) { return true }
+    if (s is MfStmt.LetTuple && this.exprHasLoop(s.init)) { return true }
+    if (s is MfStmt.Assign && this.exprHasLoop(s.value)) { return true }
+    if (s is MfStmt.Ret && this.exprHasLoop(s.value)) { return true }
+    if (s is MfStmt.Expr && this.exprHasLoop(s.e)) { return true }
+  }
+  false
+}
+partial fun MfCore.stmtsBreak(&this,ss: &Buf<U64>): Bool {
+  var es = Buf<U64>()
+  for (j in 0u64 until ss.len) {
+    val s = this.stmts[ss[j]].share()
+    if (s is MfStmt.Brk) { return true }
+    if (s is MfStmt.Let) { this.walkExpr(s.init,es) }
+    if (s is MfStmt.LetTuple) { this.walkExpr(s.init,es) }
+    if (s is MfStmt.Assign) { this.walkExpr(s.value,es) }
+    if (s is MfStmt.Ret) { this.walkExpr(s.value,es) }
+    if (s is MfStmt.Expr) { this.walkExpr(s.e,es) }
+    if (s is MfStmt.ForRange) { this.walkExpr(s.lo,es); this.walkExpr(s.hi,es) }
+    if (s is MfStmt.While) { this.walkExpr(s.cond,es); if (s.measure.present) { this.walkExpr(s.measure.id,es) } }
+    if (s is MfStmt.ForChunks) {
+      for (q in 0u64 until s.srcs.len) {
+        val b = s.srcs[q].share()
+        if (b is MfChunkBind.Mk) { this.walkPlace(b.src,es) }
+      }
+    }
+  }
+  for (j in 0u64 until es.len) {
+    val e = this.exprs[es[j]].share()
+    if (e is MfExpr.Block && this.stmtsBreak(e.stmts)) { return true }
+  }
+  false
+}
+partial fun MfLower.expandRange(&mut this,c: &MfEnv,s: &MfStmt,lo: FOp,hi: FOp): Bool {
+  if (!c.opts.unroll || lo.w == 0 || hi.w == 0) { return false }
+  if (s is MfStmt.ForRange) {
+    val n = if (hi.v < lo.v) 0u128 else hi.v-lo.v
+    if (n > 64) { return false }
+    val trips = n.truncU64()
+    var hint = 0u8
+    for (j in 0u64 until c.core.program.loopHints.len) {
+      val h = c.core.program.loopHints[j]
+      if (h.pos.line == s.pos.line && h.pos.col == s.pos.col) { hint = if (h.unroll) 2u8 else 1u8 }
+    }
+    var vs = mfCowKey(s.variable)
+    c.core.taintStmts(vs,s.body)
+    var info = MfCost(vs,0)
+    val cost = info.stmts(c,s.body)
+    val left = this.st.unrollLeft
+    if (!mfExpandDecide(hint,trips,cost,info.gain,left) || (c.opts.innermost && c.core.stmtsHaveLoop(s.body))) { return false }
+    val after = left-mfMin64(left,trips*cost)
+    val breaks = c.core.stmtsBreak(s.body)
+    val old = this.brk.share()
+    val depth = this.brkScopes
+    val exit = if (breaks) this.label(b"unroll_end") else Bytes()
+    this.brk = FOptStr(breaks,exit.share())
+    if (breaks) { this.brkScopes = this.st.heapScopes.len }
+    val saved = this.begin()
+    for (j in 0u64 until trips) {
+      this.bindVar(s.variable,MfBinding.Val(FOp(s.w,lo.v+j.toU128())))
+      this.openScope()
+      this.stmts(c,s.body)
+      this.closeScope()
+    }
+    val code = this.collect(saved,!breaks)
+    if (breaks) { this.emit(FI.Block(exit,code)) }
+    else { val body = this.bodies[code].share(); this.st.code.append(body) }
+    this.brk = old
+    this.brkScopes = depth
+    this.st.unrollLeft = after
+    return true
+  }
+  false
+}

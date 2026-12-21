@@ -1,0 +1,113 @@
+package cleverc
+
+import self.flow.*
+import self.mirror.flow.*
+import self.base.*
+
+// Read a CF04 module or the application module of a CX04 bundle.
+partial fun appBytes(input: Bytes): Bytes {
+  if (!lprefix(input,b"CX04")) { return input }
+  var r = FReader(input,Buf<U64>.zeros(2),flowIndex(0),false,Buf<Buf<FI>>())
+  r.pos[0] = 4
+  r.readBlob()
+}
+partial fun graphAgrees(m: &FModule): Bool {
+  val e = mfEdges(m)
+  val g = mfGraph(e)
+  val n = m.funcs.len
+  var alt = LGraph(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U64>(),Buf<U64>.zeros(n),Buf<U8>.zeros(n))
+  var counter = 0u64
+  for (j in 0u64 until n) { if (alt.numbers[j] == 0) { alt.visit(e.succ,j,counter) } }
+  feq(g.out,alt.recursive)
+}
+partial fun checkLLVM(input: Bytes,app: &FModule,expected: &Bytes): Bool {
+  val bytes = encodeFlow(app,input.len)
+  var full = Bytes()
+  if (lprefix(input,b"CX04")) {
+    var r = FReader(input,Buf<U64>.zeros(2),flowIndex(0),false,Buf<Buf<FI>>())
+    r.pos[0] = 4
+    val original = r.readBlob()
+    if (!feq(bytes,original)) { return false }
+    full.append(b"CX04")
+    putBlob(full,bytes)
+    for (j in r.pos[0] until r.bytes.len) { full.push(r.bytes[j]) }
+    if (!feq(full,r.bytes)) { return false }
+  } else {
+    if (!feq(bytes,input)) { return false }
+    full = bytes
+  }
+  var ok = true
+  val ll = flowTransform(full,true,ok)
+  ok && feq(ll,expected)
+}
+@limits(heap = 3072 MiB)
+partial fun main(io: Io): U8 {
+  var failed = false
+  val llvm = io.args.len() != 0 && feq(io.args.bytes(0),b"llvm")
+  val scalar = io.args.len() != 0 && feq(io.args.bytes(0),b"scalar")
+  val wasm = io.args.len() != 0 && feq(io.args.bytes(0),b"wasm-opt")
+  val targets = io.args.len() != 0 && feq(io.args.bytes(0),b"targets")
+  val start = if (llvm || scalar || wasm || targets) 1u64 else 0u64
+  for (j in start until io.args.len()) {
+    val file = io.args.bytes(j)
+    var ok = true
+    val input = readFile(io.fs,file,ok)
+    val bytes = appBytes(input.share())
+    var m = decodeFlow(bytes.share(),ok)
+    if (!ok) { io.err.println(ll2(file,b" decode failed")); return 1 }
+    val err = mfLegalizeC(m)
+    if (err.len > 0) { io.err.println(ll3(file,b" ",err)); failed = true }
+    val bad = mfTailCheck(m)
+    if (bad.len > 0) { io.err.println(ll3(file,b" ",bad[0].why)); failed = true }
+    mfTailRec(m,true)
+    if (!graphAgrees(m)) { io.err.println(ll2(file,b" SCC disagreement")); failed = true }
+    val fs = mfFreestanding(m)
+    if (!feq(bytes,encodeFlow(m,bytes.len))) { io.err.println(ll2(file,b" changed")); failed = true }
+    if (targets) {
+      for (k in 0u64 until 3u64) {
+        var target = m.share()
+        val msg = if (k == 0) mfLegalizeWasmC(target)
+          else if (k == 1) mfLegalize(target,MfTarget.W32,true) else mfLegalizeCuda(target)
+        if (msg.len != 0) {
+          io.err.println(ll5(file,b" target ",lnum(k),b" ",msg))
+          failed = true
+        } else {
+          val cfg = MfValidation(if (k == 1) 32u64 else 64u64,true,k == 2)
+          val clean = mfCleanupTarget(target,cfg)
+          if (clean.len != 0) { io.err.println(ll5(file,b" cleanup target ",lnum(k),b" ",clean)); failed = true }
+          val encoded = encodeFlow(target,bytes.len)
+          val back = decodeFlow(encoded.share(),ok)
+          if (!ok || !feq(encoded,encodeFlow(back,encoded.len))) { io.err.println(ll2(file,b" target codec")); return 1 }
+        }
+      }
+    } else if (scalar) {
+      val msg = mfScalarize(m,Buf<Bytes>())
+      if (msg.len != 0) { io.err.println(ll3(file,b" scalarize ",msg)); failed = true }
+      val check = mfValidate(m)
+      if (check.len != 0) { io.err.println(ll3(file,b" scalarize ",check)); failed = true }
+      for (q in 0u64 until m.funcs.len) { if (mfHasVec(m.funcs[q])) { return 2 } }
+      if (!feq(bytes,encodeFlow(m,bytes.len))) { io.out.println(ll2(file,b" scalarized")) }
+    } else if (llvm) {
+      var ref = file.share()
+      ref.truncate(file.len-4)
+      ref.append(b"ll")
+      val expected = readFile(io.fs,ref,ok)
+      if (!ok || !checkLLVM(input,m,expected)) { io.err.println(ll2(file,b" LLVM mismatch")); failed = true }
+    } else {
+      var opt = m.share()
+      var log = mfOptLog()
+      val msg = mfOptimizeFull(opt,wasm,mfOptOptions(),log)
+      if (msg.len != 0) { io.err.println(ll3(file,b" optimize ",msg)); failed = true }
+      val encoded = encodeFlow(opt,bytes.len)
+      val back = decodeFlow(encoded.share(),ok)
+      if (!ok || !feq(encoded,encodeFlow(back,bytes.len))) { io.err.println(ll2(file,b" codec")); return 1 }
+      if (!feq(bytes,encoded)) { io.out.println(ll2(file,b" optimize changed")) }
+      val clean = mfCleanup(m)
+      if (clean.len > 0) { io.err.println(ll3(file,b" cleanup ",clean)); failed = true }
+      val after = encodeFlow(m,bytes.len)
+      if (!feq(bytes,after)) { io.out.println(ll2(file,b" cleanup changed")) }
+    }
+    io.out.println(ll3(file,b" freestanding diagnostics ",lnum(fs.lines.len)))
+  }
+  if (failed) 1u8 else 0u8
+}

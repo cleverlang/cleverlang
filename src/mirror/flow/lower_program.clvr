@@ -1,0 +1,308 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfEmptyModule(triple: Bytes): FModule =
+  FModule(triple,Buf<Bytes>(),Buf<FImport>(),Buf<FData>(),Buf<FSite>(),FLimits(67108864,1048576,0),
+    Buf<Bytes>(),Buf<FFunc>(),Buf<Buf<FI>>())
+partial fun MfEnv.lowerImport(&this,f: &MfFunc): FImport {
+  var ps = Buf<FTy>()
+  var signed = Buf<Bool>()
+  var fixed = 0u64
+  val mmio = lprefix(f.name,b"clever_mmio_")
+  if (mmio) {
+    if (!lprefix(f.name,b"clever_mmio_fence_")) { ps.push(mfBv(64)) }
+  } else if (mfIsAgg(this.core.types[f.ret])) { ps.push(mfPtr()) }
+  for (j in 0u64 until f.params.len) {
+    if (!mmio || (j != 0 && ps.len != 0)) {
+      val p = f.params[j].share()
+      val ts = this.paramVTys(p)
+      ps.append(ts)
+      if (!mmio && f.varArgs.present && f.params.len-j <= f.varArgs.id) {
+        val t = this.core.types[p.ty].share()
+        for (q in 0u64 until ts.len) { signed.push(p.mode is MfBorrowMode.Own && t is MfTy.Sint) }
+      }
+    }
+  }
+  if (!mmio && f.varArgs.present) { fixed = ps.len-signed.len+1 }
+  FImport(f.name.share(),b"env",ps,this.resultVTys(f.ret),fixed,signed)
+}
+partial fun MfLower.negated(&mut this,c: &MfEnv,id: U64): FOp {
+  val e = c.core.exprs[id].share()
+  if (e is MfExpr.Binary && c.width(e.lhs) != 1) {
+    var op = 255u8
+    if (e.op is MfBinOp.Eq) { op = 14 }
+    if (e.op is MfBinOp.Ne) { op = 13 }
+    if (e.op is MfBinOp.Ult) { op = 18 }
+    if (e.op is MfBinOp.Ule) { op = 17 }
+    if (e.op is MfBinOp.Ugt) { op = 16 }
+    if (e.op is MfBinOp.Uge) { op = 15 }
+    if (op != 255) {
+      val lv = this.value(c,e.lhs)
+      val x = if (c.core.pureE(e.rhs)) lv else this.stabilize(lv)
+      val y = this.value(c,e.rhs)
+      return this.bin(op,c.width(e.lhs),x,y,b"nreq")
+    }
+  }
+  val v = this.value(c,id)
+  val d = this.fresh(mfBv(1),b"nreq",false)
+  this.emit(FI.Not(d,1,v))
+  lloc(d)
+}
+partial fun MfLower.wrapper(&mut this,c: &MfEnv,f: &MfFunc,g: &FFunc,target: Bytes) {
+  if (f.isExport && !f.isExtern) { this.hostParams(c,f,false) }
+  for (j in 0u64 until f.requires.len) {
+    val r = f.requires[j].share()
+    val pos = if (r.pos.line == 0 && r.pos.col == 0) f.pos else r.pos
+    val saved = this.atSite(pos,ll2(b"requires ",r.text))
+    val cond = this.negated(c,r.clause)
+    this.trapIf(cond,if (r.boundary) 12u8 else 5u8)
+    this.st.here = saved
+  }
+  var rs = Buf<U64>()
+  for (j in 0u64 until g.results.len) { rs.push(this.fresh(g.results[j],b"ret",false)) }
+  val ret = mfLocals(rs)
+  if (f.isExtern && lprefix(target,b"clever_mmio_")) {
+    val p = lloc(g.params[0])
+    val ops = this.fresh(mfBv(64),b"mmio_ops",false)
+    this.emit(FI.Load(ops,64,mfAddr(p,16)))
+    var args = Buf<FOp>()
+    if (!lprefix(target,b"clever_mmio_fence_")) {
+      val base = this.fresh(mfBv(64),b"mmio_base",false)
+      this.emit(FI.Load(base,64,mfAddr(p,0)))
+      args.push(lloc(base))
+      for (j in 1u64 until g.params.len) { args.push(lloc(g.params[j])) }
+    }
+    this.emit(FI.Extern(rs,target,args))
+    val next = this.fresh(mfBv(64),b"mmio_ops1",false)
+    this.emit(FI.Bin(next,0,64,lloc(ops),lword(1)))
+    this.emit(FI.Store(64,mfAddr(p,16),lloc(next)))
+  } else if (f.isExtern) {
+    this.emit(FI.Extern(rs,target,mfLocals(g.params)))
+    this.hostResult(c,f,g,ret)
+  }
+  else { this.emit(FI.Direct(rs,target,mfLocals(g.params))) }
+  this.emit(FI.Ret(ret))
+}
+partial fun MfLower.param(&mut this,c: &MfEnv,p: &MfParam,g: &mut FFunc) {
+  val secret = c.labelsSecret(p.labels) || c.tySecret(p.ty)
+  val t = c.core.types[p.ty].share()
+  val ts = c.paramVTys(p)
+  if (ts.len == 0) { this.bindVar(p.name,MfBinding.Val(mfAbsent())); return }
+  val id = this.fresh(ts[0],p.name.share(),false)
+  g.params.push(id)
+  if (secret) { g.secretParams.push(id) }
+  if (p.mode is MfBorrowMode.Own && mfIsHeap(t)) {
+    val ptr = this.newCell(c,lloc(id),p.name.share(),p.ty)
+    this.bindVar(p.name,MfBinding.Mem(ptr))
+    g.aliased.push(id)
+  } else if (p.mode is MfBorrowMode.Own && t is MfTy.RawPtr) {
+    this.bindVar(p.name,MfBinding.Val(lloc(id)))
+    g.aliased.push(id)
+  } else if (t is MfTy.Slice) {
+    val ln = this.fresh(mfBv(64),ll2(p.name,b"_len"),false)
+    this.bindVar(p.name,MfBinding.Slice(lloc(id),lloc(ln)))
+    g.params.push(ln)
+    if (secret) { g.secretParams.push(ln) }
+    this.st.ptrExtents.push(FExtent(id,lloc(ln),c.layout[t.elem].size))
+    if (p.mode is MfBorrowMode.Ref) { g.readOnly.push(id) }
+  } else if (ts[0].w == 0) {
+    this.bindVar(p.name,MfBinding.Mem(lloc(id)))
+    this.st.ptrExtents.push(FExtent(id,lword(1),c.layout[p.ty].size))
+    if (p.mode is MfBorrowMode.Ref) { g.readOnly.push(id) }
+    if (p.mode is MfBorrowMode.Own && c.heapAgg(p.ty)) { this.slots(c,mfAddr(lloc(id),0),p.ty,0) }
+    if (c.holdsLocked(p.ty)) { g.aliased.push(id) }
+  } else { this.bindVar(p.name,MfBinding.Val(lloc(id))) }
+}
+partial fun mfLowerFunc(m: &mut FModule,notes: &mut MfNotes,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
+  var b = mfLower(m.bodies.share())
+  m.bodies = Buf<Buf<FI>>()
+  b.fname = name.share()
+  b.source = f.name.share()
+  b.cowOn = c.opts.assumes && !f.isSuspend
+  var g = mfFunc(name)
+  g.sret = mfIsAgg(c.core.types[f.ret])
+  if (g.sret) { g.params.push(b.fresh(mfPtr(),b"sret",false)) }
+  b.openScope()
+  for (j in 0u64 until f.params.len) { b.param(c,f.params[j],g) }
+  if (!g.sret) { g.results = c.resultVTys(f.ret) }
+  if (wrapper) { b.wrapper(c,f,g,target) }
+  else {
+    if (c.opts.assumes) { b.assumeEntry(c,f) }
+    if (f.recGroup.len != 0) {
+      for (j in 0u64 until f.decreases.len) {
+        val v = b.value(c,f.decreases[j])
+        val o = b.stabilize(v)
+        b.measure.push(MfMeasure(o,c.width(f.decreases[j])))
+      }
+      b.recGroup = f.recGroup.share()
+    }
+    b.sret = g.sret
+    val line = b.openLine(c,f.body,f.pos)
+    val poison = b.cowUnit(c,f.body.id)
+    b.retE(c,f.body.id)
+    b.poison = poison
+    b.closeLine(line)
+  }
+  if (b.error.len != 0) { return ll4(b"Lower: in function `",g.name,b"`: ",b.error) }
+  for (j in 0u64 until b.st.gpuLoops.len) {
+    var loop = b.st.gpuLoops[j].share()
+    loop.func = g.name.share()
+    loop.extents = b.st.ptrExtents.share()
+    notes.gpuLoops.push(loop)
+  }
+  for (j in 0u64 until b.st.assumed.len) { notes.assumed.push(MfNames(g.name.share(),b.st.assumed[j].share())) }
+  for (j in 0u64 until b.st.notUsed.len) {
+    val n = b.st.notUsed[j].share()
+    var found = false
+    for (k in 0u64 until notes.notUsed.len) {
+      if (feq(notes.notUsed[k].first,n.first) && feq(notes.notUsed[k].second,n.second)) { found = true; break }
+    }
+    if (!found) { notes.notUsed.push(n) }
+  }
+  g.extents = b.st.ptrExtents.share()
+  g.loadBounds = b.st.loadBounds.share()
+  g.cold = f.cold && !wrapper
+  g.alwaysInline = f.inlineAlways && !wrapper
+  g.musttail = f.musttail
+  g.preserveNone = f.preserveNone
+  g.locals = b.st.locals.share()
+  var code = b.st.prologue.share()
+  code.append(b.st.code)
+  g.body = mfBody(b.bodies,code)
+  mfNegHints(b.bodies,g.body,g.locals)
+  g.exportName = if (exported) FOptStr(true,f.name.share()) else FOptStr(false,Bytes())
+  g.inlineHint = f.isInline || wrapper
+  g.hw = f.hw.share()
+  val base = m.sites.len
+  for (fn in 0u64 until b.st.thunks.len+1) {
+    if (base == 0) { break }
+    val xs = mfAll(b.bodies,if (fn == 0) g.body else b.st.thunks[fn-1].body)
+    for (j in 0u64 until xs.len) {
+      val p = xs[j]
+      val i = b.bodies[p.id][p.index].share()
+      if (i is FI.Trap) { b.bodies[p.id][p.index] = FI.Trap(i.reason,base+i.site) }
+    }
+  }
+  m.bodies = b.bodies.share()
+  m.sites.append(b.st.sites)
+  m.funcs.push(g)
+  m.funcs.append(b.st.thunks)
+  Bytes()
+}
+partial fun MfEnv.writeValue(&this,buf: &mut Bytes,off: U64,id: U64,ty: U64) {
+  val v = this.core.values[id].share()
+  if (v is MfValue.Bool) { buf[off] = if (v.b) 1u8 else 0u8 }
+  var x = mfAbsent()
+  if (v is MfValue.Uint) { x = FOp(v.w,v.n) }
+  if (v is MfValue.Sint) { x = FOp(v.w,v.n) }
+  if (v is MfValue.Float) { x = FOp(v.w,v.bits) }
+  if (x.w != 255) {
+    for (j in 0u64 until mfBytes(x.w)) { buf[off+j] = (x.v >> (8u128*j.toU128())).truncU8() }
+  }
+  if (v is MfValue.Array) {
+    for (j in 0u64 until v.elems.len) { this.writeValue(buf,off+j*this.layout[v.elemTy].size,v.elems[j],v.elemTy) }
+  }
+  if (v is MfValue.Record) {
+    for (j in 0u64 until v.fields.len) { this.writeValue(buf,off+this.layout[ty].offsets[j],v.fields[j],this.layout[ty].fields[j].ty) }
+  }
+}
+partial fun MfEnv.usesHeap(&this,f: &MfFunc): Bool {
+  if (this.layout[f.ret].holdsHeap) { return true }
+  for (j in 0u64 until f.params.len) { if (this.layout[f.params[j].ty].holdsHeap) { return true } }
+  var ids = Buf<U64>()
+  for (j in 0u64 until f.requires.len) { this.core.walkExpr(f.requires[j].clause,ids) }
+  if (f.body.present) { this.core.walkExpr(f.body.id,ids) }
+  for (j in 0u64 until ids.len) { if (this.layout[this.ty(ids[j])].holdsHeap) { return true } }
+  false
+}
+// Lowering options are carried in the immutable environment.
+partial fun mfLowerProgram(c: &MfEnv,triple: Bytes,out: &mut FModule): Bytes {
+  var loops = Buf<MfGpuLoop>()
+  mfLowerWithLoops(c,triple,out,loops)
+}
+partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &mut Buf<MfGpuLoop>): Bytes {
+  var notes = mfNotes()
+  val msg = mfLowerProgramWith(c,triple,out,notes)
+  loops = notes.gpuLoops.share()
+  msg
+}
+partial fun mfLowerProgramWith(env: &MfEnv,triple: Bytes,out: &mut FModule,notes: &mut MfNotes): Bytes {
+  var c = env.share()
+  if (c.opts.assumes) { c.cowSummaries() }
+  if (c.opts.unroll) { c.expandCosts() }
+  var m = mfEmptyModule(triple)
+  var heap = false
+  var abi = false
+  for (j in 0u64 until c.core.program.funcs.len) {
+    val f = c.core.program.funcs[j].share()
+    val checked = c.boundary(f) || f.requires.len != 0
+    if (c.secret(f)) { m.secretFns.push(f.name.share()) }
+    if (c.usesHeap(f)) { heap = true }
+    if (f.isExport) {
+      if (mfIsHeap(c.core.types[f.ret])) { abi = true }
+      for (u in 0u64 until f.params.len) {
+        if (f.params[u].mode is MfBorrowMode.Own && mfIsHeap(c.core.types[f.params[u].ty])) { abi = true }
+      }
+    }
+    if (f.isExtern) {
+      m.imports.push(c.lowerImport(f))
+      if (checked || lprefix(f.name,b"clever_mmio_")) {
+        val err = mfLowerFunc(m,notes,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
+        if (err.len != 0) { return err }
+      }
+    } else {
+      if (!f.body.present) { return ll3(b"Lower: function `",f.name,b"` has no body") }
+      var name = f.name.share()
+      if (checked) {
+        name = ll2(f.name,b"$impl")
+        if (c.funcs.find(name) != 0) { return ll5(b"Lower: function name `",name,b"` is reserved for the body of `",f.name,b"`") }
+        val err = mfLowerFunc(m,notes,c,f,lcopy(f.name),true,name.share(),f.isExport)
+        if (err.len != 0) { return err }
+      }
+      val err = mfLowerFunc(m,notes,c,f,name,false,Bytes(),f.isExport && !checked)
+      if (err.len != 0) { return err }
+    }
+  }
+  for (j in 0u64 until c.core.program.consts.len) {
+    val d = c.core.program.consts[j].share()
+    if (mfIsAgg(c.core.types[d.ty])) {
+      var bytes = Buf<U8>.zeros(c.layout[d.ty].size)
+      c.writeValue(bytes,0,d.value,d.ty)
+      val align = c.layout[d.ty].align
+      m.datas.push(FData(d.name.share(),bytes,if (align == 0) 1u64 else align))
+    }
+  }
+  if (heap) {
+    mfHelpers(m,m.sites.len)
+    if (abi) { mfAbiFuncs(m) }
+    var lockedClass = false
+    for (j in 0u64 until c.core.program.datas.len) {
+      if (lprefix(c.core.program.datas[j].name,b"Locked$")) { lockedClass = true }
+    }
+    if (lockedClass || c.crosses()) { mfTaskHelpers(m) }
+    m.datas.push(mfEmptyData())
+    for (j in 0u64 until c.lits.len) { m.datas.push(mfLitData(ll2(b"clv$bytes",lnum(j)),c.lits[j])) }
+    if (c.heapTb.heap.len != 0) { mfEnumHelpers(m,c) }
+    m.sites.push(FSite(0,0,b"Buf capacity",10,Buf<Bytes>()))
+  }
+  val called = mfCalledNames(m)
+  mfAtomics(m,called)
+  if (c.core.program.heapLimit.present) { m.limits.heap = c.core.program.heapLimit.id }
+  if (c.core.program.stackLimit.present) {
+    val limit = c.core.program.stackLimit.id
+    m.limits.abstractStack = limit+1
+    m.limits.stack = limit*8+1048576
+    val err = mfStackLimit(m,limit,mfPoints(c.core.program.stackPoints,limit))
+    if (err.len != 0) { return err }
+  }
+  val locked = mfLocked(c,m)
+  if (locked.len != 0) { return locked }
+  val coro = c.lowerCoro(m,c.opts.unroll && !c.opts.debugLines)
+  if (coro.len > 0) { return coro }
+  mfCompact(m)
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  out = m
+  Bytes()
+}

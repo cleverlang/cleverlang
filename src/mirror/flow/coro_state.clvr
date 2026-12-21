@@ -1,0 +1,135 @@
+package cleverc
+
+import self.flow.*
+
+data MfMsg(val size: U64,val offsets: Buf<U64>)
+data MfActor(val name: Bytes,val size: U64,val offsets: Buf<U64>,val members: Buf<Bytes>,
+  val resultEsz: Buf<U64>,val heapFields: Buf<MfLeaf>,val layouts: Buf<MfMsg>)
+data MfOwnRec(val name: Bytes,val copies: Buf<MfLeaf>)
+data MfCoroCtx(val susp: Buf<Bytes>,val entries: Buf<Bytes>,val fnids: Buf<Bytes>,val actors: Buf<MfActor>,val ownRecs: Buf<MfOwnRec>)
+data MfTS(val locals: Buf<FLocal>,val next: U64,val point: U64,val labels: U64,val saved: Buf<U64>,
+  val fr: U64,val s: U64,val rs: U64,val moved: U64,val allocs: Buf<U64>,val detached: Buf<U64>,val error: Bytes)
+data MfResume(val lo: U64,val hi: U64)
+data MfSeg(val code: Buf<FI>,val range: MfResume)
+enum MfCoroOp {
+  Await,ScopeEnd,ScopeBegin,Spawn(val task: Bytes),Child(val callee: Bytes),Start(val actor: Bytes),
+  Send(val actor: Bytes,val member: Bytes),ChanNew,ChanSend,ChanRecv,IoWait(val tag: U64),IoWaitUntil,Plain
+}
+fun mfSaveMarker(): Bytes = b"clv$coro$save"
+fun mfAlign(n: U64,a: U64): U64 = (n+a-1)/a*a
+fun mfCoroSize(t: FTy): U64 = if (t.lanes != 0) mfAlign(mfBytes(t.w)*t.lanes,16) else if (t.w == 128) 16 else 8
+fun mfMsgSize(t: FTy): U64 = if (mfCoroSize(t) < 16) 16 else mfCoroSize(t)
+partial fun mfMsgLayout(f: &FFunc,nf: U64): MfMsg {
+  var off = 32u64+(if (f.results.len == 1) mfMsgSize(f.results[0]) else 16u64)
+  var offsets = Buf<U64>()
+  for (j in nf until f.params.len) {
+    offsets.push(off)
+    off += mfMsgSize(mfType(f,f.params[j]))
+  }
+  MfMsg(off,offsets)
+}
+partial fun mfBytesPart(s: &Bytes,start: U64,end: U64): Bytes {
+  var v = Bytes()
+  for (j in start until end) { v.push(s[j]) }
+  v
+}
+partial fun mfSuffix(s: &Bytes,part: &Bytes): Bool =
+  s.len >= part.len && feq(mfBytesPart(s,s.len-part.len,s.len),part)
+partial fun mfNameIndex(ns: &Buf<Bytes>,s: &Bytes): U64 {
+  for (j in 0u64 until ns.len) { if (feq(ns[j],s)) { return j } }
+  ns.len
+}
+partial fun MfCoroCtx.bodyName(&this,n: &Bytes): Bytes = if (mfNamed(this.entries,n)) ll2(n,b"$body") else lcopy(n)
+partial fun MfCoroCtx.copies(&this,n: &Bytes): Buf<MfLeaf> {
+  for (j in 0u64 until this.ownRecs.len) {
+    if (feq(this.ownRecs[j].name,n)) { return this.ownRecs[j].copies.share() }
+  }
+  Buf<MfLeaf>()
+}
+partial fun mfClassifyExtern(n: &Bytes): MfCoroOp {
+  if (feq(n,b"clv$scopeEnd")) { return MfCoroOp.ScopeEnd }
+  if (feq(n,b"clv$scopeBegin")) { return MfCoroOp.ScopeBegin }
+  if (lprefix(n,b"clv$await$")) { return MfCoroOp.Await }
+  if (feq(n,b"clv$channel$new")) { return MfCoroOp.ChanNew }
+  if (lprefix(n,b"clv$chsend$")) { return MfCoroOp.ChanSend }
+  if (lprefix(n,b"clv$chrecv$")) { return MfCoroOp.ChanRecv }
+  if (feq(n,b"clv$io$waitRead")) { return MfCoroOp.IoWait(5) }
+  if (feq(n,b"clv$io$waitWrite")) { return MfCoroOp.IoWait(6) }
+  if (feq(n,b"clv$io$waitReadUntil")) { return MfCoroOp.IoWaitUntil }
+  if (feq(n,b"clv$timer$wait")) { return MfCoroOp.IoWait(7) }
+  if (lprefix(n,b"clv$start$")) { return MfCoroOp.Start(mfBytesPart(n,10,n.len)) }
+  if (lprefix(n,b"clv$send$")) {
+    var sep = 0u64
+    for (j in 9u64 until n.len) {
+      if (n[j] == 36) {
+        if (sep != 0) { return MfCoroOp.Plain }
+        sep = j
+      }
+    }
+    if (sep != 0) { return MfCoroOp.Send(mfBytesPart(n,9,sep),mfBytesPart(n,sep+1,n.len)) }
+    return MfCoroOp.Plain
+  }
+  if (mfSuffix(n,b"$spawn")) { return MfCoroOp.Spawn(mfBytesPart(n,0,n.len-6)) }
+  MfCoroOp.Plain
+}
+partial fun MfCoroCtx.classify(&this,i: &FI): MfCoroOp {
+  if (i is FI.Extern) { return mfClassifyExtern(i.name) }
+  if (i is FI.Direct && mfNamed(this.susp,i.name)) { return MfCoroOp.Child(this.bodyName(i.name)) }
+  MfCoroOp.Plain
+}
+partial fun MfTS.fresh(&mut this,w: U64,name: Bytes): U64 {
+  val d = this.next
+  this.next += 1
+  this.locals.push(FLocal(d,name,mfBv(w),true,0))
+  d
+}
+partial fun MfTS.ty(&mut this,v: FOp): FTy {
+  if (v.w != 0) { return mfBv(v.w) }
+  for (j in 0u64 until this.locals.len) { if (this.locals[j].id.toU128() == v.v) { return this.locals[j].t } }
+  this.error = ll2(b"Coro: unknown local ",lwide(v.v))
+  mfPtr()
+}
+fun mfCoroLoad(d: U64,t: FTy,a: FAddr): FI =
+  if (t.lanes != 0) FI.Vload(d,t.w,t.lanes,a) else FI.Load(d,if (t.w == 0) 64u64 else t.w,a)
+fun mfCoroStore(t: FTy,a: FAddr,v: FOp): FI =
+  if (t.lanes != 0) FI.Vstore(t.w,t.lanes,a,v) else FI.Store(if (t.w == 0) 64u64 else t.w,a,v)
+fun mfMergeResume(a: MfResume,b: MfResume): MfResume =
+  if (a.lo == 0) b else if (b.lo == 0) a else MfResume(if (a.lo < b.lo) a.lo else b.lo,if (a.hi > b.hi) a.hi else b.hi)
+partial fun MfTS.inRange(&mut this,r: MfResume,out: &mut Buf<FI>): FOp {
+  if (r.lo == r.hi) {
+    val d = this.fresh(1,b"at")
+    out.push(FI.Bin(d,13,64,lloc(this.rs),lword(r.lo.toU128())))
+    return lloc(d)
+  }
+  val a = this.fresh(1,b"ge")
+  val b = this.fresh(1,b"le")
+  val c = this.fresh(1,b"in")
+  out.push(FI.Bin(a,18,64,lloc(this.rs),lword(r.lo.toU128())))
+  out.push(FI.Bin(b,16,64,lloc(this.rs),lword(r.hi.toU128())))
+  out.push(FI.Bin(c,6,1,lloc(a),lloc(b)))
+  lloc(c)
+}
+partial fun MfTS.pending(&mut this,k: U64,st: FOp): Buf<FI> {
+  val is3 = this.fresh(1,b"mustBlock")
+  val r1 = this.fresh(64,b"poll1")
+  val r = this.fresh(64,b"poll")
+  var out = mfInst(FI.Direct(Buf<U64>(),mfSaveMarker(),Buf<FOp>()))
+  out.push(FI.Store(64,mfAddr(lloc(this.fr),0),lword(k.toU128())))
+  out.push(FI.Select(r1,mfBv(64),lloc(this.moved),lword(1),st))
+  out.push(FI.Bin(is3,13,64,st,lword(3)))
+  out.push(FI.Select(r,mfBv(64),lloc(is3),lword(3),lloc(r1)))
+  out.push(FI.Ret(mfArg(lloc(r))))
+  out
+}
+partial fun mfLock(s: U64,lock: Bool): FI =
+  FI.Direct(Buf<U64>(),if (lock) b"clv$sched$lock" else b"clv$sched$unlock",mfArg(lloc(s)))
+partial fun MfTS.keyed(&mut this,wait: Bool,tag: U64,id: FOp): Buf<FI> {
+  val k = this.fresh(64,b"key")
+  var xs = mfInst(FI.Bin(k,0,64,id,lword(tag.toU128() << 60)))
+  xs.push(FI.Direct(Buf<U64>(),if (wait) b"clv$sched$waitid" else b"clv$sched$sigid",mfArgs(lloc(this.s),lloc(k))))
+  xs
+}
+partial fun MfTS.readResult(&mut this,ds: &Buf<U64>,f: FOp,off: U64,out: &mut Buf<FI>) {
+  if (ds.len > 1) { this.error = b"Coro: a suspend function with several results" }
+  if (ds.len == 1) { out.push(mfCoroLoad(ds[0],this.ty(lloc(ds[0])),mfAddr(f,off))) }
+}

@@ -1,0 +1,248 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfConstPrim(p: &LPrim,args: &Buf<FOp>): Buf<FOp> {
+  for (j in 0u64 until args.len) { if (args[j].w == 0) { return Buf<FOp>() } }
+  if (args.len == 0 || p.words.len < 2) { return Buf<FOp>() }
+  if (feq(p.words[0],b"float")) { return mfConstFloat(p,args) }
+  if (feq(p.words[0],b"scalar") && p.op(b"limb")) { return mfConstWords(p,args) }
+  val a = args[0].v
+  val w = p.num(0)
+  if (feq(p.words[0],b"ct")) {
+    if (p.op(b"declassify")) { return mfArg(args[0]) }
+    if (p.op(b"ctBool")) { return mfArg(lword(mfBool(a != 0).v)) }
+    if (p.op(b"ctSelect")) {
+      val mask = (0u128 -% a) & lmask(args[1].w)
+      return mfArg(FOp(args[1].w,args[2].v ^ ((args[1].v ^ args[2].v) & mask)))
+    }
+  }
+  if (!feq(p.words[0],b"scalar")) { return Buf<FOp>() }
+  if (p.op(b"expect")) { return mfArg(args[0]) }
+  if (p.op(b"select")) { return mfArg(if (a != 0) args[1] else args[2]) }
+  if (p.op(b"addCarry") || p.op(b"subBorrow")) {
+    val b = args[1].v+args[2].v
+    if (p.op(b"addCarry")) { return mfArgs(FOp(w,mfWrap(w,a+b)),mfBool(a+b > lmask(w))) }
+    return mfArgs(FOp(w,mfWrap(w,a -% b)),mfBool(a < b))
+  }
+  if (p.op(b"byteSwap")) {
+    var v = 0u128
+    for (j in 0u64 until mfBytes(w)) { v = (v << 8) | ((a >> (j*8).toU128()) & 255) }
+    return mfArg(FOp(w,v))
+  }
+  if (p.op(b"ctz") || p.op(b"clz")) {
+    val high = p.op(b"clz")
+    var j = 0u64
+    while (j < w && ((a >> (if (high) w-j-1 else j).toU128()) & 1) == 0) { j = j+1 }
+    return mfArg(FOp(w,j.toU128()))
+  }
+  Buf<FOp>()
+}
+partial fun MfOptFacts.foldPrim(&mut this,ds: &Buf<U64>,prim: &Bytes,args: &Buf<FOp>,out: &mut Buf<FI>) {
+  val p = lprim(prim)
+  val vs = mfConstPrim(p,args)
+  if (vs.len == ds.len) {
+    for (j in 0u64 until ds.len) {
+      out.push(FI.Mov(ds[j],vs[j]))
+      this.known(ds[j],vs[j],LRange(vs[j].v,vs[j].v))
+    }
+  } else {
+    this.forget(ds)
+    if (p.op(b"ctz") || p.op(b"clz")) { this.ranges[ds[0]] = LRange(0,p.num(0).toU128()) }
+    if (p.op(b"compress")) { this.ranges[ds[1]] = LRange(0,p.num(0).toU128()) }
+    if (p.op(b"compressWide")) { this.ranges[ds[1]] = LRange(0,p.num(1).toU128()) }
+    if (p.op(b"reduce") && p.sub(b"mask")) { this.ranges[ds[0]] = LRange(0,lmask(p.num(1))) }
+    var dest = Buf<U64>()
+    dest.append(ds)
+    var xs = Buf<FOp>()
+    xs.append(args)
+    out.push(FI.Prim(dest,lcopy(prim),xs))
+  }
+}
+partial fun MfOptFacts.cast(&mut this,d: U64,w: U64,to: U64,a: FOp,zext: Bool): FI {
+  var r = this.range(w,a)
+  if (r.hi > lmask(to)) { r = LRange(0,lmask(to)) }
+  if (r.lo == r.hi) { this.known(d,FOp(to,r.lo),r); return FI.Mov(d,FOp(to,r.lo)) }
+  this.forget(mfOne(d))
+  this.ranges[d] = r
+  if (w == 1 && zext && this.stable(a) && this.stable(lloc(d))) { this.bools[d] = a }
+  if (zext) FI.Zext(d,w,to,a) else FI.Trunc(d,w,to,a)
+}
+partial fun MfOptFacts.leaf(&mut this,orig: &FI,i: &FI,out: &mut Buf<FI>) {
+  if (i is FI.Bin) { out.push(this.foldBin(i.d,i.op,i.w,i.a,i.b)); return }
+  if (i is FI.Mov) {
+    val w = this.widths[i.d]
+    val r = if (w == 0) lunknown() else this.range(w,i.a)
+    this.known(i.d,i.a,r)
+    this.fs.copyFact(i.a,lloc(i.d))
+    out.push(i.share())
+    return
+  }
+  if (i is FI.Zext) { out.push(this.cast(i.d,i.w,i.to,i.a,true)); return }
+  if (i is FI.Trunc) { out.push(this.cast(i.d,i.w,i.to,i.a,false)); return }
+  if (i is FI.Sext) {
+    if (i.a.w != 0) {
+      val v = mfOfInt(i.to,mfSval(i.w,i.a.v))
+      this.known(i.d,FOp(i.to,v),LRange(v,v))
+      out.push(FI.Mov(i.d,FOp(i.to,v)))
+      return
+    }
+  }
+  if (i is FI.Not) {
+    if (i.a.w != 0) {
+      val v = lmask(i.w) ^ i.a.v
+      this.known(i.d,FOp(i.w,v),LRange(v,v))
+      out.push(FI.Mov(i.d,FOp(i.w,v)))
+      return
+    }
+  }
+  if (i is FI.Addr) {
+    if (i.addr.index.w == 255 && i.addr.offset == 0) {
+      this.known(i.d,i.addr.base,lunknown())
+      out.push(FI.Mov(i.d,i.addr.base))
+      return
+    }
+  }
+  if (i is FI.Select) {
+    if (i.cond.w != 0) {
+      val v = if (i.cond.v == 0) i.b else i.a
+      this.known(i.d,v,lunknown())
+      out.push(FI.Mov(i.d,v))
+      return
+    }
+  }
+  if (i is FI.Prim) { this.foldPrim(i.ds,i.prim,i.args,out); return }
+  if (i is FI.Assume) {
+    if (i.cond.w != 0) { if (i.cond.v == 0) { out.push(orig.share()) }; return }
+    this.addFact(i.cond,true,i.origin)
+  }
+  if (i is FI.BrIf) {
+    if (i.cond.w != 0) { if (i.cond.v != 0) { out.push(FI.Br(i.label.share())) }; return }
+    this.addFact(i.cond,false,b"loop")
+  }
+  var ids = Buf<U64>()
+  mfWritesI(i,ids)
+  this.forget(ids)
+  out.push(i.share())
+}
+
+partial fun mfKey(keys: &Buf<U128>,v: U128): Bool {
+  for (j in 0u64 until keys.len) { if (keys[j] == v) { return true } }
+  false
+}
+partial fun mfDefaultRange(keys: &Buf<U128>,r: LRange): LRange {
+  var lo = r.lo
+  var hi = r.hi
+  for (j in 0u64 until keys.len) {
+    if (!mfKey(keys,lo)) { break }
+    if (lo == lmask(128)) { return r }
+    lo = lo+1
+  }
+  for (j in 0u64 until keys.len) {
+    if (!mfKey(keys,hi)) { break }
+    if (hi == 0) { hi = 1; break }
+    hi = hi-1
+  }
+  if (lo <= hi && hi <= r.hi) LRange(lo,hi) else r
+}
+partial fun mfFoldSwitch(bs: &mut Buf<Buf<FI>>,s: &mut MfOptFacts,log: &mut MfFoldLog,name: &Bytes,
+  c: FOp,w: U64,arms: &Buf<FArm>,fallback: U64,out: &mut Buf<FI>) {
+  if (c.w != 0) {
+    val id = mfPick(arms,fallback,c.v)
+    val xs = mfFoldBody(bs,id,s,log,name)
+    out.append(xs)
+    return
+  }
+  val r = s.range(w,c)
+  var keys = Buf<U128>()
+  var ids = Buf<U64>()
+  var dest = Buf<FArm>()
+  for (j in 0u64 until arms.len) {
+    var arm = s.share()
+    arm.inArm = true
+    val ks = arms[j].keys.share()
+    keys.append(ks)
+    if (ks.len != 0) {
+      var lo = ks[0]
+      var hi = ks[0]
+      for (k in 1u64 until ks.len) { lo = lmin(lo,ks[k]); hi = lmax(hi,ks[k]) }
+      lo = lmax(lo,r.lo)
+      hi = lmin(hi,r.hi)
+      if (lo <= hi) { arm.ranges[c.v.truncU64()] = LRange(lo,hi) }
+    }
+    ids.append(mfAccess(bs,arms[j].body,true))
+    val xs = mfFoldBody(bs,arms[j].body,arm,log,name)
+    dest.push(FArm(ks,mfBody(bs,xs)))
+  }
+  var d = s.share()
+  d.inArm = true
+  d.ranges[c.v.truncU64()] = mfDefaultRange(keys,r)
+  ids.append(mfAccess(bs,fallback,true))
+  val xs = mfFoldBody(bs,fallback,d,log,name)
+  out.push(FI.Switch(c,w,dest,mfBody(bs,xs)))
+  s.forget(ids)
+}
+partial fun mfFoldIte(bs: &mut Buf<Buf<FI>>,s: &mut MfOptFacts,log: &mut MfFoldLog,name: &Bytes,
+  c0: FOp,yes: U64,no: U64,out: &mut Buf<FI>) {
+  val c = s.map.resolve(c0)
+  if (c.w != 0) {
+    if (mfTrapArm(bs,yes,no)) {
+      val t = bs[yes][0].share()
+      if (t is FI.Trap) {
+        if (c.v == 0) {
+          val why = if (c0.w == 0 && s.why[c0.v.truncU64()].len != 0) s.why[c0.v.truncU64()].share() else b"range"
+          log.log.push(MfElision(lcopy(name),t.reason,why))
+        } else if (!s.inArm) { log.always.push(t.site) }
+      }
+    }
+    val xs = mfFoldBody(bs,if (c.v == 0) no else yes,s,log,name)
+    out.append(xs)
+    return
+  }
+  var st = s.share()
+  st.inArm = true
+  st.addFact(c,true,b"branch")
+  val t = mfFoldBody(bs,yes,st,log,name)
+  val tid = mfBody(bs,t)
+  var se = s.share()
+  se.inArm = true
+  se.addFact(c,false,b"branch")
+  val e = mfFoldBody(bs,no,se,log,name)
+  val eid = mfBody(bs,e)
+  out.push(FI.Ite(c,tid,eid))
+  val other = mfAccess(bs,no,true)
+  var ids = mfAccess(bs,yes,true)
+  ids.append(other)
+  s.forget(ids)
+  if (mfEnds(bs,tid)) { s.refine(c,false); s.fs = se.fs.share() }
+  else if (mfEnds(bs,eid)) { s.refine(c,true); st.fs.kill(other); s.fs = st.fs.share() }
+}
+partial fun mfFoldBody(bs: &mut Buf<Buf<FI>>,id: U64,s: &mut MfOptFacts,log: &mut MfFoldLog,name: &Bytes): Buf<FI> {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Ite) { mfFoldIte(bs,s,log,name,i.cond,i.yes,i.no,out) }
+    else if (i is FI.Switch) {
+      val c = s.map.resolve(i.cond)
+      mfFoldSwitch(bs,s,log,name,c,i.w,i.arms,i.fallback,out)
+    } else if (i is FI.Block || i is FI.Loop) {
+      val ids = mfChildren(i)
+      val ws = mfAccess(bs,ids[0],true)
+      if (i is FI.Loop) { s.forget(ws) }
+      var inner = s.share()
+      val body = mfFoldBody(bs,ids[0],inner,log,name)
+      out.push(mfRebuild(i,mfOne(mfBody(bs,body))))
+      if (i is FI.Block) { s.forget(ws) }
+    } else {
+      val here = s.map.apply(i)
+      s.leaf(i,here,out)
+    }
+  }
+  out
+}
+partial fun mfFoldFunc(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,wasm: Bool,useFacts: Bool,log: &mut MfFoldLog) {
+  var s = mfOptFacts(f,wasm,useFacts)
+  val xs = mfFoldBody(bs,f.body,s,log,f.name)
+  f.body = mfBody(bs,xs)
+}

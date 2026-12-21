@@ -1,0 +1,210 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfSetOp(a: &Bytes,b: &Bytes,k: U8): Bytes {
+  var out = Buf<U8>.zeros(a.len)
+  for (j in 0u64 until a.len) {
+    out[j] = if (k == 0) a[j] | b[j] else if (k == 1) a[j] & b[j] else a[j] & (1u8-b[j])
+  }
+  out
+}
+partial fun mfUnion(a: &Bytes,b: &Bytes): Bytes = mfSetOp(a,b,0)
+partial fun mfInter(a: &Bytes,b: &Bytes): Bytes = mfSetOp(a,b,1)
+partial fun mfMinus(a: &Bytes,b: &Bytes): Bytes = mfSetOp(a,b,2)
+partial fun mfEmptySet(a: &Bytes): Bool {
+  for (j in 0u64 until a.len) { if (a[j] == 1) { return false } }
+  true
+}
+partial fun MfShadowCx.clobbers(&this,bs: &Buf<Buf<FI>>,id: U64,reads: Bool): Bytes {
+  var out = Buf<U8>.zeros(this.cells.len)
+  val ps = mfAll(bs,id)
+  for (j in 0u64 until ps.len) {
+    val e = this.eff(bs[ps[j].id][ps[j].index])
+    if (reads) { if (e.read != 0) { out[e.read-1] = 1 } }
+    else { for (k in 0u64 until e.stale.len) { out[e.stale[k]] = 1 } }
+  }
+  out
+}
+data MfWanted(val yes: Bytes,val fuel: U64)
+partial fun MfShadowCx.wanted(&this,bs: &Buf<Buf<FI>>,id: U64,start: U64,initial: Bytes,s: &mut MfWanted): Bytes {
+  var und = initial
+  for (j in start until bs[id].len) {
+    if (s.fuel == 0 || mfEmptySet(und)) { return und }
+    s.fuel = s.fuel-1
+    val i = bs[id][j].share()
+    if (i is FI.Block) { und = this.wanted(bs,i.body,0,und,s) }
+    else if (i is FI.Loop) { und = this.wanted(bs,i.body,0,und,s) }
+    else if (i is FI.Ite) {
+      val a = this.wanted(bs,i.yes,0,und.share(),s)
+      val b = this.wanted(bs,i.no,0,und,s)
+      und = mfMinus(mfUnion(a,b),s.yes)
+    } else if (i is FI.Switch) {
+      var u = this.wanted(bs,i.fallback,0,und.share(),s)
+      for (k in 0u64 until i.arms.len) {
+        val v = this.wanted(bs,i.arms[k].body,0,und.share(),s)
+        u = mfUnion(u,v)
+      }
+      und = mfMinus(u,s.yes)
+    } else if (i is FI.Ret || i is FI.Trap) { return Buf<U8>.zeros(this.cells.len) }
+    else if (i is FI.Br) { return und }
+    else {
+      val e = this.eff(i)
+      if (e.read != 0 && und[e.read-1] != 0) { s.yes[e.read-1] = 1; und[e.read-1] = 0 }
+      if (e.set != 0) { und[e.set-1] = 0 }
+      for (k in 0u64 until e.stale.len) { und[e.stale[k]] = 0 }
+    }
+  }
+  und
+}
+partial fun MfShadowCx.want(&this,bs: &Buf<Buf<FI>>,id: U64,start: U64,cand: Bytes): Bytes {
+  var s = MfWanted(Buf<U8>.zeros(this.cells.len),400)
+  this.wanted(bs,id,start,cand,s)
+  s.yes.share()
+}
+data MfShadowHead(val label: Bytes,val slot: U64)
+data MfShEnd(val live: Bool,val stale: Bytes)
+data MfShLabel(val label: Bytes,val loop: Bool,val need: Bytes,val exits: MfShEnd)
+data MfShSt(val labels: Buf<MfShLabel>,val heads: Buf<MfShadowHead>,val all: Bytes)
+partial fun MfShSt.enter(&mut this,label: &Bytes,loop: Bool,need: &Bytes) {
+  val e = MfShEnd(false,Buf<U8>.zeros(need.len))
+  this.labels.push(MfShLabel(lcopy(label),loop,lcopy(need),e))
+}
+partial fun MfShSt.find(&this,label: &Bytes): U64 {
+  var k = this.labels.len
+  while (k > 0) {
+    if (feq(this.labels[k-1].label,label)) { return k }
+    k = k-1
+  }
+  0u64
+}
+partial fun MfShadowCx.reloads(&this,slots: &Bytes,out: &mut Buf<FI>) {
+  for (k in 0u64 until slots.len) {
+    if (slots[k] == 1) {
+      val c = this.cells[k]
+      out.push(FI.Load(c.slot,c.w,mfAddr(lloc(c.buf),c.off)))
+    }
+  }
+}
+partial fun MfShadowCx.branch(&this,bs: &mut Buf<Buf<FI>>,st: &mut MfShSt,id: U64,start: U64,
+  i: &FI,cur: &Bytes,out: &mut Buf<FI>): MfShEnd {
+  var ids = mfChildren(i)
+  var ends = Buf<MfShEnd>()
+  var some = Buf<U8>.zeros(cur.len)
+  var every = st.all.share()
+  var live = false
+  for (k in 0u64 until ids.len) {
+    var e = MfShEnd(true,lcopy(cur))
+    ids[k] = this.walk(bs,st,ids[k],e)
+    if (e.live) {
+      live = true
+      some = mfUnion(some,e.stale)
+      every = mfInter(every,e.stale)
+    }
+    ends.push(e)
+  }
+  val want = this.want(bs,id,start,mfMinus(some,every))
+  for (k in 0u64 until ids.len) {
+    if (ends[k].live) { this.reloads(mfInter(ends[k].stale,want),bs[ids[k]]) }
+  }
+  out.push(mfRebuild(i,ids))
+  MfShEnd(live,mfMinus(some,want))
+}
+partial fun MfShadowCx.walk(&this,bs: &mut Buf<Buf<FI>>,st: &mut MfShSt,id: U64,end: &mut MfShEnd): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    var cur = if (end.live) end.stale.share() else st.all.share()
+    if (i is FI.Block) {
+      val ghost = mfGhost(i)
+      if (ghost) {
+        val reads = this.clobbers(bs,i.body,true)
+        this.reloads(mfInter(cur,reads),out)
+        cur = mfMinus(cur,reads)
+      }
+      val cand = if (ghost) Buf<U8>.zeros(cur.len) else mfUnion(cur,this.clobbers(bs,i.body,false))
+      val want = this.want(bs,id,j+1,cand)
+      val k = st.labels.len
+      st.enter(i.label,false,want)
+      var e = MfShEnd(true,cur)
+      val b = this.walk(bs,st,i.body,e)
+      val exits = st.labels[k].exits.share()
+      st.labels.truncate(k)
+      if (e.live) {
+        this.reloads(mfInter(e.stale,want),bs[b])
+        e.stale = mfMinus(e.stale,want)
+      }
+      out.push(FI.Block(i.label.share(),b))
+      if (e.live && exits.live) { e.stale = mfUnion(e.stale,exits.stale) }
+      end = if (e.live) e else exits
+    } else if (i is FI.Loop) {
+      val cand = mfUnion(cur,this.clobbers(bs,i.body,false))
+      val want = this.want(bs,i.body,0,cand.share())
+      val head = mfUnion(want,mfMinus(st.all,cand))
+      this.reloads(mfInter(cur,head),out)
+      val k = st.labels.len
+      st.enter(i.label,true,head)
+      for (h in 0u64 until head.len) {
+        if (head[h] == 1) { st.heads.push(MfShadowHead(i.label.share(),this.cells[h].slot)) }
+      }
+      end = MfShEnd(true,mfMinus(st.all,head))
+      val b = this.walk(bs,st,i.body,end)
+      st.labels.truncate(k)
+      out.push(FI.Loop(i.label.share(),b))
+    } else if (i is FI.Ite || i is FI.Switch) {
+      end = this.branch(bs,st,id,j+1,i,cur,out)
+    } else if (i is FI.Br || i is FI.BrIf) {
+      val unconditional = i is FI.Br
+      var label = Bytes()
+      if (i is FI.Br) { label = i.label.share() }
+      if (i is FI.BrIf) { label = i.label.share() }
+      val k = st.find(label)
+      if (k != 0) {
+        val l = st.labels[k-1].share()
+        if (unconditional || l.loop) {
+          this.reloads(mfInter(cur,l.need),out)
+          cur = mfMinus(cur,l.need)
+          if (end.live) { end.stale = cur.share() }
+        }
+        if (end.live && (unconditional || !l.loop)) { st.labels[k-1].exits = MfShEnd(true,mfUnion(l.exits.stale,cur)) }
+      }
+      out.push(i.share())
+      if (unconditional) { end.live = false }
+    } else if (i is FI.Ret || i is FI.Trap) {
+      out.push(i.share())
+      end.live = false
+    } else {
+      val e = this.eff(i)
+      if (i is FI.Load && e.read != 0) {
+        val c = this.cells[e.read-1]
+        if (cur[e.read-1] == 1) {
+          out.push(FI.Load(c.slot,c.w,mfAddr(lloc(c.buf),c.off)))
+          cur[e.read-1] = 0
+        }
+        out.push(FI.Mov(i.d,lloc(c.slot)))
+      } else {
+        out.push(i.share())
+        if (e.set != 0) {
+          out.push(FI.Mov(this.cells[e.set-1].slot,e.value))
+          cur[e.set-1] = 0
+        }
+        for (k in 0u64 until e.stale.len) { cur[e.stale[k]] = 1 }
+      }
+      if (end.live) { end.stale = cur }
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun mfShadowCert(ps: &MfParamSets,bs: &mut Buf<Buf<FI>>,f: &mut FFunc,
+  cert: &mut Buf<MfScalarCell>): Buf<MfShadowHead> {
+  val cx = mfShadowCells(ps,bs,f)
+  if (cx.cells.len == 0) { return Buf<MfShadowHead>() }
+  cert.append(cx.cells)
+  var all = Bytes()
+  for (j in 0u64 until cx.cells.len) { all.push(1) }
+  var st = MfShSt(Buf<MfShLabel>(),Buf<MfShadowHead>(),all.share())
+  var end = MfShEnd(true,all)
+  f.body = cx.walk(bs,st,f.body,end)
+  st.heads.share()
+}

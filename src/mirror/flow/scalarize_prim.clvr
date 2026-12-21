@@ -1,0 +1,181 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfScalarize.reduce(&mut this,p: &LPrim,l: U64,n: U64,xs: &Buf<Buf<FOp>>): FOp {
+  var lanes = Buf<FOp>()
+  for (j in 0u64 until n) {
+    val x = mfLane(xs,0,j)
+    if (p.sub(b"all")) { lanes.push(this.bin(14,l,x,FOp(l,0))) }
+    else if (p.sub(b"mask")) {
+      val top = this.bin(10,l,x,mfLaneImm(l,l-1))
+      val z = if (l == 64) top else this.z(l,64,top)
+      lanes.push(if (j == 0) z else this.bin(9,64,z,mfLaneImm(64,j)))
+    } else { lanes.push(x) }
+  }
+  var r = if (n == 0) FOp(l,0) else lanes[0]
+  for (j in 1u64 until n) {
+    val x = lanes[j]
+    if (p.sub(b"all")) { r = this.bin(6,1,r,x) }
+    else if (p.sub(b"max") || p.sub(b"min")) {
+      val c = if (p.sub(b"max")) this.bin(15,l,r,x) else this.bin(15,l,x,r)
+      r = this.sel(l,c,x,r)
+    } else { r = this.bin(7,if (p.sub(b"mask")) 64u64 else l,r,x) }
+  }
+  if (p.sub(b"any")) this.bin(14,l,r,FOp(l,0)) else r
+}
+partial fun MfScalarize.pop(&mut this,l: U64,a: FOp): FOp {
+  val one = lmask(l)/255
+  val sh = this.bin(10,l,a,FOp(l,1))
+  val odd = this.bin(6,l,sh,FOp(l,one*85))
+  val x = this.bin(1,l,a,odd)
+  val lo = this.bin(6,l,x,FOp(l,one*51))
+  val y = this.bin(10,l,x,FOp(l,2))
+  val hi = this.bin(6,l,y,FOp(l,one*51))
+  val sum = this.bin(0,l,lo,hi)
+  val z = this.bin(10,l,sum,FOp(l,4))
+  val v = this.bin(0,l,sum,z)
+  val t = this.bin(6,l,v,FOp(l,one*15))
+  if (l == 8) { return t }
+  val r = this.bin(2,l,t,FOp(l,one))
+  this.bin(10,l,r,mfLaneImm(l,l-8))
+}
+partial fun MfScalarize.laneOp(&mut this,p: &LPrim,xs: &Buf<Buf<FOp>>,j: U64): FOp {
+  val l = p.num(0)
+  val n = p.num(1)
+  val k = p.num(2)
+  val a = mfLane(xs,0,j)
+  val b = mfLane(xs,1,j)
+  val c = mfLane(xs,2,j)
+  if (p.op(b"cons")) { return mfLane(xs,j,0) }
+  if (p.op(b"splat")) { return mfLane(xs,0,0) }
+  if (p.op(b"bin")) { return this.vecBin(p,l,a,b) }
+  if (p.op(b"mulLane")) {
+    val x = mfLane(xs,1,k)
+    if (p.flag(0)) { return this.mulHiDbl(true,l,a,x) }
+    return this.bin(2,l,a,x)
+  }
+  if (p.op(b"mulAcc")) {
+    val v = this.bin(2,l,b,if (p.nums.len > 2) mfLane(xs,2,k) else c)
+    return this.bin(if (p.flag(0)) 1u8 else 0u8,l,a,v)
+  }
+  if (p.op(b"not")) { return this.inv(l,a) }
+  if (p.op(b"shift")) {
+    if (p.sub(b"sar")) {
+      if (k == 0) { return a }
+      val sign = this.bin(10,l,a,mfLaneImm(l,l-1))
+      val mask = this.bin(1,l,FOp(l,0),sign)
+      val hi = this.bin(9,l,mask,mfLaneImm(l,l-k))
+      val lo = this.bin(10,l,a,mfLaneImm(l,k))
+      return this.bin(7,l,lo,hi)
+    }
+    val op = if (p.sub(b"shl")) 9u8 else if (p.sub(b"shr")) 10u8 else if (p.sub(b"rotl")) 11u8 else 12u8
+    return this.bin(op,l,a,mfLaneImm(l,k))
+  }
+  if (p.op(b"mulWide") || p.op(b"mulWideS")) {
+    val w = mfDbl(l)
+    val signed = p.op(b"mulWideS")
+    val acc = signed && p.flag(0)
+    val offset = if (acc) 1u64 else 0u64
+    val i = if (p.flag(if (signed) 1u64 else 0u64)) n/2+j else j
+    val x = mfLane(xs,offset,i)
+    val y = mfLane(xs,offset+1,i)
+    val vx = if (signed) this.sx(l,w,x) else this.z(l,w,x)
+    val vy = if (signed) this.sx(l,w,y) else this.z(l,w,y)
+    val prod = this.bin(2,w,vx,vy)
+    if (acc) { return this.bin(0,w,a,prod) }
+    return prod
+  }
+  if (p.op(b"withLane")) { return if (j == k) mfLane(xs,1,0) else a }
+  if (p.op(b"shuffle") || p.op(b"shuffle2")) {
+    val idx = p.num(j+2)
+    if (p.op(b"shuffle2") && idx >= n) { return mfLane(xs,1,idx-n) }
+    return mfLane(xs,0,idx)
+  }
+  if (p.op(b"cast")) { return this.castLane(l,k,j,xs) }
+  if (p.op(b"eor3")) {
+    val x = this.bin(8,64,a,b)
+    return this.bin(8,64,x,c)
+  }
+  if (p.op(b"rax1")) {
+    val x = this.bin(11,64,b,lword(1))
+    return this.bin(8,64,a,x)
+  }
+  if (p.op(b"xar")) {
+    val x = this.bin(8,64,a,b)
+    return this.bin(12,64,x,mfLaneImm(64,n%64))
+  }
+  if (p.op(b"bcax")) {
+    val nc = this.inv(64,c)
+    val x = this.bin(6,64,b,nc)
+    return this.bin(8,64,a,x)
+  }
+  if (p.op(b"interleave4")) { return mfLane(xs,j%4,j/4) }
+  if (p.op(b"interleave3")) { return mfLane(xs,j%3,j/3) }
+  if (p.op(b"popcount")) { return this.pop(l,a) }
+  if (p.op(b"concat")) { return if (j < n) a else mfLane(xs,1,j-n) }
+  if (p.op(b"half")) { return if (p.flag(0)) mfLane(xs,0,n/2+j) else a }
+  if (p.op(b"blend")) {
+    val nm = this.inv(l,a)
+    val x = this.bin(6,l,a,b)
+    val y = this.bin(6,l,nm,c)
+    return this.bin(7,l,x,y)
+  }
+  this.error = b"Scalarize: unknown vector primitive"
+  FOp(8,0)
+}
+partial fun MfScalarize.prim(&mut this,ds: &Buf<U64>,p: &LPrim,args: &Buf<FOp>) {
+  val xs = this.readArgs(ds,args)
+  val l = p.num(0)
+  val n = p.num(1)
+  if (ds.len == 0) { this.error = b"Scalarize: primitive without a result"; return }
+  val d = ds[0]
+  val out = this.flatIds(mfOne(d))
+  if (p.op(b"cons") && l == 8 && ds.len == 1 && args.len == n && mfHas(this.temps,d)) {
+    var vals = Bytes()
+    for (q in 0u64 until n) { if (args[q].w != 0) { vals.push(args[q].v.truncU8()) } }
+    if (vals.len == n) { this.consts[d] = vals }
+  }
+  if (p.op(b"lane")) { this.out.push(FI.Mov(d,mfLane(xs,0,p.num(2)))); return }
+  if (p.op(b"deinterleave3") || p.op(b"deinterleave4")) {
+    val r = if (p.op(b"deinterleave3")) 3u64 else 4u64
+    for (k in 0u64 until ds.len) {
+      val ls = this.flatIds(mfOne(ds[k]))
+      if (ls.len < 16) { this.error = b"Scalarize: deinterleave: no result lane"; return }
+      for (j in 0u64 until 16u64) { this.out.push(FI.Mov(ls[j],mfLane(xs,0,r*j+k))) }
+    }
+    return
+  }
+  if (p.op(b"reduce")) {
+    val v = this.reduce(p,l,n,xs)
+    this.out.push(FI.Mov(d,v))
+    return
+  }
+  if (p.op(b"maskBits")) {
+    var acc = lword(0)
+    for (j in 0u64 until l) {
+      val x = this.bin(10,8,mfLane(xs,0,j),mfLaneImm(8,j%8))
+      val bit = this.bin(6,8,x,FOp(8,1))
+      val z = this.z(8,64,bit)
+      val sh = if (j == 0) z else this.bin(9,64,z,mfLaneImm(64,j))
+      acc = this.bin(7,64,acc,sh)
+    }
+    this.out.push(FI.Mov(d,acc))
+    return
+  }
+  if (p.op(b"compress") || p.op(b"compressWide")) {
+    if (ds.len < 2) { this.error = b"Scalarize: compress without a count"; return }
+    this.compress(p.op(b"compressWide"),l,if (p.op(b"compressWide")) n else l,xs,out,ds[1])
+    return
+  }
+  if (p.op(b"lookup")) { this.lookup(l,n,args,xs,out); return }
+  if (p.op(b"tbl16")) {
+    val vs = this.tbl16(xs)
+    for (j in 0u64 until vs.len) { this.setLane(out,j,vs[j]) }
+    return
+  }
+  for (j in 0u64 until out.len) {
+    val v = this.laneOp(p,xs,j)
+    this.setLane(out,j,v)
+  }
+}

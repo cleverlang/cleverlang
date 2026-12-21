@@ -1,0 +1,91 @@
+package cleverc
+
+import self.flow.*
+
+// Flow.Sig decoded from the constructor spelling stored by Serial.
+data MfSig(val params: Buf<FTy>,val results: Buf<FTy>)
+partial fun mfSig(p: FTy,n: U64,r: FTy,k: U64): MfSig {
+  var ps = Buf<FTy>()
+  var rs = Buf<FTy>()
+  for (j in 0u64 until n) { ps.push(p) }
+  for (j in 0u64 until k) { rs.push(r) }
+  MfSig(ps,rs)
+}
+partial fun mfPrimSig(p: &LPrim): MfSig {
+  val w = p.num(0)
+  val n = p.num(1)
+  val x = mfBv(w)
+  val y = mfBv(64)
+  val bit = mfBv(1)
+  val v = FTy(w,n)
+  if (p.words.len < 2) { return mfSig(bit,0,bit,0) }
+  if (feq(p.words[0],b"float")) {
+    if (p.op(b"cmp")) { return mfSig(x,2,bit,1) }
+    if (p.op(b"toIntOk")) { return mfSig(x,1,bit,1) }
+    if (p.op(b"cvt") || p.op(b"ofInt") || p.op(b"toInt")) { return mfSig(x,1,mfBv(n),1) }
+    if (p.op(b"fma")) { return mfSig(x,3,x,1) }
+    if (p.op(b"add") || p.op(b"sub") || p.op(b"mul") || p.op(b"div")) { return mfSig(x,2,x,1) }
+    return mfSig(x,1,x,1)
+  }
+  if (feq(p.words[0],b"ct") || feq(p.words[0],b"scalar")) {
+    if (p.op(b"addCarry") || p.op(b"subBorrow")) {
+      var s = mfSig(x,2,x,1)
+      s.params.push(bit)
+      s.results.push(bit)
+      return s
+    }
+    if (p.op(b"limb")) {
+      val carry = p.sub(b"add256c") || p.sub(b"sub256b")
+      val size = if (carry || p.sub(b"mul256")) 8u64 else if (p.sub(b"sqr256")) 4u64
+        else if (p.sub(b"sqrNModPM256")) 6u64 else if (p.sub(b"halfModPM256") || p.sub(b"sqrModPM256")) 5u64 else 9u64
+      val count = if (carry || p.sub(b"mulAdd4x1")) 5u64 else if (p.sub(b"mul256") || p.sub(b"sqr256")) 8u64 else 4u64
+      return mfSig(y,size,y,count)
+    }
+    if (p.op(b"ctBool")) { return mfSig(bit,1,y,1) }
+    if (p.op(b"expect")) { return mfSig(bit,1,bit,1) }
+    if (p.op(b"select") || p.op(b"ctSelect")) {
+      var s = mfSig(v,3,v,1)
+      s.params[0] = if (p.op(b"select")) bit else y
+      return s
+    }
+    return mfSig(v,1,v,1)
+  }
+  if (p.op(b"cons")) { return mfSig(x,n,v,1) }
+  if (p.op(b"splat")) { return mfSig(x,1,v,1) }
+  if (p.op(b"bin") || p.op(b"mulLane") || p.op(b"shuffle2")) { return mfSig(v,2,v,1) }
+  if (p.op(b"mulAcc") || p.op(b"blend")) { return mfSig(v,3,v,1) }
+  if (p.op(b"mulWide") || p.op(b"mulWideS")) {
+    val wide = FTy(w*2,n/2)
+    if (p.op(b"mulWideS") && p.flag(0)) {
+      var s = mfSig(v,3,wide,1)
+      s.params[0] = wide
+      return s
+    }
+    return mfSig(v,2,wide,1)
+  }
+  if (p.op(b"lane")) { return mfSig(v,1,x,1) }
+  if (p.op(b"withLane")) { var s = mfSig(v,1,v,1); s.params.push(x); return s }
+  if (p.op(b"cast")) { return mfSig(v,1,FTy(p.num(2),p.num(3)),1) }
+  if (p.op(b"eor3") || p.op(b"bcax")) { return mfSig(FTy(64,w),3,FTy(64,w),1) }
+  if (p.op(b"rax1") || p.op(b"xar")) { return mfSig(FTy(64,w),2,FTy(64,w),1) }
+  if (p.op(b"lookup")) { var s = mfSig(FTy(8,w),1,FTy(8,n),1); s.params.push(FTy(8,n)); return s }
+  if (p.op(b"tbl16")) { return mfSig(FTy(8,16),2,FTy(8,16),1) }
+  if (p.op(b"interleave3")) { return mfSig(FTy(8,16),3,FTy(8,48),1) }
+  if (p.op(b"interleave4")) { return mfSig(FTy(8,16),4,FTy(8,64),1) }
+  if (p.op(b"deinterleave3")) { return mfSig(FTy(8,48),1,FTy(8,16),3) }
+  if (p.op(b"deinterleave4")) { return mfSig(FTy(8,64),1,FTy(8,16),4) }
+  if (p.op(b"reduce")) {
+    return mfSig(v,1,if (p.sub(b"any") || p.sub(b"all")) bit else if (p.sub(b"mask")) y else x,1)
+  }
+  if (p.op(b"concat")) { return mfSig(v,2,FTy(w,n*2),1) }
+  if (p.op(b"half")) { return mfSig(v,1,FTy(w,n/2),1) }
+  if (p.op(b"compress") || p.op(b"compressWide")) {
+    val t = if (p.op(b"compress")) FTy(8,w) else v
+    var s = mfSig(t,1,t,1)
+    s.params.push(y)
+    s.results.push(y)
+    return s
+  }
+  if (p.op(b"maskBits")) { return mfSig(FTy(8,w),1,y,1) }
+  mfSig(v,1,v,1)
+}

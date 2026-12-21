@@ -1,0 +1,76 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfDead(i: &FI,live: &Buf<U8>): Bool {
+  if (i is FI.Bin) { return live[i.d] == 0 }
+  if (i is FI.Not) { return live[i.d] == 0 }
+  if (i is FI.Zext) { return live[i.d] == 0 }
+  if (i is FI.Trunc) { return live[i.d] == 0 }
+  if (i is FI.Sext) { return live[i.d] == 0 }
+  if (i is FI.Mov) { return live[i.d] == 0 }
+  if (i is FI.Select) { return live[i.d] == 0 }
+  if (i is FI.Addr) { return live[i.d] == 0 }
+  if (i is FI.DataAddr) { return live[i.d] == 0 }
+  if (i is FI.Prim) {
+    for (j in 0u64 until i.ds.len) { if (live[i.ds[j]] != 0) { return false } }
+    return true
+  }
+  false
+}
+partial fun mfGhost(i: &FI): Bool {
+  if (i is FI.Block) { return lcontains(i.label,b"ghost$") }
+  false
+}
+partial fun mfPruneBody(bs: &mut Buf<Buf<FI>>,id: U64,live: &Buf<U8>,strip: Bool): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  var changed = false
+  for (j in 0u64 until xs.len) {
+    if (if (strip) mfGhost(xs[j]) else mfDead(xs[j],live)) { changed = true }
+    else {
+      var ids = mfChildren(xs[j])
+      for (k in 0u64 until ids.len) {
+        val child = mfPruneBody(bs,ids[k],live,strip)
+        if (child != ids[k]) { changed = true }
+        ids[k] = child
+      }
+      out.push(mfRebuild(xs[j],ids))
+    }
+  }
+  if (changed) mfBody(bs,out) else id
+}
+partial fun mfPrune(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  val n = mfNext(f)
+  for (j in 0u64 until 8u64) {
+    val ids = mfAccess(bs,f.body,false)
+    var live = Buf<U8>.zeros(n)
+    for (k in 0u64 until ids.len) { live[ids[k]] = 1 }
+    val b = mfPruneBody(bs,f.body,live,false)
+    if (b == f.body) { break }
+    f.body = b
+  }
+}
+partial fun mfCleanup(m: &mut FModule): Bytes = mfCleanupTarget(m,MfValidation(0,true,false))
+partial fun mfCleanupTarget(m: &mut FModule,cfg: MfValidation): Bytes {
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+    mfFoldFunc(m.bodies,f,false,true,log)
+    mfPrune(m.bodies,f)
+    m.funcs[j] = f
+  }
+  mfCompact(m)
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  mfValidateTarget(m,cfg)
+}
+partial fun mfTrapSites(bs: &Buf<Buf<FI>>,id: U64): Bytes {
+  var reasons = Bytes()
+  val ps = mfAll(bs,id)
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Trap) { reasons.push(i.reason) }
+  }
+  reasons
+}

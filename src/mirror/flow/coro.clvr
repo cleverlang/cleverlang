@@ -1,0 +1,216 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfCoroEntry(bs: &mut Buf<Buf<FI>>,f: &FFunc,seed: U64,fid: U64,out: &mut Buf<FFunc>) {
+  val base = mfNext(f)
+  val s = base+1
+  val fr = base+2
+  val id = base+3
+  var seeded = mfFunc(ll2(f.name,b"$seeded"))
+  seeded.params = mfOne(base)
+  seeded.params.append(f.params)
+  seeded.results = f.results.share()
+  seeded.aliased = f.aliased.share()
+  seeded.locals = mfCoroParams(f)
+  seeded.locals.push(FLocal(base,b"seed",mfBv(64),false,0))
+  seeded.locals.push(FLocal(s,b"sched",mfPtr(),false,0))
+  seeded.locals.push(FLocal(fr,b"frame",mfPtr(),false,0))
+  seeded.locals.push(FLocal(id,b"root",mfBv(64),false,0))
+  var seq = mfInst(FI.Direct(mfOne(s),b"clv$sched$new",mfArg(lloc(base))))
+  seq.push(FI.Direct(mfOne(fr),ll2(f.name,b"$body$new"),mfLocals(f.params)))
+  seq.push(FI.Direct(mfOne(id),b"clv$sched$add",mfArgs4(lloc(s),lloc(fr),lword(fid.toU128()),lword(0))))
+  seq.push(FI.Direct(Buf<U64>(),b"clv$sched$run",mfArg(lloc(s))))
+  var wrapper = f.share()
+  wrapper.locals = mfCoroParams(f)
+  var ds = Buf<U64>()
+  var args = mfArg(lword(seed.toU128()))
+  args.append(mfLocals(f.params))
+  var results = Buf<FOp>()
+  for (j in 0u64 until f.results.len) {
+    val r = base+4+j
+    seeded.locals.push(FLocal(r,b"result",f.results[j],false,0))
+    seq.push(mfCoroLoad(r,f.results[j],mfAddr(lloc(fr),16)))
+    results.push(lloc(r))
+    wrapper.locals.push(FLocal(base+j,b"result",f.results[j],false,0))
+    ds.push(base+j)
+  }
+  seq.push(FI.Hfree(lloc(fr)))
+  seq.push(FI.Direct(Buf<U64>(),b"clv$sched$free",mfArg(lloc(s))))
+  seq.push(FI.Ret(results))
+  seeded.body = mfBody(bs,seq)
+  var w = mfInst(FI.Direct(ds.share(),seeded.name.share(),args))
+  w.push(FI.Ret(mfLocals(ds)))
+  wrapper.body = mfBody(bs,w)
+  out.push(seeded)
+  out.push(wrapper)
+}
+partial fun mfActorStep(bs: &mut Buf<Buf<FI>>,fs: &Buf<FFunc>,ns: &FlowIndex,a: &MfActor): FFunc {
+  var b = mfBuilder()
+  val blk = b.param(b"actor",0)
+  val s = b.param(b"sched",0)
+  val cnt = b.param(b"count",64)
+  val empty = b.param(b"empty",1)
+  val msg = b.param(b"msg",0)
+  val more = b.param(b"more",1)
+  val nx = b.param(b"next",0)
+  val c1 = b.param(b"count1",64)
+  val mid = b.param(b"member",64)
+  b.code.push(mfLock(1,true))
+  b.code.push(FI.Load(2,64,mfAddr(blk,16)))
+  b.code.push(FI.Bin(3,13,64,cnt,lword(0)))
+  var wait = mfInst(FI.Direct(Buf<U64>(),b"clv$sched$waitptr",mfArgs(s,blk)))
+  wait.push(mfLock(1,false))
+  wait.push(FI.Ret(mfArg(lword(2))))
+  b.ite(bs,empty,wait,Buf<FI>())
+  b.code.push(FI.Load(4,64,mfAddr(blk,0)))
+  b.code.push(FI.Bin(5,17,64,cnt,lword(1)))
+  var adv = mfInst(FI.Load(6,64,mfAddr(msg,0)))
+  adv.push(FI.Store(64,mfAddr(blk,0),nx))
+  b.ite(bs,more,adv,Buf<FI>())
+  b.code.push(FI.Bin(7,1,64,cnt,lword(1)))
+  b.st(blk,16,c1)
+  b.code.push(mfLock(1,false))
+  b.code.push(FI.Load(8,64,mfAddr(msg,8)))
+  for (j in 0u64 until a.members.len) {
+    val name = ll3(a.name,b"$",a.members[j])
+    val f = fs[ns.find(name)-1].share()
+    val lay = a.layouts[j].share()
+    var arm = Buf<FI>()
+    var args = Buf<FOp>()
+    for (q in 0u64 until a.offsets.len) {
+      val p = b.fresh(mfPtr(),b"field",false)
+      arm.push(FI.Addr(p,mfAddr(blk,32+a.offsets[q])))
+      args.push(lloc(p))
+    }
+    for (q in 0u64 until lay.offsets.len) {
+      val ty = mfType(f,f.params[q+a.offsets.len])
+      val v = b.fresh(ty,b"arg",false)
+      arm.push(mfCoroLoad(v,ty,mfAddr(msg,lay.offsets[q])))
+      args.push(lloc(v))
+    }
+    var rs = Buf<U64>()
+    for (q in 0u64 until f.results.len) { rs.push(b.fresh(f.results[q],b"result",false)) }
+    arm.push(FI.Direct(rs.share(),name,args))
+    if (j < a.resultEsz.len && a.resultEsz[j] != 0 && rs.len == 1) {
+      val u = b.fresh(mfPtr(),b"unique",false)
+      arm.push(FI.Direct(mfOne(u),b"clv$buf$unique",mfArgs(lloc(rs[0]),lword(a.resultEsz[j].toU128()))))
+      rs[0] = u
+    }
+    for (q in 0u64 until rs.len) { arm.push(mfCoroStore(f.results[q],mfAddr(msg,32),lloc(rs[q]))) }
+    val hit = b.fresh(mfBv(1),b"hit",false)
+    b.code.push(FI.Bin(hit,13,64,mid,lword(j.toU128())))
+    b.ite(bs,lloc(hit),arm,Buf<FI>())
+  }
+  b.code.push(mfLock(1,true))
+  b.st(msg,16,lword(1))
+  b.call(b"clv$sched$sigptr",mfArgs(s,msg))
+  b.code.push(mfLock(1,false))
+  b.ret(lword(1))
+  b.finish(bs,ll2(a.name,b"$actor$step"),2,64)
+}
+partial fun mfCoroDrop(bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,out: &mut Buf<FFunc>): Bool {
+  var b = mfBuilder()
+  val fn = b.param(b"fn",64)
+  val blk = b.param(b"blk",0)
+  for (j in 0u64 until ctx.actors.len) {
+    val a = ctx.actors[j].share()
+    if (a.heapFields.len > 0) {
+      val fid = mfNameIndex(ctx.fnids,ll2(a.name,b"$actor"))
+      val hit = b.fresh(mfBv(1),b"hit",false)
+      var drops = Buf<FI>()
+      for (q in 0u64 until a.heapFields.len) {
+        val h = b.fresh(mfPtr(),b"field",false)
+        drops.push(FI.Load(h,64,mfAddr(blk,32+a.heapFields[q].off)))
+        drops.push(FI.Direct(Buf<U64>(),b"clv$buf$drop",mfArg(lloc(h))))
+      }
+      b.code.push(FI.Bin(hit,13,64,fn,lword(fid.toU128())))
+      b.ite(bs,lloc(hit),drops,Buf<FI>())
+    }
+  }
+  if (b.code.len == 0) { return false }
+  b.code.push(FI.Ret(Buf<FOp>()))
+  var f = b.finish(bs,b"clv$actor$dropstate",2,255)
+  f.aliased = mfOne(1)
+  out.push(f)
+  true
+}
+partial fun mfCoroDispatch(bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,site: U64): FFunc {
+  var b = mfBuilder()
+  val fn = b.param(b"fn",64)
+  val fr = b.param(b"frame",0)
+  val s = b.param(b"sched",0)
+  for (k in 0u64 until ctx.fnids.len) {
+    val hit = b.fresh(mfBv(1),b"hit",false)
+    val res = b.fresh(mfBv(64),b"res",false)
+    b.code.push(FI.Bin(hit,13,64,fn,lword(k.toU128())))
+    var arm = mfInst(FI.Direct(mfOne(res),ll2(ctx.fnids[k],b"$step"),mfArgs(fr,s)))
+    arm.push(FI.Ret(mfArg(lloc(res))))
+    b.ite(bs,lloc(hit),arm,Buf<FI>())
+  }
+  b.code.push(FI.Trap(4,site+1))
+  var dispatch = b.finish(bs,b"clv$dispatch",3,64)
+  dispatch.aliased = mfTwo(1,2)
+  dispatch
+}
+partial fun mfCoro(m: &mut FModule,susp: Buf<Bytes>,tasks: &Buf<Bytes>,seed: U64,actors: Buf<MfActor>,own: Buf<MfOwnRec>,fuse: Bool): Bytes {
+  if (susp.len == 0) { return Bytes() }
+  val ns = mfNames(m)
+  var ctx = MfCoroCtx(susp,Buf<Bytes>(),Buf<Bytes>(),actors,own)
+  var imps = Buf<FImport>()
+  for (j in 0u64 until m.imports.len) {
+    val n = m.imports[j].name.share()
+    if (mfClassifyExtern(n) is MfCoroOp.Plain && !lprefix(n,b"clv$send$")) { imps.push(m.imports[j].share()) }
+  }
+  m.imports = imps
+  for (j in 0u64 until m.funcs.len) {
+    if (m.funcs[j].exportName.present && mfNamed(ctx.susp,m.funcs[j].name)) {
+      ctx.entries.push(m.funcs[j].name.share())
+      ctx.fnids.push(ll2(m.funcs[j].name,b"$body"))
+    }
+  }
+  ctx.fnids.append(tasks)
+  for (j in 0u64 until ctx.actors.len) {
+    val a = ctx.actors[j].share()
+    ctx.fnids.push(ll2(a.name,b"$actor"))
+    for (q in 0u64 until a.members.len) {
+      val name = ll3(a.name,b"$",a.members[q])
+      val z = ns.find(name)
+      if (z == 0) { return ll2(b"Coro: no member function ",name) }
+      if (m.funcs[z-1].results.len > 1) { return b"Coro: actor member with several results" }
+      ctx.actors[j].layouts.push(mfMsgLayout(m.funcs[z-1],a.offsets.len))
+    }
+  }
+  var wrappers = Buf<FFunc>()
+  if (fuse) {
+    for (j in 0u64 until m.funcs.len) {
+      if (mfNamed(ctx.susp,m.funcs[j].name) && mfWaitWrapper(ctx,m.bodies,m.funcs[j])) { wrappers.push(m.funcs[j].share()) }
+    }
+  }
+  var out = Buf<FFunc>()
+  for (j in 0u64 until m.funcs.len) {
+    val f = m.funcs[j].share()
+    if (mfNamed(ctx.susp,f.name)) {
+      if (ctx.fnids.len > 0) {
+        val err = mfCoroTransform(m.bodies,ctx,f,wrappers,out)
+        if (err.len > 0) { return err }
+        if (mfNamed(ctx.entries,f.name)) { mfCoroEntry(m.bodies,f,seed,mfNameIndex(ctx.fnids,ll2(f.name,b"$body")),out) }
+      }
+    } else { out.push(f) }
+  }
+  val fs = m.funcs.share()
+  for (j in 0u64 until ctx.actors.len) { out.push(mfActorStep(m.bodies,fs,ns,ctx.actors[j])) }
+  val heapActors = mfCoroDrop(m.bodies,ctx,out)
+  m.funcs = out
+  if (ctx.fnids.len > 0) {
+    val site = m.sites.len
+    m.sites.push(FSite(0,0,b"scheduler",11,Buf<Bytes>()))
+    m.sites.push(FSite(0,0,b"task dispatch",4,Buf<Bytes>()))
+    m.sites.push(FSite(0,0,b"channel capacity",10,Buf<Bytes>()))
+    mfExecutor(m,site,ns.find(b"clv$buf$drop") != 0,heapActors)
+    val dispatch = mfCoroDispatch(m.bodies,ctx,site)
+    m.funcs.push(dispatch)
+  }
+  mfCompact(m)
+  Bytes()
+}

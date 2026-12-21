@@ -1,0 +1,207 @@
+package cleverc
+
+import self.flow.*
+
+data MfSiteRef(val func: Bytes,val reason: U8,val info: FSite)
+data MfReach(val sites: Buf<MfSiteRef>,val allocates: Bool,val checkPoints: U64,val hostCalls: U64,val funcs: Buf<Bytes>)
+data MfScan(val reach: MfReach,val next: Buf<Bytes>)
+data MfScans(val names: FlowIndex,val scans: Buf<MfScan>)
+data MfVerdict(val func: Bytes,val strict: Bool,val ok: Bool,val reach: MfReach,val line: Bytes)
+data MfReport(val lines: Buf<Bytes>,val ok: Bool)
+fun mfReason(k: U8): Bytes {
+  if (k == 0) { return b"overflow" }
+  if (k == 1) { return b"division by zero" }
+  if (k == 2) { return b"index out of bounds" }
+  if (k == 3) { return b"shift amount out of range" }
+  if (k == 4) { return b"unreachable" }
+  if (k == 5) { return b"precondition failed" }
+  if (k == 6) { return b"overlapping borrows" }
+  if (k == 7) { return b"loop measure did not decrease" }
+  if (k == 8) { return b"recursion measure did not decrease" }
+  if (k == 9) { return b"unwrapped an empty value" }
+  if (k == 10) { return b"out of memory" }
+  if (k == 11) { return b"deadlock" }
+  if (k == 12) { return b"invalid value at a boundary" }
+  if (k == 13) { return b"stack overflow" }
+  Bytes()
+}
+fun mfExcluded(k: U8): Bool = k == 10 || k == 12 || k == 13
+partial fun mfEmptyReach(): MfReach = MfReach(Buf<MfSiteRef>(),false,0,0,Buf<Bytes>())
+partial fun MfScan.scan(&mut this,m: &FModule,fn: &Bytes,id: U64) {
+  for (j in 0u64 until m.bodies[id].len) {
+    val i = m.bodies[id][j].share()
+    if (i is FI.Ret || i is FI.Br) { break }
+    if (i is FI.Trap) {
+      if (i.reason == 10) { this.reach.allocates = true }
+      if (i.reason == 12) { this.reach.checkPoints = this.reach.checkPoints+1 }
+      if (!mfExcluded(i.reason)) {
+        val site = if (i.site < m.sites.len) m.sites[i.site].share() else FSite(0,0,Bytes(),4,Buf<Bytes>())
+        this.reach.sites.push(MfSiteRef(lcopy(fn),i.reason,site))
+      }
+    } else if (i is FI.Extern) {
+      if (!lprefix(i.name,b"clever_mmio_")) { this.reach.hostCalls = this.reach.hostCalls+1 }
+    } else if (i is FI.Halloc || i is FI.Hfree || i is FI.Hrealloc || i is FI.ArenaEnter || i is FI.ArenaExit) {
+      this.reach.allocates = true
+    } else if (i is FI.Direct) {
+      if (!mfNamed(this.next,i.name)) { this.next.push(i.name.share()) }
+    } else if (i is FI.Par) {
+      if (!mfNamed(this.next,i.name)) { this.next.push(i.name.share()) }
+    } else {
+      val ids = mfChildren(i)
+      for (q in 0u64 until ids.len) { this.scan(m,fn,ids[q]) }
+    }
+  }
+}
+partial fun mfScans(m: &FModule): MfScans {
+  var ns = flowIndex(m.funcs.len)
+  var scans = Buf<MfScan>()
+  for (j in 0u64 until m.funcs.len) {
+    if (ns.find(m.funcs[j].name) == 0) {
+      ns.add(m.funcs[j].name)
+      var s = MfScan(mfEmptyReach(),Buf<Bytes>())
+      s.scan(m,m.funcs[j].name,m.funcs[j].body)
+      scans.push(s)
+    }
+  }
+  MfScans(ns,scans)
+}
+partial fun MfScans.reachIn(&this,roots: &Buf<Bytes>): MfReach {
+  var work = Buf<Bytes>()
+  work.append(roots)
+  var r = mfEmptyReach()
+  var seen = Buf<U8>.zeros(this.scans.len+1)
+  var j = 0u64
+  while (j < work.len) {
+    val d = this.names.find(work[j])
+    if (d > 0 && seen[d] == 0) {
+      seen[d] = 1
+      val k = d-1
+      r.funcs.push(work[j].share())
+      r.sites.append(this.scans[k].reach.sites)
+      r.allocates = r.allocates || this.scans[k].reach.allocates
+      r.checkPoints = r.checkPoints + this.scans[k].reach.checkPoints
+      r.hostCalls = r.hostCalls + this.scans[k].reach.hostCalls
+      work.append(this.scans[k].next)
+    }
+    j = j+1
+  }
+  r
+}
+partial fun mfReach(m: &FModule,roots: &Buf<Bytes>): MfReach = mfScans(m).reachIn(roots)
+partial fun mfTailExempt(core: &MfProgram,m: &FModule,g: &MfGraph,native: Bool): Bytes {
+  if (!native) { return Buf<U8>.zeros(m.funcs.len) }
+  var tb = mfTailBounded(m,g)
+  for (j in 0u64 until m.funcs.len) {
+    if (tb[j] != 0) {
+      var name = m.funcs[j].name.share()
+      if (name.len >= 5) {
+        var tail = Bytes()
+        for (k in name.len-5 until name.len) { tail.push(name[k]) }
+        if (feq(tail,b"$impl")) { name.truncate(name.len-5) }
+      }
+      tb[j] = 0
+      for (k in 0u64 until core.funcs.len) {
+        if (feq(name,core.funcs[k].name)) {
+          if (core.funcs[k].musttail && !core.funcs[k].isPartial && core.funcs[k].recGroup.len > 0) { tb[j] = 1 }
+          break
+        }
+      }
+    }
+  }
+  tb
+}
+partial fun mfRoots(f: &MfFunc): Buf<Bytes> {
+  var roots = Buf<Bytes>()
+  roots.push(f.name.share())
+  roots.push(ll2(f.name,b"$impl"))
+  if (f.isSuspend) {
+    roots.push(ll2(f.name,b"$new"))
+    roots.push(ll2(f.name,b"$step"))
+    roots.push(ll2(f.name,b"$body$new"))
+    roots.push(ll2(f.name,b"$body$step"))
+  }
+  roots
+}
+partial fun mfSiteText(r: &MfReach,sep: &Bytes): Bytes {
+  var out = Bytes()
+  for (j in 0u64 until r.sites.len) {
+    if (j != 0) { out.append(sep) }
+    out.append(ll3(r.sites[j].func,b": ",mfReason(r.sites[j].reason)))
+    if (r.sites[j].info.line != 0) { out.append(ll4(b" at ",lnum(r.sites[j].info.line),b":",lnum(r.sites[j].info.col))) }
+  }
+  out
+}
+partial fun mfRecs(r: &MfReach,ns: &FlowIndex,g: &MfGraph,ex: &Bytes,count: &mut U64): Bytes {
+  var out = Bytes()
+  for (j in 0u64 until r.funcs.len) {
+    val v = ns.find(r.funcs[j])-1
+    if (g.out[v] != 0 && ex[v] == 0) { lcomma(out); out.append(r.funcs[j]); count = count+1 }
+  }
+  out
+}
+partial fun mfVerdicts(core: &MfProgram,m: &FModule,native: Bool): Buf<MfVerdict> {
+  var vs = Buf<MfVerdict>()
+  var any = false
+  for (j in 0u64 until core.funcs.len) { if (core.funcs[j].noabort) { any = true; break } }
+  if (!any) { return vs }
+  val table = mfScans(m)
+  val g = mfGraph(mfEdges(m))
+  val ex = mfTailExempt(core,m,g,native)
+  for (j in 0u64 until core.funcs.len) {
+    if (core.funcs[j].noabort) {
+      var r = table.reachIn(mfRoots(core.funcs[j]))
+      var n = 0u64
+      val recs = mfRecs(r,table.names,g,ex,n)
+      r.checkPoints = r.checkPoints+n
+      val counts = ll6(b"allocates: ",if (r.allocates) b"yes" else b"no",b", check points: ",lnum(r.checkPoints),b", host calls: ",lnum(r.hostCalls))
+      val strict = core.funcs[j].noabortStrict
+      var ok = false
+      var line = ll3(b"noabort     ",core.funcs[j].name,b": ")
+      if (r.funcs.len == 0) { line.append(b"FAILED (no code in this build to check)") }
+      else if (r.sites.len > 0) { line.append(ll3(b"FAILED (sites ",mfSiteText(r,b"; "),b")")) }
+      else if (strict) {
+        if (r.allocates || r.checkPoints > 0 || r.hostCalls > 0) {
+          val note = if (n == 0) Bytes() else ll2(b"; recursive: ",recs)
+          line.append(ll4(b"FAILED (strict: ",counts,note,b")"))
+        } else { ok = true; line.append(b"noabort: proven") }
+      } else {
+        ok = true
+        line.append(ll3(b"noabort (excluding resource, boundary and host traps): proven (",counts,b")"))
+      }
+      vs.push(MfVerdict(core.funcs[j].name.share(),strict,ok,r,line))
+    }
+  }
+  vs
+}
+partial fun mfReport(core: &MfProgram,m: &FModule,native: Bool): MfReport {
+  val vs = mfVerdicts(core,m,native)
+  var out = MfReport(Buf<Bytes>(),true)
+  for (j in 0u64 until vs.len) {
+    out.lines.push(vs[j].line.share())
+    if (!vs[j].ok) { out.ok = false }
+  }
+  out
+}
+partial fun mfFreestanding(m: &FModule): MfReport {
+  val table = mfScans(m)
+  val g = mfGraph(mfEdges(m))
+  val ex = Buf<U8>.zeros(m.funcs.len)
+  var errors = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    if (m.funcs[j].exportName.present) {
+      var roots = Buf<Bytes>()
+      roots.push(m.funcs[j].name.share())
+      val r = table.reachIn(roots)
+      val pre = ll3(b"freestanding ",m.funcs[j].name,b": ")
+      if (r.sites.len != 0) { errors.push(ll4(pre,b"remaining trap sites (",mfSiteText(r,b" ; "),b")")) }
+      if (r.allocates) { errors.push(ll2(pre,b"heap allocation is forbidden in `--freestanding` mode")) }
+      var n = 0u64
+      val recs = mfRecs(r,table.names,g,ex,n)
+      if (n != 0) { errors.push(ll4(pre,b"recursion is forbidden in `--freestanding` mode, there is no stack check (recursive: ",recs,b")")) }
+      if (r.checkPoints != 0) { errors.push(ll4(pre,b"boundary/stack traps (",lnum(r.checkPoints),b") are forbidden in `--freestanding` mode")) }
+      if (r.hostCalls != 0) { errors.push(ll4(pre,b"external host calls (",lnum(r.hostCalls),b") are forbidden in `--freestanding` mode")) }
+    }
+  }
+  val ok = errors.len == 0
+  MfReport(errors,ok)
+}
