@@ -126,3 +126,179 @@ partial fun ElabContext.checkImpl(&mut this,h: &ResolveHooks,info: &ImplInfo): R
   }
   Ok(true)
 }
+
+// Forward operations of Mono used during inference.
+fun lookupTy(xs: &Buf<NamedTy>,name: &Bytes): U64? {
+  for (i in 0u64 until xs.len) { if (coreEq(xs[i].name,name)) { return Some(xs[i].ty) } }
+  null
+}
+partial fun TypePool.instName(&this,g: &Bytes,args: &Buf<U64>): Bytes {
+  var names = Buf<Bytes>()
+  for (i in 0u64 until args.len) { names.push(this.render(args[i])) }
+  val params = coreJoin(names,b", ")
+  coreCat(coreEnclose(g,b"<",params),b">")
+}
+partial fun TypePool.matchTy(&this,vars: &Buf<Bytes>,sigma: &Buf<NamedTy>,pat: U64,id: U64): Buf<NamedTy>? {
+  val p = this.ts[pat].share()
+  val t = this.ts[id].share()
+  if (p is Ty.Tvar) {
+    if (coreContains(vars,p.name)) {
+      val prior = lookupTy(sigma,p.name)
+      if (prior == null) {
+        var out = sigma.share()
+        out.push(NamedTy(p.name.share(),id))
+        return Some(out)
+      }
+      if (prior == id) { return Some(sigma.share()) }
+      return null
+    }
+  }
+  if (p is Ty.Array) {
+    if (t is Ty.Array) { if (p.len == t.len) { return this.matchTy(vars,sigma,p.elem,t.elem) } }
+    return null
+  }
+  if (p is Ty.Slice) {
+    if (t is Ty.Slice) { return this.matchTy(vars,sigma,p.elem,t.elem) }
+    return null
+  }
+  if (p is Ty.Buf) {
+    if (t is Ty.Buf) { return this.matchTy(vars,sigma,p.elem,t.elem) }
+    return null
+  }
+  if (p is Ty.Adt) {
+    if (t is Ty.Adt) {
+      if (coreEq(p.name,t.name)) { return this.matchTyList(vars,sigma,p.args,t.args) }
+    }
+    return null
+  }
+  if (p is Ty.Tuple) {
+    if (t is Ty.Tuple) { return this.matchTyList(vars,sigma,p.elems,t.elems) }
+    return null
+  }
+  if (pat == id) Some(sigma.share()) else null
+}
+partial fun TypePool.matchTyList(&this,vars: &Buf<Bytes>,sigma: &Buf<NamedTy>,ps: &Buf<U64>,ts: &Buf<U64>): Buf<NamedTy>? {
+  if (ps.len != ts.len) { return null }
+  var out = sigma.share()
+  for (i in 0u64 until ps.len) {
+    val next = this.matchTy(vars,out,ps[i],ts[i])
+    if (next == null) { return null }
+    out = next
+  }
+  Some(out)
+}
+
+// Elab.lean 6059–6157.
+partial fun TypePool.implHead(&this,id: U64): Bytes? {
+  val t = this.ts[id].share()
+  if (t is Ty.Record) { return Some(t.name.share()) }
+  if (t is Ty.Adt) {
+    if (t.args.len != 0u64 && (coreEq(t.name,b"Option") || coreEq(t.name,b"Result"))) { return null }
+    return Some(t.name.share())
+  }
+  if (t.isBool() || t.isInt() || t.isFloat()) { return Some(this.render(id)) }
+  if (t is Ty.Buf) {
+    val e = this.ts[t.elem].share()
+    if (e is Ty.Uint) { if (e.w == Width.W8) { return Some(b"Bytes") } }
+    return Some(b"Buf")
+  }
+  if (t is Ty.Str) { return Some(b"String") }
+  null
+}
+fun St.findImpl(&this,tr: &Bytes,head: &Bytes): ImplInfo? {
+  for (i in 0u64 until this.impls.len) {
+    if (coreEq(this.impls[i].traitName,tr) && coreEq(this.impls[i].head,head)) { return Some(this.impls[i].share()) }
+  }
+  null
+}
+fun St.varHasBound(&this,name: &Bytes,tr: &Bytes): Bool {
+  var bs = Buf<Bounds>()
+  for (i in 0u64 until this.tbounds.len) {
+    if (coreEq(this.tbounds[i].name,name)) { bs.push(this.tbounds[i].share()); break }
+  }
+  val closed = this.closeBounds(bs)
+  closed.len != 0u64 && coreContains(closed[0].traits,tr)
+}
+partial fun ElabContext.implements(&mut this,h: &ResolveHooks,id: U64,tr: &Bytes): Result<Bool,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Tvar) { return Ok(this.s.varHasBound(t.name,tr)) }
+  if (coreEq(tr,b"Share")) {
+    val cap = this.s.capInTy(this.sx,this.a.types,id)
+    if (cap != null) { return Ok(false) }
+    if (t is Ty.Record) { if (coreEq(t.name,b"Perm")) { return Ok(false) } }
+    val tvs = this.a.types.tvarsOf(id)
+    for (i in 0u64 until tvs.len) { if (!this.s.varHasBound(tvs[i],tr)) { return Ok(false) } }
+    return Ok(true)
+  }
+  val head = this.a.types.implHead(id)
+  if (head != null) {
+    val exact = this.s.findImpl(tr,head)
+    val info = if (exact == null && coreEq(head,b"Bytes")) this.s.findImpl(tr,b"Buf") else exact.share()
+    if (info == null) { return Ok(false) }
+    if (info.tparams.len == 0u64) { return Ok(true) }
+    val pat = this.implHeadTy(h,info)?
+    val sigma = this.a.types.matchTy(info.tparams,Buf<NamedTy>(),pat,id)
+    if (sigma == null) { return Ok(false) }
+    for (i in 0u64 until info.bounds.len) {
+      val b = info.bounds[i].share()
+      for (j in 0u64 until b.traits.len) {
+        val u = lookupTy(sigma,b.name) ?: this.a.types.intern(Ty.Tvar(b.name.share()))
+        if (!this.implements(h,u,b.traits[j])?) { return Ok(false) }
+      }
+    }
+    return Ok(true)
+  }
+  if (t is Ty.Array) {
+    if (coreEq(tr,b"Eq") || coreEq(tr,b"Ord") || (coreEq(tr,b"Show") && this.s.findDecl(b"Show.show") != null)) {
+      if (this.implements(h,t.elem,tr)?) {
+        if (coreEq(tr,b"Ord")) { val eq = this.ensureArrayImpl(h,id,b"Eq")? }
+        val done = this.ensureArrayImpl(h,id,tr)?
+        return Ok(true)
+      }
+    }
+  }
+  Ok(false)
+}
+fun arrayImplSource(tr: &Bytes,t: &Bytes,n: U64): Bytes {
+  if (coreEq(tr,b"Eq")) { return coreEnclose(coreEnclose(b"fun f(a: &",t,b", b: &"),t,b"): Bool = a == b\n") }
+  val len = coreNat(n)
+  if (coreEq(tr,b"Show")) {
+    var src = coreEnclose(b"fun f(a: &",t,b", out: &mut Buf<U8>) ")
+    src.append(b"{\n  out.push(91u8)\n  for (i in 0u64 until ")
+    src.append(len)
+    src.append(b"u64) {\n    if (i > 0u64) {\n      out.push(44u8)\n      out.push(32u8)\n    }\n    a[i].show(out)\n  }\n  out.push(93u8)\n}\n")
+    return src
+  }
+  var src = coreEnclose(coreEnclose(b"fun f(a: &",t,b", b: &"),t,b"): Ordering ")
+  src.append(b"{\n  for (i in 0u64 until ")
+  src.append(len)
+  src.append(b"u64) {\n    val c = a[i].compare(b[i])\n    if (!orderingIs(c, 1u8)) { return c }\n  }\n  Ordering.Equal\n}\n")
+  src
+}
+partial fun ElabContext.ensureArrayImpl(&mut this,h: &ResolveHooks,id: U64,tr: &Bytes): Result<Bool,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Array) {
+    val m = if (coreEq(tr,b"Eq")) b"eq" else if (coreEq(tr,b"Show")) b"show" else b"compare"
+    val name = this.a.types.instName(coreEnclose(tr,b".",m),coreOne(id))
+    if (coreContains(this.s.funcNames,name) || coreContains(this.s.funBusy,name)) { return Ok(true) }
+    val ty = this.a.types.render(id)
+    val src = arrayImplSource(tr,ty,t.len)
+    val parse = h.parseProgram
+    val result = parse(this.sx,src)
+    if (result is Ok) {
+      if (result.value.decls.len != 0u64) {
+        val x = result.value.decls[0].extra.share()
+        if (x is DeclExtra.Func) {
+          var d = x.d.share()
+          d.name = name.share()
+          val done = this.elabFunc(h,d)?
+          this.s.genFuncs.push(name)
+          this.s.arrayImpls.push(NamedTy(corePart(tr,0u64,tr.len),id))
+        }
+      }
+      return Ok(true)
+    }
+    return Err(coreEnclose(coreEnclose(b"internal error: the impl of ",tr,b" for "),ty,b" does not parse"))
+  }
+  Ok(true)
+}

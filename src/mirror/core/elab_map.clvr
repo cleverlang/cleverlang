@@ -1,0 +1,169 @@
+package cleverc
+
+// Forward bindings for MapGen.lean 59–149.
+fun mapScalarSize(n: &Bytes,key: Bool): U64? {
+  if (coreEq(n,b"Bool") || coreEq(n,b"U8") || (key && coreEq(n,b"I8"))) { return Some(1u64) }
+  if (coreEq(n,b"U16") || (key && coreEq(n,b"I16"))) { return Some(2u64) }
+  if (coreEq(n,b"U32") || (key && coreEq(n,b"I32"))) { return Some(4u64) }
+  if (coreEq(n,b"U64") || (key && coreEq(n,b"I64"))) { return Some(8u64) }
+  null
+}
+fun orderedKey(n: &Bytes): Bool = mapScalarSize(n,true) == null && !coreEq(n,b"Bytes") && !coreEq(n,b"String")
+fun mapMangle(v: &Bytes): Bytes {
+  var out = Bytes()
+  for (i in 0u64 until v.len) {
+    val c = v[i]
+    if ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) { out.push(c) }
+    else if (c == 60u8) { out.push(76u8) }
+    else if (c == 62u8) { out.push(71u8) }
+    else if (c == 44u8) { out.push(67u8) }
+    else if (c == 63u8) { out.push(81u8) }
+    else if (c == 91u8) { out.push(83u8) }
+    else if (c == 93u8) { out.push(69u8) }
+    else if (c != 32u8 && (c < 128u8 || c >= 192u8)) { out.push(88u8) }
+  }
+  out
+}
+partial fun TypePool.tyText(&this,id: U64): Bytes {
+  val s = this.render(id)
+  var out = Bytes()
+  for (i in 0u64 until s.len) { if (s[i] != 32u8) { out.push(s[i]) } }
+  out
+}
+fun ordPrefix(k: &Bytes,v: Bytes?): Bytes =
+  if (v == null) coreEnclose(b"clvSetO_",mapMangle(k),b"_") else coreEnclose(coreEnclose(b"clvMapO_",mapMangle(k),b"_"),mapMangle(v),b"_")
+fun widePrefix(k: &Bytes,v: &Bytes): Bytes = coreEnclose(coreEnclose(b"clvMapW_",k,b"_"),mapMangle(v),b"_")
+data MapInfo(val prefix: Bytes,val size: U64)
+partial fun TypePool.mapInfo(&this,id: U64): MapInfo? {
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreEq(t.name,b"std$Map") && t.args.len == 2u64) {
+      val k = this.tyText(t.args[0])
+      val v = this.tyText(t.args[1])
+      if (orderedKey(k)) { return Some(MapInfo(ordPrefix(k,Some(v)),0u64)) }
+      val key = this.render(t.args[0])
+      val value = this.render(t.args[1])
+      val ks = mapScalarSize(key,true) ?: 0u64
+      if (mapScalarSize(v,false) == null) { return Some(MapInfo(widePrefix(key,v),ks+8u64)) }
+      return Some(MapInfo(coreEnclose(coreEnclose(b"clvMap_",key,b"_"),value,b"_"),ks+(mapScalarSize(value,false) ?: 0u64)))
+    }
+    if (coreEq(t.name,b"std$Set") && t.args.len == 1u64) {
+      val k = this.tyText(t.args[0])
+      if (orderedKey(k)) { return Some(MapInfo(ordPrefix(k,null),0u64)) }
+      val key = this.render(t.args[0])
+      return Some(MapInfo(coreEnclose(b"clvSet_",key,b"_"),mapScalarSize(key,true) ?: 0u64))
+    }
+  }
+  null
+}
+
+// Elab.lean 7999–8073.
+partial fun ElabContext.checkMapValue(&this,p: Pos,v: U64): Bytes? {
+  val t = this.a.types.ts[v].share()
+  var optional = false
+  if (t is Ty.Adt) { optional = coreEq(t.name,b"Option") }
+  if (optional || t.isSlice() || t.isTupleLike() || t is Ty.Unit || t is Ty.Tvar) {
+    return Some(p.errorAt(coreEnclose(b"not implemented yet: map values of type ",this.a.types.render(v),b" (an optional value: wrap it in a record)")))
+  }
+  val cap = this.s.capInTy(this.sx,this.a.types,v)
+  if (cap != null) { return Some(p.errorAt(coreEnclose(b"capability `",cap,b"` cannot be a map value (SPEC-v3 §4.4)"))) }
+  null
+}
+partial fun ElabContext.mapTy(&mut this,h: &ResolveHooks,p: Pos,k: U64,v: U64?): Result<U64,Bytes> {
+  val key = this.a.types.render(k)
+  val t = this.a.types.ts[k].share()
+  val u = this.a.types.intern(tyU8())
+  val bytes = this.a.types.intern(Ty.Buf(u))
+  if (mapScalarSize(key,true) == null && k != bytes && !(t is Ty.Str)) {
+    val n: Bytes? = when (t) {
+      is Ty.Record -> Some(t.name.share())
+      is Ty.Adt -> if (t.args.len != 0u64 || coreEq(t.name,b"Option") || coreEq(t.name,b"Result") || corePrefix(t.name,b"std$")) null else Some(t.name.share())
+      else -> null
+    }
+    if (n == null) {
+      return Err(p.errorAt(coreEnclose(b"not implemented yet: map and set keys of type ",key,b" (integers up to 64 bits, Bool, Bytes, String, and records and enums with an `Ord` impl, for now)")))
+    }
+    if (!this.implements(h,k,b"Ord")?) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"map and set keys of type ",key,b" need an `Ord` impl: `@derive(Ord)` on `"),n,b"`, or `impl Ord for "),n,b"` (SPEC-v3 §2.2)")))
+    }
+    val cap = this.s.capInTy(this.sx,this.a.types,k)
+    if (cap != null) { return Err(p.errorAt(coreEnclose(b"capability `",cap,b"` cannot be a map key (SPEC-v3 §4.4)"))) }
+    if (v != null) {
+      val err = this.checkMapValue(p,v)
+      if (err != null) { return Err(err) }
+    }
+    val value = if (v == null) null else Some(this.a.types.tyText(v))
+    val rn = coreCat(ordPrefix(this.a.types.tyText(k),value),b"R")
+    if (this.s.findDecl(rn) == null) {
+      val what = if (v == null) b"sets" else b"maps"
+      val example = if (v == null) coreEnclose(b"Set<",key,b">") else coreEnclose(coreEnclose(b"Map<",key,b", "),this.a.types.render(v),b">")
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"not implemented yet: ",what,b" of keys of type "),key,b" here (write the type `"),example,b"` with names the program declares)")))
+    }
+  } else if (v != null) {
+    val value = this.a.types.render(v)
+    if (mapScalarSize(value,false) == null) {
+      val err = this.checkMapValue(p,v)
+      if (err != null) { return Err(err) }
+      val rn = coreCat(widePrefix(key,this.a.types.tyText(v)),b"R")
+      if (this.s.findDecl(rn) == null) {
+        return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"not implemented yet: map values of type ",value,b" here (write the type `Map<"),key,b", "),value,b">` with names the program declares)")))
+      }
+    }
+  }
+  if (v != null) { return Ok(this.a.types.intern(Ty.Adt(b"std$Map",corePair(k,v)))) }
+  Ok(this.a.types.intern(Ty.Adt(b"std$Set",coreOne(k))))
+}
+partial fun TypePool.wideMapRec(&this,id: U64): Bytes? {
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreEq(t.name,b"std$Map") && t.args.len == 2u64) {
+      val k = this.tyText(t.args[0])
+      val v = this.tyText(t.args[1])
+      if (orderedKey(k)) { return Some(coreCat(ordPrefix(k,Some(v)),b"R")) }
+      if (mapScalarSize(v,false) == null) { return Some(coreCat(widePrefix(this.render(t.args[0]),v),b"R")) }
+    }
+    if (coreEq(t.name,b"std$Set") && t.args.len == 1u64) {
+      val k = this.tyText(t.args[0])
+      if (orderedKey(k)) { return Some(coreCat(ordPrefix(k,null),b"R")) }
+    }
+  }
+  null
+}
+partial fun CoreArena.newBuffer(&mut this,p: Pos,elem: U64): U64 {
+  val t = this.types.intern(Ty.Buf(elem))
+  this.addExpr(Expr.SliceOp(t,p,SliceOp.BufNew,Buf<U64>(),Buf<U64>(),false))
+}
+partial fun CoreArena.emptyMapE(&mut this,p: Pos,id: U64): U64 {
+  val t = this.types.ts[id].share()
+  val rn = this.types.wideMapRec(id)
+  if (rn != null) {
+    if (t is Ty.Adt) {
+      val k = t.args[0]
+      var fields = Buf<U64>()
+      if (t.args.len == 1u64 || orderedKey(this.types.tyText(k))) {
+        fields.push(this.newBuffer(p,k))
+        if (t.args.len == 2u64) { fields.push(this.newBuffer(p,t.args[1])) }
+      } else {
+        val u = this.types.intern(tyU8())
+        val opt = this.types.intern(tyOption(t.args[1]))
+        val word = this.types.intern(tyU64())
+        fields.push(this.newBuffer(p,u))
+        fields.push(this.newBuffer(p,opt))
+        fields.push(this.newBuffer(p,word))
+      }
+      return this.addExpr(Expr.Record(id,rn,fields))
+    }
+  }
+  this.addExpr(Expr.SliceOp(id,p,SliceOp.BufNew,Buf<U64>(),Buf<U64>(),false))
+}
+partial fun ElabContext.elabMapNew(&mut this,h: &ResolveHooks,p: Pos,f: &Bytes,tas: &Buf<U64>,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  if (args.len != 0u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"<..>()` takes no arguments"))) }
+  val map = coreEq(f,b"Map")
+  if (map && tas.len != 2u64) { return Err(p.errorAt(b"`Map` takes two type arguments: `Map<K, V>()`")) }
+  if (!map && (!coreEq(f,b"Set") || tas.len != 1u64)) { return Err(p.errorAt(b"`Set` takes one type argument: `Set<K>()`")) }
+  val k = this.resolveTy(h,tas[0])?
+  val v = if (map) Some(this.resolveTy(h,tas[1])?) else null
+  val t = this.mapTy(h,p,k,v)?
+  val ok = this.expect(p,exp,t)?
+  Ok(this.a.emptyMapE(p,t))
+}
