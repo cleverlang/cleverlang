@@ -1,0 +1,104 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfEnv.heapAgg(&this,ty: U64): Bool {
+  val t = this.core.types[ty].share()
+  this.layout[ty].heapEnum || ((t is MfTy.Record || t is MfTy.Array) && this.layout[ty].items.len != 0)
+}
+// Register (0), release (1) or share (2) the handles of an aggregate.
+partial fun MfLower.slots(&mut this,c: &MfEnv,a: FAddr,ty: U64,mode: U8) {
+  for (j in 0u64 until c.layout[ty].items.len) {
+    val it = c.layout[ty].items[j]
+    var off = 0u64
+    var drop = FOptStr(false,Bytes())
+    if (it is MfDropItem.Handle) { off = it.off }
+    if (it is MfDropItem.Cell) { off = it.off }
+    if (it is MfDropItem.Enm) {
+      off = it.off
+      val k = mfIdx(c.heapTb.heap,it.ty)
+      drop = FOptStr(true,if (mode == 2) mfHShare(k) else mfHDrop(k))
+    }
+    val slot = mfOffset(a,off)
+    if (mode == 0 || drop.present) {
+      val d = this.fresh(mfPtr(),b"slot",false)
+      this.emit(FI.Addr(d,slot))
+      if (mode == 0) { this.pushCell(MfCell(lloc(d),drop)) }
+      else { this.emit(FI.Direct(Buf<U64>(),drop.text.share(),mfArg(lloc(d)))) }
+    } else {
+      val h = this.cellHandle(slot)
+      this.emit(FI.Direct(Buf<U64>(),if (mode == 2) b"clv$buf$share" else b"clv$buf$drop",mfArg(h)))
+    }
+  }
+}
+partial fun MfLower.resetSlots(&mut this,c: &MfEnv,a: FAddr,ty: U64) {
+  for (j in 0u64 until c.layout[ty].reset.len) {
+    val empty = this.dataPtr(b"clv$empty")
+    this.emit(FI.Store(64,mfOffset(a,c.layout[ty].reset[j]),empty))
+  }
+}
+data MfBox(val off: U64,val ptr: FOp,val size: U64,val ty: U64)
+partial fun MfLower.allocBox(&mut this,b: MfBox,d: U64) {
+  this.emit(FI.Halloc(d,lword((32+b.size).toU128()),16))
+  this.emit(FI.Store(64,mfAddr(lloc(d),0),lword(1)))
+  if (b.size > 0) { this.emit(FI.Memcpy(mfAddr(lloc(d),32),mfAddr(b.ptr,0),b.size)) }
+}
+partial fun MfLower.box(&mut this,c: &MfEnv,b: MfBox,a: FAddr) {
+  val nils = mfNilCells(c,b.ty)
+  if (nils.len == 0) {
+    val cell = this.fresh(mfPtr(),b"cell",false)
+    this.allocBox(b,cell)
+    this.emit(FI.Store(64,mfOffset(a,b.off),lloc(cell)))
+    return
+  }
+  val w = c.layout[b.ty].tagWidth
+  val tag = this.fresh(mfBv(w),b"btag",false)
+  this.emit(FI.Load(tag,w,mfAddr(b.ptr,0)))
+  val cell = this.fresh(mfPtr(),b"cell",true)
+  val saved = this.begin()
+  this.allocBox(b,cell)
+  var chain = this.collect(saved,false)
+  var j = nils.len
+  while (j > 0) {
+    j = j-1
+    val test = this.bin(13,w,lloc(tag),FOp(w,nils[j].discr),b"isnil")
+    val shared = this.dataPtr(nils[j].name)
+    val yes = mfBody(this.bodies,mfInst(FI.Mov(cell,shared)))
+    chain = mfBody(this.bodies,mfInst(FI.Ite(test,yes,chain)))
+  }
+  val xs = this.bodies[chain].share()
+  this.st.code.append(xs)
+  this.emit(FI.Store(64,mfOffset(a,b.off),lloc(cell)))
+}
+partial fun MfLower.construct(&mut this,c: &MfEnv,ty: U64,variant: U64,fields: &Buf<U64>,dst: FAddr) {
+  if (variant >= c.layout[ty].variants.len) { this.fail(b"invalid variant number"); return }
+  val vd = c.layout[ty].variants[variant].share()
+  val w = c.layout[ty].tagWidth
+  val size = c.layout[ty].size
+  var simple = true
+  for (j in 0u64 until fields.len) {
+    if (vd.defn.fields[j].boxed || !c.core.pureE(fields[j]) || mfIsAgg(c.core.types[c.ty(fields[j])])) { simple = false }
+  }
+  if (simple) {
+    var vs = Buf<FOp>()
+    for (j in 0u64 until fields.len) { vs.push(this.scalar(c,fields[j])) }
+    this.emit(FI.Memset(dst,0,size))
+    this.emit(FI.Store(w,dst,FOp(w,vd.defn.discr)))
+    for (j in 0u64 until fields.len) { this.storeTy(c.core.types[c.ty(fields[j])],mfOffset(dst,vd.offsets[j]),vs[j]) }
+    return
+  }
+  val a = mfAddr(this.allocaTy(c,ty,b"enm"),0)
+  this.emit(FI.Memset(a,0,size))
+  var boxes = Buf<MfBox>()
+  for (j in 0u64 until fields.len) {
+    if (vd.defn.fields[j].boxed) {
+      val ft = c.ty(fields[j])
+      val tmp = this.allocaTy(c,ft,b"box")
+      this.elemInto(c,fields[j],mfAddr(tmp,0),true)
+      boxes.push(MfBox(vd.offsets[j],tmp,c.layout[ft].size,ft))
+    } else { this.elemInto(c,fields[j],mfOffset(a,vd.offsets[j]),true) }
+  }
+  for (j in 0u64 until boxes.len) { this.box(c,boxes[j],a) }
+  this.emit(FI.Store(w,a,FOp(w,vd.defn.discr)))
+  if (size > 0) { this.emit(FI.Memcpy(dst,a,size)) }
+}

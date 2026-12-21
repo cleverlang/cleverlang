@@ -99,7 +99,9 @@ partial fun MfEnv.boundary(&this,f: &MfFunc): Bool {
   }
   false
 }
-partial fun MfLower.callE(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>,ty: U64): Buf<FOp> {
+partial fun MfLower.callE(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>,ty: U64): Buf<FOp> =
+  this.callInto(c,name,args,ty,mfAddr(mfAbsent(),0))
+partial fun MfLower.callInto(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>,ty: U64,dst: FAddr): Buf<FOp> {
   val k = c.funcs.find(name)
   if (k == 0) { this.fail(ll2(b"unknown function ",name)); return Buf<FOp>() }
   val f = c.core.program.funcs[k-1].share()
@@ -113,8 +115,11 @@ partial fun MfLower.callE(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>
     val a = args[j]
     val t = c.core.types[f.params[j].ty].share()
     if (a is MfCallArg.Val) {
-      val v = this.scalar(c,a.e)
-      if (!(t is MfTy.Unit) && v.w != 255) {
+      val et = c.core.types[c.ty(a.e)].share()
+      if (t is MfTy.Unit || et is MfTy.Unit) { this.effect(c,a.e) }
+      else if (mfIsAgg(et)) { ops.push(this.aggCopy(c,a.e).base) }
+      else {
+        val v = this.value(c,a.e)
         var pure = true
         for (q in j+1 until args.len) { if (!c.core.argPure(args[q])) { pure = false; break } }
         ops.push(if (pure) v else this.stabilize(v))
@@ -134,8 +139,13 @@ partial fun MfLower.callE(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>
         post.push(FI.Direct(Buf<U64>(),b"clv$buf$drop",mfArg(h)))
       } else {
         val tmp = this.allocaTy(c,tid,b"reft")
-        val v = this.scalar(c,a.e)
-        this.storeTy(et,mfAddr(tmp,0),v)
+        this.elemInto(c,a.e,mfAddr(tmp,0),true)
+        if (c.heapAgg(tid)) {
+          val saved = this.begin()
+          this.slots(c,mfAddr(tmp,0),tid,1)
+          val body = this.collect(saved,false)
+          post.append(this.bodies[body])
+        }
         if (mfIsHeap(et)) {
           val d = this.fresh(mfPtr(),b"hd",false)
           post.push(FI.Load(d,64,mfAddr(tmp,0)))
@@ -147,6 +157,13 @@ partial fun MfLower.callE(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>
   }
   if (this.error.len > 0) { return Buf<FOp>() }
   if (mfNamed(this.recGroup,name) && f.decreases.len != 0) { this.recCheck(c,f,ops) }
+  var ret = mfAbsent()
+  if (mfIsAgg(c.core.types[ty])) {
+    ret = if (dst.base.w == 255) this.allocaTy(c,ty,b"ret") else this.materialize(dst)
+    var all = mfArg(ret)
+    all.append(ops)
+    ops = all
+  }
   val ts = c.resultVTys(ty)
   var ds = Buf<U64>()
   for (j in 0u64 until ts.len) { ds.push(this.fresh(ts[j],b"call",false)) }
@@ -155,5 +172,5 @@ partial fun MfLower.callE(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallArg>
   if (f.isExtern && !checked) { this.emit(FI.Extern(ds,lcopy(name),ops)) }
   else { this.emit(FI.Direct(ds,if (checked) ll2(name,b"$checked") else lcopy(name),ops)) }
   this.st.code.append(post)
-  result
+  if (ret.w == 255) result else mfArg(ret)
 }

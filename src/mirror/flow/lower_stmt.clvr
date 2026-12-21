@@ -12,6 +12,8 @@ partial fun MfLower.dropHandle(&mut this,c: &MfEnv,ty: U64,h: FOp) {
 partial fun MfLower.effect(&mut this,c: &MfEnv,id: U64) {
   val ty = c.ty(id)
   val t = c.core.types[ty].share()
+  if (c.heapAgg(ty)) { val a = this.aggCopy(c,id); this.slots(c,a,ty,1); return }
+  if (mfIsAgg(t)) { this.aggPtr(c,id); return }
   if (t is MfTy.Tuple) { this.multi(c,id); return }
   val v = this.scalar(c,id)
   if (mfIsHeap(t)) { this.dropHandle(c,ty,v) }
@@ -19,7 +21,8 @@ partial fun MfLower.effect(&mut this,c: &MfEnv,id: U64) {
 partial fun MfLower.retE(&mut this,c: &MfEnv,id: U64) {
   val t = c.core.types[c.ty(id)].share()
   var vs = Buf<FOp>()
-  if (t is MfTy.Unit) { this.effect(c,id) } else { vs = this.multi(c,id) }
+  if (this.sret) { this.aggInto(c,id,mfAddr(lloc(0),0),true) }
+  else if (t is MfTy.Unit) { this.effect(c,id) } else { vs = this.multi(c,id) }
   this.dropScopes(this.st.heapScopes.len)
   this.emit(FI.Ret(vs))
 }
@@ -117,6 +120,11 @@ partial fun MfLower.stmt(&mut this,c: &MfEnv,s: &MfStmt) {
     if (t is MfTy.Unit) {
       this.effect(c,s.init)
       this.bindVar(s.name,MfBinding.Val(mfAbsent()))
+    } else if (mfIsAgg(t)) {
+      val p = this.allocaTy(c,s.ty,s.name.share())
+      this.aggInto(c,s.init,mfAddr(p,0),true)
+      if (c.heapAgg(s.ty)) { this.slots(c,mfAddr(p,0),s.ty,0) }
+      this.bindVar(s.name,MfBinding.Mem(p))
     } else {
       val v = this.value(c,s.init)
       if (mfIsHeap(t)) {
@@ -142,6 +150,11 @@ partial fun MfLower.stmt(&mut this,c: &MfEnv,s: &MfStmt) {
     else if (loc is MfLoc.Slot) {
       val v = this.value(c,s.value)
       this.emit(FI.Mov(loc.id,v))
+    } else if (loc is MfLoc.Mem && mfIsAgg(t)) {
+      val heap = c.heapAgg(ty)
+      val src = if (!heap && c.core.isPlaceRead(s.value)) this.aggPtr(c,s.value) else this.aggCopy(c,s.value)
+      if (heap) { this.slots(c,loc.a,ty,1) }
+      if (c.layout[ty].size > 0) { this.emit(FI.Memcpy(loc.a,src,c.layout[ty].size)) }
     } else if (loc is MfLoc.Mem) {
       val v = this.scalar(c,s.value)
       if (mfIsHeap(t)) {
