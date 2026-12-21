@@ -61,6 +61,8 @@ partial fun main(io: Io): U8 {
     }
     return 0
   }
+  val gpuErr = testGpu()
+  if (gpuErr.len != 0) { io.err.println(gpuErr); return 17 }
   val env = checkedCore()
   var m = mfEmptyModule(Bytes())
   val err = mfLowerProgram(env,b"aarch64-unknown-linux-gnu",m)
@@ -166,4 +168,46 @@ partial fun goldenCore(laws: Bool): MfEnv {
   c.program.funcs = fs
   c.exprs = es
   mfEnv(c,layout)
+}
+
+partial fun testGpu(): Bytes {
+  var m = mfEmptyModule(Bytes())
+  var f = mfFunc(b"a$f")
+  f.params = mfOne(0)
+  f.locals.push(FLocal(0,b"p",mfPtr(),false,0))
+  f.locals.push(FLocal(1,b"i",mfBv(64),true,0))
+  f.locals.push(FLocal(2,b"done",mfBv(1),false,0))
+  f.locals.push(FLocal(3,b"chunk",mfPtr(),false,0))
+  var seq = mfInst(FI.Bin(2,18,64,lloc(1),lword(4)))
+  seq.push(FI.BrIf(lloc(2),b"end"))
+  seq.push(FI.Addr(3,FAddr(lloc(0),lloc(1),8,0)))
+  seq.push(FI.Store(64,mfAddr(lloc(3),0),lloc(1)))
+  seq.push(FI.Bin(1,0,64,lloc(1),lword(1)))
+  seq.push(FI.Br(b"lp"))
+  val lp = mfBody(m.bodies,seq)
+  val blk = mfBody(m.bodies,mfInst(FI.Loop(b"lp",lp)))
+  var body = mfInst(FI.Mov(1,lword(0)))
+  body.push(FI.Block(b"end",blk))
+  body.push(FI.Ret(Buf<FOp>()))
+  f.body = mfBody(m.bodies,body)
+  m.funcs.push(f)
+  var loops = Buf<MfGpuLoop>()
+  var ws = Buf<Bool>()
+  ws.push(true)
+  loops.push(MfGpuLoop(b"a$f",b"end",b"lp",MfPosCore(2,2),ws,Buf<FExtent>()))
+  var ks = Buf<MfKernel>()
+  val err = mfExtract(m,loops,b"clever_metal",ks)
+  if (err.len != 0) { return err }
+  if (ks.len != 1 || !feq(ks[0].name,b"clever_metal_a_f_k0") || ks[0].strides[0] != 8) { return b"kernel metadata" }
+  val k = ks[0].module.share()
+  if (k.funcs[0].params.len != 2 || k.funcs[0].params[1] != 3 || k.bodies[k.funcs[0].body].len != 3) { return b"kernel signature or body" }
+  var stubs = Buf<Bytes>()
+  stubs.push(ks[0].name.share())
+  mfGpuFence(m,stubs)
+  val host = m.bodies[m.funcs[0].body].share()
+  if (host.len != 4 || m.imports.len != 2) { return b"host launch" }
+  val launch = host[1].share()
+  val fence = host[2].share()
+  if (launch is FI.Extern && launch.args.len == 2 && launch.args[0].v == 4 && fence is FI.Extern && feq(fence.name,mfFenceName())) { return Bytes() }
+  b"missing fence"
 }

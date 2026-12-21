@@ -114,7 +114,7 @@ partial fun MfLower.param(&mut this,c: &MfEnv,p: &MfParam,g: &mut FFunc) {
     if (t is MfTy.Record && lprefix(t.name,b"Locked$")) { g.aliased.push(id) }
   } else { this.bindVar(p.name,MfBinding.Val(lloc(id))) }
 }
-partial fun mfLowerFunc(m: &mut FModule,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
+partial fun mfLowerFunc(m: &mut FModule,loops: &mut Buf<MfGpuLoop>,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
   var b = mfLower(m.bodies.share())
   m.bodies = Buf<Buf<FI>>()
   b.fname = name.share()
@@ -138,6 +138,12 @@ partial fun mfLowerFunc(m: &mut FModule,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper
     b.retE(c,f.body.id)
   }
   if (b.error.len != 0) { return ll4(b"Lower: in function `",g.name,b"`: ",b.error) }
+  for (j in 0u64 until b.st.gpuLoops.len) {
+    var loop = b.st.gpuLoops[j].share()
+    loop.func = g.name.share()
+    loop.extents = b.st.ptrExtents.share()
+    loops.push(loop)
+  }
   g.extents = b.st.ptrExtents.share()
   g.loadBounds = b.st.loadBounds.share()
   g.cold = f.cold && !wrapper
@@ -196,6 +202,10 @@ partial fun MfEnv.usesHeap(&this,f: &MfFunc): Bool {
 }
 // This entry handles the non-expanding, assumption-free Lower path.
 partial fun mfLowerProgram(c: &MfEnv,triple: Bytes,out: &mut FModule): Bytes {
+  var loops = Buf<MfGpuLoop>()
+  mfLowerWithLoops(c,triple,out,loops)
+}
+partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &mut Buf<MfGpuLoop>): Bytes {
   var m = mfEmptyModule(triple)
   var heap = false
   var abi = false
@@ -214,7 +224,7 @@ partial fun mfLowerProgram(c: &MfEnv,triple: Bytes,out: &mut FModule): Bytes {
     if (f.isExtern) {
       m.imports.push(c.lowerImport(f))
       if (checked || lprefix(f.name,b"clever_mmio_")) {
-        val err = mfLowerFunc(m,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
+        val err = mfLowerFunc(m,loops,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
         if (err.len != 0) { return err }
       }
     } else {
@@ -223,10 +233,10 @@ partial fun mfLowerProgram(c: &MfEnv,triple: Bytes,out: &mut FModule): Bytes {
       if (checked) {
         name = ll2(f.name,b"$impl")
         if (c.funcs.find(name) != 0) { return ll5(b"Lower: function name `",name,b"` is reserved for the body of `",f.name,b"`") }
-        val err = mfLowerFunc(m,c,f,lcopy(f.name),true,name.share(),f.isExport)
+        val err = mfLowerFunc(m,loops,c,f,lcopy(f.name),true,name.share(),f.isExport)
         if (err.len != 0) { return err }
       }
-      val err = mfLowerFunc(m,c,f,name,false,Bytes(),f.isExport && !checked)
+      val err = mfLowerFunc(m,loops,c,f,name,false,Bytes(),f.isExport && !checked)
       if (err.len != 0) { return err }
     }
   }
