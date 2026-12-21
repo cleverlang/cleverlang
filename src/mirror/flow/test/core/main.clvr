@@ -39,6 +39,28 @@ partial fun checkedCore(): MfEnv {
 }
 
 partial fun main(io: Io): U8 {
+  if (io.args.len() >= 2 && feq(io.args.bytes(0),b"golden")) {
+    if ((io.args.len()-1)%3 != 0) { return 12 }
+    var j = 1u64
+    while (j < io.args.len()) {
+      val laws = feq(io.args.bytes(j),b"laws")
+      val path = io.args.bytes(j+1)
+      var ok = true
+      val bytes = readFile(io.fs,path,ok)
+      val ref = decodeFlow(bytes.share(),ok)
+      if (!ok) { return 13 }
+      val result = mfBuildNative(goldenCore(laws),ref.triple.share(),true,mfOptOptions())
+      if (result.error.len > 0) { io.err.println(result.error); return 14 }
+      val ours = encodeFlow(result.module,bytes.len)
+      if (!feq(bytes,ours)) { io.err.println(ll2(path,b" flow mismatch")); return 15 }
+      val expected = readFile(io.fs,io.args.bytes(j+2),ok)
+      val ll = emitLLVM(result.module,4096,ok)
+      if (!ok || !feq(ll,expected)) { io.err.println(ll2(path,b" LLVM mismatch")); return 16 }
+      io.out.println(ll5(path,b" Flow ",lnum(ours.len),b" LLVM ",lnum(ll.len)))
+      j = j+3
+    }
+    return 0
+  }
   val env = checkedCore()
   var m = mfEmptyModule(Bytes())
   val err = mfLowerProgram(env,b"aarch64-unknown-linux-gnu",m)
@@ -97,4 +119,51 @@ partial fun arrayCore(): MfEnv {
   es.push(MfExpr.Block(0,mfOne(0),6))
   core.exprs = es
   mfEnv(core,layout)
+}
+
+// Typed bodies of tests/cases/laws and tests/cases/sandbox_read.
+// Law proofs are erased before Flow lowering.
+partial fun goldenCore(laws: Bool): MfEnv {
+  val old = checkedCore()
+  var c = old.core.share()
+  var layout = old.layout.share()
+  c.types.push(MfTy.Uint(64))
+  layout.push(MfLayout(8,8,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  var f = c.program.funcs[0].share()
+  f.params.truncate(1)
+  f.eff = MfEff(false,false,false)
+  f.noabort = false
+  var es = Buf<MfExpr>()
+  var fs = Buf<MfFunc>()
+  if (laws) {
+    es.push(MfExpr.Var(0,b"x",MfBorrowMode.Own))
+    es.push(MfExpr.Binary(0,MfPosCore(4,27),MfBinOp.AddWrap,0,0))
+    f.isExport = false
+    f.name = b"double"
+    f.body = MfOption(true,1)
+    fs.push(f.share())
+    var args = Buf<MfCallArg>()
+    args.push(MfCallArg.Val(0))
+    es.push(MfExpr.Call(0,MfPosCore(19,33),b"double",args))
+    f.name = b"twice"
+    f.isExport = true
+    f.body = MfOption(true,2)
+    fs.push(f.share())
+    es.push(MfExpr.Var(1,b"x",MfBorrowMode.Own))
+    es.push(MfExpr.Binary(1,MfPosCore(20,35),MfBinOp.Bxor,3,3))
+    f.name = b"xorSelf"
+    f.body = MfOption(true,4)
+  } else {
+    es.push(MfExpr.Var(1,b"x",MfBorrowMode.Own))
+    es.push(MfExpr.Lit(1,2))
+    es.push(MfExpr.Binary(1,MfPosCore(1,33),MfBinOp.MulWrap,0,1))
+    f.name = b"twice"
+  }
+  f.ret = 1
+  f.params[0].ty = 1
+  fs.push(f)
+  c.program.funcs = fs
+  c.exprs = es
+  mfEnv(c,layout)
 }
