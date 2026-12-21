@@ -1,0 +1,62 @@
+package cleverc
+
+// Elab.lean 2333–2355. A break inside another loop leaves that loop.
+partial fun SyntaxArena.lanesForbidden(&this,inLoop: Bool,ss: &Buf<U64>): PosMessage? {
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    val err: PosMessage? = when (s) {
+      is SyntaxStmt.Ret -> Some(PosMessage(s.pos,b"`return`"))
+      is SyntaxStmt.Brk -> if (inLoop) null else Some(PosMessage(s.pos,b"`break`"))
+      is SyntaxStmt.ForChunks -> {
+        if (s.parMode == ParMode.Cpu) { return Some(PosMessage(s.pos,b"`par for`")) }
+        if (s.parMode == ParMode.Gpu) { return Some(PosMessage(s.pos,b"`par(gpu) for`")) }
+        this.lanesForbidden(true,s.body)
+      }
+      is SyntaxStmt.LanesFor -> Some(PosMessage(s.pos,b"a nested `lanes for`"))
+      is SyntaxStmt.ForRange -> this.lanesForbidden(true,s.body)
+      is SyntaxStmt.ForIn -> this.lanesForbidden(true,s.body)
+      is SyntaxStmt.WhileLoop -> {
+        val cond = this.lanesForbiddenE(inLoop,s.cond)
+        if (cond != null) { return Some(cond.share()) }
+        val m = s.measure
+        if (m != null) {
+          val measure = this.lanesForbiddenE(inLoop,m)
+          if (measure != null) { return Some(measure.share()) }
+        }
+        this.lanesForbidden(true,s.body)
+      }
+      is SyntaxStmt.ValDecl -> this.lanesForbiddenE(inLoop,s.init)
+      is SyntaxStmt.VarDecl -> this.lanesForbiddenE(inLoop,s.init)
+      is SyntaxStmt.Expr -> this.lanesForbiddenE(inLoop,s.e)
+      is SyntaxStmt.ValTuple -> this.lanesForbiddenE(inLoop,s.init)
+      is SyntaxStmt.Assign -> this.lanesForbiddenE(inLoop,s.value)
+    }
+    if (err != null) { return Some(err.share()) }
+  }
+  null
+}
+partial fun SyntaxArena.lanesForbiddenE(&this,inLoop: Bool,id: U64): PosMessage? {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.Block -> this.lanesForbidden(inLoop,e.stmts)
+    is SyntaxExpr.IfE -> {
+      val c = this.lanesForbiddenE(inLoop,e.cond)
+      if (c != null) { return Some(c.share()) }
+      val t = this.lanesForbiddenE(inLoop,e.thenB)
+      if (t != null) { return Some(t.share()) }
+      val b = e.elseB
+      if (b == null) null else this.lanesForbiddenE(inLoop,b)
+    }
+    is SyntaxExpr.WhenE -> {
+      for (i in 0u64 until e.arms.len) {
+        val c = this.lanesForbiddenE(inLoop,e.arms[i].cond)
+        if (c != null) { return Some(c.share()) }
+        val t = this.lanesForbiddenE(inLoop,e.arms[i].body)
+        if (t != null) { return Some(t.share()) }
+      }
+      val b = e.elseB
+      if (b == null) null else this.lanesForbiddenE(inLoop,b)
+    }
+    else -> null
+  }
+}

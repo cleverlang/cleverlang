@@ -1,0 +1,221 @@
+package cleverc
+
+// Elab.lean 2190–2330.
+partial fun SyntaxArena.syntaxRoot(&this,id: U64): Bytes {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.Ident -> e.name.share()
+    is SyntaxExpr.Index -> this.syntaxRoot(e.arr)
+    is SyntaxExpr.Field -> this.syntaxRoot(e.recv)
+    is SyntaxExpr.MethodCall -> {
+      if (coreEq(e.method,b"sub") || coreEq(e.method,b"sub$") || corePrefix(e.method,b"records<")) {
+        return this.syntaxRoot(e.recv)
+      }
+      b"?"
+    }
+    else -> b"?"
+  }
+}
+fun describeKind(kind: LocalKind?): Bytes {
+  if (kind == null) { return b"a constant" }
+  val k = kind
+  when (k) {
+    is LocalKind.Val -> b"a `val` (declare it with `var` to make it mutable)"
+    is LocalKind.Var -> b"a `var`"
+    is LocalKind.ForVar -> b"a `for` loop variable"
+    is LocalKind.Param -> {
+      when (k.m) {
+        is BorrowMode.Own -> b"a by-value parameter (declare it `&mut` to modify the caller's value)"
+        is BorrowMode.Ref -> b"a `&` (read-only) parameter"
+        is BorrowMode.RefMut -> b"a `&mut` parameter"
+      }
+    }
+  }
+}
+partial fun SyntaxArena.simpleLValue(&this,id: U64): Bool {
+  val lv = this.lvalues[id].share()
+  when (lv) {
+    is SyntaxLValue.Var -> true
+    is SyntaxLValue.Index -> {
+      if (!this.simpleLValue(lv.base)) { return false }
+      val e = this.exprs[lv.idx].share()
+      e is SyntaxExpr.Ident || e is SyntaxExpr.IntLit
+    }
+    is SyntaxLValue.Field -> this.simpleLValue(lv.base)
+  }
+}
+partial fun SyntaxArena.lvalueExpr(&mut this,id: U64): U64 {
+  val lv = this.lvalues[id].share()
+  val e = when (lv) {
+    is SyntaxLValue.Var -> SyntaxExpr.Ident(lv.pos,lv.name.share())
+    is SyntaxLValue.Index -> SyntaxExpr.Index(lv.pos,this.lvalueExpr(lv.base),lv.idx)
+    is SyntaxLValue.Field -> SyntaxExpr.Field(lv.pos,this.lvalueExpr(lv.base),lv.name.share())
+  }
+  this.addExpr(e)
+}
+fun SyntaxArena.isTemplate(&this,d: &SyntaxDecl): Bool {
+  for (i in 0u64 until d.params.len) {
+    if (this.types[d.params[i].ty].share() is SyntaxTypeExpr.Fn) { return true }
+  }
+  false
+}
+partial fun TypePool.fnTyStr(&this,ps: &Buf<ModeTy>,r: U64,isOnce: Bool,hasRecv: Bool): Bytes {
+  var out = if (isOnce) b"once (" else b"("
+  for (i in 0u64 until ps.len) {
+    if (i != 0u64 && (!hasRecv || i != 1u64)) { out.append(b", ") }
+    out.append(ps[i].mode.render())
+    out.append(this.render(ps[i].ty))
+    if (i == 0u64 && hasRecv) { out.append(b").(") }
+  }
+  out.append(b") -> ")
+  out.append(this.render(r))
+  out
+}
+fun sameModes(ps: &Buf<ModeTy>,qs: &Buf<ModeTy>): Bool {
+  if (ps.len != qs.len) { return false }
+  for (i in 0u64 until ps.len) { if (ps[i] != qs[i]) { return false } }
+  true
+}
+partial fun St.fnTypeOf(&mut this,pool: &mut TypePool,ps: Buf<ModeTy>,ret: U64): U64 {
+  for (i in 0u64 until this.fnTypes.len) {
+    if (sameModes(ps,this.fnTypes[i].params) && this.fnTypes[i].ret == ret) {
+      return pool.intern(Ty.Adt(this.fnTypes[i].name.share(),Buf<U64>()))
+    }
+  }
+  val n = coreEnclose(b"Fn<",pool.fnTyStr(ps,ret,false,false),b">")
+  this.fnTypes.push(FnType(n.share(),ps,ret))
+  this.datas.push(DataDef(n.share(),Buf<FieldDef>(),true,Buf<VariantDef>(),null,Buf<Bytes>(),null,0u64))
+  pool.intern(Ty.Adt(n,Buf<U64>()))
+}
+fun St.fnSig(&this,t: &Ty): FnType? {
+  if (t is Ty.Adt) {
+    if (t.args.len != 0u64) { return null }
+    for (i in 0u64 until this.fnTypes.len) {
+      if (coreEq(t.name,this.fnTypes[i].name)) { return Some(this.fnTypes[i].share()) }
+    }
+  }
+  null
+}
+fun fnApplyName(n: &Bytes): Bytes = coreCat(n,b"$apply")
+fun St.fnAddArm(&mut this,n: &Bytes,target: Bytes,caps: Buf<U64>): U64 {
+  var k = 0u64
+  for (i in 0u64 until this.fnArms.len) { if (coreEq(this.fnArms[i].name,n)) { k = k+1u64 } }
+  var fs = Buf<FieldDef>()
+  for (i in 0u64 until caps.len) { fs.push(publicField(coreCat(b"c",coreNat(i)),caps[i])) }
+  val v = VariantDef(coreCat(b"F",coreNat(k)),fs,k)
+  this.fnArms.push(Instance(corePart(n,0u64,n.len),target,caps))
+  for (i in 0u64 until this.datas.len) {
+    if (coreEq(this.datas[i].name,n)) { this.datas[i].variants.push(v.share()) }
+  }
+  k
+}
+
+data PosMessage(val pos: Pos,val msg: Bytes)
+fun onceLoopError(p: Pos,g: &Bytes): PosMessage =
+  PosMessage(p,coreEnclose(b"the `once` function parameter `",g,b"` is used inside a loop"))
+partial fun SyntaxArena.onceOpt(&this,g: &Bytes,x: U64?): Result<U64,PosMessage> =
+  if (x == null) Ok(0u64) else this.onceE(g,x)
+partial fun SyntaxArena.onceE(&this,g: &Bytes,id: U64): Result<U64,PosMessage> {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.Ident -> Ok(if (coreEq(e.name,g)) 1u64 else 0u64)
+    is SyntaxExpr.Call -> Ok((if (coreEq(e.callee,g)) 1u64 else 0u64) + this.onceArgs(g,e.args)?)
+    is SyntaxExpr.TyCall -> this.onceArgs(g,e.args)
+    is SyntaxExpr.MethodCall -> Ok(this.onceE(g,e.recv)? + this.onceArgs(g,e.args)?)
+    is SyntaxExpr.Field -> this.onceE(g,e.recv)
+    is SyntaxExpr.TupleField -> this.onceE(g,e.recv)
+    is SyntaxExpr.Unary -> this.onceE(g,e.arg)
+    is SyntaxExpr.TryE -> this.onceE(g,e.e)
+    is SyntaxExpr.Unwrap -> this.onceE(g,e.e)
+    is SyntaxExpr.IsE -> this.onceE(g,e.e)
+    is SyntaxExpr.Arena -> this.onceE(g,e.body)
+    is SyntaxExpr.ArrayRepeat -> this.onceE(g,e.elem)
+    is SyntaxExpr.Index -> Ok(this.onceE(g,e.arr)? + this.onceE(g,e.idx)?)
+    is SyntaxExpr.Binary -> Ok(this.onceE(g,e.lhs)? + this.onceE(g,e.rhs)?)
+    is SyntaxExpr.Elvis -> Ok(this.onceE(g,e.lhs)? + this.onceE(g,e.rhs)?)
+    is SyntaxExpr.IfE -> Ok(this.onceE(g,e.cond)? + coreMax(this.onceE(g,e.thenB)?,this.onceOpt(g,e.elseB)?))
+    is SyntaxExpr.WhenE -> {
+      var conds = 0u64
+      var best = this.onceOpt(g,e.elseB)?
+      for (i in 0u64 until e.arms.len) {
+        conds = conds + this.onceE(g,e.arms[i].cond)?
+        best = coreMax(best,this.onceE(g,e.arms[i].body)?)
+      }
+      Ok(conds+best)
+    }
+    is SyntaxExpr.WhenS -> {
+      var best = this.onceOpt(g,e.elseB)?
+      for (i in 0u64 until e.arms.len) { best = coreMax(best,this.onceE(g,e.arms[i].body)?) }
+      Ok(this.onceE(g,e.subj)? + best)
+    }
+    is SyntaxExpr.Block -> this.onceS(g,e.stmts)
+    is SyntaxExpr.ArrayLit -> {
+      var n = 0u64
+      for (i in 0u64 until e.elems.len) { n = n + this.onceE(g,e.elems[i])? }
+      Ok(n)
+    }
+    is SyntaxExpr.Tuple -> {
+      var n = 0u64
+      for (i in 0u64 until e.elems.len) { n = n + this.onceE(g,e.elems[i])? }
+      Ok(n)
+    }
+    is SyntaxExpr.SafeMember -> {
+      val n = this.onceE(g,e.recv)?
+      val args = e.args.share() ?: Buf<SyntaxArg>()
+      Ok(n + this.onceArgs(g,args)?)
+    }
+    is SyntaxExpr.VecCons -> this.onceArgs(g,e.args)
+    is SyntaxExpr.BufCons -> this.onceArgs(g,e.args)
+    is SyntaxExpr.Lambda -> {
+      if (this.onceS(g,e.body)? > 0u64) {
+        return Err(PosMessage(e.pos,coreEnclose(b"the `once` function parameter `",g,b"` is used inside a lambda, which may run more than once")))
+      }
+      Ok(0u64)
+    }
+    is SyntaxExpr.ParReduce -> {
+      if (this.onceE(g,e.body)? > 0u64) { return Err(onceLoopError(e.pos,g)) }
+      Ok(0u64)
+    }
+    else -> Ok(0u64)
+  }
+}
+partial fun SyntaxArena.onceArgs(&this,g: &Bytes,args: &Buf<SyntaxArg>): Result<U64,PosMessage> {
+  var n = 0u64
+  for (i in 0u64 until args.len) { n = n + this.onceE(g,args[i].value)? }
+  Ok(n)
+}
+partial fun SyntaxArena.onceS(&this,g: &Bytes,ss: &Buf<U64>): Result<U64,PosMessage> {
+  var n = 0u64
+  for (i in 0u64 until ss.len) { n = n + this.onceStmt(g,ss[i])? }
+  Ok(n)
+}
+partial fun SyntaxArena.onceStmt(&this,g: &Bytes,id: U64): Result<U64,PosMessage> {
+  val s = this.stmts[id].share()
+  when (s) {
+    is SyntaxStmt.ValDecl -> this.onceE(g,s.init)
+    is SyntaxStmt.VarDecl -> this.onceE(g,s.init)
+    is SyntaxStmt.Expr -> this.onceE(g,s.e)
+    is SyntaxStmt.ValTuple -> this.onceE(g,s.init)
+    is SyntaxStmt.Assign -> this.onceE(g,s.value)
+    is SyntaxStmt.Ret -> this.onceOpt(g,s.value)
+    is SyntaxStmt.ForRange -> {
+      if (this.onceS(g,s.body)? > 0u64) { return Err(onceLoopError(s.pos,g)) }
+      Ok(this.onceE(g,s.lo)? + this.onceE(g,s.hi)?)
+    }
+    is SyntaxStmt.LanesFor -> {
+      if (this.onceS(g,s.body)? > 0u64) { return Err(onceLoopError(s.pos,g)) }
+      Ok(this.onceE(g,s.lo)? + this.onceE(g,s.hi)?)
+    }
+    is SyntaxStmt.ForChunks -> {
+      if (this.onceS(g,s.body)? > 0u64) { return Err(onceLoopError(s.pos,g)) }
+      Ok(0u64)
+    }
+    is SyntaxStmt.WhileLoop -> {
+      if (this.onceS(g,s.body)? + this.onceE(g,s.cond)? + this.onceOpt(g,s.measure)? > 0u64) {
+        return Err(onceLoopError(s.pos,g))
+      }
+      Ok(0u64)
+    }
+    else -> Ok(0u64)
+  }
+}
