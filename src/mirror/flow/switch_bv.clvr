@@ -1,0 +1,119 @@
+package cleverc
+
+import self.flow.*
+
+// 0 unknown, 1 inSet, 2 rng, 3 const, 4 num.
+data MfBV(val tag: U8,val x: U64,val w: U64,val lo: U128,val hi: U128,val keys: Buf<U128>)
+partial fun mfBV(tag: U8,n: U128): MfBV = MfBV(tag,0,0,n,0,Buf<U128>())
+partial fun mfBVConst(b: Bool): MfBV = mfBV(3,mfBool(b).v)
+partial fun mfBVRange(x: U64,w: U64,lo: U128,hi: U128): MfBV {
+  if (hi < lo) { return mfBVConst(false) }
+  if (hi-lo >= 256) { return MfBV(2,x,w,lo,hi,Buf<U128>()) }
+  var keys = Buf<U128>()
+  for (j in 0u64 until (hi-lo).truncU64()+1) { keys.push(lo+j.toU128()) }
+  MfBV(1,x,w,0,0,keys)
+}
+partial fun mfBVEqual(a: &MfBV,b: &MfBV): Bool {
+  if (a.tag != b.tag || a.x != b.x || a.w != b.w || a.lo != b.lo || a.hi != b.hi || a.keys.len != b.keys.len) { return false }
+  for (j in 0u64 until a.keys.len) { if (a.keys[j] != b.keys[j]) { return false } }
+  true
+}
+partial fun mfBVCombine(a: &MfBV,b: &MfBV,orOp: Bool): MfBV {
+  if (a.tag == 0 || b.tag == 0) { return mfBV(0,0) }
+  if (a.tag == 3) { return if ((a.lo != 0) == orOp) a.share() else b.share() }
+  if (b.tag == 3) { return if ((b.lo != 0) == orOp) b.share() else a.share() }
+  if (a.x != b.x || a.w != b.w || a.tag == 4 || b.tag == 4) { return mfBV(0,0) }
+  var keys = Buf<U128>()
+  if (orOp) {
+    if (a.tag != 1 || b.tag != 1) { return mfBV(0,0) }
+    keys.append(a.keys)
+    for (j in 0u64 until b.keys.len) { if (!mfKey(a.keys,b.keys[j])) { keys.push(b.keys[j]) } }
+  } else if (a.tag == 2 && b.tag == 2) {
+    return mfBVRange(a.x,a.w,lmax(a.lo,b.lo),lmin(a.hi,b.hi))
+  } else if (a.tag == 2) { return mfBVCombine(b,a,false) }
+  else {
+    for (j in 0u64 until a.keys.len) {
+      val k = a.keys[j]
+      if (if (b.tag == 1) mfKey(b.keys,k) else b.lo <= k && k <= b.hi) { keys.push(k) }
+    }
+  }
+  MfBV(1,a.x,a.w,0,0,keys)
+}
+partial fun mfCmpBV(op: U8,x: U64,w: U64,k: U128): MfBV {
+  if (op == 13) { return mfBVRange(x,w,k,k) }
+  if (op == 15) { return if (k == 0) mfBVConst(false) else mfBVRange(x,w,0,k-1) }
+  if (op == 16) { return mfBVRange(x,w,0,k) }
+  if (op == 17) { return if (k == lmask(128)) mfBVConst(false) else mfBVRange(x,w,k+1,lmask(w)) }
+  if (op == 18) { return mfBVRange(x,w,k,lmask(w)) }
+  mfBV(0,0)
+}
+data MfBVEnv(val ids: Buf<U64>,val vals: Buf<MfBV>)
+partial fun MfBVEnv.op(&this,a: FOp,num: Bool): MfBV {
+  if (a.w != 0) { return if (num) mfBV(4,a.v) else mfBVConst(a.v != 0) }
+  var j = this.ids.len
+  while (j > 0) {
+    j = j-1
+    if (lis(a,this.ids[j])) { return this.vals[j].share() }
+  }
+  mfBV(0,0)
+}
+partial fun MfBVEnv.bind(&mut this,d: U64,v: MfBV): Bool {
+  this.ids.push(d)
+  val ok = v.tag != 0
+  this.vals.push(v)
+  ok
+}
+partial fun MfBVEnv.bin(&this,k: U8,w: U64,a: FOp,b: FOp): MfBV {
+  if (w == 1 && (k == 6 || k == 7)) { return mfBVCombine(this.op(a,false),this.op(b,false),k == 7) }
+  val av = this.op(a,true)
+  val bv = this.op(b,true)
+  if (w != 1 && (k <= 2 || (k >= 6 && k <= 10))) {
+    if (av.tag == 4 && bv.tag == 4) { return mfBV(4,mfBinNat(k,w,av.lo,bv.lo)) }
+  } else if (av.tag != 4 && bv.tag == 4 && a.w == 0) { return mfCmpBV(k,a.v.truncU64(),w,bv.lo) }
+  else if (av.tag == 4 && bv.tag != 4 && b.w == 0 && k >= 13 && k <= 18) {
+    return mfCmpBV(if (k < 15) k else if (k < 17) k+2 else k-2,b.v.truncU64(),w,av.lo)
+  }
+  mfBV(0,0)
+}
+partial fun mfBVMerge(c: &MfBV,t: &MfBV,e: &MfBV): MfBV {
+  if (t.tag == 0 || e.tag == 0) { return mfBV(0,0) }
+  if (c.tag == 3) { return if (c.lo == 1) t.share() else e.share() }
+  if (mfBVEqual(t,e)) { return t.share() }
+  if (t.tag == 3 && t.lo == 1) { return mfBVCombine(c,e,true) }
+  if (e.tag == 3 && e.lo == 0) { return mfBVCombine(c,t,false) }
+  mfBV(0,0)
+}
+partial fun MfBVEnv.evalPre(&mut this,bs: &Buf<Buf<FI>>,xs: &Buf<FI>): Bool {
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Bin) {
+      val v = this.bin(i.op,i.w,i.a,i.b)
+      if (!this.bind(i.d,v)) { return false }
+    } else if (i is FI.Trunc) {
+      val a = this.op(i.a,true)
+      if (a.tag != 4 || !this.bind(i.d,mfBV(4,mfWrap(i.to,a.lo)))) { return false }
+    } else if (i is FI.Zext) {
+      val a = this.op(i.a,true)
+      if (a.tag != 4 || !this.bind(i.d,a)) { return false }
+    } else if (i is FI.Mov) {
+      val a = this.op(i.a,i.a.w != 1)
+      if (!this.bind(i.d,a)) { return false }
+    } else if (i is FI.Ite) {
+      val c = this.op(i.cond,false)
+      var t = this.share()
+      var e = this.share()
+      if (c.tag == 0 || !t.evalPre(bs,bs[i.yes]) || !e.evalPre(bs,bs[i.no])) { return false }
+      val wt = mfAccess(bs,i.yes,true)
+      val we = mfAccess(bs,i.no,true)
+      for (k in 0u64 until we.len) { this.bind(we[k],mfBV(0,0)) }
+      for (k in 0u64 until wt.len) {
+        val d = wt[k]
+        if (mfHas(we,d)) {
+          val v = mfBVMerge(c,t.op(lloc(d),false),e.op(lloc(d),false))
+          if (!this.bind(d,v)) { return false }
+        } else { this.bind(d,mfBV(0,0)) }
+      }
+    } else { return false }
+  }
+  true
+}
