@@ -1,0 +1,64 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfPrimW(w: U64): Bytes = ll3(b"(Clever.Flow.W.w",lnum(w),b")")
+partial fun mfIntPrim(check: Bool,signed: Bool,fw: U64,tw: U64): Bytes =
+  ll7(b"Clever.Prim.float (Clever.FloatPrim.",if (check) b"toIntOk " else b"toInt ",
+    if (signed) b"true " else b"false ",mfPrimW(fw),b" ",mfPrimW(tw),b")")
+partial fun MfLower.floatCast(&mut this,v: FOp,fw: U64,tw: U64,signed: Bool): FOp {
+  val ok = this.temp(1)
+  this.emit(FI.Prim(mfOne(ok),mfIntPrim(true,signed,fw,tw),mfArg(v)))
+  val bad = this.temp(1)
+  this.emit(FI.Not(bad,1,lloc(ok)))
+  this.trapIf(lloc(bad),0)
+  val d = this.temp(tw)
+  this.emit(FI.Prim(mfOne(d),mfIntPrim(false,signed,fw,tw),mfArg(v)))
+  lloc(d)
+}
+partial fun mfVecCast(w: U64,n: U64,to: U64,count: U64): Bytes =
+  ll9(b"Clever.Prim.vec (Clever.VecPrim.cast ",mfPrimW(w),b" ",lnum(n),b" ",mfPrimW(to),b" ",lnum(count),b")")
+// Serial uses the pretty-printed primitive. Flatten the outer group
+// and then the constructor group if they fit in 120 columns.
+partial fun mfVecShuffle(n: U64,idx: &Buf<U64>): Bytes {
+  val head = b"Clever.Prim.vec"
+  val tag = b"(Clever.VecPrim.shuffle"
+  val lane = mfPrimW(8)
+  var list = b"["
+  for (j in 0u64 until idx.len) {
+    if (j > 0) { list.append(b", ") }
+    list.append(lnum(idx[j]))
+  }
+  list.append(b"])")
+  val ctor = ll7(tag,b" ",lane,b" ",lnum(n),b" ",list)
+  if (head.len+1+ctor.len <= 120) { return ll3(head,b" ",ctor) }
+  if (2+ctor.len <= 120) { return ll3(head,b"\n  ",ctor) }
+  var out = ll9(head,b"\n  ",tag,b"\n    ",lane,b"\n    ",lnum(n),b"\n    ",b"[")
+  var col = 5u64
+  for (j in 0u64 until idx.len) {
+    val item = lnum(idx[j])
+    if (j > 0) {
+      out.push(44)
+      if (col+2+item.len+(if (j+1 == idx.len) 2u64 else 1u64) > 120) { out.append(b"\n     "); col = 5 }
+      else { out.push(32); col = col+2 }
+    }
+    out.append(item)
+    col = col+item.len
+  }
+  out.append(b"])")
+  out
+}
+partial fun MfLower.vswap(&mut this,w: U64,n: U64,v: FOp): FOp {
+  if (w == 8) { return v }
+  val k = mfBytes(w)
+  val nb = n*k
+  val bytes = this.fresh(FTy(8,nb),b"vbytes",false)
+  this.emit(FI.Prim(mfOne(bytes),mfVecCast(w,n,8,nb),mfArg(v)))
+  var idx = Buf<U64>()
+  for (i in 0u64 until nb) { idx.push((i/k)*k+(k-1-i%k)) }
+  val rev = this.fresh(FTy(8,nb),b"vrev",false)
+  this.emit(FI.Prim(mfOne(rev),mfVecShuffle(nb,idx),mfArg(lloc(bytes))))
+  val d = this.fresh(FTy(w,n),b"vbsw",false)
+  this.emit(FI.Prim(mfOne(d),mfVecCast(8,nb,w,n),mfArg(lloc(rev))))
+  lloc(d)
+}
