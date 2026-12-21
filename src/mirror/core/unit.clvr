@@ -544,3 +544,54 @@ export partial fun mirrorTemplateChecks(): Bool {
   if (check is Ok) { return check.value }
   false
 }
+
+partial fun mirrorParallelCheck(): Result<Bool,Bytes> {
+  val p = Pos(4u64,8u64)
+  var sx = syntaxArena()
+  var args = Buf<SyntaxArg>()
+  args.push(SyntaxArg(p,null,sx.natLit(p,12u64),false))
+  args.push(SyntaxArg(p,null,sx.natLit(p,13u64),false))
+  var ctx = ElabContext(initSt(Buf<SyntaxDecl>(),Platform(b"linux",b"x86_64")),coreArena(),sx)
+  val h = unitResolveHooks()
+  val id = ctx.elabParLet(h,p,args,null)?
+  val out = ctx.a.exprs[id].share()
+  if (out is Expr.Block) {
+    if (out.stmts.len != 3u64 || ctx.s.f.counter != 3u64 || ctx.s.f.loops.len != 0u64) { return Ok(false) }
+    for (i in 0u64 until 2u64) {
+      val s = ctx.a.stmts[out.stmts[i]].share()
+      if (s is Stmt.Let) {
+        if (!s.mutable || !coreEq(s.name,coreCat(b"par$r'",coreNat(i+2u64)))) { return Ok(false) }
+      } else { return Ok(false) }
+    }
+    val loop = ctx.a.stmts[out.stmts[2]].share()
+    if (loop is Stmt.ForChunks) {
+      if (loop.parMode != ParMode.Cpu || !coreEq(loop.idx,b"par$k'1") || loop.srcs.len != 0u64) { return Ok(false) }
+    } else { return Ok(false) }
+  } else { return Ok(false) }
+  var a = ctx.a.share()
+  val t = a.types.intern(tyU64())
+  val task = a.types.intern(Ty.Record(b"Task$U64"))
+  val opt = a.types.intern(tyOption(task))
+  val rec = a.types.intern(Ty.Record(b"Holder"))
+  var env = Buf<DataDef>()
+  env.push(DataDef(b"Holder",payloadField(b"task",opt),false,Buf<VariantDef>(),null,Buf<Bytes>(),null,0u64))
+  var tys = Buf<NamedTy>()
+  tys.push(NamedTy(b"Task$U64",t))
+  val place = a.addPlace(Place.Var(rec,b"outer",BorrowMode.Own))
+  val x = a.addExpr(Expr.Var(rec,b"inner",BorrowMode.Own))
+  val write = a.addStmt(Stmt.Assign(p,place,x))
+  val unit = a.types.intern(Ty.Unit)
+  val end = a.addExpr(Expr.Unit(unit))
+  val block = a.addExpr(Expr.Block(unit,coreOne(write),end))
+  val escaped = a.taskEscapes(env,tys,block)
+  if (escaped == null) { return Ok(false) }
+  if (!coreEq(escaped.name,b"outer") || escaped.pos != p) { return Ok(false) }
+  val bind = a.addStmt(Stmt.Let(p,b"outer",rec,true,x))
+  val local = a.addExpr(Expr.Block(unit,corePair(bind,write),end))
+  Ok(a.taskEscapes(env,tys,local) == null)
+}
+export partial fun mirrorParallelChecks(): Bool {
+  val check = mirrorParallelCheck()
+  if (check is Ok) { return check.value }
+  false
+}
