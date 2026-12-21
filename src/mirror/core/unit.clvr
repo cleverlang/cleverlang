@@ -391,3 +391,59 @@ partial fun mirrorCallCheck(): Bool {
   false
 }
 export partial fun mirrorCallChecks(): Bool = mirrorCallCheck()
+
+partial fun mirrorMatchCheck(): Result<Bool,Bytes> {
+  val p = Pos(1u64,1u64)
+  var sx = syntaxArena()
+  val t = sx.addType(SyntaxTypeExpr.Named(p,b"T"))
+  val ref = sx.addExpr(SyntaxExpr.Ident(p,b"first"))
+  var fs = Buf<SyntaxField>()
+  fs.push(SyntaxField(p,b"first",t,false,null,false,null))
+  fs.push(SyntaxField(p,b"second",t,false,Some(ref),false,null))
+  var vars = Buf<PosName>()
+  vars.push(PosName(p,b"T"))
+  var ds = Buf<SyntaxDecl>()
+  ds.push(SyntaxDecl(0u64,p,b"Pair",DeclKind.Data,false,Buf<SyntaxParam>(),null,false,
+    vars,fs,Buf<SyntaxVariant>(),null,0u64,false,false,DeclExtra.Plain))
+  val n = sx.addExpr(SyntaxExpr.IntLit(p,12u128,Some(IntSuffix.U16)))
+  val call = sx.valueCall(p,b"Pair",coreOne(n))
+  val field = sx.addExpr(SyntaxExpr.Field(p,call,b"second"))
+  val some = sx.valueCall(p,b"Some",coreOne(field))
+  val zero = sx.addExpr(SyntaxExpr.IntLit(p,0u128,Some(IntSuffix.U16)))
+  val unwrap = sx.addExpr(SyntaxExpr.Elvis(p,some,zero))
+  val yes = sx.addExpr(SyntaxExpr.BoolLit(p,true))
+  val no = sx.addExpr(SyntaxExpr.BoolLit(p,false))
+  var arms = Buf<SyntaxWhenSArm>()
+  var first = Buf<SyntaxWhenPat>()
+  first.push(SyntaxWhenPat.Lit(yes))
+  arms.push(SyntaxWhenSArm(p,first,field))
+  var second = Buf<SyntaxWhenPat>()
+  second.push(SyntaxWhenPat.Lit(no))
+  arms.push(SyntaxWhenSArm(p,second,zero))
+  val expr = sx.addExpr(SyntaxExpr.WhenS(p,yes,arms.share(),null))
+  var dup = Buf<SyntaxWhenPat>()
+  dup.push(SyntaxWhenPat.Lit(sx.addExpr(SyntaxExpr.BoolLit(p,true))))
+  arms.push(SyntaxWhenSArm(p,dup,zero))
+  val bad = sx.addExpr(SyntaxExpr.WhenS(p,yes,arms,null))
+  var ctx = ElabContext(initSt(ds,Platform(b"linux",b"x86_64")),coreArena(),sx)
+  val h = unitResolveHooks()
+  val e = ctx.elabExpr(h,expr,null)?
+  val v = ctx.a.evalClosed(Buf<NamedValue>(),e,h.prims.share())?
+  if (!coreEq(ctx.a.types.renderValue(ctx.a.values,v),b"12")) { return Ok(false) }
+  val opt = ctx.elabExpr(h,unwrap,null)?
+  val block = ctx.a.exprs[opt].share()
+  if (block is Expr.Block) {
+    val cases = ctx.a.exprs[block.result].share()
+    if (cases is Expr.Cases) {
+      if (cases.arms.len != 2u64 || cases.arms[0].variants[0] != 1u64 || cases.arms[1].variants[0] != 0u64) { return Ok(false) }
+    } else { return Ok(false) }
+  } else { return Ok(false) }
+  val err = ctx.elabExpr(h,bad,null)
+  if (err is Err) { return Ok(coreFindText(err.error,b"unreachable arm: this value is already covered")) }
+  Ok(false)
+}
+export partial fun mirrorMatchChecks(): Bool {
+  val check = mirrorMatchCheck()
+  if (check is Ok) { return check.value }
+  false
+}
