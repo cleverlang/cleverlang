@@ -39,6 +39,8 @@ partial fun checkedCore(): MfEnv {
 }
 
 partial fun main(io: Io): U8 {
+  val stages = testOptStages()
+  if (stages.len != 0) { io.err.println(stages); return 20 }
   if (io.args.len() >= 2 && feq(io.args.bytes(0),b"golden")) {
     if ((io.args.len()-1)%3 != 0) { return 12 }
     var j = 1u64
@@ -265,4 +267,61 @@ partial fun expandCore(): MfEnv {
   c.program.funcs[0].body = MfOption(true,6)
   c.program.funcs[0].name = b"total"
   mfEnv(c,old.layout.share())
+}
+
+// Two callers clone the same site. The rejected copy still contributes its
+// private site and the diagnostic pair keeps its own body arena.
+partial fun testOptStages(): Bytes {
+  var base = mfEmptyModule(Bytes())
+  base.sites.push(FSite(3,2,b"fail",0,Buf<Bytes>()))
+  var g = mfFunc(b"g")
+  g.inlineHint = true
+  g.body = mfBody(base.bodies,mfInst(FI.Trap(0,0)))
+  base.funcs.push(g)
+  for (j in 0u64 until 2u64) {
+    var f = mfFunc(ll2(b"f",lnum(j)))
+    f.body = mfBody(base.bodies,mfInst(FI.Direct(Buf<U64>(),b"g",Buf<FOp>())))
+    base.funcs.push(f)
+  }
+  for (k in 0u64 until 3u64) {
+    var m = base.share()
+    var opts = mfReleaseOptions()
+    opts.tvStrict = k == 2
+    var plan = mfBeginOptimize(m,false,opts)
+    for (j in 0u64 until m.funcs.len) {
+      var r = plan.prepare(m,j)
+      var kept = Buf<MfKept>()
+      if (j > 0) { kept.push(MfKept(1,b"test",Bytes())) }
+      val lin = MfLinearResult(r.func.share(),0,Buf<MfRemoved>(),kept,Buf<Bytes>(),Buf<Bytes>())
+      r.applyLinear(lin)
+      plan.afterLinear(m,r)
+      var pair = Buf<FFunc>()
+      pair.push(r.pre.share())
+      pair.push(r.func.share())
+      val v = MfTV(r.func.name.share(),j != 2 || k == 0,b"test",true,Bytes(),0,pair,false)
+      plan.verdict(r,v)
+      plan.add(m,r)
+    }
+    var log = mfOptLog()
+    val err = plan.finish(m,log)
+    if (k == 2) {
+      if (!feq(err,b"translation validation: f1: test")) { return b"strict verdict" }
+    } else {
+      if (err.len != 0) { return err }
+      if (m.sites.len != 3 || log.inlineLog[2].always[0].site != 1) { return b"site base" }
+      val ps = mfAll(m.bodies,m.funcs[2].body)
+      val first = m.bodies[ps[0].id][ps[0].index].share()
+      if (k == 1 && (!(first is FI.Direct) || log.linear.kept.len != 1)) { return b"validation fallback" }
+      if (k == 0 && (log.linear.kept.len != 2 || log.linear.kept[1].info.site != 2)) { return b"kept site" }
+      val body = log.linear.tv[2].pair[0].body
+      val refs = mfAll(log.linear.pairBodies,body)
+      var shifted = false
+      for (h in 0u64 until refs.len) {
+        val i = log.linear.pairBodies[refs[h].id][refs[h].index].share()
+        if (i is FI.Trap && i.site == 2) { shifted = true }
+      }
+      if (!shifted) { return b"verdict site" }
+    }
+  }
+  Bytes()
 }
