@@ -1,0 +1,205 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfCore.constGiven(&this,vs: &Buf<Bytes>,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Var) { return mfNamed(vs,e.name) }
+  if ((e is MfExpr.Lit) || (e is MfExpr.BoolLit) || (e is MfExpr.Const)) { return true }
+  if (e is MfExpr.Unary) { return this.constGiven(vs,e.arg) }
+  if (e is MfExpr.Cast) { return this.constGiven(vs,e.arg) }
+  if (e is MfExpr.Binary) { return this.constGiven(vs,e.lhs) && this.constGiven(vs,e.rhs) }
+  if (e is MfExpr.Ite) { return this.constGiven(vs,e.cond) && this.constGiven(vs,e.thenE) && this.constGiven(vs,e.elseE) }
+  if (e is MfExpr.Block && e.stmts.len == 0) { return this.constGiven(vs,e.result) }
+  false
+}
+partial fun MfCore.mentions(&this,vs: &Buf<Bytes>,id: U64): Bool {
+  if (vs.len == 0) { return false }
+  var xs = Buf<U64>()
+  this.walkExpr(id,xs)
+  for (j in 0u64 until xs.len) {
+    val e = this.exprs[xs[j]].share()
+    if (e is MfExpr.Var && mfNamed(vs,e.name)) { return true }
+  }
+  false
+}
+partial fun MfCore.derived(&this,vs: &Buf<Bytes>,id: U64): Bool = this.constGiven(vs,id) && this.mentions(vs,id)
+partial fun MfCore.taintExpr(&this,vs: &mut Buf<Bytes>,id: U64) {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Block) { this.taintStmts(vs,e.stmts); this.taintExpr(vs,e.result) }
+  if (e is MfExpr.Ite) { this.taintExpr(vs,e.thenE); this.taintExpr(vs,e.elseE) }
+}
+partial fun MfCore.taintStmts(&this,vs: &mut Buf<Bytes>,ss: &Buf<U64>) {
+  for (j in 0u64 until ss.len) {
+    val s = this.stmts[ss[j]].share()
+    if (s is MfStmt.Let) {
+      this.taintExpr(vs,s.init)
+      if (!s.mutable && this.derived(vs,s.init) && !mfNamed(vs,s.name)) { vs.push(s.name.share()) }
+    }
+    if (s is MfStmt.LetTuple) { this.taintExpr(vs,s.init) }
+    if (s is MfStmt.Assign) { this.taintExpr(vs,s.value) }
+    if (s is MfStmt.Ret) { this.taintExpr(vs,s.value) }
+    if (s is MfStmt.Expr) { this.taintExpr(vs,s.e) }
+    if (s is MfStmt.ForRange) { this.taintStmts(vs,s.body) }
+    if (s is MfStmt.ForChunks) { this.taintStmts(vs,s.body) }
+    if (s is MfStmt.While) { this.taintStmts(vs,s.body) }
+  }
+}
+// Cost and gain follow the same children except at loop bounds and chunk
+// sources. Costs beyond the function budget are indistinguishable to decide.
+data MfCost(val vs: Buf<Bytes>,val gain: U8)
+partial fun MfCost.mark(&mut this,weak: Bool,strong: Bool) {
+  if (strong) { this.gain = 2 } else if (weak && this.gain == 0) { this.gain = 1 }
+}
+partial fun MfCost.place(&mut this,c: &MfEnv,id: U64): U64 {
+  val p = c.core.places[id].share()
+  if (p is MfPlace.Field) { return this.place(c,p.base) }
+  if (p is MfPlace.VariantField) { return this.place(c,p.base) }
+  if (p is MfPlace.Index) {
+    val r = c.core.places[c.core.bufRoot(p.base)].share()
+    val owned = (r is MfPlace.Const) || (r is MfPlace.Var && r.mode is MfBorrowMode.Own)
+    val weak = c.core.mentions(this.vs,p.idx)
+    this.mark(weak,weak && owned && c.core.constGiven(this.vs,p.idx))
+    return 2+this.place(c,p.base)+this.expr(c,p.idx)
+  }
+  if (p is MfPlace.Sub) { return this.view(c,p.base,p.off,p.n) }
+  if (p is MfPlace.Records) { return this.view(c,p.base,p.off,p.n) }
+  0u64
+}
+partial fun MfCost.view(&mut this,c: &MfEnv,base: U64,off: U64,n: U64): U64 {
+  val weak = c.core.mentions(this.vs,off) || c.core.mentions(this.vs,n)
+  val strong = c.core.derived(this.vs,n)
+  this.mark(weak,strong)
+  2+this.place(c,base)+this.expr(c,off)+this.expr(c,n)
+}
+partial fun MfCost.arg(&mut this,c: &MfEnv,id: U64,inl: Bool): U64 {
+  if (inl && c.core.derived(this.vs,id)) { this.gain = 2 }
+  this.expr(c,id)
+}
+partial fun MfCost.expr(&mut this,c: &MfEnv,id: U64): U64 {
+  val e = c.core.exprs[id].share()
+  if (e is MfExpr.Unary) { return 1+this.expr(c,e.arg) }
+  if (e is MfExpr.Cast) { return 1+this.expr(c,e.arg) }
+  if (e is MfExpr.Field) { return 1+this.expr(c,e.recv) }
+  if (e is MfExpr.VariantField) { return 1+this.expr(c,e.e) }
+  if (e is MfExpr.ArrayRepeat) { return mfGpuMin(12001,e.count)+this.expr(c,e.elem) }
+  if (e is MfExpr.Binary) { return 1+this.expr(c,e.lhs)+this.expr(c,e.rhs) }
+  if (e is MfExpr.Index) {
+    val a = c.core.exprs[e.arr].share()
+    val owned = (a is MfExpr.Const) || (a is MfExpr.Var && a.mode is MfBorrowMode.Own)
+    val weak = c.core.mentions(this.vs,e.idx)
+    this.mark(weak,weak && owned && c.core.constGiven(this.vs,e.idx))
+    return 2+this.expr(c,e.arr)+this.expr(c,e.idx)
+  }
+  if (e is MfExpr.Ite) {
+    if (c.core.mentions(this.vs,e.cond)) { this.mark(true,false) }
+    return 1+this.expr(c,e.cond)+this.expr(c,e.thenE)+this.expr(c,e.elseE)
+  }
+  if (e is MfExpr.Block) { return this.stmts(c,e.stmts)+this.expr(c,e.result) }
+  if (e is MfExpr.OfPlace) { return 1+this.place(c,e.p) }
+  if (e is MfExpr.Cases) {
+    var n = 1u64+this.expr(c,e.scrut)
+    for (j in 0u64 until e.arms.len) {
+      val a = e.arms[j].share()
+      if (a is MfCaseArm.Mk) { n += this.expr(c,a.body) }
+    }
+    if (e.fallback.present) { n += this.expr(c,e.fallback.id) }
+    return n
+  }
+  if (e is MfExpr.Call) {
+    val z = c.funcs.find(e.callee)
+    val inl = z != 0 && c.core.program.funcs[z-1].isInline && c.core.program.funcs[z-1].body.present
+    var n = 1u64+(if (z == 0) 0u64 else c.callCost[z-1])
+    for (j in 0u64 until e.args.len) {
+      val a = e.args[j]
+      if (a is MfCallArg.Val) { n += this.arg(c,a.e,inl) }
+      if (a is MfCallArg.RefTemp) { n += this.arg(c,a.e,inl) }
+      if (a is MfCallArg.Ref) { n += this.place(c,a.p) }
+      if (a is MfCallArg.RefMut) { n += this.place(c,a.p) }
+    }
+    return n
+  }
+  var n = 0u64
+  var xs = Buf<U64>()
+  if (e is MfExpr.Intrinsic) { xs = e.args.share(); n = 1 }
+  if (e is MfExpr.Prim) { xs = e.args.share(); n = 1 }
+  if (e is MfExpr.Record) { xs = e.fields.share(); n = xs.len }
+  if (e is MfExpr.ArrayLit) { xs = e.elems.share(); n = xs.len }
+  if (e is MfExpr.Tuple) { xs = e.elems.share(); n = xs.len }
+  if (e is MfExpr.Construct) { xs = e.args.share(); n = xs.len }
+  if (e is MfExpr.SliceOp) {
+    n = 2
+    for (j in 0u64 until e.places.len) { n += this.place(c,e.places[j]) }
+    xs = e.args.share()
+    for (j in 0u64 until xs.len) { if (c.core.mentions(this.vs,xs[j])) { this.mark(true,false) } }
+  }
+  for (j in 0u64 until xs.len) { n += this.expr(c,xs[j]) }
+  n
+}
+partial fun MfCost.stmts(&mut this,c: &MfEnv,ss: &Buf<U64>): U64 {
+  var n = 0u64
+  for (j in 0u64 until ss.len) {
+    val s = c.core.stmts[ss[j]].share()
+    if (s is MfStmt.Let) { n += this.expr(c,s.init) }
+    if (s is MfStmt.LetTuple) { n += this.expr(c,s.init) }
+    if (s is MfStmt.Ret) { n += this.expr(c,s.value) }
+    if (s is MfStmt.Expr) { n += this.expr(c,s.e) }
+    if (s is MfStmt.Assign) { n += 1+this.place(c,s.place)+this.expr(c,s.value) }
+    if (s is MfStmt.Brk) { n += 1 }
+    if (s is MfStmt.ForRange) {
+      val lo = c.core.exprs[s.lo].share()
+      val hi = c.core.exprs[s.hi].share()
+      var trips = 1u64
+      if (lo is MfExpr.Lit && hi is MfExpr.Lit && hi.value > lo.value && hi.value-lo.value <= 16) { trips = (hi.value-lo.value).truncU64() }
+      val weak = c.core.mentions(this.vs,s.lo) || c.core.mentions(this.vs,s.hi)
+      val strong = weak && c.core.constGiven(this.vs,s.lo) && c.core.constGiven(this.vs,s.hi)
+      this.mark(weak,strong)
+      var bounds = MfCost(Buf<Bytes>(),0)
+      n += 2+bounds.expr(c,s.lo)+bounds.expr(c,s.hi)+trips*this.stmts(c,s.body)
+    }
+    if (s is MfStmt.ForChunks) {
+      for (u in 0u64 until s.srcs.len) {
+        val b = s.srcs[u].share()
+        if (b is MfChunkBind.Mk) { this.place(c,b.src) }
+      }
+      n += 4+this.stmts(c,s.body)
+    }
+    if (s is MfStmt.While) {
+      if (c.core.mentions(this.vs,s.cond) || (s.measure.present && c.core.mentions(this.vs,s.measure.id))) { this.mark(true,false) }
+      var bounds = MfCost(Buf<Bytes>(),0)
+      n += 2+bounds.expr(c,s.cond)+this.stmts(c,s.body)
+      if (s.measure.present) { n += bounds.expr(c,s.measure.id) }
+    }
+    n = mfGpuMin(n,12001)
+  }
+  n
+}
+partial fun MfEnv.expandVisit(&mut this,j: U64,seen: &mut Buf<U8>) {
+  if (seen[j] != 0) { return }
+  seen[j] = 1
+  val f = this.core.program.funcs[j].share()
+  if (!f.body.present) { return }
+  var es = Buf<U64>()
+  this.core.walkExpr(f.body.id,es)
+  for (q in 0u64 until es.len) {
+    val e = this.core.exprs[es[q]].share()
+    if (e is MfExpr.Call) {
+      val z = this.funcs.find(e.callee)
+      if (z != 0) { this.expandVisit(z-1,seen) }
+    }
+  }
+  var cost = MfCost(Buf<Bytes>(),0)
+  val raw = cost.expr(this,f.body.id)
+  this.callCost[j] = mfGpuMin(raw,if (f.isInline) 12001u64 else 48u64)
+}
+partial fun MfEnv.expandCosts(&mut this) {
+  val n = this.core.program.funcs.len
+  this.callCost = Buf<U64>.zeros(n)
+  var seen = Buf<U8>.zeros(n)
+  for (j in 0u64 until n) { this.expandVisit(j,seen) }
+}
+fun mfExpandDecide(hint: U8,trips: U64,body: U64,gain: U8,left: U64): Bool {
+  if (hint == 1) { return false }
+  if (hint == 2) { return trips <= 64 }
+  trips <= 16 && trips*body <= left && (body <= 48 || (body <= 300 && gain != 0) || gain == 2)
+}
