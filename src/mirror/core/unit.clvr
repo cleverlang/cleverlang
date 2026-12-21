@@ -334,3 +334,60 @@ partial fun mirrorRecoveryCheck(): Bool {
   false
 }
 export partial fun mirrorBlockChecks(): Bool = mirrorBlockCheck() && mirrorRecoveryCheck()
+
+partial fun mirrorCallCheck(): Bool {
+  val p = Pos(1u64,1u64)
+  var sx = syntaxArena()
+  val t = sx.addType(SyntaxTypeExpr.Named(p,b"T"))
+  val u = sx.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val a = sx.addExpr(SyntaxExpr.Ident(p,b"a"))
+  val b = sx.addExpr(SyntaxExpr.Ident(p,b"b"))
+  val sum = sx.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Add,a,b))
+  var ps = Buf<SyntaxParam>()
+  ps.push(SyntaxParam(p,b"a",SyntaxBorrowKind.Own,u,null))
+  ps.push(SyntaxParam(p,b"b",SyntaxBorrowKind.Own,u,Some(a)))
+  val twice = syntaxFunc(p,b"twice",ps,Some(u),SyntaxFunBody.Expr(sum))
+  var gs = Buf<SyntaxParam>()
+  gs.push(SyntaxParam(p,b"a",SyntaxBorrowKind.Own,t,null))
+  gs.push(SyntaxParam(p,b"b",SyntaxBorrowKind.Own,t,null))
+  var pick = syntaxFunc(p,b"pick",gs,Some(t),SyntaxFunBody.Expr(a))
+  pick.tparams.push(PosName(p,b"T"))
+  val first = sx.addExpr(SyntaxExpr.IntLit(Pos(3u64,5u64),7u128,null))
+  val second = sx.addExpr(SyntaxExpr.IntLit(Pos(3u64,8u64),9u128,Some(IntSuffix.U16)))
+  var args = Buf<SyntaxArg>()
+  args.push(SyntaxArg(p,null,first,false))
+  val call = sx.addExpr(SyntaxExpr.Call(p,b"twice",args.share()))
+  args.push(SyntaxArg(p,null,second,false))
+  val infer = sx.addExpr(SyntaxExpr.Call(p,b"pick",args))
+  var ds = Buf<SyntaxDecl>()
+  ds.push(funcDecl(0u64,syntaxFunc(p,b"test",Buf<SyntaxParam>(),Some(u),SyntaxFunBody.Expr(call))))
+  ds.push(funcDecl(1u64,twice))
+  ds.push(funcDecl(2u64,pick))
+  ds.push(funcDecl(3u64,syntaxFunc(p,b"infer",Buf<SyntaxParam>(),null,SyntaxFunBody.Expr(infer))))
+  val h = unitProgramHooks()
+  val prog = SyntaxProgram(ds,Buf<PosAlias>(),Buf<PosAlias>())
+  val out = elabProgramWith(sx,prog,true,null,Platform(b"linux",b"x86_64"),h)
+  if (out is Ok) {
+    val res = out.value.share()
+    val program = res.program.share()
+    if (program.instances.len != 1u64 || !coreEq(program.instances[0].name,b"pick<U16>")) { return false }
+    if (program.generics.len != 1u64 || program.funcs.len != 3u64) { return false }
+    var arena = res.arena.share()
+    val id = program.funcs[0].body
+    if (id == null) { return false }
+    val block = arena.exprs[id].share()
+    if (block is Expr.Block) {
+      if (block.stmts.len != 2u64) { return false }
+      for (i in 0u64 until 2u64) {
+        val stmt = arena.stmts[block.stmts[i]].share()
+        if (stmt is Stmt.Let) {
+          if (!coreEq(stmt.name,coreCat(b"tmp'",coreNat(i+1u64)))) { return false }
+        } else { return false }
+      }
+    } else { return false }
+    val r = arena.runFunction(program,b"test",Buf<U64>(),EVAL_MAX_STEPS,h.resolve.prims.share())
+    if (r is Ok) { return coreEq(arena.types.renderValue(arena.values,r.value.result),b"14") }
+  }
+  false
+}
+export partial fun mirrorCallChecks(): Bool = mirrorCallCheck()
