@@ -1,0 +1,128 @@
+package cleverc
+
+fun St.findTrait(&this,tr: &Bytes): U64? {
+  for (i in 0u64 until this.traits.len) { if (coreEq(this.traits[i].name,tr)) { return Some(i) } }
+  null
+}
+fun St.findSig(&this,n: &Bytes): U64? {
+  for (i in 0u64 until this.sigs.len) { if (coreEq(this.sigs[i].name,n)) { return Some(i) } }
+  null
+}
+fun St.findFunc(&this,n: &Bytes): U64? {
+  for (i in 0u64 until this.funcs.len) { if (coreEq(this.funcs[i].name,n)) { return Some(i) } }
+  null
+}
+fun traitImplName(tr: &Bytes,m: &Bytes,head: &Bytes): Bytes = coreCat(coreEnclose(coreEnclose(tr,b".",m),b"<",head),b">")
+fun St.closeBounds(&this,bs: &Buf<Bounds>): Buf<Bounds> {
+  var out = Buf<Bounds>()
+  for (i in 0u64 until bs.len) {
+    var trs = Buf<Bytes>()
+    for (j in 0u64 until bs[i].traits.len) {
+      val ti = this.findTrait(bs[i].traits[j])
+      if (ti != null) {
+        for (k in 0u64 until this.traits[ti].supers.len) { coreAddNew(trs,this.traits[ti].supers[k]) }
+      }
+      coreAddNew(trs,bs[i].traits[j])
+    }
+    out.push(Bounds(bs[i].name.share(),trs))
+  }
+  out
+}
+partial fun ElabContext.implHeadTy(&mut this,h: &ResolveHooks,info: &ImplInfo): Result<U64,Bytes> {
+  val saved = this.s.pushTvars(info.tparams.share(),Buf<Bounds>(),Buf<NamedTy>())
+  val t = this.resolveTy(h,info.headTy)?
+  this.s.popTvars(saved)
+  Ok(t)
+}
+partial fun ElabContext.monoTables(&mut this,h: &ResolveHooks): Result<MonoTables,Bytes> {
+  val s = this.s.share()
+  var traits = Buf<TraitDef>()
+  for (i in 0u64 until s.traits.len) { traits.push(TraitDef(s.traits[i].name.share(),s.traits[i].methods.share())) }
+  var impls = Buf<NamedTy>()
+  for (i in 0u64 until s.impls.len) {
+    if (s.impls[i].tparams.len == 0u64) {
+      impls.push(NamedTy(s.impls[i].traitName.share(),this.resolveTy(h,s.impls[i].headTy)?))
+    }
+  }
+  impls.append(s.arrayImpls)
+  var generics = Buf<GenericImpl>()
+  for (i in 0u64 until s.impls.len) {
+    if (s.impls[i].tparams.len > 0u64) {
+      val t = this.implHeadTy(h,s.impls[i])?
+      generics.push(GenericImpl(s.impls[i].traitName.share(),t,s.impls[i].tparams.share(),this.s.closeBounds(s.impls[i].bounds)))
+    }
+  }
+  Ok(MonoTables(traits,impls,generics))
+}
+partial fun CoreArena.sameLabels(&this,l: U64,r: U64): Bool {
+  if (l == r) { return true }
+  val x = this.labels[l].share()
+  val y = this.labels[r].share()
+  if (x is Labels.Leaf) { if (y is Labels.Leaf) { return x.secret == y.secret } }
+  if (x is Labels.Elems) { if (y is Labels.Elems) { return this.sameLabels(x.elem,y.elem) } }
+  if (x is Labels.Tuple) {
+    if (y is Labels.Tuple) {
+      if (x.elems.len != y.elems.len) { return false }
+      for (i in 0u64 until x.elems.len) { if (!this.sameLabels(x.elems[i],y.elems[i])) { return false } }
+      return true
+    }
+  }
+  false
+}
+partial fun TypePool.showSig(&this,ps: &Buf<ModeTy>,r: U64): Bytes {
+  var xs = Buf<Bytes>()
+  for (i in 0u64 until ps.len) { xs.push(coreCat(ps[i].mode.render(),this.render(ps[i].ty))) }
+  coreCat(coreEnclose(b"(",coreJoin(xs,b", "),b"): "),this.render(r))
+}
+partial fun ElabContext.checkImpl(&mut this,h: &ResolveHooks,info: &ImplInfo): Result<Bool,Bytes> {
+  val head = this.implHeadTy(h,info)?
+  val ti = this.s.findTrait(info.traitName)
+  if (ti == null) { return Ok(true) }
+  val ms = this.s.traits[ti].methods.share()
+  var subst = Buf<NamedTy>()
+  subst.push(NamedTy(b"This",head))
+  for (j in 0u64 until ms.len) {
+    val m = ms[j].name.share()
+    val i = this.s.findFunc(traitImplName(info.traitName,m,info.headName))
+    val k = this.s.findSig(coreEnclose(info.traitName,b".",m))
+    if (i != null) {
+      if (k != null) {
+        val im = this.s.funcs[i].share()
+        val tm = this.s.sigs[k].sig.share()
+        var want = Buf<ModeTy>()
+        for (q in 0u64 until tm.params.len) {
+          val src = tm.params[q].ty
+          val mode = tm.params[q].mode
+          var t = this.a.types.subst(src,subst)
+          val v = this.a.types.ts[src].share()
+          if (v is Ty.Tvar) {
+            if (mode != BorrowMode.Own && coreEq(v.name,b"This")) {
+              val elem = this.a.types.ts[t].bufElem()
+              if (elem != null) {
+                if (this.a.types.ts[elem].width() == Some(Width.W8)) { t = this.a.types.intern(Ty.Slice(elem)) }
+              }
+            }
+          }
+          want.push(ModeTy(mode,t))
+        }
+        var have = Buf<ModeTy>()
+        for (q in 0u64 until im.params.len) { have.push(ModeTy(im.params[q].mode,im.params[q].ty)) }
+        val ret = this.a.types.subst(tm.ret,subst)
+        val label = coreEnclose(coreEnclose(coreEnclose(b"`",m,b"` of `impl "),info.traitName,b" for "),info.headName,b"`")
+        if (!sameModes(want,have) || ret != im.ret) {
+          val got = this.a.types.showSig(have,im.ret)
+          val expected = this.a.types.showSig(want,ret)
+          return Err(im.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(label,b" has the signature ",got),b"; trait `",info.traitName),b"` declares ",expected)))
+        }
+        var same = true
+        for (q in 0u64 until tm.params.len) {
+          if (!this.a.sameLabels(tm.params[q].labels,im.params[q].labels)) { same = false; break }
+        }
+        if (!same || !this.a.sameLabels(tm.retLabels,im.retLabels)) {
+          return Err(im.pos.errorAt(coreCat(coreEnclose(label,b" has mismatched `Secret` labels compared to trait `",info.traitName),b"`")))
+        }
+      }
+    }
+  }
+  Ok(true)
+}
