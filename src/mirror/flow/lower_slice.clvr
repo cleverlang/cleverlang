@@ -1,0 +1,179 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfLower.rangeCheck(&mut this,o: FOp,len: FOp,n: U64) {
+  this.check(17,64,o,len,b"oob",2)
+  val room = this.bin(1,64,len,o,b"room")
+  this.check(15,64,room,lword(n.toU128()),b"oob",2)
+}
+partial fun MfLower.byteSwap(&mut this,w: U64,v: FOp): FOp {
+  val d = this.fresh(mfBv(w),b"bsw",false)
+  val p = ll3(b"Clever.Prim.scalar (Clever.ScalarPrim.byteSwap (Clever.Flow.W.w",lnum(w),b"))")
+  this.emit(FI.Prim(mfOne(d),p,mfArg(v)))
+  lloc(d)
+}
+partial fun MfLower.endGuard(&mut this,saved: MfSaved,c: FOp) {
+  val yes = this.collect(saved,false)
+  val no = mfBody(this.bodies,Buf<FI>())
+  this.emit(FI.Ite(c,yes,no))
+}
+partial fun MfLower.disjoint(&mut this,vs: &Buf<FOp>) {
+  val c1 = this.bin(14,64,vs[1],lword(0),b"ovl")
+  val s1 = this.begin()
+  val c2 = this.bin(14,64,vs[3],lword(0),b"ovl")
+  val s2 = this.begin()
+  val e1 = this.bin(0,64,vs[0],vs[1],b"end")
+  val c3 = this.bin(17,64,e1,vs[2],b"ovl")
+  val s3 = this.begin()
+  val e2 = this.bin(0,64,vs[2],vs[3],b"end")
+  this.check(17,64,e2,vs[0],b"ovl",6)
+  this.endGuard(s3,c3)
+  this.endGuard(s2,c2)
+  this.endGuard(s1,c1)
+}
+partial fun mfAtomicCode(op: MfAtomicOp): U8 {
+  if (op is MfAtomicOp.Load) { return 0 }
+  if (op is MfAtomicOp.Swap) { return 1 }
+  if (op is MfAtomicOp.Add) { return 2 }
+  if (op is MfAtomicOp.Sub) { return 3 }
+  if (op is MfAtomicOp.And) { return 4 }
+  if (op is MfAtomicOp.Or) { return 5 }
+  if (op is MfAtomicOp.Cas) { return 6 }
+  0u8
+}
+partial fun MfLower.sliceOp(&mut this,c: &MfEnv,ty: U64,op: &MfSliceOp,ps: &Buf<U64>,args: &Buf<U64>,chk: Bool): FOp {
+  if (op is MfSliceOp.Disjoint) {
+    val vs = this.scalars(c,args)
+    if (chk) { this.disjoint(vs) }
+    return mfAbsent()
+  }
+  if (op is MfSliceOp.RawAlloc || op is MfSliceOp.RawFree || op is MfSliceOp.RawLoad ||
+      op is MfSliceOp.RawStore || op is MfSliceOp.RawOffset) {
+    var vs = Buf<FOp>()
+    for (j in 0u64 until args.len) { vs.push(this.value(c,args[j])) }
+    if (op is MfSliceOp.RawAlloc) {
+      val d = this.fresh(mfPtr(),b"raw",false)
+      this.emit(FI.Halloc(d,vs[0],16))
+      return lloc(d)
+    }
+    if (op is MfSliceOp.RawFree) { this.emit(FI.Hfree(vs[0])); return mfAbsent() }
+    val a = FAddr(vs[0],vs[1],1,0)
+    if (op is MfSliceOp.RawLoad) { return this.loadTy(c.core.types[ty],a) }
+    if (op is MfSliceOp.RawStore) { this.storeTy(c.core.types[c.ty(args[2])],a,vs[2]); return mfAbsent() }
+    val d = this.fresh(mfPtr(),b"raw",false)
+    this.emit(FI.Addr(d,a))
+    return lloc(d)
+  }
+  if (op is MfSliceOp.BufNew) { return this.dataPtr(b"clv$empty") }
+  if (op is MfSliceOp.BufLit) {
+    var bytes = Bytes()
+    for (j in 0u64 until op.bytes.len) { bytes.push(op.bytes[j].truncU8()) }
+    for (j in 0u64 until c.lits.len) {
+      if (feq(bytes,c.lits[j])) { return this.dataPtr(ll2(b"clv$bytes",lnum(j))) }
+    }
+    return this.fail(b"a Bytes literal without a data segment")
+  }
+  if (op is MfSliceOp.BufWithCap || op is MfSliceOp.BufZeros) {
+    val t = c.core.types[ty].share()
+    if (t is MfTy.Buf) {
+      val k = this.value(c,args[0])
+      val len = if (op is MfSliceOp.BufZeros) k else lword(0)
+      val sz = c.layout[t.elem].size
+      val d = this.fresh(mfPtr(),b"hd",false)
+      this.emit(FI.Direct(mfOne(d),b"clv$buf$alloc",mfArgs3(k,len,lword(if (sz == 0) 1u128 else sz.toU128()))))
+      return lloc(d)
+    }
+  }
+  if (ps.len == 0) { return this.fail(b"malformed slice operation") }
+  val p = ps[0]
+  if (op is MfSliceOp.Atomic || op is MfSliceOp.BufShare) {
+    val loc = this.placeLoc(c,p,false)
+    if (loc is MfLoc.Mem) {
+      val h = this.cellHandle(loc.a)
+      if (op is MfSliceOp.Atomic) {
+        val w = c.layout[c.elem(p)].size*8
+        val k = mfAtomicCode(op.op)
+        val at = this.fresh(mfPtr(),b"cell",false)
+        this.emit(FI.Addr(at,mfAddr(h,32)))
+        var vs = mfArg(lloc(at))
+        for (j in 0u64 until args.len) { vs.push(this.value(c,args[j])) }
+        val d = this.fresh(mfBv(if (k == 6) 1u64 else w),b"atomic",false)
+        this.emit(FI.Direct(mfOne(d),mfAtomicName(k,w),vs))
+        return lloc(d)
+      }
+      this.emit(FI.Direct(Buf<U64>(),b"clv$buf$share",mfArg(h)))
+      return h
+    }
+  }
+  if (op is MfSliceOp.Len) { return this.slicePlace(c,p,false).len }
+  if (op is MfSliceOp.Load) {
+    val view = this.slicePlace(c,p,false)
+    val o = this.value(c,args[0])
+    if (chk) { this.rangeCheck(o,view.len,mfBytes(op.w)) }
+    val d = this.fresh(mfBv(op.w),b"ld",false)
+    val a = this.indexAddr(view.addr,o,1)
+    this.emit(FI.Load(d,op.w,a))
+    return if (op.bigEndian) this.byteSwap(op.w,lloc(d)) else lloc(d)
+  }
+  if (op is MfSliceOp.Store) {
+    val view = this.slicePlace(c,p,true)
+    val v = this.value(c,args[0])
+    val o = if (c.core.pureE(args[1])) v else this.stabilize(v)
+    val x = this.value(c,args[1])
+    if (chk) { this.rangeCheck(o,view.len,mfBytes(op.w)) }
+    val y = if (op.bigEndian) this.byteSwap(op.w,x) else x
+    val a = this.indexAddr(view.addr,o,1)
+    this.emit(FI.Store(op.w,a,y))
+    return mfAbsent()
+  }
+  if (op is MfSliceOp.Vload && (!op.bigEndian || op.lane == 8)) {
+    val view = this.slicePlace(c,p,false)
+    val o = this.value(c,args[0])
+    if (chk) { this.rangeCheck(o,view.len,if (op.elems) op.n else op.n*mfBytes(op.lane)) }
+    val d = this.fresh(FTy(op.lane,op.n),b"vld",false)
+    val a = this.indexAddr(view.addr,o,if (op.elems) mfBytes(op.lane) else 1u64)
+    this.emit(FI.Vload(d,op.lane,op.n,a))
+    return lloc(d)
+  }
+  if (op is MfSliceOp.Vstore && (!op.bigEndian || op.lane == 8)) {
+    val x = this.value(c,args[0])
+    val v = if (c.core.placePure(p) && c.core.pureE(args[1])) x else this.stabilize(x)
+    val view = this.slicePlace(c,p,true)
+    val o = this.value(c,args[1])
+    if (chk) { this.rangeCheck(o,view.len,if (op.elems) op.n else op.n*mfBytes(op.lane)) }
+    val a = this.indexAddr(view.addr,o,if (op.elems) mfBytes(op.lane) else 1u64)
+    this.emit(FI.Vstore(op.lane,op.n,a,v))
+    return mfAbsent()
+  }
+  if (op is MfSliceOp.CopyFrom || op is MfSliceOp.Fill) {
+    val dst = this.slicePlace(c,p,true)
+    val dp = this.materialize(dst.addr)
+    val et = c.elem(p)
+    val sz = c.layout[et].size
+    if (op is MfSliceOp.CopyFrom) {
+      val src = this.slicePlace(c,ps[1],false)
+      if (chk) { this.check(14,64,dst.len,src.len,b"oob",2) }
+      val n = if (sz == 1) dst.len else this.bin(2,64,dst.len,lword(sz.toU128()),b"nbytes")
+      this.emit(FI.CopyBytes(mfAddr(dp,0),src.addr,n))
+    } else {
+      val v = this.value(c,args[0])
+      val x = this.stabilize(v)
+      if (sz == 1) { this.emit(FI.FillBytes(mfAddr(dp,0),x,dst.len)) }
+      else {
+        val i = this.fresh(mfBv(64),b"fill",true)
+        this.emit(FI.Mov(i,lword(0)))
+        val exit = this.label(b"fill_end")
+        val lp = this.label(b"fill")
+        val saved = this.begin()
+        val done = this.bn(18,64,lloc(i),dst.len)
+        this.emit(FI.BrIf(done,exit.share()))
+        this.storeTy(c.core.types[et],FAddr(dp,lloc(i),sz,0),x)
+        this.emit(FI.Bin(i,0,64,lloc(i),lword(1)))
+        this.finishLoop(saved,exit,lp)
+      }
+    }
+    return mfAbsent()
+  }
+  this.fail(b"unsupported buffer or vector operation")
+}
