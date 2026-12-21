@@ -126,9 +126,21 @@ partial fun msInfo(e: &MfSchedEnv,bs: &Buf<Buf<FI>>,i: &FI,z: &mut MfSchedInfo) 
     i is FI.ArenaEnter || i is FI.ArenaExit) { z.barrier = true }
   if (z.call || i is FI.Trap || i is FI.Halloc || i is FI.Hrealloc) { z.trapper = true }
   if (z.trapper || z.mem.len != 0 || i is FI.Addr || i is FI.Hfree || i is FI.ArenaEnter || i is FI.ArenaExit) { z.ordered = true }
-  val kids = mfChildren(i)
-  for (k in 0u64 until kids.len) {
-    for (j in 0u64 until bs[kids[k]].len) { msInfo(e,bs,bs[kids[k]][j],z) }
+  when (i) {
+    is FI.Block -> { for (j in 0u64 until bs[i.body].len) { msInfo(e,bs,bs[i.body][j],z) } }
+    is FI.Loop -> { for (j in 0u64 until bs[i.body].len) { msInfo(e,bs,bs[i.body][j],z) } }
+    is FI.Ite -> {
+      for (j in 0u64 until bs[i.yes].len) { msInfo(e,bs,bs[i.yes][j],z) }
+      for (j in 0u64 until bs[i.no].len) { msInfo(e,bs,bs[i.no][j],z) }
+    }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) {
+        val bid = i.arms[k].body
+        for (j in 0u64 until bs[bid].len) { msInfo(e,bs,bs[bid][j],z) }
+      }
+      for (j in 0u64 until bs[i.fallback].len) { msInfo(e,bs,bs[i.fallback][j],z) }
+    }
+    else -> {}
   }
 }
 
@@ -280,11 +292,19 @@ partial fun msList(e: &MfSchedEnv,bs: &mut Buf<Buf<FI>>,id: U64,keep: Bool): Res
       lo = hi
     } else {
       val i = xs[lo].share()
-      val children = mfChildren(i)
       var c = 0u64
-      for (j in 0u64 until children.len) {
-        val child = msList(e,bs,children[j],keep)?
-        c = msMax(c,child)
+      when (i) {
+        is FI.Block -> { c = msMax(c,msList(e,bs,i.body,keep)?) }
+        is FI.Loop -> { c = msMax(c,msList(e,bs,i.body,keep)?) }
+        is FI.Ite -> {
+          c = msMax(c,msList(e,bs,i.yes,keep)?)
+          c = msMax(c,msList(e,bs,i.no,keep)?)
+        }
+        is FI.Switch -> {
+          for (j in 0u64 until i.arms.len) { c = msMax(c,msList(e,bs,i.arms[j].body,keep)?) }
+          c = msMax(c,msList(e,bs,i.fallback,keep)?)
+        }
+        else -> {}
       }
       if (i !is FI.Block && i !is FI.Loop) { c += 1 }
       crit += c

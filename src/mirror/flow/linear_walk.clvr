@@ -20,6 +20,10 @@ partial fun mfNegCmpOp(op: U8): U8 {
 // Match Prim.resultMax from Clever/Prim/Scalar.lean and Clever/Prim/Vec.lean.
 data MfResultMax(val ok: Bool, val v: MfLInt)
 partial fun mfLinResultMax(prim: &Bytes, k: U64): MfResultMax {
+  if (prim.len < 6u64) { return MfResultMax(false, mfLZero()) }
+  if (!lcontains(prim, b"ctz") && !lcontains(prim, b"clz") && !lcontains(prim, b"compress") && !lcontains(prim, b"reduce")) {
+    return MfResultMax(false, mfLZero())
+  }
   val p = lprim(prim)
   if (p.words.len < 2u64) { return MfResultMax(false, mfLZero()) }
   if (feq(p.words[0], b"scalar")) {
@@ -44,6 +48,9 @@ partial fun mfLinResultMax(prim: &Bytes, k: U64): MfResultMax {
 
 // Exact matching of `addCarry` / `subBorrow` primitive bytes.
 partial fun mfCarryPrimWidth(prim: &Bytes, isSub: Bool): U64 {
+  if (prim.len < 15u64) { return 0u64 }
+  if (isSub) { if (!lcontains(prim, b"subBorrow")) { return 0u64 } }
+  else { if (!lcontains(prim, b"addCarry")) { return 0u64 } }
   val p = lprim(prim)
   if (p.words.len < 2u64 || !feq(p.words[0], b"scalar")) { return 0u64 }
   if (isSub && p.op(b"subBorrow")) { return p.num(0) }
@@ -335,7 +342,7 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     return
   }
   if (i is FI.Ite) {
-    if (mfIsSingleTrap(bs, i.yes) && mfIsEmptyBody(bs, i.no)) {
+    if (mfIsEmptyBody(bs, i.no) && mfIsSingleTrap(bs, i.yes)) {
       this.guard(ctx, bs, i, i.cond, true, mfSingleTrapReason(bs, i.yes), mfSingleTrapSite(bs, i.yes), out, s)
       return
     }
@@ -350,16 +357,17 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     val twDelta = this.curCaptureAndRollback(cm)
     this.curReopen(cm)
     val ew = this.walk(ctx, bs, i.no, se0)
-    var wsRaw = Buf<U64>()
-    mfLinWritesOf(bs, i.yes, wsRaw)
-    mfLinWritesOf(bs, i.no, wsRaw)
-    var ws = Buf<U64>()
-    for (j in 0u64 until wsRaw.len) {
-      if (this.isSlot(ctx, wsRaw[j]) && !mfHas(ws, wsRaw[j])) { ws.push(wsRaw[j]) }
+    this.wsScratch.clear()
+    mfLinWritesOf(bs, i.yes, this.wsScratch)
+    mfLinWritesOf(bs, i.no, this.wsScratch)
+    this.wsUniqScratch.clear()
+    for (j in 0u64 until this.wsScratch.len) {
+      val x = this.wsScratch[j]
+      if (this.isSlot(ctx, x) && !mfHas(this.wsUniqScratch, x)) { this.wsUniqScratch.push(x) }
     }
     val tLive = tw.state.paths.len != 0u64
     val eLive = ew.state.paths.len != 0u64
-    if (ws.len == 0u64 && tLive && eLive) {
+    if (this.wsUniqScratch.len == 0u64 && tLive && eLive) {
       this.curRollback(cm)
       this.curEnd(cm)
       out.push(FI.Ite(i.cond, tw.body, ew.body))
@@ -387,6 +395,7 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
       return
     }
     // Both live and ws.len != 0: capture ew's ws values, restore tw, join.
+    val ws = this.wsUniqScratch.share()
     var ewWs = Buf<MfLinOpt>.withCapacity(ws.len)
     for (si in 0u64 until ws.len) {
       val x = ws[si]
@@ -599,7 +608,8 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     return
   }
   if (i is FI.Block) {
-    if (mfIsMeasureProbe(i.label)) {
+    val isGhost = mfIsGhostLabel(i.label)
+    if (isGhost && mfIsMeasureProbe(i.label)) {
       var pCtx = ctx.share()
       pCtx.ghost = true
       pCtx.hasProbe = true
@@ -613,18 +623,22 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
       return
     }
     this.eraseExits(i.label)
-    var bCtx = ctx.share()
-    bCtx.ghost = ctx.ghost || mfIsGhostLabel(i.label)
-    val bw = this.walk(bCtx, bs, i.body, s)
-    val ex = this.getExits(i.label)
-    this.eraseExits(i.label)
+    val bw = if (isGhost && !ctx.ghost) {
+      var bCtx = ctx.share()
+      bCtx.ghost = true
+      this.walk(bCtx, bs, i.body, s)
+    } else {
+      this.walk(ctx, bs, i.body, s)
+    }
+    val ex = this.takeExits(i.label)
     if (ex.len != 0u64) {
-      var wsRaw = Buf<U64>()
-      mfLinWritesOf(bs, i.body, wsRaw)
-      var ws = Buf<U64>()
-      for (j in 0u64 until wsRaw.len) {
-        if (this.isSlot(ctx, wsRaw[j])) { ws.push(wsRaw[j]) }
+      this.wsScratch.clear()
+      mfLinWritesOf(bs, i.body, this.wsScratch)
+      this.wsUniqScratch.clear()
+      for (j in 0u64 until this.wsScratch.len) {
+        if (this.isSlot(ctx, this.wsScratch[j])) { this.wsUniqScratch.push(this.wsScratch[j]) }
       }
+      val ws = this.wsUniqScratch.share()
       s = this.joinWithExits(ctx, bw.state, true, ex, ws)
     } else {
       s = bw.state.share()
@@ -810,9 +824,8 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
     val dry = outerDry || round > 0u64
     var rCtx = ctx.share()
     rCtx.dry = dry
-    val bw = this.walk(rCtx, bs, bodyId, sH)
-    val backs = this.getExits(l)
-    this.eraseExits(l)
+    val bw = if (dry == outerDry) this.walk(ctx, bs, bodyId, sH) else this.walk(rCtx, bs, bodyId, sH)
+    val backs = this.takeExits(l)
     var failed = Buf<MfLFact>()
     for (ci in 0u64 until activeCands.len) {
       val f = activeCands[ci].share()
@@ -915,10 +928,10 @@ partial fun mfDropMeasure(bs: &mut Buf<Buf<FI>>, ce: Bool, id: U64, sites: &mut 
 }
 
 partial fun mfBranchesTo(bs: &Buf<Buf<FI>>, l: &Bytes, id: U64): U64 {
-  val xs = bs[id].share()
   var n = 0u64
-  for (j in 0u64 until xs.len) {
-    val i = xs[j].share()
+  val len = bs[id].len
+  for (j in 0u64 until len) {
+    val i = bs[id][j].share()
     if (i is FI.Br && feq(i.label, l)) { n = n + 1u64 }
     else if (i is FI.BrIf && feq(i.label, l)) { n = n + 1u64 }
     else if (i is FI.Block) { n = n + mfBranchesTo(bs, l, i.body) }

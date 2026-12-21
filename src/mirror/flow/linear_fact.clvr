@@ -87,6 +87,209 @@ partial fun mfLinSub(a: &MfLin, b: &MfLin): MfLin =
 partial fun mfLinAddConst(a: &MfLin, k: &MfLInt): MfLin =
   MfLin(a.terms.share(), mfLAdd(a.k, k))
 
+data MfLinCombRes(val lin: MfLin, val gcdU64: U64)
+
+partial fun mfLScaleAddSmall(a: U64, c1: &MfLInt, b: U64, c2: &MfLInt): MfLInt {
+  val p1 = a.toU128() * c1.lo.toU128()
+  val p2 = b.toU128() * c2.lo.toU128()
+  val n1 = c1.tag == 1u8
+  val n2 = c2.tag == 1u8
+  if (n1 == n2) {
+    if (p1 <= 0xffffffffffffffffu128 && p2 <= 0xffffffffffffffffu128 - p1) {
+      val s = (p1 + p2).truncU64()
+      if (s == 0u64) { return mfLZero() }
+      return MfLInt(s, if (n1) 1u8 else 0u8, MfNat(Buf<U64>()))
+    }
+    if (p1 <= 0xffffffffffffffffffffffffffffffffu128 - p2) {
+      return MfLInt(0u64, if (n1) 3u8 else 2u8, mfNat(p1 + p2))
+    }
+    return mfLAdd(mfLMul(mfLOfU64(a), c1), mfLMul(mfLOfU64(b), c2))
+  }
+  if (p1 == p2) { return mfLZero() }
+  if (p1 > p2) {
+    val d = p1 - p2
+    if (d <= 0xffffffffffffffffu128) {
+      return MfLInt(d.truncU64(), if (n1) 1u8 else 0u8, MfNat(Buf<U64>()))
+    }
+    return MfLInt(0u64, if (n1) 3u8 else 2u8, mfNat(d))
+  }
+  val d = p2 - p1
+  if (d <= 0xffffffffffffffffu128) {
+    return MfLInt(d.truncU64(), if (n2) 1u8 else 0u8, MfNat(Buf<U64>()))
+  }
+  MfLInt(0u64, if (n2) 3u8 else 2u8, mfNat(d))
+}
+
+partial fun mfLScaleSmall(a: U64, c: &MfLInt): MfLInt {
+  if (a == 1u64) { return c.share() }
+  if (c.isZero()) { return mfLZero() }
+  val p = a.toU128() * c.lo.toU128()
+  if (p <= 0xffffffffffffffffu128) {
+    return MfLInt(p.truncU64(), c.tag, MfNat(Buf<U64>()))
+  }
+  MfLInt(0u64, if (c.tag == 1u8) 3u8 else 2u8, mfNat(p))
+}
+
+partial fun mfGcdStepU64(g: U64, v0: U64): U64 {
+  var u = g
+  var v = v0
+  while (v != 0u64) { val t = u % v; u = v; v = t }
+  u
+}
+
+// Single-pass fused scale+merge+gcd for Fourier-Motzkin combination a*p + b*n (a > 0, b > 0).
+// Guaranteed that at least one atom cancels when called from mfLinSearch.
+partial fun mfLinCombine(a: &MfLInt, p: &MfLin, b: &MfLInt, n: &MfLin): MfLinCombRes {
+  val xlen = p.terms.len
+  val ylen = n.terms.len
+  val aOne = a.isOne()
+  val bOne = b.isOne()
+  val bothSmall = a.tag == 0u8 && b.tag == 0u8
+  // Fast path: 1-term + 1-term canceling pair -> empty terms, zero Buf<MfLinTerm> alloc.
+  if (xlen == 1u64 && ylen == 1u64 && p.terms[0].atom == n.terms[0].atom) {
+    val kk = if (bothSmall && p.k.tag <= 1u8 && n.k.tag <= 1u8) {
+      mfLScaleAddSmall(a.lo, p.k, b.lo, n.k)
+    } else {
+      mfLAdd(mfLMul(a, p.k), mfLMul(b, n.k))
+    }
+    return MfLinCombRes(MfLin(Buf<MfLinTerm>(), kk), 1u64)
+  }
+  val cap = if (xlen + ylen >= 2u64) xlen + ylen - 2u64 else xlen + ylen
+  var out = Buf<MfLinTerm>.withCapacity(cap)
+  var i = 0u64
+  var j = 0u64
+  var g = 0u64
+  var gOk = true
+  if (aOne && bOne) {
+    while (i < xlen && j < ylen) {
+      val xa = p.terms[i].atom
+      val ya = n.terms[j].atom
+      if (xa < ya) {
+        if (gOk && g != 1u64) {
+          if (p.terms[i].coeff.tag > 1u8) { gOk = false }
+          else { g = mfGcdStepU64(g, p.terms[i].coeff.lo) }
+        }
+        out.push(p.terms[i].share())
+        i = i + 1u64
+      } else if (ya < xa) {
+        if (gOk && g != 1u64) {
+          if (n.terms[j].coeff.tag > 1u8) { gOk = false }
+          else { g = mfGcdStepU64(g, n.terms[j].coeff.lo) }
+        }
+        out.push(n.terms[j].share())
+        j = j + 1u64
+      } else {
+        val s = if (p.terms[i].coeff.tag <= 1u8 && n.terms[j].coeff.tag <= 1u8) {
+          mfLScaleAddSmall(1u64, p.terms[i].coeff, 1u64, n.terms[j].coeff)
+        } else {
+          mfLAdd(p.terms[i].coeff, n.terms[j].coeff)
+        }
+        if (!s.isZero()) {
+          if (gOk && g != 1u64) {
+            if (s.tag > 1u8) { gOk = false }
+            else { g = mfGcdStepU64(g, s.lo) }
+          }
+          out.push(MfLinTerm(xa, s))
+        }
+        i = i + 1u64
+        j = j + 1u64
+      }
+    }
+    while (i < xlen) {
+      if (gOk && g != 1u64) {
+        if (p.terms[i].coeff.tag > 1u8) { gOk = false }
+        else { g = mfGcdStepU64(g, p.terms[i].coeff.lo) }
+      }
+      out.push(p.terms[i].share())
+      i = i + 1u64
+    }
+    while (j < ylen) {
+      if (gOk && g != 1u64) {
+        if (n.terms[j].coeff.tag > 1u8) { gOk = false }
+        else { g = mfGcdStepU64(g, n.terms[j].coeff.lo) }
+      }
+      out.push(n.terms[j].share())
+      j = j + 1u64
+    }
+    val kk = if (p.k.tag <= 1u8 && n.k.tag <= 1u8) {
+      mfLScaleAddSmall(1u64, p.k, 1u64, n.k)
+    } else {
+      mfLAdd(p.k, n.k)
+    }
+    val gu = if (!gOk) 0u64 else if (g == 0u64) 1u64 else g
+    return MfLinCombRes(MfLin(out, kk), gu)
+  }
+  while (i < xlen && j < ylen) {
+    val xa = p.terms[i].atom
+    val ya = n.terms[j].atom
+    if (xa < ya) {
+      val s = if (aOne) { p.terms[i].coeff.share() }
+        else if (a.tag == 0u8 && p.terms[i].coeff.tag <= 1u8) { mfLScaleSmall(a.lo, p.terms[i].coeff) }
+        else { mfLMul(a, p.terms[i].coeff) }
+      if (gOk && g != 1u64) {
+        if (s.tag > 1u8) { gOk = false }
+        else { g = mfGcdStepU64(g, s.lo) }
+      }
+      out.push(MfLinTerm(xa, s))
+      i = i + 1u64
+    } else if (ya < xa) {
+      val s = if (bOne) { n.terms[j].coeff.share() }
+        else if (b.tag == 0u8 && n.terms[j].coeff.tag <= 1u8) { mfLScaleSmall(b.lo, n.terms[j].coeff) }
+        else { mfLMul(b, n.terms[j].coeff) }
+      if (gOk && g != 1u64) {
+        if (s.tag > 1u8) { gOk = false }
+        else { g = mfGcdStepU64(g, s.lo) }
+      }
+      out.push(MfLinTerm(ya, s))
+      j = j + 1u64
+    } else {
+      val s = if (bothSmall && p.terms[i].coeff.tag <= 1u8 && n.terms[j].coeff.tag <= 1u8) {
+        mfLScaleAddSmall(a.lo, p.terms[i].coeff, b.lo, n.terms[j].coeff)
+      } else {
+        mfLAdd(mfLMul(a, p.terms[i].coeff), mfLMul(b, n.terms[j].coeff))
+      }
+      if (!s.isZero()) {
+        if (gOk && g != 1u64) {
+          if (s.tag > 1u8) { gOk = false }
+          else { g = mfGcdStepU64(g, s.lo) }
+        }
+        out.push(MfLinTerm(xa, s))
+      }
+      i = i + 1u64
+      j = j + 1u64
+    }
+  }
+  while (i < xlen) {
+    val s = if (aOne) { p.terms[i].coeff.share() }
+      else if (a.tag == 0u8 && p.terms[i].coeff.tag <= 1u8) { mfLScaleSmall(a.lo, p.terms[i].coeff) }
+      else { mfLMul(a, p.terms[i].coeff) }
+    if (gOk && g != 1u64) {
+      if (s.tag > 1u8) { gOk = false }
+      else { g = mfGcdStepU64(g, s.lo) }
+    }
+    out.push(MfLinTerm(p.terms[i].atom, s))
+    i = i + 1u64
+  }
+  while (j < ylen) {
+    val s = if (bOne) { n.terms[j].coeff.share() }
+      else if (b.tag == 0u8 && n.terms[j].coeff.tag <= 1u8) { mfLScaleSmall(b.lo, n.terms[j].coeff) }
+      else { mfLMul(b, n.terms[j].coeff) }
+    if (gOk && g != 1u64) {
+      if (s.tag > 1u8) { gOk = false }
+      else { g = mfGcdStepU64(g, s.lo) }
+    }
+    out.push(MfLinTerm(n.terms[j].atom, s))
+    j = j + 1u64
+  }
+  val kk = if (bothSmall && p.k.tag <= 1u8 && n.k.tag <= 1u8) {
+    mfLScaleAddSmall(a.lo, p.k, b.lo, n.k)
+  } else {
+    mfLAdd(mfLMul(a, p.k), mfLMul(b, n.k))
+  }
+  val gu = if (!gOk) 0u64 else if (g == 0u64) 1u64 else g
+  MfLinCombRes(MfLin(out, kk), gu)
+}
+
 partial fun MfLin.isConst(&this): Bool = this.terms.len == 0u64
 partial fun MfLin.isAtom(&this): Bool =
   this.terms.len == 1u64 && this.terms[0].coeff.isOne() && this.k.isZero()

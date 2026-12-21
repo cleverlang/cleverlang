@@ -80,51 +80,96 @@ partial fun MfFactSet.chain(&this,r: U8,s: U8,x: FOp,y: FOp): FOptStr {
   var k = this.facts.len
   while (k != 0) {
     k = k-1
-    val a = this.facts[k].a
-    val b = this.facts[k].b
-    if (this.facts[k].rel == r && (leq(a,x) || (r <= 14 && leq(b,x)))) {
-      val g = this.direct(s,if (leq(a,x)) b else a,y)
-      if (g.present) {
-        if (feq(this.facts[k].origin,g.text)) { return g }
-        return FOptStr(true,ll3(this.facts[k].origin,b", ",g.text))
+    val f = this.facts[k].share()
+    if (f.rel == r) {
+      val ax = leq(f.a,x)
+      if (ax || (r <= 14 && leq(f.b,x))) {
+        val g = this.direct(s,if (ax) f.b else f.a,y)
+        if (g.present) {
+          if (feq(f.origin,g.text)) { return g }
+          return FOptStr(true,ll3(f.origin,b", ",g.text))
+        }
       }
     }
   }
   FOptStr(false,Bytes())
 }
+fun mfRelBit(r: U8): U8 = 1u8 << (r - 13u8)
 partial fun MfFactSet.holds(&this,r: U8,x: FOp,y: FOp): FOptStr {
-  var z = this.direct(r,x,y)
-  if (z.present) { return z }
-  if (r == 13) { return this.chain(13,13,x,y) }
-  if (r != 15) {
-    z = this.direct(15,x,y)
-    if (!z.present) { z = if (r == 16) this.chain(16,16,x,y) else this.direct(15,y,x) }
-    if (!z.present) { z = this.chain(13,r,x,y) }
-    if (!z.present) { z = this.chain(r,13,x,y) }
+  var mX = 0u8
+  var mY = 0u8
+  var d15xy = 0u64
+  var d15yx = 0u64
+  var k = this.facts.len
+  while (k != 0) {
+    k = k-1
+    val rel = this.facts[k].rel
+    val a = this.facts[k].a
+    val b = this.facts[k].b
+    val sym = rel <= 14
+    val ax = leq(a,x)
+    val by = leq(b,y)
+    if (rel == r && ((ax && by) || (sym && leq(a,y) && leq(b,x)))) {
+      return FOptStr(true,this.facts[k].origin.share())
+    }
+    if (rel == 15) {
+      if (d15xy == 0 && ax && by) { d15xy = k+1 }
+      if (d15yx == 0 && leq(a,y) && leq(b,x)) { d15yx = k+1 }
+    }
+    val bit = mfRelBit(rel)
+    if (ax || (sym && leq(b,x))) { mX = mX | bit }
+    if (by || (sym && leq(a,y))) { mY = mY | bit }
   }
-  if (!z.present) { z = this.chain(15,15,x,y) }
-  if (!z.present) { z = this.chain(15,16,x,y) }
-  if (!z.present) { z = this.chain(16,15,x,y) }
-  if (!z.present) { z = this.chain(13,15,x,y) }
-  if (!z.present) { z = this.chain(15,13,x,y) }
+  val b13 = 1u8
+  val b15 = 4u8
+  val b16 = 8u8
+  val br = mfRelBit(r)
+  if (r == 13) {
+    if ((mX & b13) != 0 && (mY & b13) != 0) { return this.chain(13,13,x,y) }
+    return FOptStr(false,Bytes())
+  }
+  var z = FOptStr(false,Bytes())
+  if (r != 15) {
+    if (d15xy != 0) { return FOptStr(true,this.facts[d15xy-1].origin.share()) }
+    if (r == 16) {
+      if ((mX & b16) != 0 && (mY & b16) != 0) { z = this.chain(16,16,x,y) }
+    } else if (d15yx != 0) {
+      return FOptStr(true,this.facts[d15yx-1].origin.share())
+    }
+    if (!z.present && (mX & b13) != 0 && (mY & br) != 0) { z = this.chain(13,r,x,y) }
+    if (!z.present && (mX & br) != 0 && (mY & b13) != 0) { z = this.chain(r,13,x,y) }
+  }
+  if (!z.present && (mX & b15) != 0 && (mY & b15) != 0) { z = this.chain(15,15,x,y) }
+  if (!z.present && (mX & b15) != 0 && (mY & b16) != 0) { z = this.chain(15,16,x,y) }
+  if (!z.present && (mX & b16) != 0 && (mY & b15) != 0) { z = this.chain(16,15,x,y) }
+  if (!z.present && (mX & b13) != 0 && (mY & b15) != 0) { z = this.chain(13,15,x,y) }
+  if (!z.present && (mX & b15) != 0 && (mY & b13) != 0) { z = this.chain(15,13,x,y) }
   z
 }
 partial fun MfFactSet.decide(&this,op: U8,a: FOp,b: FOp): MfDecision {
+  if (this.facts.len == 0) { return MfDecision(0,Bytes()) }
   for (j in 0u64 until 2u64) {
     val t = mfNorm(op,a,b,j == 0)
-    if (t.op == 255 || this.facts.len == 0) { break }
+    if (t.op == 255) { break }
     val z = this.holds(t.op,t.a,t.b)
     if (z.present) { return MfDecision(if (j == 0) 2u8 else 1u8,z.text.share()) }
   }
   MfDecision(0,Bytes())
 }
+partial fun mfEndsInst(bs: &Buf<Buf<FI>>,last: &FI): Bool = when (last) {
+  is FI.Trap -> true
+  is FI.Ret -> true
+  is FI.Ite -> mfEnds(bs,last.yes) && mfEnds(bs,last.no)
+  is FI.Switch -> {
+    var ok = true
+    for (k in 0u64 until last.arms.len) {
+      if (!mfEnds(bs,last.arms[k].body)) { ok = false; break }
+    }
+    ok && mfEnds(bs,last.fallback)
+  }
+  else -> false
+}
 partial fun mfEnds(bs: &Buf<Buf<FI>>,id: U64): Bool {
   if (bs[id].len == 0) { return false }
-  val j = bs[id].len-1
-  val last = bs[id][j].share()
-  if (last is FI.Trap || last is FI.Ret) { return true }
-  if (!(last is FI.Ite || last is FI.Switch)) { return false }
-  val ids = mfChildren(bs[id][j])
-  for (k in 0u64 until ids.len) { if (!mfEnds(bs,ids[k])) { return false } }
-  true
+  mfEndsInst(bs,bs[id][bs[id].len-1])
 }

@@ -159,9 +159,16 @@ partial fun TypePool.tyHasMap(&mut this,env: &Buf<DataDef>,id: U64,seen: &Buf<By
     for (i in 0u64 until t.args.len) { if (this.tyHasMap(env,t.args[i],ns)) { return true } }
     return false
   }
-  val cs = t.children()
-  for (i in 0u64 until cs.len) { if (this.tyHasMap(env,cs[i],seen)) { return true } }
-  false
+  when (t) {
+    is Ty.Slice -> this.tyHasMap(env,t.elem,seen)
+    is Ty.Buf -> this.tyHasMap(env,t.elem,seen)
+    is Ty.Array -> this.tyHasMap(env,t.elem,seen)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) { if (this.tyHasMap(env,t.elems[i],seen)) { return true } }
+      false
+    }
+    else -> false
+  }
 }
 partial fun St.capInTy(&this,sx: &SyntaxArena,pool: &TypePool,id: U64): Bytes? {
   val t = pool.ts[id].share()
@@ -172,12 +179,26 @@ partial fun St.capInTy(&this,sx: &SyntaxArena,pool: &TypePool,id: U64): Bytes? {
     if (cap != null) { return Some(t.name.share()) }
     return null
   }
-  val cs = t.children()
-  for (i in 0u64 until cs.len) {
-    val c = this.capInTy(sx,pool,cs[i])
-    if (c != null) { return Some(c.share()) }
+  when (t) {
+    is Ty.Slice -> this.capInTy(sx,pool,t.elem)
+    is Ty.Buf -> this.capInTy(sx,pool,t.elem)
+    is Ty.Array -> this.capInTy(sx,pool,t.elem)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) {
+        val c = this.capInTy(sx,pool,t.elems[i])
+        if (c != null) { return Some(c.share()) }
+      }
+      null
+    }
+    is Ty.Adt -> {
+      for (i in 0u64 until t.args.len) {
+        val c = this.capInTy(sx,pool,t.args[i])
+        if (c != null) { return Some(c.share()) }
+      }
+      null
+    }
+    else -> null
   }
-  null
 }
 fun Ty.isScalarComponent(&this): Bool = this.isBool() || this.isInt() || this.isFloat() || this.isVec()
 partial fun St.tupleRecTy(&mut this,pool: &mut TypePool,ts: Buf<U64>): U64 {
@@ -302,19 +323,21 @@ partial fun St.checkTyUse(&this,sx: &SyntaxArena,pool: &mut TypePool,p: Pos,u: T
     } else { return Some(p.errorAt(coreEnclose(b"capability `",cap,b"` cannot be stored here: a capability is affine (SPEC-v3 §4.4)"))) }
   }
   val host = u.hostBoundary()
-  if (pool.tyHasConc(this.datas,16u64,id) && host) {
-    return Some(p.errorAt(coreCat(pool.render(id),b" cannot cross an export or extern boundary: tasks, actors and channels exist only inside one run of the program's scheduler (SPEC-v3 §10.1)")))
+  if (host) {
+    if (pool.tyHasConc(this.datas,16u64,id)) {
+      return Some(p.errorAt(coreCat(pool.render(id),b" cannot cross an export or extern boundary: tasks, actors and channels exist only inside one run of the program's scheduler (SPEC-v3 §10.1)")))
+    }
+    if (pool.tyHasFn(this.datas,16u64,id)) {
+      return Some(p.errorAt(coreEnclose(b"a stored function (",pool.render(id),b") cannot cross an export or extern boundary: its values are the lambdas and functions of this program (SPEC-v3 §3.5 P6)")))
+    }
+    if (pool.tyHasMap(this.datas,id,Buf<Bytes>())) {
+      return Some(p.errorAt(coreEnclose(b"not implemented yet: ",pool.render(id),b" at an export or extern boundary (SPEC-v3 §2.4)")))
+    }
+    if (t is Ty.RawPtr) {
+      return Some(p.errorAt(b"a RawPtr cannot cross an export or extern boundary (SPEC-v3 §11.4)"))
+    }
   }
-  if (pool.tyHasFn(this.datas,16u64,id) && host) {
-    return Some(p.errorAt(coreEnclose(b"a stored function (",pool.render(id),b") cannot cross an export or extern boundary: its values are the lambdas and functions of this program (SPEC-v3 §3.5 P6)")))
-  }
-  if (pool.tyHasMap(this.datas,id,Buf<Bytes>()) && host) {
-    return Some(p.errorAt(coreEnclose(b"not implemented yet: ",pool.render(id),b" at an export or extern boundary (SPEC-v3 §2.4)")))
-  }
-  if (t is Ty.RawPtr && host) {
-    return Some(p.errorAt(b"a RawPtr cannot cross an export or extern boundary (SPEC-v3 §11.4)"))
-  }
-  if (pool.tyHasAdt(id) && pool.tyHasEnum(this.datas,id,Buf<Bytes>()) && u is TyUse.ConstTy) {
+  if (u is TyUse.ConstTy && pool.tyHasAdt(id) && pool.tyHasEnum(this.datas,id,Buf<Bytes>())) {
     return Some(p.errorAt(b"not implemented yet: constants of an enum, Option or Result type"))
   }
   if (t.isTupleLike() && !(u is TyUse.Result)) {

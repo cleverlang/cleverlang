@@ -16,14 +16,28 @@ partial fun mfEmptySet(a: &Bytes): Bool {
   for (j in 0u64 until a.len) { if (a[j] == 1) { return false } }
   true
 }
+partial fun MfShadowCx.clobbersInst(&this,bs: &Buf<Buf<FI>>,i: &FI,reads: Bool,out: &mut Bytes) {
+  val e = this.eff(i)
+  if (reads) { if (e.read != 0) { out[e.read-1] = 1 } }
+  else { for (k in 0u64 until e.stale.len) { out[e.stale[k]] = 1 } }
+  when (i) {
+    is FI.Block -> this.clobbersGo(bs,i.body,reads,out)
+    is FI.Loop -> this.clobbersGo(bs,i.body,reads,out)
+    is FI.Ite -> { this.clobbersGo(bs,i.yes,reads,out); this.clobbersGo(bs,i.no,reads,out) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { this.clobbersGo(bs,i.arms[k].body,reads,out) }
+      this.clobbersGo(bs,i.fallback,reads,out)
+    }
+    else -> {}
+  }
+}
+partial fun MfShadowCx.clobbersGo(&this,bs: &Buf<Buf<FI>>,id: U64,reads: Bool,out: &mut Bytes) {
+  val n = bs[id].len
+  for (j in 0u64 until n) { this.clobbersInst(bs,bs[id][j],reads,out) }
+}
 partial fun MfShadowCx.clobbers(&this,bs: &Buf<Buf<FI>>,id: U64,reads: Bool): Bytes {
   var out = Buf<U8>.zeros(this.cells.len)
-  val ps = mfAll(bs,id)
-  for (j in 0u64 until ps.len) {
-    val e = this.eff(bs[ps[j].id][ps[j].index])
-    if (reads) { if (e.read != 0) { out[e.read-1] = 1 } }
-    else { for (k in 0u64 until e.stale.len) { out[e.stale[k]] = 1 } }
-  }
+  this.clobbersGo(bs,id,reads,out)
   out
 }
 data MfWanted(val yes: Bytes,val fuel: U64)

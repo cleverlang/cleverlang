@@ -91,34 +91,47 @@ partial fun mfBody(bs: &mut Buf<Buf<FI>>,xs: Buf<FI>): U64 {
   bs.push(xs)
   id
 }
-partial fun mfChildren(i: &FI): Buf<U64> {
-  if (i is FI.Block) { return mfOne(i.body) }
-  if (i is FI.Loop) { return mfOne(i.body) }
-  var ids = Buf<U64>()
-  if (i is FI.Ite) { ids.push(i.yes); ids.push(i.no) }
-  if (i is FI.Switch) {
+partial fun mfChildren(i: &FI): Buf<U64> = when (i) {
+  is FI.Block -> mfOne(i.body)
+  is FI.Loop -> mfOne(i.body)
+  is FI.Ite -> { var ids = Buf<U64>.withCapacity(2); ids.push(i.yes); ids.push(i.no); ids }
+  is FI.Switch -> {
+    var ids = Buf<U64>.withCapacity(i.arms.len+1)
     for (j in 0u64 until i.arms.len) { ids.push(i.arms[j].body) }
     ids.push(i.fallback)
+    ids
   }
-  ids
+  else -> Buf<U64>()
 }
-partial fun mfRebuild(i: &FI,ids: &Buf<U64>): FI {
-  if (i is FI.Block) { return FI.Block(i.label.share(),ids[0]) }
-  if (i is FI.Loop) { return FI.Loop(i.label.share(),ids[0]) }
-  if (i is FI.Ite) { return FI.Ite(i.cond,ids[0],ids[1]) }
-  if (i is FI.Switch) {
-    var arms = Buf<FArm>()
+partial fun mfRebuild(i: &FI,ids: &Buf<U64>): FI = when (i) {
+  is FI.Block -> FI.Block(i.label.share(),ids[0])
+  is FI.Loop -> FI.Loop(i.label.share(),ids[0])
+  is FI.Ite -> FI.Ite(i.cond,ids[0],ids[1])
+  is FI.Switch -> {
+    var arms = Buf<FArm>.withCapacity(i.arms.len)
     for (j in 0u64 until i.arms.len) { arms.push(FArm(i.arms[j].keys.share(),ids[j])) }
-    return FI.Switch(i.cond,i.w,arms,ids[i.arms.len])
+    FI.Switch(i.cond,i.w,arms,ids[i.arms.len])
   }
-  i.share()
+  else -> i.share()
 }
 data MfPos(val id: U64,val index: U64)
+partial fun mfWalkInst(bs: &Buf<Buf<FI>>,i: &FI,out: &mut Buf<MfPos>) {
+  when (i) {
+    is FI.Block -> mfWalk(bs,i.body,out)
+    is FI.Loop -> mfWalk(bs,i.body,out)
+    is FI.Ite -> { mfWalk(bs,i.yes,out); mfWalk(bs,i.no,out) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { mfWalk(bs,i.arms[k].body,out) }
+      mfWalk(bs,i.fallback,out)
+    }
+    else -> {}
+  }
+}
 partial fun mfWalk(bs: &Buf<Buf<FI>>,id: U64,out: &mut Buf<MfPos>) {
-  for (j in 0u64 until bs[id].len) {
+  val n = bs[id].len
+  for (j in 0u64 until n) {
     out.push(MfPos(id,j))
-    val ids = mfChildren(bs[id][j])
-    for (k in 0u64 until ids.len) { mfWalk(bs,ids[k],out) }
+    mfWalkInst(bs,bs[id][j],out)
   }
 }
 partial fun mfAll(bs: &Buf<Buf<FI>>,id: U64): Buf<MfPos> {
