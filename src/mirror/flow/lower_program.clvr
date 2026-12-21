@@ -114,10 +114,11 @@ partial fun MfLower.param(&mut this,c: &MfEnv,p: &MfParam,g: &mut FFunc) {
     if (c.holdsLocked(p.ty)) { g.aliased.push(id) }
   } else { this.bindVar(p.name,MfBinding.Val(lloc(id))) }
 }
-partial fun mfLowerFunc(m: &mut FModule,loops: &mut Buf<MfGpuLoop>,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
+partial fun mfLowerFunc(m: &mut FModule,notes: &mut MfNotes,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
   var b = mfLower(m.bodies.share())
   m.bodies = Buf<Buf<FI>>()
   b.fname = name.share()
+  b.source = f.name.share()
   var g = mfFunc(name)
   g.sret = mfIsAgg(c.core.types[f.ret])
   if (g.sret) { g.params.push(b.fresh(mfPtr(),b"sret",false)) }
@@ -126,6 +127,7 @@ partial fun mfLowerFunc(m: &mut FModule,loops: &mut Buf<MfGpuLoop>,c: &MfEnv,f: 
   if (!g.sret) { g.results = c.resultVTys(f.ret) }
   if (wrapper) { b.wrapper(c,f,g,target) }
   else {
+    if (c.opts.assumes) { b.assumeEntry(c,f) }
     if (f.recGroup.len != 0) {
       for (j in 0u64 until f.decreases.len) {
         val v = b.value(c,f.decreases[j])
@@ -135,14 +137,25 @@ partial fun mfLowerFunc(m: &mut FModule,loops: &mut Buf<MfGpuLoop>,c: &MfEnv,f: 
       b.recGroup = f.recGroup.share()
     }
     b.sret = g.sret
+    val line = b.openLine(c,f.body,f.pos)
     b.retE(c,f.body.id)
+    b.closeLine(line)
   }
   if (b.error.len != 0) { return ll4(b"Lower: in function `",g.name,b"`: ",b.error) }
   for (j in 0u64 until b.st.gpuLoops.len) {
     var loop = b.st.gpuLoops[j].share()
     loop.func = g.name.share()
     loop.extents = b.st.ptrExtents.share()
-    loops.push(loop)
+    notes.gpuLoops.push(loop)
+  }
+  for (j in 0u64 until b.st.assumed.len) { notes.assumed.push(MfNames(g.name.share(),b.st.assumed[j].share())) }
+  for (j in 0u64 until b.st.notUsed.len) {
+    val n = b.st.notUsed[j].share()
+    var found = false
+    for (k in 0u64 until notes.notUsed.len) {
+      if (feq(notes.notUsed[k].first,n.first) && feq(notes.notUsed[k].second,n.second)) { found = true; break }
+    }
+    if (!found) { notes.notUsed.push(n) }
   }
   g.extents = b.st.ptrExtents.share()
   g.loadBounds = b.st.loadBounds.share()
@@ -200,12 +213,18 @@ partial fun MfEnv.usesHeap(&this,f: &MfFunc): Bool {
   for (j in 0u64 until ids.len) { if (this.layout[this.ty(ids[j])].holdsHeap) { return true } }
   false
 }
-// This entry handles the non-expanding, assumption-free Lower path.
+// Lowering options are carried in the immutable environment.
 partial fun mfLowerProgram(c: &MfEnv,triple: Bytes,out: &mut FModule): Bytes {
   var loops = Buf<MfGpuLoop>()
   mfLowerWithLoops(c,triple,out,loops)
 }
 partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &mut Buf<MfGpuLoop>): Bytes {
+  var notes = mfNotes()
+  val msg = mfLowerProgramWith(c,triple,out,notes)
+  loops = notes.gpuLoops.share()
+  msg
+}
+partial fun mfLowerProgramWith(c: &MfEnv,triple: Bytes,out: &mut FModule,notes: &mut MfNotes): Bytes {
   var m = mfEmptyModule(triple)
   var heap = false
   var abi = false
@@ -223,7 +242,7 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
     if (f.isExtern) {
       m.imports.push(c.lowerImport(f))
       if (checked || lprefix(f.name,b"clever_mmio_")) {
-        val err = mfLowerFunc(m,loops,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
+        val err = mfLowerFunc(m,notes,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
         if (err.len != 0) { return err }
       }
     } else {
@@ -232,10 +251,10 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
       if (checked) {
         name = ll2(f.name,b"$impl")
         if (c.funcs.find(name) != 0) { return ll5(b"Lower: function name `",name,b"` is reserved for the body of `",f.name,b"`") }
-        val err = mfLowerFunc(m,loops,c,f,lcopy(f.name),true,name.share(),f.isExport)
+        val err = mfLowerFunc(m,notes,c,f,lcopy(f.name),true,name.share(),f.isExport)
         if (err.len != 0) { return err }
       }
-      val err = mfLowerFunc(m,loops,c,f,name,false,Bytes(),f.isExport && !checked)
+      val err = mfLowerFunc(m,notes,c,f,name,false,Bytes(),f.isExport && !checked)
       if (err.len != 0) { return err }
     }
   }
@@ -272,7 +291,7 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
   }
   val locked = mfLocked(c,m)
   if (locked.len != 0) { return locked }
-  val coro = c.lowerCoro(m,false)
+  val coro = c.lowerCoro(m,c.opts.unroll && !c.opts.debugLines)
   if (coro.len > 0) { return coro }
   mfCompact(m)
   val prims = mfPrimTable(m)

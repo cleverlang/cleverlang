@@ -1,0 +1,173 @@
+package cleverc
+
+import self.flow.*
+
+data MfProven(val name: Bytes,val index: U64,val key: Bytes)
+data MfLowerOptions(val unroll: Bool,val innermost: Bool,val assumes: Bool,val proven: Buf<MfProven>,val debugLines: Bool)
+data MfNotes(val assumed: Buf<MfNames>,val notUsed: Buf<MfNames>,val gpuLoops: Buf<MfGpuLoop>)
+partial fun mfNotes(): MfNotes = MfNotes(Buf<MfNames>(),Buf<MfNames>(),Buf<MfGpuLoop>())
+partial fun mfLowerOptions(): MfLowerOptions = MfLowerOptions(false,false,false,Buf<MfProven>(),false)
+partial fun MfCore.root(&this,id: U64): Bytes {
+  val p = this.places[id].share()
+  if (p is MfPlace.Var) { return p.name.share() }
+  if (p is MfPlace.Const) { return p.name.share() }
+  if (p is MfPlace.Index) { return this.root(p.base) }
+  if (p is MfPlace.Field) { return this.root(p.base) }
+  if (p is MfPlace.Sub) { return this.root(p.base) }
+  if (p is MfPlace.Records) { return this.root(p.base) }
+  if (p is MfPlace.VariantField) { return this.root(p.base) }
+  Bytes()
+}
+partial fun MfCore.conjuncts(&this,id: U64,out: &mut Buf<U64>) {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Binary && e.op is MfBinOp.And) {
+    this.conjuncts(e.lhs,out)
+    this.conjuncts(e.rhs,out)
+  } else { out.push(id) }
+}
+// The three scans differ in their treatment of conditionals, indexing and slices.
+partial fun MfCore.probe(&this,id: U64,kind: U8): Bool {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Var) { return kind == 0 && lprefix(e.name,b"old.") }
+  if (e is MfExpr.Unary) { return this.probe(e.arg,kind) }
+  if (e is MfExpr.Cast) { return this.probe(e.arg,kind) }
+  if (e is MfExpr.Field) { return this.probe(e.recv,kind) }
+  if (e is MfExpr.Binary) { return this.probe(e.lhs,kind) || this.probe(e.rhs,kind) }
+  if (e is MfExpr.Index) { return kind == 2 || this.probe(e.arr,kind) || this.probe(e.idx,kind) }
+  if (e is MfExpr.OfPlace) { return kind == 2 || (kind == 0 && lprefix(this.root(e.p),b"old.")) }
+  if (e is MfExpr.SliceOp) {
+    if (kind == 0) { return e.places.len == 1 && lprefix(this.root(e.places[0]),b"old.") }
+    if (kind == 1) { return e.op is MfSliceOp.Arena }
+    return !(e.op is MfSliceOp.Len)
+  }
+  if (e is MfExpr.Call || e is MfExpr.Block) { return kind == 1 }
+  if (e is MfExpr.Ite && kind != 2) { return this.probe(e.cond,kind) || this.probe(e.thenE,kind) || this.probe(e.elseE,kind) }
+  var xs = Buf<U64>()
+  if (e is MfExpr.Intrinsic) { xs = e.args.share() }
+  if (e is MfExpr.Prim) { xs = e.args.share() }
+  if (e is MfExpr.Tuple) { xs = e.elems.share() }
+  for (j in 0u64 until xs.len) { if (this.probe(xs[j],kind)) { return true } }
+  false
+}
+partial fun MfCore.probeable(&this,id: U64): Bool = this.pureE(id) && !this.probe(id,1) && !this.probe(id,2)
+partial fun MfCore.unusableWhy(&this,id: U64): Bytes =
+  if (this.probe(id,0)) b"old" else if (this.probe(id,1)) b"a call" else if (this.probe(id,2)) b"an index"
+  else b"not a comparison of arithmetic over parameters, results and constants"
+partial fun mfAssumeOp(op: MfBinOp): U8 {
+  if (op is MfBinOp.AddChecked || op is MfBinOp.AddWrap) { return 0 }
+  if (op is MfBinOp.SubChecked || op is MfBinOp.SubWrap) { return 1 }
+  if (op is MfBinOp.MulChecked || op is MfBinOp.MulWrap) { return 2 }
+  if (op is MfBinOp.Band) { return 6 }
+  if (op is MfBinOp.Bor) { return 7 }
+  if (op is MfBinOp.Bxor) { return 8 }
+  if (op is MfBinOp.ShlChecked || op is MfBinOp.ShlInRange) { return 9 }
+  if (op is MfBinOp.LshrChecked || op is MfBinOp.LshrInRange) { return 10 }
+  if (op is MfBinOp.Eq) { return 13 }
+  if (op is MfBinOp.Ne) { return 14 }
+  if (op is MfBinOp.Ult) { return 15 }
+  if (op is MfBinOp.Ule) { return 16 }
+  if (op is MfBinOp.Ugt) { return 17 }
+  if (op is MfBinOp.Uge) { return 18 }
+  255u8
+}
+partial fun MfFieldMap.put(&mut this,name: &Bytes,v: FOp) {
+  val q = this.names.add(name)-1
+  if (q == this.values.len) { this.values.push(v) } else { this.values[q] = v }
+}
+partial fun MfFieldMap.getOp(&this,name: &Bytes): FOp {
+  val z = this.names.find(name)
+  if (z == 0) mfAbsent() else this.values[z-1]
+}
+partial fun MfEnv.uint(&this,id: U64): Bool = this.core.types[id].share() is MfTy.Uint
+partial fun MfEnv.publicLabel(&this,id: U64): Bool {
+  val l = this.core.labels[id].share()
+  l is MfLabels.Leaf && !l.secret
+}
+partial fun MfLower.assumeOperand(&mut this,c: &MfEnv,vars: &MfFieldMap,lens: &MfFieldMap,id: U64,emit: Bool): FOp {
+  val e = c.core.exprs[id].share()
+  if (e is MfExpr.SliceOp && e.op is MfSliceOp.Len && e.places.len == 1 && e.args.len == 0) {
+    val p = c.core.places[e.places[0]].share()
+    if (p is MfPlace.Var) { return lens.getOp(p.name) }
+  }
+  if (!c.uint(c.ty(id))) { return mfAbsent() }
+  if (e is MfExpr.Lit) { return FOp(c.width(id),e.value) }
+  if (e is MfExpr.Const) { return if (emit) this.constOperand(c,e.name) else mfBool(true) }
+  if (e is MfExpr.Var && e.mode is MfBorrowMode.Own) { return vars.getOp(e.name) }
+  if (e is MfExpr.Binary && c.ty(e.lhs) == e.ty && c.ty(e.rhs) == e.ty) {
+    val op = mfAssumeOp(e.op)
+    if (op > 10) { return mfAbsent() }
+    val a = this.assumeOperand(c,vars,lens,e.lhs,emit)
+    if (a.w == 255) { return a }
+    val b = this.assumeOperand(c,vars,lens,e.rhs,emit)
+    if (!emit || b.w == 255) { return b }
+    return this.bin(op,c.width(id),a,b,b"asm")
+  }
+  mfAbsent()
+}
+partial fun MfLower.assumeConjunct(&mut this,c: &MfEnv,vars: &MfFieldMap,lens: &MfFieldMap,id: U64,origin: Bytes,arith: Bool): Bool {
+  val e = c.core.exprs[id].share()
+  if (e is MfExpr.Binary) {
+    val op = mfAssumeOp(e.op)
+    if (op < 13 || op > 18 || !c.uint(c.ty(e.lhs))) { return false }
+    if (this.assumeOperand(c,vars,lens,e.lhs,false).w == 255 || this.assumeOperand(c,vars,lens,e.rhs,false).w == 255) { return false }
+    if (!arith && ((c.core.exprs[e.lhs].share() is MfExpr.Binary) || (c.core.exprs[e.rhs].share() is MfExpr.Binary))) { return false }
+    val a = this.assumeOperand(c,vars,lens,e.lhs,true)
+    val b = this.assumeOperand(c,vars,lens,e.rhs,true)
+    if (a.w == 255 || b.w == 255) { return false }
+    val d = this.bin(op,c.width(e.lhs),a,b,b"asm")
+    this.emit(FI.Assume(d,origin.share()))
+    this.st.assumed.push(origin)
+    return true
+  }
+  false
+}
+partial fun MfEnv.provenFor(&this,n: &Bytes): Bool {
+  if (!this.opts.assumes) { return false }
+  for (j in 0u64 until this.opts.proven.len) {
+    val p = this.opts.proven[j].share()
+    if (feq(p.name,n) && !lprefix(p.key,b"invariant ")) { return true }
+  }
+  false
+}
+partial fun MfLower.ensuresOps(&mut this,c: &MfEnv,f: &MfFunc,ops: &Buf<FOp>,post: &Buf<FI>): Buf<FOp> {
+  if (post.len == 0 || !c.provenFor(f.name)) { return ops.share() }
+  var xs = Buf<FOp>()
+  for (j in 0u64 until ops.len) { xs.push(this.stabilize(ops[j])) }
+  xs
+}
+partial fun MfLower.assumeEnsures(&mut this,c: &MfEnv,f: &MfFunc,ops: &Buf<FOp>,rs: &Buf<FOp>) {
+  if (!c.provenFor(f.name)) { return }
+  var vars = mfFields()
+  var lens = mfFields()
+  var off = 0u64
+  for (j in 0u64 until f.params.len) {
+    val p = f.params[j].share()
+    val n = c.paramVTys(p).len
+    if (c.publicLabel(p.labels) && off+n <= ops.len) {
+      if (n == 1 && p.mode is MfBorrowMode.Own && c.uint(p.ty)) { vars.put(p.name,ops[off]) }
+      if (n == 2) { lens.put(p.name,ops[off+1]) }
+    }
+    off += n
+  }
+  if (c.publicLabel(f.retLabels)) {
+    val t = c.core.types[f.ret].share()
+    if (t is MfTy.Tuple) {
+      for (j in 0u64 until mfGpuMin(t.elems.len,rs.len)) {
+        if (c.uint(t.elems[j])) { vars.put(ll2(b"result.",lnum(j)),rs[j]) }
+      }
+    } else if (rs.len == 1 && c.uint(f.ret)) { vars.put(b"result",rs[0]) }
+  }
+  for (j in 0u64 until c.opts.proven.len) {
+    val p = c.opts.proven[j].share()
+    if (feq(p.name,f.name) && !lprefix(p.key,b"invariant ") && p.index < f.ensures.len) {
+      val lawName = ll3(f.name,b".ensures.",lnum(p.index))
+      var cs = Buf<U64>()
+      c.core.conjuncts(f.ensures[p.index].claim,cs)
+      for (q in 0u64 until cs.len) {
+        if (!this.assumeConjunct(c,vars,lens,cs[q],ll5(b"ensures ",lawName,b" [",p.key,b"]"),true)) {
+          this.st.notUsed.push(MfNames(lawName.share(),c.core.unusableWhy(cs[q])))
+        }
+      }
+    }
+  }
+}

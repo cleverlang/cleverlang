@@ -156,8 +156,11 @@ partial fun MfLower.callInto(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallA
     }
   }
   if (this.error.len > 0) { return Buf<FOp>() }
-  this.crossing(c,f,ops)
-  if (mfNamed(this.recGroup,name) && f.decreases.len != 0) { this.recCheck(c,f,ops) }
+  val tuple = c.core.types[ty].share() is MfTy.Tuple
+  if (!tuple) { this.crossing(c,f,ops) }
+  if (!tuple && mfNamed(this.recGroup,name) && f.decreases.len != 0) { this.recCheck(c,f,ops) }
+  var aops = Buf<FOp>()
+  if (!tuple) { aops = this.ensuresOps(c,f,ops,post) }
   var ret = mfAbsent()
   if (mfIsAgg(c.core.types[ty])) {
     ret = if (dst.base.w == 255) this.allocaTy(c,ty,b"ret") else this.materialize(dst)
@@ -168,11 +171,13 @@ partial fun MfLower.callInto(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallA
   val ts = c.resultVTys(ty)
   var ds = Buf<U64>()
   for (j in 0u64 until ts.len) { ds.push(this.fresh(ts[j],b"call",false)) }
+  if (tuple) { aops = this.ensuresOps(c,f,ops,post) }
   val result = mfLocals(ds)
   val checked = f.isExtern && (f.requires.len != 0 || lprefix(name,b"clever_mmio_") || c.boundary(f))
   if (f.isExtern && !checked) { this.emit(FI.Extern(ds,lcopy(name),ops)) }
   else { this.emit(FI.Direct(ds,if (checked) ll2(name,b"$checked") else lcopy(name),ops)) }
   this.st.code.append(post)
+  this.assumeEnsures(c,f,aops,result)
   if (lprefix(name,b"clv$await$") && mfIsHeap(c.core.types[ty]) && result.len == 1) {
     val cloned = this.fresh(mfPtr(),b"awaited",false)
     val esz = this.taskEsz(c,ty)
