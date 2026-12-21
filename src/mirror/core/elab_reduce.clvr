@@ -1,0 +1,356 @@
+package cleverc
+
+// Elab.lean 6558–6779.
+partial fun ElabContext.elabArena(&mut this,h: &ResolveHooks,p: Pos,body: U64,exp: U64?): Result<U64,Bytes> {
+  val e = this.elabExpr(h,body,exp)?
+  val t = this.a.exprs[e].typeId()
+  Ok(this.a.addExpr(Expr.SliceOp(t,p,SliceOp.Arena,Buf<U64>(),coreOne(e),false)))
+}
+data Reduction(val p: Pos,val src: SyntaxChunkSrc,val idx: Bytes,val body: U64,val grain: U64,
+    val name: Bytes,val record: Bool,val fields: Buf<FieldDef>,val types: TypePool)
+fun Ty.reduceName(&this): Bytes? = when (this) {
+  is Ty.Uint -> if (this.w == Width.W128) null else Some(this.w.typeName())
+  is Ty.Bool -> Some(b"Bool")
+  is Ty.Float -> if (this.fast) null else Some(coreCat(b"F",coreNat(this.w.bits())))
+  is Ty.Record -> Some(this.name.share())
+  else -> null
+}
+partial fun ElabContext.elabParReduce(&mut this,h: &ResolveHooks,p: Pos,gpu: Bool,grain: U64?,idx: &Bytes,
+    srcs: &Buf<SyntaxChunkSrc>,body: U64,exp: U64?): Result<U64,Bytes> {
+  if (srcs.len != 1u64) { return Err(p.errorAt(b"`par reduce for` takes one source, `x in X.elements()` (SPEC-v3 §5.4)")) }
+  val s = srcs[0].share()
+  if (!s.elems) { return Err(s.pos.errorAt(b"the source of `par reduce for` is written `x in X.elements()` (SPEC-v3 §5.4)")) }
+  if (!this.isPlaceSyntax(h,s.src)?) { return Err(this.sx.exprs[s.src].position().errorAt(b"a `par reduce` source must be a slice or array place")) }
+  var g = 1024u64
+  if (grain != null) {
+    val u = this.a.types.intern(tyU64())
+    val ge = this.elabExpr(h,grain,Some(u))?
+    val st = this.s.share()
+    val n = st.constNat(this.a,ge,h.prims.share())
+    val q = this.sx.exprs[grain].position()
+    if (n == null) { return Err(q.errorAt(b"the grain size must be a literal or an integer `const`")) }
+    if (n == 0u128 || (n & (n-1u128)) != 0u128 || n > 1048576u128) {
+      return Err(q.errorAt(coreCat(b"the grain size must be a power of two from 1 to 2^20, found ",coreNum(n))))
+    }
+    g = n.truncU64()
+  }
+  val saved = this.share()
+  val zero = this.sx.natLit(p,0u64)
+  val first = this.sx.addExpr(SyntaxExpr.Index(p,s.src,zero))
+  val i = this.sx.addStmt(SyntaxStmt.ValDecl(p,corePart(idx,0u64,idx.len),null,zero))
+  val x = this.sx.addStmt(SyntaxStmt.ValDecl(s.pos,s.name.share(),null,first))
+  var ss = corePair(i,x)
+  ss.push(this.sx.addStmt(SyntaxStmt.Expr(p,body)))
+  val probe = this.sx.addExpr(SyntaxExpr.Block(p,ss))
+  val value = this.elabExpr(h,probe,null)?
+  val t = this.a.exprs[value].typeId()
+  val pool = this.a.types.share()
+  this = saved
+  this.a.types = pool
+  val ty = this.a.types.ts[t].share()
+  val mn = ty.reduceName()
+  if (ty.isFast()) { return Err(p.errorAt(b"`par reduce` is not defined over FastF32; convert the body's value with `.exact()` first")) }
+  if (mn == null) {
+    return Err(p.errorAt(coreEnclose(b"not implemented yet: `par reduce` over values of type ",this.a.types.render(t),b" (an unsigned integer, Bool, an exact float, or a record of them)")))
+  }
+  var found = false
+  for (j in 0u64 until this.s.impls.len) {
+    if (coreEq(this.s.impls[j].traitName,b"Monoid") && coreEq(this.s.impls[j].head,mn)) { found = true }
+  }
+  if (!found) {
+    return Err(p.errorAt(coreEnclose(b"`par reduce`: the body's type ",mn,b" has no `impl Monoid` (`fun empty(): This`, `fun combine(a: This, b: This): This`; lib/std/algebra.clvr)")))
+  }
+  var fields = Buf<FieldDef>()
+  if (ty is Ty.Record) { val d = this.getData(h,p,ty.name)?; fields = d.fields.share() }
+  else { fields.push(publicField(b"",t)) }
+  for (j in 0u64 until fields.len) {
+    val ft = fields[j].ty
+    val field = this.a.types.ts[ft].share()
+    val name = field.reduceName()
+    if (field is Ty.Record || name == null) {
+      return Err(p.errorAt(coreEnclose(b"not implemented yet: `par reduce` over a record with a field of type ",this.a.types.render(ft),b" (unsigned integers below U128, Bool, F32 and F64 only)")))
+    }
+  }
+  val r = Reduction(p,s,corePart(idx,0u64,idx.len),body,g,mn.share(),ty is Ty.Record,fields,this.a.types.share())
+  val e = this.sx.reduceBlock(r,gpu)
+  this.s.reduces.push(PosName(p,traitImplName(b"Monoid",b"combine",mn)))
+  this.elabExpr(h,e,exp)
+}
+fun SyntaxArena.reduceIte(&mut this,p: Pos,c: U64,a: U64,b: U64): U64 {
+  val left = this.addStmt(SyntaxStmt.Expr(p,a))
+  val right = this.addStmt(SyntaxStmt.Expr(p,b))
+  val t = this.addExpr(SyntaxExpr.Block(p,coreOne(left)))
+  val f = this.addExpr(SyntaxExpr.Block(p,coreOne(right)))
+  this.addExpr(SyntaxExpr.IfE(p,c,t,Some(f)))
+}
+fun SyntaxArena.reduceToWord(&mut this,p: Pos,e: U64,t: &Ty): U64 {
+  if (t.isBool()) {
+    val one = this.natLit(p,1u64)
+    val zero = this.natLit(p,0u64)
+    return this.reduceIte(p,e,one,zero)
+  }
+  val x = if (t.isFloat()) this.valueMethod(p,e,b"toBits$",Buf<U64>()) else e
+  this.valueMethod(p,x,b"toU64$",Buf<U64>())
+}
+fun SyntaxArena.reduceFromWord(&mut this,p: Pos,e: U64,t: &Ty): U64 {
+  if (t.isBool()) {
+    val zero = this.natLit(p,0u64)
+    return this.binaryExpr(p,SyntaxBinOp.Ne,e,zero)
+  }
+  if (t is Ty.Float) {
+    val f = this.ident(p,if (t.w == Width.W32) b"F32" else b"F64")
+    val arg = if (t.w == Width.W32) this.valueMethod(p,e,b"truncU32$",Buf<U64>()) else e
+    return this.valueMethod(p,f,b"fromBits",coreOne(arg))
+  }
+  if (t is Ty.Uint) {
+    if (t.w != Width.W64) { return this.valueMethod(p,e,coreEnclose(b"trunc",t.w.typeName(),b"$"),Buf<U64>()) }
+  }
+  e
+}
+fun SyntaxArena.reduceEmpty(&mut this,r: &Reduction): U64 {
+  val x = this.ident(r.p,r.name)
+  this.valueMethod(r.p,x,b"empty",Buf<U64>())
+}
+fun SyntaxArena.reduceCombine(&mut this,r: &Reduction,a: U64,b: U64): U64 {
+  val x = this.ident(r.p,r.name)
+  this.valueMethod(r.p,x,b"combine",corePair(a,b))
+}
+fun SyntaxArena.ceilDivSyntax(&mut this,p: Pos,a: U64,d: U64): U64 {
+  val div = this.binaryExpr(p,SyntaxBinOp.Div,a,d)
+  val rem = this.binaryExpr(p,SyntaxBinOp.Rem,a,d)
+  val zero = this.natLit(p,0u64)
+  val one = this.natLit(p,1u64)
+  val ne = this.binaryExpr(p,SyntaxBinOp.Ne,rem,zero)
+  val up = this.reduceIte(p,ne,one,zero)
+  this.binaryExpr(p,SyntaxBinOp.Add,div,up)
+}
+fun SyntaxArena.reduceFromPart(&mut this,r: &Reduction): U64 {
+  val p = r.p
+  val part = this.ident(p,b"r$part")
+  val off = this.ident(p,b"r$o")
+  var xs = Buf<U64>()
+  for (j in 0u64 until r.fields.len) {
+    val n = this.natLit(p,j)
+    val idx = if (r.record) this.binaryExpr(p,SyntaxBinOp.Add,off,n) else off
+    val e = this.addExpr(SyntaxExpr.Index(p,part,idx))
+    xs.push(this.reduceFromWord(p,e,r.types.ts[r.fields[j].ty]))
+  }
+  if (r.record) { return this.valueCall(p,r.name.share(),xs) }
+  xs[0]
+}
+fun SyntaxArena.assignIndex(&mut this,p: Pos,n: Bytes,idx: U64,e: U64): U64 {
+  val target = this.indexTarget(p,n,idx)
+  this.addStmt(SyntaxStmt.Assign(p,target,null,e))
+}
+fun SyntaxArena.reduceWrite(&mut this,r: &Reduction,name: Bytes,ss: &mut Buf<U64>) {
+  val x = this.ident(r.p,name)
+  for (j in 0u64 until r.fields.len) {
+    val f = r.fields[j].share()
+    val e = if (r.record) this.addExpr(SyntaxExpr.Field(r.p,x,f.name.share())) else x
+    val word = this.reduceToWord(r.p,e,r.types.ts[f.ty])
+    val index = this.natLit(r.p,j)
+    ss.push(this.assignIndex(r.p,b"r$c",index,word))
+  }
+}
+fun SyntaxArena.reductionEnd(&mut this,p: Pos,n: U64,lo: U64,g: U64): U64 {
+  val remaining = this.binaryExpr(p,SyntaxBinOp.Sub,n,lo)
+  val partialBlock = this.binaryExpr(p,SyntaxBinOp.Lt,remaining,g)
+  val hi = this.binaryExpr(p,SyntaxBinOp.Add,lo,g)
+  this.reduceIte(p,partialBlock,n,hi)
+}
+fun SyntaxArena.grainLoop(&mut this,r: &Reduction,k: U64): Buf<U64> {
+  val p = r.p
+  val g = this.natLit(p,r.grain)
+  val n = this.ident(p,b"r$n")
+  val lo = this.ident(p,b"r$lo")
+  val hi = this.ident(p,b"r$hi")
+  val acc = this.ident(p,b"r$acc")
+  val pos = this.binaryExpr(p,SyntaxBinOp.Mul,k,g)
+  val end = this.reductionEnd(p,n,lo,g)
+  val empty = this.reduceEmpty(r)
+  var ss = Buf<U64>()
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$lo",null,pos)))
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$hi",null,end)))
+  ss.push(this.addStmt(SyntaxStmt.VarDecl(p,b"r$acc",null,empty)))
+  val i = this.ident(p,r.idx)
+  val e = this.addExpr(SyntaxExpr.Index(p,r.src.src,i))
+  val bind = this.addStmt(SyntaxStmt.ValDecl(r.src.pos,r.src.name.share(),null,e))
+  val combined = this.reduceCombine(r,acc,r.body)
+  val update = this.assignName(p,b"r$acc",combined)
+  ss.push(this.addStmt(SyntaxStmt.ForRange(p,r.idx.share(),null,lo,hi,corePair(bind,update))))
+  ss
+}
+
+data ReduceStack(val st: Bytes,val sz: Bytes,val top: Bytes,val q: Bytes,val result: Bytes)
+fun reduceStack(inner: Bool): ReduceStack =
+  if (inner) ReduceStack(b"r$bst",b"r$bsz",b"r$btop",b"r$bq",b"r$bv")
+  else ReduceStack(b"r$st",b"r$sz",b"r$top",b"r$q",b"r$res")
+fun SyntaxArena.reduceArray(&mut this,p: Pos,n: Bytes,ty: Bytes,size: U64,init: U64): U64 {
+  val elem = this.addType(SyntaxTypeExpr.Named(p,ty))
+  val t = this.addType(SyntaxTypeExpr.Array(p,elem,SyntaxArrayLen.Lit(size)))
+  val x = this.addExpr(SyntaxExpr.ArrayRepeat(p,init,SyntaxArrayLen.Lit(size)))
+  this.addStmt(SyntaxStmt.VarDecl(p,n,Some(t),x))
+}
+fun SyntaxArena.stackInit(&mut this,r: &Reduction,n: &ReduceStack,depth: U64,ss: &mut Buf<U64>) {
+  val zero = this.natLit(r.p,0u64)
+  val empty = this.reduceEmpty(r)
+  ss.push(this.reduceArray(r.p,n.st.share(),r.name.share(),depth,empty))
+  ss.push(this.reduceArray(r.p,n.sz.share(),b"U64",depth,zero))
+  ss.push(this.addStmt(SyntaxStmt.VarDecl(r.p,n.top.share(),null,zero)))
+}
+fun SyntaxArena.stackPush(&mut this,r: &Reduction,n: &ReduceStack,limit: U64,e: U64,ss: &mut Buf<U64>) {
+  val p = r.p
+  val top = this.ident(p,n.top)
+  val st = this.ident(p,n.st)
+  val sz = this.ident(p,n.sz)
+  val zero = this.natLit(p,0u64)
+  val one = this.natLit(p,1u64)
+  val two = this.natLit(p,2u64)
+  val inc = this.binaryExpr(p,SyntaxBinOp.Add,top,one)
+  ss.push(this.assignIndex(p,n.st.share(),top,e))
+  ss.push(this.assignIndex(p,n.sz.share(),top,one))
+  ss.push(this.assignName(p,n.top,inc))
+  val top1 = this.binaryExpr(p,SyntaxBinOp.Sub,top,one)
+  val top2 = this.binaryExpr(p,SyntaxBinOp.Sub,top,two)
+  val enough = this.binaryExpr(p,SyntaxBinOp.Ge,top,two)
+  val last = this.addExpr(SyntaxExpr.Index(p,sz,top1))
+  val prev = this.addExpr(SyntaxExpr.Index(p,sz,top2))
+  val same = this.binaryExpr(p,SyntaxBinOp.Eq,last,prev)
+  val cond = this.binaryExpr(p,SyntaxBinOp.And,enough,same)
+  val a = this.addExpr(SyntaxExpr.Index(p,st,top2))
+  val b = this.addExpr(SyntaxExpr.Index(p,st,top1))
+  val combine = this.reduceCombine(r,a,b)
+  val sum = this.binaryExpr(p,SyntaxBinOp.Add,prev,last)
+  var merge = Buf<U64>()
+  merge.push(this.assignIndex(p,n.st.share(),top2,combine))
+  merge.push(this.assignIndex(p,n.sz.share(),top2,sum))
+  merge.push(this.assignName(p,n.top,top1))
+  val brk = this.addStmt(SyntaxStmt.Brk(p))
+  val stop = this.addExpr(SyntaxExpr.Block(p,coreOne(brk)))
+  val test = this.conditional(p,cond,merge,Some(stop))
+  val stmt = this.addStmt(SyntaxStmt.Expr(p,test))
+  val hi = this.natLit(p,limit)
+  ss.push(this.addStmt(SyntaxStmt.ForRange(p,n.q.share(),null,zero,hi,coreOne(stmt))))
+}
+fun SyntaxArena.stackResult(&mut this,r: &Reduction,n: &ReduceStack,inner: Bool,ss: &mut Buf<U64>) {
+  val p = r.p
+  val one = this.natLit(p,1u64)
+  val top = this.ident(p,n.top)
+  val st = this.ident(p,n.st)
+  val q = this.ident(p,n.q)
+  val res = this.ident(p,n.result)
+  val top1 = this.binaryExpr(p,SyntaxBinOp.Sub,top,one)
+  val last = this.addExpr(SyntaxExpr.Index(p,st,top1))
+  val index = this.binaryExpr(p,SyntaxBinOp.Sub,top1,q)
+  val entry = this.addExpr(SyntaxExpr.Index(p,st,index))
+  val combine = this.reduceCombine(r,entry,res)
+  val update = this.assignName(p,n.result,combine)
+  val loop = this.addStmt(SyntaxStmt.ForRange(p,n.q.share(),null,one,top,coreOne(update)))
+  if (inner) {
+    ss.push(this.addStmt(SyntaxStmt.VarDecl(p,n.result.share(),null,last)))
+    ss.push(loop)
+    this.reduceWrite(r,n.result.share(),ss)
+  } else {
+    val empty = this.reduceEmpty(r)
+    ss.push(this.addStmt(SyntaxStmt.VarDecl(p,n.result.share(),null,empty)))
+    val zero = this.natLit(p,0u64)
+    val nonempty = this.binaryExpr(p,SyntaxBinOp.Gt,top,zero)
+    val assign = this.assignName(p,n.result,last)
+    ss.push(this.conditionalStmt(p,nonempty,corePair(assign,loop)))
+    ss.push(this.addStmt(SyntaxStmt.Expr(p,res)))
+  }
+}
+fun SyntaxArena.reduceWorkers(&mut this,r: &Reduction,gpu: Bool,tb: U64): Buf<U64> {
+  val p = r.p
+  val j = this.ident(p,b"r$j")
+  if (!gpu || tb == 1u64) {
+    val k0 = this.ident(p,b"r$k0")
+    val k = if (gpu) j else this.binaryExpr(p,SyntaxBinOp.Add,k0,j)
+    var loop = this.grainLoop(r,k)
+    this.reduceWrite(r,b"r$acc",loop)
+    return loop
+  }
+  var depth = 2u64
+  var count = tb
+  while (count > 1u64) decreases (count) { depth = depth+1u64; count = count/2u64 }
+  val stack = reduceStack(true)
+  var ss = Buf<U64>()
+  this.stackInit(r,stack,depth,ss)
+  val size = this.natLit(p,tb)
+  val start = this.binaryExpr(p,SyntaxBinOp.Mul,j,size)
+  val g = this.ident(p,b"r$g")
+  val t0 = this.ident(p,b"r$t0")
+  val t1 = this.ident(p,b"r$t1")
+  val end = this.reductionEnd(p,g,t0,size)
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$t0",null,start)))
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$t1",null,end)))
+  val t = this.ident(p,b"r$t")
+  var loop = this.grainLoop(r,t)
+  val acc = this.ident(p,b"r$acc")
+  this.stackPush(r,stack,depth,acc,loop)
+  ss.push(this.addStmt(SyntaxStmt.ForRange(p,b"r$t",null,t0,t1,loop)))
+  this.stackResult(r,stack,true,ss)
+  ss
+}
+fun SyntaxArena.reduceBlock(&mut this,r: &Reduction,gpu: Bool): U64 {
+  val p = r.p
+  val tb = if (r.grain > 1024u64) 1u64 else 1024u64/r.grain
+  val stack = reduceStack(false)
+  val n = this.ident(p,b"r$n")
+  val g = this.ident(p,b"r$g")
+  val cnt = this.ident(p,if (gpu) b"r$nb" else b"r$cnt")
+  val part = this.ident(p,b"r$part")
+  val j = this.ident(p,b"r$j")
+  val grain = this.natLit(p,r.grain)
+  val zero = this.natLit(p,0u64)
+  val k = this.natLit(p,r.fields.len)
+  val len = this.addExpr(SyntaxExpr.Field(p,r.src.src,b"len"))
+  val grains = this.ceilDivSyntax(p,n,grain)
+  var ss = Buf<U64>()
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$n",null,len)))
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$g",null,grains)))
+  val size = this.binaryExpr(p,SyntaxBinOp.Mul,cnt,k)
+  val source = this.valueMethod(p,part,b"sub$",corePair(zero,size))
+  var srcs = Buf<SyntaxChunkSrc>()
+  srcs.push(SyntaxChunkSrc(p,b"r$c",source,k,true,false))
+  val workers = this.reduceWorkers(r,gpu,tb)
+  val mode = if (gpu) ParMode.Gpu else ParMode.Cpu
+  val chunks = this.addStmt(SyntaxStmt.ForChunks(p,mode,b"r$j",srcs,workers))
+  val off = this.binaryExpr(p,SyntaxBinOp.Mul,j,k)
+  var collect = coreOne(this.addStmt(SyntaxStmt.ValDecl(p,b"r$o",null,off)))
+  val x = this.reduceFromPart(r)
+  this.stackPush(r,stack,64u64,x,collect)
+  val fold = this.addStmt(SyntaxStmt.ForRange(p,b"r$j",null,zero,cnt,collect))
+  if (gpu) {
+    val span = this.natLit(p,tb)
+    val nb = this.ceilDivSyntax(p,g,span)
+    ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$nb",null,nb)))
+    val u = this.addType(SyntaxTypeExpr.Named(p,b"U64"))
+    val buf = this.addExpr(SyntaxExpr.BufCons(p,u,null,Buf<SyntaxArg>()))
+    ss.push(this.addStmt(SyntaxStmt.VarDecl(p,b"r$part",null,buf)))
+    val resize = this.valueMethod(p,part,b"resize$",corePair(size,zero))
+    ss.push(this.addStmt(SyntaxStmt.Expr(p,resize)))
+    ss.push(chunks)
+    this.stackInit(r,stack,65u64,ss)
+    ss.push(fold)
+  } else {
+    this.stackInit(r,stack,65u64,ss)
+    ss.push(this.reduceArray(p,b"r$part",b"U64",REDUCE_BATCH*r.fields.len,zero))
+    val batch = this.natLit(p,REDUCE_BATCH)
+    val batches = this.ceilDivSyntax(p,g,batch)
+    val b = this.ident(p,b"r$b")
+    val k0 = this.ident(p,b"r$k0")
+    val start = this.binaryExpr(p,SyntaxBinOp.Mul,b,batch)
+    val rest = this.binaryExpr(p,SyntaxBinOp.Sub,g,k0)
+    val small = this.binaryExpr(p,SyntaxBinOp.Lt,rest,batch)
+    val count = this.reduceIte(p,small,rest,batch)
+    var loop = Buf<U64>()
+    loop.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$k0",null,start)))
+    loop.push(this.addStmt(SyntaxStmt.ValDecl(p,b"r$cnt",null,count)))
+    loop.push(chunks)
+    loop.push(fold)
+    ss.push(this.addStmt(SyntaxStmt.ForRange(p,b"r$b",null,zero,batches,loop)))
+  }
+  this.stackResult(r,stack,false,ss)
+  this.addExpr(SyntaxExpr.Block(p,ss))
+}

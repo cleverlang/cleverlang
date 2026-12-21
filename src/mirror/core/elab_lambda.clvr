@@ -1,0 +1,254 @@
+package cleverc
+
+// Elab.lean 5394–5564 and 5581–5592.
+fun fnLabel(ls: &Buf<U64>,k: U64): U64 = if (k < ls.len) ls[k] else 0u64
+partial fun CoreArena.sameFnLabels(&this,b: &FnBind,want: &FnBind): Bool {
+  val n = if (b.labels.len > b.params.len) b.labels.len else b.params.len
+  val m = if (want.labels.len > want.params.len) want.labels.len else want.params.len
+  if (n != m) { return false }
+  for (i in 0u64 until n) {
+    if (!this.sameLabels(fnLabel(b.labels,i),fnLabel(want.labels,i))) { return false }
+  }
+  this.sameLabels(b.retLabels,want.retLabels)
+}
+partial fun ElabContext.elabFnArg(&mut this,h: &ResolveHooks,tname: &Bytes,pname: &Bytes,want: &FnBind,a: &SyntaxArg): Result<FnBind,Bytes> {
+  val wantS = this.a.types.fnTyStr(want.params,want.ret,want.isOnce,want.hasRecv)
+  val v = this.sx.exprs[a.value].share()
+  if (v is SyntaxExpr.Ident) {
+    val q = v.pos
+    val n = v.name.share()
+    val found = if (aliasLookup(this.s.aliasSrc,q,n) == null) this.s.f.lookupFnParam(n) else null
+    if (found != null) {
+      var b = found.share()
+      if (!sameModes(b.params,want.params) || b.ret != want.ret) {
+        val actual = this.a.types.fnTyStr(b.params,b.ret,b.isOnce,b.hasRecv)
+        return Err(q.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: `",n,b"` is a function "),actual,b"; parameter `"),pname,b"` of `"),tname,b"` expects "),wantS)))
+      }
+      if (!this.a.sameFnLabels(b,want)) { return Err(q.errorAt(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: `",n,b"` and parameter `"),pname,b"` of `"),tname,b"` differ in which of their parameters and results are `Secret` (SPEC-v1 §9)"))) }
+      if (b.isOnce && !want.isOnce) { return Err(q.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`",n,b"` is a `once` function parameter: it may be passed on only to a `once` parameter, and `"),pname,b"` of `"),tname,b"` is not (SPEC-v3 §3.5)"))) }
+      b.isOnce = want.isOnce
+      b.hasRecv = want.hasRecv
+      return Ok(b)
+    }
+    val l = this.s.lookupLocalAt(q,n)
+    if (l != null) {
+      val ft = this.s.fnSig(this.a.types.ts[l.ty])
+      if (ft != null) {
+        if (!sameModes(ft.params,want.params) || ft.ret != want.ret) {
+          val actual = this.a.types.fnTyStr(ft.params,ft.ret,false,false)
+          return Err(q.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: `",n,b"` is a function "),actual,b"; parameter `"),pname,b"` of `"),tname,b"` expects "),wantS)))
+        }
+        var secret = !this.a.sameLabels(want.retLabels,0u64)
+        for (i in 0u64 until want.labels.len) { secret = secret || !this.a.sameLabels(want.labels[i],0u64) }
+        if (secret) { return Err(q.errorAt(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: `",n,b"` and parameter `"),pname,b"` of `"),tname,b"` differ in which of their parameters and results are `Secret` (SPEC-v1 §9)"))) }
+        var b = want.share()
+        b.target = Some(fnApplyName(ft.name))
+        b.caps = Buf<Capture>()
+        b.caps.push(Capture(l.uname.share(),l.ty,BorrowMode.Ref,l.mode()))
+        return Ok(b)
+      }
+    }
+  }
+  if (v is SyntaxExpr.Lambda) {
+    val ps = v.params.share()
+    return this.elabLambda(h,v.pos,ps,v.body,want,null)
+  }
+  if (v is SyntaxExpr.Block) { return this.elabLambda(h,v.pos,null,v.stmts,want,null) }
+  val example = b"{ x -> .. }"
+  Err(v.position().errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"argument `",pname,b"` of `"),tname,b"` is a function "),wantS,b": pass a lambda `"),example,b"` or a function parameter")))
+}
+
+fun lambdaNames(lp: Pos,ps: Buf<PosName>?,want: &FnBind,wantS: &Bytes): Result<Buf<PosName>,Bytes> {
+  val example = b"{ a, b -> .. }"
+  var names = Buf<PosName>()
+  if (want.hasRecv) {
+    val explicit = if (want.params.len > 0u64) want.params.len-1u64 else 0u64
+    names.push(PosName(lp,b"this"))
+    if (ps != null) {
+      for (i in 0u64 until ps.len) {
+        if (coreEq(ps[i].name,b"this")) { return Err(ps[i].share().pos.errorAt(b"cannot name a lambda parameter `this`: `this` is already bound to the receiver")) }
+      }
+      if (ps.len != explicit) { return Err(lp.errorAt(coreEnclose(coreEnclose(coreEnclose(b"this lambda takes ",coreNat(ps.len),b" parameter(s), but a receiver function "),wantS,b" takes "),coreNat(explicit),b" (besides `this`)"))) }
+      names.append(ps)
+    } else {
+      if (explicit == 1u64) { names.push(PosName(lp,b"it")) }
+      if (explicit > 1u64) { return Err(lp.errorAt(coreEnclose(coreEnclose(coreEnclose(b"a lambda for a receiver function ",wantS,b" names its "),coreNat(explicit),b" parameters: `"),example,b"`"))) }
+    }
+  } else {
+    if (ps != null) {
+      if (ps.len != want.params.len) { return Err(lp.errorAt(coreCat(coreEnclose(coreEnclose(b"this lambda takes ",coreNat(ps.len),b" parameter(s), but a function "),wantS,b" takes "),coreNat(want.params.len)))) }
+      names.append(ps)
+    } else {
+      if (want.params.len == 1u64) { names.push(PosName(lp,b"it")) }
+      if (want.params.len > 1u64) { return Err(lp.errorAt(coreEnclose(coreEnclose(coreEnclose(b"a lambda for a function ",wantS,b" names its "),coreNat(want.params.len),b" parameters: `"),example,b"`"))) }
+    }
+  }
+  Ok(names)
+}
+fun FState.capLabel(&this,n: &Bytes): U64 {
+  for (i in 0u64 until this.paramLabels.len) {
+    if (coreEq(this.paramLabels[i].name,n)) { return this.paramLabels[i].labels }
+  }
+  for (i in 0u64 until this.bindLabels.len) {
+    if (coreEq(this.bindLabels[i].name,n)) { return this.bindLabels[i].labels }
+  }
+  0u64
+}
+partial fun ElabContext.lambdaCaptures(&mut this,h: &ResolveHooks,lp: Pos,e: U64,locals: &Buf<Param>,stored: Bytes?): Result<Buf<TaskCapture>,Bytes> {
+  val types = this.captureTypes(h,e,true)
+  val captures = h.captures
+  val result = captures(this.a,e,types)
+  val raw = when (result) {
+    is Ok -> result.value.share()
+    is Err -> { return Err(lp.errorAt(result.error.share())) }
+  }
+  var caps = Buf<TaskCapture>()
+  for (i in 0u64 until raw.len) {
+    var bound = false
+    for (j in 0u64 until locals.len) { bound = bound || coreEq(raw[i].name,locals[j].name) }
+    if (!bound) { caps.push(raw[i].share()) }
+  }
+  val heaps = this.captureHeaps(h,caps)?
+  val movedByVal = h.movedByVal
+  var moved = Buf<Bytes>()
+  for (i in 0u64 until caps.len) {
+    if (heaps[i] && movedByVal(this.a,this.s.datas,caps[i].name,e)) { moved.push(caps[i].name.share()) }
+  }
+  for (i in 0u64 until caps.len) {
+    val c = caps[i].share()
+    if (coreContains(moved,c.name) && c.binder == BorrowMode.Own && c.mode != BorrowMode.RefMut) {
+      caps[i].mode = BorrowMode.Own
+    }
+  }
+  for (i in 0u64 until caps.len) {
+    val c = caps[i].share()
+    if (c.mode != BorrowMode.Own && coreContains(moved,c.name)) {
+      val x = displayName(c.name)
+      val how = if (c.mode == BorrowMode.RefMut) b"a `&mut` capture" else b"a borrowed capture"
+      return Err(lp.errorAt(coreEnclose(coreEnclose(coreEnclose(b"cannot move `",x,b"` out of "),how,b" in this lambda; write `"),x,b".share()` for a second reference")))
+    }
+  }
+  if (stored != null) {
+    for (i in 0u64 until caps.len) {
+      val c = caps[i].share()
+      val x = displayName(c.name)
+      if (c.mode == BorrowMode.RefMut) { return Err(lp.errorAt(coreEnclose(b"a stored function cannot assign `",x,b"`: it outlives this scope, so its captures are copies (SPEC-v3 §3.5 P6)"))) }
+      if (coreHasIndex(types,c.ty)) { return Err(lp.errorAt(coreEnclose(b"a stored function cannot capture the capability `",x,b"` (SPEC-v3 §3.5 P6, §4.4)"))) }
+      if (this.a.types.ts[c.ty].share() is Ty.Slice) { return Err(lp.errorAt(coreEnclose(b"a stored function cannot capture `",x,b"`: a slice is a borrow, and the function outlives this scope (SPEC-v1 §3.2, SPEC-v3 §3.5 P6)"))) }
+      if (this.heapTyE(h,c.ty)?) { return Err(lp.errorAt(coreEnclose(b"not implemented yet: a stored function capturing the heap value `",x,b"` (its environment holds copies of scalars, arrays, records and other functions; SPEC-v3 §3.5 P6)"))) }
+      val ft = this.s.fnSig(this.a.types.ts[c.ty])
+      if (ft != null) { if (coreEq(ft.name,stored)) { return Err(lp.errorAt(coreEnclose(b"not implemented yet: a stored function capturing `",x,b"`, a function of its own type (its environment would be recursive; SPEC-v3 §3.5 P6)"))) } }
+      caps[i].mode = BorrowMode.Own
+    }
+    if (this.s.tvars.len > 0u64) { return Err(lp.errorAt(b"not implemented yet: a stored function made inside a generic function (SPEC-v3 §3.5 P6)")) }
+  }
+  Ok(caps)
+}
+
+partial fun ElabContext.elabLambda(&mut this,h: &ResolveHooks,lp: Pos,ps: Buf<PosName>?,body: &Buf<U64>,want: &FnBind,stored: Bytes?): Result<FnBind,Bytes> {
+  val wantS = this.a.types.fnTyStr(want.params,want.ret,want.isOnce,want.hasRecv)
+  val names = lambdaNames(lp,ps,want,wantS)?
+  val f0 = this.s.f.share()
+  this.s.f.pushScope()
+  var locals = Buf<Param>()
+  var labels = Buf<BindLabels>()
+  for (i in 0u64 until names.len) {
+    if (i >= want.params.len) { break }
+    val m = want.params[i].mode
+    val t = want.params[i].ty
+    val l = this.bind(names[i].pos,names[i].name,t,LocalKind.Param(m))?
+    val ls = fnLabel(want.labels,i)
+    locals.push(Param(lp,l.uname.share(),t,m,ls))
+    labels.push(BindLabels(l.uname.share(),ls))
+  }
+  this.s.f.inLambda = true
+  this.s.f.loops = Buf<LoopKind>()
+  this.s.f.concScopes = Buf<Bytes>()
+  labels.append(f0.paramLabels)
+  this.s.f.paramLabels = labels
+  val unit = this.a.types.ts[want.ret].share() is Ty.Unit
+  var b = this.elabBlock(h,lp,body,if (unit) null else Some(want.ret))?
+  if (unit && this.a.exprs[b].typeId() != want.ret) {
+    val stmt = this.a.addStmt(Stmt.Expr(lp,b))
+    val end = this.a.addExpr(Expr.Unit(want.ret))
+    b = this.a.addExpr(Expr.Block(want.ret,coreOne(stmt),end))
+  }
+  val e = this.wrapRoLets(h,b)
+  var lamLabels = Buf<BindLabels>()
+  for (i in f0.bindLabels.len until this.s.f.bindLabels.len) { lamLabels.push(this.s.f.bindLabels[i].share()) }
+  this.s.f.inLambda = f0.inLambda
+  this.s.f.loops = f0.loops.share()
+  this.s.f.concScopes = f0.concScopes.share()
+  this.s.f.paramLabels = f0.paramLabels.share()
+  this.s.f.bindLabels = f0.bindLabels.share()
+  this.s.f.popScope()
+  val caps = this.lambdaCaptures(h,lp,e,locals,stored.share())?
+  for (i in 0u64 until caps.len) {
+    if (caps[i].mode == BorrowMode.Own && this.heapTyE(h,caps[i].ty)?) {
+      if (!want.isOnce) { return Err(lp.errorAt(coreEnclose(coreEnclose(b"this lambda moves `",displayName(caps[i].name),b"` into itself, so it can run only once: the function parameter must be `once "),wantS,b"` (SPEC-v3 §3.5)"))) }
+      break
+    }
+  }
+  val base = if (f0.fname.len == 0u64) b"lambda" else f0.fname.share()
+  var name = coreEnclose(coreEnclose(base,b"$lam",coreNat(lp.line)),b"_",coreNat(lp.col))
+  if (coreContains(this.s.funcNames,name)) {
+    val k = this.s.tplNext
+    this.s.tplNext = k+1u64
+    name = coreEnclose(name,b"_",coreNat(k))
+  }
+  val rewrite = h.rewriteBody
+  val out = rewrite(this.a,e,name,captureModes(caps,stored != null))?
+  val tvs = this.s.tvars.share()
+  var params = Buf<Param>()
+  var result = want.share()
+  result.caps = Buf<Capture>()
+  result.capLabels = Buf<U64>()
+  for (i in 0u64 until caps.len) {
+    val c = caps[i].share()
+    val ls = f0.capLabel(c.name)
+    params.push(Param(lp,c.name.share(),c.ty,c.mode,ls))
+    result.caps.push(Capture(c.name.share(),c.ty,c.mode,c.binder))
+    result.capLabels.push(ls)
+  }
+  params.append(locals)
+  var mmio = false
+  if (stored == null) {
+    for (i in 0u64 until params.len) {
+      val t = this.a.types.ts[params[i].ty].share()
+      if (t is Ty.Record) { mmio = mmio || coreEq(t.name,b"Mmio") }
+    }
+  }
+  var lf = coreFunc(name.share(),params.share(),want.ret,Some(out))
+  lf.pos = lp
+  lf.tparams = tvs.share()
+  lf.isInline = mmio
+  lf.bounds = this.s.tbounds.share()
+  lf.retLabels = want.retLabels
+  lf.bindLabels = lamLabels
+  this.s.funcs.push(lf)
+  coreAddNew(this.s.funcNames,name)
+  this.s.genFuncs.push(name.share())
+  this.s.setSig(name,FunSig(params,want.ret,tvs.share(),0u64))
+  if (tvs.len == 0u64) { result.target = Some(name.share()) }
+  else {
+    var ts = Buf<U64>()
+    for (i in 0u64 until tvs.len) { ts.push(this.a.types.intern(Ty.Tvar(tvs[i].share()))) }
+    val inst = this.a.types.instName(name,ts)
+    this.s.addInstance(inst,name,ts)
+    result.target = Some(inst)
+  }
+  Ok(result)
+}
+partial fun ElabContext.elabStoredLambda(&mut this,h: &ResolveHooks,lp: Pos,ps: Buf<PosName>?,body: &Buf<U64>,t: U64,ft: &FnType): Result<U64,Bytes> {
+  if (this.s.f.ctx == Ctxt.ConstInit) { return Err(lp.errorAt(b"not implemented yet: a stored function in a constant initializer (SPEC-v3 §3.5 P6)")) }
+  val want = FnBind(ft.params.share(),ft.ret,false,Buf<U64>(),0u64,Buf<U64>(),null,Buf<Capture>(),false)
+  val b = this.elabLambda(h,lp,ps,body,want,Some(ft.name.share()))?
+  val tgt = b.target.share()
+  if (tgt == null) { return Err(lp.errorAt(b"internal error: stored lambda without a function")) }
+  var ts = Buf<U64>()
+  for (i in 0u64 until b.caps.len) { ts.push(b.caps[i].ty) }
+  val k = this.s.fnAddArm(ft.name,tgt,ts)
+  var xs = Buf<U64>()
+  for (i in 0u64 until b.caps.len) { xs.push(this.a.addExpr(Expr.Var(b.caps[i].ty,b.caps[i].name.share(),b.caps[i].source))) }
+  Ok(this.a.addExpr(Expr.Construct(t,k,xs)))
+}

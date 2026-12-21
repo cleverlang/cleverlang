@@ -1,0 +1,344 @@
+package cleverc
+
+// Elab.lean 73–156 and 214–309. Each query follows its own match arms.
+fun displayName(n: &Bytes): Bytes {
+  for (i in 0u64 until n.len) { if (n[i] == 39u8) { return corePart(n,0u64,i) } }
+  corePart(n,0u64,n.len)
+}
+fun displayFn(n: &Bytes): Bytes {
+  var r = Bytes()
+  for (i in 0u64 until n.len) { r.push(if (n[i] == 36u8) 46u8 else n[i]) }
+  r
+}
+
+partial fun CoreArena.divEList(&this, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (this.divE(ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.divE(&this, id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.Lit -> false
+    is Expr.BoolLit -> false
+    is Expr.Unit -> false
+    is Expr.Var -> false
+    is Expr.Const -> false
+    is Expr.Unary -> this.divE(e.arg)
+    is Expr.Binary -> this.divE(e.lhs) || (!e.op.isShortCircuit() && this.divE(e.rhs))
+    is Expr.Cast -> this.divE(e.arg)
+    is Expr.Intrinsic -> this.divEList(e.args)
+    is Expr.Call -> {
+      for (i in 0u64 until e.args.len) { if (this.divA(e.args[i])) { return true } }
+      false
+    }
+    is Expr.Field -> this.divE(e.recv)
+    is Expr.Index -> this.divE(e.arr) || this.divE(e.idx)
+    is Expr.Record -> this.divEList(e.fields)
+    is Expr.ArrayLit -> this.divEList(e.elems)
+    is Expr.ArrayRepeat -> this.divE(e.elem)
+    is Expr.Ite -> this.divE(e.cond) || (this.divE(e.thenE) && this.divE(e.elseE))
+    is Expr.Block -> this.divSList(e.stmts) || this.divE(e.result)
+    is Expr.Unreachable -> true
+    is Expr.Prim -> this.divEList(e.args)
+    is Expr.Tuple -> this.divEList(e.elems)
+    is Expr.OfPlace -> this.divP(e.p)
+    is Expr.SliceOp -> {
+      for (i in 0u64 until e.places.len) { if (this.divP(e.places[i])) { return true } }
+      this.divEList(e.args)
+    }
+    is Expr.Construct -> this.divEList(e.args)
+    is Expr.Cases -> {
+      if (this.divE(e.scrut)) { return true }
+      for (i in 0u64 until e.arms.len) { if (!this.divE(e.arms[i].body)) { return false } }
+      val fallback = e.fallback
+      if (fallback == null) true else this.divE(fallback)
+    }
+    is Expr.VariantField -> this.divE(e.e)
+    is Expr.UnwrapFail -> true
+  }
+}
+partial fun CoreArena.divA(&this, a: CallArg): Bool = when (a) {
+  is CallArg.Val -> this.divE(a.e)
+  is CallArg.RefTemp -> this.divE(a.e)
+  is CallArg.Ref -> this.divP(a.p)
+  is CallArg.RefMut -> this.divP(a.p)
+}
+partial fun CoreArena.divP(&this, id: U64): Bool {
+  val p = this.places[id].share()
+  when (p) {
+    is Place.Index -> this.divP(p.base) || this.divE(p.idx)
+    is Place.Field -> this.divP(p.base)
+    is Place.Sub -> this.divP(p.base) || this.divE(p.off) || this.divE(p.n)
+    is Place.Records -> this.divP(p.base) || this.divE(p.off) || this.divE(p.n)
+    else -> false
+  }
+}
+partial fun CoreArena.divSList(&this, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (this.divS(ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.divS(&this, id: U64): Bool {
+  val s = this.stmts[id].share()
+  when (s) {
+    is Stmt.Let -> this.divE(s.init)
+    is Stmt.LetTuple -> this.divE(s.init)
+    is Stmt.Assign -> this.divP(s.place) || this.divE(s.value)
+    is Stmt.ForRange -> this.divE(s.lo) || this.divE(s.hi)
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until s.srcs.len) { if (this.divP(s.srcs[i].src)) { return true } }
+      false
+    }
+    is Stmt.While -> this.divE(s.cond)
+    is Stmt.Ret -> true
+    is Stmt.Brk -> true
+    is Stmt.Expr -> this.divE(s.e)
+  }
+}
+
+partial fun CoreArena.isPureList(&this, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (!this.isPure(ids[i])) { return false } }
+  true
+}
+partial fun CoreArena.isPure(&this, id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.Lit -> true
+    is Expr.BoolLit -> true
+    is Expr.Unit -> true
+    is Expr.Var -> true
+    is Expr.Const -> true
+    is Expr.Unary -> this.isPure(e.arg)
+    is Expr.Binary -> this.isPure(e.lhs) && this.isPure(e.rhs)
+    is Expr.Cast -> this.isPure(e.arg)
+    is Expr.Intrinsic -> this.isPureList(e.args)
+    is Expr.Call -> false
+    is Expr.Field -> this.isPure(e.recv)
+    is Expr.Index -> this.isPure(e.arr) && this.isPure(e.idx)
+    is Expr.Record -> this.isPureList(e.fields)
+    is Expr.ArrayLit -> this.isPureList(e.elems)
+    is Expr.ArrayRepeat -> this.isPure(e.elem)
+    is Expr.Ite -> this.isPure(e.cond) && this.isPure(e.thenE) && this.isPure(e.elseE)
+    is Expr.Block -> false
+    is Expr.Unreachable -> false
+    is Expr.Prim -> this.isPureList(e.args)
+    is Expr.Tuple -> this.isPureList(e.elems)
+    is Expr.OfPlace -> false
+    is Expr.SliceOp -> false
+    is Expr.Construct -> this.isPureList(e.args)
+    is Expr.Cases -> false
+    is Expr.VariantField -> this.isPure(e.e)
+    is Expr.UnwrapFail -> false
+  }
+}
+
+partial fun CoreArena.writesAnyEList(&this, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (this.writesAnyE(ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.writesAnyE(&this, id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.Lit -> false
+    is Expr.BoolLit -> false
+    is Expr.Unit -> false
+    is Expr.Var -> false
+    is Expr.Const -> false
+    is Expr.Unary -> this.writesAnyE(e.arg)
+    is Expr.Binary -> this.writesAnyE(e.lhs) || this.writesAnyE(e.rhs)
+    is Expr.Cast -> this.writesAnyE(e.arg)
+    is Expr.Intrinsic -> this.writesAnyEList(e.args)
+    is Expr.Call -> {
+      for (i in 0u64 until e.args.len) { if (this.writesAnyA(e.args[i])) { return true } }
+      false
+    }
+    is Expr.Field -> this.writesAnyE(e.recv)
+    is Expr.Index -> this.writesAnyE(e.arr) || this.writesAnyE(e.idx)
+    is Expr.Record -> this.writesAnyEList(e.fields)
+    is Expr.ArrayLit -> this.writesAnyEList(e.elems)
+    is Expr.ArrayRepeat -> this.writesAnyE(e.elem)
+    is Expr.Ite -> this.writesAnyE(e.cond) || this.writesAnyE(e.thenE) || this.writesAnyE(e.elseE)
+    is Expr.Block -> this.writesAnySList(e.stmts) || this.writesAnyE(e.result)
+    is Expr.Unreachable -> false
+    is Expr.Prim -> this.writesAnyEList(e.args)
+    is Expr.Tuple -> this.writesAnyEList(e.elems)
+    is Expr.OfPlace -> this.writesAnyP(e.p)
+    is Expr.SliceOp -> {
+      if (e.op.writes() || e.op.isAtomic()) { return true }
+      for (i in 0u64 until e.places.len) { if (this.writesAnyP(e.places[i])) { return true } }
+      this.writesAnyEList(e.args)
+    }
+    is Expr.Construct -> this.writesAnyEList(e.args)
+    is Expr.Cases -> {
+      if (this.writesAnyE(e.scrut)) { return true }
+      for (i in 0u64 until e.arms.len) { if (this.writesAnyE(e.arms[i].body)) { return true } }
+      val fallback = e.fallback
+      if (fallback == null) false else this.writesAnyE(fallback)
+    }
+    is Expr.VariantField -> this.writesAnyE(e.e)
+    is Expr.UnwrapFail -> false
+  }
+}
+partial fun CoreArena.writesAnyA(&this, a: CallArg): Bool = when (a) {
+  is CallArg.Val -> this.writesAnyE(a.e)
+  is CallArg.RefTemp -> this.writesAnyE(a.e)
+  is CallArg.Ref -> this.writesAnyP(a.p)
+  is CallArg.RefMut -> true
+}
+partial fun CoreArena.writesAnyP(&this, id: U64): Bool {
+  val p = this.places[id].share()
+  when (p) {
+    is Place.Index -> this.writesAnyP(p.base) || this.writesAnyE(p.idx)
+    is Place.Field -> this.writesAnyP(p.base)
+    is Place.Sub -> this.writesAnyP(p.base) || this.writesAnyE(p.off) || this.writesAnyE(p.n)
+    is Place.Records -> this.writesAnyP(p.base) || this.writesAnyE(p.off) || this.writesAnyE(p.n)
+    else -> false
+  }
+}
+partial fun CoreArena.writesAnySList(&this, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (this.writesAnyS(ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.writesAnyS(&this, id: U64): Bool {
+  val s = this.stmts[id].share()
+  when (s) {
+    is Stmt.Let -> this.writesAnyE(s.init)
+    is Stmt.LetTuple -> this.writesAnyE(s.init)
+    is Stmt.Assign -> true
+    is Stmt.ForRange -> this.writesAnyE(s.lo) || this.writesAnyE(s.hi) || this.writesAnySList(s.body)
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until s.srcs.len) { if (this.writesAnyP(s.srcs[i].src)) { return true } }
+      this.writesAnySList(s.body)
+    }
+    is Stmt.While -> {
+      if (this.writesAnyE(s.cond)) { return true }
+      val m = s.measure
+      if (m != null) { if (this.writesAnyE(m)) { return true } }
+      this.writesAnySList(s.body)
+    }
+    is Stmt.Ret -> this.writesAnyE(s.value)
+    is Stmt.Brk -> false
+    is Stmt.Expr -> this.writesAnyE(s.e)
+  }
+}
+
+partial fun CoreArena.placeExpr(&mut this, id: U64): U64 {
+  val p = this.places[id].share()
+  if (this.viaSlice(id)) { return this.addExpr(Expr.OfPlace(p.typeId(),id)) }
+  val e = when (p) {
+    is Place.Var -> Expr.Var(p.ty,p.name.share(),p.mode)
+    is Place.Const -> Expr.Const(p.ty,p.name.share())
+    is Place.Index -> Expr.Index(p.ty,p.pos,this.placeExpr(p.base),p.idx,p.checked)
+    is Place.Field -> Expr.Field(p.ty,this.placeExpr(p.base),p.record.share(),p.name.share(),p.index)
+    is Place.VariantField -> Expr.VariantField(p.ty,this.placeExpr(p.base),p.variant,p.field)
+    else -> Expr.OfPlace(p.typeId(),id)
+  }
+  this.addExpr(e)
+}
+fun builtinCall(m: &Bytes): Bytes {
+  val dollar = m.len != 0u64 && m[m.len-1u64] == 36u8
+  corePart(m,0u64,if (dollar) m.len-1u64 else m.len)
+}
+
+partial fun CoreArena.writesRootStmts(&this, r: &Bytes, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (this.writesRootS(r,ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.writesRootS(&this, r: &Bytes, id: U64): Bool {
+  val s = this.stmts[id].share()
+  when (s) {
+    is Stmt.Assign -> coreEq(this.root(s.place),r) || this.writesRootP(r,s.place) || this.writesRootE(r,s.value)
+    is Stmt.Let -> this.writesRootE(r,s.init)
+    is Stmt.LetTuple -> this.writesRootE(r,s.init)
+    is Stmt.Ret -> this.writesRootE(r,s.value)
+    is Stmt.Expr -> this.writesRootE(r,s.e)
+    is Stmt.ForRange -> this.writesRootE(r,s.lo) || this.writesRootE(r,s.hi) || this.writesRootStmts(r,s.body)
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until s.srcs.len) {
+        val p = s.srcs[i].src
+        if ((coreEq(this.root(p),r) && s.srcs[i].mode == BorrowMode.RefMut) ||
+            this.writesRootP(r,p)) { return true }
+      }
+      this.writesRootStmts(r,s.body)
+    }
+    is Stmt.While -> {
+      if (this.writesRootE(r,s.cond)) { return true }
+      val m = s.measure
+      if (m != null) { if (this.writesRootE(r,m)) { return true } }
+      this.writesRootStmts(r,s.body)
+    }
+    is Stmt.Brk -> false
+  }
+}
+partial fun CoreArena.writesRootP(&this, r: &Bytes, id: U64): Bool {
+  var ids = Buf<U64>()
+  this.foldPlace(ids,id)
+  for (i in 0u64 until ids.len) { if (this.writesRootHit(r,ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.writesRootE(&this, r: &Bytes, id: U64): Bool {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,id)
+  for (i in 0u64 until ids.len) { if (this.writesRootHit(r,ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.writesRootHit(&this, r: &Bytes, id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.SliceOp -> {
+      val ps = e.op.written(e.places)
+      for (i in 0u64 until ps.len) { if (coreEq(this.root(ps[i]),r)) { return true } }
+      false
+    }
+    is Expr.Call -> {
+      for (i in 0u64 until e.args.len) {
+        val a = e.args[i]
+        if (a is CallArg.RefMut) { if (coreEq(this.root(a.p),r)) { return true } }
+      }
+      false
+    }
+    is Expr.Block -> this.writesRootStmts(r,e.stmts)
+    else -> false
+  }
+}
+partial fun CoreArena.retype(&mut this, id: U64, t: U64): U64 {
+  val e = this.exprs[id].share()
+  if (e.typeId() == t) { return id }
+  if (e is Expr.Block) {
+    val r = if (this.divSList(e.stmts)) this.addExpr(Expr.Unreachable(t)) else this.retype(e.result,t)
+    return this.addExpr(Expr.Block(t,e.stmts.share(),r))
+  }
+  if (e is Expr.Ite) {
+    if (!this.divE(e.cond)) {
+      val a = this.retype(e.thenE,t)
+      val b = this.retype(e.elseE,t)
+      return this.addExpr(Expr.Ite(t,e.cond,a,b))
+    }
+  }
+  if (e is Expr.Unreachable) { return this.addExpr(Expr.Unreachable(t)) }
+  val s = this.addStmt(Stmt.Expr(Pos(0u64,0u64),id))
+  val r = this.addExpr(Expr.Unreachable(t))
+  this.addExpr(Expr.Block(t,coreOne(s),r))
+}
+partial fun CoreArena.untypedDiv(&this, id: U64): Bool =
+  this.types.ts[this.exprs[id].typeId()].isUnit() && this.divE(id)
+fun CoreArena.nestIte(&mut this,t: U64,cs: &Buf<U64>,bs: &Buf<U64>,el: U64): U64 {
+  val n = if (cs.len < bs.len) cs.len else bs.len
+  var r = el
+  for (i in 0u64 until n) {
+    val k = n - 1u64 - i
+    r = this.addExpr(Expr.Ite(t,cs[k],bs[k],r))
+  }
+  r
+}
+fun CoreArena.nestItePruned(&mut this,t: U64,ks: &Buf<Bool?>,cs: &Buf<U64>,bs: &Buf<U64>,el: U64): U64 {
+  var conds = Buf<U64>()
+  var bodies = Buf<U64>()
+  var r = el
+  for (i in 0u64 until ks.len) {
+    if (i >= cs.len || i >= bs.len) { break }
+    val k = ks[i]
+    if (k == null) { conds.push(cs[i]); bodies.push(bs[i]) }
+    else if (k) { r = bs[i]; break }
+  }
+  this.nestIte(t,conds,bodies,r)
+}

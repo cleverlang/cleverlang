@@ -1,0 +1,134 @@
+package cleverc
+
+// Tuple forms in elabExprCore and arrays at 4210–4248.
+partial fun ElabContext.elabTuple(&mut this,h: &ResolveHooks,p: Pos,es: &Buf<U64>,exp: U64?): Result<U64,Bytes> {
+  var ts = Buf<U64>()
+  var tupleRec = false
+  if (exp != null) {
+    val t = this.a.types.ts[exp].share()
+    if (t is Ty.Tuple) { ts = t.elems.share() }
+    else if (t.isTupleRec()) {
+      tupleRec = true
+      if (t is Ty.Adt) { ts = t.args.share() }
+    } else { return Err(p.errorAt(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found a tuple"))) }
+    if (ts.len != es.len) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found a tuple with "),coreNat(es.len),b" components")))
+    }
+  }
+  if (es.len > 8u64) { return Err(p.errorAt(coreCat(b"a tuple has at most 8 components, found ",coreNat(es.len)))) }
+  var xs = Buf<U64>()
+  var tys = Buf<U64>()
+  var scalar = true
+  for (i in 0u64 until es.len) {
+    val expected = if (exp == null) null else Some(ts[i])
+    val x = this.elabExpr(h,es[i],expected)?
+    xs.push(x)
+    val ty = this.a.exprs[x].typeId()
+    tys.push(ty)
+    if (!this.a.types.ts[ty].isScalarComponent()) { scalar = false }
+  }
+  if (scalar && !tupleRec) {
+    val t = this.a.types.intern(Ty.Tuple(tys))
+    return Ok(this.a.addExpr(Expr.Tuple(t,xs)))
+  }
+  for (i in 0u64 until es.len) {
+    val pos = this.sx.exprs[es[i]].position()
+    if (this.a.untypedDiv(xs[i])) {
+      return Err(pos.errorAt(b"cannot infer the type of a tuple component from an expression that never returns"))
+    }
+    val err = this.a.types.checkTupleRecComponent(pos,tys[i])
+    if (err != null) { return Err(err) }
+  }
+  var st = this.s.share()
+  val ty = st.tupleRecTy(this.a.types,tys)
+  this.s = st
+  Ok(this.a.addExpr(Expr.Record(ty,tupleRecName(es.len),xs)))
+}
+partial fun ElabContext.elabTupleField(&mut this,p: Pos,recv: U64,index: U64,exp: U64?): Result<U64,Bytes> {
+  val r = this.sx.exprs[recv].share()
+  val k = coreNat(index)
+  var valid = false
+  if (r is SyntaxExpr.Ident) { valid = coreEq(r.name,b"result") }
+  if (!valid) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"`.",k,b"` selects a tuple component, which exists only as `result."),k,b"` inside `ensures`; destructure with `val (a, b) = ...`")))
+  }
+  val l = this.s.f.lookupLocal(coreCat(b"result.",k))
+  if (l != null) {
+    val ok = this.expect(p,exp,l.ty)?
+    return Ok(this.a.addExpr(Expr.Var(l.ty,l.uname.share(),BorrowMode.Own)))
+  }
+  if (this.s.f.inEnsures) {
+    val result = this.s.f.lookupLocal(b"result")
+    if (result != null) {
+      if (this.a.types.ts[result.ty].isTupleRec()) {
+        val env = this.s.datas.share()
+        val d = this.a.types.genericRecord(env,result.ty)
+        if (d != null) {
+          val name = coreCat(b"_",k)
+          val f = d.field(name)
+          if (f != null) {
+            val ok = this.expect(p,exp,f.second)?
+            val x = this.a.addExpr(Expr.Var(result.ty,result.uname.share(),BorrowMode.Own))
+            return Ok(this.a.addExpr(Expr.Field(f.second,x,d.name.share(),name,f.first)))
+          }
+        }
+      }
+    }
+    return Err(p.errorAt(coreCat(coreEnclose(b"`result.",k,b"`: the function's result has no component "),k)))
+  }
+  Err(p.errorAt(coreEnclose(b"`result.",k,b"` is only available inside `ensures`")))
+}
+partial fun ElabContext.elabRepeat(&mut this,h: &ResolveHooks,p: Pos,el: U64,count: &SyntaxArrayLen,exp: U64?): Result<U64,Bytes> {
+  val n = this.resolveLen(h,count)?
+  var elem: U64? = null
+  if (exp != null) {
+    val t = this.a.types.ts[exp].share()
+    if (t is Ty.Array) {
+      if (t.len != n) { return Err(p.errorAt(coreCat(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found an array of length "),coreNat(n)))) }
+      elem = Some(t.elem)
+    } else { return Err(p.errorAt(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found an array"))) }
+  }
+  val x = this.elabExpr(h,el,elem)?
+  val et = this.a.exprs[x].typeId()
+  val ty = this.a.types.intern(Ty.Array(et,n))
+  Ok(this.a.addExpr(Expr.ArrayRepeat(ty,x,n)))
+}
+partial fun ElabContext.elabArrayLit(&mut this,h: &ResolveHooks,p: Pos,es: &Buf<U64>,exp: U64?): Result<U64,Bytes> {
+  if (exp != null) {
+    val t = this.a.types.ts[exp].share()
+    if (t is Ty.Array) {
+      if (es.len != t.len) {
+        return Err(p.errorAt(coreEnclose(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found an array literal with "),coreNat(es.len),b" elements")))
+      }
+      var xs = Buf<U64>()
+      for (i in 0u64 until es.len) { xs.push(this.elabExpr(h,es[i],Some(t.elem))?) }
+      return Ok(this.a.addExpr(Expr.ArrayLit(exp,xs)))
+    }
+    return Err(p.errorAt(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found an array literal")))
+  }
+  if (es.len == 0u64) { return Err(p.errorAt(b"cannot infer the element type of an empty array literal; add a type annotation")) }
+  val bs = this.elabBranches(h,es,null)?
+  val ty = this.a.types.intern(Ty.Array(bs.ty,es.len))
+  Ok(this.a.addExpr(Expr.ArrayLit(ty,bs.es.share())))
+}
+partial fun ElabContext.zeroOf(&mut this,h: &ResolveHooks,p: Pos,id: U64): Result<U64?,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Bool) { return Ok(Some(this.a.addExpr(Expr.BoolLit(id,false)))) }
+  if (t.isInt()) { return Ok(Some(this.a.addExpr(Expr.Lit(id,0u128)))) }
+  if (t is Ty.Unit) { return Ok(Some(this.a.addExpr(Expr.Unit(id)))) }
+  if (t is Ty.Array) {
+    val z = this.zeroOf(h,p,t.elem)?
+    if (z != null) { return Ok(Some(this.a.addExpr(Expr.ArrayRepeat(id,z,t.len)))) }
+  }
+  if (t is Ty.Record) {
+    val d = this.getData(h,p,t.name)?
+    var fs = Buf<U64>()
+    for (i in 0u64 until d.fields.len) {
+      val z = this.zeroOf(h,p,d.fields[i].ty)?
+      if (z == null) { return Ok(null) }
+      fs.push(z)
+    }
+    return Ok(Some(this.a.addExpr(Expr.Record(id,t.name.share(),fs))))
+  }
+  Ok(null)
+}

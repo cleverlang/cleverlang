@@ -1,0 +1,238 @@
+package cleverc
+
+// Elab.lean 4938–5075, 5387–5393, 5565–5580 and 5610–5625.
+fun CoreArena.capArg(&mut this,c: &Capture): CallArg = when (c.mode) {
+  is BorrowMode.RefMut -> CallArg.RefMut(this.addPlace(Place.Var(c.ty,c.name.share(),c.source)))
+  is BorrowMode.Ref -> CallArg.Ref(this.addPlace(Place.Var(c.ty,c.name.share(),c.source)))
+  is BorrowMode.Own -> CallArg.Val(this.addExpr(Expr.Var(c.ty,c.name.share(),c.source)))
+}
+partial fun ElabContext.positionalArgs(&mut this,h: &ResolveHooks,g: &Bytes,params: &Buf<ModeTy>,args: &Buf<SyntaxArg>): Result<Buf<CallArg>,Bytes> {
+  var cs = Buf<CallArg>()
+  for (i in 0u64 until args.len) {
+    val q = Param(args[i].pos,coreCat(b"#",coreNat(i+1u64)),params[i].ty,params[i].mode,0u64)
+    cs.push(this.elabCallArg(h,g,q,args[i])?)
+  }
+  Ok(cs)
+}
+partial fun ElabContext.elabFnParamCall(&mut this,h: &ResolveHooks,p: Pos,g: &Bytes,b: &FnBind,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  if (args.len != b.params.len) {
+    val desc = this.a.types.fnTyStr(b.params,b.ret,b.isOnce,b.hasRecv)
+    return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"`",g,b"` is a function "),desc,b": it takes "),coreNat(b.params.len),b" argument(s), found "),coreNat(args.len))))
+  }
+  if (namedArgs(args)) { return Err(p.errorAt(coreEnclose(b"the arguments of the function parameter `",g,b"` are positional"))) }
+  val cs = this.positionalArgs(h,g,b.params,args)?
+  val ok = this.expect(p,exp,b.ret)?
+  val target = b.target.share()
+  if (target == null) { return Ok(this.a.addExpr(Expr.Call(b.ret,p,coreCat(b"$tpl$",g),cs))) }
+  var all = Buf<CallArg>()
+  for (i in 0u64 until b.caps.len) { all.push(this.a.capArg(b.caps[i])) }
+  all.append(cs)
+  Ok(this.overlapCall(b.ret,p,target,all))
+}
+partial fun ElabContext.elabStoredCall(&mut this,h: &ResolveHooks,p: Pos,fe: U64,t: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val ft = this.s.fnSig(this.a.types.ts[t])
+  if (ft == null) { return Err(p.errorAt(b"internal error: not a stored function")) }
+  if (args.len != ft.params.len) {
+    val desc = this.a.types.fnTyStr(ft.params,ft.ret,false,false)
+    return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"`",this.sx.syntaxRoot(fe),b"` is a function "),desc,b": it takes "),coreNat(ft.params.len),b" argument(s), found "),coreNat(args.len))))
+  }
+  if (namedArgs(args)) { return Err(p.errorAt(b"the arguments of a stored function are positional")) }
+  val apply = fnApplyName(ft.name)
+  val a = this.elabCallArg(h,apply,Param(p,b"f",t,BorrowMode.Ref,0u64),SyntaxArg(p,null,fe,false))?
+  var cs = Buf<CallArg>()
+  cs.push(a)
+  cs.append(this.positionalArgs(h,apply,ft.params,args)?)
+  val ok = this.expect(p,exp,ft.ret)?
+  Ok(this.overlapCall(ft.ret,p,apply,cs))
+}
+fun FunDecl.hasReceiver(&this): Bool = this.params.len != 0u64 && coreEq(this.params[0].name,b"this")
+fun St.traitHasRecv(&this,tr: &Bytes,m: &Bytes): Bool {
+  val d = this.lookupFunDecl(coreEnclose(tr,b".",m))
+  if (d == null) false else d.hasReceiver()
+}
+partial fun ElabContext.thisMethodCandidates(&mut this,h: &ResolveHooks): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  val l = this.s.f.lookupLocal(b"this")
+  if (l == null) { return out }
+  val t = this.localViewTy(l)
+  val u = this.a.types.intern(tyU8())
+  val slice = this.a.types.intern(Ty.Slice(u))
+  val mt = if (t == slice) this.a.types.bytesTy() else t
+  val rn = this.a.types.tyHead(mt)
+  if (rn != null) {
+    val k = this.s.findDecl(rn)
+    val actor = if (k == null) false else this.s.decls[k].kind == DeclKind.Data && this.s.decls[k].isActor
+    if (!actor) {
+      val pre = coreCat(rn,b"$")
+      for (i in 0u64 until this.s.decls.len) {
+        val x = this.s.decls[i].extra.share()
+        if (x is DeclExtra.Func) {
+          if (x.d.hasReceiver()) {
+            val n = x.d.name.share()
+            if (corePrefix(n,pre)) { out.push(corePart(n,pre.len,n.len)) }
+            else if (coreEq(rn,b"Bytes") && corePrefix(n,b"Buf$")) { out.push(corePart(n,4u64,n.len)) }
+          }
+        }
+      }
+    }
+  }
+  val traits = this.s.traits.share()
+  for (i in 0u64 until traits.len) {
+    val tr = traits[i].share()
+    val saved = this.share()
+    val r = this.implements(h,mt,tr.name)
+    this = saved
+    if (r is Ok) {
+      if (r.value) {
+        for (j in 0u64 until tr.methods.len) {
+          if (this.s.traitHasRecv(tr.name,tr.methods[j].name)) { out.push(tr.methods[j].name.share()) }
+        }
+      }
+    }
+  }
+  out
+}
+partial fun ElabContext.elabWait(&mut this,h: &ResolveHooks,p: Pos,f: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(coreEnclose(b"`",f,b"` is only available in a `suspend fun` (SPEC-v3 §10.2)"))) }
+  val untilWait = coreEq(f,b"clvWaitReadUntil")
+  if (untilWait && args.len != 3u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"` takes three `U64` arguments"))) }
+  if (!untilWait && args.len != 1u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"` takes one `U64` argument"))) }
+  if (namedArgs(args)) {
+    return Err(p.errorAt(if (untilWait) coreEnclose(b"`",f,b"` takes positional arguments") else coreEnclose(b"`",f,b"` takes a positional argument")))
+  }
+  val u = this.a.types.intern(tyU64())
+  var ps = Buf<Param>()
+  var cs = Buf<CallArg>()
+  for (i in 0u64 until args.len) {
+    cs.push(CallArg.Val(this.elabExpr(h,args[i].value,Some(u))?))
+    val n = if (!untilWait) b"arg" else if (i == 0u64) b"fd" else if (i == 1u64) b"deadline" else b"poll"
+    ps.push(Param(Pos(0u64,0u64),n,u,BorrowMode.Own,0u64))
+  }
+  val t = this.a.types.intern(Ty.Unit)
+  val ok = this.expect(p,exp,t)?
+  val ext = if (untilWait) b"clv$io$waitReadUntil" else if (coreEq(f,b"clvWaitRead")) b"clv$io$waitRead"
+    else if (coreEq(f,b"clvWaitWrite")) b"clv$io$waitWrite" else b"clv$timer$wait"
+  this.s.addConcExtern(ext.share(),ps,t)
+  Ok(this.a.addExpr(Expr.Call(t,p,ext,cs)))
+}
+partial fun ElabContext.elabCall(&mut this,h: &ResolveHooks,id: U64,p: Pos,f: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val l = this.s.lookupLocalAt(p,f)
+  if (l != null) {
+    val ft = this.s.fnSig(this.a.types.ts[l.ty])
+    if (ft != null) {
+      val x = this.sx.addExpr(SyntaxExpr.Ident(p,corePart(f,0u64,f.len)))
+      return this.elabStoredCall(h,p,x,l.ty,args,exp)
+    }
+    return Err(p.errorAt(coreEnclose(b"`",displayName(l.uname),b"` is a variable, not a function")))
+  }
+  val alias = aliasLookup(this.s.aliasSrc,p,f)
+  if (alias == null) {
+    val b = this.s.f.lookupFnParam(f)
+    if (b != null) { return this.elabFnParamCall(h,p,f,b,args,exp) }
+  }
+  val k = this.s.findDecl(f)
+  if (coreEq(f,b"old") && k == null) {
+    if (!this.s.f.inEnsures) { return Err(p.errorAt(b"`old(..)` is only available inside `ensures`")) }
+    val pl = this.elabOld(p,args)?
+    val t = this.a.places[pl.pl].typeId()
+    if (this.a.types.ts[t].isSlice()) { return Err(p.errorAt(sliceMsg())) }
+    val ok = this.expect(p,exp,t)?
+    return Ok(this.a.placeExpr(pl.pl))
+  }
+  if (coreEq(f,b"String") && k == null) { return this.elabStrOfBytes(h,p,args,exp,false) }
+  val target = this.s.targetQuery(this.sx,id)
+  if (target != null) {
+    val ty = this.a.types.intern(Ty.Str)
+    val ok = this.expect(p,exp,ty)?
+    return Ok(this.a.addExpr(Expr.SliceOp(ty,p,SliceOp.BufLit(target),Buf<U64>(),Buf<U64>(),false)))
+  }
+  if (k == null) {
+    if ((coreEq(f,b"targetOs") || coreEq(f,b"targetArch")) && args.len != 0u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"()` takes no arguments"))) }
+    if (coreEq(f,b"Bytes")) {
+      if (args.len != 0u64) { return Err(p.errorAt(b"`Bytes()` takes no arguments; use `Bytes.zeros(n)` or `Bytes.withCapacity(n)`")) }
+      val t = this.a.types.bytesTy()
+      val ok = this.expect(p,exp,t)?
+      return Ok(this.a.addExpr(Expr.SliceOp(t,p,SliceOp.BufNew,Buf<U64>(),Buf<U64>(),false)))
+    }
+    if (coreEq(f,b"Buf")) {
+      if (args.len != 0u64) { return Err(p.errorAt(b"`Buf()` takes no arguments; use `Buf<T>.zeros(n)` or `Buf<T>.withCapacity(n)`")) }
+      if (exp == null) { return Err(p.errorAt(b"cannot infer element type of `Buf()`: add a type annotation (e.g. `val b: Buf<U8> = Buf()`) or write `Buf<T>()`")) }
+      if (this.a.types.ts[exp].isBuf()) { return Ok(this.a.addExpr(Expr.SliceOp(exp,p,SliceOp.BufNew,Buf<U64>(),Buf<U64>(),false))) }
+      return Err(p.errorAt(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found `Buf()`")))
+    }
+    if (coreEq(f,b"par")) { return this.elabParLet(h,p,args,exp) }
+    if (coreEq(f,b"gpuLoadTile")) { return this.elabGpuLoadTile(h,p,args,exp) }
+    val raw = this.elabUnsafeBuiltin(h,p,f,null,args,exp)?
+    if (raw != null) { return Ok(raw) }
+    if (coreEq(f,b"scope") || coreEq(f,b"spawn")) {
+      val block = this.sx.blockArg(args)
+      if (block == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",f,b"` takes a block: `"),f,b" { .. }`"))) }
+      if (coreEq(f,b"scope")) { return this.elabScope(h,p,block,exp) }
+      return this.elabSpawn(h,p,block,exp)
+    }
+    if (coreEq(f,b"clvWaitRead") || coreEq(f,b"clvWaitWrite") || coreEq(f,b"clvWaitTimer") || coreEq(f,b"clvWaitReadUntil")) {
+      return this.elabWait(h,p,f,args,exp)
+    }
+  }
+  val op = intrinsicOfName(f)
+  if (op != null) { return this.elabIntrinsic(h,p,op,args,exp) }
+  if (coreContains(h.primNames,f)) {
+    if (namedArgs(args)) { return Err(p.errorAt(coreEnclose(b"`",f,b"` takes positional arguments"))) }
+    return this.elabPrim(h,p,f,PrimForm.Call,args,exp,b"")
+  }
+  if (k != null) {
+    val d = this.s.decls[k].share()
+    val x = d.extra.share()
+    if (x is DeclExtra.Func) { return this.elabFunCall(h,p,x.d,args,exp,null) }
+    if (d.kind == DeclKind.Data) { return this.elabRecordCons(h,p,f,args,exp,null) }
+    if (d.kind == DeclKind.Enum) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",d.name,b"` is an enum; construct one of its variants: `"),d.name,b".V(..)`"))) }
+    if (d.kind == DeclKind.Const) { return Err(p.errorAt(coreEnclose(b"constant `",f,b"` is not a function"))) }
+    if (d.kind == DeclKind.Law) { return Err(p.errorAt(coreEnclose(b"law `",f,b"` cannot be called"))) }
+    return Err(p.errorAt(coreEnclose(b"`",f,b"` cannot be called")))
+  }
+  if (coreEq(f,b"Some") || coreEq(f,b"Ok") || coreEq(f,b"Err")) { return this.elabBuiltinCons(h,p,f,args,exp) }
+  if (coreContains(this.s.f.poisoned,f)) { return Err(b"\x1fpoisoned") }
+  val implicit = this.elabThisMethod(h,p,f,args,exp)?
+  if (implicit != null) { return Ok(implicit) }
+  val msg = this.s.hiddenErr(p,f)
+  if (msg != null) { return Err(p.errorAt(msg)) }
+  val conv = convTarget(f)
+  if (conv != null || coreEq(f,b"toF32") || coreEq(f,b"toF64")) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",f,b"` is a method: write `x."),f,b"()`"))) }
+  val candidates = this.thisMethodCandidates(h)
+  Err(p.errorAt(withHelp(coreEnclose(b"unknown function `",f,b"`"),this.s.funHelp(f,candidates))))
+}
+
+// Elab.lean 3454–3482.
+partial fun ElabContext.elabTyCall(&mut this,h: &ResolveHooks,id: U64,p: Pos,f: &Bytes,
+    tas: &Buf<U64>,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val l = this.s.lookupLocalAt(p,f)
+  if (l != null) { return Err(p.errorAt(coreEnclose(b"`",displayName(l.uname),b"` is a variable, not a function"))) }
+  val k = this.s.findDecl(f)
+  if (k != null) {
+    val d = this.s.decls[k].share()
+    val x = d.extra.share()
+    if (x is DeclExtra.Func) { return this.elabFunCall(h,p,x.d,args,exp,Some(tas.share())) }
+    if (d.kind == DeclKind.Data) {
+      if (d.tparams.len == 0u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"` is not a generic record; it takes no type arguments"))) }
+      return this.elabRecordCons(h,p,f,args,exp,Some(tas.share()))
+    }
+  } else {
+    val raw = this.elabUnsafeBuiltin(h,p,f,Some(tas.share()),args,exp)?
+    if (raw != null) { return Ok(raw) }
+    if (coreEq(f,b"isPlain") || coreEq(f,b"isWord")) {
+      if (tas.len != 1u64) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",f,b"` takes one type: `"),f,b"<T>()`"))) }
+      if (args.len != 0u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"<T>()` takes no arguments"))) }
+      val t = this.resolveTy(h,tas[0])?
+      val b = this.a.types.intern(Ty.Bool)
+      val ok = this.expect(p,exp,b)?
+      val op = if (coreEq(f,b"isPlain")) SliceOp.PlainTy(t) else SliceOp.WordTy(t)
+      return Ok(this.a.addExpr(Expr.SliceOp(b,p,op,Buf<U64>(),Buf<U64>(),false)))
+    }
+    if (coreEq(f,b"Channel")) { return this.elabChannelNew(h,p,tas,args,exp) }
+    if (coreEq(f,b"Atomic")) { return this.elabAtomicNew(h,p,tas,args,exp) }
+    if (coreEq(f,b"Map") || coreEq(f,b"Set")) { return this.elabMapNew(h,p,f,tas,args,exp) }
+    val err = this.s.hiddenErr(p,f)
+    if (err != null) { return Err(p.errorAt(err)) }
+  }
+  Err(p.errorAt(coreEnclose(b"`",f,b"` is not a generic function; it takes no type arguments")))
+}

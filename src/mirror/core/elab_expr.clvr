@@ -1,0 +1,148 @@
+package cleverc
+
+// Elab.lean 2025–2108.
+partial fun St.mkBinary(&this,a: &mut CoreArena,p: Pos,op: BinOp,l: U64,r: U64): U64 {
+  val left = a.exprs[l].typeId()
+  val ty = if (op.isComparison()) a.types.intern(Ty.Bool) else left
+  val t = a.types.ts[left].share()
+  if (t is Ty.Uint) {
+    if (op.canTrap() && canElide(t.w,op,this.rangeE(a,l),this.rangeE(a,r))) {
+      return a.addExpr(Expr.Binary(ty,p,op.elide(),l,r))
+    }
+  }
+  if (t is Ty.Sint) {
+    val signed = op.toSigned()
+    if ((signed == BinOp.ShlChecked || signed == BinOp.AshrChecked) &&
+        this.rangeE(a,r).hi < t.w.bits().toU128()) {
+      return a.addExpr(Expr.Binary(ty,p,signed.elide(),l,r))
+    }
+    return a.addExpr(Expr.Binary(ty,p,signed,l,r))
+  }
+  a.addExpr(Expr.Binary(ty,p,op,l,r))
+}
+partial fun SyntaxArena.needsContext(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.IntLit -> e.suffix == null
+    is SyntaxExpr.FloatLit -> e.bits == null
+    is SyntaxExpr.Unary -> e.op != SyntaxUnOp.Not && this.needsContext(e.arg)
+    is SyntaxExpr.Binary -> {
+      if (e.op == SyntaxBinOp.Shl || e.op == SyntaxBinOp.Shr) { return this.needsContext(e.lhs) }
+      val op = e.op.arithOp()
+      if (op.isComparison() || op.isShortCircuit()) { return false }
+      this.needsContext(e.lhs) && this.needsContext(e.rhs)
+    }
+    is SyntaxExpr.IfE -> {
+      val b = e.elseB
+      if (b == null) false else this.needsContext(e.thenB) && this.needsContext(b)
+    }
+    is SyntaxExpr.Block -> {
+      if (e.stmts.len == 0u64) { return false }
+      val s = this.stmts[e.stmts[e.stmts.len-1u64]].share()
+      if (s is SyntaxStmt.Expr) this.needsContext(s.e) else false
+    }
+    is SyntaxExpr.WhenE -> {
+      val b = e.elseB
+      if (b == null) { return false }
+      for (i in 0u64 until e.arms.len) { if (!this.needsContext(e.arms[i].body)) { return false } }
+      this.needsContext(b)
+    }
+    is SyntaxExpr.Null -> true
+    is SyntaxExpr.Ident -> coreEq(e.name,b"None")
+    is SyntaxExpr.Call -> coreEq(e.callee,b"Ok") || coreEq(e.callee,b"Err") ||
+      (coreEq(e.callee,b"Buf") && e.args.len == 0u64)
+    is SyntaxExpr.WhenS -> {
+      for (i in 0u64 until e.arms.len) { if (!this.needsContext(e.arms[i].body)) { return false } }
+      val b = e.elseB
+      if (b == null) true else this.needsContext(b)
+    }
+    is SyntaxExpr.Arena -> this.needsContext(e.body)
+    else -> false
+  }
+}
+fun widthHalf(w: Width): Width? = widthOfBits(w.bits()/2u64)
+enum Conv { To, Trunc, Checked }
+data Conversion(val kind: Conv, val ty: Ty)
+fun convTarget(m: &Bytes): Conversion? {
+  val ws = allWidths()
+  for (i in 0u64 until ws.len) {
+    for (j in 0u64 until 3u64) {
+      val c = if (j == 0u64) Conv.To else if (j == 1u64) Conv.Trunc else Conv.Checked
+      val pre = if (j == 0u64) b"to" else if (j == 1u64) b"trunc" else b"checked"
+      if (coreEq(m,coreCat(pre,ws[i].typeName()))) { return Some(Conversion(c,Ty.Uint(ws[i]))) }
+      if (coreEq(m,coreCat(pre,ws[i].sTypeName()))) { return Some(Conversion(c,Ty.Sint(ws[i]))) }
+    }
+  }
+  null
+}
+fun intFits(s: IntType,t: IntType): Bool =
+  if (s.signed == t.signed) s.w.le(t.w) else !s.signed && s.w.lt(t.w)
+fun SyntaxBinOp.arithOp(this): BinOp = when (this) {
+  is SyntaxBinOp.Add -> BinOp.AddChecked
+  is SyntaxBinOp.Sub -> BinOp.SubChecked
+  is SyntaxBinOp.Mul -> BinOp.MulChecked
+  is SyntaxBinOp.AddWrap -> BinOp.AddWrap
+  is SyntaxBinOp.SubWrap -> BinOp.SubWrap
+  is SyntaxBinOp.MulWrap -> BinOp.MulWrap
+  is SyntaxBinOp.Div -> BinOp.UdivChecked
+  is SyntaxBinOp.Rem -> BinOp.UremChecked
+  is SyntaxBinOp.Band -> BinOp.Band
+  is SyntaxBinOp.Bor -> BinOp.Bor
+  is SyntaxBinOp.Bxor -> BinOp.Bxor
+  is SyntaxBinOp.Shl -> BinOp.ShlChecked
+  is SyntaxBinOp.Shr -> BinOp.LshrChecked
+  is SyntaxBinOp.Eq -> BinOp.Eq
+  is SyntaxBinOp.Ne -> BinOp.Ne
+  is SyntaxBinOp.Lt -> BinOp.Ult
+  is SyntaxBinOp.Le -> BinOp.Ule
+  is SyntaxBinOp.Gt -> BinOp.Ugt
+  is SyntaxBinOp.Ge -> BinOp.Uge
+  is SyntaxBinOp.And -> BinOp.And
+  is SyntaxBinOp.Or -> BinOp.Or
+}
+fun isStrictlyIncreasing(xs: &Buf<U64>): Bool {
+  for (i in 1u64 until xs.len) { if (xs[i-1u64] >= xs[i]) { return false } }
+  true
+}
+
+// Elab.lean 3675–3703.
+partial fun St.elabIntLit(&mut this,a: &mut CoreArena,p: Pos,v: U128,suf: IntSuffix?,exp: U64?): Result<U64,Bytes> {
+  var id = 0u64
+  if (suf != null) {
+    id = a.types.intern(suf.suffixTy())
+    val err = a.types.expectTy(p,exp,id)
+    if (err != null) { return Err(err.share()) }
+  } else if (exp != null) {
+    if (!a.types.ts[exp].isInt()) {
+      return Err(p.errorAt(coreEnclose(b"type mismatch: expected ",a.types.render(exp),b", found an integer literal")))
+    }
+    id = exp
+  } else {
+    if (this.script == null) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot infer the type of integer literal `",coreNum(v),b"`; add a suffix (e.g. `"),coreNum(v),b"u64`) or a type annotation")))
+    }
+    this.recordIx(IndexEntry(p,null,null,b"litU64",b"",b""))
+    id = a.types.intern(tyU64())
+  }
+  val t = a.types.ts[id].share()
+  if (t is Ty.Sint) {
+    if (v >= t.w.minBits()) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"integer literal ",coreNum(v),b" does not fit in "),a.types.render(id),b" (max "),coreNum(t.w.minBits()-1u128),b")")))
+    }
+  } else {
+    val w = t.width() ?: Width.W64
+    if (!w.fits(v)) {
+      val widths = allWidths()
+      var h: Bytes? = null
+      for (i in 0u64 until widths.len) {
+        if (widths[i].fits(v)) {
+          h = Some(coreCat(coreEnclose(coreEnclose(widths[i].typeName(),b" holds it: `",coreNum(v)),b"u",coreNat(widths[i].bits())),b"`, or a value in range"))
+          break
+        }
+      }
+      val msg = coreEnclose(coreEnclose(coreEnclose(b"integer literal ",coreNum(v),b" does not fit in "),w.typeName(),b" (max "),coreNum(w.maxVal()),b")")
+      return Err(p.errorAt(withHelp(msg,h)))
+    }
+  }
+  Ok(a.addExpr(Expr.Lit(id,v)))
+}

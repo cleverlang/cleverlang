@@ -1,0 +1,234 @@
+package cleverc
+
+// Elab.Eval 454–589. Word operands are stored as their unsigned bit patterns.
+enum Signal {
+  Trap(val reason: Bytes),
+  Ret(val v: U64, val vars: Buf<NamedValue>),
+  Err(val msg: Bytes),
+  Brk
+}
+fun Signal.signalMsg(&this): Bytes = when (this) {
+  is Signal.Trap -> coreCat(b"trap: ",this.reason)
+  is Signal.Ret -> b"`return` outside a function"
+  is Signal.Err -> this.msg.share()
+  is Signal.Brk -> b"`break` outside a loop"
+}
+fun evalTrap(r: Bytes): Result<Value,Signal> = Err(Signal.Trap(r))
+fun evalFail(m: Bytes): Result<Value,Signal> = Err(Signal.Err(m))
+fun evalBad(op: BinOp): Result<Value,Signal> = evalFail(coreCat(b"bad operands for ",op.render()))
+fun evalUnsigned(op: BinOp,w: Width,x: U128,y: U128): Result<Value,Signal> {
+  when (op) {
+    is BinOp.AddChecked -> if (sumFits(w,x,y)) Ok(Value.Uint(w,x+y)) else evalTrap(b"overflow")
+    is BinOp.SubChecked -> if (y <= x) Ok(Value.Uint(w,x-y)) else evalTrap(b"overflow")
+    is BinOp.MulChecked -> if (productFits(w,x,y)) Ok(Value.Uint(w,x*y)) else evalTrap(b"overflow")
+    is BinOp.AddWrap -> Ok(Value.Uint(w,w.wrap(x +% y)))
+    is BinOp.SubWrap -> Ok(Value.Uint(w,w.wrap(x -% y)))
+    is BinOp.MulWrap -> Ok(Value.Uint(w,w.wrap(x *% y)))
+    is BinOp.Band -> Ok(Value.Uint(w,x & y))
+    is BinOp.Bor -> Ok(Value.Uint(w,x | y))
+    is BinOp.Bxor -> Ok(Value.Uint(w,x ^ y))
+    is BinOp.UdivChecked -> if (y == 0u128) evalTrap(b"divByZero") else Ok(Value.Uint(w,x / y))
+    is BinOp.UremChecked -> if (y == 0u128) evalTrap(b"divByZero") else Ok(Value.Uint(w,x % y))
+    is BinOp.UdivNZ -> if (y == 0u128) evalFail(b"elided division by zero") else Ok(Value.Uint(w,x / y))
+    is BinOp.UremNZ -> if (y == 0u128) evalFail(b"elided division by zero") else Ok(Value.Uint(w,x % y))
+    is BinOp.ShlChecked -> if (y < w.bits().toU128()) Ok(Value.Uint(w,w.wrap(x << y))) else evalTrap(b"badShift")
+    is BinOp.LshrChecked -> if (y < w.bits().toU128()) Ok(Value.Uint(w,x >> y)) else evalTrap(b"badShift")
+    is BinOp.ShlInRange -> if (y < w.bits().toU128()) Ok(Value.Uint(w,w.wrap(x << y))) else evalFail(b"elided shift out of range")
+    is BinOp.LshrInRange -> if (y < w.bits().toU128()) Ok(Value.Uint(w,x >> y)) else evalFail(b"elided shift out of range")
+    is BinOp.Eq -> Ok(Value.Bool(x == y))
+    is BinOp.Ne -> Ok(Value.Bool(x != y))
+    is BinOp.Ult -> Ok(Value.Bool(x < y))
+    is BinOp.Ule -> Ok(Value.Bool(x <= y))
+    is BinOp.Ugt -> Ok(Value.Bool(x > y))
+    is BinOp.Uge -> Ok(Value.Bool(x >= y))
+    is BinOp.And -> evalFail(b"logical operator on integers")
+    is BinOp.Or -> evalFail(b"logical operator on integers")
+    else -> evalFail(coreEnclose(b"signed operator ",op.render(),b" on unsigned operands"))
+  }
+}
+fun evalAbs(w: Width,x: U128): U128 = if (x >= w.minBits()) w.wrap(0u128 -% x) else x
+fun evalSigned(op: BinOp,w: Width,x: U128,y: U128): Result<Value,Signal> {
+  val sx = w.sval(x)
+  val sy = w.sval(y)
+  val nx = x >= w.minBits()
+  val ny = y >= w.minBits()
+  when (op) {
+    is BinOp.SaddChecked -> {
+      val z = w.wrap(x +% y)
+      if (nx == ny && nx != (z >= w.minBits())) evalTrap(b"overflow") else Ok(Value.Sint(w,z))
+    }
+    is BinOp.SsubChecked -> {
+      val z = w.wrap(x -% y)
+      if (nx != ny && nx != (z >= w.minBits())) evalTrap(b"overflow") else Ok(Value.Sint(w,z))
+    }
+    is BinOp.SmulChecked -> {
+      val limit = if (nx == ny) w.minBits()-1u128 else w.minBits()
+      if (y != 0u128 && evalAbs(w,x) > limit/evalAbs(w,y)) { return evalTrap(b"overflow") }
+      Ok(Value.Sint(w,w.wrap(x *% y)))
+    }
+    is BinOp.AddWrap -> Ok(Value.Sint(w,w.wrap(x +% y)))
+    is BinOp.SubWrap -> Ok(Value.Sint(w,w.wrap(x -% y)))
+    is BinOp.MulWrap -> Ok(Value.Sint(w,w.wrap(x *% y)))
+    is BinOp.Band -> Ok(Value.Sint(w,w.wrap(x & y)))
+    is BinOp.Bor -> Ok(Value.Sint(w,w.wrap(x | y)))
+    is BinOp.Bxor -> Ok(Value.Sint(w,w.wrap(x ^ y)))
+    is BinOp.SdivChecked -> {
+      if (y == 0u128) { return evalTrap(b"divByZero") }
+      if (x == w.minBits() && y == w.maxVal()) { return evalTrap(b"overflow") }
+      Ok(Value.Sint(w,w.ofInt(sx / sy)))
+    }
+    is BinOp.SremChecked -> {
+      if (y == 0u128) { return evalTrap(b"divByZero") }
+      if (x == w.minBits() && y == w.maxVal()) { return evalTrap(b"overflow") }
+      Ok(Value.Sint(w,w.ofInt(sx % sy)))
+    }
+    is BinOp.Eq -> Ok(Value.Bool(sx == sy))
+    is BinOp.Ne -> Ok(Value.Bool(sx != sy))
+    is BinOp.Slt -> Ok(Value.Bool(sx < sy))
+    is BinOp.Sle -> Ok(Value.Bool(sx <= sy))
+    is BinOp.Sgt -> Ok(Value.Bool(sx > sy))
+    is BinOp.Sge -> Ok(Value.Bool(sx >= sy))
+    else -> evalFail(coreEnclose(b"operator ",op.render(),b" on signed operands"))
+  }
+}
+fun evalSignedShift(op: BinOp,w: Width,x: U128,k: U128): Result<Value,Signal> {
+  val left = op == BinOp.ShlChecked || op == BinOp.ShlInRange
+  if (!left && op != BinOp.AshrChecked && op != BinOp.AshrInRange) { return evalBad(op) }
+  if (k >= w.bits().toU128()) {
+    if (op == BinOp.ShlChecked || op == BinOp.AshrChecked) { return evalTrap(b"badShift") }
+    return evalFail(b"elided shift out of range")
+  }
+  if (left) { return Ok(Value.Sint(w,w.wrap(x << k))) }
+  val shifted = w.sval(x).truncU128() >> k
+  val high = if (x < w.minBits() || k == 0u128) 0u128 else Width.W128.maxVal() << (128u128-k)
+  Ok(Value.Sint(w,w.wrap(shifted | high)))
+}
+fun evalBin(op: BinOp,a: &Value,b: &Value): Result<Value,Signal> {
+  if (a is Value.Uint) {
+    if (b is Value.Uint) {
+      if (a.w != b.w) { return evalFail(b"operand widths differ") }
+      return evalUnsigned(op,a.w,a.n,b.n)
+    }
+  }
+  if (a is Value.Sint) {
+    if (b is Value.Sint) {
+      if (a.w != b.w) { return evalFail(b"operand widths differ") }
+      return evalSigned(op,a.w,a.n,b.n)
+    }
+    if (b is Value.Uint) { return evalSignedShift(op,a.w,a.n,b.n) }
+  }
+  if (a is Value.Bool) {
+    if (b is Value.Bool) {
+      if (op == BinOp.Band || op == BinOp.And) { return Ok(Value.Bool(a.b && b.b)) }
+      if (op == BinOp.Bor || op == BinOp.Or) { return Ok(Value.Bool(a.b || b.b)) }
+      if (op == BinOp.Bxor || op == BinOp.Ne) { return Ok(Value.Bool(a.b != b.b)) }
+      if (op == BinOp.Eq) { return Ok(Value.Bool(a.b == b.b)) }
+      return evalFail(coreEnclose(b"operator ",op.render(),b" on Bool"))
+    }
+  }
+  evalBad(op)
+}
+
+fun evalRotl(w: Width,x: U128,k: U128): U128 {
+  val bits = w.bits().toU128()
+  val n = k % bits
+  if (n == 0u128) x else w.wrap(x << n) | (x >> (bits-n))
+}
+fun evalInt(t: IntType,x: U128): Value = if (t.signed) Value.Sint(t.w,x) else Value.Uint(t.w,x)
+fun evalIntFits(t: IntType,neg: Bool,mag: U128): Bool {
+  if (mag == 0u128) { return true }
+  if (!t.signed) { return !neg && t.w.fits(mag) }
+  if (neg) mag <= t.w.minBits() else mag < t.w.minBits()
+}
+// SoftFloat.truncInt / toIntOk. Subnormals have magnitude less than one.
+fun evalFloatCast(t: IntType,w: Width,x: U128): Result<Value,Signal> {
+  val single = w == Width.W32
+  val mb = if (single) 23u128 else 52u128
+  val eb = if (single) 8u128 else 11u128
+  val maxExp = (1u128 << eb) - 1u128
+  val exp = (x >> mb) & maxExp
+  val bias = maxExp >> 1u128
+  if (exp == maxExp || exp >= bias+128u128) { return evalTrap(b"overflow") }
+  if (exp < bias) { return Ok(evalInt(t,0u128)) }
+  val neg = ((x >> (eb+mb)) & 1u128) != 0u128
+  val hidden = 1u128 << mb
+  val m = hidden | (x & (hidden-1u128))
+  val mag = if (exp >= bias+mb) m << (exp-bias-mb) else m >> (bias+mb-exp)
+  if (!evalIntFits(t,neg,mag)) { return evalTrap(b"overflow") }
+  Ok(evalInt(t,if (neg) t.w.wrap(0u128 -% mag) else mag))
+}
+fun evalCast(t: &Ty,k: CastKind,v: &Value): Result<Value,Signal> {
+  val dst = t.intType()
+  if (dst == null) { return evalFail(b"cast to a non-integer") }
+  if (v is Value.Float) {
+    if (k != CastKind.Checked) { return evalFail(b"bad cast of a float") }
+    return evalFloatCast(dst,v.w,v.bits)
+  }
+  if (k == CastKind.BoolToUInt) {
+    if (v is Value.Bool) { return Ok(evalInt(dst,if (v.b) 1u128 else 0u128)) }
+    return evalFail(b"bad cast")
+  }
+  var n = 0u128
+  var mag = 0u128
+  var neg = false
+  if (v is Value.Uint) { n = v.n; mag = v.n }
+  else if (v is Value.Sint) { n = v.n; mag = evalAbs(v.w,v.n); neg = v.n >= v.w.minBits() }
+  else { return evalFail(b"bad cast") }
+  if (k == CastKind.Zext) { return Ok(evalInt(dst,n)) }
+  if (k == CastKind.Trunc) { return Ok(evalInt(dst,dst.w.wrap(n))) }
+  if (k == CastKind.Checked && !evalIntFits(dst,neg,mag)) { return evalTrap(b"overflow") }
+  Ok(evalInt(dst,dst.w.wrap(if (neg) 0u128 -% mag else mag)))
+}
+// High half of the full product. Unsigned 64-bit limbs avoid a 256-bit intermediate.
+fun evalMulHi(w: Width,x: U128,y: U128): U128 {
+  if (w != Width.W128) { return (x*y) >> w.bits().toU128() }
+  val mask = Width.W64.maxVal()
+  val xl = x & mask
+  val yl = y & mask
+  val xh = x >> 64u128
+  val yh = y >> 64u128
+  val t = xh*yl + ((xl*yl) >> 64u128)
+  val u = xl*yh + (t & mask)
+  xh*yh + (t >> 64u128) + (u >> 64u128)
+}
+fun evalIntrinsic(t: &Ty,op: Intrinsic,vs: &Buf<Value>,ids: &Buf<U64>): Result<Value,Signal> {
+  if (ids.len == 1u64 && op == Intrinsic.Uabs) {
+    val a = vs[ids[0]].share()
+    if (a is Value.Sint) { return Ok(Value.Uint(a.w,evalAbs(a.w,a.n))) }
+  }
+  if (ids.len == 2u64) {
+    val a = vs[ids[0]].share()
+    val b = vs[ids[1]].share()
+    if (a is Value.Uint) {
+      if (b is Value.Uint) {
+        if (op == Intrinsic.MulHi) { return Ok(Value.Uint(a.w,evalMulHi(a.w,a.n,b.n))) }
+        if (op == Intrinsic.MulWide) {
+          val dst = t.width()
+          if (dst == null) { return evalFail(b"mulWide type") }
+          return Ok(Value.Uint(dst,a.n*b.n))
+        }
+        if (op == Intrinsic.Rotl) { return Ok(Value.Uint(a.w,evalRotl(a.w,a.n,b.n))) }
+        if (op == Intrinsic.Rotr) {
+          val bits = a.w.bits().toU128()
+          return Ok(Value.Uint(a.w,evalRotl(a.w,a.n,bits - b.n % bits)))
+        }
+      }
+    }
+    if (a is Value.Sint) {
+      if (b is Value.Sint) {
+        if (op == Intrinsic.SmulHi) {
+          var hi = evalMulHi(a.w,a.n,b.n)
+          if (a.n >= a.w.minBits()) { hi = hi -% b.n }
+          if (b.n >= a.w.minBits()) { hi = hi -% a.n }
+          return Ok(Value.Sint(a.w,a.w.wrap(hi)))
+        }
+        if (op == Intrinsic.SmulWide) {
+          val dst = t.intWidth()
+          if (dst == null) { return evalFail(b"mulWide type") }
+          return Ok(Value.Sint(dst,dst.ofInt(a.w.sval(a.n) * a.w.sval(b.n))))
+        }
+      }
+    }
+  }
+  evalFail(coreCat(b"bad intrinsic call ",op.name()))
+}

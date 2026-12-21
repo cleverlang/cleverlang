@@ -1,0 +1,78 @@
+package cleverc
+
+// Elab.lean 4881–4937.
+partial fun CoreArena.tileZero(&mut this,h: &ResolveHooks,p: Pos,t: U64): Result<U64,Bytes> {
+  val ty = this.types.ts[t].share()
+  if (ty.isInt()) { return Ok(this.addExpr(Expr.Lit(t,0u128))) }
+  if (ty is Ty.Float) {
+    val fp = h.floatOp
+    val zero = this.litW(ty.w,0u128)
+    val exact = this.types.intern(Ty.Float(ty.w,false))
+    val v = this.addExpr(Expr.Prim(exact,fp(ty.w,false,FloatOp.FromBits),coreOne(zero)))
+    if (!ty.fast) { return Ok(v) }
+    val relabel = h.relabel
+    return Ok(this.addExpr(Expr.Prim(t,relabel(ty.w),coreOne(v))))
+  }
+  if (ty.isBool()) { return Ok(this.ff()) }
+  Err(p.errorAt(coreCat(b"`gpuLoadTile`: tile element type must be a scalar or float, found ",this.types.render(t))))
+}
+partial fun ElabContext.elabGpuLoadTile(&mut this,h: &ResolveHooks,p: Pos,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  if (namedArgs(args)) { return Err(p.errorAt(b"`gpuLoadTile` takes positional arguments")) }
+  if (args.len != 3u64) { return Err(p.errorAt(coreCat(b"`gpuLoadTile` takes 3 arguments (tile, src, offset), got ",coreNat(args.len)))) }
+  val u = this.a.types.intern(Ty.Unit)
+  val ok = this.expect(p,exp,u)?
+  val dst = this.elabPlaceExpr(h,args[0].value)?
+  val dp = this.sx.exprs[args[0].value].position()
+  if (!dst.writable()) { return Err(dp.errorAt(b"`gpuLoadTile`: destination tile must be mutable (`var` or `&mut`)")) }
+  val dt = this.a.places[dst.pl].typeId()
+  val arr = this.a.types.ts[dt].arrayInfo()
+  if (arr == null) { return Err(dp.errorAt(coreCat(b"`gpuLoadTile`: destination must be a fixed-size `Array<T, N>`, found ",this.a.types.render(dt)))) }
+  val et = arr.first
+  val n = arr.second
+  if (n == 0u64) { return Err(dp.errorAt(b"`gpuLoadTile`: destination array must be non-empty")) }
+  val zero = this.a.tileZero(h,dp,et)?
+  val src = this.elabPlaceExpr(h,args[1].value)?
+  val sp = this.sx.exprs[args[1].value].position()
+  val st = this.a.places[src.pl].typeId()
+  val word = this.a.types.intern(tyU64())
+  val b = this.a.types.intern(Ty.Bool)
+  val ty = this.a.types.ts[st].share()
+  val pair = when (ty) {
+    is Ty.Slice -> TyPair(ty.elem,this.a.addExpr(Expr.SliceOp(word,p,SliceOp.Len,coreOne(src.pl),Buf<U64>(),false)))
+    is Ty.Array -> TyPair(ty.elem,this.a.u64(ty.len.toU128()))
+    else -> { return Err(sp.errorAt(coreCat(b"`gpuLoadTile`: source must be a `Slice<T>` or `Array<T, M>`, found ",this.a.types.render(st)))) }
+  }
+  if (pair.first != et) {
+    return Err(sp.errorAt(coreEnclose(coreEnclose(b"`gpuLoadTile`: element type mismatch between destination `",this.a.types.render(et),b"` and source `"),this.a.types.render(pair.first),b"`")))
+  }
+  val offset = this.elabExpr(h,args[2].value,Some(word))?
+  this.s.extraLoopHints.push(LoopHint(p,false))
+  val offVar = this.s.f.freshFrom(b"tile$off")
+  val lenVar = this.s.f.freshFrom(b"tile$len")
+  val availVar = this.s.f.freshFrom(b"tile$avail")
+  val kVar = this.s.f.freshFrom(b"clv$gpu_tile")
+  val off = this.a.addExpr(Expr.Var(word,offVar.share(),BorrowMode.Own))
+  val len = this.a.addExpr(Expr.Var(word,lenVar.share(),BorrowMode.Own))
+  val avail = this.a.addExpr(Expr.Var(word,availVar.share(),BorrowMode.Own))
+  val k = this.a.addExpr(Expr.Var(word,kVar.share(),BorrowMode.Own))
+  val test = this.a.addExpr(Expr.Binary(b,p,BinOp.Ult,off,len))
+  val sub = this.a.addExpr(Expr.Binary(word,p,BinOp.SubWrap,len,off))
+  val lo = this.a.u64(0u128)
+  val init = this.a.addExpr(Expr.Ite(word,test,sub,lo))
+  val si = this.a.addExpr(Expr.Binary(word,p,BinOp.AddWrap,off,k))
+  val from = this.a.addPlace(Place.Index(et,p,src.pl,si,true))
+  val load = this.a.addExpr(Expr.OfPlace(et,from))
+  val inside = this.a.addExpr(Expr.Binary(b,p,BinOp.Ult,k,avail))
+  val v = this.a.addExpr(Expr.Ite(et,inside,load,zero))
+  val to = this.a.addPlace(Place.Index(et,p,dst.pl,k,true))
+  val assign = this.a.addStmt(Stmt.Assign(p,to,v))
+  val hi = this.a.u64(n.toU128())
+  val loop = this.a.addStmt(Stmt.ForRange(p,kVar,Width.W64,lo,hi,coreOne(assign)))
+  var ss = Buf<U64>()
+  ss.push(this.a.addStmt(Stmt.Let(p,offVar,word,false,offset)))
+  ss.push(this.a.addStmt(Stmt.Let(p,lenVar,word,false,pair.second)))
+  ss.push(this.a.addStmt(Stmt.Let(p,availVar,word,false,init)))
+  ss.push(loop)
+  val unit = this.a.addExpr(Expr.Unit(u))
+  Ok(this.a.addExpr(Expr.Block(u,ss,unit)))
+}

@@ -1,0 +1,140 @@
+package cleverc
+
+// Elab.lean 6780–6864. Local kind belongs to the root of a place.
+data Placed(val pl: U64,val kind: LocalKind?)
+data VariantFieldRef(val variant: U64,val index: U64,val ty: U64)
+fun Placed.writable(&this): Bool =
+  this.kind == Some(LocalKind.Var) || this.kind == Some(LocalKind.Param(BorrowMode.RefMut))
+partial fun ElabContext.heapVariantField(&mut this,h: &ResolveHooks,l: &Local,f: &Bytes): Result<VariantFieldRef?,Bytes> {
+  if (!this.a.types.ts[l.ty].isAdt()) { return Ok(null) }
+  val n = this.s.f.lookupNarrow(l.uname)
+  if (n == null) { return Ok(null) }
+  val v = n
+  if (coreEq(f,b"$some")) {
+    val t = this.a.types.ts[l.ty].optionArg()
+    if (t == null) { return Ok(null) }
+    if (v is Narrow.Unwrapped) {
+      if (this.heapTyE(h,t)?) { return Ok(Some(VariantFieldRef(1u64,0u64,t))) }
+    }
+    return Ok(null)
+  }
+  if (v is Narrow.Variant) {
+    val env = this.s.datas.share()
+    val d = this.a.types.enumDef(env,l.ty)
+    if (d == null) { return Ok(null) }
+    if (v.v >= d.variants.len) { return Ok(null) }
+    val pair = d.variants[v.v].field(f)
+    if (pair == null) { return Ok(null) }
+    if (this.heapTyE(h,pair.second)? || this.a.types.hasTvar(pair.second)) {
+      return Ok(Some(VariantFieldRef(v.v,pair.first,pair.second)))
+    }
+  }
+  Ok(null)
+}
+fun CoreArena.payloadPlace(&mut this,u: &HeapUnwrapped): Placed {
+  val l = u.local.share()
+  val b = this.addPlace(Place.Var(l.ty,l.uname.share(),l.mode()))
+  Placed(this.addPlace(Place.VariantField(u.ty,b,1u64,0u64)),Some(l.kind))
+}
+partial fun ElabContext.placeIdent(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<Placed,Bytes> {
+  val payload = this.heapUnwrapped(h,p,n)?
+  if (payload != null) { return Ok(this.a.payloadPlace(payload)) }
+  val l = this.s.lookupLocalAt(p,n)
+  if (l != null) {
+    val ro = this.s.f.lookupRo(l.uname)
+    val pl = this.a.addPlace(Place.Var(l.ty,l.uname.share(),l.mode()))
+    return Ok(Placed(pl,if (ro != null) null else Some(l.kind)))
+  }
+  val c = this.getConst(h,p,n)?
+  if (this.a.types.roConstTy(c.ty)) {
+    return Err(p.errorAt(coreEnclose(b"not implemented yet: the heap constant `",n,b"` read in place outside a function body (in a function, a lambda or a task it can be indexed, sliced and borrowed)")))
+  }
+  Ok(Placed(this.a.addPlace(Place.Const(c.ty,corePart(n,0u64,n.len))),null))
+}
+partial fun ElabContext.recordForField(&mut this,h: &ResolveHooks,p: Pos,t: U64,f: &Bytes): Result<DataDef,Bytes> {
+  val env = this.s.datas.share()
+  val d = this.a.types.genericRecord(env,t)
+  if (d != null) { return Ok(d) }
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Record) {
+    val err = this.s.noCapFields(p,ty.name,f)
+    if (err != null) { return Err(err) }
+    return this.getData(h,p,ty.name)
+  }
+  Err(p.errorAt(withHelp(coreCat(coreEnclose(b"cannot read field `",f,b"` of a value of type "),this.a.types.render(t)),fieldOnValueHelp(f,ty))))
+}
+partial fun ElabContext.placeField(&mut this,h: &ResolveHooks,p: Pos,b: U64,f: &Bytes): Result<Placed,Bytes> {
+  val x = this.sx.exprs[b].share()
+  if (x is SyntaxExpr.Ident) {
+    if (coreEq(f,b"$some")) {
+      val payload = this.heapUnwrapped(h,x.pos,x.name)?
+      if (payload != null) { return Ok(this.a.payloadPlace(payload)) }
+    }
+  }
+  val base = this.elabPlaceExpr(h,b)?
+  if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l != null) {
+      val v = this.heapVariantField(h,l,f)?
+      if (v != null) {
+        val pl = this.a.addPlace(Place.VariantField(v.ty,base.pl,v.variant,v.index))
+        return Ok(Placed(pl,base.kind))
+      }
+    }
+  }
+  val t = this.a.places[base.pl].typeId()
+  val d = this.recordForField(h,p,t,f)?
+  val pair = d.field(f)
+  if (pair == null) { return Err(missingField(p,d,f)) }
+  val err = checkPrivate(p,d,Some(corePart(f,0u64,f.len)))
+  if (err != null) { return Err(err) }
+  val pl = this.a.addPlace(Place.Field(pair.second,base.pl,d.name.share(),corePart(f,0u64,f.len),pair.first))
+  Ok(Placed(pl,base.kind))
+}
+partial fun ElabContext.elabPlaceExpr(&mut this,h: &ResolveHooks,id: U64): Result<Placed,Bytes> {
+  val key = this.unwrapHeapRecv(h,id)?
+  val e = this.sx.exprs[key].share()
+  when (e) {
+    is SyntaxExpr.Ident -> { return this.placeIdent(h,e.pos,e.name) }
+    is SyntaxExpr.Index -> {
+      val b = this.elabPlaceExpr(h,e.arr)?
+      val ty = this.a.places[b.pl].typeId()
+      val t = this.a.types.ts[ty].share()
+      val et = this.a.elemTy(b.pl)
+      if (et == null) { return Err(e.pos.errorAt(coreCat(b"cannot index a value of type ",this.a.types.render(ty)))) }
+      val i = this.elabIndex(h,e.idx)?
+      val check = if (t is Ty.Array) this.s.needCheck(this.a,i,t.len) else true
+      return Ok(Placed(this.a.addPlace(Place.Index(et,e.pos,b.pl,i,check)),b.kind))
+    }
+    is SyntaxExpr.MethodCall -> {
+      if (coreEq(e.method,b"sub") || coreEq(e.method,b"sub$")) { return this.elabSub(h,e.pos,e.recv,e.args,null) }
+      if (corePrefix(e.method,b"records<")) {
+        val name = corePart(e.method,8u64,e.method.len-1u64)
+        return this.elabRecords(h,e.pos,e.recv,name,e.args)
+      }
+    }
+    is SyntaxExpr.Call -> {
+      if (coreEq(e.callee,b"old")) { return this.elabOld(e.pos,e.args) }
+      if (coreEq(e.callee,b"sub")) {
+        if (this.thisSubSyntax(h,e.pos)?) {
+          val recv = this.sx.addExpr(SyntaxExpr.Ident(e.pos,b"this"))
+          return this.elabSub(h,e.pos,recv,e.args,null)
+        }
+      }
+    }
+    is SyntaxExpr.Field -> { return this.placeField(h,e.pos,e.recv,e.name) }
+    else -> {}
+  }
+  Err(e.position().errorAt(b"internal error: not a place"))
+}
+partial fun ElabContext.heapPlace(&mut this,h: &ResolveHooks,id: U64): Result<U64?,Bytes> {
+  if (!this.isPlaceSyntax(h,id)?) { return Ok(null) }
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l == null) { return Ok(null) }
+  } else if (!(e is SyntaxExpr.Field)) { return Ok(null) }
+  val b = this.elabPlaceExpr(h,id)?
+  val ty = this.a.places[b.pl].typeId()
+  if (this.heapTyE(h,ty)?) Ok(Some(b.pl)) else Ok(null)
+}
