@@ -80,7 +80,7 @@ partial fun MfBitSt.step(&mut this,bs: &Buf<Buf<FI>>,i: &FI) {
   if (i is FI.Ite) {
     if (this.trap == 0 && this.opv(i.cond) != 0 && mfTrapArm(bs,i.yes,i.no)) {
       val t = bs[i.yes][0].share()
-      if (t is FI.Trap) { this.trap = t.reason+1 }
+      if (t is FI.Trap) { this.trap = mfCode(t.reason) }
     }
   }
 }
@@ -95,7 +95,7 @@ partial fun MfBitSt.exec(&mut this,bs: &Buf<Buf<FI>>,id: U64,fuel: U64) {
       val child = mfPick(i.arms,i.fallback,this.opv(i.cond))
       this.exec(bs,child,fuel-1)
     } else if (i is FI.Trap) {
-      if (this.trap == 0) { this.trap = i.reason+1 }
+      if (this.trap == 0) { this.trap = mfCode(i.reason) }
     } else { this.step(bs,i) }
   }
 }
@@ -124,4 +124,38 @@ partial fun mfStraight(bs: &Buf<Buf<FI>>,id: U64): Bool {
     } else if (!(i is FI.Bin || i is FI.Sext || i is FI.Zext || i is FI.Trunc || i is FI.Mov)) { return false }
   }
   false
+}
+
+fun mfBitDbl(w: U64): U64 = 2*w
+fun mfCode(reason: U8): U8 = reason+1
+partial fun mfGrid(w: U64): Buf<U128> {
+  var xs = Buf<U128>()
+  xs.push(0)
+  xs.push(1)
+  xs.push(2)
+  xs.push(3)
+  xs.push((w-1).toU128())
+  xs.push(w.toU128())
+  xs.push(mfMinBits(w)-1)
+  xs.push(mfMinBits(w))
+  xs.push(mfMinBits(w)+1)
+  xs.push(lmask(w)-1)
+  xs.push(lmask(w))
+  xs
+}
+// Runtime counterpart to the Lean elaborator's body selection on typed Core.
+partial fun mfBitBody(c: &MfEnv,desugar: Bool,m: &mut FModule,id: &mut U64): Bytes {
+  val err = mfLowerProgram(c,Bytes(),m)
+  if (err.len > 0) { return err }
+  val j = mfNames(m).find(b"f")
+  if (j == 0) { return b"no function `f`" }
+  var f = m.funcs[j-1].share()
+  if (desugar) {
+    var cfg = mfWasmCfg()
+    cfg.limb = 0
+    mfRewrite(m.bodies,f,cfg,true,false)
+    m.funcs[j-1] = f.share()
+  }
+  id = f.body
+  Bytes()
 }
