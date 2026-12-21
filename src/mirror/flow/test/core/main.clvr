@@ -1,0 +1,57 @@
+package cleverc
+
+import self.flow.*
+
+import self.mirror.flow.*
+import self.base.*
+
+// Core equivalent of checked.txt, with an extra noabort obligation for
+// testing the negative verdict on a reachable overflow.
+partial fun checkedCore(): MfEnv {
+  val none = MfOption(false,0)
+  val pos = MfPosCore(1,43)
+  var ps = Buf<MfParam>()
+  ps.push(MfParam(pos,b"x",0,MfBorrowMode.Own,0))
+  ps.push(MfParam(pos,b"y",0,MfBorrowMode.Own,0))
+  var fs = Buf<MfFunc>()
+  fs.push(MfFunc(MfModuleOrigin.User,pos,b"checked",ps,0,MfOption(true,2),
+    true,false,false,FOptStr(false,Bytes()),FOptStr(false,Bytes()),
+    Buf<MfRequires>(),Buf<MfEnsures>(),Buf<MfLoopInv>(),0,Buf<MfBindLabel>(),Buf<U64>(),Buf<Bytes>(),
+    MfEff(false,false,true),false,false,false,false,true,false,false,false,false,false,false,
+    FOptStr(false,Bytes()),FOptStr(false,Bytes()),FOptStr(false,Bytes()),none,Buf<Bytes>(),
+    MfInstance(false,Bytes(),Buf<U64>()),false,Buf<MfBound>(),MfHostSig(false,Buf<U64>(),0)))
+  val program = MfProgram(Buf<Bytes>(),Buf<MfConst>(),Buf<MfDataDef>(),fs,Buf<MfLaw>(),Buf<MfCtFunc>(),
+    none,none,Buf<MfStackPoint>(),0,none,MfNetwork(false,MfNetPolicy(Buf<U64>(),Buf<U64>(),Buf<Bytes>())),
+    Buf<MfHint>(),Buf<MfNames>(),Buf<Bytes>(),Buf<MfNames>(),Buf<MfFunc>(),Buf<MfImpl>(),Buf<MfTrait>(),
+    Buf<MfNamedTy>(),Buf<MfGenericImpl>(),Buf<MfText>(),Buf<Bytes>())
+  var exprs = Buf<MfExpr>()
+  exprs.push(MfExpr.Var(0,b"x",MfBorrowMode.Own))
+  exprs.push(MfExpr.Var(0,b"y",MfBorrowMode.Own))
+  exprs.push(MfExpr.Binary(0,pos,MfBinOp.AddChecked,0,1))
+  var types = Buf<MfTy>()
+  types.push(MfTy.Uint(32))
+  var labels = Buf<MfLabels>()
+  labels.push(MfLabels.Leaf(false))
+  var layout = Buf<MfLayout>()
+  layout.push(MfLayout(4,4,Buf<MfFieldDef>(),Buf<U64>(),0,Buf<MfVariantLayout>(),
+    Buf<MfDropItem>(),Buf<U64>(),false,false,false))
+  mfEnv(MfCore(program,types,labels,Buf<MfValue>(),exprs,Buf<MfPlace>(),Buf<MfStmt>()),layout)
+}
+
+partial fun main(io: Io): U8 {
+  val env = checkedCore()
+  var m = mfEmptyModule(Bytes())
+  val err = mfLowerProgram(env,b"aarch64-unknown-linux-gnu",m)
+  if (err.len != 0) { io.err.println(err); return 1 }
+  if (mfLegalizeC(m).len != 0 || m.funcs.len != 1 || m.funcs[0].locals.len != 4) { return 2 }
+  if (m.sites.len != 1 || !feq(m.sites[0].text,b"x + y")) { return 3 }
+  val report = mfReport(env.core.program,m,true)
+  if (report.ok || report.lines.len != 1 || !feq(report.lines[0],b"noabort     checked: FAILED (sites checked: overflow at 1:43)")) { return 4 }
+  var ok = true
+  val bytes = encodeFlow(m,256)
+  val back = decodeFlow(bytes.share(),ok)
+  if (!ok || !feq(bytes,encodeFlow(back,256))) { return 5 }
+  val ll = emitLLVM(back,4096,ok)
+  if (!ok || io.args.len() != 1 || !writeFile(io.fs,io.args.bytes(0),ll)) { return 6 }
+  0u8
+}
