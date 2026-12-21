@@ -1,6 +1,7 @@
 package cleverc
 
 import self.mirror.pkg.*
+import self.mirror.syntax.*
 
 private partial fun main(io: Io): U8 {
   val text = "[package]\nname = \"a.b\"\n[deps]\nx = { path = \"../x\", caps = [\"Fs\",] }\n[[bin]]\nname = \"abc\"\nentry = \"main.clvr\"\nsandbox = true\n[profile.release]\nopt-level = 2"
@@ -9,6 +10,20 @@ private partial fun main(io: Io): U8 {
   val bad = parseManifest("f","[package]\nname = \"self\"")
   if (bad !is Err) { return 2 }
   if (bad.error != "f: package name `self`: `self` is reserved (`import self.net..` names this package's own modules)") { return 3 }
+  var deps = Buf<String>()
+  deps.push("lib")
+  val file = fileMarker("lib",Buf<String>(),"lib.clvr",null,"")
+  val entry = entryMarker("app",deps,"file","app.clvr","")
+  val src = "package app\nimport lib.f as g\nfun main() = g()\n$file\npackage lib\nfun f() = h()\nprivate fun h() = 2\nfun unused() = 0\n$entry"
+  val result = resolve(src,Options(false,false))
+  when (result) {
+    is Err -> { io.err.println(result.error.utf8); return 4 }
+    is Ok -> {
+      val r = result.value.share()
+      if (r.owner.len != 3 || r.owner[0].first != "main" || r.owner[1].first != "lib::f" || r.owner[2].first != "lib::lib::h") { return 5 }
+      if (relocate(src,"6:11: note at 7:3") != "lib.clvr:2:11: note at lib.clvr:3:3") { return 6 }
+    }
+  }
   io.out.println(b"ok")
   0u8
 }
