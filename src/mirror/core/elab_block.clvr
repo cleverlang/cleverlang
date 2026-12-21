@@ -1,0 +1,167 @@
+package cleverc
+
+// Elab.lean 4168–4209 and 9447–9510.
+data StmtResult(val stmts: Buf<U64>,val errors: Buf<Bytes>)
+fun SyntaxStmt.stmtBinds(&this): Buf<Bytes> {
+  var bs = Buf<Bytes>()
+  when (this) {
+    is SyntaxStmt.ValDecl -> bs.push(this.name.share())
+    is SyntaxStmt.VarDecl -> bs.push(this.name.share())
+    is SyntaxStmt.ValTuple -> {
+      for (i in 0u64 until this.pats.len) {
+        val n = this.pats[i].share()
+        if (n != null) { bs.push(n) }
+      }
+    }
+    else -> {}
+  }
+  bs
+}
+fun ElabContext.divergingGuard(&this,id: U64,cs: &Buf<U64>): U64? {
+  if (cs.len != 1u64) { return null }
+  val s = this.sx.stmts[id].share()
+  if (s is SyntaxStmt.Expr) {
+    val e = this.sx.exprs[s.e].share()
+    if (e is SyntaxExpr.IfE) {
+      if (e.elseB != null) { return null }
+      val stmt = this.a.stmts[cs[0]].share()
+      if (stmt is Stmt.Expr) {
+        val r = this.a.exprs[stmt.e].share()
+        if (r is Expr.Ite) { return Some(e.cond) }
+      }
+    }
+  }
+  null
+}
+partial fun ElabContext.elabStmtListE(&mut this,h: &ResolveHooks,ss: &Buf<U64>,keepNarrow: Bool): Result<StmtResult,Bytes> {
+  val saved = this.s.f.narrow.share()
+  var out = Buf<U64>()
+  var dead = false
+  var errs = Buf<Bytes>()
+  for (i in 0u64 until ss.len) {
+    val before = this.share()
+    val r = this.elabStmt(h,ss[i])
+    var cs = Buf<U64>()
+    when (r) {
+      is Err -> {
+        this = before
+        collectReal(errs,r.error)
+        var bs = this.sx.stmts[ss[i]].stmtBinds()
+        if (bs.len != 0u64) { bs.append(this.s.f.poisoned); this.s.f.poisoned = bs }
+      }
+      is Ok -> { cs = r.value.share() }
+    }
+    if (cs.len != 0u64) {
+      val bs = this.sx.stmts[ss[i]].stmtBinds()
+      if (bs.len != 0u64) {
+        var rest = Buf<Bytes>()
+        for (j in 0u64 until this.s.f.poisoned.len) {
+          if (!coreContains(bs,this.s.f.poisoned[j])) { rest.push(this.s.f.poisoned[j].share()) }
+        }
+        this.s.f.poisoned = rest
+      }
+    }
+    if (!dead) { out.append(cs); dead = this.a.divSList(cs) }
+    val c = this.divergingGuard(ss[i],cs)
+    if (c != null) {
+      val stmt = this.a.stmts[cs[0]].share()
+      if (stmt is Stmt.Expr) {
+        val e = this.a.exprs[stmt.e].share()
+        if (e is Expr.Ite) {
+          if (this.a.divE(e.thenE)) {
+            val pair = this.condNarrow(h,c)?
+            val old = this.s.f.pushNarrow(pair.no)
+          }
+        }
+      }
+    }
+  }
+  if (!keepNarrow) { this.s.f.narrow = saved }
+  Ok(StmtResult(out,errs))
+}
+partial fun ElabContext.elabStmtList(&mut this,h: &ResolveHooks,ss: &Buf<U64>,keep: Bool): Result<Buf<U64>,Bytes> {
+  val r = this.elabStmtListE(h,ss,keep)?
+  if (r.errors.len != 0u64) { return Err(coreJoin(r.errors,b"\x1e")) }
+  Ok(r.stmts.share())
+}
+fun SyntaxArena.blockTail(&this,ss: &Buf<U64>): U64? {
+  if (ss.len == 0u64) { return null }
+  val s = this.stmts[ss[ss.len-1u64]].share()
+  if (s is SyntaxStmt.Expr) {
+    val e = this.exprs[s.e].share()
+    if (e is SyntaxExpr.IfE) { if (e.elseB == null) { return null } }
+    if (e is SyntaxExpr.WhenE) { if (e.elseB == null) { return null } }
+    return Some(s.e)
+  }
+  null
+}
+partial fun ElabContext.elabBlock(&mut this,h: &ResolveHooks,p: Pos,ss: &Buf<U64>,exp: U64?): Result<U64,Bytes> {
+  this.s.f.pushScope()
+  val u = this.a.types.intern(Ty.Unit)
+  var init = ss.share()
+  val tail = if (exp == Some(u)) null else this.sx.blockTail(ss)
+  if (tail != null) { init.truncate(init.len-1u64) }
+  val saved = this.s.f.narrow.share()
+  val result = this.elabStmtListE(h,init,true)?
+  if (result.errors.len != 0u64) {
+    var errs = result.errors.share()
+    if (tail != null) {
+      val r = this.elabExpr(h,tail,exp)
+      if (r is Err) { collectReal(errs,r.error) }
+    }
+    return Err(coreJoin(errs,b"\x1e"))
+  }
+  var stmts = result.stmts.share()
+  val dead = this.a.divSList(stmts)
+  var ty = u
+  var end = 0u64
+  if (tail != null) {
+    val e = this.elabExpr(h,tail,exp)?
+    ty = this.a.exprs[e].typeId()
+    if (dead) {
+      ty = exp ?: ty
+      end = this.a.addExpr(Expr.Unreachable(ty))
+    } else if (this.a.divE(e) && !(this.a.exprs[e].share() is Expr.Unreachable)) {
+      val pos = this.sx.exprs[tail].position()
+      stmts.push(this.a.addStmt(Stmt.Expr(pos,e)))
+      end = this.a.addExpr(Expr.Unreachable(ty))
+    } else { end = e }
+  } else {
+    ty = exp ?: u
+    if (ty == u) { end = this.a.addExpr(Expr.Unit(u)) }
+    else if (dead) { end = this.a.addExpr(Expr.Unreachable(ty)) }
+    else { return Err(p.errorAt(coreEnclose(b"this block must produce a value of type ",this.a.types.render(ty),b" (missing final expression or `return`)"))) }
+  }
+  this.s.f.narrow = saved
+  this.s.f.popScope()
+  Ok(this.a.addExpr(Expr.Block(ty,stmts,end)))
+}
+partial fun ElabContext.bind(&mut this,p: Pos,n: &Bytes,t: U64,kind: LocalKind): Result<Local,Bytes> {
+  val sx = this.sx.share()
+  val pool = this.a.types.share()
+  this.s.bindLocal(sx,pool,p,n,t,kind)
+}
+partial fun ElabContext.elabLet(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,ann: U64?,init: U64,mutable: Bool): Result<Buf<U64>,Bytes> {
+  val use = if (mutable) TyUse.LocalVar else TyUse.LocalVal
+  var exp: U64? = null
+  var labels = 0u64
+  if (ann != null) {
+    if (this.s.f.inConstFun && this.sx.mentionsSecret(ann)) { return Err(p.errorAt(b"a `const fun` cannot use `Secret` values")) }
+    val tl = this.resolveTyAt(h,use,ann)?
+    exp = Some(tl.ty)
+    labels = tl.labels
+  }
+  val e = this.elabExpr(h,init,exp)?
+  val t = this.a.exprs[e].typeId()
+  val st = this.s.share()
+  val sx = this.sx.share()
+  val err = st.checkTyUse(sx,this.a.types,p,use,t)
+  if (err != null) { return Err(err) }
+  val l = this.bind(p,n,t,if (mutable) LocalKind.Var else LocalKind.Val)?
+  if (ann != null) { this.s.f.bindLabels.push(BindLabels(l.uname.share(),labels)) }
+  if (!mutable) {
+    val a = this.a.share()
+    this.s.setRangeOf(a,l.uname,e)
+  }
+  Ok(coreOne(this.a.addStmt(Stmt.Let(p,l.uname.share(),t,mutable || l.kind == LocalKind.Var,e))))
+}
