@@ -167,3 +167,110 @@ partial fun ElabContext.elabMapNew(&mut this,h: &ResolveHooks,p: Pos,f: &Bytes,t
   val ok = this.expect(p,exp,t)?
   Ok(this.a.emptyMapE(p,t))
 }
+
+// Elab.lean 8074–8085, 8113–8181.
+partial fun ElabContext.bindMapView(&mut this,n: &Bytes,l: &Local) {
+  val rn = this.a.types.wideMapRec(l.ty)
+  val t = if (rn != null) this.a.types.intern(Ty.Record(rn)) else this.a.types.bytesTy()
+  this.s.f.bindView(n,Local(l.uname.share(),t,l.kind,l.pos))
+}
+fun mapWrites(m: &Bytes): Bool =
+  coreEq(m,b"set") || coreEq(m,b"remove") || coreEq(m,b"add") || coreEq(m,b"clear") || coreEq(m,b"update")
+fun mapKeyed(m: &Bytes): Bool = (mapWrites(m) && !coreEq(m,b"clear")) || coreEq(m,b"get") || coreEq(m,b"contains")
+fun methodArity(p: Pos,m: &Bytes,len: U64,n: U64,form: &Bytes): Result<Bool,Bytes> {
+  if (len == n) { return Ok(true) }
+  val suffix = if (n == 1u64) b"" else b"s"
+  Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"`",m,b"` takes "),coreNat(n),b" argument"),suffix,b": `"),form,b"`")))
+}
+partial fun ElabContext.elabMapMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val r = this.sx.exprs[recv].share()
+  if (!(r is SyntaxExpr.Ident) && !this.isPlaceSyntax(h,recv)?) {
+    val t = this.peekTy(h,recv)?
+    if (t != null) {
+      val info = this.a.types.mapInfo(t)
+      if (info != null) {
+        if (mapWrites(m)) { return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot change a temporary ",this.a.types.render(t),b" with `"),m,b"`: bind it to a `var` first"))) }
+        val e = this.sx.tempMember(p,b"map$tmp",recv,m,Some(args.share()))
+        return Ok(Some(this.elabExpr(h,e,exp)?))
+      }
+    }
+    return Ok(null)
+  }
+  if (r is SyntaxExpr.Ident) {
+    val found = this.s.lookupLocalAt(r.pos,r.name)
+    if (found == null) { return Ok(null) }
+    val l = found
+    val info = this.a.types.mapInfo(l.ty)
+    if (info == null) { return Ok(null) }
+    val ty = this.a.types.ts[l.ty].share()
+    val set = if (ty is Ty.Adt) coreEq(ty.name,b"std$Set") else false
+    val key = if (ty is Ty.Adt) ty.args[0] else this.a.types.intern(Ty.Unit)
+    val strArg = this.a.types.ts[key].share() is Ty.Str && mapKeyed(m) && args.len != 0u64
+    var vals = Buf<U64>()
+    for (i in 0u64 until args.len) { vals.push(args[i].value) }
+    if (strArg) { vals[0] = this.sx.addExpr(SyntaxExpr.Ident(r.pos,b"map$key")) }
+    val view = this.sx.addExpr(SyntaxExpr.Ident(r.pos,b"map$view"))
+    if (mapWrites(m) && l.kind != LocalKind.Var && l.kind != LocalKind.Param(BorrowMode.RefMut)) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot change `",r.name,b"` with `"),m,b"`: it is not a `var` or a `&mut` parameter")))
+    }
+    if (coreEq(m,b"share") || coreEq(m,b"clear")) {
+      val share = coreEq(m,b"share")
+      val ok = methodArity(p,m,vals.len,0u64,if (share) b"m.share()" else b"m.clear()")?
+      val rt = if (share) l.ty else this.a.types.intern(Ty.Unit)
+      val check = this.expect(p,exp,rt)?
+      val wide = this.a.types.wideMapRec(l.ty)
+      val bt = if (wide != null) l.ty else this.a.types.bytesTy()
+      val pl = this.a.addPlace(Place.Var(bt,l.uname.share(),l.mode()))
+      if (share) {
+        if (wide != null) { return Ok(Some(this.shareOwned(h,p,pl,false)?)) }
+        return Ok(Some(this.a.sharedBytes(p,l.ty,pl)))
+      }
+      if (wide != null) {
+        val empty = this.a.emptyMapE(p,l.ty)
+        val stmt = this.a.addStmt(Stmt.Assign(p,pl,empty))
+        val u = this.a.addExpr(Expr.Unit(rt))
+        return Ok(Some(this.a.addExpr(Expr.Block(rt,coreOne(stmt),u))))
+      }
+      val zero = this.a.u64(0u128)
+      return Ok(Some(this.a.addExpr(Expr.SliceOp(rt,p,SliceOp.BufTruncate,coreOne(pl),coreOne(zero),false))))
+    }
+    val op = if (coreEq(m,b"len")) {
+      vals.truncate(0u64)
+      b"len"
+    } else if (coreEq(m,b"get") && !set) {
+      val ok = methodArity(p,m,vals.len,1u64,b"m.get(k)")?
+      b"get"
+    } else if (coreEq(m,b"contains")) {
+      val ok = methodArity(p,m,vals.len,1u64,b"m.contains(k)")?
+      b"has"
+    } else if (coreEq(m,b"set") && !set) {
+      val ok = methodArity(p,m,vals.len,2u64,b"m.set(k, v)")?
+      b"set"
+    } else if (coreEq(m,b"update") && !set) {
+      val ok = methodArity(p,m,vals.len,2u64,b"m.update(k) { v -> .. }")?
+      b"update"
+    } else if (coreEq(m,b"remove")) {
+      val ok = methodArity(p,m,vals.len,1u64,b"m.remove(k)")?
+      b"remove"
+    } else if (coreEq(m,b"add") && set) {
+      val ok = methodArity(p,m,vals.len,1u64,b"s.add(k)")?
+      b"add"
+    } else if (coreEq(m,b"first")) {
+      val ok = methodArity(p,m,vals.len,0u64,b"m.first()")?
+      b"first"
+    } else if (coreEq(m,b"last")) {
+      val ok = methodArity(p,m,vals.len,0u64,b"m.last()")?
+      b"last"
+    } else {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"unknown method `",m,b"` on "),this.a.types.render(l.ty),b" (a map has `len`, `get`, `contains`, `set`, `update`, `remove`, `first`, `last`, `clear`, `share`; a set `add`, `remove`, `contains`, `first`, `last`)")))
+    }
+    val e = this.sx.valueCall(p,coreCat(info.prefix,op),corePrepend(view,vals))
+    this.s.f.pushScope()
+    this.bindMapView(b"map$view",l)
+    val pre = if (strArg) this.strOperand(h,r.pos,args[0].value,b"map$key")? else Buf<U64>()
+    val out = this.elabExpr(h,e,exp)?
+    this.s.f.popScope()
+    return Ok(Some(this.a.withLets(pre,out)))
+  }
+  Ok(null)
+}
