@@ -1,21 +1,10 @@
 package cleverc
 
+import self.mirror.wire.{wireElab}
+
 // Elab.lean 9949–10266. Passes are injected at their Lean call boundaries.
 data Desugared(val program: SyntaxProgram,val traits: Buf<TraitInfo>,val impls: Buf<ImplInfo>)
-data SyntaxPasses(
-  val instantiate: (&mut SyntaxArena, SyntaxProgram) -> Result<SyntaxProgram,Bytes>,
-  val caps: (&mut SyntaxArena, SyntaxProgram) -> Result<SyntaxProgram,Bytes>,
-  val actors: (&mut SyntaxArena, SyntaxProgram) -> Result<SyntaxProgram,Bytes>,
-  val derive: (&mut SyntaxArena, SyntaxProgram) -> Result<SyntaxProgram,Bytes>,
-  val traits: (&mut SyntaxArena, SyntaxProgram) -> Result<Desugared,Bytes>)
-data CorePasses(
-  val recursion: (&mut CoreArena, Buf<Func>, &Buf<Instance>, &Buf<DataDef>) -> Result<Buf<Func>,Bytes>,
-  val mono: (&mut CoreArena, Program) -> Result<Program,Bytes>,
-  val monoData: (&mut CoreArena, Program) -> Result<Program,Bytes>,
-  val resolvePlain: (&mut CoreArena, Program) -> Program,
-  val shareBorrowedReads: (&mut CoreArena, Program) -> Program,
-  val eraseStrings: (&mut CoreArena, Program) -> Program)
-data ProgramHooks(val syntax: SyntaxPasses,val resolve: ResolveHooks)
+data ProgramHooks(val resolve: ResolveHooks,val traits: Buf<TraitInfo>,val impls: Buf<ImplInfo>)
 data ElabOutput(val program: Program,val index: Buf<IndexEntry>,val arena: CoreArena)
 data MonoTables(val traits: Buf<TraitDef>,val impls: Buf<NamedTy>,val generics: Buf<GenericImpl>)
 
@@ -132,19 +121,6 @@ fun SyntaxArena.valueNews(&mut this,prog: SyntaxProgram): SyntaxProgram {
     }
   }
   SyntaxProgram(ds,prog.hiddenErrs.share(),prog.aliasSrc.share())
-}
-partial fun desugarProgram(sx: &mut SyntaxArena,prog: SyntaxProgram,h: &SyntaxPasses): Result<Desugared,Bytes> {
-  val instantiate = h.instantiate
-  val caps = h.caps
-  val actors = h.actors
-  val derive = h.derive
-  val traits = h.traits
-  val p1 = instantiate(sx,prog)?
-  val p2 = caps(sx,p1)?
-  val p3 = actors(sx,p2)?
-  val p4 = derive(sx,p3)?
-  val r = traits(sx,p4)?
-  Ok(Desugared(sx.valueNews(r.program.share()),r.traits.share(),r.impls.share()))
 }
 fun St.checkExtension(&this,f: &FunDecl,prims: &Buf<Bytes>): Bytes? {
   val cap = f.capOf.share()
@@ -423,16 +399,6 @@ fun programLimits(ds: &Buf<SyntaxDecl>,p: &mut Program): Result<Bool,Bytes> {
   }
   Ok(true)
 }
-partial fun CorePasses.runMono(&this,a: &mut CoreArena,p: Program): Result<Program,Bytes> {
-  val mono = this.mono
-  val monoData = this.monoData
-  val resolve = this.resolvePlain
-  val share = this.shareBorrowedReads
-  val p1 = mono(a,p)?
-  val p2 = monoData(a,p1)?
-  val p3 = resolve(a,p2)
-  Ok(share(a,p3))
-}
 partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law>): Result<Program,Bytes> {
   val fnTypes = this.s.fnTypes.share()
   for (i in 0u64 until fnTypes.len) { this.generateApply(fnTypes[i]) }
@@ -445,9 +411,7 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
     if (ordered[i].tparams.len != 0u64) { generic.push(ordered[i].share()) }
     else { concrete.push(ordered[i].share()) }
   }
-  val recursion = h.resolve.core.recursion
   val st = this.s.share()
-  val generics = recursion(this.a,generic,st.instances,st.datas)?
   var p = coreProgram()
   val limits = programLimits(st.decls,p)?
   for (i in 0u64 until st.decls.len) {
@@ -476,7 +440,7 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
   p.funcs = concrete
   p.laws = laws
   p.ctFuncs = st.ctFuncs.share()
-  p.generics = generics
+  p.generics = generic
   p.instances = st.instances.share()
   val tables = this.monoTables(h.resolve)?
   p.traits = tables.traits.share()
@@ -484,28 +448,23 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
   p.genericImpls = tables.generics.share()
   p.reduces = st.reduces.share()
   p.warnings = st.warnings.share()
-  var p1 = h.resolve.core.runMono(this.a,p)?
-  val plain = p1.funcs.share()
-  val fs = recursion(this.a,plain,Buf<Instance>(),p1.datas)?
-  p1.funcs = fs
-  val erase = h.resolve.core.eraseStrings
-  Ok(erase(this.a,p1))
+  Ok(p)
 }
 fun reverseAliases(xs: &Buf<PosAlias>): Buf<PosAlias> {
   var out = Buf<PosAlias>()
   for (i in 0u64 until xs.len) { out.push(xs[xs.len-1u64-i].share()) }
   out
 }
-partial fun elabProgramWith(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
     platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
   val hidden = reverseAliases(program.hiddenErrs)
   val aliases = reverseAliases(program.aliasSrc)
   var sx = syntax
-  val d = desugarProgram(sx,program,h.syntax)?
+  val d = Desugared(sx.valueNews(program),h.traits.share(),h.impls.share())
   var st = initSt(d.program.decls.share(),platform)
   st.traits = d.traits.share()
   st.impls = d.impls.share()
-  if (index || script != null) { st.index = Some(Buf<IndexEntry>()) }
+  if (index || script.share() != null) { st.index = Some(Buf<IndexEntry>()) }
   st.script = script
   st.hiddenErrs = hidden
   st.aliasSrc = aliases
@@ -514,6 +473,11 @@ partial fun elabProgramWith(syntax: SyntaxArena,program: SyntaxProgram,index: Bo
   val p = ctx.assembleProgram(h,laws)?
   val entries = ctx.s.index.share() ?: Buf<IndexEntry>()
   Ok(ElabOutput(p,entries,ctx.a.share()))
+}
+partial fun elabProgramWith(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+    platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
+  val raw = elabProgramRaw(syntax,program,index,script,platform,h)?
+  wireElab(raw)
 }
 partial fun elabProgram(syntax: SyntaxArena,program: SyntaxProgram,platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> =
   elabProgramWith(syntax,program,false,null,platform,h)

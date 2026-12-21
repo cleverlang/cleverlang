@@ -1,0 +1,81 @@
+package cleverc
+
+import self.mirror.core.*
+import self.mirror.flow.*
+
+partial fun wireW(w: U64): String = "(Clever.Flow.W.w$w)"
+partial fun wireRelabel(w: Width): Prim =
+  Prim("Clever.Prim.float (Clever.FloatPrim.relabel ${wireW(w.bits())})".utf8,"f${w.bits()}.relabel".utf8,b"relabel",Bytes())
+partial fun wireFloat(w: Width,fast: Bool,op: FloatOp): Prim {
+  val width = w.bits()
+  val tag = "f$width"
+  var kind = when (op) {
+    is FloatOp.Neg -> "neg"
+    is FloatOp.Add -> "add"
+    is FloatOp.Sub -> "sub"
+    is FloatOp.Mul -> "mul"
+    is FloatOp.Div -> "div"
+    is FloatOp.Sqrt -> "sqrt"
+    is FloatOp.Rsqrt -> "rsqrt"
+    is FloatOp.Abs -> "abs"
+    is FloatOp.Fma -> "fma"
+    is FloatOp.FromBits -> "fromBits"
+    is FloatOp.ToBits -> "toBits"
+    is FloatOp.Cvt -> "cvt"
+    is FloatOp.OfInt -> "ofInt"
+    is FloatOp.Cmp -> "cmp"
+  }
+  var args = wireW(width)
+  var name = "$tag.$kind"
+  if (op is FloatOp.Cmp) {
+    val cmp = when (op.op) {
+      is SyntaxBinOp.Eq -> "eq"
+      is SyntaxBinOp.Ne -> "ne"
+      is SyntaxBinOp.Lt -> "lt"
+      is SyntaxBinOp.Le -> "le"
+      is SyntaxBinOp.Gt -> "gt"
+      else -> "ge"
+    }
+    args = "(Clever.FCmp.$cmp) $args"
+    name = "$tag.$cmp"
+  }
+  if (op is FloatOp.Cvt) {
+    args = "$args ${wireW(op.target.bits())}"
+    name = "$tag.tof${op.target.bits()}"
+  }
+  if (op is FloatOp.OfInt) {
+    val prefix = if (op.signed) "i" else "u"
+    args = "${op.signed} $args ${wireW(op.target.bits())}"
+    name = "f${op.target.bits()}.from$prefix$width"
+  }
+  var body = "Clever.FloatPrim.$kind $args"
+  if (fast) { body = "Clever.FloatPrim.fast ($body)"; name = "fast.$name" }
+  Prim("Clever.Prim.float ($body)".utf8,name.utf8,kind.utf8,Bytes())
+}
+
+// Form the exact fraction and retain the remainder as a sticky bit.
+// MfFmt.round performs a single round-to-nearest, ties-to-even.
+partial fun wireDecimal(w: Width,m: U128,e: I64): U128 {
+  val fmt = mfFmt(w.bits())
+  if (m == 0 || e < -400i64) { return 0 }
+  if (e > 400i64) { return fmt.inf(false) }
+  var n = mfNat(m)
+  var d = mfNat(1)
+  val ten = mfNat(10)
+  if (e >= 0i64) {
+    for (i in 0u64 until e.truncU64()) { n = n.mul(ten) }
+    return fmt.round(false,n,4096)
+  }
+  for (i in 0u64 until (0i64-e).truncU64()) { d = d.mul(ten) }
+  val shift = d.bits()+fmt.mb+3
+  var r = n.shl(shift)
+  var k = r.bits()-d.bits()+1
+  var q = mfNat(0)
+  while (k > 0) {
+    k = k-1
+    val divisor = d.shl(k)
+    if (!r.less(divisor)) { r = r.sub(divisor); q = q.add(mfNat(1).shl(k)) }
+  }
+  if (r.bits() > 0 && !q.bit(0)) { q = q.add(mfNat(1)) }
+  fmt.round(false,q,4096-shift)
+}

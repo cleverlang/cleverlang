@@ -1,0 +1,112 @@
+package cleverc
+
+import self.mirror.core.*
+import self.mirror.flow.*
+import self.flow.*
+
+// A compile-time invocation has no host imports. Fuel is shared by all frames.
+data WireMachine(val fuel: U64,val trap: Bytes,val error: Bytes)
+data WireControl(val returned: Bool,val args: Buf<U128>,val branch: Bytes)
+partial fun wireNext(): WireControl = WireControl(false,Buf<U128>(),Bytes())
+partial fun WireMachine.fail(&mut this,msg: Bytes): WireControl {
+  this.error = msg
+  wireNext()
+}
+partial fun WireMachine.call(&mut this,m: &FModule,n: &Bytes,args: &Buf<U128>): WireControl {
+  for (j in 0u64 until m.funcs.len) {
+    if (coreEq(m.funcs[j].name,n)) {
+      val f = m.funcs[j].share()
+      if (args.len != f.params.len) { return this.fail(b"Interp: unsupported parameter layout") }
+      var s = MfBitSt(Buf<U128>(),0)
+      for (i in 0u64 until args.len) { s.set(f.params[i],args[i]) }
+      return this.exec(m,s,f.body)
+    }
+  }
+  this.fail(coreCat(b"Interp: missing function ",n))
+}
+partial fun wireOperands(s: &MfBitSt,args: &Buf<FOp>): Buf<U128> {
+  var out = Buf<U128>()
+  for (j in 0u64 until args.len) { out.push(s.opv(args[j])) }
+  out
+}
+partial fun WireMachine.exec(&mut this,m: &FModule,s: &mut MfBitSt,id: U64): WireControl {
+  for (j in 0u64 until m.bodies[id].len) {
+    if (this.fuel == 0) { return this.fail(b"Interp: out of fuel") }
+    this.fuel = this.fuel-1
+    val i = m.bodies[id][j].share()
+    var r = wireNext()
+    when (i) {
+      is FI.Bin -> { val v = mfBinNat(i.op,i.w,s.opv(i.a),s.opv(i.b)); s.set(i.d,v) }
+      is FI.Not -> { val v = s.opv(i.a) ^ lmask(i.w); s.set(i.d,v) }
+      is FI.Mov -> s.step(m.bodies,i)
+      is FI.Sext -> s.step(m.bodies,i)
+      is FI.Trunc -> s.step(m.bodies,i)
+      is FI.Zext -> s.step(m.bodies,i)
+      is FI.Select -> { val v = s.opv(if (s.opv(i.cond) != 0) i.a else i.b); s.set(i.d,v) }
+      is FI.Assume -> {}
+      is FI.Trap -> { this.trap = mfReason(i.reason); return r }
+      is FI.Ite -> {
+        val child = if (s.opv(i.cond) != 0) i.yes else i.no
+        r = this.exec(m,s,child)
+      }
+      is FI.Switch -> {
+        val child = mfPick(i.arms,i.fallback,s.opv(i.cond))
+        r = this.exec(m,s,child)
+      }
+      is FI.Block -> {
+        r = this.exec(m,s,i.body)
+        if (coreEq(r.branch,i.label)) { r.branch = Bytes() }
+      }
+      is FI.Loop -> {
+        while (true) {
+          r = this.exec(m,s,i.body)
+          if (r.branch.len == 0 || !coreEq(r.branch,i.label)) { break }
+        }
+      }
+      is FI.Br -> { r.branch = i.label.share() }
+      is FI.BrIf -> { if (s.opv(i.cond) != 0) { r.branch = i.label.share() } }
+      is FI.Ret -> { return WireControl(true,wireOperands(s,i.args),Bytes()) }
+      is FI.Direct -> {
+        val ret = this.call(m,i.name,wireOperands(s,i.args))
+        if (this.error.len != 0 || this.trap.len != 0) { return r }
+        if (!ret.returned || ret.args.len != i.ds.len) { return this.fail(b"Interp: wrong result count") }
+        for (k in 0u64 until i.ds.len) { s.set(i.ds[k],ret.args[k]) }
+      }
+      is FI.Prim -> {
+        var args = Buf<FOp>()
+        for (k in 0u64 until i.args.len) { args.push(FOp(if (i.args[k].w == 0) 64u64 else i.args[k].w,s.opv(i.args[k]))) }
+        val values = mfConstPrim(lprim(i.prim),args)
+        if (values.len != i.ds.len) { return this.fail(b"Interp: unsupported primitive") }
+        for (k in 0u64 until i.ds.len) { s.set(i.ds[k],values[k].v) }
+      }
+      else -> { return this.fail(b"Interp: unsupported memory, vector or host instruction") }
+    }
+    if (r.returned || r.branch.len != 0 || this.trap.len != 0 || this.error.len != 0) { return r }
+  }
+  wireNext()
+}
+partial fun wireInterp(a: &mut CoreArena,p: &Program,n: &Bytes,fuel: U64): Result<CompileOutcome,Bytes> {
+  val fn = p.findFunc(n) ?: return Err(b"Interp: missing entry")
+  val t = a.types.ts[p.funcs[fn].ret].share()
+  val env = wireEnv(a,p)
+  var m = mfEmptyModule(Bytes())
+  val err = mfLowerProgram(env,Bytes(),m)
+  if (err.len != 0) { return Err(err) }
+  val legal = mfLegalize(m,MfTarget.Interp,true)
+  if (legal.len != 0) { return Err(legal) }
+  var machine = WireMachine(fuel,Bytes(),Bytes())
+  val r = machine.call(m,n,Buf<U128>())
+  if (machine.error.len != 0) { return Err(machine.error.share()) }
+  if (machine.trap.len != 0) { return Ok(CompileOutcome.Trap(machine.trap.share())) }
+  var v = Value.Unit
+  if (t !is Ty.Unit) {
+    if (r.args.len != 1) { return Err(b"Interp: unsupported result layout") }
+    val b = r.args[0]
+    if (t is Ty.Bool) { v = Value.Bool(b != 0) }
+    else if (t is Ty.Uint) { v = Value.Uint(t.w,b) }
+    else if (t is Ty.Sint) { v = Value.Sint(t.w,b) }
+    else if (t is Ty.Float) { v = Value.Float(t.w,b) }
+    else { return Err(b"Interp: unsupported result type") }
+  }
+  Ok(CompileOutcome.Value(pushValue(a.values,v)))
+}

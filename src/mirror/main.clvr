@@ -1,0 +1,68 @@
+package cleverc
+
+import self.mirror.pkg.*
+import self.mirror.syntax.{diagForDisplay,StringPair,strJoin}
+import self.base.writeFile
+import self.flow.*
+import std.strings.*
+
+@limits(heap = 3072 MiB)
+
+data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions)
+partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
+  if (args.len() < 4) { return Err("usage: cleverc-mirror flow|llvm|both FILE -o OUTPUT --toolchain DIR [--platform TARGET] [--no-opt|--standalone-opt]") }
+  val cmd = String(args.bytes(0))
+  val path = String(args.bytes(1))
+  var opts = MirrorOptions("","darwin-arm64",false,false)
+  var out = ""
+  var i = 2u64
+  while (i < args.len()) {
+    val flag = String(args.bytes(i))
+    i += 1
+    if (flag == "--standalone-opt") { opts.optimize = true }
+    else if (flag == "--no-opt") { opts.optimize = false }
+    else if (flag == "--require-noabort") { opts.requireNoAbort = true }
+    else {
+      if (i == args.len()) { return Err("missing value for $flag") }
+      val arg = String(args.bytes(i))
+      i += 1
+      if (flag == "-o") { out = arg }
+      else if (flag == "--platform") { opts.target = arg }
+      else if (flag == "--toolchain") { opts.root = arg }
+      else { return Err("unknown option $flag") }
+    }
+  }
+  if (opts.root == "" || out == "") { return Err("expected --toolchain DIR and -o OUTPUT") }
+  if (cmd != "flow" && cmd != "llvm" && cmd != "both") { return Err("unknown command $cmd") }
+  if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
+  val load = loadOptionsFromArgs(args,Some("${opts.root}/lib/std"),false,Buf<StringPair>())
+  Ok(MirrorRequest(path,cmd,out,opts,load))
+}
+partial fun mirrorCommand(fs: &mut Fs,req: Result<MirrorRequest,String>): Result<Bool,String> {
+  val r = req?
+  val opts = r.opts.share()
+  val cmd = r.cmd.share()
+  val out = r.out.share()
+  val src = loadSource(fs,r.path,r.load)?
+  val result = mirrorFlow(fs,src,opts)
+  if (result is Err) { return Err(strJoin(diagForDisplay(relocate(src,result.error)),"\n")) }
+  val m = result!!
+  if (cmd != "flow") {
+    var ok = true
+    val ll = emitLLVM(m,65536,ok)
+    if (!ok) { return Err("LLVM emission failed") }
+    val file = if (cmd == "both") "$out.ll" else out.share()
+    if (!writeFile(fs,file.utf8,ll)) { return Err("cannot write $file") }
+  }
+  if (cmd != "llvm") {
+    val file = if (cmd == "both") "$out.flow" else out.share()
+    if (!writeFile(fs,file.utf8,encodeFlow(m,4096))) { return Err("cannot write $file") }
+  }
+  Ok(true)
+}
+private partial fun main(io: Io): U8 {
+  val req = mirrorArgs(io.args)
+  val r = mirrorCommand(io.fs,req)
+  if (r is Err) { io.err.println(r.error.utf8); return 1 }
+  0
+}

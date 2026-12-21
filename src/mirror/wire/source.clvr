@@ -1,0 +1,232 @@
+package cleverc
+
+import self.mirror.syntax.*
+import self.mirror.pkg.*
+import self.mirror.core_passes.*
+import std.strings.*
+
+data WireSource(val ast: Parsed,val tokens: Buf<Token>)
+partial fun wireParse(src: &String): Result<WireSource,String> {
+  if (isCombined(src)) {
+    val r = resolve(src,Options(false,false))?
+    return Ok(WireSource(Parsed(r.prog.share(),r.arena.share(),Buf<U64>()),r.toks.share()))
+  }
+  val ts = tokenize(src)?
+  Ok(WireSource(parseTokens(ts.share())?,ts))
+}
+partial fun wireDeclared(p: &Parsed): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until p.program.decls.len) { out.push(p.arena.decls[p.program.decls[i]].name()) }
+  out
+}
+partial fun wireStrip(s: &mut Parsed,combined: Bool): Result<Bool,String> {
+  var ids = Buf<U64>()
+  for (i in 0u64 until s.program.decls.len) {
+    val id = s.program.decls[i]
+    val x = s.arena.decls[id].share()
+    if (x is Decl.Func) {
+      if (x.d.hw.share() != null) { return Err(x.d.pos.errorAt("`@hw` is reserved for the compiler's intrinsic prelude (Clever/Prelude/hw.clvr)")) }
+      val n = x.d.native.share()
+      if (!combined && n != null) { return Err(n.pos.errorAt(nativeReserved())) }
+    }
+    if (x is Decl.Data && x.d.capWorld) { return Err(x.d.pos.errorAt("`@world` is reserved for the standard capabilities (Clever/Prelude/io.clvr)")) }
+    if (!(x is Decl.Law && x.d.test)) { ids.push(id) }
+  }
+  s.program.decls = ids
+  Ok(true)
+}
+partial fun wireTokens(fs: &mut Fs,root: &String,n: &String): Result<Buf<Token>,String> =
+  tokenize(readText(fs,"$root/Clever/Prelude/$n.clvr")?)
+partial fun wireAppend(p: &mut Parsed,ts: Buf<Token>): Result<Buf<U64>,String> {
+  var ps = parser(ts,p.arena.share())
+  val parsed = ps.program(false)?
+  p.arena = parsed.arena.share()
+  Ok(parsed.program.decls.share())
+}
+partial fun wireMention(ids: &Buf<String>,list: &String): Bool {
+  val words = list.split(" ")
+  for (i in 0u64 until words.size()) { if (mpHas(ids,words.at(i))) { return true } }
+  false
+}
+partial fun wireFullPrelude(p: &mut Parsed,fs: &mut Fs,root: &String,n: &String,ids: &Buf<String>,trigger: &String): Result<Bool,String> {
+  if (trigger != "" && !wireMention(ids,trigger)) { return Ok(false) }
+  val own = wireDeclared(p)
+  val ds = wireAppend(p,wireTokens(fs,root,n)?)?
+  var use = trigger != ""
+  for (i in 0u64 until ds.len) {
+    val name = p.arena.decls[ds[i]].name()
+    if (mpHas(own,name)) { return Ok(false) }
+    if (mpHas(ids,name)) { use = true }
+  }
+  if (!use) { return Ok(false) }
+  if (n == "io") {
+    for (i in 0u64 until ds.len) {
+      val d = p.arena.decls[ds[i]].share()
+      if (d is Decl.Func) {
+        var f = d.d.share()
+        f.origin = ModuleOrigin.IoPrelude
+        p.arena.decls[ds[i]] = Decl.Func(f)
+      }
+      if (d is Decl.Data) {
+        var a = d.d.share()
+        for (j in 0u64 until a.capMembers.len) { a.capMembers[j].origin = ModuleOrigin.IoPrelude }
+        p.arena.decls[ds[i]] = Decl.Data(a)
+      }
+    }
+  }
+  p.program.decls.append(ds)
+  Ok(true)
+}
+data WirePre(val id: U64,val name: String,val deps: Buf<String>)
+partial fun wireIntrinsics(p: &mut Parsed,fs: &mut Fs,root: &String,n: &String,pre: &mut Buf<WirePre>): Result<Bool,String> {
+  val ts = wireTokens(fs,root,n)?
+  val ds = wireAppend(p,ts.share())?
+  var k = 0u64
+  for (i in 0u64 until ds.len) {
+    val d = p.arena.decls[ds[i]].share()
+    var deps = Buf<String>()
+    var native = Buf<String>()
+    while (k < ts.len && ts[k].pos.lt(d.pos())) { k += 1 }
+    while (k < ts.len && (i+1 == ds.len || ts[k].pos.lt(p.arena.decls[ds[i+1]].pos()))) {
+      val t = ts[k].tok.share()
+      if (t is Tok.Ident) { deps.push(t.name.share()) }
+      if (t is Tok.Attr && t.name == "native") {
+        val arg = t.arg.share()
+        if (arg != null) { native.push(arg.share()) }
+      }
+      k += 1
+    }
+    deps.append(native)
+    pre.push(WirePre(ds[i],d.name(),deps))
+  }
+  Ok(true)
+}
+partial fun wireMapToken(x: &Tok): MgToken {
+  if (x is Tok.Ident) { return MgToken("ident",x.name.share()) }
+  if (x is Tok.IntLit && x.suffix == null) { return MgToken("intLit",x.value.share()) }
+  val tag = when (x) {
+    is Tok.Lt -> "lt"
+    is Tok.Gt -> "gt"
+    is Tok.Shr -> "shr"
+    is Tok.Comma -> "comma"
+    is Tok.Question -> "question"
+    else -> ""
+  }
+  MgToken(tag,"")
+}
+partial fun wireMaps(p: &mut Parsed,ts: &Buf<Token>,own: &Buf<String>,ordered: &Buf<String>): Result<Bool,String> {
+  var toks = Buf<MgToken>()
+  for (i in 0u64 until ts.len) { toks.push(wireMapToken(ts[i].tok)) }
+  val ms = mgInstancesOf(toks,own,ordered)
+  for (i in 0u64 until ms.len) {
+    val k = ms[i].k.share()
+    val v = ms[i].v.share()
+    var src = Bytes()
+    if (mpStarts(v,"wide:")) { src = mgWideSource(k,mpPart(v.utf8,5,v.utf8.len)) }
+    else if (mpStarts(v,"ord:")) { src = mgOrdSource(k,mpPart(v.utf8,4,v.utf8.len)) }
+    else if (v == "ordset:") { src = mgOrdSource(k,"") }
+    else { src = mgSource(k,v) }
+    val ds = wireAppend(p,tokenize(String(src))?)?
+    p.program.decls.append(ds)
+  }
+  Ok(true)
+}
+partial fun wirePreludes(fs: &mut Fs,root: &String,src: &String): Result<Parsed,String> {
+  val input = wireParse(src)?
+  var p = input.ast.share()
+  wireStrip(p,isCombined(src))?
+  var ts = input.tokens.share()
+  var ordered = Buf<String>()
+  var derived = Buf<String>()
+  for (i in 0u64 until p.program.decls.len) {
+    val d = p.arena.decls[p.program.decls[i]].share()
+    var attrs = Buf<Located>()
+    if (d is Decl.Data) { attrs = d.d.derives.share() }
+    if (d is Decl.Enum) { attrs = d.d.derives.share() }
+    for (j in 0u64 until attrs.len) {
+      derived.push(attrs[j].name.share())
+      if (attrs[j].name == "Ord") { ordered.push(d.name()) }
+    }
+    if (d is Decl.Impl && d.d.trait == "Ord") {
+      val h = p.arena.types[d.d.head].share()
+      if (h is TypeExpr.Named) { ordered.push(h.name.share()) }
+    }
+  }
+  var json = mpHas(derived,"Codec<Json>")
+  for (i in 0u64 until ts.len) {
+    val t = ts[i].tok.share()
+    if (t is Tok.Ident && t.name == "Json") { json = true }
+  }
+  if (json && !mpHas(wireDeclared(p),"Json")) {
+    val jt = wireTokens(fs,root,"json")?
+    val jd = wireAppend(p,jt.share())?
+    p.program.decls.append(jd)
+    ts.append(jt)
+  }
+  val own = wireDeclared(p)
+  var ids = Buf<String>()
+  var template = false
+  for (i in 0u64 until ts.len) {
+    val t = ts[i].tok.share()
+    if (t is Tok.Ident) { ids.push(t.name.share()) }
+    if (t is Tok.StrLit && t.codes.len != 0) { template = true }
+  }
+  val show = mpHas(ids,"Show") || mpHas(derived,"Show")
+  var codec = wireMention(ids,"Codec Scale Compact Decoded DecodeError CompactInt scaleEncode scaleDecode scaleCompactPut scaleCompactGet codecIsPrefix")
+  var str = wireMention(ids,"String isUtf8 Codec Scale Decoded DecodeError scaleEncode scaleDecode")
+  for (i in 0u64 until derived.len) { if (mpStarts(derived[i],"Codec")) { codec = true; str = true } }
+  if (template || show) {
+    ids.push("strFmtU64"); ids.push("strFmtU128"); ids.push("strFmtI64")
+    ids.push("strFmtI128"); ids.push("strFmtBool"); ids.push("strFmtHex")
+  }
+  if (str) { ids.push("strIsUtf8"); ids.push("strCheckUtf8") }
+  if (show) { ids.push("strFmtJson") }
+  var pre = Buf<WirePre>()
+  wireIntrinsics(p,fs,root,"hw",pre)?
+  wireIntrinsics(p,fs,root,"gpu",pre)?
+  wireIntrinsics(p,fs,root,"text",pre)?
+  var names = Buf<String>()
+  for (i in 0u64 until pre.len) { names.push(pre[i].name.share()) }
+  var want = Buf<String>()
+  for (i in 0u64 until ids.len) {
+    val n = ids[i].share()
+    if (mpHas(names,n) && !mpHas(own,n) && !mpHas(want,n)) { want.push(n.share()) }
+  }
+  var j = 0u64
+  while (j < want.len) {
+    val n = want[j].share()
+    for (i in 0u64 until pre.len) {
+      if (pre[i].name == n) {
+        for (k in 0u64 until pre[i].deps.len) {
+          val m = pre[i].deps[k].share()
+          if (mpHas(names,m) && !mpHas(want,m)) {
+            if (mpHas(own,m)) { return Err("`$m` is declared by the intrinsic prelude (Clever/Prelude/hw.clvr) and used by `$n`; rename the program's `$m`") }
+            want.push(m.share())
+          }
+        }
+        break
+      }
+    }
+    j += 1
+  }
+  for (i in 0u64 until pre.len) { if (mpHas(want,pre[i].name)) { p.program.decls.push(pre[i].id) } }
+  if (wireMention(ids,"Map Set")) { wireMaps(p,ts,own,ordered)? }
+  wireFullPrelude(p,fs,root,"unsafe",ids,"Perm RawPtr unsafe")?
+  wireFullPrelude(p,fs,root,"io",ids,"")?
+  wireFullPrelude(p,fs,root,"mmio",ids,"Mmio MmioRegion")?
+  if (codec && !wireMention(own,"Codec Scale Compact Decoded DecodeError CompactInt scaleEncode scaleDecode scaleCompactPut scaleCompactGet codecIsPrefix")) {
+    val ds = wireAppend(p,wireTokens(fs,root,"codec")?)?
+    p.program.decls.append(ds)
+  }
+  if (show && !mpHas(own,"Show")) {
+    val ds = wireAppend(p,wireTokens(fs,root,"show")?)?
+    p.program.decls.append(ds)
+  }
+  if ((derived.len > 0 || wireMention(ids,"Eq Ord Ordering")) && !wireMention(own,"Eq Ord Ordering")) {
+    val ord = wireAppend(p,wireTokens(fs,root,"ord")?)?
+    val text = wireAppend(p,wireTokens(fs,root,"ord_text")?)?
+    p.program.decls.append(ord)
+    p.program.decls.append(text)
+  }
+  Ok(p)
+}

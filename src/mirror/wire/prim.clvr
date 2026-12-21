@@ -1,0 +1,208 @@
+package cleverc
+
+import self.mirror.core.*
+import self.mirror.flow.*
+import self.flow.*
+
+partial fun wireEval(p: &Prim,xs: &Buf<EvalPVal>): Buf<EvalPVal> {
+  var args = Buf<FOp>()
+  var out = Buf<EvalPVal>()
+  for (i in 0u64 until xs.len) {
+    val x = xs[i].share()
+    if (x is EvalPVal.Bv) { args.push(FOp(x.width,x.n)) } else { return out }
+  }
+  val rs = mfConstPrim(lprim(p.key),args)
+  for (i in 0u64 until rs.len) { out.push(EvalPVal.Bv(rs[i].w,rs[i].v)) }
+  out
+}
+partial fun wireRep(n: U64,t: U64): Buf<U64> {
+  var r = Buf<U64>()
+  for (i in 0u64 until n) { r.push(t) }
+  r
+}
+partial fun wireTyping(key: String,name: &String,kind: &String,sel: Bytes,ts: Buf<U64>,ret: U64): Result<PrimTyping?,Bytes> {
+  var cs = Buf<Bool>()
+  for (i in 0u64 until ts.len) { cs.push(false) }
+  Ok(Some(PrimTyping(Prim(key.utf8,name.utf8,kind.utf8,sel),ts,cs,ret)))
+}
+partial fun wireFirst(xs: &Buf<PrimArgInfo>,lo: U64,hi: U64): U64? {
+  for (i in lo until hi) { if (xs[i].ty != null) { return xs[i].ty } }
+  null
+}
+partial fun wireVT(t: &Ty): String {
+  if (t is Ty.Bool) { return "(Clever.Flow.VTy.bv (Clever.Flow.W.w1))" }
+  if (t is Ty.Vec) { return "(Clever.Flow.VTy.vec ${wireW(t.lane.bits())} ${t.n})" }
+  val w = t.intWidth() ?: return ""
+  "(Clever.Flow.VTy.bv ${wireW(w.bits())})"
+}
+partial fun wireTypeOf(ts: &mut TypePool,name: &Bytes,form: PrimForm,xs: &Buf<PrimArgInfo>): Result<PrimTyping?,Bytes> {
+  val n = String(corePart(name,0,name.len))
+  if (form !is PrimForm.Call || !coreContains(wireScalarNames(),name)) { return wireVector(ts,n,form,xs) }
+  if (n == "ctBool" || n == "ctSelect") { return Err("`$n` is inserted by the compiler for secret conditions; write `select`".utf8) }
+  if (coreContains(wireLimbs(),name)) {
+    var count = 9u64
+    var results = 4u64
+    if (n == "add256c" || n == "sub256b" || n == "mul256") { count = 8 }
+    if (n == "sqr256") { count = 4 }
+    if (n == "halfModPM256" || n == "sqrModPM256") { count = 5 }
+    if (n == "sqrNModPM256") { count = 6 }
+    if (n == "add256c" || n == "sub256b" || n == "mulAdd4x1") { results = 5 }
+    if (n == "mul256" || n == "sqr256") { results = 8 }
+    if (xs.len != count) { return Err("`$n` takes $count U64 arguments, got ${xs.len}".utf8) }
+    val u = ts.intern(tyU64())
+    val ret = ts.intern(Ty.Tuple(wireRep(results,u)))
+    return wireTyping("Clever.Prim.scalar (Clever.ScalarPrim.limb (Clever.LimbPrim.$n))",n,n,Bytes(),wireRep(count,u),ret)
+  }
+  val carry = n == "addCarry" || n == "subBorrow"
+  val arity = if (carry || n == "select") 3u64 else 1u64
+  if (xs.len != arity) {
+    val unit = if (arity == 1) "argument" else "arguments"
+    return Err("`$n` takes $arity $unit, got ${xs.len}".utf8)
+  }
+  val bt = ts.intern(Ty.Bool)
+  val id = wireFirst(xs,if (n == "select") 1u64 else 0u64,if (carry) 2u64 else xs.len)
+  if (id == null) { return Err("cannot infer the operand type of `$n`".utf8) }
+  val t = ts.ts[id].share()
+  val ty = String(ts.render(id))
+  if (n == "likely" || n == "unlikely") {
+    if (id != bt) { return Err("`$n` takes a Bool condition, found $ty".utf8) }
+    val truth = n == "likely"
+    return wireTyping("Clever.Prim.scalar (Clever.ScalarPrim.expect $truth)",n,"expect",Bytes(),coreOne(bt),bt)
+  }
+  if (n == "select" || n == "declassify") {
+    val v = wireVT(t)
+    if (v == "") { return Err("`$n` needs scalar or Vec operands, found $ty".utf8) }
+    if (n == "declassify") { return wireTyping("Clever.Prim.ct (Clever.CtPrim.declassify $v)",n,n,Bytes(),coreOne(id),id) }
+    var args = corePair(bt,id)
+    args.push(id)
+    return wireTyping("Clever.Prim.scalar (Clever.ScalarPrim.select $v)",n,n,"Clever.Prim.ct (Clever.CtPrim.ctSelect $v)".utf8,args,id)
+  }
+  val w = passWidth(t.width())
+  val key = "Clever.Prim.scalar (Clever.ScalarPrim.$n ${wireW(w)})"
+  if (carry) {
+    if (w != 32 && w != 64) { return Err("`$n` needs U32 or U64 operands, found $ty".utf8) }
+    var args = corePair(id,id)
+    args.push(bt)
+    return wireTyping(key,n,n,Bytes(),args,ts.intern(Ty.Tuple(corePair(id,bt))))
+  }
+  if (w == 0 || w == 128 || (w == 8 && n == "byteSwap")) {
+    val wanted = if (n == "byteSwap") "U16, U32 or U64" else "U8, U16, U32 or U64"
+    return Err("`$n` needs $wanted, found $ty".utf8)
+  }
+  wireTyping(key,n,n,Bytes(),coreOne(id),id)
+}
+partial fun wireLimbs(): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  ns.push(b"add256c")
+  ns.push(b"sub256b")
+  ns.push(b"mulAdd4x1")
+  ns.push(b"mul256")
+  ns.push(b"sqr256")
+  ns.push(b"addModPM256")
+  ns.push(b"subModPM256")
+  ns.push(b"halfModPM256")
+  ns.push(b"mulModPM256")
+  ns.push(b"sqrModPM256")
+  ns.push(b"sqrNModPM256")
+  ns
+}
+partial fun wireScalarNames(): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  ns.push(b"addCarry")
+  ns.push(b"subBorrow")
+  ns.push(b"byteSwap")
+  ns.push(b"select")
+  ns.push(b"ctz")
+  ns.push(b"clz")
+  ns.push(b"likely")
+  ns.push(b"unlikely")
+  ns.push(b"add256c")
+  ns.push(b"sub256b")
+  ns.push(b"mulAdd4x1")
+  ns.push(b"mul256")
+  ns.push(b"sqr256")
+  ns.push(b"addModPM256")
+  ns.push(b"subModPM256")
+  ns.push(b"halfModPM256")
+  ns.push(b"mulModPM256")
+  ns.push(b"sqrModPM256")
+  ns.push(b"sqrNModPM256")
+  ns.push(b"declassify")
+  ns.push(b"ctBool")
+  ns.push(b"ctSelect")
+  ns
+}
+partial fun wireVecNames(): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  ns.push(b"mulWideLo")
+  ns.push(b"mulWideHi")
+  ns.push(b"mulWideSLo")
+  ns.push(b"mulWideSHi")
+  ns.push(b"mlaWideSLo")
+  ns.push(b"mlaWideSHi")
+  ns.push(b"mulHiDbl")
+  ns.push(b"mulHiDblRound")
+  ns.push(b"mla")
+  ns.push(b"mls")
+  ns.push(b"mulLane")
+  ns.push(b"mlaLane")
+  ns.push(b"mlsLane")
+  ns.push(b"mulHiDblRoundLane")
+  ns.push(b"sar")
+  ns.push(b"shuffle2")
+  ns.push(b"eor3")
+  ns.push(b"rax1")
+  ns.push(b"xar")
+  ns.push(b"bcax")
+  ns.push(b"lookup16")
+  ns.push(b"lookup32")
+  ns.push(b"lookup64")
+  ns.push(b"tbl16")
+  ns.push(b"deinterleave3")
+  ns.push(b"interleave4")
+  ns.push(b"deinterleave4")
+  ns.push(b"interleave3")
+  ns.push(b"anyNonZero")
+  ns.push(b"allNonZero")
+  ns.push(b"orLanes")
+  ns.push(b"maxLane")
+  ns.push(b"minLane")
+  ns.push(b"laneMask")
+  ns.push(b"blend")
+  ns.push(b"min")
+  ns.push(b"max")
+  ns.push(b"minS")
+  ns.push(b"maxS")
+  ns.push(b"addSat")
+  ns.push(b"subSat")
+  ns.push(b"addSatS")
+  ns.push(b"subSatS")
+  ns.push(b"countBits")
+  ns.push(b"concat")
+  ns.push(b"lowHalf")
+  ns.push(b"highHalf")
+  ns.push(b"compressLanes")
+  ns.push(b"compressU16")
+  ns.push(b"compressU32")
+  ns.push(b"maskBits")
+  ns
+}
+partial fun wireMethods(): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  ns.push(b"eq")
+  ns.push(b"lt")
+  ns.push(b"ltS")
+  ns.push(b"lane")
+  ns.push(b"withLane")
+  ns.push(b"shuffle")
+  ns
+}
+partial fun wireResolve(): ResolveHooks {
+  var names = wireScalarNames()
+  names.truncate(names.len-3)
+  names.append(wireVecNames())
+  names.push(b"declassify")
+  names.push(b"ctBool")
+  names.push(b"ctSelect")
+  ResolveHooks(EvalPrims({ p -> p.name.share() }),names,wireMethods())
+}

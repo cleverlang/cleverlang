@@ -113,18 +113,7 @@ partial fun wireCheck(msg: String): Result<Bool,String> = if (msg == "") Ok(true
 partial fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool): Result<ElabOutput,String> {
   var w = passArena(a)
   var p = w.project(a,raw)
-  var norm = Buf<MpPair>()
-  for (i in 0u64 until p.instances.len) {
-    val x = p.instances[i].share()
-    norm.push(MpPair(x.name.share(),x.generic.share()))
-  }
-  var generic = p.share()
-  generic.funcs = p.generics.share()
-  p.generics = mpRecursionCheck(generic,norm)?
-  p = wireMono(p)?
-  val fs = mpRecursionCheck(p,Buf<MpPair>())?
-  p.funcs = fs
-  p = mpStringsErase(p)
+  p = wireFinishMono(p)?
   val boundary = wireBoundary(p)?
   val kernel = wireCheck(mpKernelCheck(p))?
   p = mpHintsEraseClaims(p)
@@ -200,4 +189,45 @@ partial fun wireBoundary(p: &MpProgram): Result<Bool,String> {
     }
   }
   Ok(true)
+}
+
+partial fun wireFinishMono(input: &MpProgram): Result<MpProgram,String> {
+  var p = input.share()
+  var norm = Buf<MpPair>()
+  for (i in 0u64 until p.instances.len) {
+    val x = p.instances[i].share()
+    norm.push(MpPair(x.name.share(),x.generic.share()))
+  }
+  var generic = p.share()
+  generic.funcs = p.generics.share()
+  p.generics = mpRecursionCheck(generic,norm)?
+  p = wireMono(p)?
+  val fs = mpRecursionCheck(p,Buf<MpPair>())?
+  p.funcs = fs
+  p = mpStringsErase(p)
+  Ok(p)
+}
+partial fun wireElab(raw: &ElabOutput): Result<ElabOutput,Bytes> {
+  var w = passArena(raw.arena)
+  val p = w.project(raw.arena,raw.program)
+  val res = wireFinishMono(p)
+  if (res is Err) { return Err(res.error.utf8) }
+  val out = res!!
+  var r = restoreArena(out.ir,w.prims,raw.arena.labels)
+  val core = r.restore(out,raw.program)
+  Ok(ElabOutput(core,raw.index.share(),r.a.share()))
+}
+partial fun wireCompileMono(a: &mut CoreArena,p: &Program): Result<Program,Bytes> {
+  var w = passArena(a)
+  val m = w.project(a,p)
+  val res = wireMono(m)
+  if (res is Err) { return Err(res.error.utf8) }
+  val out = res!!
+  var r = restoreArena(out.ir,w.prims,a.labels)
+  r.a.exprs = a.exprs.share()
+  r.a.stmts = a.stmts.share()
+  r.a.places = a.places.share()
+  val core = r.restore(out,p)
+  a = r.a.share()
+  Ok(core)
 }

@@ -1,0 +1,74 @@
+package cleverc
+
+import self.mirror.core.*
+
+partial fun wireVecResult(n: &String,k: &String,s: &String,types: Buf<U64>,ret: U64,first: U64,count: U64): Result<PrimTyping?,Bytes> {
+  var cs = Buf<Bool>()
+  for (i in 0u64 until types.len) { cs.push(i >= first && i < first+count) }
+  val key = "Clever.Prim.vec (Clever.VecPrim.$s)"
+  Ok(Some(PrimTyping(Prim(key.utf8,n.utf8,k.utf8,Bytes()),types,cs,ret)))
+}
+partial fun wireVector(ts: &mut TypePool,n: &String,form: PrimForm,xs: &Buf<PrimArgInfo>): Result<PrimTyping?,Bytes> {
+  if (form is PrimForm.VecStatic) {
+    val w = form.lane.bits()
+    val m = form.n
+    val t = ts.intern(Ty.Vec(form.lane,m))
+    val elt = ts.intern(Ty.Uint(form.lane))
+    val key = "${wireW(w)} $m"
+    if (n == "" && xs.len == m) { return wireVecResult(n,"cons","cons $key",wireRep(m,elt),t,0,0) }
+    if (n == "splat" && xs.len == 1) { return wireVecResult(n,n,"splat $key",coreOne(elt),t,0,0) }
+    if (n == "from" && xs.len == 1) {
+      val src = xs[0].ty ?: return Err(b"Vec.from needs a vector")
+      val from = ts.ts[src].share()
+      if (from is Ty.Vec && from.lane.bits()*from.n == w*m) {
+        return wireVecResult(n,"cast","cast ${wireW(from.lane.bits())} ${from.n} $key",coreOne(src),t,0,0)
+      }
+    }
+    return Err("invalid vector constructor `$n`".utf8)
+  }
+  if (xs.len == 0) { return Ok(null) }
+  val id = xs[0].ty ?: return Ok(null)
+  val v = ts.ts[id].share()
+  if (v !is Ty.Vec) { return Ok(null) }
+  val w = v.lane.bits()
+  val m = v.n
+  val ty = "${wireW(w)} $m"
+  val elt = ts.intern(Ty.Uint(v.lane))
+  val u = ts.intern(tyU64())
+  if (form is PrimForm.Method && !coreContains(wireMethods(),n.utf8)) { return Err("unknown vector method `$n`".utf8) }
+  if (n == "lane" || n == "withLane") {
+    val put = n == "withLane"
+    if (xs.len != (if (put) 3u64 else 2u64)) { return Err(b"wrong number of arguments for vector lane") }
+    val k = xs[1].constant ?: return Err(b"the lane index must be constant")
+    if (k >= m.toU128()) { return Err(b"the lane index is out of range") }
+    var args = corePair(id,u)
+    if (put) { args.push(elt) }
+    return wireVecResult(n,n,"$n $ty ${k.truncU64()}",args,if (put) id else elt,1,1)
+  }
+  var op = n.share()
+  if (n == "+%") { op = "add" }
+  if (n == "-%") { op = "sub" }
+  if (n == "*%") { op = "mul" }
+  if (n == "&") { op = "and" }
+  if (n == "|") { op = "or" }
+  if (n == "^") { op = "xor" }
+  if (n == "<<") { op = "shl" }
+  if (n == ">>") { op = "shr" }
+  if (n == "~" || n == "countBits") {
+    val tag = if (n == "~") "not" else "popcount"
+    return wireVecResult(n,tag,"$tag $ty",coreOne(id),id,0,0)
+  }
+  if (op == "shl" || op == "shr" || op == "rotl" || op == "rotr" || op == "sar") {
+    if (xs.len != 2) { return Err(b"a vector shift takes two arguments") }
+    val k = xs[1].constant ?: return Err(b"a vector shift amount must be constant")
+    if (k >= w.toU128()) { return Err(b"vector shift amount out of range") }
+    return wireVecResult(n,"shift","shift (Clever.VShift.$op) $ty ${k.truncU64()}",corePair(id,u),id,1,1)
+  }
+  if (op == "add" || op == "sub" || op == "mul" || op == "and" || op == "or" || op == "xor" ||
+      op == "eq" || op == "lt" || op == "ltS" || op == "mulHi" || op == "mulHiDbl" || op == "mulHiDblRound" ||
+      op == "min" || op == "max" || op == "minS" || op == "maxS" || op == "addSat" || op == "subSat" || op == "addSatS" || op == "subSatS") {
+    if (xs.len != 2 || (n == op && (op == "add" || op == "sub" || op == "mul" || op == "and" || op == "or" || op == "xor"))) { return Ok(null) }
+    return wireVecResult(n,"bin","bin (Clever.VBin.$op) $ty",corePair(id,id),id,0,0)
+  }
+  Ok(null)
+}
