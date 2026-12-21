@@ -51,9 +51,18 @@ partial fun meLocalOf(ir: &MpIR, f: &MpFunc): MeLocal {
   if (f.flags.isExtern || f.pres.len > 0 || f.decreasesList.len > 0) { s.flags[0] = true }
   s
 }
+partial fun meFirst(fs: &Buf<MpFunc>): Map<String, U64> {
+  var index = Map<String, U64>()
+  for (i in 0u64 until fs.len) {
+    val n = fs[i].name.share()
+    if ((index.get(n) ?: 0u64) == 0) { index.set(n, i + 1) }
+  }
+  index
+}
 // Both least fixed points have the same edges. Resolve the first occurrence
 // of each name once, then update all entries from the preceding round.
-partial fun mpEffectsInfer(p: &MpProgram): Buf<MeEffect> {
+partial fun mpEffectsInfer(p: &MpProgram): Buf<MeEffect> = meInfer(p, meFirst(p.funcs))
+partial fun meInfer(p: &MpProgram, index: &Map<String, U64>): Buf<MeEffect> {
   var cur = Buf<MeEffect>()
   var edges = Buf<Buf<U64>>()
   var first = Buf<U64>()
@@ -62,10 +71,10 @@ partial fun mpEffectsInfer(p: &MpProgram): Buf<MeEffect> {
     val l = meLocalOf(p.ir, f)
     val e = MpEff(f.flags.isPartial, f.flags.isSuspend, l.flags[0])
     cur.push(MeEffect(f.name.share(), e, l.flags[1] || mpStarts(f.name, "clv\$locked\$")))
-    first.push(mpFuncIdx(p.funcs, f.name) - 1)
+    first.push(index.get(f.name)!! - 1)
     var ks = Buf<U64>()
     for (j in 0u64 until l.calls.len) {
-      val k = mpFuncIdx(p.funcs, l.calls[j].name)
+      val k = index.get(l.calls[j].name) ?: 0u64
       if (k != 0) { ks.push(k - 1) }
     }
     edges.push(ks)
@@ -93,6 +102,7 @@ partial fun mpEffectsInfer(p: &MpProgram): Buf<MeEffect> {
 }
 partial fun meCheck(
   p: &MpProgram,
+  index: &Map<String, U64>,
   table: &Buf<MeEffect>,
   what: &String,
   pos: MpPos,
@@ -104,7 +114,7 @@ partial fun meCheck(
   meSum(p.ir, l, id)
   for (i in 0u64 until l.calls.len) {
     val a = l.calls[i].share()
-    val j = mpFuncIdx(p.funcs, a.name)
+    val j = index.get(a.name) ?: 0u64
     if (j != 0) {
       val e = table[j - 1].eff
       if (!isPartial && e.isPartial) { return mpError(
@@ -130,7 +140,7 @@ partial fun meCheck(
     ) }
     for (i in 0u64 until l.calls.len) {
       val a = l.calls[i].share()
-      val j = mpFuncIdx(p.funcs, a.name)
+      val j = index.get(a.name) ?: 0u64
       if (j != 0 && table[j - 1].shared) { return mpError(
         a.pos,
         "${what} cannot call `${a.name}`, which uses `Atomic` or `Locked` shared state (SPEC-v3 §10.12)"
@@ -140,33 +150,35 @@ partial fun meCheck(
   ""
 }
 partial fun mpEffectsRun(p: &MpProgram): Result<MpProgram, String> {
-  val table = mpEffectsInfer(p)
+  val index = meFirst(p.funcs)
+  val table = meInfer(p, index)
   var fs = Buf<MpFunc>()
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     if (f.flags.isPartial || !f.flags.isSuspend) {
       val what = if (f.flags.isPartial) f.name.share() else "fun ${f.name}"
-      val err = meCheck(p, table, what, f.pos, f.body, f.flags.isPartial, false)
+      val err = meCheck(p, index, table, what, f.pos, f.body, f.flags.isPartial, false)
       if (err != "") { return Err(err) }
     }
     for (j in 0u64 until f.pres.len) {
       val r = f.pres[j].share()
       val err =
-        meCheck(p, table, "the `requires` clause of ${f.name}", r.pos, r.clause, false, true)
+        meCheck(p, index, table, "the `requires` clause of ${f.name}", r.pos, r.clause, false, true)
       if (err != "") { return Err(err) }
     }
     for (j in 0u64 until f.posts.len) {
       val r = f.posts[j].share()
-      val err = meCheck(p, table, "the `ensures` clause of ${f.name}", r.pos, r.claim, false, true)
+      val err =
+        meCheck(p, index, table, "the `ensures` clause of ${f.name}", r.pos, r.claim, false, true)
       if (err != "") { return Err(err) }
     }
     for (j in 0u64 until f.loopInvs.len) {
       val r = f.loopInvs[j].share()
       val err =
-        meCheck(p, table, "the `invariant` clause in ${f.name}", r.pos, r.claim, false, true)
+        meCheck(p, index, table, "the `invariant` clause in ${f.name}", r.pos, r.claim, false, true)
       if (err != "") { return Err(err) }
     }
-    val eff = table[mpFuncIdx(p.funcs, f.name) - 1].eff
+    val eff = table[index.get(f.name)!! - 1].eff
     fs.push(MpFunc(
       f.pos,
       f.name.share(),
@@ -190,13 +202,13 @@ partial fun mpEffectsRun(p: &MpProgram): Result<MpProgram, String> {
   }
   for (i in 0u64 until p.laws.len) {
     val l = p.laws[i].share()
-    val err = meCheck(p, table, "law ${l.name}", l.pos, l.claim, false, true)
+    val err = meCheck(p, index, table, "law ${l.name}", l.pos, l.claim, false, true)
     if (err != "") { return Err(err) }
   }
   for (i in 0u64 until p.ctFuncs.len) {
     val a = p.ctFuncs[i].share()
     val err =
-      meCheck(p, table, "the initializer of const ${a.name}", a.f.pos, a.f.body, false, true)
+      meCheck(p, index, table, "the initializer of const ${a.name}", a.f.pos, a.f.body, false, true)
     if (err != "") { return Err(err) }
   }
   Ok(MpProgram(
