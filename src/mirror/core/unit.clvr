@@ -212,3 +212,58 @@ partial fun mirrorResolveCheck(): Bool {
   false
 }
 export partial fun mirrorResolveChecks(): Bool = mirrorResolveCheck()
+
+// Only the neighboring passes use identity adapters. The syntax and Core arenas
+// and all elaboration, signature inference, constant evaluation and indexing are real.
+partial fun unitProgramHooks(): ProgramHooks {
+  val passes = SyntaxPasses(
+    { sx, p -> Ok(p) },{ sx, p -> Ok(p) },{ sx, p -> Ok(p) },{ sx, p -> Ok(p) },
+    { sx, p -> Ok(Desugared(p,Buf<TraitInfo>(),Buf<ImplInfo>())) })
+  ProgramHooks(passes,unitResolveHooks(),Buf<Bytes>())
+}
+partial fun mirrorProgramCheck(): Bool {
+  val p = Pos(1u64,1u64)
+  val q = Pos(2u64,1u64)
+  var sx = syntaxArena()
+  val word = sx.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val opt = sx.addType(SyntaxTypeExpr.Optional(q,word))
+  val init = sx.addExpr(SyntaxExpr.IntLit(p,42u128,null))
+  val ident = sx.addExpr(SyntaxExpr.Ident(q,b"answer"))
+  val first = sx.addExpr(SyntaxExpr.IntLit(Pos(3u64,2u64),1u128,null))
+  val second = sx.addExpr(SyntaxExpr.IntLit(Pos(3u64,5u64),2u128,Some(IntSuffix.U32)))
+  val array = sx.addExpr(SyntaxExpr.ArrayLit(Pos(3u64,1u64),corePair(first,second)))
+  var ds = Buf<SyntaxDecl>()
+  ds.push(funcDecl(0u64,syntaxFunc(q,b"readAnswer",Buf<SyntaxParam>(),Some(opt),SyntaxFunBody.Expr(ident))))
+  ds.push(SyntaxDecl(1u64,p,b"answer",DeclKind.Const,false,Buf<SyntaxParam>(),null,false,
+    Buf<PosName>(),Buf<SyntaxField>(),Buf<SyntaxVariant>(),null,0u64,false,false,
+    DeclExtra.Const(ConstDecl(p,b"answer",word,init))))
+  ds.push(funcDecl(2u64,syntaxFunc(Pos(3u64,1u64),b"makeArray",Buf<SyntaxParam>(),null,SyntaxFunBody.Expr(array))))
+  val prog = SyntaxProgram(ds,Buf<PosAlias>(),Buf<PosAlias>())
+  val h = unitProgramHooks()
+  val out = elabProgramWith(sx,prog,true,null,Platform(b"linux",b"x86_64"),h)
+  if (out is Ok) {
+    val res = out.value.share()
+    val a = res.arena.share()
+    val fs = res.program.funcs.share()
+    if (res.program.consts.len != 1u64 || fs.len != 2u64 || !coreEq(fs[0].name,b"readAnswer")) { return false }
+    val v = res.program.consts[0].value
+    if (!coreEq(a.types.renderValue(a.values,v),b"42")) { return false }
+    val read = fs[0].body
+    if (read == null) { return false }
+    val e = a.exprs[read].share()
+    if (e is Expr.Construct) {
+      if (e.variant != 1u64 || e.args.len != 1u64 || !(a.exprs[e.args[0]].share() is Expr.Const)) { return false }
+    } else { return false }
+    val t = a.types.ts[fs[1].ret].share()
+    if (t is Ty.Array) {
+      if (t.len != 2u64 || !coreEq(a.types.render(t.elem),b"U32")) { return false }
+    } else { return false }
+    val ix = indexAt(res.index,q)
+    if (ix.len != 2u64 || !coreEq(ix[1].what,b"const")) { return false }
+    val len = res.index.len
+    if (len < 3u64) { return false }
+    return res.index[len-3u64].pos == Pos(3u64,5u64) && res.index[len-2u64].pos == Pos(3u64,2u64)
+  }
+  false
+}
+export partial fun mirrorProgramChecks(): Bool = mirrorProgramCheck()
