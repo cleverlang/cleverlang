@@ -1,0 +1,119 @@
+package cleverc
+
+// Elab.lean 7135–7183 and 8973–8992.
+fun namedArgs(args: &Buf<SyntaxArg>): Bool {
+  for (i in 0u64 until args.len) {
+    val name = args[i].name.share()
+    if (name != null) { return true }
+  }
+  false
+}
+partial fun ElabContext.elabBuiltinCons(&mut this,h: &ResolveHooks,p: Pos,f: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  if (args.len != 1u64) { return Err(p.errorAt(coreEnclose(b"`",f,b"` takes one argument"))) }
+  val a = args[0].share()
+  if (namedArgs(args)) { return Err(a.pos.errorAt(coreEnclose(b"`",f,b"` takes a positional argument"))) }
+  if (exp != null) {
+    val t = this.a.types.ts[exp].share()
+    val inner = t.optionArg()
+    val pair = t.resultArgs()
+    if (inner != null) {
+      if (coreEq(f,b"Some")) {
+        val x = this.elabExpr(h,a.value,Some(inner))?
+        return Ok(this.a.addExpr(Expr.Construct(exp,1u64,coreOne(x))))
+      }
+    }
+    if (pair != null) {
+      if (coreEq(f,b"Ok") || coreEq(f,b"Err")) {
+        val ok = coreEq(f,b"Ok")
+        val x = this.elabExpr(h,a.value,Some(if (ok) pair.first else pair.second))?
+        return Ok(this.a.addExpr(Expr.Construct(exp,if (ok) 0u64 else 1u64,coreOne(x))))
+      }
+    }
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found `"),f,b"(..)`")))
+  }
+  if (coreEq(f,b"Some")) {
+    val x = this.elabExpr(h,a.value,null)?
+    val u = this.a.exprs[x].typeId()
+    if (this.a.types.ts[u].isUnit() && this.a.divE(x)) { return Ok(x) }
+    val err = checkPayload(a.pos,this.a.types.ts[u])
+    if (err != null) { return Err(err) }
+    val t = this.a.types.intern(tyOption(u))
+    return Ok(this.a.addExpr(Expr.Construct(t,1u64,coreOne(x))))
+  }
+  if (coreEq(f,b"Ok") || coreEq(f,b"Err")) {
+    return Err(p.errorAt(coreEnclose(b"cannot infer the type of `",f,b"(..)`: it needs an expected Result<T, E> (annotate the binding or the return type)")))
+  }
+  Err(p.errorAt(coreCat(b"internal error: ",f)))
+}
+partial fun TypePool.mulHint(&mut this,p: Pos,op: Intrinsic,exp: U64?): Result<U64?,Bytes> {
+  if (exp == null) { return Ok(null) }
+  val t = this.ts[exp].share()
+  if (op != Intrinsic.MulWide) { return Ok(if (t.isVec()) null else Some(exp)) }
+  if (t is Ty.Uint) {
+    val w = widthHalf(t.w)
+    if (w == null) { return Err(p.errorAt(b"type mismatch: `mulWide` cannot produce U8")) }
+    return Ok(Some(this.intern(Ty.Uint(w))))
+  }
+  if (t is Ty.Sint) {
+    val w = widthHalf(t.w)
+    if (w == null) { return Err(p.errorAt(b"type mismatch: `mulWide` cannot produce I8")) }
+    return Ok(Some(this.intern(Ty.Sint(w))))
+  }
+  Err(p.errorAt(coreEnclose(b"type mismatch: expected ",this.render(exp),b", found the result of `mulWide`")))
+}
+partial fun ElabContext.elabIntrinsic(&mut this,h: &ResolveHooks,p: Pos,op: Intrinsic,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val n = op.name()
+  if (namedArgs(args)) { return Err(p.errorAt(coreEnclose(b"`",n,b"` takes positional arguments"))) }
+  if (op == Intrinsic.Uabs) {
+    if (args.len != 1u64) { return Err(p.errorAt(coreCat(b"`uabs` takes 1 argument, got ",coreNat(args.len)))) }
+    val a = this.elabExpr(h,args[0].value,null)?
+    val t = this.a.exprs[a].typeId()
+    val ty = this.a.types.ts[t].share()
+    if (ty is Ty.Sint) {
+      val rt = this.a.types.intern(Ty.Uint(ty.w))
+      val ok = this.expect(p,exp,rt)?
+      return Ok(this.a.addExpr(Expr.Intrinsic(rt,op,coreOne(a))))
+    }
+    return Err(p.errorAt(coreCat(b"`uabs` needs a signed integer, found ",this.a.types.render(t))))
+  }
+  if (args.len != 2u64) { return Err(p.errorAt(coreCat(coreEnclose(b"`",n,b"` takes 2 arguments, got "),coreNat(args.len)))) }
+  val a = args[0].value
+  val b = args[1].value
+  val mixed = h.primMixed
+  if (op == Intrinsic.MulHi || op == Intrinsic.MulWide) {
+    val hint = this.a.types.mulHint(p,op,exp)?
+    val pair = this.elabPair(h,a,b,hint)?
+    val x = pair.first
+    val y = pair.second
+    if (this.a.untypedDiv(x) && this.a.untypedDiv(y)) { return Ok(x) }
+    val t = this.a.exprs[x].typeId()
+    val ty = this.a.types.ts[t].share()
+    if (ty.isVec() || this.a.types.ts[this.a.exprs[y].typeId()].isVec()) { return mixed(this,p,n,corePair(x,y),null,exp) }
+    val hi = op == Intrinsic.MulHi
+    if (ty is Ty.Sint) {
+      val w = ty.w.doubleWidth()
+      if (w == null) { return Err(p.errorAt(coreEnclose(b"`",n,b"` is not supported on I128"))) }
+      val rt = if (hi) t else this.a.types.intern(Ty.Sint(w))
+      val ok = this.expect(p,exp,rt)?
+      val signed = if (hi) Intrinsic.SmulHi else Intrinsic.SmulWide
+      return Ok(this.a.addExpr(Expr.Intrinsic(rt,signed,corePair(x,y))))
+    }
+    val w = ty.width()
+    if (w == null) { return Err(p.errorAt(coreCat(coreEnclose(b"`",n,b"` needs integers, found "),this.a.types.render(t)))) }
+    val w2 = w.doubleWidth()
+    if (w2 == null) { return Err(p.errorAt(coreEnclose(b"`",n,b"` is not supported on U128"))) }
+    val rt = if (hi) t else this.a.types.intern(Ty.Uint(w2))
+    val ok = this.expect(p,exp,rt)?
+    return Ok(this.a.addExpr(Expr.Intrinsic(rt,op,corePair(x,y))))
+  }
+  if (op == Intrinsic.Rotl || op == Intrinsic.Rotr) {
+    val x = this.elabExpr(h,a,exp)?
+    if (this.a.untypedDiv(x)) { val ignored = this.elabExpr(h,b,null)?; return Ok(x) }
+    val t = this.a.exprs[x].typeId()
+    if (this.a.types.ts[t].isVec()) { return mixed(this,p,n,coreOne(x),Some(b),exp) }
+    if (!this.a.types.ts[t].isUInt()) { return Err(p.errorAt(coreCat(coreEnclose(b"`",n,b"` needs an unsigned integer, found "),this.a.types.render(t)))) }
+    val k = this.elabAmount(h,b,t)?
+    return Ok(this.a.addExpr(Expr.Intrinsic(t,op,corePair(x,k))))
+  }
+  Err(p.errorAt(coreEnclose(b"internal: `",n,b"` by name")))
+}
