@@ -1,0 +1,183 @@
+package cleverc
+
+// Elab.lean 3707–3815, 5593–5609 and 9003–9009.
+partial fun ElabContext.expect(&this,p: Pos,exp: U64?,t: U64): Result<Bool,Bytes> {
+  val err = this.a.types.expectTy(p,exp,t)
+  if (err != null) { return Err(err) }
+  Ok(true)
+}
+partial fun ElabContext.elabFloatLit(&mut this,h: &ResolveHooks,p: Pos,m: U128,e: I64,bits: U64?,exp: U64?): Result<U64,Bytes> {
+  var t = 0u64
+  if (bits != null) {
+    val w = if (bits == 32u64) Width.W32 else Width.W64
+    t = this.a.types.intern(Ty.Float(w,false))
+    val ok = this.expect(p,exp,t)?
+  } else if (exp != null) {
+    if (!(this.a.types.ts[exp].share() is Ty.Float)) {
+      return Err(p.errorAt(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found a float literal")))
+    }
+    t = exp
+  } else {
+    if (this.s.script == null) {
+      return Err(p.errorAt(b"cannot infer the type of a float literal; add a suffix (`f32` or `f64`) or a type annotation"))
+    }
+    t = this.a.types.intern(Ty.Float(Width.W64,false))
+  }
+  val err = this.s.checkNoConsensus(p,b"a float literal")
+  if (err != null) { return Err(err) }
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Float) {
+    val decimal = h.floatDecimal
+    val plain = this.a.types.intern(Ty.Float(ty.w,false))
+    val l = this.a.addExpr(Expr.Lit(plain,decimal(floatFmt(ty.w),m,e)))
+    if (ty.fast) {
+      val relabel = h.relabel
+      return Ok(this.a.addExpr(Expr.Prim(t,relabel(ty.w),coreOne(l))))
+    }
+    return Ok(l)
+  }
+  Err(p.errorAt(b"internal: float literal type"))
+}
+partial fun ElabContext.elabNull(&mut this,p: Pos,what: &Bytes,exp: U64?): Result<U64,Bytes> {
+  if (exp == null) { return Err(p.errorAt(coreEnclose(b"cannot infer the type of `",what,b"`: it needs an expected optional type T? (annotate the binding, or compare it with a value)"))) }
+  if (this.a.types.ts[exp].optionArg() != null) { return Ok(this.a.addExpr(Expr.Construct(exp,0u64,Buf<U64>()))) }
+  Err(p.errorAt(coreEnclose(coreEnclose(b"type mismatch: expected ",this.a.types.render(exp),b", found `"),what,b"`")))
+}
+partial fun ElabContext.elabFnRef(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,t: U64,ft: &FnType): Result<U64,Bytes> {
+  if (this.sx.isTemplate(funcDecl(0u64,d.share())) || d.tparams.len != 0u64 || d.isSuspend ||
+      d.isExtern || d.isKernel || d.isComptime) { return Err(p.errorAt(coreEnclose(b"`",d.name,b"` cannot be stored as a function value: only a plain function (not a template, generic, `suspend`, `extern`, `kernel` or `comptime` one) can (SPEC-v3 §3.5 P6)"))) }
+  val sg = this.getSig(h,p,d)?
+  var have = Buf<ModeTy>()
+  for (i in 0u64 until sg.params.len) { have.push(ModeTy(sg.params[i].mode,sg.params[i].ty)) }
+  if (!sameModes(have,ft.params) || sg.ret != ft.ret) {
+    val actual = this.a.types.fnTyStr(have,sg.ret,false,false)
+    val expected = this.a.types.fnTyStr(ft.params,ft.ret,false,false)
+    return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"type mismatch: `",d.name,b"` is a function "),actual,b", expected "),expected)))
+  }
+  var k = 0u64
+  var found = false
+  for (i in 0u64 until this.s.fnArms.len) {
+    val arm = this.s.fnArms[i].share()
+    if (coreEq(arm.name,ft.name)) {
+      if (coreEq(arm.base,d.name) && arm.args.len == 0u64) { found = true; break }
+      k = k+1u64
+    }
+  }
+  if (!found) { k = this.s.fnAddArm(ft.name,d.name.share(),Buf<U64>()) }
+  this.s.f.calls.push(NamePos(d.name.share(),p))
+  Ok(this.a.addExpr(Expr.Construct(t,k,Buf<U64>())))
+}
+fun FState.lookupRo(&this,n: &Bytes): Const? {
+  for (i in 0u64 until this.roLocals.len) {
+    if (coreEq(this.roLocals[i].name,n)) { return Some(this.roLocals[i].c.share()) }
+  }
+  null
+}
+fun FState.lookupFnParam(&this,n: &Bytes): FnBind? {
+  for (i in 0u64 until this.fnParams.len) {
+    if (coreEq(this.fnParams[i].name,n)) { return Some(this.fnParams[i].binding.share()) }
+  }
+  null
+}
+fun St.recordLocal(&mut this,p: Pos,l: &Local) {
+  this.recordIx(IndexEntry(p,null,Some(l.pos),b"local",displayName(l.uname),l.kind.tag()))
+}
+partial fun ElabContext.elabFieldRecv(&mut this,h: &ResolveHooks,id: U64): Result<U64,Bytes> {
+  val r = this.sx.exprs[id].share()
+  if (r is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(r.pos,r.name)
+    if (l != null) {
+      if (this.heapRecE(h,l.ty)? || this.heapEnumE(h,l.ty)?) {
+        this.s.recordLocal(r.pos,l)
+        return Ok(this.a.addExpr(Expr.Var(l.ty,l.uname.share(),l.mode())))
+      }
+    }
+  }
+  if (r is SyntaxExpr.Field) {
+    this.s.fieldRecv = true
+    val e = this.elabExpr(h,id,null)?
+    this.s.fieldRecv = false
+    return Ok(e)
+  }
+  this.elabExpr(h,id,null)
+}
+partial fun ElabContext.elabIdent(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,exp: U64?): Result<U64,Bytes> {
+  val l = this.s.lookupLocalAt(p,n)
+  if (l != null) {
+    val c = this.s.f.lookupRo(l.uname)
+    if (c != null) {
+      this.s.recordIx(IndexEntry(p,null,Some(c.pos),b"const",corePart(n,0u64,n.len),b""))
+      val ok = this.expect(p,exp,c.ty)?
+      return Ok(c.init)
+    }
+    val disp = displayName(l.uname)
+    this.s.recordLocal(p,l)
+    if (this.a.types.ts[l.ty].isSlice()) { return Err(p.errorAt(sliceMsg())) }
+    if (this.heapTyE(h,l.ty)?) {
+      if (l.mode() != BorrowMode.Own) { return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot move `",disp,b"` out of a borrowed parameter; write `"),disp,b".share()` for a second reference"))) }
+      if (this.s.f.ctx == Ctxt.Contract) { return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"a contract clause cannot move `",disp,b"`; read it (`"),disp,b".len`, `"),disp,b"[i]`) instead"))) }
+    }
+    val narrow = this.s.f.lookupNarrow(l.uname)
+    val inner = this.a.types.ts[l.ty].optionArg()
+    if (narrow != null) {
+      val v = narrow
+      if (inner != null) {
+        if (v is Narrow.Unwrapped && exp != Some(l.ty)) {
+          val ok = this.expect(p,exp,inner)?
+          val x = this.a.addExpr(Expr.Var(l.ty,l.uname.share(),l.mode()))
+          return Ok(this.a.addExpr(Expr.VariantField(inner,x,1u64,0u64)))
+        }
+        if (v is Narrow.Blocked && exp == Some(inner)) { return Err(p.errorAt(coreEnclose(b"smart cast impossible: ",disp,b" is mutable; bind it with val first"))) }
+      }
+    }
+    val ok = this.expect(p,exp,l.ty)?
+    if (this.a.types.isHeap(l.ty) && l.mode() == BorrowMode.Own) {
+      val si = this.s.script
+      if (si != null) {
+        val later = h.usedLater
+        if (later(si,n,l.pos,p)) {
+          this.s.recordIx(IndexEntry(p,null,null,b"share",corePart(n,0u64,n.len),b""))
+          val pl = this.a.addPlace(Place.Var(l.ty,l.uname.share(),l.mode()))
+          return Ok(this.a.addExpr(Expr.SliceOp(l.ty,p,SliceOp.BufShare,coreOne(pl),Buf<U64>(),false)))
+        }
+      }
+    }
+    return Ok(this.a.addExpr(Expr.Var(l.ty,l.uname.share(),l.mode())))
+  }
+  val alias = aliasLookup(this.s.aliasSrc,p,n)
+  val param = this.s.f.lookupFnParam(n)
+  if (alias == null && param != null) { return Err(p.errorAt(coreEnclose(b"`",n,b"` is a function parameter: a function-typed value is second class, it can be called or passed on to a template, not stored, returned or used as a value (SPEC-v3 §3.5)"))) }
+  if (coreContains(this.s.f.poisoned,n)) { return Err(b"\x1fpoisoned") }
+  val field = this.elabThisField(h,p,n,exp)?
+  if (field != null) { return Ok(field) }
+  val k = this.s.findDecl(n)
+  if (k != null) {
+    val decl = this.s.decls[k].share()
+    val extra = decl.extra.share()
+    if (extra is DeclExtra.Const) {
+      val c = this.getConst(h,p,n)?
+      this.s.recordIx(IndexEntry(p,null,Some(extra.d.pos),b"const",corePart(n,0u64,n.len),b""))
+      val ok = this.expect(p,exp,c.ty)?
+      if (this.a.types.roConstTy(c.ty)) { return Ok(c.init) }
+      return Ok(this.a.addExpr(Expr.Const(c.ty,corePart(n,0u64,n.len))))
+    }
+    if (extra is DeclExtra.Func) {
+      if (exp != null) {
+        val ft = this.s.fnSig(this.a.types.ts[exp])
+        if (ft != null) { return this.elabFnRef(h,p,extra.d,exp,ft) }
+      }
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"function `",n,b"` cannot be used as a value; call it: `"),n,b"(...)`, or store it where a function type is expected (`val f: (..) -> R = "),n,b"`)")))
+    }
+    if (decl.kind == DeclKind.Data) { return Err(p.errorAt(coreEnclose(coreEnclose(b"record type `",n,b"` cannot be used as a value; construct it: `"),n,b"(...)`"))) }
+    if (decl.kind == DeclKind.Law) { return Err(p.errorAt(coreEnclose(b"law `",n,b"` cannot be used as a value"))) }
+    return Err(p.errorAt(coreEnclose(b"`",n,b"` cannot be used as a value")))
+  }
+  if (coreEq(n,b"None")) { return this.elabNull(p,b"None",exp) }
+  if (coreEq(n,b"result")) {
+    if (this.s.f.inEnsures) { return Err(p.errorAt(b"`result` has no value here: the function returns Unit or a tuple (use `result.0`, `result.1`, ...)")) }
+    return Err(p.errorAt(b"`result` is only available inside `ensures`"))
+  }
+  val msg = this.s.hiddenErr(p,n)
+  if (msg != null) { return Err(p.errorAt(msg)) }
+  Err(p.errorAt(withHelp(coreEnclose(b"unknown name `",n,b"`"),this.s.nameHelp(n))))
+}
