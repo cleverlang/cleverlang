@@ -272,3 +272,65 @@ partial fun mirrorProgramCheck(): Bool {
   false
 }
 export partial fun mirrorProgramChecks(): Bool = mirrorProgramCheck()
+
+partial fun mirrorBlockCheck(): Bool {
+  val p = Pos(1u64,1u64)
+  var sx = syntaxArena()
+  val u = sx.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val zero = sx.addExpr(SyntaxExpr.IntLit(p,0u128,null))
+  val one = sx.addExpr(SyntaxExpr.IntLit(p,1u128,null))
+  val four = sx.addExpr(SyntaxExpr.IntLit(p,4u128,null))
+  val i = sx.addExpr(SyntaxExpr.Ident(p,b"i"))
+  val x = sx.addExpr(SyntaxExpr.Ident(p,b"x"))
+  val rhs = sx.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Add,i,one))
+  sx.lvalues.push(SyntaxLValue.Var(p,b"x"))
+  val add = sx.addStmt(SyntaxStmt.Assign(p,0u64,Some(SyntaxBinOp.Add),rhs))
+  var body = Buf<U64>()
+  body.push(sx.addStmt(SyntaxStmt.VarDecl(p,b"x",Some(u),zero)))
+  body.push(sx.addStmt(SyntaxStmt.ForRange(p,b"i",null,zero,four,coreOne(add))))
+  body.push(sx.addStmt(SyntaxStmt.Ret(p,Some(x))))
+  body.push(sx.addStmt(SyntaxStmt.ValDecl(p,b"dead",Some(u),zero)))
+  val fn = syntaxFunc(p,b"sum",Buf<SyntaxParam>(),Some(u),SyntaxFunBody.Block(p,body))
+  var ds = Buf<SyntaxDecl>()
+  ds.push(funcDecl(0u64,fn))
+  val h = unitProgramHooks()
+  val prog = SyntaxProgram(ds,Buf<PosAlias>(),Buf<PosAlias>())
+  val out = elabProgramWith(sx,prog,true,null,Platform(b"linux",b"x86_64"),h)
+  if (out is Ok) {
+    val res = out.value.share()
+    var a = res.arena.share()
+    val id = res.program.funcs[0].body
+    if (id == null) { return false }
+    val e = a.exprs[id].share()
+    if (e is Expr.Block) {
+      if (e.stmts.len != 3u64 || !(a.exprs[e.result].share() is Expr.Unreachable)) { return false }
+    } else { return false }
+    var sawDead = false
+    for (j in 0u64 until res.index.len) { if (coreEq(res.index[j].name,b"dead")) { sawDead = true } }
+    if (!sawDead) { return false }
+    val r = a.runFunction(res.program,b"sum",Buf<U64>(),EVAL_MAX_STEPS,h.resolve.prims.share())
+    if (r is Ok) { return coreEq(a.types.renderValue(a.values,r.value.result),b"10") }
+  }
+  false
+}
+partial fun mirrorRecoveryCheck(): Bool {
+  val p = Pos(1u64,1u64)
+  var sx = syntaxArena()
+  val missing = sx.addExpr(SyntaxExpr.Ident(p,b"absent"))
+  val x = sx.addExpr(SyntaxExpr.Ident(p,b"x"))
+  val key = sx.addStmt(SyntaxStmt.ValDecl(p,b"x",null,missing))
+  val use = sx.addStmt(SyntaxStmt.Expr(p,x))
+  val end = sx.addStmt(SyntaxStmt.Brk(Pos(4u64,1u64)))
+  var ss = corePair(key,use)
+  ss.push(end)
+  var ctx = ElabContext(initSt(Buf<SyntaxDecl>(),Platform(b"linux",b"x86_64")),coreArena(),sx)
+  val h = unitResolveHooks()
+  val r = ctx.elabStmtListE(h,ss,false)
+  if (r is Ok) {
+    val errors = r.value.errors.share()
+    return errors.len == 2u64 && coreFindText(errors[0],b"unknown name `absent`") &&
+      coreFindText(errors[1],b"`break` outside a loop") && coreContains(ctx.s.f.poisoned,b"x")
+  }
+  false
+}
+export partial fun mirrorBlockChecks(): Bool = mirrorBlockCheck() && mirrorRecoveryCheck()
