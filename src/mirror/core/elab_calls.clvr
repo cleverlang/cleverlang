@@ -214,3 +214,118 @@ partial fun St.withOverlapChecks(&mut this,a: &mut CoreArena,ret: U64,pos: Pos,c
   val call = a.addExpr(Expr.Call(ret,pos,callee,out))
   a.addExpr(Expr.Block(ret,ss,call))
 }
+
+fun coreHasIndex(xs: &Buf<U64>,k: U64): Bool {
+  for (i in 0u64 until xs.len) { if (xs[i] == k) { return true } }
+  false
+}
+fun coreJoin(xs: &Buf<Bytes>,sep: &Bytes): Bytes {
+  var r = Bytes()
+  for (i in 0u64 until xs.len) {
+    if (i != 0u64) { r.append(sep) }
+    r.append(xs[i])
+  }
+  r
+}
+fun parameterHelp(names: &Buf<Bytes>): Bytes = coreEnclose(b"the parameters are (",coreJoin(names,b", "),b")")
+fun matchArgs(p: Pos,what: &Bytes,names: &Buf<Bytes>,args: &Buf<SyntaxArg>,
+    optional: &Buf<Bool>,lastIsFn: Bool): Result<Buf<U64>,Bytes> {
+  var out = Buf<U64>()
+  var seenNamed = false
+  for (i in 0u64 until args.len) {
+    val pos = args[i].pos
+    if (args[i].trailing && lastIsFn && names.len != 0u64) {
+      val last = names.len-1u64
+      if (coreHasIndex(out,last)) { return Err(pos.errorAt(coreEnclose(coreEnclose(b"argument `",names[last],b"` of "),what,b" is given twice"))) }
+      out.push(last)
+    } else {
+      val n = args[i].name.share()
+      if (n == null) {
+        if (seenNamed) { return Err(pos.errorAt(b"positional arguments must come before named arguments")) }
+        if (i >= names.len) {
+          val msg = coreCat(coreEnclose(b"too many arguments for ",what,b": expected "),coreNat(names.len))
+          return Err(pos.errorAt(withHelp(msg,Some(parameterHelp(names)))))
+        }
+        out.push(i)
+      } else {
+        seenNamed = true
+        var k = names.len
+        for (j in 0u64 until names.len) { if (coreEq(names[j],n)) { k = j; break } }
+        if (k == names.len) {
+          val h = didYouMean(n,names) ?: parameterHelp(names)
+          return Err(pos.errorAt(withHelp(coreCat(coreEnclose(what,b" has no parameter or field named `",n),b"`"),Some(h))))
+        }
+        if (coreHasIndex(out,k)) { return Err(pos.errorAt(coreEnclose(coreEnclose(b"argument `",n,b"` of "),what,b" is given twice"))) }
+        out.push(k)
+      }
+    }
+  }
+  var missing = Buf<Bytes>()
+  for (i in 0u64 until names.len) {
+    if (!coreHasIndex(out,i) && !(i < optional.len && optional[i])) {
+      missing.push(coreEnclose(b"`",names[i],b"`"))
+    }
+  }
+  if (missing.len != 0u64) {
+    val msg = coreCat(coreEnclose(b"missing argument(s) for ",what,b": "),coreJoin(missing,b", "))
+    return Err(p.errorAt(withHelp(msg,Some(parameterHelp(names)))))
+  }
+  Ok(out)
+}
+fun identsOfText(t: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var start = 0u64
+  for (i in 0u64 until t.len) {
+    val b = t[i]
+    if (!((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8)) {
+      if (start < i) { out.push(corePart(t,start,i)) }
+      start = i+1u64
+    }
+  }
+  if (start < t.len) { out.push(corePart(t,start,t.len)) }
+  out
+}
+partial fun TypePool.tyHead(&this,id: U64): Bytes? {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Record -> Some(t.name.share())
+    is Ty.Adt -> Some(t.name.share())
+    is Ty.Uint -> Some(t.w.typeName())
+    is Ty.Sint -> Some(t.w.sTypeName())
+    is Ty.Float -> Some(this.render(id))
+    is Ty.Bool -> Some(b"Bool")
+    is Ty.Array -> Some(b"Array")
+    is Ty.Buf -> Some(if (this.ts[t.elem].width() == Some(Width.W8)) b"Bytes" else b"Buf")
+    is Ty.Str -> Some(b"String")
+    else -> null
+  }
+}
+fun builtinMethod(h: &Bytes,m: &Bytes,prims: &Buf<Bytes>): Bool {
+  val ty = builtinTy(h)
+  if (ty != null) {
+    if (ty.isInt()) {
+      val c = convTarget(m)
+      return c != null || coreContains(prims,m) || coreEq(m,b"toF32") || coreEq(m,b"toF64")
+    }
+  }
+  if (coreEq(h,b"F32") || coreEq(h,b"F64")) {
+    val c = convTarget(m)
+    if (c != null) { return true }
+    return coreEq(m,b"toF32") || coreEq(m,b"toF64") || coreEq(m,b"toBits") || coreEq(m,b"sqrt") || coreEq(m,b"abs") || coreEq(m,b"fma") || coreEq(m,b"fast")
+  }
+  if (coreEq(h,b"FastF32")) {
+    return coreEq(m,b"sqrt") || coreEq(m,b"rsqrt") || coreEq(m,b"abs") || coreEq(m,b"fma") || coreEq(m,b"exact")
+  }
+  if (coreEq(h,b"Array") || coreEq(h,b"Bytes") || coreEq(h,b"Buf")) {
+    if (sliceLoadStore(m) != null || corePrefix(m,b"push")) { return true }
+    if (!coreEq(h,b"Array") && (coreEq(m,b"swap") || coreEq(m,b"makeUnique"))) { return true }
+    return coreEq(m,b"len") || coreEq(m,b"sub") || coreEq(m,b"records") || coreEq(m,b"copyFrom") || coreEq(m,b"fill") || coreEq(m,b"toBuf") || coreEq(m,b"share") || coreEq(m,b"push") || coreEq(m,b"append") || coreEq(m,b"clear") || coreEq(m,b"resize") || coreEq(m,b"resizeUninit") || coreEq(m,b"truncate") || coreEq(m,b"get")
+  }
+  if (coreEq(h,b"Option") || coreEq(h,b"Result")) {
+    return coreEq(m,b"isSome") || coreEq(m,b"isNull") || coreEq(m,b"isOk") || coreEq(m,b"isErr") || coreEq(m,b"ok") || coreEq(m,b"unwrapOr")
+  }
+  if (coreEq(h,b"String")) {
+    return coreEq(m,b"len") || coreEq(m,b"utf8") || coreEq(m,b"share") || coreEq(m,b"compareTo") || coreEq(m,b"codepoints")
+  }
+  false
+}
