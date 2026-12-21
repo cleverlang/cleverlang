@@ -325,3 +325,368 @@ partial fun ltoLinkFlags(osx: Bool, lld: Bool): Buf<String>? {
   xs.push("-fuse-ld=lld")
   xs
 }
+
+// Platform services and compiler stages live outside Pkg.Build. A driver
+// retains the intermediate Core, Flow, pending checks and emitted C modules.
+// pool returns results in input order and runs at most jobs processes at once.
+data CrossTarget(val platform: String, val cc: String, val id: String, val compileFlags: Buf<String>,
+  val linkPre: Buf<String>, val linkPost: Buf<String>)
+data SplitC(val sharedH: String, val dataC: String, val units: Buf<StringPair>, val exportSigs: Buf<String>,
+  val exportProtos: Buf<StringPair>, val needsRt: Bool, val tasksPar: Bool)
+data ProcessCommand(val cmd: String, val args: Buf<String>, val cwd: String?)
+data ProcessOutput(val exitCode: U64, val stdout: String, val stderr: String)
+data BuildContext(val root: String, val app: String, val cwd: String, val pid: U64, val osx: Bool,
+  val runtimeFiles: Buf<StringPair>)
+data Optimized(val stats: FlowStats, val store: Buf<FlowEntry>)
+trait BuildDriver {
+  fun cross(&mut this, platform: &String, root: &String): Result<CrossTarget,String>
+  fun pool(&mut this, jobs: U64, commands: &Buf<ProcessCommand>): Result<Buf<ProcessOutput>,String>
+  fun setExecutable(&mut this, path: &String): Result<Bool,String>
+  fun realPath(&mut this, path: &String): Result<String,String>
+  fun parseResolved(&mut this, src: &String): Result<Bool,String>
+  fun checkAstStaged(&mut this, caps: Bool, platform: String?): Result<Bool,String>
+  fun startSeal(&mut this, src: &String)
+  fun joinChecksAndSeal(&mut this): Result<Bool,String>
+  fun exeMainCheck(&mut this, sandbox: Bool): Result<Bool,String>
+  fun lowerStage(&mut this, optimize: Bool, proven: &Buf<Proven>, opts: &OptimizeOptions): Result<Bool,String>
+  fun prepare(&mut this, cid: &String): Buf<String>
+  fun optimizeCached(&mut this, hits: &Buf<FlowEntry>, parallel: Bool): Result<Optimized,String>
+  fun finishStage(&mut this, optimize: Bool): Result<Bool,String>
+  fun checkNoAbortBuild(&mut this): Result<Bool,String>
+  fun checkFreestandingBuild(&mut this): Result<Bool,String>
+  fun exeEntryLines(&mut this, sandbox: Bool): Result<Buf<String>,String>
+  fun ioRuntimeC(&mut this): Result<String,String>
+  fun ioPreamble(&this): String
+  fun emitCSplitWith(&mut this, host: &HostOpts, maxFnsPerUnit: U64): Result<SplitC,String>
+  fun emitCWith(&mut this, host: &HostOpts): Result<String,String>
+}
+partial fun <D: BuildDriver> runTool(d: &mut D, cmd: &String, args: Buf<String>): Result<ProcessOutput,String> {
+  var commands = Buf<ProcessCommand>()
+  commands.push(ProcessCommand(cmd.share(),args,null))
+  val rs = d.pool(1,commands)?
+  if (rs.len == 0) { return Err("$cmd: no process result") }
+  Ok(rs[0].share())
+}
+partial fun <D: BuildDriver> version(d: &mut D, cmd: &String): Result<ProcessOutput,String> {
+  var args = Buf<String>()
+  args.push("--version")
+  runTool(d,cmd,args)
+}
+data CCInfo(val id: String, val clang: Bool)
+partial fun <D: BuildDriver> ccInfo(fs: &mut Fs, d: &mut D, root: &String, cc: &String,
+    path: &String, suffix: &String): Result<CCInfo,String> {
+  val bin = which(fs,cc,path) ?: return Err("C compiler `$cc` not found on PATH")
+  val stamp = fileStamp(fs,bin)?
+  val hash = hexStr("$cc|$stamp")
+  val f = joinPath(root,"tc/cc-$hash")
+  if (exists(fs,f)) {
+    val pair = (readText(fs,f)?).split("\n")
+    if (pair.size() == 2 && pair.at(0).charCount() == 32) { return Ok(CCInfo(pair.at(0),pair.at(1) == "clang")) }
+  }
+  val v = version(d,cc)?
+  val id = hexStr("$stamp\n${v.stdout}")
+  val clang = v.stdout.contains("clang")
+  val tag = if (clang) "clang" else "other"
+  writeAtomic(fs,f,"$id\n$tag".utf8,suffix)
+  Ok(CCInfo(id,clang))
+}
+partial fun <D: BuildDriver> ccId(fs: &mut Fs, d: &mut D, root: &String, cc: &String,
+    path: &String, suffix: &String): Result<String,String> {
+  val info = ccInfo(fs,d,root,cc,path,suffix)?
+  Ok(info.id.share())
+}
+partial fun <D: BuildDriver> cpuCount(d: &mut D): U64 {
+  for (i in 0u64 until 2u64) {
+    var args = Buf<String>()
+    if (i == 0) { args.push("-n"); args.push("hw.ncpu") }
+    val r = runTool(d,if (i == 0) "sysctl" else "nproc",args)
+    if (r is Ok && r.value.exitCode == 0) {
+      val n = natOf(trimAscii(r.value.stdout)) ?: 0u64
+      if (n > 0) { return n }
+    }
+  }
+  4u64
+}
+partial fun <D: BuildDriver> copyFile(fs: &mut Fs, d: &mut D, src: &String, dest: &String,
+    executable: Bool, suffix: &String): Result<Bool,String> {
+  createDirAll(fs,parentDir(dest))?
+  val tmp = "$dest$suffix"
+  val bytes = readBinary(fs,src)?
+  writeFile(fs,tmp,bytes)?
+  if (executable) { d.setExecutable(tmp)? }
+  renameFile(fs,tmp,dest)
+}
+data CompileUnit(val command: ProcessCommand, val cfile: String, val tmp: String, val obj: String)
+partial fun compileUnit(fs: &mut Fs, cc: &String, flags: &Buf<String>, work: &String, stem: &String,
+    text: &String, obj: &String, cwd: &String, suffix: &String): Result<CompileUnit,String> {
+  val cfile = joinPath(work,"$stem.c")
+  writeFile(fs,cfile,text.utf8)?
+  createDirAll(fs,parentDir(obj))?
+  val tmp = "$obj$suffix"
+  var args = flags.share()
+  args.push("-c")
+  args.push("$stem.c")
+  args.push("-o")
+  args.push(joinPath(cwd,tmp))
+  Ok(CompileUnit(ProcessCommand(cc.share(),args,work.share()),cfile,tmp,obj.share()))
+}
+partial fun <D: BuildDriver> compilePool(fs: &mut Fs, d: &mut D, jobs: U64, units: &Buf<CompileUnit>): Result<Bool,String> {
+  if (units.len == 0) { return Ok(true) }
+  var commands = Buf<ProcessCommand>()
+  for (i in 0u64 until units.len) { commands.push(units[i].command.share()) }
+  val n = natMin(jobs,units.len)
+  val rs = d.pool(if (n == 0) 1u64 else n,commands)?
+  if (rs.len != units.len) { return Err("missing C compiler result") }
+  var error: String? = null
+  for (i in 0u64 until rs.len) {
+    val u = units[i].share()
+    val r = rs[i].share()
+    if (r.exitCode != 0) {
+      fs.remove(u.tmp.utf8)
+      if (error.share() == null) { error = "${u.command.cmd} failed on ${u.cfile} (exit ${r.exitCode}):\n${r.stderr}" }
+    } else { renameFile(fs,u.tmp,u.obj)? }
+  }
+  val e = error
+  if (e != null) { return Err(e.share()) }
+  Ok(true)
+}
+
+partial fun phase(clock: &mut Clock, err: &mut Out, on: Bool, name: &String, start: U64) {
+  if (on) { err.println("  [time] $name: ${elapsedMs(start,clock.now())} ms".utf8) }
+}
+partial fun <D: BuildDriver> lowerAndOptimize(fs: &mut Fs, clock: &mut Clock, d: &mut D,
+    rq: &BuildRequest, opts: &OptimizeOptions, ctx: &BuildContext, cid: &String, parallel: Bool): Result<FlowStats,String> {
+  val enabled = d.lowerStage(rq.optimize,rq.proven,opts)?
+  var stats = FlowStats()
+  if (enabled) {
+    val keys = d.prepare(cid)
+    val dir = joinPath(ctx.root,"flow")
+    var hits = Buf<FlowEntry>()
+    if (rq.useCache) { hits = readFlowHits(fs,dir,keys,cpuCount(d)) }
+    val r = d.optimizeCached(hits,parallel)?
+    if (rq.useCache) {
+      for (i in 0u64 until r.store.len) {
+        val path = entryPath(dir,r.store[i].key,"")
+        writeAtomic(fs,path,r.store[i].bytes,tmpSuffix(ctx.pid,clock.now()))
+      }
+    }
+    stats = r.stats
+  }
+  d.finishStage(rq.optimize)?
+  Ok(stats)
+}
+partial fun <D: BuildDriver> pipeline(fs: &mut Fs, clock: &mut Clock, d: &mut D, rq: &BuildRequest,
+    host: &HostOpts, ctx: &BuildContext, cid: &String, parallel: Bool): Result<FlowStats,String> {
+  val parsed = d.parseResolved(rq.src)
+  if (parsed is Err) { return Err(relocate(rq.src,parsed.error)) }
+  val checked = d.checkAstStaged(host.caps,rq.platform.share())
+  if (checked is Err) { return Err(relocate(rq.src,checked.error)) }
+  d.startSeal(rq.src)
+  val later = lowerAndOptimize(fs,clock,d,rq,effectiveOpts(rq),ctx,cid,parallel)
+  // A deferred front-end error wins even if lowering failed first.
+  val joined = d.joinChecksAndSeal()
+  if (joined is Err) { return Err(relocate(rq.src,joined.error)) }
+  if (rq.kind == Kind.Exe) { d.exeMainCheck(host.sandbox)? }
+  if (later is Err) { return Err(later.error.share()) }
+  if (rq.profile.noabort) { d.checkNoAbortBuild()? }
+  if (host.freestanding) { d.checkFreestandingBuild()? }
+  later
+}
+data CUnits(val units: Buf<StringPair>, val shared: String, val needsRt: Bool, val singleTU: Bool)
+partial fun <D: BuildDriver> emitUnits(d: &mut D, rq: &BuildRequest, host: &HostOpts, files: &Buf<StringPair>): Result<CUnits,String> {
+  var entry = Buf<String>()
+  var runtime = ""
+  val exe = rq.kind == Kind.Exe
+  if (exe) {
+    entry = d.exeEntryLines(host.sandbox)?
+    runtime = d.ioRuntimeC()?
+  }
+  var units = Buf<StringPair>()
+  var shared = ""
+  var needsRt = false
+  var single = true
+  if (rq.split) {
+    val split = d.emitCSplitWith(host,rq.maxFnsPerUnit)
+    if (split is Ok) {
+      val s = split.value.share()
+      units = s.units.share()
+      units.push(StringPair("data",s.dataC.share()))
+      if (exe) {
+        val proto = pairLookup(s.exportProtos,"clever_main")
+        val text = ioUnitText(runtime,true,entry,proto,s.tasksPar)
+        units.push(StringPair("io_main","${d.ioPreamble()}$text"))
+      }
+      shared = s.sharedH.share()
+      needsRt = s.needsRt
+      single = false
+    }
+  }
+  if (single) {
+    var text = d.emitCWith(host)?
+    if (exe) {
+      val lines = strJoin(entry,"\n")
+      text = "${d.ioPreamble()}$text\n/* runtime/clever_io.c */\n$runtime$lines"
+    }
+    needsRt = text.contains("clv_par_for(") || text.contains("clv_tasks_run(")
+    units.push(StringPair("program",text))
+  }
+  if (needsRt) { units.push(StringPair("clever_rt",rtFile(files,"clever_rt.c"))) }
+  Ok(CUnits(units,shared,needsRt,single))
+}
+data Toolchain(val cc: String, val ccid: String, val cid: String, val lto: Bool,
+  val ltoLink: Buf<String>, val flags: Buf<String>, val linkPre: Buf<String>, val linkPost: Buf<String>)
+partial fun <D: BuildDriver> toolchain(fs: &mut Fs, clock: &mut Clock, args: &Args, d: &mut D,
+    rq: &BuildRequest, ctx: &BuildContext): Result<Toolchain,String> {
+  var cc = ccCmd(args)
+  var targetId = ""
+  var compile = Buf<String>()
+  var pre = Buf<String>()
+  var post = Buf<String>()
+  val platform = rq.platform.share()
+  if (platform != null) {
+    val target = d.cross(platform,ctx.root)?
+    cc = target.cc.share()
+    targetId = " ${target.id}"
+    compile = target.compileFlags.share()
+    pre = target.linkPre.share()
+    post = target.linkPost.share()
+  }
+  val path = envString(args,"PATH") ?: ""
+  val info = ccInfo(fs,d,ctx.root,cc,path,tmpSuffix(ctx.pid,clock.now()))?
+  var link: Buf<String>? = null
+  if (rq.profile.lto && info.clang && rq.kind == Kind.Exe) {
+    if (platform != null || ctx.osx) { link = Buf<String>() }
+    else {
+      val lld = version(d,"ld.lld")
+      link = ltoLinkFlags(false,lld is Ok && lld.value.exitCode == 0)
+    }
+  }
+  val lto = link.share() != null
+  val cid = compilerId(fs,ctx.root,ctx.app,tmpSuffix(ctx.pid,clock.now()))?
+  var flags = rq.profile.compileFlags(lto)
+  appendStrings(flags,compile)
+  Ok(Toolchain(cc,"${info.id}$targetId",cid,lto,link ?: Buf<String>(),flags,pre,post))
+}
+partial fun linkArgs(rq: &BuildRequest, tc: &Toolchain, objs: &Buf<String>, tmp: &String): Buf<String> {
+  var xs = Buf<String>()
+  if (rq.kind == Kind.Exe) {
+    appendStrings(xs,tc.linkPre)
+    appendStrings(xs,tc.flags)
+    appendStrings(xs,objs)
+    appendStrings(xs,rq.links)
+    appendStrings(xs,rq.profile.ldflags)
+    appendStrings(xs,tc.ltoLink)
+    xs.push("-o"); xs.push(tmp.share()); xs.push("-lpthread")
+    appendStrings(xs,tc.linkPost)
+  } else {
+    xs.push("-r"); xs.push("-nostdlib")
+    appendStrings(xs,objs)
+    xs.push("-o"); xs.push(tmp.share())
+  }
+  xs
+}
+partial fun <D: BuildDriver> linkOutput(fs: &mut Fs, d: &mut D, rq: &BuildRequest, tc: &Toolchain,
+    objs: &Buf<String>, suffix: &String): Result<Bool,String> {
+  createDirAll(fs,parentDir(rq.out))?
+  val tmp = "${rq.out}$suffix"
+  val r = runTool(d,tc.cc,linkArgs(rq,tc,objs,tmp))?
+  if (r.exitCode != 0) {
+    fs.remove(tmp.utf8)
+    return Err("linking ${rq.name}: ${tc.cc} failed (exit ${r.exitCode}):\n${r.stderr}")
+  }
+  if (rq.kind == Kind.Object) {
+    var args = Buf<String>()
+    args.push("-u")
+    args.push(tmp.share())
+    val nm = runTool(d,"nm",args)?
+    val lines = nm.stdout.split("\n")
+    var undef = Buf<String>()
+    for (i in 0u64 until lines.size()) {
+      val line = trimAscii(lines.at(i))
+      if (line != "") { undef.push(line) }
+    }
+    if (undef.len != 0) {
+      fs.remove(tmp.utf8)
+      val names = strJoin(undef,", ")
+      return Err("--freestanding: the object of ${rq.name} has undefined symbols: $names")
+    }
+  }
+  renameFile(fs,tmp,rq.out)
+}
+
+data ObjectFiles(val paths: Buf<String>, val cached: U64, val compiled: U64)
+partial fun <D: BuildDriver> objects(fs: &mut Fs, clock: &mut Clock, d: &mut D, rq: &BuildRequest,
+    ctx: &BuildContext, tc: &Toolchain, units: &CUnits, artifact: &String, dump: &String): Result<ObjectFiles,String> {
+  val dir = joinPath(ctx.root,"obj")
+  val sharedKey = hexStr(units.shared)
+  val rtHeader = rtFile(ctx.runtimeFiles,"clever_rt.h")
+  val parent = d.realPath(parentDir(rq.out))?
+  val work = joinPath(ctx.root,"work/${hexStr(parent)}/$artifact")
+  createDirAll(fs,work)?
+  writeFile(fs,joinPath(work,"shared.h"),units.shared.utf8)?
+  if (units.needsRt) { writeFile(fs,joinPath(work,"clever_rt.h"),rtHeader.utf8)? }
+  var objs = Buf<String>()
+  var todo = Buf<U64>()
+  var cached = 0u64
+  for (i in 0u64 until units.units.len) {
+    val u = units.units[i].share()
+    val path = if (rq.useCache) entryPath(dir,keyOf(tc.ccid,tc.flags,sharedKey,rtHeader,u.first,u.second),".o")
+      else joinPath(work,"obj/${u.first}.o")
+    if (rq.useCache && exists(fs,path)) { cached += 1 } else { todo.push(i) }
+    objs.push(path)
+  }
+  if (dump != "") {
+    createDirAll(fs,dump)?
+    writeFile(fs,joinPath(dump,"shared.h"),units.shared.utf8)?
+    for (i in 0u64 until units.units.len) {
+      val u = units.units[i].share()
+      val path = joinPath(dump,"${u.first}.c")
+      writeFile(fs,path,u.second.utf8)?
+    }
+  }
+  val jobs = if (rq.jobs == 0) cpuCount(d) else rq.jobs
+  var commands = Buf<CompileUnit>()
+  for (j in 0u64 until todo.len) {
+    val i = todo[j]
+    val u = units.units[i].share()
+    commands.push(compileUnit(fs,tc.cc,tc.flags,work,u.first,u.second,objs[i],ctx.cwd,tmpSuffix(ctx.pid,clock.now()))?)
+  }
+  compilePool(fs,d,jobs,commands)?
+  Ok(ObjectFiles(objs,cached,todo.len))
+}
+partial fun <D: BuildDriver> build(fs: &mut Fs, clock: &mut Clock, err: &mut Out, args: &Args,
+    d: &mut D, ctx: &BuildContext, rq: &BuildRequest): Result<BuildResult,String> {
+  val t0 = clock.now()
+  val timing = (envString(args,"CLEVER_BUILD_TIMING") ?: "") == "1"
+  val tc = toolchain(fs,clock,args,d,rq,ctx)?
+  val links = linkKey(fs,rq.links)?
+  var t = clock.now()
+  val key = wholeKey(rq,tc.cid,tc.ccid,tc.lto,links)
+  phase(clock,err,timing,"whole-build key",t)
+  val name = fileName(rq.out)
+  val artifact = if (name == "") "out" else name
+  val entry = joinPath(entryPath(joinPath(ctx.root,"out"),key,""),artifact)
+  val exe = rq.kind == Kind.Exe
+  if (rq.useCache && exists(fs,entry)) {
+    t = clock.now()
+    copyFile(fs,d,entry,rq.out,exe,tmpSuffix(ctx.pid,clock.now()))?
+    phase(clock,err,timing,"copy artifact",t)
+    return Ok(BuildResult(rq.out.share(),true,0,0,0,FlowStats(),elapsedMs(t0,clock.now()),false))
+  }
+  val host = effectiveHost(rq)
+  val parallel = (envString(args,"CLEVER_FLOW_SEQUENTIAL") ?: "") != "1"
+  val stats = pipeline(fs,clock,d,rq,host,ctx,tc.cid,parallel)?
+  t = clock.now()
+  val units = emitUnits(d,rq,host,ctx.runtimeFiles)?
+  phase(clock,err,timing,"emit C",t)
+  val dump = envString(args,"CLEVER_BUILD_DUMP") ?: ""
+  t = clock.now()
+  val objs = objects(fs,clock,d,rq,ctx,tc,units,artifact,dump)?
+  phase(clock,err,timing,"cc (${objs.compiled} units)",t)
+  t = clock.now()
+  linkOutput(fs,d,rq,tc,objs.paths,tmpSuffix(ctx.pid,clock.now()))?
+  phase(clock,err,timing,"link",t)
+  if (rq.useCache) { copyFile(fs,d,rq.out,entry,exe,tmpSuffix(ctx.pid,clock.now())) }
+  Ok(BuildResult(rq.out.share(),false,units.units.len,objs.cached,objs.compiled,stats,
+    elapsedMs(t0,clock.now()),units.singleTU))
+}
