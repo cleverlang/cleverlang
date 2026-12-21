@@ -20,13 +20,36 @@ partial fun graphAgrees(m: &FModule): Bool {
   for (j in 0u64 until n) { if (alt.numbers[j] == 0) { alt.visit(e.succ,j,counter) } }
   feq(g.out,alt.recursive)
 }
+partial fun checkLLVM(input: Bytes,app: &FModule,expected: &Bytes): Bool {
+  val bytes = encodeFlow(app,input.len)
+  var full = Bytes()
+  if (lprefix(input,b"CX04")) {
+    var r = FReader(input,Buf<U64>.zeros(2),flowIndex(0),false,Buf<Buf<FI>>())
+    r.pos[0] = 4
+    val original = r.readBlob()
+    if (!feq(bytes,original)) { return false }
+    full.append(b"CX04")
+    putBlob(full,bytes)
+    for (j in r.pos[0] until r.bytes.len) { full.push(r.bytes[j]) }
+    if (!feq(full,r.bytes)) { return false }
+  } else {
+    if (!feq(bytes,input)) { return false }
+    full = bytes
+  }
+  var ok = true
+  val ll = flowTransform(full,true,ok)
+  ok && feq(ll,expected)
+}
 @limits(heap = 1024 MiB)
 partial fun main(io: Io): U8 {
   var failed = false
-  for (j in 0u64 until io.args.len()) {
+  val llvm = io.args.len() != 0 && feq(io.args.bytes(0),b"llvm")
+  val start = if (llvm) 1u64 else 0u64
+  for (j in start until io.args.len()) {
     val file = io.args.bytes(j)
     var ok = true
-    val bytes = appBytes(readFile(io.fs,file,ok))
+    val input = readFile(io.fs,file,ok)
+    val bytes = appBytes(input.share())
     var m = decodeFlow(bytes.share(),ok)
     if (!ok) { io.err.println(ll2(file,b" decode failed")); return 1 }
     val err = mfLegalizeC(m)
@@ -37,18 +60,26 @@ partial fun main(io: Io): U8 {
     if (!graphAgrees(m)) { io.err.println(ll2(file,b" SCC disagreement")); failed = true }
     val fs = mfFreestanding(m)
     if (!feq(bytes,encodeFlow(m,bytes.len))) { io.err.println(ll2(file,b" changed")); failed = true }
-    var opt = m.share()
-    var log = mfOptLog()
-    val msg = mfOptimizeNative(opt,mfOptOptions(),log)
-    if (msg.len != 0) { io.err.println(ll3(file,b" optimize ",msg)); failed = true }
-    val encoded = encodeFlow(opt,bytes.len)
-    val back = decodeFlow(encoded.share(),ok)
-    if (!ok || !feq(encoded,encodeFlow(back,bytes.len))) { io.err.println(ll2(file,b" codec")); return 1 }
-    if (!feq(bytes,encoded)) { io.out.println(ll2(file,b" optimize changed")) }
-    val clean = mfCleanup(m)
-    if (clean.len > 0) { io.err.println(ll3(file,b" cleanup ",clean)); failed = true }
-    val after = encodeFlow(m,bytes.len)
-    if (!feq(bytes,after)) { io.out.println(ll2(file,b" cleanup changed")) }
+    if (llvm) {
+      var ref = file.share()
+      ref.truncate(file.len-4)
+      ref.append(b"ll")
+      val expected = readFile(io.fs,ref,ok)
+      if (!ok || !checkLLVM(input,m,expected)) { io.err.println(ll2(file,b" LLVM mismatch")); failed = true }
+    } else {
+      var opt = m.share()
+      var log = mfOptLog()
+      val msg = mfOptimizeNative(opt,mfOptOptions(),log)
+      if (msg.len != 0) { io.err.println(ll3(file,b" optimize ",msg)); failed = true }
+      val encoded = encodeFlow(opt,bytes.len)
+      val back = decodeFlow(encoded.share(),ok)
+      if (!ok || !feq(encoded,encodeFlow(back,bytes.len))) { io.err.println(ll2(file,b" codec")); return 1 }
+      if (!feq(bytes,encoded)) { io.out.println(ll2(file,b" optimize changed")) }
+      val clean = mfCleanup(m)
+      if (clean.len > 0) { io.err.println(ll3(file,b" cleanup ",clean)); failed = true }
+      val after = encodeFlow(m,bytes.len)
+      if (!feq(bytes,after)) { io.out.println(ll2(file,b" cleanup changed")) }
+    }
     io.out.println(ll3(file,b" freestanding diagnostics ",lnum(fs.lines.len)))
   }
   if (failed) 1u8 else 0u8
