@@ -321,10 +321,46 @@ data LockParam(val mode: BorrowKind, val ty: String)
 enum LockOp {
   Call(val callee: String), Intrinsic(val repr: String), Prim(val repr: String), SliceOp(val op: String)
 }
-data LockFunc(val name: String, val pos: Pos, val params: Buf<LockParam>, val ret: String,
-  val requires: Buf<String>, val ensures: Buf<String>, val isExtern: Bool, val isPure: Bool,
-  val models: String?, val generic: Bool, val instOf: String?, val hw: String?,
-  val ops: Buf<LockOp>, val typesRepr: String)
+// Only fields observed or updated in Lock.lean. The driver keeps Core
+// expressions behind the clause and claim indices, and the function's
+// untouched fields behind coreIndex.
+data LockRequires(val pos: Pos, val clause: U64, val text: String, val boundary: Bool)
+data LockEnsures(val pos: Pos, val claim: U64, val text: String, val proof: String?, val proofPos: Pos)
+data LockEff(val isPartial: Bool, val isSuspend: Bool, val abort: Bool)
+data LockFunc(val pos: Pos, val name: String, val params: Buf<LockParam>, val ret: String,
+  val isExtern: Bool, val hw: String?, val requires: Buf<LockRequires>, val ensures: Buf<LockEnsures>,
+  val eff: LockEff, val noabort: Bool, val noabortStrict: Bool, val cold: Bool,
+  val inlineAlways: Bool, val musttail: Bool, val preserveNone: Bool, val isPure: Bool,
+  val models: String?, val tparams: Buf<String>, val instOf: String?,
+  val coreIndex: U64, val ops: Buf<LockOp>, val typesRepr: String)
+data FuncSpec(val ensures: Buf<LockEnsures>, val noabort: Bool, val noabortStrict: Bool)
+partial fun funcCode(f: &LockFunc): LockFunc {
+  var code = f.share()
+  code.pos = Pos()
+  code.ensures = Buf<LockEnsures>()
+  code.noabort = false
+  code.noabortStrict = false
+  code.cold = false
+  code.inlineAlways = false
+  code.musttail = false
+  code.preserveNone = false
+  for (i in 0u64 until f.requires.len) {
+    var rq = f.requires[i].share()
+    rq.text = ""
+    code.requires[i] = rq
+  }
+  code.eff = LockEff(false,false,true)
+  code
+}
+partial fun funcSpec(f: &LockFunc): FuncSpec {
+  var clauses = Buf<LockEnsures>()
+  for (i in 0u64 until f.ensures.len) {
+    var e = f.ensures[i].share()
+    e.text = ""
+    clauses.push(e)
+  }
+  FuncSpec(clauses,f.noabort,f.noabortStrict)
+}
 data LockLaw(val name: String, val claimed: Bool)
 data LockInput(val entries: Buf<DefHash>, val funcs: Buf<LockFunc>, val impls: Buf<StringPair>,
   val caps: Buf<StringPair>, val worldCaps: Buf<String>, val laws: Buf<LockLaw>,
@@ -342,7 +378,7 @@ partial fun defHashes(p: &LockInput): Buf<DefHash> {
     var k = e.kind.share()
     if (k == "fun" || k == "generic") {
       val f = p.func(e.name)
-      if (f != null) { k = if (f.isExtern) "extern" else if (!f.generic) "fun" else "generic" }
+      if (f != null) { k = if (f.isExtern) "extern" else if (f.tparams.len == 0) "fun" else "generic" }
     }
     out.push(DefHash(e.name.share(),k,"sha256:${e.code}","sha256:${e.spec}"))
   }
@@ -434,8 +470,8 @@ partial fun pushUnique(xs: &mut Buf<String>, x: &String) {
   if (!strMember(xs,x)) { xs.push(x.share()) }
 }
 partial fun functionItems(out: &mut Buf<OwnedItem>, k: &String, f: &LockFunc, hw: &Buf<StringPair>) {
-  for (i in 0u64 until f.requires.len) { addItem(out,k,"requires","${f.name}#${i+1}",oneLine(f.requires[i])) }
-  for (i in 0u64 until f.ensures.len) { addItem(out,k,"ensures","${f.name}#${i+1}",oneLine(f.ensures[i])) }
+  for (i in 0u64 until f.requires.len) { addItem(out,k,"requires","${f.name}#${i+1}",oneLine(f.requires[i].text)) }
+  for (i in 0u64 until f.ensures.len) { addItem(out,k,"ensures","${f.name}#${i+1}",oneLine(f.ensures[i].text)) }
   if (f.isExtern) {
     val mo = f.models.share() ?: "-"
     addItem(out,k,"extern",f.name,"pure=${f.isPure} models=$mo sig=${sigOf(f)}")
@@ -531,7 +567,7 @@ partial fun surface(r: &Resolved, p: &LockInput): Buf<LockDep> {
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     val h = f.hw.share()
-    if (!f.generic && h != null) { hw.push(StringPair(f.name.share(),h.share())) }
+    if (f.tparams.len == 0 && h != null) { hw.push(StringPair(f.name.share(),h.share())) }
   }
   var items = Buf<OwnedItem>()
   for (i in 0u64 until hashes.len) {
