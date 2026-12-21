@@ -1,0 +1,64 @@
+package cleverc
+
+import self.flow.*
+
+partial fun mfJoinWords(xs: &Buf<FOp>,start: U64): MfNat {
+  var n = MfNat(Buf<U64>())
+  for (j in start until start+4) { if (j < xs.len) { n.a.push(xs[j].v.truncU64()) } }
+  n.trim()
+  n
+}
+partial fun MfNat.bottom(&this): MfNat {
+  if (this.a.len <= 4) { return this.share() }
+  var y = this.share()
+  y.a.truncate(4)
+  y.trim()
+  y
+}
+partial fun MfNat.pmStep(&this,c: &MfNat): MfNat = this.bottom().add(c.mul(this.shr(256)))
+partial fun MfNat.pmReduce(&this,c: &MfNat): MfNat = this.pmStep(c).pmStep(c).pmStep(c)
+partial fun MfNat.word0(&this,x: U64): MfNat {
+  var t = this.share()
+  if (t.a.len == 0) { t.a.push(x) } else { t.a[0] = x }
+  t.trim()
+  t
+}
+partial fun mfConstWords(p: &LPrim,args: &Buf<FOp>): Buf<FOp> {
+  val sig = mfPrimSig(p)
+  if (args.len != sig.params.len) { return Buf<FOp>() }
+  for (j in 0u64 until args.len) { if (args[j].w != 64) { return Buf<FOp>() } }
+  val a = mfJoinWords(args,0)
+  val b = mfJoinWords(args,4)
+  val c = mfNat(args[args.len-1].v)
+  val n = mfNat(1).shl(256)
+  var r = mfNat(0)
+  if (p.sub(b"add256c")) { r = a.add(b) }
+  else if (p.sub(b"sub256b")) {
+    r = a.add(n).sub(b).bottom()
+    if (a.less(b)) { r = r.add(n) }
+  } else if (p.sub(b"mulAdd4x1")) { r = a.mul(mfNat(args[4].v)).add(mfJoinWords(args,5)) }
+  else if (p.sub(b"mul256")) { r = a.mul(b) }
+  else if (p.sub(b"sqr256")) { r = a.mul(a) }
+  else if (p.sub(b"addModPM256")) {
+    val t = a.add(b).pmStep(c)
+    val lo = t.bottom()
+    val k = c.mul(t.shr(256))
+    r = lo.word0(lo.word(0) +% k.word(0))
+  } else if (p.sub(b"subModPM256")) {
+    val t = a.add(n).sub(b).bottom()
+    val k = if (a.less(b)) c.share() else mfNat(0)
+    val lo = t.add(n).sub(k).bottom()
+    r = lo.word0(lo.word(0) -% (if (t.less(k)) c.word(0) else 0u64))
+  } else if (p.sub(b"halfModPM256")) {
+    r = if (a.bit(0)) a.add(n.sub(c)).shr(1) else a.shr(1)
+  } else if (p.sub(b"mulModPM256")) { r = a.mul(b).pmReduce(c) }
+  else if (p.sub(b"sqrModPM256")) { r = a.mul(a).pmReduce(c) }
+  else if (p.sub(b"sqrNModPM256")) {
+    r = a.share()
+    val factor = mfNat(args[4].v)
+    for (k in 0u64 until args[5].v.truncU64()) { r = r.mul(r).pmReduce(factor) }
+  } else { return Buf<FOp>() }
+  var out = Buf<FOp>()
+  for (j in 0u64 until sig.results.len) { out.push(lword(r.word(j).toU128())) }
+  out
+}
