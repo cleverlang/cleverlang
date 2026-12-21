@@ -1,0 +1,136 @@
+package cleverc
+
+partial fun mmFieldPlace(ir: &mut MpIR, id: U64): U64 {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.Var) {
+    return ir.add(x.ty, x.pos, MpForm.PVar(f.name.share(), f.mode.share()), Buf<U64>())
+  }
+  if (f is MpForm.Field) {
+    val b = mmFieldPlace(ir, x.kids[0])
+    if (b != 0) { return ir.add(
+      x.ty,
+      x.pos,
+      MpForm.PField(f.record.share(), f.name.share(), f.index),
+      mpOne(b)
+    ) }
+  }
+  0
+}
+partial fun mmViaIndex(ir: &MpIR, id: U64): Bool {
+  val x = ir.node(id)
+  if (x.form is MpForm.PIndex) { return true }
+  if (x.form is MpForm.PField || x.form is MpForm.PVariantField) { return mmViaIndex(
+    ir,
+    x.kids[0]
+  ) }
+  false
+}
+partial fun mmPlaceE(ir: &mut MpIR, id: U64): U64 {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.PVar) { return ir.add(
+    x.ty,
+    x.pos,
+    MpForm.Var(f.name.share(), f.mode.share()),
+    Buf<U64>()
+  ) }
+  if (f is MpForm.PField) {
+    if (!mmViaIndex(ir, x.kids[0])) {
+      val a = mmPlaceE(ir, x.kids[0])
+      return ir.add(x.ty, x.pos, MpForm.Field(f.record.share(), f.name.share(), f.index), mpOne(a))
+    }
+  }
+  ir.add(x.ty, MpPos(0, 0), MpForm.OfPlace, mpOne(id))
+}
+partial fun mmShareOfPlace(ir: &mut MpIR, ds: &Buf<MpData>, pos: MpPos, id: U64): U64 {
+  val ty = ir.nodes[id - 1].ty
+  val t = ir.ty(ty)
+  if (!mpProp(ir, ds, ty, false, false)) { return mmPlaceE(ir, id) }
+  if (t.kind == "record") {
+    val j = mpDataIdx(ds, t.name)
+    val fs = ds[j - 1].fields.share()
+    var xs = Buf<U64>()
+    for (i in 0u64 until fs.len) {
+      val f = MpForm.PField(t.name.share(), fs[i].name.share(), i)
+      val field = ir.add(fs[i].ty, MpPos(0, 0), f, mpOne(id))
+      xs.push(mmShareOfPlace(ir, ds, pos, field))
+    }
+    return ir.add(ty, MpPos(0, 0), MpForm.Record(t.name.share()), xs)
+  }
+  val op = MpOp("bufShare", 0, 0, false, false, Bytes(), 0, "")
+  ir.add(ty, pos, MpForm.SliceOp(op, false), mpOne(id))
+}
+partial fun mpIsBuf(op: &String): Bool =
+  op == "bufNew" ||
+  op == "bufWithCap" ||
+  op == "bufZeros" ||
+  op == "bufLit" ||
+  op == "bufShare" ||
+  op == "bufPush" || op == "bufPushInt" || op == "bufAppend" || op == "bufResize" ||
+  op == "bufResizeUninit" || op == "bufTruncate" || op == "bufSwap" || op == "bufOfSlice"
+partial fun mmMoved(f: &MpForm, i: U64, last: U64, moved: Bool): Bool = when (f) {
+  is MpForm.Record -> true
+  is MpForm.Construct -> true
+  MpForm.Tuple -> true
+  MpForm.ArrayLit -> true
+  MpForm.ValArg -> true
+  is MpForm.Let -> true
+  is MpForm.LetTuple -> true
+  MpForm.Assign -> i == 1
+  MpForm.Ret -> true
+  MpForm.Ite -> i != 0 && moved
+  MpForm.Block -> i == last && moved
+  is MpForm.Cases -> i != 0 && moved
+  is MpForm.Arm -> moved
+  is MpForm.SliceOp -> mpIsBuf(f.op.kind)
+  else -> false
+}
+partial fun mmShare(ir: &mut MpIR, ds: &Buf<MpData>, pos: MpPos, moved: Bool, id: U64): U64 {
+  if (id == 0) { return 0 }
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (moved) {
+    if (f is MpForm.Var) {
+      if (f.mode != "own" && mpProp(ir, ds, x.ty, false, false)) {
+        val pl = mmFieldPlace(ir, id)
+        return mmShareOfPlace(ir, ds, pos, pl)
+      }
+    }
+    if (f is MpForm.Field) {
+      if (mpProp(ir, ds, x.ty, false, false)) {
+        val pl = mmFieldPlace(ir, id)
+        if (pl != 0) { return mmShareOfPlace(ir, ds, pos, pl) }
+      }
+    }
+  }
+  val localPos =
+    f is MpForm.Call || f is MpForm.SliceOp || f is MpForm.Let || f is MpForm.LetTuple ||
+    f is MpForm.Assign || f is MpForm.Ret || f is MpForm.Expr || f is MpForm.ForRange ||
+    f is MpForm.While || f is MpForm.ForChunks
+  val q = if (localPos && x.pos.line != 0) x.pos else pos
+  var kids = Buf<U64>()
+  for (i in 0u64 until x.kids.len) {
+    val v = mmMoved(f, i, x.kids.len - 1, moved)
+    kids.push(mmShare(ir, ds, q, v, x.kids[i]))
+  }
+  if (f is MpForm.SliceOp) {
+    if (f.op.kind == "bufShare" && kids.len > 0 && (kids.len == 1 || mpIsExpr(ir.nodes[kids[1] - 1].form))) {
+      return mmShareOfPlace(ir, ds, q, kids[0])
+    }
+  }
+  ir.add(x.ty, x.pos, f, kids)
+}
+partial fun mpShareBorrowedReads(p: &MpProgram): MpProgram {
+  var ir = p.ir.share()
+  var fs = Buf<MpFunc>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val inst = f.instOf.share()
+    if (inst != null || f.flags.genericBody) {
+      fs.push(mpWithBody(f, mmShare(ir, p.datas, f.pos, true, f.body)))
+    } else { fs.push(f) }
+  }
+  MpProgram(ir, p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), p.generics.share(), p.instances.share(),
+    p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
+}

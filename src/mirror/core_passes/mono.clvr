@@ -1,0 +1,244 @@
+package cleverc
+
+// The FIFO is append only. Each entry points back to the call that queued
+// it, so the complete ancestor chain remains available for diagnostics.
+data MmTodo(val inst: MpInst, val parent: U64)
+data MmVia(val index: U64, val sigma: Buf<MpBinding>, val via: Bool)
+
+partial fun mmRoot(
+  ir: &MpIR,
+  table: &Buf<MpInst>,
+  roots: &Buf<U64>,
+  seen: &mut Buf<String>,
+  todo: &mut Buf<MmTodo>
+) {
+  val cs = mpCallees(ir, roots)
+  for (i in 0u64 until cs.len) {
+    val j = mpInstance(table, cs[i])
+    if (j != 0 && !mpHas(seen, cs[i])) {
+      seen.push(cs[i].share())
+      todo.push(MmTodo(table[j - 1].share(), 0))
+    }
+  }
+}
+partial fun mmImplMethods(p: &MpProgram, defaults: Bool): Buf<MpInst> {
+  var out = Buf<MpInst>()
+  for (i in 0u64 until p.impls.len) {
+    val h = p.impls[i].share()
+    for (j in 0u64 until p.traits.len) {
+      if (p.traits[j].name == h.tr) {
+        val ms = p.traits[j].methods.share()
+        for (k in 0u64 until ms.len) {
+          val m = ms[k].share()
+          val g = "${h.tr}.${m.name}"
+          val n = mpInstName(p.ir, g, mpOne(h.head))
+          if (!defaults || (m.hasDefault && mpFuncIdx(p.funcs, n) == 0)) { out.push(MpInst(
+            n,
+            g,
+            mpOne(h.head)
+          )) }
+        }
+        break
+      }
+    }
+  }
+  out
+}
+partial fun mmTraitMethod(p: &MpProgram, generic: &String): Bool {
+  for (i in 0u64 until p.traits.len) {
+    val tr = p.traits[i].share()
+    for (j in 0u64 until tr.methods.len) {
+      val m = tr.methods[j].name.share()
+      if (generic == "${tr.name}.${m}") { return true }
+    }
+  }
+  false
+}
+partial fun mmVia(p: &MpProgram, ir: &MpIR, x: &MpInst): MmVia {
+  val generic = x.generic.share()
+  val args = x.args.share()
+  if (args.len != 0) {
+    if (args.len > 1 && mmTraitMethod(p, generic)) {
+      val j = mpFuncIdx(p.generics, mpInstName(ir, generic, mpOne(args[0])))
+      if (j != 0 && p.generics[j - 1].tparams.len == args.len - 1) {
+        var s = Buf<MpBinding>()
+        mpZip(s, p.generics[j - 1].tparams, 0, args, 1)
+        return MmVia(j, s, true)
+      }
+    }
+    for (i in 0u64 until p.genericImpls.len) {
+      val h = p.genericImpls[i].share()
+      var s = Buf<MpBinding>()
+      if (mpMatch(ir, h.tparams, s, h.head, args[0]) && mpStarts(generic, "${h.tr}.")) {
+        val j = mpFuncIdx(p.generics, mpInstName(ir, generic, mpOne(h.head)))
+        if (j != 0) {
+          val ns = p.generics[j - 1].tparams.share()
+          val skip = h.tparams.len
+          val rest = if (ns.len > skip) ns.len - skip else 0u64
+          if (rest == args.len - 1) {
+            mpZip(s, ns, skip, args, 1)
+            return MmVia(j, s, true)
+          }
+        }
+      }
+    }
+  }
+  val j = mpFuncIdx(p.generics, generic)
+  var s = Buf<MpBinding>()
+  if (j != 0) { mpZip(s, p.generics[j - 1].tparams, 0, args, 0) }
+  MmVia(j, s, false)
+}
+partial fun mmGrowing(ir: &MpIR, todo: &Buf<MmTodo>, j: U64): String {
+  val cur = todo[j].inst.share()
+  var path = Buf<U64>()
+  var prev = todo[j].parent
+  while (prev != 0) {
+    path.push(prev - 1)
+    prev = todo[prev - 1].parent
+  }
+  var k = path.len
+  var last = 0u64
+  var size = 0u64
+  while (k > 0) {
+    val x = todo[path[k - 1]].inst.share()
+    if (x.generic == cur.generic) {
+      val next = mpTotal(ir, x.args)
+      if (last != 0 && size < next && next < mpTotal(ir, cur.args)) {
+        var shown = ""
+        while (last != 0) {
+          val n = todo[path[last - 1]].inst.name.share()
+          shown = "${shown}`${n}` → "
+          last = last - 1
+        }
+        return "${shown}`${cur.name}`"
+      }
+      last = k
+      size = next
+    }
+    k = k - 1
+  }
+  ""
+}
+partial fun mmBad(ir: &MpIR, f: &MpFunc): U64 {
+  val ret = mpBufBad(ir, f.ret, false)
+  if (ret != 0) { return ret }
+  for (i in 0u64 until f.params.len) {
+    val u = mpBufBad(ir, f.params[i].ty, false)
+    if (u != 0) { return u }
+  }
+  var ids = Buf<U64>()
+  mpWalk(ir, f.body, ids)
+  for (i in 0u64 until ids.len) {
+    val u = mpBufBad(ir, ir.nodes[ids[ids.len - i - 1] - 1].ty, false)
+    if (u != 0) { return u }
+  }
+  0
+}
+partial fun mmLimit(n: &String): String =
+  "more than 10000 generic instances (SPEC-v3 §3.2); the last: ${n}"
+partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
+  if (p.generics.len == 0) { return Ok(p.share()) }
+  var todo = Buf<MmTodo>()
+  var roots = Buf<String>()
+  for (i in 0u64 until p.funcs.len) { mmRoot(
+    p.ir,
+    p.instances,
+    mpCode(p.funcs[i], true),
+    roots,
+    todo
+  ) }
+  for (i in 0u64 until p.laws.len) { mmRoot(
+    p.ir,
+    p.instances,
+    mpOne(p.laws[i].claim),
+    roots,
+    todo
+  ) }
+  for (i in 0u64 until p.consts.len) { mmRoot(
+    p.ir,
+    p.instances,
+    mpOne(p.consts[i].init),
+    roots,
+    todo
+  ) }
+  for (i in 0u64 until p.ctFuncs.len) { mmRoot(
+    p.ir,
+    p.instances,
+    mpCode(p.ctFuncs[i].f, false),
+    roots,
+    todo
+  ) }
+  val defaults = mmImplMethods(p, true)
+  for (i in 0u64 until defaults.len) { todo.push(MmTodo(defaults[i].share(), 0)) }
+  var ir = p.ir.share()
+  var fs = p.funcs.share()
+  var done = Buf<String>()
+  var more = Buf<MpInst>()
+  var j = 0u64
+  while (j < todo.len) {
+    val x = todo[j].inst.share()
+    val n = x.name.share()
+    val generic = x.generic.share()
+    j = j + 1
+    if (!mpHas(done, n)) {
+      done.push(n.share())
+      if (mpFuncIdx(p.funcs, n) == 0) {
+        if (done.len > 10000) { return Err(mmLimit(n)) }
+        if (mpHasTvar(
+          ir,
+          x.args
+        )) { return Err("Mono: internal error: instance `${n}` of monomorphic code mentions a type parameter") }
+        val via = mmVia(p, ir, x)
+        if (via.index == 0) { return Err("Mono: internal error: unknown generic function `${generic}`") }
+        val gf = p.generics[via.index - 1].share()
+        val shown = mmGrowing(ir, todo, j - 1)
+        if (shown != "") {
+          return Err(mpError(
+            gf.pos,
+            "polymorphic recursion: the instances of `${generic}` grow without end (${shown}); a generic function may call itself only at its own type parameters"
+          ))
+        }
+        if (gf.body == 0) { return Err("Mono: internal error: `${n}` needs an impl's `${generic}` and there is none") }
+        val m = MpMaps("subst", via.sigma.share(), p.instances.share())
+        val f = mpMapFunc(ir, p.datas, m, gf, false)
+        var info = x.share()
+        if (via.via) {
+          var args = Buf<U64>()
+          for (i in 0u64 until gf.tparams.len) {
+            val v = gf.tparams[i].share()
+            val u = mpLookup(m.sigma, v)
+            args.push(if (u != 0) u else ir.basic("tvar", v))
+          }
+          info = MpInst(n.share(), gf.name.share(), args)
+        }
+        val bad = mmBad(ir, f)
+        if (bad != 0) {
+          val e = mpTyText(ir, bad)
+          return Err(mpError(
+            gf.pos,
+            "not implemented yet: `Buf<${e}>` (elements of type Bool, U8..U128, I8..I128, F32 or F64), in the instance `${n}`"
+          ))
+        }
+        more.push(info.share())
+        fs.push(MpFunc(f.pos, n.share(), f.params.share(), f.ret, f.body, f.flags.share(), f.pres.share(), f.posts.share(), f.loopInvs.share(),
+          f.retLabels, f.bindLabels.share(), f.decreasesList.share(), Buf<String>(), f.eff, Buf<String>(), Some(info), Buf<MpNames>(), f.hostSig.share()))
+        val cs = mpCallees(ir, mpCode(gf, true))
+        for (i in 0u64 until cs.len) {
+          val a = mpInstance(p.instances, cs[i])
+          if (a != 0) {
+            val y = mpRename(ir, p.datas, m, a)
+            if (!mpHas(done, y.name)) { todo.push(MmTodo(y, j)) }
+          }
+        }
+      }
+    }
+  }
+  val methods = mmImplMethods(p, false)
+  for (i in 0u64 until methods.len) { more.push(methods[i].share()) }
+  var table = p.instances.share()
+  for (i in 0u64 until more.len) {
+    if (mpInstance(p.instances, more[i].name) == 0) { table.push(more[i].share()) }
+  }
+  Ok(MpProgram(ir, p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), p.generics.share(), table,
+    p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share()))
+}
