@@ -1,0 +1,184 @@
+package cleverc
+
+
+enum MfBinding {
+  Val(val op: FOp), Slot(val id: U64,val w: U64), Mem(val ptr: FOp), Slice(val ptr: FOp,val len: FOp)
+}
+enum MfLoc { Val(val op: FOp), Slot(val id: U64,val w: U64), Mem(val a: FAddr) }
+data MfCowKill(val top: Bool,val keys: Buf<Buf<Bytes>>)
+data MfCowSum(val top: Bool,val kills: Buf<Buf<Bytes>>,val est: Buf<Buf<Bytes>>)
+data MfGpuLoop(val func: Bytes,val exit: Bytes,val loop: Bytes,val pos: MfPosCore,val writable: Buf<Bool>,val extents: Buf<FExtent>)
+data MfCell(val op: FOp,val drop: FOptStr)
+data MfVars(val names: FlowIndex,val values: Buf<MfBinding>)
+data MfFieldMap(val names: FlowIndex,val values: Buf<FOp>)
+data MfLowerSt(val unrollLeft: U64,val locals: Buf<FLocal>,val prologue: Buf<FI>,val code: Buf<FI>,
+  val labels: U64,val vars: MfVars,val varSlots: Buf<U64>,val dataPtrs: MfFieldMap,
+  val assumed: Buf<Bytes>,val notUsed: Buf<MfNames>,val thunks: Buf<FFunc>,val sites: Buf<FSite>,
+  val here: MfText,val ghost: Bool,val gpuLoops: Buf<MfGpuLoop>,val ptrExtents: Buf<FExtent>,
+  val loadBounds: Buf<FBound>,val heapScopes: Buf<Buf<MfCell>>,val vcFields: MfFieldMap,val cowFacts: Buf<Buf<Bytes>>)
+data MfMeasure(val op: FOp,val w: U64)
+data MfLower(val st: MfLowerSt,val bodies: Buf<Buf<FI>>,val error: Bytes,
+  val brk: FOptStr,val brkScopes: U64,val recGroup: Buf<Bytes>,val measure: Buf<MfMeasure>,val sret: Bool,val fname: Bytes,val parUniqueBufs: Bool,val source: Bytes,val cowOn: Bool,val poison: MfPoison,val stableLens: MfFieldMap)
+data MfSaved(val code: Buf<FI>,val facts: Buf<Buf<Bytes>>)
+partial fun mfFields(): MfFieldMap = MfFieldMap(flowIndex(0),Buf<FOp>())
+partial fun mfLower(bs: Buf<Buf<FI>>): MfLower {
+  val st = MfLowerSt(12000,Buf<FLocal>(),Buf<FI>(),Buf<FI>(),0,MfVars(flowIndex(0),Buf<MfBinding>()),
+    Buf<U64>(),mfFields(),Buf<Bytes>(),Buf<MfNames>(),Buf<FFunc>(),Buf<FSite>(),MfText(MfPosCore(0,0),Bytes()),
+    false,Buf<MfGpuLoop>(),Buf<FExtent>(),Buf<FBound>(),Buf<Buf<MfCell>>(),mfFields(),Buf<Buf<Bytes>>())
+  MfLower(st,bs,Bytes(),FOptStr(false,Bytes()),0,Buf<Bytes>(),Buf<MfMeasure>(),false,Bytes(),false,Bytes(),false,MfPoison(false,mfCowEmpty()),mfFields())
+}
+partial fun mfScalarW(t: &MfTy): U64 {
+  if (t is MfTy.Bool) { return 1 }
+  if (t is MfTy.Uint) { return t.w }
+  if (t is MfTy.Sint) { return t.w }
+  if (t is MfTy.Float) { return t.w }
+  0u64
+}
+partial fun mfValTy(t: &MfTy): FTy {
+  if (t is MfTy.Vec) { return FTy(t.lane,t.n) }
+  if (t is MfTy.Buf || t is MfTy.RawPtr) { return mfPtr() }
+  val w = mfScalarW(t)
+  mfBv(if (w == 0) 255u64 else w)
+}
+partial fun MfLower.fail(&mut this,msg: Bytes): FOp {
+  if (this.error.len == 0) { this.error = msg }
+  mfAbsent()
+}
+partial fun MfLower.fresh(&mut this,t: FTy,name: Bytes,mutable: Bool): U64 {
+  val id = this.st.locals.len
+  this.st.locals.push(FLocal(id,name,t,mutable,0))
+  id
+}
+partial fun MfLower.temp(&mut this,w: U64): U64 = this.fresh(mfBv(w),b"t",false)
+partial fun MfLower.emit(&mut this,i: FI) { this.st.code.push(i) }
+partial fun mfKeyPrefix(a: &Buf<Bytes>,b: &Buf<Bytes>): Bool {
+  if (a.len > b.len) { return false }
+  for (j in 0u64 until a.len) { if (!feq(a[j],b[j])) { return false } }
+  true
+}
+partial fun mfContainsKey(xs: &Buf<Buf<Bytes>>,key: &Buf<Bytes>): Bool {
+  for (j in 0u64 until xs.len) { if (xs[j].len == key.len && mfKeyPrefix(xs[j],key)) { return true } }
+  false
+}
+partial fun MfCowKill.add(&mut this,key: Buf<Bytes>) {
+  if (this.top) { return }
+  var xs = Buf<Buf<Bytes>>()
+  xs.push(key.share())
+  for (j in 0u64 until this.keys.len) {
+    if (mfKeyPrefix(this.keys[j],key)) { return }
+    if (!mfKeyPrefix(key,this.keys[j])) { xs.push(this.keys[j].share()) }
+  }
+  this.keys = xs
+}
+partial fun MfCowKill.union(&mut this,b: &MfCowKill) {
+  if (this.top || b.top) { this = MfCowKill(true,Buf<Buf<Bytes>>()); return }
+  for (j in 0u64 until b.keys.len) { this.add(b.keys[j].share()) }
+}
+partial fun MfCowKill.hits(&this,key: &Buf<Bytes>): Bool {
+  if (this.top) { return true }
+  for (j in 0u64 until this.keys.len) { if (mfKeyPrefix(this.keys[j],key) || mfKeyPrefix(key,this.keys[j])) { return true } }
+  false
+}
+partial fun MfLower.cowKill(&mut this,k: &MfCowKill) {
+  var xs = Buf<Buf<Bytes>>()
+  for (j in 0u64 until this.st.cowFacts.len) {
+    if (!k.hits(this.st.cowFacts[j])) { xs.push(this.st.cowFacts[j].share()) }
+  }
+  this.st.cowFacts = xs
+}
+partial fun MfLower.begin(&mut this): MfSaved {
+  val saved = MfSaved(this.st.code.share(),this.st.cowFacts.share())
+  this.st.code = Buf<FI>()
+  saved
+}
+partial fun MfLower.collect(&mut this,s: MfSaved,seq: Bool): U64 {
+  val xs = this.st.code.share()
+  this.st.code = s.code.share()
+  if (!seq) {
+    var kept = Buf<Buf<Bytes>>()
+    for (j in 0u64 until s.facts.len) {
+      if (mfContainsKey(this.st.cowFacts,s.facts[j])) { kept.push(s.facts[j].share()) }
+    }
+    this.st.cowFacts = kept
+  }
+  mfBody(this.bodies,xs)
+}
+partial fun MfLower.label(&mut this,prefix: &Bytes): Bytes {
+  val n = this.st.labels
+  this.st.labels = n+1
+  ll2(prefix,lnum(n))
+}
+partial fun MfLower.bindVar(&mut this,n: &Bytes,b: MfBinding) {
+  val d = this.st.vars.names.add(n)-1
+  if (d == this.st.vars.values.len) { this.st.vars.values.push(b) } else { this.st.vars.values[d] = b }
+  val old = this.st.vcFields.names.find(n)
+  if (old > 0) { this.st.vcFields.values[old-1] = mfAbsent() }
+}
+partial fun MfLower.zext64(&mut this,o: FOp,w: U64): FOp {
+  if (w == 64) { return o }
+  if (o.w != 0) { return lword(o.v) }
+  val d = this.fresh(mfBv(64),b"ix",false)
+  this.emit(FI.Zext(d,w,64,o))
+  lloc(d)
+}
+partial fun MfLower.need(&mut this,o: FOp): FOp = if (o.w == 255) this.fail(b"expected a value, got Unit") else o
+partial fun MfLower.bin(&mut this,op: U8,w: U64,a: FOp,b: FOp,name: Bytes): FOp {
+  val d = this.fresh(mfBv(if (lcmp(op)) 1u64 else w),name,false)
+  this.emit(FI.Bin(d,op,w,a,b))
+  lloc(d)
+}
+partial fun MfLower.bn(&mut this,op: U8,w: U64,a: FOp,b: FOp): FOp = this.bin(op,w,a,b,b"t")
+partial fun MfLower.hinted(&mut this,v: Bool,o: FOp): FOp {
+  val j = o.v.truncU64()
+  if (o.w != 0 || j >= this.st.locals.len) { return o }
+  val h = if (v) 2u8 else 1u8
+  if (this.st.locals[j].mutable && mfHas(this.st.varSlots,j)) {
+    val d = this.fresh(this.st.locals[j].t,b"hint",false)
+    this.emit(FI.Mov(d,o))
+    this.st.locals[d].hint = h
+    return lloc(d)
+  }
+  val old = this.st.locals[j].hint
+  this.st.locals[j].hint = if (old == 0 || old == h) h else 0u8
+  o
+}
+partial fun mfNegHints(bs: &Buf<Buf<FI>>,id: U64,ls: &mut Buf<FLocal>) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Not && i.w == 1 && i.a.w == 0 && ls[i.d].hint == 0) {
+      val h = ls[i.a.v.truncU64()].hint
+      if (h != 0) { ls[i.d].hint = 3u8-h }
+    }
+    if (!(i is FI.Switch)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { mfNegHints(bs,ids[k],ls) }
+    }
+  }
+}
+partial fun MfLower.site(&mut this,r: U8): U64 {
+  val k = this.st.sites.len
+  val info = this.st.here.share()
+  this.st.sites.push(FSite(info.pos.line,info.pos.col,info.text.share(),r,Buf<Bytes>()))
+  k
+}
+partial fun MfLower.trapNow(&mut this,r: U8) {
+  if (!this.st.ghost) { val k = this.site(r); this.emit(FI.Trap(r,k)) }
+}
+partial fun MfLower.trapIf(&mut this,c: FOp,r: U8) {
+  if (this.st.ghost) {
+    val d = this.fresh(mfBv(1),b"ghost",false)
+    this.emit(FI.Not(d,1,c))
+    this.emit(FI.Assume(lloc(d),b"ghost"))
+  } else {
+    val k = this.site(r)
+    val yes = mfBody(this.bodies,mfInst(FI.Trap(r,k)))
+    val no = mfBody(this.bodies,Buf<FI>())
+    this.emit(FI.Ite(c,yes,no))
+  }
+}
+partial fun MfLower.stabilize(&mut this,o: FOp): FOp {
+  if (!mfHit(o,this.st.varSlots)) { return o }
+  val d = this.fresh(this.st.locals[o.v.truncU64()].t,b"snap",false)
+  this.emit(FI.Mov(d,o))
+  lloc(d)
+}

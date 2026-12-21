@@ -1,0 +1,672 @@
+package cleverc
+
+import self.syntax.*
+import self.base.bytesLess
+import std.strings.*
+
+partial fun stripPositions(s: &String): String {
+  val ps = s.split("{ line := ")
+  var out = stringBuilder()
+  out.add(ps.at(0))
+  for (i in 1u64 until ps.size()) {
+    val part = ps.at(i)
+    val more = part.split(" }")
+    if (more.at(0).split(", col := ").size() == 2) {
+      out.add("_")
+      for (j in 1u64 until more.size()) {
+        if (j > 1) { out.add(" }") }
+        out.add(more.at(j))
+      }
+    } else { out.add("{ line := $part") }
+  }
+  out.build()
+}
+partial fun sha(s: &String): String = shaBytes(s.utf8)
+partial fun codeHashOf(repr: &String): String = sha(stripPositions(repr))
+partial fun withKeys(keys: &Buf<StringPair>, s: &String): String {
+  if (keys.len == 0 || !s.contains("::/")) { return s.share() }
+  var out = s.share()
+  for (i in 0u64 until keys.len) {
+    val g = keys[i].first.share()
+    val ps = out.split(g)
+    if (ps.size() > 1) {
+      var acc = ps.at(0)
+      for (j in 1u64 until ps.size()) {
+        val p = ps.at(j)
+        val pb = p.utf8
+        val ab = acc.utf8
+        val end = p.len == 0 || !isIdentChar(pb[0].toU32())
+        val c = if (acc.len == 0) 0u8 else ab[acc.len-1]
+        val start = !isIdentChar(c.toU32()) && c != 58 && c != 47
+        val k = if (start && end) keys[i].second.share() else g.share()
+        acc = "$acc$k$p"
+      }
+      out = acc
+    }
+  }
+  out
+}
+partial fun oneLine(s: &String): String {
+  val ls = s.split("\n")
+  var out = Buf<String>()
+  for (i in 0u64 until ls.size()) {
+    val t = trimAscii(ls.at(i))
+    if (t != "") { out.push(t) }
+  }
+  strJoin(out," ")
+}
+
+data Item(val kind: String, val name: String, val rest: String)
+data LockDep(val name: String, val items: Buf<Item>)
+data LockFile(val toolchain: Buf<StringPair>, val deps: Buf<LockDep>)
+fun Item.render(&this): String {
+  val rest = if (this.rest == "") "" else " ${this.rest}"
+  "  ${this.kind} ${this.name}$rest"
+}
+partial fun LockFile.render(&this): String {
+  var out = stringBuilder()
+  out.add("# clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package\n# uses. Written by `clever lock --accept`; `clever build` fails when it differs.\nversion 1\n")
+  for (i in 0u64 until this.toolchain.len) {
+    out.add("toolchain ${this.toolchain[i].first} ${this.toolchain[i].second}\n")
+  }
+  for (i in 0u64 until this.deps.len) {
+    out.add("dep ${this.deps[i].name}\n")
+    for (j in 0u64 until this.deps[i].items.len) { out.add("${this.deps[i].items[j].render()}\n") }
+  }
+  out.build()
+}
+partial fun splitSpace(s: &String): StringPair {
+  val n = s.find(" ") ?: return StringPair(s.share(),"")
+  StringPair(s.slice(0,n)!!,s.slice(n+1,s.len)!!)
+}
+partial fun parseLock(text: &String): Result<LockFile,String> {
+  var l = LockFile(Buf<StringPair>(),Buf<LockDep>())
+  val ls = text.split("\n")
+  for (i in 0u64 until ls.size()) {
+    val raw = ls.at(i)
+    val prefix = "clever.lock:${i+1}:"
+    if (raw.startsWith("#") || trimAscii(raw) == "") {}
+    else if (raw.startsWith("version ")) {
+      if (raw != "version 1") { return Err("$prefix unknown version") }
+    } else if (raw.startsWith("toolchain ")) {
+      l.toolchain.push(splitSpace(raw.slice(10,raw.len)!!))
+    } else if (raw.startsWith("dep ")) {
+      l.deps.push(LockDep(raw.slice(4,raw.len)!!,Buf<Item>()))
+    } else if (raw.startsWith("  ")) {
+      if (l.deps.len == 0) { return Err("$prefix an item outside a `dep`") }
+      val k = l.deps[l.deps.len-1].name.share()
+      val line = raw.slice(2,raw.len)!!
+      if (!line.contains(" ")) { return Err("$prefix bad item") }
+      val a = splitSpace(line)
+      val b = splitSpace(a.second)
+      for (j in 0u64 until l.deps.len) {
+        if (l.deps[j].name == k) {
+          var d = l.deps[j].share()
+          d.items.push(Item(a.first.share(),b.first.share(),b.second.share()))
+          l.deps[j] = d
+        }
+      }
+    } else { return Err("$prefix unexpected line") }
+  }
+  Ok(l)
+}
+partial fun statusOf(i: &Item): String = i.rest.split(" ").at(0)
+fun describe(i: &Item): String {
+  val kind = if (i.kind == "def") "definition" else if (i.kind == "cap") "capability class" else i.kind.share()
+  "$kind ${i.name}"
+}
+partial fun LockFile.items(&this, k: &String): Buf<Item> {
+  for (i in 0u64 until this.deps.len) { if (this.deps[i].name == k) { return this.deps[i].items.share() } }
+  Buf<Item>()
+}
+partial fun findItem(xs: &Buf<Item>, it: &Item): Item? {
+  for (i in 0u64 until xs.len) {
+    if (xs[i].kind == it.kind && xs[i].name == it.name) { return xs[i].share() }
+  }
+  null
+}
+partial fun secondPart(r: &String, sep: &String): String {
+  val ps = r.split(sep)
+  if (ps.size() > 1) ps.at(1) else ""
+}
+partial fun hashPart(r: &String, p: &String): String = secondPart(r,"$p=").split(" ").at(0)
+partial fun changed(j: &Item, i: &Item): String {
+  if (i.kind == "law") {
+    if (statusOf(j) != statusOf(i)) { return "law ${i.name} changed from ${statusOf(j)} to ${statusOf(i)}" }
+    return "law ${i.name} changed: ${i.rest}"
+  }
+  if (i.kind == "def") {
+    var what = Buf<String>()
+    if (hashPart(j.rest,"code") != hashPart(i.rest,"code")) { what.push("code") }
+    if (hashPart(j.rest,"spec") != hashPart(i.rest,"spec")) { what.push("spec") }
+    val a = secondPart(j.rest," sig=")
+    val b = secondPart(i.rest," sig=")
+    val sd = if (a != b) "; signature $a -> $b" else ""
+    val parts = strJoin(what,", ")
+    return "definition ${i.name} changed (${parts})$sd"
+  }
+  "${describe(i)} changed: ${j.rest} -> ${i.rest}"
+}
+partial fun diff(old: &LockFile, new: &LockFile): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until new.toolchain.len) {
+    val e = new.toolchain[i].share()
+    val v = pairLookup(old.toolchain,e.first)
+    if (v == null) { out.push("toolchain: new ${e.first} ${e.second}") }
+    else if (v != e.second) { out.push("toolchain: ${e.first} changed from ${v.share()} to ${e.second}") }
+  }
+  for (i in 0u64 until old.toolchain.len) {
+    val e = old.toolchain[i].share()
+    if (pairLookup(new.toolchain,e.first) == null) { out.push("toolchain: ${e.first} ${e.second} no longer used") }
+  }
+  var names = Buf<String>()
+  for (i in 0u64 until old.deps.len) { names.push(old.deps[i].name.share()) }
+  for (i in 0u64 until new.deps.len) { names.push(new.deps[i].name.share()) }
+  val pkgs = sortedStrings(names,true)
+  for (pi in 0u64 until pkgs.len) {
+    val k = pkgs[pi].share()
+    val o = old.items(k)
+    val n = new.items(k)
+    if (o.len == 0 && n.len > 0) { out.push("$k: new dependency") }
+    if (n.len == 0 && o.len > 0) { out.push("$k: no longer used") }
+    var gone = Buf<Item>()
+    for (j in 0u64 until o.len) { if (findItem(n,o[j]) == null) { gone.push(o[j].share()) } }
+    var moved = Buf<String>()
+    for (idx in 0u64 until n.len) {
+      val i = n[idx].share()
+      val j = findItem(o,i)
+      if (j == null) {
+        var found = false
+        for (g in 0u64 until gone.len) {
+          val it = gone[g].share()
+          if (it.kind == "def" && i.kind == "def" && it.rest == i.rest && !strMember(moved,it.name)) {
+            moved.push(it.name.share())
+            out.push("$k: definition ${it.name} moved to ${i.name} (the same code, spec and signature)")
+            found = true
+            break
+          }
+        }
+        if (!found) { out.push("$k: new ${describe(i)}") }
+      } else if (j.rest != i.rest) { out.push("$k: ${changed(j,i)}") }
+    }
+    for (j in 0u64 until gone.len) {
+      if (!strMember(moved,gone[j].name)) { out.push("$k: ${describe(gone[j])} removed") }
+    }
+  }
+  out
+}
+
+// unsafeBlocksE, unsafeBlocksLV and unsafeBlocksS collect in source order.
+data SyntaxSearch(val blocks: Buf<U64>)
+partial fun SyntaxSearch.args(&mut this, a: &SyntaxArena, args: &Buf<Arg>) {
+  for (i in 0u64 until args.len) {
+    this.expr(a,args[i].value)
+  }
+}
+partial fun SyntaxSearch.chunks(&mut this, a: &SyntaxArena, srcs: &Buf<ChunkSrc>) {
+  for (i in 0u64 until srcs.len) {
+    this.expr(a,srcs[i].src)
+    this.expr(a,srcs[i].size)
+  }
+}
+partial fun SyntaxSearch.expr(&mut this, a: &SyntaxArena, idx: U64?) {
+  if (idx == null) { return }
+  val e = a.exprs[idx].share()
+  when (e) {
+    is Expr.Unary -> this.expr(a,e.arg)
+    is Expr.Field -> { this.expr(a,e.recv) }
+    is Expr.TupleField -> this.expr(a,e.recv)
+    is Expr.TryE -> this.expr(a,e.e)
+    is Expr.Unwrap -> this.expr(a,e.e)
+    is Expr.IsE -> { this.expr(a,e.e) }
+    is Expr.Binary -> { this.expr(a,e.lhs); this.expr(a,e.rhs) }
+    is Expr.Elvis -> { this.expr(a,e.lhs); this.expr(a,e.rhs) }
+    is Expr.Index -> { this.expr(a,e.arr); this.expr(a,e.idx) }
+    is Expr.Call -> {
+      if (e.callee == "unsafe" && e.args.len == 1 && e.args[0].name.share() == null &&
+          a.exprs[e.args[0].value].share() is Expr.Block) { this.blocks.push(e.args[0].value) }
+      this.args(a,e.args)
+    }
+    is Expr.TyCall -> {
+      this.args(a,e.args)
+    }
+    is Expr.VecCons -> { this.args(a,e.args) }
+    is Expr.BufCons -> { this.args(a,e.args) }
+    is Expr.MethodCall -> { this.expr(a,e.recv); this.args(a,e.args) }
+    is Expr.SafeMember -> {
+      this.expr(a,e.recv)
+      val args = e.args.share()
+      if (args != null) { this.args(a,args) }
+    }
+    is Expr.IfE -> { this.expr(a,e.cond); this.expr(a,e.thenB); this.expr(a,e.elseB) }
+    is Expr.WhenE -> {
+      for (i in 0u64 until e.arms.len) { this.expr(a,e.arms[i].cond); this.expr(a,e.arms[i].body) }
+      this.expr(a,e.elseB)
+    }
+    is Expr.WhenS -> {
+      this.expr(a,e.subj)
+      for (i in 0u64 until e.arms.len) {
+        this.expr(a,e.arms[i].body)
+      }
+      this.expr(a,e.elseB)
+    }
+    is Expr.Block -> this.stmts(a,e.stmts)
+    is Expr.Lambda -> {
+      this.stmts(a,e.body)
+    }
+    is Expr.Arena -> this.expr(a,e.body)
+    is Expr.ArrayLit -> { for (i in 0u64 until e.elems.len) { this.expr(a,e.elems[i]) } }
+    is Expr.Tuple -> { for (i in 0u64 until e.elems.len) { this.expr(a,e.elems[i]) } }
+    is Expr.StrLit -> { for (i in 0u64 until e.exprs.len) { this.expr(a,e.exprs[i]) } }
+    is Expr.ArrayRepeat -> {
+      this.expr(a,e.elem)
+    }
+    is Expr.ParReduce -> {
+      this.expr(a,e.grain)
+      this.chunks(a,e.srcs)
+      this.expr(a,e.body)
+    }
+    else -> {}
+  }
+}
+partial fun SyntaxSearch.lv(&mut this, a: &SyntaxArena, idx: U64) {
+  val l = a.lvalues[idx].share()
+  when (l) {
+    is LValue.Var -> {}
+    is LValue.Field -> { this.lv(a,l.base) }
+    is LValue.Index -> { this.lv(a,l.base); this.expr(a,l.idx) }
+  }
+}
+partial fun SyntaxSearch.stmts(&mut this, a: &SyntaxArena, ss: &Buf<U64>) {
+  for (i in 0u64 until ss.len) {
+    val s = a.stmts[ss[i]].share()
+    when (s) {
+      is Stmt.ValDecl -> { this.expr(a,s.init) }
+      is Stmt.VarDecl -> { this.expr(a,s.init) }
+      is Stmt.Expr -> this.expr(a,s.e)
+      is Stmt.ValTuple -> {
+        this.expr(a,s.init)
+      }
+      is Stmt.Assign -> { this.lv(a,s.target); this.expr(a,s.value) }
+      is Stmt.Ret -> this.expr(a,s.value)
+      is Stmt.ForRange -> {
+        this.expr(a,s.lo); this.expr(a,s.hi); this.stmts(a,s.body)
+      }
+      is Stmt.LanesFor -> {
+        this.expr(a,s.lo); this.expr(a,s.hi); this.stmts(a,s.body)
+      }
+      is Stmt.ForChunks -> { this.chunks(a,s.srcs); this.stmts(a,s.body) }
+      is Stmt.WhileLoop -> { this.expr(a,s.cond); this.expr(a,s.measure); this.stmts(a,s.body) }
+      is Stmt.ForIn -> {
+        this.expr(a,s.src); this.stmts(a,s.body)
+      }
+      is Stmt.Brk -> {}
+    }
+  }
+}
+partial fun funBodyUnsafeBlocks(a: &SyntaxArena, b: &FunBody): Buf<U64> {
+  var search = SyntaxSearch(Buf<U64>())
+  when (b) {
+    is FunBody.Expr -> search.expr(a,b.e)
+    is FunBody.Block -> search.stmts(a,b.stmts)
+    FunBody.None -> {}
+  }
+  search.blocks.share()
+}
+
+// Inputs supplied by Core.Walk, Core.Caps and Hash.Canon. Functions and
+// implementations are in concrete-then-generic order, operations in fold order.
+data DefHash(val name: String, val kind: String, val code: String, val spec: String)
+data LockParam(val mode: BorrowKind, val ty: String)
+enum LockOp {
+  Call(val callee: String), Intrinsic(val repr: String), Prim(val repr: String), SliceOp(val op: String)
+}
+// Only fields observed or updated in Lock.lean. The driver keeps Core
+// expressions behind the clause and claim indices, and the function's
+// untouched fields behind coreIndex.
+data LockRequires(val pos: Pos, val clause: U64, val text: String, val boundary: Bool)
+data LockEnsures(val pos: Pos, val claim: U64, val text: String, val proof: String?, val proofPos: Pos)
+data LockEff(val isPartial: Bool, val isSuspend: Bool, val abort: Bool)
+data LockFunc(val pos: Pos, val name: String, val params: Buf<LockParam>, val ret: String,
+  val isExtern: Bool, val hw: String?, val requires: Buf<LockRequires>, val ensures: Buf<LockEnsures>,
+  val eff: LockEff, val noabort: Bool, val noabortStrict: Bool, val cold: Bool,
+  val inlineAlways: Bool, val musttail: Bool, val preserveNone: Bool, val isPure: Bool,
+  val models: String?, val tparams: Buf<String>, val instOf: String?,
+  val coreIndex: U64, val ops: Buf<LockOp>, val typesRepr: String)
+data FuncSpec(val ensures: Buf<LockEnsures>, val noabort: Bool, val noabortStrict: Bool)
+partial fun funcCode(f: &LockFunc): LockFunc {
+  var code = f.share()
+  code.pos = Pos()
+  code.ensures = Buf<LockEnsures>()
+  code.noabort = false
+  code.noabortStrict = false
+  code.cold = false
+  code.inlineAlways = false
+  code.musttail = false
+  code.preserveNone = false
+  for (i in 0u64 until f.requires.len) {
+    var rq = f.requires[i].share()
+    rq.text = ""
+    code.requires[i] = rq
+  }
+  code.eff = LockEff(false,false,true)
+  code
+}
+partial fun funcSpec(f: &LockFunc): FuncSpec {
+  var clauses = Buf<LockEnsures>()
+  for (i in 0u64 until f.ensures.len) {
+    var e = f.ensures[i].share()
+    e.text = ""
+    clauses.push(e)
+  }
+  FuncSpec(clauses,f.noabort,f.noabortStrict)
+}
+data LockLaw(val name: String, val claimed: Bool)
+data LockInput(val entries: Buf<DefHash>, val funcs: Buf<LockFunc>, val impls: Buf<StringPair>,
+  val caps: Buf<StringPair>, val worldCaps: Buf<String>, val laws: Buf<LockLaw>,
+  val holders: Buf<StringPair>)
+fun emptyLockInput(): LockInput = LockInput(Buf<DefHash>(),Buf<LockFunc>(),Buf<StringPair>(),
+  Buf<StringPair>(),Buf<String>(),Buf<LockLaw>(),Buf<StringPair>())
+partial fun LockInput.func(&this, name: &String): LockFunc? {
+  for (i in 0u64 until this.funcs.len) { if (this.funcs[i].name == name) { return this.funcs[i].share() } }
+  null
+}
+partial fun defHashes(p: &LockInput): Buf<DefHash> {
+  var out = Buf<DefHash>()
+  for (i in 0u64 until p.entries.len) {
+    val e = p.entries[i].share()
+    var k = e.kind.share()
+    if (k == "fun" || k == "generic") {
+      val f = p.func(e.name)
+      if (f != null) { k = if (f.isExtern) "extern" else if (f.tparams.len == 0) "fun" else "generic" }
+    }
+    out.push(DefHash(e.name.share(),k,"sha256:${e.code}","sha256:${e.spec}"))
+  }
+  out
+}
+partial fun sigOf(f: &LockFunc): String {
+  var ps = Buf<String>()
+  for (i in 0u64 until f.params.len) {
+    val m = when (f.params[i].mode) {
+      BorrowKind.Own -> ""
+      BorrowKind.Ref -> "&"
+      BorrowKind.RefMut -> "&mut "
+    }
+    ps.push("$m${f.params[i].ty}")
+  }
+  val args = strJoin(ps,", ")
+  "($args): ${f.ret}"
+}
+partial fun pkgOfLine(r: &Resolved, ln: U64): String? {
+  for (i in 0u64 until r.segs.len) {
+    val s = r.segs[i].share()
+    if (s.start <= ln && ln < s.start+s.text.split("\n").size()) { return s.pkg.share() }
+  }
+  null
+}
+partial fun ownerIndex(r: &Resolved): NameIndex {
+  var ns = nameIndex(r.owner.len)
+  for (i in 0u64 until r.owner.len) {
+    if (!ns.has(r.owner[i].first)) { ns.insert(r.owner[i].first,i) }
+  }
+  ns
+}
+partial fun pkgOfWith(owners: &NameIndex, r: &Resolved, p: &LockInput, name: &String): String? {
+  var n = name.share()
+  if (n.contains("::") && n.contains("<")) {
+    n = n.split("\$\$par").at(0)
+    for (i in 0u64 until p.impls.len) {
+      val tr = "${p.impls[i].first}."
+      val h = "<${p.impls[i].second}>"
+      if (n.startsWith(tr) && n.endsWith(h)) {
+        var line: U64? = null
+        for (j in 0u64 until p.funcs.len) {
+          val f = p.funcs[j].share()
+          if (f.name.startsWith(tr) && f.name.endsWith(h) && (f.instOf.share() ?: ">").endsWith(">")) {
+            if (line == null) { line = f.pos.line }
+            if (f.name == n) { line = f.pos.line; break }
+          }
+        }
+        val l = line
+        if (l != null) {
+          val pkg = pkgOfLine(r,l)
+          if (pkg != null) { return pkg.share() }
+        }
+        break
+      }
+    }
+  }
+  val q = n.split("<").at(0).split("::")
+  if (q.size() >= 2) { return q.at(0).replace("/",".") }
+  val idx = owners.get(n)
+  if (idx.len > 0) { return r.owner[idx[0]].second.share() }
+  null
+}
+partial fun pkgOf(r: &Resolved, p: &LockInput, name: &String): String? = pkgOfWith(ownerIndex(r),r,p,name)
+partial fun depOf(owners: &NameIndex, r: &Resolved, p: &LockInput, name: &String): String? {
+  val pkg = pkgOfWith(owners,r,p,name) ?: return null
+  if (pkg == "" || pkg == r.rootPkg) { return null }
+  pkg
+}
+partial fun depOfPos(r: &Resolved, ln: U64): String? {
+  for (i in 0u64 until r.segs.len) {
+    val s = r.segs[i].share()
+    if (!s.isEntry && s.start <= ln && ln < s.start+s.text.split("\n").size()) {
+      if (s.pkg == r.rootPkg || s.pkg == "") { return null }
+      return s.pkg.share()
+    }
+  }
+  null
+}
+data OwnedItem(val pkg: String, val item: Item)
+partial fun addItem(out: &mut Buf<OwnedItem>, k: &String, kind: &String, name: &String, rest: &String) {
+  out.push(OwnedItem(k.share(),Item(kind.share(),name.share(),rest.share())))
+}
+partial fun rawOpName(op: &String): String? {
+  if (op == "rawAlloc" || op == "rawFree" || op == "rawLoad" || op == "rawStore" || op == "rawOffset") { return op.share() }
+  null
+}
+partial fun pushUnique(xs: &mut Buf<String>, x: &String) {
+  if (!strMember(xs,x)) { xs.push(x.share()) }
+}
+partial fun functionItems(out: &mut Buf<OwnedItem>, k: &String, f: &LockFunc, hw: &Buf<StringPair>) {
+  for (i in 0u64 until f.requires.len) { addItem(out,k,"requires","${f.name}#${i+1}",oneLine(f.requires[i].text)) }
+  for (i in 0u64 until f.ensures.len) { addItem(out,k,"ensures","${f.name}#${i+1}",oneLine(f.ensures[i].text)) }
+  if (f.isExtern) {
+    val mo = f.models.share() ?: "-"
+    addItem(out,k,"extern",f.name,"pure=${f.isPure} models=$mo sig=${sigOf(f)}")
+  }
+  var used = Buf<String>()
+  var raw = Buf<String>()
+  var uninit = false
+  for (i in 0u64 until f.ops.len) {
+    val op = f.ops[i].share()
+    when (op) {
+      is LockOp.Call -> {
+        val h = pairLookup(hw,op.callee)
+        if (h != null) { pushUnique(used,h) }
+      }
+      is LockOp.Intrinsic -> pushUnique(used,op.repr.replace("Clever.Core.Intrinsic.",""))
+      is LockOp.Prim -> {
+        val t = op.repr.replace("Clever.Prim.","").split(" ").at(0)
+        pushUnique(used,"prim.$t")
+      }
+      is LockOp.SliceOp -> {
+        val rw = rawOpName(op.op)
+        if (rw != null) { pushUnique(raw,rw) }
+        if (op.op == "bufResizeUninit") { uninit = true }
+      }
+    }
+  }
+  for (i in 0u64 until used.len) { addItem(out,k,"intrinsic",oneLine(used[i]),"") }
+  for (i in 0u64 until raw.len) { addItem(out,k,"unsafe","${f.name}.${raw[i]}","rawptr") }
+  if (uninit) { addItem(out,k,"unsafe","${f.name}.resizeUninit","uninit") }
+}
+
+partial fun visitSyntaxFns(r: &Resolved, p: &LockInput, owners: &NameIndex, pkg: String?, name: &String,
+    fd: &FunDecl, out: &mut Buf<OwnedItem>) {
+  var key = pkg
+  if (key.share() == null) { key = depOf(owners,r,p,name) }
+  if (key.share() == null) { key = depOfPos(r,fd.pos.line) }
+  val k = key ?: return
+  if (fd.isUnsafe) { addItem(out,k,"unsafe",name,"fun code=${codeHashOf(reprFunDecl(r.arena,fd))}") }
+  val blocks = funBodyUnsafeBlocks(r.arena,fd.body)
+  for (i in 0u64 until blocks.len) {
+    addItem(out,k,"unsafe","$name#block${i+1}","block hash=${codeHashOf(reprExpr(r.arena,blocks[i]))}")
+  }
+}
+partial fun visitMembers(r: &Resolved, p: &LockInput, owners: &NameIndex, name: &String, sep: &String,
+    fs: &Buf<FunDecl>, impl: Bool, out: &mut Buf<OwnedItem>) {
+  for (i in 0u64 until fs.len) {
+    val k = if (impl) depOfPos(r,fs[i].pos.line) else depOf(owners,r,p,name)
+    val fullName = "$name$sep${fs[i].name}"
+    visitSyntaxFns(r,p,owners,k,fullName,fs[i],out)
+  }
+}
+partial fun visitSyntaxDecls(r: &Resolved, p: &LockInput, owners: &NameIndex, ds: &Buf<U64>, out: &mut Buf<OwnedItem>) {
+  for (i in 0u64 until ds.len) {
+    val d = r.arena.decls[ds[i]].share()
+    when (d) {
+      is Decl.Func -> visitSyntaxFns(r,p,owners,depOf(owners,r,p,d.d.name),d.d.name,d.d,out)
+      is Decl.Data -> {
+        visitMembers(r,p,owners,d.d.name,"\$",d.d.capMembers,false,out)
+        visitMembers(r,p,owners,d.d.name,"\$",d.d.actorMembers,false,out)
+        visitMembers(r,p,owners,d.d.name,"\$",d.d.members,false,out)
+      }
+      is Decl.Enum -> visitMembers(r,p,owners,d.d.name,"\$",d.d.members,false,out)
+      is Decl.Trait -> visitMembers(r,p,owners,d.d.name,".",d.d.methods,false,out)
+      is Decl.Impl -> visitMembers(r,p,owners,d.d.trait,".",d.d.methods,true,out)
+      is Decl.Module -> visitSyntaxDecls(r,p,owners,d.decls,out)
+      else -> {}
+    }
+  }
+}
+partial fun itemLess(x: &Item, y: &Item): Bool =
+  if (x.kind == y.kind) bytesLess(x.name.utf8,y.name.utf8) else bytesLess(x.kind.utf8,y.kind.utf8)
+partial fun insertItem(items: &mut Buf<Item>, x: Item) {
+  var j = items.len
+  while (j > 0 && itemLess(x,items[j-1])) { j -= 1 }
+  var k = j
+  while (k > 0 && items[k-1].kind == x.kind && items[k-1].name == x.name) {
+    if (items[k-1].rest == x.rest) { return }
+    k -= 1
+  }
+  k = items.len
+  items.push(x.share())
+  while (k > j) {
+    val prev = items[k-1].share()
+    items[k] = prev
+    k -= 1
+  }
+  items[j] = x
+}
+partial fun surface(r: &Resolved, p: &LockInput): Buf<LockDep> {
+  val owners = ownerIndex(r)
+  val hashes = defHashes(p)
+  var hw = Buf<StringPair>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val h = f.hw.share()
+    if (f.tparams.len == 0 && h != null) { hw.push(StringPair(f.name.share(),h.share())) }
+  }
+  var items = Buf<OwnedItem>()
+  for (i in 0u64 until hashes.len) {
+    val h = hashes[i].share()
+    val k = depOf(owners,r,p,h.name)
+    if (k != null && h.kind != "law") {
+      val f = p.func(h.name)
+      val sig = if (f == null) "" else " sig=${sigOf(f)}"
+      val rest = "${h.kind} code=${h.code} spec=${h.spec}$sig"; addItem(items,k,"def",h.name,rest)
+    }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val k = depOf(owners,r,p,f.name)
+    if (k != null) { functionItems(items,k,f,hw) }
+  }
+  visitSyntaxDecls(r,p,owners,r.prog.decls,items)
+  for (i in 0u64 until p.caps.len) {
+    val c = p.caps[i].share()
+    val k = depOf(owners,r,p,c.first)
+    if (k != null) { val rest = "models ${c.second}"; addItem(items,k,"cap",c.first,rest) }
+  }
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    val k = depOf(owners,r,p,l.name)
+    if (k != null) {
+      val text = pairLookup(r.lawText,l.name) ?: ""
+      val st = if (l.claimed) "claimed" else "tested"
+      addItem(items,k,"law",l.name,"$st ${oneLine(text)}")
+    }
+  }
+  var names = Buf<String>()
+  for (i in 0u64 until items.len) { pushUnique(names,items[i].pkg) }
+  val pkgs = sortedStrings(names,true)
+  var deps = Buf<LockDep>()
+  for (i in 0u64 until pkgs.len) {
+    var its = Buf<Item>()
+    for (j in 0u64 until items.len) {
+      if (items[j].pkg == pkgs[i]) {
+        val it = items[j].item.share()
+        insertItem(its,Item(it.kind.share(),withKeys(r.publicKeys,it.name),withKeys(r.publicKeys,it.rest)))
+      }
+    }
+    deps.push(LockDep(pkgs[i].share(),its))
+  }
+  deps
+}
+data CapUse(val pkg: String, val cap: String, val name: String)
+partial fun addUse(out: &mut Buf<CapUse>, pkg: &String, cap: &String, name: &String) {
+  for (i in 0u64 until out.len) {
+    if (out[i].pkg == pkg && out[i].cap == cap && out[i].name == name) { return }
+  }
+  out.push(CapUse(pkg.share(),cap.share(),name.share()))
+}
+partial fun mentions(tys: &String, c: &String, m: &String): Bool =
+  tys.contains("\"$m\"") || tys.contains("\"$c\"")
+partial fun mentionedCaps(p: &LockInput, tys: &String, held: &Buf<Buf<String>>, skip: String?): Buf<String> {
+  var cs = Buf<String>()
+  for (i in 0u64 until p.caps.len) {
+    if (mentions(tys,p.caps[i].first,p.caps[i].second)) { cs.push(p.caps[i].first.share()) }
+  }
+  if (tys.contains("\"Io\"")) {
+    for (i in 0u64 until p.worldCaps.len) { cs.push(p.worldCaps[i].share()) }
+  }
+  for (i in 0u64 until held.len) {
+    val h = p.holders[i].first.share()
+    if ((skip == null || h != skip) && tys.contains("\"$h\"")) {
+      for (j in 0u64 until held[i].len) { cs.push(held[i][j].share()) }
+    }
+  }
+  cs
+}
+partial fun capUses(r: &Resolved, p: &LockInput): Buf<CapUse> {
+  val owners = ownerIndex(r)
+  var out = Buf<CapUse>()
+  var held = Buf<Buf<String>>()
+  for (i in 0u64 until p.holders.len) { held.push(Buf<String>()) }
+  for (step in 0u64 until p.holders.len+1) {
+    for (i in 0u64 until p.holders.len) {
+      val h = p.holders[i].share()
+      val name = h.first.share(); val cs = mentionedCaps(p,h.second,held,name)
+      for (j in 0u64 until cs.len) { pushUnique(held[i],cs[j]) }
+    }
+  }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val k = depOf(owners,r,p,f.name)
+    if (k != null) {
+      val cs = mentionedCaps(p,f.typesRepr,held,null)
+      for (j in 0u64 until cs.len) { addUse(out,k,cs[j],f.name) }
+      if (f.isExtern) { addUse(out,k,"extern",f.name) }
+    }
+  }
+  val deps = surface(r,p)
+  for (i in 0u64 until deps.len) {
+    for (j in 0u64 until deps[i].items.len) {
+      val it = deps[i].items[j].share()
+      if (it.kind == "unsafe") { addUse(out,deps[i].name,"unsafe",it.name) }
+    }
+  }
+  out
+}

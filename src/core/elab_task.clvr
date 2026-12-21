@@ -1,0 +1,313 @@
+package cleverc
+
+import self.wire.{wireEvents,wireCaptures,wireMoved,wireLending,wireRewrite}
+
+// Elab.lean 4382–4556.
+partial fun TypePool.hasTaskTyIn(&mut this,env: &Buf<DataDef>,tys: &Buf<NamedTy>,id: U64): Bool {
+  var seen = Buf<U64>()
+  var work = coreOne(id)
+  while (work.len != 0u64) {
+    val k = work.pop()!!
+    if (!coreHasIndex(seen,k)) {
+      seen.push(k)
+      val t = this.ts[k].share()
+      when (t) {
+        is Ty.Record -> {
+          if (lookupTy(tys,t.name) != null) { return true }
+          val i = findRecord(env,t.name)
+          if (i != null) {
+            for (j in 0u64 until env[i].fields.len) { work.push(env[i].fields[j].ty) }
+          }
+        }
+        is Ty.Array -> work.push(t.elem)
+        is Ty.Buf -> work.push(t.elem)
+        is Ty.Slice -> work.push(t.elem)
+        is Ty.Tuple -> { for (j in 0u64 until t.elems.len) { work.push(t.elems[t.elems.len-j-1u64]) } }
+        is Ty.Adt -> {
+          for (j in 0u64 until t.args.len) { work.push(t.args[t.args.len-j-1u64]) }
+          val found = this.enumDef(env,k)
+          if (found != null) {
+            val d = found
+            for (j in 0u64 until d.variants.len) {
+              for (i in 0u64 until d.variants[j].fields.len) { work.push(d.variants[j].fields[i].ty) }
+            }
+          }
+        }
+        else -> {}
+      }
+    }
+  }
+  false
+}
+partial fun TypePool.hasTaskTy(&this,tys: &Buf<NamedTy>,id: U64): Bool {
+  val ty = this.ts[id].share()
+  when (ty) {
+    is Ty.Record -> lookupTy(tys,ty.name) != null
+    is Ty.Array -> this.hasTaskTy(tys,ty.elem)
+    is Ty.Buf -> this.hasTaskTy(tys,ty.elem)
+    is Ty.Slice -> this.hasTaskTy(tys,ty.elem)
+    is Ty.Tuple -> {
+      for (i in 0u64 until ty.elems.len) { if (this.hasTaskTy(tys,ty.elems[i])) { return true } }
+      false
+    }
+    else -> false
+  }
+}
+partial fun CoreArena.allStmtsOf(&this,ss: &Buf<U64>,out: &mut Buf<U64>) {
+  for (i in 0u64 until ss.len) {
+    out.push(ss[i])
+    val s = this.stmts[ss[i]].share()
+    when (s) {
+      is Stmt.ForRange -> this.allStmtsOf(s.body,out)
+      is Stmt.ForChunks -> this.allStmtsOf(s.body,out)
+      is Stmt.While -> this.allStmtsOf(s.body,out)
+      else -> {}
+    }
+  }
+}
+fun CoreArena.taskDeclared(&this,ss: &Buf<U64>): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    when (s) {
+      is Stmt.Let -> out.push(s.name.share())
+      is Stmt.LetTuple -> {
+        for (j in 0u64 until s.names.len) {
+          val n = s.names[j].name.share()
+          if (n != null) { out.push(n) }
+        }
+      }
+      is Stmt.ForRange -> out.push(s.varName.share())
+      is Stmt.ForChunks -> {
+        out.push(s.idx.share())
+        for (j in 0u64 until s.srcs.len) { out.push(s.srcs[j].name.share()) }
+      }
+      else -> {}
+    }
+  }
+  out
+}
+partial fun CoreArena.taskEscapes(&mut this,env: &Buf<DataDef>,tys: &Buf<NamedTy>,e: U64): NamePos? {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,e)
+  var ss = Buf<U64>()
+  for (i in 0u64 until ids.len) {
+    val x = this.exprs[ids[i]].share()
+    if (x is Expr.Block) { this.allStmtsOf(x.stmts,ss) }
+  }
+  val declared = this.taskDeclared(ss)
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    if (s is Stmt.Assign) {
+      val t = this.exprs[s.value].typeId()
+      val pt = this.places[s.place].typeId()
+      if (this.types.hasTaskTyIn(env,tys,t) || this.types.hasTaskTyIn(env,tys,pt)) {
+        val root = this.root(s.place)
+        if (!coreContains(declared,root)) { return Some(NamePos(root,s.pos)) }
+      }
+    }
+  }
+  for (i in 0u64 until ids.len) {
+    val x = this.exprs[ids[i]].share()
+    if (x is Expr.SliceOp) {
+      val op = x.op.share()
+      if (op.writes() && !(op is SliceOp.BufTruncate) && !(op is SliceOp.BufSwap && x.places.len == 1u64)) {
+        val ps = op.written(x.places)
+        for (j in 0u64 until ps.len) {
+          val root = this.root(ps[j])
+          if (!coreContains(declared,root)) {
+            val t = this.places[ps[j]].typeId()
+            if (this.types.hasTaskTyIn(env,tys,t)) { return Some(NamePos(root,x.pos)) }
+            for (k in 0u64 until x.args.len) {
+              val at = this.exprs[x.args[k]].typeId()
+              if (this.types.hasTaskTyIn(env,tys,at)) { return Some(NamePos(root,x.pos)) }
+            }
+            for (k in 0u64 until x.places.len) {
+              val pt = this.places[x.places[k]].typeId()
+              if (this.types.hasTaskTyIn(env,tys,pt)) { return Some(NamePos(root,x.pos)) }
+            }
+          }
+        }
+      }
+    }
+    if (x is Expr.Call) {
+      for (j in 0u64 until x.args.len) {
+        val arg = x.args[j]
+        if (arg is CallArg.RefMut) {
+          val root = this.root(arg.p)
+          val t = this.places[arg.p].typeId()
+          if (!coreContains(declared,root) && this.types.hasTaskTyIn(env,tys,t)) { return Some(NamePos(root,x.pos)) }
+        }
+      }
+    }
+  }
+  null
+}
+fun SyntaxArena.tailSpawn(&this,id: U64): Bool {
+  val b = this.exprs[id].share()
+  if (b is SyntaxExpr.Block) {
+    if (b.stmts.len != 0u64) {
+      val s = this.stmts[b.stmts[b.stmts.len-1u64]].share()
+      if (s is SyntaxStmt.Expr) {
+        val e = this.exprs[s.e].share()
+        if (e is SyntaxExpr.Call) { return coreEq(e.callee,b"spawn") }
+      }
+    }
+  }
+  false
+}
+partial fun ElabContext.elabScope(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: U64?): Result<U64,Bytes> {
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(b"`scope { }` is only available in a `suspend fun` (SPEC-v3 §10.2)")) }
+  if (this.s.f.ctx != Ctxt.Func || this.s.f.inEnsures) { return Err(p.errorAt(b"`scope { }` is not allowed in a contract, law or constant")) }
+  val word = this.a.types.intern(tyU64())
+  val u = this.a.types.intern(Ty.Unit)
+  this.s.addConcExtern(b"clv$scopeBegin",Buf<Param>(),word)
+  var ps = Buf<Param>()
+  ps.push(runtimeParam(b"s",word))
+  this.s.addConcExtern(b"clv$scopeEnd",ps,u)
+  val sv = this.s.f.freshFrom(b"scope$s")
+  val saved = this.s.f.share()
+  this.s.f.concScopes = corePrepend(sv.share(),saved.concScopes)
+  this.s.f.loops = Buf<LoopKind>()
+  val hint = if (this.sx.tailSpawn(b)) Some(u) else exp
+  val body = this.elabExpr(h,b,hint)?
+  this.s.f.concScopes = saved.concScopes.share()
+  this.s.f.loops = saved.loops.share()
+  if (wireEvents(this.a,body).hasReturn) { return Err(p.errorAt(b"`return` inside `scope { }`: a scope ends only after its tasks; return after it")) }
+  val t = this.a.exprs[body].typeId()
+  val env = this.s.datas.share()
+  val tys = this.s.taskTys.share()
+  if (this.a.types.hasTaskTyIn(env,tys,t)) { return Err(p.errorAt(b"a task cannot leave its `scope { }`: await it inside the scope")) }
+  val escape = this.a.taskEscapes(env,tys,body)
+  if (escape != null) {
+    return Err(escape.pos.errorAt(coreEnclose(b"a task cannot leave its `scope { }`: `",displayName(escape.name),b"` is declared outside the scope, so the task stored in it would outlive the scope (SPEC-v3 §10.2)")))
+  }
+  val begin = this.a.addExpr(Expr.Call(word,p,b"clv$scopeBegin",Buf<CallArg>()))
+  var ss = coreOne(this.a.addStmt(Stmt.Let(p,sv.share(),word,false,begin)))
+  var cs = Buf<CallArg>()
+  cs.push(CallArg.Val(this.a.addExpr(Expr.Var(word,sv,BorrowMode.Own))))
+  val end = this.a.addExpr(Expr.Call(u,p,b"clv$scopeEnd",cs))
+  val fin = this.a.addStmt(Stmt.Expr(p,end))
+  val result = if (t == u) {
+    ss.push(this.a.addStmt(Stmt.Expr(p,body)))
+    this.a.addExpr(Expr.Unit(u))
+  } else {
+    val rv = this.s.f.freshFrom(b"scope$r")
+    ss.push(this.a.addStmt(Stmt.Let(p,rv.share(),t,false,body)))
+    this.a.addExpr(Expr.Var(t,rv,BorrowMode.Own))
+  }
+  ss.push(fin)
+  Ok(this.a.addExpr(Expr.Block(t,ss,result)))
+}
+
+partial fun ElabContext.captureTypes(&this,h: &ResolveHooks,e: U64,lambda: Bool): Buf<U64> {
+  val evs = wireEvents(this.a,e)
+  var caps = Buf<U64>()
+  for (i in 0u64 until evs.useTypes.len) {
+    val t = evs.useTypes[i]
+    if (!coreHasIndex(caps,t)) {
+      if (lambda) {
+        val ty = this.a.types.ts[t].share()
+        if (ty is Ty.Record) {
+          val model = this.s.capModelOf(ty.name)
+          if (model != null) { caps.push(t) }
+        }
+      } else {
+        val cap = this.s.capInTy(this.sx,this.a.types,t)
+        if (cap != null) { caps.push(t) }
+      }
+    }
+  }
+  caps
+}
+partial fun ElabContext.captureHeaps(&mut this,h: &ResolveHooks,caps: &Buf<TaskCapture>): Result<Buf<Bool>,Bytes> {
+  var heaps = Buf<Bool>()
+  for (i in 0u64 until caps.len) { heaps.push(this.heapTyE(h,caps[i].ty)?) }
+  Ok(heaps)
+}
+fun captureModes(caps: &Buf<TaskCapture>,stored: Bool): Buf<CaptureMode> {
+  var modes = Buf<CaptureMode>()
+  for (i in 0u64 until caps.len) {
+    if (stored || caps[i].mode != BorrowMode.Own) { modes.push(CaptureMode(caps[i].name.share(),caps[i].mode)) }
+  }
+  modes
+}
+partial fun CoreArena.sharedIn(&this,e: U64): Buf<Bytes> {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,e)
+  var out = Buf<Bytes>()
+  for (i in 0u64 until ids.len) {
+    val x = this.exprs[ids[i]].share()
+    if (x is Expr.SliceOp) {
+      if (x.op.share() is SliceOp.BufShare && x.places.len == 1u64) { out.push(this.root(x.places[0])) }
+    }
+  }
+  out
+}
+partial fun ElabContext.elabSpawn(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: U64?): Result<U64,Bytes> {
+  val f0 = this.s.f.share()
+  if (f0.concScopes.len == 0u64) { return Err(p.errorAt(b"`spawn` is only legal directly inside a `scope { }` (SPEC-v3 §10.2)")) }
+  val sv = f0.concScopes[0].share()
+  this.s.f.concScopes = Buf<Bytes>()
+  this.s.f.loops = Buf<LoopKind>()
+  val e = this.elabExpr(h,b,null)?
+  val body = this.wrapRoLets(h,e)
+  this.s.f.concScopes = f0.concScopes.share()
+  this.s.f.loops = f0.loops.share()
+  val t = this.a.exprs[body].typeId()
+  val dn = this.taskData(p,t)?
+  val types = this.captureTypes(h,body,false)
+  val result = wireCaptures(this.a,body,types)
+  val caps = when (result) {
+    is Ok -> result.value.share()
+    is Err -> { return Err(p.errorAt(result.error.share())) }
+  }
+  val shared = this.a.sharedIn(body)
+  for (i in 0u64 until caps.len) {
+    if (coreContains(shared,caps[i].name)) {
+      return Err(p.errorAt(coreEnclose(b"`",displayName(caps[i].name),b"` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)")))
+    }
+  }
+  val heaps = this.captureHeaps(h,caps)?
+  for (i in 0u64 until caps.len) {
+    val c = caps[i].share()
+    if (heaps[i] && c.mode != BorrowMode.Own && wireMoved(this.a,this.s.datas,c.name,body)) {
+      val how = if (c.mode == BorrowMode.RefMut) b"a `&mut` capture" else b"a borrowed capture"
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot move `",displayName(c.name),b"` out of "),how,b" in this task")))
+    }
+    if (heaps[i] && c.mode == BorrowMode.RefMut && !this.taskLoanOk(c.ty)) {
+      return Err(p.errorAt(coreEnclose(b"not implemented yet: a task that changes the heap value `",displayName(c.name),b"` of its parent (a task may change a flat buffer or a record of such buffers)")))
+    }
+  }
+  val base = if (f0.fname.len == 0u64) b"task" else f0.fname.share()
+  val name = coreEnclose(base,b"$task",coreNat(this.s.taskNext))
+  this.s.taskNext = this.s.taskNext+1u64
+  val out = wireRewrite(this.a,body,name,captureModes(caps,false))?
+  var ps = Buf<Param>()
+  for (i in 0u64 until caps.len) { ps.push(Param(p,caps[i].name.share(),caps[i].ty,caps[i].mode,0u64)) }
+  val valid = wireLending(this.a,this.s.spawnTbl,out,this.s.datas)?
+  var tf = coreFunc(name.share(),ps.share(),t,Some(out))
+  tf.pos = p
+  tf.isSuspend = true
+  this.s.funcs.push(tf)
+  coreAddNew(this.s.funcNames,name)
+  val spawn = coreCat(name,b"$spawn")
+  val u = this.a.types.intern(tyU64())
+  this.s.addConcExtern(spawn.share(),corePrepend(runtimeParam(b"scope",u),ps),u)
+  var loans = Buf<Loan>()
+  for (i in 0u64 until caps.len) {
+    if (caps[i].mode != BorrowMode.Own) { loans.push(Loan(caps[i].name.share(),caps[i].excl)) }
+  }
+  this.s.spawnTbl.push(Spawn(spawn.share(),loans))
+  var cs = Buf<CallArg>()
+  cs.push(CallArg.Val(this.a.addExpr(Expr.Var(u,sv,BorrowMode.Own))))
+  for (i in 0u64 until caps.len) {
+    val c = caps[i].share()
+    val mode = if (c.mode == BorrowMode.Own) BorrowMode.Own else c.binder
+    cs.push(this.a.capArg(Capture(c.name.share(),c.ty,c.mode,mode)))
+  }
+  val tt = this.a.types.intern(Ty.Record(dn.share()))
+  val ok = this.expect(p,exp,tt)?
+  val call = this.a.addExpr(Expr.Call(u,p,spawn,cs))
+  Ok(this.a.addExpr(Expr.Record(tt,dn,coreOne(call))))
+}

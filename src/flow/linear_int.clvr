@@ -1,0 +1,319 @@
+package cleverc
+
+
+// Exact arbitrary-precision signed integer for Clever.Flow.Linear.
+// Uses a zero-allocation U64 fast path (tag 0 = +lo, tag 1 = -lo with lo >= 1)
+// and promotes to MfNat (tag 2 = +big, tag 3 = -big with value > U64.MAX).
+data MfLInt(val lo: U64, val tag: U8, val big: MfNat)
+
+partial fun mfLZero(): MfLInt = MfLInt(0u64, 0u8, MfNat(Buf<U64>()))
+partial fun mfLOne(): MfLInt = MfLInt(1u64, 0u8, MfNat(Buf<U64>()))
+partial fun mfLNegOne(): MfLInt = MfLInt(1u64, 1u8, MfNat(Buf<U64>()))
+
+partial fun mfLOfU64(x: U64): MfLInt = MfLInt(x, 0u8, MfNat(Buf<U64>()))
+partial fun mfLOfNegU64(x: U64): MfLInt =
+  if (x == 0u64) mfLZero() else MfLInt(x, 1u8, MfNat(Buf<U64>()))
+
+partial fun mfLOfNat(n: &MfNat, neg: Bool): MfLInt {
+  var m = n.share()
+  m.trim()
+  if (m.a.len == 0u64) { return mfLZero() }
+  if (m.a.len == 1u64) { return MfLInt(m.a[0], if (neg) 1u8 else 0u8, MfNat(Buf<U64>())) }
+  MfLInt(0u64, if (neg) 3u8 else 2u8, m)
+}
+
+partial fun mfLOfU128(x: U128): MfLInt {
+  if (x <= 0xffffffffffffffffu128) { return mfLOfU64(x.truncU64()) }
+  val n = mfNat(x)
+  MfLInt(0u64, 2u8, n)
+}
+
+partial fun MfLInt.isZero(&this): Bool = this.tag == 0u8 && this.lo == 0u64
+partial fun MfLInt.isNeg(&this): Bool = this.tag == 1u8 || this.tag == 3u8
+partial fun MfLInt.isPos(&this): Bool = (this.tag == 0u8 && this.lo != 0u64) || this.tag == 2u8
+partial fun MfLInt.isOne(&this): Bool = this.tag == 0u8 && this.lo == 1u64
+partial fun MfLInt.isNegOne(&this): Bool = this.tag == 1u8 && this.lo == 1u64
+partial fun MfLInt.isSmall(&this): Bool = this.tag <= 1u8
+
+partial fun MfLInt.toNat(&this): MfNat {
+  if (this.tag <= 1u8) {
+    var a = Buf<U64>()
+    if (this.lo != 0u64) { a.push(this.lo) }
+    return MfNat(a)
+  }
+  this.big.share()
+}
+
+partial fun MfLInt.negate(&this): MfLInt {
+  if (this.isZero()) { return this.share() }
+  if (this.tag == 0u8) { return MfLInt(this.lo, 1u8, MfNat(Buf<U64>())) }
+  if (this.tag == 1u8) { return MfLInt(this.lo, 0u8, MfNat(Buf<U64>())) }
+  if (this.tag == 2u8) { return MfLInt(0u64, 3u8, this.big.share()) }
+  MfLInt(0u64, 2u8, this.big.share())
+}
+
+partial fun MfLInt.abs(&this): MfLInt {
+  if (this.tag == 1u8) { return MfLInt(this.lo, 0u8, MfNat(Buf<U64>())) }
+  if (this.tag == 3u8) { return MfLInt(0u64, 2u8, this.big.share()) }
+  this.share()
+}
+
+// -1 if a < b, 0 if a == b, 1 if a > b
+partial fun mfLMagCmp(a: &MfLInt, b: &MfLInt): U8 {
+  if (a.tag <= 1u8 && b.tag <= 1u8) {
+    if (a.lo < b.lo) { return 0u8 }
+    if (a.lo > b.lo) { return 2u8 }
+    return 1u8
+  }
+  if (a.tag <= 1u8) { return 0u8 }
+  if (b.tag <= 1u8) { return 2u8 }
+  if (a.big.less(b.big)) { return 0u8 }
+  if (b.big.less(a.big)) { return 2u8 }
+  1u8
+}
+
+// 0 = lt, 1 = eq, 2 = gt
+partial fun mfLCmp(a: &MfLInt, b: &MfLInt): U8 {
+  val an = a.isNeg()
+  val bn = b.isNeg()
+  if (an && !bn) { return 0u8 }
+  if (!an && bn) { return 2u8 }
+  val c = mfLMagCmp(a, b)
+  if (!an) { return c }
+  if (c == 0u8) 2u8 else if (c == 2u8) 0u8 else 1u8
+}
+
+partial fun mfLEq(a: &MfLInt, b: &MfLInt): Bool = mfLCmp(a, b) == 1u8
+partial fun mfLLt(a: &MfLInt, b: &MfLInt): Bool = mfLCmp(a, b) == 0u8
+partial fun mfLLe(a: &MfLInt, b: &MfLInt): Bool = mfLCmp(a, b) != 2u8
+partial fun mfLGt(a: &MfLInt, b: &MfLInt): Bool = mfLCmp(a, b) == 2u8
+partial fun mfLGe(a: &MfLInt, b: &MfLInt): Bool = mfLCmp(a, b) != 0u8
+
+partial fun mfLAdd(a: &MfLInt, b: &MfLInt): MfLInt {
+  if (a.isZero()) { return b.share() }
+  if (b.isZero()) { return a.share() }
+  val an = a.isNeg()
+  val bn = b.isNeg()
+  if (a.tag <= 1u8 && b.tag <= 1u8) {
+    if (an == bn) {
+      val s = a.lo.toU128() + b.lo.toU128()
+      if (s <= 0xffffffffffffffffu128) { return MfLInt(s.truncU64(), if (an) 1u8 else 0u8, MfNat(Buf<U64>())) }
+      return MfLInt(0u64, if (an) 3u8 else 2u8, mfNat(s))
+    }
+    if (a.lo == b.lo) { return mfLZero() }
+    if (a.lo > b.lo) { return MfLInt(a.lo - b.lo, if (an) 1u8 else 0u8, MfNat(Buf<U64>())) }
+    return MfLInt(b.lo - a.lo, if (bn) 1u8 else 0u8, MfNat(Buf<U64>()))
+  }
+  val am = a.toNat()
+  val bm = b.toNat()
+  if (an == bn) {
+    val s = am.add(bm)
+    return mfLOfNat(s, an)
+  }
+  val c = mfLMagCmp(a, b)
+  if (c == 1u8) { return mfLZero() }
+  if (c == 2u8) { return mfLOfNat(am.sub(bm), an) }
+  mfLOfNat(bm.sub(am), bn)
+}
+
+partial fun mfLSub(a: &MfLInt, b: &MfLInt): MfLInt {
+  if (b.isZero()) { return a.share() }
+  if (a.isZero()) { return b.negate() }
+  val nb = b.negate()
+  mfLAdd(a, nb)
+}
+
+partial fun mfLMul(a: &MfLInt, b: &MfLInt): MfLInt {
+  if (a.isZero() || b.isZero()) { return mfLZero() }
+  if (a.isOne()) { return b.share() }
+  if (b.isOne()) { return a.share() }
+  if (a.isNegOne()) { return b.negate() }
+  if (b.isNegOne()) { return a.negate() }
+  val neg = a.isNeg() != b.isNeg()
+  if (a.tag <= 1u8 && b.tag <= 1u8) {
+    val p = a.lo.toU128() * b.lo.toU128()
+    if (p <= 0xffffffffffffffffu128) { return MfLInt(p.truncU64(), if (neg) 1u8 else 0u8, MfNat(Buf<U64>())) }
+    return MfLInt(0u64, if (neg) 3u8 else 2u8, mfNat(p))
+  }
+  val am = a.toNat()
+  val bm = b.toNat()
+  mfLOfNat(am.mul(bm), neg)
+}
+
+partial fun mfLPow2(k: U64): MfLInt {
+  if (k < 64u64) { return mfLOfU64(1u64 << k) }
+  val n = mfNat(1u128).shl(k)
+  mfLOfNat(n, false)
+}
+
+partial fun mfLMaxOf(w: U64): MfLInt {
+  if (w == 0u64) { return mfLZero() }
+  if (w <= 64u64) {
+    val m = if (w == 64u64) 0xffffffffffffffffu64 else (1u64 << w) - 1u64
+    return mfLOfU64(m)
+  }
+  val p = mfLPow2(w)
+  mfLSub(p, mfLOne())
+}
+
+// Arbitrary-precision unsigned div/rem: returns (q, r) with a = q*d + r, 0 <= r < d.
+data MfNatQR(val q: MfNat, val r: MfNat)
+
+partial fun mfNatDivRemBig(a: &MfNat, d: &MfNat): MfNatQR {
+  if (a.less(d)) { return MfNatQR(mfNat(0u128), a.share()) }
+  if (d.a.len == 1u64) {
+    // Fast word-by-word division for single-limb divisor
+    val dv = d.a[0].toU128()
+    var q = Buf<U64>.zeros(a.a.len)
+    var rem = 0u128
+    var j = a.a.len
+    while (j > 0u64) {
+      j = j - 1u64
+      val cur = (rem << 64) | a.a[j].toU128()
+      q[j] = (cur / dv).truncU64()
+      rem = cur % dv
+    }
+    var qn = MfNat(q)
+    qn.trim()
+    return MfNatQR(qn, mfNat(rem))
+  }
+  val nb = a.bits()
+  val db = d.bits()
+  var rem = a.share()
+  var q = MfNat(Buf<U64>())
+  var shift = nb - db
+  while (true) {
+    val shifted = d.shl(shift)
+    if (!rem.less(shifted)) {
+      rem = rem.sub(shifted)
+      val wi = shift / 64u64
+      val bi = shift % 64u64
+      while (q.a.len <= wi) { q.a.push(0u64) }
+      q.a[wi] = q.a[wi] | (1u64 << bi)
+    }
+    if (shift == 0u64) { break }
+    shift = shift - 1u64
+  }
+  q.trim()
+  rem.trim()
+  MfNatQR(q, rem)
+}
+
+partial fun mfNatGcd(a: &MfNat, b: &MfNat): MfNat {
+  var x = a.share()
+  var y = b.share()
+  x.trim()
+  y.trim()
+  while (y.a.len != 0u64) {
+    if (x.a.len == 1u64 && y.a.len == 1u64) {
+      var u = x.a[0]
+      var v = y.a[0]
+      while (v != 0u64) { val t = u % v; u = v; v = t }
+      return mfNat(u.toU128())
+    }
+    val qr = mfNatDivRemBig(x, y)
+    x = y
+    y = qr.r.share()
+  }
+  x
+}
+
+partial fun mfLGcdU64(a: &MfLInt, b: &MfLInt): U64 {
+  if (a.tag <= 1u8 && b.tag <= 1u8) {
+    var u = a.lo
+    var v = b.lo
+    while (v != 0u64) { val t = u % v; u = v; v = t }
+    return if (u == 0u64) 1u64 else u
+  }
+  0u64
+}
+
+partial fun mfLDivPosU64(a: &MfLInt, dv: U64): MfLInt {
+  if (dv == 1u64) { return a.share() }
+  if (a.tag <= 1u8) {
+    val q = a.lo / dv
+    val r = a.lo % dv
+    if (a.tag == 0u8) { return mfLOfU64(q) }
+    if (r == 0u64) { return mfLOfNegU64(q) }
+    val qp = q.toU128() + 1u128
+    if (qp <= 0xffffffffffffffffu128) { return mfLOfNegU64(qp.truncU64()) }
+    return MfLInt(0u64, 3u8, mfNat(qp))
+  }
+  val g = mfNat(dv.toU128())
+  mfLDivPos(a, g)
+}
+
+partial fun mfLGcd(a: &MfLInt, b: &MfLInt): MfNat {
+  if (a.tag <= 1u8 && b.tag <= 1u8) {
+    var u = a.lo
+    var v = b.lo
+    while (v != 0u64) { val t = u % v; u = v; v = t }
+    return mfNat(u.toU128())
+  }
+  val am = a.toNat()
+  val bm = b.toNat()
+  mfNatGcd(am, bm)
+}
+
+// Lean Int.ediv for positive divisor g > 0: floor(a / g).
+partial fun mfLDivPos(a: &MfLInt, g: &MfNat): MfLInt {
+  if (g.a.len == 0u64) { return mfLZero() }
+  if (a.tag <= 1u8 && g.a.len == 1u64) {
+    val dv = g.a[0]
+    val q = a.lo / dv
+    val r = a.lo % dv
+    if (a.tag == 0u8) { return mfLOfU64(q) }
+    if (r == 0u64) { return mfLOfNegU64(q) }
+    val qp = q.toU128() + 1u128
+    if (qp <= 0xffffffffffffffffu128) { return mfLOfNegU64(qp.truncU64()) }
+    return MfLInt(0u64, 3u8, mfNat(qp))
+  }
+  val am = a.toNat()
+  val qr = mfNatDivRemBig(am, g)
+  if (!a.isNeg()) { return mfLOfNat(qr.q.share(), false) }
+  if (qr.r.a.len == 0u64) { return mfLOfNat(qr.q.share(), true) }
+  val one = mfNat(1u128)
+  mfLOfNat(qr.q.add(one), true)
+}
+
+partial fun mfLModPosZero(a: &MfLInt, g: &MfNat): Bool {
+  if (g.a.len == 0u64) { return false }
+  if (a.tag <= 1u8 && g.a.len == 1u64) { return (a.lo % g.a[0]) == 0u64 }
+  val am = a.toNat()
+  val qr = mfNatDivRemBig(am, g)
+  qr.r.a.len == 0u64
+}
+
+partial fun mfLHash(a: &MfLInt): U64 {
+  var h = 14695981039346656037u64 ^ a.tag.toU64()
+  if (a.tag <= 1u8) {
+    h = (h ^ a.lo) *% 1099511628211u64
+    return h
+  }
+  for (j in 0u64 until a.big.a.len) {
+    h = (h ^ a.big.a[j]) *% 1099511628211u64
+  }
+  h
+}
+
+partial fun mfLToText(a: &MfLInt): Bytes {
+  if (a.tag == 0u8) { return lnum(a.lo) }
+  if (a.tag == 1u8) { return ll2(b"-", lnum(a.lo)) }
+  var m = a.big.share()
+  val ten = mfNat(10u128)
+  var digits = Bytes()
+  while (m.a.len != 0u64) {
+    val qr = mfNatDivRemBig(m, ten)
+    val d = if (qr.r.a.len == 0u64) 0u8 else qr.r.a[0].truncU8()
+    digits.push(48u8 + d)
+    m = qr.q.share()
+  }
+  var out = Bytes()
+  if (a.isNeg()) { out.push(45u8) }
+  var k = digits.len
+  while (k > 0u64) { k = k - 1u64; out.push(digits[k]) }
+  out
+}
+
+partial fun mfNatIsOne(n: &MfNat): Bool = n.a.len == 1u64 && n.a[0] == 1u64
+partial fun mfNatGtOne(n: &MfNat): Bool = n.a.len > 1u64 || (n.a.len == 1u64 && n.a[0] > 1u64)

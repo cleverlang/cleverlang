@@ -1,0 +1,123 @@
+package cleverc
+
+
+data MfCaseDest(val aggregate: Bool,val dst: FAddr,val fresh: Bool,val slot: MfOption)
+partial fun MfLower.caseBody(&mut this,c: &MfEnv,d: MfCaseDest,id: U64) {
+  if (d.aggregate) { this.aggInto(c,id,d.dst,d.fresh) }
+  else {
+    val v = this.scalar(c,id)
+    if (d.slot.present) { val o = this.need(v); this.emit(FI.Mov(d.slot.id,o)) }
+  }
+}
+partial fun MfLower.caseScope(&mut this,c: &MfEnv,d: MfCaseDest,id: U64): U64 {
+  val saved = this.begin()
+  this.openScope()
+  this.caseBody(c,d,id)
+  this.closeScope()
+  this.collect(saved,false)
+}
+partial fun MfLower.casesArms(&mut this,c: &MfEnv,d: MfCaseDest,ty: U64,tag: U64,
+  arms: &Buf<MfCaseArm>,start: U64,fallback: MfOption) {
+  val w = c.layout[ty].tagWidth
+  if (arms.len-start+(if (fallback.present) 1u64 else 0u64) >= 3) {
+    var seen = Buf<U128>()
+    var sw = Buf<FArm>()
+    var last = fallback
+    for (j in start until arms.len) {
+      val a = arms[j].share()
+      if (a is MfCaseArm.Mk) {
+        if (!fallback.present && j+1 == arms.len) { last = MfOption(true,a.body) }
+        else {
+          var keys = Buf<U128>()
+          for (k in 0u64 until a.variants.len) {
+            val v = a.variants[k]
+            val n = if (v < c.layout[ty].variants.len) c.layout[ty].variants[v].defn.discr else 0u128
+            if (!mfKey(seen,n)) { keys.push(n); seen.push(n) }
+          }
+          val body = this.caseScope(c,d,a.body)
+          if (keys.len > 0) { sw.push(FArm(keys,body)) }
+        }
+      }
+    }
+    val body = this.caseScope(c,d,last.id)
+    this.emit(FI.Switch(lloc(tag),w,sw,body))
+    return
+  }
+  if (start == arms.len) {
+    if (fallback.present) { this.caseBody(c,d,fallback.id) } else { this.trapNow(4) }
+    return
+  }
+  val a = arms[start].share()
+  if (a is MfCaseArm.Mk) {
+    if (start+1 == arms.len && !fallback.present) { this.caseBody(c,d,a.body); return }
+    var cond = mfAbsent()
+    for (k in 0u64 until a.variants.len) {
+      val v = a.variants[k]
+      val n = if (v < c.layout[ty].variants.len) c.layout[ty].variants[v].defn.discr else 0u128
+      val test = this.bin(13,w,lloc(tag),FOp(w,n),b"is")
+      cond = if (cond.w == 255) test else this.bin(7,1,cond,test,b"is")
+    }
+    val cv = this.need(cond)
+    val yes = this.caseScope(c,d,a.body)
+    val saved = this.begin()
+    this.openScope()
+    this.casesArms(c,d,ty,tag,arms,start+1,fallback)
+    this.closeScope()
+    val no = this.collect(saved,false)
+    this.emit(FI.Ite(cv,yes,no))
+  }
+}
+partial fun MfLower.casesChain(&mut this,c: &MfEnv,d: MfCaseDest,scrut: U64,arms: &Buf<MfCaseArm>,fallback: MfOption) {
+  val ty = c.ty(scrut)
+  val w = c.layout[ty].tagWidth
+  val addr = this.aggPtr(c,scrut)
+  val tag = this.fresh(mfBv(w),b"tag",false)
+  this.emit(FI.Load(tag,w,addr))
+  var hi = 0u128
+  for (j in 0u64 until c.layout[ty].variants.len) {
+    val n = c.layout[ty].variants[j].defn.discr
+    if (n == lmask(w)) { hi = 0; break }
+    hi = lmax(hi,n+1)
+  }
+  if (hi != 0 && hi <= lmask(w)) { this.st.loadBounds.push(FBound(tag,hi)) }
+  this.casesArms(c,d,ty,tag,arms,0,fallback)
+}
+partial fun MfCore.owned(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  e is MfExpr.Var && e.mode is MfBorrowMode.Own
+}
+partial fun MfLower.projection(&mut this,c: &MfEnv,id: U64,e: &MfExpr,t: &MfTy): FOp {
+  if (e is MfExpr.Field) {
+    val recv = c.core.exprs[e.recv].share()
+    if (recv is MfExpr.Var) {
+      val k = this.st.vcFields.names.find(recv.name)
+      if (k != 0) { return this.st.vcFields.values[k-1] }
+    }
+    val a = this.aggPtr(c,e.recv)
+    return this.loadTy(t,mfOffset(a,c.layout[c.ty(e.recv)].offsets[e.index]))
+  }
+  if (e is MfExpr.Index) {
+    val saved = this.atSite(e.pos,c.core.exprText(4,id))
+    val a = this.elemAddr(c,e.arr,e.idx,e.checked)
+    this.st.here = saved
+    return this.loadTy(t,a)
+  }
+  if (e is MfExpr.VariantField) {
+    val a = this.aggPtr(c,e.e)
+    val fa = this.variantAddr(c,a,c.ty(e.e),e.variant,e.field)
+    val h = this.loadTy(t,fa)
+    if (mfIsHeap(t) && c.core.owned(e.e)) {
+      val empty = this.dataPtr(b"clv$empty")
+      this.emit(FI.Store(64,fa,empty))
+    }
+    return h
+  }
+  if (e is MfExpr.Cases) {
+    var slot = MfOption(false,0)
+    if (!(t is MfTy.Unit)) { slot = MfOption(true,this.fresh(mfValTy(t),b"when",true)) }
+    this.casesChain(c,MfCaseDest(false,mfAddr(mfAbsent(),0),false,slot),e.scrut,e.arms,e.fallback)
+    return if (slot.present) lloc(slot.id) else mfAbsent()
+  }
+  if (e is MfExpr.Tuple) { return this.fail(b"tuple expression in scalar position") }
+  this.fail(b"aggregate expression in scalar position")
+}

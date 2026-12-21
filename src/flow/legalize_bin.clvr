@@ -1,0 +1,104 @@
+package cleverc
+
+
+partial fun MfLeg.nativeBin(&mut this,d: U64,op: U8,w: U64,x: FOp,y: FOp) {
+  if (op != 3) { this.s.code.push(FI.Bin(d,op,w,x,y)) }
+  else if (w == this.c.limb) {
+    val h = this.s.mulhiLimb(x,y)
+    this.s.code.push(FI.Mov(d,h))
+  } else if (w == 32) {
+    if (this.c.keepScalarPrim) { this.s.code.push(FI.Bin(d,3,32,x,y)) }
+    else {
+      val zx = this.s.extL(32,64,x)
+      val zy = this.s.extL(32,64,y)
+      val p = this.s.bn(2,64,zx,zy)
+      val h = this.s.bn(10,64,p,lword(32))
+      this.s.code.push(FI.Trunc(d,64,32,h))
+    }
+  } else if (w == 1) { this.s.code.push(FI.Mov(d,FOp(1,0))) }
+  else { this.fail(ll2(b"mulhiU at ",lint(w))) }
+}
+partial fun MfLeg.narrowBin(&mut this,d: U64,op: U8,w: U64,x: FOp,y: FOp) {
+  if (op <= 2 || op == 9) {
+    val t = this.s.bn(op,32,x,y)
+    this.s.code.push(FI.Bin(d,6,32,t,FOp(32,lmask(w))))
+  } else if (op == 3) {
+    val t = this.s.bn(2,32,x,y)
+    this.s.code.push(FI.Bin(d,10,32,t,FOp(32,w.toU128())))
+  } else if (op <= 10) { this.s.code.push(FI.Bin(d,op,32,x,y)) }
+  else if (op == 11 || op == 12) {
+    val r = this.s.rotSingle(op == 11,w,32,x,y)
+    this.s.code.push(FI.Mov(d,r))
+  } else { this.fail(ll2(b"narrowBin: ",mfMnemonic(op))) }
+}
+partial fun MfLeg.pairBin(&mut this,op: U8,a: MfPair,b: MfPair): MfPair {
+  if (op == 0) { return this.s.pairAdd(a,b) }
+  if (op == 1) { return this.s.pairSub(a,b) }
+  if (op == 2) { return this.s.pairMul(a,b) }
+  if (op == 3 && this.c.limb == 32) { return this.s.pairMulHi(a,b) }
+  if (op == 4 || op == 5) { this.needDiv = true; return this.s.pairDivMod(a,b,op == 5) }
+  if (op >= 6 && op <= 8) {
+    val lo = this.s.bin(op,a.lo,b.lo)
+    return MfPair(lo,this.s.bin(op,a.hi,b.hi))
+  }
+  if (op == 9 || op == 10) { return this.s.pairShift(op == 9,a,b.lo) }
+  if (op == 11 || op == 12) {
+    val zero = FOp(this.c.limb,0)
+    val k = if (op == 11) b.lo else this.s.bin(1,zero,b.lo)
+    return this.s.pairRotl(a,k)
+  }
+  this.fail(ll2(b"pairBin: ",mfMnemonic(op)))
+  a
+}
+partial fun MfLeg.bin(&mut this,dst: U64,op: U8,w: U64,a: FOp,b: FOp) {
+  if (!mfValidAt(op,w)) { this.fail(ll4(mfMnemonic(op),b" at width ",lint(w),b" is ill-formed")); return }
+  val x = this.rd(a)
+  val y = this.rd(b)
+  val d = this.rep(dst)
+  if (lcmp(op)) {
+    if (x.two() && y.two() && op <= 18) {
+      val c = this.s.pairCmp(op,x.pair(),y.pair())
+      this.writeBool(d,c)
+    } else if (x.one() && y.one()) {
+      val c = this.s.bn(op,x.t.w,x.lo,y.lo)
+      this.writeBool(d,c)
+    } else { this.fail(ll2(mfMnemonic(op),b": operand shapes differ")) }
+  } else if (w == this.c.limb*2 && x.two() && y.two()) {
+    val p = this.pairBin(op,x.pair(),y.pair())
+    this.writeTwo(d,p)
+  } else if (x.one() && y.one() && w != this.c.limb*2) {
+    if (!d.one()) { this.fail(b"bin: dst shape") }
+    else if (w < 32) { this.narrowBin(d.d(),op,w,x.lo,y.lo) }
+    else { this.nativeBin(d.d(),op,w,x.lo,y.lo) }
+  } else { this.fail(ll2(mfMnemonic(op),b": operand shapes")) }
+}
+partial fun MfLeg.zext(&mut this,dst: U64,a: FOp) {
+  val d = this.rep(dst)
+  val x = this.rd(a)
+  val p = x.t.w
+  val q = d.t.w
+  if (d.two() && x.two()) { this.writeTwo(d,x.pair()) }
+  else if (d.two() && x.one()) {
+    val v = this.s.extL(p,q,x.lo)
+    this.writeTwo(d,MfPair(v,FOp(q,0)))
+  } else if (d.one() && x.one()) {
+    if (p == q) { this.s.code.push(FI.Mov(d.d(),x.lo)) }
+    else if (p < q) { this.s.code.push(FI.Zext(d.d(),p,q,x.lo)) }
+    else { this.fail(b"zext: physical widths") }
+  } else { this.fail(b"zext: shapes") }
+}
+partial fun MfLeg.trunc(&mut this,dst: U64,f: U64,t: U64,a: FOp) {
+  val d = this.rep(dst)
+  val x = this.rd(a)
+  if (d.two() && x.two()) { this.writeTwo(d,x.pair()); return }
+  if (!d.one()) { this.fail(b"trunc: shapes"); return }
+  if (!x.two() && !x.one()) { this.fail(b"trunc of a pointer or vector"); return }
+  val p = x.t.w
+  val q = d.t.w
+  if (p < q) { this.fail(b"trunc: physical widths") }
+  else if (t < q && t < f) {
+    val y = this.s.extL(p,q,x.lo)
+    this.s.code.push(FI.Bin(d.d(),6,q,y,FOp(q,lmask(t))))
+  } else if (p > q) { this.s.code.push(FI.Trunc(d.d(),p,q,x.lo)) }
+  else { this.s.code.push(FI.Mov(d.d(),x.lo)) }
+}

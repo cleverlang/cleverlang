@@ -11,7 +11,7 @@ dir=$(mktemp -d out/bootstrap-XXXXXXXX)
 echo "Bootstrap artifacts in $dir"
 compiler=${COMPILER:-out/cleverc-mirror}
 for stage in 2 3; do
-  (cd "$common" && "$checkout/$compiler" bundle "$checkout/src/mirror/main.clvr" --platform darwin-arm64 --no-opt \
+  (cd "$common" && "$checkout/$compiler" bundle "$checkout/src/main.clvr" --platform darwin-arm64 --no-opt \
     --toolchain "$ref" -o "$checkout/$dir/compiler")
   sh tests/mirror/link-darwin.sh "$dir/compiler"
   compiler="$dir/stage$stage"

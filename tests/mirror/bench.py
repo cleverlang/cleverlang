@@ -25,7 +25,7 @@ def main():
     sources = [args.ref / "tests/cases/arith_checked.clvr", args.ref / "tests/io/hello.clvr",
                args.libs / "crypto/tls/src/api.clvr", Path("src/main.clvr")]
     if args.mirror_self:
-        sources.append(Path("src/mirror/main.clvr"))
+        sources.append(Path("src/main.clvr"))
     print("source\tlean_ms\tmirror_ms\tidentical\tlean_runs_ms\tmirror_runs_ms", flush=True)
     with tempfile.TemporaryDirectory(dir="out") as folder:
         a, b = (Path(folder) / name for name in ("ref.ll", "mirror.ll"))

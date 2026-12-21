@@ -1,0 +1,150 @@
+package cleverc
+
+
+fun mfLaneName(): Bytes = b"clv$gpu$lane"
+fun mfSyncName(): Bytes = b"clv$gpu$syncwarp"
+partial fun mfShuffleName(w: U64,down: Bool): Bytes =
+  ll2(if (down) b"clv$gpu$shfl_down" else b"clv$gpu$shfl",lnum(w))
+partial fun mfWarpImport(name: Bytes,w: U64,shuffle: Bool): FImport {
+  var ps = Buf<FTy>()
+  var rs = Buf<FTy>()
+  if (shuffle) { ps.push(mfBv(w)); ps.push(mfBv(32)) }
+  if (w != 0) { rs.push(mfBv(w)) }
+  FImport(name,b"env",ps,rs,0,Buf<Bool>())
+}
+partial fun mfLaneCall(m: &FModule,f: &FFunc): FI {
+  val ps = mfAll(m.bodies,f.body)
+  var call = FI.Ret(Buf<FOp>())
+  for (j in 0u64 until ps.len) {
+    val i = m.bodies[ps[j].id][ps[j].index].share()
+    if (i is FI.Direct) {
+      if (call is FI.Direct) { return FI.Ret(Buf<FOp>()) }
+      call = i
+    }
+  }
+  call
+}
+partial fun mfCheckWarp(m: &FModule,f: &FFunc,op: U64): Bytes {
+  val ns = mfNames(m)
+  val i = mfLaneCall(m,f)
+  if (i is FI.Direct) {
+    var lam = i.name.share()
+    if (op >= 4) {
+      val w = ns.find(i.name)
+      val inner = if (w > 0) mfLaneCall(m,m.funcs[w-1]) else FI.Ret(Buf<FOp>())
+      if (inner is FI.Direct) { lam = lcopy(inner.name) }
+      else { return ll5(b"internal error: `",i.name,b"` does not call the function given to `",f.hw.text,b"` once") }
+    }
+    val k = ns.find(lam)
+    if (k == 0) { return ll3(b"internal error: lane function `",lam,b"` not found") }
+    val lf = m.funcs[k-1].share()
+    for (j in 0u64 until lf.params.len) {
+      val d = lf.params[j]
+      if (mfType(lf,d).w == 0 && !mfHas(lf.readOnly,d)) {
+        return ll3(b"the function given to `",f.hw.text,b"` assigns a variable or memory from outside it; on the GPU every lane has its own copy of them (SPEC-v3 §5.4)")
+      }
+    }
+    var roots = Buf<Bytes>()
+    roots.push(lam)
+    val calls = mfGpuReachable(m,roots)
+    for (j in 0u64 until calls.len) {
+      if (mfWarpOp(calls[j]) != 0) { return ll3(b"a warp reduction or update cannot run inside the function given to `",f.hw.text,b"`") }
+    }
+    return Bytes()
+  }
+  ll3(b"internal error: `",f.name,b"` does not call its lane function once")
+}
+partial fun mfSimt(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,op: U64,lam: &Bytes,args: &Buf<FOp>): Bytes {
+  val lane = mfNext(f)
+  var keep = Buf<FLocal>()
+  for (j in 0u64 until f.locals.len) {
+    if (mfHas(f.params,f.locals[j].id)) { keep.push(f.locals[j].share()) }
+  }
+  keep.push(FLocal(lane,b"lane",mfBv(32),false,0))
+  var cnt = 0u64
+  var xs = args.share()
+  for (j in 0u64 until xs.len) {
+    if (xs[j].w != 0 || !mfHas(f.params,xs[j].v.truncU64())) { cnt += 1; xs[j] = lloc(lane) }
+  }
+  if (cnt != 1) { return ll5(b"GpuWarp: internal error: `",f.name,b"` passes more than the lane index to `",lam,b"`") }
+  var body = mfInst(FI.Extern(mfOne(lane),mfLaneName(),Buf<FOp>()))
+  if (op >= 4) {
+    body.push(FI.Direct(Buf<U64>(),lcopy(lam),xs))
+    body.push(FI.Extern(Buf<U64>(),mfSyncName(),Buf<FOp>()))
+    body.push(FI.Ret(Buf<FOp>()))
+  } else {
+    val w = if (op == 3) 64u64 else 32u64
+    var v = lane+1
+    keep.push(FLocal(v,b"v",mfBv(w),false,0))
+    body.push(FI.Direct(mfOne(v),lcopy(lam),xs))
+    for (j in 0u64 until 5u64) {
+      val t = v+1
+      val c = v+2
+      val nv = v+3
+      keep.push(FLocal(t,b"t",mfBv(w),false,0))
+      keep.push(FLocal(c,b"c",mfBv(1),false,0))
+      keep.push(FLocal(nv,b"v",mfBv(w),false,0))
+      body.push(FI.Extern(mfOne(t),mfShuffleName(w,true),mfArgs(lloc(v),FOp(32,1u128 << j.toU128()))))
+      if (op == 1) {
+        body.push(FI.Prim(mfOne(nv),b"Clever.Prim.float (Clever.FloatPrim.add (Clever.Flow.W.w32))",mfArgs(lloc(v),lloc(t))))
+      } else {
+        if (op == 2) {
+          body.push(FI.Prim(mfOne(c),b"Clever.Prim.float (Clever.FloatPrim.cmp (Clever.FCmp.lt) (Clever.Flow.W.w32))",mfArgs(lloc(v),lloc(t))))
+        } else { body.push(FI.Bin(c,15,w,lloc(v),lloc(t))) }
+        body.push(FI.Select(nv,mfBv(w),lloc(c),lloc(t),lloc(v)))
+      }
+      v = nv
+    }
+    keep.push(FLocal(v+1,b"r",mfBv(w),false,0))
+    body.push(FI.Extern(mfOne(v+1),mfShuffleName(w,false),mfArgs(lloc(v),FOp(32,0))))
+    body.push(FI.Ret(mfArg(lloc(v+1))))
+  }
+  f.locals = keep
+  f.body = mfBody(bs,body)
+  Bytes()
+}
+partial fun mfGpuWarp(k: &mut MfKernel): Bytes {
+  var any = false
+  for (j in 0u64 until k.module.funcs.len) {
+    val op = mfWarpOp(k.module.funcs[j])
+    if (op != 0) {
+      any = true
+      val err = mfCheckWarp(k.module,k.module.funcs[j],op)
+      if (err.len > 0) { return mfGpuError(k.pos,k.what,err) }
+    }
+  }
+  if (!any) { return Bytes() }
+  var m = k.module.share()
+  var workers = Buf<Bytes>()
+  var lams = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    val op = mfWarpOp(m.funcs[j])
+    if (op != 0) {
+      val i = mfLaneCall(m,m.funcs[j])
+      if (i is FI.Direct) {
+        var f = m.funcs[j].share()
+        val err = mfSimt(m.bodies,f,op,i.name,i.args)
+        m.funcs[j] = f
+        if (err.len > 0) { return err }
+        if (op >= 4) { workers.push(i.name.share()) }
+        lams.push(i.name.share())
+      }
+    }
+  }
+  for (j in 0u64 until m.funcs.len) { if (mfNamed(lams,m.funcs[j].name)) { m.funcs[j].noinlineHint = true } }
+  m.imports.push(mfWarpImport(mfLaneName(),32,false))
+  m.imports.push(mfWarpImport(mfSyncName(),0,false))
+  for (j in 1u64 until 3u64) {
+    val w = j*32
+    m.imports.push(mfWarpImport(mfShuffleName(w,true),w,true))
+    m.imports.push(mfWarpImport(mfShuffleName(w,false),w,true))
+  }
+  mfCompact(m)
+  val table = mfPrimTable(m)
+  m.primitives = table
+  k.module = m
+  k.lanes = 32
+  k.laneWriters = Buf<Bytes>()
+  for (j in 0u64 until workers.len) { k.laneWriters.push(workers[workers.len-1-j].share()) }
+  Bytes()
+}

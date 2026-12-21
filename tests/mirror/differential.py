@@ -26,7 +26,7 @@ def inputs(ref, libs):
         yield p, str(p.relative_to(tests)), "lib"
     for p in apis + [libs / "codecs/zstd/src/zstd.clvr"]:
         yield p, str(p.relative_to(libs)), "lib"
-    for p in ("src/main.clvr", "src/mirror/main.clvr"):
+    for p in ("src/main.clvr",):
         yield Path(p), p, "lib"
     for p in apps:
         yield p, str(p.relative_to(tests)), "exe"
@@ -55,7 +55,7 @@ def invoke(compiler, ref, cwd, target, optimize, src, stem, mode):
         return "crash"
     if b"unsupported:" in log:
         return "unsupported"
-    if mode == "exe" and b"unavailable foreign import clever_net_trap_signals" not in log:
+    if mode == "exe" and b"unavailable foreign import clever_net_stopped" not in log:
         return "other error"
     return "rejected"
 

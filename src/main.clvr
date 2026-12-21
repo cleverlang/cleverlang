@@ -1,474 +1,117 @@
 package cleverc
 
-import self.base.*
-import self.flow.*
-import self.parse.*
 import self.pkg.*
-import self.check.*
-import self.emit.*
-import self.wasm.*
+import self.syntax.{diagForDisplay,StringPair,strJoin}
+import self.base.writeFile
+import self.flow.*
+import self.wire.wireExpand
+import std.strings.*
 
-// `cleverc` command line (the native core; `bin/cleverc` wraps it with the C compiler):
-//   cleverc lex FILE...            token count and token dump summary
-//   cleverc parse FILE...          parse, print declaration and node counts
-//   cleverc ast FILE...            parse and dump the AST
-//   cleverc check FILE...          parse and type-check
-//   cleverc c FILE... -o OUT.c     single translation unit C
-//   cleverc split FILE... -o DIR   split-unit C (one unit per source file + shared.h)
-//   cleverc harness FILE -o OUT.c  C with a test driver for `clever run`-style calls
-// Paths are relative to the working directory (the Fs capability is confined to it).
+@limits(heap = 3072 MiB)
 
-// a compiler holds a whole program (42k-line applications and more): 4 GiB of heap rather than
-// the default 64 MiB (SPEC-v3 §2.5)
-@limits(heap = 4096 MiB)
-partial fun main(io: Io): U8 {
-  val argc = io.args.len()
-  if (argc < 2u64) {
-    io.err.println(b"usage: cleverc (flow-roundtrip|flow-llvm|lex|parse|ast|check|c|split|harness|lib) FILE... [-o OUT]")
-    return 2u8
+data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64)
+partial fun parseCgu(s: &String): U64 {
+  val bs = s.utf8
+  if (bs.len == 0u64) { return 0u64 }
+  var n = 0u64
+  for (j in 0u64 until bs.len) {
+    val c = bs[j]
+    if (c < 48u8 || c > 57u8) { return 0u64 }
+    n = n * 10u64 + (c - 48u8).toU64()
   }
-  val cmd = io.args.bytes(0u64)
-  if (bytesEq(cmd,b"flow-llvm") || bytesEq(cmd,b"flow-roundtrip")) {
-    if (argc != 4u64 || !bytesEq(io.args.bytes(2u64),b"-o")) {
-      io.err.println(b"usage: cleverc (flow-llvm|flow-roundtrip) INPUT.flow -o OUTPUT")
-      return 2u8
-    }
-    var valid = true
-    val input = readFile(io.fs,io.args.bytes(1u64),valid)
-    if (!valid) { io.err.println(b"cleverc: cannot read Flow"); return 2u8 }
-    val output = flowTransform(input,bytesEq(cmd,b"flow-llvm"),valid)
-    if (!valid) { io.err.println(b"cleverc: invalid or unsupported Flow"); return 1u8 }
-    if (!writeFile(io.fs,io.args.bytes(3u64),output)) {
-      io.err.println(b"cleverc: cannot write output")
-      return 2u8
-    }
-    return 0u8
-  }
-  var ctx = newCtx()
-  ctx.initSyms()
-  var out = Bytes()
-  var stdDir = Bytes()
-  var preludeDir = Bytes()
-  if (bytesEq(cmd, b"pkg")) {
-    val (po, pe, pi, pf, pc, pr, pn, pa) = io
-    return pkgMain(pa, pf, po, pe)
-  }
-  if (bytesEq(cmd, b"verify-asm")) {
-    val (vo, ve, vi, vf, vc, vr, vn, va) = io
-    return verifyAsmMain(va, vf, vo, ve)
-  }
-  // security hardening (src/sec_hardening.clvr)
-  var secFlags = SECF_ZEROIZE
-  var sandbox = false
-  var printSandbox = false
-  var secMeta = false
-  var store = Bytes()
-  var allPublic = false
-  var requireNoabort = false
-  // the range analyzer (emit_range.clvr): 0 on, 1 off (`--no-range`), 2 on with a comment per
-  // kept check (`--range-debug`)
-  var rangeMode = 0u64
-  var i = 1u64
-  while (i < argc) {
-    val a = io.args.bytes(i)
-    if (bytesEq(a, b"--no-zeroize-secrets")) {
-      secFlags = secFlags & (0xFFFFFFFFFFFFFFFFu64 ^ SECF_ZEROIZE)
-      i = i + 1u64
-    } else if (bytesEq(a, b"--dit")) {
-      secFlags = secFlags | SECF_DIT
-      i = i + 1u64
-    } else if (bytesEq(a, b"--no-range")) {
-      rangeMode = 1u64
-      i = i + 1u64
-    } else if (bytesEq(a, b"--range-debug")) {
-      rangeMode = 2u64
-      i = i + 1u64
-    } else if (bytesEq(a, b"--sandbox")) {
-      sandbox = true
-      i = i + 1u64
-    } else if (bytesEq(a, b"--print-sandbox")) {
-      printSandbox = true
-      i = i + 1u64
-    } else if (bytesEq(a, b"--secmeta")) {
-      secMeta = true
-      i = i + 1u64
-    } else if (bytesEq(a, b"-o") && i + 1u64 < argc) {
-      out = io.args.bytes(i + 1u64)
-      i = i + 2u64
-    } else if (bytesEq(a, b"--prelude") && i + 1u64 < argc) {
-      preludeDir = io.args.bytes(i + 1u64)
-      i = i + 2u64
-    } else if (bytesEq(a, b"--link") && i + 1u64 < argc) {
-      // `--link SRC=DST`: the directory SRC is a symbolic link to DST
-      val l = io.args.bytes(i + 1u64)
-      var eq = 0u64
-      while (eq < l.len && l[eq] != 61u8) { eq = eq + 1u64 }
-      if (eq < l.len) {
-        val ls = ctx.intern(l, 0u64, eq)
-        val ld = ctx.intern(l, eq + 1u64, l.len - eq - 1u64)
-        ctx.links.push(ls)
-        ctx.links.push(ld)
-      }
-      i = i + 2u64
-    } else if (bytesEq(a, b"--require-noabort")) {
-      requireNoabort = true
-      i = i + 1u64
-    } else if (bytesEq(a, b"--all-public")) {
-      allPublic = true
-      i = i + 1u64
-    } else if (bytesEq(a, b"--store") && i + 1u64 < argc) {
-      store = io.args.bytes(i + 1u64)
-      i = i + 2u64
-    } else if (bytesEq(a, b"--std") && i + 1u64 < argc) {
-      stdDir = io.args.bytes(i + 1u64)
-      i = i + 2u64
-    } else {
-      if (!ctx.addFile(io.fs, a)) {
-        var m = Bytes()
-        m.append(b"cleverc: cannot read ")
-        m.append(a)
-        io.err.println(m)
-        return 2u8
-      }
-      i = i + 1u64
-    }
-  }
-  pkgLoad(ctx, io.fs, stdDir, store)
-  if (ctx.fName.len > 0u64) {
-    ctx.addSource(b"<prelude>", preludeSource())
-    // the direct backends' 128-bit runtime (wir_rt128.clvr)
-    if (bytesEq(cmd, b"js") || bytesEq(cmd, b"wasm-direct")) { ctx.addSource(b"<wir-rt128>", wirRt128Source()) }
-    // the reference's intrinsic prelude (Clever/Prelude): reference implementations of the
-    // hardware intrinsics, as source
-    if (preludeDir.len > 0u64) {
-      ctx.addPreludeFile(io.fs, preludeDir, b"hw.clvr")
-      ctx.addPreludeFile(io.fs, preludeDir, b"gpu.clvr")
-    }
-  }
-  if (ctx.regs[R_NERR] != 0u64) {
-    io.err.write(ctx.errs)
-    return 1u8
-  }
-  if (bytesEq(cmd, b"parse")) {
-    val prog = parseProgram(ctx)
-    if (ctx.regs[R_NERR] != 0u64) {
-      io.err.write(ctx.errs)
-      return 1u8
-    }
-    var m = Bytes()
-    m.append(b"declarations: ")
-    appendU64(m, ctx.listLen(prog))
-    m.append(b" nodes: ")
-    appendU64(m, ctx.nk.len)
-    io.out.println(m)
-    return 0u8
-  }
-  if (bytesEq(cmd, b"lex")) {
-    var m = Bytes()
-    m.append(b"tokens: ")
-    appendU64(m, ctx.tkKind.len)
-    m.append(b" symbols: ")
-    appendU64(m, ctx.symOff.len)
-    io.out.println(m)
-    return 0u8
-  }
-  var mode = MODE_CHECK
-  if (bytesEq(cmd, b"c") || bytesEq(cmd, b"split")) { mode = MODE_EXE }
-  if ((sandbox || printSandbox) && mode != MODE_EXE) {
-    io.err.println(b"cleverc: --sandbox / --print-sandbox belong to executables (`c`, `split`, `exe`, `build`)")
-    return 2u8
-  }
-  if (bytesEq(cmd, b"secrets")) { mode = MODE_LIB }
-  if (bytesEq(cmd, b"checks")) { mode = MODE_CHECK }
-  if (bytesEq(cmd, b"harness") || bytesEq(cmd, b"wasm-direct") || bytesEq(cmd, b"js")) { mode = MODE_HARNESS }
-  if (bytesEq(cmd, b"lib")) { mode = MODE_LIB }
-  if (!bytesEq(cmd, b"check") && !bytesEq(cmd, b"checks") && mode == MODE_CHECK) {
-    io.err.println(b"cleverc: unknown command")
-    return 2u8
-  }
-  var em = newEm()
-  em.rg.regs[RG_MODE] = rangeMode
-  // plain `check` prints only the verdict: the bodies' C is dropped as each is made
-  if (bytesEq(cmd, b"check") && mode == MODE_CHECK && !requireNoabort) { em.regs[X_NOC] = 1u64 }
-  var ok = compileProgram(ctx, em, mode, io.fs, preludeDir)
-  if (ok && allPublic) {
-    pkgInstantiateAll(ctx, em)
-    ok = ctx.regs[R_NERR] == 0u64
-  }
-  ok = ok && runFullChecks(ctx, em)
-  if (!ok) {
-    io.err.write(ctx.errs)
-    return 1u8
-  }
-  // trap sites and @noabort obligations (noabort_check.clvr)
-  if (bytesEq(cmd, b"checks") || requireNoabort) {
-    var rep = Bytes()
-    val st = noabortReport(ctx, em, if (bytesEq(cmd, b"checks")) 0u64 else 1u64, rep)
-    io.out.write(rep)
-    if (st != 0u8 || bytesEq(cmd, b"checks") || mode == MODE_CHECK) { return st }
-  }
-  if (bytesEq(cmd, b"secrets")) {
-    var rep = Bytes()
-    secReport(ctx, em, rep)
-    io.out.write(rep)
-    return 0u8
-  }
-  if (mode == MODE_CHECK) {
-    var m = Bytes()
-    m.append(b"ok: ")
-    appendU64(m, em.fiNode.len)
-    m.append(b" functions")
-    io.out.println(m)
-    return 0u8
-  }
-  // the direct backends (wir_lower.clvr, emit_wasm_direct.clvr, emit_js.clvr)
-  if (bytesEq(cmd, b"wasm-direct") || bytesEq(cmd, b"js")) {
-    if (out.len == 0u64) {
-      io.err.println(b"cleverc: missing -o OUT")
-      return 2u8
-    }
-    var lw = newLw()
-    lowerProgram(ctx, em, lw)
-    if (lw.unsup.len > 0u64) {
-      var m = Bytes()
-      m.append(b"cleverc: warning: ")
-      appendU64(m, lw.regs[LR_ERRS])
-      m.append(b" construct(s) not lowered by the direct backends (the functions trap if called); first: ")
-      m.append(lw.unsup)
-      io.err.println(m)
-    }
-    var bin = Bytes()
-    if (bytesEq(cmd, b"js")) { emitJsModule(ctx, em, lw, bin) } else { encodeModule(lw.w, bin) }
-    var okw = writeFile(io.fs, out, bin)
-    if (bytesEq(cmd, b"wasm-direct")) {
-      var rn = Bytes()
-      var base = Bytes()
-      var k = 0u64
-      for (q in 0u64 until out.len) {
-        if (out[q] == 47u8) { k = q + 1u64 }
-      }
-      base.append(slice(out, k, out.len))
-      wasmRunner(ctx, em, lw, base, rn)
-      var rp = Bytes()
-      rp.append(out)
-      rp.append(b".mjs")
-      okw = okw && writeFile(io.fs, rp, rn)
-    }
-    if (!okw) {
-      io.err.println(b"cleverc: cannot write the output")
-      return 2u8
-    }
-    return 0u8
-  }
-  if (printSandbox) {
-    var m = Bytes()
-    describeSandbox(m, capsOfCode(em.cFuns))
-    io.out.write(m)
-    return 0u8
-  }
-  if (out.len == 0u64) {
-    io.err.println(b"cleverc: missing -o OUT")
-    return 2u8
-  }
-  // secret erasure / DIT wrappers (sec_hardening.clvr): bodies renamed, wrappers after them
-  var secOut = Bytes()
-  var meta = Bytes()
-  secApply(ctx, em, mode, secFlags, secOut, meta)
-  var entry = Bytes()
-  var header = Bytes()
-  if (mode == MODE_EXE) { exeEntry(ctx, em, entry) }
-  else if (mode == MODE_LIB) { secLibEntry(ctx, em, 100000u64, entry, header) }
-  else { harnessEntry(ctx, em, 100000u64, entry) }
-  if (secOut.len > 0u64) {
-    secOut.append(entry)
-    entry = secOut
-  }
-  if (sandbox) { entry = sandboxEntry(entry, capsOfCode(em.cFuns)) }
-  if (ctx.regs[R_NERR] != 0u64) {
-    io.err.write(ctx.errs)
-    return 1u8
-  }
-  var dir = dirOf(out)
-  var prelude = Bytes()
-  appendPrelude(prelude)
-  var rt = Bytes()
-  appendRuntime(rt, ctx.regs[R_HEAPLIM], em.regs[X_ARENAUSED] != 0u64)
-  // which bodies are static inline in every unit (emit_inline.clvr); their prototypes too
-  val plan = inlinePlan(ctx, em)
-  rewriteProtos(em, plan)
-  if (!bytesEq(cmd, b"split")) { prefixBodies(em, plan) }
-  var shared = Bytes()
-  shared.append(b"/* Generated by cleverc. Do not edit. */\n#include \"clv_prelude.h\"\n")
-  sharedDecls(em, shared)
-  if (contains(em.cFuns, b"clever_net_")) { appendNetProtos(shared) }
-  var okw = writeFile(io.fs, joinPath(dir, b"clv_prelude.h"), prelude)
-  okw = okw && writeFile(io.fs, joinPath(dir, b"clv_rt.c"), rt)
-  if (bytesEq(cmd, b"split")) {
-    // one unit per source file, the shared header (with the bodies of `inline fun`s), and
-    // the entry
-    shared.append(b"\n/* ---- inline functions ---- */\n")
-    for (fi in 0u64 until em.fiNode.len) {
-      if (plan[fi] != 0u8) {
-        shared.append(inlinePrefix(plan[fi]))
-        for (k in em.fiStart[fi] until em.fiEnd[fi]) { shared.push(em.cFuns[k]) }
-      }
-    }
-    okw = okw && writeFile(io.fs, joinPath(dir, b"clv_shared.h"), shared)
-    var names = Bytes()
-    for (f in 0u64 until ctx.fStart.len) {
-      var unit = Bytes()
-      unit.append(b"/* Generated by cleverc from ")
-      ctx.appendSym(unit, ctx.fName[f])
-      unit.append(b". Do not edit. */\n#include \"clv_shared.h\"\n\n")
-      for (fi in 0u64 until em.fiNode.len) {
-        if (em.unitFile[fi].toU64() == f && plan[fi] == 0u8) {
-          for (k in em.fiStart[fi] until em.fiEnd[fi]) { unit.push(em.cFuns[k]) }
-        }
-      }
-      var un = Bytes()
-      un.append(b"u")
-      appendU64(un, f)
-      un.append(b".c")
-      okw = okw && writeFile(io.fs, joinPath(dir, un), unit)
-      names.append(un)
-      names.push(10u8)
-    }
-    var mainUnit = Bytes()
-    mainUnit.append(b"/* Generated by cleverc. Do not edit. */\n#include \"clv_shared.h\"\n\n")
-    mainUnit.append(entry)
-    okw = okw && writeFile(io.fs, joinPath(dir, b"clv_main.c"), mainUnit)
-    names.append(b"clv_main.c\nclv_rt.c\n")
-    okw = okw && writeFile(io.fs, joinPath(dir, b"units.txt"), names)
-  } else {
-    var all = Bytes()
-    all.append(shared)
-    all.append(b"\n/* ---- function bodies ---- */\n")
-    all.append(em.cFuns)
-    all.append(entry)
-    okw = okw && writeFile(io.fs, out, all)
-    if (mode == MODE_LIB) {
-      // the header next to the C: OUT.h for OUT.c
-      var hp = Bytes()
-      hp.append(out)
-      if (endsWith(hp, b".c")) { hp.truncate(hp.len - 2u64) }
-      hp.append(b".h")
-      okw = okw && writeFile(io.fs, hp, header)
-    }
-  }
-  if (secMeta) {
-    var mp = Bytes()
-    mp.append(out)
-    mp.append(b".secmeta")
-    okw = okw && writeFile(io.fs, mp, meta)
-  }
-  if (!okw) {
-    io.err.println(b"cleverc: cannot write the output")
-    return 2u8
-  }
-  0u8
+  n
 }
-
-// the directory part of `p` (with a trailing `/`), or empty
-partial fun dirOf(p: &Bytes): Bytes {
-  var last = 0u64
-  var has = false
-  for (i in 0u64 until p.len) {
-    if (p[i] == 47u8) {
-      last = i
-      has = true
-    }
-  }
-  var r = Bytes()
-  if (has) {
-    for (i in 0u64 until last + 1u64) { r.push(p[i]) }
-  }
-  r
-}
-
-partial fun joinPath(dir: &Bytes, name: &Bytes): Bytes {
-  var r = Bytes()
-  r.append(dir)
-  if (r.len > 0u64 && r[r.len - 1u64] != 47u8) { r.push(47u8) }
-  r.append(name)
-  r
-}
-
-// `cleverc verify-asm META [--dit] [--json] LEVEL FILE.s ...` (sec_hardening.clvr)
-partial fun verifyAsmMain(args0: Args, fs0: Fs, out0: Out, err0: Out): U8 {
-  var args = args0
-  var fs = fs0
-  var out = out0
-  var err = err0
-  val argc = args.len()
-  if (argc < 3u64) {
-    err.println(b"usage: cleverc verify-asm META [--dit] [--json] LEVEL FILE.s ...")
-    return 2u8
-  }
-  var ok = true
-  val meta = readFile(fs, args.bytes(1u64), ok)
-  if (!ok) {
-    err.println(b"cleverc: cannot read the secret-function list")
-    return 2u8
-  }
-  var dit = false
-  var json = false
-  var levels = Bytes()
-  var body = Bytes()
-  var fails = 0u64
-  var nrows = Buf<U64>()
-  nrows.push(0u64)
-  nrows.push(0u64)
+partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
+  if (args.len() < 4) { return Err("usage: cleverc-mirror flow|llvm|both|bundle FILE -o OUTPUT --toolchain DIR [--platform TARGET] [--no-opt|--standalone-opt] [--cgu N]") }
+  val cmd = String(args.bytes(0))
+  val path = String(args.bytes(1))
+  var opts = MirrorOptions("","darwin-arm64",false,false)
+  var out = ""
+  var cgu = 1u64
   var i = 2u64
-  while (i < argc) {
-    val a = args.bytes(i)
-    if (bytesEq(a, b"--dit")) { dit = true }
-    else if (bytesEq(a, b"--json")) { json = true }
-    else if (i + 1u64 < argc) {
-      var okf = true
-      val asm = readFile(fs, args.bytes(i + 1u64), okf)
-      if (!okf) {
-        err.println(b"cleverc: cannot read an assembly file")
-        return 2u8
+  while (i < args.len()) {
+    val flag = String(args.bytes(i))
+    i += 1
+    if (flag == "--standalone-opt") { opts.optimize = true }
+    else if (flag == "--no-opt") { opts.optimize = false }
+    else if (flag == "--require-noabort") { opts.requireNoAbort = true }
+    else {
+      if (i == args.len()) { return Err("missing value for $flag") }
+      val arg = String(args.bytes(i))
+      i += 1
+      if (flag == "-o") { out = arg }
+      else if (flag == "--platform") { opts.target = arg }
+      else if (flag == "--toolchain") { opts.root = arg }
+      else if (flag == "--cgu") {
+        cgu = parseCgu(arg)
+        if (cgu == 0u64) { return Err("expected --cgu N with N >= 1") }
       }
-      if (levels.len > 0u64) { levels.append(b", ") }
-      levels.append(a)
-      fails = fails + verifyAsmLevel(meta, a, asm, dit, json, body, nrows)
-      i = i + 1u64
+      else { return Err("unknown option $flag") }
     }
-    i = i + 1u64
   }
-  var nsec = 0u64
-  for (k in 0u64 until meta.len) {
-    if (meta[k] == 10u8) { nsec = nsec + 1u64 }
-  }
-  var m = Bytes()
-  if (json) {
-    m.append(b"{\"verify_bin\": {\"opt\": \"")
-    m.append(levels)
-    m.append(if (dit) b"\", \"dit\": true" else b"\", \"dit\": false")
-    m.append(b", \"functions\": [")
-    m.append(body)
-    m.append(b"], \"verdict\": ")
-    m.append(if (fails == 0u64) b"\"PASS\"}}" else b"\"FAIL\"}}")
-  } else {
-    m.append(b"verify-bin: ")
-    appendU64(m, nsec)
-    m.append(b" functions handle secret data; ")
-    appendU64(m, nrows[0])
-    m.append(b" (function, level) pairs in the code, the rest inlined into their callers or unreachable from the exports\n")
-    m.append(b"  function                      opt  insts  branches(back/fwd/ssp)  div  barriers  csel  erasure    verdict\n")
-    if (nrows[0] == 0u64) { m.append(b"  nothing to check: no function that handles secret data is in this build's code\n") }
-    m.append(body)
-    m.append(b"verdict: ")
-    if (fails == 0u64) { m.append(b"PASS") } else {
-      m.append(b"FAIL (")
-      appendU64(m, fails)
-      m.append(b")")
+  if (opts.root == "" || out == "") { return Err("expected --toolchain DIR and -o OUTPUT") }
+  if (cmd != "flow" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
+  if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
+  val load = loadOptionsFromArgs(args,Some("${opts.root}/lib/std"),false,Buf<StringPair>())
+  Ok(MirrorRequest(path,cmd,out,opts,load,cgu))
+}
+partial fun mirrorCommand(fs: &mut Fs,req: Result<MirrorRequest,String>): Result<Bool,String> {
+  val r = req?
+  val opts = r.opts.share()
+  val cmd = r.cmd.share()
+  val out = r.out.share()
+  val raw = loadSource(fs,r.path,r.load)?
+  val src = wireExpand(fs,r.path,raw)?
+  val checked = mirrorFrontend(fs,src,opts)
+  if (checked is Err) { return Err(strJoin(diagForDisplay(relocate(src,checked.error)),"\n")) }
+  val core = checked!!
+  val result = mirrorFlow(core,opts)
+  if (result is Err) { return Err(strJoin(diagForDisplay(relocate(src,result.error)),"\n")) }
+  val full = result!!
+  val m = mfNativeUnit(full)
+  if (cmd == "bundle") {
+    val bundle = mirrorBundle(fs,core,full,m,opts)?
+    var ok = true
+    if (r.cgu > 1u64) {
+      val shards = emitExecutableShards(m,bundle.system,bundle.rt,r.cgu,65536,ok)
+      if (!ok) { return Err("executable LLVM emission failed") }
+      for (k in 0u64 until shards.len) {
+        val ks = String(lnum(k))
+        if (!writeFile(fs,"$out.$ks.ll".utf8,shards[k])) { return Err("cannot write $out.$ks.ll") }
+      }
+    } else {
+      val ll = emitExecutable(m,bundle.system,bundle.rt,65536,ok)
+      if (!ok) { return Err("executable LLVM emission failed") }
+      if (!writeFile(fs,"$out.ll".utf8,ll)) { return Err("cannot write $out.ll") }
     }
-    m.append(b" -- AArch64 code at ")
-    m.append(levels)
-    m.append(b"; back = loop back edges (the checker's public loop bounds), fwd = other forward branches (a FAIL where every parameter is secret, listed otherwise), ssp = the stack protector's canary check")
+    if (!writeFile(fs,"$out.flow".utf8,mirrorEncode(m,bundle))) { return Err("cannot write $out.flow") }
+    return Ok(true)
   }
-  out.println(m)
-  if (fails == 0u64) 0u8 else 1u8
+  if (cmd != "flow") {
+    var ok = true
+    if (r.cgu > 1u64) {
+      val shards = emitLLVMShards(m,r.cgu,65536,ok)
+      if (!ok) { return Err("LLVM emission failed") }
+      for (k in 0u64 until shards.len) {
+        val ks = String(lnum(k))
+        if (!writeFile(fs,"$out.$ks.ll".utf8,shards[k])) { return Err("cannot write $out.$ks.ll") }
+      }
+    } else {
+      val ll = emitLLVM(m,65536,ok)
+      if (!ok) { return Err("LLVM emission failed") }
+      val file = if (cmd == "both") "$out.ll" else out.share()
+      if (!writeFile(fs,file.utf8,ll)) { return Err("cannot write $file") }
+    }
+  }
+  if (cmd != "llvm") {
+    val file = if (cmd == "both") "$out.flow" else out.share()
+    if (!writeFile(fs,file.utf8,encodeFlow(m,4096))) { return Err("cannot write $file") }
+  }
+  Ok(true)
+}
+private partial fun main(io: Io): U8 {
+  val req = mirrorArgs(io.args)
+  val r = mirrorCommand(io.fs,req)
+  if (r is Err) { io.err.println(r.error.utf8); return 1 }
+  0
 }

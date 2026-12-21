@@ -1,0 +1,123 @@
+package cleverc
+
+
+// Local pointer uses. A derive carries its destination and optional
+// offset plus one. An argument carries its position and function index.
+data MfPUse(val id: U64,val kind: U8,val target: U64,val extra: U64)
+partial fun mfPUse(out: &mut Buf<MfPUse>,o: FOp,kind: U8,target: U64,extra: U64) {
+  if (o.w == 0) { out.push(MfPUse(o.v.truncU64(),kind,target,extra)) }
+}
+partial fun mfPAddr(out: &mut Buf<MfPUse>,a: FAddr,write: Bool) {
+  mfPUse(out,a.base,if (write) 1u8 else 0u8,0,0)
+  mfPUse(out,a.index,4,0,0)
+}
+partial fun mfPtrUses(names: &FlowIndex,i: &FI,out: &mut Buf<MfPUse>) {
+  if (i is FI.Mov) { mfPUse(out,i.a,2,i.d,1) }
+  else if (i is FI.Addr) {
+    mfPUse(out,i.addr.base,2,i.d,if (i.addr.index.w == 255) i.addr.offset+1 else 0u64)
+    mfPUse(out,i.addr.index,4,0,0)
+  } else if (i is FI.Load) { mfPAddr(out,i.addr,false) }
+  else if (i is FI.Vload) { mfPAddr(out,i.addr,false) }
+  else if (i is FI.Store) { mfPAddr(out,i.addr,true); mfPUse(out,i.v,4,0,0) }
+  else if (i is FI.Vstore) { mfPAddr(out,i.addr,true); mfPUse(out,i.v,4,0,0) }
+  else if (i is FI.Memset) { mfPAddr(out,i.dst,true) }
+  else if (i is FI.Memcpy) { mfPAddr(out,i.dst,true); mfPAddr(out,i.src,false) }
+  else if (i is FI.CopyBytes) {
+    mfPAddr(out,i.dst,true)
+    mfPAddr(out,i.src,false)
+    mfPUse(out,i.size,4,0,0)
+  } else if (i is FI.FillBytes) {
+    mfPAddr(out,i.dst,true)
+    mfPUse(out,i.byte,4,0,0)
+    mfPUse(out,i.size,4,0,0)
+  } else if (i is FI.Direct) {
+    val fn = names.find(i.name)
+    for (k in 0u64 until i.args.len) { mfPUse(out,i.args[k],3,k,fn) }
+  } else {
+    var ids = Buf<U64>()
+    mfReadsI(i,ids)
+    for (k in 0u64 until ids.len) { out.push(MfPUse(ids[k],4,0,0)) }
+  }
+}
+partial fun mfUses(names: &FlowIndex,bs: &Buf<Buf<FI>>,id: U64): Buf<MfPUse> {
+  var uses = Buf<MfPUse>()
+  val ps = mfAll(bs,id)
+  for (j in 0u64 until ps.len) { mfPtrUses(names,bs[ps[j].id][ps[j].index],uses) }
+  uses
+}
+partial fun mfOpaqueBody(f: &FFunc): Bool =
+  f.hw.present || feq(f.name,b"clv$dispatch") || lprefix(f.name,b"clv$atomic$") ||
+  lprefix(f.name,b"clv$locked$") || lprefix(f.name,b"clv$sched$")
+data MfKeepCall(val mask: Buf<U64>,val fn: U64,val pos: U64)
+data MfKeepInfo(val direct: Bytes,val writes: Bytes,val calls: Buf<MfKeepCall>)
+data MfParamSets(val names: FlowIndex,val kept: Buf<Bytes>,val written: Buf<Bytes>)
+partial fun mfKeepInfo(names: &FlowIndex,bs: &Buf<Buf<FI>>,f: &FFunc): MfKeepInfo {
+  var info = MfKeepInfo(Buf<U8>.zeros(f.params.len),Buf<U8>.zeros(f.params.len),Buf<MfKeepCall>())
+  if (mfOpaqueBody(f)) {
+    for (j in 0u64 until f.params.len) { info.direct[j] = 1; info.writes[j] = 1 }
+    return info
+  }
+  var taint = Buf<Buf<U64>>()
+  for (j in 0u64 until mfNext(f)) { taint.push(Buf<U64>()) }
+  for (j in 0u64 until f.params.len) { taint[f.params[j]].push(j) }
+  val uses = mfUses(names,bs,f.body)
+  var changed = true
+  while (changed) {
+    changed = false
+    for (j in 0u64 until uses.len) {
+      val u = uses[j]
+      if (u.kind == 2) {
+        val mask = taint[u.id].share()
+        for (k in 0u64 until mask.len) {
+          if (!mfHas(taint[u.target],mask[k])) { taint[u.target].push(mask[k]); changed = true }
+        }
+      }
+    }
+  }
+  for (j in 0u64 until uses.len) {
+    val u = uses[j]
+    val mask = taint[u.id].share()
+    if (mask.len != 0 && u.kind == 3) { info.calls.push(MfKeepCall(mask.share(),u.extra,u.target)) }
+    for (k in 0u64 until mask.len) {
+      if (u.kind == 4) { info.direct[mask[k]] = 1 }
+      if (u.kind == 1) { info.writes[mask[k]] = 1 }
+    }
+  }
+  info
+}
+partial fun mfMay(sets: &Buf<Bytes>,fn: U64,k: U64): Bool =
+  fn == 0 || (k < sets[fn-1].len && sets[fn-1][k] != 0)
+partial fun mfCloseParams(infos: &Buf<MfKeepInfo>,written: Bool): Buf<Bytes> {
+  var sets = Buf<Bytes>()
+  for (j in 0u64 until infos.len) {
+    var bits = infos[j].direct.share()
+    if (written) {
+      for (k in 0u64 until bits.len) { if (infos[j].writes[k] == 1) { bits[k] = 1 } }
+    }
+    sets.push(bits)
+  }
+  var changed = true
+  while (changed) {
+    changed = false
+    for (j in 0u64 until infos.len) {
+      for (k in 0u64 until infos[j].calls.len) {
+        val call = infos[j].calls[k].share()
+        if (mfMay(sets,call.fn,call.pos)) {
+          for (h in 0u64 until call.mask.len) {
+            val p = call.mask[h]
+            if (sets[j][p] == 0) { sets[j][p] = 1; changed = true }
+          }
+        }
+      }
+    }
+  }
+  sets
+}
+partial fun mfParamSets(m: &FModule): MfParamSets {
+  val names = mfNames(m)
+  var infos = Buf<MfKeepInfo>()
+  for (j in 0u64 until m.funcs.len) { infos.push(mfKeepInfo(names,m.bodies,m.funcs[j])) }
+  val kept = mfCloseParams(infos,false)
+  val written = mfCloseParams(infos,true)
+  MfParamSets(names,kept,written)
+}

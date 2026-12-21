@@ -1,0 +1,238 @@
+package cleverc
+
+
+fun mfImmortal(): FOp = lword(4611686018427387904)
+fun mfMaxCap(): FOp = lword(1099511627776)
+fun mfAddr(p: FOp,off: U64): FAddr = FAddr(p,mfAbsent(),0,off)
+fun mfMinCap(esz: U64): U64 = if (esz == 0) 31 else 1+31u64/esz
+partial fun mfHeader(n: U64): Bytes {
+  var xs = Buf<U8>.zeros(32)
+  xs[7] = 64
+  for (i in 0u64 until 8u64) {
+    xs[8+i] = (n >> (i*8)).truncU8()
+    xs[16+i] = xs[8+i]
+  }
+  xs
+}
+partial fun mfLitData(name: Bytes,bytes: &Bytes): FData {
+  var xs = mfHeader(bytes.len)
+  xs.append(bytes)
+  FData(name,xs,16)
+}
+partial fun mfEmptyData(): FData = mfLitData(b"clv$empty",Bytes())
+partial fun mfArgs3(a: FOp,b: FOp,c: FOp): Buf<FOp> { var xs = mfArgs(a,b); xs.push(c); xs }
+partial fun mfFunc(name: Bytes): FFunc =
+  FFunc(name,Buf<U64>(),Buf<FTy>(),Buf<FLocal>(),0,FOptStr(false,Bytes()),false,
+    FOptStr(false,Bytes()),Buf<U64>(),Buf<U64>(),Buf<FExtent>(),Buf<FBound>(),
+    false,false,false,false,false,false,Buf<U64>())
+
+data MfB(val locals: Buf<FLocal>,val code: Buf<FI>,val labels: U64)
+partial fun mfBuilder(): MfB = MfB(Buf<FLocal>(),Buf<FI>(),0)
+partial fun MfB.fresh(&mut this,t: FTy,name: Bytes,mutable: Bool): U64 {
+  val d = this.locals.len
+  this.locals.push(FLocal(d,name,t,mutable,0))
+  d
+}
+partial fun MfB.param(&mut this,name: Bytes,w: U64): FOp = lloc(this.fresh(mfBv(w),name,false))
+partial fun MfB.bin(&mut this,op: U8,w: U64,a: FOp,b: FOp): FOp {
+  val d = this.fresh(mfBv(if (lcmp(op)) 1u64 else w),b"t",false)
+  this.code.push(FI.Bin(d,op,w,a,b))
+  lloc(d)
+}
+partial fun MfB.ld(&mut this,p: FOp,off: U64,name: Bytes): FOp {
+  val d = this.fresh(mfBv(64),name,false)
+  this.code.push(FI.Load(d,64,mfAddr(p,off)))
+  lloc(d)
+}
+partial fun MfB.st(&mut this,p: FOp,off: U64,v: FOp) { this.code.push(FI.Store(64,mfAddr(p,off),v)) }
+partial fun MfB.begin(&mut this): Buf<FI> {
+  val saved = this.code.share()
+  this.code = Buf<FI>()
+  saved
+}
+partial fun MfB.collect(&mut this,saved: Buf<FI>): Buf<FI> {
+  val xs = this.code.share()
+  this.code = saved
+  xs
+}
+partial fun MfB.ite(&mut this,bs: &mut Buf<Buf<FI>>,c: FOp,t: Buf<FI>,e: Buf<FI>) {
+  val yes = mfBody(bs,t)
+  val no = mfBody(bs,e)
+  this.code.push(FI.Ite(c,yes,no))
+}
+partial fun MfB.guard(&mut this,bs: &mut Buf<Buf<FI>>,c: FOp,i: FI) {
+  this.ite(bs,c,mfInst(i),Buf<FI>())
+}
+partial fun MfB.call(&mut this,name: Bytes,args: Buf<FOp>) { this.code.push(FI.Direct(Buf<U64>(),name,args)) }
+partial fun MfB.ret(&mut this,a: FOp) { this.code.push(FI.Ret(mfArg(a))) }
+partial fun MfB.finish(&this,bs: &mut Buf<Buf<FI>>,name: Bytes,n: U64,r: U64): FFunc {
+  var f = mfFunc(name)
+  for (j in 0u64 until n) { f.params.push(j) }
+  val ps = f.params.share()
+  f.aliased = ps
+  if (r != 255) { f.results.push(mfBv(r)) }
+  f.locals = this.locals.share()
+  f.body = mfBody(bs,this.code.share())
+  f
+}
+
+partial fun mfRefFunc(bs: &mut Buf<Buf<FI>>,inc: Bool): FFunc {
+  var b = mfBuilder()
+  val h = b.param(b"h",0)
+  val rc = b.ld(h,0,b"rc")
+  val imm = b.bin(18,64,rc,mfImmortal())
+  val one = if (inc) mfAbsent() else b.bin(13,64,rc,lword(1))
+  val saved = b.begin()
+  val v = b.bin(if (inc) 0u8 else 1u8,64,rc,lword(1))
+  b.st(h,0,v)
+  var change = b.collect(saved)
+  if (!inc) {
+    val free = mfBody(bs,mfInst(FI.Hfree(h)))
+    val dec = mfBody(bs,change.share())
+    change = mfInst(FI.Ite(one,free,dec))
+  }
+  b.ite(bs,imm,Buf<FI>(),change)
+  b.finish(bs,if (inc) b"clv$buf$share" else b"clv$buf$drop",1,255)
+}
+partial fun MfB.size(&mut this,bs: &mut Buf<Buf<FI>>,cap: FOp,esz: FOp,site: U64): FOp {
+  val big = this.bin(18,64,cap,mfMaxCap())
+  this.guard(bs,big,FI.Trap(10,site))
+  val bytes = this.bin(2,64,cap,esz)
+  this.bin(0,64,bytes,lword(32))
+}
+partial fun mfAllocFunc(bs: &mut Buf<Buf<FI>>,site: U64,zero: Bool): FFunc {
+  var b = mfBuilder()
+  val cap = b.param(b"cap",64)
+  val len = b.param(b"len",64)
+  val esz = b.param(b"esz",64)
+  val isZero = b.bin(13,64,cap,lword(0))
+  val e = b.fresh(mfPtr(),b"empty",false)
+  var empty = mfInst(FI.DataAddr(e,b"clv$empty"))
+  empty.push(FI.Ret(mfArg(lloc(e))))
+  b.ite(bs,isZero,empty,Buf<FI>())
+  val size = b.size(bs,cap,esz,site)
+  val p = b.fresh(mfPtr(),b"blk",true)
+  val alloc = FI.Hrealloc(p,mfAbsent(),size)
+  if (zero) {
+    val none = b.bin(13,64,len,lword(0))
+    b.ite(bs,none,mfInst(alloc),mfInst(FI.Halloc(p,size,16)))
+  } else { b.code.push(alloc) }
+  b.st(lloc(p),0,lword(1))
+  b.st(lloc(p),8,len)
+  b.st(lloc(p),16,cap)
+  b.st(lloc(p),24,lword(0))
+  b.ret(lloc(p))
+  b.finish(bs,if (zero) b"clv$buf$alloc" else b"clv$buf$allocu",3,0)
+}
+partial fun MfB.copyBlock(&mut this,h: FOp,nc: FOp,len: FOp,esz: FOp): FOp {
+  val n = this.fresh(mfPtr(),b"nb",false)
+  this.code.push(FI.Direct(mfOne(n),b"clv$buf$allocu",mfArgs3(nc,len,esz)))
+  val bytes = this.bin(2,64,len,esz)
+  this.code.push(FI.CopyBytes(mfAddr(lloc(n),32),mfAddr(h,32),bytes))
+  lloc(n)
+}
+partial fun mfReserveFunc(bs: &mut Buf<Buf<FI>>,site: U64): FFunc {
+  var b = mfBuilder()
+  val h = b.param(b"h",0)
+  val need = b.param(b"need",64)
+  val esz = b.param(b"esz",64)
+  val mc = b.param(b"mincap",64)
+  val rc = b.ld(h,0,b"rc")
+  val len = b.ld(h,8,b"len")
+  val cap = b.ld(h,16,b"cap")
+  val uniq = b.bin(13,64,rc,lword(1))
+  val fits = b.bin(16,64,need,cap)
+  val ok = b.bin(6,1,uniq,fits)
+  b.guard(bs,ok,FI.Ret(mfArg(h)))
+  val e0 = b.bin(13,64,len,lword(0))
+  val n0 = b.bin(13,64,need,lword(0))
+  val both = b.bin(6,1,e0,n0)
+  b.guard(bs,both,FI.Ret(mfArg(h)))
+  val nc = b.fresh(mfBv(64),b"newcap",true)
+  b.code.push(FI.Mov(nc,cap))
+  val saved = b.begin()
+  val twice = b.bin(9,64,cap,lword(1))
+  val gt = b.bin(17,64,need,twice)
+  val a = b.fresh(mfBv(64),b"a",false)
+  b.code.push(FI.Select(a,mfBv(64),gt,need,twice))
+  val gt2 = b.bin(17,64,mc,lloc(a))
+  b.code.push(FI.Select(nc,mfBv(64),gt2,mc,lloc(a)))
+  val grow = b.collect(saved)
+  val growing = b.bin(17,64,need,cap)
+  b.ite(bs,growing,grow,Buf<FI>())
+  val outer = b.begin()
+  val size = b.size(bs,lloc(nc),esz,site)
+  val r = b.fresh(mfPtr(),b"rb",false)
+  b.code.push(FI.Hrealloc(r,h,size))
+  b.st(lloc(r),16,lloc(nc))
+  b.ret(lloc(r))
+  val inplace = b.collect(outer)
+  b.ite(bs,uniq,inplace,Buf<FI>())
+  val n = b.copyBlock(h,lloc(nc),len,esz)
+  b.call(b"clv$buf$drop",mfArg(h))
+  b.ret(n)
+  b.finish(bs,b"clv$buf$reserve",4,0)
+}
+partial fun mfHelpers(m: &mut FModule,site: U64) {
+  val f0 = mfAllocFunc(m.bodies,site,true)
+  m.funcs.push(f0)
+  val f1 = mfAllocFunc(m.bodies,site,false)
+  m.funcs.push(f1)
+  val f2 = mfReserveFunc(m.bodies,site)
+  m.funcs.push(f2)
+  val f3 = mfRefFunc(m.bodies,false)
+  m.funcs.push(f3)
+  val f4 = mfRefFunc(m.bodies,true)
+  m.funcs.push(f4)
+}
+partial fun mfTaskFunc(bs: &mut Buf<Buf<FI>>,unique: Bool): FFunc {
+  var b = mfBuilder()
+  val h = b.param(b"h",0)
+  val esz = b.param(b"esz",64)
+  val rc = b.ld(h,0,b"rc")
+  if (unique) {
+    val one = b.bin(13,64,rc,lword(1))
+    val imm = b.bin(18,64,rc,mfImmortal())
+    val keep = b.bin(7,1,one,imm)
+    b.guard(bs,keep,FI.Ret(mfArg(h)))
+    val n = b.fresh(mfPtr(),b"nb",false)
+    b.code.push(FI.Direct(mfOne(n),b"clv$buf$clone",mfArgs(h,esz)))
+    b.call(b"clv$buf$drop",mfArg(h))
+    b.ret(lloc(n))
+  } else {
+    val imm = b.bin(18,64,rc,mfImmortal())
+    b.guard(bs,imm,FI.Ret(mfArg(h)))
+    val len = b.ld(h,8,b"len")
+    val n = b.copyBlock(h,len,len,esz)
+    b.ret(n)
+  }
+  b.finish(bs,if (unique) b"clv$buf$unique" else b"clv$buf$clone",2,0)
+}
+partial fun mfTaskHelpers(m: &mut FModule) {
+  val f5 = mfTaskFunc(m.bodies,false)
+  m.funcs.push(f5)
+  val f6 = mfTaskFunc(m.bodies,true)
+  m.funcs.push(f6)
+}
+partial fun mfAbiFuncs(m: &mut FModule) {
+  for (j in 0u64 until 4u64) {
+    var b = mfBuilder()
+    val p = if (j == 0) b.param(b"len",64) else b.param(b"p",0)
+    val suffix = if (j == 0) b"bytes_new" else if (j == 1) b"bytes_data" else if (j == 2) b"bytes_len" else b"drop"
+    if (j == 0) {
+      val d = b.fresh(mfPtr(),b"p",false)
+      b.code.push(FI.Direct(mfOne(d),b"clv$buf$alloc",mfArgs3(p,p,lword(1))))
+      b.ret(lloc(d))
+    } else if (j == 1) {
+      val d = b.fresh(mfPtr(),b"d",false)
+      b.code.push(FI.Addr(d,mfAddr(p,32)))
+      b.ret(lloc(d))
+    } else if (j == 2) {
+      val n = b.ld(p,8,b"len")
+      b.ret(n)
+    } else { b.call(b"clv$buf$drop",mfArg(p)) }
+    var f = b.finish(m.bodies,ll2(b"clv$abi$",suffix),1,if (j == 3) 255u64 else if (j == 2) 64u64 else 0u64)
+    f.exportName = FOptStr(true,ll2(b"clv_",suffix))
+    m.funcs.push(f)
+  }
+}
