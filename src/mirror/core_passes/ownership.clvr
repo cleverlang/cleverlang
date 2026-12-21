@@ -83,7 +83,7 @@ partial fun moShared(ir: &MpIR, n: &String, fn: &String, a: U64, b: U64, mutB: B
   val what = if (mutB) "passed as `&mut`" else "borrowed"
   "`${n}` is passed as `&mut` to `${fn}` and also ${what} in another argument of the same call"
 }
-data MoState(val binders: Buf<MpPair>, val errors: Buf<String>)
+data MoState(val binders: Buf<MpPair>, val errors: Buf<String>, val funcIx: MpNameMap)
 partial fun moDescribe(b: &String): String {
   if (b == "val") { return "a `val` (declare it with `var` to make it mutable)" }
   if (b == "var") { return "a `var`" }
@@ -138,7 +138,7 @@ partial fun moCall(
   loop: U64
 ) {
   val ir = prog.ir.share()
-  val j = mpFuncIdx(prog.funcs, fn)
+  val j = s.funcIx.find(fn)
   if (j == 0) { s.err(p, "call to unknown function `${fn}`")
     return }
   val ps = prog.funcs[j - 1].params.share()
@@ -342,14 +342,15 @@ partial fun moCheck(prog: &MpProgram, s: &mut MoState, p: MpPos, id: U64, block:
     }
   }
 }
-partial fun moRun(p: &MpProgram, w: &String, init: &Buf<MpPair>, pos: MpPos, id: U64): String {
-  var s = MoState(init.share(), Buf<String>())
+partial fun moRun(p: &MpProgram, funcIx: &MpNameMap, w: &String, init: &Buf<MpPair>, pos: MpPos, id: U64): String {
+  var s = MoState(init.share(), Buf<String>(), funcIx.share())
   moCheck(p, s, pos, id, 0, 0)
   if (s.errors.len == 0) { return "" }
   val e = s.errors[0].share()
   "${e} (in ${w})"
 }
 partial fun mpOwnershipCheckProgram(p: &MpProgram): String {
+  val funcIx = mpFuncMap(p.funcs)
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     var init = Buf<MpPair>()
@@ -363,11 +364,11 @@ partial fun mpOwnershipCheckProgram(p: &MpProgram): String {
       }
       init.push(MpPair(q.name.share(), q.mode.share()))
     }
-    val err = moRun(p, "function `${f.name}`", init, f.pos, f.body)
+    val err = moRun(p, funcIx, "function `${f.name}`", init, f.pos, f.body)
     if (err != "") { return err }
     for (j in 0u64 until f.pres.len) {
       val r = f.pres[j].share()
-      val e = moRun(p, "`requires` of `${f.name}`", init, r.pos, r.clause)
+      val e = moRun(p, funcIx, "`requires` of `${f.name}`", init, r.pos, r.clause)
       if (e != "") { return e }
     }
     for (j in 0u64 until f.params.len) {
@@ -380,7 +381,7 @@ partial fun mpOwnershipCheckProgram(p: &MpProgram): String {
     } else { init.push(MpPair("result", "val")) }
     for (j in 0u64 until f.posts.len) {
       val r = f.posts[j].share()
-      val e = moRun(p, "`ensures` of `${f.name}`", init, r.pos, r.claim)
+      val e = moRun(p, funcIx, "`ensures` of `${f.name}`", init, r.pos, r.claim)
       if (e != "") { return e }
     }
   }
@@ -395,12 +396,12 @@ partial fun mpOwnershipCheckProgram(p: &MpProgram): String {
       ) }
       init.push(MpPair(q.name.share(), "own"))
     }
-    val e = moRun(p, "law `${l.name}`", init, l.pos, l.claim)
+    val e = moRun(p, funcIx, "law `${l.name}`", init, l.pos, l.claim)
     if (e != "") { return e }
   }
   for (i in 0u64 until p.consts.len) {
     val c = p.consts[i].share()
-    val e = moRun(p, "constant `${c.name}`", Buf<MpPair>(), c.pos, c.init)
+    val e = moRun(p, funcIx, "constant `${c.name}`", Buf<MpPair>(), c.pos, c.init)
     if (e != "") { return e }
   }
   ""

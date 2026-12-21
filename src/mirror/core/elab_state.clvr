@@ -185,12 +185,32 @@ fun emptyFState(): FState {
     Buf<Bytes>(),
     Buf<NamedConst>())
 }
+fun declHash(n: &Bytes): U64 {
+  var h = 2166136261u64
+  for (j in 0u64 until n.len) { h = (h ^ n[j].toU64()) *% 16777619u64 }
+  h
+}
 fun declIndex(ds: &Buf<SyntaxDecl>): Buf<DeclIndex> {
-  var ix = Buf<DeclIndex>()
+  if (ds.len == 0u64) { return Buf<DeclIndex>() }
+  var cap = 16u64
+  val need = ds.len * 2u64
+  for (k in 0u64 until 60u64) {
+    if (cap >= need) { break }
+    cap = cap * 2u64
+  }
+  val empty = 18446744073709551615u64
+  var ix = Buf<DeclIndex>.withCapacity(cap)
+  for (i in 0u64 until cap) { ix.push(DeclIndex(b"",empty)) }
+  val mask = cap - 1u64
   for (i in 0u64 until ds.len) {
+    var p = declHash(ds[i].name) & mask
     var seen = false
-    for (j in 0u64 until ix.len) { if (coreEq(ix[j].name,ds[i].name)) { seen = true; break } }
-    if (!seen) { ix.push(DeclIndex(ds[i].name.share(),i)) }
+    for (step in 0u64 until cap) {
+      if (ix[p].id == empty) { break }
+      if (coreEq(ix[p].name,ds[i].name)) { seen = true; break }
+      p = (p + 1u64) & mask
+    }
+    if (!seen) { ix[p] = DeclIndex(ds[i].name.share(),i) }
   }
   ix
 }
@@ -265,8 +285,14 @@ fun St.findDecl(&this,n: &Bytes): U64? {
   if (this.declIx.len == 0u64) {
     for (i in 0u64 until this.decls.len) { if (coreEq(this.decls[i].name,n)) { return Some(i) } }
   } else {
-    for (i in 0u64 until this.declIx.len) {
-      if (coreEq(this.declIx[i].name,n)) { return Some(this.declIx[i].id) }
+    val empty = 18446744073709551615u64
+    val cap = this.declIx.len
+    val mask = cap - 1u64
+    var p = declHash(n) & mask
+    for (step in 0u64 until cap) {
+      if (this.declIx[p].id == empty) { return null }
+      if (coreEq(this.declIx[p].name,n)) { return Some(this.declIx[p].id) }
+      p = (p + 1u64) & mask
     }
   }
   null

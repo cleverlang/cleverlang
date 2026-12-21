@@ -13,8 +13,17 @@ data MfLinLimits(val elim: U64, val rows: U64)
 // status: 0 = refuted, 1 = unknown(budget=false), 2 = unknown(budget=true)
 data MfLinOutcome(val status: U8, val rows: Buf<MfLinRow>, val last: U64)
 
+partial fun mfLinTightenU64(l: &MfLin, g: U64): MfLin {
+  var ts = Buf<MfLinTerm>.withCapacity(l.terms.len)
+  for (j in 0u64 until l.terms.len) {
+    ts.push(MfLinTerm(l.terms[j].atom, mfLDivPosU64(l.terms[j].coeff, g)))
+  }
+  val nc = mfLDivPosU64(l.k.negate(), g).negate()
+  MfLin(ts, nc)
+}
+
 partial fun mfLinTighten(l: &MfLin, g: &MfNat): MfLin {
-  var ts = Buf<MfLinTerm>()
+  var ts = Buf<MfLinTerm>.withCapacity(l.terms.len)
   for (j in 0u64 until l.terms.len) {
     ts.push(MfLinTerm(l.terms[j].atom, mfLDivPos(l.terms[j].coeff, g)))
   }
@@ -24,6 +33,17 @@ partial fun mfLinTighten(l: &MfLin, g: &MfNat): MfLin {
 
 partial fun mfLinPushRow(rows: &mut Buf<MfLinRow>, r: MfLinRow): U64 {
   val i = rows.len
+  val gu = mfLinGcdCoeffsU64(r.lin)
+  if (gu == 1u64) {
+    rows.push(r)
+    return i
+  }
+  if (gu > 1u64) {
+    rows.push(r)
+    val tl = mfLinTightenU64(rows[i].lin, gu)
+    rows.push(MfLinRow(tl, MfLinDeriv(2u8, 0u64, mfLZero(), i, mfLZero(), 0u64, mfNat(gu.toU128()))))
+    return rows.len - 1u64
+  }
   val g = mfLinGcdCoeffs(r.lin)
   rows.push(r)
   if (mfNatGtOne(g)) {
@@ -35,78 +55,89 @@ partial fun mfLinPushRow(rows: &mut Buf<MfLinRow>, r: MfLinRow): U64 {
 }
 
 // Hash set for MfLin (stores index+1 into rows buf, 0 = empty slot).
-data MfLinSet(val slots: Buf<U64>, val count: U64)
+data MfLinSet(val slots: Buf<U64>, val hashes: Buf<U64>, val count: U64)
 
 partial fun mfLinSet(cap: U64): MfLinSet {
   var n = 64u64
   while (n < cap) { n = n * 2u64 }
-  MfLinSet(Buf<U64>.zeros(n), 0u64)
+  MfLinSet(Buf<U64>.zeros(n), Buf<U64>.zeros(n), 0u64)
 }
 
-partial fun MfLinSet.grow(&mut this, rows: &Buf<MfLinRow>) {
+partial fun MfLinSet.grow(&mut this) {
   val old = this.slots.share()
+  val oldH = this.hashes.share()
   val n = old.len * 2u64
   this.slots = Buf<U64>.zeros(n)
+  this.hashes = Buf<U64>.zeros(n)
   val mask = n - 1u64
   for (j in 0u64 until old.len) {
     if (old[j] != 0u64) {
-      val idx = old[j] - 1u64
-      var p = mfLinHash(rows[idx].lin) & mask
+      val h = oldH[j]
+      var p = h & mask
       while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
       this.slots[p] = old[j]
+      this.hashes[p] = h
     }
   }
 }
 
 partial fun MfLinSet.insert(&mut this, rows: &Buf<MfLinRow>, idx: U64): Bool {
-  if (this.count * 10u64 >= this.slots.len * 6u64) { this.grow(rows) }
+  if (this.count * 10u64 >= this.slots.len * 6u64) { this.grow() }
   val mask = this.slots.len - 1u64
-  val l = rows[idx].lin.share()
-  var p = mfLinHash(l) & mask
+  val h = mfLinHash(rows[idx].lin)
+  var p = h & mask
   while (this.slots[p] != 0u64) {
-    val o = this.slots[p] - 1u64
-    if (mfLinEq(rows[o].lin, l)) { return false }
+    if (this.hashes[p] == h) {
+      val o = this.slots[p] - 1u64
+      if (mfLinEq(rows[o].lin, rows[idx].lin)) { return false }
+    }
     p = (p + 1u64) & mask
   }
   this.slots[p] = idx + 1u64
+  this.hashes[p] = h
   this.count = this.count + 1u64
   true
 }
 
 partial fun mfLinSearch(hyps: &Buf<MfLFact>, lim: MfLinLimits): MfLinOutcome {
-  var rows = Buf<MfLinRow>()
-  var active = Buf<U64>()
+  var rows = Buf<MfLinRow>.withCapacity(hyps.len * 2u64 + 16u64)
+  var active = Buf<U64>.withCapacity(hyps.len + 16u64)
   var seen = mfLinSet(hyps.len * 2u64 + 64u64)
   for (k in 0u64 until hyps.len) {
     val d = MfLinDeriv(0u8, k, mfLZero(), 0u64, mfLZero(), 0u64, mfNat(0u128))
     val i = mfLinPushRow(rows, MfLinRow(hyps[k].lin.share(), d))
-    val l = rows[i].lin.share()
-    if (mfLinIsContra(l)) { return MfLinOutcome(0u8, rows, i) }
-    if (!mfLinIsTrivial(l) && seen.insert(rows, i)) {
+    if (mfLinIsContra(rows[i].lin)) { return MfLinOutcome(0u8, rows, i) }
+    if (!mfLinIsTrivial(rows[i].lin) && seen.insert(rows, i)) {
       active.push(i)
     }
   }
+  var cKeys = Buf<U64>()
+  var cPos = Buf<U64>()
+  var cNeg = Buf<U64>()
+  var pos = Buf<U64>()
+  var neg = Buf<U64>()
+  var posC = Buf<MfLInt>()
+  var negC = Buf<MfLInt>()
   for (round in 0u64 until lim.elim) {
-    // Count positive and negative occurrences per atom in active rows.
-    var cKeys = Buf<U64>()
-    var cPos = Buf<U64>()
-    var cNeg = Buf<U64>()
+    cKeys.clear()
+    cPos.clear()
+    cNeg.clear()
     var cIdx = mfU64Map(active.len * 2u64 + 32u64)
     for (ai in 0u64 until active.len) {
       val i = active[ai]
-      val ts = rows[i].lin.terms.share()
-      for (ti in 0u64 until ts.len) {
-        val x = ts[ti].atom
-        val neg = ts[ti].coeff.isNeg()
+      val tlen = rows[i].lin.terms.len
+      for (ti in 0u64 until tlen) {
+        val x = rows[i].lin.terms[ti].atom
+        val isN = rows[i].lin.terms[ti].coeff.isNeg()
         val slot = cIdx.get(x)
         if (slot == 0u64) {
           cKeys.push(x)
-          cPos.push(if (neg) 0u64 else 1u64)
-          cNeg.push(if (neg) 1u64 else 0u64)
+          cPos.push(if (isN) 0u64 else 1u64)
+          cNeg.push(if (isN) 1u64 else 0u64)
           cIdx.set(x, cKeys.len)
         } else {
           val p = slot - 1u64
-          if (neg) { cNeg[p] = cNeg[p] + 1u64 } else { cPos[p] = cPos[p] + 1u64 }
+          if (isN) { cNeg[p] = cNeg[p] + 1u64 } else { cPos[p] = cPos[p] + 1u64 }
         }
       }
     }
@@ -120,32 +151,39 @@ partial fun mfLinSearch(hyps: &Buf<MfLFact>, lim: MfLinLimits): MfLinOutcome {
         bestCost = cost
       }
     }
-    var next = Buf<U64>()
-    var pos = Buf<U64>()
-    var neg = Buf<U64>()
+    var next = Buf<U64>.withCapacity(active.len)
+    pos.clear()
+    neg.clear()
+    posC.clear()
+    negC.clear()
     for (ai in 0u64 until active.len) {
       val i = active[ai]
       val c = rows[i].lin.coeff(bestX)
-      if (c.isPos()) { pos.push(i) }
-      else if (c.isNeg()) { neg.push(i) }
+      if (c.isPos()) { pos.push(i); posC.push(c) }
+      else if (c.isNeg()) { neg.push(i); negC.push(c.negate()) }
       else { next.push(i) }
     }
     for (pi in 0u64 until pos.len) {
       val p = pos[pi]
       for (ni in 0u64 until neg.len) {
         val n = neg[ni]
-        val cp = rows[p].lin.coeff(bestX)
-        val cn = rows[n].lin.coeff(bestX).negate()
-        val g = mfLGcd(cp, cn)
-        val a = mfLDivPos(cn, g)
-        val b = mfLDivPos(cp, g)
+        val gu = mfLGcdU64(posC[pi], negC[ni])
+        var a = mfLZero()
+        var b = mfLZero()
+        if (gu != 0u64) {
+          a = mfLDivPosU64(negC[ni], gu)
+          b = mfLDivPosU64(posC[pi], gu)
+        } else {
+          val g = mfLGcd(posC[pi], negC[ni])
+          a = mfLDivPos(negC[ni], g)
+          b = mfLDivPos(posC[pi], g)
+        }
         val lin = mfLinAdd(mfLinScale(a, rows[p].lin), mfLinScale(b, rows[n].lin))
         val d = MfLinDeriv(1u8, 0u64, a, p, b, n, mfNat(0u128))
         val i = mfLinPushRow(rows, MfLinRow(lin, d))
-        val l = rows[i].lin.share()
-        if (mfLinIsContra(l)) { return MfLinOutcome(0u8, rows, i) }
+        if (mfLinIsContra(rows[i].lin)) { return MfLinOutcome(0u8, rows, i) }
         if (rows.len > lim.rows) { return MfLinOutcome(2u8, Buf<MfLinRow>(), 0u64) }
-        if (!mfLinIsTrivial(l) && seen.insert(rows, i)) {
+        if (!mfLinIsTrivial(rows[i].lin) && seen.insert(rows, i)) {
           next.push(i)
         }
       }

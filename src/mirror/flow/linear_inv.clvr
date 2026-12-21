@@ -89,7 +89,7 @@ partial fun mfLinAddDefs(bs: &Buf<Buf<FI>>, id: U64, out: &mut Buf<MfAddDef>) {
   }
 }
 
-partial fun mfLinIncrOf(defs: &Buf<MfAddDef>, x: U64, i: &FI): MfIncrOf {
+partial fun mfLinIncrOf(defs: &Buf<MfAddDef>, x: U64, i: &FI, ws: &mut Buf<U64>): MfIncrOf {
   if (i is FI.Bin && i.op == 0u8 && i.a.w == 0u64 && i.b.w != 0u64) {
     if (i.d == x) {
       if (i.a.v.truncU64() == x) { return MfIncrOf(2u8, i.b.v) }
@@ -105,7 +105,7 @@ partial fun mfLinIncrOf(defs: &Buf<MfAddDef>, x: U64, i: &FI): MfIncrOf {
     }
     return MfIncrOf(1u8, 0u128)
   }
-  var ws = Buf<U64>()
+  ws.clear()
   mfWritesI(i, ws)
   if (i is FI.Halloc || i is FI.Hrealloc || i is FI.ArenaEnter) {
     return MfIncrOf(0u8, 0u128)
@@ -114,7 +114,7 @@ partial fun mfLinIncrOf(defs: &Buf<MfAddDef>, x: U64, i: &FI): MfIncrOf {
   MfIncrOf(0u8, 0u128)
 }
 
-partial fun mfLinIncrCount(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, k: U128, id: U64): MfIncrCount {
+partial fun mfLinIncrCountGo(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, k: U128, id: U64, ws: &mut Buf<U64>): MfIncrCount {
   val xs = bs[id].share()
   var lo = 0u64
   var hi = 0u64
@@ -123,19 +123,19 @@ partial fun mfLinIncrCount(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, k: U
     j = j - 1u64
     val i = xs[j].share()
     if (i is FI.Ite) {
-      val tr = mfLinIncrCount(bs, defs, x, k, i.yes)
+      val tr = mfLinIncrCountGo(bs, defs, x, k, i.yes, ws)
       if (!tr.ok) { return MfIncrCount(false, 0u64, 0u64) }
-      val er = mfLinIncrCount(bs, defs, x, k, i.no)
+      val er = mfLinIncrCountGo(bs, defs, x, k, i.no, ws)
       if (!er.ok) { return MfIncrCount(false, 0u64, 0u64) }
       lo = lo + (if (tr.lo < er.lo) tr.lo else er.lo)
       hi = hi + (if (tr.hi > er.hi) tr.hi else er.hi)
     } else if (i is FI.Switch) {
-      val dr = mfLinIncrCount(bs, defs, x, k, i.fallback)
+      val dr = mfLinIncrCountGo(bs, defs, x, k, i.fallback, ws)
       if (!dr.ok) { return MfIncrCount(false, 0u64, 0u64) }
       var mn = dr.lo
       var mx = dr.hi
       for (ai in 0u64 until i.arms.len) {
-        val ar = mfLinIncrCount(bs, defs, x, k, i.arms[ai].body)
+        val ar = mfLinIncrCountGo(bs, defs, x, k, i.arms[ai].body, ws)
         if (!ar.ok) { return MfIncrCount(false, 0u64, 0u64) }
         if (ar.lo < mn) { mn = ar.lo }
         if (ar.hi > mx) { mx = ar.hi }
@@ -143,13 +143,13 @@ partial fun mfLinIncrCount(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, k: U
       lo = lo + mn
       hi = hi + mx
     } else if (i is FI.Block) {
-      val br = mfLinIncrCount(bs, defs, x, k, i.body)
+      val br = mfLinIncrCountGo(bs, defs, x, k, i.body, ws)
       if (!br.ok) { return MfIncrCount(false, 0u64, 0u64) }
       hi = hi + br.hi
     } else if (i is FI.Loop) {
       // unchanged
     } else {
-      val inc = mfLinIncrOf(defs, x, i)
+      val inc = mfLinIncrOf(defs, x, i, ws)
       if (inc.kind == 1u8) { return MfIncrCount(false, 0u64, 0u64) }
       if (inc.kind == 2u8) {
         if (inc.k == k) { lo = lo + 1u64; hi = hi + 1u64 }
@@ -158,6 +158,11 @@ partial fun mfLinIncrCount(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, k: U
     }
   }
   MfIncrCount(true, lo, hi)
+}
+
+partial fun mfLinIncrCount(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, k: U128, id: U64): MfIncrCount {
+  var ws = Buf<U64>()
+  mfLinIncrCountGo(bs, defs, x, k, id, ws)
 }
 
 // status: 0 = bad (none), 1 = no write (some none), 2 = step k (some (some k))
@@ -171,7 +176,7 @@ partial fun mfStepMerge(a: MfStepRes, b: MfStepRes): MfStepRes {
   MfStepRes(0u8, 0u128)
 }
 
-partial fun mfLinIncrStepGo(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, id: U64): MfStepRes {
+partial fun mfLinIncrStepGo(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, id: U64, ws: &mut Buf<U64>): MfStepRes {
   val xs = bs[id].share()
   var acc = MfStepRes(1u8, 0u128)
   var j = xs.len
@@ -180,21 +185,21 @@ partial fun mfLinIncrStepGo(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, id:
     val i = xs[j].share()
     var here = MfStepRes(1u8, 0u128)
     if (i is FI.Ite) {
-      val a = mfLinIncrStepGo(bs, defs, x, i.yes)
-      val b = mfLinIncrStepGo(bs, defs, x, i.no)
+      val a = mfLinIncrStepGo(bs, defs, x, i.yes, ws)
+      val b = mfLinIncrStepGo(bs, defs, x, i.no, ws)
       here = mfStepMerge(a, b)
     } else if (i is FI.Switch) {
-      here = mfLinIncrStepGo(bs, defs, x, i.fallback)
+      here = mfLinIncrStepGo(bs, defs, x, i.fallback, ws)
       for (ai in 0u64 until i.arms.len) {
-        val ar = mfLinIncrStepGo(bs, defs, x, i.arms[ai].body)
+        val ar = mfLinIncrStepGo(bs, defs, x, i.arms[ai].body, ws)
         here = mfStepMerge(here, ar)
       }
     } else if (i is FI.Block) {
-      here = mfLinIncrStepGo(bs, defs, x, i.body)
+      here = mfLinIncrStepGo(bs, defs, x, i.body, ws)
     } else if (i is FI.Loop) {
-      here = mfLinIncrStepGo(bs, defs, x, i.body)
+      here = mfLinIncrStepGo(bs, defs, x, i.body, ws)
     } else {
-      val inc = mfLinIncrOf(defs, x, i)
+      val inc = mfLinIncrOf(defs, x, i, ws)
       if (inc.kind == 1u8) { here = MfStepRes(0u8, 0u128) }
       else if (inc.kind == 2u8) { here = MfStepRes(2u8, inc.k) }
     }
@@ -206,7 +211,8 @@ partial fun mfLinIncrStepGo(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, id:
 }
 
 partial fun mfLinIncrStep(bs: &Buf<Buf<FI>>, defs: &Buf<MfAddDef>, x: U64, id: U64): MfOptU128 {
-  val r = mfLinIncrStepGo(bs, defs, x, id)
+  var ws = Buf<U64>()
+  val r = mfLinIncrStepGo(bs, defs, x, id, ws)
   if (r.status == 2u8) { return MfOptU128(true, r.k) }
   MfOptU128(false, 0u128)
 }

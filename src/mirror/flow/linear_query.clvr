@@ -6,7 +6,7 @@ import self.flow.*
 // joins, arithmetic rules, boolean path expansion, knowCond, queryCond, keptWhy).
 
 // AKind: 0=param, 1=load, 2=call, 3=wrap, 4=nonlinear, 5=opaque, 6=phi, 7=head, 8=bool, 9=derived
-fun mfAKindTaint(k: U8): U8 {
+partial fun mfAKindTaint(k: U8): U8 {
   if (k == 1u8) { return 1u8 }
   if (k == 2u8) { return 2u8 }
   if (k == 4u8) { return 4u8 }
@@ -18,19 +18,23 @@ fun mfAKindTaint(k: U8): U8 {
 data MfLinOpt(val ok: Bool, val lin: MfLin)
 partial fun mfLinNone(): MfLinOpt = MfLinOpt(false, mfLinOfU64(0u64))
 
-// A single path is a Buf<MfLFact> stored in newest-first order (index 0 = newest).
-// Wait: prepending fs ++ p in Lean maps to storing p reversed or simply building a new Buf
-// with fs followed by p. Since paths are short/bounded (scanFacts = 1024) we keep index 0 = newest.
-data MfLinPath(val facts: Buf<MfLFact>)
+// Persistent chunked fact path (index 0 = empty, else idx+1 into env.chunks).
+// Iteration walks facts[0..facts.len-1] in the head chunk, then follows prev.
+data MfFactChunk(val facts: Buf<MfLFact>, val prev: U64, val total: U64)
+data MfLinPath(val head: U64)
 
-data MfLinS(val paths: Buf<MfLinPath>, val cur: Buf<MfLinOpt>, val joined: Bool)
-partial fun mfLinEmptyS(nLocals: U64): MfLinS {
-  var ps = Buf<MfLinPath>()
-  ps.push(MfLinPath(Buf<MfLFact>()))
-  var cur = Buf<MfLinOpt>()
-  for (j in 0u64 until nLocals) { cur.push(mfLinNone()) }
-  MfLinS(ps, cur, false)
+// Live path/join state. Variable-to-linear mapping `cur` lives on MfLinEnv
+// with an undo trail to avoid full-array CoW copies on every instruction.
+data MfLinS(val paths: Buf<MfLinPath>, val joined: Bool)
+partial fun mfLinEmptyS(): MfLinS {
+  var ps = Buf<MfLinPath>.withCapacity(1u64)
+  ps.push(MfLinPath(0u64))
+  MfLinS(ps, false)
 }
+
+data MfCurLog(val idx: U64, val old: MfLinOpt, val prevStamp: U64)
+data MfCurMark(val logLen: U64, val prevGen: U64, val myGen: U64)
+data MfCurDelta(val idxs: Buf<U64>, val vals: Buf<MfLinOpt>)
 
 data MfKeptInfo(val why: Bytes, val hint: Bytes)
 // BoolDef kind: 0=none, 1=not(a), 2=and(a,b), 3=or(a,b)
@@ -40,7 +44,7 @@ data MfLinCmp(val op: U8, val a: MfLin, val b: MfLin)
 data MfLinPendAdd(val has: Bool, val a: MfLin, val b: MfLin)
 
 data MfLinTermKey(val op: Bytes, val w: U64, val args: Buf<MfLin>)
-data MfTermTable(val keys: Buf<MfLinTermKey>, val vals: Buf<U64>, val slots: Buf<U64>)
+data MfTermTable(val keys: Buf<MfLinTermKey>, val vals: Buf<U64>, val hashes: Buf<U64>, val slots: Buf<U64>)
 
 partial fun mfBytesHash(s: &Bytes): U64 {
   var h = 14695981039346656037u64
@@ -66,50 +70,74 @@ partial fun mfTermKeyEq(a: &MfLinTermKey, b: &MfLinTermKey): Bool {
 }
 
 partial fun mfTermTable(): MfTermTable =
-  MfTermTable(Buf<MfLinTermKey>(), Buf<U64>(), Buf<U64>.zeros(64u64))
+  MfTermTable(Buf<MfLinTermKey>(), Buf<U64>(), Buf<U64>(), Buf<U64>.zeros(64u64))
+
+partial fun MfTermTable.rehash(&mut this) {
+  val n = this.slots.len
+  this.slots = Buf<U64>.zeros(n)
+  val mask = n - 1u64
+  for (j in 0u64 until this.keys.len) {
+    var p = this.hashes[j] & mask
+    while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
+    this.slots[p] = j + 1u64
+  }
+}
 
 partial fun MfTermTable.grow(&mut this) {
   val n = this.slots.len * 2u64
   this.slots = Buf<U64>.zeros(n)
   val mask = n - 1u64
   for (j in 0u64 until this.keys.len) {
-    var p = mfTermKeyHash(this.keys[j]) & mask
+    var p = this.hashes[j] & mask
     while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
     this.slots[p] = j + 1u64
   }
 }
 
-partial fun MfTermTable.get(&this, k: &MfLinTermKey): U64 {
+partial fun MfTermTable.getWithHash(&this, k: &MfLinTermKey, h: U64): U64 {
   if (this.slots.len == 0u64) { return 0u64 }
   val mask = this.slots.len - 1u64
-  var p = mfTermKeyHash(k) & mask
+  var p = h & mask
   while (this.slots[p] != 0u64) {
     val idx = this.slots[p] - 1u64
-    if (mfTermKeyEq(this.keys[idx], k)) { return this.vals[idx] + 1u64 }
+    if (this.hashes[idx] == h && mfTermKeyEq(this.keys[idx], k)) { return this.vals[idx] + 1u64 }
     p = (p + 1u64) & mask
   }
   0u64
 }
 
-partial fun MfTermTable.insert(&mut this, k: MfLinTermKey, v: U64) {
+partial fun MfTermTable.insertWithHash(&mut this, k: MfLinTermKey, v: U64, h: U64): U64 {
   if (this.keys.len * 10u64 >= this.slots.len * 6u64) { this.grow() }
   val idx = this.keys.len
-  val h = mfTermKeyHash(k)
   this.keys.push(k)
   this.vals.push(v)
+  this.hashes.push(h)
   val mask = this.slots.len - 1u64
   var p = h & mask
   while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
   this.slots[p] = idx + 1u64
+  p
 }
 
-// Hash set for MfLFact
-data MfLFactSet(val items: Buf<MfLFact>, val slots: Buf<U64>)
+// Hash set for MfLFact with cached hashes.
+data MfLFactSet(val items: Buf<MfLFact>, val hashes: Buf<U64>, val slots: Buf<U64>)
+data MfInsertRes(val added: Bool, val slot: U64)
 
 partial fun mfLFactSet(cap: U64): MfLFactSet {
   var n = 64u64
   while (n < cap) { n = n * 2u64 }
-  MfLFactSet(Buf<MfLFact>(), Buf<U64>.zeros(n))
+  MfLFactSet(Buf<MfLFact>(), Buf<U64>(), Buf<U64>.zeros(n))
+}
+
+partial fun MfLFactSet.rehash(&mut this) {
+  val n = this.slots.len
+  this.slots = Buf<U64>.zeros(n)
+  val mask = n - 1u64
+  for (j in 0u64 until this.items.len) {
+    var p = this.hashes[j] & mask
+    while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
+    this.slots[p] = j + 1u64
+  }
 }
 
 partial fun MfLFactSet.grow(&mut this) {
@@ -117,43 +145,63 @@ partial fun MfLFactSet.grow(&mut this) {
   this.slots = Buf<U64>.zeros(n)
   val mask = n - 1u64
   for (j in 0u64 until this.items.len) {
-    var p = mfLinHash(this.items[j].lin) & mask
+    var p = this.hashes[j] & mask
     while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
     this.slots[p] = j + 1u64
   }
 }
 
-partial fun MfLFactSet.contains(&this, f: &MfLFact): Bool {
+partial fun MfLFactSet.containsWithHash(&this, f: &MfLFact, h: U64): Bool {
   if (this.slots.len == 0u64 || this.items.len == 0u64) { return false }
   val mask = this.slots.len - 1u64
-  var p = mfLinHash(f.lin) & mask
+  var p = h & mask
   while (this.slots[p] != 0u64) {
     val idx = this.slots[p] - 1u64
-    if (mfLFactEq(this.items[idx], f)) { return true }
+    if (this.hashes[idx] == h && mfLFactEq(this.items[idx], f)) { return true }
     p = (p + 1u64) & mask
   }
   false
 }
 
-partial fun MfLFactSet.insert(&mut this, f: MfLFact) {
-  if (this.contains(f)) { return }
+partial fun MfLFactSet.contains(&this, f: &MfLFact): Bool {
+  if (this.slots.len == 0u64 || this.items.len == 0u64) { return false }
+  this.containsWithHash(f, mfLinHash(f.lin))
+}
+
+partial fun MfLFactSet.insertLogged(&mut this, f: MfLFact): MfInsertRes {
+  val h = mfLinHash(f.lin)
+  if (this.containsWithHash(f, h)) { return MfInsertRes(false, 0u64) }
   if (this.items.len * 10u64 >= this.slots.len * 6u64) { this.grow() }
   val idx = this.items.len
-  val h = mfLinHash(f.lin)
   this.items.push(f)
+  this.hashes.push(h)
+  val mask = this.slots.len - 1u64
+  var p = h & mask
+  while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
+  this.slots[p] = idx + 1u64
+  MfInsertRes(true, p)
+}
+
+partial fun MfLFactSet.insert(&mut this, f: MfLFact) {
+  val h = mfLinHash(f.lin)
+  if (this.containsWithHash(f, h)) { return }
+  if (this.items.len * 10u64 >= this.slots.len * 6u64) { this.grow() }
+  val idx = this.items.len
+  this.items.push(f)
+  this.hashes.push(h)
   val mask = this.slots.len - 1u64
   var p = h & mask
   while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
   this.slots[p] = idx + 1u64
 }
 
-// Hash map: Lin.terms -> MfLInt (for slice dedup)
-data MfBestMap(val keys: Buf<Buf<MfLinTerm>>, val vals: Buf<MfLInt>, val slots: Buf<U64>)
+// Hash map: Lin.terms -> MfLInt (for slice dedup), with cached hashes.
+data MfBestMap(val keys: Buf<Buf<MfLinTerm>>, val vals: Buf<MfLInt>, val hashes: Buf<U64>, val slots: Buf<U64>)
 
 partial fun mfBestMap(cap: U64): MfBestMap {
   var n = 64u64
   while (n < cap) { n = n * 2u64 }
-  MfBestMap(Buf<Buf<MfLinTerm>>(), Buf<MfLInt>(), Buf<U64>.zeros(n))
+  MfBestMap(Buf<Buf<MfLinTerm>>(), Buf<MfLInt>(), Buf<U64>(), Buf<U64>.zeros(n))
 }
 
 partial fun MfBestMap.grow(&mut this) {
@@ -161,43 +209,63 @@ partial fun MfBestMap.grow(&mut this) {
   this.slots = Buf<U64>.zeros(n)
   val mask = n - 1u64
   for (j in 0u64 until this.keys.len) {
-    var p = mfLinTermsHash(this.keys[j]) & mask
+    var p = this.hashes[j] & mask
     while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
     this.slots[p] = j + 1u64
   }
 }
 
-// Returns 0 if absent, else slot+1 into vals.
-partial fun MfBestMap.find(&this, ts: &Buf<MfLinTerm>): U64 {
-  if (this.slots.len == 0u64 || this.keys.len == 0u64) { return 0u64 }
-  val mask = this.slots.len - 1u64
-  var p = mfLinTermsHash(ts) & mask
-  while (this.slots[p] != 0u64) {
-    val idx = this.slots[p] - 1u64
-    if (mfLinTermsEq(this.keys[idx], ts)) { return idx + 1u64 }
-    p = (p + 1u64) & mask
+// Single-hash lookup+update: returns true iff (ts, k) is new or strictly improves (smaller) best k.
+partial fun MfBestMap.tryUpdate(&mut this, ts: &Buf<MfLinTerm>, k: &MfLInt): Bool {
+  val h = mfLinTermsHash(ts)
+  if (this.keys.len != 0u64) {
+    val mask = this.slots.len - 1u64
+    var p = h & mask
+    while (this.slots[p] != 0u64) {
+      val idx = this.slots[p] - 1u64
+      if (this.hashes[idx] == h && mfLinTermsEq(this.keys[idx], ts)) {
+        if (mfLGe(this.vals[idx], k)) { return false }
+        this.vals[idx] = k.share()
+        return true
+      }
+      p = (p + 1u64) & mask
+    }
   }
-  0u64
-}
-
-partial fun MfBestMap.set(&mut this, ts: &Buf<MfLinTerm>, v: MfLInt) {
-  val s = this.find(ts)
-  if (s != 0u64) { this.vals[s - 1u64] = v; return }
   if (this.keys.len * 10u64 >= this.slots.len * 6u64) { this.grow() }
   val idx = this.keys.len
-  val h = mfLinTermsHash(ts)
   this.keys.push(ts.share())
-  this.vals.push(v)
+  this.vals.push(k.share())
+  this.hashes.push(h)
   val mask = this.slots.len - 1u64
   var p = h & mask
   while (this.slots[p] != 0u64) { p = (p + 1u64) & mask }
   this.slots[p] = idx + 1u64
+  true
 }
 
-// Label-keyed exits & probes (small per function)
-data MfExitEntry(val label: Bytes, val states: Buf<MfLinS>)
+// Label-keyed exits & probes
+data MfExitState(val paths: Buf<MfLinPath>, val joined: Bool, val cur: Buf<MfLinOpt>)
+data MfExitEntry(val label: Bytes, val states: Buf<MfExitState>)
 data MfProbeEntry(val label: Bytes, val ok: Bool, val maxFacts: U64)
 data MfKeptEntry(val site: U64, val info: MfKeptInfo)
+
+// Undo log records for MfLinEnv.mark / rollback (eliminates full-env CoW copies in loops).
+data MfCmpLog(val x: U64, val old: MfLinCmp)
+data MfBoolDefLog(val x: U64, val old: MfLinBoolDef)
+data MfPendAddLog(val x: U64, val old: MfLinPendAdd)
+// kind: 0 = pushed new entry, 1 = pushed state to exits[idx], 2 = erased exits[idx]
+data MfExitLog(val kind: U8, val idx: U64, val oldStates: Buf<MfExitState>)
+// kind: 0 = pushed new entry, 1 = updated kept[idx], 2 = erased kept[idx] (swap-remove)
+data MfKeptLog(val kind: U8, val idx: U64, val oldEntry: MfKeptEntry)
+// kind: 0 = pushed new entry, 1 = updated probes[idx]
+data MfProbeLog(val kind: U8, val idx: U64, val oldOk: Bool, val oldMax: U64)
+
+data MfLinEnvMark(val nAtoms: U64, val nTerms: U64, val termSlotsLen: U64,
+  val nAxFacts: U64, val axFactSlotsLen: U64, val nChunks: U64,
+  val nRemoved: U64, val nErrors: U64, val budgetHit: Bool,
+  val nTermSlotLog: U64, val nAxFactSlotLog: U64, val nAxUserLog: U64,
+  val nCmpLog: U64, val nBoolDefLog: U64, val nPendAddLog: U64,
+  val nExitLog: U64, val nKeptLog: U64, val nProbeLog: U64)
 
 data MfLinCtx(val widths: Buf<U64>, val mutable: Buf<U8>, val names: Buf<Bytes>,
   val checkElisions: Bool, val maxQueries: U64, val maxPaths: U64,
@@ -210,16 +278,495 @@ data MfLinEnv(val widths: Buf<U64>, val kinds: Buf<U8>, val paramNames: Buf<Byte
   val boolDef: Buf<MfLinBoolDef>, val pendAdd: Buf<MfLinPendAdd>,
   val exits: Buf<MfExitEntry>, val queries: U64, val budgetHit: Bool,
   val removed: Buf<MfRemoved>, val kept: Buf<MfKeptEntry>,
-  val errors: Buf<Bytes>, val probes: Buf<MfProbeEntry>)
+  val errors: Buf<Bytes>, val probes: Buf<MfProbeEntry>,
+  val chunks: Buf<MfFactChunk>,
+  val cur: Buf<MfLinOpt>, val curStamp: Buf<U64>, val curGen: U64, val curNextGen: U64,
+  val curHi: U64, val curLog: Buf<MfCurLog>, val curMarkActive: U64,
+  val markActive: U64,
+  val termSlotLog: Buf<U64>, val axFactSlotLog: Buf<U64>, val axUserLog: Buf<U64>,
+  val cmpLog: Buf<MfCmpLog>, val boolDefLog: Buf<MfBoolDefLog>, val pendAddLog: Buf<MfPendAddLog>,
+  val exitLog: Buf<MfExitLog>, val keptLog: Buf<MfKeptLog>, val probeLog: Buf<MfProbeLog>,
+  val sliceAtomGen: Buf<U64>, val sliceTakenGen: Buf<U64>, val sliceGen: U64,
+  val slicePending: Buf<U64>, val sliceAtomList: Buf<U64>)
 
-partial fun mfLinEnv(): MfLinEnv =
+partial fun mfLinEnv(nLocals: U64): MfLinEnv {
+  var cur = Buf<MfLinOpt>.withCapacity(nLocals)
+  val none = mfLinNone()
+  for (j in 0u64 until nLocals) { cur.push(none.share()) }
   MfLinEnv(Buf<U64>(), Buf<U8>(), Buf<Bytes>(), Buf<U8>(), Buf<Buf<MfLFact>>(),
     mfTermTable(), mfLFactSet(64u64), Buf<Buf<U64>>(), Buf<MfLinCmp>(),
     Buf<MfLinBoolDef>(), Buf<MfLinPendAdd>(), Buf<MfExitEntry>(), 0u64, false,
-    Buf<MfRemoved>(), Buf<MfKeptEntry>(), Buf<Bytes>(), Buf<MfProbeEntry>())
+    Buf<MfRemoved>(), Buf<MfKeptEntry>(), Buf<Bytes>(), Buf<MfProbeEntry>(),
+    Buf<MfFactChunk>(),
+    cur, Buf<U64>.zeros(nLocals), 0u64, 1u64, 0u64, Buf<MfCurLog>(), 0u64,
+    0u64,
+    Buf<U64>(), Buf<U64>(), Buf<U64>(),
+    Buf<MfCmpLog>(), Buf<MfBoolDefLog>(), Buf<MfPendAddLog>(),
+    Buf<MfExitLog>(), Buf<MfKeptLog>(), Buf<MfProbeLog>(),
+    Buf<U64>(), Buf<U64>(), 0u64,
+    Buf<U64>(), Buf<U64>())
+}
 
 partial fun mfIsMeasureProbe(l: &Bytes): Bool = lcontains(l, b"ghost$measure")
 partial fun mfIsGhostLabel(l: &Bytes): Bool = lcontains(l, b"ghost$")
+
+// ---------- Undo marks & rollback ----------
+
+partial fun MfLinEnv.mark(&mut this): MfLinEnvMark {
+  this.markActive = this.markActive + 1u64
+  MfLinEnvMark(
+    this.widths.len, this.terms.keys.len, this.terms.slots.len,
+    this.axFacts.items.len, this.axFacts.slots.len, this.chunks.len,
+    this.removed.len, this.errors.len, this.budgetHit,
+    this.termSlotLog.len, this.axFactSlotLog.len, this.axUserLog.len,
+    this.cmpLog.len, this.boolDefLog.len, this.pendAddLog.len,
+    this.exitLog.len, this.keptLog.len, this.probeLog.len)
+}
+
+partial fun MfLinEnv.commit(&mut this, m: &MfLinEnvMark) {
+  if (this.markActive > 0u64) { this.markActive = this.markActive - 1u64 }
+  if (this.markActive == 0u64) {
+    this.termSlotLog.clear()
+    this.axFactSlotLog.clear()
+    this.axUserLog.clear()
+    this.cmpLog.clear()
+    this.boolDefLog.clear()
+    this.pendAddLog.clear()
+    this.exitLog.clear()
+    this.keptLog.clear()
+    this.probeLog.clear()
+  }
+}
+
+partial fun MfLinEnv.rollback(&mut this, m: &MfLinEnvMark) {
+  this.budgetHit = m.budgetHit
+  this.removed.truncate(m.nRemoved)
+  this.errors.truncate(m.nErrors)
+  this.chunks.truncate(m.nChunks)
+  while (this.probeLog.len > m.nProbeLog) {
+    val top = this.probeLog.len - 1u64
+    val kind = this.probeLog[top].kind
+    val idx = this.probeLog[top].idx
+    val oldOk = this.probeLog[top].oldOk
+    val oldMax = this.probeLog[top].oldMax
+    this.probeLog.truncate(top)
+    if (kind == 0u8) {
+      if (this.probes.len > 0u64) { this.probes.truncate(this.probes.len - 1u64) }
+    } else if (idx < this.probes.len) {
+      this.probes[idx].ok = oldOk
+      this.probes[idx].maxFacts = oldMax
+    }
+  }
+  while (this.keptLog.len > m.nKeptLog) {
+    val top = this.keptLog.len - 1u64
+    val kind = this.keptLog[top].kind
+    val idx = this.keptLog[top].idx
+    val oldE = this.keptLog[top].oldEntry.share()
+    this.keptLog.truncate(top)
+    if (kind == 0u8) {
+      if (this.kept.len > 0u64) { this.kept.truncate(this.kept.len - 1u64) }
+    } else if (kind == 1u8) {
+      if (idx < this.kept.len) { this.kept[idx] = oldE }
+    } else {
+      if (idx < this.kept.len) {
+        val curE = this.kept[idx].share()
+        this.kept.push(curE)
+        this.kept[idx] = oldE
+      } else {
+        this.kept.push(oldE)
+      }
+    }
+  }
+  while (this.exitLog.len > m.nExitLog) {
+    val top = this.exitLog.len - 1u64
+    val kind = this.exitLog[top].kind
+    val idx = this.exitLog[top].idx
+    val oldSt = this.exitLog[top].oldStates.share()
+    this.exitLog.truncate(top)
+    if (kind == 0u8) {
+      if (this.exits.len > 0u64) { this.exits.truncate(this.exits.len - 1u64) }
+    } else if (kind == 1u8) {
+      if (idx < this.exits.len && this.exits[idx].states.len > 0u64) {
+        this.exits[idx].states.truncate(this.exits[idx].states.len - 1u64)
+      }
+    } else if (idx < this.exits.len) {
+      this.exits[idx].states = oldSt
+    }
+  }
+  while (this.pendAddLog.len > m.nPendAddLog) {
+    val top = this.pendAddLog.len - 1u64
+    val x = this.pendAddLog[top].x
+    val oldV = this.pendAddLog[top].old.share()
+    if (x < m.nAtoms) { this.pendAdd[x] = oldV }
+    this.pendAddLog.truncate(top)
+  }
+  while (this.boolDefLog.len > m.nBoolDefLog) {
+    val top = this.boolDefLog.len - 1u64
+    val x = this.boolDefLog[top].x
+    val oldV = this.boolDefLog[top].old.share()
+    if (x < m.nAtoms) { this.boolDef[x] = oldV }
+    this.boolDefLog.truncate(top)
+  }
+  while (this.cmpLog.len > m.nCmpLog) {
+    val top = this.cmpLog.len - 1u64
+    val x = this.cmpLog[top].x
+    val oldV = this.cmpLog[top].old.share()
+    if (x < m.nAtoms) { this.cmpOf[x] = oldV }
+    this.cmpLog.truncate(top)
+  }
+  while (this.axUserLog.len > m.nAxUserLog) {
+    val top = this.axUserLog.len - 1u64
+    val y = this.axUserLog[top]
+    this.axUserLog.truncate(top)
+    if (y < m.nAtoms && this.axUsers[y].len > 0u64) {
+      this.axUsers[y].truncate(this.axUsers[y].len - 1u64)
+    }
+  }
+  if (this.axFacts.items.len > m.nAxFacts) {
+    this.axFacts.items.truncate(m.nAxFacts)
+    this.axFacts.hashes.truncate(m.nAxFacts)
+    if (this.axFacts.slots.len != m.axFactSlotsLen) {
+      this.axFacts.rehash()
+      this.axFactSlotLog.truncate(m.nAxFactSlotLog)
+    } else {
+      while (this.axFactSlotLog.len > m.nAxFactSlotLog) {
+        val top = this.axFactSlotLog.len - 1u64
+        val p = this.axFactSlotLog[top]
+        this.axFactSlotLog.truncate(top)
+        this.axFacts.slots[p] = 0u64
+      }
+    }
+  } else {
+    this.axFactSlotLog.truncate(m.nAxFactSlotLog)
+  }
+  if (this.terms.keys.len > m.nTerms) {
+    this.terms.keys.truncate(m.nTerms)
+    this.terms.vals.truncate(m.nTerms)
+    this.terms.hashes.truncate(m.nTerms)
+    if (this.terms.slots.len != m.termSlotsLen) {
+      this.terms.rehash()
+      this.termSlotLog.truncate(m.nTermSlotLog)
+    } else {
+      while (this.termSlotLog.len > m.nTermSlotLog) {
+        val top = this.termSlotLog.len - 1u64
+        val p = this.termSlotLog[top]
+        this.termSlotLog.truncate(top)
+        this.terms.slots[p] = 0u64
+      }
+    }
+  } else {
+    this.termSlotLog.truncate(m.nTermSlotLog)
+  }
+  if (this.widths.len > m.nAtoms) {
+    this.widths.truncate(m.nAtoms)
+    this.kinds.truncate(m.nAtoms)
+    this.paramNames.truncate(m.nAtoms)
+    this.taints.truncate(m.nAtoms)
+    this.axioms.truncate(m.nAtoms)
+    this.axUsers.truncate(m.nAtoms)
+    this.cmpOf.truncate(m.nAtoms)
+    this.boolDef.truncate(m.nAtoms)
+    this.pendAdd.truncate(m.nAtoms)
+  }
+}
+
+// ---------- `cur` in-place mutation + undo trail ----------
+
+partial fun MfLinEnv.curSet(&mut this, d: U64, v: MfLinOpt) {
+  if (d < this.cur.len) {
+    if (v.ok && d + 1u64 > this.curHi) { this.curHi = d + 1u64 }
+    if (this.curMarkActive != 0u64 && this.curStamp[d] != this.curGen) {
+      val oldV = this.cur[d].share()
+      val ps = this.curStamp[d]
+      this.curLog.push(MfCurLog(d, oldV, ps))
+      this.curStamp[d] = this.curGen
+    }
+    this.cur[d] = v
+  }
+}
+
+partial fun MfLinEnv.curBegin(&mut this): MfCurMark {
+  val logLen = this.curLog.len
+  val prevGen = this.curGen
+  val myGen = this.curNextGen
+  this.curNextGen = myGen + 1u64
+  this.curGen = myGen
+  this.curMarkActive = this.curMarkActive + 1u64
+  MfCurMark(logLen, prevGen, myGen)
+}
+
+partial fun MfLinEnv.curReopen(&mut this, m: &MfCurMark) {
+  val myGen = this.curNextGen
+  this.curNextGen = myGen + 1u64
+  this.curGen = myGen
+}
+
+partial fun MfLinEnv.curEnd(&mut this, m: &MfCurMark) {
+  if (this.curMarkActive > 0u64) { this.curMarkActive = this.curMarkActive - 1u64 }
+  this.curGen = m.prevGen
+  if (this.curMarkActive == 0u64) {
+    this.curLog.clear()
+    this.curGen = 0u64
+  }
+}
+
+partial fun MfLinEnv.curRollback(&mut this, m: &MfCurMark) {
+  while (this.curLog.len > m.logLen) {
+    val top = this.curLog.len - 1u64
+    val d = this.curLog[top].idx
+    val oldV = this.curLog[top].old.share()
+    val ps = this.curLog[top].prevStamp
+    this.cur[d] = oldV
+    this.curStamp[d] = ps
+    this.curLog.truncate(top)
+  }
+  this.curGen = m.prevGen
+}
+
+partial fun MfLinEnv.curCaptureAndRollback(&mut this, m: &MfCurMark): MfCurDelta {
+  val n = this.curLog.len - m.logLen
+  var idxs = Buf<U64>.withCapacity(n)
+  var vals = Buf<MfLinOpt>.withCapacity(n)
+  while (this.curLog.len > m.logLen) {
+    val top = this.curLog.len - 1u64
+    val d = this.curLog[top].idx
+    val curV = this.cur[d].share()
+    val oldV = this.curLog[top].old.share()
+    val ps = this.curLog[top].prevStamp
+    idxs.push(d)
+    vals.push(curV)
+    this.cur[d] = oldV
+    this.curStamp[d] = ps
+    this.curLog.truncate(top)
+  }
+  this.curGen = m.prevGen
+  MfCurDelta(idxs, vals)
+}
+
+partial fun MfLinEnv.curApplyDelta(&mut this, delta: &MfCurDelta) {
+  var k = delta.idxs.len
+  while (k > 0u64) {
+    k = k - 1u64
+    this.curSet(delta.idxs[k], delta.vals[k].share())
+  }
+}
+
+partial fun MfLinEnv.curCopy(&this): Buf<MfLinOpt> {
+  val n = if (this.curHi < this.cur.len) this.curHi else this.cur.len
+  var out = Buf<MfLinOpt>.withCapacity(n)
+  for (j in 0u64 until n) { out.push(this.cur[j].share()) }
+  out
+}
+
+partial fun MfLinEnv.curLoad(&mut this, src: &Buf<MfLinOpt>) {
+  val n = if (src.len < this.cur.len) src.len else this.cur.len
+  for (j in 0u64 until n) {
+    val aOk = src[j].ok
+    val bOk = this.cur[j].ok
+    if (aOk != bOk || (aOk && !mfLinEq(src[j].lin, this.cur[j].lin))) {
+      this.curSet(j, src[j].share())
+    }
+  }
+  for (j in n until this.cur.len) {
+    if (this.cur[j].ok) {
+      this.curSet(j, mfLinNone())
+    }
+  }
+}
+
+partial fun MfLinEnv.setCmp(&mut this, x: U64, v: MfLinCmp) {
+  if (x < this.cmpOf.len) {
+    if (this.markActive != 0u64) {
+      val oldV = this.cmpOf[x].share()
+      this.cmpLog.push(MfCmpLog(x, oldV))
+    }
+    this.cmpOf[x] = v
+  }
+}
+
+partial fun MfLinEnv.setBoolDef(&mut this, x: U64, v: MfLinBoolDef) {
+  if (x < this.boolDef.len) {
+    if (this.markActive != 0u64) {
+      val oldV = this.boolDef[x].share()
+      this.boolDefLog.push(MfBoolDefLog(x, oldV))
+    }
+    this.boolDef[x] = v
+  }
+}
+
+partial fun MfLinEnv.setPendAdd(&mut this, x: U64, v: MfLinPendAdd) {
+  if (x < this.pendAdd.len) {
+    if (this.markActive != 0u64) {
+      val oldV = this.pendAdd[x].share()
+      this.pendAddLog.push(MfPendAddLog(x, oldV))
+    }
+    this.pendAdd[x] = v
+  }
+}
+
+partial fun MfLinEnv.pushAxUser(&mut this, y: U64, x: U64) {
+  if (y != x && y < this.axUsers.len) {
+    this.axUsers[y].push(x)
+    if (this.markActive != 0u64) { this.axUserLog.push(y) }
+  }
+}
+
+// ---------- Path helpers ----------
+
+partial fun MfLinEnv.pathLen(&this, p: MfLinPath): U64 {
+  if (p.head == 0u64) { return 0u64 }
+  this.chunks[p.head - 1u64].total
+}
+
+partial fun MfLinEnv.prependFacts(&mut this, fs: &Buf<MfLFact>, p: MfLinPath): MfLinPath {
+  if (fs.len == 0u64) { return p }
+  val tot = this.pathLen(p) + fs.len
+  this.chunks.push(MfFactChunk(fs.share(), p.head, tot))
+  MfLinPath(this.chunks.len)
+}
+
+partial fun MfLinEnv.addFacts(&mut this, s: &mut MfLinS, fs: &Buf<MfLFact>) {
+  if (fs.len == 0u64) { return }
+  for (j in 0u64 until s.paths.len) {
+    s.paths[j] = this.prependFacts(fs, s.paths[j])
+  }
+}
+
+partial fun MfLinEnv.pathContainsFact(&this, p: MfLinPath, f: &MfLFact): Bool {
+  var cur = p.head
+  while (cur != 0u64) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (i in 0u64 until n) {
+      if (mfLFactEq(this.chunks[cidx].facts[i], f)) { return true }
+    }
+    cur = this.chunks[cidx].prev
+  }
+  false
+}
+
+partial fun MfLinEnv.pathContainsInPrefix(&this, p: MfLinPath, stop: U64, f: &MfLFact): Bool {
+  var cur = p.head
+  while (cur != 0u64 && cur != stop) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (i in 0u64 until n) {
+      if (mfLFactEq(this.chunks[cidx].facts[i], f)) { return true }
+    }
+    cur = this.chunks[cidx].prev
+  }
+  false
+}
+
+partial fun MfLinEnv.insertPathIntoSet(&this, p: MfLinPath, stop: U64, st: &mut MfLFactSet) {
+  var cur = p.head
+  while (cur != 0u64 && cur != stop) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (i in 0u64 until n) {
+      st.insert(this.chunks[cidx].facts[i].share())
+    }
+    cur = this.chunks[cidx].prev
+  }
+}
+
+// Finds deepest common ancestor chunk id between two paths (0 if none).
+partial fun MfLinEnv.lca2(&this, a0: U64, b0: U64): U64 {
+  var a = a0
+  var b = b0
+  while (a != b) {
+    val ta = if (a == 0u64) 0u64 else this.chunks[a - 1u64].total
+    val tb = if (b == 0u64) 0u64 else this.chunks[b - 1u64].total
+    if (ta >= tb) {
+      if (a == 0u64) { return 0u64 }
+      a = this.chunks[a - 1u64].prev
+    } else {
+      b = this.chunks[b - 1u64].prev
+    }
+  }
+  a
+}
+
+partial fun MfLinEnv.commonFacts(&mut this, paths: &Buf<MfLinPath>): MfLinPath {
+  if (paths.len == 0u64) { return MfLinPath(0u64) }
+  if (paths.len == 1u64) { return paths[0] }
+  var allSame = true
+  val h0 = paths[0].head
+  for (j in 1u64 until paths.len) {
+    if (paths[j].head != h0) { allSame = false; break }
+  }
+  if (allSame) { return paths[0] }
+  var lca = h0
+  for (j in 1u64 until paths.len) {
+    lca = this.lca2(lca, paths[j].head)
+    if (lca == 0u64) { break }
+  }
+  if (lca == h0) { return paths[0] }
+  // Collect prefix facts of paths[0] down to lca.
+  var pref0 = Buf<MfLFact>()
+  var cur = h0
+  while (cur != 0u64 && cur != lca) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (i in 0u64 until n) {
+      pref0.push(this.chunks[cidx].facts[i].share())
+    }
+    cur = this.chunks[cidx].prev
+  }
+  var kept = Buf<MfLFact>()
+  if (pref0.len <= 4u64) {
+    // Small prefix: check directly against other paths without allocating hash sets.
+    for (k in 0u64 until pref0.len) {
+      var all = true
+      for (j in 1u64 until paths.len) {
+        if (!this.pathContainsInPrefix(paths[j], lca, pref0[k])) {
+          if (lca == 0u64 || !this.pathContainsFact(MfLinPath(lca), pref0[k])) {
+            all = false; break
+          }
+        }
+      }
+      if (all) { kept.push(pref0[k].share()) }
+    }
+  } else {
+    var sets = Buf<MfLFactSet>.withCapacity(paths.len - 1u64)
+    for (j in 1u64 until paths.len) {
+      val plen = this.pathLen(paths[j]) - (if (lca == 0u64) 0u64 else this.chunks[lca - 1u64].total)
+      var st = mfLFactSet(plen * 2u64 + 16u64)
+      this.insertPathIntoSet(paths[j], lca, st)
+      sets.push(st)
+    }
+    var tailBuilt = false
+    var tailSet = mfLFactSet(16u64)
+    for (k in 0u64 until pref0.len) {
+      val h = mfLinHash(pref0[k].lin)
+      var all = true
+      for (j in 0u64 until sets.len) {
+        if (!sets[j].containsWithHash(pref0[k], h)) {
+          if (lca == 0u64) { all = false; break }
+          if (!tailBuilt) {
+            tailSet = mfLFactSet(this.chunks[lca - 1u64].total * 2u64 + 16u64)
+            this.insertPathIntoSet(MfLinPath(lca), 0u64, tailSet)
+            tailBuilt = true
+          }
+          if (!tailSet.containsWithHash(pref0[k], h)) { all = false; break }
+        }
+      }
+      if (all) { kept.push(pref0[k].share()) }
+    }
+  }
+  this.prependFacts(kept, MfLinPath(lca))
+}
+
+partial fun MfLinEnv.weaken(&mut this, s: &mut MfLinS, maxPaths: U64) {
+  if (s.paths.len <= maxPaths) { return }
+  val c = this.commonFacts(s.paths)
+  var ps = Buf<MfLinPath>.withCapacity(1u64)
+  ps.push(c)
+  s.paths = ps
+  s.joined = true
+}
+
+// ---------- Atom management ----------
 
 partial fun MfLinEnv.newAtom(&mut this, w: U64, k: U8, pname: Bytes, ax: Buf<MfLFact>, taint: U8): U64 {
   val x = this.widths.len
@@ -232,27 +779,35 @@ partial fun MfLinEnv.newAtom(&mut this, w: U64, k: U8, pname: Bytes, ax: Buf<MfL
   this.cmpOf.push(MfLinCmp(255u8, mfLinOfU64(0u64), mfLinOfU64(0u64)))
   this.boolDef.push(MfLinBoolDef(0u8, mfLinOfU64(0u64), mfLinOfU64(0u64)))
   this.pendAdd.push(MfLinPendAdd(false, mfLinOfU64(0u64), mfLinOfU64(0u64)))
-  // Record axUsers (eraseDups of atoms in ax, skipping x itself)
-  var seen = Buf<U64>()
-  for (i in 0u64 until ax.len) {
-    val ts = ax[i].lin.terms.share()
-    for (j in 0u64 until ts.len) {
-      val y = ts[j].atom
-      if (y != x && y < this.axUsers.len && !mfHas(seen, y)) {
-        seen.push(y)
-        var us = this.axUsers[y].share()
-        var next = Buf<U64>()
-        next.push(x)
-        next.append(us)
-        this.axUsers[y] = next
+  if (ax.len != 0u64) {
+    var seen = Buf<U64>()
+    for (i in 0u64 until ax.len) {
+      val tlen = ax[i].lin.terms.len
+      for (j in 0u64 until tlen) {
+        val y = ax[i].lin.terms[j].atom
+        if (y != x && y < this.axUsers.len && !mfHas(seen, y)) {
+          seen.push(y)
+          this.pushAxUser(y, x)
+        }
       }
     }
   }
   x
 }
 
-partial fun MfLinEnv.newAtomSimple(&mut this, w: U64, k: U8, taint: U8): U64 =
-  this.newAtom(w, k, Bytes(), Buf<MfLFact>(), taint)
+partial fun MfLinEnv.newAtomSimple(&mut this, w: U64, k: U8, taint: U8): U64 {
+  val x = this.widths.len
+  this.widths.push(w)
+  this.kinds.push(k)
+  this.paramNames.push(Bytes())
+  this.taints.push(taint | mfAKindTaint(k))
+  this.axioms.push(Buf<MfLFact>())
+  this.axUsers.push(Buf<U64>())
+  this.cmpOf.push(MfLinCmp(255u8, mfLinOfU64(0u64), mfLinOfU64(0u64)))
+  this.boolDef.push(MfLinBoolDef(0u8, mfLinOfU64(0u64), mfLinOfU64(0u64)))
+  this.pendAdd.push(MfLinPendAdd(false, mfLinOfU64(0u64), mfLinOfU64(0u64)))
+  x
+}
 
 partial fun MfLinEnv.taintOf(&this, l: &MfLin): U8 {
   var t = 0u8
@@ -265,31 +820,32 @@ partial fun MfLinEnv.taintOf(&this, l: &MfLin): U8 {
 
 partial fun MfLinEnv.termAtom(&mut this, op: Bytes, w: U64, args: &Buf<MfLin>, k: U8, axKind: U8, axA: &MfLin, axB: &MfLin, axK: &MfLInt): U64 {
   val key = MfLinTermKey(op, w, args.share())
-  val found = this.terms.get(key)
+  val h = mfTermKeyHash(key)
+  val found = this.terms.getWithHash(key, h)
   if (found != 0u64) { return found - 1u64 }
   var t = 0u8
   for (j in 0u64 until args.len) { t = t | this.taintOf(args[j]) }
-  val x = this.newAtom(w, k, Bytes(), Buf<MfLFact>(), t)
-  // Fill definition axioms if requested (axKind != 0)
+  val x = this.newAtomSimple(w, k, t)
   if (axKind != 0u8) {
     val axs = mfBuildTermAxioms(axKind, x, axA, axB, axK)
     this.axioms[x] = axs.share()
     var seen = Buf<U64>()
     for (i in 0u64 until axs.len) {
-      val ts = axs[i].lin.terms.share()
-      for (j in 0u64 until ts.len) {
-        val y = ts[j].atom
+      val tlen = axs[i].lin.terms.len
+      for (j in 0u64 until tlen) {
+        val y = axs[i].lin.terms[j].atom
         if (y != x && y < this.axUsers.len && !mfHas(seen, y)) {
           seen.push(y)
-          var next = Buf<U64>()
-          next.push(x)
-          next.append(this.axUsers[y])
-          this.axUsers[y] = next
+          this.pushAxUser(y, x)
         }
       }
     }
   }
-  this.terms.insert(key, x)
+  val prevSlots = this.terms.slots.len
+  val p = this.terms.insertWithHash(key, x, h)
+  if (this.markActive != 0u64 && this.terms.slots.len == prevSlots) {
+    this.termSlotLog.push(p)
+  }
   x
 }
 
@@ -301,7 +857,7 @@ partial fun MfLinEnv.termAtom(&mut this, op: Bytes, w: U64, args: &Buf<MfLin>, k
 //  4 = or: a <= x, b <= x                        (axA = la, axB = lb)
 //  5 = mulhi: p*x <= k*other, k*other <= p*x + (p - 1) (axA = other.scale(k), axK = p = 2^wb)
 partial fun mfBuildTermAxioms(axKind: U8, x: U64, a: &MfLin, b: &MfLin, k: &MfLInt): Buf<MfLFact> {
-  var fs = Buf<MfLFact>()
+  var fs = Buf<MfLFact>.withCapacity(2u64)
   val lx = mfLinAtom(x)
   if (axKind == 1u8) {
     val kx = mfLinScale(k, lx)
@@ -335,16 +891,17 @@ partial fun MfLinEnv.widthOf(&this, ctx: &MfLinCtx, id: U64): U64 {
 partial fun MfLinEnv.isSlot(&this, ctx: &MfLinCtx, id: U64): Bool =
   id < ctx.widths.len && ctx.widths[id] != 0u64 && ctx.mutable[id] != 0u8
 
-partial fun mfOpLin(s: &MfLinS, o: FOp): MfLinOpt {
+partial fun MfLinEnv.opLin(&this, o: FOp): MfLinOpt {
   if (o.w != 0u64) { return MfLinOpt(true, mfLinOfU128(o.v)) }
   val id = o.v.truncU64()
-  if (id < s.cur.len && s.cur[id].ok) { return s.cur[id].share() }
+  if (id < this.cur.len && this.cur[id].ok) { return this.cur[id].share() }
   mfLinNone()
 }
 
-partial fun MfLinEnv.opLinOr(&mut this, s: &MfLinS, o: FOp, w: U64): MfLin {
-  val r = mfOpLin(s, o)
-  if (r.ok) { return r.lin.share() }
+partial fun MfLinEnv.opLinOr(&mut this, o: FOp, w: U64): MfLin {
+  if (o.w != 0u64) { return mfLinOfU128(o.v) }
+  val id = o.v.truncU64()
+  if (id < this.cur.len && this.cur[id].ok) { return this.cur[id].lin.share() }
   val x = this.newAtomSimple(w, 5u8, 0u8)
   mfLinAtom(x)
 }
@@ -363,11 +920,10 @@ partial fun MfLinEnv.bounds(&this, l: &MfLin): MfLBounds {
   var hi = l.k.share()
   for (j in 0u64 until l.terms.len) {
     val x = l.terms[j].atom
-    val c = l.terms[j].coeff.share()
     val w = if (x < this.widths.len) this.widths[x] else 64u64
     val m = mfLMaxOf(w)
-    val cm = mfLMul(c, m)
-    if (c.isPos()) { hi = mfLAdd(hi, cm) }
+    val cm = mfLMul(l.terms[j].coeff, m)
+    if (l.terms[j].coeff.isPos()) { hi = mfLAdd(hi, cm) }
     else { lo = mfLAdd(lo, cm) }
   }
   MfLBounds(lo, hi)
@@ -385,53 +941,105 @@ partial fun MfLinEnv.exitIdx(&this, l: &Bytes): U64 {
   0u64
 }
 
-partial fun MfLinEnv.getExits(&this, l: &Bytes): Buf<MfLinS> {
+partial fun MfLinEnv.getExits(&this, l: &Bytes): Buf<MfExitState> {
   val idx = this.exitIdx(l)
-  if (idx == 0u64) { return Buf<MfLinS>() }
-  this.exits[idx - 1u64].states.share()
+  if (idx == 0u64) { return Buf<MfExitState>() }
+  val n = this.exits[idx - 1u64].states.len
+  var out = Buf<MfExitState>.withCapacity(n)
+  var j = n
+  while (j > 0u64) {
+    j = j - 1u64
+    out.push(this.exits[idx - 1u64].states[j].share())
+  }
+  out
 }
 
 partial fun MfLinEnv.eraseExits(&mut this, l: &Bytes) {
   val idx = this.exitIdx(l)
-  if (idx != 0u64) { this.exits[idx - 1u64].states = Buf<MfLinS>() }
+  if (idx != 0u64) {
+    val i = idx - 1u64
+    if (this.exits[i].states.len != 0u64) {
+      if (this.markActive != 0u64) {
+        val oldSt = this.exits[i].states.share()
+        this.exitLog.push(MfExitLog(2u8, i, oldSt))
+      }
+      this.exits[i].states = Buf<MfExitState>()
+    }
+  }
 }
 
-partial fun MfLinEnv.pushExit(&mut this, l: &Bytes, st: MfLinS) {
+partial fun MfLinEnv.pushExit(&mut this, l: &Bytes, s: &MfLinS) {
+  val st = MfExitState(s.paths.share(), s.joined, this.curCopy())
   val idx = this.exitIdx(l)
   if (idx == 0u64) {
-    var xs = Buf<MfLinS>()
+    var xs = Buf<MfExitState>()
     xs.push(st)
+    if (this.markActive != 0u64) {
+      val eLen = this.exits.len
+      this.exitLog.push(MfExitLog(0u8, eLen, Buf<MfExitState>()))
+    }
     this.exits.push(MfExitEntry(lcopy(l), xs))
   } else {
-    var next = Buf<MfLinS>()
-    next.push(st)
-    next.append(this.exits[idx - 1u64].states)
-    this.exits[idx - 1u64].states = next
+    val i = idx - 1u64
+    if (this.markActive != 0u64) {
+      this.exitLog.push(MfExitLog(1u8, i, Buf<MfExitState>()))
+    }
+    this.exits[i].states.push(st)
   }
 }
 
 partial fun MfLinEnv.setKept(&mut this, site: U64, info: MfKeptInfo) {
   for (j in 0u64 until this.kept.len) {
-    if (this.kept[j].site == site) { this.kept[j].info = info; return }
+    if (this.kept[j].site == site) {
+      if (this.markActive != 0u64) {
+        val oldE = this.kept[j].share()
+        this.keptLog.push(MfKeptLog(1u8, j, oldE))
+      }
+      this.kept[j].info = info
+      return
+    }
+  }
+  if (this.markActive != 0u64) {
+    val kLen = this.kept.len
+    this.keptLog.push(MfKeptLog(0u8, kLen, MfKeptEntry(0u64, MfKeptInfo(Bytes(), Bytes()))))
   }
   this.kept.push(MfKeptEntry(site, info))
 }
 
 partial fun MfLinEnv.eraseKept(&mut this, site: U64) {
-  var out = Buf<MfKeptEntry>()
   for (j in 0u64 until this.kept.len) {
-    if (this.kept[j].site != site) { out.push(this.kept[j].share()) }
+    if (this.kept[j].site == site) {
+      val last = this.kept.len - 1u64
+      if (this.markActive != 0u64) {
+        val oldE = this.kept[j].share()
+        this.keptLog.push(MfKeptLog(2u8, j, oldE))
+      }
+      if (j != last) {
+        val lastE = this.kept[last].share()
+        this.kept[j] = lastE
+      }
+      this.kept.truncate(last)
+      return
+    }
   }
-  this.kept = out
 }
 
 partial fun MfLinEnv.recordProbe(&mut this, l: &Bytes, ok: Bool, n: U64) {
   for (j in 0u64 until this.probes.len) {
     if (feq(this.probes[j].label, l)) {
+      if (this.markActive != 0u64) {
+        val oldOk = this.probes[j].ok
+        val oldMax = this.probes[j].maxFacts
+        this.probeLog.push(MfProbeLog(1u8, j, oldOk, oldMax))
+      }
       this.probes[j].ok = this.probes[j].ok && ok
       if (n > this.probes[j].maxFacts) { this.probes[j].maxFacts = n }
       return
     }
+  }
+  if (this.markActive != 0u64) {
+    val pLen = this.probes.len
+    this.probeLog.push(MfProbeLog(0u8, pLen, false, 0u64))
   }
   this.probes.push(MfProbeEntry(lcopy(l), ok, n))
 }
@@ -440,88 +1048,103 @@ partial fun MfLinEnv.recordProbe(&mut this, l: &Bytes, ok: Bool, n: U64) {
 
 data MfSliceRes(val hyps: Buf<MfLFact>, val used: U64)
 
-partial fun MfLinEnv.slice(&this, ctx: &MfLinCtx, path: &Buf<MfLFact>, goal: &Buf<MfLFact>, cap: U64): MfSliceRes {
-  val winLen = if (path.len < ctx.scanFacts) path.len else ctx.scanFacts
-  var taken = Buf<U8>.zeros(winLen)
+partial fun MfLinEnv.slice(&mut this, ctx: &MfLinCtx, path: MfLinPath, goal: &Buf<MfLFact>, cap: U64): MfSliceRes {
+  val totalLen = this.pathLen(path)
+  val winLen = if (totalLen < ctx.scanFacts) totalLen else ctx.scanFacts
+  val nAtoms = this.widths.len
+  while (this.sliceAtomGen.len < nAtoms) { this.sliceAtomGen.push(0u64) }
+  while (this.sliceTakenGen.len < winLen) { this.sliceTakenGen.push(0u64) }
+  this.sliceGen = this.sliceGen + 1u64
+  val g = this.sliceGen
+  this.slicePending.clear()
+  this.sliceAtomList.clear()
   var chosen = Buf<MfLFact>()
   var best = mfBestMap(64u64)
   var axs = Buf<MfLFact>()
-  var atomList = Buf<U64>()
-  var atomSet = mfU64Map(64u64)
-  var pending = Buf<U64>()
   for (i in 0u64 until goal.len) {
-    val ts = goal[i].lin.terms.share()
-    for (j in 0u64 until ts.len) { pending.push(ts[j].atom) }
+    val tlen = goal[i].lin.terms.len
+    for (j in 0u64 until tlen) { this.slicePending.push(goal[i].lin.terms[j].atom) }
   }
+  val hasAxFacts = this.axFacts.items.len != 0u64
   var changed = true
   var rounds = 0u64
   while (changed && rounds < 6u64) {
     changed = false
     rounds = rounds + 1u64
-    while (pending.len != 0u64) {
-      val x = pending[pending.len - 1u64]
-      pending.truncate(pending.len - 1u64)
-      if (atomSet.get(x) == 0u64) {
-        atomSet.set(x, 1u64)
-        atomList.push(x)
+    while (this.slicePending.len != 0u64) {
+      val top = this.slicePending.len - 1u64
+      val x = this.slicePending[top]
+      this.slicePending.truncate(top)
+      if (x < nAtoms && this.sliceAtomGen[x] != g) {
+        this.sliceAtomGen[x] = g
+        this.sliceAtomList.push(x)
         if (x < this.axioms.len) {
-          val xax = this.axioms[x].share()
-          for (i in 0u64 until xax.len) {
-            val a = xax[i].share()
-            axs.push(a.share())
-            val ts = a.lin.terms.share()
-            for (j in 0u64 until ts.len) {
-              val y = ts[j].atom
-              if (atomSet.get(y) == 0u64) { pending.push(y) }
+          val xalen = this.axioms[x].len
+          for (i in 0u64 until xalen) {
+            val a = this.axioms[x][i].share()
+            val tlen = a.lin.terms.len
+            for (j in 0u64 until tlen) {
+              val y = a.lin.terms[j].atom
+              if (y < nAtoms && this.sliceAtomGen[y] != g) { this.slicePending.push(y) }
             }
+            axs.push(a)
           }
         }
         if (axs.len < cap && x < this.axUsers.len) {
-          val us = this.axUsers[x].share()
-          for (i in 0u64 until us.len) {
-            val u = us[i]
-            if (atomSet.get(u) == 0u64) { pending.push(u) }
+          // Iterate backwards because pushAxUser appends in O(1) (original prepended).
+          var i = this.axUsers[x].len
+          while (i > 0u64) {
+            i = i - 1u64
+            val u = this.axUsers[x][i]
+            if (u < nAtoms && this.sliceAtomGen[u] != g) { this.slicePending.push(u) }
           }
         }
       }
     }
-    for (i in 0u64 until winLen) {
+    var cur = path.head
+    var idx = 0u64
+    while (cur != 0u64 && idx < winLen) {
       if (chosen.len >= cap && axs.len >= cap) { break }
-      if (taken[i] == 0u8) {
-        val f = path[i].share()
-        var hit = false
-        val ts = f.lin.terms.share()
-        for (j in 0u64 until ts.len) {
-          if (atomSet.get(ts[j].atom) != 0u64) { hit = true; break }
-        }
-        if (hit) {
-          val isAx = this.axFacts.contains(f)
-          val full = if (isAx) axs.len >= cap else chosen.len >= cap
-          if (!full) {
-            taken[i] = 1u8
-            val bs = best.find(ts)
-            val worse = bs != 0u64 && mfLGe(best.vals[bs - 1u64], f.lin.k)
-            if (!worse) {
-              best.set(ts, f.lin.k.share())
-              if (isAx) { axs.push(f.share()) } else { chosen.push(f.share()) }
-              changed = true
-              for (j in 0u64 until ts.len) {
-                val y = ts[j].atom
-                if (atomSet.get(y) == 0u64) { pending.push(y) }
+      val cidx = cur - 1u64
+      val ch = this.chunks[cidx].facts.share()
+      for (ci in 0u64 until ch.len) {
+        if (idx >= winLen) { break }
+        if (chosen.len >= cap && axs.len >= cap) { idx = winLen; break }
+        if (this.sliceTakenGen[idx] != g) {
+          var hit = false
+          val tlen = ch[ci].lin.terms.len
+          for (j in 0u64 until tlen) {
+            val a = ch[ci].lin.terms[j].atom
+            if (a < nAtoms && this.sliceAtomGen[a] == g) { hit = true; break }
+          }
+          if (hit) {
+            val isAx = hasAxFacts && this.axFacts.contains(ch[ci])
+            val full = if (isAx) axs.len >= cap else chosen.len >= cap
+            if (!full) {
+              this.sliceTakenGen[idx] = g
+              if (best.tryUpdate(ch[ci].lin.terms, ch[ci].lin.k)) {
+                if (isAx) { axs.push(ch[ci].share()) } else { chosen.push(ch[ci].share()) }
+                changed = true
+                for (j in 0u64 until tlen) {
+                  val y = ch[ci].lin.terms[j].atom
+                  if (y < nAtoms && this.sliceAtomGen[y] != g) { this.slicePending.push(y) }
+                }
               }
             }
           }
         }
+        idx = idx + 1u64
       }
+      cur = this.chunks[cidx].prev
     }
-    if (pending.len != 0u64) { changed = true }
+    if (this.slicePending.len != 0u64) { changed = true }
   }
-  var out = Buf<MfLFact>()
+  var out = Buf<MfLFact>.withCapacity(goal.len + chosen.len + axs.len + this.sliceAtomList.len * 2u64)
   out.append(goal)
   out.append(chosen)
   out.append(axs)
-  for (j in 0u64 until atomList.len) {
-    this.rangeAxioms(atomList[j], out)
+  for (j in 0u64 until this.sliceAtomList.len) {
+    this.rangeAxioms(this.sliceAtomList[j], out)
   }
   MfSliceRes(out, chosen.len)
 }
@@ -539,10 +1162,10 @@ partial fun MfLinEnv.refuteSlice(&mut this, hyps: &Buf<MfLFact>): MfOptU64 {
 partial fun MfLinEnv.query(&mut this, ctx: &MfLinCtx, s: &MfLinS, goal: &Buf<MfLFact>, exact: Bool): MfOptU64 {
   if (s.paths.len == 0u64) { return MfOptU64(true, 0u64) }
   val small = ctx.sliceFacts / 3u64
-  var slices = Buf<MfSliceRes>()
+  var slices = Buf<MfSliceRes>.withCapacity(s.paths.len)
   var any = false
   for (j in 0u64 until s.paths.len) {
-    val sl = this.slice(ctx, s.paths[j].facts, goal, small)
+    val sl = this.slice(ctx, s.paths[j], goal, small)
     if (sl.used > 0u64) { any = true }
     slices.push(sl)
   }
@@ -562,7 +1185,7 @@ partial fun MfLinEnv.query(&mut this, ctx: &MfLinCtx, s: &MfLinS, goal: &Buf<MfL
       var done = false
       for (ci in 0u64 until 2u64) {
         val cap = if (ci == 0u64) ctx.sliceFacts / 2u64 else ctx.sliceFacts
-        val sl2 = this.slice(ctx, s.paths[j].facts, goal, cap)
+        val sl2 = this.slice(ctx, s.paths[j], goal, cap)
         val r2 = this.refuteSlice(sl2.hyps)
         if (r2.ok) {
           if (r2.v > n) { n = r2.v }
@@ -579,7 +1202,7 @@ partial fun MfLinEnv.query(&mut this, ctx: &MfLinCtx, s: &MfLinS, goal: &Buf<MfL
 
 partial fun MfLinEnv.implies(&mut this, ctx: &MfLinCtx, s: &MfLinS, f: &MfLFact, exact: Bool): Bool {
   if (mfLFactTrivial(f)) { return true }
-  var g = Buf<MfLFact>()
+  var g = Buf<MfLFact>.withCapacity(1u64)
   g.push(mfLFactNeg(f))
   this.query(ctx, s, g, exact).ok
 }
@@ -596,199 +1219,211 @@ partial fun MfLinEnv.provedNonneg(&mut this, ctx: &MfLinCtx, s: &MfLinS, l: &MfL
   this.implies(ctx, s, mfLFactLe(mfLinOfInt(mfLZero()), l), true)
 }
 
-// ---------- Path operations & Joins ----------
+// ---------- Joins ----------
 
-partial fun mfPrependFacts(fs: &Buf<MfLFact>, p: &Buf<MfLFact>): Buf<MfLFact> {
-  if (fs.len == 0u64) { return p.share() }
-  var out = Buf<MfLFact>()
-  out.append(fs)
-  out.append(p)
-  out
-}
-
-partial fun mfAddFacts(s: &MfLinS, fs: &Buf<MfLFact>): MfLinS {
-  if (fs.len == 0u64) { return s.share() }
-  var ps = Buf<MfLinPath>()
-  for (j in 0u64 until s.paths.len) {
-    ps.push(MfLinPath(mfPrependFacts(fs, s.paths[j].facts)))
+partial fun MfLinEnv.joinWithExits(&mut this, ctx: &MfLinCtx, bw: &MfLinS, bwCurUsed: Bool, ex: &Buf<MfExitState>, slots: &Buf<U64>): MfLinS {
+  // Collect live states: bw first (index 0 if live), then exits (indices 1..).
+  var livePaths = Buf<Buf<MfLinPath>>()
+  var liveJoined = Buf<Bool>()
+  var liveIsBw = Buf<Bool>()
+  var liveExIdx = Buf<U64>()
+  if (bw.paths.len != 0u64) {
+    livePaths.push(bw.paths.share())
+    liveJoined.push(bw.joined)
+    liveIsBw.push(true)
+    liveExIdx.push(0u64)
   }
-  MfLinS(ps, s.cur.share(), s.joined)
-}
-
-partial fun mfCommonFacts(paths: &Buf<MfLinPath>): Buf<MfLFact> {
-  if (paths.len == 0u64) { return Buf<MfLFact>() }
-  if (paths.len == 1u64) { return paths[0].facts.share() }
-  var sets = Buf<MfLFactSet>()
-  for (j in 1u64 until paths.len) {
-    var st = mfLFactSet(paths[j].facts.len * 2u64 + 16u64)
-    val q = paths[j].facts.share()
-    for (k in 0u64 until q.len) { st.insert(q[k].share()) }
-    sets.push(st)
-  }
-  var out = Buf<MfLFact>()
-  val p = paths[0].facts.share()
-  for (k in 0u64 until p.len) {
-    val f = p[k].share()
-    var all = true
-    for (j in 0u64 until sets.len) {
-      if (!sets[j].contains(f)) { all = false; break }
+  for (j in 0u64 until ex.len) {
+    if (ex[j].paths.len != 0u64) {
+      livePaths.push(ex[j].paths.share())
+      liveJoined.push(ex[j].joined)
+      liveIsBw.push(false)
+      liveExIdx.push(j)
     }
-    if (all) { out.push(f) }
   }
-  out
-}
-
-partial fun mfWeaken(s: &MfLinS, maxPaths: U64): MfLinS {
-  if (s.paths.len <= maxPaths) { return s.share() }
-  var ps = Buf<MfLinPath>()
-  ps.push(MfLinPath(mfCommonFacts(s.paths)))
-  MfLinS(ps, s.cur.share(), true)
-}
-
-partial fun MfLinEnv.join(&mut this, ctx: &MfLinCtx, states: &Buf<MfLinS>, slots: &Buf<U64>): MfLinS {
-  var live = Buf<MfLinS>()
-  for (j in 0u64 until states.len) {
-    if (states[j].paths.len != 0u64) { live.push(states[j].share()) }
+  if (livePaths.len == 0u64) {
+    return MfLinS(Buf<MfLinPath>(), bw.joined)
   }
-  if (live.len == 0u64) {
-    var base = if (states.len != 0u64) states[0].share() else mfLinEmptyS(ctx.widths.len)
-    base.paths = Buf<MfLinPath>()
-    return base
+  if (livePaths.len == 1u64) {
+    if (!liveIsBw[0]) { this.curLoad(ex[liveExIdx[0]].cur) }
+    return MfLinS(livePaths[0].share(), liveJoined[0])
   }
-  if (live.len == 1u64) { return live[0].share() }
-  var cur = live[0].cur.share()
-  var per = Buf<Buf<MfLinPath>>()
-  for (j in 0u64 until live.len) { per.push(live[j].paths.share()) }
+  // Snapshot slot values for all live states before mutating this.cur.
   var seenSlots = Buf<U64>()
+  var uniqSlots = Buf<U64>()
   for (si in 0u64 until slots.len) {
     val x = slots[si]
     if (!mfHas(seenSlots, x)) {
       seenSlots.push(x)
-      var same = x < live[0].cur.len && live[0].cur[x].ok
-      var keptSame = false
-      if (same) {
-        val v0 = live[0].cur[x].lin.share()
-        for (j in 1u64 until live.len) {
-          if (x >= live[j].cur.len || !live[j].cur[x].ok || !mfLinEq(live[j].cur[x].lin, v0)) {
-            same = false; break
-          }
-        }
-        if (same) {
-          if (x < cur.len) { cur[x] = MfLinOpt(true, v0) }
-          keptSame = true
+      uniqSlots.push(x)
+    }
+  }
+  val nLive = livePaths.len
+  var slotVals = Buf<Buf<MfLinOpt>>.withCapacity(nLive)
+  for (j in 0u64 until nLive) {
+    var row = Buf<MfLinOpt>.withCapacity(uniqSlots.len)
+    for (si in 0u64 until uniqSlots.len) {
+      val x = uniqSlots[si]
+      if (liveIsBw[j]) {
+        row.push(if (x < this.cur.len) this.cur[x].share() else mfLinNone())
+      } else {
+        val ei = liveExIdx[j]
+        row.push(if (x < ex[ei].cur.len) ex[ei].cur[x].share() else mfLinNone())
+      }
+    }
+    slotVals.push(row)
+  }
+  if (!liveIsBw[0]) { this.curLoad(ex[liveExIdx[0]].cur) }
+  for (si in 0u64 until uniqSlots.len) {
+    val x = uniqSlots[si]
+    var same = slotVals[0][si].ok
+    var keptSame = false
+    if (same) {
+      for (j in 1u64 until nLive) {
+        if (!slotVals[j][si].ok || !mfLinEq(slotVals[j][si].lin, slotVals[0][si].lin)) {
+          same = false; break
         }
       }
-      if (!keptSame) {
-        val w = this.widthOf(ctx, x)
-        if (w != 0u64) {
-          var t = 0u8
-          for (j in 0u64 until live.len) {
-            if (x < live[j].cur.len && live[j].cur[x].ok) {
-              t = t | this.taintOf(live[j].cur[x].lin)
-            }
+      if (same) {
+        this.curSet(x, slotVals[0][si].share())
+        keptSame = true
+      }
+    }
+    if (!keptSame) {
+      val w = this.widthOf(ctx, x)
+      if (w != 0u64) {
+        var t = 0u8
+        for (j in 0u64 until nLive) {
+          if (slotVals[j][si].ok) {
+            t = t | this.taintOf(slotVals[j][si].lin)
           }
-          val phi = this.newAtomSimple(w, 6u8, t)
-          val lphi = mfLinAtom(phi)
-          for (j in 0u64 until live.len) {
-            if (x < live[j].cur.len && live[j].cur[x].ok) {
-              val eqs = mfLinEqFacts(lphi, live[j].cur[x].lin)
-              var ps = Buf<MfLinPath>()
-              for (k in 0u64 until per[j].len) {
-                ps.push(MfLinPath(mfPrependFacts(eqs, per[j][k].facts)))
-              }
-              per[j] = ps
-            }
-          }
-          if (x < cur.len) { cur[x] = MfLinOpt(true, lphi) }
         }
+        val phi = this.newAtomSimple(w, 6u8, t)
+        val lphi = mfLinAtom(phi)
+        for (j in 0u64 until nLive) {
+          if (slotVals[j][si].ok) {
+            val eqs = mfLinEqFacts(lphi, slotVals[j][si].lin)
+            var ps = Buf<MfLinPath>.withCapacity(livePaths[j].len)
+            for (k in 0u64 until livePaths[j].len) {
+              ps.push(this.prependFacts(eqs, livePaths[j][k]))
+            }
+            livePaths[j] = ps
+          }
+        }
+        this.curSet(x, MfLinOpt(true, lphi))
       }
     }
   }
   val maxP = ctx.maxPaths
   var total = 0u64
-  for (j in 0u64 until per.len) { total = total + per[j].len }
+  for (j in 0u64 until nLive) { total = total + livePaths[j].len }
   var outPaths = Buf<MfLinPath>()
   var collapsed = false
   if (total <= maxP) {
-    for (j in 0u64 until per.len) { outPaths.append(per[j]) }
+    for (j in 0u64 until nLive) { outPaths.append(livePaths[j]) }
   } else {
     collapsed = true
     var flat = Buf<MfLinPath>()
-    for (j in 0u64 until per.len) {
-      if (per[j].len > 1u64) { flat.push(MfLinPath(mfCommonFacts(per[j]))) }
+    for (j in 0u64 until nLive) {
+      if (livePaths[j].len > 1u64) { flat.push(this.commonFacts(livePaths[j])) }
+      else { flat.append(livePaths[j]) }
+    }
+    if (flat.len <= maxP) { outPaths = flat }
+    else { outPaths.push(this.commonFacts(flat)) }
+  }
+  var anyJoined = collapsed
+  for (j in 0u64 until nLive) { if (liveJoined[j]) { anyJoined = true } }
+  MfLinS(outPaths, anyJoined)
+}
+
+partial fun MfLinEnv.collapsePaths(&mut this, ctx: &MfLinCtx, per: &Buf<Buf<MfLinPath>>, joinedFlags: &Buf<Bool>): MfLinS {
+  val nLive = per.len
+  val maxP = ctx.maxPaths
+  var total = 0u64
+  for (j in 0u64 until nLive) { total = total + per[j].len }
+  var outPaths = Buf<MfLinPath>()
+  var collapsed = false
+  if (total <= maxP) {
+    for (j in 0u64 until nLive) { outPaths.append(per[j]) }
+  } else {
+    collapsed = true
+    var flat = Buf<MfLinPath>()
+    for (j in 0u64 until nLive) {
+      if (per[j].len > 1u64) { flat.push(this.commonFacts(per[j])) }
       else { flat.append(per[j]) }
     }
     if (flat.len <= maxP) { outPaths = flat }
-    else { outPaths.push(MfLinPath(mfCommonFacts(flat))) }
+    else { outPaths.push(this.commonFacts(flat)) }
   }
   var anyJoined = collapsed
-  for (j in 0u64 until live.len) { if (live[j].joined) { anyJoined = true } }
-  MfLinS(outPaths, cur, anyJoined)
+  for (j in 0u64 until nLive) { if (joinedFlags[j]) { anyJoined = true } }
+  MfLinS(outPaths, anyJoined)
 }
 
 // ---------- Definitions & arithmetic ----------
 
-partial fun MfLinEnv.define(&mut this, s: &MfLinS, d: U64, l: &MfLin, w: U64): MfLinS {
-  var ns = s.share()
-  if (d < ns.cur.len) { ns.cur[d] = MfLinOpt(true, l.share()) }
-  if (l.isAtom() || l.isConst()) { return ns }
+partial fun MfLinEnv.define(&mut this, s: &mut MfLinS, d: U64, l: &MfLin, w: U64) {
+  this.curSet(d, MfLinOpt(true, l.share()))
+  if (l.isAtom() || l.isConst()) { return }
   val b = this.bounds(l)
-  var fs = Buf<MfLFact>()
   val m = mfLMaxOf(w)
+  var fs = Buf<MfLFact>()
   if (mfLGt(b.hi, m)) { fs.push(mfLFactLe(l, mfLinOfInt(m))) }
   if (b.lo.isNeg()) { fs.push(mfLFactLe(mfLinOfInt(mfLZero()), l)) }
-  mfAddFacts(ns, fs)
+  this.addFacts(s, fs)
 }
 
-partial fun MfLinEnv.fresh(&mut this, ctx: &MfLinCtx, s: &MfLinS, d: U64, k: U8, hasMax: Bool, maxVal: MfLInt): MfLinS {
-  var ns = s.share()
+partial fun MfLinEnv.fresh(&mut this, ctx: &MfLinCtx, d: U64, k: U8, hasMax: Bool, maxVal: MfLInt) {
   val w = this.widthOf(ctx, d)
   if (w == 0u64) {
-    if (d < ns.cur.len) { ns.cur[d] = mfLinNone() }
-    return ns
+    this.curSet(d, mfLinNone())
+    return
   }
   var x = 0u64
   if (hasMax) {
-    // Allocate first to get atom id, then attach axiom x <= maxVal
-    x = this.newAtom(w, k, Bytes(), Buf<MfLFact>(), 0u8)
-    var axs = Buf<MfLFact>()
+    x = this.newAtomSimple(w, k, 0u8)
+    var axs = Buf<MfLFact>.withCapacity(1u64)
     axs.push(mfLFactLe(mfLinAtom(x), mfLinOfInt(maxVal)))
     this.axioms[x] = axs
   } else {
     x = this.newAtomSimple(w, k, 0u8)
   }
-  if (d < ns.cur.len) { ns.cur[d] = MfLinOpt(true, mfLinAtom(x)) }
-  ns
+  this.curSet(d, MfLinOpt(true, mfLinAtom(x)))
 }
 
-partial fun MfLinEnv.addAxioms(&mut this, s: &MfLinS, fs: &Buf<MfLFact>): MfLinS {
-  for (j in 0u64 until fs.len) { this.axFacts.insert(fs[j].share()) }
-  mfAddFacts(s, fs)
+partial fun MfLinEnv.addAxioms(&mut this, s: &mut MfLinS, fs: &Buf<MfLFact>) {
+  for (j in 0u64 until fs.len) {
+    val prevSlots = this.axFacts.slots.len
+    val res = this.axFacts.insertLogged(fs[j].share())
+    if (res.added && this.markActive != 0u64 && this.axFacts.slots.len == prevSlots) {
+      this.axFactSlotLog.push(res.slot)
+    }
+  }
+  this.addFacts(s, fs)
 }
 
-partial fun MfLinEnv.setTerm(&mut this, s: &MfLinS, d: U64, op: Bytes, w: U64, args: &Buf<MfLin>, k: U8,
-    axKind: U8, axA: &MfLin, axB: &MfLin, axK: &MfLInt): MfLinS {
+partial fun MfLinEnv.setTerm(&mut this, s: &mut MfLinS, d: U64, op: Bytes, w: U64, args: &Buf<MfLin>, k: U8,
+    axKind: U8, axA: &MfLin, axB: &MfLin, axK: &MfLInt) {
   var allOk = true
   for (j in 0u64 until args.len) {
     if (!this.inRange(args[j], w)) { allOk = false; break }
   }
-  var ns = s.share()
   if (allOk) {
     val x = this.termAtom(op, w, args, k, axKind, axA, axB, axK)
-    if (d < ns.cur.len) { ns.cur[d] = MfLinOpt(true, mfLinAtom(x)) }
-    return ns
+    this.curSet(d, MfLinOpt(true, mfLinAtom(x)))
+    return
   }
   val z = mfLinOfU64(0u64)
   val x = this.termAtom(op, w, args, k, 0u8, z, z, mfLZero())
-  if (d < ns.cur.len) { ns.cur[d] = MfLinOpt(true, mfLinAtom(x)) }
-  if (axKind == 0u8) { return ns }
+  this.curSet(d, MfLinOpt(true, mfLinAtom(x)))
+  if (axKind == 0u8) { return }
   val axs = mfBuildTermAxioms(axKind, x, axA, axB, axK)
-  this.addAxioms(ns, axs)
+  this.addAxioms(s, axs)
 }
 
-partial fun MfLinEnv.pathBounds(&this, p: &Buf<MfLFact>, l: &MfLin): MfLBounds {
-  var lo = Buf<MfLInt>()
-  var hi = Buf<MfLInt>()
+partial fun MfLinEnv.pathBounds(&this, p: MfLinPath, l: &MfLin): MfLBounds {
+  var lo = Buf<MfLInt>.withCapacity(l.terms.len)
+  var hi = Buf<MfLInt>.withCapacity(l.terms.len)
   var idx = mfU64Map(l.terms.len * 2u64 + 16u64)
   for (j in 0u64 until l.terms.len) {
     val x = l.terms[j].atom
@@ -797,73 +1432,81 @@ partial fun MfLinEnv.pathBounds(&this, p: &Buf<MfLFact>, l: &MfLin): MfLBounds {
     hi.push(mfLMaxOf(w))
     idx.set(x, j + 1u64)
   }
-  val lim = if (p.len < 1024u64) p.len else 1024u64
-  for (i in 0u64 until lim) {
-    val f = p[i].share()
-    if (f.lin.terms.len == 1u64) {
-      val x = f.lin.terms[0].atom
-      val sl = idx.get(x)
-      if (sl != 0u64) {
-        val at = sl - 1u64
-        val c = f.lin.terms[0].coeff.share()
-        val k = f.lin.k.share()
-        if (c.isPos()) {
-          val q = mfLDivPos(k.negate(), c.toNat())
-          if (mfLLt(q, hi[at])) { hi[at] = q }
-        } else if (c.isNeg()) {
-          val nc = c.negate()
-          val q = mfLDivPos(k.negate(), nc.toNat()).negate()
-          if (mfLGt(q, lo[at])) { lo[at] = q }
+  val total = this.pathLen(p)
+  val lim = if (total < 1024u64) total else 1024u64
+  var cur = p.head
+  var seen = 0u64
+  while (cur != 0u64 && seen < lim) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (i in 0u64 until n) {
+      if (seen >= lim) { break }
+      if (this.chunks[cidx].facts[i].lin.terms.len == 1u64) {
+        val x = this.chunks[cidx].facts[i].lin.terms[0].atom
+        val sl = idx.get(x)
+        if (sl != 0u64) {
+          val at = sl - 1u64
+          val c = this.chunks[cidx].facts[i].lin.terms[0].coeff.share()
+          val k = this.chunks[cidx].facts[i].lin.k.share()
+          if (c.isPos()) {
+            val q = mfLDivPos(k.negate(), c.toNat())
+            if (mfLLt(q, hi[at])) { hi[at] = q }
+          } else if (c.isNeg()) {
+            val nc = c.negate()
+            val q = mfLDivPos(k.negate(), nc.toNat()).negate()
+            if (mfLGt(q, lo[at])) { lo[at] = q }
+          }
         }
       }
+      seen = seen + 1u64
     }
+    cur = this.chunks[cidx].prev
   }
   var rlo = l.k.share()
   var rhi = l.k.share()
   for (j in 0u64 until l.terms.len) {
-    val c = l.terms[j].coeff.share()
-    if (c.isPos()) {
-      rlo = mfLAdd(rlo, mfLMul(c, lo[j]))
-      rhi = mfLAdd(rhi, mfLMul(c, hi[j]))
+    if (l.terms[j].coeff.isPos()) {
+      rlo = mfLAdd(rlo, mfLMul(l.terms[j].coeff, lo[j]))
+      rhi = mfLAdd(rhi, mfLMul(l.terms[j].coeff, hi[j]))
     } else {
-      rlo = mfLAdd(rlo, mfLMul(c, hi[j]))
-      rhi = mfLAdd(rhi, mfLMul(c, lo[j]))
+      rlo = mfLAdd(rlo, mfLMul(l.terms[j].coeff, hi[j]))
+      rhi = mfLAdd(rhi, mfLMul(l.terms[j].coeff, lo[j]))
     }
   }
   MfLBounds(rlo, rhi)
 }
 
 partial fun mfLinArgs1(a: &MfLin): Buf<MfLin> {
-  var xs = Buf<MfLin>(); xs.push(a.share()); xs
+  var xs = Buf<MfLin>.withCapacity(1u64); xs.push(a.share()); xs
 }
 partial fun mfLinArgs2(a: &MfLin, b: &MfLin): Buf<MfLin> {
-  var xs = Buf<MfLin>(); xs.push(a.share()); xs.push(b.share()); xs
+  var xs = Buf<MfLin>.withCapacity(2u64); xs.push(a.share()); xs.push(b.share()); xs
 }
 partial fun mfLinArgs3(a: &MfLin, b: &MfLin, c: &MfLin): Buf<MfLin> {
-  var xs = Buf<MfLin>(); xs.push(a.share()); xs.push(b.share()); xs.push(c.share()); xs
+  var xs = Buf<MfLin>.withCapacity(3u64); xs.push(a.share()); xs.push(b.share()); xs.push(c.share()); xs
 }
 
-partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &MfLinS, d: U64, op: U8, w: U64, a: FOp, b: FOp): MfLinS {
-  val la = this.opLinOr(s, a, w)
-  val lb = this.opLinOr(s, b, w)
+partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &mut MfLinS, d: U64, op: U8, w: U64, a: FOp, b: FOp) {
+  val la = this.opLinOr(a, w)
+  val lb = this.opLinOr(b, w)
   val m = mfLMaxOf(w)
   val z = mfLinOfU64(0u64)
   val args2 = mfLinArgs2(la, lb)
   // add = 0
   if (op == 0u8) {
     val sum = mfLinAdd(la, lb)
-    if (this.provedLe(ctx, s, sum, m)) { return this.define(s, d, sum, w) }
+    if (this.provedLe(ctx, s, sum, m)) { this.define(s, d, sum, w); return }
     val x = this.termAtom(b"add", w, args2, 3u8, 0u8, z, z, mfLZero())
-    if (x < this.pendAdd.len) { this.pendAdd[x] = MfLinPendAdd(true, la, lb) }
-    var ns = s.share()
-    if (d < ns.cur.len) { ns.cur[d] = MfLinOpt(true, mfLinAtom(x)) }
-    return ns
+    this.setPendAdd(x, MfLinPendAdd(true, la, lb))
+    this.curSet(d, MfLinOpt(true, mfLinAtom(x)))
+    return
   }
   // sub = 1
   if (op == 1u8) {
     val diff = mfLinSub(la, lb)
-    if (this.provedNonneg(ctx, s, diff)) { return this.define(s, d, diff, w) }
-    return this.setTerm(s, d, b"sub", w, args2, 3u8, 0u8, z, z, mfLZero())
+    if (this.provedNonneg(ctx, s, diff)) { this.define(s, d, diff, w); return }
+    this.setTerm(s, d, b"sub", w, args2, 3u8, 0u8, z, z, mfLZero())
+    return
   }
   // mul = 2
   if (op == 2u8) {
@@ -871,10 +1514,12 @@ partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &MfLinS, d: U64, op: U
       val k = if (la.isConst()) la.k.share() else lb.k.share()
       val other = if (la.isConst()) lb.share() else la.share()
       val prod = mfLinScale(k, other)
-      if (this.provedLe(ctx, s, prod, m)) { return this.define(s, d, prod, w) }
-      return this.setTerm(s, d, b"mul", w, args2, 3u8, 0u8, z, z, mfLZero())
+      if (this.provedLe(ctx, s, prod, m)) { this.define(s, d, prod, w); return }
+      this.setTerm(s, d, b"mul", w, args2, 3u8, 0u8, z, z, mfLZero())
+      return
     }
-    return this.setTerm(s, d, b"mul", w, args2, 4u8, 0u8, z, z, mfLZero())
+    this.setTerm(s, d, b"mul", w, args2, 4u8, 0u8, z, z, mfLZero())
+    return
   }
   // shl = 9
   if (op == 9u8) {
@@ -882,81 +1527,85 @@ partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &MfLinS, d: U64, op: U
       if (!lb.k.isNeg() && mfLLt(lb.k, mfLOfU64(w))) {
         val sh = lb.k.lo
         val prod = mfLinScale(mfLPow2(sh), la)
-        if (this.provedLe(ctx, s, prod, m)) { return this.define(s, d, prod, w) }
-        return this.setTerm(s, d, b"shl", w, args2, 3u8, 0u8, z, z, mfLZero())
+        if (this.provedLe(ctx, s, prod, m)) { this.define(s, d, prod, w); return }
+        this.setTerm(s, d, b"shl", w, args2, 3u8, 0u8, z, z, mfLZero())
+        return
       }
-      return this.define(s, d, z, w)
+      this.define(s, d, z, w)
+      return
     }
-    var ns = this.setTerm(s, d, b"shl", w, args2, 5u8, 0u8, z, z, mfLZero())
-    if (la.isConst() && la.k.isPos() && d < ns.cur.len && ns.cur[d].ok) {
-      val ld = ns.cur[d].lin.share()
+    this.setTerm(s, d, b"shl", w, args2, 5u8, 0u8, z, z, mfLZero())
+    if (la.isConst() && la.k.isPos() && d < this.cur.len && this.cur[d].ok) {
+      val ld = this.cur[d].lin.share()
       val k = la.k.share()
       val mw = mfLOfU64(w)
-      var ps = Buf<MfLinPath>()
-      for (j in 0u64 until ns.paths.len) {
-        val p = ns.paths[j].facts.share()
+      for (j in 0u64 until s.paths.len) {
+        val p = s.paths[j]
         val bnd = this.pathBounds(p, lb)
-        var added = false
         if (!bnd.lo.isNeg() && mfLLt(bnd.hi, mw)) {
           val phi = mfLPow2(bnd.hi.lo)
           val top = mfLMul(k, phi)
           if (mfLLe(top, m)) {
             val bot = mfLMul(k, mfLPow2(bnd.lo.lo))
-            var fs = Buf<MfLFact>()
+            var fs = Buf<MfLFact>.withCapacity(2u64)
             fs.push(mfLFactLe(ld, mfLinOfInt(top)))
             fs.push(mfLFactLe(mfLinOfInt(bot), ld))
-            ps.push(MfLinPath(mfPrependFacts(fs, p)))
-            added = true
+            s.paths[j] = this.prependFacts(fs, p)
           }
         }
-        if (!added) { ps.push(ns.paths[j].share()) }
       }
-      ns.paths = ps
     }
-    return ns
+    return
   }
   // lshr = 10
   if (op == 10u8) {
     if (lb.isConst()) {
       if (!lb.k.isNeg() && mfLLt(lb.k, mfLOfU64(w))) {
         val p = mfLPow2(lb.k.lo)
-        return this.setTerm(s, d, b"lshr", w, args2, 9u8, 1u8, la, z, p)
+        this.setTerm(s, d, b"lshr", w, args2, 9u8, 1u8, la, z, p)
+        return
       }
-      return this.define(s, d, z, w)
+      this.define(s, d, z, w)
+      return
     }
-    return this.setTerm(s, d, b"lshr", w, args2, 5u8, 0u8, z, z, mfLZero())
+    this.setTerm(s, d, b"lshr", w, args2, 5u8, 0u8, z, z, mfLZero())
+    return
   }
   // udiv = 4
   if (op == 4u8) {
     if (lb.isConst() && lb.k.isPos()) {
-      return this.setTerm(s, d, b"udiv", w, args2, 9u8, 1u8, la, z, lb.k)
+      this.setTerm(s, d, b"udiv", w, args2, 9u8, 1u8, la, z, lb.k)
+      return
     }
-    return this.setTerm(s, d, b"udiv", w, args2, 5u8, 0u8, z, z, mfLZero())
+    this.setTerm(s, d, b"udiv", w, args2, 5u8, 0u8, z, z, mfLZero())
+    return
   }
   // urem = 5
   if (op == 5u8) {
     if (lb.isConst() && lb.k.isPos()) {
-      return this.setTerm(s, d, b"urem", w, args2, 9u8, 2u8, la, z, lb.k)
+      this.setTerm(s, d, b"urem", w, args2, 9u8, 2u8, la, z, lb.k)
+      return
     }
-    return this.setTerm(s, d, b"urem", w, args2, 5u8, 0u8, z, z, mfLZero())
+    this.setTerm(s, d, b"urem", w, args2, 5u8, 0u8, z, z, mfLZero())
+    return
   }
   // and = 6
   if (op == 6u8) {
-    val ns = this.setTerm(s, d, b"and", w, args2, 9u8, 3u8, la, lb, mfLZero())
-    if (w == 1u64 && d < ns.cur.len && ns.cur[d].ok && ns.cur[d].lin.isAtom()) {
-      val x = ns.cur[d].lin.terms[0].atom
-      if (x < this.boolDef.len) { this.boolDef[x] = MfLinBoolDef(2u8, la, lb) }
+    this.setTerm(s, d, b"and", w, args2, 9u8, 3u8, la, lb, mfLZero())
+    if (w == 1u64 && d < this.cur.len && this.cur[d].ok && this.cur[d].lin.isAtom()) {
+      val x = this.cur[d].lin.terms[0].atom
+      this.setBoolDef(x, MfLinBoolDef(2u8, la, lb))
     }
-    return ns
+    return
   }
   // or = 7
   if (op == 7u8) {
-    val ns = this.setTerm(s, d, b"or", w, args2, 9u8, 4u8, la, lb, mfLZero())
-    if (w == 1u64 && d < ns.cur.len && ns.cur[d].ok && ns.cur[d].lin.isAtom()) {
-      val x = ns.cur[d].lin.terms[0].atom
-      if (x < this.boolDef.len) { this.boolDef[x] = MfLinBoolDef(3u8, la, lb) }
+    this.setTerm(s, d, b"or", w, args2, 9u8, 4u8, la, lb, mfLZero())
+    if (w == 1u64 && d < this.cur.len && this.cur[d].ok && this.cur[d].lin.isAtom()) {
+      val x = this.cur[d].lin.terms[0].atom
+      this.setBoolDef(x, MfLinBoolDef(3u8, la, lb))
     }
-    return ns
+    return
   }
   // mulhiU = 3
   if (op == 3u8) {
@@ -965,64 +1614,114 @@ partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &MfLinS, d: U64, op: U
       val other = if (la.isConst()) lb.share() else la.share()
       val p = mfLPow2(w)
       val ko = mfLinScale(k, other)
-      return this.setTerm(s, d, b"mulhi", w, args2, 9u8, 5u8, ko, z, p)
+      this.setTerm(s, d, b"mulhi", w, args2, 9u8, 5u8, ko, z, p)
+      return
     }
-    return this.setTerm(s, d, b"mulhi", w, args2, 4u8, 0u8, z, z, mfLZero())
+    this.setTerm(s, d, b"mulhi", w, args2, 4u8, 0u8, z, z, mfLZero())
+    return
   }
   this.setTerm(s, d, mfMnemonic(op), w, args2, 5u8, 0u8, z, z, mfLZero())
 }
 
 // ---------- Boolean condition expansion ----------
 
-partial fun mfPathHasZero(p: &Buf<MfLFact>, x: U64): Bool {
+partial fun mfPrependFactsBuf(fs: &Buf<MfLFact>, p: &Buf<MfLFact>): Buf<MfLFact> {
+  if (fs.len == 0u64) { return p.share() }
+  if (p.len == 0u64) { return fs.share() }
+  var out = Buf<MfLFact>.withCapacity(fs.len + p.len)
+  out.append(fs)
+  out.append(p)
+  out
+}
+
+partial fun mfBufHasZero(p: &Buf<MfLFact>, x: U64): Bool {
   for (j in 0u64 until p.len) {
-    val f = p[j].share()
-    if (f.lin.terms.len == 1u64 && f.lin.terms[0].atom == x && f.lin.terms[0].coeff.isOne() && !f.lin.k.isNeg()) {
+    if (p[j].lin.terms.len == 1u64 && p[j].lin.terms[0].atom == x && p[j].lin.terms[0].coeff.isOne() && !p[j].lin.k.isNeg()) {
       return true
     }
   }
   false
 }
 
-partial fun mfPathHasOne(p: &Buf<MfLFact>, x: U64): Bool {
+partial fun mfBufHasOne(p: &Buf<MfLFact>, x: U64): Bool {
   val one = mfLOne()
   for (j in 0u64 until p.len) {
-    val f = p[j].share()
-    if (f.lin.terms.len == 1u64 && f.lin.terms[0].atom == x && f.lin.terms[0].coeff.isNegOne() && mfLGe(f.lin.k, one)) {
+    if (p[j].lin.terms.len == 1u64 && p[j].lin.terms[0].atom == x && p[j].lin.terms[0].coeff.isNegOne() && mfLGe(p[j].lin.k, one)) {
       return true
     }
   }
   false
 }
 
-partial fun mfPathEqAtoms(p: &Buf<MfLFact>, x: U64): Buf<U64> {
-  var le = mfU64Map(16u64)
+partial fun MfLinEnv.pathHasZero(&this, p: MfLinPath, x: U64): Bool {
+  var cur = p.head
+  while (cur != 0u64) {
+    val cidx = cur - 1u64
+    if (mfBufHasZero(this.chunks[cidx].facts, x)) { return true }
+    cur = this.chunks[cidx].prev
+  }
+  false
+}
+
+partial fun MfLinEnv.pathHasOne(&this, p: MfLinPath, x: U64): Bool {
+  var cur = p.head
+  while (cur != 0u64) {
+    val cidx = cur - 1u64
+    if (mfBufHasOne(this.chunks[cidx].facts, x)) { return true }
+    cur = this.chunks[cidx].prev
+  }
+  false
+}
+
+partial fun MfLinEnv.pathMentions(&this, p: MfLinPath, x: U64): Bool {
+  var cur = p.head
+  while (cur != 0u64) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (j in 0u64 until n) {
+      if (this.chunks[cidx].facts[j].lin.mentions(x)) { return true }
+    }
+    cur = this.chunks[cidx].prev
+  }
+  false
+}
+
+// Lazy zero-alloc equality atom collector (filters to bool atoms of width 1).
+partial fun MfLinEnv.pathEqBoolAtoms(&this, p: MfLinPath, x: U64): Buf<U64> {
   var leList = Buf<U64>()
-  var ge = mfU64Map(16u64)
-  for (j in 0u64 until p.len) {
-    val f = p[j].share()
-    if (f.lin.k.isZero() && f.lin.terms.len == 2u64) {
-      val a = f.lin.terms[0].atom
-      val c1 = f.lin.terms[0].coeff.share()
-      val b = f.lin.terms[1].atom
-      val c2 = f.lin.terms[1].coeff.share()
-      if (a == x && c1.isOne() && c2.isNegOne()) {
-        if (le.get(b) == 0u64) { le.set(b, 1u64); leList.push(b) }
-      } else if (b == x && c2.isOne() && c1.isNegOne()) {
-        if (le.get(a) == 0u64) { le.set(a, 1u64); leList.push(a) }
-      } else if (a == x && c1.isNegOne() && c2.isOne()) {
-        ge.set(b, 1u64)
-      } else if (b == x && c2.isNegOne() && c1.isOne()) {
-        ge.set(a, 1u64)
+  var geList = Buf<U64>()
+  var cur = p.head
+  while (cur != 0u64) {
+    val cidx = cur - 1u64
+    val n = this.chunks[cidx].facts.len
+    for (j in 0u64 until n) {
+      if (this.chunks[cidx].facts[j].lin.terms.len == 2u64 && this.chunks[cidx].facts[j].lin.k.isZero()) {
+        val a = this.chunks[cidx].facts[j].lin.terms[0].atom
+        val b = this.chunks[cidx].facts[j].lin.terms[1].atom
+        if (a == x && b < this.widths.len && this.widths[b] == 1u64) {
+          if (this.chunks[cidx].facts[j].lin.terms[0].coeff.isOne() && this.chunks[cidx].facts[j].lin.terms[1].coeff.isNegOne()) {
+            if (!mfHas(leList, b)) { leList.push(b) }
+          } else if (this.chunks[cidx].facts[j].lin.terms[0].coeff.isNegOne() && this.chunks[cidx].facts[j].lin.terms[1].coeff.isOne()) {
+            if (!mfHas(geList, b)) { geList.push(b) }
+          }
+        } else if (b == x && a < this.widths.len && this.widths[a] == 1u64) {
+          if (this.chunks[cidx].facts[j].lin.terms[1].coeff.isOne() && this.chunks[cidx].facts[j].lin.terms[0].coeff.isNegOne()) {
+            if (!mfHas(leList, a)) { leList.push(a) }
+          } else if (this.chunks[cidx].facts[j].lin.terms[1].coeff.isNegOne() && this.chunks[cidx].facts[j].lin.terms[0].coeff.isOne()) {
+            if (!mfHas(geList, a)) { geList.push(a) }
+          }
+        }
       }
     }
+    cur = this.chunks[cidx].prev
   }
+  if (leList.len == 0u64 || geList.len == 0u64) { return Buf<U64>() }
   var out = Buf<U64>()
   var k = leList.len
   while (k > 0u64) {
     k = k - 1u64
     val y = leList[k]
-    if (ge.get(y) != 0u64) { out.push(y) }
+    if (mfHas(geList, y)) { out.push(y) }
   }
   out
 }
@@ -1050,27 +1749,21 @@ partial fun mfCheckBoolSide(e: &MfLinEnv, u: &MfLin, v: &MfLin, eqT: Bool, out: 
   val ua = u.terms[0].atom
   if (ua >= e.widths.len || e.widths[ua] != 1u64) { return }
   if (v.k.isZero()) {
-    var next = Buf<MfBoolReq>()
-    next.push(MfBoolReq(u.share(), !eqT))
-    next.append(out)
-    out = next
+    out.push(MfBoolReq(u.share(), !eqT))
   } else if (v.k.isOne()) {
-    var next = Buf<MfBoolReq>()
-    next.push(MfBoolReq(u.share(), eqT))
-    next.append(out)
-    out = next
+    out.push(MfBoolReq(u.share(), eqT))
   }
 }
 
-partial fun mfApplyBoolReqs(e: &MfLinEnv, p: &Buf<MfLFact>, bs: Buf<MfBoolBranch>, reqs: &Buf<MfBoolReq>,
+partial fun mfApplyBoolReqsRev(e: &MfLinEnv, p: MfLinPath, bs: Buf<MfBoolBranch>, reqs: &Buf<MfBoolReq>,
     splitBudget: U64, dropDead: Bool, seen: &Buf<MfSeenAtom>, fuel: U64): Buf<MfBoolBranch> {
   var cur = bs
-  for (ri in 0u64 until reqs.len) {
-    val req = reqs[ri].share()
+  var ri = reqs.len
+  while (ri > 0u64) {
+    ri = ri - 1u64
     var next = Buf<MfBoolBranch>()
     for (bi in 0u64 until cur.len) {
-      val br = cur[bi].share()
-      val sub = mfExpandBoolPath(e, p, req.l, req.truth, splitBudget, dropDead, seen, br.facts, br.ok, fuel - 1u64)
+      val sub = mfExpandBoolPath(e, p, reqs[ri].l, reqs[ri].truth, splitBudget, dropDead, seen, cur[bi].facts, cur[bi].ok, fuel - 1u64)
       next.append(sub)
     }
     cur = next
@@ -1078,7 +1771,21 @@ partial fun mfApplyBoolReqs(e: &MfLinEnv, p: &Buf<MfLFact>, bs: Buf<MfBoolBranch
   cur
 }
 
-partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: Bool,
+partial fun mfApplyBoolReqs(e: &MfLinEnv, p: MfLinPath, bs: Buf<MfBoolBranch>, reqs: &Buf<MfBoolReq>,
+    splitBudget: U64, dropDead: Bool, seen: &Buf<MfSeenAtom>, fuel: U64): Buf<MfBoolBranch> {
+  var cur = bs
+  for (ri in 0u64 until reqs.len) {
+    var next = Buf<MfBoolBranch>()
+    for (bi in 0u64 until cur.len) {
+      val sub = mfExpandBoolPath(e, p, reqs[ri].l, reqs[ri].truth, splitBudget, dropDead, seen, cur[bi].facts, cur[bi].ok, fuel - 1u64)
+      next.append(sub)
+    }
+    cur = next
+  }
+  cur
+}
+
+partial fun mfExpandBoolPath(e: &MfLinEnv, p: MfLinPath, l: &MfLin, truth: Bool,
     splitBudget: U64, dropDead: Bool, seen0: &Buf<MfSeenAtom>, acc0: &Buf<MfLFact>, ok0: Bool,
     fuel: U64): Buf<MfBoolBranch> {
   var res = Buf<MfBoolBranch>()
@@ -1086,7 +1793,7 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
   if (l.isConst()) {
     if ((!l.k.isZero()) == truth) { res.push(MfBoolBranch(acc0.share(), ok0)) }
     else if (!dropDead) {
-      var fs = Buf<MfLFact>(); fs.push(MfLFact(mfLinOfInt(mfLOne())))
+      var fs = Buf<MfLFact>.withCapacity(1u64); fs.push(MfLFact(mfLinOfInt(mfLOne())))
       res.push(MfBoolBranch(fs, true))
     }
     return res
@@ -1096,7 +1803,7 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
   if (mfSeenHas(seen0, x, truth)) { res.push(MfBoolBranch(acc0.share(), ok0)); return res }
   if (mfSeenHas(seen0, x, !truth)) {
     if (!dropDead) {
-      var fs = Buf<MfLFact>(); fs.push(MfLFact(mfLinOfInt(mfLOne())))
+      var fs = Buf<MfLFact>.withCapacity(1u64); fs.push(MfLFact(mfLinOfInt(mfLOne())))
       res.push(MfBoolBranch(fs, true))
     }
     return res
@@ -1105,11 +1812,11 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
   seen.push(MfSeenAtom(x, truth))
   val bf = if (truth) mfLFactLe(mfLinOfInt(mfLOne()), l) else mfLFactLe(l, mfLinOfInt(mfLZero()))
   val isBool = x < e.widths.len && e.widths[x] == 1u64
-  val contra = if (truth) (mfPathHasZero(p, x) || mfPathHasZero(acc0, x))
-    else (mfPathHasOne(p, x) || mfPathHasOne(acc0, x))
+  val contra = if (truth) (e.pathHasZero(p, x) || mfBufHasZero(acc0, x))
+    else (e.pathHasOne(p, x) || mfBufHasOne(acc0, x))
   if (contra) {
     if (!dropDead) {
-      var fs = Buf<MfLFact>(); fs.push(bf); fs.append(acc0)
+      var fs = Buf<MfLFact>.withCapacity(acc0.len + 1u64); fs.push(bf); fs.append(acc0)
       res.push(MfBoolBranch(fs, true))
     }
     return res
@@ -1133,7 +1840,7 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
         }
         return res
       }
-      acc = mfPrependFacts(cf.facts, acc)
+      acc = mfPrependFactsBuf(cf.facts, acc)
       ok = true
     }
     // Exactness of checked add via pendAdd
@@ -1145,16 +1852,14 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
     if (hasGe && big.isAtom()) {
       val dx = big.terms[0].atom
       if (dx < e.pendAdd.len && e.pendAdd[dx].has) {
-        val pa = e.pendAdd[dx].a.share()
-        val pb = e.pendAdd[dx].b.share()
-        if (mfLinEq(small, pa) || mfLinEq(small, pb)) {
-          val eqs = mfLinEqFacts(big, mfLinAdd(pa, pb))
-          acc = mfPrependFacts(eqs, acc)
+        if (mfLinEq(small, e.pendAdd[dx].a) || mfLinEq(small, e.pendAdd[dx].b)) {
+          val eqs = mfLinEqFacts(big, mfLinAdd(e.pendAdd[dx].a, e.pendAdd[dx].b))
+          acc = mfPrependFactsBuf(eqs, acc)
           ok = true
         }
       }
     }
-    // Boolean comparison against 0 / 1
+    // Boolean comparison against 0 / 1 (pushed in reverse, applied via mfApplyBoolReqsRev)
     if (cm.op == 13u8 || cm.op == 14u8) {
       val eqT = (cm.op == 13u8) == truth
       mfCheckBoolSide(e, cm.a, cm.b, eqT, extra)
@@ -1165,43 +1870,33 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
   if (isBool) {
     val isPlainLeaf = hasCmp && bdKind == 0u8
     if (!isPlainLeaf) {
-      if (!mfFactsHas(acc, bf) && !mfFactsHas(p, bf)) {
-        var next = Buf<MfLFact>(); next.push(bf.share()); next.append(acc); acc = next
+      if (!mfFactsHas(acc, bf) && !e.pathContainsFact(p, bf)) {
+        var next = Buf<MfLFact>.withCapacity(acc.len + 1u64); next.push(bf.share()); next.append(acc); acc = next
       }
       if (!hasCmp) { ok = true }
     } else if (!ok) {
-      var mentionsX = false
-      for (j in 0u64 until p.len) {
-        if (p[j].lin.mentions(x)) { mentionsX = true; break }
-      }
-      if (mentionsX) {
-        var next = Buf<MfLFact>(); next.push(bf); next.append(acc); acc = next
+      if (e.pathMentions(p, x)) {
+        var next = Buf<MfLFact>.withCapacity(acc.len + 1u64); next.push(bf); next.append(acc); acc = next
         ok = true
       }
     }
-    val eqs = mfPathEqAtoms(p, x)
+    val eqs = e.pathEqBoolAtoms(p, x)
     for (j in 0u64 until eqs.len) {
-      val y = eqs[j]
-      if (y < e.widths.len && e.widths[y] == 1u64) {
-        var next = Buf<MfBoolReq>()
-        next.push(MfBoolReq(mfLinAtom(y), truth))
-        next.append(extra)
-        extra = next
-      }
+      extra.push(MfBoolReq(mfLinAtom(eqs[j]), truth))
     }
   }
-  var init = Buf<MfBoolBranch>()
+  var init = Buf<MfBoolBranch>.withCapacity(1u64)
   init.push(MfBoolBranch(acc, ok))
-  val branches = mfApplyBoolReqs(e, p, init, extra, splitBudget, dropDead, seen, fuel)
+  val branches = if (extra.len == 0u64) init else mfApplyBoolReqsRev(e, p, init, extra, splitBudget, dropDead, seen, fuel)
   if (bdKind == 1u8) {
-    var r1 = Buf<MfBoolReq>(); r1.push(MfBoolReq(e.boolDef[x].a.share(), !truth))
+    var r1 = Buf<MfBoolReq>.withCapacity(1u64); r1.push(MfBoolReq(e.boolDef[x].a.share(), !truth))
     return mfApplyBoolReqs(e, p, branches, r1, splitBudget, dropDead, seen, fuel)
   }
   if (bdKind == 2u8) {
     val ba = e.boolDef[x].a.share()
     val bb = e.boolDef[x].b.share()
     if (truth) {
-      var r2 = Buf<MfBoolReq>()
+      var r2 = Buf<MfBoolReq>.withCapacity(2u64)
       r2.push(MfBoolReq(ba, true)); r2.push(MfBoolReq(bb, true))
       return mfApplyBoolReqs(e, p, branches, r2, splitBudget, dropDead, seen, fuel)
     }
@@ -1209,9 +1904,8 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
       val sub = splitBudget - 1u64
       var out = Buf<MfBoolBranch>()
       for (bi in 0u64 until branches.len) {
-        val br = branches[bi].share()
-        out.append(mfExpandBoolPath(e, p, ba, false, sub, dropDead, seen, br.facts, br.ok, fuel - 1u64))
-        out.append(mfExpandBoolPath(e, p, bb, false, sub, dropDead, seen, br.facts, br.ok, fuel - 1u64))
+        out.append(mfExpandBoolPath(e, p, ba, false, sub, dropDead, seen, branches[bi].facts, branches[bi].ok, fuel - 1u64))
+        out.append(mfExpandBoolPath(e, p, bb, false, sub, dropDead, seen, branches[bi].facts, branches[bi].ok, fuel - 1u64))
       }
       return out
     }
@@ -1221,7 +1915,7 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
     val ba = e.boolDef[x].a.share()
     val bb = e.boolDef[x].b.share()
     if (!truth) {
-      var r2 = Buf<MfBoolReq>()
+      var r2 = Buf<MfBoolReq>.withCapacity(2u64)
       r2.push(MfBoolReq(ba, false)); r2.push(MfBoolReq(bb, false))
       return mfApplyBoolReqs(e, p, branches, r2, splitBudget, dropDead, seen, fuel)
     }
@@ -1229,9 +1923,8 @@ partial fun mfExpandBoolPath(e: &MfLinEnv, p: &Buf<MfLFact>, l: &MfLin, truth: B
       val sub = splitBudget - 1u64
       var out = Buf<MfBoolBranch>()
       for (bi in 0u64 until branches.len) {
-        val br = branches[bi].share()
-        out.append(mfExpandBoolPath(e, p, ba, true, sub, dropDead, seen, br.facts, br.ok, fuel - 1u64))
-        out.append(mfExpandBoolPath(e, p, bb, true, sub, dropDead, seen, br.facts, br.ok, fuel - 1u64))
+        out.append(mfExpandBoolPath(e, p, ba, true, sub, dropDead, seen, branches[bi].facts, branches[bi].ok, fuel - 1u64))
+        out.append(mfExpandBoolPath(e, p, bb, true, sub, dropDead, seen, branches[bi].facts, branches[bi].ok, fuel - 1u64))
       }
       return out
     }
@@ -1244,49 +1937,50 @@ partial fun MfLinEnv.knowCond(&mut this, ctx: &MfLinCtx, s: &MfLinS, c: FOp, tru
   if (s.paths.len == 0u64) { return s.share() }
   if (c.w != 0u64) {
     if ((c.v != 0u128) == truth) { return s.share() }
-    var ns = s.share(); ns.paths = Buf<MfLinPath>(); return ns
+    return MfLinS(Buf<MfLinPath>(), s.joined)
   }
-  val ol = mfOpLin(s, c)
+  val ol = this.opLin(c)
   if (!ol.ok) { return s.share() }
   val maxP = ctx.maxPaths
   val allowSplit = if (s.paths.len < maxP) maxP - s.paths.len else 0u64
-  var out = Buf<MfLinPath>()
+  var out = Buf<MfLinPath>.withCapacity(s.paths.len)
   val emptySeen = Buf<MfSeenAtom>()
   val emptyAcc = Buf<MfLFact>()
   for (j in 0u64 until s.paths.len) {
-    val p = s.paths[j].facts.share()
+    val p = s.paths[j]
     val bs = mfExpandBoolPath(this, p, ol.lin, truth, allowSplit, true, emptySeen, emptyAcc, false, 32u64)
     for (k in 0u64 until bs.len) {
-      out.push(MfLinPath(mfPrependFacts(bs[k].facts, p)))
+      out.push(this.prependFacts(bs[k].facts, p))
     }
   }
-  var ns = MfLinS(out, s.cur.share(), s.joined)
+  var ns = MfLinS(out, s.joined)
   if (ns.paths.len <= maxP) { return ns }
-  mfWeaken(ns, maxP)
+  this.weaken(ns, maxP)
+  ns
 }
 
-data MfGoalPair(val goal: Buf<MfLFact>, val path: Buf<MfLFact>)
+data MfGoalPair(val goal: Buf<MfLFact>, val path: MfLinPath)
 
 partial fun MfLinEnv.queryCond(&mut this, ctx: &MfLinCtx, s: &MfLinS, c: FOp, truth: Bool): MfOptU64 {
   if (s.paths.len == 0u64) { return MfOptU64(true, 0u64) }
-  var pairs = Buf<MfGoalPair>()
+  var pairs = Buf<MfGoalPair>.withCapacity(s.paths.len)
   if (c.w != 0u64) {
     if ((c.v != 0u128) == truth) { return MfOptU64(false, 0u64) }
-    var g = Buf<MfLFact>(); g.push(MfLFact(mfLinOfInt(mfLOne())))
+    var g = Buf<MfLFact>.withCapacity(1u64); g.push(MfLFact(mfLinOfInt(mfLOne())))
     for (j in 0u64 until s.paths.len) {
-      pairs.push(MfGoalPair(g.share(), s.paths[j].facts.share()))
+      pairs.push(MfGoalPair(g.share(), s.paths[j]))
     }
   } else {
-    val ol = mfOpLin(s, c)
+    val ol = this.opLin(c)
     if (!ol.ok) { return MfOptU64(false, 0u64) }
     val emptySeen = Buf<MfSeenAtom>()
     val emptyAcc = Buf<MfLFact>()
     for (j in 0u64 until s.paths.len) {
-      val p = s.paths[j].facts.share()
+      val p = s.paths[j]
       val bs = mfExpandBoolPath(this, p, ol.lin, truth, ctx.maxPaths, false, emptySeen, emptyAcc, false, 32u64)
       for (k in 0u64 until bs.len) {
         if (!bs[k].ok || bs[k].facts.len == 0u64) { return MfOptU64(false, 0u64) }
-        pairs.push(MfGoalPair(bs[k].facts.share(), p.share()))
+        pairs.push(MfGoalPair(bs[k].facts.share(), p))
       }
     }
   }
@@ -1300,7 +1994,7 @@ partial fun MfLinEnv.queryCond(&mut this, ctx: &MfLinCtx, s: &MfLinS, c: FOp, tr
   var n = 0u64
   for (j in 0u64 until pairs.len) {
     val g = pairs[j].goal.share()
-    val p = pairs[j].path.share()
+    val p = pairs[j].path
     val sl = this.slice(ctx, p, g, small)
     val r = this.refuteSlice(sl.hyps)
     if (r.ok) {
@@ -1325,13 +2019,13 @@ partial fun MfLinEnv.queryCond(&mut this, ctx: &MfLinCtx, s: &MfLinS, c: FOp, tr
   MfOptU64(true, n)
 }
 
-partial fun MfLinEnv.condFacts(&this, s: &MfLinS, c: FOp, truth: Bool): MfCmpFactsRes {
+partial fun MfLinEnv.condFacts(&this, c: FOp, truth: Bool): MfCmpFactsRes {
   var fs = Buf<MfLFact>()
   if (c.w != 0u64) {
     if ((c.v != 0u128) != truth) { fs.push(MfLFact(mfLinOfInt(mfLOne()))) }
     return MfCmpFactsRes(true, fs)
   }
-  val ol = mfOpLin(s, c)
+  val ol = this.opLin(c)
   if (!ol.ok || !ol.lin.isAtom()) { return MfCmpFactsRes(false, fs) }
   val x = ol.lin.terms[0].atom
   if (x < this.cmpOf.len && this.cmpOf[x].op != 255u8) {
@@ -1347,14 +2041,14 @@ partial fun MfLinEnv.condFacts(&this, s: &MfLinS, c: FOp, truth: Bool): MfCmpFac
 }
 
 partial fun MfLinEnv.keptWhy(&this, s: &MfLinS, c: FOp, trapWhen: Bool, budget: Bool): MfKeptInfo {
-  val cf = this.condFacts(s, c, trapWhen)
+  val cf = this.condFacts(c, trapWhen)
   if (!cf.ok) { return MfKeptInfo(b"nonlinear", Bytes()) }
   var atoms = Buf<U64>()
   var t = 0u8
   for (i in 0u64 until cf.facts.len) {
-    val ts = cf.facts[i].lin.terms.share()
-    for (j in 0u64 until ts.len) {
-      val x = ts[j].atom
+    val tlen = cf.facts[i].lin.terms.len
+    for (j in 0u64 until tlen) {
+      val x = cf.facts[i].lin.terms[j].atom
       if (!mfHas(atoms, x)) {
         atoms.push(x)
         if (x < this.taints.len) { t = t | this.taints[x] }
@@ -1373,7 +2067,7 @@ partial fun MfLinEnv.keptWhy(&this, s: &MfLinS, c: FOp, trapWhen: Bool, budget: 
     if (x >= this.kinds.len || this.kinds[x] != 0u8) { allParams = false; break }
   }
   if (allParams) {
-    var names = Buf<Bytes>()
+    var names = Buf<Bytes>.withCapacity(this.kinds.len)
     for (x in 0u64 until this.kinds.len) {
       if (this.kinds[x] == 0u8) { names.push(this.paramNames[x].share()) }
       else { names.push(ll2(b"a", lnum(x))) }

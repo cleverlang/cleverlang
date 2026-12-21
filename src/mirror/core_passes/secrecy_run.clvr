@@ -17,6 +17,7 @@ partial fun msState(meta: &MsMeta, p: MpPos): MsState {
 partial fun msRunFunc(
   ir: &mut MpIR,
   p: &MpProgram,
+  funcIx: &MpNameMap,
   meta: &MsMeta,
   f: &MpFunc,
   all: Bool,
@@ -25,7 +26,9 @@ partial fun msRunFunc(
   var s = msState(meta, f.pos)
   val retL = s.norm(ir, f.ret, f.retLabels)
   val c = MsCtx(
-    p.share(),
+    p.funcs.share(),
+    p.datas.share(),
+    funcIx.share(),
     meta.share(),
     f.name.share(),
     f.ret,
@@ -108,13 +111,14 @@ partial fun msRunFunc(
 partial fun msCheckLaw(
   ir: &mut MpIR,
   p: &MpProgram,
+  funcIx: &MpNameMap,
   meta: &MsMeta,
   l: &MpLaw
 ): Result<MpLaw, String> {
   var s = msState(meta, MpPos(0, 0))
   val unitTy = ir.basic("unit", "")
   val c =
-    MsCtx(p.share(), meta.share(), l.name.share(), unitTy, 0, Buf<MpBinding>(), true, Buf<String>())
+    MsCtx(p.funcs.share(), p.datas.share(), funcIx.share(), meta.share(), l.name.share(), unitTy, 0, Buf<MpBinding>(), true, Buf<String>())
   for (i in 0u64 until l.params.len) {
     val q = l.params[i].share()
     s.bind(ir, q.name, q.ty, q.labels)
@@ -174,7 +178,7 @@ partial fun msSecretCopy(f: &MpFunc): MpFunc {
   MpFunc(f.pos, f.name.share(), ps, f.ret, f.body, f.flags.share(), f.pres.share(), f.posts.share(), f.loopInvs.share(),
     1, bind, f.decreasesList.share(), f.recGroup.share(), f.eff, f.tparams.share(), f.instOf.share(), f.bounds.share(), f.hostSig.share())
 }
-partial fun msConstantTime(p: &MpProgram, meta: &MsMeta): String {
+partial fun msConstantTime(p: &MpProgram, funcIx: &MpNameMap, meta: &MsMeta): String {
   val closure = msClosure(p)
   if (closure.len == 0) { return "" }
   var fs = p.funcs.share()
@@ -182,6 +186,9 @@ partial fun msConstantTime(p: &MpProgram, meta: &MsMeta): String {
   val prog =
     MpProgram(p.ir.share(), p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), p.generics.share(), p.instances.share(),
       p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
+  var ir = p.ir.share()
+  val nodeMark = ir.nodes.len
+  val tyMark = ir.tys.len
   for (i in 0u64 until closure.len) {
     val f = prog.funcs[closure[i]].share()
     var ok = msLabelled(p.ir, f.ret)
@@ -190,8 +197,9 @@ partial fun msConstantTime(p: &MpProgram, meta: &MsMeta): String {
     if (!ok) { msg = "a parameter or result whose labels come from a declaration" }
     else if (f.body == 0) { msg = "it has no body" }
     else {
-      var ir = p.ir.share()
-      val r = msRunFunc(ir, prog, meta, f, false, Buf<String>())
+      ir.nodes.truncate(nodeMark)
+      ir.tys.truncate(tyMark)
+      val r = msRunFunc(ir, prog, funcIx, meta, f, false, Buf<String>())
       when (r) {
         is Err -> { msg = r.error.share() }
         is Ok -> {
@@ -209,23 +217,24 @@ partial fun msConstantTime(p: &MpProgram, meta: &MsMeta): String {
   ""
 }
 partial fun mpSecrecyCheckWithReport(p: &MpProgram, meta: &MsMeta): Result<MsResult, String> {
-  val bad = msConstantTime(p, meta)
+  val funcIx = mpFuncMap(p.funcs)
+  val bad = msConstantTime(p, funcIx, meta)
   if (bad != "") { return Err(bad) }
   var ir = p.ir.share()
-  var fs = Buf<MpFunc>()
-  var ls = Buf<MpLaw>()
-  var reports = Buf<MsReport>()
+  var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
+  var ls = Buf<MpLaw>.withCapacity(p.laws.len)
+  var reports = Buf<MsReport>.withCapacity(p.funcs.len)
   for (i in 0u64 until p.funcs.len) {
     val nodeMark = ir.nodes.len
     val tyMark = ir.tys.len
-    val first = msRunFunc(ir, p, meta, p.funcs[i], true, Buf<String>())?
+    val first = msRunFunc(ir, p, funcIx, meta, p.funcs[i], true, Buf<String>())?
     ir.nodes.truncate(nodeMark)
     ir.tys.truncate(tyMark)
-    val r = msRunFunc(ir, p, meta, p.funcs[i], false, first.used)?
+    val r = msRunFunc(ir, p, funcIx, meta, p.funcs[i], false, first.used)?
     fs.push(r.f.share())
     reports.push(r.report.share())
   }
-  for (i in 0u64 until p.laws.len) { ls.push(msCheckLaw(ir, p, meta, p.laws[i])?) }
+  for (i in 0u64 until p.laws.len) { ls.push(msCheckLaw(ir, p, funcIx, meta, p.laws[i])?) }
   val prog =
     MpProgram(ir, p.datas.share(), fs, p.consts.share(), ls, p.ctFuncs.share(), p.generics.share(), p.instances.share(),
       p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())

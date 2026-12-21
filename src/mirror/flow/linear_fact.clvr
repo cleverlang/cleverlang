@@ -18,7 +18,7 @@ partial fun mfLinAtom(x: U64): MfLin {
 }
 
 partial fun mfLinMerge(xs: &Buf<MfLinTerm>, ys: &Buf<MfLinTerm>): Buf<MfLinTerm> {
-  var out = Buf<MfLinTerm>()
+  var out = Buf<MfLinTerm>.withCapacity(xs.len + ys.len)
   var i = 0u64
   var j = 0u64
   while (i < xs.len && j < ys.len) {
@@ -38,23 +38,51 @@ partial fun mfLinMerge(xs: &Buf<MfLinTerm>, ys: &Buf<MfLinTerm>): Buf<MfLinTerm>
   out
 }
 
+partial fun mfLinMergeSub(xs: &Buf<MfLinTerm>, ys: &Buf<MfLinTerm>): Buf<MfLinTerm> {
+  var out = Buf<MfLinTerm>.withCapacity(xs.len + ys.len)
+  var i = 0u64
+  var j = 0u64
+  while (i < xs.len && j < ys.len) {
+    val a = xs[i].atom
+    val b = ys[j].atom
+    if (a < b) { out.push(xs[i].share()); i = i + 1u64 }
+    else if (b < a) { out.push(MfLinTerm(b, ys[j].coeff.negate())); j = j + 1u64 }
+    else {
+      val s = mfLSub(xs[i].coeff, ys[j].coeff)
+      if (!s.isZero()) { out.push(MfLinTerm(a, s)) }
+      i = i + 1u64
+      j = j + 1u64
+    }
+  }
+  while (i < xs.len) { out.push(xs[i].share()); i = i + 1u64 }
+  while (j < ys.len) { out.push(MfLinTerm(ys[j].atom, ys[j].coeff.negate())); j = j + 1u64 }
+  out
+}
+
 partial fun mfLinAdd(a: &MfLin, b: &MfLin): MfLin =
   MfLin(mfLinMerge(a.terms, b.terms), mfLAdd(a.k, b.k))
+
+partial fun mfLinNeg(a: &MfLin): MfLin {
+  var out = Buf<MfLinTerm>.withCapacity(a.terms.len)
+  for (j in 0u64 until a.terms.len) {
+    out.push(MfLinTerm(a.terms[j].atom, a.terms[j].coeff.negate()))
+  }
+  MfLin(out, a.k.negate())
+}
 
 partial fun mfLinScale(c: &MfLInt, a: &MfLin): MfLin {
   if (c.isZero()) { return mfLinOfInt(mfLZero()) }
   if (c.isOne()) { return a.share() }
-  var out = Buf<MfLinTerm>()
+  if (c.isNegOne()) { return mfLinNeg(a) }
+  var out = Buf<MfLinTerm>.withCapacity(a.terms.len)
   for (j in 0u64 until a.terms.len) {
     out.push(MfLinTerm(a.terms[j].atom, mfLMul(c, a.terms[j].coeff)))
   }
   MfLin(out, mfLMul(c, a.k))
 }
 
-partial fun mfLinSub(a: &MfLin, b: &MfLin): MfLin {
-  val nb = mfLinScale(mfLNegOne(), b)
-  mfLinAdd(a, nb)
-}
+partial fun mfLinSub(a: &MfLin, b: &MfLin): MfLin =
+  MfLin(mfLinMergeSub(a.terms, b.terms), mfLSub(a.k, b.k))
 
 partial fun mfLinAddConst(a: &MfLin, k: &MfLInt): MfLin =
   MfLin(a.terms.share(), mfLAdd(a.k, k))
@@ -77,6 +105,22 @@ partial fun MfLin.coeff(&this, x: U64): MfLInt {
     if (this.terms[j].atom > x) { return mfLZero() }
   }
   mfLZero()
+}
+
+// Returns 0 if any coeff does not fit in U64 (caller should use mfLinGcdCoeffs).
+// Returns 1 if no terms or gcd == 1.
+// Returns g > 1 if exact U64 gcd > 1.
+partial fun mfLinGcdCoeffsU64(a: &MfLin): U64 {
+  var g = 0u64
+  for (j in 0u64 until a.terms.len) {
+    if (a.terms[j].coeff.tag > 1u8) { return 0u64 }
+    var u = g
+    var v = a.terms[j].coeff.lo
+    while (v != 0u64) { val t = u % v; u = v; v = t }
+    g = u
+    if (g == 1u64) { return 1u64 }
+  }
+  if (g == 0u64) 1u64 else g
 }
 
 partial fun mfLinGcdCoeffs(a: &MfLin): MfNat {
@@ -126,9 +170,14 @@ partial fun mfLFactEq(a: &MfLFact, b: &MfLFact): Bool = mfLinEq(a.lin, b.lin)
 
 partial fun mfLFactLe(a: &MfLin, b: &MfLin): MfLFact = MfLFact(mfLinSub(a, b))
 partial fun mfLFactLt(a: &MfLin, b: &MfLin): MfLFact =
-  MfLFact(mfLinAddConst(mfLinSub(a, b), mfLOne()))
-partial fun mfLFactNeg(f: &MfLFact): MfLFact =
-  MfLFact(mfLinAddConst(mfLinScale(mfLNegOne(), f.lin), mfLOne()))
+  MfLFact(MfLin(mfLinMergeSub(a.terms, b.terms), mfLAdd(mfLSub(a.k, b.k), mfLOne())))
+partial fun mfLFactNeg(f: &MfLFact): MfLFact {
+  var out = Buf<MfLinTerm>.withCapacity(f.lin.terms.len)
+  for (j in 0u64 until f.lin.terms.len) {
+    out.push(MfLinTerm(f.lin.terms[j].atom, f.lin.terms[j].coeff.negate()))
+  }
+  MfLFact(MfLin(out, mfLSub(mfLOne(), f.lin.k)))
+}
 partial fun mfLFactTrivial(f: &MfLFact): Bool =
   f.lin.terms.len == 0u64 && !f.lin.k.isPos()
 
@@ -139,14 +188,23 @@ partial fun mfLinIsTrivial(l: &MfLin): Bool = l.terms.len == 0u64 && !l.k.isPos(
 data MfLinSubst(val keys: Buf<U64>, val vals: Buf<MfLin>)
 
 partial fun mfLinSubstApply(sigma: &MfLinSubst, a: &MfLin): MfLin {
+  if (sigma.keys.len == 0u64) { return a.share() }
+  var anyHit = false
+  for (j in 0u64 until a.terms.len) {
+    val x = a.terms[j].atom
+    for (k in 0u64 until sigma.keys.len) {
+      if (sigma.keys[k] == x) { anyHit = true; break }
+    }
+    if (anyHit) { break }
+  }
+  if (!anyHit) { return a.share() }
   var acc = mfLinOfInt(a.k.share())
   for (j in 0u64 until a.terms.len) {
     val x = a.terms[j].atom
-    val c = a.terms[j].coeff.share()
     var found = false
     for (k in 0u64 until sigma.keys.len) {
       if (sigma.keys[k] == x) {
-        val sc = mfLinScale(c, sigma.vals[k])
+        val sc = mfLinScale(a.terms[j].coeff, sigma.vals[k])
         acc = mfLinAdd(acc, sc)
         found = true
         break
@@ -154,7 +212,7 @@ partial fun mfLinSubstApply(sigma: &MfLinSubst, a: &MfLin): MfLin {
     }
     if (!found) {
       var ts = Buf<MfLinTerm>()
-      ts.push(MfLinTerm(x, c))
+      ts.push(a.terms[j].share())
       acc = mfLinAdd(acc, MfLin(ts, mfLZero()))
     }
   }
@@ -359,14 +417,13 @@ partial fun mfDensify(fs: &Buf<MfLFact>): Buf<MfCertFact> {
       }
     }
   }
-  var out = Buf<MfCertFact>()
+  var out = Buf<MfCertFact>.withCapacity(fs.len)
   for (i in 0u64 until fs.len) {
-    var cs = Buf<MfLInt>()
+    var cs = Buf<MfLInt>.withCapacity(n)
     for (k in 0u64 until n) { cs.push(mfLZero()) }
-    val ts = fs[i].lin.terms.share()
-    for (j in 0u64 until ts.len) {
-      val slot = idx.get(ts[j].atom) - 1u64
-      cs[slot] = ts[j].coeff.share()
+    for (j in 0u64 until fs[i].lin.terms.len) {
+      val slot = idx.get(fs[i].lin.terms[j].atom) - 1u64
+      cs[slot] = fs[i].lin.terms[j].coeff.share()
     }
     out.push(MfCertFact(cs, fs[i].lin.k.negate()))
   }
