@@ -187,15 +187,18 @@ partial fun mfCellRel(bs: &mut Buf<Buf<FI>>,c: &MfEnv): FFunc {
   b.release(bs,c,0,p,wl,true)
   b.finish(bs,b"clv$cell$rel",3,255)
 }
-partial fun MfB.chainCells(&mut this,bs: &mut Buf<Buf<FI>>,tb: &MfTables,j: U64,id: FOp,p: FOp,wl: FOp) {
-  if (j >= tb.cells.len) { return }
+// All dispatch comparisons belong to the enclosing drain loop. Only the
+// calls and nested conditionals are collected into the two branch bodies.
+partial fun MfB.chainCells(&mut this,bs: &mut Buf<Buf<FI>>,tb: &MfTables,j: U64,id: FOp,p: FOp,wl: FOp): Buf<FI> {
+  if (j >= tb.cells.len) { return Buf<FI>() }
   val name = mfHRel(mfIdx(tb.heap,tb.cells[j]))
-  if (j+1 == tb.cells.len) { this.call(name,mfArgs(p,wl)); return }
+  val here = mfInst(FI.Direct(Buf<U64>(),name,mfArgs(p,wl)))
+  if (j+1 == tb.cells.len) { return here }
   val hit = this.bin(13,64,id,lword(j.toU128()))
-  val saved = this.begin()
-  this.chainCells(bs,tb,j+1,id,p,wl)
-  val rest = this.collect(saved)
-  this.ite(bs,hit,mfInst(FI.Direct(Buf<U64>(),name,mfArgs(p,wl))),rest)
+  val rest = this.chainCells(bs,tb,j+1,id,p,wl)
+  val yes = mfBody(bs,here)
+  val no = mfBody(bs,rest)
+  mfInst(FI.Ite(hit,yes,no))
 }
 partial fun mfDrain(bs: &mut Buf<Buf<FI>>,tb: &MfTables): FFunc {
   var b = mfBuilder()
@@ -215,7 +218,8 @@ partial fun mfDrain(bs: &mut Buf<Buf<FI>>,tb: &MfTables): FFunc {
   b.ite(bs,nz,pop,Buf<FI>())
   val id = b.ld(cell,16,b"id")
   val p = b.addrOf(cell,32)
-  b.chainCells(bs,tb,0,id,p,wl)
+  val dispatch = b.chainCells(bs,tb,0,id,p,wl)
+  b.code.append(dispatch)
   b.code.push(FI.Hfree(cell))
   b.code.push(FI.Br(b"drain"))
   val inner = b.collect(saved)
