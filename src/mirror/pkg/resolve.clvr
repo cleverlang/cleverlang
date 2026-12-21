@@ -1342,45 +1342,27 @@ partial fun relTo(root: &Buf<String>, target: &String): String {
   for (k in i until ts.len) { ps.push(ts[k].share()) }
   if (ps.len == 0) "." else strJoin(ps,"/")
 }
-partial fun SyntaxArena.signatureType(&this, id: U64, n: &String): Bool {
-  val t = this.types[id].share()
-  when (t) {
-    is TypeExpr.Named -> t.name == n
-    is TypeExpr.Array -> {
-      val len = t.len.share()
-      this.signatureType(t.elem,n) || (len is ArrayLen.Name && len.n == n)
-    }
-    is TypeExpr.App -> {
-      if (t.name == n) { return true }
-      for (i in 0u64 until t.args.len) { if (this.signatureType(t.args[i],n)) { return true } }
-      false
-    }
-    is TypeExpr.IntArg -> false
-    is TypeExpr.Tuple -> {
-      for (i in 0u64 until t.elems.len) { if (this.signatureType(t.elems[i],n)) { return true } }
-      false
-    }
-    is TypeExpr.Optional -> this.signatureType(t.inner,n)
-    is TypeExpr.Fn -> {
-      for (i in 0u64 until t.params.len) { if (this.signatureType(t.params[i].ty,n)) { return true } }
-      this.signatureType(t.ret,n)
-    }
-  }
-}
-partial fun SyntaxArena.signatureHas(&this, d: &Decl, n: &String): Bool {
+partial fun signatureRepr(a: &SyntaxArena, d: &Decl): String {
+  var b = reprBuilder()
   if (d is Decl.Func) {
-    for (i in 0u64 until d.d.params.len) {
-      if (d.d.params[i].name == n || this.signatureType(d.d.params[i].ty,n)) { return true }
-    }
-    val ret = d.d.ret
-    if (ret != null && this.signatureType(ret,n)) { return true }
+    b.begin("[",false)
+    for (i in 0u64 until d.d.params.len) { b.sep(i); b.putParam(a,d.d.params[i],false) }
+    b.close("]")
+    val params = b.render()
+    val ret = d.d.ret ?: return "${params}none"
+    var ty = reprBuilder()
+    ty.some(false)
+    ty.putTypeExpr(a,a.types[ret],true)
+    ty.afterSome(false)
+    return "$params${ty.render()}"
   }
   if (d is Decl.Data) {
-    for (i in 0u64 until d.d.fields.len) {
-      if (d.d.fields[i].name == n || this.signatureType(d.d.fields[i].ty,n)) { return true }
-    }
+    b.begin("[",false)
+    for (i in 0u64 until d.d.fields.len) { b.sep(i); b.putFieldDecl(a,d.d.fields[i],false) }
+    b.close("]")
+    return b.render()
   }
-  false
+  ""
 }
 partial fun PFile.publicAt(&this, p: Pos): Bool = !this.hasMod(p,Modifier.Priv) && !this.hasMod(p,Modifier.Internal)
 partial fun exposedType(files: &Buf<PFile>, a: &SyntaxArena, v: &String, base: &String, root: &String): Exposure? {
@@ -1403,9 +1385,10 @@ partial fun exposedType(files: &Buf<PFile>, a: &SyntaxArena, v: &String, base: &
         if (f.seg.pkg == r) {
           for (j in 0u64 until f.decls.len) {
             val d = a.decls[f.decls[j]].share()
-            if (f.publicAt(d.pos())) {
+            if (f.publicAt(d.pos()) && tys.len > 0 && d.name() != "") {
+              val sig = signatureRepr(a,d)
               for (l in 0u64 until tys.len) {
-                if (a.signatureHas(d,tys[l])) { return Exposure(r,d.name(),tys[l].share()) }
+                if (sig.contains("\"${tys[l]}\"")) { return Exposure(r,d.name(),tys[l].share()) }
               }
             }
           }
