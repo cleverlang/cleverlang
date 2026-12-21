@@ -113,6 +113,7 @@ partial fun MfLower.param(&mut this,c: &MfEnv,p: &MfParam,g: &mut FFunc) {
 partial fun mfLowerFunc(m: &mut FModule,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
   var b = mfLower(m.bodies.share())
   m.bodies = Buf<Buf<FI>>()
+  b.fname = name.share()
   var g = mfFunc(name)
   g.sret = mfIsAgg(c.core.types[f.ret])
   if (g.sret) { g.params.push(b.fresh(mfPtr(),b"sret",false)) }
@@ -148,8 +149,9 @@ partial fun mfLowerFunc(m: &mut FModule,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper
   g.inlineHint = f.isInline || wrapper
   g.hw = f.hw.share()
   val base = m.sites.len
-  if (base > 0) {
-    val xs = mfAll(b.bodies,g.body)
+  for (fn in 0u64 until b.st.thunks.len+1) {
+    if (base == 0) { break }
+    val xs = mfAll(b.bodies,if (fn == 0) g.body else b.st.thunks[fn-1].body)
     for (j in 0u64 until xs.len) {
       val p = xs[j]
       val i = b.bodies[p.id][p.index].share()
@@ -159,6 +161,7 @@ partial fun mfLowerFunc(m: &mut FModule,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper
   m.bodies = b.bodies.share()
   m.sites.append(b.st.sites)
   m.funcs.push(g)
+  m.funcs.append(b.st.thunks)
   Bytes()
 }
 partial fun MfEnv.writeValue(&this,buf: &mut Bytes,off: U64,id: U64,ty: U64) {
@@ -234,6 +237,11 @@ partial fun mfLowerProgram(c: &MfEnv,triple: Bytes,out: &mut FModule): Bytes {
   if (heap) {
     mfHelpers(m,m.sites.len)
     if (abi) { mfAbiFuncs(m) }
+    var lockedClass = false
+    for (j in 0u64 until c.core.program.datas.len) {
+      if (lprefix(c.core.program.datas[j].name,b"Locked$")) { lockedClass = true }
+    }
+    if (lockedClass) { mfTaskHelpers(m) }
     m.datas.push(mfEmptyData())
     for (j in 0u64 until c.lits.len) { m.datas.push(mfLitData(ll2(b"clv$bytes",lnum(j)),c.lits[j])) }
     if (c.heapTb.heap.len != 0) { mfEnumHelpers(m,c) }
