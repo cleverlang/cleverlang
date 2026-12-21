@@ -445,3 +445,46 @@ export partial fun mirrorMatchChecks(): Bool {
   if (check is Ok) { return check.value }
   false
 }
+
+partial fun mirrorComparisonCheck(): Result<Bool,Bytes> {
+  val p = Pos(2u64,3u64)
+  var sx = syntaxArena()
+  val u = sx.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  var fs = Buf<SyntaxField>()
+  fs.push(SyntaxField(p,b"value",u,false,null,false,null))
+  var ds = Buf<SyntaxDecl>()
+  ds.push(SyntaxDecl(0u64,p,b"Item",DeclKind.Data,false,Buf<SyntaxParam>(),null,false,
+    Buf<PosName>(),fs,Buf<SyntaxVariant>(),null,0u64,false,false,DeclExtra.Plain))
+  val a = sx.natLit(p,5u64)
+  val b = sx.natLit(p,6u64)
+  val x = sx.valueCall(p,b"Item",coreOne(a))
+  val y = sx.valueCall(p,b"Item",coreOne(b))
+  val diff = sx.binaryExpr(p,SyntaxBinOp.Ne,x,y)
+  val l = sx.addExpr(SyntaxExpr.ArrayLit(p,corePair(a,a)))
+  val r = sx.addExpr(SyntaxExpr.ArrayLit(p,corePair(a,b)))
+  val less = sx.binaryExpr(p,SyntaxBinOp.Lt,l,r)
+  val equal = sx.binaryExpr(p,SyntaxBinOp.Eq,l,l)
+  val test = sx.binaryExpr(p,SyntaxBinOp.And,diff,equal)
+  var ctx = ElabContext(initSt(ds,Platform(b"linux",b"x86_64")),coreArena(),sx)
+  val h = unitResolveHooks()
+  val e = ctx.elabExpr(h,test,null)?
+  val v = ctx.a.evalClosed(Buf<NamedValue>(),e,h.prims.share())?
+  if (!coreEq(ctx.a.types.renderValue(ctx.a.values,v),b"true")) { return Ok(false) }
+  val lt = ctx.elabExpr(h,less,null)?
+  val block = ctx.a.exprs[lt].share()
+  if (block is Expr.Block) {
+    val testLt = ctx.a.exprs[block.result].share()
+    if (testLt is Expr.Binary) {
+      if (testLt.op != BinOp.Slt || block.stmts.len != 2u64) { return Ok(false) }
+    } else { return Ok(false) }
+  } else { return Ok(false) }
+  // Elab.Eval.execBody catches break in StateT over Except. The assignment
+  // in the breaking iteration rolls back, leaving the initial comparison 0.
+  val order = ctx.a.evalClosed(Buf<NamedValue>(),lt,h.prims.share())?
+  Ok(coreEq(ctx.a.types.renderValue(ctx.a.values,order),b"false"))
+}
+export partial fun mirrorComparisonChecks(): Bool {
+  val check = mirrorComparisonCheck()
+  if (check is Ok) { return check.value }
+  false
+}
