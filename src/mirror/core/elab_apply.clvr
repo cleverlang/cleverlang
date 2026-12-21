@@ -104,7 +104,12 @@ fun missingArgs(n: U64): Buf<CallArg?> {
   for (i in 0u64 until n) { xs.push(null) }
   xs
 }
-partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,sg: &FunSig,
+fun FunDecl.paramDefaults(&this): Buf<U64?> {
+  var ds = Buf<U64?>()
+  for (i in 0u64 until this.params.len) { ds.push(this.params[i].fallback) }
+  ds
+}
+partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,name: &Bytes,defaults: &Buf<U64?>,sg: &FunSig,
     given: &Buf<CallArg?>,temps: Buf<U64>,subst: Buf<NamedTy>): Result<CallSetup,Bytes> {
   var lets = temps
   var out = Buf<CallArg>()
@@ -115,8 +120,8 @@ partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,d: &F
     if (c != null) { out.push(c) }
     else {
       val q = sg.params[k].share()
-      val init = if (k < d.params.len) d.params[k].fallback else null
-      if (init == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"internal error: no default for `",q.name,b"` of `"),d.name,b"`"))) }
+      val init = if (k < defaults.len) defaults[k] else null
+      if (init == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"internal error: no default for `",q.name,b"` of `"),name,b"`"))) }
       val saved = this.s.f.share()
       val scopes = this.a.defaultScope(sg.params,out)
       this.s.f.scopes = scopes
@@ -132,7 +137,7 @@ partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,d: &F
         val next = this.a.types.matchTy(sg.tparams,sigma,q.ty,t)
         if (next == null) {
           val expected = this.a.types.subst(q.ty,sigma)
-          return Err(pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: the default of `",q.name,b"` of `"),d.name,b"` has type "),this.a.types.render(t),b", expected "),this.a.types.render(expected))))
+          return Err(pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: the default of `",q.name,b"` of `"),name,b"` has type "),this.a.types.render(t),b", expected "),this.a.types.render(expected))))
         }
         sigma = next
       }
@@ -141,7 +146,7 @@ partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,d: &F
   }
   Ok(CallSetup(lets,out,sigma))
 }
-partial fun ElabContext.elabWithDefaults(&mut this,h: &ResolveHooks,d: &FunDecl,sg: &FunSig,order: &Buf<U64>,args: &Buf<SyntaxArg>): Result<CallSetup,Bytes> {
+partial fun ElabContext.elabWithDefaults(&mut this,h: &ResolveHooks,name: &Bytes,defaults: &Buf<U64?>,sg: &FunSig,order: &Buf<U64>,args: &Buf<SyntaxArg>): Result<CallSetup,Bytes> {
   var lets = Buf<U64>()
   var given = missingArgs(sg.params.len)
   for (i in 0u64 until order.len) {
@@ -151,10 +156,10 @@ partial fun ElabContext.elabWithDefaults(&mut this,h: &ResolveHooks,d: &FunDecl,
       val e = this.elabExpr(h,args[i].value,Some(prm.ty))?
       given[k] = Some(this.argumentTemp(lets,args[i].pos,e,prm.ty))
     } else {
-      given[k] = Some(this.elabCallArg(h,d.name,prm,args[i])?)
+      given[k] = Some(this.elabCallArg(h,name,prm,args[i])?)
     }
   }
-  this.completeDefaults(h,Pos(0u64,0u64),d,sg,given,lets,Buf<NamedTy>())
+  this.completeDefaults(h,Pos(0u64,0u64),name,defaults,sg,given,lets,Buf<NamedTy>())
 }
 partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,args: &Buf<SyntaxArg>,
     exp: U64?,tas: Buf<U64>?): Result<U64,Bytes> {
@@ -171,7 +176,7 @@ partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDec
   if (tas != null) { return Err(p.errorAt(coreEnclose(b"`",d.name,b"` is not a generic function; it takes no type arguments"))) }
   val order = this.callOrder(p,d,sg.params,args)?
   if (order.len < sg.params.len) {
-    val setup = this.elabWithDefaults(h,d,sg,order,args)?
+    val setup = this.elabWithDefaults(h,d.name,d.paramDefaults(),sg,order,args)?
     val call = this.overlapCall(sg.ret,p,d.name,setup.args.share())
     val ok = this.expect(p,exp,sg.ret)?
     return Ok(this.a.addExpr(Expr.Block(sg.ret,setup.lets.share(),call)))
@@ -183,7 +188,7 @@ partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDec
     r = this.overlapCall(sg.ret,p,d.name,cs)
   } else {
     if (hasBorrow(sg.params)) { return Err(argOrderError(p,d.name)) }
-    val setup = this.elabWithDefaults(h,d,sg,order,args)?
+    val setup = this.elabWithDefaults(h,d.name,d.paramDefaults(),sg,order,args)?
     val call = this.a.addExpr(Expr.Call(sg.ret,p,d.name.share(),setup.args.share()))
     r = this.a.addExpr(Expr.Block(sg.ret,setup.lets.share(),call))
   }
