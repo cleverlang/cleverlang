@@ -1,0 +1,59 @@
+package cleverc
+
+partial fun mirrorTypesCheck(): Bool {
+  var p = typePool()
+  val b = p.intern(tyU8())
+  val w = p.intern(tyU64())
+  val bytes = p.intern(Ty.Buf(b))
+  val opt = p.intern(tyOption(bytes))
+  val r = p.intern(Ty.Record(b"Pair"))
+  for (i in 0u64 until 48u64) { val ignored = p.intern(Ty.Array(w,i)) }
+  if (p.intern(tyOption(bytes)) != opt || !coreEq(p.render(opt),b"Bytes?")) { return false }
+  var fs = payloadField(b"a",b)
+  fs.push(publicField(b"b",opt))
+  var env = Buf<DataDef>()
+  env.push(DataDef(b"Pair",fs,false,Buf<VariantDef>(),null,Buf<Bytes>(),null,0u64))
+  if (p.fieldOffset(env,env[0],1u64) != 8u64 || p.sizeOf(env,r) != 24u64) { return false }
+  if (p.handleOffsets(env,r).len != 0u64 || !p.isHeapRecord(env,r)) { return false }
+  val os = p.resetOffsets(env,r)
+  if (os.len != 1u64 || os[0] != 16u64) { return false }
+  var vs = Buf<Value>()
+  val x = p.zero(env,vs,r)
+  if (!p.hasType(env,vs,x,r) || !coreEq(p.renderValue(vs,x),b"Pair(0, None)")) { return false }
+  val f = pushValue(vs,Value.Float(Width.W32,0x7f800001u128))
+  coreEq(p.renderValue(vs,f),b"f32:0x7fc00000") && Width.W128.sval(Width.W128.maxVal()) == -1i128
+}
+
+partial fun mirrorWalkCheck(): Bool {
+  var a = coreArena()
+  val x = a.u64(42u128)
+  val y = a.u64(3u128)
+  val t = a.exprs[x].typeId()
+  val pos = Pos(1u64,2u64)
+  val c = a.addPlace(Place.Const(t,b"c"))
+  val pl = a.addPlace(Place.Sub(t,pos,c,x,y,true))
+  var args = Buf<CallArg>()
+  args.push(CallArg.Ref(pl))
+  args.push(CallArg.Val(x))
+  val call = a.addExpr(Expr.Call(t,pos,b"f",args))
+  val s = a.addStmt(Stmt.While(pos,y,Some(x),Buf<U64>()))
+  val root = a.addExpr(Expr.Block(t,coreOne(s),call))
+  var ids = Buf<U64>()
+  a.foldExpr(ids,root)
+  if (ids.len != 7u64 || ids[0] != root || ids[1] != y || ids[2] != x ||
+      ids[3] != call || ids[4] != x || ids[5] != y || ids[6] != x) { return false }
+  val cs = a.constRefs(root)
+  val ns = a.literals(root)
+  if (cs.len != 1u64 || !coreEq(cs[0],b"c") || ns.len != 2u64 || ns[0] != 3u128) { return false }
+  var p = coreProgram()
+  p.funcs.push(coreFunc(b"f",Buf<Param>(),t,Some(root)))
+  val fs = p.reachFrom(a,root)
+  if (fs.len != 1u64 || !coreEq(fs[0],b"f")) { return false }
+  var es = Buf<IndexEntry>()
+  es.push(IndexEntry(pos,null,null,b"",b"first",b""))
+  es.push(IndexEntry(pos,null,null,b"",b"last",b""))
+  val rs = indexAt(es,pos)
+  rs.len == 2u64 && coreEq(rs[0].name,b"last")
+}
+
+export partial fun mirrorCoreChecks(): Bool = mirrorTypesCheck() && mirrorWalkCheck()
