@@ -57,3 +57,61 @@ partial fun mirrorWalkCheck(): Bool {
 }
 
 export partial fun mirrorCoreChecks(): Bool = mirrorTypesCheck() && mirrorWalkCheck()
+
+partial fun mirrorElabCheck(): Bool {
+  var a = coreArena()
+  val sx = syntaxArena()
+  var st = initSt(Buf<SyntaxDecl>(),Platform(b"linux",b"x86_64"))
+  st.index = Some(Buf<IndexEntry>())
+  val u = a.types.intern(tyU64())
+  val pos = Pos(3u64,7u64)
+  val first = st.bindLocal(sx,a.types,pos,b"x",u,LocalKind.Var)
+  if (first is Err) { return false }
+  val reserved = st.f.freshName(b"x'1")
+  st.f.pushScope()
+  val second = st.bindLocal(sx,a.types,pos,b"x",u,LocalKind.Val)
+  if (second is Ok) {
+    if (st.f.counter != 2u64 || !coreEq(second.value.uname,b"x'2") || st.warnings.len != 1u64) { return false }
+  } else { return false }
+  val es = st.index.share()!!
+  if (es.len != 2u64 || !coreEq(es[1].kind,b"val")) { return false }
+  val duplicate = st.bindLocal(sx,a.types,pos,b"x",u,LocalKind.Val)
+  if (duplicate is Ok || st.f.counter != 2u64) { return false }
+  st.f.popScope()
+  val parent = st.f.lookupLocal(b"x")
+  if (parent == null) { return false }
+  if (!coreEq(parent.uname,b"x")) { return false }
+  val max = rangeFull(Width.W128)
+  if (canElide(Width.W128,BinOp.AddChecked,max,rangeExact(1u128)) ||
+      canElide(Width.W128,BinOp.MulChecked,max,rangeExact(2u128)) ||
+      !canElide(Width.W128,BinOp.MulChecked,max,rangeExact(1u128))) { return false }
+  val one = a.u64(1u128)
+  val off = a.addExpr(Expr.Var(u,b"x",BorrowMode.Own))
+  val slice = a.types.intern(Ty.Slice(u))
+  val b = a.addPlace(Place.Var(slice,b"b",BorrowMode.RefMut))
+  val l = a.addPlace(Place.Sub(slice,pos,b,off,one,true))
+  val r = a.addPlace(Place.Sub(slice,pos,b,one,one,true))
+  var args = Buf<CallArg>()
+  args.push(CallArg.RefMut(l))
+  args.push(CallArg.Ref(r))
+  val e = st.withOverlapChecks(a,u,pos,b"f",args)
+  val block = a.exprs[e].share()
+  if (block is Expr.Block) {
+    if (block.stmts.len != 4u64 || st.f.counter != 3u64) { return false }
+    val bind = a.stmts[block.stmts[0]].share()
+    if (bind is Stmt.Let) { if (!coreEq(bind.name,b"tmp'3")) { return false } }
+    else { return false }
+    for (i in 1u64 until 4u64) {
+      val s = a.stmts[block.stmts[i]].share()
+      if (s is Stmt.Expr) {
+        val v = a.exprs[s.e].share()
+        if (v is Expr.SliceOp) {
+          if (i == 3u64) { return v.op.share() is SliceOp.Disjoint && v.args.len == 4u64 }
+          if (!(v.op.share() is SliceOp.Len)) { return false }
+        } else { return false }
+      } else { return false }
+    }
+  }
+  false
+}
+export partial fun mirrorElabChecks(): Bool = mirrorElabCheck()
