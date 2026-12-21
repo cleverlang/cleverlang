@@ -120,10 +120,18 @@ partial fun MfLower.whileLoop(&mut this,c: &MfEnv,s: &MfStmt) {
     this.finishLoop(saved,exit,lp)
   }
 }
-partial fun MfLower.stmt(&mut this,c: &MfEnv,s: &MfStmt) {
+partial fun MfLower.stmt(&mut this,c: &MfEnv,id: U64,s: &MfStmt) {
+  val poison = this.poison.share()
+  if (this.cowOn) {
+    var k = mfCowEmpty()
+    c.cowS(k,s)
+    this.cowScope(k)
+  }
   val info = c.core.stmtText(s)
   val line = this.openLine(c,MfOption(false,0),info.pos)
   val saved = this.atSite(info.pos,info.text.share())
+  val oldLens = this.stableLens.share()
+  if (c.opts.assumes && ((s is MfStmt.ForRange) || (s is MfStmt.While))) { this.stableBounds(c,id,true) }
   if (s is MfStmt.Let) {
     val t = c.core.types[s.ty].share()
     if (t is MfTy.Unit) {
@@ -155,7 +163,16 @@ partial fun MfLower.stmt(&mut this,c: &MfEnv,s: &MfStmt) {
     val loc = this.placeLoc(c,s.place,true)
     val ty = mfPlaceTy(c.core.places[s.place])
     val t = c.core.types[ty].share()
-    if (t is MfTy.Unit) { this.effect(c,s.value) }
+    val cp = c.core.selfCopy(s.place,s.value)
+    if (cp.ok && loc is MfLoc.Mem) {
+      var vals = Buf<FOp>()
+      for (j in 0u64 until cp.news.len) { vals.push(this.scalar(c,cp.news[j].id)) }
+      for (j in 0u64 until cp.news.len) {
+        val q = cp.news[j]
+        val ft = c.core.types[c.ty(q.id)].share()
+        if (!(ft is MfTy.Unit)) { this.storeTy(ft,mfOffset(loc.a,c.layout[ty].offsets[q.index]),vals[j]) }
+      }
+    } else if (t is MfTy.Unit) { this.effect(c,s.value) }
     else if (loc is MfLoc.Slot) {
       val v = this.value(c,s.value)
       this.emit(FI.Mov(loc.id,v))
@@ -186,12 +203,14 @@ partial fun MfLower.stmt(&mut this,c: &MfEnv,s: &MfStmt) {
       this.emit(FI.Br(label))
     }
   }
+  this.stableLens = oldLens
   this.st.here = saved
   this.closeLine(line)
+  this.cowLet(c,s,poison)
 }
 partial fun MfLower.stmts(&mut this,c: &MfEnv,ss: &Buf<U64>) {
   for (j in 0u64 until ss.len) {
     if (this.error.len != 0) { return }
-    this.stmt(c,c.core.stmts[ss[j]])
+    this.stmt(c,ss[j],c.core.stmts[ss[j]])
   }
 }

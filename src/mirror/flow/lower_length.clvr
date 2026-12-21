@@ -1,0 +1,114 @@
+package cleverc
+
+import self.flow.*
+
+data MfLenScan(val places: Buf<U64>,val changed: Buf<Bytes>,val binds: Buf<Bytes>,val raw: Bool)
+partial fun MfCore.bufRoot(&this,id: U64): U64 {
+  val p = this.places[id].share()
+  if (p is MfPlace.Index) { return this.bufRoot(p.base) }
+  if (p is MfPlace.Field) { return this.bufRoot(p.base) }
+  if (p is MfPlace.Sub) { return this.bufRoot(p.base) }
+  if (p is MfPlace.Records) { return this.bufRoot(p.base) }
+  if (p is MfPlace.VariantField) { return this.bufRoot(p.base) }
+  id
+}
+partial fun MfLenScan.place(&mut this,c: &MfCore,id: U64,change: Bool) {
+  this.places.push(id)
+  val p = c.places[id].share()
+  if (change && p is MfPlace.Var) { this.changed.push(p.name.share()) }
+}
+partial fun MfLenScan.stmts(&mut this,c: &MfCore,ss: &Buf<U64>) {
+  for (j in 0u64 until ss.len) {
+    val s = c.stmts[ss[j]].share()
+    if (s is MfStmt.Assign) { this.place(c,s.place,true) }
+    if (s is MfStmt.Let) { this.binds.push(s.name.share()) }
+    if (s is MfStmt.LetTuple) {
+      for (q in 0u64 until s.names.len) { if (s.names[q].name.present) { this.binds.push(s.names[q].name.text.share()) } }
+    }
+    if (s is MfStmt.ForRange) { this.binds.push(s.variable.share()); this.stmts(c,s.body) }
+    if (s is MfStmt.ForChunks) {
+      for (q in 0u64 until s.srcs.len) {
+        val b = s.srcs[q].share()
+        if (b is MfChunkBind.Mk) { this.places.push(b.src); this.binds.push(b.name.share()) }
+      }
+      this.binds.push(s.idx.share())
+      this.stmts(c,s.body)
+    }
+    if (s is MfStmt.While) { this.stmts(c,s.body) }
+  }
+}
+partial fun MfLenScan.expr(&mut this,c: &MfCore,id: U64) {
+  val e = c.exprs[id].share()
+  if (e is MfExpr.SliceOp) {
+    this.raw = this.raw || mfRaw(e.op)
+    for (q in 0u64 until e.places.len) {
+      val j = e.places.len-1-q
+      this.place(c,e.places[j],j == 0 && mfLenOp(e.op))
+    }
+  }
+  if (e is MfExpr.OfPlace) { this.places.push(e.p) }
+  if (e is MfExpr.Call) {
+    for (q in 0u64 until e.args.len) {
+      val a = e.args[q]
+      if (a is MfCallArg.Ref) { this.place(c,a.p,false) }
+      if (a is MfCallArg.RefMut) { this.place(c,a.p,true) }
+    }
+  }
+  if (e is MfExpr.Block) { this.stmts(c,e.stmts) }
+}
+partial fun MfCore.parBody(&this,ss: &Buf<U64>): Bool {
+  if (ss.len == 1) {
+    val s = this.stmts[ss[0]].share()
+    if (s is MfStmt.Expr) {
+      val e = this.exprs[s.e].share()
+      if (e is MfExpr.Call) { return lcontains(e.callee,b"$$par") }
+    }
+  }
+  false
+}
+partial fun MfLower.stableBounds(&mut this,c: &MfEnv,id: U64,statement: Bool) {
+  var sc = MfLenScan(Buf<U64>(),Buf<Bytes>(),Buf<Bytes>(),false)
+  var es = Buf<U64>()
+  if (statement) {
+    val s = c.core.stmts[id].share()
+    if (s is MfStmt.ForRange && c.core.parBody(s.body)) { return }
+    if (s is MfStmt.While && c.core.parBody(s.body)) { return }
+    sc.stmts(c.core,mfOne(id))
+    c.core.walkStmt(id,es)
+  } else { c.core.walkExpr(id,es) }
+  for (j in 0u64 until es.len) { sc.expr(c.core,es[j]) }
+  if (sc.raw) { return }
+  for (j in 0u64 until sc.places.len) {
+    val root = c.core.bufRoot(sc.places[sc.places.len-1-j])
+    val p = c.core.places[root].share()
+    if (p is MfPlace.Var && c.core.types[p.ty].share() is MfTy.Buf && !mfNamed(sc.changed,p.name) &&
+        !mfNamed(sc.binds,p.name) && this.stableLens.names.find(p.name) == 0) {
+      val d = this.st.vars.names.find(p.name)
+      if (d != 0 && this.st.vars.values[d-1].share() is MfBinding.Mem) {
+        val lab = this.label(b"ghost$len")
+        val old = this.st.ghost
+        val saved = this.begin()
+        this.st.ghost = true
+        val view = this.slicePlace(c,root,false)
+        this.st.ghost = old
+        val code = this.collect(saved,false)
+        this.emit(FI.Block(lab,code))
+        this.stableLens.put(p.name,view.len)
+      }
+    }
+  }
+}
+partial fun MfLower.assumeStableLen(&mut this,c: &MfEnv,id: U64,len: FOp) {
+  val p = c.core.places[id].share()
+  if (p is MfPlace.Var && c.opts.assumes) {
+    val bound = this.stableLens.getOp(p.name)
+    if (bound.w == 255 || leq(bound,len)) { return }
+    val lab = this.label(b"ghost$len")
+    val saved = this.begin()
+    val d = this.fresh(mfBv(1),b"samelen",false)
+    this.emit(FI.Bin(d,13,64,len,bound))
+    this.emit(FI.Assume(lloc(d),ll3(b"ghost: `",p.name,b".len` unchanged in the loop")))
+    val code = this.collect(saved,false)
+    this.emit(FI.Block(lab,code))
+  }
+}

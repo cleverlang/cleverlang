@@ -61,7 +61,7 @@ partial fun MfLower.dropFill(&mut this,c: &MfEnv,ty: U64,v: MfElem) {
   if (v.agg) { this.slots(c,v.tmp,ty,1) }
   else { this.dropHandle(c,ty,v.v) }
 }
-partial fun MfLower.bufResize(&mut this,c: &MfEnv,p: U64,args: &Buf<U64>,truncate: Bool) {
+partial fun MfLower.bufResize(&mut this,c: &MfEnv,p: U64,args: &Buf<U64>,truncate: Bool,uninit: Bool) {
   val bt = mfPlaceTy(c.core.places[p])
   val ty = c.elem(p)
   val k = this.stableValue(c,args[0])
@@ -83,7 +83,9 @@ partial fun MfLower.bufResize(&mut this,c: &MfEnv,p: U64,args: &Buf<U64>,truncat
   val big = this.reserveH(c,bt,h,k)
   this.emit(FI.Store(64,cell,big))
   val t = c.core.types[ty].share()
-  if (c.flatEsz(bt) == 1 && !(t is MfTy.Bool) && !f.agg) {
+  if (uninit && c.opts.assumes && !c.layout[ty].holdsHeap) {
+    // The caller initializes the newly exposed elements.
+  } else if (c.flatEsz(bt) == 1 && !(t is MfTy.Bool) && !f.agg) {
     val cnt = this.bin(1,64,k,len,b"cnt")
     val ptr = this.materialize(FAddr(big,len,1,32))
     this.emit(FI.FillBytes(mfAddr(ptr,0),f.v,cnt))
@@ -123,13 +125,26 @@ partial fun MfLower.bufSwap(&mut this,c: &MfEnv,ps: &Buf<U64>,args: &Buf<U64>) {
   val cq = if (ps.len == 1) cp else this.bufCell(c,ps[1])
   val hp = this.cellHandle(cp)
   val lp = this.lenOf(hp)
-  if (args.len == 0) { this.uniqueH(c,bt,cp,hp,lp,n); return }
+  this.assumeStableLen(c,p,lp)
+  val pk = c.core.cowChainP(p)
+  if (args.len == 0) {
+    if (!this.cowKnown(pk)) { this.uniqueH(c,bt,cp,hp,lp,n) }
+    this.cowAdd(pk)
+    return
+  }
   val hq = if (ps.len == 1) hp else this.cellHandle(cq)
   val lq = if (ps.len == 1) lp else this.lenOf(hq)
+  if (ps.len == 2) { this.assumeStableLen(c,ps[1],lq) }
   this.check(18,64,iv,lp,b"oob",2)
   this.check(18,64,jv,lq,b"oob",2)
-  val x = this.uniqueH(c,bt,cp,hp,lp,n)
-  val y = if (ps.len == 1) x else this.uniqueH(c,bt,cq,hq,lq,n)
+  val x = if (this.cowKnown(pk)) hp else this.uniqueH(c,bt,cp,hp,lp,n)
+  this.cowAdd(pk)
+  var y = x
+  if (ps.len == 2) {
+    val qk = c.core.cowChainP(ps[1])
+    y = if (this.cowKnown(qk)) hq else this.uniqueH(c,bt,cq,hq,lq,n)
+    this.cowAdd(qk)
+  }
   if (n == 0) { return }
   val a = FAddr(x,iv,n,32)
   val b = FAddr(y,jv,n,32)
@@ -184,6 +199,7 @@ partial fun MfLower.bufOp(&mut this,c: &MfEnv,ty: U64,op: &MfSliceOp,ps: &Buf<U6
     if (op is MfSliceOp.BufPushInt) { this.emit(FI.Store(op.w,FAddr(dst,len,1,32),v.v)) }
     else { this.putElem(c,bt,et,dst,len,v) }
     this.emit(FI.Store(64,mfAddr(dst,8),next))
+    this.cowAdd(c.core.cowChainP(p))
   } else if (op is MfSliceOp.BufAppend) {
     val s = this.slicePlace(c,ps[1],false)
     val ptr = this.materialize(s.addr)
@@ -203,7 +219,7 @@ partial fun MfLower.bufOp(&mut this,c: &MfEnv,ty: U64,op: &MfSliceOp,ps: &Buf<U6
     this.endGuard(saved,some)
   } else if (op is MfSliceOp.BufSwap) { this.bufSwap(c,ps,args) }
   else if (op is MfSliceOp.BufResize || op is MfSliceOp.BufResizeUninit || op is MfSliceOp.BufTruncate) {
-    this.bufResize(c,p,args,op is MfSliceOp.BufTruncate)
+    this.bufResize(c,p,args,op is MfSliceOp.BufTruncate,op is MfSliceOp.BufResizeUninit)
   } else { return this.fail(b"malformed Buf operation") }
   mfAbsent()
 }
