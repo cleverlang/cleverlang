@@ -1,0 +1,191 @@
+package cleverc
+
+// Lean's structural expression equality, including positions and repeated edges.
+// A shared arena ID suffices for equality but is not necessary.
+partial fun CoreArena.sameMaybeExpr(&this,a: U64?,b: U64?): Bool {
+  if (a == null) { return b == null }
+  if (b == null) { return false }
+  this.sameExpr(a,b)
+}
+
+partial fun CoreArena.sameExpr(&this,i: U64,j: U64): Bool {
+  if (i == j) { return true }
+  val a = this.exprs[i].share()
+  val b = this.exprs[j].share()
+  when (a) {
+    is Expr.Lit -> if (b is Expr.Lit) a.ty == b.ty && a.value == b.value else false
+    is Expr.BoolLit -> if (b is Expr.BoolLit) a.ty == b.ty && a.value == b.value else false
+    is Expr.Unit -> if (b is Expr.Unit) a.ty == b.ty else false
+    is Expr.Var -> if (b is Expr.Var) a.ty == b.ty && coreEq(a.name,b.name) && a.mode == b.mode else false
+    is Expr.Const -> if (b is Expr.Const) a.ty == b.ty && coreEq(a.name,b.name) else false
+    is Expr.Unary -> if (b is Expr.Unary) a.ty == b.ty && a.op == b.op && this.sameExpr(a.arg,b.arg) else false
+    is Expr.Binary -> if (b is Expr.Binary) a.ty == b.ty && a.pos == b.pos && a.op == b.op && this.sameExpr(a.lhs,b.lhs) && this.sameExpr(a.rhs,b.rhs) else false
+    is Expr.Cast -> if (b is Expr.Cast) a.ty == b.ty && a.kind == b.kind && this.sameExpr(a.arg,b.arg) else false
+    is Expr.Intrinsic -> if (b is Expr.Intrinsic) a.ty == b.ty && a.op == b.op && this.sameExprList(a.args,b.args) else false
+    is Expr.Call -> if (b is Expr.Call) a.ty == b.ty && a.pos == b.pos && coreEq(a.callee,b.callee) && this.sameCallArgList(a.args,b.args) else false
+    is Expr.Field -> if (b is Expr.Field) a.ty == b.ty && this.sameExpr(a.recv,b.recv) && coreEq(a.record,b.record) && coreEq(a.name,b.name) && a.index == b.index else false
+    is Expr.Index -> if (b is Expr.Index) a.ty == b.ty && a.pos == b.pos && this.sameExpr(a.arr,b.arr) && this.sameExpr(a.idx,b.idx) && a.checked == b.checked else false
+    is Expr.Record -> if (b is Expr.Record) a.ty == b.ty && coreEq(a.name,b.name) && this.sameExprList(a.fields,b.fields) else false
+    is Expr.ArrayLit -> if (b is Expr.ArrayLit) a.ty == b.ty && this.sameExprList(a.elems,b.elems) else false
+    is Expr.ArrayRepeat -> if (b is Expr.ArrayRepeat) a.ty == b.ty && this.sameExpr(a.elem,b.elem) && a.count == b.count else false
+    is Expr.Ite -> if (b is Expr.Ite) a.ty == b.ty && this.sameExpr(a.cond,b.cond) && this.sameExpr(a.thenE,b.thenE) && this.sameExpr(a.elseE,b.elseE) else false
+    is Expr.Block -> if (b is Expr.Block) a.ty == b.ty && this.sameStmtList(a.stmts,b.stmts) && this.sameExpr(a.result,b.result) else false
+    is Expr.Unreachable -> if (b is Expr.Unreachable) a.ty == b.ty else false
+    is Expr.Prim -> if (b is Expr.Prim) a.ty == b.ty && a.p == b.p && this.sameExprList(a.args,b.args) else false
+    is Expr.Tuple -> if (b is Expr.Tuple) a.ty == b.ty && this.sameExprList(a.elems,b.elems) else false
+    is Expr.OfPlace -> if (b is Expr.OfPlace) a.ty == b.ty && this.samePlace(a.p,b.p) else false
+    is Expr.SliceOp -> if (b is Expr.SliceOp) a.ty == b.ty && a.pos == b.pos && this.sameSliceOp(a.op,b.op) && this.samePlaceList(a.places,b.places) && this.sameExprList(a.args,b.args) && a.checked == b.checked else false
+    is Expr.Construct -> if (b is Expr.Construct) a.ty == b.ty && a.variant == b.variant && this.sameExprList(a.args,b.args) else false
+    is Expr.Cases -> if (b is Expr.Cases) a.ty == b.ty && a.scrut == b.scrut && this.sameCaseArmList(a.arms,b.arms) && this.sameMaybeExpr(a.fallback,b.fallback) else false
+    is Expr.VariantField -> if (b is Expr.VariantField) a.ty == b.ty && this.sameExpr(a.e,b.e) && a.variant == b.variant && a.field == b.field else false
+    is Expr.UnwrapFail -> if (b is Expr.UnwrapFail) a.ty == b.ty && a.pos == b.pos else false
+  }
+}
+
+partial fun CoreArena.samePlace(&this,i: U64,j: U64): Bool {
+  if (i == j) { return true }
+  val a = this.places[i].share()
+  val b = this.places[j].share()
+  when (a) {
+    is Place.Var -> if (b is Place.Var) a.ty == b.ty && coreEq(a.name,b.name) && a.mode == b.mode else false
+    is Place.Const -> if (b is Place.Const) a.ty == b.ty && coreEq(a.name,b.name) else false
+    is Place.Index -> if (b is Place.Index) a.ty == b.ty && a.pos == b.pos && this.samePlace(a.base,b.base) && this.sameExpr(a.idx,b.idx) && a.checked == b.checked else false
+    is Place.Field -> if (b is Place.Field) a.ty == b.ty && this.samePlace(a.base,b.base) && coreEq(a.record,b.record) && coreEq(a.name,b.name) && a.index == b.index else false
+    is Place.Sub -> if (b is Place.Sub) a.ty == b.ty && a.pos == b.pos && this.samePlace(a.base,b.base) && this.sameExpr(a.off,b.off) && this.sameExpr(a.n,b.n) && a.checked == b.checked else false
+    is Place.Records -> if (b is Place.Records) a.ty == b.ty && a.pos == b.pos && this.samePlace(a.base,b.base) && this.sameExpr(a.off,b.off) && this.sameExpr(a.n,b.n) && a.checked == b.checked else false
+    is Place.VariantField -> if (b is Place.VariantField) a.ty == b.ty && this.samePlace(a.base,b.base) && a.variant == b.variant && a.field == b.field else false
+  }
+}
+
+partial fun CoreArena.sameStmt(&this,i: U64,j: U64): Bool {
+  if (i == j) { return true }
+  val a = this.stmts[i].share()
+  val b = this.stmts[j].share()
+  when (a) {
+    is Stmt.Let -> if (b is Stmt.Let) a.pos == b.pos && coreEq(a.name,b.name) && a.ty == b.ty && a.mutable == b.mutable && this.sameExpr(a.init,b.init) else false
+    is Stmt.Assign -> if (b is Stmt.Assign) a.pos == b.pos && this.samePlace(a.place,b.place) && this.sameExpr(a.value,b.value) else false
+    is Stmt.ForRange -> if (b is Stmt.ForRange) a.pos == b.pos && coreEq(a.varName,b.varName) && a.w == b.w && this.sameExpr(a.lo,b.lo) && this.sameExpr(a.hi,b.hi) && this.sameStmtList(a.body,b.body) else false
+    is Stmt.Ret -> if (b is Stmt.Ret) a.pos == b.pos && this.sameExpr(a.value,b.value) else false
+    is Stmt.Expr -> if (b is Stmt.Expr) a.pos == b.pos && this.sameExpr(a.e,b.e) else false
+    is Stmt.LetTuple -> if (b is Stmt.LetTuple) a.pos == b.pos && this.sameTupleBindList(a.names,b.names) && this.sameExpr(a.init,b.init) else false
+    is Stmt.ForChunks -> if (b is Stmt.ForChunks) a.pos == b.pos && a.parMode == b.parMode && coreEq(a.idx,b.idx) && this.sameChunkBindList(a.srcs,b.srcs) && this.sameStmtList(a.body,b.body) else false
+    is Stmt.While -> if (b is Stmt.While) a.pos == b.pos && this.sameExpr(a.cond,b.cond) && this.sameMaybeExpr(a.measure,b.measure) && this.sameStmtList(a.body,b.body) else false
+    is Stmt.Brk -> if (b is Stmt.Brk) a.pos == b.pos else false
+  }
+}
+
+partial fun CoreArena.sameCallArg(&this,a: CallArg,b: CallArg): Bool {
+  when (a) {
+    is CallArg.Val -> if (b is CallArg.Val) this.sameExpr(a.e,b.e) else false
+    is CallArg.Ref -> if (b is CallArg.Ref) this.samePlace(a.p,b.p) else false
+    is CallArg.RefMut -> if (b is CallArg.RefMut) this.samePlace(a.p,b.p) else false
+    is CallArg.RefTemp -> if (b is CallArg.RefTemp) this.sameExpr(a.e,b.e) else false
+  }
+}
+
+partial fun CoreArena.sameSliceOp(&this,a: &SliceOp,b: &SliceOp): Bool {
+  when (a) {
+    is SliceOp.Len -> b is SliceOp.Len
+    is SliceOp.Load -> if (b is SliceOp.Load) a.w == b.w && a.bigEndian == b.bigEndian else false
+    is SliceOp.Store -> if (b is SliceOp.Store) a.w == b.w && a.bigEndian == b.bigEndian else false
+    is SliceOp.CopyFrom -> b is SliceOp.CopyFrom
+    is SliceOp.Fill -> b is SliceOp.Fill
+    is SliceOp.Vload -> if (b is SliceOp.Vload) a.lane == b.lane && a.n == b.n && a.bigEndian == b.bigEndian && a.elems == b.elems else false
+    is SliceOp.Vstore -> if (b is SliceOp.Vstore) a.lane == b.lane && a.n == b.n && a.bigEndian == b.bigEndian && a.elems == b.elems else false
+    is SliceOp.Disjoint -> b is SliceOp.Disjoint
+    is SliceOp.BufNew -> b is SliceOp.BufNew
+    is SliceOp.BufWithCap -> b is SliceOp.BufWithCap
+    is SliceOp.BufZeros -> b is SliceOp.BufZeros
+    is SliceOp.BufLit -> if (b is SliceOp.BufLit) this.sameNatList(a.bytes,b.bytes) else false
+    is SliceOp.BufShare -> b is SliceOp.BufShare
+    is SliceOp.BufPush -> b is SliceOp.BufPush
+    is SliceOp.BufPushInt -> if (b is SliceOp.BufPushInt) a.w == b.w && a.bigEndian == b.bigEndian else false
+    is SliceOp.BufAppend -> b is SliceOp.BufAppend
+    is SliceOp.BufResize -> b is SliceOp.BufResize
+    is SliceOp.BufResizeUninit -> b is SliceOp.BufResizeUninit
+    is SliceOp.BufTruncate -> b is SliceOp.BufTruncate
+    is SliceOp.BufSwap -> b is SliceOp.BufSwap
+    is SliceOp.BufOfSlice -> b is SliceOp.BufOfSlice
+    is SliceOp.PlainTy -> if (b is SliceOp.PlainTy) a.ty == b.ty else false
+    is SliceOp.WordTy -> if (b is SliceOp.WordTy) a.ty == b.ty else false
+    is SliceOp.RawAlloc -> b is SliceOp.RawAlloc
+    is SliceOp.RawFree -> b is SliceOp.RawFree
+    is SliceOp.RawLoad -> b is SliceOp.RawLoad
+    is SliceOp.RawStore -> b is SliceOp.RawStore
+    is SliceOp.RawOffset -> b is SliceOp.RawOffset
+    is SliceOp.Atomic -> if (b is SliceOp.Atomic) a.op == b.op else false
+    is SliceOp.Arena -> b is SliceOp.Arena
+  }
+}
+partial fun CoreArena.sameExprList(&this,a: &Buf<U64>,b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i]
+    val y = b[i]
+    if (!(this.sameExpr(x,y))) { return false }
+  }
+  true
+}
+partial fun CoreArena.samePlaceList(&this,a: &Buf<U64>,b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i]
+    val y = b[i]
+    if (!(this.samePlace(x,y))) { return false }
+  }
+  true
+}
+partial fun CoreArena.sameStmtList(&this,a: &Buf<U64>,b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i]
+    val y = b[i]
+    if (!(this.sameStmt(x,y))) { return false }
+  }
+  true
+}
+partial fun CoreArena.sameNatList(&this,a: &Buf<U64>,b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i]
+    val y = b[i]
+    if (!(x == y)) { return false }
+  }
+  true
+}
+partial fun CoreArena.sameCallArgList(&this,a: &Buf<CallArg>,b: &Buf<CallArg>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i]
+    val y = b[i]
+    if (!(this.sameCallArg(x,y))) { return false }
+  }
+  true
+}
+partial fun CoreArena.sameCaseArmList(&this,a: &Buf<CaseArm>,b: &Buf<CaseArm>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i].share()
+    val y = b[i].share()
+    if (!(this.sameNatList(x.variants,y.variants) && this.sameExpr(x.body,y.body))) { return false }
+  }
+  true
+}
+partial fun CoreArena.sameChunkBindList(&this,a: &Buf<ChunkBind>,b: &Buf<ChunkBind>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i].share()
+    val y = b[i].share()
+    if (!(coreEq(x.name,y.name) && this.samePlace(x.src,y.src) && x.elem == y.elem && x.n == y.n && x.mode == y.mode)) { return false }
+  }
+  true
+}
+partial fun CoreArena.sameTupleBindList(&this,a: &Buf<TupleBind>,b: &Buf<TupleBind>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    val x = a[i].share()
+    val y = b[i].share()
+    if (!(sameOptName(x.name.share(),y.name.share()) && x.ty == y.ty)) { return false }
+  }
+  true
+}
