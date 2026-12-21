@@ -1,0 +1,215 @@
+package cleverc
+
+// Elab.lean 7651–7805. Keep the two byte paths distinct, including the overlapping tail load.
+fun SyntaxArena.binaryExpr(&mut this,p: Pos,op: SyntaxBinOp,l: U64,r: U64): U64 =
+  this.addExpr(SyntaxExpr.Binary(p,op,l,r))
+fun SyntaxArena.wordLoad(&mut this,p: Pos,x: U64,off: U64,le: Bool): U64 {
+  val args = this.valueArgs(p,coreOne(off))
+  this.addExpr(SyntaxExpr.MethodCall(p,x,if (le) b"loadLe64$" else b"loadBe64$",args))
+}
+fun SyntaxArena.wordTest(&mut this,p: Pos,x: U64,y: U64,off: U64,op: SyntaxBinOp): U64 {
+  val a = this.wordLoad(p,x,off,true)
+  val b = this.wordLoad(p,y,off,true)
+  this.binaryExpr(p,op,a,b)
+}
+fun SyntaxArena.conditional(&mut this,p: Pos,cond: U64,body: Buf<U64>,other: U64?): U64 {
+  val t = this.addExpr(SyntaxExpr.Block(p,body))
+  this.addExpr(SyntaxExpr.IfE(p,cond,t,other))
+}
+fun SyntaxArena.conditionalStmt(&mut this,p: Pos,cond: U64,body: Buf<U64>): U64 {
+  val e = this.conditional(p,cond,body,null)
+  this.addStmt(SyntaxStmt.Expr(p,e))
+}
+fun SyntaxArena.bufEquality(&mut this,p: Pos,ss: Buf<U64>,x: U64,y: U64,la: U64,lb: U64,ne: Bool,word: Bool): U64 {
+  var body = ss
+  val r = this.ident(p,b"cmp$r")
+  val lengthEq = this.binaryExpr(p,SyntaxBinOp.Eq,la,lb)
+  body.push(this.addStmt(SyntaxStmt.VarDecl(p,b"cmp$r",null,lengthEq)))
+  val i = this.ident(p,b"cmp$i")
+  val a = this.addExpr(SyntaxExpr.Index(p,x,i))
+  val b = this.addExpr(SyntaxExpr.Index(p,y,i))
+  val diff = this.binaryExpr(p,SyntaxBinOp.Ne,a,b)
+  val no = this.addExpr(SyntaxExpr.BoolLit(p,false))
+  val mismatch = this.setAndBreak(p,b"cmp$r",diff,no)
+  val loop = this.countLoop(p,b"cmp$i",la,coreOne(mismatch))
+  var check = this.conditional(p,r,coreOne(loop),null)
+  if (word) {
+    val eight = this.natLit(p,8u64)
+    val w = this.ident(p,b"cmp$w")
+    val off = this.binaryExpr(p,SyntaxBinOp.Mul,w,eight)
+    val tail = this.binaryExpr(p,SyntaxBinOp.Sub,la,eight)
+    val enough = this.binaryExpr(p,SyntaxBinOp.Ge,la,eight)
+    val cond = this.binaryExpr(p,SyntaxBinOp.And,r,enough)
+    val limit = this.binaryExpr(p,SyntaxBinOp.Div,la,eight)
+    val neq = this.wordTest(p,x,y,off,SyntaxBinOp.Ne)
+    val exit = this.setAndBreak(p,b"cmp$r",neq,no)
+    val words = this.countLoop(p,b"cmp$w",limit,coreOne(exit))
+    val last = this.wordTest(p,x,y,tail,SyntaxBinOp.Eq)
+    val result = this.binaryExpr(p,SyntaxBinOp.And,r,last)
+    val assign = this.assignName(p,b"cmp$r",result)
+    check = this.conditional(p,cond,corePair(words,assign),Some(check))
+  }
+  body.push(this.addStmt(SyntaxStmt.Expr(p,check)))
+  body.push(this.addStmt(SyntaxStmt.Expr(p,r)))
+  val e = this.addExpr(SyntaxExpr.Block(p,body))
+  if (ne) { return this.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Not,e)) }
+  e
+}
+fun SyntaxArena.wordLoop(&mut this,p: Pos,n: U64,a: U64,b: U64,start: U64): U64 {
+  val eight = this.natLit(p,8u64)
+  val k = this.ident(p,b"cmp$k")
+  val off = this.binaryExpr(p,SyntaxBinOp.Mul,eight,k)
+  val x = this.wordLoad(p,a,off,false)
+  val y = this.wordLoad(p,b,off,false)
+  var ss = Buf<U64>()
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"cmp$x",null,x)))
+  ss.push(this.addStmt(SyntaxStmt.ValDecl(p,b"cmp$y",null,y)))
+  val l = this.ident(p,b"cmp$x")
+  val r = this.ident(p,b"cmp$y")
+  val diff = this.binaryExpr(p,SyntaxBinOp.Ne,l,r)
+  val sign = this.orderSign(p,l,r)
+  ss.push(this.setAndBreak(p,b"cmp$r",diff,sign))
+  val next = this.binaryExpr(p,SyntaxBinOp.Add,start,eight)
+  ss.push(this.assignName(p,b"cmp$s",next))
+  val end = this.binaryExpr(p,SyntaxBinOp.Div,n,eight)
+  this.countLoop(p,b"cmp$k",end,ss)
+}
+fun SyntaxArena.bufOrdering(&mut this,p: Pos,ss: Buf<U64>,a: U64,b: U64,la: U64,lb: U64,op: SyntaxBinOp?,bytes: Bool): U64 {
+  var body = ss
+  val start = this.ident(p,b"cmp$s")
+  val r = this.ident(p,b"cmp$r")
+  val n = this.ident(p,b"cmp$n")
+  val u = this.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  val int = this.addType(SyntaxTypeExpr.Named(p,b"I32"))
+  val zero = this.natLit(p,0u64)
+  val eq = this.int32(p,0u64)
+  val one = this.int32(p,1u64)
+  val neg = this.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Neg,one))
+  val same = this.binaryExpr(p,SyntaxBinOp.Eq,r,eq)
+  val shorter = this.binaryExpr(p,SyntaxBinOp.Lt,la,lb)
+  val limit = this.addExpr(SyntaxExpr.IfE(p,shorter,la,Some(lb)))
+  if (bytes) { body.push(this.addStmt(SyntaxStmt.VarDecl(p,b"cmp$s",Some(u),zero))) }
+  body.push(this.addStmt(SyntaxStmt.ValDecl(p,b"cmp$n",null,limit)))
+  body.push(this.addStmt(SyntaxStmt.VarDecl(p,b"cmp$r",Some(int),eq)))
+  if (bytes) { body.push(this.wordLoop(p,n,a,b,start)) }
+  val i = this.ident(p,b"cmp$i")
+  val x = this.addExpr(SyntaxExpr.Index(p,a,i))
+  val y = this.addExpr(SyntaxExpr.Index(p,b,i))
+  val diff = this.binaryExpr(p,SyntaxBinOp.Ne,x,y)
+  val sign = this.orderSign(p,x,y)
+  val exit = this.setAndBreak(p,b"cmp$r",diff,sign)
+  val loop = this.addStmt(SyntaxStmt.ForRange(p,b"cmp$i",Some(u),if (bytes) start else zero,n,coreOne(exit)))
+  if (bytes) { body.push(this.conditionalStmt(p,same,coreOne(loop))) } else { body.push(loop) }
+  val longer = this.binaryExpr(p,SyntaxBinOp.Gt,la,lb)
+  val tail = this.addExpr(SyntaxExpr.IfE(p,longer,one,Some(eq)))
+  val result = this.addExpr(SyntaxExpr.IfE(p,shorter,neg,Some(tail)))
+  val assign = this.assignName(p,b"cmp$r",result)
+  body.push(this.conditionalStmt(p,same,coreOne(assign)))
+  body.push(this.addStmt(SyntaxStmt.Expr(p,r)))
+  val c = this.addExpr(SyntaxExpr.Block(p,body))
+  if (op == null) { return c }
+  this.binaryExpr(p,op,c,eq)
+}
+partial fun ElabContext.cmpOperand(&mut this,h: &ResolveHooks,p: Pos,id: U64,n: Bytes,ss: &mut Buf<U64>): Result<U64,Bytes> {
+  if (this.bufPlaceSyntax(h,id)) { return Ok(id) }
+  var e = id
+  if (this.sx.exprs[id].share() is SyntaxExpr.Index && this.isPlaceSyntax(h,id)?) {
+    e = this.sx.addExpr(SyntaxExpr.MethodCall(p,id,b"share$",Buf<SyntaxArg>()))
+  }
+  ss.push(this.sx.addStmt(SyntaxStmt.ValDecl(p,n.share(),null,e)))
+  Ok(this.sx.ident(p,n))
+}
+partial fun ElabContext.cmpBytes(&mut this,h: &ResolveHooks,e: U64): Result<Bool,Bytes> {
+  val t = this.peekTy(h,e)?
+  if (t == null) { return Ok(false) }
+  val ty = this.a.types.ts[t].share()
+  val byte = this.a.types.intern(tyU8())
+  if (ty is Ty.Array) { return Ok(ty.elem == byte) }
+  Ok(ty is Ty.Str || ty.tyElem() == Some(byte))
+}
+partial fun ElabContext.bufCompareSyntax(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp?,a: U64,b: U64,bytes: Bool): Result<U64,Bytes> {
+  var pre = Buf<U64>()
+  val x = this.cmpOperand(h,p,a,b"cmp$a",pre)?
+  val y = this.cmpOperand(h,p,b,b"cmp$b",pre)?
+  val la = this.sx.addExpr(SyntaxExpr.Field(p,x,b"len"))
+  val lb = this.sx.addExpr(SyntaxExpr.Field(p,y,b"len"))
+  if (op == Some(SyntaxBinOp.Eq) || op == Some(SyntaxBinOp.Ne)) {
+    val word = bytes || (this.cmpBytes(h,a)? && this.cmpBytes(h,b)?)
+    return Ok(this.sx.bufEquality(p,pre,x,y,la,lb,op == Some(SyntaxBinOp.Ne),word))
+  }
+  Ok(this.sx.bufOrdering(p,pre,x,y,la,lb,op,bytes))
+}
+
+partial fun ElabContext.cmpStr(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  val e = this.sx.exprs[id].share()
+  val str = this.a.types.intern(Ty.Str)
+  if (e is SyntaxExpr.StrLit) { return Ok(true) }
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l == null) { return Ok(false) }
+    return Ok(this.localViewTy(l) == str)
+  }
+  if (e is SyntaxExpr.IntLit || e is SyntaxExpr.BoolLit || e is SyntaxExpr.BytesLit) { return Ok(false) }
+  Ok(this.peekTy(h,id)? == Some(str))
+}
+partial fun ElabContext.cmpBuf(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  if (this.bufPlaceSyntax(h,id)) { return Ok(true) }
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.BytesLit) { return Ok(true) }
+  if (e is SyntaxExpr.Ident || e is SyntaxExpr.IntLit || e is SyntaxExpr.BoolLit) { return Ok(false) }
+  val t = this.peekTy(h,id)?
+  if (t == null) { return Ok(false) }
+  Ok(this.a.types.ts[t].isBuf())
+}
+partial fun ElabContext.cmpElem(&mut this,h: &ResolveHooks,id: U64): Result<U64?,Bytes> {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l == null) { return Ok(null) }
+    return Ok(this.a.types.ts[this.localViewTy(l)].tyElem())
+  }
+  if (e is SyntaxExpr.Field && this.bufFieldSyntax(h,id)) {
+    val saved = this.share()
+    val trial = this.elabPlaceExpr(h,id)
+    if (trial is Ok) {
+      val t = this.a.places[trial.value.pl].typeId()
+      val elem = this.a.types.ts[t].tyElem()
+      val pool = this.a.types.share()
+      this = saved
+      this.a.types = pool
+      return Ok(elem)
+    }
+    this = saved
+    return Ok(null)
+  }
+  val t = this.peekTy(h,id)?
+  if (t == null) { return Ok(null) }
+  Ok(this.a.types.ts[t].tyElem())
+}
+partial fun ElabContext.elabBufCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64): Result<U64?,Bytes> {
+  if (this.cmpStr(h,l)? || this.cmpStr(h,r)?) {
+    if (!this.cmpStr(h,l)? || !this.cmpStr(h,r)?) {
+      return Err(p.errorAt(coreEnclose(b"`",op.render(),b"` compares two strings; convert the other operand (`s.utf8` is a string's bytes)")))
+    }
+    return Ok(Some(this.elabStrCompare(h,p,Some(op),l,r)?))
+  }
+  if (!this.cmpBuf(h,l)? && !this.cmpBuf(h,r)?) { return Ok(null) }
+  val el = this.cmpElem(h,l)?
+  val er = this.cmpElem(h,r)?
+  val msg = coreEnclose(b"`",op.render(),b"` compares two buffers or byte views (`Bytes`, `Buf<T>`, `&Bytes`, `&Slice<T>`)")
+  if (el == null) { return Err(p.errorAt(msg)) }
+  if (er == null) { return Err(p.errorAt(msg)) }
+  if (el != er) { return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`",op.render(),b"`: the element types differ ("),this.a.types.render(el),b" and "),this.a.types.render(er),b")"))) }
+  val ty = this.a.types.ts[el].share()
+  val eq = op.equality()
+  val byTrait = if (ty.isInt() || ty.isBool() || ty.isFloat()) false else this.implements(h,el,if (eq) b"Eq" else b"Ord")?
+  if (!ty.isInt() && !(ty.isBool() && eq) && !byTrait) {
+    val suffix = if (ty.isBool()) b" (Bool elements have `==` and `!=` only)" else b""
+    val tr = if (eq) b"an `Eq`" else b"an `Ord`"
+    return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"`",op.render(),b"` on buffers needs integer elements"),suffix,b" or elements with "),tr,b" impl, found "),this.a.types.render(el))))
+  }
+  val byte = this.a.types.intern(tyU8())
+  val body = this.bufCompareSyntax(h,p,Some(op),l,r,el == byte)?
+  val b = this.a.types.intern(Ty.Bool)
+  Ok(Some(this.elabExpr(h,body,Some(b))?))
+}

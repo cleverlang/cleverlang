@@ -126,3 +126,48 @@ partial fun ElabContext.elabStrOfBytes(&mut this,h: &ResolveHooks,p: Pos,args: &
   val stmt = this.a.addStmt(Stmt.Expr(p,check))
   Ok(this.a.addExpr(Expr.Block(res,corePair(bind,stmt),v)))
 }
+
+// Elab.lean 7840–7851 and 7905–7935.
+partial fun ElabContext.elabStrCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp?,a: U64,b: U64): Result<U64,Bytes> {
+  this.s.f.pushScope()
+  var sa = this.strOperand(h,p,a,b"cmp$sa")?
+  val sb = this.strOperand(h,p,b,b"cmp$sb")?
+  val x = this.sx.ident(p,b"cmp$sa")
+  val y = this.sx.ident(p,b"cmp$sb")
+  val s = this.bufCompareSyntax(h,p,op,x,y,true)?
+  val ty = this.a.types.intern(if (op == null) Ty.Sint(Width.W32) else Ty.Bool)
+  val r = this.elabExpr(h,s,Some(ty))?
+  this.s.f.popScope()
+  sa.append(sb)
+  if (sa.len == 0u64) { return Ok(r) }
+  Ok(this.a.addExpr(Expr.Block(ty,sa,r)))
+}
+partial fun ElabContext.elabStrMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val x = this.sx.exprs[recv].share()
+  val compare = coreEq(m,b"compareTo")
+  val str = this.a.types.intern(Ty.Str)
+  val isStr = if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l == null) false else l.ty == str || (compare && this.localViewTy(l) == str)
+  } else if (x is SyntaxExpr.StrLit) true
+    else compare && !this.sx.needsContext(recv) && this.peekTy(h,recv)? == Some(str)
+  if (!isStr) { return Ok(null) }
+  if (coreEq(m,b"share") && args.len == 0u64) {
+    if (x is SyntaxExpr.Ident) {
+      val l = this.s.lookupLocalAt(x.pos,x.name)
+      if (l == null) { return Ok(null) }
+      val ok = this.expect(p,exp,str)?
+      val bytes = this.a.types.bytesTy()
+      val pl = this.a.addPlace(Place.Var(bytes,l.uname.share(),l.mode()))
+      return Ok(Some(this.a.sharedBytes(p,str,pl)))
+    }
+    return Err(p.errorAt(b"`share` needs a String variable"))
+  }
+  if (compare && args.len == 1u64) {
+    val t = this.a.types.intern(Ty.Sint(Width.W32))
+    val ok = this.expect(p,exp,t)?
+    return Ok(Some(this.elabStrCompare(h,p,null,recv,args[0].value)?))
+  }
+  if (this.s.findDecl(coreCat(b"String$",m)) != null) { return Ok(null) }
+  Err(p.errorAt(coreEnclose(b"unknown method `",m,b"` on String (a String has `len`, `utf8`, `share()`, `compareTo(o)`, `==` and `<`, and the extension functions in scope)")))
+}
