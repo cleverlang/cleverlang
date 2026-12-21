@@ -1,0 +1,172 @@
+package cleverc
+
+import self.flow.*
+
+data MfFuncIx(val fns: FlowIndex,val mmio: Buf<Bytes>)
+data MfInlined(val visit: U64,val base: U64,val site: U64)
+data MfInlineState(val locals: Buf<FLocal>,val next: U64,val budget: U64,val hoisted: Buf<FI>,
+  val sites: Buf<FSite>,val alwaysMax: MfOption,val keep: Buf<Bytes>,val visits: U64,
+  val log: Buf<MfInlined>,val copied: Buf<Bytes>)
+data MfInlineLog(val always: Buf<MfInlined>,val body: Buf<MfInlined>,val copied: Buf<Bytes>)
+
+partial fun mfFuncIx(m: &FModule): MfFuncIx {
+  var mmio = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    if (lprefix(m.funcs[j].name,b"Mmio$withWindow")) { mmio.push(m.funcs[j].name.share()) }
+  }
+  MfFuncIx(mfNames(m),mmio)
+}
+partial fun mfInlineCost(bs: &Buf<Buf<FI>>,fs: &Buf<FFunc>,ix: &MfFuncIx,id: U64,cap: U64,depth: U64): U64 {
+  var n = 0u64
+  for (j in 0u64 until bs[id].len) {
+    if (n > cap) { break }
+    val i = bs[id][j].share()
+    var cost = 1u64
+    if (i is FI.Direct && depth > 0) {
+      val z = ix.fns.find(i.name)
+      if (z != 0 && fs[z-1].inlineHint && !fs[z-1].hw.present && !fs[z-1].noinlineHint) {
+        val c = mfInlineCost(bs,fs,ix,fs[z-1].body,cap,depth-1)
+        if (c <= cap) { cost = c }
+      }
+    }
+    val ids = mfChildren(i)
+    for (k in 0u64 until ids.len) { cost = cost+mfInlineCost(bs,fs,ix,ids[k],cap,depth) }
+    n = n+cost
+  }
+  n
+}
+partial fun mfLockName(name: &Bytes): Bool =
+  feq(name,b"clv$dispatch") || lprefix(name,b"clv$atomic$") || feq(name,b"clv$locked$lock") ||
+  feq(name,b"clv$locked$unlock") || feq(name,b"clv$sched$lock") || feq(name,b"clv$sched$unlock") ||
+  feq(name,b"clv$sched$waitid") || feq(name,b"clv$sched$waitptr") || feq(name,b"clv$sched$sigid") ||
+  feq(name,b"clv$sched$sigptr") || feq(name,b"clv$sched$waitstatus") || feq(name,b"clv$sched$iokey")
+partial fun MfInlineState.accept(&mut this,bs: &Buf<Buf<FI>>,fs: &Buf<FFunc>,ix: &MfFuncIx,
+  f: &FFunc,depth: U64,always: Bool): Bool {
+  if (depth == 0 || f.hw.present || f.noinlineHint) { return false }
+  if (always) {
+    if (!f.inlineHint) { return false }
+    if (!this.alwaysMax.present) { return true }
+    for (j in 0u64 until f.params.len) { if (mfType(f,f.params[j]).lanes != 0) { return true } }
+    for (j in 0u64 until f.results.len) { if (f.results[j].lanes != 0) { return true } }
+    return mfInlineCost(bs,fs,ix,f.body,this.alwaysMax.id,depth) <= this.alwaysMax.id
+  }
+  if (f.cold || f.musttail || mfLockName(f.name) || feq(f.name,b"clv$buf$reserve")) { return false }
+  var ptr = false
+  for (j in 0u64 until f.params.len) { if (mfType(f,f.params[j]).w == 0) { ptr = true } }
+  if (!ptr) { return false }
+  val ps = mfAll(bs,f.body)
+  if (ps.len > 180 || ps.len > this.budget) { return false }
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Loop || i is FI.Alloca) { return false }
+    if (i is FI.Direct && (mfNamed(this.keep,i.name) || mfNamed(ix.mmio,i.name))) { return false }
+  }
+  this.budget = this.budget-ps.len
+  true
+}
+
+// Clone sites on first occurrence in preorder. All allocas of a copied
+// body are hoisted before processing its calls.
+data MfClone(val map: MfMap,val exit: Bytes,val ds: Buf<U64>,val name: Bytes,
+  val base: U64,val old: Buf<U64>,val always: Bool)
+partial fun MfClone.rewrite(&mut this,s: &mut MfInlineState,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    val i = this.map.apply(xs[j])
+    if (i is FI.Ret) {
+      for (k in 0u64 until i.args.len) {
+        if (k < this.ds.len) { out.push(FI.Mov(this.ds[k],i.args[k])) }
+      }
+      out.push(FI.Br(this.exit.share()))
+    } else if (i is FI.Trap) {
+      var n = 0u64
+      while (n < this.old.len && this.old[n] != i.site) { n = n+1 }
+      if (n == this.old.len) {
+        this.old.push(i.site)
+        var site = if (i.site < this.base) s.sites[i.site].share() else FSite(0,0,Bytes(),4,Buf<Bytes>())
+        site.inlinedAt.push(this.name.share())
+        s.sites.push(site)
+      }
+      out.push(FI.Trap(i.reason,this.base+n))
+    } else if (i is FI.Alloca && this.always) {
+      if (i.size != 0) { out.push(FI.Memset(mfAddr(lloc(i.d),0),0,i.size)) }
+      s.hoisted.push(i.share())
+    } else {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.rewrite(s,bs,ids[k]) }
+      out.push(mfRebuild(i,ids))
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun MfInlineState.expand(&mut this,bs: &mut Buf<Buf<FI>>,fs: &Buf<FFunc>,ix: &MfFuncIx,
+  id: U64,depth: U64,always: Bool): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Direct) {
+      val visit = this.visits
+      this.visits = visit+1
+      val z = ix.fns.find(i.name)
+      if (z != 0 && this.accept(bs,fs,ix,fs[z-1],depth,always)) {
+        val f = fs[z-1].share()
+        val base = this.next
+        val n = mfNext(f)
+        this.next = base+n
+        for (k in 0u64 until this.locals.len) {
+          if (mfHas(i.ds,this.locals[k].id)) { this.locals[k].mutable = true }
+        }
+        for (k in 0u64 until f.locals.len) {
+          var l = f.locals[k].share()
+          l.id = base+l.id
+          this.locals.push(l)
+        }
+        val prefix = ll3(if (always) b"inl_" else b"opt_inline_",lnum(base),b"_")
+        val exit = ll2(prefix,b"exit")
+        this.log.push(MfInlined(visit,base,this.sites.len))
+        if (!mfNamed(this.copied,i.name)) {
+          var names = Buf<Bytes>()
+          names.push(i.name.share())
+          names.append(this.copied)
+          this.copied = names
+        }
+        var ids = Buf<U64>()
+        for (k in 0u64 until n) { ids.push(k+base) }
+        var c = MfClone(MfMap(Buf<FOp>(),ids,prefix,false),exit.share(),i.ds.share(),
+          i.name.share(),this.sites.len,Buf<U64>(),always)
+        val copy = c.rewrite(this,bs,f.body)
+        for (k in 0u64 until f.params.len) {
+          if (k < i.args.len) { out.push(FI.Mov(base+f.params[k],i.args[k])) }
+        }
+        val child = this.expand(bs,fs,ix,copy,depth-1,always)
+        out.push(FI.Block(exit,child))
+      } else { out.push(i.share()) }
+    } else {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.expand(bs,fs,ix,ids[k],depth,always) }
+      out.push(mfRebuild(i,ids))
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun mfInlineFunc(bs: &mut Buf<Buf<FI>>,fs: &Buf<FFunc>,ix: &MfFuncIx,f: &mut FFunc,
+  sites: &mut Buf<FSite>,cap: MfOption,keep: &Buf<Bytes>,enable: Bool): MfInlineLog {
+  var s = MfInlineState(f.locals.share(),mfNext(f),4000,Buf<FI>(),sites.share(),cap,Buf<Bytes>(),0,
+    Buf<MfInlined>(),Buf<Bytes>())
+  val b = s.expand(bs,fs,ix,f.body,64,true)
+  s.hoisted.append(bs[b])
+  f.body = mfBody(bs,s.hoisted.share())
+  val first = s.log.share()
+  s.log = Buf<MfInlined>()
+  if (enable) {
+    s.visits = 0
+    s.keep.append(keep)
+    f.body = s.expand(bs,fs,ix,f.body,2,false)
+  }
+  f.locals = s.locals.share()
+  sites.truncate(0)
+  sites.append(s.sites)
+  MfInlineLog(first,s.log.share(),s.copied.share())
+}
