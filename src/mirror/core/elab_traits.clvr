@@ -302,3 +302,103 @@ partial fun ElabContext.ensureArrayImpl(&mut this,h: &ResolveHooks,id: U64,tr: &
   }
   Ok(true)
 }
+
+// Elab.lean 6158–6212.
+fun St.methodTraits(&this,m: &Bytes): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  for (i in 0u64 until this.traits.len) {
+    for (j in 0u64 until this.traits[i].methods.len) {
+      if (coreEq(this.traits[i].methods[j].name,m)) { out.push(this.traits[i].name.share()); break }
+    }
+  }
+  out
+}
+fun St.declaresTraitConst(&this,n: &Bytes): Bool {
+  for (i in 0u64 until this.traits.len) { if (coreContains(this.traits[i].consts,n)) { return true } }
+  false
+}
+fun FunDecl.requiredCount(&this): U64 {
+  var count = 0u64
+  for (i in 0u64 until this.params.len) { if (this.params[i].fallback == null) { count = count+1u64 } }
+  count
+}
+partial fun ElabContext.traitStatic(&mut this,h: &ResolveHooks,recv: U64): Result<U64?,Bytes> {
+  val x = this.sx.exprs[recv].share()
+  if (x is SyntaxExpr.Ident) {
+    val n = x.name.share()
+    val local = this.s.lookupLocalAt(x.pos,n)
+    if (local != null) { return Ok(null) }
+    val t = lookupTy(this.s.tsubst,n)
+    if (t != null) { return Ok(Some(t)) }
+    if (coreContains(this.s.tvars,n)) { return Ok(Some(this.a.types.intern(Ty.Tvar(n)))) }
+    val b = builtinTy(n)
+    if (b != null) { return Ok(Some(this.a.types.intern(b))) }
+    val k = this.s.findDecl(n)
+    if (k != null) {
+      val kind = this.s.decls[k].kind
+      if (kind == DeclKind.Data || kind == DeclKind.Enum) {
+        val id = this.sx.addType(SyntaxTypeExpr.Named(x.pos,n))
+        return Ok(Some(this.resolveTy(h,id)?))
+      }
+    }
+  }
+  Ok(null)
+}
+partial fun ElabContext.elabTraitMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val cands = this.s.methodTraits(m)
+  if (cands.len == 0u64) { return Ok(null) }
+  val stat = this.traitStatic(h,recv)?
+  var actual = args.share()
+  val id = if (stat != null) stat else {
+    val saved = this.s.share()
+    val t = this.peekTy(h,recv)?
+    this.s = saved
+    if (t == null) { return Ok(null) }
+    actual = corePrepend(SyntaxArg(this.sx.exprs[recv].position(),null,recv,false),args)
+    t
+  }
+  var trs = Buf<Bytes>()
+  for (i in 0u64 until cands.len) { if (this.implements(h,id,cands[i])?) { trs.push(cands[i].share()) } }
+  val ty = this.a.types.ts[id].share()
+  val text = this.a.types.render(id)
+  if (trs.len == 1u64) {
+    val name = coreEnclose(trs[0],b".",m)
+    val f = this.s.lookupFunDecl(name)
+    if (f == null) { return Err(p.errorAt(coreEnclose(b"internal error: trait method `",name,b"`"))) }
+    val d = f
+    if (stat == null && (actual.len < d.requiredCount() || actual.len > d.params.len)) {
+      if (ty is Ty.Record) {
+        val member = this.s.lookupFunDecl(coreEnclose(ty.name,b"$",m))
+        if (member != null) {
+          val mem = member
+          val cap = mem.capOf.share()
+          if (cap != null && mem.params.len == actual.len) { return Ok(null) }
+        }
+      }
+    }
+    val sg = this.getSig(h,p,d)?
+    this.s.f.calls = corePrepend(NamePos(d.name.share(),p),this.s.f.calls)
+    if (stat == null && (sg.params.len == 0u64 || !coreEq(sg.params[0].name,b"this"))) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`",name,b"` has no receiver: call it as `"),text,b"."),m,b"(..)`")))
+    }
+    var preset = Buf<NamedTy>()
+    preset.push(NamedTy(b"This",id))
+    return Ok(Some(this.elabGenericCall(h,p,d,sg,actual,exp,null,preset)?))
+  }
+  if (trs.len == 0u64) {
+    if (ty is Ty.Tvar) {
+      val bs = coreJoin(boundNames(this.s.tbounds,ty.name),b", ")
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"`",ty.name,b"` has no method `"),m,b"`: its bounds are ["),bs,b"]; add a bound (`"),ty.name,b": "),cands[0],b"`)")))
+    }
+    return Ok(null)
+  }
+  val msg = coreEnclose(coreEnclose(coreEnclose(b"`",m,b"` is a method of several traits "),text,b" implements (["),coreJoin(trs,b", "),b"]); ")
+  for (i in 0u64 until trs.len) {
+    for (j in 0u64 until trs[i].len) {
+      if (trs[i][j] == 60u8) {
+        return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(msg,b"call it through a generic function bounded by one of them (`fun <T: ",trs[0]),b"> f(x: T, ..) = x.",m),b"(..)`, as the prelude's `scaleEncode` and `scaleDecode` do)")))
+      }
+    }
+  }
+  Err(p.errorAt(coreCat(coreEnclose(msg,b"call one as `Trait.",m),b"(..)`")))
+}
