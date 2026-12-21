@@ -1,0 +1,193 @@
+package cleverc
+
+partial fun lrecordBin(fs: &mut LFacts,c: &mut LFunc,d: U64,k: U8,w: U64,a: FOp,b: FOp) {
+  if (lcmp(k)) {
+    if (lis(a,d) || lis(b,d)) { fs.kill(c,d); return }
+    val t = LTest(k,a,b,fs.version(a),fs.version(b))
+    fs.set(d,lunknown(),t,true)
+    return
+  }
+  val r = lrange(k,w,fs.getRange(w,a),fs.getRange(w,b))
+  fs.set(d,r,lnone(),true)
+  if (c.mutable[d] == 0u8) {
+    if (k == 9u8 && b.w != 0u64 && b.v < w.toU128()) { c.multiples[d] = 1u128 << b.v }
+    if ((k == 2u8 || k == 6u8) && (a.w != 0u64 || b.w != 0u64)) {
+      val m = if (b.w != 0u64) b.v else a.v
+      c.multiples[d] = if (m != 0u128) (m & (0u128 -% m)) else 1u128 << w.toU128()
+    }
+  }
+}
+partial fun LL.conversion(&mut this,c: &mut LFunc,fs: &mut LFacts,d: U64,w: U64,to: U64,a: FOp,sg: Bool) {
+  val x = this.value(c,a)
+  val y = if (sg) this.cast(b"sext",lint(w),lint(to),x) else this.resize(w,to,x)
+  this.assign(c,d,y)
+  val r = fs.getRange(w,a)
+  if (sg) { fs.kill(c,d) } else {
+    fs.set(d,if (r.hi <= lmask(to)) r else LRange(0u128,lmask(to)),lnone(),true)
+  }
+}
+partial fun LL.load(&mut this,c: &mut LFunc,fs: &mut LFacts,d: U64,a: FAddr) {
+  val p = this.address(c,a,true)
+  val x = this.bind(ll6(b"load ", lty(c.types[d]), b", ptr ", p, c.attrs(a), c.loadRange(d)))
+  this.assign(c,d,x)
+  if (c.bounds[d] > 0u128 && c.bounds[d] <= lmask(c.types[d].w)) {
+    fs.set(d,LRange(0u128,c.bounds[d]-1u128),lnone(),true)
+  } else { fs.kill(c,d) }
+}
+partial fun LL.store(&mut this,c: &LFunc,a: FAddr,v: FOp) {
+  val x = this.typed(c,v)
+  val p = this.address(c,a,true)
+  this.emit(ll5(b"store ", x, b", ptr ", p, c.attrs(a)))
+}
+partial fun LL.instructions(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,xs: &Buf<FI>) {
+  for (p in 0u64 until xs.len) {
+    if (this.reg[2] != 0u64 || this.reg[3] != 0u64) { break }
+    this.instruction(m,u,c,fs,xs,p,xs[p])
+  }
+}
+partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,
+    xs: &Buf<FI>,p: U64,i: &FI) {
+  when (i) {
+    is FI.Bin -> {
+      val v = this.binValue(c,fs,xs,p,i.d,i.op,i.w,i.a,i.b)
+      this.assign(c,i.d,v)
+      lrecordBin(fs,c,i.d,i.op,i.w,i.a,i.b)
+    }
+    is FI.Not -> {
+      val x = this.value(c,i.a)
+      val v = this.bind(ll5(b"xor i", lnum(i.w), b" ", x, b", -1"))
+      this.assign(c,i.d,v)
+      fs.kill(c,i.d)
+    }
+    is FI.Zext -> { this.conversion(c,fs,i.d,i.w,i.to,i.a,false) }
+    is FI.Trunc -> { this.conversion(c,fs,i.d,i.w,i.to,i.a,false) }
+    is FI.Sext -> { this.conversion(c,fs,i.d,i.w,i.to,i.a,true) }
+    is FI.Select -> {
+      val cond = this.value(c,i.cond)
+      val x = this.value(c,i.a)
+      val y = this.value(c,i.b)
+      val t = lty(i.t)
+      val v = this.bind(ll10(b"select i1 ", cond, b", ", t, b" ", x, b", ", t, b" ", y))
+      this.assign(c,i.d,v)
+      fs.kill(c,i.d)
+    }
+    is FI.Mov -> {
+      val x = this.value(c,i.a)
+      this.assign(c,i.d,x)
+      if (c.mutable[i.d] == 0u8 && i.a.w == 0u64) {
+        val d = i.a.v.truncU64()
+        c.align[i.d] = c.align[d]
+        val md = c.metadata[d].share(); c.metadata[i.d] = md
+      }
+      val t = c.types[i.d]
+      if (t.w != 0u64 && t.lanes == 0u64) {
+        val r = fs.getRange(t.w,i.a)
+        fs.set(i.d,r,lnone(),true)
+      } else { fs.kill(c,i.d) }
+    }
+    is FI.Alloca -> {
+      val a = lalign(i.align)
+      val x = this.bind(ll4(b"alloca [", lnum(lalign(i.size)), b" x i8], align ", lnum(a)))
+      this.fill(x,b"0",lnum(i.size),false)
+      if (c.secret) { c.buffers.push(LBuffer(x.share(),i.size)) }
+      if (c.mutable[i.d] == 0u8) { c.align[i.d] = a }
+      this.assign(c,i.d,x)
+    }
+    is FI.DataAddr -> {
+      val idx = u.dataNames.find(i.name)
+      if (idx == 0u64) { this.fail(); return }
+      if (c.mutable[i.d] == 0u8) { c.align[i.d] = lalign(m.datas[idx-1u64].align) }
+      this.assign(c,i.d,ll4(b"@", u.tag, b".d", lnum(idx-1u64)))
+    }
+    is FI.Addr -> {
+      val x = this.address(c,i.addr,false)
+      val a = c.pointer(i.addr)
+      if (a > 0u64 && c.mutable[i.d] == 0u8) {
+        c.align[i.d] = a
+        val md = c.metadata[i.addr.base.v.truncU64()].share(); c.metadata[i.d] = md
+      }
+      this.assign(c,i.d,x)
+    }
+    is FI.Load -> { this.load(c,fs,i.d,i.addr) }
+    is FI.Vload -> { this.load(c,fs,i.d,i.addr) }
+    is FI.Store -> { this.store(c,i.addr,i.v) }
+    is FI.Vstore -> { this.store(c,i.addr,i.v) }
+    is FI.Memcpy -> {
+      val dst = this.address(c,i.dst,false)
+      val src = this.address(c,i.src,false)
+      this.memcopy(b"memmove",dst,src,lnum(i.size))
+    }
+    is FI.Memset -> { val dst = this.address(c,i.dst,false); this.fill(dst,lnum(i.byte),lnum(i.size),false) }
+    is FI.CopyBytes -> {
+      val dst = this.address(c,i.dst,false)
+      val src = this.address(c,i.src,false)
+      val n = this.value(c,i.size)
+      this.memcopy(b"memcpy",dst,src,n)
+    }
+    is FI.FillBytes -> {
+      val dst = this.address(c,i.dst,false)
+      val b = this.value(c,i.byte)
+      val n = this.value(c,i.size)
+      this.fill(dst,b,n,false)
+    }
+    is FI.Prim -> {
+      this.primitive(c,i.ds,i.prim,i.args)
+      fs.forgetOne(c,m,i)
+    }
+    is FI.Assume -> {
+      val x = this.value(c,i.cond)
+      this.unary(b"assume",b"void",b"i1",x)
+      fs.edge(i.cond,true)
+    }
+    is FI.Par -> {
+      val idx = u.names.find(i.name)
+      if (idx == 0u64) { this.fail(); return }
+      val a = this.value(c,i.ctx)
+      val ptr = this.cast(b"ptrtoint",b"ptr",b"i64",a)
+      val n = this.value(c,i.count)
+      this.emit(ll7(b"call void @sysio_parallel(i64 ", n, b", i64 ", ptr, b", i64 ptrtoint (ptr ", u.symbols[idx-1u64], b" to i64))"))
+    }
+    is FI.Direct -> { this.call(m,u,c,true,i.ds,i.name,i.args); fs.forgetOne(c,m,i) }
+    is FI.Extern -> { this.call(m,u,c,false,i.ds,i.name,i.args); fs.forgetOne(c,m,i) }
+    is FI.Trap -> { this.trap() }
+    is FI.Block -> { this.named(m,u,c,fs,i.label,i.body,false) }
+    is FI.Loop -> { this.named(m,u,c,fs,i.label,i.body,true) }
+    is FI.Ite -> { this.ite(m,u,c,fs,i.cond,i.yes,i.no) }
+    is FI.Br -> {
+      val label = ldest(c,i.label)
+      if (label.len == 0u64) { this.fail() }
+      this.jump(label)
+    }
+    is FI.BrIf -> {
+      val next = this.fresh(b"bb")
+      val label = ldest(c,i.label)
+      if (label.len == 0u64) { this.fail() }
+      this.branch(c,i.cond,label,next,false,false)
+      this.label(next)
+      this.assumeEdge(c,fs,i.cond,false)
+      fs.edge(i.cond,false)
+    }
+    is FI.Ret -> { if (u.system && feq(m.funcs[c.index].name,b"die")) { this.trap() } else { this.ret(c,i.args) } }
+    is FI.Halloc -> {
+      val n = this.value(c,i.size)
+      val attr = if (this.bare) b"align 16 " else b""
+      val x = this.bind(ll7(b"call ", attr, b"ptr @sysio_alloc(i64 ", n, b", i32 ", lnum(i.align), b")"))
+      this.assign(c,i.d,x)
+    }
+    is FI.Hfree -> { val x = this.value(c,i.p); this.emit(ll3(b"call void @sysio_free(ptr ", x, b")")) }
+    is FI.Hrealloc -> {
+      val ptr = if (i.p.w == 255u64) b"null" else this.value(c,i.p)
+      val n = this.value(c,i.size)
+      val attr = if (this.bare) b"align 16 " else b""
+      val x = this.bind(ll7(b"call ", attr, b"ptr @sysio_resize(ptr ", ptr, b", i64 ", n, b")"))
+      this.assign(c,i.d,x)
+    }
+    is FI.ArenaEnter -> {
+      val x = this.bind(b"call i32 @sysio_enter()")
+      this.assign(c,i.d,x)
+      fs.kill(c,i.d)
+    }
+    is FI.ArenaExit -> { val x = this.value(c,i.a); this.emit(ll3(b"call void @sysio_leave(i32 ", x, b")")) }
+    is FI.Switch -> { this.switchInst(m,u,c,fs,i.cond,i.w,i.arms,i.fallback) }
+  }
+}

@@ -1,0 +1,49 @@
+package cleverc
+
+partial fun lprefix(s: &Bytes,p: &Bytes): Bool {
+  if (p.len > s.len) { return false }
+  for (j in 0u64 until p.len) { if (s[j] != p[j]) { return false } }
+  true
+}
+partial fun lpart(s: &Bytes,start: U64,end: U64): Bytes {
+  var r = Bytes()
+  for (j in start until end) { r.push(s[j]) }
+  r
+}
+partial fun LL.atomic(&mut this,op: &Bytes,bits: U64,order: &Bytes,vs: &Buf<Bytes>): Bytes {
+  val t = lint(bits)
+  val p = vs[0].share()
+  val align = ll2(b", align ", lnum(bits/8u64))
+  if (feq(op,b"load")) {
+    if (feq(order,b"release") || feq(order,b"acq_rel")) { this.fail() }
+    return this.bind(ll7(b"load atomic ", t, b", ptr ", p, b" ", order, align))
+  }
+  val v = vs[1].share()
+  if (feq(op,b"store")) {
+    if (feq(order,b"acquire") || feq(order,b"acq_rel")) { this.fail() }
+    this.emit(ll9(b"store atomic ", t, b" ", v, b", ptr ", p, b" ", order, align))
+    return Bytes()
+  }
+  if (feq(op,b"cas")) {
+    val failure = if (feq(order,b"seq_cst")) b"seq_cst" else b"monotonic"
+    val pair = this.bind(ll15(b"cmpxchg ptr ", p, b", ", t, b" ", v, b", ", t, b" ", vs[2], b" ", order, b" ", failure, align))
+    return this.bind(ll5(b"extractvalue { ", t, b", i1 } ", pair, b", 1"))
+  }
+  val instr = if (feq(op,b"swap")) b"xchg" else if (feq(op,b"fetchAdd")) b"add" else lcopy(op)
+  if (!feq(instr,b"xchg") && !feq(instr,b"add") && !feq(instr,b"sub") && !feq(instr,b"and") && !feq(instr,b"or")) { this.fail() }
+  this.bind(ll11(b"atomicrmw ", instr, b" ptr ", p, b", ", t, b" ", v, b" ", order, align))
+}
+
+partial fun LL.runtimeBody(&mut this,u: &LUnit,f: &FFunc): Bool {
+  if (lprefix(f.name,b"clv$atomic$")) {
+    val n = f.name.len
+    if (n < 15u64) { this.fail(); return true }
+    val op = lpart(f.name,11u64,n-3u64)
+    var vs = Buf<Bytes>()
+    for (j in 0u64 until f.params.len) { vs.push(ll2(b"%a", lnum(f.params[j]))) }
+    val x = this.atomic(op,if (f.name[n-2u64] == 51u8) 32u64 else 64u64,b"seq_cst",vs)
+    this.endBlock(ll4(b"ret ", lresult(f.results), b" ", x))
+    return true
+  }
+  this.bare && this.hook(u,f)
+}

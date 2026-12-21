@@ -1,0 +1,152 @@
+package cleverc
+
+partial fun lgcd(a: U64, b: U64): U64 {
+  var x = a
+  var y = b
+  while (y != 0u64) { val r = x % y; x = y; y = r }
+  x
+}
+partial fun lalign(a: U64): U64 = if (a == 0u64) 1u64 else a
+partial fun LFunc.pointer(&this, a: FAddr): U64 {
+  if (a.base.w != 0u64) { return 0u64 }
+  val n = this.align[a.base.v.truncU64()]
+  if (n == 0u64) { return 0u64 }
+  lgcd(n,lgcd(if (a.index.w == 255u64) 0u64 else a.scale,a.offset))
+}
+partial fun LFunc.attrs(&this, a: FAddr): Bytes {
+  val n = this.pointer(a)
+  if (n == 0u64) { return b", align 1" }
+  ll3(b", align ", lnum(n), this.metadata[a.base.v.truncU64()])
+}
+partial fun LFunc.loadRange(&this, d: U64): Bytes {
+  val n = this.bounds[d]
+  val t = this.types[d]
+  if (n == 0u128 || t.lanes != 0u64 || t.w == 0u64 || n > lmask(t.w)) { return Bytes() }
+  ll7(b", !range !{i", lnum(t.w), b" 0, i", lnum(t.w), b" ", lwide(n), b"}")
+}
+partial fun LL.address(&mut this, c: &LFunc, a: FAddr, access: Bool): Bytes {
+  val bounded = access && c.pointer(a) != 0u64 && a.offset < 0x8000000000000000u64 && a.scale < 0x8000000000000000u64
+  val gep = if (bounded) b"getelementptr inbounds" else b"getelementptr"
+  var p = this.value(c,a.base)
+  if (a.index.w != 255u64) {
+    val x = this.value(c,a.index)
+    var ix = this.resize(c.operandTy(a.index).w,64u64,x)
+    if (a.scale != 1u64) { ix = this.bind(ll4(b"mul i64 ", ix, b", ", lnum(a.scale))) }
+    p = this.bind(ll5(gep, b" i8, ptr ", p, b", i64 ", ix))
+  }
+  if (a.offset != 0u64) { p = this.bind(ll5(gep, b" i8, ptr ", p, b", i64 ", lnum(a.offset))) }
+  p
+}
+partial fun lmark(used: &mut Buf<U8>, a: FOp) {
+  if (a.w == 0u64) { used[a.v.truncU64()] = 1u8 }
+}
+partial fun lmarkAddr(used: &mut Buf<U8>, a: FAddr) { lmark(used,a.base); lmark(used,a.index) }
+
+// Direct stores are compatible with writeonly. In a switch Lean uses
+// Flow.reads for the whole subtree, including the destination addresses.
+partial fun luses(used: &mut Buf<U8>, m: &FModule, id: U64, all: Bool) {
+  for (j in 0u64 until m.bodies[id].len) { luse(used,m,m.bodies[id][j],all) }
+}
+partial fun luse(used: &mut Buf<U8>, m: &FModule, i: &FI, all: Bool) {
+  when (i) {
+    is FI.Bin -> { lmark(used,i.a); lmark(used,i.b) }
+    is FI.Not -> { lmark(used,i.a) }
+    is FI.Zext -> { lmark(used,i.a) }
+    is FI.Trunc -> { lmark(used,i.a) }
+    is FI.Sext -> { lmark(used,i.a) }
+    is FI.Select -> { lmark(used,i.cond); lmark(used,i.a); lmark(used,i.b) }
+    is FI.Mov -> { lmark(used,i.a) }
+    is FI.Alloca -> {  }
+    is FI.DataAddr -> {  }
+    is FI.Addr -> { lmarkAddr(used,i.addr) }
+    is FI.Load -> { lmarkAddr(used,i.addr) }
+    is FI.Store -> { if (all) { lmarkAddr(used,i.addr) }; lmark(used,i.v) }
+    is FI.Memcpy -> { lmarkAddr(used,i.dst); lmarkAddr(used,i.src) }
+    is FI.Memset -> { if (all) { lmarkAddr(used,i.dst) } }
+    is FI.Prim -> { for (j in 0u64 until i.args.len) { lmark(used,i.args[j]) } }
+    is FI.Vload -> { lmarkAddr(used,i.addr) }
+    is FI.Vstore -> { if (all) { lmarkAddr(used,i.addr) }; lmark(used,i.v) }
+    is FI.Assume -> { lmark(used,i.cond) }
+    is FI.Par -> { lmark(used,i.ctx); lmark(used,i.count) }
+    is FI.CopyBytes -> { lmarkAddr(used,i.dst); lmarkAddr(used,i.src); lmark(used,i.size) }
+    is FI.FillBytes -> { lmarkAddr(used,i.dst); lmark(used,i.byte); lmark(used,i.size) }
+    is FI.Direct -> { for (j in 0u64 until i.args.len) { lmark(used,i.args[j]) } }
+    is FI.Extern -> { for (j in 0u64 until i.args.len) { lmark(used,i.args[j]) } }
+    is FI.Trap -> {  }
+    is FI.Block -> { luses(used,m,i.body,all) }
+    is FI.Loop -> { luses(used,m,i.body,all) }
+    is FI.Ite -> { lmark(used,i.cond); luses(used,m,i.yes,all); luses(used,m,i.no,all) }
+    is FI.Br -> {  }
+    is FI.BrIf -> { lmark(used,i.cond) }
+    is FI.Ret -> { for (j in 0u64 until i.args.len) { lmark(used,i.args[j]) } }
+    is FI.Halloc -> { lmark(used,i.size) }
+    is FI.Hfree -> { lmark(used,i.p) }
+    is FI.Hrealloc -> { lmark(used,i.p); lmark(used,i.size) }
+    is FI.ArenaEnter -> {  }
+    is FI.ArenaExit -> { lmark(used,i.a) }
+    is FI.Switch -> { lmark(used,i.cond); for (j in 0u64 until i.arms.len) { luses(used,m,i.arms[j].body,true) }; luses(used,m,i.fallback,true) }
+  }
+}
+
+partial fun LL.scope(&mut this): Bytes {
+  val j = this.reg[1]
+  this.reg[1] = j + 1u64
+  ll2(b"!", lnum(j))
+}
+partial fun LL.borrows(&mut this, m: &FModule, f: &FFunc, c: &mut LFunc, decls: &mut Buf<Bytes>): Bytes {
+  val n = c.types.len
+  var aliases = Bytes.zeros(n)
+  var ro = Bytes.zeros(n)
+  var used = Bytes.zeros(n)
+  var ext = Buf<U64>.zeros(n)
+  var ids = Buf<U64>()
+  var scopes = Buf<Bytes>()
+  for (j in 0u64 until f.readOnly.len) { ro[f.readOnly[j]] = 1u8 }
+  for (j in 0u64 until f.aliased.len) { aliases[f.aliased[j]] = 1u8 }
+  for (j in 0u64 until f.extents.len) {
+    val d = f.extents[j].id
+    if (c.mutable[d] == 0u8 && aliases[d] == 0u8) { ids.push(d); ext[d] = j+1u64 }
+  }
+  if (ids.len > 0u64) { luses(used,m,f.body,false) }
+  if (ids.len > 1u64) {
+    val domain = this.scope()
+    this.declare(ll4(domain, b" = distinct !{", domain, b"}"))
+    this.declare(b"declare void @llvm.experimental.noalias.scope.decl(metadata)")
+    for (j in 0u64 until ids.len) {
+      val s = this.scope()
+      this.declare(ll6(s, b" = distinct !{", s, b", ", domain, b"}"))
+      decls.push(ll3(b"call void @llvm.experimental.noalias.scope.decl(metadata !{", s, b"})"))
+      scopes.push(s)
+    }
+  }
+  var r = Bytes()
+  for (j in 0u64 until f.params.len) {
+    val d = f.params[j]
+    lcomma(r)
+    r.append(lty(c.types[d]))
+    if (ext[d] != 0u64) {
+      c.align[d] = 1u64
+      r.append(b" noalias align 1")
+      if (ro[d] != 0u8) { r.append(b" readonly") }
+      else if (used[d] == 0u8) { r.append(b" writeonly") }
+      val e = f.extents[ext[d]-1u64]
+      if (e.length.w != 0u64 && e.length.v > 0u128 && e.stride != 0u64) {
+        r.append(ll3(b" nonnull dereferenceable(", lwide(e.length.v*e.stride.toU128()), b")"))
+      }
+      if (scopes.len > 0u64) {
+        var md = Bytes()
+        var disjoint = Bytes()
+        var k = scopes.len
+        while (k > 0u64) {
+          k = k - 1u64
+          if (ids[k] == d) { md.append(ll3(b", !alias.scope !{", scopes[k], b"}")) }
+          else if (ro[d] == 0u8 || ro[ids[k]] == 0u8) { lcomma(disjoint); disjoint.append(scopes[k]) }
+        }
+        if (disjoint.len > 0u64) { md.append(ll3(b", !noalias !{", disjoint, b"}")) }
+        c.metadata[d] = md
+      }
+    }
+    r.append(ll2(b" %a", lnum(d)))
+  }
+  r
+}

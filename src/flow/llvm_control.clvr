@@ -1,0 +1,179 @@
+package cleverc
+
+partial fun lunlikely(m: &FModule, u: &LUnit, body: U64): Bool {
+  for (j in 0u64 until m.bodies[body].len) {
+    if (lcold(u,m.bodies[body][j])) { return true }
+  }
+  false
+}
+partial fun lcold(u: &LUnit,i: &FI): Bool {
+  if (i is FI.Direct) {
+    val d = u.names.find(i.name)
+    return d != 0u64 && u.cold[d-1u64] != 0u8
+  }
+  i is FI.Trap
+}
+partial fun lends(m: &FModule, u: &LUnit, idx: U64, body: U64): Bool {
+  val n = m.bodies[body].len
+  n > 0u64 && lexit(m,u,idx,m.bodies[body][n-1u64])
+}
+partial fun lexit(m: &FModule, u: &LUnit, idx: U64, i: &FI): Bool {
+  if (i is FI.Ite) { return lends(m,u,idx,i.yes) && lends(m,u,idx,i.no) }
+  if (i is FI.Switch) {
+    for (j in 0u64 until i.arms.len) { if (!lends(m,u,idx,i.arms[j].body)) { return false } }
+    return lends(m,u,idx,i.fallback)
+  }
+  if (i is FI.Direct) { return u.tail(m,idx,i.name) }
+  i is FI.Trap || i is FI.Ret
+}
+
+partial fun LL.branch(&mut this,c: &LFunc,a: FOp,yes: &Bytes,no: &Bytes,coldYes: Bool,coldNo: Bool) {
+  var hint = if (a.w == 0u64) c.hints[a.v.truncU64()] else 0u8
+  if (coldYes != coldNo) { hint = if (coldYes) 1u8 else 2u8 }
+  var md = Bytes()
+  if (hint == 1u8) {
+    this.declare(b"!0 = !{!\"branch_weights\", i32 1, i32 2000}")
+    md.append(b", !prof !0")
+  } else if (hint == 2u8) {
+    this.declare(b"!1 = !{!\"branch_weights\", i32 2000, i32 1}")
+    md.append(b", !prof !1")
+  }
+  val x = this.value(c,a)
+  this.endBlock(ll7(b"br i1 ", x, b", label %", yes, b", label %", no, md))
+}
+partial fun LL.assumeEdge(&mut this,c: &LFunc,fs: &LFacts,a: FOp,truth: Bool) {
+  val t = fs.test(a)
+  if (t.op < 15u8 || t.op > 18u8) { return }
+  val x = this.value(c,a)
+  val v = if (truth) x.share() else this.bind(ll3(b"xor i1 ", x, b", true"))
+  this.unary(b"assume",b"void",b"i1",v)
+}
+
+partial fun ldest(c: &LFunc, name: &Bytes): Bytes {
+  var j = c.labels.len
+  while (j > 0u64) {
+    j = j-1u64
+    if (feq(c.labels[j].name,name)) { return c.labels[j].target.share() }
+  }
+  Bytes()
+}
+
+partial fun LFacts.kill(&mut this, c: &LFunc, d: U64) {
+  if (c.mutable[d] != 0u8) { this.set(d,lunknown(),lnone(),true) }
+}
+
+partial fun LFacts.forget(&mut this,c: &LFunc,m: &FModule,body: U64) {
+  for (j in 0u64 until m.bodies[body].len) { this.forgetOne(c,m,m.bodies[body][j]) }
+}
+partial fun LFacts.forgetOne(&mut this,c: &LFunc,m: &FModule,i: &FI) {
+  when (i) {
+    is FI.Bin -> { this.kill(c,i.d) }
+    is FI.Not -> { this.kill(c,i.d) }
+    is FI.Zext -> { this.kill(c,i.d) }
+    is FI.Trunc -> { this.kill(c,i.d) }
+    is FI.Sext -> { this.kill(c,i.d) }
+    is FI.Select -> { this.kill(c,i.d) }
+    is FI.Mov -> { this.kill(c,i.d) }
+    is FI.Alloca -> { this.kill(c,i.d) }
+    is FI.DataAddr -> { this.kill(c,i.d) }
+    is FI.Addr -> { this.kill(c,i.d) }
+    is FI.Load -> { this.kill(c,i.d) }
+    is FI.Store -> {  }
+    is FI.Memcpy -> {  }
+    is FI.Memset -> {  }
+    is FI.Prim -> { for (j in 0u64 until i.ds.len) { this.kill(c,i.ds[j]) } }
+    is FI.Vload -> { this.kill(c,i.d) }
+    is FI.Vstore -> {  }
+    is FI.Assume -> {  }
+    is FI.Par -> {  }
+    is FI.CopyBytes -> {  }
+    is FI.FillBytes -> {  }
+    is FI.Direct -> { for (j in 0u64 until i.ds.len) { this.kill(c,i.ds[j]) } }
+    is FI.Extern -> { for (j in 0u64 until i.ds.len) { this.kill(c,i.ds[j]) } }
+    is FI.Trap -> {  }
+    is FI.Block -> { this.forget(c,m,i.body) }
+    is FI.Loop -> { this.forget(c,m,i.body) }
+    is FI.Ite -> { this.forget(c,m,i.yes); this.forget(c,m,i.no) }
+    is FI.Br -> {  }
+    is FI.BrIf -> {  }
+    is FI.Ret -> {  }
+    is FI.Halloc -> { this.kill(c,i.d) }
+    is FI.Hfree -> {  }
+    is FI.Hrealloc -> { this.kill(c,i.d) }
+    is FI.ArenaEnter -> { this.kill(c,i.d) }
+    is FI.ArenaExit -> {  }
+    is FI.Switch -> { for (j in 0u64 until i.arms.len) { this.forget(c,m,i.arms[j].body) }; this.forget(c,m,i.fallback) }
+  }
+}
+
+partial fun LL.scopeBody(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,
+    body: U64, cond: FOp, truth: Bool, loop: Bool) {
+  val p = fs.undo.len
+  val e = fs.edges.len
+  if (loop) { fs.forget(c,m,body) }
+  if (cond.w == 0u64) { fs.edge(cond,truth) }
+  this.instructions(m,u,c,fs,m.bodies[body])
+  fs.restore(p,e)
+}
+
+partial fun LL.named(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,
+    name: &Bytes, body: U64, loop: Bool) {
+  val label = this.fresh(b"bb")
+  if (loop) { this.label(label) }
+  c.labels.push(LLabel(lcopy(name),label.share()))
+  this.scopeBody(m,u,c,fs,body,FOp(1u64,0u128),false,loop)
+  c.labels.truncate(c.labels.len-1u64)
+  if (!loop) { this.label(label) }
+  fs.forget(c,m,body)
+}
+partial fun LL.ite(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,
+    cond: FOp, t: U64, e: U64) {
+  val yes = this.fresh(b"bb")
+  val no = this.fresh(b"bb")
+  val done = this.fresh(b"bb")
+  this.branch(c,cond,yes,no,lunlikely(m,u,t),lunlikely(m,u,e))
+  this.label(yes)
+  this.scopeBody(m,u,c,fs,t,cond,true,false)
+  this.jump(done)
+  this.label(no)
+  this.scopeBody(m,u,c,fs,e,cond,false,false)
+  this.jump(done)
+  this.label(done)
+  if (lends(m,u,c.index,t)) {
+    if (m.bodies[e].len == 0u64) { this.assumeEdge(c,fs,cond,false) }
+    fs.edge(cond,false)
+  } else if (lends(m,u,c.index,e)) {
+    if (m.bodies[t].len == 0u64) { this.assumeEdge(c,fs,cond,true) }
+    fs.edge(cond,true)
+  }
+  fs.forget(c,m,t)
+  fs.forget(c,m,e)
+}
+partial fun LL.switchInst(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,
+    cond: FOp, w: U64, arms: &Buf<FArm>, fallback: U64) {
+  val x = this.value(c,cond)
+  val def = this.fresh(b"swdef")
+  val done = this.fresh(b"swdone")
+  var labels = Buf<Bytes>()
+  var cases = Bytes()
+  for (j in 0u64 until arms.len) {
+    val label = this.fresh(b"sw")
+    for (k in 0u64 until arms[j].keys.len) {
+      if (cases.len > 0u64) { cases.push(10u8) }
+      cases.append(ll6(b"    i", lnum(w), b" ", lwide(arms[j].keys[k]), b", label %", label))
+    }
+    labels.push(label)
+  }
+  this.endBlock(ll9(b"switch i", lnum(w), b" ", x, b", label %", def, b" [\n", cases, b"\n  ]"))
+  for (j in 0u64 until arms.len) {
+    this.label(labels[j])
+    this.scopeBody(m,u,c,fs,arms[j].body,FOp(1u64,0u128),false,false)
+    this.jump(done)
+  }
+  this.label(def)
+  this.scopeBody(m,u,c,fs,fallback,FOp(1u64,0u128),false,false)
+  this.jump(done)
+  this.label(done)
+  for (j in 0u64 until arms.len) { fs.forget(c,m,arms[j].body) }
+  fs.forget(c,m,fallback)
+}

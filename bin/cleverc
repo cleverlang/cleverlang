@@ -1,22 +1,17 @@
 #!/bin/sh
-# cleverc driver: runs the native cleverc core (pure CleverLang) and hands its C to clang.
-#   cleverc exe FILE... -o PROG        native executable of main(io: Io)  (single TU)
-#   cleverc build FILE... -o PROG      split units, compiled in parallel, .o cache by content
-#   cleverc harness FILE -o PROG       `clever run`-style test driver: PROG fn args...
-#   cleverc c|split|check|parse|lex FILE... [-o OUT]   the core's own commands
-#   cleverc prove FILE [-o PROOFS.json]   laws proven by the Lean 4 trust root (`clever prove`)
-#   cleverc verify FILE                   the trust root's full check: `clever check` (types,
-#                                         ownership, secrecy, effects), `clever prove`, and
-#                                         `clever c --require-noabort --tv=strict` (translation
-#                                         validation of its pipeline, @noabort(strict) bodies)
-#   exe|build|harness ... --verify-with-lean   run `verify` before the native build
+# Native driver. The default executable path consumes an executable Flow bundle.
+#   cleverc flow-roundtrip INPUT.flow -o OUTPUT.flow
+#   cleverc flow-llvm INPUT.flow -o OUTPUT.ll
+#   cleverc exe|build INPUT.flow -o PROG
+#   cleverc --backend c exe|build FILE... -o PROG
+#   cleverc harness FILE -o PROG
+#   cleverc c|split|check|parse|lex FILE... [-o OUT]
 #   exe|build ... --sandbox [--link X.c]   the kernel enforces main's capabilities (Seatbelt /
 #                                         Landlock + seccomp; fail-closed, exit 70)
 #   c|exe ... --print-sandbox             the capabilities and the profile
 #   ... --no-zeroize-secrets | --dit      secret erasure off (on by default) / ARMv8.4 DIT
 #   secrets F [--verify-bin [--opt O1,O2,O3,Os] [--dit] [--json]]   the secret-data report;
 #                                         the AArch64 code check of its secret functions
-# Lean: CLEVER (the Lean `clever` binary).
 # Environment: CLEVERC_CORE (core binary), CLEVER_RUNTIME (runtime/ dir of cleverlang),
 #   CC (default clang), CFLAGS (default -O2), CLEVERC_CACHE (default ~/.cache/cleverc),
 #   CLEVERC_LTO (default 1: `build` links its units with ThinLTO; 0: off).
@@ -29,14 +24,14 @@ if [ -f "$here/toolchain.toml" ]; then
   # an installed toolchain: bin/ lib/runtime lib/std lib/prelude
   CORE=${CLEVERC_CORE:-$here/bin/cleverc-core}
   RT=${CLEVER_RUNTIME:-$here/lib/runtime}
-  CLEVER=${CLEVER:-$here/bin/clever}
   CLEVER_STD=${CLEVER_STD:-$here/lib/std}
   CLEVER_PRELUDE=${CLEVER_PRELUDE:-$here/lib/prelude}
 else
   # a cleverc checkout beside a cleverlang checkout
   CORE=${CLEVERC_CORE:-$here/out/stage1/cleverc-core}
-  RT=${CLEVER_RUNTIME:-$(dirname "$here")/cleverlang/runtime}
-  CLEVER=${CLEVER:-$(dirname "$here")/cleverlang/.lake/build/bin/clever}
+  RT=${CLEVER_RUNTIME:-$here/out/runtime}
+  CLEVER_STD=${CLEVER_STD:-$RT/std}
+  CLEVER_PRELUDE=${CLEVER_PRELUDE:-${CLEVER_ROOT:-$here/../clvr-04-release}/Clever/Prelude}
 fi
 CC=${CC:-clang}
 # the runtime's threads (pthread_*: in libc itself only from glibc 2.34) and libm; on Linux also
@@ -45,20 +40,11 @@ LDLIBS="-lpthread -lm"
 [ "$(uname -s)" != Linux ] || LDLIBS="$LDLIBS -lBlocksRuntime"
 CFLAGS=${CFLAGS:--O2}
 CFLAGS="$CFLAGS -ffp-contract=off -fblocks"
+backend=llvm
+if [ "${1-}" = --backend ]; then backend=$2; shift 2; fi
 cmd=$1; shift
-# the Lean 4 trust root: delegated verification
-lean_verify() {
-  for f in "$@"; do
-    "$CLEVER" check "$f" || return 1
-    "$CLEVER" prove "$f" -o "${TMPDIR:-/tmp}/cleverc-verify.proofs.json" || return 1
-    "$CLEVER" c "$f" --require-noabort --tv=strict -o "${TMPDIR:-/tmp}/cleverc-verify.c" || return 1
-  done
-}
-case "$cmd" in
-  prove) exec "$CLEVER" prove "$@";;
-  verify) lean_verify "$@" && echo "verified by the Lean 4 trust root: $*"; exit $?;;
-esac
-verify=""
+if [ "${1-}" = --backend ]; then backend=$2; shift 2; fi
+case "$backend" in llvm|c) ;; *) echo "unknown backend: $backend" >&2; exit 2;; esac
 # ---- the package manager (src/pkg_lock.clvr) --------------------------------------------------
 #   cleverc lock [DIR] [--accept]       write / check clever.lock (content hashes, budgets)
 #   cleverc fetch [DIR]                 pinned dependencies into the store (path, git, url)
@@ -193,6 +179,24 @@ relv() { # R = the physical path of $1 without its leading `/`
 }
 rel() { relv "$1"; printf '%s' "$R"; }
 lastd=""; lastp=""
+case "$cmd" in
+  exe|build)
+    if [ "$backend" = llvm ]; then
+      if [ "$#" != 3 ] || [ "$2" != -o ] || [ "${1##*.}" != flow ]; then
+        echo "cleverc: expected an executable .flow bundle and -o PROG. Source builds currently require --backend c." >&2
+        exit 2
+      fi
+      tmp=$(mktemp -d "${TMPDIR:-/tmp}/cleverc.XXXXXX")
+      trap 'rm -rf "$tmp"' EXIT
+      "$self" flow-llvm "$1" -o "$tmp/module.ll"
+      "$here/scripts/link-llvm.sh" "$tmp/module.ll" "$3"
+      exit $?
+    fi;;
+  flow-roundtrip|flow-llvm)
+    [ "$#" = 3 ] && [ "$2" = -o ] || { echo "usage: cleverc $cmd INPUT.flow -o OUTPUT" >&2; exit 2; }
+    input=$(rel "$1"); output=$(rel "$3")
+    cd / && exec "$CORE" "$cmd" "$input" -o "$output";;
+esac
 # the standard library (package `std`) for `import std.*` without a [deps] entry
 STD=${CLEVER_STD:-$(dirname "$RT")/lib/std}
 stdopt=""; [ -d "$STD" ] && stdopt="--std $(cd "$STD" && pwd -P | sed 's|^/||')"
@@ -236,7 +240,7 @@ while [ $# -gt 0 ]; do
       dir=$(absdir "$2")
       stdopt="$stdopt $1 ${dir#/}"
       shift 2;;
-    --verify-with-lean) verify=1; shift;;
+    --verify-with-lean) echo "run the reference verification separately" >&2; exit 2;;
     --link) links="$links $2"; shift 2;;
     --opt) levels=$(printf '%s' "$2" | tr ',' ' '); shift 2;;
     --verify-bin) vbin=1; shift;;
@@ -299,7 +303,6 @@ case "$cmd" in
     exit 0;;
   exe|harness|build)
     [ -n "$out" ] || { echo "cleverc: missing -o PROG" >&2; exit 2; }
-    if [ -n "$verify" ]; then lean_verify $orig || { echo "cleverc: Lean verification failed" >&2; exit 1; }; fi
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/cleverc.XXXXXX")
     tmp=$(cd "$tmp" && pwd -P)
     trap 'rm -rf "$tmp"' EXIT

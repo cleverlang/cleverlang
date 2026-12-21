@@ -6,7 +6,7 @@
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
-RT=${CLEVER_RUNTIME:-/Users/betterclever/projects/cleverlang/runtime}
+RT=${CLEVER_RUNTIME:-$here/out/runtime}
 CC=${CC:-clang}
 CFLAGS=${CFLAGS:--O2}
 CFLAGS="$CFLAGS -ffp-contract=off"

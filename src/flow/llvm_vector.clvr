@@ -1,0 +1,262 @@
+package cleverc
+
+// Repeated, consecutive and strided lane constants. Powers mode is
+// the per-byte bit selection mask for little-endian reductions.
+partial fun llanes(w: U64,n: U64,start: U128,step: U64,powers: Bool): Bytes {
+  var r = Buf<U8>.withCapacity(n*9u64)
+  val t = ll3(b"i", lnum(w), b" ")
+  for (j in 0u64 until n) {
+    lcomma(r)
+    r.append(t)
+    r.append(if (powers) lnum(1u64 << (j%8u64)) else lwide(start+(step*j).toU128()))
+  }
+  ll3(b"<", r, b">")
+}
+partial fun lsplat(w: U64,n: U64,x: U128): Bytes = llanes(w,n,x,0u64,false)
+partial fun LL.shuffle(&mut this,t: &Bytes,x: &Bytes,y: &Bytes,n: U64,start: U64,step: U64): Bytes {
+  val mask = llanes(32u64,n,start.toU128(),step,false)
+  this.bind(ll12(b"shufflevector ", t, b" ", x, b", ", t, b" ", y, b", <", lnum(n), b" x i32> ", mask))
+}
+partial fun LL.vbin(&mut this,op: &Bytes,w: U64,n: U64,a: &Bytes,b: &Bytes): Bytes {
+  val t = lvec(w,n)
+  if (feq(op,b"eq") || feq(op,b"lt") || feq(op,b"ltS")) {
+    val p = if (feq(op,b"eq")) b"eq" else if (feq(op,b"lt")) b"ult" else b"slt"
+    val v = this.bind(ll8(b"icmp ", p, b" ", t, b" ", a, b", ", b))
+    return this.cast(b"sext",lvec(1u64,n),t,v)
+  }
+  if (feq(op,b"mulHi") || feq(op,b"mulHiDbl") || feq(op,b"mulHiDblRound")) {
+    val wide = lvec(2u64*w,n)
+    val unsigned = feq(op,b"mulHi")
+    val ext = if (unsigned) b"zext" else b"sext"
+    val x = this.cast(ext,t,wide,a)
+    val y = this.cast(ext,t,wide,b)
+    var p = this.bind(ll6(b"mul ", wide, b" ", x, b", ", y))
+    if (feq(op,b"mulHiDblRound")) {
+      val bias = lsplat(2u64*w,n,1u128 << (w-2u64).toU128())
+      p = this.bind(ll6(b"add ", wide, b" ", p, b", ", bias))
+    }
+    val k = if (unsigned) w else w-1u64
+    val high = this.bind(ll6(b"ashr ", wide, b" ", p, b", ", lsplat(2u64*w,n,k.toU128())))
+    val trunc = this.cast(b"trunc",wide,t,high)
+    if (unsigned) { return trunc }
+    val limit = lmask(w-1u64)
+    val over = this.bind(ll6(b"icmp sgt ", wide, b" ", high, b", ", lsplat(2u64*w,n,limit)))
+    return this.bind(ll12(b"select <", lnum(n), b" x i1> ", over, b", ", t, b" ", lsplat(w,n,limit), b", ", t, b" ", trunc))
+  }
+  if (feq(op,b"add") || feq(op,b"sub") || feq(op,b"mul") || feq(op,b"and") || feq(op,b"or") || feq(op,b"xor")) {
+    return this.bind(ll7(op, b" ", t, b" ", a, b", ", b))
+  }
+  val fn = if (feq(op,b"min")) b"umin" else if (feq(op,b"max")) b"umax"
+    else if (feq(op,b"minS")) b"smin" else if (feq(op,b"maxS")) b"smax"
+    else if (feq(op,b"addSat")) b"uadd.sat" else if (feq(op,b"subSat")) b"usub.sat"
+    else if (feq(op,b"addSatS")) b"sadd.sat" else b"ssub.sat"
+  this.pair(ll5(fn, b".v", lnum(n), b"i", lnum(w)),t,t,a,b)
+}
+partial fun LL.vshift(&mut this,op: &Bytes,w: U64,n: U64,k: U64,a: &Bytes): Bytes {
+  val t = lvec(w,n)
+  val amt = lsplat(w,n,k.toU128())
+  if (feq(op,b"rotl") || feq(op,b"rotr")) {
+    val fn = if (feq(op,b"rotl")) b"fshl" else b"fshr"
+    return this.trio(ll5(fn, b".v", lnum(n), b"i", lnum(w)),t,a,a,amt)
+  }
+  val fn = if (feq(op,b"shl")) b"shl" else if (feq(op,b"shr")) b"lshr" else b"ashr"
+  this.bind(ll7(fn, b" ", t, b" ", a, b", ", amt))
+}
+partial fun LL.parts(&mut this,n: U64,x: &Bytes): Buf<Bytes> {
+  var parts = Buf<Bytes>()
+  for (j in 0u64 until n/16u64) { parts.push(this.shuffle(lvec(8u64,n),x,b"poison",16u64,j*16u64,1u64)) }
+  parts
+}
+partial fun lchunk(n: U64): Bool = n == 16u64 || n == 32u64 || n == 64u64
+partial fun LL.mask64(&mut this,n: U64,bits: &Bytes): Bytes {
+  if (this.arm && lchunk(n)) {
+    val t = lvec(8u64,16u64)
+    val x = this.cast(b"sext",lvec(1u64,n),lvec(8u64,n),bits)
+    val y = this.vbin(b"and",8u64,n,x,llanes(8u64,n,0u128,0u64,true))
+    var chunks = this.parts(n,y)
+    for (j in 0u64 until 3u64) {
+      var next = Buf<Bytes>()
+      for (k in 0u64 until (chunks.len+1u64)/2u64) {
+        val h = k*2u64
+        next.push(this.pair(b"aarch64.neon.addp.v16i8",t,t,chunks[h],chunks[if (h+1u64 < chunks.len) h+1u64 else h]))
+      }
+      chunks = next
+    }
+    val pair = this.cast(b"bitcast",t,b"<2 x i64>",chunks[0])
+    val lo = this.bind(ll3(b"extractelement <2 x i64> ", pair, b", i32 0"))
+    if (n == 64u64) { return lo }
+    return this.bind(ll4(b"and i64 ", lo, b", ", lwide(lmask(n))))
+  }
+  val v = this.cast(b"bitcast",lvec(1u64,n),lint(n),bits)
+  this.resize(n,64u64,v)
+}
+partial fun LL.table(&mut this,secret: Bool,tn: U64,n: U64,a: &Bytes,b: &Bytes): Bytes {
+  val t = lvec(8u64,16u64)
+  if (secret) {
+    if (this.arm) { return this.pair(b"aarch64.neon.tbl1.v16i8",t,t,a,b) }
+    var x = lcopy(b"zeroinitializer")
+    for (j in 0u64 until 16u64) {
+      val lane = this.shuffle(t,a,b"poison",16u64,j,0u64)
+      val hit = this.vbin(b"eq",8u64,16u64,b,lsplat(8u64,16u64,j.toU128()))
+      val mask = this.vbin(b"and",8u64,16u64,lane,hit)
+      x = this.vbin(b"or",8u64,16u64,x,mask)
+    }
+    return x
+  }
+  if (this.arm && (lchunk(tn) || tn == 48u64) && lchunk(n)) {
+    val tbl = this.parts(tn,a)
+    val idx = this.parts(n,b)
+    var lanes = Buf<Bytes>()
+    var types = Bytes()
+    var args = Bytes()
+    for (j in 0u64 until tbl.len) {
+      types.append(ll2(t, b", "))
+      args.append(ll4(t, b" ", tbl[j], b", "))
+    }
+    types.append(t)
+    for (j in 0u64 until idx.len) {
+      lanes.push(this.intrinsic(ll3(b"aarch64.neon.tbl", lnum(tn/16u64), b".v16i8"),t,types,ll4(args, t, b" ", idx[j]),b""))
+    }
+    if (n == 16u64) { return lanes[0].share() }
+    val lo = this.shuffle(t,lanes[0],lanes[1],32u64,0u64,1u64)
+    if (n == 32u64) { return lo }
+    val hi = this.shuffle(t,lanes[2],lanes[3],32u64,0u64,1u64)
+    return this.shuffle(lvec(8u64,32u64),lo,hi,64u64,0u64,1u64)
+  }
+  val ty = lvec(8u64,n)
+  var out = lcopy(b"poison")
+  for (j in 0u64 until n) {
+    val k = this.bind(ll6(b"extractelement ", ty, b" ", b, b", i32 ", lnum(j)))
+    val x = this.bind(ll6(b"extractelement <", lnum(tn), b" x i8> ", a, b", i8 ", k))
+    val ok = this.bind(ll4(b"icmp ult i8 ", k, b", ", lnum(tn)))
+    val byte = this.bind(ll5(b"select i1 ", ok, b", i8 ", x, b", i8 0"))
+    out = this.bind(ll8(b"insertelement ", ty, b" ", out, b", i8 ", byte, b", i32 ", lnum(j)))
+  }
+  out
+}
+partial fun LL.compactStep(&mut this,w: U64,n: U64,v: &Bytes,stay: &Bytes,k: U64): Bytes {
+  val fixed = this.vbin(b"and",w,n,v,stay)
+  val moved = this.vbin(b"xor",w,n,v,fixed)
+  val left = this.shuffle(lvec(w,n),moved,b"zeroinitializer",n,k,1u64)
+  this.vbin(b"or",w,n,fixed,left)
+}
+partial fun LL.compress(&mut this,w: U64,n: U64,a: &Bytes,b: &Bytes,out: &mut Buf<Bytes>) {
+  val t = lvec(w,n)
+  val mask = this.resize(64u64,n,b)
+  val bits = this.cast(b"bitcast",lint(n),lvec(1u64,n),mask)
+  val keep = this.cast(b"sext",lvec(1u64,n),t,bits)
+  var gaps = this.vbin(b"add",w,n,keep,lsplat(w,n,1u128))
+  var k = 1u64
+  while (k <= n/2u64) {
+    val right = this.shuffle(t,b"zeroinitializer",gaps,n,n-k,1u64)
+    gaps = this.vbin(b"add",w,n,gaps,right)
+    k = k*2u64
+  }
+  var x = this.vbin(b"and",w,n,a,keep)
+  gaps = this.vbin(b"and",w,n,gaps,keep)
+  k = 1u64
+  while (k <= n/2u64) {
+    val bit = this.vbin(b"and",w,n,gaps,lsplat(w,n,k.toU128()))
+    val stay = this.vbin(b"eq",w,n,bit,b"zeroinitializer")
+    x = this.compactStep(w,n,x,stay,k)
+    gaps = this.compactStep(w,n,gaps,stay,k)
+    k = k*2u64
+  }
+  val count = this.unary(ll2(b"ctpop.i", lnum(n)),lint(n),lint(n),mask)
+  out.push(x)
+  out.push(this.resize(n,64u64,count))
+}
+
+partial fun LL.vector(&mut this,op: &LPrim,vs: &Buf<Bytes>,out: &mut Buf<Bytes>) {
+  val a = vs[0].share()
+  val b = if (vs.len > 1u64) vs[1].share() else Bytes()
+  val c = if (vs.len > 2u64) vs[2].share() else Bytes()
+  val w = op.num(0u64)
+  val n = op.num(1u64)
+  val k = op.num(2u64)
+  val t = lvec(w,n)
+  if (op.op(b"cons")) {
+    var x = lcopy(b"poison")
+    for (j in 0u64 until vs.len) { x = this.bind(ll10(b"insertelement ", t, b" ", x, b", i", lnum(w), b" ", vs[j], b", i32 ", lnum(j))) }
+    out.push(x)
+  } else if (op.op(b"splat")) {
+    val x = this.bind(ll7(b"insertelement ", t, b" poison, i", lnum(w), b" ", a, b", i32 0"))
+    out.push(this.shuffle(t,x,b"poison",n,0u64,0u64))
+  } else if (op.op(b"bin")) { out.push(this.vbin(op.words[2],w,n,a,b)) }
+  else if (op.op(b"mulLane")) {
+    val y = this.shuffle(t,b,b"poison",n,k,0u64)
+    out.push(this.vbin(if (op.flag(0u64)) b"mulHiDblRound" else b"mul",w,n,a,y))
+  } else if (op.op(b"mulAcc")) {
+    val y = if (op.nums.len > 2u64) this.shuffle(t,c,b"poison",n,k,0u64) else c.share()
+    val prod = this.vbin(b"mul",w,n,b,y)
+    out.push(this.vbin(if (op.flag(0u64)) b"sub" else b"add",w,n,a,prod))
+  } else if (op.op(b"not")) { out.push(this.vbin(b"xor",w,n,a,lsplat(w,n,lmask(w)))) }
+  else if (op.op(b"shift")) { out.push(this.vshift(op.words[2],w,n,k,a)) }
+  else if (op.op(b"mulWide") || op.op(b"mulWideS")) {
+    val sg = op.op(b"mulWideS")
+    val acc = sg && op.flag(0u64)
+    val offset = if (op.flag(if (sg) 1u64 else 0u64)) n/2u64 else 0u64
+    val wide = lvec(2u64*w,n/2u64)
+    var inputs = Buf<Bytes>()
+    for (j in 0u64 until 2u64) {
+      val x = this.shuffle(t,vs[if (acc) j+1u64 else j],b"poison",n/2u64,offset,1u64)
+      inputs.push(this.cast(if (sg) b"sext" else b"zext",lvec(w,n/2u64),wide,x))
+    }
+    val prod = this.bind(ll6(b"mul ", wide, b" ", inputs[0], b", ", inputs[1]))
+    out.push(if (acc) this.bind(ll6(b"add ", wide, b" ", a, b", ", prod)) else prod)
+  } else if (op.op(b"lane")) { out.push(this.bind(ll6(b"extractelement ", t, b" ", a, b", i32 ", lnum(k)))) }
+  else if (op.op(b"withLane")) { out.push(this.bind(ll10(b"insertelement ", t, b" ", a, b", i", lnum(w), b" ", b, b", i32 ", lnum(k)))) }
+  else if (op.op(b"shuffle") || op.op(b"shuffle2")) {
+    var mask = Bytes()
+    for (j in 2u64 until op.nums.len) { lcomma(mask); mask.append(ll2(b"i32 ", lnum(op.nums[j]))) }
+    val y = if (op.op(b"shuffle")) b"poison" else b.share()
+    out.push(this.bind(ll13(b"shufflevector ", t, b" ", a, b", ", t, b" ", y, b", <", lnum(op.nums.len-2u64), b" x i32> <", mask, b">")))
+  } else if (op.op(b"cast")) { out.push(this.cast(b"bitcast",t,lvec(k,op.num(3u64)),a)) }
+  else if (op.op(b"eor3") || op.op(b"xar")) {
+    val x = this.vbin(b"xor",64u64,w,a,b)
+    out.push(if (op.op(b"xar")) this.vshift(b"rotr",64u64,w,n,x) else this.vbin(b"xor",64u64,w,x,c))
+  } else if (op.op(b"rax1")) {
+    val x = this.vshift(b"rotl",64u64,w,1u64,b)
+    out.push(this.vbin(b"xor",64u64,w,a,x))
+  } else if (op.op(b"bcax")) {
+    val inv = this.vbin(b"xor",64u64,w,c,lsplat(64u64,w,lmask(64u64)))
+    val x = this.vbin(b"and",64u64,w,b,inv)
+    out.push(this.vbin(b"xor",64u64,w,a,x))
+  } else if (op.op(b"lookup") || op.op(b"tbl16")) { out.push(this.table(op.op(b"tbl16"),w,n,a,b)) }
+  else if (op.op(b"deinterleave3") || op.op(b"deinterleave4")) {
+    val stride = if (op.op(b"deinterleave3")) 3u64 else 4u64
+    for (j in 0u64 until stride) { out.push(this.shuffle(lvec(8u64,stride*16u64),a,b"poison",16u64,j,stride)) }
+  } else if (op.op(b"interleave3") || op.op(b"interleave4")) {
+    var x = lcopy(b"poison")
+    for (j in 0u64 until 16u64*vs.len) {
+      val v = this.bind(ll4(b"extractelement <16 x i8> ", vs[j%vs.len], b", i32 ", lnum(j/vs.len)))
+      x = this.bind(ll8(b"insertelement <", lnum(16u64*vs.len), b" x i8> ", x, b", i8 ", v, b", i32 ", lnum(j)))
+    }
+    out.push(x)
+  } else if (op.op(b"reduce")) {
+    if (op.sub(b"mask")) {
+      val v = this.bind(ll5(b"icmp slt ", t, b" ", a, b", zeroinitializer"))
+      out.push(this.mask64(n,v))
+    } else if (op.sub(b"any") || op.sub(b"all")) {
+      val cmp = this.bind(ll5(b"icmp ne ", t, b" ", a, b", zeroinitializer"))
+      val fn = if (op.sub(b"any")) b"or" else b"and"
+      out.push(this.unary(ll5(b"vector.reduce.", fn, b".v", lnum(n), b"i1"),b"i1",lvec(1u64,n),cmp))
+    } else {
+      val fn = if (op.sub(b"max")) b"umax" else if (op.sub(b"min")) b"umin" else b"or"
+      out.push(this.unary(ll6(b"vector.reduce.", fn, b".v", lnum(n), b"i", lnum(w)),lint(w),t,a))
+    }
+  } else if (op.op(b"blend")) {
+    val diff = this.vbin(b"xor",w,n,b,c)
+    val x = this.vbin(b"and",w,n,a,diff)
+    out.push(this.vbin(b"xor",w,n,c,x))
+  } else if (op.op(b"popcount")) { out.push(this.unary(ll4(b"ctpop.v", lnum(n), b"i", lnum(w)),t,t,a)) }
+  else if (op.op(b"concat")) { out.push(this.shuffle(t,a,b,2u64*n,0u64,1u64)) }
+  else if (op.op(b"half")) { out.push(this.shuffle(t,a,b"poison",n/2u64,if (op.flag(0u64)) n/2u64 else 0u64,1u64)) }
+  else if (op.op(b"compress")) { this.compress(8u64,w,a,b,out) }
+  else if (op.op(b"compressWide")) { this.compress(w,n,a,b,out) }
+  else if (op.op(b"maskBits")) {
+    val v = this.vbin(b"and",8u64,w,a,llanes(8u64,w,0u128,0u64,true))
+    val bits = this.bind(ll5(b"icmp ne <", lnum(w), b" x i8> ", v, b", zeroinitializer"))
+    out.push(this.mask64(w,bits))
+  } else { this.fail() }
+}

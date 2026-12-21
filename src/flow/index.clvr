@@ -1,0 +1,70 @@
+package cleverc
+
+partial fun lcopy(s: &Bytes): Bytes {
+  var r = Buf<U8>.withCapacity(s.len)
+  r.append(s)
+  r
+}
+
+// Keys have insertion indices. Only the explicit sorted permutation of
+// declarations is printed. Bucket order is never observable.
+data FlowIndex(val keys: Buf<Bytes>, val slots: Buf<U64>)
+partial fun flowIndex(n: U64): FlowIndex = FlowIndex(Buf<Bytes>(), Buf<U64>.zeros(2u64 * n + 17u64))
+partial fun FlowIndex.slot(&this, key: &Bytes): U64 {
+  var h = 2166136261u64
+  for (j in 0u64 until key.len) { h = (h ^ key[j].toU64()) *% 16777619u64 }
+  var p = h % this.slots.len
+  while (this.slots[p] != 0u64 && !feq(this.keys[this.slots[p]-1u64],key)) {
+    p = (p + 1u64) % this.slots.len
+  }
+  p
+}
+partial fun FlowIndex.find(&this, key: &Bytes): U64 = this.slots[this.slot(key)]
+partial fun FlowIndex.add(&mut this, key: &Bytes): U64 {
+  if (this.keys.len * 2u64 >= this.slots.len) {
+    var larger = flowIndex(this.slots.len)
+    for (j in 0u64 until this.keys.len) {
+      val p = larger.slot(this.keys[j])
+      larger.keys.push(this.keys[j].share())
+      larger.slots[p] = j + 1u64
+    }
+    this = larger
+  }
+  val p = this.slot(key)
+  if (this.slots[p] == 0u64) {
+    this.keys.push(lcopy(key))
+    this.slots[p] = this.keys.len
+  }
+  this.slots[p]
+}
+
+partial fun lless(x: &Bytes, y: &Bytes): Bool {
+  var j = 0u64
+  while (j < x.len && j < y.len) {
+    if (x[j] != y[j]) { return x[j] < y[j] }
+    j = j + 1u64
+  }
+  x.len < y.len
+}
+partial fun lsorted(xs: &Buf<Bytes>): Buf<U64> {
+  var a = Buf<U64>()
+  for (j in 0u64 until xs.len) { a.push(j) }
+  var w = 1u64
+  while (w < xs.len) {
+    var b = Buf<U64>.withCapacity(xs.len)
+    var p = 0u64
+    while (p < xs.len) {
+      var u = p
+      var v = p + w
+      while (b.len < p + 2u64*w && b.len < xs.len) {
+        if (v >= xs.len || v == p+2u64*w || (u < p+w && lless(xs[a[u]],xs[a[v]]))) {
+          b.push(a[u]); u = u + 1u64
+        } else { b.push(a[v]); v = v + 1u64 }
+      }
+      p = p + 2u64*w
+    }
+    a = b
+    w = w * 2u64
+  }
+  a
+}
