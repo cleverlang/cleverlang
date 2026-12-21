@@ -1,0 +1,360 @@
+package cleverc
+
+import self.mirror.syntax.*
+import std.strings.*
+
+// Array and table children are indices in Toml.values.
+enum TVal {
+  Str(val s: String), Int(val n: String), Bool(val b: Bool),
+  Arr(val xs: Buf<U64>), Table(val kvs: Buf<TEntry>)
+}
+data TEntry(val key: String, val value: U64)
+data TSection(val name: String, val kvs: Buf<TEntry>)
+data Toml(val sections: Buf<TSection>, val values: Buf<TVal>)
+data Dep(val name: String, val path: String? = null, val hash: String? = null,
+  val git: String? = null, val rev: String? = null, val url: String? = null, val caps: Buf<String>? = null)
+data Target(val name: String, val entry: String, val sandbox: Bool = false)
+data ProfileOverrides(val name: String, val kvs: Buf<StringPair>)
+data Manifest(val name: String?, val deps: Buf<Dep>, val objects: Buf<String>, val heap: String?,
+  val stack: String?, val codeBudget: String?, val consensus: Bool, val members: Buf<String>,
+  val workspace: Bool, val bins: Buf<Target>, val tests: Buf<Target>,
+  val profiles: Buf<ProfileOverrides>, val overrides: Buf<Dep>)
+
+fun emptyManifest(): Manifest = Manifest(null,Buf<Dep>(),Buf<String>(),null,null,null,false,
+  Buf<String>(),false,Buf<Target>(),Buf<Target>(),Buf<ProfileOverrides>(),Buf<Dep>())
+
+fun isBare(c: U32): Bool = isIdentChar(c) || c == 45
+partial fun tomlName(s: &String, dot: Bool, dash: Bool): Bool {
+  for (c in s.codepoints()) {
+    if (!isIdentChar(c) && !(dot && c == 46) && !(dash && c == 45)) { return false }
+  }
+  s.len != 0
+}
+partial fun uncomment(l: &String): String {
+  var b = stringBuilder()
+  var quoted = false
+  var esc = false
+  for (c in l.codepoints()) {
+    if (!quoted && c == 35) { break }
+    if (c == 34 && !esc) { quoted = !quoted }
+    esc = quoted && !esc && c == 92
+    b.addChar(c)
+  }
+  b.build()
+}
+data TomlLine(val cs: Buf<U32>, val i: U64, val ln: U64)
+partial fun TomlLine.peek(&this): U32 = if (this.i < this.cs.len) this.cs[this.i] else 0x110000u32
+partial fun TomlLine.skipWs(&mut this) {
+  while (isHSpace(this.peek())) { this.i += 1 }
+}
+partial fun TomlLine.take(&mut this, c: U32): Bool {
+  if (this.peek() != c) { return false }
+  this.i += 1
+  true
+}
+partial fun TomlLine.strBody(&mut this): Result<String,String> {
+  var b = stringBuilder()
+  while (this.i < this.cs.len) {
+    val c = this.peek()
+    this.i += 1
+    if (c == 34) { return Ok(b.build()) }
+    if (c == 92 && this.i < this.cs.len) {
+      val x = this.peek()
+      if (x != 34 && x != 92) {
+        var ch = stringBuilder()
+        ch.addChar(x)
+        return Err("line ${this.ln}: unknown escape `\\${ch.build()}`")
+      }
+      b.addChar(x)
+      this.i += 1
+    } else { b.addChar(c) }
+  }
+  Err("line ${this.ln}: unterminated string")
+}
+partial fun TomlLine.bare(&mut this): String {
+  var b = stringBuilder()
+  while (isBare(this.peek())) { b.addChar(this.peek()); this.i += 1 }
+  b.build()
+}
+partial fun TomlLine.key(&mut this): Result<String,String> {
+  this.skipWs()
+  val start = this.i
+  val k = if (this.take(34)) this.strBody()? else this.bare()
+  if (k.len == 0 && this.i == start) { return Err("line ${this.ln}: expected a key") }
+  this.skipWs()
+  if (!this.take(61)) { return Err("line ${this.ln}: expected `=` after `$k`") }
+  Ok(k)
+}
+partial fun containsKey(es: &Buf<TEntry>, k: &String): Bool {
+  for (i in 0u64 until es.len) { if (es[i].key == k) { return true } }
+  false
+}
+partial fun TomlLine.value(&mut this, vs: &mut Buf<TVal>): Result<U64,String> {
+  this.skipWs()
+  if (this.take(34)) { vs.push(TVal.Str(this.strBody()?)) }
+  else if (this.take(91)) {
+    var xs = Buf<U64>()
+    this.skipWs()
+    while (!this.take(93)) {
+      xs.push(this.value(vs)?)
+      this.skipWs()
+      if (this.take(93)) { break }
+      if (!this.take(44)) { return Err("line ${this.ln}: expected `,` or `]` in an array") }
+      this.skipWs()
+    }
+    vs.push(TVal.Arr(xs))
+  } else if (this.take(123)) {
+    var fs = Buf<TEntry>()
+    this.skipWs()
+    while (!this.take(125)) {
+      val k = this.key()?
+      val v = this.value(vs)?
+      if (containsKey(fs,k)) { return Err("line ${this.ln}: `$k` is set twice") }
+      fs.push(TEntry(k,v))
+      this.skipWs()
+      if (this.take(125)) { break }
+      if (!this.take(44)) { return Err("line ${this.ln}: expected `,` or `}` in an inline table") }
+      this.skipWs()
+    }
+    vs.push(TVal.Table(fs))
+  } else {
+    val s = this.bare()
+    if (s == "true" || s == "false") { vs.push(TVal.Bool(s == "true")) }
+    else if (digitsOnly(s)) { vs.push(TVal.Int(canonicalDigits(s.utf8))) }
+    else { return Err("line ${this.ln}: expected a value, got `$s`") }
+  }
+  Ok(vs.len-1)
+}
+partial fun parseToml(text: &String): Result<Toml,String> {
+  var secs = Buf<TSection>()
+  var vs = Buf<TVal>()
+  secs.push(TSection("",Buf<TEntry>()))
+  val lines = text.split("\n")
+  for (i in 0u64 until lines.size()) {
+    val ln = i+1
+    val l = uncomment(lines.at(i)).trim()
+    if (l.startsWith("[")) {
+      val arr = l.startsWith("[[")
+      val end = if (arr) "]]" else "]"
+      val kind = if (arr) "table array" else "section"
+      if (!l.endsWith(end)) { return Err("line $ln: expected `$end` to close the $kind header") }
+      val n = if (l.len < end.len*2) "" else l.slice(end.len,l.len-end.len)!!.trim()
+      if (!tomlName(n,true,true)) { return Err("line $ln: bad $kind name `$n`") }
+      if (!arr) {
+        for (j in 0u64 until secs.len) {
+          if (secs[j].name == n) { return Err("line $ln: section `[$n]` appears twice") }
+        }
+      }
+      secs.push(TSection(if (arr) "[[$n]]" else n,Buf<TEntry>()))
+    } else if (l.len > 0) {
+      var cur = TomlLine(codeArray(l),0,ln)
+      val k = cur.key()?
+      val v = cur.value(vs)?
+      cur.skipWs()
+      if (cur.i != cur.cs.len) { return Err("line $ln: unexpected text after the value") }
+      val j = secs.len-1
+      if (containsKey(secs[j].kvs,k)) { return Err("line $ln: `$k` is set twice in `[${secs[j].name}]`") }
+      secs[j].kvs.push(TEntry(k,v))
+    }
+  }
+  Ok(Toml(secs,vs))
+}
+
+partial fun strOf(file: &String, location: &String, key: &String, v: &TVal): Result<String,String> {
+  if (v is TVal.Str) { return Ok(v.s.share()) }
+  Err("$file: `$key` in $location must be a string")
+}
+partial fun Toml.strings(&this, file: &String, location: &String, key: &String, xs: &Buf<U64>): Result<Buf<String>,String> {
+  var out = Buf<String>()
+  for (i in 0u64 until xs.len) { out.push(strOf(file,location,key,this.values[xs[i]])?) }
+  Ok(out)
+}
+partial fun Toml.parseDep(&this, file: &String, k: &String, v: &TVal, override: Bool): Result<Dep,String> {
+  val what = if (override) "override" else "dependency"
+  val loc = "$what `$k`"
+  if (v !is TVal.Table) { return Err("$file: $loc must be an inline table `{ path = \"..\", hash = \"sha256:..\" }`") }
+  var d = Dep(k.share())
+  for (i in 0u64 until v.kvs.len) {
+    val f = v.kvs[i].key.share()
+    val x = this.values[v.kvs[i].value].share()
+    if (f == "caps") {
+      if (override) { return Err("$file: $loc: `caps` belongs to the dependency in [deps]") }
+      if (x !is TVal.Arr) { return Err("$file: $loc: `caps` must be an array of capability names") }
+      val cs = this.strings(file,loc,f,x.xs)?
+      for (j in 0u64 until cs.len) {
+        if (!tomlName(cs[j],false,false)) { return Err("$file: $loc: `${cs[j]}` is not a capability name") }
+      }
+      d.caps = cs
+    } else {
+      val s = strOf(file,loc,f,x)?
+      if (f == "path") { d.path = s }
+      else if (f == "hash") {
+        if (!s.startsWith("sha256:") || s.charCount() != 71) { return Err("$file: $loc: `hash` must be `sha256:` and 64 hex digits") }
+        d.hash = s
+      } else if (f == "git") { d.git = s }
+      else if (f == "rev") { d.rev = s }
+      else if (f == "url") { d.url = s }
+      else {
+        val tail = if (override) "" else ", caps"
+        return Err("$file: $loc: unknown key `$f` (path, hash, git, rev, url$tail)")
+      }
+    }
+  }
+  if (d.hash.share() == null) {
+    if (d.path.share() == null) { return Err("$file: $loc needs a `path` or a `hash`") }
+    if (d.git.share() != null || d.url.share() != null) { return Err("$file: $loc: a git or url source must be pinned by `hash`") }
+  }
+  Ok(d)
+}
+
+partial fun isPkgName(n: &String): Bool {
+  val parts = n.split(".")
+  for (i in 0u64 until parts.size()) {
+    val s = parts.at(i)
+    if (!tomlName(s,false,false)) { return false }
+    val b = s.utf8
+    if (isDigit(b[0].toU32())) { return false }
+  }
+  n.len > 0
+}
+partial fun Toml.target(&this, file: &String, sec: &TSection): Result<Target,String> {
+  val sn = sec.name.share()
+  var name: String? = null
+  var entry: String? = null
+  var sandbox = false
+  for (i in 0u64 until sec.kvs.len) {
+    val k = sec.kvs[i].key.share()
+    val v = this.values[sec.kvs[i].value].share()
+    if (k == "sandbox" && sn == "[[bin]]") {
+      if (v !is TVal.Bool) { return Err("$file: $sn `sandbox` is `true` or `false`") }
+      sandbox = v.b
+    } else {
+      val x = strOf(file,sn,k,v)?
+      if (k == "name") {
+        if (!tomlName(x,false,true)) { return Err("$file: $sn name `$x` must be letters, digits, `_` and `-`") }
+        name = x
+      } else if (k == "entry") {
+        if (x.startsWith("/") || "/$x/".contains("/../")) { return Err("$file: $sn entry `$x` must be a path inside the package") }
+        entry = x
+      } else {
+        val tail = if (sn == "[[bin]]") ", sandbox" else ""
+        return Err("$file: unknown key `$k` in $sn (name, entry$tail)")
+      }
+    }
+  }
+  val n = name ?: return Err("$file: $sn needs `name`")
+  val e = entry ?: return Err("$file: $sn `$n` needs `entry`")
+  Ok(Target(n,e,sandbox))
+}
+partial fun hasTarget(xs: &Buf<Target>, n: &String): Bool {
+  for (i in 0u64 until xs.len) { if (xs[i].name == n) { return true } }
+  false
+}
+partial fun Toml.buildKey(&this, file: &String, m: &mut Manifest, k: &String, v: &TVal): Result<Bool,String> {
+  if ((k == "limits" || k == "budget") && v is TVal.Table) {
+    for (i in 0u64 until v.kvs.len) {
+      val f = v.kvs[i].key.share()
+      val s = strOf(file,"[build] $k",f,this.values[v.kvs[i].value])?
+      if (k == "budget") {
+        if (f != "code") { return Err("$file: unknown budget `$f` (code)") }
+        m.codeBudget = s
+      } else if (f == "heap") { m.heap = s }
+      else if (f == "stack") { m.stack = s }
+      else { return Err("$file: unknown limit `$f` (heap, stack)") }
+    }
+  } else if (k == "consensus" && v is TVal.Bool) { m.consensus = v.b }
+  else { return Err("$file: unknown or ill-typed key `$k` in [build] (limits, budget, consensus)") }
+  Ok(true)
+}
+partial fun Toml.profile(&this, file: &String, sec: &TSection): Result<ProfileOverrides,String> {
+  val sn = sec.name.share()
+  val pn = sn.slice(8,sn.len)!!
+  if (pn != "dev" && pn != "release" && pn != "asan" && pn != "freestanding") {
+    return Err("$file: unknown profile `[$sn]` (profile.dev, profile.release, profile.asan, profile.freestanding)")
+  }
+  var kv = Buf<StringPair>()
+  for (i in 0u64 until sec.kvs.len) {
+    val k = sec.kvs[i].key.share()
+    val v = this.values[sec.kvs[i].value].share()
+    if (k == "opt-level" && v is TVal.Int) { kv.push(StringPair(k,v.n.share())) }
+    else if ((k == "opt-level" || k == "tv") && v is TVal.Str) { kv.push(StringPair(k,v.s.share())) }
+    else if ((k == "debug" || k == "lto" || k == "require-noabort") && v is TVal.Bool) {
+      kv.push(StringPair(k,"${v.b}"))
+    } else { return Err("$file: unknown or ill-typed key `$k` in [$sn] (opt-level, lto, debug, tv, require-noabort)") }
+  }
+  Ok(ProfileOverrides(pn,kv))
+}
+partial fun parseManifest(file: &String, text: &String): Result<Manifest,String> {
+  val parsed = parseToml(text)
+  val t = when (parsed) {
+    is Err -> { return Err("$file: ${parsed.error}") }
+    is Ok -> parsed.value.share()
+  }
+  var m = emptyManifest()
+  var names = Buf<String>()
+  var overrides = Buf<String>()
+  for (i in 0u64 until t.sections.len) {
+    val sec = t.sections[i].share()
+    val sn = sec.name.share()
+    if (sn == "") {
+      if (sec.kvs.len != 0) { return Err("$file: keys must be inside a section (`[package]`, `[deps]`, ...)") }
+    } else if (sn == "[[bin]]" || sn == "[[test]]") {
+      val target = t.target(file,sec)?
+      val bin = sn == "[[bin]]"
+      if (if (bin) hasTarget(m.bins,target.name) else hasTarget(m.tests,target.name)) {
+        return Err("$file: two $sn targets are named `${target.name}`")
+      }
+      if (bin) { m.bins.push(target) } else { m.tests.push(target) }
+    } else if (sn.startsWith("profile.")) {
+      m.profiles.push(t.profile(file,sec)?)
+    } else {
+      if (sn != "package" && sn != "deps" && sn != "override" && sn != "workspace" && sn != "link" && sn != "build") {
+        return Err("$file: unknown section `[$sn]` (package, deps, link, build, workspace, override, profile.*, [[bin]], [[test]])")
+      }
+      for (j in 0u64 until sec.kvs.len) {
+        val k = sec.kvs[j].key.share()
+        val v = t.values[sec.kvs[j].value].share()
+        if (sn == "package") {
+          if (k != "name") { return Err("$file: unknown key `$k` in [package] (only `name`)") }
+          val n = strOf(file,"[package]",k,v)?
+          if (!isPkgName(n)) { return Err("$file: package name `$n` must be dotted identifiers (`a.b`)") }
+          if (n == "self" || n.startsWith("self.")) {
+            return Err("$file: package name `$n`: `self` is reserved (`import self.net..` names this package's own modules)")
+          }
+          m.name = n
+        } else if (sn == "deps") {
+          m.deps.push(t.parseDep(file,k,v,false)?)
+          names.push(k)
+        } else if (sn == "override") {
+          val d = t.parseDep(file,k,v,true)?
+          if (strMember(overrides,k)) { return Err("$file: `$k` is overridden twice") }
+          overrides.push(k)
+          m.overrides.push(d)
+        } else if (sn == "workspace") {
+          if (k != "members" || v !is TVal.Arr) { return Err("$file: unknown key `$k` in [workspace] (only `members = [\"..\"]`)") }
+          val ms = t.strings(file,"[workspace]",k,v.xs)?
+          for (l in 0u64 until ms.len) {
+            if (ms[l].startsWith("/")) { return Err("$file: [workspace] member `${ms[l]}` must be a relative path") }
+          }
+          m.members = ms
+        } else if (sn == "link") {
+          if (k != "objects" || v !is TVal.Arr) { return Err("$file: unknown key `$k` in [link] (only `objects = [\"..\"]`)") }
+          m.objects = t.strings(file,"[link]",k,v.xs)?
+        } else { t.buildKey(file,m,k,v)? }
+      }
+      if (sn == "workspace") { m.workspace = true }
+      if (sn == "package" && m.name.share() == null) { return Err("$file: [package] needs `name`") }
+    }
+  }
+  for (i in 0u64 until names.len) {
+    for (j in 0u64 until i) {
+      if (names[j] == names[i]) { return Err("$file: a dependency is listed twice") }
+    }
+  }
+  for (i in 0u64 until names.len) {
+    if (names[i] == "self" || names[i].startsWith("self.")) {
+      return Err("$file: a dependency named `self`: `self` is reserved (`import self..` names this package's own modules)")
+    }
+  }
+  Ok(m)
+}
