@@ -110,6 +110,17 @@ partial fun wireMono(p: &MpProgram): Result<MpProgram,String> {
   Ok(mpShareBorrowedReads(mpResolvePlain(d)))
 }
 partial fun wireCheck(msg: String): Result<Bool,String> = if (msg == "") Ok(true) else Err(msg)
+partial fun wireRunCaps(p: MpProgram,caps: Buf<String>,models: &mut Buf<MpPair>,outCaps: &mut Buf<String>): Result<MpProgram,String> {
+  val world = mpCapsRun(McWorld(p,caps,Buf<MpPair>()),false)?
+  models = world.worldModels.share()
+  outCaps = world.worldCaps.share()
+  Ok(world.prog.share())
+}
+partial fun wireRunStack(p: MpProgram,limit: U64?,points: &mut Buf<MpStackPoint>): Result<MpProgram,String> {
+  val stack = mpStackRun(MpStack(p,limit,Buf<MpStackPoint>()))?
+  points = stack.points.share()
+  Ok(stack.prog.share())
+}
 partial fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool): Result<ElabOutput,String> {
   var w = passArena(a)
   var p = w.project(a,raw)
@@ -117,8 +128,10 @@ partial fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool): Result<ElabOutput
   val boundary = wireBoundary(p)?
   val kernel = wireCheck(mpKernelCheck(p))?
   p = mpHintsEraseClaims(p)
-  val world = mpCapsRun(McWorld(p,passNames(raw.worldCaps),Buf<MpPair>()),false)?
-  p = mpEffectsRun(world.prog)?
+  var worldModels = Buf<MpPair>()
+  var worldCaps = Buf<String>()
+  p = wireRunCaps(p,passNames(raw.worldCaps),worldModels,worldCaps)?
+  p = mpEffectsRun(p)?
   val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels))?
   for (i in 0u64 until raw.reduces.len) {
     val n = String(raw.reduces[i].name.share())
@@ -129,20 +142,20 @@ partial fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool): Result<ElabOutput
   }
   p = mpSecrecyCheck(p,w.meta)?
   p = mpParRun(p)?
-  val stack = mpStackRun(MpStack(p,raw.stackLimit,Buf<MpStackPoint>()))?
-  p = stack.prog.share()
+  var stackPoints = Buf<MpStackPoint>()
+  p = wireRunStack(p,raw.stackLimit,stackPoints)?
   val ownership = wireCheck(mpOwnershipCheckProgram(p))?
   val moves = wireCheck(mpMovesCheckProgram(p))?
   val proofs = wireCheck(wireProofs(p))?
   var live = Buf<MpFunc>()
   for (i in 0u64 until p.funcs.len) { if (!p.funcs[i].flags.comptime) { live.push(p.funcs[i].share()) } }
   p.funcs = live
-  if (opt) { p = mpNativeApply(p) }
+  if (opt) { mpNativeApplyMut(p) }
   var r = restoreArena(p.ir,w.prims,a.labels)
   var core = r.restore(p,raw)
-  core.stackPoints = r.restoreStackPoints(p.ir,stack.points)
-  core.worldModels = r.restoreNamePairs(p.ir,world.worldModels)
-  core.worldCaps = wireListString(world.worldCaps)
+  core.stackPoints = r.restoreStackPoints(p.ir,stackPoints)
+  core.worldModels = r.restoreNamePairs(p.ir,worldModels)
+  core.worldCaps = wireListString(worldCaps)
   Ok(ElabOutput(core,Buf<IndexEntry>(),r.a.share()))
 }
 partial fun wireHasAddress(p: &MpProgram,seen: &Buf<String>,id: U64): Bool {

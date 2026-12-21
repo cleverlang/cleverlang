@@ -97,13 +97,103 @@ partial fun mnCheckPair(
   }
   ""
 }
+partial fun mnRewriteExpr(ir: &mut MpIR, ps: &Buf<MpPair>, id: U64): U64 {
+  if (id == 0) { return 0 }
+  val x = ir.node(id)
+  val f = x.form.share()
+  var form = f.share()
+  var changed = false
+  if (f is MpForm.Call) {
+    val j = mpFindPair(ps, f.callee)
+    if (j != 0) {
+      changed = true
+      form = MpForm.Call(ps[j - 1].value.share())
+    }
+  }
+  val oldKids = x.kids.share()
+  var ks = Buf<U64>()
+  if (changed) {
+    for (i in 0u64 until oldKids.len) { ks.push(mnRewriteExpr(ir, ps, oldKids[i])) }
+    return ir.add(x.ty, x.pos, form, ks)
+  }
+  for (i in 0u64 until oldKids.len) {
+    val oldK = oldKids[i]
+    val newK = mnRewriteExpr(ir, ps, oldK)
+    if (newK != oldK && !changed) {
+      changed = true
+      for (j in 0u64 until i) { ks.push(oldKids[j]) }
+    }
+    if (changed) { ks.push(newK) }
+  }
+  if (!changed) { return id }
+  ir.add(x.ty, x.pos, form, ks)
+}
+partial fun mnRewriteFunc(ir: &mut MpIR, ps: &Buf<MpPair>, f: &MpFunc, didChange: &mut Bool): MpFunc {
+  val body = mnRewriteExpr(ir, ps, f.body)
+  var changed = body != f.body
+  var pres = Buf<MpRequires>()
+  for (i in 0u64 until f.pres.len) {
+    val r = f.pres[i].share()
+    val c = mnRewriteExpr(ir, ps, r.clause)
+    if (c != r.clause) { changed = true }
+    pres.push(MpRequires(r.pos, c, r.text.share(), r.boundary))
+  }
+  var posts = Buf<MpEnsures>()
+  for (i in 0u64 until f.posts.len) {
+    val r = f.posts[i].share()
+    val c = mnRewriteExpr(ir, ps, r.claim)
+    if (c != r.claim) { changed = true }
+    posts.push(MpEnsures(r.pos, c, r.text.share(), r.proof.share(), r.proofPos))
+  }
+  var invs = Buf<MpLoopInv>()
+  for (i in 0u64 until f.loopInvs.len) {
+    val r = f.loopInvs[i].share()
+    val c = mnRewriteExpr(ir, ps, r.claim)
+    if (c != r.claim) { changed = true }
+    invs.push(MpLoopInv(r.pos, c, r.text.share(), r.start.share(), r.step.share(), r.proofPos))
+  }
+  if (!changed) { return f.share() }
+  didChange = true
+  MpFunc(
+    f.pos,
+    f.name.share(),
+    f.params.share(),
+    f.ret,
+    body,
+    f.flags.share(),
+    pres,
+    posts,
+    invs,
+    f.retLabels,
+    f.bindLabels.share(),
+    f.decreasesList.share(),
+    f.recGroup.share(),
+    f.eff,
+    f.tparams.share(),
+    f.instOf.share(),
+    f.bounds.share(),
+    f.hostSig.share()
+  )
+}
+partial fun mpNativeApplyMut(p: &mut MpProgram) {
+  val ps = mnPairs(p)
+  if (ps.len == 0) { return }
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    var didChange = false
+    val nf = mnRewriteFunc(p.ir, ps, f, didChange)
+    if (didChange) { p.funcs[i] = nf }
+  }
+}
 partial fun mpNativeApply(p: &MpProgram): MpProgram {
   val ps = mnPairs(p)
   if (ps.len == 0) { return p.share() }
-  val m = McSub(Buf<MpPair>(), ps, Buf<MpPair>())
   var ir = p.ir.share()
   var fs = Buf<MpFunc>()
-  for (i in 0u64 until p.funcs.len) { fs.push(mcFunc(ir, m, p.funcs[i], false, false)) }
+  for (i in 0u64 until p.funcs.len) {
+    var didChange = false
+    fs.push(mnRewriteFunc(ir, ps, p.funcs[i], didChange))
+  }
   MpProgram(
     ir,
     p.datas.share(),
