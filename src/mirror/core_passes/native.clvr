@@ -1,0 +1,174 @@
+package cleverc
+
+partial fun mnPairs(p: &MpProgram): Buf<MpPair> {
+  var pairs = Buf<MpPair>()
+  for (i in 0u64 until p.funcs.len) {
+    val alt = p.funcs[i].flags.native.share()
+    if (alt != null) { pairs.push(MpPair(p.funcs[i].name.share(), alt.share())) }
+  }
+  pairs
+}
+partial fun mnReaches(graph: &MrGraph, src: U64, dst: U64): Bool {
+  var seen = Buf<U64>.zeros(graph.first.len)
+  var work = mpOne(src)
+  while (work.len != 0) {
+    val k = work.pop()!!
+    if (k == dst) { return true }
+    if (k < seen.len && seen[k] == 0) {
+      seen[k] = 1
+      val es = graph.edges[k].share()
+      for (i in 0u64 until es.len) { work.push(es[es.len - i - 1]) }
+    }
+  }
+  false
+}
+partial fun mnLabels(ls: &Buf<MsLabel>, a: U64, b: U64): Bool {
+  if (a == b) { return true }
+  if (a < 2 || b < 2) { return false }
+  val x = ls[a - 2].share()
+  val y = ls[b - 2].share()
+  if (x.tuple != y.tuple || x.children.len != y.children.len) { return false }
+  for (i in 0u64 until x.children.len) { if (!mnLabels(
+    ls,
+    x.children[i],
+    y.children[i]
+  )) { return false } }
+  true
+}
+partial fun mnSig(ir: &MpIR, ls: &Buf<MsLabel>, a: &MpFunc, b: &MpFunc): Bool {
+  if (a.params.len != b.params.len || !mpTyEq(
+    ir,
+    a.ret,
+    b.ret
+  ) || !mnLabels(ls, a.retLabels, b.retLabels)) { return false }
+  for (i in 0u64 until a.params.len) {
+    val x = a.params[i].share()
+    val y = b.params[i].share()
+    if (x.mode != y.mode || !mpTyEq(
+      ir,
+      x.ty,
+      y.ty
+    ) || !mnLabels(ls, x.labels, y.labels)) { return false }
+  }
+  true
+}
+partial fun mnShow(ir: &MpIR, f: &MpFunc): String {
+  var ps = Buf<String>()
+  for (i in 0u64 until f.params.len) {
+    val q = f.params[i].share()
+    val mode = if (q.mode == "own") "" else if (q.mode == "ref") "&" else "&mut "
+    val t = mpTyText(ir, q.ty)
+    ps.push("${mode}${t}")
+  }
+  val args = mpJoin(ps, ", ", false)
+  val ret = mpTyText(ir, f.ret)
+  "(${args}): ${ret}"
+}
+partial fun mnCheckPair(
+  p: &MpProgram,
+  ls: &Buf<MsLabel>,
+  graph: &MrGraph,
+  i: U64,
+  alt: &String
+): String {
+  val f = p.funcs[i].share()
+  if (alt == f.name) { return "a function cannot be its own alternative" }
+  val j = mpFuncIdx(p.funcs, alt)
+  if (j == 0) { return "the alternative `${alt}` is not a function of this program" }
+  val gf = p.funcs[j - 1].share()
+  val a = gf.flags.share()
+  val hw = a.hw.share()
+  val native = a.native.share()
+  val inst = gf.instOf.share()
+  if (a.isExtern || a.isExport || a.isPartial || a.isSuspend || a.isKernel || hw != null ||
+      native != null || gf.tparams.len != 0 || inst != null || gf.pres.len != 0) {
+    return "the alternative `${alt}` must be a plain `fun` (no `export`, `extern`, `partial`, `suspend`, `kernel`, `@hw`, `@native`, type parameters or `requires`)"
+  }
+  if (!mnSig(p.ir, ls, f, gf)) {
+    val x = mnShow(p.ir, f)
+    val y = mnShow(p.ir, gf)
+    return "signature mismatch: `${f.name}` is ${x} and `${alt}` is ${y}"
+  }
+  if (gf.eff.isPartial || gf.eff.suspend) { return "the alternative `${alt}` must be logic (it is partial or suspends)" }
+  if (gf.eff.abort && !f.eff.abort) { return "the alternative `${alt}` can trap and `${f.name}` cannot" }
+  if (f.recGroup.len != 0) { return "the reference is recursive" }
+  if (mnReaches(graph, j - 1, graph.first[i])) {
+    return "the alternative `${alt}` calls `${f.name}` (directly or through its callees): on a native target that call would be a call of `${alt}`"
+  }
+  ""
+}
+partial fun mpNativeApply(p: &MpProgram): MpProgram {
+  val ps = mnPairs(p)
+  if (ps.len == 0) { return p.share() }
+  val m = McSub(Buf<MpPair>(), ps, Buf<MpPair>())
+  var ir = p.ir.share()
+  var fs = Buf<MpFunc>()
+  for (i in 0u64 until p.funcs.len) { fs.push(mcFunc(ir, m, p.funcs[i], false, false)) }
+  MpProgram(
+    ir,
+    p.datas.share(),
+    fs,
+    p.consts.share(),
+    p.laws.share(),
+    p.ctFuncs.share(),
+    p.generics.share(),
+    p.instances.share(),
+    p.traits.share(),
+    p.impls.share(),
+    p.genericImpls.share(),
+    p.caps.share()
+  )
+}
+partial fun mpNativeCheck(p: &MpProgram, ls: &Buf<MsLabel>): String {
+  if (mnPairs(p).len == 0) { return "" }
+  val before = mrGraph(p.ir, p.funcs, Buf<MpPair>(), true)
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val candidate = f.flags.native.share()
+    if (candidate != null) {
+      val alt = candidate.share()
+      val msg = mnCheckPair(p, ls, before, i, alt)
+      if (msg != "") { return mpError(
+        f.pos,
+        "`@native(${alt}) fun ${f.name}`: ${msg} (SPEC-v1 §8.5)"
+      ) }
+    }
+  }
+  val sub = mpNativeApply(p)
+  val graph = mrGraph(sub.ir, sub.funcs, Buf<MpPair>(), true)
+  val cs = mpSccs(graph)
+  for (i in 0u64 until cs.len) {
+    val comp = cs[i].share()
+    if (mrCycle(graph, comp)) {
+      val names = mrNames(p.funcs, comp)
+      for (j in 0u64 until comp.len) {
+        val group = p.funcs[graph.first[comp[j]]].recGroup.share()
+        for (k in 0u64 until names.len) {
+          if (!mpHas(group, names[k])) {
+            val shown = mpJoin(names, " → ", true)
+            val pos = p.funcs[graph.first[comp[0]]].pos
+            return mpError(
+              pos,
+              "`@native`: native alternatives introduce a recursive cycle (${shown}) (SPEC-v1 §8.5)"
+            )
+          }
+        }
+      }
+    }
+  }
+  var info = Buf<MpInfo>()
+  mpInfoOf(sub.ir, sub.funcs, info)
+  for (i in 0u64 until info.len) {
+    if (info[i].hasPar) {
+      val r = mpParRun(sub)
+      when (r) {
+        is Err -> { return r.error.share() }
+        is Ok -> {
+          val prog = r.value.share()
+          return mvParCheck(prog, mpHeapEnv(prog), true)
+        }
+      }
+    }
+  }
+  ""
+}

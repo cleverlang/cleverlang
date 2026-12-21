@@ -161,7 +161,8 @@ partial fun mvParBad(
   env: &Buf<Bool>,
   heap: &Buf<String>,
   pos: MpPos,
-  ss: &Buf<U64>
+  ss: &Buf<U64>,
+  native: Bool
 ): String {
   var what = ""
   for (i in 0u64 until ss.len) {
@@ -179,6 +180,10 @@ partial fun mvParBad(
     }
   }
   if (what == "") { return "" }
+  if (native) { return mpError(
+    pos,
+    "`@native`: par for bodies may not allocate (after `@native` substitution: ${what}; SPEC-v1 §8.5, SPEC-v3 §2.3)"
+  ) }
   mpError(
     pos,
     "par for bodies may not allocate (they read heap values through `&` but may not allocate, move, share or drop one: ${what}; SPEC-v3 §2.3)"
@@ -188,34 +193,8 @@ partial fun mpMovesCheckProgram(p: &MpProgram): String {
   val env = mpHeapEnv(p)
   val spawn = mvSpawn(p, env)
   if (spawn != "") { return spawn }
-  val heap = mvHeapFuncs(p, env)
-  for (i in 0u64 until p.funcs.len) {
-    val f = p.funcs[i].share()
-    if (f.body != 0) {
-      if (mpMark(f.name) != 0) {
-        val err = mvParBad(p.ir, env, heap, f.pos, mpOne(f.body))
-        if (err != "") { return err }
-      }
-      var ids = Buf<U64>()
-      mpWalk(p.ir, f.body, ids)
-      for (j in 0u64 until ids.len) {
-        val x = p.ir.node(ids[j])
-        if (x.form is MpForm.Block) {
-          for (k in 0u64 until x.kids.len - 1) {
-            val loop = p.ir.node(x.kids[k])
-            val a = loop.form.share()
-            if (a is MpForm.ForChunks) {
-              if (a.par != "seq") {
-                val ss = mpKids(loop, mpChunkCount(p.ir, loop), loop.kids.len)
-                val err = mvParBad(p.ir, env, heap, loop.pos, ss)
-                if (err != "") { return err }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
+  val parErr = mvParCheck(p, env, false)
+  if (parErr != "") { return parErr }
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     val inst = f.instOf.share()
@@ -244,6 +223,37 @@ partial fun mpMovesCheckProgram(p: &MpProgram): String {
             r.pos,
             "a `requires` clause of `${f.name}` moves a heap value"
           ) }
+        }
+      }
+    }
+  }
+  ""
+}
+partial fun mvParCheck(p: &MpProgram, env: &Buf<Bool>, native: Bool): String {
+  val heap = mvHeapFuncs(p, env)
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (f.body != 0) {
+      if (mpMark(f.name) != 0) {
+        val err = mvParBad(p.ir, env, heap, f.pos, mpOne(f.body), native)
+        if (err != "") { return err }
+      }
+      var ids = Buf<U64>()
+      mpWalk(p.ir, f.body, ids)
+      for (j in 0u64 until ids.len) {
+        val x = p.ir.node(ids[j])
+        if (x.form is MpForm.Block) {
+          for (k in 0u64 until x.kids.len - 1) {
+            val loop = p.ir.node(x.kids[k])
+            val a = loop.form.share()
+            if (a is MpForm.ForChunks) {
+              if (a.par != "seq") {
+                val ss = mpKids(loop, mpChunkCount(p.ir, loop), loop.kids.len)
+                val err = mvParBad(p.ir, env, heap, loop.pos, ss, native)
+                if (err != "") { return err }
+              }
+            }
+          }
         }
       }
     }
