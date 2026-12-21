@@ -4,13 +4,15 @@ import self.mirror.pkg.*
 import self.mirror.syntax.{diagForDisplay,StringPair,strJoin}
 import self.base.writeFile
 import self.flow.*
+import self.mirror.flow.mfNativeUnit
+import self.mirror.wire.wireExpand
 import std.strings.*
 
 @limits(heap = 3072 MiB)
 
 data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions)
 partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
-  if (args.len() < 4) { return Err("usage: cleverc-mirror flow|llvm|both FILE -o OUTPUT --toolchain DIR [--platform TARGET] [--no-opt|--standalone-opt]") }
+  if (args.len() < 4) { return Err("usage: cleverc-mirror flow|llvm|both|bundle FILE -o OUTPUT --toolchain DIR [--platform TARGET] [--no-opt|--standalone-opt]") }
   val cmd = String(args.bytes(0))
   val path = String(args.bytes(1))
   var opts = MirrorOptions("","darwin-arm64",false,false)
@@ -33,7 +35,7 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
     }
   }
   if (opts.root == "" || out == "") { return Err("expected --toolchain DIR and -o OUTPUT") }
-  if (cmd != "flow" && cmd != "llvm" && cmd != "both") { return Err("unknown command $cmd") }
+  if (cmd != "flow" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
   val load = loadOptionsFromArgs(args,Some("${opts.root}/lib/std"),false,Buf<StringPair>())
   Ok(MirrorRequest(path,cmd,out,opts,load))
@@ -43,10 +45,24 @@ partial fun mirrorCommand(fs: &mut Fs,req: Result<MirrorRequest,String>): Result
   val opts = r.opts.share()
   val cmd = r.cmd.share()
   val out = r.out.share()
-  val src = loadSource(fs,r.path,r.load)?
-  val result = mirrorFlow(fs,src,opts)
+  val raw = loadSource(fs,r.path,r.load)?
+  val src = wireExpand(fs,r.path,raw)?
+  val checked = mirrorFrontend(fs,src,opts)
+  if (checked is Err) { return Err(strJoin(diagForDisplay(relocate(src,checked.error)),"\n")) }
+  val core = checked!!
+  val result = mirrorFlow(core,opts)
   if (result is Err) { return Err(strJoin(diagForDisplay(relocate(src,result.error)),"\n")) }
-  val m = result!!
+  val full = result!!
+  val m = mfNativeUnit(full)
+  if (cmd == "bundle") {
+    val bundle = mirrorBundle(fs,core,full,m,opts)?
+    var ok = true
+    val ll = emitExecutable(m,bundle.system,bundle.rt,65536,ok)
+    if (!ok) { return Err("executable LLVM emission failed") }
+    if (!writeFile(fs,"$out.ll".utf8,ll)) { return Err("cannot write $out.ll") }
+    if (!writeFile(fs,"$out.flow".utf8,mirrorEncode(m,bundle))) { return Err("cannot write $out.flow") }
+    return Ok(true)
+  }
   if (cmd != "flow") {
     var ok = true
     val ll = emitLLVM(m,65536,ok)

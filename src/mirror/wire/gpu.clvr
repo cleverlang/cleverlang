@@ -1,0 +1,49 @@
+package cleverc
+
+import self.mirror.flow.*
+import self.flow.*
+import std.strings.*
+
+partial fun wireMetal(m: &FModule): Bytes {
+  for (j in 0u64 until m.funcs.len) {
+    val code = mfAll(m.bodies,m.funcs[j].body)
+    for (k in 0u64 until code.len) {
+      val i = m.bodies[code[k].id][code[k].index].share()
+      if (i is FI.Prim && lprefix(i.prim,b"Clever.Prim.float")) {
+        val p = lprim(i.prim)
+        if (p.num(0) == 64 || p.op(b"convert")) {
+          if (p.num(0) == 64 || p.num(1) == 64) { return b"F64 is unavailable in Metal kernels" }
+        }
+      }
+    }
+  }
+  Bytes()
+}
+partial fun wireGpu(env: &MfEnv,m: &FModule,notes: &MfNotes): Bytes {
+  if (notes.gpuLoops.len != 0) {
+    var host = m.share()
+    var ks = Buf<MfKernel>()
+    val err = mfExtract(host,notes.gpuLoops,b"clv_gpu",ks)
+    if (err.len != 0) { return err }
+    for (j in 0u64 until ks.len) {
+      val msg = wireMetal(ks[j].module)
+      if (msg.len != 0) { return msg }
+      val warp = mfGpuWarp(ks[j])
+      if (warp.len != 0) { return warp }
+    }
+  }
+  for (j in 0u64 until env.core.program.funcs.len) {
+    val f = env.core.program.funcs[j].share()
+    if (f.isKernel) {
+      var roots = Buf<Bytes>()
+      roots.push(f.name.share())
+      var km = m.share()
+      km.funcs = mfGpuReachable(m,roots)
+      val err = mfCheckProfile(f.pos,km,ll2(b"kernel fun ",f.name))
+      if (err.len != 0) { return err }
+      val msg = wireMetal(km)
+      if (msg.len != 0) { return msg }
+    }
+  }
+  Bytes()
+}

@@ -1,0 +1,95 @@
+package cleverc
+
+import self.mirror.wire.*
+import self.mirror.core.*
+import self.mirror.flow.*
+import self.flow.*
+
+data MirrorBundle(val system: FModule,val rt: LRuntime)
+partial fun mirrorArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
+  val core = checked.program.share()
+  if (core.netPolicy.share() != null) { return Err("cleverlibc does not support annotated sandbox policies") }
+  val id = core.findFunc(b"clever_main") ?: return Err("expected main(io: Io)")
+  val f = core.funcs[id].share()
+  var ts = checked.arena.types.share()
+  val ret = ts.ts[f.ret].share()
+  if (ret !is Ty.Unit && !(ret is Ty.Uint && ret.w == Width.W8)) { return Err("main must return Unit or U8") }
+  var args = Buf<Bytes>()
+  for (j in 0u64 until f.params.len) {
+    val ty = f.params[j].ty
+    val layout = wireLayout(ts,core.datas,ty)
+    var b = Buf<U8>.zeros(layout.size)
+    val t = ts.ts[ty].share()
+    if (t is Ty.Record && feq(t.name,b"Io")) {
+      for (k in 0u64 until layout.fields.len) {
+        if (feq(layout.fields[k].name,b"out")) { b[layout.offsets[k]] = 1 }
+        if (feq(layout.fields[k].name,b"err")) { b[layout.offsets[k]] = 2 }
+      }
+    }
+    args.push(b)
+  }
+  Ok(args)
+}
+partial fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &FModule,opts: &MirrorOptions): Result<MirrorBundle,String> {
+  val args = mirrorArgsBytes(checked)?
+  var shared = false
+  var guarded = false
+  for (j in 0u64 until checked.program.funcs.len) {
+    val f = checked.program.funcs[j].share()
+    if (f.isExport && f.isSuspend) { shared = true }
+  }
+  for (j in 0u64 until full.funcs.len) { if (feq(full.funcs[j].name,b"clv$sched$run")) { shared = true } }
+  for (j in 0u64 until full.bodies.len) {
+    for (k in 0u64 until full.bodies[j].len) { if (full.bodies[j][k].share() is FI.Par) { shared = true } }
+  }
+  var imports = flowIndex(64)
+  for (j in 0u64 until app.bodies.len) {
+    for (k in 0u64 until app.bodies[j].len) {
+      val i = app.bodies[j][k].share()
+      if (i is FI.Extern) {
+        imports.add(i.name.share())
+        if (lprefix(i.name,b"clever_jit_call_guarded")) { guarded = true }
+      }
+    }
+  }
+  val root = opts.root.share()
+  val sys = wireSystem(fs,root,opts.target != "linux-x86_64",opts.target == "darwin-arm64",full.limits.heap,shared,guarded)?
+  val options = MirrorOptions(opts.root.share(),opts.target.share(),true,false)
+  var result = mirrorCheck(sys.ast.share(),options)?
+  for (i in 0u64 until result.program.funcs.len) {
+    val f = result.program.funcs[i].share()
+    val n = f.name.share()
+    if (f.origin.share() is ModuleOrigin.System && !f.isExtern &&
+        (lprefix(n,b"sysio_") || lprefix(n,b"clever_") || lprefix(n,b"ioArg") || lprefix(n,b"ioEnv") || lprefix(n,b"ioCpu")) &&
+        (!lprefix(n,b"clever_jit_") || imports.find(n) != 0)) {
+      result.program.funcs[i].isExport = true
+    }
+  }
+  val sm = mirrorFlow(result,options)?
+  var roots = flowIndex(sm.funcs.len)
+  for (j in 0u64 until sm.funcs.len) {
+    if (sm.funcs[j].exportName.present) { roots.add(sm.funcs[j].exportName.text.share()) }
+  }
+  for (j in 0u64 until imports.keys.len) {
+    val n = imports.keys[j].share()
+    if (roots.find(n) == 0 || lprefix(n,b"sysio_")) { return Err("cleverlibc: unavailable foreign import ${String(n)}") }
+  }
+  Ok(MirrorBundle(mfNativeUnit(sm),LRuntime(!shared,0,sys.globals.share(),args)))
+}
+partial fun mirrorEncode(app: &FModule,bundle: &MirrorBundle): Bytes {
+  val rt = bundle.rt.share()
+  var b = b"CX04"
+  putBlob(b,encodeFlow(app,4096))
+  putBlob(b,encodeFlow(bundle.system,65536))
+  putBool(b,rt.single)
+  putBool(b,false)
+  putNat(b,rt.globals.len)
+  for (j in 0u64 until rt.globals.len) {
+    putBlob(b,rt.globals[j].name)
+    putNat(b,rt.globals[j].size)
+    putNat(b,rt.globals[j].align)
+  }
+  putNat(b,rt.args.len)
+  for (j in 0u64 until rt.args.len) { putBlob(b,rt.args[j]) }
+  b
+}
