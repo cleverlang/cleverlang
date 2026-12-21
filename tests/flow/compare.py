@@ -29,13 +29,15 @@ def compare(core, path):
         dest.unlink()
 
 
-def fixtures(exe, directory, target, rows, jobs):
+def fixtures(exe, directory, target, rows, jobs, *, optimize=True):
+    flags = [] if optimize else ["--no-opt"]
+
     def generate(index):
         batch = rows[index::jobs]
         manifest = directory / f"batch{index}"
         env = os.environ.copy()
         manifest.write_text("".join(f"{file}\t{stem}\t{mode}\n" for file, stem, mode in batch))
-        log = subprocess.check_output([exe, target, manifest], env=env, text=True)
+        log = subprocess.check_output([exe, target, manifest, *flags], env=env, text=True)
         manifest.with_suffix(".log").write_text(log)
         outputs = []
         for file, stem, mode in batch:
@@ -48,7 +50,7 @@ def fixtures(exe, directory, target, rows, jobs):
                     retry = directory / f"retry{index}"
                     retry.write_text(f"{file}\t{stem}\t{mode}\n")
                     env["CLEVER_CACHE"] = str(vendor)
-                    subprocess.run([exe, target, retry], env=env, check=True)
+                    subprocess.run([exe, target, retry, *flags], env=env, check=True)
             if flow.exists() and stem.with_suffix(".ll").exists():
                 outputs.append((mode, flow))
             elif negative and not flow.exists() and f"{file}\tfrontend or Flow rejected" in log:

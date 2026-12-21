@@ -21,15 +21,15 @@ def envelope (m : Flow.Module) (platform : Core.Platform) : ByteArray := Id.run 
   return pushList b m.funcs fun b f =>
     pushIds (encodeFuncInto id primText b f) f.secretParams
 
-def compileFlow (src : String) (p : Core.Platform) : Except String Flow.Module := do
+def compileFlow (src : String) (p : Core.Platform) (optimize : Bool := true) : Except String Flow.Module := do
   let core ← Driver.frontend src false (platform := p)
-  let m ← Driver.toFlow core .c true [] (({} : Cli.Opts).flow "on")
+  let m ← Driver.toFlow core .c optimize [] (({} : Cli.Opts).flow "on")
   return Backend.C.dropUnreachable m
 
-def executableFlow (src : String) (p : Core.Platform) : Except String (ByteArray × String) := do
+def executableFlow (src : String) (p : Core.Platform) (optimize : Bool := true) : Except String (ByteArray × String) := do
   let core ← Driver.frontend src false (platform := p)
   Driver.exeMainCheck core false
-  let m ← Driver.toFlow core .c true [] (({} : Cli.Opts).flow "on")
+  let m ← Driver.toFlow core .c optimize [] (({} : Cli.Opts).flow "on")
   let app := Backend.C.dropUnreachable m
   let (u,sm) ← Driver.linuxModules core m {} p (directLLVM := true)
   let rt : Backend.LLVM.Runtime := {
@@ -43,7 +43,9 @@ def executableFlow (src : String) (p : Core.Platform) : Except String (ByteArray
   return (pushList b rt.args fun b a => blob b ⟨a⟩, ir)
 
 def main (args : List String) : IO Unit := do
-  let [platform, manifest] := args | throw (IO.userError "expected platform and tab-separated manifest")
+  let optimize := args.drop 2 != ["--no-opt"]
+  if optimize && args.length != 2 then throw (IO.userError "unknown option")
+  let [platform, manifest] := args.take 2 | throw (IO.userError "expected platform and tab-separated manifest")
   let some p := Core.Platform.ofCross? platform | throw (IO.userError "invalid platform")
   for row in (← IO.FS.lines manifest) do
     let parts := row.splitOn "\t"
@@ -51,14 +53,14 @@ def main (args : List String) : IO Unit := do
     try
       let src ← Driver.loadSource file
       if parts[2]? == some "exe" then
-        match executableFlow src p with
+        match executableFlow src p optimize with
         | .error e => throw (IO.userError e)
         | .ok (b,ir) =>
           IO.FS.writeBinFile (stem ++ ".flow") b
           IO.FS.writeFile (stem ++ ".ll") ir
           IO.println s!"{file}\tok\texe"
           continue
-      let .ok m := compileFlow src p | throw (IO.userError "frontend or Flow rejected")
+      let .ok m := compileFlow src p optimize | throw (IO.userError "frontend or Flow rejected")
       IO.FS.writeBinFile (stem ++ ".flow") (envelope m p)
       let .ok ir := Backend.LLVM.emitLLVM m (p.arch == "aarch64") (darwin := p.os == "darwin")
         | throw (IO.userError "LLVM rejected")
