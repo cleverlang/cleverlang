@@ -1,0 +1,568 @@
+package cleverc
+
+partial fun msAt(ls: &Buf<U64>, i: U64): U64 = if (i < ls.len) ls[i] else 0u64
+partial fun msSlice(
+  ir: &MpIR,
+  s: &mut MsState,
+  c: &MsCtx,
+  le: Bool,
+  op: &String,
+  t: U64,
+  n: U64,
+  ls: &Buf<U64>
+): U64 {
+  val a = msAt(ls, n)
+  val b = msAt(ls, n + 1)
+  val dst = if (n > 0) s.elem(ls[0]) else 0u64
+  val src = if (n > 1) s.elem(ls[1]) else 0u64
+  if (op == "load" || op == "vload") {
+    if (s.sec(a)) { s.reject(c, le, "no secret addresses", "secret load offset") }
+    return s.norm(ir, t, dst)
+  }
+  if (op == "store" || op == "vstore") {
+    if (s.sec(if (op == "store") a else b)) { s.reject(
+      c,
+      le,
+      "no secret addresses",
+      "secret store offset"
+    ) }
+    if (s.sec(if (op == "store") b else a) && !s.sec(dst)) { s.reject(
+      c,
+      le,
+      "no leak by typing",
+      "secret value stored into public memory"
+    ) }
+  }
+  if (op == "copyFrom" && !s.le(src, dst)) { s.reject(
+    c,
+    le,
+    "no leak by typing",
+    "secret memory copied into public memory"
+  ) }
+  if (op == "fill" && !s.le(a, dst)) { s.reject(
+    c,
+    le,
+    "no leak by typing",
+    "secret value stored into public memory"
+  ) }
+  if (op == "disjoint") {
+    for (i in 0u64 until 4u64) { if (s.sec(msAt(ls, n + i))) { s.reject(
+      c,
+      le,
+      "no secret addresses",
+      "secret view offset"
+    ) } }
+  }
+  if (mpIsBuf(op) && op != "bufNew" && op != "bufLit" && op != "bufShare") {
+    for (i in n until ls.len) {
+      if (s.sec(ls[i])) { s.reject(
+        c,
+        le,
+        "no leak by typing",
+        "secret value stored into a Buf (its elements are public)"
+      ) }
+    }
+    for (i in 0u64 until n) {
+      if (s.sec(s.elem(ls[i]))) { s.reject(
+        c,
+        le,
+        "no leak by typing",
+        "secret memory copied into a Buf (its elements are public)"
+      ) }
+    }
+  }
+  if (op == "arena") { return a }
+  if (mpRaw(op)) {
+    if (s.sec(a) || s.sec(b)) { s.reject(
+      c,
+      le,
+      "no secret addresses",
+      "secret address, offset or size of unsafe memory"
+    ) }
+    if (op == "rawStore" && s.sec(msAt(ls, n + 2))) { s.reject(
+      c,
+      le,
+      "no leak by typing",
+      "secret value stored into unsafe memory"
+    ) }
+  }
+  if (op == "atomic" && (s.sec(a) || s.sec(b))) { s.reject(
+    c,
+    le,
+    "no leak by typing",
+    "secret value stored into an Atomic (it is shared with other tasks)"
+  ) }
+  0
+}
+partial fun msPrim(
+  ir: &mut MpIR,
+  s: &mut MsState,
+  c: &MsCtx,
+  le: Bool,
+  x: &MpNode,
+  prim: U64,
+  kids: Buf<U64>,
+  ls: &Buf<U64>,
+  all: Bool
+): MsExpr {
+  val op = c.meta.prims[prim - 1].share()
+  val k = op.kind.share()
+  var form = x.form.share()
+  var xs = kids
+  var l = msLeaf(all)
+  if (k == "declassify" && xs.len == 1) {
+    if (!le) { s.declass.push(s.pos[0]) }
+    return MsExpr(xs[0], s.norm(ir, x.ty, 0))
+  }
+  if ((k == "ctz" || k == "clz") && ls.len > 0 && s.sec(ls[0])) {
+    s.reject(
+      c,
+      le,
+      "no secret control flow",
+      "`${op.name}` of a secret operand (its C lowering tests for zero, and its time is not specified)"
+    )
+  }
+  if (k == "select" && xs.len == 3 && s.sec(ls[0]) && !le) {
+    s.counts[2] = s.counts[2] + 1
+    val mask = msMask(ir, s, c, xs[0])
+    xs[0] = mask
+    form = MpForm.Prim(op.ctSelect, false)
+  }
+  if (k == "sqrNModPM256" && ls.len != 0 && s.sec(ls[ls.len - 1])) {
+    s.reject(c, le, "no secret control flow", "`sqrNModPM256` requires a public iteration count")
+  }
+  if (k == "compress" && all) {
+    s.reject(
+      c,
+      le,
+      "no secret addresses",
+      "`${op.name}` with a secret operand (its lowering indexes lookup tables and branches on the mask)"
+    )
+  }
+  if (k == "compressWide" && ls.len == 2) { l = s.compound(true, mpTwo(l, ls[1])) }
+  if (k == "lookup" && ls.len == 2 && s.sec(ls[1])) {
+    val suffix = if (op.name == "lookup16") "; `tbl16` does not" else ""
+    s.reject(
+      c,
+      le,
+      "no secret addresses",
+      "`${op.name}` with a secret index (its lowering may index a table by the index lanes${suffix})"
+    )
+  }
+  val label = s.norm(ir, x.ty, l)
+  MsExpr(ir.add(x.ty, x.pos, form, xs), label)
+}
+partial fun msCall(
+  ir: &mut MpIR,
+  s: &mut MsState,
+  c: &MsCtx,
+  le: Bool,
+  x: &MpNode,
+  callee: &String
+): MsExpr {
+  val j = mpFuncIdx(c.prog.funcs, callee)
+  if (j == 0) {
+    s.errors.push(mpError(x.pos, "Secrecy: unknown function ${callee}"))
+    return MsExpr(0, 0)
+  }
+  val f = c.prog.funcs[j - 1].share()
+  val cpu = msCpu(f)
+  var kids = Buf<U64>()
+  var written = Buf<MpBinding>()
+  var secret = false
+  for (i in 0u64 until x.kids.len) {
+    if (i >= f.params.len) { break }
+    val q = f.params[i].share()
+    val a = ir.node(x.kids[i])
+    val v = msExpr(ir, s, c, le, a.kids[0])
+    if (s.errors.len > 0) { return MsExpr(0, 0) }
+    val got = s.norm(ir, q.ty, v.l)
+    if (cpu) {
+      if (s.sec(got)) { secret = true }
+      if (a.form is MpForm.RefMutArg) { written.push(MpBinding(q.name.share(), got)) }
+    } else {
+      s.pos[0] = x.pos
+      val want = s.norm(ir, q.ty, q.labels)
+      val n = mpDisplay(q.name)
+      if (a.form is MpForm.RefMutArg) {
+        if (!s.le(got, want)) { s.reject(
+          c,
+          le,
+          "no leak by typing",
+          "secret memory borrowed as the public `&mut` parameter `${n}` of `${callee}`"
+        ) }
+        if (!s.le(want, got)) {
+          s.reject(
+            c,
+            le,
+            "no leak by typing",
+            "public memory borrowed as the `&mut` parameter `${n}` of `${callee}`, which is declared secret: the callee could store secrets in it (declare the memory Secret<..>)"
+          )
+        }
+      } else if (!s.le(got, want)) { s.reject(
+        c,
+        le,
+        "no leak by typing",
+        "secret argument for the public parameter `${n}` of `${callee}`"
+      ) }
+    }
+    kids.push(ir.add(a.ty, a.pos, a.form.share(), mpOne(v.id)))
+  }
+  s.pos[0] = x.pos
+  if (cpu && secret) {
+    var k = 0u64
+    for (i in 0u64 until kids.len) {
+      val arg = ir.node(kids[i])
+      if (arg.form is MpForm.RefMutArg) {
+        val full = s.norm(ir, f.params[i].ty, 1)
+        if (!s.le(full, written[k].ty)) {
+          val n = mpDisplay(written[k].name)
+          s.reject(
+            c,
+            le,
+            "no leak by typing",
+            "public memory borrowed as the `&mut` parameter `${n}` of the intrinsic `${callee}`, which also takes a secret: it could store secrets in it (declare the memory Secret<..>)"
+          )
+        }
+        k = k + 1
+      }
+    }
+  }
+  val label = s.norm(ir, x.ty, if (cpu) msLeaf(secret) else f.retLabels)
+  MsExpr(ir.add(x.ty, x.pos, x.form.share(), kids), label)
+}
+partial fun msExpr(ir: &mut MpIR, s: &mut MsState, c: &MsCtx, le: Bool, id: U64): MsExpr {
+  if (s.errors.len > 0) { return MsExpr(id, 0) }
+  val x = ir.node(id)
+  val r = msCore(ir, s, c, le, id, x)
+  if (mpIsExpr(x.form) && s.sec(r.l)) {
+    val t = ir.ty(x.ty)
+    if (!mpAggregate(t) && t.kind != "slice" && t.kind != "tuple") { s.counts[0] = 1 }
+  }
+  r
+}
+partial fun msCore(
+  ir: &mut MpIR,
+  s: &mut MsState,
+  c: &MsCtx,
+  le: Bool,
+  id: U64,
+  x: &MpNode
+): MsExpr {
+  val f = x.form.share()
+  val t = x.ty
+  if (f is MpForm.Var || f is MpForm.PVar) {
+    val old = when (f) {
+      is MpForm.Var -> s.label(f.name)
+      is MpForm.PVar -> s.label(f.name)
+      else -> 0u64
+    }
+    return MsExpr(id, s.norm(ir, t, old))
+  }
+  if (f is MpForm.Lit || f is MpForm.BoolLit || f is MpForm.UnitE || f is MpForm.Const || f is MpForm.Unreachable ||
+      f is MpForm.UnwrapFail || f is MpForm.PConst) { return MsExpr(id, 0) }
+  val reset = f is MpForm.Binary || f is MpForm.Index || f is MpForm.Call || f is MpForm.SliceOp
+  if (reset) { s.pos[0] = x.pos }
+  if (f is MpForm.Call) { return msCall(ir, s, c, le, x, f.callee) }
+  var kids = Buf<U64>()
+  if (f is MpForm.Block) {
+    msStmts(ir, s, c, le, x, 0, x.kids.len - 1, kids)
+    val r = msExpr(ir, s, c, le, x.kids[x.kids.len - 1])
+    kids.push(r.id)
+    return MsExpr(ir.add(t, x.pos, f.share(), kids), r.l)
+  }
+  var ls = Buf<U64>()
+  var all = false
+  var joined = 0u64
+  for (i in 0u64 until x.kids.len) {
+    val a = msExpr(ir, s, c, le, x.kids[i])
+    if (s.errors.len != 0) { return MsExpr(id, 0) }
+    kids.push(a.id)
+    ls.push(a.l)
+    if (s.sec(a.l)) { all = true }
+    if (f is MpForm.Record) {
+      val ft = ir.nodes[x.kids[i] - 1].ty
+      val want = msField(ir, s, c, f.name, i, ft)
+      val got = s.norm(ir, ft, a.l)
+      if (!s.le(got, want)) { s.reject(
+        c,
+        le,
+        "no leak by typing",
+        "secret value for a public field of `${f.name}` (field ${i})"
+      ) }
+    }
+    if (f is MpForm.Ite && i == 0 && all) {
+      s.reject(
+        c,
+        le,
+        "no secret control flow",
+        "secret condition of `if` / `when`; use `select(c, a, b)`"
+      )
+    }
+    if (f is MpForm.ArrayLit || f is MpForm.Binary || ((f is MpForm.Ite || f is MpForm.Cases) && i > 0)) {
+      joined = s.join(joined, a.l)
+    }
+  }
+  if (reset || f is MpForm.PIndex || f is MpForm.Sub || f is MpForm.Records) { s.pos[0] = x.pos }
+  val a = msAt(ls, 0)
+  val b = msAt(ls, 1)
+  var l = 0u64
+  when (f) {
+    is MpForm.Unary -> { l = a }
+    is MpForm.Arm -> { l = a }
+    is MpForm.Binary -> {
+      if (s.sec(joined)) { msBinary(s, c, le, f.op, s.sec(b)) }
+      l = s.norm(ir, t, joined)
+    }
+    is MpForm.Cast -> {
+      if (f.kind == "checked" && all) {
+        s.reject(
+          c,
+          le,
+          "no secret traps",
+          "`.checked..()` of a secret (it traps when the value does not fit); use `.trunc..()`"
+        )
+      }
+      l = s.norm(ir, t, a)
+      if (f.kind == "boolToUInt" && all && !le) {
+        val m = msMask(ir, s, c, kids[0])
+        val u = ir.ty(t)
+        if (u.kind == "uint" && u.w == 64) { return MsExpr(m, l) }
+        val op = if (u.kind == "uint" && u.w == 128) "zext" else "trunc"
+        return MsExpr(ir.add(t, x.pos, MpForm.Cast(op), mpOne(m)), l)
+      }
+    }
+    is MpForm.Intrinsic -> {
+      if ((f.op == "rotl" || f.op == "rotr") && s.sec(b)) { s.reject(
+        c,
+        le,
+        "no secret traps",
+        "`${f.op}` by a secret amount"
+      ) }
+      l = s.norm(ir, t, msLeaf(all))
+    }
+    is MpForm.Field -> { l = msField(ir, s, c, f.record, f.index, t) }
+    is MpForm.PField -> { l = msField(ir, s, c, f.record, f.index, t) }
+    MpForm.ArrayLit -> {
+      val elems = s.compound(false, mpOne(joined))
+      l = s.norm(ir, t, elems)
+    }
+    is MpForm.ArrayRepeat -> {
+      val elems = s.compound(false, mpOne(a))
+      l = s.norm(ir, t, elems)
+    }
+    MpForm.Ite -> { l = s.norm(ir, t, joined) }
+    is MpForm.Cases -> { l = s.norm(ir, t, joined) }
+    is MpForm.Prim -> { return msPrim(ir, s, c, le, x, f.prim, kids, ls, all) }
+    MpForm.Tuple -> { l = s.compound(true, ls.share()) }
+    MpForm.OfPlace -> { l = s.norm(ir, t, a) }
+    is MpForm.SliceOp -> {
+      val n = mpSlicePlaces(ir, x)
+      l = msSlice(ir, s, c, le, f.op.kind, t, n, ls)
+    }
+    is MpForm.Construct -> {
+      if (all) { s.reject(
+        c,
+        le,
+        "no leak by typing",
+        "secret value for a field of an enum variant (enum fields are public)"
+      ) }
+    }
+    else -> {}
+  }
+  if (f is MpForm.Index || f is MpForm.PIndex) {
+    if (s.sec(b)) { s.reject(c, le, "no secret addresses", "secret index") }
+    val e = s.elem(a)
+    l = s.norm(ir, t, e)
+  }
+  if (f is MpForm.Sub || f is MpForm.Records) {
+    if (s.sec(b) || s.sec(ls[2])) {
+      s.reject(
+        c,
+        le,
+        "no secret addresses",
+        if (f is MpForm.Sub) "secret `sub` offset or length" else "secret `records` offset or count"
+      )
+    }
+    if (f is MpForm.Records && s.sec(a)) { s.reject(
+      c,
+      le,
+      "no leak by typing",
+      "`records` view of secret memory"
+    ) }
+    l = s.norm(ir, t, a)
+  }
+  MsExpr(ir.add(t, x.pos, f, kids), l)
+}
+
+partial fun msReturn(ir: &MpIR, s: &mut MsState, c: &MsCtx, le: Bool, l: U64) {
+  val result = s.norm(ir, c.ret, l)
+  if (!s.le(result, c.retL)) {
+    val name = c.fname.share()
+    s.reject(
+      c,
+      le,
+      "no leak by typing",
+      "secret value returned from `${name}`, whose result is public; declare the result Secret<..> or use `declassify`"
+    )
+  }
+}
+partial fun msBindAt(c: &MsCtx, n: &String): U64 {
+  for (i in 0u64 until c.bind.len) { if (c.bind[i].name == n) { return i + 1 } }
+  0
+}
+partial fun msChunk(ir: &mut MpIR, s: &mut MsState, c: &MsCtx, le: Bool, p: MpPos, id: U64): U64 {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.Chunk) {
+    val src = ir.node(x.kids[0])
+    var r = MsExpr(0, 0)
+    if (f.n == 0 && src.form is MpForm.Sub) {
+      val base = msExpr(ir, s, c, le, src.kids[0])
+      val size = msExpr(ir, s, c, le, src.kids[2])
+      s.pos[0] = p
+      if (s.sec(size.l)) { s.reject(c, le, "no secret control flow", "secret `chunks` size") }
+      r = MsExpr(
+        ir.add(src.ty, src.pos, src.form.share(), mpThree(base.id, src.kids[1], size.id)),
+        base.l
+      )
+    } else { r = msExpr(ir, s, c, le, x.kids[0]) }
+    val t =
+      if (f.n == 0) ir.putTy(MpTy("slice", "", 0, 0, false, mpOne(x.ty))) else ir.arrayTy(x.ty, f.n)
+    val elem = s.elem(r.l)
+    val elems = s.compound(false, mpOne(elem))
+    s.bind(ir, f.name, t, elems)
+    return ir.add(x.ty, x.pos, f.share(), mpOne(r.id))
+  }
+  id
+}
+partial fun msStmts(
+  ir: &mut MpIR,
+  s: &mut MsState,
+  c: &MsCtx,
+  le: Bool,
+  parent: &MpNode,
+  start: U64,
+  end: U64,
+  out: &mut Buf<U64>
+) {
+  for (i in start until end) {
+    if (s.errors.len > 0) { return }
+    val x = ir.node(parent.kids[i])
+    val f = x.form.share()
+    s.pos[0] = x.pos
+    var kids = Buf<U64>()
+    var ls = Buf<U64>()
+    var extra = Buf<U64>()
+    var count = x.kids.len
+    if (f is MpForm.ForChunks) { count = mpChunkCount(ir, x) }
+    if (f is MpForm.ForRange) { count = 2 }
+    if (f is MpForm.While) { count = if (f.hasMeasure) 2u64 else 1u64 }
+    for (j in 0u64 until count) {
+      if (f is MpForm.ForChunks) { kids.push(msChunk(ir, s, c, le, x.pos, x.kids[j])) }
+      else {
+        val r = msExpr(ir, s, c, le, x.kids[j])
+        kids.push(r.id)
+        ls.push(r.l)
+      }
+    }
+    if (s.errors.len != 0) { return }
+    if (!(f is MpForm.Expr || f is MpForm.ForChunks)) { s.pos[0] = x.pos }
+    val a = msAt(ls, 0)
+    val b = msAt(ls, 1)
+    when (f) {
+      is MpForm.Let -> {
+        var l = s.norm(ir, x.ty, a)
+        val j = msBindAt(c, f.name)
+        if (j != 0) {
+          val d = s.norm(ir, x.ty, c.bind[j - 1].ty)
+          if (!s.le(l, d)) {
+            val n = mpDisplay(f.name)
+            s.reject(
+              c,
+              le,
+              "no leak by typing",
+              "secret value for `${n}`, which is declared public; declare it Secret<..>"
+            )
+          }
+          l = d
+        }
+        s.bind(ir, f.name, x.ty, l)
+        if (!f.mutable && ir.tys[x.ty - 1].kind == "bool" && s.sec(l)) { msHoist(
+          ir,
+          s,
+          c,
+          le,
+          f.name,
+          extra
+        ) }
+      }
+      is MpForm.LetTuple -> {
+        val tuple = a >= 2 && s.labels[a - 2].tuple
+        for (j in 0u64 until f.names.len) {
+          if (tuple && j >= s.labels[a - 2].children.len) { break }
+          val v = f.names[j].share()
+          if (v.name != "") {
+            val l = if (tuple) s.labels[a - 2].children[j] else a
+            s.bind(ir, v.name, v.ty, l)
+            if (ir.tys[v.ty - 1].kind == "bool" && s.sec(l)) { msHoist(
+              ir,
+              s,
+              c,
+              le,
+              v.name,
+              extra
+            ) }
+          }
+        }
+      }
+      MpForm.Assign -> {
+        val pt = ir.nodes[x.kids[0] - 1].ty
+        val valL = s.norm(ir, pt, b)
+        if (!s.le(valL, a)) {
+          val root = mpPlaceRoot(ir, x.kids[0])
+          val v = root.form.share()
+          val param = if (v is MpForm.PVar) v.mode != "own" else true
+          val r = mpRoot(ir, x.kids[0])
+          val name = mpDisplay(r)
+          if (param || msBindAt(c, r) != 0) { s.reject(
+            c,
+            le,
+            "no leak by typing",
+            "secret value stored into `${name}`, which is declared public"
+          ) }
+          else { s.reject(
+            c,
+            le,
+            "no leak by typing",
+            "secret value assigned to `${name}`, whose label was inferred public; annotate the variable as Secret<..>"
+          ) }
+        }
+      }
+      is MpForm.ForRange -> {
+        if (s.sec(a) || s.sec(b)) { s.reject(
+          c,
+          le,
+          "no secret control flow",
+          "secret `for` bound"
+        ) }
+        s.env.push(MpBinding(f.name.share(), 0))
+      }
+      is MpForm.ForChunks -> { s.env.push(MpBinding(f.idx.share(), 0)) }
+      is MpForm.While -> {
+        if (s.sec(a)) { s.reject(c, le, "no secret control flow", "secret `while` condition") }
+        if (s.sec(b)) { s.reject(
+          c,
+          le,
+          "no secret traps",
+          "secret `decreases` measure (the measure check traps when it does not decrease)"
+        ) }
+      }
+      MpForm.Ret -> msReturn(ir, s, c, le, a)
+      else -> {}
+    }
+    if (count < x.kids.len) { msStmts(ir, s, c, le, x, count, x.kids.len, kids) }
+    out.push(ir.add(x.ty, x.pos, f, kids))
+    out.append(extra)
+  }
+}
