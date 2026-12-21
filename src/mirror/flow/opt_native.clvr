@@ -11,7 +11,9 @@ partial fun mfOptLog(): MfOptLog =
   MfOptLog(Buf<Bytes>(),Buf<MfInlineLog>(),Buf<Buf<MfScalarCell>>(),Buf<MfFoldLog>(),Buf<Buf<MfShadowHead>>())
 partial fun mfOptOptions(): MfOptOptions = MfOptOptions(Buf<Bytes>(),MfOption(false,0),Buf<Bytes>())
 partial fun MfOptOptions.on(&this,phase: &Bytes): Bool = !mfNamed(this.off,phase)
-partial fun mfOptimizeNative(m: &mut FModule,opts: &MfOptOptions,log: &mut MfOptLog): Bytes {
+partial fun mfOptimizeNative(m: &mut FModule,opts: &MfOptOptions,log: &mut MfOptLog): Bytes = mfOptimizeFull(m,false,opts,log)
+partial fun mfOptimizeFull(m: &mut FModule,wasm: Bool,opts: &MfOptOptions,log: &mut MfOptLog): Bytes {
+  if (wasm) { mfInlineScalars(m) }
   if (opts.on(b"switch")) {
     val count = m.bodies.len
     var folded = Buf<Buf<FI>>()
@@ -40,18 +42,23 @@ partial fun mfOptimizeNative(m: &mut FModule,opts: &MfOptOptions,log: &mut MfOpt
     val inl = mfInlineFunc(m.bodies,src,ix,f,sites,opts.inlineCap,opts.inlineKeep,opts.on(b"inline"))
     log.inlineLog.push(inl)
     var report = MfFoldLog(Buf<MfElision>(),Buf<U64>())
-    if (fold) { mfFoldFunc(m.bodies,f,false,facts,report) }
+    if (fold) { mfFoldFunc(m.bodies,f,wasm,facts,report) }
     mfPrune(m.bodies,f)
     var cert = if (opts.on(b"promote")) mfPromoteCert(m.bodies,f) else Buf<MfScalarCell>()
     val heads = if (shadow) mfShadowCert(sets,m.bodies,f,cert) else Buf<MfShadowHead>()
     log.heads.push(heads)
     log.cert.push(cert)
-    if (fold) { mfFoldFunc(m.bodies,f,false,facts,report) }
+    if (fold) { mfFoldFunc(m.bodies,f,wasm,facts,report) }
     mfPrune(m.bodies,f)
     f.body = mfPruneBody(m.bodies,f.body,Bytes(),true)
-    if (fold) { mfFoldFunc(m.bodies,f,false,facts,report) }
+    if (fold) { mfFoldFunc(m.bodies,f,wasm,facts,report) }
     mfPrune(m.bodies,f)
     if (fold) { mfDropZeroFills(m.bodies,f) }
+    if (wasm) {
+      mfIfConvert(m.bodies,f)
+      if (fold) { mfFoldFunc(m.bodies,f,true,facts,report) }
+      mfPrune(m.bodies,f)
+    }
     log.folds.push(report)
     f.body = mfCopyBody(m.bodies,f.body,dest)
     m.bodies.truncate(base)
