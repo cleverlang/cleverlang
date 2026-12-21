@@ -1,9 +1,16 @@
 package cleverc
 
-// The three recursive dependencies outside the type resolver are explicit.
+// Forward interfaces used by the mutually recursive elaborator.
 data ElabContext(val s: St, val a: CoreArena, val sx: SyntaxArena)
 data ResolveHooks(
-  val getConst: (&mut ElabContext, Pos, &Bytes) -> Result<Const,Bytes>,
+  val core: CorePasses,
+  val prims: EvalPrims,
+  val interp: (&mut CoreArena, &Program, &Bytes, U64) -> Result<CompileOutcome,Bytes>,
+  val events: (&CoreArena, U64) -> BindingEvents,
+  val measureProblem: (&CoreArena, &Buf<Param>, U64) -> Bytes?,
+  val checkLending: (&CoreArena, &Buf<Spawn>, U64, &Buf<DataDef>) -> Result<Bool,Bytes>,
+  val checkTemplate: (&mut ElabContext, &FunDecl) -> Result<Bool,Bytes>,
+  val elabBlock: (&mut ElabContext, Pos, &Buf<U64>, U64?) -> Result<U64,Bytes>,
   val mapTy: (&mut ElabContext, Pos, U64, U64?) -> Result<U64,Bytes>,
   val elabExpr: (&mut ElabContext, U64, U64?) -> Result<U64,Bytes>)
 data Labelled(val ty: U64,val labels: U64)
@@ -44,8 +51,7 @@ partial fun ElabContext.resolveLen(&mut this,h: &ResolveHooks,len: &SyntaxArrayL
     is SyntaxArrayLen.Lit -> Ok(len.n)
     is SyntaxArrayLen.Name -> {
       if (!this.isDecl(len.n,DeclKind.Const)) { return Err(len.pos.errorAt(coreEnclose(b"array length `",len.n,b"` is not a constant"))) }
-      val get = h.getConst
-      val c = get(this,len.pos,len.n)?
+      val c = this.getConst(h,len.pos,len.n)?
       val v = this.a.values[c.value].share()
       if (v is Value.Uint) { return Ok(v.n.checkedU64()) }
       Err(len.pos.errorAt(coreCat(coreEnclose(b"array length `",len.n,b"` must be an integer constant, but it has type "),this.a.types.render(c.ty))))

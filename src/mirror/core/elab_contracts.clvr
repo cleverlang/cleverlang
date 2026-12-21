@@ -1,0 +1,111 @@
+package cleverc
+
+// Elab.lean 3258–3315. Contract calls are collected separately from body calls.
+data ContractResult(val reqs: Buf<Requires>,val enss: Buf<Ensures>,val calls: Buf<NamePos>)
+partial fun ElabContext.bindParam(&mut this,q: &Param,model: Bool): Result<Local,Bytes> {
+  val st = this.s.share()
+  val ty = if (model) st.modelView(this.a.types,q.ty) else q.ty
+  val sx = this.sx.share()
+  val pool = this.a.types.share()
+  this.s.bindLocal(sx,pool,q.pos,q.name,ty,LocalKind.Param(q.mode))
+}
+fun extraLocal(n: Bytes,ty: U64,k: LocalKind): NamedLocal = NamedLocal(n.share(),Local(n,ty,k,Pos(0u64,0u64)))
+partial fun ElabContext.ensuresLocals(&mut this,ps: &Buf<Param>,ret: U64): Buf<NamedLocal> {
+  var extra = Buf<NamedLocal>()
+  val t = this.a.types.ts[ret].share()
+  when (t) {
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) { extra.push(extraLocal(coreCat(b"result.",coreNat(i)),t.elems[i],LocalKind.Val)) }
+    }
+    is Ty.Unit -> {}
+    else -> extra.push(extraLocal(b"result",ret,LocalKind.Val))
+  }
+  for (i in 0u64 until ps.len) {
+    if (ps[i].mode == BorrowMode.RefMut) {
+      extra.push(extraLocal(coreCat(b"old.",ps[i].name),ps[i].ty,LocalKind.Param(BorrowMode.Ref)))
+    }
+  }
+  val st = this.s.share()
+  for (i in 0u64 until extra.len) {
+    val ty = extra[i].local.ty
+    extra[i].local.ty = st.modelView(this.a.types,ty)
+  }
+  extra
+}
+partial fun ElabContext.elabContracts(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &Buf<Param>,ret: U64): Result<ContractResult,Bytes> {
+  val saved = this.s.f.share()
+  this.s.f = emptyFState()
+  this.s.f.ctx = Ctxt.Contract
+  for (i in 0u64 until ps.len) { val l = this.bindParam(ps[i],true)? }
+  var reqs = Buf<Requires>()
+  val elab = h.elabExpr
+  val b = this.a.types.intern(Ty.Bool)
+  if (d.isExport) {
+    for (i in 0u64 until d.params.len) {
+      val q = d.params[i].share()
+      val e = this.sx.addExpr(SyntaxExpr.Ident(q.pos,q.name.share()))
+      val ty = this.resolveTy(h,q.ty)?
+      val paths = this.hostValuePaths(h,q.pos,e,ty)?
+      for (j in 0u64 until paths.len) {
+        val cn = paths[j].name.share()
+        val arg = paths[j].e
+        var args = Buf<SyntaxArg>()
+        args.push(SyntaxArg(q.pos,null,arg,false))
+        val call = this.sx.addExpr(SyntaxExpr.Call(q.pos,coreCat(cn,b"$ok"),args))
+        val ce = elab(this,call,Some(b))?
+        reqs.push(Requires(q.pos,ce,coreCat(coreEnclose(cn,b"$ok(",this.sx.exprText(arg)),b")"),true))
+      }
+    }
+  }
+  for (i in 0u64 until d.preconditions.len) {
+    val cs = this.sx.splitAnd(d.preconditions[i].e)
+    for (j in 0u64 until cs.len) {
+      val c = cs[j]
+      val ce = elab(this,c,Some(b))?
+      val pos = this.sx.exprs[c].position()
+      if (this.a.writesAnyE(ce)) { return Err(pos.errorAt(b"a contract clause cannot assign or pass `&mut` arguments")) }
+      reqs.push(Requires(if (pos.line == 0u64) d.preconditions[i].pos else pos,ce,this.sx.exprText(c),false))
+    }
+  }
+  var enss = Buf<Ensures>()
+  if (d.postconditions.len != 0u64) {
+    for (i in 0u64 until ps.len) {
+      if (coreEq(ps[i].name,b"result")) { return Err(d.pos.errorAt(coreEnclose(b"function `",d.name,b"`: a parameter named `result` hides the result in `ensures`; rename it"))) }
+    }
+    val extra = this.ensuresLocals(ps,ret)
+    this.s.f.inEnsures = true
+    this.s.f.scopes.push(extra)
+    for (i in 0u64 until d.postconditions.len) {
+      val e = d.postconditions[i].share()
+      val ce = elab(this,e.claim,Some(b))?
+      if (this.a.writesAnyE(ce)) { return Err(this.sx.exprs[e.claim].position().errorAt(b"a contract clause cannot assign or pass `&mut` arguments")) }
+      enss.push(Ensures(e.pos,ce,this.sx.exprText(e.claim),e.proof.share(),e.proofPos))
+    }
+  }
+  val calls = this.s.f.calls.share()
+  this.s.f = saved
+  Ok(ContractResult(reqs,enss,calls))
+}
+partial fun ElabContext.elabMeasures(&mut this,h: &ResolveHooks,d: &FunDecl,ps: &Buf<Param>): Result<Buf<U64>,Bytes> {
+  val saved = this.s.f.share()
+  this.s.f = emptyFState()
+  this.s.f.ctx = Ctxt.Contract
+  for (i in 0u64 until ps.len) { val l = this.bindParam(ps[i],false)? }
+  var ms = Buf<U64>()
+  val elab = h.elabExpr
+  val problem = h.measureProblem
+  for (i in 0u64 until d.decreaseBy.len) {
+    val m = d.decreaseBy[i]
+    val pos = this.sx.exprs[m].position()
+    val exp = if (this.sx.needsContext(m)) Some(this.a.types.intern(tyU64())) else null
+    val id = elab(this,m,exp)?
+    val t = this.a.exprs[id].typeId()
+    if (!this.a.types.ts[t].isUInt()) { return Err(pos.errorAt(coreCat(b"a `decreases` measure must be an unsigned integer, found ",this.a.types.render(t)))) }
+    val why = problem(this.a,ps,id)
+    if (why != null) { return Err(pos.errorAt(coreCat(b"invalid `decreases` measure: ",why))) }
+    ms.push(id)
+  }
+  this.s.f = saved
+  if (d.isExtern && ms.len != 0u64) { return Err(d.decreasesPos.errorAt(coreEnclose(b"`extern fun ",d.name,b"` cannot have a `decreases` measure"))) }
+  Ok(ms)
+}

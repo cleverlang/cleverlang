@@ -15,8 +15,7 @@ data CorePasses(
   val resolvePlain: (&mut CoreArena, Program) -> Program,
   val shareBorrowedReads: (&mut CoreArena, Program) -> Program,
   val eraseStrings: (&mut CoreArena, Program) -> Program)
-data ProgramHooks(val syntax: SyntaxPasses,val core: CorePasses,val resolve: ResolveHooks,
-  val primNames: Buf<Bytes>,val elabFunc: (&mut ElabContext, &FunDecl) -> Result<Bool,Bytes>)
+data ProgramHooks(val syntax: SyntaxPasses,val resolve: ResolveHooks,val primNames: Buf<Bytes>)
 data ElabOutput(val program: Program,val index: Buf<IndexEntry>,val arena: CoreArena)
 data MonoTables(val traits: Buf<TraitDef>,val impls: Buf<NamedTy>,val generics: Buf<GenericImpl>)
 
@@ -264,20 +263,18 @@ partial fun ElabContext.elabDecls(&mut this,h: &ProgramHooks): Result<Buf<Law>,B
     }
   }
   if (errs.len == 0u64) { val checked = this.checkRecordCycles(seen)? }
-  val get = h.resolve.getConst
   for (i in 0u64 until ds.len) {
     if (ds[i].kind == DeclKind.Const) {
       val saved = this.share()
-      val r = get(this,ds[i].pos,ds[i].name)
+      val r = this.getConst(h.resolve,ds[i].pos,ds[i].name)
       if (r is Err) { this = saved; collectReal(errs,r.error) }
     }
   }
-  val elab = h.elabFunc
   for (i in 0u64 until ds.len) {
     val extra = ds[i].extra.share()
     if (extra is DeclExtra.Func) {
       val saved = this.share()
-      val r = elab(this,extra.d)
+      val r = this.elabFunc(h.resolve,extra.d)
       if (r is Err) { this = saved; collectReal(errs,r.error) }
     }
   }
@@ -449,7 +446,7 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
     if (ordered[i].tparams.len != 0u64) { generic.push(ordered[i].share()) }
     else { concrete.push(ordered[i].share()) }
   }
-  val recursion = h.core.recursion
+  val recursion = h.resolve.core.recursion
   val st = this.s.share()
   val generics = recursion(this.a,generic,st.instances,st.datas)?
   var p = coreProgram()
@@ -488,11 +485,11 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
   p.genericImpls = tables.generics.share()
   p.reduces = st.reduces.share()
   p.warnings = st.warnings.share()
-  var p1 = h.core.runMono(this.a,p)?
+  var p1 = h.resolve.core.runMono(this.a,p)?
   val plain = p1.funcs.share()
   val fs = recursion(this.a,plain,Buf<Instance>(),p1.datas)?
   p1.funcs = fs
-  val erase = h.core.eraseStrings
+  val erase = h.resolve.core.eraseStrings
   Ok(erase(this.a,p1))
 }
 fun reverseAliases(xs: &Buf<PosAlias>): Buf<PosAlias> {
