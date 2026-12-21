@@ -1,0 +1,128 @@
+package cleverc
+
+// Elab.lean 9244–9331.
+partial fun CoreArena.seenExpr(&this,es: &Buf<U64>,v: U64): Bool {
+  for (i in 0u64 until es.len) { if (this.sameExpr(es[i],v)) { return true } }
+  false
+}
+fun SyntaxArena.patternPos(&this,pat: SyntaxWhenPat): Pos = when (pat) {
+  is SyntaxWhenPat.Name -> pat.pos
+  is SyntaxWhenPat.IsV -> pat.pos
+  is SyntaxWhenPat.Lit -> this.exprs[pat.e].position()
+}
+partial fun ElabContext.elabMatchBodies(&mut this,h: &ResolveHooks,arms: &Buf<SyntaxWhenSArm>,el: U64?,ns: &Buf<Buf<NamedNarrow>>,exp: U64?): Result<Branches,Bytes> {
+  var bodies = Buf<U64>()
+  for (i in 0u64 until arms.len) { bodies.push(arms[i].body) }
+  if (el != null) { bodies.push(el) }
+  val u = this.a.types.intern(Ty.Unit)
+  if (exp != Some(u)) { return this.elabBranchesN(h,bodies,ns,exp) }
+  var es = Buf<U64>()
+  for (i in 0u64 until bodies.len) {
+    val saved = if (ns.len == 0u64) this.s.f.narrow.share() else this.s.f.pushNarrow(ns[i])
+    es.push(this.elabBranch(h,bodies[i],Some(u))?)
+    this.s.f.narrow = saved
+  }
+  Ok(Branches(es,u))
+}
+partial fun ElabContext.elabWhenS(&mut this,h: &ResolveHooks,p: Pos,subj: U64,arms: &Buf<SyntaxWhenSArm>,el: U64?,exp: U64?): Result<U64,Bytes> {
+  val pl = this.heapPlace(h,subj)?
+  val s = if (pl != null) this.a.placeExpr(pl) else this.elabExpr(h,subj,null)?
+  if (this.a.untypedDiv(s)) {
+    val t = exp ?: this.a.types.intern(Ty.Unit)
+    return Ok(this.a.retype(s,t))
+  }
+  val tmp = this.bindTmp(p,s)
+  val t = this.a.exprs[s].typeId()
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Adt) {
+    val d = this.enumDefOf(h,p,t)?
+    var covered = Buf<U64>()
+    var variants = Buf<Buf<U64>>()
+    var narrows = Buf<Buf<NamedNarrow>>()
+    for (i in 0u64 until arms.len) {
+      var vs = Buf<U64>()
+      var ns = Buf<NamedNarrow>()
+      for (j in 0u64 until arms[i].pats.len) {
+        val pat = arms[i].pats[j].share()
+        val q = this.sx.patternPos(pat.share())
+        val v = when (pat) {
+          is SyntaxWhenPat.Name -> {
+            val vr = this.variantOf(h,q,t,pat.qual)?
+            if (vr.variant.fields.len != 0u64) { return Err(q.errorAt(coreEnclose(coreEnclose(b"variant `",pat.qual,b"` has fields: match it with `is "),pat.qual,b"`"))) }
+            vr.index
+          }
+          is SyntaxWhenPat.IsV -> {
+            val vr = this.variantOf(h,q,t,pat.qual)?
+            vr.index
+          }
+          is SyntaxWhenPat.Lit -> { return Err(q.errorAt(coreCat(b"a literal pattern cannot match a value of type ",this.a.types.render(t)))) }
+        }
+        if (coreHasIndex(covered,v) || coreHasIndex(vs,v)) {
+          return Err(q.errorAt(coreEnclose(b"unreachable arm: `",d.variants[v].name,b"` is already covered")))
+        }
+        vs.push(v)
+        if (pat is SyntaxWhenPat.IsV && arms[i].pats.len == 1u64 && this.a.exprs[s].share() is Expr.Var) {
+          ns = this.narrowName(subj,Narrow.Variant(v))
+        }
+      }
+      covered.append(vs)
+      variants.push(vs)
+      narrows.push(ns)
+    }
+    var missing = Buf<Bytes>()
+    for (i in 0u64 until d.variants.len) {
+      if (!coreHasIndex(covered,i)) { missing.push(coreEnclose(b"`",d.variants[i].name,b"`")) }
+    }
+    if (el != null) {
+      if (missing.len == 0u64) { return Err(this.sx.exprs[el].position().errorAt(b"unreachable `else`: every variant is already covered")) }
+      narrows.push(Buf<NamedNarrow>())
+    } else {
+      if (missing.len != 0u64) { return Err(p.errorAt(coreEnclose(b"`when` is not exhaustive: missing ",coreJoin(missing,b", "),b"; add arms for them or an `else ->` arm"))) }
+    }
+    val out = this.elabMatchBodies(h,arms,el,narrows,exp)?
+    var cases = Buf<CaseArm>()
+    for (i in 0u64 until variants.len) { cases.push(CaseArm(variants[i].share(),out.es[i])) }
+    val fallback = if (el != null) Some(out.es[arms.len]) else null
+    val e = this.a.addExpr(Expr.Cases(out.ty,tmp.e,cases,fallback))
+    return Ok(this.a.withLets(tmp.lets.share(),e))
+  }
+  if (ty.isBool() || ty.isInt()) {
+    var conds = Buf<U64>()
+    var seen = Buf<U64>()
+    val b = this.a.types.intern(Ty.Bool)
+    for (i in 0u64 until arms.len) {
+      var c: U64? = null
+      for (j in 0u64 until arms[i].pats.len) {
+        val pat = arms[i].pats[j].share()
+        val q = this.sx.patternPos(pat.share())
+        val pe = when (pat) {
+          is SyntaxWhenPat.Lit -> pat.e
+          is SyntaxWhenPat.Name -> this.sx.addExpr(SyntaxExpr.Ident(q,pat.qual.share()))
+          is SyntaxWhenPat.IsV -> { return Err(q.errorAt(coreCat(b"`is` needs an enum subject, found ",this.a.types.render(t)))) }
+        }
+        val v = this.elabExpr(h,pe,Some(t))?
+        if (this.a.seenExpr(seen,v)) { return Err(q.errorAt(b"unreachable arm: this value is already covered")) }
+        seen.push(v)
+        val ci = this.binary(q,BinOp.Eq,tmp.e,v)
+        val prior = c
+        c = Some(if (prior == null) ci else this.a.addExpr(Expr.Binary(b,q,BinOp.Or,prior,ci)))
+      }
+      conds.push(c ?: this.a.boolLit(false))
+    }
+    val yes = this.a.boolLit(true)
+    val no = this.a.boolLit(false)
+    val full = ty.isBool() && this.a.seenExpr(seen,yes) && this.a.seenExpr(seen,no)
+    if (el != null) {
+      if (full) { return Err(this.sx.exprs[el].position().errorAt(b"unreachable `else`: both `true` and `false` are covered")) }
+    } else {
+      if (!full) { return Err(p.errorAt(coreEnclose(b"`when` on ",this.a.types.render(t),b" is not exhaustive; add an `else ->` arm"))) }
+      conds.truncate(conds.len-1u64)
+    }
+    val out = this.elabMatchBodies(h,arms,el,Buf<Buf<NamedNarrow>>(),exp)?
+    var bs = out.es.share()
+    val fallback = bs.pop()!!
+    val e = this.a.nestIte(out.ty,conds,bs,fallback)
+    return Ok(this.a.withLets(tmp.lets.share(),e))
+  }
+  Err(this.sx.exprs[subj].position().errorAt(coreCat(b"`when (..)` needs an enum, Option, Result, Bool or integer subject, found ",this.a.types.render(t))))
+}
