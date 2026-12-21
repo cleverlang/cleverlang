@@ -1,0 +1,205 @@
+package cleverc
+
+import self.flow.*
+
+partial fun MfTS.channel(&mut this,bs: &mut Buf<Buf<FI>>,send: Bool,k: U64,args: &Buf<FOp>,ds: &Buf<U64>,out: &mut Buf<FI>) {
+  if (args.len == 0) { this.error = b"Coro: channel operation without a channel"; return }
+  val id = args[0]
+  val ch = this.fresh(0,b"chan")
+  val cap = this.fresh(64,b"cap")
+  val len = this.fresh(64,b"len")
+  val hd = this.fresh(64,b"head")
+  val blocked = this.fresh(1,b"blocked")
+  val pend = this.pending(k,lword(2))
+  val p = lloc(ch)
+  var wt = this.keyed(true,if (send) 4u64 else 3u64,id)
+  val sg = this.keyed(false,if (send) 3u64 else 4u64,id)
+  wt.push(mfLock(this.s,false))
+  wt.append(pend)
+  out.push(FI.Mov(this.rs,lword(0)))
+  out.push(mfLock(this.s,true))
+  out.push(FI.Direct(mfOne(ch),b"clv$task$frame",mfArgs(lloc(this.s),id)))
+  out.push(FI.Load(cap,64,mfAddr(p,0)))
+  out.push(FI.Load(len,64,mfAddr(p,8)))
+  out.push(FI.Load(hd,64,mfAddr(p,16)))
+  if (send && args.len < 2) { this.error = b"Coro: send without a value"; return }
+  if (!send && ds.len != 1) { this.error = b"Coro: receive without a result"; return }
+  val t = this.ty(if (send) args[1] else lloc(ds[0]))
+  if (mfCoroSize(t) > 16) { this.error = ll3(b"Coro: channel element type ",mfTy(t),b" exceeds 16-byte slot size"); return }
+  val x = this.fresh(64,if (send) b"end" else b"head1")
+  val y = this.fresh(64,if (send) b"pos" else b"head2")
+  val l1 = this.fresh(64,b"len1")
+  out.push(FI.Bin(blocked,if (send) 18u8 else 13u8,64,lloc(len),if (send) lloc(cap) else lword(0)))
+  out.push(mfCoroIf(bs,lloc(blocked),wt,Buf<FI>()))
+  if (!send) { out.push(mfCoroLoad(ds[0],t,FAddr(p,lloc(hd),16,32))) }
+  out.push(FI.Bin(x,0,64,lloc(hd),if (send) lloc(len) else lword(1)))
+  out.push(FI.Bin(y,5,64,lloc(x),lloc(cap)))
+  if (send) {
+    out.push(mfCoroStore(t,FAddr(p,lloc(y),16,32),args[1]))
+    if (t.w == 0) { out.push(FI.Store(64,mfAddr(p,24),lword(1))) }
+  } else { out.push(FI.Store(64,mfAddr(p,16),lloc(y))) }
+  out.push(FI.Bin(l1,if (send) 0u8 else 1u8,64,lloc(len),lword(1)))
+  out.push(FI.Store(64,mfAddr(p,8),lloc(l1)))
+  out.append(sg)
+  out.push(mfLock(this.s,false))
+  out.push(FI.Mov(this.moved,mfBool(true)))
+}
+partial fun MfTS.waitIO(&mut this,bs: &mut Buf<Buf<FI>>,k: U64,tag: U64,args: &Buf<FOp>,out: &mut Buf<FI>) {
+  if (tag == 0 && args.len != 3) { this.error = b"Coro: clvWaitReadUntil takes three arguments"; return }
+  if (args.len == 0) { this.error = b"Coro: ioWait without an argument"; return }
+  val isk = this.fresh(1,b"resuming")
+  val masked = this.fresh(64,b"masked")
+  val mask = lword(1152921504606846975)
+  var body = mfInst(FI.Bin(masked,6,64,args[0],mask))
+  var key = 0u64
+  if (tag == 0) {
+    val key0 = this.fresh(64,b"key0")
+    val pm = this.fresh(64,b"pollmasked")
+    val keyT = this.fresh(64,b"keyT")
+    key = this.fresh(64,b"key")
+    body.push(FI.Bin(key0,7,64,lloc(masked),lword(5u128 << 60)))
+    body.push(FI.Bin(pm,6,64,args[2],mask))
+    body.push(FI.Bin(keyT,7,64,lloc(pm),lword(7u128 << 60)))
+    body.push(FI.Direct(mfOne(key),b"clv$sched$iokey",mfArgs4(lloc(this.s),lloc(key0),args[1],lloc(keyT))))
+  } else {
+    key = this.fresh(64,b"key")
+    body.push(FI.Bin(key,7,64,lloc(masked),lword(tag.toU128() << 60)))
+  }
+  val status = this.fresh(64,b"wstatus")
+  body.push(FI.Direct(Buf<U64>(),b"clv$sched$waitid",mfArgs(lloc(this.s),lloc(key))))
+  body.push(FI.Direct(mfOne(status),b"clv$sched$waitstatus",mfArg(lloc(this.s))))
+  body.push(FI.Direct(Buf<U64>(),mfSaveMarker(),Buf<FOp>()))
+  body.push(FI.Store(64,mfAddr(lloc(this.fr),0),lword(k.toU128())))
+  body.push(FI.Ret(mfArg(lloc(status))))
+  out.push(FI.Bin(isk,13,64,lloc(this.rs),lword(k.toU128())))
+  out.push(FI.Mov(this.rs,lword(0)))
+  out.push(mfCoroIf(bs,lloc(isk),mfInst(FI.Mov(this.moved,mfBool(true))),body))
+}
+partial fun MfTS.actorCall(&mut this,bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,a: &Bytes,member: &Bytes,start: Bool,
+  args: &Buf<FOp>,ds: &Buf<U64>,out: &mut Buf<FI>) {
+  var ix = 0u64
+  while (ix < ctx.actors.len && !feq(ctx.actors[ix].name,a)) { ix += 1 }
+  if (ix == ctx.actors.len) { this.error = ll2(b"Coro: unknown actor ",a); return }
+  val info = ctx.actors[ix].share()
+  val sched = lloc(this.s)
+  if (start) {
+    val fid = mfNameIndex(ctx.fnids,ll2(a,b"$actor"))
+    if (fid == ctx.fnids.len) { this.error = ll3(b"Coro: actor ",a,b" has no task id"); return }
+    if (args.len == 0) { this.error = b"Coro: start without a state"; return }
+    val blk = this.fresh(0,b"actor")
+    out.push(FI.Halloc(blk,lword(32+info.size.toU128()),16))
+    out.push(FI.Memcpy(mfAddr(lloc(blk),32),mfAddr(args[0],0),info.size))
+    out.push(mfLock(this.s,true))
+    out.push(FI.Direct(ds.share(),b"clv$sched$add",mfArgs4(sched,lloc(blk),lword(fid.toU128()),lword(0))))
+    out.push(mfLock(this.s,false))
+    return
+  }
+  val j = mfNameIndex(info.members,member)
+  if (j == info.members.len) { this.error = ll4(b"Coro: actor ",a,b" has no member ",member); return }
+  val lay = info.layouts[j].share()
+  if (args.len == 0) { this.error = b"Coro: send without an actor"; return }
+  if (args.len != lay.offsets.len+1) { this.error = ll5(b"Coro: actor ",a,b".",member,b" argument count mismatch"); return }
+  this.point += 1
+  val k = this.point
+  val msg = this.fresh(0,b"msg")
+  this.saved.push(msg)
+  val isk = this.fresh(1,b"resuming")
+  var post = mfInst(FI.Halloc(msg,lword(lay.size.toU128()),16))
+  post.push(FI.Store(64,mfAddr(lloc(msg),8),lword(j.toU128())))
+  for (q in 0u64 until lay.offsets.len) {
+    val ty = this.ty(args[q+1])
+    post.push(mfCoroStore(ty,mfAddr(lloc(msg),lay.offsets[q]),args[q+1]))
+  }
+  post.push(mfLock(this.s,true))
+  post.push(FI.Direct(Buf<U64>(),b"clv$actor$post",mfArgs3(sched,args[0],lloc(msg))))
+  post.push(mfLock(this.s,false))
+  post.push(FI.Mov(this.moved,mfBool(true)))
+  val dn = this.fresh(64,b"done")
+  val z = this.fresh(1,b"waiting")
+  var pend = mfInst(FI.Direct(Buf<U64>(),b"clv$sched$waitptr",mfArgs(sched,lloc(msg))))
+  pend.push(mfLock(this.s,false))
+  pend.append(this.pending(k,lword(2)))
+  out.push(FI.Bin(isk,13,64,lloc(this.rs),lword(k.toU128())))
+  out.push(mfCoroIf(bs,lloc(isk),Buf<FI>(),post))
+  out.push(FI.Mov(this.rs,lword(0)))
+  out.push(mfLock(this.s,true))
+  out.push(FI.Load(dn,64,mfAddr(lloc(msg),16)))
+  out.push(FI.Bin(z,13,64,lloc(dn),lword(0)))
+  out.push(mfCoroIf(bs,lloc(z),pend,mfInst(mfLock(this.s,false))))
+  this.readResult(ds,lloc(msg),32,out)
+  out.push(FI.Hfree(lloc(msg)))
+  out.push(FI.Mov(this.moved,mfBool(true)))
+}
+partial fun MfTS.trCall(&mut this,bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,op: &MfCoroOp,args: &Buf<FOp>,ds: &Buf<U64>,out: &mut Buf<FI>) {
+  val s = lloc(this.s)
+  if (op is MfCoroOp.Start) { this.actorCall(bs,ctx,op.actor,Bytes(),true,args,ds,out); return }
+  if (op is MfCoroOp.Send) { this.actorCall(bs,ctx,op.actor,op.member,false,args,ds,out); return }
+  if (op is MfCoroOp.ScopeBegin || op is MfCoroOp.ChanNew) {
+    out.push(mfLock(this.s,true))
+    if (op is MfCoroOp.ScopeBegin) { out.push(FI.Direct(ds.share(),b"clv$scope$begin",mfArg(s))) }
+    else {
+      if (args.len == 0) { this.error = b"Coro: channel without a capacity"; return }
+      out.push(FI.Direct(ds.share(),b"clv$chan$new",mfArgs(s,args[0])))
+    }
+    out.push(mfLock(this.s,false))
+    return
+  }
+  if (op is MfCoroOp.Spawn) {
+    val fid = mfNameIndex(ctx.fnids,op.task)
+    if (fid == ctx.fnids.len) { this.error = ll2(b"Coro: unknown task function ",op.task); return }
+    val fr = this.fresh(0,b"taskfr")
+    if (args.len == 0) { this.error = b"Coro: spawn without a scope"; return }
+    var det = 1u128
+    for (j in 0u64 until ds.len) { if (!mfHas(this.detached,ds[j])) { det = 0 } }
+    var tail = Buf<FOp>()
+    for (j in 1u64 until args.len) { tail.push(args[j]) }
+    out.push(FI.Direct(mfOne(fr),ll2(op.task,b"$new"),tail))
+    out.push(mfLock(this.s,true))
+    out.push(FI.Direct(ds.share(),b"clv$sched$spawn",mfArgs5(s,lloc(fr),lword(fid.toU128()),args[0],lword(det))))
+    out.push(mfLock(this.s,false))
+    return
+  }
+  this.point += 1
+  val k = this.point
+  if (op is MfCoroOp.ChanSend || op is MfCoroOp.ChanRecv) {
+    this.channel(bs,op is MfCoroOp.ChanSend,k,args,ds,out)
+    return
+  }
+  if (op is MfCoroOp.IoWait) { this.waitIO(bs,k,op.tag,args,out); return }
+  if (op is MfCoroOp.IoWaitUntil) { this.waitIO(bs,k,0,args,out); return }
+  if (op is MfCoroOp.Child) {
+    val ch = this.fresh(0,b"child")
+    this.saved.push(ch)
+    val isk = this.fresh(1,b"resuming")
+    val res = this.fresh(64,b"status")
+    val ne = this.fresh(1,b"pending")
+    val pend = this.pending(k,lloc(res))
+    out.push(FI.Bin(isk,13,64,lloc(this.rs),lword(k.toU128())))
+    out.push(mfCoroIf(bs,lloc(isk),Buf<FI>(),mfInst(FI.Direct(mfOne(ch),ll2(op.callee,b"$new"),args.share()))))
+    out.push(FI.Mov(this.rs,lword(0)))
+    out.push(FI.Direct(mfOne(res),ll2(op.callee,b"$step"),mfArgs(lloc(ch),s)))
+    out.push(FI.Bin(ne,14,64,lloc(res),lword(0)))
+    out.push(mfCoroIf(bs,lloc(ne),pend,Buf<FI>()))
+    this.readResult(ds,lloc(ch),16,out)
+    out.push(FI.Hfree(lloc(ch)))
+  } else {
+    val aw = op is MfCoroOp.Await
+    if (args.len == 0) { this.error = if (aw) b"Coro: await without a task" else b"Coro: scopeEnd without a scope"; return }
+    val dn = this.fresh(1,b"done")
+    val tf = if (aw) this.fresh(0,b"tf") else 0u64
+    val pend = this.pending(k,lword(2))
+    var wt = this.keyed(true,if (aw) 1u64 else 2u64,args[0])
+    wt.push(mfLock(this.s,false))
+    wt.append(pend)
+    out.push(FI.Mov(this.rs,lword(0)))
+    out.push(mfLock(this.s,true))
+    out.push(FI.Direct(mfOne(dn),if (aw) b"clv$task$done" else b"clv$scope$done",mfArgs(s,args[0])))
+    out.push(mfCoroIf(bs,lloc(dn),Buf<FI>(),wt))
+    if (aw) {
+      out.push(FI.Direct(mfOne(tf),b"clv$task$result",mfArgs(s,args[0])))
+      this.readResult(ds,lloc(tf),16,out)
+    } else { out.push(FI.Direct(Buf<U64>(),b"clv$scope$end",mfArgs(s,args[0]))) }
+    out.push(mfLock(this.s,false))
+  }
+  out.push(FI.Mov(this.moved,mfBool(true)))
+}

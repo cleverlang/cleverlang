@@ -111,7 +111,7 @@ partial fun MfLower.param(&mut this,c: &MfEnv,p: &MfParam,g: &mut FFunc) {
     this.st.ptrExtents.push(FExtent(id,lword(1),c.layout[p.ty].size))
     if (p.mode is MfBorrowMode.Ref) { g.readOnly.push(id) }
     if (p.mode is MfBorrowMode.Own && c.heapAgg(p.ty)) { this.slots(c,mfAddr(lloc(id),0),p.ty,0) }
-    if (t is MfTy.Record && lprefix(t.name,b"Locked$")) { g.aliased.push(id) }
+    if (c.holdsLocked(p.ty)) { g.aliased.push(id) }
   } else { this.bindVar(p.name,MfBinding.Val(lloc(id))) }
 }
 partial fun mfLowerFunc(m: &mut FModule,loops: &mut Buf<MfGpuLoop>,c: &MfEnv,f: &MfFunc,name: Bytes,wrapper: Bool,target: Bytes,exported: Bool): Bytes {
@@ -211,7 +211,6 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
   var abi = false
   for (j in 0u64 until c.core.program.funcs.len) {
     val f = c.core.program.funcs[j].share()
-    if (f.isSuspend) { return b"suspend lowering unavailable" }
     val checked = c.boundary(f) || f.requires.len != 0
     if (c.secret(f)) { m.secretFns.push(f.name.share()) }
     if (c.usesHeap(f)) { heap = true }
@@ -255,7 +254,7 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
     for (j in 0u64 until c.core.program.datas.len) {
       if (lprefix(c.core.program.datas[j].name,b"Locked$")) { lockedClass = true }
     }
-    if (lockedClass) { mfTaskHelpers(m) }
+    if (lockedClass || c.crosses()) { mfTaskHelpers(m) }
     m.datas.push(mfEmptyData())
     for (j in 0u64 until c.lits.len) { m.datas.push(mfLitData(ll2(b"clv$bytes",lnum(j)),c.lits[j])) }
     if (c.heapTb.heap.len != 0) { mfEnumHelpers(m,c) }
@@ -273,6 +272,8 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
   }
   val locked = mfLocked(c,m)
   if (locked.len != 0) { return locked }
+  val coro = c.lowerCoro(m,false)
+  if (coro.len > 0) { return coro }
   mfCompact(m)
   val prims = mfPrimTable(m)
   m.primitives = prims

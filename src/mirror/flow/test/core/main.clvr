@@ -51,13 +51,24 @@ partial fun main(io: Io): U8 {
       if (!ok) { return 13 }
       val result = mfBuildNative(goldenCore(laws),ref.triple.share(),true,mfOptOptions())
       if (result.error.len > 0) { io.err.println(result.error); return 14 }
-      val ours = encodeFlow(result.module,bytes.len)
+      val unit = mfNativeUnit(result.module)
+      val ours = encodeFlow(unit,bytes.len)
       if (!feq(bytes,ours)) { io.err.println(ll2(path,b" flow mismatch")); return 15 }
       val expected = readFile(io.fs,io.args.bytes(j+2),ok)
-      val ll = emitLLVM(result.module,4096,ok)
+      val ll = emitLLVM(unit,4096,ok)
       if (!ok || !feq(ll,expected)) { io.err.println(ll2(path,b" LLVM mismatch")); return 16 }
       io.out.println(ll5(path,b" Flow ",lnum(ours.len),b" LLVM ",lnum(ll.len)))
       j = j+3
+    }
+    return 0
+  }
+  if (io.args.len() >= 2 && feq(io.args.bytes(0),b"suspend")) {
+    for (j in 1u64 until io.args.len()) {
+      val r = mfBuildNative(suspendCore(j == 2),b"aarch64-unknown-linux-gnu",false,mfOptOptions())
+      if (r.error.len > 0) { io.err.println(r.error); return 18 }
+      var ok = true
+      val ll = emitLLVM(mfNativeUnit(r.module),65536,ok)
+      if (!ok || !writeFile(io.fs,io.args.bytes(j),ll)) { return 19 }
     }
     return 0
   }
@@ -210,4 +221,25 @@ partial fun testGpu(): Bytes {
   val fence = host[2].share()
   if (launch is FI.Extern && launch.args.len == 2 && launch.args[0].v == 4 && fence is FI.Extern && feq(fence.name,mfFenceName())) { return Bytes() }
   b"missing fence"
+}
+
+partial fun suspendCore(child: Bool): MfEnv {
+  val env = goldenCore(false)
+  var c = env.core.share()
+  var f = c.program.funcs[0].share()
+  f.name = b"echo"
+  f.isSuspend = true
+  f.isExport = !child
+  f.body = MfOption(true,0)
+  c.program.funcs[0] = f.share()
+  if (child) {
+    var args = Buf<MfCallArg>()
+    args.push(MfCallArg.Val(0))
+    f.name = b"outer"
+    f.isExport = true
+    f.body = MfOption(true,c.exprs.len)
+    c.exprs.push(MfExpr.Call(1,MfPosCore(2,41),b"echo",args))
+    c.program.funcs.push(f)
+  }
+  mfEnv(c,env.layout.share())
 }
