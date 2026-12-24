@@ -1037,6 +1037,15 @@ values of the `&mut` parameters. -/
 def retTuple (fc : FCtx) (v : String) : String :=
   tupleTerm ((if fc.retTy.isUnit then [] else [v]) ++ fc.mutParams.map (fc.local ·.name))
 
+/-- Render unsigned components as digits in a mixed-radix natural number. -/
+private def packedMeasure (comps : List (String × Nat)) : String :=
+  let rec weigh : List (String × Nat) → List String
+    | [] => []
+    | (t, _) :: rest =>
+      let sh := (rest.map (·.2)).sum
+      (if sh == 0 then s!"({t}).toNat" else s!"({t}).toNat * 2 ^ {sh}") :: weigh rest
+  if comps.isEmpty then "0" else " + ".intercalate (weigh comps)
+
 mutual
 /-- `if c then t else e` of compiled parts (`c` evaluated first, one branch then). -/
 partial def iteOf (fc : FCtx) (ty : Ty) (cc ct ce : CE) : CM CE := do
@@ -1354,6 +1363,22 @@ partial def compileExpr2 (fc : FCtx) : Expr → CM CE
         | _ => s!"(Array.replicate {dcur}.size {cv.term})"
       pure { lines := dl ++ cv.lines ++ [.line s!"{droot} := {setPath fc.env droot dpath filled}"],
              term := "()" }
+    | .rangesDisjoint, [], [a, n, b, m] =>
+      let cs ← [a, n, b, m].mapM (compileExpr fc)
+      let (lines, ts) ← seqCEs cs
+      let [a, n, b, m] := ([a, n, b, m].zip ts).map (fun (e, t) => natOf e t.term) |
+        throw "LeanModel: malformed disjoint predicate"
+      pure { lines, term := s!"(decide ({a} + {n} ≤ {b} ∨ {b} + {m} ≤ {a}))" }
+    | .rangeEq, [], [a, b, off, len] =>
+      let cs ← [a, b, off, len].mapM (compileExpr fc)
+      let (lines, ts) ← seqCEs cs
+      let [at', bt, ot, nt] := ts | throw "LeanModel: malformed rangeEq predicate"
+      let asArray (e : Expr) (t : CE) := convTerm e.ty (.slice .unit) t.term
+      let (a, b, o, n) := (asArray a at', asArray b bt, natOf off ot.term, natOf len nt.term)
+      let stop ← fresh
+      pure { lines, term := s!"(let {stop} := {o} + {n}; {n} == 0 || " ++
+        s!"(decide ({stop} ≤ {a}.size) && decide ({stop} ≤ {b}.size) && " ++
+        s!"({a}.extract {o} {stop} == {b}.extract {o} {stop})))" }
     | .disjoint, _, [a1, n1, a2, n2] =>
       -- the places are only for the ownership checker; the four terms are pure (v2 §4.2)
       let cs ← [a1, n1, a2, n2].mapM (compileExpr fc)
@@ -1625,19 +1650,20 @@ partial def compileStmt (fc : FCtx) : Stmt → CM (List DoS)
     pure [.loop "_" "Lean.Loop.mk" (head ++ bs.foldl (· ++ ·) [])]
   | .while _ c (some m) body => do
     -- SPEC-v2 §5.3: condition, measure, measure check, body; at most 2^w + 1 iterations
-    let w ← widthOf m.ty
+    let ms := m.measureComponents
+    let ws ← ms.mapM fun e => do pure (← widthOf e.ty).bits
     let first ← fresh
     let prev ← fresh
     let cc ← compileExpr fc c
-    let cm ← compileExpr fc m
+    let (lines, cms) ← seqCEs (← ms.mapM (compileExpr fc))
     let cur ← fresh
     let bs ← body.mapM (compileStmt { fc with brk := [] })
-    let head := cc.lines ++ [.ite s!"!({cc.term})" [.line "break" false true] []] ++ cm.lines ++
-      [.line s!"let {cur} := ({cm.term}).toNat" true,
+    let head := cc.lines ++ [.ite s!"!({cc.term})" [.line "break" false true] []] ++ lines ++
+      [.line s!"let {cur} := {packedMeasure (cms.map (·.term) |>.zip ws)}" true,
        .line s!"chkMeasure {first} {cur} {prev}",
        .line s!"{prev} := {cur}", .line s!"{first} := false"]
     pure [.line s!"let mut {first} := true" true, .line s!"let mut {prev} : Nat := 0" true,
-          .loop "_" s!"(WhileFuel.mk {2 ^ w.bits + 1})" (head ++ bs.foldl (· ++ ·) [])]
+          .loop "_" s!"(WhileFuel.mk {2 ^ ws.sum + 1})" (head ++ bs.foldl (· ++ ·) [])]
   | .brk _ => pure (fc.brk ++ [.line "break" false true])
   | .ret _ v => do
     let c ← compileExpr fc v
@@ -2000,12 +2026,7 @@ def emitMeasure (env : Env) (f : Func) : Except String String := do
     let some t := letsTerm? c.lines c.term
       | throw s!"LeanModel: the measure of `{f.name}` is not a pure term"
     pure (t, (m.ty.width?.map (·.bits)).getD 64)
-  let rec weigh : List (String × Nat) → List String
-    | [] => []
-    | (t, _) :: rest =>
-      let sh := rest.foldl (fun a (_, w) => a + w) 0
-      (if sh == 0 then s!"({t}).toNat" else s!"({t}).toNat * 2 ^ {sh}") :: weigh rest
-  let body := if comps.isEmpty then "0" else " + ".intercalate (weigh comps)
+  let body := packedMeasure comps
   let bs := binderStr env locals (pick f.params (measureIdxOf f))
   let bs := if f.tparams.isEmpty then bs else (tparamBinders env f.tparams f.bounds (env.plainFns.contains f.name) ++ " " ++ bs).trimRight
   pure s!"/-- The `decreases` measure of `{f.name}` (SPEC-v3 §3.7). -/\n\

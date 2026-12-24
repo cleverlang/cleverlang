@@ -129,9 +129,9 @@ structure St where
   broke : List Nat := []
   /-- The dispatch function `loopInvK` made last. -/
   dispN : Nat := 0
-  /-- The `decreases` measure of each function that has one (a single word), over one
+  /-- The `decreases` components of each function that has a measure, over one
   variable per parameter: the induction its totality lemma is proven by. -/
-  measures : Array (Nat × Tm) := #[]
+  measures : Array (Nat × List Tm) := #[]
   /-- The Core functions translated (or being translated) so far, by name: their index in
   `fns`. A call finds its callee here, never among the functions the translation made itself
   (join points `f$k`, continuations `f.k<n>`, sequence helpers `$len<d>`), whose names are not
@@ -1044,7 +1044,7 @@ slice operation that writes (`len`, the loads, `share`, `toBuf` and the overlap 
 not). -/
 def exprWrites (e : Expr) : List String :=
   writeRootsExcept (fun
-    | .len | .load .. | .vload .. | .disjoint | .bufShare | .bufOfSlice => true
+    | .len | .load .. | .vload .. | .disjoint | .rangeEq | .rangesDisjoint | .bufShare | .bufOfSlice => true
     | _ => false) [.expr {} e]
 
 /-- The condition of a `when` arm matching the variants `vs` of the scrutinee `sc`. -/
@@ -1432,15 +1432,16 @@ def fnIndex (fuel : Nat) (cx : Ctx) (name : String) : M Nat := do
                                     startNames := f.params.map (·.name) }
     modify fun st => { st with invs := invs }
     -- the measure over the parameters, for the totality lemma (`Tactic.Rec.autoTotals`)
-    if let [m] := f.decreases then
+    unless f.decreases.isEmpty do
       let s0 ← get
       let menv : List (String × TT) := f.params.zipIdx.map fun ((q : Param), j) => (q.name, ⟨.var j, (ptys[j]?).getD .unit⟩)
       set { s0 with env := menv, eff := #[] }
-      let mt ← tryCatch (some <$> expr fu cx m) (fun _ => pure none)
+      let mt ← tryCatch (some <$> f.decreases.mapM (expr fu cx)) (fun _ => pure none)
       let st1 ← get
       set { st1 with env := s0.env, eff := s0.eff, memo := s0.memo }
-      if let some v := mt then
-        if st1.eff.isEmpty then modify fun st => { st with measures := st.measures.push (i, v.tm) }
+      if let some vs := mt then
+        if st1.eff.isEmpty then
+          modify fun st => { st with measures := st.measures.push (i, vs.map (·.tm)) }
     pure i
 
 /-- Evaluate a `&mut` argument place once, recording any index/offset terms into `idxs` so
@@ -1749,6 +1750,26 @@ def sliceOpE (fuel : Nat) (cx : Ctx) (t : CTy) (op : SliceOp) (pls : List Place)
     let (d, E) ← listElem a.ty
     assignPlace fu cx dst ⟨.call (← repFn d E) (pairTm (← lenTm d a.tm) x.tm), a.ty⟩
     pure unitT
+  | .rangeEq, [], [a, b, off, len] =>
+    let a ← expr fu cx a
+    let b ← expr fu cx b
+    let o ← expr fu cx off
+    let n ← expr fu cx len
+    let (d, E) ← listElem a.ty
+    unless a.ty == b.ty do refuse "`rangeEq` with different list datatypes"
+    let _ ← getFn d E
+    let _ ← setFn d E
+    let _ ← lenFn d
+    let f ← helperFn s!"$rangeEq{d}" (.pair a.ty (.pair b.ty (.pair (.bv 64) (.bv 64))))
+      .bool Frame.body
+    pure ⟨Frame.eq f a.tm b.tm (← idx64 o) (← idx64 n), .bool⟩
+  | .rangesDisjoint, [], [a, n, b, m] =>
+    let word (e : Expr) : M Tm := do
+      let v ← expr fu cx e
+      let t ← idx64 v
+      record t
+      pure t
+    pure ⟨Frame.disjoint (← word a) (← word n) (← word b) (← word m), .bool⟩
   | .disjoint, _, [a1, n1, a2, n2] =>
     let vs ← [a1, n1, a2, n2].mapM (expr fu cx)
     match vs.map (·.tm) with
@@ -2539,7 +2560,7 @@ reaches it), with the refusals of those that do not translate. -/
 def lawsAndExprsInv (p : Program) (ls : List Core.Law) (es : List Core.Law)
     (ens : List (String × Nat) := []) :
     Sig × List (String × Except String RLaw) × List String × List (String × Except String Tm) ×
-      List InvGen × List (String × String) × List (Nat × Tm) :=
+      List InvGen × List (String × String) × List (Nat × List Tm) :=
   let (st, out) := ls.foldl (init := (({} : St), ([] : List (String × Except String RLaw))))
     fun (st, out) l =>
       match (lawM p l).run st with

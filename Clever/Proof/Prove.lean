@@ -8,6 +8,8 @@ import Clever.Proof.Tactic.BV
 import Clever.Proof.Tactic.Script
 import Clever.Proof.Tactic.Rec
 import Clever.Proof.Tactic.RecFile
+import Clever.Proof.Tactic.Grind
+import Clever.Proof.LoopSynth
 
 /-!
 # Clever.Proof.Prove — `clever prove` (SPEC-v1 §11.4, §11.5)
@@ -1053,7 +1055,11 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   -- a budget of `simp` steps per law (a planted false law makes `simp` search long)
   let budget := ((← IO.getEnv "CLEVER_SIMP_BUDGET").bind (·.toNat?)).getD 1500
   let withBudget : IO Tactic.Rec.Cx := do
-    pure { recCx with steps := some (← IO.mkRef 0), stepLimit := budget }
+    let cx0 := { recCx with steps := some (← IO.mkRef 0), stepLimit := budget }
+    let framed := { cx0 with
+      keepOpaque := Tactic.Grind.rangeFns cx0
+      frameHook := Tactic.Grind.frameStep cx0 }
+    pure { framed with grindHook := Tactic.Grind.grind framed, extHook := Tactic.Grind.ext framed }
   let jobs ← proveJobs
   let showTimes := (← IO.getEnv "CLEVER_KERNEL_TIMES").isSome
   let blockedOf (ts : List Kernel.Tactic) : List String :=
@@ -1291,8 +1297,10 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
         label? := some (match ts with
           | [.bv _] => "bv"
           | [.linear] => "linear"
+          | [.nlinarith] => "nlinarith"
           | [.ring] => "ring"
           | [.modp] => "modp"
+          | [.grind] => "grind"
           | _ => "script")
     else
       -- not a law over words alone: the data kernel
@@ -1411,14 +1419,28 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
   let (ver, leanEntries, ranLean, parts, ks, cachedLean) ←
     checkLawsWithParts core cache incremental (scope.getD fun _ => true)
   let t1 ← IO.monoMsNow
+  let roots := leanEntries.flatMap fun e =>
+    match Kernel.route (proofTextOf core e) with
+    | .ok (.clever ts) =>
+      if ts.any (· matches .simp _) then
+        match e.function with
+        | some f => [f]
+        | none => ((core.findLaw? e.name).map (·.claim.callees)).getD []
+      else []
+    | _ => []
+  let synth := fun p => LoopSynth.add p roots
+  let proofCore := synth core
+  let inferred := proofCore.funcs.flatMap fun f =>
+    let declared := ((core.findFunc? f.name).map (·.loopInvs.length)).getD 0
+    (f.loopInvs.zipIdx.drop declared).map fun (_, k) => s!"{f.name}.invariant.{k}"
   -- the keys over Core, for the runs that may use them
   let ix? := match incremental && !cache.off, cache.fingerprint.get with
-    | true, some fp => some (DepKey.coreIndex fp core)
+    | true, some fp => some (DepKey.coreIndex fp proofCore)
     | _, _ => none
   let scripted (e : Entry) : Bool := match Kernel.route (proofTextOf core e) with
     | .ok (.clever _) => true
     | _ => false
-  let invs : List (String × String) := core.funcs.flatMap fun f =>
+  let invs : List (String × String) := proofCore.funcs.flatMap fun f =>
     (List.range f.loopInvs.length).map fun k => (s!"{f.name}.invariant.{k}", f.name)
   -- a verdict's name and the declaration its key starts from
   let targets : List (String × String) := (leanEntries.filterMap fun e =>
@@ -1447,7 +1469,7 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
       if let some v ← cache.get? "kernel-run" key true then
         known := v.entries.foldl (fun m e => m.insert e.name e) known
   let t2 ← IO.monoMsNow
-  let (entries, unsure) ← kernelEntries src core leanEntries cache known elab_ scope.isSome
+  let (entries, unsure) ← kernelEntries src proofCore leanEntries cache known (fun s => (elab_ s).map synth) scope.isSome
   let entries := kernelDeps core parts entries
   let has (hay needle : String) : Bool := (hay.splitOn needle).length > 1
   let absent := (parts.laws.map (·.name)).filter fun n => !entries.any (·.name == n)
@@ -1456,6 +1478,16 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
         has e.message "depends on unproven or failed law") && absent.any (has e.message ·)) then
     if trace then IO.eprintln "prove: a law of the scope rests on one outside it; every law again"
     return ← prove cache src core incremental noabort elab_ none
+  -- Factoring a loop for a candidate changes its proof search, even if the candidate
+  -- fails. Give affected laws their usual proof search as well.
+  let (entries, unsure) ←
+    if !inferred.isEmpty && entries.any (fun e => e.status == "failed" && !inferred.contains e.name) then
+      let (ordinary, retryUnsure) ← kernelEntries src core leanEntries cache (elab_ := elab_) (inScope := scope.isSome)
+      let ordinary := kernelDeps core parts ordinary
+      pure ((entries.map fun e =>
+        if e.status != "failed" then e else (ordinary.find? (·.name == e.name)).getD e), unsure || retryUnsure)
+    else pure (entries, unsure)
+  let entries := entries.filter fun e => !inferred.contains e.name || isKernelStatus e.status
   let cachedKernel := targets.filterMap fun (n, _) => if known.contains n then some n else none
   let t3 ← IO.monoMsNow
   if ix?.isSome then
@@ -1469,10 +1501,13 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
     if !unsure && wholeKey != "" && cachedKernel.length < targets.length &&
         !(mine.any fun e => ["timed out", "SAT solver"].any fun t => (e.message.splitOn t).length > 1) then
       cache.put "kernel-run" wholeKey { entries := mine }
+  -- Only source invariants are manifest entries. A successful candidate can supply a
+  -- fact to this run's no-abort analysis, with the same requirements as a source invariant.
+  let reported := entries.filter fun e => !inferred.contains e.name
   let mut v : Verdicts :=
-    { incremental, leanVersion := ver, entries, ranLean, parts, keys := ks, cachedLean, cachedKernel }
+    { incremental, leanVersion := ver, entries := reported, ranLean, parts, keys := ks, cachedLean, cachedKernel }
   if noabort && core.funcs.any (·.noabort) then
-    let proven := acceptedOf core ks (!src.isEmpty) entries src
+    let proven := acceptedOf proofCore ks (!src.isEmpty) entries src
     let mut done := false
     let mut key := ""
     if let some ix := ix? then
@@ -1485,7 +1520,7 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
         v := { v with noabort := some (.ok (r.lines, true)), cachedNoabort := true }
         done := true
     unless done do
-      let r := noabortReport core proven
+      let r := noabortReport proofCore proven
       v := { v with noabort := some r }
       if let .ok (lines, true) := r then
         if key != "" then cache.put "noabort" key { lines }

@@ -318,6 +318,41 @@ print(s)" $args)
           else echo "ok (a wrong cached certificate rejected, the solver ran again)"; fi
         fi
         ;;
+      array_rules)
+        echo "== array theory: hand-built read-over-write and ext proofs (tests/kernel/array_rules.lean)"
+        if rout=$(lake env lean tests/kernel/array_rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
+        else echo "$rout"; echo "FAIL: array rules"; exit 1; fi
+        ;;
+      arrays)
+        echo "== grind: ring buffer, hash table, B-tree page, congruence chains (tests/kernel/arrays.clvr)"
+        pout=$("$CLEVER" prove tests/kernel/arrays.clvr -o "$OUT/arrays.proofs.json" --cache "$OUT/cache-arrays" || true)
+        got=$(grep -E '^(proven|FAILED)' <<<"$pout" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/')
+        if ! diff <(echo "$got") tests/kernel/arrays.expect; then echo "FAIL: grind laws"; exit 1
+        else echo "ok ($(grep -c '^proven' <<<"$got") proven, $(grep -c '^FAILED' <<<"$got") refused)"; fi
+        ;;
+      arith)
+        tests/kernel/arith/run.sh "$OUT/arith"
+        ;;
+      framing)
+        echo "== disjoint-slice framing"
+        tests/kernel/framing.sh
+        ;;
+      showcase)
+        echo "== super-prover showcase: every kernel rule in one file (tests/kernel/super_prover_showcase.clvr)"
+        pout=$("$CLEVER" prove tests/kernel/super_prover_showcase.clvr -o "$OUT/showcase.proofs.json" --cache "$OUT/cache-showcase" || true)
+        got=$(grep -E '^(proven|FAILED|noabort)' <<<"$pout" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/')
+        if ! diff <(echo "$got") tests/kernel/super_prover_showcase.expect; then echo "FAIL: super-prover showcase"; exit 1
+        else echo "ok ($(grep -c '^proven' <<<"$got") proven, $(grep -c '^FAILED' <<<"$got") refused, $(grep -c '^noabort.*proven$' <<<"$got") noabort)"; fi
+        ;;
+      axiom_sweep)
+        echo "== axiom sweep: every theorem in Clever/Kernel/ (tests/kernel/axiom_sweep.lean)"
+        { echo "import Lean"
+          find Clever/Kernel -name '*.lean' | sed 's/\.lean$//; s#/#.#g; s/^/import /' | sort
+          grep -v '^import ' tests/kernel/axiom_sweep.lean; } > "$OUT/axiom_sweep.lean"
+        if sout=$(lake env lean "$OUT/axiom_sweep.lean" 2>&1) && grep -q ', 0 beyond propext' <<<"$sout"; then
+          echo "ok ($(grep -o '[0-9]* theorems in [0-9]* kernel modules' <<<"$sout"))"
+        else echo "$sout"; echo "FAIL: axiom sweep"; exit 1; fi
+        ;;
     esac
   ) > "$log" 2>&1 || rc=$?
   echo "$rc" > "$OUT/sec-$sec.rc"
@@ -325,8 +360,8 @@ print(s)" $args)
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache)
+SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr

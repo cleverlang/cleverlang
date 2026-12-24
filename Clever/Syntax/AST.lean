@@ -237,6 +237,8 @@ inductive Stmt where
   | whileLoop (pos : Pos) (cond : Expr) (measure : Option Expr) (body : List Stmt)
   /-- `break` (SPEC-v2 §5.1): leaves the innermost enclosing loop. -/
   | brk (pos : Pos)
+  /-- Skip the rest of the current sequential loop iteration. -/
+  | cont (pos : Pos)
   /-- `lanes for (l in a until b) { body }` (SPEC-v2 §6.3): `pos` is the `lanes` keyword,
   `forPos` the `for`; the rest as in `forRange`. -/
   | lanesFor (pos forPos : Pos) (var : String) (ty : Option TypeExpr) (lo hi : Expr) (body : List Stmt)
@@ -304,7 +306,8 @@ def LValue.root : LValue → String
 
 def Stmt.pos : Stmt → Pos
   | .valDecl p .. | .varDecl p .. | .assign p .. | .forRange p .. | .ret p .. | .expr p ..
-  | .valTuple p .. | .forChunks p .. | .whileLoop p .. | .brk p | .lanesFor p .. | .forIn p .. => p
+  | .valTuple p .. | .forChunks p .. | .whileLoop p .. | .brk p | .cont p
+  | .lanesFor p .. | .forIn p .. => p
 
 def ChunkSrc.pos : ChunkSrc → Pos | .mk p .. => p
 def ChunkSrc.name : ChunkSrc → String | .mk _ n .. => n

@@ -456,6 +456,19 @@ def bin (op : BinOp) (w : W) (a b : Operand) (name : String := "t") : M Operand 
   emit (.bin d op w a b)
   pure (.local d)
 
+/-- Unsigned lexicographic comparison, shared by loop probes and recursive call guards. -/
+private def lexLess : List (Operand × Operand × W) → M Operand
+  | [] => pure (.imm .w1 0)
+  | [(a, b, w)] => bin .ult w a b "dec"
+  | (a, b, w) :: rest => do
+    let tail ← lexLess rest
+    let lt ← bin .ult w a b "rlt"
+    -- The left arm already covers strict descent. Using ≤ in the right arm
+    -- gives the checker an ordered complement, without splitting disequality.
+    let le ← bin .ule w a b "rle"
+    let both ← bin .and .w1 le tail "rand"
+    bin .or .w1 lt both "rlex"
+
 /-- Record that a branch on `o` is expected to find `v` (`likely` / `unlikely`, SPEC-v3 §6.13).
 The hint goes on the local that holds the condition; a variable of the program (which other
 branches may read) is copied first. Two hints that disagree cancel. -/
@@ -3215,17 +3228,7 @@ partial def recCheck (f : Core.Func) (ops : List Operand) : M Unit := do
     | _ => pure ()
   let news ← f.decreases.mapM fun m => do need (← scalar m)
   modify fun s => { s with vars := saved }
-  -- lexicographic `<`, from the last component: lt_i = n_i < o_i ∨ (n_i = o_i ∧ lt_{i+1})
-  let mut acc : Option Operand := none
-  for (n, (o, w)) in (news.zip mine).reverse do
-    let lt ← bin .ult w n o "rlt"
-    acc ← match acc with
-      | none => pure (some lt)
-      | some a => do
-        let eq ← bin .eq w n o "req"
-        let both ← bin .and .w1 eq a "rand"
-        some <$> bin .or .w1 lt both "rlex"
-  let some ok := acc | fail s!"call of `{f.name}`: empty measure"
+  let ok ← lexLess (news.zip mine)
   let bad ← fresh (.bv .w1) "rbad"
   emit (.not bad .w1 ok)
   trapIf (.local bad) .recMeasure
@@ -3428,7 +3431,7 @@ partial def stmt (s : Core.Stmt) : M Unit := do
     | .expr _ e => exprText 3 e
     | .forRange _ v _ lo hi _ => s!"for ({v} in {exprText 3 lo} until {exprText 3 hi})"
     | .while _ c m _ => match m with
-      | some m => s!"while ({exprText 3 c}) decreases ({exprText 3 m})"
+      | some m => s!"while ({exprText 3 c}) decreases ({", ".intercalate (m.measureComponents.map (exprText 3))})"
       | none => s!"while ({exprText 3 c})"
     | _ => ""
   let outer := (← read).cowPoison
@@ -3674,11 +3677,12 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
   | .while wpos c (some m) body =>
     -- SPEC-v2 §5.3: condition, measure, the measure check (not on the first iteration),
     -- body. `break` is `br exit`.
-    let mw ← wOfTy m.ty
+    let ms := m.measureComponents
+    let ws ← ms.mapM fun e => wOfTy e.ty
     let first ← fresh (.bv .w1) "first" true
-    let prev ← fresh (.bv mw) "prev" true
+    let prev ← ws.mapM fun w => fresh (.bv w) "prev" true
     emit (.mov first (.imm .w1 1))
-    emit (.mov prev (.imm mw 0))
+    for (p, w) in prev.zip ws do emit (.mov p (.imm w 0))
     let exit ← newLabel "while_end"
     let lp ← newLabel "while"
     let (_, b) ← collect do
@@ -3686,14 +3690,22 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
       let nc ← fresh (.bv .w1) "stop"
       emit (.not nc .w1 cv)
       emit (.brIf (.local nc) exit)
-      let curT ← fresh (.bv mw) "cur"
-      emit (.mov curT (← withHeapScope (do need (← scalar m))))
-      let cur : Operand := .local curT
+      let cur ← withHeapScope (ms.mapM fun e => do
+        let v ← need (← scalar e)
+        let t ← fresh (← vtyOf e.ty) "cur"
+        emit (.mov t v)
+        pure (.local t : Operand))
       let (_, chk) ← collect do
-        let bad ← bin .uge mw cur (.local prev) "bad"
+        let bad ← match cur, prev, ws with
+          | [v], [p], [w] => bin .uge w v (.local p) "bad"
+          | _, _, _ => do
+            let ok ← lexLess (cur.zip ((prev.map Operand.local).zip ws))
+            let bad ← fresh (.bv .w1) "bad"
+            emit (.not bad .w1 ok)
+            pure (.local bad)
         trapIf bad .measure
       emit (.ite (.local first) [] chk)
-      emit (.mov prev cur)
+      for (p, v) in prev.zip cur do emit (.mov p v)
       emit (.mov first (.imm .w1 0))
       assumeInvariant wpos
       let n ← pure (← get).heapScopes.length
@@ -3709,9 +3721,9 @@ partial def stmtLower (s : Core.Stmt) : M Unit := do
           let nc' ← fresh (.bv .w1) "stop"
           emit (.not nc' .w1 c')
           emit (.brIf (.local nc') lbl)
-          let m' ← need (← scalar m)
+          let next ← (← scalars ms).mapM need
           modify fun s => { s with ghost := false }
-          let dec ← bin .ult mw m' cur "dec"
+          let dec ← lexLess (next.zip (cur.zip ws))
           emit (.assume dec measureProbe)
         emit (.block lbl code)
       emit (.br lp)

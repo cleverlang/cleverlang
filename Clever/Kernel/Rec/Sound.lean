@@ -1,4 +1,4 @@
-import Clever.Kernel.Rec.Check
+import Clever.Kernel.Rec.FrameSound
 
 /-!
 # Clever.Kernel.Rec.Sound — every goal the checker accepts is valid
@@ -361,6 +361,48 @@ theorem valid_rwLaw {S : Sig} (hS : S.ok = true) {Δ : List Law} {Γ : List Ty} 
   · rw [hc] at hinst
     exact valid_rwCmpEq rev hinst hb
 
+/-! ## Built-in array laws -/
+
+theorem valid_lemmas_weaken {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {c : Tm}
+    (L : Law) (hL : ∀ B, L.HoldsAt S B) (h : Goal.Valid S ⟨Δ ++ [L], Γ, H, c⟩) :
+    Goal.Valid S ⟨Δ, Γ, H, c⟩ :=
+  fun B hB hΔ hH => h B hB (fun M hM => by
+    rcases List.mem_append.mp hM with hM | hM
+    · exact hΔ M hM
+    · simp at hM; subst hM; exact hL B) hH
+
+theorem valid_lemmas_extend {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {c : Tm}
+    (L : Law) (h : Goal.Valid S ⟨Δ, Γ, H, c⟩) : Goal.Valid S ⟨Δ ++ [L], Γ, H, c⟩ :=
+  fun B hB hΔ hH => h B hB (fun M hM => hΔ M (List.mem_append_left _ hM)) hH
+
+/-- A built-in array law at terms that evaluate is an instance of a lemma that holds
+everywhere (`arrLaw_holds`). -/
+theorem valid_arr {S : Sig} (hS : S.ok = true) {hA : ArrH} (hok : hA.ok S = true) {r : ArrRule}
+    {Δ : List Law} {Γ : List Ty} {H : List Tm} {σ : List Tm}
+    (hlen : σ.length = (r.law hA).tys.length)
+    (hwt : ∀ i (h : i < σ.length) T, (r.law hA).tys[i]? = some T → wt S Γ σ[i] = some T)
+    (hdef : ∀ s ∈ σ, Goal.Valid S ⟨Δ, Γ, H, s.defined⟩)
+    (hhyp : ∀ h ∈ (r.law hA).hyps, Goal.Valid S ⟨Δ, Γ, H, h.subst σ⟩) :
+    Goal.Valid S ⟨Δ, Γ, H, (r.law hA).claim.subst σ⟩ :=
+  valid_lemmas_weaken _ (arrLaw_holds hok r)
+    (valid_inst hS (L := r.law hA) (by simp) hlen (by simp [ArrRule.law]) hwt
+      (fun s hs => valid_lemmas_extend _ (hdef s hs))
+      (fun h hh => valid_lemmas_extend _ (hhyp h hh)))
+
+/-- A checked range rule is an instance of a law proved for the canonical helpers. -/
+theorem valid_frame {S : Sig} (hS : S.ok = true) {hA : ArrH} (hok : hA.ok S = true)
+    {f : Nat} (hf : Frame.ok S f = true) {r : Frame.Rule}
+    {Δ : List Law} {Γ : List Ty} {H : List Tm} {σ : List Tm}
+    (hlen : σ.length = (r.law hA f).tys.length)
+    (hwt : ∀ i (h : i < σ.length) T, (r.law hA f).tys[i]? = some T → wt S Γ σ[i] = some T)
+    (hdef : ∀ s ∈ σ, Goal.Valid S ⟨Δ, Γ, H, s.defined⟩)
+    (hhyp : ∀ h ∈ (r.law hA f).hyps, Goal.Valid S ⟨Δ, Γ, H, h.subst σ⟩) :
+    Goal.Valid S ⟨Δ, Γ, H, (r.law hA f).claim.subst σ⟩ :=
+  valid_lemmas_weaken _ (Frame.law_holds hok hf r)
+    (valid_inst hS (L := r.law hA f) (by simp) hlen (by cases r <;> simp [Frame.Rule.law]) hwt
+      (fun s hs => valid_lemmas_extend _ (hdef s hs))
+      (fun h hh => valid_lemmas_extend _ (hhyp h hh)))
+
 /-! ## Generalization -/
 
 theorem valid_gen {S : Sig} (hS : S.ok = true) {Δ : List Law} {Γ : List Ty} {H : List Tm}
@@ -461,7 +503,7 @@ theorem valid_gnorm {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {P : 
   have : Holds S A P := ⟨n, by simp only [den] at hn ⊢; rw [← norm_exact]; exact hn⟩
   exact (hbwd P).holds this
 
-/-! ## Words: the bridge to bit-blasting -/
+/-! ## Words: the bridge to the word kernel -/
 
 open Std.Tactic.BVDecide in
 /-- A value as a packed word (a Boolean is one bit). -/
@@ -506,14 +548,18 @@ theorem agree_wordEnv (S : Sig) (Γ : List Ty) (B : Env) (hB : Typed S B Γ) :
       rw [wordEnv_get Γ.length B i (by omega), hbi]
       simp [pack]
 
+theorem valid_word {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {c : Tm}
+    {t : Clever.Kernel.Tm .bool} (ht : toWord Γ c = some ⟨.bool, t⟩)
+    (hv : Clever.Kernel.Valid t) : Goal.Valid S ⟨Δ, Γ, H, c⟩ := by
+  intro B hB _ _
+  have := toWord_correct Γ (run S 0) B _ (agree_wordEnv S Γ B hB) _ _ _ ht
+  rw [hv (wordEnv Γ.length B)] at this
+  exact ⟨0, this⟩
+
 theorem valid_bv {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {c : Tm}
     {t : Clever.Kernel.Tm .bool} {cert : String} (ht : toWord Γ c = some ⟨.bool, t⟩)
-    (hc : Clever.Kernel.checkBV t cert = true) : Goal.Valid S ⟨Δ, Γ, H, c⟩ := by
-  intro B hB _ _
-  have hv := Clever.Kernel.checkBV_sound t cert hc (wordEnv Γ.length B)
-  have := toWord_correct Γ (run S 0) B _ (agree_wordEnv S Γ B hB) _ _ _ ht
-  rw [hv] at this
-  exact ⟨0, this⟩
+    (hc : Clever.Kernel.checkBV t cert = true) : Goal.Valid S ⟨Δ, Γ, H, c⟩ :=
+  valid_word ht (Clever.Kernel.checkBV_sound t cert hc)
 
 /-! ## Structural induction -/
 
@@ -1217,6 +1263,11 @@ theorem check_sound (S : Sig) (hS : S.ok = true) : ∀ (p : Proof) (Δ : List La
     split at h
     · exact valid_bv (by assumption) h
     · cases h
+  | .linear cert, Δ, Γ, H, c, h => by
+    simp only [check] at h
+    split at h
+    · exact valid_word (by assumption) (Clever.Kernel.checkLinear_sound _ cert h)
+    · cases h
   | .induct x G ps, Δ, Γ, H, c, h => by
     simp only [check, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.isEmpty_iff,
       List.contains_eq_mem] at h
@@ -1269,6 +1320,56 @@ theorem check_sound (S : Sig) (hS : S.ok = true) : ∀ (p : Proof) (Δ : List La
       exact valid_ecases hS hwd hc hH hΔ he (check_sound S hS pd _ _ _ _ hd)
         (checkGoals_sound S hS _ ps hps)
     · cases hw
+
+  | .arr hA r σ pds phs, Δ, Γ, H, c, h => by
+    simp only [check, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨hok, hlen⟩, hwt⟩, hc⟩, hds⟩, hhs⟩ := h
+    subst hc
+    refine valid_arr hS hok hlen ?_ ?_ ?_
+    · intro i hi T hT
+      have hiT : i < (r.law hA).tys.length := (List.getElem?_eq_some_iff.mp hT).1
+      have hm : (σ[i], (r.law hA).tys[i]) ∈ σ.zip (r.law hA).tys := by
+        have : (σ.zip (r.law hA).tys)[i]? = some (σ[i], (r.law hA).tys[i]) := by
+          simp [List.getElem?_zip_eq_some, hi, hiT]
+        exact List.mem_of_getElem? this
+      have := hwt _ hm
+      rw [List.getElem?_eq_getElem hiT] at hT
+      cases hT
+      exact this
+    · intro s hs
+      exact checkList_sound S hS _ pds Δ Γ H hds (s.defined) (List.mem_map.mpr ⟨s, hs, rfl⟩)
+    · intro hy hhy
+      exact checkList_sound S hS _ phs Δ Γ H hhs _ (List.mem_map.mpr ⟨hy, hhy, rfl⟩)
+  | .frame hA f r σ pds phs, Δ, Γ, H, c, h => by
+    simp only [check, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+    obtain ⟨⟨⟨⟨⟨⟨hok, hf⟩, hlen⟩, hwt⟩, hc⟩, hds⟩, hhs⟩ := h
+    subst hc
+    refine valid_frame hS hok hf hlen ?_ ?_ ?_
+    · intro i hi T hT
+      have hiT : i < (r.law hA f).tys.length := (List.getElem?_eq_some_iff.mp hT).1
+      have hm : (σ[i], (r.law hA f).tys[i]) ∈ σ.zip (r.law hA f).tys := by
+        have : (σ.zip (r.law hA f).tys)[i]? = some (σ[i], (r.law hA f).tys[i]) := by
+          simp [List.getElem?_zip_eq_some, hi, hiT]
+        exact List.mem_of_getElem? this
+      have := hwt _ hm
+      rw [List.getElem?_eq_getElem hiT] at hT
+      cases hT
+      exact this
+    · intro s hs
+      exact checkList_sound S hS _ pds Δ Γ H hds (s.defined) (List.mem_map.mpr ⟨s, hs, rfl⟩)
+    · intro hy hhy
+      exact checkList_sound S hS _ phs Δ Γ H hhs _ (List.mem_map.mpr ⟨hy, hhy, rfl⟩)
+  | .ext hA pa pb pel, Δ, Γ, H, c, h => by
+    simp only [check] at h
+    split at h
+    · rename_i a b
+      simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hok, hwa⟩, hwb⟩, hbase⟩, hva⟩, hvb⟩, hH⟩, hΔ⟩, hpa⟩, hpb⟩, hpel⟩ := h
+      exact valid_ext hS hok hwa hwb hbase hva hvb hH
+        (fun L hL i hi => by simpa using hΔ L hL i hi)
+        (check_sound S hS pa _ _ _ _ hpa) (check_sound S hS pb _ _ _ _ hpb)
+        (check_sound S hS pel _ _ _ _ hpel)
+    · cases h
 
 theorem checkGoals_sound (S : Sig) (hS : S.ok = true) : ∀ (gs : List Goal) (ps : List Proof),
     checkGoals S gs ps = true → ∀ g ∈ gs, Goal.Valid S g

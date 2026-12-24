@@ -3,6 +3,7 @@ import Clever.Kernel.LeanRoute
 import Clever.Kernel.Rec.Sound
 import Clever.Kernel.FromCoreSound
 import Clever.Kernel.Rec.FromCoreSound
+import Clever.Core.Recursion
 
 /-! The axioms of the Clever kernel's metatheory (SPEC-v3 §9.2, §9.6): soundness of `infer`,
 of the `bv` rule, of every rule of `inferP` and of `checkLaw`/`checkLaws` (what `clever
@@ -12,6 +13,7 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.infer_sound
 #print axioms Clever.Kernel.checkBV_sound
 #print axioms Clever.Kernel.checkLinear_sound
+#print axioms Clever.Kernel.checkNonlinear_sound
 #print axioms Clever.Kernel.checkRing_sound
 #print axioms Clever.Kernel.checkModP_sound
 #print axioms Clever.Kernel.checkLaw_sound
@@ -28,14 +30,42 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.den_replace
 #print axioms Clever.Kernel.den_replace_congr
 #print axioms Clever.Kernel.den_congr_reads
+#print axioms Clever.Core.Recursion.packed_lt_iff
+#print axioms Clever.Core.Recursion.packed_lt_bound
 #print axioms Clever.Kernel.den_closed
 #print axioms Clever.Kernel.den_upd_same
+
+/-! `ac_rfl`, `tauto`, `by_contra` and the built-in `simp` rules (`Clever/Kernel/AC.lean`,
+`Tauto.lean`, `Simp.lean`). -/
+
+#print axioms Clever.Kernel.checkAC_sound
+#print axioms Clever.Kernel.val_canon
+#print axioms Clever.Kernel.checkTauto_sound
+#print axioms Clever.Kernel.contra_valid
+#print axioms Clever.Kernel.simp_valid
+#print axioms Clever.Kernel.den_simpNorm
 
 /-! The data kernel (SPEC-v3 §9.3 K1, `Clever/Kernel/Rec/`): soundness of `check` and of
 `checkLaw`/`checkLaws`, consistency, each rule, the fuel semantics, the type checker, the
 simplifier and the bridge to the word kernel. -/
 
 #print axioms Clever.Kernel.Rec.check_sound
+/-! The array theory (`Clever/Kernel/Rec/Array.lean`, `ArraySound.lean`): the built-in
+read-over-write laws, extensionality over chains of writes, and the evaluation lemmas of
+`$len`, `$get`, `$set` they rest on. -/
+#print axioms Clever.Kernel.Rec.arrLaw_holds
+#print axioms Clever.Kernel.Rec.valid_arr
+#print axioms Clever.Kernel.Rec.valid_ext
+#print axioms Clever.Kernel.Rec.chain_inv
+#print axioms Clever.Kernel.Rec.len_inv
+#print axioms Clever.Kernel.Rec.len_fuel
+#print axioms Clever.Kernel.Rec.get_inv
+#print axioms Clever.Kernel.Rec.get_fuel
+#print axioms Clever.Kernel.Rec.set_inv
+#print axioms Clever.Kernel.Rec.set_fuel
+#print axioms Clever.Kernel.Rec.hasTy_dec
+#print axioms Clever.Kernel.Rec.hasTy_dec_inj
+#print axioms Clever.Kernel.Rec.setBase_varBound
 #print axioms Clever.Kernel.Rec.checkLaw_sound
 #print axioms Clever.Kernel.Rec.checkLaws_sound
 #print axioms Clever.Kernel.Rec.consistent

@@ -72,6 +72,7 @@ const probes = {
   test: 'test "identity" {', public: "public import crypto.sha256", as: "import crypto.{digest as hash}",
   private: "private fun f() {}", internal: "internal fun f() {}", transparent: "transparent fun f() {}",
   requires: "  requires a < b", ensures: "  ensures result > a", decreases: "while (c) decreases (n) {", invariant: "  invariant (i <= n)",
+  continue: "  if (done) { continue }",
   par: "par for (i in 0u64 until n) {", reduce: "par reduce for (i, c in xs.chunks(4)) {",
   gpu: "par(gpu) for (i in 0u64 until n) {", grain: "par reduce(grain = 64) for (i in xs) {",
   lanes: "lanes for (l in 0u32 until 4) {", scope: "scope {", spawn: "  spawn { f() }",

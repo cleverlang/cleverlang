@@ -677,6 +677,14 @@ partial def expr (p : Pos) : Expr → MM Unit
       expr p a
       acc := join acc (← get).cur
     modify fun s => { s with cur := acc }
+  | .sliceOp _ q .rangeEq [] (a :: b :: rest) _ => do
+    -- a proof predicate: its two sequences are compared in place, never moved
+    let q := pick q p
+    for e in [a, b] do
+      match e with
+      | .ofPlace _ pl => place q pl
+      | e => recv q e
+    rest.forM (expr q)
   | .sliceOp _ q op ps as _ => do
     let q := pick q p
     lockedOp q op ps as

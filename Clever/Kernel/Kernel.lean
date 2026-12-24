@@ -1,9 +1,12 @@
 import Clever.Kernel.Calculus
 import Clever.Kernel.BV
 import Clever.Kernel.Linear
+import Clever.Kernel.Nonlinear
 import Clever.Kernel.Ring
 import Clever.Kernel.ModP
 import Clever.Kernel.Rules
+import Clever.Kernel.Tauto
+import Clever.Kernel.Simp
 
 /-!
 # Clever.Kernel.Kernel — Clever's kernel as a `LawfulCalculus` (SPEC-v3 §9.2, §9.3 K2, §9.6)
@@ -31,7 +34,13 @@ The rules (each proved valid in the set model, `derives_valid`):
 * `induct P y w base step` — from `P[y := 0]` and `!P || P[y := y +% 1]`, `P` (induction over
   a `w`-bit word);
 * `eval P` — a closed `P` that evaluates to `true` (`den_closed`);
-* `refl s` — `s == s` for an `s` that cannot trap.
+* `refl s` — `s == s` for an `s` that cannot trap;
+* `ac c` — an equation whose sides cannot trap and are equal up to associativity and
+  commutativity of `&`, `|`, `^`, `+%`, `*%`, `&&`, `||` (`Clever/Kernel/AC.lean`);
+* `tauto c` — a claim that cannot trap and is a propositional tautology over its atoms
+  (`Clever/Kernel/Tauto.lean`);
+* `contra C p` — from `!(!C) || false` (assume `!C`, derive `false`), `C` (`by_contra`);
+* `simp c p` — from the built-in simplifier's form of `c`, `c` (`Clever/Kernel/Simp.lean`).
 
 Consistency is the semantic argument of Gate 0 (`docs/spec/GATE0.md`, "Consistency"): every rule
 is valid in the set model, and the false law does not hold in it. The kernel admits **no
@@ -48,6 +57,8 @@ inductive Proof where
   | bv (c : Tm .bool) (cert : String)
   /-- A Farkas linear-arithmetic certificate refuting every negated/trapping branch of `c`. -/
   | linear (c : Tm .bool) (cert : LinearCert)
+  /-- `nlinarith`: products of branch facts (degree-2 Positivstellensatz), then Farkas. -/
+  | nlinear (c : Tm .bool) (cert : NlCert)
   /-- A polynomial ring / ideal-membership certificate for modular word identities. -/
   | ring (c : Tm .bool) (cert : RingCert)
   /-- A modular / quotient-witness arithmetic certificate refuting every negated/trapping branch. -/
@@ -61,6 +72,14 @@ inductive Proof where
   | induct (P : Tm .bool) (y w : Nat) (base step : Proof)
   | eval (P : Tm .bool)
   | refl (v : Nat) (s : Tm (.bv v))
+  /-- Equality up to associativity and commutativity (`ac_rfl`). -/
+  | ac (c : Tm .bool)
+  /-- A propositional tautology (`tauto`). -/
+  | tauto (c : Tm .bool)
+  /-- Proof by contradiction: `p` proves `!(!C) || false`. -/
+  | contra (C : Tm .bool) (p : Proof)
+  /-- The built-in rewrite rules: `p` proves `simpNorm c`. -/
+  | simp (c : Tm .bool) (p : Proof)
   deriving Repr, Inhabited
 
 /-- Terms of the calculus. -/
@@ -81,6 +100,8 @@ inductive Derives (Γ : List (Tm .bool)) : Proof → Tm .bool → Prop where
   | bv (c : Tm .bool) (cert : String) : checkBV c cert = true → Derives Γ (.bv c cert) c
   | linear (c : Tm .bool) (cert : LinearCert) :
       checkLinear c cert = true → Derives Γ (.linear c cert) c
+  | nlinear (c : Tm .bool) (cert : NlCert) :
+      checkNonlinear c cert = true → Derives Γ (.nlinear c cert) c
   | ring (c : Tm .bool) (cert : RingCert) :
       checkRing c cert = true → Derives Γ (.ring c cert) c
   | modp (c : Tm .bool) (cert : ModPCert) :
@@ -105,6 +126,10 @@ inductive Derives (Γ : List (Tm .bool)) : Proof → Tm .bool → Prop where
       Derives Γ step (inductStep P y w) → Derives Γ (.induct P y w base step) P
   | eval (P : Tm .bool) : P.varBound = 0 → den someEnv P = some true → Derives Γ (.eval P) P
   | refl (v : Nat) (s : Tm (.bv v)) : s.total = true → Derives Γ (.refl v s) (.cmp .eq s s)
+  | ac (c : Tm .bool) : checkAC c = true → Derives Γ (.ac c) c
+  | tauto (c : Tm .bool) : checkTauto c = true → Derives Γ (.tauto c) c
+  | contra (C : Tm .bool) (p : Proof) : Derives Γ p (contraGoal C) → Derives Γ (.contra C p) C
+  | simp (c : Tm .bool) (p : Proof) : Derives Γ p (simpNorm c) → Derives Γ (.simp c p) c
 
 /-! ## The kernel -/
 
@@ -115,6 +140,9 @@ def inferP (Γ : List (Tm .bool)) : Proof → Except String (Tm .bool)
     if checkBV c cert then .ok c else .error "the bv certificate does not refute the negated claim"
   | .linear c cert =>
     if checkLinear c cert then .ok c else .error "the linear certificate does not refute the negated claim"
+  | .nlinear c cert =>
+    if checkNonlinear c cert then .ok c
+    else .error "the nlinarith certificate does not refute the negated claim"
   | .ring c cert =>
     if checkRing c cert then .ok c else .error "the ring certificate does not verify the polynomial identity"
   | .modp c cert =>
@@ -167,6 +195,17 @@ def inferP (Γ : List (Tm .bool)) : Proof → Except String (Tm .bool)
       if den someEnv P = some true then .ok P else .error "eval: the claim is false"
     else .error "eval: the claim has variables"
   | .refl _ s => if s.total then .ok (.cmp .eq s s) else .error "refl: the term may trap"
+  | .ac c =>
+    if checkAC c then .ok c
+    else .error "ac_rfl: the sides may trap or differ beyond associativity and commutativity"
+  | .tauto c =>
+    if checkTauto c then .ok c else .error "tauto: the claim may trap or is not a propositional tautology"
+  | .contra C p => match inferP Γ p with
+    | .ok c => if c = contraGoal C then .ok C else .error "by_contra: the proof is not of `!(!C) || false`"
+    | .error e => .error e
+  | .simp c p => match inferP Γ p with
+    | .ok c' => if c' = simpNorm c then .ok c else .error "simp: the proof is not of the simplified claim"
+    | .error e => .error e
 
 /-- Every proof of the list derives the case `P[y := n]`, `n` counting from `i`. -/
 def enumOk (Γ : List (Tm .bool)) (P : Tm .bool) (y w : Nat) : Nat → List Proof → Bool
@@ -189,6 +228,10 @@ theorem inferP_sound (Γ : List (Tm .bool)) : ∀ (p : Proof) (c : Tm .bool),
   | .linear c' cert, c, h => by
     simp only [inferP] at h; split at h
     · cases h; exact .linear _ _ (by assumption)
+    · cases h
+  | .nlinear c' cert, c, h => by
+    simp only [inferP] at h; split at h
+    · cases h; exact .nlinear _ _ (by assumption)
     · cases h
   | .ring c' cert, c, h => by
     simp only [inferP] at h; split at h
@@ -283,6 +326,30 @@ theorem inferP_sound (Γ : List (Tm .bool)) : ∀ (p : Proof) (c : Tm .bool),
     split at h
     · cases h; exact .refl _ _ (by assumption)
     · cases h
+  | .ac c', c, h => by
+    simp only [inferP] at h; split at h
+    · cases h; exact .ac _ (by assumption)
+    · cases h
+  | .tauto c', c, h => by
+    simp only [inferP] at h; split at h
+    · cases h; exact .tauto _ (by assumption)
+    · cases h
+  | .contra C p, c, h => by
+    simp only [inferP] at h
+    split at h
+    · rename_i c' hp
+      split at h
+      · cases h; rename_i he; subst he; exact .contra _ _ (inferP_sound Γ p _ hp)
+      · cases h
+    · cases h
+  | .simp c' p, c, h => by
+    simp only [inferP] at h
+    split at h
+    · rename_i c'' hp
+      split at h
+      · cases h; rename_i he; subst he; exact .simp _ _ (inferP_sound Γ p _ hp)
+      · cases h
+    · cases h
 
 theorem enumOk_sound (Γ : List (Tm .bool)) (P : Tm .bool) (y w : Nat) :
     ∀ (i : Nat) (ps : List Proof), enumOk Γ P y w i ps = true →
@@ -313,6 +380,7 @@ theorem derives_valid {Γ : List (Tm .bool)} (hΓ : ∀ c ∈ Γ, Valid c) {p : 
   induction h with
   | bv c cert hc => exact checkBV_sound c cert hc
   | linear c cert hc => exact checkLinear_sound c cert hc
+  | nlinear c cert hc => exact checkNonlinear_sound c cert hc
   | ring c cert hc => exact checkRing_sound c cert hc
   | modp c cert hc => exact checkModP_sound c cert hc
   | hyp k c hk => exact hΓ c (List.mem_of_getElem? hk)
@@ -410,6 +478,10 @@ theorem derives_valid {Γ : List (Tm .bool)} (hΓ : ∀ c ∈ Γ, Valid c) {p : 
   | refl v s ht =>
     intro A
     simp [den, den_total A s ht, COp.eval]
+  | ac c hc => exact checkAC_sound c hc
+  | tauto c hc => exact checkTauto_sound c hc
+  | contra C p _ ih => exact contra_valid C ih
+  | simp c p _ ih => exact simp_valid c ih
 
 /-! ## The calculus -/
 

@@ -214,9 +214,10 @@ lake env lean --run proofs/validate_audit.lean | tail -n 1
 inputs: Clever/Tests/Linear.lean
 .lake/build/bin/test-linear | tail -n 1
 
-@@ while loops: the Lean model's fuel is never exhausted (SPEC-v2 §5.4)
-inputs: Clever/Tests/LoopsProofs.lean
+@@ loop and recursion termination: strict checks and the Lean model (SPEC-v2 §5.4)
+inputs: Clever/Tests/LoopsProofs.lean tests/kernel/termination* tests/cases/termination_lex.*
 lake env lean Clever/Tests/LoopsProofs.lean
+tests/kernel/termination.sh
 
 @@ signed overflow tests and view checks: proofs (SPEC-v2 §2.5, §4.6)
 tier: full
@@ -428,6 +429,10 @@ tests/trust/check.sh
 tier: full
 inputs: tests/kernel/ tests/cases/ tests/crypto/ examples/ lib/ proofs/
 tests/kernel/run.sh | grep -E '^(ok|FAIL|KERNEL)'
+
+@@ Clever kernel: ac_rfl, tauto, by_contra, built-in simp rules, --cex shrinking (Clever/Kernel/AC.lean, Tauto.lean, Simp.lean)
+inputs: tests/kernel/ac_tauto* tests/laws/shrink* Clever/Kernel/ Clever/Proof/Tactic/ Clever/Tools/Laws.lean
+tests/kernel/ac_tauto_cex.sh | grep -E '^(ok|FAIL|KERNEL)'
 
 @@ contracts end to end: clever prove (cached results need no Lean), --use-proofs (SPEC-v1 §6.7, §11.4)
 inputs: tests/contracts/ examples/goldilocks_contracts.clvr examples/goldilocks_contracts.expect

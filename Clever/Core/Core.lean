@@ -311,6 +311,10 @@ inductive SliceOp where
   each view's bounds check precedes it. Elab inserts it right before a call (or `copyFrom`)
   that borrows both views; `checked = false` when it was proved never to fire. -/
   | disjoint
+  /-- Proof predicate arguments `[off₁, len₁, off₂, len₂]`, all U64. -/
+  | rangesDisjoint
+  /-- Proof predicate arguments `[a, b, off, len]`, with matching sequence elements. -/
+  | rangeEq
   -- The `Buf<T>` operations of SPEC-v3 §2.2 (owner `bytes`). A `Buf` place is a variable
   -- of type `buf e` (a local, or a `&`/`&mut Buf<T>` parameter); it is also a slice place
   -- of its elements (`Place.index`, `sub`, the slice operations above, slice arguments).
@@ -572,10 +576,12 @@ inductive Stmt where
   iteration. `par`: written `par for` or `par(gpu) for` (v1 §10); the meaning is the same
   loop. -/
   | forChunks (pos : Pos) (par : ParMode) (idx : String) (srcs : List ChunkBind) (body : List Stmt)
-  /-- `while (cond) decreases (measure) body` (SPEC-v2 §5.2): `cond : bool`, `measure : uint w`
-  (`w ≤ 64`). Each iteration evaluates `cond` (exit if false), then `measure`, then traps
+  /-- `while (cond) decreases (measure) body` (SPEC-v2 §5.2): `cond : bool`, and each
+  measure component is an unsigned word. Each iteration evaluates `cond` (exit if false),
+  then the measure components in order, then traps
   `measure` unless this is the first iteration or the value is below the previous
-  iteration's; then runs `body`. `measure = none` (only in a `partial fun`, SPEC-v3 §4.2):
+  iteration's in lexicographic order; then runs `body`. `measure = none` (only in a
+  `partial fun`, SPEC-v3 §4.2):
   no measure, the loop may run forever. -/
   | «while» (pos : Pos) (cond : Expr) (measure : Option Expr) (body : List Stmt)
   /-- `break` (SPEC-v2 §5.1): leave the innermost enclosing `forRange`, `forChunks` or
@@ -606,6 +612,11 @@ def ChunkBind.src : ChunkBind → Place | .mk _ s .. => s
 def ChunkBind.elem : ChunkBind → Ty | .mk _ _ e .. => e
 def ChunkBind.n : ChunkBind → Nat | .mk _ _ _ n _ => n
 def ChunkBind.mode : ChunkBind → BorrowMode | .mk _ _ _ _ m => m
+
+/-- A measured loop has one expression, or a tuple of expressions in evaluation order. -/
+def Expr.measureComponents : Expr → List Expr
+  | .tuple _ es => es
+  | e => [e]
 
 /-- The type of an expression. -/
 def Expr.ty : Expr → Ty

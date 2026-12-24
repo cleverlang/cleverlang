@@ -330,7 +330,7 @@ private partial def syntaxUnsafeBlocksS : Syntax.Stmt → List Syntax.Expr
   | .whileLoop _ c m b =>
     syntaxUnsafeBlocksE c ++ (m.map syntaxUnsafeBlocksE |>.getD []) ++ b.flatMap syntaxUnsafeBlocksS
   | .forIn _ _ s b => syntaxUnsafeBlocksE s ++ b.flatMap syntaxUnsafeBlocksS
-  | .brk _ => []
+  | .brk _ | .cont _ => []
 end
 
 private def syntaxFunBodyBlocks : Syntax.FunBody → List Syntax.Expr

@@ -1,0 +1,141 @@
+// `proof by grind` and the data kernel's array theory (Clever/Kernel/Rec/Array.lean): laws
+// of random-access data structures, each with planted false variants that must be refused.
+// Run by tests/kernel/run.sh against tests/kernel/arrays.expect.
+//
+// Source `==` on arrays is an element loop, so equality of arrays is stated pointwise
+// (`a[k] == b[k]` for every `k`), the premise of the kernel's extensionality rule.
+
+// ---- ring buffer (the clever-redis reply ring): a push writes slot `head % 8` ----
+
+fun rbPush(buf: Array<U64, 8>, head: U64, v: U64): Array<U64, 8> {
+  var b = buf
+  b[head % 8u64] = v
+  b
+}
+
+law ring_write_then_read(buf: Array<U64, 8>, head: U64, v: U64):
+  rbPush(buf, head, v)[head % 8u64] == v
+  proof by grind
+
+law ring_noninterference(buf: Array<U64, 8>, head: U64, k: U64, v: U64):
+  k >= 8u64 || k == head % 8u64 || rbPush(buf, head, v)[k] == buf[k]
+  proof by grind
+
+law ring_two_pushes_keep_first(buf: Array<U64, 8>, head: U64, v: U64, w: U64):
+  rbPush(rbPush(buf, head, v), head +% 1u64, w)[head % 8u64] == v
+  proof by grind
+
+law ring_two_pushes_read_second(buf: Array<U64, 8>, head: U64, v: U64, w: U64):
+  rbPush(rbPush(buf, head, v), head +% 1u64, w)[(head +% 1u64) % 8u64] == w
+  proof by grind
+
+// planted: the next push overwrites the slot of the previous one (aliasing)
+law ring_two_pushes_alias_false(buf: Array<U64, 8>, head: U64, v: U64, w: U64):
+  rbPush(rbPush(buf, head, v), head +% 8u64, w)[head % 8u64] == v
+  proof by grind
+
+// planted: a push is visible at every slot
+law ring_noninterference_false(buf: Array<U64, 8>, head: U64, k: U64, v: U64):
+  k >= 8u64 || rbPush(buf, head, v)[k] == buf[k]
+  proof by grind
+
+// ---- fixed-slot hash table: keys and values in 16 slots, slot `h & 15` ----
+
+inline fun slot(h: U64): U64 = h & 15u64
+
+fun htPut(ks: Array<U64, 16>, h: U64, k: U64): Array<U64, 16> {
+  var t = ks
+  t[slot(h)] = k
+  t
+}
+
+law ht_update_reads_back(ks: Array<U64, 16>, h: U64, k: U64):
+  htPut(ks, h, k)[slot(h)] == k
+  proof by grind
+
+law ht_update_frame(ks: Array<U64, 16>, h: U64, q: U64, k: U64):
+  slot(q) == slot(h) || htPut(ks, h, k)[slot(q)] == ks[slot(q)]
+  proof by grind
+
+law ht_probe_next_untouched(ks: Array<U64, 16>, h: U64, k: U64):
+  htPut(ks, h, k)[slot(h +% 1u64)] == ks[slot(h +% 1u64)]
+  proof by grind
+
+law ht_two_updates_commute(ks: Array<U64, 16>, h: U64, g: U64, j: U64, k: U64, w: U64):
+  slot(h) == slot(g) || j >= 16u64 ||
+    htPut(htPut(ks, h, k), g, w)[j] == htPut(htPut(ks, g, w), h, k)[j]
+  proof by grind
+
+// planted: two keys of one slot do not both survive
+law ht_collision_false(ks: Array<U64, 16>, h: U64, k: U64, w: U64):
+  htPut(htPut(ks, h, k), h +% 16u64, w)[slot(h)] == k
+  proof by grind
+
+// ---- B-tree page (the clever-sqlite cell format): a 2-byte big-endian cell pointer ----
+
+fun putCell(p: Bytes, off: U64, ptr: U16): Bytes {
+  var q = p.share()
+  q[off] = (ptr >> 8u16).truncU8()
+  q[off + 1u64] = ptr.truncU8()
+  q
+}
+
+law cell_other_bytes_untouched(p: Bytes, off: U64, ptr: U16, k: U64): {
+  if (p.len == 4096u64 && off < 4000u64 && k < 4096u64 && k != off && k != off + 1u64) {
+    val q = putCell(p.share(), off, ptr)
+    q[k] == p[k]
+  } else { true }
+}
+  proof by grind
+
+law cell_reads_back_high(p: Bytes, off: U64, ptr: U16): {
+  if (p.len == 4096u64 && off < 4000u64) {
+    val q = putCell(p, off, ptr)
+    q[off] == (ptr >> 8u16).truncU8()
+  } else { true }
+}
+  proof by grind
+
+law cell_reads_back_low(p: Bytes, off: U64, ptr: U16): {
+  if (p.len == 4096u64 && off < 4000u64) {
+    val q = putCell(p, off, ptr)
+    q[off + 1u64] == ptr.truncU8()
+  } else { true }
+}
+  proof by grind
+
+law cell_keeps_page_size(p: Bytes, off: U64, ptr: U16): {
+  if (p.len == 4096u64 && off < 4000u64) {
+    val q = putCell(p, off, ptr)
+    q.len == 4096u64
+  } else { true }
+}
+  proof by grind
+
+// planted: the low byte lands on the next cell's first byte
+law cell_next_untouched_false(p: Bytes, off: U64, ptr: U16): {
+  if (p.len == 4096u64 && off < 4000u64) {
+    val q = putCell(p.share(), off, ptr)
+    q[off + 1u64] == p[off + 1u64]
+  } else { true }
+}
+  proof by grind
+
+// ---- congruence chains over functions the kernel does not unfold ----
+
+fun f(n: U64): U64 decreases (n) = if (n == 0u64) 0u64 else f(n - 1u64) +% 3u64
+
+fun g(n: U64): U64 decreases (n) = if (n == 0u64) 1u64 else g(n - 1u64) *% 5u64
+
+law chain_congruence(x: U64, y: U64, z: U64, w: U64):
+  x != y || f(y) != z || g(x) != w || f(x) +% g(y) == z +% w
+  proof by grind
+
+law chain_through_arrays(a: Array<U64, 8>, i: U64, j: U64, v: U64):
+  i >= 8u64 || i != j || f(rbPush(a, i, v)[j]) == f(v)
+  proof by grind
+
+// planted: without `x == y` the chain does not close
+law chain_congruence_false(x: U64, y: U64, z: U64, w: U64):
+  f(y) != z || g(x) != w || f(x) +% g(y) == z +% w
+  proof by grind

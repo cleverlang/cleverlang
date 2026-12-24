@@ -1,0 +1,89 @@
+// A point write and a chain of writes over a fixed-size array.
+fun put(a: Array<U64, 8>, i: U64, v: U64): Array<U64, 8> {
+  var b = a
+  b[i] = v
+  b
+}
+
+law left_write_keeps_right(a: Array<U64, 8>, i: U64, v: U64):
+  i >= 4u64 || rangeEq(put(a, i, v), a, 4u64, 4u64)
+  proof by grind
+
+law left_writes_keep_right(a: Array<U64, 8>, i: U64, j: U64, v: U64, w: U64):
+  i >= 4u64 || j >= 4u64 || rangeEq(put(put(a, i, v), j, w), a, 4u64, 4u64)
+  proof by grind
+
+law right_write_keeps_left(a: Array<U64, 8>, v: U64):
+  rangeEq(a, put(a, 4u64, v), 0u64, 4u64)
+  proof by grind
+
+law framed_read(a: Bytes, b: Bytes, k: U64): {
+  if (k >= 4u64 && k -% 4u64 < 4u64 && rangeEq(a, b, 4u64, 4u64)) {
+    b[k] == a[k]
+  } else { true }
+}
+  proof by grind
+
+// The write's one-element range and the protected span have symbolic offsets.
+law disjoint_write(a: Bytes, w: U64, off: U64, size: U64, v: U8): {
+  if (w < a.len && off <= a.len && size <= a.len -% off) {
+    if (disjoint(w, 1u64, off, size)) {
+      var b = a.share()
+      b[w] = v
+      rangeEq(b, a, off, size)
+    } else { true }
+  } else { true }
+}
+  proof by grind
+
+// The predicate mentions the entire untouched chunk, with no per-index invariant.
+fun fillLeft(a: Bytes, mid: U64, v: U8): Bytes
+  requires mid <= a.len
+  ensures rangeEq(result, a, mid, a.len -% mid)
+    proof by simp
+{
+  var b = a.share()
+  val n = a.len
+  for (i in 0u64 until mid)
+    invariant (mid <= n && n == a.len && b.len == n && rangeEq(b, a, mid, a.len -% mid))
+  {
+    b[i] = v
+  }
+  b
+}
+
+fun transformRight(a: Bytes, mid: U64): Bytes
+  requires mid <= a.len
+  ensures rangeEq(result, a, 0u64, mid)
+    proof by simp
+{
+  var b = a.share()
+  val n = a.len
+  for (i in mid until n)
+    invariant (mid <= n && n == a.len && b.len == n && rangeEq(b, a, 0u64, mid))
+  {
+    b[i] = b[i] +% 1u8
+  }
+  b
+}
+
+// The ring implementation normalizes head before writing. The still-unread
+// suffix from the next slot through the boundary is unaffected.
+law ring_keeps_unread_tail(a: Array<U64, 8>, head: U64, v: U64): {
+  val slot = head % 8u64
+  val tail = slot +% 1u64
+  rangeEq(put(a, slot, v), a, tail, 8u64 -% tail)
+}
+  proof by grind
+
+law empty_range_at_word_boundary(a: Array<U64, 8>, b: Array<U64, 8>):
+  rangeEq(a, b, 0xffffffffffffffffu64, 0u64)
+  proof by simp
+
+law disjoint_no_endpoint_wrap():
+  !disjoint(0xfffffffffffffffeu64, 4u64, 0xffffffffffffffffu64, 1u64)
+  proof by simp
+
+law adjacent_ranges_are_disjoint(mid: U64, n: U64):
+  mid > n || disjoint(0u64, mid, mid, n -% mid)
+  proof by simp

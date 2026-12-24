@@ -1,4 +1,5 @@
 import Clever.Kernel.Kernel
+import Clever.Proof.Tactic.Nlinarith
 import Clever.Kernel.Script
 import Clever.Kernel.FromCore
 
@@ -328,7 +329,15 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
     | .linear =>
       match proveLinear? g with
       | some cert => closing (.linear g cert)
-      | none => throw s!"linear: could not refute the negated claim with linear arithmetic: {short g}"
+      | none =>
+        -- products of facts (`nlinarith`) are tried automatically when Farkas alone fails
+        match proveNonlinear? g with
+        | some cert => closing (.nlinear g cert)
+        | none => throw s!"linear: could not refute the negated claim with linear arithmetic: {short g}"
+    | .nlinarith =>
+      match proveNonlinear? g with
+      | some cert => closing (.nlinear g cert)
+      | none => throw s!"nlinarith: could not refute the negated claim with products of facts and linear arithmetic: {short g}"
     | .ring =>
       match proveRing? g with
       | some cert => closing (.ring g cert)
@@ -337,6 +346,12 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
       match proveModP? g with
       | some cert => closing (.modp g cert)
       | none => throw s!"modp: could not refute the negated claim with modular arithmetic: {short g}"
+    | .grind =>
+      -- over words alone, every equation is decided by bit-blasting
+      match ← (ExceptT.lift (cx.bv g 60) : EM _) with
+      | .ok cert => closing (.bv g cert)
+      | .error e => throw s!"grind: {e}"
+    | .ext => throw "ext: arrays are proven by the data kernel; this law is over words alone"
     | .decide => closing (← decideP g)
     | .rfl =>
       match rflP? g with
@@ -390,10 +405,32 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
           if (vars g).length == 0 || ((vars g).eraseDups.map (·.2)).foldl (· + ·) 0 ≤ 8 then
             (do pure (some (← decideP g 8))) <|> pure none
           else pure none
+      -- else the built-in rules, if they close the goal
+      let close? : Option Proof := match close? with
+        | some p => some p
+        | none =>
+          let g' := simpNorm g
+          if g' == .blit true then some (.simp g (.eval g'))
+          else match rflP? g' with
+            | some p => some (.simp g p)
+            | none =>
+              if checkAC g' then some (.simp g (.ac g'))
+              else if checkTauto g' then some (.simp g (.tauto g'))
+              else none
       match close? with
       | some p => if rest.isEmpty then pure (k p) else
           throw s!"simp closed the goal; `{(rest.headD .rfl).render}` has nothing left to prove"
       | none => pure (k (← run cx rest g))
+    | .acRfl =>
+      if checkAC g then closing (.ac g)
+      else throw s!"ac_rfl: the goal is not an equation whose sides (which cannot trap) are equal up to associativity and commutativity: {short g}"
+    | .tauto =>
+      if checkTauto g then closing (.tauto g)
+      else if !g.total then throw s!"tauto: the claim may trap: {short g}"
+      else throw s!"tauto: not a propositional tautology (or more than {maxAtoms} atoms): {short g}"
+    | .byContra => do
+      let p ← run cx rest (contraGoal g)
+      pure (.contra g p)
     | .intro =>
       match g with
       | .bor (.bnot _) _ => run cx rest g

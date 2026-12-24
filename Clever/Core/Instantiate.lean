@@ -207,7 +207,7 @@ partial def renameS (env : Env) : Stmt → M (Stmt × List String)
     return (.whileLoop p (← renameE env c) (← m.mapM (renameE env)) (← renameSs env body), [])
   | .forIn p vs src body =>
     return (.forIn p vs (← renameE env src) (← renameSs (env.bind vs) body), [])
-  | .brk p => pure (.brk p, [])
+  | s@(.brk _) | s@(.cont _) => pure (s, [])
   | .ret p v => return (.ret p (← v.mapM (renameE env)), [])
   | .expr p e => return (.expr p (← renameE env e), [])
   | .valTuple p pats e => return (.valTuple p pats (← renameE env e), pats.filterMap id)
