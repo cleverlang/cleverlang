@@ -28,7 +28,7 @@ Apple M5 Max, macOS 27.4, 2026-12-25, on a shared machine (load average 13 to 20
 | executable | 49,415 B | 33,280 B | 49,664 B |
 | Weave Stage 2, functions accepted | 58 / 58 | 58 / 58 | 58 / 58 |
 | Weave Stage 2, time | 2.311 ms | 2.235 ms | 2.662 ms |
-| CPC2, code bytes checked | 26,560 | 26,160 | 42,289 |
+| CPC2, code bytes checked | 26,564 | 26,164 | 42,289 |
 | CPC2, receipt | 534 B | 527 B | 1,125 B |
 | CPC2, time (cold, best of 9) | 0.063 ms | 0.061 ms | 0.170 ms |
 | damaged code rejected (bit flips + frame restores) | 64 + 48, all | 64 + 49, all | 64 + 70, all |
