@@ -6,7 +6,8 @@ import Clever.Syntax.Token
 A `.clvs` script elaborates with two relaxations, both recorded in the position index so
 that `clever promote` can write them out:
 
-* an unsuffixed integer literal with no expected type is a `U64` (index entry `litU64`);
+* an unsuffixed integer literal with no expected type is a `U64` (index entry `litU64`), and
+  an unsuffixed float literal an `F64` (`litF64`);
 * a by-value read of a heap variable (a move, SPEC-v3 §2.3) that would leave the variable
   used again later becomes `x.share()` (index entry `share`). "Used again later" is decided
   on the script's tokens: the name occurs again after the read, or the read is inside a

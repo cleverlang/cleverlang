@@ -375,7 +375,7 @@ def deterministicFailure (proof message : String) : Bool :=
   !(words proof).contains "bv_decide" &&
     !["timeout", "timed out", "time limit", "eartbeat", "memory", "interrupt", "stack overflow",
       "recursion depth", "exited", "killed", "solver", "adds declaration",
-      "kernel rejects"].any has
+      "changes declaration", "kernel rejects"].any has
 
 /-! ## Core -/
 

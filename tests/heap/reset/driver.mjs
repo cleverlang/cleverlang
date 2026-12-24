@@ -79,6 +79,30 @@ for (let k = 0; k < 100; k++) {
   }
 }
 console.log(`cycles: ${good} of 100 trap at 32769 and then fit 32768`);
+if (mode === "builtin") {
+  // pages the host obtains with `memory.grow` between two allocations stay the host's, also
+  // after `clv_reset` (a fresh instance: its heap is still small when the host grows it)
+  const y = (await WebAssembly.instantiate(readFileSync(file), {})).instance.exports;
+  const o = y.__heap_base.value;
+  const ok = (st) => { if (st !== 0) { console.error(`host pages: status ${st}`); process.exit(1); } };
+  ok(y.grow(16n, o));
+  const at = y.memory.grow(2) * 65536;
+  new Uint8Array(y.memory.buffer, at, 131072).fill(0x5a);
+  const intact = (when) => {
+    if (new Uint8Array(y.memory.buffer, at, 131072).some((b) => b !== 0x5a)) {
+      console.error(`the heap wrote to pages of the host (${when})`);
+      process.exit(1);
+    }
+  };
+  ok(y.grow(32768n, o));
+  intact("after its growth");
+  for (let k = 0; k < 3; k++) {
+    if (y.sum(M, 1n, o) !== 1) { console.error("host pages: no trap"); process.exit(1); }
+    y.clv_reset();
+    ok(y.grow(32768n, o));
+    intact("after clv_reset");
+  }
+}
 if (mode === "host") {
   x.clv_reset();
   if (live.size !== 0) { console.error(`after clv_reset the host still holds ${live.size} blocks`); process.exit(1); }

@@ -2063,7 +2063,7 @@ def plainString (s : String) : Bool :=
   !s.isEmpty && s.all fun c => c.toNat ≥ 0x20 && c.toNat < 0x7f && c != '"' && c != '\\'
 
 /-- The heap runtime of `--trap=return` / `--heap=host` builds
-(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 3). -/
+(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 4). -/
 def heapHostRuntime : String := include_str "../../runtime/clever_heap_host.h"
 
 def heapHostPrelude (m : Flow.Module) (host : HostOpts) (arenas : Bool := false) : List String :=

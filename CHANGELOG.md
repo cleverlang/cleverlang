@@ -15,6 +15,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Locked objects are never copied:** a `Locked<A>` whose state is only scalars could be used again after a move, and each use changed a copy of its own. It now moves like any other; lend it as `&Locked<A>`. `share()` of a value that holds a locked object is refused.
 - **No lock inside a lock:** a member of a locked class that takes a record or enum holding a `Locked<_>` or `Atomic<_>` is refused; it could hang.
 - **`--release` refused valid programs** in which a loop writes a variable only in a branch on a constant (`if (DEBUG) { .. }`).
+- **`clever prove` accepted false laws** when proof text changed what a law states: by an instance declared in an `exists by` proof, or by replacing the compiled model. The audit now compares the kind, type and value of every constant of the model with the compiler's own; `prove`, `--verify`, `trust --verify` and `gate` refuse a difference.
+- **`clv_reset()` on wasm (`--trap=return`)** let the heap reuse pages the host had obtained with `memory.grow`. The heap now restarts after them.
+- **`clever gate` names a method with its type** in the `declassify` inventory (`A.open`, `Op.open<A>`), and names generic functions, so a `declassify` moved to another type's method fails. Expectation files that list methods or generic functions need `--write-declassify` after a review.
+- **`clever promote` failed on valid scripts** that use `io`: it edited the script at positions of the prelude. It also writes the `f64` suffix of a float literal that had none.
+- **A `value class` with a `Bytes`, `String` or `Buf` field and `requires`** can be passed to a function (`Buf place that is not in memory`).
 - **`clever js` refused valid programs** (`invalid Flow`) when a conversion to 8 or 16 bits, or a float comparison, folded to a constant late.
 
 ## [0.4.3] — 2026-12-24

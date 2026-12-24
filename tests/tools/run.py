@@ -485,6 +485,36 @@ def section_gate():
     open(exp, "w").write("# reviewed\ngate_secret.clvr isZero 2\n")
     code, r, out = gate(sec, "--declassify", exp, name="changed")
     check("another count fails", code == 4 and statuses(r)["declassify"] == "fail" and "missing: gate_secret.clvr isZero 2" in out, out)
+    # a method is named with its type: a declassify that moves to another type's method of the
+    # same name is a change, whatever the form of the declaration
+    def member(kind, body):
+        t = "A" if kind.endswith("A") else "B"
+        return {"data": f"data {t}(val k: Secret<U64>) {{\n  fun open(&this): U64 {{ {body} }}\n}}\n",
+                "generic": f"data {t}(val k: Secret<U64>) {{\n  fun <T> open(&this, x: T): U64 {{ {body} }}\n}}\n",
+                "impl": f"data {t}(val k: Secret<U64>)\nimpl {t} {{\n  fun open(&this): U64 {{ {body} }}\n}}\n",
+                "extension": f"data {t}(val k: Secret<U64>)\nfun {t}.open(&this): U64 {{ {body} }}\n",
+                "trait": f"data {t}(val k: Secret<U64>)\nimpl Op for {t} {{\n  fun open(&this): U64 {{ {body} }}\n}}\n",
+                }[kind[:-1]]
+    for kind, row in (("data", "A.open"), ("generic", "A.open"), ("impl", "A.open"), ("extension", "A.open"),
+                      ("trait", "Op.open<A>")):
+        src, mexp = os.path.join(OUT, f"gate_m_{kind}.clvr"), os.path.join(OUT, f"gate_m_{kind}.expect")
+        arg = "1u8" if kind == "generic" else ""
+        def program(a, b):
+            return (("trait Op { fun open(&this): U64 }\n" if kind == "trait" else "") + member(kind + "A", a) +
+                    member(kind + "B", b) + f"export fun e(t: Secret<U64>, k: Secret<U64>): U64 = A(t).open({arg}) ^ B(k).open({arg})\n"
+                    "law l(x: U64): x == x\n  proof by bv\n")
+        if os.path.exists(mexp):
+            os.remove(mexp)
+        open(src, "w").write(program("declassify(this.k)", "0u64"))
+        code, r, out = gate(src, "--declassify", mexp, "--write-declassify", name=f"m_{kind}")
+        check(f"{kind}: the inventory names the method with its type",
+              code == 0 and f"gate_m_{kind}.clvr {row} 1" in open(mexp).read().splitlines(), out)
+        code, r, out = gate(src, "--declassify", mexp, name=f"m_{kind}")
+        check(f"{kind}: the reviewed program passes", code == 0 and statuses(r)["declassify"] == "pass", out)
+        open(src, "w").write(program("0u64", "declassify(this.k)"))
+        code, r, out = gate(src, "--declassify", mexp, name=f"m_{kind}")
+        check(f"{kind}: a declassify moved to another type's method fails",
+              code == 4 and statuses(r)["declassify"] == "fail", out)
     empty = os.path.join(OUT, "gate_nothing.clvr")
     open(empty, "w").write("fun id(x: U8): U8 = x\n")
     code, r, out = gate(empty, name="nothing")

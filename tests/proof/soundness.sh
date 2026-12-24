@@ -57,6 +57,34 @@ else
   echo "FAIL [audit_replay]:"; cat "$OUT/tc/audit.out"; bad=1
 fi
 
+# 2c. Proof text that changes what a law states: an instance declared by an early proof, and a
+#     model file of its own. `prove`, `prove --verify` of a manifest that says `proven`, and
+#     `gate` refuse each; an honest early proof still counts.
+changed="FAILED +(lie|pick\.ensures\.0) .*proof text changes declaration Model\."
+for f in early_proof_instance replace_model early_proof_bounds; do
+  expect_reject "$f" "tests/proof/err_$f.clvr" "$changed"
+  sed -E 's/"status": "failed"/"status": "proven"/; s/"message": "[^"]*"/"message": ""/' \
+    "$OUT/$f.proofs.json" > "$OUT/$f.forged.json"
+  rc=0; "$CLEVER" prove "tests/proof/err_$f.clvr" --verify "$OUT/$f.forged.json" > "$OUT/$f.verify.out" 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]] && grep -Eq "$changed" "$OUT/$f.verify.out" && ! grep -q "manifest verified" "$OUT/$f.verify.out"; then
+    echo "ok   [$f, --verify]: rejected (exit $rc)"
+  else
+    echo "FAIL [$f, --verify] (exit $rc):"; cat "$OUT/$f.verify.out"; bad=1
+  fi
+  rc=0; "$CLEVER" gate "tests/proof/err_$f.clvr" -o "$OUT/$f.receipt.json" > "$OUT/$f.gate.out" 2>&1 || rc=$?
+  if [[ $rc -eq 4 ]] && grep -Eq "^prove +fail" "$OUT/$f.gate.out"; then
+    echo "ok   [$f, gate]: rejected (exit $rc)"
+  else
+    echo "FAIL [$f, gate] (exit $rc):"; cat "$OUT/$f.gate.out"; bad=1
+  fi
+done
+"$CLEVER" prove tests/effects/extern_exists.clvr -o "$OUT/exists.proofs.json" --cache "$OUT/cache" > "$OUT/exists.out" 2>&1 || true
+if grep -q "^proven .*\.exists " "$OUT/exists.out" && ! grep -q "changes declaration" "$OUT/exists.out"; then
+  echo "ok   [early_proof_honest]: an honest existence proof is accepted"
+else
+  echo "FAIL [early_proof_honest]:"; cat "$OUT/exists.out"; bad=1
+fi
+
 # 3. Clever kernel law depending on Lean-proven lemma must surface as `proven (clever kernel + lean)`
 "$CLEVER" prove tests/proof/kernel_uses_lean.clvr -o "$OUT/kernel_uses_lean.proofs.json" --cache "$OUT/cache" > "$OUT/kernel_uses_lean.out" 2>&1
 if ! grep -q "proven (clever kernel + lean)  kernel_using_lean" "$OUT/kernel_uses_lean.out"; then

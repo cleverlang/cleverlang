@@ -49,7 +49,8 @@ function no export reaches. Conditions are not evaluated and a call is taken to 
 counted one may be dead in fact; it is never the other way round.
 
 **Declassifications.** The inventory has one line `FILE FUNCTION COUNT` per function that
-calls `declassify`, in source order: every file of the entry's package, and of other packages
+calls `declassify`, in source order. A method is named with its type (`A.open`; `Op.open<A>` in an
+`impl Op for A`), so moving a `declassify` to another type's method is a change. It covers every file of the entry's package, and of other packages
 the declarations the program uses (`PACKAGE/FILE`). The expectation is `--declassify FILE`, else
 the first of `F.declassify.expect`, `declassify.expect`, `tests/declassify.expect` and
 `../tests/declassify.expect` beside the entry. After a review, `--write-declassify` writes it.

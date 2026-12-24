@@ -1049,6 +1049,8 @@ structure FState where
   fnParams : List (String × FnBind) := []
   /-- Elaborating a lambda's body: no `return`, `break` out of it, or `?` (§3.5). -/
   inLambda : Bool := false
+  /-- Elaborating a prelude's function in a script (`Syntax.FunDecl.inPrelude`). -/
+  inPrelude : Bool := false
   /-- Names bound by a statement that had an error (SPEC-v3 §7.10): a use is `Diag.poison`,
   so the statement using it is skipped without a second message. -/
   poisoned : List String := []
@@ -1460,6 +1462,12 @@ partial def staticTarget? (e : Syntax.Expr) : ElabM (Option Bool) := do
 
 def modifyF (g : FState → FState) : ElabM Unit :=
   modify fun s => { s with f := g s.f }
+
+/-- Script mode (SPEC-v3 §7.1), where the script's own text is elaborated. A prelude's function
+is ordinary Clever, and its positions are not positions of the script. -/
+def scriptHere : ElabM (Option Script.Info) := do
+  let s ← get
+  pure (if s.f.inPrelude then none else s.script)
 
 /-! ### Help lines (SPEC-v3 §7.10) -/
 
@@ -3479,6 +3487,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
       { ctx := .func, ret := retAnn, inConstFun := d.isConst, inPartial := d.isPartial,
         inComptime := d.isComptime, fname := d.name, inSuspend := d.isSuspend,
         capMember := if d.isExtern then none else d.capOf, inUnsafe := d.isUnsafe,
+        inPrelude := d.inPrelude,
         paramLabels := params.map fun q => (q.name, q.labels),
         fnParams := (tpl.map (·.binds)).getD [], invsAst := d.loopInvs } do
     for q in params do
@@ -3975,7 +3984,7 @@ partial def elabIntLit (p : Pos) (v : Nat) (suf : Option Syntax.IntSuffix) (exp 
       | some t => throwAt p s!"type mismatch: expected {t}, found an integer literal"
       | none =>
         -- script mode (SPEC-v3 §7.1): an unsuffixed literal with no expected type is a U64
-        if (← get).script.isSome then
+        if (← scriptHere).isSome then
           recordIx { pos := p, what := "litU64" }
           pure (.uint .w64)
         else
@@ -4005,7 +4014,9 @@ partial def elabFloatLit (p : Pos) (m : Nat) (e : Int) (bits : Option Nat) (exp 
       | some t => throwAt p s!"type mismatch: expected {t}, found a float literal"
       | none =>
         -- script mode (SPEC-v3 §7.1): an unsuffixed float literal is an F64
-        if (← get).script.isSome then pure (Ty.float .w64 false)
+        if (← scriptHere).isSome then
+          recordIx { pos := p, what := "litF64" }
+          pure (Ty.float .w64 false)
         else throwAt p "cannot infer the type of a float literal; add a suffix (`f32` or `f64`) or a type annotation"
   checkNoConsensus p "a float literal"
   let .float w fast := t | throwAt p "internal: float literal type"
@@ -4066,7 +4077,7 @@ partial def elabIdent (p : Pos) (n : String) (exp : Option Ty) : ElabM Expr := d
     expectTy p exp l.ty
     -- script mode (SPEC-v3 §7.1): a move that leaves the variable used later is a share
     if l.ty.isHeap && l.mode == .own then
-      if let some si := (← get).script then
+      if let some si ← scriptHere then
         if si.usedLater n l.pos p then
           recordIx { pos := p, what := "share", name := n }
           return .sliceOp l.ty p .bufShare [.var l.ty l.uname l.mode] [] false

@@ -307,7 +307,7 @@ secrecy checker saw a `declassify` in that they do not name (the prelude's). -/
 def declassifyInventory (e : Env) (w : Clever.Trust.SourceScan.FileWords) : Except String (List String) := do
   let rows := Clever.Trust.SourceScan.inventory w.declassify
   let (_, reps) ← Core.Secrecy.checkWithReport (← Core.Elab.elabProgram (← Driver.parse e.src))
-  let named := w.declassify.map fun h => (h.decl.splitOn ".").getLastD h.decl
+  let named := w.declassify.map fun h => Clever.Trust.SourceScan.bareName h.decl
   -- `pkg::file::f`, an instance `f<T>`, an extension function `T$f`
   let parts (n : String) : List String := ((((n.splitOn "::").getLastD n).splitOn "<").headD n).splitOn "$"
   let extra := reps.filter fun r => !r.declassify.isEmpty && !(parts r.name).any named.contains
