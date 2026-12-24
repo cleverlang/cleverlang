@@ -1,0 +1,238 @@
+package nat
+
+// ---- modules -----------------------------------------------------------------------------------
+// `module M(N: U64, F: Fld) { .. }` and `instance I = M(17, A)`: each instance is a copy of the
+// module's tokens at top level with its members named `I.member` and its value parameters
+// constants `I.N`; a module parameter is the instance passed for it. `I.member` in the program is
+// one name.
+
+data Toks(
+  val kind: Buf<U8>,
+  val start: Buf<U32>,
+  val end: Buf<U32>,
+  val val0: Buf<U64>,
+  val val1: Buf<U64>,
+  val val2: Buf<U64>,
+  val lineStart: Buf<U8>,
+  val sym: Buf<U32>
+)
+
+data Mods(
+  val mSym: Buf<U32>,
+  val mPar: Buf<U64>,
+  val mEnd: Buf<U64>,
+  val iSym: Buf<U32>,
+  val mapA: Buf<U32>,   // member name -> `I.member`
+  val mapB: Buf<U32>,
+  val alA: Buf<U32>,    // module parameter -> instance
+  val alB: Buf<U32>
+)
+
+partial fun findU32(b: &Buf<U32>, s: U32): U64 {
+  for (i in 0u64 until b.len) { if (b[i] == s) { return i } }
+  0xFFFFFFFFFFFFFFFFu64
+}
+partial fun Lx.groupEnd(&this, p0: U64): U64 {
+  // the token after the bracket group opened at p0
+  var p = p0
+  var d = 0u64
+  while (this.kind[p] != K_EOF) {
+    val k = this.kind[p]
+    if (k == K_LP || k == K_LB || k == K_LS) { d = d + 1u64 }
+    if (k == K_RP || k == K_RB || k == K_RS) { d = d - 1u64 }
+    p = p + 1u64
+    if (d == 0u64) { return p }
+  }
+  p
+}
+partial fun Lx.dotted(&mut this, a: U32, b: U32): U32 {
+  var n = Bytes()
+  n.append(this.symText(a))
+  n.push(46u8)
+  n.append(this.symText(b))
+  this.intern(n, 0u64, n.len)
+}
+partial fun put(o: &mut Toks, lx: &Lx, i: U64, s: U32, ls: U8) {
+  o.kind.push(lx.kind[i])
+  o.start.push(lx.start[i])
+  o.end.push(lx.end[i])
+  o.val0.push(lx.val0[i])
+  o.val1.push(lx.val1[i])
+  o.val2.push(lx.val2[i])
+  o.lineStart.push(ls)
+  o.sym.push(s)
+}
+partial fun putKind(o: &mut Toks, lx: &Lx, at: U64, k: U8, s: U32, ls: U8) {
+  put(o, lx, at, s, ls)
+  val last = o.kind.len - 1u64
+  o.kind[last] = k
+  o.end[last] = o.start[last]
+}
+
+// copy the tokens from .. to with names replaced; `top`: tokens that start a line at depth 0
+// start a declaration
+partial fun putRange(o: &mut Toks, lx: &mut Lx, md: &Mods, from: U64, to: U64, top: Bool) {
+  var i = from
+  var d = 0u64
+  while (i < to) {
+    val k = lx.kind[i]
+    val prev = if (i > 0u64) lx.kind[i - 1u64] else K_NL
+    val ls = if (top) (if (d == 0u64 && prev == K_NL && k != K_NL) 1u8 else 0u8) else lx.lineStart[i]
+    if (k == K_LP || k == K_LB || k == K_LS) { d = d + 1u64 }
+    if ((k == K_RP || k == K_RB || k == K_RS) && d > 0u64) { d = d - 1u64 }
+    var s = lx.sym[i]
+    var n = 1u64
+    if (k == K_IDENT && prev != K_DOT && prev != K_QDOT) {
+      val mem = lx.kind[i + 1u64] == K_DOT && lx.kind[i + 2u64] == K_IDENT
+      val al = findU32(md.alA, s)
+      val field = lx.kind[i + 1u64] == K_COLON && i > 0u64 && prev == K_IDENT && (lx.symIs(lx.sym[i - 1u64], b"val") || lx.symIs(lx.sym[i - 1u64], b"var")) && d > 0u64
+      if (al != 0xFFFFFFFFFFFFFFFFu64 && mem) {
+        val m2 = lx.sym[i + 2u64]
+        s = lx.dotted(md.alB[al], m2)
+        n = 3u64
+      } else if (al != 0xFFFFFFFFFFFFFFFFu64) { s = md.alB[al] }
+      else if (mem && findU32(md.iSym, s) != 0xFFFFFFFFFFFFFFFFu64) {
+        val m2 = lx.sym[i + 2u64]
+        s = lx.dotted(s, m2)
+        n = 3u64
+      } else if (!field) {
+        val q = findU32(md.mapA, s)
+        if (q != 0xFFFFFFFFFFFFFFFFu64) { s = md.mapB[q] }
+      }
+    }
+    put(o, lx, i, s, ls)
+    i = i + n
+  }
+}
+
+partial fun expandModules(lx: &mut Lx) {
+  var md = Mods(Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+  val n = lx.kind.len
+  var p = 0u64
+  while (p + 3u64 < n) {
+    if (lx.kind[p] == K_IDENT && lx.lineStart[p] == 1u8 && lx.kind[p + 1u64] == K_IDENT) {
+      if (lx.symIs(lx.sym[p], b"module")) {
+        md.mSym.push(lx.sym[p + 1u64])
+        md.mPar.push(p + 2u64)
+        var q = p + 2u64
+        while (lx.kind[q] != K_LB && lx.kind[q] != K_EOF) { q = if (lx.kind[q] == K_LP) lx.groupEnd(q) else q + 1u64 }
+        val e = lx.groupEnd(q)
+        md.mEnd.push(e)
+        p = e - 1u64
+      } else if (lx.symIs(lx.sym[p], b"instance")) { md.iSym.push(lx.sym[p + 1u64]) }
+    }
+    p = p + 1u64
+  }
+  if (md.mSym.len == 0u64) { return }
+  val none = Mods(Buf<U32>(), Buf<U64>(), Buf<U64>(), md.iSym.share(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>())
+  var o = Toks(Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>())
+  val cs = lx.intern(b"const", 0u64, 5u64)
+  p = 0u64
+  var from = 0u64
+  while (p < n) {
+    var skip = 0u64
+    if (lx.kind[p] == K_IDENT && lx.lineStart[p] == 1u8 && p + 3u64 < n) {
+      if (lx.symIs(lx.sym[p], b"module")) {
+        val mi = findU32(md.mSym, lx.sym[p + 1u64])
+        if (mi != 0xFFFFFFFFFFFFFFFFu64) { skip = md.mEnd[mi] }
+      } else if (lx.symIs(lx.sym[p], b"instance") && lx.kind[p + 2u64] == K_ASSIGN && lx.kind[p + 3u64] == K_IDENT) {
+        val mi = findU32(md.mSym, lx.sym[p + 3u64])
+        if (mi != 0xFFFFFFFFFFFFFFFFu64) {
+          putRange(o, lx, none, from, p, false)
+          val inst = lx.sym[p + 1u64]
+          skip = p + 4u64
+          md.mapA.clear()
+          md.mapB.clear()
+          md.alA.clear()
+          md.alB.clear()
+          // the members
+          var b = md.mPar[mi]
+          while (lx.kind[b] != K_LB) { b = if (lx.kind[b] == K_LP) lx.groupEnd(b) else b + 1u64 }
+          val be = md.mEnd[mi] - 1u64
+          var q = b + 1u64
+          while (q < be) {
+            val k = lx.kind[q]
+            if (k == K_LB || k == K_LP || k == K_LS) { q = lx.groupEnd(q) } else {
+              if (k == K_IDENT && lx.kind[q + 1u64] == K_IDENT && (lx.symIs(lx.sym[q], b"fun") || lx.symIs(lx.sym[q], b"const") || lx.symIs(lx.sym[q], b"data") ||
+                  lx.symIs(lx.sym[q], b"enum") || lx.symIs(lx.sym[q], b"type") || lx.symIs(lx.sym[q], b"class")) && !lx.symIs(lx.sym[q + 1u64], b"fun")) {
+                val nm = lx.sym[q + 1u64]
+                md.mapA.push(nm)
+                md.mapB.push(lx.dotted(inst, nm))
+              }
+              q = q + 1u64
+            }
+          }
+          // the parameters: the arguments are in the scope of the instance declaration
+          if (lx.kind[p + 4u64] == K_LP) {
+            skip = lx.groupEnd(p + 4u64)
+            var a = p + 5u64
+            var r = md.mPar[mi] + 1u64
+            while (lx.kind[r] != K_RP && lx.kind[r] != K_EOF) {
+              while (lx.kind[r] == K_NL) { r = r + 1u64 }
+              while (lx.kind[a] == K_NL) { a = a + 1u64 }
+              val ps = lx.sym[r]
+              val t0 = r + 2u64
+              var t1 = t0
+              var ang = 0u64
+              while (lx.kind[t1] != K_EOF && !(ang == 0u64 && (lx.kind[t1] == K_COMMA || lx.kind[t1] == K_RP))) {
+                if (lx.kind[t1] == K_LT) { ang = ang + 1u64 }
+                if (lx.kind[t1] == K_GT) { ang = ang - 1u64 }
+                t1 = t1 + 1u64
+              }
+              var a1 = a
+              while (lx.kind[a1] != K_COMMA && lx.kind[a1] != K_RP && lx.kind[a1] != K_EOF) {
+                a1 = if (lx.kind[a1] == K_LP || lx.kind[a1] == K_LS || lx.kind[a1] == K_LB) lx.groupEnd(a1) else a1 + 1u64
+              }
+              if (lx.kind[t0] == K_IDENT && findU32(md.mSym, lx.sym[t0]) != 0xFFFFFFFFFFFFFFFFu64) {
+                md.alA.push(ps)
+                md.alB.push(lx.sym[a])
+              } else {
+                val full = lx.dotted(inst, ps)
+                putKind(o, lx, a, K_IDENT, cs, 1u8)
+                putKind(o, lx, a, K_IDENT, full, 0u8)
+                putKind(o, lx, a, K_COLON, NONE, 0u8)
+                putRange(o, lx, md, t0, t1, false)
+                putKind(o, lx, a, K_ASSIGN, NONE, 0u8)
+                putRange(o, lx, none, a, a1, false)
+                putKind(o, lx, a, K_NL, NONE, 0u8)
+                md.mapA.push(ps)
+                md.mapB.push(full)
+              }
+              r = if (lx.kind[t1] == K_COMMA) t1 + 1u64 else t1
+              a = if (lx.kind[a1] == K_COMMA) a1 + 1u64 else a1
+            }
+          }
+          putKind(o, lx, p, K_NL, NONE, 0u8)
+          putRange(o, lx, md, b + 1u64, be, true)
+          putKind(o, lx, p, K_NL, NONE, 0u8)
+          from = skip
+          p = skip
+        }
+      }
+    }
+    if (skip == 0u64) { p = p + 1u64 } else if (from != skip) {
+      putRange(o, lx, none, from, p, false)
+      from = skip
+      p = skip
+    }
+  }
+  putRange(o, lx, none, from, n, false)
+  lx.kind.clear()
+  lx.start.clear()
+  lx.end.clear()
+  lx.val0.clear()
+  lx.val1.clear()
+  lx.val2.clear()
+  lx.lineStart.clear()
+  lx.sym.clear()
+  lx.kind.append(o.kind)
+  lx.lineStart.append(o.lineStart)
+  for (i in 0u64 until o.start.len) {
+    lx.start.push(o.start[i])
+    lx.end.push(o.end[i])
+    lx.val0.push(o.val0[i])
+    lx.val1.push(o.val1[i])
+    lx.val2.push(o.val2[i])
+    lx.sym.push(o.sym[i])
+  }
+}

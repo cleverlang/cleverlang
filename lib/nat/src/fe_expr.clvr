@@ -58,10 +58,52 @@ partial fun f64ToF32Bits(b: U64): U64 = F64.fromBits(b).toF32().toBits().toU64()
 
 // make value v (of source type `have`) a value of type `want`: untyped literals take the type
 partial fun Fe.coerce(&mut this, lx: &Lx, m: &mut M, v: U32, have: U32, want: U32): U32 {
+  if (have == ST_LIT && this.kd(want) == SK_CAP && this.regs[P_RT] == 1u64) {
+    // the program entry passes a capability as a plain number
+    this.setTy(want)
+    return v
+  }
   if (have == want || have == ST_NEVER || want == NONE) { return v }
-  if (this.isTuple(have) && this.isTuple(want) && this.tupN(have) == this.tupN(want)) { return v }
+  if (want < ST_INFER && have < ST_INFER && this.isOpt(lx, want) && !this.isOpt(lx, have)) {
+    if (have == ST_NULL) { return this.mkNone(lx, m, want) }
+    val it = this.tyArg(want, 0u64)
+    val x = this.coerce(lx, m, v, have, it)
+    if (this.regs[P_NERR] != 0u64) { return v }
+    val y = this.mat(lx, m, x, it)
+    return this.mkSome(lx, m, y, want)
+  }
+  if (have < ST_INFER && this.isOpt(lx, have) && want < ST_INFER) {
+    val it = this.tyArg(have, 0u64)
+    if (it == want) { return this.vLoad(m, v, have, 1u64, 0u64) }
+    if (this.isOpt(lx, want) && this.isOpt(lx, it) == false && this.tyArg(want, 0u64) == have) { return this.mkSome(lx, m, v, want) }
+  }
+  if (this.isTuple(have) && this.isTuple(want) && this.tupN(have) == this.tupN(want)) {
+    var vs = Buf<U32>()
+    var hs = Buf<U32>()
+    for (k in 0u64 until this.tupV.len) {
+      vs.push(this.tupV[k])
+      hs.push(if (k < this.tupH.len) this.tupH[k] else NONE)
+    }
+    for (k in 0u64 until this.tupN(want)) {
+      val h = this.tupAt(have, k)
+      val w = this.tupAt(want, k)
+      if (h != w) {
+        if (hs[k] != NONE) { this.setHi(hs[k]) }
+        val x = this.coerce(lx, m, vs[k], h, w)
+        vs[k] = x
+        if (is128(w)) { hs[k] = this.hiV() }
+      }
+    }
+    this.tupV.clear()
+    this.tupH.clear()
+    for (k in 0u64 until vs.len) {
+      this.tupV.push(vs[k])
+      this.tupH.push(hs[k])
+    }
+    return vs[0]
+  }
   // the runtime (functions named __*) treats aggregates as raw addresses
-  if (this.regs[P_RT] != 0u64 && want == ST_U64 && (this.isAgg(have) || this.stK[have.toU64()] == SK_CAP)) { return v }
+  if (this.regs[P_RT] != 0u64 && want == ST_U64 && (this.isAgg(have) || this.kd(have) == SK_CAP)) { return v }
   if (have == ST_LIT && v != NONE && m.iOp[v.toU64()] == O_CONST) {
     val raw = m.iImm[v.toU64()]
     val neg = m.iTy[v.toU64()] == T_VOID   // a negated literal is marked by type void until coerced
@@ -91,10 +133,33 @@ partial fun Fe.coerce(&mut this, lx: &Lx, m: &mut M, v: U32, have: U32, want: U3
       m.iImm[v.toU64()] = raw & tyMask(this.irTy(want))
       return v
     }
+    if (lh != 0u64 && (want == ST_F64 || want == ST_F32)) {
+      // the top 64 bits with the rest in the lowest one, rounded once, then scaled exactly
+      var h = lh
+      var l = raw
+      var k = 64u64
+      while (h < 0x8000000000000000u64) {
+        h = (h << 1u64) | (l >> 63u64)
+        l = l << 1u64
+        k = k - 1u64
+      }
+      if (l != 0u64) { h = h | 1u64 }
+      m.iTy[v.toU64()] = this.irTy(want)
+      if (want == ST_F64) {
+        var f = h.toF64()
+        for (q in 0u64 until k) { f = f * 2.0f64 }
+        m.iImm[v.toU64()] = f.toBits()
+      } else {
+        var f = h.toF32()
+        for (q in 0u64 until k) { f = f * 2.0f32 }
+        m.iImm[v.toU64()] = f.toBits().toU64()
+      }
+      return v
+    }
     if (want == ST_F64 || want == ST_F32) {
       val fv = if (neg) -((0u64 -% raw).toF64()) else raw.toF64()
       m.iTy[v.toU64()] = this.irTy(want)
-      m.iImm[v.toU64()] = if (want == ST_F64) fv.toBits() else fv.toF32().toBits().toU64()
+      m.iImm[v.toU64()] = if (want == ST_F64) fv.toBits() else (if (neg) -((0u64 -% raw).toF32()) else raw.toF32()).toBits().toU64()
       return v
     }
   }
@@ -107,9 +172,10 @@ partial fun Fe.coerce(&mut this, lx: &Lx, m: &mut M, v: U32, have: U32, want: U3
     if (want == ST_F64) { return v }
   }
   if (have == ST_LIT && want == ST_LIT) { return v }
-  if (this.stK[want.toU64()] == SK_SLICE && this.stK[have.toU64()] == SK_BUF && this.stA[want.toU64()] == this.stA[have.toU64()]) { return v }
+  if (this.kd(want) == SK_BUF && this.kd(have) == SK_BUF && this.stA[want.toU64()] == this.stA[have.toU64()]) { return v }
+  if (this.kd(want) == SK_SLICE && this.kd(have) == SK_BUF && this.stA[want.toU64()] == this.stA[have.toU64()]) { return v }
   // a view where a borrowed buffer is expected (the header is layout-compatible)
-  if (this.stK[want.toU64()] == SK_BUF && this.stK[have.toU64()] == SK_SLICE && this.stA[want.toU64()] == this.stA[have.toU64()]) { return v }
+  if (this.kd(want) == SK_BUF && this.kd(have) == SK_SLICE && this.stA[want.toU64()] == this.stA[have.toU64()]) { return v }
   var mm = Bytes()
   mm.append(b"type mismatch (")
   appendU64(mm, have.toU64())
@@ -137,12 +203,13 @@ partial fun Fe.settle(&mut this, lx: &Lx, m: &mut M, v: U32, t: U32): U32 {
 
 // ---- binary operators ----
 partial fun binPrecK(k: U8): U64 =
-  if (k == K_STAR || k == K_SLASH || k == K_PERCENT || k == K_STARW) 10u64
-  else if (k == K_PLUS || k == K_MINUS || k == K_PLUSW || k == K_MINUSW) 9u64
-  else if (k == K_SHL || k == K_SHR) 8u64
-  else if (k == K_AMP) 7u64
-  else if (k == K_CARET) 6u64
-  else if (k == K_PIPE) 5u64
+  if (k == K_STAR || k == K_SLASH || k == K_PERCENT || k == K_STARW) 11u64
+  else if (k == K_PLUS || k == K_MINUS || k == K_PLUSW || k == K_MINUSW) 10u64
+  else if (k == K_SHL || k == K_SHR) 9u64
+  else if (k == K_AMP) 8u64
+  else if (k == K_CARET) 7u64
+  else if (k == K_PIPE) 6u64
+  else if (k == K_ELVIS) 5u64
   else if (k == K_LT || k == K_LE || k == K_GT || k == K_GE) 4u64
   else if (k == K_EQEQ || k == K_NE) 3u64
   else if (k == K_ANDAND) 2u64
@@ -180,24 +247,48 @@ partial fun Fe.exBin(&mut this, lx: &Lx, m: &mut M, minPrec: U64, expect: U32): 
   var lt = this.ty()
   var lhi = this.regs[P_HI]
   while (this.regs[P_NERR] == 0u64) {
+    if (minPrec <= 4u64 && this.isTest(lx)) {
+      lhs = this.exIs(lx, m, lhs, lhi.truncU32(), lt)
+      lt = this.ty()
+    } else {
     val op = this.peekOp(lx)
     if (op == 0u8) { break }
     val p = binPrecK(op)
     if (p < minPrec) { break }
     this.takeOp(lx)
-    if (op == K_ANDAND || op == K_OROR) {
+    if (op == K_ELVIS) {
+      lhs = this.elvis(lx, m, lhs, lt, expect)
+      lt = this.ty()
+      lhi = this.regs[P_HI]
+    } else if (op == K_ANDAND || op == K_OROR) {
       lhs = this.shortCircuit(lx, m, op, lhs, lt, p)
       lt = ST_BOOL
     } else {
       // the right operand: arithmetic ones expect the left's type
       val isCmp = p == 3u64 || p == 4u64
-      val rexp = if (lt == ST_LIT || lt == ST_LITF) (if (isCmp) NONE else expect) else lt
+      if (this.isTuple(lt)) { lhs = this.mat(lx, m, lhs, lt) }
+      if (lt < ST_INFER && this.isOpt(lx, lt) && !isCmp) {
+        // a smart-cast optional
+        lhs = this.vLoad(m, lhs, lt, 1u64, 0u64)
+        lt = this.ty()
+        lhi = this.regs[P_HI]
+      }
+      if (this.isMem(lt) && this.pk(lx) == K_LB) {
+        // the right operand is a block that may assign to the left one
+        val sz = this.stSize(lt)
+        val c = this.slot(m, sz, 16u64)
+        this.copyMem(lx, m, c, lhs, sz)
+        lhs = c
+      }
+      val rexp = if (lt == ST_LIT || lt == ST_LITF || lt == ST_NULL) (if (isCmp) NONE else expect) else lt
       val rhs = this.exBin(lx, m, p + 1u64, if (op == K_SHL || op == K_SHR) NONE else rexp)
       var rt = this.ty()
       this.regs[P_AHI] = lhi
-      lhs = this.binop(lx, m, op, lhs, lt, rhs, rt, expect)
+      val rm = this.mat(lx, m, rhs, rt)
+      lhs = this.binop(lx, m, op, lhs, lt, rm, rt, expect)
       lt = this.ty()
       lhi = this.regs[P_HI]
+    }
     }
   }
   this.setTy(lt)
@@ -322,6 +413,10 @@ partial fun Fe.binop(&mut this, lx: &Lx, m: &mut M, op: U8, a0: U32, at0: U32, b
     val rt = if (isCmp) ST_BOOL else ft
     this.setTy(rt)
     return this.cst(m, this.irTy(rt), 0u64)
+  }
+  if (at < ST_INFER && bt < ST_INFER && (!stIsScalar(at) || !stIsScalar(bt))) {
+    val r = this.binopAgg(lx, m, op, a, at, b, bt, expect)
+    return r
   }
   if (is128(at) || is128(bt)) { return this.binop128(lx, m, op, a, at, b, bt) }
   val isShift = op == K_SHL || op == K_SHR
@@ -542,6 +637,15 @@ partial fun Fe.exUnary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
     this.bump()
     val v = this.exUnary(lx, m, expect)
     val t = this.ty()
+    if (t < ST_INFER && !stIsScalar(t)) {
+      val s = this.symNamed(lx, b"unaryMinus")
+      val g = if (s == NONE) NF else this.findMethod(lx, t, s)
+      if (g == NF) {
+        this.err(lx, b"negation of a non-number")
+        return NONE
+      }
+      return this.callOp(lx, m, g, v, t, NONE, NONE)
+    }
     if (t == ST_LIT && m.iOp[v.toU64()] == O_CONST) {
       // a negated literal: kept untyped (type void marks the negation) until coerced
       m.iImm[v.toU64()] = 0u64 -% m.iImm[v.toU64()]
@@ -637,4 +741,143 @@ partial fun Fe.exUnary(&mut this, lx: &Lx, m: &mut M, expect: U32): U32 {
     return this.op2(m, O_XOR, ir, v, __h18)
   }
   this.exPostfix(lx, m, expect)
+}
+
+// is the cursor at `is`, `!is`, `in` or `!in` (on the same line)?
+partial fun Fe.isTest(&this, lx: &Lx): Bool {
+  if (this.isId(lx, b"is") || this.isId(lx, b"in")) { return true }
+  val p = this.regs[P_POS]
+  lx.kind[p] == K_BANG && lx.kind[p + 1u64] == K_IDENT && lx.end[p] == lx.start[p + 1u64] &&
+    (lx.symIs(lx.sym[p + 1u64], b"is") || lx.symIs(lx.sym[p + 1u64], b"in"))
+}
+partial fun Fe.exIs(&mut this, lx: &Lx, m: &mut M, v: U32, h: U32, t: U32): U32 {
+  val neg = this.pk(lx) == K_BANG
+  if (neg) { this.bump() }
+  var c = NONE
+  if (this.isId(lx, b"in")) {
+    this.bump()
+    c = this.inRange(lx, m, v, h, t)
+  } else {
+    this.bump()
+    val q = this.variantName(lx, t)
+    if (q == NF) { return NONE }
+    if (m.iOp[v.toU64()] == O_VGET) {
+      this.regs[P_NARV] = m.iImm[v.toU64()] + 1u64
+      this.regs[P_NARQ] = q
+      this.regs[P_NARN] = if (neg) 1u64 else 0u64
+    }
+    c = this.isVar(m, v, t, q)
+  }
+  this.setTy(ST_BOOL)
+  if (!neg) { return c }
+  val one = this.cst(m, T_I1, 1u64)
+  this.op2(m, O_XOR, T_I1, c, one)
+}
+
+// a binary operator with an aggregate operand: `==` / `!=` structurally, the order of byte
+// strings, `+` of strings, operators declared by the program; a smart-cast optional is its payload
+partial fun Fe.binopAgg(&mut this, lx: &Lx, m: &mut M, op: U8, a0: U32, at0: U32, b0: U32, bt0: U32, expect: U32): U32 {
+  var a = a0
+  var b = b0
+  var at = at0
+  var bt = bt0
+  val eq = op == K_EQEQ || op == K_NE
+  if (!eq || !(at == bt || at == ST_NULL || bt == ST_NULL)) {
+    val g = if (eq || op == K_LT || op == K_LE || op == K_GT || op == K_GE) NF else this.userOp(lx, op, at)
+    if (g != NF) { return this.callOp(lx, m, g, a, at, b, bt) }
+    val bh = this.regs[P_HI]
+    if (eq && this.isOpt(lx, at) && this.canCo(lx, bt, at)) {
+      b = this.coerce(lx, m, b, bt, at)
+      bt = at
+    } else if (eq && this.isOpt(lx, bt) && this.canCo(lx, at, bt)) {
+      this.regs[P_HI] = this.regs[P_AHI]
+      a = this.coerce(lx, m, a, at, bt)
+      at = bt
+    } else {
+      val oa = this.isOpt(lx, at)
+      val ob = this.isOpt(lx, bt)
+      if (oa) {
+        a = this.vLoad(m, a, at, 1u64, 0u64)
+        at = this.ty()
+        this.regs[P_AHI] = this.regs[P_HI]
+      }
+      this.regs[P_HI] = bh
+      if (ob) {
+        b = this.vLoad(m, b, bt, 1u64, 0u64)
+        bt = this.ty()
+      }
+      if (oa || ob) { return this.binop(lx, m, op, a, at, b, bt, expect) }
+    }
+  }
+  if (at == ST_NULL && bt == ST_NULL) {
+    this.setTy(ST_BOOL)
+    return this.cst(m, T_I1, if (op == K_EQEQ) 1u64 else 0u64)
+  }
+  var c = NONE
+  if (eq) {
+    if (at == ST_NULL) { c = this.isVar(m, b, bt, 0u64) }
+    else if (bt == ST_NULL) { c = this.isVar(m, a, at, 0u64) }
+    else {
+      if (at != bt && !(this.isView(at) && this.isView(bt) && this.stA[at.toU64()] == this.stA[bt.toU64()])) {
+        this.err(lx, b"operand types differ")
+        return NONE
+      }
+      if (at != bt) {
+        // views of different kinds: compared as slices
+        val st = this.mkType(SK_SLICE, this.stA[at.toU64()], NONE, 0u64)
+        a = this.viewCo(m, a, at, st)
+        b = this.viewCo(m, b, bt, st)
+        at = st
+      }
+      val ah = this.regs[P_AHI].truncU32()
+      val bh = this.hiV()
+      c = this.eqVal(lx, m, a, ah, b, bh, at)
+    }
+    this.setTy(ST_BOOL)
+    if (op == K_EQEQ) { return c }
+    val one = this.cst(m, T_I1, 1u64)
+    return this.op2(m, O_XOR, T_I1, c, one)
+  }
+  if (this.isView(at) && this.isView(bt) && this.stA[at.toU64()] == ST_U8 && this.stA[bt.toU64()] == ST_U8) {
+    if (op == K_PLUS && at == ST_STR) {
+      val r = this.newBuf(lx, m, ST_U8, NONE)
+      this.appendBytes(lx, m, r, a, at)
+      this.appendBytes(lx, m, r, b, bt)
+      this.setTy(ST_STR)
+      return r
+    }
+    if (op == K_LT || op == K_LE || op == K_GT || op == K_GE) {
+      val s = this.cmpBytes(lx, m, a, at, b, bt)
+      val z = this.cst(m, T_I64, 0u64)
+      this.setTy(ST_BOOL)
+      return this.icmp(m, if (op == K_LT) CC_SLT else if (op == K_LE) CC_SLE else if (op == K_GT) CC_SGT else CC_SGE, s, z)
+    }
+  }
+  if (at == bt && (op == K_LT || op == K_LE || op == K_GT || op == K_GE)) {
+    val ah = this.regs[P_AHI].truncU32()
+    val bh = this.hiV()
+    val s = this.cmpVal(lx, m, a, ah, b, bh, at)
+    val z = this.cst(m, T_I64, 0u64)
+    this.setTy(ST_BOOL)
+    return this.icmp(m, if (op == K_LT) CC_SLT else if (op == K_LE) CC_SLE else if (op == K_GT) CC_SGT else CC_SGE, s, z)
+  }
+  this.err(lx, b"unsupported operator on this type")
+  NONE
+}
+partial fun Fe.appendBytes(&mut this, lx: &Lx, m: &mut M, h: U32, v: U32, t: U32) {
+  var args = Buf<U32>()
+  args.push(h)
+  args.push(this.viewData(m, v, t))
+  args.push(this.aggLen(m, v, t))
+  args.push(this.cst(m, T_I64, 1u64))
+  val c = this.rtCall(lx, m, b"__rt_buf_append", args)
+}
+// the order of two byte strings: negative, 0 or positive (a signed 64-bit value)
+partial fun Fe.cmpBytes(&mut this, lx: &Lx, m: &mut M, a: U32, at: U32, b: U32, bt: U32): U32 {
+  var args = Buf<U32>()
+  args.push(this.viewData(m, a, at))
+  args.push(this.aggLen(m, a, at))
+  args.push(this.viewData(m, b, bt))
+  args.push(this.aggLen(m, b, bt))
+  this.rtCall(lx, m, b"__rt_cmp_bytes", args)
 }

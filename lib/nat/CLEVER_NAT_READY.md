@@ -16,7 +16,8 @@ the script that reproduces it; outputs are in `receipts/` and `bench/results/`.
 | `unsafe` / `extern` | **0 / 0**: no occurrence in code in `src/` or `rt/` (`grep -nwE "unsafe|extern" src/ ../isa/src/ rt/` finds nothing) |
 | Proofs (Clever kernel, `proof by bv`) | **721 laws** proven: AArch64 encoders 593, x86-64 encoders 121, allocator bit sets 7 |
 | `@noabort(strict)` | **169 functions** proven (139 AArch64 encoders, 26 x86-64 encoders, 4 bit-set helpers) |
-| Differential tests (`tests/cases`) | AArch64 **65 / 255** pass (21,538 calls byte-identical); x86-64 **63 / 255** (18,954 calls) |
+| Differential tests (`tests/cases`) | **164 of the 255** cases first measured (was 65 on AArch64, 63 on x86-64); **231 / 346** of today's cases, 27,051 calls byte-identical, the same on both targets |
+| Weave Stage 2 (final bytes) | **0 failures** in 10,403 functions per target, on AArch64 and x86-64: every compiled case and kernel (`scripts/weave_cases.sh` → `receipts/weave_cases.txt`) |
 | Benchmark kernels | 7 / 7 byte-identical output across clang -O0/-O2/-O3, clever-nat arm64, clever-nat x86-64 (amd64 container), and the Lean reference compiler |
 | Runtime vs clang -O3 | geomean **0.988×** of clang -O3 runtime (**0.976×** on min; beats `-O3` on `bytes` `0.79×` & `field` `0.95×`, ties on `vec` `1.00×` & `matmul` `1.01×`, beats `-O2` overall at `0.88×`) |
 | Compile time | source → runnable binary **5.5–7× faster** than `clever c` + clang -O2 / `cleverc` + clang -O2 (`54–63 ms` min vs `287–398 ms`) |
@@ -123,12 +124,22 @@ interpreter's `.expect`.
 
 | | PASS | FAIL | CFAIL (not compiled) | calls identical in passing cases |
 |---|---:|---:|---:|---:|
-| AArch64, -O2 | **65 / 255** | 8 | 179 | 21,538 |
-| x86-64 (amd64 container), -O2 | **63 / 255** | 9 | 180 | 18,954 |
+| AArch64, -O2 | **231 / 346** (164 of the original 255) | 9 | 103 | 27,051 |
+| x86-64 (amd64 container), -O2 | **231 / 346** (164 of the original 255) | 9 | 103 | 27,051 |
+| before: AArch64 / x86-64 | 65 / 63 of 255 | 8 / 9 | 179 / 180 | 21,538 / 18,954 |
+
+(3 cases are skipped. 346 is the number of cases in `tests/cases` now; the earlier receipts had 255.)
 
 - **Progress.** The first end-to-end run passed 13/255. Frontend coverage brought it to 65.
   Every pass count was taken with the full optimizer on, and no optimizer change lost a case.
-- **The 8 AArch64 failures, honestly:**
+  Records, enums, generics, traits, lambdas, modules, maps, strings and tasks brought it to 164.
+- **The 9 failures now** are all limits this backend does not enforce, on both targets:
+  `@limits(heap = ..)` accounting (`adt_rec_nil`, `heap_flow`, `mem_limit_small`,
+  `mem_limit_heap_elem`, `w3_flow_version`) and the stack limit (`stack_limit`, `stack_limit_1m`,
+  `stack_limit_64k`, `stack_overflow`).
+- **Not compiled (103):** `Vec<T, N>`, codecs and `DecodeError`, `extern` / `unsafe`, `cap`, channels
+  and arenas, stored `Fn` values, macros, most of `std`, GPU-only operations.
+- **The 8 AArch64 failures of the 65 / 255 run (all but the heap limits are fixed):**
   - "overlapping borrows" runtime check not implemented: `chk_axioms`, `view_alias`
   - spec-exact heap accounting for "out of memory": `heap_flow`, `mem_limit_small`, `mem_limit_heap_elem`
   - recursion-measure trap: `poly_rec_measure`
@@ -280,9 +291,14 @@ fault, and re-ran the outputs and differential tests:
     emits SSE2/SSE4.1 128-bit code.
 - **x86-64 was verified under Rosetta**, in an amd64 container on this Mac, not on x86
   hardware. x86-64 was never benchmarked (Rosetta timings would mean nothing).
-- **Frontend coverage is 65/255 test cases.** There are no records, enums, `when`, generics,
-  traits, string templates, maps or SIMD `Vec<T,N>`. The kernels are written in the
+- **Frontend coverage is 164 of the original 255 cases (231 of today's 346).** There is no SIMD
+  `Vec<T,N>`, `extern`, `unsafe`, `cap`, codec, or most of `std`. The kernels are written in the
   supported subset, which is still valid CleverLang that the Lean reference compiler accepts.
+- **Tasks run one after another.** `par`, `spawn` and `scope` evaluate each task where it is
+  written, on one thread: a valid schedule, but no parallelism. `Atomic` and `locked` / `actor`
+  classes are plain memory for the same reason. Channels are not compiled.
+- **`@limits(heap)` and `@limits(stack)` are accepted and ignored**, and aggregate values are not
+  freed: a long-running program that allocates in a loop grows.
   A non-standard tuple form of `mulWide` I first accepted was removed, and the field kernel
   rewritten with `*%` + `mulHi`.
 - **Benchmark adjustments (both sides identical):**
@@ -333,7 +349,8 @@ scripts/build.sh                       # build out/nat-core (pure CleverLang, vi
 bin/clever-nat build tests/e2e/hello.clvr -o hello && ./hello
 scripts/prove_enc.sh                   # lib/isa: 747 laws, 195 @noabort(strict)
 scripts/test_api.sh                    # natCompileIrBytes in-process == compile-ir; live atomics on 3 targets
-python3 scripts/run_cases.py           # 65 / 255 (add --target x64 for the amd64 container: 63 / 255)
+python3 scripts/run_cases.py           # 231 / 346 (add --target x64 for the amd64 container: the same)
+scripts/weave_cases.sh                 # Weave Stage 2 on every emitted function: 0 failures
 scripts/receipts.sh                    # kernel parity on 4 builds + proofs
 bench/shootout.sh                      # 5-round runtime + compile-time shootout
 ```

@@ -323,7 +323,27 @@ partial fun Isel.xflt(&mut this, m: &M, mf: &mut Mf, i: U32) {
   if (op == O_FPTOUI || op == O_FPTOSI) {
     val st = m.iTy[a.toU64()]
     val ra = this.xreg(m, mf, a)
-    // cvttsd2si r64 (values below 2^63; U64 values above are not handled)
+    if (op == O_FPTOUI && t == T_I64) {
+      // cvttsd2si gives 2^63 for x >= 2^63: there, that | cvttsd2si(x - 2^63)
+      val hi = mf.newVreg(0u8)
+      this.xmovi(mf, hi, if (st == T_F64) 0x43E0000000000000u64 else 0x5F000000u64)
+      val hv = mf.newVreg(1u8)
+      this.sdef(mf, hv, hi, 0x6Eu64, sseAux(0x66u64, 0u64) | (if (st == T_F64) (1u64 << 25u64) else 0u64))
+      val lo = mf.newVreg(1u8)
+      this.s2(mf, lo, ra, hv, 0x5Cu64, sseAux(spfx(st), 0u64))
+      val r1 = mf.newVreg(0u8)
+      this.sdef(mf, r1, ra, 0x2Cu64, sseAux(spfx(st), 0u64) | (1u64 << 25u64))
+      val r2 = mf.newVreg(0u8)
+      this.sdef(mf, r2, lo, 0x2Cu64, sseAux(spfx(st), 0u64) | (1u64 << 25u64))
+      val sg = mf.newVreg(0u8)
+      this.xmov(mf, sg, r1)
+      val z1 = this.xdu(mf, X_SHIFTI, sg, NONE, 63u64, 3u64 | (7u64 << 4u64))
+      val z2 = this.xe(mf, X_ALU, SH_DU, sg, r2, NONE, NONE, 4u64, 1u64)
+      this.xmov(mf, d, r1)
+      val z3 = this.xe(mf, X_ALU, SH_DU, d, sg, NONE, NONE, 1u64, 1u64)
+      return
+    }
+    // cvttsd2si r64
     val tmp = if (t == T_I8 || t == T_I16) mf.newVreg(0u8) else d
     this.sdef(mf, tmp, ra, 0x2Cu64, sseAux(spfx(st), 0u64) | (1u64 << 25u64))
     if (t == T_I32) {

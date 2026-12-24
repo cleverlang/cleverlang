@@ -36,7 +36,7 @@ const UC_CONST: U32  = 3u32    // d0 <- imm
 const UC_MEM: U32    = 4u32    // memory access, kind mk
 const UC_SPADJ: U32  = 5u32    // sp <- sp + imm
 const UC_SPSET: U32  = 6u32    // sp <- u0 + imm
-const UC_SPGET: U32  = 7u32    // d0 <- sp + imm
+const UC_SPGET: U32  = 7u32    // d0 <- sp + imm (or + u0, a known constant)
 const UC_PUSH: U32   = 8u32    // x86-64 push u0 (NOREG: an immediate)
 const UC_POP: U32    = 9u32    // x86-64 pop d0
 const UC_B: U32      = 10u32
@@ -162,6 +162,64 @@ fun a64Group(w: U32): U32 =
   else if ((w & 0xFFE0FC00u32) == 0x4E60D400u32 || (w & 0xFFE0FC00u32) == 0x6E60DC00u32) { 32u32 } // fadd / fmul .2d
   else if ((w & 0xFFFFFC00u32) == 0x4D40CC00u32) { 33u32 }  // ld1r {vt.2d}
   else { 0u32 }
+
+// The scalar floating-point and Advanced SIMD classes (register to register), for the words
+// a64Group leaves at 0 (a function of its own: the laws unfold a64Group). Each names its
+// operands exactly, including the destination where the instruction also reads it.
+@noabort(strict)
+fun a64GroupV(w: U32): U32 =
+  if ((w & 0xFF20FC07u32) == 0x1E202000u32) { 34u32 }       // fcmp / fcmpe
+  else if ((w & 0xFF200C00u32) == 0x1E200C00u32) { 35u32 }  // fcsel
+  else if ((w & 0xFF207C00u32) == 0x1E204000u32) { 36u32 }       // fmov / fabs / fneg / fsqrt / fcvt / frint
+  else if ((w & 0xFF200C00u32) == 0x1E200800u32) { 37u32 }  // fmul fdiv fadd fsub fmax fmin ..
+  else if ((w & 0xFF000000u32) == 0x1F000000u32) { 38u32 }  // fmadd / fmsub / fnmadd / fnmsub
+  else if ((w & 0xFF201FE0u32) == 0x1E201000u32) { 39u32 }  // fmov #imm
+  else if ((w & 0x7F20FC00u32) == 0x1E200000u32) { 40u32 }  // integer <-> float
+  else if ((w & 0x9FE08400u32) == 0x0E000400u32 || (w & 0xFFE0FC00u32) == 0x5E000400u32) { 41u32 }  // dup / ins / umov / smov
+  else if ((w & 0x9F200400u32) == 0x0E200400u32 || (w & 0xDF200400u32) == 0x5E200400u32) { 42u32 }  // three same
+  else if ((w & 0x9F200C00u32) == 0x0E200000u32) { 43u32 }  // three different (widening / narrowing)
+  else if ((w & 0x9F3E0C00u32) == 0x0E200800u32 || (w & 0xDF3E0C00u32) == 0x5E200800u32) { 44u32 }  // two-register misc
+  else if ((w & 0x9F3E0C00u32) == 0x0E300800u32 || (w & 0xDF3E0C00u32) == 0x5E300800u32) { 45u32 }  // across lanes / scalar pairwise
+  else if ((w & 0xBF208C00u32) == 0x0E000800u32) { 46u32 }  // zip / uzp / trn
+  else if ((w & 0xBFE08400u32) == 0x2E000000u32) { 46u32 }  // ext
+  else if ((w & 0xBFE0EC00u32) == 0x0E000000u32) { 47u32 }  // tbl (one table register) / two at bit 13
+  else if ((w & 0xBFE0EC00u32) == 0x0E002000u32) { 48u32 }
+  else if ((w & 0x9FF80400u32) == 0x0F000400u32) { 49u32 }  // modified immediate
+  else if ((w & 0x9F800400u32) == 0x0F000400u32 || (w & 0xDF800400u32) == 0x5F000400u32) { 50u32 }  // shift by immediate
+  else if ((w & 0x9F000400u32) == 0x0F000000u32 || (w & 0xDF000400u32) == 0x5F000000u32) { 51u32 }  // by element
+  else if ((w & 0x9F208400u32) == 0x0E008400u32) { 52u32 }  // dot products and three-same extra: all accumulate
+  else { 0u32 }
+
+// does an Advanced SIMD word of class g also read its destination?
+@noabort(strict)
+fun a64ReadsVd(w: U32, g: U32): Bool {
+  val un = (w >> 29u32) & 1u32
+  val q = (w >> 30u32) & 1u32
+  val size = (w >> 22u32) & 3u32
+  if (g == 42u32) {
+    val o = (w >> 11u32) & 31u32
+    o == 18u32 ||                                     // mla / mls
+      (o == 25u32 && un == 0u32) ||                   // fmla / fmls
+      (o == 3u32 && un == 1u32 && size != 0u32) ||    // bsl / bit / bif
+      o == 15u32                                      // saba / uaba
+  } else if (g == 43u32) {
+    val o = (w >> 12u32) & 15u32
+    ((o == 4u32 || o == 6u32) && q == 1u32) || o == 5u32 || o == 8u32 || o == 9u32 || o == 10u32 || o == 11u32
+  } else if (g == 44u32) {
+    val o = (w >> 12u32) & 31u32
+    o == 6u32 || o == 3u32 || ((o == 18u32 || o == 20u32 || o == 22u32) && q == 1u32)
+  } else if (g == 49u32) {
+    val c = (w >> 12u32) & 15u32
+    (c & 1u32) == 1u32 && c < 12u32                   // orr / bic immediate
+  } else if (g == 50u32) {
+    val o = (w >> 11u32) & 31u32
+    o == 2u32 || o == 6u32 || o == 8u32 || (o == 10u32 && un == 1u32) || (o >= 16u32 && o <= 19u32 && q == 1u32)
+  } else if (g == 51u32) {
+    val o = (w >> 12u32) & 15u32
+    // fmul / fmulx, mul, smull / umull, sqdmull, sqdmulh, sqrdmulh only write it
+    !(o == 9u32 || o == 8u32 || o == 10u32 || o == 11u32 || o == 12u32 || (o == 13u32 && un == 0u32))
+  } else { g == 52u32 }
+}
 
 // flags an ARM64 word reads and writes (N=1 Z=2 C=4 V=8)
 @noabort(strict)
@@ -446,6 +504,13 @@ fun rdA64(w: U32, pc: U64, u: &mut Uop) {
     u.u0 = a64G(rn)
     u.u1 = a64G(rm)
   } else if (g == 25u32) {
+    if (rn == 31u32 && (w & 0xFFE0FC00u32) == 0x8B206000u32 && rd != 31u32 && rm != 31u32) {
+      // add xd, sp, xm: a frame offset too large for an immediate
+      u.cls = UC_SPGET
+      u.d0 = rd
+      u.u0 = rm
+      return
+    }
     if (((w >> 22u32) & 3u32) != 0u32 || rn == 31u32 || (rd == 31u32 && ((w >> 29u32) & 1u32) == 0u32)) { return }
     u.cls = UC_OP
     u.d0 = a64G(rd)
@@ -490,7 +555,91 @@ fun rdA64(w: U32, pc: U64, u: &mut Uop) {
     u.mb = a64S(rn)
     u.mw = 8u32
     u.d0 = 32u32 + rd
-  }
+  } else if (g == 0u32) { rdA64V(w, a64GroupV(w), u) }
+}
+
+// scalar floating point and Advanced SIMD
+fun rdA64V(w: U32, g: U32, u: &mut Uop) {
+  val rd = w & 31u32
+  val rn = (w >> 5u32) & 31u32
+  val rm = (w >> 16u32) & 31u32
+  if (g == 34u32) {
+    u.fw = FL_ALL
+    u.u0 = 32u32 + rn
+    if (((w >> 3u32) & 1u32) == 0u32) { u.u1 = 32u32 + rm }
+  } else if (g == 35u32) {
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    u.u1 = 32u32 + rm
+    u.cond = (w >> 12u32) & 15u32
+    u.fr = wCondFlags(u.cond)
+  } else if (g == 36u32 || g == 44u32 || g == 45u32 || g == 50u32) {
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    if (a64ReadsVd(w, g)) { u.u1 = 32u32 + rd }
+  } else if (g == 37u32 || g == 42u32 || g == 43u32 || g == 46u32 || g == 47u32 || g == 52u32) {
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    u.u1 = 32u32 + rm
+    if (a64ReadsVd(w, g)) { u.u2 = 32u32 + rd }
+    // eor v, v, v (any value): zero
+    if (g == 42u32 && (w & 0xBFE0FC00u32) == 0x2E201C00u32 && rn == rm) {
+      u.cls = UC_OP
+      u.u0 = NOREG
+      u.u1 = NOREG
+      return
+    }
+  } else if (g == 38u32) {
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    u.u1 = 32u32 + rm
+    u.u2 = 32u32 + ((w >> 10u32) & 31u32)
+  } else if (g == 39u32 || g == 49u32) {
+    u.d0 = 32u32 + rd
+    if (a64ReadsVd(w, g)) { u.u0 = 32u32 + rd }
+  } else if (g == 40u32) {
+    val rmode = (w >> 19u32) & 3u32
+    val opc = (w >> 16u32) & 7u32
+    if (rmode != 0u32 && opc >= 2u32 && opc != 6u32 && opc != 7u32) { return }
+    if (opc == 2u32 || opc == 3u32 || opc == 7u32) {
+      u.d0 = 32u32 + rd
+      u.u0 = a64G(rn)
+      if (opc == 7u32 && rmode == 1u32) { u.u1 = 32u32 + rd }   // fmov v.d[1], x: the low half is kept
+    } else {
+      u.d0 = a64G(rd)
+      u.u0 = 32u32 + rn
+    }
+  } else if (g == 41u32) {
+    val op4 = (w >> 11u32) & 15u32
+    if (((w >> 29u32) & 1u32) == 1u32) {
+      // ins v.x[i], v.x[j]
+      u.d0 = 32u32 + rd
+      u.u0 = 32u32 + rn
+      u.u1 = 32u32 + rd
+    } else if (op4 == 0u32) {
+      u.d0 = 32u32 + rd
+      u.u0 = 32u32 + rn
+    } else if (op4 == 1u32 || op4 == 3u32) {
+      u.d0 = 32u32 + rd
+      u.u0 = a64G(rn)
+      if (op4 == 3u32) { u.u1 = 32u32 + rd }
+    } else if (op4 == 5u32 || op4 == 7u32) {
+      u.d0 = a64G(rd)
+      u.u0 = 32u32 + rn
+    } else { return }
+  } else if (g == 48u32) {
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    u.u1 = 32u32 + ((rn + 1u32) & 31u32)
+    u.u2 = 32u32 + rm
+  } else if (g == 51u32) {
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    // 16-bit elements index with M as part of the lane: only v0..v15
+    u.u1 = 32u32 + (if (((w >> 22u32) & 3u32) == 1u32) { rm & 15u32 } else { rm })
+    if (a64ReadsVd(w, g)) { u.u2 = 32u32 + rd }
+  } else { return }
+  u.cls = UC_OP
 }
 
 // =============================================================================================
@@ -1130,21 +1279,19 @@ fun rdX64(code: &Buf<U8>, off: U64, end: U64, pc: U64, u: &mut Uop) {
       u.d0 = x64Loc((op2 & 7u32) | ((rex & 1u32) << 3u32))
       u.u0 = u.d0
       if (u.d0 == LOC_SP) { u.cls = UC_BAD }
-    } else if (op2 == 0x10u32 || op2 == 0x11u32 || (op2 == 0x58u32 && opsz16 && rep == 0u32)) {
-      // movups / movupd (load, store, register move) and addpd: the SSE subset Weave programs use
-      if (rep != 0u32) { return }
+    } else if (op2 == 0x10u32 || op2 == 0x11u32) {
+      // movups / movupd / movss / movsd (load, store, register move)
+      if (rep != 0u32) {
+        rdSseMov(code, p, end, rex, op2 == 0x11u32, if (rep == 0xF3u32) { 4u32 } else { 8u32 }, u)
+        if (u.cls == UC_BAD) { return }
+        u.len = u.len + (p - off).truncU32()
+        return
+      }
       val n = xModrmOp(code, p, end, rex, 0u64, u)
       if (n == 0u32) { return }
       p = p + n.toU64()
       val xr = 32u32 + reg2
-      if (op2 == 0x58u32) {
-        if (!isReg2) { u.cls = UC_BAD
-                       return }
-        u.cls = UC_OP
-        u.d0 = xr
-        u.u0 = xr
-        u.u1 = 32u32 + rm2
-      } else if (isReg2) {
+      if (isReg2) {
         u.cls = UC_MOV
         u.d0 = if (op2 == 0x10u32) { xr } else { 32u32 + rm2 }
         u.u0 = if (op2 == 0x10u32) { 32u32 + rm2 } else { xr }
@@ -1156,13 +1303,228 @@ fun rdX64(code: &Buf<U8>, off: U64, end: U64, pc: U64, u: &mut Uop) {
         else { u.mk = MK_STORE
                u.u0 = xr }
       }
-    } else { return }
+    } else if ((op2 == 0xBAu32 && ((m2 >> 3u32) & 7u32) == 4u32) || op2 == 0xA3u32) {
+      // bt r, imm8 / bt r, r: CF <- the bit, ZF kept, SF and OF undefined
+      if (!isReg2 || rep != 0u32) { return }
+      u.u0 = x64Loc(rm2)
+      p = p + 1u64
+      if (op2 == 0xBAu32) {
+        u.imm = xImm(code, p, end, 1u32) & 255u64
+        p = p + 1u64
+      } else { u.u1 = x64Loc(reg2) }
+      if (u.u0 == LOC_SP || u.u1 == LOC_SP) { return }
+      u.cls = UC_OP
+      u.fw = FL_C
+      u.fu = FL_N | FL_V
+    } else {
+      rdSse(code, p, end, rex, op2, opsz16, rep, w, u)
+      if (u.cls == UC_BAD) { return }
+      u.len = u.len + (p - off).truncU32()
+      return
+    }
+  } else if (op == 0xC4u32) {
+    rdVex(code, p, end, u)
+    if (u.cls == UC_BAD) { return }
+    u.len = u.len + (p - off).truncU32()
+    return
   } else { return }
   if (p - off > 15u64 || p > end) { uReset(u)
                                      return }
   if (rep != 0u32 && !(op == 0x0Fu32)) { uReset(u)
                                          return }
   u.len = (p - off).truncU32()
+}
+
+// ---- x86-64 SSE ------------------------------------------------------------------------------------
+// The forms below set u.len to the bytes from the ModRM byte on; the caller adds the rest.
+// (Scalar moves, conversions and roots leave the upper lanes of their destination as they were:
+// those lanes are never read as a value, so the destination is not counted as an operand.)
+
+// movss / movsd: a load clears the rest of the register, a register move merges into it
+fun rdSseMov(code: &Buf<U8>, p: U64, end: U64, rex: U32, store: Bool, width: U32, u: &mut Uop) {
+  val m = xb(code, p, end)
+  val n = xModrmOp(code, p, end, rex, 0u64, u)
+  if (n == 0u32) { return }
+  u.len = n
+  val r = 32u32 + xmReg(rex, m)
+  val x = 32u32 + xmRm(rex, m)
+  if (xmMod(m) == 3u32) {
+    u.cls = UC_OP
+    u.d0 = if (store) { x } else { r }
+    u.u0 = if (store) { r } else { x }
+  } else {
+    u.cls = UC_MEM
+    u.mw = width
+    u.mk = if (store) { MK_STORE } else { MK_LOAD }
+    if (store) { u.u0 = r } else { u.d0 = r }
+  }
+}
+
+// how the SSE instruction 0F op2 (prefix 66 / F3 / F2 / none) uses its operands:
+// 0 not known, 1 x <- f(x, rm), 2 x <- f(rm), 3 x <- f(rm, imm8), 4 x <- f(x, rm, imm8),
+// 5 x <- general rm, 6 general rm <- x, 7 general reg <- xmm rm, 8 compare setting ZF PF CF,
+// 9 load / move aligned, 10 store / move aligned, 11 movq x <- rm (64 bits), 12 movq rm <- x,
+// 13 shift rm by imm8, 14 general reg <- xmm rm, imm8, 15 x <- f(x, general rm, imm8), 16 store of 8 bytes, 17 x <- f(x, m64)
+@noabort(strict)
+fun xSseForm(op2: U32, p66: Bool, rep: U32): U32 =
+  if (op2 == 0x28u32 && rep == 0u32) { 9u32 }
+  else if (op2 == 0x29u32 && rep == 0u32) { 10u32 }
+  else if (op2 == 0x6Fu32 && (p66 || rep == 0xF3u32)) { 9u32 }
+  else if (op2 == 0x7Fu32 && (p66 || rep == 0xF3u32)) { 10u32 }
+  else if (op2 == 0x2Au32 && rep != 0u32) { 5u32 }
+  else if ((op2 == 0x2Cu32 || op2 == 0x2Du32) && rep != 0u32) { 7u32 }
+  else if ((op2 == 0x2Eu32 || op2 == 0x2Fu32) && rep == 0u32) { 8u32 }
+  else if (op2 == 0x50u32 && rep == 0u32) { 7u32 }
+  else if (op2 == 0x51u32) { 2u32 }
+  else if (op2 >= 0x54u32 && op2 <= 0x57u32 && rep == 0u32) { 1u32 }
+  else if (op2 == 0x58u32 || op2 == 0x59u32 || (op2 >= 0x5Cu32 && op2 <= 0x5Fu32)) { 1u32 }
+  else if (op2 == 0x5Au32 || op2 == 0x5Bu32 || op2 == 0xE6u32) { 2u32 }
+  else if ((op2 == 0x14u32 || op2 == 0x15u32) && rep == 0u32) { 1u32 }
+  else if ((op2 == 0x12u32 || op2 == 0x16u32) && rep == 0u32) { 17u32 }
+  else if ((op2 == 0x13u32 || op2 == 0x17u32) && rep == 0u32) { 16u32 }
+  else if (op2 == 0xC2u32) { 4u32 }
+  else if (op2 == 0xC6u32 && rep == 0u32) { 4u32 }
+  else if (op2 == 0x70u32 && (p66 || rep != 0u32)) { 3u32 }
+  else if (op2 == 0x7Eu32 && rep == 0xF3u32) { 11u32 }
+  else if (!p66 || rep != 0u32) { 0u32 }
+  else if (op2 == 0x6Eu32) { 5u32 }
+  else if (op2 == 0x7Eu32) { 6u32 }
+  else if (op2 == 0xD6u32) { 12u32 }
+  else if (op2 == 0xD7u32) { 7u32 }
+  else if (op2 >= 0x71u32 && op2 <= 0x73u32) { 13u32 }
+  else if (op2 == 0xC4u32) { 15u32 }
+  else if (op2 == 0xC5u32) { 14u32 }
+  else if ((op2 >= 0x60u32 && op2 <= 0x6Du32) || (op2 >= 0x74u32 && op2 <= 0x76u32)) { 1u32 }
+  else if (op2 >= 0xD1u32 && op2 <= 0xFEu32 && op2 != 0xE7u32 && op2 != 0xF0u32 && op2 != 0xF7u32) { 1u32 }
+  else { 0u32 }
+
+fun rdSse(code: &Buf<U8>, p0: U64, end: U64, rex: U32, op2: U32, p66: Bool, rep: U32, w: U32, u: &mut Uop) {
+  var p = p0
+  var form = 0u32
+  var mw = 16u32
+  if (op2 == 0x38u32 || op2 == 0x3Au32) {
+    // three-byte maps, 66 prefix
+    val o3 = xb(code, p, end)
+    if (o3 > 255u32 || !p66 || rep != 0u32) { return }
+    p = p + 1u64
+    if (op2 == 0x38u32) {
+      form = if (o3 <= 0x0Bu32 || (o3 >= 0x28u32 && o3 <= 0x29u32) || o3 == 0x2Bu32 || (o3 >= 0x37u32 && o3 <= 0x40u32)) { 1u32 }
+             else if ((o3 >= 0x1Cu32 && o3 <= 0x1Eu32) || (o3 >= 0x20u32 && o3 <= 0x25u32) || (o3 >= 0x30u32 && o3 <= 0x35u32)) { 2u32 }
+             else if (o3 == 0x17u32) { 18u32 }
+             else { 0u32 }
+      if ((o3 >= 0x20u32 && o3 <= 0x25u32) || (o3 >= 0x30u32 && o3 <= 0x35u32)) {
+        val k = o3 & 7u32
+        mw = if (k == 0u32 || k == 3u32 || k == 5u32) { 8u32 } else if (k == 1u32 || k == 4u32) { 4u32 } else { 2u32 }
+      }
+    } else {
+      form = if (o3 >= 0x08u32 && o3 <= 0x0Bu32) { 3u32 }
+             else if ((o3 >= 0x0Cu32 && o3 <= 0x0Fu32) || o3 == 0x21u32 || o3 == 0x44u32) { 4u32 }
+             else if (o3 >= 0x14u32 && o3 <= 0x17u32) { 19u32 }
+             else if (o3 == 0x20u32 || o3 == 0x22u32) { 15u32 }
+             else { 0u32 }
+      if (o3 == 0x0Au32 || o3 == 0x21u32) { mw = 4u32 } else if (o3 == 0x0Bu32) { mw = 8u32 }
+      if (o3 == 0x14u32 || o3 == 0x20u32) { mw = 1u32 } else if (o3 == 0x15u32) { mw = 2u32 }
+      else if (o3 == 0x16u32 || o3 == 0x22u32) { mw = if (w == 1u32) { 8u32 } else { 4u32 } }
+      else if (o3 == 0x17u32) { mw = 4u32 }
+    }
+  } else {
+    form = xSseForm(op2, p66, rep)
+    // the width of a memory operand
+    if (form == 5u32) { mw = if (w == 1u32) { 8u32 } else { 4u32 } }
+    else if (form == 6u32) { mw = if (w == 1u32) { 8u32 } else { 4u32 } }
+    else if (form == 8u32) { mw = if (p66) { 8u32 } else { 4u32 } }
+    else if (form == 11u32 || form == 12u32 || form == 16u32 || form == 17u32) { mw = 8u32 }
+    else if (form == 15u32) { mw = 2u32 }
+    else if (op2 == 0xE6u32 && rep == 0xF3u32) { mw = 8u32 }
+    else if (op2 == 0x5Au32 && !p66 && rep == 0u32) { mw = 8u32 }
+    else if (op2 != 0x70u32 && op2 != 0x6Fu32 && op2 != 0x7Fu32 && op2 != 0x5Bu32 && op2 != 0xE6u32) {
+      if (rep == 0xF3u32) { mw = 4u32 } else if (rep == 0xF2u32) { mw = 8u32 }
+    }
+  }
+  if (form == 0u32) { return }
+  val m = xb(code, p, end)
+  if (m > 255u32) { return }
+  val n = xModrmOp(code, p, end, rex, 0u64, u)
+  if (n == 0u32) { return }
+  p = p + n.toU64()
+  val isReg = xmMod(m) == 3u32
+  val g = x64Loc(xmReg(rex, m))
+  val gm = x64Loc(xmRm(rex, m))
+  val x = 32u32 + xmReg(rex, m)
+  val xm = 32u32 + xmRm(rex, m)
+  if (form == 3u32 || form == 4u32 || form == 13u32 || form == 14u32 || form == 15u32 || form == 19u32) {
+    u.imm = xImm(code, p, end, 1u32) & 255u64
+    p = p + 1u64
+  }
+  if (p > end) { return }
+  // operands
+  var dst = x
+  var a = NOREG       // the register read besides the r/m operand
+  var src = xm        // the r/m operand as a register
+  var store = false
+  if (form == 1u32 || form == 4u32 || form == 17u32) { a = x }
+  else if (form == 5u32) { src = gm }
+  else if (form == 6u32 || form == 19u32) { dst = gm
+                                            src = x
+                                            store = true }
+  else if (form == 7u32 || form == 14u32) { dst = g }
+  else if (form == 8u32 || form == 18u32) { dst = NOREG
+                                            a = x }
+  else if (form == 10u32 || form == 12u32 || form == 16u32) { dst = xm
+                                                              src = x
+                                                              store = true }
+  else if (form == 13u32) {
+    if (!isReg) { return }
+    dst = xm
+  } else if (form == 15u32) { a = x
+                              src = gm }
+  if (dst == LOC_SP || src == LOC_SP) { return }
+  if (form == 16u32 && isReg) { return }
+  if (form == 8u32) { u.fw = FL_Z | FL_C | FL_P
+                      u.fz = FL_N | FL_V }
+  if (form == 18u32) { u.fw = FL_Z | FL_C
+                       u.fz = FL_N | FL_V }
+  if (isReg) {
+    // xorps / xorpd / pxor / pcmpeq of a register with itself: a constant
+    val same = src == a && ((op2 == 0x57u32) || op2 == 0xEFu32 || (op2 >= 0x74u32 && op2 <= 0x76u32))
+    u.cls = if ((form == 9u32 || form == 10u32) && mw == 16u32) { UC_MOV } else { UC_OP }
+    u.d0 = dst
+    if (!same) { u.u0 = src
+                 u.u1 = a }
+  } else {
+    u.cls = UC_MEM
+    u.mw = mw
+    if (store) { u.mk = MK_STORE
+                 u.u0 = src }
+    else if (a != NOREG) { u.mk = MK_LOADOP
+                           u.u0 = a
+                           u.d0 = dst }
+    else if (form == 9u32 || form == 11u32) { u.mk = MK_LOAD
+                                              u.d0 = dst }
+    else { u.mk = MK_LOADOP
+           u.d0 = dst }
+  }
+  u.len = (p - p0).truncU32()
+}
+
+// VEX.128 / LIG 66.0F38 fused multiply-add (registers): d <- f(d, vvvv, rm)
+fun rdVex(code: &Buf<U8>, p0: U64, end: U64, u: &mut Uop) {
+  val b1 = xb(code, p0, end)
+  val b2 = xb(code, p0 + 1u64, end)
+  val op = xb(code, p0 + 2u64, end)
+  val m = xb(code, p0 + 3u64, end)
+  if (b1 > 255u32 || b2 > 255u32 || op > 255u32 || m > 255u32) { return }
+  // map 0F38, prefix 66, 128-bit
+  if ((b1 & 31u32) != 2u32 || (b2 & 3u32) != 1u32 || (b2 & 4u32) != 0u32 || xmMod(m) != 3u32) { return }
+  if (op < 0x96u32 || op > 0xBFu32 || (op & 15u32) < 6u32) { return }
+  u.cls = UC_OP
+  val r = ((m >> 3u32) & 7u32) | (((~b1 >> 7u32) & 1u32) << 3u32)
+  val x = (m & 7u32) | (((~b1 >> 5u32) & 1u32) << 3u32)
+  u.d0 = 32u32 + r
+  u.u0 = 32u32 + r
+  u.u1 = 32u32 + ((~b2 >> 3u32) & 15u32)
+  u.u2 = 32u32 + x
+  u.len = 4u32
 }
 
 // decode the instruction of `arch` at code[off]
