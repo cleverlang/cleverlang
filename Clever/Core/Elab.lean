@@ -1202,6 +1202,8 @@ structure St where
   capMemo : Std.HashMap String (Option String) := {}
   /-- `tyFacts` by type, once every record and enum the type reaches is resolved. -/
   tyMemo : Std.HashMap Ty TyFacts := {}
+  /-- `heapRecE` by type, once every record and enum the type reaches is resolved. -/
+  heapRecMemo : Std.HashMap Ty Bool := {}
   /-- The types `peekTy?` found in the statement being elaborated, newest first. An operator or
   method looks at the type of its operand and then elaborates it: without this, the work
   doubles with every level of nesting. -/
@@ -1325,30 +1327,31 @@ def capWorld (n : String) : ElabM Bool := do
 capability class. It is as affine as a capability: never constructed, copied, stored or returned. -/
 partial def holdsCap? (n : String) : ElabM (Option String) := do
   if let some r := (← get).capMemo.get? n then return r
-  let r ← go [] n
+  let (r, _) ← (go n).run {}
   modify fun s => { s with capMemo := s.capMemo.insert n r }
   return r
 where
-  inTy (seen : List String) : Syntax.TypeExpr → ElabM (Option String)
+  -- the state: the types looked at so far, each once (one that held a capability ended the walk)
+  inTy : Syntax.TypeExpr → StateT (Std.HashSet String) ElabM (Option String)
     | .named _ c => do
       if (← capModelOf? c).isSome then return some c
-      go seen c
-    | .array _ e _ | .optional _ e => inTy seen e
-    | .app _ _ as | .tuple _ as => as.findSomeM? (inTy seen)
+      go c
+    | .array _ e _ | .optional _ e => inTy e
+    | .app _ _ as | .tuple _ as => as.findSomeM? (inTy)
     | _ => pure none
-  go (seen : List String) (n : String) : ElabM (Option String) := do
-    if seen.contains n then return none
-    let seen := n :: seen
+  go (n : String) : StateT (Std.HashSet String) ElabM (Option String) := do
+    if (← get).contains n then return none
+    modify (·.insert n)
     match ← findDecl? n with
     | some (.data d) =>
       if d.capModel.isSome then return none
       for f in d.fields do
-        if let some c ← inTy seen f.ty then return some c
+        if let some c ← inTy f.ty then return some c
       return none
     | some (.enum ed) =>
       for v in ed.variants do
         for f in v.fields do
-          if let some c ← inTy seen f.ty then return some c
+          if let some c ← inTy f.ty then return some c
       return none
     | _ => pure none
 
@@ -1965,27 +1968,31 @@ partial def tyHasEnum (env : RecordEnv) (t : Ty) (seen : List String := []) : Bo
   | .tuple ts => ts.any fun x => tyHasEnum env x seen
   | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => false
 
-/-- Does `t` contain a `Map` or `Set` anywhere? Exhaustive over `Core.Ty`. -/
-partial def tyHasMap (env : RecordEnv) (t : Ty) (seen : List String := []) : Bool :=
-  if (MapGen.info? t).isSome then true
-  else match t with
+/-- Does `t` contain a `Map` or `Set` anywhere? Exhaustive over `Core.Ty`. Each definition is
+opened once (its type arguments are looked at wherever it is used), so records that nest many
+times are not walked once per path. -/
+partial def tyHasMap (env : RecordEnv) (t : Ty) : Bool := Id.run do
+  let mut seen : Std.HashSet String := {}
+  let mut work := [t]
+  while let x :: xs := work do
+    work := xs
+    if (MapGen.info? x).isSome then return true
+    match x with
     | .record r =>
-      if seen.contains r then false
-      else match env.find? r with
-        | some d => d.fields.any fun f => tyHasMap env f.ty (r :: seen)
-        | none => false
+      unless seen.contains r do
+        seen := seen.insert r
+        if let some d := env.find? r then work := d.fields.map (·.ty) ++ work
     | .adt n as =>
-      if seen.contains n then false
-      else
-        let recHas := match RecordEnv.genericRecord? env t with
-          | some d => d.fields.any fun f => tyHasMap env f.ty (n :: seen)
-          | none => match RecordEnv.enumDef? env t with
-            | some d => d.variants.any fun v => v.fields.any fun f => tyHasMap env f.ty (n :: seen)
-            | none => false
-        recHas || as.any fun x => tyHasMap env x (n :: seen)
-    | .array e _ | .slice e | .buf e => tyHasMap env e seen
-    | .tuple ts => ts.any fun x => tyHasMap env x seen
-    | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => false
+      work := as ++ work
+      unless seen.contains n do
+        seen := seen.insert n
+        match (RecordEnv.genericRecord? env x).orElse fun _ => RecordEnv.enumDef? env x with
+        | some d => work := d.fields.map (·.ty) ++ d.variants.flatMap (·.fields.map (·.ty)) ++ work
+        | none => pure ()
+    | .array e _ | .slice e | .buf e => work := e :: work
+    | .tuple ts => work := ts ++ work
+    | .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr => pure ()
+  return false
 
 /-- The capability class a type is or contains (arrays, slices, tuples), if any. -/
 partial def capInTy? : Ty → ElabM (Option String)
@@ -2017,14 +2024,23 @@ partial def tyResolved (env : RecordEnv) (t : Ty) : Bool := Id.run do
         work := d.fields.map (·.ty) ++ d.variants.flatMap (·.fields.map (·.ty)) ++ work
   return true
 
-/-- The answers of `capInTy?`, `tyHasConc`, `tyHasFn` and `tyHasMap` for `t` (`St.tyMemo`). -/
-def tyFacts (t : Ty) : ElabM TyFacts := do
+/-- The answers of `capInTy?`, `tyHasConc`, `tyHasFn` and `tyHasMap` for `t` (`St.tyMemo`). A
+record's come from those of its fields, so each record is looked at once. -/
+partial def tyFacts (t : Ty) : ElabM TyFacts := do
   if t matches .bool | .uint _ | .sint _ | .float _ _ | .unit | .vec _ _ | .tvar _ | .str | .rawPtr then
     return {}
   if let some r := (← get).tyMemo.get? t then return r
   let cap ← capInTy? t
   let env : RecordEnv := (← get).datas
-  let r : TyFacts := { cap, conc := tyHasConc env 16 t, fn := tyHasFn env 16 t, map := tyHasMap env t }
+  let parts? : Option (List Ty) := match t with
+    | .record n => (env.find? n).map (·.fields.map (·.ty))
+    | .array e _ => some [e]
+    | _ => none
+  let r : TyFacts ← match parts? with
+    | some us =>
+      let fs ← us.mapM tyFacts
+      pure { cap, conc := tyHasConc env 1 t || fs.any (·.conc), fn := fs.any (·.fn), map := fs.any (·.map) }
+    | none => pure { cap, conc := tyHasConc env 16 t, fn := tyHasFn env 16 t, map := tyHasMap env t }
   if tyResolved env t then modify fun s => { s with tyMemo := s.tyMemo.insert t r }
   return r
 
@@ -2870,8 +2886,19 @@ partial def resolveTyAt (u : TyUse) (te : Syntax.TypeExpr) : ElabM (Ty × Labels
   pure (t, l)
 
 /-- A record holding a heap value, directly or in a nested record (SPEC-v3 §2.3): it moves
-like a heap value and dropping it drops each one. -/
+like a heap value and dropping it drops each one. The answer is kept per type
+(`St.heapRecMemo`): a record nested twice in each of n others would be walked 2^n times. -/
 partial def heapRecE (t : Ty) : ElabM Bool := do
+  unless t matches .record _ | .adt _ (_ :: _) | .array .. do return false
+  if let some r := (← get).heapRecMemo.get? t then return r
+  let r ← heapRecWalk t
+  let s ← get
+  -- (a type still being resolved is not in `datas`: its answer can change)
+  if tyResolved s.datas t then set { s with heapRecMemo := s.heapRecMemo.insert t r }
+  return r
+
+/-- `heapRecE`, without its memo. -/
+partial def heapRecWalk (t : Ty) : ElabM Bool := do
   match t with
   | .record n =>
     -- a locked object moves whatever its state holds: a copy would be a second object
@@ -7929,7 +7956,8 @@ partial def peekTy? (e : Syntax.Expr) : ElabM (Option Ty) := do
     | some ty => { pos, e, scopes := st.f.scopes, narrow := st.f.narrow, tsubst := st.tsubst,
                    tupleOk := st.f.tupleOk, ty } :: s.peekMemo
     | none => s.peekMemo
-  set { st with peekMemo := memo, capMemo := s.capMemo, tyMemo := s.tyMemo }
+  let st := { st with peekMemo := memo, capMemo := s.capMemo, tyMemo := s.tyMemo }
+  set { st with heapRecMemo := s.heapRecMemo }
   pure t
 
 /-- An element `e` (an index place of a `Buf` with elements of type `et`) read as a value:
@@ -7986,6 +8014,7 @@ partial def elabBufRead? (p : Pos) (recv : Syntax.Expr) (m : String) (args : Lis
   | "get" =>
     -- `{ val i = arg; if (i < b.len) Some(b[i]) else null }`
     let [i] := vals | throwAt p "`get` takes 1 argument: `b.get(i)`"
+    noLockedCopy p s!"an element of the buffer with `get(i)`" et
     let elt ← elemReadSyntax p et (.index p recv (I "get$i"))
     let body : Syntax.Expr := .block p [
       .valDecl p "get$i" (some (.named p "U64")) i,
@@ -10326,7 +10355,9 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
     let u64 : Syntax.TypeExpr := .named p "U64"
     -- a heap element is bound to a second reference, dropped after each iteration
     -- (SPEC-v3 §2.13; the loop cannot change `b`, so it reads the element in place)
-    let elt ← elemReadSyntax sp ((tyElem? l.ty).getD .unit) (.index sp src (.ident p idx))
+    let et := (tyElem? l.ty).getD .unit
+    noLockedCopy sp s!"the elements of `{n}` with `for ({x} in {n})`" et
+    let elt ← elemReadSyntax sp et (.index sp src (.ident p idx))
     let desugared : Syntax.Stmt := .forRange p idx (some u64) (.intLit p 0 (some .u64))
       (.field sp src "len") (.valDecl p x none elt :: body)
     let ss ← elabStmt desugared
@@ -10481,17 +10512,20 @@ partial def tyRecords : Ty → List String
 
 /-- Reject records that contain themselves (directly or through other records / arrays). -/
 partial def visitRecord (datas : List DataDef) (posOf : String → Pos) (path : List String)
-    (n : String) : ElabM Unit := do
+    (n : String) : StateT (Std.HashSet String) ElabM Unit := do
+  -- the state: the types known to reach no cycle
+  if (← get).contains n then return
   if path.contains n then
     let cyc := (path.reverse.dropWhile (· != n)) ++ [n]
     throwAt (posOf n) s!"record `{n}` contains itself ({" → ".intercalate cyc}); records must have finite size"
-  let some d := RecordEnv.find? datas n | pure ()
+  let some d := RecordEnv.find? datas n | return
   -- a boxed field (SPEC-v3 §1.7 D4) is a pointer to a cell: it does not hold its type inline
   for f in d.fields ++ d.variants.flatMap (·.fields.filter (!·.boxed)) do
     for r in tyRecords f.ty do visitRecord datas posOf (n :: path) r
+  modify (·.insert n)
 
 def checkRecordCycles (datas : List DataDef) (posOf : String → Pos) : ElabM Unit := do
-  for d in datas do visitRecord datas posOf [] d.name
+  discard <| (datas.forM fun d => visitRecord datas posOf [] d.name).run {}
 
 def reservedNames : List String :=
   ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128", "Unit", "Array",
