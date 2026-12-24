@@ -2434,7 +2434,16 @@ structure RLaw where
   name : String
   params : List (String × RTy)
   law : Clever.Kernel.Rec.Law
+  /-- An `ensures` clause's call `f(x̄)` (`ensuresM`): `law` is total, it claims that the call
+  evaluates too wherever the clause reads `result`. -/
+  call? : Option Tm := none
   deriving Inhabited
+
+/-- What a proof of the partial contract, "if the call does not trap, the clause holds" (the word
+kernel's `ensuresLaw`), says in this kernel: `law` under the hypothesis that the call evaluates.
+Whoever uses it as a lemma shows that first. -/
+def RLaw.partialLaw (r : RLaw) : Clever.Kernel.Rec.Law :=
+  { r.law with hyps := r.law.hyps ++ (r.call?.map Tm.defined).toList }
 
 def sigOf (st : St) : Sig :=
   { datas := st.datas.toList.map (·.2), fns := st.fns.toList.map (·.2) }
@@ -2486,12 +2495,14 @@ def ensuresM (p : Program) (fname : String) (k : Nat) : M RLaw := do
   let r ← call recFuel { prog := p } fname args
   let effs := (← get).eff
   modify fun s => { s with eff := #[] }
-  bindVar "result" ⟨seqs effs.toList r.tm, r.ty⟩
+  let callT := seqs effs.toList r.tm
+  bindVar "result" ⟨callT, r.ty⟩
   let v ← expr recFuel { prog := p } e.claim
   let claim := seqs (← get).eff.toList (← asBool v)
   checkSize claim
   modify fun s => { s with env := saved.env, eff := saved.eff }
-  pure { name := ensuresName fname k, params := ps, law := { tys := ps.map (·.2), hyps, claim } }
+  pure { name := ensuresName fname k, params := ps, law := { tys := ps.map (·.2), hyps, claim }
+         call? := some callT }
 
 /-- Translate laws into one signature. A law outside the fragment gets its refusal; the
 others are unaffected. -/
