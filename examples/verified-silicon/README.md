@@ -1,0 +1,78 @@
+# Verified to silicon: SHA-256
+
+One file of CleverLang, [`sha256.clvr`](sha256.clvr), holds a SHA-256 kernel, FIPS 180-4 as a
+specification, the proofs that they agree, and a command line. [`verify.sh`](verify.sh) takes it to
+native executables without LLVM and checks each stage, down to the bytes of the file on disk.
+
+```sh
+examples/verified-silicon/verify.sh      # about 75 s; exits nonzero if any step fails
+```
+
+It needs a built `clever`, the Lean 4.34.0 toolchain, LLVM (only to build the tools), Python 3 and,
+for the two Linux executables on a Mac, Docker. Without Docker it prints `NOT RUN` for those.
+
+| Step | What runs | What it establishes |
+|---|---|---|
+| 1 | `clever check`, `clever checks --fn` | no `unsafe` or `extern`; 0 trap sites in `compress`, `pad`, `sha256` (all `@noabort(strict)`) |
+| 2 | `clever prove` from an empty cache, `clever prove --verify` | 10 laws; the committed manifest is reproduced and is of this source |
+| 3 | `CLEVER_TV=strict` (`Clever/Flow/Validate.lean`) | the optimized Flow of every function in the build passed translation validation |
+| 4 | `clever c --natir --exe`, then [`audit/`](audit/main.clvr) | machine code from `clever-nat`; Weave Stage 2 and CPC2 accept every function, the runtime's included |
+| 5 | [`kat.py`](kat.py), `sha256 bench` | NIST CAVP and FIPS known answers; throughput |
+
+## Receipt
+
+Apple M5 Max, macOS 27.4, 2026-12-25, on a shared machine (load average 13 to 20).
+
+| | darwin-arm64 | linux-arm64 | linux-x86_64 |
+|---|---:|---:|---:|
+| executable | 49,415 B | 33,280 B | 49,664 B |
+| Weave Stage 2, functions accepted | 58 / 58 | 58 / 58 | 58 / 58 |
+| Weave Stage 2, time | 2.311 ms | 2.235 ms | 2.662 ms |
+| CPC2, code bytes checked | 26,560 | 26,160 | 42,289 |
+| CPC2, receipt | 534 B | 527 B | 1,125 B |
+| CPC2, time (cold, best of 9) | 0.063 ms | 0.061 ms | 0.170 ms |
+| damaged code rejected (bit flips + frame restores) | 64 + 48, all | 64 + 49, all | 64 + 70, all |
+| known answers | 489 / 489 | 489 / 489 (Docker) | 489 / 489 (Docker) |
+
+- **Known answers:** FIPS examples 3, CAVP ShortMsg 65, LongMsg 64, Monte Carlo 100, and 257 messages
+  of 0 to 256 bytes against Python's `hashlib`.
+- **Throughput:** 544 MB/s on darwin-arm64 (256 MiB in 493 ms, one core, best of 5). This is the scalar
+  kernel, without the SHA-2 instructions. An earlier run under more load gave 389 MB/s.
+- **Time:** 76 s in all. The two proof runs take 66 s each, side by side.
+
+## What is proven
+
+- `compress_spec`: the shipped compression function (16-word window, renamed variables) equals the one
+  printed in FIPS 180-4 section 6.2.2, for every state and block.
+- `sha256_spec`: `sha256` returns, without a trap, the digest that the same function built on the
+  specification's compression returns, for every message and any initial contents of its work space.
+- Seven bit-vector laws (Ch, Maj, the four sigmas, the message schedule), by the Clever kernel, and the
+  `ensures` clause of `round`, by Lean. No `sorry`; the axioms are Lean's three standard ones and,
+  for the laws that use it, the kernel's result for `schedule_spec`.
+
+## What is not
+
+- **Padding and block splitting** are shared by both sides of `sha256_spec`. They are tested by the
+  vectors, not proven against the standard. `msg.len *% 8` is exact below 2^61 bytes.
+- **The steps are separate checks, not one theorem.** Laws are about the Lean model of the source.
+  Translation validation covers the Flow optimizer. Weave Stage 2 and CPC2 check the final code's
+  decoding, control flow, stack discipline, register definedness and calls; they do not prove that it
+  computes SHA-256. NatIR emission and `clever-nat`'s optimizer and instruction selection are covered
+  by the known answers only.
+- **The `_start` stub** of the Linux executables (20 and 32 bytes) is outside both checkers.
+- **The command line** (`main`, hex parsing) can trap, and nothing is proven about it. Its machine code
+  is checked like the rest.
+- **Constant time** is not claimed. `lib/crypto` has the `Secret` version of this kernel.
+- **Trusted tools:** `clever-nat` and the auditor are themselves built with LLVM. The demo executables
+  are not: `verify.sh` builds them with only `sh` and `chmod` on `PATH`.
+
+## How the audit binds to the file
+
+An image holds no function table, so `audit/` links the kept `.natir` again in its own process, requires
+the result to be byte-identical to the executable on disk, and so learns the function boundaries and
+call relocations. The checkers then run on those bytes. Any changed byte in the executable fails
+the comparison.
+
+`sha256` takes its work space from the caller. A first version kept the state and the padding block
+in stack arrays, and Weave Stage 2 rejected it: it does not follow stack memory written through a
+pointer. The checker was left as it is and the code was changed.
