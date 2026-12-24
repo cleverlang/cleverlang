@@ -5,6 +5,8 @@ const interrupted: U64 = 0xfffffffffffffffc
 const missing: U64 = 0xfffffffffffffffe
 const wouldBlock: U64 = 0xfffffffffffffff5
 const connectionAborted: U64 = 0xffffffffffffff99
+// Darwin's ENAMETOOLONG (63): one call takes a path of at most 1023 bytes there.
+const pathTooLong: U64 = 0xffffffffffffffc1
 
 unsafe fun closeFd(fd: U64): U64 = k3(nr(57, 3), fd, 0, 0)
 unsafe fun openAt(fd: U64, path: RawPtr, flags: U64): U64 = makeAt(fd, path, flags, 438)
@@ -100,18 +102,27 @@ unsafe partial fun viewFd(fs: RawPtr): U64 {
   handleFd(h, 5, 5)
 }
 
+// A component and its NUL. APFS allows 255 characters, up to 765 bytes in UTF-8, and vfat
+// the same: the file system decides what is too long, as in the C runtime (sysio_name).
+// Names go to tls(25600) and tls(26624), after the entry cache of scan.clvr.
+const nameRoom: U64 = 1024
+
+// Counts the directory changes of this program: a cached listing (scan.clvr) of an older
+// count is stale, also where the file system's timestamps are too coarse to show it.
+unsafe fun dirChanges(): RawPtr = offset(sysabi_process(), 112)
+unsafe fun dirChanged() { sysabi_fetchAdd(dirChanges(), 1, acqRel) }
+
 // Validate each component before any syscall. No embedded zero, empty,
 // absolute, dot or parent component may reach openat.
 unsafe fun pathCopy(p: RawPtr, n: U64, single: Bool, dst: RawPtr): Bool {
-  // A single component goes to a buffer of 256 bytes.
-  if (n == 0 || n >= (if (single) 256u64 else 4096u64)) { return false }
+  if (n == 0 || n >= (if (single) nameRoom else 4096u64)) { return false }
   var start = 0u64
   for (i in 0u64 until n +% 1) {
     val b = if (i == n) 47u64 else byteAt(p, i)
     if (b == 0) { return false }
     if (b == 47) {
       val len = i -% start
-      if (len == 0 || len > 255 || (single && i != n)) { return false }
+      if (len == 0 || len >= nameRoom || (single && i != n)) { return false }
       if (byteAt(p, start) == 46 && (len == 1 || (len == 2 && byteAt(
         p,
         start +% 1
@@ -135,8 +146,8 @@ unsafe fun confinedMake(fd: U64, p: RawPtr, n: U64, flags: U64, perm: U64): U64 
   // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
   putWord(how, open_how_resolve, 14)
   val r = kernel(437, fd, addr(path), addr(how), open_how_size, 0, 0)
-  if (r != 0xffffffffffffffda && r != sysFail) { return r }
-  // Old kernels and seccomp filters: keep a directory fd for each step.
+  if (r != 0xffffffffffffffda && r != sysFail && r != pathTooLong) { return r }
+  // Old kernels, seccomp filters and long paths: keep a directory fd for each step.
   var base = fd
   var start = 0u64
   for (i in 0u64 until n +% 1) {
@@ -170,6 +181,7 @@ unsafe partial fun clever_fs_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64
   val flags = if (mode == 0) 0u64 else if (mode == 1) 65u64 else if (mode == 2) 1089u64 else 66u64
   val fd = confined(viewFd(fs), p, n, noFollow() | flags | 2048)
   if (failed(fd)) { return 0 }
+  if (mode != 0) { dirChanged() }
   if (!statFd(fd) || statKind() != 1) { closeFd(fd); return 0 }
   publishFile(fd, mode, wordAt(fs, 0))
 }
@@ -180,6 +192,7 @@ unsafe partial fun clever_fs_create(fs: RawPtr, p: RawPtr, n: U64, perm: U64): U
   // O_RDWR | O_CREAT | O_EXCL | O_NONBLOCK: a new file is a regular one.
   val fd = confinedMake(viewFd(fs), p, n, noFollow() | 2242, perm)
   if (failed(fd)) { return 0 }
+  dirChanged()
   if (!statFd(fd)) { closeFd(fd); return 0 }
   publishFile(fd, 3, wordAt(fs, 0))
 }
@@ -249,7 +262,7 @@ unsafe partial fun metadata(fs: RawPtr, p: RawPtr, n: U64, op: U64): U64 {
   var base = viewFd(fs)
   var path = p
   var len = n
-  val name = tls(24832)
+  val name = tls(25600)
   val target = tls(8192)
   for (depth in 0u64 until 17u64) {
     val fd = if (op >= 2 && n == 1 && byteAt(p, 0) == 46) openDir(fs, p, n)
@@ -351,7 +364,7 @@ unsafe partial fun clever_fs_stat(fs: RawPtr, p: RawPtr, n: U64, dst: RawPtr, ca
 }
 unsafe partial fun clever_fs_read_link(fs: RawPtr, p: RawPtr, n: U64, dst: RawPtr, cap: U64): U64 {
   advance(fs, 16, 1)
-  val name = tls(24832)
+  val name = tls(25600)
   val fd = parentAt(viewFd(fs), p, n, name)
   if (failed(fd)) { return sysFail }
   val k = kernel(nr(78, 267), fd, addr(name), addr(tls(8192)), 4096, 0, 0)
@@ -389,7 +402,7 @@ unsafe partial fun modeAt(fd: U64, name: RawPtr, perm: U64): U64 {
 unsafe partial fun clever_fs_set_mode(fs: RawPtr, p: RawPtr, n: U64, perm: U64): U64 {
   advance(fs, 16, 1)
   if (wordAt(fs, 8) != 0 || perm > 4095) { return sysFail }
-  val name = tls(24832)
+  val name = tls(25600)
   val fd = parentAt(viewFd(fs), p, n, name)
   if (failed(fd)) { return sysFail }
   var r = sysFail
@@ -399,7 +412,7 @@ unsafe partial fun clever_fs_set_mode(fs: RawPtr, p: RawPtr, n: U64, perm: U64):
 }
 unsafe partial fun clever_fs_links(fs: RawPtr, p: RawPtr, n: U64): U64 {
   advance(fs, 16, 1)
-  val name = tls(24832)
+  val name = tls(25600)
   val fd = parentAt(viewFd(fs), p, n, name)
   if (failed(fd)) { return sysFail }
   val r = statAt(fd, name, 256)
@@ -409,7 +422,7 @@ unsafe partial fun clever_fs_links(fs: RawPtr, p: RawPtr, n: U64): U64 {
 unsafe partial fun clever_fs_copy_owner(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr, m: U64): U64 {
   advance(fs, 16, 1)
   if (wordAt(fs, 8) != 0) { return sysFail }
-  val name = tls(24832)
+  val name = tls(25600)
   val st = tls(1024)
   val src = parentAt(viewFd(fs), p, n, name)
   if (failed(src)) { return sysFail }
@@ -437,7 +450,7 @@ unsafe partial fun clever_fs_copy_owner(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr
 unsafe partial fun mutate(fs: RawPtr, p: RawPtr, n: U64, create: Bool): U64 {
   advance(fs, 16, 1)
   if (wordAt(fs, 8) != 0) { return sysFail }
-  val name = tls(24832)
+  val name = tls(25600)
   val fd = parentAt(viewFd(fs), p, n, name)
   if (failed(fd)) { return sysFail }
   var r = sysFail
@@ -446,7 +459,9 @@ unsafe partial fun mutate(fs: RawPtr, p: RawPtr, n: U64, create: Bool): U64 {
     r = k3(nr(35, 263), fd, addr(name), if (statKind() == 2) 512u64 else 0u64)
   }
   closeFd(fd)
-  if (r == 0) 0u64 else sysFail
+  if (r != 0) { return sysFail }
+  dirChanged()
+  0
 }
 unsafe partial fun clever_fs_mkdir(fs: RawPtr, p: RawPtr, n: U64): U64 = mutate(fs, p, n, true)
 unsafe partial fun clever_fs_remove(fs: RawPtr, p: RawPtr, n: U64): U64 = mutate(fs, p, n, false)
@@ -459,7 +474,9 @@ unsafe partial fun clever_fs_scan_unlink(fs: RawPtr, h: U64, p: RawPtr, n: U64, 
     true,
     tls(4096)
   )) { return sysFail }
-  if (k3(nr(35, 263), fd, addr(tls(4096)), dir *% 512) == 0) 0u64 else sysFail
+  if (k3(nr(35, 263), fd, addr(tls(4096)), dir *% 512) != 0) { return sysFail }
+  dirChanged()
+  0
 }
 unsafe partial fun moveFile(
   fs: RawPtr,
@@ -473,8 +490,8 @@ unsafe partial fun moveFile(
   advance(fs, 16, 1)
   if (exclusive) { advance(to, 16, 1) }
   if (wordAt(fs, 8) != 0 || wordAt(to, 8) != 0) { return sysFail }
-  val a = tls(24832)
-  val b = tls(25088)
+  val a = tls(25600)
+  val b = tls(26624)
   if (exclusive && !pathCopy(q, m, true, b)) { return sysFail }
   val fd = parentAt(viewFd(fs), p, n, a)
   if (failed(fd)) { return sysFail }
@@ -490,7 +507,9 @@ unsafe partial fun moveFile(
   closeFd(fd)
   if (exclusive && r == 0xffffffffffffffef) { return sysAgain }
   if (exclusive && r == 0xffffffffffffffee) { return sysFail -% 2 }
-  if (r == 0) 0u64 else sysFail
+  if (r != 0) { return sysFail }
+  dirChanged()
+  0
 }
 unsafe partial fun clever_fs_rename(fs: RawPtr, p: RawPtr, n: U64, q: RawPtr, m: U64): U64 =
   moveFile(fs, p, n, fs, q, m, false)
