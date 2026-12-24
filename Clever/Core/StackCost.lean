@@ -178,7 +178,12 @@ partial def stmtsTemps (env : RecordEnv) (lp : Bool) (ss : List Stmt) : Temps :=
     | .let _ _ _ _ e | .letTuple _ _ e => temps env lp e true
     | .ret _ e => temps env lp e
     | .expr _ e => operand env lp e
-    | .assign _ p v => (placeTemps env lp p).or (temps env lp v)
+    | .assign _ p v =>
+      -- a new array or record is made in memory of its own, then copied to `p`
+      -- (`Lower.assign`); one with heap values always is, as it moves
+      let t := if v.ty.isAggregate && (env.holdsHeap v.ty || !isRead v)
+        then hold lp (slot env v.ty) (temps env lp v true) else temps env lp v
+      (placeTemps env lp p).or t
     | .forRange _ _ _ lo hi b =>
       ((temps env lp lo).or (temps env lp hi)).or (stmtsTemps env true b)
     | .forChunks _ _ _ srcs b =>
@@ -186,6 +191,15 @@ partial def stmtsTemps (env : RecordEnv) (lp : Bool) (ss : List Stmt) : Temps :=
     | .while _ c m b =>
       ((temps env true c).or ((m.map (temps env true ·)).getD {})).or (stmtsTemps env true b)
     | .brk _ => {})) {}
+where
+  /-- Copied from where it is (`Lower.isPlaceRead`). -/
+  isRead : Expr → Bool
+    | .var .. | .const .. => true
+    | .field _ a _ _ _ => isRead a
+    | .index _ _ a i _ => isRead a && foldExpr (fun ok x => ok && match x with
+      | .call .. | .block .. | .cases .. | .sliceOp .. => false
+      | _ => true) true i
+    | _ => false
 end
 
 /-- The bytes of the arrays and records among the by-value parameters and bindings of `f`, with

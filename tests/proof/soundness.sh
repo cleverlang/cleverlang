@@ -50,6 +50,12 @@ else
   echo "FAIL [partial_ensures]:"; cat "$OUT/partial_ensures.out"; bad=1
 fi
 
+# 2a'. The expressions of a proof script are elaborated in helper laws added to the source: text that
+#     is more than one expression is refused, and what the added text declares changes no law
+expect_reject "script_expr_injection" "tests/proof/err_script_expr_injection.clvr" "FAILED +absurd "
+expect_reject "script_expr_injection_bounds" "tests/proof/err_script_expr_injection_bounds.clvr" "FAILED +pick\.ensures\.0 "
+expect_reject "script_params_injection" "tests/proof/err_script_params_injection.clvr" "FAILED +absurd "
+
 # 2b. Proof text that switches the kernel's check off: by syntax (refused as text), and by a
 #     metaprogram that never writes `set_option` (caught by the audit's kernel replay)
 expect_reject "skip_kernel_tc" "tests/proof/err_skip_kernel_tc.clvr" "sets a .debug\.\*. option"

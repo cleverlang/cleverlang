@@ -1578,11 +1578,16 @@ result is received as the byte it is (`importResults`), since a C `bool` that is
 def boolResultBytes (f : Core.Func) : Bool :=
   f.isExtern && !isRuntimeExtern f && f.ret.components.any (·.isBool)
 
+/-- `f$taskK$spawn` (`Elab`): starts a task, and `Flow.Coro` replaces its calls. The task is code of
+this program, so what it writes through a `&mut` capture crosses no host boundary. -/
+def isSpawnExtern (f : Core.Func) : Bool :=
+  f.isExtern && f.isSuspend && f.name.endsWith "$spawn"
+
 /-- Does `extern fun f` need a `$checked` wrapper to validate its return value or `&mut`
 out-parameters (e.g. `Bool`, `(Bool, U8)`, `Record(Bool)`, `Buf<Bool>`, `String`, `&mut Bool`,
 `&mut String`, issues #77, #79)? -/
 def externNeedsCheck (env : RecordEnv) (f : Core.Func) : Bool :=
-  f.isExtern && !f.name.startsWith "clv$" &&
+  f.isExtern && !f.name.startsWith "clv$" && !isSpawnExtern f &&
   (boolResultBytes f ||
    ((f.ret.isAggregate || f.ret.isHeap) && externTypeNeedsCheck env (hostRetTy f)) ||
    f.params.zipIdx.any fun (q, i) => q.mode == .refMut && externTypeNeedsCheck env (hostParamTy f i q))
@@ -3095,7 +3100,7 @@ partial def callE (t : Ty) (callee : String) (args : List Core.CallArg) (dst : O
   -- argument, a value moved into a task at its spawn) is made unique first, so no block is
   -- referenced from two tasks
   let crossing := callee.startsWith "clv$chsend$" || callee.startsWith "clv$send$" ||
-    (f.isExtern && f.isSuspend && callee.endsWith "$spawn")
+    isSpawnExtern f
   -- an actor's state (§10.11): each heap field made unique as the state moves in
   if callee.startsWith "clv$start$" && f.isExtern then
     if let ([q], [o]) := (f.params, ops) then

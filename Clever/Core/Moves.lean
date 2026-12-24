@@ -604,7 +604,10 @@ partial def expr (p : Pos) : Expr → MM Unit
         useField p n f
         return
     recv p a
-  | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => expr p a
+  | .unary _ _ a | .cast _ _ a => expr p a
+  | .arrayRepeat _ a n => do
+    if n > 1 then lockedCopy p "the value of `[x; N]` into each element" a.ty
+    expr p a
   | .binary _ q op a b => do
     expr (pick q p) a
     let decided := (← get).cur

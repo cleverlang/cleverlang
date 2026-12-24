@@ -16,6 +16,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **No lock inside a lock:** a member of a locked class that takes a record or enum holding a `Locked<_>` or `Atomic<_>` is refused; it could hang.
 - **`--release` refused valid programs** in which a loop writes a variable only in a branch on a constant (`if (DEBUG) { .. }`).
 - **`clever prove` accepted false laws** when proof text changed what a law states: by an instance declared in an `exists by` proof, or by replacing the compiled model. The audit now compares the kind, type and value of every constant of the model with the compiler's own; `prove`, `--verify`, `trust --verify` and `gate` refuse a difference.
+- **`clever prove` accepted false laws** when an expression in a proof script (`cases e`, `use L(e)`) closed the law it is elaborated in and declared functions of its own. Each must be one expression, and laws are proven about the program as written, whatever the added text declares.
+- **`[x; N]` copied a locked object** when `x` is or holds a `Locked<A>` (two objects from one, use after free). It is refused.
+- **A task that changes a captured `Bool`, enum or `String`**, or a value that holds one, passed `clever check` and then failed to run or build (`call of unknown import`).
+- **`--check-stack` and `@limits(stack = ..)` count the memory of an array or record assigned to a variable** (`p = P(..)`, `a = [..]`). A program close to its limit may now be refused, or trap at a smaller depth.
 - **`clv_reset()` on wasm (`--trap=return`)** let the heap reuse pages the host had obtained with `memory.grow`. The heap now restarts after them.
 - **`clever gate` names a method with its type** in the `declassify` inventory (`A.open`, `Op.open<A>`), and names generic functions, so a `declassify` moved to another type's method fails. Expectation files that list methods or generic functions need `--write-declassify` after a review.
 - **`clever promote` failed on valid scripts** that use `io`: it edited the script at positions of the prelude. It also writes the `f64` suffix of a float literal that had none.
