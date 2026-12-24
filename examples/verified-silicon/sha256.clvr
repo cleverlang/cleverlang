@@ -1,0 +1,669 @@
+// SHA-256 (FIPS 180-4): production kernel, specification, proofs and command line in one file.
+//
+//   sha256 lines            stdin: one hex message per line; stdout: one hex digest per line
+//   sha256 monte SEEDHEX    the NIST CAVP Monte Carlo test: 100 checkpoints of 1000 hashes
+//   sha256 bench MIB        hash MIB mebibytes in memory, print the digest and nanoseconds
+//   sha256                  the digest of stdin
+//
+// The constants, `specCompress`, `compress` and their laws are those of lib/crypto/src/hash/sha256.clvr
+// (the portable path, without its `Secret` types). No `unsafe`, no foreign function. README.md says
+// what is proven and what is tested; verify.sh checks all of it.
+
+// First 32 bits of the fractional parts of the cube roots of the first 64 primes (§4.2.2).
+const K: Array<U32, 64> = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+// First 32 bits of the fractional parts of the square roots of the first 8 primes (§5.3.3).
+const IV: Array<U32, 8> = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+]
+
+// ---- FIPS 180-4, as printed ----------------------------------------------------------
+
+// §3.2: ROTR^n(x) = (x >> n) | (x << (w - n)), written out for each n the standard uses.
+fun specCh(x: U32, y: U32, z: U32): U32 = (x & y) ^ (~x & z)                 // (4.2)
+fun specMaj(x: U32, y: U32, z: U32): U32 =
+  (x & y) ^ (x & z) ^ (y & z)                                                                                        // (4.3)
+fun specBigSigma0(x: U32): U32 =                                             // (4.4)
+  ((x >> 2) | (x << 30)) ^ ((x >> 13) | (x << 19)) ^ ((x >> 22) | (x << 10))
+fun specBigSigma1(x: U32): U32 =                                             // (4.5)
+  ((x >> 6) | (x << 26)) ^ ((x >> 11) | (x << 21)) ^ ((x >> 25) | (x << 7))
+fun specSmallSigma0(x: U32): U32 =                                           // (4.6)
+  ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3)
+fun specSmallSigma1(x: U32): U32 =                                           // (4.7)
+  ((x >> 17) | (x << 15)) ^ ((x >> 19) | (x << 13)) ^ (x >> 10)
+
+// §6.2.2 step 3: T1 and T2 of one round, from the working variables and K[t] + W[t].
+fun specT1(e: U32, f: U32, g: U32, h: U32,
+  kw: U32): U32 =
+  h +% specBigSigma1(e) +% specCh(e, f, g) +% kw
+fun specT2(a: U32, b: U32, c: U32): U32 =
+  specBigSigma0(a) +% specMaj(a, b, c)
+
+// §6.2.2 step 1, t >= 16: W[t] = σ1(W[t-2]) + W[t-7] + σ0(W[t-15]) + W[t-16].
+fun specSchedule(w2: U32, w7: U32, w15: U32,
+  w16: U32): U32 =
+  specSmallSigma1(w2) +% w7 +% specSmallSigma0(w15) +% w16
+
+// §6.2.2: one block. `st` is H(i-1) on entry and H(i) on return.
+fun specCompress(st: &mut Array<U32, 8>, blk: &Array<U8, 64>) {
+  var w: Array<U32, 64> = [0; 64]
+  for (t in 0u64 until 16) { w[t] = blk.loadBe32(4 * t) }
+  for (t in 16u64 until 64) {
+    w[t] = specSchedule(w[t - 2], w[t - 7], w[t - 15], w[t - 16])
+  }
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]
+  var e = st[4]
+  var f = st[5]
+  var g = st[6]
+  var h = st[7]
+  for (t in 0u64 until 64) {
+    val t1 = specT1(e, f, g, h, K[t] +% w[t])
+    val t2 = specT2(a, b, c)
+    h = g
+    g = f
+    f = e
+    e = d +% t1
+    d = c
+    c = b
+    b = a
+    a = t1 +% t2
+  }
+  st[0] = st[0] +% a
+  st[1] = st[1] +% b
+  st[2] = st[2] +% c
+  st[3] = st[3] +% d
+  st[4] = st[4] +% e
+  st[5] = st[5] +% f
+  st[6] = st[6] +% g
+  st[7] = st[7] +% h
+}
+
+// ---- the implementation that ships ---------------------------------------------------
+
+inline fun ch(x: U32, y: U32, z: U32): U32 =
+  z ^ (x & (y ^ z))
+inline fun maj(x: U32, y: U32, z: U32): U32 =
+  (x & y) | (z & (x | y))
+inline fun bigSigma0(x: U32): U32 = rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22)
+inline fun bigSigma1(x: U32): U32 = rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25)
+inline fun smallSigma0(x: U32): U32 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
+inline fun smallSigma1(x: U32): U32 = rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
+
+// One round with the working variables left in place: only two of the eight change.
+// Returns (d + T1, T1 + T2), the values the standard assigns to e and a; the caller
+// renames instead of shifting the other six.
+inline fun round(
+  a: U32,
+  b: U32,
+  c: U32,
+  d: U32,
+  e: U32,
+  f: U32,
+  g: U32,
+  h: U32,
+  kw: U32
+): (U32, U32)
+  ensures result.0 == d +% specT1(e, f, g, h, kw) &&
+  result.1 == specT1(e, f, g, h, kw) +% specT2(a, b, c)
+    proof by lean:
+      intro a b c d e f g h kw
+      -- the laws ch_spec .. bigSigma1_spec are checked by the Clever kernel (`proof by bv`);
+      -- this Lean proof re-proves the facts it uses, so it does not depend on them
+      have hc : ∀ x y z, ch x y z = specCh x y z := by
+        intro x y z
+        unfold ch specCh
+        apply UInt32.eq_of_toBitVec_eq
+        apply BitVec.eq_of_getLsbD_eq
+        intro i hi
+        simp [hi]
+        generalize x.toBitVec[i] = p
+        generalize y.toBitVec[i] = q
+        generalize z.toBitVec[i] = r
+        cases p <;> cases q <;> cases r <;> rfl
+      have hm : ∀ x y z, maj x y z = specMaj x y z := by
+        intro x y z
+        unfold maj specMaj
+        apply UInt32.eq_of_toBitVec_eq
+        apply BitVec.eq_of_getLsbD_eq
+        intro i hi
+        simp [hi]
+        generalize x.toBitVec[i] = p
+        generalize y.toBitVec[i] = q
+        generalize z.toBitVec[i] = r
+        cases p <;> cases q <;> cases r <;> rfl
+      have s0 : ∀ x, bigSigma0 x = specBigSigma0 x := fun _ => rfl
+      have s1 : ∀ x, bigSigma1 x = specBigSigma1 x := fun _ => rfl
+      have e1 : (round a b c d e f g h kw).1 = d + specT1 e f g h kw := by
+        unfold round specT1
+        simp only [hc, s1]
+      have e2 : (round a b c d e f g h kw).2 = specT1 e f g h kw + specT2 a b c := by
+        unfold round specT1 specT2
+        simp only [hc, hm, s0, s1]
+      simp [e1, e2]
+{
+  val t1 = h +% bigSigma1(e) +% ch(e, f, g) +% kw
+  val t2 = bigSigma0(a) +% maj(a, b, c)
+  (d +% t1, t1 +% t2)
+}
+
+// The schedule word for round t >= 16 from the 16-word window.
+inline fun schedule(w2: U32, w7: U32, w15: U32,
+  w16: U32): U32 =
+  w16 +% smallSigma0(w15) +% w7 +% smallSigma1(w2)
+
+@noabort(strict)
+fun compress(st: &mut Array<U32, 8>, blk: &Array<U8, 64>) {
+  var w: Array<U32, 16> = [0; 16]
+  for (t in 0u64 until 16) { w[t] = blk.loadBe32(4 * t) }
+  var a = st[0]
+  var b = st[1]
+  var c = st[2]
+  var d = st[3]
+  var e = st[4]
+  var f = st[5]
+  var g = st[6]
+  var h = st[7]
+  // Eight rounds per pass; after eight renamings the variables are back in place.
+  for (i in 0u64 until 8) {
+    val t = 8 * i
+    if (i >= 2) {
+      // W[t .. t+7] replace W[t-16 .. t-9] in the window (index mod 16).
+      for (j in 0u64 until 8) {
+        val s = t + j
+        w[s & 15] = schedule(w[(s + 14) & 15], w[(s + 9) & 15], w[(s + 1) & 15], w[s & 15])
+      }
+    }
+    val (d1, h1) = round(a, b, c, d, e, f, g, h, K[t] +% w[t & 15])
+    val (c1, g1) = round(h1, a, b, c, d1, e, f, g, K[t + 1] +% w[(t + 1) & 15])
+    val (b1, f1) = round(g1, h1, a, b, c1, d1, e, f, K[t + 2] +% w[(t + 2) & 15])
+    val (a1, e1) = round(f1, g1, h1, a, b1, c1, d1, e, K[t + 3] +% w[(t + 3) & 15])
+    val (h2, d2) = round(e1, f1, g1, h1, a1, b1, c1, d1, K[t + 4] +% w[(t + 4) & 15])
+    val (g2, c2) = round(d2, e1, f1, g1, h2, a1, b1, c1, K[t + 5] +% w[(t + 5) & 15])
+    val (f2, b2) = round(c2, d2, e1, f1, g2, h2, a1, b1, K[t + 6] +% w[(t + 6) & 15])
+    val (e2, a2) = round(b2, c2, d2, e1, f2, g2, h2, a1, K[t + 7] +% w[(t + 7) & 15])
+    a = a2
+    b = b2
+    c = c2
+    d = d2
+    e = e2
+    f = f2
+    g = g2
+    h = h2
+  }
+  st[0] = st[0] +% a
+  st[1] = st[1] +% b
+  st[2] = st[2] +% c
+  st[3] = st[3] +% d
+  st[4] = st[4] +% e
+  st[5] = st[5] +% f
+  st[6] = st[6] +% g
+  st[7] = st[7] +% h
+}
+
+// ---- whole messages (@noabort(strict): no trap site for any message) ------------------
+
+// Padding (FIPS 180-4 section 5.1.1). `tail` holds the last n < 64 message bytes and `total` is the
+// message length in bytes. Writes the last one or two blocks to `last` (zero on entry); true if two.
+@noabort(strict)
+fun pad(last: &mut Array<U8, 128>, msg: &Bytes): Bool {
+  val n = msg.len % 64
+  last.sub(0, n).copyFrom(msg.sub(msg.len - n, n))
+  last[n] = 0x80
+  val bits = msg.len *% 8                    // exact below 2^61 bytes, more than any address space holds
+  if (n < 56) {
+    last.storeBe64(56, bits)
+    false
+  } else {
+    last.storeBe64(120, bits)
+    true
+  }
+}
+
+// out = SHA-256(msg). `st` and `last` are work space: any contents on entry. The caller owns it, so
+// this function has no stack array and every stack access of its machine code is a register save
+// that the replay checker follows.
+@noabort(strict)
+export fun sha256(out: &mut Array<U8, 32>, st: &mut Array<U32, 8>, last: &mut Array<U8, 128>, msg: &Bytes) {
+  for (i in 0u64 until 8) { st[i] = IV[i] }
+  for (i, blk in msg.chunksExact(64)) { compress(st, blk) }
+  last.fill(0)
+  val two = pad(last, msg)
+  compress(st, last.sub(0, 64))
+  if (two) { compress(st, last.sub(64, 64)) }
+  for (i in 0u64 until 8) { out.storeBe32(4 * i, st[i]) }
+}
+
+// The same over the specification's compression function (laws only: not in the binary).
+fun specSha256(out: &mut Array<U8, 32>, st: &mut Array<U32, 8>, last: &mut Array<U8, 128>, msg: &Bytes) {
+  for (i in 0u64 until 8) { st[i] = IV[i] }
+  for (i, blk in msg.chunksExact(64)) { specCompress(st, blk) }
+  last.fill(0)
+  val two = pad(last, msg)
+  specCompress(st, last.sub(0, 64))
+  if (two) { specCompress(st, last.sub(64, 64)) }
+  for (i in 0u64 until 8) { out.storeBe32(4 * i, st[i]) }
+}
+
+// ---- command line --------------------------------------------------------------------
+
+fun hexVal(c: U8): U8 =
+  if (c >= 48 && c <= 57) { c - 48 } else if (c >= 97 && c <= 102) { c - 87 } else { 255 }
+
+// append the bytes of a lower-case hex string to `out`; false on an odd length or another character
+partial fun unhex(out: &mut Buf<U8>, s: &Bytes): Bool {
+  if (s.len % 2 != 0) { return false }
+  for (i in 0u64 until s.len / 2) {
+    val hi = hexVal(s[2 * i])
+    val lo = hexVal(s[2 * i + 1])
+    if (hi > 15 || lo > 15) { return false }
+    out.push(hi * 16 + lo)
+  }
+  true
+}
+
+fun hexDigit(x: U8): U8 = if (x < 10) { 48 +% x } else { 87 +% x }
+
+partial fun putHex(line: &mut Buf<U8>, d: &Bytes) {
+  for (i in 0u64 until d.len) {
+    line.push(hexDigit(d[i] >> 4))
+    line.push(hexDigit(d[i] & 15))
+  }
+  line.push(10)
+}
+
+// x in decimal and a newline
+partial fun putDec(line: &mut Buf<U8>, x: U64) {
+  var p = 1u64
+  while (x / p >= 10) decreases (x / p) { p = p * 10 }
+  while (p > 0) decreases (p) {
+    line.push(48 + (x / p % 10).truncU8())
+    p = p / 10
+  }
+  line.push(10)
+}
+
+partial fun number(s: &Bytes): U64 {
+  var n = 0u64
+  for (i in 0u64 until s.len) { n = n * 10 + (s[i] - 48).toU64() }
+  n
+}
+
+// append everything on the input to `all`
+partial fun slurp(inp: &mut In, all: &mut Buf<U8>) {
+  var buf = Bytes.zeros(65536)
+  while (true) {
+    val n = inp.read(buf)
+    if (n == 0) { break }
+    all.append(buf.sub(0, n))
+  }
+}
+
+@limits(heap = 1024 MiB)
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val cmd = if (args.len() > 0) { args.bytes(0) } else { b"" }
+  var st = Buf<U32>.zeros(8)
+  var last = Bytes.zeros(128)
+  var d = Bytes.zeros(32)
+  var text = Bytes()
+  if (cmd == b"monte" && args.len() == 2) {
+    // NIST CAVP: MD[0..2] = seed; 1000 times MD[j] = SHA-256(MD[j-3] || MD[j-2] || MD[j-1]); the last
+    // one is the checkpoint and the next seed
+    if (!unhex(text, args.bytes(1)) || text.len != 32) { return 2u8 }
+    d.sub(0, 32).copyFrom(text)
+    text.clear()
+    var m = Bytes.zeros(96)
+    for (c in 0u64 until 100) {
+      for (i in 0u64 until 3) { m.sub(32 * i, 32).copyFrom(d) }
+      for (j in 0u64 until 1000) {
+        sha256(d.sub(0, 32), st.sub(0, 8), last.sub(0, 128), m)
+        for (i in 0u64 until 64) { m[i] = m[i + 32] }
+        m.sub(64, 32).copyFrom(d)
+      }
+      putHex(text, d)
+    }
+    out.write(text)
+    return 0u8
+  }
+  if (cmd == b"bench" && args.len() == 2) {
+    val n = number(args.bytes(1)) * 1048576
+    var msg = Bytes.zeros(n)
+    var x = 99u32
+    for (i in 0u64 until n) {
+      x = x *% 1664525 +% 1013904223
+      msg[i] = (x >> 24).truncU8()
+    }
+    val t0 = clock.now()
+    sha256(d.sub(0, 32), st.sub(0, 8), last.sub(0, 128), msg)
+    val t1 = clock.now()
+    putHex(text, d)
+    putDec(text, t1 - t0)
+    out.write(text)
+    return 0u8
+  }
+  if (cmd.len != 0 && cmd != b"lines") {
+    err.println(b"usage: sha256 [lines | monte SEEDHEX | bench MIB] < input")
+    return 2u8
+  }
+  var all = Bytes()
+  slurp(inp, all)
+  if (cmd.len == 0) {
+    sha256(d.sub(0, 32), st.sub(0, 8), last.sub(0, 128), all)
+    putHex(text, d)
+  } else {
+    var msg = Bytes()
+    var s = 0u64
+    for (i in 0u64 until all.len) {
+      if (all[i] == 10) {
+        msg.clear()
+        if (!unhex(msg, all.sub(s, i - s))) { return 2u8 }
+        sha256(d.sub(0, 32), st.sub(0, 8), last.sub(0, 128), msg)
+        putHex(text, d)
+        s = i + 1
+      }
+    }
+  }
+  out.write(text)
+  0u8
+}
+
+// ---- laws: for all inputs -------------------------------------------------------------
+// `proof by bv`: bit-blasted, the LRAT certificate checked by the Clever kernel. `proof by lean:`
+// (and the `ensures` of `round`): checked by Lean's kernel against the model of this file.
+
+law ch_spec(x: U32, y: U32, z: U32): ch(x, y, z) == specCh(x, y, z)
+  proof by bv
+
+law maj_spec(x: U32, y: U32, z: U32): maj(x, y, z) == specMaj(x, y, z)
+  proof by bv
+
+law bigSigma0_spec(x: U32): bigSigma0(x) == specBigSigma0(x)
+  proof by bv
+
+law bigSigma1_spec(x: U32): bigSigma1(x) == specBigSigma1(x)
+  proof by bv
+
+law smallSigma0_spec(x: U32): smallSigma0(x) == specSmallSigma0(x)
+  proof by bv
+
+law smallSigma1_spec(x: U32): smallSigma1(x) == specSmallSigma1(x)
+  proof by bv
+
+law schedule_spec(w2: U32, w7: U32, w15: U32, w16: U32): schedule(w2, w7, w15, w16) ==
+  specSchedule(w2, w7, w15, w16)
+  proof by bv
+
+// The whole compression function, one output word at a time (laws compare scalars).
+// Proven by Lean against the model (the loop structure: renaming for shifting, the
+// 16-word window for the 64-word schedule); also tested on every vector through
+// `sha256_spec` (tests/crypto).
+fun compressWord(st: Array<U32, 8>, blk: &Array<U8, 64>,
+  i: U32): U32 {
+  var s = st
+  compress(s, blk)
+  s[i & 7]
+}
+fun specCompressWord(st: Array<U32, 8>, blk: &Array<U8, 64>,
+  i: U32): U32 {
+  var s = st
+  specCompress(s, blk)
+  s[i & 7]
+}
+
+law compress_spec(
+  st: Array<U32, 8>,
+  blk: Array<U8, 64>,
+  i: U32
+): compressWord(st, blk, i) == specCompressWord(st, blk, i)
+  proof by lean:
+    set_option maxHeartbeats 0 in
+    -- `compress` and `specCompress` are equal as functions. Both loops become folds
+    -- (`loopNat_yield`); the schedule of the specification is written once per word
+    -- (`foldNat_writeOnce`), so word t is `specSchedule` of the words below it; then pass i of
+    -- `compress` does what rounds 8i .. 8i+7 of the specification do (`foldNat_sim`), its window
+    -- holding the specification's words W[8i-16 .. 8i+7] at index mod 16. Each pass is checked
+    -- symbolically: `round.ensures_0` turns a round into `specT1`/`specT2`, `schedule_spec`
+    -- (Clever kernel) a schedule step into `specSchedule`.
+    have key : ∀ st blk, compress st blk = specCompress st blk := by
+      intro st blk
+      have hr : ∀ a b c d e f g h kw, round a b c d e f g h kw =
+          (d + specT1 e f g h kw, specT1 e f g h kw + specT2 a b c) := by
+        intro a b c d e f g h kw
+        have := round.ensures_0 a b c d e f g h kw
+        revert this
+        generalize round a b c d e f g h kw = r
+        intro this
+        cases r
+        simp_all
+      have hs : ∀ w2 w7 w15 w16, schedule w2 w7 w15 w16 = specSchedule w2 w7 w15 w16 := by
+        intro w2 w7 w15 w16
+        simpa using schedule_spec w2 w7 w15 w16
+      have hf : ∀ {β : Type} (r : Range64) (b : β) (f : UInt64 → β → Id (ForInStep β)),
+          forIn r b f = r.forIn b f := fun _ _ _ => rfl
+      generalize hK : K = KK
+      generalize hb : blk.toArray = bb
+      -- the first sixteen words, in both functions: the block's words
+      have hload : ∀ (N : Nat), 16 ≤ N → ∀ t, t < 16 →
+          idxU (foldNat 0 16 (Vector.replicate N (0 : UInt32)) fun j s =>
+            vset s (UInt64.ofNat j).toNat (loadBe32 bb (4 * UInt64.ofNat j).toNat)) t = loadBe32 bb (4 * t) := by
+        intro N hN t ht
+        have hc : ∀ t, t < 16 → (UInt64.ofNat t).toNat = t ∧ (4 * UInt64.ofNat t).toNat = 4 * t := by decide
+        exact (foldNat_writeOnce 0 16 _ _ (fun t _ => loadBe32 bb (4 * t))
+          (by intro t w _ h2; have ⟨e0, e1⟩ := hc t h2; simp only [e0, e1])
+          (by intro _ _ _ _ _ _; rfl)).2 t (by omega) (by omega) (by omega)
+      -- the specification's schedule: word t is computed once, from the words below t
+      have hix : ∀ t, t < 64 → 16 ≤ t → (UInt64.ofNat t).toNat = t ∧ (UInt64.ofNat t - 2).toNat = t - 2 ∧
+          (UInt64.ofNat t - 7).toNat = t - 7 ∧ (UInt64.ofNat t - 15).toNat = t - 15 ∧
+          (UInt64.ofNat t - 16).toNat = t - 16 := by decide
+      have hWo := foldNat_writeOnce 16 48
+        (foldNat 0 16 (Vector.replicate 64 (0 : UInt32)) fun j s =>
+          vset s (UInt64.ofNat j).toNat (loadBe32 bb (4 * UInt64.ofNat j).toNat))
+        (fun j s => vset s (UInt64.ofNat j).toNat
+          (specSchedule (idxU s (UInt64.ofNat j - 2).toNat) (idxU s (UInt64.ofNat j - 7).toNat)
+            (idxU s (UInt64.ofNat j - 15).toNat) (idxU s (UInt64.ofNat j - 16).toNat)))
+        (fun t s => specSchedule (idxU s (t - 2)) (idxU s (t - 7)) (idxU s (t - 15)) (idxU s (t - 16)))
+        (by
+          intro t w h1 h2
+          have ⟨e0, e2, e7, e15, e16⟩ := hix t (by omega) h1
+          simp only [e0, e2, e7, e15, e16])
+        (by
+          intro t w w' h1 h2 hw
+          simp only [hw (t - 2) (by omega), hw (t - 7) (by omega), hw (t - 15) (by omega),
+            hw (t - 16) (by omega)])
+      obtain ⟨Wv, hW⟩ : ∃ Wv, foldNat 16 48
+        (foldNat 0 16 (Vector.replicate 64 (0 : UInt32)) fun j s =>
+          vset s (UInt64.ofNat j).toNat (loadBe32 bb (4 * UInt64.ofNat j).toNat))
+        (fun j s => vset s (UInt64.ofNat j).toNat
+          (specSchedule (idxU s (UInt64.ofNat j - 2).toNat) (idxU s (UInt64.ofNat j - 7).toNat)
+            (idxU s (UInt64.ofNat j - 15).toNat) (idxU s (UInt64.ofNat j - 16).toNat))) = Wv := ⟨_, rfl⟩
+      rw [hW] at hWo
+      have hW0 : ∀ t, t < 16 → idxU Wv t = loadBe32 bb (4 * t) := by
+        intro t ht
+        rw [hWo.1 t ht, hload 64 (by omega) t ht]
+      have hW1 := hWo.2
+      have h16 := hload 16 (by omega)
+      obtain ⟨W16, hW16⟩ : ∃ W, foldNat 0 16 (Vector.replicate 16 (0 : UInt32)) (fun j s =>
+          vset s (UInt64.ofNat j).toNat (loadBe32 bb (4 * UInt64.ofNat j).toNat)) = W := ⟨_, rfl⟩
+      rw [hW16] at h16
+      clear hWo hix hload
+      -- the final additions to the chaining value are the same in both
+      have hfin : ∀ (u v : UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32), u = v →
+          (pure (vset (vset (vset (vset (vset (vset (vset (vset st 0 (idxU st 0 + u.1)) 1 (idxU st 1 + u.2.1))
+            2 (idxU st 2 + u.2.2.1)) 3 (idxU st 3 + u.2.2.2.1)) 4 (idxU st 4 + u.2.2.2.2.1))
+            5 (idxU st 5 + u.2.2.2.2.2.1)) 6 (idxU st 6 + u.2.2.2.2.2.2.1)) 7 (idxU st 7 + u.2.2.2.2.2.2.2))
+            : Id (Vector UInt32 8)) =
+          pure (vset (vset (vset (vset (vset (vset (vset (vset st 0 (idxU st 0 + v.1)) 1 (idxU st 1 + v.2.1))
+            2 (idxU st 2 + v.2.2.1)) 3 (idxU st 3 + v.2.2.2.1)) 4 (idxU st 4 + v.2.2.2.2.1))
+            5 (idxU st 5 + v.2.2.2.2.2.1)) 6 (idxU st 6 + v.2.2.2.2.2.2.1)) 7 (idxU st 7 + v.2.2.2.2.2.2.2)) := by
+        intro u v h; rw [h]
+      unfold compress specCompress
+      simp only [hr, hs, hf, Range64.forIn_eq, Id.run, hK, hb, hW, hW16,
+        UInt64.reduceToNat, Nat.reduceSub, pure_bind, ite_pure_yield, loopNat_yield,
+        idxU_vset, Nat.reduceEqDiff, Nat.reduceLT, false_and, and_true, ite_false]
+      apply hfin
+      clear hfin hr hs hf hK hb hW hW16
+      -- 8 passes of `compress` against 64 rounds of the specification
+      apply foldNat_sim (k := 8) (proj := Prod.snd)
+        (inv := fun i b => ∀ k, k < 16 → idxU b.1 k =
+          idxU Wv (if i < 2 then k else (8 * i - 16) + (k + 16 - (8 * i - 16) % 16) % 16))
+      · intro k hk
+        simp only [Nat.reduceLT, ite_true, h16 k hk, hW0 k hk]
+      · rfl
+      · intro i b hi hb
+        obtain ⟨w, a, b, c, d, e, f, g, h⟩ := b
+        simp only at hb
+        have hWi : ∀ t, 8 * i ≤ t → t < 8 * i + 8 → 16 ≤ t → t < 64 →
+            idxU Wv t = specSchedule (idxU Wv (t - 2)) (idxU Wv (t - 7)) (idxU Wv (t - 15)) (idxU Wv (t - 16)) :=
+          fun t _ _ h1 h2 => hW1 t h1 (by omega) h2
+        clear hW1 h16 hW0
+        have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+        rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+        all_goals
+          refine ⟨?_, ?_⟩
+          · intro k hk
+            have : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k = 13 ∨ k = 14 ∨ k = 15 := by omega
+            rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+            all_goals
+              simp (config := {decide := true}) only [foldNat_succ, foldNat_zero, idxU_vset, UInt64.toNat_and_15,
+              UInt64.reduceOfNat, UInt64.reduceMul, UInt64.reduceAdd, UInt64.reduceToNat, UInt64.reduceGE,
+              Nat.reduceMod, Nat.reduceAdd, Nat.reduceMul, Nat.reduceSub, Nat.reduceLeDiff, Nat.reduceLT,
+              Nat.reduceEqDiff, decide_true, decide_false, ite_true, ite_false, and_true, true_and,
+              and_false, false_and, hb, hWi]
+          · simp (config := {decide := true}) only [foldNat_succ, foldNat_zero, idxU_vset, UInt64.toNat_and_15,
+              UInt64.reduceOfNat, UInt64.reduceMul, UInt64.reduceAdd, UInt64.reduceToNat, UInt64.reduceGE,
+              Nat.reduceMod, Nat.reduceAdd, Nat.reduceMul, Nat.reduceSub, Nat.reduceLeDiff, Nat.reduceLT,
+              Nat.reduceEqDiff, decide_true, decide_false, ite_true, ite_false, and_true, true_and,
+              and_false, false_and, hb, hWi]
+    intro st blk i
+    unfold compressWord specCompressWord
+    simp only [key, Id.run, beq_self_eq_true]
+
+// Whole messages: from any work space, `sha256` traps for no message and is `specSha256`. The padding
+// (`pad`) and the split into blocks are shared by both sides, so this law says nothing about them:
+// the NIST vectors test them.
+fun digestByte(st0: Array<U32, 8>, last0: Array<U8, 128>, msg: &Bytes, i: U32): U8 {
+  var d: Array<U8, 32> = [0; 32]
+  var st = st0
+  var last = last0
+  sha256(d, st, last, msg)
+  d[i & 31]
+}
+fun specDigestByte(st0: Array<U32, 8>, last0: Array<U8, 128>, msg: &Bytes, i: U32): U8 {
+  var d: Array<U8, 32> = [0; 32]
+  var st = st0
+  var last = last0
+  specSha256(d, st, last, msg)
+  d[i & 31]
+}
+
+law sha256_spec(
+  st: Array<U32, 8>,
+  last: Array<U8, 128>,
+  msg: Bytes,
+  i: U32
+): digestByte(st, last, msg, i) == specDigestByte(st, last, msg, i)
+  proof by lean:
+    have key : ∀ st blk, compress st blk = specCompress st blk := by
+      intro st blk
+      have h := compress_spec
+      unfold compress_spec.stmt at h
+      have hw : ∀ i : UInt32, idxU (compress st blk) (i &&& 7).toNat = idxU (specCompress st blk) (i &&& 7).toNat := by
+        intro i
+        have := beq_iff_eq.mp (h st blk i)
+        unfold compressWord specCompressWord at this
+        exact this
+      have h0 := hw 0
+      have h1 := hw 1
+      have h2 := hw 2
+      have h3 := hw 3
+      have h4 := hw 4
+      have h5 := hw 5
+      have h6 := hw 6
+      have h7 := hw 7
+      generalize compress st blk = u at *
+      generalize specCompress st blk = v at *
+      apply Vector.ext
+      intro i hi
+      have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+      rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      · simpa [idxU] using h0
+      · simpa [idxU] using h1
+      · simpa [idxU] using h2
+      · simpa [idxU] using h3
+      · simpa [idxU] using h4
+      · simpa [idxU] using h5
+      · simpa [idxU] using h6
+      · simpa [idxU] using h7
+    have hpad : ∀ last msg, ∃ r, pad last msg = Except.ok r := by
+      intro last msg
+      have hn : (UInt64.ofNat msg.size % 64).toNat ≤ (UInt64.ofNat msg.size).toNat := by
+        simp only [UInt64.toNat_mod]
+        exact Nat.mod_le _ _
+      have hs : (UInt64.ofNat msg.size).toNat ≤ msg.size := by
+        simp only [UInt64.toNat_ofNat']
+        exact Nat.mod_le _ _
+      have h64 : (UInt64.ofNat msg.size % 64).toNat < 64 := by
+        simp only [UInt64.toNat_mod, UInt64.reduceToNat]
+        exact Nat.mod_lt _ (by decide)
+      unfold pad
+      generalize UInt64.ofNat msg.size % 64 = n at *
+      generalize UInt64.ofNat msg.size = s at *
+      have hsub : (s - n).toNat = s.toNat - n.toNat := UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr hn)
+      have h1 : ¬ s < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+      have h2 : (s - n).toNat ≤ msg.size ∧ n.toNat ≤ msg.size - (s - n).toNat := by omega
+      have h3 : min n.toNat 128 = min ((s - n).toNat + n.toNat) msg.size - (s - n).toNat := by omega
+      by_cases h4 : n < 56 <;> simp [U64.subC, chkRange, chkTrue, h1, h2, h3, h4]
+    have e : ∀ d st last msg, sha256 d st last msg = specSha256 d st last msg := by
+      intro d st last msg
+      unfold sha256 specSha256
+      simp only [key]
+    have ht : ∀ d st last msg, ∃ r, specSha256 d st last msg = Except.ok r := by
+      intro d st last msg
+      obtain ⟨r, hr⟩ := hpad (Vector.replicate 128 0) msg
+      unfold specSha256
+      have hl : ∀ {β : Type} (q : Range64) (b : β) (g : UInt64 → β → β), ∃ c,
+          (forIn q b (fun i s => pure (ForInStep.yield (g i s))) : Except Trap β) = Except.ok c := by
+        intro β q b g
+        have hn : ∀ (n i : Nat) (b : β), ∃ c, loopNat (m := Except Trap) i n b
+            (fun j s => pure (ForInStep.yield (g (UInt64.ofNat j) s))) = Except.ok c := by
+          intro n
+          induction n with
+          | zero => exact fun _ b => ⟨b, rfl⟩
+          | succ n ih => exact fun i b => ih (i + 1) (g (UInt64.ofNat i) b)
+        exact hn _ _ b
+      simp only [hr, except_ok_bind]
+      obtain ⟨s1, h1⟩ := hl ⟨0, 8⟩ st (fun i s => vset s i.toNat (idxU IV i.toNat))
+      rw [h1]
+      simp only [except_ok_bind]
+      obtain ⟨s2, h2⟩ := hl ⟨0, UInt64.ofNat (msg.size / 64)⟩ s1
+        (fun i s => specCompress s (toVec 64 (asub msg (i.toNat * 64) 64)))
+      rw [h2]
+      simp only [except_ok_bind]
+      cases r.1
+      · obtain ⟨s3, h3⟩ := hl ⟨0, 8⟩ d (fun i s => toVec 32 (storeBe32 s.toArray (4 * i).toNat
+          (idxU (specCompress s2 (toVec 64 (asub r.2.toArray 0 64))) i.toNat)))
+        simp only [Bool.false_eq_true, ite_true, ite_false, pure_bind]
+        rw [h3]
+        exact ⟨_, rfl⟩
+      · obtain ⟨s3, h3⟩ := hl ⟨0, 8⟩ d (fun i s => toVec 32 (storeBe32 s.toArray (4 * i).toNat
+          (idxU (specCompress (specCompress s2 (toVec 64 (asub r.2.toArray 0 64))) (toVec 64 (asub r.2.toArray 64 64))) i.toNat)))
+        simp only [Bool.false_eq_true, ite_true, ite_false, pure_bind]
+        rw [h3]
+        exact ⟨_, rfl⟩
+    intro st last msg i
+    unfold digestByte specDigestByte
+    simp only [e]
+    obtain ⟨r, hr⟩ := ht (Vector.replicate 32 0) st last msg
+    simp [hr]

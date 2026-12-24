@@ -1,0 +1,268 @@
+package silicon_audit
+
+import nat.*
+import weave.*
+import isa.*
+
+// =============================================================================================
+// Final-byte audit of an executable built by `clever c F --natir --exe --keep-natir`.
+//
+//   silicon-audit PROG.natir PROG (darwin-arm64 | linux-arm64 | linux-x86_64) RECEIPT
+//
+// 1. Links PROG.natir again in this process and requires PROG, read from disk, to be the same
+//    bytes. This is what gives the auditor the function boundaries, signatures and call
+//    relocations of PROG, which a stripped image does not hold.
+// 2. Weave Stage 2 (lib/weave, natWeaveVerifyAll): lifts every function of the relocated text,
+//    the runtime's included, and replays it.
+// 3. CPC2: builds a cutpoint receipt, writes it to RECEIPT, and verifies it against the text bytes
+//    taken from PROG in a fresh work state.
+// 4. Negative controls: damaged code and receipts must be rejected.
+//
+// A Linux image starts with a _start stub (no function, no relocation of its own but the call of
+// the entry). It is outside both checks; its size is printed.
+// =============================================================================================
+
+partial fun putDec(out: &mut Out, x: U64) {
+  var b = Buf<U8>()
+  appendU64(b, x)
+  out.print(b)
+}
+
+partial fun putMs(out: &mut Out, ns: U64) {
+  var b = Buf<U8>()
+  appendU64(b, ns / 1000000u64)
+  b.push(46u8)
+  val f = (ns % 1000000u64) / 1000u64
+  if (f < 100u64) { b.push(48u8) }
+  if (f < 10u64) { b.push(48u8) }
+  appendU64(b, f)
+  b.append(b" ms")
+  out.print(b)
+}
+
+partial fun fail(out: &mut Out, what: &Bytes): U8 {
+  out.print(b"FAIL ")
+  out.println(what)
+  1u8
+}
+
+// the CPC2 ABI word of function f (counted as natWeaveAbi does)
+partial fun cp2AbiOf(m: &M, f: U64): U32 {
+  var nInt = 0u32
+  var nVec = 0u32
+  for (k in 0u64 until m.fNPar[f].toU64()) {
+    if (m.parTy(f.truncU32(), k) >= T_F32) { nVec = nVec + 1u32 } else { nInt = nInt + 1u32 }
+  }
+  if (nInt > 8u32) { nInt = 8u32 }
+  if (nVec > 8u32) { nVec = 8u32 }
+  val rt = m.fRet[f]
+  val ri = if (rt == T_VOID || rt >= T_F32) { 0u32 } else { 1u32 }
+  val rv = if (rt >= T_F32) { 1u32 } else { 0u32 }
+  cp2Abi(nInt, nVec, ri, rv).truncU32()
+}
+
+@limits(heap = 4096 MiB)
+partial fun main(io: Io): U8 {
+  val (out, _, _, fs, clock, _, _, args) = io
+  if (args.len() != 4u64) { return fail(out, b"usage: silicon-audit PROG.natir PROG TARGET RECEIPT") }
+  val tn = args.bytes(2u64)
+  val tg = if (tn == b"darwin-arm64") { 0u64 } else if (tn == b"linux-x86_64") { 1u64 } else if (tn == b"linux-arm64") { 2u64 } else { 3u64 }
+  if (tg == 3u64) { return fail(out, b"unknown target") }
+  var ok = true
+  val ir = readFile(fs, args.bytes(0u64), ok)
+  val prog = readFile(fs, args.bytes(1u64), ok)
+  if (!ok) { return fail(out, b"cannot read the inputs") }
+
+  // 1. the same link, in this process
+  var m = natNewModule(tg, 2u64)
+  var o = newObj()
+  var errs = Buf<U8>()
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  if (!linkNatIR(m, ir, natRuntimeSource(), tg, errs) || !buildModule(m, tg, 2u64, o, errs, clock, pt)) {
+    out.write(errs)
+    return fail(out, b"link")
+  }
+  val img = natImage(m, o, tg)           // relocates o.text in place
+  if (img.len == 0u64 || img.len != prog.len) { return fail(out, b"image size differs from the executable") }
+  for (i in 0u64 until img.len) { if (img[i] != prog[i]) { return fail(out, b"image bytes differ from the executable") } }
+  val at = textBase(m, o, tg) -% (if (tg == 0u64) { MO_BASE } else { 0u64 })
+  val textOff = if (tg == 0u64) { at } else { 176u64 }   // ELF header + two program headers
+  var text = Buf<U8>()
+  for (i in 0u64 until o.text.len) { text.push(prog[textOff + i]) }
+  for (i in 0u64 until o.text.len) { if (text[i] != o.text[i]) { return fail(out, b"text section not found in the executable") } }
+  out.print(b"image    ")
+  putDec(out, prog.len)
+  out.print(b" bytes on disk = relinked image; .text ")
+  putDec(out, text.len)
+  out.println(b" bytes")
+
+  // 2. Weave Stage 2 on every function
+  var units = 0u64
+  for (f in 0u64 until o.fnOff.len) { if (o.fnOff[f] != NW_NONE) { units = units + 1u64 } }
+  var k = wkNew()
+  var tab = wtNew()
+  var r = wrNew()
+  var code = Buf<U8>()
+  var bad = 0u64
+  var badRes = 0u64
+  val w0 = clock.now()
+  val rejected = natWeaveVerifyAll(m, o, tg, k, tab, r, code, bad, badRes)
+  val w1 = clock.now()
+  out.print(b"weave2   ")
+  putDec(out, units - rejected)
+  out.print(b" of ")
+  putDec(out, units)
+  out.print(b" functions accepted, ")
+  putDec(out, rejected)
+  out.print(b" errors, ")
+  putMs(out, w1 - w0)
+  out.println(b"")
+  if (rejected != 0u64) {
+    var nm = Buf<U8>()
+    m.appendSym(nm, m.fName[bad])
+    out.print(b"  first: ")
+    out.print(nm)
+    out.print(b" ")
+    out.print(wrClassName(wrErrClass(badRes)))
+    out.print(b" at ")
+    putDec(out, wrErrPc(badRes))
+    out.println(b"")
+    return fail(out, b"weave2")
+  }
+
+  // 3. CPC2: the units and the declared exits from the relocations
+  val ix = natWeaveIndex(m, o)
+  if (ix.order.len == 0u64) { return fail(out, b"no functions") }
+  val stub = o.fnOff[ix.order[0].toU64()]
+  if (tg == 0u64 && stub != 0u64) { return fail(out, b"unowned bytes before the first function") }
+  var starts = Buf<U64>()
+  var abis = Buf<U32>()
+  var decl = Buf<U64>()
+  for (i in 0u64 until ix.order.len) {
+    val f = ix.order[i].toU64()
+    val s = o.fnOff[f] - stub
+    if (starts.len == 0u64 || starts[starts.len - 1u64] != s) {
+      starts.push(s)
+      abis.push(cp2AbiOf(m, f))
+    }
+  }
+  for (i in 0u64 until ix.fix.len) {
+    val j = ix.fix[i].toU64()
+    if (o.fixOff[j] >= stub) {
+      val trap = o.fixTgt[j] == ix.trap
+      if (tg == 1u64) {
+        val pc = o.fixOff[j] - 1u64
+        if (text[pc] == 0xE9u8) { decl.push(((pc - stub) << 2u64) | CP2_EXIT) }
+        else if (text[pc] == 0xE8u8 && trap) { decl.push(((pc - stub) << 2u64) | CP2_NORET) }
+      } else {
+        val pc = o.fixOff[j] - stub
+        if (o.fixKind[j] == FX_B) { decl.push((pc << 2u64) | CP2_EXIT) }
+        else if (o.fixKind[j] == FX_BL && trap) { decl.push((pc << 2u64) | CP2_NORET) }
+      }
+    }
+  }
+  var body = Buf<U8>()
+  for (i in stub until text.len) { body.push(text[i]) }
+  val arch = if (tg == 1u64) { ARCH_X64 } else { ARCH_A64 }
+  var wb = cp2WorkNew()
+  var rc = Buf<U8>()
+  val pr = cp2Build(body, arch, tg == 0u64, starts, abis, decl, rc, wb)
+  if (pr != 0u64) {
+    out.print(cp2ClassName(cp2ErrClass(pr)))
+    out.print(b" at ")
+    putDec(out, cp2ErrPc(pr))
+    out.println(b"")
+    return fail(out, b"cpc2 producer")
+  }
+  if (!writeFile(fs, args.bytes(3u64), rc)) { return fail(out, b"cannot write the receipt") }
+  val rcDisk = readFile(fs, args.bytes(3u64), ok)
+  if (!ok) { return fail(out, b"cannot read the receipt") }
+  // best of 9, each with a fresh work state; every run must accept
+  var best = 0xFFFFFFFFFFFFFFFFu64
+  var res = 0u64
+  for (it in 0u64 until 9u64) {
+    var wf = cp2WorkNew()
+    val c0 = clock.now()
+    res = res | cp2Verify(body, rcDisk, wf)
+    val c1 = clock.now()
+    if (c1 - c0 < best) { best = c1 - c0 }
+  }
+  out.print(b"cpc2     ")
+  out.print(cp2ClassName(cp2ErrClass(res)))
+  out.print(b", ")
+  putDec(out, body.len)
+  out.print(b" bytes checked in ")
+  putDec(out, starts.len)
+  out.print(b" units, receipt ")
+  putDec(out, rcDisk.len)
+  out.print(b" bytes, ")
+  putMs(out, best)
+  out.println(b" (cold, best of 9)")
+  if (stub != 0u64) {
+    out.print(b"         _start stub not checked: ")
+    putDec(out, stub)
+    out.println(b" bytes")
+  }
+  if (res != 0u64) { return fail(out, b"cpc2") }
+
+  // 4. negative controls
+  var tried = 0u64
+  var caught = 0u64
+  var wc = cp2WorkNew()
+  // one bit flipped at 64 places, the receipt not re-bound: the digest must catch it
+  for (i in 0u64 until 64u64) {
+    val p = i * (body.len / 64u64)
+    body[p] = body[p] ^ 0x10u8
+    tried = tried + 1u64
+    if (cp2ErrClass(cp2Verify(body, rcDisk, wc)) == CPX_DIGEST) { caught = caught + 1u64 }
+    body[p] = body[p] ^ 0x10u8
+  }
+  out.print(b"controls bit flips ")
+  putDec(out, caught)
+  out.print(b"/")
+  putDec(out, tried)
+  if (caught != tried) { return fail(out, b" bit flips accepted") }
+  // the last instruction that moves SP up before a RET becomes NOP, the receipt re-bound to the
+  // damaged code: the structural check must catch it
+  tried = 0u64
+  caught = 0u64
+  var u = uNew()
+  var ux = 0u64
+  var up = NW_NONE
+  var upLen = 0u64
+  var pc = 0u64
+  while (pc < body.len) decreases (body.len - pc) {
+    while (ux + 1u64 < starts.len && starts[ux + 1u64] <= pc) decreases (starts.len - ux) {
+      ux = ux + 1u64
+      up = NW_NONE
+    }
+    rdUop(arch, body, pc, body.len, u)
+    val l = if (u.len == 0u32) { 1u64 } else { u.len.toU64() }
+    if ((u.cls == UC_SPADJ && u.imm < 0x8000000000000000u64) || u.cls == UC_POP || u.cls == UC_LEAVE || u.cls == UC_SPSET ||
+        (u.cls == UC_MEM && u.mb == LOC_SP && u.mwb == WB_POST)) {
+      up = pc
+      upLen = l
+    }
+    if (u.cls == UC_RET && up != NW_NONE) {
+      var c2 = Buf<U8>()
+      c2.append(body)
+      if (arch == ARCH_A64) {
+        val nop = encNop()
+        for (i in 0u64 until 4u64) { c2[up + i] = ((nop.toU64() >> (8u64 * i)) & 255u64).truncU8() }
+      } else {
+        for (i in 0u64 until upLen) { c2[up + i] = 0x90u8 }
+      }
+      tried = tried + 1u64
+      if (cp2Verify(c2, cp2Resign(rcDisk, c2), wc) != 0u64) { caught = caught + 1u64 }
+      up = NW_NONE
+    }
+    pc = pc + l
+  }
+  out.print(b", dropped frame restores ")
+  putDec(out, caught)
+  out.print(b"/")
+  putDec(out, tried)
+  out.println(b" rejected")
+  if (caught != tried || tried == 0u64) { return fail(out, b"a damaged frame was accepted") }
+  0u8
+}
