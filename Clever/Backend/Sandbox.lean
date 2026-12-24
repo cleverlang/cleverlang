@@ -65,12 +65,15 @@ structure Caps where
   inp : Bool := false
   clock : Bool := false
   jit : Bool := false
+  nativeAddon : Bool := false
+  threads : Bool := false
   deriving Repr, BEq, Inhabited
 
 def Caps.names (c : Caps) : List String :=
   (if c.fs then ["Fs"] else []) ++ (if c.net then ["Net"] else []) ++
   (if c.rng then ["Rng"] else []) ++ (if c.inp then ["In"] else []) ++
-  (if c.clock then ["Clock"] else []) ++ (if c.jit then ["Jit"] else []) ++ ["Out"]
+  (if c.clock then ["Clock"] else []) ++ (if c.jit then ["Jit"] else []) ++
+  (if c.nativeAddon then ["NativeAddon"] else []) ++ (if c.threads then ["Threads"] else []) ++ ["Out"]
 
 /-- The host symbols a call reaches in the build (the extern calls of every function that
 remains after `dropUnreachable`), grouped into capability classes. -/
@@ -87,7 +90,18 @@ def capsOf (m : Module) : Caps := Id.run do
     else if n.startsWith "clever_io_read" then c := { c with inp := true }
     else if n.startsWith "clever_io_clock" || n.startsWith "clever_io_wall" then c := { c with clock := true }
     else if n.startsWith "clever_jit_" then c := { c with jit := true }
+    else if n.startsWith "clever_addon_" then c := { c with nativeAddon := true }
+    else if n.startsWith "clever_domain_" then c := { c with threads := true }
   return c
+
+/-- Reject even an unused grant at the entry point. A native library is not
+constrained by the checked host ABI or by the sandbox's syscall policy. -/
+def check (core : Core.Program) (c : Caps) : Except String Unit := do
+  if c.threads || (core.findFunc? "clever_main").any (·.params.any (·.ty == .record "ThreadsAt")) then
+    throw "--sandbox: capability Threads is forbidden (native domain threads)"
+  if c.nativeAddon || (core.findFunc? "clever_main").any
+      (fun f => f.params.any (·.ty == .record "NativeAddonAt")) then
+    throw "--sandbox: capability NativeAddon is forbidden (unrestricted native code)"
 
 /-- Check authority before dead code elimination. World substitution has already
 replaced the Jit parameter by its model, even if the program never uses it. -/

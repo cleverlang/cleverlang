@@ -1,0 +1,99 @@
+package ssa
+
+// irInitState + irNewBlock/irEmit/irSetTerm build one typed SSA function
+// in this many U32s. Compilation consumes the graph, not the allocation:
+// reset the descriptor before building another function in the same arena.
+const SSA_ARENA_WORDS: U64 = JW_ARM_FEATURES +% 1u64
+
+@noabort(strict)
+private fun ssaHostSaved(arch: U8, r: U32): Bool =
+  if (arch == SSA_ARCH_ARM64) { r >= 19u32 && r <= 28u32 }
+  else { r == 3u32 || r == 5u32 || (r >= 12u32 && r <= 15u32) }
+
+// Host entries take the four raw word arguments of Jit.call4. Parameter
+// indices 2 and 3 also supply ctx and heap when the graph uses them.
+// IR_GGET/IR_GSET index 8-byte context fields; IR_MEM_SIZE reads the
+// configured size field. The first result is returned as bits; further
+// words go to ctx + resultsOff. A trap tail-calls coldExit(code, ctx).
+// These are complete, already-typed graphs: no bytecode locals, module
+// calls or region continuations. Module builders with a call relocation
+// table and runtime metadata can use irCompileGraphArm64 / irCompileGraphX64.
+@noabort(strict)
+private fun ssaPrepare(abi: &SsaAbiConfig, arch: U8, w: &mut Slice<U32>, ir: &mut IrState, st: &mut JitState): Bool {
+  if (abi.arch != arch || !ssaAbiValid(arch, abi.ctxReg, abi.memBaseReg) ||
+      !ssaHostSaved(arch, abi.ctxReg) || !ssaHostSaved(arch, abi.memBaseReg) ||
+      w.len < SSA_ARENA_WORDS || ir.failed != 0u64 || ir.nBlocks == 0u64 || ir.nBlocks > IR_MAX_BLOCKS ||
+      ir.nInsts > IR_MAX_INSTS || ir.nArgs > IR_MAX_ARGS || ir.regionEnd != 0u64 || ir.hasCalls != 0u64) { return false }
+  if (arch == SSA_ARCH_ARM64 && (((abi.memSizeOff | abi.resultsOff | abi.coldExitOff) & 7u32) != 0u32 ||
+      abi.memSizeOff >= 16384u32 || abi.resultsOff > 32712u32 || abi.coldExitOff >= 32768u32)) { return false }
+  if (arch == SSA_ARCH_X64 && (abi.memSizeOff >= 0x8000_0000u32 || abi.resultsOff > 0x7FFF_FFC8u32 ||
+      abi.coldExitOff >= 0x8000_0000u32)) { return false }
+  var pins = false
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    val term = irTermKind(w, b)
+    if (term == TERM_RET) {
+      val n = irSucc1(w, b)
+      if (n > JIT_MAX_ARGS || irSucc0(w, b) +% n > ir.nArgs) { return false }
+      if (n > 1u64) { pins = true }
+    } else if (term == TERM_TRAP) {
+      if (irExtra(w, b) == 0u64 || irExtra(w, b) >= 16u64) { return false }
+      pins = true
+    } else if (term != TERM_JMP && term != TERM_BR_IF && term != TERM_BR_TAB) { return false }
+  }
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    val op = irOp(w, i)
+    if (irIsCall(op) || op == IR_CALL_RES || op == IR_DEPTH || op == IR_VGET || op == IR_VSET ||
+        op == IR_FRAME_READ || op == IR_FRAME_WRITE || op == IR_DATA_DROP || op == IR_TABLE_GET ||
+        op == IR_TABLE_SET || op >= IR_EH_STATUS) { return false }
+    if (op == IR_PARAM && (irBlock(w, i) != 0u64 || irImmLo(w, i) >= 4u64)) { return false }
+    if (op == IR_GGET || op == IR_GSET) {
+      val g = irImmLo(w, i)
+      if (g >= 2048u64) { return false }
+      if (op == IR_GSET && g < 256u64) {
+        val k = (g >> 6u64) & 3u64
+        ir.globalWritten[k] = ir.globalWritten[k] | (1u64 << (g & 63u64))
+      }
+    }
+    if (op == IR_BINOP) {
+      val kind = irBinKind(w, i)
+      if (kind >= 3u64 && kind <= 6u64) { pins = true }
+    } else if (op >= IR_GGET && op != IR_CMP && op != IR_SELECT) { pins = true }
+  }
+  if (pins) {
+    ir.reservedGpr = (1u64 << (abi.ctxReg.toU64() & 63u64)) | (1u64 << (abi.memBaseReg.toU64() & 63u64))
+    ir.usedCalleeGpr = ir.reservedGpr
+  }
+  st.native = true
+  st.abi = abi
+  st.nGlobals = 2048u64
+  ir.targetX86 = arch == SSA_ARCH_X64
+  st.nCanon = if (ir.targetX86) { XJIT_NCANON } else { JIT_NCANON }
+  // A reused arena cannot opt the host into optional instructions.
+  jwWrite(w, JW_ARM_FEATURES, 0u64)
+  jwWrite(w, JW_TYPES_END +% 1u64, 0u64)
+  irRepairCFG(w, ir)
+  ir.failed == 0u64
+}
+
+// Returns the emitted U32 word count, or zero on rejection / output overflow.
+@noabort(strict)
+export fun ssaCompileArm64(abi: &SsaAbiConfig, work: &mut Slice<U32>, ir: &mut IrState, code: &mut Slice<U32>): U64 {
+  var st = jitInitState()
+  if (!ssaPrepare(abi, SSA_ARCH_ARM64, work, ir, st)) { return 0u64 }
+  val noModule = [0u64; 0]
+  if (!irCompileGraphArm64(code, work, noModule, st, ir)) { return 0u64 }
+  st.pos
+}
+
+// System V x86-64. Returns the emitted byte count, or zero on failure.
+@noabort(strict)
+export fun ssaCompileX64(abi: &SsaAbiConfig, work: &mut Slice<U32>, ir: &mut IrState, code: &mut Slice<U8>): U64 {
+  var st = jitInitState()
+  if (!ssaPrepare(abi, SSA_ARCH_X64, work, ir, st)) { return 0u64 }
+  val noModule = [0u64; 0]
+  var leaf = [0u64; 2048]
+  if (!irCompileGraphX64(code, work, noModule, st, ir, leaf, 0u64)) { return 0u64 }
+  st.pos
+}

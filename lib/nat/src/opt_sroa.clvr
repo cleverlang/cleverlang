@@ -1,0 +1,157 @@
+package nat
+
+// =============================================================================================
+// Scalar replacement of aggregates: a stack array whose every access is a load / store at a
+// constant offset (of one element type, never escaping into a call or a stored pointer) becomes
+// one variable per element; mem2reg then puts them in SSA registers.
+// =============================================================================================
+
+partial fun M.sroa(&mut this, f: U32): U64 {
+  var promoted = 0u64
+  val bs = this.blocksOf(f)
+  val slots = this.slotsOf(f)
+  if (slots.len == 0u64) { return 0u64 }
+  // per instruction (local number): the slot its value is an address in (local slot number + 1;
+  // 0: none) and the constant offset; slots of at most 512 bytes only
+  val nl = this.nLoc(f)
+  var dsl = Buf<U32>.zeros(nl)
+  var dof = Buf<U64>.zeros(nl)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      if (this.iOp[ii] == O_SLOTADDR && this.sSize[this.iImm[ii]] <= 512u64) { dsl[this.li(ii)] = this.sLoc[this.iImm[ii]] + 1u32 }
+      i = this.iNext[ii]
+    }
+  }
+  // derived addresses (slot + constant), to a fixpoint: uses may precede definitions in layout
+  var grew = true
+  while (grew) {
+    grew = false
+    for (q in 0u64 until bs.len) {
+      var i = this.bFirst[bs[q].toU64()]
+      while (i != NONE) {
+        val ii = i.toU64()
+        if (this.iOp[ii] == O_ADD && this.isC(this.iB[ii]) && dsl[this.li(ii)] == 0u32) {
+          val a = this.iA[ii]
+          if (a != NONE && dsl[this.li(a.toU64())] != 0u32) {
+            dsl[this.li(ii)] = dsl[this.li(a.toU64())]
+            dof[this.li(ii)] = dof[this.li(a.toU64())] + this.cv(this.iB[ii])
+            grew = true
+          }
+        }
+        i = this.iNext[ii]
+      }
+    }
+  }
+  // every use of an address: a load / store through it, or a derived address; anything else
+  // (a call argument, a stored pointer, a phi, arithmetic) disqualifies its slot
+  val ns = this.fNS[f.toU64()].toU64()
+  var bad = Buf<U8>.zeros(ns)
+  var acS = Buf<U32>()
+  var acI = Buf<U32>()
+  for (q in 0u64 until bs.len) {
+    var i = this.bFirst[bs[q].toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      val ops = this.operands(i)
+      for (j in 0u64 until ops.len) {
+        val o = ops[j]
+        if (o != NONE && dsl[this.li(o.toU64())] != 0u32) {
+          val sl = dsl[this.li(o.toU64())] - 1u32
+          if (bad[sl.toU64()] == 0u8) {
+            if (op == O_LOAD && this.iA[ii] == o) {
+              acS.push(sl)
+              acI.push(i)
+            } else if (op == O_STORE && this.iB[ii] == o && this.iA[ii] != o) {
+              acS.push(sl)
+              acI.push(i)
+            } else if (op == O_ADD && this.iA[ii] == o && this.isC(this.iB[ii])) {
+              // a derived address (collected above)
+            } else {
+              bad[sl.toU64()] = 1u8
+            }
+          }
+        }
+      }
+      i = this.iNext[ii]
+    }
+  }
+  var aStart = Buf<U32>()
+  var aList = Buf<U32>()
+  csrGroup(acS, acI, ns, aStart, aList)
+  // the slots in creation order (their local numbers ascend)
+  for (q0 in 0u64 until slots.len) {
+    val s = slots[q0]
+    val sl = this.sLoc[s].toU64()
+    var ok = bad[sl] == 0u8 && this.sSize[s] <= 512u64
+    val a0 = aStart[sl].toU64()
+    val a1 = aStart[sl + 1u64].toU64()
+    // Collect distinct non-overlapping (offset, type) scalar slices (handles heterogeneous
+    // structs, tuples, enums, T?, Result as well as homogeneous stack arrays).
+    var fOff = Buf<U64>()
+    var fTy = Buf<U8>()
+    var accField = Buf<U64>()
+    if (ok && a1 > a0) {
+      for (q in a0 until a1) {
+        val a = aList[q].toU64()
+        val t = if (this.iOp[a] == O_LOAD) this.iTy[a] else this.iTy[this.iA[a].toU64()]
+        val adr = if (this.iOp[a] == O_LOAD) this.iA[a] else this.iB[a]
+        val off = dof[this.li(adr.toU64())] + this.iImm[a]
+        val sz = tySize(t)
+        if (t == T_VOID || isVecTy(t) || sz == 0u64 || off + sz > this.sSize[s]) {
+          ok = false
+        } else {
+          var hit = 0xFFFFFFFFFFFFFFFFu64
+          for (fi in 0u64 until fOff.len) {
+            val o2 = fOff[fi]
+            val s2 = tySize(fTy[fi])
+            if (o2 == off && fTy[fi] == t) {
+              hit = fi
+            } else if (!(off + sz <= o2 || o2 + s2 <= off)) {
+              ok = false
+            }
+          }
+          if (ok && hit == 0xFFFFFFFFFFFFFFFFu64) {
+            if (fOff.len >= 20u64) { ok = false }
+            else {
+              hit = fOff.len
+              fOff.push(off)
+              fTy.push(t)
+            }
+          }
+          accField.push(hit)
+        }
+      }
+    }
+    if (ok && a1 > a0 && fOff.len > 0u64) {
+      val v0 = this.vTy.len
+      for (fi in 0u64 until fOff.len) {
+        this.vTy.push(fTy[fi])
+        this.vFn.push(f)
+      }
+      for (q in a0 until a1) {
+        val ai = aList[q].toU64()
+        val var0 = v0 + accField[q - a0]
+        if (this.iOp[ai] == O_LOAD) {
+          this.iOp[ai] = O_VGET
+          this.iA[ai] = NONE
+          this.iImm[ai] = var0
+        } else {
+          this.iOp[ai] = O_VSET
+          this.iB[ai] = NONE
+          this.iImm[ai] = var0
+        }
+      }
+      this.sSize[s] = 0u64
+      promoted = promoted + 1u64
+    }
+  }
+  if (promoted > 0u64) {
+    this.mem2reg(f)
+    val c = this.simplifyPhis(f)
+    val d = this.dce(f)
+  }
+  promoted
+}

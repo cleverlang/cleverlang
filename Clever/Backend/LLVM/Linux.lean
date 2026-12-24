@@ -18,7 +18,7 @@ def start (arm : Bool) : String :=
     asm ++ "\", \"~{memory}\"()\n  unreachable\n}\n"
 
 private def tls (c : Context) : M String := do
-  if c.darwin then return ← bindVal "load ptr, ptr @clv.local, align 8"
+  if c.darwin || (c.single && !c.system) then return ← bindVal "load ptr, ptr @clv.local, align 8"
   let asm := if c.arm then "mrs $0, tpidr_el0" else "movq %fs:0, $0"
   bindVal ("call ptr asm sideeffect \"" ++ asm ++ "\", \"=r,~{memory}\"()")
 
@@ -30,10 +30,12 @@ private def syscall (arm clone : Bool) (args : List String) : M String := do
     else if clone then "syscall\\0Atestq %rax, %rax\\0Ajnz 1f\\0Acallq sysio_worker\\0Aud2\\0A1:"
     else "syscall"
   let regs := if arm then
-      (if clone then "={x0},{x8},0,{x1},{x3}" else "={x0},{x8},0,{x1},{x2},{x3},{x4},{x5}") ++
+      (if clone && args.length == 6 then "={x0},{x8},0,{x1},{x3},{x2},{x4}"
+       else if clone then "={x0},{x8},0,{x1},{x3}" else "={x0},{x8},0,{x1},{x2},{x3},{x4},{x5}") ++
       ",~{cc},~{memory}"
     else
-      (if clone then "={ax},0,{di},{si},{r8}" else "={ax},0,{di},{si},{dx},{r10},{r8},{r9}") ++
+      (if clone && args.length == 6 then "={ax},0,{di},{si},{r8},{dx},{r10}"
+       else if clone then "={ax},0,{di},{si},{r8}" else "={ax},0,{di},{si},{dx},{r10},{r8},{r9}") ++
       ",~{rcx},~{r11},~{flags},~{memory}"
   let actual := ", ".intercalate (args.map ("i64 " ++ ·))
   bindVal s!"call i64 asm sideeffect \"{asm}\", \"{regs}\"({actual})"
@@ -52,13 +54,42 @@ private def atomic (op : String) (bits : Nat) (order : String) (args : List Stri
     if order == "acquire" || order == "acq_rel" then throw "invalid atomic store ordering"
     emit s!"store atomic {t} {v}, ptr {p} {order}{align}"
     return ""
-  | "cas" =>
+  | "cas" | "compare" =>
     let pair ← bindVal s!"cmpxchg ptr {p}, {t} {v}, {t} {args[2]!} {order} {failOrder}{align}"
-    bindVal ("extractvalue { " ++ t ++ ", i1 } " ++ pair ++ ", 1")
-  | "swap" | "xchg" | "fetchAdd" | "add" | "sub" | "and" | "or" =>
+    bindVal ("extractvalue { " ++ t ++ ", i1 } " ++ pair ++ (if op == "cas" then ", 1" else ", 0"))
+  | "swap" | "xchg" | "fetchAdd" | "add" | "sub" | "and" | "or" | "xor" =>
     let instr := match op with | "swap" => "xchg" | "fetchAdd" => "add" | _ => op
     bindVal s!"atomicrmw {instr} ptr {p}, {t} {v} {order}{align}"
   | _ => throw s!"unknown atomic operation {op}"
+
+/-- The checked unit validates the profile before dispatch. Each Uniform
+arm uses exactly one LLVM atomic of the declared width, never the Mixed
+cell path. Return the observed value, including on failed comparison. -/
+private def uniform (args : List String) : M String := do
+  let [p, width, op, x, expected] := args | throw "invalid Uniform ABI"
+  let key ← bindVal s!"shl i64 {width}, 4"
+  let key ← bindVal s!"or i64 {key}, {op}"
+  let done ← fresh "atomicDone"
+  let invalid ← fresh "atomicInvalid"
+  let mut arms := #[]
+  for bits in [8,16,32,64] do
+    for (name, k) in ["load","store","add","xchg","compare","sub","and","or","xor"].zipIdx do
+      arms := arms.push (bits, name, bits * 2 + k, ← fresh "atomic")
+  let cases := " ".intercalate (arms.toList.map fun (_,_,k,l) => s!"i64 {k}, label %{l}")
+  terminate s!"switch i64 {key}, label %{invalid} [ {cases} ]"
+  label invalid
+  terminate "unreachable"
+  let mut values := #[]
+  for (bits,name,_,l) in arms do
+    label l
+    let v ← resize 64 bits x
+    let vs ← if name == "compare" then do pure [p, ← resize 64 bits expected, v] else pure [p,v]
+    let r ← atomic name bits "seq_cst" vs
+    let value ← if name == "store" then pure "0" else resize bits 64 r
+    values := values.push s!"[ {value}, %{l} ]"
+    jump done
+  label done
+  bindVal s!"phi i64 {", ".intercalate values.toList}"
 
 /-- An ordinary ABI call as far as LLVM is concerned. The saved SP and
 continuation PC in the worker's jump buffer let sigreturn rejoin the same
@@ -101,17 +132,22 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   if c.globals.contains name then return "@" ++ name
   match name with
   | "sysabi_addr" => cast "ptrtoint" "ptr" "i64" args[0]!
+  | "sysabi_uniform" => uniform args
   | "sysabi_ptr" => cast "inttoptr" "i64" "ptr" args[0]!
   | "sysabi_tls" =>
     if c.single then bindVal "load ptr, ptr @clv.local, align 8" else tls c
   | "sysabi_callback" =>
     unless c.darwin do throw "LLVM: expected Darwin worker callback"
     cast "ptrtoint" "ptr" "i64" "@sysio_thread"
-  | "sysabi_raw" | "sysabi_clone" =>
+  | "sysabi_raw" | "sysabi_clone" | "sysabi_cloneJoin" =>
     if c.darwin then throw "LLVM: Linux syscall in Darwin runtime"
-    syscall c.arm (name == "sysabi_clone") args
+    syscall c.arm (name != "sysabi_raw") args
+  | "sysabi_domainWorker" => bindVal s!"call i64 @domainWorker(ptr {args[0]!}, i32 {args[1]!})"
+  | "sysabi_domainIngress" => bindVal s!"call i8 @domainIngress(ptr {args[0]!}, ptr {args[1]!})"
   | "sysabi_install" =>
-    if c.darwin then
+    -- The dynamic loader owns the platform TLS register. The single-thread
+    -- addon host keeps its Clever scratch in the same slot as Darwin.
+    if c.darwin || c.systemImports.contains "sysabi_loader_dlopen" then
       emit s!"store ptr {args[0]!}, ptr @clv.local, align 8"
       return ""
     if c.arm then
@@ -132,6 +168,9 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
   | "sysabi_dispatch" =>
     let fn ← cast "inttoptr" "i64" "ptr" args[0]!
     bindVal s!"call i64 {fn}(i64 {args[1]!}, ptr {args[2]!}, ptr {args[3]!})"
+  | "sysabi_addon_call" =>
+    let fn ← cast "inttoptr" "i64" "ptr" args[0]!
+    bindVal s!"call i64 {fn}(i64 {args[1]!}, i64 {args[2]!})"
   | "sysabi_jit_handler" => cast "ptrtoint" "ptr" "i64" "@sysio_jit_signal"
   | "sysabi_trap_handler" => cast "ptrtoint" "ptr" "i64" "@sysio_trap_signal"
   | "sysabi_jit_frame" =>
@@ -178,8 +217,8 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
     return ""
   | _ =>
     let op := (name.drop 7).toString
-    let narrow := op.endsWith "32"
-    let op := if narrow then (op.dropEnd 2).toString else op
+    let bits := ([8,16,32] : List Nat).find? (fun n => op.endsWith (toString n)) |>.getD 64
+    let op := if bits == 64 then op else (op.dropEnd (toString bits).length).toString
     let order ← match args.getLast? with
       | some "0" => pure "monotonic"
       | some "2" => pure "acquire"
@@ -187,7 +226,7 @@ def privileged (c : Context) (name : String) (args : List String) : M String := 
       | some "4" => pure "acq_rel"
       | some "5" => pure "seq_cst"
       | _ => throw s!"LLVM: unknown private operation or memory ordering {name} {args}"
-    atomic op (if narrow then 32 else 64) order args
+    atomic op bits order args
 
 /-- Override the interpreter's sequential scheduling hooks and single-step
 atomics at their definitions, leaving the dispatch and coroutine bodies in Flow. -/
@@ -230,6 +269,7 @@ def stackCheck (c : Context) : M Unit := do
   let ok ← bindVal s!"icmp uge ptr {frame}, {low}"
   terminate s!"br i1 {ok}, label %body, label %overflow{← weights false}"
   label "overflow"
+  if c.domains then emit "call void @sysio_domainFail(i32 14, i64 0)"
   trap c.arm
   label "body"
 

@@ -1,0 +1,352 @@
+package isa
+
+// =============================================================================================
+// x86-64 oracle forms and laws. Concrete instruction encoders for the forms that
+// tools/x86-oracle/verify_x64.py cross-checks exhaustively (every register combination)
+// against llvm-mc's assembler and disassembler and an independent Python field decoder:
+// ADD / SUB / ADC, IMUL, ADCX / ADOX, MULX, LEA (SIB + disp32), CRC32 (Castagnoli),
+// PCLMULQDQ, AESENC, VPSHUFB, VFMADD231PS / PD and LOCK CMPXCHG / LOCK XADD. Each form is
+// built from the proven field helpers of x64.clvr and returns a packed instruction: its bytes
+// little-endian in bits 0..63 and its byte count in bits 64..67 (`xoPack`), so the oracle sees
+// the exact length too (a dropped or extra REX, SIB or disp8 byte is caught).
+//
+// The laws are `proof by bv` over every operand value. Besides field placement they state the
+// ISA facts the oracle relies on: CRC32 is Castagnoli (0x82F63B78) and differs from IEEE
+// 802.3 CRC-32 (0xEDB88320) on every nonzero byte; ADCX and ADOX differ only in their
+// mandatory prefix; PCLMULQDQ's selector reads imm8 bits 0 and 4 only; PSHUFB zeroes a lane
+// whose selector has bit 7 set and ignores selector bits 4..6; [rsp]/[r12] need a SIB byte and
+// [rbp]/[r13] a zero disp8. Reference: Intel SDM vol. 2 (2.1-2.3, opcode tables).
+// =============================================================================================
+
+// ---- packed instructions --------------------------------------------------------------------
+
+// bytes little-endian in bits 0..63, the byte count in bits 64..67
+@noabort(strict)
+fun xoPack(bytes: U64, len: U32): U128 = bytes.toU128() | ((len & 15u32).toU128() << 64u128)
+@noabort(strict)
+fun xoBytes(p: U128): U64 = (p & 0xFFFFFFFFFFFFFFFFu128).truncU64()
+@noabort(strict)
+fun xoLen(p: U128): U32 = ((p >> 64u128) & 15u128).truncU32()
+// byte i of a packed instruction
+@noabort(strict)
+fun xoByte(p: U128, i: U32): U32 = ((xoBytes(p) >> ((i & 7u32).toU64() * 8u64)) & 255u64).truncU32()
+
+// ---- integer ALU, multiply, carry chains ----------------------------------------------------
+
+// the /r opcode of ALU group member n (0 ADD, 2 ADC, 5 SUB): op r/m64, r64 is (n << 3) | 1
+@noabort(strict)
+fun xoAluOp(n: U32): U32 = ((n & 7u32) << 3u32) | 1u32
+// ALU r/m64(dst), r64(src): REX.W op /r, mod 3
+@noabort(strict)
+fun xoAluRR(n: U32, dst: U32, src: U32): U128 = xoPack(xRR(1u32, xoAluOp(n), src, dst).toU64(), 3u32)
+@noabort(strict)
+fun xoAdd(dst: U32, src: U32): U128 = xoAluRR(0u32, dst, src)
+@noabort(strict)
+fun xoAdc(dst: U32, src: U32): U128 = xoAluRR(2u32, dst, src)
+@noabort(strict)
+fun xoSub(dst: U32, src: U32): U128 = xoAluRR(5u32, dst, src)
+// IMUL r64(dst), r/m64(src): REX.W 0F AF /r
+@noabort(strict)
+fun xoImul(dst: U32, src: U32): U128 = xoPack(x0fRR(1u32, 0xAFu32, dst, src).toU64(), 4u32)
+// ADCX / ADOX r64(dst), r/m64(src): 66 / F3 REX.W 0F 38 F6 /r
+@noabort(strict)
+fun xoAdcx(dst: U32, src: U32): U128 = xoPack(xAdcx64RR(dst, src), 6u32)
+@noabort(strict)
+fun xoAdox(dst: U32, src: U32): U128 = xoPack(xAdox64RR(dst, src), 6u32)
+// MULX hi(ModRM.reg), lo(VEX.vvvv), r/m64: VEX.LZ.F2.0F38.W1 F6 /r
+@noabort(strict)
+fun xoMulx(hi: U32, lo: U32, src: U32): U128 = xoPack(xMulx64RR(hi, lo, src), 5u32)
+
+// LEA r64, [base + idx * 2^sc + disp32]: REX.W 8D /r, mod 2, rm 100 (SIB), SIB, disp32.
+// An index of 4 (rsp) is SIB's "no index"; r12 (12) is a real index through REX.X.
+@noabort(strict)
+fun xoLeaSib(dst: U32, base: U32, idx: U32, sc: U32, disp: U32): U128 =
+  xoPack(
+    xRex(1u32, dst >> 3u32, idx >> 3u32, base >> 3u32).toU64() | (0x8Du64 << 8u64) |
+      (xModrm(2u32, dst, 4u32).toU64() << 16u64) | (xSib(sc, idx, base).toU64() << 24u64) |
+      (disp.toU64() << 32u64),
+    8u32)
+
+// ---- legacy SSE forms with an optional REX ---------------------------------------------------
+
+// does reg, rm need a REX prefix (REX.R or REX.B)?
+@noabort(strict)
+fun xoNeedRex(reg: U32, rm: U32): U32 = ((reg >> 3u32) | (rm >> 3u32)) & 1u32
+// pfx [REX] 0F mp op /r, mod 3: REX only when reg or rm is xmm8..15
+@noabort(strict)
+fun xoSseOpt(pfx: U32, mp: U32, op: U32, reg: U32, rm: U32): U128 =
+  if (xoNeedRex(reg, rm) == 1u32) {
+    xoPack(xSse3RR(pfx, 0u32, mp, op, reg, rm), 6u32)
+  } else {
+    xoPack((pfx & 255u32).toU64() | (0x0Fu64 << 8u64) | ((mp & 255u32).toU64() << 16u64) |
+      ((op & 255u32).toU64() << 24u64) | (xModrm(3u32, reg, rm).toU64() << 32u64), 5u32)
+  }
+// an imm8 appended to a packed instruction
+@noabort(strict)
+fun xoImm8(p: U128, imm: U32): U128 =
+  xoPack(xoBytes(p) | ((imm & 255u32).toU64() << ((xoLen(p) & 7u32).toU64() * 8u64)), xoLen(p) +% 1u32)
+// PCLMULQDQ xmm(dst), xmm(src), imm8: 66 [REX] 0F 3A 44 /r ib
+@noabort(strict)
+fun xoPclmul(dst: U32, src: U32, imm: U32): U128 = xoImm8(xoSseOpt(0x66u32, 0x3Au32, 0x44u32, dst, src), imm)
+// AESENC xmm(dst), xmm(src): 66 [REX] 0F 38 DC /r
+@noabort(strict)
+fun xoAesenc(dst: U32, src: U32): U128 = xoSseOpt(0x66u32, 0x38u32, 0xDCu32, dst, src)
+// CRC32 r64(dst), r/m64(src): F2 REX.W 0F 38 F1 /r (the Castagnoli polynomial)
+@noabort(strict)
+fun xoCrc32q(dst: U32, src: U32): U128 = xoPack(xSse3RR(0xF2u32, 1u32, 0x38u32, 0xF1u32, dst, src), 6u32)
+
+// ---- VEX forms -------------------------------------------------------------------------------
+
+// VPSHUFB x/ymm(dst), x/ymm(a), x/ymm(b): VEX.L.66.0F38.WIG 00 /r (always the 3-byte C4 form:
+// the 2-byte C5 form has no 0F38 map)
+@noabort(strict)
+fun xoVpshufb(l: U32, dst: U32, a: U32, b: U32): U128 =
+  xoPack(xVexRRR(2u32, 0u32, 1u32, l, 0x00u32, dst, a, b), 5u32)
+// VFMADD231PS (w 0) / VFMADD231PD (w 1) x/ymm(dst), x/ymm(a), x/ymm(b): VEX.L.66.0F38.W B8 /r
+@noabort(strict)
+fun xoVfmadd231(w: U32, l: U32, dst: U32, a: U32, b: U32): U128 =
+  xoPack(xVexRRR(2u32, w, 1u32, l, 0xB8u32, dst, a, b), 5u32)
+
+// ---- LOCK read-modify-write on [base] -------------------------------------------------------
+
+// ModRM (+ SIB) (+ disp8) of [base] with ModRM.reg = reg: base&7 == 4 (rsp, r12) needs SIB
+// 0x24; base&7 == 5 (rbp, r13) has no mod-0 form (it means RIP / disp32), so mod 1, disp8 0
+@noabort(strict)
+fun xoMemBase(reg: U32, base: U32): U32 {
+  val b = base & 7u32
+  if (b == 4u32) { xModrm(0u32, reg, 4u32) | (xSib(0u32, 4u32, 4u32) << 8u32) }
+  else if (b == 5u32) { xModrm(1u32, reg, 5u32) }
+  else { xModrm(0u32, reg, b) }
+}
+@noabort(strict)
+fun xoMemLen(base: U32): U32 = if ((base & 7u32) == 4u32 || (base & 7u32) == 5u32) { 2u32 } else { 1u32 }
+// LOCK op [base], r64(reg): F0 REX.W 0F op /r
+@noabort(strict)
+fun xoLockRM(op: U32, base: U32, reg: U32): U128 =
+  xoPack(0xF0u64 | (xRex(1u32, reg >> 3u32, 0u32, base >> 3u32).toU64() << 8u64) | (0x0Fu64 << 16u64) |
+    ((op & 255u32).toU64() << 24u64) | (xoMemBase(reg, base).toU64() << 32u64), 4u32 +% xoMemLen(base))
+@noabort(strict)
+fun xoLockCmpxchg(base: U32, reg: U32): U128 = xoLockRM(0xB1u32, base, reg)
+@noabort(strict)
+fun xoLockXadd(base: U32, reg: U32): U128 = xoLockRM(0xC1u32, base, reg)
+
+// ---- semantic models -------------------------------------------------------------------------
+
+// one bit of a reflected CRC: shift right, xor the polynomial if the bit shifted out was 1
+@noabort(strict)
+fun xoCrcBit(c: U32, poly: U32): U32 = (c >> 1u32) ^ (poly & (0u32 -% (c & 1u32)))
+// one byte of a reflected CRC register (no init / final xor: what the instructions compute)
+@noabort(strict)
+fun xoCrcByte(c: U32, b: U8, poly: U32): U32 {
+  val x0 = c ^ b.toU32()
+  val x1 = xoCrcBit(x0, poly)
+  val x2 = xoCrcBit(x1, poly)
+  val x3 = xoCrcBit(x2, poly)
+  val x4 = xoCrcBit(x3, poly)
+  val x5 = xoCrcBit(x4, poly)
+  val x6 = xoCrcBit(x5, poly)
+  val x7 = xoCrcBit(x6, poly)
+  xoCrcBit(x7, poly)
+}
+// SSE4.2 CRC32 r32, r/m8: Castagnoli. IEEE 802.3 is what zlib, gzip and ARM CRC32B compute.
+@noabort(strict)
+fun xoCrc32c8(c: U32, b: U8): U32 = xoCrcByte(c, b, 0x82F63B78u32)
+@noabort(strict)
+fun xoCrcIeee8(c: U32, b: U8): U32 = xoCrcByte(c, b, 0xEDB88320u32)
+
+// carryless product of two bytes (PCLMULQDQ on 8-bit operands): xor of the shifted copies of x
+// selected by the bits of y
+@noabort(strict)
+fun xoClmulTerm(x: U16, y: U8, k: U16): U16 = (x << (k & 7u16)) & (0u16 -% ((y.toU16() >> (k & 7u16)) & 1u16))
+@noabort(strict)
+fun xoClmul8(x: U8, y: U8): U16 {
+  val a = x.toU16()
+  xoClmulTerm(a, y, 0u16) ^ xoClmulTerm(a, y, 1u16) ^ xoClmulTerm(a, y, 2u16) ^ xoClmulTerm(a, y, 3u16) ^
+    xoClmulTerm(a, y, 4u16) ^ xoClmulTerm(a, y, 5u16) ^ xoClmulTerm(a, y, 6u16) ^ xoClmulTerm(a, y, 7u16)
+}
+// PCLMULQDQ's operand selection: imm8 bit 0 picks the qword of the first source, bit 4 of the
+// second; the pair as lo | hi << 64
+@noabort(strict)
+fun xoPclmulSel(a: U128, b: U128, imm: U8): U128 {
+  val qa = if ((imm & 1u8) == 0u8) { a & 0xFFFFFFFFFFFFFFFFu128 } else { a >> 64u128 }
+  val qb = if ((imm & 0x10u8) == 0u8) { b & 0xFFFFFFFFFFFFFFFFu128 } else { b >> 64u128 }
+  qa | (qb << 64u128)
+}
+// one lane of PSHUFB: zero if selector bit 7 is set, else table byte (sel & 15)
+@noabort(strict)
+fun xoPshufbLane(t: U128, sel: U8): U8 =
+  if ((sel & 0x80u8) != 0u8) { 0u8 } else { ((t >> ((sel & 15u8).toU128() * 8u128)) & 255u128).truncU8() }
+// ADC / ADCX / ADOX data path: a + b + carry-in, the 64-bit sum and the carry out as sum | cout << 64
+@noabort(strict)
+fun xoAddCarry(a: U64, b: U64, cin: U64): U128 {
+  val s = a +% b +% (cin & 1u64)
+  val cout = if (s < a || (s == a && (cin & 1u64) == 1u64)) { 1u128 } else { 0u128 }
+  s.toU128() | (cout << 64u128)
+}
+
+// ---- laws: integer forms ---------------------------------------------------------------------
+
+// the ALU group: the opcode's bits 3..5 name the operation, bits 0..2 are 001 (r/m64, r64)
+law xo_alu_group(n: U32): ((xoAluOp(n) >> 3u32) & 7u32) == (n & 7u32) && (xoAluOp(n) & 7u32) == 1u32 &&
+  xoAluOp(n) < 64u32
+  proof by bv
+// ADD r/m64, r64: REX.W with R from src and B from dst, opcode 01, mod 3, 3 bytes
+law xo_add_fields(dst: U32, src: U32): {
+  val p = xoAdd(dst, src)
+  xoLen(p) == 3u32 && xoByte(p, 0u32) == (0x48u32 | ((src >> 3u32) & 1u32) << 2u32 | ((dst >> 3u32) & 1u32)) &&
+    xoByte(p, 1u32) == 0x01u32 && xoByte(p, 2u32) == (0xC0u32 | (src & 7u32) << 3u32 | (dst & 7u32)) &&
+    (xoBytes(p) >> 24u64) == 0u64
+}
+  proof by bv
+// SUB and ADC differ from ADD in the opcode byte alone (29 and 11 against 01)
+law xo_sub_is_add_op(dst: U32, src: U32): (xoSub(dst, src) ^ xoAdd(dst, src)) == (0x28u128 << 8u128)
+  proof by bv
+law xo_adc_is_add_op(dst: U32, src: U32): (xoAdc(dst, src) ^ xoAdd(dst, src)) == (0x10u128 << 8u128)
+  proof by bv
+// IMUL r64, r/m64: the destination is ModRM.reg (REX.R), the source ModRM.rm (REX.B)
+law xo_imul_fields(dst: U32, src: U32): {
+  val p = xoImul(dst, src)
+  xoLen(p) == 4u32 && xoByte(p, 1u32) == 0x0Fu32 && xoByte(p, 2u32) == 0xAFu32 &&
+    ((xoByte(p, 0u32) >> 2u32) & 1u32) == ((dst >> 3u32) & 1u32) && (xoByte(p, 0u32) & 1u32) == ((src >> 3u32) & 1u32) &&
+    ((xoByte(p, 3u32) >> 3u32) & 7u32) == (dst & 7u32) && (xoByte(p, 3u32) & 7u32) == (src & 7u32)
+}
+  proof by bv
+// ADCX and ADOX are one encoding but for the mandatory prefix (66 against F3)
+law xo_adcx_adox_prefix_only(dst: U32, src: U32): (xoAdcx(dst, src) ^ xoAdox(dst, src)) == (0x66u128 ^ 0xF3u128)
+  proof by bv
+// ADCX's legacy opcode byte F6 is MULX's VEX opcode byte (map 0F38 in both)
+law xo_adcx_mulx_f6(dst: U32, src: U32, hi: U32, lo: U32): xoByte(xoAdcx(dst, src), 4u32) == xoByte(xoMulx(hi, lo, src), 3u32) &&
+  xoByte(xoAdcx(dst, src), 3u32) == 0x38u32 && (xoByte(xoMulx(hi, lo, src), 1u32) & 31u32) == 2u32
+  proof by bv
+// MULX: VEX.LZ.F2.0F38.W1: pp 3 (F2), L 0, W 1, the low half's register inverted in vvvv
+law xo_mulx_vex(hi: U32, lo: U32, src: U32): {
+  val b2 = xoByte(xoMulx(hi, lo, src), 2u32)
+  (b2 & 3u32) == 3u32 && ((b2 >> 2u32) & 1u32) == 0u32 && (b2 >> 7u32) == 1u32 && ((b2 >> 3u32) & 15u32) == ((lo & 15u32) ^ 15u32)
+}
+  proof by bv
+// the ADC data path: the sum and carry out are the 65-bit sum of a, b and the carry in
+law xo_add_carry(a: U64, b: U64, cin: U64): xoAddCarry(a, b, cin) == (a.toU128() + b.toU128() + (cin & 1u64).toU128())
+  proof by bv
+// LEA with SIB: REX.R/X/B from dst/idx/base, mod 2 rm 100, SIB scale/index/base, disp32 last
+law xo_lea_fields(dst: U32, base: U32, idx: U32, sc: U32, disp: U32): {
+  val p = xoLeaSib(dst, base, idx, sc, disp)
+  xoLen(p) == 8u32 && xoByte(p, 0u32) == (0x48u32 | ((dst >> 3u32) & 1u32) << 2u32 | ((idx >> 3u32) & 1u32) << 1u32 | ((base >> 3u32) & 1u32)) &&
+    xoByte(p, 1u32) == 0x8Du32 && xoByte(p, 2u32) == (0x84u32 | (dst & 7u32) << 3u32) &&
+    xoByte(p, 3u32) == ((sc & 3u32) << 6u32 | (idx & 7u32) << 3u32 | (base & 7u32)) && (xoBytes(p) >> 32u64) == disp.toU64()
+}
+  proof by bv
+// an index of rsp is SIB's "no index": the index field is 100 with REX.X clear, so rsp can
+// never be scaled (the oracle never asks for it); r12 keeps REX.X set and is a real index
+law xo_lea_rsp_no_index(dst: U32, base: U32, idx: U32, sc: U32, disp: U32): (idx & 15u32) != 4u32 || {
+  val p = xoLeaSib(dst, base, idx, sc, disp)
+  ((xoByte(p, 3u32) >> 3u32) & 7u32) == 4u32 && ((xoByte(p, 0u32) >> 1u32) & 1u32) == 0u32
+}
+  proof by bv
+
+// ---- laws: CRC32 (Castagnoli) against IEEE 802.3 CRC-32 --------------------------------------
+
+// CRC32 r64, r/m64: F2 REX.W 0F 38 F1 /r; F0 is the r/m8 form (opcode bit 0 is the width)
+law xo_crc32q_fields(dst: U32, src: U32): {
+  val p = xoCrc32q(dst, src)
+  xoLen(p) == 6u32 && xoByte(p, 0u32) == 0xF2u32 && ((xoByte(p, 1u32) >> 3u32) & 1u32) == 1u32 &&
+    xoByte(p, 2u32) == 0x0Fu32 && xoByte(p, 3u32) == 0x38u32 && xoByte(p, 4u32) == 0xF1u32 &&
+    ((xoByte(p, 5u32) >> 3u32) & 7u32) == (dst & 7u32) && (xoByte(p, 5u32) & 7u32) == (src & 7u32)
+}
+  proof by bv
+// the instruction's polynomial is Castagnoli's: flipping data bit 7 xors in 0x82F63B78
+law xo_crc32c_poly(c: U32, b: U8): (xoCrc32c8(c, b ^ 0x80u8) ^ xoCrc32c8(c, b)) == 0x82F63B78u32
+  proof by bv
+// zlib's CRC-32 is IEEE 802.3: the same flip xors in 0xEDB88320
+law xo_crc32_ieee_poly(c: U32, b: U8): (xoCrcIeee8(c, b ^ 0x80u8) ^ xoCrcIeee8(c, b)) == 0xEDB88320u32
+  proof by bv
+// the two never agree once the register and data byte differ in the low byte: x86 CRC32
+// cannot stand in for zlib's CRC-32 on any input that is not all zero
+law xo_crc32c_not_ieee(c: U32, b: U8): ((c ^ b.toU32()) & 255u32) == 0u32 || xoCrc32c8(c, b) != xoCrcIeee8(c, b)
+  proof by bv
+// both are linear over GF(2) (no init / final xor in the instruction): registers and data xor
+law xo_crc32c_linear(c1: U32, c2: U32, b1: U8, b2: U8):
+  xoCrc32c8(c1 ^ c2, b1 ^ b2) == (xoCrc32c8(c1, b1) ^ xoCrc32c8(c2, b2))
+  proof by bv
+
+// ---- laws: PCLMULQDQ, AESENC (optional REX) ------------------------------------------------------
+
+// xmm0..7 only: no REX, 66 0F 3A 44 /r ib, 6 bytes
+law xo_pclmul_no_rex(dst: U32, src: U32, imm: U32): (dst & 15u32) >= 8u32 || (src & 15u32) >= 8u32 || {
+  val p = xoPclmul(dst, src, imm)
+  xoLen(p) == 6u32 && xoByte(p, 0u32) == 0x66u32 && xoByte(p, 1u32) == 0x0Fu32 && xoByte(p, 2u32) == 0x3Au32 &&
+    xoByte(p, 3u32) == 0x44u32 && xoByte(p, 5u32) == (imm & 255u32)
+}
+  proof by bv
+// xmm8..15 anywhere: REX (after the mandatory 66) with R and B from the registers, W 0, 7 bytes
+law xo_pclmul_rex(dst: U32, src: U32, imm: U32): ((dst & 15u32) < 8u32 && (src & 15u32) < 8u32) || {
+  val p = xoPclmul(dst, src, imm)
+  xoLen(p) == 7u32 && xoByte(p, 0u32) == 0x66u32 &&
+    xoByte(p, 1u32) == (0x40u32 | ((dst >> 3u32) & 1u32) << 2u32 | ((src >> 3u32) & 1u32)) &&
+    xoByte(p, 4u32) == 0x44u32 && xoByte(p, 6u32) == (imm & 255u32)
+}
+  proof by bv
+// PCLMULQDQ reads imm8 bits 0 and 4 only
+law xo_pclmul_sel_bits(a: U128, b: U128, imm: U8): xoPclmulSel(a, b, imm) == xoPclmulSel(a, b, imm & 0x11u8)
+  proof by bv
+// the carryless product is commutative and distributes over xor (GF(2)[x] multiplication)
+law xo_clmul_comm(x: U8, y: U8): xoClmul8(x, y) == xoClmul8(y, x)
+  proof by bv
+law xo_clmul_xor(x: U8, y: U8, z: U8): xoClmul8(x, y ^ z) == (xoClmul8(x, y) ^ xoClmul8(x, z))
+  proof by bv
+// AESENC is the same optional-REX 0F 38 form as PCLMULQDQ's 0F 3A: opcode DC, no imm
+law xo_aesenc_fields(dst: U32, src: U32): {
+  val p = xoAesenc(dst, src)
+  xoLen(p) == 5u32 + xoNeedRex(dst, src) && xoByte(p, xoLen(p) - 2u32) == 0xDCu32 &&
+    xoByte(p, xoLen(p) - 3u32) == 0x38u32 && xoByte(p, 0u32) == 0x66u32 &&
+    ((xoByte(p, xoLen(p) - 1u32) >> 3u32) & 7u32) == (dst & 7u32)
+}
+  proof by bv
+
+// ---- laws: VEX (VPSHUFB, VFMADD231) ----------------------------------------------------------
+
+// VPSHUFB: C4, map 0F38, W 0, pp 66, opcode 00, the first source inverted in vvvv
+law xo_vpshufb_vex(l: U32, dst: U32, a: U32, b: U32): {
+  val p = xoVpshufb(l, dst, a, b)
+  xoLen(p) == 5u32 && xoByte(p, 0u32) == 0xC4u32 && (xoByte(p, 1u32) & 31u32) == 2u32 &&
+    (xoByte(p, 2u32) >> 7u32) == 0u32 && (xoByte(p, 2u32) & 3u32) == 1u32 && ((xoByte(p, 2u32) >> 2u32) & 1u32) == (l & 1u32) &&
+    ((xoByte(p, 2u32) >> 3u32) & 15u32) == ((a & 15u32) ^ 15u32) && xoByte(p, 3u32) == 0u32
+}
+  proof by bv
+// PSHUFB zeroes a lane whose selector has bit 7 set
+law xo_pshufb_zero(t: U128, sel: U8): (sel & 0x80u8) == 0u8 || xoPshufbLane(t, sel) == 0u8
+  proof by bv
+// and ignores selector bits 4..6 (a 128-bit lane has 16 bytes)
+law xo_pshufb_low_nibble(t: U128, sel: U8): xoPshufbLane(t, sel) == xoPshufbLane(t, sel & 0x8Fu8)
+  proof by bv
+// VFMADD231PD is VFMADD231PS with VEX.W set: one bit apart
+law xo_vfmadd_ps_pd(l: U32, dst: U32, a: U32, b: U32): (xoVfmadd231(1u32, l, dst, a, b) ^ xoVfmadd231(0u32, l, dst, a, b)) == (0x80u128 << 16u128)
+  proof by bv
+
+// ---- laws: LOCK and the [base] addressing rules -------------------------------------------
+
+// LOCK first, REX.W next; CMPXCHG (B1) and XADD (C1) differ in the opcode byte alone
+law xo_lock_forms(base: U32, reg: U32): {
+  val p = xoLockCmpxchg(base, reg)
+  xoByte(p, 0u32) == 0xF0u32 && (xoByte(p, 1u32) & 0xF8u32) == 0x48u32 && xoByte(p, 2u32) == 0x0Fu32 &&
+    (p ^ xoLockXadd(base, reg)) == ((0xB1u128 ^ 0xC1u128) << 24u128)
+}
+  proof by bv
+// [rsp] / [r12]: mod 00, rm 100 and the SIB byte 0x24 (no index, base 100)
+law xo_mem_sib(base: U32, reg: U32): (base & 7u32) != 4u32 || {
+  val p = xoLockCmpxchg(base, reg)
+  xoLen(p) == 6u32 && (xoByte(p, 4u32) & 0xC7u32) == 0x04u32 && xoByte(p, 5u32) == 0x24u32
+}
+  proof by bv
+// [rbp] / [r13]: mod 00 would mean RIP + disp32, so mod 01 with a zero disp8
+law xo_mem_disp8(base: U32, reg: U32): (base & 7u32) != 5u32 || {
+  val p = xoLockCmpxchg(base, reg)
+  xoLen(p) == 6u32 && (xoByte(p, 4u32) & 0xC7u32) == 0x45u32 && xoByte(p, 5u32) == 0u32
+}
+  proof by bv
+// any other base: one ModRM byte, mod 00, rm the base, REX.B its high bit
+law xo_mem_plain(base: U32, reg: U32): (base & 7u32) == 4u32 || (base & 7u32) == 5u32 || {
+  val p = xoLockCmpxchg(base, reg)
+  xoLen(p) == 5u32 && (xoByte(p, 4u32) >> 6u32) == 0u32 && (xoByte(p, 4u32) & 7u32) == (base & 7u32) &&
+    (xoByte(p, 1u32) & 1u32) == ((base >> 3u32) & 1u32) && ((xoByte(p, 4u32) >> 3u32) & 7u32) == (reg & 7u32)
+}
+  proof by bv

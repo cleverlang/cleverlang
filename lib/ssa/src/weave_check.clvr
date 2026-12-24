@@ -1,0 +1,168 @@
+package ssa
+
+import weave.*
+
+// =============================================================================================
+// Weave Stage 2 on lib/ssa: the final ARM64 words / x86-64 bytes of a compiled graph are
+// verified by the lib/weave replay checker in one linear pass before they are handed out.
+//
+// lib/ssa emits no plan, so the contract is lifted (lib/weave/src/replay_lift.clvr) from the
+// bytes, the host ABI (four raw word arguments x0..x3 / rdi rsi rdx rcx, the result in x0 / rax,
+// the callee-saved set including the pinned ctx and memory-base registers) and no relocations.
+// wrCheck then re-derives every claim: each instruction decodes to an understood form, every
+// register / flag / frame piece read is defined on every path, every callee-saved register is
+// back at RET, the stack is balanced, and every branch lands on an instruction of the unit.
+// =============================================================================================
+
+// the host entry ABI of ssaCompileArm64 / ssaCompileX64
+fun ssaWeaveAbi(arch: U8): WrAbi =
+  if (arch == SSA_ARCH_ARM64) { wrAbiA64(4u32, 0u32, 1u32, 0u32, true) }
+  else { wrAbiX64(X64_SYSV_ARGS, 4u32, 0u32, 1u32, 0u32) }
+
+// lift the contract of `bytes` into k (lib/ssa emits no relocations: t stays empty) and check it:
+// 0 = accepted, wrErr(class, step, pc) otherwise
+fun ssaWeaveVerify(bytes: &Buf<U8>, arch: U8, k: &mut WeaveContract, t: &mut WeaveTables, r: &mut ReplayState): U64 {
+  val abi = ssaWeaveAbi(arch)
+  val cm = Buf<U32>()
+  wtClear(t)
+  wrLiftUnit(bytes, abi, t, k, r)
+  wrCheck(k, bytes, abi, t, cm, r)
+}
+
+// check only, against a contract kept from ssaWeaveVerify: the replay a host runs before each
+// execution of cached code
+fun ssaWeaveRecheck(bytes: &Buf<U8>, arch: U8, k: &WeaveContract, t: &WeaveTables, r: &mut ReplayState): U64 {
+  val cm = Buf<U32>()
+  wrCheck(k, bytes, ssaWeaveAbi(arch), t, cm, r)
+}
+
+// ssaCompileArm64, then the replay check of the emitted words (copied to `bytes`): the word count,
+// or 0 if compilation or verification fails (`res` holds the check's result)
+fun ssaCompileArm64Checked(abi: &SsaAbiConfig, work: &mut Slice<U32>, ir: &mut IrState, code: &mut Slice<U32>,
+                           bytes: &mut Buf<U8>, k: &mut WeaveContract, t: &mut WeaveTables, r: &mut ReplayState,
+                           res: &mut U64): U64 {
+  val n = ssaCompileArm64(abi, work, ir, code)
+  bytes.clear()
+  if (n == 0u64) { return 0u64 }
+  for (i in 0u64 until n) { bytes.pushLe32(code[i]) }
+  res = ssaWeaveVerify(bytes, SSA_ARCH_ARM64, k, t, r)
+  if (res != 0u64) { return 0u64 }
+  n
+}
+
+fun ssaCompileX64Checked(abi: &SsaAbiConfig, work: &mut Slice<U32>, ir: &mut IrState, code: &mut Slice<U8>,
+                         bytes: &mut Buf<U8>, k: &mut WeaveContract, t: &mut WeaveTables, r: &mut ReplayState,
+                         res: &mut U64): U64 {
+  val n = ssaCompileX64(abi, work, ir, code)
+  bytes.clear()
+  if (n == 0u64) { return 0u64 }
+  for (i in 0u64 until n) { bytes.push(code[i]) }
+  res = ssaWeaveVerify(bytes, SSA_ARCH_X64, k, t, r)
+  if (res != 0u64) { return 0u64 }
+  n
+}
+
+// ---- reference graphs: real units for the replay harness --------------------------------------------
+
+const SSA_WEAVE_UNITS: U64 = 3u64
+
+private fun swConst(w: &mut Slice<U32>, g: &mut IrState, x: U64): U64 =
+  irEmit(w, g, 0u64, IR_CONST, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, x)
+
+private fun swOp(w: &mut Slice<U32>, g: &mut IrState, b: U64, op: U64, x: U64, y: U64): U64 =
+  irEmit(w, g, b, if (op < 0x71u64) { IR_CMP } else { IR_BINOP }, if (op < 0x71u64) { IR_TY_I32 } else { IR_TY_I64 },
+         IR_PURE, x, y, op, 0u64)
+
+private fun swRet(w: &mut Slice<U32>, g: &mut IrState, b: U64, x: U64) {
+  val at = irReserveArgs(g, 1u64)
+  irSetArg(w, at, x)
+  irSetTerm(w, b, TERM_RET, IR_NONE, at, 1u64, 0u64)
+}
+
+private fun swParam(w: &mut Slice<U32>, g: &mut IrState, k: U64): U64 =
+  irEmit(w, g, 0u64, IR_PARAM, IR_TY_I64, IR_PURE, IR_NONE, IR_NONE, IR_NONE, k)
+
+// unit 0, scan: sum of the words [mem + 16 + 8 i] (i < n) that exceed lim, stored to [mem], returns 1
+// unit 1, mix:  straight-line multiply / xor / shift / compare / select, a store, the select returned
+// unit 2, gate: two returns: p1 + p2 when p1 < p2, else the word at [mem + 16]
+fun ssaWeaveGraph(unit: U64, w: &mut Slice<U32>, g: &mut IrState) {
+  if (unit == 0u64) {
+    val entry = irNewBlock(w, g)
+    val head = irNewBlock(w, g)
+    val body = irNewBlock(w, g)
+    val done = irNewBlock(w, g)
+    val n = swParam(w, g, 1u64)
+    val lim = swParam(w, g, 2u64)
+    val zero = swConst(w, g, 0u64)
+    val one = swConst(w, g, 1u64)
+    val eight = swConst(w, g, 8u64)
+    val hdr = swConst(w, g, 16u64)
+    irSetTerm(w, entry, TERM_JMP, IR_NONE, head, IR_NO_BLK, 0u64)
+    var phi = [0u64; 2]
+    for (k in 0u64 until 2u64) {
+      val at = irReserveArgs(g, 2u64)
+      irSetArg(w, at, irPair(zero, entry))
+      phi[k] = irEmit(w, g, head, IR_PHI, IR_TY_I64, 0u64, IR_NONE, IR_NONE, 2u64, at)
+    }
+    val more = swOp(w, g, head, 0x54u64, phi[0], n)
+    irSetTerm(w, head, TERM_BR_IF, more, done, body, 0u64)
+    val off = swOp(w, g, body, 0x7Eu64, phi[0], eight)
+    val addr = swOp(w, g, body, 0x7Cu64, off, hdr)
+    val v = irEmit(w, g, body, IR_LOAD, IR_TY_I64, IR_MEM_READ, addr, 0u64, 0x29u64, 0u64)
+    val big = swOp(w, g, body, 0x54u64, lim, v)
+    val x = irEmit(w, g, body, IR_SELECT, IR_TY_I64, IR_PURE, v, zero, big, 0u64)
+    val n0 = swOp(w, g, body, 0x7Cu64, phi[0], one)
+    val n1 = swOp(w, g, body, 0x7Cu64, phi[1], x)
+    irSetArg(w, irImmLo(w, phi[0]) + 1u64, irPair(n0, body))
+    irSetArg(w, irImmLo(w, phi[1]) + 1u64, irPair(n1, body))
+    irSetTerm(w, body, TERM_JMP, IR_NONE, head, IR_NO_BLK, 0u64)
+    irEmit(w, g, done, IR_STORE, IR_TY_VOID, IR_MEM_WRITE, zero, phi[1], 0x37u64, 0u64)
+    swRet(w, g, done, one)
+  } else if (unit == 1u64) {
+    val entry = irNewBlock(w, g)
+    val p1 = swParam(w, g, 1u64)
+    val p2 = swParam(w, g, 2u64)
+    val seven = swConst(w, g, 7u64)
+    val three = swConst(w, g, 3u64)
+    val eight = swConst(w, g, 8u64)
+    val a = swOp(w, g, entry, 0x7Eu64, p1, p2)
+    val b = swOp(w, g, entry, 0x85u64, a, p1)
+    val c = swOp(w, g, entry, 0x7Cu64, b, seven)
+    val d = swOp(w, g, entry, 0x88u64, c, three)
+    val e = swOp(w, g, entry, 0x7Du64, d, p2)
+    val lt = swOp(w, g, entry, 0x53u64, e, p1)
+    val s = irEmit(w, g, entry, IR_SELECT, IR_TY_I64, IR_PURE, e, p1, lt, 0u64)
+    irEmit(w, g, entry, IR_STORE, IR_TY_VOID, IR_MEM_WRITE, eight, e, 0x37u64, 0u64)
+    swRet(w, g, entry, s)
+  } else {
+    val entry = irNewBlock(w, g)
+    val yes = irNewBlock(w, g)
+    val no = irNewBlock(w, g)
+    val p1 = swParam(w, g, 1u64)
+    val p2 = swParam(w, g, 2u64)
+    val hdr = swConst(w, g, 16u64)
+    val lt = swOp(w, g, entry, 0x54u64, p1, p2)
+    irSetTerm(w, entry, TERM_BR_IF, lt, no, yes, 0u64)
+    val sum = swOp(w, g, yes, 0x7Cu64, p1, p2)
+    swRet(w, g, yes, sum)
+    val v = irEmit(w, g, no, IR_LOAD, IR_TY_I64, IR_MEM_READ, hdr, 0u64, 0x29u64, 0u64)
+    swRet(w, g, no, v)
+  }
+}
+
+// compile reference unit `unit` for `arch` with the Wasm host ABI, checked: the code is in `bytes`
+// (also when the check fails). Returns the replay result (0 = accepted), or 0xFFFF on a compile failure.
+fun ssaWeaveUnit(unit: U64, arch: U8, bytes: &mut Buf<U8>, k: &mut WeaveContract, t: &mut WeaveTables, r: &mut ReplayState): U64 {
+  var w = Buf<U32>.zeros(SSA_ARENA_WORDS)
+  var g = irInitState()
+  ssaWeaveGraph(unit, w, g)
+  var res = 0xFFFFu64
+  if (arch == SSA_ARCH_ARM64) {
+    var code = [0u32; 2048]
+    ssaCompileArm64Checked(ssaAbiWasmArm64(), w, g, code, bytes, k, t, r, res)
+  } else {
+    var code = [0u8; 8192]
+    ssaCompileX64Checked(ssaAbiWasmX64(), w, g, code, bytes, k, t, r, res)
+  }
+  if (bytes.len == 0u64) { 0xFFFFu64 } else { res }
+}

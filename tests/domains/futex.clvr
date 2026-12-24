@@ -1,0 +1,50 @@
+partial fun domainWorker(d: Domain, id: U32): U64 {
+  if (d.imageLen() != 0) {
+    if (id == 0) {
+      d.store64(8, 0x12345678ffffffffu64)
+      if (d.fetchAdd32(8, 1) != 0xffffffffu32 || d.load64(8) != 0x1234567800000000u64) { return 0 }
+      if (d.wait64(0, 0, ~0u64) != 0) { return 0 }
+    } else if (d.wait32(0, 0, ~0u64) != 0) { return 0 }
+    return 1
+  }
+  for (i in 0u64 until 25000u64) { d.fetchAdd32(0, 1) }
+  if (id == 0) {
+    if (d.swap32(12, 17) != 0 || d.cas32(12, 9, 21) != 17 || d.cas32(12, 17, 23) != 17) { return 0 }
+  }
+  // Timeouts must not contribute to the notification cohort at offset 4.
+  if (d.wait32(8, 1, ~0u64) != 1 || d.wait32(8, 0, 1000000) != 2) { return 0 }
+  var request = 0u64
+  if (!d.receive(request) || request != id.toU64()) { return 0 }
+  if (d.wait32(4, 0, ~0u64) != 0) { return 0 }
+  id.toU64() + 1
+}
+partial fun domainIngress(io: Io, ports: Ports): U8 {
+  if (ports.count() == 2) {
+    if (ports.waiters(0, 2) != 2 || ports.notify(0, 2) != 2) { return 8 }
+    if (ports.join(0).result != 1 || ports.join(1).result != 1) { return 9 }
+    return 0
+  }
+  // Register in a known non-index order. No sleeps or polling.
+  for (i in 0u64 until 4u64) {
+    val id = (i + 2) % 4
+    if (!ports.send(id.truncU32(), id) || ports.waiters(4, i.truncU32() + 1) != i.truncU32() + 1) { return 1 }
+  }
+  val total = ports.load32(0)
+  if (total != 100000 || ports.load32(12) != 23) { return 2 }
+  val first = ports.notify(4, 1)
+  if (first != 1 || ports.join(2).result != 3) { return 3 }
+  ports.cancel(3)
+  if (!ports.join(3).cancelled) { return 4 }
+  val rest = ports.notify(4, ~0u32)
+  if (rest != 2 || ports.notify(4, 1) != 0) { return 5 }
+  if (ports.join(0).result != 1 || ports.join(1).result != 2) { return 6 }
+  io.out.printU64(total.toU64())
+  io.out.printU64(first.toU64())
+  io.out.printU64(rest.toU64())
+  0
+}
+partial fun main(io: Io, threads: Threads): U8 {
+  val status = threads.run(4, SharedMem(16, 4), b"", io)
+  if (status != 0) { return status }
+  threads.run(2, SharedMem(16, 0), b"mixed", io)
+}

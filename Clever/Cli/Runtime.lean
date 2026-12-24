@@ -15,7 +15,7 @@ compiler was built with:
     cc -O3 -I$(RT) out.c $(RT)/clever_cuda.c -lcuda -lnvrtc -lm -lpthread
 
 Lake does not track `include_str`: after editing a runtime or `lib/std` file, edit this
-comment too (rev 79) so the binary is rebuilt with it.
+comment too (rev 81) so the binary is rebuilt with it.
 
 -/
 
@@ -33,6 +33,7 @@ def files : List (String × String) := [
   ("clever_sys.c", include_str "../../runtime/clever_sys.c"),
   ("clever_io.c", include_str "../../runtime/clever_io.c"),
   ("clever_uring.c", include_str "../../runtime/clever_uring.c"),
+  ("clever_addon.c", include_str "../../runtime/clever_addon.c"),
   ("clever_prof.h", include_str "../../runtime/clever_prof.h"),
   ("clever_prof.c", include_str "../../runtime/clever_prof.c"),
   ("clever_cuda.h", include_str "../../runtime/clever_cuda.h"),
@@ -51,6 +52,9 @@ def stdFiles : List (String × String) :=
   ("src/sys/clever.toml", include_str "../../lib/std/src/sys/clever.toml"),
   ("clever.toml", include_str "../../lib/std/clever.toml"),
   ("src/algebra.clvr", include_str "../../lib/std/src/algebra.clvr"),
+  ("src/inflate_fast.clvr", include_str "../../lib/std/src/inflate_fast.clvr"),
+  ("src/inflate_fast_laws.clvr", include_str "../../lib/std/src/inflate_fast_laws.clvr"),
+  ("src/inflate_fast_laws.proofs.json", include_str "../../lib/std/src/inflate_fast_laws.proofs.json"),
   ("src/std.clvr", include_str "../../lib/std/src/std.clvr"),
   ("src/async/async.clvr", include_str "../../lib/std/src/async/async.clvr"),
   ("src/base64/base64.clvr", include_str "../../lib/std/src/base64/base64.clvr"),

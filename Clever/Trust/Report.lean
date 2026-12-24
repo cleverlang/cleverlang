@@ -876,6 +876,10 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
     rs := add { sec := "tested", label := "secret erasure",
                 text := erase ++ "; machine code: `clever secrets F --verify-bin`",
                 items := names.map .str } rs
+  if (core.findFunc? "clever_main").any (·.params.any (·.ty == .record "ThreadsAt")) then
+    rs := add { sec := "trusted", label := "Threads (not sandboxable)",
+                text := "OS launch/join/exit, TLS and stack guards, private mapping disposal, read-only image protection, SC machine atomics, futex compare/park and wake",
+                items := ["Threads", "Domain", "Ports"].map .str } rs
   -- `--sandbox` (Backend.Sandbox): the kernel enforces the capabilities this build can exercise
   if i.host.sandbox || core.netPolicy.isSome then
     let caps := Backend.Sandbox.capsOf m
@@ -938,6 +942,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
         (if ops.any (·.startsWith "clever_fs_") then ["pinned directory descriptors and kernel no-follow semantics"] else []) ++
         (if ops.any (·.startsWith "clever_net_") then ["socket descriptor ownership and readiness notifications"] else []) ++
         (if ops.any (·.startsWith "clever_io_random") then ["OS entropy unless CLEVER_SEED is set"] else []) ++
+        (if ops.any (·.startsWith "clever_addon_") then ["unrestricted native code and foreign memory (NativeAddon)"] else []) ++
         (if ops.any (·.startsWith "clever_jit_") then ["dynamic executable code generation (JIT) and handle-table isolation"] else [])
       rs := add { sec := "assumed", label := "platform I/O",
                   text := ", ".intercalate assumptions, items := assumptions.map .str } rs

@@ -21,7 +21,7 @@ Not built: fault-injecting oracle models (`--faults`, they need the `Clock`/`Net
 namespace Clever.Cli.Sim
 
 def usage : List String :=
-  ["clever sim F --entry f [--seeds N] [--from S] [--expect V] [args...]"]
+  ["clever sim F [--entry f] [--seed S | --seeds N --from S] [--expect V] [args...]"]
 
 structure Opts where
   entry : Option String := none
@@ -33,6 +33,9 @@ structure Opts where
 partial def parse : List String → Opts → Except String Opts
   | [], o => .ok o
   | "--entry" :: f :: rest, o => parse rest { o with entry := some f }
+  | "--seed" :: n :: rest, o => match Driver.parseNat? n with
+    | some k => parse rest { o with start := k, seeds := 1 }
+    | none => .error s!"--seed: not a number: {n}"
   | "--seeds" :: n :: rest, o => match Driver.parseNat? n with
     | some k => parse rest { o with seeds := k }
     | none => .error s!"--seeds: not a number: {n}"
@@ -46,12 +49,28 @@ def cmdSim (file : String) (rest : List String) : IO UInt32 := do
   let o ← match parse rest {} with
     | .ok o => pure o
     | .error e => IO.eprintln s!"clever sim: {e}"; return 2
-  let some entry := o.entry | IO.eprintln "clever sim: --entry f is required"; return 2
+  let entry := o.entry.getD "main"
   let src ← try Driver.loadSource file catch e => do
     IO.eprintln s!"clever: cannot read {file}: {e}"; return 2
   let core ← match Driver.frontend src with
     | .ok c => pure c
     | .error e => IO.eprintln (Driver.formatError file e); return 1
+  if entry == "main" && (core.findFunc? "clever_main").any (·.params.any (·.ty == .record "ThreadsAt")) then
+    for k in [0:o.seeds] do
+      let seed := o.start + k
+      let w : Flow.Interp.World := { seed, traceDomains := o.seeds == 1, args := o.args.toArray.map String.toUTF8 }
+      match Driver.runMainCore core w with
+      | .error e => IO.eprintln s!"seed {seed}: {e}"; return 1
+      | .ok r =>
+        if o.seeds == 1 then
+          for line in r.world.domainTrace do IO.println line
+          (← IO.getStdout).write r.out
+          (← IO.getStderr).write r.err
+        let ok := o.expect.map (· == r.render) |>.getD (r.outcome matches .ok (.uint .w8 0) | .ok .unit)
+        if o.seeds == 1 || !ok then IO.println s!"seed {seed}: {r.render}"
+        if !ok then return 1
+    IO.println s!"{o.seeds} seeds passed"
+    return 0
   unless (core.funcs.find? (·.name == entry)).any (fun f => f.isSuspend && f.isExport) do
     IO.eprintln s!"clever sim: `{entry}` is not an `export suspend fun` of {file}"
     return 2
@@ -81,6 +100,7 @@ def cmdSim (file : String) (rest : List String) : IO UInt32 := do
 
 def dispatch (argv : List String) : Option (IO UInt32) :=
   match argv with
+  | "sim" :: "--seed" :: seed :: file :: rest => some (cmdSim file ("--seed" :: seed :: rest))
   | "sim" :: file :: rest => some (cmdSim file rest)
   | _ => none
 

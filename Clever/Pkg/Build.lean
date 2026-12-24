@@ -278,6 +278,8 @@ in the cache for it (none without the caches). -/
 structure CodeUnit where
   ir : Option String
   obj : Option FilePath
+  /-- Of a program that loads addons (`CGU.Part.addon`). -/
+  addon : Bool := false
   deriving Inhabited
 
 /-- A backend that makes the executable without a C compiler (`Cli.LLVM.native`; it is above
@@ -789,6 +791,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     match Driver.checkFreestandingBuild core m with
     | .ok _ => pure ()
     | .error e => fail e
+  let caps := Backend.Sandbox.capsOf m
   let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   let jobs ← if rq.jobs == 0 then cpuCount else pure rq.jobs
   -- keep the finished executable, and remember its entry under this very source
@@ -824,15 +827,20 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       return .ok { out := rq.out, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
                    flow := fst, ms := ← elapsedMs t0 }
   let entry ← if rq.kind == .exe then
-      match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none) with
+      match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none) with
       | .ok l => pure l
       | .error e => fail e
     else pure []
   let runtime ← if rq.kind == .exe then
-      match Driver.ioRuntimeC platform with
+      match Driver.ioRuntimeC platform caps.nativeAddon with
       | .ok c => pure c
       | .error e => fail e
     else pure ""
+  let (m, entry) ← if rq.kind == .exe && caps.nativeAddon then
+      match Driver.cAddonABI core m with
+      | .ok (m, wrappers) => pure (m, wrappers ++ entry)
+      | .error e => fail e
+    else pure (m, entry)
   -- 3. the C units
   let split ← phase timing "emit C" (IO.lazyPure fun _ =>
     if rq.split then Backend.C.emitCSplitWith .native m host rq.maxFnsPerUnit else .error "single")
@@ -887,7 +895,8 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let linkPaths : List String := rq.links.map fun (p : FilePath) => p.toString
   let linkArgs : List String := match rq.kind with
     | .exe => (target.map (·.linkPre)).getD [] ++ flags ++ objPaths ++ linkPaths ++ rq.profile.ldflags ++ stripLd ++
-        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++ (target.map (·.linkPost)).getD []
+        ltoLink.getD [] ++ ["-o", tmpOut.toString, "-lpthread"] ++
+        (if caps.nativeAddon then Driver.addonLink platform else []) ++ (target.map (·.linkPost)).getD []
     | .object => ["-r", "-nostdlib"] ++ objPaths ++ ["-o", tmpOut.toString]
   let lr ← phase timing "link" <| IO.Process.output { cmd := cc, args := linkArgs.toArray }
   if lr.exitCode != 0 then

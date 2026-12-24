@@ -211,7 +211,7 @@ private def simple (c : Context) : Inst → M Unit
   | .addr d a => do assign c d (← addr c a)
   | .load d _ a | .vload d _ _ a => do
     let t := (← lookup c d).ty
-    assign c d (← bindVal s!"load {ty t}, ptr {← addr c a true}{memoryAttrs c a}{loadRange c d t}")
+    assign c d (← bindVal s!"load {ty t}, ptr {← addr c a true}{memoryAttrs c a true}{loadRange c d t}")
   | .store _ a x | .vstore _ _ a x => do
     emit s!"store {← typed c x}, ptr {← addr c a true}{memoryAttrs c a}"
   | .memcpy dst src n => do copy "memmove" (← addr c dst) (← addr c src) (toString n)
@@ -235,7 +235,9 @@ private def simple (c : Context) : Inst → M Unit
     let p ← cast "ptrtoint" "ptr" "i64" (← value c ctx)
     emit s!"call void @sysio_parallel(i64 {← value c count}, i64 {p}, i64 ptrtoint (ptr {fn} to i64))"
   | .call kind ds name args => call c kind ds name args
-  | .trap .. => trap c.arm
+  | .trap reason site => do
+    if c.domains then emit s!"call void @sysio_domainFail(i32 {reason.code}, i64 {site + 1})"
+    trap c.arm
   | .ret vs => ret c vs
   | .br l => do jump (← destLabel c l)
   | .brIf cond l => do
@@ -264,6 +266,7 @@ private partial def instructions (ctx : Context) (xs : List Inst) (initial : Opt
     | .loop l body =>
       let top ← fresh "bb"
       label top
+      if c.domains then emit "call void @sysio_domainCut()"
       instructions { c with labels := (l,top) :: c.labels } body (forgetWrites c facts body)
     | .ite cond t e =>
       let yes ← fresh "bb"
@@ -410,6 +413,12 @@ structure Options where
   stackReserve : Nat := 262144
   /-- `HostOpts.x86Level`. -/
   x86Level : Nat := 1
+  /-- The program runs domains (`Threads`): `domainWorker` and what it calls stop and fail as a
+  domain. Only in an executable of one module (`emitLLVM`). -/
+  domains : Bool := false
+  /-- The program loads addons (`NativeAddon`), which call its exports by name. Only in an
+  executable of one module (`emitLLVM`). -/
+  addon : Bool := false
 
 private def libraryStackCheck (limit : String) (c : Context) : M Unit := do
   let frame ← cast "ptrtoint" "ptr" "i64" (← intrinsic "frameaddress.p0" "ptr" [("i32","0")])
@@ -445,7 +454,15 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
   let c := { c with laneMasks := LaneBound.maskVectors isTemp f.body }
   let c := { c with laneReds := if c.arm then {} else
     LaneBound.reductions isTemp f.body }
-  let c := { c with pointers := info.pointers, bounds := Std.HashMap.ofList f.loadBounds }
+  -- Both !range and the arithmetic flags derived from it require the
+  -- specific single-assignment load, not later writes to the same slot.
+  let mut bounds : Std.HashMap LocalId Nat := {}
+  for (d,hi) in f.loadBounds do
+    let some l := locals.get? d | continue
+    let .bv w := l.ty | continue
+    if !l.mutable && 0 < hi && hi < w.modulus then
+      bounds := bounds.insert d (min hi (bounds.getD d hi))
+  let c := { c with pointers := info.pointers, bounds }
   let sym ← target c f.name
   let cc := c.cc.getD f.name ""
   let takesLimit := c.limited.contains f.name
@@ -512,7 +529,14 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
           pure { c with limit := some limit }
         else pure c
       if c.guarded && c.bare then stackCheck c
-      instructions c f.body
+      if c.guarded && c.domains then emit "call void @sysio_domainCut()"
+      let mut facts : Optimize.Facts := {}
+      for (ln, limit) in info.countLimits do
+        let hi := min limit (Optimize.range facts .w64 (.local ln)).hi
+        let fits ← bindVal s!"icmp ule i64 {← value c (.local ln)}, {hi}"
+        discard <| intrinsic "assume" "void" [("i1", fits)]
+        facts := { facts with ranges := facts.ranges.insert ln ⟨0, hi⟩ }
+      instructions c f.body facts
       unless ← getTheState (·.closed) do
         if f.results.isEmpty then ret c [] else trap c.arm
     line "}\n"
@@ -544,8 +568,15 @@ def function (ctx : Context) (m : Flow.Module) (opts : Options) (f : Func) : M U
     terminate (if f.results.isEmpty then "ret void" else s!"ret {resultTy f.results} {r}")
     line "}\n"
   if let some n := f.export_ then
-    if !c.system && (!c.bare || n == "clever_main") then
-      exportWrapper c n (if c.bare then (if c.cguSystem then "dso_local hidden " else "hidden ") else "") sym cc (shared ++ " nobuiltin \"no-builtins\"")
+    -- an executable shows the linker its entry, the entries of its domains (which only the
+    -- runtime calls) and, to an addon it loads, the functions the program exports
+    let link? := if c.system then none
+      else if !c.bare then some ""
+      else if n == "clever_main" then some (if c.cguSystem then "dso_local hidden " else "hidden ")
+      else if opts.domains && ["domainWorker", "domainIngress"].contains n then some "hidden "
+      else if opts.addon then some "" else none
+    if let some link := link? then
+      exportWrapper c n link sym cc (shared ++ " nobuiltin \"no-builtins\"")
         f.paramTys f.results info.params names (opts.exports.getD f.name {})
         (do if takesLimit then pure ["i64 " ++ (← stackLimitArg c)] else pure [])
 
@@ -583,10 +614,18 @@ def conventions (m : Flow.Module) (arm system : Bool) :
 def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (globals : List String)
     (opts : Options := {}) (cguSystem := false) (cguCross : Std.HashSet String := {}) : M Unit := do
   let (cc,coldFns) := conventions m arm system
+  -- Only the checked worker closure needs stop cuts. Shared helpers may
+  -- also run on the supervisor, so the failure leaf still checks TLS.
+  let workerFns := if opts.domains && !system then
+      ((CallGraph.visit (CallGraph.edges m) "domainWorker").run {}).2.num
+    else {}
   let mut systemImports := {}
-  if system && darwin then
+  if system then
     for im in m.imports do
-      if let some abi := Darwin.systemImport im then
+      let abi := if im.name.startsWith "sysabi_loader_" then
+          some { im with name := (im.name.drop "sysabi_loader_".length).toString }
+        else if darwin then Darwin.systemImport im else none
+      if let some abi := abi then
         declare s!"declare {resultTy abi.results} @{abi.name}{prototype abi}"
         systemImports := Std.HashMap.insert systemImports im.name abi
   let tag := if system then "os" else "app"
@@ -646,7 +685,7 @@ def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (global
   let mut jobs := #[]
   for f in m.funcs do
     jobs := jobs.push (f, next)
-    next := next + f.extents.length + 1
+    next := next + f.params.length + 1
   modify fun s => { s with nextScope := next }
   let render (job : Func × Nat) : Except String (String × Std.HashSet String) := do
     let (f, scope) := job
@@ -654,13 +693,14 @@ def unit (m : Flow.Module) (arm darwin system bare single crypto : Bool) (global
       arm, darwin, system, systemImports, single, crypto, names, data, globals, bare, variadic, cc, coldFns, dataAlign,
       limited, secretBodies, leaves, freshFns, zeroize := opts.zeroize, cguCross, cguSystem
       x86Level := opts.x86Level
+      domains := workerFns.contains f.name
       exits := system && f.name == "die"
       guarded := recs.contains f.name
       secret := isSecret f.name }
     match (function c m opts f).run { nextScope := scope } with
     | .error e => throw s!"in {f.name}: {e}"
     | .ok (_, st) =>
-      if st.nextScope > scope + f.extents.length + 1 then throw s!"in {f.name}: LLVM: alias scope count"
+      if st.nextScope > scope + f.params.length + 1 then throw s!"in {f.name}: LLVM: alias scope count"
       return ("\n".intercalate st.out.toList, st.decls)
   for (text, decls) in ← Par.parMapE render jobs do
     modify fun s => { s with out := s.out.push text, decls := decls.fold (·.insert ·) s.decls }
@@ -704,7 +744,7 @@ def emitLLVM (app : Flow.Module) (arm : Bool) (runtime : Option Runtime := none)
                   "i32 @sysio_enter() nounwind","void @sysio_leave(i32) nounwind",
                   "void @sysio_parallel(i64, i64, i64) nounwind"] do
         declare ("declare " ++ sig)
-    unit app arm darwin false runtime.isSome false crypto [] opts
+    unit app arm darwin false runtime.isSome (runtime.any (·.single)) crypto [] opts
   let (_,st) ← render.run {}
   return "\n".intercalate (st.out.toList ++ st.decls.toList.mergeSort) ++ "\n"
 

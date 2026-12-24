@@ -1,0 +1,141 @@
+package nat
+
+// =============================================================================================
+// Complete unrolling of small counted loops with constant bounds: a canonical loop {header,
+// body} running a constant number of iterations (start and bound constants) whose copies fit a
+// size budget becomes straight-line code. The header phis are threaded through the copies;
+// their uses after the loop take the final values. Afterwards SROA / SCCP see constant indices.
+// =============================================================================================
+
+const UNROLL_MAX_TRIP: U64 = 64u64
+const UNROLL_BUDGET: U64 = 1600u64
+
+partial fun M.unrollLoops(&mut this, f: U32): U64 {
+  if (this.isRtFn(f)) { return 0u64 }
+  var count = 0u64
+  var again = true
+  var guard = 0u64
+  while (again && guard < 64u64) {
+    again = false
+    guard = guard + 1u64
+    var c = newCfg()
+    this.computeCfg(f, c)
+    var lp = newLoops()
+    this.findLoops(f, c, lp)
+    var l = lp.header.len
+    while (l > 0u64 && !again) {
+      l = l - 1u64
+      var iv = newIv()
+      if (lp.bodyCnt[l] == 2u32 && this.findIV(c, lp, l.truncU32(), iv) && iv.v[IV_LATCH] == iv.v[IV_BODY]) {
+        if (this.unrollLoop(f, lp, l.truncU32(), iv)) {
+          count = count + 1u64
+          again = true
+          val e = this.simplifyCfg(f)
+        }
+      }
+    }
+  }
+  count
+}
+
+partial fun M.unrollLoop(&mut this, f: U32, lp: &Loops, l: U32, iv: &Iv): Bool {
+  val h = lp.header[l.toU64()]
+  val b = iv.v[IV_BODY]
+  val pre = iv.v[IV_PRE]
+  val start = iv.v[IV_START]
+  val n = iv.v[IV_N]
+  if (!this.isC(start) || !this.isC(n)) { return false }
+  val s0 = this.cv(start)
+  val e0 = this.cv(n)
+  if (iv.v[IV_SIGNED] == 1u32 || e0 <= s0) { return false }
+  val trip = e0 - s0
+  if (trip > UNROLL_MAX_TRIP) { return false }
+  // header: only phis, the compare and the branch
+  var phis = Buf<U32>()
+  var inits = Buf<U32>()
+  var nexts = Buf<U32>()
+  var i = this.bFirst[h.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_PHI) {
+      val pl = this.iX[ii]
+      if (this.listLen(pl) != 4u64) { return false }
+      var ini = NONE
+      var nx = NONE
+      for (q in 0u64 until 2u64) {
+        if (this.listAt(pl, 2u64 * q) == pre) { ini = this.listAt(pl, 2u64 * q + 1u64) } else { nx = this.listAt(pl, 2u64 * q + 1u64) }
+      }
+      if (ini == NONE || nx == NONE) { return false }
+      phis.push(i)
+      inits.push(ini)
+      nexts.push(nx)
+    } else if (i != iv.v[IV_CMP] && op != O_CBR) {
+      return false
+    }
+    i = this.iNext[ii]
+  }
+  // the compare must have no other use than the branch
+  // body size budget
+  var bodyN = 0u64
+  i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val op = this.iOp[i.toU64()]
+    if (op == O_PHI || op == O_CALL || op == O_CALLI) {
+      if (op == O_CALL || op == O_CALLI) { return false }
+    }
+    bodyN = bodyN + 1u64
+    i = this.iNext[i.toU64()]
+  }
+  if (bodyN * trip > UNROLL_BUDGET) { return false }
+  // straight-line copies in a new block
+  val u = this.newBlock(f)
+  var cur = Buf<U32>()          // current value of each header phi
+  for (k in 0u64 until phis.len) { cur.push(inits[k]) }
+  var map = Buf<U32>()
+  for (q in 0u64 until this.nLoc(f)) { map.push(NONE) }
+  for (it in 0u64 until trip) {
+    // the phis of this iteration
+    for (k in 0u64 until phis.len) { map[this.li(phis[k].toU64())] = cur[k] }
+    i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val ii = i.toU64()
+      val op = this.iOp[ii]
+      if (op != O_BR) {
+        var x = this.iX[ii]
+        if (op == O_SYSCALL) {
+          var items = Buf<U32>()
+          for (r in 0u64 until this.listLen(x)) {
+            val v = this.listAt(x, r)
+            items.push(if (v != NONE && this.li(v.toU64()) < map.len && map[this.li(v.toU64())] != NONE) map[this.li(v.toU64())] else v)
+          }
+          x = this.newList(items)
+        }
+        var a = this.iA[ii]
+        var bb = this.iB[ii]
+        var cc = this.iC[ii]
+        if (a != NONE && this.li(a.toU64()) < map.len && map[this.li(a.toU64())] != NONE) { a = map[this.li(a.toU64())] }
+        if (bb != NONE && this.li(bb.toU64()) < map.len && map[this.li(bb.toU64())] != NONE) { bb = map[this.li(bb.toU64())] }
+        if (cc != NONE && this.li(cc.toU64()) < map.len && map[this.li(cc.toU64())] != NONE) { cc = map[this.li(cc.toU64())] }
+        val ni = this.mkInst(op, this.iTy[ii], a, bb, cc, this.iImm[ii], x)
+        map.push(NONE)
+        this.append(u, ni)
+        map[this.li(ii)] = ni
+      }
+      i = this.iNext[ii]
+    }
+    for (k in 0u64 until phis.len) {
+      val nx = nexts[k]
+      cur[k] = if (this.li(nx.toU64()) < map.len && map[this.li(nx.toU64())] != NONE) map[this.li(nx.toU64())] else nx
+    }
+  }
+  // after the loop the header phis hold their final values
+  val exit = iv.v[IV_EXIT]
+  this.br(u, exit)
+  this.retarget(pre, h, u)
+  this.renamePhiPred(exit, h, u)
+  for (k in 0u64 until phis.len) { this.replaceAllUses(f, phis[k], cur[k]) }
+  // the old loop is unreachable now
+  this.removeUnreachable(f)
+  true
+}

@@ -465,3 +465,27 @@ unsafe fun procReset(scratch: RawPtr) {
   putWord(scratch, 0, 0)
   sysabi_darwin_sigprocmask(3, scratch, 0)
 }
+
+@domains
+extern fun sysabi_darwin_pthread_join(t: U64, result: U64): U32
+extern fun sysabi_darwin_pthread_exit(result: U64)
+
+unsafe fun domainReadOnly(p: RawPtr, n: U64): Bool = sysabi_darwin_mprotect(addr(p), n, 1) == 0
+unsafe fun domainTimedPark(p: RawPtr, ns: U64) { parkFor(p, 1, ns) }
+unsafe fun domainLaunch(d: RawPtr, id: U64): Bool {
+  val t = domainMapping(tlsSize)
+  if (!sysabi_present(t)) { return false }
+  domainInstall(d, t, id)
+  val attr = tls(512)
+  if (sysabi_darwin_pthread_attr_init(attr) != 0) { unmap(t, tlsSize); return false }
+  val started = sysabi_darwin_pthread_attr_setstacksize(attr, 8388608) == 0 &&
+    sysabi_darwin_pthread_create(offset(d, 16), addr(attr), sysabi_callback(), t) == 0
+  sysabi_darwin_pthread_attr_destroy(attr)
+  if (!started) { unmap(t, tlsSize) }
+  started
+}
+unsafe fun domainJoinThread(d: RawPtr) {
+  if (sysabi_darwin_pthread_join(wordAt(d, 16), 0) != 0) { die(126) }
+  unmap(getPtr(d, 24), tlsSize)
+}
+unsafe fun domainExitThread() { sysabi_darwin_pthread_exit(0) }

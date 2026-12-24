@@ -1,0 +1,651 @@
+package nat
+import isa.*
+
+// ---- integer, float and vector selection (AArch64) ----
+
+partial fun Isel.intInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  val t = m.iTy[ii]
+  val a = m.iA[ii]
+  val b = m.iB[ii]
+  val sf = sfOf(t)
+  val narrowT = t == T_I8 || t == T_I16
+  if (op == O_ADD || op == O_SUB) {
+    var x = a
+    var y = b
+    if (op == O_ADD && this.isConst(m, x) && !this.isConst(m, y)) {
+      x = b
+      y = a
+    }
+    // madd / msub: a * b + c with a single-use multiply
+    if (!narrowT) {
+      val yi = y.toU64()
+      val xi = x.toU64()
+      if (m.iOp[yi] == O_MUL && this.fusable(m, y, i) && this.vr[m.li(yi)] == NONE) {
+        this.fused[m.li(yi)] = 1u8
+        val d = this.reg(m, mf, i)
+        val __h15 = this.reg(m, mf, m.iA[yi])
+        val __h16 = this.reg(m, mf, m.iB[yi])
+        val __h17 = this.reg(m, mf, x)
+        val z = this.e3(mf, if (op == O_ADD) A_MADD else A_MSUB, d, __h15, __h16, __h17, 0u64, sf)
+        return
+      }
+      if (op == O_ADD && m.iOp[xi] == O_MUL && this.fusable(m, x, i) && this.vr[m.li(xi)] == NONE) {
+        this.fused[m.li(xi)] = 1u8
+        val d = this.reg(m, mf, i)
+        val __h18 = this.reg(m, mf, m.iA[xi])
+        val __h19 = this.reg(m, mf, m.iB[xi])
+        val __h20 = this.reg(m, mf, y)
+        val z = this.e3(mf, A_MADD, d, __h18, __h19, __h20, 0u64, sf)
+        return
+      }
+      // add carry flag directly: x + zext(adco) -> adc d, x, xzr when C still holds adco
+      if (op == O_ADD) {
+        if (m.iOp[yi] == O_ZEXT && m.iOp[m.iA[yi].toU64()] == O_ADCO && this.regs[IS_FLAGS] == m.iA[yi].toU64()) {
+          val d = this.reg(m, mf, i)
+          val rx0 = this.reg(m, mf, x)
+          val z = this.e(mf, A_ADC, d, rx0, 31u32, 0u64, sf)
+          return
+        }
+        if (m.iOp[xi] == O_ZEXT && m.iOp[m.iA[xi].toU64()] == O_ADCO && this.regs[IS_FLAGS] == m.iA[xi].toU64()) {
+          val d = this.reg(m, mf, i)
+          val ry0 = this.reg(m, mf, y)
+          val z = this.e(mf, A_ADC, d, ry0, 31u32, 0u64, sf)
+          return
+        }
+      }
+      // add with a shifted operand: x + (z << k) or x + (z >> k)
+      if (m.iOp[yi] == O_SHL && this.isConst(m, m.iB[yi]) && this.fusable(m, y, i) && this.vr[m.li(yi)] == NONE && this.cval(m, m.iB[yi]) < tyBits(t)) {
+        this.fused[m.li(yi)] = 1u8
+        val d = this.reg(m, mf, i)
+        val __h21 = this.reg(m, mf, x)
+        val __h22 = this.reg(m, mf, m.iA[yi])
+        val __h23 = this.cval(m, m.iB[yi])
+        val z = this.e(mf, if (op == O_ADD) A_ADDSHL else A_SUBSHL, d, __h21, __h22, __h23, sf)
+        return
+      }
+      if (op == O_ADD && m.iOp[yi] == O_LSHR && this.isConst(m, m.iB[yi]) && this.fusable(m, y, i) && this.vr[m.li(yi)] == NONE && this.cval(m, m.iB[yi]) < tyBits(t)) {
+        this.fused[m.li(yi)] = 1u8
+        val d = this.reg(m, mf, i)
+        val __h21 = this.reg(m, mf, x)
+        val __h22 = this.reg(m, mf, m.iA[yi])
+        val __h23 = this.cval(m, m.iB[yi])
+        val z = this.e(mf, A_ADDLSR, d, __h21, __h22, __h23, sf)
+        return
+      }
+    }
+    val d0 = if (narrowT) mf.newVreg(0u8) else this.reg(m, mf, i)
+    val rx = this.reg(m, mf, x)
+    if (this.isConst(m, y) && (addImmOk(this.cval(m, y) & tyMask(t)) || addImmOk((0u64 -% this.cval(m, y)) & tyMask(t)))) {
+      val cv = this.cval(m, y) & tyMask(t)
+      val neg = (0u64 -% cv) & tyMask(t)
+      var useOp = op
+      var imm = cv
+      if (!addImmOk(cv)) {
+        useOp = if (op == O_ADD) O_SUB else O_ADD
+        imm = neg
+      }
+      if (!narrowT && t != T_I64) {
+        // 32-bit: wrap modulo 2^32 is free in w registers
+      }
+      val sh = if (imm >= 4096u64) 2u64 else 0u64
+      val iv = if (imm >= 4096u64) imm >> 12u64 else imm
+      val z = this.e(mf, if (useOp == O_ADD) A_ADDI else A_SUBI, d0, rx, NONE, iv, sf | sh)
+    } else {
+      val __h24 = this.reg(m, mf, y)
+      val z = this.e(mf, if (op == O_ADD) A_ADD else A_SUB, d0, rx, __h24, 0u64, sf)
+    }
+    val __h25 = this.reg(m, mf, i)
+    if (narrowT) { this.narrow(mf, __h25, d0, t) }
+    return
+  }
+  if (op == O_AND || op == O_OR || op == O_XOR) {
+    if (op == O_AND && this.fused[m.li(ii)] == 4u8) { return }
+    var x = a
+    var y = b
+    if (this.isConst(m, x) && !this.isConst(m, y)) {
+      x = b
+      y = a
+    }
+    val d = this.reg(m, mf, i)
+    // x & ~y -> bic, ~x & y -> bic, x | ~y -> orn, ~x | y -> orn
+    val yi = y.toU64()
+    val xi = x.toU64()
+    if ((op == O_AND || op == O_OR) && !this.isConst(m, x) && !this.isConst(m, y)) {
+      if (m.iOp[yi] == O_XOR && this.fused[m.li(yi)] == 1u8) {
+        val rx0 = this.reg(m, mf, x)
+        val __h26 = this.reg(m, mf, m.iA[yi])
+        val z = this.e(mf, if (op == O_AND) A_BIC else A_ORN, d, rx0, __h26, 0u64, sf)
+        if (op == O_OR && (narrowT || t == T_I1)) { this.narrow(mf, d, d, t) }
+        return
+      }
+      if (m.iOp[xi] == O_XOR && this.fused[m.li(xi)] == 1u8) {
+        val ry0 = this.reg(m, mf, y)
+        val __h26b = this.reg(m, mf, m.iA[xi])
+        val z = this.e(mf, if (op == O_AND) A_BIC else A_ORN, d, ry0, __h26b, 0u64, sf)
+        if (op == O_OR && (narrowT || t == T_I1)) { this.narrow(mf, d, d, t) }
+        return
+      }
+    }
+    val rx = this.reg(m, mf, x)
+    if (this.isConst(m, y)) {
+      val cv = this.cval(m, y) & tyMask(t)
+      val enc = bitmaskImm(cv, t == T_I64)
+      if (enc != 0xFFFFu32) {
+        val opc = if (op == O_AND) 0u64 else if (op == O_OR) 1u64 else 2u64
+        val z = this.e(mf, A_LOGI, d, rx, NONE, enc.toU64(), sf | (opc << 4u64))
+        return
+      }
+    }
+    val __h27 = this.reg(m, mf, y)
+    val z = this.e(mf, if (op == O_AND) A_AND else if (op == O_OR) A_ORR else A_EOR, d, rx, __h27, 0u64, sf)
+    return
+  }
+  if (op == O_MUL) {
+    val d0 = if (narrowT) mf.newVreg(0u8) else this.reg(m, mf, i)
+    val __h28 = this.reg(m, mf, a)
+    val __h29 = this.reg(m, mf, b)
+    val z = this.e3(mf, A_MADD, d0, __h28, __h29, 31u32, 0u64, sf)
+    val __h30 = this.reg(m, mf, i)
+    if (narrowT) { this.narrow(mf, __h30, d0, t) }
+    return
+  }
+  if (op == O_UMULH || op == O_SMULH) {
+    val __h31 = this.reg(m, mf, i)
+    val __h32 = this.reg(m, mf, a)
+    val __h33 = this.reg(m, mf, b)
+    val z = this.e(mf, if (op == O_UMULH) A_UMULH else A_SMULH, __h31, __h32, __h33, 0u64, 1u64)
+    return
+  }
+  if (op == O_UDIV || op == O_UREM || op == O_SDIV || op == O_SREM) {
+    val signed = op == O_SDIV || op == O_SREM
+    var ra = this.reg(m, mf, a)
+    var rb = this.reg(m, mf, b)
+    if (signed && narrowT) {
+      ra = this.sext(mf, ra, t)
+      rb = this.sext(mf, rb, t)
+    }
+    val q = if (op == O_UDIV || op == O_SDIV) (if (narrowT && signed) mf.newVreg(0u8) else this.reg(m, mf, i)) else mf.newVreg(0u8)
+    val z = this.e(mf, if (signed) A_SDIV else A_UDIV, q, ra, rb, 0u64, sf)
+    if (op == O_UREM || op == O_SREM) {
+      // r = a - q * b
+      val r0 = if (narrowT && signed) mf.newVreg(0u8) else this.reg(m, mf, i)
+      val z2 = this.e3(mf, A_MSUB, r0, q, rb, ra, 0u64, sf)
+      val __h34 = this.reg(m, mf, i)
+      if (narrowT && signed) { this.narrow(mf, __h34, r0, t) }
+    } else if (narrowT && signed) {
+      val __h35 = this.reg(m, mf, i)
+      this.narrow(mf, __h35, q, t)
+    }
+    return
+  }
+  if (op == O_SHL || op == O_LSHR || op == O_ASHR) {
+    val w = tyBits(t)
+    var ra = this.reg(m, mf, a)
+    if (op == O_ASHR && narrowT) { ra = this.sext(mf, ra, t) }
+    val d0 = if (narrowT && op != O_LSHR) mf.newVreg(0u8) else this.reg(m, mf, i)
+    if (this.isConst(m, b)) {
+      val k = this.cval(m, b) & (w - 1u64)
+      val ww = if (sf == 1u64) 64u64 else 32u64
+      if (op == O_SHL) {
+        // lsl #k = ubfm #(-k mod ww), #(ww-1-k)
+        val z = this.e(mf, A_UBFM, d0, ra, NONE, (((ww - k) % ww) << 8u64) | (ww - 1u64 - k), sf)
+      } else if (op == O_LSHR) {
+        val z = this.e(mf, A_UBFM, d0, ra, NONE, (k << 8u64) | (ww - 1u64), sf)
+      } else {
+        val z = this.e(mf, A_SBFM, d0, ra, NONE, (k << 8u64) | (ww - 1u64), sf)
+      }
+    } else {
+      val __h36 = this.reg(m, mf, b)
+      val z = this.e(mf, if (op == O_SHL) A_LSLV else if (op == O_LSHR) A_LSRV else A_ASRV, d0, ra, __h36, 0u64, sf)
+    }
+    val __h37 = this.reg(m, mf, i)
+    if (narrowT && op != O_LSHR) { this.narrow(mf, __h37, d0, t) }
+    return
+  }
+  if (op == O_ROTR || op == O_ROTL) {
+    val w = tyBits(t)
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    if (!narrowT) {
+      if (this.isConst(m, b)) {
+        var k = this.cval(m, b) % w
+        if (op == O_ROTL) { k = (w - k) % w }
+        val z = this.e(mf, A_EXTR, d, ra, NONE, k, sf)
+        return
+      }
+      var rk = this.reg(m, mf, b)
+      if (op == O_ROTL) {
+        val nk = mf.newVreg(0u8)
+        val z = this.e(mf, A_SUB, nk, 31u32, rk, 0u64, sf)
+        rk = nk
+      }
+      val z = this.e(mf, A_RORV, d, ra, rk, 0u64, sf)
+      return
+    }
+    // 8/16-bit: (x >> k | x << (w - k)) & mask, k mod w
+    val rk0 = this.reg(m, mf, b)
+    val k = mf.newVreg(0u8)
+    val z1 = this.e(mf, A_LOGI, k, rk0, NONE, bitmaskImm(w - 1u64, false).toU64(), 0u64)
+    var kr = k
+    if (op == O_ROTL) {
+      // rotl by k = rotr by (w - k) mod w
+      val wk = mf.newVreg(0u8)
+      val wv = mf.newVreg(0u8)
+      this.movi(mf, wv, w)
+      val z2 = this.e(mf, A_SUB, wk, wv, k, 0u64, 0u64)
+      val wk2 = mf.newVreg(0u8)
+      val z3 = this.e(mf, A_LOGI, wk2, wk, NONE, bitmaskImm(w - 1u64, false).toU64(), 0u64)
+      kr = wk2
+    }
+    val lo = mf.newVreg(0u8)
+    val z4 = this.e(mf, A_LSRV, lo, ra, kr, 0u64, 0u64)
+    val wv2 = mf.newVreg(0u8)
+    this.movi(mf, wv2, w)
+    val sh = mf.newVreg(0u8)
+    val z5 = this.e(mf, A_SUB, sh, wv2, kr, 0u64, 0u64)
+    val hi = mf.newVreg(0u8)
+    val z6 = this.e(mf, A_LSLV, hi, ra, sh, 0u64, 0u64)
+    val o = mf.newVreg(0u8)
+    val z7 = this.e(mf, A_ORR, o, lo, hi, 0u64, 0u64)
+    this.narrow(mf, d, o, t)
+    return
+  }
+  if (op == O_ZEXT) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    // narrow values are kept zero-extended: a 32-bit move zero-extends to 64
+    val st = m.iTy[a.toU64()]
+    // (32-bit results live in w registers, whose writes clear bits 32..63)
+    this.mov(mf, d, ra)
+    return
+  }
+  if (op == O_SEXT) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    val st = m.iTy[a.toU64()]
+    val sb = tyBits(st)
+    val z = this.e(mf, A_SBFM, d, ra, NONE, sb - 1u64, sf)
+    if (t == T_I8 || t == T_I16) { this.narrow(mf, d, d, t) }
+    return
+  }
+  if (op == O_TRUNC) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    if (t == T_I32) {
+      if (zero32(m, a, 0u64) || this.trunc32NoExt(m, i)) { this.mov(mf, d, ra) }
+      else { val z = this.e(mf, A_UBFM, d, ra, NONE, 31u64, 0u64) }
+      return
+    }
+    this.narrow(mf, d, ra, t)
+    return
+  }
+  if (op == O_BITCAST) {
+    val __h38 = this.reg(m, mf, i)
+    val __h39 = this.reg(m, mf, a)
+    this.mov(mf, __h38, __h39)
+    return
+  }
+  if (op == O_CLZ) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    val st = m.iTy[a.toU64()]
+    if (st == T_I64 || st == T_I32) {
+      val z = this.e(mf, A_CLZ, d, ra, NONE, 0u64, sfOf(st))
+      return
+    }
+    // narrow: clz32 - (32 - w)
+    val c32 = mf.newVreg(0u8)
+    val z = this.e(mf, A_CLZ, c32, ra, NONE, 0u64, 0u64)
+    val z2 = this.e(mf, A_SUBI, d, c32, NONE, 32u64 - tyBits(st), 0u64)
+    return
+  }
+  if (op == O_CTZ) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    val st = m.iTy[a.toU64()]
+    var src = ra
+    if (st == T_I8 || st == T_I16) {
+      // ctz(x | 1 << w): ctz(0) = w
+      val o = mf.newVreg(0u8)
+      val z = this.e(mf, A_LOGI, o, ra, NONE, bitmaskImm(1u64 << tyBits(st), false).toU64(), 1u64 << 4u64)
+      src = o
+    }
+    val rb = mf.newVreg(0u8)
+    val sfx = if (st == T_I64) 1u64 else 0u64
+    val z = this.e(mf, A_RBIT, rb, src, NONE, 0u64, sfx)
+    val z2 = this.e(mf, A_CLZ, d, rb, NONE, 0u64, sfx)
+    return
+  }
+  if (op == O_POPCNT) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    val fv = mf.newVreg(1u8)
+    val z = this.e(mf, A_FMOVG2F, fv, ra, NONE, 0u64, 1u64 | 2u64)
+    val cv = mf.newVreg(1u8)
+    val z2 = this.e(mf, A_VCNT, cv, fv, NONE, 0u64, 0u64)
+    val z3 = this.e(mf, A_FMOVF2G, d, cv, NONE, 0u64, 1u64 | 2u64)
+    return
+  }
+  if (op == O_BSWAP) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    if (t == T_I64) { val z = this.e(mf, A_REV, d, ra, NONE, 0u64, 1u64) }
+    else if (t == T_I32) { val z = this.e(mf, A_REV, d, ra, NONE, 0u64, 0u64) }
+    else if (t == T_I16) { val z = this.e(mf, A_REV, d, ra, NONE, 0u64, 4u64) }
+    else { this.mov(mf, d, ra) }
+    return
+  }
+  if (op == O_UMIN || op == O_UMAX) {
+    val d = this.reg(m, mf, i)
+    val ra = this.reg(m, mf, a)
+    val rb = this.reg(m, mf, b)
+    val z = this.e(mf, A_CMP, NONE, ra, rb, 0u64, sf)
+    val z2 = this.e3(mf, A_CSEL, d, ra, rb, NONE, if (op == O_UMIN) AC_LO else AC_HI, sf)
+    return
+  }
+  mf.regs[15u64] = 2u64
+}
+
+partial fun zero32(m: &M, v: U32, d: U64): Bool {
+  if (v == NONE || d >= 4u64) { return false }
+  val vi = v.toU64(); val op = m.iOp[vi]
+  if (op == O_ZEXT) { return tyBits(m.iTy[m.iA[vi].toU64()]) <= 32u64 }
+  if (op == O_CONST) { return m.iImm[vi] <= 0xFFFFFFFFu64 }
+  if (op == O_LSHR && m.iTy[vi] == T_I64) { return (m.isC(m.iB[vi]) && (m.cv(m.iB[vi]) & 63u64) >= 32u64) || zero32(m, m.iA[vi], d + 1u64) }
+  if (op == O_AND && m.iTy[vi] == T_I64) { return (m.isC(m.iB[vi]) && m.cv(m.iB[vi]) <= 0xFFFFFFFFu64) || zero32(m, m.iA[vi], d + 1u64) || zero32(m, m.iB[vi], d + 1u64) }
+  if ((op == O_OR || op == O_XOR) && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) && zero32(m, m.iB[vi], d + 1u64) }
+  if (op == O_UMIN && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) || zero32(m, m.iB[vi], d + 1u64) }
+  if ((op == O_UDIV || op == O_UREM) && m.iTy[vi] == T_I64) { return zero32(m, m.iA[vi], d + 1u64) }
+  op == O_CLZ || op == O_CTZ || op == O_POPCNT || (op == O_SELECT && zero32(m, m.iB[vi], d + 1u64) && zero32(m, m.iC[vi], d + 1u64))
+}
+
+// true when every use of a T_I32 trunc lives in the same block and only reads its low 32 bits
+partial fun Isel.trunc32NoExt(&this, m: &M, i: U32): Bool {
+  val u = this.uses[m.li(i.toU64())]
+  if (u == 0u32) { return true }
+  var seen = 0u32
+  var j = m.iNext[i.toU64()]
+  while (j != NONE) {
+    val ji = j.toU64()
+    val ops = m.operands(j)
+    var hit = false
+    for (q in 0u64 until ops.len) { if (ops[q] == i) { seen = seen + 1u32; hit = true } }
+    if (hit) {
+      val jo = m.iOp[ji]
+      val ok = jo == O_ADD || jo == O_SUB || jo == O_MUL || jo == O_AND || jo == O_OR || jo == O_XOR ||
+        jo == O_SHL || jo == O_LSHR || jo == O_ASHR || jo == O_ROTL || jo == O_ROTR ||
+        jo == O_UDIV || jo == O_UREM || jo == O_SDIV || jo == O_SREM ||
+        jo == O_CLZ || jo == O_CTZ || jo == O_BSWAP || jo == O_UMIN || jo == O_UMAX ||
+        jo == O_SEXT || jo == O_TRUNC || jo == O_UITOFP || jo == O_SITOFP || jo == O_SPLAT ||
+        (jo == O_STORE && m.iA[ji] == i && m.iB[ji] != i) ||
+        (jo == O_INSERT && m.iB[ji] == i && m.iA[ji] != i) ||
+        (jo == O_SELECT && m.iA[ji] != i)
+      if (!ok) { return false }
+    }
+    j = m.iNext[ji]
+  }
+  seen == u
+}
+
+partial fun fty(t: U8): U64 = if (t == T_F64) 1u64 else 0u64
+
+partial fun Isel.fltInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  val t = m.iTy[ii]
+  val a = m.iA[ii]
+  val b = m.iB[ii]
+  val d = this.reg(m, mf, i)
+  if (op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_FMIN || op == O_FMAX) {
+    val aop = if (op == O_FADD) A_FADD else if (op == O_FSUB) A_FSUB else if (op == O_FMUL) A_FMUL else if (op == O_FDIV) A_FDIV else if (op == O_FMIN) A_FMIN else A_FMAX
+    val __h40 = this.reg(m, mf, a)
+    val __h41 = this.reg(m, mf, b)
+    val z = this.e(mf, aop, d, __h40, __h41, 0u64, fty(t))
+    return
+  }
+  if (op == O_FMA) {
+    val __h42 = this.reg(m, mf, a)
+    val __h43 = this.reg(m, mf, b)
+    val __h44 = this.reg(m, mf, m.iC[ii])
+    val z = this.e3(mf, A_FMADD, d, __h42, __h43, __h44, 0u64, fty(t))
+    return
+  }
+  if (op == O_FSQRT || op == O_FNEG || op == O_FABS) {
+    val __h45 = this.reg(m, mf, a)
+    val z = this.e(mf, if (op == O_FSQRT) A_FSQRT else if (op == O_FNEG) A_FNEG else A_FABS, d, __h45, NONE, 0u64, fty(t))
+    return
+  }
+  if (op == O_FPEXT || op == O_FPTRUNC) {
+    val __h46 = this.reg(m, mf, a)
+    val z = this.e(mf, A_FCVT, d, __h46, NONE, 0u64, if (op == O_FPEXT) 0u64 else 1u64)
+    return
+  }
+  if (op == O_UITOFP || op == O_SITOFP) {
+    val st = m.iTy[a.toU64()]
+    var ra = this.reg(m, mf, a)
+    if (op == O_SITOFP && (st == T_I8 || st == T_I16)) { ra = this.sext(mf, ra, st) }
+    val z = this.e(mf, if (op == O_UITOFP) A_UCVTF else A_SCVTF, d, ra, NONE, 0u64, sfOf(st) | (fty(t) << 1u64))
+    return
+  }
+  if (op == O_FPTOUI || op == O_FPTOSI) {
+    val st = m.iTy[a.toU64()]
+    val __h47 = this.reg(m, mf, a)
+    val z = this.e(mf, if (op == O_FPTOUI) A_FCVTZU else A_FCVTZS, d, __h47, NONE, 0u64, (if (t == T_I64) 1u64 else 0u64) | (fty(st) << 1u64))
+    if (t == T_I8 || t == T_I16) { this.narrow(mf, d, d, t) }
+    return
+  }
+  if (op == O_BITCAST) {
+    val st = m.iTy[a.toU64()]
+    if (isFltTy(t)) {
+      val __h48 = this.reg(m, mf, a)
+      val z = this.e(mf, A_FMOVG2F, d, __h48, NONE, 0u64, fty(t) | (fty(t) << 1u64))
+    } else {
+      val __h49 = this.reg(m, mf, a)
+      val z = this.e(mf, A_FMOVF2G, d, __h49, NONE, 0u64, fty(st) | (fty(st) << 1u64))
+    }
+    return
+  }
+  mf.regs[15u64] = 3u64
+}
+
+// ---- NEON (128-bit vectors) ----
+partial fun Isel.vecInst(&mut this, m: &M, mf: &mut Mf, i: U32) {
+  val ii = i.toU64()
+  val op = m.iOp[ii]
+  val t = m.iTy[ii]
+  val a = m.iA[ii]
+  val b = m.iB[ii]
+  if (op == O_LOAD) {
+    this.selLoad(m, mf, i)
+    return
+  }
+  if (op == O_STORE) {
+    this.selStore(m, mf, i)
+    return
+  }
+  val d = this.reg(m, mf, i)
+  val sz = vecSize(t)
+  val fl = isFltTy(t)
+  if (op == O_SPLAT) {
+    val st = m.iTy[a.toU64()]
+    if (isFltTy(st)) {
+      val g = mf.newVreg(0u8)
+      val __h50 = this.reg(m, mf, a)
+      val z = this.e(mf, A_FMOVF2G, g, __h50, NONE, 0u64, fty(st) | (fty(st) << 1u64))
+      val z2 = this.e(mf, A_VDUP, d, g, NONE, 0u64, sz)
+    } else {
+      val __h51 = this.reg(m, mf, a)
+      val z = this.e(mf, A_VDUP, d, __h51, NONE, 0u64, sz)
+    }
+    return
+  }
+  if (op == O_REDADD || op == O_REDXOR) {
+    val vt = m.iTy[a.toU64()]
+    val vs = vecSize(vt)
+    val ra = this.reg(m, mf, a)
+    val f = mf.newVreg(1u8)
+    if (op == O_REDXOR) {
+      // xor-fold the halves down to one lane
+      var cur = ra
+      var lanes = laneCount(vt)
+      while (lanes > 1u64) {
+        val sh = mf.newVreg(1u8)
+        // move the upper half down: ushr on 128 bits is not a lane op; use ext via umov pairs instead
+        lanes = 1u64
+        cur = ra
+      }
+      // simple fallback: extract each lane and xor in general registers
+      var acc = NONE
+      for (k in 0u64 until laneCount(vt)) {
+        val g = mf.newVreg(0u8)
+        val z = this.e(mf, A_VUMOV, g, ra, NONE, k, vs)
+        if (acc == NONE) { acc = g } else {
+          val n = mf.newVreg(0u8)
+          val z2 = this.e(mf, A_EOR, n, acc, g, 0u64, 1u64)
+          acc = n
+        }
+      }
+      this.mov(mf, d, acc)
+      return
+    }
+    if (vs == 3u64) {
+      val z = this.e(mf, A_VADDPD, f, ra, NONE, 0u64, 0u64)
+    } else {
+      val z = this.e(mf, A_VADDV, f, ra, NONE, 0u64, vs)
+    }
+    val z2 = this.e(mf, A_VUMOV, d, f, NONE, 0u64, vs)
+    if (t == T_I8 || t == T_I16) { this.narrow(mf, d, d, t) }
+    return
+  }
+  if (op == O_EXTRACT) {
+    val vt = m.iTy[a.toU64()]
+    if (isFltTy(t)) {
+      val g = mf.newVreg(0u8)
+      val __h52 = this.reg(m, mf, a)
+      val z = this.e(mf, A_VUMOV, g, __h52, NONE, m.iImm[ii], vecSize(vt))
+      val z2 = this.e(mf, A_FMOVG2F, d, g, NONE, 0u64, fty(t) | (fty(t) << 1u64))
+      return
+    }
+    val __h53 = this.reg(m, mf, a)
+    val z = this.e(mf, A_VUMOV, d, __h53, NONE, m.iImm[ii], vecSize(vt))
+    return
+  }
+  if (op == O_INSERT) {
+    val __h54 = this.reg(m, mf, a)
+    this.mov(mf, d, __h54)
+    var g = this.reg(m, mf, b)
+    if (isFltTy(laneTy(t))) {
+      val g2 = mf.newVreg(0u8)
+      val z = this.e(mf, A_FMOVF2G, g2, g, NONE, 0u64, fty(laneTy(t)) | (fty(laneTy(t)) << 1u64))
+      g = g2
+    }
+    val z = mf.add(A_VINS, SH_DU, d, g, NONE, NONE, m.iImm[ii], sz)
+    return
+  }
+  if (op == O_FMA && fl) {
+    // d = a * b + c: fmla accumulates into a copy of c
+    val __h55 = this.reg(m, mf, m.iC[ii])
+    this.mov(mf, d, __h55)
+    val __h2 = this.reg(m, mf, a)
+    val __h3 = this.reg(m, mf, b)
+    val z = mf.add(A_VFMLA, SH_DU, d, __h2, __h3, NONE, 0u64, if (laneTy(t) == T_F64) 1u64 else 0u64)
+    return
+  }
+  if ((op == O_SHL || op == O_LSHR) && this.isConst(m, b)) {
+    val k = this.cval(m, b) % tyBits(laneTy(t))
+    val __h56 = this.reg(m, mf, a)
+    if (k == 0u64) { this.mov(mf, d, __h56); return }
+    val z = this.e(mf, if (op == O_SHL) A_VSHL else A_VUSHR, d, __h56, NONE, k, sz)
+    return
+  }
+  if ((op == O_ROTL || op == O_ROTR) && this.isConst(m, b)) {
+    // rotate left by k: (x << k) inserted over (x >> (w - k)) with SLI
+    val w = tyBits(laneTy(t))
+    var k = this.cval(m, b) % w
+    if (op == O_ROTR) { k = (w - k) % w }
+    val ra = this.reg(m, mf, a)
+    if (k == 0u64) { this.mov(mf, d, ra); return }
+    if (k == 16u64 && w == 32u64) {
+      val z = this.e(mf, A_VREV32_16, d, ra, NONE, 0u64, 0u64)
+      return
+    }
+    val z = this.e(mf, A_VUSHR, d, ra, NONE, w - k, sz)
+    val z2 = mf.add(A_VSLI, SH_DU, d, ra, NONE, NONE, k, sz)
+    return
+  }
+  if ((op == O_BITCAST || op == O_COPY) && isVecTy(m.iTy[a.toU64()])) {
+    // a vector reinterpreted as another lane shape: the same 128 bits
+    val ra0 = this.reg(m, mf, a)
+    this.mov(mf, d, ra0)
+    return
+  }
+  if (op == O_VBITMASK) {
+    // bit k = high bit of lane k: ushr each lane to 0/1, then per 64-bit half gather the L lanes
+    // with one multiply by sum 2^(64 - L + k - esize*k) (no carries: distinct exponents) and lsr
+    val vt = m.iTy[a.toU64()]
+    val vs = vecSize(vt)
+    val es = 8u64 << vs
+    val nl = 64u64 / es
+    val ra = this.reg(m, mf, a)
+    val s = mf.newVreg(1u8)
+    val z0 = this.e(mf, A_VUSHR, s, ra, NONE, es - 1u64, vs)
+    var magic = 0u64
+    for (k in 0u64 until nl) { magic = magic | (1u64 << (64u64 - nl + k - es * k)) }
+    val mg = mf.newVreg(0u8)
+    this.movi(mf, mg, magic)
+    var halves = Buf<U32>()
+    for (h in 0u64 until 2u64) {
+      val x = mf.newVreg(0u8)
+      val z1 = this.e(mf, A_VUMOV, x, s, NONE, h, 3u64)
+      val p = mf.newVreg(0u8)
+      val z2 = mf.add(A_MADD, SH_DEF, p, x, mg, NONE, 0u64, 1u64)
+      val q = mf.newVreg(0u8)
+      val z3 = this.e(mf, A_UBFM, q, p, NONE, ((64u64 - nl) << 8u64) | 63u64, 1u64)
+      halves.push(q)
+    }
+    val z4 = this.e(mf, A_ADDSHL, d, halves[0], halves[1], nl, 1u64)
+    return
+  }
+  if (op == O_VBSL) {
+    // d <- mask a; bsl d, b, c
+    val rm = this.reg(m, mf, a)
+    this.mov(mf, d, rm)
+    val rb2 = this.reg(m, mf, b)
+    val rc2 = this.reg(m, mf, m.iC[ii])
+    val z = mf.add(A_VBSL, SH_DU, d, rb2, rc2, NONE, 0u64, 0u64)
+    return
+  }
+  val ra = this.reg(m, mf, a)
+  val rb = this.reg(m, mf, b)
+  var aop = 0u8
+  var aux = sz
+  if (op == O_VCMGT && !fl) { aop = A_VCMGT }
+  if (op == O_VCMHI && !fl) { aop = A_VCMHI }
+  if (op == O_VTBL1) { aop = A_VTBL }
+  if (op == O_ADD) { aop = A_VADD }
+  if (op == O_SUB) { aop = A_VSUB }
+  if (op == O_MUL && sz < 3u64) { aop = A_VMUL }
+  if (op == O_AND) { aop = A_VAND }
+  if (op == O_OR) { aop = A_VORR }
+  if (op == O_XOR) { aop = A_VEOR }
+  if (op == O_UMIN) { aop = A_VUMIN }
+  if (op == O_UMAX) { aop = A_VUMAX }
+  if (op == O_SHL) { aop = A_VUSHL }
+  if (op == O_VCMPEQ) { aop = A_VCMEQ }
+  if (fl) {
+    aux = if (laneTy(t) == T_F64) 1u64 else 0u64
+    if (op == O_FADD) { aop = A_VFADD }
+    if (op == O_FSUB) { aop = A_VFSUB }
+    if (op == O_FMUL) { aop = A_VFMUL }
+    if (op == O_FDIV) { aop = A_VFDIV }
+    if (op == O_FMIN) { aop = A_VFMIN }
+    if (op == O_FMAX) { aop = A_VFMAX }
+  }
+  if (aop == 0u8) {
+    mf.regs[15u64] = 4u64
+    return
+  }
+  val z = this.e(mf, aop, d, ra, rb, 0u64, aux)
+}

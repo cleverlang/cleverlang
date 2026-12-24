@@ -710,6 +710,9 @@ def Env.extName (env : Env) (p : Pos) (n : String) : R String := do
 structure Options where
   /-- `package` mode: every file of the entry's package is a root (`clever build`). -/
   wholePackage : Bool := false
+  /-- A native addon may call exports in sibling files by C symbol, even
+  when the entry has no source-language call to those functions. -/
+  nativeExports : Bool := false
   /-- Keep the laws of non-root files that mention a kept declaration (the lock's surface,
   §8.4); their proofs are dropped. -/
   depLaws : Bool := false
@@ -821,6 +824,7 @@ def gnameOf (opts : Options) (rootPkg : String) (f : PFile) (d : Decl) (vis : Vi
   -- `Hash` for `@derive(Hash)`): visibility and imports are still enforced per module under `src/`
   else if f.seg.pkg == "std" && vis != .priv then d.name
   else if f.seg.isEntry && !opts.wholePackage then d.name
+  else if opts.nativeExports && f.seg.pkg == rootPkg && isExportDecl d then d.name
   else if opts.wholePackage && f.seg.pkg == rootPkg && vis != .priv && (f.seg.mod.isEmpty || isExportDecl d) then d.name
   -- a module's names carry its path, `/` first (a file stem has no `/`), so the same name in
   -- two modules, or in a module and a file of the root module, are two names
@@ -1040,7 +1044,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
         unless f.seg.pkg == "std" do throw (np.errorAt nativeReserved)
       let name ← if fd.name.contains '$' then env.extName fd.pos fd.name else pure (gn fd.name)
       let fd' ← env.func fd name keepProofs keepEnsures
-      return .func { fd' with isExport := fd.isExport && root }
+      return .func { fd' with isExport := fd.isExport && (root || (opts.nativeExports && f.seg.pkg == rootPkg)) }
     | .law l => do
       let inner := env.bind (l.params.map (·.name))
       return .law { l with name := gn l.name, params := ← env.params l.params,
@@ -1271,6 +1275,10 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let (files, toks) ← parseFilesToks segs opts.parsed
   let rootPkg := files[0]!.seg.pkg
   checkIsolation files rootPkg
+  let nativeExports := files.any fun f => f.seg.isEntry && f.decls.any fun
+    | .func fd => fd.name == "main" && fd.params.any (fun p => p.ty matches .named _ "NativeAddon")
+    | _ => false
+  let opts := { opts with nativeExports }
   let t ← tables opts files
   -- rename every declaration, remembering what it references
   -- the declarations to rename, then each renamed on its own in parallel tasks (in order;
@@ -1309,8 +1317,10 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
         byMeth := byMeth.insert k (i :: byMeth.getD k [])
     if let .impl _ := d then impls := impls ++ [i]
     if let .law _ := d then laws := laws ++ [i]
-  -- (the `@unroll` / `@rolled` hints of every file: they name loops by position, not by name)
-  let mut kept : Array Bool := all.map fun (d, _, f) => isRoot opts rootPkg f || d matches .loopHints _
+  -- (the `@unroll` / `@rolled` hints of every file: they name loops by position, not by name.
+  -- A native addon host also exports the C functions of its whole package.)
+  let mut kept : Array Bool := all.map fun (d, _, f) => isRoot opts rootPkg f || d matches .loopHints _ ||
+    (opts.nativeExports && f.seg.pkg == rootPkg && isExportDecl d)
   let mut keptNames : Std.HashSet String := {}
   let mut work : List Nat := (List.range all.size).filter (kept[·]!)
   let mut more := true

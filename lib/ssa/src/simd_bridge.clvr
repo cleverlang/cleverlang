@@ -1,0 +1,188 @@
+package ssa
+
+// Vector shape, relaxed operation and shuffle decoding.
+
+const VS_NOREG: U64 = 64u64
+const VS_LITS: U64 = 128u64
+const VS_LIT_USES: U64 = 1024u64
+
+@noabort(strict)
+inline fun vsSub(w0: U64): U32 = ((w0 >> 8u64) & 0xFFFFu64).truncU32()
+
+@noabort(strict)
+inline fun vsLane(w0: U64): U64 = (w0 >> 24u64) & 0xFFFFu64
+
+@noabort(strict)
+fun vsArity(w0: U64): (U64, U64) {
+  val sub = vsSub(w0)
+  if (sub == SIMD_SELECT2) { return (5u64, 2u64) }
+  if (relaxedIs(sub)) { return (2u64 *% relaxedOperands(sub).toU64(), 2u64) }
+  val k = simdKind(sub)
+  if (k == 0u32 || k == SK_CONST || sub > 255u32) { return (0u64, 0u64) }
+  val (pops, pushes) = simdArity(k)
+  (pops.toU64(), pushes.toU64())
+}
+
+@noabort(strict)
+fun vsLiteral(st: &mut JitState, lo: U64, hi: U64, site: U64): Bool {
+  if (st.litUses >= VS_LIT_USES) { return false }
+  var idx = VS_LITS
+  for (k in 0u64 until VS_LITS) {
+    if (k >= st.litN) { break }
+    if (st.litLo[k] == lo && st.litHi[k] == hi) { idx = k; break }
+  }
+  if (idx == VS_LITS) {
+    if (st.litN >= VS_LITS) { return false }
+    idx = st.litN
+    st.litLo[idx & 127u64] = lo
+    st.litHi[idx & 127u64] = hi
+    st.litN = idx +% 1u64
+  }
+  st.litSite[st.litUses & 1023u64] = (site & 0xFFFF_FFFFu64).truncU32()
+  st.litIdx[st.litUses & 1023u64] = (idx & 127u64).truncU8()
+  st.litUses = st.litUses +% 1u64
+  true
+}
+
+@noabort(strict)
+inline fun vsDup64(x: U64, w: U64): U64 =
+  if (w == 8u64) { (x & 0xFFu64) *% 0x0101_0101_0101_0101u64 }
+  else if (w == 16u64) { (x & 0xFFFFu64) *% 0x0001_0001_0001_0001u64 }
+  else if (w == 32u64) { (x & 0xFFFF_FFFFu64) *% 0x0000_0001_0000_0001u64 }
+  else { x }
+
+@noabort(strict)
+inline fun vsShiftCount(c: U64, w: U64): U64 = c & (w -% 1u64)
+
+@noabort(strict)
+inline fun vsSel(lo: U64, hi: U64, i: U64): U64 =
+  ((if (i < 8u64) { lo } else { hi }) >> ((i & 7u64) *% 8u64)) & 31u64
+
+const VP_ZIP1: U64 = 1u64
+const VP_ZIP2: U64 = 2u64
+const VP_UZP1: U64 = 3u64
+const VP_UZP2: U64 = 4u64
+const VP_TRN1: U64 = 5u64
+const VP_TRN2: U64 = 6u64
+const VP_EXT: U64 = 7u64
+const VP_REV16: U64 = 8u64
+const VP_REV32: U64 = 9u64
+const VP_REV64: U64 = 10u64
+
+@noabort(strict)
+inline fun vsPattern(kind: U64, e: U64, i: U64): U64 {
+  val b = i & ((1u64 << (e & 3u64)) -% 1u64)      // byte within the element
+  val n = i >> (e & 3u64)                          // element index
+  val half = 8u64 >> (e & 3u64)                    // elements per half vector
+  if (kind == VP_ZIP1) { (((n >> 1u64) +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_ZIP2) { (((n >> 1u64) +% half +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_UZP1) { ((n *% 2u64) << (e & 3u64)) +% b }
+  else if (kind == VP_UZP2) { ((n *% 2u64 +% 1u64) << (e & 3u64)) +% b }
+  else if (kind == VP_TRN1) { (((n & 0xFFFF_FFFF_FFFF_FFFEu64) +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_TRN2) { (((n | 1u64) +% (n & 1u64) *% (2u64 *% half)) << (e & 3u64)) +% b }
+  else if (kind == VP_EXT) { i +% e }
+  else if (kind == VP_REV16) { i ^ 1u64 }
+  else if (kind == VP_REV32) { i ^ (4u64 -% (1u64 << (e & 3u64))) }
+  else { i ^ (8u64 -% (1u64 << (e & 3u64))) }
+}
+
+@noabort(strict)
+fun vsPatternWord(kind: U64, e: U64, base: U64): U64 {
+  var w = 0u64
+  for (i in 0u64 until 8u64) { w = w | ((vsPattern(kind, e, base +% i) & 31u64) << (i *% 8u64)) }
+  w
+}
+
+@noabort(strict)
+inline fun vsMatchWord(pattern: U64, sel: U64, flip: Bool, one: Bool): Bool =
+  ((pattern ^ sel ^ (if (flip) { 0x1010_1010_1010_1010u64 } else { 0u64 })) &
+    (if (one) { 0x0F0F_0F0F_0F0F_0F0Fu64 } else { 0x1F1F_1F1F_1F1F_1F1Fu64 })) == 0u64
+
+@noabort(strict)
+fun vsMatches(lo: U64, hi: U64, kind: U64, e: U64, flip: Bool, one: Bool): Bool =
+  vsMatchWord(vsPatternWord(kind, e, 0u64), lo, flip, one) && vsMatchWord(vsPatternWord(kind, e, 8u64), hi, flip, one)
+
+@noabort(strict)
+fun vsIsBroadcast(lo: U64, hi: U64, e: U64, mask: U64): Bool {
+  val low = (1u64 << (e & 3u64)) -% 1u64
+  val first = vsSel(lo, hi, 0u64) & mask
+  var ok = (first & low) == 0u64
+  for (i in 0u64 until 16u64) {
+    if ((vsSel(lo, hi, i) & mask) != first +% (i & low)) { ok = false }
+  }
+  ok
+}
+
+@noabort(strict)
+fun vsBroadcast(lo: U64, hi: U64, one: Bool): (U64, U64) {
+  val mask = if (one) { 15u64 } else { 31u64 }
+  for (k in 0u64 until 4u64) {
+    val e = 3u64 -% k
+    if (vsIsBroadcast(lo, hi, e, mask)) { return (e, (vsSel(lo, hi, 0u64) & mask) >> e) }
+  }
+  (4u64, 0u64)
+}
+
+@noabort(strict)
+fun simdArity(k: U32): (U32, U32) {
+  if (k == SK_LOAD || k == SK_SPLAT) { return (1u32, 2u32) }
+  if (k == SK_STORE || k == SK_STORELANE) { return (3u32, 0u32) }
+  if (k == SK_LOADLANE || k == SK_REPLACE || k == SK_SHIFT) { return (3u32, 2u32) }
+  if (k == SK_SHUFFLE || k == SK_TERN) { return (6u32, 2u32) }
+  if (k == SK_BIN) { return (4u32, 2u32) }
+  if (k == SK_EXTRACT || k == SK_TEST) { return (2u32, 1u32) }
+  (2u32, 2u32)
+}
+
+@noabort(strict)
+fun sLt(a: U64, b: U64): Bool = (a ^ 0x8000_0000_0000_0000u64) < (b ^ 0x8000_0000_0000_0000u64)
+
+@noabort(strict)
+fun simdShapeW(sub: U32): U64 {
+  if (sub == 15u32 || sub == 21u32 || sub == 22u32 || sub == 23u32 || sub == 7u32 || sub == 84u32 || sub == 88u32 ||
+      sub == 99u32 || sub == 100u32 || (sub >= 107u32 && sub <= 109u32)) { return 8u64 }
+  if (sub == 16u32 || (sub >= 24u32 && sub <= 26u32) || sub == 8u32 || sub == 85u32 || sub == 89u32 ||
+      sub == 131u32 || sub == 132u32 || (sub >= 139u32 && sub <= 141u32)) { return 16u64 }
+  if (sub == 18u32 || sub == 20u32 || sub == 29u32 || sub == 30u32 || sub == 33u32 || sub == 34u32 || sub == 10u32 ||
+      sub == 87u32 || sub == 91u32 || sub == 93u32 || sub == 195u32 || sub == 196u32 || (sub >= 203u32 && sub <= 205u32)) { return 64u64 }
+  32u64
+}
+
+const RELAXED_FIRST: U32 = 0x100u32
+const RELAXED_LAST: U32  = 0x113u32
+const RLX_STRICT: U32 = 1u32   // an alias of a strict instruction
+const RLX_MADD: U32   = 2u32
+const RLX_NMADD: U32  = 3u32
+const RLX_DOT: U32    = 4u32
+const RLX_DOTADD: U32 = 5u32
+
+@noabort(strict)
+fun relaxedIs(sub: U32): Bool = sub >= RELAXED_FIRST && sub <= RELAXED_LAST
+
+@noabort(strict)
+fun relaxedKind(sub: U32): U32 =
+  if (!relaxedIs(sub)) { 0u32 }
+  else if (sub == 0x105u32 || sub == 0x107u32) { RLX_MADD }
+  else if (sub == 0x106u32 || sub == 0x108u32) { RLX_NMADD }
+  else if (sub == 0x112u32) { RLX_DOT }
+  else if (sub == 0x113u32) { RLX_DOTADD }
+  else { RLX_STRICT }
+
+@noabort(strict)
+fun relaxedStrict(sub: U32): U32 =
+  if (sub == 0x100u32) { 14u32 }                                      // i8x16.swizzle
+  else if (sub == 0x101u32 || sub == 0x102u32) { sub -% 0x101u32 +% 248u32 } // i32x4.trunc_sat_f32x4_s/u
+  else if (sub == 0x103u32 || sub == 0x104u32) { sub -% 0x103u32 +% 252u32 } // i32x4.trunc_sat_f64x2_s/u_zero
+  else if (sub >= 0x109u32 && sub <= 0x10Cu32) { 82u32 }              // v128.bitselect
+  else if (sub == 0x10Du32 || sub == 0x10Eu32) { sub -% 0x10Du32 +% 232u32 } // f32x4.min/max
+  else if (sub == 0x10Fu32 || sub == 0x110u32) { sub -% 0x10Fu32 +% 244u32 } // f64x2.min/max
+  else { 130u32 }                                                     // i16x8.q15mulr_sat_s
+
+@noabort(strict)
+fun relaxedOperands(sub: U32): U32 =
+  if (sub >= 0x101u32 && sub <= 0x104u32) { 1u32 }
+  else if ((sub >= 0x105u32 && sub <= 0x10Cu32) || sub == 0x113u32) { 3u32 }
+  else { 2u32 }
+
+const F32_CANON_NAN: U32 = 0x7FC0_0000u32
+const F64_CANON_NAN: U64 = 0x7FF8_0000_0000_0000u64

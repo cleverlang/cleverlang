@@ -228,6 +228,8 @@ Without a key, the text itself is the key. -/
 structure Part where
   key : Option String := none
   text : Unit → Except String String
+  /-- Of a program that loads addons: linked dynamically (`Cli.LLVM.link`). -/
+  addon : Bool := false
 
 /-- `xs` with every data segment named by `sym`: lowering numbers literals in program order. -/
 private partial def renameData (sym : String → String) (xs : List Inst) : List Inst :=
@@ -498,7 +500,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
       match (function c app opts f).run { nextScope := scope } with
       | .error e => throw s!"in {f.name}: {e}"
       | .ok (_, st) =>
-        if st.nextScope > scope + f.extents.length + 1 then
+        if st.nextScope > scope + f.params.length + 1 then
           throw s!"in {f.name}: LLVM: alias scope count"
         let out := if !copy then st.out else st.out.map fun ln =>
           if ln.startsWith "define dso_local hidden " then
@@ -506,7 +508,7 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
           else ln
         modify fun s => {
           s with
-          nextScope := scope + f.extents.length + 1
+          nextScope := scope + f.params.length + 1
           out := s.out.push ("\n".intercalate out.toList),
           decls := st.decls.fold (·.insert ·) s.decls }
   -- What the text of a module depends on. Keep in step with `appModule` and `runtimeModule`.

@@ -136,6 +136,7 @@ structure World where
   errFault : Option (Nat × Nat) := none
   clock : Nat := 0
   seed  : Nat := 0
+  traceDomains : Bool := false
   /-- The program's arguments (`Io.args`). -/
   args  : Array ByteArray := #[]
   /-- Online logical processors, fixed for this run. -/
@@ -187,6 +188,7 @@ structure ScanHandle where
 /-- What the standard capabilities changed in the world during a run: the file system (from
 the world's, on the first file operation), the open files and directories, the network. -/
 structure WState where
+  domainTrace : Array String := #[]
   /-- Nonzero when execution suspended at an unsatisfied stdin request. -/
   inputRequest : Nat := 0
   /-- The error number of the first read of standard input that failed. -/
@@ -517,7 +519,7 @@ inductive CInst where
   | fillBytes (dst : CAddr) (byte : COp) (n : COp)
   | call (dsts : Array Nat) (fi : Nat) (args : Array COp)
   | callExt (dsts : Array Nat) (ii : Nat) (args : Array COp)
-  | trap (r : TrapReason)
+  | trap (r : TrapReason) (site : Nat)
   | block (body : Array CInst)
   | loop (body : Array CInst)
   | ite (c : COp) (t e : Array CInst)
@@ -791,7 +793,7 @@ private partial def cinst (e : CEnv) (labels : List String) : Inst → CM CInst
     for (d, t) in dsts.zip rts do
       expectTy e s!"result of `{callee}`" t (← defLocal e d)
     pure (mk dsts.toArray cargs.toArray)
-  | .trap r _ => pure (.trap r)
+  | .trap r site => pure (.trap r site)
   | .halloc dst size align => do
     let (cs, ts) ← cop e size
     expectCount e "halloc size" ts
@@ -1912,6 +1914,25 @@ def ioCall (w : World) (name : String) (args : List Val) (M : Mem) (sp roLo roHi
   -- the interpreter's output and input are not terminals (the model's `OutLog.term`, `InPos.raw`)
   | "clever_io_term", [.ptr _] => some (pure (.returned [.bv .w64 0], M))
   | "clever_io_raw", [.ptr _, .bv _ _] => some (pure (.returned [.bv .w64 fsFail], M))
+  | "clever_addon_register", [.ptr _] => some (pure (.returned [], M))
+  | "clever_addon_registration", [.ptr j]
+  | "clever_addon_open", [.ptr j, .ptr _, .bv _ _]
+  | "clever_addon_sym", [.ptr j, .bv _ _, .ptr _, .bv _ _]
+  | "clever_addon_call", [.ptr j, .bv _ _, .bv _ _, .bv _ _]
+  | "clever_addon_address", [.ptr j]
+  | "clever_addon_pin", [.ptr j, .ptr _, .bv _ _]
+  | "clever_addon_read", [.ptr j, .bv _ _, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [.bv .w64 0], M)
+  | "clever_addon_write", [.ptr j, .bv _ _, .bv _ _, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [], M)
+  | "clever_addon_close", [.ptr j, .bv _ _] => some do
+    let ops := le64 (← rd j 16) 8
+    let M ← wr M (j + 8) (le64Bytes ((ops + 1) % 2 ^ 64))
+    pure (.returned [.bv .w64 fsFail], M)
   -- The interpreter never executes host machine code. All handles are invalid.
   | "clever_jit_free", .ptr j :: _ | "clever_jit_free_guarded", .ptr j :: _
   | "clever_jit_call_guarded", .ptr j :: _ | "clever_jit_call_guarded_vm", .ptr j :: _
@@ -2238,7 +2259,7 @@ partial def exec (P : Prog) (f : CFunc) (depth : Nat) (body : Array CInst) (i : 
             ⟨.err s!"Interp: extern `{imp.name}` returned {rs}, expected types {imp.results}",
               L, M', sp, fuel⟩
           else exec P f depth body (i + 1) (setDsts L dsts (rs.map RV.ofVal).toArray) M' sp fuel
-    | .trap r => ⟨.trap r, L, M, sp, fuel⟩
+    | .trap r _ => ⟨.trap r, L, M, sp, fuel⟩
     | .halloc dst cs =>
       match rd L cs with
       | .v lo _ =>

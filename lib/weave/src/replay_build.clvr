@@ -1,0 +1,135 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// Weave IR Stage 2 — the producer API for plan-carrying contracts (a backend that lowers Weave IR
+// emits each instruction together with its plan op). WrProg holds a unit under construction:
+// its bytes, contract, tables, CutMap and ABI. wpI appends one instruction (the step's class and
+// length come from the same decoder the checker uses) with its plan op (d, a, b, x); branches are
+// recorded and patched to their destination block by wpFinish.
+// =============================================================================================
+
+data WrProg(val k: WeaveContract, val t: WeaveTables, val cm: Buf<U32>, val code: Buf<U8>, val abi: WrAbi,
+            val fixAt: Buf<U32>, val fixBlk: Buf<U32>, val bad: U32)
+
+fun wpNew(arch: U32): WrProg =
+  WrProg(wkNew(), wtNew(), Buf<U32>(), Buf<U8>(),
+         if (arch == ARCH_A64) { wrAbiA64(8u32, 8u32, 1u32, 0u32, true) } else { wrAbiX64(X64_SYSV_ARGS, 6u32, 8u32, 1u32, 0u32) },
+         Buf<U32>(), Buf<U32>(), 0u32)
+
+fun wpPc(p: &WrProg): U32 = p.code.len.truncU32()
+
+// open a block at the current pc with frame depth `depth`
+fun wpBlock(p: &mut WrProg, depth: U32): U32 {
+  val b = wkNumBlocks(p.k)
+  p.k.blocks.push(wpPc(p))
+  p.k.blocks.push(0u32)
+  p.k.blocks.push(wkNumSteps(p.k).truncU32())
+  p.k.blocks.push((p.k.binds.len / WBI_WORDS).truncU32())
+  p.k.blocks.push(0u32)
+  p.k.blocks.push(depth)
+  p.k.curBlock = b
+  b.truncU32()
+}
+
+fun wpBind(p: &mut WrProg, loc: U32, kind: U8, size: U8, formal: U32) = wkBind(p.k, loc, kind, size, formal)
+
+// bind every callee-saved register to its incoming value
+fun wpCallee(p: &mut WrProg) {
+  for (l in 0u32 until 64u32) {
+    if (wrMaskHas(p.abi.calleeMask, l)) {
+      if (l < 32u32) { wkBind(p.k, l, BIND_GPR, 8u8, wIncoming(l)) } else { wkBind(p.k, l - 32u32, BIND_VEC, 16u8, wIncoming(l)) }
+    }
+  }
+}
+
+// append `n` instruction bytes (little-endian in `insn`) with plan ops op0 (and op1 when `two`)
+fun wpI2(p: &mut WrProg, insn: U64, n: U32, d: U32, a: U32, b: U32, x: U32, two: Bool, q0: U32, q1: U32, q2: U32, q3: U32) {
+  val at = p.code.len
+  for (i in 0u32 until n) { p.code.push(((insn >> (8u32 * i).toU64()) & 255u64).truncU8()) }
+  var u = uNew()
+  rdUop(p.abi.arch, p.code, at, p.code.len, u)
+  if (u.len != n) { p.bad = p.bad + 1u32 }
+  val first = (p.k.plan.len / WP_WORDS).truncU32()
+  p.k.steps.push(wstPack(u.cls.truncU16(), n.truncU8(), if (two) { 2u8 } else { 1u8 }))
+  p.k.steps.push(first)
+  p.k.plan.push(d)
+  p.k.plan.push(a)
+  p.k.plan.push(b)
+  p.k.plan.push(x)
+  if (two) {
+    p.k.plan.push(q0)
+    p.k.plan.push(q1)
+    p.k.plan.push(q2)
+    p.k.plan.push(q3)
+  }
+}
+
+fun wpI(p: &mut WrProg, insn: U64, n: U32, d: U32, a: U32, b: U32, x: U32) =
+  wpI2(p, insn, n, d, a, b, x, false, 0u32, 0u32, 0u32, 0u32)
+
+// an ARM64 word
+fun wpA(p: &mut WrProg, w: U32, d: U32, a: U32, b: U32, x: U32) = wpI(p, w.toU64(), 4u32, d, a, b, x)
+
+// a branch whose displacement wpFinish patches to block `dst`
+fun wpBranch(p: &mut WrProg, insn: U64, n: U32, a: U32, x: U32, dst: U32) {
+  p.fixAt.push(wpPc(p))
+  p.fixBlk.push(dst)
+  wpI(p, insn, n, 0u32, a, 0u32, x)
+}
+
+fun wpEdge(p: &mut WrProg, dst: U32, flags: U16) = wkEdge(p.k, dst, flags)
+fun wpActual(p: &mut WrProg, v: U32) = wkActual(p.k, v)
+fun wpEndBlock(p: &mut WrProg) = wkSetWord(p.k.blocks, p.k.curBlock * WB_WORDS + 1u64, wpPc(p))
+
+fun wpPut32(c: &mut Buf<U8>, at: U64, v: U32) {
+  for (i in 0u64 until 4u64) { if (at + i < c.len) { c[at + i] = ((v >> (8u64 * i).truncU32()) & 255u32).truncU8() } }
+}
+
+fun wpGet32(c: &Buf<U8>, at: U64): U32 =
+  if (at + 4u64 > c.len) { 0u32 }
+  else { c[at].toU32() | (c[at + 1u64].toU32() << 8u32) | (c[at + 2u64].toU32() << 16u32) | (c[at + 3u64].toU32() << 24u32) }
+
+// patch every recorded branch to its destination block's pc
+fun wpFinish(p: &mut WrProg) {
+  for (i in 0u64 until p.fixAt.len) {
+    val at = p.fixAt[i].toU64()
+    val dst = p.fixBlk[i].toU64()
+    if (dst < wkNumBlocks(p.k)) {
+      val to = p.k.blocks[dst * WB_WORDS].toU64()
+      if (p.abi.arch == ARCH_A64) {
+        val w = wpGet32(p.code, at)
+        val disp = to -% at
+        val nw = if ((w & 0x7C000000u32) == 0x14000000u32) { (w & 0xFC000000u32) | dispImm26(disp) }
+                 else { (w & 0xFF00001Fu32) | (dispImm19(disp) << 5u32) }
+        wpPut32(p.code, at, nw)
+      } else {
+        // jmp rel32 (E9) / jcc rel32 (0F 8x): the displacement is the last 4 bytes
+        val n = if (p.code[at] == 0xE9u8) { 5u64 } else { 6u64 }
+        wpPut32(p.code, at + n - 4u64, (to -% (at + n)).truncU32())
+      }
+    }
+  }
+}
+
+// attach plan op (d, a, b, x) to step `s` of a contract whose steps carry no plan ops yet
+// (a frontend annotating a lifted contract with an intent it knows, e.g. a carry pair)
+fun wrAnnotate(k: &mut WeaveContract, s: U64, d: U32, a: U32, b: U32, x: U32) {
+  val ns = wkNumSteps(k)
+  if (s >= ns) { return }
+  // plan ops are laid out in step order: insert at the position of step s
+  var pos = 0u64
+  for (i in 0u64 until s) { pos = pos + wstPlanCount(k.steps[i * WST_WORDS]).toU64() }
+  var tail = Buf<U32>()
+  for (i in pos * WP_WORDS until k.plan.len) { tail.push(k.plan[i]) }
+  while (k.plan.len > pos * WP_WORDS) decreases (k.plan.len) { k.plan.pop() }
+  k.plan.push(d)
+  k.plan.push(a)
+  k.plan.push(b)
+  k.plan.push(x)
+  for (i in 0u64 until tail.len) { k.plan.push(tail[i]) }
+  val h = k.steps[s * WST_WORDS]
+  k.steps[s * WST_WORDS] = wstPack(wstTpl(h), wstBytes(h), wstPlanCount(h) + 1u8)
+  for (i in s + 1u64 until ns) { k.steps[i * WST_WORDS + 1u64] = k.steps[i * WST_WORDS + 1u64] + 1u32 }
+}

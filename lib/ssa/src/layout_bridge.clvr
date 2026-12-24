@@ -1,0 +1,112 @@
+package ssa
+
+// Packed function metadata, instruction and memory layout for the bytecode builder.
+
+const HDR_NUM_EXPORTS: U64   = 4u64
+const HDR_MEM_PAGES: U64     = 5u64
+const HDR_TABLE_LEN: U64     = 8u64
+const HDR_CODE_LEN: U64      = 10u64
+const HDR_BRTAB_LEN: U64     = 11u64
+const HDR_NUM_IMPORTED_FUNCS: U64 = 15u64
+const HDR_MEM_MIN_PAGES: U64 = 30u64
+const OFF_TABLE: U64         = 544u64     // 16384 funcrefs
+const OFF_TYPES: U64         = 82464u64   // 512 canonical IDs with i32 parameter masks
+const OFF_EXPORTS: U64       = 82976u64   // 512 two-word exports
+const OFF_BRTAB: U64         = 102432u64
+const OFF_CODE: U64          = 167968u64  // 2 words per instruction to vmBuf.len
+const VM_TABLE_CAP: U32      = 16384u32
+const VM_BRTAB_CAP: U32      = 65536u32
+const VM_NULL_REF: U64       = 0xFFFF_FFFF_FFFF_FFFFu64
+const OP_IF_JZ: U8           = 0xF1u8   // pop i32; if == 0 jump to w1
+const HDR_TABLE_META: U64 = 24u64
+const HDR_DATA: U64 = 26u64
+const HDR_W3X: U64 = 31u64
+const OP_SIMD: U8 = 0xE7u8
+const SIMD_SELECT2: U32 = 0x1FFu32
+const OP_CALL_TABLE: U8 = 0xE0u8
+const OP_BULK: U8 = 0xE1u8
+const OP_REF_LOCALS: U8 = 0xE2u8
+const OP_THROW: U8     = 0xEAu8   // aux1 = payload count, w1 = tag index
+const OP_THROW_REF: U8 = 0xEBu8
+const OP_TRY_MARK: U8  = 0xECu8   // no-op at a try_table entry, w1 = its region index
+const W3X_EH_REGIONS: U64  = 2u64  // word offset of the try_table region table (2 words each)
+const W3X_EH_NREGIONS: U64 = 3u64
+const W3X_INFO: U64        = 5u64  // slot words (bits 0..15) | W3_HAS_REF_CATCH | W3_MEM_SHARED
+const W3X_TAGS: U64        = 29u64
+const TAG_PRESENT: U64     = 0x1_0000_0000_0000u64
+const W3_MEM_SHARED: U64    = 0x2_0000_0000u64
+
+@noabort(strict)
+fun packInsn0(op: U8, aux1: U32, aux2: U32, aux3: U32): U64 =
+  op.toU64() | ((aux1.toU64() & 0xFFFFu64) << 8u64) | ((aux2.toU64() & 0xFFFFu64) << 24u64) | ((aux3.toU64() & 0xFF_FFFFu64) << 40u64)
+
+@noabort(strict)
+fun insnOp(w0: U64): U8 = (w0 & 0xFFu64).truncU8()
+
+@noabort(strict)
+fun insnAux1(w0: U64): U32 = ((w0 >> 8u64) & 0xFFFFu64).truncU32()
+
+@noabort(strict)
+fun insnAux2(w0: U64): U32 = ((w0 >> 24u64) & 0xFFFFu64).truncU32()
+
+@noabort(strict)
+fun insnAux3(w0: U64): U32 = ((w0 >> 40u64) & 0xFF_FFFFu64).truncU32()
+
+@noabort(strict)
+fun w3Get(vmBuf: &Slice<U64>, k: U64): U64 {
+  val b = vmGet(vmBuf, HDR_W3X)
+  if (b == 0u64) { 0u64 } else { vmGet(vmBuf, b +% k) }
+}
+
+const TRAP_UNREACHABLE: U32            = 1u32
+const TRAP_CALL_STACK_OVERFLOW: U32    = 6u32
+const TRAP_INDIRECT_CALL_OOB: U32      = 8u32
+const TRAP_INDIRECT_CALL_NULL: U32     = 9u32
+const TRAP_INDIRECT_CALL_TYPE: U32     = 10u32
+const TRAP_TABLE_OOB: U32              = 11u32
+const TRAP_UNCAUGHT_EXN: U32           = 12u32  // `throw`/`throw_ref` escaped the outermost frame
+const VAL_FUNCREF: U8   = 0x70u8
+const VAL_EXTERNREF: U8 = 0x6Fu8
+const VAL_EXNREF: U8    = 0x69u8  // Wasm 3.0 `exnref` = (ref null exn)
+const HDR_MEM_META: U64 = 28u64   // word offset of the memory table (0 = legacy layout)
+const HDR_MEM_EXT: U64  = 29u64   // MEM_EXT_* bits
+const MEM_EXT_LAYOUT: U64 = 1u64  // the module uses the extended memory layout
+
+@noabort(strict)
+fun vmMemxLayout(vmBuf: &Slice<U64>): Bool = (vmGet(vmBuf, HDR_MEM_EXT) & MEM_EXT_LAYOUT) != 0u64
+
+@noabort(strict)
+fun mxField(vmBuf: &Slice<U64>, k: U32, field: U64): U64 =
+  vmGet(vmBuf, mxMetaWord(vmGet(vmBuf, HDR_MEM_META), k, field))
+
+@noabort(strict)
+fun vmMemShared(vmBuf: &Slice<U64>, k: U32): Bool =
+  if (vmMemxLayout(vmBuf)) { (mxField(vmBuf, k, MX_FLAGS) & 8u64) != 0u64 }
+  else { (w3Get(vmBuf, W3X_INFO) & W3_MEM_SHARED) != 0u64 }
+
+const MX_WORDS: U64       = 8u64     // words per memory descriptor
+const MX_FLAGS: U64       = 4u64     // bit 0: i64 address type, 1: declared max, 2: 1-byte pages, 3: shared
+
+@noabort(strict)
+fun mxMetaWord(meta: U64, idx: U32, field: U64): U64 =
+  meta +% (idx.toU64() & 15u64) *% MX_WORDS +% (field & 7u64)
+
+@noabort(strict)
+inline fun jitInfoPack(join: Bool, h: U64): U64 = (if (join) { JI_JOIN } else { 0u64 }) | JI_REACHED | h
+
+const J_STACK_FAST: U64 = 12288u64
+const J_STACK_HEADROOM: U64 = JIT_VSTACK_CAP -% J_STACK_FAST
+const J_STACK_SHIFT: U64 = 12u64
+const J_STACK_DEPTH_MASK: U64 = (1u64 << J_STACK_SHIFT) -% 1u64
+
+@noabort(strict)
+inline fun jStackExtra(frames: U64, values: U64): U64 =
+  frames +% (values << J_STACK_SHIFT)
+
+@noabort(strict)
+inline fun jStackCharge(frames: U64, values: U64): U64 =
+  if (values > frames *% 16u64) { values } else { frames *% 16u64 }
+
+@noabort(strict)
+inline fun jStackSafe(peak: U64, nested: U64): Bool =
+  peak <= J_STACK_HEADROOM && nested < JIT_CSTACK_CAP -% (J_STACK_FAST >> 4u64)

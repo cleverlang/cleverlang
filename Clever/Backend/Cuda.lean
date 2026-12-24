@@ -1,3 +1,4 @@
+import Clever.Gpu.KernelIR
 import Clever.Flow.GpuKernel
 import Clever.Flow.GpuWarp
 import Clever.Flow.GpuFence
@@ -2099,9 +2100,10 @@ private def emitGpuKernelUnit (pfx : String) (k : Kernel) (m : Module) :
   let canTrap := traps.contains k.entry
   let mut params : List String := []
   let mut args : List String := ["clv_i"]
+  let fullBuffers := (k.module.findFunc? k.entry).any (!·.extents.isEmpty)
   for (p, i) in bufTys.zipIdx do
     params := params ++ [s!"{p.restrictStr} clv_b{i}"]
-    if i < nc then
+    if i < nc && !fullBuffers then
       let per := k.strides[i]! / p.elem
       args := args ++ [s!"clv_b{i} + clv_i * {per}ull"]
     else
@@ -2413,13 +2415,96 @@ def emitStubs (ks : List (Kernel × String)) : String := Id.run do
       (k.capBufs.zipIdx.flatMap fun (_, j) => [s!"uint8_t *g{j}", s!"uint64_t gn{j}"]) ++
       k.caps.zipIdx.map fun (w, i) => s!"{cTy w} c{i}"
     out := out ++ [s!"void {k.name}({", ".intercalate ps}) \{", "  if (count == 0) return;"]
+    let entry := (k.module.findFunc? k.entry).get!
+    let scalarIds := entry.params.drop (1 + nb)
     let bufs := ((k.strides.zip k.writable).zipIdx.map fun ((s, w), i) =>
-      s!"\{ b{i}, UINT64_C({s}), {if w then 1 else 0}, 0 }") ++
+      match entry.extents[i]? with
+      | some (_, .local len, size) =>
+        let cap := scalarIds.idxOf len
+        s!"\{ b{i}, 0, {if w then 1 else 0}, c{cap} * UINT64_C({size}) }"
+      | _ => s!"\{ b{i}, UINT64_C({s}), {if w then 1 else 0}, 0 }") ++
       k.capBufs.zipIdx.map fun (sc, j) => s!"\{ g{j}, 0, 0, gn{j} * UINT64_C({sc}) }"
     out := out ++ [s!"  clv_cuda_buf bufs[{max 1 nb}] = \{ {", ".intercalate bufs} };"]
     let caps := k.caps.zipIdx.map fun (_, i) => s!"(uint64_t)c{i}"
     out := out ++ [s!"  uint64_t caps[{max 1 caps.length}] = \{ {if caps.isEmpty then "0" else ", ".intercalate caps} };",
       s!"  clv_cuda_launch(&{k.name}_k, count, bufs, {nb}, caps, {caps.length});", "}", ""]
   return "\n".intercalate out
+
+/-- PTX 7.0 for sm_61 or later. Word registers permit bit-preserving loads,
+stores and casts; arithmetic opcodes carry their type and rounding mode. -/
+def emitPTX (k : Gpu.Compute.GpuKernelIR) : Except String String := do
+  Gpu.Compute.verify k
+  let args := (List.range k.bindings.size).map fun i => s!".param .u64 p{i}"
+  let mut lines := #[".version 7.0", ".target sm_61", ".address_size 64",
+    s!".visible .entry {k.name}({", ".intercalate args})", s!".reqntid {k.groupSize}, 1, 1", "{",
+    s!"  .reg .b32 %r<{max 1 (4 * k.code.size)}>;", "  .reg .pred %test;",
+    "  .reg .b32 %block;", "  .reg .b64 %addr;"]
+  for i in [:k.tiles.size] do
+    let tile := k.tiles[i]!
+    lines := lines.push s!"  .shared .align 16 .b8 tile{i}[{tile.elemTy.bytes * tile.count}];"
+  for i in [:k.bindings.size] do
+    lines := lines.push s!"  .reg .b64 %base{i};"
+  for i in [:k.bindings.size] do
+    lines := lines.push s!"  ld.param.u64 %base{i}, [p{i}];"
+    lines := lines.push s!"  cvta.to.global.u64 %base{i}, %base{i};"
+  let printLane (v : Gpu.Compute.Lane) : StateM (Array String) Unit := do
+    let reg (i : Nat) := s!"%r{v.args.getD i 0}"
+    let d := s!"%r{v.dst}"
+    let a := reg 0
+    let b := reg 1
+    let c := reg 2
+    let line (s : String) := modify (m := StateM (Array String)) (·.push s!"  {s};")
+    let bin (op : String) := line s!"{op} {d}, {a}, {b}"
+    let tri (op : String) := line s!"{op} {d}, {a}, {b}, {c}"
+    match v.op with
+    | .literal => line s!"mov.b32 {d}, {v.imm}"
+    | .globalId =>
+      line "mov.u32 %block, %ctaid.x"
+      line s!"mov.u32 {d}, %tid.x"
+      line s!"mad.lo.u32 {d}, %block, {k.groupSize}, {d}"
+    | .groupId => line s!"mov.u32 {d}, %ctaid.x"
+    | .localId => line s!"mov.u32 {d}, %tid.x"
+    | .load | .store | .atomicAdd | .atomicExchange =>
+      line s!"mul.wide.u32 %addr, {a}, {v.stride * 4}"
+      line s!"add.u64 %addr, %base{v.imm}, %addr"
+      let mem := s!"[%addr+{v.offset * 4}]"
+      if v.op == .load then line s!"ld.global.u32 {d}, {mem}"
+      else if v.op == .store then line s!"st.global.u32 {mem}, {b}"
+      else if v.op == .atomicAdd then line s!"atom.global.add.u32 {d}, {mem}, {b}"
+      else line s!"atom.global.exch.b32 {d}, {mem}, {b}"
+    | .tileLoad | .tileStore =>
+      line s!"mov.u64 %addr, tile{v.imm}"
+      line s!"mad.wide.u32 %addr, {a}, {v.stride * 4}, %addr"
+      if v.op == .tileLoad then line s!"ld.shared.u32 {d}, [%addr+{v.offset * 4}]"
+      else line s!"st.shared.u32 [%addr+{v.offset * 4}], {b}"
+    | .barrier =>
+      if v.args.isEmpty then line "bar.sync 0"
+      else
+        line s!"setp.ne.u32 %test, {a}, 0"
+        line "@%test bar.sync 0"
+    | .add => bin "add.u32"
+    | .sub => bin "sub.u32"
+    | .mul => bin "mul.lo.u32"
+    | .band => bin "and.b32"
+    | .bor => bin "or.b32"
+    | .bxor => bin "xor.b32"
+    | .shl => bin "shl.b32"
+    | .shr => bin "shr.u32"
+    | .fadd => bin "add.rn.f32"
+    | .fsub => bin "sub.rn.f32"
+    | .fmul => bin "mul.rn.f32"
+    | .fdiv => bin "div.rn.f32"
+    | .fma => tri "fma.rn.f32"
+    | .dp4a => tri "dp4a.u32.u32"
+    | .sdot => tri "dp4a.s32.s32"
+    | .lt =>
+      line s!"setp.lt.u32 %test, {a}, {b}"
+      line s!"selp.u32 {d}, 1, 0, %test"
+    | .select =>
+      line s!"setp.ne.u32 %test, {a}, 0"
+      line s!"selp.b32 {d}, {b}, {c}, %test"
+    | .bitcast | .splat | .pack | .extract => line s!"mov.b32 {d}, {a}"
+  let (_, out) := (k.forLanes printLane).run lines
+  return "\n".intercalate (out.push "  ret;" |>.push "}").toList ++ "\n"
 
 end Clever.Backend.Cuda

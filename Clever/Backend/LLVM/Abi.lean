@@ -101,6 +101,8 @@ def exportWrapper (c : Context) (sym link body cc attrs : String) (tys results :
   let kind := returnKind c.arm results
   let (offs, size, align) := structLayout results
   let own := (tys.zip (params.zip names)).zipIdx.map fun ((t, p, x), i) =>
+    let fp := fpType (word sig.params i) t
+    if fp != ty t then s!"{fp} %fp{i}" else
     let e := c.received (word sig.params i) t
     if e.isEmpty then p else s!"{ty t} {e}{x}"
   let own := if kind matches .memory then
@@ -113,6 +115,9 @@ def exportWrapper (c : Context) (sym link body cc attrs : String) (tys results :
   line s!"define {link}{rt} @{sym}({", ".intercalate own}) {attrs} \{"
   line "entry:"
   modify fun s => { s with closed := false, values := {}, buffers := [], next := 0 }
+  for ((t, x), i) in (tys.zip names).zipIdx do
+    let fp := fpType (word sig.params i) t
+    if fp != ty t then emit s!"{x} = bitcast {fp} %fp{i} to {ty t}"
   let out ← match kind with
     | .packed t => do
       let p ← bindVal s!"alloca {t}, align 16"

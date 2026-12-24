@@ -28,20 +28,23 @@ private def signature (f : Core.Func) (floats : Bool) : Signature :=
 nested allocations deeper than the C route's 64 KiB stops at 256 KiB, half of the smallest
 default thread stack. -/
 private def options (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (library : Bool) : Options := Id.run do
+    (library : Bool) (addon := false) : Options := Id.run do
   let mut exports := {}
   let mut imports := {}
   for f in core.funcs do
     if f.isExtern then
       unless Flow.Lower.isMmioExtern f do imports := Std.HashMap.insert imports f.name (signature f true)
-    else if f.isExport then exports := Std.HashMap.insert exports f.name (signature f false)
+    else if f.isExport then
+      -- an addon passes float arguments as its C compiler does (`Driver.addonFPArgs`)
+      let sig := { signature f false with params := (signature f addon).params }
+      exports := Std.HashMap.insert exports f.name sig
   let entries := (Backend.C.secretEntries m { host with dit := false } false).1
   let scrub := entries.fold (init := {}) fun (h : Std.HashMap String Nat) n bytes =>
     match m.findFunc? n with
     | some f => if bytes == 0 then h else
         h.insert n (min 262144 (max bytes ((Backend.C.chainEstimate m f + 4095) / 4096 * 4096)))
     | none => h
-  { exports, imports, scrub, zeroize := host.zeroize, x86Level := host.x86Level
+  { exports, imports, scrub, addon, zeroize := host.zeroize, x86Level := host.x86Level
     -- only the stack check of library IR reads it; an executable has its own, and computing
     -- it walks every call path
     stackReserve := if library then Backend.C.stackReserve m (Backend.C.stackGuarded m) else 0 }
@@ -65,8 +68,9 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
-  let facts := options core app host (library := false)
   let inputs ← Driver.linuxInputs core m platform (directLLVM := true) (reached := app)
+  let facts := { options core app host (library := false) (addon := inputs.addon) with
+    domains := inputs.threads }
   let args ← Driver.initialCapabilities core
   let sandbox := if host.sandbox then
       let caps := Backend.Sandbox.capsOf m
@@ -77,12 +81,14 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
     return { sandbox, single := !u.sharedHeap
              flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
-  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.ringPoller} {inputs.imports.toList.mergeSort}"
-  let numShards := match cgu with
+  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.ringPoller} {inputs.addon} {inputs.threads} {inputs.imports.toList.mergeSort}"
+  -- domains and addons share symbols with the runtime that only one module has
+  let numShards := if inputs.addon || inputs.threads then 1 else match cgu with
     | some n => max 1 n
     | none => CGU.autoShards app
-  CGU.emitLLVMShards app arm runtime envKey (!inputs.sharedHeap) args sandbox darwin facts
+  let parts ← CGU.emitLLVMShards app arm runtime envKey (!inputs.sharedHeap) args sandbox darwin facts
     numShards mirror
+  return parts.map ({ · with addon := inputs.addon })
 
 /-- Emit one or more LLVM IR modules (CGU shards when `o.exe` and shard count > 1). The native
 Flow target historically named `.c` preserves all scalar and vector widths: no source printer
@@ -99,6 +105,7 @@ def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
   Except.mapError .unsupported do
     if o.exe then return ← emitExe core m o.host platform o.cgu (o.profile != some "dev")
     let app := Backend.C.dropUnreachable m
+    if (Backend.Sandbox.capsOf app).threads then throw "Threads requires --exe --llvm --cleverlibc"
     let ir ← emitLLVM app (platform.arch == "aarch64") (darwin := platform.os == "darwin")
       (opts := options core app o.host (library := true))
     return #[{ text := fun _ => .ok ir }]
@@ -273,17 +280,19 @@ def prepare (parts : Array CGU.Part) (tc : Toolchain) (useCache all : Bool) :
   let mut units := #[]
   for (obj, task?) in jobs do
     match task? with
-    | none => units := units.push { ir := none, obj }
+    | none => units := units.push { ir := none, obj, addon := parts.any (·.addon) }
     | some task => match task.get with
       | .error e => return .error e
-      | .ok (ir, textKey) => units := units.push { ir := some ir, obj := obj <|> textKey.map path }
+      | .ok (ir, textKey) =>
+        units := units.push { ir := some ir, obj := obj <|> textKey.map path, addon := parts.any (·.addon) }
   return .ok units
 
 /-- Position-independent object code for both platform ABIs, with parallel per-unit
 `opt`/`llc`, content-addressed object caching and `-O0` for `--dev`. There is no link-time
 optimization: it recompiles every unit after any edit, so the units copy the small functions
 they inline (`CGU.emitLLVMShards`). Never fall back to a compiler driver when an LLVM tool is
-missing. `keep`: write each module to `llFile` of that name. -/
+missing. `keep`: write each module to `llFile` of that name. A program that loads
+addons is linked dynamically, and shows them its exports. -/
 def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Platform)
     (keep : Option String) (cfg : Level) (jobs : Nat := 0) : IO Units := do
     let darwin := platform.os == "darwin"
@@ -293,6 +302,7 @@ def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Plat
     let llcLevel := if level == "-Os" || level == "-Oz" then "-O2" else level
     let { opt, llc, triple, cpu, archFlags, lib?, .. } ← toolchain platform cfg
     let arm := platform.arch == "aarch64"
+    let addon := units.any (·.addon)
     let nJobs ← if jobs == 0 then Pkg.Build.cpuCount else pure jobs
     IO.FS.withTempDir fun dir => do
       let mut inputs : Array String := #[]
@@ -340,12 +350,25 @@ def link (units : Array Pkg.Build.CodeUnit) (out : String) (platform : Core.Plat
       if darwin then
         let (sdk, version) ← appleSDK
         run "/usr/bin/ld" (#["-arch", "arm64", "-platform_version", "macos", "15.0", version,
-          "-syslibroot", sdk, "-pie", "-dead_strip"] ++ inputs ++ #["-lSystem", "-o", out])
+          "-syslibroot", sdk, "-pie", "-dead_strip"] ++ inputs ++ #["-lSystem", "-o", out] ++
+          (if addon then #["-export_dynamic"] else #[]))
       else
         let some linker ← locate "ld.lld" | throw (IO.userError "ld.lld required for Linux LLVM builds")
-        run linker (#["--gc-sections", "-static", "-pie", "--no-dynamic-linker", "-z", "noexecstack",
+        let mode ← if addon then do
+            let root := (← IO.getEnv "CLEVER_LINUX_SYSROOT").getD ""
+            let arch := if arm then "aarch64" else "x86_64"
+            let loader := if arm then "/lib/ld-linux-aarch64.so.1" else "/lib64/ld-linux-x86-64.so.2"
+            let dirs := ["/lib/" ++ arch ++ "-linux-gnu", "/lib64", "/lib"]
+            let some dir ← dirs.findM? (fun d => (FilePath.mk (root ++ d ++ "/libc.so.6")).pathExists)
+              | throw (IO.userError "NativeAddon requires glibc; set CLEVER_LINUX_SYSROOT to the target sysroot")
+            let lib := root ++ dir
+            let dl := lib ++ "/libdl.so.2"
+            pure (#["--export-dynamic", "--dynamic-linker", loader, lib ++ "/libc.so.6"] ++
+              (if ← (FilePath.mk dl).pathExists then #[dl] else #[]))
+          else pure #["-static", "--no-dynamic-linker"]
+        run linker (#["--gc-sections", "-pie", "-z", "noexecstack",
           "-z", "relro", "-z", "now", "-e", "_start"] ++
-          (if cfg.strip then #["-s"] else #[]) ++ inputs ++ #["-o", out])
+          (if cfg.strip then #["-s"] else #[]) ++ inputs ++ #["-o", out] ++ mode)
       return { cached := units.size - todo.size, compiled := todo.size }
 
 /-- `link` for `clever c F --exe`: the exit code, with any error printed. -/

@@ -1,0 +1,104 @@
+package ssa
+
+// ======================================================================================
+// CleverLang 0.5 Shared Machine-SSA ABI & Alias-Class Contract (`lib/ssa/src/abi.clvr`)
+// Domain-blind interface shared across clever-wasm, clever-js, clever-evm, clever-svm,
+// clever-ebpf, clever-sqlite/postgres, clever-regex, and clever-zkvm.
+// 100% Pure CleverLang — ZERO C, ZERO unsafe, ZERO dynamic dispatch.
+// ======================================================================================
+
+const SSA_ARCH_ARM64: U8 = 0u8
+const SSA_ARCH_X64: U8   = 1u8
+
+// Alias classes (16-bit partition bitmask — single AND instruction for overlap, monotone under OR):
+// - 0x0000u16 = SSA_ALIAS_NONE (pure: touches no memory)
+// - 0xFFFFu16 = SSA_ALIAS_ANY (conservative `mayalias`: overlaps every non-empty partition)
+// - Bits 0..15 are 16 disjoint domain memory partitions:
+//   Example for JS: bit0=ObjectHeader/Shape, bit1=InlineSlots, bit2=PackedElements, bit3=NurseryBump, bit4=VmCtx.
+//   Example for Wasm: bit0=LinearMemory, bit1=Globals, bit2=Table, bit3=CwCtx.
+const SSA_ALIAS_NONE: U16 = 0u16
+const SSA_ALIAS_ANY: U16  = 0xFFFFu16
+
+// Per-load/store metadata flags (packed with aliasSet into U32).
+const SSA_MEM_INVARIANT: U8 = 1u8   // value never changes once initialized (safe for LICM/GVN)
+const SSA_MEM_NONNEG: U8    = 2u8   // loaded integer is guaranteed >= 0 (helps BCE)
+const SSA_MEM_ALIGNED: U8   = 4u8   // naturally aligned (safe for pair/vector widening)
+const SSA_MEM_ATOMIC: U8    = 8u8   // acquire-release atomic access (no reordering)
+
+// Zero-overhead plain-U32 ABI configuration (compiled to immediate [ctx, #off] loads).
+data SsaAbiConfig(
+  val arch: U8,
+  val ctxReg: U32,        // pinned host register holding runtime context pointer
+  val memBaseReg: U32,    // pinned host register holding linear memory / JS heap base
+  val memSizeOff: U32,    // byte offset in ctx of linear memory size (or 0 if unused)
+  val bumpPtrOff: U32,    // byte offset in ctx of nursery bump pointer (JS/arena alloc)
+  val bumpEndOff: U32,    // byte offset in ctx of nursery end pointer
+  val resultsOff: U32,    // byte offset in ctx of multi-value return buffer
+  val coldExitOff: U32    // byte offset in ctx of cold trap/deopt exit handler pointer
+)
+
+// Arena layout descriptor replacing hardcoded Wasm-only `JW_INFO` offsets.
+data SsaArenaLayout(
+  val baseWord: U64,
+  val maxInsts: U64,
+  val maxBlocks: U64,
+  val totalWords: U64
+)
+
+@noabort(strict)
+fun ssaPackMemMeta(aliasSet: U16, flags: U8): U32 =
+  aliasSet.toU32() | (flags.toU32() << 16u32)
+
+@noabort(strict)
+fun ssaUnpackAlias(meta: U32): U16 = (meta & 0xFFFFu32).truncU16()
+
+@noabort(strict)
+fun ssaUnpackMemFlags(meta: U32): U8 = ((meta >> 16u32) & 0xFFu32).truncU8()
+
+// Two memory accesses may alias iff their partition bitmasks intersect (single AND!).
+@noabort(strict)
+fun ssaAliasMayOverlap(a: U16, b: U16): Bool = (a & b) != 0u16
+
+// A load is hoistable out of a loop if marked SSA_MEM_INVARIANT and not atomic.
+@noabort(strict)
+fun ssaLoadHoistable(flags: U8): Bool =
+  ((flags & SSA_MEM_INVARIANT) != 0u8) && ((flags & SSA_MEM_ATOMIC) == 0u8)
+
+// Register validity: ctxReg and memBaseReg must be distinct callee-saved GPRs in range.
+@noabort(strict)
+fun ssaAbiValid(arch: U8, ctxReg: U32, memBaseReg: U32): Bool =
+  ctxReg != memBaseReg &&
+  ((arch == SSA_ARCH_ARM64 && ctxReg < 29u32 && memBaseReg < 29u32) ||
+   (arch == SSA_ARCH_X64 && ctxReg < 16u32 && memBaseReg < 16u32 && ctxReg != 4u32 && memBaseReg != 4u32))
+
+// Standard runtime presets (zero runtime cost; inlined to immediates).
+@noabort(strict)
+fun ssaAbiWasmArm64(): SsaAbiConfig =
+  SsaAbiConfig(SSA_ARCH_ARM64, 19u32, 20u32, 8u32, 0u32, 0u32, 64u32, 32u32)
+
+@noabort(strict)
+fun ssaAbiWasmX64(): SsaAbiConfig =
+  SsaAbiConfig(SSA_ARCH_X64, 12u32, 13u32, 8u32, 0u32, 0u32, 64u32, 32u32)
+
+@noabort(strict)
+fun ssaAbiJsArm64(): SsaAbiConfig =
+  SsaAbiConfig(SSA_ARCH_ARM64, 19u32, 20u32, 8u32, 16u32, 24u32, 64u32, 32u32)
+
+@noabort(strict)
+fun ssaAbiJsX64(): SsaAbiConfig =
+  SsaAbiConfig(SSA_ARCH_X64, 12u32, 13u32, 8u32, 16u32, 24u32, 64u32, 32u32)
+
+@noabort(strict)
+fun ssaAbiEvmArm64(): SsaAbiConfig =
+  SsaAbiConfig(SSA_ARCH_ARM64, 19u32, 20u32, 8u32, 16u32, 24u32, 64u32, 32u32)
+
+@noabort(strict)
+fun ssaAbiEvmX64(): SsaAbiConfig =
+  SsaAbiConfig(SSA_ARCH_X64, 12u32, 13u32, 8u32, 16u32, 24u32, 64u32, 32u32)
+
+@noabort(strict)
+fun ssaArenaEndWord(baseWord: U64, spanWords: U64): U64 = baseWord +% spanWords
+
+@noabort(strict)
+fun ssaArenaFits(baseWord: U64, spanWords: U64, capWords: U64): Bool =
+  spanWords <= capWords && baseWord <= capWords -% spanWords

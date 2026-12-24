@@ -1,0 +1,216 @@
+; Byte bitmaps (regression: Track B's open-descriptor table, miscompiled at -O2).
+; `p + i / 8` becomes `p + (i >> 3)`; AArch64 isel fused the shift into the add
+; (ADD x, p, i, LSR #3) and the load or store then also addressed [p, i >> 3] through the
+; add's operands, reading the shift's register, which nothing computed. Every shape is here:
+; the add used twice (overflow check) and once, loads and stores, a shifted, scaled and a
+; multiplied (madd-fused) index.
+
+fun @set(i64, i64): void noinline {
+  b0:
+    %0 = param i64 #0
+    %1 = param i64 #1
+    %2 = const i64 #8
+    %3 = udiv i64 %1, %2
+    %4 = add i64 %0, %3
+    %5 = icmp i1 ult %4, %0
+    trapif #1 %5
+    %6 = load i8 #0 %4
+    %7 = zext i64 %6
+    %8 = urem i64 %1, %2
+    %9 = const i64 #1
+    %10 = shl i64 %9, %8
+    %11 = or i64 %7, %10
+    %12 = trunc i8 %11
+    store #0 %12, %4
+    ret
+}
+
+; clear with a single-use address (the add folds into both the load and the store)
+fun @clr(i64, i64): void noinline {
+  b0:
+    %0 = param i64 #0
+    %1 = param i64 #1
+    %2 = const i64 #3
+    %3 = lshr i64 %1, %2
+    %4 = add i64 %0, %3
+    %6 = load i8 #0 %4
+    %7 = zext i64 %6
+    %13 = const i64 #7
+    %8 = and i64 %1, %13
+    %9 = const i64 #1
+    %10 = shl i64 %9, %8
+    %14 = const i64 #255
+    %15 = xor i64 %10, %14
+    %11 = and i64 %7, %15
+    %12 = trunc i8 %11
+    %16 = lshr i64 %1, %2
+    %17 = add i64 %0, %16
+    store #0 %12, %17
+    ret
+}
+
+; test, the Track B shape: udiv / urem, overflow-checked add (two uses)
+fun @get(i64, i64): i64 noinline {
+  b0:
+    %0 = param i64 #0
+    %1 = param i64 #1
+    %2 = const i64 #8
+    %3 = udiv i64 %1, %2
+    %4 = add i64 %0, %3
+    %5 = icmp i1 ult %4, %0
+    trapif #1 %5
+    %6 = load i8 #0 %4
+    %7 = zext i64 %6
+    %8 = urem i64 %1, %2
+    %9 = lshr i64 %7, %8
+    %10 = const i64 #1
+    %11 = and i64 %9, %10
+    %12 = icmp i1 eq %11, %10
+    %13 = zext i64 %12
+    ret %13
+}
+
+; test with a single-use address
+fun @get1(i64, i64): i64 noinline {
+  b0:
+    %0 = param i64 #0
+    %1 = param i64 #1
+    %2 = const i64 #3
+    %3 = lshr i64 %1, %2
+    %4 = add i64 %0, %3
+    %6 = load i8 #0 %4
+    %7 = zext i64 %6
+    %14 = const i64 #7
+    %8 = and i64 %1, %14
+    %9 = lshr i64 %7, %8
+    %10 = const i64 #1
+    %11 = and i64 %9, %10
+    ret %11
+}
+
+; sum of p[k*7] (madd-fused index, add used twice) and of 8-byte words at p + (k << 3)
+; (scaled index, add used twice)
+fun @mix(i64, i64): i64 noinline {
+  b0:
+    %0 = param i64 #0
+    %1 = param i64 #1
+    %2 = const i64 #0
+    %3 = const i64 #1
+    %4 = const i64 #7
+    %5 = const i64 #3
+    br b1
+  b1:
+    %10 = phi i64 [b0: %2], [b2: %11]
+    %12 = phi i64 [b0: %2], [b2: %13]
+    %14 = icmp i1 ult %10, %1
+    cbr %14, b2, b3
+  b2:
+    %20 = mul i64 %10, %4
+    %21 = add i64 %0, %20
+    %22 = load i8 #0 %21
+    %23 = zext i64 %22
+    %24 = and i64 %21, %4
+    %25 = add i64 %23, %24
+    %26 = shl i64 %10, %5
+    %27 = add i64 %0, %26
+    %28 = load i64 #0 %27
+    %29 = and i64 %27, %4
+    %30 = add i64 %28, %29
+    %31 = add i64 %25, %30
+    %32 = mul i64 %12, %5
+    %13 = add i64 %32, %31
+    %11 = add i64 %10, %3
+    br b1
+  b3:
+    ret %12
+}
+
+fun @main(): i64 {
+  b0:
+    %0 = const i64 #0
+    %1 = const i64 #1
+    %2 = const i64 #8192
+    %3 = call i64 @__rt_alloc %2
+    br b1
+  b1:
+    ; zero the table
+    %10 = phi i64 [b0: %0], [b2: %11]
+    %12 = icmp i1 ult %10, %2
+    cbr %12, b2, b3
+  b2:
+    %13 = add i64 %3, %10
+    %14 = const i8 #0
+    store #0 %14, %13
+    %11 = add i64 %10, %1
+    br b1
+  b3:
+    %4 = const i64 #4000
+    %5 = const i64 #3
+    %6 = const i64 #7
+    %7 = const i64 #5
+    br b4
+  b4:
+    ; set i when i % 3 == 0 or i % 7 == 1
+    %20 = phi i64 [b3: %0], [b7: %21]
+    %22 = icmp i1 ult %20, %4
+    cbr %22, b5, b8
+  b5:
+    %23 = urem i64 %20, %5
+    %24 = urem i64 %20, %6
+    %25 = icmp i1 eq %23, %0
+    %26 = icmp i1 eq %24, %1
+    %27 = or i1 %25, %26
+    cbr %27, b6, b7
+  b6:
+    call @set %3, %20
+    br b7
+  b7:
+    %21 = add i64 %20, %1
+    br b4
+  b8:
+    br b9
+  b9:
+    ; clear i when i % 5 == 0
+    %30 = phi i64 [b8: %0], [b11: %31]
+    %32 = icmp i1 ult %30, %4
+    cbr %32, b10, b12
+  b10:
+    %33 = urem i64 %30, %7
+    %34 = icmp i1 eq %33, %0
+    cbr %34, b13, b11
+  b13:
+    call @clr %3, %30
+    br b11
+  b11:
+    %31 = add i64 %30, %1
+    br b9
+  b12:
+    br b14
+  b14:
+    ; count and weigh the bits both ways
+    %40 = phi i64 [b12: %0], [b15: %41]
+    %42 = phi i64 [b12: %0], [b15: %43]
+    %44 = phi i64 [b12: %0], [b15: %45]
+    %46 = phi i64 [b12: %0], [b15: %47]
+    %48 = icmp i1 ult %40, %4
+    cbr %48, b15, b16
+  b15:
+    %49 = call i64 @get %3, %40
+    %50 = call i64 @get1 %3, %40
+    %43 = add i64 %42, %49
+    %51 = mul i64 %50, %40
+    %45 = add i64 %44, %51
+    %52 = icmp i1 ne %49, %50
+    %53 = zext i64 %52
+    %47 = add i64 %46, %53
+    %41 = add i64 %40, %1
+    br b14
+  b16:
+    call @__rt_print_u64 %1, %42
+    call @__rt_print_u64 %1, %44
+    call @__rt_print_u64 %1, %46
+    %60 = const i64 #500
+    %61 = call i64 @mix %3, %60
+    call @__rt_print_u64 %1, %61
+    ret %0
+}

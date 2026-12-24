@@ -1,0 +1,1178 @@
+package weave
+
+import isa.*
+
+// =============================================================================================
+// Weave IR Stage 2 — final-byte decoders. ARM64 words and x86-64 byte sequences are decoded into
+// one micro-op form (Uop) that the replay checker (replay.clvr) executes. The decoders are
+// closed: every encoding they do not recognise is UC_BAD, which the checker rejects, so a unit is
+// accepted only if every one of its bytes belongs to an understood instruction.
+//
+// Locations: 0..30 general registers (x86-64: rax..r15 with rsp moved to LOC_SP), LOC_SP the
+// stack pointer (tracked as a frame depth, never as a value), 32..63 vector registers.
+// Flags are per bit: N = 1, Z = 2, C = 4, V = 8 (x86-64: SF, ZF, CF, OF); PF is FL_P and is not
+// tracked, so a parity read is rejected.
+// =============================================================================================
+
+const ARCH_A64: U32 = 0u32
+const ARCH_X64: U32 = 1u32
+
+const NOREG: U32   = 255u32
+const LOC_SP: U32  = 31u32
+const LOC_RIP: U32 = 254u32   // x86-64 RIP-relative base (a module address)
+
+const FL_N: U32 = 1u32
+const FL_Z: U32 = 2u32
+const FL_C: U32 = 4u32
+const FL_V: U32 = 8u32
+const FL_ALL: U32 = 15u32
+const FL_P: U32 = 16u32
+
+// micro-op classes
+const UC_BAD: U32    = 0u32
+const UC_OP: U32     = 1u32    // d0 (d1) <- f(u0, u1, u2), flags
+const UC_MOV: U32    = 2u32    // d0 <- u0 (the value itself moves)
+const UC_CONST: U32  = 3u32    // d0 <- imm
+const UC_MEM: U32    = 4u32    // memory access, kind mk
+const UC_SPADJ: U32  = 5u32    // sp <- sp + imm
+const UC_SPSET: U32  = 6u32    // sp <- u0 + imm
+const UC_SPGET: U32  = 7u32    // d0 <- sp + imm
+const UC_PUSH: U32   = 8u32    // x86-64 push u0 (NOREG: an immediate)
+const UC_POP: U32    = 9u32    // x86-64 pop d0
+const UC_B: U32      = 10u32
+const UC_BCOND: U32  = 11u32
+const UC_CBZ: U32    = 12u32   // cbz / cbnz / tbz / tbnz on u0
+const UC_CALL: U32   = 13u32
+const UC_CALLR: U32  = 14u32
+const UC_RET: U32    = 15u32
+const UC_TRAP: U32   = 16u32
+const UC_SYS: U32    = 17u32
+const UC_NOP: U32    = 18u32
+const UC_LEAVE: U32  = 19u32
+const UC_JMPR: U32   = 20u32
+const UC_ADDI: U32   = 21u32   // d0 <- u0 + imm (an address computation)
+const UC_LAST: U32   = 21u32
+
+// memory kinds
+const MK_LOAD: U32   = 1u32    // d0 <- [ea]
+const MK_STORE: U32  = 2u32    // [ea] <- u0
+const MK_LDP: U32    = 3u32    // d0, d1 <- [ea], [ea + w]
+const MK_STP: U32    = 4u32    // [ea], [ea + w] <- u0, u1
+const MK_PRFM: U32   = 5u32    // prefetch: no access
+const MK_LOADOP: U32 = 6u32    // d0 <- f(u0, [ea])          (x86-64 ALU with a memory source)
+const MK_RMW: U32    = 7u32    // [ea] <- f([ea], u0)         (x86-64 ALU with a memory destination)
+
+// writeback
+const WB_NONE: U32 = 0u32
+const WB_PRE: U32  = 1u32
+const WB_POST: U32 = 2u32
+
+// sub-flags
+const US_PARTIAL: U32 = 1u32   // an 8/16-bit destination: the rest of the register is kept
+const US_ZERO: U32    = 2u32   // a store of the zero register / an immediate
+const US_NOT: U32     = 4u32   // cbnz / tbnz / jcc with an odd condition (for printing only)
+
+data Uop(val cls: U32, val len: U32, val d0: U32, val d1: U32, val u0: U32, val u1: U32, val u2: U32,
+         val fr: U32, val fw: U32, val fz: U32, val fu: U32, val cond: U32,
+         val mb: U32, val mi: U32, val ms: U32, val md: U64, val mw: U32, val mk: U32, val mwb: U32,
+         val imm: U64, val tgt: U64, val sub: U32)
+
+fun uNew(): Uop = Uop(UC_BAD, 0u32, NOREG, NOREG, NOREG, NOREG, NOREG, 0u32, 0u32, 0u32, 0u32, 0u32,
+                      NOREG, NOREG, 0u32, 0u64, 0u32, 0u32, WB_NONE, 0u64, 0u64, 0u32)
+
+fun uReset(u: &mut Uop) {
+  u.cls = UC_BAD
+  u.len = 0u32
+  u.d0 = NOREG
+  u.d1 = NOREG
+  u.u0 = NOREG
+  u.u1 = NOREG
+  u.u2 = NOREG
+  u.fr = 0u32
+  u.fw = 0u32
+  u.fz = 0u32
+  u.fu = 0u32
+  u.cond = 0u32
+  u.mb = NOREG
+  u.mi = NOREG
+  u.ms = 0u32
+  u.md = 0u64
+  u.mw = 0u32
+  u.mk = 0u32
+  u.mwb = WB_NONE
+  u.imm = 0u64
+  u.tgt = 0u64
+  u.sub = 0u32
+}
+
+// sign-extend the low `bits` bits of x (1 <= bits <= 63)
+@noabort(strict)
+fun wSext(x: U64, bits: U64): U64 {
+  val b = bits & 63u64
+  val m = 1u64 << b
+  val v = x & (m -% 1u64)
+  if (b != 0u64 && ((v >> (b -% 1u64)) & 1u64) == 1u64) { v | ~(m -% 1u64) } else { v }
+}
+
+// =============================================================================================
+// ARM64
+// =============================================================================================
+
+// general register field: 31 is the zero register
+@noabort(strict)
+fun a64G(r: U32): U32 = if ((r & 31u32) == 31u32) { NOREG } else { r & 31u32 }
+// base / SP-capable field: 31 is the stack pointer
+@noabort(strict)
+fun a64S(r: U32): U32 = r & 31u32
+
+// The class of an ARM64 word (the coarse group; the decoder refines SP forms and moves).
+@noabort(strict)
+fun a64Group(w: U32): U32 =
+  if ((w & 0x1F000000u32) == 0x10000000u32) { 1u32 }        // ADR / ADRP
+  else if ((w & 0x1F000000u32) == 0x11000000u32) { 2u32 }   // add/sub immediate
+  else if ((w & 0x1F800000u32) == 0x12000000u32) { 3u32 }   // logical immediate
+  else if ((w & 0x1F800000u32) == 0x12800000u32) { 4u32 }   // move wide
+  else if ((w & 0x1F800000u32) == 0x13000000u32) { 5u32 }   // bitfield
+  else if ((w & 0x1F800000u32) == 0x13800000u32) { 6u32 }   // extract
+  else if ((w & 0xFF000010u32) == 0x54000000u32) { 7u32 }   // b.cond
+  else if ((w & 0xFFE0001Fu32) == 0xD4000001u32) { 8u32 }   // svc
+  else if ((w & 0xFFE0001Fu32) == 0xD4200000u32 || (w & 0xFFFF0000u32) == 0u32) { 9u32 }  // brk / udf
+  else if ((w & 0xFFFFF01Fu32) == 0xD503201Fu32 || (w & 0xFFFFF01Fu32) == 0xD503301Fu32) { 10u32 } // hint / barrier
+  else if ((w & 0xFFF00000u32) == 0xD5300000u32) { 11u32 }  // mrs
+  else if ((w & 0xFFFFFC1Fu32) == 0xD65F0000u32) { 12u32 }  // ret
+  else if ((w & 0xFFFFFC1Fu32) == 0xD61F0000u32) { 13u32 }  // br
+  else if ((w & 0xFFFFFC1Fu32) == 0xD63F0000u32) { 14u32 }  // blr
+  else if ((w & 0x7C000000u32) == 0x14000000u32) { 15u32 }  // b / bl
+  else if ((w & 0x7E000000u32) == 0x34000000u32) { 16u32 }  // cbz / cbnz
+  else if ((w & 0x7E000000u32) == 0x36000000u32) { 17u32 }  // tbz / tbnz
+  else if ((w & 0x3B000000u32) == 0x18000000u32) { 18u32 }  // ldr literal
+  else if ((w & 0x3A000000u32) == 0x28000000u32) { 19u32 }  // load/store pair
+  else if ((w & 0x3B000000u32) == 0x39000000u32) { 20u32 }  // load/store unsigned offset
+  else if ((w & 0x3B200000u32) == 0x38000000u32) { 21u32 }  // load/store imm9 (unscaled / pre / post)
+  else if ((w & 0x3B200C00u32) == 0x38200800u32) { 22u32 }  // load/store register offset
+  else if ((w & 0x1F000000u32) == 0x0A000000u32) { 23u32 }  // logical shifted register
+  else if ((w & 0x1F200000u32) == 0x0B000000u32) { 24u32 }  // add/sub shifted register
+  else if ((w & 0x1F200000u32) == 0x0B200000u32) { 25u32 }  // add/sub extended register
+  else if ((w & 0x1FE0FC00u32) == 0x1A000000u32) { 26u32 }  // adc / sbc
+  else if ((w & 0x1FE00410u32) == 0x1A400000u32) { 27u32 }  // ccmp / ccmn
+  else if ((w & 0x1FE00800u32) == 0x1A800000u32) { 28u32 }  // conditional select
+  else if ((w & 0x5FE00000u32) == 0x5AC00000u32) { 29u32 }  // data processing 1 source
+  else if ((w & 0x5FE00000u32) == 0x1AC00000u32) { 30u32 }  // data processing 2 source
+  else if ((w & 0x1F000000u32) == 0x1B000000u32) { 31u32 }  // data processing 3 source
+  else if ((w & 0xFFE0FC00u32) == 0x4E60D400u32 || (w & 0xFFE0FC00u32) == 0x6E60DC00u32) { 32u32 } // fadd / fmul .2d
+  else if ((w & 0xFFFFFC00u32) == 0x4D40CC00u32) { 33u32 }  // ld1r {vt.2d}
+  else { 0u32 }
+
+// flags an ARM64 word reads and writes (N=1 Z=2 C=4 V=8)
+@noabort(strict)
+fun a64FlagsRead(w: U32): U32 {
+  val g = a64Group(w)
+  if (g == 7u32) { wCondFlags(w & 15u32) }
+  else if (g == 26u32) { FL_C }
+  else if (g == 27u32 || g == 28u32) { wCondFlags((w >> 12u32) & 15u32) }
+  else { 0u32 }
+}
+
+@noabort(strict)
+fun a64FlagsWritten(w: U32): U32 {
+  val g = a64Group(w)
+  val s = (w >> 29u32) & 1u32
+  if ((g == 2u32 || g == 24u32 || g == 25u32 || g == 26u32) && s == 1u32) { FL_ALL }
+  else if ((g == 3u32 || g == 23u32) && ((w >> 29u32) & 3u32) == 3u32) { FL_ALL }   // ANDS / BICS: N Z set, C V cleared
+  else if (g == 27u32) { FL_ALL }
+  else { 0u32 }
+}
+
+// the flags a logical S-form clears (C and V)
+@noabort(strict)
+fun a64FlagsZeroed(w: U32): U32 {
+  val g = a64Group(w)
+  if ((g == 3u32 || g == 23u32) && ((w >> 29u32) & 3u32) == 3u32) { FL_C | FL_V } else { 0u32 }
+}
+
+// add/sub immediate: the signed addend
+@noabort(strict)
+fun a64AddImm(w: U32): U64 {
+  val imm = (((w >> 10u32) & 4095u32) << (((w >> 22u32) & 1u32) * 12u32)).toU64()
+  if (((w >> 30u32) & 1u32) == 1u32) { 0u64 -% imm } else { imm }
+}
+
+// load/store pair: access width and signed byte offset
+@noabort(strict)
+fun a64PairWidth(w: U32): U32 {
+  val opc = w >> 30u32
+  if (((w >> 26u32) & 1u32) == 1u32) { 4u32 << (opc & 3u32) } else if (opc == 2u32) { 8u32 } else { 4u32 }
+}
+@noabort(strict)
+fun a64PairOff(w: U32): U64 = wSext(((w >> 15u32) & 127u32).toU64(), 7u64) *% a64PairWidth(w).toU64()
+@noabort(strict)
+fun a64PairWb(w: U32): U32 {
+  val t = (w >> 23u32) & 3u32
+  if (t == 3u32) { WB_PRE } else if (t == 1u32) { WB_POST } else { WB_NONE }
+}
+
+// single-register load/store: width in bytes, and whether it loads
+@noabort(strict)
+fun a64LsWidth(w: U32): U32 {
+  val size = w >> 30u32
+  val v = (w >> 26u32) & 1u32
+  val opc = (w >> 22u32) & 3u32
+  if (v == 1u32 && opc >= 2u32) { 16u32 } else { 1u32 << size }
+}
+// MK_LOAD, MK_STORE, MK_PRFM or 0 (unallocated)
+@noabort(strict)
+fun a64LsKind(w: U32): U32 {
+  val size = w >> 30u32
+  val v = (w >> 26u32) & 1u32
+  val opc = (w >> 22u32) & 3u32
+  if (v == 1u32) {
+    if (opc >= 2u32 && size != 0u32) { 0u32 } else if ((opc & 1u32) == 0u32) { MK_STORE } else { MK_LOAD }
+  } else if (opc == 0u32) { MK_STORE }
+  else if (opc == 1u32) { MK_LOAD }
+  else if (opc == 2u32) { if (size == 3u32) { MK_PRFM } else { MK_LOAD } }
+  else if (size >= 2u32) { 0u32 } else { MK_LOAD }
+}
+
+// branch targets
+@noabort(strict)
+fun a64Target(w: U32, pc: U64): U64 {
+  val g = a64Group(w)
+  if (g == 15u32) { pc +% decodeB26(w) }
+  else if (g == 7u32 || g == 16u32) { pc +% decodeB19(w) }
+  else if (g == 17u32) { pc +% (wSext(((w >> 5u32) & 0x3FFFu32).toU64(), 14u64) << 2u64) }
+  else { pc }
+}
+
+fun rdA64(w: U32, pc: U64, u: &mut Uop) {
+  uReset(u)
+  u.len = 4u32
+  val g = a64Group(w)
+  val rd = w & 31u32
+  val rn = (w >> 5u32) & 31u32
+  val rm = (w >> 16u32) & 31u32
+  val sf = w >> 31u32
+  u.fr = a64FlagsRead(w)
+  u.fw = a64FlagsWritten(w)
+  u.fz = a64FlagsZeroed(w)
+  if (g == 1u32) {
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+  } else if (g == 2u32) {
+    val s = (w >> 29u32) & 1u32
+    if (((w >> 23u32) & 1u32) == 1u32) { return }
+    if (s == 1u32) {
+      u.cls = UC_OP
+      u.d0 = a64G(rd)
+      u.u0 = a64S(rn)
+    } else if (rd == 31u32 && rn == 31u32) {
+      if (sf == 0u32) { return }
+      u.cls = UC_SPADJ
+      u.imm = a64AddImm(w)
+    } else if (rd == 31u32) {
+      if (sf == 0u32) { return }
+      u.cls = UC_SPSET
+      u.u0 = rn
+      u.imm = a64AddImm(w)
+    } else if (rn == 31u32) {
+      u.cls = UC_SPGET
+      u.d0 = rd
+      u.imm = a64AddImm(w)
+    } else {
+      u.cls = UC_ADDI
+      u.d0 = rd
+      u.u0 = rn
+      u.imm = a64AddImm(w)
+    }
+  } else if (g == 3u32) {
+    val opc = (w >> 29u32) & 3u32
+    if (sf == 0u32 && ((w >> 22u32) & 1u32) == 1u32) { return }
+    if (opc != 3u32 && rd == 31u32) { return }           // writes SP: not supported
+    if (opc == 1u32 && rn == 31u32) {
+      u.cls = UC_CONST
+      u.d0 = rd
+    } else {
+      u.cls = UC_OP
+      u.d0 = a64G(rd)
+      u.u0 = a64G(rn)
+    }
+  } else if (g == 4u32) {
+    val opc = (w >> 29u32) & 3u32
+    val hw = (w >> 21u32) & 3u32
+    if (opc == 1u32 || (sf == 0u32 && hw >= 2u32)) { return }
+    val imm = ((w >> 5u32) & 0xFFFFu32).toU64() << (16u32 * hw).toU64()
+    if (opc == 3u32) {
+      u.cls = UC_OP
+      u.d0 = a64G(rd)
+      u.u0 = a64G(rd)
+      u.imm = imm
+    } else {
+      u.cls = UC_CONST
+      u.d0 = a64G(rd)
+      val v = if (opc == 0u32) { ~imm } else { imm }
+      u.imm = if (sf == 0u32) { v & 0xFFFFFFFFu64 } else { v }
+    }
+  } else if (g == 5u32) {
+    val opc = (w >> 29u32) & 3u32
+    if (opc == 3u32 || ((w >> 22u32) & 1u32) != sf) { return }
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    if (opc == 1u32) { u.u1 = a64G(rd) }
+  } else if (g == 6u32) {
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    u.u1 = a64G(rm)
+  } else if (g == 7u32) {
+    u.cls = UC_BCOND
+    u.cond = w & 15u32
+    u.tgt = a64Target(w, pc)
+    if (u.cond >= 14u32) { u.cls = UC_BAD }
+  } else if (g == 8u32) {
+    u.cls = UC_SYS
+    u.imm = ((w >> 5u32) & 0xFFFFu32).toU64()
+  } else if (g == 9u32) {
+    u.cls = UC_TRAP
+  } else if (g == 10u32) {
+    u.cls = UC_NOP
+  } else if (g == 11u32) {
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+  } else if (g == 12u32) {
+    if (rn == 30u32) { u.cls = UC_RET
+                       u.u0 = 30u32 }
+  } else if (g == 13u32) {
+    u.cls = UC_JMPR
+    u.u0 = a64G(rn)
+  } else if (g == 14u32) {
+    u.cls = UC_CALLR
+    u.u0 = a64G(rn)
+  } else if (g == 15u32) {
+    u.cls = if ((w >> 31u32) == 1u32) { UC_CALL } else { UC_B }
+    u.tgt = a64Target(w, pc)
+  } else if (g == 16u32 || g == 17u32) {
+    u.cls = UC_CBZ
+    u.u0 = a64G(rd)
+    u.tgt = a64Target(w, pc)
+    if (((w >> 24u32) & 1u32) == 1u32) { u.sub = US_NOT }
+  } else if (g == 18u32) {
+    val opc = w >> 30u32
+    if (((w >> 26u32) & 1u32) == 0u32 && opc == 3u32) { u.cls = UC_NOP }
+    else {
+      u.cls = UC_OP
+      u.d0 = if (((w >> 26u32) & 1u32) == 1u32) { 32u32 + rd } else { a64G(rd) }
+    }
+  } else if (g == 19u32) {
+    val v = (w >> 26u32) & 1u32
+    val opc = w >> 30u32
+    val l = (w >> 22u32) & 1u32
+    if (opc == 3u32 || (v == 0u32 && opc == 1u32 && l == 0u32)) { return }
+    val rt2 = (w >> 10u32) & 31u32
+    u.cls = UC_MEM
+    u.mk = if (l == 1u32) { MK_LDP } else { MK_STP }
+    u.mb = a64S(rn)
+    u.md = a64PairOff(w)
+    u.mw = a64PairWidth(w)
+    u.mwb = a64PairWb(w)
+    val r1 = if (v == 1u32) { 32u32 + rd } else { a64G(rd) }
+    val r2 = if (v == 1u32) { 32u32 + rt2 } else { a64G(rt2) }
+    if (l == 1u32) {
+      if (u.mwb != WB_NONE && (rn == rd || rn == rt2)) { u.cls = UC_BAD }
+      u.d0 = r1
+      u.d1 = r2
+    } else {
+      u.u0 = r1
+      u.u1 = r2
+    }
+  } else if (g == 20u32 || g == 21u32 || g == 22u32) {
+    val kind = a64LsKind(w)
+    if (kind == 0u32) { return }
+    val v = (w >> 26u32) & 1u32
+    val width = a64LsWidth(w)
+    u.cls = UC_MEM
+    u.mk = kind
+    u.mb = a64S(rn)
+    u.mw = width
+    if (g == 20u32) {
+      u.md = ((w >> 10u32) & 4095u32).toU64() * width.toU64()
+    } else if (g == 21u32) {
+      u.md = wSext(((w >> 12u32) & 511u32).toU64(), 9u64)
+      val t = (w >> 10u32) & 3u32
+      u.mwb = if (t == 3u32) { WB_PRE } else if (t == 1u32) { WB_POST } else { WB_NONE }
+    } else {
+      val opt = (w >> 13u32) & 7u32
+      if ((opt & 2u32) == 0u32) { return }
+      u.mi = a64G(rm)
+      if (((w >> 12u32) & 1u32) == 1u32) {
+        var sh = 0u32
+        var x = width
+        for (i in 0u32 until 5u32) { if (x > 1u32) { x = x >> 1u32
+                                                     sh = sh + 1u32 } }
+        u.ms = sh
+      }
+    }
+    val r = if (v == 1u32) { 32u32 + rd } else { a64G(rd) }
+    if (kind == MK_LOAD) {
+      if (u.mwb != WB_NONE && rn == rd && v == 0u32) { u.cls = UC_BAD }
+      u.d0 = r
+    } else if (kind == MK_STORE) {
+      u.u0 = r
+      if (r == NOREG) { u.sub = US_ZERO }
+    }
+  } else if (g == 23u32) {
+    val opc = (w >> 29u32) & 3u32
+    val n = (w >> 21u32) & 1u32
+    val imm6 = (w >> 10u32) & 63u32
+    if (sf == 0u32 && imm6 >= 32u32) { return }
+    if (opc == 1u32 && n == 0u32 && rn == 31u32 && imm6 == 0u32) {
+      if (rm == 31u32) { u.cls = UC_CONST
+                         u.d0 = a64G(rd) }
+      else if (sf == 1u32) { u.cls = UC_MOV
+                             u.d0 = a64G(rd)
+                             u.u0 = rm }
+      else { u.cls = UC_OP
+             u.d0 = a64G(rd)
+             u.u0 = rm }
+    } else {
+      u.cls = UC_OP
+      u.d0 = a64G(rd)
+      u.u0 = a64G(rn)
+      u.u1 = a64G(rm)
+    }
+  } else if (g == 24u32) {
+    if (((w >> 22u32) & 3u32) == 3u32 || (sf == 0u32 && ((w >> 15u32) & 1u32) == 1u32)) { return }
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    u.u1 = a64G(rm)
+  } else if (g == 25u32) {
+    if (((w >> 22u32) & 3u32) != 0u32 || rn == 31u32 || (rd == 31u32 && ((w >> 29u32) & 1u32) == 0u32)) { return }
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    u.u1 = a64G(rm)
+  } else if (g == 26u32) {
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    u.u1 = a64G(rm)
+  } else if (g == 27u32) {
+    u.cls = UC_OP
+    u.u0 = a64G(rn)
+    if (((w >> 11u32) & 1u32) == 0u32) { u.u1 = a64G(rm) }
+    u.cond = (w >> 12u32) & 15u32
+  } else if (g == 28u32) {
+    if (((w >> 10u32) & 2u32) != 0u32 || ((w >> 29u32) & 1u32) == 1u32) { return }
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    u.u1 = a64G(rm)
+    u.cond = (w >> 12u32) & 15u32
+  } else if (g == 29u32 || g == 30u32) {
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    if (g == 30u32) { u.u1 = a64G(rm) }
+  } else if (g == 31u32) {
+    u.cls = UC_OP
+    u.d0 = a64G(rd)
+    u.u0 = a64G(rn)
+    u.u1 = a64G(rm)
+    u.u2 = a64G((w >> 10u32) & 31u32)
+  } else if (g == 32u32) {
+    u.cls = UC_OP
+    u.d0 = 32u32 + rd
+    u.u0 = 32u32 + rn
+    u.u1 = 32u32 + rm
+  } else if (g == 33u32) {
+    u.cls = UC_MEM
+    u.mk = MK_LOAD
+    u.mb = a64S(rn)
+    u.mw = 8u32
+    u.d0 = 32u32 + rd
+  }
+}
+
+// =============================================================================================
+// x86-64
+// =============================================================================================
+
+// a register number 0..15 as a location (rsp is the stack pointer)
+@noabort(strict)
+fun x64Loc(r: U32): U32 = if ((r & 15u32) == 4u32) { LOC_SP } else { r & 15u32 }
+
+// ModRM / REX fields (the inverses of isa.xModrm and isa.xRex)
+@noabort(strict)
+fun xmMod(m: U32): U32 = (m >> 6u32) & 3u32
+@noabort(strict)
+fun xmReg(rex: U32, m: U32): U32 = ((m >> 3u32) & 7u32) | (((rex >> 2u32) & 1u32) << 3u32)
+@noabort(strict)
+fun xmRm(rex: U32, m: U32): U32 = (m & 7u32) | ((rex & 1u32) << 3u32)
+@noabort(strict)
+fun xsIndex(rex: U32, sib: U32): U32 = ((sib >> 3u32) & 7u32) | (((rex >> 1u32) & 1u32) << 3u32)
+@noabort(strict)
+fun xsBase(rex: U32, sib: U32): U32 = (sib & 7u32) | ((rex & 1u32) << 3u32)
+
+// x86-64 condition code -> the flags it reads (FL_P for parity, which is not tracked)
+@noabort(strict)
+fun xCondFlags(cc: U32): U32 {
+  val c = (cc >> 1u32) & 7u32
+  if (c == 0u32) { FL_V } else if (c == 1u32) { FL_C } else if (c == 2u32) { FL_Z }
+  else if (c == 3u32) { FL_C | FL_Z } else if (c == 4u32) { FL_N } else if (c == 5u32) { FL_P }
+  else if (c == 6u32) { FL_N | FL_V } else { FL_Z | FL_N | FL_V }
+}
+
+// group-1 ALU operation (0 add, 1 or, 2 adc, 3 sbb, 4 and, 5 sub, 6 xor, 7 cmp): flags read / written / zeroed
+@noabort(strict)
+fun xAluFr(op: U32): U32 = if ((op & 7u32) == 2u32 || (op & 7u32) == 3u32) { FL_C } else { 0u32 }
+@noabort(strict)
+fun xAluFz(op: U32): U32 = if ((op & 7u32) == 1u32 || (op & 7u32) == 4u32 || (op & 7u32) == 6u32) { FL_C | FL_V } else { 0u32 }
+@noabort(strict)
+fun xAluFw(op: U32): U32 = if (xAluFz(op) != 0u32) { FL_N | FL_Z } else { FL_ALL }
+
+// group-3 / group-5 flags for inc (0) / dec (1) / not (2) / neg (3): inc and dec keep CF
+@noabort(strict)
+fun xIncDecFw(op: U32): U32 = if ((op & 7u32) <= 1u32) { FL_N | FL_Z | FL_V } else if ((op & 7u32) == 3u32) { FL_ALL } else { 0u32 }
+
+// rel32 / rel8 targets: pc of the next instruction plus the sign-extended displacement
+@noabort(strict)
+fun xRel32Target(next: U64, rel: U32): U64 = next +% wSext(rel.toU64(), 32u64)
+@noabort(strict)
+fun xRel8Target(next: U64, rel: U32): U64 = next +% wSext((rel & 255u32).toU64(), 8u64)
+
+inline fun xb(code: &Buf<U8>, i: U64, end: U64): U32 = if (i < end) { code[i].toU32() } else { 0x100u32 }
+
+fun xLe32(code: &Buf<U8>, i: U64, end: U64): U32 =
+  if (i + 4u64 > end) { 0u32 }
+  else { code[i].toU32() | (code[i + 1u64].toU32() << 8u32) | (code[i + 2u64].toU32() << 16u32) | (code[i + 3u64].toU32() << 24u32) }
+
+// parse a ModRM operand at code[p]: fills u.mb / u.mi / u.ms / u.md for a memory operand, or
+// returns the register for mod == 3. Returns the byte length of ModRM + SIB + displacement, or 0.
+fun xModrmOp(code: &Buf<U8>, p: U64, end: U64, rex: U32, pcNext0: U64, u: &mut Uop): U32 {
+  val m = xb(code, p, end)
+  if (m > 255u32) { return 0u32 }
+  val md = xmMod(m)
+  if (md == 3u32) { return 1u32 }
+  var n = 1u32
+  var base = xmRm(rex, m)
+  var index = NOREG
+  var scale = 0u32
+  var rip = false
+  var noBase = false
+  if ((m & 7u32) == 4u32) {
+    val sib = xb(code, p + 1u64, end)
+    if (sib > 255u32) { return 0u32 }
+    n = 2u32
+    val ix = xsIndex(rex, sib)
+    if (ix != 4u32) { index = x64Loc(ix)
+                      scale = sib >> 6u32 }
+    base = xsBase(rex, sib)
+    if ((sib & 7u32) == 5u32 && md == 0u32) { noBase = true }
+  } else if ((m & 7u32) == 5u32 && md == 0u32) {
+    rip = true
+  }
+  var disp = 0u64
+  if (md == 1u32) {
+    val b = xb(code, p + n.toU64(), end)
+    if (b > 255u32) { return 0u32 }
+    disp = wSext(b.toU64(), 8u64)
+    n = n + 1u32
+  } else if (md == 2u32 || rip || noBase) {
+    if (p + n.toU64() + 4u64 > end) { return 0u32 }
+    disp = wSext(xLe32(code, p + n.toU64(), end).toU64(), 32u64)
+    n = n + 4u32
+  }
+  u.mb = if (rip) { LOC_RIP } else if (noBase) { NOREG } else { x64Loc(base) }
+  u.mi = index
+  u.ms = scale
+  u.md = disp
+  n
+}
+
+// the immediate of size `sz` (1, 2 or 4 bytes) at code[p], sign-extended to 64 bits
+fun xImm(code: &Buf<U8>, p: U64, end: U64, sz: U32): U64 =
+  if (sz == 1u32) { wSext(xb(code, p, end).toU64() & 255u64, 8u64) }
+  else if (sz == 2u32) { wSext((xb(code, p, end) | (xb(code, p + 1u64, end) << 8u32)).toU64() & 0xFFFFu64, 16u64) }
+  else { wSext(xLe32(code, p, end).toU64(), 32u64) }
+
+// Decode one x86-64 instruction at code[off] (pc = its unit offset). u.len = 0 / UC_BAD on failure.
+fun rdX64(code: &Buf<U8>, off: U64, end: U64, pc: U64, u: &mut Uop) {
+  uReset(u)
+  var p = off
+  var opsz16 = false
+  var rep = 0u32
+  for (k in 0u64 until 4u64) {
+    val b = xb(code, p, end)
+    if (b == 0x66u32) { opsz16 = true
+                        p = p + 1u64 }
+    else if (b == 0xF2u32 || b == 0xF3u32) { rep = b
+                                             p = p + 1u64 }
+    else if (b == 0xF0u32 || b == 0x2Eu32 || b == 0x3Eu32) { p = p + 1u64 }
+    else { break }
+  }
+  var rex = 0u32
+  val b0 = xb(code, p, end)
+  if (b0 >= 0x40u32 && b0 <= 0x4Fu32) { rex = b0
+                                         p = p + 1u64 }
+  val w = (rex >> 3u32) & 1u32
+  val op = xb(code, p, end)
+  if (op > 255u32) { return }
+  p = p + 1u64
+  // operand size of the v-forms
+  val vsz = if (w == 1u32) { 8u32 } else if (opsz16) { 2u32 } else { 4u32 }
+  val modrm = xb(code, p, end)
+  val regF = xmReg(rex, modrm & 255u32)
+  val rmF = xmRm(rex, modrm & 255u32)
+  val isReg = modrm <= 255u32 && xmMod(modrm) == 3u32
+  // without REX, byte registers 4..7 are AH CH DH BH: bits 8..15 of rax..rbx, which the replay
+  // does not model (it would see a write to rsp..rdi instead): such instructions are rejected
+  if (rex == 0u32) {
+    val byteRR = op < 0x40u32 && (op & 7u32) < 4u32 && (op & 1u32) == 0u32
+    val byteReg = byteRR || op == 0x84u32 || op == 0x86u32 || op == 0x88u32 || op == 0x8Au32
+    val byteRm = byteReg || op == 0x80u32 || op == 0xC0u32 || op == 0xC6u32 || op == 0xD0u32 || op == 0xD2u32 ||
+                 op == 0xF6u32 || op == 0xFEu32
+    if ((byteReg && (regF & 4u32) != 0u32) || (byteRm && isReg && (rmF & 4u32) != 0u32)) { return }
+    if (op == 0x0Fu32) {
+      val op2 = xb(code, p, end)
+      val m2 = xb(code, p + 1u64, end)
+      val rm8 = (op2 >= 0x90u32 && op2 <= 0x9Fu32) || op2 == 0xB6u32 || op2 == 0xBEu32
+      if (rm8 && m2 <= 255u32 && xmMod(m2) == 3u32 && (m2 & 4u32) != 0u32) { return }
+    }
+  }
+  if (op < 0x40u32 && (op & 7u32) < 6u32) {
+    // ALU group 1: 00..3D
+    val aop = op >> 3u32
+    val form = op & 7u32
+    u.fr = xAluFr(aop)
+    u.fw = xAluFw(aop)
+    u.fz = xAluFz(aop)
+    val byteOp = (form & 1u32) == 0u32 && form < 4u32
+    val sz = if (byteOp) { 1u32 } else { vsz }
+    if (form >= 4u32) {
+      // AL / eAX, imm
+      val isz = if (form == 4u32) { 1u32 } else if (vsz == 2u32) { 2u32 } else { 4u32 }
+      u.cls = UC_OP
+      u.u0 = 0u32
+      if (aop != 7u32) { u.d0 = 0u32 }
+      u.imm = xImm(code, p, end, isz)
+      p = p + isz.toU64()
+      if (sz < 4u32) { u.sub = US_PARTIAL }
+    } else {
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32) { return }
+      p = p + n.toU64()
+      val regL = x64Loc(regF)
+      if (regL == LOC_SP) { return }
+      if (isReg) {
+        val rmL = x64Loc(rmF)
+        if (rmL == LOC_SP) { return }
+        val dst = if (form < 2u32) { rmL } else { regL }
+        val src = if (form < 2u32) { regL } else { rmL }
+        if ((aop == 6u32 || aop == 5u32) && rmL == regL && sz >= 4u32) {
+          // xor r, r / sub r, r: the zero idiom
+          u.cls = UC_CONST
+          u.d0 = dst
+          u.fr = 0u32
+        } else {
+          u.cls = UC_OP
+          u.u0 = dst
+          u.u1 = src
+          if (aop != 7u32) { u.d0 = dst }
+        }
+      } else {
+        u.cls = UC_MEM
+        u.mw = sz
+        u.u0 = regL
+        if (form < 2u32) {
+          u.mk = if (aop == 7u32) { MK_LOADOP } else { MK_RMW }
+        } else {
+          u.mk = MK_LOADOP
+          if (aop != 7u32) { u.d0 = regL }
+        }
+      }
+      if (sz < 4u32) { u.sub = US_PARTIAL }
+    }
+  } else if (op == 0x80u32 || op == 0x81u32 || op == 0x83u32) {
+    val aop = (modrm >> 3u32) & 7u32
+    val sz = if (op == 0x80u32) { 1u32 } else { vsz }
+    val isz = if (op == 0x81u32) { if (vsz == 2u32) { 2u32 } else { 4u32 } } else { 1u32 }
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32) { return }
+    p = p + n.toU64()
+    u.imm = xImm(code, p, end, isz)
+    p = p + isz.toU64()
+    u.fr = xAluFr(aop)
+    u.fw = xAluFw(aop)
+    u.fz = xAluFz(aop)
+    if (isReg) {
+      val rmL = x64Loc(rmF)
+      if (rmL == LOC_SP) {
+        if (w == 0u32 || (aop != 0u32 && aop != 5u32)) { return }
+        u.cls = UC_SPADJ
+        if (aop == 5u32) { u.imm = 0u64 -% u.imm }
+        u.fw = 0u32
+        u.fz = 0u32
+        u.fu = FL_ALL
+      } else {
+        u.cls = UC_OP
+        u.u0 = rmL
+        if (aop != 7u32) { u.d0 = rmL }
+      }
+    } else {
+      u.cls = UC_MEM
+      u.mw = sz
+      u.mk = if (aop == 7u32) { MK_LOADOP } else { MK_RMW }
+    }
+    if (sz < 4u32) { u.sub = US_PARTIAL }
+  } else if (op == 0x84u32 || op == 0x85u32) {
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32) { return }
+    p = p + n.toU64()
+    val regL = x64Loc(regF)
+    if (regL == LOC_SP) { return }
+    u.fw = FL_N | FL_Z
+    u.fz = FL_C | FL_V
+    if (isReg) {
+      if (x64Loc(rmF) == LOC_SP) { return }
+      u.cls = UC_OP
+      u.u0 = x64Loc(rmF)
+      u.u1 = regL
+    } else {
+      u.cls = UC_MEM
+      u.mk = MK_LOADOP
+      u.mw = if (op == 0x84u32) { 1u32 } else { vsz }
+      u.u0 = regL
+    }
+  } else if (op >= 0x88u32 && op <= 0x8Bu32) {
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32) { return }
+    p = p + n.toU64()
+    val sz = if ((op & 1u32) == 0u32) { 1u32 } else { vsz }
+    val regL = x64Loc(regF)
+    if (sz == 1u32 && rex == 0u32 && (regF & 4u32) != 0u32) { return }   // ah..bh
+    if (isReg) {
+      val rmL = x64Loc(rmF)
+      if (sz == 1u32 && rex == 0u32 && (rmF & 4u32) != 0u32) { return }
+      val dst = if (op <= 0x89u32) { rmL } else { regL }
+      val src = if (op <= 0x89u32) { regL } else { rmL }
+      if (sz == 8u32 && src == LOC_SP && dst != LOC_SP) {
+        u.cls = UC_SPGET
+        u.d0 = dst
+      } else if (sz == 8u32 && dst == LOC_SP && src != LOC_SP) {
+        u.cls = UC_SPSET
+        u.u0 = src
+      } else if (src == LOC_SP || dst == LOC_SP) {
+        return
+      } else if (sz == 8u32) {
+        u.cls = UC_MOV
+        u.d0 = dst
+        u.u0 = src
+      } else {
+        u.cls = UC_OP
+        u.d0 = dst
+        u.u0 = src
+        if (sz < 4u32) { u.sub = US_PARTIAL }
+      }
+    } else {
+      if (regL == LOC_SP) { return }
+      u.cls = UC_MEM
+      u.mw = sz
+      if (op <= 0x89u32) { u.mk = MK_STORE
+                           u.u0 = regL }
+      else { u.mk = MK_LOAD
+             u.d0 = regL
+             if (sz < 4u32) { u.sub = US_PARTIAL } }
+    }
+  } else if (op == 0x8Du32) {
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32 || isReg) { u.cls = UC_BAD
+                              return }
+    p = p + n.toU64()
+    val regL = x64Loc(regF)
+    if (u.mb == LOC_SP && u.mi == NOREG) {
+      if (regL == LOC_SP) { u.cls = UC_SPADJ
+                            u.imm = u.md }
+      else { u.cls = UC_SPGET
+             u.d0 = regL
+             u.imm = u.md }
+    } else if (regL == LOC_SP) {
+      if (u.mi != NOREG || u.mb == NOREG || u.mb == LOC_RIP) { return }
+      u.cls = UC_SPSET
+      u.u0 = u.mb
+      u.imm = u.md
+    } else if (u.mb == LOC_RIP) {
+      u.cls = UC_OP
+      u.d0 = regL
+    } else if (u.mi == NOREG && u.mb != NOREG) {
+      u.cls = UC_ADDI
+      u.d0 = regL
+      u.u0 = u.mb
+      u.imm = u.md
+    } else {
+      u.cls = UC_OP
+      u.d0 = regL
+      u.u0 = u.mb
+      u.u1 = u.mi
+    }
+    u.mb = NOREG
+    u.mi = NOREG
+    u.md = 0u64
+  } else if (op == 0x63u32) {
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32) { return }
+    p = p + n.toU64()
+    val regL = x64Loc(regF)
+    if (regL == LOC_SP) { return }
+    if (isReg) { u.cls = UC_OP
+                 u.d0 = regL
+                 u.u0 = x64Loc(rmF) }
+    else { u.cls = UC_MEM
+           u.mk = MK_LOAD
+           u.mw = 4u32
+           u.d0 = regL }
+  } else if (op >= 0x50u32 && op <= 0x57u32) {
+    u.cls = UC_PUSH
+    u.u0 = x64Loc((op & 7u32) | ((rex & 1u32) << 3u32))
+    if (u.u0 == LOC_SP) { u.cls = UC_BAD }
+  } else if (op >= 0x58u32 && op <= 0x5Fu32) {
+    u.cls = UC_POP
+    u.d0 = x64Loc((op & 7u32) | ((rex & 1u32) << 3u32))
+    if (u.d0 == LOC_SP) { u.cls = UC_BAD }
+  } else if (op == 0x68u32 || op == 0x6Au32) {
+    u.cls = UC_PUSH
+    val isz = if (op == 0x6Au32) { 1u32 } else { 4u32 }
+    u.imm = xImm(code, p, end, isz)
+    p = p + isz.toU64()
+    u.sub = US_ZERO
+  } else if (op == 0x69u32 || op == 0x6Bu32) {
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32 || !isReg) { u.cls = UC_BAD
+                               return }
+    p = p + n.toU64()
+    val isz = if (op == 0x6Bu32) { 1u32 } else if (vsz == 2u32) { 2u32 } else { 4u32 }
+    u.imm = xImm(code, p, end, isz)
+    p = p + isz.toU64()
+    u.cls = UC_OP
+    u.d0 = x64Loc(regF)
+    u.u0 = x64Loc(rmF)
+    u.fw = FL_C | FL_V
+    u.fu = FL_N | FL_Z
+  } else if (op >= 0x70u32 && op <= 0x7Fu32) {
+    val r = xb(code, p, end)
+    if (r > 255u32) { return }
+    p = p + 1u64
+    u.cls = UC_BCOND
+    u.cond = op & 15u32
+    u.fr = xCondFlags(op & 15u32)
+    u.tgt = xRel8Target(pc + (p - off), r)
+  } else if (op == 0x90u32 && (rex & 1u32) == 0u32) {
+    u.cls = UC_NOP
+  } else if (op == 0x98u32) {
+    u.cls = UC_OP
+    u.d0 = 0u32
+    u.u0 = 0u32
+  } else if (op == 0x99u32) {
+    u.cls = UC_OP
+    u.d0 = 2u32
+    u.u0 = 0u32
+  } else if (op == 0xA8u32 || op == 0xA9u32) {
+    val isz = if (op == 0xA8u32) { 1u32 } else if (vsz == 2u32) { 2u32 } else { 4u32 }
+    u.imm = xImm(code, p, end, isz)
+    p = p + isz.toU64()
+    u.cls = UC_OP
+    u.u0 = 0u32
+    u.fw = FL_N | FL_Z
+    u.fz = FL_C | FL_V
+  } else if (op >= 0xB0u32 && op <= 0xBFu32) {
+    val r = (op & 7u32) | ((rex & 1u32) << 3u32)
+    if (op < 0xB8u32 && rex == 0u32 && (r & 4u32) != 0u32) { return }
+    u.cls = UC_CONST
+    u.d0 = x64Loc(r)
+    if (u.d0 == LOC_SP) { u.cls = UC_BAD
+                          return }
+    if (op < 0xB8u32) {
+      u.imm = xImm(code, p, end, 1u32)
+      p = p + 1u64
+      u.sub = US_PARTIAL
+    } else if (w == 1u32) {
+      if (p + 8u64 > end) { u.cls = UC_BAD
+                            return }
+      u.imm = xLe32(code, p, end).toU64() | (xLe32(code, p + 4u64, end).toU64() << 32u64)
+      p = p + 8u64
+    } else if (opsz16) {
+      u.imm = xImm(code, p, end, 2u32) & 0xFFFFu64
+      p = p + 2u64
+      u.sub = US_PARTIAL
+    } else {
+      u.imm = xLe32(code, p, end).toU64()
+      p = p + 4u64
+    }
+  } else if (op == 0xC0u32 || op == 0xC1u32 || op == 0xD0u32 || op == 0xD1u32 || op == 0xD2u32 || op == 0xD3u32) {
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32 || !isReg) { u.cls = UC_BAD
+                               return }
+    p = p + n.toU64()
+    val sop = (modrm >> 3u32) & 7u32
+    if (sop == 6u32) { return }
+    val rmL = x64Loc(rmF)
+    if (rmL == LOC_SP) { return }
+    u.cls = UC_OP
+    u.d0 = rmL
+    u.u0 = rmL
+    val mask = if (w == 1u32) { 63u32 } else { 31u32 }
+    var cnt = 1u32
+    if (op <= 0xC1u32) { cnt = xb(code, p, end) & mask
+                         p = p + 1u64 }
+    if (op >= 0xD2u32) {
+      u.u1 = 1u32                       // the count in cl
+      u.fu = FL_ALL                     // a zero count keeps the flags: none is known afterwards
+    } else if (cnt != 0u32) {
+      if (sop <= 3u32) { u.fw = FL_C
+                         u.fu = FL_V }
+      else { u.fw = FL_N | FL_Z | FL_C
+             u.fu = FL_V }
+      if (sop == 2u32 || sop == 3u32) { u.fr = FL_C }
+    }
+    if (op == 0xC0u32 || op == 0xD0u32 || op == 0xD2u32) { u.sub = US_PARTIAL }
+  } else if (op == 0xC3u32) {
+    u.cls = UC_RET
+  } else if (op == 0xC6u32 || op == 0xC7u32) {
+    if (((modrm >> 3u32) & 7u32) != 0u32) { return }
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32) { return }
+    p = p + n.toU64()
+    val sz = if (op == 0xC6u32) { 1u32 } else { vsz }
+    val isz = if (sz == 1u32) { 1u32 } else if (sz == 2u32) { 2u32 } else { 4u32 }
+    u.imm = xImm(code, p, end, isz)
+    p = p + isz.toU64()
+    if (isReg) {
+      u.cls = UC_CONST
+      u.d0 = x64Loc(rmF)
+      if (u.d0 == LOC_SP) { u.cls = UC_BAD
+                            return }
+      if (sz == 4u32) { u.imm = u.imm & 0xFFFFFFFFu64 }
+      if (sz < 4u32) { u.sub = US_PARTIAL }
+    } else {
+      u.cls = UC_MEM
+      u.mk = MK_STORE
+      u.mw = sz
+      u.sub = US_ZERO
+    }
+  } else if (op == 0xC9u32) {
+    u.cls = UC_LEAVE
+  } else if (op == 0xCCu32) {
+    u.cls = UC_TRAP
+  } else if (op == 0xE8u32 || op == 0xE9u32) {
+    if (p + 4u64 > end) { return }
+    val r = xLe32(code, p, end)
+    p = p + 4u64
+    u.cls = if (op == 0xE8u32) { UC_CALL } else { UC_B }
+    u.tgt = xRel32Target(pc + (p - off), r)
+  } else if (op == 0xEBu32) {
+    val r = xb(code, p, end)
+    if (r > 255u32) { return }
+    p = p + 1u64
+    u.cls = UC_B
+    u.tgt = xRel8Target(pc + (p - off), r)
+  } else if (op == 0xF6u32 || op == 0xF7u32) {
+    val gop = (modrm >> 3u32) & 7u32
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32 || gop == 1u32) { u.cls = UC_BAD
+                                    return }
+    p = p + n.toU64()
+    if (!isReg) { u.cls = UC_BAD
+                  return }
+    val rmL = x64Loc(rmF)
+    if (rmL == LOC_SP) { return }
+    u.cls = UC_OP
+    if (gop == 0u32) {
+      val isz = if (op == 0xF6u32) { 1u32 } else if (vsz == 2u32) { 2u32 } else { 4u32 }
+      u.imm = xImm(code, p, end, isz)
+      p = p + isz.toU64()
+      u.u0 = rmL
+      u.fw = FL_N | FL_Z
+      u.fz = FL_C | FL_V
+    } else if (gop == 2u32 || gop == 3u32) {
+      u.d0 = rmL
+      u.u0 = rmL
+      u.fw = xIncDecFw(gop)
+    } else if (gop == 4u32 || gop == 5u32) {
+      u.d0 = 0u32
+      u.d1 = 2u32
+      u.u0 = 0u32
+      u.u1 = rmL
+      u.fw = FL_C | FL_V
+      u.fu = FL_N | FL_Z
+    } else {
+      u.d0 = 0u32
+      u.d1 = 2u32
+      u.u0 = 0u32
+      u.u1 = rmL
+      u.u2 = 2u32
+      u.fu = FL_ALL
+    }
+  } else if (op == 0xFEu32 || op == 0xFFu32) {
+    val gop = (modrm >> 3u32) & 7u32
+    val n = xModrmOp(code, p, end, rex, 0u64, u)
+    if (n == 0u32 || !isReg) { u.cls = UC_BAD
+                               return }
+    p = p + n.toU64()
+    val rmL = x64Loc(rmF)
+    if (rmL == LOC_SP) { return }
+    if (gop <= 1u32) {
+      u.cls = UC_OP
+      u.d0 = rmL
+      u.u0 = rmL
+      u.fw = xIncDecFw(gop)
+      if (op == 0xFEu32) { u.sub = US_PARTIAL }
+    } else if (op == 0xFFu32 && gop == 2u32) {
+      u.cls = UC_CALLR
+      u.u0 = rmL
+    } else if (op == 0xFFu32 && gop == 4u32) {
+      u.cls = UC_JMPR
+      u.u0 = rmL
+    } else { return }
+  } else if (op == 0x0Fu32) {
+    val op2 = xb(code, p, end)
+    if (op2 > 255u32) { return }
+    p = p + 1u64
+    val m2 = xb(code, p, end)
+    val reg2 = xmReg(rex, m2 & 255u32)
+    val rm2 = xmRm(rex, m2 & 255u32)
+    val isReg2 = m2 <= 255u32 && xmMod(m2) == 3u32
+    if (op2 == 0x05u32) {
+      u.cls = UC_SYS
+    } else if (op2 == 0x0Bu32) {
+      u.cls = UC_TRAP
+    } else if (op2 == 0x1Fu32) {
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32) { return }
+      p = p + n.toU64()
+      u.mb = NOREG
+      u.mi = NOREG
+      u.cls = UC_NOP
+    } else if (op2 >= 0x40u32 && op2 <= 0x4Fu32) {
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32) { return }
+      p = p + n.toU64()
+      val regL = x64Loc(reg2)
+      if (regL == LOC_SP) { return }
+      u.cond = op2 & 15u32
+      u.fr = xCondFlags(op2 & 15u32)
+      if (isReg2) {
+        u.cls = UC_OP
+        u.d0 = regL
+        u.u0 = regL
+        u.u1 = x64Loc(rm2)
+        if (u.u1 == LOC_SP) { u.cls = UC_BAD }
+      } else {
+        u.cls = UC_MEM
+        u.mk = MK_LOADOP
+        u.mw = vsz
+        u.d0 = regL
+        u.u0 = regL
+      }
+    } else if (op2 >= 0x80u32 && op2 <= 0x8Fu32) {
+      if (p + 4u64 > end) { return }
+      val r = xLe32(code, p, end)
+      p = p + 4u64
+      u.cls = UC_BCOND
+      u.cond = op2 & 15u32
+      u.fr = xCondFlags(op2 & 15u32)
+      u.tgt = xRel32Target(pc + (p - off), r)
+    } else if (op2 >= 0x90u32 && op2 <= 0x9Fu32) {
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32 || !isReg2) { u.cls = UC_BAD
+                                  return }
+      p = p + n.toU64()
+      if (rex == 0u32 && (rm2 & 4u32) != 0u32) { return }
+      u.cls = UC_OP
+      u.d0 = x64Loc(rm2)
+      u.cond = op2 & 15u32
+      u.fr = xCondFlags(op2 & 15u32)
+      u.sub = US_PARTIAL
+    } else if (op2 == 0xAFu32 || op2 == 0xB6u32 || op2 == 0xB7u32 || op2 == 0xBEu32 || op2 == 0xBFu32 ||
+               op2 == 0xBCu32 || op2 == 0xBDu32 || (op2 == 0xB8u32 && rep == 0xF3u32)) {
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32) { return }
+      p = p + n.toU64()
+      val regL = x64Loc(reg2)
+      if (regL == LOC_SP) { return }
+      val narrow = op2 == 0xB6u32 || op2 == 0xBEu32
+      if (narrow && isReg2 && rex == 0u32 && (rm2 & 4u32) != 0u32) { return }
+      if (op2 == 0xAFu32) { u.fw = FL_C | FL_V
+                            u.fu = FL_N | FL_Z }
+      else if (op2 == 0xB8u32) { u.fw = FL_Z
+                                 u.fz = FL_N | FL_C | FL_V }
+      else if (op2 == 0xBCu32 || op2 == 0xBDu32) {
+        if (rep == 0xF3u32) { u.fw = FL_C | FL_Z
+                              u.fu = FL_N | FL_V }
+        else { u.fw = FL_Z
+               u.fu = FL_N | FL_C | FL_V }
+      }
+      if (isReg2) {
+        u.cls = UC_OP
+        u.d0 = regL
+        u.u0 = x64Loc(rm2)
+        if (u.u0 == LOC_SP) { u.cls = UC_BAD
+                              return }
+        if (op2 == 0xAFu32) { u.u1 = regL }
+        if (op2 == 0xBCu32 || op2 == 0xBDu32) { if (rep != 0xF3u32) { u.u1 = regL } }
+      } else {
+        u.cls = UC_MEM
+        u.mk = if (op2 == 0xAFu32) { MK_LOADOP } else { MK_LOAD }
+        u.mw = if (narrow) { 1u32 } else if (op2 == 0xB7u32 || op2 == 0xBFu32) { 2u32 } else { vsz }
+        u.d0 = regL
+        if (op2 == 0xAFu32) { u.u0 = regL }
+      }
+    } else if (op2 >= 0xC8u32 && op2 <= 0xCFu32) {
+      u.cls = UC_OP
+      u.d0 = x64Loc((op2 & 7u32) | ((rex & 1u32) << 3u32))
+      u.u0 = u.d0
+      if (u.d0 == LOC_SP) { u.cls = UC_BAD }
+    } else if (op2 == 0x10u32 || op2 == 0x11u32 || (op2 == 0x58u32 && opsz16 && rep == 0u32)) {
+      // movups / movupd (load, store, register move) and addpd: the SSE subset Weave programs use
+      if (rep != 0u32) { return }
+      val n = xModrmOp(code, p, end, rex, 0u64, u)
+      if (n == 0u32) { return }
+      p = p + n.toU64()
+      val xr = 32u32 + reg2
+      if (op2 == 0x58u32) {
+        if (!isReg2) { u.cls = UC_BAD
+                       return }
+        u.cls = UC_OP
+        u.d0 = xr
+        u.u0 = xr
+        u.u1 = 32u32 + rm2
+      } else if (isReg2) {
+        u.cls = UC_MOV
+        u.d0 = if (op2 == 0x10u32) { xr } else { 32u32 + rm2 }
+        u.u0 = if (op2 == 0x10u32) { 32u32 + rm2 } else { xr }
+      } else {
+        u.cls = UC_MEM
+        u.mw = 16u32
+        if (op2 == 0x10u32) { u.mk = MK_LOAD
+                              u.d0 = xr }
+        else { u.mk = MK_STORE
+               u.u0 = xr }
+      }
+    } else { return }
+  } else { return }
+  if (p - off > 15u64 || p > end) { uReset(u)
+                                     return }
+  if (rep != 0u32 && !(op == 0x0Fu32)) { uReset(u)
+                                         return }
+  u.len = (p - off).truncU32()
+}
+
+// decode the instruction of `arch` at code[off]
+fun rdUop(arch: U32, code: &Buf<U8>, off: U64, end: U64, u: &mut Uop) {
+  if (arch == ARCH_A64) {
+    if (off + 4u64 > end) { uReset(u)
+                            return }
+    val w = code[off].toU32() | (code[off + 1u64].toU32() << 8u32) | (code[off + 2u64].toU32() << 16u32) | (code[off + 3u64].toU32() << 24u32)
+    rdA64(w, off, u)
+  } else {
+    rdX64(code, off, end, off, u)
+  }
+}

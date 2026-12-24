@@ -41,6 +41,9 @@ import Clever.Backend.SPIRV
 import Clever.Backend.Js
 import Clever.Backend.Metal
 import Clever.Backend.Cuda
+import Clever.Backend.RawGPU
+import Clever.Backend.SPIRV.Compute
+import Clever.Gpu.DeviceRows
 import Clever.Core.Kernel
 import Clever.Kernel.Script
 
@@ -481,7 +484,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 32). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 33). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -575,6 +578,12 @@ package source (SPEC-v3 §8.1) is resolved by `Pkg.resolve` first. -/
 def parse (src : String) : Except String Syntax.Program := do
   pure (← parseResolved src).1
 
+/-- Every `@constant` parameter is a buffer that a kernel of its function captures. -/
+def checkConstantParams (core : Core.Program) (ks : List Flow.GpuKernel.Kernel) : Except String Unit := do
+  for (f, p) in core.constantParams do
+    unless ks.any fun k => k.host == f && k.capNames.contains p do
+      throw s!"`@constant` parameter `{p}` of `{f}` is not a buffer captured by a `par(gpu) for` in `{f}`"
+
 /-- The Metal build of a checked program (SPEC-v1 §10.5): the host module, in which every
 `par(gpu) for` is a call of its launch stub, and each kernel with its MSL text. The host
 module is lowered, optimized, scheduled and legalized like the C path; each kernel module is optimized
@@ -582,8 +591,7 @@ the same way and legalized by `Legalize.legalizeWasmC` (64-bit values, `U128` sp
 `kernelsOnly`: the host module is returned as extracted, for a caller that only checks the
 kernels, which do not depend on what becomes of it. -/
 def buildMetal (core : Core.Program) (optimize : Bool := true)
-    (proven : List (String × Nat × String) := []) (allowF64 : Bool := false)
-    (kernelsOnly : Bool := false) :
+    (proven : List (String × Nat × String) := []) (kernelsOnly : Bool := false) :
     Except String (Flow.Module × List (Flow.GpuKernel.Kernel × String)) := do
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
@@ -603,10 +611,8 @@ def buildMetal (core : Core.Program) (optimize : Bool := true)
     let km ← Flow.Legalize.legalizeWasmC (Flow.Unswitch.unswitchModule km)
     let km ← if optimize then Flow.Optimize.cleanup km else pure km
     let constants := core.constantParams.filterMap fun (f, p) => if f == k.host then some p else none
-    pure (k, ← Backend.Metal.emitMSL k km allowF64 constants)
-  for (f, p) in core.constantParams do
-    unless ks.any fun (k, _) => k.host == f && k.capNames.contains p do
-      throw s!"`@constant` parameter `{p}` of `{f}` is not a buffer captured by a `par(gpu) for` in `{f}`"
+    pure (k, ← Backend.Metal.emitMSL k km constants)
+  checkConstantParams core r.kernels
   pure (host, ks)
 
 /-- Strip leading `_root_.`, `Model.`, `kernel.` qualifiers from a dot-separated Lean name. -/
@@ -805,20 +811,40 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let core ← stage "secrecy" fun _ => Core.Secrecy.check core
   let beforeOutline := core
   let core ← stage "par-outline" fun _ => Core.ParOutline.run core
+  stage "domain-effects" fun _ => Core.Effects.checkWorker core
   -- SPEC-v3 §2.5: the stack check points of `@limits(stack = ..)`, on the outlined program
   let core ← stage "stack" fun _ => Core.StackCost.run core
   check "ownership" fun _ => Core.Ownership.checkProgram core
   check "moves" fun _ => Core.Moves.checkProgram core
   check "layout-attrs" fun _ => checkLayoutAttrs core
   check "gpu+kernel" fun _ => do
-    if !kernelsLater && Flow.GpuKernel.programHasGpu core then
-      let (_, ks) ← buildMetal core (allowF64 := gpu != .metal) (kernelsOnly := true)
+    let loops := Flow.GpuKernel.programHasGpu core
+    let declarations := core.funcs.any (·.isKernel)
+    if loops && gpu == .metal && !kernelsLater then
+      let (_, ks) ← buildMetal core (kernelsOnly := true)
       for (k, _) in ks do Flow.GpuWarp.check k
-    -- SPEC-v3 §5.2: a `kernel fun` satisfies the profile at its declaration
-    if core.funcs.any (·.isKernel) then
-      let (m, _) ← Flow.Lower.lowerProgramWith core false false false []
+    if declarations || (loops && gpu != .metal) then
+      let (m, notes) ← Flow.Lower.lowerProgramWith core false false false []
+      if loops && gpu != .metal then
+        -- Validate the actual launch profile, not a discarded Metal program.
+        let r ← Flow.GpuKernel.extract m notes.gpuLoops
+        checkConstantParams core r.kernels
+        for k in r.kernels do
+          Flow.GpuWarp.check k
+          if gpu == .cuda then
+            let _ ← Backend.Cuda.analyseRoots k.pos k.what k.module k.entry (k.strides ++ k.capBufs)
       for f in core.funcs do
-        if f.isKernel then Backend.Metal.checkKernelFun m f (metal := gpu == .metal)
+        if !f.isKernel then continue
+        if gpu == .metal then
+          Backend.Metal.checkKernelFun m f
+        else
+          let who := s!"kernel fun {f.name}"
+          let km := {m with funcs := Flow.GpuKernel.reachable m [f.name], imports := []}
+          Flow.GpuKernel.checkProfile f.pos km who
+          if gpu == .cuda then
+            if let some ff := km.findFunc? f.name then
+              let ptrs := ff.params.filter fun id => Backend.Cuda.isPtr ff (.local id)
+              let _ ← Backend.Cuda.analyseRoots f.pos who km f.name (List.replicate ptrs.length 1)
   check "proofs+lemma-graph" fun _ => do
     -- SPEC-v3 §9.3: a `proof by` text is a Clever proof unless it starts with `lean:`
     for l in core.laws do
@@ -896,10 +922,8 @@ def platformOf : Target → Core.Platform
   | _ => Core.Platform.host
 
 /-- Source → checked Core: parse, elaborate, `Secrecy.check` (SPEC-v1 §9), `ParOutline.run`
-(§10), ownership check, in that order (§2 F5). A program with a `par(gpu) for` must also
-compile for Metal, on every target: a body outside the kernel profile is a compile error
-(§10.5), not something only `clever metal` finds. `gpu` is the GPU backend the command
-builds for (`GpuBackend`): only the F64 rule depends on it. `platform` is the target the
+(§10), ownership check, in that order (§2 F5). A `par(gpu) for` must pass the selected
+backend's kernel profile (§10.5); ordinary builds use Metal. `platform` is the target the
 build is for: what `targetOs()` and `targetArch()` fold to (`Core.Platform`; this machine
 unless the command builds wasm, JS or for another `--platform`). -/
 def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .metal)
@@ -1022,7 +1046,7 @@ def lowerStage (core : Core.Program) (t : Target) (optimize : Bool := true)
   let opts := if t == .w32 then { opts with inlineCap := some 60, off := "inline" :: opts.off } else opts
   let (m, notes) ← Flow.Lower.lowerProgramWith core
     (enabled && (t == .c || t == .wasm) && opts.on "expand") (t == .wasm) enabled (if enabled then proven else [])
-    opts.debugLines
+    opts.debugLines opts.optNotes
   pure { module := m, notes, target := t, enabled, wasmLike, opts }
 
 /-- `buildFlow` after the optimizer: the scheduler, `Legalize`, cleanup and tail calls. -/
@@ -1339,6 +1363,23 @@ def compileMSL (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) : Except String String :=
   (·.1) <$> compileMSLParts src optimize proven
 
+/-- Standalone compute kernels have an explicit dispatch and byte-extent ABI,
+unlike host-embedded `par(gpu)` launches. All targets consume the same verified SSA. -/
+inductive KernelTarget where
+  | metal | spirv | ptx
+  deriving BEq, Inhabited
+
+def emitGpuKernel (k : Gpu.Compute.GpuKernelIR) (target : KernelTarget) : Except String ByteArray :=
+  match target with
+  | .metal => String.toUTF8 <$> Backend.Metal.emitKernel k
+  | .spirv => Backend.SPIRV.Compute.emit k
+  | .ptx => String.toUTF8 <$> Backend.Cuda.emitPTX k
+
+def compileGpuKernel (src : String) (target : KernelTarget) (groups groupSize : Nat)
+    (bufferBytes : Array Nat) : Except String ByteArray := do
+  let core ← frontend src (gpu := if target == .ptx then .cuda else .metal)
+  emitGpuKernel (← Backend.RawGPU.lower core groups groupSize bufferBytes) target
+
 /-- The CUDA build of a checked program: the host module (with every `par(gpu) for` replaced
 by a call to its `clever_cuda_*` launch stub) and each kernel paired with its NVRTC-ready
 CUDA C++ source. -/
@@ -1348,7 +1389,7 @@ def buildCuda (core : Core.Program) (optimize : Bool := true)
   let core := if optimize then Core.Native.apply core else core
   let (m, notes) ← Flow.Lower.lowerProgramWith core optimize false optimize
     (if optimize then proven else [])
-  let r ← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda"
+  let r := Flow.DeviceRows.run (← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda")
   let host ← if optimize then Flow.Optimize.optimize r.host false opts else pure r.host
   let host ← if optimize then pure (← Flow.Sched.run host).1 else pure host
   let host ← Flow.Legalize.legalize .c host optimize
@@ -1388,7 +1429,7 @@ def compileCU (src : String) (optimize : Bool := true)
     let km := if optimize then Flow.CopySplit.run km true else km
     let km ← Flow.Legalize.legalizeCuda km
     if optimize then Flow.Optimize.cleanup km (allowIdx64 := true) else pure km
-  let r ← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda"
+  let r := Flow.DeviceRows.run (← Flow.GpuKernel.extract m notes.gpuLoops "clever_cuda")
   let mut ks : List (Flow.GpuKernel.Kernel × Flow.Module) := []
   for k in r.kernels do
     let k ← Flow.GpuWarp.rewrite k
@@ -2162,13 +2203,18 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   let c ← Backend.C.emitCWith .native m (systemUnit := true)
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
-/-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c and clever_uring.c (include_str revision 43). -/
-def ioRuntimeC (platform : Core.Platform) : Except String String := do
+/-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c, clever_uring.c and
+clever_addon.c (include_str revision 44). -/
+def ioRuntimeC (platform : Core.Platform) (addon := false) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
   let host := host.replace "#include \"clever_sys.c\"" sys
   let host := host.replace "#include \"clever_uring.c\"" (include_str "../runtime/clever_uring.c")
-  return host.replace "#include \"clever_sys.inc\"" (← systemC platform)
+  return host.replace "#include \"clever_sys.inc\"" (← systemC platform) ++
+    (if addon then "\n" ++ (include_str "../runtime/clever_addon.c") else "")
+
+def addonLink (platform : Core.Platform) : List String :=
+  if platform.os == "darwin" then ["-Wl,-export_dynamic"] else ["-Wl,--export-dynamic", "-ldl"]
 
 /-- Tells clever_uring.c that tasks of the program `c` park on descriptors: a wait key of
 `Flow.Executor` is in it. (A program's own literal of that value only costs it the ring.) -/
@@ -2180,7 +2226,10 @@ def fdTasksDefine (c : String) : String :=
 def exeMainCheck (core : Core.Program) (sandbox := false) : Except String Unit := do
   let some f := core.findFunc? "clever_main"
     | throw "--exe: the program has no `main(io: Io)` (SPEC-v3 §4.5)"
-  if sandbox || core.netPolicy.isSome then Backend.Sandbox.checkEntry core f
+  if sandbox || core.netPolicy.isSome then
+    Backend.Sandbox.checkEntry core f
+    -- the grants of `main`; `exeEntryLines` and `linuxModules` check what the module calls
+    Backend.Sandbox.check core {}
   let status := f.ret == .uint .w8
   if !f.ret.isUnit && !status then throw "--exe: `main` returns Unit, or its exit status as U8"
 
@@ -2191,6 +2240,7 @@ value of every other capability parameter, calls `clever_main`, and exits. With 
 def exeEntryLines (core : Core.Program) (sandbox : Option Backend.Sandbox.Caps := none) :
     Except String (List String) := do
   exeMainCheck core sandbox.isSome
+  if let some caps := sandbox then Backend.Sandbox.check core caps
   let some f := core.findFunc? "clever_main" | throw "--exe: no main"
   let status := f.ret == .uint .w8
   let env := core.recordEnv
@@ -2252,9 +2302,14 @@ structure LinuxInputs where
   /-- Whether `Net.poller` may be an io_uring: a Linux program that has a poller and no task
   that parks on a descriptor. -/
   ringPoller : Bool
+  /-- `NativeAddon`: the platform's dynamic loader and its callback ABI. -/
+  addon : Bool
+  /-- `Threads`: domain workers, each with a heap of its own. -/
+  threads : Bool
 
 def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
     (directLLVM := false) (reached : Option Flow.Module := none) : Except String LinuxInputs := do
+  let caps := Backend.Sandbox.capsOf m
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
@@ -2264,7 +2319,7 @@ def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platfor
     (minChunk := 64)
   -- Indirect callbacks need not be reachable
   -- through the ordinary direct-call graph used for dead-code elimination.
-  let sharedHeap := !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) ||
+  let sharedHeap := caps.threads || !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) ||
     scans.any fun (name, _, par) => name == Flow.Executor.runFn || par
   let app := reached.getD (Backend.C.dropUnreachable m)
   let live : Std.HashSet String := app.funcs.foldl (fun h f => h.insert f.name) {}
@@ -2273,14 +2328,19 @@ def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platfor
     if live.contains name then externs.foldl (·.insert ·) h else h
   let guarded := directLLVM && imports.any (·.startsWith "clever_jit_call_guarded")
   let ringPoller := !darwin && imports.contains "clever_net_poller" && !fdTasks app
-  return { darwin, sharedHeap, guarded, imports, ringPoller }
+  if caps.nativeAddon && !darwin && sharedHeap then
+    throw "NativeAddon on Linux requires the single-threaded LLVM host (platform TLS belongs to the dynamic loader)"
+  return { darwin, sharedHeap, guarded, imports, ringPoller, addon := caps.nativeAddon, threads := caps.threads }
 
 /-- Both native backends share the checked platform module and foreign-call boundary. -/
 def linuxModules (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) (directLLVM := false) : Except String (SystemIO.LinuxUnit × Flow.Module) := do
-  let { darwin, sharedHeap, guarded, imports, ringPoller } ← linuxInputs core m platform directLLVM
+  let caps := Backend.Sandbox.capsOf m
+  if host.sandbox || core.netPolicy.isSome then Backend.Sandbox.check core caps
+  let { darwin, sharedHeap, guarded, imports, ringPoller, addon, threads } ← linuxInputs core m platform directLLVM
   let arm := platform.arch == "aarch64"
-  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin guarded
+  if caps.threads && !directLLVM then throw "Threads requires --llvm --cleverlibc"
+  let u ← SystemIO.linuxProgram arm m.limits.heap sharedHeap darwin addon threads guarded
     (ringPoller := ringPoller)
   let pre ← Syntax.Parser.parseProgram unsafePrelude
   let sys ← checkAst { u.ast with decls := u.ast.decls ++ pre.decls } (platform := platform)
@@ -2306,12 +2366,61 @@ def initialCapabilities (core : Core.Program) : Except String (List (Array UInt8
     let size := Ty.sizeOf core.recordEnv q.ty
     Flow.Lower.writeValue core.recordEnv (Array.replicate size 0) 0 ((args[k]?).getD .unit)
 
+/-- By-value FP callback parameters use the platform FP register bank at the
+dynamic ABI boundary. Flow's internal convention transports the same bits in
+integer registers. Preserve it for all calls within the application. -/
+def addonFPArgs (core : Core.Program) : List (String × List Nat) := Id.run do
+  let mut fpArgs := []
+  for f in core.funcs do
+    if !f.isExport then continue
+    let mut index := if f.ret.isAggregate then 1 else 0
+    let mut indices := []
+    for p in f.params do
+      if p.mode == .own && (p.ty matches .float ..) then indices := index :: indices
+      index := index + (Flow.Lower.paramVTys p).length
+    if !indices.isEmpty then fpArgs := (f.name, indices) :: fpArgs
+  return fpArgs
+
+def cAddonABI (core : Core.Program) (m : Flow.Module) :
+    Except String (Flow.Module × List String) := do
+  let fp := addonFPArgs core
+  if fp.isEmpty then return (m, [])
+  let mut wrappers := []
+  let mut funcs := #[]
+  for f in m.funcs do
+    let some n := f.export_ | funcs := funcs.push f; continue
+    let some args := fp.lookup n | funcs := funcs.push f; continue
+    unless Backend.C.validSymbol n do throw s!"C backend: invalid callback symbol `{n}`"
+    let impl := "clever_bits_" ++ n
+    let locals := f.locals.foldl (fun h l => h.insert l.id l) ({} : Std.HashMap Flow.LocalId Flow.Local)
+    let proto ← Backend.C.signature impl f locals
+    let mut params := []
+    let mut converts := []
+    let mut argv := []
+    for (t, i) in f.paramTys.zipIdx do
+      let arg := s!"a{i}"
+      if args.contains i then
+        let ft := if Backend.C.retTyName [t] == "uint64_t" then "double" else "float"
+        params := params ++ [s!"{ft} {arg}"]
+        converts := converts ++ [s!"  {Backend.C.declare t s!"v{i}"}; __builtin_memcpy(&v{i}, &{arg}, sizeof v{i});"]
+        argv := argv ++ [s!"v{i}"]
+      else
+        params := params ++ [Backend.C.declare t arg]
+        argv := argv ++ [arg]
+    let ret := Backend.C.retTyName f.results
+    let stmt := if f.results.isEmpty then "" else "return "
+    wrappers := wrappers ++ [proto ++ ";", s!"{ret} {n}({", ".intercalate params}) \{"] ++
+      converts ++ [s!"  {stmt}{impl}({", ".intercalate argv});", "}"]
+    funcs := funcs.push { f with export_ := some impl }
+  return ({ m with funcs := funcs.toList }, wrappers)
+
 def linuxExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
     (platform : Core.Platform) : Except String String := do
   let (u, sm) ← linuxModules core m host platform
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
   let rt ← Backend.C.emitCWith .native sm (systemUnit := true) (linuxBare := true) (darwinBare := darwin)
+  let (m, wrappers) ← if (Backend.Sandbox.capsOf m).nativeAddon then cAddonABI core m else pure (m, [])
   let code ← Backend.C.emitCWith .native m false host (linuxBare := true)
   let some main := core.findFunc? "clever_main" | throw "missing main"
   let mut init := ["static uint64_t sysabi_main(void) {"]
@@ -2358,7 +2467,7 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
   if darwin then
     init := init ++ ["int main(int argc, char **argv, char **env) { return (int)sysio_boot(argc, (uintptr_t)argv, (uintptr_t)env); }"]
   let lines := [defs] ++ Backend.C.runtimePrelude.drop 3 ++
-    [SystemIO.linuxInstructions u arm darwin, rt, code] ++ init
+    [SystemIO.linuxInstructions u arm darwin, rt, code] ++ wrappers ++ init
   let c := "\n".intercalate lines
   if (c.splitOn "\n").any (fun line => line.trimAsciiStart.startsWith "#include") then throw "cleverlibc: unsupported instruction requiring headers"
   return c
@@ -2375,11 +2484,16 @@ def compileExeCore (core : Core.Program) (optimize : Bool := true)
   let m ← toFlow core .c optimize proven opts
   if noabort then checkNoAbortBuild core m
   if cleverlibc then return ← linuxExe core m host platform
+  let caps := Backend.Sandbox.capsOf m
+  if host.sandbox || core.netPolicy.isSome then Backend.Sandbox.check core caps
+  if caps.threads then throw "Threads requires --llvm --cleverlibc"
+  let (m, wrappers) ← if caps.nativeAddon then cAddonABI core m else pure (m, [])
   let c ← Backend.C.emitCWith .native m false host
-  let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some (Backend.Sandbox.capsOf m) else none)
+  let entry ← exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none)
+  let entry := wrappers ++ entry
   pure (ioPreamble platform ++ c ++ "
 " ++ fdTasksDefine c ++ "/* runtime/clever_io.c */
-" ++ (← ioRuntimeC platform) ++ "
+" ++ (← ioRuntimeC platform caps.nativeAddon) ++ "
 ".intercalate entry)
 
 /-- `compileExeCore` of a source file. -/

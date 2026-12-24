@@ -202,6 +202,8 @@ structure Ctx where
   /-- Copy-on-write facts are used (the optimized pipeline, not a `suspend` function): a
   write to a `Buf` place another write already made unique skips the check (below). -/
   cowOn : Bool := false
+  /-- Record decisions only when the caller requested `--opt-notes`. -/
+  optNotes : Bool := false
   /-- The copy-on-write summary of every function (`cowSummaries`). -/
   cowSums : Std.HashMap String CowSum := {}
   /-- Inside a statement: everything the enclosing statements may kill. No fact on such a
@@ -309,6 +311,8 @@ structure St where
   vcFields : Std.HashMap String Operand := {}
   /-- The `Buf` places whose block is unique or empty here (copy-on-write facts). -/
   cowFacts : List CowKey := []
+  /-- The decisions `Ctx.optNotes` asks for: function, position, check elided?, evidence. -/
+  cowNotes : Array (String × Pos × Bool × String) := #[]
   /-- The `Buf` variables whose length is known here (`val b = Buf<T>.zeros(n)`: `n`), each
   with an operand that never changes (PERF-CG-12). Kept by `lenScope` alone, statement by
   statement, and used by `assumeStableLen`. -/
@@ -358,11 +362,20 @@ def cowKill (k : CowKill) : M Unit :=
   modify fun s => { s with cowFacts := s.cowFacts.filter (!k.hits ·) }
 
 /-- Is the block of place `key` known to be unique (or empty)? -/
-def cowKnown (key : Option CowKey) : M Bool := do
-  let some key := key | return false
-  unless (← read).cowOn do return false
-  if (← get).ghost then return false
-  return (← get).cowFacts.contains key
+def cowKnown (key : Option CowKey) (parallelSource : Bool := false) : M Bool := do
+  let ctx ← read
+  let st ← get
+  if st.ghost then return false
+  let known := parallelSource || (ctx.cowOn && key.any st.cowFacts.contains)
+  if ctx.optNotes then
+    let place := key.map (".".intercalate ·) |>.getD "indexed buffer"
+    let why := if parallelSource then "made unique before parallel region"
+      else if known then "already unique or empty; no intervening share or replacement"
+      else if !ctx.cowOn then "uniqueness analysis disabled"
+      else if key.isNone then "no stable variable or record field path"
+      else "no surviving uniqueness fact; check reference count before writing"
+    set { st with cowNotes := st.cowNotes.push (ctx.fname, st.here.1, known, s!"{place}: {why}") }
+  return known
 
 /-- The block of place `key` was just made unique (or is empty): a fact, unless an
 enclosing statement may kill it. -/
@@ -1335,7 +1348,11 @@ def cowSummary (look : CowLook) (f : Core.Func) : CowSum := Id.run do
     let ks := cowS look {} s
     est := est.filter (!ks.hits ·)
     if cowRetS s then cap := some ((cap.getD est).filter est.contains)
-    est := est ++ (cowAdds look s).filter (!ks.hits ·)
+    -- Two calls may establish the same fact. Keep each exact path once, not once
+    -- per call-graph path (exponential on diamonds). Unlike kills, a prefix is
+    -- not enough: uniqueness of a buffer says nothing about nested buffers.
+    for key in cowAdds look s do
+      unless ks.hits key || est.contains key do est := key :: est
   let kr := cowE look {} r
   est := est.filter (!kr.hits ·)
   if cowRetE r then cap := some ((cap.getD est).filter est.contains)
@@ -2290,10 +2307,12 @@ partial def slicePlace (p : Core.Place) (write : Bool := false) : M (Addr × Ope
       let h ← cellHandle cell
       -- (the optimized pipeline: not when an earlier write made it unique, `cowFacts`)
       let key := cowChainP p
-      let h ← if write && !(← read).parUniqueBufs && !(← cowKnown key) then do
-          let h' ← uniqueH cell h (← lenOf h) et
-          cowAdd key
-          pure h'
+      let h ← if write then do
+          if ← cowKnown key (← read).parUniqueBufs then pure h
+          else
+            let h' ← uniqueH cell h (← lenOf h) et
+            cowAdd key
+            pure h'
         else pure h
       let len ← lenOf h
       assumeStableLen p len
@@ -3988,6 +4007,8 @@ structure Notes where
   notUsed : List (String × String) := []
   /-- Every `par(gpu) for` of the module, for `Flow.GpuKernel` (§10.5). -/
   gpuLoops : List GpuLoop := []
+  /-- Function, source position, check elided?, and uniqueness evidence. -/
+  cow : List (String × Pos × Bool × String) := []
   deriving Repr, Inhabited
 
 /-- Collect the root variable names of `&mut` captures passed to `$spawn` calls in `e`. -/
@@ -4251,6 +4272,7 @@ def lowerFunc (ctx : Ctx) (f : Core.Func) (name : String) (part : Part) (exporte
     inline_ := f.isInline || (part matches .wrapper ..)
     hw := f.hw
     sret }, { assumed := st.assumed.toList.map (name, ·), notUsed := st.notUsed.toList
+              cow := st.cowNotes.toList
               gpuLoops := st.gpuLoops.toList.map ({ · with func := name, extents := st.ptrExtents.toList }) },
     st.thunks.toList, st.sites)
 
@@ -4380,7 +4402,7 @@ Contract (see `Clever/Flow/IR.lean` for the IR rules):
 Laws are not lowered. Errors (only for unsupported constructs) are plain messages. -/
 def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermost : Bool := false)
     (assumes : Bool := false) (proven : List (String × Nat × String) := [])
-    (debugLines : Bool := false) :
+    (debugLines : Bool := false) (optNotes : Bool := false) :
     Except String (Module × Notes) := do
   let env := p.recordEnv
   -- the kernel's loop invariants travel in the same list, marked by their key
@@ -4396,7 +4418,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   let heapT := Task.spawn fun _ => heapTables p
   let secretT := Task.spawn fun _ => secretFuncs p
   let ctx : Ctx := {
-    env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines
+    env, unroll, unrollInnermost, assumes, proven, provenInvs, debugLines, optNotes
     inlineCost := inlineT.get
     callCost := callT.get
     loopHints := p.loopHints.foldl (fun m (q, u) =>
@@ -4529,6 +4551,7 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
   pure (m,
         { assumed := fs.toList.flatMap (·.2.assumed)
           notUsed := (fs.toList.flatMap (·.2.notUsed)).eraseDups
+          cow := if optNotes then fs.toList.flatMap (·.2.cow) else []
           gpuLoops := fs.toList.flatMap (·.2.gpuLoops) })
 
 /-- `lowerProgramWith` on the reference path: no assumptions (`Core.lean` invariants only). -/

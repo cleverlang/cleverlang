@@ -1,0 +1,258 @@
+package ssa
+
+import isa.*
+
+// AArch64 scalar, branch, floating-point and vector instruction forms.
+
+const JR_S0: U64 = 16u64
+const JR_LR: U64 = 30u64
+const JCTX_MEMLIM: U64 = 8u64
+const JCTX_MEMLEN: U64 = 16u64
+const JCTX_H_GROW: U64 = 40u64
+const JCTX_H_COPY: U64 = 48u64
+const JCTX_H_FILL: U64 = 56u64
+const JCTX_H_HOST_CALL: U64 = 496u64
+const JCTX_ARGS: U64 = 64u64
+const JCTX_RESULTS: U64 = 128u64
+const JCTX_DEPTH: U64 = 400u64          // reserved[25]: interpreter call depth (frees x24!)
+const JI_HMASK: U64 = 0xFFFFu64
+const JI_REACHED: U64 = 0x1_0000u64
+const JI_JOIN: U64 = 0x2_0000u64
+const JP_LABEL: U64 = 0u64
+const JP_EPI: U64 = 2u64
+const JP_FALLBACK: U64 = 3u64
+const JC_EQ: U64 = 0u64
+const JC_NE: U64 = 1u64
+const JC_HS: U64 = 2u64
+const JC_LO: U64 = 3u64
+const JC_VS: U64 = 6u64
+const JC_HI: U64 = 8u64
+const JC_LS: U64 = 9u64
+const JC_GE: U64 = 10u64
+const JC_LT: U64 = 11u64
+const JC_GT: U64 = 12u64
+const JC_LE: U64 = 13u64
+const JO_ADC: U64 = 0x1A00_0000u64
+const JO_SBC: U64 = 0x5A00_0000u64
+const JO_ADDS_R: U64 = 0x2B00_0000u64
+const JO_SUB_R: U64 = 0x4B00_0000u64
+const JO_SUBS_R: U64 = 0x6B00_0000u64
+const JO_AND_R: U64 = 0x0A00_0000u64
+const JO_ANDS_R: U64 = 0x6A00_0000u64
+const JO_EOR_R: U64 = 0x4A00_0000u64
+const JO_ADDS_I: U64 = 0x3100_0000u64
+const JO_SUBS_I: U64 = 0x7100_0000u64
+const JO_UDIV: U64 = 0x1AC0_0800u64
+const JO_SDIV: U64 = 0x1AC0_0C00u64
+const JO_LSLV: U64 = 0x1AC0_2000u64
+const JO_LSRV: U64 = 0x1AC0_2400u64
+const JO_ASRV: U64 = 0x1AC0_2800u64
+const JO_RORV: U64 = 0x1AC0_2C00u64
+const JO_SMADDL: U64 = 0x1B20_0000u64
+const JO_UMADDL: U64 = 0x1BA0_0000u64
+const JO_MADD: U64 = 0x1B00_0000u64
+const JO_UMULH: U64 = 0x1BC0_0000u64   // with sf and Ra = ZR: UMULH Xd, Xn, Xm
+const JO_SMULH: U64 = 0x1B40_0000u64   // with sf and Ra = ZR: SMULH Xd, Xn, Xm
+const JO_MSUB: U64 = 0x1B00_8000u64
+const JO_REV32: U64 = 0x5AC0_0800u64
+const JO_REV64: U64 = 0x5AC0_0C00u64
+const JO_RBIT: U64 = 0x5AC0_0000u64
+const JO_CLZ: U64 = 0x5AC0_1000u64
+const JO_BFM: U64 = 0x3300_0000u64
+const JO_SBFM: U64 = 0x1300_0000u64
+const JO_UBFM: U64 = 0x5300_0000u64
+const JO_CSEL: U64 = 0x1A80_0000u64
+const JO_CSINV: U64 = 0x5A80_0000u64
+const JO_CSNEG: U64 = 0x5A80_0400u64
+const JO_CSINC: U64 = 0x1A80_0400u64
+const JO_CCMP_R: U64 = 0x7A40_0000u64
+const JO_CCMP_I: U64 = 0x7A40_0800u64
+const JO_CCMN_I: U64 = 0x3A40_0800u64
+const JO_B: U64 = 0x1400_0000u64
+const JO_BL: U64 = 0x9400_0000u64
+const JO_CNT_8B: U64 = 0x0E20_5800u64
+const JO_ADDV_B: U64 = 0x0E31_B800u64
+const JO_VADD_4S: U64 = 0x4EA0_8400u64
+
+@noabort(strict)
+inline fun jitEncVecLane(base: U64, d: U64, n: U64, lane: U64): U64 =
+  base | ((lane & 3u64) << 19u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncBitfield(base: U64, is64: Bool, d: U64, n: U64, immr: U64, imms: U64): U64 =
+  base | jitSf(is64) | (if (is64) { 0x40_0000u64 } else { 0u64 }) |
+    ((immr & 63u64) << 16u64) | ((imms & 63u64) << 10u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncExtr(is64: Bool, d: U64, n: U64, m: U64, lsb: U64): U64 =
+  encExtr(ssaBit(is64), d.truncU32(), n.truncU32(), m.truncU32(), lsb.truncU32()).toU64() |
+    (if (is64) { 0x40_0000u64 } else { 0u64 })
+
+@noabort(strict)
+inline fun jitEncAdc(base: U64, is64: Bool, d: U64, n: U64, m: U64): U64 =
+  jitEncDp2(base, is64, d, n, m)
+
+@noabort(strict)
+inline fun jitEncCsel(base: U64, is64: Bool, d: U64, n: U64, m: U64, cond: U64): U64 =
+  base | jitSf(is64) | ((m & 31u64) << 16u64) | ((cond & 15u64) << 12u64) | ((n & 31u64) << 5u64) | (d & 31u64)
+
+@noabort(strict)
+inline fun jitEncCcmpImm(base: U64, is64: Bool, n: U64, imm5: U64, nzcv: U64, cond: U64): U64 =
+  base | jitSf(is64) | ((imm5 & 31u64) << 16u64) | ((cond & 15u64) << 12u64) | ((n & 31u64) << 5u64) | (nzcv & 15u64)
+
+@noabort(strict)
+inline fun jitEncSimd(base: U64, d: U64, n: U64): U64 =
+  jitEncVec2(base, d, n)
+
+@noabort(strict)
+inline fun jitInvertCond(c: U64): U64 = (c & 15u64) ^ 1u64
+
+@noabort(strict)
+inline fun jitSwapCond(c: U64): U64 =
+  if (c == JC_LT) { JC_GT } else if (c == JC_GT) { JC_LT }
+  else if (c == JC_LE) { JC_GE } else if (c == JC_GE) { JC_LE }
+  else if (c == JC_LO) { JC_HI } else if (c == JC_HI) { JC_LO }
+  else if (c == JC_LS) { JC_HS } else if (c == JC_HS) { JC_LS }
+  else { c }
+
+@noabort(strict)
+inline fun jitLslImmr(sh: U64, size: U64): U64 = (size -% sh) & (size -% 1u64)
+
+@noabort(strict)
+inline fun jitLslImms(sh: U64, size: U64): U64 = size -% 1u64 -% sh
+
+@noabort(strict)
+inline fun jitInsertScalar(wide: Bool, d: U64, n: U64, lane: U64): U64 =
+  if (wide) { jitEncVec2(0x6E08_0400u64 | ((lane & 1u64) << 20u64), d, n) }
+  else { jitEncVecLane(0x6E04_0400u64, d, n, lane) }
+
+@noabort(strict)
+inline fun jitBitBranch(nz: Bool, r: U64, bit: U64): U64 =
+  (if (nz) { 0x3700_0000u64 } else { 0x3600_0000u64 }) |
+    ((bit & 32u64) << 26u64) | ((bit & 31u64) << 19u64) | (r & 31u64)
+
+@noabort(strict)
+inline fun jitInsertHigh(wide: Bool, d: U64, src: U64, shift: U64): U64 =
+  jitEncBitfield(JO_BFM, wide, d, src, jitLslImmr(shift, irIntSize(wide)), jitLslImms(shift, irIntSize(wide)))
+
+@noabort(strict)
+inline fun jitLongAcc(signed: Bool, sub: Bool, d: U64, x: U64, y: U64, acc: U64): U64 =
+  jitEncDp3((if (signed) { JO_SMADDL } else { JO_UMADDL }) | (if (sub) { 0x8000u64 } else { 0u64 }),
+    true, d, x, y, acc)
+
+@noabort(strict)
+inline fun jInsnW0(vmBuf: &Slice<U64>, pc: U64): U64 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64))
+
+@noabort(strict)
+inline fun jInsnW1(vmBuf: &Slice<U64>, pc: U64): U64 = vmGet(vmBuf, OFF_CODE +% (pc *% 2u64) +% 1u64)
+
+@noabort(strict)
+inline fun jitCondFor(op: U64): U64 {
+  val k = if (op >= 0x51u64) { op -% 0x51u64 } else { op -% 0x46u64 }
+  if (k == 0u64) { JC_EQ } else if (k == 1u64) { JC_NE } else if (k == 2u64) { JC_LT }
+  else if (k == 3u64) { JC_LO } else if (k == 4u64) { JC_GT } else if (k == 5u64) { JC_HI }
+  else if (k == 6u64) { JC_LE } else if (k == 7u64) { JC_LS } else if (k == 8u64) { JC_GE }
+  else { JC_HS }
+}
+
+@noabort(strict)
+inline fun jLogicBase(k: U64): U64 =
+  if (k == 7u64) { JO_AND_R } else if (k == 8u64) { JO_ORR_R } else { JO_EOR_R }
+
+@noabort(strict)
+inline fun jitQPost(load: Bool, t: U64, n: U64): U64 =
+  jitEncVec2(if (load) { 0x3CC1_0400u64 } else { 0x3C81_0400u64 }, t, n)
+
+@noabort(strict)
+inline fun jitQPairPost(load: Bool, a: U64, b: U64, n: U64): U64 =
+  jitEncPair(if (load) { 0xACC0_0000u64 } else { 0xAC80_0000u64 }, a, b, n, 2u64)
+
+@noabort(strict)
+inline fun jitBroadcast(wide: Bool, d: U64, n: U64): U64 =
+  jitEncVec2(if (wide) { 0x4E08_0400u64 } else { 0x4E04_0400u64 }, d, n)
+
+@noabort(strict)
+inline fun jitScalarLane(wide: Bool, d: U64, n: U64, lane: U64): U64 =
+  if (wide) { jitEncVec2(0x5E08_0400u64 | ((lane & 1u64) << 20u64), d, n) }
+  else { jitEncVecLane(0x5E04_0400u64, d, n, lane) }
+
+@noabort(strict)
+inline fun jitMapOp(op: U64): U64 =
+  if (op == 0x91u64) { 0x6EA1_F800u64 }
+  else if (op == 0x92u64) { 0x4E20_D400u64 }
+  else if (op == 0x93u64) { 0x4EA0_D400u64 }
+  else if (op == 0x94u64) { 0x6E20_DC00u64 }
+  else if (op == 0x95u64) { 0x6E20_FC00u64 }
+  else if (op == 0x9Fu64) { 0x6EE1_F800u64 }
+  else if (op == 0xA0u64) { 0x4E60_D400u64 }
+  else if (op == 0xA1u64) { 0x4EE0_D400u64 }
+  else if (op == 0xA2u64) { 0x6E60_DC00u64 }
+  else if (op == 0xA3u64) { 0x6E60_FC00u64 }
+  else if (op == 0x6Au64) { JO_VADD_4S }
+  else if (op == 0x6Bu64) { 0x6EA0_8400u64 }
+  else if (op == 0x6Cu64) { 0x4EA0_9C00u64 }
+  else if (op == 0x71u64) { 0x4E20_1C00u64 }
+  else if (op == 0x72u64) { JO_VORR_16B }
+  else if (op == 0x73u64) { 0x6E20_1C00u64 }
+  else { 0u64 }
+
+const JC_MI: U64 = 4u64
+
+@noabort(strict)
+inline fun jitEncFpBin(base: U64, is64: Bool, vd: U64, vn: U64, vm: U64): U64 =
+  base | (if (is64) { 1u64 << 22u64 } else { 0u64 }) |
+    ((vm & 31u64) << 16u64) | ((vn & 31u64) << 5u64) | (vd & 31u64)
+
+@noabort(strict)
+inline fun jitEncFpUn(base: U64, is64: Bool, vd: U64, vn: U64): U64 =
+  base | (if (is64) { 1u64 << 22u64 } else { 0u64 }) | ((vn & 31u64) << 5u64) | (vd & 31u64)
+
+@noabort(strict)
+inline fun jitEncFcmp(is64: Bool, vn: U64, vm: U64): U64 =
+  encFcmp(ssaBit(is64), vn.truncU32(), vm.truncU32()).toU64()
+
+@noabort(strict)
+inline fun jitEncIntToFp(signed: Bool, is64Int: Bool, is64Fp: Bool, vd: U64, rn: U64): U64 =
+  if (signed) { encScvtf(ssaBit(is64Int), ssaBit(is64Fp), vd.truncU32(), rn.truncU32()).toU64() }
+  else { encUcvtf(ssaBit(is64Int), ssaBit(is64Fp), vd.truncU32(), rn.truncU32()).toU64() }
+
+@noabort(strict)
+inline fun jitEncFpToInt(signed: Bool, is64Int: Bool, is64Fp: Bool, rd: U64, vn: U64): U64 =
+  if (signed) { encFcvtzs(ssaBit(is64Int), ssaBit(is64Fp), rd.truncU32(), vn.truncU32()).toU64() }
+  else { encFcvtzu(ssaBit(is64Int), ssaBit(is64Fp), rd.truncU32(), vn.truncU32()).toU64() }
+
+@noabort(strict)
+inline fun jitFpCondFor(op: U64): U64 {
+  val k = if (op <= 0x60u64) { op -% 0x5Bu64 } else { op -% 0x61u64 }
+  if (k == 0u64) { JC_EQ }
+  else if (k == 1u64) { JC_NE }
+  else if (k == 2u64) { JC_MI }
+  else if (k == 3u64) { JC_GT }
+  else if (k == 4u64) { JC_LS }
+  else { JC_GE }
+}
+
+@noabort(strict)
+inline fun jitFpLiteralPatch(word: U64, delta: U64): U64 =
+  (word & 0xFF00_001Fu64) | ((delta & 0x7_FFFFu64) << 5u64)
+
+@noabort(strict)
+fun jFpPool(code: &mut Slice<U32>, st: &mut JitState) {
+  if (st.literalUses == 0u64) { return }
+  if ((st.pos & 1u64) != 0u64) { jEmit(code, st, 0u64) }
+  val base = st.pos
+  for (k in 0u64 until 64u64) {
+    if (k >= st.literalCount) { break }
+    jEmit(code, st, st.literalBits[k] & 0xFFFF_FFFFu64)
+    jEmit(code, st, st.literalBits[k] >> 32u64)
+  }
+  for (k in 0u64 until 256u64) {
+    if (k >= st.literalUses) { break }
+    val at = st.literalSites[k].toU64()
+    if (at >= code.len) { st.fnFailed = 1u64; return }
+    val word = code[at].toU64()
+    val delta = base +% (((word >> 5u64) & 63u64) *% 2u64) -% at
+    if (!jitDispFits(delta, 19u64)) { st.fnFailed = 1u64; return }
+    code[at] = jitFpLiteralPatch(word, delta).truncU32()
+  }
+}

@@ -2962,7 +2962,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
         | some k => variadicImportDecl im k
         | none =>
-          if darwinBare && systemUnit && im.name.startsWith "sysabi_darwin_" then
+          if darwinBare && systemUnit && (im.name.startsWith "sysabi_darwin_" || im.name.startsWith "sysabi_loader_") then
             let symbol := (im.name.drop 14).toString
             let decl := if ["openat", "fcntl"].contains symbol then
               let parts := sig.splitOn ", "

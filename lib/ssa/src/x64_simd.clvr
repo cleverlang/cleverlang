@@ -1,0 +1,1003 @@
+package ssa
+
+// x86-64 SIMD128 selection, literal pools and memory operations.
+
+const VX_W: U64 = 0x1_0000u64
+const VX_SWAP: U64 = 0x10_0000u64
+const VX_PAND: U64 = 0x11DBu64
+const VX_PANDN: U64 = 0x11DFu64
+const VX_POR: U64 = 0x11EBu64
+const VX_PXOR: U64 = 0x11EFu64
+const VX_PCMPEQD: U64 = 0x1176u64
+const VX_PSHUFB: U64 = 0x2100u64
+const VX_PALIGNR: U64 = 0x310Fu64
+const VX_PSHUFD: U64 = 0x1170u64
+const VX_PADDW: U64 = 0x11FDu64
+const VX_PADDD: U64 = 0x11FEu64
+const VX_PADDQ: U64 = 0x11D4u64
+const VX_PMULLW: U64 = 0x11D5u64
+const VX_PMADDWD: U64 = 0x11F5u64
+const VX_PMULUDQ: U64 = 0x11F4u64
+const VX_PUNPCKHQDQ: U64 = 0x116Du64
+const VX_PUNPCKLQDQ: U64 = 0x116Cu64
+const VX_MOVUPS_LD: U64 = 0x1010u64
+const VX_MOVUPS_ST: U64 = 0x1011u64
+const VX_MOVSD_LD: U64 = 0x1310u64
+const VX_PINSRQ: U64 = 0x1_3122u64
+const VX_PEXTRQ: U64 = 0x1_3116u64
+const VX_PTEST: U64 = 0x2117u64
+
+@noabort(strict)
+inline fun vxCmpEq(w: U64): U64 =
+  if (w == 8u64) { 0x1174u64 } else if (w == 16u64) { 0x1175u64 } else if (w == 32u64) { 0x1176u64 } else { 0x2129u64 }
+
+@noabort(strict)
+inline fun vxCmpGt(w: U64): U64 =
+  if (w == 8u64) { 0x1164u64 } else if (w == 16u64) { 0x1165u64 } else if (w == 32u64) { 0x1166u64 } else { 0x2137u64 }
+
+@noabort(strict)
+inline fun vxMinMax(k: U64, w: U64): U64 =
+  if (w == 8u64) {
+    if (k == 0u64) { 0x2138u64 } else if (k == 1u64) { 0x11DAu64 } else if (k == 2u64) { 0x213Cu64 } else { 0x11DEu64 }
+  } else if (w == 16u64) {
+    if (k == 0u64) { 0x11EAu64 } else if (k == 1u64) { 0x213Au64 } else if (k == 2u64) { 0x11EEu64 } else { 0x213Eu64 }
+  } else {
+    if (k == 0u64) { 0x2139u64 } else if (k == 1u64) { 0x213Bu64 } else if (k == 2u64) { 0x213Du64 } else { 0x213Fu64 }
+  }
+
+@noabort(strict)
+inline fun vxAddOp(k: U64, w: U64): U64 {
+  val b = w == 8u64
+  if (k == 0u64) { if (b) { 0x11FCu64 } else { 0x11FDu64 } }
+  else if (k == 1u64) { if (b) { 0x11ECu64 } else { 0x11EDu64 } }
+  else if (k == 2u64) { if (b) { 0x11DCu64 } else { 0x11DDu64 } }
+  else if (k == 3u64) { if (b) { 0x11F8u64 } else { 0x11F9u64 } }
+  else if (k == 4u64) { if (b) { 0x11E8u64 } else { 0x11E9u64 } }
+  else { if (b) { 0x11D8u64 } else { 0x11D9u64 } }
+}
+
+@noabort(strict)
+fun vxBinOp(sub: U64): U64 {
+  if (sub == 35u64) { vxCmpEq(8u64) }
+  else if (sub == 37u64) { vxCmpGt(8u64) | VX_SWAP }
+  else if (sub == 39u64) { vxCmpGt(8u64) }
+  else if (sub == 45u64) { vxCmpEq(16u64) }
+  else if (sub == 47u64) { vxCmpGt(16u64) | VX_SWAP }
+  else if (sub == 49u64) { vxCmpGt(16u64) }
+  else if (sub == 55u64) { vxCmpEq(32u64) }
+  else if (sub == 57u64) { vxCmpGt(32u64) | VX_SWAP }
+  else if (sub == 59u64) { vxCmpGt(32u64) }
+  else if (sub == 214u64) { vxCmpEq(64u64) }
+  else if (sub == 216u64) { vxCmpGt(64u64) | VX_SWAP }
+  else if (sub == 217u64) { vxCmpGt(64u64) }
+  else if (sub == 78u64) { VX_PAND }
+  else if (sub == 79u64) { VX_PANDN | VX_SWAP }  // a & ~b = VPANDN b, a
+  else if (sub == 80u64) { VX_POR }
+  else if (sub == 81u64) { VX_PXOR }
+  else if (sub == 101u64) { 0x1163u64 }                    // VPACKSSWB
+  else if (sub == 102u64) { 0x1167u64 }                    // VPACKUSWB
+  else if (sub == 133u64) { 0x116Bu64 }                    // VPACKSSDW
+  else if (sub == 134u64) { 0x212Bu64 }                    // VPACKUSDW
+  else if (sub >= 110u64 && sub <= 115u64) { vxAddOp(sub -% 110u64, 8u64) }
+  else if (sub >= 142u64 && sub <= 147u64) { vxAddOp(sub -% 142u64, 16u64) }
+  else if (sub >= 118u64 && sub <= 121u64) { vxMinMax(sub -% 118u64, 8u64) }
+  else if (sub >= 150u64 && sub <= 153u64) { vxMinMax(sub -% 150u64, 16u64) }
+  else if (sub >= 182u64 && sub <= 185u64) { vxMinMax(sub -% 182u64, 32u64) }
+  else if (sub == 123u64) { 0x11E0u64 }                    // VPAVGB
+  else if (sub == 155u64) { 0x11E3u64 }                    // VPAVGW
+  else if (sub == 149u64) { VX_PMULLW }
+  else if (sub == 174u64) { VX_PADDD }
+  else if (sub == 177u64) { 0x11FAu64 }                    // VPSUBD
+  else if (sub == 181u64) { 0x2140u64 }                    // VPMULLD
+  else if (sub == 186u64) { VX_PMADDWD }
+  else if (sub == 206u64) { VX_PADDQ }
+  else if (sub == 209u64) { 0x11FBu64 }                    // VPSUBQ
+  else if (sub == 234u64) { 0x105Du64 | VX_SWAP }          // pmin = VMINPS b, a
+  else if (sub == 235u64) { 0x105Fu64 | VX_SWAP }          // pmax = VMAXPS b, a
+  else if (sub == 246u64) { 0x115Du64 | VX_SWAP }
+  else if (sub == 247u64) { 0x115Fu64 | VX_SWAP }
+  else if (sub >= 228u64 && sub <= 231u64) { vxFpArith(sub -% 228u64) | 0x1000u64 }
+  else if (sub >= 240u64 && sub <= 243u64) { vxFpArith(sub -% 240u64) | 0x1100u64 }
+  else { 0u64 }
+}
+
+@noabort(strict)
+inline fun vxFpArith(k: U64): U64 =
+  if (k == 0u64) { 0x58u64 } else if (k == 1u64) { 0x5Cu64 } else if (k == 2u64) { 0x59u64 } else { 0x5Eu64 }
+
+@noabort(strict)
+fun vxUnOp(sub: U64): U64 {
+  if (sub == 94u64) { 0x115Au64 }  // VCVTPD2PS
+  else if (sub == 95u64) { 0x105Au64 }                     // VCVTPS2PD
+  else if (sub == 96u64) { 0x211Cu64 }                     // VPABSB
+  else if (sub == 128u64) { 0x211Du64 }
+  else if (sub == 160u64) { 0x211Eu64 }
+  else if (sub == 135u64) { 0x2120u64 }                    // VPMOVSXBW
+  else if (sub == 137u64) { 0x2130u64 }                    // VPMOVZXBW
+  else if (sub == 167u64) { 0x2123u64 }
+  else if (sub == 169u64) { 0x2133u64 }
+  else if (sub == 199u64) { 0x2125u64 }
+  else if (sub == 201u64) { 0x2135u64 }
+  else if (sub == 227u64) { 0x1051u64 }                    // VSQRTPS
+  else if (sub == 239u64) { 0x1151u64 }
+  else if (sub == 250u64) { 0x105Bu64 }                    // VCVTDQ2PS
+  else if (sub == 254u64) { 0x12E6u64 }                    // VCVTDQ2PD
+  else { 0u64 }
+}
+
+@noabort(strict)
+inline fun vxRound(sub: U64): U64 =
+  if (sub == 103u64 || sub == 116u64) { 10u64 } else if (sub == 104u64 || sub == 117u64) { 9u64 }
+  else if (sub == 105u64 || sub == 122u64) { 11u64 } else if (sub == 106u64 || sub == 148u64) { 8u64 } else { 0u64 }
+
+@noabort(strict)
+inline fun vxFcmp(k: U64): U64 =
+  if (k == 0u64) { 0u64 } else if (k == 1u64) { 4u64 } else if (k == 2u64) { 1u64 }
+  else if (k == 3u64) { 14u64 } else if (k == 4u64) { 2u64 } else { 13u64 }
+
+@noabort(strict)
+fun vxFpIn(sub: U64): U64 {
+  if ((sub >= 65u64 && sub <= 70u64) || sub == 95u64 || (sub >= 103u64 && sub <= 106u64) || (sub >= 227u64 && sub <= 233u64) ||
+      sub == 248u64 || sub == 249u64 || sub == 0x105u64 || sub == 0x106u64) { 32u64 }
+  else if ((sub >= 71u64 && sub <= 76u64) || sub == 94u64 || sub == 116u64 || sub == 117u64 || sub == 122u64 || sub == 148u64 ||
+      (sub >= 239u64 && sub <= 245u64) || sub == 252u64 || sub == 253u64 || sub == 0x107u64 || sub == 0x108u64) { 64u64 }
+  else { 0u64 }
+}
+
+@noabort(strict)
+fun vxFpOut(sub: U64): U64 {
+  if (sub == 94u64) { 32u64 }
+  else if (sub == 95u64) { 64u64 }
+  else if ((sub >= 65u64 && sub <= 76u64) || (sub >= 248u64 && sub <= 253u64)) { 0u64 }
+  else { vxFpIn(sub) }
+}
+
+@noabort(strict)
+inline fun vxSelectImm(isC: Bool, isB: Bool): U64 =
+  if (isC) { 0xCAu64 } else if (isB) { 0xB8u64 } else { 0xE2u64 }
+
+@noabort(strict)
+inline fun vxShuffleA(x: U64): U64 = (x & 0x0F0F_0F0F_0F0F_0F0Fu64) | ((x & 0x1010_1010_1010_1010u64) << 3u64)
+
+@noabort(strict)
+inline fun vxShuffleB(x: U64): U64 = vxShuffleA(x ^ 0x1010_1010_1010_1010u64)
+
+@noabort(strict)
+inline fun vxShlMask(n: U64): U64 = vsDup64((0xFFu64 << (n & 7u64)) & 0xFFu64, 8u64)
+
+@noabort(strict)
+inline fun vxShrMask(n: U64): U64 = vsDup64(0xFFu64 >> (n & 7u64), 8u64)
+
+@noabort(strict)
+inline fun vxSraBias(n: U64): U64 = vsDup64(0x80u64 >> (n & 7u64), 8u64)
+
+@noabort(strict)
+inline fun vxDwordSel(m: U64, i: U64): U64 =
+  (((m >> ((i >> 1u64) & 6u64)) & 3u64) << 2u64) | (i & 3u64) | (((m >> (8u64 | ((i >> 3u64) & 1u64))) & 1u64) << 4u64)
+
+@noabort(strict)
+fun vxIsDwords(lo: U64, hi: U64, m: U64): Bool {
+  var ok = true
+  for (i in 0u64 until 16u64) {
+    if (vsSel(lo, hi, i) != vxDwordSel(m, i)) { ok = false }
+  }
+  ok
+}
+
+@noabort(strict)
+fun vxDwords(lo: U64, hi: U64): U64 {
+  var m = ((vsSel(lo, hi, 0u64) >> 4u64) << 8u64) | ((vsSel(lo, hi, 8u64) >> 4u64) << 9u64)
+  for (k in 0u64 until 4u64) { m = m | (((vsSel(lo, hi, k *% 4u64) >> 2u64) & 3u64) << (k *% 2u64)) }
+  if (vxIsDwords(lo, hi, m)) { m } else { 4096u64 }
+}
+
+@noabort(strict)
+private fun vx3(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, b: U64) {
+  val x = if ((desc & VX_SWAP) != 0u64) { b } else { a }
+  val y = if ((desc & VX_SWAP) != 0u64) { a } else { b }
+  xVexRR(code, st, (desc & VX_W) != 0u64, (desc >> 12u64) & 15u64, (desc >> 8u64) & 3u64, desc & 255u64, d, x, y)
+}
+
+@noabort(strict)
+private fun vx3i(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, b: U64, imm: U64) {
+  vx3(code, st, desc, d, a, b)
+  xB(code, st, imm)
+}
+
+@noabort(strict)
+private fun vxShiftImm(code: &mut Slice<U8>, st: &mut JitState, w: U64, ext: U64, d: U64, a: U64, n: U64) {
+  if (w == 64u64 && ext == 4u64) {
+    xEvex128(code, st, true, 0u64, 0u64, a, d, 1u64, 1u64)
+    xB(code, st, 0x72u64)
+  } else {
+    xVex3(code, st, false, 0u64, 0u64, a, d, false, 1u64, 1u64)
+    xB(code, st, if (w == 16u64) { 0x71u64 } else if (w == 32u64) { 0x72u64 } else { 0x73u64 })
+  }
+  xB(code, st, xjitModRM(3u64, ext, a))
+  xB(code, st, n)
+}
+
+@noabort(strict)
+inline fun vxShiftOp(w: U64, ext: U64): U64 {
+  val k = if (w == 16u64) { 1u64 } else if (w == 32u64) { 2u64 } else { 3u64 }
+  0x1100u64 | ((if (ext == 2u64) { 0xD0u64 } else if (ext == 4u64) { 0xE0u64 } else { 0xF0u64 }) +% k)
+}
+
+@noabort(strict)
+private fun vxEvex(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, b: U64) {
+  xEvex128(code, st, (desc & VX_W) != 0u64, d, 0u64, b, a, (desc >> 12u64) & 7u64, (desc >> 8u64) & 3u64)
+  xB(code, st, desc)
+  xB(code, st, xjitModRM(3u64, d, b))
+}
+
+@noabort(strict)
+private fun vxMovV(code: &mut Slice<U8>, st: &mut JitState, d: U64, s: U64) {
+  if (d != s) { vx3(code, st, 0x1028u64, d, 0u64, s) }
+}
+
+@noabort(strict)
+private fun vxZero(code: &mut Slice<U8>, st: &mut JitState, d: U64) { vx3(code, st, VX_PXOR, d, d, d) }
+
+@noabort(strict)
+private fun vxSp(code: &mut Slice<U8>, st: &mut JitState, desc: U64, r: U64, off: U64) {
+  xVexMemDisp(code, st, (desc & VX_W) != 0u64, (desc >> 12u64) & 15u64, (desc >> 8u64) & 3u64, desc & 255u64, r, 0u64, XR_RSP, off)
+}
+
+@noabort(strict)
+private fun vxLit(code: &mut Slice<U8>, st: &mut JitState, desc: U64, d: U64, a: U64, lo: U64, hi: U64, tail: U64) {
+  val w = (desc & VX_W) != 0u64
+  val map = (desc >> 12u64) & 15u64
+  val pp = (desc >> 8u64) & 3u64
+  val use = st.litUses
+  if (vsLiteral(st, lo, hi, 0u64)) {
+    xVex3(code, st, w, d, 0u64, 0u64, a, false, map, pp)
+    xB(code, st, desc)
+    xB(code, st, xjitModRM(0u64, d, 5u64))
+    // The VEX prefix may occupy either two or three bytes.
+    st.litSite[use & 1023u64] = (st.pos & 0xFFFF_FFFFu64).truncU32()
+    xU32(code, st, tail)
+    return
+  }
+  val at = st.qSpare *% 8u64
+  xMovImmNoFlags(code, st, XR_S1, lo)
+  xSt64(code, st, XR_RSP, at, XR_S1)
+  xMovImmNoFlags(code, st, XR_S1, hi)
+  xSt64(code, st, XR_RSP, at +% 8u64, XR_S1)
+  xVexMemDisp(code, st, w, map, pp, desc & 255u64, d, a, XR_RSP, at)
+}
+
+@noabort(strict)
+private fun vxConstV(code: &mut Slice<U8>, st: &mut JitState, d: U64, lo: U64, hi: U64) {
+  if (lo == 0u64 && hi == 0u64) { vxZero(code, st, d) }
+  else if ((lo & hi) == 0xFFFF_FFFF_FFFF_FFFFu64) { vx3(code, st, VX_PCMPEQD, d, d, d) }
+  else { vxLit(code, st, VX_MOVUPS_LD, d, 0u64, lo, hi, 0u64) }
+}
+
+@noabort(strict)
+private fun vxCanonBits(w: U64): U64 = if (w == 32u64) { 0x7FC0_0000_7FC0_0000u64 } else { 0x7FF8_0000_0000_0000u64 }
+
+@noabort(strict)
+private fun vxCanon(code: &mut Slice<U8>, st: &mut JitState, r: U64, w: U64) {
+  val c = vxCanonBits(w)
+  vx3i(code, st, if (w == 32u64) { 0x10C2u64 } else { 0x11C2u64 }, 1u64, r, r, 3u64)
+  vxLit(code, st, if (w == 32u64) { 0x314Au64 } else { 0x314Bu64 }, r, r, c, c, 1u64)
+  xB(code, st, 0x10u64)                                        // VBLENDVPS r, r, [c], xmm1
+}
+
+@noabort(strict)
+private fun vxMem(code: &mut Slice<U8>, st: &mut JitState, desc: U64, r: U64, a: U64, idx: U64, disp: U64) {
+  val w = (desc & VX_W) != 0u64
+  val map = (desc >> 12u64) & 15u64
+  val pp = (desc >> 8u64) & 3u64
+  if (idx == VS_NOREG) { xVexMemDisp(code, st, w, map, pp, desc & 255u64, r, a, xHeap(st), disp) }
+  else { xVexMemSib(code, st, w, map, pp, desc & 255u64, r, a, xHeap(st), idx, disp) }
+}
+
+@noabort(strict)
+private fun vxMask(code: &mut Slice<U8>, st: &mut JitState, cond: U64) {
+  xSetccZext(code, st, cond, XR_S1)
+  xNeg(code, st, true, XR_S1)
+  xVmovGpr(code, st, true, true, 1u64, XR_S1)
+  vx3(code, st, VX_PUNPCKLQDQ, 1u64, 1u64, 1u64)
+}
+
+@noabort(strict)
+private fun vxFpMinMax(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64, b: U64, max: Bool, wide: Bool) {
+  val pp = if (wide) { 0x1100u64 } else { 0x1000u64 }
+  val op = pp | (if (max) { 0x5Fu64 } else { 0x5Du64 })
+  vx3(code, st, op, 0u64, a, b)
+  vx3(code, st, op, 1u64, b, a)
+  if (!max) { vx3(code, st, 0x1056u64, d, 0u64, 1u64) }
+  else {
+    vx3(code, st, 0x1057u64, 1u64, 1u64, 0u64)
+    vx3(code, st, 0x1056u64, 0u64, 0u64, 1u64)
+    vx3(code, st, pp | 0x5Cu64, d, 0u64, 1u64)
+  }
+}
+
+@noabort(strict)
+private fun vxNot(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64) {
+  vx3(code, st, VX_PCMPEQD, 1u64, 1u64, 1u64)
+  vx3(code, st, VX_PXOR, d, a, 1u64)
+}
+
+@noabort(strict)
+private fun vxUnary(code: &mut Slice<U8>, st: &mut JitState, sub: U64, d: U64, a: U64) {
+  val one = vxUnOp(sub)
+  val w = if (sub == 97u64) { 8u64 } else if (sub == 129u64) { 16u64 } else if (sub == 161u64) { 32u64 } else { 64u64 }
+  if (one != 0u64) { vx3(code, st, one, d, 0u64, a) }
+  else if (vxRound(sub) != 0u64) {
+    vx3i(code, st, if (vxFpIn(sub) == 32u64) { 0x3108u64 } else { 0x3109u64 }, d, 0u64, a, vxRound(sub))
+  } else if (sub == 77u64) { vxNot(code, st, d, a) }
+  else if (sub == 97u64 || sub == 129u64 || sub == 161u64 || sub == 193u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, if (w == 8u64) { 0x11F8u64 } else if (w == 16u64) { 0x11F9u64 } else if (w == 32u64) { 0x11FAu64 } else { 0x11FBu64 }, d, 0u64, a)
+  } else if (sub == 192u64) {
+    if (st.qAvx512 != 0u64) { vxEvex(code, st, VX_W | 0x211Fu64, d, 0u64, a) }
+    else {
+      vxZero(code, st, 0u64)
+      vx3(code, st, 0x11FBu64, 0u64, 0u64, a)
+      vx3i(code, st, 0x314Bu64, d, a, 0u64, a << 4u64)          // negative lanes take 0 - a
+    }
+  } else if (sub == 224u64) { vxLit(code, st, VX_PAND, d, a, 0x7FFF_FFFF_7FFF_FFFFu64, 0x7FFF_FFFF_7FFF_FFFFu64, 0u64) }
+  else if (sub == 225u64) { vxLit(code, st, VX_PXOR, d, a, 0x8000_0000_8000_0000u64, 0x8000_0000_8000_0000u64, 0u64) }
+  else if (sub == 236u64) { vxLit(code, st, VX_PAND, d, a, 0x7FFF_FFFF_FFFF_FFFFu64, 0x7FFF_FFFF_FFFF_FFFFu64, 0u64) }
+  else if (sub == 237u64) { vxLit(code, st, VX_PXOR, d, a, 0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64, 0u64) }
+  else if (sub == 98u64) {
+    // Population count by nibble lookup.
+    val m = 0x0F0F_0F0F_0F0F_0F0Fu64
+    vxLit(code, st, VX_PAND, 0u64, a, m, m, 0u64)
+    vxShiftImm(code, st, 16u64, 2u64, 1u64, a, 4u64)
+    vxLit(code, st, VX_PAND, 1u64, 1u64, m, m, 0u64)
+    vxConstV(code, st, d, 0x0302_0201_0201_0100u64, 0x0403_0302_0302_0201u64)
+    vx3(code, st, VX_PSHUFB, 0u64, d, 0u64)
+    vx3(code, st, VX_PSHUFB, 1u64, d, 1u64)
+    vx3(code, st, 0x11FCu64, d, 0u64, 1u64)
+  } else if (sub == 124u64) {
+    vxConstV(code, st, 0u64, 0x0101_0101_0101_0101u64, 0x0101_0101_0101_0101u64)
+    vx3(code, st, 0x2104u64, d, 0u64, a)                        // VPMADDUBSW ones, a
+  } else if (sub == 125u64) { vxLit(code, st, 0x2104u64, d, a, 0x0101_0101_0101_0101u64, 0x0101_0101_0101_0101u64, 0u64) }
+  else if (sub == 126u64) { vxLit(code, st, VX_PMADDWD, d, a, 0x0001_0001_0001_0001u64, 0x0001_0001_0001_0001u64, 0u64) }
+  else if (sub == 127u64) {
+    // Bias to signed, add pairs, remove the bias of both halves.
+    vxLit(code, st, VX_PXOR, 0u64, a, 0x8000_8000_8000_8000u64, 0x8000_8000_8000_8000u64, 0u64)
+    vxLit(code, st, VX_PMADDWD, 0u64, 0u64, 0x0001_0001_0001_0001u64, 0x0001_0001_0001_0001u64, 0u64)
+    vxLit(code, st, VX_PADDD, d, 0u64, 0x0001_0000_0001_0000u64, 0x0001_0000_0001_0000u64, 0u64)
+  } else if (sub == 136u64 || sub == 138u64 || sub == 168u64 || sub == 170u64 || sub == 200u64 || sub == 202u64) {
+    vx3(code, st, VX_PUNPCKHQDQ, 0u64, a, a)
+    vx3(code, st, vxUnOp(sub -% 1u64), d, 0u64, 0u64)
+  } else if (sub == 248u64) {
+    // NaN -> 0; overflow gives INT_MIN, flipped to INT_MAX where the input is large.
+    vx3i(code, st, 0x10C2u64, 0u64, a, a, 0u64)
+    vx3(code, st, VX_PAND, 0u64, 0u64, a)
+    vxLit(code, st, 0x10C2u64, 1u64, 0u64, 0x4F00_0000_4F00_0000u64, 0x4F00_0000_4F00_0000u64, 1u64)
+    xB(code, st, 13u64)
+    vx3(code, st, 0x125Bu64, 0u64, 0u64, 0u64)
+    vx3(code, st, VX_PXOR, d, 0u64, 1u64)
+  } else if (sub == 249u64) {
+    vxZero(code, st, 1u64)
+    vx3(code, st, 0x105Fu64, 0u64, a, 1u64)                     // NaN and negative -> 0
+    if (st.qAvx512 != 0u64) { vxEvex(code, st, 0x1078u64, d, 0u64, 0u64) }
+    else {
+      vxLit(code, st, 0x10C2u64, d, 0u64, 0x4F80_0000_4F80_0000u64, 0x4F80_0000_4F80_0000u64, 1u64)
+      xB(code, st, 13u64)
+      vxLit(code, st, 0x105Cu64, 1u64, 0u64, 0x4F00_0000_4F00_0000u64, 0x4F00_0000_4F00_0000u64, 0u64)
+      vx3(code, st, 0x125Bu64, 1u64, 0u64, 1u64)
+      vxLit(code, st, 0x213Du64, 1u64, 1u64, 0u64, 0u64, 0u64)
+      vx3(code, st, 0x125Bu64, 0u64, 0u64, 0u64)
+      vx3(code, st, VX_PADDD, 0u64, 0u64, 1u64)
+      vx3(code, st, VX_POR, d, d, 0u64)
+    }
+  } else if (sub == 251u64) {
+    if (st.qAvx512 != 0u64) { vxEvex(code, st, 0x137Au64, d, 0u64, a) }
+    else {
+      // Low 16 bits exactly, high 16 bits halved and doubled, one rounding in the last addition.
+      vxZero(code, st, 0u64)
+      vx3i(code, st, 0x310Eu64, 0u64, 0u64, a, 0x55u64)
+      vx3(code, st, 0x11FAu64, 1u64, a, 0u64)
+      vx3(code, st, 0x105Bu64, 0u64, 0u64, 0u64)
+      vxShiftImm(code, st, 32u64, 2u64, 1u64, 1u64, 1u64)
+      vx3(code, st, 0x105Bu64, 1u64, 0u64, 1u64)
+      vx3(code, st, 0x1058u64, 1u64, 1u64, 1u64)
+      vx3(code, st, 0x1058u64, d, 1u64, 0u64)
+    }
+  } else if (sub == 252u64) {
+    vx3i(code, st, 0x11C2u64, 0u64, a, a, 0u64)
+    vxLit(code, st, VX_PAND, 0u64, 0u64, 0x41DF_FFFF_FFC0_0000u64, 0x41DF_FFFF_FFC0_0000u64, 0u64)
+    vx3(code, st, 0x115Du64, 0u64, a, 0u64)                     // NaN -> 0, else min(a, 2^31 - 1)
+    vx3(code, st, 0x11E6u64, d, 0u64, 0u64)
+  } else if (sub == 253u64) {
+    vxZero(code, st, 1u64)
+    vx3(code, st, 0x115Fu64, 0u64, a, 1u64)
+    if (st.qAvx512 != 0u64) { vxEvex(code, st, VX_W | 0x1078u64, d, 0u64, 0u64) }
+    else {
+      // min(a, 2^32 - 1), truncate, add 2^52: the integer is the low half of each lane.
+      vxLit(code, st, 0x115Du64, 0u64, 0u64, 0x41EF_FFFF_FFE0_0000u64, 0x41EF_FFFF_FFE0_0000u64, 0u64)
+      vx3i(code, st, 0x3109u64, 0u64, 0u64, 0u64, 11u64)
+      vxLit(code, st, 0x1158u64, 0u64, 0u64, 0x4330_0000_0000_0000u64, 0x4330_0000_0000_0000u64, 0u64)
+      vx3i(code, st, 0x10C6u64, d, 0u64, 1u64, 0x88u64)
+    }
+  } else if (sub == 255u64) {
+    if (st.qAvx512 != 0u64) { vxEvex(code, st, 0x127Au64, d, 0u64, a) }
+    else {
+      vxLit(code, st, 0x1162u64, 0u64, a, 0x4330_0000_4330_0000u64, 0x4330_0000_4330_0000u64, 0u64)
+      vxLit(code, st, 0x115Cu64, d, 0u64, 0x4330_0000_0000_0000u64, 0x4330_0000_0000_0000u64, 0u64)
+    }
+  } else { st.fnFailed = 1u64 }
+}
+
+@noabort(strict)
+private fun vxBinary(code: &mut Slice<U8>, st: &mut JitState, sub: U64, d: U64, a: U64, b: U64) {
+  val w = if (sub <= 44u64) { 8u64 } else if (sub <= 54u64) { 16u64 } else { 32u64 }  // of the comparisons 35..64
+  val one = vxBinOp(sub)
+  if (one != 0u64) { vx3(code, st, one, d, a, b) }
+  else if (sub == 14u64) {
+    vxLit(code, st, 0x11DCu64, 0u64, b, 0x7070_7070_7070_7070u64, 0x7070_7070_7070_7070u64, 0u64)
+    vx3(code, st, VX_PSHUFB, d, a, 0u64)
+  } else if (sub >= 35u64 && sub <= 64u64) {
+    val k = (sub -% 35u64) % 10u64
+    if (k == 1u64) {                                            // ne
+      vx3(code, st, vxCmpEq(w), 0u64, a, b)
+      vxNot(code, st, d, 0u64)
+    } else {
+      // le: min(a, b) == a, ge: max(a, b) == a; lt_u and gt_u are their negations.
+      val signed = k == 6u64 || k == 8u64
+      val max = k == 3u64 || k == 8u64 || k == 9u64
+      vx3(code, st, vxMinMax((if (max) { 2u64 } else { 0u64 }) +% (if (signed) { 0u64 } else { 1u64 }), w), 0u64, a, b)
+      vx3(code, st, vxCmpEq(w), if (k == 3u64 || k == 5u64) { 0u64 } else { d }, 0u64, a)
+      if (k == 3u64 || k == 5u64) { vxNot(code, st, d, 0u64) }
+    }
+  } else if (sub == 215u64) {
+    vx3(code, st, vxCmpEq(64u64), 0u64, a, b)
+    vxNot(code, st, d, 0u64)
+  } else if (sub == 218u64 || sub == 219u64) {                  // le_s, ge_s
+    vx3(code, st, vxCmpGt(64u64), 0u64, if (sub == 218u64) { a } else { b }, if (sub == 218u64) { b } else { a })
+    vxNot(code, st, d, 0u64)
+  } else if (sub >= 65u64 && sub <= 76u64) {
+    val f64 = sub >= 71u64
+    vx3i(code, st, if (f64) { 0x11C2u64 } else { 0x10C2u64 }, d, a, b, vxFcmp(sub -% (if (f64) { 71u64 } else { 65u64 })))
+  } else if (sub == 130u64) {
+    // VPMULHRSW differs from the saturating product only for -1 * -1, where it gives 0x8000.
+    vx3(code, st, 0x210Bu64, 0u64, a, b)
+    vxLit(code, st, vxCmpEq(16u64), 1u64, 0u64, 0x8000_8000_8000_8000u64, 0x8000_8000_8000_8000u64, 0u64)
+    vx3(code, st, VX_PXOR, d, 0u64, 1u64)
+  } else if (sub >= 156u64 && sub <= 159u64) {
+    val ext = if (sub <= 157u64) { 0x2120u64 } else { 0x2130u64 }
+    if ((sub & 1u64) == 0u64) {
+      vx3(code, st, ext, 0u64, 0u64, a)
+      vx3(code, st, ext, 1u64, 0u64, b)
+    } else {
+      vx3(code, st, VX_PUNPCKHQDQ, 0u64, a, a)
+      vx3(code, st, VX_PUNPCKHQDQ, 1u64, b, b)
+      vx3(code, st, ext, 0u64, 0u64, 0u64)
+      vx3(code, st, ext, 1u64, 0u64, 1u64)
+    }
+    vx3(code, st, VX_PMULLW, d, 0u64, 1u64)
+  } else if (sub >= 188u64 && sub <= 191u64) {
+    vx3(code, st, VX_PMULLW, 0u64, a, b)
+    vx3(code, st, if (sub <= 189u64) { 0x11E5u64 } else { 0x11E4u64 }, 1u64, a, b)
+    vx3(code, st, if ((sub & 1u64) == 0u64) { 0x1161u64 } else { 0x1169u64 }, d, 0u64, 1u64)
+  } else if (sub >= 220u64 && sub <= 223u64) {
+    val imm = if ((sub & 1u64) == 0u64) { 0x50u64 } else { 0xFAu64 }
+    vx3i(code, st, VX_PSHUFD, 0u64, 0u64, a, imm)
+    vx3i(code, st, VX_PSHUFD, 1u64, 0u64, b, imm)
+    vx3(code, st, if (sub <= 221u64) { 0x2128u64 } else { VX_PMULUDQ }, d, 0u64, 1u64)
+  } else if (sub == 213u64) {
+    if (st.qAvx512 != 0u64) { vxEvex(code, st, VX_W | 0x2140u64, d, a, b) }
+    else {
+      vxShiftImm(code, st, 64u64, 2u64, 0u64, a, 32u64)
+      vx3(code, st, VX_PMULUDQ, 0u64, 0u64, b)
+      vxShiftImm(code, st, 64u64, 2u64, 1u64, b, 32u64)
+      vx3(code, st, VX_PMULUDQ, 1u64, 1u64, a)
+      vx3(code, st, VX_PADDQ, 0u64, 0u64, 1u64)
+      vxShiftImm(code, st, 64u64, 6u64, 0u64, 0u64, 32u64)
+      vx3(code, st, VX_PMULUDQ, 1u64, a, b)
+      vx3(code, st, VX_PADDQ, d, 0u64, 1u64)
+    }
+  } else if (sub == 232u64 || sub == 233u64 || sub == 244u64 || sub == 245u64) {
+    vxFpMinMax(code, st, d, a, b, (sub & 1u64) == 1u64, sub >= 244u64)
+  } else { st.fnFailed = 1u64 }
+}
+
+@noabort(strict)
+private fun vxTernary(code: &mut Slice<U8>, st: &mut JitState, sub: U64, d: U64, a: U64, b: U64, c: U64) {
+  if (sub == 82u64) {
+    if (st.qAvx512 != 0u64 && (d == a || d == b || d == c)) {
+      // VPTERNLOGD: the truth table of c ? a : b with d as its first input.
+      val x = if (d == c) { a } else { c }
+      val y = if (d == b && d != c) { a } else { b }
+      vxEvex(code, st, 0x3125u64, d, x, y)
+      xB(code, st, vxSelectImm(d == c, d == b))
+    } else {
+      vx3(code, st, VX_PAND, 0u64, a, c)
+      vx3(code, st, VX_PANDN, 1u64, c, b)
+      vx3(code, st, VX_POR, d, 0u64, 1u64)
+    }
+  } else if (sub >= 0x105u64 && sub <= 0x108u64) {
+    // madd: (a * b) + c, nmadd: c - (a * b), both rounded twice.
+    val pp = if (sub >= 0x107u64) { 0x1100u64 } else { 0x1000u64 }
+    vx3(code, st, pp | 0x59u64, 0u64, a, b)
+    if ((sub & 1u64) == 1u64) { vx3(code, st, pp | 0x58u64, d, 0u64, c) } else { vx3(code, st, pp | 0x5Cu64, d, c, 0u64) }
+  } else { st.fnFailed = 1u64 }
+}
+
+@noabort(strict)
+private fun vxDot(code: &mut Slice<U8>, st: &mut JitState, sub: U64, d: U64, a: U64, b: U64, c: U64, t: U64) {
+  vxShiftImm(code, st, 16u64, 4u64, 0u64, a, 8u64)
+  vxShiftImm(code, st, 16u64, 4u64, 1u64, b, 8u64)
+  vx3(code, st, VX_PMULLW, 0u64, 0u64, 1u64)
+  vxShiftImm(code, st, 16u64, 6u64, 1u64, a, 8u64)
+  vxShiftImm(code, st, 16u64, 4u64, 1u64, 1u64, 8u64)
+  vxShiftImm(code, st, 16u64, 6u64, t, b, 8u64)
+  vxShiftImm(code, st, 16u64, 4u64, t, t, 8u64)
+  vx3(code, st, VX_PMULLW, 1u64, 1u64, t)
+  if (sub == 0x112u64) { vx3(code, st, VX_PADDW, d, 0u64, 1u64) }
+  else {
+    vx3(code, st, VX_PADDW, 0u64, 0u64, 1u64)
+    vxLit(code, st, VX_PMADDWD, 0u64, 0u64, 0x0001_0001_0001_0001u64, 0x0001_0001_0001_0001u64, 0u64)
+    vx3(code, st, VX_PADDD, d, 0u64, c)
+  }
+}
+
+@noabort(strict)
+inline fun vxPinsr(w: U64): U64 =
+  if (w == 8u64) { 0x3120u64 } else if (w == 16u64) { 0x11C4u64 } else if (w == 32u64) { 0x3122u64 } else { VX_PINSRQ }
+
+@noabort(strict)
+inline fun vxPextr(w: U64): U64 =
+  if (w == 8u64) { 0x3114u64 } else if (w == 16u64) { 0x3115u64 } else if (w == 32u64) { 0x3116u64 } else { VX_PEXTRQ }
+
+@noabort(strict)
+inline fun vxBroadcast(w: U64): U64 =
+  if (w == 8u64) { 0x2178u64 } else if (w == 16u64) { 0x2179u64 } else if (w == 32u64) { 0x2158u64 } else { 0x2159u64 }
+
+@noabort(strict)
+fun vxPool(code: &mut Slice<U8>, st: &mut JitState) {
+  if (st.litN == 0u64) { return }
+  for (k in 0u64 until 16u64) {
+    if ((st.pos & 15u64) == 0u64) { break }
+    xNop(code, st)
+  }
+  val pool = st.pos
+  for (k in 0u64 until VS_LITS) {
+    if (k >= st.litN) { break }
+    xU64(code, st, st.litLo[k])
+    xU64(code, st, st.litHi[k])
+  }
+  for (k in 0u64 until VS_LIT_USES) {
+    if (k >= st.litUses) { break }
+    val site = st.litSite[k].toU64()
+    if (site >= code.len) { st.fnFailed = 1u64; return }
+    // The placeholder holds the number of immediate bytes after the displacement.
+    xPatchRel32(code, st, site, pool +% st.litIdx[k].toU64() *% 16u64 -% code[site].toU64())
+  }
+}
+
+@noabort(strict)
+fun irxQMove(code: &mut Slice<U8>, st: &mut JitState, dst: U64, src: U64) {
+  if (dst == src) { return }
+  val t = if (dst < IRX_SLOT) { dst -% 32u64 } else { 0u64 }
+  val r = if (src < IRX_SLOT) { src -% 32u64 } else { t }
+  if (src >= IRX_SLOT) { vxSp(code, st, VX_MOVUPS_LD, r, (src -% IRX_SLOT) *% 8u64) }
+  if (dst >= IRX_SLOT) { vxSp(code, st, VX_MOVUPS_ST, r, (dst -% IRX_SLOT) *% 8u64) }
+  else { vxMovV(code, st, t, r) }
+}
+
+@noabort(strict)
+private fun irxReadQ(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitState, i: U64, tmp: U64): U64 {
+  val r = irReg(work, i)
+  if (r < 16u64) { return r }
+  irxQMove(code, st, 32u64 +% tmp, irxHome(work, i))
+  tmp
+}
+
+@noabort(strict)
+private fun irxQShuffle(code: &mut Slice<U8>, st: &mut JitState, d: U64, x0: U64, y0: U64, xlo: U64, xhi: U64) {
+  val lo = xlo & 0x1F1F_1F1F_1F1F_1F1Fu64
+  val hi = xhi & 0x1F1F_1F1F_1F1F_1F1Fu64
+  val bits = 0x1010_1010_1010_1010u64
+  val onlyA = ((lo | hi) & bits) == 0u64
+  val onlyB = (lo & hi & bits) == bits
+  var a = x0
+  var b = y0
+  if (onlyA) { b = a }
+  if (onlyB) { a = b }
+  val one = a == b
+  val low = if (one) { 0x0F0F_0F0F_0F0F_0F0Fu64 } else { 0x1F1F_1F1F_1F1F_1F1Fu64 }
+  val dw = vxDwords(lo & low, hi & low)
+  var done = false
+  if (one && dw < 4096u64) { vx3i(code, st, VX_PSHUFD, d, 0u64, a, dw); done = true }
+  else if (one) {
+    vxLit(code, st, VX_PSHUFB, d, a, lo & 0x0F0F_0F0F_0F0F_0F0Fu64, hi & 0x0F0F_0F0F_0F0F_0F0Fu64, 0u64)
+    done = true
+  }
+  for (flip in 0u64 until 2u64) {
+    if (done) { break }
+    val x = if (flip == 0u64) { a } else { b }
+    val y = if (flip == 0u64) { b } else { a }
+    for (s in 0u64 until 16u64) {
+      if (!done && vsMatches(lo, hi, VP_EXT, s, flip != 0u64, false)) {
+        vx3i(code, st, VX_PALIGNR, d, y, x, s)
+        done = true
+      }
+    }
+    for (e in 0u64 until 4u64) {
+      if (!done && vsMatches(lo, hi, VP_ZIP1, e, flip != 0u64, false)) {
+        vx3(code, st, if (e < 3u64) { 0x1160u64 +% e } else { VX_PUNPCKLQDQ }, d, x, y)
+        done = true
+      }
+      if (!done && vsMatches(lo, hi, VP_ZIP2, e, flip != 0u64, false)) {
+        vx3(code, st, if (e < 3u64) { 0x1168u64 +% e } else { VX_PUNPCKHQDQ }, d, x, y)
+        done = true
+      }
+    }
+  }
+  if (!done && dw < 4096u64) {
+    vx3i(code, st, 0x10C6u64, d, if ((dw & 256u64) == 0u64) { a } else { b }, if ((dw & 512u64) == 0u64) { a } else { b }, dw)
+    done = true
+  }
+  if (!done) {
+    vxLit(code, st, VX_PSHUFB, 0u64, a, vxShuffleA(lo), vxShuffleA(hi), 0u64)
+    vxLit(code, st, VX_PSHUFB, 1u64, b, vxShuffleB(lo), vxShuffleB(hi), 0u64)
+    vx3(code, st, VX_POR, d, 0u64, 1u64)
+  }
+}
+
+@noabort(strict)
+private fun irxQShift(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitState, d: U64, a: U64, value: U64, sub: U64, w: U64) {
+  val kind = (sub -% 107u64) & 31u64                            // shl, shr_s, shr_u
+  val ext = if (kind == 0u64) { 6u64 } else if (kind == 1u64) { 4u64 } else { 2u64 }
+  val sra64 = w == 64u64 && kind == 1u64 && st.qAvx512 == 0u64
+  if (irOp(work, value) == IR_CONST) {
+    val n = vsShiftCount(irImmLo(work, value), w)
+    if (n == 0u64) { vxMovV(code, st, d, a) }
+    else if (w == 8u64) {
+      vxShiftImm(code, st, 16u64, if (kind == 0u64) { 6u64 } else { 2u64 }, 0u64, a, n)
+      val m = if (kind == 0u64) { vxShlMask(n) } else { vxShrMask(n) }
+      vxLit(code, st, VX_PAND, if (kind == 1u64) { 0u64 } else { d }, 0u64, m, m, 0u64)
+      if (kind == 1u64) {
+        val s = vxSraBias(n)
+        vxLit(code, st, VX_PXOR, 0u64, 0u64, s, s, 0u64)
+        vxLit(code, st, 0x11F8u64, d, 0u64, s, s, 0u64)
+      }
+    } else if (sra64) {
+      val s = 0x8000_0000_0000_0000u64 >> (n & 63u64)
+      vxShiftImm(code, st, 64u64, 2u64, 0u64, a, n)
+      vxLit(code, st, VX_PXOR, 0u64, 0u64, s, s, 0u64)
+      vxLit(code, st, 0x11FBu64, d, 0u64, s, s, 0u64)
+    } else { vxShiftImm(code, st, w, ext, d, a, n) }
+    return
+  }
+  val c = irxReadG(code, work, st, value, XR_S0)
+  val t = 3u64
+  xMov32(code, st, XR_S0, c)
+  xAluRI(code, st, false, 4u64, XR_S0, w -% 1u64)
+  if (w == 8u64 && kind != 0u64) {
+    // Duplicate each byte into a word, shift by count + 8, narrow.
+    xAluRI(code, st, false, 0u64, XR_S0, 8u64)
+    xVmovGpr(code, st, false, true, 1u64, XR_S0)
+    vx3(code, st, 0x1160u64, 0u64, a, a)
+    vx3(code, st, 0x1168u64, t, a, a)
+    vx3(code, st, vxShiftOp(16u64, ext), 0u64, 0u64, 1u64)
+    vx3(code, st, vxShiftOp(16u64, ext), t, t, 1u64)
+    vx3(code, st, if (kind == 1u64) { 0x1163u64 } else { 0x1167u64 }, d, 0u64, t)
+    return
+  }
+  xVmovGpr(code, st, false, true, 1u64, XR_S0)
+  if (w == 8u64) {
+    xMovImmNoFlags(code, st, XR_S1, 0xFFu64)
+    xBmiShift(code, st, false, 1u64, XR_S1, XR_S1, XR_S0)
+    vx3(code, st, vxShiftOp(16u64, 6u64), 0u64, a, 1u64)
+    xVmovGpr(code, st, false, true, 1u64, XR_S1)
+    vx3(code, st, 0x2178u64, 1u64, 0u64, 1u64)                  // VPBROADCASTB
+    vx3(code, st, VX_PAND, d, 0u64, 1u64)
+  } else if (sra64) {
+    vxConstV(code, st, t, 0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64)
+    vx3(code, st, vxShiftOp(64u64, 2u64), t, t, 1u64)
+    vx3(code, st, vxShiftOp(64u64, 2u64), 0u64, a, 1u64)
+    vx3(code, st, VX_PXOR, 0u64, 0u64, t)
+    vx3(code, st, 0x11FBu64, d, 0u64, t)
+  } else {
+    if (w == 64u64 && kind == 1u64) { vxEvex(code, st, VX_W | 0x11E2u64, d, a, 1u64) }
+    else { vx3(code, st, vxShiftOp(w, ext), d, a, 1u64) }
+  }
+}
+
+@noabort(strict)
+private fun irxQTest(code: &mut Slice<U8>, st: &mut JitState, d: U64, a: U64, sub: U64, w: U64) {
+  if (sub == 83u64 || sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
+    val cc = irxQFlags(code, st, a, sub, w)
+    xSetccZext(code, st, cc, d)
+    return
+  }
+  var s = a
+  if (w == 16u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, 0x1163u64, 0u64, a, 0u64)
+    s = 0u64
+  }
+  vx3(code, st, if (w <= 16u64) { 0x11D7u64 } else if (w == 32u64) { 0x1050u64 } else { 0x1150u64 }, d, 0u64, s)
+}
+
+@noabort(strict)
+private fun irxQMem(code: &mut Slice<U8>, work: &Slice<U32>, st: &mut JitState, i: U64, d: U64, sub: U64, w: U64, lane: U64) {
+  val (addr, disp) = irxAddress(code, work, st, irA(work, i), irImmLo(work, i))
+  val idx = if (addr == IR_NONE) { VS_NOREG } else { addr }
+  if (sub == 11u64 || (sub >= 84u64 && sub <= 91u64)) {
+    val r = irxReadQ(code, work, st, irB(work, i), 3u64)
+    if (sub == 11u64) { vxMem(code, st, VX_MOVUPS_ST, r, 0u64, idx, disp) }
+    else if (sub >= 88u64) {
+      vxMem(code, st, vxPextr(w), r, 0u64, idx, disp)
+      xB(code, st, lane)
+    } else {
+      vxMem(code, st, vxPinsr(w), d, r, idx, disp)
+      xB(code, st, lane)
+    }
+    return
+  }
+  val desc = if (sub == 0u64) { VX_MOVUPS_LD }
+             else if (sub <= 6u64) { vxUnOp((if (sub <= 2u64) { 135u64 } else if (sub <= 4u64) { 167u64 } else { 199u64 }) +%
+                                            (if ((sub & 1u64) == 1u64) { 0u64 } else { 2u64 })) }
+             else if (sub <= 10u64) { vxBroadcast(w) }
+             else if (sub == 92u64) { 0x1210u64 } else { VX_MOVSD_LD }
+  vxMem(code, st, desc, d, 0u64, idx, disp)
+}
+
+@noabort(strict)
+fun irxQMemOp(sub: U64): U64 {
+  if (sub >= 0x105u64 && sub <= 0x108u64) { return if (sub >= 0x107u64) { 0x1159u64 } else { 0x1059u64 } }
+  val desc = vxBinOp(sub)
+  if ((desc & VX_SWAP) != 0u64) { 0u64 } else { desc }
+}
+
+@noabort(strict)
+fun irxSelectQ(code: &mut Slice<U8>, work: &mut Slice<U32>, vm: &Slice<U64>, st: &mut JitState, ir: &mut IrState, i: U64, d: U64) {
+  val op = irOp(work, i)
+  val x = irA(work, i)
+  val y = irB(work, i)
+  if (op == IR_QJOIN) {
+    if (irOp(work, x) == IR_CONST && irOp(work, y) == IR_CONST) {
+      vxConstV(code, st, d, irImm(work, x), irImm(work, y))
+    } else {
+      val l = irxReadG(code, work, st, x, XR_S0)
+      xVmovGpr(code, st, true, true, d, l)
+      val h = irxReadG(code, work, st, y, XR_S0)
+      vx3i(code, st, VX_PINSRQ, d, d, h, 1u64)
+    }
+    return
+  }
+  val sub = irQSub(work, i)
+  val kind = irQKind(work, i)
+  val lane = irQLane(work, i)
+  val w = simdShapeW(sub.truncU32())
+  if (kind >= SK_LOAD && kind <= SK_STORELANE) { irxQMem(code, work, st, i, d, sub, w, lane); return }
+  if (kind == SK_SPLAT) {
+    if (irOp(work, x) == IR_CONST) {
+      val bits = vsDup64(irImm(work, x), w)
+      vxConstV(code, st, d, bits, bits)
+    } else {
+      var a = 0u64
+      if (irFp(work, x)) { a = irxReadF(code, work, st, x, 0u64) }
+      else {
+        val g = irxReadG(code, work, st, x, XR_S0)
+        xVmovGpr(code, st, w == 64u64, true, 0u64, g)
+      }
+      vx3(code, st, vxBroadcast(w), d, 0u64, a)
+    }
+    return
+  }
+  val a = irxReadQ(code, work, st, x, 2u64)
+  if (sub == IRX_Q_CANON32 || sub == IRX_Q_CANON64) {
+    val wide = sub == IRX_Q_CANON64
+    if (irxHasRange(work)) { irxRange(code, st, wide, false, 0u64, d, if (wide) { 18u64 } else { 19u64 }, a) }
+    else { vxMovV(code, st, d, a); vxCanon(code, st, d, if (wide) { 64u64 } else { 32u64 }) }
+    return
+  }
+  if (sub == IR_Q_ROL32 || sub == IR_Q_ROL64) {
+    val wide = sub == IR_Q_ROL64
+    val width = if (wide) { 64u64 } else { 32u64 }
+    val n = irImmLo(work, i)
+    if (st.qAvx512 != 0u64) { xEvexVrot(code, st, false, wide, true, d, a, n) }
+    else {
+      vxShiftImm(code, st, width, 6u64, 0u64, a, n)
+      vxShiftImm(code, st, width, 2u64, 1u64, a, width -% n)
+      vx3(code, st, VX_POR, d, 0u64, 1u64)
+    }
+    return
+  }
+  if (sub == IR_Q_PMULDQ || sub == IR_Q_PMULUDQ) {
+    val flags = irImmLo(work, i)
+    val imm = if ((flags & 4u64) != 0u64) { 0xFAu64 } else { 0x50u64 }
+    var l = a
+    if ((flags & 1u64) == 0u64) { vx3i(code, st, VX_PSHUFD, 0u64, 0u64, a, imm); l = 0u64 }
+    val b = irxReadQ(code, work, st, y, 3u64)
+    var r = b
+    if ((flags & 2u64) == 0u64) { vx3i(code, st, VX_PSHUFD, 1u64, 0u64, b, imm); r = 1u64 }
+    vx3(code, st, if (sub == IR_Q_PMULDQ) { 0x2128u64 } else { VX_PMULUDQ }, d, l, r)
+    return
+  }
+  if (op == IR_QPART) {
+    if (irC(work, i) == 0u64) { xVmovGpr(code, st, true, false, a, d) }
+    else { vx3i(code, st, VX_PEXTRQ, a, 0u64, d, 1u64) }
+  } else if (kind == SK_EXTRACT) {
+    if (irFp(work, i)) {
+      if (w == 32u64) { vx3i(code, st, 0x3121u64, d, a, a, (lane << 6u64) | 14u64) }
+      else if (lane == 0u64) { vxMovV(code, st, d, a) }
+      else { vx3(code, st, VX_PUNPCKHQDQ, d, a, a) }
+    } else {
+      if (w >= 32u64 && lane == 0u64) { xVmovGpr(code, st, w == 64u64, false, a, d) }
+      else { vx3i(code, st, vxPextr(w), a, 0u64, d, lane) }
+      if (sub == 21u64 || sub == 24u64) { xMovsxR(code, st, false, w >> 3u64, d, d) }
+    }
+  } else if (kind == SK_REPLACE) {
+    if (irFp(work, y)) {
+      val b = irxReadF(code, work, st, y, 3u64)
+      if (w == 32u64) { vx3i(code, st, 0x3121u64, d, a, b, (lane & 3u64) << 4u64) }
+      else if (lane == 0u64) { vx3(code, st, VX_MOVSD_LD, d, a, b) }
+      else { vx3(code, st, VX_PUNPCKLQDQ, d, a, b) }
+    } else {
+      val b = irxReadG(code, work, st, y, XR_S0)
+      vx3i(code, st, vxPinsr(w), d, a, b, lane)
+    }
+  } else if (kind == SK_TEST) { irxQTest(code, st, d, a, sub, w) }
+  else if (kind == SK_SHIFT) { irxQShift(code, work, st, d, a, y, sub, w) }
+  else if (sub == VE_Q_XOR3 || sub == VE_Q_BCAX) {
+    val b = irxReadQ(code, work, st, y, 3u64)
+    val c = irxReadQ(code, work, st, irC(work, i), 4u64)
+    veX86Tern(code, st, sub, d, a, b, c)
+  } else {
+    val fold = op != IR_SIMD1 && irFused(work, y)
+    val b = if (op == IR_SIMD1 || fold) { a } else { irxReadQ(code, work, st, y, 3u64) }
+    if (kind == SK_SHUFFLE) {
+      val pc = irImmLo(work, i)
+      irxQShuffle(code, st, d, a, b, jInsnW1(vm, pc -% 2u64), jInsnW1(vm, pc -% 1u64))
+    } else if (sub == SIMD_SELECT2.toU64()) {
+      val c = irxReadG(code, work, st, irC(work, i), XR_S0)
+      xTestRR(code, st, false, c, c)
+      vxMask(code, st, XC_NE)
+      vx3i(code, st, 0x314Cu64, d, b, a, 0x10u64)
+    } else {
+      val c = if (op == IR_SIMD3) { irxReadQ(code, work, st, irC(work, i), 4u64) } else { a }
+      if (fold) {
+        val (addr, disp) = irxAddress(code, work, st, irA(work, y), irImmLo(work, y))
+        val idx = if (addr == IR_NONE) { VS_NOREG } else { addr }
+        vxMem(code, st, irxQMemOp(sub), if (op == IR_SIMD3) { 0u64 } else { d }, a, idx, disp)
+        if (op == IR_SIMD3) {
+          val pp = if (sub >= 0x107u64) { 0x1100u64 } else { 0x1000u64 }
+          if ((sub & 1u64) == 1u64) { vx3(code, st, pp | 0x58u64, d, 0u64, c) }
+          else { vx3(code, st, pp | 0x5Cu64, d, c, 0u64) }
+        }
+      } else if (sub == 0x112u64 || sub == 0x113u64) { vxDot(code, st, sub, d, a, b, c, d) }
+      else if (op == IR_SIMD1) { vxUnary(code, st, sub, d, a) }
+      else if (op == IR_SIMD2) { vxBinary(code, st, sub, d, a, b) }
+      else { vxTernary(code, st, sub, d, a, b, c) }
+      val width = irxQWidth(work, i)
+      if (width != 0u64) {
+        if (irxHasRange(work) && sub != 232u64 && sub != 244u64) {
+          irxRange(code, st, width == 64u64, false, 0u64, d, if (width == 64u64) { 18u64 } else { 19u64 }, d)
+        } else { vxCanon(code, st, d, width) }
+      }
+    }
+  }
+}
+
+const IRX_Q_CANON32: U64 = 0x204u64
+const IRX_Q_CANON64: U64 = 0x205u64
+
+@noabort(strict)
+inline fun irxQWidth(w: &Slice<U32>, i: U64): U64 {
+  val sub = irQSub(w, i)
+  if (sub == IRX_Q_CANON32) { 32u64 } else if (sub == IRX_Q_CANON64) { 64u64 }
+  else if (irImmLo(w, i) == 0u64) { vxFpOut(sub) } else { 0u64 }
+}
+
+@noabort(strict)
+private fun irxQExit(w: &mut Slice<U32>, ir: &mut IrState) {
+  var changed = false
+  for (i in 0u64 until IR_MAX_INSTS) {
+    if (i >= ir.nInsts) { break }
+    irSetScratch(w, i, IR_NONE)
+  }
+  for (b in 0u64 until IR_MAX_BLOCKS) {
+    if (b >= ir.nBlocks) { break }
+    var i = irFirst(w, b)
+    for (k in 0u64 until IR_MAX_INSTS) {
+      if (i == IR_NONE || ir.nInsts >= IR_MAX_INSTS) { break }
+      val op = irOp(w, i)
+      if (op == IR_QPART || (op == IR_SIMD1 && irQKind(w, i) == SK_EXTRACT)) {
+        val v = irA(w, i)
+        if (irQOp(irOp(w, v)) && irLoopDepth(w, irBlock(w, v)) > irLoopDepth(w, b)) {
+          val sub = irQSub(w, v)
+          val width = vxFpOut(sub)
+          if (width != 0u64 && sub != 232u64 && sub != 244u64) {
+            var r = irScratch(w, v)
+            if (r == IR_NONE || irBlock(w, r) != b) {
+              val fix = if (width == 32u64) { IRX_Q_CANON32 } else { IRX_Q_CANON64 }
+              r = irEmit(w, ir, b, IR_SIMD1, IR_TY_V128, IR_PURE, v, IR_NONE, IR_NONE, fix << 32u64)
+              irUnlinkInst(w, r)
+              irInsertBefore(w, b, i, r)
+              irSetScratch(w, v, r)
+            }
+            irSetA(w, i, r)
+            changed = true
+          }
+        }
+      }
+      i = irNext(w, i)
+    }
+  }
+  if (changed) { irCountUses(w, ir) }
+}
+
+@noabort(strict)
+private inline fun irxQDemand(w: &mut Slice<U32>, v: U64, n: U64): U64 {
+  if (v >= IR_MAX_INSTS || !irQ(w, v) || irScratch(w, v) != 0u64) { return n }
+  irSetScratch(w, v, 1u64)
+  if (irOp(w, v) == IR_PHI) {
+    irSetScratch(w, IR_MAX_INSTS +% n, v)
+    return n +% 1u64
+  }
+  n
+}
+
+@noabort(strict)
+fun irxQNormalize(w: &mut Slice<U32>, ir: &mut IrState) {
+  if (ir.hasLoops != 0u64) { irxQExit(w, ir) }
+  for (pass in 0u64 until 2u64) {
+    val width = if (pass == 0u64) { 32u64 } else { 64u64 }
+    var n = 0u64
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= ir.nInsts) { break }
+      irSetScratch(w, i, 0u64)
+    }
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= ir.nInsts) { break }
+      val op = irOp(w, i)
+      if ((irAFlags(w, i) & IRA_DEAD) == 0u64 && (irQOp(op) || op == IR_QPART)) {
+        val sub = irQSub(w, i)
+        val input = if (sub == IRX_Q_CANON32) { 32u64 } else if (sub == IRX_Q_CANON64) { 64u64 } else { vxFpIn(sub) }
+        if (input != width) {
+          n = irxQDemand(w, irA(w, i), n)
+          if (irHasB(op)) { n = irxQDemand(w, irB(w, i), n) }
+          if (irHasC(op)) { n = irxQDemand(w, irC(w, i), n) }
+        }
+      }
+    }
+    for (k in 0u64 until IR_MAX_INSTS) {
+      if (k >= n) { break }
+      val p = irScratch(w, IR_MAX_INSTS +% k)
+      for (j in 0u64 until IR_MAX_BLOCKS) {
+        if (j >= irC(w, p)) { break }
+        n = irxQDemand(w, irArg(w, irImmLo(w, p) +% j) & IR_NONE, n)
+      }
+    }
+    for (i in 0u64 until IR_MAX_INSTS) {
+      if (i >= ir.nInsts) { break }
+      if (irQOp(irOp(w, i)) && irScratch(w, i) == 0u64 && vxFpOut(irQSub(w, i)) == width) {
+        irSetImmLo(w, i, 1u64)
+      }
+    }
+  }
+}
+
+@noabort(strict)
+private fun irxQFlags(code: &mut Slice<U8>, st: &mut JitState, a: U64, sub: U64, w: U64): U64 {
+  if (sub == 83u64) {
+    vx3(code, st, VX_PTEST, a, 0u64, a)
+    return XC_NE
+  }
+  if (sub == 99u64 || sub == 131u64 || sub == 163u64 || sub == 195u64) {
+    vxZero(code, st, 0u64)
+    vx3(code, st, vxCmpEq(w), 0u64, 0u64, a)
+    vx3(code, st, VX_PTEST, 0u64, 0u64, 0u64)
+    return XC_E
+  }
+  XC_E
+}
+
+@noabort(strict)
+fun irxQBranch(code: &mut Slice<U8>, w: &Slice<U32>, st: &mut JitState, c: U64): U64 {
+  val a = irxReadQ(code, w, st, irA(w, c), 2u64)
+  val sub = irQSub(w, c)
+  irxQFlags(code, st, a, sub, simdShapeW(sub.truncU32()))
+}

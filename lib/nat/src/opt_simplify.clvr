@@ -1,0 +1,893 @@
+package nat
+
+// =============================================================================================
+// Algebraic simplification and strength reduction (incl. unsigned division by constants as a
+// multiply-high: Granlund & Montgomery, "Division by Invariant Integers using Multiplication",
+// PLDI 1994), and global value numbering over the dominator tree.
+// =============================================================================================
+
+partial fun isPow2(x: U64): Bool = x != 0u64 && (x & (x - 1u64)) == 0u64
+partial fun log2u(x: U64): U64 = 63u64 - clz(x)
+
+// q = floor((hi:lo) / d) for hi < d (128-by-64 long division, bit by bit); remainder in r
+partial fun div128(hi0: U64, lo0: U64, d: U64, r: &mut U64): U64 {
+  var hi = hi0
+  var lo = lo0
+  var q = 0u64
+  for (k in 0u64 until 64u64) {
+    val top = hi >> 63u64
+    hi = (hi << 1u64) | (lo >> 63u64)
+    lo = lo << 1u64
+    q = q << 1u64
+    if (top == 1u64 || hi >= d) {
+      hi = hi -% d
+      q = q | 1u64
+    }
+  }
+  r = hi
+  q
+}
+
+// the magic multiplier for x / d (w = 32 or 64, d >= 3 not a power of two):
+// returns m, sets sh (post-shift) and add (needs the (x - t) / 2 + t fixup)
+partial fun magicU(d: U64, w: U64, sh: &mut U64, add: &mut Bool): U64 {
+  val l = log2u(d) + 1u64           // 2^(l-1) < d < 2^l
+  // try the plain form: m = floor(2^(w+s) / d) + 1, s = l - 1 .. l
+  var s = l - 1u64
+  while (s <= l) {
+    var r = 0u64
+    var m = 0u64
+    var fits = true
+    if (w == 64u64) {
+      // 2^(64 + s) / d: (2^s : 0) / d, needs 2^s < d
+      if ((1u64 << s) >= d) { fits = false } else {
+        m = div128(1u64 << s, 0u64, d, r)
+        if (m == 0xFFFFFFFFFFFFFFFFu64) { fits = false } else { m = m + 1u64 }
+        // condition: m * d - 2^(64+s) <= 2^s, i.e. d - r <= 2^s (since m*d = 2^(64+s) - r + d)
+        if (fits && d - r > (1u64 << s)) { fits = false }
+      }
+    } else {
+      val num = 1u64 << (32u64 + s)
+      m = num / d + 1u64
+      r = num % d
+      if (m > 0xFFFFFFFFu64 || d - r > (1u64 << s)) { fits = false }
+    }
+    if (fits) {
+      sh = s
+      add = false
+      return m
+    }
+    s = s + 1u64
+  }
+  // the general form: m' = floor(2^w (2^l - d) / d) + 1; q = (t + ((x - t) >> 1)) >> (l - 1)
+  var r2 = 0u64
+  var mp = 0u64
+  if (w == 64u64) {
+    mp = div128((1u64 << l) -% d, 0u64, d, r2) +% 1u64
+  } else {
+    mp = ((((1u64 << l) - d) << 32u64) / d + 1u64) & 0xFFFFFFFFu64
+  }
+  sh = l - 1u64
+  add = true
+  mp
+}
+
+// a new instruction before `at` (same block)
+partial fun M.before(&mut this, at: U32, op: U8, ty: U8, a: U32, b: U32, imm: U64): U32 {
+  val i = this.mkInst(op, ty, a, b, NONE, imm, 0u32)
+  this.insertBefore(at, i)
+  i
+}
+
+partial fun M.isC(&this, v: U32): Bool = v != NONE && this.iOp[v.toU64()] == O_CONST
+partial fun M.cv(&this, v: U32): U64 = this.iImm[v.toU64()]
+
+// one pass over f; returns the number of rewrites
+partial fun M.simplify(&mut this, f: U32): U64 {
+  var n = 0u64
+  val bs = this.blocksOf(f)
+  val cons = this.isRtFn(f) || (this.fFlags[f.toU64()] & FF_MAYALIAS) != 0u64
+  var fw = this.fwdNew(f)
+  for (k in 0u64 until bs.len) {
+    // dead-store elimination for same-block stores to the exact same stack slot + constant offset
+    var stSlot = Buf<U64>()
+    var stOff = Buf<U64>()
+    var stInst = Buf<U32>()
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      val ii = i.toU64()
+      this.fwdOperands(fw, i)
+      val op = this.iOp[ii]
+      if (wmemBarrier(op)) {
+        stSlot.clear(); stOff.clear(); stInst.clear()
+      } else if (op == O_LOAD) {
+        // a load that may read a pending store keeps it. The decision of M.mayAlias between the
+        // load's address and a slot, made once per load: in `mayalias` and runtime functions,
+        // and for an address whose root is not a known object (or is a writable global), every
+        // slot; a slot root, that slot; a parameter / global / loaded pointer / allocation, none
+        val r = this.rootOf(this.iA[ii])
+        val ro = this.iOp[r.toU64()]
+        val known = ro == O_PARAM || ro == O_SLOTADDR || ro == O_LOAD || (ro == O_GADDR && !this.isMutGlobal(r)) ||
+          (ro == O_CALL && (this.fFlags[this.iImm[r.toU64()]] & FF_ALLOC) != 0u64)
+        if (cons || !known) {
+          stSlot.clear(); stOff.clear(); stInst.clear()
+        } else if (ro == O_SLOTADDR) {
+          val rsl = this.iImm[r.toU64()]
+          for (q in 0u64 until stSlot.len) { if (stSlot[q] == rsl) { stSlot[q] = 0xFFFFFFFFFFFFFFFFu64 } }
+        }
+      } else if (op == O_STORE) {
+        val adr = this.iB[ii]
+        val adri = adr.toU64()
+        var sl = 0xFFFFFFFFFFFFFFFFu64
+        var off = this.iImm[ii]
+        if (this.iOp[adri] == O_SLOTADDR) { sl = this.iImm[adri] }
+        else if (this.iOp[adri] == O_ADD && this.iOp[this.iA[adri].toU64()] == O_SLOTADDR && this.isC(this.iB[adri])) {
+          sl = this.iImm[this.iA[adri].toU64()]
+          off = off + this.cv(this.iB[adri])
+        }
+        if (sl != 0xFFFFFFFFFFFFFFFFu64) {
+          var found = 0xFFFFFFFFFFFFFFFFu64
+          for (q in 0u64 until stSlot.len) { if (stSlot[q] == sl && stOff[q] == off) { found = q } }
+          if (found != 0xFFFFFFFFFFFFFFFFu64) {
+            val prev = stInst[found]
+            if (this.iTy[this.iA[prev.toU64()].toU64()] == this.iTy[this.iA[ii].toU64()]) {
+              this.remove(prev)
+              n = n + 1u64
+            }
+            stInst[found] = i
+          } else {
+            stSlot.push(sl); stOff.push(off); stInst.push(i)
+          }
+        }
+      }
+      if (op == O_CBR && this.iB[ii] != this.iC[ii]) {
+        val cnd = this.iA[ii]
+        if (cnd != NONE && !this.isC(cnd) && this.iTy[cnd.toU64()] == T_I1) {
+          val curB = bs[k]
+          for (side in 0u64 until 2u64) {
+            val succ = if (side == 0u64) this.iB[ii] else this.iC[ii]
+            var p = this.bFirst[succ.toU64()]
+            var kc = NONE
+            while (p != NONE && this.iOp[p.toU64()] == O_PHI) {
+              val pl = this.iX[p.toU64()]
+              val plen = this.listLen(pl)
+              var hit = false
+              for (q in 0u64 until plen / 2u64) {
+                if (this.listAt(pl, 2u64 * q) == curB && this.listAt(pl, 2u64 * q + 1u64) == cnd) { hit = true }
+              }
+              if (hit) {
+                if (kc == NONE) { kc = this.before(i, O_CONST, T_I1, NONE, NONE, if (side == 0u64) 1u64 else 0u64) }
+                var items = Buf<U32>()
+                for (q in 0u64 until plen / 2u64) {
+                  val pb = this.listAt(pl, 2u64 * q)
+                  val pv = this.listAt(pl, 2u64 * q + 1u64)
+                  items.push(pb)
+                  items.push(if (pb == curB && pv == cnd) kc else pv)
+                }
+                val nl = this.newList(items)
+                this.iX[p.toU64()] = nl
+                n = n + 1u64
+              }
+              p = this.iNext[p.toU64()]
+            }
+          }
+        }
+      }
+      if (this.iOp[ii] == O_TRAPIF && this.isC(this.iA[ii]) && this.cv(this.iA[ii]) == 0u64) {
+        this.remove(i)
+        n = n + 1u64
+      } else {
+        val r = this.simplifyInst(f, i)
+        if (r != NONE) {
+          if (r != i) {
+            this.fwdSet(fw, i, r)
+            this.remove(i)
+          }
+          n = n + 1u64
+        }
+      }
+      i = nx
+    }
+  }
+  this.fwdFinish(f, fw)
+  this.regs[R_SR] = this.regs[R_SR] + n
+  n
+}
+
+// match a shifted byte load `zext(load i8 [addr]) << sh` (or unshifted if sh == 0); returns load inst, else NONE
+partial fun M.byteLoadShift(&this, v: U32, sh: U64): U32 {
+  var x = v
+  if (sh != 0u64) {
+    val xi = x.toU64()
+    if (this.iOp[xi] != O_SHL || !this.isC(this.iB[xi]) || this.cv(this.iB[xi]) != sh) { return NONE }
+    x = this.iA[xi]
+  }
+  val xi2 = x.toU64()
+  if (this.iOp[xi2] != O_ZEXT) { return NONE }
+  val ld = this.iA[xi2]
+  if (this.iOp[ld.toU64()] != O_LOAD || this.iTy[ld.toU64()] != T_I8) { return NONE }
+  ld
+}
+
+// decompose byte address `addr + imm` into (ptrBase, idxBase, constOff): handles base + (idx + c) or base + idx
+partial fun M.byteAddrParts(&this, ld: U32, outIdx: &mut U32, outOff: &mut U64): U32 {
+  val ldi = ld.toU64()
+  val ad = this.iA[ldi]
+  val adi = ad.toU64()
+  outOff = this.iImm[ldi]
+  outIdx = NONE
+  if (this.iOp[adi] == O_ADD && this.iTy[adi] == T_I64) {
+    val a = this.iA[adi]
+    val b = this.iB[adi]
+    if (this.isC(b)) {
+      outOff = outOff + this.cv(b)
+      return a
+    }
+    if (this.iOp[b.toU64()] == O_ADD && this.isC(this.iB[b.toU64()])) {
+      outIdx = this.iA[b.toU64()]
+      outOff = outOff + this.cv(this.iB[b.toU64()])
+      return a
+    }
+    outIdx = b
+    return a
+  }
+  ad
+}
+
+// the replacement value of i (NONE: unchanged; i itself: rewritten in place)
+partial fun M.simplifyInst(&mut this, f: U32, i: U32): U32 {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  val t = this.iTy[ii]
+  if (op == O_LOAD) {
+    val ad = this.iA[ii]
+    val adi = ad.toU64()
+    val sz = tySize(t)
+    if (ad != NONE && sz > 0u64 && this.iOp[adi] == O_ADD && this.iTy[adi] == T_I64 && this.isC(this.iB[adi])) {
+      val c1 = this.cv(this.iB[adi])
+      val c2 = this.iImm[ii]
+      if (c1 < 0x8000u64 && c2 < 0x8000u64) {
+        val tot = c1 + c2
+        if (tot < 0x8000u64 && (tot & (sz - 1u64)) == 0u64 && (tot / sz) < 4096u64) {
+          this.iA[ii] = this.iA[adi]
+          this.iImm[ii] = tot
+          return i
+        }
+      }
+    }
+    return NONE
+  }
+  if (op == O_STORE) {
+    val ad = this.iB[ii]
+    val adi = ad.toU64()
+    val sz = tySize(this.iTy[this.iA[ii].toU64()])
+    if (ad != NONE && sz > 0u64 && this.iOp[adi] == O_ADD && this.iTy[adi] == T_I64 && this.isC(this.iB[adi])) {
+      val c1 = this.cv(this.iB[adi])
+      val c2 = this.iImm[ii]
+      if (c1 < 0x8000u64 && c2 < 0x8000u64) {
+        val tot = c1 + c2
+        if (tot < 0x8000u64 && (tot & (sz - 1u64)) == 0u64 && (tot / sz) < 4096u64) {
+          this.iB[ii] = this.iA[adi]
+          this.iImm[ii] = tot
+          return i
+        }
+      }
+    }
+    return NONE
+  }
+  if (isVecTy(t) || isFltTy(t)) { return NONE }
+  var a = this.iA[ii]
+  var b = this.iB[ii]
+  val mk = tyMask(t)
+  // canonical: constants on the right of commutative operators and integer compares
+  if ((op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_UMULH) && this.isC(a) && !this.isC(b)) {
+    this.iA[ii] = b
+    this.iB[ii] = a
+    a = this.iA[ii]
+    b = this.iB[ii]
+  }
+  if (op == O_ICMP && this.isC(a) && !this.isC(b)) {
+    val cc = this.iImm[ii]
+    val sw = if (cc == CC_ULT) CC_UGT else if (cc == CC_UGT) CC_ULT else if (cc == CC_ULE) CC_UGE else if (cc == CC_UGE) CC_ULE
+      else if (cc == CC_SLT) CC_SGT else if (cc == CC_SGT) CC_SLT else if (cc == CC_SLE) CC_SGE else if (cc == CC_SGE) CC_SLE else cc
+    this.iA[ii] = b
+    this.iB[ii] = a
+    this.iImm[ii] = sw
+    a = this.iA[ii]
+    b = this.iB[ii]
+  }
+  val bc = this.isC(b)
+  // constants are masked by the operand type (for compares, not the i1 result type)
+  val omk = if (op == O_ICMP && a != NONE) tyMask(this.iTy[a.toU64()]) else mk
+  val bv = if (bc) this.cv(b) & omk else 0u64
+  if (op == O_ADD || op == O_SUB || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ROTL || op == O_ROTR) {
+    if (bc && bv == 0u64) { return a }
+  }
+  if (op == O_SUB && a == b) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if (op == O_XOR && a == b) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if ((op == O_AND || op == O_OR) && a == b) { return a }
+  if (op == O_AND && bc && bv == mk) { return a }
+  if (op == O_AND && bc && bv == 0u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+  if (op == O_OR && bc && bv == mk) { return b }
+  if (op == O_MUL && bc) {
+    if (bv == 0u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+    if (bv == 1u64) { return a }
+    if (isPow2(bv)) {
+      this.iOp[ii] = O_SHL
+      val __v101 = this.before(i, O_CONST, t, NONE, NONE, log2u(bv))
+      this.iB[ii] = __v101
+      return i
+    }
+  }
+  // (x + c1) + c2 -> x + (c1 + c2); (x - c1) + c2 likewise
+  if ((op == O_ADD || op == O_SUB) && bc && t == T_I64) {
+    val ai = a.toU64()
+    if ((this.iOp[ai] == O_ADD) && this.isC(this.iB[ai])) {
+      val c1 = this.cv(this.iB[ai])
+      val tot = if (op == O_ADD) c1 +% bv else c1 -% bv
+      this.iOp[ii] = O_ADD
+      this.iA[ii] = this.iA[ai]
+      val __v102 = this.before(i, O_CONST, t, NONE, NONE, tot)
+      this.iB[ii] = __v102
+      return i
+    }
+  }
+  if (op == O_UDIV && bc && bv != 0u64) {
+    if (bv == 1u64) { return a }
+    if (isPow2(bv)) {
+      this.iOp[ii] = O_LSHR
+      val __v103 = this.before(i, O_CONST, t, NONE, NONE, log2u(bv))
+      this.iB[ii] = __v103
+      return i
+    }
+    // d >= 2^(w-1): the quotient is 0 or 1 (and magicU would need 2^w)
+    if ((t == T_I64 || t == T_I32) && (bv >> (tyBits(t) - 1u64)) != 0u64) { return this.divTop(i, a, b, t) }
+    if (t == T_I64 || t == T_I32) { return this.magicDiv(i, a, bv, t) }
+  }
+  if (op == O_UREM && bc && bv != 0u64) {
+    if (bv == 1u64) { return this.before(i, O_CONST, t, NONE, NONE, 0u64) }
+    if (isPow2(bv)) {
+      this.iOp[ii] = O_AND
+      val __v104 = this.before(i, O_CONST, t, NONE, NONE, bv - 1u64)
+      this.iB[ii] = __v104
+      return i
+    }
+    if (t == T_I64 || t == T_I32) {
+      // x - (x / d) * d
+      val q = if ((bv >> (tyBits(t) - 1u64)) != 0u64) this.divTop(i, a, b, t) else this.magicDiv(i, a, bv, t)
+      val dc = this.before(i, O_CONST, t, NONE, NONE, bv)
+      val p = this.before(i, O_MUL, t, q, dc, 0u64)
+      return this.before(i, O_SUB, t, a, p, 0u64)
+    }
+  }
+  if (op == O_SELECT && this.iB[ii] == this.iC[ii]) { return this.iB[ii] }
+  if (op == O_SELECT && this.isC(a)) { return if (this.cv(a) != 0u64) this.iB[ii] else this.iC[ii] }
+  if (op == O_SELECT && this.iTy[a.toU64()] == T_I1 && this.isC(this.iB[ii]) && this.isC(this.iC[ii])) {
+    val tv = this.cv(this.iB[ii]) & mk
+    val fv = this.cv(this.iC[ii]) & mk
+    if (tv == 1u64 && fv == 0u64) {
+      return if (t == T_I1) a else this.before(i, O_ZEXT, t, a, NONE, 0u64)
+    }
+    if (tv == 0u64 && fv == 1u64) {
+      val k1 = this.before(i, O_CONST, T_I1, NONE, NONE, 1u64)
+      val inv = this.before(i, O_XOR, T_I1, a, k1, 0u64)
+      return if (t == T_I1) inv else this.before(i, O_ZEXT, t, inv, NONE, 0u64)
+    }
+  }
+  if ((op == O_ADC || op == O_ADCO) && this.isC(this.iC[ii]) && this.cv(this.iC[ii]) == 0u64) {
+    val amk = tyMask(this.iTy[a.toU64()])
+    if (this.isC(a) && (this.cv(a) & amk) == 0u64) {
+      return if (op == O_ADC) b else this.before(i, O_CONST, T_I1, NONE, NONE, 0u64)
+    }
+    if (this.isC(b) && (this.cv(b) & amk) == 0u64) {
+      return if (op == O_ADC) a else this.before(i, O_CONST, T_I1, NONE, NONE, 0u64)
+    }
+  }
+  if (op == O_ICMP && a == b) {
+    val cc = this.iImm[ii]
+    val r = cc == CC_EQ || cc == CC_ULE || cc == CC_UGE || cc == CC_SLE || cc == CC_SGE
+    return this.before(i, O_CONST, T_I1, NONE, NONE, if (r) 1u64 else 0u64)
+  }
+  if (op == O_ICMP && bc && this.iOp[a.toU64()] == O_ZEXT) {
+    val st = this.iTy[this.iA[a.toU64()].toU64()]
+    val dt = this.iTy[a.toU64()]
+    if (tyBits(st) < tyBits(dt)) {
+      val mx = tyMask(st)
+      val cc = this.iImm[ii]
+      if (cc == CC_UGE && bv > mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
+      if (cc == CC_ULT && bv > mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+      if (cc == CC_UGT && bv >= mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
+      if (cc == CC_ULE && bv >= mx) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+    }
+  }
+  if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_ULT) { return this.before(i, O_CONST, T_I1, NONE, NONE, 0u64) }
+  if (op == O_ICMP && bc && bv == 0u64 && this.iImm[ii] == CC_UGE) { return this.before(i, O_CONST, T_I1, NONE, NONE, 1u64) }
+  // invert icmp through xor(icmp, 1) or icmp(icmp/zext(i1), 0, eq/ne) so cbr fuses to b.cond / cbz
+  if (op == O_XOR && t == T_I1 && bc && bv == 1u64 && this.iOp[a.toU64()] == O_ICMP) {
+    val ic = this.iImm[a.toU64()]
+    val inv = if (ic == CC_EQ) CC_NE else if (ic == CC_NE) CC_EQ else if (ic == CC_ULT) CC_UGE else if (ic == CC_UGE) CC_ULT
+      else if (ic == CC_ULE) CC_UGT else if (ic == CC_UGT) CC_ULE else if (ic == CC_SLT) CC_SGE else if (ic == CC_SGE) CC_SLT
+      else if (ic == CC_SLE) CC_SGT else CC_SLE
+    return this.before(i, O_ICMP, T_I1, this.iA[a.toU64()], this.iB[a.toU64()], inv)
+  }
+  if (op == O_ICMP && bc && bv == 0u64 && (this.iImm[ii] == CC_EQ || this.iImm[ii] == CC_NE)) {
+    val aop = this.iOp[a.toU64()]
+    if (aop == O_ICMP) {
+      if (this.iImm[ii] == CC_NE) { return a }
+      val ic = this.iImm[a.toU64()]
+      val inv = if (ic == CC_EQ) CC_NE else if (ic == CC_NE) CC_EQ else if (ic == CC_ULT) CC_UGE else if (ic == CC_UGE) CC_ULT
+        else if (ic == CC_ULE) CC_UGT else if (ic == CC_UGT) CC_ULE else if (ic == CC_SLT) CC_SGE else if (ic == CC_SGE) CC_SLT
+        else if (ic == CC_SLE) CC_SGT else CC_SLE
+      return this.before(i, O_ICMP, T_I1, this.iA[a.toU64()], this.iB[a.toU64()], inv)
+    }
+    if (aop == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == T_I1) {
+      val x1 = this.iA[a.toU64()]
+      if (this.iImm[ii] == CC_NE) { return x1 }
+      val k1 = this.before(i, O_CONST, T_I1, NONE, NONE, 1u64)
+      return this.before(i, O_XOR, T_I1, x1, k1, 0u64)
+    }
+  }
+  if (op == O_TRUNC && this.iOp[a.toU64()] == O_ZEXT && this.iTy[this.iA[a.toU64()].toU64()] == t) { return this.iA[a.toU64()] }
+  if (op == O_ZEXT && this.iTy[a.toU64()] == t) { return a }
+  // 4-byte big-endian load fusion: (((b0 << 24) | (b1 << 16)) | (b2 << 8)) | b3 -> bswap32(load i32 [p0])
+  if (op == O_OR && t == T_I32 && this.iOp[a.toU64()] == O_OR && this.iOp[this.iA[a.toU64()].toU64()] == O_OR) {
+    val or1 = a.toU64()
+    val or0 = this.iA[or1].toU64()
+    val l0 = this.byteLoadShift(this.iA[or0], 24u64)
+    val l1 = this.byteLoadShift(this.iB[or0], 16u64)
+    val l2 = this.byteLoadShift(this.iB[or1], 8u64)
+    val l3 = this.byteLoadShift(b, 0u64)
+    val blk = this.iBlk[ii]
+    if (l0 != NONE && l1 != NONE && l2 != NONE && l3 != NONE &&
+        this.iBlk[l0.toU64()] == blk && this.iBlk[l1.toU64()] == blk && this.iBlk[l2.toU64()] == blk && this.iBlk[l3.toU64()] == blk) {
+      var x0 = NONE; var o0 = 0u64; val p0 = this.byteAddrParts(l0, x0, o0)
+      var x1 = NONE; var o1 = 0u64; val p1 = this.byteAddrParts(l1, x1, o1)
+      var x2 = NONE; var o2 = 0u64; val p2 = this.byteAddrParts(l2, x2, o2)
+      var x3 = NONE; var o3 = 0u64; val p3 = this.byteAddrParts(l3, x3, o3)
+      if (p0 == p1 && p0 == p2 && p0 == p3 && x0 == x1 && x0 == x2 && x0 == x3 &&
+          o1 == o0 + 1u64 && o2 == o0 + 2u64 && o3 == o0 + 3u64) {
+        // verify no store or call between the first of the four loads and i (the fused load
+        // reads memory at i)
+        var safe = true
+        var sc = this.bFirst[blk.toU64()]
+        while (sc != NONE && sc != l0 && sc != l1 && sc != l2 && sc != l3) { sc = this.iNext[sc.toU64()] }
+        while (sc != NONE && sc != i && safe) {
+          val sop = this.iOp[sc.toU64()]
+          if (sop == O_STORE || wmemBarrier(sop)) { safe = false }
+          sc = this.iNext[sc.toU64()]
+        }
+        if (safe) {
+          val wld = this.before(i, O_LOAD, T_I32, this.iA[l0.toU64()], NONE, this.iImm[l0.toU64()])
+          return this.before(i, O_BSWAP, T_I32, wld, NONE, 0u64)
+        }
+      }
+    }
+  }
+  // xor(xor(x, c1), c2)
+  if (op == O_XOR && bc && this.iOp[a.toU64()] == O_XOR && this.isC(this.iB[a.toU64()])) {
+    val c1 = this.cv(this.iB[a.toU64()])
+    this.iA[ii] = this.iA[a.toU64()]
+    val __v105 = this.before(i, O_CONST, t, NONE, NONE, (c1 ^ bv) & mk)
+    this.iB[ii] = __v105
+    return i
+  }
+  NONE
+}
+
+// x / d for a constant d >= 2^(w-1): zext(x >= d)
+partial fun M.divTop(&mut this, at: U32, x: U32, d: U32, t: U8): U32 {
+  val c = this.before(at, O_ICMP, T_I1, x, d, CC_UGE)
+  this.before(at, O_ZEXT, t, c, NONE, 0u64)
+}
+
+// x / d for a constant d: a multiply-high and shifts
+partial fun M.magicDiv(&mut this, at: U32, x: U32, d: U64, t: U8): U32 {
+  var sh = 0u64
+  var add = false
+  val w = tyBits(t)
+  val mg = magicU(d, w, sh, add)
+  if (t == T_I64) {
+    val mc = this.before(at, O_CONST, T_I64, NONE, NONE, mg)
+    val hi = this.before(at, O_UMULH, T_I64, x, mc, 0u64)
+    if (!add) {
+      if (sh == 0u64) { return hi }
+      val __h1 = this.before(at, O_CONST, T_I64, NONE, NONE, sh)
+      return this.before(at, O_LSHR, T_I64, hi, __h1, 0u64)
+    }
+    val df = this.before(at, O_SUB, T_I64, x, hi, 0u64)
+    val __h2 = this.before(at, O_CONST, T_I64, NONE, NONE, 1u64)
+    val h1 = this.before(at, O_LSHR, T_I64, df, __h2, 0u64)
+    val s = this.before(at, O_ADD, T_I64, h1, hi, 0u64)
+    if (sh == 0u64) { return s }
+    val __h3 = this.before(at, O_CONST, T_I64, NONE, NONE, sh)
+    return this.before(at, O_LSHR, T_I64, s, __h3, 0u64)
+  }
+  // 32-bit: in 64-bit arithmetic
+  val wx = this.before(at, O_ZEXT, T_I64, x, NONE, 0u64)
+  val mc = this.before(at, O_CONST, T_I64, NONE, NONE, mg)
+  val p = this.before(at, O_MUL, T_I64, wx, mc, 0u64)
+  if (!add) {
+    val __h4 = this.before(at, O_CONST, T_I64, NONE, NONE, 32u64 + sh)
+    val q = this.before(at, O_LSHR, T_I64, p, __h4, 0u64)
+    return this.before(at, O_TRUNC, T_I32, q, NONE, 0u64)
+  }
+  val __h5 = this.before(at, O_CONST, T_I64, NONE, NONE, 32u64)
+  val hi = this.before(at, O_LSHR, T_I64, p, __h5, 0u64)
+  val df = this.before(at, O_SUB, T_I64, wx, hi, 0u64)
+  val __h6 = this.before(at, O_CONST, T_I64, NONE, NONE, 1u64)
+  val h1 = this.before(at, O_LSHR, T_I64, df, __h6, 0u64)
+  val s = this.before(at, O_ADD, T_I64, h1, hi, 0u64)
+  val __h7 = this.before(at, O_CONST, T_I64, NONE, NONE, sh)
+  val q = this.before(at, O_LSHR, T_I64, s, __h7, 0u64)
+  this.before(at, O_TRUNC, T_I32, q, NONE, 0u64)
+}
+
+// ---- global value numbering over the dominator tree ----
+partial fun gvnHash(op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64): U64 {
+  var h = 0xcbf29ce484222325u64
+  h = (h ^ op.toU64()) *% 0x100000001b3u64
+  h = (h ^ ty.toU64()) *% 0x100000001b3u64
+  h = (h ^ a.toU64()) *% 0x100000001b3u64
+  h = (h ^ b.toU64()) *% 0x100000001b3u64
+  h = (h ^ c.toU64()) *% 0x100000001b3u64
+  h = (h ^ imm) *% 0x100000001b3u64
+  // finalize: the table takes the low bits, and a multiply only carries low bits upwards (a
+  // load's memory generation and block sit in high bits of imm), so fold the high bits down
+  h = h ^ (h >> 32u64)
+  h = h *% 0xd6e8feb86659fd93u64
+  h ^ (h >> 32u64)
+}
+
+partial fun isCommut(op: U8): Bool =
+  op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_UMULH || op == O_SMULH ||
+  op == O_FADD || op == O_FMUL || op == O_UMIN || op == O_UMAX
+
+// true when block b is the slow path of an inlined __rt_buf_cow: single predecessor par, and
+// its only memory/call effects are storing the decremented refcount at #24 and calling cloneFn
+partial fun M.isCowSlowBlk(&this, c: &Cfg, b: U32, par: U32, cloneFn: U32): Bool {
+  if (cloneFn == NONE) { return false }
+  val bl = this.lb(b.toU64())
+  if (c.pCnt[bl] != 1u32 || c.preds[c.pStart[bl].toU64()] != par) { return false }
+  var i = this.bFirst[b.toU64()]
+  while (i != NONE) {
+    val ii = i.toU64()
+    val op = this.iOp[ii]
+    if (op == O_STORE) {
+      val adr = this.iB[ii].toU64()
+      val isRc = this.iImm[ii] == 24u64 || (this.iImm[ii] == 0u64 && this.iOp[adr] == O_ADD && this.isC(this.iB[adr]) && this.cv(this.iB[adr]) == 24u64)
+      if (!isRc) { return false }
+    }
+    if (isAtomicOp(op) || (isCallOp(op) && !(op == O_CALL && this.iImm[ii] == cloneFn.toU64()))) { return false }
+    i = this.iNext[ii]
+  }
+  true
+}
+
+// if p is the buffer handle produced by an inlined __rt_buf_cow (phi [par: h, slow: clone(h, _)])
+// or a direct call to cowFn / cloneFn, return h; else NONE
+partial fun M.cowBase(&this, p: U32, par: U32, slow: U32, cowFn: U32, cloneFn: U32): U32 {
+  val pi = p.toU64()
+  val op = this.iOp[pi]
+  if (op == O_CALL && ((cowFn != NONE && this.iImm[pi] == cowFn.toU64()) || (cloneFn != NONE && this.iImm[pi] == cloneFn.toU64()))) {
+    val args = this.iX[pi]
+    if (this.listLen(args) >= 1u64) { return this.listAt(args, 0u64) }
+  }
+  if (op == O_PHI && slow != NONE && cloneFn != NONE) {
+    val l = this.iX[pi]
+    if (this.listLen(l) == 4u64) {
+      val b0 = this.listAt(l, 0u64); val v0 = this.listAt(l, 1u64)
+      val b1 = this.listAt(l, 2u64); val v1 = this.listAt(l, 3u64)
+      var h = NONE
+      var cl = NONE
+      if (b0 == par && b1 == slow) { h = v0; cl = v1 }
+      else if (b1 == par && b0 == slow) { h = v1; cl = v0 }
+      if (h != NONE && cl != NONE && this.iOp[cl.toU64()] == O_CALL && this.iImm[cl.toU64()] == cloneFn.toU64()) {
+        val args = this.iX[cl.toU64()]
+        if (this.listLen(args) >= 1u64 && this.listAt(args, 0u64) == h) { return h }
+      }
+    }
+  }
+  NONE
+}
+
+// true when every CFG path from immediate dominator `par` to `b` contains zero stores/calls
+partial fun M.memCleanFrom(&this, c: &Cfg, blkW: &Buf<U8>, par: U32, b: U32): Bool {
+  val bl = this.lb(b.toU64())
+  val pc = c.pCnt[bl].toU64()
+  if (pc == 0u64) { return false }
+  if (pc == 1u64 && c.preds[c.pStart[bl].toU64()] == par) { return true }
+  var vis = Buf<U32>()
+  var work = Buf<U32>()
+  val ps = c.pStart[bl].toU64()
+  for (q in 0u64 until pc) {
+    val p = c.preds[ps + q]
+    if (p != par && c.rpoIdx[this.lb(p.toU64())] != NONE) {
+      if (blkW[this.lb(p.toU64())] != 0u8) { return false }
+      vis.push(p)
+      work.push(p)
+    }
+  }
+  while (work.len > 0u64) {
+    if (vis.len > 24u64) { return false }
+    val x = work[work.len - 1u64]
+    work.pop()
+    val xl = this.lb(x.toU64())
+    val xps = c.pStart[xl].toU64()
+    for (q in 0u64 until c.pCnt[xl].toU64()) {
+      val p = c.preds[xps + q]
+      if (p != par && c.rpoIdx[this.lb(p.toU64())] != NONE) {
+        if (blkW[this.lb(p.toU64())] != 0u8) { return false }
+        var seen = false
+        for (k in 0u64 until vis.len) { if (vis[k] == p) { seen = true } }
+        if (!seen) {
+          vis.push(p)
+          work.push(p)
+        }
+      }
+    }
+  }
+  true
+}
+
+partial fun M.gvn(&mut this, f: U32): U64 {
+  var c = newCfg()
+  this.computeCfg(f, c)
+  val cowFn = this.findFn(b"__rt_buf_cow")
+  val cloneFn = this.findFn(b"__rt_buf_clone")
+  var blkW = Buf<U8>.zeros(this.nLocB(f))
+  val bsW = this.blocksOf(f)
+  for (k in 0u64 until bsW.len) {
+    val bk = bsW[k]
+    var j = this.bFirst[bk.toU64()]
+    while (j != NONE) {
+      val jo = this.iOp[j.toU64()]
+      if (jo == O_STORE || wmemBarrier(jo)) { blkW[this.lb(bk.toU64())] = 1u8; j = NONE }
+      else { j = this.iNext[j.toU64()] }
+    }
+  }
+  // open-addressing table: at least 4 slots per instruction of f (large functions stay O(n))
+  val ni = this.instCount(f)
+  var cap = 64u64
+  while (cap < 4u64 * ni && cap < (1u64 << 26u64)) { cap = cap * 2u64 }
+  var tab = Buf<U32>()
+  for (k in 0u64 until cap) { tab.push(NONE) }
+  var undo = Buf<U64>()   // slots filled (to clear on leaving a block)
+  var repl = Buf<U32>()
+  for (q in 0u64 until this.nLoc(f)) { repl.push(NONE) }
+  var removed = 0u64
+  var nextMemGen = 1u64
+  var stB = Buf<U32>()
+  var stMark = Buf<U64>()
+  var stPar = Buf<U32>()
+  var stGen = Buf<U64>()
+  stB.push(this.fEntry[f.toU64()])
+  stMark.push(0xFFFFFFFFFFFFFFFFu64)
+  stPar.push(NONE)
+  stGen.push(0u64)
+  while (stB.len > 0u64) {
+    val top = stB.len - 1u64
+    val b = stB[top]
+    if (stMark[top] != 0xFFFFFFFFFFFFFFFFu64) {
+      val mark = stMark[top]
+      while (undo.len > mark) {
+        tab[undo[undo.len - 1u64]] = NONE
+        undo.pop()
+      }
+      stB.pop()
+      stMark.pop()
+      stPar.pop()
+      stGen.pop()
+    } else {
+      stMark[top] = undo.len
+      val bi = b.toU64()
+      val par = stPar[top]
+      // Preserve memory generation across a direct single-predecessor edge `par -> b` (no other
+      // path can enter b, so dominating loads from par's tail remain valid in b until a store/call).
+      // Also recognize the 2-pred join of an inlined __rt_buf_cow diamond: buffer lengths (#8) from
+      // par's tail survive intact until the first store/call in b.
+      var memGen = 0u64
+      var cowSlow = NONE
+      var cowGen = 0u64
+      if (par != NONE && this.memCleanFrom(c, blkW, par, b)) {
+        memGen = stGen[top]
+      } else {
+        nextMemGen = nextMemGen + 1u64
+        memGen = nextMemGen
+        if (par != NONE && c.pCnt[this.lb(bi)] == 2u32) {
+          val p0 = c.preds[c.pStart[this.lb(bi)].toU64()]
+          val p1 = c.preds[c.pStart[this.lb(bi)].toU64() + 1u64]
+          if (p0 == par && this.isCowSlowBlk(c, p1, par, cloneFn)) { cowSlow = p1; cowGen = stGen[top] }
+          else if (p1 == par && this.isCowSlowBlk(c, p0, par, cloneFn)) { cowSlow = p0; cowGen = stGen[top] }
+        }
+      }
+      var i = this.bFirst[bi]
+      while (i != NONE) {
+        val nx = this.iNext[i.toU64()]
+        val ii = i.toU64()
+        // operands through replacements
+        val ops = this.operands(i)
+        for (k in 0u64 until ops.len) {
+          val o = ops[k]
+          if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != NONE) {
+            val r = repl[this.li(o.toU64())]
+            this.replaceIn(i, o, r)
+          }
+        }
+        val op = this.iOp[ii]
+        if (op == O_STORE) {
+          nextMemGen = nextMemGen + 1u64
+          memGen = nextMemGen
+          cowSlow = NONE
+          cowGen = 0u64
+          // store-to-load forwarding: record the stored value under the new memGen
+          val sval = this.iA[ii]
+          val sty = this.iTy[sval.toU64()]
+          val simm = this.iImm[ii] ^ (memGen << 32u64)
+          val sh = gvnHash(O_LOAD, sty, this.iB[ii], NONE, NONE, simm)
+          var sslot = sh & (cap - 1u64)
+          var sprobes = 0u64
+          while (tab[sslot] != NONE && sprobes < cap) {
+            sslot = (sslot + 1u64) & (cap - 1u64)
+            sprobes = sprobes + 1u64
+          }
+          if (sprobes < cap) {
+            tab[sslot] = i
+            undo.push(sslot)
+            this.setLoadGen(ii, memGen)
+          }
+        } else if (wmemBarrier(op)) {
+          val keepCow = op == O_CALL && ((cowFn != NONE && this.iImm[ii] == cowFn.toU64()) || (cloneFn != NONE && this.iImm[ii] == cloneFn.toU64()))
+          if (keepCow && cowGen == 0u64) { cowGen = memGen }
+          else if (!keepCow) { cowSlow = NONE; cowGen = 0u64 }
+          nextMemGen = nextMemGen + 1u64
+          memGen = nextMemGen
+        }
+        val isLoad = op == O_LOAD
+        val isTrap = op == O_TRAPIF
+        if ((this.isPure(i) && op != O_SLOTADDR) || isLoad || isTrap) {
+          var a = this.iA[ii]
+          var bb = this.iB[ii]
+          if (isCommut(op) && bb != NONE && a > bb) {
+            val tmp = a
+            a = bb
+            bb = tmp
+          }
+          // post-COW buffer length (#8) equals pre-COW buffer length from cowGen
+          var found = NONE
+          if (isLoad && this.iTy[ii] == T_I64 && this.iImm[ii] == 8u64 && cowGen != 0u64) {
+            val cb = this.cowBase(a, par, cowSlow, cowFn, cloneFn)
+            if (cb != NONE) {
+              val cimm = 8u64 ^ (cowGen << 32u64)
+              val ch = gvnHash(O_LOAD, T_I64, cb, NONE, NONE, cimm)
+              var cslot = ch & (cap - 1u64)
+              var cprobes = 0u64
+              while (tab[cslot] != NONE && cprobes < cap && found == NONE) {
+                val e = tab[cslot]
+                val ei = e.toU64()
+                if (this.iBlk[ei] != NONE && this.loadGen(ei) == cowGen && this.iImm[ei] == 8u64) {
+                  if (this.iOp[ei] == O_LOAD && this.iTy[ei] == T_I64 && this.iA[ei] == cb) { found = e }
+                  else if (this.iOp[ei] == O_STORE && this.iTy[this.iA[ei].toU64()] == T_I64 && this.iB[ei] == cb) { found = this.iA[ei] }
+                }
+                cslot = (cslot + 1u64) & (cap - 1u64)
+                cprobes = cprobes + 1u64
+              }
+            }
+          }
+          // loads are numbered by their memory generation (valid across single-pred CFG edges)
+          val imm = if (isLoad) (this.iImm[ii] ^ (memGen << 32u64)) else this.iImm[ii]
+          val h = gvnHash(op, this.iTy[ii], a, bb, this.iC[ii], imm)
+          var slot = h & (cap - 1u64)
+          var probes = 0u64
+          while (found == NONE && tab[slot] != NONE && probes < cap) {
+            val e = tab[slot]
+            val ei = e.toU64()
+            if (isLoad && this.iOp[ei] == O_STORE) {
+              if (this.iBlk[ei] != NONE && this.loadGen(ei) == memGen && this.iImm[ei] == this.iImm[ii] &&
+                  this.iB[ei] == a && this.iTy[this.iA[ei].toU64()] == this.iTy[ii]) {
+                found = this.iA[ei]
+              }
+            } else {
+              var ea = this.iA[ei]
+              var eb = this.iB[ei]
+              if (isCommut(this.iOp[ei]) && eb != NONE && ea > eb) {
+                val tmp = ea
+                ea = eb
+                eb = tmp
+              }
+              if (this.iOp[ei] == op && this.iTy[ei] == this.iTy[ii] && ea == a && eb == bb && this.iC[ei] == this.iC[ii] &&
+                  this.iImm[ei] == this.iImm[ii] && this.iBlk[ei] != NONE && (!isLoad || this.loadGen(ei) == memGen)) {
+                found = e
+              }
+            }
+            if (found != NONE) { probes = cap } else {
+              slot = (slot + 1u64) & (cap - 1u64)
+              probes = probes + 1u64
+            }
+          }
+          if (found != NONE) {
+            if (!isTrap) { repl[this.li(ii)] = found }
+            this.remove(i)
+            removed = removed + 1u64
+          } else if (probes < cap) {
+            tab[slot] = i
+            undo.push(slot)
+            if (isLoad) { this.setLoadGen(ii, memGen) }
+          }
+        }
+        i = nx
+      }
+      var kk = c.kidCnt[this.lb(bi)].toU64()
+      while (kk > 0u64) {
+        kk = kk - 1u64
+        stB.push(c.kids[(c.kidStart[this.lb(bi)] + kk.truncU32()).toU64()])
+        stMark.push(0xFFFFFFFFFFFFFFFFu64)
+        stPar.push(b)
+        stGen.push(memGen)
+      }
+    }
+  }
+  // phi operands (in other blocks) through replacements
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ops = this.operands(i)
+      for (q in 0u64 until ops.len) {
+        var o = ops[q]
+        if (o != NONE && this.li(o.toU64()) < repl.len && repl[this.li(o.toU64())] != NONE) {
+          var r = repl[this.li(o.toU64())]
+          while (this.li(r.toU64()) < repl.len && repl[this.li(r.toU64())] != NONE) { r = repl[this.li(r.toU64())] }
+          this.replaceIn(i, o, r)
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  this.regs[R_GVN] = this.regs[R_GVN] + removed
+  removed
+}
+
+// the memory generation a load was numbered in (kept in its iX field, unused by loads)
+partial fun M.loadGen(&this, i: U64): U64 = this.iX[i].toU64()
+partial fun M.setLoadGen(&mut this, i: U64, g: U64) { this.iX[i] = g.truncU32() }
+
+// Flow carries IEEE values as raw bits. Preserve the access point and width,
+// but use FP registers end to end for loads used only by a reinterpretation.
+// This exposes ordinary homogeneous FP loops to vectorizeLoops.
+partial fun M.foldFloatBits(&mut this, f: U32) {
+  val bs = this.blocksOf(f)
+  val uses = this.useCounts(f)
+  var fw = this.fwdNew(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val j = i.toU64()
+      val nx = this.iNext[j]
+      val original = this.iA[j]
+      this.fwdOperands(fw, i)
+      val op = this.iOp[j]
+      if (op == O_BITCAST || op == O_STORE) {
+        val a = this.iA[j].toU64()
+        val t = this.iTy[j]
+        if (this.iOp[a] == O_BITCAST) {
+          val src = this.iA[a]
+          val st = this.iTy[src.toU64()]
+          if (op == O_BITCAST && st == t && tyBits(t) == tyBits(this.iTy[a])) {
+            this.fwdSet(fw, i, src)
+            this.remove(i)
+          } else if (op == O_STORE && (st == T_F32 || st == T_F64) && tyBits(st) == tyBits(this.iTy[a])) {
+            this.iA[j] = src
+          }
+        } else if (op == O_BITCAST && this.iA[j] == original && this.iOp[a] == O_LOAD && uses[this.li(a)] == 1u32 &&
+                   ((t == T_F32 && this.iTy[a] == T_I32) || (t == T_F64 && this.iTy[a] == T_I64))) {
+          this.iTy[a] = t
+          this.fwdSet(fw, i, this.iA[j])
+          this.remove(i)
+        }
+      }
+      i = nx
+    }
+  }
+  this.fwdFinish(f, fw)
+}

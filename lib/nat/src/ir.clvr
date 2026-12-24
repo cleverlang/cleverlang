@@ -1,0 +1,968 @@
+package nat
+
+// =============================================================================================
+// NatIR: a typed SSA intermediate representation (see docs/NATIR.md).
+//
+// The whole module lives in one record of flat arenas (structure of arrays, indexed by U32
+// ids), like cleverc's Ctx:
+//   instructions  iOp/iTy/iA/iB/iC/iImm/iX, chained per block by iPrev/iNext; an instruction id
+//                 is also the SSA value it defines.
+//   blocks        bFirst/bLast (instruction chain), bFn, bNext (layout chain of the function),
+//                 bDead.
+//   functions     fName (symbol), fRet, fNPar, fPar (list of param types), fEntry/fLastBlk,
+//                 fVar0/fNVar (pre-SSA variables), fExport, fInline (cost), fFlags.
+//   lists         `lst`: a list is a length followed by its items (phi incoming pairs, call
+//                 arguments, parameter types).
+//   variables     vTy: pre-SSA mutable locals, read with VGET / written with VSET until mem2reg.
+//   globals       gOff/gLen/gAlign into `gData` (read-only data, e.g. tables).
+//   stack slots   sFn/sSize/sAlign (fixed-size local arrays).
+// Scalars that change during a pass live in `regs`.
+// =============================================================================================
+
+// ---- types ----
+const T_VOID: U8 = 0u8
+const T_I1: U8 = 1u8
+const T_I8: U8 = 2u8
+const T_I16: U8 = 3u8
+const T_I32: U8 = 4u8
+const T_I64: U8 = 5u8
+const T_F32: U8 = 6u8
+const T_F64: U8 = 7u8
+const T_V8X16: U8 = 8u8
+const T_V16X8: U8 = 9u8
+const T_V32X4: U8 = 10u8
+const T_V64X2: U8 = 11u8
+const T_VF32X4: U8 = 12u8
+const T_VF64X2: U8 = 13u8
+
+// ---- opcodes ----
+const O_NOP: U8 = 0u8
+const O_CONST: U8 = 1u8      // imm (floats: the IEEE bits)
+const O_PARAM: U8 = 2u8      // imm = index
+const O_ADD: U8 = 3u8
+const O_SUB: U8 = 4u8
+const O_MUL: U8 = 5u8
+const O_UDIV: U8 = 6u8
+const O_SDIV: U8 = 7u8
+const O_UREM: U8 = 8u8
+const O_SREM: U8 = 9u8
+const O_AND: U8 = 10u8
+const O_OR: U8 = 11u8
+const O_XOR: U8 = 12u8
+const O_SHL: U8 = 13u8
+const O_LSHR: U8 = 14u8
+const O_ASHR: U8 = 15u8
+const O_ROTR: U8 = 16u8
+const O_ROTL: U8 = 17u8
+const O_UMULH: U8 = 18u8
+const O_SMULH: U8 = 19u8
+const O_ICMP: U8 = 20u8      // imm = condition code (CC_*)
+const O_FCMP: U8 = 21u8
+const O_SELECT: U8 = 22u8    // a ? b : c
+const O_ZEXT: U8 = 23u8
+const O_SEXT: U8 = 24u8
+const O_TRUNC: U8 = 25u8
+const O_FPEXT: U8 = 26u8
+const O_FPTRUNC: U8 = 27u8
+const O_UITOFP: U8 = 28u8
+const O_SITOFP: U8 = 29u8
+const O_FPTOUI: U8 = 30u8
+const O_FPTOSI: U8 = 31u8
+const O_BITCAST: U8 = 32u8
+const O_FADD: U8 = 33u8
+const O_FSUB: U8 = 34u8
+const O_FMUL: U8 = 35u8
+const O_FDIV: U8 = 36u8
+const O_FNEG: U8 = 37u8
+const O_FSQRT: U8 = 38u8
+const O_FMA: U8 = 39u8       // a * b + c, one rounding
+const O_FMIN: U8 = 40u8
+const O_FMAX: U8 = 41u8
+const O_FABS: U8 = 42u8
+const O_LOAD: U8 = 43u8      // a = address, imm = byte offset
+const O_STORE: U8 = 44u8     // a = value, b = address, imm = byte offset
+const O_GADDR: U8 = 45u8     // imm = global
+const O_SLOTADDR: U8 = 46u8  // imm = stack slot
+const O_VGET: U8 = 47u8      // imm = variable (pre-SSA)
+const O_VSET: U8 = 48u8      // a = value, imm = variable (pre-SSA)
+const O_CALL: U8 = 49u8      // imm = function, x = arguments
+const O_SYSCALL: U8 = 50u8   // imm = number, x = arguments
+const O_BR: U8 = 51u8        // b = target block
+const O_CBR: U8 = 52u8       // a = condition, b = then block, c = else block
+const O_RET: U8 = 53u8       // a = value or NONE, b = second result or NONE
+const O_TRAP: U8 = 54u8      // imm = trap code (terminator)
+const O_TRAPIF: U8 = 55u8    // a = condition, imm = trap code
+const O_PHI: U8 = 56u8       // x = pairs (block, value)
+const O_ADC: U8 = 57u8       // a + b + c (c in {0,1}), low word
+const O_ADCO: U8 = 58u8      // carry out of a + b + c
+const O_SBC: U8 = 59u8       // a - b - c, low word
+const O_SBCO: U8 = 60u8      // borrow out of a - b - c
+const O_CLZ: U8 = 61u8
+const O_CTZ: U8 = 62u8
+const O_POPCNT: U8 = 63u8
+const O_BSWAP: U8 = 64u8
+const O_SPLAT: U8 = 65u8     // vector of a in every lane
+const O_REDADD: U8 = 66u8    // horizontal sum of vector a (wrapping), scalar type
+const O_EXTRACT: U8 = 67u8   // lane imm of vector a
+const O_COPY: U8 = 68u8      // a (identity; removed by copy propagation)
+const O_UMIN: U8 = 69u8
+const O_UMAX: U8 = 70u8
+const O_REDXOR: U8 = 71u8    // horizontal xor
+const O_INSERT: U8 = 72u8    // vector a with lane imm := b
+const O_RES2: U8 = 73u8      // the second result register of call a
+const O_VCMPEQ: U8 = 74u8    // vector lane-wise equality (all-1s or 0 per lane)
+const O_FADDR: U8 = 75u8     // imm = function: its address (i64)
+const O_CALLI: U8 = 76u8     // a = function address, x = arguments (indirect call)
+const O_VCMGT: U8 = 77u8     // vector lane-wise signed a > b (all-1s or 0 per lane)
+const O_VCMHI: U8 = 78u8     // vector lane-wise unsigned a > b
+const O_VBSL: U8 = 79u8      // bitwise select: (a & b) | (~a & c)
+const O_VTBL1: U8 = 80u8     // v16i8 table lookup: lane k = a[b[k]] (0 when b[k] >= 16)
+const O_VBITMASK: U8 = 81u8  // i64: bit k = the high bit of lane k of vector a
+const O_FENCE: U8 = 82u8     // full seq_cst memory barrier (void)
+const O_ATADD: U8 = 83u8     // atomic fetch-add: a = addr, b = val -> old
+const O_ATSUB: U8 = 84u8     // atomic fetch-sub: a = addr, b = val -> old
+const O_ATAND: U8 = 85u8     // atomic fetch-and: a = addr, b = val -> old
+const O_ATOR: U8 = 86u8      // atomic fetch-or:  a = addr, b = val -> old
+const O_ATXOR: U8 = 87u8     // atomic fetch-xor: a = addr, b = val -> old
+const O_ATXCHG: U8 = 88u8    // atomic exchange:  a = addr, b = val -> old
+const O_ATCAS: U8 = 89u8     // atomic cmpxchg:   a = addr, b = expected, c = desired -> old
+const O_ATLD: U8 = 90u8      // atomic load (seq_cst):  a = addr -> value
+const O_ATST: U8 = 91u8      // atomic store (seq_cst): a = addr, b = val (void)
+const O_COUNT: U8 = 92u8
+
+// ---- condition codes ----
+const CC_EQ: U64 = 0u64
+const CC_NE: U64 = 1u64
+const CC_ULT: U64 = 2u64
+const CC_ULE: U64 = 3u64
+const CC_UGT: U64 = 4u64
+const CC_UGE: U64 = 5u64
+const CC_SLT: U64 = 6u64
+const CC_SLE: U64 = 7u64
+const CC_SGT: U64 = 8u64
+const CC_SGE: U64 = 9u64
+
+// ---- trap codes ----
+const TR_OVERFLOW: U64 = 1u64
+const TR_DIV: U64 = 2u64
+const TR_SHIFT: U64 = 3u64
+const TR_BOUNDS: U64 = 4u64
+const TR_UNREACH: U64 = 5u64
+const TR_UNWRAP: U64 = 6u64
+const TR_CONV: U64 = 7u64
+const TR_REQUIRES: U64 = 8u64
+const TR_MEASURE: U64 = 9u64
+
+// ---- function flags ----
+const FF_PURE: U64 = 1u64      // no stores, no syscalls, no traps
+const FF_NOINLINE: U64 = 2u64
+const FF_HASLOOP: U64 = 4u64
+const FF_ALLOC: U64 = 8u64       // returns a fresh object (noalias result)
+const FF_MAYALIAS: U64 = 16u64   // conservative alias model (pointers may alias anything)
+const FF_EXPORT: U64 = 32u64     // externally visible (kept even when unused)
+const FF_PRESERVE: U64 = 64u64   // cold arm64 helper (<= 3 int args): preserves x3..x15 and v0..v31
+const FF_NOVEC: U64 = 128u64     // function and transitive callees touch no float/vector registers
+
+// registers (scalars of the module)
+const R_NERR: U64 = 0u64
+const R_VECTORIZED: U64 = 1u64   // loops vectorized (statistics)
+const R_SLP: U64 = 2u64
+const R_INLINED: U64 = 3u64
+const R_CARRY: U64 = 4u64        // carry chains fused
+const R_TARGET: U64 = 5u64       // 0 Darwin ARM64, 1 Linux x86-64, 2 Linux ARM64
+const R_OPT: U64 = 6u64          // optimization level 0/1/2
+const R_LICM: U64 = 7u64
+const R_GVN: U64 = 8u64
+const R_SCCP: U64 = 9u64
+const R_SR: U64 = 10u64
+const R_DCE: U64 = 11u64
+const R_BCE: U64 = 12u64
+const R_AVX2: U64 = 13u64
+const R_PASSMASK: U64 = 14u64   // optimizer passes enabled (bits; debugging)
+const R_LONGBR: U64 = 15u64     // force long conditional branches (testing branch relaxation)
+const R_FORCELS: U64 = 16u64    // allocate every function with the linear scan (testing)
+const R_LSVREGS: U64 = 17u64    // linear scan above this many virtual registers (0: LS_VREGS)
+const R_VERIFY: U64 = 18u64     // verify SSA IR invariants after each pass (--verify)
+const R_POOLED: U64 = 19u64
+const R_FORWARDED: U64 = 20u64
+const R_REASSOC: U64 = 21u64
+const R_COUNT: U64 = 24u64
+
+data M(
+  val regs: Buf<U64>,
+  val iOp: Buf<U8>,
+  val iTy: Buf<U8>,
+  val iA: Buf<U32>,
+  val iB: Buf<U32>,
+  val iC: Buf<U32>,
+  val iImm: Buf<U64>,
+  val iX: Buf<U32>,
+  val iBlk: Buf<U32>,
+  val iPrev: Buf<U32>,
+  val iNext: Buf<U32>,
+  val bFirst: Buf<U32>,
+  val bLast: Buf<U32>,
+  val bFn: Buf<U32>,
+  val bNext: Buf<U32>,
+  val bDead: Buf<U8>,
+  val bLoopHint: Buf<U32>,
+  val fName: Buf<U32>,
+  val fRet: Buf<U8>,
+  val fRet2: Buf<U8>,
+  val fNPar: Buf<U32>,
+  val fPar: Buf<U32>,
+  val fEntry: Buf<U32>,
+  val fLastBlk: Buf<U32>,
+  val fExport: Buf<U8>,
+  val fFlags: Buf<U64>,
+  val fCost: Buf<U32>,
+  val fDefined: Buf<U8>,
+  val vTy: Buf<U8>,
+  val vFn: Buf<U32>,
+  val lst: Buf<U32>,
+  val gData: Bytes,
+  val gOff: Buf<U64>,
+  val gLen: Buf<U64>,
+  val gAlign: Buf<U64>,
+  val gMut: Buf<U8>,
+  val sFn: Buf<U32>,
+  val sSize: Buf<U64>,
+  val sAlign: Buf<U64>,
+  val symPool: Bytes,
+  val symOff: Buf<U32>,
+  val symLen: Buf<U32>,
+  val errs: Bytes,
+  val log: Bytes,
+  // per-function local numbers (passes size their per-instruction / per-block arrays by the
+  // function, not by the module): instruction i of function iLocF[i] is number iLoc[i] there,
+  // block b is number bLoc[b] of its function; fNI / fNB count the numbers handed out. A
+  // number is given when an instruction first enters a block of a function and is never
+  // reused, so an instruction created during a pass is numbered after every older one
+  val iLoc: Buf<U32>,
+  val iLocF: Buf<U32>,
+  val bLoc: Buf<U32>,
+  val fNI: Buf<U32>,
+  val fNB: Buf<U32>,
+  // the stack slots of each function, in creation order: a chain fSlot0 -> sNext -> .. ->
+  // fSlotN; sLoc[s] = the slot's number within its function (fNS: how many)
+  val sLoc: Buf<U32>,
+  val sNext: Buf<U32>,
+  val fSlot0: Buf<U32>,
+  val fSlotN: Buf<U32>,
+  val fNS: Buf<U32>,
+  // per-parameter borrow facts (NatIR `@param_ro` / `@param_noalias`, bit k = parameter k;
+  // parameters 64 and up have none): fParRO - a pointer the function never writes through;
+  // fParNA - a pointer whose memory no other pointer of the call reaches (writes through it, if
+  // any, are its own). Both: nothing writes that memory during the call. fExt[f]: a list of
+  // `@param_extent` quadruples (param, count kind 0 const / 1 param, count, stride), 0: none
+  val fParRO: Buf<U64>,
+  val fParNA: Buf<U64>,
+  val fExt: Buf<U32>,
+  // `@load_bound`: an exclusive unsigned upper bound of an integer load's value, packed with the
+  // load's type (bound | type << 56) so a load retyped in place drops it; 0: unknown
+  val iBound: Buf<U64>
+)
+
+partial fun newM(): M {
+  var regs = Buf<U64>()
+  for (i in 0u64 until R_COUNT) { regs.push(0u64) }
+  var m = M(regs, Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
+    Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
+    Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes(), Buf<U64>(),
+    Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U32>(), Buf<U32>(),
+    Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>())
+  m.lst.push(0u32)   // list 0 is the empty list
+  m
+}
+
+// ---- type helpers ----
+@noabort(strict)
+fun isVecTy(t: U8): Bool = t >= T_V8X16 && t <= T_VF64X2
+
+@noabort(strict)
+fun isFltTy(t: U8): Bool = t == T_F32 || t == T_F64 || t == T_VF32X4 || t == T_VF64X2
+
+@noabort(strict)
+fun isIntTy(t: U8): Bool = t >= T_I1 && t <= T_I64
+
+// bits of a scalar type (vectors: 128)
+@noabort(strict)
+fun tyBits(t: U8): U64 =
+  if (t == T_I1) 1u64 else if (t == T_I8) 8u64 else if (t == T_I16) 16u64 else if (t == T_I32) 32u64
+  else if (t == T_I64) 64u64 else if (t == T_F32) 32u64 else if (t == T_F64) 64u64
+  else if (isVecTy(t)) 128u64 else 0u64
+
+// bytes in memory
+@noabort(strict)
+fun tySize(t: U8): U64 = if (t == T_I1) 1u64 else tyBits(t) / 8u64
+
+// lane type and lane count of a vector type
+@noabort(strict)
+fun laneTy(t: U8): U8 =
+  if (t == T_V8X16) T_I8 else if (t == T_V16X8) T_I16 else if (t == T_V32X4) T_I32
+  else if (t == T_V64X2) T_I64 else if (t == T_VF32X4) T_F32 else if (t == T_VF64X2) T_F64 else t
+
+@noabort(strict)
+fun laneCount(t: U8): U64 =
+  if (t == T_V8X16) 16u64 else if (t == T_V16X8) 8u64 else if (t == T_V32X4 || t == T_VF32X4) 4u64
+  else if (t == T_V64X2 || t == T_VF64X2) 2u64 else 1u64
+
+// the 128-bit vector type of a scalar lane type, or T_VOID
+@noabort(strict)
+fun vecOf(t: U8): U8 =
+  if (t == T_I8) T_V8X16 else if (t == T_I16) T_V16X8 else if (t == T_I32) T_V32X4
+  else if (t == T_I64) T_V64X2 else if (t == T_F32) T_VF32X4 else if (t == T_F64) T_VF64X2 else T_VOID
+
+// mask of a scalar integer type's bits
+@noabort(strict)
+fun tyMask(t: U8): U64 =
+  if (t == T_I1) 1u64 else if (t == T_I8) 0xFFu64 else if (t == T_I16) 0xFFFFu64
+  else if (t == T_I32) 0xFFFFFFFFu64 else 0xFFFFFFFFFFFFFFFFu64
+
+// ---- symbols ----
+partial fun M.sym(&mut this, s: &Bytes): U32 {
+  for (i in 0u64 until this.symOff.len) {
+    if (this.symLen[i].toU64() == s.len) {
+      val off = this.symOff[i].toU64()
+      var same = true
+      var k = 0u64
+      while (same && k < s.len) {
+        if (this.symPool[off + k] != s[k]) { same = false }
+        k = k + 1u64
+      }
+      if (same) { return i.truncU32() }
+    }
+  }
+  this.symOff.push(this.symPool.len.truncU32())
+  this.symLen.push(s.len.truncU32())
+  this.symPool.append(s)
+  (this.symOff.len - 1u64).truncU32()
+}
+
+partial fun M.symBytes(&this, s: U32): Bytes {
+  sliceBytes(this.symPool, this.symOff[s.toU64()].toU64(), this.symLen[s.toU64()].toU64())
+}
+
+partial fun M.appendSym(&this, out: &mut Buf<U8>, s: U32) {
+  val off = this.symOff[s.toU64()].toU64()
+  for (k in 0u64 until this.symLen[s.toU64()].toU64()) { out.push(this.symPool[off + k]) }
+}
+
+// ---- lists ----
+partial fun M.listLen(&this, l: U32): U64 = this.lst[l.toU64()].toU64()
+partial fun M.listAt(&this, l: U32, k: U64): U32 = this.lst[l.toU64() + 1u64 + k]
+
+// a new list from items
+partial fun M.newList(&mut this, items: &Buf<U32>): U32 {
+  if (items.len == 0u64) { return 0u32 }
+  val l = this.lst.len.truncU32()
+  this.lst.push(items.len.truncU32())
+  for (i in 0u64 until items.len) { this.lst.push(items[i]) }
+  l
+}
+
+// ---- functions ----
+partial fun M.newFn(&mut this, name: &Bytes, ret: U8, pars: &Buf<U32>): U32 {
+  val f = this.fName.len.truncU32()
+  val s = this.sym(name)
+  this.fName.push(s)
+  this.fRet.push(ret)
+  this.fRet2.push(T_VOID)
+  this.fNPar.push(pars.len.truncU32())
+  val pl = this.newList(pars)
+  this.fPar.push(pl)
+  this.fEntry.push(NONE)
+  this.fLastBlk.push(NONE)
+  this.fExport.push(0u8)
+  this.fFlags.push(0u64)
+  this.fCost.push(0u32)
+  this.fDefined.push(0u8)
+  this.fNI.push(0u32)
+  this.fNB.push(0u32)
+  this.fSlot0.push(NONE)
+  this.fSlotN.push(NONE)
+  this.fNS.push(0u32)
+  this.fParRO.push(0u64)
+  this.fParNA.push(0u64)
+  this.fExt.push(0u32)
+  f
+}
+
+// ---- per-parameter borrow facts ----
+const EXT_CONST: U32 = 0u32
+const EXT_PARAM: U32 = 1u32
+const LB_MAX: U64 = 0x00FFFFFFFFFFFFFFu64   // largest load bound that packs with its type
+
+partial fun M.parRO(&this, f: U32, k: U64): Bool = k < 64u64 && ((this.fParRO[f.toU64()] >> k) & 1u64) != 0u64
+partial fun M.parNA(&this, f: U32, k: U64): Bool = k < 64u64 && ((this.fParNA[f.toU64()] >> k) & 1u64) != 0u64
+// readonly and unaliased: no store of the call (its own, a callee's or another pointer's) changes
+// the parameter's memory
+partial fun M.parFrozen(&this, f: U32, k: U64): Bool = this.parRO(f, k) && this.parNA(f, k)
+
+// record `@param_extent`: parameter k points to count * stride readable bytes, count a constant
+// (kind EXT_CONST) or the value of parameter `count` (EXT_PARAM)
+partial fun M.addExtent(&mut this, f: U32, k: U64, kind: U32, count: U64, stride: U64) {
+  if (k >= 0xFFFFFFFFu64 || count >= 0xFFFFFFFFu64 || stride >= 0xFFFFFFFFu64) { return }
+  val old = this.fExt[f.toU64()]
+  var items = Buf<U32>()
+  for (q in 0u64 until this.listLen(old)) { items.push(this.listAt(old, q)) }
+  items.push(k.truncU32())
+  items.push(kind)
+  items.push(count.truncU32())
+  items.push(stride.truncU32())
+  val l = this.newList(items)
+  this.fExt[f.toU64()] = l
+}
+
+// the `@param_extent` of parameter k: its index in fExt[f] (a multiple of 4), else NONE
+partial fun M.extentOf(&this, f: U32, k: U64): U64 {
+  val l = this.fExt[f.toU64()]
+  var q = 0u64
+  while (q + 4u64 <= this.listLen(l)) {
+    if (this.listAt(l, q).toU64() == k) { return q }
+    q = q + 4u64
+  }
+  NONE.toU64()
+}
+
+// how many bytes from parameter k are known readable: count * stride of a constant extent;
+// 0 for a dynamic count (it may be 0, and an empty slice may be null); NONE if no extent is known
+partial fun M.derefBytes(&this, f: U32, k: U64): U64 {
+  val q = this.extentOf(f, k)
+  if (q == NONE.toU64()) { return NONE.toU64() }
+  val l = this.fExt[f.toU64()]
+  if (this.listAt(l, q + 1u64) != EXT_CONST) { return 0u64 }
+  // both factors are below 2^32: the product does not wrap
+  this.listAt(l, q + 2u64).toU64() * this.listAt(l, q + 3u64).toU64()
+}
+
+// ---- load bounds ----
+// the exclusive upper bound of load i, if still valid (an integer load of the recorded type); 0 if unknown
+partial fun M.loadBound(&this, i: U32): U64 {
+  val ii = i.toU64()
+  if (ii >= this.iBound.len || this.iOp[ii] != O_LOAD) { return 0u64 }
+  val v = this.iBound[ii]
+  if (v == 0u64 || (v >> 56u64) != this.iTy[ii].toU64() || !isIntTy(this.iTy[ii])) { return 0u64 }
+  v & LB_MAX
+}
+
+partial fun M.setLoadBound(&mut this, i: U32, hi: U64) {
+  val ii = i.toU64()
+  val t = this.iTy[ii]
+  // a useless or unrepresentable bound is dropped (conservative)
+  if (hi == 0u64 || hi > LB_MAX || !isIntTy(t) || (t != T_I64 && hi > tyMask(t))) {
+    this.iBound[ii] = 0u64
+    return
+  }
+  this.iBound[ii] = hi | (t.toU64() << 56u64)
+}
+
+// a new stack slot of f (size bytes, alignment al); its id
+partial fun M.newSlot(&mut this, f: U32, size: U64, al: U64): U64 {
+  val s = this.sFn.len
+  this.sFn.push(f)
+  this.sSize.push(size)
+  this.sAlign.push(al)
+  val fi = f.toU64()
+  this.sLoc.push(this.fNS[fi])
+  this.fNS[fi] = this.fNS[fi] + 1u32
+  this.sNext.push(NONE)
+  if (this.fSlotN[fi] == NONE) { this.fSlot0[fi] = s.truncU32() } else { this.sNext[this.fSlotN[fi].toU64()] = s.truncU32() }
+  this.fSlotN[fi] = s.truncU32()
+  s
+}
+
+// the slots of f in creation order (ascending ids)
+partial fun M.slotsOf(&this, f: U32): Buf<U64> {
+  var r = Buf<U64>()
+  var s = this.fSlot0[f.toU64()]
+  while (s != NONE) {
+    r.push(s.toU64())
+    s = this.sNext[s.toU64()]
+  }
+  r
+}
+
+partial fun M.findFn(&this, name: &Bytes): U32 {
+  for (f in 0u64 until this.fName.len) {
+    val s = this.fName[f].toU64()
+    if (this.symLen[s].toU64() == name.len && bytesEqAt(this.symPool, this.symOff[s].toU64(), name)) {
+      return f.truncU32()
+    }
+  }
+  NONE
+}
+
+partial fun M.parTy(&this, f: U32, k: U64): U8 = this.listAt(this.fPar[f.toU64()], k).truncU8()
+
+// ---- blocks ----
+partial fun M.newBlock(&mut this, f: U32): U32 {
+  val b = this.bFirst.len.truncU32()
+  this.bFirst.push(NONE)
+  this.bLast.push(NONE)
+  this.bFn.push(f)
+  this.bNext.push(NONE)
+  this.bDead.push(0u8)
+  this.bLoopHint.push(0u32)
+  this.bLoc.push(this.fNB[f.toU64()])
+  this.fNB[f.toU64()] = this.fNB[f.toU64()] + 1u32
+  val fi = f.toU64()
+  if (this.fEntry[fi] == NONE) {
+    this.fEntry[fi] = b
+  } else {
+    this.bNext[this.fLastBlk[fi].toU64()] = b
+  }
+  this.fLastBlk[fi] = b
+  b
+}
+
+// the blocks of f in layout order (live ones)
+partial fun M.blocksOf(&this, f: U32): Buf<U32> {
+  var r = Buf<U32>()
+  var b = this.fEntry[f.toU64()]
+  while (b != NONE) {
+    if (this.bDead[b.toU64()] == 0u8) { r.push(b) }
+    b = this.bNext[b.toU64()]
+  }
+  r
+}
+
+// ---- instructions ----
+partial fun M.mkInst(&mut this, op: U8, ty: U8, a: U32, b: U32, c: U32, imm: U64, x: U32): U32 {
+  val i = this.iOp.len.truncU32()
+  this.iOp.push(op)
+  this.iTy.push(ty)
+  this.iA.push(a)
+  this.iB.push(b)
+  this.iC.push(c)
+  this.iImm.push(imm)
+  this.iX.push(x)
+  this.iBlk.push(NONE)
+  this.iPrev.push(NONE)
+  this.iNext.push(NONE)
+  this.iLoc.push(NONE)
+  this.iLocF.push(NONE)
+  this.iBound.push(0u64)
+  i
+}
+
+// give instruction i a local number in the function of block b (unless it has one there)
+partial fun M.locate(&mut this, i: U64, b: U32) {
+  val f = this.bFn[b.toU64()]
+  if (this.iLocF[i] != f) {
+    this.iLoc[i] = this.fNI[f.toU64()]
+    this.fNI[f.toU64()] = this.fNI[f.toU64()] + 1u32
+    this.iLocF[i] = f
+  }
+}
+
+// the local number of instruction i / block b, and how many f has handed out (array sizes)
+partial fun M.li(&this, i: U64): U64 = this.iLoc[i].toU64()
+partial fun M.lb(&this, b: U64): U64 = this.bLoc[b].toU64()
+partial fun M.nLoc(&this, f: U32): U64 = this.fNI[f.toU64()].toU64()
+partial fun M.nLocB(&this, f: U32): U64 = this.fNB[f.toU64()].toU64()
+
+// append instruction i at the end of block b
+partial fun M.append(&mut this, b: U32, i: U32) {
+  val bi = b.toU64()
+  val ii = i.toU64()
+  this.iBlk[ii] = b
+  this.locate(ii, b)
+  this.iPrev[ii] = this.bLast[bi]
+  this.iNext[ii] = NONE
+  if (this.bLast[bi] == NONE) { this.bFirst[bi] = i } else { this.iNext[this.bLast[bi].toU64()] = i }
+  this.bLast[bi] = i
+}
+
+// insert instruction i before instruction at
+partial fun M.insertBefore(&mut this, at: U32, i: U32) {
+  val ai = at.toU64()
+  val ii = i.toU64()
+  val b = this.iBlk[ai]
+  this.iBlk[ii] = b
+  this.locate(ii, b)
+  val p = this.iPrev[ai]
+  this.iPrev[ii] = p
+  this.iNext[ii] = at
+  this.iPrev[ai] = i
+  if (p == NONE) { this.bFirst[b.toU64()] = i } else { this.iNext[p.toU64()] = i }
+}
+
+// insert instruction i at the front of block b
+partial fun M.prepend(&mut this, b: U32, i: U32) {
+  val f = this.bFirst[b.toU64()]
+  if (f == NONE) { this.append(b, i) } else { this.insertBefore(f, i) }
+}
+
+// unlink instruction i from its block (the id stays valid; op becomes NOP)
+partial fun M.remove(&mut this, i: U32) {
+  val ii = i.toU64()
+  val b = this.iBlk[ii]
+  if (b == NONE) { return }
+  val p = this.iPrev[ii]
+  val n = this.iNext[ii]
+  if (p == NONE) { this.bFirst[b.toU64()] = n } else { this.iNext[p.toU64()] = n }
+  if (n == NONE) { this.bLast[b.toU64()] = p } else { this.iPrev[n.toU64()] = p }
+  this.iBlk[ii] = NONE
+  this.iOp[ii] = O_NOP
+}
+
+// unlink without turning it into a NOP (to move it elsewhere)
+partial fun M.unlink(&mut this, i: U32) {
+  val ii = i.toU64()
+  val b = this.iBlk[ii]
+  if (b == NONE) { return }
+  val p = this.iPrev[ii]
+  val n = this.iNext[ii]
+  if (p == NONE) { this.bFirst[b.toU64()] = n } else { this.iNext[p.toU64()] = n }
+  if (n == NONE) { this.bLast[b.toU64()] = p } else { this.iPrev[n.toU64()] = p }
+  this.iBlk[ii] = NONE
+}
+
+// builder conveniences: emit at the end of block b
+partial fun M.emit(&mut this, b: U32, op: U8, ty: U8, a: U32, bb: U32, imm: U64): U32 {
+  val i = this.mkInst(op, ty, a, bb, NONE, imm, 0u32)
+  this.append(b, i)
+  i
+}
+partial fun M.emit3(&mut this, b: U32, op: U8, ty: U8, a: U32, bb: U32, c: U32, imm: U64): U32 {
+  val i = this.mkInst(op, ty, a, bb, c, imm, 0u32)
+  this.append(b, i)
+  i
+}
+partial fun M.konst(&mut this, b: U32, ty: U8, v: U64): U32 = this.emit(b, O_CONST, ty, NONE, NONE, v)
+partial fun M.br(&mut this, b: U32, t: U32) { val i = this.emit(b, O_BR, T_VOID, NONE, t, 0u64) }
+partial fun M.cbr(&mut this, b: U32, c: U32, t: U32, e: U32) { val i = this.emit3(b, O_CBR, T_VOID, c, t, e, 0u64) }
+
+@noabort(strict)
+fun isTerm(op: U8): Bool = op == O_BR || op == O_CBR || op == O_RET || op == O_TRAP
+
+// successors of block b
+partial fun M.succs(&this, b: U32): Buf<U32> {
+  var r = Buf<U32>()
+  val t = this.bLast[b.toU64()]
+  if (t == NONE) { return r }
+  val op = this.iOp[t.toU64()]
+  if (op == O_BR) { r.push(this.iB[t.toU64()]) }
+  if (op == O_CBR) {
+    r.push(this.iB[t.toU64()])
+    if (this.iC[t.toU64()] != this.iB[t.toU64()]) { r.push(this.iC[t.toU64()]) }
+  }
+  r
+}
+
+@noabort(strict)
+fun isAtomicOp(op: U8): Bool = op >= O_FENCE && op <= O_ATST
+
+// ---- WMem: the shared-memory effect order ----------------------------------------------------------
+// Every instruction has one memory-effect class. The atomics (fence, atld, atst and the seven
+// read-modify-writes, at 8, 16, 32 and 64 bits) are sequentially consistent accesses to memory
+// other threads share, so they are totally ordered with every other access of the thread: a
+// WMEM_SYNC instruction is a full barrier in program order. Every pass that moves, merges,
+// forwards or deletes memory accesses (GVN load CSE, store-to-load forwarding, dead stores, LICM,
+// BCE guard hoisting, the min-chain and carry promotions, load fusion, the vectorizers) asks
+// wmemBarrier: nothing is moved across a barrier and no value is carried over one. An atomic is
+// never pure, never a plain load or store and always has an effect, so it is neither CSE'd,
+// hoisted, speculated, vectorized nor deleted.
+const WMEM_NONE: U8 = 0u8    // no memory access
+const WMEM_READ: U8 = 1u8    // a plain load
+const WMEM_WRITE: U8 = 2u8   // a plain store
+const WMEM_CALL: U8 = 3u8    // call / calli / syscall: any read and write
+const WMEM_SYNC: U8 = 4u8    // fence, atld, atst, atadd .. atcas: seq_cst, shared
+
+@noabort(strict)
+fun wmemOf(op: U8): U8 =
+  if (isAtomicOp(op)) { WMEM_SYNC } else if (isCallOp(op)) { WMEM_CALL }
+  else if (op == O_STORE) { WMEM_WRITE } else if (op == O_LOAD) { WMEM_READ } else { WMEM_NONE }
+
+// may no memory access move across (or be forwarded over) an instruction with operation op?
+@noabort(strict)
+fun wmemBarrier(op: U8): Bool = wmemOf(op) >= WMEM_CALL
+
+
+// does instruction i have an effect (cannot be removed when unused)?
+partial fun M.hasEffect(&this, i: U32): Bool {
+  val op = this.iOp[i.toU64()]
+  op == O_STORE || op == O_CALL || op == O_CALLI || op == O_SYSCALL || op == O_BR || op == O_CBR || op == O_RET ||
+  op == O_TRAP || op == O_TRAPIF || op == O_VSET || isAtomicOp(op) || ((op == O_UDIV || op == O_SDIV || op == O_UREM || op == O_SREM) && false)
+}
+
+// is instruction i a pure computation of its operands (candidate for GVN / LICM / folding)?
+partial fun M.isPure(&this, i: U32): Bool {
+  val op = this.iOp[i.toU64()]
+  (op >= O_ADD && op <= O_FABS) || op == O_CONST || op == O_GADDR || op == O_SLOTADDR ||
+  (op >= O_ADC && op <= O_SBCO) || (op >= O_CLZ && op <= O_EXTRACT) || op == O_UMIN || op == O_UMAX ||
+  op == O_REDXOR || op == O_INSERT || op == O_VCMPEQ || op == O_FADDR || (op >= O_VCMGT && op <= O_VBITMASK)
+}
+
+// a call of any kind (direct, indirect, system): memory effects, clobbers
+@noabort(strict)
+fun isCallOp(op: U8): Bool = op == O_CALL || op == O_CALLI || op == O_SYSCALL
+
+// the operand list of i (value operands, in order): a, b, c (when they are values), call args,
+// phi values
+partial fun M.operands(&this, i: U32): Buf<U32> {
+  var r = Buf<U32>()
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op == O_PHI) {
+    val l = this.iX[ii]
+    val n = this.listLen(l) / 2u64
+    for (k in 0u64 until n) { r.push(this.listAt(l, 2u64 * k + 1u64)) }
+    return r
+  }
+  if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
+    if (op == O_CALLI) { r.push(this.iA[ii]) }
+    val l = this.iX[ii]
+    for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
+    return r
+  }
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return r }
+  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) {
+    if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
+    return r
+  }
+  if (op == O_RET) {
+    if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
+    if (this.iB[ii] != NONE) { r.push(this.iB[ii]) }
+    // several results (a tuple): all of them in the list x
+    val l = this.iX[ii]
+    for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
+    return r
+  }
+  if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
+  if (this.iB[ii] != NONE) { r.push(this.iB[ii]) }
+  if (this.iC[ii] != NONE) { r.push(this.iC[ii]) }
+  r
+}
+
+// replace every use of value `old` by `nw` in instruction i
+partial fun M.replaceIn(&mut this, i: U32, old: U32, nw: U32) {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op == O_PHI) {
+    val l = this.iX[ii]
+    val n = this.listLen(l) / 2u64
+    for (k in 0u64 until n) {
+      val p = l.toU64() + 1u64 + 2u64 * k + 1u64
+      if (this.lst[p] == old) { this.lst[p] = nw }
+    }
+    return
+  }
+  if (op == O_CALL || op == O_SYSCALL || op == O_RET || op == O_CALLI) {
+    val l = this.iX[ii]
+    for (k in 0u64 until this.listLen(l)) {
+      val p = l.toU64() + 1u64 + k
+      if (this.lst[p] == old) { this.lst[p] = nw }
+    }
+    if (op == O_CALLI && this.iA[ii] == old) { this.iA[ii] = nw }
+    if (op != O_RET) { return }
+  }
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_FADDR || op == O_FENCE) { return }
+  if (this.iA[ii] == old) { this.iA[ii] = nw }
+  if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) { return }
+  if (this.iB[ii] == old) { this.iB[ii] = nw }
+  if (this.iC[ii] == old) { this.iC[ii] = nw }
+}
+
+// replace every use of `old` by `nw` in function f
+partial fun M.replaceAllUses(&mut this, f: U32, old: U32, nw: U32) {
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      this.replaceIn(i, old, nw)
+      i = this.iNext[i.toU64()]
+    }
+  }
+}
+
+// ---- deferred replacement (forwarding) for passes that replace many values ----
+// replaceAllUses scans the whole function, so calling it once per rewrite is quadratic. A pass
+// instead records old -> new in a forwarding table (indexed by local number), forwards the
+// operands of each instruction when it reaches it (fwdOperands: chains are followed), and
+// forwards the whole function once at the end (fwdFinish): O(n) per pass.
+// (entries hold the new value + 1; 0: not replaced, so a fresh table is zero-filled memory)
+partial fun M.fwdNew(&this, f: U32): Buf<U32> = Buf<U32>.zeros(this.nLoc(f))
+partial fun M.fwdSet(&this, fw: &mut Buf<U32>, old: U32, nw: U32) {
+  val l = this.li(old.toU64())
+  while (fw.len <= l) { fw.push(0u32) }
+  fw[l] = nw + 1u32
+}
+// the value v stands for now (v itself when it was not replaced)
+partial fun M.fwdGet(&this, fw: &Buf<U32>, v: U32): U32 {
+  var r = v
+  var steps = 0u64
+  while (r != NONE && this.iLoc[r.toU64()] != NONE && this.li(r.toU64()) < fw.len && fw[this.li(r.toU64())] != 0u32) {
+    r = fw[this.li(r.toU64())] - 1u32
+    steps = steps + 1u64
+    if (steps > fw.len) { return r }   // (a cycle cannot arise: operands are forwarded first)
+  }
+  r
+}
+partial fun M.fwdOperands(&mut this, fw: &Buf<U32>, i: U32) {
+  val ops = this.operands(i)
+  for (k in 0u64 until ops.len) {
+    val o = ops[k]
+    if (o != NONE) {
+      val r = this.fwdGet(fw, o)
+      if (r != o) { this.replaceIn(i, o, r) }
+    }
+  }
+}
+partial fun M.fwdFinish(&mut this, f: U32, fw: &Buf<U32>) {
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      this.fwdOperands(fw, i)
+      i = this.iNext[i.toU64()]
+    }
+  }
+}
+
+// use counts of every instruction of f (indexed by local number, M.li)
+partial fun M.useCounts(&this, f: U32): Buf<U32> {
+  var uses = Buf<U32>.zeros(this.nLoc(f))
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val ops = this.operands(i)
+      for (j in 0u64 until ops.len) {
+        if (ops[j] != NONE) {
+          val o = this.li(ops[j].toU64())
+          uses[o] = uses[o] +% 1u32
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  uses
+}
+
+partial fun M.err(&mut this, msg: &Bytes) {
+  this.errs.append(msg)
+  this.errs.push(10u8)
+  this.regs[R_NERR] = this.regs[R_NERR] + 1u64
+}
+
+// ---- printing (the textual NatIR form) ----
+partial fun tyName(out: &mut Buf<U8>, t: U8) { pickWord(out, b"void i1 i8 i16 i32 i64 f32 f64 v16i8 v8i16 v4i32 v2i64 v4f32 v2f64", t.toU64()) }
+
+partial fun opName(out: &mut Buf<U8>, op: U8) { pickWord(out, b"nop const param add sub mul udiv sdiv urem srem and or xor shl lshr ashr rotr rotl umulh smulh icmp fcmp select zext sext trunc fpext fptrunc uitofp sitofp fptoui fptosi bitcast fadd fsub fmul fdiv fneg fsqrt fma fmin fmax fabs load store gaddr slotaddr vget vset call syscall br cbr ret trap trapif phi adc adco sbc sbco clz ctz popcnt bswap splat redadd extract copy umin umax redxor insert res2 vcmpeq faddr calli vcmgt vcmhi vbsl vtbl1 vbitmask fence atadd atsub atand ator atxor atxchg atcas atld atst", op.toU64()) }
+
+partial fun ccName(out: &mut Buf<U8>, cc: U64) { pickWord(out, b"eq ne ult ule ugt uge slt sle sgt sge", cc) }
+
+partial fun valName(out: &mut Buf<U8>, v: U32) {
+  if (v == NONE) { out.append(b"_") } else {
+    out.push(37u8)
+    appendU64(out, v.toU64())
+  }
+}
+
+partial fun M.printInst(&this, out: &mut Buf<U8>, i: U32) {
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  out.append(b"    ")
+  if (this.iTy[ii] != T_VOID) {
+    valName(out, i)
+    out.append(b" = ")
+  }
+  opName(out, op)
+  if (this.iTy[ii] != T_VOID) {
+    out.push(32u8)
+    tyName(out, this.iTy[ii])
+  }
+  if (op == O_ICMP || op == O_FCMP) {
+    out.push(32u8)
+    ccName(out, this.iImm[ii])
+  }
+  if (op == O_CONST || op == O_PARAM || op == O_LOAD || op == O_STORE || op == O_GADDR || op == O_SLOTADDR ||
+      op == O_VGET || op == O_VSET || op == O_TRAP || op == O_TRAPIF || op == O_EXTRACT || op == O_INSERT ||
+      op == O_SYSCALL || op == O_RES2) {
+    out.append(b" #")
+    appendU64(out, this.iImm[ii])
+  }
+  if (op == O_CALL || op == O_FADDR) {
+    out.append(b" @")
+    this.appendSym(out, this.fName[this.iImm[ii]])
+  }
+  if (op == O_BR) {
+    out.append(b" b")
+    appendU64(out, this.iB[ii].toU64())
+    out.push(10u8)
+    return
+  }
+  if (op == O_CBR) {
+    out.push(32u8)
+    valName(out, this.iA[ii])
+    out.append(b", b")
+    appendU64(out, this.iB[ii].toU64())
+    out.append(b", b")
+    appendU64(out, this.iC[ii].toU64())
+    out.push(10u8)
+    return
+  }
+  if (op == O_PHI) {
+    val l = this.iX[ii]
+    val n = this.listLen(l) / 2u64
+    for (k in 0u64 until n) {
+      out.append(if (k == 0u64) b" [b" else b", [b")
+      appendU64(out, this.listAt(l, 2u64 * k).toU64())
+      out.append(b": ")
+      valName(out, this.listAt(l, 2u64 * k + 1u64))
+      out.push(93u8)
+    }
+    out.push(10u8)
+    return
+  }
+  val ops = this.operands(i)
+  for (k in 0u64 until ops.len) {
+    out.append(if (k == 0u64) b" " else b", ")
+    valName(out, ops[k])
+  }
+  out.push(10u8)
+}
+
+partial fun M.printFn(&this, out: &mut Buf<U8>, f: U32) {
+  val fi = f.toU64()
+  out.append(b"fun @")
+  this.appendSym(out, this.fName[fi])
+  out.push(40u8)
+  for (k in 0u64 until this.fNPar[fi].toU64()) {
+    if (k > 0u64) { out.append(b", ") }
+    tyName(out, this.parTy(f, k))
+  }
+  out.append(b"): ")
+  tyName(out, this.fRet[fi])
+  out.append(b" {\n")
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    out.append(b"  b")
+    appendU64(out, bs[k].toU64())
+    out.append(b":\n")
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      this.printInst(out, i)
+      i = this.iNext[i.toU64()]
+    }
+  }
+  out.append(b"}\n")
+}
+
+// count the live instructions of f
+partial fun M.instCount(&this, f: U32): U64 {
+  var n = 0u64
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      n = n + 1u64
+      i = this.iNext[i.toU64()]
+    }
+  }
+  n
+}

@@ -1,0 +1,582 @@
+package nat
+import isa.*
+
+// =============================================================================================
+// Precompiled runtime objects and the cached-runtime linker (zero LLVM, zero system linker).
+//
+//   natPrecompileRuntime(rtIr, target)            library NatIR (no @main) + rt/natrt.clvr
+//                                                  -> a NatCachedObj blob, compiled ONCE
+//   natLinkWithCachedRuntime(appIr, blob, target)  app NatIR -> executable image; only the app's
+//                                                  functions are parsed, optimized and compiled
+//
+// The blob is a relocatable object of clever-nat's own: the runtime's machine text with every
+// cross-reference left unresolved (the fixups the image writers resolve, all 7 classes), its
+// read-only global bytes, its global descriptors, the offset of each of its functions, and an
+// export catalog (name -> function, signature, and the effect flags a caller relies on: FF_ALLOC
+// for alias analysis, FF_PRESERVE / FF_NOVEC for the registers a call preserves, the
+// per-parameter facts). The app is parsed against the catalog alone (an import is a declared
+// function without a body), compiled, and its object is merged with the cached one:
+//
+//   text   = [app text (ELF: _start first)] pad to 64 [runtime text]       fixups rebased +rtBase
+//   rodata = [app globals] pad [runtime globals]                           global ids rebased +gBase
+//   data   = [runtime words (4 KiB)][initialized mut globals][zero mut globals]  (layoutData)
+//
+// then laid out by the existing image writers (machoImage / elfImage), which resolve every fixup
+// of the merged object. Afterwards every fixup site of the finished image is decoded again and
+// compared with the address it must reach (ncVerifyImage): a translation-validation pass over
+// the bytes that will run. The rebase arithmetic is proven in src/obj_cache_laws.clvr.
+//
+// Blob layout (little-endian; every section 8-aligned; total = NH_TOTAL):
+//   header   13 x u64: magic "CNATOBJ1", version, target, opt, abi hash, text bytes, rodata
+//            bytes, globals, functions, exports, fixups, payload FNV-1a, total length
+//   text     the runtime's machine code (fixup fields zero)
+//   rodata   the runtime's global bytes (m.gData)
+//   globals  per global: offset, length, alignment, mutability (4 x u64)
+//   fnOff    per runtime function: text offset, or NONE (not emitted)
+//   fixups   per fixup: text offset, kind (FX_*), target (function, global, or NC_RTG + word)
+//   exports  per export: function, flags, read-only params, no-alias params, return type,
+//            parameter count, name length, then the parameter types and the name, padded to 8
+// =============================================================================================
+
+const NATOBJ_MAGIC: U64 = 0x314A424F54414E43u64   // "CNATOBJ1"
+const NATOBJ_VERSION: U64 = 1u64
+const NC_LIMIT: U64 = 0x100000000u64      // every section and offset of an object is below 4 GiB
+const NC_RTG: U64 = 0xFFFF0000u64         // a global fixup target at or above: runtime word (t - NC_RTG)
+const NC_RTG_WORDS: U64 = 512u64          // RT_GLOBALS / 8
+const NC_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+const NC_TEXT_ALIGN: U64 = 64u64          // the runtime text's alignment in the merged text
+
+const TARGET_DARWIN_A64: U32 = 0u32
+const TARGET_LINUX_X64: U32 = 1u32
+const TARGET_LINUX_A64: U32 = 2u32
+
+// header words
+const NH_MAGIC: U64 = 0u64
+const NH_VERSION: U64 = 1u64
+const NH_TARGET: U64 = 2u64
+const NH_OPT: U64 = 3u64
+const NH_ABI: U64 = 4u64
+const NH_TEXT: U64 = 5u64
+const NH_GDATA: U64 = 6u64
+const NH_NGLOB: U64 = 7u64
+const NH_NFN: U64 = 8u64
+const NH_NEXP: U64 = 9u64
+const NH_NFIX: U64 = 10u64
+const NH_SUM: U64 = 11u64
+const NH_TOTAL: U64 = 12u64
+const NH_WORDS: U64 = 13u64
+const NATOBJ_HDR: U64 = 104u64            // NH_WORDS * 8
+
+// ---- the arithmetic of the format (pure, total; proven in src/obj_cache_laws.clvr) -----------
+
+// x rounded up to a multiple of the power of two a (no wrap below 2^63)
+fun ncAlign(x: U64, a: U64): U64 = (x +% (a -% 1u64)) & ~(a -% 1u64)
+
+// a rebase of offset off by base stays inside the 4 GiB format window and cannot wrap
+fun ncRebaseOk(off: U64, base: U64): Bool = off < NC_LIMIT && base < NC_LIMIT
+fun ncRebase(off: U64, base: U64): U64 = off +% base
+
+// [off, off + len) lies inside a buffer of total bytes (overflow-safe)
+fun ncSpanOk(off: U64, len: U64, total: U64): Bool = off <= total && len <= total - off
+
+// the fixup classes: function references, global references, and the patched bytes of each
+fun ncFixKindValid(k: U8): Bool = k >= FX_BL && k <= FX_B
+fun ncFixIsFn(k: U8): Bool = k == FX_BL || k == FX_B || k == FX_REL32 || k == FX_ADRF || k == FX_RIPFN
+fun ncFixIsGlobal(k: U8): Bool = k == FX_ADRP || k == FX_RIPLEA
+fun ncFixWidth(k: U8): U64 = if (k == FX_ADRP || k == FX_ADRF) 8u64 else 4u64
+fun ncFixInBounds(off: U64, k: U8, textLen: U64): Bool = ncFixKindValid(k) && ncSpanOk(off, ncFixWidth(k), textLen)
+
+// a global fixup target after the runtime's globals are appended at gBase: runtime words keep
+// their marker, numbered globals move
+fun ncGlobalTgt(t: U64, gBase: U64): U64 = if (t >= NC_RTG) t else t +% gBase
+// a function fixup target after the runtime's functions are appended at fBase
+fun ncFnTgt(t: U64, fBase: U64): U64 = t +% fBase
+
+// PC-relative displacements: B / BL (imm26, 4-byte units, +-128 MiB), rel32 (+-2 GiB)
+fun ncDelta(site: U64, tgt: U64): U64 = tgt -% site
+fun ncImm26InRange(d: U64): Bool = (d & 3u64) == 0u64 && (d +% 0x8000000u64) < 0x10000000u64
+fun ncImm26Decode(insn: U32): U64 = (((insn.toU64() & 0x3FFFFFFu64) ^ 0x2000000u64) -% 0x2000000u64) << 2u64
+fun ncRel32InRange(d: U64): Bool = (d +% 0x80000000u64) < 0x100000000u64
+fun ncRel32Decode(x: U32): U64 = (x.toU64() ^ 0x80000000u64) -% 0x80000000u64
+
+// ADRP + ADD: the 4 KiB page delta (signed 21 bits, +-4 GiB) and the low 12 bits
+fun ncAdrpPages(pc: U64, addr: U64): U64 = (addr >> 12u64) -% (pc >> 12u64)
+fun ncAdrpInRange(pages: U64): Bool = (pages +% 0x100000u64) < 0x200000u64
+fun ncAdrpEnc(rd: U32, pc: U64, addr: U64): U32 {
+  val pages = ncAdrpPages(pc, addr)
+  encAdrp(rd, (pages & 3u64).truncU32(), ((pages >> 2u64) & 0x7FFFFu64).truncU32())
+}
+// the address an adrp (at pc) + add pair computes
+fun ncAdrpTarget(pc: U64, adrp: U32, add: U32): U64 {
+  val imm = ((adrp.toU64() >> 29u64) & 3u64) | (((adrp.toU64() >> 5u64) & 0x7FFFFu64) << 2u64)
+  val pages = (imm ^ 0x100000u64) -% 0x100000u64
+  ((pc & ~0xFFFu64) +% (pages << 12u64)) +% ((add.toU64() >> 10u64) & 0xFFFu64)
+}
+
+// the header check: the magic, the format version, the target and the ABI must all match
+fun ncHeaderOk(magic: U64, version: U64, target: U64, abi: U64, wantTarget: U64, wantAbi: U64): Bool =
+  magic == NATOBJ_MAGIC && version == NATOBJ_VERSION && target == wantTarget && abi == wantAbi
+
+// the merged text: the app's text first, the runtime's at the next 64-byte boundary
+fun ncRtBase(appLen: U64): U64 = ncAlign(appLen, NC_TEXT_ALIGN)
+
+// the read-only constants follow the text (16-aligned), the writable data the constants (page)
+fun ncConstOff(textOff: U64, textLen: U64): U64 = ncAlign(textOff +% textLen, 16u64)
+fun ncDataOff(constOff: U64, constLen: U64, page: U64): U64 = ncAlign(constOff +% constLen, page)
+
+// ---- byte access ----
+
+partial fun ncGet64(b: &Bytes, off: U64): U64 = get32(b, off) | (get32(b, off + 4u64) << 32u64)
+
+partial fun ncPad8(b: &mut Buf<U8>) { while ((b.len & 7u64) != 0u64) { b.push(0u8) } }
+
+// FNV-1a over b[off, off + n)
+partial fun ncFnv(b: &Bytes, off: U64, n: U64, seed: U64): U64 {
+  var h = seed
+  for (k in 0u64 until n) { h = (h ^ b[off + k].toU64()) *% 1099511628211u64 }
+  h
+}
+
+// the ABI a cached object is compiled against: the format version, the target and the runtime
+// source (rt/natrt.clvr) it was linked with
+partial fun ncAbiHash(rtSrc: &Bytes, target: U64): U64 {
+  var h = ncFnv(rtSrc, 0u64, rtSrc.len, 14695981039346656037u64)
+  h = (h ^ (NATOBJ_VERSION *% 0x9E3779B97F4A7C15u64)) *% 1099511628211u64
+  (h ^ (target +% 0x51u64)) *% 1099511628211u64
+}
+
+// ---- precompiling a runtime ----------------------------------------------------------------
+
+// library NatIR (no entry point) -> NatCachedObj blob; empty on error (natPrecompileRuntimeR)
+partial fun natPrecompileRuntime(rtIrBytes: &Bytes, target: U32): Bytes {
+  val r = natPrecompileRuntimeR(rtIrBytes, target, 2u64, natRuntimeSource())
+  when (r) {
+    is Ok -> r.value.share()
+    is Err -> Bytes()
+  }
+}
+
+partial fun natPrecompileRuntimeR(rtIr: &Bytes, target: U32, opt: U64, rtSrc: &Bytes): Result<Bytes, NatError> {
+  var clk = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  natPrecompileWith(rtIr, target, opt, rtSrc, clk, pt)
+}
+
+partial fun <C: NatTime> natPrecompileWith(rtIr: &Bytes, target: U32, opt: U64, rtSrc: &Bytes, clk: &mut C, pt: &mut Buf<U64>): Result<Bytes, NatError> {
+  if (target > NAT_LINUX_ARM64) { return Err(NatError.BadTarget) }
+  val t = target.toU64()
+  var m = natNewModule(t, opt)
+  var errs = Buf<U8>()
+  var rtText = Bytes()
+  targetHeader(rtText, t)
+  rtText.append(rtSrc)
+  var fe = newFe()
+  var lx = newLx()
+  if (!lowerSource(fe, lx, m, rtText, true)) {
+    errs.append(fe.errs)
+    return Err(NatError.Ir(errs))
+  }
+  if (!parseNatIR(m, rtIr, errs)) { return Err(NatError.Ir(errs)) }
+  val nf = m.fName.len
+  for (f in 0u64 until nf) {
+    val nm = m.symBytes(m.fName[f])
+    if (m.fDefined[f] == 1u8 && (bytesEq(nm, b"main") || bytesEq(nm, b"__nat_start"))) {
+      errs.append(b"natobj: a cached runtime has no entry point (@main / @__nat_start is the app's)\n")
+      return Err(NatError.Ir(errs))
+    }
+  }
+  // the roots: what the library exports and every public runtime entry point (`__*`), so that an
+  // app may call any of them
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && m.isRtFn(f.truncU32())) { m.fExport[f] = 1u8 }
+  }
+  var o = newObj()
+  if (!buildLibrary(m, t, opt, o, errs, clk, pt)) { return Err(NatError.Build(errs)) }
+  Ok(ncSerialize(m, o, t, opt, ncAbiHash(rtSrc, t)))
+}
+
+partial fun ncSerialize(m: &M, o: &Obj, t: U64, opt: U64, abi: U64): Bytes {
+  val nf = m.fName.len
+  var b = Bytes()
+  for (k in 0u64 until NH_WORDS) { put64(b, 0u64) }
+  b.append(o.text)
+  ncPad8(b)
+  b.append(m.gData)
+  ncPad8(b)
+  for (g in 0u64 until m.gOff.len) {
+    put64(b, m.gOff[g])
+    put64(b, m.gLen[g])
+    put64(b, m.gAlign[g])
+    put64(b, m.gMut[g].toU64())
+  }
+  for (f in 0u64 until nf) { put64(b, if (f < o.fnOff.len) o.fnOff[f] else NC_NONE) }
+  for (k in 0u64 until o.fixOff.len) {
+    put64(b, o.fixOff[k])
+    put64(b, o.fixKind[k].toU64())
+    put64(b, o.fixTgt[k])
+  }
+  var nexp = 0u64
+  for (f in 0u64 until nf) {
+    if (m.fExport[f] != 0u8 && f < o.fnOff.len && o.fnOff[f] != NC_NONE) {
+      nexp = nexp + 1u64
+      val nm = m.symBytes(m.fName[f])
+      val np = m.fNPar[f].toU64()
+      put64(b, f)
+      put64(b, m.fFlags[f] | FF_EXPORT)
+      put64(b, m.fParRO[f])
+      put64(b, m.fParNA[f])
+      put64(b, m.fRet[f].toU64())
+      put64(b, np)
+      put64(b, nm.len)
+      for (k in 0u64 until np) { b.push(m.parTy(f.truncU32(), k)) }
+      b.append(nm)
+      ncPad8(b)
+    }
+  }
+  patch64(b, 8u64 * NH_MAGIC, NATOBJ_MAGIC)
+  patch64(b, 8u64 * NH_VERSION, NATOBJ_VERSION)
+  patch64(b, 8u64 * NH_TARGET, t)
+  patch64(b, 8u64 * NH_OPT, opt)
+  patch64(b, 8u64 * NH_ABI, abi)
+  patch64(b, 8u64 * NH_TEXT, o.text.len)
+  patch64(b, 8u64 * NH_GDATA, m.gData.len)
+  patch64(b, 8u64 * NH_NGLOB, m.gOff.len)
+  patch64(b, 8u64 * NH_NFN, nf)
+  patch64(b, 8u64 * NH_NEXP, nexp)
+  patch64(b, 8u64 * NH_NFIX, o.fixOff.len)
+  patch64(b, 8u64 * NH_TOTAL, b.len)
+  patch64(b, 8u64 * NH_SUM, ncFnv(b, NATOBJ_HDR, b.len - NATOBJ_HDR, 14695981039346656037u64))
+  b
+}
+
+// ---- reading a cached object -----------------------------------------------------------------
+
+// the section offsets of a validated blob
+data NcView(
+  val h: Buf<U64>,          // the header words
+  val sec: Buf<U64>,        // NS_* section offsets
+  val exOff: Buf<U64>       // per export: the offset of its record
+)
+const NS_TEXT: U64 = 0u64
+const NS_GDATA: U64 = 1u64
+const NS_GLOB: U64 = 2u64
+const NS_FN: U64 = 3u64
+const NS_FIX: U64 = 4u64
+const NS_EXP: U64 = 5u64
+
+partial fun NcView.glob(&this, b: &Bytes, g: U64, field: U64): U64 = ncGet64(b, this.sec[NS_GLOB] + 32u64 * g + 8u64 * field)
+partial fun NcView.fnOff(&this, b: &Bytes, f: U64): U64 = ncGet64(b, this.sec[NS_FN] + 8u64 * f)
+partial fun NcView.fix(&this, b: &Bytes, k: U64, field: U64): U64 = ncGet64(b, this.sec[NS_FIX] + 24u64 * k + 8u64 * field)
+partial fun NcView.ex(&this, b: &Bytes, e: U64, field: U64): U64 = ncGet64(b, this.exOff[e] + 8u64 * field)
+
+partial fun ncFail(errs: &mut Buf<U8>, msg: &Bytes): Bool {
+  errs.append(b"natobj: ")
+  errs.append(msg)
+  errs.push(10u8)
+  false
+}
+
+// check every length, offset and reference of the blob before anything trusts it
+partial fun ncOpen(b: &Bytes, target: U64, abi: U64, v: &mut NcView, errs: &mut Buf<U8>): Bool {
+  if (b.len < NATOBJ_HDR) { return ncFail(errs, b"truncated header") }
+  for (k in 0u64 until NH_WORDS) { v.h.push(ncGet64(b, 8u64 * k)) }
+  if (v.h[NH_MAGIC] != NATOBJ_MAGIC) { return ncFail(errs, b"not a cached runtime object (bad magic)") }
+  if (v.h[NH_VERSION] != NATOBJ_VERSION) { return ncFail(errs, b"object format version mismatch") }
+  if (v.h[NH_TARGET] != target) { return ncFail(errs, b"object compiled for another target") }
+  if (v.h[NH_ABI] != abi) { return ncFail(errs, b"object compiled against another runtime (ABI hash mismatch)") }
+  if (!ncHeaderOk(v.h[NH_MAGIC], v.h[NH_VERSION], v.h[NH_TARGET], v.h[NH_ABI], target, abi)) { return ncFail(errs, b"bad header") }
+  if (v.h[NH_TOTAL] != b.len) { return ncFail(errs, b"length mismatch") }
+  if (ncFnv(b, NATOBJ_HDR, b.len - NATOBJ_HDR, 14695981039346656037u64) != v.h[NH_SUM]) { return ncFail(errs, b"checksum mismatch") }
+  // counts are bounded by the blob itself, so the products below cannot wrap
+  if (v.h[NH_TEXT] >= NC_LIMIT || v.h[NH_GDATA] >= NC_LIMIT || v.h[NH_NGLOB] >= NC_LIMIT || v.h[NH_NFN] >= NC_LIMIT ||
+      v.h[NH_NEXP] >= NC_LIMIT || v.h[NH_NFIX] >= NC_LIMIT) { return ncFail(errs, b"section too large") }
+  var at = NATOBJ_HDR
+  v.sec.push(at)
+  if (!ncSpanOk(at, ncAlign(v.h[NH_TEXT], 8u64), b.len)) { return ncFail(errs, b"text out of bounds") }
+  at = at + ncAlign(v.h[NH_TEXT], 8u64)
+  v.sec.push(at)
+  if (!ncSpanOk(at, ncAlign(v.h[NH_GDATA], 8u64), b.len)) { return ncFail(errs, b"rodata out of bounds") }
+  at = at + ncAlign(v.h[NH_GDATA], 8u64)
+  v.sec.push(at)
+  if (!ncSpanOk(at, 32u64 * v.h[NH_NGLOB], b.len)) { return ncFail(errs, b"globals out of bounds") }
+  at = at + 32u64 * v.h[NH_NGLOB]
+  v.sec.push(at)
+  if (!ncSpanOk(at, 8u64 * v.h[NH_NFN], b.len)) { return ncFail(errs, b"function table out of bounds") }
+  at = at + 8u64 * v.h[NH_NFN]
+  v.sec.push(at)
+  if (!ncSpanOk(at, 24u64 * v.h[NH_NFIX], b.len)) { return ncFail(errs, b"fixups out of bounds") }
+  at = at + 24u64 * v.h[NH_NFIX]
+  v.sec.push(at)
+  for (e in 0u64 until v.h[NH_NEXP]) {
+    if (!ncSpanOk(at, 56u64, b.len)) { return ncFail(errs, b"export table out of bounds") }
+    v.exOff.push(at)
+    val np = ncGet64(b, at + 40u64)
+    val nl = ncGet64(b, at + 48u64)
+    if (np > 255u64 || nl == 0u64 || nl > 4096u64) { return ncFail(errs, b"bad export record") }
+    val rec = ncAlign(56u64 + np + nl, 8u64)
+    if (!ncSpanOk(at, rec, b.len)) { return ncFail(errs, b"export record out of bounds") }
+    val f = ncGet64(b, at)
+    if (f >= v.h[NH_NFN] || v.fnOff(b, f) >= v.h[NH_TEXT]) { return ncFail(errs, b"export of a function without code") }
+    at = at + rec
+  }
+  if (at != b.len) { return ncFail(errs, b"trailing bytes") }
+  for (g in 0u64 until v.h[NH_NGLOB]) {
+    val off = v.glob(b, g, 0u64)
+    val len = v.glob(b, g, 1u64)
+    val al = v.glob(b, g, 2u64)
+    val mu = v.glob(b, g, 3u64)
+    if (mu > 2u64 || al == 0u64 || al > 4096u64 || (al & (al - 1u64)) != 0u64) { return ncFail(errs, b"bad global descriptor") }
+    if (len >= NC_LIMIT || (mu != 2u64 && !ncSpanOk(off, len, v.h[NH_GDATA])) || (mu == 2u64 && off > v.h[NH_GDATA])) {
+      return ncFail(errs, b"global out of bounds")
+    }
+  }
+  for (f in 0u64 until v.h[NH_NFN]) {
+    val fo = v.fnOff(b, f)
+    if (fo != NC_NONE && (fo >= v.h[NH_TEXT] || (fo & 3u64) != 0u64)) { return ncFail(errs, b"function offset out of bounds") }
+  }
+  for (k in 0u64 until v.h[NH_NFIX]) {
+    val off = v.fix(b, k, 0u64)
+    val kind = v.fix(b, k, 1u64)
+    val tg = v.fix(b, k, 2u64)
+    if (kind > 255u64 || !ncFixInBounds(off, kind.truncU8(), v.h[NH_TEXT])) { return ncFail(errs, b"fixup out of bounds") }
+    val kk = kind.truncU8()
+    if (ncFixIsFn(kk)) {
+      if (tg >= v.h[NH_NFN] || v.fnOff(b, tg) == NC_NONE) { return ncFail(errs, b"fixup to a function without code") }
+    } else if (tg >= NC_RTG) {
+      if (tg - NC_RTG >= NC_RTG_WORDS) { return ncFail(errs, b"fixup to a runtime word out of range") }
+    } else if (tg >= v.h[NH_NGLOB]) { return ncFail(errs, b"fixup to an unknown global") }
+  }
+  true
+}
+
+// ---- linking an app against a cached runtime ---------------------------------------------------
+
+// app NatIR + cached runtime -> executable image; empty on error (natLinkWithCachedRuntimeR)
+partial fun natLinkWithCachedRuntime(appIrBytes: &Bytes, cachedRt: &Bytes, target: U32): Bytes {
+  val r = natLinkWithCachedRuntimeR(appIrBytes, cachedRt, target, natRuntimeSource())
+  when (r) {
+    is Ok -> r.value.share()
+    is Err -> Bytes()
+  }
+}
+
+partial fun natLinkWithCachedRuntimeR(appIr: &Bytes, cachedRt: &Bytes, target: U32, rtSrc: &Bytes): Result<Bytes, NatError> {
+  var clk = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  var m = natNewModule(target.toU64(), 2u64)
+  var o = newObj()
+  natLinkWith(m, o, appIr, cachedRt, target, ncAbiHash(rtSrc, target.toU64()), clk, pt)
+}
+
+// declare the catalog's exports in m (functions without bodies, with their signatures and
+// effect flags); imp[e] = the function of export e
+partial fun ncDeclareImports(m: &mut M, b: &Bytes, v: &NcView, imp: &mut Buf<U32>) {
+  for (e in 0u64 until v.exOff.len) {
+    val at = v.exOff[e]
+    val np = ncGet64(b, at + 40u64)
+    val nl = ncGet64(b, at + 48u64)
+    var pars = Buf<U32>()
+    for (k in 0u64 until np) { pars.push(b[at + 56u64 + k].toU32()) }
+    var nm = Bytes()
+    for (k in 0u64 until nl) { nm.push(b[at + 56u64 + np + k]) }
+    val f = m.newFn(nm, ncGet64(b, at + 32u64).truncU8(), pars)
+    m.fFlags[f.toU64()] = ncGet64(b, at + 8u64)
+    m.fParRO[f.toU64()] = ncGet64(b, at + 16u64)
+    m.fParNA[f.toU64()] = ncGet64(b, at + 24u64)
+    imp.push(f)
+  }
+}
+
+// parse the app's text against the imports (the first nImp functions of m): like parseNatIR,
+// but an import is a body the cached runtime has, and the app may not define it again
+partial fun ncParseApp(m: &mut M, src: &Bytes, nImp: U64, errs: &mut Buf<U8>): Bool {
+  var p = newNp(src)
+  p.rehash(m)
+  for (f in 0u64 until m.fName.len) { p.fdef.push(0u8) }
+  p.pass1(m)
+  if (p.ok()) { p.pass2(m) }
+  if (p.ok()) {
+    var used = Buf<U8>.zeros(m.fName.len)
+    for (i in 0u64 until m.iOp.len) {
+      val op = m.iOp[i]
+      if ((op == O_CALL || op == O_FADDR) && m.iBlk[i] != NONE && m.iImm[i] < used.len) { used[m.iImm[i]] = 1u8 }
+    }
+    for (f in 0u64 until m.fName.len) {
+      if (f < nImp && m.fDefined[f] != 0u8) {
+        var mm = Bytes()
+        mm.append(b"@")
+        m.appendSym(mm, m.fName[f])
+        mm.append(b" is defined by the app and by the cached runtime")
+        p.fail(mm)
+      } else if (f >= nImp && m.fDefined[f] == 0u8 && used[f] != 0u8) {
+        var mm = Bytes()
+        mm.append(b"@")
+        m.appendSym(mm, m.fName[f])
+        mm.append(b" is declared and used but has no body (and is not exported by the cached runtime)")
+        p.fail(mm)
+      }
+    }
+  }
+  if (!p.ok()) {
+    errs.append(p.errs)
+    return false
+  }
+  true
+}
+
+// merge the cached runtime into the app's module m and object o: text, globals, functions and
+// fixups, rebased; false if a reference cannot reach its target
+partial fun ncMerge(m: &mut M, o: &mut Obj, b: &Bytes, v: &NcView, imp: &Buf<U32>, errs: &mut Buf<U8>): Bool {
+  // text
+  val rtBase = ncRtBase(o.text.len)
+  if (!ncRebaseOk(v.h[NH_TEXT], rtBase)) { return ncFail(errs, b"merged text exceeds 4 GiB") }
+  val padByte = if (m.regs[R_TARGET] == 1u64) 0xCCu8 else 0u8
+  while (o.text.len < rtBase) { o.text.push(padByte) }
+  val ts = v.sec[NS_TEXT]
+  for (k in 0u64 until v.h[NH_TEXT]) { o.text.push(b[ts + k]) }
+  // globals: the runtime's rodata block keeps its internal alignment
+  var maxAl = 16u64
+  for (g in 0u64 until v.h[NH_NGLOB]) { if (v.glob(b, g, 2u64) > maxAl) { maxAl = v.glob(b, g, 2u64) } }
+  while ((m.gData.len & (maxAl - 1u64)) != 0u64) { m.gData.push(0u8) }
+  val gdBase = m.gData.len
+  val gBase = m.gOff.len
+  if (!ncRebaseOk(v.h[NH_GDATA], gdBase) || gBase + v.h[NH_NGLOB] >= NC_RTG) { return ncFail(errs, b"merged globals too large") }
+  val gs = v.sec[NS_GDATA]
+  for (k in 0u64 until v.h[NH_GDATA]) { m.gData.push(b[gs + k]) }
+  for (g in 0u64 until v.h[NH_NGLOB]) {
+    m.gOff.push(ncRebase(v.glob(b, g, 0u64), gdBase))
+    m.gLen.push(v.glob(b, g, 1u64))
+    m.gAlign.push(v.glob(b, g, 2u64))
+    m.gMut.push(v.glob(b, g, 3u64).truncU8())
+  }
+  // functions: the runtime's occupy fnOff slots fBase.., the imports point into them
+  while (o.fnOff.len < m.fName.len) { o.fnOff.push(NC_NONE) }
+  val fBase = o.fnOff.len
+  for (f in 0u64 until v.h[NH_NFN]) {
+    val fo = v.fnOff(b, f)
+    o.fnOff.push(if (fo == NC_NONE) NC_NONE else ncRebase(fo, rtBase))
+  }
+  for (e in 0u64 until imp.len) {
+    val f = imp[e].toU64()
+    val fo = o.fnOff[fBase + v.ex(b, e, 0u64)]
+    o.fnOff[f] = fo
+  }
+  // the app's references to imports must reach the runtime's text
+  for (k in 0u64 until o.fixOff.len) {
+    if (!ncFixReaches(o, k, errs)) { return false }
+  }
+  // the runtime's fixups, rebased (all 7 classes)
+  val nApp = o.fixOff.len
+  for (k in 0u64 until v.h[NH_NFIX]) {
+    val kind = v.fix(b, k, 1u64).truncU8()
+    val tg = v.fix(b, k, 2u64)
+    o.fixOff.push(ncRebase(v.fix(b, k, 0u64), rtBase))
+    o.fixKind.push(kind)
+    o.fixTgt.push(if (ncFixIsFn(kind)) ncFnTgt(tg, fBase) else ncGlobalTgt(tg, gBase))
+    if (!ncFixReaches(o, nApp + k, errs)) { return false }
+  }
+  true
+}
+
+// fixup k of o is well formed and, for the PC-relative kinds within the text, in range
+partial fun ncFixReaches(o: &Obj, k: U64, errs: &mut Buf<U8>): Bool {
+  val at = o.fixOff[k]
+  val kind = o.fixKind[k]
+  val tg = o.fixTgt[k]
+  if (!ncFixInBounds(at, kind, o.text.len)) { return ncFail(errs, b"fixup outside the merged text") }
+  if (ncFixIsFn(kind)) {
+    if (tg >= o.fnOff.len || o.fnOff[tg] == NC_NONE) { return ncFail(errs, b"call to a function without code") }
+    val fo = o.fnOff[tg]
+    if ((kind == FX_BL || kind == FX_B) && !ncImm26InRange(ncDelta(at, fo))) { return ncFail(errs, b"branch out of range (+-128 MiB)") }
+    if ((kind == FX_REL32 || kind == FX_RIPFN) && !ncRel32InRange(ncDelta(at + 4u64, fo))) { return ncFail(errs, b"rel32 out of range (+-2 GiB)") }
+  }
+  true
+}
+
+// the whole link: imports, app parse, app build, merge, image, and the image check
+partial fun <C: NatTime> natLinkWith(m: &mut M, o: &mut Obj, appIr: &Bytes, cachedRt: &Bytes, target: U32, abi: U64, clk: &mut C, pt: &mut Buf<U64>): Result<Bytes, NatError> {
+  if (target > NAT_LINUX_ARM64) { return Err(NatError.BadTarget) }
+  val t = target.toU64()
+  var errs = Buf<U8>()
+  var v = NcView(Buf<U64>(), Buf<U64>(), Buf<U64>())
+  val t0 = clk.natNow()
+  if (!ncOpen(cachedRt, t, abi, v, errs)) { return Err(NatError.Ir(errs)) }
+  var imp = Buf<U32>()
+  ncDeclareImports(m, cachedRt, v, imp)
+  if (!ncParseApp(m, appIr, imp.len, errs)) { return Err(NatError.Ir(errs)) }
+  if (!synthStart(m, errs)) { return Err(NatError.Ir(errs)) }
+  val t1 = tick(clk, pt, PT_PARSE, t0)
+  if (!buildModule(m, t, m.regs[R_OPT], o, errs, clk, pt)) { return Err(NatError.Build(errs)) }
+  val t2 = clk.natNow()
+  if (!ncMerge(m, o, cachedRt, v, imp, errs)) { return Err(NatError.Build(errs)) }
+  val img = natImage(m, o, t)
+  if (img.len == 0u64) { return Err(NatError.Layout) }
+  if (!ncVerifyImage(m, o, img, t, errs)) { return Err(NatError.Build(errs)) }
+  val t3 = tick(clk, pt, PT_IMAGE, t2)
+  Ok(img)
+}
+
+// ---- the image check: decode every fixup site of the finished image --------------------------
+
+partial fun ncGet32(b: &Bytes, off: U64): U32 = get32(b, off).truncU32()
+
+// the file offsets / addresses of the text, constants and data of an image of m, o
+partial fun ncImageLayout(m: &M, o: &Obj, t: U64, lay: &mut Buf<U64>) {
+  var textOff = 64u64 + 2u64 * 56u64
+  var base = ELF_BASE
+  var page = ELF_PAGE
+  if (t == 0u64) {
+    textOff = textBase(m, o, t) - MO_BASE
+    base = MO_BASE
+    page = MO_PAGE
+  }
+  val constOff = ncConstOff(textOff, o.text.len)
+  val dataOff = ncDataOff(constOff, m.gData.len, page)
+  lay.push(textOff)
+  lay.push(base + textOff)
+  lay.push(base + constOff)
+  lay.push(base + dataOff)
+}
+
+partial fun ncVerifyImage(m: &M, o: &Obj, img: &Bytes, t: U64, errs: &mut Buf<U8>): Bool {
+  var lay = Buf<U64>()
+  ncImageLayout(m, o, t, lay)
+  val textOff = lay[0]
+  val textVa = lay[1]
+  val constVa = lay[2]
+  val dataVa = lay[3]
+  if (!ncSpanOk(textOff, o.text.len, img.len)) { return ncFail(errs, b"image check: text out of the image") }
+  for (k in 0u64 until o.fixOff.len) {
+    val at = o.fixOff[k]
+    val kind = o.fixKind[k]
+    val tg = o.fixTgt[k]
+    val pc = textVa + at
+    var want = 0u64
+    if (ncFixIsFn(kind)) { want = textVa + o.fnOff[tg] }
+    else if (tg >= NC_RTG) { want = dataVa + 8u64 * (tg - NC_RTG) }
+    else { want = globalVa(m, o, tg, constVa, dataVa) }
+    var got = 0u64
+    val w = ncGet32(img, textOff + at)
+    if (kind == FX_BL || kind == FX_B) {
+      val op = w & 0xFC000000u32
+      if (op != (if (kind == FX_BL) 0x94000000u32 else 0x14000000u32)) { return ncFail(errs, b"image check: not a branch at a branch fixup") }
+      got = pc +% ncImm26Decode(w)
+    } else if (kind == FX_ADRP || kind == FX_ADRF) {
+      if ((w & 0x9F000000u32) != 0x90000000u32) { return ncFail(errs, b"image check: not an adrp at an adrp fixup") }
+      got = ncAdrpTarget(pc, w, ncGet32(img, textOff + at + 4u64))
+    } else {
+      got = (pc + 4u64) +% ncRel32Decode(w)
+    }
+    if (got != want) {
+      errs.append(b"natobj: image check: fixup ")
+      appendU64(errs, k)
+      errs.append(b" reaches ")
+      appendHex(errs, got, 16u64)
+      errs.append(b" instead of ")
+      appendHex(errs, want, 16u64)
+      errs.push(10u8)
+      return false
+    }
+  }
+  true
+}

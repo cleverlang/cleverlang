@@ -111,6 +111,9 @@ def makeReport (file : String) (o : Opts) : IO (Except String String) := do
   let b ← match Trust.build core o.route o.optimize proven o.flow with
     | .ok b => pure b
     | .error e => return .error (Driver.formatError file e)
+  if o.host.sandbox || core.netPolicy.isSome then
+    if let .error e := Backend.Sandbox.check core (Backend.Sandbox.capsOf b.built.module) then
+      return .error (Driver.formatError file e)
   let env ← if o.noEnv then pure none else some <$> envOf (← ccOf o.route) (o.route != .c)
   let size ← if o.noEnv then pure none else
     match o.output with

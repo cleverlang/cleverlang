@@ -1,0 +1,407 @@
+package nat
+
+// ---- the per-function pipeline and the module build ----
+
+// time per pass (--time): pt[k] accumulates the nanoseconds of pass k (names in PASS_NAMES)
+const PT_PARSE: U64 = 0u64
+const PT_PRUNE: U64 = 1u64
+const PT_MEM2REG: U64 = 2u64
+const PT_SCCP: U64 = 3u64
+const PT_SIMPLIFY: U64 = 4u64
+const PT_PHIS: U64 = 5u64
+const PT_GVN: U64 = 6u64
+const PT_DCE: U64 = 7u64
+const PT_FACTS: U64 = 8u64
+const PT_CFG: U64 = 9u64
+const PT_LICM: U64 = 10u64
+const PT_BCE: U64 = 11u64
+const PT_INLINE: U64 = 12u64
+const PT_SROA: U64 = 13u64
+const PT_UNROLL: U64 = 14u64
+const PT_VEC: U64 = 15u64
+const PT_SLP: U64 = 16u64
+const PT_ROTATE: U64 = 17u64
+const PT_ISEL: U64 = 18u64
+const PT_REGALLOC: U64 = 19u64
+const PT_EMIT: U64 = 20u64
+const PT_IMAGE: U64 = 21u64
+const PT_COUNT: U64 = 22u64
+
+// The time source of the pass timers: the command line's monotonic Clock (for --time), or NoClock
+// in the in-memory entry (src/api.clvr), which holds no capability. Dispatch is static (each
+// caller gets its own copy of the pipeline), so the timers cost the CLI nothing new.
+trait NatTime {
+  fun natNow(&mut this): U64
+}
+impl NatTime for Clock {
+  fun natNow(&mut this): U64 = this.now()
+}
+data NoClock(val unused: U8)
+impl NatTime for NoClock {
+  fun natNow(&mut this): U64 = 0u64
+}
+
+// add the time since t to pass k; returns the current time
+partial fun <C: NatTime> tick(clk: &mut C, pt: &mut Buf<U64>, k: U64, t: U64): U64 {
+  val n = clk.natNow()
+  pt[k] = pt[k] + (n - t)
+  n
+}
+
+// the scalar optimizer on one function (passes selectable by mask for debugging)
+partial fun <C: NatTime> optimizeFn(m: &mut M, f: U32, loops: Bool, clk: &mut C, pt: &mut Buf<U64>) {
+  val pm = m.regs[R_PASSMASK]
+  var t = clk.natNow()
+  for (round in 0u64 until 2u64) {
+    if ((pm & 1u64) != 0u64) { val a = m.sccp(f); if (!m.verifyFn(f, b"sccp")) { return } }
+    t = tick(clk, pt, PT_SCCP, t)
+    if ((pm & 2u64) != 0u64) { val b = m.simplify(f); if (!m.verifyFn(f, b"simplify")) { return } }
+    t = tick(clk, pt, PT_SIMPLIFY, t)
+    val c = m.simplifyPhis(f)
+    if (!m.verifyFn(f, b"simplifyPhis")) { return }
+    t = tick(clk, pt, PT_PHIS, t)
+    if ((pm & 4u64) != 0u64) { val d = m.gvn(f); if (!m.verifyFn(f, b"gvn")) { return } }
+    t = tick(clk, pt, PT_GVN, t)
+    val e = m.dce(f)
+    if (!m.verifyFn(f, b"dce")) { return }
+    t = tick(clk, pt, PT_DCE, t)
+    if ((pm & 2048u64) != 0u64) { val fe = m.factsElim(f); if (!m.verifyFn(f, b"factsElim")) { return } }
+    t = tick(clk, pt, PT_FACTS, t)
+    if ((pm & 8u64) != 0u64) {
+      val g = m.simplifyCfg(f)
+      if (!m.verifyFn(f, b"simplifyCfg")) { return }
+      val ic = m.ifConvert(f)
+      if (!m.verifyFn(f, b"ifConvert")) { return }
+      if (ic > 0u64) {
+        val g2 = m.simplifyCfg(f)
+        val sm = m.simplify(f)
+        if (!m.verifyFn(f, b"ifConvert-post")) { return }
+      }
+    }
+    t = tick(clk, pt, PT_CFG, t)
+    if (loops) {
+      if ((pm & 16u64) != 0u64) { val h = m.licm(f); if (!m.verifyFn(f, b"licm")) { return } }
+      t = tick(clk, pt, PT_LICM, t)
+      if ((pm & 32u64) != 0u64) { val i = m.bce(f); if (!m.verifyFn(f, b"bce")) { return } }
+      t = tick(clk, pt, PT_BCE, t)
+      if ((pm & 2u64) != 0u64) { val j = m.simplify(f); if (!m.verifyFn(f, b"simplify2")) { return } }
+      t = tick(clk, pt, PT_SIMPLIFY, t)
+      if ((pm & 4u64) != 0u64) { val k = m.gvn(f); if (!m.verifyFn(f, b"gvn2")) { return } }
+      t = tick(clk, pt, PT_GVN, t)
+      val l = m.dce(f)
+      t = tick(clk, pt, PT_DCE, t)
+      if ((pm & 8u64) != 0u64) { val n = m.simplifyCfg(f); if (!m.verifyFn(f, b"simplifyCfg2")) { return } }
+      t = tick(clk, pt, PT_CFG, t)
+    }
+  }
+}
+
+// SSA construction and the scalar optimizer for every defined function
+partial fun <C: NatTime> optimizeModule(m: &mut M, opt: U64, clk: &mut C, pt: &mut Buf<U64>) {
+  val nf = m.fName.len
+  // the runtime's allocators and cold slow paths stay out-of-line: allocators return fresh objects
+  // for alias analysis, and keeping slow paths out-of-line lets hot helpers (s32/s64/cow) inline cleanly
+  val ba = m.findFn(b"__rt_buf_new")
+  if (ba != NONE) { m.fFlags[ba.toU64()] = m.fFlags[ba.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val bas = m.findFn(b"__rt_buf_new_slow")
+  if (bas != NONE) { m.fFlags[bas.toU64()] = m.fFlags[bas.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val bw = m.findFn(b"__rt_buf_with_cap")
+  if (bw != NONE) { m.fFlags[bw.toU64()] = m.fFlags[bw.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val bws = m.findFn(b"__rt_buf_with_cap_slow")
+  if (bws != NONE) { m.fFlags[bws.toU64()] = m.fFlags[bws.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val al = m.findFn(b"__rt_alloc")
+  if (al != NONE) { m.fFlags[al.toU64()] = m.fFlags[al.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val ac = m.findFn(b"__rt_alloc_cls")
+  if (ac != NONE) { m.fFlags[ac.toU64()] = m.fFlags[ac.toU64()] | FF_ALLOC | FF_NOINLINE }
+  val bc = m.findFn(b"__rt_buf_clone")
+  if (bc != NONE) { m.fFlags[bc.toU64()] = m.fFlags[bc.toU64()] | FF_ALLOC | FF_NOINLINE | FF_PRESERVE }
+  val br = m.findFn(b"__rt_buf_reserve")
+  if (br != NONE) { m.fFlags[br.toU64()] = m.fFlags[br.toU64()] | FF_NOINLINE | FF_PRESERVE }
+  val bf = m.findFn(b"__rt_buf_free")
+  if (bf != NONE) { m.fFlags[bf.toU64()] = m.fFlags[bf.toU64()] | FF_NOINLINE | FF_PRESERVE }
+  val bfs = m.findFn(b"__rt_buf_free_slow")
+  if (bfs != NONE) { m.fFlags[bfs.toU64()] = m.fFlags[bfs.toU64()] | FF_NOINLINE | FF_PRESERVE }
+  val bfd = m.findFn(b"__rt_buf_free_direct")
+  if (bfd != NONE) { m.fFlags[bfd.toU64()] = m.fFlags[bfd.toU64()] | FF_NOINLINE | FF_PRESERVE }
+  val bap = m.findFn(b"__rt_buf_append")
+  if (bap != NONE) { m.fFlags[bap.toU64()] = m.fFlags[bap.toU64()] | FF_NOINLINE }
+  val bcp = m.findFn(b"__rt_copy")
+  if (bcp != NONE) { m.fFlags[bcp.toU64()] = m.fFlags[bcp.toU64()] | FF_NOINLINE }
+  val bmc = m.findFn(b"__rt_memcpy")
+  if (bmc != NONE) { m.fFlags[bmc.toU64()] = m.fFlags[bmc.toU64()] | FF_NOINLINE }
+  val bmm = m.findFn(b"__rt_memmove")
+  if (bmm != NONE) { m.fFlags[bmm.toU64()] = m.fFlags[bmm.toU64()] | FF_NOINLINE }
+  var t = clk.natNow()
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) {
+      val fu = f.truncU32()
+      m.mem2reg(fu)
+      val c = m.simplifyPhis(fu)
+      val d = m.dce(fu)
+      if (!m.verifyFn(fu, b"mem2reg")) { return }
+    }
+  }
+  t = tick(clk, pt, PT_MEM2REG, t)
+  if (opt == 0u64) { return }
+  val zero = m.findFn(b"__rt_memset")
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) {
+      val fu = f.truncU32()
+      if (opt >= 2u64) { m.poolTables(fu, zero); if (!m.verifyFn(fu, b"poolTables")) { return } }
+      if (opt >= 2u64) { m.foldFloatBits(fu); if (!m.verifyFn(fu, b"foldFloatBits")) { return } }
+      if (opt >= 2u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { val s0 = m.sroa(fu); if (!m.verifyFn(fu, b"sroa0")) { return } }
+      optimizeFn(m, fu, false, clk, pt)
+      if (m.regs[R_NERR] > 0u64) { return }
+    }
+  }
+  t = clk.natNow()
+  if (opt >= 2u64 && (m.regs[R_PASSMASK] & 64u64) != 0u64) {
+    m.inlineModule()
+    if (!m.verifyModule(b"inline")) { return }
+  }
+  t = tick(clk, pt, PT_INLINE, t)
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) {
+      val fu = f.truncU32()
+      t = clk.natNow()
+      if (opt >= 2u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { val s = m.sroa(fu); if (!m.verifyFn(fu, b"sroa")) { return } }
+      t = tick(clk, pt, PT_SROA, t)
+      optimizeFn(m, fu, opt >= 2u64, clk, pt)
+      if (m.regs[R_NERR] > 0u64) { return }
+      if (opt >= 2u64 && (m.regs[R_PASSMASK] & 512u64) != 0u64) {
+        t = clk.natNow()
+        val un = m.unrollLoops(fu)
+        if (!m.verifyFn(fu, b"unroll")) { return }
+        t = tick(clk, pt, PT_UNROLL, t)
+        if (un > 0u64) {
+          optimizeFn(m, fu, false, clk, pt)
+          if (m.regs[R_NERR] > 0u64) { return }
+          if ((m.regs[R_PASSMASK] & 128u64) != 0u64) { val s2 = m.sroa(fu); if (!m.verifyFn(fu, b"sroa2")) { return } }
+          optimizeFn(m, fu, true, clk, pt)
+          if (m.regs[R_NERR] > 0u64) { return }
+        }
+      }
+      if (opt >= 2u64 && (m.regs[R_PASSMASK] & 256u64) != 0u64) {
+        t = clk.natNow()
+        val v = m.vectorizeLoops(fu)
+        if (!m.verifyFn(fu, b"vectorizeLoops")) { return }
+        t = tick(clk, pt, PT_VEC, t)
+        if (v > 0u64) { optimizeFn(m, fu, false, clk, pt); if (m.regs[R_NERR] > 0u64) { return } }
+      }
+      if (opt >= 2u64 && (m.regs[R_PASSMASK] & 1024u64) != 0u64) {
+        t = clk.natNow()
+        val sv = m.slpVectorize(fu)
+        if (!m.verifyFn(fu, b"slpVectorize")) { return }
+        if (sv > 0u64) {
+          val d1 = m.dce(fu)
+          val g1 = m.gvn(fu)
+          if (!m.verifyFn(fu, b"slp-post")) { return }
+        }
+        t = tick(clk, pt, PT_SLP, t)
+      }
+      if (opt >= 2u64) {
+        t = clk.natNow()
+        val rt = m.rotateLoops(fu)
+        if (!m.verifyFn(fu, b"rotateLoops")) { return }
+        if (m.regs[R_TARGET] != 1u64 && (m.regs[R_PASSMASK] & 4096u64) != 0u64) {
+          m.optimizeMinChain(fu)
+          if (!m.verifyFn(fu, b"optimizeMinChain")) { return }
+        }
+        t = tick(clk, pt, PT_ROTATE, t)
+      }
+    }
+  }
+  markNoVec(m)
+}
+
+// mark functions whose transitive call graph uses no float/vector registers (FF_NOVEC) so
+// FF_PRESERVE cold helpers skip saving/restoring v0..v31 (64 insns + 512 B frame traffic)
+partial fun markNoVec(m: &mut M) {
+  val nf = m.fName.len
+  var usesV = Buf<U8>.zeros(nf)
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 0u8) {
+      usesV[f] = 1u8
+    } else {
+      val bs = m.blocksOf(f.truncU32())
+      var uv = false
+      for (k in 0u64 until bs.len) {
+        var i = m.bFirst[bs[k].toU64()]
+        while (i != NONE && !uv) {
+          val ii = i.toU64()
+          val op = m.iOp[ii]
+          val ty = m.iTy[ii]
+          if (isVecTy(ty) || isFltTy(ty) || op == O_CALLI) { uv = true }
+          val a = m.iA[ii]; if (!uv && a != NONE && (isVecTy(m.iTy[a.toU64()]) || isFltTy(m.iTy[a.toU64()]))) { uv = true }
+          val b = m.iB[ii]; if (!uv && b != NONE && (isVecTy(m.iTy[b.toU64()]) || isFltTy(m.iTy[b.toU64()]))) { uv = true }
+          if (!uv && op == O_CALL && m.fDefined[m.iImm[ii]] == 0u8) { uv = true }
+          i = m.iNext[ii]
+        }
+        if (uv) { break }
+      }
+      if (uv) { usesV[f] = 1u8 }
+    }
+  }
+  var ch = true
+  while (ch) {
+    ch = false
+    for (f in 0u64 until nf) {
+      if (m.fDefined[f] == 1u8 && usesV[f] == 0u8) {
+        val bs = m.blocksOf(f.truncU32())
+        for (k in 0u64 until bs.len) {
+          var i = m.bFirst[bs[k].toU64()]
+          while (i != NONE) {
+            val ii = i.toU64()
+            if (m.iOp[ii] == O_CALL && usesV[m.iImm[ii]] != 0u8) { usesV[f] = 1u8; ch = true; break }
+            i = m.iNext[ii]
+          }
+          if (usesV[f] != 0u8) { break }
+        }
+      }
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && usesV[f] == 0u8) { m.fFlags[f] = m.fFlags[f] | FF_NOVEC }
+  }
+}
+
+partial fun <C: NatTime> backendA64(m: &mut M, f: U32, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool {
+  var t = clk.natNow()
+  m.splitCriticalEdges(f)
+  m.layoutBlocks(f)
+  var c = newCfg()
+  m.computeCfg(f, c)
+  var lp = newLoops()
+  m.findLoops(f, c, lp)
+  var mf = newMf()
+  setupA64(mf, m.regs[R_TARGET])
+  var sel = newIsel()
+  selectA64(m, f, mf, sel, lp)
+  if (mf.regs[15u64] != 0u64) {
+    errs.append(b"instruction selection failed (code ")
+    appendU64(errs, mf.regs[15u64])
+    errs.append(b") in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  // flag-setting compares and calls are kept even when their result register is unused
+  var se = Buf<U8>()
+  se.push(A_CMP)
+  se.push(A_CMPI)
+  se.push(A_TSTI)
+  se.push(A_ADDS)
+  se.push(A_ADCS)
+  se.push(A_SUBS)
+  se.push(A_SBCS)
+  se.push(A_ADDSI)
+  se.push(A_SUBSI)
+  se.push(A_FCMP)
+  se.push(A_SVC)
+  se.push(A_BL)
+  se.push(A_BLR)
+  se.push(A_DMB)
+  se.push(A_ATADD)
+  se.push(A_ATCLR)
+  se.push(A_ATSET)
+  se.push(A_ATEOR)
+  se.push(A_ATSWP)
+  se.push(A_ATCAS)
+  se.push(A_ATLD)
+  se.push(A_ATST)
+  t = tick(clk, pt, PT_ISEL, t)
+  val dd = mf.deadDefs(se)
+  mf.regs[MR_FORCELS] = m.regs[R_FORCELS]
+  mf.regs[MR_LSVREGS] = m.regs[R_LSVREGS]
+  if (!mf.allocate()) {
+    errs.append(b"register allocation failed in ")
+    m.appendSym(errs, m.fName[f.toU64()])
+    errs.push(10u8)
+    return false
+  }
+  o.stats[0] = o.stats[0] + mf.regs[MR_SPILLED]
+  if (mf.regs[MR_MAXV] > o.stats[1]) { o.stats[1] = mf.regs[MR_MAXV] }
+  o.stats[2] = o.stats[2] + mf.regs[MR_LINEAR]
+  t = tick(clk, pt, PT_REGALLOC, t)
+  emitA64(m, f, mf, o)
+  t = tick(clk, pt, PT_EMIT, t)
+  true
+}
+
+// dead-function elimination before optimization: only functions reachable through calls and
+// function addresses from the entry, the trap handler (called by every trap stub) and exported
+// functions are optimized and emitted; the rest of the runtime is dropped. Returns how many
+// functions were dropped.
+partial fun pruneUnreachable(m: &mut M): U64 {
+  val nf = m.fName.len
+  var live = Buf<U8>.zeros(nf)
+  var work = Buf<U32>()
+  for (f in 0u64 until nf) {
+    val nm = m.symBytes(m.fName[f])
+    val root = bytesEq(nm, b"__nat_start") || bytesEq(nm, b"__rt_trap") || m.fExport[f] != 0u8 || (m.fFlags[f] & FF_EXPORT) != 0u64
+    if (root && m.fDefined[f] == 1u8) {
+      live[f] = 1u8
+      work.push(f.truncU32())
+    }
+  }
+  while (work.len > 0u64) {
+    val f = work[work.len - 1u64]
+    work.pop()
+    val bs = m.blocksOf(f)
+    for (k in 0u64 until bs.len) {
+      var i = m.bFirst[bs[k].toU64()]
+      while (i != NONE) {
+        val op = m.iOp[i.toU64()]
+        if (op == O_CALL || op == O_FADDR) {
+          val g = m.iImm[i.toU64()]
+          if (g < nf && live[g] == 0u8) {
+            live[g] = 1u8
+            if (m.fDefined[g] == 1u8) { work.push(g.truncU32()) }
+          }
+        }
+        i = m.iNext[i.toU64()]
+      }
+    }
+  }
+  var dropped = 0u64
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && live[f] == 0u8) {
+      m.fDefined[f] = 0u8
+      dropped = dropped + 1u64
+    }
+  }
+  dropped
+}
+
+partial fun <C: NatTime> buildModule(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool =
+  buildModuleEx(m, target, opt, o, errs, clk, pt, true)
+
+// a library without a process entry (a cached runtime object, src/obj_cache.clvr): the same build
+// without the _start stub, so its text starts with its first function
+partial fun <C: NatTime> buildLibrary(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>): Bool =
+  buildModuleEx(m, target, opt, o, errs, clk, pt, false)
+
+partial fun <C: NatTime> buildModuleEx(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs: &mut Buf<U8>, clk: &mut C, pt: &mut Buf<U64>, withStart: Bool): Bool {
+  val t0 = clk.natNow()
+  o.stats[3] = pruneUnreachable(m)
+  val t1 = tick(clk, pt, PT_PRUNE, t0)
+  optimizeModule(m, opt, clk, pt)
+  if (m.regs[R_NERR] > 0u64) {
+    errs.append(m.errs)
+    return false
+  }
+  val nf = m.fName.len
+  for (f in 0u64 until nf) { o.fnOff.push(0xFFFFFFFFFFFFFFFFu64) }
+  if (withStart && target == 1u64) { emitStartX64(m, o) }
+  if (withStart && target == 2u64) { emitStartLinuxA64(m, o) }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8) {
+      if (target != 1u64) {
+        if (!backendA64(m, f.truncU32(), o, errs, clk, pt)) { return false }
+      } else {
+        if (!backendX64(m, f.truncU32(), o, errs, clk, pt)) { return false }
+      }
+    }
+  }
+  true
+}

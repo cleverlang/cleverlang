@@ -571,7 +571,6 @@ partial def trInst (i : Inst) : TM (List Inst × Option (Nat × Nat)) := do
   | _ => pure ([i], none)
 end
 
-/-- The allocas of a body, in order. -/
 partial def replaceSave (save : List Inst) (xs : List Inst) : List Inst := xs.flatMap fun
   | .call .direct [] n [] => if n == saveMarker then save else [.call .direct [] n []]
   | .block l b => [.block l (replaceSave save b)]

@@ -1,0 +1,329 @@
+// One anonymous mapping per group. Header: mutex, count, region, bytes,
+// profile, image, imageLen, FIFO head/tail, registration epoch, launch gate.
+// Each member: 128-byte descriptor, 64-byte wait node, two one-word ports.
+// The mapping itself scopes region identity and generation: no handle can
+// outlive the join barrier, and each new mapping starts with an empty FIFO.
+unsafe fun domainMapping(n: U64): RawPtr {
+  val base = kernel(nr(222, 9), 0, n, 3, 34, sysFail, 0)
+  ptr(if (failed(base)) 0u64 else base)
+}
+unsafe fun member(g: RawPtr, i: U64): RawPtr = offset(g, 128u64 +% i *% 256)
+unsafe fun currentDomain(): RawPtr = getPtr(tls(tlsDomain), 0)
+unsafe fun domainGroup(): RawPtr = getPtr(tls(tlsDomain), 8)
+unsafe fun checkedMember(i: U32): RawPtr {
+  val g = domainGroup()
+  if (i.toU64() >= wordAt(g, 8)) { die(125) }
+  member(g, i.toU64())
+}
+unsafe fun domainInstall(d: RawPtr, t: RawPtr, id: U64) {
+  putWord(d, 24, addr(t))
+  putWord(d, 112, addr(d) +% 128)
+  putWord(t, 0, addr(t))
+  putWord(t, 8, id)
+  putWord(t, tlsDomain, addr(d))
+  putWord(t, tlsDomain +% 8, wordAt(d, 104))
+  putWord(t, tlsEndpoint, id +% 2)
+}
+unsafe fun signalEpoch(p: RawPtr) {
+  sysabi_fetchAdd32(p, 1, release)
+  wake(p, 2147483647)
+}
+unsafe fun stopped(d: RawPtr): Bool = sysabi_load32(offset(d, 4), acquire) != 0
+unsafe fun finished(d: RawPtr): Bool = sysabi_load32(d, acquire) != 0
+
+// Single publisher. Completion is not a reclamation barrier. The kernel
+// join below must still complete, even when the exit payload is visible.
+unsafe fun domainFinish(d: RawPtr, tag: U64, reason: U64, site: U64, result: U64) {
+  put32(d, 64, tag)
+  put32(d, 68, reason)
+  putWord(d, 72, site)
+  putWord(d, 80, result)
+  sysabi_store32(d, 1, release)
+  signalEpoch(offset(d, 192))
+  signalEpoch(offset(domainGroup(), 72))
+  domainExitThread()
+  die(126)
+}
+unsafe fun sysio_domainFail(reason: U32, site: U64) {
+  if (privateHeap()) { domainFinish(currentDomain(), 1, reason.toU64(), site, 0) }
+}
+unsafe fun sysio_domainCut() {
+  if (privateHeap() && stopped(currentDomain())) { domainFinish(currentDomain(), 2, 0, 0, 0) }
+}
+unsafe partial fun domainBootstrap() {
+  val d = currentDomain()
+  putWord(d, 120, wordAt(tls(32), 0))
+  val gate = offset(domainGroup(), 76)
+  while (sysabi_load32(gate, acquire) == 0) { park(gate, 0) }
+  sysio_domainCut()
+  val result = sysabi_domainWorker(tls(tlsEndpoint), wordAt(tls(8), 0).truncU32())
+  domainFinish(d, 0, 0, 0, result)
+}
+unsafe partial fun domainReap(d: RawPtr) {
+  if (sysabi_load32(d, acquire) == 2) { return }
+  domainJoinThread(d)
+  // Covers live large allocations, small-block slabs, arena chains and
+  // spare chunks, including the partially constructed graph of a trap.
+  var p = wordAt(d, 88)
+  while (p != 0) {
+    val next = wordAt(ptr(p), 0)
+    unmap(ptr(p), wordAt(ptr(p), 16))
+    p = next
+  }
+  putWord(d, 88, 0)
+  sysabi_store32(d, 2, release)
+}
+unsafe partial fun clever_domain_exit(cap: RawPtr, id: U32, field: U32): U64 {
+  val d = checkedMember(id)
+  domainReap(d)
+  if (field == 0) { return get32(d, 64) }
+  if (field == 1) { return get32(d, 68) }
+  if (field == 2) wordAt(d, 72) else wordAt(d, 80)
+}
+unsafe fun clever_domain_count(cap: RawPtr): U32 = wordAt(domainGroup(), 8).truncU32()
+unsafe fun clever_domain_worker_length(cap: RawPtr): U64 = wordAt(domainGroup(), 48)
+unsafe fun clever_domain_worker_byte(cap: RawPtr, at: U64): U8 {
+  val g = domainGroup()
+  if (at >= wordAt(g, 48)) { sysio_domainFail(3, 0) }
+  byteAt(getPtr(g, 40), at).truncU8()
+}
+
+// Every published access uses the immutable profile. Mixed always uses
+// one aligned 64-bit cell, including reads and the comparison in wait.
+fun domainWidth(w: U64): Bool = w == 1 || w == 2 || w == 4 || w == 8
+unsafe fun checkShared(g: RawPtr, at: U64, w: U64) {
+  val n = wordAt(g, 24)
+  val profile = wordAt(g, 32)
+  if (!domainWidth(w) || (profile != 0 && profile != w) || w > n || at > n -% w || (at & (w -% 1)) != 0) {
+    sysio_domainFail(3, 0)
+    die(125)
+  }
+}
+unsafe fun readShared(g: RawPtr, at: U64, w: U64): U64 {
+  val base = getPtr(g, 16)
+  if (wordAt(g, 32) != 0) { return sysabi_uniform(offset(base, at), w, 0, 0, 0) }
+  val x = sysabi_load(offset(base, at & ~7u64), seqCst)
+  (x >> ((at & 7) *% 8)) & (sysFail >> (64u64 -% w *% 8))
+}
+unsafe fun clever_domain_load32(cap: RawPtr, at: U64): U32 {
+  val g = domainGroup()
+  checkShared(g, at, 4)
+  readShared(g, at, 4).truncU32()
+}
+unsafe fun clever_domain_load64(cap: RawPtr, at: U64): U64 {
+  val g = domainGroup()
+  checkShared(g, at, 8)
+  readShared(g, at, 8)
+}
+unsafe partial fun clever_domain_worker_atomic(cap: RawPtr, op: U32, width: U32, at: U64, x: U64, expected: U64): U64 {
+  val g = domainGroup()
+  val w = width.toU64()
+  checkShared(g, at, w)
+  if (op > 8) { sysio_domainFail(13, 0); return 0 }
+  val base = getPtr(g, 16)
+  if (wordAt(g, 32) != 0) { return sysabi_uniform(offset(base, at), w, op.toU64(), x, expected) }
+  val p = offset(base, at & ~7u64)
+  val shift = (at & 7) *% 8
+  val mask = sysFail >> (64u64 -% w *% 8)
+  while (true) {
+    val cell = sysabi_load(p, seqCst)
+    val old = (cell >> shift) & mask
+    if (op == 0 || (op == 4 && old != (expected & mask))) { return old }
+    var v = x
+    if (op == 2) { v = old +% x }
+    if (op == 5) { v = old -% x }
+    if (op == 6) { v = old & x }
+    if (op == 7) { v = old | x }
+    if (op == 8) { v = old ^ x }
+    val next = (cell & ~(mask << shift)) | ((v & mask) << shift)
+    if (sysabi_cas(p, cell, next, seqCst)) { return if (op == 1) 0u64 else old }
+    sysio_domainCut()
+  }
+  0
+}
+
+// Intrusive FIFO of pinned nodes. Phase 1 is registered, 2 notified,
+// 3 timed out, 4 cancelled. Only the mutex owner may claim a node.
+unsafe fun claimWait(g: RawPtr, node: RawPtr, phase: U32) {
+  val prev = wordAt(node, 16)
+  val next = wordAt(node, 24)
+  if (prev == 0) { putWord(g, 56, next) } else { putWord(ptr(prev), 24, next) }
+  if (next == 0) { putWord(g, 64, prev) } else { putWord(ptr(next), 16, prev) }
+  sysabi_store32(node, phase, release)
+  if (phase != 3) { wake(node, 1) }
+}
+unsafe partial fun domainWait(at: U64, w: U64, expected: U64, ns: U64): U32 {
+  val d = currentDomain()
+  val g = domainGroup()
+  val node = getPtr(d, 112)
+  checkShared(g, at, w)
+  val start = if (ns == sysFail) 0u64 else sysabi_clock(false)
+  sysio_lock(g)
+  if (stopped(d)) { sysio_unlock(g); sysio_domainCut(); return 2 }
+  if (readShared(g, at, w) != expected) { sysio_unlock(g); return 1 }
+  if (ns == 0) { sysio_unlock(g); return 2 }
+  val tail = wordAt(g, 64)
+  putWord(node, 8, at)
+  putWord(node, 16, tail)
+  putWord(node, 24, 0)
+  if (tail == 0) { putWord(g, 56, addr(node)) } else { putWord(ptr(tail), 24, addr(node)) }
+  putWord(g, 64, addr(node))
+  sysabi_store32(node, 1, release)
+  signalEpoch(offset(g, 72))
+  sysio_unlock(g)
+  while (sysabi_load32(node, acquire) == 1) {
+    if (ns == sysFail) { park(node, 1) }
+    else {
+      val elapsed = sysabi_clock(false) -% start
+      if (elapsed < ns) { domainTimedPark(node, ns -% elapsed) }
+      else {
+        sysio_lock(g)
+        if (sysabi_load32(node, acquire) == 1) { claimWait(g, node, 3) }
+        sysio_unlock(g)
+      }
+    }
+  }
+  // Reacquire before reuse: the claiming wake has released its reference.
+  sysio_lock(g)
+  val phase = sysabi_load32(node, acquire)
+  sysio_unlock(g)
+  if (phase == 4) { sysio_domainCut() }
+  if (phase == 2) 0u32 else 2u32
+}
+unsafe partial fun clever_domain_worker_wait32(cap: RawPtr, at: U64, expected: U32, ns: U64): U32 =
+  domainWait(at, 4, expected.toU64(), ns)
+unsafe partial fun clever_domain_worker_wait64(cap: RawPtr, at: U64, expected: U64, ns: U64): U32 =
+  domainWait(at, 8, expected, ns)
+unsafe partial fun clever_domain_notify(cap: RawPtr, at: U64, count: U32): U32 {
+  val g = domainGroup()
+  val w = wordAt(g, 32)
+  checkShared(g, at, if (w == 8) 8u64 else 4u64)
+  sysio_lock(g)
+  var node = wordAt(g, 56)
+  var claimed = 0u32
+  while (node != 0 && claimed < count) {
+    val next = wordAt(ptr(node), 24)
+    if (wordAt(ptr(node), 8) == at) {
+      claimWait(g, ptr(node), 2)
+      claimed = claimed +% 1
+    }
+    node = next
+  }
+  sysio_unlock(g)
+  claimed
+}
+unsafe partial fun clever_domain_worker_notify(cap: RawPtr, at: U64, count: U32): U32 =
+  clever_domain_notify(cap, at, count)
+unsafe partial fun clever_domain_waiters(cap: RawPtr, at: U64, count: U32): U32 {
+  val g = domainGroup()
+  val epoch = offset(g, 72)
+  while (true) {
+    sysio_lock(g)
+    val before = sysabi_load32(epoch, acquire)
+    var n = 0u32
+    var live = 0u32
+    for (i in 0u64 until wordAt(g, 8)) {
+      val d = member(g, i)
+      if (!finished(d)) { live = live +% 1 }
+      val node = getPtr(d, 112)
+      if (sysabi_load32(node, acquire) == 1 && wordAt(node, 8) == at) { n = n +% 1 }
+    }
+    sysio_unlock(g)
+    if (n >= count || live < count) { return n }
+    park(epoch, before.toU64())
+  }
+  0
+}
+
+// Each direction is a bounded FIFO of capacity one. Check, publish and
+// sample the epoch under the same mutex. Completion signals the epoch
+// after publishing state, so a concurrent park cannot miss termination.
+unsafe partial fun portTransfer(d: RawPtr, reply: Bool, send: Bool, value: U64, dst: RawPtr): Bool {
+  val g = domainGroup()
+  val q = offset(d, 192)
+  val slot = offset(q, if (reply) 32u64 else 16u64)
+  while (true) {
+    sysio_lock(g)
+    val before = sysabi_load32(q, acquire)
+    val closed = wordAt(q, 8) != 0 || finished(d) || stopped(d)
+    val full = wordAt(slot, 0) != 0
+    if ((!send && full) || (send && !full && !closed)) {
+      if (send) { putWord(slot, 8, value); putWord(slot, 0, 1) }
+      else { putWord(dst, 0, wordAt(slot, 8)); putWord(slot, 0, 0) }
+      signalEpoch(q)
+      sysio_unlock(g)
+      return true
+    }
+    sysio_unlock(g)
+    if (closed) { sysio_domainCut(); return false }
+    park(q, before.toU64())
+  }
+  false
+}
+unsafe partial fun clever_domain_send(cap: RawPtr, id: U32, x: U64): Bool =
+  portTransfer(checkedMember(id), false, true, x, ptr(0))
+unsafe partial fun clever_domain_receive(cap: RawPtr, id: U32, dst: RawPtr): Bool =
+  portTransfer(checkedMember(id), true, false, 0, dst)
+unsafe partial fun clever_domain_worker_receive(cap: RawPtr, dst: RawPtr): Bool =
+  portTransfer(currentDomain(), false, false, 0, dst)
+unsafe partial fun clever_domain_worker_reply(cap: RawPtr, x: U64): Bool =
+  portTransfer(currentDomain(), true, true, x, ptr(0))
+unsafe partial fun closeMember(d: RawPtr, cancel: Bool) {
+  val g = domainGroup()
+  sysio_lock(g)
+  if (cancel) {
+    sysabi_store32(offset(d, 4), 1, release)
+    val node = getPtr(d, 112)
+    if (sysabi_load32(node, acquire) == 1) { claimWait(g, node, 4) }
+  }
+  putWord(d, 200, 1)
+  signalEpoch(offset(d, 192))
+  sysio_unlock(g)
+}
+unsafe partial fun clever_domain_close(cap: RawPtr, id: U32) { closeMember(checkedMember(id), false) }
+unsafe partial fun clever_domain_cancel(cap: RawPtr, id: U32) { closeMember(checkedMember(id), true) }
+
+unsafe partial fun clever_domain_run(cap: RawPtr, count: U32, mem: RawPtr, image: RawPtr, len: U64, io: RawPtr): U8 {
+  val n = count.toU64()
+  val bytes = wordAt(mem, 0)
+  val w = wordAt(mem, 8)
+  if (n == 0 || n > 64 || bytes > sysMax || len > sysMax || (w != 0 && !domainWidth(w))) { return 126 }
+  val total = 128u64 +% n *% 256 +% ((bytes +% 7) & ~7u64)
+  val g = domainMapping(total)
+  if (!sysabi_present(g)) { return 126 }
+  val frozen = domainMapping(len +% 1)
+  if (!sysabi_present(frozen)) { unmap(g, total); return 126 }
+  sysio_memcpy(frozen, image, len)
+  if (!domainReadOnly(frozen, len +% 1)) { unmap(frozen, len +% 1); unmap(g, total); return 126 }
+  putWord(g, 8, n)
+  putWord(g, 16, addr(member(g, n)))
+  putWord(g, 24, bytes)
+  putWord(g, 32, w)
+  putWord(g, 40, addr(frozen))
+  putWord(g, 48, len)
+  putWord(tls(tlsDomain), 8, addr(g))
+  var launched = 0u64
+  for (i in 0u64 until n) {
+    val d = member(g, i)
+    putWord(d, 104, addr(g))
+    if (!domainLaunch(d, i)) { break }
+    launched = launched +% 1
+  }
+  if (launched != n) {
+    for (i in 0u64 until launched) { closeMember(member(g, i), true) }
+  }
+  val gate = offset(g, 76)
+  sysabi_store32(gate, 1, release)
+  wake(gate, 2147483647)
+  var status = 126u8
+  if (launched == n) {
+    putWord(tls(tlsEndpoint), 0, 0)
+    status = sysabi_domainIngress(io, tls(tlsEndpoint))
+    for (i in 0u64 until n) { closeMember(member(g, i), true) }
+  }
+  for (i in 0u64 until launched) { domainReap(member(g, i)) }
+  putWord(tls(tlsDomain), 8, 0)
+  unmap(frozen, len +% 1)
+  unmap(g, total)
+  status
+}

@@ -1191,12 +1191,162 @@ cap class Proc models ProcAt {
     (Proc(2u64 *% this.stream +% 1u64, 0), Proc(2u64 *% this.stream +% 2u64, 0))
 }
 
+// Native libraries and their callback ABI have the authority of this process.
+// This capability is never part of Io. The interpreter cannot load libraries.
+pure extern fun ioAddonAnswer(stream: U64, n: U64): U64
+data NativeAddonAt(val stream: U64, val ops: U64)
+fun NativeAddonAt.answer(&mut this): U64 {
+  val r = ioAddonAnswer(this.stream, this.ops)
+  this = NativeAddonAt(this.stream, this.ops +% 1)
+  r
+}
+fun NativeAddonAt.open(&mut this, path: &Bytes): U64 = this.answer()
+fun NativeAddonAt.sym(&mut this, handle: U64, name: &Bytes): U64 = this.answer()
+fun NativeAddonAt.callNapiInit(&mut this, fnPtr: U64, env: U64, exports: U64): U64 = this.answer()
+fun NativeAddonAt.close(&mut this, handle: U64): U64 = this.answer()
+fun NativeAddonAt.registration(&mut this): U64 = this.answer()
+fun NativeAddonAt.address(&mut this): U64 = this.answer()
+fun NativeAddonAt.pin(&mut this, bytes: &mut Bytes): U64 = this.answer()
+fun NativeAddonAt.read(&mut this, p: U64, width: U64): U64 = this.answer()
+fun NativeAddonAt.write(&mut this, p: U64, width: U64, x: U64) { this.answer() }
+
+@world
+cap class NativeAddon models NativeAddonAt {
+  extern fun open(&mut this, path: &Bytes): U64 = "clever_addon_open"
+  extern fun sym(&mut this, handle: U64, name: &Bytes): U64 = "clever_addon_sym"
+  extern fun callNapiInit(&mut this, fnPtr: U64, env: U64, exports: U64): U64 = "clever_addon_call"
+  extern fun close(&mut this, handle: U64): U64 = "clever_addon_close"
+  extern fun registration(&mut this): U64 = "clever_addon_registration"
+
+  // Trusted FFI marshalling only. The receiver and pinned buffer must not
+  // move, resize, share or expire while foreign code holds their addresses.
+  extern fun address(&mut this): U64 = "clever_addon_address"
+  extern fun pin(&mut this, bytes: &mut Bytes): U64 = "clever_addon_pin"
+  extern fun read(&mut this, p: U64, width: U64): U64 = "clever_addon_read"
+  extern fun write(&mut this, p: U64, width: U64, x: U64) = "clever_addon_write"
+}
+
+// A constructor-based addon passes this record instead of exporting its
+// initializer. Only the constructor callback gets this one-way capability.
+data NativeModuleAt(val versionFlags: U64, val filename: U64, val init: U64)
+fun NativeModuleAt.register(&this) {}
+@world
+cap class NativeModule models NativeModuleAt {
+  extern fun register(&this) = "clever_addon_register"
+}
+
 // ---- the root ---------------------------------------------------------------------------
 
 // what `main` receives (keep 8 fields for tuple destructuring; opt into `Jit` or `Proc` via
 // `main(io: Io, jit: Jit)`)
 data Io(val out: Out, val err: Out, val inp: In, val fs: Fs, val clock: Clock, val rng: Rng,
   val net: Net, val args: Args)
+
+// ---- structured domains (§10.13–18) ---------------------------------------------------
+// SharedMem describes a fresh zero-filled region, never an address. Width
+// in bytes: 0 for Mixed; otherwise every access has that exact width.
+data SharedMem(val bytes: U64, val width: U64)
+data DomainExit(val ok: Bool, val trapped: Bool, val cancelled: Bool,
+  val reason: U32, val site: U64, val result: U64)
+
+// Each endpoint consumes its own event transcript. The scheduler supplies
+// a legal joint history; a proof without a history hypothesis must hold
+// for every transcript. Separate lanes carry a status and a payload.
+pure extern fun ioDomainAnswer(stream: U64, step: U64, lane: U64): U64
+data ThreadsAt(val step: U64)
+data DomainAt(val stream: U64, val step: U64)
+data PortsAt(val step: U64)
+
+fun ThreadsAt.run(&mut this, n: U32, mem: SharedMem, image: &Bytes, io: &mut Io): U8 {
+  val status = ioDomainAnswer(0, this.step, 0)
+  this = ThreadsAt(this.step +% 1)
+  status.truncU8()
+}
+@world
+cap class Threads models ThreadsAt {
+  extern fun run(&mut this, n: U32, mem: SharedMem, image: &Bytes, io: &mut Io): U8 = "clever_domain_run"
+}
+
+fun DomainAt.event(&mut this): U64 {
+  val r = ioDomainAnswer(this.stream, this.step, 0)
+  this = DomainAt(this.stream, this.step +% 1)
+  r
+}
+fun DomainAt.imageLen(&mut this): U64 = this.event()
+fun DomainAt.imageByte(&mut this, at: U64): U8 = this.event().truncU8()
+fun DomainAt.receive(&mut this, dst: &mut U64): Bool {
+  val v = ioDomainAnswer(this.stream, this.step, 1)
+  if (this.event() == 0) { return false }
+  dst = v
+  true
+}
+fun DomainAt.reply(&mut this, x: U64): Bool = this.event() != 0
+fun DomainAt.atomic(&mut this, op: U32, width: U32, at: U64, x: U64, expected: U64): U64 = this.event()
+fun DomainAt.wait32(&mut this, at: U64, expected: U32, ns: U64): U32 = this.event().truncU32()
+fun DomainAt.wait64(&mut this, at: U64, expected: U64, ns: U64): U32 = this.event().truncU32()
+fun DomainAt.notify(&mut this, at: U64, count: U32): U32 = this.event().truncU32()
+
+@world
+cap class Domain models DomainAt {
+  extern fun imageLen(&mut this): U64 = "clever_domain_worker_length"
+  extern fun imageByte(&mut this, at: U64): U8 = "clever_domain_worker_byte"
+  extern fun receive(&mut this, dst: &mut U64): Bool = "clever_domain_worker_receive"
+  extern fun reply(&mut this, x: U64): Bool = "clever_domain_worker_reply"
+  // load, store, add, swap, compare-exchange, sub, and, or, xor
+  extern fun atomic(&mut this, op: U32, width: U32, at: U64, x: U64, expected: U64): U64 = "clever_domain_worker_atomic"
+  fun load32(&mut this, at: U64): U32 = this.atomic(0, 4, at, 0, 0).truncU32()
+  fun load64(&mut this, at: U64): U64 = this.atomic(0, 8, at, 0, 0)
+  fun store32(&mut this, at: U64, x: U32) { this.atomic(1, 4, at, x.toU64(), 0) }
+  fun store64(&mut this, at: U64, x: U64) { this.atomic(1, 8, at, x, 0) }
+  fun fetchAdd32(&mut this, at: U64, x: U32): U32 = this.atomic(2, 4, at, x.toU64(), 0).truncU32()
+  fun fetchAdd64(&mut this, at: U64, x: U64): U64 = this.atomic(2, 8, at, x, 0)
+  fun swap32(&mut this, at: U64, x: U32): U32 = this.atomic(3, 4, at, x.toU64(), 0).truncU32()
+  fun cas32(&mut this, at: U64, expected: U32, x: U32): U32 = this.atomic(4, 4, at, x.toU64(), expected.toU64()).truncU32()
+  extern fun wait32(&mut this, at: U64, expected: U32, ns: U64): U32 = "clever_domain_worker_wait32"
+  extern fun wait64(&mut this, at: U64, expected: U64, ns: U64): U32 = "clever_domain_worker_wait64"
+  extern fun notify(&mut this, at: U64, count: U32): U32 = "clever_domain_worker_notify"
+}
+
+fun PortsAt.event(&mut this): U64 {
+  val r = ioDomainAnswer(1, this.step, 0)
+  this = PortsAt(this.step +% 1)
+  r
+}
+fun PortsAt.count(&mut this): U32 = this.event().truncU32()
+fun PortsAt.send(&mut this, id: U32, x: U64): Bool = this.event() != 0
+fun PortsAt.receive(&mut this, id: U32, dst: &mut U64): Bool {
+  val v = ioDomainAnswer(1, this.step, 1)
+  if (this.event() == 0) { return false }
+  dst = v
+  true
+}
+fun PortsAt.close(&mut this, id: U32) { this.event() }
+fun PortsAt.cancel(&mut this, id: U32) { this.event() }
+fun PortsAt.exitWord(&mut this, id: U32, field: U32): U64 = this.event()
+fun PortsAt.waiters(&mut this, at: U64, count: U32): U32 = this.event().truncU32()
+fun PortsAt.notify(&mut this, at: U64, count: U32): U32 = this.event().truncU32()
+fun PortsAt.load32(&mut this, at: U64): U32 = this.event().truncU32()
+fun PortsAt.load64(&mut this, at: U64): U64 = this.event()
+
+@world
+cap class Ports models PortsAt {
+  extern fun count(&mut this): U32 = "clever_domain_count"
+  extern fun send(&mut this, id: U32, x: U64): Bool = "clever_domain_send"
+  extern fun receive(&mut this, id: U32, dst: &mut U64): Bool = "clever_domain_receive"
+  extern fun close(&mut this, id: U32) = "clever_domain_close"
+  extern fun cancel(&mut this, id: U32) = "clever_domain_cancel"
+  extern fun exitWord(&mut this, id: U32, field: U32): U64 = "clever_domain_exit"
+  fun join(&mut this, id: U32): DomainExit {
+    val tag = this.exitWord(id, 0)
+    val reason = this.exitWord(id, 1).truncU32()
+    val site = this.exitWord(id, 2)
+    DomainExit(tag == 0, tag == 1, tag == 2, reason, site, this.exitWord(id, 3))
+  }
+  extern fun waiters(&mut this, at: U64, count: U32): U32 = "clever_domain_waiters"
+  extern fun notify(&mut this, at: U64, count: U32): U32 = "clever_domain_notify"
+  extern fun load32(&mut this, at: U64): U32 = "clever_domain_load32"
+  extern fun load64(&mut this, at: U64): U64 = "clever_domain_load64"
+}
 
 // Decode a borrowed entry from Fs.scanReadNames. Only offsets escape the borrow.
 // Pass the byte count without flags as end. Darwin stores an aligned record length

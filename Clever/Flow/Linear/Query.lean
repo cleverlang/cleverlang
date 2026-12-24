@@ -114,6 +114,19 @@ structure Kept where
   hint : String := ""
   deriving Repr, Inhabited
 
+/-- Explain the stable short codes of `clever checks` without changing its JSON schema. -/
+def Kept.explain (k : Kept) : String :=
+  let detail := match k.why with
+    | "memory" => "condition depends on a memory load with no sufficient bound"
+    | "budget" => "linear query or certificate search budget exhausted"
+    | "nonlinear" => "condition is outside the linear fact model"
+    | "wrap" => "arithmetic may wrap; exact linear reasoning is unsound"
+    | "opaque" => "condition depends on a call result or opaque value"
+    | "join" => "path merge discarded facts needed to prove the condition"
+    | "missing" => "available path facts do not rule out failure"
+    | reason => reason
+  if k.hint.isEmpty then detail else s!"{detail}; sufficient precondition: {k.hint}"
+
 /-- Boolean structure of a 1-bit atom (for splitting `&&`, `||` and `!` in branch,
 loop and assumption conditions). -/
 inductive BoolDef where
