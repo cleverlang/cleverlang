@@ -251,7 +251,7 @@ abbrev GM := StateT St EM
 /-- `bvClose`, remembered per goal. -/
 def bvMemo (cx : Cx) (g : G) : EM (Option Proof) := do
   let some r := cx.memo | bvClose cx g
-  let key := reprStr (g.tys, g.hyps, g.claim)
+  let key := (g.tys, g.hyps, g.claim)
   if let some ans := (← r.get)[key]? then return ans
   let ans ← bvClose cx g
   r.modify (·.insert key ans)
@@ -754,7 +754,7 @@ end
 engine above as its closing step. -/
 def grind (cx : Cx) (g : G) : EM Proof := do
   let cx ← if cx.memo.isSome then pure cx else do
-    let r ← IO.mkRef ({} : Std.HashMap String (Option Proof))
+    let r ← IO.mkRef ({} : Std.HashMap BVQuestion (Option Proof))
     pure { cx with memo := some r, grindSteps := some (← IO.mkRef 0) }
   if let some p ← grindClose cx g then return p
   try grindSimp cx (grindClose cx) g
@@ -799,7 +799,7 @@ by `simp` in `grind` mode (implications, conjunctions, `if`s, sequencing) down t
 of arrays. -/
 def ext (cx : Cx) (g : G) (k : G → EM Proof) : EM Proof := do
   let cx ← if cx.memo.isSome then pure cx else do
-    let r ← IO.mkRef ({} : Std.HashMap String (Option Proof))
+    let r ← IO.mkRef ({} : Std.HashMap BVQuestion (Option Proof))
     pure { cx with memo := some r, grindSteps := some (← IO.mkRef 0) }
   let isArrEq (g : G) : Bool := match g.claim with
     | .op2 .eq a _ => match wt cx.S g.tys a with

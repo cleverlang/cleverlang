@@ -1380,16 +1380,15 @@ def main(argv):
         return rows_, notes_
 
     rows = []  # (label, kind, {"check": Cell, target: Cell})
-    # programs run in parallel (each child process takes one of the --jobs slots); rows keep
-    # the programs' order
-    # the programs that took longest last time start first (out/difftest-times.json), so a
-    # slow one does not start near the end
+    # programs run in parallel (each child process takes one of the --jobs slots), those
+    # that took longest last time first (out/difftest-times.json), so a slow one does not start
+    # near the end; one never timed starts first. Rows keep the programs' order
     try:
         last = json.load(open(TIMES_FILE))
     except (OSError, ValueError):
         last = {}
     rels = [os.path.relpath(p, ROOT) for p in progs]
-    order = sorted(range(len(progs)), key=lambda i: -last.get(rels[i], 1e9))
+    order = sorted(range(len(progs)), key=lambda i: -(last.get(rels[i]) or 1e9))
     with cf.ThreadPoolExecutor(max(1, o.jobs)) as ex:
         futs = {i: ex.submit(cached_program, progs[i], names[i]) for i in order}
         per_prog = {}
@@ -1424,12 +1423,11 @@ def main(argv):
                 write_atomic(CACHE_DIR, k + ".json", json.dumps(
                     {"src": rel, "target": t, "rows": rec_rows, "notes": prog_notes}).encode())
                 stored += 1
-    took = dict(last)
-    for rel in set(rels):
-        took[rel] = 0.0
+    # a result reused from the cache took no time: that program keeps the time it had
+    ran = {}
     for dt, label, _ in TIMINGS:
-        if label in took:
-            took[label] = max(took[label], round(dt, 1))
+        ran[label] = max(ran.get(label, 0.0), round(dt, 2))
+    took = {**last, **{rel: ran[rel] for rel in set(rels) if rel in ran}}
     try:
         json.dump(took, open(TIMES_FILE, "w"), indent=0, sort_keys=True)
     except OSError:

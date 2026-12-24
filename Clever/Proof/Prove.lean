@@ -881,14 +881,14 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
       | _ => none
   let recSigOk := recSig.ok
   -- the solver's answers, by claim (`simp` asks the same question on many paths)
-  let bvMemo ← IO.mkRef (∅ : Std.HashMap String (Option String))
+  let bvMemo ← IO.mkRef (∅ : Std.HashMap Tactic.ClaimKey (Option String))
   let unsure ← IO.mkRef false
   -- an answer that is not a fact about the claim: the time limit, a solver that cannot run
   let noteAnswer (r : Except String Unit) : IO Unit := do
     if let .error m := r then
       unless m.startsWith "false:" || m.startsWith "too large" do unsure.set true
   let recBV (t : Kernel.Tm .bool) : IO (Option String) := do
-    let key := toString (repr t)
+    let key := Tactic.ClaimKey.of t
     if let some r := (← bvMemo.get).get? key then return r
     if quickFalse t then
       bvMemo.modify (·.insert key none)
@@ -896,7 +896,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let t0 ← IO.monoMsNow
     -- (a short timeout: `simp` asks many questions it can do without; the answers it needs
     -- come fast)
-    let h := Tactic.claimHash t
+    let h := key.name
     let kept ← match h with
       | some h => cache.text? h ".lrat"
       | none => pure none

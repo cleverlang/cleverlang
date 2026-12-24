@@ -233,6 +233,10 @@ data M(
   val symPool: Bytes,
   val symOff: Buf<U32>,
   val symLen: Buf<U32>,
+  // symbol text -> symbol: open addressing by fnvHash, slots hold the symbol + 1, 0: empty; at
+  // most half full. symFn[s] = the first function named s, or NONE
+  val symTab: Buf<U32>,
+  val symFn: Buf<U32>,
   val errs: Bytes,
   val log: Bytes,
   // per-function local numbers (passes size their per-instruction / per-block arrays by the
@@ -273,7 +277,7 @@ partial fun newM(): M {
     Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
     Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes(), Buf<U64>(),
     Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U32>(), Buf<U32>(),
-    Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
+    Buf<U32>.zeros(1024u64), Buf<U32>(), Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>())
   m.lst.push(0u32)   // list 0 is the empty list
   m
@@ -324,23 +328,38 @@ fun tyMask(t: U8): U64 =
   else if (t == T_I32) 0xFFFFFFFFu64 else 0xFFFFFFFFFFFFFFFFu64
 
 // ---- symbols ----
-partial fun M.sym(&mut this, s: &Bytes): U32 {
-  for (i in 0u64 until this.symOff.len) {
-    if (this.symLen[i].toU64() == s.len) {
-      val off = this.symOff[i].toU64()
-      var same = true
-      var k = 0u64
-      while (same && k < s.len) {
-        if (this.symPool[off + k] != s[k]) { same = false }
-        k = k + 1u64
-      }
-      if (same) { return i.truncU32() }
-    }
+// the slot of symTab that holds the symbol with text s, or the empty slot where it would go
+partial fun M.symSlot(&this, s: &Bytes): U64 {
+  val mask = this.symTab.len - 1u64
+  var slot = fnvHash(s, 0u64, s.len).toU64() & mask
+  while (this.symTab[slot] != 0u32) {
+    val i = (this.symTab[slot] - 1u32).toU64()
+    if (this.symLen[i].toU64() == s.len && bytesEqAt(this.symPool, this.symOff[i].toU64(), s)) { return slot }
+    slot = (slot + 1u64) & mask
   }
+  slot
+}
+
+partial fun M.sym(&mut this, s: &Bytes): U32 {
+  val at = this.symSlot(s)
+  if (this.symTab[at] != 0u32) { return this.symTab[at] - 1u32 }
+  val n = this.symOff.len
   this.symOff.push(this.symPool.len.truncU32())
   this.symLen.push(s.len.truncU32())
   this.symPool.append(s)
-  (this.symOff.len - 1u64).truncU32()
+  this.symFn.push(NONE)
+  this.symTab[at] = n.truncU32() + 1u32
+  if (2u64 * (n + 1u64) > this.symTab.len) {
+    val cap = 2u64 * this.symTab.len
+    var tab = Buf<U32>.zeros(cap)
+    for (i in 0u64 until n + 1u64) {
+      var slot = fnvHash(this.symPool, this.symOff[i].toU64(), this.symLen[i].toU64()).toU64() & (cap - 1u64)
+      while (tab[slot] != 0u32) { slot = (slot + 1u64) & (cap - 1u64) }
+      tab[slot] = i.truncU32() + 1u32
+    }
+    this.symTab = tab
+  }
+  n.truncU32()
 }
 
 partial fun M.symBytes(&this, s: U32): Bytes {
@@ -370,6 +389,7 @@ partial fun M.newFn(&mut this, name: &Bytes, ret: U8, pars: &Buf<U32>): U32 {
   val f = this.fName.len.truncU32()
   val s = this.sym(name)
   this.fName.push(s)
+  if (this.symFn[s.toU64()] == NONE) { this.symFn[s.toU64()] = f }
   this.fRet.push(ret)
   this.fRet2.push(T_VOID)
   this.fNPar.push(pars.len.truncU32())
@@ -488,13 +508,8 @@ partial fun M.slotsOf(&this, f: U32): Buf<U64> {
 }
 
 partial fun M.findFn(&this, name: &Bytes): U32 {
-  for (f in 0u64 until this.fName.len) {
-    val s = this.fName[f].toU64()
-    if (this.symLen[s].toU64() == name.len && bytesEqAt(this.symPool, this.symOff[s].toU64(), name)) {
-      return f.truncU32()
-    }
-  }
-  NONE
+  val e = this.symTab[this.symSlot(name)]
+  if (e == 0u32) { NONE } else { this.symFn[(e - 1u32).toU64()] }
 }
 
 partial fun M.parTy(&this, f: U32, k: U64): U8 = this.listAt(this.fPar[f.toU64()], k).truncU8()
