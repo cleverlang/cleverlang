@@ -95,12 +95,15 @@ partial def strictCalls (t : Tm) : List Tm :=
   | _ => []
 
 /-- Every subterm, the term itself first. -/
-partial def subterms (t : Tm) : List Tm :=
-  t :: match t with
-    | .op1 _ a | .call _ a => subterms a
-    | .op2 _ a b => subterms a ++ subterms b
-    | .ite c a b => subterms c ++ subterms a ++ subterms b
-    | _ => []
+def subterms (t : Tm) : List Tm := go t []
+where
+  /-- The subterms of `t`, then `rest`. -/
+  go (t : Tm) (rest : List Tm) : List Tm :=
+    t :: match t with
+      | .op1 _ a | .call _ a => go a rest
+      | .op2 _ a b => go a (go b rest)
+      | .ite c a b => go c (go a (go b rest))
+      | _ => rest
 
 /-- The conditions of the `if`s of a term that are not literals, outer ones first. -/
 partial def iteConds (t : Tm) : List Tm :=
@@ -146,6 +149,11 @@ structure G where
   /-- The script's expression arguments, translated over the law's parameters. -/
   exprs : List (String × Tm) := []
 
+deriving instance Hashable for Val, Ty, Op1, Op2, Tm
+
+/-- What a question to the solver depends on: the variables' types, the hypotheses, the claim. -/
+abbrev BVQuestion := List Ty × List Tm × Tm
+
 structure Cx where
   S : Sig
   fnNames : List String
@@ -175,7 +183,7 @@ structure Cx where
   /-- Frames can also close loop entry obligations, where lemma search is restricted. -/
   frameHook : G → EM (Option Proof) := fun _ => pure none
   /-- Answers of the solver already asked for (`grind` asks the same questions often). -/
-  memo : Option (IO.Ref (Std.HashMap String (Option Proof))) := none
+  memo : Option (IO.Ref (Std.HashMap BVQuestion (Option Proof))) := none
   /-- The goals `grind` has looked at so far (it gives up after `grindLimit`: counted, so that
   the verdict does not depend on the machine's speed). -/
   grindSteps : Option (IO.Ref Nat) := none
@@ -254,7 +262,7 @@ def G.show (cx : Cx) (g : G) : String :=
 /-! ## Showing that a term evaluates -/
 
 def firstSome {α β} (xs : List α) (f : α → Option β) : Option β :=
-  xs.foldl (fun acc x => match acc with | some r => some r | none => f x) none
+  xs.findSome? f
 
 def freshFor (ts : List Tm) (g : G) : Nat :=
   ts.foldl (fun m t => max m t.varBound) g.tys.length + 1
@@ -281,8 +289,10 @@ partial def defP (cx : Cx) (g : G) (s : Tm) (depth : Nat := 6) : Option Proof :=
   -- an evaluated position of a lemma instance
   let viaLemma := firstSome g.lemmas.zipIdx fun ((_, L), k) =>
     firstSome (subterms L.claim) fun u =>
-      match u with
-      | .call .. =>
+      -- (`norm` keeps the function of a call, so only a call of the same one can match)
+      match u, s with
+      | .call f _, .call f' _ =>
+        if f != f' then none else
         match mtch (lemmaIsPat L) u.norm s (Array.replicate L.tys.length none) with
         | some σ0 =>
           match instP cx g k L σ0 (depth - 1) with
@@ -294,7 +304,7 @@ partial def defP (cx : Cx) (g : G) (s : Tm) (depth : Nat := 6) : Option Proof :=
             if P.strictIn y then some (Proof.defSub P y pN) else none
           | none => none
         | none => none
-      | _ => none
+      | _, _ => none
   match viaLemma with
   | some p => some p
   | none =>

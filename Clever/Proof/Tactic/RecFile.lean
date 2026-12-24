@@ -190,9 +190,9 @@ signature does not have). -/
 def encodeProof (fns lemmas : List String) (p : Proof) : Option String := do
   let (root, s) ← (encPf p).run { fns := fns.toArray, lemmas := lemmas.toArray }
   -- strings on lines of their own (a certificate has newlines)
-  guard (s.strs.all fun x => !x.contains '\r')
+  guard (s.strs.all fun x => !x.any (· == '\r'))
   return "\n".intercalate (s!"clever-rec-proof-v1 {root} {s.nodes.size} {s.strs.size}" ::
-    s.nodes.toList ++ (s.strs.toList.map fun x => x.replace "\n" "\r")) ++ "\n"
+    s.nodes.toList ++ (s.strs.toList.map fun x => x.map fun c => if c == '\n' then '\r' else c)) ++ "\n"
 
 open RecFile in
 /-- The canonical text of a function's body, for a key (functions by name). -/
@@ -372,7 +372,7 @@ def decodeProof (fns lemmas : List String) (text : String) : Option Proof := do
   let n ← n.toNat?
   let m ← m.toNat?
   guard (lines.size == 1 + n + m + 1)
-  let strs := (lines.extract (1 + n) (1 + n + m)).map fun x => x.replace "\r" "\n"
+  let strs := (lines.extract (1 + n) (1 + n + m)).map fun x => x.map fun c => if c == '\r' then '\n' else c
   -- the first of equal names, as `List.idxOf?` would find
   let table (xs : List String) : Std.HashMap String Nat :=
     xs.zipIdx.foldl (fun t (x, i) => if t.contains x then t else t.insert x i) {}

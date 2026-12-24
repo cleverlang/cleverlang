@@ -170,6 +170,16 @@ where
     let ds := Nat.toDigits 16 x.toNat
     String.ofList (List.replicate (16 - ds.length) '0' ++ ds)
 
+/-- A claim as the key of a table: hashed as `claimHash` does, compared as a term. -/
+structure ClaimKey where
+  claim : Tm .bool
+  name  : Option String
+
+def ClaimKey.of (claim : Tm .bool) : ClaimKey := { claim, name := claimHash claim }
+
+instance : BEq ClaimKey := ⟨fun a b => a.name == b.name && decide (a.claim = b.claim)⟩
+instance : Hashable ClaimKey := ⟨fun k => hash k.name⟩
+
 /-- The CNF of a translated claim, in DIMACS. -/
 def dimacsOfFormula (f : BVLogicalExpr) : String :=
   CNF.dimacs (AIG.toCNF f.bitblast.relabelNat)
@@ -186,19 +196,19 @@ inductive SolverResult where
   | error (msg : String)
 
 /-- Wait for `child` at most `timeout` seconds (then it is killed): its exit code. Most answers come
-in a few milliseconds, so it is asked often at first. -/
+in a few milliseconds, so it is asked every millisecond at first, then ever less often (a nap is at
+most an eighth of the time waited, and 5 ms). -/
 def waitFor {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) (timeout : Nat) :
     IO (Option UInt32) := do
   let start ← IO.monoMsNow
-  let mut nap : UInt32 := 1
   repeat
     if let some c ← child.tryWait then return some c
-    if (← IO.monoMsNow) - start > timeout * 1000 then
+    let waited := (← IO.monoMsNow) - start
+    if waited > timeout * 1000 then
       child.kill
       let _ ← child.wait
       return none
-    IO.sleep nap
-    nap := min 5 (nap + 1)
+    IO.sleep (max 1 (min 5 (waited / 8))).toUInt32
   return none
 
 /-- Run the solver on a translated claim with a time limit (seconds). Passes `-t <timeout>` directly to cadical
