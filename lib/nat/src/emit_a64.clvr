@@ -17,8 +17,17 @@ data Obj(
   val fixKind: Buf<U8>,     // 1 = bl (call), 2 = adrp+add (global), 3 = x86 rel32 call, 4 = x86 rip-rel lea
   val fixTgt: Buf<U64>,
   val stats: Buf<U64>,
-  val gMOff: Buf<U64>       // per global: offset in the writable data segment (mutable globals)
+  val gMOff: Buf<U64>,      // per global: offset in the writable data segment (mutable globals)
+  val fnObj: Buf<U64>       // per IR function: its stack slots, as bytes below the entry SP (top, bottom)
 )
+
+// function f's IR stack slots lie top .. bottom bytes below its entry SP (for Weave: weave_check.clvr)
+partial fun Obj.noteSlots(&mut this, f: U32, top: U64, bottom: U64) {
+  val i = f.toU64() * 2u64
+  while (this.fnObj.len < i + 2u64) { this.fnObj.push(0u64) }
+  this.fnObj[i] = top
+  this.fnObj[i + 1u64] = bottom
+}
 
 const FX_BL: U8 = 1u8
 const FX_ADRP: U8 = 2u8
@@ -28,7 +37,7 @@ const FX_ADRF: U8 = 5u8      // adrp+add of a function's address (arm64)
 const FX_RIPFN: U8 = 6u8     // rip-relative lea of a function's address (x86-64)
 const FX_B: U8 = 7u8         // tail-call b (arm64)
 
-partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64), Buf<U64>())
+partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64), Buf<U64>(), Buf<U64>())
 
 partial fun Obj.w32(&mut this, x: U32) { put32(this.text, x.toU64()) }
 
@@ -243,6 +252,9 @@ partial fun emitMem(o: &mut Obj, load: Bool, rt: U32, rn: U32, off: U64, szl: U6
 partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   var fr = Frame(Buf<U64>())
   layoutFrame(m, f, mf, fr)
+  // from the entry SP down: fp / lr (16 bytes; at the bottom of a compact frame), the slots, ..
+  val above = if (fr.v[FR_HAS] == 1u64) 16u64 else 0u64
+  if (fr.v[FR_HAS] != 0u64) { o.noteSlots(f, above, above + fr.v[FR_SIZE] - fr.v[FR_SLOTS]) }
   val start = o.text.len
   o.fnOff[f.toU64()] = start
   var g = Buf<U32>()

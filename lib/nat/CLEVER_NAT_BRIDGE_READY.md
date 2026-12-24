@@ -12,7 +12,8 @@
   target today.
 
 Measured on an Apple M5 Max (macOS 27.3), 2026-11-28. Every number below names its script; the
-outputs are in `receipts/` and `bench/results/`.
+outputs are in `receipts/` and `bench/results/`. (The case counts are those of that date; the
+receipts now hold the newer runs described in CLEVER_NAT_READY.md.)
 
 | gate | before | now | receipt |
 |---|---|---|---|
@@ -155,7 +156,8 @@ of `CLEVER_NAT_READY.md`.
   - the backend features those programs need;
   - the runtime;
   - the format and its loader.
-- **The frontend is unchanged:** 65 / 255, with no records, enums, generics, strings or maps.
+- **The frontend was unchanged by this work** (65 / 255). It has grown since: see
+  CLEVER_NAT_READY.md, "Differential test suite".
 - **Branch relaxation was not exercised by a naturally > 1 MiB function.** The register
   allocator's interference matrix makes a single function that large impractical to test.
   - Tested: the relaxed code path (forced, on every bridge test) and the range check that

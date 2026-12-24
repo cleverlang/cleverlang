@@ -73,8 +73,8 @@ fun wrBindTag(tag: U32): U8 = ((tag & 15u32) | (((tag >> 8u32) & 15u32) << 4u32)
 fun wrTagOfBind(sz: U8): U32 = wrCellTag(sz.toU32() & 15u32, sz.toU32() >> 4u32)
 
 // ---- the frame -----------------------------------------------------------------------------------
-const WR_PIECES: U64 = 1280u64       // 5 KiB below the entry SP
-const WR_MAXDEPTH: U32 = 4096u32
+const WR_PIECES: U64 = 8320u64       // 33 KiB below the entry SP, stack objects not counted
+const WR_MAXDEPTH: U32 = 32768u32
 
 // the piece holding the byte at distance x (1 <= x) below the entry SP
 @noabort(strict)
@@ -99,7 +99,10 @@ fun wrInFrame(dist: U32, w: U32, depth: U32, red: U32): Bool =
 data WrAbi(val arch: U32, val argMask: U64, val calleeMask: U64, val retMask: U64,
            val callDefMask: U64, val callKillMask: U64,
            val sysUseMask: U64, val sysDefMask: U64, val sysKillMask: U64, val sysFlags: U32,
-           val redZone: U32, val stackArgs: U32)
+           val redZone: U32, val stackArgs: U32,
+           // the declared stack objects: the bytes at distances objLo + 1 .. objHi below the entry SP
+           // (arrays, records and variables whose address the program takes). See wrObjAccess.
+           val objLo: U32, val objHi: U32)
 
 fun wrMaskRange(lo: U32, n: U32): U64 {
   var m = 0u64
@@ -117,7 +120,7 @@ fun wrAbiA64(nInt: U32, nVec: U32, nRetInt: U32, nRetVec: U32, darwin: Bool): Wr
         wrMaskRange(0u32, 19u32) | (1u64 << 30u64) | wrMaskRange(32u32, 8u32) | wrMaskRange(48u32, 16u32),
         if (darwin) { 1u64 << 16u64 } else { 1u64 << 8u64 },
         if (darwin) { 3u64 } else { 1u64 }, 0u64,
-        if (darwin) { FL_ALL } else { 0u32 }, 0u32, 0u32)
+        if (darwin) { FL_ALL } else { 0u32 }, 0u32, 0u32, 0u32, 0u32)
 
 // x86-64 with the argument registers in `args` (a list of 4-bit register numbers, low first):
 // System V = rdi rsi rdx rcx r8 r9; rbx rbp r12..r15 callee-saved; 128-byte red zone
@@ -130,7 +133,7 @@ fun wrAbiX64(args: U64, nInt: U32, nVec: U32, nRetInt: U32, nRetVec: U32): WrAbi
   WrAbi(ARCH_X64, am, (1u64 << 3u64) | (1u64 << 5u64) | wrMaskRange(12u32, 4u32), rm,
         1u64 | 4u64 | wrMaskRange(32u32, 2u32),
         1u64 | 2u64 | 4u64 | (1u64 << 6u64) | (1u64 << 7u64) | wrMaskRange(8u32, 4u32) | wrMaskRange(32u32, 16u32),
-        1u64, 1u64, 2u64 | (1u64 << 11u64), 0u32, 128u32, 0u32)
+        1u64, 1u64, 2u64 | (1u64 << 11u64), 0u32, 128u32, 0u32, 0u32, 0u32)
 }
 
 const X64_SYSV_ARGS: U64 = 0x981267u64       // rdi rsi rdx rcx r8 r9 (4-bit numbers, low first)
@@ -139,19 +142,57 @@ const X64_NAT_ARGS: U64  = 0xBA981267u64     // + r10 r11 (clever-nat)
 @noabort(strict)
 fun wrMaskHas(m: U64, loc: U32): Bool = loc < 64u32 && ((m >> loc.toU64()) & 1u64) == 1u64
 
+// ---- the convention of one call ----------------------------------------------------------------------
+// A WE_CALL effect may state its callee's results and saved registers in its argument word (0: the
+// unit's default convention): bits 0..4 integer results, bits 5..9 vector results, bit 16 a cold
+// arm64 helper that saves x3..x15 and v0..v31, bit 17 an arm64 function that leaves v0..v31 as they
+// were, bit 31 the word is present. The callee is checked
+// against the same statement (wrAbiResults / wrAbiPreserve), so neither side is taken on trust.
+const WCC_PRESENT: U32 = 0x80000000u32
+const WCC_PRESERVE: U32 = 0x10000u32
+const WCC_NOVEC: U32 = 0x20000u32
+@noabort(strict)
+fun wccPack(nInt: U32, nVec: U32, preserve: Bool, noVec: Bool): U32 =
+  WCC_PRESENT | (nInt & 31u32) | ((nVec & 31u32) << 5u32) | (if (preserve) { WCC_PRESERVE } else { 0u32 }) |
+    (if (noVec) { WCC_NOVEC } else { 0u32 })
+
+// the registers holding nInt integer and nVec vector results: x0.. / v0.., rax rdx rcx rsi rdi r8.. / xmm0..
+fun wrResultMask(arch: U32, nInt: U32, nVec: U32): U64 {
+  var m = wrMaskRange(32u32, nVec)
+  if (arch == ARCH_A64) { return m | wrMaskRange(0u32, nInt) }
+  for (i in 0u32 until nInt) { if (i < 9u32) { m = m | (1u64 << ((0xBA9876120u64 >> (4u32 * i).toU64()) & 15u64)) } }
+  m
+}
+// x3..x15, v0..v31
+const WR_PRESERVED: U64 = 0xFFFFFFFF0000FFF8u64
+const WR_ALLVEC: U64 = 0xFFFFFFFF00000000u64
+
+fun wrAbiResults(a: &mut WrAbi, nInt: U32, nVec: U32) { a.retMask = wrResultMask(a.arch, nInt, nVec) }
+fun wrAbiPreserve(a: &mut WrAbi) { if (a.arch == ARCH_A64) { a.calleeMask = a.calleeMask | WR_PRESERVED } }
+fun wrAbiNoVec(a: &mut WrAbi) { if (a.arch == ARCH_A64) { a.calleeMask = a.calleeMask | WR_ALLVEC } }
+fun wrAbiStackArgs(a: &mut WrAbi, bytes: U32) { a.stackArgs = bytes }
+fun wrAbiObjects(a: &mut WrAbi, lo: U32, hi: U32) {
+  a.objLo = lo
+  a.objHi = hi
+}
+
 // ---- the replay state ------------------------------------------------------------------------------
 data ReplayState(
   val ws: WeaveState,
-  val cTok: Array<U32, 1280>, val cTag: Array<U32, 1280>, val cGen: Array<U32, 1280>,
+  val cTok: Array<U32, 8320>, val cTag: Array<U32, 8320>, val cGen: Array<U32, 8320>,
   val lTok: Array<U32, 32>, val lBase: Array<U32, 32>, val lGen: Array<U32, 32>,
   val depth: U32, val arch: U32, val liftMode: Bool,
   val effCur: U64, val cutCur: U64, val cutLanes: U32, val cutBase: U32, val cutGen: U32,
   val zTaken: Bool, val zFall: Bool,
-  val errLoc: U32, val errHave: U32, val errWant: U32)
+  val errLoc: U32, val errHave: U32, val errWant: U32,
+  val objLo: U32, val objHi: U32,    // the unit's stack objects (WrAbi)
+  val pGen: U32,                     // x86-64 PF is defined (by ucomis) in this generation
+  val stackArgs: U32,                // bytes of incoming stack arguments (WrAbi)
+  val kTok: U32, val kVal: U64)      // the last constant materialized in a register: its token, its value
 
 fun wrNew(): ReplayState =
-  ReplayState(wsNew(), [0u32; 1280], [0u32; 1280], [0u32; 1280], [0u32; 32], [0u32; 32], [0u32; 32],
-              0u32, 0u32, false, 0u64, 0u64, 0u32, 0u32, 0u32, false, false, 0u32, 0u32, 0u32)
+  ReplayState(wsNew(), [0u32; 8320], [0u32; 8320], [0u32; 8320], [0u32; 32], [0u32; 32], [0u32; 32],
+              0u32, 0u32, false, 0u64, 0u64, 0u32, 0u32, 0u32, false, false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u64)
 
 fun wrNextGen(r: &mut ReplayState) {
   if (r.ws.gen >= 0xFFFFFFF0u32) {
@@ -206,7 +247,7 @@ fun wrSetFlag(r: &mut ReplayState, f: U32, v: U32) {
 
 // every flag in `mask` is defined, and produced by `producer` when one is named
 fun wrFlagsRead(r: &mut ReplayState, mask: U32, producer: U32): U64 {
-  if ((mask & FL_P) != 0u32) { return wrFail(r, WX_FLAGS, 16u32, 0u32, 0u32) }
+  if ((mask & FL_P) != 0u32 && r.pGen != r.ws.gen) { return wrFail(r, WX_FLAGS, 16u32, 0u32, 0u32) }
   for (f in 0u32 until 4u32) {
     if (((mask >> f) & 1u32) == 1u32) {
       val t = wrFlag(r, f)
@@ -218,12 +259,32 @@ fun wrFlagsRead(r: &mut ReplayState, mask: U32, producer: U32): U64 {
 }
 
 fun wrFlagsWrite(r: &mut ReplayState, u: &Uop, tok: U32) {
+  // PF is known only after an instruction that defines it (ucomis), until the next flag writer
+  if ((u.fw | u.fz | u.fu) != 0u32) { r.pGen = if ((u.fw & FL_P) != 0u32) { r.ws.gen } else { 0u32 } }
   for (f in 0u32 until 4u32) {
     if (((u.fz >> f) & 1u32) == 1u32) { wrSetFlag(r, f, WT_FLAG_ZERO) }
     else if (((u.fw >> f) & 1u32) == 1u32) { wrSetFlag(r, f, tok) }
     else if (((u.fu >> f) & 1u32) == 1u32) { wrSetFlag(r, f, WT_UNDEF) }
   }
 }
+
+// ---- stack objects -----------------------------------------------------------------------------------
+// The program writes its stack objects through pointers: from a callee, or by a computed index.
+// The replay cannot see those writes, so it claims nothing about an object's contents: a load
+// from the object area defines a new value, a store there records nothing, and only there may a
+// frame address carry an index. Everything else in the frame (saved registers, spill slots, the
+// outgoing arguments) is tracked exactly as before: an access that is not wholly inside or wholly
+// outside the area is rejected. Frame pieces skip the area, so its size costs no tracking state.
+
+// the distance x with the object area cut out
+inline fun wrPack(r: &ReplayState, x: U32): U32 =
+  if (x <= r.objLo) { x } else if (x >= r.objHi) { x - (r.objHi - r.objLo) } else { r.objLo }
+
+// is the access of w bytes whose lowest byte is `dist` below the entry SP inside the object area?
+inline fun wrObjAccess(r: &ReplayState, dist: U32, w: U32): Bool =
+  dist <= r.objHi && dist >= w && dist - w >= r.objLo && w != 0u32
+inline fun wrOffObjects(r: &ReplayState, dist: U32, w: U32): Bool =
+  dist <= r.objLo || (dist >= w && dist - w >= r.objHi)
 
 // ---- frame pieces --------------------------------------------------------------------------------
 
@@ -260,7 +321,9 @@ fun wrCellLoad(r: &ReplayState, dist: U32, w: U32): U32 {
 }
 
 // pieces strictly below (entry SP - limit) die (SP moved up, or a call pushed over the red zone)
-fun wrCellKillBelow(r: &mut ReplayState, limit: U32, upto: U32) {
+fun wrCellKillBelow(r: &mut ReplayState, limit0: U32, upto0: U32) {
+  val limit = wrPack(r, limit0)
+  val upto = wrPack(r, upto0)
   if (upto <= limit) { return }
   val a = (limit / 4u32).toU64()
   val b = ((upto + 3u32) / 4u32).toU64()
@@ -268,7 +331,7 @@ fun wrCellKillBelow(r: &mut ReplayState, limit: U32, upto: U32) {
 }
 
 fun wrSpTo(r: &mut ReplayState, nd: U32): U64 {
-  if (nd > WR_MAXDEPTH) { return wrFail(r, WX_FRAME, LOC_SP, nd, 0u32) }
+  if (nd >= BLK_DEAD || wrPack(r, nd) > WR_MAXDEPTH) { return wrFail(r, WX_FRAME, LOC_SP, nd, 0u32) }
   if (nd < r.depth) { wrCellKillBelow(r, nd + wrRed(r), r.depth + wrRed(r)) }
   r.depth = nd
   WE_OK
@@ -378,7 +441,7 @@ fun wrCut(r: &mut ReplayState, cm: &Buf<U32>, pc: U64): U64 {
       base = loc
     } else if (cmKind(x) == CM_STACK) {
       val w = cmWidth(x)
-      if (!wrInFrame(loc, w, r.depth, wrRed(r)) || !wrAligned(loc, w) || wrCellLoad(r, loc, w) != v) {
+      if (r.objLo != r.objHi || !wrInFrame(loc, w, r.depth, wrRed(r)) || !wrAligned(loc, w) || wrCellLoad(r, loc, w) != v) {
         return wrFail(r, WX_CUTMAP, 64u32 + lane, wrCellLoad(r, loc, w), v)
       }
     } else { return wrFail(r, WX_CUTMAP, lane, 0u32, v) }
@@ -389,6 +452,12 @@ fun wrCut(r: &mut ReplayState, cm: &Buf<U32>, pc: U64): U64 {
   r.cutGen = r.ws.gen
   WE_OK
 }
+
+// does register `loc` hold the last materialized constant (r.kVal)?
+inline fun wrIsKnown(r: &ReplayState, loc: U32): Bool = r.kTok != WT_UNDEF && wsReg(r.ws, loc) == r.kTok
+
+// does the address `d` below the entry SP point at a stack object?
+inline fun wrOnObject(r: &ReplayState, d: U32): Bool = d > r.objLo && d <= r.objHi
 
 // ---- one micro-op ----------------------------------------------------------------------------------
 
@@ -421,7 +490,8 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
       if (pd != 0u32 && tok != pd) { return wrFail(r, WX_OPERAND, u.u0, tok, pd) }
     } else if (cls == UC_ADDI && wrIsSpRel(wrTok(r, u.u0))) {
       val d = wrSpRelD(wrTok(r, u.u0)) -% u.imm.truncU32()
-      tok = if (d <= WR_MAXDEPTH) { wrSpRel(d) } else { wrLift(step) }
+      if (d > 0xFFFFu32 && !wrOnObject(r, d)) { return wrFail(r, WX_FRAME, u.u0, d, 0u32) }
+      tok = if (d <= 0xFFFFu32) { wrSpRel(d) } else { wrLift(step) }
     } else {
       tok = wrDefTok(r, pd, step)
       if (tok == WT_UNDEF) { return wrFail(r, WX_REDEF, u.d0, 0u32, pd) }
@@ -434,6 +504,16 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
         r.ws.addrOff[pd.toU64() & 4095u64] = u.imm.truncU32()
         r.ws.addrGen[pd.toU64() & 4095u64] = r.ws.ck
       }
+    }
+    if (cls == UC_CONST) {
+      r.kTok = tok
+      r.kVal = u.imm
+    } else if (r.arch == ARCH_A64 && cls == UC_OP && u.imm != 0u64 && u.u0 == u.d0 && u.u1 == NOREG && wrIsKnown(r, u.u0)) {
+      // movk: 16 bits of a known constant replaced
+      var sh = 0u64
+      while (sh < 48u64 && (u.imm >> sh) > 0xFFFFu64) decreases (48u64 - sh) { sh = sh + 16u64 }
+      r.kVal = (r.kVal & ~(0xFFFFu64 << sh)) | u.imm
+      r.kTok = tok
     }
     if (u.fw != 0u32 || u.fz != 0u32 || u.fu != 0u32) {
       wrFlagsWrite(r, u, tok)
@@ -462,15 +542,19 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
     if (!wrIsSpRel(tk)) { return wrFail(r, WX_FRAME, u.u0, tk, 0u32) }
     return wrSpTo(r, wrSpRelD(tk) -% u.imm.truncU32())
   } else if (cls == UC_SPGET) {
-    val d = r.depth -% u.imm.truncU32()
-    val tk = if (d <= WR_MAXDEPTH) { wrSpRel(d) } else { wrLift(step) }
+    // sp + imm, or sp + a register that holds a known constant (large frame offsets)
+    if (u.u0 != NOREG && !wrIsKnown(r, u.u0)) { return wrFail(r, WX_FRAME, u.u0, 0u32, 0u32) }
+    val d = r.depth -% (if (u.u0 != NOREG) { r.kVal } else { u.imm }).truncU32()
+    if (d > 0xFFFFu32 && !wrOnObject(r, d)) { return wrFail(r, WX_FRAME, LOC_SP, d, 0u32) }
+    val tk = if (d <= 0xFFFFu32) { wrSpRel(d) } else { wrLift(step) }
     wrSet(r, u.d0, tk)
   } else if (cls == UC_PUSH) {
     val tk = if (u.u0 == NOREG) { WT_ZEROV } else { wrTok(r, u.u0) }
     if (tk == WT_UNDEF) { return wrFail(r, WX_OPERAND, u.u0, tk, 0u32) }
     val e = wrSpTo(r, r.depth + 8u32)
     if (e != WE_OK) { return e }
-    wrCellStore(r, r.depth, 8u32, tk)
+    if (!wrOffObjects(r, r.depth, 8u32)) { return wrFail(r, WX_FRAME, LOC_SP, r.depth, 8u32) }
+    wrCellStore(r, wrPack(r, r.depth), 8u32, tk)
   } else if (cls == UC_POP || cls == UC_LEAVE) {
     if (cls == UC_LEAVE) {
       val tk = wrTok(r, 5u32)
@@ -479,7 +563,8 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
       if (e0 != WE_OK) { return e0 }
     }
     if (r.depth < 8u32) { return wrFail(r, WX_FRAME, LOC_SP, r.depth, 8u32) }
-    val v = wrCellLoad(r, r.depth, 8u32)
+    if (!wrOffObjects(r, r.depth, 8u32)) { return wrFail(r, WX_FRAME, LOC_SP, r.depth, 8u32) }
+    val v = wrCellLoad(r, wrPack(r, r.depth), 8u32)
     if (v == WT_UNDEF) { return wrFail(r, WX_SPILL, r.depth, 0u32, 0u32) }
     wrSet(r, if (cls == UC_LEAVE) { 5u32 } else { u.d0 }, if (v == WT_ANYB) { wrLift(step) } else { v })
     return wrSpTo(r, r.depth - 8u32)
@@ -532,11 +617,21 @@ fun wrExec(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, abi: &WrAbi, r: &m
       r.ws.rootEpoch[root] = weOffset(t, e)
       r.ws.rootGen[root] = r.ws.ck
     }
-    for (l in 0u32 until 64u32) { if (wrMaskHas(abi.callKillMask, l)) { wrKill(r, l) } }
+    // the callee's own convention, when the effect states it
+    val cc = if (kind == WE_CALL) { weOffset(t, e) } else { 0u32 }
+    val stated = (cc & WCC_PRESENT) != 0u32
+    var kills = abi.callKillMask
+    if (stated && r.arch == ARCH_A64) {
+      if ((cc & WCC_PRESERVE) != 0u32) { kills = kills & ~WR_PRESERVED }
+      if ((cc & WCC_NOVEC) != 0u32) { kills = kills & ~WR_ALLVEC }
+    }
+    val defs = if (stated) { wrResultMask(r.arch, cc & 31u32, (cc >> 5u32) & 31u32) } else { abi.callDefMask }
+    for (l in 0u32 until 64u32) { if (wrMaskHas(kills, l)) { wrKill(r, l) } }
     for (f in 0u32 until 4u32) { wrSetFlag(r, f, WT_UNDEF) }
+    r.pGen = 0u32
     if (r.arch == ARCH_X64) { wrCellKillBelow(r, r.depth, r.depth + 128u32) }
     for (l in 0u32 until 64u32) {
-      if (wrMaskHas(abi.callDefMask, l)) {
+      if (wrMaskHas(defs, l)) {
         val tk = if (l == 0u32 && pd != 0u32) { wrDefTok(r, pd, step) } else { wrLift(step) }
         if (tk == WT_UNDEF) { return wrFail(r, WX_REDEF, l, 0u32, pd) }
         wrSet(r, l, tk)
@@ -608,7 +703,19 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
   }
   val baseTok = wrTok(r, u.mb)
   val frameBase = u.mb == LOC_SP || wrIsSpRel(baseTok)
-  if (frameBase) {
+  // an access to a declared stack object: not tracked, and the only frame access that may be indexed
+  val bd0 = if (u.mb == LOC_SP) { r.depth } else { wrSpRelD(baseTok) }
+  val dist0 = (bd0.toU64() -% (if (u.mwb == WB_POST) { 0u64 } else { u.md })).truncU32()
+  val object = frameBase && px == 0u32 && (u.mb != LOC_SP || u.mwb == WB_NONE) &&
+               bd0.toU64() -% u.md < 0x100000000u64 && dist0 <= r.depth + wrRed(r) && (if (u.mi != NOREG) { wrOnObject(r, dist0) } else { wrObjAccess(r, dist0, width) })
+  // an incoming stack argument: a load of the caller's outgoing area (above the return address on x86-64)
+  val up = u.md -% bd0.toU64() -% (if (r.arch == ARCH_X64) { 8u64 } else { 0u64 })
+  if (frameBase && mk == MK_LOAD && u.mi == NOREG && u.mwb == WB_NONE && px == 0u32 && up < r.stackArgs.toU64() &&
+      width.toU64() <= r.stackArgs.toU64() - up) {
+    wrSet(r, u.d0, wrLift(step))
+    return WE_OK
+  }
+  if (frameBase && !object) {
     if (u.mi != NOREG) { return wrFail(r, WX_FRAME, u.mi, 0u32, 0u32) }
     if (u.mb != LOC_SP && pa != 0u32) { return wrFail(r, WX_OPERAND, u.mb, baseTok, pa) }
     // pre-index writeback moves SP first
@@ -617,11 +724,15 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
       if (e != WE_OK) { return e }
     }
     val bd = if (u.mb == LOC_SP) { r.depth } else { wrSpRelD(baseTok) }
-    val off = if (u.mwb == WB_NONE) { u.md } else { 0u64 }
+    // (a writeback through another register accesses at base + offset before, base after)
+    val off = if (u.mwb == WB_NONE || (u.mwb == WB_PRE && u.mb != LOC_SP)) { u.md } else { 0u64 }
     // the lowest byte's distance below the entry SP
-    val dist = (bd.toU64() -% off).truncU32()
+    val dist1 = (bd.toU64() -% off).truncU32()
     // above the entry SP (the return address, the caller's frame) nothing is accessible
-    if (bd.toU64() -% off >= 0x100000000u64 || !wrInFrame(dist, width, r.depth, wrRed(r))) { return wrFail(r, WX_FRAME, LOC_SP, dist, width) }
+    if (bd.toU64() -% off >= 0x100000000u64 || dist1 > r.depth + wrRed(r) || !wrOffObjects(r, dist1, width)) { return wrFail(r, WX_FRAME, LOC_SP, dist1, width) }
+    val dist = wrPack(r, dist1)
+    if (pair && (dist < width || !wrInFrame(dist - u.mw, u.mw, wrPack(r, r.depth), wrRed(r)))) { return wrFail(r, WX_FRAME, LOC_SP, dist1, width) }
+    if (!wrInFrame(dist, u.mw, wrPack(r, r.depth), wrRed(r))) { return wrFail(r, WX_FRAME, LOC_SP, dist1, width) }
     if (load) {
       if (pair) {
         val v0 = wrCellLoad(r, dist, u.mw)
@@ -658,6 +769,10 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
     if (u.mb == LOC_SP && u.mwb == WB_POST) {
       e = wrSpTo(r, r.depth -% u.md.truncU32())
       if (e != WE_OK) { return e }
+    }
+    if (u.mb != LOC_SP && u.mwb != WB_NONE) {
+      val nd = bd -% u.md.truncU32()
+      wrSet(r, u.mb, if (nd <= 0xFFFFu32) { wrSpRel(nd) } else { wrLift(step) })
     }
     return WE_OK
   }
@@ -725,7 +840,10 @@ fun wrMem(k: &WeaveContract, t: &WeaveTables, cm: &Buf<U32>, r: &mut ReplayState
   } else if (mk == MK_RMW && (u.fw != 0u32 || u.fz != 0u32)) {
     wrFlagsWrite(r, u, wrLift(step))
   }
-  if (u.mwb != WB_NONE) { wrSet(r, u.mb, wrLift(step)) }
+  if (u.mwb != WB_NONE) {
+    val nd = wrSpRelD(baseTok) -% u.md.truncU32()
+    wrSet(r, u.mb, if (object && nd <= 0xFFFFu32) { wrSpRel(nd) } else { wrLift(step) })
+  }
   WE_OK
 }
 
@@ -741,8 +859,14 @@ fun wrEnter(k: &WeaveContract, abi: &WrAbi, r: &mut ReplayState, b: U64): U64 {
   r.ws.term = TERM_FALL
   r.zTaken = false
   r.zFall = false
+  r.objLo = abi.objLo
+  r.objHi = abi.objHi
+  r.stackArgs = abi.stackArgs
+  r.kTok = WT_UNDEF
+  // whole 4-byte pieces, below the entry SP
+  if (abi.objHi < abi.objLo || ((abi.objLo | abi.objHi) & 3u32) != 0u32 || abi.objHi >= 0x40000000u32) { return wrFail(r, WX_FRAME, LOC_SP, abi.objHi, abi.objLo) }
   if (b == 0u64 && fs != 0u32) { return wrFail(r, WX_FRAME, LOC_SP, fs, 0u32) }
-  if (r.depth > WR_MAXDEPTH) { return wrFail(r, WX_FRAME, LOC_SP, r.depth, 0u32) }
+  if (wrPack(r, r.depth) > WR_MAXDEPTH) { return wrFail(r, WX_FRAME, LOC_SP, r.depth, 0u32) }
   val bind0 = wkBlk(k, b, 3u64).toU64()
   val n = wbNBind(wkBlk(k, b, 4u64)).toU64()
   for (j in 0u64 until n) {
@@ -770,7 +894,7 @@ fun wrEnter(k: &WeaveContract, abi: &WrAbi, r: &mut ReplayState, b: U64): U64 {
       if (loc >= 4u32 || b == 0u64) { return wrFail(r, WX_FLAGS, loc, 0u32, 0u32) }
       wrSetFlag(r, loc, tok)
     } else if (kind == BIND_CELL) {
-      if (b == 0u64 || loc.toU64() >= WR_PIECES || (loc + 1u32) * 4u32 > r.depth + wrRed(r)) { return wrFail(r, WX_SPILL, loc, 0u32, 0u32) }
+      if (b == 0u64 || loc.toU64() >= WR_PIECES || (loc + 1u32) * 4u32 > wrPack(r, r.depth + wrRed(r))) { return wrFail(r, WX_SPILL, loc, 0u32, 0u32) }
       r.cTok[loc.toU64()] = tok
       r.cTag[loc.toU64()] = wrTagOfBind(wbiSize(h))
       r.cGen[loc.toU64()] = r.ws.gen
@@ -877,6 +1001,9 @@ fun wrCheck(k: &WeaveContract, code: &Buf<U8>, abi: &WrAbi, t: &WeaveTables, cm:
       if (!dead) {
         val e = wrExec(k, t, cm, abi, r, u, first, np, step, pc)
         if (e != WE_OK) { return wrErr(e, step, pc) }
+      } else if ((u.cls == UC_CALL || u.cls == UC_CALLR || u.cls == UC_B) && wrHasCallAt(r, t, pc)) {
+        // a declared call in code no path reaches: matched, not executed
+        wrCallEffect(r, t, pc)
       }
       pc = pc + u.len.toU64()
       step = step + 1u64
