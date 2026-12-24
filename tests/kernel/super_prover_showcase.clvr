@@ -1,0 +1,144 @@
+// The unified Clever kernel in one file: every rule the prover-upgrade branches added,
+// used side by side on one small paged key-value store. Checked by tests/kernel/run.sh
+// against super_prover_showcase.expect (laws, then the `@noabort(strict)` verdicts).
+// The `false_*` laws at the end are wrong and must be refused.
+
+// ---- 1. div / mod (`linear`, Euclid with a variable divisor) ----------------------------
+
+// a byte offset splits into page index and offset in page, and recombines
+law page_split_roundtrip(off: U64, page: U64): !(page > 0u64) || (off / page * page + off % page == off)
+  proof by linear
+
+// the next slot of a ring of `cap` slots stays in range
+law ring_next_in_range(head: U64, cap: U64): !(cap > 0u64) || ((head +% 1u64) % cap < cap)
+  proof by linear
+
+// ---- 2. nlinarith: a 2D row-major index -------------------------------------------------
+
+law index2d_in_range(i: U64, j: U64, rows: U64, cols: U64):
+  !(i < rows && j < cols && rows <= 65536u64 && cols <= 65536u64) || (i * cols + j < rows * cols)
+  proof by nlinarith
+
+// ---- 3. bv <-> linear bridge ------------------------------------------------------------
+
+law slot_mask_in_range(h: U64): (h & 15u64) <= 15u64
+  proof by linear
+
+law shift_is_page_index(off: U64): (off >> 12u64) == off / 4096u64
+  proof by linear
+
+// ---- 4. arrays: read-over-write and extensionality by `grind` ---------------------------
+
+inline fun slot(h: U64): U64 = h & 15u64
+
+fun put(t: Array<U64, 16>, h: U64, v: U64): Array<U64, 16> {
+  var a = t
+  a[slot(h)] = v
+  a
+}
+
+law put_reads_back(t: Array<U64, 16>, h: U64, v: U64): put(t, h, v)[slot(h)] == v
+  proof by grind
+
+law put_frame(t: Array<U64, 16>, h: U64, q: U64, v: U64):
+  slot(q) == slot(h) || put(t, h, v)[slot(q)] == t[slot(q)]
+  proof by grind
+
+// writes to two different slots commute, at every index
+law puts_commute(t: Array<U64, 16>, h: U64, g: U64, j: U64, v: U64, w: U64):
+  slot(h) == slot(g) || j >= 16u64 || put(put(t, h, v), g, w)[j] == put(put(t, g, w), h, v)[j]
+  proof by grind
+
+// a later write to the same slot wins, at every index. Source `==` on arrays is an element
+// loop, so array equality is stated pointwise; `grind` takes the kernel's `ext` rule itself on
+// equations of write chains (hand-built `ext` proofs: tests/kernel/array_rules.lean).
+law put_overwrite(t: Array<U64, 16>, h: U64, j: U64, v: U64, w: U64):
+  j >= 16u64 || put(put(t, h, v), h, w)[j] == put(t, h, w)[j]
+  proof by grind
+
+// ---- 5. ac_rfl, tauto, by_contra, simp: no solver -----------------------------------------
+
+law hash_mix_ac(a: U64, b: U64, c: U64): (a ^ b) ^ (c *% a) == (a *% c) ^ (b ^ a)
+  proof by ac_rfl
+
+law lookup_cases(k: U64, lo: U64, hi: U64): !(lo <= k && k < hi) == (!(lo <= k) || !(k < hi))
+  proof by tauto
+
+law slot_total(h: U64): slot(h) < 16u64 || slot(h) >= 16u64
+  proof by
+    by_contra
+    tauto
+
+law checksum_cancels(x: U64, y: U64): (x ^ y) ^ y == x ^ (y ^ y)
+  proof by ac_rfl
+
+law clear_is_zero(x: U64): (x & 0u64) | (x ^ x) == 0u64
+  proof by simp
+
+// ---- 6. lexicographic termination --------------------------------------------------------
+
+// compact `pages` pages of `cells` cells each; the inner count resets on every new page
+fun compact(pages: U8, cells: U8, per: U8): U8 decreases (pages, cells) {
+  if (cells != 0u8) { return compact(pages, cells - 1u8, per) }
+  if (pages == 0u8) { return 0u8 }
+  compact(pages - 1u8, per, per)
+}
+
+law compact_defined(pages: U8, cells: U8, per: U8):
+  compact(pages, cells, per) == compact(pages, cells, per)
+  proof by simp
+
+// ---- 7. `@noabort(strict)`: binary search and a nested, early-exit grid loop -------------
+
+@noabort(strict)
+export fun pageLowerBound(src: &Slice<U8>, key: U8): U64 {
+  var lo = 0u64
+  var hi = src.len
+  while (lo < hi) {
+    val mid = lo + (hi - lo) / 2u64
+    if (src[mid] < key) { lo = mid + 1u64 }
+    else { hi = mid }
+  }
+  lo
+}
+
+@noabort(strict)
+export fun clearGrid(dst: &mut Slice<U8>, rows: U64, cols: U64): U64 {
+  if (rows > dst.len / 8u64 || cols > 8u64) { return 0u64 }
+  var n = 0u64
+  for (r in 0u64 until rows) {
+    for (c in 0u64 until cols) {
+      val at = r * 8u64 + c
+      if (dst[at] == 255u8) { break }
+      dst[at] = 0u8
+      n = n +% 1u64
+    }
+  }
+  n
+}
+
+// ---- planted false laws: each must be refused --------------------------------------------
+
+// `page > 0` missing: `% 0` traps
+law false_page_split(off: U64, page: U64): off / page * page + off % page == off
+  proof by linear
+
+// `j < cols` missing
+law false_index2d(i: U64, j: U64, rows: U64, cols: U64):
+  !(i < rows && rows <= 65536u64 && cols <= 65536u64) || (i * cols + j < rows * cols)
+  proof by nlinarith
+
+law false_slot_mask(h: U64): (h & 31u64) <= 15u64
+  proof by linear
+
+// slots `h` and `h + 16` alias
+law false_put_alias(t: Array<U64, 16>, h: U64, v: U64, w: U64):
+  put(put(t, h, v), h +% 16u64, w)[slot(h)] == v
+  proof by grind
+
+// `-%` is not commutative
+law false_sub_ac(a: U64, b: U64): a -% b == b -% a
+  proof by ac_rfl
+
+law false_tauto(a: U64, b: U64): a < b || b < a
+  proof by tauto

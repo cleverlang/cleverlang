@@ -1,4 +1,5 @@
 import Clever.Backend.LeanModel
+import Clever.Core.Recursion
 
 /-!
 # Clever.Tests.LoopsProofs — the Lean model's `while` loop is total (SPEC-v2 §5.3)
@@ -185,6 +186,35 @@ theorem while_fuel_dead {σ : Type} (w : Nat) (cond : σ → Except Trap (Bool �
   whileNat_fuel (fun b => rank w b.1 b.2.1) (iter w cond meas body)
     (fun b b' h => iter_rank w cond meas body b b' h) (2 ^ w + 1) (true, 0, s) k
     (by simp [rank])
+
+/-- The Flow tuple guard and the model's natural-number rank order the same triples.
+The pair is the first reduction, and the third digit repeats it at a new width. -/
+theorem lexTriple_wf (p q r : Nat) : WellFounded
+    (fun (a b : BitVec p × BitVec q × BitVec r) =>
+      a.1.toNat < b.1.toNat ∨ (a.1 = b.1 ∧
+        (a.2.1.toNat < b.2.1.toNat ∨ (a.2.1 = b.2.1 ∧ a.2.2.toNat < b.2.2.toNat)))) := by
+  let rank (a : BitVec p × BitVec q × BitVec r) :=
+    (a.1.toNat * 2 ^ q + a.2.1.toNat) * 2 ^ r + a.2.2.toNat
+  apply Subrelation.wf (r := fun a b => rank a < rank b) _ (measure rank).wf
+  intro a b h
+  simp only [rank, Core.Recursion.packed_lt_iff _ _ _ _ _ (BitVec.isLt _) (BitVec.isLt _)]
+  rcases h with h | ⟨h₁, h₂ | ⟨h₂, h₃⟩⟩
+  · exact Or.inl (Or.inl h)
+  · exact Or.inl (Or.inr ⟨congrArg BitVec.toNat h₁, h₂⟩)
+  · exact Or.inr ⟨by rw [h₁, h₂], h₃⟩
+
+theorem lexStep_le_iff (a b : Nat) (rest : Prop) :
+    (a < b ∨ (a ≤ b ∧ rest)) ↔ (a < b ∨ (a = b ∧ rest)) := by
+  constructor
+  · rintro (h | ⟨hle, hr⟩)
+    · exact Or.inl h
+    · exact (Nat.lt_or_eq_of_le hle).elim Or.inl (fun he => Or.inr ⟨he, hr⟩)
+  · rintro (h | ⟨rfl, hr⟩)
+    · exact Or.inl h
+    · exact Or.inr ⟨Nat.le_refl _, hr⟩
+
+#print axioms lexTriple_wf
+#print axioms lexStep_le_iff
 
 /-! ## The definitions above are the emitted prelude -/
 

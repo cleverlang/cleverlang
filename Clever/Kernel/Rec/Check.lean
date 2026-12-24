@@ -1,6 +1,8 @@
 import Clever.Kernel.Rec.Typing
 import Clever.Kernel.Rec.Norm
 import Clever.Kernel.Rec.Word
+import Clever.Kernel.Rec.Frame
+import Clever.Kernel.Linear
 
 /-!
 # Clever.Kernel.Rec.Check — proofs over data and recursive functions, and their checker
@@ -33,6 +35,7 @@ satisfies the lemmas and makes every hypothesis hold, the claim holds (`Goal.Val
   values while the rest is simplified;
 * `bv cert` — a claim over words and Booleans alone, by the word kernel's certificate-checked
   bit-blasting (`Clever/Kernel/Rec/Word.lean`); the hypotheses are not used;
+* `linear cert` — the same translation, with a Farkas certificate checked by the word kernel;
 * `induct x G ps` — structural induction on a variable of a datatype, generalizing the
   variables `G`: one case per constructor, its fields new variables, with the claim at each
   field of the datatype itself as a lemma.
@@ -45,7 +48,14 @@ satisfies the lemmas and makes every hypothesis hold, the claim holds (`Goal.Val
   goal's among them), one case per constructor of each, with each member's claim at every
   field of a member datatype as a lemma (an enum that reaches itself through another);
 * `ecases e pd ps` — case analysis of a term of a datatype shown to evaluate: one case per
-  constructor, its fields new variables and `e == C(fields)` a hypothesis.
+  constructor, its fields new variables and `e == C(fields)` a hypothesis;
+* `arr h r σ pds phs` — built-in array law `r` (read over write, `Clever/Kernel/Rec/Array.lean`)
+  for the functions `h` (checked to be the translation's `$get`, `$set`, `$len`) at the terms
+  `σ`, each well typed and shown to evaluate, with proofs of the law's hypotheses;
+* `frame h f r σ pds phs` — a range law for the checked array functions and the canonical
+  range comparison function `f` (`Clever/Kernel/Rec/Frame.lean`).
+* `ext h pa pb pel` — `a == b` for two chains of writes over the same base array, both shown to
+  evaluate, from `a[z] == b[z]` at a new index `z` where the base can be read.
 
 A lemma (`Law`) is a claim over its own variables. Its `rigid` variables are not quantified:
 they stand for the goal's variables of the same number (an induction hypothesis fixes the
@@ -64,6 +74,33 @@ structure Law where
   claim : Tm
   rigid : List Nat := []
   deriving Repr, Inhabited
+
+/-- A built-in array law as a lemma (no rigid variables). -/
+def ArrRule.law (h : ArrH) (r : ArrRule) : Law :=
+  { tys := r.tys h, hyps := r.hyps h, claim := r.claim h }
+
+/-- Checked laws for the canonical range comparison and array functions. -/
+def Frame.Rule.law (h : ArrH) (f : Nat) (r : Frame.Rule) : Law :=
+  let A := Ty.data h.d
+  let W := Ty.bv 64
+  let a := Tm.var 0
+  let b := Tm.var 1
+  let off := Tm.var 2
+  let len := Tm.var 3
+  let i := Tm.var 4
+  let current := Frame.eq f a b off len
+  match r with
+  | .empty => { tys := [A, A, W, W], hyps := [Tm.eq len (Arr.u64 0)], claim := current }
+  | .refl => { tys := [A, W, W], hyps := [Frame.fits b off (h.len a)], claim := Frame.eq f a a b off }
+  | .write =>
+    { tys := [A, A, W, W, W, h.E],
+      hyps := [current, (h.get a i).defined, ((Frame.lower i off).band (Frame.upper i off len)).bnot],
+      claim := Frame.eq f (h.set a i (.var 5)) b off len }
+  | .read =>
+    { tys := [A, A, W, W, W], hyps := [current, Frame.lower i off, Frame.upper i off len],
+      claim := Tm.eq (h.get a i) (h.get b i) }
+  | .symm => { tys := [A, A, W, W], hyps := [Frame.eq f b a off len], claim := current }
+  | .defined => { tys := [A, A, W, W], claim := current.defined }
 
 /-- The lemma is true when its rigid variables have the values `B` gives them. -/
 def Law.HoldsAt (S : Sig) (L : Law) (B : Env) : Prop :=
@@ -104,10 +141,14 @@ inductive Proof where
   | gen (P : Tm) (T : Ty) (s : Tm) (pd p : Proof)
   | gnorm (P : Tm) (ss : List Tm) (pds : List Proof) (p : Proof)
   | bv (cert : String)
+  | linear (cert : Clever.Kernel.LinearCert)
   | induct (x : Nat) (G : List Nat) (ps : List Proof)
   | measure (m : Tm) (w : Nat) (G : List Nat) (pd p : Proof)
   | minduct (x : Nat) (G : List Nat) (fam : List (Nat × Tm)) (ps : List Proof)
   | ecases (e : Tm) (pd : Proof) (ps : List Proof)
+  | arr (h : ArrH) (r : ArrRule) (σ : List Tm) (pds phs : List Proof)
+  | frame (h : ArrH) (f : Nat) (r : Frame.Rule) (σ : List Tm) (pds phs : List Proof)
+  | ext (h : ArrH) (pa pb pel : Proof)
   deriving Repr, Inhabited
 
 /-! ## The fields of a constructor's payload -/
@@ -265,6 +306,10 @@ def check (S : Sig) (Δ : List Law) (Γ : List Ty) (H : List Tm) (c : Tm) : Proo
     match toWord Γ c with
     | some ⟨.bool, t⟩ => Clever.Kernel.checkBV t cert
     | _ => false
+  | .linear cert =>
+    match toWord Γ c with
+    | some ⟨.bool, t⟩ => Clever.Kernel.checkLinear t cert
+    | _ => false
   | .induct x G ps =>
     H.isEmpty && G.contains x && G.all (fun i => decide (i < Γ.length)) &&
     Δ.all (fun L => L.rigid.all fun i => !G.contains i && decide (i < Γ.length)) &&
@@ -299,6 +344,32 @@ def check (S : Sig) (Δ : List Law) (Γ : List Ty) (H : List Tm) (c : Tm) : Proo
      | _ => false) &&
     check S Δ Γ H e.defined pd &&
     checkGoals S (ecaseGoals S Δ Γ H c e) ps
+  | .arr hA r σ pds phs =>
+    hA.ok S &&
+    decide (σ.length = (r.law hA).tys.length) &&
+    (σ.zip (r.law hA).tys).all (fun st => decide (wt S Γ st.1 = some st.2)) &&
+    decide (c = (r.law hA).claim.subst σ) &&
+    checkList S Δ Γ H (σ.map Tm.defined) pds &&
+    checkList S Δ Γ H ((r.law hA).hyps.map (Tm.subst σ)) phs
+  | .frame hA f r σ pds phs =>
+    let L := r.law hA f
+    hA.ok S && Frame.ok S f &&
+    decide (σ.length = L.tys.length) &&
+    (σ.zip L.tys).all (fun st => decide (wt S Γ st.1 = some st.2)) &&
+    decide (c = L.claim.subst σ) &&
+    checkList S Δ Γ H (σ.map Tm.defined) pds &&
+    checkList S Δ Γ H (L.hyps.map (Tm.subst σ)) phs
+  | .ext hA pa pb pel =>
+    match c with
+    | .op2 .eq a b =>
+      hA.ok S && decide (wt S Γ a = some (.data hA.d)) && decide (wt S Γ b = some (.data hA.d)) &&
+      decide (setBase hA.s a = setBase hA.s b) &&
+      decide (a.varBound ≤ Γ.length) && decide (b.varBound ≤ Γ.length) &&
+      H.all (fun h => decide (h.varBound ≤ Γ.length)) &&
+      Δ.all (fun L => L.rigid.all fun i => decide (i < Γ.length)) &&
+      check S Δ Γ H a.defined pa && check S Δ Γ H b.defined pb &&
+      check S Δ (Γ ++ [.bv 64]) (H ++ [extElemHyp hA a Γ.length]) (extElemClaim hA a b Γ.length) pel
+    | _ => false
 
 /-- Each proof proves the goal of the same position. -/
 def checkList (S : Sig) (Δ : List Law) (Γ : List Ty) (H : List Tm) : List Tm → List Proof → Bool

@@ -223,7 +223,7 @@ partial def mutStmt : Stmt → List (Change × Stmt)
     (mutExpr c).map (fun (x, c') => (x, Stmt.whileLoop p c' m body)) ++
     ((m.map mutExpr).getD []).map (fun (x, m') => (x, Stmt.whileLoop p c (some m') body)) ++
     (mutStmts body).map fun (x, b') => (x, .whileLoop p c m b')
-  | .brk _ => []
+  | .brk _ | .cont _ => []
   | .lanesFor p fp x t lo hi body =>
     (mutStmts body).map fun (c, b') => (c, .lanesFor p fp x t lo hi b')
   | .forIn p vs src body =>

@@ -627,7 +627,7 @@ partial def Env.stmt (env : Env) : Stmt → R (Stmt × List String)
     return (.whileLoop p (← env.expr c) (← m.mapM env.expr) (← env.stmts body), [])
   | .forIn p vs src body =>
     return (.forIn p vs (← env.expr src) (← (env.bind vs).stmts body), [])
-  | .brk p => pure (.brk p, [])
+  | s@(.brk _) | s@(.cont _) => pure (s, [])
   | .ret p v => return (.ret p (← v.mapM env.expr), [])
   | .expr p e => return (.expr p (← env.expr e), [])
   | .valTuple p pats e => return (.valTuple p pats (← env.expr e), pats.filterMap id)

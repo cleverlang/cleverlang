@@ -1,6 +1,7 @@
 import Clever.Tools.Test
 import Clever.Kernel.FromCore
 import Clever.Proof.Tactic.BV
+import Clever.Proof.Tactic.Shrink
 
 /-!
 # Clever.Tools.Laws — law-quality tools: `clever laws` (SPEC-v3 §7.7)
@@ -344,8 +345,10 @@ def vacuityBV (p : Core.Program) (timeout : Nat) :
 
 /-- `--cex`, decided by the solver for the laws in the kernel fragment: inputs for which the
 claim is false or traps (checked by evaluating the claim there), or a refutation the Clever
-kernel checked (no counterexample exists). -/
-def cexBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := do
+kernel checked (no counterexample exists). A counterexample is shrunk
+(`Clever/Proof/Tactic/Shrink.lean`) within `shrinkMs` (0: not at all); the shrunk inputs are
+checked by evaluation too, and the solver's are shown beside them when they differ. -/
+def cexBV (p : Core.Program) (timeout : Nat) (shrinkMs : Nat := 2000) : IO (List String × Bool) := do
   let mut out := []
   let mut found := false
   let items : List (String × Except String FromCore.KLaw) :=
@@ -358,11 +361,16 @@ def cexBV (p : Core.Program) (timeout : Nat) : IO (List String × Bool) := do
     | .error m => out := out ++ [s!"bv law {n}: not decided ({m})"]
     | .ok kl =>
       match ← Proof.Tactic.searchCex kl.claim (widthsOf kl.params) timeout with
-      | .found vals =>
+      | .found vals0 =>
         found := true
+        let vals ← if shrinkMs == 0 then pure vals0 else
+          (·.vals) <$> Proof.Tactic.shrink kl.claim vals0 shrinkMs
         let traps := den (Proof.Tactic.envOf vals) kl.claim == none
+        let orig := inputsText kl.params vals0
+        let now := inputsText kl.params vals
         out := out ++ [s!"bv FAIL law {n}: the claim {if traps then "traps" else "is false"} at " ++
-          (if kl.params.isEmpty then "no inputs" else inputsText kl.params vals)]
+          (if kl.params.isEmpty then "no inputs" else now) ++
+          (if now != orig then s!" (shrunk from {orig})" else "")]
       | .none cert =>
         let checked := (checkLaw [] kl.claim (.bv kl.claim cert)).isOk
         out := out ++ [s!"bv ok law {n}: no counterexample (the solver's refutation {if checked then "checked by the Clever kernel" else "NOT accepted by the kernel"})"]
@@ -408,7 +416,8 @@ def cmdLaws (file : String) (args : List String) : IO UInt32 := do
     let results := h.testAll n seed
     for r in results do
       for l in r.lines file n seed do IO.println l
-    let (bl, bvFound) ← cexBV core (bvTimeout args)
+    let shrinkMs := if args.contains "--no-shrink" then 0 else natOpt args "--shrink-ms" 2000
+    let (bl, bvFound) ← cexBV core (bvTimeout args) shrinkMs
     for l in bl do IO.println l
     return (if bvFound || results.any (·.status == "fail") then 4 else 0)
   IO.eprintln "usage: clever laws F (--explain | --vacuity | --cex) [-n N] [--seed S]"

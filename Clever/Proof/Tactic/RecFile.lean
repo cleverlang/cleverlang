@@ -26,6 +26,29 @@ open Clever.Proof (keyOf)
 
 namespace RecFile
 
+/-! ## Certificates of the linear rule: `|` ends a branch, `;` is between its steps -/
+
+def stepText : Clever.Flow.Linear.Step → String
+  | .hyp k => s!"h {k}"
+  | .comb a s b t => s!"c {a} {s} {b} {t}"
+  | .tighten s g => s!"t {s} {g}"
+
+def stepOf? (x : String) : Option Clever.Flow.Linear.Step :=
+  match x.splitOn " " with
+  | ["h", k] => return .hyp (← k.toNat?)
+  | ["c", a, s, b, t] => return .comb (← a.toInt?) (← s.toNat?) (← b.toInt?) (← t.toNat?)
+  | ["t", s, g] => return .tighten (← s.toNat?) (← g.toInt?)
+  | _ => none
+
+/-- (A mark ends every branch, so that no branch and one empty branch differ.) -/
+def certText (c : Clever.Kernel.LinearCert) : String :=
+  String.join (c.map fun b => ";".intercalate (b.map stepText) ++ "|")
+
+def certOf? (x : String) : Option Clever.Kernel.LinearCert :=
+  let bs := x.splitOn "|"
+  if bs.getLast? != some "" then none else
+  bs.dropLast.mapM fun b => if b == "" then some [] else (b.splitOn ";").mapM stepOf?
+
 /-! ## Writing -/
 
 structure Enc where
@@ -88,6 +111,10 @@ def encVal : Val → EncM Nat
   | .pair a b => do node "vp" [← encVal a, ← encVal b]
   | .tag d k v => do node "vt" [d, k, ← encVal v]
 
+def arrRules : List ArrRule := [.inb, .setDef, .setLen, .rowSame, .rowOther]
+
+def frameRules : List Frame.Rule := [.empty, .refl, .write, .read, .symm, .defined]
+
 def bops : List BOp := [.and, .or, .xor, .add, .sub, .mul, .udiv, .urem, .shl, .lshr]
 def cops : List COp := [.eq, .ult, .ule]
 
@@ -138,12 +165,22 @@ partial def encPf : Proof → EncM Nat
   | .gnorm P ss pds p => do
     node "gnorm" ((← encTm P) :: lst (← ss.mapM encTm) ++ lst (← pds.mapM encPf) ++ [← encPf p])
   | .bv cert => do node "bv" [← string cert]
+  | .linear cert => do node "linear" [← string (certText cert)]
   | .induct x G ps => do node "induct" (x :: lst G ++ lst (← ps.mapM encPf))
   | .measure m w G pd p => do node "measure" ([← encTm m, w] ++ lst G ++ [← encPf pd, ← encPf p])
   | .minduct x G fam ps => do
     node "minduct" (x :: lst G ++ lst (fam.map (·.1)) ++ lst (← fam.mapM fun (_, t) => encTm t) ++
       lst (← ps.mapM encPf))
   | .ecases e pd ps => do node "ecases" ([← encTm e, ← encPf pd] ++ lst (← ps.mapM encPf))
+  | .arr h r σ pds phs => do
+    node "arr" ([h.d, ← encTy h.E, ← fnRef h.g, ← fnRef h.s, ← fnRef h.l, arrRules.idxOf r] ++
+      lst (← σ.mapM encTm) ++ lst (← pds.mapM encPf) ++ lst (← phs.mapM encPf))
+  | .frame h f r σ pds phs => do
+    node "frame" ([h.d, ← encTy h.E, ← fnRef h.g, ← fnRef h.s, ← fnRef h.l, ← fnRef f, frameRules.idxOf r] ++
+      lst (← σ.mapM encTm) ++ lst (← pds.mapM encPf) ++ lst (← phs.mapM encPf))
+  | .ext h pa pb pel => do
+    node "ext" [h.d, ← encTy h.E, ← fnRef h.g, ← fnRef h.s, ← fnRef h.l, ← encPf pa, ← encPf pb,
+      ← encPf pel]
 
 end RecFile
 
@@ -296,6 +333,9 @@ def rNode (tag : String) : R Obj := do
   | "gen" => return .pf (.gen (← rTm) (← rTy) (← rTm) (← rPf) (← rPf))
   | "gnorm" => return .pf (.gnorm (← rTm) (← rMany rTm) (← rMany rPf) (← rPf))
   | "bv" => return .pf (.bv (← str))
+  | "linear" => do
+    let some cert := certOf? (← str) | failure
+    return .pf (.linear cert)
   | "induct" => return .pf (.induct (← num) (← rMany num) (← rMany rPf))
   | "measure" => return .pf (.measure (← rTm) (← num) (← rMany num) (← rPf) (← rPf))
   | "minduct" => do
@@ -306,6 +346,18 @@ def rNode (tag : String) : R Obj := do
     if ds.length != ts.length then failure
     return .pf (.minduct x G (ds.zip ts) (← rMany rPf))
   | "ecases" => return .pf (.ecases (← rTm) (← rPf) (← rMany rPf))
+  | "arr" => do
+    let h : ArrH := { d := ← num, E := ← rTy, g := ← rFn, s := ← rFn, l := ← rFn }
+    let some r := arrRules[← num]? | failure
+    return .pf (.arr h r (← rMany rTm) (← rMany rPf) (← rMany rPf))
+  | "frame" => do
+    let h : ArrH := { d := ← num, E := ← rTy, g := ← rFn, s := ← rFn, l := ← rFn }
+    let f ← rFn
+    let some r := frameRules[← num]? | failure
+    return .pf (.frame h f r (← rMany rTm) (← rMany rPf) (← rMany rPf))
+  | "ext" => do
+    let h : ArrH := { d := ← num, E := ← rTy, g := ← rFn, s := ← rFn, l := ← rFn }
+    return .pf (.ext h (← rPf) (← rPf) (← rPf))
   | _ => failure
 
 end RecFile

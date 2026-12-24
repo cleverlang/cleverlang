@@ -388,7 +388,8 @@ inductive Search where
   | timeout
   | error (msg : String)
 
-def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search := do
+def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) (certify : Bool := true) :
+    IO Search := do
   let t ← match translate claim with
     | .ok t => pure t
     | .error m => return .error m
@@ -411,7 +412,8 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) : IO Search
     try IO.FS.removeDirAll dir catch _ => pure ()
   let some (exitCode, out) := out | return .timeout
   if out.startsWith "s UNSATISFIABLE" then
-    -- the kernel-checked route gives the certificate
+    -- the kernel-checked route gives the certificate (`certify := false`: only the answer)
+    if !certify then return .none ""
     match ← solveFormula t.formula timeout with
     | .cert c => return .none c
     | .sat => return .error "the solver disagrees with itself"

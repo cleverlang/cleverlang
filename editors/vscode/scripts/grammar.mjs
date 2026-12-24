@@ -45,6 +45,7 @@ export const contextual = {
   visibility: ["private", "internal", "transparent"],
   // contracts and loop measures (v1 §6, v2 §5)
   contract: ["requires", "ensures", "decreases", "invariant"],
+  loopControl: ["continue"],
   // parallel and structured concurrency forms (v1 §10, v2 §6.3, v3 §5.4, §10.1)
   parallel: ["par", "reduce", "gpu", "grain", "lanes", "scope", "spawn"],
   // `proof by ...` (law proofs), `exists by ...` (v3 §4.7)
@@ -426,6 +427,10 @@ function grammar() {
             // contract clauses and loop measures
             match: `(?:^|(?<=[\\s)]))(${alt(contextual.contract)})\\b`,
             name: "keyword.other.contract.clever",
+          },
+          {
+            match: `(?:^|(?<=[\\s{;)]))(${alt(contextual.loopControl)})\\b(?=\\s*(?:[;}]|else\\b|//|$))`,
+            name: "keyword.control.clever",
           },
           {
             // `par for`, `par(gpu) for`, `par reduce`, `par(gpu) reduce(grain = G)`

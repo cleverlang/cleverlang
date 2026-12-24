@@ -194,6 +194,7 @@ partial def stmt (s : Stmt) (ind : Nat) : String :=
   | .whileLoop _ c m b =>
     s!"while ({expr c ind}) " ++ ((m.map fun m => s!"decreases ({expr m ind}) ").getD "") ++ block b ind
   | .brk _ => "break"
+  | .cont _ => "continue"
   | .forIn _ vs src b =>
     let v := match vs with
       | [x] => x

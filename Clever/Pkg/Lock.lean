@@ -215,7 +215,7 @@ private partial def unsafeBlocksS : Syntax.Stmt → List Syntax.Expr
   | .whileLoop _ c m b =>
     unsafeBlocksE c ++ (m.map unsafeBlocksE |>.getD []) ++ b.flatMap unsafeBlocksS
   | .forIn _ _ s b => unsafeBlocksE s ++ b.flatMap unsafeBlocksS
-  | .brk _ => []
+  | .brk _ | .cont _ => []
 end
 
 private def funBodyUnsafeBlocks : Syntax.FunBody → List Syntax.Expr

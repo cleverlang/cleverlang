@@ -1015,10 +1015,13 @@ structure FState where
   tupleOk : Bool := false
   /-- Elaborating an `ensures` clause: `result`, `result.k` and `old(p)` exist. -/
   inEnsures : Bool := false
+  inLoopInv : Bool := false
   /-- Declared labels of annotated bindings (`Func.bindLabels`). -/
   bindLabels : List (String × Labels) := []
   /-- The loops around the current statement, innermost first (`break`, SPEC-v2 §5.1). -/
   loops : List LoopKind := []
+  /-- Temporary exit markers of the sequential loop being elaborated. -/
+  loopExits : List (Pos × Pos × Bool) := []
   /-- The `invariant` clauses of the function's loops as parsed, by loop position, and those
   elaborated so far (SPEC-v3 §9.7). -/
   invsAst : List (Pos × Syntax.LoopInv) := []
@@ -1029,6 +1032,8 @@ structure FState where
   narrow : List (String × Narrow) := []
   /-- Elaborating the body of a `partial fun` (SPEC-v3 §4.2): unmeasured `while` allowed. -/
   inPartial : Bool := false
+  /-- Try a checked termination measure when a no-abort function omits one. -/
+  inferTermination : Bool := false
   /-- Elaborating the body of a `comptime fun` (SPEC-v3 §7.3): may call comptime functions. -/
   inComptime : Bool := false
   /-- The function being elaborated (names the task functions lifted from it, §10.2). -/
@@ -2528,6 +2533,7 @@ partial def lanesForbidden (inLoop : Bool) (ss : List Syntax.Stmt) : Option (Pos
   match s with
   | .ret q _ => some (q, "`return`")
   | .brk q => if inLoop then none else some (q, "`break`")
+  | .cont q => if inLoop then none else some (q, "`continue`")
   | .forChunks q .cpu .. => some (q, "`par for`")
   | .forChunks q .gpu .. => some (q, "`par(gpu) for`")
   | .lanesFor q .. => some (q, "a nested `lanes for`")
@@ -3448,6 +3454,7 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
   if d.isSuspend then checkSuspendDecl d
   let (body, ret, calls, bindLabels, loopInvs, usesUnsafe) ← withFState
       { ctx := .func, ret := retAnn, inConstFun := d.isConst, inPartial := d.isPartial,
+        inferTermination := d.noabort && !d.isPartial && !d.isSuspend,
         inComptime := d.isComptime, fname := d.name, inSuspend := d.isSuspend,
         capMember := if d.isExtern then none else d.capOf, inUnsafe := d.isUnsafe,
         paramLabels := params.map fun q => (q.name, q.labels),
@@ -5208,6 +5215,32 @@ partial def elabCall (p : Pos) (f : String) (args : List Syntax.Arg) (exp : Opti
   if let some l := l? then
     if (← fnSig? l.ty).isSome then return ← elabStoredCall p (.ident p f) l.ty args exp
     throwAt p s!"`{displayName l.uname}` is a variable, not a function"
+  if (f == "rangeEq" || f == "disjoint") && (← findDecl? f).isNone then
+    let st := (← get).f
+    unless st.ctx == .law || st.inEnsures || st.inLoopInv do
+      throwAt p s!"`{f}` is only available in laws, ensures and loop invariants"
+    let [a, b, off, len] := args | throwAt p s!"`{f}` takes four positional arguments"
+    if args.any (·.name.isSome) then throwAt p s!"`{f}` takes positional arguments"
+    let sequence (e : Syntax.Expr) : ElabM Expr := do
+      if let .ident _ name := e then
+        if let some l ← lookupLocal? name then
+          return .ofPlace l.ty (.var l.ty l.uname l.mode)
+      elabExpr e none
+    let (op, a, b) ← if f == "rangeEq" then do
+      let a ← sequence a.value
+      let b ← sequence b.value
+      let elem : Ty → Option Ty
+        | .array e _ | .buf e | .slice e => some e
+        | _ => none
+      unless (elem a.ty).isSome && elem a.ty == elem b.ty do
+        throwAt p "`rangeEq` needs two sequences with the same element type"
+      pure (SliceOp.rangeEq, a, b)
+    else
+      pure (SliceOp.rangesDisjoint, ← elabExpr a.value (some .u64), ← elabExpr b.value (some .u64))
+    let es := [a, b, ← elabExpr off.value (some .u64), ← elabExpr len.value (some .u64)]
+    if es.any writesAnyE then throwAt p s!"`{f}` arguments cannot write"
+    expectTy p exp .bool
+    return .sliceOp .bool p op [] es false
   if f == "old" && (← findDecl? f).isNone then
     -- `old(p)`: the value a `&mut` parameter had at entry (only in `ensures`, v1 §6.1)
     unless (← get).f.inEnsures do throwAt p "`old(..)` is only available inside `ensures`"
@@ -10042,16 +10075,68 @@ partial def elabValTuple (p : Pos) (pats : List (Option String)) (init : Syntax.
 locals in scope here (the loop variable bound), recorded for `Func.loopInvs`. -/
 partial def elabLoopInv (p : Pos) : ElabM Unit := do
   let some (_, li) := (← get).f.invsAst.find? (·.1 == p) | return
-  let savedCtx := (← get).f.ctx
-  modifyF fun f => { f with ctx := .contract }
+  let saved := (← get).f
+  modifyF fun f => { f with ctx := .contract, inLoopInv := true }
   let ce ← tryCatch (elabExpr li.claim (some .bool)) fun e => do
-    modifyF fun f => { f with ctx := savedCtx }
+    modifyF fun f => { f with ctx := saved.ctx, inLoopInv := saved.inLoopInv }
     throw e
-  modifyF fun f => { f with ctx := savedCtx }
+  modifyF fun f => { f with ctx := saved.ctx, inLoopInv := saved.inLoopInv }
   if writesAnyE ce then throwAt li.claim.pos "a loop invariant cannot assign or pass `&mut` arguments"
   let inv : LoopInv := { pos := p, claim := ce, text := exprText li.claim, start := li.start,
                          step := li.step, proofPos := li.proofPos }
   modifyF fun f => { f with invsOut := f.invsOut.filter (·.pos != p) ++ [inv] }
+
+/-- Only a loop that uses `continue` needs a single-iteration inner range. A continue
+breaks out of that range, whereas a source break also sets the outer exit flag. Both
+transfers use the existing scope cleanup and reach the ordinary loop latch as appropriate. -/
+partial def elabSequentialBody (body : List Syntax.Stmt) : ElabM (List Stmt) := do
+  let f := (← get).f
+  modifyF fun st => { st with loopExits := [], loops := .seq :: f.loops }
+  let (ss, errs) ← elabStmtListE body
+  let exits := (← get).f.loopExits
+  modifyF fun st => { st with loopExits := f.loopExits, loops := f.loops }
+  unless errs.isEmpty do throw (Diag.join errs)
+  if exits.isEmpty then return ss
+  let continuing := exits.any (·.2.2)
+  let breaking := continuing && exits.any (!·.2.2)
+  let flag ← if breaking then freshFrom "break$loop" else pure ""
+  let fix : Expr → Expr := fun
+    | .block t ss r => .block t (ss.flatMap fun s =>
+      match s with
+      | .brk tag => match exits.lookup tag with
+        | some (pos, isContinue) =>
+          let br := Stmt.brk pos
+          if breaking && !isContinue then
+            [.assign pos (.var .bool flag .own) (.boolLit .bool true), br]
+          else [br]
+        | none => [s]
+      | _ => [s]) r
+    | e => e
+  let .block _ ss _ := Core.Mono.mapExprX id id fix (.block .unit ss (.unit .unit)) | return ss
+  if !continuing then return ss
+  let once ← freshFrom "continue$pass"
+  let inner := Stmt.forRange {} once .w64 (.lit .u64 0) (.lit .u64 1) ss
+  if !breaking then return [inner]
+  return [.let {} flag .bool true (.boolLit .bool false), inner,
+          .expr {} (.ite .unit (.var .bool flag .own)
+            (.block .unit [.brk {}] (.unit .unit)) (.unit .unit))]
+
+partial def loopExit (p : Pos) (isContinue : Bool) : ElabM (List Stmt) := do
+  let f := (← get).f
+  let word := if isContinue then "continue" else "break"
+  match f.loops with
+  | [] =>
+    if f.inLambda then throwAt p s!"non-local exit from a lambda: `{word}` cannot leave a lambda's body (SPEC-v3 §3.5)"
+    throwAt p s!"`{word}` outside a loop"
+  | .par :: _ => throwAt p (if isContinue then "`continue` needs a sequential loop" else
+      "`break` cannot leave a `par for` body (its iterations may run in any order); put the loop that should stop inside the body, or use a sequential `for`")
+  | .lanes :: _ => throwAt p (if isContinue then "`continue` needs a sequential loop" else
+      "`break` cannot leave a `lanes for` body (all lanes run every iteration)")
+  | .seq :: _ =>
+    let _ ← freshFrom "exit$loop"
+    let tag : Pos := { col := (← get).f.counter }
+    modifyF fun st => { st with loopExits := (tag, p, isContinue) :: st.loopExits }
+    pure [.brk tag]
 
 partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false do
   match s with
@@ -10162,7 +10247,7 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
       let l ← bindLocal cp (if s.elems then hidden name else name) (.array et n) (.param mode)
       cbs := cbs ++ [.mk l.uname pl et n mode]
     pushScope
-    let body' ← inLoop (if par.isPar then .par else .seq) (elabStmtList body)
+    let body' ← if par.isPar then inLoop .par (elabStmtList body) else elabSequentialBody body
     popScope
     popScope
     pure [.forChunks p par il.uname cbs body']
@@ -10290,45 +10375,42 @@ partial def elabStmt (s : Syntax.Stmt) : ElabM (List Stmt) := withTupleOk false 
     setRange l.uname ⟨min rl.lo (rh.hi - 1), rh.hi - 1⟩
     elabLoopInv p
     pushScope
-    let body' ← inLoop .seq (elabStmtList body)
+    let body' ← elabSequentialBody body
     popScope
     popScope
     pure [.forRange p l.uname w lo' hi' body']
-  | .whileLoop p c none body =>
-    -- an unmeasured loop: only in the program fragment (SPEC-v3 §4.2)
-    unless (← get).f.inPartial || (← get).f.inSuspend do
-      throwAt p "a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"
+  | .whileLoop p c m body =>
+    let f := (← get).f
+    let needsMeasure := !f.inPartial && !f.inSuspend
+    let missing := "a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"
+    if m.isNone && needsMeasure && !f.inferTermination then throwAt p missing
     let c' ← elabExpr c (some .bool)
-    if (← get).f.invsAst.any (·.1 == p) then
+    let m' ← match m with
+      | none => pure none
+      | some m => do
+        let ms := match m with | .tuple _ ms => ms | _ => [m]
+        if ms.isEmpty || ms.length > 3 then
+          throwAt m.pos "a loop termination measure needs one to three components"
+        let ms' ← ms.mapM fun e => do
+          let v ← elabExpr e (if needsContext e then some .u64 else none)
+          let v := if untypedDiv v then retype v .u64 else v
+          match v.ty with
+          | .uint .w128 =>
+            throwAt e.pos "the `decreases` measure must be U8, U16, U32 or U64, found U128"
+          | .uint _ => pure v
+          | t => throwAt e.pos s!"the `decreases` measure must be an unsigned integer (U8, U16, U32 or U64), found {t}"
+        pure (Recursion.loopMeasure ms')
+    if m'.isNone && !needsMeasure && f.invsAst.any (·.1 == p) then
       throwAt p "an `invariant` needs a loop that ends: `while (c) invariant (e) decreases (m) { .. }`"
-    pushScope
-    let body' ← inLoop .seq (elabStmtList body)
-    popScope
-    pure [.while p c' none body']
-  | .whileLoop p c (some m) body =>
-    let c' ← elabExpr c (some .bool)
-    let m' ← elabExpr m (if needsContext m then some .u64 else none)
-    -- a measure that diverges untyped is never evaluated; any width will do
-    let m' := if untypedDiv m' then retype m' .u64 else m'
-    match m'.ty with
-    | .uint .w128 =>
-      throwAt m.pos "the `decreases` measure must be U8, U16, U32 or U64, found U128 (the Lean model bounds a loop by 2^w + 1 iterations)"
-    | .uint _ => pure ()
-    | t => throwAt m.pos s!"the `decreases` measure must be an unsigned integer (U8, U16, U32 or U64), found {t}"
     elabLoopInv p
     pushScope
-    let body' ← inLoop .seq (elabStmtList body)
+    let body' ← elabSequentialBody body
     popScope
-    pure [.while p c' (some m') body']
-  | .brk p =>
-    match (← get).f.loops with
-    | [] =>
-      if (← get).f.inLambda then throwAt p "non-local exit from a lambda: `break` cannot leave a lambda's body (SPEC-v3 §3.5)"
-      throwAt p "`break` outside a loop"
-    | .par :: _ =>
-      throwAt p "`break` cannot leave a `par for` body (its iterations may run in any order); put the loop that should stop inside the body, or use a sequential `for`"
-    | .lanes :: _ => throwAt p "`break` cannot leave a `lanes for` body (all lanes run every iteration)"
-    | .seq :: _ => pure [.brk p]
+    let m' := if m'.isNone && needsMeasure then Recursion.inferLoopMeasure c' body' else m'
+    if m'.isNone && needsMeasure then throwAt p missing
+    pure [.while p c' m' body']
+  | .brk p => loopExit p false
+  | .cont p => loopExit p true
   | .ret p v =>
     let f := (← get).f
     if f.inLambda then

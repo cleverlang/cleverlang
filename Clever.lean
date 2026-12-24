@@ -100,6 +100,8 @@ import Clever.Proof.Cache
 import Clever.Proof.DepKey
 import Clever.Proof.Prove
 import Clever.Kernel.Kernel
+import Clever.Kernel.Nonlinear
+import Clever.Proof.Tactic.Nlinarith
 import Clever.Kernel.FromCore
 import Clever.Kernel.CoreSem
 import Clever.Kernel.FromCoreSound

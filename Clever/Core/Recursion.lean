@@ -41,6 +41,31 @@ namespace Clever.Core.Recursion
 
 open Clever
 
+/-- Appending a bounded unsigned digit preserves the lexicographic order. Repeating
+this reduction for the remaining components ranks any fixed-width tuple in `Nat`. -/
+theorem packed_lt_iff (a b x y base : Nat) (hx : x < base) (hy : y < base) :
+    a * base + x < b * base + y ↔ a < b ∨ (a = b ∧ x < y) := by
+  have step (i j d e : Nat) (hij : i < j) (hd : d < base) :
+      i * base + d < j * base + e := by
+    have h := Nat.mul_le_mul_right base (show i + 1 ≤ j by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h
+    omega
+  rcases Nat.lt_trichotomy a b with hab | rfl | hba
+  · simp [hab, step a b x y hab hx]
+  · simp
+  · have h := step b a y x hba hy
+    have h₁ : ¬a < b := by omega
+    have h₂ : a ≠ b := by omega
+    simp [h₁, h₂, Nat.not_lt_of_ge (Nat.le_of_lt h)]
+
+/-- Extending a rank by a digit of width `w` adds exactly `w` bits to its bound. -/
+theorem packed_lt_bound (a x n w : Nat) (ha : a < 2 ^ n) (hx : x < 2 ^ w) :
+    a * 2 ^ w + x < 2 ^ (n + w) := by
+  have h := Nat.mul_le_mul_right (2 ^ w) (show a + 1 ≤ 2 ^ n by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h
+  rw [Nat.pow_add]
+  omega
+
 /-- Why `e` cannot be (part of) a `decreases` measure of a function with parameters `ps`,
 or `none` when it can: only literals, constants, by-value scalar parameters, and the
 operations that cannot trap (`+% -% *%`, bitwise operations, comparisons, shifts proved in
@@ -103,6 +128,109 @@ def callArgsOf (e : Expr) : List (String × Pos × List CallArg) :=
   foldExpr (fun acc x => match x with
     | .call _ p c args => acc ++ [(c, p, args)]
     | _ => acc) [] e
+
+/-- Build the Core representation of a loop measure after its components have been typed. -/
+def loopMeasure : List Expr → Option Expr
+  | [] => none
+  | [m] => some m
+  | ms => some (.tuple (.tuple (ms.map (·.ty))) ms)
+
+private partial def assignedWords : Stmt → List (String × Expr)
+  | .assign _ (.var _ n _) rhs => [(n, rhs)]
+  | .forRange _ _ _ _ _ body | .while _ _ _ body => body.flatMap assignedWords
+  | _ => []
+
+/-- Candidate countdowns and narrowing windows. The ordinary measure guard is emitted
+even for inferred measures; the Flow checker must prove it before strict compilation. -/
+partial def inferLoopMeasure (test : Expr) (body : List Stmt) : Option Expr := do
+  let updates := body.foldl (foldStmt fun xs e => match e with
+    | .block _ ss _ => xs ++ ss.flatMap assignedWords
+    | _ => xs) (body.flatMap assignedWords)
+  let writes (n : String) := (updates.lookup n).isSome
+  let decreasing (n : String) := updates.any fun (d, rhs) =>
+    d == n && (match rhs with
+      | .binary _ _ op (.var _ src _) (.lit _ k) =>
+        (op == .subChecked || op == .subWrap) && src == n && k > 0
+      | _ => false)
+  let stableRead : Expr → Bool
+    | .var .. | .lit .. | .const .. | .sliceOp _ _ .len [.var ..] [] _ => true
+    | _ => false
+  let rec components : Expr → List Expr
+    | .binary _ p op a b =>
+      match op, a, b with
+      | .and, _, _ | .or, _, _ => components a ++ components b
+      | .ugt, v@(.var (.uint _) n _), .lit _ 0 | .ne, v@(.var (.uint _) n _), .lit _ 0
+      | .ult, .lit _ 0, v@(.var (.uint _) n _) | .ne, .lit _ 0, v@(.var (.uint _) n _) =>
+        if decreasing n then [v] else []
+      | .ult, v@(.var (.uint _) n _), hi =>
+        if stableRead hi && (writes n || (match hi with | .var _ h _ => writes h | _ => false)) then
+          [.binary v.ty p .subWrap hi v]
+        else []
+      | _, _, _ => []
+    | _ => []
+  let ms := (components test).eraseDups
+  if ms.length > 3 || ms.any (fun e => e.ty == .uint .w128) then none else loopMeasure ms
+
+/-- A half-open binary-search window is ranked by its upper endpoint, then by the
+complement of its lower endpoint. An immutable midpoint binding is transparent. -/
+private def inferWindow (f : Func) (params : List (Nat × Expr))
+    (calls : List (List CallArg)) : Option (List Expr) := do
+  let locals := f.body.toList.foldl (foldExpr fun binds e => match e with
+    | .block _ ss _ => binds ++ ss.filterMap (fun
+      | .let _ name _ false rhs => some (name, rhs)
+      | _ => none)
+    | _ => binds) []
+  let resolve (e : Expr) : Expr := match e with
+    | .var _ name _ => (locals.lookup name).getD e
+    | _ => e
+  let val (args : List CallArg) (i : Nat) : Option Expr := do
+    let .val e ← args[i]? | failure
+    pure e
+  params.findSome? fun (i, lo) => params.findSome? fun (j, hi) => do
+    if i == j || lo.ty != hi.ty then failure
+    let .uint w := lo.ty | failure
+    let mid (e : Expr) : Bool :=
+      match resolve e with
+      | .binary _ _ .addChecked l (.binary _ _ .udivNZ (.binary _ _ .subChecked h l') (.lit _ 2)) =>
+        l == lo && l' == lo && h == hi
+      | _ => false
+    if !calls.all (fun args =>
+      match val args i, val args j with
+      | some l, some h =>
+        (l == lo && mid h) || (h == hi && (match resolve l with
+          | .binary _ _ .addChecked m (.lit _ 1) => mid m
+          | _ => false))
+      | _, _ => false) then failure
+    pure [hi, .binary lo.ty {} .subWrap (.lit lo.ty (2 ^ w.bits - 1)) lo]
+
+/-- Try ordered projections of public word parameters for a self-recursive function.
+On every call, a countdown or tree-parent step must follow an unchanged prefix. -/
+private def inferSelfMeasure (f : Func) (calls : List (List CallArg)) : List Expr := Id.run do
+  if calls.isEmpty then return []
+  let params := f.params.zipIdx.filterMap fun (p, i) =>
+    let e := Expr.var p.ty p.name .own
+    if (p.ty matches .uint _) && (measureProblem f.params e).isNone then some (i, e) else none
+  let rec search (remaining : List (List CallArg)) (pool : List (Nat × Expr)) (fuel : Nat) :
+      Option (List Expr) := do
+    let k + 1 := fuel | failure
+    pool.findSome? fun (i, e) => do
+      let mut equal := []
+      let mut strict := false
+      for args in remaining do
+        match args[i]? with
+        | some (.val a) =>
+          if a == e then equal := args :: equal
+          else if (match a with
+            | .binary _ _ .subChecked x (.lit _ n) => x == e && n > 0
+            | .binary _ _ .udivNZ x (.lit _ n) => x == e && n > 1
+            | _ => false) then strict := true
+          else failure
+        | _ => failure
+      if !strict then failure
+      if equal.isEmpty then pure [e]
+      else pure (e :: (← search equal (pool.filter (·.1 != i)) k))
+  if let some ms := search calls params 3 then return ms
+  return (inferWindow f params calls).getD []
 
 /-- Is the call argument `a` a strict subterm of the parameter `pn`: a field of a smart-cast
 variant of it, borrowed (`&pn.f`) or shared (`pn.f.share()`)? (Elab produces a variant
@@ -229,12 +357,13 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
   let succ (n : String) : List String := succIx.getD n []
   let comps := sccs names succ
   let mut groups : List (String × List String) := []
+  let mut inferred : List (String × List Expr) := []
   for comp in comps do
     let recursive := match comp with
       | [f] => (succ f).contains f
       | _ => true
     if !recursive then continue
-    let members := comp.filterMap find
+    let mut members := comp.filterMap find
     -- the member declared first, and its first call into the group
     let some first := members.head? | continue
     let callIn (f : Func) := (bodyCalls f).find? fun (c, _) => comp.contains c
@@ -281,6 +410,16 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
               throw (p.errorAt s!"a recursive call (`{c}`) cannot be inside a `par(gpu) for` body")
         for f in members do groups := (f.name, comp) :: groups
         continue
+    -- Preserve structural recursion above. An inferred numeric guard could trap
+    -- on a call whose data argument is shrinking but whose numeric argument is not.
+    if let [f] := members then
+      if f.noabort && f.decreases.isEmpty then
+        let calls := ((f.body.map callArgsOf).getD []).filterMap fun (c, _, args) =>
+          if norm c == f.name then some args else none
+        let ms := inferSelfMeasure f calls
+        unless ms.isEmpty do
+          inferred := (f.name, ms) :: inferred
+          members := [{ f with decreases := ms }]
     -- every member needs a measure
     if let some f := members.find? (·.decreases.isEmpty) then
       -- a structural candidate whose call is not on a subterm: say which call
@@ -300,6 +439,7 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
       let shown := " → ".intercalate (cyc.map fun n => s!"`{n}`")
       throw (p.errorAt s!"call from `{f.name}` to `{c}` is part of a recursive cycle ({shown}); {hint}")
     -- same shape of measure across the group
+    let first := members.headD first
     let shape (f : Func) := f.decreases.map (·.ty)
     for f in members do
       if shape f != shape first then
@@ -320,6 +460,9 @@ def check (funcs : List Func) (norm : String → String := id) (env : RecordEnv 
   for f in funcs do
     if !f.decreases.isEmpty && (groups.lookup f.name).isNone then
       throw (f.pos.errorAt s!"`{f.name}` has a `decreases` measure but is not recursive; remove it")
-  return funcs.map fun f => { f with recGroup := (groups.lookup f.name).getD [] }
+  return funcs.map fun f =>
+    { f with
+      recGroup := (groups.lookup f.name).getD []
+      decreases := (inferred.lookup f.name).getD f.decreases }
 
 end Clever.Core.Recursion

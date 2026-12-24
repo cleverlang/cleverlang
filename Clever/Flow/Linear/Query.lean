@@ -179,6 +179,9 @@ structure Env where
   cmpOf   : Std.HashMap Nat (BinOp × Lin × Lin) := {}
   boolDef : Std.HashMap Nat BoolDef := {}
   pendAdd : Std.HashMap Nat (Lin × Lin) := {}
+  /-- Variable products `x = a·b` proven to fit where they were computed: `(x, a, b, w)`.
+  A use re-proves the fit on its own paths (`prodFits`). -/
+  prods   : Array (Nat × Lin × Lin × Nat) := #[]
   exits   : Std.HashMap String (List S) := {}
   queries : Nat := 0
   budgetHit : Bool := false
@@ -703,6 +706,66 @@ def pathBounds (e : Env) (p : Path) (l : Lin) : Int × Int := Id.run do
       hi := hi + lc * xlo
   return (lo, hi)
 
+/-! ## Variable products and divisors (Lemmas: `mul_fit_of_le`, `mulhi_zero_of_fit`,
+`mul_mccormick`, `mul_gap`, `urem_le`, `urem_lt`, `udiv_le`, `udiv_lt_of_lt_mul`,
+`udiv_ge_of_mul_le`) -/
+
+/-- `la · lb < 2^w` on every path, from the paths' constant bounds (operands are words, so
+a negative lower bound counts as 0). -/
+def fitsByBounds (s : S) (la lb : Lin) (w : Nat) : WM Bool := do
+  let e ← get
+  pure (s.paths.all fun p =>
+    let (_, hiA) := pathBounds e p la
+    let (_, hiB) := pathBounds e p lb
+    max hiA 0 * max hiB 0 ≤ maxOf w)
+
+/-- `la · lb < 2^w` on every path: by constant bounds, or because it is dominated by a
+recorded product that fits by constant bounds here (`la ≤ a'`, `lb ≤ b'`). -/
+def prodFits (s : S) (la lb : Lin) (w : Nat) : WM Bool := do
+  if ← fitsByBounds s la lb w then return true
+  for (_, a', b', w') in (← get).prods do
+    if w' != w then continue
+    for (x, y) in [(a', b'), (b', a')] do
+      if (← fitsByBounds s x y w) && (← implies s (LFact.le la x)) && (← implies s (LFact.le lb y)) then
+        return true
+  return false
+
+/-- McCormick's bounds of an exact product `X = la·lb` on one path. -/
+def mcCormick (e : Env) (p : Path) (X la lb : Lin) : List LFact :=
+  let (loA, hiA) := pathBounds e p la
+  let (loB, hiB) := pathBounds e p lb
+  let loA := max loA 0
+  let loB := max loB 0
+  if hiA < loA || hiB < loB then [] else
+  [LFact.le ((lb.scale loA + la.scale loB).addConst (-(loA * loB))) X,
+   LFact.le ((lb.scale hiA + la.scale hiB).addConst (-(hiA * hiB))) X,
+   LFact.le X ((lb.scale hiA + la.scale loB).addConst (-(hiA * loB))),
+   LFact.le X ((lb.scale loA + la.scale hiB).addConst (-(loA * hiB)))]
+
+/-- `x := la · lb` for a product proven to fit: the exact product, with McCormick's bounds
+on each path and the gaps to recorded products sharing a factor (`u < u' ⇒ x + v ≤ y`). -/
+def exactProduct (s : S) (d : LocalId) (la lb : Lin) (w : Nat) : WM S := do
+  let x ← termAtom "mul" w [la, lb] .nonlinear
+  let X := Lin.atom x
+  let e ← get
+  let s := { s with cur := s.cur.insert d X, paths := s.paths.map fun p => p.prepend (mcCormick e p X la lb) }
+  let mut gaps : List LFact := []
+  for (y, a', b', w') in e.prods do
+    if w' != w || y == x then continue
+    let Y := Lin.atom y
+    let shared := [(la, lb, a', b'), (lb, la, a', b'), (la, lb, b', a'), (lb, la, b', a')].filter
+      fun (_, v, _, v') => v == v'
+    if shared.isEmpty then continue
+    unless ← prodFits s a' b' w do continue
+    for (u, v, u', _) in shared do
+      if ← implies s (LFact.le (u.addConst 1) u') then gaps := LFact.le (X + v) Y :: gaps
+      else if ← implies s (LFact.le u u') then gaps := LFact.le X Y :: gaps
+      if ← implies s (LFact.le (u'.addConst 1) u) then gaps := LFact.le (Y + v) X :: gaps
+      else if ← implies s (LFact.le u' u) then gaps := LFact.le Y X :: gaps
+  -- (a loop body is walked more than once: each product is recorded once)
+  modify fun e => if e.prods.contains (x, la, lb, w) then e else { e with prods := e.prods.push (x, la, lb, w) }
+  pure (addFacts s gaps)
+
 /-- `d := op_w a b` for a non-comparison. -/
 def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := do
   let wb := w.bits
@@ -728,7 +791,9 @@ def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := 
       let other := if la.isConst?.isSome then lb else la
       let prod := other.scale k
       if ← provedLe s prod m then define s d prod wb else wrapTerm "mul" [la, lb]
-    | none, none => setTerm s d "mul" wb [la, lb] .nonlinear
+    | none, none =>
+      if ← prodFits s la lb wb then exactProduct s d la lb wb
+      else setTerm s d "mul" wb [la, lb] .nonlinear
   | .shl =>
     match lb.isConst? with
     | some k =>
@@ -769,7 +834,20 @@ def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := 
         setTerm s d "udiv" wb [la, lb] .derived fun x =>
           [LFact.le ((Lin.atom x).scale k) la, LFact.le la (((Lin.atom x).scale k).addConst (k - 1))]
       else setTerm s d "udiv" wb [la, lb] .opaque
-    | none => setTerm s d "udiv" wb [la, lb] .opaque
+    | none =>
+      let s ← setTerm s d "udiv" wb [la, lb] .opaque
+      -- a divisor proven nonzero: `q ≤ a`, and against a recorded product `L·b` that fits,
+      -- `a < L·b ⇒ q < L`, `L·b ≤ a ⇒ L ≤ q`
+      unless ← implies s (LFact.le (Lin.ofInt 1) lb) do return s
+      let some q := s.cur.get? d | return s
+      let mut fs := [LFact.le q la]
+      for (y, l1, l2, w') in (← get).prods do
+        if w' != wb then continue
+        for (L, B) in [(l1, l2), (l2, l1)] do
+          if B == lb && (← prodFits s l1 l2 wb) then
+            if ← implies s (LFact.le (la.addConst 1) (Lin.atom y)) then fs := LFact.le (q.addConst 1) L :: fs
+            if ← implies s (LFact.le (Lin.atom y) la) then fs := LFact.le L q :: fs
+      pure (addFacts s fs)
   | .urem =>
     match lb.isConst? with
     | some k =>
@@ -777,7 +855,13 @@ def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := 
         setTerm s d "urem" wb [la, lb] .derived fun x =>
           [LFact.le (Lin.atom x) (Lin.ofInt (k - 1)), LFact.le (Lin.atom x) la]
       else setTerm s d "urem" wb [la, lb] .opaque
-    | none => setTerm s d "urem" wb [la, lb] .opaque
+    | none =>
+      -- `r ≤ a` for every divisor; `r < b` where the divisor is proven nonzero
+      let s ← setTerm s d "urem" wb [la, lb] .derived fun x => [LFact.le (Lin.atom x) la]
+      unless ← implies s (LFact.le (Lin.ofInt 1) lb) do return s
+      match s.cur.get? d with
+      | some r => pure (addFacts s [LFact.le (r.addConst 1) lb])
+      | none => pure s
   | .and =>
     let s' ← setTerm s d "and" wb [la, lb] .derived fun x =>
       [LFact.le (Lin.atom x) la, LFact.le (Lin.atom x) lb]
@@ -801,7 +885,14 @@ def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := 
       setTerm s d "mulhi" wb [la, lb] .derived fun x =>
         [LFact.le ((Lin.atom x).scale p) (other.scale k),
          LFact.le (other.scale k) (((Lin.atom x).scale p).addConst (p - 1))]
-    | none, none => setTerm s d "mulhi" wb [la, lb] .nonlinear
+    | none, none =>
+      let s' ← setTerm s d "mulhi" wb [la, lb] .nonlinear
+      -- the checked-mul guard of a product proven to fit: `h = 0`
+      if ← prodFits s la lb wb then
+        match s'.cur.get? d with
+        | some h => pure (addFacts s' [LFact.le h (Lin.ofInt 0)])
+        | none => pure s'
+      else pure s'
   | _ => setTerm s d (op.mnemonic) wb [la, lb] .opaque
 
 /-- Does list `p` directly record `x ≤ 0` (`x = 0` for unsigned `x`)? -/
@@ -1338,14 +1429,24 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
       (0, f.subst fun a => (entryAtoms.find? (·.1 == a)).map fun (_, h) => Lin.atom h)
   -- T2: counters
   let nested := writesInLoops b
-  let defs := addDefs b
-  let counter := forHead? b
+  let defs := deltaDefs b
+  let counter := counterHead? b
   for (x, h) in heads do
     if nested.contains x then continue
     let some ex := entryOf x | continue
-    let some k := incrStep? defs x b | continue
+    let some delta := updateStep? defs x b | continue
     let hx := Lin.atom h
-    let tag (j : Nat) : Nat := 4 * x + j + 1
+    let tag (j : Nat) : Nat := 16 * x + j + 1
+    if delta < 0 then
+      cands := cands ++ [(tag 4, LFact.le hx ex)]
+      if let some (i, _) := counter then
+        if let (some hi, some ei, some stride) := (headOf i, entryOf i, updateStep? defs i b) then
+          if 0 < stride && updateCount defs x delta b == some (1, 1) then
+            let lost := (ex - hx).scale stride.toNat
+            let gained := (Lin.atom hi - ei).scale delta.natAbs
+            cands := cands ++ [(tag 5, LFact.le lost gained), (tag 6, LFact.le gained lost)]
+      continue
+    let k := delta.toNat
     cands := cands ++ [(tag 0, LFact.le ex hx)]
     if let some (i, hiOp) := counter then
       if i == x then
@@ -1354,13 +1455,34 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
           if !(hl.atoms.any fun a => heads.any (·.2 == a)) then
             cands := cands ++ [(tag 1, LFact.le hx hl)]
       else if let (some hi, some ei) := (headOf i, entryOf i) then
-        let some (lo, hiN) := incrCount defs x k b | continue
+        let some (lo, hiN) := updateCount defs x k b | continue
         let steps := (Lin.atom hi - ei).scale k
         if hiN ≤ 1 then cands := cands ++ [(tag 2, LFact.le hx (ex + steps))]
         -- at most `hiN` increments a pass (a body that handles several elements a pass, each
         -- bumping the counter at most once): `x ≤ entry + hiN k (i - entry_i)`
         else if hiN ≤ 8 then cands := cands ++ [(tag 2, LFact.le hx (ex + steps.scale hiN))]
         if lo ≥ 1 then cands := cands ++ [(tag 3, LFact.le (ex + steps) hx)]
+        -- Match the rates of two constant-stride cursors. The ordinary templates above
+        -- also cover loops where the driving cursor can update more than once per pass.
+        if let some stride := updateStep? defs i b then
+          if stride > 1 then
+            let progress := Lin.atom hi - ei
+            let change := (hx - ex).scale stride.toNat
+            if hiN ≤ 8 then cands := cands ++ [(tag 7, LFact.le change (progress.scale (hiN * k)))]
+            if lo ≥ 1 then cands := cands ++ [(tag 8, LFact.le (progress.scale k) change)]
+  -- T3: two moving endpoints of a narrowing window. In particular, the initial
+  -- upper endpoint can be a slice length, even though the slot itself is mutable.
+  if let some (lo, .local hi) := counter then
+    if let (some l, some h, some init) := (headOf lo, headOf hi, entryOf hi) then
+      cands := cands ++ [(16 * lo + 10, LFact.le (Lin.atom l) (Lin.atom h)),
+        (16 * hi + 11, LFact.le (Lin.atom h) init)]
+  -- T4: a countdown may reset to a stable initial limit when an outer cursor
+  -- advances. Keep its upper bound only if it also holds on non-reset paths.
+  for (x, src) in resetsOf b do
+    if let .local y := src then
+      if ws.contains y then continue
+    if let (some h, some init, some reset) := (headOf x, entryOf x, opLin s src) then
+      if init == reset then cands := (16 * x + 12, LFact.le (Lin.atom h) init) :: cands
   cands := (cands.foldl (fun (acc, seen) (c : Nat × LFact) =>
     if seen.contains c.2 then (acc, seen) else (acc.push c, seen.insert c.2))
     ((#[] : Array (Nat × LFact)), ({} : Std.HashSet LFact))).1.toList

@@ -956,6 +956,7 @@ theorem pe_sliceOp [Unf C sf] {n : Nat} (ih : ∀ k ≤ n, All C Tot sf G k) {cx
         simp only [hfind] at h
         cases op with
         | bufShare => exact absurd rfl hsh
+        | rangeEq | rangesDisjoint => simp [fragSliceOp] at hf
         | len =>
           cases pls with
           | nil => simp [fragSliceOp] at hf
