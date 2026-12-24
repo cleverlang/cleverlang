@@ -79,11 +79,39 @@ callee-saved registers against their entry values. The ABI is the compiler's int
 SysV-derived convention, including its `r10`/`r11` argument extension and multi-register
 tuple returns. [Intel instruction-set reference](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
 
+### Machine-state step semantics
+
+`NatIR/Arm64Machine.lean` and `NatIR/X64.lean` define executable machines over general
+registers, the stack pointer, the program counter, condition flags, and byte memory. `step`
+fetches from that memory, decodes, and executes. For every modeled instruction and state:
+
+- `decode_encode` recovers the instruction from its encoding. The ARM64 statement assumes
+  `Instr.Valid`, which excludes reserved W-form fields and duplicate shift aliases. The x86-64
+  statement allows arbitrary following bytes.
+- `step_sound` equates execution with the NatIR code from `Instr.code`, including registers,
+  flags, the next program counter, memory, and faults. `step_decoded_sound` states this for
+  whatever `step` fetches.
+- `condition_sound` and `compare_branch_sound` relate flags after `CMP` to all ten NatIR
+  comparisons.
+
+ARM64 covers shifted-register and immediate `ADD`/`SUB` with optional flags, `AND`/`ORR`/`EOR`/
+`ANDS`, variable and immediate shifts, `MADD`, wide moves, unsigned-offset `LDR`/`STR` of 1 to 8
+bytes, `B`, `BL`, `B.cond`, `CBZ`/`CBNZ`, and `RET`. x86-64 covers 32- and 64-bit `MOV`,
+`ADD`/`OR`/`AND`/`SUB`/`XOR`/`CMP`, `TEST`, two-operand `IMUL`, `SHL`/`SHR`/`SAR`, base plus
+displacement loads and stores, `PUSH`/`POP`, `Jcc`, `JMP`, `CALL`, and `RET`.
+`NatIR/MachineConformance.lean` checks both decoders against Clang-assembled code.
+
+`Arm64.Machine.prepend_sound` connects machine execution to the lowering used by the ARM64 byte
+validator for shifted `ADD`/`SUB`, logical, variable-shift, and wide-move instructions. The byte
+validators above keep their own decoders. Their agreement with `Machine.decode`, and the
+corresponding connection for the x86-64 validator, are not proven. Alignment faults, page
+permissions, PF, and AF are not modeled. OF after a nonzero x86-64 shift is treated as undefined.
+
 The compiler map and container parser establish the provenance of each slice. Proofs
 start from the exact bytes and use the Lean decoders. The x86-64 validator covers
 straight-line functions with private stack traffic. ARM64 control replay covers
 memory-free runs within its instruction budget. General application memory accesses,
-calls, relocation, and executable loading are outside the native models.
+calls, relocation, and executable loading are outside the native validators.
 [Pass deltas, provenance, and proof audit](RECEIPTS.md)
 
 Released under the MIT license. [LICENSE](LICENSE)
