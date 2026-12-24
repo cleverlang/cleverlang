@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import Clever.Par
 import Clever.Core.Core
+import Clever.Core.Moves
 import Clever.Core.Strings
 import Clever.Core.ParOutline
 import Clever.Core.Walk
@@ -1127,7 +1128,8 @@ partial def cowChainP : Core.Place → Option CowKey
 /-- `r = r.copy(f = v, ..)`, `r` a variable of a record type (and the same record literal
 written out): the record's name and the fields given a new value, when each of those is a
 scalar and every other field is the old value's own (`r.g`, or a share of the heap field
-`r.g`). Such an assignment writes the new scalars in place (`assign`): no field moves, no
+`r.g`), and no new value writes `r` or moves it away (the kept fields are the old ones, read
+before). Such an assignment writes the new scalars in place (`assign`): no field moves, no
 block is shared or dropped, and a buffer field stays as unique as it was. -/
 def selfCopy? (p : Core.Place) (v : Core.Expr) : Option (String × List (Nat × Core.Expr)) :=
   match p with
@@ -1144,7 +1146,10 @@ def selfCopy? (p : Core.Place) (v : Core.Expr) : Option (String × List (Nat × 
           n == pn && m == pm && r == rname && k == i
         | _ => false
       let news := (fields.zipIdx).filter fun (e, i) => !own i e
-      if news.all (fun (e, _) => e.ty.isScalar) then some (rname, news.map fun (e, i) => (i, e))
+      let holdsHeap := fields.any fun | .sliceOp _ _ .bufShare .. => true | _ => false
+      let touched (e : Core.Expr) : Bool := Core.Ownership.writesE pn e ||
+        (holdsHeap && Core.Moves.movedByVal (· == .record pr) pn e)
+      if news.all (fun (e, _) => e.ty.isScalar && !touched e) then some (rname, news.map fun (e, i) => (i, e))
       else none
     | _ => none
   | _ => none

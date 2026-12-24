@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **`@derive(Codec<Scale>)` and `@derive(Codec<Json>)` of `Array<T, 0>`:** the decoder read an element that is not in the encoding, so later fields were wrong or valid input was refused.
+- **`r.copy(f = e)` where `e` writes `r`:** the kept fields are those of `r` before `e` runs, also for a record with heap fields and for `r = r.copy(..)`.
+- **Locked objects are never copied:** a `Locked<A>` whose state is only scalars could be used again after a move, and each use changed a copy of its own. It now moves like any other; lend it as `&Locked<A>`. `share()` of a value that holds a locked object is refused.
+- **No lock inside a lock:** a member of a locked class that takes a record or enum holding a `Locked<_>` or `Atomic<_>` is refused; it could hang.
+- **`--release` refused valid programs** in which a loop writes a variable only in a branch on a constant (`if (DEBUG) { .. }`).
+- **`clever js` refused valid programs** (`invalid Flow`) when a conversion to 8 or 16 bits, or a float comparison, folded to a constant late.
+
 ## [0.4.3] — 2026-12-24
 
 Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians on an AMD Zen 5 server (one core, C route, `clang -O3 -march=x86-64-v3`) against 0.4.2 with the same library sources.

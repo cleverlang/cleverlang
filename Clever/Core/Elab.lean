@@ -2866,6 +2866,8 @@ like a heap value and dropping it drops each one. -/
 partial def heapRecE (t : Ty) : ElabM Bool := do
   match t with
   | .record n =>
+    -- a locked object moves whatever its state holds: a copy would be a second object
+    if n.startsWith "Locked$" then return true
     -- a record being resolved (a cycle) is reported by its own check, not here
     if (← get).dataBusy.contains n then return false
     match ← findDecl? n with
@@ -2873,8 +2875,8 @@ partial def heapRecE (t : Ty) : ElabM Bool := do
       let dd ← getData default n
       dd.fields.anyM fun f => heapTyE f.ty
     | _ =>
-      -- the built-in records of SPEC-v3 §10.12 (`Atomic<T>`, `Locked<A>`)
-      if n.startsWith "Atomic$" || n.startsWith "Locked$" then
+      -- a built-in record of SPEC-v3 §10.12 (`Atomic<T>`)
+      if n.startsWith "Atomic$" then
         match RecordEnv.find? (← get).datas n with
         | some dd => dd.fields.anyM fun f => heapTyE f.ty
         | none => pure false
@@ -2924,6 +2926,7 @@ private partial def isHeapTyElab (datas : RecordEnv) (t : Ty) (seen : List Strin
   if datas.isHeapTy t then true
   else match t with
     | .record n =>
+      if n.startsWith "Locked$" then true else
       if seen.contains n then false
       else match datas.find? n with
         | some d => !d.isEnum && d.fields.any fun f => isHeapTyElab datas f.ty (n :: seen)
@@ -2939,6 +2942,42 @@ private partial def isHeapTyElab (datas : RecordEnv) (t : Ty) (seen : List Strin
               f.boxed || isHeapTyElab datas f.ty (n :: seen)
           | none => false
     | _ => false
+
+/-- Does a value of type `t` hold a locked object or, with `atomics`, an atomic (SPEC-v3
+§10.12), directly or in a record, an enum, an array or a buffer? -/
+partial def holdsSharedE (atomics : Bool) (t : Ty) (seen : List Ty := []) : ElabM Bool := do
+  if seen.contains t || seen.length > 64 then return false
+  let go (u : Ty) : ElabM Bool := holdsSharedE atomics u (t :: seen)
+  let inDef (d : DataDef) : ElabM Bool := do
+    if ← d.fields.anyM (go ·.ty) then return true
+    d.variants.anyM (·.fields.anyM (go ·.ty))
+  match t with
+  | .record n =>
+    if n.startsWith "Locked$" then return true
+    if n.startsWith "Atomic$" then return atomics
+    if (← get).dataBusy.contains n then return false
+    if let some (.data _) ← findDecl? n then return ← inDef (← getData default n)
+    match RecordEnv.find? (← get).datas n with
+    | some d => inDef d
+    | none => pure false
+  | .adt n as =>
+    if n == "std$Map" || n == "std$Set" then return ← as.anyM go
+    if (← get).dataBusy.contains n then return false
+    if n != "Option" && n != "Result" then
+      if let some (.enum _) ← findDecl? n then let _ ← getEnum default n
+    let datas := (← get).datas
+    match (RecordEnv.genericRecord? datas t).orElse fun _ => RecordEnv.enumDef? datas t with
+    | some d => inDef d
+    | none => pure false
+  | .array e _ | .buf e | .slice e => go e
+  | .tuple ts => ts.anyM go
+  | _ => pure false
+
+/-- The error for a second reference to a value that holds a locked object: it would be a
+second object, with a lock and a state of its own (SPEC-v3 §10.12). -/
+partial def noLockedCopy (p : Pos) (what : String) (t : Ty) : ElabM Unit := do
+  if ← holdsSharedE false t then
+    throwAt p s!"cannot copy {what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
 
 /-- A heap value of any kind: a handle (`Buf`, `Bytes`, `String`, `Map`, `Set`), a heap
 record or a heap enum. -/
@@ -3550,7 +3589,8 @@ partial def elabFunc (d : Syntax.FunDecl) : ElabM Unit := do
                      retLabels := (retAnnL.map (·.2)).getD .pub }
   if d.isSuspend then
     if let some b := body then
-      match Tasks.checkLending (← get).spawnTbl b (RecordEnv.isHeapTy (← get).datas) with
+      match Tasks.checkLending (← get).spawnTbl b
+          (RecordEnv.moves (← get).datas (RecordEnv.hasLocked (← get).datas)) with
       | .ok () => pure ()
       | .error e => throw e
   if tpl.any (·.checkOnly) then
@@ -3834,6 +3874,7 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     -- a heap field is not moved out of its record (SPEC-v3 §2.3)
     let noMoveOut (ft : Ty) : ElabM Unit := do
       if !asRecv && !(← get).peeking && (← heapTyE ft) then
+        noLockedCopy p s!"field `{n}` out of its record" ft
         throwAt p s!"cannot move field {n} out of its record; borrow it (`&r.{n}`), share it (`r.{n}.share()`), or read through it (`r.{n}.len`)"
     if let some dd := RecordEnv.genericRecord? (← get).datas r'.ty then
       -- a field of a generic record (SPEC-v3 §3.2): `Expr.field` names the generic; Mono
@@ -3904,6 +3945,11 @@ partial def elabExprCore (e : Syntax.Expr) (exp : Option Ty) : ElabM Expr := do
     | some m => elabBufStatic p et m args exp
   | .arrayRepeat p el cnt => do
     let n ← resolveLen cnt
+    -- a derived decoder's array of no elements (`Derive.noElem`): it has no element to repeat,
+    -- and runs only where the length is 0
+    if let (.ident _ x, some t@(.array _ m)) := (el, exp) then
+      if x == Derive.noElem && m == n then
+        return if n == 0 then .arrayLit t [] else .unreachable t
     let et ← match exp with
       | some (.array et m) =>
         if m == n then pure (some et)
@@ -4002,6 +4048,7 @@ partial def elabIdent (p : Pos) (n : String) (exp : Option Ty) : ElabM Expr := d
     if ← heapTyE l.ty then
       -- reading a heap variable as a value moves it (SPEC-v3 §2.3)
       if l.mode != .own then
+        noLockedCopy p s!"`{disp}` out of a borrowed parameter" l.ty
         throwAt p s!"cannot move `{disp}` out of a borrowed parameter; write `{disp}.share()` for a second reference"
       if (← get).f.ctx == .contract then
         throwAt p s!"a contract clause cannot move `{disp}`; read it (`{disp}.len`, `{disp}[i]`) instead"
@@ -4788,7 +4835,8 @@ partial def elabSpawn (p : Pos) (b : Syntax.Expr) (exp : Option Ty) : ElabM Expr
     | .ok (e, _) => pure e
     | .error e => throw e
   let params : List Param := caps.map fun c => { pos := p, name := c.name, ty := c.ty, mode := c.mode }
-  match Tasks.checkLending (← get).spawnTbl body' (RecordEnv.isHeapTy (← get).datas) with
+  match Tasks.checkLending (← get).spawnTbl body'
+      (RecordEnv.moves (← get).datas (RecordEnv.hasLocked (← get).datas)) with
   | .ok () => pure ()
   | .error e => throw e
   let tf : Func := { pos := p, name := name, params := params, ret := t, body := some body',
@@ -4881,8 +4929,7 @@ partial def elabLockedCall? (p : Pos) (recv : Syntax.Expr) (m : String) (args : 
   let sg ← getSig p md
   let ps := sg.params.drop d.fields.length
   for q in ps do
-    if let .record n := q.ty then
-      if n.startsWith "Locked$" || n.startsWith "Atomic$" then
+    if ← holdsSharedE true q.ty then
         throwAt p s!"a member of a locked class takes no locked object or atomic (no lock is taken inside a lock): parameter `{q.name}` of `{a}.{m}` (SPEC-v3 §10.12)"
   unless sg.ret.isScalar || sg.ret == .unit || (sg.ret matches .buf _) do
     throwAt p s!"not implemented yet: a member result of type {sg.ret} (`{a}.{m}`; a locked member returns a scalar, `Bytes` or a `Buf` of scalars)"
@@ -7327,6 +7374,13 @@ partial def elabCopy (p : Pos) (recv : Syntax.Expr) (args : List Syntax.Arg) (ex
       setRangeOf n e
       lets := lets ++ [.let a.pos n f.ty false e]
       given := given ++ [(k, .var f.ty n .own)]
+  -- the record is copied before the arguments run (SPEC-v3 §2.3): when one of them writes a
+  -- record read in place, the kept fields are read into temporaries first
+  let writes := match tmpE with
+    | .var _ n _ => given.any (fun (_, e) => Ownership.writesE n e) ||
+        lets.any fun | .let _ _ _ _ e => Ownership.writesE n e | _ => false
+    | _ => false
+  let mut kept : List Stmt := []
   -- an unchanged heap field is shared (SPEC-v3 §2.3): the copy and the original each hold a
   -- reference
   let basePl? : Option Place := match tmpE with
@@ -7339,10 +7393,20 @@ partial def elabCopy (p : Pos) (recv : Syntax.Expr) (args : List Syntax.Arg) (ex
     | none =>
       if f.ty.isHeap then
         let some bp := basePl? | throwAt p "internal error: copy without a base place"
-        fs := fs ++ [.sliceOp f.ty p .bufShare [.field f.ty bp rn f.name k] [] false]
+        let e : Expr := .sliceOp f.ty p .bufShare [.field f.ty bp rn f.name k] [] false
+        if writes then
+          let n ← freshTemp
+          kept := kept ++ [.let p n f.ty false e]
+          fs := fs ++ [.var f.ty n .own]
+        else fs := fs ++ [e]
       else if ← heapRecE f.ty then
         throwAt p s!"not implemented yet: `copy` that keeps the field `{f.name}` of type {f.ty}, a record holding heap values (give it a new value)"
+      else if writes then
+        let n ← freshTemp
+        kept := kept ++ [.let p n f.ty false (.field f.ty tmpE rn f.name k)]
+        fs := fs ++ [.var f.ty n .own]
       else fs := fs ++ [.field f.ty tmpE rn f.name k]
+  lets := kept ++ lets
   -- a value class's copy goes through its checked constructor (SPEC-v3 §1.2)
   let some (.data sd) ← findDecl? rn | throwAt p s!"internal error: no declaration of `{rn}`"
   if sd.isValue && !sd.requires.isEmpty then
@@ -7380,7 +7444,9 @@ partial def elabVariantCopy (p : Pos) (l : Local) (v : Nat) (args : List Syntax.
     | some e => fs := fs ++ [e]
     | none =>
       -- a kept heap field is a second reference (SPEC-v3 §2.3)
-      if ← heapTyE f.ty then fs := fs ++ [← shareOwned p (.variantField f.ty xP v k)]
+      if ← heapTyE f.ty then
+        noLockedCopy p s!"the kept field `{f.name}`" f.ty
+        fs := fs ++ [← shareOwned p (.variantField f.ty xP v k)]
       else fs := fs ++ [.variantField f.ty xE v k]
   pure (.block l.ty lets (.construct l.ty v fs))
 
@@ -8953,6 +9019,14 @@ partial def elabMethod (p : Pos) (recv : Syntax.Expr) (m : String) (args : List 
   if let some e ← elabViaTempRoot? p recv (fun x => .methodCall p x m args) exp then return e
   unless m.endsWith "$" do
     if let some e ← elabUserMethod? p recv m args exp then return e
+    -- `share()` as written by the program; code generated here uses `share$` where the first
+    -- reference goes away (`pop`)
+    if m == "share" && (RecordEnv.hasLocked (← get).datas) then
+      if ← isPlaceSyntax recv then
+        let st ← get
+        let (pl, _) ← elabPlaceExpr recv
+        set st
+        noLockedCopy p s!"`{Ownership.displayName pl.root}` with `share()`" pl.ty
   elabBuiltinMethod p recv (builtinCall m) args exp
 
 /-- `r.m(args)` where `m` is the program's: a stored function, a member of a lock, actor,

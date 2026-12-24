@@ -2359,6 +2359,64 @@ partial def liveInsts (mutable : Std.HashSet LocalId) (known : Std.HashMap Local
     | .not d w a => (def_ d ((constOf known a).map (Interp.notNat w)), acc)
     | i => ((writesOfI i).foldl (fun k d => k.erase d) known, acc)) (known, acc)
 
+/-- `xs` without the arms of `ite`s and `switch`es that a constant condition never takes, and
+without `brIf`s on constants, tracking constants as `liveInsts` does. Nothing relies on it being
+right: `verdict` has the validator check its result against `xs`. -/
+partial def foldBranches (mutable : Std.HashSet LocalId) (known : Std.HashMap LocalId Nat)
+    (xs : List Inst) : Std.HashMap LocalId Nat × List Inst := Id.run do
+  let forget (k : Std.HashMap LocalId Nat) (ws : List LocalId) : Std.HashMap LocalId Nat :=
+    ws.foldl (fun k d => if mutable.contains d then k.erase d else k) k
+  let meet (a b : Std.HashMap LocalId Nat) : Std.HashMap LocalId Nat :=
+    a.fold (fun m x v => if b.get? x == some v then m.insert x v else m) {}
+  let mut known := known
+  let mut out : Array Inst := #[]
+  for i in xs do
+    match i with
+    | .loop l b =>
+      let ws := writesOf b
+      let (k, b') := foldBranches mutable (forget known ws) b
+      known := forget k ws
+      out := out.push (.loop l b')
+    | .block l b =>
+      let (k, b') := foldBranches mutable known b
+      known := forget k (writesOf b)
+      out := out.push (.block l b')
+    | .ite c t e =>
+      match constOf known c with
+      | some n =>
+        let (k, b) := foldBranches mutable known (if n != 0 then t else e)
+        known := k
+        out := out ++ b
+      | none =>
+        let (k1, t') := foldBranches mutable known t
+        let (k2, e') := foldBranches mutable known e
+        known := meet k1 k2
+        out := out.push (.ite c t' e')
+    | .switch c w as d =>
+      match constOf known c with
+      | some n =>
+        let (k, b) := foldBranches mutable known (Inst.pick n as d)
+        known := k
+        out := out ++ b
+      | none =>
+        let (k0, d') := foldBranches mutable known d
+        let mut k := k0
+        let mut as' : Array (List Nat × List Inst) := #[]
+        for (ks, b) in as do
+          let (kb, b') := foldBranches mutable known b
+          k := meet k kb
+          as' := as'.push (ks, b')
+        known := k
+        out := out.push (.switch c w as'.toList d')
+    | .brIf c l =>
+      match constOf known c with
+      | some n => if n != 0 then out := out.push (.br l)
+      | none => out := out.push i
+    | i =>
+      known := (liveInsts mutable known [i] #[]).1
+      out := out.push i
+  return (known, out.toList)
+
 /-! ## Buffers lent to calls
 
 A stack buffer whose address is an argument of a call is still a region when the callee
@@ -3242,7 +3300,23 @@ def verdict (f0 f g : Func) (h : Hints := {}) (keep : Bool := false) : Verdict :
       | .error e => (false, e)
     | none => (false, "no log")
   let h' := { h with module := none, inlAlways := [], inlBody := [] }
-  match checkFunc f g h' with
+  -- A local or buffer that a loop of the input writes only in an arm no run takes has no
+  -- counterpart in the output, whose folder deleted the arm, and `loopBoth` cannot relate the
+  -- two. So a rejected function gets a second try in two steps, each a full check: the input
+  -- against the input with its constant branches folded (`foldBranches`; both sides still read
+  -- the same slots, no hint is used), then that one against the output. Refinement is
+  -- transitive, so accepting both rests on nothing new.
+  let checked : Except String Checked := match checkFunc f g h' with
+    | .ok r => .ok r
+    | .error e =>
+      let mutable : Std.HashSet LocalId :=
+        f.locals.foldl (fun s l => if l.mutable then s.insert l.id else s) {}
+      let p := { f with body := (foldBranches mutable {} f.body).2 }
+      if p.body == f.body then .error e else
+      match checkFunc f p { kept := h.kept, written := h.written }, checkFunc p g h' with
+      | .ok r1, .ok r2 => .ok { r2 with steps := r1.steps + r2.steps }
+      | _, _ => .error e
+  match checked with
   | .ok r =>
     let known (k : Nat) : Bool := r.linear.get? k == some true
     let (linRechecked, linAssumed) := h.linSites.eraseDups.partition known

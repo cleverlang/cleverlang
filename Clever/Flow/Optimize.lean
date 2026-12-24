@@ -698,7 +698,13 @@ partial def foldBody (f : LocalIx) (xs : List Inst) : StateM Facts (List Inst) :
         if consts.length != args.length || !Interp.foldsPrim p consts then none else
         let rs := p.eval consts
         if rs.length != ds.length then none else
-        rs.mapM fun | .bv w n => some (Operand.imm w n) | .vec .. => none
+        -- at the destination's type: legalized Flow (JS) holds an `i1`, `i8` or `i16` result
+        -- in an `i32`, zero-extended
+        (ds.zip rs).mapM fun
+          | (d, .bv w n) => match (f.findLocal? d).map (·.ty) with
+            | some (VTy.bv dw) => some (Operand.imm (if w.bits < dw.bits then dw else w) n)
+            | _ => some (Operand.imm w n)
+          | (_, .vec ..) => none
       match folded with
       | some vs =>
         emitted := (ds.zip vs).map fun (d, v) => Inst.mov d v

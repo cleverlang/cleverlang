@@ -9,7 +9,7 @@ import Clever.Core.Arenas
 # Clever.Core.Moves — moves of heap values (SPEC-v3 §2.3, owner `bytes`)
 
 Runs with the ownership checker (`Ownership.checkProgram` calls `checkProgram` last). A
-heap value (`Ty.isHeap`: `Buf<T>`, `Bytes`) moves when it is read as a value
+heap value (`Ty.isHeap`: `Buf<T>`, `Bytes`), or a value holding a locked object, moves when it is read as a value
 (`Expr.var t n .own` with `t.isHeap`: assignment, a by-value argument, a result); every
 other use goes through a place (`b.len`, `b[i]`, `b.share()`, a `&`/`&mut` borrow). The
 checker follows the evaluation order of `Core.lean` with the set of variables that *may*
@@ -502,7 +502,7 @@ def heapWhatS (env : RecordEnv) (s : Stmt) : Option String :=
   if !heapWorkS (RecordEnv.isHeapTy env) s then none else
   (heapWhat env (Core.foldStmt (fun acc x => acc ++ [x]) [] s)).orElse fun _ => some "a heap value"
 
-def use (p : Pos) (n : String) : MM Unit := do
+def use (p : Pos) (n : String) (t : Ty) : MM Unit := do
   match (← get).cur with
   | none => pure ()
   | some ms =>
@@ -511,6 +511,8 @@ def use (p : Pos) (n : String) : MM Unit := do
       if (← read).caps then
         let what := if m == n then "" else s!" (destructured)"
         err p s!"`{displayName n}` was moved at {q.line}:{q.col}{what}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+      if RecordEnv.holdsLocked (← read).datas t then
+        err p s!"`{displayName n}` was moved at {q.line}:{q.col}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
       err p s!"`{displayName n}` was moved at {q.line}:{q.col}; write `{displayName n}.share()` before the move to keep a second reference"
 
 /-- Capabilities only: field `f` of the variable `n` is read or borrowed in place. It is there
@@ -521,8 +523,8 @@ def useField (p : Pos) (n f : String) : MM Unit := do
     if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
       err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
 
-def move (p : Pos) (n : String) : MM Unit := do
-  use p n
+def move (p : Pos) (n : String) (t : Ty) : MM Unit := do
+  use p n t
   modify fun s => { s with cur := s.cur.map fun ms => ms ++ [(n, p)] }
 
 def reinit (n : String) : MM Unit :=
@@ -553,7 +555,7 @@ where
 
 mutual
 partial def expr (p : Pos) : Expr → MM Unit
-  | .var t n m => do if (← read).env t && m == .own then move p n
+  | .var t n m => do if (← read).env t && m == .own then move p n t
   | .lit .. | .boolLit .. | .unit _ | .const .. => pure ()
   | .unreachable _ => modify fun s => { s with cur := none }
   | .field ft a _ f _ => do
@@ -625,7 +627,7 @@ partial def expr (p : Pos) : Expr → MM Unit
     -- or moved as a whole); users borrow or share it (SPEC-v3 §2.3)
     if (← read).env ft then
       match e with
-      | .var _ n .own => move p n
+      | .var t n .own => move p n t
       | _ => err p s!"cannot move a field of type {ft} out of its enum value; borrow it (`&x.f`) or share it (`x.f.share()`)"
     else recv p e
   | .unwrapFail .. => modify fun s => { s with cur := none }
@@ -658,7 +660,7 @@ partial def expr (p : Pos) : Expr → MM Unit
 
 /-- The receiver of a field read: a variable or a field of one is used in place, not moved. -/
 partial def recv (p : Pos) : Expr → MM Unit
-  | .var t n _ => do if (← read).env t then use p n
+  | .var t n _ => do if (← read).env t then use p n t
   | .field _ a _ f _ => do
     if (← read).caps then
       if let .var _ n _ := a then return ← useField p n f
@@ -669,7 +671,7 @@ partial def recv (p : Pos) : Expr → MM Unit
 partial def place (p : Pos) (pl : Place) : MM Unit := do
   guardPlace p pl
   match pl with
-  | .var t n _ => if (← read).env t then use p n
+  | .var t n _ => if (← read).env t then use p n t
   | .const .. => pure ()
   | .index _ q b i _ => do place (pick q p) b; expr (pick q p) i
   | .field _ b _ f _ => do
@@ -844,6 +846,9 @@ private partial def checkSpawnShares (prog : Program) (sh : Shares) : Except Str
 def checkProgram (prog : Program) : Except String Unit := do
   let sh := sharesOf prog
   let retains := sh.retains prog.datas
+  -- what moves: heap values, and whatever holds a locked object (SPEC-v3 §10.12)
+  let locked := RecordEnv.hasLocked prog.datas
+  let moves : Ty → Bool := RecordEnv.moves prog.datas locked
   checkSpawnShares prog sh
   -- no heap work in a parallel region (SPEC-v3 §2.3): the body of every `par for` is an
   -- outlined function `..$$par..` (`ParOutline`), or a `par` chunk loop
@@ -868,7 +873,7 @@ def checkProgram (prog : Program) : Except String Unit := do
           some ((body.findSome? (heapWhatS prog.datas)).getD "a heap value") else none
         if let some what := parBad callees direct then parErr q what
   let checkNonFunc (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
-    let ctx : Ctx := { where_, retains, env := (RecordEnv.isHeapTy prog.datas),
+    let ctx : Ctx := { where_, retains, env := moves,
                        inst := false, datas := prog.datas }
     ((expr pos e).run ctx).run' {}
     Arenas.checkExpr prog.datas where_ pos e
@@ -877,9 +882,9 @@ def checkProgram (prog : Program) : Except String Unit := do
   let checkFunc (f : Func) : Except String Unit := do
     if let some b := f.body then
       let hasHeapArg := match f.instOf with
-        | some (_, args) => args.any (RecordEnv.isHeapTy prog.datas)
+        | some (_, args) => args.any moves
         | none => false
-      let ctx : Ctx := { where_ := s!"function `{f.name}`", retains, env := (RecordEnv.isHeapTy prog.datas),
+      let ctx : Ctx := { where_ := s!"function `{f.name}`", retains, env := moves,
                          inst := hasHeapArg || f.genericBody, datas := prog.datas }
       ((expr f.pos b).run ctx).run' {}
     -- the static rules of `arena { }` (SPEC-v3 §2.6)

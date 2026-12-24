@@ -741,8 +741,23 @@ def main : IO Unit := do
   check (vGood.ok && vGood.inlining) s!"verdict rejected valid inlining: {vGood.why} / {vGood.inlWhy}"
   let vBadLoc := Validate.verdict f0 fInlBadLocals fInlBadLocals { module := some mInl, inlAlways := [(0, 100, 0)] }
   check (!vBadLoc.inlining) "verdict accepted inlining with mismatched locals"
+  -- a slot the loop writes only in an arm on a constant (`foldBranches`): the arm may go, and
+  -- nothing else about the loop may change
+  let dead (constant : Nat) (arm : Bool) (bound : Operand) : Func :=
+    fn [0, 1] [b64] [loc 0 b64, loc 1 b64, loc 2 b64 true, loc 3 b64 true, loc 4 b1, loc 5 b64, loc 6 b64]
+      [.mov 2 (lv 1), .mov 3 (i64 0),
+       .block "end" [.loop "head" ([.bin 4 .uge .w64 (lv 3) bound, .brIf (lv 4) "end",
+         .bin 5 .add .w64 (lv 3) (i64 1), .mov 3 (lv 5)] ++
+         (if arm then [.ite (.imm .w1 constant) [.bin 6 .add .w64 (lv 2) (i64 1), .mov 2 (lv 6)] []]
+          else []) ++ [.br "head"])],
+       .ret [lv 3]]
+  for (what, c, bound, ok) in [("dead arm dropped", 0, lv 1, true), ("live arm dropped", 1, lv 1, false),
+      ("dead arm dropped, wrong bound", 0, lv 0, false)] do
+    let v := Validate.verdict (dead c true (lv 2)) (dead c true (lv 2)) (dead c false bound)
+    check (v.ok == ok) s!"verdict: {what}: {v.why}"
+  let deadSrc ← IO.FS.readFile "tests/cases/opt_tv_dead_write.clvr"
   let mut fns := 0
-  for (what, src) in programs do
+  for (what, src) in programs ++ [("writes in constant branches", deadSrc)] do
     for wasm in [false, true] do
       let core ← match Driver.frontend src with
         | .ok c => pure c
