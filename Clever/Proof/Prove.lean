@@ -939,6 +939,11 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   let klaws : Std.HashMap String (Except String Kernel.FromCore.KLaw) := entries.foldl (fun m e =>
     if names.contains e.name || used.contains e.name then m.insert e.name (kernelLaw core e) else m) {}
   let isWordLaw (n : String) : Bool := match klaws[n]? with | some (.ok _) => true | _ => false
+  -- a proven law as a lemma of the data kernel. The word kernel proves an `ensures` clause only
+  -- where the call does not trap, so its verdict gives the clause under that hypothesis
+  -- (`RLaw.partialLaw`), never the total claim, which nothing proved
+  let provenLemma? (n : String) : Option (String × Kernel.Rec.Law) :=
+    (recLaw? n).map fun r => (n, if isWordLaw n then r.partialLaw else r.law)
   -- the functions the statements this run asks the data kernel about call, with the lemmas and
   -- companions their scripts name and the expressions in them: only those get automatic lemmas
   let lawTerms (L : Kernel.Rec.Law) : List Kernel.Rec.Tm := L.claim :: L.hyps
@@ -991,8 +996,8 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
         if let some (.ok kl) := klaws[e.name]? then
           ctx := ctx.push (e.name, kl)
           added := true
-        if let some r := recLaw? e.name then
-          recCtx := recCtx.push (e.name, r.law)
+        if let some l := provenLemma? e.name then
+          recCtx := recCtx.push l
           added := true
         if added then
           leanLemmas := leanLemmas.insert e.name e.axioms
@@ -1241,7 +1246,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let some ts := scripts.lookup n | continue
     if let some k := known[n]? then
       if isKernelStatus k.status then
-        if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
+        if let some l := provenLemma? n then recCtx := recCtx.push l
         let (lNames, lAxs) := leanDepsOf kernelLeanDeps (Kernel.scriptLaws ts)
         unless lNames.isEmpty do kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
       out := out.insert n (keep e k)
@@ -1310,7 +1315,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
           | some (.error m) => m
           | _ => "internal error: the law was not translated"))
     if let some label := label? then
-      if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
+      if let some l := provenLemma? n then recCtx := recCtx.push l
       unless lNames.isEmpty do kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
       out := out.insert n (proven label)
   for t in wordTasks do IO.ofExcept (← IO.wait t)

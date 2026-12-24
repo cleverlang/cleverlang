@@ -1444,6 +1444,14 @@ theorem Stepped.trans {E : Env} {tm : Std.HashMap LocalId VTy} {st st1 st2 : St}
   ⟨h2.inv, h1.pre.trans h2.pre, h2.path, h2.rel, h2.ty, by rw [h2.exits, h1.exits],
     by rw [h2.next, h1.next]⟩
 
+/-- A step that changed nothing the relation reads. -/
+theorem Stepped.keep {E : Env} {tm : Std.HashMap LocalId VTy} {st st1 st2 : St} {s : Side}
+    {σ : FlowSem.State} {strict : Bool} (h : Stepped E tm st st1 s σ strict)
+    (hs : st2.store = st1.store) (he : st2.exits = st1.exits) (hn : st2.next = st1.next) :
+    Stepped E tm st st2 s σ strict :=
+  ⟨by rw [hs]; exact h.inv, by rw [hs]; exact h.pre, by rw [hs]; exact h.path,
+    by rw [hs]; exact h.rel, h.ty, by rw [he, h.exits], by rw [hn, h.next]⟩
+
 /-- A step that leaves the graph alone. -/
 theorem Stepped.same {E : Env} {tm : Std.HashMap LocalId VTy} {st st' : St} {s : Side}
     {σ : FlowSem.State} {strict : Bool} (h : Stepped E tm st st s σ strict)
@@ -1543,6 +1551,40 @@ theorem advanceF_spec {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resu
         refine ⟨σ, 0, fun n => rfl, (Stepped.refl hinv hp hrel hty).same hs1 he1 hn1, ?_⟩
         simp [Stop]
 
+theorem loadsMatched_ok {cfg : Cfg} {st st' : St} {s : Side} {u : Unit}
+    (h : Ok (loadsMatched s) cfg st u st') : st' = st := by
+  unfold loadsMatched at h
+  ok_step h as st0 st1 h1
+  obtain ⟨-, rfl⟩ := ok_get.mp h1
+  split at h
+  · ok_step h as m st2 h2
+    exact absurd h not_ok_throw
+  · rw [ok_pure] at h; exact h.2
+
+/-- `advance` is `advanceF`, then the check of the output's loads, whose fields of the state
+nothing here reads. -/
+theorem advance_ok {cfg : Cfg} {st st' : St} {side : Nat} {xs : List Inst} {s : Side}
+    {r : Option Inst × List Inst × Side} (h : Ok (advance side xs s) cfg st r st') :
+    ∃ st1, Ok (advanceF (cfg.budget + 1) side xs s) cfg st r st1 ∧
+      ∃ il ia, st' = { st1 with inLoaded := il, inAhead := ia } := by
+  unfold advance at h
+  ok_step h as c st0 h0
+  rw [ok_read] at h0; obtain ⟨rfl, rfl⟩ := h0
+  ok_step h as r1 st1 h1
+  split at h
+  · ok_step h as u st2 h2
+    rw [ok_modify] at h2; rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
+    exact ⟨st1, h1, _, _, h2⟩
+  · ok_step h as st2 st3 h2
+    obtain ⟨-, rfl⟩ := ok_get.mp h2
+    split at h
+    · rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
+      exact ⟨_, h1, _, _, rfl⟩
+    · ok_step h as u st4 h3
+      cases loadsMatched_ok h3
+      rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
+      exact ⟨_, h1, _, _, rfl⟩
+
 theorem advance_spec {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {results : List VTy}
     {strict : Bool} {st st' : St} {side : Nat} {xs : List Inst} {s s' : Side}
     {oi : Option Inst} {rest : List Inst} {σ : FlowSem.State}
@@ -1552,10 +1594,9 @@ theorem advance_spec {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resul
     (h : Ok (advance side xs s) cfg st (oi, rest, s') st') :
     ∃ σ' k, (∀ n, FlowSem.exec (n + k) xs σ = FlowSem.exec n (pushBack oi rest) σ') ∧
       Stepped E tm st st' s' σ' strict ∧ Stop oi rest := by
-  unfold advance at h
-  ok_step h as c st1 h1
-  rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
-  exact advanceF_spec _ hfr hty' hinv hp hrel hty h
+  obtain ⟨st1, h', il, ia, rfl⟩ := advance_ok h
+  obtain ⟨σ', k, h1, h2, h3⟩ := advanceF_spec _ hfr hty' hinv hp hrel hty h'
+  exact ⟨σ', k, h1, h2.keep rfl rfl rfl, h3⟩
 
 /-- An operand list read by an instruction: terms of the values the run reads. -/
 theorem mapM_use_spec {E : Env} {cfg : Cfg} {side : Nat} {s : Side} {σ : FlowSem.State}
@@ -3230,13 +3271,13 @@ theorem joinSide_spec {E : Env} {cfg : Cfg} {st st' : St} {side j : Nat} {base :
   -- after the first loop, every binding is every path's
   have hall1 := join_erase hp0 written []
     { vals := paths.head!.vals, regs := base.regs, world := base.world, rng := base.rng,
-      truth := base.truth, rel := base.rel } (by intro x t hx; rw [hfirst] at hx; exact ⟨hx, by simp⟩)
+      truth := base.truth, rel := base.rel, loaded := base.loaded } (by intro x t hx; rw [hfirst] at hx; exact ⟨hx, by simp⟩)
   obtain ⟨f1, f2, f3, -, -⟩ := foldl_eraseStep_fields paths written
     { vals := paths.head!.vals, regs := base.regs, world := base.world, rng := base.rng,
-      truth := base.truth, rel := base.rel }
+      truth := base.truth, rel := base.rel, loaded := base.loaded }
   generalize hS1 : written.foldl (fun s x => eraseStep paths x s)
     { vals := paths.head!.vals, regs := base.regs, world := base.world, rng := base.rng,
-      truth := base.truth, rel := base.rel } = S1 at hall1 f1 f2 f3 h
+      truth := base.truth, rel := base.rel, loaded := base.loaded } = S1 at hall1 f1 f2 f3 h
   have hall : ∀ (x t : Nat), S1.vals[x]? = some t → ∀ q ∈ paths, q.vals[x]? = some t := by
     intro x t hx q hq
     obtain ⟨h1, h2⟩ := hall1 x t hx
@@ -3496,14 +3537,6 @@ theorem Stepped.grow {E : Env} {tm : Std.HashMap LocalId VTy} {st st1 st2 : St} 
     (hm : Made E st1 st2 t v) : Stepped E tm st st2 s σ strict :=
   ⟨hm.inv, h.pre.trans hm.pre, h.path.prefix hm.pre, h.rel.prefix hm.pre, h.ty,
     by rw [hm.exits, h.exits], by rw [hm.next, h.next]⟩
-
-/-- A step that changed nothing the relation reads. -/
-theorem Stepped.keep {E : Env} {tm : Std.HashMap LocalId VTy} {st st1 st2 : St} {s : Side}
-    {σ : FlowSem.State} {strict : Bool} (h : Stepped E tm st st1 s σ strict)
-    (hs : st2.store = st1.store) (he : st2.exits = st1.exits) (hn : st2.next = st1.next) :
-    Stepped E tm st st2 s σ strict :=
-  ⟨by rw [hs]; exact h.inv, by rw [hs]; exact h.pre, by rw [hs]; exact h.path,
-    by rw [hs]; exact h.rel, h.ty, by rw [he, h.exits], by rw [hn, h.next]⟩
 
 theorem writes_arm {c : Operand} {t e xs : List Inst} {v : Bool} {x : LocalId}
     (h : x ∈ writesOf ((if v = true then t else e) ++ xs)) : x ∈ writesOf (Inst.ite c t e :: xs) := by
@@ -3894,11 +3927,11 @@ theorem joinSide_frame {cfg : Cfg} {st st' : St} {side j : Nat} {base : Side}
   rw [hs1] at h
   have hk1 : ∀ x, x ∉ written → (written.foldl (fun s x => eraseStep paths x s)
       { vals := paths.head!.vals, regs := base.regs, world := base.world, rng := base.rng,
-        truth := base.truth, rel := base.rel }).vals[x]? = p0.vals[x]? := by
+        truth := base.truth, rel := base.rel, loaded := base.loaded }).vals[x]? = p0.vals[x]? := by
     intro x hx; rw [foldl_eraseStep_keep paths x _ _ hx, hfirst]
   generalize written.foldl (fun s x => eraseStep paths x s)
     { vals := paths.head!.vals, regs := base.regs, world := base.world, rng := base.rng,
-      truth := base.truth, rel := base.rel } = S1 at hk1 h
+      truth := base.truth, rel := base.rel, loaded := base.loaded } = S1 at hk1 h
   ok_step h as s2 st2 h2
   have hk2 : ∀ x, x ∉ written → s2.vals[x]? = p0.vals[x]? :=
     ok_forIn_inv (fun (sc : Side) (_ : St) => ∀ x, x ∉ written → sc.vals[x]? = p0.vals[x]?)
@@ -4123,10 +4156,9 @@ theorem advance_ip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {results
       StopB oi rest ∧ BrL (pushBack oi rest) ∧ FlowSem.AllTy tm results (pushBack oi rest) ∧
       (∀ x, x ∉ writesOf xs → s'.vals[x]? = s.vals[x]?) ∧
       (∀ x, x ∈ writesOf (pushBack oi rest) → x ∈ writesOf xs) := by
-  unfold advance at h
-  ok_step h as c st1 h1
-  rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
-  exact advanceF_ip hlin _ hbr hty hinv hs h
+  obtain ⟨st1, h', il, ia, rfl⟩ := advance_ok h
+  obtain ⟨g, h1⟩ := advanceF_ip hlin _ hbr hty hinv hs h'
+  exact ⟨g.trans (Grown.same g.inv rfl rfl), h1⟩
 
 theorem joinPathsLazy_ip {E : Env} {cfg : Cfg} {st st' : St} {pre : Side × Side}
     {paths : List (Side × Side)} {bIn bOut : List Inst} {r : Option (Side × Side)}
@@ -4454,11 +4486,9 @@ theorem advance_br {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {results
     ∃ σ', (∀ o, FlowSem.Reach xs σ o ↔ FlowSem.Reach (pushBack oi rest) σ' o) ∧
       Stepped E tm st st' s' σ' strict ∧ s'.regs = s.regs ∧ s'.world = s.world ∧ StopB oi rest ∧
       BrL (pushBack oi rest) ∧ FlowSem.AllTy tm results (pushBack oi rest) := by
-  unfold advance at h
-  ok_step h as c st1 h1
-  rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
-  obtain ⟨σ', h1, h2, h3, h4, h5, h6, h7, -⟩ := advanceF_br hlin _ hbr hty' hinv hp hrel hty h
-  exact ⟨σ', h1, h2, h3, h4, h5, h6, h7⟩
+  obtain ⟨st1, h', il, ia, rfl⟩ := advance_ok h
+  obtain ⟨σ', h1, h2, h3, h4, h5, h6, h7, -⟩ := advanceF_br hlin _ hbr hty' hinv hp hrel hty h'
+  exact ⟨σ', h1, h2.keep rfl rfl rfl, h3, h4, h5, h6, h7⟩
 
 /-- The relation a walk leaves between the two sides and their runs when both fall through. -/
 structure After (E : Env) (tm0 tm1 : Std.HashMap LocalId VTy) (S : Store) (w : Nat)
@@ -5181,6 +5211,7 @@ local macro "xk_leaf" : tactic => `(tactic| with_reducible first
   | exact XK.binT _ _ _ _ _ | exact XK.unT _ _ _ _ _ | exact XK.bindR _ _ _ _
   | exact XK.addrT _ _ _ | exact XK.mkPtr _ _ | exact XK.addrR _ _ _ | exact XK.memK _ _ _
   | exact XK.loadReg _ _ _ | exact XK.loadState _ _ _ | exact XK.copyOp _ _ _ _ _ _ _
+  | exact XK.inBuffer _ _ _ _ _ _ | exact XK.noteLoad _ _ _
   | exact XK.exec1 _ _ _ | exact XK.assumeCond _ _ _ | exact XK.writeOf _ | exact XK.tyOf _ _)
 
 set_option hygiene false in
@@ -5275,9 +5306,19 @@ theorem XK.loadState (st0 o : Nat) (w : W) : XK (loadState st0 o w) := XK.loadGo
 theorem XK.loadReg (r : Reg) (off : Nat) (w : W) : XK (loadReg r off w) := by
   unfold Validate.loadReg; xk
 
+theorem XK.inBuffer (side : Nat) (what : String) (g : LocalId) (size : Nat) (off n : Option Nat) :
+    XK (inBuffer side what g size off n) := by
+  unfold Validate.inBuffer; xk
+
+theorem XK.noteLoad (side : Nat) (s : Side) (t : Nat) : XK (noteLoad side s t) := by
+  unfold Validate.noteLoad; xk
+
 theorem XK.copyOp (side : Nat) (s : Side) (d src : Addr) (nT : Nat) (nFix : Option Nat) (k : Nat) :
     XK (copyOp side s d src nT nFix k) := by
   unfold Validate.copyOp; xk
+
+theorem XK.loadsMatched (s : Side) : XK (loadsMatched s) :=
+  ⟨fun _ _ _ _ h => by rw [loadsMatched_ok h]⟩
 
 theorem XK.exec1 (side : Nat) (i : Inst) (s : Side) : XK (exec1 side i s) := by
   unfold Validate.exec1; xk
@@ -5295,7 +5336,7 @@ theorem XK.advanceF : ∀ (fuel side : Nat) (xs : List Inst) (s : Side), XK (adv
     all_goals exact XK.advanceF fuel _ _ _
 
 theorem XK.advance (side : Nat) (xs : List Inst) (s : Side) : XK (advance side xs s) := by
-  unfold Validate.advance; xk; exact XK.advanceF _ _ _ _
+  unfold Validate.advance; xk <;> first | exact XK.advanceF _ _ _ _ | exact XK.loadsMatched _
 
 theorem XK.joinSide (side j : Nat) (base : Side) (paths : List Side) (keys written : List LocalId) :
     XK (joinSide side j base paths keys written) := by
@@ -5914,10 +5955,9 @@ theorem advance_cfip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resul
     (hbr : CfL xs) (hty : FlowSem.AllTy tm results xs) (hinv : Inv E st.store)
     (hs : TySide E tm st.store s) (h : Ok (advance side xs s) cfg st (oi, rest, s') st') :
     AdvIP E tm results st st' xs s s' oi rest := by
-  unfold advance at h
-  ok_step h as c st1 h1
-  rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
-  exact advanceF_cfip _ hbr hty hinv hs h
+  obtain ⟨st1, h', il, ia, rfl⟩ := advance_ok h
+  obtain ⟨g, h1⟩ := advanceF_cfip _ hbr hty hinv hs h'
+  exact ⟨g.trans (Grown.same g.inv rfl rfl), h1⟩
 
 theorem advance_cf {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {results : List VTy}
     {st st' : St} {side : Nat} {xs : List Inst} {s s' : Side} {oi : Option Inst} {rest : List Inst}
@@ -5925,10 +5965,9 @@ theorem advance_cf {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {results
     (hp : PathOK E st.store s) (hrel : SideRel E st.store s σ false) (hty : TyEnv tm σ)
     (h : Ok (advance side xs s) cfg st (oi, rest, s') st') :
     ∃ σ', AdvRun E tm results (ksOf cfg side) st st' xs s s' σ σ' oi rest := by
-  unfold advance at h
-  ok_step h as c st1 h1
-  rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
-  exact advanceF_cf _ hbr hty' hinv hp hrel hty h
+  obtain ⟨st1, h', il, ia, rfl⟩ := advance_ok h
+  obtain ⟨σ', h1, h2, h3⟩ := advanceF_cf _ hbr hty' hinv hp hrel hty h'
+  exact ⟨σ', h1, h2.keep rfl rfl rfl, h3⟩
 
 /-! ### Loop helpers -/
 

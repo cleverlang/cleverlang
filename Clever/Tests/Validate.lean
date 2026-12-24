@@ -13,7 +13,8 @@ buffer, a value cached across a call that can change it (also a field shadow not
 again after a call given its record, after a store through another pointer into it, or
 at a loop's back edge, and a record lent to a callee that keeps it), a loop-carried value treated as
 invariant, a different trap reason or call argument, an inlined copy with a wrong argument
-or result, a temp written in one arm of an `if` read after it). Then the optimizer itself, with the
+or result, a temp written in one arm of an `if` read after it, a stack buffer shrunk or no
+longer zeroed in each pass of a loop, a load moved above its bounds check). Then the optimizer itself, with the
 validator in strict mode, on Clever programs that exercise every validated step.
 -/
 
@@ -537,7 +538,86 @@ def inlinedUnusedLocalCollision : Case :=
       [.call .direct [1] "h_dead" [i64 5], .bin 3 .ult .w8 (lv 0) (.imm .w8 2), .ret [lv 3]]
     g := fn [0] [b1] ls [.ret [.imm .w1 1]] }
 
-def cases : List Case := [
+/-! ## Stack buffers and loads of the output
+
+An escaping buffer's `alloca` zeroes it each time it runs and has a size; a buffer accessed at a
+run-time offset must stay as large; a load must stay behind the check that guards it. -/
+
+/-- A buffer that `touch` keeps, allocated in a loop (`inside`) or once before it: the loop adds up
+what each pass finds in it before writing. -/
+def escapeLoop (inside inside' : Bool) : Case :=
+  let ls := [loc 0 b64, loc 1 .ptr, loc 2 b64 true, loc 3 b1, loc 4 b64, loc 5 b64 true, loc 6 b64, loc 7 b64]
+  let al : List Inst := [.alloca 1 16 8]
+  let f (inside : Bool) : Func := fn [0] [b64] ls ((if inside then [] else al) ++
+    [.mov 2 (i64 0), .mov 5 (i64 0),
+     .block "end" [.loop "head" ([.bin 3 .uge .w64 (lv 2) (lv 0), .brIf (lv 3) "end"] ++
+       (if inside then al else []) ++
+       [.load 4 .w64 (at_ 1), .bin 6 .add .w64 (lv 5) (lv 4), .mov 5 (lv 6),
+        .call .extern [] "touch" [lv 1],
+        .bin 7 .add .w64 (lv 2) (i64 1), .mov 2 (lv 7), .br "head"])],
+     .ret [lv 5]])
+  { name := s!"escaping buffer allocated in the loop: {inside}, then {inside'}"
+    accept := inside == inside', f := f inside, g := f inside' }
+
+/-- A buffer of `n` bytes, then `n'`, written and read at a run-time offset; `escapes`: an extern
+function is given it first. -/
+def bufferSize (escapes : Bool) (n n' : Nat) : Case :=
+  let ls := [loc 0 b64, loc 1 .ptr, loc 2 b64]
+  let a : Addr := { base := lv 1, index := some (lv 0), scale := 8 }
+  let f (n : Nat) : Func := fn [0] [b64] ls ([.alloca 1 n 8] ++
+    (if escapes then [.call .extern [] "touch" [lv 1]] else []) ++
+    [.store .w64 a (i64 9), .load 2 .w64 a, .ret [lv 2]])
+  { name := s!"buffer of {n} bytes, then {n'} (escapes: {escapes}), run-time offset"
+    accept := n == n', f := f n, g := f n' }
+
+/-- The same with a neighbour, which the run-time store must not reach: only it is read. -/
+def bufferNeighbour (n' : Nat) : Case :=
+  let ls := [loc 0 b64, loc 1 .ptr, loc 2 b64, loc 4 .ptr]
+  let f (n : Nat) : Func := fn [0] [b64] ls [.alloca 1 n 8, .alloca 4 64 8, .store .w64 (at_ 4) (i64 5),
+    .store .w64 { base := lv 1, index := some (lv 0), scale := 8 } (i64 9), .load 2 .w64 (at_ 4), .ret [lv 2]]
+  { name := s!"run-time store beside another buffer, 64 bytes, then {n'}", accept := n' == 64
+    f := f 64, g := f n' }
+
+/-- A copy or a fill of 64 bytes in a buffer of `n'`. -/
+def bufferBulk (copy : Bool) (n' : Nat) : Case :=
+  let ls := [loc 0 .ptr, loc 1 .ptr, loc 2 b64]
+  let f (n : Nat) : Func := fn [0] [b64] ls [.alloca 1 n 8,
+    if copy then .memcpy (at_ 1) (at_ 0) 64 else .fillBytes (at_ 1) (.imm .w8 1) (i64 64),
+    .load 2 .w64 (at_ 1), .ret [lv 2]]
+  { name := s!"64 bytes written to a buffer of {n'} (copy: {copy})", accept := n' == 64, f := f 64, g := f n' }
+
+/-- `b[i]` behind its check `i < 2`, in a parameter or in a stack buffer, scalar or vector:
+`moved`, the output loads first. A second load of the input may go. -/
+def loadCheck (stack vec moved : Bool) : Case :=
+  let ls := [loc 0 .ptr, loc 1 b64, loc 2 b1, loc 3 b64, loc 4 b64, loc 5 .ptr, loc 6 (.vec .w64 2), loc 7 (.vec .w64 2)]
+  let a : Addr := { base := lv (if stack then 5 else 0), index := some (lv 1), scale := 8 }
+  let load (d v : Nat) : Inst := if vec then .vload v .w64 2 a else .load d .w64 a
+  let check : List Inst := [.bin 2 .uge .w64 (lv 1) (i64 2), grd 2 0]
+  let pre : List Inst := if stack then [.alloca 5 32 8] else []
+  let ret : List Inst := if vec then [.ret [i64 0]] else [.ret [lv 3]]
+  { name := s!"load behind its check (stack {stack}, vector {vec}, moved above it: {moved})"
+    accept := !moved
+    f := fn [0, 1] [b64] ls (pre ++ check ++ [load 3 6, load 4 7] ++ ret)
+    g := fn [0, 1] [b64] ls (pre ++ (if moved then [load 3 6] ++ check else check ++ [load 3 6]) ++ ret) }
+
+/-- Ghost code of the input before the load: the output, which has none, may load first, but not
+above a check that comes after the ghost code. -/
+def loadPastGhost (moved : Bool) : Case :=
+  let c := loadCheck false false moved
+  { c with name := s!"load past ghost code (moved above the check: {moved})"
+           f := { c.f with body := .block "ghost$0" [] ::
+             (c.f.body.take 2 ++ [.block "ghost$1" []] ++ c.f.body.drop 2) } }
+
+def memoryCases : List Case :=
+  [loadPastGhost false, loadPastGhost true] ++
+  [escapeLoop true true, escapeLoop false false, escapeLoop true false, escapeLoop false true,
+   bufferSize true 64 64, bufferSize true 64 16, bufferSize false 64 64, bufferSize false 64 8,
+   bufferNeighbour 64, bufferNeighbour 8,
+   bufferBulk true 64, bufferBulk true 16, bufferBulk false 64, bufferBulk false 16] ++
+  [false, true].flatMap fun stack => [false, true].flatMap fun vec =>
+    [loadCheck stack vec false, loadCheck stack vec true]
+
+def cases : List Case := memoryCases ++ [
   shadowCall true 0 true, shadowCall false 0 false, shadowCall true 1 false,
   shadowAlias true, shadowAlias false, shadowLoop true, shadowLoop false,
   keptCell .none, keptCell .cell, keptCell .half, keptCell .moving,

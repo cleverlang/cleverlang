@@ -40,6 +40,16 @@ expect_reject "cycle_obfuscated"  "tests/proof/err_cycle_obfuscated.clvr"       
 expect_reject "forged_extern" "tests/proof/err_forged_extern_axiom.clvr" "proof text adds declaration Model\.L\.extern\.fake\.ensures_0"
 expect_reject "forged_kernel" "tests/proof/err_forged_kernel_axiom.clvr" "proof text adds declaration Model\.kernel\.forged"
 
+# 2a. A clause the word kernel proves is partial ("if the call does not trap"): it is no total
+#     lemma of the data kernel, which proved `False` and removed a needed bounds check
+expect_reject "partial_ensures_false" "tests/proof/err_partial_ensures_false.clvr" "FAILED +absurd "
+expect_reject "partial_ensures_bounds" "tests/proof/err_partial_ensures_bounds.clvr" "FAILED +pick\.ensures\.0 "
+if "$CLEVER" prove tests/proof/partial_ensures.clvr -o "$OUT/partial_ensures.proofs.json" --cache "$OUT/cache" > "$OUT/partial_ensures.out" 2>&1; then
+  echo "ok   [partial_ensures]: used where the call evaluates"
+else
+  echo "FAIL [partial_ensures]:"; cat "$OUT/partial_ensures.out"; bad=1
+fi
+
 # 2b. Proof text that switches the kernel's check off: by syntax (refused as text), and by a
 #     metaprogram that never writes `set_option` (caught by the audit's kernel replay)
 expect_reject "skip_kernel_tc" "tests/proof/err_skip_kernel_tc.clvr" "sets a .debug\.\*. option"
