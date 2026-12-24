@@ -1890,7 +1890,8 @@ programs) against this branch's, alternating, in one session. What changed and w
   interpreter keeps every check, so the differential runs compare the two. Tested
   (`heap_cow_facts`), not proved.
 - **A record assigned a copy of itself** (`Lower.selfCopy?`, 2026-11-17): `r = r.copy(f = v,
-  ..)`, `r` a variable (a `var` or a `&mut` parameter) and every new value a scalar, writes
+  ..)`, `r` a variable (a `var` or a `&mut` parameter) and every new value a scalar that
+  neither writes nor moves `r`, writes
   the fields in place: the new values are computed first, in field order, from the old
   fields, then stored; no field moves and no block of `r` is shared or dropped (before, each
   heap field was shared into a temporary record and the old one dropped), and the
@@ -7154,8 +7155,11 @@ n.fetchAdd(1u64); n.load(); n.store(5u64); n.compareAndSwap(5u64, 6u64)
   count is only touched by the thread that holds the lock or by the task that owns the block,
   and the counts stay non-atomic. A block shared by two fields of one state is copied by the
   rule (a cost, not an error).
-- **No lock inside a lock.** A member takes no `Locked<_>` or `Atomic<_>` parameter and the
-  state holds none, so no thread waits for a lock while holding one.
+- **A locked object is never copied.** A `Locked<A>`, and any value that holds one, moves when
+  it is read as a value, whatever `A`'s state is (scalars too), and has no `share()`: a copy
+  would be a second object. Lend it (`&Locked<A>`).
+- **No lock inside a lock.** A member takes no `Locked<_>` or `Atomic<_>` parameter, nor one
+  whose type holds one (in a record, an enum, a buffer), and the state holds none, so no thread waits for a lock while holding one.
 - **Not in claims or `par`.** A contract (`requires`, `ensures`), law, loop invariant or
   constant may not use a `Locked<_>` or `Atomic<_>`, directly or through a function it calls
   (a claim over shared mutable state would not be a claim about values), and neither may a

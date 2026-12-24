@@ -40,6 +40,22 @@ expect_reject "cycle_obfuscated"  "tests/proof/err_cycle_obfuscated.clvr"       
 expect_reject "forged_extern" "tests/proof/err_forged_extern_axiom.clvr" "proof text adds declaration Model\.L\.extern\.fake\.ensures_0"
 expect_reject "forged_kernel" "tests/proof/err_forged_kernel_axiom.clvr" "proof text adds declaration Model\.kernel\.forged"
 
+# 2a. A clause the word kernel proves is partial ("if the call does not trap"): it is no total
+#     lemma of the data kernel, which proved `False` and removed a needed bounds check
+expect_reject "partial_ensures_false" "tests/proof/err_partial_ensures_false.clvr" "FAILED +absurd "
+expect_reject "partial_ensures_bounds" "tests/proof/err_partial_ensures_bounds.clvr" "FAILED +pick\.ensures\.0 "
+if "$CLEVER" prove tests/proof/partial_ensures.clvr -o "$OUT/partial_ensures.proofs.json" --cache "$OUT/cache" > "$OUT/partial_ensures.out" 2>&1; then
+  echo "ok   [partial_ensures]: used where the call evaluates"
+else
+  echo "FAIL [partial_ensures]:"; cat "$OUT/partial_ensures.out"; bad=1
+fi
+
+# 2a'. The expressions of a proof script are elaborated in helper laws added to the source: text that
+#     is more than one expression is refused, and what the added text declares changes no law
+expect_reject "script_expr_injection" "tests/proof/err_script_expr_injection.clvr" "FAILED +absurd "
+expect_reject "script_expr_injection_bounds" "tests/proof/err_script_expr_injection_bounds.clvr" "FAILED +pick\.ensures\.0 "
+expect_reject "script_params_injection" "tests/proof/err_script_params_injection.clvr" "FAILED +absurd "
+
 # 2b. Proof text that switches the kernel's check off: by syntax (refused as text), and by a
 #     metaprogram that never writes `set_option` (caught by the audit's kernel replay)
 expect_reject "skip_kernel_tc" "tests/proof/err_skip_kernel_tc.clvr" "sets a .debug\.\*. option"
@@ -55,6 +71,34 @@ if grep -q "^LAW Model.lie bad .*kernel rejects" "$OUT/tc/audit.out"; then
   echo "ok   [audit_replay]: the kernel replay rejects an unchecked theorem"
 else
   echo "FAIL [audit_replay]:"; cat "$OUT/tc/audit.out"; bad=1
+fi
+
+# 2c. Proof text that changes what a law states: an instance declared by an early proof, and a
+#     model file of its own. `prove`, `prove --verify` of a manifest that says `proven`, and
+#     `gate` refuse each; an honest early proof still counts.
+changed="FAILED +(lie|pick\.ensures\.0) .*proof text changes declaration Model\."
+for f in early_proof_instance replace_model early_proof_bounds; do
+  expect_reject "$f" "tests/proof/err_$f.clvr" "$changed"
+  sed -E 's/"status": "failed"/"status": "proven"/; s/"message": "[^"]*"/"message": ""/' \
+    "$OUT/$f.proofs.json" > "$OUT/$f.forged.json"
+  rc=0; "$CLEVER" prove "tests/proof/err_$f.clvr" --verify "$OUT/$f.forged.json" > "$OUT/$f.verify.out" 2>&1 || rc=$?
+  if [[ $rc -ne 0 ]] && grep -Eq "$changed" "$OUT/$f.verify.out" && ! grep -q "manifest verified" "$OUT/$f.verify.out"; then
+    echo "ok   [$f, --verify]: rejected (exit $rc)"
+  else
+    echo "FAIL [$f, --verify] (exit $rc):"; cat "$OUT/$f.verify.out"; bad=1
+  fi
+  rc=0; "$CLEVER" gate "tests/proof/err_$f.clvr" -o "$OUT/$f.receipt.json" > "$OUT/$f.gate.out" 2>&1 || rc=$?
+  if [[ $rc -eq 4 ]] && grep -Eq "^prove +fail" "$OUT/$f.gate.out"; then
+    echo "ok   [$f, gate]: rejected (exit $rc)"
+  else
+    echo "FAIL [$f, gate] (exit $rc):"; cat "$OUT/$f.gate.out"; bad=1
+  fi
+done
+"$CLEVER" prove tests/effects/extern_exists.clvr -o "$OUT/exists.proofs.json" --cache "$OUT/cache" > "$OUT/exists.out" 2>&1 || true
+if grep -q "^proven .*\.exists " "$OUT/exists.out" && ! grep -q "changes declaration" "$OUT/exists.out"; then
+  echo "ok   [early_proof_honest]: an honest existence proof is accepted"
+else
+  echo "FAIL [early_proof_honest]:"; cat "$OUT/exists.out"; bad=1
 fi
 
 # 3. Clever kernel law depending on Lean-proven lemma must surface as `proven (clever kernel + lean)`

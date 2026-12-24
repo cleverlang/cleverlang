@@ -2708,6 +2708,20 @@ def parseTokens (toks : Array Token) : Except String Program := do
   checkReserved toks
   parseProgramP.run' { toks }
 
+/-- `src` is one whole expression and nothing else: what a text must be before it is put between
+parentheses in another source (the arguments of proof scripts, `Proof.recScriptExprs`). -/
+def checkExpr (src : String) : Except String Unit := do
+  let toks ← Lexer.tokenize src
+  checkReserved toks
+  let whole : P Unit := do
+    let _ ← parseExpr
+    skipNls
+    let st ← get
+    unless st.errs.isEmpty do throw (Diag.join st.errs.toList)
+    let n ← peek
+    unless n.tok == .eof do failAt n.pos s!"unexpected {n.tok.describe} after the expression"
+  whole.run' { toks, ignoreNl := true }
+
 /-- Lex and parse a source file: `Lexer.tokenize src >>= parseTokens`. This is what the
 driver calls. -/
 def parseProgram (src : String) : Except String Program := do

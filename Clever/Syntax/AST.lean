@@ -378,6 +378,9 @@ structure LoopInv where
 for block bodies; for expression bodies Elab may infer it from the expression. -/
 structure FunDecl where
   origin : ModuleOrigin := .user
+  /-- In a script (SPEC-v3 §7.1), a function of a prelude: ordinary Clever, to which the
+  script's relaxations do not apply (set by `Script.elaborate` alone). -/
+  inPrelude : Bool := false
   pos      : Pos
   name     : String
   params   : List Param

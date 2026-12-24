@@ -89,6 +89,24 @@ for t in i n p; do
   cmp -s "$tmp/io.want" "$tmp/io.$t" || { echo "script: io.clvs ($t) differs:"; diff "$tmp/io.want" "$tmp/io.$t"; exit 1; }
 done
 echo "script: io.clvs runs as main(io: Io): interpreted, native, promoted"
+# the relaxations are the script's own: `share()` and literal suffixes go where the script's text
+# needs them, never where a prelude's function has the same line and column. The script is moved
+# down line by line past every line of io.clvr that reads a bare `b` at column 3
+for at in $(grep -nE '^  b$' Clever/Prelude/io.clvr | cut -d: -f1); do
+  { for ((i = 3; i < at; i++)); do echo '//'; done
+    printf 'val a = io.args.bytes(0u64)\nfun f(): U64 {\n  val q = 1u64\n  q\n}\nfun g(b: U64): U64 = b\nio.out.printU64(f() + g(a.len))\n'
+  } > "$tmp/at.clvs"
+  "$C" promote "$tmp/at.clvs" -o "$tmp/at.clvr" || { echo "script: promote with a token at line $at, column 3"; exit 1; }
+  if grep -q 'share()' "$tmp/at.clvr"; then echo "script: promote wrote a share() for the prelude's line $at"; exit 1; fi
+done
+printf 'val x = 1.5\nval y = 2.5e1\nx < y\n' > "$tmp/fl.clvs"
+"$C" promote "$tmp/fl.clvs" -o "$tmp/fl.clvr"
+grep -q '1.5f64' "$tmp/fl.clvr" && grep -q '2.5e1f64' "$tmp/fl.clvr" && [[ $("$C" run "$tmp/fl.clvr" main) == true ]] \
+  || { echo "script: promote of float literals"; cat "$tmp/fl.clvr"; exit 1; }
+for f in tools/clvsig.clvs tools/torture/gen.clvs bench/scoreboard.clvs; do
+  "$C" promote "$f" -o "$tmp/tool.clvr" || { echo "script: promote $f"; exit 1; }
+done
+echo "script: promote edits the script's own positions; the shipped tools promote"
 # a script imports `std` modules with no clever.toml (the counts and text by hand)
 export CLEVER_STD="$PWD/lib/std" CLEVER_CACHE="$tmp/cache"
 printf '2\n<> cd <> 77\n' > "$tmp/std.want"

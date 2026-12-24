@@ -1935,7 +1935,10 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
   whose type is the constant `L.stmt`; `collectAxioms L` is within the whitelist; and every
   constant of the model module is one the compiler emitted or extends an emitted name
   (auxiliaries such as `L.proof_1`). Any other constant makes the run fail with
-  `proof text adds declaration X`.
+  `proof text adds declaration X`. Every constant the compiler emitted must also be there with
+  the kind, type and (theorems aside) value it has in the model with every proof a `sorry`, or
+  every law fails with `proof text changes declaration X of the model`: an `exists by` proof
+  (SPEC-v3 §4.7) does precede statements, and proof text can run code.
 - **Status.** `proven`: axioms within `propext`, `Classical.choice`, `Quot.sound`
   (`"native": false`). `proven-native`: additionally `Lean.ofReduceBool` and/or
   `Lean.trustCompiler` (`"native": true`); the Lean compiler is then trusted, an attribute

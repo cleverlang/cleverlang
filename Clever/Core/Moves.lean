@@ -9,7 +9,7 @@ import Clever.Core.Arenas
 # Clever.Core.Moves — moves of heap values (SPEC-v3 §2.3, owner `bytes`)
 
 Runs with the ownership checker (`Ownership.checkProgram` calls `checkProgram` last). A
-heap value (`Ty.isHeap`: `Buf<T>`, `Bytes`) moves when it is read as a value
+heap value (`Ty.isHeap`: `Buf<T>`, `Bytes`), or a value holding a locked object, moves when it is read as a value
 (`Expr.var t n .own` with `t.isHeap`: assignment, a by-value argument, a result); every
 other use goes through a place (`b.len`, `b[i]`, `b.share()`, a `&`/`&mut` borrow). The
 checker follows the evaluation order of `Core.lean` with the set of variables that *may*
@@ -23,6 +23,8 @@ have been moved on some path, and reports:
 * a place rooted at a heap variable whose index expressions, assigned value or slice
   operation arguments write, move or share that variable: the place's address is taken
   first, and growth or a move could free the block behind it;
+* a copy of a value that holds a locked object, in any instance of a generic function too
+  (`b.get(i)`, `x.share()`, `append`, `toBuf()`, a `resize` fill; SPEC-v3 §10.12);
 * heap values inside a `par for` body (§2.3: no allocation, `share()` or drop happens in a
   parallel region in this stage).
 
@@ -75,6 +77,9 @@ structure Ctx where
   inst : Bool := false
   /-- The program's record definitions, to distinguish generic record instances from concrete records. -/
   datas : RecordEnv := []
+  /-- Does a value of this type hold a locked object? Reading one as a value, or taking a second
+  reference to it, would copy the lock word and the state without the lock (SPEC-v3 §10.12). -/
+  noCopy : Ty → Bool := fun _ => false
 
 structure St where
   cur : State := some []
@@ -502,7 +507,7 @@ def heapWhatS (env : RecordEnv) (s : Stmt) : Option String :=
   if !heapWorkS (RecordEnv.isHeapTy env) s then none else
   (heapWhat env (Core.foldStmt (fun acc x => acc ++ [x]) [] s)).orElse fun _ => some "a heap value"
 
-def use (p : Pos) (n : String) : MM Unit := do
+def use (p : Pos) (n : String) (t : Ty) : MM Unit := do
   match (← get).cur with
   | none => pure ()
   | some ms =>
@@ -511,6 +516,8 @@ def use (p : Pos) (n : String) : MM Unit := do
       if (← read).caps then
         let what := if m == n then "" else s!" (destructured)"
         err p s!"`{displayName n}` was moved at {q.line}:{q.col}{what}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
+      if RecordEnv.holdsLocked (← read).datas t then
+        err p s!"`{displayName n}` was moved at {q.line}:{q.col}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
       err p s!"`{displayName n}` was moved at {q.line}:{q.col}; write `{displayName n}.share()` before the move to keep a second reference"
 
 /-- Capabilities only: field `f` of the variable `n` is read or borrowed in place. It is there
@@ -521,8 +528,8 @@ def useField (p : Pos) (n f : String) : MM Unit := do
     if let some (_, q) := ms.find? fun (m, _) => m == n || m == n ++ "." ++ f then
       err p s!"`{displayName n}` was moved at {q.line}:{q.col}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
 
-def move (p : Pos) (n : String) : MM Unit := do
-  use p n
+def move (p : Pos) (n : String) (t : Ty) : MM Unit := do
+  use p n t
   modify fun s => { s with cur := s.cur.map fun ms => ms ++ [(n, p)] }
 
 def reinit (n : String) : MM Unit :=
@@ -551,9 +558,31 @@ where
     | .index _ _ b _ _ => b.ty.isBuf && noArrOrSlice b
     | .sub .. | .records .. => false
 
+/-- The error for a copy of a value of type `t` that holds a locked object. -/
+def lockedCopy (p : Pos) (what : String) (t : Ty) : MM Unit := do
+  if (← read).noCopy t then
+    err p s!"cannot copy {what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
+
+/-- `lockedCopy` for the places `ps` and arguments `as` of a slice or `Buf` operation. -/
+def lockedOp (p : Pos) (op : SliceOp) (ps : List Place) (as : List Expr) : MM Unit := do
+  match op, ps, as with
+  | .bufShare, [pl], _ => lockedCopy p s!"`{displayName pl.root}` or a part of it with `share()`" pl.ty
+  | .bufAppend, [_, src], _ => lockedCopy p s!"the elements of `{displayName src.root}` with `append`" src.ty
+  | .bufOfSlice, [src], _ => lockedCopy p s!"the elements of `{displayName src.root}` with `toBuf()`" src.ty
+  | .bufResize, _, [_, fill] | .bufResizeUninit, _, [_, fill] =>
+    lockedCopy p "the fill value of `resize` into each new element" fill.ty
+  | _, _, _ => pure ()
+
+/-- Is `e` read out of a place? -/
+def isRead : Expr → Bool
+  | .var .. | .field .. | .variantField .. | .index .. | .ofPlace .. => true
+  | _ => false
+
 mutual
 partial def expr (p : Pos) : Expr → MM Unit
-  | .var t n m => do if (← read).env t && m == .own then move p n
+  | .var t n m => do
+    if m != .own then lockedCopy p s!"`{displayName n}`" t
+    if (← read).env t && m == .own then move p n t
   | .lit .. | .boolLit .. | .unit _ | .const .. => pure ()
   | .unreachable _ => modify fun s => { s with cur := none }
   | .field ft a _ f _ => do
@@ -575,7 +604,10 @@ partial def expr (p : Pos) : Expr → MM Unit
         useField p n f
         return
     recv p a
-  | .unary _ _ a | .cast _ _ a | .arrayRepeat _ a _ => expr p a
+  | .unary _ _ a | .cast _ _ a => expr p a
+  | .arrayRepeat _ a n => do
+    if n > 1 then lockedCopy p "the value of `[x; N]` into each element" a.ty
+    expr p a
   | .binary _ q op a b => do
     expr (pick q p) a
     let decided := (← get).cur
@@ -592,7 +624,11 @@ partial def expr (p : Pos) : Expr → MM Unit
       err q s!"cannot move an element of type {ft} out of an array; borrow it (`&a[i]`) or share it (`a[i].share()`)"
     expr q a
     expr q i
-  | .intrinsic _ _ as | .record _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as =>
+  | .record t rn as => do
+    -- `A(..).share()` makes the lock word (0); one read from another object is a copy of it
+    if rn.startsWith "Locked$" && as.head?.any isRead then lockedCopy p "a locked object" t
+    as.forM (expr p)
+  | .intrinsic _ _ as | .arrayLit _ as | .prim _ _ as | .tuple _ as =>
     as.forM (expr p)
   | .call _ q _ args => call (pick q p) args
   | .ite _ c a b => do
@@ -616,7 +652,9 @@ partial def expr (p : Pos) : Expr → MM Unit
         if let .index _ q b _ _ := pl then
           if b.ty matches .array .. then
             err (pick q p) s!"cannot move an element of type {ft} out of an array; borrow it (`&a[i]`) or share it (`a[i].share()`)"
+        lockedCopy p s!"an element of `{displayName pl.root}`" ft
         err p s!"cannot move an element of type {ft} out of `{displayName pl.root}`; share it (`{displayName pl.root}[i].share()`), borrow it (`&{displayName pl.root}[i]`), or take it out (`pop()`, `removeAt(i)`, `swapRemove(i)`)"
+      lockedCopy p s!"an element of `{displayName pl.root}`" ft
     place p pl
   | .construct _ _ as => as.forM (expr p)
   | .variantField ft e _ _ => do
@@ -625,7 +663,7 @@ partial def expr (p : Pos) : Expr → MM Unit
     -- or moved as a whole); users borrow or share it (SPEC-v3 §2.3)
     if (← read).env ft then
       match e with
-      | .var _ n .own => move p n
+      | .var t n .own => move p n t
       | _ => err p s!"cannot move a field of type {ft} out of its enum value; borrow it (`&x.f`) or share it (`x.f.share()`)"
     else recv p e
   | .unwrapFail .. => modify fun s => { s with cur := none }
@@ -641,6 +679,7 @@ partial def expr (p : Pos) : Expr → MM Unit
     modify fun s => { s with cur := acc }
   | .sliceOp _ q op ps as _ => do
     let q := pick q p
+    lockedOp q op ps as
     let c ← read
     let env := c.env
     for pl in ps do
@@ -658,7 +697,7 @@ partial def expr (p : Pos) : Expr → MM Unit
 
 /-- The receiver of a field read: a variable or a field of one is used in place, not moved. -/
 partial def recv (p : Pos) : Expr → MM Unit
-  | .var t n _ => do if (← read).env t then use p n
+  | .var t n _ => do if (← read).env t then use p n t
   | .field _ a _ f _ => do
     if (← read).caps then
       if let .var _ n _ := a then return ← useField p n f
@@ -669,7 +708,7 @@ partial def recv (p : Pos) : Expr → MM Unit
 partial def place (p : Pos) (pl : Place) : MM Unit := do
   guardPlace p pl
   match pl with
-  | .var t n _ => if (← read).env t then use p n
+  | .var t n _ => if (← read).env t then use p n t
   | .const .. => pure ()
   | .index _ q b i _ => do place (pick q p) b; expr (pick q p) i
   | .field _ b _ f _ => do
@@ -761,7 +800,11 @@ partial def whileLoop (p : Pos) (cond : MM Unit) (body : MM Unit) : MM Unit := d
 partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
   let q := pick s.pos p
   match s with
-  | .let _ n _ _ init => do expr q init; reinit n
+  | .let _ n _ _ init => do
+    -- `pop()` reads the last element and then drops its slot (Elab's `elabBufRead?`): a move
+    if n.startsWith "pop$x" then withReader ({ · with noCopy := fun _ => false }) (expr q init)
+    else expr q init
+    reinit n
   | .letTuple _ names init => do
     expr q init
     for (n?, _) in names do
@@ -844,6 +887,12 @@ private partial def checkSpawnShares (prog : Program) (sh : Shares) : Except Str
 def checkProgram (prog : Program) : Except String Unit := do
   let sh := sharesOf prog
   let retains := sh.retains prog.datas
+  -- what moves: heap values, and whatever holds a locked object (SPEC-v3 §10.12)
+  let locked := RecordEnv.hasLocked prog.datas
+  let moves : Ty → Bool := RecordEnv.moves prog.datas locked
+  let noCopy : Ty → Bool := fun t => locked && (match t with
+    | .slice e => RecordEnv.holdsLocked prog.datas e
+    | t => RecordEnv.holdsLocked prog.datas t)
   checkSpawnShares prog sh
   -- no heap work in a parallel region (SPEC-v3 §2.3): the body of every `par for` is an
   -- outlined function `..$$par..` (`ParOutline`), or a `par` chunk loop
@@ -868,7 +917,7 @@ def checkProgram (prog : Program) : Except String Unit := do
           some ((body.findSome? (heapWhatS prog.datas)).getD "a heap value") else none
         if let some what := parBad callees direct then parErr q what
   let checkNonFunc (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
-    let ctx : Ctx := { where_, retains, env := (RecordEnv.isHeapTy prog.datas),
+    let ctx : Ctx := { where_, retains, env := moves, noCopy,
                        inst := false, datas := prog.datas }
     ((expr pos e).run ctx).run' {}
     Arenas.checkExpr prog.datas where_ pos e
@@ -877,9 +926,9 @@ def checkProgram (prog : Program) : Except String Unit := do
   let checkFunc (f : Func) : Except String Unit := do
     if let some b := f.body then
       let hasHeapArg := match f.instOf with
-        | some (_, args) => args.any (RecordEnv.isHeapTy prog.datas)
+        | some (_, args) => args.any moves
         | none => false
-      let ctx : Ctx := { where_ := s!"function `{f.name}`", retains, env := (RecordEnv.isHeapTy prog.datas),
+      let ctx : Ctx := { where_ := s!"function `{f.name}`", retains, env := moves, noCopy,
                          inst := hasHeapArg || f.genericBody, datas := prog.datas }
       ((expr f.pos b).run ctx).run' {}
     -- the static rules of `arena { }` (SPEC-v3 §2.6)

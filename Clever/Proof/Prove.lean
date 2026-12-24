@@ -611,9 +611,10 @@ term. An expression that may trap is refused. `elab_` reads a program's text (se
 def elabKernelExpr (src : String) (ps : List (String × Kernel.Ty)) (e : String)
     (elab_ : String → Except String Core.Program := (Driver.frontend ·)) :
     IO (Except String Kernel.FromCore.KT) := do
+  if let .error m := Syntax.Parser.checkExpr e then return .error s!"not an expression: {m}"
   let name := "clever_kernel_expr"
   let bs := ", ".intercalate (ps.map fun (n, t) => s!"{n}: {kernelTySrc t}")
-  let text := src ++ s!"\nlaw {name}({bs}): ({e}) == ({e})\n"
+  let text := src ++ s!"\nlaw {name}({bs}): ({e}\n) == ({e}\n)\n"
   match elab_ text with
   | .error err => return .error ((err.splitOn "\n").headD err)
   | .ok core =>
@@ -653,10 +654,26 @@ def lawParamText (src : String) (name : String) : Option String := do
     out := c :: out
   none
 
+/-- `core` with the helper laws `names` of `ext`, the program elaborated again with more text at its
+end, and the functions, types and constants only `ext` has (instances the helpers use). Every
+declaration of `core` stays as it is: added text can change what a declaration elaborates to (an
+extension function that takes precedence over a generic one), and laws are proven about `core`. -/
+def withHelperLaws (core ext : Core.Program) (names : List String) : Core.Program :=
+  let known (ns : List String) : Std.HashSet String := Std.HashSet.ofList ns
+  let fs := known (core.funcs.map (·.name))
+  let ds := known (core.datas.map (·.name))
+  let cs := known (core.consts.map (·.name))
+  { core with
+    funcs := core.funcs ++ ext.funcs.filter (!fs.contains ·.name)
+    datas := core.datas ++ ext.datas.filter (!ds.contains ·.name)
+    consts := core.consts ++ ext.consts.filter (!cs.contains ·.name)
+    laws := core.laws ++ ext.laws.filter (names.contains ·.name) }
+
 /-- The data kernel's view of the scripts' expressions: the program elaborated again with one
 helper law per expression, `law clever_kernel_expr_i(<the law's parameters>): { val clever_e =
 (e); true }` (`Rec.FromCore.exprM` translates the `val`), and the helpers as (law, expression,
-helper name). An expression that does not elaborate is left out (the tactic naming it fails). -/
+helper name). Text that is not one expression, or does not elaborate, is left out (the tactic
+naming it fails). Of the second elaboration only the helpers are used (`withHelperLaws`). -/
 def recScriptExprs (src : String) (core : Core.Program) (scripts : List (String × List Kernel.Tactic))
     (elab_ : String → Except String Core.Program := (Driver.frontend ·)) :
     IO (Core.Program × List (String × String × String)) := do
@@ -664,8 +681,9 @@ def recScriptExprs (src : String) (core : Core.Program) (scripts : List (String 
   for (n, ts) in scripts do
     let some ps := lawParamText src n | continue
     for e in scriptExprs ts do
+      unless (Syntax.Parser.checkExpr e).isOk do continue
       let h := s!"{recExprPrefix}{reqs.length}"
-      reqs := reqs ++ [(n, e, h, s!"\nlaw {h}({ps}): \{ val clever_e = ({e}); true }\n")]
+      reqs := reqs ++ [(n, e, h, s!"\nlaw {h}({ps}): \{ val clever_e = ({e}\n); true }\n")]
   if reqs.isEmpty then return (core, [])
   -- the helpers go at the end of the entry file's own text: in the combined source of a
   -- package build (`Pkg.combine`) the entry file comes first, then the other files and the
@@ -677,12 +695,12 @@ def recScriptExprs (src : String) (core : Core.Program) (scripts : List (String 
     | _ => src ++ add
   let all := withHelpers (String.join (reqs.map (·.2.2.2)))
   match elab_ all with
-  | .ok c => return (c, reqs.map fun (n, e, h, _) => (n, e, h))
+  | .ok c => return (withHelperLaws core c (reqs.map (·.2.2.1)), reqs.map fun (n, e, h, _) => (n, e, h))
   | .error _ =>
     -- keep the ones that elaborate on their own
     let good := reqs.filter fun (_, _, _, txt) => (elab_ (withHelpers txt)).toOption.isSome
     match elab_ (withHelpers (String.join (good.map (·.2.2.2)))) with
-    | .ok c => return (c, good.map fun (n, e, h, _) => (n, e, h))
+    | .ok c => return (withHelperLaws core c (good.map (·.2.2.1)), good.map fun (n, e, h, _) => (n, e, h))
     | .error _ => return (core, [])
 
 /-- One more than the largest variable of a word term. -/
@@ -939,6 +957,11 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   let klaws : Std.HashMap String (Except String Kernel.FromCore.KLaw) := entries.foldl (fun m e =>
     if names.contains e.name || used.contains e.name then m.insert e.name (kernelLaw core e) else m) {}
   let isWordLaw (n : String) : Bool := match klaws[n]? with | some (.ok _) => true | _ => false
+  -- a proven law as a lemma of the data kernel. The word kernel proves an `ensures` clause only
+  -- where the call does not trap, so its verdict gives the clause under that hypothesis
+  -- (`RLaw.partialLaw`), never the total claim, which nothing proved
+  let provenLemma? (n : String) : Option (String × Kernel.Rec.Law) :=
+    (recLaw? n).map fun r => (n, if isWordLaw n then r.partialLaw else r.law)
   -- the functions the statements this run asks the data kernel about call, with the lemmas and
   -- companions their scripts name and the expressions in them: only those get automatic lemmas
   let lawTerms (L : Kernel.Rec.Law) : List Kernel.Rec.Tm := L.claim :: L.hyps
@@ -991,8 +1014,8 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
         if let some (.ok kl) := klaws[e.name]? then
           ctx := ctx.push (e.name, kl)
           added := true
-        if let some r := recLaw? e.name then
-          recCtx := recCtx.push (e.name, r.law)
+        if let some l := provenLemma? e.name then
+          recCtx := recCtx.push l
           added := true
         if added then
           leanLemmas := leanLemmas.insert e.name e.axioms
@@ -1241,7 +1264,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let some ts := scripts.lookup n | continue
     if let some k := known[n]? then
       if isKernelStatus k.status then
-        if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
+        if let some l := provenLemma? n then recCtx := recCtx.push l
         let (lNames, lAxs) := leanDepsOf kernelLeanDeps (Kernel.scriptLaws ts)
         unless lNames.isEmpty do kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
       out := out.insert n (keep e k)
@@ -1310,7 +1333,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
           | some (.error m) => m
           | _ => "internal error: the law was not translated"))
     if let some label := label? then
-      if let some r := recLaw? n then recCtx := recCtx.push (n, r.law)
+      if let some l := provenLemma? n then recCtx := recCtx.push l
       unless lNames.isEmpty do kernelLeanDeps := kernelLeanDeps.insert n (lNames, lAxs)
       out := out.insert n (proven label)
   for t in wordTasks do IO.ofExcept (← IO.wait t)

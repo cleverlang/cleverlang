@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **`@derive(Codec<Scale>)` and `@derive(Codec<Json>)` of `Array<T, 0>`:** the decoder read an element that is not in the encoding, so later fields were wrong or valid input was refused.
+- **`r.copy(f = e)` where `e` writes `r`:** the kept fields are those of `r` before `e` runs, also for a record with heap fields and for `r = r.copy(..)`.
+- **Locked objects are never copied:** a `Locked<A>` whose state is only scalars could be used again after a move, and each use changed a copy of its own. It now moves like any other; lend it as `&Locked<A>`. `share()` of a value that holds a locked object is refused.
+- **No lock inside a lock:** a member of a locked class that takes a record or enum holding a `Locked<_>` or `Atomic<_>` is refused; it could hang.
+- **`--release` refused valid programs** in which a loop writes a variable only in a branch on a constant (`if (DEBUG) { .. }`).
+- **`clever prove` accepted false laws** when proof text changed what a law states: by an instance declared in an `exists by` proof, or by replacing the compiled model. The audit now compares the kind, type and value of every constant of the model with the compiler's own; `prove`, `--verify`, `trust --verify` and `gate` refuse a difference.
+- **`clever prove` accepted false laws** when an expression in a proof script (`cases e`, `use L(e)`) closed the law it is elaborated in and declared functions of its own. Each must be one expression, and laws are proven about the program as written, whatever the added text declares.
+- **`[x; N]` copied a locked object** when `x` is or holds a `Locked<A>` (two objects from one, use after free). It is refused.
+- **A task that changes a captured `Bool`, enum or `String`**, or a value that holds one, passed `clever check` and then failed to run or build (`call of unknown import`).
+- **`--check-stack` and `@limits(stack = ..)` count the memory of an array or record assigned to a variable** (`p = P(..)`, `a = [..]`). A program close to its limit may now be refused, or trap at a smaller depth.
+- **`clv_reset()` on wasm (`--trap=return`)** let the heap reuse pages the host had obtained with `memory.grow`. The heap now restarts after them.
+- **`clever gate` names a method with its type** in the `declassify` inventory (`A.open`, `Op.open<A>`), and names generic functions, so a `declassify` moved to another type's method fails. Expectation files that list methods or generic functions need `--write-declassify` after a review.
+- **`clever promote` failed on valid scripts** that use `io`: it edited the script at positions of the prelude. It also writes the `f64` suffix of a float literal that had none.
+- **A `value class` with a `Bytes`, `String` or `Buf` field and `requires`** can be passed to a function (`Buf place that is not in memory`).
+- **`clever js` refused valid programs** (`invalid Flow`) when a conversion to 8 or 16 bits, or a float comparison, folded to a constant late.
+
 ## [0.4.3] — 2026-12-24
 
 Vector code on x86-64 is now lowered as directly as on ARM64. Times are medians on an AMD Zen 5 server (one core, C route, `clang -O3 -march=x86-64-v3`) against 0.4.2 with the same library sources.

@@ -184,6 +184,23 @@ private def lenE (p : Pos) : ArrayLen → Expr
   | .lit n => .intLit p n (some .u64)
   | .name q n => .methodCall p (I q n) "toU64$" []
 
+/-- The element of the empty array a derived decoder makes where a named length is 0
+(`[noElem; N]`, which only `Elab` reads; no source identifier has a `$`). -/
+def noElem : String := "cdc$none"
+
+/-- Bind `dest` to the array of type `t` and length `len`: `first` decodes the first element,
+`fill` repeats it, `rest` decodes the others. An array of no elements has none in the input, so
+it is made without reading one. -/
+private def decArray (p : Pos) (t : TypeExpr) (len : ArrayLen) (dest : String)
+    (first : List Stmt) (fill : Expr) (rest : List Stmt) : List Stmt :=
+  match len with
+  | .lit 0 => [.varDecl p dest (some t) (.arrayLit p [])]
+  | .lit _ => first ++ .varDecl p dest none fill :: rest
+  | .name .. =>
+    .varDecl p dest (some t) (.ifE p (.binary p .eq (lenE p len) (.intLit p 0 (some .u64)))
+      (.block p [.expr p (.arrayRepeat p (.ident p noElem) len)])
+      (some (.block p (first ++ [.expr p fill])))) :: rest
+
 private def isBoolTy : TypeExpr → Bool
   | .named _ "Bool" => true
   | _ => false
@@ -271,8 +288,8 @@ private partial def decValue (tr : String) (p : Pos) (k : Nat) (t : TypeExpr) (d
       let e := s!"cdc$e{k}"
       let d0 ← decValue (k * 10 + 1) (.named p "U8") first
       let d1 ← decValue (k * 10 + 2) (.named p "U8") e
-      pure (d0 ++ [.varDecl p dest none (.arrayRepeat p (I p first) len),
-        .forRange p i (some (.named p "U64")) (.intLit p 1 (some .u64)) (lenE p len)
+      pure (decArray p t len dest d0 (.arrayRepeat p (I p first) len)
+        [.forRange p i (some (.named p "U64")) (.intLit p 1 (some .u64)) (lenE p len)
           (d1 ++ [.assign p (.index p (.var p dest) (I p i)) none (I p e)])])
   | .array _ et len =>
     let first := s!"cdc$f{k}"
@@ -280,8 +297,8 @@ private partial def decValue (tr : String) (p : Pos) (k : Nat) (t : TypeExpr) (d
     let e := s!"cdc$e{k}"
     let d0 ← decValue (k * 10 + 1) et first
     let d1 ← decValue (k * 10 + 2) et e
-    pure (d0 ++ [.varDecl p dest none (.arrayRepeat p (I p first) len),
-      .forRange p i (some (.named p "U64")) (.intLit p 1 (some .u64)) (lenE p len)
+    pure (decArray p t len dest d0 (.arrayRepeat p (I p first) len)
+      [.forRange p i (some (.named p "U64")) (.intLit p 1 (some .u64)) (lenE p len)
         (d1 ++ [.assign p (.index p (.var p dest) (I p i)) none (I p e)])])
   | .optional _ inner =>
     let g := s!"cdc$g{k}"
@@ -542,12 +559,12 @@ private partial def jsonDec (p : Pos) (k : Nat) (t : TypeExpr) (dest : String)
     let e := s!"cdc$e{k}"
     let d0 ← jsonDec p (k * 10 + 1) et first
     let d1 ← jsonDec p (k * 10 + 2) et e
-    pure ([advance p "jsonExpect" [u8Lit p 91]] ++ d0 ++
-      [.varDecl p dest none (.arrayRepeat p (I p first) len),
-       .forRange p i (some (.named p "U64")) (u64Lit p 1) (lenE p len)
-        ([advance p "jsonExpect" [u8Lit p 44]] ++ d1 ++
-          [.assign p (.index p (.var p dest) (I p i)) none (I p e)]),
-       advance p "jsonExpect" [u8Lit p 93]])
+    pure ([advance p "jsonExpect" [u8Lit p 91]] ++
+      decArray p t len dest d0 (.arrayRepeat p (I p first) len)
+        [.forRange p i (some (.named p "U64")) (u64Lit p 1) (lenE p len)
+          ([advance p "jsonExpect" [u8Lit p 44]] ++ d1 ++
+            [.assign p (.index p (.var p dest) (I p i)) none (I p e)])] ++
+      [advance p "jsonExpect" [u8Lit p 93]])
   | .app _ "Buf" [et] =>
     let e := s!"cdc$e{k}"
     let d1 ← jsonDec p (k * 10 + 1) et e
