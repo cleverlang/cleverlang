@@ -5,7 +5,7 @@
 # Also ports.clvr (`@sandbox(connect = [47123], listen = [47123])`, no --sandbox flag): TCP
 # only on 47123 (Landlock ABI >= 4; an older kernel refuses to run it, exit 70), and read.clvr
 # (`@sandbox(read = [..])`, issue #57): read-only paths (probe_read.c), and exit 70 when one
-# is inside the Fs root.
+# is inside the Fs root. And unix.clvr with probe_unix.c: Unix domain sockets.
 # Expected (EPERM from the kernel; unlike Seatbelt, seccomp makes socket() itself fail):
 #
 #               open /etc/passwd  create in root  socket  bind   connect  fork   exec
@@ -34,16 +34,18 @@ if ! docker image inspect "$IMG" > /dev/null 2>&1; then
   docker rm clever-sandbox-cc-build > /dev/null
 fi
 for p in pure fs net fsnet; do
-  "$CLEVER" c tests/sandbox/$p.clvr --exe --sandbox --keep-c -o "$OUT/$p" 2> /dev/null || true  # writes $p.c (the macOS link may differ)
-  test -s "$OUT/$p.c"
-  "$CLEVER" c tests/sandbox/$p.clvr --exe --keep-c -o "$OUT/$p-open" 2> /dev/null || true
+  tests/linux-c.sh tests/sandbox/$p.clvr "$OUT/$p" --sandbox
+  tests/linux-c.sh tests/sandbox/$p.clvr "$OUT/$p-open"
 done
-"$CLEVER" c tests/sandbox/ports.clvr --exe --keep-c -o "$OUT/ports" 2> /dev/null || true   # @sandbox: no flag
-test -s "$OUT/ports.c"
+tests/linux-c.sh tests/sandbox/ports.clvr "$OUT/ports"   # @sandbox: no flag
+# Unix domain sockets: with --sandbox, without, and under an @sandbox, which grants none
+tests/linux-c.sh tests/sandbox/unix.clvr "$OUT/unix" --sandbox
+tests/linux-c.sh tests/sandbox/unix.clvr "$OUT/unix-open"
+(echo '@sandbox(connect = [443])'; cat tests/sandbox/unix.clvr) > "$OUT/unix-ports.clvr"
+tests/linux-c.sh "$OUT/unix-ports.clvr" "$OUT/unix-ports"
 # @sandbox(read = [..]) (issue #57): /clever-sandbox-ro is made in the container
-"$CLEVER" c tests/sandbox/read.clvr --exe --keep-c -o "$OUT/read" 2> /dev/null || true
-test -s "$OUT/read.c"
-cp tests/sandbox/probe.c tests/sandbox/probe_read.c "$OUT/"
+tests/linux-c.sh tests/sandbox/read.clvr "$OUT/read"
+cp tests/sandbox/probe.c tests/sandbox/probe_read.c tests/sandbox/probe_unix.c "$OUT/"
 cat > "$OUT/in.sh" <<'IN'
 set -e
 cd /w
@@ -64,6 +66,15 @@ gcc -std=c11 -O2 -w -D_GNU_SOURCE read.c probe_read.c -o read -lpthread
 echo "== read"; CLEVER_ROOT=root-read PROBE_RO=/clever-sandbox-ro PROBE_OUT=/w/other ./read || echo " [exit $?]"; echo
 echo "== read-intact"; ls /clever-sandbox-ro; cat /clever-sandbox-ro/data.txt
 echo "== read-inside"; CLEVER_ROOT=/ PROBE_RO=/clever-sandbox-ro PROBE_OUT=/w/other ./read 2>&1 || echo " [exit $?]"
+# not below /w: a file system shared with the host may have no sockets
+export CLEVER_ROOT=/tmp/uroot PROBE_ROOT=/tmp/uroot PROBE_OUT=/tmp/uout
+mkdir -p /tmp/uroot /tmp/uout
+for p in unix-open unix unix-ports; do
+  gcc -std=c11 -O2 -w -D_GNU_SOURCE $p.c probe_unix.c -o $p -lpthread
+  if [ $p = unix-open ]; then ./$p > /dev/null; mv /tmp/uout/new.sock /tmp/uout/out.sock; fi
+  rm -f /tmp/uroot/* /tmp/uout/new.sock
+  echo "== $p"; ./$p || echo " [exit $?]"
+done
 IN
 docker run --rm -v "$PWD/$OUT:/w" "$IMG" sh /w/in.sh > "$OUT/log.txt" 2>&1 || true
 cat "$OUT/log.txt" > /dev/stderr
@@ -92,6 +103,11 @@ check read "read back: sandboxed hello" "probe read_ro=ok(readonly data) list_ro
 [[ $(awk '$0 == "== read-intact" {f=1; next} /^== / {f=0} f' "$OUT/log.txt") == $'data.txt\nreadonly data' ]] \
   && echo "ok   linux read: the read-only directory is as it was" || { echo "FAIL linux read: the read-only directory changed"; fail=1; }
 check read-inside "a read-only path of @sandbox(read = [..]) is inside the writable Fs root" "[exit 70]"
+# Landlock confines the file that bind makes; it has no rule for connect, which the runtime
+# confines (the probe calls libc). An @sandbox grants no Unix domain socket at all.
+check unix-open "echoed: ping through a file" "unix connect_outside=ok(ECONNREFUSED) bind_outside=ok bind_root=ok pair=ok"
+check unix "echoed: ping through a file" "unix connect_outside=ok(ECONNREFUSED) bind_outside=EACCES bind_root=ok pair=ok"
+check unix-ports "no listener" "unix connect_outside=EPERM bind_outside=EPERM bind_root=EPERM pair=ok"
 echo "kernel: $(head -1 "$OUT/log.txt")"
 [[ $fail == 0 ]] && echo "tests/sandbox/linux.sh: all checks passed"
 exit $fail

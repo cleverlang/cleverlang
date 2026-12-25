@@ -1667,6 +1667,19 @@ def netCall (name : String) (args : List Val) (M : Mem)
     match (ws.netH[c - 1]?).join with
     | some (.conn _ _ _ _) => ret ws M (if c == 0 || on > 1 then fsFail else 0)
     | _ => ret ws M fsFail
+  | "clever_net_set_keepalive", [.bv _ c, .bv _ idle, .bv _ interval, .bv _ count] =>
+    match (ws.netH[c - 1]?).join with
+    | some (.conn _ _ _ _) =>
+      let ok := idle == 0 || (idle ≤ 32767 && 1 ≤ interval && interval ≤ 32767 && 1 ≤ count && count ≤ 127)
+      ret ws M (if c != 0 && ok then 0 else fsFail)
+    | _ => ret ws M fsFail
+  -- the path must be one that the view `f` takes; the oracle's peer is there whatever the tree
+  -- holds, and a listener makes no file. It has no port (0).
+  | "clever_net_connect_unix", [.ptr _, .ptr x, .bv _ n] =>
+    if (fsJoin "" (← rd x n)).isNone then ret ws M 0 else peer ws
+  | "clever_net_listen_unix", [.ptr f, .ptr x, .bv _ n] =>
+    if (fsJoin "" (← rd x n)).isNone || le64 (← rd f 24) 8 != 0 then ret ws M 0
+    else ret { ws with netH := ws.netH.push (some (.listener 0)) } M (ws.netH.size + 1)
   | "clever_net_peer_addr", [.bv _ c, .ptr x, .bv _ n] =>
     match (ws.netH[c - 1]?).join with
     | some (.conn _ _ i _) =>

@@ -331,6 +331,35 @@ unsafe partial fun reactorEvents(n: U64) {
 // Every send passes MSG_NOSIGNAL. sendfile cannot: ignore SIGPIPE once a
 // program first uses it (tSignals), so a peer's reset is an error result.
 unsafe fun noSigPipe(fd: U64) {}
+// bind (serve) or connect of a Unix domain socket to the entry `name` of directory `dir`. A
+// socket address is a path of at most 107 bytes that the kernel resolves with symbolic links:
+// give it only descriptors. bind never follows a link at the end; connect goes through a
+// descriptor of the socket itself.
+unsafe partial fun localAt(fd: U64, dir: U64, name: RawPtr, serve: Bool): U64 {
+  var pin = dir
+  if (!serve) {
+    pin = openAt(dir, name, noFollow() | 0x200000)
+    if (failed(pin)) { return pin }
+  }
+  // struct sockaddr_un: AF_UNIX and 108 bytes of path
+  val p = sysio_memset(tls(4096), 0, 112)
+  val end = 2u64 +% selfFd(tls(4352), pin)
+  sysio_memcpy(offset(p, 2), tls(4352), end -% 2)
+  put16(p, 0, 1)
+  var r = sysFail
+  if (serve) {
+    var n = 0u64
+    while (byteAt(name, n) != 0) { n = n +% 1 }
+    if (end +% 1 +% n < 110) {
+      putByte(p, end, 47)
+      sysio_memcpy(offset(p, end +% 1), name, n)
+      r = interrupted
+    }
+  } else if (statFd(pin) && get16(tls(1024), statx_mode) >> 12 == 12) { r = interrupted }
+  while (r == interrupted) { r = k3(if (serve) nr(200, 49) else nr(203, 42), fd, addr(p), 110) }
+  if (!serve) { closeFd(pin) }
+  r
+}
 unsafe fun sendFileSignals() {
   if (wordAt(team(tSignals), 0) == 0) {
     val act = sysio_memset(tls(1472), 0, 32)

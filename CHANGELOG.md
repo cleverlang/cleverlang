@@ -8,9 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### I/O
+
+- **Unix domain sockets:** `net.connectUnix(fs, path)` and `net.listenUnix(fs, path)`; `accept`, `recv`, `send`, pollers and the async operations work on them as on TCP. The path is one of the `Fs` given (below its directory, no symbolic links), so `Net` alone cannot name or create a file.
+- **`net.setKeepAlive(c, idle, interval, count)`:** TCP keepalive, in seconds; `idle` 0 turns it off.
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
+
+- **`--sandbox` on macOS allows Unix domain sockets only beneath the `Fs` root**, and only in a program that uses `connectUnix` or `listenUnix`. Before, foreign code linked into a program with `Net` could reach every one on the machine. On Linux, a program with an `@sandbox(..)` that uses `Net` can no longer create one.
 
 - **`clever test` tests every law**, also those a manifest beside the file calls proven: an edited manifest hid a false law. `--skip-proven` skips them, as was the default.
 
@@ -25,6 +32,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **An edited proof manifest removed bounds checks:** a false `ensures` marked `proven` by hand in the JSON let `clever c --use-proofs` drop a check that was needed (a read outside an array), and `clever trust` called the law proven.
 - **`clever trust` lists every `declassify`** with its function and place, under `assumed`.
 - **A closed file handle could name another file** (cleverlibc): file handles now carry a generation, as sockets and directories do, so a handle used after `close` always fails.
+- **`Net.peerAddr` of a `pair()` handle** is `unix` with cleverlibc too; it was a meaningless address.
+- **Closing a listener with the io_uring poller** ends it at once. After its poller was closed, a peer could still connect to it for a moment.
 - **DNS (cleverlibc):** names in an answer are compared whole, not up to the first zero byte, and a `nameserver` line after the first 8,192 bytes of `/etc/resolv.conf` is found.
 - **Weave and CPC2 are described as what they are:** checks of the structure of machine code, with receipts that detect accidents. They do not prove what the code computes. `examples/verified-silicon` says so, prints how many bit flips structure alone rejects, and tests that a changed executable is refused.
 - **`clever-nat` hung** on a program with more than 8,192 distinct names.

@@ -967,7 +967,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
           rs := add { sec := "trusted", label := "private platform calls",
                       text := ", ".intercalate leaves, items := leaves.map .str } rs
       let assumptions := ["POSIX ABI and syscall results", "valid model and buffer borrows for the duration of each call"] ++
-        (if ops.any (·.startsWith "clever_fs_") then ["pinned directory descriptors and kernel no-follow semantics"] else []) ++
+        (if ops.any (fun n => n.startsWith "clever_fs_" || Backend.Sandbox.namesUnixSocket n) then ["pinned directory descriptors and kernel no-follow semantics"] else []) ++
         (if ops.any (·.startsWith "clever_net_") then ["socket descriptor ownership and readiness notifications"] else []) ++
         (if ops.any (·.startsWith "clever_io_random") then ["OS entropy unless CLEVER_SEED is set"] else []) ++
         (if ops.any (·.startsWith "clever_addon_") then ["unrestricted native code and foreign memory (NativeAddon)"] else []) ++

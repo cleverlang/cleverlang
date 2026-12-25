@@ -8,6 +8,8 @@ extern fun sysabi_bind(host: RawPtr, n: U64, port: U64, reuse: Bool, udp: Bool):
 extern fun sysabi_port(h: U64): U64
 extern fun sysabi_shutdown(h: U64): U64
 extern fun sysabi_nodelay(h: U64, on: U64): U64
+extern fun sysabi_keepalive(h: U64, idle: U64, interval: U64, count: U64): U64
+extern fun sysabi_unix(fs: RawPtr, p: RawPtr, n: U64, serve: Bool): U64
 extern fun sysabi_nonblock(h: U64, state: U64): Bool
 extern fun sysabi_newPoller(): U64
 extern fun sysabi_closeSocket(h: U64, udp: Bool): U64
@@ -152,6 +154,39 @@ unsafe fun clever_net_set_nodelay(net: RawPtr, h: U64, on: U64): U64 {
   if (oracle) { return if (oracleKind(h) == 0) 0u64 else sysFail }
   if (sysabi_socket(h) & 15 == 1) sysabi_nodelay(h, on) else sysFail
 }
+
+// The limits of Linux, everywhere: a value one system takes must not fail on another.
+fun keepAliveOk(idle: U64, interval: U64, count: U64): Bool =
+  idle == 0 || (idle <= 32767 && interval -% 1 < 32767 && count -% 1 < 127)
+
+// Bit 9 is a local socket: SO_KEEPALIVE would succeed there and do nothing.
+unsafe fun clever_net_set_keepalive(
+  net: RawPtr,
+  h: U64,
+  idle: U64,
+  interval: U64,
+  count: U64
+): U64 {
+  val oracle = sysio_netOp(net)
+  if (!keepAliveOk(idle, interval, count)) { return sysFail }
+  if (oracle) { return if (oracleKind(h) == 0) 0u64 else sysFail }
+  if (sysabi_socket(h) & 0x20f == 1) sysabi_keepalive(h, idle, interval, count) else sysFail
+}
+
+// A socket's file is named through the Fs view, with its rules. Making one is a write.
+unsafe fun unixSocket(net: RawPtr, fs: RawPtr, p: RawPtr, n: U64, serve: Bool): U64 {
+  val oracle = sysio_netOp(net)
+  if (!sysio_relative(p, n) || (serve && wordAt(fs, 8) != 0)) { return 0 }
+  if (oracle) { return if (serve) newHandle(1, 0) else nextPeer() }
+  sysio_releasePins()
+  val h = sysabi_unix(fs, p, n, serve)
+  if (serve && h != 0) { sysabi_changed() }
+  h
+}
+unsafe fun clever_net_connect_unix(net: RawPtr, fs: RawPtr, p: RawPtr, n: U64): U64 =
+  unixSocket(net, fs, p, n, false)
+unsafe fun clever_net_listen_unix(net: RawPtr, fs: RawPtr, p: RawPtr, n: U64): U64 =
+  unixSocket(net, fs, p, n, true)
 
 unsafe fun closeSocket(net: RawPtr, h: U64, udp: Bool, shutdown: Bool): U64 {
   if (sysio_netOp(net)) {
