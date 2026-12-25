@@ -23,9 +23,11 @@ of the build and builds the combined source that `Pkg.Resolve` reads (see there)
 Dependencies are found through `[deps]`: `path` (relative to the manifest) or, when only
 `hash` is given, the store entry `<store>/sha256-<hex>` written by `clever fetch`. When a
 `hash` is given it is checked against the package's **content hash**: SHA-256 over its
-`clever.toml`, its `.clv` files and the C files its `[link] objects` lists (paths inside
-the package), sorted by relative path, each as `path NUL size NUL bytes`. The store
-is `$CLEVER_CACHE/store`, else `~/.clever/store`.
+`clever.toml`, its `.clv` files, the C files its `[link] objects` lists and the package's files
+those include, directly or through one another (`linkFiles`; paths inside the package), sorted
+by relative path, each as `path NUL size NUL bytes`. A build refuses a C file that includes
+anything else but the system's headers (`Cli.Pkg.compileObjects` asks the C compiler). The store
+is `$CLEVER_CACHE/store` (when set and not empty), else `~/.clever/store`.
 
 A build reads nothing else: no environment variable other than `CLEVER_CACHE` (here) and
 `HOME` (to find `~/.clever`), no clock, no network (§8.5).
@@ -138,19 +140,71 @@ def sourcesOf (dir : FilePath) : IO (List (FilePath × String)) := do
   if ← srcMode dir then return (← srcTree dir).map fun (r, m) => (dir / r, m)
   return (← clvFiles dir).map (·, "")
 
+/-- `p`, a relative path, without its `.` parts and with each `x/..` removed; `none` when it
+leaves the directory it is relative to (or is absolute). -/
+def normalRel (p : String) : Option String := Id.run do
+  if p.startsWith "/" then return none
+  let mut out : List String := []
+  for c in p.splitOn "/" do
+    if c.isEmpty || c == "." then continue
+    if c == ".." then
+      match out with
+      | [] => return none
+      | _ :: rest => out := rest
+    else out := c :: out
+  return some ("/".intercalate out.reverse)
+
+/-- The files a C source names in quotes: `#include "x"`, on every branch of its `#if`s and in
+its comments too (a superset of what a compiler reads). `#import`, `#include_next` and `#embed`
+are read the same way; a name made by a macro is not seen (`linkFiles`). -/
+def quotedIncludes (text : String) : List String :=
+  (text.splitOn "\n").filterMap fun l =>
+    let t := l.trimAscii.toString
+    if !t.startsWith "#" then none else
+    let t := (t.drop 1).toString.trimAscii.toString
+    if !["include", "import", "embed"].any (t.startsWith ·) then none else
+    match t.splitOn "\"" with
+    | _ :: n :: _ => if n.isEmpty then none else some n
+    | _ => none
+
+/-- The C a package contributes to a program: the files its `[link] objects` lists and the
+package's own files they include in quotes, transitively, as sorted paths relative to `dir`.
+This reads the text and runs no compiler, so the content hash is the same on every machine;
+what the text does not show (a name made by a macro, a file outside the package) is an error
+when the object is compiled (`Cli.Pkg.compileObjects`). -/
+def linkFiles (dir : FilePath) (m : Manifest) : IO (List String) := do
+  let mut seen : List String := []
+  let mut todo : List String := []
+  for o in m.objects do
+    if o.startsWith "/" || (o.splitOn "/").contains ".." then
+      throw (IO.userError s!"{← display (dir / manifestFile)}: a [link] object is a path inside the package, not `{o}`")
+    todo := todo ++ [o]
+  while !todo.isEmpty do
+    let f := todo.head!
+    todo := todo.tail
+    if seen.contains f then continue
+    seen := f :: seen
+    let some text := String.fromUTF8? (← IO.FS.readBinFile (dir / f)) | continue
+    let base := match (f.splitOn "/").dropLast with
+      | [] => ""
+      | ds => "/".intercalate ds ++ "/"
+    for n in quotedIncludes text do
+      let some r := (if n.startsWith "/" then none else normalRel (base ++ n)) | continue
+      let p := dir / r
+      if (← p.pathExists) && !(← p.isDir) then todo := todo ++ [r]
+  return seen.eraseDups.mergeSort (· ≤ ·)
+
 /-- The files that make up a package: `clever.toml`, its source files (those directly in its
-directory, or every one below `src/`, `srcMode`) and the `[link] objects` its manifest lists,
-as paths relative to the directory, sorted. -/
+directory, or every one below `src/`, `srcMode`), the `[link] objects` its manifest lists and
+the files of the package those include (`linkFiles`), as paths relative to the directory,
+sorted. -/
 def packageFiles (dir : FilePath) : IO (List String) := do
   let es ← dir.readDir
   let mut names := (es.toList.map (·.fileName)).filter (fun n => isSourceFile n || n == manifestFile)
   if ← srcMode dir then names := names ++ (← srcTree dir).map (·.1)
   if names.contains manifestFile then
     if let .ok m := parseManifest manifestFile (← IO.FS.readFile (dir / manifestFile)) then
-      for o in m.objects do
-        if o.startsWith "/" || (o.splitOn "/").contains ".." then
-          throw (IO.userError s!"{← display (dir / manifestFile)}: a [link] object is a path inside the package, not `{o}`")
-        names := names ++ [o]
+      names := names ++ (← linkFiles dir m)
   return names.eraseDups.mergeSort (· ≤ ·)
 
 /-- Content hashes computed in this process, by directory (a build reads each package once). -/
@@ -171,45 +225,97 @@ where contentHashUncached (dir : FilePath) : IO String := do
     buf := buf ++ n.toUTF8 ++ ByteArray.mk #[0] ++ (toString bytes.size).toUTF8 ++ ByteArray.mk #[0] ++ bytes
   return "sha256:" ++ Proof.Sha256.hex buf
 
+/-- `$CLEVER_CACHE/store`, else `~/.clever/store`. An empty `CLEVER_CACHE` is an unset one: as a
+path it would be the working directory, whose files may be somebody else's. -/
 def storeRoot : IO FilePath := do
-  if let some c ← IO.getEnv "CLEVER_CACHE" then return (c : FilePath) / "store"
+  if let some c ← IO.getEnv "CLEVER_CACHE" then
+    if !c.isEmpty then return (c : FilePath) / "store"
   let home := (← IO.getEnv "HOME").getD "."
   return (home : FilePath) / ".clever" / "store"
 
 def storeDir (hash : String) : IO FilePath := do
   return (← storeRoot) / ("sha256-" ++ (hash.drop 7).toString)
 
-/-- The header of a source text (`package`, imports), if it lexes. -/
-def headerOf (text : String) : Syntax.Parse.Packages.Header :=
+/-- Prefix of `text` covering leading comments, blank lines, `package` and `import` lines
+(including multiline `import ... { ... }`), so a lex error later in an unsaved buffer
+does not hide the file's header. -/
+private def headerPrefix (text : String) : String := Id.run do
+  let mut out : Array String := #[]
+  let mut inBrace := false
+  let mut inBlockComment := false
+  for l in text.splitOn "\n" do
+    let t := l.trimAscii.toString
+    if inBlockComment then
+      out := out.push l
+      if (t.splitOn "*/").length > 1 then inBlockComment := false
+    else if t.isEmpty || t.startsWith "//" then
+      out := out.push l
+    else if t.startsWith "/*" then
+      out := out.push l
+      if (t.splitOn "*/").length ≤ 1 then inBlockComment := true
+    else if inBrace then
+      out := out.push l
+      if t.contains '}' then inBrace := false
+    else if t.startsWith "package " || t.startsWith "package\t" ||
+        t.startsWith "import " || t.startsWith "import\t" ||
+        t.startsWith "public import " || t.startsWith "public import\t" then
+      out := out.push l
+      if t.contains '{' && !t.contains '}' then inBrace := true
+    else
+      break
+  return "\n".intercalate out.toList
+
+/-- Parse the header (`package`, imports) of `text`, returning a header syntax error when the
+file has a malformed `package`/`import` header rather than silently discarding it. When the
+body below the header has a lex error (e.g. while editing), falls back to `headerPrefix text`. -/
+def headerResult (text : String) : Except String Syntax.Parse.Packages.Header :=
   match Syntax.Lexer.tokenize text with
-  | .ok toks => match Syntax.Parse.Packages.splitHeader toks with
-    | .ok (h, _) => h
-    | .error _ => {}
-  | .error _ => {}
+  | .ok toks => (Syntax.Parse.Packages.splitHeader toks).map (·.1)
+  | .error _ =>
+    match Syntax.Lexer.tokenize (headerPrefix text) with
+    | .ok toks => (Syntax.Parse.Packages.splitHeader toks).map (·.1)
+    | .error _ => .ok {}
+
+/-- The header of a source text (`package`, imports), if it lexes and parses cleanly. -/
+def headerOf (text : String) : Syntax.Parse.Packages.Header :=
+  (headerResult text).toOption.getD {}
+
+/-- `headerOf text`, lexing only the header and the line after it where that shows the header
+ended: a line of its own that starts a declaration. Else the whole text. -/
+private def headerOfQuick (text : String) : Syntax.Parse.Packages.Header := Id.run do
+  let pre := headerPrefix text
+  let next := (((text.drop pre.length).toString.dropWhile (· == '\n')).takeWhile (· != '\n')).toString
+  if let .ok toks := Syntax.Lexer.tokenize (pre ++ "\n" ++ next) then
+    if let .ok (h, rest) := Syntax.Parse.Packages.splitHeader toks then
+      if let some t := rest.find? (·.tok != .newline) then
+        match t.tok with
+        | .eof | .ident "import" | .ident "public" | .ident "package" => pure ()
+        | _ => return h
+  return headerOf text
 
 /-- Does a source of `dir` import `std` (`import std..` or `public import std..`)? -/
 def importsStd (dir : FilePath) : IO Bool := do
   for (f, _) in ← sourcesOf dir do
-    if (headerOf (← IO.FS.readFile f)).imports.any (·.path.head? == some "std") then return true
+    if (headerOfQuick (← IO.FS.readFile f)).imports.any (·.path.head? == some "std") then return true
   return false
 
 /-- The toolchain's `std` (SPEC-v3 §8.1): one version per toolchain. When the toolchain has
 one, a `std` in `[deps]` is replaced by it, and a package that imports `std` without listing
 it gets it, as every Rust crate gets the `std` of its compiler. Package `std` itself and
 builds with no toolchain `std` keep their manifests. -/
-def withToolchainStd (dir : FilePath) (m : Manifest) : IO Manifest := do
+def withToolchainStd (dir : FilePath) (m : Manifest) (extraStd : Bool := false) : IO Manifest := do
   if m.name == some "std" then return m
   let some s ← Toolchain.stdDir | return m
   let others := m.deps.filter (·.name != "std")
-  let wants := m.deps.any (·.name == "std") || (← importsStd dir)
+  let wants := extraStd || m.deps.any (·.name == "std") || (← importsStd dir)
   return { m with deps := others ++ (if wants then [{ name := "std", path := some s.toString }] else []) }
 
-def readManifest (dir : FilePath) : IO Manifest := do
+def readManifest (dir : FilePath) (extraStd : Bool := false) : IO Manifest := do
   let f := dir / manifestFile
   let shown ← display f
   unless ← f.pathExists do throw (IO.userError s!"{shown}: no such file")
   match parseManifest shown (← IO.FS.readFile f) with
-  | .ok m => withToolchainStd dir m
+  | .ok m => withToolchainStd dir m extraStd
   | .error e => throw (IO.userError e)
 
 /-- The nearest directory at or above `dir` that has a `clever.toml`. -/
@@ -388,11 +494,16 @@ def refuseTextual (file : FilePath) (text : String) : IO Unit := do
     throw (IO.userError s!"{← display file}:{ln}:1: textual `import \"{rel}\"` was replaced by package imports (SPEC-v3 §8.1): {hint}")
 
 /-- The files of a build as a combined source (`Pkg.Resolve`). `entry` is the program's
-first file; `rootPkg` its package (`""` for a single file); `pkgs` every package. -/
+first file; `rootPkg` its package (`""` for a single file); `pkgs` every package. When
+`entryText?` is given (e.g. an editor buffer in `clever lsp`), it replaces the entry file's
+bytes on disk. -/
 def combine (entry : FilePath) (rootPkg : String) (rootDeps : List String) (mode : String)
-    (pkgs : List PkgInfo) (entryMod : String := "") : IO String := do
+    (pkgs : List PkgInfo) (entryMod : String := "") (entryText? : Option String := none) :
+    IO String := do
   let entryReal ← try IO.FS.realPath entry catch _ => pure entry
-  let mut out := ← IO.FS.readFile entry
+  let mut out ← match entryText? with
+    | some t => pure t
+    | none => IO.FS.readFile entry
   refuseTextual entry out
   for p in pkgs do
     for f in p.files do
@@ -421,15 +532,31 @@ partial def srcRootOf (dir : FilePath) : IO (Option (FilePath × String)) := do
   if ← (real / manifestFile).pathExists then return none
   up real [] 64
 
-/-- Read the program rooted at `file`: the file itself when it uses no package, else the
-combined source of its build. `override` replaces dependency directories (update review). -/
-def loadSource (file : String) (override : List (String × FilePath) := []) : IO String := do
+/-- `--consensus` (SPEC-v3 §5.7): the build is consensus code, as if the program (the root
+package's entry file) declared `@consensus`. Set by `main` before any command runs; read by
+every load below, so `clever build` and the test runner see it as `clever c` does. -/
+initialize consensusBuild : IO.Ref Bool ← IO.mkRef false
+
+/-- `src` marked as consensus code (`markConsensus`) when the build is: `--consensus`, or
+`[build] consensus = true` in the root package's manifest (`manifest`, SPEC-v3 §8.2). -/
+def withConsensus (manifest : Bool) (src : String) : IO String := do
+  return if manifest || (← consensusBuild.get) then markConsensus src else src
+
+/-- Load the program rooted at `file` using `text` as its contents (instead of reading `file`
+from disk): the text itself when it uses no package, else the combined source of its build.
+`override` replaces dependency directories (update review). -/
+def loadSourceText (file : String) (text : String)
+    (override : List (String × FilePath) := []) : IO String := do
   let path : FilePath := file
-  let text ← IO.FS.readFile path
-  let h := headerOf text
+  let h ← match headerResult text with
+    | .ok h => pure h
+    | .error e =>
+      refuseTextual path text
+      throw (IO.userError e)
+  let textImportsStd := h.imports.any (·.path.head? == some "std")
   if h.pkg.isNone && h.imports.isEmpty then
     refuseTextual path text
-    return text
+    return ← withConsensus false text
   let dir0 := path.parent.getD "."
   match h.pkg with
   | some (_, name) =>
@@ -445,13 +572,14 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
         | none => pure (dir0, "")
     unless ← (dir / manifestFile).pathExists do
       throw (IO.userError s!"{← display path}: `package {name}` needs a {manifestFile} with `name = \"{name}\"` in {← display dir}")
-    let m ← readManifest dir
+    let m ← readManifest dir textImportsStd
     unless m.name == some name do
       throw (IO.userError s!"{← display path}: the file says `package {name}` but {← display (dir / manifestFile)} is package `{m.name.getD "(none)"}`")
     let t0 ← IO.monoNanosNow
     let pkgs ← collect dir m override
     let t1 ← IO.monoNanosNow
-    let r ← combine path name (m.deps.map (·.name)) "file" pkgs entryMod
+    let r ← combine path name (m.deps.map (·.name)) "file" pkgs entryMod (some text)
+    let r ← withConsensus m.consensus r
     if (← IO.getEnv "CLEVER_LOAD_TIMING") == some "1" then
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
     return r
@@ -460,21 +588,27 @@ def loadSource (file : String) (override : List (String × FilePath) := []) : IO
     let found ← findManifestUp dir
     -- a single file that imports only `std` needs no manifest: the toolchain's `std` is its dependency
     let (mdir, m) ← match found with
-      | some mdir => pure (mdir, ← readManifest mdir)
+      | some mdir => pure (mdir, ← readManifest mdir textImportsStd)
       | none =>
         let std ← Toolchain.stdDir
-        if std.isSome && (headerOf text).imports.any (·.path.head? == some "std") then
-          pure (dir, ← withToolchainStd dir {})
+        if std.isSome && textImportsStd then
+          pure (dir, ← withToolchainStd dir {} true)
         else
           throw (IO.userError s!"{← display path}: `import` needs a {manifestFile} with [deps] in this directory or above")
     let t0 ← IO.monoNanosNow
     let pkgs ← collect mdir m override
     let t1 ← IO.monoNanosNow
     let deps := m.deps.map (·.name) ++ (m.name.map ([·])).getD []
-    let r ← combine path "" deps "file" pkgs
+    let r ← combine path "" deps "file" pkgs "" (some text)
+    let r ← withConsensus m.consensus r
     if (← IO.getEnv "CLEVER_LOAD_TIMING") == some "1" then
       IO.eprintln s!"  [load] collect {(t1 - t0) / 1000000} ms, combine {((← IO.monoNanosNow) - t1) / 1000000} ms"
     return r
+
+/-- Read the program rooted at `file`: the file itself when it uses no package, else the
+combined source of its build. `override` replaces dependency directories (update review). -/
+def loadSource (file : String) (override : List (String × FilePath) := []) : IO String := do
+  loadSourceText file (← IO.FS.readFile file) override
 
 /-- The combined source of a whole package (`clever build`, `clever lock`): every file of
 the package in `dir` is a root. -/
@@ -489,6 +623,7 @@ def loadPackage (dir : FilePath) (override : List (String × FilePath) := []) :
     | throw (IO.userError s!"package `{name}` in {← display dir} has no .clvr file")
   let firstMod := (((pkgs.headD default).mods.find? (·.1 == first)).map (·.2)).getD ""
   let src ← combine first name (m.deps.map (·.name)) "package" pkgs firstMod
+  let src ← withConsensus m.consensus src
   return (src, m, pkgs)
 
 end Clever.Pkg

@@ -239,6 +239,18 @@ def analyse (k : Kernel) (m : Module) : Except String (Std.HashMap Root Nat) := 
   for r in loose do e := e.insert r wide
   pure e
 
+/-- Whether a float operation reads or writes an F64 (SPEC-v3 §5.7: Metal has no `double`). -/
+def usesF64 (fp : FloatPrim) : Bool := match fp.exact with
+  | .add w | .sub w | .mul w | .div w | .sqrt w | .rsqrt w | .fma w | .neg w | .abs w | .cmp _ w
+  | .toBits w | .fromBits w | .relabel w => w == .w64
+  | .fast _ => false
+  | .cvt .. => true
+  | .ofInt _ _ dw => dw == .w64
+  | .toInt _ sw _ | .toIntOk _ sw _ => sw == .w64
+
+/-- The Metal F64 diagnostic (SPEC-v3 §5.7, `err_gpu_f64`). -/
+def f64Msg : String := "F64 is not available in Metal kernels (Apple GPUs have no `double`; SPEC-v3 §5.7)"
+
 /-! ## Printing -/
 
 structure PSt where
@@ -246,6 +258,9 @@ structure PSt where
   insts  : Array (String × List PTy) := #[]
   protos : Array String := #[]
   out    : Array String := #[]
+  /-- Print an F64 operation as a placeholder instead of rejecting it: the frontend's check
+  of a program built for another GPU backend (`Driver.GpuBackend`), whose text is dropped. -/
+  allowF64 : Bool := false
 
 abbrev M := StateT PSt (Except String)
 
@@ -532,15 +547,10 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
     -- CPU targets; F64 is rejected (no `double` on Apple GPUs)
     let err (msg : String) : M Unit :=
       liftM (m := Except String) (profileErr fc.k s!"{msg} (in `{fc.fname}`)")
-    let w64 : Bool := match fp.exact with
-      | .add w | .sub w | .mul w | .div w | .sqrt w | .rsqrt w | .fma w | .neg w | .abs w | .cmp _ w
-      | .toBits w | .fromBits w | .relabel w => w == .w64
-      | .fast _ => false
-      | .cvt .. => true
-      | .ofInt _ _ dw => dw == .w64
-      | .toInt _ sw _ | .toIntOk _ sw _ => sw == .w64
-    if w64 then
-      return ← err "F64 is not available in Metal kernels (Apple GPUs have no `double`; SPEC-v3 §5.7)"
+    if usesF64 fp then
+      if (← get).allowF64 then
+        return ← emit s!"{ind}/* F64 */"
+      return ← err f64Msg
     let a := args.map (opnd fc)
     let f (k : Nat) : String := s!"as_type<float>((uint){a[k]!})"
     let bitsOf (e : String) : String := s!"as_type<uint>({e})"
@@ -614,7 +624,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
     liftM (m := Except String) (profileErr fc.k s!"`Vec` values cannot be used on the GPU (in `{fc.fname}`)")
   | .par .. =>
     liftM (m := Except String) (profileErr fc.k s!"a `par for` cannot run inside a GPU kernel (in `{fc.fname}`)")
-  | .halloc .. | .hfree .. | .hrealloc .. =>
+  | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. =>
     liftM (m := Except String) (profileErr fc.k s!"heap allocation cannot happen inside a GPU kernel (in `{fc.fname}`)")
   | .assume .. => pure ()
   | .call kind dsts callee args => do
@@ -659,6 +669,7 @@ partial def inst (fc : FCtx) (frames : List Frame) (ind : String) : Inst → M U
       emit (ind ++ "} else {")
       insts fc frames (ind ++ "  ") e
     emit s!"{ind}}"
+  | .switch .. => throw "Metal backend: internal error: switch not unswitched"
   | .br l => do emit s!"{ind}{← brCode fc frames l}"
   | .brIf c l => do emit s!"{ind}if ({opnd fc c} != 0) {← brCode fc frames l}"
   | .ret vals => do emit s!"{ind}{← retStmt fc vals}"
@@ -975,16 +986,30 @@ static inline uint clv_f32_sqrt(uint x) {
 
 /-- Print kernel `k` as MSL. `m` is `k.module` after `Optimize` and `Legalize.legalizeWasmC`
 (the entry keeps its name and parameter order). -/
-def emitMSL (k : Kernel) (m : Module) : Except String String := do
+def emitMSL (k : Kernel) (m : Module) (allowF64 : Bool := false)
+    (constants : List String := []) : Except String String := do
   unless m.target == some .wasm do
     throw "Metal backend: the kernel module is not legalized (Legalize.legalizeWasmC)"
+  -- kernels print structured `if`s only: a `switch` becomes its chain of `ite`s
+  let m := Flow.Unswitch.unswitchModule m
   let some entry := m.findFunc? k.entry
     | throw s!"Metal backend: kernel function `{k.entry}` not found"
-  let elems ← analyse k m
-  let traps := trapSet m
   let nc := k.strides.length
   let nb := nc + k.capBufs.length
-  let bufTys : List PTy := (List.range nb).map fun i => ⟨.device, elems.getD (.buf i) 1⟩
+  -- What Metal binds (the frontend also prints kernels of other targets, with `allowF64`): 31
+  -- buffers, of which the captured scalars and the trap flag take two; and 4096 bytes of
+  -- `setBytes`, whose first word is the base index (runtime/clever_metal.m).
+  unless allowF64 do
+    for (n, max, what) in [(nb, 29, "arrays"), (k.caps.length, 511, "64-bit words of captured scalars")] do
+      if n > max then
+        throw (k.pos.errorAt s!"{k.what}: the body uses {n} {what}; a Metal launch takes at most {max}")
+  let elems ← analyse k m
+  let traps := trapSet m
+  -- A captured `@constant` parameter is read through the `constant` address space, and so
+  -- is every helper instance it reaches.
+  let space (i : Nat) : Space :=
+    if i ≥ nc && (k.capNames[i - nc]?.any constants.contains) then .constant else .device
+  let bufTys : List PTy := (List.range nb).map fun i => ⟨space i, elems.getD (.buf i) 1⟩
   unless entry.params.length == 1 + nb + k.caps.length do
     throw s!"Metal backend: kernel `{k.entry}`: unexpected parameter list after legalization"
   let act : M Unit := do
@@ -996,7 +1021,7 @@ def emitMSL (k : Kernel) (m : Module) : Except String String := do
       let (f, ptys) := all[done]!
       printInstance m k elems traps done f ptys
       done := done + 1
-  let ((), st) ← act.run {}
+  let ((), st) ← act.run { allowF64 }
   -- result structs
   let mut structs : List String := []
   for f in m.funcs do
@@ -1065,12 +1090,20 @@ def emitMSL (k : Kernel) (m : Module) : Except String String := do
 /-- The Flow half of the kernel profile for `kernel fun f`, on `m`, the program's
 unoptimized lowering: `f` and everything it calls pass `GpuKernel.checkProfile` (which also
 rejects heap allocation), and no pointer is chosen at run time between two arrays (each
-pointer parameter of `f` is its own root, as a launch's buffers are). -/
-def checkKernelFun (m : Module) (f : Core.Func) : Except String Unit := do
+pointer parameter of `f` is its own root, as a launch's buffers are). With `metal`, no F64
+operation either (SPEC-v3 §5.7: rejected at the declaration, not only at a launch); CUDA has
+`double`, and WGSL rejects F64 with its own message. -/
+def checkKernelFun (m : Module) (f : Core.Func) (metal : Bool := true) : Except String Unit := do
   let who := s!"kernel fun {f.name}"
   let fs := GpuKernel.reachable m [f.name]
   let km : Module := { funcs := fs, imports := [], datas := m.datas, sites := m.sites }
   GpuKernel.checkProfile f.pos km who
+  if metal then
+    for g in km.funcs do
+      if (GpuKernel.flat g.body).any (fun i => match i with
+          | .prim _ (.float fp) _ => usesF64 fp
+          | _ => false) then
+        throw (f.pos.errorAt s!"{who}: {f64Msg} (in `{g.name}`); this is outside the GPU kernel profile (SPEC-v1 §10.5)")
   let some ff := km.findFunc? f.name | return
   let ptrs := ff.params.filter fun id => isPtr ff (.local id)
   let k : Kernel := { name := f.name, entry := f.name, module := km, strides := [],

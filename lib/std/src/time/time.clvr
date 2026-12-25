@@ -116,9 +116,11 @@ data DateTime(
   val nanos: U32
 )
 
-// floor division and remainder by a positive divisor
-private fun fdiv(a: I64, b: I64): I64 = if (a >= 0i64) { a / b } else { -((-a + b - 1i64) / b) }
-private fun fmod(a: I64, b: I64): I64 = a - fdiv(a, b) * b
+// floor division and remainder by a positive divisor, for every `a` (SPEC-v3 §17.6: any I64
+// second count): a negative `a` goes through `-(a + 1)`, which is never out of range, so
+// neither `-a` nor `fdiv(a, b) * b` is computed
+private fun fdiv(a: I64, b: I64): I64 = if (a >= 0i64) { a / b } else { -(-(a + 1i64) / b) - 1i64 }
+private fun fmod(a: I64, b: I64): I64 = if (a >= 0i64) { a % b } else { b - 1i64 - -(a + 1i64) % b }
 
 // days since 1970-01-01 of a civil date (Hinnant's days_from_civil)
 fun daysFromCivil(year: I64, month: U8, day: U8): I64 {
@@ -162,10 +164,14 @@ fun dateTimeOfUnix(secs: I64, nanos: U32): DateTime {
     (sod % 60i64).truncU8(), nanos)
 }
 
-// The seconds since 1970-01-01T00:00:00Z (the nanoseconds are `nanos`).
-fun DateTime.toUnix(this): I64 =
-  daysFromCivil(this.year, this.month, this.day) * 86400i64 + this.hour.toI64() * 3600i64 +
-  this.minute.toI64() * 60i64 + this.second.toI64()
+// The seconds since 1970-01-01T00:00:00Z (the nanoseconds are `nanos`). Before 1970 the day's
+// seconds count from the end of the next day, since near I64 min `days * 86400` alone is out
+// of range while the sum is not.
+fun DateTime.toUnix(this): I64 {
+  val days = daysFromCivil(this.year, this.month, this.day)
+  val sod = this.hour.toI64() * 3600i64 + this.minute.toI64() * 60i64 + this.second.toI64()
+  if (days >= 0i64) { days * 86400i64 + sod } else { (days + 1i64) * 86400i64 + (sod - 86400i64) }
+}
 
 // 0 = Monday .. 6 = Sunday
 fun DateTime.weekday(this): U8 =
@@ -567,16 +573,19 @@ law unix_roundtrip(t: I64): unixRoundTrips(t)
         exact hDiv P a b B k hb hB hs' (fun v h1 h2 _ _ => hk v h1 h2)
       · simp only [hs, Bool.false_eq_true, ite_false, bind_assoc, pure_bind]
         have hs' : a.toInt < 0 := by rw [BitVec.sle_iff_toInt_le, z0] at hs; omega
-        refine hSub P _ _ _ (by omega) (by omega) (fun v1 hv1 => ?_)
-        refine hAdd P _ _ _ (by omega) (by omega) (fun v2 hv2 => ?_)
-        refine hSub P _ _ _ (by omega) (by omega) (fun v3 hv3 => ?_)
-        refine hDiv P _ _ B _ hb hB (by omega) (fun v4 h41 h42 h43 h44 => ?_)
+        -- `-(-(a + 1) / b) - 1`
+        refine hAdd P _ _ _ (by omega) (by omega) (fun v1 hv1 => ?_)
+        refine hSub P _ _ _ (by omega) (by omega) (fun v2 hv2 => ?_)
+        refine hDiv P _ _ B _ hb hB (by omega) (fun v3 h31 h32 h33 h34 => ?_)
+        refine hSub P _ _ _ (by omega) (by omega) (fun v4 hv4 => ?_)
         refine hSub P _ _ _ (by omega) (by omega) (fun v5 hv5 => ?_)
-        rw [z0] at hv1 hv5
-        rw [z1] at hv3
+        rw [z0] at hv2 hv4
+        rw [z1] at hv1 hv5
+        have e : B * v5.toInt = -(B * v3.toInt) - B := by
+          rw [show v5.toInt = -v3.toInt - 1 by omega, Int.mul_sub, Int.mul_neg, Int.mul_one]
         apply hk
-        · rw [show v5.toInt = -v4.toInt by omega, Int.mul_neg]; omega
-        · rw [show v5.toInt = -v4.toInt by omega, Int.mul_neg]; omega
+        · rw [e]; omega
+        · rw [e]; omega
     -- `fmod(a, b)` for b > 0: a minus b times the floor quotient
     have hFmod : ∀ {α : Type} (P : α → Prop) (a b : BitVec 64) (B : Int) (k : BitVec 64 → Except Trap α),
         b.toInt = B → 0 < B → B < 1099511627776 → -4611686018427387904 < a.toInt → a.toInt < 4611686018427387904 →
@@ -585,12 +594,23 @@ law unix_roundtrip(t: I64): unixRoundTrips(t)
         ∃ x, (fmod a b >>= k) = .ok x ∧ P x := by
       intro α P a b B k hb hB hB2 ha1 ha2 hk
       delta fmod
-      simp only [bind_assoc]
-      refine hFdiv P a b B _ hb hB hB2 ha1 ha2 (fun q hq1 hq2 => ?_)
-      -- the product q * B is at most |a| + B in size
-      refine hMul P q b B _ hb (by omega) (by omega) (fun m hm => ?_)
-      refine hSub P a m _ (by omega) (by omega) (fun v hv => ?_)
-      exact hk v q.toInt hq1 hq2 (by rw [hv, hm])
+      dsimp only
+      by_cases hs : (0#64).sle a = true
+      · simp only [hs, ite_true, bind_assoc, pure_bind]
+        have hs' : 0 ≤ a.toInt := by rw [BitVec.sle_iff_toInt_le, z0] at hs; exact hs
+        exact hRemN P a b B k hb hB hs' hk
+      · simp only [hs, Bool.false_eq_true, ite_false, bind_assoc, pure_bind]
+        have hs' : a.toInt < 0 := by rw [BitVec.sle_iff_toInt_le, z0] at hs; omega
+        -- `b - 1 - -(a + 1) % b`: the remainder is `-(a + 1) - B * q`, the floor quotient `-q - 1`
+        refine hSub P _ _ _ (by omega) (by omega) (fun w hw => ?_)
+        refine hAdd P _ _ _ (by omega) (by omega) (fun v1 hv1 => ?_)
+        refine hSub P _ _ _ (by omega) (by omega) (fun v2 hv2 => ?_)
+        refine hRemN P _ _ B _ hb hB (by omega) (fun r q hq1 hq2 hr => ?_)
+        refine hSub P _ _ _ (by omega) (by omega) (fun v hv => ?_)
+        rw [z0] at hv2
+        rw [z1] at hw hv1
+        have e : B * (-q - 1) = -(B * q) - B := by rw [Int.mul_sub, Int.mul_neg, Int.mul_one]
+        exact hk v (-q - 1) (by rw [e]; omega) (by rw [e]; omega) (by rw [e]; omega)
     -- January and February count in the previous year: `if (month <= 2) year - 1 else year`
     have hPrev : ∀ {α : Type} (P : α → Prop) (c : Bool) (yv : BitVec 64) (F : BitVec 64 → Except Trap α),
         -1099511627776 < yv.toInt → yv.toInt < 1099511627776 →
@@ -958,33 +978,49 @@ law unix_roundtrip(t: I64): unixRoundTrips(t)
       clear f1 f2 f6 f7 hm1 hm2 hcal hmon ia3x hjf invB dayB eraB monthB
       omega
     clear f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14
-    -- the seconds: z0 days, then hours, minutes and seconds
-    refine hMul _ w _ 86400 _ rfl (by omega) (by omega) (fun t1 ht1 => ?_)
+    -- the seconds of the day: hours, minutes and seconds
     refine hMul _ hh _ 3600 _ rfl (by omega) (by omega) (fun t2 ht2 => ?_)
-    refine hAdd _ t1 t2 _ (by omega) (by omega) (fun t3 ht3 => ?_)
     refine hMul _ mi _ 60 _ rfl (by omega) (by omega) (fun t4 ht4 => ?_)
-    refine hAdd _ t3 t4 _ (by omega) (by omega) (fun t5 ht5 => ?_)
-    refine hAdd _ t5 se _ (by omega) (by omega) (fun tot htot => ?_)
-    have htot' : tot = s := BitVec.toInt_inj.mp (by obtain ⟨_, -, -, g⟩ := Bz0; omega)
-    subst htot'
-    -- the checks: month in 1..12, day at least 1, day at most the length of the month
-    have hM1 : decide (({ toBitVec := BitVec.setWidth 8 m } : UInt8) ≥ 1) = true :=
-      decide_eq_true ((hGe8 m 1 (by omega) (by omega)).mpr (by show (1 : Int) ≤ m.toInt; omega))
-    have hM12 : decide (({ toBitVec := BitVec.setWidth 8 m } : UInt8) ≤ 12) = true :=
-      decide_eq_true ((hLe8 m 12 (by omega) (by omega)).mpr (by show m.toInt ≤ (12 : Int); omega))
-    have hD1 : decide (({ toBitVec := BitVec.setWidth 8 dd } : UInt8) ≥ 1) = true :=
-      decide_eq_true ((hGe8 dd 1 (by omega) (by omega)).mpr (by show (1 : Int) ≤ dd.toInt; omega))
-    simp only [beq_self_eq_true, hM1, hM12, hD1, ite_true, ↓reduceIte]
-    refine hDIM _ y m _ (by omega) (by omega) (by omega) (by omega) (fun dim g1 g2 g3 g4 => ?_)
-    refine ⟨_, rfl, decide_eq_true ((hLe8 dd dim (by omega) (by omega)).mpr ?_)⟩
-    obtain ⟨_, hdd, -⟩ := Bmon
-    obtain ⟨_, k3, k4⟩ := Bb100
-    have hm := hmon
-    rw [← hdd] at hm
-    obtain ⟨-, -, -, hd31, hd30, hd29⟩ := hm
-    exact dayB m.toInt mp.toInt dd.toInt doy.toInt yoe.toInt b4.toInt b100.toInt era.toInt y.toInt dim.toNat
-      imp.1 imp.2 hm1 hm2 (fun h => by rw [hy, hx11, he2, hjf, if_pos h]) hd31 hd30 hd29 hcal.2.2.2.2 k3 k4
-      g1 g2 g3 g4
+    refine hAdd _ t2 t4 _ (by omega) (by omega) (fun t3 ht3 => ?_)
+    refine hAdd _ t3 se _ (by omega) (by omega) (fun sd hsd => ?_)
+    -- then z0 days: `days * 86400 + sod` from 1970 on, `(days + 1) * 86400 + (sod - 86400)`
+    -- before; either way the total is s
+    have hc : (0#64).sle w = true ∨ (0#64).sle w = false := by cases (0#64).sle w <;> simp
+    rcases hc with hsg | hsg
+    focus
+      simp only [hsg, ite_true, bind_assoc, pure_bind]
+      refine hMul _ w _ 86400 _ rfl (by omega) (by omega) (fun t1 ht1 => ?_)
+      refine hAdd _ t1 sd _ (by omega) (by omega) (fun tot htot => ?_)
+      have htot' : tot = s := BitVec.toInt_inj.mp (by obtain ⟨_, -, -, g⟩ := Bz0; omega)
+      subst htot'
+    rotate_left
+    focus
+      simp only [hsg, Bool.false_eq_true, ite_false, bind_assoc, pure_bind]
+      refine hAdd _ w _ _ (by omega) (by omega) (fun t7 ht7 => ?_)
+      refine hMul _ t7 _ 86400 _ rfl (by omega) (by omega) (fun t8 ht8 => ?_)
+      refine hSub _ sd _ _ (by omega) (by omega) (fun t9 ht9 => ?_)
+      refine hAdd _ t8 t9 _ (by omega) (by omega) (fun tot htot => ?_)
+      have htot' : tot = s := BitVec.toInt_inj.mp (by obtain ⟨_, -, -, g⟩ := Bz0; omega)
+      subst htot'
+    all_goals
+      -- the checks: month in 1..12, day at least 1, day at most the length of the month
+      have hM1 : decide (({ toBitVec := BitVec.setWidth 8 m } : UInt8) ≥ 1) = true :=
+        decide_eq_true ((hGe8 m 1 (by omega) (by omega)).mpr (by show (1 : Int) ≤ m.toInt; omega))
+      have hM12 : decide (({ toBitVec := BitVec.setWidth 8 m } : UInt8) ≤ 12) = true :=
+        decide_eq_true ((hLe8 m 12 (by omega) (by omega)).mpr (by show m.toInt ≤ (12 : Int); omega))
+      have hD1 : decide (({ toBitVec := BitVec.setWidth 8 dd } : UInt8) ≥ 1) = true :=
+        decide_eq_true ((hGe8 dd 1 (by omega) (by omega)).mpr (by show (1 : Int) ≤ dd.toInt; omega))
+      simp only [beq_self_eq_true, hM1, hM12, hD1, ite_true, ↓reduceIte]
+      refine hDIM _ y m _ (by omega) (by omega) (by omega) (by omega) (fun dim g1 g2 g3 g4 => ?_)
+      refine ⟨_, rfl, decide_eq_true ((hLe8 dd dim (by omega) (by omega)).mpr ?_)⟩
+      obtain ⟨_, hdd, -⟩ := Bmon
+      obtain ⟨_, k3, k4⟩ := Bb100
+      have hm := hmon
+      rw [← hdd] at hm
+      obtain ⟨-, -, -, hd31, hd30, hd29⟩ := hm
+      exact dayB m.toInt mp.toInt dd.toInt doy.toInt yoe.toInt b4.toInt b100.toInt era.toInt y.toInt dim.toNat
+        imp.1 imp.2 hm1 hm2 (fun h => by rw [hy, hx11, he2, hjf, if_pos h]) hd31 hd30 hd29 hcal.2.2.2.2 k3 k4
+        g1 g2 g3 g4
 law iso_roundtrip(t: I64, n: U32): isoRoundTrips(t, n)
 
 // seconds -> calendar -> seconds is the identity (for |t| below 2^40 s, 35 000 years)

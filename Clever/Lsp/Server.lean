@@ -1,4 +1,4 @@
-import Lean.Data.Json
+import Clever.Util.Json
 import Std.Data.HashMap
 import Clever.Driver
 import Clever.Core.Effects
@@ -52,39 +52,65 @@ Owner: `script`.
 
 namespace Clever.Lsp
 
-open Lean
+open Clever.Util
 
 /-! ## Framing -/
 
-/-- Read exactly `n` bytes (fewer at end of input). -/
+/-- Read exactly `n` bytes (fewer at end of input), at most 1 MiB at a time: `n` is what a header
+says, and nothing is allocated for bytes that have not come. -/
 partial def readExact (h : IO.FS.Stream) (n : Nat) (acc : ByteArray := .empty) : IO ByteArray := do
   if acc.size ≥ n then return acc
-  let chunk ← h.read (USize.ofNat (n - acc.size))
+  let chunk ← h.read (USize.ofNat (min (n - acc.size) 1048576))
   if chunk.isEmpty then return acc
   readExact h n (acc ++ chunk)
 
 def trimCrLf (s : String) : String :=
   String.ofList (s.toList.reverse.dropWhile (fun c => c == '\n' || c == '\r')).reverse
 
-/-- One message, or `none` at end of input. -/
-partial def readMessage (h : IO.FS.Stream) : IO (Option Json) := do
+/-- What reading one message gives. -/
+inductive Incoming where
+  | message (j : Json)
+  /-- Something that is not a message; the input after it can still be read. -/
+  | malformed (why : String)
+  /-- End of input. -/
+  | eof
+
+/-- A header line as its name, in lower case (names are compared without case, as HTTP's), and
+its value; `none` when it is not one. -/
+def headerField? (l : String) : Option (String × String) :=
+  match l.splitOn ":" with
+  | n :: v :: vs => some (n.trimAscii.toString.toLower, (":".intercalate (v :: vs)).trimAscii.toString)
+  | _ => none
+
+/-- The next message. A header without a usable `Content-Length`, a body that is not UTF-8 or
+not JSON, and a header line that is not UTF-8 are `malformed`: only the end of the input ends
+the session. -/
+partial def readMessage (h : IO.FS.Stream) : IO Incoming := do
   let mut len : Option Nat := none
+  let mut lines := 0
+  let mut bad : Option String := none
   repeat
-    let line ← h.getLine
-    if line.isEmpty then return none
+    let line? ← try some <$> h.getLine catch _ => pure none
+    let some line := line? | bad := some "a header line is not UTF-8"; lines := lines + 1; continue
+    if line.isEmpty then return .eof
     let l := trimCrLf line
-    if l.isEmpty then break
-    let pre := "Content-Length:"
-    if l.startsWith pre then
-      len := (String.ofList ((l.toList.drop pre.length).filter (· != ' '))).toNat?
-  let some n := len | return none
+    if l.isEmpty then
+      -- (blank lines before a header are skipped)
+      if lines == 0 then continue else break
+    lines := lines + 1
+    if let some ("content-length", v) := headerField? l then
+      match v.toNat? with
+      | some n => len := some n
+      | none => bad := some s!"Content-Length is not a number: {v.take 40}"
+  let some n := len | return .malformed (bad.getD "a header without Content-Length")
   let bytes ← readExact h n
+  if bytes.size < n then return .eof
   match String.fromUTF8? bytes with
-  | none => return none
+  | none => return .malformed "the body is not UTF-8"
   | some s =>
     match Json.parse s with
-    | .ok j => return some j
-    | .error _ => return some Json.null
+    | .ok j => return .message j
+    | .error e => return .malformed s!"the body is not JSON: {e}"
 
 def writeMessage (h : IO.FS.Stream) (j : Json) : IO Unit := do
   let b := j.compress.toUTF8
@@ -192,24 +218,74 @@ structure Analysis where
   /-- The last version of this document that elaborated (this one, when it does). -/
   good : Option Good := none
 
-def pathOfUri (uri : String) : String :=
-  let s := if uri.startsWith "file://" then String.ofList (uri.toList.drop 7) else uri
-  -- minimal percent-decoding (spaces)
-  s.replace "%20" " "
+private def hexDigit? (c : Char) : Option UInt8 :=
+  if '0' ≤ c && c ≤ '9' then some (UInt8.ofNat (c.toNat - '0'.toNat))
+  else if 'a' ≤ c && c ≤ 'f' then some (UInt8.ofNat (10 + c.toNat - 'a'.toNat))
+  else if 'A' ≤ c && c ≤ 'F' then some (UInt8.ofNat (10 + c.toNat - 'A'.toNat))
+  else none
 
-def uriOfPath (p : String) : String := "file://" ++ p.replace " " "%20"
+/-- RFC 3986 percent-decoding into UTF-8. -/
+private def percentDecode (s : String) : String := Id.run do
+  let cs := s.toList.toArray
+  let mut bytes : ByteArray := .empty
+  let mut i := 0
+  while i < cs.size do
+    if cs[i]! == '%' && i + 2 < cs.size then
+      match hexDigit? cs[i + 1]!, hexDigit? cs[i + 2]! with
+      | some hi, some lo =>
+        bytes := bytes.push ((hi <<< 4) ||| lo)
+        i := i + 3
+        continue
+      | _, _ => pure ()
+    bytes := bytes ++ (String.singleton cs[i]!).toUTF8
+    i := i + 1
+  return (String.fromUTF8? bytes).getD s
+
+private def hexChar (n : Nat) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('A'.toNat + (n - 10))
+
+/-- RFC 3986 percent-encoding of a POSIX file path so round-trips with `percentDecode` preserve
+special characters such as `#`, `?`, `%`, spaces, and UTF-8 bytes. -/
+private def percentEncodePath (p : String) : String := Id.run do
+  let bytes := p.toUTF8
+  let mut out : Array Char := #[]
+  for i in [:bytes.size] do
+    let b := bytes.get! i
+    let c := b.toNat
+    let unreserved :=
+      (c ≥ 'A'.toNat && c ≤ 'Z'.toNat) || (c ≥ 'a'.toNat && c ≤ 'z'.toNat) ||
+      (c ≥ '0'.toNat && c ≤ '9'.toNat) || c == '-'.toNat || c == '.'.toNat ||
+      c == '_'.toNat || c == '~'.toNat || c == '/'.toNat
+    if unreserved then
+      out := out.push (Char.ofNat c)
+    else
+      out := out.push '%'
+      out := out.push (hexChar (c / 16))
+      out := out.push (hexChar (c % 16))
+  return String.ofList out.toList
+
+def pathOfUri (uri : String) : String :=
+  let s :=
+    if uri.startsWith "file://localhost/" then String.ofList (uri.toList.drop 16)
+    else if uri.startsWith "file://" then String.ofList (uri.toList.drop 7)
+    else uri
+  percentDecode s
+
+def uriOfPath (p : String) : String := "file://" ++ percentEncodePath p
 
 /-- The text the compiler sees for a document: the editor's text, or, for a file of a
-package build (SPEC-v3 §8.1), the combined source of its build with the editor's text in
-place of the file's (the entry file comes first in a combined source, `Pkg.Load.combine`),
-and the line ranges of the build's other files. -/
-def expand (path text : String) : IO (String × List (Nat × String)) := do
-  let disk ← try IO.FS.readFile path catch _ => pure text
-  let combined ← try Driver.loadSource path catch _ => pure disk
-  if !Pkg.isCombined combined || !combined.startsWith disk then return (text, [])
-  let full := text ++ String.ofList (combined.toList.drop disk.length)
-  let (segs, _) := Pkg.segments full
-  return (full, segs.filterMap fun s => if s.isEntry then none else some (s.start, s.path))
+package build (SPEC-v3 §8.1), the combined source of its build with the editor's live buffer
+in place of the file's bytes on disk (`Pkg.loadSourceText`), and the line ranges of the
+build's other files. If package loading fails (e.g. a missing dependency in the store or a
+bad `clever.toml`), returns that error instead of falling back to uncombined parsing. -/
+def expand (path text : String) : IO (Except String (String × List (Nat × String))) := do
+  try
+    let full ← Driver.loadSourceText path text
+    if !Pkg.isCombined full then return .ok (full, [])
+    let (segs, _) := Pkg.segments full
+    return .ok (full, segs.filterMap fun s => if s.isEntry then none else some (s.start, s.path))
+  catch e =>
+    return .error (toString e)
 
 def analyze (path text : String) (prev : Option Good := none) : IO Analysis := do
   -- a script (SPEC-v3 §7.1): elaborated as `clever script` does, top-level statements in
@@ -226,18 +302,21 @@ def analyze (path text : String) (prev : Option Good := none) : IO Analysis := d
                ast := some a, path, good }
     | .error e =>
       return { text, full := text, mainLines, error := some e, toks, ast, path, good := prev }
-  let (full, regions) ← expand path text
   let mainLines := (text.splitOn "\n").length
   let toks := (Syntax.Lexer.tokenize (Fmt.hideImports text)).toOption.getD #[]
-  let ast := (Driver.parse full).toOption
-  match Driver.frontendWith full true with
-  | .ok (core, ix) =>
-    let good := match ast with
-      | some a => some { text, core, index := ix, ast := a, mainLines : Good }
-      | none => prev
-    return { text, full, regions, mainLines, core := some core, index := ix, toks, ast, path, good }
+  match ← expand path text with
   | .error e =>
-    return { text, full, regions, mainLines, error := some e, toks, ast, path, good := prev }
+    return { text, full := text, mainLines, error := some e, toks, ast := none, path, good := prev }
+  | .ok (full, regions) =>
+    let ast := (Driver.parse full).toOption
+    match Driver.frontendWith full true with
+    | .ok (core, ix) =>
+      let good := match ast with
+        | some a => some { text, core, index := ix, ast := a, mainLines : Good }
+        | none => prev
+      return { text, full, regions, mainLines, core := some core, index := ix, toks, ast, path, good }
+    | .error e =>
+      return { text, full, regions, mainLines, error := some e, toks, ast, path, good := prev }
 
 /-- Split `"L:C: msg"` into a position and the message. -/
 def splitError (e : String) : Option Pos × String :=
@@ -1106,7 +1185,13 @@ def capabilities : Json :=
     ("serverInfo", Json.mkObj [("name", "clever"), ("version", "0.3")])]
 
 partial def loop (inp out : IO.FS.Stream) (st : State) : IO UInt32 := do
-  let some msg ← readMessage inp | return (if st.shutdown then 0 else 1)
+  let msg ← match ← readMessage inp with
+    | .eof => return (if st.shutdown then 0 else 1)
+    | .malformed why =>
+      -- ParseError (JSON-RPC 2.0): the id of what could not be read is null
+      respondError out Json.null (-32700) s!"parse error: {why}"
+      return ← loop inp out st
+    | .message j => pure j
   let meth := (getStr msg ["method"]).getD ""
   let id := (msg.getObjVal? "id").toOption
   let params := (msg.getObjVal? "params").toOption.getD Json.null

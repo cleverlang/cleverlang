@@ -1039,38 +1039,52 @@ theorem unT_spec {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {k : Nat} {fw tw
     rw [hs2] at h
     have hun : UnOk E st.store.nodes (Node.un k fw tw a) := hav
     split at h
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 1 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav h4
+    · next hpin =>
+      have hlo : val E st.store.nodes a = ra.lo := by
+        have hEq : ra.lo = ra.hi := by
+          simp only [Bool.and_eq_true, beq_iff_eq] at hpin; exact hpin.1
+        have := hra; unfold Rng.Mem at this; omega
+      ok_step h as i st3 h3
       rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
       simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
       rw [hst]
-      exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat] using hra⟩
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      have htm := trunc_mem tw hsr
-      have htr := trunc_mem tw hra
-      obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 2 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
-        hav h4
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]
-      exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat, FlowSem.truncNat] using htr⟩
-    · next hk1 hk2 =>
-      ok_step h as t' st3 h3
-      have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
-      obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un k fw tw a) hinv
-        (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun h3
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]
-      exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, full_mem hlt⟩
+      obtain ⟨i1, i2, i3, i4, i5, i6, -⟩ := mkImm_spec hinv h3
+      rw [hlo]
+      rcases k with _ | _ | _ | k <;> simp only at i4 ⊢ <;>
+        exact ⟨⟨i1, i2, i3, i4, i5, i6⟩, Rng.mem_exact_iff.mpr rfl⟩
+    · split at h
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 1 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]
+        exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat] using hra⟩
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        have htm := trunc_mem tw hsr
+        have htr := trunc_mem tw hra
+        obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un 2 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
+          hav h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]
+        exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, by simpa [FlowSem.unNat, FlowSem.truncNat] using htr⟩
+      · next hk1 hk2 =>
+        ok_step h as t' st3 h3
+        have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
+        obtain ⟨m1, m2, m3, m4, m5, m6, -⟩ := mk_spec (n := .un k fw tw a) hinv
+          (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun h3
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]
+        exact ⟨⟨m1, m2, m1.lt m3, m4, m5, m6⟩, full_mem hlt⟩
 
 /-! ## Types of the run's values -/
 
@@ -1455,6 +1469,10 @@ theorem scalar_not_ite {i : Inst} (h : ScalarInst i) {c : Operand} {t e : List I
     i ≠ .ite c t e := by
   rintro rfl; exact absurd h (by simp [ScalarInst])
 
+theorem scalar_not_switch {i : Inst} (h : ScalarInst i) {c : Operand} {w : W}
+    {ar : List (List Nat × List Inst)} {d : List Inst} : i ≠ .switch c w ar d := by
+  rintro rfl; exact absurd h (by simp [ScalarInst])
+
 theorem scalar_not_brIf {i : Inst} (h : ScalarInst i) {c : Operand} {l : String} :
     i ≠ .brIf c l := by
   rintro rfl; exact absurd h (by simp [ScalarInst])
@@ -1502,6 +1520,7 @@ theorem advanceF_spec {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resu
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           have hinv1 : Inv E st1.store := by rw [hs1]; exact hinv
@@ -1843,7 +1862,7 @@ theorem allTy_mem {tm : Std.HashMap LocalId VTy} {res : List VTy} :
 optimized form of `f` (no inlining log), both well typed and made of scalar operations,
 `ret` and `trap`, then `g` refines `f` in `FlowSem`: whenever `f` returns or traps on some
 arguments, `g` returns the same values or traps for the same reason. -/
-theorem checkFunc_sound_straight (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_straight (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hfx : ∀ i ∈ f.body, StraightInst i) (hfy : ∀ i ∈ g.body, StraightInst i)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines f g := by
@@ -2464,9 +2483,9 @@ theorem binT_ip {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {op : BinOp} {w :
 theorem unT_ip {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {k : Nat} {fw tw : W}
     {a t : Nat} {r : Rng} (hinv : Inv E st.store)
     (ha : a < st.store.nodes.size) (hav : val E st.store.nodes a < fw.modulus)
+    (hz : k = 1 → fw.bits ≤ tw.bits)
     (h : Ok (unT s k fw tw a) cfg st (t, r) st') :
-    Grown E st st' ∧ t < st'.store.nodes.size ∧
-      val E st'.store.nodes t = FlowSem.unNat k fw tw (val E st.store.nodes a) := by
+    Grown E st st' ∧ t < st'.store.nodes.size ∧ val E st'.store.nodes t < tw.modulus := by
   unfold unT at h
   ok_step h as oa st1 h1
   obtain ⟨hs1, hoa⟩ := immOf_spec hinv ha h1
@@ -2479,40 +2498,60 @@ theorem unT_ip {E : Env} {cfg : Cfg} {st st' : St} {s : Side} {k : Nat} {fw tw :
     simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
     rw [hst]
     obtain ⟨g, l, e⟩ := mkImm_grown hinv h2
-    rw [hn]
-    rcases k with _ | _ | _ | k <;> simp only at e ⊢ <;> exact ⟨g, l, e⟩
+    refine ⟨g, l, ?_⟩
+    rw [e]
+    by_cases hk : k = 1
+    · subst hk; simp only; rw [← hn]; exact Nat.lt_of_lt_of_le hav (modulus_le (hz rfl))
+    · have := unNat_lt k fw tw n hk
+      rcases k with _ | _ | _ | k <;> simpa [FlowSem.unNat, FlowSem.truncNat, truncNat] using this
   · ok_step h as ra st2 h2
     rw [RO.rangeOf s a cfg st ra st2 h2] at h
     have hun : UnOk E st.store.nodes (Node.un k fw tw a) := hav
     split at h
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 1 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav (by simp) h4
+    · next hpin =>
+      ok_step h as i st3 h3
       rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
       simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]; exact ⟨g, g.inv.lt m3, m4⟩
-    · ok_step h as sr st3 h3
-      obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
-      rw [hs3] at h
-      ok_step h as t' st4 h4
-      have htm := trunc_mem tw hsr
-      obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 2 fw tw a) hinv
-        (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
-        hav (by simp) h4
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]; exact ⟨g, g.inv.lt m3, m4⟩
-    · next hk1 hk2 =>
-      ok_step h as t' st3 h3
-      have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
-      obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un k fw tw a) hinv
-        (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun (by simp) h3
-      rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
-      simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
-      rw [hst]; exact ⟨g, g.inv.lt m3, m4⟩
+      rw [hst]
+      obtain ⟨g, l, e⟩ := mkImm_grown hinv h3
+      refine ⟨g, l, ?_⟩
+      rw [e]
+      by_cases hk : k = 1
+      · subst hk
+        simp only [Bool.and_eq_true, bne_self_eq_false, Bool.false_or, decide_eq_true_eq] at hpin
+        exact hpin.2
+      · have := unNat_lt k fw tw ra.lo hk
+        rcases k with _ | _ | _ | k <;> simpa [FlowSem.unNat, FlowSem.truncNat, truncNat] using this
+    · split at h
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 1 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat] using hsr) hav (by simp) h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]; exact ⟨g, g.inv.lt m3, by
+          rw [m4]; exact Nat.lt_of_lt_of_le hav (modulus_le (hz rfl))⟩
+      · ok_step h as sr st3 h3
+        obtain ⟨hs3, hsr⟩ := srngOf_spec hinv ha h3
+        rw [hs3] at h
+        ok_step h as t' st4 h4
+        have htm := trunc_mem tw hsr
+        obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un 2 fw tw a) hinv
+          (by simp [Node.args, ha]) (by simpa [nodeVal, FlowSem.unNat, FlowSem.truncNat] using htm)
+          hav (by simp) h4
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]; exact ⟨g, g.inv.lt m3, by rw [m4]; exact unNat_lt 2 fw tw _ (by decide)⟩
+      · next hk1 hk2 =>
+        ok_step h as t' st3 h3
+        have hlt := unNat_lt k fw tw (val E st.store.nodes a) hk1
+        obtain ⟨g, m3, m4, -⟩ := mk_grown (n := .un k fw tw a) hinv
+          (by simp [Node.args, ha]) (by simp only [nodeVal]; exact full_mem hlt) hun (by simp) h3
+        rw [ok_pure] at h; obtain ⟨heq, hst⟩ := h
+        simp only [Prod.mk.injEq] at heq; obtain ⟨rfl, rfl⟩ := heq
+        rw [hst]; exact ⟨g, g.inv.lt m3, by rw [m4]; exact hlt⟩
 
 /-- The types of a side without a run: each local it binds holds a term whose value is of the
 local's type. (On a path the run takes this follows from `SideRel` and `TyEnv`.) -/
@@ -2647,12 +2686,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t, r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (by simp) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact unNat_lt 0 w w _ (by decide)
+    rw [htd]; exact v2
   | zext d f t a =>
     obtain ⟨hta, htd, hle⟩ := hit
     simp only at h
@@ -2660,12 +2699,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t', r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (fun _ => hle) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact Nat.lt_of_lt_of_le v1 (modulus_le hle)
+    rw [htd]; exact v2
   | trunc d f t a =>
     obtain ⟨hta, htd⟩ := hit
     simp only at h
@@ -2673,12 +2712,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t', r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (by simp) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact unNat_lt 2 f t _ (by decide)
+    rw [htd]; exact v2
   | sext d f t a =>
     obtain ⟨hta, htd⟩ := hit
     simp only at h
@@ -2686,12 +2725,12 @@ theorem exec1_ip {E : Env} {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side}
     obtain ⟨g1, l1, v1⟩ := use_ip hinv hs hta h1
     ok_step h as p st2 h2
     obtain ⟨t', r⟩ := p
-    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 h2
+    obtain ⟨g2, l2, v2⟩ := unT_ip g1.inv l1 v1 (by simp) h2
     simp only at h
     ok_step h as s1 st3 h3
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
     refine stepped_ip hs (g1.trans g2) l2 ?_ h3
-    rw [htd, v2]; exact unNat_lt 3 f t _ (by decide)
+    rw [htd]; exact v2
   | mov d a =>
     obtain ⟨ty, hta, htd⟩ := hit
     simp only at h
@@ -3368,6 +3407,11 @@ theorem note_spec {cfg : Cfg} {st st' : St} {msg : String} {u : Unit} (h : Ok (n
     st'.store = st.store ∧ st'.next = st.next ∧ st'.exits = st.exits := by
   unfold note at h; rw [ok_modify] at h; subst h; exact ⟨rfl, rfl, rfl⟩
 
+theorem noteRemoved_spec {cfg : Cfg} {st st' : St} {k : Nat} {s : Side} {c : Nat} {shown : String}
+    {u : Unit} (h : Ok (noteRemoved k s c shown) cfg st u st') :
+    st'.store = st.store ∧ st'.next = st.next ∧ st'.exits = st.exits := by
+  unfold noteRemoved at h; rw [ok_modify] at h; subst h; exact ⟨rfl, rfl, rfl⟩
+
 /-- One instruction changes only the local it writes, never the side's buffers or memory. -/
 theorem exec1_frame {cfg : Cfg} {st st' : St} {side : Nat} {s s' : Side} {i : Inst}
     (hsc : ScalarInst i) (h : Ok (exec1 side i s) cfg st s' st') :
@@ -3552,6 +3596,7 @@ theorem advanceF_br {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {result
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           have hinv1 : Inv E st1.store := by rw [hs1]; exact hinv
@@ -3721,6 +3766,7 @@ theorem advanceF_ip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {result
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           obtain ⟨g2, hs2, hr2⟩ := exec1_ip hsc g0.inv hs0 hti h2
@@ -3954,6 +4000,53 @@ theorem SideOk.prefix {E : Env} {tm : Std.HashMap LocalId VTy} {S S' : Store} {w
     (h : SideOk E tm S w s) (hp : Prefix S.nodes S'.nodes) : SideOk E tm S' w s :=
   ⟨h.1.prefix hp, h.2.1, h.2.2⟩
 
+theorem mem_dedup_aux (xs : List Nat) :
+    ∀ (seen : Std.HashSet Nat) (out : Array Nat),
+      (∀ y, seen.contains y = true ↔ y ∈ out.toList) →
+      ∀ y, y ∈ (xs.foldl (fun (seen, out) x => if seen.contains x then (seen, out) else (seen.insert x, out.push x))
+        (seen, out)).2.toList ↔ y ∈ out.toList ∨ y ∈ xs := by
+  induction xs with
+  | nil => intro seen out _ y; simp
+  | cons x xs ih =>
+    intro seen out hso y
+    simp only [List.foldl_cons]
+    by_cases hx : seen.contains x = true
+    · simp only [hx, ↓reduceIte]
+      rw [ih seen out hso y]
+      have hxm : x ∈ out.toList := (hso x).mp hx
+      constructor
+      · rintro (h | h)
+        · exact Or.inl h
+        · exact Or.inr (List.mem_cons_of_mem x h)
+      · rintro (h | h)
+        · exact Or.inl h
+        · rcases List.mem_cons.mp h with rfl | h'
+          · exact Or.inl hxm
+          · exact Or.inr h'
+    · simp only [hx, Bool.false_eq_true, ↓reduceIte]
+      have hso' : ∀ z, (seen.insert x).contains z = true ↔ z ∈ (out.push x).toList := by
+        intro z
+        rw [Std.HashSet.contains_insert, Bool.or_eq_true, beq_iff_eq, hso z, Array.toList_push, List.mem_append, List.mem_singleton]
+        constructor
+        · rintro (rfl | h); exact Or.inr rfl; exact Or.inl h
+        · rintro (h | rfl); exact Or.inr h; exact Or.inl rfl
+      rw [ih (seen.insert x) (out.push x) hso' y, Array.toList_push, List.mem_append, List.mem_singleton]
+      simp only [List.mem_cons]
+      constructor
+      · rintro ((h | rfl) | h)
+        · exact Or.inl h
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inr (Or.inr h)
+      · rintro (h | (rfl | h))
+        · exact Or.inl (Or.inl h)
+        · exact Or.inl (Or.inr rfl)
+        · exact Or.inr h
+
+theorem mem_dedup (xs : List Nat) (y : Nat) : y ∈ dedup xs ↔ y ∈ xs := by
+  unfold dedup
+  rw [mem_dedup_aux xs {} #[] (by intro z; simp) y]
+  simp
+
 /-- `joinPaths` on the paths of a branch, without a run (the paths agree on what they do not
 write). -/
 theorem joinPaths_ip {E : Env} {cfg : Cfg} {st st' : St} {pre : Side × Side}
@@ -4034,6 +4127,47 @@ theorem advance_ip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {results
   ok_step h as c st1 h1
   rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
   exact advanceF_ip hlin _ hbr hty hinv hs h
+
+theorem joinPathsLazy_ip {E : Env} {cfg : Cfg} {st st' : St} {pre : Side × Side}
+    {paths : List (Side × Side)} {bIn bOut : List Inst} {r : Option (Side × Side)}
+    {tm0 tm1 : Std.HashMap LocalId VTy} {w : Nat}
+    (htm0 : cfg.ty[0]! = tm0) (htm1 : cfg.ty[1]! = tm1)
+    (hinv : Inv E st.store) (hfr : Fresh st.store st.next)
+    (hok : ∀ p ∈ paths, SideOk E tm0 st.store w p.1 ∧ SideOk E tm1 st.store w p.2)
+    (hun0 : ∀ x, x ∉ writesOf bIn → ∀ p ∈ paths, ∀ q ∈ paths, p.1.vals[x]? = q.1.vals[x]?)
+    (hun1 : ∀ x, x ∉ writesOf bOut → ∀ p ∈ paths, ∀ q ∈ paths, p.2.vals[x]? = q.2.vals[x]?)
+    (h : Ok (joinPathsLazy pre paths bIn bOut) cfg st r st') :
+    Grown E st st' ∧ Fresh st'.store st'.next ∧ ∀ a b, r = some (a, b) →
+      SideOk E tm0 st'.store w a ∧ SideOk E tm1 st'.store w b ∧
+      (∀ x, x ∉ writesOf bIn → ∀ p ∈ paths, a.vals[x]? = p.1.vals[x]?) ∧
+      (∀ x, x ∉ writesOf bOut → ∀ p ∈ paths, b.vals[x]? = p.2.vals[x]?) := by
+  unfold joinPathsLazy at h
+  split at h
+  · rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
+    exact ⟨Grown.refl hinv, hfr, fun _ _ h => by cases h⟩
+  · rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
+    refine ⟨Grown.refl hinv, hfr, fun a b hab => ?_⟩
+    cases hab
+    obtain ⟨h1, h2⟩ := hok _ (List.mem_singleton_self _)
+    refine ⟨h1, h2, fun x _ p hp => ?_, fun x _ p hp => ?_⟩ <;>
+      (rw [List.mem_singleton] at hp; subst hp; rfl)
+  · ok_step h as cf st1 h1
+    rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
+    obtain ⟨g, fr, hr⟩ := joinPaths_ip htm0 htm1 hinv hfr hok
+      (fun x hx => hun0 x (fun hm => hx ((mem_dedup _ _).mpr hm)))
+      (fun x hx => hun1 x (fun hm => hx ((mem_dedup _ _).mpr hm))) h
+    refine ⟨g, fr, fun a b hab => ?_⟩
+    obtain ⟨sa, sb, fa, fb⟩ := hr a b hab
+    exact ⟨sa, sb, fun x hx => fa x (fun hm => hx ((mem_dedup _ _).mp hm)),
+      fun x hx => fb x (fun hm => hx ((mem_dedup _ _).mp hm))⟩
+
+theorem joinPathsLazy_nonempty {cfg : Cfg} {st st' : St} {pre : Side × Side}
+    {paths : List (Side × Side)} {bIn bOut : List Inst} {a b : Side}
+    (h : Ok (joinPathsLazy pre paths bIn bOut) cfg st (some (a, b)) st') :
+    ∃ p, p ∈ paths := by
+  cases paths with
+  | nil => unfold joinPathsLazy at h; simp only at h; rw [ok_pure] at h; cases h.1
+  | cons p ps => exact ⟨p, by simp⟩
 
 theorem walk_ip {E : Env} {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List VTy}
     {w : Nat} (hlin : ∀ k, cfg.linSites.contains k = false) (htm0 : cfg.ty[0]! = tm0)
@@ -4199,11 +4333,8 @@ theorem walk_ip {E : Env} {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {resul
                 by rw [hr9]; exact sb1.2.1, by rw [hw9]; exact sb1.2.2⟩
               ok_step h as pe st10 h10
               obtain ⟨g10, hfr10, hpe⟩ := ih hbe hbe' hte hte' g7.inv hfr7 sae sbe h10
-              ok_step h as kIn st11 h11
-              rw [RO.mutWrites 0 _ cfg st10 kIn st11 h11] at h
-              ok_step h as kOut st12 h12
-              rw [RO.mutWrites 1 _ cfg st10 kOut st12 h12] at h
               ok_step h as jr st13 h13
+              rw [joinPathsLazy2_eq] at h13
               -- the paths that fall through, each from the branch's state
               have hpaths : ∀ p ∈ [pt, pe].filterMap id, (SideOk E tm0 st10.store w p.1 ∧ SideOk E tm1 st10.store w p.2) ∧
                   (∀ x, x ∉ writesOf (t ++ e) → p.1.vals[x]? = a1.vals[x]?) ∧
@@ -4220,7 +4351,7 @@ theorem walk_ip {E : Env} {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {resul
                   refine ⟨⟨sa, sb⟩, fun x hx => ?_, fun x hx => ?_⟩
                   · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fa x hx.2, hv8]
                   · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fb x hx.2, hv9]
-              obtain ⟨g13, hfr13, hjr⟩ := joinPaths_ip htm0 htm1 g10.inv hfr10
+              obtain ⟨g13, hfr13, hjr⟩ := joinPathsLazy_ip htm0 htm1 g10.inv hfr10
                 (fun p hp => (hpaths p hp).1)
                 (fun x hx p hp q hq => by rw [(hpaths p hp).2.1 x hx, (hpaths q hq).2.1 x hx])
                 (fun x hx p hp q hq => by rw [(hpaths p hp).2.2 x hx, (hpaths q hq).2.2 x hx]) h13
@@ -4235,12 +4366,7 @@ theorem walk_ip {E : Env} {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {resul
                 refine ⟨gall.trans g', hfr', fun a' b' hab => ?_⟩
                 obtain ⟨sa', sb', fa', fb'⟩ := hres a' b' hab
                 -- some path fell through
-                obtain ⟨p, hp⟩ : ∃ p, p ∈ [pt, pe].filterMap id := by
-                  cases hq : [pt, pe].filterMap id with
-                  | nil =>
-                    unfold joinPaths at h13; rw [hq] at h13; simp only at h13
-                    rw [ok_pure] at h13; cases h13.1
-                  | cons p ps => exact ⟨p, by simp⟩
+                obtain ⟨p, hp⟩ : ∃ p, p ∈ [pt, pe].filterMap id := joinPathsLazy_nonempty h13
                 refine ⟨sa', sb', fun x hx => ?_, fun x hx => ?_⟩
                 · have hx' : x ∉ writesOf (Inst.ite c t e :: xs') := fun hm => hx (wra1 x hm)
                   simp only [writesOf, writesOfI, List.mem_append, not_or] at hx'
@@ -4454,6 +4580,41 @@ theorem join_live {E1 : Env} {cfg : Cfg} {st st' : St} {a1 b1 : Side}
     · exact SideRel.of_joined ((jla k aL hk1 hpick).prefix gb.pre tyL) ((hra.congr hag).prefix p03)
     · exact SideRel.of_joined (jlb k bL hk2 hpick) ((hrb.congr hag).prefix p03)
 
+theorem joinPathsLazy_live {E1 : Env} {cfg : Cfg} {st st' : St} {a1 b1 : Side}
+    {paths : List (Side × Side)} {bIn bOut : List Inst} {a2 b2 aL bL : Side}
+    {tm0 tm1 : Std.HashMap LocalId VTy} {w k : Nat} {σ1 σ2 : FlowSem.State}
+    (htm0 : cfg.ty[0]! = tm0) (htm1 : cfg.ty[1]! = tm1)
+    (hinv : Inv E1 st.store) (hfr : Fresh st.store st.next)
+    (hk : paths[k]? = some (aL, bL))
+    (hok : ∀ p ∈ paths, SideOk E1 tm0 st.store w p.1 ∧ SideOk E1 tm1 st.store w p.2)
+    (hun0 : ∀ x, x ∉ writesOf bIn → ∀ p ∈ paths, ∀ q ∈ paths, p.1.vals[x]? = q.1.vals[x]?)
+    (hun1 : ∀ x, x ∉ writesOf bOut → ∀ p ∈ paths, ∀ q ∈ paths, p.2.vals[x]? = q.2.vals[x]?)
+    (hra : SideRel E1 st.store aL σ1 false) (hrb : SideRel E1 st.store bL σ2 false)
+    (hta : TyEnv tm0 σ1) (htb : TyEnv tm1 σ2)
+    (hpL : PathOK E1 st.store aL) (hpR : PathOK E1 st.store bL)
+    (hpa : PathOK E1 st.store a1) (hpb : PathOK E1 st.store b1)
+    (h : Ok (joinPathsLazy (a1, b1) paths bIn bOut) cfg st (some (a2, b2)) st') :
+    ∃ E2, Agrees E1 E2 st.store ∧ Inv E2 st'.store ∧ Fresh st'.store st'.next ∧
+      After E2 tm0 tm1 st'.store w a2 b2 σ1 σ2 false ∧ E2.lval = E1.lval := by
+  have hLm : (aL, bL) ∈ paths := List.mem_of_getElem? hk
+  unfold joinPathsLazy at h
+  split at h
+  · rw [ok_pure] at h; cases h.1
+  · rw [ok_pure] at h; obtain ⟨hab, rfl⟩ := h
+    simp only [Option.some.injEq] at hab
+    rename_i p
+    have : p = (aL, bL) := by simpa using List.mem_singleton.mp hLm |>.symm
+    subst this
+    simp only [Prod.mk.injEq] at hab; obtain ⟨rfl, rfl⟩ := hab
+    obtain ⟨⟨-, ga, wa⟩, ⟨-, gb, wb⟩⟩ := hok _ hLm
+    exact ⟨E1, Agrees.refl _ _, hinv, hfr, ⟨hpL, hpR, hra, hrb, hta, htb, ga, gb, wa, wb⟩, rfl⟩
+  · ok_step h as cf st1 h1
+    rw [ok_read] at h1; obtain ⟨rfl, rfl⟩ := h1
+    exact join_live htm0 htm1 hinv hfr hk hok
+      (fun x hx => hun0 x (fun hm => hx ((mem_dedup _ _).mpr hm)))
+      (fun x hx => hun1 x (fun hm => hx ((mem_dedup _ _).mpr hm)))
+      hra hrb hta htb hpL hpR hpa hpb h
+
 theorem walk_br {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List VTy} {w : Nat}
     (hlin : ∀ k, cfg.linSites.contains k = false) (htm0 : cfg.ty[0]! = tm0)
     (htm1 : cfg.ty[1]! = tm1) :
@@ -4630,11 +4791,8 @@ theorem walk_br {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List 
               ok_step h as aE st8 h8
               ok_step h as bE st9 h9
               ok_step h as pe st10 h10
-              ok_step h as kIn st11 h11
-              rw [RO.mutWrites 0 _ cfg st10 kIn st11 h11] at h
-              ok_step h as kOut st12 h12
-              rw [RO.mutWrites 1 _ cfg st10 kOut st12 h12] at h
               ok_step h as jr st13 h13
+              rw [joinPathsLazy2_eq] at h13
               have saT : SideOk E tm0 st4.store w aT :=
                 ⟨sa4.1.of_vals hv5, by rw [hr5]; exact sa4.2.1, by rw [hw5]; exact sa4.2.2⟩
               have sbT : SideOk E tm1 st4.store w bT :=
@@ -4649,14 +4807,19 @@ theorem walk_br {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List 
                   p ∈ [pt, pe].filterMap id → jr ≠ none := by
                 intro p q hp hjr
                 subst hjr
-                unfold joinPaths at h13
+                unfold joinPathsLazy at h13
                 split at h13
                 · next he => rw [he] at hp; simp at hp
                 · rw [ok_pure] at h13; cases h13.1
-                · ok_step h13 as j st14 h14
-                  ok_step h13 as a2 st15 h15
-                  ok_step h13 as b2 st16 h16
-                  rw [ok_pure] at h13; cases h13.1
+                · ok_step h13 as cf st14' h14'
+                  unfold joinPaths at h13
+                  split at h13
+                  · next he => rw [he] at hp; simp at hp
+                  · rw [ok_pure] at h13; cases h13.1
+                  · ok_step h13 as j st14 h14
+                    ok_step h13 as a2 st15 h15
+                    ok_step h13 as b2 st16 h16
+                    rw [ok_pure] at h13; cases h13.1
               by_cases hv0 : vc ≠ 0
               · -- the then arm runs; the else arm does not
                 simp only [hv0, ne_eq, not_false_eq_true, ↓reduceIte] at hr post
@@ -4696,13 +4859,13 @@ theorem walk_br {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List 
                       refine ⟨⟨sa, sb⟩, fun x hx => ?_, fun x hx => ?_⟩
                       · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fa x hx.2, hv8]
                       · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fb x hx.2, hv9]
-                  obtain ⟨g13, -, -⟩ := joinPaths_ip htm0 htm1 g10.inv hfr10 (fun p hp => (hpaths p hp).1)
+                  obtain ⟨g13, -, -⟩ := joinPathsLazy_ip htm0 htm1 g10.inv hfr10 (fun p hp => (hpaths p hp).1)
                     (fun x hx p hp q hq => by rw [(hpaths p hp).2.1 x hx, (hpaths q hq).2.1 x hx])
                     (fun x hx p hp q hq => by rw [(hpaths p hp).2.2 x hx, (hpaths q hq).2.2 x hx]) h13
                   rcases jr with _ | ⟨a2, b2⟩
                   · exact absurd rfl (jr_some (aT', bT') none (by simp))
                   · simp only at h
-                    obtain ⟨E2, hag2, inv13, hfr13, aft2, -⟩ := join_live (k := 0) htm0 htm1 g10.inv hfr10
+                    obtain ⟨E2, hag2, inv13, hfr13, aft2, -⟩ := joinPathsLazy_live (k := 0) htm0 htm1 g10.inv hfr10
                       (by simp) (fun p hp => (hpaths p hp).1)
                       (fun x hx p hp q hq => by rw [(hpaths p hp).2.1 x hx, (hpaths q hq).2.1 x hx])
                       (fun x hx p hp q hq => by rw [(hpaths p hp).2.2 x hx, (hpaths q hq).2.2 x hx])
@@ -4763,7 +4926,7 @@ theorem walk_br {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List 
                       refine ⟨⟨sa, sb⟩, fun x hx => ?_, fun x hx => ?_⟩
                       · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fa x hx.2, hv8]
                       · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fb x hx.2, hv9]
-                  obtain ⟨g13, -, -⟩ := joinPaths_ip htm0 htm1 g10.inv hfr10 (fun p hp => (hpaths p hp).1)
+                  obtain ⟨g13, -, -⟩ := joinPathsLazy_ip htm0 htm1 g10.inv hfr10 (fun p hp => (hpaths p hp).1)
                     (fun x hx p hp q hq => by rw [(hpaths p hp).2.1 x hx, (hpaths q hq).2.1 x hx])
                     (fun x hx p hp q hq => by rw [(hpaths p hp).2.2 x hx, (hpaths q hq).2.2 x hx]) h13
                   obtain ⟨k, hk⟩ : ∃ k, ([pt, some (aE', bE')].filterMap id)[k]? = some (aE', bE') := by
@@ -4773,7 +4936,7 @@ theorem walk_br {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : List 
                   rcases jr with _ | ⟨a2, b2⟩
                   · exact absurd rfl (jr_some (aE', bE') none (by simp))
                   · simp only at h
-                    obtain ⟨E2, hag2, inv13, hfr13, aft2, -⟩ := join_live (k := k) htm0 htm1 g10.inv hfr10
+                    obtain ⟨E2, hag2, inv13, hfr13, aft2, -⟩ := joinPathsLazy_live (k := k) htm0 htm1 g10.inv hfr10
                       hk (fun p hp => (hpaths p hp).1)
                       (fun x hx p hp q hq => by rw [(hpaths p hp).2.1 x hx, (hpaths q hq).2.1 x hx])
                       (fun x hx p hp q hq => by rw [(hpaths p hp).2.2 x hx, (hpaths q hq).2.2 x hx])
@@ -4838,7 +5001,7 @@ well-typed functions made of scalar instructions, `ret`, `trap` and nested `ite`
 (`BrL`), with no inlining (`h.module = none`) and no trap sites removed by the linear engine
 (`h.linSites = []`), `g` refines `f`: every run of `f` that returns or traps is matched by a
 run of `g` with the same result. -/
-theorem checkFunc_sound (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hlins : h.linSites = []) (hfx : BrL f.body) (hfy : BrL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines f g := by
@@ -5034,6 +5197,10 @@ theorem XK.noteRng (s : Side) (t : Nat) (r : Rng) : XK (noteRng s t r) := by
 theorem XK.note (msg : String) : XK (note msg) := by
   unfold Validate.note; exact XK.modify (fun _ => rfl)
 
+theorem XK.noteRemoved (k : Nat) (s : Side) (c : Nat) (shown : String) :
+    XK (noteRemoved k s c shown) := by
+  unfold Validate.noteRemoved; exact XK.modify (fun _ => rfl)
+
 theorem XK.mkImm (n : Nat) : XK (mkImm n) := by unfold Validate.mkImm; exact XK.mkN _ _
 
 theorem XK.opnd (side : Nat) (s : Side) (o : Operand) : XK (opnd side s o) := by
@@ -5137,6 +5304,10 @@ theorem XK.joinSide (side j : Nat) (base : Side) (paths : List Side) (keys writt
 theorem XK.joinPaths (pre : Side × Side) (paths : List (Side × Side)) (kIn kOut wIn wOut : List LocalId) :
     XK (joinPaths pre paths kIn kOut wIn wOut) := by
   unfold Validate.joinPaths; xk <;> exact XK.joinSide _ _ _ _ _ _
+
+theorem XK.joinPathsLazy (pre : Side × Side) (paths : List (Side × Side)) (bIn bOut : List Inst) :
+    XK (joinPathsLazy pre paths bIn bOut) := by
+  unfold Validate.joinPathsLazy; xk <;> exact XK.joinPaths _ _ _ _ _ _
 
 theorem XK.checkLoopRel (k : LoopKeys) (a b : Side) (w : String) : XK (checkLoopRel k a b w) := by
   unfold Validate.checkLoopRel; xk
@@ -5313,6 +5484,7 @@ theorem advanceF_cfip {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {resu
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           obtain ⟨g2, hs2, hr2⟩ := exec1_ip hsc g0.inv hs0 hti h2
@@ -5518,6 +5690,7 @@ theorem advanceF_cf {E : Env} {cfg : Cfg} {tm : Std.HashMap LocalId VTy} {result
         split at h
         · next c t e => exact absurd rfl (scalar_not_ite hsc (c := c) (t := t) (e := e))
         · next c l => exact absurd rfl (scalar_not_brIf hsc (c := c) (l := l))
+        · next c w ar d => exact absurd rfl (scalar_not_switch hsc (c := c) (w := w) (ar := ar) (d := d))
         · simp only [hloc, ↓reduceIte] at h
           ok_step h as s1 st2 h2
           have hinv1 : Inv E st1.store := by rw [hs1]; exact hinv
@@ -5791,6 +5964,10 @@ theorem writesOfI_dropGI (K : Nat → Bool) : ∀ (i : Inst) (x : LocalId),
       · exact hx
     · simp only [writesOfI, List.mem_append] at hx ⊢
       exact hx.elim (fun h => Or.inl (writesOf_dropG K t x h)) (fun h => Or.inr (writesOf_dropG K e x h))
+  | .switch c w ar d, x, hx => by
+    unfold FlowSem.dropGI at hx
+    simp only [writesOfI, List.mem_append] at hx ⊢
+    exact hx.elim (fun h => Or.inl (writesOfArms_dropGA K ar x h)) (fun h => Or.inr (writesOf_dropG K d x h))
   | .block l b, x, hx => by
     unfold FlowSem.dropGI at hx
     simp only [writesOfI] at hx ⊢
@@ -5804,7 +5981,7 @@ theorem writesOfI_dropGI (K : Nat → Bool) : ∀ (i : Inst) (x : LocalId),
   | .load .., _, hx | .store .., _, hx | .memcpy .., _, hx | .memset .., _, hx | .prim .., _, hx
   | .vload .., _, hx | .vstore .., _, hx | .assume .., _, hx | .par .., _, hx | .copyBytes .., _, hx
   | .fillBytes .., _, hx | .call .., _, hx | .trap .., _, hx | .halloc .., _, hx | .hfree .., _, hx
-  | .hrealloc .., _, hx | .br .., _, hx | .brIf .., _, hx | .ret .., _, hx => by
+  | .hrealloc .., _, hx | .arenaEnter .., _, hx | .arenaExit .., _, hx | .br .., _, hx | .brIf .., _, hx | .ret .., _, hx => by
     simpa [FlowSem.dropGI] using hx
 
 theorem writesOf_dropG (K : Nat → Bool) : ∀ (xs : List Inst) (x : LocalId),
@@ -5813,6 +5990,13 @@ theorem writesOf_dropG (K : Nat → Bool) : ∀ (xs : List Inst) (x : LocalId),
   | i :: rest, x, hx => by
     simp only [FlowSem.dropG, writesOf, List.mem_append] at hx ⊢
     exact hx.elim (fun h => Or.inl (writesOfI_dropGI K i x h)) (fun h => Or.inr (writesOf_dropG K rest x h))
+
+theorem writesOfArms_dropGA (K : Nat → Bool) : ∀ (ar : List (List Nat × List Inst)) (x : LocalId),
+    x ∈ writesOfArms (FlowSem.dropGA K ar) → x ∈ writesOfArms ar
+  | [], _, hx => by simpa [FlowSem.dropGA] using hx
+  | (ks, b) :: rest, x, hx => by
+    simp only [FlowSem.dropGA, writesOfArms, List.mem_append] at hx ⊢
+    exact hx.elim (fun h => Or.inl (writesOf_dropG K b x h)) (fun h => Or.inr (writesOfArms_dropGA K rest x h))
 end
 
 mutual
@@ -5832,7 +6016,7 @@ theorem memWritesI_cfI (roots : Std.HashMap LocalId LocalId) (written : Std.Hash
   | .store .., _, h | .memcpy .., _, h | .memset .., _, h | .prim .., _, h
   | .vload .., _, h | .vstore .., _, h | .par .., _, h | .copyBytes .., _, h
   | .fillBytes .., _, h | .call .., _, h | .halloc .., _, h | .hfree .., _, h
-  | .hrealloc .., _, h => by exact absurd h id
+  | .hrealloc .., _, h | .arenaEnter .., _, h | .arenaExit .., _, h => by exact absurd h id
 
 theorem memWritesL_cfL (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap String Nat) :
     ∀ (xs : List Inst) (acc : Array LocalId × Bool), CfL xs → memWritesL roots written xs acc = acc
@@ -5845,53 +6029,6 @@ end
 theorem memWrites_cfL (roots : Std.HashMap LocalId LocalId) (written : Std.HashMap String Nat)
     {xs : List Inst} (h : CfL xs) : memWrites roots xs written = ([], false) := by
   simp only [memWrites, memWritesL_cfL roots written xs (#[], false) h]
-
-theorem mem_dedup_aux (xs : List Nat) :
-    ∀ (seen : Std.HashSet Nat) (out : Array Nat),
-      (∀ y, seen.contains y = true ↔ y ∈ out.toList) →
-      ∀ y, y ∈ (xs.foldl (fun (seen, out) x => if seen.contains x then (seen, out) else (seen.insert x, out.push x))
-        (seen, out)).2.toList ↔ y ∈ out.toList ∨ y ∈ xs := by
-  induction xs with
-  | nil => intro seen out _ y; simp
-  | cons x xs ih =>
-    intro seen out hso y
-    simp only [List.foldl_cons]
-    by_cases hx : seen.contains x = true
-    · simp only [hx, ↓reduceIte]
-      rw [ih seen out hso y]
-      have hxm : x ∈ out.toList := (hso x).mp hx
-      constructor
-      · rintro (h | h)
-        · exact Or.inl h
-        · exact Or.inr (List.mem_cons_of_mem x h)
-      · rintro (h | h)
-        · exact Or.inl h
-        · rcases List.mem_cons.mp h with rfl | h'
-          · exact Or.inl hxm
-          · exact Or.inr h'
-    · simp only [hx, Bool.false_eq_true, ↓reduceIte]
-      have hso' : ∀ z, (seen.insert x).contains z = true ↔ z ∈ (out.push x).toList := by
-        intro z
-        rw [Std.HashSet.contains_insert, Bool.or_eq_true, beq_iff_eq, hso z, Array.toList_push, List.mem_append, List.mem_singleton]
-        constructor
-        · rintro (rfl | h); exact Or.inr rfl; exact Or.inl h
-        · rintro (h | rfl); exact Or.inr h; exact Or.inl rfl
-      rw [ih (seen.insert x) (out.push x) hso' y, Array.toList_push, List.mem_append, List.mem_singleton]
-      simp only [List.mem_cons]
-      constructor
-      · rintro ((h | rfl) | h)
-        · exact Or.inl h
-        · exact Or.inr (Or.inl rfl)
-        · exact Or.inr (Or.inr h)
-      · rintro (h | (rfl | h))
-        · exact Or.inl (Or.inl h)
-        · exact Or.inl (Or.inr rfl)
-        · exact Or.inr h
-
-theorem mem_dedup (xs : List Nat) (y : Nat) : y ∈ dedup xs ↔ y ∈ xs := by
-  unfold dedup
-  rw [mem_dedup_aux xs {} #[] (by intro z; simp) y]
-  simp
 
 theorem mem_setOf (xs : List Nat) (y : Nat) : (setOf xs).contains y = true ↔ y ∈ xs := by
   unfold setOf
@@ -6286,6 +6423,10 @@ def IPb (cfg : Cfg) (tm0 tm1 : Std.HashMap LocalId VTy) (results : List VTy) (w 
     SideOk E tm0 st.store w a → SideOk E tm1 st.store w b →
     Ok (blockBoth n l body body' a b) cfg st res st' → IPres E tm0 tm1 w body body' a b st st' res
 
+/-- A loop that keeps no cell (this fragment has no buffers) checks none. -/
+theorem checkKeep_nil (a b : Side) (backs : Array (Side × Side)) (l : String) :
+    checkKeep [] a b backs l = pure () := rfl
+
 /-- The run-free invariant of `loopRound` at fuel `n` (scalar/structured-control fragment). -/
 def IPlr (cfg : Cfg) (tm0 tm1 : Std.HashMap LocalId VTy) (results : List VTy) (w : Nat) (n : Nat) : Prop :=
   ∀ (E : Env) {st st' : St} {l : String} {body body' : List Inst} {a b : Side}
@@ -6324,10 +6465,6 @@ theorem blockBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
   obtain ⟨hes, hs3, hn3, hx3⟩ := takeExits_spec h3
   ok_step h as u st4 h4
   obtain ⟨hs4, hn4, hx4⟩ := restore_spec (by rw [hx3 l]; simp) h4
-  ok_step h as kIn st5 h5
-  rw [RO.mutWrites 0 _ cfg st4 kIn st5 h5] at h
-  ok_step h as kOut st6 h6
-  rw [RO.mutWrites 1 _ cfg st4 kOut st6 h6] at h
   -- the paths: the fallthrough and the branches to `l`, each from the block's entry
   obtain ⟨newl, enl, pnl⟩ := hw.exits l
   rw [hx1 l] at enl; simp only [↓reduceIte, Array.empty_append] at enl
@@ -6347,11 +6484,11 @@ theorem blockBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
   have hinv4 : Inv E st4.store := by rw [hs4, hs3]; exact hw.grown.inv
   have hfr4 : Fresh st4.store st4.next := by rw [hs4, hs3, hn4, hn3]; exact hw.fresh
   have hst42 : st4.store = st2.store := by rw [hs4, hs3]
-  obtain ⟨gj, hfrj, hj⟩ := joinPaths_ip htm0 htm1 hinv4 hfr4
+  obtain ⟨gj, hfrj, hj⟩ := joinPathsLazy_ip htm0 htm1 hinv4 hfr4
     (fun q hq => by rw [hst42]; exact (hpaths q hq).1)
     (fun x hx q hq q' hq' => by rw [(hpaths q hq).2.1 x hx, (hpaths q' hq').2.1 x hx])
     (fun x hx q hq q' hq' => by rw [(hpaths q hq).2.2 x hx, (hpaths q' hq').2.2 x hx]) h
-  have hxj := (XK.joinPaths _ _ _ _ _ _).run _ _ _ _ h
+  have hxj := (XK.joinPathsLazy _ _ _ _).run _ _ _ _ h
   have g04 : Grown E st st4 := by
     have g01 : Grown E st st1 := Grown.same hinv hs1 hn1
     have g24 : Grown E st2 st4 := Grown.same hw.grown.inv hst42 (by rw [hn4, hn3])
@@ -6359,12 +6496,7 @@ theorem blockBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
   refine ⟨g04.trans gj, hfrj, fun a' b' hr => ?_, fun l' => ?_⟩
   · obtain ⟨sa, sb, fa, fb⟩ := hj a' b' hr
     -- some path falls through to the join
-    obtain ⟨q, hq⟩ : ∃ q, q ∈ p.toList ++ es.toList := by
-      cases hq : p.toList ++ es.toList with
-      | nil =>
-        unfold joinPaths at h; rw [hq] at h; simp only at h; rw [ok_pure] at h
-        rw [h.1] at hr; cases hr
-      | cons q qs => exact ⟨q, by simp⟩
+    obtain ⟨q, hq⟩ : ∃ q, q ∈ p.toList ++ es.toList := joinPathsLazy_nonempty (by rw [hr] at h; exact h)
     refine ⟨sa, sb, fun x hx => ?_, fun x hx => ?_⟩
     · rw [fa x hx q hq, (hpaths q hq).2.1 x hx]
     · rw [fb x hx q hq, (hpaths q hq).2.2 x hx]
@@ -6580,6 +6712,7 @@ theorem loopRound_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
       hwIn' hwOut' hjsym' h
     exact IPres.cont (g0_11.trans (Grown.same (st' := { st11 with exits := st3.exits }) g0_11.inv rfl rfl)) (ExitsOK.same hx13) (Frame.refl _ _) (Frame.refl _ _) (fun _ h => h) (fun _ h => h) hr'
   · change ((round + 1 < 4 || asym) && !(fixIn.isEmpty && fixOut.isEmpty && true && true && !false)) = false at hrec
+    rw [checkKeep_nil, pure_bind] at h
     ok_step h as u13 st13 h13
     obtain ⟨rfl, hbacks⟩ := for_backs_checkLoopRel_spec rfl hregsBoth h13
     rw [ok_pure] at h; obtain ⟨rfl, rfl⟩ := h
@@ -6733,6 +6866,7 @@ theorem loopBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results :
   have hnil0 : (dedup []).filter a.regs.contains = [] := rfl
   have hnil1 : (dedup []).filter b.regs.contains = [] := rfl
   rw [hnil0, hnil1] at h
+  simp only [List.isEmpty_nil, Bool.true_or, ↓reduceIte, pure_bind] at h
   refine ihr E hbx hby htx hty hinv hfr hlv ha hb ?_ ?_ ?_ h
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
@@ -6754,14 +6888,14 @@ theorem loopBoth_cfip {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results :
       exact List.mem_filter.mpr ⟨hwb, by simp [Bool.eq_false_iff.mpr hnm]⟩
 
 /-- `walk`'s step at a guard the linear engine removed (as it elaborates). -/
-theorem ok_linstep {n : Nat} {c : Operand} {a1 b1 : Side} {xs1 ys1 : List Inst} {msg : String → String}
+theorem ok_linstep {n : Nat} {c : Operand} {a1 b1 : Side} {xs1 ys1 : List Inst} {k : Nat}
     {cfg : Cfg} {st st' : St} {r : Option (Side × Side)}
     (h : Ok (do
       let ca ← use 0 a1 c
       let a ← assumeCond a1 ca false
       let b ← assumeCond b1 ca false
       let s ← showTerm 3 ca
-      note (msg s)
+      noteRemoved k a1 ca s
       walk n xs1 ys1 a b) cfg st r st') :
     ∃ ca st1 a2 st2 b2 st3 st4, Ok (use 0 a1 c) cfg st ca st1 ∧ Ok (assumeCond a1 ca false) cfg st1 a2 st2 ∧
       Ok (assumeCond b1 ca false) cfg st2 b2 st3 ∧ st4.store = st3.store ∧ st4.next = st3.next ∧
@@ -6772,7 +6906,7 @@ theorem ok_linstep {n : Nat} {c : Operand} {a1 b1 : Side} {xs1 ys1 : List Inst} 
   ok_step h as str st4 h4
   rw [RO.showTerm 3 ca cfg st3 str st4 h4] at h
   ok_step h as u st5 h5
-  obtain ⟨hs5, hn5, he5⟩ := note_spec h5
+  obtain ⟨hs5, hn5, he5⟩ := noteRemoved_spec h5
   exact ⟨ca, st1, a2, st2, b2, st3, st5, h1, h2, h3, hs5, hn5, he5, h⟩
 
 /-- `walk`'s step at an `assume` of the output only (as it elaborates). -/
@@ -7093,11 +7227,8 @@ theorem walk_cfip_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
             have g47 := g34.trans r7.grown
             have r10 := ihw E hbe hbe' hte hte' r7.grown.inv r7.fresh hlv
               ((sa1.prefix g47.pre).of_fields hv8 hr8 hw8) ((sb1.prefix g47.pre).of_fields hv9 hr9 hw9) h10
-            ok_step h as kIn st11 h11
-            rw [RO.mutWrites 0 _ cfg st10 kIn st11 h11] at h
-            ok_step h as kOut st12 h12
-            rw [RO.mutWrites 1 _ cfg st10 kOut st12 h12] at h
             ok_step h as jr st13 h13
+            rw [joinPathsLazy2_eq] at h13
             -- the paths that fall through, each from the branch's state
             have hpaths : ∀ p ∈ [pt, pe].filterMap id,
                 (SideOk E tm0 st10.store w p.1 ∧ SideOk E tm1 st10.store w p.2) ∧
@@ -7115,11 +7246,11 @@ theorem walk_cfip_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
                 refine ⟨⟨sa, sb⟩, fun x hx => ?_, fun x hx => ?_⟩
                 · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fa x hx.2, hv8]
                 · rw [writesOf_append, List.mem_append, not_or] at hx; rw [fb x hx.2, hv9]
-            obtain ⟨g13, hfr13, hjr⟩ := joinPaths_ip htm0 htm1 r10.grown.inv r10.fresh
+            obtain ⟨g13, hfr13, hjr⟩ := joinPathsLazy_ip htm0 htm1 r10.grown.inv r10.fresh
               (fun p hp => (hpaths p hp).1)
               (fun x hx p hp q hq => by rw [(hpaths p hp).2.1 x hx, (hpaths q hq).2.1 x hx])
               (fun x hx p hp q hq => by rw [(hpaths p hp).2.2 x hx, (hpaths q hq).2.2 x hx]) h13
-            have x13 := (XK.joinPaths _ _ _ _ _ _).run _ _ _ _ h13
+            have x13 := (XK.joinPathsLazy _ _ _ _).run _ _ _ _ h13
             -- the exits of both arms, from the branch's state
             have ex13 : ExitsOK E tm0 tm1 w (Inst.ite c t e :: xs') (Inst.ite c' t' e' :: ys') a1 b1 st2 st13 := by
               have e1 : ExitsOK E tm0 tm1 w (Inst.ite c t e :: xs') (Inst.ite c' t' e' :: ys') a1 b1 st2 st4 :=
@@ -7143,12 +7274,7 @@ theorem walk_cfip_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results 
             · simp only at h
               obtain ⟨sa2, sb2, fa2, fb2⟩ := hjr a2 b2 rfl
               -- some path fell through
-              obtain ⟨p, hp⟩ : ∃ p, p ∈ [pt, pe].filterMap id := by
-                cases hq : [pt, pe].filterMap id with
-                | nil =>
-                  unfold joinPaths at h13; rw [hq] at h13; simp only at h13
-                  rw [ok_pure] at h13; cases h13.1
-                | cons p ps => exact ⟨p, by simp⟩
+              obtain ⟨p, hp⟩ : ∃ p, p ∈ [pt, pe].filterMap id := joinPathsLazy_nonempty h13
               refine go gall ex13 (fun x hx => ?_) (fun x hx => ?_) (fun x hx => writes_tail hx)
                 (fun x hx => writes_tail hx) hbx' hby' htx' hty' sa2 sb2 h
               · have hte : x ∉ writesOf (t ++ e) := by
@@ -7410,12 +7536,13 @@ theorem dropGI_ghost (K : Nat → Bool) : ∀ (bound : List String) (i : Inst), 
     simp only [ghostPureI] at h
     unfold FlowSem.dropGI; rw [dropG_ghost K (l :: bound) b h]
   | _, .loop _ _, h => by simp [ghostPureI] at h
+  | _, .switch .., h => by simp [ghostPureI] at h
   | _, .bin .., _ | _, .not .., _ | _, .zext .., _ | _, .trunc .., _ | _, .sext .., _
   | _, .select .., _ | _, .mov .., _ | _, .alloca .., _ | _, .dataAddr .., _ | _, .addr .., _
   | _, .load .., _ | _, .store .., _ | _, .memcpy .., _ | _, .memset .., _ | _, .prim .., _
   | _, .vload .., _ | _, .vstore .., _ | _, .assume .., _ | _, .par .., _ | _, .copyBytes .., _
   | _, .fillBytes .., _ | _, .call .., _ | _, .trap .., _ | _, .halloc .., _ | _, .hfree .., _
-  | _, .hrealloc .., _ | _, .br .., _ | _, .brIf .., _ | _, .ret .., _ => by unfold FlowSem.dropGI; rfl
+  | _, .hrealloc .., _ | _, .arenaEnter .., _ | _, .arenaExit .., _ | _, .br .., _ | _, .brIf .., _ | _, .ret .., _ => by unfold FlowSem.dropGI; rfl
 
 /-- Ghost code has no guard to rule out. -/
 theorem dropG_ghost (K : Nat → Bool) : ∀ (bound : List String) (xs : List Inst), ghostPure bound xs = true →
@@ -7684,6 +7811,22 @@ theorem exec_frame : ∀ (N : Nat) (xs : List Inst) (σ σ' : FlowSem.State),
           | br l σb | ret vs σb | trap r σb =>
             rw [hb] at h; simp only [FlowSem.Out.state?, Option.some.injEq] at h; subst h
             exact ih _ σ _ (by rw [hb]; rfl) x (hwa v)
+      | switch c w ar d =>
+        have hwa : ∀ v : Nat, x ∉ writesOf (Inst.pick v ar d) := fun v hm => by
+          rcases Clever.Flow.Validate.pick_writes hm with h2 | h2 <;> exact hx (by simp [writesOf, writesOfI, h2])
+        simp only [FlowSem.exec] at h
+        cases hc : FlowSem.opnd σ c with
+        | none => simp [hc, FlowSem.Out.state?] at h
+        | some v =>
+          simp only [hc] at h
+          cases hb : FlowSem.exec N (Inst.pick v ar d) σ with
+          | next σb =>
+            rw [hb] at h
+            rw [ih rest σb σ' h x hr, ih _ σ σb (by rw [hb]; rfl) x (hwa v)]
+          | err => rw [hb] at h; simp [FlowSem.Out.state?] at h
+          | br l σb | ret vs σb | trap r σb =>
+            rw [hb] at h; simp only [FlowSem.Out.state?, Option.some.injEq] at h; subst h
+            exact ih _ σ _ (by rw [hb]; rfl) x (hwa v)
       | block l b =>
         have hb' : x ∉ writesOf b := fun hm => hx (writes_block hm)
         simp only [FlowSem.exec] at h
@@ -7782,6 +7925,18 @@ theorem exec_dom_mono : ∀ (N : Nat) (xs : List Inst) (σ σ' : FlowSem.State),
         | some v =>
           simp only [hc] at h
           cases hb : FlowSem.exec N (if v ≠ 0 then t else e) σ with
+          | next σb => rw [hb] at h; exact ih rest σb σ' h x (ih _ σ σb (by rw [hb]; rfl) x hx)
+          | err => rw [hb] at h; simp [FlowSem.Out.state?] at h
+          | br l σb | ret vs σb | trap r σb =>
+            rw [hb] at h; simp only [FlowSem.Out.state?, Option.some.injEq] at h; subst h
+            exact ih _ σ _ (by rw [hb]; rfl) x hx
+      | switch c w ar d =>
+        simp only [FlowSem.exec] at h
+        cases hc : FlowSem.opnd σ c with
+        | none => simp [hc, FlowSem.Out.state?] at h
+        | some v =>
+          simp only [hc] at h
+          cases hb : FlowSem.exec N (Inst.pick v ar d) σ with
           | next σb => rw [hb] at h; exact ih rest σb σ' h x (ih _ σ σb (by rw [hb]; rfl) x hx)
           | err => rw [hb] at h; simp [FlowSem.Out.state?] at h
           | br l σb | ret vs σb | trap r σb =>
@@ -7964,6 +8119,17 @@ theorem joinPaths_some {cfg : Cfg} {st st' : St} {pre : Side × Side} {paths : L
     ok_step h as b st3 h3
     rw [ok_pure] at h; exact ⟨_, _, h.1⟩
 
+theorem joinPathsLazy_some {cfg : Cfg} {st st' : St} {pre : Side × Side}
+    {paths : List (Side × Side)} {bIn bOut : List Inst} {r : Option (Side × Side)}
+    (hne : paths ≠ []) (h : Ok (joinPathsLazy pre paths bIn bOut) cfg st r st') :
+    ∃ a b, r = some (a, b) := by
+  unfold joinPathsLazy at h
+  split at h
+  · exact absurd rfl hne
+  · rw [ok_pure] at h; exact ⟨_, _, h.1⟩
+  · ok_step h as cf st1 h1
+    exact joinPaths_some hne h
+
 theorem outEq_br {o : FlowSem.Out} {l : String} {σ : FlowSem.State} (h : OutEq (.br l σ) o) :
     ∃ σ', o = .br l σ' := by
   cases o <;> simp only [OutEq] at h
@@ -7991,11 +8157,7 @@ theorem blockBoth_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
   obtain ⟨hes, hs3, hn3, hx3⟩ := takeExits_spec h3
   ok_step h as u st4 h4
   obtain ⟨hs4, hn4, hx4⟩ := restore_spec (by rw [hx3 l]; simp) h4
-  ok_step h as kIn st5 h5
-  rw [RO.mutWrites 0 _ cfg st4 kIn st5 h5] at h
-  ok_step h as kOut st6 h6
-  rw [RO.mutWrites 1 _ cfg st4 kOut st6 h6] at h
-  have hxj := (XK.joinPaths _ _ _ _ _ _).run _ _ _ _ h
+  have hxj := (XK.joinPathsLazy _ _ _ _).run _ _ _ _ h
   have hst42 : st4.store = st2.store := by rw [hs4, hs3]
   have hnt42 : st4.next = st2.next := by rw [hn4, hn3]
   -- under any environment that agrees on the start: the walk's run-free facts and the paths
@@ -8030,10 +8192,10 @@ theorem blockBoth_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
         After E' tm0 tm1 st'.store w a' b' σ1' σ2' false := by
     intro E1 k aL bL σ1' σ2' hag hlv1 hk aft
     obtain ⟨hw, inv4, fr4, hp⟩ := under E1 hag hlv1
-    obtain ⟨a2, b2, rfl⟩ := joinPaths_some (by intro he; rw [he] at hk; simp at hk) h
+    obtain ⟨a2, b2, rfl⟩ := joinPathsLazy_some (by intro he; rw [he] at hk; simp at hk) h
     have p14 : Prefix st.store.nodes st4.store.nodes := by rw [hst42, ← hs1]; exact hw.grown.pre
     have aft4 : After E1 tm0 tm1 st4.store w aL bL σ1' σ2' false := by rw [hst42]; exact aft
-    obtain ⟨E2, hag2, -, -, aft2, hlval⟩ := join_live htm0 htm1 inv4 fr4 hk (fun q hq => (hp q hq).1)
+    obtain ⟨E2, hag2, -, -, aft2, hlval⟩ := joinPathsLazy_live htm0 htm1 inv4 fr4 hk (fun q hq => (hp q hq).1)
       (fun x hx q hq q' hq' => by rw [(hp q hq).2.1 x hx, (hp q' hq').2.1 x hx])
       (fun x hx q hq q' hq' => by rw [(hp q hq).2.2 x hx, (hp q' hq').2.2 x hx])
       aft4.ra aft4.rb aft4.ta aft4.tb aft4.pa aft4.pb
@@ -8064,7 +8226,7 @@ theorem blockBoth_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
       · rcases hσ with hσ | hσ <;> cases hσ; exact absurd rfl hl
       · cases h
         obtain ⟨hw, inv4, fr4, hp⟩ := under E' hag' hlv'
-        obtain ⟨gj, -, -⟩ := joinPaths_ip htm0 htm1 inv4 fr4 (fun q hq => (hp q hq).1)
+        obtain ⟨gj, -, -⟩ := joinPathsLazy_ip htm0 htm1 inv4 fr4 (fun q hq => (hp q hq).1)
           (fun x hx q hq q' hq' => by rw [(hp q hq).2.1 x hx, (hp q' hq').2.1 x hx])
           (fun x hx q hq q' hq' => by rw [(hp q hq).2.2 x hx, (hp q' hq').2.2 x hx]) h
         refine ⟨σ2', E', k, q, rfl, ?_, hag', hlv', aft'.prefix (by have := gj.pre; rw [hst42] at this; exact this)⟩
@@ -8472,6 +8634,7 @@ theorem loopRound_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
     · obtain ⟨σ2', E', k', q', h2', hk', hag', hlv', aft'⟩ := hbr' l' σ1' hne h1'
       exact ⟨σ2', E', k', q', h2', hk', hag'.prefix g0_11.pre, hlv', aft'⟩
   · -- Final round: check back edges, then induct on `LoopRuns`!
+    rw [checkKeep_nil, pure_bind] at h
     ok_step h as u13 st13 h13
     obtain ⟨hst13, hbacks⟩ := for_backs_checkLoopRel_spec rfl hregsBoth h13; subst st13
     rw [ok_pure] at h; obtain ⟨hres_eq, hst_eq⟩ := h; subst res; subst st'
@@ -8554,6 +8717,7 @@ theorem loopBoth_cf {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : L
   have hnil0 : (dedup []).filter a.regs.contains = [] := rfl
   have hnil1 : (dedup []).filter b.regs.contains = [] := rfl
   rw [hnil0, hnil1] at h
+  simp only [List.isEmpty_nil, Bool.true_or, ↓reduceIte, pure_bind] at h
   refine ihr E hbx hby htx hty hinv hfr hlv hab ?_ ?_ ?_ (fun h => by cases h) ?_ h r hrun
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
   · intro x hx; exact List.mem_filter.mp ((mem_dedup _ _).mp hx)
@@ -8894,12 +9058,9 @@ theorem walk_cf_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
             ok_step h as aE st8 h8
             ok_step h as bE st9 h9
             ok_step h as pe st10 h10
-            ok_step h as kIn st11 h11
-            rw [RO.mutWrites 0 _ cfg st10 kIn st11 h11] at h
-            ok_step h as kOut st12 h12
-            rw [RO.mutWrites 1 _ cfg st10 kOut st12 h12] at h
             ok_step h as jr st13 h13
-            have x13 := (XK.joinPaths _ _ _ _ _ _).run _ _ _ _ h13
+            rw [joinPathsLazy2_eq] at h13
+            have x13 := (XK.joinPathsLazy _ _ _ _).run _ _ _ _ h13
             -- the sides at the arms, under any environment agreeing on the branch's graph
             have saT : ∀ E1 : Env, Agrees E E1 st4.store → SideOk E1 tm0 st4.store w aT ∧ SideOk E1 tm1 st4.store w bT :=
               fun E1 hag => ⟨⟨((sa2.prefix p24).1.congr hag).of_vals hv5, by rw [hr5]; exact sa2.2.1, by rw [hw5]; exact sa2.2.2⟩,
@@ -8939,7 +9100,7 @@ theorem walk_cf_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
                 Prefix st10.store.nodes st'.store.nodes ∧ ∀ l, ∃ new, ex st' l = ex st10 l ++ new := by
               intro E1 hag lv1
               obtain ⟨r7, r10, hp, -, -⟩ := arms E1 hag lv1
-              obtain ⟨g13, hfr13, hjr⟩ := joinPaths_ip htm0 htm1 r10.grown.inv r10.fresh
+              obtain ⟨g13, hfr13, hjr⟩ := joinPathsLazy_ip htm0 htm1 r10.grown.inv r10.fresh
                 (fun q hq => (hp q hq).1)
                 (fun x hx q hq q' hq' => by rw [(hp q hq).2.1 x hx, (hp q' hq').2.1 x hx])
                 (fun x hx q hq q' hq' => by rw [(hp q hq).2.2 x hx, (hp q' hq').2.2 x hx]) h13
@@ -8963,9 +9124,9 @@ theorem walk_cf_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
                 RNres E tm0 tm1 w st st' res ys σ2 o := by
               intro E1 k aL bL σa σb hag lv1 hk aft hrest hout
               obtain ⟨r7, r10, hp, -, -⟩ := arms E1 hag lv1
-              obtain ⟨a2, b2, rfl⟩ := joinPaths_some (by intro he; rw [he] at hk; simp at hk) h13
+              obtain ⟨a2, b2, rfl⟩ := joinPathsLazy_some (by intro he; rw [he] at hk; simp at hk) h13
               have p4_10 : Prefix st4.store.nodes st10.store.nodes := r7.grown.pre.trans r10.grown.pre
-              obtain ⟨E2, hag2, inv13, hfr13, aft2, hlval⟩ := join_live (k := k) htm0 htm1 r10.grown.inv r10.fresh
+              obtain ⟨E2, hag2, inv13, hfr13, aft2, hlval⟩ := joinPathsLazy_live (k := k) htm0 htm1 r10.grown.inv r10.fresh
                 hk (fun q hq => (hp q hq).1)
                 (fun x hx q hq q' hq' => by rw [(hp q hq).2.1 x hx, (hp q' hq').2.1 x hx])
                 (fun x hx q hq q' hq' => by rw [(hp q hq).2.2 x hx, (hp q' hq').2.2 x hx])
@@ -8974,7 +9135,7 @@ theorem walk_cf_step {cfg : Cfg} {tm0 tm1 : Std.HashMap LocalId VTy} {results : 
               simp only at h
               have p0_10 : Prefix st.store.nodes st10.store.nodes := (p02.trans p24).trans p4_10
               exact rgo ((hag.prefix (p02.trans p24)).trans (hag2.prefix p0_10)) inv13 hfr13 (lv1.of_lval hlval)
-                (p0_10.trans (joinPaths_ip htm0 htm1 r10.grown.inv r10.fresh (fun q hq => (hp q hq).1)
+                (p0_10.trans (joinPathsLazy_ip htm0 htm1 r10.grown.inv r10.fresh (fun q hq => (hp q hq).1)
                   (fun x hx q hq q' hq' => by rw [(hp q hq).2.1 x hx, (hp q' hq').2.1 x hx])
                   (fun x hx q hq q' hq' => by rw [(hp q hq).2.2 x hx, (hp q' hq').2.2 x hx]) h13).1.pre)
                 aft2 hbx' hby' htx' hty' hrest hout h
@@ -9462,7 +9623,7 @@ instructions, `ret`, `trap`, `br`, `brIf`, `assume`, and nested `ite` and `block
 (`CfL`, ghost blocks of the input included), with no inlining (`h.module = none`), `g` refines
 `f` with the guards at the sites `h.linSites` ruled out (`FlowSem.dropGuards`): the validator
 takes the linear engine's word that those guards never fire, and nothing else. -/
-theorem checkFunc_sound_cf (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_cf (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hfx : CfL f.body) (hfy : CfL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines (FlowSem.dropGuards h.linSites f) g := by
@@ -9571,7 +9732,7 @@ theorem checkFunc_sound_cf (f g : Func) (h : Hints) (n : Nat) (hmod : h.module =
 
 /-- The same, end to end: when the linear engine's claim holds (its removed guards never
 fire, so that ruling them out loses no run), `g` refines `f`. -/
-theorem checkFunc_sound_lin (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_lin (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hfx : CfL f.body) (hfy : CfL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hlin : FlowSem.Refines f (FlowSem.dropGuards h.linSites f))
@@ -9579,7 +9740,7 @@ theorem checkFunc_sound_lin (f g : Func) (h : Hints) (n : Nat) (hmod : h.module 
   hlin.trans (checkFunc_sound_cf f g h n hmod hfx hfy hwf hwg hc)
 
 /-- Without removed guards: `g` refines `f`, for every function of the fragment (including loops). -/
-theorem checkFunc_sound_blocks (f g : Func) (h : Hints) (n : Nat) (hmod : h.module = none)
+theorem checkFunc_sound_blocks (f g : Func) (h : Hints) (n : Checked) (hmod : h.module = none)
     (hlins : h.linSites = []) (hfx : CfL f.body) (hfy : CfL g.body)
     (hwf : FlowSem.WellTyped f) (hwg : FlowSem.WellTyped g)
     (hc : checkFunc f g h = .ok n) : FlowSem.Refines f g := by

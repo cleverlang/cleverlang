@@ -4,6 +4,7 @@ import Clever.Flow.Locked
 import Clever.Flow.CallGraph
 import Clever.Flow.IR
 import Clever.Flow.TailCall
+import Clever.Backend.LaneBound
 import Clever.Prim.Hw
 import Clever.Prim.GpuHw
 import Clever.Hash.Fast
@@ -77,7 +78,10 @@ limit, else the trap `stack overflow` (`__builtin_trap()`, status 14 with `--tra
 The limit is a hidden last parameter: the function's body is the C function `clv_g_NAME`, and
 `NAME` itself is a wrapper that passes `clv_stack_limit()` (`stackPrelude`), so that a call
 from one recursive function to another is one compare and no thread-local access. Every other
-function is printed as without the check. In the wasm32 dialect the limit is the bottom of
+function is printed as without the check, and so is a cycle of `@musttail` functions
+(`CallGraph.tailBounded`): its calls are jumps, so it runs in one frame like a function that
+is not recursive (under `-DCLEVER_NO_MUSTTAIL` they are calls again, whose stack is then
+neither bounded nor checked). In the wasm32 dialect the limit is the bottom of
 the module's own stack, which the linker places first (`stackPreludeWasm`); the engine's call
 stack limit may end a recursion before it. Freestanding C rejects recursion. The check is tested, not proven: the reserve below the limit (`stackReserve`) is an
 estimate of the frames clang makes.
@@ -232,7 +236,23 @@ structure HostOpts where
   /-- `--sandbox` (with `--exe`; `Backend.Sandbox`): the executable installs a kernel sandbox
   of the capabilities the build can exercise before `main` runs. -/
   sandbox : Bool := false
+  /-- `--cpu` (direct LLVM, x86-64 only): the microarchitecture level the code may use, 1 to 4
+  (`x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`). -/
+  x86Level : Nat := 1
   deriving Inhabited
+
+/-- The CPUs of `--cpu`, by level from 1. -/
+def x86Cpus : List String := ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"]
+
+/-- What is wrong with `--cpu cpu` in a build for `platform`, if anything. -/
+def cpuError? (cpu : Option String) (platform : String) : Option String := do
+  let c ← cpu
+  if !x86Cpus.contains c then some s!"--cpu {c}: expected {", ".intercalate x86Cpus}"
+  else if !platform.endsWith "x86_64" then some s!"--cpu {c}: the program is built for {platform}"
+  else none
+
+/-- The level of an accepted `--cpu`. -/
+def x86LevelOf (cpu : Option String) : Nat := ((cpu.bind x86Cpus.idxOf?).getD 0) + 1
 
 /-- The status an export returns after a trap with `--trap=return` (SPEC-v3 §2.4): the
 trap's code, stable across releases (`0` is success); `255` is "trapped, reset required"
@@ -279,6 +299,11 @@ structure FCtx where
   /-- Locals held as a C float (`float`/`double` of this width) instead of their bits
   (`floatLocals`). -/
   flt : Std.HashMap LocalId W := {}
+  /-- Byte minima and maxima whose comparisons with a constant are printed as a lane test
+  (`LaneBound`). -/
+  laneReds : Std.HashMap LocalId LaneBound.Reduction := {}
+  /-- Vector temps whose lanes are 0 or all ones (`LaneBound.maskVectors`). -/
+  laneMasks : Std.HashSet LocalId := {}
 
 /-- Module-level context. -/
 structure HwPlan where
@@ -609,15 +634,69 @@ def nextPow2 (n : Nat) : Nat := Id.run do
     if p < n then p := p * 2
   return p
 
-def callArgs (fc : FCtx) (callee : String) (ps : List VTy) (args : List Operand) : M String := do
+/-- An argument `x` of type `t` passed through C `...` (`@variadic(N) extern fun`, issue
+#57), with the default argument promotions made explicit by the Clever type's signedness: an
+`I8` of bits `0xff` arrives as the `int` -1, a `U8` as 255, a 64-bit value as one 64-bit
+slot, a pointer as `void *`. -/
+def varArg (t : VTy) (signed : Bool) (x : String) : String :=
+  match t with
+  | .bv .w1 => s!"(int){x}"
+  | .bv w =>
+    if signed then
+      (if w.bits ≤ 32 then s!"(int)({sTy w}){x}" else s!"(long long)({sTy w}){x}")
+    else if w.bits < 32 then s!"(int){x}"
+    else if w.bits == 32 then s!"(unsigned){x}"
+    else s!"(unsigned long long){x}"
+  | .ptr => s!"(void *){x}"
+  | .vec .. => x
+
+/-- Is `im` a function of the program's host, not of Clever's own runtime? -/
+def isHostImport (im : Import) : Bool :=
+  !["clever_", "sysabi_", "sysio_"].any fun p => im.name.startsWith p
+
+/-- The C name a module uses for import `im`: for a host function a private name bound to the
+symbol by an assembler label (`hostImportDecl`, `variadicImportDecl`), so that a system
+header's own prototype of the same function (`free` in `<stdlib.h>`, which the heap runtime
+includes; `open` in `<fcntl.h>`) never conflicts with Clever's; else its symbol. -/
+def importCName (im : Import) : String :=
+  if im.fixed.isSome then "clv_va_" ++ im.name
+  else if isHostImport im then "clv_host_" ++ im.name else im.name
+
+/-- The C declaration of a fixed-arity import with the signature `sig`, which names it
+`importCName im`. -/
+def hostImportDecl (im : Import) (sig : String) : String :=
+  s!"extern {sig}" ++ (if isHostImport im then s!" __asm__(CLV_ASM_SYM(\"{im.name}\"))" else "") ++ ";"
+
+/-- The C declaration of a variadic import (native C): the fixed parameters, then `...`,
+under the private name `importCName`, with the symbol's assembler label (the target's user
+label prefix, `_` on Darwin, prepended as the C compiler would). -/
+def variadicImportDecl (im : Import) (k : Nat) : String :=
+  let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
+  s!"extern {retTyName im.results} {importCName im}({", ".intercalate (fixed ++ ["..."])}) __asm__(CLV_ASM_SYM(\"{im.name}\"));"
+
+/-- The macros `variadicImportDecl` and `hostImportDecl` use. -/
+def hostImportPrelude : List String := [
+  "#define CLV_ASM_STR2(x) #x",
+  "#define CLV_ASM_STR(x) CLV_ASM_STR2(x)",
+  "#ifdef __USER_LABEL_PREFIX__",
+  "#define CLV_ASM_SYM(s) CLV_ASM_STR(__USER_LABEL_PREFIX__) s",
+  "#else",
+  "#define CLV_ASM_SYM(s) s",
+  "#endif"]
+
+def callArgs (fc : FCtx) (callee : String) (ps : List VTy) (args : List Operand)
+    (variadic : Option (Nat × List Bool) := none) : M String := do
   unless ps.length == args.length do
     fail s!"C backend: function {fc.fname}: call to {callee} with {args.length} arguments, expected {ps.length}"
   let mut out : List String := []
-  for (p, a) in ps.zip args do
+  for ((p, a), k) in (ps.zip args).zipIdx do
     let t ← opndTy fc a
     unless t == p do
       fail s!"C backend: function {fc.fname}: call to {callee}: argument of type {t}, expected {p}"
-    out := out ++ [← plain fc a]
+    let x ← plain fc a
+    out := out ++ [match variadic with
+      | some (n, signed) => if k < n then x else varArg p (signed.getD (k - n) false) x
+      | none => x]
   return ", ".intercalate out
 
 /-- The trap sites directly in a branch: the `ite` holding them is their guard. -/
@@ -664,8 +743,12 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       let l ← localOf fc dst
       match l.ty with
       | .bv dw =>
-        let e := if op.isSigned then s!"({sTy w}){x} {cmpOp op} ({sTy w}){y}"
-          else s!"{x} {cmpOp op} {y}"
+        let e ← match LaneBound.find? fc.laneReds op a b with
+          | some (r, t) => do
+            let call := s!"{VecPrim.laneBoundName r.isMax r.lanes}({← plain fc (.local r.vector)}, {t.bound}u)"
+            pure (if t.negate then s!"!{call}" else call)
+          | none => pure (if op.isSigned then s!"({sTy w}){x} {cmpOp op} ({sTy w}){y}"
+              else s!"{x} {cmpOp op} {y}")
         emit s!"{ind}{lname l} = {if dw == .w1 then e else s!"({wTy dw})({e})"};"
       | _ => fail s!"C backend: function {fc.fname}: comparison into a pointer or vector"
     else
@@ -822,6 +905,15 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | _ => fail s!"C backend: function {fc.fname}: primitive {p.name} writes several float locals"
     let out := match p with
       | .float fp => fp.emitC fc.wasm ds as_ fltDst ((args.zipIdx).map fun (o, k) => fltAt k o)
+      | .vec (.reduce .mask .w8 n) =>
+        let known := args.any fun | .local v => fc.laneMasks.contains v | _ => false
+        if known && VecPrim.hasKnownMask n then
+          .ok [s!"{ds.head!} = {VecPrim.knownMaskName n}({as_.head!});"]
+        else p.emitC fc.wasm ds as_
+      -- its comparisons are lane tests of the vector: maybe nothing reads the value
+      | .vec (.reduce _ .w8 _) => do
+        let ls ← p.emitC fc.wasm ds as_
+        pure (if dsts.any fc.laneReds.contains then ls ++ [s!"(void){ds.head!};"] else ls)
       | _ => p.emitC fc.wasm ds as_
     match out with
     | .ok lines => lines.forM fun l => emit s!"{ind}{l}"
@@ -887,6 +979,15 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | none => pure "(uint8_t *)0"
     emit s!"{ind}{d} = clv_hrealloc({q}, (uint64_t){← plain fc size});"
     if fc.trapRet then emit s!"{ind}if (CLV_TRAPPED) {zeroReturn fc.results}"
+  | .arenaEnter dst => do
+    if fc.freestanding then
+      fail s!"C backend (--freestanding): function {fc.fname}: arenas are forbidden in freestanding mode"
+    let d ← expectDst fc dst (.bv .w32) "arenaEnter"
+    emit s!"{ind}{d} = clv_arena_enter();"
+  | .arenaExit a => do
+    if fc.freestanding then
+      fail s!"C backend (--freestanding): function {fc.fname}: arenas are forbidden in freestanding mode"
+    emit s!"{ind}clv_arena_exit((uint32_t){← plain fc a});"
   | .call kind dsts callee args => do
     let (cname, ps, rs) ← match kind with
       | .direct => match mc.funcs.get? callee with
@@ -895,7 +996,11 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       | .extern => match mc.imports.get? callee with
         | some (n, im) => pure (n, im.params, im.results)
         | none => fail s!"C backend: function {fc.fname}: call to unknown import {callee}"
-    let as_ ← callArgs fc callee ps args
+    -- a variadic import (native C): the arguments after the fixed ones promoted explicitly
+    let variadic := if kind == .extern && !mc.wasm then
+        (mc.imports.get? callee).bind fun (_, im) => im.fixed.map (·, im.varSigned)
+      else none
+    let as_ ← callArgs fc callee ps args variadic
     unless dsts.length == rs.length do
       fail s!"C backend: function {fc.fname}: call to {callee} binds {dsts.length} results, it returns {rs.length}"
     let ds ← (dsts.zip rs).mapM fun (d, r) =>
@@ -960,6 +1065,48 @@ partial def inst (mc : MCtx) (fc : FCtx) (ind : String) (encl : List String) : I
       emit s!"{ind}} else \{"
       insts mc fc (ind ++ "  ") encl e
       emit s!"{ind}}"
+  | .switch c w as d => do
+    if mc.count.isSome then
+      for k in as.flatMap (guardSites ·.2) ++ guardSites d do
+        emit s!"{ind}__atomic_fetch_add(&clv_cnt[{k}], 1, __ATOMIC_RELAXED);"
+    let sc ← opnd fc w c "switch scrutinee"
+    -- a key already taken by an earlier arm never reaches a later one (`Inst.pick`), and an
+    -- arm with no keys is never taken: neither is printed
+    let mut seen : Std.HashSet Nat := {}
+    let mut arms : Array (List Nat × List Inst) := #[]
+    for (ks, b) in as do
+      let ks := (ks.filter fun k => k < 2 ^ w.bits).eraseDups.filter (!seen.contains ·)
+      seen := ks.foldl (·.insert ·) seen
+      unless ks.isEmpty do arms := arms.push (ks, b)
+    if w == .w128 then
+      -- C has no portable 128-bit `switch`: a chain of comparisons
+      let mut first := true
+      for (ks, b) in arms do
+        let cnd := " || ".intercalate (ks.map fun k => s!"{sc} == {lit w k}")
+        emit s!"{ind}{if first then "" else "} else "}if ({cnd}) \{"
+        insts mc fc (ind ++ "  ") encl b
+        first := false
+      if first then insts mc fc ind encl d
+      else
+        unless d.isEmpty do
+          emit s!"{ind}} else \{"
+          insts mc fc (ind ++ "  ") encl d
+        emit s!"{ind}}"
+    else
+      -- `br` is printed as `goto`, so no `break` inside an arm can bind to this `switch`
+      emit s!"{ind}switch ({sc}) \{"
+      for (ks, b) in arms do
+        for k in ks do emit s!"{ind}case {lit w k}:"
+        emit s!"{ind}  \{"
+        insts mc fc (ind ++ "    ") encl b
+        emit s!"{ind}  }"
+        emit s!"{ind}  break;"
+      emit s!"{ind}default:"
+      emit s!"{ind}  \{"
+      insts mc fc (ind ++ "    ") encl d
+      emit s!"{ind}  }"
+      emit s!"{ind}  break;"
+      emit s!"{ind}}"
   | .br lab => do
     unless encl.contains lab do
       fail s!"C backend: function {fc.fname}: br to {lab}, which is not an enclosing block/loop"
@@ -994,6 +1141,7 @@ partial def collectLabels : List Inst → List String × List String
       | .block l b | .loop l b => let (d, u) := collectLabels b; (l :: d, u)
       | .ite _ t e => let (d1, u1) := collectLabels t; let (d2, u2) := collectLabels e
                       (d1 ++ d2, u1 ++ u2)
+      | .switch _ _ as d => collectLabels (as.flatMap (·.2) ++ d)
       | .br l | .brIf _ l => ([], [l])
       | _ => ([], [])
     (d' ++ d, u' ++ u)
@@ -1028,12 +1176,15 @@ partial def usesDefs : List Inst → List LocalId × List LocalId
       | .copyBytes d s n => (addrLocals d ++ addrLocals s ++ opLocals n, [])
       | .fillBytes d b n => (addrLocals d ++ opLocals b ++ opLocals n, [])
       | .halloc d n _ => (opLocals n, [d])
-      | .hfree p => (opLocals p, [])
+      | .hfree p | .arenaExit p => (opLocals p, [])
+      | .arenaEnter d => ([], [d])
       | .hrealloc d p n => ((p.map opLocals).getD [] ++ opLocals n, [d])
       | .call _ ds _ as_ => (as_.flatMap opLocals, ds)
       | .block _ b | .loop _ b => usesDefs b
       | .ite c t e => let (r1, w1) := usesDefs t; let (r2, w2) := usesDefs e
                       (opLocals c ++ r1 ++ r2, w1 ++ w2)
+      | .switch c _ as d => let (r1, w1) := usesDefs (as.flatMap (·.2) ++ d)
+                      (opLocals c ++ r1, w1)
       | .brIf c _ => (opLocals c, [])
       | .ret vs => (vs.flatMap opLocals, [])
       | .trap .. | .br _ => ([], [])
@@ -1061,6 +1212,7 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
       match i with
       | .block _ b | .loop _ b => walk b (rd, cp, bad)
       | .ite c t e => walk e (walk t (other (opLocals c) rd, cp, bad))
+      | .switch c _ as d => walk (as.flatMap (·.2) ++ d) (other (opLocals c) rd, cp, bad)
       | .mov d src =>
         match src with
         | .local x => (rd, cp.push (x, d), bad)
@@ -1092,15 +1244,15 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
     xs.foldl (fun acc i => match i with
       | .block _ b | .loop _ b => resW b acc
       | .ite _ t e => resW e (resW t acc)
+      | .switch _ _ as d => resW (as.flatMap (·.2) ++ d) acc
       | .prim [d] (.float fp) _ =>
         if (f.findLocal? d).bind width == fp.cFloatResult then acc else d :: acc
       | _ => acc) acc
-  let bad := resW f.body bad
-  let badSet : Std.HashSet LocalId := bad.foldl (·.insert ·) {}
+  let bad := (resW f.body bad).foldl (·.insert ·) ({} : Std.HashSet LocalId)
   let mut cand : Std.HashMap LocalId W := {}
   for l in f.locals do
     if let some w := width l then
-      unless badSet.contains l.id do cand := cand.insert l.id w
+      unless bad.contains l.id do cand := cand.insert l.id w
   -- a local that is never read stays as it is (`usesDefs` declares it)
   let used : Std.HashMap LocalId Unit := reads.foldl (fun m (x, _) => m.insert x ()) {}
   let used := copies.foldl (fun m (x, _) => m.insert x ()) used
@@ -1124,6 +1276,7 @@ partial def floatLocals (f : Func) : Std.HashMap LocalId W := Id.run do
     xs.foldl (fun acc i => match i with
       | .block _ b | .loop _ b => fltDefs b acc
       | .ite _ t e => fltDefs e (fltDefs t acc)
+      | .switch _ _ as d => fltDefs (as.flatMap (·.2) ++ d) acc
       | .prim [d] (.float fp) _ => if fp.cFloatResult.isSome then acc.push d else acc
       | _ => acc) acc
   let seeds := (reads.filterMap fun (x, how) => if how.isSome then some x else none) ++ fltDefs f.body #[]
@@ -1148,6 +1301,7 @@ partial def mayFallOff (is : List Inst) : Bool :=
   match is.getLast? with
   | some (.ret _) | some (.trap ..) | some (.br _) => false
   | some (.ite _ t e) => mayFallOff t || mayFallOff e
+  | some (.switch _ _ as d) => as.any (mayFallOff ·.2) || mayFallOff d
   | _ => true
 
 /-- The pointer parameters of `f` printed without `restrict`: `Func.aliased`, and one the body
@@ -1164,6 +1318,19 @@ def aliasedParams (f : Func) : List LocalId :=
 /-- The `__attribute__`s of `@cold` and `@inline(always)` (SPEC-v3 §6.13), after `unused`. -/
 def layoutAttrs (f : Func) : List String :=
   (if f.cold then ["cold", "noinline"] else []) ++ (if f.alwaysInline then ["always_inline"] else [])
+
+/-- `@preserve_none` (SPEC-v3 §6.13): clang's calling convention that saves no register
+(clang 19 on x86-64 and AArch64), nothing where the compiler lacks it; `-DCLV_PRESERVE_NONE=`
+turns it off. Printed when a function of a native unit has it. -/
+def preserveNonePrelude : List String :=
+  ["#if !defined(CLV_PRESERVE_NONE) && defined(__has_attribute)",
+   "#if __has_attribute(preserve_none)",
+   "#define CLV_PRESERVE_NONE __attribute__((preserve_none))",
+   "#endif",
+   "#endif",
+   "#if !defined(CLV_PRESERVE_NONE)",
+   "#define CLV_PRESERVE_NONE",
+   "#endif"]
 
 /-- A `@cold` function that only this program calls (not an export, not in a `@musttail`
 group, no `@hw` target) takes `CLV_COLD_CC` (`coldCCPrelude`): with clang on x86-64 and
@@ -1182,7 +1349,10 @@ def signature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local)
     | none => .error s!"C backend: function {f.name}: parameter {id} is not a declared local"
   let ps := ps ++ extra
   let ps := if ps.isEmpty then "void" else ", ".intercalate ps
-  return s!"{if coldCC f then "CLV_COLD_CC " else ""}{retTyName f.results} {cname}({ps})"
+  -- `@preserve_none` (SPEC-v3 §6.13) on every declaration of the function: a calling
+  -- convention, so prototype and definition must agree (`preserveNonePrelude`)
+  let cc := if f.preserveNone then "CLV_PRESERVE_NONE " else if coldCC f then "CLV_COLD_CC " else ""
+  return s!"{cc}{retTyName f.results} {cname}({ps})"
 
 /-- The C prototype of the body of a function with a stack check (module doc). -/
 def guardSignature (cname : String) (f : Func) (locals : Std.HashMap LocalId Local) :
@@ -1203,6 +1373,7 @@ partial def dataAligned (mc : MCtx) (f : Func) : Std.HashMap LocalId Nat := Id.r
         (m.insert d (min al ((m.get? d).getD al)), bad)
       | .block _ b | .loop _ b => go b (m, bad)
       | .ite _ t e => go e (go t (m, bad))
+      | .switch _ _ as d => go (as.flatMap (·.2) ++ d) (m, bad)
       | .bin d .. | .not d .. | .zext d .. | .sext d .. | .trunc d .. | .select d ..
       | .mov d .. | .alloca d .. | .addr d .. | .load d .. | .vload d .. => (m, d :: bad)
       | .call _ ds .. | .prim ds .. => (m, ds ++ bad)
@@ -1247,7 +1418,11 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
                      guarded := mc.guarded.contains f.name,
                      wasmStackCheck := mc.wasmStackCheck.contains f.name,
                      aligned := dataAligned mc f, tailCalls,
-                     flt := if mc.wasm then {} else floatLocals f }
+                     flt := if mc.wasm then {} else floatLocals f,
+                     laneReds := if mc.wasm then {} else
+                       LaneBound.reductions (fun id => (locals.get? id).any (!·.mutable)) f.body,
+                     laneMasks := if mc.wasm then {} else
+                       LaneBound.maskVectors (fun id => (locals.get? id).any (!·.mutable)) f.body }
   let body : M Unit := do
     if let some k := mc.count.bind (·.get? f.name) then emit s!"  __atomic_fetch_add(&clv_fcnt[{k}], 1, __ATOMIC_RELAXED);"
     insts mc fc "  " [] f.body
@@ -1290,6 +1465,7 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
       else "__builtin_trap();"
     [s!"  if ({cond}) {trap} /* {TrapReason.stackOverflow} */"]
   else []
+  let check := (if coldCC f && !f.preserveNone && !f.results.isEmpty then ["  CLV_COLD_FRAME"] else []) ++ check
   let wrapper ← if !fc.guarded then pure [] else
     let args := (f.params.filterMap fun p => (locals.get? p).map lname) ++ ["clv_stack_limit()"]
     let call := s!"{guardName cname}({", ".intercalate args});"
@@ -1356,14 +1532,28 @@ def emitFunc (mc : MCtx) (cname : String) (f : Func) : Except String (List Strin
       select i (·.body ps (retTyName f.results)) reference ++ ["}", ""]
 
 /-- The heap runtime (`runtime/clever_heap.h`, SPEC-v3 §2.4: size-class slabs and calloc
-natively, with huge pages advised for blocks of 2 MiB or more on Linux, calloc under
-sanitizers, free lists on wasm32), printed into every unit that allocates, after its limit.
+natively, calloc under sanitizers, free lists on wasm32), printed into every unit that allocates, after its limit.
 Lake does not track the file: a change to it needs a change here (or a clean build of this
-module) to reach the binary (rev 11). -/
+module) to reach the binary (rev 6). -/
 def heapRuntime : String := include_str "../../runtime/clever_heap.h"
 
-def heapPrelude (m : Flow.Module) : List String :=
-  [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++
+/-- The arena runtime (`runtime/clever_arena.h`, SPEC-v3 §2.6), printed right before the heap
+runtime into a unit whose program has an arena (rev 2). -/
+def arenaRuntime : String := include_str "../../runtime/clever_arena.h"
+
+/-- Does the program open an arena? -/
+def usesArenas (is : List Inst) : Bool := is.any fun | .arenaEnter .. | .arenaExit .. => true | _ => false
+
+/-- Does the program use the heap runtime (an allocation, a release or an arena)? -/
+def usesHeapRt (is : List Inst) : Bool :=
+  is.any fun | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. => true | _ => false
+
+/-- `#define CLV_HEAP_ARENAS` and the arena runtime, for a program with arenas. -/
+def arenaPrelude (arenas : Bool) : List String :=
+  if arenas then ["#define CLV_HEAP_ARENAS 1"] ++ (arenaRuntime.splitOn "\n") else []
+
+def heapPrelude (m : Flow.Module) (arenas : Bool := false) : List String :=
+  [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++ arenaPrelude arenas ++
     (heapRuntime.splitOn "\n") ++ [""]
 
 def runtimePrelude : List String := [
@@ -1709,12 +1899,22 @@ def musttailPrelude : List String :=
 
 /-- The calling convention of `@cold` functions (`coldCC`): clang's `preserve_most` on x86-64
 and AArch64 (the callee saves every general register it uses, except x86-64's r11 and
-AArch64's x9-x15 scratch registers), nothing elsewhere. `-DCLEVER_NO_COLD_CC` turns it off. -/
+AArch64's x9-x15 scratch registers), nothing elsewhere. `-DCLEVER_NO_COLD_CC` turns it off.
+
+`CLV_COLD_FRAME` starts one with a result. LLVM for x86-64 pops an 8-byte frame into a register
+that the platform convention would let it change: RAX, or RCX where RAX holds the result. The
+caller has kept a value there. 16 bytes that must be in memory make every frame larger. -/
 def coldCCPrelude : List String :=
   ["#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(CLEVER_NO_COLD_CC)",
    "#if __has_attribute(preserve_most)",
    "#define CLV_COLD_CC __attribute__((preserve_most))",
+   "#if defined(__x86_64__)",
+   "#define CLV_COLD_FRAME char clv_cold[16]; __asm__ volatile(\"\" : : \"m\"(clv_cold));",
    "#endif",
+   "#endif",
+   "#endif",
+   "#ifndef CLV_COLD_FRAME",
+   "#define CLV_COLD_FRAME",
    "#endif",
    "#ifndef CLV_COLD_CC",
    "#define CLV_COLD_CC",
@@ -1748,6 +1948,9 @@ def unsafeThreads (m : Module) : Bool :=
 def tasksPrelude : List String := [
   "#if !defined(CLEVER_SIM) && !defined(CLEVER_RT_SEQUENTIAL)",
   "#define CLV_TASKS_RUNTIME 1",
+  "#if defined(__APPLE__)",
+  "#include <os/lock.h>",
+  "#endif",
   "void clv_tasks_lock(void *s);",
   "void clv_tasks_unlock(void *s);",
   "void clv_tasks_wait_key(uint64_t key);",
@@ -1765,21 +1968,18 @@ def simd128Marker : String := "/* clever: this module uses Vec; compile with -ms
 frame depth exceeds the default 64 KiB (`Driver.wasmCExtraFlags` passes `-Wl,-z,stack-size=N`). -/
 def wasmStackSizePrefix : String := "/* clever:wasm-stack-size="
 
-/-- `flatInsts` pushed onto `acc`. -/
-partial def flatInstsAcc (acc : Array Inst) : List Inst → Array Inst
-  | [] => acc
-  | i :: is =>
+-- one accumulator: appending the lists of nested bodies is quadratic in the nesting
+partial def flatInstsInto (acc : Array Inst) (is : List Inst) : Array Inst :=
+  is.foldl (init := acc) fun acc i =>
     let acc := acc.push i
-    let acc := match i with
-      | .block _ b | .loop _ b => flatInstsAcc acc b
-      | .ite _ t e => flatInstsAcc (flatInstsAcc acc t) e
-      | _ => acc
-    flatInstsAcc acc is
+    match i with
+    | .block _ b | .loop _ b => flatInstsInto acc b
+    | .ite _ t e => flatInstsInto (flatInstsInto acc t) e
+    | .switch _ _ as d => flatInstsInto (as.foldl (fun acc a => flatInstsInto acc a.2) acc) d
+    | _ => acc
 
-/-- Every instruction of `is`, nested ones included, in order (each block, loop and `ite`
-before its bodies). Through one array: appending the lists of the nested bodies copied every
-instruction once per enclosing block. -/
-def flatInsts (is : List Inst) : List Inst := (flatInstsAcc #[] is).toList
+/-- Every instruction of a body, nested ones included. -/
+def flatInsts (is : List Inst) : List Inst := (flatInstsInto #[] is).toList
 
 /-- `s` as a JSON string literal (quotes included). -/
 def jsonQuote (s : String) : String :=
@@ -1810,6 +2010,7 @@ and count, per function its entry count. Only the native dialect has a counting 
 def countingPrelude (m : Module) : List String := Id.run do
   let guards := m.funcs.flatMap fun f => (flatInsts f.body).flatMap fun
     | .ite _ t e => (guardSites t ++ guardSites e).map (f.name, ·)
+    | .switch _ _ as d => (as.flatMap (guardSites ·.2) ++ guardSites d).map (f.name, ·)
     | _ => []
   let nS := max 1 m.sites.size
   let nF := max 1 m.funcs.length
@@ -1884,14 +2085,19 @@ partial def dataRefs : List Inst → List String
       | .dataAddr _ s => [s]
       | .block _ b | .loop _ b => dataRefs b
       | .ite _ t e => dataRefs t ++ dataRefs e
+      | .switch _ _ as d => dataRefs (as.flatMap (·.2) ++ d)
       | _ => []) ++ dataRefs is
 
+partial def calleesInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call _ _ c _ | .par c .. => acc.push c
+    | .block _ b | .loop _ b => calleesInto acc b
+    | .ite _ t e => calleesInto (calleesInto acc t) e
+    | .switch _ _ as d => calleesInto (as.foldl (fun acc a => calleesInto acc a.2) acc) d
+    | _ => acc
+
 /-- Functions named by a `call` or `par` in `xs`. -/
-partial def callees (xs : List Inst) : List String := xs.flatMap fun
-  | .call _ _ c _ | .par c .. => [c]
-  | .block _ b | .loop _ b => callees b
-  | .ite _ t e => callees t ++ callees e
-  | _ => []
+def callees (xs : List Inst) : List String := (calleesInto #[] xs).toList
 
 /-- `m` keeping only the functions an export reaches through `call` / `par`, in their
 order. A printed translation unit is entered through its exports alone, so the others are
@@ -1899,19 +2105,20 @@ dead code there: e.g. a `const fun` used only in a constant initializer (v2 §3.
 `requires` already ran at compile time. The interpreter keeps the whole module, since
 `clever run` may call any function. -/
 def dropUnreachable (m : Flow.Module) : Flow.Module := Id.run do
-  let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
-  let mut live : Std.HashMap String Unit := {}
-  let mut todo := m.exports.map (·.2.name)
-  -- each function enters `todo`'s head at most once per call site, and is expanded once
-  for _ in [0:m.funcs.length + (m.funcs.map (callees ·.body |>.length)).sum + 1] do
-    match todo with
-    | [] => break
-    | n :: rest =>
-      todo := rest
-      if live.contains n then continue
-      if let some f := byName.get? n then
-        live := live.insert n ()
-        todo := callees f.body ++ todo
+  let funcs := m.funcs.toArray
+  -- the walk over the bodies in parallel; the search over its results is short
+  let called := Par.parMap (fun f => calleesInto #[] f.body) funcs (minChunk := 64)
+  let mut byName : Std.HashMap String Nat := Std.HashMap.emptyWithCapacity funcs.size
+  for f in funcs, i in [:funcs.size] do byName := byName.insert f.name i
+  let mut live : Std.HashSet String := Std.HashSet.emptyWithCapacity funcs.size
+  let mut todo : Array String := (m.exports.map (·.2.name)).toArray
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if live.contains n then continue
+    if let some i := byName.get? n then
+      live := live.insert n
+      todo := todo ++ called[i]!
   return { m with funcs := m.funcs.filter (live.contains ·.name) }
 
 /-- Is `s` printable inside a C string literal as is (non-empty, printable ASCII, no `"` or
@@ -1920,19 +2127,21 @@ def plainString (s : String) : Bool :=
   !s.isEmpty && s.all fun c => c.toNat ≥ 0x20 && c.toNat < 0x7f && c != '"' && c != '\\'
 
 /-- The heap runtime of `--trap=return` / `--heap=host` builds
-(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 2). -/
+(`runtime/clever_heap_host.h`, SPEC-v3 §2.4; rev 3). -/
 def heapHostRuntime : String := include_str "../../runtime/clever_heap_host.h"
 
-def heapHostPrelude (m : Flow.Module) (host : HostOpts) : List String :=
+def heapHostPrelude (m : Flow.Module) (host : HostOpts) (arenas : Bool := false) : List String :=
   [s!"#define CLV_HEAP_LIMIT UINT64_C({m.limits.heap})"] ++
-    (if host.heapHost then ["#define CLV_HEAP_HOST 1"] else []) ++
+    (if host.heapHost then ["#define CLV_HEAP_HOST 1"] else []) ++ arenaPrelude arenas ++
     (heapHostRuntime.splitOn "\n") ++ [""]
 
 /-- The functions of the native unit `m` that get a stack check: the recursive ones.
 `clv$sched$run` is printed as a call of the executor (`runtime/clever_rt.c`); the functions it
 calls back are checked at their own entry. -/
 def stackGuarded (m : Flow.Module) : Std.HashSet String :=
-  (CallGraph.recursive m).erase "clv$sched$run"
+  -- a cycle of `@musttail` functions runs in one frame (`CallGraph.tailBounded`)
+  let tb := CallGraph.tailBounded m
+  ((CallGraph.recursive m).erase "clv$sched$run").filter (!tb.contains ·)
 
 /-- An estimate of the stack frame clang makes for `f` without optimization: its `alloca`s, 16
 bytes per local (a vector twice its size), 8 per instruction for spilled temporaries, and the
@@ -1957,7 +2166,9 @@ runtime of `par`, 256 KiB when the module calls the host or runs tasks (the capa
 largest frame is 64 KiB, and libc's name resolution needs more). -/
 partial def stackReserve (m : Flow.Module) (guarded : Std.HashSet String) : Nat := Id.run do
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h f => h.insert f.name f) {}
-  -- the functions without a check form no cycle, except through `clv$sched$run`
+  -- the functions without a check form no cycle, except through `clv$sched$run` and the
+  -- cycles of `@musttail` functions (`CallGraph.tailBounded`), whose frames replace each other:
+  -- adding them up along a path is an overestimate
   let rec chain (n : String) (path : List String) : StateM (Std.HashMap String Nat) Nat := do
     if path.contains n then return 0
     let some f := byName.get? n | return 0
@@ -2279,6 +2490,18 @@ def funcDefLines (mc : MCtx) (funcs : Std.HashMap String (String × Func)) (wasm
       | none => "0"
     return ["/* Flow function clv$sched$waitstatus: 1 in sim/seq, 3 in native OS reactor */",
       sig ++ " {", s!"  (void){st};", simGuard, "  return 1u;", "#else", "  return 3u;", "#endif", "}", ""]
+  else if tasksPar && f.name == "clv$sched$iokey" then
+    -- a read wait bounded by a deadline: cleverlibc combines readiness and expiry
+    -- (`clv_tasks_io_key`); the multi-core executor of `clever_rt.c` cannot, so it sleeps
+    -- until the caller's poll deadline (the timer key) instead
+    let sig ← signature cname f locals
+    let nm (i : Nat) := match f.params[i]? with
+      | some k => ((locals.get? k).map lname).getD "0"
+      | none => "0"
+    return ["/* Flow function clv$sched$iokey: a read wait bounded by a deadline */",
+      sig ++ " {", s!"  (void){nm 0};", simGuard, s!"  (void){nm 2}; (void){nm 3};", s!"  return {nm 1};",
+      "#elif defined(clv_tasks_io_key)", s!"  return clv_tasks_io_key({nm 1}, {nm 2}, {nm 3});",
+      "#else", s!"  (void){nm 1}; (void){nm 2};", s!"  return {nm 3};", "#endif", "}", ""]
   else if tasksPar && f.name == "clv$sched$run" then
     let some (dname, _) := funcs.get? "clv$dispatch" | throw "C backend: a scheduler without `clv$dispatch`"
     let simName := cname ++ "_sim"
@@ -2288,7 +2511,7 @@ def funcDefLines (mc : MCtx) (funcs : Std.HashMap String (String × Func)) (wasm
     let some sl := locals.get? sp | throw "C backend: internal error"
     return ["static " ++ simSig ++ " __attribute__((unused));"] ++
       (← emitFunc mc simName f) ++
-      [s!"/* clv$sched$run: the seeded scheduler, or the multi-core executor of runtime/clever_rt.c */",
+      ["/* clv$sched$run: seeded scheduler or native executor */",
        sig ++ " {", simGuard, s!"  {simName}({lname sl});", "#else",
        s!"  clv_tasks_run({lname sl}, (uint64_t (*)(uint64_t, uint8_t *, uint8_t *)){dname});",
        "#endif", "}", ""]
@@ -2328,6 +2551,7 @@ those run with the DIT bit (`HostOpts.dit`, where `dit` allows it: native hosted
 secret functions need nothing of their own: their frames lie in the erased region. -/
 def secretEntries (m : Flow.Module) (host : HostOpts) (dit : Bool) :
     Std.HashMap String Nat × Std.HashSet String :=
+  if m.secretFns.isEmpty then ({}, {}) else
   let secret : Std.HashSet String := m.secretFns.foldl (·.insert ·) {}
   let isS (n : String) := isSecretFn secret n
   let fromPublic : Std.HashSet String := m.funcs.foldl (fun h g =>
@@ -2348,9 +2572,7 @@ outside the module (a host import, the task scheduler), the heap runtime or a `m
 function keeps its static amount: their frames record nothing. -/
 partial def measuredEntries (m : Flow.Module) (scrubFns : Std.HashMap String Nat) : Std.HashSet String := Id.run do
   let byName : Std.HashMap String Func := m.funcs.foldl (fun h g => h.insert g.name g) {}
-  let usesHeap (g : Func) : Bool := (flatInsts g.body).any fun
-    | .halloc .. | .hfree .. | .hrealloc .. => true
-    | _ => false
+  let usesHeap (g : Func) : Bool := usesHeapRt (flatInsts g.body)
   -- memo: name ↦ every function it reaches is measurable
   let rec ok (n : String) (path : List String) : StateM (Std.HashMap String Bool) Bool := do
     if path.contains n then return true
@@ -2387,7 +2609,11 @@ def scrubMeasuredPrelude (wasm : Bool) : List String :=
    "#ifndef CLV_SCRUB_MARGIN",
    "#define CLV_SCRUB_MARGIN 512u",
    "#endif",
+   "#ifdef CLV_SCRUB_SLOT",
+   "#define clv_scrub_low (*CLV_SCRUB_SLOT)",
+   "#else",
    "static _Thread_local uintptr_t clv_scrub_low;",
+   "#endif",
    "#if defined(__aarch64__)",
    "#define CLV_SCRUB_SP(s, p) __asm__ __volatile__(\"mov %0, sp\" : \"=r\"(s) : \"r\"(p) : \"memory\")",
    "#else",
@@ -2538,6 +2764,7 @@ partial def renameCalls (r : String → String) (xs : List Inst) : List Inst := 
   | .block l b => .block l (renameCalls r b)
   | .loop l b => .loop l (renameCalls r b)
   | .ite c t e => .ite c (renameCalls r t) (renameCalls r e)
+  | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, renameCalls r b)) (renameCalls r d)
   | i => i
 
 /-- `m` with the run-time group of `Prim.Hw.rtNames` printed twice. A function is *marked* if
@@ -2617,6 +2844,17 @@ def hwDispatch (m : Flow.Module) : Flow.Module × HwPlan := Id.run do
     funcs := ((funcs.push tramp).push ref).push hw
   return ({ m with funcs := (funcs.push pred).toList, secretFns }, { copies, split, dispatchers })
 
+/-- `m` with `@preserve_none` kept only where native C can honour it: never in the wasm32
+dialect, and not on a function the runtime calls through a pointer of the default convention
+(a `par` thunk, the scheduler's `clv$dispatch`). -/
+def keepPreserveNone (wasm : Bool) (m : Flow.Module) : Flow.Module :=
+  if !m.funcs.any (·.preserveNone) then m else
+  let ptrCalled := (m.funcs.flatMap fun f => flatInsts f.body).filterMap fun
+    | .par c _ _ => some c | _ => none
+  { m with funcs := m.funcs.map fun f =>
+      if f.preserveNone && (wasm || f.name == "clv$dispatch" || ptrCalled.contains f.name) then
+        { f with preserveNone := false } else f }
+
 /-- Print a legalized module as one self-contained C11 translation unit.
 
 `.native` (`emitC`): the module must be legalized for `Target.c`; compiles with
@@ -2640,7 +2878,7 @@ wasm names need not be C identifiers. Export names must be distinct and not `mem
 Errors if the module was not legalized for the dialect's target, or is ill-formed (see the
 module doc). -/
 def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
-    (host : HostOpts := {}) : Except String String := do
+    (host : HostOpts := {}) (systemUnit := false) (linuxBare := false) (darwinBare := false) : Except String String := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if freestanding && wasm then throw "C backend: --freestanding is for `clever c`, not wasm32"
@@ -2653,9 +2891,9 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     if m.target != some .wasm then throw "C backend (wasm32): module not legalized for target wasm"
   else if m.target != some .c then throw "C backend: module not legalized for target c"
   -- only what an export reaches: the unit is entered through its exports alone
-  let m := dropUnreachable m
+  let m := keepPreserveNone wasm (dropUnreachable m)
   -- the AES group chosen at run time (SPEC-v1 §8.6): hosted native C only
-  let (m, hwPlan) := if wasm || freestanding then (m, {}) else hwDispatch m
+  let (m, hwPlan) := if wasm || freestanding || linuxBare then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !wasm && !freestanding)
   -- run-time erasure: hosted native C in one unit (`scrubMeasuredPrelude`)
   let scrubMeasured := if wasm || freestanding then {} else measuredEntries m scrubFns
@@ -2675,7 +2913,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let recs := stackGuarded m
   let guarded := if wasm then {} else recs
   let wasmStackCheck := if wasm then wasmStackChecked m recs else {}
-  if freestanding && !guarded.isEmpty then
+  if freestanding && !wasm && !(CallGraph.recursive m).isEmpty then
     throw s!"C backend (--freestanding): recursion is forbidden in freestanding mode, there is no stack check (recursive: {", ".intercalate (CallGraph.recursiveNames m)})"
   let mayTrap := if host.trapReturn then trapClosure m (if wasm then wasmStackCheck else guarded) else {}
   let mut globals : Std.HashMap String Unit := {}
@@ -2691,7 +2929,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         unless validSymbol im.name do
           throw s!"C backend: import name `{im.name}` is not a usable C identifier (invalid or reserved)"
         if globals.contains im.name then throw s!"C backend: duplicate symbol `{im.name}`"
-        pure im.name
+        pure (importCName im)
     globals := globals.insert cname ()
     imports := imports.insert im.name (cname, im)
   let mut funcs : Std.HashMap String (String × Func) := {}
@@ -2713,7 +2951,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
           throw s!"C backend: export name `{e}` is not a usable C identifier (invalid or reserved)"
         else if globals.contains e then throw s!"C backend: duplicate symbol `{e}`"
         else pure e
-      | none, _ => pure s!"clv_f{k}_{sanitize f.name}"
+      | none, _ => pure s!"{if systemUnit then "clv_sys" else "clv_f"}{k}_{sanitize f.name}"
     globals := globals.insert cname ()
     funcs := funcs.insert f.name (cname, f)
   let mut datas : Std.HashMap String String := {}
@@ -2741,9 +2979,8 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
       structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
   -- prototypes
-  -- (arrays: appending to a list copies it, which is quadratic in the number of functions)
-  let mut protos : Array String := #[]
-  let mut exportSigs : Array String := #[]
+  let mut protos : List String := []
+  let mut exportSigs : List String := []
   for f in m.funcs do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
     let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
@@ -2753,11 +2990,17 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     | some e =>
       if wasm then
         let cold := if f.cold then "cold, noinline, " else ""
-        protos := protos.push s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"
-        exportSigs := exportSigs.push (s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else ""))
+        protos := protos ++ [s!"__attribute__(({cold}export_name(\"{e}\"))) {sig};"]
+        exportSigs := exportSigs ++ [s!"{e}: {sig};" ++ (if f.sret then "  (sret)" else "")]
       else
-        protos := protos.push (fsAttr ++ sig ++ (if f.cold then " __attribute__((cold, noinline));" else ";"))
-        exportSigs := exportSigs.push (sig ++ ";" ++ (if f.sret then "  (sret)" else ""))
+        let linkage := if linuxBare && systemUnit && (e == "sysio_boot" || e == "sysio_worker" || e == "sysio_thread" || e == "sysio_bzero" ||
+              ["sysio_memcpy", "sysio_memmove", "sysio_memset", "sysio_memcmp", "sysio_strlen"].contains e)
+            then "__attribute__((used)) "
+            else if systemUnit && e.startsWith "sysio_" then "static __attribute__((unused)) " else ""
+        let asmName := if linuxBare && systemUnit && (e.startsWith "sysio_mem" || e == "sysio_strlen" || e == "sysio_bzero")
+            then " __asm__(\"" ++ (if darwinBare then "_" else "") ++ (e.drop 6).toString ++ "\")" else ""
+        protos := protos ++ [linkage ++ fsAttr ++ sig ++ asmName ++ (if f.cold then " __attribute__((cold, noinline));" else ";")]
+        exportSigs := exportSigs ++ [sig ++ ";" ++ (if f.sret then "  (sret)" else "")]
     | none =>
       -- a function that takes or returns a `Vec` is always inlined (SPEC-v1 §4.7): a call
       -- would pass vectors through the ABI and hide them from the caller's schedule
@@ -2766,20 +3009,20 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
       -- directly to the instruction with zero call overhead
       let hwInline := f.hw.any fun n => (Prim.Hw.find? n).any (·.alwaysInline)
       if f.results.any isVec || f.paramTys.any isVec || hwInline then
-        protos := protos.push ("static inline " ++ fsAttr ++ sig ++ " __attribute__((unused, always_inline));")
+        protos := protos ++ ["static inline " ++ fsAttr ++ sig ++ " __attribute__((unused, always_inline));"]
       else
         let attrs := ", ".intercalate ("unused" :: layoutAttrs f)
-        protos := protos.push ((if f.alwaysInline then "static inline " else "static ") ++ fsAttr ++ sig ++
-          s!" __attribute__(({attrs}));")
+        protos := protos ++ [(if f.alwaysInline then "static inline " else "static ") ++ fsAttr ++ sig ++
+          s!" __attribute__(({attrs}));"]
     if guarded.contains f.name then
       -- the body of a function with a stack check (`guardName`) has its layout attributes too
       let attrs := ", ".intercalate ("unused" :: layoutAttrs f)
-      protos := protos.push ("static " ++ hwAttr hwPlan f.name ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));")
+      protos := protos ++ ["static " ++ hwAttr hwPlan f.name ++ (← guardSignature cname f locals) ++ s!" __attribute__(({attrs}));"]
   let allInsts0 := m.funcs.flatMap fun f => flatInsts f.body
   let usedExt : Std.HashMap String Unit := allInsts0.foldl (fun h i => match i with
     | .call .extern _ n _ => h.insert n () | _ => h) {}
   let extImports := m.imports.filter fun im =>
-    !isMmioSymbol im.name && (!freestanding || usedExt.contains im.name)
+    !isMmioSymbol im.name && (!(freestanding || systemUnit || linuxBare) || usedExt.contains im.name)
   if freestanding && !extImports.isEmpty then
     throw s!"C backend (--freestanding): forbidden external imports: {", ".intercalate (extImports.map (·.name))}"
   let importSig (im : Import) (cname : String) : String :=
@@ -2791,12 +3034,29 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let importDecls := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) =>
         s!"__attribute__((import_module(\"{im.module}\"), import_name(\"{im.name}\"))) extern {sig};"
-    else importSigs.map (s!"extern " ++ · ++ ";")
+    else
+      (if extImports.any (fun im => im.fixed.isSome || isHostImport im) then hostImportPrelude else []) ++
+      (extImports.zip importSigs |>.map fun (im, sig) => match im.fixed with
+        | some k => variadicImportDecl im k
+        | none =>
+          if darwinBare && systemUnit && im.name.startsWith "sysabi_darwin_" then
+            let symbol := (im.name.drop 14).toString
+            let decl := if ["openat", "fcntl"].contains symbol then
+              let parts := sig.splitOn ", "
+              ", ".intercalate parts.dropLast ++ ", ...)"
+            else sig
+            "extern " ++ decl ++ " __asm__(\"_" ++ symbol ++ "\");"
+          else if systemUnit then "static " ++ sig ++ ";"
+          else hostImportDecl im sig)
   let importDoc := if wasm then
       extImports.zip importSigs |>.map fun (im, sig) => s!"{im.module}.{im.name}: {sig}"
-    else importSigs
+    else extImports.map fun im => match im.fixed with
+      | some k =>
+        let fixed := (im.params.take k).zipIdx.map fun (t, i) => declare t s!"a{i}"
+        s!"{retTyName im.results} {im.name}({", ".intercalate (fixed ++ ["..."])})"
+      | none => importSig im im.name
   -- data segments (only referenced ones, to stay warning-free)
-  let refs : Std.HashSet String := m.funcs.foldl (fun h f => (dataRefs f.body).foldl (·.insert ·) h) {}
+  let refs := m.funcs.flatMap (dataRefs ·.body)
   let dataLines := m.datas.zipIdx.flatMap fun (d, k) =>
     if refs.contains d.name then emitData s!"clv_d{k}_{sanitize d.name}" d else []
   -- bodies
@@ -2806,10 +3066,17 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let tasksPar := !wasm && !freestanding && !host.trapReturn && m.funcs.any (·.name == "clv$sched$run")
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
     throw "C backend (--freestanding): suspend/task runtime is forbidden in freestanding mode"
-  let mut bodies : Array String := #[]
-  for f in m.funcs do
+  -- every function on its own, in parallel tasks, in module order (the first error is the error)
+  let defs ← Par.parMapE (fun f => do
     let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
-    bodies := bodies ++ (← funcDefLines mc funcs wasm tasksPar cname f)
+    if linuxBare && (f.name == Locked.lockFn || f.name == Locked.unlockFn) then
+      let locals : Std.HashMap LocalId Local := f.locals.foldl (fun h l => h.insert l.id l) {}
+      let some p := f.params.head?.bind locals.get? | throw "missing lock address"
+      let op := if f.name == Locked.lockFn then "sysio_lock" else "sysio_unlock"
+      pure [(← signature cname f locals) ++ " { " ++ op ++ "(" ++ lname p ++ "); }"]
+    else
+      funcDefLines mc funcs wasm tasksPar cname f) m.funcs.toArray
+  let mut bodies : List String := defs.toList.flatten
   -- `--trap=return`: the export wrappers, `clv_trap_status` and `clv_reset`
   if host.trapReturn then
     for ((fname, e), k) in wrapped.zipIdx do
@@ -2818,26 +3085,27 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
         throw s!"C backend: export name `{e}` is not a usable C identifier (invalid, reserved or taken)"
       let (sig, lines) ← trapWrapper (if wasm then s!"clv_x{k}_{sanitize e}" else e) cname f
       if wasm then
-        bodies := (bodies.push s!"__attribute__((export_name(\"{e}\"))) {sig};") ++ lines
-        exportSigs := exportSigs.push s!"{e}: {sig};"
+        bodies := bodies ++ [s!"__attribute__((export_name(\"{e}\"))) {sig};"] ++ lines
+        exportSigs := exportSigs ++ [s!"{e}: {sig};"]
       else
         bodies := bodies ++ lines
-        exportSigs := exportSigs.push (sig ++ ";")
-    let heapReset := (flatInsts (m.funcs.flatMap (·.body))).any fun
-      | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false
+        exportSigs := exportSigs ++ [sig ++ ";"]
+    let heapReset := usesHeapRt (flatInsts (m.funcs.flatMap (·.body)))
+    let arenaReset := usesArenas (flatInsts (m.funcs.flatMap (·.body)))
     let attr (e : String) := if wasm then s!"__attribute__((export_name(\"{e}\"))) " else ""
-    bodies := bodies ++ #[
+    bodies := bodies ++ [
       "/* --trap=return (SPEC-v3 §2.4): the status of the trapped call, 0 when none */",
       attr "clv_trap_status" ++ "uint32_t clv_trap_status(void) { return CLV_TRAP_LOAD(); }",
       "/* the host must call this after a trap, before the next call: it frees every live heap",
       "   block and restores the state right after initialisation */",
-      attr "clv_reset" ++ "void clv_reset(void) {" ++ (if heapReset then " clv_heap_reset();" else "") ++
+      attr "clv_reset" ++ "void clv_reset(void) {" ++ (if arenaReset then " clv_arena_reset();" else "") ++
+        (if heapReset then " clv_heap_reset();" else "") ++
         " CLV_TRAP_CLEAR(); }", ""]
-    exportSigs := exportSigs ++ #["uint32_t clv_trap_status(void);", "void clv_reset(void);"]
-  let exportSigL := exportSigs.toList
-  let header := if wasm then wasm32AbiComment exportSigL importDoc ++ wasm32Prelude
-    else if freestanding then freestandingAbiComment exportSigL ++ freestandingPrelude
-    else abiComment exportSigL importDoc ++ runtimePrelude
+    exportSigs := exportSigs ++ ["uint32_t clv_trap_status(void);", "void clv_reset(void);"]
+  let header := if wasm then wasm32AbiComment exportSigs importDoc ++ wasm32Prelude
+    else if freestanding then freestandingAbiComment exportSigs ++ freestandingPrelude
+    else if linuxBare then []
+    else abiComment exportSigs importDoc ++ runtimePrelude
   -- v1 extras, printed only for modules that use them (v0 programs print as before)
   let allInsts := m.funcs.flatMap fun f => flatInsts f.body
   let hasMmio := allInsts.any fun | .call .extern _ n _ => isMmioSymbol n | _ => false
@@ -2852,20 +3120,21 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
     (if vecTys.isEmpty then [] else
       (if wasm then [simd128Marker] else []) ++
       vecTys.flatMap (fun (l, n) => VecPrim.cTypedefs l n) ++ [""]) ++
-    (let p := Prim.cPrelude wasm prims; if p.isEmpty then [] else p ++ [""]) ++
+    (let p := Prim.cPrelude wasm prims (headers := !linuxBare); if p.isEmpty then [] else p ++ [""]) ++
     (if allInsts.any (· matches .assume ..) then assumePrelude freestanding ++ [""] else []) ++
     (if !wasm && m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
       musttailPrelude ++ [""] else []) ++
     (if m.funcs.any (fun f => f.musttail && guarded.contains f.name) then
       musttailCCPrelude ++ [""] else []) ++
+    (if !wasm && m.funcs.any (·.preserveNone) then preserveNonePrelude ++ [""] else []) ++
     (if m.funcs.any coldCC then coldCCPrelude ++ [""] else []) ++
     (if host.trapReturn then trapPrelude wasm else []) ++
     (if scrubFns.isEmpty || scrubFns.fold (fun z _ n => z && n == 0) true then [] else
-      zeroizePrelude wasm freestanding (measured := !scrubMeasured.isEmpty) ++ [""]) ++
+      zeroizePrelude wasm (freestanding || linuxBare) (measured := !scrubMeasured.isEmpty) ++ [""]) ++
     (if ditFns.isEmpty then [] else ditPrelude ++ [""]) ++
-    (if allInsts.any (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false) then
-      if host.trapReturn || host.heapHost then heapHostPrelude m host
-      else (if tasksPar || unsafeThreads m then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m
+    (if !linuxBare && usesHeapRt allInsts then
+      if host.trapReturn || host.heapHost then heapHostPrelude m host (usesArenas allInsts)
+      else (if tasksPar || unsafeThreads m then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m (usesArenas allInsts)
      else []) ++
     -- SPEC-v2 §1.7: a `--check-elisions` build is a test build; it must check its assumptions
     (if allInsts.any (fun | .assume _ o => o.startsWith "elided:" | _ => false) then
@@ -2873,20 +3142,25 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
        "#error \"built with --check-elisions: compile with -DCLEVER_CHECK_ASSUMES\"",
        "#endif", ""] else []) ++
     (if !wasmStackCheck.isEmpty then stackPreludeWasm
-     else if !guarded.isEmpty then stackPrelude (stackReserve m guarded)
+     else if !linuxBare && !guarded.isEmpty then stackPrelude (stackReserve m guarded)
      else []) ++
     (if wasm then
        let need := wasmStaticStack m
        let eff := if host.debugFile.isSome then 2 * need else need
+       -- `need` counts one turn of a recursion. Unoptimized frames are several times larger, so
+       -- a depth that the program reaches without `-g` would not fit in 64 KiB: 1 MiB
+       let eff := if host.debugFile.isSome && !wasmStackCheck.isEmpty then max eff 1048576 else eff
+       -- SPEC-v3 §2.5: with `@limits(stack = N)` the real stack is at least 8 × N + 1 MiB
+       let eff := if m.limits.abstractStack.isSome then max eff m.limits.stack else eff
        if eff > 65536 then
          let pages := ((eff + 65535) / 65536) * 65536
          [s!"{wasmStackSizePrefix}{pages} */", ""]
        else []
      else []) ++
-    (if parNames.isEmpty || wasm then [] else parPrelude ++ [""]) ++
-    (if tasksPar then tasksPrelude ++ [""] else []) ++
+    (if parNames.isEmpty || wasm || linuxBare then [] else parPrelude ++ [""]) ++
+    (if tasksPar && !linuxBare then tasksPrelude ++ [""] else []) ++
     (let hws := (m.funcs.filterMap (·.hw)).eraseDups.filterMap Prim.Hw.find?
-     if hws.isEmpty then [] else
+     if hws.isEmpty || linuxBare then [] else
        (if hwPlan.isEmpty then [] else Prim.Hw.rtPrelude) ++
        (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
        (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
@@ -2897,11 +3171,11 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
   let parTramps := if wasm then [] else parNames.flatMap fun c =>
     [s!"static void clv_par_{c}(void *ctx, uint64_t lo, uint64_t hi) \{ {c}((uint8_t *)ctx, lo, hi); }", ""]
   let header := header ++ extras ++ (if count then countingPrelude m else [])
-  let lines := header ++
+  let lines := (if systemUnit then extras else header) ++
     (if structs.isEmpty then [] else structs ++ [""]) ++
     (if importDecls.isEmpty then [] else importDecls ++ [""]) ++
-    (if protos.isEmpty then [] else protos.toList ++ [""]) ++
-    parTramps ++ dataLines ++ bodies.toList
+    (if protos.isEmpty then [] else protos ++ [""]) ++
+    parTramps ++ dataLines ++ bodies
   let lines := match host.debugFile with
     | some f => spreadLines f host.debugCFile lines
     | none => lines
@@ -2993,36 +3267,19 @@ def dataDecl (cname : String) (d : DataSeg) : String :=
 /-- Flow instructions above which a function gets a split unit of its own. -/
 def giantInsts : Nat := 1500
 
-/-- The split C of a module before its function units are printed: everything module-wide,
-the units' names in order, and `mkUnit`, which prints one of them (`emitCSplitWith` prints them
-all; `Clever/Pkg/Build.lean` prints them a batch at a time and writes each to disk, so the
-program's C is never all in memory). -/
-structure SplitPlan where
-  sharedH    : String
-  dataC      : String
-  unitNames  : Array String
-  mkUnit     : String → Except String (String × String)
-  /-- the runtime unit `rt`, which follows the function units -/
-  rtUnit     : String × String
-  exportSigs : List String
-  exportProtos : List (String × String) := []
-  needsRt    : Bool := false
-  tasksPar   : Bool := false
-
-/-- `emitCSplitWith` up to its function units (`SplitPlan`). -/
-def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
-    (maxFnsPerUnit : Nat := 32) (unitOrder : Bool := false) : Except String SplitPlan := do
+def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
+    (maxFnsPerUnit : Nat := 32) (unitOrder : Bool := false) : Except String SplitC := do
   let wasm := dialect == .wasm32
   let freestanding := host.freestanding
   if wasm then throw "split units: the wasm32 dialect is one unit"
   if host.trapReturn || host.heapHost then throw "split units: not with --trap=return or --heap=host"
   if host.debugFile.isSome then throw "split units: not with -g"
   if m.target != some .c then throw "C backend: module not legalized for target c"
-  let m := dropUnreachable m
+  let m := keepPreserveNone false (dropUnreachable m)
   let (m, hwPlan) := if freestanding then (m, {}) else hwDispatch m
   let (scrubFns, ditFns) := secretEntries m host (dit := !freestanding)
   let guarded := stackGuarded m
-  if freestanding && !guarded.isEmpty then
+  if freestanding && !(CallGraph.recursive m).isEmpty then
     throw s!"C backend (--freestanding): recursion is forbidden in freestanding mode, there is no stack check (recursive: {", ".intercalate (CallGraph.recursiveNames m)})"
   let mut globals : Std.HashMap String Unit := {}
   let mut imports : Std.HashMap String (String × Import) := {}
@@ -3031,7 +3288,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       throw s!"C backend: import name `{im.name}` is not a usable C identifier (invalid or reserved)"
     if globals.contains im.name then throw s!"C backend: duplicate symbol `{im.name}`"
     globals := globals.insert im.name ()
-    imports := imports.insert im.name (im.name, im)
+    imports := imports.insert im.name (importCName im, im)
   let mut funcs : Std.HashMap String (String × Func) := {}
   for f in m.funcs do
     if funcs.contains f.name then throw s!"C backend: duplicate function `{f.name}`"
@@ -3102,21 +3359,18 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let tasksPar := !freestanding && m.funcs.any (·.name == "clv$sched$run")
   if freestanding && m.funcs.any (·.name == "clv$sched$run") then
     throw "C backend (--freestanding): suspend/task runtime is forbidden in freestanding mode"
-  -- one function's instructions at a time (a list of every instruction of the module, kept
-  -- until the end, was most of this phase's memory on a large program)
-  let anyInst (p : Inst → Bool) : Bool := m.funcs.any fun f => (flatInsts f.body).any p
-  let usesHeap := anyInst (fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false)
-  let usesPar := anyInst (· matches .par ..)
+  let allInsts0 := m.funcs.flatMap fun f => flatInsts f.body
+  let usesHeap := usesHeapRt allInsts0
+  let arenas := usesArenas allInsts0
   if freestanding then
-    let usedExt := m.funcs.flatMap fun f =>
-      (flatInsts f.body).filterMap fun | .call .extern _ n _ => some n | _ => none
+    let usedExt := allInsts0.filterMap fun | .call .extern _ n _ => some n | _ => none
     let bad := m.imports.filter fun im => !isMmioSymbol im.name && usedExt.contains im.name
     unless bad.isEmpty do
       throw s!"C backend (--freestanding): forbidden external imports: {", ".intercalate (bad.map (·.name))}"
   let importSig (im : Import) : String :=
     let ps := if im.params.isEmpty then "void"
       else ", ".intercalate (im.params.zipIdx.map fun (t, k) => declare t s!"a{k}")
-    s!"{retTyName im.results} {im.name}({ps})"
+    s!"{retTyName im.results} {importCName im}({ps})"
   -- the shared header
   let reserve := if guarded.isEmpty then 0 else stackReserve m guarded
   let stackLines := if guarded.isEmpty then [] else
@@ -3129,8 +3383,11 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
      "#ifndef CLV_SPLIT_RT_UNIT",
      "uint8_t *clv_halloc(uint64_t size, uint32_t align) __attribute__((visibility(\"hidden\")));",
      "void clv_hfree(uint8_t *p) __attribute__((visibility(\"hidden\")));",
-     "uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) __attribute__((visibility(\"hidden\")));",
-     "#endif", ""]
+     "uint8_t *clv_hrealloc(uint8_t *p, uint64_t size) __attribute__((visibility(\"hidden\")));"] ++
+    (if arenas then
+      ["uint32_t clv_arena_enter(void) __attribute__((visibility(\"hidden\")));",
+       "void clv_arena_exit(uint32_t d) __attribute__((visibility(\"hidden\")));"] else []) ++
+    ["#endif", ""]
   let sharedLines :=
     ["/* Clever split-unit build: the header every unit of this program includes */",
      "#ifndef CLEVER_SPLIT_SHARED_H", "#define CLEVER_SPLIT_SHARED_H"] ++
@@ -3161,7 +3418,13 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
     (if !usesHeap then [] else
       ["#define clv_halloc clv_halloc_impl", "#define clv_hfree clv_hfree_impl",
        "#define clv_hrealloc clv_hrealloc_impl"] ++
-      (if tasksPar || unsafeThreads m then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m ++
+      (if arenas then ["#define clv_arena_enter clv_arena_enter_impl",
+        "#define clv_arena_exit clv_arena_exit_impl"] else []) ++
+      (if tasksPar || unsafeThreads m then ["#define CLV_HEAP_TASKS 1"] else []) ++ heapPrelude m arenas ++
+      (if arenas then ["#undef clv_arena_enter", "#undef clv_arena_exit",
+        "__attribute__((visibility(\"hidden\"))) uint32_t clv_arena_enter(void) { return clv_arena_enter_impl(); }",
+        "__attribute__((visibility(\"hidden\"))) void clv_arena_exit(uint32_t d) { clv_arena_exit_impl(d); }"]
+       else []) ++
       ["#undef clv_halloc", "#undef clv_hfree", "#undef clv_hrealloc",
        "__attribute__((visibility(\"hidden\"))) uint8_t *clv_halloc(uint64_t size, uint32_t align) { return clv_halloc_impl(size, align); }",
        "__attribute__((visibility(\"hidden\"))) void clv_hfree(uint8_t *p) { clv_hfree_impl(p); }",
@@ -3187,7 +3450,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   -- the other functions of each group, in order
   let mut byGroup : Std.HashMap String (Array Func) := {}
   for (f, g, giant) in info do
-    if !giant then byGroup := byGroup.alter g fun a => some ((a.getD #[]).push f)
+    if !giant then byGroup := byGroup.insert g ((byGroup.getD g #[]).push f)
   for g in groups do
     let fs := byGroup.getD g #[]
     let mut b := 1
@@ -3206,7 +3469,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
   let mut byUnit : Std.HashMap String (Array Func) := {}
   for f in placed do
     let u := unitOf.getD f.name ""
-    byUnit := byUnit.alter u fun a => some ((a.getD #[]).push f)
+    byUnit := byUnit.insert u ((byUnit.getD u #[]).push f)
   -- each unit on its own (in parallel tasks; the units stay in name order, and the first
   -- error in that order is the error)
   let mkUnit (u : String) : Except String (String × String) := do
@@ -3222,7 +3485,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
         if inlineCopy g then
           copies := copies.insert n
           todo := callees g.body ++ todo
-    let copyFs := ((copies.toArray.filterMap byName.get?).qsort (fun a b => a.name < b.name)).toList
+    let copyFs := ((m.funcs.filter (copies.contains ·.name)).toArray.qsort (fun a b => a.name < b.name)).toList
     let here := defs ++ copyFs
     let insts := here.flatMap fun f => flatInsts f.body
     let calls := (here.flatMap (callees ·.body)).eraseDups
@@ -3240,11 +3503,14 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
         structNames := structNames ++ [n]
         let fields := rs.zipIdx.map fun (t, k) => declare t s!"r{k}" ++ ";"
         structs := structs ++ [n ++ " { " ++ " ".intercalate fields ++ " };"]
-    let importDecls := ims.map fun im => "extern " ++ importSig im ++ ";"
+    let importDecls := (if ims.any (fun im => im.fixed.isSome || isHostImport im) then hostImportPrelude else []) ++
+      ims.map fun im => match im.fixed with
+        | some k => variadicImportDecl im k
+        | none => hostImportDecl im (importSig im)
     let dataUsed := (insts.filterMap fun | .dataAddr _ s => some s | _ => none).eraseDups
     let dataDecls := m.datas.filterMap fun d =>
       if dataUsed.contains d.name then (datas.get? d.name).map (dataDecl · d) else none
-    let mut bodies : Array String := #[]
+    let mut bodies : List String := []
     for f in copyFs ++ defs do
       let some (cname, _) := funcs.get? f.name | throw "C backend: internal error"
       bodies := bodies ++ (← funcDefLines mc funcs false tasksPar cname f)
@@ -3262,6 +3528,7 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (let p := Prim.cPrelude false prims; if p.isEmpty then [] else p ++ [""]) ++
       (if m.funcs.any (·.musttail) && bodies.any (fun l => (l.splitOn "CLV_MUSTTAIL").length > 1) then
         musttailPrelude ++ [""] else []) ++
+      (if m.funcs.any (·.preserveNone) then preserveNonePrelude ++ [""] else []) ++
       (if insts.any (fun | .assume _ o => o.startsWith "elided:" | _ => false) then
         ["#ifndef CLEVER_CHECK_ASSUMES",
          "#error \"built with --check-elisions: compile with -DCLEVER_CHECK_ASSUMES\"",
@@ -3284,21 +3551,11 @@ def emitCSplitPlan (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (if importDecls.isEmpty then [] else importDecls ++ [""]) ++
       (if dataDecls.isEmpty then [] else dataDecls ++ [""]) ++
       (if protos.isEmpty then [] else protos ++ [""]) ++
-      parTramps ++ bodies.toList
+      parTramps ++ bodies
     return (u, "\n".intercalate lines ++ "\n")
+  let units := (← Par.parMapE mkUnit unitNames.toArray (minChunk := 1)).toList
   let rtUnit := ("rt", "\n".intercalate rtLines ++ "\n")
-  let needsRt := !freestanding && (usesPar || tasksPar)
-  return { sharedH, dataC, unitNames := unitNames.toArray, mkUnit, rtUnit, exportSigs, exportProtos,
-           needsRt, tasksPar }
-
-/-- The split C of a module (see the section doc): every unit printed (in parallel tasks; the
-units stay in name order, and the first error in that order is the error). -/
-def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
-    (maxFnsPerUnit : Nat := 32) : Except String SplitC := do
-  let p ← emitCSplitPlan dialect m host maxFnsPerUnit
-  let units := (← Par.parMapE p.mkUnit p.unitNames (minChunk := 1)).toList
-  return { sharedH := p.sharedH, dataC := p.dataC, units := units ++ [p.rtUnit],
-           exportSigs := p.exportSigs, exportProtos := p.exportProtos, needsRt := p.needsRt,
-           tasksPar := p.tasksPar }
+  let needsRt := !freestanding && (allInsts0.any (· matches .par ..) || tasksPar)
+  return { sharedH, dataC, units := units ++ [rtUnit], exportSigs, exportProtos, needsRt, tasksPar }
 
 end Clever.Backend.C

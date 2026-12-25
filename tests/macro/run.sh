@@ -6,7 +6,9 @@
 #  * a stale fields.gen.clvr fails the build with a message naming `clever gen --update`,
 #    which rewrites it;
 #  * an expansion that declares a name not given in the arguments, or that contains
-#    `generate`, is an error.
+#    `generate`, is an error;
+#  * `clever expand --derive tests/macro/derive.clvr` prints the impls `@derive` generates
+#    (SPEC-v3 §3.6) as recorded in derive.expanded.txt.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 C=${CLEVER:-.lake/build/bin/clever}
@@ -39,3 +41,10 @@ for bad in hidden_name recursive; do
     || { echo "macro: err_$bad: got"; cat "$tmp/err"; exit 1; }
 done
 echo "macro: fields.gen.clvr is current; 5 calls as modelled; stale and bad expansions refused"
+
+# `clever expand --derive` (SPEC-v3 §3.6): the derived impls as Clever text, as recorded
+"$C" expand --derive tests/macro/derive.clvr | diff -u tests/macro/derive.expanded.txt - \
+  || { echo "macro: expand --derive differs from derive.expanded.txt"; exit 1; }
+"$C" expand tests/macro/derive.clvr --derive | cmp -s tests/macro/derive.expanded.txt - \
+  || { echo "macro: expand F --derive"; exit 1; }
+echo "macro: expand --derive prints the recorded impls"

@@ -170,6 +170,8 @@ def exec (Γ : Ctx) (fuel : Nat) : Inst → St → Out
     match opnd s c with
     | some v => if v ≠ 0 then execL Γ fuel t s else execL Γ fuel e s
     | none => .err
+  -- outside the proved fragment: `emitRaw` unswitches first
+  | .switch .., _ => .err
   | .bin d op w a b, s => step Γ (.bin d op w a b) s
   | .not d w a, s => step Γ (.not d w a) s
   | .zext d f t a, s => step Γ (.zext d f t a) s
@@ -199,6 +201,8 @@ def exec (Γ : Ctx) (fuel : Nat) : Inst → St → Out
   | .halloc d n a, s => step Γ (.halloc d n a) s
   | .hfree p, s => step Γ (.hfree p) s
   | .hrealloc d p n, s => step Γ (.hrealloc d p n) s
+  | .arenaEnter d, s => step Γ (.arenaEnter d) s
+  | .arenaExit a, s => step Γ (.arenaExit a) s
 
 def execL (Γ : Ctx) (fuel : Nat) : List Inst → St → Out
   | [], s => .next s

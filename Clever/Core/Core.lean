@@ -1,7 +1,6 @@
-import Clever.Syntax.Token
+import Clever.Gpu.IR
 import Clever.Core.Types
 import Clever.Prim
-import Clever.NameIx
 
 /-!
 # Clever.Core.Core — typed Core IR
@@ -392,6 +391,11 @@ inductive SliceOp where
   `and`, `or` args `[v]`, the old value; `cas` args `[expected, new]`, whether it stored.
   Not a write of the place (the cell is changed through `&`), but never pure. -/
   | atomic (op : AtomicOp)
+  /-- `arena { body }` (SPEC-v3 §2.6): places `[]`, args `[body]`, the type the body's (heap
+  free, checked by `Clever/Core/Arenas.lean`). Lower opens an arena (`Inst.arenaEnter`), runs
+  the body as a scope of its own (its drops, then `Inst.arenaExit`, also on every `return` or
+  `break` that leaves it), and closes it; everywhere else the body is just evaluated. -/
+  | arena
   deriving Repr, BEq, Inhabited
 
 /-- Does the operation write its first place? -/
@@ -423,6 +427,8 @@ def SliceOp.isBuf : SliceOp → Bool
 def SliceOp.allocates : SliceOp → Bool
   | .bufWithCap | .bufZeros | .bufPush | .bufPushInt .. | .bufAppend | .bufResize
   | .bufResizeUninit | .bufTruncate | .bufSwap | .bufOfSlice | .rawAlloc => true
+  -- opening an arena takes memory of its own (its first chunk)
+  | .arena => true
   | _ => false
 
 mutual
@@ -614,6 +620,16 @@ def Place.ty : Place → Ty
   | .var t .. | .const t .. | .index t .. | .field t .. | .sub t .. | .records t ..
   | .variantField t .. => t
 
+/-- The place `p` seen as a `t` (a map as the bytes or the record it is in memory). -/
+def Place.withTy (t : Ty) : Place → Place
+  | .var _ n m => .var t n m
+  | .const _ n => .const t n
+  | .index _ p b i c => .index t p b i c
+  | .field _ b r n i => .field t b r n i
+  | .sub _ p b o n c => .sub t p b o n c
+  | .records _ p b o n c => .records t p b o n c
+  | .variantField _ b v f => .variantField t b v f
+
 /-- The variable (or `const`) at the root of a place (`a` in `a[i][j]`). -/
 def Place.root : Place → String
   | .var _ n _ => n
@@ -758,6 +774,7 @@ def Eff.join (a b : Eff) : Eff :=
 `body` (whose value is the result) or executes `Stmt.ret`; a body whose every path returns
 ends in `Expr.unreachable ret` (invariant 8). -/
 structure Func where
+  origin : ModuleOrigin := .user
   pos      : Pos := {}
   name     : String
   params   : List Param
@@ -817,6 +834,8 @@ structure Func where
   inlineAlways : Bool := false
   /-- `@musttail` (SPEC-v3 §6.13): no meaning; a stack bound (`Flow.TailCall`). -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): no meaning; the C calling convention. -/
+  preserveNone : Bool := false
   /-- `pure extern fun` (SPEC-v3 §4.5): deterministic, no side effects. -/
   isPure   : Bool := false
   /-- `pure extern fun f(..) models g` (SPEC-v3 §4.7): in model mode (the default) every
@@ -827,6 +846,10 @@ structure Func where
   existsProof : Option String := none
   /-- The host symbol of a capability member (`@symbol("sym")`, SPEC-v3 §4.6). -/
   hostSymbol : Option String := none
+  /-- `@variadic(N)` on an extern (issue #57): `some k`, the host function is C variadic and
+  its last `k` parameters are passed through `...` (counted from the end, so the count stays
+  right when a `--caps=host` build erases the receiver). -/
+  varArgs : Option Nat := none
   /-- Type parameters (SPEC-v3 §3.2): `[]` for a monomorphic function. A generic function
   is kept in `Program.generics`; `Program.funcs` holds its instances, made by Mono. -/
   tparams : List String := []
@@ -876,16 +899,43 @@ structure Const where
   value : Value
   deriving Repr, BEq, Inhabited
 
-/-- `@sandbox(connect = [..], listen = [..])`: the TCP ports the kernel sandbox allows the
-program's executable (`Backend.Sandbox`). -/
+/-- `@sandbox(connect = [..], listen = [..], read = [..])`: what the kernel sandbox allows the
+program's executable beyond its capabilities (`Backend.Sandbox`): the TCP ports, and the
+absolute paths it may read beneath (never write). A key left out allows nothing. -/
 structure NetPolicy where
   connect : List Nat := []
   listen : List Nat := []
+  /-- `read = ["/etc", ..]`: absolute, normalized paths, readable (not writable) beneath. -/
+  read : List String := []
   deriving Repr, BEq, Inhabited
+
+/-- A stack check point of the abstract stack limit (SPEC-v3 §2.5, `Core.StackCost`): an
+`export`, `main`, or a member of a recursive strongly connected component of the Core call
+graph. `chain` is `chainCost(f)`: the largest sum of `frameCost`s over the call paths that
+start at `f` and stop before the next check point; `path` is one such path, `f` first. -/
+structure StackPoint where
+  name      : String
+  pos       : Pos := {}
+  frame     : Nat
+  chain     : Nat
+  path      : List String
+  isExport  : Bool := false
+  recursive : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- The largest `@limits(stack = ..)`: 1 MiB, the default stack (SPEC-v3 §2.5). A chain is at
+least 32 B, so an abstract stack this deep has at most 32768 recursive calls (65536 Flow
+calls with `requires` wrappers): the abstract check comes before the interpreter's limit of
+100000 nested calls, and the real stacks of 8 × the limit + 1 MiB stay small. -/
+def StackPoint.maxLimit : Nat := 1024 * 1024
 
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
+  shaders : Gpu.Module := {}
+  /-- `@constant` parameters of host functions, `(function, parameter)`: a `par(gpu) for`
+  that captures one reads it through the Metal `constant` address space. -/
+  constantParams : List (String × String) := []
   /-- Warnings of the front end, `LINE:COL: warning: …` (`clever check` and `clever c` print
   them; they never fail a build). -/
   warnings : List String := []
@@ -899,6 +949,12 @@ structure Program where
   ctFuncs : List (String × Func) := []
   /-- The heap limit of `@limits(heap = ..)` in bytes (SPEC-v3 §2.5); `none`: the default. -/
   heapLimit : Option Nat := none
+  /-- The abstract stack limit of `@limits(stack = ..)` in bytes (SPEC-v3 §2.5); `none`: no
+  abstract stack limit (no check point is instrumented). -/
+  stackLimit : Option Nat := none
+  /-- The stack check points and their costs (`Core.StackCost.run`, after `ParOutline`), set
+  only when `stackLimit` is; `Flow.StackLimit` instruments them. -/
+  stackPoints : List StackPoint := []
   /-- The seed of the deterministic scheduler for the exported `suspend` functions
   (SPEC-v3 §10.3: `clever run --seed S`, default 0). -/
   concSeed : Nat := 0
@@ -942,29 +998,14 @@ structure Program where
   sealed : List String := []
   deriving Repr, BEq, Inhabited
 
-/-- The thread slots of the compiled `Program.findFunc?` (`Clever.NameIx`). -/
-initialize Program.funcSlots : Array (IO.Ref (Array (NameIx.Cached Func))) ←
-  (List.range 64).toArray.mapM fun _ => IO.mkRef #[]
-
-/-- `Program.findFunc?` as compiled: equal to `List.find?` (the index keeps the first function
-of each name). Passes look a callee up at every call site. -/
-unsafe def Program.findFuncImpl (p : Program) (n : String) : Option Func :=
-  NameIx.findImpl Program.funcSlots (·.name) p.funcs n
-
-/-- `fs.find? (·.name == n)`, compiled as `Program.findFunc?` is (for passes that keep only the
-function list). -/
-unsafe def findFuncInImpl (fs : List Func) (n : String) : Option Func :=
-  NameIx.findImpl Program.funcSlots (·.name) fs n
-
-@[implemented_by findFuncInImpl]
-def findFuncIn? (fs : List Func) (n : String) : Option Func := fs.find? (·.name == n)
-
 namespace Program
 
 def recordEnv (p : Program) : RecordEnv := p.datas
 
-@[implemented_by Program.findFuncImpl]
 def findFunc? (p : Program) (n : String) : Option Func := p.funcs.find? (·.name == n)
+/-- `findFunc?` as a table, for a pass that looks up every call. -/
+def funcIndex (p : Program) : Std.HashMap String Func :=
+  p.funcs.foldr (fun f m => m.insert f.name f) {}
 def findConst? (p : Program) (n : String) : Option Const := p.consts.find? (·.name == n)
 def findData? (p : Program) (n : String) : Option DataDef := RecordEnv.find? p.datas n
 def findLaw? (p : Program) (n : String) : Option Law := p.laws.find? (·.name == n)

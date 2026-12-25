@@ -1,4 +1,4 @@
-import Clever.Syntax.Token
+import Clever.Gpu.IR
 
 /-!
 # Clever.Syntax.AST — surface syntax tree for Clever v0
@@ -175,6 +175,10 @@ inductive Expr where
   /-- `{ x, y -> body }` (SPEC-v3 §3.5); `params = none` for `{ body }` without an arrow (the
   implicit `it`, or no parameter). Only an argument of a function-typed parameter. -/
   | lambda (pos : Pos) (params : Option (List (Pos × String))) (body : List Stmt)
+  /-- `arena { body }` (SPEC-v3 §2.6): the block `body` (an `Expr.block`) run inside a fresh
+  arena; `arena` is a keyword only right before `{`, so a variable may still be called
+  `arena`. -/
+  | arena (pos : Pos) (body : Expr)
 
 /-- One pattern of a `when` with a subject. -/
 inductive WhenPat where
@@ -189,9 +193,9 @@ inductive WhenPat where
 inductive WhenSArm where
   | mk (pos : Pos) (pats : List WhenPat) (body : Expr)
 
-/-- A call argument: positional (`name = none`) or named (`f = e`). -/
+/-- A call argument: positional (`name = none`), named (`f = e`), or trailing lambda (`trailing = true`). -/
 inductive Arg where
-  | mk (pos : Pos) (name : Option String) (value : Expr)
+  | mk (pos : Pos) (name : Option String) (value : Expr) (trailing : Bool := false)
 
 /-- One `cond -> body` arm of a `when`. -/
 inductive WhenArm where
@@ -271,7 +275,7 @@ def Expr.pos : Expr → Pos
   | .call p .. | .tyCall p .. | .methodCall p .. | .field p .. | .index p .. | .ifE p .. | .whenE p ..
   | .block p .. | .arrayLit p .. | .arrayRepeat p .. | .tuple p .. | .tupleField p ..
   | .vecCons p .. | .null p | .safeMember p .. | .elvis p .. | .tryE p .. | .unwrap p ..
-  | .isE p .. | .whenS p .. | .bytesLit p .. | .strLit p .. | .bufCons p .. | .parReduce p .. | .lambda p .. => p
+  | .isE p .. | .whenS p .. | .bytesLit p .. | .strLit p .. | .bufCons p .. | .parReduce p .. | .lambda p .. | .arena p .. => p
 
 def WhenSArm.pos : WhenSArm → Pos | .mk p _ _ => p
 def WhenSArm.pats : WhenSArm → List WhenPat | .mk _ ps _ => ps
@@ -281,9 +285,10 @@ def WhenPat.pos : WhenPat → Pos
   | .name p _ | .isV p _ => p
   | .lit e => e.pos
 
-def Arg.pos : Arg → Pos | .mk p _ _ => p
-def Arg.name : Arg → Option String | .mk _ n _ => n
-def Arg.value : Arg → Expr | .mk _ _ v => v
+def Arg.pos : Arg → Pos | .mk p _ _ _ => p
+def Arg.name : Arg → Option String | .mk _ n _ _ => n
+def Arg.value : Arg → Expr | .mk _ _ v _ => v
+def Arg.trailing : Arg → Bool | .mk _ _ _ tr => tr
 
 def WhenArm.pos : WhenArm → Pos | .mk p _ _ => p
 def WhenArm.cond : WhenArm → Expr | .mk _ c _ => c
@@ -317,6 +322,9 @@ structure Param where
   /-- `name: T = e` (SPEC-v3 §1.2): the default value, an expression over constants and
   earlier parameters; a call that does not give the argument evaluates it. -/
   default : Option Expr := none
+  gpuAttr : Gpu.Attr := .plain
+  /-- `@constant`: a read-only shader buffer in the Metal `constant` address space. -/
+  gpuConstant : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- A record field: `val name: T` (v0 only has `val` fields; `mutable` is reserved for `var`). -/
@@ -333,6 +341,7 @@ structure FieldDecl where
   /-- For a private field: the lines `[start, stop)` of the combined source that hold the
   declaring file, set by `Pkg.Resolve`; `none` in a source of one file (no other file). -/
   privLines : Option (Nat × Nat) := none
+  gpuAttr : Gpu.Attr := .plain
   deriving Repr, BEq, Inhabited
 
 /-- Function body forms. -/
@@ -368,6 +377,7 @@ structure LoopInv where
 /-- `[export|extern|inline] fun name(params): ret contract* body`. `ret = none` means `Unit`
 for block bodies; for expression bodies Elab may infer it from the expression. -/
 structure FunDecl where
+  origin : ModuleOrigin := .user
   pos      : Pos
   name     : String
   params   : List Param
@@ -407,6 +417,9 @@ structure FunDecl where
   isSuspend : Bool := false
   /-- `kernel fun` (SPEC-v3 §5.2): the body and its callees satisfy the GPU kernel profile. -/
   isKernel : Bool := false
+  gpuStage : Option Gpu.Stage := none
+  workgroup : List Nat := []
+  sharedVars : List Param := []
   /-- `comptime fun` (SPEC-v3 §7.3): exists only at compile time (constant initializers,
   array sizes, module arguments and other comptime functions call it); no backend and no
   Lean model sees it. -/
@@ -424,6 +437,8 @@ structure FunDecl where
   inlineAlways : Bool := false
   /-- `@musttail` (SPEC-v3 §6.13): calls into the recursive group are tail calls. -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): the C calling convention that saves no register. -/
+  preserveNone : Bool := false
   /-- `pure extern fun` (SPEC-v3 §4.5, §4.7): deterministic, no side effects. -/
   isPure   : Bool := false
   /-- `models g` on a `pure extern` (SPEC-v3 §4.7): `g` is its meaning. -/
@@ -434,6 +449,10 @@ structure FunDecl where
   /-- `@symbol("sym")` on a capability member (SPEC-v3 §4.4, §4.6): the host symbol a
   `--caps=host` build calls (default `C_m` for member `m` of `cap class C`). -/
   hostSymbol : Option String := none
+  /-- `@variadic(N)` on an `extern fun` (issue #57): the host function is a C variadic
+  function whose first `N` parameters (not counting a capability member's receiver `this`)
+  are its fixed parameters, and the rest are passed through `...`. With its position. -/
+  variadic : Option (Pos × Nat) := none
   /-- A member of `cap class C` (SPEC-v3 §4.4): `some C`. Its first parameter is the
   receiver `this`. -/
   capOf    : Option String := none
@@ -495,6 +514,7 @@ structure DerivedProofs where
 
 /-- `data Name(val f1: T1, val f2: T2)` -/
 structure DataDecl where
+  gpu : Bool := false
   pos    : Pos
   name   : String
   fields : List FieldDecl
@@ -614,11 +634,12 @@ inductive Decl where
   | limits (pos : Pos) (heap : Option Nat) (stack : Option Nat)
   /-- `@budget(code = N unit)` (SPEC-v3 §6.7): the code-size budget in bytes. -/
   | budget (pos : Pos) (code : Nat)
-  /-- `@sandbox(connect = [443], listen = [8080])`: the network the program's executable may
-  use, which the kernel sandbox enforces (`Backend.Sandbox`): outbound TCP to the `connect`
-  ports, binding and accepting TCP on the `listen` ports, nothing else. A program that says it
-  always installs the sandbox (`clever c --exe`, `clever build`). -/
-  | sandbox (pos : Pos) (connect : List Nat) (listen : List Nat)
+  /-- `@sandbox(connect = [443], listen = [8080], read = ["/etc"])`: what the program's
+  executable may use beyond its capabilities' own, which the kernel sandbox enforces
+  (`Backend.Sandbox`): outbound TCP to the `connect` ports, binding and accepting TCP on the
+  `listen` ports, reading (never writing) beneath the absolute `read` paths, nothing else. A
+  program that says it always installs the sandbox (`clever c --exe`, `clever build`). -/
+  | sandbox (pos : Pos) (connect : List Nat) (listen : List Nat) (read : List String)
   /-- `@consensus` (SPEC-v3 §5.7): the program is consensus code; floats are rejected. -/
   | consensus (pos : Pos)
   /-- `@unroll` (`true`) / `@rolled` (`false`) of the range loops, by the position of their

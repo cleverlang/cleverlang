@@ -1,6 +1,7 @@
 import Clever.Syntax.Token
 import Clever.Syntax.AST
 import Clever.Syntax.Lexer
+import Clever.Syntax.Tests
 import Clever.Syntax.Parse.Script
 
 /-!
@@ -16,7 +17,9 @@ a call argument is newline-sensitive again. Where newlines are significant they 
 statement / declaration, except:
 * after a binary operator, `=`, compound assignment, `->`, `,` and an opening bracket;
 * before a binary operator that cannot start an expression (every binary operator except
-  `-`, so `a\n- b` is two statements, as in Kotlin, while `a\n+% b` and `a\n&& b` continue);
+  `-`, so `a\n- b` is two statements, as in Kotlin, while `a\n+% b` and `a\n&& b` continue;
+  a statement that starts with `-` and is not the value of its block is an error, since it is
+  nearly always a subtraction split before its operator);
 * before `.` (method / field chains), before `else` (unless it is a `when` arm `else ->`) and
   before `proof by` of a law;
 * between `)` and the body of `if`/`for`/`while`/`fun`, around `decreases`, and between `when`
@@ -165,6 +168,31 @@ def expectIdent (what : String) : P (Pos × String) := do
   | .ident n => bump_; return (t.pos, n)
   | _ => expected what
 
+/-- Why `p` cannot be a path of `@sandbox(read = [..])`, if it cannot: the kernel sandbox
+gets it as written, so it is absolute and normalized (no empty, `.` or `..` component, at
+most a trailing `/`), and it goes into a Seatbelt profile string (printable ASCII, no `"` or
+`\`). -/
+def sandboxReadPathError (p : String) : Option String :=
+  let comps := (p.drop 1).toString.splitOn "/"
+  let comps := if p.length > 1 && p.endsWith "/" then comps.dropLast else comps
+  if p.isEmpty then some "a path of `read` cannot be empty"
+  else if !p.startsWith "/" then
+    some s!"a path of `read` is absolute (starts with `/`), not \"{p}\": the kernel sandbox does not know the run's directory"
+  else if p.any fun c => c.toNat < 32 || c.toNat >= 127 || c == '"' || c == '\\' then
+    some s!"a path of `read` is printable ASCII without `\"` or `\\`, not {p.quote}"
+  else if p != "/" && comps.any (fun c => c.isEmpty || c == "." || c == "..") then
+    some s!"a path of `read` is normalized (no empty, `.` or `..` component), not \"{p}\""
+  else none
+
+/-- The `N` of `@variadic(N)` (the attribute token at `p`, its argument `arg`). -/
+def variadicCount (p : Pos) (arg : Option String) : P Nat := do
+  let some a := arg
+    | failAt p "`@variadic` needs the number of fixed parameters: `@variadic(N)`, as `@variadic(2)` for C's `int open(const char *, int, ...)`"
+  let some k := a.toNat?
+    | failAt p s!"`@variadic(N)`: N is the number of fixed parameters (digits), not `{a}`"
+  unless 0 < k do failAt p "`@variadic(0)`: a C variadic function has at least one fixed parameter before `...`"
+  return k
+
 /-- After a syntax error in a statement that starts at token `start` (the error at token
 `j`): skip to the end of the statement, the first newline or `;` outside brackets after the
 error, or to the `}` that closes the enclosing block (left for the block to read). Always
@@ -299,6 +327,10 @@ def peekBinOp : P (Option (BinOp × Nat)) := do
       | some op => return (if op == .sub then none else some (op, j))
       | none => return none
     else return none
+
+/-- The error for a statement that starts with `-` and whose value is not used. -/
+def unusedMinus (p : Pos) : String :=
+  p.errorAt "this line starts with `-`, so it is a statement of its own and its value is not used; to subtract from the line above, end that line with `-`"
 
 /-- Convert a parsed expression to an assignment target. -/
 def toLValue : Expr → Option LValue
@@ -492,6 +524,10 @@ partial def parseTypeBase : P TypeExpr := do
     bump_
     let arrTy ← withNl true do
       let elem ← parseType
+      -- `Array<T>`: a shader buffer or texture table of host-chosen length.
+      if [Tok.gt, .shr].contains (← peekTok) then
+        expectCloseAngle "`>` to close `Array<T>`"
+        return TypeExpr.app t.pos "Array" [elem]
       expect_ .comma "`,` and the length in `Array<T, N>`"
       let len ← parseArrayLen
       expectCloseAngle "`>` to close `Array<T, N>`"
@@ -687,7 +723,7 @@ partial def trailingLambda (args : List Arg) : P (List Arg) := do
   let t ← peek
   if t.tok != .lbrace || (← get).noTrailing then return args
   let l ← parseLambda
-  return args ++ [.mk t.pos none l]
+  return args ++ [.mk t.pos none l true]
 
 /-- At a `{`: the parameters of a lambda `{ x, y -> ..`, and the index after its `->`. -/
 partial def lambdaHeader? : P (Option (Nat × List (Pos × String))) := do
@@ -819,6 +855,11 @@ partial def parsePrimary : P Expr := do
   | .kw .break => bump_; return .block t.pos [.brk t.pos]
   | .ident n =>
     bump_
+    -- `arena { .. }` (SPEC-v3 §2.6): `arena` is contextual, a keyword only before `{` (so
+    -- `arena` stays usable as a name; a function called `arena` cannot take a trailing lambda)
+    if n == "arena" && (← peekTok) == .lbrace then
+      let (bp, ss) ← parseBlock
+      return .arena t.pos (.block bp ss)
     if n == "Vec" && (← peekTok) == .lt then
       -- `Vec<T, N>(lanes)` / `Vec<T, N>.method(args)` (v1 §7); `Vec` is a reserved type name
       bump_
@@ -865,11 +906,15 @@ partial def parsePrimary : P Expr := do
           let close ← peek
           if close.tok != .gt then failAt close.pos "not type arguments"
           bump_
-          if (← peekTok) != .lparen then failAt close.pos "not type arguments"
+          let nx ← peekTok
+          unless nx == .lparen || (nx == .lbrace && !(← get).noTrailing) do
+            failAt close.pos "not type arguments"
           pure (some tas.toList)
         catch _ => pure none
       match tyArgs? with
-      | some tas => return .tyCall t.pos n tas (← trailingLambda (← parseArgs))
+      | some tas =>
+        let args ← if (← peekTok) == .lparen then parseArgs else pure []
+        return .tyCall t.pos n tas (← trailingLambda args)
       | none => set saved
     return .ident t.pos n
   | .lparen =>
@@ -1054,17 +1099,26 @@ partial def parseBlock : P (Pos × List Stmt) := do
 partial def parseStmtsUntilClose (obPos : Pos) : P (List Stmt) := do
   withNl false do
     let mut ss : Array Stmt := #[]
+    -- an expression statement that starts with `-`, until it is known to be the block's value
+    let mut minus : Option Pos := none
     repeat
       skipSeps
       let t ← peek
       if t.tok == .rbrace then
         bump_
         break
+      if let some p := minus then
+        recordErrs (unusedMinus p)
+        minus := none
+      if t.tok == .minus && (ss.back?).any (· matches .ret ..) then
+        recordErrs (unusedMinus t.pos)
       if t.tok == .eof then
         failAt t.pos s!"expected `}` to close the block opened at {obPos}, got end of file"
       let start := (← get).i
       try
-        ss := ss.push (← parseStmt)
+        let st ← parseStmt
+        ss := ss.push st
+        if t.tok == .minus && st matches .expr .. then minus := some t.pos
         let n ← peek
         match n.tok with
         | .newline | .semi | .rbrace | .eof => pure ()
@@ -1340,7 +1394,24 @@ partial def parseWhile : P Stmt := do
 
 end
 
-def parseParam : P Param := do
+def parseGpuAttr : P Gpu.Attr := do
+  let t ← peek
+  match t.tok with
+  | .attr "builtin" (some n) => bump_; return .builtin n
+  | .attr kind arg =>
+    unless kind == "location" || kind == "binding" || kind == "specialize" do failAt t.pos s!"unexpected GPU attribute `@{kind}`"
+    let some n := arg.bind String.toNat? | failAt t.pos s!"`@{kind}` needs an unsigned index"
+    bump_
+    return match kind with | "location" => .location n | "specialize" => .specialize n | _ => .binding n
+  | _ => return .plain
+
+def parseParam (shader := false) : P Param := do
+  -- `@constant` may come before or after the interface attribute.
+  let isConstant : P Bool := do
+    if (← peekTok) == .attr "constant" none then bump_; return true else return false
+  let c1 ← isConstant
+  let gpuAttr ← if shader then parseGpuAttr else pure .plain
+  let gpuConstant := c1 || (← isConstant)
   -- a receiver (SPEC-v3 §3.4): `this` (by value), `&this`, `&mut this`, of type `This`
   let t0 ← peek
   if t0.tok == .amp || t0.tok == .ident "this" then
@@ -1363,13 +1434,17 @@ def parseParam : P Param := do
   if mode != .own then
     if let .fn _ ((.own, rt) :: rest) ret fOnce true := ty then
       failAt t.pos (recvParensHint mode rt rest ret fOnce)
+  -- On a host function, `@constant` marks a buffer that `par(gpu) for` kernels read through
+  -- the Metal `constant` address space. The shader checker reports its own misuse.
+  if gpuConstant && !shader && mode != .ref then
+    failAt t.pos "`@constant` marks a read-only `&` buffer parameter"
   -- `name: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
-  return { pos := p, name, mode, ty, default }
+  return { pos := p, name, mode, ty, default, gpuAttr, gpuConstant }
 
-def parseParams : P (List Param) := do
+def parseParams (shader := false) : P (List Param) := do
   expect_ .lparen "`(` and the parameter list"
-  withNl true (commaList .rparen parseParam)
+  withNl true (commaList .rparen (parseParam shader))
 
 /-- `(this | &this | &mut this [, params])`: the parameters of an extension function or a
 capability member over type `recv` (SPEC-v3 §4.4). -/
@@ -1407,7 +1482,8 @@ def parseConst : P ConstDecl := do
   let value ← parseExpr
   return { pos := t.pos, name, ty, value }
 
-def parseField : P FieldDecl := do
+def parseField (allowStageIO := false) : P FieldDecl := do
+  let gpuAttr ← if allowStageIO then parseGpuAttr else pure .plain
   -- `private val f: T` (SPEC-v3 §8.1, "Private fields")
   let priv ← match (← peek).tok with
     | .ident "private" => do bump_; pure true
@@ -1424,7 +1500,7 @@ def parseField : P FieldDecl := do
   let ty ← parseType
   -- `val f: T = e` (SPEC-v3 §1.2)
   let default ← if (← peekTok) == .assign then do bump_; some <$> parseExpr else pure none
-  return { pos := t.pos, name, ty, mutable, default, priv }
+  return { pos := t.pos, name, ty, mutable, default, priv, gpuAttr }
 
 /-- `<A, B>` after the name of a `data` or `enum` (SPEC-v3 §3.2), if present. -/
 def parseTypeParams : P (List (Pos × String)) := do
@@ -1471,12 +1547,50 @@ def parseTraitRef (what : String) : P (Pos × String) := do
   expectCloseAngle s!"`>` to close `{n}<..>`"
   return (p, s!"{n}<{", ".intercalate args}>")
 
+/-- Merge trait bound lists by type parameter name, preserving trait order without duplicates. -/
+def mergeBounds (base extra : List (String × List String)) : List (String × List String) :=
+  extra.foldl (fun acc (v, bs) =>
+    if acc.any (·.1 == v) then
+      acc.map fun (k, cur) => if k == v then (k, (cur ++ bs).eraseDups) else (k, cur)
+    else acc ++ [(v, bs.eraseDups)]) base
+
+/-- Optional `where T: Tr1 + Tr2, U: Codec<Scale>` clause after a `fun` or `impl` header
+(SPEC-v3 §3.2). -/
+def parseWhereBounds (tparams : List (Pos × String)) (what : String) :
+    P (List (String × List String)) := do
+  let (wt, wk) ← peekPastNl
+  unless wt.tok == .ident "where" do return []
+  jumpTo (wk + 1)
+  skipNls
+  let mut out : List (String × List String) := []
+  repeat
+    let (tp, tn) ← expectIdent "a type parameter name after `where`"
+    unless tparams.any (·.2 == tn) do
+      failAt tp s!"unknown type parameter `{tn}` in `where` clause of {what}"
+    expect_ .colon s!"`:` and a trait bound after `{tn}` in `where` clause"
+    let mut bs : List String := [(← parseTraitRef "a trait name after `:`").2]
+    while (← peekTok) == .plus do
+      bump_
+      bs := bs ++ [(← parseTraitRef "a trait name after `+`").2]
+    out := mergeBounds out [(tn, bs)]
+    let (nt, nk) ← peekPastNl
+    if nt.tok == .comma then
+      jumpTo (nk + 1)
+      skipNls
+      let s ← get
+      let nextIsBound := match (tokAt s s.i).tok, (tokAt s (s.i + 1)).tok with
+        | .ident _, .colon => true
+        | _, _ => false
+      unless nextIsBound do break
+    else break
+  return out
+
 /-- `fun name(params)[: T] contract* body` (`fun` not yet consumed; `start` = first keyword).
 Contract clauses (`requires e`, `ensures e [proof by ...]`, v1 §6) sit between the signature
 and the body, one per line. -/
 def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
     (recv : Option String := none) (inTrait : Bool := false)
-    (implRecvTy : Option TypeExpr := none) : P FunDecl := do
+    (implRecvTy : Option TypeExpr := none) (implTps : List (Pos × String) := []) (gpuStage : Option Gpu.Stage := none) : P FunDecl := do
   let after := if isExport then "after `export`" else if isExtern then "after `extern`"
     else if isInline then "after `inline`" else ""
   expect_ (.kw .fun) s!"`fun` {after}"
@@ -1520,7 +1634,7 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       pure (name ++ "$" ++ m, ← parseRecvParams np name recvTy)
     else match recv with
       | some r => pure (name, ← parseRecvParams np r implRecvTy)
-      | none => pure (name, ← parseParams)
+      | none => pure (name, ← parseParams gpuStage.isSome)
   -- the result type may start the next line (`fun f(...)\n    : (U64, Bool) {`)
   let (rt, rk) ← peekPastNl
   let ret ← if rt.tok == .colon then do jumpTo (rk + 1); some <$> parseType else pure none
@@ -1531,6 +1645,9 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       let (gp, g) ← expectIdent "the name of the model function after `models`"
       pure (some (gp, g))
     else pure none
+  -- `where T: Codec<Scale>` after the signature (SPEC-v3 §3.2)
+  let whereBs ← parseWhereBounds (implTps ++ tparams) s!"`{name}`"
+  bounds := mergeBounds bounds whereBs
   let mut reqs : Array (Pos × Expr) := #[]
   let mut enss : Array EnsuresDecl := #[]
   let mut existsProof : Option (Pos × String) := none
@@ -1598,6 +1715,7 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
              decreases := dec, decreasesPos := decPos, tparams, bounds, traitReq := true }
   let outerInvs := (← get).loopInvs
   modify fun s => { s with loopInvs := #[] }
+  let mut sharedVars : List Param := []
   let body ← match n.tok with
     | .assign =>
       jumpTo (j + 1)
@@ -1606,14 +1724,25 @@ def parseFun (start : Pos) (isExport isExtern : Bool) (isInline : Bool := false)
       pure (FunBody.expr e)
     | .lbrace =>
       jumpTo j
-      let (p, ss) ← parseBlock
-      pure (FunBody.block p ss)
+      let ob ← expect .lbrace "`{`"
+      skipSeps
+      while (← peekTok) == .attr "shared" none do
+        let attr ← bump
+        unless gpuStage == some .compute do failAt attr.pos "`@shared` requires a compute entry point"
+        expect_ (.kw .var) "`var` after `@shared`"
+        let (pos, name) ← expectIdent "a workgroup array name"
+        expect_ .colon "a type for the workgroup array"
+        let ty ← parseType
+        sharedVars := sharedVars ++ [{ pos, name, ty }]
+        unless (← peekTok) matches .semi | .newline | .rbrace do expected "a newline after the shared array"
+        skipSeps
+      pure (FunBody.block ob.pos (← parseStmtsUntilClose ob.pos))
     | _ => failAt n.pos s!"expected `=` or `{"{"}` to start the body of `{name}`, got \
         {n.tok.describe}"
   let loopInvs := (← get).loopInvs.toList
   modify fun s => { s with loopInvs := outerInvs }
   return { pos := start, name, params, ret, body, isExport, isExtern, isInline, requires, ensures,
-           decreases := dec, decreasesPos := decPos, tparams, bounds, loopInvs }
+           decreases := dec, decreasesPos := decPos, tparams, bounds, loopInvs, gpuStage, sharedVars }
 
 /-- One method of an inherent `impl Head { .. }` block: `fun`, `inline fun`, `partial fun`,
 `unsafe [partial] fun`, `suspend fun`, `const fun`, `comptime [partial] fun`, or
@@ -1647,7 +1776,7 @@ def parseInherentImplMethod (headName : String) (headTy : TypeExpr)
     failAt n.pos s!"expected `fun` or `{"}"}` in `impl {headName}`, got {n.tok.describe}"
   unless (← peekTok) == .kw .fun do
     failAt (← peek).pos s!"expected `fun` in `impl {headName}`, got {(← peekTok).describe}"
-  let f ← withNl false (parseFun n.pos false false isInline (some headName) false (some headTy))
+  let f ← withNl false (parseFun n.pos false false isInline (some headName) false (some headTy) implTps)
   if isOperator then
     if ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128", "Vec"].contains headName then
       failAt f.pos s!"no operator may be declared for the built-in type `{headName}` (SPEC-v3 §3.4)"
@@ -1660,7 +1789,7 @@ def parseInherentImplMethod (headName : String) (headTy : TypeExpr)
   return { f with
     name := headName ++ "$" ++ f.name,
     tparams := implTps ++ f.tparams,
-    bounds := implBounds ++ f.bounds,
+    bounds := mergeBounds implBounds f.bounds,
     isPartial := f.isPartial || isPartial,
     isUnsafe := f.isUnsafe || isUnsafe,
     isSuspend := f.isSuspend || isSuspend,
@@ -1698,7 +1827,7 @@ def parseData : P DataDecl := do
   let (_, name) ← expectIdent "a record name after `data`"
   let tparams ← parseTypeParams
   expect_ .lparen s!"`(` and the field list (`data {name}(val f: T, ...)`)"
-  let fields ← withNl true (commaList .rparen parseField)
+  let fields ← withNl true (commaList .rparen (parseField true))
   -- `: Tr by f, Tr2 by f` (SPEC-v3 §3.4): delegation to the single field
   let mut delegates : List (Pos × String × String) := []
   if (← peekTok) == .colon then
@@ -1715,11 +1844,13 @@ def parseData : P DataDecl := do
   let members ← if (← peekTok) == .lbrace then parseMembers name else pure []
   return { pos := t.pos, name, fields, tparams, delegates, members }
 
-/-- `value class Name(val v: T) [requires e]* [{ member* }]` (SPEC-v3 §1.1), at `value`. -/
+/-- `value class Name[<T, ..>](val v: T) [requires e]* [{ member* }]` (SPEC-v3 §1.1, §3.2),
+at `value`. -/
 def parseValueClass : P DataDecl := do
   let t ← bump
   bump_ -- `class`
   let (_, name) ← expectIdent "a class name after `value class`"
+  let tparams ← parseTypeParams
   expect_ .lparen s!"`(` and the field of `value class {name}` (`value class {name}(val v: T)`)"
   let fields ← withNl true (commaList .rparen parseField)
   unless fields.length == 1 do
@@ -1734,7 +1865,7 @@ def parseValueClass : P DataDecl := do
     reqs := reqs.push (c.pos, ← withoutTrailing parseExpr)
   let (b, k) ← peekPastNl
   let members ← if b.tok == .lbrace then do jumpTo k; parseMembers name else pure []
-  return { pos := t.pos, name, fields, isValue := true, requires := reqs.toList, members }
+  return { pos := t.pos, name, fields, tparams, isValue := true, requires := reqs.toList, members }
 
 /-- `enum Name[: Repr] { V1, V2(val f: T), V3 = 4, ... }` (SPEC-v3 §1.1). -/
 def parseEnum : P EnumDecl := do
@@ -1828,6 +1959,13 @@ def parseInstance : P InstanceDecl := do
   expect_ .lparen s!"`(` and the arguments of module `{module}`"
   let args ← withNl true (commaList .rparen parseExpr)
   return { pos := t.pos, name, modulePos := mp, module, args }
+
+private def workgroupDims (p : Pos) (arg : Option String) : P (List Nat) := do
+  let some a := arg | failAt p "`@workgroup_size` needs one to three dimensions"
+  let some dims := (a.splitOn ",").mapM (fun n => n.trimAscii.toString.toNat?)
+    | failAt p "invalid workgroup dimension"
+  if dims.isEmpty || dims.length > 3 || dims.contains 0 then failAt p "expected one to three positive workgroup dimensions"
+  return dims
 
 partial def parseDecl : P Decl := do
   let t ← peek
@@ -1952,7 +2090,7 @@ partial def parseDecl : P Decl := do
     let inherent? : Option TypeExpr ← try
         let ty ← parseType
         let (nx, _) ← peekPastNl
-        if nx.tok == .lbrace then pure (some ty) else pure none
+        if nx.tok == .lbrace || nx.tok == .ident "where" then pure (some ty) else pure none
       catch _ => pure none
     if let some head := inherent? then
       let headName ← match head with
@@ -1963,6 +2101,8 @@ partial def parseDecl : P Decl := do
         | .app _ h _ => pure h
         | .array _ _ _ => pure "Array"
         | _ => failAt head.pos "expected a type name (such as `Ui`, `Box<T>`, or `Array<U8, 32>`) in `impl`"
+      let whereBs ← parseWhereBounds tps s!"`impl {headName}`"
+      bounds := mergeBounds bounds whereBs
       skipNls
       let ob ← expect .lbrace s!"`{"{"}` and the methods of `impl {headName}`"
       let ms ← withNl false do
@@ -1983,6 +2123,8 @@ partial def parseDecl : P Decl := do
     if let .named _ h := head then
       if tps.any (·.2 == h) then
         failAt lt.pos s!"`impl {tr} for {h}` with `{h}` a type parameter is a blanket impl; blanket impls are never allowed (SPEC-v3 §3.4 rule 3)"
+    let whereBs ← parseWhereBounds tps s!"`impl {tr}`"
+    bounds := mergeBounds bounds whereBs
     skipNls
     expect_ .lbrace s!"`{"{"}` and the methods of `impl {tr}`"
     let mut ms : Array FunDecl := #[]
@@ -1992,7 +2134,7 @@ partial def parseDecl : P Decl := do
       let n ← peek
       if n.tok == .rbrace then bump_; break
       match n.tok with
-      | .kw .fun => ms := ms.push (← parseFun n.pos false false)
+      | .kw .fun => ms := ms.push (← parseFun n.pos false false (implTps := tps))
       | .kw .const =>
         -- `const SIZE: U64 = e` (SPEC-v3 §3.4): the method `SIZE()` of this impl
         bump_
@@ -2043,6 +2185,46 @@ partial def parseDecl : P Decl := do
     match (tokAt s (s.i + 1)).tok with
     | .strLit .. => return .law (← parseTest)
     | _ => expected "a declaration (`test` starts a test only before its name, `test \"name\" { .. }`)"
+  | .attr "ray" arg =>
+    if arg.isSome then failAt t.pos "`@ray` takes no arguments"
+    bump_
+    skipNls
+    if (← peekTok) == .kw .fun then return .func (← parseFun t.pos false false (gpuStage := some .compute))
+    match ← parseDecl with
+    | .func f =>
+      unless [some Gpu.Stage.compute, some .fragment, some .vertex].contains f.gpuStage do
+        failAt t.pos "`@ray` requires a GPU entry point"
+      return .func f
+    | _ => failAt t.pos "expected a ray-query entry point"
+  | .attr "workgroup_size" arg =>
+    let dims ← workgroupDims t.pos arg
+    bump_
+    skipNls
+    match ← parseDecl with
+    | .func f =>
+      unless f.gpuStage == some .compute && f.workgroup.isEmpty do failAt t.pos "`@workgroup_size` applies once, before `@compute`"
+      return .func { f with workgroup := dims }
+    | _ => failAt t.pos "expected `@compute fun`"
+  | .attr "vertex" arg | .attr "fragment" arg | .attr "compute" arg | .attr "gpu" arg =>
+    if arg.isSome then failAt t.pos "shader stage attributes take no arguments"
+    let st := match t.tok with
+      | .attr "vertex" _ => Gpu.Stage.vertex | .attr "fragment" _ => .fragment
+      | .attr "compute" _ => .compute | _ => .helper
+    bump_
+    skipNls
+    if st == .helper && (← peekTok) == .kw .data then
+      let d ← parseData
+      unless d.members.isEmpty do failAt d.pos "shader records cannot declare methods"
+      return .data { d with gpu := true }
+    let dims ← match ← peekTok with
+      | .attr "workgroup_size" a => do
+        unless st == .compute do failAt t.pos "`@workgroup_size` requires a compute entry point"
+        let ns ← workgroupDims (← peek).pos a
+        bump_
+        skipNls
+        pure ns
+      | _ => pure []
+    return .func { (← parseFun t.pos false false (gpuStage := some st)) with workgroup := dims }
   | .attr "hw" arg =>
     -- `@hw("name")` on the next `fun` (v1 §8; accepted only in the prelude, see `Driver.parse`)
     bump_
@@ -2084,35 +2266,57 @@ partial def parseDecl : P Decl := do
     expect_ .rparen "`)` to close `@limits(..)`"
     return .limits t.pos heap stack
   | .attr "sandbox" _ =>
-    -- `@sandbox(connect = [443, 80], listen = [8080])`: the TCP ports the kernel sandbox allows
+    -- `@sandbox(connect = [443, 80], listen = [8080], read = ["/etc"])`: the TCP ports the
+    -- kernel sandbox allows, and the absolute paths it allows reading (never writing) beneath
     bump_
     expect_ .lparen "`(` after `@sandbox`"
     let mut connect : Option (List Nat) := none
     let mut listen : Option (List Nat) := none
+    let mut read : Option (List String) := none
     if (← peekTok) != .rparen then
       repeat
-        let (q, key) ← expectIdent "`connect` or `listen` in `@sandbox(..)`"
-        unless key == "connect" || key == "listen" do
-          failAt q s!"`@sandbox` sets `connect` and `listen` (TCP ports), not `{key}`"
-        if (key == "connect" && connect.isSome) || (key == "listen" && listen.isSome) then
+        let (q, key) ← expectIdent "`connect`, `listen` or `read` in `@sandbox(..)`"
+        unless key == "connect" || key == "listen" || key == "read" do
+          failAt q s!"`@sandbox` sets `connect` and `listen` (TCP ports) and `read` (paths), not `{key}`"
+        if (key == "connect" && connect.isSome) || (key == "listen" && listen.isSome) ||
+            (key == "read" && read.isSome) then
           failAt q s!"`{key}` is set twice in `@sandbox`"
         expect_ .assign s!"`=` after `{key}`"
-        expect_ .lbracket s!"`[` to start the ports of `{key}`"
-        let mut ports : List Nat := []
-        if (← peekTok) != .rbracket then
-          repeat
-            let n ← peek
-            let .intLit v none _ := n.tok | failAt n.pos "expected a TCP port such as `443`"
-            unless 0 < v && v < 65536 do failAt n.pos s!"a TCP port is 1 to 65535, not {v}"
-            if ports.contains v then failAt n.pos s!"port {v} is listed twice"
-            bump_
-            ports := ports ++ [v]
-            if (← peekTok) == .comma then bump_ else break
-        expect_ .rbracket s!"`]` to close the ports of `{key}`"
-        if key == "connect" then connect := some ports else listen := some ports
+        if key == "read" then
+          expect_ .lbracket "`[` to start the paths of `read`"
+          let mut paths : List String := []
+          if (← peekTok) != .rbracket then
+            repeat
+              let n ← peek
+              let .strLit [txt] [] := n.tok
+                | failAt n.pos "expected an absolute path such as `\"/etc\"` (a plain string literal)"
+              let path := String.ofList (txt.map Char.ofNat)
+              if let some why := sandboxReadPathError path then failAt n.pos why
+              -- one spelling per directory: a trailing `/` is dropped (`"/etc/"` is `"/etc"`)
+              let path := if path.length > 1 && path.endsWith "/" then path.dropRight 1 else path
+              if paths.contains path then failAt n.pos s!"path \"{path}\" is listed twice in `read`"
+              bump_
+              paths := paths ++ [path]
+              if (← peekTok) == .comma then bump_ else break
+          expect_ .rbracket "`]` to close the paths of `read`"
+          read := some paths
+        else
+          expect_ .lbracket s!"`[` to start the ports of `{key}`"
+          let mut ports : List Nat := []
+          if (← peekTok) != .rbracket then
+            repeat
+              let n ← peek
+              let .intLit v none _ := n.tok | failAt n.pos "expected a TCP port such as `443`"
+              unless 0 < v && v < 65536 do failAt n.pos s!"a TCP port is 1 to 65535, not {v}"
+              if ports.contains v then failAt n.pos s!"port {v} is listed twice"
+              bump_
+              ports := ports ++ [v]
+              if (← peekTok) == .comma then bump_ else break
+          expect_ .rbracket s!"`]` to close the ports of `{key}`"
+          if key == "connect" then connect := some ports else listen := some ports
         if (← peekTok) == .comma then bump_ else break
     expect_ .rparen "`)` to close `@sandbox(..)`"
-    return .sandbox t.pos (connect.getD []) (listen.getD [])
+    return .sandbox t.pos (connect.getD []) (listen.getD []) (read.getD [])
   | .attr "budget" _ =>
     -- `@budget(code = N unit)` (SPEC-v3 §6.7)
     bump_
@@ -2188,6 +2392,14 @@ partial def parseDecl : P Decl := do
     match ← parseDecl with
     | .func f => return .func { f with musttail := true }
     | d => failAt d.pos "`@musttail` must be followed by a function declaration"
+  | .attr "preserve_none" arg =>
+    -- `@preserve_none` (SPEC-v3 §6.13)
+    bump_
+    if arg.isSome then failAt t.pos "`@preserve_none` takes no argument"
+    skipNls
+    match ← parseDecl with
+    | .func f => return .func { f with preserveNone := true }
+    | d => failAt d.pos "`@preserve_none` must be followed by a function declaration"
   | .ident "cap" =>
     -- `cap class C models M { extern fun m(&this, ...): T ... }` (SPEC-v3 §4.4)
     let s ← get
@@ -2217,9 +2429,17 @@ partial def parseDecl : P Decl := do
         priv := true
         bump_
         n ← peek
-      if let .attr "symbol" arg := n.tok then
-        let some a := arg | failAt n.pos "`@symbol` needs the host symbol: `@symbol(\"name\")`"
-        sym := some a
+      -- `@symbol("sym")` and `@variadic(N)`, in either order
+      let mut var : Option (Pos × Nat) := none
+      repeat
+        if let .attr "symbol" arg := n.tok then
+          if sym.isSome then failAt n.pos "`@symbol` is given twice"
+          let some a := arg | failAt n.pos "`@symbol` needs the host symbol: `@symbol(\"name\")`"
+          sym := some a
+        else if let .attr "variadic" arg := n.tok then
+          if var.isSome then failAt n.pos "`@variadic` is given twice"
+          var := some (n.pos, ← variadicCount n.pos arg)
+        else break
         bump_
         skipNls
         n ← peek
@@ -2231,6 +2451,7 @@ partial def parseDecl : P Decl := do
         failAt n.pos s!"a member of `cap class {name}` is `extern fun m(&this, ...)` or `[inline] fun m(this, ...)`"
       if ext || inl then bump_
       if !ext && sym.isSome then failAt n.pos "`@symbol` names the host symbol of an `extern fun` member"
+      if !ext && var.isSome then failAt n.pos "`@variadic(N)` declares the C prototype of an `extern fun` member"
       let f ← parseFun n.pos false ext inl (some name)
       let ok := match f.params.head? with
         | some q => q.name == "this"
@@ -2248,7 +2469,7 @@ partial def parseDecl : P Decl := do
         bump_
         if sym.isSome then failAt st.pos s!"member `{f.name}` has two host symbols (`@symbol` and `= \"..\"`)"
         sym := some (String.mk (txt.map Char.ofNat))
-      ms := ms.push { f with capOf := some name, hostSymbol := sym, capPrivate := priv }
+      ms := ms.push { f with capOf := some name, hostSymbol := sym, capPrivate := priv, variadic := var }
     return .data { pos := t.pos, name, fields := [], capModel := some (mp, model), capMembers := ms.toList }
   | .ident "value" =>
     -- `value class C(val v: T)` (SPEC-v3 §1.1); `value` is contextual here
@@ -2338,6 +2559,18 @@ partial def parseDecl : P Decl := do
       if dd.capModel.isNone then failAt t.pos "`@world` must be followed by a `cap class`"
       return .data { dd with capWorld := true }
     | d => failAt d.pos "`@world` must be followed by a `cap class`"
+  | .attr "variadic" arg =>
+    -- `@variadic(N) extern fun f(..)` (issue #57): `f` is a C variadic function, its first N
+    -- parameters fixed and the rest passed through `...`
+    let n ← variadicCount t.pos arg
+    bump_
+    skipNls
+    match ← parseDecl with
+    | .func f =>
+      unless f.isExtern do failAt f.pos "`@variadic(N)` must be followed by an `extern fun` (or `pure extern fun`)"
+      if f.variadic.isSome then failAt f.pos "`@variadic` is given twice"
+      return .func { f with variadic := some (t.pos, n) }
+    | d => failAt d.pos "`@variadic(N)` must be followed by an `extern fun` (or `pure extern fun`)"
   | .attr "consensus" _ =>
     -- `@consensus` (SPEC-v3 §5.7): consensus code, no floats
     bump_
@@ -2448,9 +2681,19 @@ def parseScriptP : P (Program × List Stmt) := do
   let hints := st.loopHints
   return ({ decls := ds.toList ++ (if hints.isEmpty then [] else [.loopHints hints.toList]) }, ss.toList)
 
+/-- The names of the functions that `test ".."` blocks become (`Syntax.Tests.fnPrefix`) are the
+compiler's: the secrecy checker treats such a function like a law's claim (`Core.Secrecy`), so
+no name in a source may start like one. -/
+def checkReserved (toks : Array Token) : Except String Unit := do
+  for t in toks do
+    if let .ident n := t.tok then
+      if Tests.isTestFn n then
+        throw (t.pos.errorAt s!"`{n}`: names that start with `{Tests.fnPrefix}` are reserved for the functions of `test \"..\"` blocks; choose another name")
+
 /-- Lex and parse a script (`.clvs`). -/
 def parseScript (src : String) : Except String (Program × List Stmt) := do
   let toks ← Lexer.tokenize src
+  checkReserved toks
   parseScriptP.run' { toks }
 
 /-- Parse a token stream (as produced by `Lexer.tokenize`, ending in `eof`) into a program.
@@ -2461,8 +2704,9 @@ def parseScript (src : String) : Except String (Program × List Stmt) := do
   parser skips to the end of the statement (`recoverStmt`) or to the next declaration
   (`recoverDecl`) and goes on; all the errors are reported, joined (`Diag.join`, SPEC-v3
   §7.10). -/
-def parseTokens (toks : Array Token) : Except String Program :=
-  (parseProgramP.run' { toks })
+def parseTokens (toks : Array Token) : Except String Program := do
+  checkReserved toks
+  parseProgramP.run' { toks }
 
 /-- Lex and parse a source file: `Lexer.tokenize src >>= parseTokens`. This is what the
 driver calls. -/

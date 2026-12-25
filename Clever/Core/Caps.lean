@@ -191,6 +191,17 @@ def capHolders (datas : List DataDef) (caps : List (String × String)) : List St
           changed := true
   holders
 
+/-- Check the original authority of a lowered entry, including parameters
+which are unused or hold the authority inside a record. World substitution
+preserves the capability/model association in `Program.caps`. -/
+def receivesWorld (p : Program) (entry : Func) (name : String) : Bool := Id.run do
+  if !p.worldCaps.contains name then return false
+  let some model := p.caps.lookup name | return false
+  let caps := [(model, name)]
+  if entry.params.any (fun q => (capIn caps q.ty).isSome) then return true
+  let holders := (capHolders p.datas caps).map (·, name)
+  return entry.params.any fun q => (capIn holders q.ty).isSome
+
 /-- The root variable of a place. -/
 def placeRoot : Place → String
   | .var _ n _ | .const _ n => n
@@ -311,9 +322,13 @@ def runHost (p : Program) (caps : List (String × String)) : Except String Progr
     let f' := substFunc id callee id args { f with ensures := f.ensures.filter (!mentionsCap affCaps f ·.claim) }
     let ensures := f'.ensures
     let params := f'.params.filter fun q => (capIn affCaps q.ty).isNone
+    -- `@variadic(N)`: the variadic parameters are counted from the end, so only an erased
+    -- capability among them changes the count
+    let varArgs := f'.varArgs.map fun k =>
+      k - ((f'.params.drop (f'.params.length - k)).filter fun q => (capIn affCaps q.ty).isSome).length
     match isMember f with
-    | some _ => funcs := funcs.push { f' with name := callee f.name, params, ensures, isPure := false }
-    | none => funcs := funcs.push { f' with params, ensures }
+    | some _ => funcs := funcs.push { f' with name := callee f.name, params, ensures, isPure := false, varArgs }
+    | none => funcs := funcs.push { f' with params, ensures, varArgs }
   pure { p with
     datas := p.datas.filter fun d => (affCaps.lookup d.name).isNone
     funcs := funcs.toList, laws := [] }
@@ -352,9 +367,32 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
       claim := substE toModel callee rec_ id l.claim }
     worldModels := syms.map fun (_, sym, g) => (sym, g) }
 
+/-- Reserve both the private ABI and the host symbols that consume world capabilities.
+Test the effective C name too, including default and explicit member symbols. -/
+def checkPlatformNames (p : Program) : Except String Unit := do
+  for f in p.funcs do
+    -- the entry `worldSubst` makes of `main(io: Io)`
+    if f.origin == .user && f.name == "clever_main" then
+      throw (f.pos.errorAt "`clever_main` is reserved: it is the compiler's name for the entry it makes of `main(io: Io)`; rename the function")
+    if f.origin.isSystem then
+      if f.isExport then throw (f.pos.errorAt "a system module cannot export platform handles or scratch storage")
+      if f.isExtern && !(f.name.startsWith "sysabi_") then
+        throw (f.pos.errorAt "expected a private platform extern")
+    else if f.origin == .user && (f.isExtern || f.isExport) then
+      let sym := match p.caps.find? (fun (c, _) => f.name.startsWith (c ++ "$")) with
+        | some (c, _) => hostSymbol c f
+        | none => f.name
+      if sym == "clever_main" then
+        throw (f.pos.errorAt "host symbol `clever_main` is reserved for the program's entry (`main(io: Io)`)")
+      if ["sysabi_", "sysio_", "clever_io_", "clever_fs_", "clever_net_", "clever_jit_"].any (sym.startsWith ·) ||
+
+          ["ioArgCount", "ioArgLen", "ioArgByte", "ioEnvLen", "ioEnvByte"].contains sym then
+        throw (f.pos.errorAt s!"private platform symbol `{sym}` is reserved for compiler-embedded I/O")
+
 /-- Check the members' model functions and affinity, then substitute the models
 (model mode). `p.caps` lists `(capability, model)`. -/
 def run (p : Program) (host : Bool := false) : Except String Program := do
+  checkPlatformNames p
   for f in p.funcs do
     if f.existsProof.isSome && !f.isPure then
       throw (f.pos.errorAt s!"extern fun {f.name}: `exists by` is only allowed on a `pure extern fun` (SPEC-v3 §4.7)")

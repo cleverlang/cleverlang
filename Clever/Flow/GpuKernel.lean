@@ -1,5 +1,6 @@
 import Clever.Flow.Lower
 import Clever.Prim.GpuHw
+import Clever.Flow.Unswitch
 
 /-!
 # Clever.Flow.GpuKernel — outlining `par(gpu) for` bodies (SPEC-v1 §10.5)
@@ -63,6 +64,8 @@ structure Kernel where
   The entry takes their pointers after the chunk pointers; the launch stub takes each as
   a pointer and a unit count. -/
   capBufs  : List Nat := []
+  /-- Source names of the captured buffers, in the order of `capBufs`. -/
+  capNames : List String := []
   /-- Widths of the captured scalars, in the order of the entry's parameters. -/
   caps     : List W
   pos      : Pos
@@ -144,12 +147,15 @@ partial def usesDefs (is : List Inst) : List LocalId × List LocalId :=
       | .copyBytes d s n => (addrLocals d ++ addrLocals s ++ opLocals n, [])
       | .fillBytes d b n => (addrLocals d ++ opLocals b ++ opLocals n, [])
       | .halloc d n _ => (opLocals n, [d])
-      | .hfree p => (opLocals p, [])
+      | .hfree p | .arenaExit p => (opLocals p, [])
+      | .arenaEnter d => ([], [d])
       | .hrealloc d p n => ((p.map opLocals).getD [] ++ opLocals n, [d])
       | .call _ ds _ as_ => (as_.flatMap opLocals, ds)
       | .block _ b | .loop _ b => usesDefs b
       | .ite c t e => let (r1, w1) := usesDefs t; let (r2, w2) := usesDefs e
                       (opLocals c ++ r1 ++ r2, w1 ++ w2)
+      | .switch c _ as d => let (r1, w1) := usesDefs (as.flatMap (·.2) ++ d)
+                      (opLocals c ++ r1, w1)
       | .brIf c _ => (opLocals c, [])
       | .ret vs => (vs.flatMap opLocals, [])
       | .trap .. | .br _ => ([], [])
@@ -159,6 +165,7 @@ partial def usesDefs (is : List Inst) : List LocalId × List LocalId :=
 partial def flat (is : List Inst) : List Inst := is.flatMap fun i => match i with
   | .block _ b | .loop _ b => i :: flat b
   | .ite _ t e => i :: (flat t ++ flat e)
+  | .switch _ _ as d => i :: flat (as.flatMap (·.2) ++ d)
   | i => [i]
 
 def directCallees (is : List Inst) : List String :=
@@ -170,6 +177,7 @@ partial def without (exit : String) (is : List Inst) : List Inst := is.filterMap
   | .block l b => if l == exit then none else some (.block l (without exit b))
   | .loop l b => some (.loop l (without exit b))
   | .ite c t e => some (.ite c (without exit t) (without exit e))
+  | .switch c w as d => some (.switch c w (as.map fun (ks, b) => (ks, without exit b)) (without exit d))
   | i => some i
 
 def setOf (xs : List LocalId) : Std.HashSet LocalId := xs.foldl (·.insert ·) {}
@@ -197,6 +205,24 @@ partial def reachable (m : Module) (roots : List String) : List Func := Id.run d
     if todo.isEmpty then break
   return out.toList
 
+/-- The functions of `m` whose direct calls can reach themselves. Whatever survives after
+removing, again and again, the functions that call no survivor lies on a call cycle or calls
+into one; of those, a function on a cycle is reported. -/
+def recursive? (m : Module) : Option String := Id.run do
+  let mut left := m.funcs.map fun f => (f.name, directCallees f.body)
+  for _ in [: m.funcs.length + 1] do
+    let names : Std.HashSet String := left.foldl (fun h (n, _) => h.insert n) {}
+    let next := left.filter fun (_, cs) => cs.any names.contains
+    if next.length == left.length then break
+    left := next
+  -- every survivor calls a survivor: following one call each time ends on a cycle
+  let some (start, _) := left.head? | return none
+  let mut cur := start
+  for _ in left do
+    cur := ((left.find? (·.1 == cur)).bind fun (_, cs) =>
+      cs.find? fun c => left.any (·.1 == c)).getD cur
+  return some cur
+
 /-- The kernel profile, checked on the kernel's function and everything it calls. A GPU
 thread has no host to call, no vector registers Flow knows about and no way to keep a
 pointer in memory (MSL pointers carry an address space in their type). Unlike the first
@@ -205,8 +231,10 @@ and loop bounds need not be constants (every Clever loop is bounded, and MSL has
 def checkProfile (pos : Pos) (m : Module) (who : String := "par(gpu)") : Except String Unit := do
   let bad {α : Type} (f : Func) (what : String) : Except String α :=
     throw (pos.errorAt s!"{who}: {what} (in `{f.name}`); this is outside the GPU kernel profile (SPEC-v1 §10.5)")
+  if let some f := (recursive? m).bind m.findFunc? then
+    bad f s!"`{f.name}` is recursive; GPU code has no call stack for recursion"
   for f in m.funcs do
-    if (flat f.body).any (fun i => i matches .halloc .. | .hfree .. | .hrealloc ..) then
+    if (flat f.body).any (fun i => i matches .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit ..) then
       bad f "GPU code cannot allocate or free heap memory (SPEC-v3 §5.2)"
   for f in m.funcs do
     if let some h := f.hw then
@@ -241,6 +269,7 @@ private partial def hasBlock (exit : String) : List Inst → Bool
   | .block l b :: rest => l == exit || hasBlock exit b || hasBlock exit rest
   | .loop _ b :: rest => hasBlock exit b || hasBlock exit rest
   | .ite _ t e :: rest => hasBlock exit t || hasBlock exit e || hasBlock exit rest
+  | .switch _ _ as d :: rest => as.any (hasBlock exit ·.2) || hasBlock exit d || hasBlock exit rest
   | _ :: rest => hasBlock exit rest
 
 /-- Top-level instructions of `f.body` strictly before the top-level statement containing
@@ -435,7 +464,8 @@ def outline (m : Module) (loops : List Lower.GpuLoop) (f : Func) (g : Lower.GpuL
   let name := s!"{symPrefix}_{sanitize f.name}_k{k}"
   let kernel : Kernel := {
     name, entry, module := km, strides := srcs.map (·.2.2), writable := g.writable
-    capBufs := bufs.map (·.2.2), caps := caps.map (·.2), pos := g.pos, host := f.name }
+    capBufs := bufs.map (·.2.2), caps := caps.map (·.2), pos := g.pos, host := f.name
+    capNames := bufs.map fun b => ((f.findLocal? b.1).map (·.name)).getD "" }
   let imp : Import := {
     name, params := .bv .w64 :: srcs.map (fun _ => VTy.ptr) ++
       bufs.flatMap (fun _ => [VTy.ptr, .bv .w64]) ++ caps.map (fun (_, w) => VTy.bv w)
@@ -470,6 +500,8 @@ Lower reported). A module without such loops comes back unchanged, with no kerne
 def extract (m : Module) (loops : List Lower.GpuLoop)
     (symPrefix : String := "clever_metal") : Except String Result := do
   if loops.isEmpty then return { host := m, kernels := [] }
+  -- outlining follows structured `ite`s only: a `switch` becomes its chain of `ite`s
+  let m := Unswitch.unswitchModule m
   let mut st : St := {}
   let mut funcs : Array Func := #[]
   for f in m.funcs do

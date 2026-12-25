@@ -26,7 +26,9 @@ n=0
 fail() { echo "io sys: $*"; exit 1; }
 "$CLEVER" c tests/io/sysfs.clvr --exe -o "$OUT/sysfs"
 "$CLEVER" wasm tests/io/sysfs.clvr -o "$OUT/sysfs.wasm"
+"$CLEVER" c tests/io/sysfs.clvr --exe --via-c -o "$OUT/sysfs.c"
 "$CLEVER" c tests/io/sysnet.clvr --exe -o "$OUT/sysnet"
+"$CLEVER" c tests/io/sysnet.clvr --exe --via-c -o "$OUT/sysnet.c"  # its host has the network oracle
 "$CLEVER" wasm tests/io/sysnet.clvr -o "$OUT/sysnet.wasm"
 python3 - > "$OUT/fs.tree" <<'PY'
 import zlib
@@ -40,7 +42,7 @@ lines = b"".join(b"line number %d\n" % i for i in range(5))
 for name, data in [("journal.log", log), ("journal.ptr", ptr), ("lines.txt", lines), ("moved.bin", b"abcdWX!")]:
     print(name, data.hex())
 PY
-for h in interp interp2 native wasm; do
+for h in interp interp2 native native-c wasm; do
   d=$OUT/fs.$h
   mkdir -p "$d/root"
   set +e
@@ -48,8 +50,9 @@ for h in interp interp2 native wasm; do
     interp|interp2)
       "$CLEVER" run tests/io/sysfs.clvr main --root "$d/root" --clock $T0 --env SYSIO_NAME=clever \
         < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
-    native)
-      CLEVER_ROOT="$d/root" CLEVER_CLOCK=$T0 SYSIO_NAME=clever "$OUT/sysfs" < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
+    native|native-c)
+      exe=$OUT/sysfs; [ $h = native-c ] && exe=$OUT/sysfs.c
+      CLEVER_ROOT="$d/root" CLEVER_CLOCK=$T0 SYSIO_NAME=clever "$exe" < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
     wasm)
       CLEVER_ROOT="$d/root" CLEVER_CLOCK=$T0 SYSIO_NAME=clever "$NODE" tests/io/main.mjs "$OUT/sysfs.wasm" \
         < $S/fs.in > "$d/stdout" 2> "$d/stderr" ;;
@@ -72,6 +75,14 @@ if ln -s file "$d/root/linked" && ln -s missing "$d/root/dangling" && ln -s cycl
   CLEVER_ROOT="$d/root" "$NODE" tests/io/main.mjs "$OUT/sysfs.wasm" links < /dev/null || fail "sysfs links (wasm)"
   n=$((n + 2))
 fi
+# `isTty` on a real terminal: `script` runs the program on a pseudo-terminal
+if command -v script > /dev/null; then
+  case $(uname -s) in
+    Darwin) script -q /dev/null "$OUT/sysfs" tty < /dev/null > /dev/null || fail "sysfs tty (native)" ;;
+    *) script -qec "$OUT/sysfs tty" /dev/null < /dev/null > /dev/null || fail "sysfs tty (native)" ;;
+  esac
+  n=$((n + 1))
+fi
 # the network oracle, twice in the interpreter
 for h in interp interp2 native wasm; do
   d=$OUT/net.$h
@@ -80,7 +91,7 @@ for h in interp interp2 native wasm; do
     interp|interp2)
       "$CLEVER" run tests/io/sysnet.clvr main --net $S/net.net -- server 7000 0.0.0.0 \
         < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
-    native) CLEVER_NET=$PWD/$S/net.net "$OUT/sysnet" server 7000 0.0.0.0 < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
+    native) CLEVER_NET=$PWD/$S/net.net "$OUT/sysnet.c" server 7000 0.0.0.0 < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
     wasm) CLEVER_NET=$PWD/$S/net.net "$NODE" tests/io/main.mjs "$OUT/sysnet.wasm" server 7000 0.0.0.0 \
       < /dev/null > "$d/stdout" 2> "$d/stderr" ;;
   esac
@@ -94,6 +105,8 @@ for addr in 127.0.0.1 ::1; do
   ok=0
   for attempt in 1 2 3 4 5; do
     port=$((20000 + RANDOM % 20000))
+    # Clear the previous listener's readiness before the background redirect races our grep.
+    : > "$OUT/s.err"
     "$OUT/sysnet" server $port $addr > "$OUT/s.out" 2> "$OUT/s.err" &
     server=$!
     for _ in $(seq 100); do
@@ -102,6 +115,8 @@ for addr in 127.0.0.1 ::1; do
       sleep 0.05
     done
     if grep -q listening "$OUT/s.err"; then ok=1; break; fi
+    # A late listener would otherwise wait forever for a client we never start.
+    kill "$server" 2>/dev/null || true
     wait $server || true
   done
   if [ $ok = 0 ]; then
@@ -117,4 +132,4 @@ for addr in 127.0.0.1 ::1; do
     || { cat "$OUT"/s.* "$OUT"/c.*; fail "TCP on $addr differs"; }
   tcp=$((tcp + 1))
 done
-echo "io sys: $n runs agree (interp twice, native, wasm: files, log, clock, env, stdin, exit status, network oracle); TCP on loopback: $tcp address families"
+echo "io sys: $n runs agree (interp twice, native by LLVM and through C, wasm: files, log, clock, env, stdin, exit status, network oracle); TCP on loopback: $tcp address families"

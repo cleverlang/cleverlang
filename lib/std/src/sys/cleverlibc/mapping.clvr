@@ -1,0 +1,172 @@
+// Under the publication lock, compare the actual opened inode, not a
+// path that a concurrent rename might already have changed. A mapping
+// conflicts with a writer (kinds 2 to 4), a writer with a mapped file (11)
+// or one whose pages `loadInto` put into a buffer (12, held for the run).
+unsafe fun conflicts(mapping: Bool): Bool = if (mapping) opened(2, 4) else opened(11, 12)
+unsafe fun opened(lo: U64, hi: U64): Bool {
+  val ino = wordAt(tls(1024), 32)
+  val dev = wordAt(tls(1024), 136)
+  for (i in 0u64 until fdLimit / 256) {
+    val base = sysabi_load(chunkCell(i *% 256), acquire)
+    if (base != 0) {
+      for (j in 0u64 until 256u64) {
+        val fd = i *% 256 +% j
+        val k = kindOf(fd)
+        if (k >= lo && k <= hi) {
+          if (!statFd(fd) || (wordAt(
+            tls(1024),
+            32
+          ) == ino && wordAt(tls(1024), 136) == dev)) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+unsafe partial fun publishFile(fd: U64, mode: U64, view: U64): U64 {
+  if (mode == 0) { return track(fd, 1, view) }
+  sysio_lock(team(tMapping))
+  var h = 0u64
+  if (conflicts(false) || (mode == 1 && k3(nr(46, 77), fd, 0, 0) != 0)) { closeFd(fd) }
+  else { h = track(fd, mode +% 1, view) }
+  sysio_unlock(team(tMapping))
+  h
+}
+
+// Reserve the header and data in one anonymous mapping, then replace
+// only its data pages with a private read-only file mapping. A 64 KiB
+// prefix works on Linux with 4, 16 or 64 KiB pages. Filesystems without
+// mmap support retain the descriptor for the readAt fallback.
+unsafe partial fun clever_fs_map_open(fs: RawPtr, p: RawPtr, n: U64): U64 {
+  advance(fs, 16, 1)
+  val fd = confined(viewFd(fs), p, n, noFollow() | 2048)
+  if (failed(fd)) { return if (fd == missing) sysAgain else sysFail }
+  sysio_lock(team(tMapping))
+  if (!statFd(fd) || statKind() != 1) { sysio_unlock(team(tMapping)); closeFd(fd); return sysFail }
+  val len = wordAt(tls(1024), statx_bytes)
+  if (len > sysMax || conflicts(true)) { sysio_unlock(team(tMapping)); closeFd(fd); return sysFail }
+  val id = track(fd, 11, len)
+  sysio_unlock(team(tMapping))
+  if (id == 0) { return sysFail }
+  val base = kernel(nr(222, 9), 0, len +% 65536, 3, 34, sysFail, 0)
+  var block = 0u64
+  if (!failed(base)) {
+    if (len == 0 || kernel(nr(222, 9), base +% 65536, len, 1, 18, fd, 0) == base +% 65536) {
+      block = base +% 65504
+      putWord(ptr(block), 0, 0x4000000000000000)
+      putWord(ptr(block), 8, len)
+      putWord(ptr(block), 16, len)
+      putWord(ptr(block), 24, 0)
+    } else { unmap(ptr(base), len +% 65536) }
+  }
+  putWord(slot(fd), 24, block)
+  id
+}
+unsafe fun clever_fs_map_len(fs: RawPtr, id: U64): U64 {
+  advance(fs, 16, 1)
+  if (kindOf(id -% 1) == 11) wordAt(slot(id -% 1), 8) else sysFail
+}
+unsafe fun clever_fs_map_direct(fs: RawPtr, id: U64): U64 {
+  advance(fs, 16, 1)
+  if (kindOf(id -% 1) == 11 && wordAt(slot(id -% 1), 24) != 0) 1u64 else 0u64
+}
+unsafe fun clever_fs_map_view(fs: RawPtr, id: U64, len: U64): RawPtr {
+  if (clever_fs_map_len(fs, id) != len || len > sysMax) { die(125) }
+  getPtr(slot(id -% 1), 24)
+}
+unsafe partial fun clever_fs_map_read(fs: RawPtr, id: U64, buf: RawPtr, len: U64): U64 {
+  if (clever_fs_map_len(fs, id) != len || len > sysMax) { return sysFail }
+  var done = 0u64
+  while (done < len) {
+    val r =
+      kernel(nr(67, 17), id -% 1, addr(buf) +% done, smaller(len -% done, ioChunk), done, 0, 0)
+    if (r != interrupted) {
+      if (failed(r)) { fileFault(r, false); return sysFail }
+      if (r == 0) { return done }
+      done = done +% r
+    }
+  }
+  done
+}
+unsafe partial fun clever_fs_map_close(fs: RawPtr, id: U64): U64 {
+  val len = clever_fs_map_len(fs, id)
+  if (len > sysMax) { return sysFail }
+  val block = wordAt(slot(id -% 1), 24)
+  if (block != 0) { unmap(ptr(block -% 65504), len +% 65536) }
+  sysio_lock(team(tMapping))
+  val r = dropFd(id -% 1, 11)
+  sysio_unlock(team(tMapping))
+  r
+}
+
+// `Fs.mapInto` (es 1) and `Fs.mapWordsInto` (es 8), SPEC-v3 §4.13: the file as
+// the elements of dst from `at` on, the last word's bytes past it zero. Its
+// whole pages are mapped copy-on-write over the destination instead of read
+// when it starts on a page boundary (a block of a mapping of its own does,
+// mem.clvr) and has 64 KiB or more. The memory is the program's own either
+// way, so the pages may replace any part of it. The descriptor then stays, as
+// kind 12, for the rest of the run: nothing here opens that file for writing.
+fun loadPage(): U64 = nr(65536, 4096)
+unsafe partial fun loadInto(
+  fs: RawPtr,
+  p: RawPtr,
+  n: U64,
+  dst: RawPtr,
+  room: U64,
+  at: U64,
+  es: U64
+): U64 {
+  advance(fs, 16, 1)
+  val fd = confined(viewFd(fs), p, n, noFollow() | 2048)
+  if (failed(fd)) { return if (fd == missing) sysAgain else sysFail }
+  if (!statFd(fd) || statKind() != 1) { closeFd(fd); return sysFail }
+  val len = wordAt(tls(1024), statx_bytes)
+  if (at > room || room > sysMax / es || len > (room -% at) *% es) { closeFd(fd); return sysFail }
+  val to = offset(dst, at *% es)
+  var mapped = 0u64
+  sysio_lock(team(tMapping))
+  if (conflicts(true)) { sysio_unlock(team(tMapping)); closeFd(fd); return sysFail }
+  var keep = false
+  if (len >= 65536 && addr(to) & (loadPage() -% 1) == 0) {
+    mapped = len & ~(loadPage() -% 1)
+    if (!opened(12, 12)) {
+      if (fd >= fdLimit) { mapped = 0 } else { track(fd, 12, 0); keep = true }
+    }
+    if (mapped != 0 && kernel(nr(222, 9), addr(to), mapped, 3, 18, fd, 0) != addr(to)) {
+      // The old pages may be gone: fresh ones, which the read below fills.
+      if (kernel(nr(222, 9), addr(to), mapped, 3, 50, sysFail, 0) != addr(to)) { outOfMemory() }
+      mapped = 0
+    }
+  }
+  sysio_unlock(team(tMapping))
+  var done = mapped
+  var ok = true
+  while (ok && done < len) {
+    val r =
+      kernel(nr(67, 17), fd, addr(to) +% done, smaller(len -% done, ioChunk), done, 0, 0)
+    if (r != interrupted) { if (failed(r) || r == 0) { ok = false } else { done = done +% r } }
+  }
+  // A file that shrank meanwhile has pages that cannot be read.
+  if (mapped != 0 && !(statFd(fd) && wordAt(tls(1024), statx_bytes) == len)) { ok = false }
+  if (!keep) { closeFd(fd) }
+  if (!ok) { return sysFail }
+  if (es == 8 && len & 7 != 0) { sysio_memset(offset(to, len), 0, 8u64 -% (len & 7)) }
+  len
+}
+unsafe partial fun clever_fs_map_into(
+  fs: RawPtr,
+  p: RawPtr,
+  n: U64,
+  dst: RawPtr,
+  room: U64,
+  at: U64
+): U64 = loadInto(fs, p, n, dst, room, at, 1)
+unsafe partial fun clever_fs_map_words_into(
+  fs: RawPtr,
+  p: RawPtr,
+  n: U64,
+  dst: RawPtr,
+  room: U64,
+  at: U64
+): U64 = loadInto(fs, p, n, dst, room, at, 8)

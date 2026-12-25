@@ -74,6 +74,20 @@ def ensuresChecker (f : Func) (k : Nat) (e : Ensures) : Func :=
   { pos := e.pos, name := ensuresCheckerName f.name k,
     params := f.params ++ olds ++ resultParams f, ret := .bool, body := some e.claim }
 
+/-- Does the type mention a map or a set? -/
+partial def mentionsMap : Ty → Bool
+  | .adt "std$Map" _ | .adt "std$Set" _ => true
+  | .array e _ | .slice e | .buf e => mentionsMap e
+  | .tuple ts | .adt _ ts => ts.any mentionsMap
+  | _ => false
+
+/-- The parameter types of `f` as written when one is a map or a set (inputs are generated at
+those, `Harness.materialize`); otherwise `none`, the erased types as before. -/
+def mapSig (f : Func) : Option (List Ty) :=
+  match f.hostSig with
+  | some (ts, _) => if ts.any mentionsMap then some ts else none
+  | none => none
+
 /-- The laws of a program, in the order `clever prove` lists them: laws, then `ensures`. -/
 def lawCases (p : Program) : List LawCase :=
   p.laws.map (fun l =>
@@ -81,7 +95,8 @@ def lawCases (p : Program) : List LawCase :=
       pos := l.pos, genTys := l.hostParams }) ++
   p.funcs.flatMap fun f => f.ensures.zipIdx.map fun (e, k) =>
     { name := Core.ensuresName f.name k, kind := "ensures", func := some f, index := k,
-      checker := ensuresCheckerName f.name k, params := f.params, pos := e.pos }
+      checker := ensuresCheckerName f.name k, params := f.params, pos := e.pos,
+      genTys := mapSig f }
 
 /-- A program with its law checkers, lowered for the reference interpreter. -/
 structure Harness where
@@ -94,18 +109,34 @@ structure Harness where
   gen    : GenEnv
   /-- Instruction budget of one call. -/
   fuel   : Nat := 50000000
+  /-- `module` compiled for the interpreter, once: entry `k` for calls whose buffers take at most
+  `bufBytes k` bytes, made when the first such call comes (tasks share it). -/
+  prepared : Array (Thunk (Except String Flow.Interp.Prepared)) := #[]
+
+/-- The buffer sizes modules are compiled for (`Harness.prepared`): 256 bytes to 16 MiB. -/
+def bufBytes (k : Nat) : Nat := 256 * 4 ^ k
 
 def Harness.build (p : Program) (fuel : Nat := 50000000) : Except String Harness := do
   let checkers := p.laws.map lawChecker ++
     p.funcs.flatMap fun f => f.ensures.zipIdx.map fun (e, k) => ensuresChecker f k e
   let core := { p with funcs := p.funcs ++ checkers }
   let module ← Driver.toFlow core .interp
-  pure { source := p, core, module, cases := lawCases p, gen := GenEnv.ofProgram p, fuel }
+  pure { source := p, core, module, cases := lawCases p,
+         gen := { GenEnv.ofProgram p with maps := true }, fuel
+         prepared := (Array.range 9).map fun k =>
+           Thunk.mk fun _ => Flow.Interp.prepare { fuel } module (bufBytes k) }
 
 /-- Run `fn` in the reference interpreter. -/
 def Harness.call (h : Harness) (fn : String) (args : List Value) :
     Except String Flow.Interp.RunResult :=
-  Flow.Interp.runFunctionWith { fuel := h.fuel } h.core h.module fn args
+  Flow.Interp.runFunctionVia (fun cfg m fn args mem heap cells => do
+    -- the data segments sit above the space for the buffers, not right above the buffers: no
+    -- program can tell
+    let some (k : Nat) := (List.range h.prepared.size).find? (mem.size ≤ bufBytes ·)
+      | Flow.Interp.callFuncWith cfg m fn args mem heap cells
+    let some P := h.prepared[k]? | Flow.Interp.callFuncWith cfg m fn args mem heap cells
+    Flow.Interp.callPrepared (← P.get) cfg.fuel fn args mem heap cells)
+    { fuel := h.fuel } h.core h.module fn args
 
 /-- What one input says about a law. -/
 inductive Verdict where
@@ -180,6 +211,115 @@ partial def fitTo (env : Core.RecordEnv) (t : Ty) (v : Value) : Value :=
     | none => v
   | _, v => v
 
+/-- A generated value of the type `t` as written, its maps and sets (`mapEntries`) built by
+the program's own helpers in the reference interpreter (`clvMap_K_V_set`, `clvSet_K_add`, or a
+wide map's `clvMapW_..set`, SPEC-v3 §17.1), one entry after the other from the empty map, so
+every map a law sees is one the program could have made. -/
+partial def Harness.materialize (h : Harness) (t : Ty) (v : Value) : Except String Value := do
+  let env := h.core.recordEnv
+  let fit (t : Ty) (x : Value) : Except String Value := do
+    pure (fitTo env (Core.Strings.eraseTy t) (← h.materialize t x))
+  match t, v with
+  | .adt "std$Map" [_, _], .variant _ _ [.buf _ _, .buf _ _]
+  | .adt "std$Set" [_], .variant _ _ [.buf _ _] =>
+    let (ks, vs?) := match v with
+      | .variant _ _ [.buf _ ks, .buf _ vs] => (ks, some vs)
+      | .variant _ _ [.buf _ ks] => (ks, none)
+      | _ => ([], none)
+    let (kt, vt?) := match t with
+      | .adt _ [k, v] => (k, some v)
+      | .adt _ [k] => (k, none)
+      | _ => (t, none)
+    let some (pre, _) := Core.MapGen.info? t | throw s!"internal error: no map helpers for {t}"
+    -- the empty map is the empty buffer (`GenEnv.canGen`: no wide map)
+    let mut m : Value := .buf (.uint .w8) []
+    let fn := pre ++ (if vs?.isSome then "set" else "add")
+    for (k, j) in ks.zipIdx do
+      -- a byte-string key is passed as `&Bytes`, a borrowed view
+      let kx ← match ← fit kt k with
+        | .buf (.uint .w8) bs => pure (Value.slice (.uint .w8) bs)
+        | x => pure x
+      let args ← match vs?, vt? with
+        | some vs, some vt => do pure [m, kx, ← fit vt (vs.getD j .unit)]
+        | _, _ => pure [m, kx]
+      let r ← h.call fn args
+      match r.outcome, r.mutated.lookup "m" with
+      | .ok _, some m' => m := m'
+      | .error e, _ => throw s!"building a generated {t} traps in `{fn}` ({e})"
+      | .ok _, none => throw s!"internal error: `{fn}` returned no map"
+    pure m
+  | .record r, .record n xs => match env.find? r with
+    | some d => pure (.record n (← (xs.zip d.fields).mapM fun (x, f) => h.materialize f.ty x))
+    | none => pure v
+  | t@(.adt ..), .variant ty vn xs => match env.enumDef? t with
+    | some d => match d.variant? vn with
+      | some (_, vd) => pure (.variant ty vn (← (xs.zip vd.fields).mapM fun (x, f) => h.materialize f.ty x))
+      | none => pure v
+    | none => pure v
+  | .buf e, .buf ee xs => pure (.buf ee (← xs.mapM (h.materialize e)))
+  | .array e _, .array ee xs => pure (.array ee (← xs.mapM (h.materialize e)))
+  | .slice e, .slice ee xs => pure (.slice ee (← xs.mapM (h.materialize e)))
+  | _, v => pure v
+
+/-- The value classes with `requires` of the program: those with a checked constructor
+`C$new` (SPEC-v3 §1.2). -/
+def Harness.checkedClasses (h : Harness) : List String :=
+  (h.core.recordEnv.filter (!·.isEnum) |>.map (·.name)).filter fun r => (h.core.findFunc? (r ++ "$new")).isSome
+
+/-- Does a value of the type `t` (as written) hold a value class of `cs`? -/
+partial def holdsClass (env : Core.RecordEnv) (cs : List String) (seen : List String) : Ty → Bool
+  | .array e _ | .slice e | .buf e => holdsClass env cs seen e
+  | .adt "std$Map" [_, v] => holdsClass env cs seen v
+  | .record r => cs.contains r || (!seen.contains r &&
+      (((env.find? r).map (·.fields.any (holdsClass env cs (r :: seen) ·.ty))).getD false))
+  | t@(.adt n _) => !seen.contains n && match env.enumDef? t with
+    | some d => d.variants.any (·.fields.any (holdsClass env cs (n :: seen) ·.ty))
+    | none => false
+  | _ => false
+
+/-- Is every value class with `requires` inside the (erased, materialized) value `v` valid:
+does its checked constructor `C$new` return on its fields (SPEC-v3 §1.2: derived `Arbitrary`
+generates through the checked constructor)? `cs`: the classes to check. -/
+partial def Harness.valid (h : Harness) (cs : List String) (v : Value) : Except String Bool := do
+  match v with
+  | .record r xs =>
+    for x in xs do
+      unless ← h.valid cs x do return false
+    if cs.contains r then
+      let res ← h.call (r ++ "$new") xs
+      if let .error _ := res.outcome then return false
+    pure true
+  | .array _ xs | .slice _ xs | .buf _ xs | .variant _ _ xs | .tuple xs =>
+    for x in xs do
+      unless ← h.valid cs x do return false
+    pure true
+  | _ => pure true
+
+/-- The arguments a call takes for the generated `args` (of the written types `tys`, the
+parameters' erased types `ps`): maps built, strings as their bytes (`fitTo`); `none` when a
+value class in them breaks its `requires` (the input is then not one the law speaks about). -/
+def Harness.prepare (h : Harness) (cs : List String) (tys : List Ty) (ps : List Param)
+    (args : List Value) : Except String (Option (List Value)) := do
+  let env := h.core.recordEnv
+  let mut out := #[]
+  for ((t, q), a) in (tys.zip ps).zip args do
+    let x := fitTo env q.ty (← h.materialize t a)
+    unless cs.isEmpty do
+      unless ← h.valid cs x do return none
+    out := out.push x
+  pure (some out.toList)
+
+/-- The inputs of a run over the written types `tys`, and the classes whose `requires` filter
+them. When a parameter holds a value class with `requires`, eight times as many random
+inputs are drawn, and `run` stops after as many valid ones as an unfiltered run has; fewer than a tenth of
+that is `untested`. -/
+def Harness.inputsFor (h : Harness) (tys : List Ty) (n seed : Nat) :
+    List (List Value) × List String × Nat :=
+  let cs := h.checkedClasses.filter fun c => tys.any (holdsClass h.core.recordEnv [c] [])
+  let plain := h.gen.inputs tys n seed
+  if cs.isEmpty then (plain, [], plain.length)
+  else (h.gen.inputs tys (n * 8) seed, cs, plain.length)
+
 /-- Test one law on the edge inputs and `n` random inputs of `seed`. -/
 def Harness.testLaw (h : Harness) (c : LawCase) (n seed : Nat) : LawResult := Id.run do
   let base : LawResult := { name := c.name, kind := c.kind, status := "ok" }
@@ -187,40 +327,58 @@ def Harness.testLaw (h : Harness) (c : LawCase) (n seed : Nat) : LawResult := Id
   if let some (p, t) := (c.params.zip tys).find? fun (_, t) => !h.gen.canGen t then
     return { base with status := "untested"
                        why := s!"no generator for parameter `{p.name}: {t}`" }
-  let inputs := if c.params.isEmpty then [[]] else h.gen.inputs tys n seed
-  -- a generated `String` is passed as its bytes (the program sees `Bytes`, `Strings.erase`);
-  -- shrinking works on the strings (whose characters it leaves alone)
-  let env := h.core.recordEnv
-  let run (a : List Value) := h.runCase c ((c.params.zip a).map fun (q, x) => fitTo env q.ty x)
+  let (inputs, cs, want) := if c.params.isEmpty then ([[]], [], 1) else h.inputsFor tys n seed
+  -- a generated `String` is passed as its bytes (the program sees `Bytes`, `Strings.erase`),
+  -- a map built (`materialize`); shrinking works on the strings (whose characters it leaves
+  -- alone) and on a map's entries. An input whose value class breaks its `requires` is
+  -- skipped, and so is a shrunk one.
+  let run (a : List Value) : Except String (Option Verdict) := do
+    match ← h.prepare cs tys c.params a with
+    | some xs => pure (some (← h.runCase c xs))
+    | none => pure none
   let mut ran := 0
   let mut accepted := 0
+  let mut invalid := 0
   for args in inputs do
-    ran := ran + 1
+    if ran ≥ want then break
     match run args with
     | .error e => return { base with status := "error", inputs := ran, accepted, why := e }
-    | .ok .pass => accepted := accepted + 1
-    | .ok .discard => pure ()
-    | .ok (.fail ..) =>
+    | .ok none => invalid := invalid + 1
+    | .ok (some .pass) => ran := ran + 1; accepted := accepted + 1
+    | .ok (some .discard) => ran := ran + 1
+    | .ok (some (.fail ..)) =>
+      ran := ran + 1
       let bad (a : List Value) : Bool := match run a with
-        | .ok (.fail ..) => true
+        | .ok (some (.fail ..)) => true
         | _ => false
       let small := shrink bad args
       let (why, shown) := match run small with
-        | .ok (.fail w s) => (w, s)
+        | .ok (some (.fail w s)) => (w, s)
         | _ => ("claim is false", [])
       return { base with status := "fail", inputs := ran, accepted := accepted + 1, why,
                          cex := (c.params.map (·.name)).zip small ++ shown }
+  if ran * 10 < want then
+    return { base with status := "untested", inputs := ran, accepted,
+                       why := s!"the requires of {", ".intercalate (cs.map (s!"`{Value.srcName ·}`"))} too narrow for random generation ({ran} of {ran + invalid} generated inputs valid)" }
   if accepted * 100 < ran then
     return { base with status := "untested", inputs := ran, accepted,
                        why := s!"requires too narrow for random testing ({accepted} of {ran} accepted)" }
   return { base with inputs := ran, accepted }
 
+/-- `testLaw` for each of `cases`, in tasks of their own; the results in the order of `cases`. The
+inputs depend on the seed alone, so scheduling cannot show in a result. -/
+def Harness.testLaws (h : Harness) (cases : List LawCase) (n seed : Nat) : List LawResult :=
+  (Par.parMap (h.testLaw · n seed) cases.toArray (minChunk := 1)).toList
+
 /-- Test every law (or only `only`). -/
 def Harness.testAll (h : Harness) (n seed : Nat) (only : Option String := none) : List LawResult :=
-  (h.cases.filter fun c => only.all (· == c.name)).map (h.testLaw · n seed)
+  h.testLaws (h.cases.filter fun c => only.all (· == c.name)) n seed
 
-/-- The report lines of one law (SPEC-v1 §11.1). -/
-def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) : List String :=
+/-- The report lines of one law (SPEC-v1 §11.1). `cmd` is the command whose rerun line is
+printed: `clever test`, or `clever script --test` for a script (`clever test` does not
+elaborate a `.clvs`). -/
+def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) (cmd : String := "clever test") :
+    List String :=
   match r.status with
   | "ok" =>
     [if r.kind == "ensures" && r.accepted != r.inputs then
@@ -228,7 +386,7 @@ def LawResult.lines (r : LawResult) (file : String) (n seed : Nat) : List String
      else s!"ok law {r.name} ({r.inputs} inputs)"]
   | "fail" =>
     [s!"FAIL law {r.name}: {r.why}"] ++ r.cex.map (fun (x, v) => s!"  {x} = {v.render}") ++
-    [s!"  rerun: clever test {file} --law {r.name} --seed {seed} --n {n}"]
+    [s!"  rerun: {cmd} {file} --law {r.name} --seed {seed} --n {n}"]
   | "untested" => [s!"untested law {r.name}: {r.why}"]
   | _ => [s!"error law {r.name}: {r.why}"]
 
@@ -274,50 +432,77 @@ def Harness.runTest (h : Harness) (src : String) (t : Syntax.Tests.TestCase) (n 
     TestResult := Id.run do
   let base : TestResult := { name := t.name, status := "ok" }
   let some f := h.core.findFunc? t.fn | return { base with status := "error", lines := ["the lowered test is missing (a compiler bug)"] }
-  if let some q := f.params.find? fun q => !h.gen.canGen q.ty then
-    return { base with status := "untested", lines := [s!"no generator for parameter `{q.name}: {q.ty}`"] }
-  let env := h.core.recordEnv
-  let inputs := if f.params.isEmpty then [[]] else h.gen.inputs (f.params.map (·.ty)) n seed
+  let tys := (mapSig f).getD (f.params.map (·.ty))
+  if let some (q, t) := (f.params.zip tys).find? fun (_, t) => !h.gen.canGen t then
+    return { base with status := "untested", lines := [s!"no generator for parameter `{q.name}: {t}`"] }
+  let (inputs, cs, want) := if f.params.isEmpty then ([[]], [], 1) else h.inputsFor tys n seed
   let shownArgs (args : List Value) : List String :=
     (f.params.zip args).map fun (q, a) => s!"  {q.name} = {a.render}"
-  let mut ran := 0
-  for args0 in inputs do
-    let args := (f.params.zip args0).map fun (q, x) => fitTo env q.ty x
-    ran := ran + 1
+  -- the two sides of a check, as its probe returns them: a pair of scalars is a `tuple`, a
+  -- pair with an aggregate (record, array, enum) the record `Tuple$2<..>` (SPEC-v3 §8.11:
+  -- both values are printed, whatever their type)
+  let sidesOf (v : Value) : Option (Value × Value) := match v with
+    | .tuple [a, b] => some (a, b)
+    | .record r [a, b] => if r.startsWith (Core.Ty.tupleRecName 2 ++ "<") then some (a, b) else none
+    | _ => none
+  -- one prepared input: `none` if the test passes on it, else its result
+  let runOne (args : List Value) : Option TestResult := Id.run do
     match h.call t.fn args with
-    | .error e => return { base with status := "error", inputs := ran, lines := [e] }
+    | .error e => return some { base with status := "error", lines := [e] }
     | .ok r =>
       match r.outcome with
       | .error reason =>
-        return { base with status := "fail", inputs := ran,
-                           lines := [placeOf src t.pos s!"the test traps ({reason})"] ++ shownArgs args }
+        return some { base with status := "fail",
+                                lines := [placeOf src t.pos s!"the test traps ({reason})"] ++ shownArgs args }
       | .ok (.uint _ 0) => pure ()
       | .ok (.uint _ code) =>
         let c := (t.checks.find? (·.code == code)).getD default
         let mut ls := [placeOf src c.pos s!"{c.kind} failed"]
         if let some pr := c.probe then
-          match h.call pr args with
-          | .ok { outcome := .ok (.tuple [a, b]), .. } =>
-            ls := ls ++ (if c.kind == "checkEq" then [s!"  got  {a.render}", s!"  want {b.render}"]
-              else [s!"  left  {a.render}", s!"  right {b.render}"])
-          | _ => pure ()
-        return { base with status := "fail", inputs := ran, lines := ls ++ shownArgs args }
-      | .ok v => return { base with status := "error", inputs := ran, lines := [s!"the test returned {v.render} (a compiler bug)"] }
+          if let .ok { outcome := .ok v, .. } := h.call pr args then
+            if let some (a, b) := sidesOf v then
+              ls := ls ++ (if c.kind == "checkEq" then [s!"  got  {a.render}", s!"  want {b.render}"]
+                else [s!"  left  {a.render}", s!"  right {b.render}"])
+        return some { base with status := "fail", lines := ls ++ shownArgs args }
+      | .ok v => return some { base with status := "error", lines := [s!"the test returned {v.render} (a compiler bug)"] }
     -- each `checkTrap`: its probe must trap
     for c in t.checks.filter (·.kind == "checkTrap") do
       let some pr := c.probe | continue
       match h.call pr args with
-      | .error e => return { base with status := "error", inputs := ran, lines := [e] }
+      | .error e => return some { base with status := "error", lines := [e] }
       | .ok r =>
         match r.outcome with
         | .error reason =>
           if let some want := c.reason then
             unless (toString reason).contains want do
               let ls := [placeOf src c.pos s!"checkTrap: it trapped with `{reason}`, not `{want}`"] ++ shownArgs args
-              return { base with status := "fail", inputs := ran, lines := ls }
+              return some { base with status := "fail", lines := ls }
         | .ok v =>
           let ls := [placeOf src c.pos s!"checkTrap: the expression did not trap (it gave {v.render})"] ++ shownArgs args
-          return { base with status := "fail", inputs := ran, lines := ls }
+          return some { base with status := "fail", lines := ls }
+    return none
+  let mut ran := 0
+  for args0 in inputs do
+    if ran ≥ want then break
+    let args ← match h.prepare cs tys f.params args0 with
+      | .ok (some xs) => pure xs
+      | .ok none => continue
+      | .error e => return { base with status := "error", inputs := ran, lines := [e] }
+    ran := ran + 1
+    match runOne args with
+    | none => pure ()
+    | some r =>
+      if r.status != "fail" || f.params.isEmpty then return { r with inputs := ran }
+      -- SPEC-v3 §8.11: a test with parameters runs like a law, so its failing input is
+      -- shrunk as a law's is (§7.2: integers toward 0 and the edges)
+      let bad (a : List Value) : Bool := match h.prepare cs tys f.params a with
+        | .ok (some xs) => (runOne xs).any (·.status == "fail")
+        | _ => false
+      let small := shrink bad args0
+      let smallRes := match h.prepare cs tys f.params small with
+        | .ok (some xs) => (runOne xs).getD r
+        | _ => r
+      return { smallRes with inputs := ran }
   return { base with inputs := ran }
 
 /-- The laws `clever prove` proved for exactly this source: the proven entries of the
@@ -358,11 +543,11 @@ def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bo
   let mut tot : TestTotals := {}
   -- tests
   let tests := tests.filter fun t => law.all (· == t.name)
-  let tres := tests.map (h.runTest src · n seed)
+  let tres := (Par.parMap (h.runTest src · n seed) tests.toArray (minChunk := 1)).toList
   -- laws
   let cases := h.cases.filter fun c => law.all (· == c.name) && !c.name.startsWith Syntax.Tests.fnPrefix
   let skipped := cases.filter (proven.contains ·.name)
-  let results := (cases.filter (!proven.contains ·.name)).map (h.testLaw · n seed)
+  let results := h.testLaws (cases.filter (!proven.contains ·.name)) n seed
   if json then
     let tj := tres.map fun r =>
       "{ " ++ s!"\"test\": {jsonStr r.name}, \"status\": {jsonStr r.status}, \"inputs\": {r.inputs}" ++

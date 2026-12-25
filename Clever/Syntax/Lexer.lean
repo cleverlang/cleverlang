@@ -44,6 +44,9 @@ structure LState where
   /-- The errors so far: the lexer skips past a bad character or the rest of the line of a
   malformed literal and goes on, so one run reports them all (SPEC-v3 §7.10). -/
   errs  : Array String := #[]
+  /-- Take the private forms of the compiler's sys unit (`@sys_global`, `@syscall`, ..) as
+  attributes: for the formatter, which prints them and compiles nothing. -/
+  privateForms : Bool := false
 
 namespace LState
 
@@ -473,17 +476,22 @@ def lexAttr (s : LState) : Except String LState :=
   else
     let j := wordEnd src a
     let name := sliceStr src a j
+    -- The compiler elaborates its private Linux forms before lexing. Reject
+    -- them on all ordinary paths, including package sources and macro input.
+    if !s.privateForms && ["sys_global", "sys_tls", "syscall", "entry", "repr"].contains name then
+      .error (p.errorAt s!"`@{name}` is private to the compiler-embedded sys unit") else
+    if name == "syscall" then .ok ((s.advTo j).push (.attr name none) p) else  -- `@syscall(id, a, ..)`
     -- `@limits(heap = 64 MiB)` (SPEC-v3 §2.1), `@budget(code = 200 KiB)` (§6.7): ordinary tokens
     if name == "limits" || name == "budget" || name == "sandbox" then .ok ((s.advTo j).push (.attr name none) p) else
     -- `@derive(Eq, Ord)` (SPEC-v3 §3.6): the argument is the text up to `)` on the line
-    if name == "derive" && src[j]? == some '(' then
+    if (name == "derive" || name == "workgroup_size") && src[j]? == some '(' then
       let rec closeParen (k : Nat) (fuel : Nat) : Option Nat :=
         match fuel, src[k]? with
         | 0, _ | _, none | _, some '\n' => none
         | _ + 1, some ')' => some k
         | n + 1, some _ => closeParen (k + 1) n
       match closeParen (j + 1) src.size with
-      | none => .error (p.errorAt "`@derive(`: expected `)` on the same line")
+      | none => .error (p.errorAt s!"`@{name}(`: expected `)` on the same line")
       | some k => .ok ((s.advTo (k + 1)).push (.attr name (some (sliceStr src (j + 1) k))) p)
     else
     if src[j]? == some '(' then
@@ -642,6 +650,10 @@ partial def go (s : LState) : Except String (Array Token) :=
         let shown := if c.toNat < 32 || c.toNat == 127 then s!"U+{c.toNat}" else c.toString
         go (recover s (s.pos.errorAt s!"unexpected character `{shown}`") (oneChar := true))
 
+/-- The characters of `src`, without a list cell for each. -/
+def chars (src : String) : Array Char :=
+  src.foldl (fun a c => a.push c) (Array.mkEmpty src.utf8ByteSize)
+
 /-- Tokenize a whole `.clv` source file.
 
 * Returns the tokens in source order; the last token is always `Tok.eof`.
@@ -649,12 +661,12 @@ partial def go (s : LState) : Except String (Array Token) :=
 * Errors (unterminated block comment, bad character, malformed literal or suffix) are reported
   as `"line:col: message"` (see `Pos.errorAt`); after one, lexing goes on (`recover`) and all
   of them are reported, joined (`Diag.join`). -/
-def tokenize (src : String) : Except String (Array Token) :=
-  go { src := src.toList.toArray }
+def tokenize (src : String) (privateForms : Bool := false) : Except String (Array Token) :=
+  go { src := chars src, privateForms }
 
 /-- Tokenize a piece of source that starts at `line:col` of its file (the code of a string
 template, SPEC-v3 §2.7). -/
 def tokenizeAt (src : String) (line col : Nat) : Except String (Array Token) :=
-  go { src := src.toList.toArray, line, col }
+  go { src := chars src, line, col }
 
 end Clever.Syntax.Lexer

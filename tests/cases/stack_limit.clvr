@@ -1,0 +1,90 @@
+// The abstract stack limit (SPEC-v3 §2.5): `stack overflow` at exactly the call the abstract
+// accounting predicts, on every backend. frameCost(f) = 32 + alignUp(params + locals, 16);
+// an export starts at its chain (checked at compile time), each call of a recursive function
+// adds its chain and traps above the limit.
+@limits(heap = 1 MiB, stack = 1 KiB)
+
+// frame 32 + alignUp(8 + 8 + 8, 16) = 64: `self(n)` makes n + 1 calls of `deep` on top of
+// `self`'s 48, so 14 returns (48 + 15 * 64 = 1008) and 15 traps (1072)
+fun deep(n: U64, x: U64): U64 decreases (n) {
+  if (n == 0u64) { return x }
+  val a = deep(n - 1u64, x +% n)
+  a *% a +% n
+}
+export fun self(n: U64): U64 = deep(n, 1u64)
+
+// mutual recursion: `ping` and `pong` have frame 48 each; 48 + 20 * 48 = 1008
+fun ping(n: U64): U64 decreases (n) {
+  if (n == 0u64) { return 1u64 }
+  val a = pong(n - 1u64)
+  a *% a +% n
+}
+fun pong(n: U64): U64 decreases (n) {
+  if (n == 0u64) { return 2u64 }
+  val a = ping(n - 1u64)
+  (a ^ n) *% a +% 1u64
+}
+export fun mutual(n: U64): U64 = ping(n)
+
+// a helper below a recursive function counts in its chain: `walk` 64 + `big` 32 + 64 = 160,
+// so 48 + 6 * 160 = 1008 and the seventh call traps
+fun big(x: U64): U64 {
+  val t = [x; 6]
+  t[5] +% 1u64
+}
+fun walk(n: U64, x: U64): U64 decreases (n) {
+  if (n == 0u64) { return big(x) }
+  val a = walk(n - 1u64, x +% 1u64)
+  a *% 3u64
+}
+export fun helped(n: U64): U64 = walk(n, 0u64)
+
+// an export that recurses into itself: the host's call starts at its chain (48), every inner
+// call continues the count: `entry(n)` makes n more calls, 48 + 20 * 48 = 1008
+export fun entry(n: U64): U64 decreases (n) {
+  if (n == 0u64) { return 7u64 }
+  val a = entry(n - 1u64)
+  a *% a +% n
+}
+
+// a precondition: the checked wrapper is the check point
+fun guarded(n: U64, lim: U64): U64 requires (n <= lim) decreases (n) {
+  if (n == 0u64) { return 1u64 }
+  val a = guarded(n - 1u64, lim)
+  a +% n
+}
+export fun pre(n: U64): U64 = guarded(n, 1000u64)
+
+// no recursion: one check at compile time, nothing at run time
+fun leaf(a: U64, b: U64): U64 {
+  val c = a + b
+  c
+}
+fun mid(a: U64): U64 {
+  val q = [a; 8]
+  leaf(q[0], q[7])
+}
+export fun acyclic(a: U64): U64 = mid(a)
+
+// a recursive export with a record result that another export calls: the inner call goes to
+// the counted copy (n + 1 calls of `pr`, 64 B each, on top of `usePr`'s 64: 64 + 15 * 64 = 1024)
+data P(val a: U64, val b: U64)
+
+export fun pr(n: U64): P decreases (n) {
+  if (n == 0u64) { return P(1u64, 2u64) }
+  val q = pr(n - 1u64)
+  P(q.b, q.a +% q.b)
+}
+export fun usePr(n: U64): U64 {
+  val p = pr(n)
+  p.a +% p.b
+}
+
+// heap values on the recursive path: 48 + 15 * 64 = 1008
+fun hb(n: U64, b: Bytes): U64 decreases (n) {
+  if (n == 0u64) { return b.len }
+  var c = b.share()
+  c.push(1u8)
+  hb(n - 1u64, c) +% 1u64
+}
+export fun heapy(n: U64): U64 = hb(n, Bytes())

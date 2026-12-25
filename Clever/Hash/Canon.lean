@@ -296,6 +296,9 @@ def codeOf : Def → W Unit
       bool f.isKernel
       -- the symbol of an export or extern is behaviour; other names are not
       if f.isExport || f.isExtern then text f.name
+      -- `@variadic(N)`: the C prototype is behaviour too (only written when present, so the
+      -- hash of every other function stays what it was)
+      if let some k := f.varArgs then do tag "D.variadic"; nat k
       opt f.hw text
       opt f.models ref
       -- `@native(g)` (SPEC-v1 §8.5): written only when present, so the hash of every

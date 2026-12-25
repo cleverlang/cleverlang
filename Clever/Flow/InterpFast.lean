@@ -211,6 +211,8 @@ inductive FI where
   | hfree (p : USize)
   /-- `hrealloc`: `fresh` means no old block (`p` is then unused). -/
   | hrealloc (d p sz : USize) (fresh : Bool)
+  | arenaEnter (d : USize)
+  | arenaExit (a : USize)
   -- checks: `ite c [trap r] []` (trap when `c ≠ 0`) or `ite c [] [trap r]` (`onZero`)
   | trapIf (c : FD) (onZero : Bool) (r : TrapReason)
   -- superinstructions (`peephole`): each stands for the instructions it replaces, which
@@ -624,6 +626,15 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
     let d ← dstOf dst
     emit (.hrealloc d.o ((fq.map (·.o)).getD fs.o) fs.o fq.isNone)
     wrote dst
+  | .arenaEnter dst =>
+    charge
+    let d ← dstOf dst
+    emit (.arenaEnter d.o)
+    wrote dst
+  | .arenaExit ca =>
+    charge
+    let fa ← opnd ca
+    emit (.arenaExit fa.o)
   | .block body =>
     charge
     let l ← newLabel
@@ -670,6 +681,43 @@ private partial def tInst (ls : Labels) (ci : CInst) : TM Unit := do
       let s2 ← get
       place lEnd
       modify fun s => { s with D := meet D1 r1 s2.D s2.reach, reach := r1 || s2.reach }
+  | .switch c tbl arms d =>
+    -- a chain of `eq tmp c k; brnz tmp arm` in table order, then the default arm; every arm
+    -- starts from the state at the switch, and they meet at its end
+    charge
+    let two := match c with
+      | .imm (.v _ hi) => hi != 0 || tbl.toList.any (fun (k, _) => k ≥ 2 ^ 64)
+      | _ => false
+    let fc ← opnd c two
+    let tmp ← modifyGet fun s => (slotOff s.next, { s with next := s.next + 1 })
+    let ls' ← arms.mapM fun _ => newLabel
+    let lDflt ← newLabel
+    let lEnd ← newLabel
+    for (k, ai) in tbl.toArray.qsort (fun a b => a.1 < b.1) do
+      match fc with
+      | .s2 o =>
+        let kc ← const2 (UInt64.ofNat k) (UInt64.ofNat (k >>> 64))
+        emit (.cmp2 tmp o kc .eq)
+      | x =>
+        if k ≥ 2 ^ 64 then continue
+        emit (.eq tmp x.o (← const1 (UInt64.ofNat k)))
+      emitJ (.brnz tmp 0 0) ls'[ai]!
+    emitJ (.jmp 0) lDflt
+    let s0 ← get
+    let (D0, r0) := (s0.D, s0.reach)
+    let mut acc : Option (Array Bool × Bool) := none
+    for (b, l) in (arms.push d).zip (ls'.push lDflt) do
+      place l
+      modify fun s => { s with D := D0, reach := r0 }
+      tBody ls b
+      let s1 ← get
+      if s1.reach then emitJ (.jmp 0) lEnd
+      acc := some (match acc with
+        | none => (s1.D, s1.reach)
+        | some (Da, ra) => (meet Da ra s1.D s1.reach, ra || s1.reach))
+    place lEnd
+    let (Df, rf) := acc.getD (D0, r0)
+    modify fun s => { s with D := Df, reach := rf }
   | .br k =>
     charge
     match ls[k]? with
@@ -907,7 +955,7 @@ def heapRd (H : @& Heap) (x : UInt64) (n : UInt8) : UInt64 :=
 /-- Store the low `n ∈ {1, 2, 4, 8}` bytes of `v` at heap address `x` (after `heapOk`). -/
 def heapWr (H : Heap) (x : UInt64) (n : UInt8) (v : UInt64) : Heap :=
   match H with
-  | ⟨blocks, used⟩ =>
+  | ⟨blocks, used, ars, arOf⟩ =>
     let r := x - hbase
     let id := (r >>> 32).toNat
     let off := (r &&& 0xFFFFFFFF).toUSize
@@ -915,9 +963,9 @@ def heapWr (H : Heap) (x : UInt64) (n : UInt8) (v : UInt64) : Heap :=
       match blocks[id] with
       | some b =>
         let blocks := blocks.set id none
-        ⟨blocks.set! id (some (stRaw b off n v)), used⟩
-      | none => ⟨blocks, used⟩
-    else ⟨blocks, used⟩
+        ⟨blocks.set! id (some (stRaw b off n v)), used, ars, arOf⟩
+      | none => ⟨blocks, used, ars, arOf⟩
+    else ⟨blocks, used, ars, arOf⟩
 
 /-- `n` bytes at `x` (flat below the stack top, or inside one live heap block). -/
 def readBytes (B : @& ByteArray) (H : @& Heap) (x n sp : UInt64) : Option ByteArray :=
@@ -938,14 +986,14 @@ def writeBytes (B : ByteArray) (H : Heap) (x : UInt64) (bs : ByteArray) (sp roLo
   if x ≥ hbase then
     if heapOk H x n then
       match H with
-      | ⟨blocks, used⟩ =>
+      | ⟨blocks, used, ars, arOf⟩ =>
         let r := x - hbase
         let id := (r >>> 32).toNat
         match blocks[id]! with
         | some b =>
           let blocks := blocks.set! id none
           let o := (r &&& 0xFFFFFFFF).toNat
-          some (B, ⟨blocks.set! id (some (bs.copySlice 0 b o bs.size)), used⟩)
+          some (B, ⟨blocks.set! id (some (bs.copySlice 0 b o bs.size)), used, ars, arOf⟩)
         | none => none
     else none
   else if x < sp && n ≤ sp - x && (x + n ≤ roLo || roHi ≤ x) then
@@ -1480,6 +1528,13 @@ partial def go (C : Ctx) (frs : Array Frame) (fi : Nat) (f : FFunc) (pc bp : USi
         match H.realloc? (if fresh then none else some (rs R bp q).toNat) size with
         | some (H, a) => go C frs fi f (pc + 1) bp vbp (wr64 R (bp + d) a.toUInt64) V B H X sp fuel
         | none => .bail
+    | .arenaEnter d =>
+      let (H, a) := H.enterArena
+      go C frs fi f (pc + 1) bp vbp (wr64 R (bp + d) a.toUInt64) V B H X sp fuel
+    | .arenaExit q =>
+      match H.exitArena (rs R bp q).toNat with
+      | .ok H => go C frs fi f (pc + 1) bp vbp R V B H X sp fuel
+      | .error _ => .bail
     | .trapIf c z r =>
       if isTrueFD R bp c != z then
         let fuel := refund C frs fi pc fuel
@@ -1520,6 +1575,7 @@ partial def callees (body : Array CInst) (acc : Array Nat) : Array Nat :=
     | .call _ fi _ => acc.push fi
     | .block b | .loop b => callees b acc
     | .ite _ t e => callees e (callees t acc)
+    | .switch _ _ arms d => callees d (arms.foldl (fun acc b => callees b acc) acc)
     | _ => acc) acc
 
 /-- The functions reachable by calls from function `entry`. -/
@@ -1549,45 +1605,63 @@ def translateModule (P : Prog) (m : Module) (entry : Nat) : Array FFunc :=
       tys
     translate cf tys calleeParams P.imports
 
+/-- A prepared module (`Interp.prepare`) with the functions one entry reaches translated for the
+fast machine. -/
+structure PreparedFn where
+  prep  : Prepared
+  /-- The entry's number. -/
+  entry : Nat
+  fs    : Array FFunc
+
+/-- Translate what `fn` reaches; `none` if `m` (which `P` was prepared from) has no such
+function. -/
+def prepareFn (P : Prepared) (m : Module) (fn : String) : Option PreparedFn := do
+  let fi ← P.prog.funcs.findIdx? (·.name == fn)
+  pure { prep := P, entry := fi, fs := translateModule P.prog m fi }
+
+/-- `Interp.callPrepared` on the fast machine; `none` when it gives up. -/
+def callPreparedFn (F : PreparedFn) (fuel : Nat) (args : List Val) (mem : ByteArray)
+    (heap : Heap) (cells : List Nat) : Option CallResult := do
+  let P := { F.prep.prog with fuel0 := fuel }
+  let sp := F.prep.sp
+  guard (mem.size ≤ F.prep.base && fuel < 2 ^ 63 && sp < 2 ^ 40)
+  let empty := (P.dataAddrs.lookup "clv$empty").getD 0
+  let args := args.map fun
+    | .ptr a => if a == emptyMarker then .ptr empty else .ptr a
+    | v => v
+  let M := cells.foldl (fun M c =>
+    if leRead M c 8 == UInt64.ofNat emptyMarker then leWrite M c 8 (UInt64.ofNat empty)
+    else M) (F.prep.memory mem)
+  let f ← P.funcs[F.entry]?
+  guard (args.length == f.paramTys.size && (args.zip f.paramTys.toList).all fun (a, t) => a.hasTy t)
+  let g ← F.fs[F.entry]?
+  let C : Ctx := { P, fs := F.fs }
+  -- the arguments into the first window
+  let R := growR (ByteArray.mk (Array.replicate 4096 0)) g.size
+  let V := growV #[] g.vsize
+  let (R, V) ← setRVs R V 0 0 g.params (args.map RV.ofVal).toArray
+  let R := initSlots R 0 g.init
+  match go C #[] F.entry g 0 0 0 R V M heap {} sp.toUInt64 fuel.toUInt64 with
+  | .bail => none
+  | .done vals B H X left =>
+    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
+    let outcome := Outcome.returned ((f.results.toList.zip vals.toList).map fun (t, v) => v.toVal t)
+    pure { outcome, mem := B.extract 0 mem.size, steps := fuel - left.toNat, final }
+  | .trap r B H X left =>
+    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
+    pure { outcome := .trapped r, mem := B.extract 0 mem.size, steps := fuel - left.toNat, final }
+
 /-- `Interp.callFuncWith` on the fast machine: the same result, computed by the reference
 whenever the fast machine gives up. -/
 def callFuncWith (cfg : Config) (m : Module) (fn : String) (args : List Val) (mem : ByteArray)
     (heap : Heap := {}) (cells : List Nat := []) (strict : Bool := false) :
     Except String CallResult := do
-  let spec := fun (_ : Unit) =>
+  let P ← prepare cfg m mem.size
+  match (prepareFn P m fn).bind (callPreparedFn · cfg.fuel args mem heap cells) with
+  | some r => pure r
+  | none =>
     if strict then throw "InterpFast: the fast interpreter gave up (--interp=fast-only)"
-    else Interp.callFuncWith cfg m fn args mem heap cells
-  let (P, M, sp) ← compileModule cfg m mem
-  let empty := (P.dataAddrs.lookup "clv$empty").getD 0
-  let args' := args.map fun
-    | .ptr a => if a == emptyMarker then .ptr empty else .ptr a
-    | v => v
-  let M := cells.foldl (fun M c =>
-    if leRead M c 8 == UInt64.ofNat emptyMarker then leWrite M c 8 (UInt64.ofNat empty)
-    else M) M
-  let some fi := P.funcs.findIdx? (·.name == fn) | spec ()
-  let f := P.funcs[fi]!
-  unless args'.length == f.paramTys.size do return ← spec ()
-  for (a, t) in args'.zip f.paramTys.toList do
-    unless a.hasTy t do return ← spec ()
-  if cfg.fuel ≥ 2 ^ 63 || sp ≥ 2 ^ 40 then return ← spec ()
-  let fs := translateModule P m fi
-  let some g := fs[fi]? | spec ()
-  let C : Ctx := { P, fs }
-  -- the arguments into the first window
-  let R := growR (ByteArray.mk (Array.replicate 4096 0)) g.size
-  let V := growV #[] g.vsize
-  let some (R, V) := setRVs R V 0 0 g.params (args'.map RV.ofVal).toArray | spec ()
-  let R := initSlots R 0 g.init
-  match go C #[] fi g 0 0 0 R V M heap {} sp.toUInt64 cfg.fuel.toUInt64 with
-  | .bail => spec ()
-  | .done vals B H X fuel =>
-    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
-    let outcome := Outcome.returned ((f.results.toList.zip vals.toList).map fun (t, v) => v.toVal t)
-    pure { outcome, mem := B.extract 0 mem.size, steps := cfg.fuel - fuel.toNat, final }
-  | .trap r B H X fuel =>
-    let final : Mem := { b := B, h := H, out := X.out, err := X.err, ws := X.ws }
-    pure { outcome := .trapped r, mem := B.extract 0 mem.size, steps := cfg.fuel - fuel.toNat, final }
+    else callPrepared P cfg.fuel fn args mem heap cells
 
 /-! ## Engines -/
 
@@ -1616,7 +1690,7 @@ def Engine.name : Engine → String
 private def sameBytes (a b : ByteArray) : Bool := a.data == b.data
 
 private def sameHeap (a b : Heap) : Bool :=
-  a.used == b.used && a.blocks.size == b.blocks.size &&
+  a.used == b.used && a.blocks.size == b.blocks.size && a.arenas.size == b.arenas.size &&
   (a.blocks.zip b.blocks).all fun
     | (some x, some y) => sameBytes x y
     | (none, none) => true

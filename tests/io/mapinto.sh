@@ -79,7 +79,7 @@ for n, a in [("too long", "failed"), ("past the end", "failed"), ("missing", "mi
 print("closed 3"); print("new", ord("a") + ord("c") * 1000)
 print("read-only", len(small))
 PY
-"$CLEVER" c tests/io/mapinto.clvr --exe -o "$OUT/mapinto"
+"$CLEVER" c tests/io/mapinto.clvr --exe --via-c --keep-c -o "$OUT/mapinto"
 # wasm where this clang targets it
 hosts="native sim interp"
 if "$CLEVER" wasm tests/io/mapinto.clvr -o "$OUT/mapinto.wasm" > "$OUT/wasm.log" 2>&1; then hosts="$hosts wasm"

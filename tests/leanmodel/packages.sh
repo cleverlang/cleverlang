@@ -77,8 +77,9 @@ rm -rf "$OUT/lockws/src/bad.clvr" "$OUT/lockws/dep"
 "$C" lock --accept "$OUT/lockws/dep2" > /dev/null || fail "clever lock $D/eqlaws/dep2"
 deps=$(grep '^dep ' "$OUT/lockws/dep2/clever.lock" | tr '\n' ' ')
 [[ $deps == "dep eq " ]] || fail "the lock of dep2 names '$deps', want 'dep eq'"
-grep -q '^  law Eq.reflexive<eq::R> proven' "$OUT/lockws/dep2/clever.lock" ||
-  fail "the lock of dep2 does not list Eq.reflexive<eq::R> as a proven law of eq"
+# a law with a proof clause is `claimed` in a lock (the lock does not run the prover, §8.4)
+grep -q '^  law Eq.reflexive<eq::R> claimed' "$OUT/lockws/dep2/clever.lock" ||
+  fail "the lock of dep2 does not list Eq.reflexive<eq::R> as a claimed law of eq"
 if grep -q 'Far' "$OUT/lockws/dep2/clever.lock"; then fail "the lock of dep2 lists its own type"; fi
 # `Far` of dep2 derives `Eq` over a type of another package, so its laws have no proof there
 "$C" lock --accept "$OUT/lockws/dep3" > /dev/null || fail "clever lock $D/eqlaws/dep3"
@@ -86,8 +87,8 @@ deps=$(grep '^dep ' "$OUT/lockws/dep3/clever.lock" | tr '\n' ' ')
 [[ $deps == "dep dep2 dep eq " ]] || fail "the lock of dep3 names '$deps', want 'dep dep2 dep eq'"
 grep -q '^  law Eq.reflexive<dep2::Far> tested' "$OUT/lockws/dep3/clever.lock" ||
   fail "the lock of dep3 does not list Eq.reflexive<dep2::Far> as tested"
-grep -q '^  law Eq.reflexive<eq::R> proven' "$OUT/lockws/dep3/clever.lock" ||
-  fail "the lock of dep3 does not list Eq.reflexive<eq::R> as proven"
+grep -q '^  law Eq.reflexive<eq::R> claimed' "$OUT/lockws/dep3/clever.lock" ||
+  fail "the lock of dep3 does not list Eq.reflexive<eq::R> as claimed"
 
 if [[ $fast == 1 ]]; then
   [[ $bad == 0 ]] && echo "leanmodel packages (fast): ok"

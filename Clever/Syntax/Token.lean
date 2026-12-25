@@ -1,4 +1,3 @@
-import Std.Data.HashSet
 /-!
 # Clever.Syntax.Token — source positions and lexical tokens
 
@@ -13,6 +12,16 @@ column counted in Unicode code points). The driver prefixes the file name, givin
 -/
 
 namespace Clever
+
+/-- Compiler provenance, independent of package visibility. Only the driver's closed
+list of embedded sources supplies the latter two constructors. -/
+inductive ModuleOrigin where
+  | user | ioPrelude | system (file : String)
+  deriving Repr, BEq, Inhabited
+
+def ModuleOrigin.isSystem : ModuleOrigin → Bool
+  | .system _ => true
+  | _ => false
 
 /-- A source position. `line` and `col` are 1-based; `Pos.none` (0:0) marks synthesized nodes. -/
 structure Pos where
@@ -150,11 +159,8 @@ def editDistance (a b : String) : Nat := Id.run do
 /-- The candidate closest to `n`, if one is close enough to be a likely misspelling: equal
 ignoring case, or within an edit distance of a third of the name's length (at least 1). -/
 def closest? (n : String) (cands : List String) : Option String :=
-  -- duplicates out in one pass (`List.eraseDups` is quadratic: an unknown name in a program
-  -- of 40k functions spent minutes here), the first occurrence kept
-  let cands := (cands.foldl (fun (seen, acc) c =>
-      if c == n || seen.contains c then (seen, acc) else (seen.insert c, c :: acc))
-    ((∅ : Std.HashSet String), ([] : List String))).2.reverse
+  -- (duplicates are harmless: the first match and the first minimum win)
+  let cands := cands.filter (· != n)
   match cands.find? (·.toLower == n.toLower) with
   | some c => some c
   | none =>
@@ -226,8 +232,33 @@ def Keyword.all : List Keyword :=
   [.const, .data, .fun, .export, .extern, .law, .val, .var, .if, .else, .when, .for, .in,
    .until, .return, .true, .false, .mut, .while, .break, .enum, .null, .is]
 
-def Keyword.ofString? (s : String) : Option Keyword :=
-  Keyword.all.find? (·.toString == s)
+/-- The keyword `s` spells: `Keyword.all.find? (·.toString == s)`, as the lexer's one
+comparison of each identifier rather than one per keyword. -/
+def Keyword.ofString? : String → Option Keyword
+  | "const" => some .const
+  | "data" => some .data
+  | "fun" => some .fun
+  | "export" => some .export
+  | "extern" => some .extern
+  | "law" => some .law
+  | "val" => some .val
+  | "var" => some .var
+  | "if" => some .if
+  | "else" => some .else
+  | "when" => some .when
+  | "for" => some .for
+  | "in" => some .in
+  | "until" => some .until
+  | "return" => some .return
+  | "true" => some .true
+  | "false" => some .false
+  | "mut" => some .mut
+  | "while" => some .while
+  | "break" => some .break
+  | "enum" => some .enum
+  | "null" => some .null
+  | "is" => some .is
+  | _ => none
 
 /-- Token kinds.
 

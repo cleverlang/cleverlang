@@ -2,7 +2,8 @@
 // three hosts. Random access, `truncate`, `sync`, `rename`, `syncDir`, `mtime` and append
 // mode on a real file; lib/std/io.clvr's BufWriter and BufReader over `Fs` and over standard
 // input; lib/std/log.clvr's record log over `Fs` (three records committed, one not, then
-// recovered); the wall clock as a calendar time; an environment variable; the exit status.
+// recovered); the wall clock as a calendar time; an environment variable; the metadata
+// members (`stat`, `readDir`, `readLink`, `isTty`, 2026-12-10); the exit status.
 // tests/io/sys.sh runs it with CLEVER_CLOCK / --clock, SYSIO_NAME and an input, and compares
 // standard output, the files left and the status with tests/io/sys/fs.*.
 import std.io.*
@@ -17,12 +18,35 @@ fun say(out: &mut Out, what: &Bytes, v: U64) {
 
 partial fun main(io: Io): U8 {
   val (out, err, inp, fs, clock, rng, net, args) = io
+  // run on a terminal (tests/io/sys.sh: under `script`): standard output is one
+  if (args.len() == 1u64 && args.bytes(0u64) == b"tty") {
+    return if (out.isTty()) { 0u8 } else { 15u8 }
+  }
   if (args.len() == 1u64 && args.bytes(0u64) == b"links") {
     val linked = fs.fileSize(b"linked")
     if (!(linked is FileSize.Found) || linked.bytes != 7u64 ||
         !(fs.fileSize(b"dangling") is FileSize.Failed) ||
         !(fs.fileSize(b"cyclic") is FileSize.Failed) ||
         fs.size(b"linked") != 7u64 || fs.size(b"dangling") != fsFail) { return 6u8 }
+    // `stat` does not follow the last component; `readLink` reads the link's text
+    val sl = fs.stat(b"linked")
+    if (sl == null || sl.kind != fsKindLink || sl.size != 4u64) { return 7u8 }
+    val sf = fs.stat(b"file")
+    if (sf == null || sf.kind != fsKindFile || sf.size != 7u64) { return 8u8 }
+    val sd = fs.stat(b"dangling")
+    if (sd == null || sd.kind != fsKindLink) { return 9u8 }
+    val target = fs.readLink(b"linked")
+    if (target == null || target != b"file") { return 10u8 }
+    val missing = fs.readLink(b"dangling")
+    if (missing == null || missing != b"missing") { return 11u8 }
+    if (fs.readLink(b"file") != null || fs.readLink(b"nothing") != null) { return 12u8 }
+    // a link to a file is not a directory to list
+    if (fs.readDir(b"linked") != null) { return 13u8 }
+    val names = fs.readDir(b".")
+    if (names == null || names.len != 4u64 || names[0u64] != b"cyclic" ||
+        names[1u64] != b"dangling" || names[2u64] != b"file" || names[3u64] != b"linked") {
+      return 14u8
+    }
     return 0u8
   }
   // random access in a file opened to read and write
@@ -113,6 +137,33 @@ partial fun main(io: Io): U8 {
   val name = args.envString("SYSIO_NAME")
   if (name != null) { out.println(name.utf8) } else { out.println(b"no name") }
   if (args.env(b"SYSIO_UNSET") == null) { out.println(b"unset is null") }
+  // metadata: `stat` of a file, of the view's directory, of nothing; `readDir` in byte order;
+  // `readLink` of a file (no link); standard output and error are files here, not terminals
+  val sf = fs.stat(b"lines.txt")
+  if (sf != null) {
+    say(out, b"stat lines.txt kind", sf.kind.toU64())
+    say(out, b"stat lines.txt size", sf.size)
+    say(out, b"stat mtime agrees", if (sf.mtime == fs.mtime(b"lines.txt")) { 1u64 } else { 0u64 })
+  }
+  val sr = fs.stat(b".")
+  if (sr != null) { say(out, b"stat . kind", sr.kind.toU64()) }
+  if (fs.stat(b"no/such") == null && fs.stat(b"../x") == null && fs.stat(b"") == null) {
+    out.println(b"stat of nothing is null")
+  }
+  val names = fs.readDir(b".")
+  if (names != null) {
+    say(out, b"readDir entries", names.len)
+    for (i in 0u64 until names.len) {
+      val nm = names[i].share()
+      out.println(nm)
+    }
+  }
+  if (fs.readDir(b"lines.txt") == null && fs.readDir(b"no") == null) {
+    out.println(b"readDir of a file is null")
+  }
+  if (fs.readLink(b"lines.txt") == null) { out.println(b"readLink of a file is null") }
+  val tty = out.isTty() || err.isTty()
+  say(out, b"isTty", if (tty) { 1u64 } else { 0u64 })
   // standard input as a stream, through a reader
   var ir = bufReaderWith(0, 5)
   var all = Bytes()

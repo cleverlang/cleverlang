@@ -64,7 +64,18 @@ unset CLEVER_CACHE CLEVER_SCRIPT_VERBOSE
 "$C" script --test tests/script/laws.clvs -n 300 > "$tmp/laws.out"
 grep -q "^ok law addMod_comm" "$tmp/laws.out" && grep -q "^ok law addMod_below" "$tmp/laws.out" \
   || { echo "script: --test"; cat "$tmp/laws.out"; exit 1; }
-echo "script: basic, shares run, run --native (cached) and promote as modelled; native scalars and traps; laws.clvs passes --test"
+# a failing law prints a rerun command that works on the script as printed: it runs only that
+# law, with the same seed and count; options may come before the file
+code=0; "$C" script --test tests/script/laws_fail.clvs > "$tmp/fail.out" || code=$?
+rerun=$(sed -n 's/^  rerun: clever //p' "$tmp/fail.out")
+[[ $code == 4 && $rerun == "script --test tests/script/laws_fail.clvs --law short --seed 1 --n 1000" ]] \
+  || { echo "script: --test rerun line (exit $code)"; cat "$tmp/fail.out"; exit 1; }
+code=0; "$C" $rerun > "$tmp/rerun.out" || code=$?
+[[ $code == 4 ]] && grep -q "^FAIL law short" "$tmp/rerun.out" && ! grep -q "first_empty" "$tmp/rerun.out" \
+  && grep -q "^1 laws" "$tmp/rerun.out" || { echo "script: the rerun command (exit $code)"; cat "$tmp/rerun.out"; exit 1; }
+"$C" script --test --seed 5 -n 50 tests/script/laws.clvs | grep -q "^ok law addMod_comm (" \
+  || { echo "script: --test with options before the file"; exit 1; }
+echo "script: basic, shares run, run --native (cached) and promote as modelled; native scalars and traps; laws.clvs passes --test; a failing law's rerun command works"
 # a script over `io` (SPEC-v3 §7.1): its statements form `main(io: Io)`; interpreted, native
 # and promoted, with a root and arguments (the expected lines by hand: three.txt has 3 lines,
 # one.txt 1)
@@ -78,3 +89,14 @@ for t in i n p; do
   cmp -s "$tmp/io.want" "$tmp/io.$t" || { echo "script: io.clvs ($t) differs:"; diff "$tmp/io.want" "$tmp/io.$t"; exit 1; }
 done
 echo "script: io.clvs runs as main(io: Io): interpreted, native, promoted"
+# a script imports `std` modules with no clever.toml (the counts and text by hand)
+export CLEVER_STD="$PWD/lib/std" CLEVER_CACHE="$tmp/cache"
+printf '2\n<> cd <> 77\n' > "$tmp/std.want"
+"$C" script tests/script/import_std.clvs < /dev/null > "$tmp/std.i"
+"$C" script --native tests/script/import_std.clvs < /dev/null > "$tmp/std.n"
+"$C" promote tests/script/import_std.clvs -o "$tmp/std.clvr"
+"$C" run "$tmp/std.clvr" main < /dev/null > "$tmp/std.p"
+for t in i n p; do
+  cmp -s "$tmp/std.want" "$tmp/std.$t" || { echo "script: import_std.clvs ($t) differs:"; diff "$tmp/std.want" "$tmp/std.$t"; exit 1; }
+done
+echo "script: import_std.clvs imports std.regex: interpreted, native, promoted"

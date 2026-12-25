@@ -2,7 +2,6 @@ import Clever.Flow.Base
 import Clever.Prim
 import Clever.Syntax.Token
 import Std.Data.HashMap
-import Clever.NameIx
 
 /-!
 # Clever.Flow.IR — Flow, the structured low-level IR
@@ -84,6 +83,12 @@ in any module, so legalized modules are differentially testable against unlegali
 * `loop l body` — `br l` inside jumps back to the **start** of the loop; falling off the end
   of `body` exits the loop.
 * `ite c thenB elseB` — two-armed conditional.
+* `switch s w arms dflt` — multi-way conditional on `s : bv w` (exact, like a `bin` operand;
+  Legalize rewrites `w` with the local when it widens one): runs the first arm whose key list
+  contains the value of `s`, or `dflt` if none does (`Inst.pick`). Keys are below `2^w`, and
+  no key appears twice in one switch (C `case` labels must be distinct). `br` inside an arm
+  leaves the switch like any nested code.
+
 * `br l` / `brIf c l` — `l` must name an enclosing `block` or `loop`.
 * `ret vals` — return from the function (`vals` match `Func.results`).
 * `trap r` — abort execution (C: `__builtin_trap()`, wasm: `unreachable`).
@@ -172,8 +177,9 @@ inductive TrapReason where
   no discriminant, a `Bool` byte above 1 inside an enum; §1.2: a value-class invariant). -/
   | boundary
   /-- The call stack is exhausted at a stack check point, a recursive function (SPEC-v3 §2.5).
-  No Flow instruction has this reason: the interpreter takes it at its call depth limit, the
-  C printer at the stack check of a recursive function. -/
+  The interpreter takes it at its call depth limit, the C printer at the stack check of a
+  recursive function; with `@limits(stack = ..)` it is also the `Inst.trap` of the abstract
+  check that `Flow.StackLimit` puts at the entry of every recursive check point. -/
   | stackOverflow
   deriving Repr, BEq, Inhabited, DecidableEq
 
@@ -292,6 +298,9 @@ inductive Inst where
   | loop (label : String) (body : List Inst)
   /-- Condition true iff `cond ≠ 0`. -/
   | ite (cond : Operand) (thenB elseB : List Inst)
+  /-- Run the first arm whose keys contain the value of `scrut : bv w`, else `dflt`
+  (`Inst.pick`; keys `< 2^w`, distinct). The flat form of a chain of `ite (scrut == k)`. -/
+  | switch (scrut : Operand) (w : W) (arms : List (List Nat × List Inst)) (dflt : List Inst)
   | br (label : String)
   /-- Branch iff `cond ≠ 0`. -/
   | brIf (cond : Operand) (label : String)
@@ -314,7 +323,84 @@ inductive Inst where
   traps; otherwise `heapUsed += cost(size) - cost(size(p))`. Backends may resize in place
   (`realloc`). -/
   | hrealloc (dst : LocalId) (p : Option Operand) (size : Operand)
+  /-- Open an arena (SPEC-v3 §2.6): `dst : bv 32` := its id (its depth, 1 for the outermost
+  open arena). Every block `halloc` (or `hrealloc` of nothing) makes until the matching
+  `arenaExit` belongs to it; `hfree` of an arena block has no effect, and `hrealloc` of one
+  makes a new block of the same arena (the old one, like a freed one, is released at exit). -/
+  | arenaEnter (dst : LocalId)
+  /-- Close the arena `a : bv 32`, which must be the innermost open one: `heapUsed -= Σ cost`
+  of its blocks, all released at once. Every block of the arena must be dead (freed) by then:
+  a live one is an interpreter **error** (a value escaped the arena: a compiler bug). -/
+  | arenaExit (a : Operand)
   deriving Repr, BEq, Inhabited
+
+/-- The code `switch _ _ arms dflt` runs when its scrutinee holds `v`: the first arm whose keys
+contain `v`, else `dflt`. Every semantics of `switch` (interpreters, `FlowSem`, the proofs'
+models) is "`ite`, with the branch chosen by `pick`". -/
+def Inst.pick (v : Nat) : List (List Nat × List Inst) → List Inst → List Inst
+  | [], d => d
+  | (ks, b) :: rest, d => if ks.contains v then b else Inst.pick v rest d
+
+/-- What a switch's default knows of its scrutinee, given that it lies in `[lo, hi]`: it is
+none of the keys, so the interval shrinks past keys at either end (`none`: no value is left,
+the default is never run). The analyses use it as an `ite` chain's last `else` used the
+failed tests (`x != 0`, `!(x < 16)`). -/
+def switchDefaultRange (keys : List Nat) (lo hi : Nat) : Option (Nat × Nat) :=
+  let lo' := up keys.length lo
+  let hi' := down keys.length hi
+  if lo ≤ hi && lo' ≤ hi' && hi' ≤ hi then some (lo', hi') else none
+where
+  up : Nat → Nat → Nat
+    | 0, v => v
+    | n + 1, v => if keys.contains v then up n (v + 1) else v
+  down : Nat → Nat → Nat
+    | 0, v => v
+    | n + 1, v => if keys.contains v then (if v == 0 then 1 else down n (v - 1)) else v
+
+/-- The code a switch picks is its default or one of its arms. -/
+theorem Inst.pick_mem (v : Nat) : ∀ (as : List (List Nat × List Inst)) (d : List Inst),
+    Inst.pick v as d = d ∨ ∃ a ∈ as, Inst.pick v as d = a.2
+  | [], _ => .inl rfl
+  | (ks, b) :: rest, d => by
+    unfold Inst.pick; split
+    · exact .inr ⟨(ks, b), List.mem_cons_self .., rfl⟩
+    · rcases Inst.pick_mem v rest d with h | ⟨a, ha, h⟩
+      · exact .inl h
+      · exact .inr ⟨a, List.mem_cons_of_mem _ ha, h⟩
+
+/-- A property of every arm and of the default holds of the code a switch picks. -/
+theorem Inst.pick_of {P : List Inst → Prop} (v : Nat) {as : List (List Nat × List Inst)}
+    {d : List Inst} (ha : ∀ a ∈ as, P a.2) (hd : P d) : P (Inst.pick v as d) := by
+  rcases Inst.pick_mem v as d with h | ⟨a, hm, h⟩
+  · rw [h]; exact hd
+  · rw [h]; exact ha a hm
+
+/-- Mapping every arm's code and the default's (keys kept) maps the code picked. -/
+theorem Inst.pick_map (g : List Inst → List Inst) (v : Nat) :
+    ∀ (as : List (List Nat × List Inst)) (d : List Inst),
+    Inst.pick v (as.map fun a => (a.1, g a.2)) (g d) = g (Inst.pick v as d)
+  | [], _ => rfl
+  | (ks, b) :: rest, d => by
+    simp only [List.map, Inst.pick]
+    split
+    · rfl
+    · exact Inst.pick_map g v rest d
+
+/-- What a list function `F` finds in the code a switch picks, it finds in the arms (`FA`,
+which concatenates `F` over them) or in the default. -/
+theorem Inst.pick_sub {α : Type} (F : List Inst → List α)
+    (FA : List (List Nat × List Inst) → List α)
+    (hFA : ∀ ks b rest, FA ((ks, b) :: rest) = F b ++ FA rest) (v : Nat) (d : List Inst) :
+    ∀ (as : List (List Nat × List Inst)) {x : α}, x ∈ F (Inst.pick v as d) → x ∈ FA as ∨ x ∈ F d
+  | [], _, h => .inr h
+  | (ks, b) :: rest, x, h => by
+    rw [hFA]
+    unfold Inst.pick at h
+    split at h
+    · exact .inl (List.mem_append_left _ h)
+    · rcases Inst.pick_sub F FA hFA v d rest h with h | h
+      · exact .inl (List.mem_append_right _ h)
+      · exact .inr h
 
 /-- A Flow function. `params` are the ids of parameter locals, in order; every local
 (parameters included) is declared in `locals`. -/
@@ -338,6 +424,15 @@ structure Func where
   both write), borrows of a `Locked<A>` (a member call writes through `&`) and the pointers of
   the runtime helpers. The C printer declares them neither `restrict` nor `const`. -/
   aliased : List LocalId := []
+  /-- Parameters that carry secret data: a function that has any keeps clear of the passes
+  that would branch on data (`ByteLoop`, `SmallAgg`, `Optimize`). -/
+  secretParams : List LocalId := []
+  /-- Parameter storage as (pointer, element count, stride). A dynamic
+  count may be zero. Even a typed slice can be unaligned at the ABI. -/
+  extents : List (LocalId × Operand × Nat) := []
+  /-- Exclusive unsigned upper bounds for specific typed loads. Never
+  attach to the unchecked load that validates a foreign input. -/
+  loadBounds : List (LocalId × Nat) := []
   /-- `inline fun` (v1 §4.7): the optimized pipeline replaces every call by the body. -/
   inline_ : Bool := false
   /-- Never inlined: a backend calls this function by name (the lane body of a GPU warp
@@ -350,6 +445,9 @@ structure Func where
   /-- `@musttail` (SPEC-v3 §6.13): every call into the function's own recursive group is a
   tail call (`Flow.TailCall`). -/
   musttail : Bool := false
+  /-- `@preserve_none` (SPEC-v3 §6.13): `__attribute__((preserve_none))` in native C, where
+  the compiler has it; nothing on any other target. -/
+  preserveNone : Bool := false
   deriving Repr, BEq, Inhabited
 
 namespace Func
@@ -371,6 +469,13 @@ structure Import where
   module  : String := "env"
   params  : List VTy
   results : List VTy
+  /-- A C variadic host function (`@variadic(N) extern fun`, issue #57): `some k`, its first
+  `k` entries of `params` are the prototype's fixed parameters and the rest go through
+  `...`. Only the native C backend uses it (a wasm import has no C varargs). -/
+  fixed   : Option Nat := none
+  /-- For each parameter passed through `...`: is its Clever type signed? The C backend
+  promotes it by that (`(int)(int8_t)x`, not `(int)x` of the unsigned bits). -/
+  varSigned : List Bool := []
   deriving Repr, BEq, Inhabited
 
 /-- A read-only constant data segment (folded array/record `const`s). -/
@@ -416,7 +521,12 @@ end Target
 /-- The deterministic resource limits of a program (SPEC-v3 §2.5), in bytes. -/
 structure Limits where
   heap  : Nat := 64 * 1024 * 1024
+  /-- The real stack the backends reserve where they size one (the wasm shadow stack, the JS
+  runtime's stack memory, wasm-c's `-z stack-size`). -/
   stack : Nat := 1024 * 1024
+  /-- `@limits(stack = N)` (SPEC-v3 §2.5): the abstract limit the check points compare against
+  (`Flow.StackLimit`); `stack` is then at least `8 × N + 1 MiB`. `none`: no abstract limit. -/
+  abstractStack : Option Nat := none
   deriving Repr, BEq, Inhabited
 
 /-- `alignUp(s, 16) + 16`: what a heap block of `s` bytes counts against `Limits.heap`
@@ -442,19 +552,8 @@ structure Module where
   secretFns : List String := []
   deriving Repr, BEq, Inhabited
 
-/-- The thread slots of the compiled `Module.findFunc?` (`Clever.NameIx`). -/
-initialize Module.funcSlots : Array (IO.Ref (Array (NameIx.Cached Func))) ←
-  (List.range 64).toArray.mapM fun _ => IO.mkRef #[]
-
-/-- `Module.findFunc?` as compiled: equal to `List.find?` (the index keeps the first function
-of each name). The inliners, the translation validator and the Flow checker look a callee up
-at every call site. -/
-unsafe def Module.findFuncImpl (m : Module) (n : String) : Option Func :=
-  NameIx.findImpl Module.funcSlots (·.name) m.funcs n
-
 namespace Module
 
-@[implemented_by Module.findFuncImpl]
 def findFunc? (m : Module) (n : String) : Option Func := m.funcs.find? (·.name == n)
 def findImport? (m : Module) (n : String) : Option Import := m.imports.find? (·.name == n)
 def findData? (m : Module) (n : String) : Option DataSeg := m.datas.find? (·.name == n)
@@ -480,14 +579,21 @@ partial def mapSites (f : Nat → Nat) (xs : List Inst) : List Inst := xs.map fu
   | .block l b => .block l (mapSites f b)
   | .loop l b => .loop l (mapSites f b)
   | .ite c t e => .ite c (mapSites f t) (mapSites f e)
+  | .switch s w as d => .switch s w (as.map fun (ks, b) => (ks, mapSites f b)) (mapSites f d)
   | i => i
 
+-- (`siteIds`, `writes` and `reads` fill one array: appending the lists of nested bodies is
+-- quadratic in the nesting)
+partial def siteIdsInto (acc : Array Nat) (xs : List Inst) : Array Nat :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .trap _ k => acc.push k
+    | .block _ b | .loop _ b => siteIdsInto acc b
+    | .ite _ t e => siteIdsInto (siteIdsInto acc t) e
+    | .switch _ _ as d => siteIdsInto (as.foldl (fun acc a => siteIdsInto acc a.2) acc) d
+    | _ => acc
+
 /-- The trap sites named in `xs`, in order. -/
-partial def siteIds (xs : List Inst) : List Nat := xs.flatMap fun i => match i with
-  | .trap _ k => [k]
-  | .block _ b | .loop _ b => siteIds b
-  | .ite _ t e => siteIds t ++ siteIds e
-  | _ => []
+def siteIds (xs : List Inst) : List Nat := (siteIdsInto #[] xs).toList
 
 /-- Is `l` the label of a ghost block (SPEC-v2 §1.3: code `Lower` emits only for the
 optimizer's fact engines)? -/
@@ -498,61 +604,63 @@ partial def stripGhost (xs : List Inst) : List Inst := xs.filterMap fun i => mat
   | .block l b => if isGhost l then none else some (.block l (stripGhost b))
   | .loop l b => some (.loop l (stripGhost b))
   | .ite c t e => some (.ite c (stripGhost t) (stripGhost e))
+  | .switch s w as d => some (.switch s w (as.map fun (ks, b) => (ks, stripGhost b)) (stripGhost d))
   | i => some i
 
-/-- `writes`, appended to `acc`. -/
-partial def writesAcc (xs : List Inst) (acc : Array LocalId) : Array LocalId :=
-  xs.foldl (fun acc i => match i with
+partial def writesInto (acc : Array LocalId) (xs : List Inst) : Array LocalId :=
+  xs.foldl (init := acc) fun acc i => match i with
     | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
-    | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d ..
-    | .hrealloc d .. => acc.push d
-    | .call _ ds .. | .prim ds .. => ds.foldl (·.push ·) acc
-    | .block _ b | .loop _ b => writesAcc b acc
-    | .ite _ t e => writesAcc e (writesAcc t acc)
-    | _ => acc) acc
+    | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. | .arenaEnter d => acc.push d
+    | .call _ ds .. | .prim ds .. => acc.appendList ds
+    | .block _ b | .loop _ b => writesInto acc b
+    | .ite _ t e => writesInto (writesInto acc t) e
+    | .switch _ _ as d => writesInto (as.foldl (fun acc a => writesInto acc a.2) acc) d
+    | _ => acc
 
-/-- The locals `xs` writes, at any depth, once per write. (Built in one array: the passes ask
-this of every nested block, and flattening a list per level made that quadratic in the
-nesting.) -/
-partial def writes (xs : List Inst) : List LocalId := (writesAcc xs #[]).toList
+/-- The locals `xs` writes, at any depth, once per write. -/
+def writes (xs : List Inst) : List LocalId := (writesInto #[] xs).toList
 
 /-- The operands an address reads. -/
 def addrReads (a : Addr) : List Operand := a.base :: a.index.toList
 
-/-- `reads`, appended to `acc`. -/
-partial def readsAcc (xs : List Inst) (acc : Array LocalId) : Array LocalId :=
-  xs.foldl (fun acc i =>
-    let os := match i with
-      | .bin _ _ _ a b => [a, b]
-      | .not _ _ a | .zext _ _ _ a | .trunc _ _ _ a | .sext _ _ _ a | .mov _ a => [a]
-      | .select _ _ c a b => [c, a, b]
-      | .addr _ a | .load _ _ a | .memset a .. | .vload _ _ _ a => addrReads a
-      | .store _ a v | .vstore _ _ a v => v :: addrReads a
-      | .memcpy a b _ => addrReads a ++ addrReads b
-      | .copyBytes a b n => n :: addrReads a ++ addrReads b
-      | .fillBytes a b n => b :: n :: addrReads a
-      | .halloc _ n _ => [n]
-      | .hfree p => [p]
-      | .hrealloc _ p n => n :: p.toList
-      | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
-      | .par _ c n => [c, n]
-      | .ite c .. | .brIf c _ | .assume c _ => [c]
-      | _ => []
-    let acc := os.foldl (fun acc o => match o with | .local id => acc.push id | _ => acc) acc
-    match i with
-    | .block _ b | .loop _ b => readsAcc b acc
-    | .ite _ t e => readsAcc e (readsAcc t acc)
-    | _ => acc) acc
+partial def readsInto (acc : Array LocalId) (xs : List Inst) : Array LocalId :=
+  xs.foldl (init := acc) fun acc i =>
+  let os := match i with
+    | .bin _ _ _ a b => [a, b]
+    | .not _ _ a | .zext _ _ _ a | .trunc _ _ _ a | .sext _ _ _ a | .mov _ a => [a]
+    | .select _ _ c a b => [c, a, b]
+    | .addr _ a | .load _ _ a | .memset a .. | .vload _ _ _ a => addrReads a
+    | .store _ a v | .vstore _ _ a v => v :: addrReads a
+    | .memcpy a b _ => addrReads a ++ addrReads b
+    | .copyBytes a b n => n :: addrReads a ++ addrReads b
+    | .fillBytes a b n => b :: n :: addrReads a
+    | .halloc _ n _ => [n]
+    | .hfree p | .arenaExit p => [p]
+    | .hrealloc _ p n => n :: p.toList
+    | .call _ _ _ vs | .ret vs | .prim _ _ vs => vs
+    | .par _ c n => [c, n]
+    | .ite c .. | .brIf c _ | .assume c _ | .switch c .. => [c]
+    | _ => []
+  let acc := os.foldl (fun acc o => match o with | .local id => acc.push id | _ => acc) acc
+  match i with
+    | .block _ b | .loop _ b => readsInto acc b
+    | .ite _ t e => readsInto (readsInto acc t) e
+    | .switch _ _ as d => readsInto (as.foldl (fun acc a => readsInto acc a.2) acc) d
+    | _ => acc
 
 /-- The locals `xs` reads, at any depth, once per read. -/
-partial def reads (xs : List Inst) : List LocalId := (readsAcc xs #[]).toList
+def reads (xs : List Inst) : List LocalId := (readsInto #[] xs).toList
+
+partial def calleesOfInto (acc : Array String) (xs : List Inst) : Array String :=
+  xs.foldl (init := acc) fun acc i => match i with
+    | .call _ _ c _ => acc.push c
+    | .block _ b | .loop _ b => calleesOfInto acc b
+    | .ite _ t e => calleesOfInto (calleesOfInto acc t) e
+    | .switch _ _ as d => calleesOfInto (as.foldl (fun acc a => calleesOfInto acc a.2) acc) d
+    | _ => acc
 
 /-- The callees named in `xs`, in order. -/
-partial def callees (xs : List Inst) : List String := xs.flatMap fun i => match i with
-  | .call _ _ c _ => [c]
-  | .block _ b | .loop _ b => callees b
-  | .ite _ t e => callees t ++ callees e
-  | _ => []
+def callees (xs : List Inst) : List String := (calleesOfInto #[] xs).toList
 
 /-- A function of `m` that can call itself (directly or through others), if any: recursion
 (SPEC-v3 §3.7), which the frozen reference wasm emitter does not support. -/

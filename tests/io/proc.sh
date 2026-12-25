@@ -12,7 +12,7 @@ OUT=$PWD/out/io/proc
 rm -rf "$OUT"
 mkdir -p "$OUT"
 fail() { echo "io proc: $*"; exit 1; }
-"$CLEVER" c tests/io/proc.clvr --exe -o "$OUT/proc"
+"$CLEVER" c tests/io/proc.clvr --exe ${ROUTE:---llvm} -o "$OUT/proc"
 (cd /tmp && CLEVER_ROOT=/ "$OUT/proc" "$OUT/proc" > "$OUT/native.out") || fail "native run failed"
 cmp "$OUT/native.out" tests/io/proc.out || { diff "$OUT/native.out" tests/io/proc.out; fail "native output differs"; }
 # a confined root: nothing starts

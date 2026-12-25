@@ -40,6 +40,7 @@ export PATH="$HOME/.elan/bin:$PATH"
 tier=fast
 section_jobs=4
 jobs=10
+since=
 budget=300   # seconds the fast tier may take; over it the run says so
 dt_user=()
 kat_flags=()
@@ -51,6 +52,8 @@ while [[ $# -gt 0 ]]; do
     --jobs=*) jobs=${1#--jobs=}; shift ;;
     --section-jobs) section_jobs=$2; shift 2 ;;
     --base) base=$2; shift 2 ;;
+    --since) since=$2; shift 2 ;;
+    --since=*) since=${1#--since=}; shift ;;
     --no-opt) kat_flags+=(--no-opt); dt_user+=("$1"); shift ;;
     *) dt_user+=("$1"); shift ;;
   esac
@@ -88,7 +91,9 @@ export DT_ARGS KAT_FLAGS
 
 start=$(date +%s)
 set +e
-python3 tools/run_sections.py --jobs "$section_jobs" --cores "$jobs" --tier "$tier" <<'SECTIONS'
+rs_args=(--jobs "$section_jobs" --cores "$jobs" --tier "$tier")
+[[ -z $since ]] || rs_args+=(--since "$since")
+python3 tools/run_sections.py "${rs_args[@]}" <<'SECTIONS'
 @@ differential run
 inputs: *
 weight: 1000
@@ -123,9 +128,11 @@ python3 tests/models/poseidon2_ref.py expect-lazy | diff -q - examples/poseidon2
 python3 tests/models/poseidon2_ref.py check >/dev/null \
   || { echo "tests/models/poseidon2_ref.py disagrees with tests/vectors/poseidon2_perm_vectors.txt"; exit 1; }
 # `clever runtime DIR` writes every runtime file and all of package std, as they are now
+# (not driver_stdin.c, natir_jit.c, clever_llvm_ffi.c and clever_exit.c, which lakefile.toml
+# links into the compiler itself)
 rt=$(mktemp -d)
 .lake/build/bin/clever runtime "$rt" >/dev/null
-stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
+stale=$(diff -rq "$rt/std" lib/std; for f in runtime/*.[chm] runtime/*.mjs; do [[ $f == runtime/driver_stdin.c || $f == runtime/natir_jit.c || $f == runtime/clever_llvm_ffi.c || $f == runtime/clever_exit.c ]] || cmp -s "$f" "$rt/${f#runtime/}" || echo "$f"; done)
 rm -rf "$rt"
 [[ -z "$stale" ]] || { echo "clever runtime is out of date (Clever/Cli/Runtime.lean): $stale"; exit 1; }
 python3 tests/models/mont_ref.py | diff -q - examples/mont.expect >/dev/null \
@@ -138,21 +145,9 @@ python3 tests/models/par_hash_ref.py | diff -q - examples/par_hash.expect >/dev/
 @@ crypto known-answer expectations: tests/models/crypto/*_ref.py
 tier: full
 inputs: tests/crypto/ tests/models/ tests/vectors/crypto/ lib/crypto/
-for ref in tests/models/crypto/*_ref.py; do
-  name=$(basename "$ref" _ref.py)
-  python3 "$ref" expect | diff -q - "tests/crypto/$name.expect" >/dev/null \
-    || { echo "tests/crypto/$name.expect is out of date ($ref expect)"; exit 1; }
-  python3 "$ref" native | diff -q - "tests/crypto/$name.native.expect" >/dev/null \
-    || { echo "tests/crypto/$name.native.expect is out of date ($ref native)"; exit 1; }
-done
-# the constant tables of ed25519.clvr are the ones the Python model computes
-python3 tests/models/crypto/ed25519_ref.py consts \
-  | diff -q - <(sed -n '/^\/\/ BEGIN CONSTANTS/,/^\/\/ END CONSTANTS$/p' lib/crypto/src/ec/ed25519.clvr) >/dev/null \
-  || { echo "the CONSTANTS block of lib/crypto/src/ec/ed25519.clvr is out of date (tests/models/crypto/ed25519_ref.py consts)"; exit 1; }
-# the K and IV tables of sha256.clvr and sha512.clvr are the FIPS 180-4 ones
-python3 tests/models/crypto/sha256_ref.py consts && python3 tests/models/crypto/sha512_ref.py consts || exit 1
-# the IV and SIGMA tables of blake2b.clvr are RFC 7693's
-python3 tests/models/crypto/blake2b_ref.py consts || exit 1
+# expect and native of every model, the CONSTANTS block of ed25519.clvr, the K and IV tables of
+# sha256.clvr and sha512.clvr (FIPS 180-4) and the IV and SIGMA tables of blake2b.clvr (RFC 7693)
+python3 tests/crypto/check_refs.py
 
 @@ assembly expectations (tests/asm/*.toml)
 inputs: tools/check_asm.py tests/asm/ tests/cases/ tests/layout/layout.clvr
@@ -300,6 +295,10 @@ tests/laws/run.sh
 inputs: tests/tools/ Clever/Tools/ Clever/Flow/Interp.lean
 tests/tools/run.sh heap
 
+@@ clever test with @derive(Arbitrary), value classes with requires, Map and Set laws (SPEC-v3 §7.2)
+inputs: tests/tools/ Clever/Tools/ Clever/Core/Derive.lean
+tests/tools/run.sh arbitrary
+
 @@ clever mutate: mutants decided by proof, strong and weak laws (SPEC-v1 §11.2)
 inputs: tests/tools/ Clever/Tools/ Clever/Proof/ Clever/Kernel/
 tests/tools/run.sh prove-mutate
@@ -324,6 +323,14 @@ tests/checks/run.sh
 inputs: tests/stack/ Clever/Flow/CallGraph.lean Clever/Backend/C.lean runtime/clever_rt.c runtime/clever_rt.mjs
 python3 tests/stack/check.py
 
+@@ abstract stack limit: `clever c --check-stack` report and exit codes (SPEC-v3 §2.5)
+inputs: tests/stack/ tests/cases/stack_limit.clvr tests/cases/err_stack_limit_chain.clvr tests/cases/err_stack_limit_zero.clvr Clever/Core/StackCost.lean
+tests/stack/check_stack.sh
+
+@@ stack costs against the emitted code: inlined arrays, temporaries, small threads (SPEC-v3 §2.5)
+inputs: tests/stack/ Clever/Core/StackCost.lean Clever/Flow/StackSlots.lean Clever/Flow/Optimize.lean Clever/Backend/C.lean Clever/Backend/LLVM.lean runtime/clever_rt.c
+python3 tests/stack/frames.py
+
 @@ effect inference: `clever check --effects` (SPEC-v3 §4.3)
 inputs: tests/effects/ tests/cases/
 tests/effects/check.sh
@@ -332,25 +339,49 @@ tests/effects/check.sh
 inputs: tests/caps/ tests/cases/
 tests/caps/run.sh
 
+@@ variadic C externs: @variadic(N) prototypes and promotions, run natively (issue #57)
+inputs: tests/variadic/ Clever/Backend/C.lean Clever/Flow/Lower.lean
+tests/variadic/run.sh
+
+@@ direct LLVM: a cold build on 1, 2 and 4 threads ends
+inputs: tests/llvm/ Clever/Cli/LLVM.lean Clever/Backend/LLVM/ Clever/Par.lean
+tests/llvm/cold_threads.sh
+
+@@ x86 SIMD next to the heap and host imports named free and malloc, with gcc and clang
+inputs: tests/gcc/ Clever/Backend/C.lean Clever/Prim/Vec.lean Clever/Prim/Hw.lean
+tests/gcc/run.sh
+
 @@ hosts that keep serving: --trap=return, clv_reset, wasm --heap=host (SPEC-v3 §2.4)
 inputs: tests/heap/
 tests/heap/reset/run.sh
 
 @@ --sandbox: the kernel enforces main's reachable capabilities (macOS Seatbelt; Backend/Sandbox.lean)
-inputs: tests/sandbox/ Clever/Backend/Sandbox.lean runtime/clever_io.c
+inputs: tests/sandbox/ Clever/Backend/Sandbox.lean runtime/clever_io.c runtime/clever_sys.c lib/std/src/sys/ Clever/Prelude/System.lean
 tests/sandbox/run.sh
 
 @@ generic code shares borrowed heap values: keyList, toBuf, lambdas, ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.13)
 inputs: tests/heap/ tests/cases/heap_generic_borrow_share.clvr Clever/Core/Mono.lean lib/std/src/collections/hashmap.clvr
 tests/heap/borrow_share/run.sh
 
+@@ scoped arenas: ASan+UBSan, clv_heap_used == 0, out of memory inside arenas then clv_reset on C and wasm (SPEC-v3 §2.6)
+inputs: tests/heap/ tests/cases/heap_arena.clvr tests/cases/mem_limit_arena.clvr runtime/clever_arena.h runtime/clever_heap.h runtime/clever_heap_host.h
+tests/heap/arena/run.sh
+
+@@ heap values in fixed arrays, == on heap records, signed and Ord map keys: ASan+UBSan, clv_heap_used == 0 (SPEC-v3 §2.2, §2.3, §2.13)
+inputs: tests/heap/collections/ tests/cases/heap_arrays.* tests/cases/heap_record_eq.* tests/cases/heap_map_keys.* Clever/Core/Types.lean Clever/Core/MapGen.lean Clever/Flow/Lower.lean
+tests/heap/collections/run.sh
+
 @@ C and Rust call Clever: clever header, clever rust (SPEC-v3 §4.8)
 inputs: tests/interop/ tests/heap/
 tests/interop/run.sh
 
 @@ main(io: Io): interpreter, native and wasm hosts, the end-to-end example (SPEC-v3 §4.5)
-inputs: tests/io/ runtime/clever_io.c Clever/Prelude/io.clvr lib/std/src/io/io.clvr lib/std/src/log/log.clvr lib/std/src/path/path.clvr
+inputs: tests/io/ runtime/clever_io.c runtime/clever_sys.c lib/std/src/sys/ Clever/Prelude/System.lean Clever/Prelude/io.clvr lib/std/src/io/io.clvr lib/std/src/log/log.clvr lib/std/src/path/path.clvr
 tests/io/run.sh
+
+@@ targetOs()/targetArch(): this machine's, wasm's and JS's answers, one branch compiled (SPEC-v3 §7.3)
+inputs: tests/platform/ tests/io/main.mjs Clever/Core/Platform.lean Clever/Core/Elab.lean Clever/Driver.lean
+tests/platform/run.sh
 
 @@ mapped files: every host and sanitizer build (SPEC-v3 §4.13, tests/io/mapfile.sh)
 tier: full
@@ -382,6 +413,12 @@ tier: full
 inputs: tests/packages/ lib/
 tests/packages/run.sh
 
+@@ content-hash cache of clever c and clever check: hits, invalidation, cached = uncached output (SPEC-v3 §6.5)
+tier: full
+inputs: tests/buildcache/ Clever/Build/Cache.lean Clever/Hash/ Clever/Proof/DepKey.lean Main.lean
+weight: 400
+tests/buildcache/run.sh
+
 @@ trust reports, content hashes, legalization lemmas (SPEC-v3 §6)
 tier: full
 inputs: tests/trust/ tests/cases/ examples/ lib/
@@ -411,9 +448,39 @@ tier: full
 inputs: tests/proof/cache.py tests/proof/cache/ Clever/Proof/ Clever/Backend/LeanModel.lean
 python3 tests/proof/cache.py --lean | tail -n 1
 
+@@ clever prove scope: the target's own laws by default, the prelude's and dependencies' with --all-deps (issue #55)
+tier: full
+inputs: tests/prove_scope/ Clever/Proof/Prove.lean Clever/Cli/Core.lean
+weight: 400
+tests/prove_scope/run.sh
+
+@@ clever c --exe: the intermediate C in a temporary directory, kept with --keep-c (issue #55)
+inputs: tests/keep_c/ tests/stack/exe.clvr tests/io/mapfile.clvr Main.lean Clever/Cli/Opts.lean
+tests/keep_c/run.sh
+
+@@ native executables: direct LLVM and cleverlibc by default, C where asked for or needed
+inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
+tests/cases/w4_llvm_default.sh | tail -n 1
+
 @@ pinned performance expectations: static trap sites, check counts (SPEC-v2 §7.5)
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
 python3 tools/perf_expect.py --kinds static,count
+
+@@ compile cost: a &mut record lent through a deep, wide helper chain stays within time and RSS budgets (tests/compile_cost)
+inputs: tests/compile_cost/ Clever/Flow/Lower.lean
+python3 tests/compile_cost/run.py
+
+@@ GPU graphics stages, workgroup memory, and binding reflection
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
+python3 tests/gpu/stages.py
+
+@@ Native SPIR-V shaders and hardware ray queries
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean
+python3 tests/gpu/spirv_ray.py
+
+@@ CleverFX v3 ray queries, constant buffers and bindless tables (Metal and SPIR-V)
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Syntax/ Clever/Driver.lean Main.lean
+python3 tests/gpu/cfx3_features.py
 
 @@ JS target: typed API, w32 legalization in the interpreter, clever wgsl (SPEC-v3 §11)
 inputs: tests/js/ tests/cases/ examples/

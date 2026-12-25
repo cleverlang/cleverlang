@@ -112,6 +112,8 @@ def occurrences (text : String) (want : List String) : List Ident := Id.run do
         | _ => pure ()
     else if !conds.any id then
       for n in lineIdents l do
+        -- a host function under its private C name (`Backend.C.importCName`)
+        let n := if n.startsWith "clv_host_" then (n.drop 9).toString else n
         if want.contains n then out := out.push ⟨n, start + 1⟩
         else if let some hits := macros.lookup n then
           out := out ++ (hits.map fun h => (⟨s!"{h} (in {n})", start + 1⟩ : Ident)).toArray
@@ -130,6 +132,6 @@ def heapIdents : List String :=
   ["malloc", "calloc", "realloc", "reallocarray", "free", "aligned_alloc", "posix_memalign",
    "memalign", "valloc", "alloca", "__builtin_alloca", "__builtin_malloc", "__builtin_calloc",
    "__builtin_free", "__builtin_realloc", "strdup", "mmap", "munmap", "sbrk", "brk",
-   "__builtin_wasm_memory_grow", "clv_halloc", "clv_hfree", "clv_hrealloc", "clv_par_for", "clv_tasks_run"]
+   "__builtin_wasm_memory_grow", "clv_halloc", "clv_hfree", "clv_hrealloc", "clv_arena_enter", "clv_arena_exit", "clv_par_for", "clv_tasks_run"]
 
 end Clever.Trust.CScan

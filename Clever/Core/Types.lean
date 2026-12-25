@@ -258,7 +258,7 @@ def buf? : Ty → Option Ty
 values are affine: they move, `share()` makes a second reference, drops are implicit. -/
 partial def isHeap : Ty → Bool
   | .buf _ | .str | .adt "std$Map" _ | .adt "std$Set" _ => true
-  | .array e _ | .slice e => isHeap e
+  | .slice e => isHeap e
   | .tuple ts => ts.any isHeap
   | _ => false
 
@@ -487,6 +487,22 @@ def RecordEnv.shorter : List DataDef → Nat → Bool
   | _ :: _, 0 => false
   | _ :: xs, k + 1 => RecordEnv.shorter xs k
 
+/-- Do the definitions of `env` hold fewer than `k` names in all (types, fields and variants)?
+A layout query walks every field of the records it meets, so it is the size of the
+definitions, not their number, that makes one worth keeping. -/
+def RecordEnv.light : List DataDef → Nat → Bool
+  | [], _ => true
+  | _ :: _, 0 => false
+  | d :: ds, k + 1 =>
+    RecordEnv.few d.fields k && RecordEnv.few d.variants k &&
+      RecordEnv.light ds (k - d.fields.length - d.variants.length)
+where
+  /-- At most `k` elements? -/
+  RecordEnv.few {α : Type} : List α → Nat → Bool
+    | [], _ => true
+    | _ :: _, 0 => false
+    | _ :: xs, k + 1 => RecordEnv.few xs k
+
 /-- The calling thread's slot. -/
 def RecordEnv.slot : BaseIO (Option (IO.Ref (Array RecordEnv.Cached))) := do
   return RecordEnv.slots[((← IO.getTID) % 64).toNat]?
@@ -494,10 +510,11 @@ def RecordEnv.slot : BaseIO (Option (IO.Ref (Array RecordEnv.Cached))) := do
 /-- Put `c` first in `arr` (dropping the least recently used beyond `slotSize`). -/
 def RecordEnv.touch (arr : Array RecordEnv.Cached) (i? : Option Nat) (c : RecordEnv.Cached) :
     Array RecordEnv.Cached :=
-  let rest := match i? with
-    | some i => arr.eraseIdxIfInBounds i
-    | none => arr
-  (#[c] ++ rest).extract 0 RecordEnv.slotSize
+  match i? with
+  -- already first (nearly every query: a pass asks about one list many times): in place
+  | some 0 => arr.setIfInBounds 0 c
+  | some i => (#[c] ++ arr.eraseIdxIfInBounds i).extract 0 RecordEnv.slotSize
+  | none => (#[c] ++ arr).extract 0 RecordEnv.slotSize
 
 /-- `RecordEnv.find?` as compiled: equal to `List.find?` (the index keeps the first
 definition of each name). A program's passes look in the same list thousands of times; a
@@ -529,10 +546,10 @@ def RecordEnv.find? (env : RecordEnv) (name : String) : Option DataDef :=
 calling thread's slot while that slot holds `env`. `compute` must be a function of
 `(env, kind, t)` only, and each `kind` is used with one result type (the queries of this
 file: 0 `Ty.sizeOf`, 1 `Ty.alignOf`, 2 `handleOffsets`, 3 `isHeapEnum`, 4 `holdsHeap`,
-5 `dropItems`, 6 `resetOffsets`). -/
+5 `dropItems`, 6 `resetOffsets`, 7 `Ty.noLayout?`). -/
 unsafe def RecordEnv.memoImpl {α : Type} (env : RecordEnv) (kind : UInt8) (t : Ty)
     (compute : Unit → α) : α :=
-  if RecordEnv.shorter env 16 then compute () else
+  if RecordEnv.light env 32 then compute () else
   unsafeBaseIO do
     let some ref ← RecordEnv.slot | return compute ()
     for c in ← ref.get do
@@ -670,6 +687,50 @@ partial def Ty.alignOf (env : RecordEnv) : Ty → Nat
         max al (if f.boxed then 8 else Ty.alignOf env f.ty)) al) d.tagWidth.bytes
 end
 
+/-- The variant whose tag is all zero bytes: the one with discriminant 0, wherever declared. -/
+def DataDef.zeroVariant? (d : DataDef) : Option VariantDef :=
+  d.variants.find? (·.discr == 0)
+
+/-- The first enum in a value of type `t` made of zero bytes whose tag 0 is no variant. Only
+the fields of the variant with discriminant 0 are part of such a value (`None` holds no `T`).
+`none`: there is none, or it depends on a type parameter (checked again after Mono). -/
+partial def Ty.noZeroEnum? (env : RecordEnv) (t : Ty) (seen : List Ty := []) : Option Ty :=
+  if seen.contains t then none else
+  let fields (fs : List FieldDef) := fs.findSome? fun f => Ty.noZeroEnum? env f.ty (t :: seen)
+  match t with
+  | .array e n => if n == 0 then none else Ty.noZeroEnum? env e seen
+  | .tuple ts => ts.findSome? (Ty.noZeroEnum? env · seen)
+  | .record r => (env.find? r).bind (fields ·.fields)
+  | .adt .. =>
+    match env.genericRecord? t with
+    | some d => fields d.fields
+    | none => match env.enumDef? t with
+      | some d => match d.zeroVariant? with
+        | some v => fields v.fields
+        | none => some t
+      | none => none
+  -- an empty `Buf`, slice or string has no element
+  | .buf _ | .slice _ | .str | .bool | .uint _ | .sint _ | .float .. | .unit | .vec ..
+  | .tvar _ | .rawPtr => none
+
+/-- The first type inside `t` that has no layout (`Ty.sizeOf` answers 0 for it), so that a
+value of type `t` would overlap its neighbours in memory: an unknown record or sum type, a
+type parameter, a borrow or a bare tuple. `none`: every part has its place. Boxed fields and
+`Buf`s are pointers, so a recursive type ends there. -/
+partial def Ty.noLayout? (env : RecordEnv) : Ty → Option Ty
+  | .bool | .uint _ | .sint _ | .float .. | .unit | .vec .. | .buf _ | .str | .rawPtr => none
+  | .array e _ => Ty.noLayout? env e
+  | t@(.slice _) | t@(.tuple _) | t@(.tvar _) => some t
+  | t@(.record r) => RecordEnv.memo env 7 t fun _ =>
+    match env.find? r with
+    | none => some t
+    | some d => d.fields.findSome? fun f => if f.boxed then none else Ty.noLayout? env f.ty
+  | t@(.adt ..) => RecordEnv.memo env 7 t fun _ =>
+    match env.enumDef? t with
+    | none => some t
+    | some d => d.variants.findSome? fun v => v.fields.findSome? fun f =>
+        if f.boxed then none else Ty.noLayout? env f.ty
+
 /-- Alignment of a field in memory: a boxed field (SPEC-v3 §1.7 D4) is a pointer. -/
 def FieldDef.alignIn (env : RecordEnv) (f : FieldDef) : Nat :=
   if f.boxed then 8 else Ty.alignOf env f.ty
@@ -718,6 +779,12 @@ partial def RecordEnv.handleOffsets (env : RecordEnv) (t : Ty) : List Nat :=
         else (d.fields.zip (fieldOffsets env d)).flatMap fun (f, o) =>
           (env.handleOffsets f.ty).map (o + ·)
       | none => []
+    | .array e n =>
+      -- a fixed array of heap values (SPEC-v3 §2.3): each element's handles, in index order
+      let hs := env.handleOffsets e
+      if hs.isEmpty then [] else
+      let sz := Ty.sizeOf env e
+      (List.range n).flatMap fun i => hs.map (i * sz + ·)
     | _ => []
 
 /-- A *heap enum* (SPEC-v3 §1.7 D4, §2.3): a sum type with a boxed field (a recursive
@@ -739,6 +806,7 @@ where
        | .record n => match env.find? n with
          | some d => !d.isEnum && d.fields.any fun f => fieldHeap f.ty
          | none => false
+       | .array e _ => fieldHeap e
        | _ => false)
 
 /-- What dropping a value of type `t` releases, by offset (SPEC-v3 §2.3): a handle, or a
@@ -764,6 +832,7 @@ partial def RecordEnv.holdsHeap (env : RecordEnv) (t : Ty) : Bool :=
      | .record n => match env.find? n with
        | some d => !d.isEnum && d.fields.any fun f => env.holdsHeap f.ty
        | none => false
+     | .array e n => n > 0 && env.holdsHeap e
      | _ => false)
 
 /-- A `Buf<E>` whose elements are heap values (SPEC-v3 §2.13): dropping its last reference
@@ -788,6 +857,12 @@ partial def RecordEnv.dropItems (env : RecordEnv) (t : Ty) : List DropItem :=
         else (d.fields.zip (fieldOffsets env d)).flatMap fun (f, o) =>
           (env.dropItems f.ty).map (·.shift o)
       | none => []
+    | .array e n =>
+      -- a fixed array of heap values (SPEC-v3 §2.3): each element's items, in index order
+      let its := env.dropItems e
+      if its.isEmpty then [] else
+      let sz := Ty.sizeOf env e
+      (List.range n).flatMap fun i => its.map (·.shift (i * sz))
     | _ => []
 
 /-- The drop items of the fields of variant `vd` of the enum `d` (offsets from the start of
@@ -811,6 +886,11 @@ partial def RecordEnv.resetOffsets (env : RecordEnv) (t : Ty) : List Nat :=
         else (d.fields.zip (fieldOffsets env d)).flatMap fun (f, o) =>
           (env.resetOffsets f.ty).map (o + ·)
       | none => []
+    | .array e n =>
+      let os := env.resetOffsets e
+      if os.isEmpty then [] else
+      let sz := Ty.sizeOf env e
+      (List.range n).flatMap fun i => os.map (i * sz + ·)
     | .adt .. =>
       if !env.isHeapEnum t then [] else
       match env.enumDef? t with
@@ -820,10 +900,12 @@ partial def RecordEnv.resetOffsets (env : RecordEnv) (t : Ty) : List Nat :=
       | none => []
     | _ => []
 
-/-- A record holding a heap value, directly or in a nested record or enum (SPEC-v3 §2.3). -/
+/-- A record holding a heap value, directly or in a nested record or enum (SPEC-v3 §2.3), or a
+fixed array of heap values (`Array<Bytes, N>`, `Array<HeapRec, N>`): both live in memory,
+move, and drop their items. -/
 def RecordEnv.isHeapRecord (env : RecordEnv) (t : Ty) : Bool :=
   match t with
-  | .record _ => !(env.dropItems t).isEmpty
+  | .record _ | .array _ _ => !(env.dropItems t).isEmpty
   | _ => false
 
 /-- A heap aggregate: a heap record or a heap enum. It lives in memory, moves, and its drop
@@ -907,7 +989,8 @@ partial def hasType (env : RecordEnv) : Value → Ty → Bool
   | .str bs, .str => bs.all (· < 256)
   | _, _ => false
 
-/-- The zero value of a type (`false`, `0`, `()`, arrays/records of zeros). -/
+/-- The zero value of a type (`false`, `0`, `()`, arrays/records of zeros, the variant with
+discriminant 0). -/
 partial def zero (env : RecordEnv) : Ty → Value
   | .bool => .bool false
   | .uint w => .uint w 0
@@ -924,7 +1007,7 @@ partial def zero (env : RecordEnv) : Ty → Value
   | .tuple ts => .tuple (ts.map (zero env))
   | t@(.adt ..) =>
     match env.enumDef? t with
-    | some d => match d.variants.head? with
+    | some d => match d.zeroVariant? <|> d.variants.head? with
       | some v => .variant t v.name (v.fields.map (zero env ·.ty))
       | none => .variant t "" []
     | none => .variant t "" []
@@ -956,6 +1039,10 @@ partial def render : Value → String
     else srcName n ++ "(" ++ ", ".intercalate (fs.map render) ++ ")"
   | .slice _ xs => "[" ++ ", ".intercalate (xs.map render) ++ "]"
   | .tuple xs => "(" ++ ", ".intercalate (xs.map render) ++ ")"
+  -- a map or set as the law tools generate it (`Tools.mapEntries`): its entries
+  | .variant _ "map$entries" [.buf _ ks, .buf _ vs] =>
+    "Map{" ++ ", ".intercalate ((ks.zip vs).map fun (k, v) => render k ++ ": " ++ render v) ++ "}"
+  | .variant _ "map$entries" [.buf _ ks] => "Set{" ++ ", ".intercalate (ks.map render) ++ "}"
   | .variant t v fs =>
     -- SPEC-v3 §0.8 F7: `E.V`, `E.V(a, b)`; `Some(x)`, `None`, `Ok(x)`, `Err(e)` unprefixed
     let pre := match t with

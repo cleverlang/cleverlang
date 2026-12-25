@@ -44,7 +44,12 @@ extern uint64_t clever_fs_mtime(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_close(uint8_t *fs, uint64_t h);
 extern uint64_t clever_fs_size(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_file_size(uint8_t *fs, uint8_t *p, uint64_t n);
+extern uint64_t clever_fs_stat(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *rec, uint64_t m);
+extern uint64_t clever_fs_read_link(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *buf, uint64_t m);
 extern uint64_t clever_fs_is_dir(uint8_t *fs, uint8_t *p, uint64_t n);
+extern uint64_t clever_fs_create(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t perm);
+extern uint64_t clever_fs_set_mode(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t perm);
+extern uint64_t clever_fs_copy_owner(uint8_t *fs, uint8_t *p, uint64_t n, uint8_t *q, uint64_t m);
 extern uint64_t clever_fs_mkdir(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_remove(uint8_t *fs, uint8_t *p, uint64_t n);
 extern uint64_t clever_fs_entry(uint8_t *fs, uint8_t *p, uint64_t n, uint64_t k, uint8_t *name, uint64_t m);
@@ -184,6 +189,31 @@ static void test_symlink_sandbox(void) {
   assert(clever_fs_rename(fs, (uint8_t *)"sym_abs_file", 12, (uint8_t *)"stolen.txt", 10) == CLV_FAIL);
   assert(clever_fs_rename(fs, (uint8_t *)"sym_abs_dir/secret.txt", 22, (uint8_t *)"stolen.txt", 10) == CLV_FAIL);
 
+  /* create, set_mode and copy_owner: never over, through or on a link */
+  for (size_t i = 0; i < sizeof bad_opens / sizeof bad_opens[0]; i++) {
+    uint8_t *s = (uint8_t *)bad_opens[i];
+    uint64_t n = strlen(bad_opens[i]);
+    assert(clever_fs_create(fs, s, n, 0600) == 0);
+    assert(clever_fs_set_mode(fs, s, n, 0777) == CLV_FAIL);
+    assert(clever_fs_copy_owner(fs, s, n, (uint8_t *)"inside.txt", 10) == CLV_FAIL);
+    assert(clever_fs_copy_owner(fs, (uint8_t *)"inside.txt", 10, s, n) == CLV_FAIL);
+  }
+  {
+    struct stat st;
+    snprintf(path, sizeof path, "%s/secret.txt", outside);
+    assert(stat(path, &st) == 0 && (st.st_mode & 07777) != 0777);
+    snprintf(path, sizeof path, "%s/evil_new.txt", outside);
+    assert(access(path, F_OK) != 0);
+    uint64_t made = clever_fs_create(fs, (uint8_t *)"own", 3, 0600);
+    assert(made != 0 && clever_fs_create(fs, (uint8_t *)"own", 3, 0600) == 0);
+    assert(clever_fs_set_mode(fs, (uint8_t *)"own", 3, 0751) == 0);
+    assert(clever_fs_copy_owner(fs, (uint8_t *)"inside.txt", 10, (uint8_t *)"own", 3) == 0);
+    snprintf(path, sizeof path, "%s/own", root);
+    assert(stat(path, &st) == 0 && (st.st_mode & 07777) == 0751);
+    assert(clever_fs_close(fs, made) == 0);
+    assert(clever_fs_remove(fs, (uint8_t *)"own", 3) == 0);
+  }
+
   /* open_dir, sync_dir, entry, is_dir, mtime blocked on symlinks */
   assert(clever_fs_open_dir(fs, (uint8_t *)"sym_abs_dir", 11) == CLV_FAIL);
   assert(clever_fs_open_dir(fs, (uint8_t *)"sym_rel_dir", 11) == CLV_FAIL);
@@ -247,6 +277,51 @@ static void test_symlink_sandbox(void) {
   assert(clever_fs_file_size(fs, (uint8_t *)"sym_dangling_in", 15) == CLV_FAIL);
   assert(clever_fs_file_size(fs, (uint8_t *)"sym_cyclic", 10) == CLV_FAIL);
   assert(clever_fs_file_size(fs, (uint8_t *)"no_such_file", 12) == CLV_FAIL - 1);
+
+  /* stat / read_link: the last component is a link itself (lstat, readlinkat), and no other
+   * component is ever a link, so nothing outside the root is reached or described */
+  {
+    uint8_t rec[24];
+    const char *as_links[] = { "sym_abs_file", "sym_rel_file", "sym_abs_dir", "sym_rel_dir",
+                               "sym_dangling_out", "sym_internal", "sym_cyclic" };
+    for (size_t i = 0; i < sizeof as_links / sizeof as_links[0]; i++) {
+      memset(rec, 0xA5, sizeof rec);
+      assert(clever_fs_stat(fs, (uint8_t *)as_links[i], strlen(as_links[i]), rec, 24) == 24);
+      assert(rec[0] == 3 && rec[1] == 0 && rec[2] == 0 && rec[3] == 0);
+    }
+    const char *beyond[] = { "sym_abs_dir/secret.txt", "sym_rel_dir/secret.txt",
+                             "sym_abs_dir/victim.txt", "../outside/secret.txt", "/etc/passwd",
+                             "inside.txt/x", "no_such_file", "", "a//b", "./inside.txt" };
+    for (size_t i = 0; i < sizeof beyond / sizeof beyond[0]; i++) {
+      assert(clever_fs_stat(fs, (uint8_t *)beyond[i], strlen(beyond[i]), rec, 24) == CLV_FAIL);
+      assert(clever_fs_read_link(fs, (uint8_t *)beyond[i], strlen(beyond[i]), rec, 24) == CLV_FAIL);
+    }
+    assert(clever_fs_stat(fs, (uint8_t *)"inside.txt", 10, rec, 24) == 24);
+    assert(rec[0] == 1 && ld64(rec + 8) == 7);
+    uint32_t mode;
+    memcpy(&mode, rec + 4, 4);
+    assert(mode == 0600);
+    assert(ld64(rec + 16) == clever_fs_mtime(fs, (uint8_t *)"inside.txt", 10));
+    assert(clever_fs_stat(fs, (uint8_t *)"empty_dir", 9, rec, 24) == 24 && rec[0] == 2);
+    assert(clever_fs_stat(fs, (uint8_t *)".", 1, rec, 24) == 24 && rec[0] == 2);
+    uint8_t one = 0;
+    assert(clever_fs_stat(fs, (uint8_t *)"inside.txt", 10, &one, 1) == 24 && one == 1);
+
+    char lb[600];
+    snprintf(target, sizeof target, "%s/secret.txt", outside);
+    uint64_t r = clever_fs_read_link(fs, (uint8_t *)"sym_abs_file", 12, (uint8_t *)lb, sizeof lb);
+    assert(r == strlen(target) && memcmp(lb, target, r) == 0);
+    r = clever_fs_read_link(fs, (uint8_t *)"sym_rel_dir", 11, (uint8_t *)lb, sizeof lb);
+    assert(r == 10 && memcmp(lb, "../outside", 10) == 0);
+    /* a short buffer: what fits, and the whole length */
+    memset(lb, 0, sizeof lb);
+    assert(clever_fs_read_link(fs, (uint8_t *)"sym_rel_dir", 11, (uint8_t *)lb, 3) == 10);
+    assert(memcmp(lb, "../", 3) == 0 && lb[3] == 0);
+    assert(clever_fs_read_link(fs, (uint8_t *)"sym_cyclic", 10, (uint8_t *)lb, sizeof lb) == 10);
+    assert(clever_fs_read_link(fs, (uint8_t *)"inside.txt", 10, (uint8_t *)lb, sizeof lb) == CLV_FAIL);
+    assert(clever_fs_read_link(fs, (uint8_t *)"empty_dir", 9, (uint8_t *)lb, sizeof lb) == CLV_FAIL);
+    assert(clever_fs_read_link(fs, (uint8_t *)".", 1, (uint8_t *)lb, sizeof lb) == CLV_FAIL);
+  }
 
   /* Verify outside files completely untouched and nothing created outside */
   snprintf(path, sizeof path, "%s/secret.txt", outside);
@@ -876,6 +951,7 @@ typedef struct {
   uint64_t queue_val;
   int has_val;
   uint64_t consumed;
+  uint8_t *seen;
   uint64_t n_producers;
   uint64_t items_per_prod;
 } task_env_t;
@@ -922,7 +998,7 @@ static uint64_t task_dispatch(uint64_t fn, uint8_t *frame_raw, uint8_t *s) {
       clv_tasks_unlock(s);
       return 2;
     }
-    env->queue_val = f->id * 1000 + f->step;
+    env->queue_val = f->id * env->items_per_prod + f->step;
     env->has_val = 1;
     f->step++;
     clv_tasks_signal(KEY_ITEM);
@@ -943,6 +1019,8 @@ static uint64_t task_dispatch(uint64_t fn, uint8_t *frame_raw, uint8_t *s) {
       clv_tasks_unlock(s);
       return 2;
     }
+    assert(env->queue_val < total && !env->seen[env->queue_val]);
+    env->seen[env->queue_val] = 1;
     env->has_val = 0;
     env->consumed++;
     clv_tasks_signal(KEY_SPACE);
@@ -971,9 +1049,12 @@ static void test_par_and_tasks_stress(void) {
   for (int round = 0; round < 10; round++) {
     task_env_t env;
     memset(&env, 0, sizeof env);
-    env.n_producers = 8;
+    /* A single slot forces both wait queues to turn over under contention. */
+    env.n_producers = round % 2 ? 32 : 8;
     env.items_per_prod = 40;
-    uint64_t n_consumers = 8;
+    uint64_t n_consumers = env.n_producers;
+    env.seen = calloc(env.n_producers * env.items_per_prod, 1);
+    assert(env.seen);
     env.cap = 1 + env.n_producers + n_consumers;
     env.tbl = calloc((size_t)env.cap, 32);
     assert(env.tbl != NULL);
@@ -994,9 +1075,92 @@ static void test_par_and_tasks_stress(void) {
 
     clv_tasks_run(env.sched, task_dispatch);
     assert(env.consumed == env.n_producers * env.items_per_prod);
+    assert(!env.has_val);
+    for (uint64_t i = 0; i < env.consumed; i++) assert(env.seen[i]);
+    free(env.seen);
     free(frames);
     free(env.tbl);
   }
+}
+
+/* Grow a run from just the root. Each parent owns a distinct child scope.
+ * A large fan-out also spills the local deque to the global queue. */
+static uint64_t scope_dispatch(uint64_t fanout, uint8_t *raw, uint8_t *s) {
+  task_frame_t *f = (task_frame_t *)raw;
+  task_env_t *env = f->env;
+  if (!fanout) {
+    _Atomic uint64_t sum = 0;
+    clv_par_for(17, &sum, par_accum);
+    assert(atomic_load(&sum) == 153);
+    f->step++;
+    return 0;
+  }
+  clv_tasks_lock(s);
+  uint64_t scope = f->id + 1;
+  if (!f->step) {
+    f->step = ld64(s + 8); /* first child */
+    for (uint64_t i = 0; i < fanout; i++) {
+      uint64_t id = f->step + i;
+      task_frame_t *child = f + (id - f->id);
+      *child = (task_frame_t){0, id, 0, env};
+      add_task_locked(env, child, f->id == 0 ? 3 : 0, scope);
+    }
+  }
+  for (uint64_t i = 0; i < fanout; i++) {
+    if (ld64(env->tbl + 32 * (f->step + i) + 24) != 2) {
+      clv_tasks_wait_key(((uint64_t)2 << 60) + scope);
+      clv_tasks_unlock(s);
+      return 2;
+    }
+  }
+  clv_tasks_unlock(s);
+  return 0;
+}
+
+/* Finish the root immediately after publication, while helpers may still be
+ * growing the pool. No child is required to run once the root exits. */
+static uint64_t stop_dispatch(uint64_t fanout, uint8_t *raw, uint8_t *s) {
+  uint64_t result = scope_dispatch(fanout, raw, s);
+  return ((task_frame_t *)raw)->id == 0 ? 0 : result;
+}
+
+static void run_scopes(uint64_t parents, int stop_early) {
+  task_env_t env = {0};
+  env.cap = 1 + parents * 4;
+  env.tbl = calloc(env.cap, 32);
+  task_frame_t *frames = calloc(env.cap, sizeof *frames);
+  assert(frames && env.tbl);
+  st64(env.sched + 24, (uint64_t)(uintptr_t)env.tbl);
+  frames[0].env = &env;
+  add_task_locked(&env, frames, parents, 0);
+  clv_tasks_run(env.sched, stop_early ? stop_dispatch : scope_dispatch);
+  if (!stop_early) assert(ld64(env.sched + 8) == env.cap);
+  for (uint64_t i = 0; i < (stop_early ? 1 : env.cap); i++) {
+    assert(ld64(env.tbl + 32 * i + 24) == 2);
+    if (ld64(env.tbl + 32 * i + 8) == 0) assert(frames[i].step == 1);
+  }
+  free(frames);
+  free(env.tbl);
+}
+
+/* Competing hosts exercise the caller-only fallback while the shared pool
+ * alternates between parallel loops, single tasks and nested task trees.
+ * Freeing each run immediately checks that shutdown drained every helper. */
+static void *scope_host(void *arg) {
+  for (unsigned i = 0; i < 8; i++) run_scopes((i + (uintptr_t)arg) % 5, 0);
+  return NULL;
+}
+
+static void test_pool_reuse(void) {
+  run_scopes(0, 0);
+  for (unsigned i = 0; i < 32; i++) run_scopes(2, 1);
+  run_scopes(33, 0);
+  run_scopes(1025, 0);
+  pthread_t hosts[16];
+  for (uintptr_t i = 0; i < 16; i++)
+    assert(pthread_create(&hosts[i], NULL, scope_host, (void *)i) == 0);
+  for (unsigned i = 0; i < 16; i++) assert(pthread_join(hosts[i], NULL) == 0);
+  run_scopes(33, 0);
 }
 
 static void *io_stress_worker(void *arg) {
@@ -1076,6 +1240,7 @@ int main(void) {
   test_scan_emfile();
   test_fd_validation();
   test_epoll_and_eintr();
+  test_pool_reuse();
   test_par_and_tasks_stress();
   test_concurrent_io();
   puts("test_runtime: ALL OK");

@@ -388,6 +388,7 @@ theorem frame (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St),
     · exact frameL σ env fuel e _ s (fun j hj => (sub_infoList_mem env {} e j hj).trans (sub_ite_e ..))
         (hbj e (sub_ite_e ..)) hl.2
   | .loop .., _, _, hl => by simp [noLoop] at hl
+  | .switch .., _, _, hl => by simp [noLoop] at hl
   | .bin d op w a b, s, _, _ => frame_set (by simp [info])
   | .not d w a, s, _, _ => frame_set (by simp [info])
   | .zext d f t a, s, _, _ => frame_set (by simp [info])
@@ -403,7 +404,7 @@ theorem frame (σ : Ctx) (env : Env) (fuel : Nat) : ∀ (i : Inst) (s : St),
   | .ret .., _, hb, _ => by simp [info] at hb
   | .halloc .., _, hb, _ => by simp [info] at hb
   | .hfree .., _, hb, _ => by simp [info] at hb
-  | .hrealloc .., _, hb, _ => by simp [info] at hb
+  | .hrealloc .., _, hb, _ | .arenaEnter .., _, hb, _ | .arenaExit .., _, hb, _ => by simp [info] at hb
   | .addr d a, s, _, _ => by
     show FrameR σ _ s (step σ env (.addr d a) s)
     simp only [step]

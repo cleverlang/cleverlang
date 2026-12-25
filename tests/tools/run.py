@@ -126,6 +126,16 @@ def section_insource():
     check("the C has no test", code == 0 and "clvtest" not in open(cpath).read(), err)
     code, out, err = sh([CLEVER, "test", f, "--law", "overflow traps"])
     check("--law runs one test", code == 0 and 'ok test "overflow traps"' in out and "adds small" not in out, out + err)
+    # both values of a failing check for records, arrays and enums; a test with parameters
+    # shrinks its failing input as the law with the same claim does (SPEC-v3 §8.11, §7.2)
+    g = f"{CASES}/test_insource_values.clvr"
+    code, out, err = sh([CLEVER, "test", g])
+    check("aggregate checks fail: exit 4", code == 4, out + err)
+    for want in [f"{g}:13:17: checkEq failed\n  got  P(1, 1)\n  want P(1, 3)",
+                 f"{g}:18:3: checkEq failed\n  got  [1, 2]\n  want [1, 3]",
+                 f"{g}:21:15: checkNe failed\n  left  E.B(1)\n  right E.B(1)",
+                 "check failed\n  left  127\n  right 100\n  x = 127", "FAIL law below: claim is false\n  x = 127"]:
+        check(f"report has {want!r}", want in out, out)
     code, out, err = sh([CLEVER, "test", f"{CASES}/test_shadow.clvr"])
     check("a program's own `check` is a call", code == 0 and 'ok test "own check is a call"' in out, out + err)
     code, out, err = sh([CLEVER, "fmt", "--check", f, f"{CASES}/test_shadow.clvr", f"{CASES}/test_mutate.clvr"])
@@ -170,6 +180,42 @@ def strip_spec_laws(src, name):
     path = examples_copy(name)
     open(path, "w").write("\n".join(out))
     return path
+
+
+def section_arbitrary():
+    print("== @derive(Arbitrary), value classes and Map/Set laws under clever test")
+    # SPEC-v3 §3.6, §7.2: each law alone (`--law`), since the whole file also runs the
+    # prelude's instance laws
+    f = f"{CASES}/test_arbitrary.clvr"
+
+    def law(name, n=200):
+        code, out, err = sh([CLEVER, "test", f, "--law", name, "--n", str(n)])
+        return code, out + err
+
+    for name in ("evenIsEven", "boxedEven", "evensInArray", "treeHasLeaves", "mapSetGet", "mapSorted",
+                 "setStrings", "Codec<Json>.roundtrip<Point>", "Codec<Json>.canonical<Point>",
+                 "Codec<Json>.roundtrip<Shape>", "Codec<Json>.canonical<Shape>",
+                 "Codec<Json>.roundtrip<Tree>", "Codec<Json>.roundtrip<Reply>", "Codec<Json>.canonical<Reply>"):
+        code, out = law(name)
+        check(f"law {name} passes on generated values", code == 0 and f"ok law {name} (" in out, out)
+    # a value class's `requires` holds on every input: the law ran as many inputs as an
+    # unfiltered one (the edge phase and 200 random)
+    code, out = law("evenIsEven")
+    check("value-class inputs are all valid ones", "ok law evenIsEven (2" in out, out)
+    code, out = law("magic")
+    check("a requires no generated value meets is untested",
+          code == 0 and "untested law magic: the requires of `Magic` too narrow" in out, out)
+    code, out = law("noNamed")
+    check("a false enum law fails with a shrunk named shape",
+          code == 4 and "FAIL law noNamed: claim is false\n  s = Shape.Named(" in out, out)
+    code, out = law("mapSmall")
+    check("a false map law fails with three entries",
+          code == 4 and "FAIL law mapSmall: claim is false\n  m = Map{" in out
+          and out.split("m = Map{")[1].split("}")[0].count(":") == 3, out)
+    code2, out2 = law("mapSmall")
+    check("the map counterexample is reproducible", out2 == out, out2)
+    code, out = law("mapSorted", 40)
+    check("--n 40 runs fewer map inputs", code == 0 and "ok law mapSorted (" in out, out)
 
 
 def section_mutate():
@@ -445,7 +491,8 @@ def section_gate():
     check("a program with nothing to check does not pass", code == 4 and r["verdict"] == "nothing-checked", out)
 
 
-SECTIONS = {"insource": section_insource, "prove-mutate": section_prove_mutate, "gate": section_gate, "test": section_test, "heap": section_heap, "mutate": section_mutate,
+SECTIONS = {"insource": section_insource, "prove-mutate": section_prove_mutate, "gate": section_gate, "test": section_test, "heap": section_heap,
+            "arbitrary": section_arbitrary, "mutate": section_mutate,
             "equiv": section_equiv}
 
 

@@ -47,11 +47,13 @@ partial def localsOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   | .copyBytes a b n => ad a ++ ad b ++ op n
   | .fillBytes a b n => ad a ++ op b ++ op n
   | .halloc d n _ => d :: op n
-  | .hfree p => op p
+  | .hfree p | .arenaExit p => op p
+  | .arenaEnter d => [d]
   | .hrealloc d p n => d :: (p.map op).getD [] ++ op n
   | .call _ ds _ vs => ds ++ vs.flatMap op
   | .block _ b | .loop _ b => localsOf b
   | .ite c t e => op c ++ localsOf t ++ localsOf e
+  | .switch s _ as d => op s ++ as.flatMap (localsOf ·.2) ++ localsOf d
   | .brIf c _ => op c
   | .ret vs => vs.flatMap op
   | .br _ | .trap .. => []
@@ -60,10 +62,11 @@ partial def localsOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
 partial def writesOf (xs : List Inst) : List LocalId := xs.flatMap fun i =>
   match i with
   | .bin d .. | .not d .. | .zext d .. | .trunc d .. | .sext d .. | .select d .. | .mov d ..
-  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. => [d]
+  | .alloca d .. | .dataAddr d .. | .addr d .. | .load d .. | .vload d .. | .halloc d .. | .hrealloc d .. | .arenaEnter d => [d]
   | .call _ ds .. | .prim ds .. => ds
   | .block _ b | .loop _ b => writesOf b
   | .ite _ t e => writesOf t ++ writesOf e
+  | .switch _ _ as d => as.flatMap (writesOf ·.2) ++ writesOf d
   | _ => []
 
 /-- Rename every local. -/
@@ -94,11 +97,14 @@ partial def rename (id : LocalId → LocalId) (xs : List Inst) : List Inst := xs
   | .fillBytes a b n => .fillBytes (ad a) (op b) (op n)
   | .halloc d n a => .halloc (id d) (op n) a
   | .hfree p => .hfree (op p)
+  | .arenaEnter d => .arenaEnter (id d)
+  | .arenaExit a => .arenaExit (op a)
   | .hrealloc d p n => .hrealloc (id d) (p.map op) (op n)
   | .call k ds f vs => .call k (ds.map id) f (vs.map op)
   | .block l b => .block l (rename id b)
   | .loop l b => .loop l (rename id b)
   | .ite c t e => .ite (op c) (rename id t) (rename id e)
+  | .switch s w as d => .switch (op s) w (as.map fun (ks, b) => (ks, rename id b)) (rename id d)
   | .br l => .br l
   | .brIf c l => .brIf (op c) l
   | .ret vs => .ret (vs.map op)

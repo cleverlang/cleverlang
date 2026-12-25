@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import Clever.Syntax.Parser
 import Clever.Syntax.Parse.Packages
+import Clever.Kernel.Script
 import Clever.Par
 
 /-!
@@ -125,8 +126,44 @@ def entryMarker (pkg : String) (deps : List String) (mode path : String) (mod : 
 def nativeReserved : String :=
   "`@native` is reserved for the compiler's prelude and the standard library (package `std`): its claim, that the alternative computes the reference, is assumed (SPEC-v1 §8.5)"
 
+private def matchesAt (b m : ByteArray) (i k : Nat) : Bool :=
+  if h : k < m.size then b.get! (i + k) == m[k] && matchesAt b m i (k + 1) else true
+termination_by m.size - k
+
+/-- The loop of `markerSpans`: its state is in the arguments, which are not allocated. -/
+private partial def markerScan (b m : ByteArray) (i start line : Nat) (marker : Bool)
+    (out : Array (Nat × Nat × Nat)) : Array (Nat × Nat × Nat) :=
+  if i < b.size then
+    let c := b.get! i
+    let marker := if i == start && c == 47 then i + m.size ≤ b.size && matchesAt b m i 0 else marker
+    if c == 10 then
+      markerScan b m (i + 1) (i + 1) (line + 1) false
+        (if marker then out.push (start, i, line) else out)
+    else markerScan b m (i + 1) start line marker out
+  else if marker && start < b.size then out.push (start, b.size, line) else out
+
+/-- The lines of `src` that start with `markerPrefix`: the bytes they span (without the
+newline) and their line numbers. (A scan of the bytes: `splitOn` over a whole program, several
+times a run, is a measurable part of the front end.) -/
+private def markerSpans (src : String) : Array (Nat × Nat × Nat) :=
+  markerScan src.toUTF8 markerPrefix.toUTF8 0 0 1 false #[]
+
+private def slice (src : String) (a b : Nat) : String :=
+  String.Pos.Raw.extract src ⟨a⟩ ⟨b⟩
+
 def isCombined (src : String) : Bool :=
-  (src.splitOn ("\n" ++ markerPrefix ++ "entry ")).length > 1
+  (markerSpans src).any fun (a, b, line) =>
+    line > 1 && (slice src a b).startsWith (markerPrefix ++ "entry ")
+
+/-- The program marked as consensus code (SPEC-v3 §5.7): `@consensus` added as the last line
+of the program's own text, so no position in the user's text moves. In a combined source
+that is the entry file's text, which comes before the first marker line (the segment reader
+drops anything after the last marker, so `@consensus` there would be lost). -/
+def markConsensus (src : String) : String :=
+  if !isCombined src then src ++ "\n@consensus\n" else
+  match src.splitOn ("\n" ++ markerPrefix) with
+  | entry :: rest@(_ :: _) => ("\n" ++ markerPrefix).intercalate ((entry ++ "\n@consensus") :: rest)
+  | _ => src
 
 private def field (l key : String) : String :=
   match (l.splitOn s!" {key}=").drop 1 |>.head? with
@@ -141,53 +178,74 @@ private def listField (l key : String) : List String :=
 
 /-- The files of a combined source and the build mode (`file` or `package`). -/
 def segments (src : String) : List Seg × String := Id.run do
-  let lines := (src.splitOn "\n").toArray
   let mut segs : Array Seg := #[]
-  let mut cur : Array String := #[]
   let mut curHdr : Option String := none
+  -- where the text after the last marker line starts: its byte and its line
   let mut start := 1
+  let mut from_ := 0
   let mut entryText : Option (String × Nat) := none
   let mut mode := "file"
-  for i in [0:lines.size] do
-    let l := lines[i]!
-    if l.startsWith markerPrefix then
-      let text := "\n".intercalate cur.toList
-      match curHdr with
-      | none => entryText := some (text, start)
-      | some h =>
-        segs := segs.push { path := field h "path", pkg := field h "pkg", mod := field h "mod",
-                            deps := listField h "deps", start, text, hash := field h "hash" }
-      if l.startsWith (markerPrefix ++ "entry ") then
-        let (t, s) := entryText.getD ("", 1)
-        let pkg := field l "pkg"
-        mode := field l "mode"
-        segs := #[{ path := field l "path", pkg := if pkg == "-" then "" else pkg, mod := field l "mod",
-                    deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
-        break
-      curHdr := some l
-      cur := #[]
-      start := i + 2
-    else cur := cur.push l
+  for (a, b, line) in markerSpans src do
+    let l := slice src a b
+    let text := if a ≤ from_ then "" else slice src from_ (a - 1)
+    match curHdr with
+    | none => entryText := some (text, start)
+    | some h =>
+      segs := segs.push { path := field h "path", pkg := field h "pkg", mod := field h "mod",
+                          deps := listField h "deps", start, text, hash := field h "hash" }
+    if l.startsWith (markerPrefix ++ "entry ") then
+      let (t, s) := entryText.getD ("", 1)
+      let pkg := field l "pkg"
+      mode := field l "mode"
+      segs := #[{ path := field l "path", pkg := if pkg == "-" then "" else pkg, mod := field l "mod",
+                  deps := listField l "deps", start := s, text := t, isEntry := true }] ++ segs
+      break
+    curHdr := some l
+    from_ := b + 1
+    start := line + 1
   return (segs.toList, mode)
 
 /-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when
-the line is in a file other than the entry (the entry's own positions are unchanged). -/
+the line is in a file other than the entry (the entry's own positions are unchanged). A
+position the message cites in its text, `at L:C` (`the first is at 11:1`, written by a pass
+that sees only the combined source, `Core.Traits`), is moved the same way. -/
 def relocate (src e : String) : String :=
   if !isCombined src then e else
-  Diag.map (relocateOne src) e
-where relocateOne (src e : String) : String :=
-  match e.splitOn ":" with
-  | l :: c :: _ =>
-    match l.toNat?, c.toNat? with
-    | some ln, some _ =>
-      let (segs, _) := segments src
-      let hit := segs.find? fun s =>
-        !s.isEntry && s.start ≤ ln && ln < s.start + (s.text.splitOn "\n").length
-      match hit with
-      | some s => s!"{s.path}:{ln + 1 - s.start}:" ++ (e.drop (l.length + 1)).toString
-      | none => e
-    | _, _ => e
-  | _ => e
+  let (segs, _) := segments src
+  Diag.map (relocateOne segs) e
+where
+  /-- `path:line` of line `ln` of the combined source, when it is in a file other than the entry. -/
+  fileLine? (segs : List Seg) (ln : Nat) : Option (String × Nat) :=
+    let hit := segs.find? fun s =>
+      !s.isEntry && s.start ≤ ln && ln < s.start + (s.text.splitOn "\n").length
+    hit.map fun s => (s.path, ln + 1 - s.start)
+  /-- Every `at L:C` in `t` at a line of another file, as `at path:L':C`. -/
+  inText (segs : List Seg) (t : String) : String :=
+    match t.splitOn "at " with
+    | [] => t
+    | first :: rest => rest.foldl (fun acc part =>
+        let digits (x : String) := x.takeWhile Char.isDigit |>.toString
+        let l := digits part
+        let afterL := (part.drop l.length).toString
+        let c := digits (afterL.drop 1).toString
+        -- the word `at` (not the end of `that`, `format`)
+        let word := acc.isEmpty || acc.endsWith " " || acc.endsWith "("
+        if word && !l.isEmpty && afterL.startsWith ":" && !c.isEmpty then
+          match fileLine? segs l.toNat! with
+          | some (path, ln) => acc ++ "at " ++ s!"{path}:{ln}" ++ afterL
+          | none => acc ++ "at " ++ part
+        else acc ++ "at " ++ part) first
+  relocateOne (segs : List Seg) (e : String) : String :=
+    match e.splitOn ":" with
+    | l :: c :: _ =>
+      match l.toNat?, c.toNat? with
+      | some ln, some _ =>
+        let rest := inText segs (e.drop (l.length + 1)).toString
+        match fileLine? segs ln with
+        | some (path, ln') => s!"{path}:{ln'}:" ++ rest
+        | none => l ++ ":" ++ rest
+      | _, _ => inText segs e
+    | _ => inText segs e
 
 /-! ## Global declarations -/
 
@@ -226,9 +284,9 @@ def stem (path : String) : String :=
   else base
 
 /-- Is this a declaration with a name of its own in the namespace (not an extension function
-or operator `R$m`, not an `impl` or `@limits`)? -/
+or operator `R$m`, not an `impl` or `@limits`, not the `@unroll` hints of the file's loops)? -/
 def namedDecl : Decl → Bool
-  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => false
+  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => false
   | .func f => !f.name.contains '$'
   | _ => true
 
@@ -537,11 +595,12 @@ partial def Env.expr (env : Env) : Expr → R Expr
   | .lambda p ps body => do
     let inner := { env.bind ((ps.map (·.map (·.2))).getD []) with inThis := true }
     return .lambda p ps (← inner.stmts body)
+  | .arena p body => return .arena p (← env.expr body)
 
 partial def Env.arg (env : Env) : Arg → R Arg
-  | .mk p n (.block bp ss) =>
-    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss))
-  | .mk p n v => return .mk p n (← env.expr v)
+  | .mk p n (.block bp ss) tr =>
+    return .mk p n (.block bp (← ({ env with inThis := true }).stmts ss)) tr
+  | .mk p n v tr => return .mk p n (← env.expr v) tr
 
 partial def Env.lv (env : Env) : LValue → R LValue
   | .var p n => return .var p (← env.valName p n)
@@ -577,7 +636,35 @@ partial def Env.stmt (env : Env) : Stmt → R (Stmt × List String)
     return (.forChunks p par idx srcs' (← (env.bind (idx :: srcs.map (·.name))).stmts body), [])
 end
 
-def Env.param (env : Env) (q : Param) : R Param := do return { q with ty := ← env.ty q.ty }
+def Env.param (env : Env) (q : Param) : R Param := do
+  return { q with ty := ← env.ty q.ty, default := ← q.default.mapM env.expr }
+
+/-- Parameters in order: types in `tenv`; a default value sees the parameters before it
+(SPEC-v3 §1.2). -/
+def Env.params (tenv : Env) (ps : List Param) : R (List Param) := do
+  let mut env := tenv
+  let mut out : List Param := []
+  for q in ps do
+    out := out ++ [{ q with ty := ← tenv.ty q.ty, default := ← q.default.mapM env.expr }]
+    env := env.bind [q.name]
+  return out
+
+/-- Record or variant fields in order: a default value sees the fields before it. -/
+def Env.fields (tenv : Env) (fs : List FieldDecl) : R (List FieldDecl) := do
+  let mut env := tenv
+  let mut out : List FieldDecl := []
+  for fd in fs do
+    out := out ++ [{ fd with ty := ← tenv.ty fd.ty, default := ← fd.default.mapM env.expr }]
+    env := env.bind [fd.name]
+  return out
+
+/-- A trait reference: `Tr`, or `Codec<Scale>` with its marker arguments. -/
+def Env.traitRef (env : Env) (p : Pos) (r : String) : R String := do
+  match r.splitOn "<" with
+  | [n, rest] =>
+    let as ← ((rest.dropEnd 1).toString.splitOn ", ").mapM (env.name p)
+    return s!"{← env.name p n}<{", ".intercalate as}>"
+  | _ => env.name p r
 
 def Env.body (env : Env) : FunBody → R FunBody
   | .expr e => return .expr (← env.expr e)
@@ -589,10 +676,12 @@ those whose text `keepEnsures` accepts. -/
 def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
     (keepEnsures : String → Bool := fun _ => false) : R FunDecl := do
   let tenv := env.bind ("This" :: f.tparams.map (·.2))
-  let inner := { tenv.bind (f.params.map (·.name)) with
+  let localNames := f.params.map (·.name) ++ f.sharedVars.map (·.name)
+  let inner := { tenv.bind localNames with
                  inThis := env.inThis || (match f.params with | p :: _ => p.name == "this" | [] => false) }
   let ens := inner.bind ["result", "old"]
-  let params ← f.params.mapM tenv.param
+  let params ← tenv.params f.params
+  let sharedVars ← tenv.params f.sharedVars
   let ret ← f.ret.mapM tenv.ty
   let body ← inner.body f.body
   let requires ← f.requires.mapM fun (p, e) => return (p, ← inner.expr e)
@@ -607,8 +696,8 @@ def Env.func (env : Env) (f : FunDecl) (name : String) (keepProofs : Bool)
   let decreases ← f.decreases.mapM inner.expr
   let models ← f.models.mapM fun (p, g) => return (p, ← env.name p g)
   let native ← f.native.mapM fun (p, g) => return (p, ← env.name p g)
-  let bounds ← f.bounds.mapM fun (tv, trs) => return (tv, ← trs.mapM (env.name f.pos))
-  return { f with name, params, ret, body, requires, ensures, loopInvs, decreases, models, native, bounds }
+  let bounds ← f.bounds.mapM fun (tv, trs) => return (tv, ← trs.mapM (env.traitRef f.pos))
+  return { f with name, params, sharedVars, ret, body, requires, ensures, loopInvs, decreases, models, native, bounds }
 
 /-- The new name of an extension function or operator `R$m`. -/
 def Env.extName (env : Env) (p : Pos) (n : String) : R String := do
@@ -624,6 +713,9 @@ structure Options where
   /-- Keep the laws of non-root files that mention a kept declaration (the lock's surface,
   §8.4); their proofs are dropped. -/
   depLaws : Bool := false
+  /-- What `parseFile` answered for each file, by index, where the caller knows it
+  (`Build.AstCache`). -/
+  parsed : Array (Option (PFile × Array Token)) := #[]
 
 /-- The result of resolution. -/
 structure Resolved where
@@ -685,8 +777,12 @@ def parseFile (s : Seg) (i : Nat) : Except String (PFile × Array Token) := do
 the error, as if they were parsed one after the other. Also the tokens of every file, in file
 order without their `eof`s, and one `eof` at the end: the tokens of the combined source
 (`Driver.finishParse` reads its identifiers instead of lexing the combined text again). -/
-def parseFilesToks (segs : List Seg) : Except String (Array PFile × Array Token) := do
-  let tasks := segs.zipIdx.map fun (s, i) => Task.spawn fun _ => parseFile s i
+def parseFilesToks (segs : List Seg) (parsed : Array (Option (PFile × Array Token)) := #[]) :
+    Except String (Array PFile × Array Token) := do
+  let tasks := segs.zipIdx.map fun (s, i) =>
+    if let some (some r) := parsed[i]? then Task.pure (Except.ok r)
+    else if Par.width segs.length == 1 then Task.pure (parseFile s i)
+    else Task.spawn fun _ => parseFile s i
   let mut out : Array PFile := #[]
   let mut all : Array Token := #[]
   let mut last : Pos := ⟨1, 1⟩
@@ -853,6 +949,22 @@ def tables (opts : Options) (files : Array PFile) : Except String Tables := do
     if g.pkg == rootPkg then acc.insert g.name else acc) {}
   return { files, decls, explicit, wild, byName, rootNames, reexps }
 
+/-- The proof of a law that is not the entry file's, for the lock's surface (`Options.depLaws`).
+A Clever script names its lemmas as its file does, and here they are renamed (`dep::L`) or not
+kept, so it cannot be read against this program: the names that `t` has are checked here, and
+what stays is that the law has a proof (`clever prove` checks it where it is written). A lemma
+that no file declares stays in the script, for `Driver.checkLemmaGraph` to refuse. -/
+def surfaceProof (t : Tables) (proof : Option String) : Option String :=
+  match proof, Kernel.route proof with
+  | some txt, .ok (.clever ts) =>
+    let lemmas := Kernel.scriptLaws ts
+    if lemmas.isEmpty then some txt else
+      -- (an `ensures` clause is a lemma under its function's name: `f.ensures.0`)
+      let unknown := lemmas.filter fun n => (t.named ((n.splitOn ".").headD n)).isEmpty
+      -- (`lean:` without a text: a claim that names nothing)
+      if unknown.isEmpty then some "lean: --" else some ("\n".intercalate (unknown.map ("exact " ++ ·)))
+  | _, _ => proof
+
 /-- One declaration of file `f` renamed, with the gnames it references and deferred `this`-scope
 visibility/alias metadata. -/
 def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d : Decl) :
@@ -860,6 +972,8 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
   let env : Env := { t, file := f.idx }
   let root := isRoot opts rootPkg f
   let keepProofs := f.seg.isEntry && !opts.wholePackage
+  let lawProof (proof : Option String) : Option String :=
+    if keepProofs then proof else if opts.depLaws then surfaceProof t proof else none
   -- another file of the entry's package: its declarations are renamed (`p::f`), so a proof
   -- text that names one of them would no longer check; an `ensures` proof that names none
   -- (`bv`, `linear`, ..) is kept, so `clever prove` of the entry proves it for this program
@@ -886,7 +1000,7 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
   let act : R Decl := match d with
     | .limits p h s => pure (.limits p h s)
     | .budget p c => pure (.budget p c)
-    | .sandbox p c l => pure (.sandbox p c l)
+    | .sandbox p c l r => pure (.sandbox p c l r)
     | .consensus p => pure (.consensus p)
     | .loopHints hs => pure (.loopHints hs)
     | .typeAlias p n t => return .typeAlias p (gn n) (← env.ty t)
@@ -894,10 +1008,14 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
     | .data dd => do
       -- a private field is visible in the lines of this file only (SPEC-v3 §8.1)
       let lines := (f.seg.text.splitOn "\n").length
-      let fields ← dd.fields.mapM fun fd => do
-        let ty ← env.ty fd.ty
+      let tenv := env.bind (dd.tparams.map (·.2))
+      let fields ← (← tenv.fields dd.fields).mapM fun fd => do
         let privLines := if fd.priv then some (f.seg.start, f.seg.start + lines) else none
-        return { fd with ty, privLines }
+        return { fd with privLines }
+      let requires ← dd.requires.mapM fun (p, e) => do
+        return (p, ← (tenv.bind (dd.fields.map (·.name))).expr e)
+      let delegates ← dd.delegates.mapM fun (p, tr, fl) => do
+        return (p, ← env.traitRef p tr, fl)
       let capModel ← dd.capModel.mapM fun (p, m) => return (p, ← env.name p m)
       let capMembers ← dd.capMembers.mapM fun m => env.func m m.name keepProofs
       -- the members of an actor or locked class (SPEC-v3 §10.2, §10.12) read the state by
@@ -907,11 +1025,12 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
         let st : List Param := dd.fields.map fun f => { pos := f.pos, name := f.name, mode := .refMut, ty := f.ty }
         let r ← env.func { m with params := st ++ m.params } m.name keepProofs
         return { r with params := r.params.drop k }
-      return .data { dd with name := gn dd.name, fields, capModel, capMembers, actorMembers
+      return .data { dd with name := gn dd.name, fields, requires, delegates, capModel, capMembers, actorMembers
                              derivedProofs := derived }
     | .enum e => do
+      let tenv := env.bind (e.tparams.map (·.2))
       let variants ← e.variants.mapM fun v => do
-        return { v with fields := ← v.fields.mapM fun fd => return { fd with ty := ← env.ty fd.ty } }
+        return { v with fields := ← tenv.fields v.fields }
       let repr ← e.repr.mapM env.ty
       return .enum { e with name := gn e.name, repr, variants,
                             derivedProofs := derived }
@@ -924,28 +1043,35 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       return .func { fd' with isExport := fd.isExport && root }
     | .law l => do
       let inner := env.bind (l.params.map (·.name))
-      return .law { l with name := gn l.name, params := ← l.params.mapM env.param,
+      return .law { l with name := gn l.name, params := ← env.params l.params,
                            claim := ← inner.expr l.claim,
                            -- the lock's surface (`depLaws`) records whether it has a proof;
                            -- such a build is never printed as a model
-                           proof := if keepProofs || opts.depLaws then l.proof else none }
+                           proof := lawProof l.proof }
     | .module p n ps ds => do
       -- members shadow everything else inside the module (SPEC-v2 §3.1)
       let inner := env.bind (ps.map (·.name) ++ ds.map (·.name))
-      let ps' ← ps.mapM env.param
+      let ps' ← env.params ps
       let ds' ← ds.mapM fun md => match md with
         | .const c => return Decl.const { c with ty := ← inner.ty c.ty, value := ← inner.expr c.value }
         | .data dd => do
-          return .data { dd with fields := ← dd.fields.mapM fun fd => return { fd with ty := ← inner.ty fd.ty } }
+          let tenv := inner.bind (dd.tparams.map (·.2))
+          let fields ← tenv.fields dd.fields
+          let requires ← dd.requires.mapM fun (p, e) => do
+            return (p, ← (tenv.bind (dd.fields.map (·.name))).expr e)
+          let delegates ← dd.delegates.mapM fun (p, tr, fl) => do
+            return (p, ← inner.traitRef p tr, fl)
+          return .data { dd with fields, requires, delegates }
         | .enum e => do
+          let tenv := inner.bind (e.tparams.map (·.2))
           let variants ← e.variants.mapM fun v => do
-            return { v with fields := ← v.fields.mapM fun fd => return { fd with ty := ← inner.ty fd.ty } }
+            return { v with fields := ← tenv.fields v.fields }
           return .enum { e with variants }
         | .func fd => return .func (← inner.func fd fd.name keepProofs)
         | .typeAlias tp tn t => return .typeAlias tp tn (← inner.ty t)
         | .law l => do
           let li := inner.bind (l.params.map (·.name))
-          return .law { l with params := ← l.params.mapM inner.param, claim := ← li.expr l.claim,
+          return .law { l with params := ← inner.params l.params, claim := ← li.expr l.claim,
                                proof := if keepProofs then l.proof else none }
         | other => pure other
       return .module p (gn n) ps' ds'
@@ -967,15 +1093,18 @@ def renameDecl (t : Tables) (opts : Options) (rootPkg : String) (f : PFile) (d :
       -- the proofs an impl gives for its trait's laws go like those of a `law`: another
       -- file's are dropped (its laws stay stated for this program, unproven), since the
       -- renamed and possibly sealed (SPEC-v3 §8.1) definitions they name do not unfold here
-      let laws := if keepProofs || opts.depLaws then im.laws else []
+      let laws := if keepProofs then im.laws else if opts.depLaws then
+          im.laws.map fun (p, n, pr, pp) => (p, n, (surfaceProof t (some pr)).getD pr, pp)
+        else []
       return .impl { im with trait, bounds, head, methods, laws }
   let (d', st) ← act.run {}
   return (d', st.refs.toList.eraseDups, st.hiddenErrs.toList, st.aliasSrc.toList)
 
-/-- The name a kept-ness test uses for a declaration (`impl` has none). -/
+/-- The name a kept-ness test uses for a declaration (`impl` and the
+loop hints of a file have none). -/
 private def keyOf (d : Decl) : Option String :=
   match d with
-  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => none
+  | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => none
   | d => some d.name
 
 /-- The receiver type's gname of an extension function or operator `G$m`. -/
@@ -990,6 +1119,46 @@ private def headName : TypeExpr → Option String
   | .named _ n => some n
   | .app _ n _ => some n
   | _ => none
+
+/-- The package (as the error names it) of a file: `package P`, or the file itself when it
+has no package. -/
+private def pkgWord (f : PFile) : String :=
+  if f.seg.pkg.isEmpty then s!"file {f.seg.path}" else s!"package `{f.seg.pkg}`"
+
+/-- Coherence rule 2, the orphan rule (SPEC-v3 §3.4): an `impl Tr for H` is in the package
+(for a file without one, the file) that declares `Tr` or the one that declares `H`, so two
+packages that each build cannot clash when a third uses both. A trait or type of the
+language, built in (the prelude's `Eq`, `Ord`, `Show`, `Codec`; the scalars, `String`,
+`Bytes`, `Buf`) or of package `std` (whose names are the language's, §8.1: `Monoid`), is no
+user package's: an impl of a language trait for a language type is in `std` or in the
+build's root package, the program itself, which no other package depends on (`impl Monoid
+for U64` for a `par reduce`, §5.4); in any other package it is an orphan, since two
+libraries could each write one. Checked at every impl of the build, before reachability,
+so the package that wrote it fails on its own. `todo` holds the declarations as written,
+`all` the same ones renamed (gnames). A single-file program (no combined source) never gets
+here: it is one package. -/
+private def checkOrphans (t : Tables) (rootPkg : String) (todo : Array (Decl × PFile))
+    (all : Array (Decl × List String × PFile)) : Except String Unit := do
+  let ownerOf : Std.HashMap String String := t.decls.foldl (fun h g => h.insert g.gname g.pkg) {}
+  for i in [0:all.size] do
+    let (d, _, f) := all[i]!
+    let .impl im := d | continue
+    let .impl src := todo[i]!.1 | continue
+    let here := f.seg.pkg
+    let trPkg := ownerOf.get? ((im.trait.splitOn "<").headD im.trait)
+    let hdPkg := (headName im.head).bind ownerOf.get?
+    if trPkg == some here || hdPkg == some here then continue
+    let lang (k : Option String) : Bool := k.isNone || k == some "std"
+    if lang trPkg && lang hdPkg && (here == "std" || here == rootPkg) then continue
+    let hd := (headName src.head).getD "its type"
+    let whose (what n : String) : Option String → String
+      | some k => if k.isEmpty then s!"{what} `{n}` is declared in the entry file"
+        else s!"{what} `{n}` is declared in package `{k}`"
+      | none => s!"{what} `{n}` is built in"
+    let lib := if lang trPkg && lang hdPkg then
+        "; an impl of a built-in or `std` trait for a built-in or `std` type is written only in the program's own package"
+      else ""
+    throw (src.pos.errorAt s!"orphan impl: `impl {src.trait} for {hd}` is in {pkgWord f}, but {whose "trait" src.trait trPkg} and {whose "type" hd hdPkg}; an impl is written in the package of its trait or of its type (SPEC-v3 §3.4 rule 2){lib}")
 
 /-- Two versions of one package in a build (an isolated `name__<hash8>`, `Load.collect`) may
 coexist only while neither meets the other: no package that requested a version may expose
@@ -1099,7 +1268,7 @@ def Tables.publicKeys (t : Tables) : Except String (List (String × String)) := 
 def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let (segs, mode) := segments src
   let opts := if mode == "package" then { opts with wholePackage := true } else opts
-  let (files, toks) ← parseFilesToks segs
+  let (files, toks) ← parseFilesToks segs opts.parsed
   let rootPkg := files[0]!.seg.pkg
   checkIsolation files rootPkg
   let t ← tables opts files
@@ -1121,6 +1290,7 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
   let renamed ← Par.parMapE (fun (d, f) => renameDecl t opts rootPkg f d) todo (minChunk := 8)
   let all : Array (Decl × List String × PFile) :=
     (renamed.zip todo).map fun ((d', refs, _, _), (_, f)) => (d', refs, f)
+  checkOrphans t rootPkg todo all
   -- reachability from the root files (a worklist over names)
   let globals : Std.HashSet String := t.decls.foldl (fun s g => s.insert g.gname) {}
   let mut byName : Std.HashMap String (List Nat) := {}
@@ -1139,7 +1309,8 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
         byMeth := byMeth.insert k (i :: byMeth.getD k [])
     if let .impl _ := d then impls := impls ++ [i]
     if let .law _ := d then laws := laws ++ [i]
-  let mut kept : Array Bool := all.map fun (_, _, f) => isRoot opts rootPkg f
+  -- (the `@unroll` / `@rolled` hints of every file: they name loops by position, not by name)
+  let mut kept : Array Bool := all.map fun (d, _, f) => isRoot opts rootPkg f || d matches .loopHints _
   let mut keptNames : Std.HashSet String := {}
   let mut work : List Nat := (List.range all.size).filter (kept[·]!)
   let mut more := true
@@ -1149,15 +1320,16 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       work := work.tail
       let (d, refs, _) := all[i]!
       if let some n := keyOf d then keptNames := keptNames.insert n
-      let mut next : List Nat := []
+      let mut next : List (List Nat) := []
       for r in refs do
-        next := next ++ byName.getD r [] ++ byRecv.getD r [] ++ byMeth.getD r []
-      if let some n := keyOf d then next := next ++ byRecv.getD n []
-      for j in next do
-        if !kept[j]! then
-          match all[j]!.1 with
-          | .law _ => pure ()
-          | _ => kept := kept.set! j true; work := work ++ [j]
+        next := byName.getD r [] :: byRecv.getD r [] :: byMeth.getD r [] :: next
+      if let some n := keyOf d then next := byRecv.getD n [] :: next
+      for js in next do
+        for j in js do
+          if !kept[j]! then
+            match all[j]!.1 with
+            | .law _ => pure ()
+            | _ => kept := kept.set! j true; work := j :: work
     -- an impl whose trait is kept and whose type is kept or built in
     more := false
     for j in impls do
@@ -1170,17 +1342,17 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
         | some h => if globals.contains h then keptNames.contains h else pkgKept
         | none => pkgKept
       if want then
-        kept := kept.set! j true; work := work ++ [j]; more := true
+        kept := kept.set! j true; work := j :: work; more := true
     -- with `depLaws`: a law that mentions a kept declaration
     if opts.depLaws then
       for j in laws do
         if kept[j]! then continue
         if all[j]!.2.1.any keptNames.contains then
-          kept := kept.set! j true; work := work ++ [j]; more := true
+          kept := kept.set! j true; work := j :: work; more := true
   let out := (all.zip kept).toList.filterMap fun ((d, _, _), k) => if k then some d else none
   let owner := (all.zip kept).toList.filterMap fun ((d, _, f), k) =>
     if k then (match d with
-      | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. => none
+      | .impl _ | .limits .. | .budget .. | .sandbox .. | .consensus .. | .loopHints .. => none
       | d => some (d.name, f.seg.pkg)) else none
   let transparent := t.decls.toList.filterMap fun g => if g.transparent then some g.gname else none
   -- the statement text of every kept law, from its source lines

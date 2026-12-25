@@ -1,0 +1,97 @@
+// `@derive(Codec<Json>)` (and `Show`, `Codec<Scale>`) on a record with an optional field of a
+// user record type that holds a heap value (SPEC-v3 §17.5: `T?` as `null` or the value): the
+// field is read through a second reference, not moved out of `this`.
+import std.json.*
+
+@derive(Codec<Json>, Codec<Scale>, Show, Eq)
+data Inner(val s: String, val n: U32)
+
+@derive(Codec<Json>, Show)
+data Wrap(val o: Inner?, val p: Pt?, val k: U8)
+
+@derive(Codec<Scale>)
+data SWrap(val o: Inner?, val p: Pt?)
+
+@derive(Codec<Json>, Codec<Scale>, Show, Eq)
+data Pt(val x: I32)
+
+fun mk(k: U32): Wrap {
+  val o: Inner? = if (k % 2u32 == 0u32) { Inner("q${k}", k) } else { null }
+  val p: Pt? = if (k % 3u32 == 0u32) { Pt(0i32 - k.toI64().truncI32()) } else { null }
+  Wrap(o, p, k.truncU8())
+}
+
+// the JSON text's length and a checksum of its bytes, then decoded and encoded again
+export fun json(k: U32): U64 {
+  var out = Bytes()
+  mk(k).encode(out)
+  var sum = 0u64
+  for (i in 0u64 until out.len) {
+    sum = sum * 31u64 % 1000000007u64 + out[i].toU64()
+  }
+  val r = Wrap.decode(out, 0u64)
+  val back = when (r) {
+    is Ok -> {
+      var again = Bytes()
+      r.value.value.encode(again)
+      if (again == out && r.value.next == out.len) { 1u64 } else { 2u64 }
+    }
+    is Err -> 3u64
+  }
+  out.len * 1000000000000u64 + sum % 1000000000u64 * 10u64 + back
+}
+
+// the decoded inner record, compared with the original
+export fun innerBack(k: U32): Bool {
+  var out = Bytes()
+  mk(k).encode(out)
+  val r = Wrap.decode(out, 0u64)
+  when (r) {
+    is Ok -> {
+      val o = r.value.value.o.share()
+      val m = mk(k)
+      val want = m.o.share()
+      if (o != null && want != null) { o == want } else { o == null && want == null }
+    }
+    is Err -> false
+  }
+}
+
+// the same optional fields in SCALE (SPEC-v3 §3.6), decoded and encoded again
+fun <T: Codec<Scale>> roundtrips(b: &Bytes): Bool {
+  val r = T.decode(b, 0u64)
+  when (r) {
+    is Ok -> {
+      var again = Bytes()
+      r.value.value.encode(again)
+      again == b && r.value.next == b.len
+    }
+    is Err -> false
+  }
+}
+
+export fun scale(k: U32): U64 {
+  val w = mk(k)
+  var out = Bytes()
+  SWrap(w.o.share(), w.p).encode(out)
+  out.len * 10u64 + (if (roundtrips<SWrap>(out)) { 1u64 } else { 0u64 })
+}
+
+export fun show(k: U32): U64 {
+  var out = Bytes()
+  mk(k).show(out)
+  out.len
+}
+
+// the text itself, for the interpreter
+export fun text(k: U32): String {
+  var out = Bytes()
+  mk(k).encode(out)
+  String(out)
+}
+
+export fun shown(k: U32): String {
+  var out = Bytes()
+  mk(k).show(out)
+  String(out)
+}

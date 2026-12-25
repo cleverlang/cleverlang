@@ -1,7 +1,7 @@
 import Clever.Driver
 import Clever.Flow.Checks
 import Clever.Flow.InputDeps
-import Lean.Data.Json
+import Clever.Util.Json
 
 /-!
 # Clever.Cli.Checks — `clever checks` (SPEC-v2 §1.9)
@@ -21,7 +21,7 @@ such records, or an object `{"K": N, ...}`.
 
 namespace Clever.Cli.Checks
 
-open Lean (Json)
+open Clever.Util (Json)
 
 def usage : List String :=
   ["clever checks F [--target c|wasm] [--fn NAME] [--counts COUNTS.json] [--json] [--input]"]
@@ -58,7 +58,7 @@ def cmdChecks (file : String) (target : Option String) (fn : Option String)
     | "wasm" => pure Flow.Target.wasm
     | s => IO.eprintln s!"clever checks: unknown target {s}"; return 2
   let src ← try Driver.loadSource file catch e => IO.eprintln s!"clever: cannot read {file}: {e}"; return 2
-  let built ← match (do Driver.buildFlow (← Driver.frontend src) t) with
+  let built ← match (do Driver.buildFlow (← Driver.frontend src (platform := Driver.platformOf t)) t) with
     | .ok b => pure b
     | .error e => IO.eprintln (Driver.formatError file e); return 1
   let cnt : Option (Std.HashMap Nat Nat) ← match counts with

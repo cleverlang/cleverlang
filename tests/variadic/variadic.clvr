@@ -1,0 +1,103 @@
+// tests/variadic/run.sh (issue #57): C variadic host functions through `@variadic(N) extern
+// fun`. With `--caps=host` each member calls its host symbol through a prototype that ends in
+// `...` after N fixed parameters, as the platform ABI requires (on Apple arm64 a variadic
+// argument goes on the stack, a fixed one in a register): a custom variadic C function that
+// reports every argument it receives, `snprintf` and `open` with its `mode`.
+
+// the model: a count of calls (the host's behaviour is the C library's)
+data LibcLog(val calls: U64)
+
+fun LibcLog.probe(
+  &mut this,
+  tag: U32,
+  a: I8,
+  b: U16,
+  c: I32,
+  d: U32,
+  e: I64,
+  f: U64,
+  g: Bool,
+  s: &Array<U8, 8>
+): U64 {
+  this = LibcLog(this.calls + 1u64)
+  tag.toU64()
+}
+
+fun LibcLog.format(
+  &mut this,
+  buf: &mut Array<U8, 64>,
+  n: U64,
+  fmt: &Array<U8, 32>,
+  a: I32,
+  b: I64,
+  c: U64,
+  s: &Array<U8, 8>
+): I32 {
+  this = LibcLog(this.calls + 1u64)
+  0i32
+}
+
+fun LibcLog.open(&mut this, path: &Array<U8, 64>, flags: I32, mode: U32): I32 {
+  this = LibcLog(this.calls + 1u64)
+  -1i32
+}
+
+cap class Libc models LibcLog {
+  // uint64_t va_probe(uint32_t tag, ...): reads back one argument of each promoted kind
+  @variadic(1) @symbol("va_probe")
+  extern fun probe(
+    &mut this,
+    tag: U32,
+    a: I8,
+    b: U16,
+    c: I32,
+    d: U32,
+    e: I64,
+    f: U64,
+    g: Bool,
+    s: &Array<U8, 8>
+  ): U64
+  // int snprintf(char *, size_t, const char *, ...)
+  @variadic(3) @symbol("snprintf")
+  extern fun format(
+    &mut this,
+    buf: &mut Array<U8, 64>,
+    n: U64,
+    fmt: &Array<U8, 32>,
+    a: I32,
+    b: I64,
+    c: U64,
+    s: &Array<U8, 8>
+  ): I32
+  // int open(const char *, int, ...): `mode` is read with va_arg only when O_CREAT is set
+  @variadic(2) @symbol("open")
+  extern fun open(&mut this, path: &Array<U8, 64>, flags: I32, mode: U32): I32
+}
+
+export fun probe(
+  c: &mut Libc,
+  tag: U32,
+  a: I8,
+  b: U16,
+  x: I32,
+  d: U32,
+  e: I64,
+  f: U64,
+  g: Bool,
+  s: &Array<U8, 8>
+): U64 =
+  c.probe(tag, a, b, x, d, e, f, g, s)
+
+export fun format(
+  c: &mut Libc,
+  buf: &mut Array<U8, 64>,
+  fmt: &Array<U8, 32>,
+  a: I32,
+  b: I64,
+  x: U64,
+  s: &Array<U8, 8>
+): I32 =
+  c.format(buf, 64u64, fmt, a, b, x, s)
+
+export fun create(c: &mut Libc, path: &Array<U8, 64>, flags: I32, mode: U32): I32 =
+  c.open(path, flags, mode)

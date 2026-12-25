@@ -60,7 +60,9 @@ $ lldb ./prog
   `b clv_f0_sumTo` stops at its first statement. `main(io: Io)` is `clever_main`.
 - **Traps** are `__builtin_trap()` at the statement that checks: a debugger stops on
   the Clever line of the overflow, the out-of-bounds index or the division by zero.
-- Code that is no statement's (function prologues, the runtime) maps back to the C file.
+- Code that is no statement's (function prologues, the runtime) maps back to the C file,
+  which `-g --exe` keeps beside the executable (`prog.c`; without `-g`, `--exe` removes it
+  unless `--keep-c` is given).
 - gdb reads the same DWARF (tested with lldb only).
 
 ## WebAssembly: `clever wasm -g`
@@ -69,7 +71,10 @@ The module is built from the same `#line` C, with `-g -O1`: it has DWARF section
 (`.debug_line`, `.debug_info`, ...) and a `name` section, so stack traces name the
 functions, and a DWARF-aware debugger (Chrome DevTools with the C/C++ DWARF extension,
 lldb's wasm support) shows `.clvr` lines. (`-O1` rather than `-O0`: unoptimized wasm32
-code uses much more of the shadow stack, and deep recursion overflowed it.)
+code uses much more of the shadow stack, and deep recursion overflowed it.) Its frames are
+still larger than an optimized build's, so a module with recursive functions gets a shadow stack of
+at least 1 MiB instead of 64 KiB, and its memory starts that much larger. A recursion that is
+too deep for it traps, as without `-g`.
 
 ## JavaScript: `clever js -g`
 

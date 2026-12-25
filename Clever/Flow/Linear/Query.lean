@@ -1,6 +1,7 @@
 import Clever.Flow.Linear.Search
 import Clever.Flow.Linear.Invariant
 import Clever.Flow.Interp
+import Std.Data.TreeMap
 
 /-!
 # Clever.Flow.Linear.Query — the linear fact engine (SPEC-v2 §1.2–1.5)
@@ -32,6 +33,11 @@ facts are about atoms, and a write gives the local a new form (§1.2's versions)
   §1.5, kept only if initiation and consecution are proven (Houdini, at most 4 rounds).
 * A guard `ite c [trap] []` is removed when every path, with `c` added, is refuted by a
   checked certificate (§1.6).
+* Any other branch is *decided* when a condition value is refuted the same way: the source
+  tests a condition again that the facts at hand already settle (a loop condition that holds a
+  range for the prover, a clamp the inlined helper repeats). The walk only marks it
+  (`decidedMark`) and goes on in the arm that runs; the optimizer then puts that arm in the
+  branch's place (`takeDecided`).
 
 The walk over Flow's structure is tested, not proven (§1.11). Each fact rule is a lemma of
 `Linear/Lemmas.lean`; each refutation is checked by the proven `Cert.check`.
@@ -68,9 +74,35 @@ structure TermKey where
 /-- Is `l` the label of a measure probe (`Lower` names them `ghost$measure<k>`)? -/
 def isMeasureProbe (l : String) : Bool := (l.splitOn "ghost$measure").length > 1
 
+/-- A path of facts with a persistent atom → `(pos, fact)` index.
+`facts` is newest-first (`head` has position `len - 1`); each `byAtom[x]` list is strictly
+descending in `pos` (also newest-first), so branching copies in O(1) and slicing visits only
+facts mentioning reachable atoms within `scanFacts`. -/
+structure Path where
+  facts  : List LFact := []
+  len    : Nat := 0
+  byAtom : Std.TreeMap Nat (List (Nat × LFact)) := {}
+  deriving Inhabited
+
+namespace Path
+
+@[inline] def push (p : Path) (f : LFact) : Path :=
+  let pos := p.len
+  let byAtom := f.lin.terms.foldl (fun m (x, _) => m.insert x ((pos, f) :: m.getD x [])) p.byAtom
+  { facts := f :: p.facts, len := pos + 1, byAtom }
+
+/-- Prepend `fs` so `fs.head!` is the newest fact (same order as `fs ++ p.facts`). -/
+def prepend (p : Path) (fs : List LFact) : Path :=
+  if fs.isEmpty then p else fs.foldr (fun f acc => acc.push f) p
+
+def ofList (fs : List LFact) : Path :=
+  prepend {} fs
+
+end Path
+
 /-- A program point: a disjunction of paths (`[]`: unreachable) and the form of each local. -/
 structure S where
-  paths  : List (List LFact) := [[]]
+  paths  : List Path := [{}]
   cur    : Std.HashMap LocalId Lin := {}
   /-- Some join on the way here dropped facts (more than 8 paths). -/
   joined : Bool := false
@@ -90,6 +122,36 @@ inductive BoolDef where
   | or  (a b : Lin)
   deriving Repr, Inhabited
 
+/-- An atom in a `CandKey`, named so that a later walk of the same code gives it the same
+name although atoms are numbered anew. -/
+inductive KeyAtom where
+  /-- An atom by number (for one made before the outermost loop: walks keep those). -/
+  | atom (x : Nat)
+  /-- The value of slot `x` at the head of loop `l`. -/
+  | head (l : String) (x : LocalId)
+  /-- The `k`-th other atom of the fact. -/
+  | other (k : Nat)
+  deriving BEq, Hashable
+
+/-- A candidate invariant of a loop, across the walks of that loop (`Env.failedInv`). -/
+structure CandKey where
+  label : String
+  /-- The template: 0 for an entry fact (T1), else the slot and which bound of it (T2). -/
+  tag   : Nat
+  /-- The number of atoms at the loop, when `lin` names one that is only stable while that
+  is the same; else 0. -/
+  size  : Nat
+  terms : List (KeyAtom × Int)
+  const : Int
+  deriving BEq, Hashable
+
+/-- The block around a branch whose condition is known to be `truth`. No branch names it. -/
+def decidedMark (truth : Bool) : String := if truth then "decided$1" else "decided$0"
+
+def markDecided (known : Option Bool) (i : Inst) : List Inst := match known with
+  | some truth => [.block (decidedMark truth) [i]]
+  | none => [i]
+
 structure Env where
   widths  : Array Nat := #[]
   kinds   : Array AKind := #[]
@@ -107,6 +169,13 @@ structure Env where
   exits   : Std.HashMap String (List S) := {}
   queries : Nat := 0
   budgetHit : Bool := false
+  /-- Queries spent on branches: apart from `queries`, so that no check stays for them. -/
+  branchQueries : Nat := 0
+  /-- Conditions no fact decided. As for `failedInv`: a loop is walked again with fewer facts,
+  so they are not tried again. Kept when a walk is undone. -/
+  openConds : Std.HashSet LocalId := {}
+  /-- Branches decided (`decidedMark`). -/
+  decided : Nat := 0
   /-- Removed guards: site, reason, number of facts in the certificate. -/
   removed : Array (Nat × TrapReason × Nat) := #[]
   kept    : Std.HashMap Nat Kept := {}
@@ -115,13 +184,24 @@ structure Env where
   /-- Measure probes (SPEC-v2 §5.3), by block label: whether every query of the probe
   succeeded, and the largest certificate. -/
   probes  : Std.HashMap String (Bool × Nat) := {}
+  /-- The loop head atoms: atom ↦ (loop label, slot). -/
+  headAtoms : Std.HashMap Nat (String × LocalId) := {}
+  /-- Candidate invariants that failed in an earlier walk of their loop. A loop is walked
+  again only because an enclosing loop dropped candidates, so with fewer facts than before:
+  what failed then is not tried again (`loopStep`). Kept when a walk is undone. -/
+  failedInv : Std.HashSet CandKey := {}
   deriving Inhabited
 
 structure Ctx where
   locals : Std.HashMap LocalId Local
   checkElisions : Bool := false
   maxQueries : Nat := 2000
+  maxBranchQueries : Nat := 1000
   maxPaths : Nat := 8
+  /-- Paths kept after a decided branch, else only their common facts. An open branch nearly
+  always ends in a join that passes `maxPaths` and leaves one path; without this bound the paths
+  of a decided one stayed, and made every later query dearer (lz4 took 16% more instructions). -/
+  maxPathsDecided : Nat := 3
   sliceFacts : Nat := 96
   scanFacts : Nat := 1024
   /-- Inside a ghost block (a `requires` clause, SPEC-v2 §1.3): its guards passed in the
@@ -130,10 +210,15 @@ structure Ctx where
   /-- A Houdini round that will be repeated (§1.5): only the facts matter, so guards are
   passed without a query. -/
   dry : Bool := false
+  /-- Walk only the arm of a decided branch that runs (`runFunc`). -/
+  prune : Bool := true
   /-- Sites whose queries are traced into `Env.trace` (debugging). -/
   traceSites : List Nat := []
   /-- Inside the measure probe with this label (SPEC-v2 §5.3). -/
   probe : Option String := none
+  /-- Inside a loop: the number of atoms at the outermost one's head. Those below it keep
+  their numbers in every walk of its body. -/
+  loopBase : Option Nat := none
 
 abbrev WM := ReaderT Ctx (StateM Env)
 
@@ -153,10 +238,12 @@ def newAtom (w : Nat) (k : AKind) (ax : Nat → List LFact := fun _ => []) (tain
 
 def taintOf (l : Lin) : WM UInt8 := do
   let e ← get
-  pure (l.atoms.foldl (fun t x => t ||| (e.taints[x]?.getD 0)) 0)
+  pure (l.terms.foldl (fun t (x, _) => t ||| (e.taints[x]?.getD 0)) 0)
 
 /-- The atom for `op(args)` at width `w`: the same atom for the same operation on equal
-forms (hash-consing). -/
+forms (hash-consing). `op` must name everything the result depends on besides `w` and the
+forms: a conversion names its source width, since equal forms may come from operands of
+different widths. -/
 def termAtom (op : String) (w : Nat) (args : List Lin) (k : AKind)
     (ax : Nat → List LFact := fun _ => []) : WM Nat := do
   let key : TermKey := { op, w, args }
@@ -184,7 +271,13 @@ def opLinOr (s : S) (o : Operand) (w : Nat) : WM Lin := do
   | some l => pure l
   | none => pure (Lin.atom (← newAtom w .opaque))
 
-def maxOf (w : Nat) : Int := (2 ^ w : Nat) - 1
+/-- `2^w - 1`; literals for the widths of Flow, so that no bignum power is taken per call. -/
+def maxOf (w : Nat) : Int := match w with
+  | 64 => 18446744073709551615
+  | 1 => 1 | 8 => 255 | 16 => 65535 | 32 => 4294967295
+  | w => (2 ^ w : Nat) - 1
+
+#guard [1, 8, 16, 32, 64, 128, 7, 0].all fun w => maxOf w == ((2 ^ w : Nat) : Int) - 1
 
 def rangeAxioms (e : Env) (x : Nat) : List LFact :=
   [LFact.le (Lin.ofInt 0) (Lin.atom x), LFact.le (Lin.atom x) (Lin.ofInt (maxOf (e.widths[x]?.getD 64)))]
@@ -197,58 +290,132 @@ def bounds (e : Env) (l : Lin) : Int × Int :=
 
 /-! ## Queries -/
 
-/-- The facts of `path` connected to the atoms of `goal` (nearest first, at most `cap`,
-plus up to `cap` path definition axioms), the definition axioms of their atoms, and range
-axioms; and how many path facts it took. -/
-def slice (path : List LFact) (goal : List LFact) (cap : Nat) : WM (Array LFact × Nat) := do
-  let ctx ← read
-  let e ← get
-  let window := (path.take ctx.scanFacts).toArray
-  let mut atoms : Std.HashSet Nat := {}
-  let mut taken : Array Bool := Array.replicate window.size false
-  let mut chosen : Array LFact := #[]
-  -- the strongest bound seen for each linear part: a weaker copy adds nothing
-  let mut best : Std.HashMap (List (Nat × Int)) Int := {}
-  let mut axs : Array LFact := #[]
-  let mut pending : Array Nat := (goal.flatMap LFact.atoms).toArray
+/-- Incremental BFS state for `slice`, reused when raising `cap` from `sliceFacts / 3` to
+`sliceFacts / 2` and `sliceFacts`. -/
+private structure SliceState where
+  atoms      : Std.HashSet Nat := {}
+  /-- Atoms whose `axUsers` were not expanded yet because `axs.size ≥ cap` when added. -/
+  unexpUsers : Array Nat := #[]
+  taken      : Std.HashSet Nat := {}
+  chosen     : Array LFact := #[]
+  best       : Std.HashMap LinTerms Int := {}
+  axs        : Array LFact := #[]
+  pending    : Array Nat := #[]
+  /-- Candidate facts skipped only because `chosen` or `axs` hit `cap`. -/
+  deferred   : Array (Nat × LFact) := #[]
+  rounds     : Nat := 0
+
+/-- Advance an incremental slice up to `cap` facts using `p.byAtom` (nearest facts first). -/
+private def sliceExpand (e : Env) (p : Path) (scanFacts : Nat) (cap : Nat) (st0 : SliceState)
+    (resetRounds : Bool := false) : SliceState := Id.run do
+  let minPos := if p.len > scanFacts then p.len - scanFacts else 0
+  let mut atoms := st0.atoms
+  let mut unexpUsers := st0.unexpUsers
+  let mut taken := st0.taken
+  let mut chosen := st0.chosen
+  let mut best := st0.best
+  let mut axs := st0.axs
+  let mut pending := st0.pending
+  let mut deferred := st0.deferred
+  let mut rounds := if resetRounds then 0 else st0.rounds
+  if axs.size < cap && !unexpUsers.isEmpty then
+    for x in unexpUsers do
+      for u in e.axUsers.getD x [] do
+        unless atoms.contains u do pending := pending.push u
+    unexpUsers := #[]
   let mut changed := true
-  let mut rounds := 0
   while changed && rounds < 6 do
     changed := false
     rounds := rounds + 1
-    -- new atoms bring their definition axioms (and the atoms those mention)
+    let mut newAtoms : Array Nat := #[]
     while !pending.isEmpty do
       let x := pending.back!
       pending := pending.pop
       if atoms.contains x then continue
       atoms := atoms.insert x
+      newAtoms := newAtoms.push x
       for a in e.axioms[x]?.getD [] do
         axs := axs.push a
-        for y in a.atoms do
+        for (y, _) in a.lin.terms do
           unless atoms.contains y do pending := pending.push y
-      -- atoms defined from `x` (their axioms relate them to `x`)
       if axs.size < cap then
         for u in e.axUsers.getD x [] do
           unless atoms.contains u do pending := pending.push u
-    for h : i in [0:window.size] do
-      if chosen.size ≥ cap && axs.size ≥ cap then break
-      if taken[i]! then continue
-      let f := window[i]
-      if f.atoms.any atoms.contains then
-        let ax := e.axFacts.contains f
-        if (if ax then axs.size ≥ cap else chosen.size ≥ cap) then continue
-        taken := taken.set! i true
-        -- `lin ≤ 0`: a larger constant is a stronger fact
-        if let some k := best.get? f.lin.terms then
-          if k ≥ f.lin.const then continue
-        best := best.insert f.lin.terms f.lin.const
-        if ax then axs := axs.push f else chosen := chosen.push f
-        changed := true
-        for y in f.atoms do
-          unless atoms.contains y do pending := pending.push y
+      else if !(e.axUsers.getD x []).isEmpty then
+        unexpUsers := unexpUsers.push x
+    let mut cands : Array (Nat × LFact) := deferred
+    deferred := #[]
+    let mut seenPos : Std.HashSet Nat := {}
+    if !cands.isEmpty then
+      for (pos, _) in cands do
+        seenPos := seenPos.insert pos
+    for x in newAtoms do
+      for (pos, f) in p.byAtom.getD x [] do
+        if pos < minPos then break
+        if !taken.contains pos && !seenPos.contains pos then
+          seenPos := seenPos.insert pos
+          cands := cands.push (pos, f)
+    if cands.size > 1 then
+      cands := cands.qsort (fun a b => a.1 > b.1)
+    let mut stopIdx := cands.size
+    for h : i in [0:cands.size] do
+      if chosen.size ≥ cap && axs.size ≥ cap then
+        stopIdx := i
+        break
+      let (pos, f) := cands[i]
+      if taken.contains pos then continue
+      let ax := e.axFacts.contains f
+      if (if ax then axs.size ≥ cap else chosen.size ≥ cap) then
+        deferred := deferred.push (pos, f)
+        continue
+      taken := taken.insert pos
+      let tk := f.lin.termsKey
+      if let some k := best.get? tk then
+        if k ≥ f.lin.const then continue
+      best := best.insert tk f.lin.const
+      if ax then axs := axs.push f else chosen := chosen.push f
+      changed := true
+      for (y, _) in f.lin.terms do
+        unless atoms.contains y do pending := pending.push y
+    if stopIdx < cands.size then
+      for j in [stopIdx:cands.size] do
+        deferred := deferred.push cands[j]!
     if !pending.isEmpty then changed := true
-  let ranges := atoms.toList.flatMap (rangeAxioms e)
-  pure (goal.toArray ++ chosen ++ axs ++ ranges.toArray, chosen.size)
+  return { atoms, unexpUsers, taken, chosen, best, axs, pending, deferred, rounds }
+
+private def sliceInit (e : Env) (p : Path) (goal : List LFact) (scanFacts cap : Nat) : SliceState := Id.run do
+  let mut pending : Array Nat := #[]
+  for g in goal do
+    for (x, _) in g.lin.terms do
+      pending := pending.push x
+  sliceExpand e p scanFacts cap { pending }
+
+/-- Was nothing held back for the cap, neither facts nor axioms? A larger cap then gives the same
+slice. -/
+private def SliceState.whole (st : SliceState) : Bool := st.deferred.isEmpty && st.unexpUsers.isEmpty
+
+/-- The slice as a query's facts. Without `upper`, the atoms of 64 bits come without `x ≤ 2^64 - 1`:
+fewer facts refute less, and those rows are the only ones with constants past a machine word. -/
+private def SliceState.toFacts (e : Env) (goal : List LFact) (st : SliceState) (upper : Bool := true) :
+    Array LFact := Id.run do
+  let mut out : Array LFact := Array.mkEmpty (goal.length + st.chosen.size + st.axs.size + st.atoms.size * 2)
+  for g in goal do out := out.push g
+  for f in st.chosen do out := out.push f
+  for f in st.axs do out := out.push f
+  for x in st.atoms do
+    out := out.push (LFact.le (Lin.ofInt 0) (Lin.atom x))
+    let w := e.widths[x]?.getD 64
+    if upper || w < 64 then out := out.push (LFact.le (Lin.atom x) (Lin.ofInt (maxOf w)))
+  return out
+
+/-- The facts of `path` connected to the atoms of `goal` (nearest first, at most `cap`,
+plus up to `cap` path definition axioms), the definition axioms of their atoms, and range
+axioms; and how many path facts it took. -/
+def slice (path : Path) (goal : List LFact) (cap : Nat) : WM (Array LFact × Nat) := do
+  let ctx ← read
+  let e ← get
+  let st := sliceInit e path goal ctx.scanFacts cap
+  pure (st.toFacts e goal, st.chosen.size)
 
 /-- Is `hyps` (a slice) refuted? `some n`: by a checked certificate using `n` facts. -/
 def refuteSlice (hyps : Array LFact) : WM (Option Nat) := do
@@ -261,42 +428,53 @@ def refuteSlice (hyps : Array LFact) : WM (Option Nat) := do
     if budget then modify fun e => { e with budgetHit := true }
     pure none
 
+/-- The slice every query tries first. -/
+def tinySlice (ctx : Ctx) : Nat := ctx.sliceFacts / 12
+
+/-- Refute `goal` on path `p`; `st0` is its first slice (`tinySlice`). Most refutations need few
+facts, so that one is tried first, without the ranges that need big numbers. It only comes
+before the others and changes none of them: a slice depends on how it grew, and one grown from
+the tiny slice can miss a proof that these find. -/
+def refutePath (e : Env) (p : Path) (goal : List LFact) (st0 : SliceState) : WM (Option Nat) := do
+  let ctx ← read
+  if let some k ← refuteSlice (st0.toFacts e goal (upper := false)) then return some k
+  -- nothing held back (facts or axioms): a larger slice has the same facts
+  if st0.whole then return ← refuteSlice (st0.toFacts e goal)
+  -- a small slice (Fourier–Motzkin stays small), grown if it was cut off and did not suffice
+  let small := ctx.sliceFacts / 3
+  let mut st := sliceInit e p goal ctx.scanFacts small
+  if let some k ← refuteSlice (st.toFacts e goal) then return some k
+  if st.chosen.size < small then return none
+  for cap in [ctx.sliceFacts / 2, ctx.sliceFacts] do
+    st := sliceExpand e p ctx.scanFacts cap st (resetRounds := true)
+    if let some k ← refuteSlice (st.toFacts e goal) then return some k
+    if st.chosen.size < cap then return none
+  return none
+
 /-- One query (§1.4): is `goal` contradictory on every path of `s`? An exactness query
 (`exact`) whose slices hold no path fact is not run: the ranges were already tried, and it
 would only spend the budget. -/
 def query (s : S) (goal : List LFact) (exact : Bool := false) : WM (Option Nat) := do
   if s.paths.isEmpty then return some 0
   let ctx ← read
-  let small := ctx.sliceFacts / 3
-  let mut slices : Array (Array LFact × Nat × List LFact) := #[]
+  let e ← get
+  let mut slices : Array (SliceState × Path) := Array.mkEmpty s.paths.length
   let mut any := false
   for p in s.paths do
-    let (h, n) ← slice p goal small
-    slices := slices.push (h, n, p)
-    any := any || n > 0
+    let st := sliceInit e p goal ctx.scanFacts (tinySlice ctx)
+    slices := slices.push (st, p)
+    -- a slice cut off among the axioms may only not have got to a path fact yet
+    any := any || st.chosen.size > 0 || (exact && !st.whole &&
+      (sliceInit e p goal ctx.scanFacts (ctx.sliceFacts / 3)).chosen.size > 0)
   if exact && !any then return none
-  let e ← get
   if e.queries ≥ ctx.maxQueries then
     set { e with budgetHit := true }
     return none
   set { e with queries := e.queries + 1 }
   let mut n := 0
-  for (h, used, p) in slices do
-    -- a small slice first (fast, and Fourier–Motzkin stays small); the full one if the
-    -- small one was cut off and did not suffice
-    match ← refuteSlice h with
-    | some k => n := max n k
-    | none =>
-      if used < small then return none
-      let mut done := false
-      for cap in [ctx.sliceFacts / 2, ctx.sliceFacts] do
-        let (h', used') ← slice p goal cap
-        if let some k ← refuteSlice h' then
-          n := max n k
-          done := true
-          break
-        if used' < cap then break
-      unless done do return none
+  for (st0, p) in slices do
+    let some k ← refutePath e p goal st0 | return none
+    n := max n k
   pure (some n)
 
 def implies (s : S) (f : LFact) (exact : Bool := false) : WM Bool := do
@@ -331,24 +509,45 @@ def condFacts (s : S) (c : Operand) (truth : Bool) : WM (Option (List LFact)) :=
       else pure none
 
 def addFacts (s : S) (fs : List LFact) : S :=
-  if fs.isEmpty then s else { s with paths := s.paths.map (fs ++ ·) }
+  if fs.isEmpty then s else { s with paths := s.paths.map (·.prepend fs) }
 
 /-- `x = l` as two facts. -/
 def eqFacts (x : Lin) (l : Lin) : List LFact := [LFact.le x l, LFact.le l x]
 
 /-! ## Joins -/
 
+/-- Is `f` a fact of `p`? -/
+def Path.has (p : Path) (f : LFact) : Bool := match f.lin.terms with
+  | (x, _) :: _ => (p.byAtom.getD x []).any (·.2 == f)
+  | [] => p.facts.contains f
+
+/-- The facts of `fs` (with their positions, newest first) that `q` has too. Paths that meet
+again were one path up to where they split, so most facts sit at the same position of both:
+`qs`, the facts of `q` from position `n - 1` down, is walked along. -/
+def Path.keep (q : Path) (fs : List (Nat × LFact)) : List (Nat × LFact) := Id.run do
+  let mut qs := q.facts
+  let mut n := q.len
+  let mut out : Array (Nat × LFact) := #[]
+  for (pos, f) in fs do
+    if n > pos + 1 then
+      qs := qs.drop (n - (pos + 1))
+      n := pos + 1
+    let here := n == pos + 1 && (match qs with | g :: _ => g == f | [] => false)
+    if here || q.has f then out := out.push (pos, f)
+  return out.toList
+
 /-- The facts common to all paths. -/
-def common (paths : List (List LFact)) : List LFact :=
+def common (paths : List Path) : List LFact :=
   match paths with
   | [] => []
+  | [p] => p.facts
   | p :: rest =>
-    let sets : List (Std.HashSet LFact) := rest.map fun q => q.foldl (·.insert ·) {}
-    p.filter fun f => sets.all (·.contains f)
+    let all := (p.facts.foldl (fun (out, n) f => (out.push (n - 1, f), n - 1)) ((#[] : Array (Nat × LFact)), p.len)).1
+    (rest.foldl (fun fs q => q.keep fs) all.toList).map (·.2)
 
 def weaken (s : S) (maxPaths : Nat) : S :=
   if s.paths.length ≤ maxPaths then s
-  else { s with paths := [common s.paths], joined := true }
+  else { s with paths := [Path.ofList (common s.paths)], joined := true }
 
 /-- Join states at a control-flow merge; `slots` are the locals that may differ. -/
 def join (states : List S) (slots : List LocalId) : WM S := do
@@ -358,7 +557,7 @@ def join (states : List S) (slots : List LocalId) : WM S := do
   | [x] => pure x
   | first :: _ =>
     let mut cur := first.cur
-    let mut per : List (List (List LFact)) := live.map (·.paths)
+    let mut per : List (List Path) := live.map (·.paths)
     for x in slots.eraseDups do
       let vals := live.map (·.cur.get? x)
       let same := match vals with
@@ -374,7 +573,9 @@ def join (states : List S) (slots : List LocalId) : WM S := do
         | none => pure t) (0 : UInt8)
       let φ ← newAtom w .phi (taint := t)
       per := (per.zip vals).map fun (ps, v?) => match v? with
-        | some v => ps.map (eqFacts (Lin.atom φ) v ++ ·)
+        | some v =>
+          let eqs := eqFacts (Lin.atom φ) v
+          ps.map (·.prepend eqs)
         | none => ps
       cur := cur.insert x (Lin.atom φ)
     let maxP := (← read).maxPaths
@@ -385,10 +586,28 @@ def join (states : List S) (slots : List LocalId) : WM S := do
         -- if some arms are small (e.g. a long `&&`/`||` chain where one arm has 1 path
         -- and the other collects short-circuit exits), collapse only multi-path arms first:
         -- every path in such an arm shares its phi assignment, so `common` preserves it
-        let per' := per.map fun ps => if ps.length > 1 then [common ps] else ps
+        let per' := per.map fun ps => if ps.length > 1 then [Path.ofList (common ps)] else ps
         let flat := per'.flatten
-        if flat.length ≤ maxP then (flat, true) else ([common flat], true)
+        if flat.length ≤ maxP then (flat, true) else ([Path.ofList (common flat)], true)
     pure { paths, cur, joined := collapsed || live.any (·.joined) }
+
+/-- Give each of `slots` that holds a compound form an atom of its own, equal to it, as a join
+would: a loop's entry facts (§1.5, T1) are about the atoms its slots hold. -/
+def nameSlots (s : S) (slots : List LocalId) : WM S := do
+  let mut s := s
+  for x in slots.eraseDups do
+    let some v := s.cur.get? x | continue
+    if v.isAtom?.isSome then continue
+    let some w ← widthOf x | continue
+    let φ ← newAtom w .phi (taint := ← taintOf v)
+    let eqs := eqFacts (Lin.atom φ) v
+    s := { s with paths := s.paths.map (·.prepend eqs), cur := s.cur.insert x (Lin.atom φ) }
+  pure s
+
+/-- Does `xs` end by leaving (a branch, a return, a trap)? -/
+def leaves (xs : List Inst) : Bool := match xs.getLast? with
+  | some (.br _) | some (.ret _) | some (.trap ..) => true
+  | _ => false
 
 /-! ## The walk -/
 
@@ -448,22 +667,28 @@ def carryDef (s : S) (sd cd : LocalId) (co w : Nat) (ops : List (Lin × Nat))
 
 /-- Bounds of a form on one path: atom ranges, tightened by the path's single-atom facts
 (`c·x + k ≤ 0`) among its nearest `scanFacts`. -/
-def pathBounds (e : Env) (p : List LFact) (l : Lin) : Int × Int := Id.run do
-  let mut b : Std.HashMap Nat (Int × Int) := {}
-  for x in l.atoms do b := b.insert x (0, maxOf (e.widths[x]?.getD 64))
-  for f in p.take 1024 do
-    match f.lin.terms with
-    | [(x, c)] =>
-      if let some (lo, hi) := b.get? x then
+def pathBounds (e : Env) (p : Path) (l : Lin) : Int × Int := Id.run do
+  let minPos := if p.len > 1024 then p.len - 1024 else 0
+  let mut lo := l.const
+  let mut hi := l.const
+  for (x, lc) in l.terms do
+    let mut xlo : Int := 0
+    let mut xhi : Int := maxOf (e.widths[x]?.getD 64)
+    for (pos, f) in p.byAtom.getD x [] do
+      if pos < minPos then break
+      match f.lin.terms with
+      | [(_, c)] =>
         let k := f.lin.const
-        -- c·x ≤ -k
-        if c > 0 then b := b.insert x (lo, min hi ((-k) / c))
-        -- c < 0: (-c)·x ≥ k, so x ≥ ⌈k / -c⌉
-        else if c < 0 then b := b.insert x (max lo (-((-k) / (-c))), hi)
-    | _ => pure ()
-  return l.terms.foldl (fun (lo, hi) (x, c) =>
-    let (xl, xh) := b.getD x (0, 0)
-    if c > 0 then (lo + c * xl, hi + c * xh) else (lo + c * xh, hi + c * xl)) (l.const, l.const)
+        if c > 0 then xhi := min xhi ((-k) / c)
+        else if c < 0 then xlo := max xlo (-((-k) / (-c)))
+      | _ => pure ()
+    if lc > 0 then
+      lo := lo + lc * xlo
+      hi := hi + lc * xhi
+    else
+      lo := lo + lc * xhi
+      hi := hi + lc * xlo
+  return (lo, hi)
 
 /-- `d := op_w a b` for a non-comparison. -/
 def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := do
@@ -509,8 +734,8 @@ def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := 
         let paths := s.paths.map fun p =>
           let (lo, hi) := pathBounds e p lb
           if lo ≥ 0 && hi < wb && k * pow hi.toNat ≤ m then
-            LFact.le ld (Lin.ofInt (k * pow hi.toNat)) ::
-              LFact.le (Lin.ofInt (k * pow lo.toNat)) ld :: p
+            p.prepend [LFact.le ld (Lin.ofInt (k * pow hi.toNat)),
+              LFact.le (Lin.ofInt (k * pow lo.toNat)) ld]
           else p
         pure { s with paths }
       | _, _ => pure s
@@ -566,19 +791,27 @@ def binDef (s : S) (d : LocalId) (op : BinOp) (w : W) (a b : Operand) : WM S := 
     | none, none => setTerm s d "mulhi" wb [la, lb] .nonlinear
   | _ => setTerm s d (op.mnemonic) wb [la, lb] .opaque
 
-/-- Does path `p` directly record `x ≤ 0` (`x = 0` for unsigned `x`)? -/
-def pathHasZero (p : List LFact) (x : Nat) : Bool :=
+/-- Does list `p` directly record `x ≤ 0` (`x = 0` for unsigned `x`)? -/
+def listHasZero (p : List LFact) (x : Nat) : Bool :=
   p.any fun f => f.lin.terms == [(x, 1)] && f.lin.const ≥ 0
 
-/-- Does path `p` directly record `x ≥ 1` (`1 - x ≤ 0`)? -/
-def pathHasOne (p : List LFact) (x : Nat) : Bool :=
+/-- Does list `p` directly record `x ≥ 1` (`1 - x ≤ 0`)? -/
+def listHasOne (p : List LFact) (x : Nat) : Bool :=
   p.any fun f => f.lin.terms == [(x, -1)] && f.lin.const ≥ 1
 
+/-- Does path `p` directly record `x ≤ 0` (`x = 0` for unsigned `x`)? -/
+def pathHasZero (p : Path) (x : Nat) : Bool :=
+  (p.byAtom.getD x []).any fun (_, f) => f.lin.terms == [(x, 1)] && f.lin.const ≥ 0
+
+/-- Does path `p` directly record `x ≥ 1` (`1 - x ≤ 0`)? -/
+def pathHasOne (p : Path) (x : Nat) : Bool :=
+  (p.byAtom.getD x []).any fun (_, f) => f.lin.terms == [(x, -1)] && f.lin.const ≥ 1
+
 /-- Atoms `y` known equal to `x` via `eqFacts (Lin.atom x) (Lin.atom y)` on path `p`. -/
-def pathEqAtoms (p : List LFact) (x : Nat) : List Nat := Id.run do
+def pathEqAtoms (p : Path) (x : Nat) : List Nat := Id.run do
   let mut leOut : Std.HashSet Nat := {}
   let mut geOut : Std.HashSet Nat := {}
-  for f in p do
+  for (_, f) in p.byAtom.getD x [] do
     if f.lin.const != 0 then continue
     match f.lin.terms with
     | [(a, c1), (b, c2)] =>
@@ -598,7 +831,7 @@ def pathEqAtoms (p : List LFact) (x : Nat) : List Nat := Id.run do
 - when `dropDead` is true, immediately contradictory branches are dropped (`[]`);
 - when `dropDead` is false (used by `queryCond` so `Cert.check` certifies every branch),
   contradictions emit the clashing linear fact (`ok = true`). -/
-partial def expandBoolPath (e : Env) (p : List LFact) (l : Lin) (truth : Bool)
+partial def expandBoolPath (e : Env) (p : Path) (l : Lin) (truth : Bool)
     (splitBudget : Nat) (dropDead : Bool)
     (seen : Std.HashSet (Nat × Bool) := {}) (acc : List LFact := []) (ok : Bool := false)
     (fuel : Nat := 32) : List (List LFact × Bool) := Id.run do
@@ -617,8 +850,8 @@ partial def expandBoolPath (e : Env) (p : List LFact) (l : Lin) (truth : Bool)
     let bf : LFact := if truth then LFact.le (Lin.ofInt 1) l else LFact.le l (Lin.ofInt 0)
     let isBool := e.widths[x]? == some 1
     let contra :=
-      if truth then pathHasZero p x || pathHasZero acc x
-      else pathHasOne p x || pathHasOne acc x
+      if truth then pathHasZero p x || listHasZero acc x
+      else pathHasOne p x || listHasOne acc x
     if contra then
       return if dropDead then [] else [(bf :: acc, true)]
     let mut acc := acc
@@ -660,10 +893,11 @@ partial def expandBoolPath (e : Env) (p : List LFact) (l : Lin) (truth : Bool)
         if let some eb := checkSide b a then extraBools := eb :: extraBools
     if isBool then
       let isPlainLeaf := (e.cmpOf.contains x) && !(e.boolDef.contains x)
+      let xFacts := p.byAtom.getD x []
       if !isPlainLeaf then
-        acc := if acc.contains bf || p.contains bf then acc else bf :: acc
+        acc := if acc.contains bf || xFacts.any (fun (_, f) => f == bf) then acc else bf :: acc
         if !e.cmpOf.contains x then ok := true
-      else if !ok && p.any (fun f => f.atoms.contains x) then
+      else if !ok && !xFacts.isEmpty then
         acc := bf :: acc
         ok := true
     if isBool then
@@ -709,11 +943,11 @@ def knowCond (s : S) (c : Operand) (truth : Bool) : WM S := do
     let e ← get
     let maxP := (← read).maxPaths
     let allowSplit := if s.paths.length < maxP then maxP - s.paths.length else 0
-    let mut out : List (List LFact) := []
+    let mut out : List Path := []
     for p in s.paths do
       let bs := expandBoolPath e p l truth allowSplit (dropDead := true)
       for (added, _) in bs do
-        out := (added ++ p) :: out
+        out := (p.prepend added) :: out
     let paths := out.reverse
     if paths.length ≤ maxP then pure { s with paths }
     else pure (weaken { s with paths } maxP)
@@ -726,14 +960,14 @@ def queryCond (s : S) (c : Operand) (truth : Bool) (traceSite : Option Nat := no
   if s.paths.isEmpty then return some 0
   let e ← get
   let ctx ← read
-  let goalsPerPath : Option (Array (List LFact × List LFact)) := Id.run do
+  let goalsPerPath : Option (Array (List LFact × Path)) := Id.run do
     match c with
     | .imm _ n =>
       if (n != 0) == truth then return none
       else return some (s.paths.toArray.map fun p => ([⟨Lin.ofInt 1⟩], p))
     | .local _ =>
       let some l := opLin s c | return none
-      let mut out : Array (List LFact × List LFact) := #[]
+      let mut out : Array (List LFact × Path) := #[]
       for p in s.paths do
         let bs := expandBoolPath e p l truth ctx.maxPaths (dropDead := false)
         if bs.isEmpty then continue
@@ -751,31 +985,56 @@ def queryCond (s : S) (c : Operand) (truth : Bool) (traceSite : Option Nat := no
         | none => s!"?{x}"
       for (g, p) in pairs do
         let (h, n) ← slice p g ctx.sliceFacts
-        let msg := s!"site {k}: path with {p.length} facts, slice {n}:\n" ++
+        let msg := s!"site {k}: path with {p.len} facts, slice {n}:\n" ++
           "\n".intercalate (h.toList.map fun f => "  " ++ f.lin.toString nm ++ " <= 0")
         modify fun e => { e with trace := e.trace.push msg }
   if e.queries ≥ ctx.maxQueries then
     modify fun e => { e with budgetHit := true }
     return none
   modify fun e => { e with queries := e.queries + 1 }
-  let small := ctx.sliceFacts / 3
   let mut n := 0
   for (g, p) in pairs do
-    let (h, used) ← slice p g small
-    match ← refuteSlice h with
-    | some k => n := max n k
-    | none =>
-      if used < small then return none
-      let mut done := false
-      for cap in [ctx.sliceFacts / 2, ctx.sliceFacts] do
-        let (h', used') ← slice p g cap
-        if let some k ← refuteSlice h' then
-          n := max n k
-          done := true
-          break
-        if used' < cap then break
-      unless done do return none
+    let some k ← refutePath e p g (sliceInit e p g ctx.scanFacts (tinySlice ctx)) | return none
+    n := max n k
   pure (some n)
+
+/-- Is `c == truth` refuted on every path? As `queryCond`, for a branch: most are not decided,
+so it stops at the first path that does not refute it, and looks at each once, at a small slice,
+with few rows. A path that knows nothing about the condition's atoms decides nothing (the
+folder has tried the ranges alone). -/
+def branchRefuted (s : S) (l : Lin) (truth : Bool) : WM Bool := do
+  let e ← get
+  let ctx ← read
+  for p in s.paths do
+    for (g, ok) in expandBoolPath e p l truth ctx.maxPaths (dropDead := false) do
+      if !ok || g.isEmpty then return false
+      let st := sliceInit e p g ctx.scanFacts (ctx.sliceFacts / 4)
+      if st.chosen.isEmpty && !g.any (fun f => f.lin.terms.isEmpty) then return false
+      match refuteQuick (st.toFacts e g (upper := false)) with
+      | .ok true => pure ()
+      | .ok false => return false
+      | .error msg =>
+        modify fun e => { e with errors := e.errors.push msg }
+        return false
+  return true
+
+/-- The value branch condition `c` has on every path of `s`, if a checked certificate refutes
+the other one. -/
+def decided? (c : Operand) (s : S) : WM (Option Bool) := do
+  let ctx ← read
+  if ctx.dry || ctx.ghost || s.paths.isEmpty then return none
+  let .local x := c | return none
+  if (← get).openConds.contains x then return none
+  let some l := opLin s c | return none
+  if l.isAtom?.isNone then return none
+  if (← get).branchQueries ≥ ctx.maxBranchQueries then return none
+  modify fun e => { e with branchQueries := e.branchQueries + 1 }
+  for truth in [false, true] do
+    if ← branchRefuted s l (!truth) then
+      modify fun e => { e with decided := e.decided + 1 }
+      return some truth
+  modify fun e => { e with openConds := e.openConds.insert x }
+  return none
 
 def passGuard (s : S) (c : Operand) (trapWhen : Bool) : WM S := knowCond s c (!trapWhen)
 
@@ -857,11 +1116,13 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
   | .zext d fw _ a => pure ([i], ← define s d (← opLinOr s a fw.bits) fw.bits)
   | .sext d fw tw a =>
     let la ← opLinOr s a fw.bits
-    pure ([i], ← setTerm s d "sext" tw.bits [la] .opaque)
+    -- the source width is part of the operation: `sext 8→32 x` and `sext 16→32 (zext 8→16 x)`
+    -- have the same operand form (`zext` is transparent) and differ for `x ≥ 0x80`
+    pure ([i], ← setTerm s d s!"sext{fw.bits}" tw.bits [la] .opaque)
   | .trunc d fw tw a =>
     let la ← opLinOr s a fw.bits
     if ← provedLe s la (maxOf tw.bits) then pure ([i], ← define s d la tw.bits)
-    else pure ([i], ← setTerm s d "trunc" tw.bits [la] .wrap)
+    else pure ([i], ← setTerm s d s!"trunc{fw.bits}" tw.bits [la] .wrap)
   | .mov d a =>
     match ← widthOf d with
     | some w => pure ([i], { s with cur := s.cur.insert d (← opLinOr s a w) })
@@ -922,6 +1183,17 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
   | .ite c [.trap r k] [] => guard i c true r k s
   | .ite c [] [.trap r k] => guard i c false r k s
   | .ite c t e =>
+    let known ← decided? c s
+    if let (some truth, true) := (known, (← read).prune) then
+      let (arm, dead) := if truth then (t, e) else (e, t)
+      let (a, sa) ← walk arm (← knowCond s c truth)
+      -- the state after it is the one the branch would leave if it were open, less the dead
+      -- arm: with no slot written, the state before it already holds after it, and a slot an
+      -- arm wrote holds an atom
+      let ws ← (writesOf t ++ writesOf e).filterM isSlot
+      let s' ← if ws.isEmpty && !sa.paths.isEmpty && !leaves dead then pure s else
+        nameSlots (weaken sa (← read).maxPathsDecided) ws
+      return (markDecided known (if truth then .ite c a e else .ite c t a), s')
     let st0 ← knowCond s c true
     let se0 ← knowCond s c false
     let (t', st) ← walk t st0
@@ -929,7 +1201,40 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
     let ws ← (writesOf t ++ writesOf e).filterM isSlot
     let s' ← if ws.isEmpty && !st.paths.isEmpty && !se.paths.isEmpty then pure s
       else join [st, se] ws
-    pure ([.ite c t' e'], s')
+    pure (markDecided known (.ite c t' e'), s')
+  | .switch c w as d =>
+    -- an arm knows its scrutinee is one of its keys (`c = k`, or between the least and the
+    -- greatest of several); the default that it is none of them, kept as the interval of
+    -- the width shrunk past the keys at either end (`switchDefaultRange`). Every arm that
+    -- falls through joins after the switch.
+    let mut arms : Array (List Nat × List Inst) := #[]
+    let mut outs : Array S := #[]
+    for (ks, b) in as do
+      let s0 := match ks.min?, ks.max?, opLin s c with
+        | some lo, some hi, some l =>
+          if lo == hi then addFacts s (eqFacts l (Lin.ofInt lo))
+          else addFacts s [LFact.le (Lin.ofInt lo) l, LFact.le l (Lin.ofInt hi)]
+        | _, _, _ => s
+      -- an arm no key reaches (none, or every key outside the width) is never run
+      let s0 := if ks.all (· ≥ 2 ^ w.bits) then { s0 with paths := [] } else s0
+      let (b', sb) ← walk b s0
+      arms := arms.push (ks, b'); outs := outs.push sb
+    let sd0 := match opLin s c, switchDefaultRange (as.flatMap (·.1)) 0 (2 ^ w.bits - 1) with
+      | some l, some (lo, hi) =>
+        addFacts s ((if lo > 0 then [LFact.le (Lin.ofInt lo) l] else []) ++
+          (if hi < 2 ^ w.bits - 1 then [LFact.le l (Lin.ofInt hi)] else []))
+      | _, none => { s with paths := [] }
+      | none, _ => s
+    let (d', sd) ← walk d sd0
+    let ws ← (writesOf [i]).filterM isSlot
+    -- as for `ite`: with no slot written, the state before the switch already holds after
+    -- it (the arms only add facts). Joining N + 1 arms would multiply its paths past
+    -- `maxPaths` and collapse them to their common facts, losing its disjunctions. One arm
+    -- left falling through keeps its own facts (a guard: `switch .. default: trap`).
+    let live := (outs.toList ++ [sd]).filter (!·.paths.isEmpty)
+    let s' ← if ws.isEmpty && live.length ≥ 2 then pure s
+      else join (outs.toList ++ [sd]) ws
+    pure ([.switch c w arms.toList d'], s')
   | .block l b =>
     if isMeasureProbe l then
       -- SPEC-v2 §5.3: the probe's own facts (its ghost guards, its condition) are about the
@@ -943,17 +1248,26 @@ partial def step (i : Inst) (s : S) : WM (List Inst × S) := do
     let ex := ((← get).exits.get? l).getD []
     modify fun e => { e with exits := e.exits.erase l }
     let ws ← (writesOf b).filterM isSlot
-    let s' ← if ex.isEmpty then pure se else join (se :: ex) ws
+    let s' ← if ex.isEmpty then pure se
+      else if !se.paths.isEmpty && ex.all (·.paths.isEmpty) then nameSlots se ws
+      else join (se :: ex) ws
     pure ([.block l b'], s')
   | .loop l b => loopStep l b s
   | .br l =>
     modify fun e => { e with exits := e.exits.insert l (s :: (e.exits.get? l).getD []) }
     pure ([i], { s with paths := [] })
   | .brIf c l =>
+    let known ← decided? c s
+    if let (some truth, true) := (known, (← read).prune) then
+      let s ← knowCond s c truth
+      if truth then return (markDecided known i, (← step (.br l) s).2)
+      -- an exit all the same, a dead one: the block's end is a join (`nameSlots`)
+      modify fun e => { e with exits := e.exits.insert l ({ s with paths := [] } :: (e.exits.get? l).getD []) }
+      return (markDecided known i, s)
     let taken ← knowCond s c true
     modify fun e => { e with exits := e.exits.insert l (taken :: (e.exits.get? l).getD []) }
     let fall ← knowCond s c false
-    pure ([i], fall)
+    pure (markDecided known i, fall)
   | .ret _ | .trap .. => pure ([i], { s with paths := [] })
   | _ =>
     -- anything else that writes a local (a construct added later) gives it a fresh atom
@@ -980,7 +1294,10 @@ partial def guard (i : Inst) (c : Operand) (trapWhen : Bool) (r : TrapReason) (k
     modify fun e => { e with kept := e.kept.insert k kp }
     pure ([i], ← passGuard s c trapWhen)
 
-/-- A loop (§1.5): head atoms, candidate invariants, Houdini. -/
+/-- A loop (§1.5): head atoms, candidate invariants, Houdini. Every walk of the body walks the
+loops inside it, so trying the candidates of an inner loop again on each walk of an outer one
+would cost a factor per nesting level: `Env.failedInv` remembers those that failed, and an
+inner loop settles on its second walk at once. -/
 partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) := do
   -- (`eraseDups` keeps first occurrences, as this does, but is quadratic in the writes)
   let ws := ((← (writesOf b).filterM isSlot).foldl (fun (seen, out) x =>
@@ -994,19 +1311,21 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
       | some v => taintOf v
       | none => pure 0
     let h ← newAtom w .head (taint := t)
+    modify fun e => { e with headAtoms := e.headAtoms.insert h (l, x) }
     heads := heads ++ [(x, h)]
     curH := curH.insert x (Lin.atom h)
   let entryOf (x : LocalId) : Option Lin := s.cur.get? x
   let headOf (x : LocalId) : Option Nat := (heads.find? (·.1 == x)).map (·.2)
+  -- the candidates, each with its template (`CandKey.tag`)
+  let mut cands : List (Nat × LFact) := []
   -- T1: entry facts about the entry atom of a written slot, restated at the head
-  let mut cands : List LFact := []
   let entryAtoms : List (Nat × Nat) := heads.filterMap fun (x, h) =>
     (entryOf x).bind fun e => e.isAtom?.map (·, h)
   if !entryAtoms.isEmpty then
     let com := common s.paths
     let t1 := com.filter fun f => f.atoms.any fun a => entryAtoms.any (·.1 == a)
     cands := cands ++ (t1.take 16).map fun f =>
-      f.subst fun a => (entryAtoms.find? (·.1 == a)).map fun (_, h) => Lin.atom h
+      (0, f.subst fun a => (entryAtoms.find? (·.1 == a)).map fun (_, h) => Lin.atom h)
   -- T2: counters
   let nested := writesInLoops b
   let defs := addDefs b
@@ -1016,58 +1335,95 @@ partial def loopStep (l : String) (b : List Inst) (s : S) : WM (List Inst × S) 
     let some ex := entryOf x | continue
     let some k := incrStep? defs x b | continue
     let hx := Lin.atom h
-    cands := cands ++ [LFact.le ex hx]
+    let tag (j : Nat) : Nat := 4 * x + j + 1
+    cands := cands ++ [(tag 0, LFact.le ex hx)]
     if let some (i, hiOp) := counter then
       if i == x then
         -- the counter does not pass its bound
         if let some hl := opLin s hiOp then
-          if !(hl.atoms.any fun a => heads.any (·.2 == a)) then cands := cands ++ [LFact.le hx hl]
+          if !(hl.atoms.any fun a => heads.any (·.2 == a)) then
+            cands := cands ++ [(tag 1, LFact.le hx hl)]
       else if let (some hi, some ei) := (headOf i, entryOf i) then
         let some (lo, hiN) := incrCount defs x k b | continue
         let steps := (Lin.atom hi - ei).scale k
-        if hiN ≤ 1 then cands := cands ++ [LFact.le hx (ex + steps)]
+        if hiN ≤ 1 then cands := cands ++ [(tag 2, LFact.le hx (ex + steps))]
         -- at most `hiN` increments a pass (a body that handles several elements a pass, each
         -- bumping the counter at most once): `x ≤ entry + hiN k (i - entry_i)`
-        else if hiN ≤ 8 then cands := cands ++ [LFact.le hx (ex + steps.scale hiN)]
-        if lo ≥ 1 then cands := cands ++ [LFact.le (ex + steps) hx]
+        else if hiN ≤ 8 then cands := cands ++ [(tag 2, LFact.le hx (ex + steps.scale hiN))]
+        if lo ≥ 1 then cands := cands ++ [(tag 3, LFact.le (ex + steps) hx)]
+  cands := (cands.foldl (fun (acc, seen) (c : Nat × LFact) =>
+    if seen.contains c.2 then (acc, seen) else (acc.push c, seen.insert c.2))
+    ((#[] : Array (Nat × LFact)), ({} : Std.HashSet LFact))).1.toList
+  -- what the candidate is called in every walk of this loop
+  let env ← get
+  let base := (← read).loopBase.getD env.widths.size
+  let keyOf (c : Nat × LFact) : CandKey := Id.run do
+    let mut others : List Nat := []
+    let mut terms : List (KeyAtom × Int) := []
+    for (a, k) in c.2.lin.terms do
+      let ka ← match env.headAtoms.get? a with
+        | some (l, x) => pure (KeyAtom.head l x)
+        | none =>
+          if a < base then pure (.atom a)
+          else do
+            others := others ++ [a]
+            -- a counter template has one candidate per slot, whatever its atoms are called; an
+            -- entry fact is told apart by them
+            pure (if c.1 == 0 then .atom a else .other (others.length - 1))
+      terms := (ka, k) :: terms
+    return { label := l, tag := c.1, terms, const := c.2.lin.const,
+             size := if c.1 == 0 && !others.isEmpty then env.widths.size else 0 }
+  cands := cands.filter fun c => !env.failedInv.contains (keyOf c)
+  let forgetCands (cs : List (Nat × LFact)) : WM Unit :=
+    modify fun e => { e with failedInv := cs.foldl (fun m c => m.insert (keyOf c)) e.failedInv }
   -- initiation
   let σe : Nat → Option Lin := fun a => (heads.find? (·.2 == a)).bind fun (x, _) => entryOf x
-  cands ← cands.eraseDups.filterM fun f => implies s (f.subst σe)
+  let mut kept : Array (Nat × LFact) := #[]
+  for c in cands do
+    if ← implies s (c.2.subst σe) then kept := kept.push c else forgetCands [c]
+  cands := kept.toList
   -- Houdini. The first round is a real walk; if a candidate fails, later rounds are dry
   -- (guards passed without queries) and the stable set gets one more, real, walk.
   let mut round := 0
   let snapshot ← get
+  -- the state before the loop again, but for the queries spent and the failures learnt
+  let undo : WM Unit := modify fun e =>
+    { snapshot with queries := e.queries, branchQueries := e.branchQueries, openConds := e.openConds
+                    failedInv := e.failedInv }
   let outerDry := (← read).dry
+  let inLoop (dry : Bool) (c : Ctx) : Ctx := { c with dry, loopBase := some base }
   repeat
-    let sH : S := { s with cur := curH, paths := s.paths.map (cands ++ ·) }
+    let facts := cands.map (·.2)
+    let sH : S := { s with cur := curH, paths := s.paths.map (·.prepend facts) }
     modify fun e => { e with exits := e.exits.erase l }
     let dry := outerDry || round > 0
-    let (b', sEnd) ← withReader (fun c => { c with dry }) (walk b sH)
+    let (b', sEnd) ← withReader (inLoop dry) (walk b sH)
     let backs := ((← get).exits.get? l).getD []
     modify fun e => { e with exits := e.exits.erase l }
-    let mut failed : List LFact := []
-    for f in cands do
+    let mut failed : List (Nat × LFact) := []
+    for c in cands do
       for be in backs do
         let σ : Nat → Option Lin := fun a =>
           (heads.find? (·.2 == a)).bind fun (x, _) => be.cur.get? x
-        unless ← implies be (f.subst σ) do
-          failed := f :: failed
+        unless ← implies be (c.2.subst σ) do
+          failed := c :: failed
           break
     if failed.isEmpty then
       if dry == outerDry then
         return ([.loop l b'], sEnd)
       -- the candidates are stable: the real walk, from the state before the loop
-      let q := (← get).queries
-      set { snapshot with queries := q }
+      undo
       modify fun e => { e with exits := e.exits.erase l }
-      let (b', sEnd) ← walk b { s with cur := curH, paths := s.paths.map (cands ++ ·) }
+      let (b', sEnd) ← withReader (inLoop outerDry) (walk b sH)
       modify fun e => { e with exits := e.exits.erase l }
       return ([.loop l b'], sEnd)
     round := round + 1
     -- start over from the state before the loop (log, exits, kept reasons)
-    let q := (← get).queries
-    set { snapshot with queries := q }
-    cands := if round ≥ 4 then [] else cands.filter (!failed.contains ·)
+    undo
+    -- at the last round every candidate is given up
+    let lost := if round ≥ 4 then cands else failed
+    forgetCands lost
+    cands := cands.filter (!lost.contains ·)
   return ([.loop l b], s)
 
 end
@@ -1098,6 +1454,14 @@ partial def dropMeasure (ce : Bool) (xs : List Inst) : List Inst × List Nat := 
       let (e', ke) := dropMeasure ce e
       ks := ks ++ kt ++ ke
       out := out.push (.ite c t' e')
+    | .switch c w as d =>
+      let mut as' := #[]
+      for (kk, b) in as do
+        let (b', kb) := dropMeasure ce b
+        ks := ks ++ kb; as' := as'.push (kk, b')
+      let (d', kd) := dropMeasure ce d
+      ks := ks ++ kd
+      out := out.push (.switch c w as'.toList d')
     | .block l b =>
       let (b', kb) := dropMeasure ce b
       ks := ks ++ kb
@@ -1110,6 +1474,7 @@ partial def branchesTo (l : String) (xs : List Inst) : Nat := xs.foldl (fun n i 
   | .br l' | .brIf _ l' => if l' == l then 1 else 0
   | .block _ b | .loop _ b => branchesTo l b
   | .ite _ t e => branchesTo l t + branchesTo l e
+  | .switch _ _ as d => branchesTo l (as.flatMap (·.2) ++ d)
   | _ => 0) 0
 
 /-- Remove the measure check of every loop whose probe was proven. The probe must be the
@@ -1146,23 +1511,120 @@ partial def measurePass (probes : Std.HashMap String (Bool × Nat)) (ce : Bool)
       let (e, de) := measurePass probes ce e
       done := done ++ dt ++ de
       out := out.push (.ite c t e)
+    | .switch c w as d =>
+      let mut as' := #[]
+      for (ks, b) in as do
+        let (b, db) := measurePass probes ce b
+        done := done ++ db; as' := as'.push (ks, b)
+      let (d, dd) := measurePass probes ce d
+      done := done ++ dd
+      out := out.push (.switch c w as'.toList d)
     | i => out := out.push i
   return (out.toList, done)
 
+/-! ## Decided branches -/
+
+/-- Rewrite every block of a decided branch (`decidedMark`), inner ones first. -/
+partial def mapDecided (f : Bool → List Inst → List Inst) (xs : List Inst) : List Inst :=
+  xs.flatMap fun i => match i with
+    | .block l b =>
+      let b := mapDecided f b
+      if l == decidedMark true then f true b
+      else if l == decidedMark false then f false b
+      else [.block l b]
+    | .loop l b => [.loop l (mapDecided f b)]
+    | .ite c t e => [.ite c (mapDecided f t) (mapDecided f e)]
+    | .switch c w as d => [.switch c w (as.map fun (ks, b) => (ks, mapDecided f b)) (mapDecided f d)]
+    | i => [i]
+
+/-- The branches as they were. -/
+def dropDecided (f : Func) : Func := { f with body := mapDecided (fun _ b => b) f.body }
+
+/-- What the engine claims of each decided branch, said as it says it of a check: the marked
+branches of `f`, each behind a guard that traps when its condition has the refuted value, at a
+trap site of its own (from `base` up; the sites are the second result). The validator takes
+these guards for removed ones (`Validate.Hints.linSites`), so that what it checks of the
+rewrite is relative to the same assumption: none of them fires. -/
+partial def guardDecided (base : Nat) (f : Func) : Func × List Nat :=
+  let rec go (xs : List Inst) : StateM (Array Local × Nat) (List Inst) := do
+    let mut out : Array Inst := #[]
+    for i in xs do
+      match i with
+      | .block l b =>
+        let b ← go b
+        let truth := l == decidedMark true
+        let cond? : Option Operand := match b with
+          | [.ite c ..] | [.brIf c _] => some c
+          | _ => none
+        match cond?, truth || l == decidedMark false with
+        | some c, true =>
+          let (ls, n) ← get
+          let k := base + n
+          if truth then
+            let x := f.nextLocalId + ls.size
+            set (ls.push { id := x, name := "undecided", ty := .bv .w1 }, n + 1)
+            out := out.push (.block l (.bin x .eq .w1 c (.imm .w1 0) :: .ite (.local x) [.trap .unreachable k] [] :: b))
+          else
+            set (ls, n + 1)
+            out := out.push (.block l (.ite c [.trap .unreachable k] [] :: b))
+        | _, _ => out := out.push (.block l b)
+      | .loop l b => out := out.push (.loop l (← go b))
+      | .ite c t e => out := out.push (.ite c (← go t) (← go e))
+      | .switch c w as d =>
+        out := out.push (.switch c w (← as.mapM fun (ks, b) => do pure (ks, ← go b)) (← go d))
+      | i => out := out.push i
+    pure out.toList
+  let (body, ls, n) := (go f.body).run (#[], 0)
+  ({ f with body, locals := f.locals ++ ls.toList }, (List.range n).map (base + ·))
+
+/-- `xs` without what follows an instruction that leaves (the rest of a list whose exit test was
+decided). -/
+partial def cutDead (xs : List Inst) : List Inst := Id.run do
+  let mut out : Array Inst := #[]
+  for i in xs do
+    out := out.push (match i with
+      | .block l b => .block l (cutDead b)
+      | .loop l b => .loop l (cutDead b)
+      | .ite c t e => .ite c (cutDead t) (cutDead e)
+      | .switch c w as d => .switch c w (as.map fun (ks, b) => (ks, cutDead b)) (cutDead d)
+      | i => i)
+    if leaves [i] then break
+  return out.toList
+
+/-- `f` is a result of `guardDecided`: the arm that runs in place of each decided branch and its
+guard. With `ce` (`checkElisions`) the guard becomes `assume false`, as a removed one does. -/
+def takeDecided (ce : Bool) (f : Func) : Func :=
+  let note (c : Operand) (k : Nat) : List Inst :=
+    if ce then [.ite c [.assume (.imm .w1 0) s!"elided: branch {k}"] []] else []
+  let arm (truth : Bool) (i : Inst) : List Inst := match i with
+    | .ite _ t e => if truth then t else e
+    | .brIf _ l => if truth then [.br l] else []
+    | i => [i]
+  { f with body := cutDead <| mapDecided (fun truth b => match b with
+      | [n, .ite g [.trap _ k] [], i] => n :: note g k ++ arm truth i
+      | [.ite g [.trap _ k] [], i] => note g k ++ arm truth i
+      | b => b) f.body }
+
 /-- Result of the engine on one function. -/
 structure Result where
+  /-- The function without the guards removed; its decided branches are marked
+  (`dropDecided`, `guardDecided`). -/
   func    : Func
+  decided : Nat := 0
+  /-- `func` of the walk through every arm, if `runFunc` made one. -/
+  full    : Option Func := none
   queries : Nat := 0
   removed : List (Nat × TrapReason × Nat)
   kept    : List (Nat × Kept)
   errors  : List String
   trace   : List String := []
 
-/-- Run the engine over `f`. -/
-def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := []) :
+/-- One run of the engine over `f`. With `prune`, only the arm of a decided branch that runs is
+walked. -/
+def runOnce (f : Func) (checkElisions : Bool) (traceSites : List Nat) (prune : Bool) :
     Result := Id.run do
   let locals : Std.HashMap LocalId Local := f.locals.foldl (fun m l => m.insert l.id l) {}
-  let ctx : Ctx := { locals, checkElisions, traceSites }
+  let ctx : Ctx := { locals, checkElisions, traceSites, prune }
   let act : WM (List Inst) := do
     let mut s : S := {}
     for p in f.params do
@@ -1177,7 +1639,30 @@ def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat :=
   let (body, measured) := measurePass e.probes checkElisions body
   let removed := e.removed.toList ++ measured.map fun (k, n) => (k, TrapReason.measure, n)
   let kept := measured.foldl (fun m (k, _) => m.erase k) e.kept
-  return { func := { f with body }, queries := e.queries, removed
-           kept := kept.toList, errors := e.errors.toList, trace := e.trace.toList }
+  return { func := { f with body }, queries := e.queries, removed, decided := e.decided
+           -- by site: a map's own order depends on the numbers, which shift with the functions
+           -- optimized before this one
+           kept := kept.toList.mergeSort (fun a b => a.1 ≤ b.1), errors := e.errors.toList, trace := e.trace.toList }
+
+/-- Run the engine over `f`. With `branches`, for a caller that takes the decided branches
+(`takeDecided`): it leaves out the arms that do not run, whose guards are then neither removed
+nor `kept`. That mostly helps the walk, but the slices and paths it looks at are bounded, so
+another set of facts can also lose a proof. So when a guard stays and some branch was decided,
+`f` is walked again with every arm (`Result.full`), and the first walk counts only if it keeps no
+guard the second removes. The second result is the walk through every arm, where one was made:
+what `runFunc` answers without `branches`. -/
+def runBoth (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := [])
+    (branches : Bool := true) : Result × Option Result :=
+  let r := runOnce f checkElisions traceSites branches
+  if !branches then (r, some r) else
+  if r.decided == 0 || r.kept.isEmpty then (r, none) else
+    let r' := runOnce f checkElisions traceSites false
+    if r.kept.all fun (k, _) => r'.kept.any (·.1 == k) then ({ r with full := some r'.func }, some r')
+    else ({ r' with full := some r'.func }, some r')
+
+@[inherit_doc runBoth]
+def runFunc (f : Func) (checkElisions : Bool := false) (traceSites : List Nat := [])
+    (branches : Bool := true) : Result :=
+  (runBoth f checkElisions traceSites branches).1
 
 end Clever.Flow.Linear

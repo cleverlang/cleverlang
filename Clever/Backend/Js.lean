@@ -1,6 +1,8 @@
 import Std.Data.HashMap
 import Clever.Flow.IR
 import Clever.Backend.C
+import Clever.Flow.Unswitch
+import Clever.Flow.Lower
 import Clever.Core.Core
 
 /-!
@@ -40,7 +42,7 @@ open Clever.Flow
 
 /-- The runtime (`runtime/clever_rt.mjs`): its module-level part and its instance part.
 Lake does not track `include_str`: after editing the runtime, rebuild this file (any edit
-here, or `lake build` after removing its `.olean`; rev 4: an exhausted stack is the trap `stack overflow`). -/
+here, or `lake build` after removing its `.olean`; rev 8: 60 MB worker stack + arenas, SPEC-v3 §2.6). -/
 def runtimeText : String := include_str "../../runtime/clever_rt.mjs"
 
 def runtimeParts : String × String :=
@@ -343,6 +345,7 @@ where
       emit ind "} else {"
       insts fc (ind ++ "  ") ls e
       emit ind "}"
+  | .switch .. => jfail fc "internal error: switch not unswitched"
   | .br l => do emit ind (← jump ls l)
   | .brIf c l => do emit ind s!"if ({← cond fc c}) {← jump ls l}"
   | .ret vs => do
@@ -361,11 +364,14 @@ where
       | some p => uopnd fc p
       | none => pure "0"
     emit ind s!"{← lname fc d} = hrealloc({q}, {← uopnd fc n});"
+  | .arenaEnter d => do emit ind s!"{← lname fc d} = arenaEnter();"
+  | .arenaExit a => do emit ind s!"arenaExit({← uopnd fc a});"
 
 partial def hasAlloca (is : List Inst) : Bool := is.any fun
   | .alloca .. => true
   | .block _ b | .loop _ b => hasAlloca b
   | .ite _ t e => hasAlloca t || hasAlloca e
+  | .switch _ _ as d => as.any (hasAlloca ·.2) || hasAlloca d
   | _ => false
 
 /-- A local's JS name: its source name (sanitized) and id, so never a keyword. -/
@@ -429,7 +435,24 @@ structure ApiSig where
   name   : String
   params : List (String × ApiTy)
   ret    : ApiTy
+  /-- `false`: the typed API has no method for it (an export with other types, or an extern).
+  The entry only carries the masks below. -/
+  typed  : Bool := true
+  /-- For each w32 word of the parameters of an export: the mask of a `U8`/`I8`/`U16`/`I16`.
+  Inside, such a value is below `2^8` or `2^16`, and its use as an index relies on that. -/
+  masks  : List (Option Nat) := []
+  /-- The same for the results of an extern. -/
+  results : List (Option Nat) := []
+  extern : Bool := false
   deriving Repr, Inhabited
+
+/-- The masks of the words a Flow type becomes in the w32 ABI. -/
+def wordMasks : VTy → List (Option Nat)
+  | .ptr => [none]
+  | .bv .w8 => [some 0xff]
+  | .bv .w16 => [some 0xffff]
+  | .bv w => List.replicate (max 1 (w.bits / 32)) none
+  | .vec l n => List.replicate (n * max 1 (l.bits / 32)) none
 
 def apiParam? (p : Core.Param) : Option ApiTy :=
   match p.ty, p.mode with
@@ -451,12 +474,21 @@ def apiRet? : Core.Ty → Option ApiTy
   | .unit => some .unit
   | _ => none
 
-/-- The typed-API signatures of the exports of `p` that the API covers. -/
+/-- The typed-API signatures of the exports of `p` that the API covers, and the masks of the
+narrow integers in every export and extern (`ApiSig.typed = false` where there is no more). -/
 def apiSigs (p : Core.Program) : List ApiSig :=
   p.funcs.filterMap fun f => do
-    unless f.isExport do none
-    let ps ← f.params.mapM fun q => do pure (q.name, ← apiParam? q)
-    pure { name := f.name, params := ps, ret := ← apiRet? f.ret }
+    unless f.isExport || f.isExtern do none
+    let masks := (if f.ret.isAggregate then [none] else []) ++
+      f.params.flatMap fun q => (Lower.paramVTys q).flatMap wordMasks
+    let results := (Lower.resultVTys f.ret).flatMap wordMasks
+    let bare : ApiSig := { name := f.name, params := [], ret := .unit, typed := false, masks, results,
+                           extern := f.isExtern }
+    let sig? : Option ApiSig := do
+      if f.isExtern then none
+      let ps ← f.params.mapM fun q => do pure (q.name, ← apiParam? q)
+      pure { bare with params := ps, ret := ← apiRet? f.ret, typed := true }
+    pure (sig?.getD bare)
 
 /-- The method of `api` for one export (`exports[name]` is its w32-ABI function). -/
 def apiMethod (sig : ApiSig) : List String := Id.run do
@@ -537,9 +569,18 @@ def layout (m : Module) : Layout := Id.run do
 
 /-- Print a module legalized for `Target.w32` as an ES module (see the module doc); `api`:
 the exports of the typed API (`apiSigs`). -/
-def emitJs (m : Module) (api : List ApiSig := []) : Except String String := do
+def emitJs (m : Module) (api : List ApiSig := []) (ioMain : Bool := false) :
+    Except String String := do
   if m.target != some .w32 then throw "JS backend: module not legalized for target w32"
+  let masksOf (ext : Bool) (n : String) : Option ApiSig :=
+    api.find? fun s => s.extern == ext && s.name == n
+  let wrap (x : String) : Option Nat → String
+    | some k => s!"{x} & {k}"
+    | none => s!"{x} | 0"
+  let sigs := api
+  let api := sigs.filter (·.typed)
   let m := Backend.C.dropUnreachable m
+  -- (no `switch` reaches the printer: `Legalize.legalize .w32` unswitches first)
   let lay := layout m
   let mut funcs : Std.HashMap String String := {}
   let mut nres : Std.HashMap String Nat := {}
@@ -574,7 +615,15 @@ def emitJs (m : Module) (api : List ApiSig := []) : Except String String := do
     out := out.push s!"    if (typeof f !== \"function\") throw new Error({quote s!"clever: extern {i.name} is not provided"});"
     -- the w32 ABI at the boundary: `uint32` arguments, results back to `int32`
     out := out.push "    const r = f(...a.map((x) => x >>> 0));"
-    out := out.push "    return Array.isArray(r) ? r.map((x) => x | 0) : r | 0;"
+    -- a host that answers -1 for an `I8` means 0xff
+    let rs := match masksOf true i.name with
+      | some s => if s.results.length == i.results.length then s.results else []
+      | none => []
+    out := out.push (match rs with
+      | [some k] => s!"    return r & {k};"
+      | rs => if rs.any (·.isSome) then
+          s!"    return [{", ".intercalate (rs.zipIdx.map fun (k, j) => wrap s!"r[{j}]" k)}];"
+        else "    return Array.isArray(r) ? r.map((x) => x | 0) : r | 0;")
     out := out.push "  };"
   -- the results after the first of a multi-result function (see `.ret`)
   let maxRes := m.funcs.foldl (fun n f => max n f.results.length) 0
@@ -596,7 +645,10 @@ def emitJs (m : Module) (api : List ApiSig := []) : Except String String := do
       -- the w32 ABI: `uint32` numbers in and out (inside, `int32`; see `binExpr`), several
       -- results as an array
       let ps := (List.range f.params.length).map fun k => s!"a{k}"
-      let call := s!"{jn}({", ".intercalate (ps.map (· ++ " | 0"))})"
+      let masks := match masksOf false e with
+        | some s => if s.masks.length == ps.length then s.masks else ps.map fun _ => none
+        | none => ps.map fun _ => none
+      let call := s!"{jn}({", ".intercalate ((ps.zip masks).map fun (p, k) => wrap p k)})"
       let rs := (List.range (f.results.length - 1)).map fun k => s!"R{k + 1} >>> 0"
       let body := match f.results.length with
         | 0 => call
@@ -619,9 +671,16 @@ def emitJs (m : Module) (api : List ApiSig := []) : Except String String := do
   let api := api.filter fun sig => seen.contains sig.name
   out := out.push ""
   out := out.push (scriptSigs api)
+  -- run on a worker thread with a 60 MB stack (`clvRunScript`), which loads this module
+  -- again: there the module is not the main entry, and `workerData` says to run the call
   out := out.push "if (typeof process === \"object\" && (import.meta.main ??"
   out := out.push "    (import.meta.filename !== undefined && import.meta.filename === process.argv?.[1]))) {"
-  out := out.push "  process.exitCode = clvRunMain(instantiate, clvSigs, process.argv.slice(2));"
+  out := out.push s!"  clvRunScript(instantiate, clvSigs, import.meta.url, process.argv.slice(2), {ioMain});"
+  out := out.push "} else if (typeof process === \"object\" && process.versions?.node !== undefined) {"
+  out := out.push "  import(clvWorkerThreads).then((wt) => {"
+  out := out.push "    if (!wt.isMainThread && wt.workerData?.clvScript)"
+  out := out.push s!"      clvRunScript(instantiate, clvSigs, import.meta.url, wt.workerData.argv, {ioMain});"
+  out := out.push "  }, () => {});"
   out := out.push "}"
   pure ("\n".intercalate out.toList ++ "\n")
 

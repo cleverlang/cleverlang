@@ -17,6 +17,7 @@ language they extend (the first `SPEC-v0.md`) is described in the book's
 
 They are records as well as contracts: each section says what was built and when. Paths,
 measurements and section numbers of other documents in them refer to the repository as it was
-when the section was written. Files they name that are gone (`THESIS.md`, `PITCH.md`,
-`DESIGN.md`, `ROADMAP.md`, `SPEC-v0.md`, `PERF.md`, the root receipt files) are in git at
-`c8cbad41`. The current measurements are in [BENCHMARKS.md](../../BENCHMARKS.md).
+when the section was written. Files they name that are gone are in git at `c8cbad41`, at
+these paths: `docs/vision/{THESIS,PITCH,DESIGN,ROADMAP}.md`, `docs/spec/SPEC-v0.md`,
+`docs/perf/PERF.md`, and the root receipt files (`*_READY.md`). For example,
+`git show c8cbad41:docs/vision/DESIGN.md`. The current measurements are in [BENCHMARKS.md](../../BENCHMARKS.md).

@@ -73,6 +73,25 @@ fi
 grep -q "F64" <<<"$msg" || { echo "FAIL: unexpected F64 error: $msg"; exit 1; }
 echo "ok   F64 kernel cleanly rejected"
 
+# the F64 rule is per backend (SPEC-v3 §5.7): Metal rejects F64 in a `kernel fun` and in a
+# `par(gpu)` body with its message, WGSL with its own, and CUDA (which has `double`) builds both
+cat > "$out/f64_par.clvr" <<'EOF'
+fun h(a: F64): F64 = a * 2.0f64
+export fun twice(out: &mut Slice<F32>) {
+  par(gpu) for (i, o in out.elements()) { o = h(o.toF64()).toF32() }
+}
+EOF
+for f in f64_bad f64_par; do
+  msg=$("$C" metal "$out/$f.clvr" -o "$out/$f.c" 2>&1) && { echo "FAIL: clever metal accepted $f"; exit 1; }
+  grep -q "F64 is not available in Metal kernels" <<<"$msg" || { echo "FAIL: clever metal $f: $msg"; exit 1; }
+  msg=$("$C" wgsl "$out/$f.clvr" 2>&1) && { echo "FAIL: clever wgsl accepted $f"; exit 1; }
+  grep -q "F64 is not available in WGSL kernels" <<<"$msg" || { echo "FAIL: clever wgsl $f: $msg"; exit 1; }
+  "$C" cuda --cu "$out/$f.clvr" -o "$out/$f.cu" || { echo "FAIL: clever cuda --cu rejected $f"; exit 1; }
+  grep -q "double" "$out/$f.cu" || { echo "FAIL: clever cuda --cu $f has no double"; exit 1; }
+  "$C" cuda "$out/$f.clvr" -o "$out/$f.cuda.c" || { echo "FAIL: clever cuda rejected $f"; exit 1; }
+done
+echo "ok   F64: Metal and WGSL reject it with their own message, CUDA builds it"
+
 echo "=== 3. Differential tests (interp vs interp-w32 vs compiled C) ==="
 
 # Helper: run on interp and interp-w32 (the exact w32 IR WGSL prints) and check equality

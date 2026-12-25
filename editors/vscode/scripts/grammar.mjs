@@ -1,21 +1,24 @@
-// The TextMate grammar of Clever, generated from the word lists below.
+// The TextMate grammar of Clever, generated from the compiler's sources and the lists below.
 //
-//   node scripts/grammar.mjs          write syntaxes/clever.tmLanguage.json
+//   node scripts/grammar.mjs [--sync] write syntaxes/clever.tmLanguage.json
 //   node scripts/grammar.mjs --check  exit 1 if the committed file is out of date
 //
-// The lists mirror the lexer and parser (Clever/Syntax/Token.lean, Lexer.lean, Parser.lean,
-// Parse/Packages.lean); scripts/lexer-coverage.mjs reads those files and fails when a
-// keyword, contextual keyword, operator, literal suffix or attribute is missing here.
+// Reserved words and literal suffixes come from Clever/Syntax (scripts/compiler-words.mjs), and
+// any `@name` is an attribute, so a new one needs at most a `--sync`. The other lists mirror the
+// lexer and parser; scripts/lexer-coverage.mjs fails when a contextual keyword or operator is
+// missing here.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as compiler from "./compiler-words.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "..", "syntaxes", "clever.tmLanguage.json");
 
 // ---- the lexer's reserved words (Token.lean `Keyword.all`) ---------------------------------
-export const keywords = {
+// Grouped by color; a reserved word in no group is colored `keyword.other`.
+const grouped = {
   control: ["if", "else", "when", "for", "in", "until", "return", "while", "break"],
   constant: ["true", "false", "null"],
   declaration: ["fun", "data", "enum", "law", "const"],
@@ -23,6 +26,8 @@ export const keywords = {
   modifier: ["export", "extern", "mut"],
   operator: ["is"],
 };
+const groupedWords = Object.values(grouped).flat();
+export const keywords = { ...grouped, other: compiler.keywords.filter((w) => !groupedWords.includes(w)) };
 export const allKeywords = Object.values(keywords).flat();
 
 // ---- contextual keywords: identifiers the parser treats as keywords in one position --------
@@ -48,22 +53,21 @@ export const contextual = {
   language: ["this", "it", "result"],
   // `once (..) -> R` function types (v3 §3.5)
   typeWord: ["once"],
+  // `where T: Share, K: Eq + Hash` after a `fun` or `impl` header (v3 §3.2)
+  boundWord: ["where"],
   // `@limits(heap = 64 MiB, stack = 1 MiB)`, `@budget(code = 200 KiB)`, `@sandbox(connect = [443])`
   limitsWord: ["heap", "stack", "code", "B", "KiB", "MiB"],
 };
 
-// ---- attributes (Lexer.lean `lexAttr`, Parser.lean `parseDecl`, statement attributes) ------
-export const attributes = ["hw", "align", "native", "limits", "budget", "sandbox", "derive", "noabort", "world",
-  "consensus", "symbol", "unroll", "rolled", "cold", "inline", "musttail"];
-
 // ---- literal suffixes (Lexer.lean `suffixOf?`, `floatAt?`) --------------------------------
-export const intSuffixes = ["u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128"];
-export const floatSuffixes = ["f32", "f64"];
+export const { intSuffixes, floatSuffixes } = compiler;
 
 // ---- built-in type names (contextual: they lex as identifiers) -----------------------------
 export const builtinTypes = ["U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128",
   "Bool", "Unit", "F32", "F64", "FastF32", "Array", "Vec", "Slice", "Buf", "Bytes", "String",
-  "Map", "Set", "Option", "Result", "Secret", "Io"];
+  "Map", "Set", "Option", "Result", "Secret", "Io", "Texture2D", "Texture2DF32", "DepthTexture2D", "Sampler",
+  "AccelStruct", "MotionAccelStruct", "RayQuery", "Float4x3",
+  "Float2", "Float3", "Float4", "Int2", "Int3", "Int4", "UInt2", "UInt3", "UInt4"];
 
 // ---- operators (Lexer.lean `operators`, longest first) -------------------------------------
 export const operators = {
@@ -450,6 +454,11 @@ function grammar() {
             name: "keyword.control.concurrency.clever",
           },
           {
+            // `where T: Share`, or `where` at the end of a line with the bounds on the next
+            match: "\\b(where)\\b(?=\\s+[A-Z][A-Za-z0-9_]*\\s*:|\\s*$)",
+            name: "keyword.other.where.clever",
+          },
+          {
             match: "\\b(once)\\b(?=\\s*\\()",
             name: "storage.modifier.once.clever",
           },
@@ -476,6 +485,7 @@ function grammar() {
           { match: words(keywords.binding), name: "storage.type.clever" },
           { match: words(keywords.modifier), name: "storage.modifier.clever" },
           { match: words(keywords.operator), name: "keyword.operator.word.clever" },
+          ...(keywords.other.length ? [{ match: words(keywords.other), name: "keyword.other.clever" }] : []),
         ],
       },
 
@@ -688,12 +698,16 @@ export function render() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (!compiler.haveCompiler) {
+    console.log("grammar: Clever/Syntax not found next to editors/vscode, skipped");
+    process.exit(0);
+  }
   const text = render();
   if (process.argv.includes("--check")) {
     let cur = "";
     try { cur = readFileSync(out, "utf8"); } catch {}
     if (cur !== text) {
-      console.error("syntaxes/clever.tmLanguage.json is out of date: run `npm run grammar`");
+      console.error("syntaxes/clever.tmLanguage.json is out of date with Clever/Syntax or scripts/grammar.mjs: run `npm run grammar` in editors/vscode");
       process.exit(1);
     }
     console.log("grammar: syntaxes/clever.tmLanguage.json is up to date");

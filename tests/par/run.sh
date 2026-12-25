@@ -59,7 +59,7 @@ for b in "${builds[@]}"; do
 done
 unset CLEVER_THREADS
 # threads of unsafe code (SPEC-v3 §11.4): atomic words through an alias, a futex wait
-.lake/build/bin/clever c tests/par/unsafe_threads.clvr --exe -o "$OUT/unsafe_threads"
+.lake/build/bin/clever c tests/par/unsafe_threads.clvr --exe --via-c -o "$OUT/unsafe_threads"
 .lake/build/bin/clever c tests/par/unsafe_threads.clvr -o "$OUT/unsafe_threads.c"
 if ! grep -q "^#define CLV_HEAP_TASKS 1" "$OUT/unsafe_threads.c"; then
   echo "FAIL unsafe_threads: the module does not get the thread-safe heap"; fail=1

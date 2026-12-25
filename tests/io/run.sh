@@ -63,8 +63,21 @@ done
 grep -q '^proven *transfer.ensures.0 ' "$OUT/ledger.prove" \
   || { echo "io: the transfer law of ledger.clvr is not proven:"; cat "$OUT/ledger.prove"; exit 1; }
 echo "io: $n runs agree (interp, native, wasm, native --caps=host); ledger.clvr's transfer law proven"
+python3 tests/io/faults.py
+python3 tests/io/modes.py
 tests/io/world.sh
 tests/io/sys.sh
 bash tests/io/udp.sh
 bash tests/io/mapfile.sh --quick
+lake env lean --run tests/io/boundary.lean
+"$CLEVER" trust tests/io/hello.clvr --target c --no-env > "$OUT/hello.trust"
+grep -q 'privileged I/O.*clever_io_println' "$OUT/hello.trust"
+grep -q 'private platform calls.*sysabi_output' "$OUT/hello.trust"
+grep -q 'platform I/O.*POSIX' "$OUT/hello.trust"
+if grep -q 'sysabi_socket' "$OUT/hello.trust"; then
+  echo "io: unreachable socket operation in hello trust report"
+  exit 1
+fi
+echo "io: reachable platform calls and assumptions OK"
+bash tests/io/admission.sh
 bash tests/io/mapinto.sh

@@ -3,6 +3,7 @@ import Std.Data.HashMap
 import Clever.Flow.IR
 import Clever.Flow.LegalizeLimb
 import Clever.Flow.Scalarize
+import Clever.Flow.Unswitch
 
 /-!
 # Clever.Flow.Legalize — per-target rewrites of Flow
@@ -64,21 +65,8 @@ structure VEnv where
   f          : Func
   tys        : Std.HashMap LocalId Local
   allowIdx64 : Bool := false
-  /-- `m.findFunc?` and `m.findImport?` through maps (the first of each name), built once per
-  module by `validate`: a call costs no walk of the module. -/
-  funcIx     : Std.HashMap String Func := {}
-  importIx   : Std.HashMap String Import := {}
-  dataIx     : Std.HashSet String := {}
-  indexed    : Bool := false
-
-def VEnv.findFunc? (e : VEnv) (n : String) : Option Func :=
-  if e.indexed then e.funcIx.get? n else e.m.findFunc? n
-
-def VEnv.findImport? (e : VEnv) (n : String) : Option Import :=
-  if e.indexed then e.importIx.get? n else e.m.findImport? n
-
-def VEnv.hasData (e : VEnv) (n : String) : Bool :=
-  if e.indexed then e.dataIx.contains n else (e.m.findData? n).isSome
+  /-- The module's functions by name (the first of each name, as `Module.findFunc?`). -/
+  fix        : Std.HashMap String Func := {}
 
 /-- Width of byte counts and heap sizes: `bv 32` on `w32`, else `bv 64`. -/
 def VEnv.countW (e : VEnv) : W := if e.t == some .w32 then .w32 else .w64
@@ -198,7 +186,7 @@ where
       if al == 0 then vfail "alloca: alignment 0"
     | .dataAddr d seg =>
       unless (← dstTy d) == .ptr do vfail "dataAddr: dst not ptr"
-      if !e.hasData seg then vfail s!"unknown data segment {seg}"
+      if (e.m.findData? seg).isNone then vfail s!"unknown data segment {seg}"
     | .addr d a =>
       checkAddr a
       unless (← dstTy d) == .ptr do vfail "addr: dst not ptr"
@@ -249,7 +237,7 @@ where
       expectTy v (.vec lane n) "vstore"
     | .assume c _ => checkCond c
     | .par callee ctx count =>
-      match e.findFunc? callee with
+      match e.fix.get? callee with
       | some g =>
         unless g.paramTys == [.ptr, .bv .w64, .bv .w64] && g.results.isEmpty do
           vfail s!"par: `{callee}` must take (ptr, i64, i64) and return nothing"
@@ -267,11 +255,11 @@ where
     | .call kind ds callee args =>
       let (ps, rs) ← match kind with
         | .direct =>
-          match e.findFunc? callee with
+          match e.fix.get? callee with
           | some g => pure (g.paramTys, g.results)
           | none => vfail s!"call of unknown function {callee}"
         | .extern =>
-          match e.findImport? callee with
+          match e.m.findImport? callee with
           | some g => pure (g.params, g.results)
           | none => vfail s!"call of unknown import {callee}"
       unless ps.length == args.length do vfail s!"call of {callee}: argument count"
@@ -284,6 +272,8 @@ where
       unless (← dstTy d) == .ptr do vfail "halloc: dst not ptr"
       unless al ≥ 1 && al ≤ 16 do vfail "halloc: alignment must be 1..16"
     | .hfree p => expectTy p .ptr "hfree operand"
+    | .arenaEnter d => unless (← dstTy d) == .bv .w32 do vfail "arenaEnter: dst not bv 32"
+    | .arenaExit a => expectTy a (.bv .w32) "arenaExit operand"
     | .hrealloc d p n =>
       if let some p := p then expectTy p .ptr "hrealloc operand"
       expectTy n (.bv e.countW) "hrealloc size"
@@ -295,6 +285,16 @@ where
       checkCond c
       vInsts labels t
       vInsts labels el
+    | .switch s w as d =>
+      expectTy s (.bv w) "switch scrutinee"
+      let mut seen : Std.HashSet Nat := {}
+      for (ks, b) in as do
+        for k in ks do
+          unless k < w.modulus do vfail s!"switch key {k} does not fit {w}"
+          if seen.contains k then vfail s!"switch key {k} appears twice"
+          seen := seen.insert k
+        vInsts labels b
+      vInsts labels d
     | .br l => unless labels.contains l do vfail s!"br to unknown label {l}"
     | .brIf c l =>
       checkCond c
@@ -303,10 +303,13 @@ where
       unless vs.length == e.f.results.length do vfail "ret: value count"
       for (v, r) in vs.zip e.f.results do expectTy v r "ret"
 
-def validateFunc (m : Module) (t : Option Target) (exact : Bool) (f : Func)
-    (allowVec : Bool := false) (allowIdx64 : Bool := false)
-    (ix : Option (Std.HashMap String Func × Std.HashMap String Import × Std.HashSet String) := none) :
-    Except String Unit := do
+/-- The functions of `m` by name: the first of each name, as `Module.findFunc?` finds. -/
+def funcsByName (m : Module) : Std.HashMap String Func :=
+  m.funcs.foldl (fun s f => s.insertIfNew f.name f) {}
+
+/-- `fix`: `funcsByName m`. -/
+def validateFunc (m : Module) (t : Option Target) (exact : Bool) (fix : Std.HashMap String Func)
+    (f : Func) (allowVec : Bool := false) (allowIdx64 : Bool := false) : Except String Unit := do
   let mut tys : Std.HashMap LocalId Local := {}
   for l in f.locals do
     if tys.contains l.id then throw s!"invalid Flow in `{f.name}`: duplicate local {l.id}"
@@ -316,10 +319,7 @@ def validateFunc (m : Module) (t : Option Target) (exact : Bool) (f : Func)
     tys := tys.insert l.id l
   for p in f.params do
     unless tys.contains p do throw s!"invalid Flow in `{f.name}`: undeclared parameter {p}"
-  let env : VEnv := match ix with
-    | some (funcIx, importIx, dataIx) =>
-      { m, t, exact, f, tys, allowIdx64, funcIx, importIx, dataIx, indexed := true }
-    | none => { m, t, exact, f, tys, allowIdx64 }
+  let env : VEnv := { m, t, exact, f, tys, allowIdx64, fix }
   let ((), writes) ← ((vInsts [] f.body).run env).run {}
   for (id, n) in writes.toList do
     if f.params.contains id then
@@ -334,15 +334,10 @@ wasm/w32 restrictions. Does not check dominance of temps. -/
 def validate (t : Option Target) (m : Module) (allowVec : Bool := false)
     (allowIdx64 : Bool := false) : Except String Unit := do
   let exact := t == none || t == some .c
+  let fix := funcsByName m
   -- every function on its own, in parallel tasks; the first failure in module order is the
   -- error, as one after the other
-  let funcIx : Std.HashMap String Func :=
-    m.funcs.foldl (fun h f => if h.contains f.name then h else h.insert f.name f) {}
-  let importIx : Std.HashMap String Import :=
-    m.imports.foldl (fun h i => if h.contains i.name then h else h.insert i.name i) {}
-  let dataIx : Std.HashSet String := m.datas.foldl (·.insert ·.name) {}
-  let ix := some (funcIx, importIx, dataIx)
-  discard <| Par.parMapE (fun f => validateFunc m t exact f allowVec allowIdx64 ix) m.funcs.toArray
+  discard <| Par.parMapE (fun f => validateFunc m t exact fix f allowVec allowIdx64) m.funcs.toArray
   if let some t := t then
     for i in m.imports do
       for ty in i.params ++ i.results do
@@ -1037,6 +1032,12 @@ def legInst (i : Inst) : LM Unit := do
   | .hfree p =>
     let .ptr x ← rd p | lfail "hfree: operand is not a pointer"
     emitL (.hfree x)
+  | .arenaEnter dst =>
+    let .one d _ ← repOf dst | lfail "arenaEnter: dst"
+    emitL (.arenaEnter d)
+  | .arenaExit a =>
+    let (a', _) ← rdOne a
+    emitL (.arenaExit a')
   | .hrealloc dst p n =>
     let .ptr d ← repOf dst | lfail "hrealloc: dst"
     let p' ← match p with
@@ -1065,6 +1066,15 @@ def legInst (i : Inst) : LM Unit := do
     let (_, t') ← collectL (legInsts t)
     let (_, e') ← collectL (legInsts e)
     emitL (.ite cv t' e')
+  | .switch s w as d =>
+    -- a narrow value is held exactly in its `bv 32` local, so the keys stay; a switch at the
+    -- split width was expanded into `ite`s before the rewrite (`legalizeWith`)
+    match ← rd s with
+    | .one x w' =>
+      let as' ← legArms as
+      let (_, d') ← collectL (legInsts d)
+      emitL (.switch x w' as' d')
+    | _ => lfail s!"switch at {w}, a split width"
   | .br l => emitL (.br l)
   | .brIf cnd l =>
     let cv ← cond cnd
@@ -1072,6 +1082,14 @@ def legInst (i : Inst) : LM Unit := do
   | .ret vs =>
     let vs' ← vs.mapM fun v => do pure (← rd v).flat
     emitL (.ret vs'.flatten)
+
+/-- Rewrite the arms of a switch, in order: same keys, each body collected. -/
+def legArms : List (List Nat × List Inst) → LM (List (List Nat × List Inst))
+  | [] => pure []
+  | (ks, b) :: rest => do
+    let (_, b') ← collectL (legInsts b)
+    let rest' ← legArms rest
+    pure ((ks, b') :: rest')
 
 /-- Rewrite a list of instructions, in order (`List.forM legInst`). -/
 def legInsts : List Inst → LM Unit
@@ -1227,7 +1245,7 @@ private def expandPMSqrN (ds : List LocalId) (args : List Operand) (fresh : Loca
 Flow). Both wasm routes do this before the limb rewrite, so a scalar primitive needs no
 wasm-specific code: wasm has no carry flag, and LLVM compiles the expansion of `addCarry` as
 it would the builtin. A primitive without a rewrite is left in place. -/
-def expandPrims (f : Func) (keepNative : Bool := false) : Func :=
+def expandPrims (f : Func) (keepNative := false) (limbsOnly := false) : Func :=
   let (body, locals) := go f.body (f.locals.toArray, f.nextLocalId) #[]
   { f with body := body.toList, locals := locals.1.toList }
 where
@@ -1242,7 +1260,7 @@ where
         | some (locals, code) => go is (st.1 ++ locals.toArray, st.2 + locals.length) (out ++ code.toArray)
         | none => go is st (out.push i)
       | .prim ds p args =>
-        if keepNative && keepNativePrim p then
+        if (keepNative && keepNativePrim p) || (limbsOnly && !(p matches .scalar (.limb _))) then
           go is st (out.push i)
         else match p.expand? ds args st.2 with
         | some x =>
@@ -1259,7 +1277,18 @@ where
         let (t', st') := go t st #[]
         let (e', st'') := go e st' #[]
         go is st'' (out.push (.ite c t'.toList e'.toList))
+      | .switch c w as d =>
+        let (as', st') := goArms as st #[]
+        let (d', st'') := go d st' #[]
+        go is st'' (out.push (.switch c w as'.toList d'.toList))
       | _ => go is st (out.push i)
+  /-- `go` on each arm of a switch, in order. -/
+  goArms : List (List Nat × List Inst) → Array Local × Nat → Array (List Nat × List Inst) →
+      Array (List Nat × List Inst) × (Array Local × Nat)
+    | [], st, acc => (acc, st)
+    | (ks, b) :: rest, st, acc =>
+      let (b', st') := go b st #[]
+      goArms rest st' (acc.push (ks, b'.toList))
 
 /-! ## Signed ops on targets without them (SPEC-v2 §2.4)
 
@@ -1316,7 +1345,17 @@ where
         let t' ← go t #[]
         let e' ← go e #[]
         go is (out.push (.ite c t' e'))
+      | .switch c w as d => do
+        let as' ← goArms as
+        let d' ← go d #[]
+        go is (out.push (.switch c w as' d'))
       | _ => go is (out.push i)
+  /-- `go` on each arm of a switch, in order. -/
+  goArms : List (List Nat × List Inst) → DM (List (List Nat × List Inst))
+    | [] => pure []
+    | (ks, b) :: rest => do
+      let b' ← go b #[]
+      pure ((ks, b') :: (← goArms rest))
   /-- `0 - (x >> (w-1))`: all ones iff `x` is negative. -/
   signMask (w : W) (x : Operand) : DM (LocalId × List Inst) := do
     let s ← dFresh (.bv w)
@@ -1377,8 +1416,10 @@ def signedNative (c : Cfg) (op : BinOp) (w : W) : Bool :=
 def sextNative (c : Cfg) (f t : W) : Bool := c.target == .wasm && f == .w32 && t == .w64
 
 def legalizeWith (c : Cfg) (m : Module) : Except String Module := do
+  -- a switch at the split width becomes the `ite` chain it stands for (its values are pairs)
   let m := { m with funcs := m.funcs.map (fun f =>
-    desugarSigned (signedNative c) (sextNative c) (expandPrims f c.keepScalarPrim)) }
+    desugarSigned (signedNative c) (sextNative c)
+      (Unswitch.unswitchFunc (expandPrims f c.keepScalarPrim) (· != c.wide))) }
   let mut fs : Array Func := #[]
   let mut needDiv := false
   for f in m.funcs do
@@ -1402,7 +1443,188 @@ where
         if op.validAt w then pure () else throw s!"Legalize: in `{fn}`: {op.mnemonic} at {w}"
       | .block _ b | .loop _ b => go fn b
       | .ite _ t e => do go fn t; go fn e
+      | .switch _ _ as d => do as.forM (go fn ·.2); go fn d
       | _ => pure ()
+
+/-- What a value the host hands over needs before the code may rely on its narrow type. -/
+inductive HostFix where
+  /-- A `Bool` (`bv 1` widened to `bv 32`). A parameter becomes `x != 0`, an extern result
+  traps `boundary` unless it is 0 or 1 (`checkExportBools`). -/
+  | bool
+  /-- A `bv 8` or `bv 16` widened to `bv 32`: keep the low bits (`and` with this mask). A host
+  may pass `-1` for an `I8`; the widened form is zero-extended. -/
+  | mask (m : Nat)
+
+/-- The check a host value of type `t` needs on a target that widens narrow integers. -/
+def HostFix.of : VTy → Option HostFix
+  | .bv .w1 => some .bool
+  | .bv .w8 => some (.mask W.w8.mask)
+  | .bv .w16 => some (.mask W.w16.mask)
+  | _ => none
+
+/-- How many values one `bv` or `ptr` of type `t` became on target `tgt` (`flatTy`: pairs of
+limbs, split again on `w32`). Vectors that are left at this point stay one value. -/
+def flatCount (tgt : Target) : VTy → Nat
+  | .bv .w128 => if tgt == .w32 then 4 else 2
+  | .bv .w64 => if tgt == .w32 then 2 else 1
+  | _ => 1
+
+/-- The positions among the legalized results of `i` that need a check, with the check. -/
+def importFixes (tgt : Target) (i : Import) : Array (Nat × HostFix) :=
+  (i.results.foldl (fun (k, out) t =>
+    (k + flatCount tgt t, match HostFix.of t with
+      | some h => out.push (k, h)
+      | none => out)) ((0, #[]) : Nat × Array (Nat × HostFix))).2
+
+/-- The locals and trap sites added so far while host values are checked. -/
+private structure HostSt where
+  next   : LocalId
+  locals : Array Local := #[]
+  sites  : Array Site
+
+/-- A new `bv 32` temp. -/
+private def HostSt.temp (s : HostSt) (name : String) : LocalId × HostSt :=
+  (s.next, { s with next := s.next + 1,
+                    locals := s.locals.push { id := s.next, name, ty := .bv .w32 } })
+
+/-- Trap `boundary` (at a new site described by `text`) unless `x` is 0 or 1. -/
+private def HostSt.checkBool (s : HostSt) (x : LocalId) (name text : String) :
+    List Inst × HostSt :=
+  let (bad, s) := s.temp name
+  let k := s.sites.size
+  ([.bin bad .ugt .w32 (.local x) (.imm .w32 1), .ite (.local bad) [.trap .boundary k] []],
+   { s with sites := s.sites.push { reason := .boundary, text } })
+
+/-- Collect locals directly checked as `Bool` (`ugt x 1` followed by `trap .boundary`, allowing
+`mov` copies between the comparison and the branch) so widening `bv 8` extern results for
+`boolResultBytes` does not mask away high bits before the `> 1` trap, even before post-legalize
+copy propagation removes the `mov` or after `$checked` wrappers are inlined into callers. -/
+private partial def collectBoolChecked (is : List Inst) : Std.HashSet LocalId := Id.run do
+  let mut s : Std.HashSet LocalId := {}
+  let mut ugts : Std.HashMap LocalId LocalId := {}
+  for inst in is do
+    match inst with
+    | .bin bad .ugt .w32 (.local x) (.imm .w32 1) =>
+      ugts := ugts.insert bad x
+    | .mov dst (.local src) =>
+      if let some x := ugts.get? src then
+        ugts := ugts.insert dst x
+      else
+        ugts := ugts.erase dst
+    | .ite (.local bad') [.trap .boundary _] [] =>
+      if let some x := ugts.get? bad' then
+        s := s.insert x
+    | .ite _ t e =>
+      s := (collectBoolChecked t).fold (·.insert ·) ((collectBoolChecked e).fold (·.insert ·) s)
+    | .block _ b | .loop _ b =>
+      s := (collectBoolChecked b).fold (·.insert ·) s
+    | .switch _ _ as d =>
+      for (_, b) in as do s := (collectBoolChecked b).fold (·.insert ·) s
+      s := (collectBoolChecked d).fold (·.insert ·) s
+    | _ => pure ()
+  return s
+
+/-- Check and mask the narrow results of every call of an `extern` import (`fixes`: the
+positions by import): a masked result is written to a new temp first. -/
+private partial def rwExtResults (fixes : Std.HashMap String (Array (Nat × HostFix)))
+    (boolChecked : Std.HashSet LocalId) (is : List Inst) : StateM HostSt (List Inst) := do
+  let mut out : Array Inst := #[]
+  for i in is do
+    match i with
+    | .call .extern ds callee args =>
+      match fixes.get? callee with
+      | none => out := out.push i
+      | some fs =>
+        let mut ds := ds.toArray
+        let mut post : List Inst := []
+        for (k, h) in fs do
+          let some d := ds[k]? | continue
+          match h with
+          | .bool =>
+            let (c, s) := (← get).checkBool d "bad_ext_bool" s!"result of extern `{callee}`"
+            set s
+            post := post ++ c
+          | .mask m =>
+            if m == W.w8.mask && boolChecked.contains d then
+              continue
+            let (raw, s) := (← get).temp "ext_raw"
+            set s
+            ds := ds.set! k raw
+            post := post ++ [.bin d .and .w32 (.local raw) (.imm .w32 m)]
+        out := (out.push (.call .extern ds.toList callee args)) ++ post.toArray
+    | .ite c t e => out := out.push (.ite c (← rwExtResults fixes boolChecked t) (← rwExtResults fixes boolChecked e))
+    | .block l b => out := out.push (.block l (← rwExtResults fixes boolChecked b))
+    | .loop l b => out := out.push (.loop l (← rwExtResults fixes boolChecked b))
+    | .switch c w as d =>
+      let as ← as.mapM fun (ks, b) => do pure (ks, ← rwExtResults fixes boolChecked b)
+      out := out.push (.switch c w as (← rwExtResults fixes boolChecked d))
+    | _ => out := out.push i
+  return out.toList
+
+/-- Make the narrow values the host hands over valid: the parameters of exported functions at
+entry, and the results of `extern` imports after each call, whatever their number (SPEC-v3
+§1.2, §1.5; issue #77). Legalization widens `bv 1/8/16` to `bv 32` and everything after it
+relies on the value being below `2^1/2^8/2^16` (a `U8` index into 256 elements has no bounds
+check), but a wasm or JS host passes any 32 bits.
+
+* a scalar `Bool` parameter is `true` for every nonzero value, as C converts an integer
+  argument to `bool`: one compare, no trap and no branch. So an export is as total here as on
+  the C target (`@noabort(strict)`, SPEC-v3 §4.3), and a `Secret<Bool>` is made valid too
+  without a branch on it (SPEC-v1 §9);
+* a `Bool` result of an `extern` other than `0` or `1` traps `boundary`, as it does on the C
+  target (`Lower.boolResultBytes`);
+* a `bv 8` or `bv 16` keeps its low bits: one `and`, no branch, so secret values get it too.
+
+`orig` is the module before legalization, `leg` after it (`leg.target`). -/
+def checkExportBools (orig leg : Module) : Except String Module := do
+  let tgt := leg.target.getD .wasm
+  let mut byName : Std.HashMap String (List (LocalId × String × HostFix)) := {}
+  for f in orig.funcs do
+    if f.export_.isSome then
+      let tys : Std.HashMap LocalId Local := f.locals.foldl (fun m l => m.insertIfNew l.id l) {}
+      let ps := f.params.filterMap fun id => do
+        let l ← tys.get? id
+        let h ← HostFix.of l.ty
+        pure (id, l.name, h)
+      if !ps.isEmpty then byName := byName.insert f.name ps
+  let mut fixes : Std.HashMap String (Array (Nat × HostFix)) := {}
+  for i in orig.imports do
+    let fs := importFixes tgt i
+    if fs.isEmpty then continue
+    if let some i' := leg.findImport? i.name then
+      unless (i.results.map (flatCount tgt)).sum == i'.results.length do
+        throw s!"Legalize ({tgt}): internal error: the results of import {i.name} do not line up"
+    fixes := fixes.insert i.name fs
+  if byName.isEmpty && fixes.isEmpty then return leg
+  let mut sites := leg.sites
+  let mut fs : Array Func := #[]
+  for f in leg.funcs do
+    let mut st : HostSt := { next := f.nextLocalId, sites }
+    let mut entry : Array Inst := #[]
+    -- a normalized parameter keeps its name in the body as a temp; the host's value arrives in a
+    -- new parameter
+    let mut raws : Std.HashMap LocalId LocalId := {}
+    for (p, name, h) in byName[f.name]?.getD [] do
+      unless f.params.contains p do continue
+      let (raw, st') := st.temp name
+      st := st'
+      raws := raws.insert p raw
+      entry := entry.push (match h with
+        | .bool => .bin p .ne .w32 (.local raw) (.imm .w32 0)
+        | .mask m => .bin p .and .w32 (.local raw) (.imm .w32 m))
+    let boolChecked := collectBoolChecked f.body
+    let (body, st') := if fixes.isEmpty then (f.body, st) else (rwExtResults fixes boolChecked f.body).run st
+    sites := st'.sites
+    let host (x : LocalId) : LocalId := raws.getD x x
+    fs := fs.push { f with
+      params := f.params.map host
+      -- a secret value is secret in the parameter and in the temp
+      secretParams := f.secretParams.flatMap fun x => if raws.contains x then [host x, x] else [x]
+      extents := f.extents.map fun (p, n, k) =>
+        (p, (match n with | .local x => .local (host x) | o => o), k)
+      locals := f.locals ++ st'.locals.toList
+      body := entry.toList ++ body }
+  return { leg with funcs := fs.toList, sites }
 
 /-- Legalize for `Target.wasm`, but keep `mulhiU 64` (also inside 128-bit multiplies) as one
 instruction, for the LLVM wasm route (`Backend.C.emitCWith .wasm32`), which prints it as a
@@ -1410,6 +1632,7 @@ helper clang compiles to straight-line `i64` code. The result is valid wasm Flow
 backend expands a kept `mulhiU 64` the same way Legalize does). -/
 def legalizeWasmC (m : Module) : Except String Module := do
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec := true } m
+  let m' ← checkExportBools m m'
   validate (some .wasm) m' (allowVec := true)
   pure m'
 
@@ -1420,8 +1643,12 @@ module whose vectors the emitter cannot keep (`WasmDirect.vecOk`) is passed with
 false` and scalarized first, as for the reference route. -/
 def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true) :
     Except String Module := do
+  -- the emitter has no `br_table` lowering: every `switch` becomes its `ite` chain before
+  -- legalization widens the chain's `bv 1` tests
+  let m := Unswitch.unswitchModule m
   let m ← if keepVec then pure m else Scalarize.run m
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
+  let m' ← checkExportBools m m'
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1429,10 +1656,12 @@ def legalizeWasmDirect (m : Module) (keepVec : Bool) (shortMulhi : Bool := true)
 SIMD instructions, while other functions with vectors are scalarized first. -/
 def legalizeWasmDirectSelective (m : Module) (keepFns : Std.HashSet String)
     (shortMulhi : Bool := true) : Except String Module := do
+  let m := Unswitch.unswitchModule m
   let anyKept := !keepFns.isEmpty
   let m ← if anyKept then Scalarize.runSelective m keepFns.contains else Scalarize.run m
   let keepVec := anyKept || !m.funcs.any (fun f => f.locals.any (·.ty matches .vec ..))
   let m' ← legalizeWith { wasmCfg with keepMulhi := true, keepVec, shortMulhi } m
+  let m' ← checkExportBools m m'
   validate (some .wasm) m' (allowVec := keepVec)
   pure m'
 
@@ -1441,7 +1670,9 @@ keep `mulhiU`/`mulhiS` at 32/64 bits, and keep native 32/64-bit `ScalarPrim`s (`
 `subBorrow`, `clz`, `ctz`, `byteSwap`, `select`) for hardware PTX emission. -/
 def legalizeCuda (m : Module) : Except String Module := do
   let cfg := { wasmCfg with keepMulhi := true, keepVec := true, keepIdx64 := true, keepScalarPrim := true }
-  let m' ← legalizeWith cfg m
+  -- the CUDA printer prints structured `if`s only: every `switch` becomes its `ite` chain
+  -- before legalization widens the chain's `bv 1` tests
+  let m' ← legalizeWith cfg (Unswitch.unswitchModule m)
   validate (some .wasm) m' (allowVec := true) (allowIdx64 := true)
   pure m'
 
@@ -1466,17 +1697,26 @@ def legalize (t : Target) (m : Module) (shortMulhi : Bool := true) : Except Stri
     validate (some .c) m
     pure { m with target := some .c }
   | .wasm => do
-    -- the reference emitter has no SIMD: vectors become lanes first (`Scalarize`)
-    let m' ← legalizeWith { wasmCfg with shortMulhi } (← Scalarize.run m)
+    -- the reference emitter has no SIMD: vectors become lanes first (`Scalarize`), and no
+    -- `switch` (`WasmIsel`): each becomes its `ite` chain before the `bv 1` tests widen
+    let m0 ← Scalarize.run (Unswitch.unswitchModule m)
+    let m' ← legalizeWith { wasmCfg with shortMulhi } m0
+    let m' ← checkExportBools m0 m'
     validate (some .wasm) m'
     pure m'
   | .w32 => do
     if m.limits.heap ≥ 2 ^ 32 then
       throw s!"Legalize (w32): a heap limit of {m.limits.heap} bytes does not fit a 32-bit target"
-    let m1 ← legalizeWith { wasmCfg with shortMulhi, keepMulhi := true, keepFloat := true } (← Scalarize.run m)
+    -- the JS printer keeps 32-bit values signed and wider ones as BigInt, and the second
+    -- pass splits `bv 64`: every `switch` becomes its `ite` chain here, before the first
+    -- pass widens the chain's `bv 1` tests
+    let m := Unswitch.unswitchModule m
+    let m0 ← Scalarize.run m
+    let m1 ← legalizeWith { wasmCfg with shortMulhi, keepMulhi := true, keepFloat := true } m0
     -- `mulhiU 32` stays one instruction: the JS printer computes it exactly with two
     -- float products (`Backend.Js.binExpr`), the interpreter natively
     let m' ← legalizeWith { w32Cfg with shortMulhi, keepMulhi := true, keepFloat := true } m1
+    let m' ← checkExportBools m0 m'
     validate (some .w32) m'
     pure m'
 

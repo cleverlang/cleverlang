@@ -22,7 +22,12 @@ namespace Clever.Core.Strings
 partial def eraseTy : Ty → Ty
   -- a wide map (SPEC-v3 §2.13) is its record
   | .adt "std$Map" [k, v] =>
-    if MapGen.wide (MapGen.tyText v) then .record (MapGen.wideRec (toString k) (MapGen.tyText v))
+    -- an ordered map (§2.2) is its record too
+    if MapGen.ordKey (MapGen.tyText k) then .record (MapGen.ordRec (MapGen.tyText k) (some (MapGen.tyText v)))
+    else if MapGen.wide (MapGen.tyText v) then .record (MapGen.wideRec (toString k) (MapGen.tyText v))
+    else .buf .u8
+  | .adt "std$Set" [k] =>
+    if MapGen.ordKey (MapGen.tyText k) then .record (MapGen.ordRec (MapGen.tyText k) none)
     else .buf .u8
   | .str | .adt "std$Set" _ => .buf .u8
   | .array e n => .array (eraseTy e) n
@@ -31,6 +36,23 @@ partial def eraseTy : Ty → Ty
   | .adt n as => .adt n (as.map eraseTy)
   | .buf e => .buf (eraseTy e)
   | t => t
+
+/-- `Map` and `Set` replaced by what they are in memory, inside any type. `String` stays: a
+field's type tells the host interface how to render it, and its layout is that of `Bytes`. -/
+partial def eraseMaps : Ty → Ty
+  | t@(.adt "std$Map" [_, _]) | t@(.adt "std$Set" [_]) => eraseTy t
+  | .array e n => .array (eraseMaps e) n
+  | .slice e => .slice (eraseMaps e)
+  | .tuple ts => .tuple (ts.map eraseMaps)
+  | .adt n as => .adt n (as.map eraseMaps)
+  | .buf e => .buf (eraseMaps e)
+  | t => t
+
+def eraseData (d : DataDef) : DataDef :=
+  let field := fun (f : FieldDef) => { f with ty := eraseMaps f.ty }
+  { d with
+    fields := d.fields.map field
+    variants := d.variants.map fun v => { v with fields := v.fields.map field } }
 
 /-- Does the type mention `String`? -/
 partial def hasStr : Ty → Bool
@@ -49,6 +71,7 @@ def eraseFunc (f : Func) : Func :=
 /-- The program with `String` erased to `Bytes` (see the module comment). -/
 def erase (p : Program) : Program :=
   { p with
+    datas := p.datas.map eraseData
     funcs := p.funcs.map eraseFunc
     generics := p.generics.map eraseFunc
     ctFuncs := p.ctFuncs.map fun (n, f) => (n, eraseFunc f)

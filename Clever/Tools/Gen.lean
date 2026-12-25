@@ -71,6 +71,10 @@ structure GenEnv where
   env  : RecordEnv
   /-- Interesting numbers of the file (`Program.interestingNats`), capped. -/
   nats : List Nat
+  /-- Generate `Map<K, V>` and `Set<K>` (SPEC-v3 §7.2): as their entries (`mapEntries`), which
+  only `clever test` turns into maps (`Harness.materialize`, by the program's own `set`), so
+  the other tools, which see the erased `Bytes`, leave it off. -/
+  maps : Bool := false
 
 def GenEnv.ofProgram (p : Core.Program) : GenEnv :=
   { env := p.recordEnv, nats := p.interestingNats.take 96 }
@@ -92,12 +96,42 @@ def floatEdges (w : Width) : Array Nat :=
       0xfff0000000000000, 0x7ff8000000000000, 0x7fefffffffffffff, 0x0010000000000000,
       0x000fffffffffffff, 1, 0x8000000000000001]
 
+/-- The variant name of a generated map or set: `.variant (std$Map [K, V]) mapEntries [keys, values]`
+(a set: `[keys]`), its keys distinct; `Harness.materialize` inserts them in order. -/
+def mapEntries : String := "map$entries"
+
+/-- Can a map or set key of this type be generated (`Elab.mapTy`'s keys)? -/
+def mapKeyOk : Ty → Bool
+  | .bool | .uint .w8 | .uint .w16 | .uint .w32 | .uint .w64 | .buf (.uint .w8) | .str => true
+  | _ => false
+
+/-- Can a map value of this type be generated (one a map holds inline, `MapGen.sizeOf?`)? -/
+def mapValueOk : Ty → Bool
+  | .bool | .uint .w8 | .uint .w16 | .uint .w32 | .uint .w64 => true
+  | _ => false
+
+/-- Does a value of the type hold heap values (a buffer, a string, a map)? -/
+partial def GenEnv.holdsHeap (g : GenEnv) (seen : List String) : Ty → Bool
+  | .buf _ | .str | .adt "std$Map" _ | .adt "std$Set" _ => true
+  | .array e _ | .slice e => g.holdsHeap seen e
+  | .record r => !seen.contains r &&
+      (((g.env.find? r).map (·.fields.any (g.holdsHeap (r :: seen) ·.ty))).getD false)
+  | t@(.adt n _) => !seen.contains n && match g.env.enumDef? t with
+    | some d => d.variants.any (·.fields.any (g.holdsHeap (n :: seen) ·.ty))
+    | none => false
+  | _ => false
+
 /-- Can the tools make a value of this type? (`Vec` and tuples never are parameters.) A sum
 type (SPEC-v3 §1: an enum, `Option`, `Result`) can when every variant's fields can; a
 recursive one is generated with a depth bound (`randomD`). -/
 partial def GenEnv.canGenIn (g : GenEnv) (seen : List String) : Ty → Bool
   | .bool | .uint _ | .sint _ | .float _ _ | .unit => true
   | .array e _ | .slice e => g.canGenIn seen e
+  -- a map or set (SPEC-v3 §7.2): its entries, when `maps` is on
+  -- (only a parameter's own, or in an array or buffer: a record holding a map cannot be passed
+  -- by the host yet; values: the scalars a map holds inline, not a wide map's, SPEC-v3 §2.13)
+  | .adt "std$Map" [k, v] => g.maps && seen.isEmpty && mapKeyOk k && mapValueOk v
+  | .adt "std$Set" [k] => g.maps && seen.isEmpty && mapKeyOk k
   | .record r => match g.env.find? r with
     | some d => !seen.contains r && d.fields.all (g.canGenIn (r :: seen) ·.ty)
     | none => false
@@ -108,8 +142,9 @@ partial def GenEnv.canGenIn (g : GenEnv) (seen : List String) : Ty → Bool
         d.variants.all fun v => v.fields.all (g.canGenIn (n :: seen) ·.ty)
     | none => false
   | .vec .. | .tuple _ | .tvar _ => false
-  -- a buffer of scalars and a string (SPEC-v3 §2.2): generated like a slice
-  | .buf e => g.canGenIn seen e
+  -- a buffer of scalars and a string (SPEC-v3 §2.2): generated like a slice (not of elements
+  -- holding heap values: the host cannot pass one of those yet, `Interp.encodeH`)
+  | .buf e => g.canGenIn seen e && !g.holdsHeap [] e
   | .str => true
   | .rawPtr => false
 
@@ -158,6 +193,13 @@ partial def GenEnv.randomD (g : GenEnv) (depth : Nat) : Ty → GenM Value
     let mut xs := #[]
     for f in fs do xs := xs.push (← g.randomD depth f.ty)
     pure (.record r xs.toList)
+  | t@(.adt "std$Map" [k, v]) => do
+    let ks ← randomKeys depth k
+    let mut vs := #[]
+    for _ in ks do vs := vs.push (← g.randomD depth v)
+    pure (.variant t mapEntries [.buf k ks, .buf v vs.toList])
+  | t@(.adt "std$Set" [k]) => do
+    pure (.variant t mapEntries [.buf k (← randomKeys depth k)])
   | t@(.adt ..) => do
     match g.env.enumDef? t with
     | some d =>
@@ -191,6 +233,16 @@ partial def GenEnv.randomD (g : GenEnv) (depth : Nat) : Ty → GenM Value
       bs := bs ++ utf8Of c
     pure (.str bs.toList)
   | .rawPtr => pure (.uint .w64 0)
+where
+  /-- Distinct keys of a map or set: 0..16 drawn, one time in four 0..80 (beyond the 32 keys
+  of a node, so the tree has internal nodes), repeats dropped. -/
+  randomKeys (depth : Nat) (k : Ty) : GenM (List Value) := do
+    let n ← if (← randBelow 4) == 0 then randBelow 81 else randBelow 17
+    let mut ks : Array Value := #[]
+    for _ in [0:n] do
+      let x ← g.randomD depth k
+      unless ks.contains x do ks := ks.push x
+    pure ks.toList
 
 /-- Does a value of type `t` hold a recursive enum (a variant with a boxed field)? -/
 partial def GenEnv.holdsBoxed (g : GenEnv) (seen : List String) : Ty → Bool
@@ -224,6 +276,19 @@ partial def GenEnv.edgeCandsD (g : GenEnv) (depth : Nat) : Ty → Array Value
     let fs := ((g.env.find? r).map (·.fields)).getD []
     let cs := fs.map fun f => g.edgeCandsD depth f.ty
     (Array.range 3).map fun i => .record r (cs.map fun c => c[i % (max c.size 1)]!)
+  -- a map or set: empty, one entry, and the first distinct edge keys (with the first value)
+  | t@(.adt "std$Map" [k, v]) =>
+    let ks := ((g.edgeCandsD depth k).toList.eraseDups).take 4
+    match (g.edgeCandsD depth v)[0]? with
+    | some x =>
+      #[.variant t mapEntries [.buf k [], .buf v []],
+        .variant t mapEntries [.buf k (ks.take 1), .buf v ((ks.take 1).map fun _ => x)],
+        .variant t mapEntries [.buf k ks, .buf v (ks.map fun _ => x)]]
+    | none => #[]
+  | t@(.adt "std$Set" [k]) =>
+    let ks := ((g.edgeCandsD depth k).toList.eraseDups).take 4
+    #[.variant t mapEntries [.buf k []], .variant t mapEntries [.buf k (ks.take 1)],
+      .variant t mapEntries [.buf k ks]]
   -- a sum type: each variant once, its fields at their first edge candidate
   | t@(.adt ..) => match g.env.enumDef? t with
     | some d => d.variants.toArray.filterMap fun v =>
@@ -312,20 +377,44 @@ private def setLeaves (args : List Value) (ns : List Nat) : List Value :=
 /-- Shorten the slices and buffers among `args` while `bad` still holds: empty first, then halving. -/
 private partial def shrinkSlices (bad : List Value → Bool) (args : List Value) : List Value :=
   (List.range args.length).foldl (fun args i =>
-    let parts? : Option (List Value × (List Value → Value)) := match args[i]! with
-      | .buf e xs => some (xs, .buf e)
-      | .slice e xs => some (xs, .slice e)
+    -- the elements, a value with only the first `k`, and whether to step down one at a time
+    -- after halving (a map's entries: a counterexample of the fewest entries)
+    let parts? : Option (List Value × (Nat → Value) × Bool) := match args[i]! with
+      | .buf e xs => some (xs, fun k => .buf e (xs.take k), false)
+      | .slice e xs => some (xs, fun k => .slice e (xs.take k), false)
+      -- a map or set: fewer entries
+      | .variant t v (.buf ek ks :: rest) =>
+        if v != mapEntries then none else
+        some (ks, (fun k => .variant t v (.buf ek (ks.take k) :: rest.map fun
+          | .buf e xs => .buf e (xs.take k)
+          | x => x)), true)
       | _ => none
     match parts? with
-    | some (xs, mk) =>
-      let withLen (k : Nat) := args.set i (mk (xs.take k))
+    | some (xs, mk, step) =>
+      let withLen (k : Nat) := args.set i (mk k)
       let rec go (k : Nat) (fuel : Nat) : Nat :=
         if fuel == 0 || k == 0 then k
         else if bad (withLen (k / 2)) then go (k / 2) (fuel - 1) else k
+      let rec down (k : Nat) (fuel : Nat) : Nat :=
+        if fuel == 0 || k == 0 then k
+        else if bad (withLen (k - 1)) then down (k - 1) (fuel - 1) else k
       if xs.isEmpty then args
       else if bad (withLen 0) then withLen 0
-      else withLen (go xs.length 8)
+      else
+        let k := go xs.length 8
+        withLen (if step then down k 64 else k)
     | none => args) args
+
+/-- A generated map or set (`mapEntries`) with each key once, at its last value. -/
+def dedupMap : Value → Value
+  | .variant t v (.buf ek ks :: rest) =>
+    if v != mapEntries then .variant t v (.buf ek ks :: rest) else
+    let n := ks.length
+    let keep := (List.range n).filter fun i => !(((ks.drop (i + 1)).contains ks[i]!))
+    .variant t v (.buf ek (keep.map (ks[·]!)) :: rest.map fun
+      | .buf e xs => .buf e (keep.filterMap (xs[·]?))
+      | x => x)
+  | x => x
 
 /-- Shrink a failing input (SPEC-v1 §11.1): per scalar, 0 first, then halving, as long as
 `bad` still holds. Bounded, and the result always satisfies `bad` if the input does. -/
@@ -352,6 +441,10 @@ partial def shrink (bad : List Value → Bool) (args : List Value) : List Value 
             args := cand
           else break
     if args == before then break
+  -- a map whose keys shrank onto each other: each key once (the last value, as `set` keeps
+  -- it), then fewer entries again
+  let d := args.map dedupMap
+  if d != args && bad d then args := shrinkSlices bad d
   return args
 
 end Clever.Tools

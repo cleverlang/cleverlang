@@ -1649,7 +1649,7 @@ theorem sel_inst {E : Env} (hG : Good E) (hf : E.frame = none) (Γ : Src.Ctx) (n
   | .call .., _, _, _, hfr, _, _, _, _, _ => absurd hfr id
   | .halloc .., _, _, _, hfr, _, _, _, _, _ => absurd hfr id
   | .hfree .., _, _, _, hfr, _, _, _, _, _ => absurd hfr id
-  | .hrealloc .., _, _, _, hfr, _, _, _, _, _ => absurd hfr id
+  | .hrealloc .., _, _, _, hfr, _, _, _, _, _ | .arenaEnter .., _, _, _, hfr, _, _, _, _, _ | .arenaExit .., _, _, _, hfr, _, _, _, _, _ => absurd hfr id
 
 theorem sel_list {E : Env} (hG : Good E) (hf : E.frame = none) (Γ : Src.Ctx) (n : Nat) :
     ∀ (is : List Inst) (labels : List (Option String)) (code : List Instr),
@@ -1779,7 +1779,7 @@ theorem fragIB_sound (E : Env) : ∀ i, fragIB E i = true → FragI E i
   | .trunc .., h | .sext .., h | .alloca .., h | .dataAddr .., h
   | .memcpy .., h | .memset .., h | .prim .., h | .vload .., h | .vstore .., h | .par .., h
   | .copyBytes .., h | .fillBytes .., h | .call .., h | .halloc .., h | .hfree .., h
-  | .hrealloc .., h => by simp [fragIB] at h
+  | .hrealloc .., h | .arenaEnter .., h | .arenaExit .., h => by simp [fragIB] at h
 
 theorem fragLB_sound (E : Env) : ∀ is, fragLB E is = true → FragL E is
   | [], _ => trivial

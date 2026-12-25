@@ -13,11 +13,13 @@ namespace Clever.Cli
 /-- Options given anywhere on the command line. -/
 structure Opts where
   out : Option String := none
+  reflection : Option String := none
   target : Option String := none
   calls : Option String := none
   /-- Run `Flow.Optimize` for the C, wasm and WGSL paths (`--no-opt` clears it). -/
   optimize : Bool := true
-  /-- `clever wasm` through wasm32 C and clang (`--via-c`, the default route). -/
+  /-- `--via-c`, `--backend c`: `clever c F --exe` through C and `$CC`, not direct LLVM;
+  `clever wasm` through wasm32 C and clang (its default route). -/
   viaC : Bool := false
   /-- `clever wasm --direct`: Clever's own Wasm 2.0 emitter, no clang. -/
   direct : Bool := false
@@ -29,6 +31,9 @@ structure Opts where
   checkElisions : Bool := false
   /-- `--count-checks` (SPEC-v2 §7.3): the counting build of `clever c`. -/
   countChecks : Bool := false
+  /-- `--check-stack` (SPEC-v3 §2.5): `clever c` prints the stack costs of every check point
+  and fails if an export's chain exceeds `@limits(stack = ..)`. -/
+  checkStack : Bool := false
   /-- `--opt-off P1,P2,...` (SPEC-v2 §7.2): optimizer phases to turn off. -/
   optOff : List String := []
   /-- `--seed S` (SPEC-v3 §10.3): the seed of the deterministic task scheduler. -/
@@ -48,6 +53,13 @@ structure Opts where
   progArgs : List String := []
   /-- `--exe` (SPEC-v3 §4.5): `clever c` builds a native executable of `main(io: Io)`. -/
   exe : Bool := false
+  /-- `--keep-c` (with `--exe`): keep the C source as `<prog>.c` (and the parallel runtime in
+  `<prog>.rt/`) beside the executable; by default they are written to a temporary directory
+  that is removed once `$CC` has run. `-g` keeps them too: its debug information names the C
+  file. -/
+  keepC : Bool := false
+  natir : Bool := false
+  keepNatir : Bool := false
   /-- `--link F` (with `--exe`): more C sources or objects for `$CC`, such as the host of a
   `--caps=host` capability. -/
   links : List String := []
@@ -73,9 +85,12 @@ structure Opts where
   /-- `--split-units` (with `clever c F --exe`): the incremental build of `Pkg.Build`: split C
   units compiled in parallel, the Flow and object caches. -/
   splitUnits : Bool := false
-  /-- `--cache` (with `--exe`): the incremental build's caches with one C unit. -/
+  /-- `--cache` (with `--exe`): the incremental build's caches with one C unit. Without `--exe`
+  (`clever c`, `clever check`): the content-hash cache of `Build.Cache` in its default directory
+  when `$CLEVER_CACHE` is not set. -/
   cache : Bool := false
-  /-- `--no-cache`: the incremental build reads and writes no cache. -/
+  /-- `--no-cache`: the incremental build, and `clever c` and `clever check` (`Build.Cache`),
+  read and write no cache. -/
   noCache : Bool := false
   /-- `--jobs N`: parallel C compilations (default: the CPU count). -/
   jobs : Nat := 0
@@ -87,12 +102,26 @@ structure Opts where
   moves the cut points after it (more units are recompiled). -/
   unitOrder : Bool := false
   /-- `--cc-opt L` (with `--exe`, and with `--split-units` when no profile flag is given): the
-  C compiler's optimization level `-OL` instead of `-O2` (`0`..`3`, `s`, `z`). -/
+  C compiler's optimization level `-OL` instead of `-O3` (`0`..`3`, `s`, `z`). -/
   ccOpt : Option String := none
   /-- `--dev`, `--release`, `--asan`: the build profile of the incremental build. -/
   profile : Option String := none
   /-- `--platform P` (with `--exe`): build the executable for another machine (`Cross`). -/
   platform : Option String := none
+  /-- `--cleverlibc`: the runtime written in Clever. Direct LLVM has no other; with `--via-c`
+  it takes the place of `runtime/clever_io.c`. -/
+  cleverlibc : Bool := false
+  /-- `--llvm`, `--backend llvm`: direct LLVM. The default of `--exe`, but asked for by name it
+  never gives way to C (`Opts.forcesLLVM`). -/
+  llvm : Bool := false
+  /-- `--keep-ll` (with `--exe`): keep the LLVM IR beside the executable. -/
+  keepLL : Bool := false
+  /-- `--cpu C` (direct LLVM): the x86-64 level the program needs (`Backend.C.x86Cpus`). -/
+  cpu : Option String := none
+  /-- `--backend X` for an X that is none. -/
+  badBackend : Option String := none
+  /-- `--cgu N` (with `--exe`): number of parallel LLVM codegen units (`none` = auto). -/
+  cgu : Option Nat := none
   /-- `--print-sandbox` (with `--exe`): print the capabilities the build can exercise and the
   kernel sandbox `--sandbox` derives from them, instead of building. -/
   printSandbox : Bool := false
@@ -104,6 +133,7 @@ def parseOpts (args : List String) : List String × Opts :=
 where
   go : List String → List String → Opts → List String × Opts
     | "-o" :: p :: rest, pos, o => go rest pos { o with out := some p }
+    | "--emit-reflection" :: p :: rest, pos, o => go rest pos { o with reflection := some p }
     | "--target" :: t :: rest, pos, o => go rest pos { o with target := some t }
     | "--calls" :: f :: rest, pos, o => go rest pos { o with calls := some f }
     | "--no-opt" :: rest, pos, o => go rest pos { o with optimize := false }
@@ -114,6 +144,7 @@ where
     | "--require-noabort" :: rest, pos, o => go rest pos { o with requireNoabort := true }
     | "--verify" :: rest, pos, o => go rest pos { o with verify := true }
     | "--count-checks" :: rest, pos, o => go rest pos { o with countChecks := true }
+    | "--check-stack" :: rest, pos, o => go rest pos { o with checkStack := true }
     | "--caps=host" :: rest, pos, o => go rest pos { o with host := { o.host with caps := true } }
     | "--caps=model" :: rest, pos, o => go rest pos { o with host := { o.host with caps := false } }
     | "--trap=return" :: rest, pos, o => go rest pos { o with host := { o.host with trapReturn := true } }
@@ -129,6 +160,11 @@ where
     | "--clock" :: s :: rest, pos, o =>
       go rest pos { o with clock := (Driver.parseNat? s).getD o.clock }
     | "--exe" :: rest, pos, o => go rest pos { o with exe := true }
+    | "--backend" :: "natir" :: rest, pos, o
+    | "--backend=natir" :: rest, pos, o
+    | "--natir" :: rest, pos, o => go rest pos { o with natir := true }
+    | "--keep-natir" :: rest, pos, o => go rest pos { o with keepNatir := true }
+    | "--keep-c" :: rest, pos, o => go rest pos { o with keepC := true }
     | "--split-units" :: rest, pos, o => go rest pos { o with splitUnits := true }
     | "--cache" :: rest, pos, o => go rest pos { o with cache := true }
     | "--no-cache" :: rest, pos, o => go rest pos { o with noCache := true }
@@ -139,6 +175,15 @@ where
     | "--dev" :: rest, pos, o => go rest pos { o with profile := some "dev" }
     | "--release" :: rest, pos, o => go rest pos { o with profile := some "release" }
     | "--asan" :: rest, pos, o => go rest pos { o with profile := some "asan" }
+    | "--llvm" :: rest, pos, o | "--backend" :: "llvm" :: rest, pos, o
+    | "--backend=llvm" :: rest, pos, o => go rest pos { o with llvm := true }
+    | "--backend" :: "c" :: rest, pos, o | "--backend=c" :: rest, pos, o => go rest pos { o with viaC := true }
+    | "--backend" :: b :: rest, pos, o => go rest pos { o with badBackend := some b }
+    | "--keep-ll" :: rest, pos, o => go rest pos { o with keepLL := true }
+    | "--cgu" :: n :: rest, pos, o => go rest pos { o with cgu := Driver.parseNat? n }
+    | "--cleverlibc" :: rest, pos, o => go rest pos { o with cleverlibc := true }
+    | "--cpu" :: c :: rest, pos, o =>
+      go rest pos { o with cpu := some c, host := { o.host with x86Level := Backend.C.x86LevelOf (some c) } }
     | "--platform" :: p :: rest, pos, o => go rest pos { o with platform := some p }
     | "--root" :: d :: rest, pos, o => go rest pos { o with root := some d }
     | "--net" :: f :: rest, pos, o => go rest pos { o with net := some f }
@@ -156,8 +201,35 @@ where
     | a :: rest, pos, o =>
       if a.startsWith "--interp=" then go rest pos { o with interp := some (a.drop 9).toString }
       else if a.startsWith "--tv=" then go rest pos { o with tv := some (a.drop 5).toString }
+      else if a.startsWith "--backend=" then go rest pos { o with badBackend := some (a.drop 10).toString }
+      else if a.startsWith "--cgu=" then go rest pos { o with cgu := Driver.parseNat? (a.drop 6).toString }
       else go rest (pos ++ [a]) o
     | [], pos, o => (pos, o)
+
+/-! ## The backend of a native executable
+
+`clever c F --exe` and `clever build` make an executable by direct LLVM and `cleverlibc`.
+`--via-c` (`--backend c`) takes C and the C compiler instead, and so does an option only that
+route has (`Opts.needsC`), unless LLVM was asked for by name: then the two are an error. -/
+
+/-- Is LLVM asked for by name, or by an option only it has? -/
+def Opts.forcesLLVM (o : Opts) : Bool := o.llvm || o.keepLL || o.cgu.isSome || o.cpu.isSome
+
+/-- The options given that direct LLVM and `cleverlibc` do not have. -/
+def Opts.needsC (o : Opts) : List String :=
+  let on (b : Bool) (n : String) := if b then [n] else []
+  on (!o.links.isEmpty) "--link" ++ on (o.profile == some "asan") "--asan" ++ on o.debug "-g" ++
+  on o.keepC "--keep-c" ++ on o.splitUnits "--split-units" ++ on o.host.caps "--caps=host" ++
+  on o.host.trapReturn "--trap=return" ++ on o.host.heapHost "--heap=host" ++ on o.host.dit "--dit" ++
+  on o.checkElisions "--check-elisions" ++ on o.countChecks "--count-checks"
+
+/-- LLVM by name (`flag`) with options that need C. -/
+def llvmConflict (flag : String) (needsC : List String) : String :=
+  s!"clever: {flag} is of the LLVM backend, which does not support {", ".intercalate needsC}; use --backend c (or --via-c) instead"
+
+/-- The option that asks for LLVM, for messages. -/
+def Opts.llvmFlag (o : Opts) : String :=
+  if o.llvm then "--llvm" else if o.keepLL then "--keep-ll" else if o.cgu.isSome then "--cgu" else "--cpu"
 
 /-- The modes of `--tv` (SPEC-v3 §6.12). -/
 def tvModes : List String := ["off", "on", "strict", "log"]

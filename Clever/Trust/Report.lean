@@ -85,11 +85,12 @@ def build (core : Core.Program) (r : Route) (optimize : Bool)
     -- `Driver.toFlowWasmC`, with the optimizer's log
     let (m, notes) ← Flow.Lower.lowerProgramWith core (optimize && opts.on "expand") false
       optimize (if optimize then proven else [])
-    let (m, elisions, linear) ← if optimize then Flow.Optimize.optimizeFull m false opts
+    let (m, elisions, linear) ← if optimize then Flow.Optimize.optimizeFull m false (Driver.wasmOpts m opts)
       else pure (m, [], {})
     let pre := m
     let m ← Flow.Legalize.legalizeWasmC m
     let m ← if optimize then Flow.Optimize.cleanup m else pure m
+    let m := if optimize then Flow.StackSlots.run m else m
     pure { built := { module := m, notes, elisions, linear }, preLegal := pre }
 
 /-! ## Facts about a module -/
@@ -98,13 +99,16 @@ partial def anyInst (p : Flow.Inst → Bool) (xs : List Flow.Inst) : Bool := xs.
   p i || match i with
     | .block _ b | .loop _ b => anyInst p b
     | .ite _ t e => anyInst p t || anyInst p e
+    | .switch _ _ as d => as.any (anyInst p ·.2) || anyInst p d
     | _ => false
 
 def Flow.Module.anyInst (m : Flow.Module) (p : Flow.Inst → Bool) : Bool :=
   m.funcs.any fun f => Clever.Trust.anyInst p f.body
 
 def usesHeap (m : Flow.Module) : Bool :=
-  Flow.Module.anyInst m fun | .halloc .. | .hfree .. | .hrealloc .. => true | _ => false
+  Flow.Module.anyInst m fun
+    | .halloc .. | .hfree .. | .hrealloc .. | .arenaEnter .. | .arenaExit .. => true
+    | _ => false
 
 def usesPar (m : Flow.Module) : Bool :=
   Flow.Module.anyInst m fun | .par .. => true | _ => false
@@ -280,7 +284,7 @@ private def rawOpName : Core.SliceOp → Option String
 
 mutual
 private partial def syntaxUnsafeBlocksE : Syntax.Expr → List Syntax.Expr
-  | .call _ "unsafe" [.mk _ none b@(.block ..)] => b :: syntaxUnsafeBlocksE b
+  | .call _ "unsafe" [.mk _ none b@(.block ..) _] => b :: syntaxUnsafeBlocksE b
   | .unary _ _ a | .field _ a _ | .tupleField _ a _ | .tryE _ a | .unwrap _ a | .isE _ a .. =>
     syntaxUnsafeBlocksE a
   | .binary _ _ l r | .index _ l r | .elvis _ l r =>
@@ -300,6 +304,7 @@ private partial def syntaxUnsafeBlocksE : Syntax.Expr → List Syntax.Expr
     syntaxUnsafeBlocksE s ++ arms.flatMap (fun a => syntaxUnsafeBlocksE a.body) ++
       (e.map syntaxUnsafeBlocksE |>.getD [])
   | .block _ ss | .lambda _ _ ss => ss.flatMap syntaxUnsafeBlocksS
+  | .arena _ b => syntaxUnsafeBlocksE b
   | .arrayLit _ es | .tuple _ es | .strLit _ _ es => es.flatMap syntaxUnsafeBlocksE
   | .arrayRepeat _ e _ => syntaxUnsafeBlocksE e
   | .parReduce _ _ g _ srcs b =>
@@ -410,20 +415,239 @@ partial def usesSigned (xs : List Flow.Inst) : Bool := xs.any fun
   | .sext .. => true
   | .block _ b | .loop _ b => usesSigned b
   | .ite _ t e => usesSigned t || usesSigned e
+  | .switch _ _ as d => as.any (usesSigned ·.2) || usesSigned d
   | _ => false
 
 def mib (n : Nat) : String :=
   if n % (1024 * 1024) == 0 then s!"{n / (1024 * 1024)} MiB"
   else if n % 1024 == 0 then s!"{n / 1024} KiB" else s!"{n} B"
 
+/-! ## What the build uses
+
+SPEC-v3 §6.1: a row appears only when the build uses the component. A program that imports
+one `std` module has all of `std` (its externs, capability classes, laws and functions) in its
+Core; the report shows only what the program's own code reaches. -/
+
+/-- Where a declaration is: its file, its line there, and whether it is the program's own (in
+the entry file, or a file of the root package) rather than a dependency's, `std`'s or a
+prelude's. -/
+structure Place where
+  file : String
+  line : Nat
+  own  : Bool
+  deriving Inhabited
+
+/-- The words and single symbols of a text (`\n` kept, other blanks dropped). -/
+def textTokens (text : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut w := ""
+  for c in text.toList do
+    if c.isAlphanum || c == '_' then w := w.push c
+    else
+      if !w.isEmpty then out := out.push w; w := ""
+      if c == '\n' || !c.isWhitespace then out := out.push (String.singleton c)
+  if !w.isEmpty then out := out.push w
+  return out
+
+/-- The names a text declares: the identifier after `fun` (after its type parameters,
+`fun <T> f`; `A` of `fun A.m`), `data`, `class`, `enum`, `trait`, `law`, `record`, `object` or
+`instance`; the identifiers of an `impl` line; and for `@derive(Eq, Show)` on a type `P`,
+the instance keys `Eq<P` and `Show<P` (`instKey`). Enough to tell which file a declaration's
+position is in (`Files.place`); not a parser. -/
+def declWords (text : String) : Std.HashSet String := Id.run do
+  let kws := ["fun", "data", "class", "enum", "trait", "law", "record", "object", "instance"]
+  let toks := textTokens text
+  let mut h : Std.HashSet String := {}
+  let mut derives : List String := []
+  let mut i := 0
+  while i < toks.size do
+    let t := toks[i]!
+    if t == "@" && toks[i+1]? == some "derive" && toks[i+2]? == some "(" then
+      -- the traits up to the closing parenthesis, for the type the next keyword declares
+      let mut j := i + 3
+      while j < toks.size && toks[j]! != ")" do
+        if (toks[j]!.front).isAlpha then derives := toks[j]! :: derives
+        j := j + 1
+      i := j
+    else if kws.contains t then
+      -- skip the type parameters of `fun <T> f`
+      let mut j := i + 1
+      if toks[j]? == some "<" then
+        let mut depth := 0
+        while j < toks.size do
+          if toks[j]! == "<" then depth := depth + 1
+          if toks[j]! == ">" then depth := depth - 1
+          j := j + 1
+          if depth == 0 then break
+      if let some n := toks[j]? then
+        if (n.front).isAlpha || n.front == '_' then
+          h := h.insert n
+          if t != "fun" && t != "law" then
+            for d in derives do h := h.insert (d ++ "<" ++ n)
+            derives := []
+      i := j
+    else if t == "impl" then
+      let mut j := i + 1
+      while j < toks.size && toks[j]! != "{" && toks[j]! != "\n" do
+        h := h.insert toks[j]!
+        j := j + 1
+      i := j
+    else i := i + 1
+  return h
+
+/-- The names a text declares as module-template instances (`instance Fp = PastaField(..)`):
+their functions have the positions of the template's lines, which may be in another file. -/
+def instanceWords (text : String) : Std.HashSet String := Id.run do
+  let mut h : Std.HashSet String := {}
+  for l in text.splitOn "\n" do
+    let t := l.trimAsciiStart.toString
+    if t.startsWith "instance " then
+      let n := String.ofList ((t.drop 9).toString.toList.takeWhile fun c => c.isAlphanum || c == '_')
+      unless n.isEmpty do h := h.insert n
+  return h
+
+/-- A file of the build: its first line in the combined source, its line count, its path,
+whether it is the program's own, and the names it declares. -/
+structure FileSpan where
+  start : Nat
+  lines : Nat
+  path : String
+  own : Bool
+  decls : Std.HashSet String
+
+/-- The files of a build (`Pkg.segments`; the entry first), and the compiler's preludes
+(`Driver.withPrelude` and the rest), whose declarations keep the positions of their own text. -/
+structure Files where
+  files : List FileSpan := []
+  preludes : List (String × Std.HashSet String) := []
+  /-- Module-template instances, and whether the program's own files declare them. -/
+  instances : Std.HashMap String Bool := {}
+  deriving Inhabited
+
+def Files.ofSrc (file : String) (src : Option String) : Files :=
+  let preludes := [("hw", Driver.hwPrelude), ("gpu", Driver.gpuPrelude), ("text", Driver.textPrelude),
+    ("ord", Driver.ordPrelude), ("ord_text", Driver.ordTextPrelude), ("show", Driver.showPrelude),
+    ("codec", Driver.codecPrelude), ("json", Driver.jsonPrelude), ("io", Driver.ioPrelude),
+    ("unsafe", Driver.unsafePrelude), ("mmio", Driver.mmioPrelude)].map fun (n, t) =>
+      (s!"Clever/Prelude/{n}.clvr", declWords t)
+  match src with
+  | some s =>
+    if !Pkg.isCombined s then
+      { files := [{ start := 1, lines := (s.splitOn "\n").length, path := file, own := true, decls := declWords s }],
+        preludes, instances := (instanceWords s).fold (fun h n => h.insert n true) {} }
+    else
+      let (segs, _) := Pkg.segments s
+      let rootPkg := ((segs.find? (·.isEntry)).map (·.pkg)).getD ""
+      let isOwn (g : Pkg.Seg) := g.isEntry || (!rootPkg.isEmpty && g.pkg == rootPkg && g.pkg != "std")
+      { files := segs.map fun g =>
+          { start := g.start, lines := (g.text.splitOn "\n").length,
+            path := if g.isEntry then file else g.path, own := isOwn g, decls := declWords g.text },
+        preludes,
+        instances := segs.foldl (fun h g => (instanceWords g.text).fold (fun h n =>
+          h.insert n (isOwn g || h.getD n false)) h) {} }
+  | none => { preludes }
+
+/-- The instance a trait member's name is of: `Eq<P` for `Eq.eq<P>`, `Eq.reflexive<P>` or
+`Eq.eq<P<U8>>` (the trait and the head of the type), matched against `@derive` (`declWords`). -/
+def instKey (n : String) : String :=
+  let n := ((n.splitOn "::").getLast?).getD n
+  match n.splitOn "<" with
+  | tr :: rest@(_ :: _) =>
+    let ty := String.ofList (("<".intercalate rest).toList.takeWhile fun c => c.isAlphanum || c == '_')
+    ((tr.splitOn ".").headD tr) ++ "<" ++ ty
+  | _ => ""
+
+/-- The source name a Core name comes from: `A` of a method `A$m`, `Eq` of `Eq.eq<U64>`,
+`pick` of an instance `pick<U64>`, `f` of a dependency's `pkg::file::f`. -/
+def sourceWord (n : String) : String :=
+  let n := ((n.splitOn "::").getLast?).getD n
+  String.ofList (n.toList.takeWhile fun c => c != '$' && c != '.' && c != '<' && c != ':')
+
+/-- Where the declaration `name` at combined-source line `line` is: the file whose lines hold
+`line` when that file declares the name; else the prelude that does (the prelude's line);
+else the compiler made it (a map instance, a derived impl...). -/
+def Files.place (fs : Files) (name : String) (line : Nat) : Place :=
+  let w := sourceWord name
+  let notInFile : Place := match fs.preludes.find? (·.2.contains w) with
+    | some (p, _) => { file := p, line, own := false }
+    | none => { file := "generated", line, own := false }
+  match fs.files.find? fun f => f.start ≤ line && line < f.start + f.lines with
+  | some f =>
+    if f.decls.contains w || f.decls.contains (instKey name) then
+      { file := f.path, line := line + 1 - f.start, own := f.own }
+    else match fs.instances.get? w with
+      -- a function of a module-template instance: at the template's line, the program's own
+      -- when the instance is declared in its own files
+      | some own => { file := f.path, line := line + 1 - f.start, own := own || f.own }
+      | none => notInFile
+  | none => notInFile
+
+/-- What the build uses: every function the program's own code reaches (its exports,
+`main` and every function declared in its own files, through calls in bodies, `requires`,
+`ensures`, `decreases`, `@native` alternatives and `models`), and every function the
+emitted code calls (`Backend.C.dropUnreachable` of the build's module, so nothing the
+build runs is left out). -/
+structure Used where
+  files : Files
+  funcs : Std.HashSet String
+
+def Used.has (u : Used) (f : String) : Bool := u.funcs.contains f
+
+def usedOf (i : Input) : Used := Id.run do
+  let core := i.core
+  let files := Files.ofSrc i.file i.src
+  let live := Backend.C.dropUnreachable i.build.built.module
+  let flowNames := live.funcs.map fun g => ((g.name.dropSuffix "$impl").toString)
+  let externs := (Backend.C.flatInsts (live.funcs.flatMap (·.body))).filterMap fun
+    | .call .extern _ n _ => some n
+    | _ => none
+  let roots := (core.funcs.filter fun f =>
+    f.isExport || f.name == "clever_main" || (files.place f.name f.pos.line).own).map (·.name)
+  let mut seen : Std.HashSet String := {}
+  let mut todo := roots ++ flowNames ++ externs
+  while !todo.isEmpty do
+    let n := todo.head!
+    todo := todo.tail
+    if seen.contains n then continue
+    seen := seen.insert n
+    if let some f := core.findFunc? n then
+      let es := f.codeExprs ++ f.ensures.map (·.claim) ++ f.decreases
+      todo := es.flatMap Core.Expr.callees ++ f.native.toList ++ f.models.toList ++ todo
+  return { files, funcs := seen }
+
+/-- Is law `n` (a `law`, or `f.ensures.k`) about what the build uses: declared in the
+program's own files, or about a function the build uses? -/
+def Used.law (u : Used) (i : Input) (n : String) : Bool :=
+  match i.core.findLaw? n with
+  | some l => (u.files.place l.name l.pos.line).own || l.claim.callees.any u.has
+  | none =>
+    match n.splitOn ".ensures." with
+    | [f, _] => u.has f
+    | _ =>
+      -- a law only the Lean model states for a trait instance (`Eq.lawful<I8>`): used when
+      -- a method of that instance is (`Eq.eq<I8>`)
+      match n.splitOn "<" with
+      | tr :: _ :: _ =>
+        let trait := (tr.splitOn ".").headD tr
+        let args := (n.drop tr.length).toString
+        u.funcs.toList.any fun g => g.startsWith (trait ++ ".") && g.endsWith args
+      | _ => true
+
+/-- Is capability refinement `C ⊑ M` used: a member of `C` or `M` is used, or a used host
+symbol has a model function in `M` (`Program.worldModels`)? -/
+def Used.cap (u : Used) (core : Core.Program) (c m : String) : Bool :=
+  u.funcs.toList.any (fun n => n.startsWith (c ++ "$") || n.startsWith (m ++ "$")) ||
+    core.worldModels.any fun (sym, model) => u.has sym && model.startsWith (m ++ "$")
+
 /-- The per-function blocks of SPEC-v1 §12: text lines and JSON objects. -/
-def functionBlocks (i : Input) (statuses : List (String × String × List String)) :
+def functionBlocks (i : Input) (u : Used) (statuses : List (String × String × List String)) :
     List String × List J := Id.run do
   let core := i.core
   let built := i.build.built
   let mut lines : List String := []
   let mut js : List J := []
   for f in core.funcs do
+    unless u.has f.name do continue
     -- a function with `requires` is the wrapper `f` and the body `f$impl`
     let mine (g : String) := g == f.name || g == Core.implName f.name
     let flows := built.module.funcs.filter (mine ·.name)
@@ -437,7 +661,8 @@ def functionBlocks (i : Input) (statuses : List (String × String × List String
     let sched := built.sched.filter fun l => mine l.func && l.regions + l.skipped > 0
     if f.ensures.isEmpty && remaining.isEmpty && removed.isEmpty && assumed.isEmpty &&
       sched.isEmpty then continue
-    lines := lines ++ [s!"function {f.name}  ({i.file}:{f.pos.line})"]
+    let loc := u.files.place f.name f.pos.line
+    lines := lines ++ [s!"function {f.name}  ({loc.file}:{loc.line})"]
     let mut lawsJ : List J := []
     for (e, k) in f.ensures.zipIdx do
       let name := Core.ensuresName f.name k
@@ -459,7 +684,7 @@ def functionBlocks (i : Input) (statuses : List (String × String × List String
       lines := lines ++ [s!"  schedule    reordered      {l.regions} regions ({l.items} items), validated" ++
         (if l.skipped > 0 then s!"; {l.skipped} over {Flow.Sched.maxRegion} items left as written" else "")]
     js := js ++ [.obj [
-      ("name", .str f.name), ("line", .num f.pos.line), ("laws", .arr lawsJ),
+      ("name", .str f.name), ("file", .str loc.file), ("line", .num loc.line), ("laws", .arr lawsJ),
       ("remaining", countJ remaining),
       ("removed", .arr (checksOut.map fun e =>
         .obj [("reason", .str (reasonName e.reason)), ("by", .str e.by_)])),
@@ -485,7 +710,7 @@ def wordTranslated (core : Core.Program) (n : String) : Bool :=
     | _ => false
 
 /-- The rows of the report. -/
-def rows (i : Input) (statuses : List (String × String × List String)) : List Row := Id.run do
+def rows (i : Input) (u : Used) (statuses : List (String × String × List String)) : List Row := Id.run do
   let core := i.core
   let built := i.build.built
   let m := built.module
@@ -550,7 +775,7 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
     rs := add { sec := "proven", label := "noabort",
                 text := s!"{naProven.length} (excluding resource, boundary and host traps; strict {strict.length})",
                 items := naProven.map fun l => .str ((l.drop 12).toString) } rs
-  let insts := core.funcs.filter (·.instOf.isSome)
+  let insts := core.funcs.filter fun f => f.instOf.isSome && u.has f.name
   if !insts.isEmpty && monoProven then
     rs := add { sec := "proven", label := "mono instances",
                 text := s!"{insts.length} (`.mono` theorems checked with the model by `clever prove`)",
@@ -592,14 +817,23 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
   let tv := built.linear.tv
   let tvOk := tv.filter (·.ok)
   let tvBad := tv.filter (!·.ok)
+  let linRechecked := (tv.map (·.linRechecked.length)).sum
+  let linAssumed := (tv.map (·.linAssumed.length)).sum
+  let linText := if linRechecked == 0 && linAssumed == 0 then
+      "linear removals: none"
+    else if linAssumed == 0 then
+      s!"linear removals: {linRechecked} re-derived (proven certificate checker)"
+    else
+      s!"linear removals: {linRechecked} re-derived, {linAssumed} assumed from the linear engine's walk (certificate checked, premises not re-derived)"
   unless tv.isEmpty do
     rs := add { sec := "checked", label := "optimizer",
                 text := s!"{tvOk.length} of {tv.length} functions: the output refines the input, checked at compile time (SPEC-v3 §6.12); " ++
                   s!"inlining (in {(tv.filter (·.inlining)).length} of {tv.length}; the inliners emit a certificate), " ++
                   "fold, prune, promote, field shadows, zero fills, ghost code: validated (unproved checker, proven value rules); " ++
-                  "linear removals: validated (proven certificate checker)",
+                  linText,
                 items := tv.map fun v => .obj [("function", .str v.func), ("validated", .bool v.ok),
-                  ("inlining", .bool v.inlining), ("why", .str v.why), ("inliningWhy", .str v.inlWhy)] } rs
+                  ("inlining", .bool v.inlining), ("why", .str v.why), ("inliningWhy", .str v.inlWhy),
+                  ("linRechecked", .num v.linRechecked.length), ("linAssumed", .num v.linAssumed.length)] } rs
   unless tvBad.isEmpty do
     rs := add { sec := "tested", label := "not validated",
                 text := s!"{tvBad.length} functions the optimizer's validator could not check: " ++
@@ -610,8 +844,10 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
     ["Effects", "Secrecy"] ++ (if par then ["ParOutline"] else []) ++
     ["Ownership", "Moves"] ++ (if insts.isEmpty then [] else ["Mono"]) ++ ["Lower"] ++
     (if i.optimize then ["Optimize (" ++ (if tv.any (!·.inlining) then "inlining in some functions, " else "") ++
-      "loop expansion in Lower: not validated)"] else []) ++
+      "loop expansion in Lower" ++ (if tv.any (·.switchFold) then ", switch folding" else "") ++
+      ": not validated)"] else []) ++
     (if built.sched.isEmpty then [] else ["Sched"]) ++ ["Legalize"] ++
+    (if i.optimize then ["StackSlots"] else []) ++
     [match i.route with
      | .c => "C printer" | .wasmC => "C printer (wasm32)"]
   rs := add { sec := "tested", label := "passes",
@@ -653,11 +889,67 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
   if i.host.sandbox || core.netPolicy.isSome then
     let caps := Backend.Sandbox.capsOf m
     let ports := match core.netPolicy with
-      | some p => if caps.net then s!" (@sandbox: TCP connect {p.connect}, listen {p.listen})" else ""
+      | some p =>
+        let tcp := if caps.net then [s!"TCP connect {p.connect}, listen {p.listen}"] else []
+        -- `read = [..]`: readable beneath, never writable (a path inside the Fs root: exit 70)
+        let rd := if p.read.isEmpty then [] else [s!"read-only {p.read}"]
+        if tcp.isEmpty && rd.isEmpty then "" else s!" (@sandbox: {"; ".intercalate (tcp ++ rd)})"
       | none => ""
     rs := add { sec := "tested", label := "kernel sandbox",
                 text := s!"{", ".intercalate caps.names}{ports}: what main's reachable code can call; the executable installs it before main (macOS Seatbelt, tests/sandbox/run.sh; Linux Landlock + seccomp-bpf, tests/sandbox/linux.sh) and exits 70 if it cannot",
                 items := caps.names.map .str } rs
+  -- Attribute native operations to the embedded definition, never to a
+  -- similarly named user declaration. Use the optimized live call graph.
+  if i.route == .c then
+    let ops := ((Backend.C.flatInsts (secretLive.funcs.flatMap (·.body))).filterMap fun
+      | .call .extern _ n _ =>
+        if (core.findFunc? n).any (·.origin == .ioPrelude) then some n else none
+      | _ => none).eraseDups
+    unless ops.isEmpty do
+      rs := add { sec := "trusted", label := "privileged I/O",
+                  text := ", ".intercalate ops, items := ops.map .str } rs
+      -- The C stack adapters supply short-lived storage. Follow their entry
+      -- points too, then walk the private unit without rooting unused exports.
+      let roots := ops.map fun
+        | "clever_io_print_u64" => "sysio_decimal"
+        | "clever_io_read_byte" => "sysio_readByte"
+        | "clever_io_random" => "sysio_random"
+        | "clever_fs_file_size" | "clever_fs_size" => "sysio_size"
+        | "clever_fs_stat" => "sysio_stat"
+        | "clever_fs_mtime" => "sysio_mtime"
+        | "clever_fs_links" => "sysio_links"
+        | "clever_fs_read_link" => "sysio_readLink"
+        | "clever_fs_rename" => "sysio_rename"
+        | "clever_fs_is_dir" => "sysio_isDir"
+        | "clever_fs_set_mode" => "sysio_setMode"
+        | "clever_fs_copy_owner" => "sysio_copyOwner"
+        | "clever_fs_mkdir" | "clever_fs_remove" => "sysio_mutate"
+        | "clever_fs_map_read" => "sysio_mapRead"
+        | "clever_net_send_file" => "sysio_sendFile"
+        | "clever_net_watch" => "sysio_watch"
+        | "clever_net_watch_batch" => "sysio_batch"
+        | "clever_net_wait" => "sysio_poll"
+        | "clever_fs_move_to" => "sysio_move"
+        | "clever_fs_scan_unlink" => "sysio_scanUnlink"
+        | "clever_fs_scan_open" | "clever_fs_scan_open_file" => "sysio_scanOpen"
+        | "clever_fs_scan_read" | "clever_fs_scan_read_full" => "sysio_scanRead"
+        | "clever_fs_scan_read_slim" | "clever_fs_scan_read_names" => "sysio_scanSlim"
+        | "clever_fs_scan_read_file" => "sysio_scanReadFile"
+        | "clever_fs_scan_close" => "sysio_retire"
+        | "clever_fs_entry" => "sysio_collect"
+        | n => n
+      if let .ok sys := Driver.systemCore Core.Platform.host then
+        let leaves := (sys.reach roots).filter (·.startsWith "sysabi_")
+        unless leaves.isEmpty do
+          rs := add { sec := "trusted", label := "private platform calls",
+                      text := ", ".intercalate leaves, items := leaves.map .str } rs
+      let assumptions := ["POSIX ABI and syscall results", "valid model and buffer borrows for the duration of each call"] ++
+        (if ops.any (·.startsWith "clever_fs_") then ["pinned directory descriptors and kernel no-follow semantics"] else []) ++
+        (if ops.any (·.startsWith "clever_net_") then ["socket descriptor ownership and readiness notifications"] else []) ++
+        (if ops.any (·.startsWith "clever_io_random") then ["OS entropy unless CLEVER_SEED is set"] else []) ++
+        (if ops.any (·.startsWith "clever_jit_") then ["dynamic executable code generation (JIT) and handle-table isolation"] else [])
+      rs := add { sec := "assumed", label := "platform I/O",
+                  text := ", ".intercalate assumptions, items := assumptions.map .str } rs
   -- assumed
   let notProven := statuses.filter fun (_, st, _) => !isProven st && st != "failed"
   unless notProven.isEmpty do
@@ -668,7 +960,7 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
     rs := add { sec := "assumed", label := "mono instances",
                 text := s!"{insts.length} (`.mono` theorems not checked: no manifest for this code)",
                 items := insts.map fun f => .str f.name } rs
-  let externs := core.funcs.filter (·.isExtern)
+  let externs := core.funcs.filter fun f => f.isExtern && u.has f.name
   unless externs.isEmpty do
     rs := add { sec := "assumed", label := "extern contracts",
                 text := s!"{externs.length}: " ++ ", ".intercalate (externs.map fun f =>
@@ -677,10 +969,11 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                   ("models", match f.models with | some g => .str g | none => .null),
                   ("requires", .arr (f.requires.map (.str ·.text))),
                   ("ensures", .arr (f.ensures.map (.str ·.text)))] } rs
-  unless core.caps.isEmpty do
+  let caps := core.caps.filter fun (c, mm) => u.cap core c mm
+  unless caps.isEmpty do
     rs := add { sec := "assumed", label := "capability refinements",
-                text := s!"{core.caps.length}: " ++ ", ".intercalate (core.caps.map fun (c, mm) => s!"{c} ⊑ {mm}"),
-                items := core.caps.map fun (c, mm) => .obj [("class", .str c), ("model", .str mm)] } rs
+                text := s!"{caps.length}: " ++ ", ".intercalate (caps.map fun (c, mm) => s!"{c} ⊑ {mm}"),
+                items := caps.map fun (c, mm) => .obj [("class", .str c), ("model", .str mm)] } rs
   let hosts := core.funcs.filter fun f => f.isExport && f.params.any (·.mode != .own)
   unless hosts.isEmpty do
     rs := add { sec := "assumed", label := "host obligations",
@@ -694,14 +987,14 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
     rs := add { sec := "assumed", label := "reset after a trap",
                 text := s!"{exps.length} exports return a status; after a nonzero one the host calls clv_reset() before the next call (SPEC-v3 §2.4)",
                 items := exps.map fun f => .str f.name } rs
-  if i.host.caps && !core.caps.isEmpty then
-    let syms := core.funcs.filter fun f => f.isExtern && !f.isPure
+  if i.host.caps && !caps.isEmpty then
+    let syms := core.funcs.filter fun f => f.isExtern && !f.isPure && u.has f.name
     rs := add { sec := "assumed", label := "host capabilities",
                 text := s!"{syms.length} host symbols implement their members' models: " ++ ", ".intercalate (syms.map (·.name)),
                 items := syms.map fun f => .str f.name } rs
   -- SPEC-v3 §4.13: `Fs.withMappedFile` lends the mapped memory itself on the C target (the
   -- other hosts lend a copy), so nothing in the program fixes its bytes
-  let mapping := core.funcs.filter fun f => f.body.any (·.callees.contains "clever_fs_map_view")
+  let mapping := core.funcs.filter fun f => u.has f.name && f.body.any (·.callees.contains "clever_fs_map_view")
   unless mapping.isEmpty || i.route != .c do
     rs := add { sec := "assumed", label := "mapped files",
                 text := s!"{mapping.length} uses of Fs.withMappedFile: while a file is mapped, no other process " ++
@@ -711,7 +1004,7 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                 items := mapping.map fun f => .str f.name } rs
   -- `Fs.mapInto` / `mapWordsInto` map a file's pages into the program's own buffer on the C
   -- target (copy-on-write): the file is then pinned for the rest of the run
-  let loading := core.funcs.filter fun f => f.body.any fun e =>
+  let loading := core.funcs.filter fun f => u.has f.name && f.body.any fun e =>
     e.callees.contains "clever_fs_map_into" || e.callees.contains "clever_fs_map_words_into"
   unless loading.isEmpty || i.route != .c do
     rs := add { sec := "assumed", label := "mapped files",
@@ -753,7 +1046,7 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                   ("uncheckedBuf", .arr (uu.unchecked.map .str))]] } rs
   -- SPEC-v1 §8.5: the optimized C build calls each `@native` alternative in place of its
   -- reference; that the two agree is a tested law, not a proof
-  let natives := Core.Native.pairs core
+  let natives := (Core.Native.pairs core).filter (u.has ·.1)
   if i.route == .c && i.optimize && !natives.isEmpty then
     -- the laws of this program that run both bodies (through the functions they call)
     let lawsOf (f g : String) : List String := core.laws.filterMap fun l =>
@@ -768,7 +1061,7 @@ def rows (i : Input) (statuses : List (String × String × List String)) : List 
                 items := natives.map fun (f, g) => .obj [("reference", .str f), ("alternative", .str g),
                   ("laws", .arr ((lawsOf f g).map .str))] } rs
   if i.route == .c then
-    let hw := core.funcs.filterMap fun f => f.hw.bind Prim.Hw.find?
+    let hw := core.funcs.filterMap fun f => if u.has f.name then f.hw.bind Prim.Hw.find? else none
     let (qs, cs) := hw.partition (·.query)
     unless cs.isEmpty do
       rs := add { sec := "assumed", label := "intrinsics",
@@ -872,9 +1165,12 @@ def renderJson (i : Input) (rs : List Row) (blocks : List J) : String :=
 
 /-- The report as text, or as JSON. -/
 def report (i : Input) (json : Bool) : String :=
-  let st := lawStatuses i.core i.manifest i.src
-  let rs := rows i st
-  let (lines, js) := functionBlocks i st
+  let u := usedOf i
+  -- the laws of what the build uses (the statuses are of the whole program: its manifest
+  -- keys and hash do not change)
+  let st := (lawStatuses i.core i.manifest i.src).filter (u.law i ·.1)
+  let rs := rows i u st
+  let (lines, js) := functionBlocks i u st
   if json then renderJson i rs js else renderText rs lines
 
 end Clever.Trust

@@ -1,0 +1,119 @@
+// A generic record instantiated at a heap record (SPEC-v3 §2.3, §2.13, §17.5): destructuring
+// it (`val (v, n) = dec`), reading its `T` field as a value, and `@derive(Codec<Json>)` on
+// `Box<Inner>`, whose decoder destructures `Decoded<Inner>`. In the instance at a heap `T`
+// each such read is a second reference; the record keeps and drops its own.
+import std.json.*
+
+@derive(Codec<Json>, Eq)
+data Inner(val s: String, val tag: U8)
+
+@derive(Codec<Json>)
+data Box<T>(val v: T)
+
+@derive(Codec<Json>)
+data Opt<T>(val v: T?)
+
+@derive(Codec<Json>)
+data Wrap(val b: Box<Inner>, val o: Opt<Inner>, val n: Box<Pt>)
+
+@derive(Codec<Json>)
+data Pt(val x: I32)
+
+data Dec<T>(val value: T, val n: U64)
+
+fun <T> mkDec(x: T, n: U64): Dec<T> = Dec(x, n)
+
+// destructuring a generic record at T = Inner, without any derive
+fun <T> take(x: T, n: U64): T {
+  val (v, m) = mkDec(x, n)
+  v
+}
+
+fun <T> second(x: T, n: U64): U64 {
+  val (_, m) = mkDec(x, n)
+  m
+}
+
+// a `T` field read by value at T = Inner
+fun <T> unbox(b: Box<T>): T = b.v
+
+fun inner(k: U32): Inner = Inner("i${k}", k.truncU8())
+
+export fun destructure(k: U32): U64 {
+  val i = take(inner(k), 5u64)
+  i.s.len * 1000u64 + i.tag.toU64() + second(inner(k), 7u64) * 100u64
+}
+
+export fun unboxed(k: U32): U64 {
+  val i = unbox(Box(inner(k)))
+  i.s.len * 1000u64 + i.tag.toU64()
+}
+
+fun mk(k: U32): Wrap {
+  val o: Inner? = if (k % 2u32 == 0u32) { inner(k + 1u32) } else { null }
+  Wrap(Box(inner(k)), Opt(o), Box(Pt(k.toI64().truncI32())))
+}
+
+// the JSON text's length and a checksum, then decoded and encoded again
+export fun json(k: U32): U64 {
+  var out = Bytes()
+  mk(k).encode(out)
+  var sum = 0u64
+  for (i in 0u64 until out.len) {
+    sum = sum * 31u64 % 1000000007u64 + out[i].toU64()
+  }
+  val r = Wrap.decode(out, 0u64)
+  val back = when (r) {
+    is Ok -> {
+      var again = Bytes()
+      r.value.value.encode(again)
+      if (again == out && r.value.next == out.len) { 1u64 } else { 2u64 }
+    }
+    is Err -> 3u64
+  }
+  out.len * 1000000000000u64 + sum % 1000000000u64 * 10u64 + back
+}
+
+// the decoded boxed record, compared with the original
+fun <T: Codec<Json>> decoded(b: &Bytes): Result<Decoded<T>, DecodeError> = T.decode(b, 0u64)
+
+export fun boxBack(k: U32): Bool {
+  var out = Bytes()
+  Box(inner(k)).encode(out)
+  val r = decoded<Box<Inner>>(out)
+  when (r) {
+    is Ok -> r.value.value.v == inner(k)
+    is Err -> false
+  }
+}
+
+export fun text(k: U32): String {
+  var out = Bytes()
+  mk(k).encode(out)
+  String(out)
+}
+
+// an optional generic record at a type parameter, `Box<T>?`, at T = Inner and T = Pt
+@derive(Codec<Json>)
+data Env<T>(val b: Box<T>?)
+
+fun <T: Codec<Json>> envRoundtrips(e: &Env<T>): U64 {
+  var out = Bytes()
+  e.encode(out)
+  val r = decoded<Env<T>>(out)
+  val back = when (r) {
+    is Ok -> {
+      var again = Bytes()
+      r.value.value.encode(again)
+      again == out && r.value.next == out.len
+    }
+    is Err -> false
+  }
+  out.len * 10u64 + (if (back) { 1u64 } else { 0u64 })
+}
+
+export fun env(k: U32): U64 {
+  val bi: Box<Inner>? = if (k % 2u32 == 0u32) { Box(inner(k)) } else { null }
+  val bp: Box<Pt>? = if (k % 3u32 == 0u32) { Box(Pt(k.toI64().truncI32())) } else { null }
+  envRoundtrips(Env(bi)) * 1000u64 + envRoundtrips(Env(bp))
+}

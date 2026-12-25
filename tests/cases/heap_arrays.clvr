@@ -1,0 +1,270 @@
+// Fixed arrays of heap values (SPEC-v3 §2.3, §2.12): `Array<Bytes, N>`, `Array<String, N>`,
+// `Array<Buf<T>, N>`, arrays of heap records and heap enums, nested arrays and arrays inside
+// records and buffers. Construction moves each element in, `[e; N]` shares `e` into every
+// slot after the first, `a[i] = v` drops the old element, reading `a[i]` reads it in place,
+// and every handle is dropped exactly once (the interpreter reports a leak or a double free
+// as an error on every call; tests/heap/collections/run.sh checks the C under ASan + UBSan).
+
+enum L { Nil, Cons(val h: U64, val t: L) }
+data Acc(val name: Bytes, val bal: U64)
+data Holder(val xs: Array<Bytes, 2>, val k: U64)
+
+fun bytesOf(n: U64): Bytes {
+  var b = Bytes()
+  for (i in 0u64 until n) { b.push(i.truncU8()) }
+  b
+}
+
+fun lens(a: &Array<Bytes, 3>): U64 = a[0].len * 100u64 + a[1].len * 10u64 + a[2].len
+
+fun take(a: Array<Bytes, 3>): U64 = lens(a)
+
+fun bump(a: &mut Array<Bytes, 3>) {
+  a[1].push(9u8)
+  a[2] = bytesOf(7u64)
+}
+
+fun make(n: U64): Array<Bytes, 3> = [bytesOf(n), bytesOf(n + 1u64), bytesOf(n + 2u64)]
+
+export fun lit(n: U64): U64 {
+  val a = [bytesOf(n), b"cde", Bytes()]
+  lens(a)
+}
+
+export fun repeat(n: U64): U64 {
+  var x = bytesOf(n)
+  var a = [x; 3]
+  a[0].push(1u8)
+  a[0].push(2u8)
+  a[2] = bytesOf(1u64)
+  lens(a)
+}
+
+export fun repeatBig(n: U64): U64 {
+  var a = [bytesOf(n); 40]
+  a[39].push(5u8)
+  var s = 0u64
+  for (i in 0u64 until 40u64) { s = s + a[i].len }
+  s
+}
+
+export fun mutate(n: U64): U64 {
+  var a = make(n)
+  val keep = a[1].share()
+  bump(a)
+  val t = take(make(n))
+  lens(a) * 1000u64 + keep.len * 10000000u64 + t
+}
+
+export fun assignWhole(n: U64): U64 {
+  var a = make(n)
+  a = make(n + 3u64)
+  var b = a
+  b[0] = bytesOf(0u64)
+  lens(b)
+}
+
+export fun strings(n: U32): String {
+  val a: Array<String, 3> = ["a$n", "bb", "ccc$n"]
+  val eq = if (a[1] == "bb") 1u32 else 0u32
+  "${a[0]}-${a[2]}-${eq}-${a[0].len}"
+}
+
+export fun bufs(n: U64): U64 {
+  var a: Array<Buf<U64>, 2> = [Buf<U64>(), Buf<U64>()]
+  for (i in 0u64 until n) { a[i % 2u64].push(i) }
+  var s = 0u64
+  for (j in 0u64 until a[0].len) { s = s + a[0][j] }
+  s * 1000u64 + a[1].len
+}
+
+export fun records(n: U64): U64 {
+  var a = [Acc(bytesOf(n), 1u64), Acc(b"xy", 2u64)]
+  a[1] = Acc(bytesOf(5u64), n)
+  val r = [Acc(b"z", 3u64); 4]
+  a[0].name.len * 1000u64 + a[1].name.len * 100u64 + a[1].bal + r[3].name.len + r[2].bal
+}
+
+export fun holder(n: U64): U64 {
+  val h = Holder([bytesOf(n), bytesOf(2u64)], n)
+  val ys = h.xs[0].share()
+  h.xs[0].len * 100u64 + h.xs[1].len + ys.len * 10u64 + h.k
+}
+
+export fun nested(n: U64): U64 {
+  var g: Array<Array<Bytes, 2>, 2> = [[bytesOf(n), b"a"], [b"bc", bytesOf(3u64)]]
+  g[1][0].push(1u8)
+  g[0] = [Bytes(), Bytes()]
+  g[0][0].len * 1000u64 + g[0][1].len * 100u64 + g[1][0].len * 10u64 + g[1][1].len
+}
+
+fun llen(l: &L): U64 = when (l) {
+  is L.Cons -> 1u64 + llen(l.t)
+  else -> 0u64
+}
+
+export fun enums(n: U64): U64 {
+  var a = [L.Cons(1u64, L.Nil), L.Nil, L.Cons(2u64, L.Cons(3u64, L.Nil))]
+  a[1] = L.Cons(n, L.Nil)
+  llen(a[0]) * 100u64 + llen(a[1]) * 10u64 + llen(a[2])
+}
+
+export fun opts(n: U64): U64 {
+  var a: Array<Bytes?, 3> = [bytesOf(n), null, b"xy"]
+  a[2] = null
+  var s = 0u64
+  for (i in 0u64 until 3u64) {
+    val o = a[i].share()
+    if (o != null) { s = s + o.len + 1u64 }
+  }
+  s
+}
+
+export fun early(n: U64): U64 {
+  val a = [bytesOf(n), b"q"]
+  if (n > 3u64) { return 7u64 }
+  for (i in 0u64 until 10u64) {
+    val r = [Acc(bytesOf(i), i); 2]
+    if (i == n) { break }
+  }
+  a[0].len + a[1].len
+}
+
+fun pick(c: Bool, n: U64): Array<Bytes, 2> =
+  if (c)[bytesOf(n), Bytes()] else [Bytes(), bytesOf(n + 1u64)]
+
+export fun cond(n: U64): U64 {
+  val a = pick(n % 2u64 == 0u64, n)
+  a[0].len * 10u64 + a[1].len
+}
+
+export fun inBuf(n: U64): U64 {
+  var b = Buf<Array<Bytes, 2>>()
+  for (i in 0u64 until n) { b.push([bytesOf(i), b"z"]) }
+  var s = 0u64
+  for (i in 0u64 until b.len) { s = s + b[i][0].len + b[i][1].len }
+  val c = b.share()
+  b.clear()
+  s * 100u64 + c.len
+}
+
+export fun zeroLen(n: U64): U64 {
+  val a: Array<Bytes, 0> = []
+  n
+}
+
+export fun oob(n: U64): U64 {
+  var a = [bytesOf(3u64), b"b"]
+  a[n].push(1u8)
+  a[0].len * 10u64 + a[1].len
+}
+
+fun grow(b: &mut Buf<U8>, k: U64) {
+  for (i in 0u64 until k) { b.push(i.truncU8()) }
+}
+
+fun blen(b: &Bytes): U64 = b.len
+
+export fun shares(n: U64): U64 {
+  var a = [bytesOf(n), b"pq"]
+  val c = a.share()
+  grow(a[0], 3u64)
+  val r = [Acc(bytesOf(n), n), Acc(b"", 1u64)]
+  val r2 = r.share()
+  blen(a[0]) * 1000u64 + blen(c[0]) * 100u64 + c[1].len * 10u64 + r2[0].name.len + r[1].bal
+}
+
+fun <T> keep(b: &mut Buf<T>, x: &T) { b.push(x) }
+fun <T> dup(x: &T): T = x
+
+export fun gen(n: U64): U64 {
+  var b = Buf<Array<Bytes, 2>>()
+  // (every block here is made at run time, so a missing share or drop shows)
+  val a = [bytesOf(n + 1u64), bytesOf(3u64)]
+  keep(b, a)
+  keep(b, a)
+  val d = dup(a)
+  var r = Buf<Array<Acc, 2>>()
+  val ra = [Acc(bytesOf(1u64), n), Acc(bytesOf(n), 2u64)]
+  keep(r, ra)
+  b[1][1].len * 100u64 + d[1].len * 10u64 + r[0][0].bal + a[1].len
+}
+
+export fun bufStr(n: U64): U64 {
+  var a: Array<Buf<String>, 2> = [Buf<String>(), Buf<String>()]
+  a[1].push("ab$n")
+  a[1].push("c")
+  val c = a.share()
+  a[1].push("d")
+  var mm = Map<U64, U64>()
+  mm.set(n, 5u64)
+  var m: Array<Map<U64, U64>, 3> = [Map<U64, U64>(), Map<U64, U64>(), mm]
+  val m2s = m[2].share()
+  m[0] = m2s
+  val m0 = m[0].share()
+  val m2 = [m[2].share(); 2]
+  val k = m2[1].share()
+  a[1].len * 1000u64 + c[1].len * 100u64 + m0.len * 10u64 + k.len
+}
+
+enum E { A(val xs: Array<Bytes, 2>), B }
+
+export fun enumArr(n: U64): U64 {
+  val e = E.A([bytesOf(2u64), bytesOf(n)])
+  val f = E.B
+  when (e) {
+    is E.A -> e.xs[0].len + n
+    else -> 0u64
+  }
+}
+
+export fun branchMove(n: U64): U64 {
+  val a = [bytesOf(n), bytesOf(2u64)]
+  var s = 0u64
+  if (n > 2u64) {
+    val b = a
+    s = b[1].len
+  }
+  s + n
+}
+
+// copy-on-write across the slots of `[x; 3]`: a write through one slot never shows in another
+export fun cowElems(n: U64): U64 {
+  val x = bytesOf(n + 1u64)
+  var a = [x; 3]
+  a[0].push(7u8)
+  a[1].push(8u8)
+  a[0][0] = 9u8
+  a[1][0] = 5u8
+  var h = Holder([bytesOf(n + 2u64), bytesOf(1u64)], n)
+  val hx = h.xs[0].share()
+  h.xs[0].push(1u8)
+  h.xs[0][0] = 6u8
+  val a2 = a[2][0].toU64() * 1000u64 + a[2].len * 100u64
+  val a01 = a[0][0].toU64() * 10u64 + a[1][0].toU64()
+  a2 * 1000000u64 + a01 * 1000u64 + a[0].len * 100u64 + hx[0].toU64() * 10u64 + h.xs[0][0].toU64() +
+    hx.len * 1000000000000u64
+}
+
+fun <T> pair(x: T, y: T): Array<T, 2> = [x, y]
+fun <T> rep3(x: T): Array<T, 3> = [x; 3]
+
+// arrays of a type parameter instantiated at heap types (built in the instance, moved and
+// shared like the concrete arrays)
+export fun genericArr(n: U64): U64 {
+  val p = pair(bytesOf(2u64), bytesOf(n))
+  val r = rep3(bytesOf(n + 1u64))
+  val q = pair("s$n", "t")
+  p[1].len * 1000u64 + r[2].len * 100u64 + r[0].len * 10u64 + q[0].len
+}
+
+locked class Shelf(var b: Array<Bytes, 2>) {
+  fun len(): U64 = b[0].len + b[1].len
+}
+
+// a locked object holding a heap array: each element made unique as the state is made
+export fun lockedArr(n: U64): U64 {
+  val x = bytesOf(n)
+  val c = Shelf([x.share(), bytesOf(3u64)]).share()
+  c.len() * 10u64 + x.len
+}

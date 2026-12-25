@@ -20,8 +20,12 @@ tests/
   fuzz/regressions/      minimised fuzzer finds (tools/fuzz), same NAME.clvr / NAME.expect
                          format; OPEN lists the ones whose bug is not fixed yet
   run.sh                 the test suite: its sections in parallel, then tiers (see "Tiers")
-  bench.sh               Poseidon2 benchmark: C, wasm, Rust oracle (bench/poseidon2/bench.py)
-  c/ wasm/ leanmodel/    backend unit tests on hand-built modules (see each run script)
+  (bench.sh)             moved: the Poseidon2 benchmark is bench/poseidon2/bench.sh (C, wasm,
+                         Rust oracle; bench/poseidon2/bench.py)
+  c/ leanmodel/          backend unit tests on hand-built modules (see each run script);
+                         tests/wasm/ was deleted with the first direct wasm emitter
+                         (SPEC-v3 §0.4); wasm_direct/gen.py tests the new one
+                         (`clever wasm --direct`) on every vector and scalar operation
   leanmodel/names.py     the program's names in the Lean model: every word Lean reads
                          specially, in every position that declares a name (--fast: chosen
                          words, in the fast tier)
@@ -138,7 +142,7 @@ imports a copy of the records each worktree kept in its own `out/difftest-cache/
 
 The fingerprint is not a hash of the whole tree, so a library edit reruns only the
 programs that reach the edited code. A program's build holds only the functions it reaches,
-so `lib/std/strings.clvr` changing `parseF64` changes the artifacts of the programs that call
+so `lib/std/src/strings/strings.clvr` changing `parseF64` changes the artifacts of the programs that call
 it and no other. The key of one (program, target) is a hash of:
 
 * **the artifact the target consumes**, made by the command and options the runner itself
@@ -219,7 +223,7 @@ time.
   - every section of `tests/run.sh` not marked `tier: full`: the ones that take seconds.
 * **full** (`--tier full`): everything, later. It adds the other targets of the
   differential run (interp-spec and the Lean model), the C variants, and the sections marked
-  `tier: full`: the kernel sweeps, kv, the concurrency simulation, the `-g` differential
+  `tier: full`: the kernel sweeps, the concurrency simulation, the `-g` differential
   run, packages, the scheduler suite, the formatter's perturbations, the trust reports,
   the heap poison run, the crypto expectation models, the thread runtime under TSan, the
   signed-overflow proofs, the Eq-law proofs and `clever prove` of the standard library's

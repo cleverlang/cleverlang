@@ -438,7 +438,15 @@ otherwise dropped with an amendment.
 the optimized pipeline every call is replaced by the body in Flow **before** interval and
 fact analysis, with no size budget and including bodies with loops and stack slots, so
 constant arguments and the caller's facts reach the body's checks:
-`nttLayer(a, 128)` then has no bounds or overflow check that depends on `len`. In C a
+`nttLayer(a, 128)` then has no bounds or overflow check that depends on `len`. The heuristic
+inliner, which runs next, copies the body a small function had *before* this step. Where that body
+calls an `inline fun` that has, itself or through others, a loop or more than 180 instructions,
+with a constant argument, the call goes to a function `f$with$..` made for these constants
+(`Optimize.specialiseKernels`; `clever checks` and C show the name): the small function itself has
+the `inline fun` expanded as before, and its copies, which give the caller's facts to its checks,
+keep one call of the specialised function. So a copy costs what the small function costs, adds no
+stack to its caller, and calls no shared code with run-time flags. Stack arrays of expanded calls
+that are not live at the same time share memory (SPEC-v3 §2.5). In C a
 function is printed `static inline __attribute__((always_inline))` if it is an `inline fun`
 with a remaining copy, a `clv_hw_*` wrapper (§8), or a non-exported function with a `Vec`
 parameter or result (256- and 512-bit vectors are otherwise passed in memory on arm64).
@@ -1893,9 +1901,19 @@ Owner: Safety/Parallel. `f` and `g` must have identical signatures.
 Functions with slice parameters skip step 2 in v1 and can only answer `counterexample` or
 `unknown`.
 
-### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental]`
+### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental] [--all-deps]`
 
 Owner: Core. Runs Lean on the model and writes the **proof manifest**.
+
+- **Scope.** By default the laws of `F`'s own package are decided: not the laws of the impls
+  of the prelude (`impl Eq for I32`, ..) and of other packages, `std` included, which are
+  checked where they are written. An impl's law `Tr.l<H>` is outside when neither `Tr` nor
+  `H` names a declaration of `F`'s package (nor is the impl written there); a law the
+  decided laws' proofs name (as a Lean lemma or in a Clever script) is decided too, and a law
+  with nothing to prove is listed `unproven` as before. `ensures` clauses and loop invariants
+  are always decided. `--all-deps` decides every law of the program. The manifest lists the
+  laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M --verify`
+  (§6.4) tries the default scope, then every law.
 
 - **Key of a law** = SHA-256 of: the string `clever-proof-key-v1`; the Lean version
   (`clever prove` takes it from `lean --version` of the Lean it runs, `CLEVER_LEAN` or the

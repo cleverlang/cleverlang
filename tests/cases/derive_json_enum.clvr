@@ -1,0 +1,118 @@
+// `@derive(Codec<Json>)` on enums and on `Result` fields (SPEC-v3 §17.5): serde's external
+// tagging (`"Dot"`, `{"Circle":{"r":5}}`, `{"Ok":v}` / `{"Err":e}`), a recursive enum (its
+// decoder fuelled), a generic enum, an enum with declared discriminants, `Result` inside `T?`,
+// and values encoded, decoded and encoded again; decoders refuse truncated, unknown and
+// non-canonical text with an `Err`, never a trap. Compared on every target with
+// tests/models/expects/stdlib.py.
+
+@derive(Codec<Json>)
+data Pt(val x: I32, val y: I32)
+
+@derive(Codec<Json>)
+enum Shape {
+  Dot,
+  Circle(val r: U32),
+  Rect(val w: U16, val h: U16, val label: String),
+  Tagged(val tag: String?, val at: Pt)
+}
+
+@derive(Codec<Json>)
+enum Kind: U8 { Low = 2, High = 200 }
+
+@derive(Codec<Json>)
+enum Expr { Lit(val v: I64), Neg(val e: Expr), Add(val a: Expr, val b: Expr) }
+
+@derive(Codec<Json>)
+enum Maybe<T> { Nope, Just(val v: T) }
+
+@derive(Codec<Json>)
+data Reply(
+  val id: U32,
+  val res: Result<String, I16>,
+  val shapes: Buf<Shape>,
+  val at: Result<Pt, Kind>,
+  val m: Maybe<Pt>,
+  val flag: Result<U8, Bool>?
+)
+
+fun errName(e: DecodeError): String = when (e) {
+  DecodeError.Eof -> "Eof"
+  DecodeError.Invalid -> "Invalid"
+  DecodeError.NonCanonical -> "NonCanonical"
+  DecodeError.Overflow -> "Overflow"
+}
+
+// the text of `x`, and whether decoding it gives back a value of the same encoding that
+// consumed all of it
+fun <T: Codec<Json>> encShow(x: &T): String {
+  var out = Bytes()
+  x.encode(out)
+  val r = T.decode(out, 0u64)
+  val same = when (r) {
+    is Ok -> {
+      var again = Bytes()
+      r.value.value.encode(again)
+      again == out && r.value.next == out.len
+    }
+    is Err -> false
+  }
+  "${String(out)} $same"
+}
+
+// what decoding `s` gives: the offset after the value and the value's text again, or the error
+fun <T: Codec<Json>> decShow(s: &String): String {
+  val r = T.decode(s.utf8, 0u64)
+  when (r) {
+    is Ok -> {
+      var again = Bytes()
+      r.value.value.encode(again)
+      "ok ${r.value.next} ${String(again)}"
+    }
+    is Err -> "err ${errName(r.error)}"
+  }
+}
+
+fun shapeOf(k: U8, n: U32, s: String): Shape = when (k % 5u8) {
+  0u8 -> Shape.Dot
+  1u8 -> Shape.Circle(n)
+  2u8 -> Shape.Rect(n.truncU16(), k.toU16(), s)
+  3u8 -> Shape.Tagged(s, Pt(-7i32, n.truncI32()))
+  else -> Shape.Tagged(null, Pt(n.truncI32(), 0i32))
+}
+
+export fun shape(k: U8, n: U32, s: String): String = encShow(shapeOf(k, n, s))
+
+export fun reply(k: U8, n: I16, s: String): String {
+  var shapes = Buf<Shape>()
+  for (i in 0u32 until (k % 4u8).toU32()) {
+    shapes.push(shapeOf(k +% i.truncU8(), i * 1000u32, s.share()))
+  }
+  val res: Result<String, I16> = if (n % 2i16 == 0i16) { Ok(s.share()) } else { Err(n) }
+  val at: Result<Pt, Kind> = when (k % 3u8) {
+    0u8 -> Ok(Pt(n.toI32(), -1i32))
+    1u8 -> Err(Kind.Low)
+    else -> Err(Kind.High)
+  }
+  val m: Maybe<Pt> = if (k % 2u8 == 0u8) { Maybe.Nope } else { Maybe.Just(Pt(1i32, n.toI32())) }
+  val flag: Result<U8, Bool>? = when (k % 3u8) {
+    0u8 -> null
+    1u8 -> Ok(k)
+    else -> Err(n > 0i16)
+  }
+  encShow(Reply(k.toU32() * 1000003u32, res, shapes, at, m, flag))
+}
+
+// `Add(Neg(..), Lit)` nested `d` deep around `Lit(v)`
+export fun expr(d: U32, v: I64): String {
+  var e = Expr.Lit(v)
+  for (i in 0u32 until d) {
+    e = if (i % 2u32 == 0u32) { Expr.Add(e, Expr.Lit(i.toI64())) } else { Expr.Neg(e) }
+  }
+  encShow(e)
+}
+
+export fun decShape(s: String): String = decShow<Shape>(s)
+export fun decReply(s: String): String = decShow<Reply>(s)
+export fun decExpr(s: String): String = decShow<Expr>(s)
+export fun decKind(s: String): String = decShow<Kind>(s)
+export fun decMaybe(s: String): String = decShow<Maybe<Pt>>(s)

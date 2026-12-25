@@ -355,7 +355,17 @@ def step (σ : Ctx) (env : Env) (i : Inst) (s : St) : Res :=
           | some (h, a) => ⟨.ok { (s.set d (RV.ofNat a)) with M := { s.M with h } }, [.all]⟩
           | none => errR
     | _, _ => errR
-  | .block .. | .loop .. | .ite .. => errR
+  | .arenaEnter d =>
+    let (h, a) := s.M.h.enterArena
+    ⟨.ok { (s.set d (RV.ofNat a)) with M := { s.M with h } }, [.all]⟩
+  | .arenaExit cq =>
+    match rdOp s cq with
+    | .v lo _ =>
+      match s.M.h.exitArena lo.toNat with
+      | .ok h => ⟨.ok { s with M := { s.M with h } }, [.all]⟩
+      | .error _ => errR
+    | _ => errR
+  | .block .. | .loop .. | .ite .. | .switch .. => errR
 
 /-- Run a loop body until it falls off the end or branches outward; a branch to the loop's
 own label starts the next iteration, which costs one unit of fuel. -/
@@ -382,6 +392,7 @@ def exec (σ : Ctx) (env : Env) (fuel : Nat) : Inst → St → Res
   | .loop l b, s => loopIter l (fun s => execL σ env fuel b s) fuel s
   | .ite c t e, s =>
     if (rdOp s c).isTrue then execL σ env fuel t s else execL σ env fuel e s
+  | .switch c _ as d, s => execArms σ env fuel (rdOp s c).toNat as (execL σ env fuel d s) s
   | .bin d op w a b, s => step σ env (.bin d op w a b) s
   | .not d w a, s => step σ env (.not d w a) s
   | .zext d f t a, s => step σ env (.zext d f t a) s
@@ -411,6 +422,8 @@ def exec (σ : Ctx) (env : Env) (fuel : Nat) : Inst → St → Res
   | .halloc d n a, s => step σ env (.halloc d n a) s
   | .hfree p, s => step σ env (.hfree p) s
   | .hrealloc d p n, s => step σ env (.hrealloc d p n) s
+  | .arenaEnter d, s => step σ env (.arenaEnter d) s
+  | .arenaExit a, s => step σ env (.arenaExit a) s
 
 /-- Run a list of instructions, first to last, until one does not fall through. -/
 def execL (σ : Ctx) (env : Env) (fuel : Nat) : List Inst → St → Res
@@ -422,7 +435,16 @@ def execL (σ : Ctx) (env : Env) (fuel : Nat) : List Inst → St → Res
       let r2 := execL σ env fuel is s'
       ⟨r2.out, r.log ++ r2.log⟩
     | _ => r
+
+/-- The arm of a switch on `v` (`Inst.pick`), run from `s`; `dflt` is what the default arm
+does (passed in, so that the recursion stays structural). -/
+def execArms (σ : Ctx) (env : Env) (fuel : Nat) (v : Nat) :
+    List (List Nat × List Inst) → Res → St → Res
+  | [], dflt, _ => dflt
+  | (ks, b) :: rest, dflt, s =>
+    if ks.contains v then execL σ env fuel b s else execArms σ env fuel v rest dflt s
 end
+
 
 /-- The objects respect the assumptions the dependency table relies on: the objects of
 distinct `alloca`s and pointer parameters do not overlap (`restrict`, fresh stack memory),
