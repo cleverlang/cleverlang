@@ -22,6 +22,7 @@ All of these work in the default build, on `cleverlibc`, and with `--via-c`. Pro
 ### Performance
 
 - **Large blocks (Linux):** a heap block above 16 MiB starts its elements on a 2 MiB boundary, asks for huge pages and grows in place with `mremap`. `-DCLV_NO_HUGEPAGE` and `-DCLV_NO_BIGMAP` turn it off through C.
+- **`@cold` functions through C** use clang's `preserve_most` on x86-64 and AArch64, so a hot caller keeps its values in registers. `-DCLEVER_NO_COLD_CC` turns it off.
 - **`clever c --exe`** takes `--unit-order` and `--unit-fns N` (functions in source order, N to a C unit) and `--cc-opt L`.
 
 ### Compile time
@@ -33,7 +34,7 @@ All of these work in the default build, on `cleverlibc`, and with `--via-c`. Pro
 
 ### Fixed
 
-- **Wrong results on x86-64 (direct LLVM, and through C with clang; also in 0.4.3):** a `@cold` function with a result could change a register of its caller. When such a function needs a frame of 8 bytes, LLVM pops it into RCX, although `coldcc` and `preserve_most` keep that register for the caller. These functions now have a frame of at least 16 bytes. `tests/cases/cold_nested.clvr`.
+- **Wrong results on x86-64 (direct LLVM, the default for executables; also in 0.4.3):** a `@cold` function with a result could change a register of its caller. When such a function needs a frame of 8 bytes, LLVM pops it into RCX, although `coldcc` keeps that register for the caller. These functions now have a frame of at least 16 bytes. `tests/cases/cold_nested.clvr`.
 - **`--split-units --no-opt`:** locals that are only ever copied into each other were printed as C `double`, and the unit did not link (`clv_f64`).
 - **SAT and bit-vector proofs** whose solver prints more than a pipe holds no longer hang.
 
