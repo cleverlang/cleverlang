@@ -1,10 +1,15 @@
 #!/bin/bash
 # A module with more distinct names than the lexer's first symbol table has slots (8192; a table
 # that did not grow was searched forever once full) compiles, and its functions are the right ones.
-#   scripts/test_many_names.sh     (NAT_CORE: the native core, default out/nat-core)
+#   scripts/test_many_names.sh     (NAT_CORE: the native core; built here from src/ when not set)
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+export CLEVER=${CLEVER:-$here/../../.lake/build/bin/clever}
+if [ -z "${NAT_CORE:-}" ]; then
+  (cd "$here" && "$CLEVER" c src/main.clvr --exe -o "$W/nat-core" </dev/null)
+  export NAT_CORE=$W/nat-core
+fi
 n=9000
 awk -v n=$n 'BEGIN {
   for (i = 0; i < n; i++) printf "fun name%d(x: U64): U64 = x +%% %du64\n", i, i

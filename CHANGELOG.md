@@ -8,8 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
+
+### Performance
+
+- **`clever prove`** takes 1.1x to 1.3x less CPU time on most of the measured files; verdicts and manifests are the same.
+- **`std.regex`** `findAll` is 1.3x to 2.9x as fast on the measured patterns, with the same matches.
+- **`clever-nat`** compiles programs of 2,000 or more functions or types 1.15x to 1.3x as fast.
+
 ### Fixed
 
+- **An edited proof manifest removed bounds checks:** a false `ensures` marked `proven` by hand in the JSON let `clever c --use-proofs` drop a check that was needed (a read outside an array), and `clever trust` called the law proven.
+- **`clever trust` lists every `declassify`** with its function and place, under `assumed`.
+- **A closed file handle could name another file** (cleverlibc): file handles now carry a generation, as sockets and directories do, so a handle used after `close` always fails.
+- **DNS (cleverlibc):** names in an answer are compared whole, not up to the first zero byte, and a `nameserver` line after the first 8,192 bytes of `/etc/resolv.conf` is found.
+- **Weave and CPC2 are described as what they are:** checks of the structure of machine code, with receipts that detect accidents. They do not prove what the code computes. `examples/verified-silicon` says so, prints how many bit flips structure alone rejects, and tests that a changed executable is refused.
+- **`clever-nat` hung** on a program with more than 8,192 distinct names.
 - **`@derive(Codec<Scale>)` and `@derive(Codec<Json>)` of `Array<T, 0>`:** the decoder read an element that is not in the encoding, so later fields were wrong or valid input was refused.
 - **`r.copy(f = e)` where `e` writes `r`:** the kept fields are those of `r` before `e` runs, also for a record with heap fields and for `r = r.copy(..)`.
 - **Locked objects are never copied:** a `Locked<A>` whose state is only scalars could be used again after a move, and each use changed a copy of its own. It now moves like any other; lend it as `&Locked<A>`. `share()` of a value that holds a locked object is refused.

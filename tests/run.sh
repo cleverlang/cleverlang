@@ -443,6 +443,25 @@ tier: full
 inputs: tests/proof/ Clever/Proof/ Clever/Kernel/ Clever/Backend/LeanModel.lean tools/proof_audit.lean
 tests/proof/soundness.sh
 
+@@ proof manifests: a forged one is refused by every command that takes it (SPEC-v1 §11.4)
+inputs: tests/proof/manifest.sh tests/proof/forged_manifest.clvr tests/proof/honest_manifest.clvr Clever/Proof/ Clever/Cli/ Clever/Trust/Report.lean Main.lean
+tests/proof/manifest.sh
+
+@@ proof manifests: the committed ones are what clever prove says today (SPEC-v1 §11.4)
+tier: full
+inputs: tests/proof/committed.sh lib/ examples/verified-silicon/ tests/cases/vec_tbl16.clvr tests/cases/vec_tbl16.proofs.json Clever/
+weight: 100
+tests/proof/committed.sh
+
+@@ clever-nat: more names than the first name table holds (lib/nat/scripts/test_many_names.sh)
+tier: full
+inputs: lib/nat/ Clever/
+lib/nat/scripts/test_many_names.sh
+
+@@ trust report: unsafe code, declassify sites, stale kernel verdicts, clever.lock (SPEC-v3 §11.4)
+inputs: tests/trust/unsafe_check.sh Clever/Trust/ Clever/Cli/Trust.lean Clever/Pkg/
+tests/trust/unsafe_check.sh
+
 @@ proof cache: edits that hit and miss, damaged and forged entries, the shared directory (SPEC-v1 §11.4)
 tier: full
 inputs: tests/proof/cache.py tests/proof/cache/ Clever/Proof/ Clever/Hash/ Clever/Kernel/
@@ -466,6 +485,10 @@ tests/keep_c/run.sh
 @@ native executables: direct LLVM and cleverlibc by default, C where asked for or needed
 inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
 tests/cases/w4_llvm_default.sh | tail -n 1
+
+@@ cleverlibc: stale file handles, DNS names with zero bytes, a long resolv.conf (tests/cleverlibc/names_handles.sh)
+inputs: tests/cleverlibc/ lib/std/src/sys/cleverlibc/ Clever/Prelude/System.lean
+tests/cleverlibc/names_handles.sh
 
 @@ pinned performance expectations: static trap sites, check counts (SPEC-v2 §7.5)
 inputs: tools/perf_expect.py tests/perf/ tests/tools/ bench/crypto/ lib/
