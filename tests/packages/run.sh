@@ -428,8 +428,8 @@ mwant "clever test DIR: a module's law" "$out" 'ok law selfEq'
 if command -v lean > /dev/null; then
   pout=$(cd "$T/mw/mlib" && "$OLDPWD/$C" prove . 2>&1 || true)
   mwant "clever prove DIR proves a module's law" "$pout" 'selfEq'
-  out=$(cd "$T/mw/mlib" && "$OLDPWD/$C" test . 2>&1 || true)
-  mwant "clever test skips a proven law" "$out" 'proven law selfEq (skipped; --all runs it)'
+  out=$(cd "$T/mw/mlib" && "$OLDPWD/$C" test . --skip-proven 2>&1 || true)
+  mwant "clever test --skip-proven skips a proven law" "$out" 'skipped law selfEq (the manifest says proven; not checked here)'
 fi
 (cd "$T/mw/mlib" && "$OLDPWD/$C" lock --accept . > /dev/null 2>&1 && "$OLDPWD/$C" build . -o "$T/mw/o" > /dev/null 2>&1) || { echo "FAIL modules: a package with tests does not build"; fail=1; }
 grep -q 'test' "$T/mw/mlib/clever.lock" && { echo "FAIL modules: a test is in the lock"; fail=1; }

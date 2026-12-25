@@ -505,8 +505,8 @@ def Harness.runTest (h : Harness) (src : String) (t : Syntax.Tests.TestCase) (n 
       return { smallRes with inputs := ran }
   return { base with inputs := ran }
 
-/-- The laws `clever prove` proved for exactly this source: the proven entries of the
-manifest beside `file` (`F.proofs.json`) when its source hash is `src`'s. -/
+/-- The laws the manifest says are proven for exactly this source (nothing checks that here:
+only `--skip-proven` asks): the proven entries of the manifest beside `file` (`F.proofs.json`) when its source hash is `src`'s. -/
 def provenLaws (file src : String) : IO (List String) := do
   let m := Driver.stripSourceExt file ++ ".proofs.json"
   unless ← System.FilePath.pathExists m do return []
@@ -524,8 +524,8 @@ structure TestTotals where
   errors  : Nat := 0
   untested : Nat := 0
 
-/-- `clever test` of one file: its tests, then its laws (those `clever prove` proved for this
-source are skipped unless `all`). Prints the report; returns the counts. -/
+/-- `clever test` of one file: its tests, then its laws (without `all`,
+those the manifest beside it calls proven are skipped). Prints the report; returns the counts. -/
 def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bool) :
     IO (Option TestTotals) := do
   let src ← try Driver.loadSource file catch e => IO.eprintln s!"clever: cannot read {file}: {e}"; return none
@@ -566,7 +566,7 @@ def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bo
           let l := if (l.get 0).isDigit then file ++ ":" ++ l else l
           IO.println (if l.startsWith " " then l else "  " ++ l)
       | st => IO.println s!"{st} test \"{r.name}\": {"; ".intercalate r.lines}"
-    for c in skipped do IO.println s!"proven law {c.name} (skipped; --all runs it)"
+    for c in skipped do IO.println s!"skipped law {c.name} (the manifest says proven; not checked here)"
     for r in results do
       for l in r.lines file n seed do IO.println l
   tot := { tot with tests := tres.length, laws := results.length, proven := skipped.length,
@@ -576,11 +576,11 @@ def testFile (file : String) (law : Option String) (n seed : Nat) (json all : Bo
                     untested := (tres.filter (·.status == "untested")).length + (results.filter (·.status == "untested")).length }
   return some tot
 
-/-- `clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--all]`: the tests
+/-- `clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven]`: the tests
 and laws of one file, or of every source file of the package in `DIR` (each file as the entry,
 so each module's tests and laws, SPEC-v3 §8.1). Exit 0 if nothing fails, 4 if something does,
 2 if something could not be run (1: a compile error). -/
-def cmdTest (path : String) (law : Option String) (n seed : Nat) (json : Bool) (all : Bool := false) :
+def cmdTest (path : String) (law : Option String) (n seed : Nat) (json : Bool) (all : Bool := true) :
     IO UInt32 := do
   let files ← if ← System.FilePath.isDir path then
       let dir : System.FilePath := path

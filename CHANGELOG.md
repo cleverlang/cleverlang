@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
 
+- **`clever test` tests every law**, also those a manifest beside the file calls proven: an edited manifest hid a false law. `--skip-proven` skips them, as was the default.
+
 ### Performance
 
 - **`clever prove`** takes 1.1x to 1.3x less CPU time on most of the measured files; verdicts and manifests are the same.

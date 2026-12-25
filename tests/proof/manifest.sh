@@ -73,6 +73,15 @@ if grep -Eq '^proven +(laws|removed)|checks every proof|\bproven laws' "$OUT/cla
   no "--no-verify: the report calls a claimed law proven"; cat "$OUT/claimed.trust"
 else ok "--no-verify: the law is reported as claimed, not verified"; fi
 
+# `clever test` tests a law whatever the manifest beside the file says; --skip-proven believes it
+printf 'law lie(x: U64): x < 5u64\n  proof by bv\n' > "$OUT/lie.clvr"
+"$CLEVER" prove "$OUT/lie.clvr" -o "$OUT/lie.proofs.json" --cache "$OUT/cache" > /dev/null 2>&1 || true
+sed -i.bak 's/"status": "failed"/"status": "proven"/' "$OUT/lie.proofs.json"
+grep -q '"status": "proven"' "$OUT/lie.proofs.json" || no "lie.proofs.json was not edited"
+rc=0; "$CLEVER" test "$OUT/lie.clvr" > "$OUT/lie.log" 2>&1 || rc=$?
+[[ $rc == 4 ]] && ok "clever test finds the counterexample of a law forged as proven" || { no "clever test: exit $rc"; cat "$OUT/lie.log"; }
+"$CLEVER" test "$OUT/lie.clvr" --skip-proven 2>&1 | grep -q '^skipped law lie' && ok "--skip-proven skips it, and says so" || no "--skip-proven"
+
 # the program the forgery broke: an index out of bounds still traps
 cat > "$OUT/main.c" <<'C'
 #include <stdint.h>

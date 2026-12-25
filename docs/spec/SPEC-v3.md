@@ -5574,10 +5574,10 @@ test "round trip" (x: U64) { checkEq(decode(encode(x)), x) }
   without `declassify`, and nothing of it reaches `clever secrets` or the gate.
 - Tests are in no build, no lock, no Lean model and not in `clever gate`'s law count; laws
   stay the specification. `clever check` does not check test bodies; `clever test` does.
-- `clever test [F | DIR] [--all]` runs the tests, then the laws and `ensures` of each file
-  (each source file of the package for `DIR`). A law the manifest beside the file
-  (`F.proofs.json`) lists as proven for exactly this source is skipped (`proven law L
-  (skipped)`); `--all` runs it.
+- `clever test [F | DIR] [--skip-proven]` runs the tests, then the laws and `ensures` of each file
+  (each source file of the package for `DIR`). With `--skip-proven`, a law the manifest
+  beside the file (`F.proofs.json`) lists as proven for exactly this source is skipped
+  (`skipped law L`); the manifest is not checked, so this is not the default.
 - `clever spec-mutate` uses the tests too: a mutant no law kills but a test does is
   *killed by a test only*, reported apart from the laws' kills.
 
