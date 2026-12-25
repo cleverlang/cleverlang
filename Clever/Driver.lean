@@ -2204,7 +2204,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
 /-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c, clever_uring.c and
-clever_addon.c (include_str revision 46). -/
+clever_addon.c (include_str revision 47). -/
 def ioRuntimeC (platform : Core.Platform) (addon := false) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"

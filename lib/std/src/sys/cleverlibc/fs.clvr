@@ -46,14 +46,15 @@ unsafe fun track(fd: U64, kind: U64, view: U64): U64 {
   fd +% 1
 }
 
-// Socket and directory handles carry the descriptor's generation: (gen << 32) | (fd + 1).
+// File, socket and directory handles carry the descriptor's generation: (gen << 32) | (fd + 1).
 // A handle that outlived its close never names the socket that reuses the
 // descriptor: every operation, wait and close resolves it here first.
 // Net.pair packs two handles in one word, so it hands out the compact form
 // ((gen & 0x3ff) << 22) | (fd + 1), checked on the low 10 bits. Both forms
 // keep fd + 1 in the low 22 bits, which is how async waits name the fd.
-unsafe fun trackHandle(fd: U64, kind: U64): U64 {
-  val h = track(fd, kind, 0)
+unsafe fun trackHandle(fd: U64, kind: U64): U64 = trackView(fd, kind, 0)
+unsafe fun trackView(fd: U64, kind: U64, view: U64): U64 {
+  val h = track(fd, kind, view)
   if (h == 0) 0u64 else h | (wordAt(slot(fd), 16) << 32)
 }
 unsafe fun compactHandle(h: U64): U64 =
@@ -197,10 +198,13 @@ unsafe partial fun clever_fs_create(fs: RawPtr, p: RawPtr, n: U64, perm: U64): U
   publishFile(fd, 3, wordAt(fs, 0))
 }
 
+// The descriptor of file handle h, once fileMode has accepted h.
+fun fileFd(h: U64): U64 = (h & 0x3fffff) -% 1
 unsafe fun fileMode(fs: RawPtr, h: U64): U64 {
-  val fd = h -% 1
+  val fd = handleFd(h, 1, 4)
+  if (fd == sysFail || wordAt(slot(fd), 8) != wordAt(fs, 0)) { return sysFail }
   val kind = kindOf(fd)
-  if (kind == 0 || kind > 4 || wordAt(slot(fd), 8) != wordAt(fs, 0)) sysFail else kind -% 1
+  if (kind == 0 || kind > 4) sysFail else kind -% 1
 }
 
 unsafe partial fun transfer(
@@ -223,7 +227,7 @@ unsafe partial fun transfer(
   ) else nr(67, 17)) else (if (writing) nr(64, 1) else nr(63, 0))
   var done = 0u64
   while (done < n) {
-    val r = kernel(id, h -% 1, addr(p) +% done, smaller(n -% done, ioChunk), off +% done, 0, 0)
+    val r = kernel(id, fileFd(h), addr(p) +% done, smaller(n -% done, ioChunk), off +% done, 0, 0)
     if (r != interrupted) {
       if (failed(r)) { fileFault(r, false) }
       if (failed(r) || (r == 0 && writing)) { return if (done == 0) sysFail else done }
@@ -244,7 +248,7 @@ unsafe partial fun clever_fs_write_at(fs: RawPtr, h: U64, off: U64, p: RawPtr, n
 unsafe fun clever_fs_close(fs: RawPtr, h: U64): U64 {
   advance(fs, 16, 1)
   val m = fileMode(fs, h)
-  if (m > 3) sysFail else dropFd(h -% 1, m +% 1)
+  if (m > 3) sysFail else dropFd(fileFd(h), m +% 1)
 }
 unsafe partial fun clever_fs_open_dir(fs: RawPtr, p: RawPtr, n: U64): U64 {
   advance(fs, 16, 1)
@@ -299,13 +303,13 @@ unsafe fun clever_fs_seek(fs: RawPtr, h: U64, off: U64): U64 {
   advance(fs, 16, 1)
   val mode = fileMode(fs, h)
   if (mode > 3 || mode == 2 || off > sysMax) { return sysFail }
-  if (k3(nr(62, 8), h -% 1, off, 0) == off) off else sysFail
+  if (k3(nr(62, 8), fileFd(h), off, 0) == off) off else sysFail
 }
 unsafe fun clever_fs_truncate(fs: RawPtr, h: U64, len: U64): U64 {
   advance(fs, 16, 1)
   val mode = fileMode(fs, h)
   if (mode == 0 || mode > 3 || wordAt(fs, 8) != 0 || len > sysMax) { return sysFail }
-  val r = k3(nr(46, 77), h -% 1, len, 0)
+  val r = k3(nr(46, 77), fileFd(h), len, 0)
   if (r == 0) { return 0 }
   fileFault(r, true)
   sysFail
@@ -319,7 +323,7 @@ unsafe partial fun flushFd(fd: U64): U64 {
 }
 unsafe partial fun clever_fs_sync(fs: RawPtr, h: U64): U64 {
   advance(fs, 16, 1)
-  if (fileMode(fs, h) <= 3) flushFd(h -% 1) else sysFail
+  if (fileMode(fs, h) <= 3) flushFd(fileFd(h)) else sysFail
 }
 
 unsafe partial fun openDir(fs: RawPtr, p: RawPtr, n: U64): U64 {
