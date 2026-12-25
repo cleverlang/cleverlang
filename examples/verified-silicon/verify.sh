@@ -1,5 +1,6 @@
 #!/bin/bash
-# From source and proofs to checked machine code, live. Exits nonzero if any step fails.
+# From a proven source to structurally checked and tested machine code, live. Exits nonzero if any
+# step fails. No step proves that the machine code computes SHA-256: README.md, "What is not".
 #   examples/verified-silicon/verify.sh
 # CLEVER: the compiler (default .lake/build/bin/clever). OUT: work directory (default out/verified-silicon).
 # Building the tools (step 0) uses LLVM; the demo binary (step 4) is built without it. README.md.
@@ -74,15 +75,29 @@ ln -sf /bin/sh "$OUT/bin/sh"; ln -sf "$(command -v chmod)" "$OUT/bin/chmod"
 for t in $targets; do
   rm -f "$OUT/$t" "$OUT/$t.natir"
   # CLEVER_TV=strict: refused if the validator cannot check one optimized Flow function.
+  # --no-verify: step 2 has just proven this manifest again, and there is no Lean on this PATH.
   # --require-noabort: refused if a @noabort function keeps a trap site after optimization.
   PATH="$OUT/bin" NAT_CORE="$OUT/nat-core" CLEVER_NAT="$root/lib/nat/bin/clever-nat" \
-    "$CLEVER" c $src --natir --exe --keep-natir --platform "$t" --use-proofs sha256.proofs.json \
+    "$CLEVER" c $src --natir --exe --keep-natir --platform "$t" --use-proofs sha256.proofs.json --no-verify \
     --require-noabort -o "$OUT/$t" || die "build $t"
 done
 echo "strict translation validation accepted every Flow function of all three builds"
 for t in $targets; do
   echo "-- $t"
   (cd "$OUT" && ./silicon-audit "$t.natir" "$t" "$t" "$t.cpc2") || die "audit $t"
+  # one bit of the code on disk, at three places: the auditor must refuse the file
+  for at in 3 5 7; do
+    python3 - "$OUT/$t" "$OUT/$t.bad" $at <<'PY' || die "tamper $t"
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+b[len(b) * int(sys.argv[3]) // 10] ^= 1
+open(sys.argv[2], "wb").write(b)
+PY
+    if got=$(cd "$OUT" && ./silicon-audit "$t.natir" "$t.bad" "$t" "$t.bad.cpc2"); then die "$t: a changed executable was accepted"; fi
+    [ "$got" = "FAIL image bytes differ from the executable" ] || die "$t: changed executable: $got"
+  done
+  rm -f "$OUT/$t.bad"
+  echo "tampered file: 3/3 one-bit changes of the executable refused (byte comparison with a fresh link)"
 done
 
 step "5. known answers and throughput"

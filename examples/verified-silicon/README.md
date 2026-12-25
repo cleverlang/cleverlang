@@ -1,8 +1,12 @@
-# Verified to silicon: SHA-256
+# SHA-256: proven source, checked machine code
 
 One file of CleverLang, [`sha256.clvr`](sha256.clvr), holds a SHA-256 kernel, FIPS 180-4 as a
 specification, the proofs that they agree, and a command line. [`verify.sh`](verify.sh) takes it to
 native executables without LLVM and checks each stage, down to the bytes of the file on disk.
+
+**This is not a proof about the machine code.** The proofs are about the Lean model of the source.
+The machine code is checked for its structure (Weave Stage 2, CPC2) and tested with known answers;
+no theorem connects the two. See [What is not](#what-is-not).
 
 ```sh
 examples/verified-silicon/verify.sh      # about 75 s; exits nonzero if any step fails
@@ -16,7 +20,7 @@ for the two Linux executables on a Mac, Docker. Without Docker it prints `NOT RU
 | 1 | `clever check`, `clever checks --fn` | no `unsafe` or `extern`; 0 trap sites in `compress`, `pad`, `sha256` (all `@noabort(strict)`) |
 | 2 | `clever prove` from an empty cache, `clever prove --verify` | 10 laws; the committed manifest is reproduced and is of this source |
 | 3 | `CLEVER_TV=strict` (`Clever/Flow/Validate.lean`) | the optimized Flow of every function in the build passed translation validation |
-| 4 | `clever c --natir --exe`, then [`audit/`](audit/main.clvr) | machine code from `clever-nat`; Weave Stage 2 and CPC2 accept every function, the runtime's included |
+| 4 | `clever c --natir --exe`, then [`audit/`](audit/main.clvr) | machine code from `clever-nat`; Weave Stage 2 and CPC2 accept the structure of every function, the runtime's included; a changed file is refused |
 | 5 | [`kat.py`](kat.py), `sha256 bench` | NIST CAVP and FIPS known answers; throughput |
 
 ## Receipt
@@ -31,7 +35,9 @@ Apple M5 Max, macOS 27.4, 2026-12-25, on a shared machine (load average 13 to 20
 | CPC2, code bytes checked | 26,564 | 26,164 | 42,289 |
 | CPC2, receipt | 534 B | 527 B | 1,125 B |
 | CPC2, time (cold, best of 9) | 0.063 ms | 0.061 ms | 0.170 ms |
-| damaged code rejected (bit flips + frame restores) | 64 + 48, all | 64 + 49, all | 64 + 70, all |
+| receipt digest: bit flips rejected | 64 / 64 | 64 / 64 | 64 / 64 |
+| structure alone, receipt bound again: bit flips rejected | 22 / 64 | 16 / 64 | 33 / 64 |
+| structure alone, receipt bound again: dropped frame restores rejected | 48 / 48 | 49 / 49 | 70 / 70 |
 | known answers | 489 / 489 | 489 / 489 (Docker) | 489 / 489 (Docker) |
 
 - **Known answers:** FIPS examples 3, CAVP ShortMsg 65, LongMsg 64, Monte Carlo 100, and 257 messages
@@ -57,14 +63,23 @@ Apple M5 Max, macOS 27.4, 2026-12-25, on a shared machine (load average 13 to 20
 - **The steps are separate checks, not one theorem.** Laws are about the Lean model of the source.
   Translation validation covers the Flow optimizer. Weave Stage 2 and CPC2 check the final code's
   decoding, control flow, stack discipline, register definedness and calls; they do not prove that it
-  computes SHA-256. NatIR emission and `clever-nat`'s optimizer and instruction selection are covered
-  by the known answers only.
+  computes SHA-256. They accept most changes that leave the code well-formed: an audit of 0.5-rc1
+  flipped single bits of `compress`, bound the receipt again to the changed code, and both checkers
+  accepted about 80% of the flips on ARM64 and 50% on x86-64, most of which gave wrong digests. NatIR
+  emission and `clever-nat`'s optimizer and instruction selection are covered by the known answers only.
 - **The `_start` stub** of the Linux executables (20 and 32 bytes) is outside both checkers.
 - **The command line** (`main`, hex parsing) can trap, and nothing is proven about it. Its machine code
   is checked like the rest.
 - **Constant time** is not claimed. `lib/crypto` has the `Secret` version of this kernel.
 - **Trusted tools:** `clever-nat` and the auditor are themselves built with LLVM. The demo executables
   are not: `verify.sh` builds them with only `sh` and `chmod` on `PATH`.
+
+- **Receipts are not signatures.** A receipt binds to its code by a 64-bit digest without a key, and
+  anybody can write a new one (`cp2Resign`). It detects accidents, not an attacker. What refuses a
+  changed executable is the byte comparison below, which trusts the kept `.natir`, `clever-nat` and
+  the auditor.
+- **`lib/nat-tv`** (instruction semantics and validators proven in Lean) is not used here; its
+  theorems are about its own fixtures.
 
 ## How the audit binds to the file
 

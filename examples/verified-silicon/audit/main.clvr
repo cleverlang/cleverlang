@@ -16,7 +16,11 @@ import isa.*
 //    the runtime's included, and replays it.
 // 3. CPC2: builds a cutpoint receipt, writes it to RECEIPT, and verifies it against the text bytes
 //    taken from PROG in a fresh work state.
-// 4. Negative controls: damaged code and receipts must be rejected.
+// 4. Negative controls. The digest of a receipt catches a flipped bit; it is not keyed, so it
+//    guards against accidents only. With the receipt bound again to the damaged code, what is
+//    left are the structural checks: they must catch a dropped frame restore, and they accept
+//    most flips, whose number is printed. Neither checker says what the code computes; an edited
+//    executable is refused by step 1.
 //
 // A Linux image starts with a _start stub (no function, no relocation of its own but the call of
 // the entry). It is outside both checks; its size is printed.
@@ -217,11 +221,25 @@ partial fun main(io: Io): U8 {
     if (cp2ErrClass(cp2Verify(body, rcDisk, wc)) == CPX_DIGEST) { caught = caught + 1u64 }
     body[p] = body[p] ^ 0x10u8
   }
-  out.print(b"controls bit flips ")
+  out.print(b"controls receipt digest: ")
   putDec(out, caught)
   out.print(b"/")
   putDec(out, tried)
   if (caught != tried) { return fail(out, b" bit flips accepted") }
+  out.println(b" bit flips rejected")
+  // the same flips with the receipt bound again: what structure alone notices
+  caught = 0u64
+  for (i in 0u64 until 64u64) {
+    val p = i * (body.len / 64u64)
+    body[p] = body[p] ^ 0x10u8
+    if (cp2Verify(body, cp2Resign(rcDisk, body), wc) != 0u64) { caught = caught + 1u64 }
+    body[p] = body[p] ^ 0x10u8
+  }
+  out.print(b"         structure alone: ")
+  putDec(out, caught)
+  out.print(b"/")
+  putDec(out, tried)
+  out.print(b" bit flips rejected (the others leave well-formed code)")
   // the last instruction that moves SP up before a RET becomes NOP, the receipt re-bound to the
   // damaged code: the structural check must catch it
   tried = 0u64
@@ -258,11 +276,12 @@ partial fun main(io: Io): U8 {
     }
     pc = pc + l
   }
-  out.print(b", dropped frame restores ")
+  out.println(b"")
+  out.print(b"         structure alone: ")
   putDec(out, caught)
   out.print(b"/")
   putDec(out, tried)
-  out.println(b" rejected")
+  out.println(b" dropped frame restores rejected")
   if (caught != tried || tried == 0u64) { return fail(out, b"a damaged frame was accepted") }
   0u8
 }
