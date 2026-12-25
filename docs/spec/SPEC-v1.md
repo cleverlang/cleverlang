@@ -1912,13 +1912,13 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
   decided laws' proofs name (as a Lean lemma or in a Clever script) is decided too, and a law
   with nothing to prove is listed `unproven` as before. `ensures` clauses and loop invariants
   are always decided. `--all-deps` decides every law of the program. The manifest lists the
-  laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M --verify`
-  (§6.4) tries the default scope, then every law.
+  laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M`
+  (§6.4, §11.4 "Use") tries the default scope, then every law.
 
 - **Key of a law** = SHA-256 of: the string `clever-proof-key-v1`; the Lean version
   (`clever prove` takes it from `lean --version` of the Lean it runs, `CLEVER_LEAN` or the
-  one on `PATH`; with `--use-proofs` the compiler does not run Lean and uses the manifest's
-  `lean` field, so an entry is bound to the version it claims); the
+  one on `PATH`; with `--use-proofs` the compiler matches entries by the manifest's `lean`
+  field, so an entry is bound to the version it claims); the
   model prelude text; the model text of every declaration the law's statement depends on
   (transitively: functions, constants, records, in emission order); the theorem statement;
   the proof text; and the keys of earlier laws whose names occur in the proof text. The key
@@ -2010,12 +2010,14 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
 - **Use.** `--use-proofs M` on `clever c`, `wasm`, `wasm-c`, `run --target`, `trust`: the
   compiler recomputes each `ensures` law's key from the source in front of it and accepts
   only entries with that exact key and `status: proven`. A stale or edited manifest
-  therefore cannot apply to changed code. The manifest's and the cache's honesty (that Lean
-  really ran) is **trusted input**: a hand-written entry with the right key is accepted.
-  `clever prove --verify M` reruns Lean and the kernel ignoring the cache and fails on any
-  difference in a verdict or in what the manifest licenses; `clever
-  c|wasm|wasm-c|js|wgsl|trust --use-proofs M --verify` does that first. Without `--verify` the
-  trust report says `manifest not re-verified` (§12). An entry for a clause without a
+  therefore cannot apply to changed code. A key says nothing about the verdict, which anybody
+  can edit, so every command that takes `--use-proofs M` (`run`, `metal`, `cuda`, `js` and
+  `wgsl` too) first reruns Lean and the kernel, ignoring the cache, and fails on any
+  difference in a verdict or in what the manifest licenses, as `clever prove --verify M` does.
+  A manifest of another version of the source is therefore an error. `--no-verify` skips
+  this: the manifest's honesty (that Lean really ran) is then **trusted input**, a stale entry
+  is ignored, and the trust report calls the laws `claimed, not verified` and lists them and
+  the removed checks under `assumed` (§12). `--verify` names the default. An entry for a clause without a
   `proof by` is never accepted.
 
 Exit 0 if no law is `failed`; 4 if any is.
@@ -2066,7 +2068,7 @@ every hardware intrinsic used ("instruction = reference, tested by tests/hw");
 host obligations for each export with borrows (§3.5:
 valid non-overlapping buffers; discard `&mut` memory and the wasm instance after a trap);
 `noalias: ownership checker (tested), host (assumed)`; with `--use-proofs`, either
-`manifest verified` or `manifest not re-verified`; and the fixed trusted base (§1.2).
+`re-verified` or, with `--no-verify`, `claimed, not verified` (then no law is listed as proven); and the fixed trusted base (§1.2).
 `--json` emits the same data.
 
 Every obligation has exactly one status:
@@ -2438,7 +2440,7 @@ anything after them was not seen.
 | Finding | Decision | Where |
 |---|---|---|
 | S1 `ensures` assumes ran on secrets | labels are inferred in `ensures`; a secret conjunct is never emitted | §6.4, §9.2 |
-| S2 forged `proven` | only kernel-only proofs license an assume (`proven-native` never does); statements precede all proof text; verdict from an import-free audit script; extra declarations fail; `manifest not re-verified`; Lean version source stated | §11.4, §12 |
+| S2 forged `proven` | only kernel-only proofs license an assume (`proven-native` never does); statements precede all proof text; verdict from an import-free audit script; extra declarations fail; every command proves a manifest again before using it, unless `--no-verify`; Lean version source stated | §11.4, §12 |
 | S3 model untested per primitive | `emitLean` and `expand?` differentials against `eval` required for every primitive | §2 F3, §5.3, §7.6, §9.6 |
 | S4 any crash counted as a trap | only the `__builtin_trap` signal / wasm `unreachable` is `TRAP`; ASan+UBSan builds of `sl_`, `vec_`, `req_`, `par_` | §1.2, §2 F6 |
 | S5 AES guard, prelude secrecy | guard also covers `CLEVER_NO_HW`; prelude checked with all parameters secret at build time; AES exception stated (guard and exception dropped 2026-11-25: the AES references are constant time) | §8.3, §9.4 |

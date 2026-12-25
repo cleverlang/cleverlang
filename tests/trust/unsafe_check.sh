@@ -3,6 +3,7 @@
 # - `unsafe_buf.clvr` and `hashmap.clvr` report `assumed  unsafe code` in `clever trust`
 # - `monoProven` does not claim `.mono` theorems were proven on failed/unproven/kernel-only manifests
 # - `Report.lawStatuses` checks `source_sha256` for Clever kernel verdicts
+# - every `declassify` the build uses is an `assumed` row, in the text and in the JSON report
 # - `clever.lock` records `unsafe fun`, `unsafe { .. }` blocks, `RawPtr` ops, and `resizeUninit`
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -59,7 +60,7 @@ fi
 # 4. `Report.lawStatuses` checks `source_sha256` for Clever kernel verdicts
 sed 's/"source_sha256": "sha256:[0-9a-f]*"/"source_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000"/' \
   "$OUT/mono_kernel_only.proofs.json" > "$OUT/mono_bad_hash.proofs.json"
-"$CLEVER" trust "$OUT/mono_kernel_only.clvr" --use-proofs "$OUT/mono_bad_hash.proofs.json" --no-env > "$OUT/mono_bad_hash.trust.txt"
+"$CLEVER" trust "$OUT/mono_kernel_only.clvr" --use-proofs "$OUT/mono_bad_hash.proofs.json" --no-verify --no-env > "$OUT/mono_bad_hash.trust.txt"
 if grep -q "proven     laws" "$OUT/mono_bad_hash.trust.txt" \
    || ! grep -q "stale 1" "$OUT/mono_bad_hash.trust.txt"; then
   echo "FAIL [source_sha256]: mismatched source_sha256 did not mark Clever kernel verdict stale:"
@@ -117,6 +118,37 @@ if ! grep -q "  unsafe udep::rawHelper fun code=sha256:" "$OUT/ws/app/clever.loc
   bad=1
 else
   echo "ok   [clever.lock]: records unsafe fun, unsafe block hash, RawPtr ops, and resizeUninit"
+fi
+
+# 6. `declassify` sites: own functions, generic ones included
+cat > "$OUT/declass.clvr" <<'EOF'
+export fun leak(k: Secret<U64>): U64 = declassify(k)
+fun <T> open_(k: Secret<U64>, x: T): U64 {
+  declassify(k)
+}
+export fun viaGeneric(k: Secret<U64>): U64 = open_<U32>(k, 1u32)
+export fun quiet(k: Secret<U64>): Secret<U64> = k
+EOF
+"$CLEVER" trust "$OUT/declass.clvr" --no-env > "$OUT/declass.txt"
+"$CLEVER" trust "$OUT/declass.clvr" --no-env --json > "$OUT/declass.json"
+cat > "$OUT/declass.py" <<'EOF'
+import json, sys
+rows = [r for r in json.load(open(sys.argv[1]))["rows"] if r["label"] == "declassify"]
+ok = len(rows) == 1 and rows[0]["section"] == "assumed" and \
+    [(i["function"], i["line"]) for i in rows[0]["items"]] == [("leak", 1), ("open_<U32>", 2)]
+sys.exit(0 if ok else 1)
+EOF
+if ! grep -Eq "declassify +2 " "$OUT/declass.txt" \
+   || ! grep -Fq "leak ($OUT/declass.clvr:1:" "$OUT/declass.txt" \
+   || ! grep -Fq "open_<U32> ($OUT/declass.clvr:2:" "$OUT/declass.txt" \
+   || ! python3 "$OUT/declass.py" "$OUT/declass.json"; then
+  echo "FAIL [declassify]: the trust report does not list the declassify sites:"
+  cat "$OUT/declass.txt"
+  bad=1
+elif grep -q declassify "$OUT/unsafe_buf.txt"; then
+  echo "FAIL [declassify]: listed for a program without one"; bad=1
+else
+  echo "ok   [declassify]: clever trust lists every site, text and JSON"
 fi
 
 exit $bad

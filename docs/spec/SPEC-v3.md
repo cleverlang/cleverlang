@@ -2732,7 +2732,7 @@ strict failure on recursion names the functions: `recursive: f, g`). `clever c` 
 module the command emits (after its route's passes: C, `--exe`, `--freestanding`, wasm by C or
 `--direct`), so with its optimizer options, validator mode and proof manifest, whatever the order of
 the arguments; the obligation agrees with `clever trust --use-proofs` and the emitted code. Any
-other command rejects the flag. The manifest is trusted input unless `--verify` is given (SPEC-v1 §11.4).
+other command rejects the flag. The manifest is proven again first; with `--no-verify` it is trusted input (SPEC-v1 §11.4).
 With `--direct` that build has turned self tail calls into loops, which are no recursion; the LLVM
 and C routes count them.
 

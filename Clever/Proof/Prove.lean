@@ -1546,7 +1546,7 @@ def manifestDiff? (core : Core.Program) (file src text ver : String) (entries : 
     none
   else some s!"the manifest does not match what Lean {ver} and Clever's kernel report for {file}"
 
-/-- `clever c|wasm|trust --use-proofs M --verify` (SPEC-v1 §11.4): prove every law of `src`
+/-- What every command does with `--use-proofs M` unless `--no-verify` is given (SPEC-v1 §11.4): prove every law of `src`
 again, reading no cache (Lean included), and compare with the manifest file `m`. `clever prove`
 writes a manifest of the target's laws by default and of every law with `--all-deps`: the
 target's are proven first, and when they are not what `m` says, every law. -/
@@ -1556,7 +1556,8 @@ def verifyManifest (file src : String) (core : Core.Program) (m : String) : IO (
   let v ← prove cache src core (noabort := false) (scope := some (targetScope src))
   if (manifestDiff? core file src text v.leanVersion v.entries).isNone then return none
   let v ← prove cache src core (noabort := false)
-  pure ((manifestDiff? core file src text v.leanVersion v.entries).map (s!"{m}: " ++ ·))
+  pure ((manifestDiff? core file src text v.leanVersion v.entries).map fun why =>
+    s!"{m}: {why} (write it again with `clever prove {file} -o {m}`, or pass --no-verify to use it unchecked)")
 
 /-- `clever prove DIR`: each source file of the package in `DIR` that states a law, an
 `ensures` or an invariant, as the entry (so the laws of every module are proven, SPEC-v3
@@ -1637,7 +1638,8 @@ def cmdProve (file : String) (out cache verifyAgainst : Option String)
   return (if entries.any (·.status == "failed") || !noabortOk || !afterOk then 4 else 0)
 
 /-- The `ensures` clauses (and, for the kernel's verdicts, the loop invariants) of `core` a
-manifest file proves for the source `src` (`Proof.accepted`). -/
+manifest file says are proven for the source `src` (`Proof.accepted`). It believes the file: a
+caller calls `verifyManifest` first, or was told `--no-verify`. -/
 def loadProven (core : Core.Program) (manifest : String) (src : String := "") :
     IO (List (String × Nat × String) × List Entry) := do
   let text ← IO.FS.readFile manifest

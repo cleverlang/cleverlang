@@ -156,6 +156,8 @@ Each `proof by bv` law is translated from Core, bit-blasted, refuted by SAT, and
 clever trust clamp.clvr --use-proofs clamp.proofs.json
 ```
 
+A command that takes a manifest proves it again before it believes it, so an edited or outdated one is an error. `--no-verify` skips that, for a manifest you have just made yourself; the report then calls its laws `claimed`, not `proven`.
+
 `clever trust` lists five sections:
 - `proven` — verified laws, kernel translation theorems, and checks removed by proof
 - `checked` — remaining runtime trap sites and translation-validated optimization results

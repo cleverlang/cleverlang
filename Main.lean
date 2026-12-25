@@ -141,6 +141,7 @@ def usage : String :=
   clever js F [-o out.mjs] [--no-opt] [--opt-off P1,P2,...]
   clever spirv F -o out.spv [--emit-reflection FILE]
   clever wgsl F [-o out.wgsl] [--emit-reflection FILE] [--no-opt] [--use-proofs M]
+    --use-proofs M: the manifest is proven again first, whatever the command; --no-verify believes it
   clever ast F | clever core F | clever flow F [--target c|wasm|w32|interp] [--no-opt]
   clever expand [--derive] F
     --opt-off phases: switch, inline, fold, facts, linear, decide, promote, shadow, expand, sched (SPEC-v2 §7.2)"
@@ -184,9 +185,9 @@ def emitWith (file : String) (out : Option String) (k : String → Except String
 /-- The `ensures` clauses a `--use-proofs` manifest proves for this source: entries with
 `status: proven` whose key matches the code being compiled, and the kernel's verdicts
 (`ensures` and loop invariants) when the manifest was written for exactly this source
-(`Proof.accepted`). `verify` (`--verify`): first prove everything again, without the cache,
-and fail on any difference (`Proof.verifyManifest`). -/
-def provenOf (file : String) (src : String) (manifest : Option String) (verify : Bool := false) :
+(`Proof.accepted`). `verify` (the default; `--no-verify` turns it off): first prove everything
+again, without the cache, and fail on any difference (`Proof.verifyManifest`). -/
+def provenOf (file : String) (src : String) (manifest : Option String) (verify : Bool) :
     IO (Except String (List (String × Nat × String))) := do
   match manifest with
   | none => pure (.ok [])
@@ -197,7 +198,7 @@ def provenOf (file : String) (src : String) (manifest : Option String) (verify :
       try
         if verify then
           if let some why ← Proof.verifyManifest file src core m then
-            return .error s!"clever: --verify: {why}"
+            return .error s!"clever: --use-proofs: {why}"
         pure (.ok (← Proof.loadProven core m src).1)
       catch e => pure (.error s!"clever: cannot use {m}: {e}")
 
@@ -275,13 +276,13 @@ this machine: it is used when the target answers `targetOs()` the same way. -/
 def cmdRunSrc (file src fnName : String) (args : List String) (target : Option String)
     (optimize : Bool) (manifest : Option String := none)
     (opts : Flow.Optimize.Options := {}) (engine : Flow.InterpFast.Engine := .fast)
-    (stats : Bool := false) (core? : Option Core.Program := none) : IO UInt32 := do
+    (stats : Bool := false) (core? : Option Core.Program := none) (verify : Bool := true) : IO UInt32 := do
   let t ← match target with
     | none => pure Flow.Target.interp
     | some s => match Flow.Target.ofString? (if s == "js" then "w32" else s) with
       | some t => pure t
       | none => IO.eprintln s!"clever run: unknown target {s}"; return 2
-  let proven ← match ← provenOf file src manifest with
+  let proven ← match ← provenOf file src manifest verify with
     | .ok p => pure p
     | .error e => IO.eprintln e; return 1
   let host := Core.Platform.host
@@ -317,9 +318,9 @@ def cmdRunSrc (file src fnName : String) (args : List String) (target : Option S
 def cmdRun (file fnName : String) (args : List String) (target : Option String)
     (optimize : Bool) (manifest : Option String := none)
     (opts : Flow.Optimize.Options := {}) (engine : Flow.InterpFast.Engine := .fast)
-    (stats : Bool := false) : IO UInt32 :=
+    (stats : Bool := false) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src =>
-    cmdRunSrc file src fnName args target optimize manifest opts engine stats
+    cmdRunSrc file src fnName args target optimize manifest opts engine stats (verify := verify)
 
 /-- `clever run F main`: `main(io: Io)` (SPEC-v3 §4.5; `[--clock T] [--seed S] [--root DIR]
 [--net FILE] [-- ARGS]`) runs with the world in the reference interpreter (`Driver.runWorld`); a
@@ -331,7 +332,7 @@ def cmdRunMain (file : String) (o : Opts) (opts : Flow.Optimize.Options)
     | .error e => reportError file e
     | .ok core =>
       if (core.findFunc? "clever_main").isNone then
-        return ← cmdRunSrc file src "main" [] o.target o.optimizes o.useProofs opts engine o.stats (some core)
+        return ← cmdRunSrc file src "main" [] o.target o.optimizes o.useProofs opts engine o.stats (some core) o.verify
       match ← Driver.runWorld core o.clock o.seed engine o.root o.net o.progArgs o.env with
       | .ok code => return code
       | .error e => reportError file e
@@ -345,7 +346,7 @@ time in milliseconds (so a test runner can keep a per-call time limit). Exits 0 
 was answered (traps included). -/
 def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (engine : Flow.InterpFast.Engine := .fast) : IO UInt32 :=
+    (engine : Flow.InterpFast.Engine := .fast) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some text ← readSource callsFile | return 2
     let calls := (text.splitOn "\n").filterMap fun line =>
@@ -357,7 +358,7 @@ def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : B
       | some s => match Flow.Target.ofString? (if s == "js" then "w32" else s) with
         | some t => pure t
         | none => IO.eprintln s!"clever run: unknown target {s}"; return 2
-    let proven ← match ← provenOf file src manifest with
+    let proven ← match ← provenOf file src manifest verify with
       | .ok p => pure p
       | .error e => IO.eprintln e; return 1
     let lines (s : String) : List String := if s.isEmpty then [] else s.splitOn "\n"
@@ -410,7 +411,7 @@ def findWasmCC : IO (Option String) := do
 `CLEVER_WASM_DIRECT_PASSES=0` skips its stackification, coalescing and peephole passes. -/
 def cmdWasmDirect (file : String) (out : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (noabort verify : Bool := false) : IO UInt32 :=
+    (noabort : Bool := false) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some p := out
       | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
@@ -436,7 +437,7 @@ def cmdWasmDirect (file : String) (out : Option String) (optimize : Bool)
 written to a temporary file and linked by clang with `Driver.wasmCFlags`. -/
 def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (host : Backend.C.HostOpts := {}) (noabort verify : Bool := false) : IO UInt32 :=
+    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) (verify : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some p := out
       | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
@@ -475,7 +476,7 @@ the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `
 source is an intermediate file, removed after `$CC` runs, unless `keepC` (`--keep-c`) or `-g`. -/
 def cmdExe (file : String) (out : Option String) (optimize : Bool) (manifest : Option String)
     (opts : Flow.Optimize.Options) (host : Backend.C.HostOpts) (links : List String)
-    (noabort verify : Bool := false) (platform : Option String := none) (keepC cleverlibc release : Bool := false) :
+    (noabort : Bool := false) (verify : Bool := true) (platform : Option String := none) (keepC cleverlibc release : Bool := false) :
     IO UInt32 :=
   withSource file fun src => do
     let some p := out | IO.eprintln "clever c --exe: -o prog is required"; return 2
@@ -753,8 +754,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   if o.reflection.isSome && !["wgsl", "metal", "spirv"].contains (pos.headD "") then
     IO.eprintln "clever: --emit-reflection is available on spirv, wgsl and metal --msl"
     return 2
-  if o.verify && (useProofs.isNone || !["c", "wasm", "wasm-c", "js", "wgsl"].contains (pos.headD "")) then
-    IO.eprintln "clever: --verify re-proves the manifest of `--use-proofs M` (clever c, wasm, wasm-c, js, wgsl)"
+  if o.verifyGiven && (useProofs.isNone || !["run", "c", "wasm", "wasm-c", "js", "wgsl"].contains (pos.headD "")) then
+    IO.eprintln "clever: --verify re-proves the manifest of `--use-proofs M` (clever run, c, wasm, wasm-c, js, wgsl)"
     return 2
   if o.debug && !["c", "wasm", "wasm-c", "js"].contains (pos.headD "") then
     IO.eprintln "clever: -g is an option of `clever c`, `clever wasm`, `clever wasm-c` and `clever js` (SPEC-v3 §6.6)"
@@ -854,10 +855,10 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   | ["run", file, "main"] => cmdRunMain file o opts engine
   | ["run", file] =>
     match calls with
-    | some cf => cmdRunCalls file cf target optimize useProofs opts engine
+    | some cf => cmdRunCalls file cf target optimize useProofs opts engine o.verify
     | none => do IO.eprintln usage; return 2
   | "run" :: file :: fnName :: args =>
-    cmdRun file fnName args target optimize useProofs opts engine o.stats
+    cmdRun file fnName args target optimize useProofs opts engine o.stats o.verify
   | ["c", file] =>
     let exeViaC : IO UInt32 := do
       if !o.cleverlibc && (o.splitUnits || o.cache || o.profile.isSome) && !o.debug then

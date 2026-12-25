@@ -5,8 +5,8 @@ import Clever.Proof.Prove
 /-!
 # Clever.Cli.Cuda — `clever cuda`
 
-    clever cuda F [-o out.c] [--no-opt] [--use-proofs M] [--tv=MODE]   host C with embedded CUDA launch stubs
-    clever cuda F --cu [-o out.cu] [--no-opt] [--use-proofs M] [--tv=MODE]  pure CUDA C++ kernels
+    clever cuda F [-o out.c] [--no-opt] [--use-proofs M [--no-verify]] [--tv=MODE]   host C with embedded CUDA launch stubs
+    clever cuda F --cu [-o out.cu] [--no-opt] [--use-proofs M [--no-verify]] [--tv=MODE]  pure CUDA C++ kernels
 
 `--tv=off|on|strict` (default `$CLEVER_TV`, else `on`; SPEC-v3 §6.12) is the translation
 validator's mode for the host module and every kernel module, as for `clever c`: `strict`
@@ -26,7 +26,7 @@ With `--cu`, emits pure CUDA C++ source for all `par(gpu) for` loops and standal
 namespace Clever.Cli.Cuda
 
 def usage : List String :=
-  ["clever cuda F [-o out.c] [--cu | --exe [--platform linux-x86_64]] [--no-opt] [--use-proofs M] [--tv=off|on|strict]"]
+  ["clever cuda F [-o out.c] [--cu | --exe [--platform linux-x86_64]] [--no-opt] [--use-proofs M [--no-verify]] [--tv=off|on|strict]"]
 
 structure Opts where
   out : Option String := none
@@ -37,6 +37,8 @@ structure Opts where
   platform : Option String := none
   optimize : Bool := true
   useProofs : Option String := none
+  /-- The manifest is proven again before it is used; `--no-verify` turns that off. -/
+  verify : Bool := true
   tv : Option String := none
 
 def parse : List String → List String → Opts → List String × Opts
@@ -46,6 +48,8 @@ def parse : List String → List String → Opts → List String × Opts
   | "--platform" :: p :: rest, pos, o => parse rest pos { o with platform := some p }
   | "--no-opt" :: rest, pos, o => parse rest pos { o with optimize := false }
   | "--use-proofs" :: m :: rest, pos, o => parse rest pos { o with useProofs := some m }
+  | "--verify" :: rest, pos, o => parse rest pos { o with verify := true }
+  | "--no-verify" :: rest, pos, o => parse rest pos { o with verify := false }
   | a :: rest, pos, o =>
     if a.startsWith "--tv=" then parse rest pos { o with tv := some (a.drop 5).toString }
     else parse rest (pos ++ [a]) o
@@ -80,7 +84,15 @@ def run (file : String) (o : Opts) : IO UInt32 := do
       match Driver.frontend src (gpu := .cuda) with
       | .error e => IO.eprintln (Driver.formatError file e); return 1
       | .ok core =>
-        try pure (← Proof.loadProven core m src).1
+        try
+          if o.verify then
+            -- against the program as `clever prove` reads it; the keys then bind it to this one
+            match Driver.frontend src with
+            | .error e => IO.eprintln (Driver.formatError file e); return 1
+            | .ok lawCore =>
+              if let some why ← Proof.verifyManifest file src lawCore m then
+                IO.eprintln s!"clever: --use-proofs: {why}"; return 1
+          pure (← Proof.loadProven core m src).1
         catch e => IO.eprintln s!"clever: cannot use {m}: {e}"; return 1
   let r : Except String String :=
     if o.cu then Driver.compileCU src o.optimize proven opts

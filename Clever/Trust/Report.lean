@@ -236,7 +236,8 @@ structure Input where
   /-- The combined source text the program was elaborated from (for `source_sha256` verification
   of Clever kernel verdicts and `unsafe fun` / `unsafe { .. }` reporting). -/
   src       : Option String := none
-  /-- `--verify`: the manifest was proven again and compared before the build used it. -/
+  /-- The manifest was proven again and compared before the build used it (not with
+  `--no-verify`: then its laws are `claimed`). -/
   verified  : Bool := false
 
 /-- Each law of the program with its status from the manifest: `proven`, `proven
@@ -265,6 +266,10 @@ def lawStatuses (core : Core.Program) (manifest : Option (String × String))
           if e.key != k.key then (k.law.name, "stale", [])
           else if isKernelStatus e.status && !kernelSrcOk then (k.law.name, "stale", [])
           else (k.law.name, e.status, e.axioms)
+
+/-- The status of a law a manifest says is proven, when nothing checked the manifest: whoever
+wrote the file wrote the verdict. -/
+def claimedStatus : String := "claimed, not verified"
 
 def isProven (st : String) : Bool :=
   st == "proven" || st == "proven-native" || st.startsWith "proven (assuming" ||
@@ -700,6 +705,24 @@ def wordTranslated (core : Core.Program) (n : String) : Bool :=
       | none => false
     | _ => false
 
+/-- Every `declassify` of the program's own functions and of those the build uses, with its
+function and file. The secrecy checker removes them from `Core`, so its own report is asked. -/
+def declassifySites (u : Used) (src : Option String) : List (String × String × Pos) :=
+  let reps := do
+    let some s := src | throw "no source"
+    pure (← Core.Secrecy.checkWithReport (← Core.Elab.elabProgram (← Driver.parse s))).2
+  match reps with
+  | .error (_ : String) => []
+  | .ok reps =>
+    -- the checker runs before instances are made: `f` for `f<U64>`
+    let generic (n : String) : String := (n.splitOn "<").headD n
+    let used : Std.HashSet String := u.funcs.fold (fun s n => s.insert (generic n)) {}
+    reps.flatMap fun r => r.declassify.filterMap fun p =>
+      let loc := u.files.place r.name p.line
+      if loc.own || used.contains (generic r.name) then
+        some (r.name, loc.file, { p with line := loc.line })
+      else none
+
 /-- The rows of the report. -/
 def rows (i : Input) (u : Used) (statuses : List (String × String × List String)) : List Row := Id.run do
   let core := i.core
@@ -731,6 +754,11 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
   -- `.mono` theorems are only checked when Lean itself ran and proved at least one law
   -- (not for failed, unproven, stale, missing, or Clever-kernel-only manifests).
   let monoProven := statuses.any fun (_, st, _) => isLeanProven st
+  -- what the build concluded with the help of claims is no better than they are: which removals
+  -- used one is not tracked, so none of them is called proven
+  let claimed := statuses.any (·.2.1 == claimedStatus)
+  let builtSec := if claimed then "assumed" else "proven"
+  let onClaims := if claimed then "; may rest on claimed laws: the manifest was not verified" else ""
   unless proven.isEmpty do
     let ext := proven.filter (·.2.1.startsWith "proven (assuming")
     let native := proven.filter (·.2.1 == "proven-native")
@@ -749,22 +777,22 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
                   items := word.map fun (n, _, _) => .str n } rs
   let checksOut := built.elisions.filter (·.reason != .contract)
   unless checksOut.isEmpty do
-    rs := add { sec := "proven", label := "removed checks",
-                text := s!"{checksOut.length} ({countBy (checksOut.map (reasonName ·.reason))})",
+    rs := add { sec := builtSec, label := "removed checks",
+                text := s!"{checksOut.length} ({countBy (checksOut.map (reasonName ·.reason))}){onClaims}",
                 items := checksOut.map fun e =>
                   .obj [("function", .str e.func), ("reason", .str (reasonName e.reason)), ("by", .str e.by_)] } rs
   let discharged := built.elisions.filter (·.reason == .contract)
   unless discharged.isEmpty do
-    rs := add { sec := "proven", label := "preconditions",
-                text := s!"{discharged.length} discharged at the call site",
+    rs := add { sec := builtSec, label := "preconditions",
+                text := s!"{discharged.length} discharged at the call site{onClaims}",
                 items := discharged.map fun e => .obj [("function", .str e.func), ("by", .str e.by_)] } rs
   let (naLines, _) := Flow.NoAbort.report core m
   let naFailed := naLines.filter fun l => (l.splitOn "FAILED").length > 1
   let naProven := naLines.filter fun l => (l.splitOn "FAILED").length == 1
   unless naProven.isEmpty do
     let strict := naProven.filter fun l => (l.splitOn ": noabort: proven").length > 1
-    rs := add { sec := "proven", label := "noabort",
-                text := s!"{naProven.length} (excluding resource, boundary and host traps; strict {strict.length})",
+    rs := add { sec := builtSec, label := "noabort",
+                text := s!"{naProven.length} (excluding resource, boundary and host traps; strict {strict.length}){onClaims}",
                 items := naProven.map fun l => .str ((l.drop 12).toString) } rs
   let insts := core.funcs.filter fun f => f.instOf.isSome && u.has f.name
   if !insts.isEmpty && monoProven then
@@ -954,7 +982,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
                 items := notProven.map fun (n, st, _) => .obj [("name", .str n), ("status", .str st)] } rs
   if !insts.isEmpty && !monoProven then
     rs := add { sec := "assumed", label := "mono instances",
-                text := s!"{insts.length} (`.mono` theorems not checked: no manifest for this code)",
+                text := s!"{insts.length} (`.mono` theorems not checked: no {if claimed then "verified " else ""}manifest for this code)",
                 items := insts.map fun f => .str f.name } rs
   let externs := core.funcs.filter fun f => f.isExtern && u.has f.name
   unless externs.isEmpty do
@@ -1002,6 +1030,13 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
   unless axs.isEmpty do
     rs := add { sec := "assumed", label := "axioms",
                 text := s!"{axs.length}: " ++ ", ".intercalate axs, items := axs.map .str } rs
+  let ds := declassifySites u i.src
+  unless ds.isEmpty do
+    rs := add { sec := "assumed", label := "declassify",
+                text := s!"{ds.length} (each one says that a secret may be public; nothing checks it): " ++
+                  ", ".intercalate (ds.map fun (f, file, p) => s!"{f} ({file}:{p.line}:{p.col})"),
+                items := ds.map fun (f, file, p) => .obj [("function", .str f), ("file", .str file),
+                  ("line", .num p.line), ("col", .num p.col)] } rs
   -- SPEC-v3 §11.4: unsafe code (`unsafe fun`, `unsafe { .. }`, `RawPtr` ops, `resizeUninit`)
   let uu := collectUnsafeUsage core i.src
   unless uu.unsafeFuns.isEmpty && uu.unsafeBlocks.isEmpty && uu.rawOps.isEmpty &&
@@ -1122,7 +1157,7 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
   if let some (what, n) := i.size then
     rs := add { sec := "size", label := what, text := s!"{n} B", items := [.num n] } rs
   if let some (p, _) := i.manifest then
-    let how := if i.verified then "re-verified" else s!"not re-verified: `clever prove --verify {p}`"
+    let how := if i.verified then "re-verified" else s!"claimed, not verified (--no-verify): `clever prove --verify {p}`"
     rs := add { sec := "manifest", label := "proofs", text := s!"{p} ({how})" } rs
   return rs
 
@@ -1151,6 +1186,8 @@ def report (i : Input) (json : Bool) : String :=
   -- the laws of what the build uses (the statuses are of the whole program: its manifest
   -- keys and hash do not change)
   let st := (lawStatuses i.core i.manifest i.src).filter (u.law i ·.1)
+  let st := if i.verified then st else st.map fun (n, s, axs) =>
+    (n, if isProven s then claimedStatus else s, axs)
   let rs := rows i u st
   let (lines, js) := functionBlocks i u st
   if json then renderJson i rs js else renderText rs lines

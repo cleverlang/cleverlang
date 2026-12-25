@@ -6,6 +6,8 @@
 # (default: host CPU count). The sections have isolated proof caches; every log is printed in
 # a fixed order.
 set -euo pipefail
+# `--no-verify` below: the manifests are the ones this script has just had proven, or stale ones the
+# compiler must ignore by itself (tests/proof/manifest.sh tests the verification, the default).
 export PATH="$HOME/.elan/bin:$PATH"
 cd "$(dirname "$0")/../.."
 CLEVER=${CLEVER:-.lake/build/bin/clever}
@@ -151,9 +153,9 @@ run_section() {
         pout=$("$CLEVER" prove "$FF" -o "$FM" --cache "$OUT/cache-facts" || true)
         got=$(grep -E '^(proven|FAILED)' <<<"$pout" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/' || true)
         "$CLEVER" c "$FF" -o "$OUT/facts0.c"
-        "$CLEVER" c "$FF" --use-proofs "$FM" -o "$OUT/facts1.c"
+        "$CLEVER" c "$FF" --use-proofs "$FM" --no-verify -o "$OUT/facts1.c"
         { cat "$FF"; echo "// one comment more: another source"; } > "$OUT/facts_stale.clvr"
-        "$CLEVER" c "$OUT/facts_stale.clvr" --use-proofs "$FM" -o "$OUT/facts2.c"
+        "$CLEVER" c "$OUT/facts_stale.clvr" --use-proofs "$FM" --no-verify -o "$OUT/facts2.c"
         counts="$(nb "$OUT/facts0.c") $(nb "$OUT/facts1.c") $(nb "$OUT/facts2.c")"
         ffail=0
         if ! diff <(echo "$got") tests/kernel/facts.expect; then ffail=1; fi
@@ -170,20 +172,20 @@ int main(int argc, char **argv) {
   return 0;
 }
 EOF
-        "$CLEVER" c "$FF" --use-proofs "$FM" --check-elisions -o "$OUT/facts_eli.c"
+        "$CLEVER" c "$FF" --use-proofs "$FM" --no-verify --check-elisions -o "$OUT/facts_eli.c"
         ${CC:-clang} -std=c11 -O1 -w -DCLEVER_CHECK_ASSUMES -fsanitize=address,undefined -fno-sanitize-recover=all \
           "$OUT/facts_eli.c" "$OUT/facts_main.c" -o "$OUT/facts_san" || ffail=1
         for args in "1 0" "5 3" "17 40" "40 7" "64 1000"; do
           want=$("$CLEVER" run "$FF" go $args)
           for t in c wasm js; do
-            have=$("$CLEVER" run "$FF" go $args --target $t --use-proofs "$FM" 2>&1)
+            have=$("$CLEVER" run "$FF" go $args --target $t --use-proofs "$FM" --no-verify 2>&1)
             [[ "$have" == "$want" ]] || { echo "go $args: $t with the facts gives $have, the interpreter $want"; ffail=1; }
           done
           have=$("$OUT/facts_san" go $args 2>&1) || true
           [[ "$have" == "$want" ]] || { echo "go $args: ASan build with the facts gives $have, the interpreter $want"; ffail=1; }
         done
         for t in c wasm js; do
-          have=$("$CLEVER" run "$FF" ahead 4 --target $t --use-proofs "$FM" 2>&1 | head -1 || true)
+          have=$("$CLEVER" run "$FF" ahead 4 --target $t --use-proofs "$FM" --no-verify 2>&1 | head -1 || true)
           [[ "$have" == "trap: index out of bounds" ]] || { echo "ahead 4: $t with the facts gives $have"; ffail=1; }
         done
         if sout=$("$OUT/facts_san" ahead 4 2>&1); then echo "ahead 4: the ASan build did not trap ($sout)"; ffail=1
@@ -212,7 +214,7 @@ EOF
           fi
         done
         "$CLEVER" c "$SF" -o "$OUT/sb0.c"
-        "$CLEVER" c "$SF" --use-proofs "$SM" -o "$OUT/sb1.c"
+        "$CLEVER" c "$SF" --use-proofs "$SM" --no-verify -o "$OUT/sb1.c"
         counts="$(nb "$OUT/sb0.c") $(nb "$OUT/sb1.c")"
         if (( sskip == 0 )); then
           [[ "$counts" == "4 2" ]] || { echo "bounds checks without / with the facts: $counts, expected 4 2"; sfail=1; }
@@ -222,7 +224,7 @@ EOF
           'int main(int argc, char **argv) {' \
           '  printf("%llu\n", (unsigned long long)go(strtoull(argv[1], 0, 10), strtoull(argv[2], 0, 10)));' \
           '  return 0;' '}' > "$OUT/sb_main.c"
-        "$CLEVER" c "$SF" --use-proofs "$SM" --check-elisions -o "$OUT/sb_eli.c"
+        "$CLEVER" c "$SF" --use-proofs "$SM" --no-verify --check-elisions -o "$OUT/sb_eli.c"
         ${CC:-clang} -std=c11 -O1 -w -DCLEVER_CHECK_ASSUMES -fsanitize=address,undefined -fno-sanitize-recover=all \
           "$OUT/sb_eli.c" "$OUT/sb_main.c" -o "$OUT/sb_san" || sfail=1
         for args in "0 0" "1 5" "7 9" "33 100" "1000 1499"; do
@@ -235,7 +237,7 @@ print(s)" $args)
           have=$("$CLEVER" run "$SF" go $args)
           [[ "$have" == "$want" ]] || { echo "go $args: the interpreter gives $have, Python $want"; sfail=1; }
           for t in c wasm js; do
-            have=$("$CLEVER" run "$SF" go $args --target $t --use-proofs "$SM" 2>&1)
+            have=$("$CLEVER" run "$SF" go $args --target $t --use-proofs "$SM" --no-verify 2>&1)
             [[ "$have" == "$want" ]] || { echo "go $args: $t with the facts gives $have, Python $want"; sfail=1; }
           done
           have=$("$OUT/sb_san" $args 2>&1) || true
@@ -265,10 +267,10 @@ print(s)" $args)
         if grep -q '^proven' <<<"$pout" || [[ $(grep -c '^FAILED' <<<"$pout" || true) -ne 3 ]]; then
           echo "$pout"; cfail=1; fi
         "$CLEVER" c "$CF" -o "$OUT/cond0.c"
-        "$CLEVER" c "$CF" --use-proofs "$CM" -o "$OUT/cond1.c"
+        "$CLEVER" c "$CF" --use-proofs "$CM" --no-verify -o "$OUT/cond1.c"
         [[ "$(nb "$OUT/cond0.c")" == "$(nb "$OUT/cond1.c")" ]] || { echo "bounds checks without / with the manifest: $(nb "$OUT/cond0.c") $(nb "$OUT/cond1.c")"; cfail=1; }
         for t in c wasm js; do
-          have=$("$CLEVER" run "$CF" g 3 5 --target $t --use-proofs "$CM" 2>&1 | head -1 || true)
+          have=$("$CLEVER" run "$CF" g 3 5 --target $t --use-proofs "$CM" --no-verify 2>&1 | head -1 || true)
           [[ "$have" == "trap: index out of bounds" ]] || { echo "g 3 5: $t with the manifest gives $have"; cfail=1; }
         done
         if [[ $cfail -ne 0 ]]; then echo "FAIL: condition assigns a local"; exit 1

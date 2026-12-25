@@ -81,9 +81,12 @@ structure Opts where
   /-- `--require-noabort` (SPEC-v3 §4.3, `clever c` and `clever wasm`): a failed `@noabort`
   obligation of the module the command emits fails the build. -/
   requireNoabort : Bool := false
-  /-- `--verify` (SPEC-v1 §11.4): with `--use-proofs M`, prove everything again without the
-  cache and fail unless `M` says exactly that, before the build uses it. -/
-  verify : Bool := false
+  /-- With `--use-proofs M` (SPEC-v1 §11.4): prove everything again without the cache and fail
+  unless `M` says exactly that, before the build uses it. The default: a manifest removes checks,
+  so an edited one must not be believed. `--no-verify` turns it off. -/
+  verify : Bool := true
+  /-- `--verify` was written (it is the default; it is an error without `--use-proofs`). -/
+  verifyGiven : Bool := false
   /-- `--split-units` (with `clever c F --exe`): the incremental build of `Pkg.Build`: split C
   units compiled in parallel, the Flow and object caches. -/
   splitUnits : Bool := false
@@ -134,7 +137,8 @@ where
     | "--use-proofs" :: m :: rest, pos, o => go rest pos { o with useProofs := some m }
     | "--check-elisions" :: rest, pos, o => go rest pos { o with checkElisions := true }
     | "--require-noabort" :: rest, pos, o => go rest pos { o with requireNoabort := true }
-    | "--verify" :: rest, pos, o => go rest pos { o with verify := true }
+    | "--verify" :: rest, pos, o => go rest pos { o with verify := true, verifyGiven := true }
+    | "--no-verify" :: rest, pos, o => go rest pos { o with verify := false }
     | "--count-checks" :: rest, pos, o => go rest pos { o with countChecks := true }
     | "--check-stack" :: rest, pos, o => go rest pos { o with checkStack := true }
     | "--caps=host" :: rest, pos, o => go rest pos { o with host := { o.host with caps := true } }

@@ -23,7 +23,7 @@ process prints why and exits with status 70.
   descriptor the runtime opens before `sandbox_init` (as Landlock is given a descriptor), so a
   root reached through a symlink (`/tmp`, `$TMPDIR`) works; with
   `Net`, `network*` and what name resolution reads. Nothing else: no other file, no
-  `process-fork` or `process-exec` (Clever has no capability that starts a process), no
+  `process-fork` or `process-exec` (so `Proc` starts nothing under `--sandbox`), no
   `network*` without `Net`. Measured on macOS 27.3 (tests/sandbox/run.sh): `open` outside the
   root, `bind`, `connect` and `sendto` without `Net`, and `fork` fail with `EPERM`. Seatbelt
   does not mediate `socket()` itself for `AF_INET`: the call returns a descriptor that cannot
