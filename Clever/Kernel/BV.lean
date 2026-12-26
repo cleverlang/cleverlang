@@ -442,4 +442,27 @@ theorem checkBV_sound (claim : Tm .bool) (cert : String) (h : checkBV claim cert
   rw [goal_eval] at this
   simpa using this
 
+/-- The kernel's check of a binary (or textual) LRAT `bv` proof directly from raw bytes. -/
+def checkBVBin (claim : Tm .bool) (cert : ByteArray) : Bool :=
+  match Std.Tactic.BVDecide.LRAT.parseLRATProof cert with
+  | .ok lratProof =>
+    Std.Tactic.BVDecide.LRAT.check lratProof (Std.Sat.AIG.toCNF (goal claim).bitblast.relabelNat)
+  | .error _ => false
+
+theorem checkBVBin_sound (claim : Tm .bool) (cert : ByteArray)
+    (h : checkBVBin claim cert = true) : Valid claim := by
+  have hu : (goal claim).Unsat := by
+    apply BVLogicalExpr.unsat_of_bitblast
+    rw [← Std.Sat.AIG.Entrypoint.relabelNat_unsat_iff]
+    rw [← Std.Sat.AIG.toCNF_equisat]
+    unfold checkBVBin at h
+    split at h
+    · exact Std.Tactic.BVDecide.LRAT.check_sound _ _ h
+    · contradiction
+  rw [valid_iff]
+  intro A
+  have := hu A
+  rw [goal_eval] at this
+  simpa using this
+
 end Clever.Kernel

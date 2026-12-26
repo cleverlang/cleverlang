@@ -200,6 +200,62 @@ def acceptedOf (core : Core.Program) (ks : List Keyed) (kernelOk : Bool) (entrie
     | none => none
   return ens ++ invs
 
+/-- Deterministic key for an entry in a zero-Lean (kernel-only) run, bound to the exact
+source hash (`source_sha256`), Lean version, entry name/kind/function, and proof text. -/
+def kernelEntryKey (ver name kind : String) (fn : Option String) (proof : Option String)
+    (srcHash : String) : String :=
+  "sha256:" ++ Sha256.hexOfString ("\x00".intercalate
+    ["clever-kernel-key-v1", ver, name, kind, fn.getD "", proof.getD "", srcHash])
+
+/-- Lightweight `LawPart` stubs for `core` without building the Lean 4 model (`modelParts`).
+Used when no decided law in the run routes to Lean. -/
+def kernelLawParts (core : Core.Program) : List LawPart :=
+  let p := Backend.LeanModel.dropSuspend core
+  let eqParts : List LawPart := (Backend.LeanModel.eqLawfulHeads p).map fun h =>
+    { name := s!"Eq.lawful<{h}>", lean := s!"Eq.lawful<{h}>", kind := "law",
+      stmt := "", proof := [], unproved := false, kernel := false }
+  let lawParts : List LawPart := p.laws.map fun l =>
+    let unproved := Backend.LeanModel.lawUnproved l
+    let kernel := Backend.LeanModel.proofIsKernel l.proof
+    { name := l.name, lean := l.name, kind := "law",
+      stmt := "", proof := if unproved then [] else [l.proof.getD ""],
+      unproved, kernel }
+  let ensParts : List LawPart := (p.funcs.filter (!·.isExtern)).flatMap fun f =>
+    f.ensures.zipIdx.map fun (e, k) =>
+      let unproved := Backend.LeanModel.ensuresUnproved e
+      let kernel := Backend.LeanModel.proofIsKernel e.proof
+      let nm := s!"{f.name}.ensures.{k}"
+      { name := nm, lean := nm, kind := "ensures", function := some f.name, index := k,
+        stmt := "", proof := if unproved then [] else [e.proof.getD ""],
+        unproved, kernel }
+  eqParts ++ lawParts ++ ensParts
+
+/-- `Keyed` entries for a zero-Lean (kernel-only) run, bound to `ver` and `srcHash`. -/
+def kernelKeys (core : Core.Program) (ver srcHash : String) : List Keyed :=
+  let p := Backend.LeanModel.dropSuspend core
+  let eqParts : List Keyed := (Backend.LeanModel.eqLawfulHeads p).map fun h =>
+    let nm := s!"Eq.lawful<{h}>"
+    { law := { name := nm, lean := nm, kind := "law", stmt := "", proof := [],
+               unproved := false, kernel := false },
+      key := kernelEntryKey ver nm "law" none none srcHash }
+  let lawParts : List Keyed := p.laws.map fun l =>
+    let unproved := Backend.LeanModel.lawUnproved l
+    let kernel := Backend.LeanModel.proofIsKernel l.proof
+    { law := { name := l.name, lean := l.name, kind := "law", stmt := "",
+               proof := if unproved then [] else [l.proof.getD ""],
+               unproved, kernel },
+      key := kernelEntryKey ver l.name "law" none l.proof srcHash }
+  let ensParts : List Keyed := (p.funcs.filter (!·.isExtern)).flatMap fun f =>
+    f.ensures.zipIdx.map fun (e, k) =>
+      let unproved := Backend.LeanModel.ensuresUnproved e
+      let kernel := Backend.LeanModel.proofIsKernel e.proof
+      let nm := s!"{f.name}.ensures.{k}"
+      { law := { name := nm, lean := nm, kind := "ensures", function := some f.name, index := k,
+                 stmt := "", proof := if unproved then [] else [e.proof.getD ""],
+                 unproved, kernel },
+        key := kernelEntryKey ver nm "ensures" (some f.name) e.proof srcHash }
+  eqParts ++ lawParts ++ ensParts
+
 /-- The `ensures` clauses the manifest proves for **this** program: `(function, k, key)`
 for every entry with `status: proven` whose key equals the key recomputed from `core`
 under the manifest's Lean version. A stale, edited or foreign manifest matches nothing, and a
@@ -214,6 +270,17 @@ def accepted (core : Core.Program) (manifest : String) (src : String := "") :
     Except String (List (String × Nat × String)) := do
   let (lean, recorded, entries) := parseManifestFull manifest
   let kernelOk := !src.isEmpty && !recorded.isEmpty && recorded == sourceHash src
+  -- Fast path: if no manifest entry claims a Lean `proven` status for an `ensures` clause,
+  -- avoid building the full Lean 4 model when kernel-only keys match (or when `!kernelOk`,
+  -- in which case no kernel verdict or invariant can be accepted anyway).
+  if !entries.any (fun e => e.kind == "ensures" && e.status == "proven") then
+    if !kernelOk then return []
+    let kks := (kernelKeys core lean recorded).filter (·.law.kind == "ensures")
+    let needsModel := entries.any fun e =>
+      e.kind == "ensures" && isKernelStatus e.status &&
+        !kks.any (fun k => k.law.name == e.name && k.key == e.key)
+    if !needsModel then
+      return acceptedOf core kks true entries src
   let parts ← modelParts core modelName
   return acceptedOf core (keys lean parts) kernelOk entries src
 

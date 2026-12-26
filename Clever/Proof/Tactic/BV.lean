@@ -381,12 +381,71 @@ def proveBV (claim : Tm .bool) (timeout : Nat) (cached : Option String := none)
   | .sat => return (.error "false: the SAT solver found inputs for which the claim is false or traps", t1 - t0, 0, none)
   | .error m => return (.error m, t1 - t0, 0, none)
   | .cert c =>
-    let short := trimLrat c
+    let short := if c.utf8ByteSize ≤ 65536 then trimLrat c else none
     if !check then return (.ok (), t1 - t0, 0, some (short.getD c))
     if let some s := short then
       let (res, tk) ← recheck claim s
       if res.isOk then return (res, t1 - t0, tk, some s)
     let (res, tk) ← recheck claim c
+    return (res, t1 - t0, tk, if res.isOk then some c else none)
+
+/-- Outcome of the solver returning binary LRAT bytes. -/
+inductive SolverResultBin where
+  | cert (lrat : ByteArray)
+  | sat
+  | timeout
+  | error (msg : String)
+
+/-- Run the solver on a translated claim asking for a binary LRAT refutation (`--binary=true`). -/
+def solveFormulaBin (f : BVLogicalExpr) (timeout : Nat) : IO SolverResultBin := do
+  let dir ← IO.FS.createTempDir
+  let cnf := dir / "goal.cnf"
+  let lrat := dir / "goal.lrat"
+  IO.FS.writeFile cnf (dimacsOfFormula f)
+  let child ← IO.Process.spawn {
+    cmd := ← cadical,
+    args := #[cnf.toString, lrat.toString, "--lrat", "--binary=true", "--quiet", "--shrink=0",
+      "--unsat", "-t", toString (max 1 timeout)],
+    stdin := .null, stdout := .piped, stderr := .piped }
+  try
+    let some (code, out) ← waitWithStdout child timeout | return .timeout
+    if out.startsWith "s UNSATISFIABLE" then return .cert (← IO.FS.readBinFile lrat)
+    else if out.startsWith "s SATISFIABLE" then return .sat
+    else if out.startsWith "s UNKNOWN" then return .timeout
+    else return .error s!"the SAT solver failed (exit {code}): {(← child.stderr.readToEnd).take 300}"
+  finally
+    try child.kill catch _ => pure ()
+    try let _ ← child.wait catch _ => pure ()
+    try IO.FS.removeDirAll dir catch _ => pure ()
+
+/-- Have the kernel check a binary (or textual) LRAT certificate; returns verdict and time (ms). -/
+def recheckBin (claim : Tm .bool) (cert : ByteArray) : IO (Except String Unit × Nat) := do
+  let t0 ← IO.monoMsNow
+  let res ← checkQuietly [] claim (.bvBin claim cert)
+  return (res.mapError ("the kernel rejected the certificate: " ++ ·), (← IO.monoMsNow) - t0)
+
+/-- `proveBV` using binary LRAT (`--binary=true`), skipping ASCII parsing and `trimLrat`. -/
+def proveBVBin (claim : Tm .bool) (timeout : Nat) (cached : Option ByteArray := none)
+    (check : Bool := true) (note : Nat → IO Unit := fun _ => pure ()) :
+    IO (Except String Unit × Nat × Nat × Option ByteArray) := do
+  let t ← match translate claim with
+    | .ok t => pure t
+    | .error m => return (.error m, 0, 0, none)
+  note t.gates
+  withGates t.gates do
+  if let some c := cached then
+    let (r, tk) ← recheckBin claim c
+    if r.isOk then return (r, 0, tk, some c)
+  let t0 ← IO.monoMsNow
+  let r ← solveFormulaBin t.formula timeout
+  let t1 ← IO.monoMsNow
+  match r with
+  | .timeout => return (.error s!"the SAT solver timed out after {timeout} s (the kernel was not asked)", t1 - t0, 0, none)
+  | .sat => return (.error "false: the SAT solver found inputs for which the claim is false or traps", t1 - t0, 0, none)
+  | .error m => return (.error m, t1 - t0, 0, none)
+  | .cert c =>
+    if !check then return (.ok (), t1 - t0, 0, some c)
+    let (res, tk) ← recheckBin claim c
     return (res, t1 - t0, tk, if res.isOk then some c else none)
 
 end Clever.Proof.Tactic

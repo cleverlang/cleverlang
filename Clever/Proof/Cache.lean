@@ -297,4 +297,33 @@ def Cache.putText (c : Cache) (name ext text : String) (toShared : Bool := true)
   if toShared then
     if let some s := c.shared then writeText s name ext text
 
+/-- The bytes of a file of the cache, `none` when it cannot be read. -/
+private def readBytes (f : FilePath) : IO (Option ByteArray) := do
+  try return some (← IO.FS.readBinFile f) catch _ => return none
+
+/-- Write raw bytes to `dir/<key><ext>` atomically. -/
+private def writeBytes (dir : FilePath) (key ext : String) (data : ByteArray) : IO Unit := do
+  try
+    IO.FS.createDirAll dir
+    let tmp := dir / s!".tmp-{← IO.Process.getPID}-{← IO.monoNanosNow}-{← IO.rand 0 0xffffffff}"
+    IO.FS.writeBinFile tmp data
+    let moved ← (IO.FS.rename tmp (Cache.file dir key ext)).toBaseIO
+    unless moved.isOk do IO.FS.removeFile tmp
+  catch _ => pure ()
+
+def Cache.bytes? (c : Cache) (name ext : String) (withShared : Bool := true) :
+    IO (Option ByteArray) := do
+  if c.off then return none
+  if let some b ← readBytes (Cache.file c.dir name ext) then return some b
+  if withShared then
+    if let some s := c.shared then return ← readBytes (Cache.file s name ext)
+  return none
+
+def Cache.putBytes (c : Cache) (name ext : String) (data : ByteArray) (toShared : Bool := true) :
+    IO Unit := do
+  if c.off then return
+  writeBytes c.dir name ext data
+  if toShared then
+    if let some s := c.shared then writeBytes s name ext data
+
 end Clever.Proof

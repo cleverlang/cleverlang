@@ -248,6 +248,34 @@ manifest); and the axioms it uses. -/
 def lawStatuses (core : Core.Program) (manifest : Option (String × String))
     (src : Option String := none) :
     List (String × String × List String) :=
+  -- Fast path: for a kernel-only manifest whose entries match `kernelKeys`, avoid building LeanModel.
+  let kernelFast? : Option (List (String × String × List String)) := do
+    let some (_, text) := manifest | none
+    let (ver, recordedSrcHash, entries) := parseManifestFull text
+    let hasExternExists := core.funcs.any fun f => f.isExtern && f.existsProof.isSome
+    if hasExternExists || recordedSrcHash.isEmpty then none
+    let kernelSrcOk := match src with
+      | some s => !s.isEmpty && recordedSrcHash == sourceHash s
+      | none => true
+    let kks := kernelKeys core ver recordedSrcHash
+    -- Only take the fast path if at least one manifest entry matches a kernelKey and no entry
+    -- claims a Lean-proven status (which must be checked against `modelParts`).
+    let anyLean := entries.any fun e =>
+      e.status == "proven" || e.status == "proven-native" || e.status.startsWith "proven (assuming"
+    if anyLean then none
+    let matchesKernel := !entries.isEmpty && entries.all fun e =>
+      e.kind == "invariant" || kks.any fun k => k.law.name == e.name && k.key == e.key
+    if !matchesKernel then none
+    some (kks.map fun k =>
+      match entries.find? (·.name == k.law.name) with
+      | none => (k.law.name, "missing", [])
+      | some e =>
+        if e.key != k.key then (k.law.name, "stale", [])
+        else if isKernelStatus e.status && !kernelSrcOk then (k.law.name, "stale", [])
+        else (k.law.name, e.status, e.axioms))
+  match kernelFast? with
+  | some res => res
+  | none =>
   match modelParts core Proof.modelName with
   | .error _ => []
   | .ok parts =>

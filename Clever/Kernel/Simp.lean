@@ -181,9 +181,31 @@ theorem den_simpXor (A : Env) (a b : Tm (.bv w)) : den A (simpXor a b) = den A (
     | some r => exact den_xorCancelR A a b r hR
     | none => rfl
 
+private def isNotOf (x y : Tm (.bv w)) : Bool :=
+  match x with
+  | .not z => decide (z = y)
+  | _ => false
+
+private theorem den_and_not_r (A : Env) (a b : Tm (.bv w)) (h : isNotOf b a = true)
+    (ht : a.total = true) : den A (litT (w := w) 0) = den A (.bin .and a b) := by
+  cases b with
+  | not z =>
+    simp only [isNotOf, decide_eq_true_eq] at h; subst h
+    simp [litT, den, den_total A z ht, BOp.eval]
+  | _ => simp [isNotOf] at h
+
+private theorem den_and_not_l (A : Env) (a b : Tm (.bv w)) (h : isNotOf a b = true)
+    (ht : b.total = true) : den A (litT (w := w) 0) = den A (.bin .and a b) := by
+  cases a with
+  | not z =>
+    simp only [isNotOf, decide_eq_true_eq] at h; subst h
+    simp [litT, den, den_total A z ht, BOp.eval]
+  | _ => simp [isNotOf] at h
+
 def simpAnd (a b : Tm (.bv w)) : Tm (.bv w) :=
   if isLitV b 0 && a.total then litT 0 else if isLitV a 0 && b.total then litT 0
   else if isLitV b (BitVec.allOnes w) then a else if isLitV a (BitVec.allOnes w) then b
+  else if isNotOf b a && a.total then litT 0 else if isNotOf a b && b.total then litT 0
   else if decide (a = b) then a else .bin .and a b
 
 theorem den_simpAnd (A : Env) (a b : Tm (.bv w)) : den A (simpAnd a b) = den A (.bin .and a b) := by
@@ -202,6 +224,14 @@ theorem den_simpAnd (A : Env) (a b : Tm (.bv w)) : den A (simpAnd a b) = den A (
   by_cases h4 : isLitV a (BitVec.allOnes w) = true
   · simp only [h4, ↓reduceIte, Bool.false_eq_true]; rw [den_lunit A .and _ (by simp [BOp.eval]) h4]
   simp only [h4, ↓reduceIte, Bool.false_eq_true]
+  by_cases h4a : (isNotOf b a && a.total) = true
+  · simp only [h4a, ↓reduceIte, Bool.false_eq_true]; simp only [Bool.and_eq_true] at h4a
+    exact den_and_not_r A a b h4a.1 h4a.2
+  simp only [h4a, ↓reduceIte, Bool.false_eq_true]
+  by_cases h4b : (isNotOf a b && b.total) = true
+  · simp only [h4b, ↓reduceIte, Bool.false_eq_true]; simp only [Bool.and_eq_true] at h4b
+    exact den_and_not_l A a b h4b.1 h4b.2
+  simp only [h4b, ↓reduceIte, Bool.false_eq_true]
   by_cases h5 : decide (a = b) = true
   · simp only [h5, ↓reduceIte, Bool.false_eq_true]; simp only [decide_eq_true_eq] at h5; subst h5
     rw [den_idem A .and (by simp [BOp.eval])]

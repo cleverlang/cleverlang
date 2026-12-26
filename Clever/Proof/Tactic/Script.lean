@@ -194,6 +194,8 @@ structure Cx where
   elabExpr : String → IO (Except String KT)
   /-- Run `bv` on a claim with a time limit: the certificate. -/
   bv : Tm .bool → Nat → IO (Except String String)
+  /-- Optional binary LRAT `bv` backend (avoids ASCII parsing/trimming). -/
+  bvBin : Option (Tm .bool → Nat → IO (Except String ByteArray)) := none
 
 abbrev EM := ExceptT String IO
 
@@ -350,16 +352,22 @@ private def fastBV? (g : Tm .bool) : Option Proof :=
     | none =>
       if checkAC g' then some (.simp g (.ac g'))
       else if checkTauto g' then some (.simp g (.tauto g'))
-      else if !hasBitwiseOp g then
-        match proveLinear? g { elim := 48, rows := 3000 } with
-        | some cert => some (.linear g cert)
-        | none =>
-          if hasNonlinearOp g then
-            match proveNonlinear? g { elim := 48, rows := 3000 } with
-            | some cert => some (.nlinear g cert)
-            | none => none
-          else none
-      else none
+      else
+        let wrap (p : Proof) : Proof := if g' == g then p else .simp g p
+        if !hasBitwiseOp g' then
+          match proveLinear? g' { elim := 48, rows := 3000 } with
+          | some cert => some (wrap (.linear g' cert))
+          | none =>
+            if hasNonlinearOp g' then
+              match proveNonlinear? g' { elim := 48, rows := 3000 } with
+              | some cert => some (wrap (.nlinear g' cert))
+              | none => none
+            else none
+        else if g'.sizeUpTo 200 ≤ 200 then
+          match proveLinear? g' { elim := 24, rows := 600 } with
+          | some cert => some (wrap (.linear g' cert))
+          | none => none
+        else none
 
 /-- Run a script on goal `g`; the proof of `g`. -/
 partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
@@ -373,9 +381,15 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
       if let some p := fastBV? g then
         closing p
       else
-        match ← (ExceptT.lift (cx.bv g to) : EM _) with
-        | .ok cert => closing (.bv g cert)
-        | .error e => throw e
+        match cx.bvBin with
+        | some runBin =>
+          match ← (ExceptT.lift (runBin g to) : EM _) with
+          | .ok cert => closing (.bvBin g cert)
+          | .error e => throw e
+        | none =>
+          match ← (ExceptT.lift (cx.bv g to) : EM _) with
+          | .ok cert => closing (.bv g cert)
+          | .error e => throw e
     | .linear =>
       match proveLinear? g with
       | some cert => closing (.linear g cert)
@@ -398,9 +412,15 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
       | none => throw s!"modp: could not refute the negated claim with modular arithmetic: {short g}"
     | .grind =>
       -- over words alone, every equation is decided by bit-blasting
-      match ← (ExceptT.lift (cx.bv g 60) : EM _) with
-      | .ok cert => closing (.bv g cert)
-      | .error e => throw s!"grind: {e}"
+      match cx.bvBin with
+      | some runBin =>
+        match ← (ExceptT.lift (runBin g 60) : EM _) with
+        | .ok cert => closing (.bvBin g cert)
+        | .error e => throw s!"grind: {e}"
+      | none =>
+        match ← (ExceptT.lift (cx.bv g 60) : EM _) with
+        | .ok cert => closing (.bv g cert)
+        | .error e => throw s!"grind: {e}"
     | .ext => throw "ext: arrays are proven by the data kernel; this law is over words alone"
     | .decide => closing (← decideP g)
     | .rfl =>

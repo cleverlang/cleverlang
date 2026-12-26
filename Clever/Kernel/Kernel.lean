@@ -51,10 +51,14 @@ of `sound`, `consistent` and `checkLaws_sound` lists only `propext`, `Classical.
 
 namespace Clever.Kernel
 
+private instance : Repr ByteArray := ⟨fun b _ => s!"<ByteArray {b.size}B>"⟩
+
 /-- Proof objects. -/
 inductive Proof where
   /-- An LRAT refutation of `goal c` (the negated claim, bit-blasted). -/
   | bv (c : Tm .bool) (cert : String)
+  /-- A binary (or textual) LRAT refutation of `goal c` as raw bytes. -/
+  | bvBin (c : Tm .bool) (cert : ByteArray)
   /-- A Farkas linear-arithmetic certificate refuting every negated/trapping branch of `c`. -/
   | linear (c : Tm .bool) (cert : LinearCert)
   /-- `nlinarith`: products of branch facts (degree-2 Positivstellensatz), then Farkas. -/
@@ -98,6 +102,7 @@ def inductStep (P : Tm .bool) (y w : Nat) : Tm .bool :=
 /-- The declarative rules: `Derives Γ p c`, proof `p` derives law `c` from context `Γ`. -/
 inductive Derives (Γ : List (Tm .bool)) : Proof → Tm .bool → Prop where
   | bv (c : Tm .bool) (cert : String) : checkBV c cert = true → Derives Γ (.bv c cert) c
+  | bvBin (c : Tm .bool) (cert : ByteArray) : checkBVBin c cert = true → Derives Γ (.bvBin c cert) c
   | linear (c : Tm .bool) (cert : LinearCert) :
       checkLinear c cert = true → Derives Γ (.linear c cert) c
   | nlinear (c : Tm .bool) (cert : NlCert) :
@@ -138,6 +143,8 @@ mutual
 def inferP (Γ : List (Tm .bool)) : Proof → Except String (Tm .bool)
   | .bv c cert =>
     if checkBV c cert then .ok c else .error "the bv certificate does not refute the negated claim"
+  | .bvBin c cert =>
+    if checkBVBin c cert then .ok c else .error "the bv certificate does not refute the negated claim"
   | .linear c cert =>
     if checkLinear c cert then .ok c else .error "the linear certificate does not refute the negated claim"
   | .nlinear c cert =>
@@ -224,6 +231,10 @@ theorem inferP_sound (Γ : List (Tm .bool)) : ∀ (p : Proof) (c : Tm .bool),
   | .bv c' cert, c, h => by
     simp only [inferP] at h; split at h
     · cases h; exact .bv _ _ (by assumption)
+    · cases h
+  | .bvBin c' cert, c, h => by
+    simp only [inferP] at h; split at h
+    · cases h; exact .bvBin _ _ (by assumption)
     · cases h
   | .linear c' cert, c, h => by
     simp only [inferP] at h; split at h
@@ -379,6 +390,7 @@ theorem derives_valid {Γ : List (Tm .bool)} (hΓ : ∀ c ∈ Γ, Valid c) {p : 
     (h : Derives Γ p c) : Valid c := by
   induction h with
   | bv c cert hc => exact checkBV_sound c cert hc
+  | bvBin c cert hc => exact checkBVBin_sound c cert hc
   | linear c cert hc => exact checkLinear_sound c cert hc
   | nlinear c cert hc => exact checkNonlinear_sound c cert hc
   | ring c cert hc => exact checkRing_sound c cert hc
