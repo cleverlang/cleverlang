@@ -169,9 +169,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
       rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
       have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (2 ^ v)
         (Nat.two_pow_pos v) (.truncQuot u v a) (.truncRem u v a) hw1 hs1 hb1 hv1 rfl rfl
-      rcases hd with ⟨he2, hw2, hs2, _, hrb, _, hrv⟩
-      refine ⟨⟨e1 ++ [AtomDef.truncQuot u v a, AtomDef.truncRem u v a],
-        by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
+      rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, _, hrb, _, hrv⟩
+      refine ⟨⟨e1 ++ e2, by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
       simpa [val, BitVec.toNat_setWidth] using hrv
   | .bin op a b', b, hwf, hsat => by
     cases op with
@@ -190,8 +189,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
       have hw := addWrapAdd_spec A (linWord (linWord b a).2 b').2 (linWord b a).1
         (linWord (linWord b a).2 b').1 w a b' hw2 hs2 hea_b hb2 hea_v hv2
-      rcases hw with ⟨he3, hw3, hs3, hrb, hrv⟩
-      exact ⟨⟨e1 ++ e2 ++ [AtomDef.addCarry w a b'],
+      rcases hw with ⟨⟨e3, he3⟩, hw3, hs3, hrb, hrv⟩
+      exact ⟨⟨e1 ++ e2 ++ e3,
         by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
     | sub =>
       simp only [linWord]
@@ -208,8 +207,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         rw [he2, LExpr.eval_prefix (linWord b a).2.atoms e2 A (linWord b a).1 hb1, hv1]
       have hw := addWrapSub_spec A (linWord (linWord b a).2 b').2 (linWord b a).1
         (linWord (linWord b a).2 b').1 w a b' hw2 hs2 hea_b hb2 hea_v hv2
-      rcases hw with ⟨he3, hw3, hs3, hrb, hrv⟩
-      exact ⟨⟨e1 ++ e2 ++ [AtomDef.subBorrow w a b'],
+      rcases hw with ⟨⟨e3, he3⟩, hw3, hs3, hrb, hrv⟩
+      exact ⟨⟨e1 ++ e2 ++ e3,
         by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, hrv⟩
     | mul =>
       by_cases hl : ∃ k, a = .lit w k
@@ -218,8 +217,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         have hx := linWord_spec A b' b hwf hsat
         rcases hx with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
         have hm := addMulConst_spec A (linWord b b').2 (linWord b b').1 w (k % 2 ^ w) b' hw1 hs1 hb1 hv1
-        rcases hm with ⟨he2, hw2, hs2, hrb, hrv⟩
-        refine ⟨⟨e1 ++ [AtomDef.mulQuot w (k % 2 ^ w) b'],
+        rcases hm with ⟨⟨e2, he2⟩, hw2, hs2, hrb, hrv⟩
+        refine ⟨⟨e1 ++ e2,
           by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
         simpa [val, BOp.eval, BitVec.toNat_mul, BitVec.toNat_ofNat] using hrv
       · by_cases hr : ∃ k, b' = .lit w k
@@ -233,8 +232,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
           have hm := addMulConst_spec A (linWord b a).2 (linWord b a).1 w (k % 2 ^ w) a hw1 hs1 hb1 hv1
           rcases hmc : addMulConst (linWord b a).2 (linWord b a).1 w (k % 2 ^ w) a with ⟨res, b2⟩
           rw [hmc] at hm
-          rcases hm with ⟨he2, hw2, hs2, hrb, hrv⟩
-          refine ⟨⟨e1 ++ [AtomDef.mulQuot w (k % 2 ^ w) a],
+          rcases hm with ⟨⟨e2, he2⟩, hw2, hs2, hrb, hrv⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_mul, BitVec.toNat_ofNat, Nat.mul_comm] using hrv
         · have hlin : linWord b (.bin .mul a b') =
@@ -274,8 +273,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
           have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (k % 2 ^ w)
             (Nat.pos_of_ne_zero hne) (.divQuot w a (k % 2 ^ w)) (.remAtom w a (k % 2 ^ w))
             hw1 hs1 hb1 hv1 rfl rfl
-          rcases hd with ⟨he2, hw2, hs2, hqb, _, hqv, _⟩
-          refine ⟨⟨e1 ++ [AtomDef.divQuot w a (k % 2 ^ w), AtomDef.remAtom w a (k % 2 ^ w)],
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, hqb, _, hqv, _⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hqb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_udiv, BitVec.toNat_ofNat] using hqv
       · have hlin : linWord b (.bin .udiv a b') =
@@ -317,8 +316,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
           have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat (k % 2 ^ w)
             (Nat.pos_of_ne_zero hne) (.divQuot w a (k % 2 ^ w)) (.remAtom w a (k % 2 ^ w))
             hw1 hs1 hb1 hv1 rfl rfl
-          rcases hd with ⟨he2, hw2, hs2, _, hrb, _, hrv⟩
-          refine ⟨⟨e1 ++ [AtomDef.divQuot w a (k % 2 ^ w), AtomDef.remAtom w a (k % 2 ^ w)],
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, _, hrb, _, hrv⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_umod, BitVec.toNat_ofNat] using hrv
       · have hlin : linWord b (.bin .urem a b') =
@@ -352,8 +351,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
           let d := 2 ^ (s % 2 ^ w)
           have hd := addDivRem_spec A (linWord b a).2 (linWord b a).1 (val A a).toNat d
             (Nat.two_pow_pos _) (.divQuot w a d) (.remAtom w a d) hw1 hs1 hb1 hv1 rfl rfl
-          rcases hd with ⟨he2, hw2, hs2, hqb, _, hqv, _⟩
-          refine ⟨⟨e1 ++ [AtomDef.divQuot w a d, AtomDef.remAtom w a d],
+          rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, hqb, _, hqv, _⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hqb, ?_⟩
           simpa [val, BOp.eval, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat,
             Nat.shiftRight_eq_div_pow, d] using hqv
@@ -374,8 +373,8 @@ theorem linWord_spec {w : Nat} (A : Env) :
         · have ha := linWord_spec A a b hwf hsat
           rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
           have hm := addMulConst_spec A (linWord b a).2 (linWord b a).1 w (2 ^ (s % 2 ^ w)) a hw1 hs1 hb1 hv1
-          rcases hm with ⟨he2, hw2, hs2, hrb, hrv⟩
-          refine ⟨⟨e1 ++ [AtomDef.mulQuot w (2 ^ (s % 2 ^ w)) a],
+          rcases hm with ⟨⟨e2, he2⟩, hw2, hs2, hrb, hrv⟩
+          refine ⟨⟨e1 ++ e2,
             by rw [he2, he1, List.append_assoc]⟩, hw2, hs2, hrb, ?_⟩
           simpa [val, BOp.eval, BitVec.shiftLeft_eq, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
             Nat.shiftLeft_eq, Nat.mul_comm] using hrv
@@ -432,13 +431,12 @@ theorem linWord_spec {w : Nat} (A : Env) :
     rcases hB : addDivRem (linWord b a).2 (linWord b a).1 (2 ^ lo) (.divQuot u a (2 ^ lo))
       (.remAtom u a (2 ^ lo)) with ⟨q1, r1, b2⟩
     rw [hB] at hd
-    rcases hd with ⟨he2, hw2, hs2, hqb, _, hqv, _⟩
+    rcases hd with ⟨⟨e2, he2⟩, hw2, hs2, hqb, _, hqv, _⟩
     have hd2 := addDivRem_spec A b2 q1 ((val A a).toNat / 2 ^ lo) (2 ^ len) (Nat.two_pow_pos len)
       (.extQuot u lo len a) (.tm len (.extract lo len a)) hw2 hs2 hqb hqv rfl
       (by simp [AtomDef.eval, val, BitVec.extractLsb'_toNat, Nat.shiftRight_eq_div_pow])
-    rcases hd2 with ⟨he3, hw3, hs3, _, hrb, _, hrv⟩
-    refine ⟨⟨e1 ++ [AtomDef.divQuot u a (2 ^ lo), AtomDef.remAtom u a (2 ^ lo)] ++
-      [AtomDef.extQuot u lo len a, AtomDef.tm len (.extract lo len a)],
+    rcases hd2 with ⟨⟨e3, he3⟩, hw3, hs3, _, hrb, _, hrv⟩
+    refine ⟨⟨e1 ++ e2 ++ e3,
       by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, ?_⟩
     simpa [val, BitVec.extractLsb'_toNat, Nat.shiftRight_eq_div_pow] using hrv
   | .ite .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
@@ -721,27 +719,241 @@ theorem trapBranches_complete (A : Env) :
     · obtain ⟨b', hb', hw', hs'⟩ := iha b hwf hsat ha
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
 
+/-- Bounded AST size of a `Tm`, stopping once `lim` is exceeded. -/
+private def tmSizeUpTo (lim : Nat) : Tm ty → Nat
+  | .var .. | .lit .. | .blit _ => 1
+  | .not a | .cast _ a | .extract _ _ a | .bnot a => 1 + tmSizeUpTo lim a
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
+    let sa := tmSizeUpTo lim a
+    if sa > lim then sa else 1 + sa + tmSizeUpTo lim b
+  | .ite c a b =>
+    let sc := tmSizeUpTo lim c
+    if sc > lim then sc else
+      let sa := tmSizeUpTo lim a
+      if sc + sa > lim then sc + sa else 1 + sc + sa + tmSizeUpTo lim b
+
+private def liftIteCmpR (op : COp) (a b : Tm (.bv w)) : Tm .bool :=
+  match b with
+  | .ite c x y => .ite c (.cmp op a x) (.cmp op a y)
+  | _ => .cmp op a b
+
+private def liftIteCmp (op : COp) (a b : Tm (.bv w)) : Tm .bool :=
+  match a with
+  | .ite c x y => .ite c (.cmp op x b) (.cmp op y b)
+  | _ => liftIteCmpR op a b
+
+private def liftIteBinR (op : BOp) (a b : Tm (.bv w)) : Tm (.bv w) :=
+  match b with
+  | .ite c x y => .ite c (.bin op a x) (.bin op a y)
+  | _ => .bin op a b
+
+private def liftIteBin (op : BOp) (a b : Tm (.bv w)) : Tm (.bv w) :=
+  match a with
+  | .ite c x y => .ite c (.bin op x b) (.bin op y b)
+  | _ => liftIteBinR op a b
+
+private def liftIteCast (v : Nat) (a : Tm (.bv w)) : Tm (.bv v) :=
+  match a with
+  | .ite c x y => .ite c (.cast v x) (.cast v y)
+  | _ => .cast v a
+
+private def liftIteExtract (lo len : Nat) (a : Tm (.bv w)) : Tm (.bv len) :=
+  match a with
+  | .ite c x y => .ite c (.extract lo len x) (.extract lo len y)
+  | _ => .extract lo len a
+
+private def liftIteNot (a : Tm (.bv w)) : Tm (.bv w) :=
+  match a with
+  | .ite c x y => .ite c (.not x) (.not y)
+  | _ => .not a
+
+private def liftIteAssert (p : Tm .bool) (a : Tm ty) : Tm ty :=
+  match a with
+  | .ite c x y => .ite c (.assert p x) (.assert p y)
+  | _ => .assert p a
+
+private def liftIteSeq (a : Tm s) (b : Tm ty) : Tm ty :=
+  match b with
+  | .ite c x y => .ite c (.seq a x) (.seq a y)
+  | _ => .seq a b
+
+private theorem den_liftIteCmpR (A : Env) (op : COp) (a b : Tm (.bv w)) :
+    den A (liftIteCmpR op a b) = den A (.cmp op a b) := by
+  cases b with
+  | ite c x y =>
+    simp only [liftIteCmpR, den]
+    cases den A a <;> cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteCmp (A : Env) (op : COp) (a b : Tm (.bv w)) :
+    den A (liftIteCmp op a b) = den A (.cmp op a b) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteCmp, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => exact den_liftIteCmpR A op _ b
+
+private theorem den_liftIteBinR (A : Env) (op : BOp) (a b : Tm (.bv w)) :
+    den A (liftIteBinR op a b) = den A (.bin op a b) := by
+  cases b with
+  | ite c x y =>
+    simp only [liftIteBinR, den]
+    cases den A a <;> cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteBin (A : Env) (op : BOp) (a b : Tm (.bv w)) :
+    den A (liftIteBin op a b) = den A (.bin op a b) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteBin, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => exact den_liftIteBinR A op _ b
+
+private theorem den_liftIteCast (A : Env) (v : Nat) (a : Tm (.bv w)) :
+    den A (liftIteCast v a) = den A (.cast v a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteCast, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteExtract (A : Env) (lo len : Nat) (a : Tm (.bv w)) :
+    den A (liftIteExtract lo len a) = den A (.extract lo len a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteExtract, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteNot (A : Env) (a : Tm (.bv w)) :
+    den A (liftIteNot a) = den A (.not a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteNot, den]
+    cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteAssert (A : Env) (p : Tm .bool) (a : Tm ty) :
+    den A (liftIteAssert p a) = den A (.assert p a) := by
+  cases a with
+  | ite c x y =>
+    simp only [liftIteAssert, den]
+    cases den A p with
+    | none =>
+      cases den A c with
+      | none => rfl
+      | some vc => cases vc <;> rfl
+    | some vp =>
+      cases vp with
+      | false =>
+        cases den A c with
+        | none => rfl
+        | some vc => cases vc <;> rfl
+      | true =>
+        cases den A c with
+        | none => rfl
+        | some vc => cases vc <;> rfl
+  | _ => rfl
+
+private theorem den_liftIteSeq (A : Env) (a : Tm s) (b : Tm ty) :
+    den A (liftIteSeq a b) = den A (.seq a b) := by
+  cases b with
+  | ite c x y =>
+    simp only [liftIteSeq, den]
+    cases den A a <;> cases den A c with
+    | none => rfl
+    | some vc => cases vc <;> rfl
+  | _ => rfl
+
+/-- One bottom-up pass lifting word-valued `ite` subterms out of surrounding operations. -/
+def liftItePass : Tm ty → Tm ty
+  | .bin op a b => liftIteBin op (liftItePass a) (liftItePass b)
+  | .not a => liftIteNot (liftItePass a)
+  | .cast v a => liftIteCast v (liftItePass a)
+  | .extract lo len a => liftIteExtract lo len (liftItePass a)
+  | .cmp op a b => liftIteCmp op (liftItePass a) (liftItePass b)
+  | .bnot a => .bnot (liftItePass a)
+  | .band a b => .band (liftItePass a) (liftItePass b)
+  | .bor a b => .bor (liftItePass a) (liftItePass b)
+  | .beq a b => .beq (liftItePass a) (liftItePass b)
+  | .ite c a b => .ite (liftItePass c) (liftItePass a) (liftItePass b)
+  | .assert c a => liftIteAssert (liftItePass c) (liftItePass a)
+  | .seq a b => liftIteSeq (liftItePass a) (liftItePass b)
+  | x => x
+
+theorem den_liftItePass (A : Env) {ty : Ty} (t : Tm ty) : den A (liftItePass t) = den A t := by
+  induction t with
+  | var | lit | blit => rfl
+  | bin op a b iha ihb => simp only [liftItePass]; rw [den_liftIteBin]; simp only [den, iha, ihb]
+  | not a ih => simp only [liftItePass]; rw [den_liftIteNot]; simp only [den, ih]
+  | cast v a ih => simp only [liftItePass]; rw [den_liftIteCast]; simp only [den, ih]
+  | extract lo len a ih => simp only [liftItePass]; rw [den_liftIteExtract]; simp only [den, ih]
+  | cmp op a b iha ihb => simp only [liftItePass]; rw [den_liftIteCmp]; simp only [den, iha, ihb]
+  | bnot a ih => simp only [liftItePass, den, ih]
+  | band a b iha ihb | bor a b iha ihb | beq a b iha ihb => simp only [liftItePass, den, iha, ihb]
+  | ite c a b ihc iha ihb => simp only [liftItePass, den, ihc, iha, ihb]
+  | assert c a ihc iha => simp only [liftItePass]; rw [den_liftIteAssert]; simp only [den, ihc, iha]
+  | seq a b iha ihb => simp only [liftItePass]; rw [den_liftIteSeq]; simp only [den, iha, ihb]
+
+/-- Lift word-valued `ite` subterms up to `n` passes, stopping early if the term grows past
+`maxNodes` (prevents exponential blowup on deeply nested `ite` expressions). -/
+def liftIte (maxNodes : Nat) : Nat → Tm .bool → Tm .bool
+  | 0, x => x
+  | n + 1, x =>
+    if tmSizeUpTo maxNodes x > maxNodes then x
+    else
+      let y := liftItePass x
+      if y = x || tmSizeUpTo maxNodes y > maxNodes then x else liftIte maxNodes n y
+
+theorem den_liftIte (A : Env) (maxNodes : Nat) :
+    ∀ (n : Nat) (x : Tm .bool), den A (liftIte maxNodes n x) = den A x
+  | 0, _ => rfl
+  | n + 1, x => by
+    simp only [liftIte]
+    split
+    · rfl
+    · split
+      · rfl
+      · rw [den_liftIte A maxNodes n, den_liftItePass]
+
 /-- Every assignment that refutes `claim` (either traps or evaluates to `false`) satisfies
 at least one branch of `negBranches claim`. -/
 def negBranches (claim : Tm .bool) : List Branch :=
-  trapBranches {} claim ++ valBranches {} false claim
+  let c := liftIte 512 6 claim
+  trapBranches {} c ++ valBranches {} false c
 
 theorem negBranches_complete (claim : Tm .bool) (A : Env)
     (hne : den A claim ≠ some true) :
     ∃ b ∈ negBranches claim, b.wf ∧ b.sat A := by
   have hwf0 : ({} : Branch).wf := fun _ h => by cases h
   have hsat0 : ({} : Branch).sat A := fun _ h => by cases h
-  rw [den_eq] at hne
-  cases hok : ok A claim with
+  let c := liftIte 512 6 claim
+  have hne' : den A c ≠ some true := by simpa [c, den_liftIte] using hne
+  rw [den_eq] at hne'
+  cases hok : ok A c with
   | false =>
-    obtain ⟨b, hb, hw, hs⟩ := trapBranches_complete A claim {} hwf0 hsat0 hok
-    exact ⟨b, by simp [negBranches, hb], hw, hs⟩
+    obtain ⟨b, hb, hw, hs⟩ := trapBranches_complete A c {} hwf0 hsat0 hok
+    exact ⟨b, by simp [negBranches, c, hb], hw, hs⟩
   | true =>
-    cases hval : val A claim with
-    | true => simp [hok, hval] at hne
+    cases hval : val A c with
+    | true => simp [hok, hval] at hne'
     | false =>
-      obtain ⟨b, hb, hw, hs⟩ := valBranches_complete A claim {} false hwf0 hsat0 hval
-      exact ⟨b, by simp [negBranches, hb], hw, hs⟩
+      obtain ⟨b, hb, hw, hs⟩ := valBranches_complete A c {} false hwf0 hsat0 hval
+      exact ⟨b, by simp [negBranches, c, hb], hw, hs⟩
 
 /-! ## The verified certificate checker and soundness theorem -/
 
@@ -857,7 +1069,9 @@ private partial def searchOrdered (atoms : List AtomDef) (hyps : Array Clever.Fl
     if active.isEmpty then return .unknown false
   return .unknown true
 
-/-- Search for a Farkas certificate refuting one branch (checked before it is returned). -/
+/-- Search for a Farkas certificate refuting one branch (checked before it is returned).
+When the branch contains carry/borrow/quotient divisor atoms, run the fast flat-array tiered
+search first so 0/1 carries pin immediately and GCD tightening fires before fallback. -/
 def proveBranch? (b : Branch) (lim : Clever.Flow.Linear.Limits := {}) : Option Cert :=
   let lfacts := (b.hyps.map factToLFact).toArray
   let tryOutcome (out : Clever.Flow.Linear.Outcome) : Option Cert :=
@@ -866,14 +1080,24 @@ def proveBranch? (b : Branch) (lim : Clever.Flow.Linear.Limits := {}) : Option C
       let cert := Clever.Flow.Linear.extractCert rows last
       if Clever.Flow.Linear.check b.hyps cert then some cert else none
     | .unknown _ => none
-  match tryOutcome (Clever.Flow.Linear.search lfacts lim) with
-  | some cert => some cert
-  | none => tryOutcome (searchOrdered b.atoms lfacts lim)
+  let hasDiv := b.atoms.any AtomDef.isDivisorAtom
+  if hasDiv then
+    let tiers : Array Nat := (b.atoms.map fun d => if d.isDivisorAtom then 1 else 0).toArray
+    match Clever.Flow.Linear.searchTiered lfacts tiers lim with
+    | .refuted rows last =>
+      let cert := Clever.Flow.Linear.extractCert rows last
+      if Clever.Flow.Linear.check b.hyps cert then some cert else none
+    | .unknown false =>
+      -- Exhausted with dominance: retry once with small budget without dominance (for rare integer cases)
+      tryOutcome (Clever.Flow.Linear.searchTiered lfacts tiers { lim with rows := min lim.rows 256 } false)
+    | .unknown true =>
+      tryOutcome (Clever.Flow.Linear.search lfacts { lim with rows := min lim.rows 512 })
+  else
+    tryOutcome (Clever.Flow.Linear.search lfacts lim)
 
-/-- Search for a verified `LinearCert` refuting `claim`, or `none` if any branch is not refuted. -/
-def proveLinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {}) : Option LinearCert := do
-  let bs := negBranches claim
-  let certs ← bs.mapM fun b => proveBranch? b lim
-  if checkLinear claim certs then some certs else none
+/-- Search for a verified `LinearCert` refuting `claim`, or `none` if any branch is not refuted.
+Every branch certificate is already checked by `Clever.Flow.Linear.check` inside `proveBranch?`. -/
+def proveLinear? (claim : Tm .bool) (lim : Clever.Flow.Linear.Limits := {}) : Option LinearCert :=
+  (negBranches claim).mapM fun b => proveBranch? b lim
 
 end Clever.Kernel

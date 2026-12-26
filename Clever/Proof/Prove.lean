@@ -1,6 +1,7 @@
 import Clever.Driver
 import Clever.Proof.Key
 import Clever.Proof.DepKey
+import Clever.Proof.Audit
 import Clever.Flow.NoAbort
 import Clever.Kernel.FromCore
 import Clever.Kernel.Script
@@ -204,9 +205,14 @@ process. -/
 def leanBinary : IO String := do
   let cmd ← leanCmd
   if let some b := (← leanBinaryMemo.get).lookup cmd then return b
-  let o ← IO.Process.output { cmd, args := #["--print-prefix"] }
-  let pre := o.stdout.trimAscii.toString
-  let bin := if o.exitCode == 0 && !pre.isEmpty then s!"{pre}/bin/lean" else cmd
+  let p : System.FilePath := cmd
+  let bin ←
+    if p.isAbsolute && (← p.pathExists) then
+      pure cmd
+    else
+      let o ← IO.Process.output { cmd, args := #["--print-prefix"] }
+      let pre := o.stdout.trimAscii.toString
+      pure (if o.exitCode == 0 && !pre.isEmpty then s!"{pre}/bin/lean" else cmd)
   leanBinaryMemo.modify ((cmd, bin) :: ·)
   return bin
 
@@ -247,7 +253,8 @@ def runModel (parts : ModelParts) (laws : List (String × String)) :
   if let some keep ← IO.getEnv "CLEVER_KEEP_MODEL" then IO.FS.writeFile keep text
   IO.FS.writeFile (skel / "Model.lean") (parts.render true)
   -- (asked for once, before both need it)
-  discard leanBinary
+  let bin : System.FilePath := ← leanBinary
+  let sysroot := if bin.isAbsolute then bin.parent.bind (·.parent) else none
   let skelT ← IO.asTask (compileModel skel) .dedicated
   let compiled : IO (List (String × String)) := do
     let out ← compileModel real
@@ -280,20 +287,33 @@ def runModel (parts : ModelParts) (laws : List (String × String)) :
   let outS ← IO.ofExcept outS
   unless (errorLines outS).isEmpty do
     throw (IO.userError s!"the Lean model does not check (compiler bug):\n{outS}")
+  let lawArgs := laws.map fun (_, lean) => s!"{modelName}.{lean}"
+  let canInProcess : Bool ←
+    if (← auditOverride?).isSome then pure false
+    else match sysroot with
+      | none => pure false
+      | some r =>
+        if r.fileName == some s!"leanprover--lean4---v{Lean.versionString}" then pure true
+        else match ← leanVersion? with
+          | .ok v => pure (v == Lean.versionString)
+          | .error _ => pure false
+  if canInProcess then
+    if let some r := sysroot then
+      let alines ← Audit.run real skel r lawArgs
+      let extras := alines.filterMap fun l =>
+        if l.startsWith "EXTRA " then some (l.drop 6).toString else none
+      return (failed, alines, extras)
   IO.FS.withTempDir fun auditDir => do
     let script := auditDir / "proof_audit.lean"
     IO.FS.writeFile script (← auditText)
     -- the Lean that compiled the model, whatever the directory: the script asks for its
     -- sysroot, which elan's `lean` on `PATH` would answer by working directory
-    let bin : System.FilePath := ← leanBinary
-    let sysroot := if bin.isAbsolute then bin.parent.bind (·.parent) else none
     let audit ← IO.Process.output {
       cmd := bin.toString
       cwd := some auditDir
       env := (← Toolchain.leanEnv) ++
         (sysroot.map fun r => ("LEAN_SYSROOT", some r.toString)).toArray
-      args := #["--run", script.toString, real.toString, skel.toString] ++
-        (laws.map fun (_, lean) => s!"{modelName}.{lean}").toArray }
+      args := #["--run", script.toString, real.toString, skel.toString] ++ lawArgs.toArray }
     let alines := audit.stdout.splitOn "\n"
     let extras := alines.filterMap fun l =>
       if l.startsWith "EXTRA " then some (l.drop 6).toString else none
@@ -435,6 +455,10 @@ the model like cached ones and have no entry. -/
 def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool := false)
     (scope : String → Bool := fun _ => true) :
     IO (String × List Entry × Bool × ModelParts × List Keyed × List String) := do
+  -- Fast path: if the program declares zero laws and zero ensures clauses, skip building LeanModel.
+  if core.laws.isEmpty && core.funcs.all (·.ensures.isEmpty) then
+    let emptyParts : ModelParts := { header := "", prelude := "", decls := "", laws := [], tail := "" }
+    return (Lean.versionString, [], false, emptyParts, [], [])
   let parts ← match modelParts core modelName with
     | .ok p => pure p
     | .error e => throw (IO.userError e)
@@ -460,9 +484,10 @@ def checkLawsWithParts (core : Core.Program) (cache : Cache) (withShared : Bool 
     { name := k.law.name, kind := k.law.kind, function := k.law.function, key := k.key,
       status, axioms, message }
   -- what each verdict depends on (`DepKey`): `none` without a fingerprint
-  let dksAll : List (Option DepKey.LeanKey) := match cache.off, cache.fingerprint.get with
-    | false, some fp => DepKey.leanKeys fp ver cache.audit.get parts
-    | _, _ => ksAll.map fun _ => none
+  let fp? ← if cache.off then pure none else cache.getFingerprint
+  let dksAll : List (Option DepKey.LeanKey) ← match cache.off, fp? with
+    | false, some fp => pure (DepKey.leanKeys fp ver (← cache.getAudit) parts)
+    | _, _ => pure (ksAll.map fun _ => none)
   let (ks, dks) := ((ksAll.zip dksAll).filter (inRun ·.1)).unzip
   let refused (k : Keyed) : Bool := DepKey.setsDebugOption ("\n".intercalate k.law.proof)
   -- unproved laws need no Lean; the others may be in the cache
@@ -721,10 +746,11 @@ def quickFalse (t : Kernel.Tm .bool) : Bool := Id.run do
   let n := wordVars t
   if h : n = 0 then return Kernel.den (Lean.RArray.leaf ⟨(0 : BitVec 1)⟩) t != some true else
   let mut seed : Nat := 0x9e3779b97f4a7c15
-  for k in [0:24] do
+  for k in [0:28] do
     let vals : Array Nat := (Array.range n).map fun j =>
       match k with
       | 0 => 0 | 1 => 1 | 2 => 2 ^ 128 - 1 | 3 => j | 4 => j + 1 | 5 => 2 ^ 63
+      | 6 => 2 ^ 31 | 7 => 2 ^ 32 - 1 | 8 => 2 ^ 64 - 1 | 9 => 100
       | _ =>
         let h := (seed * (j + 1) * 0x5851f42d4c957f2d + k * 0x14057b7ef767814f) % (2 ^ 128)
         if k % 3 == 0 then h % 8 else if k % 3 == 1 then h % 300 else h
@@ -843,43 +869,55 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   let mut ctx : Array (String × Kernel.FromCore.KLaw) := #[]
   -- Lean-proven laws a script names
   let used := (scripts.flatMap fun (_, ts) => Kernel.scriptLaws ts).eraseDups
-  -- the data kernel (SPEC-v3 §9.3 K1): the laws outside the word fragment, in one signature,
-  -- with the expressions the scripts name (`recExprsOf`)
-  let (core', helpers) ← recScriptExprs src core scripts elab_
-  let core' := Core.Hints.erase core'
-  -- the `ensures` clauses with Clever proofs, as laws over data too (the word kernel takes
-  -- the ones it can state)
-  let recEns := core'.funcs.flatMap fun f => (f.ensures.zipIdx.filter fun (e, _) =>
-      match Kernel.route e.proof with
-      | .ok (.clever _) => true
-      | _ => false).map fun (_, k) => (f.name, k)
-  -- (only the laws the kernel can use: those with a Clever proof, those a script names (as a
-  -- lemma or as an induction's companion), and
-  -- the derived instances' laws it proves automatically; a law with no proof, or a Lean one
-  -- no script names, would only add its functions to the signature: a law tested by
-  -- `clever test` over a whole sort or hash table made the translation run for hours)
-  -- (the claims `induction x with L, ..` names for the other enums of a mutual induction)
-  let companions := scripts.flatMap fun (_, ts) => ts.flatMap fun
+  -- the laws over words, translated once (done BEFORE the data kernel so pure word runs skip
+  -- translating the entire Core program into the data kernel)
+  let klaws : Std.HashMap String (Except String Kernel.FromCore.KLaw) := entries.foldl (fun m e =>
+    if names.contains e.name || used.contains e.name then m.insert e.name (kernelLaw core e) else m) {}
+  let isWordLaw (n : String) : Bool := match klaws[n]? with | some (.ok _) => true | _ => false
+  let needRec : Bool :=
+    !core.funcs.all (·.loopInvs.isEmpty) ||
+    entries.any (fun e => isAutoLaw core e && !known.contains e.name) ||
+    scripts.any (fun (n, _) => !known.contains n && !isWordLaw n)
+  -- the data kernel (SPEC-v3 §9.3 K1): only constructed when at least one law/invariant needs it
+  let (core', helpers) ← if needRec then recScriptExprs src core scripts elab_ else pure (core, [])
+  let core' := if needRec then Core.Hints.erase core' else core'
+  let (recSig, recRes, recFns, recExprRes, recInvs, invRefused, recMeasures) :=
+    if !needRec then
+      ({ datas := [], fns := [] }, [], [], [], [], [], [])
+    else
+      -- the `ensures` clauses with Clever proofs, as laws over data too (the word kernel takes
+      -- the ones it can state)
+      let recEns := core'.funcs.flatMap fun f => (f.ensures.zipIdx.filter fun (e, _) =>
+          match Kernel.route e.proof with
+          | .ok (.clever _) => true
+          | _ => false).map fun (_, k) => (f.name, k)
+      -- (the claims `induction x with L, ..` names for the other enums of a mutual induction)
+      let companions := scripts.flatMap fun (_, ts) => ts.flatMap fun
+        | .induction x => match x.splitOn " with " with
+          | [_, ls] => (ls.splitOn ",").map (·.trim)
+          | _ => []
+        | _ => []
+      -- (`inScope`, a run of `prove` with a `scope`: an impl's law it does not decide has no
+      -- verdict to give, and translating the prelude's took most of the kernel's time)
+      let listed : Std.HashSet String := entries.foldl (fun s e => s.insert e.name) {}
+      let kernelUses (l : Core.Law) : Bool :=
+        names.contains l.name || used.contains l.name || companions.contains l.name ||
+          (l.name.contains '<' && (!inScope || listed.contains l.name))
+      Kernel.Rec.FromCore.lawsAndExprsInv core'
+        (core'.laws.filter fun l => !l.name.startsWith recExprPrefix && kernelUses l)
+        (helpers.filterMap fun (_, _, h) => core'.findLaw? h) recEns
+  let companions := if !needRec then [] else scripts.flatMap fun (_, ts) => ts.flatMap fun
     | .induction x => match x.splitOn " with " with
       | [_, ls] => (ls.splitOn ",").map (·.trim)
       | _ => []
     | _ => []
-  -- (`inScope`, a run of `prove` with a `scope`: an impl's law it does not decide has no
-  -- verdict to give, and translating the prelude's took most of the kernel's time)
-  let listed : Std.HashSet String := entries.foldl (fun s e => s.insert e.name) {}
-  let kernelUses (l : Core.Law) : Bool :=
-    names.contains l.name || used.contains l.name || companions.contains l.name ||
-      (l.name.contains '<' && (!inScope || listed.contains l.name))
-  let (recSig, recRes, recFns, recExprRes, recInvs, invRefused, recMeasures) := Kernel.Rec.FromCore.lawsAndExprsInv core'
-    (core'.laws.filter fun l => !l.name.startsWith recExprPrefix && kernelUses l)
-    (helpers.filterMap fun (_, _, h) => core'.findLaw? h) recEns
   let recExprsOf (n : String) : List (String × Kernel.Rec.Tm) :=
     helpers.filterMap fun (ln, e, h) =>
       if ln != n then none else
       match recExprRes.lookup h with
       | some (.ok t) => some (e, t)
       | _ => none
-  let recSigOk := recSig.ok
+  let recSigOk := if needRec then recSig.ok else false
   -- the solver's answers, by claim (`simp` asks the same question on many paths)
   let bvMemo ← IO.mkRef (∅ : Std.HashMap Tactic.ClaimKey (Option String))
   let unsure ← IO.mkRef false
@@ -909,17 +947,19 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     if (← IO.getEnv "CLEVER_SOLVER_TRACE").isSome then
       IO.eprintln s!"solver: {(← IO.monoMsNow) - t0} ms, {if ans.isSome then "unsat" else "no"}, {(toString (repr t)).length} chars"
     pure ans
-  let recCx := { Tactic.Rec.mkCx recSig recFns recBV with
-    stmts := recRes.filterMap (fun (n, r) => match r with
-      | .ok rl => some (n, rl)
-      | .error _ => none)
-    invs := recInvs, measures := recMeasures }
+  let recCx := if !needRec then { S := recSig, fnNames := [], recFns := [], bv := recBV }
+    else { Tactic.Rec.mkCx recSig recFns recBV with
+      stmts := recRes.filterMap (fun (n, r) => match r with
+        | .ok rl => some (n, rl)
+        | .error _ => none)
+      invs := recInvs, measures := recMeasures }
   let recLaw? (n : String) : Option Kernel.Rec.FromCore.RLaw :=
     match recRes.lookup n with
     | some (.ok r) => some r
     | _ => none
   -- proofs found before (`Tactic.RecFile`), and the searches that find none
-  let sigIx := Tactic.Rec.sigIndex recSig recFns
+  let sigIx := if !needRec then { fns := [], datas := "", texts := #[], calls := #[] }
+    else Tactic.Rec.sigIndex recSig recFns
   let store (extra : List String) : Tactic.Rec.ProofStore := {
     get := fun n Δ L => do
       match ← cache.text? (sigIx.key n extra L) ".proof" with
@@ -931,10 +971,12 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     -- another compiler may search better; an answer of the solver that is one of time may have
     -- decided a search
     failed := fun n Δ L => do
-      let some fp := cache.fingerprint.get | return false
+      if cache.off || !(← cache.dir.pathExists) then return false
+      let some fp ← cache.getFingerprint | return false
       return (← cache.text? (sigIx.key n (fp :: extra ++ Δ.map (·.1)) L) ".none" false).isSome
     putFailed := fun n Δ L => do
-      let some fp := cache.fingerprint.get | return
+      if cache.off || !(← cache.dir.pathExists) then return
+      let some fp ← cache.getFingerprint | return
       unless ← unsure.get do
         cache.putText (sigIx.key n (fp :: extra ++ Δ.map (·.1)) L) ".none" "" false }
   -- the one way a data proof is accepted: the kernel checks it, whether it was found before
@@ -955,25 +997,23 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   -- lemmas nobody wrote, each checked by the kernel: every function that evaluates at every
   -- argument, then the laws of derived instances over enums (`Eq.reflexive<E>`, ..)
   let mut recCtx : Array (String × Kernel.Rec.Law) := #[]
-  -- the laws over words, translated once
-  let klaws : Std.HashMap String (Except String Kernel.FromCore.KLaw) := entries.foldl (fun m e =>
-    if names.contains e.name || used.contains e.name then m.insert e.name (kernelLaw core e) else m) {}
-  let isWordLaw (n : String) : Bool := match klaws[n]? with | some (.ok _) => true | _ => false
   -- a proven law as a lemma of the data kernel. The word kernel proves an `ensures` clause only
   -- where the call does not trap, so its verdict gives the clause under that hypothesis
   -- (`RLaw.partialLaw`), never the total claim, which nothing proved
   let provenLemma? (n : String) : Option (String × Kernel.Rec.Law) :=
     (recLaw? n).map fun r => (n, if isWordLaw n then r.partialLaw else r.law)
   -- the functions the statements this run asks the data kernel about call, with the lemmas and
-  -- companions their scripts name and the expressions in them: only those get automatic lemmas
+  -- companions their scripts name and the expressions in them: only those get automatic lemmas.
+  -- Pure `decide` scripts evaluate directly and need no automatic totality lemmas.
   let lawTerms (L : Kernel.Rec.Law) : List Kernel.Rec.Tm := L.claim :: L.hyps
   let named (n : String) : List Kernel.Rec.Tm := ((recLaw? n).map (lawTerms ·.law)).getD []
   let autoLaws := entries.filter fun e => isAutoLaw core e && !known.contains e.name &&
     (recLaw? e.name).any (·.law.tys.any (· matches .data _))
-  let dataLaws := scripts.filter fun (n, _) => !known.contains n && !isWordLaw n && (recLaw? n).isSome
+  let dataLaws := scripts.filter fun (n, ts) => !known.contains n && !isWordLaw n &&
+    ts != [.decide] && (recLaw? n).isSome
   let invsToDo := recInvs.filter fun ig => !known.contains ig.name
   let roots : List Nat :=
-    if autoLaws.isEmpty && dataLaws.isEmpty && invsToDo.isEmpty then [] else
+    if !recSigOk || (autoLaws.isEmpty && dataLaws.isEmpty && invsToDo.isEmpty) then [] else
     let ts := autoLaws.flatMap (fun e => named e.name) ++
       dataLaws.flatMap (fun (n, _) => named n ++ (recExprsOf n).map (·.2)) ++
       (used ++ companions).flatMap named ++
@@ -1099,6 +1139,8 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let unchecked ← IO.mkRef false
     let fresh ← IO.mkRef ([] : List (String × String))
     let runBV (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String String) := do
+      if quickFalse claim then
+        return .error "false: the SAT solver found inputs for which the claim is false or traps"
       let i ← bvCount.modifyGet fun i => (i, i + 1)
       let nodes := claim.sizeUpTo Kernel.FromCore.maxSize
       let h := Tactic.claimHash claim
@@ -1434,9 +1476,11 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
     let declared := ((core.findFunc? f.name).map (·.loopInvs.length)).getD 0
     (f.loopInvs.zipIdx.drop declared).map fun (_, k) => s!"{f.name}.invariant.{k}"
   -- the keys over Core, for the runs that may use them
-  let ix? := match incremental && !cache.off, cache.fingerprint.get with
-    | true, some fp => some (DepKey.coreIndex fp proofCore)
-    | _, _ => none
+  let ix? ← if incremental && !cache.off then
+      match ← cache.getFingerprint with
+      | some fp => pure (some (DepKey.coreIndex fp proofCore))
+      | none => pure none
+    else pure none
   let scripted (e : Entry) : Bool := match Kernel.route (proofTextOf core e) with
     | .ok (.clever _) => true
     | _ => false
@@ -1463,7 +1507,7 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
       -- the whole answer of an earlier run, failures included
       let budget := (← IO.getEnv "CLEVER_SIMP_BUDGET").getD ""
       let (key, memo') := ix.programKey "kernel"
-        ([ver, cache.audit.get, budget] ++ leanEntries.flatMap fun e => [e.name, e.status]) memo
+        ([ver, ← cache.getAudit, budget] ++ leanEntries.flatMap fun e => [e.name, e.status]) memo
       memo := memo'
       wholeKey := key
       if let some v ← cache.get? "kernel-run" key true then

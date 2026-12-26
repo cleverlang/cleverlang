@@ -98,6 +98,7 @@ import Clever.Proof.Sha256
 import Clever.Proof.Key
 import Clever.Proof.Cache
 import Clever.Proof.DepKey
+import Clever.Proof.Audit
 import Clever.Proof.Prove
 import Clever.Kernel.Kernel
 import Clever.Kernel.Nonlinear

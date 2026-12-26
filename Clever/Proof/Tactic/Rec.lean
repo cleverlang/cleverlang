@@ -162,6 +162,9 @@ structure Cx where
   /-- The solver: a certificate the word kernel accepts for a claim over words, if it finds
   one (`Clever/Proof/Tactic/BV.lean`). -/
   bv : Clever.Kernel.Tm .bool → IO (Option String) := fun _ => pure none
+  /-- Whether `bvClose`/`boundClose` may try linear arithmetic before calling `bv`. Disabled
+  in structural `autoTotals` alongside `bv := fun _ => pure none`. -/
+  useLinear : Bool := true
   /-- The statements of the laws (the claims a mutual induction may name). -/
   stmts : List (String × FromCore.RLaw) := []
   /-- The loop invariants of the signature (SPEC-v3 §9.7): `simp` uses the exit law of a loop
@@ -555,13 +558,53 @@ def isLit : Tm → Bool
 
 /-! ## Words: checked arithmetic and bit-blasting -/
 
+/-- Free variable indices occurring in a term (for relevance pruning in `wordClose`). -/
+private partial def tmVars : Tm → List Nat
+  | .var i => [i]
+  | .op1 _ a | .call _ a => tmVars a
+  | .op2 _ a b => tmVars a ++ tmVars b
+  | .ite c a b => tmVars c ++ tmVars a ++ tmVars b
+  | _ => []
+
+/-- Prune redundant and irrelevant word hypotheses before handing a goal to `linear`/`bv`:
+- drops tautologies `a == a`
+- drops split conjunctions `if a then b else false` when `a` is already a hypothesis
+- drops conditional implications/branches `if a then _ else _` when `a` or `!a` is already a hypothesis
+  (its active branch was already extracted into `g.hyps` by `simp`/`cutCond`)
+- for non-contradiction goals (`claim != false`), keeps only the connected component of hypotheses
+  sharing variables with `claim`. -/
+private def pruneWordHyps (g : G) (hsel : List (Tm × Nat)) : List (Tm × Nat) := Id.run do
+  let hypSet : Std.HashSet Tm := g.hyps.foldl (·.insert ·) {}
+  let filtered := hsel.filter fun (h, _) =>
+    match h with
+    | .op2 .eq a b => a != b
+    | .op2 (.cmp .eq) a b => a != b
+    | .ite a _ (.lit (.bool false)) => !hypSet.contains a
+    | .ite a _ _ => !hypSet.contains a && !hypSet.contains a.bnot
+    | _ => true
+  if g.claim == .ff then return filtered
+  -- Connected component of variables reachable from `g.claim`
+  let hVars := filtered.map fun (h, i) => (h, i, tmVars h)
+  let mut reach : Std.HashSet Nat := (tmVars g.claim).foldl (·.insert ·) {}
+  let mut changed := true
+  while changed do
+    changed := false
+    for (_, _, vs) in hVars do
+      if vs.any reach.contains then
+        for v in vs do
+          unless reach.contains v do
+            reach := reach.insert v
+            changed := true
+  return hVars.filterMap fun (h, i, vs) =>
+    if vs.isEmpty || vs.any reach.contains then some (h, i) else none
+
 /-- Close a goal that is, once its evaluating calls are replaced by variables, a claim over
 words and Booleans. The word hypotheses become premises (`mp`), and terms shown to evaluate
 are generalized (`gen`) around the checked word proof. -/
-private def wordClose (cx : Cx) (g : G)
+private def wordCloseWith (cx : Cx) (g : G)
     (prove : Clever.Kernel.Tm .bool → IO (Option Proof))
-    (premises : Tm → Bool := fun _ => true) : IO (Option Proof) := do
-  let terms := g.hyps.filter premises ++ [g.claim]
+    (hsel : List (Tm × Nat)) : IO (Option Proof) := do
+  let terms := hsel.map (·.1) ++ [g.claim]
   let cs0 := terms.flatMap (definedCalls cx g)
   -- components of a call's tuple (a loop's answer: the locals), as words of their own
   let callsD := cs0.map (·.1)
@@ -583,7 +626,7 @@ private def wordClose (cx : Cx) (g : G)
   let isWord (t : Tm) : Bool := match toWord Γ' (abs t) with
     | some ⟨.bool, _⟩ => true
     | _ => false
-  let hsel := g.hyps.zipIdx.filter fun (h, _) => premises h && isWord h
+  let hsel := hsel.filter fun (h, _) => isWord h
   let F := hsel.foldr (fun (h, _) acc => Tm.imp h acc) g.claim
   match toWord Γ' (abs F) with
   | some ⟨.bool, t⟩ =>
@@ -602,15 +645,29 @@ private def wordClose (cx : Cx) (g : G)
     return some (hsel.foldl (fun p (h, i) => Proof.mp h p (.hyp i)) pF)
   | _ => return none
 
+private def wordClose (cx : Cx) (g : G)
+    (prove : Clever.Kernel.Tm .bool → IO (Option Proof))
+    (premises : Tm → Bool := fun _ => true) : IO (Option Proof) := do
+  let allH := g.hyps.zipIdx.filter fun (h, _) => premises h
+  let pruned := pruneWordHyps g allH
+  if pruned.length < allH.length then
+    if let some p ← wordCloseWith cx g prove pruned then return some p
+  wordCloseWith cx g prove allH
+
 def bvClose (cx : Cx) (g : G) : IO (Option Proof) :=
-  wordClose cx g fun t => return (← cx.bv t).map Proof.bv
+  wordClose cx g fun t => do
+    if cx.useLinear then
+      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } then
+        return some (.linear cert)
+    return (← cx.bv t).map Proof.bv
 
 /-- Try linear arithmetic on index bounds before bit-blasting wide words. -/
 def boundClose (cx : Cx) (g : G) : IO (Option Proof) :=
-  wordClose cx g fun t =>
-    match Clever.Kernel.proveLinear? t with
-    | some cert => pure (some (.linear cert))
-    | none => return (← cx.bv t).map Proof.bv
+  wordClose cx g fun t => do
+    if cx.useLinear then
+      if let some cert := Clever.Kernel.proveLinear? t { elim := 48, rows := 1600 } then
+        return some (.linear cert)
+    return (← cx.bv t).map Proof.bv
 
 /-- The unsigned comparison that expresses the negation without a Boolean `not`. -/
 private def negateOrder? : Tm → Option Tm
@@ -1701,7 +1758,7 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
   -- no solver here: totality is structural (the bounds lemmas below use it)
   let bvSolver := cx.bv
   let cxm := { cx with steps := some (← IO.mkRef 0), stepLimit := 100000 }
-  let cx := { cx with bv := fun _ => pure none }
+  let cx := { cx with bv := fun _ => pure none, useLinear := false }
   let mut out : List (String × Law) := known
   let has (out : List (String × Law)) (n : String) : Bool := out.any (·.1 == n)
   let nameOf (f : Nat) : String := (cx.fnNames[f]?).getD s!"f{f}"
@@ -1755,7 +1812,7 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
          let L0 : Law := { tys := [.data d, .bv 64] ++ extra, claim := .ite cond claim .tt }
          let g : G := { lemmas := out, tys := L0.tys, names := ["xs", "i", "v"].take L0.tys.length,
                         hyps := [], claim := L0.claim }
-         let cxb := { cx with bv := bvSolver }
+         let cxb := { cx with bv := bvSolver, useLinear := true }
          -- per constructor: on `Cons`, the index zero or not first
          let byCase (g' : G) : EM Proof := do
            if g'.tys.length ≤ L0.tys.length then return ← simp cxb [] g' 80
@@ -1819,11 +1876,15 @@ def autoTotals (cx : Cx) (store : ProofStore := {}) (roots : Option (List Nat) :
        if ← store.failed attempt out L then continue
        let mut proof ← autoProve cx out L names
        -- a function of the program (not one the translation made) whose element reads are in
-       -- bounds by its tests: with the solver
-       if proof.isNone && round == 2 && !nm.contains '$' && (cx.measures.lookup f).isNone then
+       -- bounds by its tests: with the solver (skip if it calls an unproven recursive function,
+       -- since `autoProve` cannot unfold it without a totality lemma)
+       if proof.isNone && round == 2 && !nm.contains '$' && (cx.measures.lookup f).isNone &&
+           !(callees fn.body).any (fun g => cx.recFns.contains g && !done.contains g) then
          proof ← autoProve { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 } out L names
-       -- a measured function: induction on its measure, every parameter generalized
-       if proof.isNone then
+       -- a measured function: induction on its measure, every parameter generalized.
+       -- Skip loop functions that already have an explicit loop invariant (their termination and
+       -- safety are proven under the invariant, not unconditionally).
+       if proof.isNone && !cx.invs.any (·.lf == f) then
          if let some ms := cx.measures.lookup f then
            let g : G := { lemmas := out, tys := L.tys, names, hyps := [], claim := L.claim }
            let cxm := { cxm with steps := some (← IO.mkRef 0), stepLimit := 400 }

@@ -317,18 +317,82 @@ def implicitPreludeNames (toks : Array Syntax.Token) : List String :=
    else []) ++ (if str then ["strIsUtf8", "strCheckUtf8"] else []) ++
   (if wantShow then ["strFmtJson"] else [])
 
+/-- Fast zero-lex scan of column-0 declaration names in an embedded prelude file: a strict
+superset of the top-level `Decl.name`s so unused preludes are never tokenized or parsed. -/
+private def preludeDeclNames (src : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let b := src.toUTF8
+  let n := b.size
+  let mut i : Nat := 0
+  while i < n do
+    let start := i
+    while i < n && b.get! i != 10 do i := i + 1
+    let stop := if i > start && b.get! (i - 1) == 13 then i - 1 else i
+    if i < n then i := i + 1
+    if stop > start then
+      let c0 := b.get! start
+      -- Only lines starting with an ASCII letter at column 0 can be top-level declarations
+      if (c0 ≥ 97 && c0 ≤ 122) || (c0 ≥ 65 && c0 ≤ 90) then
+        let line := String.fromUTF8! (b.extract start stop)
+        let mut ws := (line.splitOn " ").filter (· != "")
+        let mods := ["export", "public", "private", "internal", "transparent", "inline",
+          "pure", "partial", "extern", "value", "cap", "suspend", "comptime"]
+        while (ws.head?.map mods.contains).getD false do
+          ws := ws.tail
+        match ws with
+        | kw :: rest :: _ =>
+          if ["fun", "data", "enum", "const", "class", "trait", "type"].contains kw then
+            let name := (rest.splitOn "(").headD "" |>.splitOn ":" |>.headD ""
+              |>.splitOn "<" |>.headD "" |>.splitOn "{" |>.headD ""
+            if !name.isEmpty then out := out.push name
+        | _ => pure ()
+  return out
+
+private def mentionsAny (ids : Std.HashSet String) (names : Array String) : Bool :=
+  names.any ids.contains
+
 /-- `prog` with the prelude declarations it uses appended. `src` is its source text. -/
 def withPrelude (prog : Syntax.Program) (src : String)
-    (toks? : Option (Array Syntax.Token) := none) : Except String Syntax.Program := do
+    (toks? : Option (Array Syntax.Token) := none) (ids? : Option (Std.HashSet String) := none) :
+    Except String Syntax.Program := do
   let userToks ← match toks? with
     | some t => pure t
     | none => Syntax.Lexer.tokenize src
-  let hwToks ← Syntax.Lexer.tokenize hwPrelude
-  let gpuToks ← Syntax.Lexer.tokenize gpuPrelude
-  let textToks ← Syntax.Lexer.tokenize textPrelude
-  let hwPre ← (Syntax.Parser.parseTokens hwToks).mapError (s!"Clever/Prelude/hw.clvr:" ++ ·)
-  let gpuPre ← (Syntax.Parser.parseTokens gpuToks).mapError (s!"Clever/Prelude/gpu.clvr:" ++ ·)
-  let textPre ← (Syntax.Parser.parseTokens textToks).mapError (s!"Clever/Prelude/text.clvr:" ++ ·)
+  let own := prog.decls.map (·.name)
+  let ids := match ids? with
+    | some s => s
+    | none => identSet userToks
+  let implicit := implicitPreludeNames userToks
+  let idsWithImplicit := implicit.foldl (·.insert ·) ids
+  let needHw := mentionsAny idsWithImplicit (preludeDeclNames hwPrelude)
+  let needGpu := mentionsAny idsWithImplicit (preludeDeclNames gpuPrelude)
+  let needText := mentionsAny idsWithImplicit (preludeDeclNames textPrelude)
+  -- the helpers of each `Map<K, V>` / `Set<K>` the program names (SPEC-v3 §2.2)
+  let mut maps : List Syntax.Decl := []
+  if ids.contains "Map" || ids.contains "Set" then
+    -- the types of the program with an `Ord` impl (derived or written): keys of ordered maps
+    let ordered := prog.decls.filterMap fun d => match d with
+      | .data dd => if dd.derives.any (·.2 == "Ord") then some dd.name else none
+      | .enum ed => if ed.derives.any (·.2 == "Ord") then some ed.name else none
+      | .impl i => match i.trait, i.head with
+        | "Ord", .named _ n => some n
+        | _, _ => none
+      | _ => none
+    for (k, v) in Core.MapGen.instancesOf userToks own ordered do
+      -- a wide map (SPEC-v3 §2.13): its record and helpers over the tree of `Map<K, U64>`
+      let src := match v with
+        | some w =>
+          if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
+          else if w.startsWith "ord:" then Core.MapGen.ordSource k (some (w.drop 4).toString)
+          else if w == "ordset:" then Core.MapGen.ordSource k none
+          else Core.MapGen.source k v
+        | none => Core.MapGen.source k v
+      let p ← (Syntax.Parser.parseProgram src).mapError
+        (s!"internal error in the helpers of {if v.isSome then "Map" else "Set"}<{k}, ..>: " ++ ·)
+      maps := maps ++ p.decls
+  if !needHw && !needGpu && !needText then
+    if maps.isEmpty then return prog
+    return { prog with decls := prog.decls ++ maps }
   -- the identifiers of each prelude declaration: its tokens up to the next declaration
   let declIdents (toks : Array Syntax.Token) (pre : Syntax.Program) : List (Syntax.Decl × List String) :=
     let starts := pre.decls.map (·.pos)
@@ -341,12 +405,23 @@ def withPrelude (prog : Syntax.Program) (src : String)
         | .attr "native" (some g) => some g
         | _ => none
       (d, identsOf inside ++ natives)
-  let decls := declIdents hwToks hwPre ++ declIdents gpuToks gpuPre ++ declIdents textToks textPre
-  let own := prog.decls.map (·.name)
+  let mut decls : List (Syntax.Decl × List String) := []
+  if needHw then
+    let hwToks ← Syntax.Lexer.tokenize hwPrelude
+    let hwPre ← (Syntax.Parser.parseTokens hwToks).mapError (s!"Clever/Prelude/hw.clvr:" ++ ·)
+    decls := decls ++ declIdents hwToks hwPre
+  if needGpu then
+    let gpuToks ← Syntax.Lexer.tokenize gpuPrelude
+    let gpuPre ← (Syntax.Parser.parseTokens gpuToks).mapError (s!"Clever/Prelude/gpu.clvr:" ++ ·)
+    decls := decls ++ declIdents gpuToks gpuPre
+  if needText then
+    let textToks ← Syntax.Lexer.tokenize textPrelude
+    let textPre ← (Syntax.Parser.parseTokens textToks).mapError (s!"Clever/Prelude/text.clvr:" ++ ·)
+    decls := decls ++ declIdents textToks textPre
   -- (duplicates are erased last: the list of a program's identifiers is long, its distinct
   -- prelude names are few)
   let declNames : Std.HashSet String := decls.foldl (fun s d => s.insert d.1.name) {}
-  let mut want := (((identsOf userToks) ++ implicitPreludeNames userToks).filter fun n =>
+  let mut want := (((identsOf userToks) ++ implicit).filter fun n =>
     declNames.contains n && !own.contains n).eraseDups
   let mut taken : List String := []
   while !want.isEmpty do
@@ -360,28 +435,6 @@ def withPrelude (prog : Syntax.Program) (src : String)
         if own.contains m then
           throw s!"`{m}` is declared by the intrinsic prelude (Clever/Prelude/hw.clvr) and used by `{n}`; rename the program's `{m}`"
         want := want ++ [m]
-  -- the helpers of each `Map<K, V>` / `Set<K>` the program names (SPEC-v3 §2.2)
-  let mut maps : List Syntax.Decl := []
-  -- the types of the program with an `Ord` impl (derived or written): keys of ordered maps
-  let ordered := prog.decls.filterMap fun d => match d with
-    | .data dd => if dd.derives.any (·.2 == "Ord") then some dd.name else none
-    | .enum ed => if ed.derives.any (·.2 == "Ord") then some ed.name else none
-    | .impl i => match i.trait, i.head with
-      | "Ord", .named _ n => some n
-      | _, _ => none
-    | _ => none
-  for (k, v) in Core.MapGen.instancesOf userToks own ordered do
-    -- a wide map (SPEC-v3 §2.13): its record and helpers over the tree of `Map<K, U64>`
-    let src := match v with
-      | some w =>
-        if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
-        else if w.startsWith "ord:" then Core.MapGen.ordSource k (some (w.drop 4).toString)
-        else if w == "ordset:" then Core.MapGen.ordSource k none
-        else Core.MapGen.source k v
-      | none => Core.MapGen.source k v
-    let p ← (Syntax.Parser.parseProgram src).mapError
-      (s!"internal error in the helpers of {if v.isSome then "Map" else "Set"}<{k}, ..>: " ++ ·)
-    maps := maps ++ p.decls
   if taken.isEmpty && maps.isEmpty then return prog
   return { prog with decls := prog.decls ++ (decls.filter fun (d, _) => taken.contains d.name).map (·.1) ++ maps }
 
@@ -493,15 +546,19 @@ that declares one of those names itself keeps its own declarations and gets none
 def withIoPrelude (prog : Syntax.Program) (src : String)
     (toks? : Option (Array Syntax.Token) := none) (ids? : Option (Std.HashSet String) := none) :
     Except String Syntax.Program := do
+  let userToks ← match toks? with
+    | some t => pure t
+    | none => Syntax.Lexer.tokenize src
+  let ids := match ids? with
+    | some s => s
+    | none => identSet userToks
+  unless mentionsAny ids (preludeDeclNames ioPrelude) do return prog
   let toks ← Syntax.Lexer.tokenize ioPrelude
   let pre ← (Syntax.Parser.parseTokens toks).mapError (s!"Clever/Prelude/io.clvr:" ++ ·)
   let names := pre.decls.map (·.name)
   let own := prog.decls.map (·.name)
   if own.any names.contains then return prog
-  let userToks ← match toks? with
-    | some t => pure t
-    | none => Syntax.Lexer.tokenize src
-  let used := mentions ids? userToks names
+  let used := mentions (some ids) userToks names
   if !used then return prog
   return { prog with decls := prog.decls ++ pre.decls.map (SystemIO.mark .ioPrelude) }
 
@@ -512,10 +569,10 @@ def unsafePrelude : String := include_str "Prelude/unsafe.clvr"
 `unsafe` (and declares none of the prelude's names itself). -/
 def withUnsafePrelude (prog : Syntax.Program) (toks : Array Syntax.Token)
     (ids? : Option (Std.HashSet String) := none) : Except String Syntax.Program := do
+  unless mentions ids? toks ["Perm", "RawPtr", "unsafe"] do return prog
   let pre ← (Syntax.Parser.parseProgram unsafePrelude).mapError (s!"Clever/Prelude/unsafe.clvr:" ++ ·)
   let names := pre.decls.map (·.name)
   if prog.decls.any (names.contains ·.name) then return prog
-  unless mentions ids? toks ["Perm", "RawPtr", "unsafe"] do return prog
   return { prog with decls := prog.decls ++ pre.decls }
 
 /-- The text of `Clever/Prelude/mmio.clvr`: hardware MMIO capability and barriers.
@@ -526,10 +583,10 @@ def mmioPrelude : String := include_str "Prelude/mmio.clvr"
 (and declares none of the prelude's names itself). -/
 def withMmioPrelude (prog : Syntax.Program) (toks : Array Syntax.Token)
     (ids? : Option (Std.HashSet String) := none) : Except String Syntax.Program := do
+  unless mentions ids? toks ["Mmio", "MmioRegion"] do return prog
   let pre ← (Syntax.Parser.parseProgram mmioPrelude).mapError (s!"Clever/Prelude/mmio.clvr:" ++ ·)
   let names := pre.decls.map (·.name)
   if prog.decls.any (names.contains ·.name) then return prog
-  unless mentions ids? toks ["Mmio", "MmioRegion"] do return prog
   return { prog with decls := prog.decls ++ pre.decls }
 
 /-- A resolved package build (`Pkg.resolve`) as a surface AST with the prelude
@@ -558,7 +615,7 @@ def finishParse (prog : Syntax.Program) (src : String)
   -- the identifiers once, as a set, for the preludes' membership tests
   let ids := some (identSet toks)
   withOrdPrelude (← withShowPrelude (← withCodecPrelude
-    (← withMmioPrelude (← withIoPrelude (← withUnsafePrelude (← withPrelude prog src toks) toks ids)
+    (← withMmioPrelude (← withIoPrelude (← withUnsafePrelude (← withPrelude prog src toks ids) toks ids)
       src toks ids) toks ids) src toks ids) src toks ids) src toks ids
 
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`

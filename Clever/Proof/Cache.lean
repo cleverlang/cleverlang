@@ -128,12 +128,12 @@ def warnAuditOverride : IO Unit := do
 structure Cache where
   dir    : FilePath := "out/proof-cache"
   shared : Option FilePath := none
-  /-- `none`: verdicts are neither read nor written. -/
-  fingerprint : Task (Option String) := .pure none
+  /-- `none`: verdicts are neither read nor written. Computed lazily on first need. -/
+  fingerprint : IO.Ref (Option (Task (Option String)))
   /-- The answer of `lean --version`, once asked for. -/
   lean   : IO.Ref (Option (Task (Except String String)))
-  /-- SHA-256 of the audit script (`auditText`: it decides a Lean law's verdict). -/
-  audit  : Task String := .pure ""
+  /-- SHA-256 of the audit script (`auditText`: it decides a Lean law's verdict). Computed lazily. -/
+  audit  : IO.Ref (Option (Task String))
   /-- Read nothing (`--verify`); certificates are then not used either. -/
   off    : Bool := false
 
@@ -143,16 +143,42 @@ def Cache.openDir (dir : Option String) (off : Bool := false) : IO Cache := do
     | some p => pure (if p.isEmpty then none else some (FilePath.mk p))
     | none => pure none
   warnAuditOverride
-  let fp ← (IO.asTask compilerFingerprint (prio := .dedicated))
-  let audit ← IO.asTask do
-    try return Sha256.hexOfString (← auditText) catch _ => return "none"
   return { dir := (dir.getD "out/proof-cache" : String), shared
-           fingerprint := fp.map fun | .ok r => r | .error _ => none
-           audit := audit.map fun | .ok r => r | .error _ => "none"
+           fingerprint := ← IO.mkRef none
+           audit := ← IO.mkRef none
            lean := ← IO.mkRef none, off }
+
+/-- Start computing the compiler fingerprint in the background, once per handle. -/
+def Cache.startFingerprint (c : Cache) : IO Unit := do
+  if (← c.fingerprint.get).isNone then
+    let fp ← IO.asTask compilerFingerprint (prio := .dedicated)
+    c.fingerprint.set (some (fp.map fun | .ok r => r | .error _ => none))
+
+/-- Compiler fingerprint, computed lazily once per handle. -/
+def Cache.getFingerprint (c : Cache) : IO (Option String) := do
+  c.startFingerprint
+  match ← c.fingerprint.get with
+  | some t => return t.get
+  | none => compilerFingerprint
+
+/-- Start computing the audit script digest in the background, once per handle. -/
+def Cache.startAudit (c : Cache) : IO Unit := do
+  if (← c.audit.get).isNone then
+    let t ← IO.asTask do
+      try return Sha256.hexOfString (← auditText) catch _ => return "none"
+    c.audit.set (some (t.map fun | .ok r => r | .error _ => "none"))
+
+/-- SHA-256 of the audit script, computed lazily once per handle. -/
+def Cache.getAudit (c : Cache) : IO String := do
+  c.startAudit
+  match ← c.audit.get with
+  | some t => return t.get
+  | none => try return Sha256.hexOfString (← auditText) catch _ => return "none"
 
 /-- Ask Lean for its version now, without waiting for the answer (`leanVersion`). -/
 def Cache.startLean (c : Cache) : IO Unit := do
+  c.startFingerprint
+  c.startAudit
   if (← c.lean.get).isNone then
     let t ← IO.asTask leanVersion? (prio := .dedicated)
     c.lean.set (some (t.map fun | .ok r => r | .error e => .error (toString e)))

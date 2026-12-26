@@ -31,8 +31,17 @@ def cadical : IO String := do
     if let some r ← Toolchain.root then
       let p := r / "bin" / "cadical"
       if (← Toolchain.installed r) && (← p.pathExists) then return p.toString
+    -- elan's matching Lean toolchain ships cadical directly in bin/ without spawning `lean`
+    if let some d ← Toolchain.elanLeanDir then
+      let p := d / "bin" / "cadical"
+      if ← p.pathExists then return p.toString
     try
       let lean ← Toolchain.leanExe
+      let lp : System.FilePath := lean
+      if lp.isAbsolute then
+        if let some bin := lp.parent then
+          let p := bin / "cadical"
+          if ← p.pathExists then return p.toString
       let pre := (← IO.Process.output { cmd := lean, args := #["--print-prefix"] }).stdout.trimAscii.toString
       let p : System.FilePath := pre ++ "/bin/cadical"
       if !pre.isEmpty && (← p.pathExists) then return p.toString
@@ -211,6 +220,14 @@ def waitFor {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) (timeo
     IO.sleep (max 1 (min 5 (waited / 8))).toUInt32
   return none
 
+/-- Wait for `child` and read its stdout without sleep-polling or background threads:
+`cadical` already receives `-t <timeout>` directly so it self-terminates cleanly on timeout. -/
+def waitWithStdout (child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped })
+    (_timeout : Nat) : IO (Option (UInt32 × String)) := do
+  let out ← child.stdout.readToEnd
+  let code ← child.wait
+  return some (code, out)
+
 /-- Run the solver on a translated claim with a time limit (seconds). Passes `-t <timeout>` directly to cadical
 so even if the parent process is killed (`SIGKILL`), the solver self-terminates cleanly and
 cannot run indefinitely writing LRAT files to disk. -/
@@ -225,10 +242,10 @@ def solveFormula (f : BVLogicalExpr) (timeout : Nat) : IO SolverResult := do
       "--unsat", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
   try
-    let some code ← waitFor child timeout | return .timeout
-    let out ← child.stdout.readToEnd
+    let some (code, out) ← waitWithStdout child timeout | return .timeout
     if out.startsWith "s UNSATISFIABLE" then return SolverResult.cert (← IO.FS.readFile lrat)
     else if out.startsWith "s SATISFIABLE" then return .sat
+    else if out.startsWith "s UNKNOWN" then return .timeout
     else return .error s!"the SAT solver failed (exit {code}): {(← child.stderr.readToEnd).take 300}"
   finally
     try child.kill catch _ => pure ()
@@ -414,8 +431,7 @@ def searchCex (claim : Tm .bool) (widths : List Nat) (timeout : Nat) (certify : 
     cmd := solver, args := #[cnf.toString, "--quiet", "-t", toString (max 1 timeout)],
     stdin := .null, stdout := .piped, stderr := .piped }
   let out ← try
-    let some code ← waitFor child timeout | return .timeout
-    pure (some (code, ← child.stdout.readToEnd))
+    waitWithStdout child timeout
   finally
     try child.kill catch _ => pure ()
     try let _ ← child.wait catch _ => pure ()

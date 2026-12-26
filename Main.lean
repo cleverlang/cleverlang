@@ -1133,6 +1133,7 @@ def main (argv : List String) : IO UInt32 := do
   let code ← runCommand argv
   try
     (← IO.getStdout).flush
+    if argv.head? == some "prove" then return ← finish code ()
     return code
   catch e =>
     -- nobody reads the pipe any more: quiet, as for other command-line tools

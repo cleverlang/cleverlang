@@ -314,6 +314,53 @@ def rflP? (g : Tm .bool) : Option Proof :=
   | .cmp (w := v) .eq a b => if a == b && a.total then some (.refl v a) else none
   | _ => none
 
+/-- Does `t` contain a non-linear word op (variable division/remainder or non-constant product)
+where `nlinarith` may discharge it far faster than bit-blasting? -/
+private def hasNonlinearOp : Tm t → Bool
+  | .bin .udiv a b | .bin .urem a b =>
+    (match b with | .lit .. => false | _ => true) || hasNonlinearOp a || hasNonlinearOp b
+  | .bin .mul a b =>
+    (match a, b with | .lit .., _ | _, .lit .. => false | _, _ => true) || hasNonlinearOp a || hasNonlinearOp b
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
+    hasNonlinearOp a || hasNonlinearOp b
+  | .not a | .cast _ a | .extract _ _ a | .bnot a => hasNonlinearOp a
+  | .ite c a b => hasNonlinearOp c || hasNonlinearOp a || hasNonlinearOp b
+  | .var .. | .lit .. | .blit _ => false
+
+/-- Does `t` contain bitwise ops (`^`, `<<`, `~`) that linear arithmetic cannot reason about? -/
+private def hasBitwiseOp : Tm t → Bool
+  | .bin .xor .. | .not .. => true
+  | .bin .shl a b =>
+    (match b with | .lit .. => false | _ => true) || hasBitwiseOp a || hasBitwiseOp b
+  | .bin .lshr a b =>
+    (match b with | .lit .. => false | _ => true) || hasBitwiseOp a || hasBitwiseOp b
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
+    hasBitwiseOp a || hasBitwiseOp b
+  | .cast _ a | .extract _ _ a | .bnot a => hasBitwiseOp a
+  | .ite c a b => hasBitwiseOp c || hasBitwiseOp a || hasBitwiseOp b
+  | .var .. | .lit .. | .blit _ => false
+
+/-- Fast kernel-verified proofs tried before bit-blasting (`proof by bv`): every proof returned
+here is checked by `Kernel.checkLaw` (`checkLaws_sound`). -/
+private def fastBV? (g : Tm .bool) : Option Proof :=
+  let g' := simpNorm g
+  if g' == .blit true then some (.simp g (.eval g'))
+  else match rflP? g' with
+    | some p => some (.simp g p)
+    | none =>
+      if checkAC g' then some (.simp g (.ac g'))
+      else if checkTauto g' then some (.simp g (.tauto g'))
+      else if !hasBitwiseOp g then
+        match proveLinear? g { elim := 48, rows := 3000 } with
+        | some cert => some (.linear g cert)
+        | none =>
+          if hasNonlinearOp g then
+            match proveNonlinear? g { elim := 48, rows := 3000 } with
+            | some cert => some (.nlinear g cert)
+            | none => none
+          else none
+      else none
+
 /-- Run a script on goal `g`; the proof of `g`. -/
 partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
   | [], g => throw s!"unsolved goal: {short g}"
@@ -323,9 +370,12 @@ partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof
       else throw s!"`{t.render}` closes the goal; `{(rest.headD .rfl).render}` has nothing left to prove"
     match t with
     | .bv to =>
-      match ← (ExceptT.lift (cx.bv g to) : EM _) with
-      | .ok cert => closing (.bv g cert)
-      | .error e => throw e
+      if let some p := fastBV? g then
+        closing p
+      else
+        match ← (ExceptT.lift (cx.bv g to) : EM _) with
+        | .ok cert => closing (.bv g cert)
+        | .error e => throw e
     | .linear =>
       match proveLinear? g with
       | some cert => closing (.linear g cert)

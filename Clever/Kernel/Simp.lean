@@ -86,9 +86,80 @@ def litT (v : BitVec w) : Tm (.bv w) := .lit w v.toNat
 
 /-! ### The rules of each operator -/
 
+private def xorCancelL (a b : Tm (.bv w)) : Option (Tm (.bv w)) :=
+  match a with
+  | .bin op x y =>
+    match op with
+    | .xor =>
+      if decide (y = b) && y.total then some x
+      else if decide (x = b) && x.total then some y
+      else none
+    | _ => none
+  | _ => none
+
+private def xorCancelR (a b : Tm (.bv w)) : Option (Tm (.bv w)) :=
+  match b with
+  | .bin op y z =>
+    match op with
+    | .xor =>
+      if decide (a = y) && a.total then some z
+      else if decide (a = z) && a.total then some y
+      else none
+    | _ => none
+  | _ => none
+
+private theorem den_xorCancelL (A : Env) (a b r : Tm (.bv w)) (h : xorCancelL a b = some r) :
+    den A r = den A (.bin .xor a b) := by
+  cases a with
+  | bin op x y =>
+    cases op <;> simp only [xorCancelL] at h
+    · cases h
+    · cases h
+    · by_cases h1 : (decide (y = b) && y.total) = true
+      · simp only [h1, ↓reduceIte, Option.some.injEq] at h; subst h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h1; obtain ⟨rfl, ht⟩ := h1
+        simp only [den, den_total A y ht, Option.bind_some, BOp.eval]
+        cases den A x with | none => rfl | some vx => simp [BitVec.xor_assoc]
+      · simp only [h1, ↓reduceIte, Bool.false_eq_true] at h
+        by_cases h2 : (decide (x = b) && x.total) = true
+        · simp only [h2, ↓reduceIte, Option.some.injEq] at h; subst h
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at h2; obtain ⟨rfl, ht⟩ := h2
+          simp only [den, den_total A x ht, Option.bind_some, BOp.eval]
+          cases den A y with | none => rfl | some vy => simp [BitVec.xor_comm (val A x) vy, BitVec.xor_assoc]
+        · simp [h2] at h
+    all_goals cases h
+  | _ => simp [xorCancelL] at h
+
+private theorem den_xorCancelR (A : Env) (a b r : Tm (.bv w)) (h : xorCancelR a b = some r) :
+    den A r = den A (.bin .xor a b) := by
+  cases b with
+  | bin op y z =>
+    cases op <;> simp only [xorCancelR] at h
+    · cases h
+    · cases h
+    · by_cases h1 : (decide (a = y) && a.total) = true
+      · simp only [h1, ↓reduceIte, Option.some.injEq] at h; subst h
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at h1; obtain ⟨rfl, ht⟩ := h1
+        simp only [den, den_total A a ht, Option.bind_some, BOp.eval]
+        cases den A z with | none => rfl | some vz => simp [← BitVec.xor_assoc]
+      · simp only [h1, ↓reduceIte, Bool.false_eq_true] at h
+        by_cases h2 : (decide (a = z) && a.total) = true
+        · simp only [h2, ↓reduceIte, Option.some.injEq] at h; subst h
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at h2; obtain ⟨rfl, ht⟩ := h2
+          simp only [den, den_total A a ht, Option.bind_some, BOp.eval]
+          cases den A y with | none => rfl | some vy => simp [BitVec.xor_comm vy (val A a), ← BitVec.xor_assoc]
+        · simp [h2] at h
+    all_goals cases h
+  | _ => simp [xorCancelR] at h
+
 def simpXor (a b : Tm (.bv w)) : Tm (.bv w) :=
   if isLitV b 0 then a else if isLitV a 0 then b
-  else if decide (a = b) && a.total then litT 0 else .bin .xor a b
+  else if decide (a = b) && a.total then litT 0
+  else match xorCancelL a b with
+  | some r => r
+  | none => match xorCancelR a b with
+    | some r => r
+    | none => .bin .xor a b
 
 theorem den_simpXor (A : Env) (a b : Tm (.bv w)) : den A (simpXor a b) = den A (.bin .xor a b) := by
   unfold simpXor
@@ -103,6 +174,12 @@ theorem den_simpXor (A : Env) (a b : Tm (.bv w)) : den A (simpXor a b) = den A (
     obtain ⟨he, ht⟩ := h3; subst he
     rw [den_selfz A .xor 0 (by simp [BOp.eval]) ht]; rfl
   simp only [h3, ↓reduceIte, Bool.false_eq_true]
+  cases hL : xorCancelL a b with
+  | some r => exact den_xorCancelL A a b r hL
+  | none =>
+    cases hR : xorCancelR a b with
+    | some r => exact den_xorCancelR A a b r hR
+    | none => rfl
 
 def simpAnd (a b : Tm (.bv w)) : Tm (.bv w) :=
   if isLitV b 0 && a.total then litT 0 else if isLitV a 0 && b.total then litT 0
