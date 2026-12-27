@@ -150,7 +150,7 @@ clever test F.clvr [--law NAME] [--n 1000] [--seed S] [--json]
 clever laws F.clvr (--explain | --vacuity | --cex) [-n N] [--seed S]
 clever spec-mutate F.clvr [--fn NAME] [--max 200] [--n 300]
 clever mutate F.clvr [--fn NAME] [--max N] [--timeout 60] [--all] [--json] [-o FILE] [--cache DIR]
-clever gate F.clvr [-o receipt.json] [--json] [--allow CHECK,..] [--declassify FILE] [--write-declassify]
+clever gate F.clvr [-o receipt.json] [--json] [--allow CHECK,..] [--declassify FILE] [--write-declassify] [--caps FILE] [--write-caps]
 clever equiv F.clvr f g [--n 10000] [--timeout 60]
 clever sim F.clvr --entry f [--seeds 1000] [--from S] [--expect V] [args...]
 ```

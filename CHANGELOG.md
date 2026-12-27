@@ -22,6 +22,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`clever prove --strict`** exits 4 unless every law in scope is proven, and lists the others. Without it an unproven law still leaves the exit code 0.
 - **`clever prove` shows a small counterexample** of a law the SAT solver refutes: `false at vw = 383`, `traps at x = 0`. The manifest has it as `"witness": {"vw": 383}` with `"witness_kind"` (`"false"` or `"trap"`); manifests without these fields stay valid.
 
+### Added
+
+- **Custom capabilities are audited.** `clever check --effects` shows the `cap class`es of a program that a function uses, itself or through what it calls (`{abort, cap:DestructiveCap}`), and `clever trust` lists those functions. `clever gate` has a new check, `caps`: a program that uses a custom capability **fails** until `tests/caps.expect` lists the functions that do (`--write-caps` after a review, `--caps FILE` for another file), and fails again when that list changes. The receipt has a `caps` field. Programs without a `cap class` of their own are not affected.
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
