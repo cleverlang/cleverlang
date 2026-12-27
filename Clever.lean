@@ -106,6 +106,7 @@ import Clever.Proof.Tactic.Nlinarith
 import Clever.Kernel.FromCore
 import Clever.Kernel.CoreSem
 import Clever.Kernel.FromCoreSound
+import Clever.Kernel.WordLaw
 import Clever.Kernel.Rec.CoreTy
 import Clever.Kernel.Rec.CoreSem
 import Clever.Kernel.Rec.FromCoreSound

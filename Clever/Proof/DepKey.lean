@@ -525,6 +525,9 @@ def CoreIndex.closure (ix : CoreIndex) (roots : List String) (memo : Chunks) :
               unless inSet.contains j do todo := j :: todo
       if let .data d := ix.defs[i]! then
         datas := ((d.name.splitOn "<").headD d.name) :: datas
+        -- a law over a value class is proven under its invariant (`Kernel.claimOf`)
+        for j in ix.byName.getD (d.name ++ "$$ok") [] do
+          unless inSet.contains j do todo := j :: todo
     -- an expression of a script may use an operator, method or index of a type of the closure
     if haveScript then
       for d in datas do

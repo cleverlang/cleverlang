@@ -725,11 +725,11 @@ derived instances, which have no proof text) went to the data kernel, whose tran
 tested. `core` has no branch hints (`Core.Hints.erase`). -/
 def wordTranslated (core : Core.Program) (n : String) : Bool :=
   match core.findLaw? n with
-  | some l => l.proof.isSome && (Kernel.FromCore.law core l).isOk
+  | some l => l.proof.isSome && (Kernel.wordLaw core l).isOk
   | none =>
     match n.splitOn ".ensures." with
     | [f, k] => match k.toNat? with
-      | some k => (Kernel.FromCore.ensuresLaw core f k).isOk
+      | some k => (Kernel.wordEnsures core f k).isOk
       | none => false
     | _ => false
 

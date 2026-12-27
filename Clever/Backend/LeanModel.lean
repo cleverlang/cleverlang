@@ -6,7 +6,7 @@ import Clever.Core.Recursion
 import Clever.Core.ParOutline
 import Clever.Core.MapGen
 import Clever.Backend.LeanKeywords
-import Clever.Kernel.Script
+import Clever.Kernel.WordLaw
 
 /-!
 # Clever.Backend.LeanModel — typed Core → Lean 4 model
@@ -2171,13 +2171,14 @@ def LawPart.theorem (l : LawPart) : String :=
 
 /-- Emit one law: statement, proof and `.check`. -/
 def emitLaw (env : Env) (l : Law) : Except String LawPart := do
-  let s := sumExpr {} l.claim
+  let claim := Kernel.claimOf env.prog l
+  let s := sumExpr {} claim
   let lname := env.gname l.name
   let outer := env
   let env := env.scoped lname (helper := true)
   let locals := localNames env (l.params.map (·.name) ++ s.binders)
   let fc : FCtx := { env, locals, assigned := s.assigned, mutParams := [], retTy := .bool }
-  let (ce, _) ← (compileExpr fc l.claim).run 0
+  let (ce, _) ← (compileExpr fc claim).run 0
   let traps := s.traps || s.calls.any fun c => (env.sig? c).map (·.mayTrap) |>.getD true
   let bs := binderStr env locals l.params
   let bs := if bs.isEmpty then "" else " " ++ bs
@@ -2208,7 +2209,7 @@ def emitLaw (env : Env) (l : Law) : Except String LawPart := do
   let check := s!"/-- Evaluate the claim of law `{l.name}` (`false` if it traps). -/\n" ++
     s!"def {lname}.check{bs} : Bool :=\n{checkBody}\n"
   return { name := l.name, lean := lname, kind := "law", stmt := stmtDef, proof, unproved,
-           extra := check, kernel, unfold := reachNames outer [l.claim],
+           extra := check, kernel, unfold := reachNames outer [claim],
            params := l.params.map fun q => (locals.lookup q.name).getD (quoteIdent q.name) }
 
 /-- Lean name of the theorem for the `k`-th `ensures` clause of `f` (the law
@@ -2232,7 +2233,8 @@ def emitEnsures (env : Env) (f : Func) (k : Nat) (e : Ensures) : Except String L
   let some sig := env.sig? f.name | throw s!"LeanModel: internal error ({f.name})"
   let outer := env
   let env := env.scoped sig.lname (helper := true)
-  let s := sumExpr {} e.claim
+  let shown := Kernel.ensuresClaimOf env.prog f k e
+  let s := sumExpr {} shown
   let comps := resultTys f.ret f.params
   let n := comps.length
   let base := if f.ret.isUnit then 0 else 1
@@ -2257,7 +2259,7 @@ def emitEnsures (env : Env) (f : Func) (k : Nat) (e : Ensures) : Except String L
       | _ => [("result", resTerm)]) ++
     names.filter (fun (x, _) => s.binders.contains x)
   let fc : FCtx := { env, locals, assigned := s.assigned, mutParams := [], retTy := .bool }
-  let (ce, _) ← (compileExpr fc e.claim).run 0
+  let (ce, _) ← (compileExpr fc shown).run 0
   let traps := s.traps || s.calls.any fun c => (env.sig? c).map (·.mayTrap) |>.getD true
   let body (ind : String) := renderBody ind (ce.lines ++ [.line s!"pure {ce.term}"])
   let claim :=
@@ -2283,7 +2285,7 @@ def emitEnsures (env : Env) (f : Func) (k : Nat) (e : Ensures) : Except String L
   return { name := ensuresName f.name k, lean, kind := "ensures", function := some f.name,
            index := k, stmt := stmtDef, proof, unproved, kernel := proofIsKernel e.proof,
            binders := bs, resName := binder "_r", resTy, claim,
-           unfold := reachNames outer [e.claim] [f.name],
+           unfold := reachNames outer [shown] [f.name],
            params := f.params.map (binder ·.name) ++ (if sig.mayTrap then [binder "_r"] else []) }
 
 /-- Lean names of the satisfiable contract of extern `f` (SPEC-v3 §4.7). -/
