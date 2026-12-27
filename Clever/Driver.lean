@@ -1646,10 +1646,11 @@ WebGPU WGSL 1.0 (32-bit limbs). -/
 def compileWGSLParts (src : String) (optimize : Bool := true)
     (proven : List (String × Nat × String) := []) (reflect := false) : Except String (String × String) := do
   let core ← frontend src (gpu := .wgsl)
-  if core.shaders.usesIntrinsic "atomicAdd" then throw "WebGPU WGSL needs atomic<u32> storage, which atomicAdd does not declare; use spirv or metal --msl"
+  if core.shaders.funcs.any fun f => f.stage == .vertex && !f.atomics.isEmpty then
+    throw "WebGPU WGSL does not support atomicAdd in a vertex shader; use spirv or metal --msl"
   if core.shaders.usesRayQuery then throw "WebGPU WGSL does not support hardware ray queries; use spirv or metal --msl"
-  if core.shaders.funcs.any (·.params.any (·.ty matches .runtimeArray _)) then
-    throw "WebGPU WGSL does not support `Array<T>` bindings or bindless texture tables; use spirv or metal --msl"
+  if core.shaders.funcs.any (·.params.any (·.ty matches .runtimeArray (.texture _))) then
+    throw "WebGPU WGSL does not support bindless texture tables; use spirv or metal --msl"
   let source := Gpu.emit .wgsl core.shaders
   let ks := Backend.WGSL.nameKernels (← buildWGSL core optimize proven) (!source.isEmpty)
   let legacy ← if ks.isEmpty && core.shaders.funcs.any (·.stage != .helper) then pure ""

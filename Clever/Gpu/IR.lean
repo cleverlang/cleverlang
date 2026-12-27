@@ -97,6 +97,9 @@ structure Func where
   /-- Builtins and helpers called, used for stage restrictions and dependency order. -/
   intrinsics : List String
   callees : List String
+  /-- Bindings and `@shared` arrays that `atomicAdd` writes. WGSL declares their elements
+  `atomic<u32>`, so it reads and writes them only through atomic builtins. -/
+  atomics : List String := []
   deriving Repr, BEq, Inhabited
 
 structure Module where

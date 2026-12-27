@@ -26,6 +26,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Custom capabilities are audited.** `clever check --effects` shows the `cap class`es of a program that a function uses, itself or through what it calls (`{abort, cap:DestructiveCap}`), and `clever trust` lists those functions. `clever gate` has a new check, `caps`: a program that uses a custom capability **fails** until `tests/caps.expect` lists the functions that do (`--write-caps` after a review, `--caps FILE` for another file), and fails again when that list changes. The receipt has a `caps` field. Programs without a `cap class` of their own are not affected.
 
+### Added
+
+- **`clever wgsl` compiles `atomicAdd`:** the storage and `@shared` arrays it writes are declared `array<atomic<u32>>`, and their other reads and writes use `atomicLoad` and `atomicStore`. All other arrays stay plain. `Array<T>` buffers of host-chosen length compile to WGSL too; texture tables, and `atomicAdd` in a vertex shader, are refused.
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
