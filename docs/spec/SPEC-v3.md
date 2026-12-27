@@ -2703,7 +2703,12 @@ infers the set bottom-up over the call graph (SCCs together): `abort` if any tra
 remains in its Core or a callee has `abort`; `partial`/`suspend` from the declaration and
 callees. The declared form bounds the inferred one (`fun` excludes `partial`, `suspend`).
 Function types write `partial`/`suspend` explicitly; `abort` is always allowed in a
-function type. `clever check --effects F.clvr` prints every function's set.
+function type. `clever check --effects F.clvr` prints every function's set, followed by the
+custom capabilities it uses (`{abort, cap:Eraser}`): those of a `cap class` that is not a
+standard one, in name order. A function uses `C` when it takes or returns a `C` (also inside
+another type), calls a member of `C`, or calls a function that uses `C`. They are not effects:
+no rule of this section reads them. `Core.Caps.run` records them (`Program.capUses`) before
+the models take the capabilities' place.
 
 `@noabort` on a declaration is an obligation: after the v2 `checks` engine has run with the
 proof manifest, the function and everything it calls must have **no remaining trap site**
@@ -4751,7 +4756,7 @@ dispatcher 10^8 calls deep at `-O0`, the `#error`, `--trap=return`, the laws;
 ### 6.14 The gate: `clever gate` (stream `gate`)
 
 `clever gate F.clvr [-o receipt.json] [--json] [--declassify FILE] [--write-declassify]
-[--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]` runs the checks below on one
+[--caps FILE] [--write-caps] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]` runs the checks below on one
 build of `F` and writes a **trust receipt** (`Clever/Cli/Gate.lean`; docs/guides/GATE.md). The
 build is that of `clever c` / `clever wasm` with the proofs of this run (the gate proves
 within the run; it takes no `--use-proofs` and rejects the flag); the optimizer options are
@@ -4768,6 +4773,7 @@ the defaults and the translation validator is on.
 | `wasm-unreachable` | `unreachable` instructions not known to be dead: in a function reachable from the exports, the start function, the element segments or the globals, and not after an unconditional branch (`Trust.WasmScan`, a reader of Wasm 2.0 and tail calls that stops at any other instruction) |
 | `unsafe`, `sorry`, `axiom` | tokens of the sources, proof texts read as Lean (`sorryAx` and `admit` count as `sorry`); files of other packages where the program uses the declaration |
 | `declassify` | lines of the inventory `FILE FUNCTION COUNT` that differ from the expectation file |
+| `caps` | lines of the inventory `FILE FUNCTION CAP,CAP` of the functions that use a custom capability (§4.3) that differ from the expectation file (`caps.expect`) |
 
 A check is `pass`, `fail`, `not-applicable` or `not-run`. `fail` and `not-run` refuse the program
 unless `--allow` names the check, which the receipt records (`relaxed`, verdict
@@ -4780,7 +4786,7 @@ The receipt (`clever-trust-receipt/1`) is JSON with a fixed key order: `schema`,
 (`built` and the SHA-256 of the generated C text; the gate does not compile it, so no C
 compiler is recorded) and `wasm` (`built`, SHA-256 and, on the clang route, the route and
 clang's version line), `checks` (id, status, relaxed, count, summary,
-places), `laws` (status, axioms, message), `declassify`, `not_checked`. It is deterministic;
+places), `laws` (status, axioms, message), `declassify`, `caps`, `not_checked`. It is deterministic;
 `--stamp` adds the time and paths. Lean verdicts are asked of Lean again unless `--cache` is
 given, and the receipt says which.
 
