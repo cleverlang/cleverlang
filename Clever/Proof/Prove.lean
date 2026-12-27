@@ -6,6 +6,7 @@ import Clever.Flow.NoAbort
 import Clever.Kernel.FromCore
 import Clever.Kernel.Script
 import Clever.Proof.Tactic.BV
+import Clever.Proof.Tactic.Shrink
 import Clever.Proof.Tactic.Script
 import Clever.Proof.Tactic.Rec
 import Clever.Proof.Tactic.RecFile
@@ -773,12 +774,9 @@ def wordVars : {t : Kernel.Ty} → Kernel.Tm t → Nat
   | _, .not a | _, .cast _ a | _, .extract _ _ a | _, .bnot a => wordVars a
   | _, .ite c a b => max (wordVars c) (max (wordVars a) (wordVars b))
 
-/-- An assignment under which the claim is false or traps, among a few fixed and pseudo-random
-ones (edge values, small numbers): then the solver cannot refute its negation, and is not
-asked. Only ever skips a solver call that would fail. -/
-def quickFalse (t : Kernel.Tm .bool) : Bool := Id.run do
-  let n := wordVars t
-  if h : n = 0 then return Kernel.den (Lean.RArray.leaf ⟨(0 : BitVec 1)⟩) t != some true else
+/-- The first of a few fixed and pseudo-random assignments of `n` variables (edge values, small
+numbers; 128 bits each) that `bad` accepts. -/
+def quickSearch (n : Nat) (bad : Array Nat → Bool) : Option (Array Nat) := Id.run do
   let mut seed : Nat := 0x9e3779b97f4a7c15
   for k in [0:28] do
     let vals : Array Nat := (Array.range n).map fun j =>
@@ -789,9 +787,43 @@ def quickFalse (t : Kernel.Tm .bool) : Bool := Id.run do
         let h := (seed * (j + 1) * 0x5851f42d4c957f2d + k * 0x14057b7ef767814f) % (2 ^ 128)
         if k % 3 == 0 then h % 8 else if k % 3 == 1 then h % 300 else h
     seed := (seed * 6364136223846793005 + 1442695040888963407) % (2 ^ 64)
+    if bad vals then return some vals
+  return none
+
+/-- Is the claim false or trapping under one of the assignments of `quickSearch`? Then the solver
+cannot refute its negation, and is not asked. Only ever skips a solver call that would fail. -/
+def quickFalse (t : Kernel.Tm .bool) : Bool :=
+  let n := wordVars t
+  if h : n = 0 then Kernel.den (Lean.RArray.leaf ⟨(0 : BitVec 1)⟩) t != some true else
+  (quickSearch n fun vals =>
     let A : Kernel.Env := Lean.RArray.ofFn (n := n) (fun j => ⟨(BitVec.ofNat 128 (vals[j.val]!))⟩) (by omega)
-    if Kernel.den A t != some true then return true
-  return false
+    Kernel.den A t != some true).isSome
+
+/-- Seconds the solver may look for a refuted law's inputs, and milliseconds to shrink them. -/
+def witnessTimeout : Nat := 5
+def witnessShrinkMs : Nat := 1000
+
+/-- Small inputs at which the law itself is false or traps, for a law whose proof met a refuted
+claim. That claim may be a subgoal of a script, so the law's own claim is searched; `none`:
+nothing found in the time. The inputs are checked by evaluation (`Tactic.isCex`), and are the
+least ones, input by input, when the shrinking ends in its time. Must not run inside
+`Tactic.withGates`. -/
+def findWitness (kl : Kernel.FromCore.KLaw) : IO (Option Witness) := do
+  let widths := kl.params.map fun (_, t) => match t with | .bool => 1 | .bv w => w
+  let typed (vals : Array Nat) : List ((w : Nat) × BitVec w) :=
+    widths.zipIdx.map fun (w, i) => ⟨w, BitVec.ofNat w (vals[i]!)⟩
+  Tactic.withGates ((Tactic.goalGates? kl.claim).getD 0) do
+    let start? ← match quickSearch widths.length fun vals => Tactic.isCex kl.claim (typed vals) with
+      | some vals => pure (some (typed vals))
+      | none => match ← Tactic.searchCex kl.claim widths witnessTimeout (certify := false) with
+        | .found vals => pure (some vals)
+        | _ => pure none
+    let some start := start? | return none
+    let vals := (← Tactic.shrink kl.claim start witnessShrinkMs).vals
+    return some {
+      traps := Kernel.den (Tactic.envOf vals) kl.claim == none
+      inputs := (kl.params.zip vals).map fun ((n, t), ⟨w, x⟩) =>
+        (n, match t with | .bool => .bool (x.toNat == 1) | .bv _ => .word w x.toNat) }
 
 /-- A law without a proof that Clever's kernel tries by itself: a derived instance's
 (`Eq.reflexive<E>`; not `Eq.lawful<E>`, which only the Lean model states). -/
@@ -823,8 +855,9 @@ def eachParallel {α β : Type} (jobs : Nat) (xs : Array α) (act : α → IO β
   for w in ws do IO.ofExcept (← IO.wait w)
   return (← out.get).map (·.getD (.error (IO.userError "internal error: a law was not decided")))
 
-/-- What the word kernel said of a law: a refusal, or the solver's times and the kernel's. -/
-abbrev WordVerdict := Except String (String × Nat)
+/-- What the word kernel said of a law: a refusal (with a counterexample, if one was found), or
+the solver's times and the kernel's. -/
+abbrev WordVerdict := Except (String × Option Witness) (String × Nat)
 
 /-- Laws and `ensures` clauses whose `proof by` text is a Clever proof (SPEC-v3 §9.3): the
 Lean model states them as kernel axioms, and here Clever's kernel checks them, in an order
@@ -851,11 +884,14 @@ answer could be another one in another run (a solver that timed out or could not
 The expressions scripts name are elaborated in `src` with helper laws appended; `elab_` is how
 such a text becomes a program. It must give the program `core` was elaborated from: `clever
 mutate`, whose programs are changed after parsing, passes a front end that makes the same
-change (with the plain one the proofs would be checked against the unchanged program). -/
+change (with the plain one the proofs would be checked against the unchanged program).
+
+`witnesses`: look for the inputs that refute a law over words when the solver refuted a claim of
+its proof (`findWitness`), which takes time per such law. -/
 def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     (cache : Cache) (known : Std.HashMap String Entry := {})
-    (elab_ : String → Except String Core.Program := (Driver.frontend ·)) (inScope : Bool := false) :
-    IO (List Entry × Bool) := do
+    (elab_ : String → Except String Core.Program := (Driver.frontend ·)) (inScope : Bool := false)
+    (witnesses : Bool := false) : IO (List Entry × Bool) := do
   -- a branch hint means its argument (SPEC-v3 §6.13); the translations see programs without
   let core := Core.Hints.erase core
   -- the scripts
@@ -1174,7 +1210,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let fresh ← IO.mkRef ([] : List (String × ByteArray))
     let runBVBin (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String ByteArray) := do
       if quickFalse claim then
-        return .error "false: the SAT solver found inputs for which the claim is false or traps"
+        return .error Tactic.satMessage
       let i ← bvCount.modifyGet fun i => (i, i + 1)
       let nodes := claim.sizeUpTo Kernel.FromCore.maxSize
       let h := Tactic.claimHash claim
@@ -1226,8 +1262,12 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
         -- and the solver runs for those the kernel refuses
         if ← unchecked.get then do optimist.set false; attempt else pure r
     match r with
-    | .error m => return .error m
-    | .ok (.error m, _) => return .error s!"the kernel rejected the proof: {m}"
+    | .error m =>
+      if witnesses && (m.splitOn Tactic.satMessage).length > 1 then
+        -- (a solver that cannot run costs the witness, not the run: `quickFalse` needs none)
+        if let some w ← try findWitness kl catch _ => pure none then return .error (w.text, some w)
+      return .error (m, none)
+    | .ok (.error m, _) => return .error (s!"the kernel rejected the proof: {m}", none)
     | .ok (.ok (), checkMs) =>
       for (h, c) in ← fresh.get do cache.putBytes h ".lrat" c
       return .ok (← times.get, checkMs)
@@ -1368,7 +1408,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let mut label? : Option String := none
     if let some i := wordAt[n]? then
       match ← wordVerdict i with
-      | .error m => out := out.insert n (fail m)
+      | .error (m, w?) => out := out.insert n { fail m with witness := w? }
       | .ok (times, checkMs) =>
         if showTimes then IO.eprintln s!"kernel: {n}:{times} proof checked in {checkMs} ms"
         label? := some (match ts with
@@ -1486,11 +1526,11 @@ too when their key (`DepKey`) is there, from either directory: to look at, never
 `scope` (`targetScope`, `clever prove` without `--all-deps`): the laws to decide, with those
 `decidedLaws` adds; the others have no entry. A law of the scope that then rests on a verdict
 the run did not decide (a kernel axiom its Lean proof uses without naming it) makes the run
-start again with every law. -/
+start again with every law. `witnesses`: `kernelEntries`. -/
 partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremental : Bool := false)
     (noabort : Bool := true)
     (elab_ : String → Except String Core.Program := (Driver.frontend ·))
-    (scope : Option (String → Bool) := none) : IO Verdicts := do
+    (scope : Option (String → Bool) := none) (witnesses : Bool := false) : IO Verdicts := do
   let trace := (← IO.getEnv "CLEVER_PROVE_STATS").isSome
   let t0 ← IO.monoMsNow
   let (ver, leanEntries, ranLean, parts, ks, cachedLean) ←
@@ -1548,7 +1588,7 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
       if let some v ← cache.get? "kernel-run" key true then
         known := v.entries.foldl (fun m e => m.insert e.name e) known
   let t2 ← IO.monoMsNow
-  let (entries, unsure) ← kernelEntries src proofCore leanEntries cache known (fun s => (elab_ s).map synth) scope.isSome
+  let (entries, unsure) ← kernelEntries src proofCore leanEntries cache known (fun s => (elab_ s).map synth) scope.isSome witnesses
   let entries := kernelDeps core parts entries
   let has (hay needle : String) : Bool := (hay.splitOn needle).length > 1
   let absent := (parts.laws.map (·.name)).filter fun n => !entries.any (·.name == n)
@@ -1556,12 +1596,12 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
       (has e.message "which the Clever kernel did not prove" ||
         has e.message "depends on unproven or failed law") && absent.any (has e.message ·)) then
     if trace then IO.eprintln "prove: a law of the scope rests on one outside it; every law again"
-    return ← prove cache src core incremental noabort elab_ none
+    return ← prove cache src core incremental noabort elab_ none witnesses
   -- Factoring a loop for a candidate changes its proof search, even if the candidate
   -- fails. Give affected laws their usual proof search as well.
   let (entries, unsure) ←
     if !inferred.isEmpty && entries.any (fun e => e.status == "failed" && !inferred.contains e.name) then
-      let (ordinary, retryUnsure) ← kernelEntries src core leanEntries cache (elab_ := elab_) (inScope := scope.isSome)
+      let (ordinary, retryUnsure) ← kernelEntries src core leanEntries cache (elab_ := elab_) (inScope := scope.isSome) (witnesses := witnesses)
       let ordinary := kernelDeps core parts ordinary
       pure ((entries.map fun e =>
         if e.status != "failed" then e else (ordinary.find? (·.name == e.name)).getD e), unsure || retryUnsure)
@@ -1578,7 +1618,8 @@ partial def prove (cache : Cache) (src : String) (core : Core.Program) (incremen
         if e.status == kernelStatus || (e.status == "unproven" && !unsure) then
           if let some key := keyOf[e.name]? then cache.put "kernel" key { entries := [e] }
     if !unsure && wholeKey != "" && cachedKernel.length < targets.length &&
-        !(mine.any fun e => ["timed out", "SAT solver"].any fun t => (e.message.splitOn t).length > 1) then
+        -- (a witness depends on the time its search had, and a cache entry does not hold it)
+        !(mine.any fun e => e.witness.isSome || ["timed out", "SAT solver"].any fun t => (e.message.splitOn t).length > 1) then
       cache.put "kernel-run" wholeKey { entries := mine }
   -- Only source invariants are manifest entries. A successful candidate can supply a
   -- fact to this run's no-abort analysis, with the same requirements as a source invariant.
@@ -1658,15 +1699,20 @@ def cmdProveDir (dir : System.FilePath) (one : String → IO UInt32) : IO UInt32
   if n == 0 then IO.println s!"no source file of {dir} states a law"
   return code
 
-/-- `clever prove F.clv [-o M] [--cache DIR] [--verify M] [--incremental] [--all-deps]`. Exit 0
+/-- Is this status a proof that rests on nothing but the kernels? Not `proven-native` (the Lean
+compiler is trusted) nor `proven (assuming ..)` (an extern's contract is). -/
+def isStrictlyProven (status : String) : Bool := status == "proven" || isKernelStatus status
+
+/-- `clever prove F.clv [-o M] [--cache DIR] [--verify M] [--incremental] [--all-deps] [--strict]`. Exit 0
 if no law failed, 4 if one did (and, with `--verify`, if the manifest differs from what Lean
 says). `after` runs on the verdicts (`--via lean`, `Clever/Proof/ViaLean.lean`); `false` makes
 the exit code 4. `--incremental` takes every verdict the cache has (marked `cached`), and writes
 no manifest. Without `allDeps` (`--all-deps`) only the laws of `F`'s package are decided
-(`targetScope`): not the prelude's and other packages' impl laws. -/
+(`targetScope`): not the prelude's and other packages' impl laws. With `strict` (`--strict`) a
+law that is not proven (`isStrictlyProven`) makes the exit code 4 too. -/
 def cmdProve (file : String) (out cache verifyAgainst : Option String)
     (after : Core.Program → List Entry → IO Bool := fun _ _ => pure true)
-    (incremental : Bool := false) (allDeps : Bool := false) : IO UInt32 := do
+    (incremental : Bool := false) (allDeps : Bool := false) (strict : Bool := false) : IO UInt32 := do
   let trace := (← IO.getEnv "CLEVER_PROVE_STATS").isSome
   let t0 ← IO.monoMsNow
   -- the compiler's fingerprint and Lean's version are computed while the front end runs
@@ -1678,7 +1724,7 @@ def cmdProve (file : String) (out cache verifyAgainst : Option String)
     | .error e => IO.eprintln (Driver.formatError file e); return 1
   let t1 ← IO.monoMsNow
   let scope ← if allDeps then pure none else pure (some (← targetScopeFor core src))
-  let v ← try prove cache src core incremental (scope := scope)
+  let v ← try prove cache src core incremental (scope := scope) (witnesses := true)
     catch e => IO.eprintln s!"clever prove: {e}"; return 1
   let entries := v.entries
   let ver := v.leanVersion
@@ -1697,6 +1743,9 @@ def cmdProve (file : String) (out cache verifyAgainst : Option String)
     for l in lines do IO.println (if v.cachedNoabort then l ++ " (cached)" else l)
     noabortOk := ok
   if trace then IO.eprintln s!"prove: front end {t1 - t0} ms, the rest {(← IO.monoMsNow) - t1} ms"
+  let openLaws := if strict then entries.filter (!isStrictlyProven ·.status) else []
+  unless openLaws.isEmpty do
+    IO.eprintln s!"clever prove --strict: {openLaws.length} of {entries.length} laws are not proven: {", ".intercalate (openLaws.map fun e => s!"{e.name} ({e.status})")}"
   match verifyAgainst with
   | some m =>
     let text ← IO.FS.readFile m
@@ -1715,7 +1764,7 @@ def cmdProve (file : String) (out cache verifyAgainst : Option String)
       let path := out.getD (Driver.stripSourceExt file ++ ".proofs.json")
       IO.FS.writeFile path (manifestText ver file entries (sourceHash src))
       IO.println s!"wrote {path}"
-  return (if entries.any (·.status == "failed") || !noabortOk || !afterOk then 4 else 0)
+  return (if entries.any (·.status == "failed") || !noabortOk || !afterOk || !openLaws.isEmpty then 4 else 0)
 
 /-- The `ensures` clauses (and, for the kernel's verdicts, the loop invariants) of `core` a
 manifest file says are proven for the source `src` (`Proof.accepted`). It believes the file: a

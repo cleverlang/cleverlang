@@ -186,6 +186,7 @@ recorded. [The guide](../guides/GATE.md) has the checks, the exit codes and the 
 clever prove F.clvr --incremental     # cached verdicts are marked `cached`; writes no manifest
 clever prove F.clvr                   # Clever's kernel checks every law; writes the manifest
 clever prove F.clvr --verify F.proofs.json   # no cache at all, Lean included
+clever prove F.clvr --strict          # for CI: exit 4 if any law is not proven, `unproven` ones included
 ```
 
 Only runs without `--incremental` write a manifest, and in them Clever's kernel checks every law again (from cached certificates and proof objects, so without the search). `CLEVER_PROVE_CACHE` names a directory shared by several checkouts; whoever can write it can make `--incremental` print a wrong verdict, but not license an assumption (SPEC-v1 §11.4).

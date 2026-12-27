@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`clever prove --strict`** exits 4 unless every law in scope is proven, and lists the others. Without it an unproven law still leaves the exit code 0.
+- **`clever prove` shows a small counterexample** of a law the SAT solver refutes: `false at vw = 383`, `traps at x = 0`. The manifest has it as `"witness": {"vw": 383}` with `"witness_kind"` (`"false"` or `"trap"`); manifests without these fields stay valid.
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
