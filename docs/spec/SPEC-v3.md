@@ -2827,6 +2827,16 @@ walker, Lower and the backends are right.
     port, ms)`, `recvTimeout(c, buf, ms)` (`netAgain` when the time passed; poll(2));
     `shutdown(c)` (the write half); `setNoDelay(c, on)`; `peerAddr(c, buf)` (`1.2.3.4:5`,
     `[::1]:5`).
+  - (unreleased) `Net.setKeepAlive(c, idle, interval, count)`: TCP keepalive, the times in
+    seconds; `idle` = 0 turns it off. `idle` and `interval` up to 32767 and `count` up to 127
+    (the limits of Linux) on every host, `fsFail` beyond them and for anything but a TCP
+    connection. `Net.connectUnix(fs, path)` and `Net.listenUnix(fs, path)`: Unix domain
+    sockets. The socket is a file, so naming one takes an `Fs` as well as the `Net`, and the
+    path keeps the rules of §4.13 (below the view, no symbolic link anywhere; `listenUnix`
+    needs a writable view and a free name). The handles are those of TCP: `accept`, `recv`,
+    `send`, `watch` and the async forms work on them, `port` is 0, `peerAddr` is `unix`,
+    `setNoDelay` and `setKeepAlive` fail. `close` leaves the file. The last component may have
+    80 bytes; the folders above it do not count, since the kernel is given an open directory.
   - `Args.env(name): Bytes?` over the pure externs `ioEnvLen` / `ioEnvByte` (read only,
     fixed for a run like the arguments). `Io.env(..)` as a method is not possible: a
     function taking an `Io` other than `main` is refused (§4.5 rule 1), so the String form is
@@ -2990,6 +3000,12 @@ walker, Lower and the backends are right.
    for every operation its program has no capability for, and succeeds without
    `--sandbox`; Seatbelt does not mediate `socket(AF_INET)` itself, only its use) and
    tests/sandbox/linux.sh (the same programs on Linux 7.2 in a container, `SANDBOX_LINUX=1`).
+   Unix domain sockets are files, so `Net` does not include them (macOS): a build whose
+   reachable code calls `Net.connectUnix` or `Net.listenUnix` counts as `Fs` and `Net` and may
+   bind and connect beneath the root only. Linux confines `bind` (it makes a file) but
+   Landlock has no rule for `connect`, which there only the runtime confines. An `@sandbox(..)`
+   (items 6, 7) grants none: both fail (Linux: `socket(AF_UNIX)` is `EPERM`). Tested:
+   tests/sandbox/unix.sh and linux.sh.
    Not covered: what the runtime opened before `main` (the standard descriptors); a custom
    `cap class` linked with `--caps=host` gets no kernel permission of its own, so its host
    code runs under the standard capabilities' profile; other platforms refuse to run.
@@ -3387,6 +3403,7 @@ an ordinary model.
   | `Out.isTty` (2026-12-10) | `term() == 0`: never | never | `isatty` | never |
   | `Out.error`, `In.error`, `Fs.takeError` (unreleased; §4.4, "I/O errors") | `ioOutError`, `ioInputError`, `answer` | errors of the interpreter's own descriptors; files never fail | `errno` | `errno` of the exception |
   | `Net.listenOn/connectTimeout/recvTimeout/shutdown/setNoDelay/peerAddr` | `answer`, `recv` | oracle | sockets, or the oracle (`CLEVER_NET`) | oracle only |
+  | `Net.setKeepAlive/connectUnix/listenUnix` (unreleased) | `answer` | oracle: a path that `Fs` would refuse is 0, no file is made | sockets, or the oracle | oracle only |
   | exit status of `main(io: Io): U8` | — | exit code | `return` of `main` | `process.exitCode` |
 
   **Determinism.** Under the oracles every new member is a function of the world: the

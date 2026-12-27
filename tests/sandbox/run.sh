@@ -21,6 +21,7 @@
 # an Fs root reached through a symlink (/tmp, $TMPDIR, a link of our own) works;
 # fail-closed (an Fs root that does not exist: exit 70 before main); --print-sandbox;
 # `clever build --sandbox` and `sandbox = true` in a [[bin]]; the trust report's row.
+# unix.sh: Unix domain sockets, below the Fs root only and only in a build that names one.
 # macOS only (the Seatbelt run); tests/sandbox/linux.sh runs the Linux code in a container.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -193,6 +194,7 @@ echo "ok   clever build: --sandbox and sandbox = true install the sandbox (sandb
 grep -q "kernel sandbox .*Fs, Out" "$OUT/trust.txt" \
   || { echo "FAIL clever trust --sandbox:"; grep -i sandbox "$OUT/trust.txt"; fail=1; }
 echo "ok   clever trust --sandbox: $(grep 'kernel sandbox' "$OUT/trust.txt" | sed 's/  */ /g' | cut -c1-110)..."
+tests/sandbox/unix.sh || fail=1
 if [[ "${SANDBOX_LINUX:-0}" == 1 ]]; then tests/sandbox/linux.sh 2> /dev/null || fail=1; fi
 [[ $fail == 0 ]] && echo "tests/sandbox: all checks passed"
 exit $fail

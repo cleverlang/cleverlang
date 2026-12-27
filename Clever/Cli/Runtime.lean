@@ -15,7 +15,7 @@ compiler was built with:
     cc -O3 -I$(RT) out.c $(RT)/clever_cuda.c -lcuda -lnvrtc -lm -lpthread
 
 Lake does not track `include_str`: after editing a runtime or `lib/std` file, edit this
-comment too (rev 86) so the binary is rebuilt with it.
+comment too (rev 92) so the binary is rebuilt with it.
 
 -/
 

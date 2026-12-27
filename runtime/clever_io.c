@@ -40,6 +40,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -363,12 +364,14 @@ static size_t clv_net_nhs;
  * bit  6 (0x40): CLV_FD_RING, see clever_uring.c
  * bit  7 (0x80): an epoll set was given it: `watch` tries MOD first, else ADD (a hint: the
  *                other one follows when it is wrong)
- * bit  8 (0x100): TCP_NODELAY is on and nothing has turned it off */
+ * bit  8 (0x100): TCP_NODELAY is on and nothing has turned it off
+ * bit  9 (0x200): a Unix domain socket (sockets.clvr tests it by value) */
 #define CLV_FD_KIND_MASK  0x0Fu
 #define CLV_FD_NONBLOCK   0x10u
 #define CLV_FD_CONNECTING 0x20u
 #define CLV_FD_WATCHED    0x80u
 #define CLV_FD_NODELAY    0x100u
+#define CLV_FD_UNIX       0x200u
 
 static _Atomic(clv_fd_chunk_t *) clv_net_chunks[CLV_FD_MAX_CHUNKS];
 
@@ -389,6 +392,11 @@ static inline uint16_t clv_net_fd_state(uint64_t h) {
 
 static inline int clv_net_fd_kind(uint64_t h) {
   return (int)(clv_net_fd_state(h) & CLV_FD_KIND_MASK);
+}
+
+/* The first state of a connection to listener `l`, which gives TCP ones TCP_NODELAY. */
+static uint16_t clv_net_accepted(uint64_t l) {
+  return 1u | (clv_net_fd_state(l) & CLV_FD_UNIX ? CLV_FD_UNIX : CLV_FD_NODELAY);
 }
 
 static uint8_t *sysabi_slot(uint64_t h) {
@@ -764,7 +772,7 @@ static uint64_t sysabi_accept(uint64_t l, bool want_nb) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   }
 #endif
-  uint16_t state = 1u | CLV_FD_NODELAY | (want_nb ? CLV_FD_NONBLOCK : 0u);
+  uint16_t state = clv_net_accepted(l) | (want_nb ? CLV_FD_NONBLOCK : 0u);
   if (!clv_net_track_fd(fd, state)) {
     close(fd);
     return 0;
@@ -898,6 +906,83 @@ static uint64_t sysabi_nodelay(uint64_t c, uint64_t on) {
   return setsockopt((int)(c - 1), IPPROTO_TCP, TCP_NODELAY, &v, sizeof v) == 0 ? 0 : CLV_FAIL;
 }
 
+static uint64_t sysabi_keepalive(uint64_t c, uint64_t idle, uint64_t interval, uint64_t count) {
+  int fd = (int)(c - 1), on = idle != 0;
+#ifdef __APPLE__
+  const int after = TCP_KEEPALIVE;
+#else
+  const int after = TCP_KEEPIDLE;
+#endif
+  int v[3] = {(int)idle, (int)interval, (int)count};
+  /* the times first: keepalive never runs with others than the ones asked for */
+  if (on && (setsockopt(fd, IPPROTO_TCP, after, &v[0], sizeof v[0]) != 0 ||
+             setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &v[1], sizeof v[1]) != 0 ||
+             setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &v[2], sizeof v[2]) != 0)) return CLV_FAIL;
+  return setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on) == 0 ? 0 : CLV_FAIL;
+}
+
+/* ---- Unix domain sockets ------------------------------------------------------------ */
+
+#ifdef __APPLE__
+/* the working directory of the calling thread alone; -1 gives it the process's again */
+extern int pthread_fchdir_np(int fd);
+#endif
+
+/* bind (`serve`) or connect of `fd` to the entry `leaf` of the open directory `dir`. No system
+ * here has bindat, and a socket address is a short path (about 100 bytes) that is resolved with
+ * symbolic links. So the kernel is never given the path the program named: only `leaf`, below
+ * a directory that is pinned already. */
+static int clv_unix_at(int fd, int dir, const char *leaf, bool serve) {
+  struct sockaddr_un a;
+  struct stat st;
+  int r = -1;
+  memset(&a, 0, sizeof a);
+  a.sun_family = AF_UNIX;
+#if defined(__linux__)
+  /* bind never follows a link at the end; connect goes through a descriptor of the socket */
+  int pin = serve ? -1 : openat(dir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  int n = serve ? snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/%s", dir, leaf)
+                : snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d", pin);
+  if (n > 0 && (size_t)n < sizeof a.sun_path && (serve || (pin >= 0 && fstat(pin, &st) == 0 && S_ISSOCK(st.st_mode)))) {
+    do r = serve ? bind(fd, (struct sockaddr *)&a, sizeof a) : connect(fd, (struct sockaddr *)&a, sizeof a);
+    while (r != 0 && errno == EINTR);
+  }
+  if (pin >= 0) close(pin);
+#elif defined(__APPLE__)
+  /* both calls follow a link at the end, bind even one to nothing: look first. Only another
+   * process that writes to this directory at the same moment could put a link there after. */
+  size_t n = strlen(leaf);
+  if (n >= sizeof a.sun_path) return -1;
+  memcpy(a.sun_path, leaf, n);
+  int found = fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW);
+  if (serve ? found == 0 || errno != ENOENT : found != 0 || !S_ISSOCK(st.st_mode)) return -1;
+  if (pthread_fchdir_np(dir) != 0) return -1;
+  do r = serve ? bind(fd, (struct sockaddr *)&a, sizeof a) : connect(fd, (struct sockaddr *)&a, sizeof a);
+  while (r != 0 && errno == EINTR);
+  if (pthread_fchdir_np(-1) != 0) abort(); /* later relative paths would mean something else */
+#else
+  (void)fd; (void)dir; (void)leaf; (void)serve; (void)st;
+#endif
+  return r;
+}
+
+static uint64_t sysabi_unix(uint8_t *fs, uint8_t *p, uint64_t n, bool serve) {
+  char lstack[256], *leaf = 0;
+  int own = 0;
+  int dir = clv_fs_resolve_parent(clv_io_ld(fs), p, n, lstack, sizeof lstack, &leaf, &own);
+  if (dir < 0) return 0;
+  int fd = clv_socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
+  bool ok = false;
+  if (fd >= 0 && clv_unix_at(fd, dir, leaf, serve) == 0) {
+    ok = (!serve || listen(fd, 4096) == 0) && clv_net_track_fd(fd, (serve ? 2u : 1u) | CLV_FD_UNIX);
+    if (!ok && serve) (void)unlinkat(dir, leaf, 0);
+  }
+  if (!ok && fd >= 0) close(fd);
+  if (leaf != lstack) free(leaf);
+  if (own) close(dir);
+  return ok ? (uint64_t)fd + 1 : 0;
+}
+
 static uint64_t clv_address(struct sockaddr_storage *addr, uint8_t *dst, uint64_t room) {
   char host[INET6_ADDRSTRLEN];
   if (addr->ss_family == AF_UNIX) return sysio_endpoint(dst, room, (uint8_t *)"unix", CLV_FAIL, false);
@@ -937,6 +1022,9 @@ static uint64_t sysabi_closeSocket(uint64_t h, bool udp) {
   clv_tasks_fd_closed((int)(h - 1));
 #endif
 #ifdef CLV_URING
+  /* The ACCEPT of a ring keeps a socket listening until the kernel cancels it, also when the
+   * poller is closed already: nobody may connect after this. */
+  if ((state & CLV_FD_KIND_MASK) == 2) shutdown((int)(h - 1), SHUT_RDWR);
   if ((state & CLV_FD_RING) && clv_ring_close(h)) return 0;
 #endif
   return close((int)(h - 1)) == 0 ? 0 : CLV_FAIL;
@@ -1108,7 +1196,7 @@ uint64_t clever_net_pair(uint8_t *net) {
     setsockopt(sv[i], SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
     setsockopt(sv[i], SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
   }
-  if (!clv_net_track_fd(sv[0], 1) || !clv_net_track_fd(sv[1], 1)) {
+  if (!clv_net_track_fd(sv[0], 1u | CLV_FD_UNIX) || !clv_net_track_fd(sv[1], 1u | CLV_FD_UNIX)) {
     (void)clv_fdtbl_clear(clv_net_chunks, (uint64_t)sv[0] + 1);
     (void)clv_fdtbl_clear(clv_net_chunks, (uint64_t)sv[1] + 1);
     close(sv[0]);

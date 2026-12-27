@@ -72,6 +72,9 @@ unsafe fun handleFd(h: U64, lo: U64, hi: U64): U64 {
 }
 unsafe fun dropFd(fd: U64, kind: U64): U64 {
   if (kind == 0 || kindOf(fd) != kind || !sysabi_cas(slot(fd), kind, 0, acqRel)) { return sysFail }
+  // The ACCEPT of a ring keeps a socket listening until the kernel cancels it, also when the
+  // poller is closed already: nobody may connect after this.
+  if (ringPoller && kind == 8) { hangUp(fd) }
   val r = closeFd(fd)
   if (r == 0) { return 0 }
   if (kind <= 4) { fileFault(r, false) }
@@ -377,6 +380,23 @@ unsafe partial fun clever_fs_read_link(fs: RawPtr, p: RawPtr, n: U64, dst: RawPt
   sysio_memcpy(dst, tls(8192), smaller(k, cap))
   k
 }
+// "/proc/self/fd/N" and its NUL at dst: its length. Linux only.
+unsafe partial fun selfFd(dst: RawPtr, fd: U64): U64 {
+  putWord(dst, 0, 0x65732f636f72702f)
+  putWord(dst, 8, 0x2f64662f666c)
+  var end = 14u64
+  var unit = 1000000000u64
+  while (unit != 0) {
+    val d = fd / unit
+    if (d != 0 || unit == 1) {
+      putByte(dst, end, 48u64 +% d % 10)
+      end = end +% 1
+    }
+    unit = unit / 10
+  }
+  putByte(dst, end, 0)
+  end
+}
 // The entry itself, never what a link names. Before Linux 6.6, and where a filter
 // does not know the call (EPERM), through a descriptor that pins the entry and
 // needs no permission to read it.
@@ -386,19 +406,7 @@ unsafe partial fun modeAt(fd: U64, name: RawPtr, perm: U64): U64 {
   val pin = openAt(fd, name, noFollow() | 0x200000)
   if (failed(pin)) { return pin }
   val self = tls(384)
-  putWord(self, 0, 0x65732f636f72702f)
-  putWord(self, 8, 0x2f64662f666c)
-  var end = 14u64
-  var unit = 1000000000u64
-  while (unit != 0) {
-    val d = pin / unit
-    if (d != 0 || unit == 1) {
-      putByte(self, end, 48u64 +% d % 10)
-      end = end +% 1
-    }
-    unit = unit / 10
-  }
-  putByte(self, end, 0)
+  selfFd(self, pin)
   val done = k3(nr(53, 268), cwd, addr(self), perm)
   closeFd(pin)
   done

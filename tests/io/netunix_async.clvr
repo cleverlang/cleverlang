@@ -1,0 +1,68 @@
+// Unix domain sockets in tasks (tests/io/netunix.sh): 64 clients connect, send their number and
+// read it back plus one, while one task accepts and spawns a task for each. The sum of what they
+// read is 1 + 2 + .. + 64 = 2080.
+suspend fun answer(net: Net, c: U64) {
+  var buf = Bytes.zeros(1)
+  if (net.recvAsync(c, buf) == 1u64) {
+    buf[0] = buf[0] +% 1u8
+    net.sendAllAsync(c, buf)
+  }
+  net.close(c)
+}
+
+suspend fun serve(net: Net, l: U64, total: U64) {
+  var cur = net
+  scope {
+    for (i in 0u64 until total) {
+      val c = cur.acceptAsync(l)
+      if (c == 0u64) { break }
+      val (mine, rest) = cur.split()
+      cur = rest
+      spawn {
+        answer(mine, c)
+      }
+    }
+  }
+  cur.close(l)
+}
+
+suspend fun ask(net: Net, fs: Fs, k: U64, sum: Channel<U64>) {
+  val c = net.connectUnix(fs, b"async.sock")
+  var buf = Bytes.zeros(1)
+  buf[0] = k.truncU8()
+  net.sendAllAsync(c, buf)
+  val n = net.recvAsync(c, buf)
+  net.close(c)
+  sum.send(if (n == 1u64) { buf[0].toU64() } else { 0u64 })
+}
+
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  val total = 64u64
+  var top = net
+  var files = fs
+  val l = top.listenUnix(files, b"async.sock")
+  if (l == 0u64) { return 1u8 }
+  val sums = Channel<U64>(total)
+  val (srv, cli) = top.split()
+  scope {
+    spawn {
+      serve(srv, l, total)
+    }
+    var cur = cli
+    for (k in 0u64 until total) {
+      val (mine, rest) = cur.split()
+      cur = rest
+      val (view, others) = files.split()
+      files = others
+      spawn {
+        ask(mine, view, k, sums)
+      }
+    }
+  }
+  var sum = 0u64
+  for (k in 0u64 until total) { sum = sum + sums.receive() }
+  files.remove(b"async.sock")
+  out.printU64(sum)
+  0u8
+}

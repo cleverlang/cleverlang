@@ -537,7 +537,7 @@ def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) :
   return ({ prog with decls := prog.decls ++ pre.decls }, toks ++ pt)
 
 /-- The text of `Clever/Prelude/io.clvr`: the standard capabilities and `Io` (SPEC-v3 §4.4).
-Lake does not track `include_str`: change this file when the prelude changes (rev 33). -/
+Lake does not track `include_str`: change this file when the prelude changes (rev 34). -/
 def ioPrelude : String := include_str "Prelude/io.clvr"
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
@@ -2261,7 +2261,7 @@ def systemC (platform : Core.Platform) (standalone := false) : Except String Str
   return (if standalone then "\n".intercalate Backend.C.runtimePrelude else "") ++ c
 
 /-- Native syscall adapters. Keep in sync with clever_io.c, clever_sys.c, clever_uring.c and
-clever_addon.c (include_str revision 47). -/
+clever_addon.c (include_str revision 50). -/
 def ioRuntimeC (platform : Core.Platform) (addon := false) : Except String String := do
   let host := include_str "../runtime/clever_io.c"
   let sys := include_str "../runtime/clever_sys.c"
