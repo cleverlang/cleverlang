@@ -1,0 +1,169 @@
+package natwasm
+import nat.*
+
+// Values are indexed by function-local instruction number. Cross-block values,
+// phis and result projections are pinned. Within a block each slot is returned
+// to a typed free list at the last use, before assigning the consumer's result.
+data WLoc(
+  val np: U64, val types: Bytes, val slot: Buf<U64>, val stack: Bytes,
+  val edge: Buf<U64>, val src: Buf<U64>, val dst: Buf<U64>, val next: Buf<U64>,
+  val saved: Buf<U64>, val proj: Buf<U32>, val link: Buf<U32>
+)
+
+partial fun WLoc.fresh(&mut this, t: U8): U64 {
+  val id = this.np + this.types.len
+  this.types.push(wt(t))
+  id
+}
+
+partial fun WLoc.get(&this, m: &M, o: &mut Buf<U8>, v: U32) {
+  val k = m.li(v.toU64())
+  if (this.stack[k] == 0u8) { widx(o, 32u8, this.slot[k]) }
+}
+
+partial fun wFirst(m: &M, i: U64): Bool {
+  val op = m.iOp[i]
+  if (op == O_RET || op == O_TRAPIF || op == O_CBR || op == O_COPY) { return true }
+  if (isVecTy(m.iTy[i]) || isVecTy(m.iTy[m.iA[i].toU64()])) { return false }
+  if (op == O_ROTL || op == O_ROTR) { return m.iTy[i] >= T_I32 }
+  (op >= O_ADD && op <= O_ASHR) || op == O_ICMP || op == O_FCMP ||
+    (op >= O_ZEXT && op <= O_FABS) || (op >= O_CLZ && op <= O_POPCNT)
+}
+
+partial fun wAllocate(m: &M, f: U32, c: &Cfg): WLoc {
+  val n = m.nLoc(f)
+  var l = WLoc(m.fNPar[f.toU64()].toU64(), Bytes(), Buf<U64>.zeros(n), Bytes.zeros(n),
+    Buf<U64>.zeros(2u64 * c.rpo.len), Buf<U64>(), Buf<U64>(), Buf<U64>(), Buf<U64>(),
+    Buf<U32>.zeros(n), Buf<U32>.zeros(n))
+  var uses = Buf<U32>.zeros(n)
+  var pinned = Bytes.zeros(n)
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    var v = m.bFirst[b.toU64()]
+    while (v != NONE) {
+      val i = v.toU64()
+      val op = m.iOp[i]
+      val j = m.li(i)
+      if (op == O_PHI || op == O_PARAM || op == O_RES2) { pinned[j] = 1u8 }
+      if (op == O_RES2) {
+        val call = m.li(m.iA[i].toU64())
+        l.link[j] = l.proj[call]
+        l.proj[call] = v + 1u32
+      }
+      val args = m.operands(v)
+      for (q in 0u64 until args.len) {
+        val a = args[q].toU64()
+        val u = m.li(a)
+        uses[u] = uses[u] + 1u32
+        if (op == O_PHI || m.iBlk[a] != b) { pinned[u] = 1u8 }
+      }
+      v = m.iNext[i]
+    }
+  }
+  var free = Buf<U64>.zeros(5u64)
+  var chain = Buf<U64>.zeros(n)
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    var v = m.bFirst[b.toU64()]
+    while (v != NONE) {
+      val i = v.toU64()
+      val j = m.li(i)
+      val t = m.iTy[i]
+      val op = m.iOp[i]
+      val args = m.operands(v)
+      for (q in 0u64 until args.len) {
+        val a = args[q].toU64()
+        val u = m.li(a)
+        uses[u] = uses[u] - 1u32
+        if (uses[u] == 0u32 && pinned[u] == 0u8 && l.stack[u] == 0u8) {
+          val cl = (127u8 - wt(m.iTy[a])).toU64()
+          chain[l.slot[u] - l.np] = free[cl]
+          free[cl] = l.slot[u] + 1u64
+        }
+      }
+      val nxt = m.iNext[i]
+      if (op == O_PARAM) { l.slot[j] = m.iImm[i] }
+      else if (t != T_VOID) {
+        val cl = (127u8 - wt(t)).toU64()
+        if (uses[j] == 0u32 && pinned[j] == 0u8) {
+          l.stack[j] = 2u8 // evaluate (can trap or have effects), then drop
+        } else if (pinned[j] == 0u8 && uses[j] == 1u32 && nxt != NONE &&
+            m.iA[nxt.toU64()] == v && wFirst(m, nxt.toU64())) {
+          l.stack[j] = 1u8
+        } else if (op != O_RES2 && free[cl] != 0u64) {
+          // res2 is written at the call, before its apparent definition.
+          // Its slot must never overlap an intervening temporary.
+          l.slot[j] = free[cl] - 1u64
+          free[cl] = chain[l.slot[j] - l.np]
+        } else { val id = l.fresh(t); l.slot[j] = id }
+      }
+      v = nxt
+    }
+  }
+  // Bucket copies once by predecessor and branch arm. A source that is
+  // itself a destination must survive all writes on this edge (including
+  // arbitrary cycles and fan-out). Allocate typed scratch only for those.
+  var tmp = Buf<U64>.zeros(n)
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    var v = m.bFirst[b.toU64()]
+    while (v != NONE && m.iOp[v.toU64()] == O_PHI) {
+      val x = m.iX[v.toU64()]
+      val dst = l.slot[m.li(v.toU64())]
+      for (q in 0u64 until m.listLen(x) / 2u64) {
+        val p = m.listAt(x, q * 2u64).toU64()
+        val a = m.listAt(x, q * 2u64 + 1u64).toU64()
+        val u = m.li(a)
+        val src = l.slot[u]
+        if (src != dst) {
+          val arm = if (m.iB[m.bLast[p].toU64()] == b) 0u64 else 1u64
+          val e = 2u64 * c.rpoIdx[m.lb(p)].toU64() + arm
+          if (m.iOp[a] == O_PHI && m.iBlk[a] == b && tmp[u] == 0u64) {
+            tmp[u] = l.fresh(m.iTy[a]) + 1u64
+          }
+          l.next.push(l.edge[e])
+          l.src.push(src)
+          l.dst.push(dst)
+          l.saved.push(tmp[u])
+          l.edge[e] = l.src.len
+        }
+      }
+      v = m.iNext[v.toU64()]
+    }
+  }
+  l
+}
+
+partial fun WLoc.copies(&this, o: &mut Buf<U8>, e: U64) {
+  var p = this.edge[e]
+  while (p != 0u64) {
+    val j = p - 1u64
+    if (this.saved[j] != 0u64) {
+      widx(o, 32u8, this.src[j]); widx(o, 33u8, this.saved[j] - 1u64)
+    }
+    p = this.next[j]
+  }
+  p = this.edge[e]
+  while (p != 0u64) {
+    val j = p - 1u64
+    widx(o, 32u8, if (this.saved[j] == 0u64) this.src[j] else this.saved[j] - 1u64)
+    widx(o, 33u8, this.dst[j])
+    p = this.next[j]
+  }
+}
+
+partial fun WLoc.body(&this, code: &mut Buf<U8>, o: &Bytes) {
+  var groups = Bytes()
+  var count = 0u64
+  var j = 0u64
+  while (j < this.types.len) {
+    val start = j
+    val t = this.types[j]
+    while (j < this.types.len && this.types[j] == t) { j = j + 1u64 }
+    wu(groups, j - start); groups.push(t)
+    count = count + 1u64
+  }
+  var body = Bytes()
+  wu(body, count); body.append(groups); body.append(o); body.push(11u8)
+  wstr(code, body)
+}
