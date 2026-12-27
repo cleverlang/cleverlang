@@ -262,7 +262,7 @@ def check (S : Sig) (Δ : List Law) (Γ : List Ty) (H : List Tm) (c : Tm) : Proo
     checkList S Δ Γ H (ss.map Tm.defined) pds &&
     check S Δ Γ H (P.norm.subst ((List.range Γ.length).map Tm.var ++ ss)) p
   | .bv cert =>
-    match toWord Γ c with
+    match toWord S Γ c with
     | some ⟨.bool, t⟩ => Clever.Kernel.checkBV t cert
     | _ => false
   | .induct x G ps =>

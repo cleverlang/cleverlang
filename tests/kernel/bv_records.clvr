@@ -1,0 +1,191 @@
+// `proof by bv` over flat `data` records, tuples, signed integers, and bounded non-recursive
+// enums, plus planted bugs and non-flat types that must be rejected.
+
+enum Route { Home, Settings, Admin }
+
+data Session(val userId: U32, val isAdmin: Bool)
+
+data AppState(val sess: Session, val route: Route, val dirty: Bool, val scroll: I32)
+
+enum Msg { Navigate(val to: Route), ToggleDirty, Scroll(val dy: I32), Reset }
+
+data UnitMark()
+
+enum Single { Only }
+
+enum Five { F0, F1, F2, F3, F4 }
+
+fun canVisit(sess: Session, r: Route): Bool = when (r) {
+  Route.Admin -> sess.isAdmin
+  Route.Home -> true
+  Route.Settings -> true
+}
+
+fun valid(s: AppState): Bool = canVisit(s.sess, s.route)
+
+fun clampScroll(cur: I32, dy: I32): I32 {
+  val sum = cur.toI64() + dy.toI64()
+  if (sum < 0i64) 0i32
+  else if (sum > 10000i64) 10000i32
+  else sum.truncI32()
+}
+
+fun step(s: AppState, m: Msg): AppState = when (m) {
+  is Msg.Navigate ->
+    if (canVisit(s.sess, m.to)) AppState(s.sess, m.to, false, 0i32)
+  else s
+  Msg.ToggleDirty -> AppState(s.sess, s.route, !s.dirty, s.scroll)
+  is Msg.Scroll -> AppState(s.sess, s.route, s.dirty, clampScroll(s.scroll, m.dy))
+  Msg.Reset -> AppState(s.sess, Route.Home, false, 0i32)
+}
+
+// ---- 1. Nested data records + payload enums + signed integers -------------------------------
+
+law step_preserves_valid(s: AppState, m: Msg):
+  !valid(s) || valid(step(s, m))
+  proof by bv
+
+law step_preserves_session(s: AppState, m: Msg):
+  step(s, m).sess == s.sess
+  proof by bv
+
+law reset_is_clean(s: AppState):
+  step(s, Msg.Reset) == AppState(s.sess, Route.Home, false, 0i32)
+  proof by bv
+
+law toggle_dirty_involutive(s: AppState):
+  step(step(s, Msg.ToggleDirty), Msg.ToggleDirty) == s
+  proof by bv
+
+// ---- 2. Immutable borrow (`&`) record parameter and local mutable `var` field update --------
+
+fun markDirty(s: &AppState): AppState {
+  var out = AppState(s.sess, s.route, s.dirty, s.scroll)
+  out.dirty = true
+  out
+}
+
+law mark_dirty_preserves_valid(s: AppState):
+  !valid(s) || (valid(markDirty(s)) && markDirty(s).dirty)
+  proof by bv
+
+// ---- 3. 0-field record, 1-variant enum, and non-power-of-2 enum tag domain bounds -----------
+
+law empty_record_eq(a: UnitMark, b: UnitMark):
+  a == b
+  proof by bv
+
+law single_enum_exhaust(x: Single):
+  when (x) { Single.Only -> true }
+  proof by bv
+
+fun fiveCode(f: Five): U8 = when (f) {
+  Five.F0 -> 0u8
+  Five.F1 -> 1u8
+  Five.F2 -> 2u8
+  Five.F3 -> 3u8
+  Five.F4 -> 4u8
+}
+
+law five_bounded(f: Five):
+  fiveCode(f) < 5u8
+  proof by bv
+
+// ---- 4. Tuple return values and Option (`U32?`) ---------------------------------------------
+
+fun swapPair(a: U32, b: Bool): (Bool, U32) = (b, a)
+
+law swap_roundtrip(a: U32, b: Bool): {
+  val (b2, a2) = swapPair(a, b)
+  a2 == a && b2 == b
+}
+  proof by bv
+
+fun unwrapOrZero(o: U32?): U32 = when (o) {
+  is Some -> o.value
+  None -> 0u32
+}
+
+law unwrap_some(x: U32):
+  unwrapOrZero(Some(x)) == x
+  proof by bv
+
+// ---- 5. Guarded partial helper call and explicit timeout ------------------------------------
+
+fun checkedInc(x: U32): U32 = x + 1u32
+
+law guarded_checked_inc(s: AppState):
+  s.sess.userId >= 100u32 || checkedInc(s.sess.userId) == s.sess.userId + 1u32
+  proof by bv(timeout = 15)
+
+// ---- 6. `ensures` over `data` records with `requires` ---------------------------------------
+
+fun safeAdminNav(s: AppState): AppState
+  requires valid(s)
+  ensures valid(result)
+    proof by bv
+{
+  step(s, Msg.Navigate(Route.Admin))
+}
+
+// ---- 7. Planted buggy & trapping record laws (must fail) ------------------------------------
+
+fun buggyStep(s: AppState, m: Msg): AppState = when (m) {
+  is Msg.Navigate -> AppState(s.sess, m.to, false, 0i32)
+  Msg.ToggleDirty -> AppState(s.sess, s.route, !s.dirty, s.scroll)
+  is Msg.Scroll -> AppState(s.sess, s.route, s.dirty, clampScroll(s.scroll, m.dy))
+  Msg.Reset -> AppState(s.sess, Route.Home, false, 0i32)
+}
+
+law buggy_preserves_valid(s: AppState, m: Msg):
+  !valid(s) || valid(buggyStep(s, m))
+  proof by bv
+
+law trapping_scroll(s: AppState):
+  s.scroll + 1i32 > s.scroll
+  proof by bv
+
+// ---- 8. Non-flat types inside records / claims (must be soundly rejected) -------------------
+
+data WithBytes(val tag: U32, val buf: Bytes)
+
+law reject_bytes_field(w: WithBytes):
+  w.tag == w.tag
+  proof by bv
+
+data WithArray(val tag: U32, val arr: Array<U8, 4>)
+
+law reject_array_field(w: WithArray):
+  w.tag == w.tag
+  proof by bv
+
+enum NatList { Nil, Cons(val head: U32, val tail: NatList) }
+
+data WithRec(val id: U32, val xs: NatList)
+
+law reject_recursive_field(w: WithRec):
+  w.id == w.id
+  proof by bv
+
+data WithFloat(val x: F64, val flag: Bool)
+
+law reject_float_field(w: WithFloat):
+  w.flag == w.flag
+  proof by bv
+
+fun natCount(n: U32): U32
+  decreases (n)
+  = if (n == 0u32) 0u32 else 1u32 +% natCount(n - 1u32)
+
+law reject_recursive_callee(x: U32):
+  natCount(x) == x
+  proof by bv
+
+law reject_nonflat_intermediate(x: U32): {
+  val ys = if (x > 0u32) NatList.Cons(x, NatList.Nil) else NatList.Nil
+  when (ys) {
+    is NatList.Cons -> ys.head > 0u32
+    NatList.Nil -> x == 0u32
+  }
+}
+  proof by bv

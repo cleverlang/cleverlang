@@ -143,6 +143,11 @@ structure Cx where
   /-- The solver: a certificate the word kernel accepts for a claim over words, if it finds
   one (`Clever/Proof/Tactic/BV.lean`). -/
   bv : Clever.Kernel.Tm .bool → IO (Option String) := fun _ => pure none
+  /-- The solver with an explicit timeout and error diagnostic (for `proof by bv`). -/
+  bvWith : Clever.Kernel.Tm .bool → Nat → IO (Except String String) := fun t _ => do
+    match ← bv t with
+    | some cert => pure (.ok cert)
+    | none => pure (.error "the SAT solver did not refute the negated claim")
   /-- The statements of the laws (the claims a mutual induction may name). -/
   stmts : List (String × FromCore.RLaw) := []
   /-- The loop invariants of the signature (SPEC-v3 §9.7): `simp` uses the exit law of a loop
@@ -516,33 +521,34 @@ def isLit : Tm → Bool
 /-! ## Words: bit-blasting -/
 
 /-- Close a goal that is, once its evaluating calls are replaced by variables, a claim over
-words and Booleans: the hypotheses of that form become premises (`mp`), the calls are
-generalized (`gen`), and the solver's certificate closes the rest (`bv`). -/
+words, Booleans, flat records/tuples, and non-recursive finite enums: the hypotheses of that
+form become premises (`mp`), the calls are generalized (`gen`), and the solver's certificate
+closes the rest (`bv`). -/
 def bvClose (cx : Cx) (g : G) : IO (Option Proof) := do
   let cs0 := (g.hyps ++ [g.claim]).flatMap (definedCalls cx g)
-  -- components of a call's tuple (a loop's answer: the locals), as words of their own
+  -- components of a non-flat call's tuple (a loop's answer: the locals), as words of their own
   let callsD := cs0.map (·.1)
   let rec base : Tm → Tm
     | .op1 .fst a | .op1 .snd a => base a
     | t => t
   let projs := (g.hyps ++ [g.claim]).flatMap subterms |>.filter fun t =>
     match t with
-    | .op1 .fst _ | .op1 .snd _ => callsD.contains (base t)
+    | .op1 .fst _ | .op1 .snd _ =>
+      let b := base t
+      callsD.contains b && !(wt cx.S g.tys b).any (Ty.flat cx.S)
     | _ => false
   let cs := ((callsD ++ projs).eraseDups).toArray.qsort (fun a b => a.size > b.size) |>.toList
-  -- the calls of a word or Boolean type
-  let cs := cs.filter fun s => match wt cx.S g.tys s with
-    | some (.bv _) | some .bool => true
-    | _ => false
+  -- the calls of a flat type (words, Booleans, records, tuples, finite non-recursive enums)
+  let cs := cs.filter fun s => (wt cx.S g.tys s).any (Ty.flat cx.S)
   let n := g.tys.length
   let abs (t : Tm) : Tm := (cs.zipIdx).foldl (fun acc (s, j) => replaceT s (.var (n + j)) acc) t
   let Γ' := g.tys ++ cs.filterMap fun s => wt cx.S g.tys s
-  let isWord (t : Tm) : Bool := match toWord Γ' (abs t) with
+  let isWord (t : Tm) : Bool := match toWord cx.S Γ' (abs t) with
     | some ⟨.bool, _⟩ => true
     | _ => false
   let hsel := g.hyps.zipIdx.filter fun (h, _) => isWord h
   let F := hsel.foldr (fun (h, _) acc => Tm.imp h acc) g.claim
-  match toWord Γ' (abs F) with
+  match toWord cx.S Γ' (abs F) with
   | some ⟨.bool, t⟩ =>
     let some cert ← cx.bv t | return none
     -- generalize the calls, outermost first; each is shown to evaluate in the goal so far
@@ -558,6 +564,142 @@ def bvClose (cx : Cx) (g : G) : IO (Option Proof) := do
     let some pF := gens 0 F g cs | return none
     return some (hsel.foldl (fun p (h, i) => Proof.mp h p (.hyp i)) pF)
   | _ => return none
+
+/-- Explain why `toWord` rejected `F` over `g`. -/
+def bvRejectReason (cx : Cx) (g : G) (F : Tm) : String :=
+  if let some (.call f _) := (allCalls F).find? (fun | .call f _ => cx.recFns.contains f | _ => false) then
+    s!"bv: recursive function `{(cx.fnNames[f]?).getD s!"f{f}"}` cannot be bit-blasted (use `induction` / `simp`)"
+  else
+    let badParam := g.tys.zipIdx.findSome? fun (T, i) =>
+      if F.usesVar i && !Ty.flat cx.S T then some ((g.names[i]?).getD s!"x{i}") else none
+    match badParam with
+    | some pn => s!"bv: parameter `{pn}` has a recursive or heap type that cannot be bit-blasted"
+    | none => "bv: not in the bit-vector fragment (contains recursive, heap, or unsupported operations)"
+
+/-- Directly close a call-free goal `g` via `toWord` and `cx.bvWith`, preserving solver diagnostics. -/
+def bvDirect (cx : Cx) (timeout : Nat) (g : G) : IO (Except String Proof) := do
+  if g.claim == .tt then return .ok (.eval 0)
+  let cn := g.claim.norm
+  if cn == .tt && cn.norm == cn then return .ok (.norm .tt (.eval 0))
+  let isWord (t : Tm) : Bool := match toWord cx.S g.tys t with
+    | some ⟨.bool, _⟩ => true
+    | _ => false
+  let hsel := g.hyps.zipIdx.filter fun (h, _) => isWord h
+  let F := hsel.foldr (fun (h, _) acc => Tm.imp h acc) g.claim
+  match toWord cx.S g.tys F with
+  | some ⟨.bool, t⟩ =>
+    match ← cx.bvWith t timeout with
+    | .ok cert =>
+      return .ok (hsel.foldl (fun p (h, i) => Proof.mp h p (.hyp i)) (.bv cert))
+    | .error m => return .error m
+  | _ => return .error (bvRejectReason cx g F)
+
+/-- Outermost `ite` condition `c` in `t` such that `c` is call-free, not yet decided in `hyps`,
+and at least one of its branches mentions a target term in `targets`. -/
+partial def guardingCond? (hyps : List Tm) (targets : List Tm) : Tm → Option Tm
+  | .ite c a b =>
+    if (allCalls c).isEmpty && !isLit c && !hyps.contains c && !hyps.contains c.bnot &&
+        targets.any (fun u => occurs u a || occurs u b) then
+      some c
+    else
+      (guardingCond? hyps targets c).orElse fun _ =>
+        (guardingCond? hyps targets a).orElse fun _ =>
+          guardingCond? hyps targets b
+  | .op1 _ a | .call _ a => guardingCond? hyps targets a
+  | .op2 _ a b => (guardingCond? hyps targets a).orElse fun _ => guardingCond? hyps targets b
+  | _ => none
+
+/-- Prove a goal by `bv` over flat data (words, Booleans, records, tuples, and bounded
+non-recursive enums): unfolds non-recursive calls (splitting a guarding `if`/`when` condition
+only when a callee's argument may trap outside that branch), normalizes, and delegates to the
+word kernel's `bv` rule. Falls back to `bvClose` if recursive calls remain (e.g. after
+`induction`). -/
+partial def bvSolve (cx : Cx) (timeout : Nat) (g : G) (fuel : Nat := 256) : EM Proof := do
+  if fuel == 0 then
+    throw s!"bv: exceeded unfolding budget (too many calls or branches)\n{g.show cx}"
+  if FromCore.sizeUpTo FromCore.maxSize g.claim > FromCore.maxSize then
+    throw s!"too large for `bv`: a term of more than {FromCore.maxSize} nodes; split the law into lemmas over smaller functions"
+  let cn := g.claim.norm
+  if cn != g.claim && cn.norm == cn then
+    return .norm cn (← bvSolve cx timeout { g with claim := cn } (fuel - 1))
+  if g.claim == .tt then return .eval 0
+  if let some i := g.hyps.idxOf? g.claim then return .hyp i
+  if let some i := g.hyps.idxOf? .ff then return .absurd (.hyp i)
+  -- 1. Unfold non-recursive calls inside hypotheses (e.g. `requires` helpers in `ensures`)
+  for (h, i) in g.hyps.zipIdx do
+    for u in allCalls h do
+      let .call f a := u | continue
+      if cx.recFns.contains f || !(allCalls a).isEmpty then continue
+      let some fn := cx.S.fns[f]? | continue
+      let pd? : Option Proof ← match defP cx g a with
+        | some pd => pure (some pd)
+        | none =>
+          match ← ExceptT.lift (bvDirect cx (min timeout 10) { g with claim := a.defined }) with
+          | .ok pd => pure (some pd)
+          | .error _ => pure none
+      if let some pd := pd? then
+        let y := freshFor [h] g
+        let P := replaceT u (.var y) h
+        let h1 := P.subst1 y (fn.body.subst [a])
+        let h1n := h1.norm
+        let (h', pH) :=
+          if h1n != h1 && h1n.norm == h1n then
+            (h1n, Proof.norm h1 (.unfold true P y f a pd (.hyp i)))
+          else
+            (h1, Proof.unfold true P y f a pd (.hyp i))
+        if g.hyps.contains h' then break
+        return .cut h' pH (← bvSolve cx timeout { g with hyps := g.hyps ++ [h'] } (fuel - 1))
+  -- 2. Unfold non-recursive calls in the claim (innermost first)
+  let nonRecCalls := (allCalls g.claim).filter fun
+    | .call f a => !cx.recFns.contains f && (allCalls a).isEmpty
+    | _ => false
+  let mut blocked : List Tm := []
+  let mut lastDefErr : Option String := none
+  for u in nonRecCalls do
+    let .call f a := u | continue
+    let some fn := cx.S.fns[f]? | continue
+    let pd? : Except String Proof ← match defP cx g a with
+      | some pd => pure (.ok pd)
+      | none => ExceptT.lift (bvDirect cx (min timeout 10) { g with claim := a.defined })
+    match pd? with
+    | .ok pd =>
+      let y := freshFor [g.claim] g
+      let P := replaceT u (.var y) g.claim
+      return .unfold false P y f a pd
+        (← bvSolve cx timeout { g with claim := P.subst1 y (fn.body.subst [a]) } (fuel - 1))
+    | .error m =>
+      blocked := blocked ++ [u]
+      if lastDefErr.isNone then lastDefErr := some m
+  -- 3. If a non-recursive call's argument may trap only outside a guarding `if`/`when`, split that condition
+  if !blocked.isEmpty then
+    if let some cond := guardingCond? g.hyps blocked g.claim then
+      let pd? : Option Proof ← match boolP cx g cond with
+        | some pd => pure (some pd)
+        | none =>
+          match ← ExceptT.lift (bvDirect cx (min timeout 10) { g with claim := cond.isBool }) with
+          | .ok pd => pure (some pd)
+          | .error _ => pure none
+      if let some pd := pd? then
+        let ci := g.hyps.length
+        let y := freshFor [g.claim, cond] g
+        let P := replaceT cond (.var y) g.claim
+        let pt ← bvSolve cx timeout
+          { g with hyps := g.hyps ++ [cond], claim := P.subst1 y .tt } (fuel - 1)
+        let pf ← bvSolve cx timeout
+          { g with hyps := g.hyps ++ [cond.bnot], claim := P.subst1 y .ff } (fuel - 1)
+        return .cases cond pd
+          (.rwBool false true P y cond (.hyp ci) pt)
+          (.rwBool false false P y cond (.hyp ci) pf)
+    throw (lastDefErr.getD s!"bv: cannot show that a callee's argument evaluates without trapping\n{g.show cx}")
+  -- 4. No non-recursive calls remain: if call-free, hand directly to `toWord` + solver
+  if (allCalls g.claim).isEmpty then
+    match ← ExceptT.lift (bvDirect cx timeout g) with
+    | .ok p => return p
+    | .error m => throw m
+  -- 5. Recursive calls remain (e.g. after `induction`): try abstracting evaluating calls
+  match ← bvClose cx g with
+  | some p => return p
+  | none => throw (bvRejectReason cx g g.claim)
 
 /-- `boolPH`, with the bounds of the element reads at its condition's evaluated positions shown
 by the solver (`k <= len && (k == len || b[k] == 0)`: `b[k]` is in bounds where it is read). -/
@@ -1309,11 +1451,9 @@ partial def run (cx : Cx) (ts : List Clever.Kernel.Tactic) (g : G) : EM Proof :=
         | [], none => throw s!"the script ends with an open goal\n{g.show cx}"
         | _, _ => run cx rest g
       pure (wraps.foldr (fun w p => w p) pb)
-    | .bv _ =>
+    | .bv timeout =>
       unless rest.isEmpty do throw "`bv` closes the goal: nothing may follow it"
-      match ← bvClose cx g with
-      | some p => pure p
-      | none => throw s!"bv: not a claim over words the solver refutes\n{g.show cx}"
+      bvSolve cx timeout g
     | .linear =>
       throw "linear: only supported for laws over words (not recursive data)"
     | .ring =>

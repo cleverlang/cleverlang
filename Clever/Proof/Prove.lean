@@ -889,7 +889,24 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     if (← IO.getEnv "CLEVER_SOLVER_TRACE").isSome then
       IO.eprintln s!"solver: {(← IO.monoMsNow) - t0} ms, {if ans.isSome then "unsat" else "no"}, {(toString (repr t)).length} chars"
     pure ans
+  let recBVWith (t : Kernel.Tm .bool) (timeout : Nat) : IO (Except String String) := do
+    if quickFalse t then
+      return .error "false: the SAT solver found inputs for which the claim is false or traps"
+    let h := Tactic.claimHash t
+    let kept ← match h with
+      | some h => cache.text? h ".lrat"
+      | none => pure none
+    let (r, _, _, cert) ← Tactic.proveBV t timeout kept
+    noteAnswer r
+    match r, cert with
+    | .ok (), some c =>
+      if let some h := h then
+        if kept != some c then cache.putText h ".lrat" c
+      return .ok c
+    | .ok (), none => return .error "no certificate"
+    | .error m, _ => return .error m
   let recCx := { Tactic.Rec.mkCx recSig recFns recBV with
+    bvWith := recBVWith
     stmts := recRes.filterMap (fun (n, r) => match r with
       | .ok rl => some (n, rl)
       | .error _ => none)
@@ -1303,7 +1320,9 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
             out := out.insert n (fail m)
           | .ok () =>
             if showTimes then IO.eprintln s!"kernel: {n}: data proof checked in {(← IO.monoMsNow) - tt0} ms"
-            label? := some "script (data)"
+            label? := some (match ts with
+              | [.bv _] => "bv (data)"
+              | _ => "script (data)")
       | some (.error m) => out := out.insert n (fail m)
       | none =>
         out := out.insert n (fail (match klaws[n]? with
