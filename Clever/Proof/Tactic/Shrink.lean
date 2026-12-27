@@ -1,7 +1,7 @@
 import Clever.Proof.Tactic.BV
 
 /-!
-# Clever.Proof.Tactic.Shrink — minimal counterexamples for `clever laws --cex`
+# Clever.Proof.Tactic.Shrink — minimal counterexamples for `clever laws --cex` and `clever prove`
 
 The solver's witness for a false law is whatever assignment CaDiCaL stumbled on: often
 64-bit noise. `shrink` turns it into a small one, in two phases, under a time budget so that
@@ -49,21 +49,26 @@ structure ShrinkResult where
   /-- Phase 2 ran to the end for every input. -/
   complete : Bool := false
 
-/-- Phase 1: greedy shrinking by evaluation. -/
-def shrinkEval (claim : Tm .bool) (vals : List ((w : Nat) × BitVec w)) (maxEvals : Nat := 20000) :
-    List ((w : Nat) × BitVec w) × Nat := Id.run do
+/-- Phase 1: greedy shrinking by evaluation, until `deadline` (`IO.monoMsNow`; one evaluation of
+a large claim can take milliseconds). -/
+def shrinkEval (claim : Tm .bool) (vals : List ((w : Nat) × BitVec w)) (deadline : Nat)
+    (maxEvals : Nat := 20000) : IO (List ((w : Nat) × BitVec w) × Nat) := do
   let mut vals := vals
   let mut evals := 0
   let mut progress := true
-  while progress && evals < maxEvals do
+  let mut late := false
+  while progress && !late && evals < maxEvals do
     progress := false
     for i in [0:vals.length] do
       let ⟨w, x⟩ := vals[i]!
       let mut v := x.toNat
       let mut more := true
-      while more && evals < maxEvals do
+      while more && !late && evals < maxEvals do
         more := false
         for c in candidates w v do
+          if (← IO.monoMsNow) > deadline then
+            late := true
+            break
           evals := evals + 1
           let vs := setVal vals i c
           if isCex claim vs then
@@ -79,12 +84,13 @@ def boundedClaim (claim : Tm .bool) (vals : List ((w : Nat) × BitVec w)) (i k :
   let g : Tm .bool := .cmp .ult (.lit wi k) (.var i wi)
   (guards ++ [g]).foldr (fun a b => .bor a b) claim
 
-/-- Shrink a counterexample: phase 1, then phase 2 within `budgetMs`, then phase 1 again. -/
+/-- Shrink a counterexample: phase 1, then phase 2, within `budgetMs`, then phase 1 again
+(in at most a quarter of it more). -/
 def shrink (claim : Tm .bool) (vals : List ((w : Nat) × BitVec w)) (budgetMs : Nat := 2000) :
     IO ShrinkResult := do
   let t0 ← IO.monoMsNow
   if !isCex claim vals then return { vals }
-  let (vals1, e1) := shrinkEval claim vals
+  let (vals1, e1) ← shrinkEval claim vals (t0 + budgetMs)
   let mut vals := vals1
   let mut evals := e1
   let mut queries := 0
@@ -119,7 +125,7 @@ def shrink (claim : Tm .bool) (vals : List ((w : Nat) × BitVec w)) (budgetMs : 
       | .timeout | .error _ =>
         complete := false
         break
-  let (vals2, e2) := shrinkEval claim vals
+  let (vals2, e2) ← shrinkEval claim vals (t0 + budgetMs + budgetMs / 4)
   return { vals := vals2, evals := evals + e2, queries, complete }
 
 end Clever.Proof.Tactic

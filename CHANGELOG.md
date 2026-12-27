@@ -17,6 +17,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Signed int8 matrix intrinsics:** `smmlaI8` (2×8 by 8×2 tile, Arm I8MM), `sdotI8` (four-way signed dot, Arm DOTPROD) and `smeGemmI8` (16×16 tile over packed panels, Arm SME). They are safe and `@noabort(strict)`. Without the instructions, and on the interpreter, wasm and JS, the reference body gives the same results (SPEC-v1 §8.2).
 
+### Added
+
+- **`clever prove --strict`** exits 4 unless every law in scope is proven, and lists the others. Without it an unproven law still leaves the exit code 0.
+- **`clever prove` shows a small counterexample** of a law the SAT solver refutes: `false at vw = 383`, `traps at x = 0`. The manifest has it as `"witness": {"vw": 383}` with `"witness_kind"` (`"false"` or `"trap"`); manifests without these fields stay valid.
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.

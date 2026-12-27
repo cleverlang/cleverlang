@@ -1904,7 +1904,7 @@ Owner: Safety/Parallel. `f` and `g` must have identical signatures.
 Functions with slice parameters skip step 2 in v1 and can only answer `counterexample` or
 `unknown`.
 
-### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental] [--all-deps]`
+### 11.4 `clever prove F.clvr [-o F.proofs.json] [--cache DIR] [--verify M] [--incremental] [--all-deps] [--strict]`
 
 Owner: Core. Runs Lean on the model and writes the **proof manifest**.
 
@@ -1917,6 +1917,22 @@ Owner: Core. Runs Lean on the model and writes the **proof manifest**.
   are always decided. `--all-deps` decides every law of the program. The manifest lists the
   laws the run decided; `--verify M` checks in the same scope, and `--use-proofs M`
   (§6.4, §11.4 "Use") tries the default scope, then every law.
+
+- **Exit code.** 0, or 4 when a law failed, an `@noabort` obligation does not hold or
+  `--verify` finds a difference. An `unproven` law does not change it, unless `--strict` is
+  given: then every law in scope must be `proven`, `proven (clever kernel)` or
+  `proven (clever kernel + lean)`, else the exit code is 4 and the others are listed on
+  stderr (`proven-native` and `proven (assuming ..)` are among them). `--strict` changes neither
+  the verdicts nor the manifest.
+
+- **Counterexamples.** When the solver refutes a law over words, `clever prove` looks for inputs
+  of that law, shrinks them (`Clever/Proof/Tactic/Shrink.lean`, at most about a second; the
+  least ones, input by input, if that suffices) and checks them by evaluating the claim. The
+  message is then `false at vw = 383` or `traps at x = 0`, and the manifest entry has
+  `"witness": {"vw": 383}, "witness_kind": "false"` (or `"trap"`). A `Bool` is `true` or
+  `false`, a word of at most 64 bits a number (above 2^53 a reader needs exact integers), a
+  `U128` a decimal string. Both fields are optional and for the reader only: they license
+  nothing, and `--verify` compares names, keys and statuses, not witnesses.
 
 - **Key of a law** = SHA-256 of: the string `clever-proof-key-v1`; the Lean version
   (`clever prove` takes it from `lean --version` of the Lean it runs, `CLEVER_LEAN` or the
