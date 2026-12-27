@@ -174,9 +174,68 @@ def refl0 : Tm := .eq (.var 0) (.var 0)
     [.norm .tt (.eval 0), .inst 1 [.var 1, .var 1, .var 2] [.simpleDef, .simpleDef, .simpleDef] [],
      .eval 0])
 
--- bv: a certificate is checked; the claim must be over words
+-- bv: a certificate is checked; the claim must be over flat data (words, Booleans, records,
+-- tuples, and bounded non-recursive enums), never recursive datatypes
 #guard !ok? [] [u8] (.eq (.var 0) (.var 0)) (.bv "")
 #guard !ok? [] [listT] (.eq (.var 0) (.var 0)) (.bv "")
+
+-- flat product & bounded non-recursive enum flattening (`Clever/Kernel/Rec/Word.lean`)
+-- routeT: 3-variant C-like enum (tagWidth = 2, 3 < 4 so tag-bounds constraint applies)
+-- msgT: 2-variant payload enum (Go(routeT) | Reset)
+-- stateT: flat record (u8, (bool, routeT))
+def routeT : Ty := .data 0
+def msgT : Ty := .data 1
+def stateT : Ty := .pair u8 (.pair .bool routeT)
+def emptyEnumT : Ty := .data 2
+def Sflat : Sig := {
+  datas := [
+    [.unit, .unit, .unit],        -- 0: Route (3 variants)
+    [routeT, .unit],              -- 1: Msg (Go(Route) | Reset)
+    []                            -- 2: Empty (0 variants — rejected as non-flat)
+  ]
+}
+#guard Sflat.ok
+#guard Ty.flat Sflat u8
+#guard Ty.flat Sflat .bool
+#guard Ty.flat Sflat .unit
+#guard Ty.flat Sflat routeT
+#guard Ty.flat Sflat msgT
+#guard Ty.flat Sflat stateT
+#guard !Ty.flat Sflat emptyEnumT
+#guard !Ty.flat Sflat (.pair u8 emptyEnumT)
+#guard !Ty.flat S listT
+#guard !Ty.flat S (.pair u8 listT)
+#guard !Ty.flat S2 tree
+#guard !Ty.flat S2 forest
+
+-- `toWord` accepts flat records, nested projections, bounded enums, and guarded `untag`;
+-- rejects recursive datatypes, empty datatypes, and calls
+#guard (toWord Sflat [stateT] (.eq (.var 0) (.var 0))).isSome
+#guard (toWord Sflat [stateT] (.eq (.op1 .fst (.var 0)) (.op1 .fst (.var 0)))).isSome
+#guard (toWord Sflat [msgT]
+  (.ite (.op1 (.isTag 0) (.var 0))
+    (.eq (.op1 (.untag 0) (.var 0)) (.op1 (.untag 0) (.var 0)))
+    .tt)).isSome
+#guard (toWord S [listT] (.eq (.var 0) (.var 0))).isNone
+#guard (toWord S [.pair u8 listT] (.eq (.op1 .fst (.var 0)) (.bvLit 8 0))).isNone
+#guard (toWord Sflat [emptyEnumT] (.eq (.var 0) (.var 0))).isNone
+#guard (toWord S [listT] (.eq (len (.var 0)) (n64 0))).isNone
+
+-- flat record / enum proofs still require a valid LRAT certificate
+#guard !checkLaw Sflat [] { tys := [stateT], claim := .eq (.var 0) (.var 0) } (.bv "")
+#guard !checkLaw Sflat [] { tys := [routeT], claim := .op1 (.isTag 0) (.var 0) } (.bv "")
+#guard !ok? [] [.pair u8 listT] (.eq (.op1 .fst (.var 0)) (.op1 .fst (.var 0))) (.bv "")
+
+-- `packCtx` / `unpackCtx` roundtrip on flat nested record + payload enum, and out-of-range tag rejection
+def sampleState : Val := .pair (.bv 8 42#8) (.pair (.bool true) (.tag 0 2 .unit))
+def sampleMsg : Val := .tag 1 0 (.tag 0 1 .unit)
+def packedSample : List ((w : Nat) × BitVec w) :=
+  (packCtx Sflat [stateT, msgT] (fun | 0 => sampleState | 1 => sampleMsg | _ => .unit)).map
+    fun ⟨x⟩ => ⟨_, x⟩
+#guard flatWidths Sflat [stateT, msgT] == packedSample.map (·.1)
+#guard unpackCtx Sflat [stateT, msgT] packedSample == some [sampleState, sampleMsg]
+-- tag = 3 is out of range for 3-variant `routeT` (`unpackCtx` must return `none`)
+#guard (unpackCtx Sflat [routeT] [⟨2, 3#2⟩]).isNone
 
 -- absurd needs a proof of `false`; nothing proves the closed claim `false`
 #guard !ok? [] [] .ff (.eval 0)

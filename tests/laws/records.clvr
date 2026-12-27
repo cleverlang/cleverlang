@@ -1,0 +1,91 @@
+// `clever laws --explain | --vacuity | --cex` over flat `data` records, enums, signed
+// integers, and `ensures`, including structured counterexamples and rejection of non-flat types.
+
+enum Route { Home, Settings, Admin }
+
+data Session(val userId: U32, val isAdmin: Bool)
+
+data AppState(val sess: Session, val route: Route, val dirty: Bool, val scroll: I32)
+
+enum Msg { Navigate(val to: Route), ToggleDirty, Reset }
+
+fun canVisit(sess: Session, r: Route): Bool = when (r) {
+  Route.Admin -> sess.isAdmin
+  Route.Home -> true
+  Route.Settings -> true
+}
+
+fun valid(s: AppState): Bool = canVisit(s.sess, s.route)
+
+fun step(s: AppState, m: Msg): AppState = when (m) {
+  is Msg.Navigate ->
+    if (canVisit(s.sess, m.to)) AppState(s.sess, m.to, false, 0i32)
+  else s
+  Msg.ToggleDirty -> AppState(s.sess, s.route, !s.dirty, s.scroll)
+  Msg.Reset -> AppState(s.sess, Route.Home, false, 0i32)
+}
+
+// valid transition: kernel-checked `bv ok`
+law step_preserves_valid(s: AppState, m: Msg):
+  !valid(s) || valid(step(s, m))
+
+// buggy transition (forgets admin check): structured counterexample in `--cex`
+fun buggyStep(s: AppState, m: Msg): AppState = when (m) {
+  is Msg.Navigate -> AppState(s.sess, m.to, false, 0i32)
+  Msg.ToggleDirty -> AppState(s.sess, s.route, !s.dirty, s.scroll)
+  Msg.Reset -> AppState(s.sess, Route.Home, false, 0i32)
+}
+
+law buggy_preserves_valid(s: AppState, m: Msg):
+  !valid(s) || valid(buggyStep(s, m))
+
+// traps on signed overflow at `scroll == I32.MAX`
+law scroll_inc(s: AppState):
+  s.scroll + 1i32 > s.scroll
+
+// vacuous guard over a record: `bv VACUOUS` checked by the kernel
+law vacuous_record(s: AppState):
+  s.dirty || !s.dirty || s.sess.userId == 0u32
+
+// never-true guard over an enum
+fun routeCode(r: Route): U8 = when (r) {
+  Route.Home -> 0u8
+  Route.Settings -> 1u8
+  Route.Admin -> 2u8
+}
+
+law never_true_route(r: Route):
+  routeCode(r) >= 3u8 || routeCode(r) < 3u8
+
+// `ensures` on a partial record function: holds whenever `incScroll` does not trap
+fun incScroll(s: AppState): AppState
+  ensures result.dirty == s.dirty
+{
+  AppState(s.sess, s.route, s.dirty, s.scroll + 1i32)
+}
+
+// buggy `ensures` on a record function: structured counterexample where `badScroll` returns
+fun badScroll(s: AppState): AppState
+  ensures result.dirty != s.dirty
+{
+  AppState(s.sess, s.route, s.dirty, s.scroll + 1i32)
+}
+
+// value class with `requires`: not decided by `bv` (invariants are not assumed in `bv`)
+value class NonZeroU16(val n: U16) requires n > 0u16
+
+law nonzero_holds(p: NonZeroU16):
+  p.n > 0u16
+
+// records with heap or recursive fields: cleanly not decided by `bv`
+data WithBytes(val tag: U32, val buf: Bytes)
+
+law bytes_record(w: WithBytes):
+  w.tag == w.tag
+
+enum NatList { Nil, Cons(val head: U32, val tail: NatList) }
+
+data WithRec(val id: U32, val xs: NatList)
+
+law rec_record(w: WithRec):
+  w.id == w.id

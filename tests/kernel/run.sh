@@ -104,6 +104,13 @@ run_section() {
           echo "ok (c1 refused, c2 proven, $took s)"
         else echo "FAIL: tests/kernel/bv_too_large.clvr: $(cat "$OUT/bvbig.out")"; exit 1; fi
         ;;
+      bv_records)
+        echo "== bv over flat data records, tuples, signed ints, and bounded enums (tests/kernel/bv_records.clvr)"
+        pout=$("$CLEVER" prove tests/kernel/bv_records.clvr -o "$OUT/bv_records.proofs.json" --cache "$OUT/cache-bv-records" || true)
+        got=$(grep -E '^(proven|FAILED)' <<<"$pout" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/' || true)
+        if ! diff <(echo "$got") tests/kernel/bv_records.expect; then echo "FAIL: bv_records"; exit 1
+        else echo "ok ($(grep -c '^proven' <<<"$got") proven, $(grep -c '^FAILED' <<<"$got") refused)"; fi
+        ;;
       false_laws)
         echo "== planted false laws are refused"
         pout=$("$CLEVER" prove tests/kernel/false_laws.clvr -o "$OUT/false.proofs.json" --cache "$OUT/cache-false" || true)
@@ -325,15 +332,15 @@ print(s)" $args)
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache)
+SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large bv_records false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache)
+SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share std_search lemmas kernel_laws bv_too_large bv_records false_laws cond_assign certs ucache)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr
   tests/cases/heap_map.clvr tests/cases/poly_rec_measure.clvr"
 rec_files=()
 for f in lib/crypto/src/*/*.clvr lib/std/src/*.clvr lib/std/src/*/*.clvr examples/*.clvr tests/cases/*.clvr apps/kv/*.clvr tests/kernel/data.clvr \
-    tests/kernel/imperative.clvr tests/kernel/invariant.clvr; do
+    tests/kernel/bv_records.clvr tests/kernel/imperative.clvr tests/kernel/invariant.clvr; do
   [[ " $(echo $SLOW_REC) " == *" $f "* ]] || rec_files+=("$f")
 done
 

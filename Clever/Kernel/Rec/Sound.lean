@@ -463,55 +463,12 @@ theorem valid_gnorm {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {P : 
 
 /-! ## Words: the bridge to bit-blasting -/
 
-open Std.Tactic.BVDecide in
-/-- A value as a packed word (a Boolean is one bit). -/
-def pack : Val → BVExpr.PackedBitVec
-  | .bv _ x => ⟨x⟩
-  | .bool b => ⟨BitVec.ofBool b⟩
-  | _ => ⟨0#0⟩
-
-/-- The word kernel's assignment of the variables `0 .. n` with the values of `B`. -/
-def wordEnv (n : Nat) (B : Env) : Clever.Kernel.Env :=
-  Lean.RArray.ofFn (n := n + 1) (fun j => pack (B j.val)) (by omega)
-
-open Std.Tactic.BVDecide in
-theorem wordEnv_get (n : Nat) (B : Env) (i : Nat) (hi : i ≤ n) :
-    (wordEnv n B).get i = pack (B i) := by
-  simp only [wordEnv, BVExpr.Assignment.get]
-  exact Lean.RArray.get_ofFn (n := n + 1) (fun j : Fin (n + 1) => pack (B j.val)) (by omega)
-    ⟨i, by omega⟩
-
-theorem agree_wordEnv (S : Sig) (Γ : List Ty) (B : Env) (hB : Typed S B Γ) :
-    Agree Γ B (wordEnv Γ.length B) := by
-  intro i
-  constructor
-  · intro w hw
-    have hi : i < Γ.length := (List.getElem?_eq_some_iff.mp hw).1
-    have hv := hB i _ hw
-    generalize hbi : B i = v at hv
-    cases hv with
-    | bv w x =>
-      refine ⟨x, rfl, ?_⟩
-      simp only [Clever.Kernel.read]
-      rw [wordEnv_get Γ.length B i (by omega), hbi]
-      simp [pack]
-  · intro hb
-    have hi : i < Γ.length := (List.getElem?_eq_some_iff.mp hb).1
-    have hv := hB i _ hb
-    generalize hbi : B i = v at hv
-    cases hv with
-    | bool b =>
-      refine ⟨b, rfl, ?_⟩
-      simp only [Clever.Kernel.read]
-      rw [wordEnv_get Γ.length B i (by omega), hbi]
-      simp [pack]
-
 theorem valid_bv {S : Sig} {Δ : List Law} {Γ : List Ty} {H : List Tm} {c : Tm}
-    {t : Clever.Kernel.Tm .bool} {cert : String} (ht : toWord Γ c = some ⟨.bool, t⟩)
+    {t : Clever.Kernel.Tm .bool} {cert : String} (ht : toWord S Γ c = some ⟨.bool, t⟩)
     (hc : Clever.Kernel.checkBV t cert = true) : Goal.Valid S ⟨Δ, Γ, H, c⟩ := by
   intro B hB _ _
-  have hv := Clever.Kernel.checkBV_sound t cert hc (wordEnv Γ.length B)
-  have := toWord_correct Γ (run S 0) B _ (agree_wordEnv S Γ B hB) _ _ _ ht
+  have hv := Clever.Kernel.checkBV_sound t cert hc (wordEnv S Γ B)
+  have := toWord_correct S Γ (run S 0) B _ (agree_wordEnv S Γ B hB) _ _ _ ht
   rw [hv] at this
   exact ⟨0, this⟩
 
