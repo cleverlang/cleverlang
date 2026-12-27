@@ -1,0 +1,109 @@
+package cleverc
+
+// Types.Ty.sizeOf and alignOf, including the unrounded variant payload.
+data MkLayout(val size: U64, val align: U64)
+partial fun mkMax(a: U64, b: U64): U64 = if (a > b) a else b
+partial fun mkAlign(n: U64, a: U64): U64 = if (a == 0) n else (n + a - 1) / a * a
+partial fun mkFields(ir: &mut MpIR, ds: &Buf<MpData>, fs: &Buf<MpField>, variant: Bool): MkLayout {
+  var end = 0u64
+  var align = 1u64
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    val l = if (variant && f.boxed) MkLayout(8, 8) else mpLayout(ir, ds, f.ty)
+    end = mkAlign(end, l.align) + l.size
+    align = mkMax(align, l.align)
+  }
+  MkLayout(end, align)
+}
+partial fun mpLayout(ir: &mut MpIR, ds: &Buf<MpData>, id: U64): MkLayout {
+  val t = ir.ty(id)
+  val k = t.kind.share()
+  if (k == "bool") { return MkLayout(1, 1) }
+  if (k == "uint" || k == "sint" || k == "float") { return MkLayout(t.w / 8, t.w / 8) }
+  if (k == "vec") { return MkLayout(t.n * (t.w / 8), t.w / 8) }
+  if (k == "array") {
+    val l = mpLayout(ir, ds, t.args[0])
+    return MkLayout(t.n * l.size, l.align)
+  }
+  if (k == "buf" || k == "str" || k == "rawPtr") { return MkLayout(8, 8) }
+  if (k == "record") {
+    val j = mpDataIdx(ds, t.name)
+    if (j != 0) {
+      val d = ds[j - 1].share()
+      val l = mkFields(ir, ds, d.fields, false)
+      val align = mkMax(l.align, d.align)
+      return MkLayout(mkAlign(l.size, align), align)
+    }
+  }
+  if (k == "adt") {
+    val d = mpEnum(ir, ds, t) ?: return MkLayout(0, 1)
+    val tw = if (d.repr != 0) d.repr / 8 else if (d.variants.len <= 256) 1u64 else 2u64
+    var a = 1u64
+    var payload = 0u64
+    for (i in 0u64 until d.variants.len) {
+      val l = mkFields(ir, ds, d.variants[i].fields, true)
+      a = mkMax(a, l.align)
+      payload = mkMax(payload, l.size)
+    }
+    val align = mkMax(tw, a)
+    return MkLayout(mkAlign(mkAlign(tw, a) + payload, align), align)
+  }
+  MkLayout(0, 1)
+}
+partial fun mpSlot(ir: &mut MpIR, ds: &Buf<MpData>, id: U64): U64 {
+  val t = ir.ty(id)
+  if (t.kind == "slice") { return 16 }
+  if (t.kind == "tuple") {
+    var n = 0u64
+    for (i in 0u64 until t.args.len) { n = n + mpSlot(ir, ds, t.args[i]) }
+    return n
+  }
+  mpLayout(ir, ds, id).size
+}
+partial fun mkParamSlot(ir: &mut MpIR, ds: &Buf<MpData>, q: &MpParam): U64 {
+  if (q.mode == "own") { return mpSlot(ir, ds, q.ty) }
+  val t = ir.ty(q.ty)
+  if (t.kind == "slice") 16u64 else 8u64
+}
+partial fun mkStmts(ir: &mut MpIR, ds: &Buf<MpData>, ss: &Buf<U64>, lo: U64, hi: U64): U64 {
+  var n = 0u64
+  for (j in lo until hi) {
+    val x = ir.node(ss[j])
+    val f = x.form.share()
+    when (f) {
+      is MpForm.Let -> { n = n + mpSlot(ir, ds, x.ty) }
+      is MpForm.LetTuple -> {
+        for (i in 0u64 until f.names.len) {
+          if (f.names[i].name != "") { n = n + mpSlot(ir, ds, f.names[i].ty) }
+        }
+      }
+      is MpForm.ForRange -> { n = n + f.w / 8 + mkStmts(ir, ds, x.kids, 2, x.kids.len) }
+      is MpForm.ForChunks -> {
+        val count = mpChunkCount(ir, x)
+        n = n + 8 + 8 * count + mkStmts(ir, ds, x.kids, count, x.kids.len)
+      }
+      is MpForm.While -> { n = n + mkStmts(
+        ir,
+        ds,
+        x.kids,
+        if (f.hasMeasure) 2u64 else 1u64,
+        x.kids.len
+      ) }
+      else -> {}
+    }
+  }
+  n
+}
+partial fun mpFrameCost(ir: &mut MpIR, ds: &Buf<MpData>, f: &MpFunc): U64 {
+  var bytes = 0u64
+  for (i in 0u64 until f.params.len) { bytes = bytes + mkParamSlot(ir, ds, f.params[i]) }
+  if (f.body != 0) {
+    var ids = Buf<U64>()
+    mpWalk(ir, f.body, ids)
+    for (i in 0u64 until ids.len) {
+      val x = ir.node(ids[i])
+      if (x.form is MpForm.Block) { bytes = bytes + mkStmts(ir, ds, x.kids, 0, x.kids.len - 1) }
+    }
+  }
+  32 + mkAlign(bytes, 16)
+}

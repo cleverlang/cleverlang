@@ -1,0 +1,178 @@
+package cleverc
+
+// Elab.lean 2333–2355. A break inside another loop leaves that loop.
+partial fun SyntaxArena.lanesForbidden(&this,inLoop: Bool,ss: &Buf<U64>): PosMessage? {
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    val err: PosMessage? = when (s) {
+      is SyntaxStmt.Ret -> Some(PosMessage(s.pos,b"`return`"))
+      is SyntaxStmt.Brk -> if (inLoop) null else Some(PosMessage(s.pos,b"`break`"))
+      is SyntaxStmt.ForChunks -> {
+        if (s.parMode == ParMode.Cpu) { return Some(PosMessage(s.pos,b"`par for`")) }
+        if (s.parMode == ParMode.Gpu) { return Some(PosMessage(s.pos,b"`par(gpu) for`")) }
+        this.lanesForbidden(true,s.body)
+      }
+      is SyntaxStmt.LanesFor -> Some(PosMessage(s.pos,b"a nested `lanes for`"))
+      is SyntaxStmt.ForRange -> this.lanesForbidden(true,s.body)
+      is SyntaxStmt.ForIn -> this.lanesForbidden(true,s.body)
+      is SyntaxStmt.WhileLoop -> {
+        val cond = this.lanesForbiddenE(inLoop,s.cond)
+        if (cond != null) { return Some(cond.share()) }
+        val m = s.measure
+        if (m != null) {
+          val measure = this.lanesForbiddenE(inLoop,m)
+          if (measure != null) { return Some(measure.share()) }
+        }
+        this.lanesForbidden(true,s.body)
+      }
+      is SyntaxStmt.ValDecl -> this.lanesForbiddenE(inLoop,s.init)
+      is SyntaxStmt.VarDecl -> this.lanesForbiddenE(inLoop,s.init)
+      is SyntaxStmt.Expr -> this.lanesForbiddenE(inLoop,s.e)
+      is SyntaxStmt.ValTuple -> this.lanesForbiddenE(inLoop,s.init)
+      is SyntaxStmt.Assign -> this.lanesForbiddenE(inLoop,s.value)
+    }
+    if (err != null) { return Some(err.share()) }
+  }
+  null
+}
+partial fun SyntaxArena.lanesForbiddenE(&this,inLoop: Bool,id: U64): PosMessage? {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.Block -> this.lanesForbidden(inLoop,e.stmts)
+    is SyntaxExpr.IfE -> {
+      val c = this.lanesForbiddenE(inLoop,e.cond)
+      if (c != null) { return Some(c.share()) }
+      val t = this.lanesForbiddenE(inLoop,e.thenB)
+      if (t != null) { return Some(t.share()) }
+      val b = e.elseB
+      if (b == null) null else this.lanesForbiddenE(inLoop,b)
+    }
+    is SyntaxExpr.WhenE -> {
+      for (i in 0u64 until e.arms.len) {
+        val c = this.lanesForbiddenE(inLoop,e.arms[i].cond)
+        if (c != null) { return Some(c.share()) }
+        val t = this.lanesForbiddenE(inLoop,e.arms[i].body)
+        if (t != null) { return Some(t.share()) }
+      }
+      val b = e.elseB
+      if (b == null) null else this.lanesForbiddenE(inLoop,b)
+    }
+    else -> null
+  }
+}
+
+// Elab.lean 9599–9640 and 9654–9943.
+partial fun ElabContext.elabValTuple(&mut this,h: &ResolveHooks,p: Pos,pats: &Buf<Bytes?>,init: U64): Result<Buf<U64>,Bytes> {
+  val old = this.s.f.tupleOk
+  this.s.f.tupleOk = true
+  val e = this.elabExpr(h,init,null)?
+  this.s.f.tupleOk = old
+  val id = this.a.exprs[e].typeId()
+  val t = this.a.types.ts[id].share()
+  val env = this.s.datas.share()
+  val d = if (t is Ty.Record) (if (this.isDecl(t.name,DeclKind.Data)) Some(this.getData(h,p,t.name)?) else null)
+    else this.a.types.genericRecord(env,id)
+  if (d != null) {
+    val rn = d.name.share()
+    val cap = this.s.capModelOf(rn)
+    if (cap != null) { return Err(p.errorAt(coreEnclose(b"cannot destructure capability `",rn,b"`"))) }
+    val err = checkPrivate(p,d,null)
+    if (err != null) { return Err(err) }
+    if (pats.len != d.fields.len) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"the pattern has ",coreNat(pats.len),b" names but `"),rn,b"` has "),coreNat(d.fields.len),b" fields")))
+    }
+    val tmp = this.s.f.freshTemp()
+    var out = coreOne(this.a.addStmt(Stmt.Let(p,tmp.share(),id,false,e)))
+    for (k in 0u64 until pats.len) {
+      val name = pats[k].share()
+      if (name != null) {
+        val f = d.fields[k].share()
+        val root = this.a.addPlace(Place.Var(id,tmp.share(),BorrowMode.Own))
+        val pl = this.a.addPlace(Place.Field(f.ty,root,rn.share(),f.name.share(),k))
+        val v = this.shareOwned(h,p,pl,false)?
+        val l = this.bind(p,name,f.ty,LocalKind.Val)?
+        out.push(this.a.addStmt(Stmt.Let(p,l.uname.share(),f.ty,l.kind == LocalKind.Var,v)))
+      }
+    }
+    return Ok(out)
+  }
+  if (t is Ty.Tuple) {
+    if (pats.len != t.elems.len) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"the pattern has ",coreNat(pats.len),b" names but the value has "),coreNat(t.elems.len),b" components")))
+    }
+    var names = Buf<TupleBind>()
+    for (k in 0u64 until pats.len) {
+      val n = pats[k].share()
+      if (n == null) { names.push(TupleBind(null,t.elems[k])) }
+      else {
+        val l = this.bind(p,n,t.elems[k],LocalKind.Val)?
+        names.push(TupleBind(Some(l.uname.share()),t.elems[k]))
+      }
+    }
+    return Ok(coreOne(this.a.addStmt(Stmt.LetTuple(p,names,e))))
+  }
+  Err(p.errorAt(coreCat(b"`val (..) = e` needs a tuple-valued expression or a record, found ",this.a.types.render(id))))
+}
+fun ElabContext.elabBreak(&mut this,p: Pos): Result<Buf<U64>,Bytes> {
+  if (this.s.f.loops.len == 0u64) {
+    if (this.s.f.inLambda) { return Err(p.errorAt(b"non-local exit from a lambda: `break` cannot leave a lambda's body (SPEC-v3 §3.5)")) }
+    return Err(p.errorAt(b"`break` outside a loop"))
+  }
+  when (this.s.f.loops[0]) {
+    is LoopKind.Par -> Err(p.errorAt(b"`break` cannot leave a `par for` body (its iterations may run in any order); put the loop that should stop inside the body, or use a sequential `for`"))
+    is LoopKind.Lanes -> Err(p.errorAt(b"`break` cannot leave a `lanes for` body (all lanes run every iteration)"))
+    is LoopKind.Seq -> Ok(coreOne(this.a.addStmt(Stmt.Brk(p))))
+  }
+}
+partial fun ElabContext.elabReturn(&mut this,h: &ResolveHooks,p: Pos,v: U64?): Result<Buf<U64>,Bytes> {
+  if (this.s.f.inLambda) { return Err(p.errorAt(b"non-local exit from a lambda: `return` cannot leave a lambda's body; its value is its last expression (SPEC-v3 §3.5)")) }
+  if (this.s.f.ctx != Ctxt.Func) { return Err(p.errorAt(b"`return` is only allowed inside a function body")) }
+  val rt = this.s.f.ret
+  if (rt == null) { return Err(p.errorAt(b"`return` needs a declared return type; annotate the function: `fun f(...): T = ...`")) }
+  var e = 0u64
+  if (v != null) {
+    val saved = this.s.f.tupleOk
+    this.s.f.tupleOk = true
+    e = this.elabExpr(h,v,Some(rt))?
+    this.s.f.tupleOk = saved
+  } else {
+    if (!(this.a.types.ts[rt].share() is Ty.Unit)) {
+      return Err(p.errorAt(coreCat(b"`return` without a value in a function returning ",this.a.types.render(rt))))
+    }
+    e = this.a.addExpr(Expr.Unit(rt))
+  }
+  Ok(coreOne(this.a.addStmt(Stmt.Ret(p,e))))
+}
+partial fun ElabContext.elabStmt(&mut this,h: &ResolveHooks,id: U64): Result<Buf<U64>,Bytes> {
+  val old = this.s.f.tupleOk
+  this.s.f.tupleOk = false
+  val out = this.elabStmtCore(h,id)?
+  this.s.f.tupleOk = old
+  Ok(out)
+}
+partial fun ElabContext.elabStmtCore(&mut this,h: &ResolveHooks,id: U64): Result<Buf<U64>,Bytes> {
+  val s = this.sx.stmts[id].share()
+  when (s) {
+    is SyntaxStmt.ValTuple -> {
+      val init = this.sx.exprs[s.init].share()
+      if (init is SyntaxExpr.Call) {
+        if (coreEq(init.callee,b"par") && this.s.findDecl(b"par") == null) { return this.elabParTuple(h,s.pos,s.pats,init.pos,init.args) }
+      }
+      this.elabValTuple(h,s.pos,s.pats,s.init)
+    }
+    is SyntaxStmt.ValDecl -> this.elabLet(h,s.pos,s.name,s.ty,s.init,false)
+    is SyntaxStmt.VarDecl -> this.elabLet(h,s.pos,s.name,s.ty,s.init,true)
+    is SyntaxStmt.Assign -> this.elabAssign(h,s.pos,s.target,s.op,s.value)
+    is SyntaxStmt.ForRange -> this.elabRange(h,s.pos,s.varName,s.ty,s.lo,s.hi,s.body)
+    is SyntaxStmt.LanesFor -> this.elabLanes(h,s.pos,s.forPos,s.varName,s.ty,s.lo,s.hi,s.body)
+    is SyntaxStmt.WhileLoop -> this.elabWhile(h,s.pos,s.cond,s.measure,s.body)
+    is SyntaxStmt.Brk -> this.elabBreak(s.pos)
+    is SyntaxStmt.Ret -> this.elabReturn(h,s.pos,s.value)
+    is SyntaxStmt.Expr -> {
+      val e = this.elabStmtExpr(h,s.e)?
+      Ok(coreOne(this.a.addStmt(Stmt.Expr(s.pos,e))))
+    }
+    is SyntaxStmt.ForChunks -> this.elabChunks(h,s.pos,s.parMode,s.idx,s.srcs,s.body)
+    is SyntaxStmt.ForIn -> this.elabForIn(h,s.pos,s.vars,s.src,s.body)
+  }
+}

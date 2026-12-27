@@ -1,0 +1,166 @@
+package cleverc
+
+
+partial fun MfTS.trInst(&mut this,bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,i: &FI): MfSeg {
+  val start = this.point
+  var out = Buf<FI>()
+  if (i is FI.Block) {
+    val r = this.trList(bs,ctx,i.body)
+    out.push(FI.Block(i.label.share(),mfBody(bs,r.code.share())))
+  } else if (i is FI.Loop) {
+    val r = this.trList(bs,ctx,i.body)
+    out.push(FI.Loop(i.label.share(),mfBody(bs,r.code.share())))
+  } else if (i is FI.Ite) {
+    val t = this.trList(bs,ctx,i.yes)
+    val e = this.trList(bs,ctx,i.no)
+    var cond = i.cond
+    if (t.range.lo != 0 || e.range.lo != 0) {
+      val c2 = this.fresh(1,b"branch")
+      if (t.range.lo != 0) {
+        val inT = this.inRange(t.range,out)
+        if (e.range.lo != 0) {
+          val inE = this.inRange(e.range,out)
+          val c1 = this.fresh(1,b"branch")
+          out.push(FI.Select(c1,mfBv(1),inE,mfBool(false),cond))
+          cond = lloc(c1)
+        }
+        out.push(FI.Select(c2,mfBv(1),inT,mfBool(true),cond))
+      } else {
+        val inE = this.inRange(e.range,out)
+        out.push(FI.Select(c2,mfBv(1),inE,mfBool(false),cond))
+      }
+      cond = lloc(c2)
+    }
+    out.push(mfCoroIf(bs,cond,t.code.share(),e.code.share()))
+  } else if (i is FI.Alloca) {
+    if (i.d >= this.allocs.len || this.allocs[i.d] == 0) { this.error = b"Coro: alloca without a frame slot" }
+    else { out.push(FI.Addr(i.d,mfAddr(lloc(this.fr),this.allocs[i.d]))) }
+  } else if (i is FI.Ret) {
+    if (i.args.len > 1) { this.error = b"Coro: a suspend function with several results" }
+    if (i.args.len == 1) {
+      val t = this.ty(i.args[0])
+      out.push(mfCoroStore(t,mfAddr(lloc(this.fr),16),i.args[0]))
+      if (t.w == 0) { out.push(FI.Store(64,mfAddr(lloc(this.fr),8),lword(1))) }
+    }
+    out.push(FI.Ret(mfArg(lword(0))))
+  } else {
+    val op = ctx.classify(i)
+    if (op is MfCoroOp.Plain) { out.push(i.share()) }
+    else if (i is FI.Direct) { this.trCall(bs,ctx,op,i.args,i.ds,out) }
+    else if (i is FI.Extern) { this.trCall(bs,ctx,op,i.args,i.ds,out) }
+  }
+  MfSeg(out,if (this.point == start) MfResume(0,0) else MfResume(start+1,this.point))
+}
+partial fun MfTS.trList(&mut this,bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,id: U64): MfSeg {
+  var segs = Buf<Buf<FI>>()
+  segs.push(Buf<FI>())
+  var ranges = Buf<MfResume>()
+  var all = MfResume(0,0)
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    val part = this.trInst(bs,ctx,i)
+    if (this.error.len != 0) { return part }
+    if (part.range.lo == 0) { segs[segs.len-1].append(part.code) }
+    else {
+      ranges.push(part.range)
+      segs.push(part.code.share())
+      all = mfMergeResume(all,part.range)
+    }
+  }
+  var labs = Buf<Bytes>()
+  var nest = Buf<FI>()
+  for (j in 0u64 until ranges.len) {
+    labs.push(ll2(b"coro_res",lnum(this.labels)))
+    this.labels += 1
+  }
+  for (j in 0u64 until ranges.len) {
+    val cond = this.inRange(ranges[j],nest)
+    nest.push(FI.BrIf(cond,labs[j].share()))
+  }
+  nest.append(segs[0])
+  for (j in 0u64 until ranges.len) {
+    nest = mfInst(FI.Block(labs[j].share(),mfBody(bs,nest)))
+    nest.append(segs[j+1])
+  }
+  MfSeg(nest,all)
+}
+partial fun mfReplaceSave(bs: &mut Buf<Buf<FI>>,id: U64,save: &Buf<FI>): Buf<FI> {
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct && i.ds.len == 0 && i.args.len == 0 && feq(i.name,mfSaveMarker())) { out.append(save) }
+    else {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) {
+        val body = mfReplaceSave(bs,ids[k],save)
+        ids[k] = mfBody(bs,body)
+      }
+      out.push(mfRebuild(i,ids))
+    }
+  }
+  out
+}
+partial fun mfStepLocals(bs: &Buf<Buf<FI>>,id: U64,nw: &Buf<U64>,nr: &Buf<U64>,out: &mut Buf<U64>) {
+  var after = Buf<U64>.zeros(nr.len)
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][bs[id].len-1-j].share()
+    val ids = mfChildren(i)
+    var reads = Buf<U64>()
+    mfReadsI(i,reads)
+    if (ids.len == 0) {
+      var ds = Buf<U64>()
+      mfWritesI(i,ds)
+      for (q in 0u64 until ds.len) {
+        val d = ds[q]
+        if (nw[d] == 1 && after[d] == nr[d]) { out.push(d) }
+      }
+    }
+    for (q in 0u64 until ids.len) {
+      mfStepLocals(bs,ids[q],nw,nr,out)
+      reads.append(mfAccess(bs,ids[q],false))
+    }
+    for (q in 0u64 until reads.len) { after[reads[q]] += 1 }
+  }
+}
+partial fun mfCoroCount(bs: &Buf<Buf<FI>>,id: U64,n: U64,write: Bool): Buf<U64> {
+  val ds = mfAccess(bs,id,write)
+  var counts = Buf<U64>.zeros(n)
+  for (j in 0u64 until ds.len) { counts[ds[j]] += 1 }
+  counts
+}
+partial fun mfDetached(ctx: &MfCoroCtx,bs: &Buf<Buf<FI>>,id: U64,n: U64): Buf<U64> {
+  val ps = mfAll(bs,id)
+  var dests = Buf<U64>()
+  var allocs = Buf<U64>()
+  var uses = mfCoroCount(bs,id,n,false)
+  var wr = Buf<U64>.zeros(n)
+  var stores = Buf<MfLeaf>()
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Alloca) { allocs.push(i.d) }
+    if (i is FI.Extern && ctx.classify(i) is MfCoroOp.Spawn) { dests.append(i.ds) }
+    var base = mfAbsent()
+    var v = mfAbsent()
+    if (i is FI.Store) { base = i.addr.base; if (i.addr.index.w == 255) { v = i.v } }
+    if (i is FI.Vstore) { base = i.addr.base; if (i.addr.index.w == 255) { v = i.v } }
+    if (i is FI.Memset) { base = i.dst.base }
+    if (i is FI.Memcpy) { base = i.dst.base }
+    if (i is FI.CopyBytes) { base = i.dst.base }
+    if (i is FI.FillBytes) { base = i.dst.base }
+    if (base.w == 0) {
+      wr[base.v.truncU64()] += 1
+      if (v.w == 0) { stores.push(MfLeaf(v.v.truncU64(),base.v.truncU64())) }
+    }
+  }
+  var vals = Buf<U64>.zeros(n)
+  for (j in 0u64 until stores.len) {
+    val b = stores[j].size
+    if (mfHas(allocs,b) && wr[b] == uses[b]) { vals[stores[j].off] += 1 }
+  }
+  var detached = Buf<U64>()
+  for (j in 0u64 until dests.len) {
+    val d = dests[j]
+    if (uses[d] == vals[d]) { detached.push(d) }
+  }
+  detached
+}

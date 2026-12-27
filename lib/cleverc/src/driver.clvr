@@ -1,0 +1,77 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.Parsed
+import self.core.*
+import self.core_passes.*
+import self.flow.*
+import self.wire.*
+
+data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool)
+partial fun mirrorFrontend(fs: &mut Fs,src: &String,opts: &MirrorOptions): Result<ElabOutput,String> {
+  val p = wirePreludes(fs,opts.root,src)?
+  mirrorCheck(p,opts)
+}
+partial fun mirrorCheck(p: Parsed,opts: &MirrorOptions): Result<ElabOutput,String> {
+  val target = mpPlatformOfCross(opts.target) ?: return Err("invalid platform")
+  var parsed = p
+  val hooks = wireSurface(parsed)?
+  var sx = syntaxArena()
+  val ast = wireSource(parsed,sx)?
+  val raw = elabProgramRaw(sx,ast,false,null,Platform(target.os.utf8,target.arch.utf8),hooks)
+  if (raw is Err) { return Err(String(raw.error.share())) }
+  val x = raw!!
+  wirePasses(x.arena,x.program,opts.optimize)
+}
+partial fun mirrorFlow(checked: &ElabOutput,opts: &MirrorOptions): Result<FModule,String> {
+  val triple = if (opts.target == "darwin-arm64") b"arm64-apple-macos15.0"
+    else if (opts.target == "linux-arm64") b"aarch64-unknown-linux-gnu" else b"x86_64-unknown-linux-gnu"
+  var env = wireEnv(checked.arena,checked.program)
+  val options = mfOptOptions()
+  env.core.program.concSeed = options.seed
+  var m = mfEmptyModule(Bytes())
+  var notes = mfNotes()
+  var tail = false
+  for (i in 0u64 until checked.program.funcs.len) {
+    val f = checked.program.funcs[i].share()
+    if (f.inlineAlways && f.recGroup.len != 0) { return Err(String(f.pos.errorAt(b"recursive function cannot be inlined at every call"))) }
+    if (f.musttail) {
+      if (f.recGroup.len == 0) { return Err(String(f.pos.errorAt(b"@musttail requires recursion"))) }
+      for (k in 0u64 until f.recGroup.len) {
+        val j = checked.program.findFunc(f.recGroup[k])
+        if (j != null) {
+          val other = checked.program.funcs[j].share()
+          if (!other.musttail) { return Err(String(f.pos.errorAt(b"all functions of a @musttail group must be marked"))) }
+          if (other.preserveNone != f.preserveNone) { return Err(String(f.pos.errorAt(b"@musttail group requires one calling convention"))) }
+        }
+      }
+      tail = true
+    }
+  }
+  if (tail) {
+    val err = mfLowerProgram(env,triple.share(),m)
+    if (err.len != 0) { return Err(String(err)) }
+    val bad = mfTailCheck(m)
+    if (bad.len != 0) { return Err(String(bad[0].why.share())) }
+    m = mfEmptyModule(Bytes())
+  }
+  env.opts.assumes = opts.optimize
+  env.opts.unroll = opts.optimize && options.on(b"expand")
+  val err = mfLowerProgramWith(env,triple,m,notes)
+  if (err.len != 0) { return Err(String(err)) }
+  val gpu = wireGpu(env,m,notes)
+  if (gpu.len != 0) { return Err(String(gpu)) }
+  if (opts.optimize) {
+    var log = mfOptLog()
+    val msg = mfOptimizePlan(m,false,options,log,true)
+    if (msg.len != 0) { return Err(String(msg)) }
+    val schedule = mfSchedule(m)
+    if (schedule is Err) { return Err(String(schedule.error.share())) }
+  }
+  val legal = mfLegalizeC(m)
+  if (legal.len != 0) { return Err(String(legal)) }
+  mfTailRec(m,true)
+  val report = mfReport(env.core.program,m,true)
+  if (opts.requireNoAbort && !report.ok) { return Err(String(coreJoin(report.lines,b"\n"))) }
+  Ok(m)
+}

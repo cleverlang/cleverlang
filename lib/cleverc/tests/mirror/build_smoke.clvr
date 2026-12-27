@@ -1,0 +1,61 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.*
+
+data TestDriver(val trace: U64)
+impl BuildDriver for TestDriver {
+  fun cross(&mut this, platform: &String, root: &String): Result<CrossTarget,String> = Err("no target pack")
+  fun pool(&mut this, jobs: U64, commands: &Buf<ProcessCommand>): Result<Buf<ProcessOutput>,String> = Err("no process runner")
+  fun setExecutable(&mut this, path: &String): Result<Bool,String> = Err("no executable")
+  fun realPath(&mut this, path: &String): Result<String,String> = Ok(path.share())
+  fun parseResolved(&mut this, src: &String): Result<Bool,String> { this.trace = 1; Ok(true) }
+  fun checkAstStaged(&mut this, caps: Bool, platform: String?): Result<Bool,String> { this.trace *= 2; Ok(true) }
+  fun startSeal(&mut this, src: &String) { this.trace *= 3 }
+  fun joinChecksAndSeal(&mut this): Result<Bool,String> { this.trace *= 7; Err("first") }
+  fun exeMainCheck(&mut this, sandbox: Bool): Result<Bool,String> = Ok(true)
+  fun lowerStage(&mut this, optimize: Bool, proven: &Buf<Proven>, opts: &OptimizeOptions): Result<Bool,String> {
+    this.trace *= 5
+    Err("later")
+  }
+  fun prepare(&mut this, cid: &String): Buf<String> = Buf<String>()
+  fun optimizeCached(&mut this, hits: &Buf<FlowEntry>, parallel: Bool): Result<Optimized,String> = Err("no Flow")
+  fun finishStage(&mut this, optimize: Bool): Result<Bool,String> = Ok(true)
+  fun checkNoAbortBuild(&mut this): Result<Bool,String> = Ok(true)
+  fun checkFreestandingBuild(&mut this): Result<Bool,String> = Ok(true)
+  fun exeEntryLines(&mut this, sandbox: Bool): Result<Buf<String>,String> = Ok(Buf<String>())
+  fun ioRuntimeC(&mut this): Result<String,String> = Ok("runtime")
+  fun ioPreamble(&this): String = "pre"
+  fun emitCSplitWith(&mut this, host: &HostOpts, maxFnsPerUnit: U64): Result<SplitC,String> = Err("single")
+  fun emitCWith(&mut this, host: &HostOpts): Result<String,String> = Ok("clv_tasks_run()")
+}
+
+private partial fun main(io: Io): U8 {
+  val (out,err,_,fs,clock,_,_,args) = io
+  val rq = buildRequest("hi","test","out/hi")
+  val key = wholeKey(rq,"cid","ccid",false,"")
+  if (key != "831a38348b251200f281654d2116d3a6") { err.println(key.utf8); return 1 }
+  val obj = keyOf("ccid",rq.profile.compileFlags(false),hexStr("head"),"","unit","abc")
+  if (obj != "9a05a20462601d6fb394b417d9454168") { return 2 }
+  var kvs = Buf<StringPair>()
+  kvs.push(StringPair("opt-level","z"))
+  kvs.push(StringPair("debug","true"))
+  val profile = withOverrides(builtinProfile("release")!!,kvs)!!
+  if (strJoin(profile.compileFlags(true)," ") != "-std=c11 -w -Oz -g -flto=thin") { return 3 }
+  val r = BuildResult("bin",false,5,2,3,FlowStats(15,5,10,10),1293,false)
+  if (r.summary("test","dev","bin") != "built test (dev, 5 units: 2 cached, 3 compiled, Flow cache 5/15 hits) in 1.29s -> bin") { return 4 }
+  var driver = TestDriver(0)
+  val ctx = BuildContext(".","clever",".",1,false,Buf<StringPair>())
+  val r0 = pipeline(fs,clock,driver,rq,rq.host,ctx,"cid",false)
+  if (r0 !is Err) { return 5 }
+  if (r0.error != "first" || driver.trace != 210) { return 6 }
+  val units = emitUnits(driver,rq,rq.host,ctx.runtimeFiles)!!
+  if (!units.singleTU || !units.needsRt || units.units.len != 2 || units.units[1].first != "clever_rt") { return 7 }
+  var cross = rq.share()
+  cross.platform = "test"
+  val result = build(fs,clock,err,args,driver,ctx,cross)
+  if (result !is Err) { return 8 }
+  if (result.error != "no target pack") { return 9 }
+  out.println(b"ok")
+  0u8
+}

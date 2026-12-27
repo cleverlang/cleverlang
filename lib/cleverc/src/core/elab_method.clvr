@@ -1,0 +1,191 @@
+package cleverc
+
+// Elab.lean 5076–5099, 8487–8512 and 8584–8727.
+fun St.hasExtension(&this,m: &Bytes): Bool {
+  if (this.sfxIx) { return coreContains(this.extSfx,m) }
+  val suffix = coreCat(b"$",m)
+  for (i in 0u64 until this.decls.len) {
+    val n = this.decls[i].name.share()
+    if (n.len >= suffix.len && coreEq(corePart(n,n.len-suffix.len,n.len),suffix)) { return true }
+  }
+  false
+}
+partial fun ElabContext.elabExtMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  if (!this.s.hasExtension(m)) { return Ok(null) }
+  val saved = this.s.share()
+  val t = this.peekTy(h,recv)?
+  this.s = saved
+  if (t == null) { return Ok(null) }
+  val rn = this.a.types.tyHead(t)
+  if (rn == null) { return Ok(null) }
+  val direct = this.s.findDecl(coreEnclose(rn,b"$",m))
+  val k = if (direct == null && coreEq(rn,b"Bytes")) this.s.findDecl(coreCat(b"Buf$",m)) else direct
+  if (k != null) {
+    val x = this.s.decls[k].extra.share()
+    if (x is DeclExtra.Func) {
+      val actual = corePrepend(SyntaxArg(this.sx.exprs[recv].position(),null,recv,false),args)
+      return Ok(Some(this.elabFunCall(h,p,x.d,actual,exp,null)?))
+    }
+  }
+  if (this.a.types.ts[t].share() is Ty.Record) {
+    val cap = this.s.capModelOf(rn)
+    if (cap != null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"capability `",rn,b"` has no member `"),m,b"`"))) }
+  }
+  Ok(null)
+}
+partial fun ElabContext.elabMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val consumer = TempConsumer.Method(corePart(m,0u64,m.len),args.share())
+  val via = this.elabViaTempRoot(h,p,recv,consumer,exp)?
+  if (via != null) { return Ok(via) }
+  if (m.len == 0u64 || m[m.len-1u64] != 36u8) {
+    val user = this.elabUserMethod(h,p,recv,m,args,exp)?
+    if (user != null) { return Ok(user) }
+  }
+  this.elabBuiltinMethod(h,p,recv,builtinCall(m),args,exp,null)
+}
+partial fun ElabContext.elabUserMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  if (this.s.fnTypes.len != 0u64) {
+    val saved = this.mark()
+    val field = this.sx.member(p,recv,m,null)
+    val trial = this.elabExpr(h,field,null)
+    if (trial is Ok) {
+      val t = this.a.exprs[trial.value].typeId()
+      val pool = this.a.types.share()
+      this.rollback(saved)
+      this.a.types = pool
+      val ft = this.s.fnSig(this.a.types.ts[t])
+      if (ft != null) {
+        val e = this.sx.member(p,recv,m,null)
+        return Ok(Some(this.elabStoredCall(h,p,e,t,args,exp)?))
+      }
+    } else { this.rollback(saved) }
+  }
+  if (coreEq(m,b"await")) {
+    val e = this.elabAwait(h,p,recv,args,exp)?
+    if (e != null) { return Ok(Some(e)) }
+  }
+  if (coreEq(m,b"start")) {
+    val e = this.elabActorStart(h,p,recv,args,exp)?
+    if (e != null) { return Ok(Some(e)) }
+  }
+  if (coreEq(m,b"share")) {
+    val e = this.elabLockedNew(h,p,recv,args,exp)?
+    if (e != null) { return Ok(Some(e)) }
+  }
+  val e3 = this.elabLockedCall(h,p,recv,m,args,exp)?
+  if (e3 != null) { return Ok(Some(e3)) }
+  val e4 = this.elabActorSend(h,p,recv,m,args,exp)?
+  if (e4 != null) { return Ok(Some(e4)) }
+  if (coreEq(m,b"send") || coreEq(m,b"receive")) {
+    val e = this.elabChannelOp(h,p,recv,m,args,exp)?
+    if (e != null) { return Ok(Some(e)) }
+  }
+  val e6 = this.elabAtomicOp(h,p,recv,m,args,exp)?
+  if (e6 != null) { return Ok(Some(e6)) }
+  val e7 = this.elabTraitMethod(h,p,recv,m,args,exp)?
+  if (e7 != null) { return Ok(Some(e7)) }
+  this.elabExtMethod(h,p,recv,m,args,exp)
+}
+partial fun ElabContext.copyAllowed(&mut this,recv: U64,t: U64?): Bool {
+  if (t == null) { return true }
+  val env = this.s.datas.share()
+  val gen = this.a.types.genericRecord(env,t)
+  val ty = this.a.types.ts[t].share()
+  if (gen != null || ty is Ty.Record) { return true }
+  if (!ty.isAdt()) { return false }
+  val e = this.sx.exprs[recv].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) {
+      val n = this.s.f.lookupNarrow(l.uname)
+      if (n != null) { val v = n; return v is Narrow.Variant }
+    }
+  }
+  false
+}
+fun TypePool.adtBuiltin(&this,m: &Bytes,t: U64?): Bool {
+  val opt = coreEq(m,b"isSome") || coreEq(m,b"isNull") || coreEq(m,b"unwrapOr")
+  val res = coreEq(m,b"isOk") || coreEq(m,b"isErr") || coreEq(m,b"ok") || coreEq(m,b"unwrapOr")
+  if (t == null) { return opt || res }
+  (opt && this.ts[t].optionArg() != null) || (res && this.ts[t].resultArgs() != null)
+}
+fun functionHint(m: &Bytes): Bool =
+  coreEq(m,b"rotl") || coreEq(m,b"rotr") || coreEq(m,b"mulWide") || coreEq(m,b"mulHi") || coreEq(m,b"addCarry") || coreEq(m,b"subBorrow") || coreEq(m,b"select") || coreEq(m,b"clz") || coreEq(m,b"ctz") || coreEq(m,b"byteSwap")
+partial fun ElabContext.elabBuiltinMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?,thisTy: U64?): Result<U64,Bytes> {
+  val fp = this.elabFloatMethod(h,p,recv,m,args,exp,thisTy)?
+  if (fp != null) { return Ok(fp) }
+  if (coreEq(m,b"copy") && this.copyAllowed(recv,thisTy)) { return this.elabCopy(h,p,recv,args,exp) }
+  val x = this.sx.exprs[recv].share()
+  if (x is SyntaxExpr.Ident) {
+    if (coreEq(x.name,b"Bytes") && this.s.freeTypeName(x.name)) {
+      val u = this.a.types.intern(tyU8())
+      return this.elabBufStatic(h,p,u,m,args,exp)
+    }
+    if (coreEq(x.name,b"String") && this.s.freeTypeName(x.name)) {
+      if (coreEq(m,b"fromUtf8")) { return this.elabStrOfBytes(h,p,args,exp,true) }
+      return Err(p.errorAt(coreEnclose(b"unknown function `String.",m,b"` (strings are made by literals, templates, `String(bytes)` and `String.fromUtf8(bytes)`)")))
+    }
+  }
+  val str = this.elabStrMethod(h,p,recv,m,args,exp)?
+  if (str != null) { return Ok(str) }
+  val map = this.elabMapMethod(h,p,recv,m,args,exp)?
+  if (map != null) { return Ok(map) }
+  val buf = this.elabBufMethod(h,p,recv,m,args,exp,thisTy)?
+  if (buf != null) { return Ok(buf) }
+  val read = this.elabBufRead(h,p,recv,m,args,exp,thisTy)?
+  if (read != null) { return Ok(read) }
+  val member = this.elabEnumMember(h,p,recv,m,Some(args.share()),exp)?
+  if (member != null) { return Ok(member) }
+  if (this.a.types.adtBuiltin(m,thisTy)) {
+    val r = this.elabExpr(h,recv,null)?
+    val e = this.elabAdtMethod(h,p,r,m,args,exp)?
+    if (e != null) { return Ok(e) }
+    if (namedArgs(args)) { return Err(p.errorAt(coreEnclose(b"unknown method `",m,b"`"))) }
+    return this.primMethod(h,p,m,PrimSource.Core(r),args,exp,PrimUnknown.Method)
+  }
+  val slice = this.elabSliceMethod(h,p,recv,m,args,exp,thisTy)?
+  if (slice != null) { return Ok(slice) }
+  val conv = convTarget(m)
+  if (conv != null) { return this.elabConversion(h,p,recv,m,args,exp,thisTy,conv) }
+  if (thisTy != null) { if (!this.a.types.ts[thisTy].isVec()) { return Err(p.errorAt(coreEnclose(b"unknown method `",m,b"`"))) } }
+  if (coreEq(m,b"storeLe") || coreEq(m,b"storeBe") || coreEq(m,b"store")) { return this.elabVecStore(h,p,recv,m,args,exp) }
+  if (coreEq(m,b"storePartial")) { return this.elabVecStorePartial(h,p,recv,args,exp) }
+  if ((thisTy != null && !coreContains(h.vecMethods,m)) || namedArgs(args)) { return Err(p.errorAt(coreEnclose(b"unknown method `",m,b"`"))) }
+  val hint = if (functionHint(m)) coreEnclose(coreEnclose(b" (`",m,b"` is a function: write `"),m,b"(x, ...)`)") else b""
+  this.primMethod(h,p,m,PrimSource.Syntax(recv),args,exp,PrimUnknown.Help(hint))
+}
+partial fun ElabContext.tryThisMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,t: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val saved = this.mark()
+  val trial = this.elabUserMethod(h,p,recv,m,args,exp)
+  val e = when (trial) {
+    is Ok -> trial.value
+    is Err -> {
+      if (!coreFindText(trial.error,coreEnclose(b".",m,b"` has no receiver: call it as "))) { return Err(trial.error.share()) }
+      this.rollback(saved)
+      this.elabExtMethod(h,p,recv,m,args,exp)?
+    }
+  }
+  if (e != null) { return Ok(e) }
+  this.elabBuiltinMethod(h,p,recv,m,args,exp,Some(t))
+}
+partial fun ElabContext.elabThisMethod(&mut this,h: &ResolveHooks,p: Pos,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val l = this.s.f.lookupLocal(b"this")
+  if (l == null) { return Ok(null) }
+  if (m.len != 0u64 && m[m.len-1u64] == 36u8) { return Ok(null) }
+  val t = this.localViewTy(l)
+  var recv = this.sx.ident(p,b"this")
+  if (t != l.ty && this.heapTyE(h,t)?) { recv = this.sx.addExpr(SyntaxExpr.Field(p,recv,b"$some")) }
+  val ty = this.a.types.ts[t].share()
+  if (coreEq(m,b"len") && (ty.isBuf() || ty is Ty.Str || ty.isSlice() || ty is Ty.Array)) {
+    if (args.len != 0u64) { return Err(p.errorAt(b"`len` takes no arguments")) }
+    val e = this.sx.addExpr(SyntaxExpr.Field(p,recv,b"len"))
+    return Ok(Some(this.elabExpr(h,e,exp)?))
+  }
+  val saved = this.mark()
+  val trial = this.tryThisMethod(h,p,recv,t,m,args,exp)
+  if (trial is Err) {
+    if (isNotThisMethodErr(p,m,trial.error)) { this.rollback(saved); return Ok(null) }
+    return Err(trial.error.share())
+  }
+  Ok(Some(trial?))
+}

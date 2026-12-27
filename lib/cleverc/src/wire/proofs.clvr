@@ -1,0 +1,111 @@
+package cleverc
+
+import self.syntax.{trimAscii,natOf}
+import self.core_passes.*
+import self.flow.flowIndex
+import std.strings.*
+
+data WireLaw(val name: String,val pos: MpPos,val proof: String?,val edges: Buf<U64>)
+partial fun wireTactics(s: &String,ns: &mut Buf<String>): String {
+  val lines = s.split("\n")
+  for (j in 0u64 until lines.size()) {
+    val raw = lines.at(j).split("//").at(0)
+    val parts = raw.split(";")
+    for (k in 0u64 until parts.size()) {
+      val t = trimAscii(parts.at(k))
+      val tight = t.replace(" ","").replace("\t","")
+      var valid = tight == "" || tight == "bv" || tight == "linear" || tight == "ring" ||
+        tight == "modp" || tight == "decide" || tight == "rfl" || tight == "intro"
+      if (tight.startsWith("bv(timeout=") && tight.endsWith(")")) {
+        val n = natOf(mpPart(tight.utf8,11,tight.utf8.len-1)) ?: 0u64
+        valid = n > 0
+      }
+      val op = t.split(" ").at(0)
+      val args = trimAscii(mpPart(t.utf8,op.utf8.len,t.utf8.len))
+      if (op == "exact" || op == "use") {
+        val name = trimAscii(args.split("(").at(0))
+        if (name != "") { ns.push(name); valid = true }
+      }
+      if (op == "rw" || op == "rewrite" || op == "simp") {
+        var body = args.share()
+        if (op == "simp" && args.startsWith("[") && args.endsWith("]")) { body = mpPart(args.utf8,1,args.utf8.len-1) }
+        val items = body.split(",")
+        for (i in 0u64 until items.size()) {
+          val name = trimAscii(items.at(i))
+          if (name != "") { ns.push(name); valid = true }
+        }
+        if (op == "simp") { valid = true }
+      }
+      if ((op == "cases" || op == "induction") && args != "") { valid = true }
+      if (!valid) { return "unknown proof tactic `$t` (a Lean proof starts with `lean:`)" }
+    }
+  }
+  ""
+}
+partial fun wireLeanNames(s: &String): Buf<String> {
+  val text = s.replace("«","").replace("»","")
+  val b = text.utf8
+  var out = Buf<String>()
+  var start = 0u64
+  for (j in 0u64 until b.len+1) {
+    val c = if (j == b.len) 0u8 else b[j]
+    if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 36 || c >= 128)) {
+      if (j > start) {
+        out.push(mpPart(b,start,j))
+        for (k in start until j) { if (b[k] == 46 && k+1 < j) { out.push(mpPart(b,k+1,j)) } }
+      }
+      start = j+1
+    }
+  }
+  out
+}
+partial fun wireVisitLaw(nodes: &Buf<WireLaw>,state: &mut Buf<U8>,id: U64): String {
+  if (state[id] == 1) { return mpError(nodes[id].pos,"law cycle involving `${nodes[id].name}`") }
+  if (state[id] == 2) { return "" }
+  state[id] = 1
+  for (i in 0u64 until nodes[id].edges.len) {
+    val msg = wireVisitLaw(nodes,state,nodes[id].edges[i])
+    if (msg != "") { return msg }
+  }
+  state[id] = 2
+  ""
+}
+partial fun wireProofs(p: &MpProgram): String {
+  var ns = Buf<WireLaw>()
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    ns.push(WireLaw(l.name.share(),l.proofPos,l.proof.share(),Buf<U64>()))
+  }
+  for (i in 0u64 until p.funcs.len) {
+    for (j in 0u64 until p.funcs[i].posts.len) {
+      val q = p.funcs[i].posts[j].share()
+      ns.push(WireLaw("${p.funcs[i].name}.ensures.$j",q.proofPos,q.proof.share(),Buf<U64>()))
+    }
+  }
+  var names = flowIndex(ns.len)
+  for (i in 0u64 until ns.len) { names.add(ns[i].name.utf8) }
+  for (i in 0u64 until ns.len) {
+    val proof = ns[i].proof.share()
+    if (proof != null) {
+      val t = trimAscii(proof)
+      var deps = Buf<String>()
+      val lean = t.startsWith("lean:")
+      if (lean) { deps = wireLeanNames(mpPart(t.utf8,5,t.utf8.len).replace(".ensures_",".ensures.")) }
+      else {
+        val err = wireTactics(t,deps)
+        if (err != "") { return mpError(ns[i].pos,err) }
+      }
+      for (j in 0u64 until deps.len) {
+        val k = names.find(deps[j].utf8)
+        if (k == 0 && !lean) { return mpError(ns[i].pos,"the proof of `${ns[i].name}` uses `${deps[j]}`, which is not a law of this program (a Lean proof starts with `lean:`)") }
+        if (k != 0 && (!lean || k != i+1)) { ns[i].edges.push(k-1) }
+      }
+    }
+  }
+  var state = Buf<U8>.zeros(ns.len)
+  for (i in 0u64 until ns.len) {
+    val msg = wireVisitLaw(ns,state,i)
+    if (msg != "") { return msg }
+  }
+  ""
+}

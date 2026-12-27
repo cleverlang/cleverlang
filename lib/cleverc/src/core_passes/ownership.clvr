@@ -1,0 +1,408 @@
+package cleverc
+
+partial fun moWrites(ir: &MpIR, r: &String, id: U64): Bool {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.Assign || f is MpForm.RefMutArg) {
+    if (mpRoot(ir, x.kids[0]) == r) { return true }
+  }
+  if (f is MpForm.SliceOp) {
+    if (mpWrites(f.op.kind)) {
+      val n = mpSlicePlaces(ir, x)
+      if (n > 0 && mpRoot(ir, x.kids[0]) == r) { return true }
+      if (n > 1 && f.op.kind == "bufSwap" && mpRoot(ir, x.kids[1]) == r) { return true }
+    }
+  }
+  for (i in 0u64 until x.kids.len) { if (moWrites(ir, r, x.kids[i])) { return true } }
+  if (f is MpForm.ForChunks) {
+    val n = mpChunkCount(ir, x)
+    for (i in 0u64 until n) {
+      val b = ir.node(x.kids[i])
+      val chunk = b.form.share()
+      if (chunk is MpForm.Chunk) {
+        if (chunk.mode == "refMut" && mpRoot(ir, b.kids[0]) == r) {
+          for (j in n until x.kids.len) { if (moWrites(ir, chunk.name, x.kids[j])) { return true } }
+        }
+      }
+    }
+  }
+  false
+}
+partial fun moMentions(ir: &MpIR, r: &String, id: U64): Bool {
+  val x = ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.Var) { return r == f.name }
+  if (f is MpForm.PVar) { return r == f.name }
+  if (f is MpForm.PConst) { return r == f.name }
+  for (i in 0u64 until x.kids.len) { if (moMentions(ir, r, x.kids[i])) { return true } }
+  false
+}
+partial fun moRange(ir: &MpIR, id: U64): Bool {
+  val x = ir.node(id)
+  if (!(x.form is MpForm.Sub || x.form is MpForm.Records)) { return false }
+  val b = ir.node(x.kids[0])
+  b.form is MpForm.PVar || moRange(ir, x.kids[0])
+}
+partial fun moDisjoint(ir: &MpIR, block: U64, a: U64, b: U64): Bool {
+  if (block == 0 || !moRange(
+    ir,
+    a
+  ) || !moRange(ir, b) || mpRoot(ir, a) != mpRoot(ir, b)) { return false }
+  val x = ir.node(block)
+  for (i in 1u64 until x.kids.len) {
+    val s = ir.node(x.kids[x.kids.len - i - 1])
+    if (!(s.form is MpForm.Expr)) { return false }
+    val e = ir.node(s.kids[0])
+    val f = e.form.share()
+    if (f is MpForm.SliceOp) {
+      if (f.op.kind != "disjoint" || mpSlicePlaces(ir, e) != 2) { return false }
+      val l = e.kids[0]
+      val r = e.kids[1]
+      if ((mpNodeEq(
+        ir,
+        l,
+        a
+      ) && mpNodeEq(ir, r, b)) || (mpNodeEq(ir, l, b) && mpNodeEq(ir, r, a))) { return true }
+    } else { return false }
+  }
+  false
+}
+partial fun moShared(ir: &MpIR, n: &String, fn: &String, a: U64, b: U64, mutB: Bool): String {
+  val x = ir.node(a)
+  val y = ir.node(b)
+  if ((x.form is MpForm.PVar && moRange(ir, b)) || (y.form is MpForm.PVar && moRange(ir, a))) {
+    return "`${fn}` passes all of `${n}` while borrowing part of it in another argument; pass two `sub` views of disjoint ranges instead"
+  }
+  if (moRange(
+    ir,
+    a
+  ) && moRange(
+    ir,
+    b
+  )) { return "`${n}` is borrowed twice by `${fn}` (at least once as `&mut`) without an overlap check" }
+  val what = if (mutB) "passed as `&mut`" else "borrowed"
+  "`${n}` is passed as `&mut` to `${fn}` and also ${what} in another argument of the same call"
+}
+data MoState(val binders: Buf<MpPair>, val errors: Buf<String>, val funcIx: MpNameMap)
+partial fun moDescribe(b: &String): String {
+  if (b == "val") { return "a `val` (declare it with `var` to make it mutable)" }
+  if (b == "var") { return "a `var`" }
+  if (b == "forVar") { return "a `for` loop variable" }
+  if (b == "own") { return "a by-value parameter (declare it `&mut` to modify the caller's value)" }
+  if (b == "ref") { return "a `&` (read-only) parameter" }
+  "a `&mut` parameter"
+}
+partial fun moBinder(s: &MoState, n: &String): String {
+  for (i in 0u64 until s.binders.len) {
+    val j = s.binders.len - 1 - i
+    if (s.binders[j].name == n) { return s.binders[j].value.share() }
+  }
+  ""
+}
+partial fun MoState.err(&mut this, p: MpPos, msg: &String) {
+  if (this.errors.len == 0) { this.errors.push(mpError(p, msg)) }
+}
+partial fun MoState.bind(&mut this, p: MpPos, n: &String, b: &String) {
+  if (moBinder(this, n) != "") { this.err(p, "binder `${n}` is declared twice") }
+  this.binders.push(MpPair(n.share(), b.share()))
+}
+partial fun moVar(s: &mut MoState, p: MpPos, name: &String, m: &String) {
+  val n = mpDisplay(name)
+  val b = moBinder(s, name)
+  if (b == "") { s.err(p, "unknown variable `${n}`") }
+  else if (b == "own" || b == "ref" || b == "refMut") {
+    if (m != b) { s.err(p, "borrow mode mismatch for parameter `${n}`") }
+  } else if (m != "own") { s.err(p, "local `${n}` used as a borrowed parameter") }
+}
+partial fun moMut(ir: &MpIR, s: &mut MoState, p: MpPos, what: &String, id: U64) {
+  val r = mpRoot(ir, id)
+  val root = mpPlaceRoot(ir, id)
+  if (root.form is MpForm.PConst) { s.err(p, "${what} `${r}`: it is a constant") }
+  val n = mpDisplay(r)
+  val b = moBinder(s, r)
+  if (b == "") { s.err(p, "${what} `${n}`: unknown variable") }
+  else if (b != "var" && b != "refMut") {
+    val desc = moDescribe(b)
+    s.err(p, "${what} `${n}`: it is ${desc}")
+  }
+}
+partial fun mpArgMode(f: &MpForm): String =
+  if (f is MpForm.ValArg) "own" else if (f is MpForm.RefMutArg) "refMut" else "ref"
+partial fun moCall(
+  prog: &MpProgram,
+  s: &mut MoState,
+  p: MpPos,
+  fn: &String,
+  ks: &Buf<U64>,
+  block: U64,
+  loop: U64
+) {
+  val ir = prog.ir.share()
+  val j = s.funcIx.find(fn)
+  if (j == 0) { s.err(p, "call to unknown function `${fn}`")
+    return }
+  val ps = prog.funcs[j - 1].params.share()
+  val n = ps.len
+  val got = ks.len
+  if (n != got) { s.err(p, "`${fn}` takes ${n} arguments, got ${got}")
+    return }
+  for (i in 0u64 until n) {
+    if (ps[i].mode != mpArgMode(ir.nodes[ks[i] - 1].form)) {
+      val name = ps[i].name.share()
+      s.err(p, "argument for parameter `${name}` of `${fn}` is passed with the wrong borrow mode")
+      return
+    }
+  }
+  for (i in 0u64 until n) {
+    val a = ir.node(ks[i])
+    val pl = a.kids[0]
+    if (a.form is MpForm.RefMutArg) {
+      val root = mpPlaceRoot(ir, pl)
+      if (root.form is MpForm.PConst) {
+        val r = mpRoot(ir, pl)
+        s.err(p, "cannot pass constant `${r}` as `&mut` to `${fn}`")
+      }
+    }
+    moCheck(prog, s, p, pl, 0, loop)
+    if (a.form is MpForm.RefMutArg) { moMut(ir, s, p, "cannot pass as `&mut` to `${fn}`", pl) }
+    if (s.errors.len != 0) { return }
+  }
+  for (i in 0u64 until n) {
+    val a = ir.node(ks[i])
+    if (a.form is MpForm.RefMutArg) {
+      val pl = a.kids[0]
+      val r = mpRoot(ir, pl)
+      val name = mpDisplay(r)
+      for (k in 0u64 until n) {
+        if (k != i) {
+          val b = ir.node(ks[k])
+          val q = b.kids[0]
+          if ((b.form is MpForm.RefArg || b.form is MpForm.RefMutArg) && mpRoot(
+            ir,
+            q
+          ) == r && !moDisjoint(
+            ir,
+            block,
+            pl,
+            q
+          )) {
+            s.err(p, moShared(ir, name, fn, pl, q, b.form is MpForm.RefMutArg))
+            return
+          }
+          if (moWrites(ir, r, q)) {
+            s.err(
+              p,
+              "`${name}` is passed as `&mut` to `${fn}` and modified by another argument of the same call"
+            )
+            return
+          }
+        }
+      }
+    }
+  }
+  for (i in 0u64 until n) {
+    val a = ir.node(ks[i])
+    if (a.form is MpForm.RefArg) {
+      val pl = a.kids[0]
+      val r = mpRoot(ir, pl)
+      for (k in i + 1 until n) {
+        val b = ir.node(ks[k])
+        val id = if (b.form is MpForm.RefMutArg && moDisjoint(
+          ir,
+          block,
+          pl,
+          b.kids[0]
+        )) b.kids[0] else ks[k]
+        if (moWrites(ir, r, id)) {
+          val name = mpDisplay(r)
+          s.err(
+            p,
+            "`${name}` is borrowed by `${fn}` and modified by a later argument of the same call"
+          )
+          return
+        }
+      }
+    }
+  }
+}
+
+partial fun moCheck(prog: &MpProgram, s: &mut MoState, p: MpPos, id: U64, block: U64, loop: U64) {
+  if (s.errors.len != 0 || id == 0) { return }
+  val ir = prog.ir.share()
+  val x = ir.node(id)
+  val f = x.form.share()
+  val q = mpPick(x.pos, p)
+  val ks = x.kids.share()
+  var start = 0u64
+  var inner = loop
+  when (f) {
+    is MpForm.Var -> moVar(s, p, f.name, f.mode)
+    is MpForm.PVar -> moVar(s, p, f.name, f.mode)
+    is MpForm.Call -> {
+      moCall(prog, s, q, f.callee, ks, block, loop)
+      return
+    }
+    MpForm.Assign -> {
+      moCheck(prog, s, q, ks[0], 0, loop)
+      moMut(ir, s, q, "cannot assign to", ks[0])
+      start = 1
+    }
+    MpForm.Brk -> {
+      if (loop == 0) { s.err(q, "`break` outside a loop") }
+      if (loop == 2) { s.err(q, "`break` cannot leave a `par for` body") }
+    }
+    is MpForm.ForRange -> {
+      start = 2
+      for (i in 0u64 until start) { moCheck(prog, s, q, ks[i], 0, loop) }
+      s.bind(q, f.name, "forVar")
+      inner = 1
+    }
+    is MpForm.While -> {
+      start = if (f.hasMeasure) 2u64 else 1u64
+      for (i in 0u64 until start) { moCheck(prog, s, q, ks[i], 0, loop) }
+      inner = 1
+    }
+    is MpForm.ForChunks -> {
+      start = mpChunkCount(ir, x)
+      var names = Buf<String>()
+      var modes = Buf<String>()
+      var roots = Buf<String>()
+      for (i in 0u64 until start) {
+        val b = ir.node(ks[i])
+        val a = b.form.share()
+        if (a is MpForm.Chunk) {
+          moCheck(prog, s, q, b.kids[0], 0, loop)
+          if (a.mode == "refMut") { moMut(ir, s, q, "cannot take `&mut` chunks of", b.kids[0]) }
+          names.push(a.name.share())
+          modes.push(a.mode.share())
+          roots.push(mpRoot(ir, b.kids[0]))
+        }
+      }
+      for (i in 0u64 until start) {
+        if (modes[i] == "refMut") {
+          for (j in 0u64 until start) {
+            if (i != j && roots[i] == roots[j]) {
+              val n = mpDisplay(roots[i])
+              s.err(
+                q,
+                "`${n}` is a writable source of this chunk loop and also another source; the sources must be different variables"
+              )
+              return
+            }
+          }
+        }
+      }
+      for (i in 0u64 until start) {
+        for (j in start until ks.len) {
+          if (moMentions(ir, roots[i], ks[j])) {
+            val n = mpDisplay(roots[i])
+            s.err(
+              q,
+              "`${n}` is a source of this chunk loop and cannot be used inside its body (use the chunk variable)"
+            )
+            return
+          }
+        }
+      }
+      s.bind(q, f.idx, "forVar")
+      for (i in 0u64 until start) { s.bind(q, names[i], modes[i]) }
+      inner = if (f.par == "seq") 1u64 else 2u64
+    }
+    else -> {}
+  }
+  for (i in start until ks.len) {
+    val pairs = if (f is MpForm.Block && i + 1 == ks.len) id else 0u64
+    moCheck(prog, s, q, ks[i], pairs, inner)
+  }
+  if (f is MpForm.Let) { s.bind(q, f.name, if (f.mutable) "var" else "val") }
+  if (f is MpForm.LetTuple) {
+    for (i in 0u64 until f.names.len) { if (f.names[i].name != "") { s.bind(
+      q,
+      f.names[i].name,
+      "val"
+    ) } }
+  }
+  if (f is MpForm.SliceOp) {
+    val n = mpSlicePlaces(ir, x)
+    if (mpWrites(f.op.kind) && n > 0) {
+      moMut(ir, s, q, "cannot write through", ks[0])
+      if (f.op.kind == "bufSwap" && n > 1) { moMut(ir, s, q, "cannot write through", ks[1]) }
+    }
+    if (f.op.kind == "copyFrom" && n == 2 && mpRoot(ir, ks[0]) == mpRoot(ir, ks[1]) && !moDisjoint(
+      ir,
+      block,
+      ks[0],
+      ks[1]
+    )) {
+      val r = mpDisplay(mpRoot(ir, ks[0]))
+      s.err(
+        q,
+        "`copyFrom`: source and destination are both `${r}`; use two `sub` views of it (their overlap is checked) or two different variables"
+      )
+    }
+  }
+}
+partial fun moRun(p: &MpProgram, funcIx: &MpNameMap, w: &String, init: &Buf<MpPair>, pos: MpPos, id: U64): String {
+  var s = MoState(init.share(), Buf<String>(), funcIx.share())
+  moCheck(p, s, pos, id, 0, 0)
+  if (s.errors.len == 0) { return "" }
+  val e = s.errors[0].share()
+  "${e} (in ${w})"
+}
+partial fun mpOwnershipCheckProgram(p: &MpProgram): String {
+  val funcIx = mpFuncMap(p.funcs)
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    var init = Buf<MpPair>()
+    for (j in 0u64 until f.params.len) {
+      val q = f.params[j].share()
+      for (k in 0u64 until j) {
+        if (f.params[k].name == q.name) { return mpError(
+          f.pos,
+          "duplicate parameter `${q.name}` of `${f.name}`"
+        ) }
+      }
+      init.push(MpPair(q.name.share(), q.mode.share()))
+    }
+    val err = moRun(p, funcIx, "function `${f.name}`", init, f.pos, f.body)
+    if (err != "") { return err }
+    for (j in 0u64 until f.pres.len) {
+      val r = f.pres[j].share()
+      val e = moRun(p, funcIx, "`requires` of `${f.name}`", init, r.pos, r.clause)
+      if (e != "") { return e }
+    }
+    for (j in 0u64 until f.params.len) {
+      val q = f.params[j].share()
+      if (q.mode == "refMut") { init.push(MpPair("old.${q.name}", "ref")) }
+    }
+    val ret = p.ir.ty(f.ret)
+    if (ret.kind == "tuple") {
+      for (k in 0u64 until ret.args.len) { init.push(MpPair("result.${k}", "val")) }
+    } else { init.push(MpPair("result", "val")) }
+    for (j in 0u64 until f.posts.len) {
+      val r = f.posts[j].share()
+      val e = moRun(p, funcIx, "`ensures` of `${f.name}`", init, r.pos, r.claim)
+      if (e != "") { return e }
+    }
+  }
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    var init = Buf<MpPair>()
+    for (j in 0u64 until l.params.len) {
+      val q = l.params[j].share()
+      if (q.mode != "own") { return mpError(
+        l.pos,
+        "law parameter `${q.name}` of `${l.name}` must be passed by value"
+      ) }
+      init.push(MpPair(q.name.share(), "own"))
+    }
+    val e = moRun(p, funcIx, "law `${l.name}`", init, l.pos, l.claim)
+    if (e != "") { return e }
+  }
+  for (i in 0u64 until p.consts.len) {
+    val c = p.consts[i].share()
+    val e = moRun(p, funcIx, "constant `${c.name}`", Buf<MpPair>(), c.pos, c.init)
+    if (e != "") { return e }
+  }
+  ""
+}

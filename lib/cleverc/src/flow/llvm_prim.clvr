@@ -1,0 +1,173 @@
+package cleverc
+
+// Repr strings are the keys in Serial.primTable. Split identifiers at
+// namespace boundaries and keep numeric parameters in constructor order.
+// The spelling (including Lean's pretty-printer line breaks) stays in FI.
+data LPrim(val words: Buf<Bytes>, val nums: Buf<U64>, val signs: Buf<Bool>)
+partial fun ldigit(b: U8): Bool = b >= 48u8 && b <= 57u8
+partial fun lletter(b: U8): Bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+partial fun lprim(p: &Bytes): LPrim {
+  var words = Buf<Bytes>()
+  var nums = Buf<U64>()
+  var signs = Buf<Bool>()
+  var j = 0u64
+  while (j < p.len) {
+    if (p[j] == 119u8 && j+1u64 < p.len && ldigit(p[j+1u64])) { j = j+1u64 }
+    if (ldigit(p[j])) {
+      var n = 0u64
+      while (j < p.len && ldigit(p[j])) { n = n*10u64+(p[j]-48u8).toU64(); j = j+1u64 }
+      nums.push(n)
+    } else if (lletter(p[j])) {
+      var word = Bytes()
+      while (j < p.len && (lletter(p[j]) || ldigit(p[j]))) { word.push(p[j]); j = j+1u64 }
+      if (j == p.len || p[j] != 46u8) {
+        if (feq(word,b"true") || feq(word,b"false")) { signs.push(feq(word,b"true")) }
+        else if (!feq(word,b"fast")) { words.push(word) }
+      }
+    } else { j = j+1u64 }
+  }
+  LPrim(words,nums,signs)
+}
+partial fun LPrim.op(&this, s: &Bytes): Bool = this.words.len > 1u64 && feq(this.words[1],s)
+partial fun LPrim.sub(&this, s: &Bytes): Bool = this.words.len > 2u64 && feq(this.words[2],s)
+partial fun LPrim.num(&this, i: U64): U64 = if (i < this.nums.len) this.nums[i] else 0u64
+partial fun LPrim.flag(&this, i: U64): Bool = i < this.signs.len && this.signs[i]
+
+partial fun LL.primitive(&mut this,c: &mut LFunc,ds: &Buf<U64>,prim: &Bytes,args: &Buf<FOp>) {
+  val op = lprim(prim)
+  if (op.words.len < 2u64 || args.len == 0u64 || ds.len == 0u64) { this.fail(); return }
+  var vs = Buf<Bytes>()
+  for (j in 0u64 until args.len) { vs.push(this.value(c,args[j])) }
+  var results = Buf<Bytes>()
+  if (feq(op.words[0],b"vec")) { this.vector(op,vs,results) }
+  else if (feq(op.words[0],b"float")) { results.push(this.floating(op,vs)) }
+  else if (feq(op.words[0],b"ct")) { results.push(this.secretOp(op,vs)) }
+  else if (feq(op.words[0],b"scalar")) { this.scalar(op,vs,results) }
+  if (ds.len != results.len) { this.fail(); return }
+  for (j in 0u64 until ds.len) { this.assign(c,ds[j],results[j].share()) }
+}
+
+partial fun LL.scalar(&mut this,op: &LPrim,vs: &Buf<Bytes>,out: &mut Buf<Bytes>) {
+  val w = op.num(0u64)
+  val t = lint(w)
+  val a = vs[0].share()
+  if (op.op(b"addCarry") || op.op(b"subBorrow")) {
+    val instr = if (op.op(b"addCarry")) b"uadd" else b"usub"
+    var c = Bytes()
+    var k = Bytes()
+    val x = this.overflow(instr,w,a,vs[1],c)
+    val carry = this.resize(1u64,w,vs[2])
+    out.push(this.overflow(instr,w,x,carry,k))
+    out.push(this.bind(ll4(b"or i1 ", c, b", ", k)))
+  } else if (op.op(b"expect") || (op.op(b"byteSwap") && w <= 8u64)) { out.push(a) }
+  else if (op.op(b"byteSwap")) { out.push(this.unary(ll2(b"bswap.", t),t,t,a)) }
+  else if (op.op(b"clz") || op.op(b"ctz")) {
+    val fn = if (op.op(b"clz")) b"ctlz" else b"cttz"
+    val md = if (w < 2u64) b"" else ll7(b", !range !{", t, b" 0, ", t, b" ", lnum(w+1u64), b"}")
+    out.push(this.intrinsic(ll3(fn, b".", t),t,ll2(t, b", i1"),ll4(t, b" ", a, b", i1 false"),md))
+  } else if (op.op(b"select")) {
+    val ty = lty(FTy(w,op.num(1u64)))
+    out.push(this.bind(ll10(b"select i1 ", a, b", ", ty, b" ", vs[1], b", ", ty, b" ", vs[2])))
+  } else { this.fail() }
+}
+
+partial fun LL.barrier(&mut this, x: &Bytes): Bytes =
+  this.bind(ll3(b"call i64 asm sideeffect \"\", \"=r,0\"(i64 ", x, b")"))
+
+partial fun LL.secretOp(&mut this,op: &LPrim,vs: &Buf<Bytes>): Bytes {
+  if (op.op(b"declassify")) { return vs[0].share() }
+  if (op.op(b"ctBool")) {
+    val x = this.resize(1u64,64u64,vs[0])
+    return this.barrier(x)
+  }
+  val w = op.num(0u64)
+  val n = op.num(1u64)
+  if (!op.op(b"ctSelect") || w == 0u64) { this.fail(); return Bytes() }
+  val t = lty(FTy(w,n))
+  val b = this.resize(64u64,1u64,vs[0])
+  val sel = this.bind(ll3(b"select i1 ", b, b", i64 -1, i64 0"))
+  val m = this.barrier(sel)
+  var mask = Bytes()
+  if (n == 0u64) { mask = this.cast(if (w > 64u64) b"sext" else b"trunc",b"i64",t,m) }
+  else {
+    val lane = this.resize(64u64,w,m)
+    val one = this.bind(ll7(b"insertelement ", t, b" poison, i", lnum(w), b" ", lane, b", i32 0"))
+    mask = this.bind(ll9(b"shufflevector ", t, b" ", one, b", ", t, b" poison, <", lnum(n), b" x i32> zeroinitializer"))
+  }
+  val v = this.bind(ll6(b"xor ", t, b" ", vs[1], b", ", vs[2]))
+  val k = this.bind(ll6(b"and ", t, b" ", v, b", ", mask))
+  this.bind(ll6(b"xor ", t, b" ", vs[2], b", ", k))
+}
+
+fun lfp(w: U64): Bytes = if (w == 32u64) b"float" else b"double"
+partial fun LL.asFloat(&mut this,w: U64,x: &Bytes): Bytes = this.cast(b"bitcast",lint(w),lfp(w),x)
+partial fun LL.asBits(&mut this,w: U64,x: &Bytes): Bytes = this.cast(b"bitcast",lfp(w),lint(w),x)
+
+// IEEE encoding of 2^k and, when exact, -(2^k+1).
+partial fun LL.fits(&mut this,sg: Bool,w: U64,dst: U64,x: &Bytes): Bytes {
+  val mant = if (w == 32u64) 23u64 else 52u64
+  val bias = if (w == 32u64) 127u64 else 1023u64
+  val k = if (sg) dst-1u64 else dst
+  val precise = dst <= mant+1u64
+  val bound = (bias+k) << mant
+  val lower = if (!sg) bias << mant else if (precise) bound+(1u64 << (mant-k)) else bound
+  val lo = this.asFloat(w,lnum((1u64 << (w-1u64)) | lower))
+  val hi = this.asFloat(w,lnum(bound))
+  val test = if (sg && !precise) b"oge" else b"ogt"
+  val t = lfp(w)
+  val a = this.bind(ll8(b"fcmp ", test, b" ", t, b" ", x, b", ", lo))
+  val b = this.bind(ll6(b"fcmp olt ", t, b" ", x, b", ", hi))
+  this.bind(ll4(b"and i1 ", a, b", ", b))
+}
+partial fun LL.floating(&mut this,op: &LPrim,vs: &Buf<Bytes>): Bytes {
+  val w = op.num(0u64)
+  val dst = op.num(1u64)
+  val t = lfp(w)
+  val sg = op.flag(0u64)
+  val a = vs[0].share()
+  if (op.op(b"fromBits") || op.op(b"relabel")) { return a }
+  if (op.op(b"neg")) { return this.bind(ll6(b"xor i", lnum(w), b" ", a, b", ", lnum(1u64 << (w-1u64)))) }
+  if (op.op(b"abs")) { return this.bind(ll6(b"and i", lnum(w), b" ", a, b", ", lnum((1u64 << (w-1u64))-1u64))) }
+  if (op.op(b"ofInt")) {
+    val v = this.cast(if (sg) b"sitofp" else b"uitofp",lint(w),lfp(dst),a)
+    return this.asBits(dst,v)
+  }
+  val x = this.asFloat(w,a)
+  if (op.op(b"toBits")) {
+    val nan = this.bind(ll6(b"fcmp uno ", t, b" ", x, b", ", x))
+    val qnan = if (w == 32u64) 2143289344u64 else 9221120237041090560u64
+    return this.bind(ll10(b"select i1 ", nan, b", i", lnum(w), b" ", lnum(qnan), b", i", lnum(w), b" ", a))
+  }
+  if (op.op(b"cvt")) {
+    val v = this.cast(if (w < dst) b"fpext" else b"fptrunc",t,lfp(dst),x)
+    return this.asBits(dst,v)
+  }
+  if (op.op(b"toInt") || op.op(b"toIntOk")) {
+    val good = this.fits(sg,w,dst,x)
+    if (op.op(b"toIntOk")) { return good }
+    val v = this.cast(if (sg) b"fptosi" else b"fptoui",t,lint(dst),x)
+    return this.bind(ll9(b"select i1 ", good, b", i", lnum(dst), b" ", v, b", i", lnum(dst), b" 0"))
+  }
+  if (op.op(b"sqrt") || op.op(b"rsqrt")) {
+    var r = Bytes()
+    if (this.bare && w == 64u64) {
+      val v = this.bind(ll3(b"call i64 @sysio_sqrt(i64 ", a, b")"))
+      r = this.asFloat(w,v)
+    } else { r = this.unary(ll2(b"sqrt.f", lnum(w)),t,t,x) }
+    if (op.op(b"rsqrt")) { r = this.bind(ll4(b"fdiv ", t, b" 1.0, ", r)) }
+    return this.asBits(w,r)
+  }
+  val y = this.asFloat(w,vs[1])
+  if (op.op(b"cmp")) {
+    val pred = if (op.sub(b"ne")) b"une" else ll2(b"o", op.words[2])
+    return this.bind(ll8(b"fcmp ", pred, b" ", t, b" ", x, b", ", y))
+  }
+  if (op.op(b"fma")) {
+    val z = this.asFloat(w,vs[2])
+    val r = this.trio(ll2(b"fma.f", lnum(w)),t,x,y,z)
+    return this.asBits(w,r)
+  }
+  if (!(op.op(b"add") || op.op(b"sub") || op.op(b"mul") || op.op(b"div"))) { this.fail(); return Bytes() }
+  val r = this.bind(ll8(b"f", op.words[1], b" ", t, b" ", x, b", ", y))
+  this.asBits(w,r)
+}

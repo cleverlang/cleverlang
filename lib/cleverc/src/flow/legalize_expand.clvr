@@ -1,0 +1,132 @@
+package cleverc
+
+
+partial fun MfRewrite.px(&mut this,w: U64): U64 = this.fresh(w,b"px",false)
+partial fun MfRewrite.xbin(&mut this,op: U8,w: U64,x: FOp,y: FOp): FOp {
+  val d = this.px(if (lcmp(op)) 1u64 else w)
+  this.code.push(FI.Bin(d,op,w,x,y))
+  lloc(d)
+}
+partial fun MfRewrite.swap(&mut this,w: U64,v: FOp,sh: U128,mask: U128): FOp {
+  val h = this.xbin(10,w,v,FOp(w,sh))
+  val hi = this.xbin(6,w,h,FOp(w,mask))
+  val l = this.xbin(6,w,v,FOp(w,mask))
+  val lo = this.xbin(9,w,l,FOp(w,sh))
+  this.xbin(7,w,hi,lo)
+}
+partial fun MfRewrite.byteSwap(&mut this,w: U64,x: FOp): FOp {
+  if (w == 16) {
+    val hi = this.xbin(10,w,x,FOp(w,8))
+    val lo = this.xbin(9,w,x,FOp(w,8))
+    return this.xbin(7,w,hi,lo)
+  }
+  if (w == 32) {
+    val v = this.swap(w,x,8,0x00FF00FF)
+    return this.xbin(11,w,v,FOp(w,16))
+  }
+  val v = this.swap(w,x,8,0x00FF00FF00FF00FF)
+  val u = this.swap(w,v,16,0x0000FFFF0000FFFF)
+  this.xbin(11,w,u,FOp(w,32))
+}
+partial fun MfRewrite.zeros(&mut this,lead: Bool,w: U64,d: U64,a: FOp) {
+  var x = a
+  var n = FOp(w,0)
+  for (j in 0u64 until 6u64) {
+    val k = 32u64 >> j
+    if (k < w) {
+      val part = if (lead) this.xbin(10,w,x,FOp(w,(w-k).toU128())) else this.xbin(6,w,x,FOp(w,lmask(k)))
+      val m = this.xbin(13,w,part,FOp(w,0))
+      val nk = this.xbin(0,w,n,FOp(w,k.toU128()))
+      val np = this.px(w)
+      this.code.push(FI.Select(np,mfBv(w),m,nk,n))
+      val sh = this.xbin(if (lead) 9u8 else 10u8,w,x,FOp(w,k.toU128()))
+      val xp = this.px(w)
+      this.code.push(FI.Select(xp,mfBv(w),m,sh,x))
+      x = lloc(xp)
+      n = lloc(np)
+    }
+  }
+  val z = this.xbin(13,w,x,FOp(w,0))
+  val n1 = this.xbin(0,w,n,FOp(w,1))
+  this.code.push(FI.Select(d,mfBv(w),z,n1,n))
+}
+partial fun MfRewrite.carry(&mut this,sub: Bool,w: U64,ds: &Buf<U64>,xs: &Buf<FOp>) {
+  val op = if (sub) 1u8 else 0u8
+  val t = this.xbin(op,w,xs[0],xs[1])
+  val c1 = if (sub) this.xbin(15,w,xs[0],xs[1]) else this.xbin(15,w,t,xs[0])
+  val cz = this.px(w)
+  this.code.push(FI.Zext(cz,1,w,xs[2]))
+  if (!sub) { this.code.push(FI.Bin(ds[0],op,w,t,lloc(cz))) }
+  val c2 = if (sub) this.xbin(15,w,t,lloc(cz)) else this.xbin(15,w,lloc(ds[0]),t)
+  if (sub) { this.code.push(FI.Bin(ds[0],op,w,t,lloc(cz))) }
+  this.code.push(FI.Bin(ds[1],7,1,c1,c2))
+}
+partial fun MfRewrite.ctSelect(&mut this,w: U64,d: U64,m: FOp,x: FOp,y: FOp) {
+  var mask = m
+  if (w != 64) {
+    val t = this.px(w)
+    this.code.push(if (w == 128) FI.Zext(t,64,w,m) else FI.Trunc(t,64,w,m))
+    mask = lloc(t)
+  }
+  if (w != 1) { mask = this.xbin(1,w,FOp(w,0),mask) }
+  val d1 = this.xbin(8,w,x,y)
+  val d2 = this.xbin(6,w,d1,mask)
+  this.code.push(FI.Bin(d,8,w,y,d2))
+}
+partial fun mfKeepNativePrim(p: &LPrim): Bool {
+  val w = p.num(0)
+  feq(p.words[0],b"scalar") && (w == 32 || w == 64) &&
+    (p.op(b"addCarry") || p.op(b"subBorrow") || p.op(b"clz") || p.op(b"ctz") ||
+     p.op(b"byteSwap") || (p.op(b"select") && p.num(1) == 0))
+}
+partial fun MfRewrite.expand(&mut this,bs: &mut Buf<Buf<FI>>,ds: &Buf<U64>,prim: &Bytes,xs: &Buf<FOp>,
+    keepNative: Bool,limbsOnly: Bool): Bool {
+  val p = lprim(prim)
+  if (p.words.len < 2 || (keepNative && mfKeepNativePrim(p))) { return false }
+  val scalar = feq(p.words[0],b"scalar")
+  val ct = feq(p.words[0],b"ct")
+  if (!scalar && !ct) { return false }
+  val sig = mfPrimSig(p)
+  if (ds.len != sig.results.len || xs.len != sig.params.len || ds.len == 0) { return false }
+  if (scalar && p.op(b"limb")) { return this.expandWords(bs,ds,p,xs) }
+  if (limbsOnly) { return false }
+  val d = ds[0]
+  val w = p.num(0)
+  if (p.op(b"expect") || p.op(b"declassify")) { this.code.push(FI.Mov(d,xs[0])) }
+  else if (p.op(b"ctSelect") && p.num(1) == 0) { this.ctSelect(w,d,xs[0],xs[1],xs[2]) }
+  else if (p.op(b"select")) { this.code.push(FI.Select(d,sig.results[0],xs[0],xs[1],xs[2])) }
+  else if (p.op(b"addCarry") || p.op(b"subBorrow")) { this.carry(p.op(b"subBorrow"),w,ds,xs) }
+  else if (p.op(b"clz") || p.op(b"ctz")) { this.zeros(p.op(b"clz"),w,d,xs[0]) }
+  else if (p.op(b"byteSwap")) {
+    val r = this.byteSwap(w,xs[0])
+    this.code.push(FI.Mov(d,r))
+  } else { return false }
+  true
+}
+partial fun MfRewrite.walk(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,c: MfCfg,signed: Bool,limbsOnly: Bool): U64 {
+  val outer = this.code.share()
+  this.code = Buf<FI>()
+  val xs = bs[id].share()
+  for (j in 0u64 until xs.len) {
+    var ids = mfChildren(xs[j])
+    for (k in 0u64 until ids.len) { ids[k] = this.walk(bs,ids[k],c,signed,limbsOnly) }
+    val i = mfRebuild(xs[j],ids)
+    if (signed) { this.desugar(i,c) }
+    else if (i is FI.Prim) {
+      if (!this.expand(bs,i.ds,i.prim,i.args,c.keepScalarPrim,limbsOnly)) { this.code.push(i.share()) }
+    } else { this.code.push(i.share()) }
+  }
+  val b = mfBody(bs,this.code.share())
+  this.code = outer
+  b
+}
+partial fun mfRewrite(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,c: MfCfg,signed: Bool,limbsOnly: Bool) {
+  var s = MfRewrite(f.locals.share(),mfNext(f),Buf<FI>())
+  f.body = s.walk(bs,f.body,c,signed,limbsOnly)
+  f.locals = s.locals.share()
+}
+partial fun mfExpandPrims(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,keepNative: Bool,limbsOnly: Bool) {
+  var c = mfWasmCfg()
+  c.keepScalarPrim = keepNative
+  mfRewrite(bs,f,c,false,limbsOnly)
+}

@@ -1,0 +1,144 @@
+package cleverc
+
+// Recursion.callsOf and callArgsOf. Each call retains its node id, so
+// positions, callee spelling and arguments remain available together.
+partial fun mrCalls(ir: &MpIR, id: U64, out: &mut Buf<U64>) {
+  if (id == 0) { return }
+  val x = ir.node(id)
+  if (x.form is MpForm.Call) { out.push(id) }
+  for (i in 0u64 until x.kids.len) { mrCalls(ir, x.kids[i], out) }
+}
+partial fun mrCallee(ir: &MpIR, id: U64): String {
+  val f = ir.nodes[id - 1].form.share()
+  if (f is MpForm.Call) { return f.callee.share() }
+  ""
+}
+data MrGraph(
+  val first: Buf<U64>,
+  val calls: Buf<Buf<U64>>,
+  val edges: Buf<Buf<U64>>,
+  val occ: Buf<Buf<U64>>
+)
+partial fun mrGraph(ir: &MpIR, fs: &Buf<MpFunc>, norm: &Buf<MpPair>, requiresToo: Bool): MrGraph {
+  var first = Buf<U64>()
+  var calls = Buf<Buf<U64>>()
+  var edges = Buf<Buf<U64>>()
+  var occ = Buf<Buf<U64>>()
+  var ix = Map<String, U64>()
+  for (i in 0u64 until fs.len) {
+    val n = fs[i].name.share()
+    val k = ix.get(n) ?: i
+    if (k == i) { ix.set(n, i) }
+    first.push(k)
+    occ.push(Buf<U64>())
+    occ[k].push(i)
+  }
+  for (i in 0u64 until fs.len) {
+    val f = fs[first[i]].share()
+    var ids = Buf<U64>()
+    mrCalls(ir, f.body, ids)
+    if (requiresToo) {
+      for (j in 0u64 until f.pres.len) { mrCalls(ir, f.pres[j].clause, ids) }
+    }
+    var es = Buf<U64>()
+    for (j in 0u64 until ids.len) {
+      val n = mpReplaceName(norm, mrCallee(ir, ids[j]))
+      es.push(ix.get(n) ?: fs.len)
+    }
+    calls.push(ids)
+    edges.push(es)
+  }
+  MrGraph(first, calls, edges, occ)
+}
+partial fun mrCycle(graph: &MrGraph, comp: &Buf<U64>): Bool {
+  if (comp.len != 1) { return true }
+  val i = comp[0]
+  val es = graph.edges[i].share()
+  for (j in 0u64 until es.len) { if (es[j] == i) { return true } }
+  false
+}
+// Iterative Tarjan, including every occurrence of a name, sorted in
+// declaration order inside its component.
+partial fun mpSccs(graph: &MrGraph): Buf<Buf<U64>> {
+  val n = graph.first.len
+  var index = Buf<U64>.zeros(n)
+  var low = Buf<U64>.zeros(n)
+  var onStack = Buf<U64>.zeros(n)
+  var stack = Buf<U64>()
+  var frames = Buf<U64>()
+  var cursor = Buf<U64>.zeros(n)
+  var next = 1u64
+  var out = Buf<Buf<U64>>()
+  for (i in 0u64 until n) {
+    val root = graph.first[i]
+    if (index[root] == 0) {
+      frames.push(root)
+      index[root] = next
+      low[root] = next
+      next = next + 1
+      stack.push(root)
+      onStack[root] = 1
+      while (frames.len != 0) {
+        val v = frames[frames.len - 1]
+        val j = cursor[v]
+        if (j < graph.edges[v].len) {
+          val w = graph.edges[v][j]
+          cursor[v] = j + 1
+          if (w < n) {
+            if (index[w] == 0) {
+              index[w] = next
+              low[w] = next
+              next = next + 1
+              stack.push(w)
+              onStack[w] = 1
+              frames.push(w)
+            } else if (onStack[w] != 0 && index[w] < low[v]) { low[v] = index[w] }
+          }
+        } else {
+          val popped = frames.pop()
+          if (frames.len != 0) {
+            val u = frames[frames.len - 1]
+            if (low[v] < low[u]) { low[u] = low[v] }
+          }
+          if (low[v] == index[v]) {
+            var comp = Buf<U64>()
+            while (stack.len != 0) {
+              val a = stack.pop()!!
+              onStack[a] = 0
+              comp.append(graph.occ[a])
+              if (a == v) { break }
+            }
+            for (k in 1u64 until comp.len) {
+              val a = comp[k]
+              var h = k
+              while (h > 0 && comp[h - 1] > a) { comp[h] = comp[h - 1]
+                h = h - 1 }
+              comp[h] = a
+            }
+            out.push(comp)
+          }
+        }
+      }
+    }
+  }
+  out
+}
+partial fun mrHas(xs: &Buf<U64>, a: U64): Bool {
+  for (i in 0u64 until xs.len) { if (xs[i] == a) { return true } }
+  false
+}
+partial fun mrNames(fs: &Buf<MpFunc>, comp: &Buf<U64>): Buf<String> {
+  var names = Buf<String>()
+  for (i in 0u64 until comp.len) { names.push(fs[comp[i]].name.share()) }
+  names
+}
+partial fun mpJoin(names: &Buf<String>, sep: &String, quote: Bool): String {
+  var b = Bytes()
+  for (i in 0u64 until names.len) {
+    if (i != 0) { b.append(sep.utf8) }
+    if (quote) { b.push(96) }
+    b.append(names[i].utf8)
+    if (quote) { b.push(96) }
+  }
+  String.fromUtf8(b)!!
+}

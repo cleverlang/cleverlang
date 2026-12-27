@@ -1,0 +1,169 @@
+package cleverc
+
+
+data MfOptOptions(val checkElisions: Bool,val linear: Bool,val sched: Bool,val off: Buf<Bytes>,
+  val seed: U64,val inlineCap: MfOption,val inlineKeep: Buf<Bytes>,val debugLines: Bool,
+  val validate: Bool,val tvStrict: Bool,val tvLog: Bool)
+partial fun mfReleaseOptions(): MfOptOptions =
+  MfOptOptions(false,true,true,Buf<Bytes>(),0,MfOption(false,0),Buf<Bytes>(),false,true,false,false)
+// Standalone configuration for use without Linear, Sched and Validate.
+partial fun mfOptOptions(): MfOptOptions {
+  var o = mfReleaseOptions()
+  o.linear = false
+  o.sched = false
+  o.validate = false
+  o
+}
+partial fun mfPhases(): Buf<Bytes> {
+  var ps = Buf<Bytes>()
+  ps.push(b"switch")
+  ps.push(b"inline")
+  ps.push(b"fold")
+  ps.push(b"facts")
+  ps.push(b"linear")
+  ps.push(b"promote")
+  ps.push(b"shadow")
+  ps.push(b"expand")
+  ps.push(b"sched")
+  ps
+}
+partial fun MfOptOptions.on(&this,phase: &Bytes): Bool =
+  !mfNamed(this.off,phase) && (!feq(phase,b"sched") || this.sched)
+partial fun mfSwitchFoldModule(m: &mut FModule): Buf<Bytes> {
+  val count = m.bodies.len
+  var folded = Buf<Buf<FI>>()
+  var names = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    if (mfSwitchFold(m.bodies,f)) { names.push(f.name.share()) }
+    f.body = mfCopyBody(m.bodies,f.body,folded)
+    m.bodies.truncate(count)
+    m.funcs[j] = f
+  }
+  m.bodies = folded
+  names
+}
+data MfOptPlan(val opts: MfOptOptions,val wasm: Bool,val kept: MfParamSets,val ix: MfFuncIx,
+  val count: U64,val dest: Buf<Buf<FI>>,val funcs: Buf<FFunc>,val sites: Buf<FSite>,val log: MfOptLog)
+data MfOptWork(val pre0: FFunc,val pre: FFunc,val func: FFunc,val inl: MfInlineLog,
+  val cert: Buf<MfScalarCell>,val shadows: Buf<U64>,val heads: Buf<MfShadowHead>,
+  val report: MfFoldLog,val sites: Buf<FSite>,val linSites: Buf<U64>,val kept: Buf<MfKept>,
+  val errors: Buf<Bytes>,val tv: Buf<MfTV>,val rejected: Bool)
+partial fun mfBeginOptimize(m: &mut FModule,wasm: Bool,opts: &MfOptOptions): MfOptPlan {
+  if (wasm) { mfInlineScalars(m) }
+  var log = mfOptLog()
+  if (opts.on(b"switch")) { log.folded = mfSwitchFoldModule(m) }
+  val sets = if (opts.on(b"shadow")) mfParamSets(m) else MfParamSets(flowIndex(0),Buf<Bytes>(),Buf<Bytes>())
+  MfOptPlan(opts.share(),wasm,sets,mfFuncIx(m),m.bodies.len,Buf<Buf<FI>>(),Buf<FFunc>(),m.sites.share(),log)
+}
+// Each function starts with a private view of the original sites. Keep the
+// source functions available until the entire module has been visited.
+partial fun MfOptPlan.prepare(&this,m: &mut FModule,j: U64): MfOptWork {
+  val original = m.funcs[j].share()
+  var f = original.share()
+  var sites = m.sites.share()
+  val src = m.funcs.share()
+  val inl = mfInlineFunc(m.bodies,src,this.ix,f,sites,this.opts.inlineCap,this.opts.inlineKeep,this.opts.on(b"inline"))
+  val pre = f.share()
+  val fold = this.opts.on(b"fold")
+  val facts = this.opts.on(b"facts")
+  var report = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+  if (fold) { mfFoldFunc(m.bodies,f,this.wasm,facts,report) }
+  mfPrune(m.bodies,f)
+  var cert = if (this.opts.on(b"promote")) mfPromoteCert(m.bodies,f) else Buf<MfScalarCell>()
+  val before = cert.len
+  val heads = if (this.opts.on(b"shadow")) mfShadowCert(this.kept,m.bodies,f,cert) else Buf<MfShadowHead>()
+  var shadows = Buf<U64>()
+  for (k in before until cert.len) { shadows.push(cert[k].slot) }
+  if (fold) { mfFoldFunc(m.bodies,f,this.wasm,facts,report) }
+  mfPrune(m.bodies,f)
+  MfOptWork(original,pre,f,inl,cert,shadows,heads,report,sites,Buf<U64>(),Buf<MfKept>(),Buf<Bytes>(),Buf<MfTV>(),false)
+}
+partial fun MfOptWork.applyLinear(&mut this,r: &MfLinearResult) {
+  this.func = r.func.share()
+  for (k in 0u64 until r.removed.len) {
+    val x = r.removed[k]
+    val fn = this.func.name.share()
+    this.report.log.push(MfElision(fn,x.reason,ll3(b"linear (",lnum(x.facts),b" facts, certificate checked)")))
+    this.linSites.push(x.site)
+  }
+  this.kept = r.kept.share()
+  this.errors = r.errors.share()
+}
+partial fun MfOptPlan.afterLinear(&this,m: &mut FModule,r: &mut MfOptWork) {
+  r.func.body = mfPruneBody(m.bodies,r.func.body,Bytes(),true)
+  if (this.opts.on(b"fold")) { var report = r.report.share(); mfFoldFunc(m.bodies,r.func,this.wasm,this.opts.on(b"facts"),report); r.report = report }
+  mfPrune(m.bodies,r.func)
+  if (this.opts.on(b"fold")) { mfDropZeroFills(m.bodies,r.func) }
+}
+partial fun MfOptPlan.callees(&this,m: &FModule,r: &MfOptWork): FModule {
+  var out = m.share()
+  out.funcs = Buf<FFunc>()
+  for (k in 0u64 until r.inl.copied.len) {
+    val idx = this.ix.fns.find(r.inl.copied[k])
+    if (idx > 0) { out.funcs.push(m.funcs[idx-1].share()) }
+  }
+  out
+}
+partial fun MfOptPlan.verdict(&this,r: &mut MfOptWork,v: MfTV) {
+  var tv = v
+  tv.switchFold = mfNamed(this.log.folded,r.func.name)
+  for (j in 0u64 until r.inl.copied.len) {
+    if (mfNamed(this.log.folded,r.inl.copied[j])) { tv.switchFold = true }
+  }
+  r.rejected = (!tv.ok || !tv.inlining) && !this.opts.tvStrict
+  r.tv.push(tv)
+}
+partial fun MfOptPlan.add(&mut this,m: &mut FModule,r: MfOptWork) {
+  var w = r
+  if (w.rejected) { val f = w.pre0.share(); w.func = f }
+  else if (this.wasm) {
+    mfIfConvert(m.bodies,w.func)
+    if (this.opts.on(b"fold")) { var report = w.report.share(); mfFoldFunc(m.bodies,w.func,true,this.opts.on(b"facts"),report); w.report = report }
+    mfPrune(m.bodies,w.func)
+  }
+  val base = m.sites.len
+  val delta = this.sites.len-base
+  this.log.addFunc(m.bodies,w,base,delta)
+  w.func.body = mfShiftSites(m.bodies,w.func.body,this.dest,base,delta)
+  this.funcs.push(w.func.share())
+  for (k in base until w.sites.len) { this.sites.push(w.sites[k].share()) }
+  m.bodies.truncate(this.count)
+}
+partial fun MfOptPlan.finish(&this,m: &mut FModule,log: &mut MfOptLog): Bytes {
+  log = this.log.share()
+  val err = log.linear.check(this.opts.tvStrict)
+  if (err.len != 0) { return err }
+  m.sites = this.sites.share()
+  m.bodies = this.dest.share()
+  m.funcs = this.funcs.share()
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  mfValidate(m)
+}
+partial fun mfOptimizeFull(m: &mut FModule,wasm: Bool,opts: &MfOptOptions,log: &mut MfOptLog): Bytes {
+  if (opts.linear && opts.on(b"linear")) { return b"Linear.runFunc requires the staged optimizer interface" }
+  if (opts.validate) { return b"Validate.verdict requires the staged optimizer interface" }
+  mfOptimizePlan(m,wasm,opts,log,false)
+}
+partial fun mfOptimizePlan(m: &mut FModule,wasm: Bool,opts: &MfOptOptions,log: &mut MfOptLog,bounds: Bool): Bytes {
+  var plan = mfBeginOptimize(m,wasm,opts)
+  for (j in 0u64 until m.funcs.len) {
+    var r = plan.prepare(m,j)
+    if (bounds && opts.on(b"linear")) { mfLinearBounds(m.bodies,r) }
+    plan.afterLinear(m,r)
+    plan.add(m,r)
+  }
+  plan.finish(m,log)
+}
+partial fun mfOptimizeNative(m: &mut FModule,opts: &MfOptOptions,log: &mut MfOptLog): Bytes = mfOptimizeFull(m,false,opts,log)
+partial fun mfOptimizeWithLog(m: &mut FModule,wasm: Bool,opts: &MfOptOptions,out: &mut Buf<MfElision>): Bytes {
+  var log = mfOptLog()
+  val err = mfOptimizeFull(m,wasm,opts,log)
+  if (err.len == 0) { out = mfElisions(log) }
+  err
+}
+partial fun mfOptimize(m: &mut FModule,wasm: Bool,opts: &MfOptOptions): Bytes {
+  var log = mfOptLog()
+  mfOptimizeFull(m,wasm,opts,log)
+}

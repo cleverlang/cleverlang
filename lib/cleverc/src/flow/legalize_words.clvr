@@ -1,0 +1,172 @@
+package cleverc
+
+
+// Expansion of scalar limb primitives into ordinary Flow instructions.
+partial fun MfRewrite.wordBin(&mut this,op: U8,x: FOp,y: FOp): FOp = this.xbin(op,64,x,y)
+partial fun MfRewrite.wordChain(&mut this,sub: Bool,x: FOp,y: FOp,carry: FOp): MfPair {
+  val op = if (sub) 1u8 else 0u8
+  val xy = this.wordBin(op,x,y)
+  val r = this.wordBin(op,xy,carry)
+  val c0 = if (sub) this.wordBin(15,x,y) else this.wordBin(15,xy,x)
+  val c1 = if (sub) this.wordBin(15,xy,carry) else this.wordBin(15,r,xy)
+  val c = this.xbin(7,1,c0,c1)
+  val d = this.px(64)
+  this.code.push(FI.Zext(d,1,64,c))
+  MfPair(r,lloc(d))
+}
+partial fun MfRewrite.flowChain(&mut this,sub: Bool,xs: &Buf<FOp>,ys: &Buf<FOp>): Buf<FOp> {
+  var carry = lword(0)
+  var rs = Buf<FOp>()
+  for (j in 0u64 until xs.len) {
+    if (j == ys.len) { break }
+    val t = this.wordChain(sub,xs[j],ys[j],carry)
+    carry = t.hi
+    rs.push(t.lo)
+  }
+  rs.push(carry)
+  rs
+}
+partial fun MfRewrite.flowProduct(&mut this,x: FOp,y: FOp): MfPair {
+  val lo = this.wordBin(2,x,y)
+  MfPair(lo,this.wordBin(3,x,y))
+}
+partial fun MfRewrite.flowColumns(&mut this,cross: Bool,xs: &Buf<FOp>,ys: &Buf<FOp>): Buf<FOp> {
+  val z = lword(0)
+  var lo = z
+  var mid = z
+  var rs = Buf<FOp>()
+  val cols = if (cross) 6u64 else 7u64
+  for (col in 0u64 until cols) {
+    var hi = z
+    for (k in 0u64 until 4u64) {
+      val i = 3-k
+      if (i <= col && col-i < 4 && (!cross || i < col-i)) {
+        val p = this.flowProduct(xs[i],ys[col-i])
+        val low = this.wordChain(false,lo,p.lo,z)
+        val middle = this.wordChain(false,mid,p.hi,low.hi)
+        lo = low.lo
+        mid = middle.lo
+        hi = this.wordBin(0,hi,middle.hi)
+      }
+    }
+    rs.push(lo)
+    lo = mid
+    mid = hi
+  }
+  rs.push(lo)
+  rs
+}
+partial fun mfFourWords(xs: &Buf<FOp>,i: U64): Buf<FOp> = mfArgs4(xs[i],xs[i+1],xs[i+2],xs[i+3])
+partial fun MfRewrite.flowMulAdd(&mut this,xs: &Buf<FOp>,k: FOp,ys: &Buf<FOp>): Buf<FOp> {
+  var low = Buf<FOp>()
+  var high = mfArg(lword(0))
+  for (j in 0u64 until xs.len) {
+    val p = this.flowProduct(xs[j],k)
+    low.push(p.lo)
+    high.push(p.hi)
+  }
+  low.push(lword(0))
+  val prod = this.flowChain(false,low,high)
+  var y = ys.share()
+  y.push(lword(0))
+  var r = this.flowChain(false,prod,y)
+  r.truncate(5)
+  r
+}
+partial fun MfRewrite.flowSquare(&mut this,a: &Buf<FOp>): Buf<FOp> {
+  val cross = this.flowColumns(true,a,a)
+  val twice = this.flowChain(false,cross,cross)
+  var diag = Buf<FOp>()
+  for (j in 0u64 until a.len) {
+    val p = this.flowProduct(a[j],a[j])
+    diag.push(p.lo)
+    diag.push(p.hi)
+  }
+  var r = this.flowChain(false,twice,diag)
+  r.truncate(8)
+  r
+}
+partial fun MfRewrite.correction(&mut this,c: FOp,b: FOp): FOp {
+  val mask = this.wordBin(1,lword(0),b)
+  this.wordBin(6,c,mask)
+}
+partial fun MfRewrite.pmFold(&mut this,x: &Buf<FOp>,c: FOp): Buf<FOp> {
+  val z = lword(0)
+  val t = this.flowMulAdd(mfFourWords(x,4),c,mfFourWords(x,0))
+  val p = this.flowProduct(t[4],c)
+  val u = this.flowChain(false,mfFourWords(t,0),mfArgs4(p.lo,p.hi,z,z))
+  val k = this.correction(c,u[4])
+  val r = this.flowChain(false,mfArgs(u[0],u[1]),mfArgs(k,z))
+  mfArgs4(r[0],r[1],u[2],u[3])
+}
+partial fun MfRewrite.pmAddSub(&mut this,sub: Bool,a: &Buf<FOp>,b: &Buf<FOp>,c: FOp): Buf<FOp> {
+  val z = lword(0)
+  val t = this.flowChain(sub,a,b)
+  val k = this.correction(c,t[4])
+  val u = this.flowChain(sub,mfFourWords(t,0),mfArgs4(k,z,z,z))
+  val kp = this.correction(c,u[4])
+  val lo = this.wordBin(if (sub) 1u8 else 0u8,u[0],kp)
+  mfArgs4(lo,u[1],u[2],u[3])
+}
+partial fun MfRewrite.pmHalf(&mut this,a: &Buf<FOp>,c: FOp): Buf<FOp> {
+  val z = lword(0)
+  val odd = this.wordBin(6,a[0],lword(1))
+  val k = this.correction(c,odd)
+  val t = this.flowChain(true,a,mfArgs4(k,z,z,z))
+  val top = this.wordBin(1,odd,t[4])
+  var r = Buf<FOp>()
+  for (j in 0u64 until 4u64) {
+    val l = this.wordBin(10,t[j],lword(1))
+    val h = this.wordBin(9,if (j == 3) top else t[j+1],lword(63))
+    r.push(this.wordBin(7,l,h))
+  }
+  r
+}
+partial fun MfRewrite.flowWords(&mut this,p: &LPrim,xs: &Buf<FOp>): Buf<FOp> {
+  val a = mfFourWords(xs,0)
+  val c = xs[xs.len-1]
+  if (p.sub(b"sqr256")) { return this.flowSquare(a) }
+  if (p.sub(b"sqrModPM256")) { val x = this.flowSquare(a); return this.pmFold(x,c) }
+  if (p.sub(b"halfModPM256")) { return this.pmHalf(a,c) }
+  val b = mfFourWords(xs,4)
+  if (p.sub(b"add256c") || p.sub(b"sub256b")) { return this.flowChain(p.sub(b"sub256b"),a,b) }
+  if (p.sub(b"mul256")) { return this.flowColumns(false,a,b) }
+  if (p.sub(b"mulAdd4x1")) { return this.flowMulAdd(a,b[0],mfFourWords(xs,5)) }
+  if (p.sub(b"addModPM256") || p.sub(b"subModPM256")) { return this.pmAddSub(p.sub(b"subModPM256"),a,b,c) }
+  if (p.sub(b"mulModPM256")) { val x = this.flowColumns(false,a,b); return this.pmFold(x,c) }
+  Buf<FOp>()
+}
+partial fun MfRewrite.expandPMSqrN(&mut this,bs: &mut Buf<Buf<FI>>,ds: &Buf<U64>,xs: &Buf<FOp>) {
+  val fresh = this.next
+  var work = Buf<FOp>()
+  for (j in 0u64 until 4u64) {
+    val d = this.fresh(64,b"pm",true)
+    work.push(lloc(d))
+    this.code.push(FI.Mov(d,xs[j]))
+  }
+  val rem = this.fresh(64,b"pm",true)
+  val done = this.fresh(1,b"pmDone",false)
+  val exit = ll2(b"lg_pm_exit_",lnum(fresh))
+  val loop = ll2(b"lg_pm_loop_",lnum(fresh))
+  this.code.push(FI.Mov(rem,xs[5]))
+  val prev = this.code.share()
+  this.code = Buf<FI>()
+  this.code.push(FI.Bin(done,13,64,lloc(rem),lword(0)))
+  this.code.push(FI.BrIf(lloc(done),exit.share()))
+  val sq = this.flowSquare(work)
+  val words = this.pmFold(sq,xs[4])
+  for (j in 0u64 until 4u64) { this.code.push(FI.Mov(fresh+j,words[j])) }
+  this.code.push(FI.Bin(rem,1,64,lloc(rem),lword(1)))
+  this.code.push(FI.Br(loop.share()))
+  val body = this.code.share()
+  this.code = prev
+  this.code.push(mfExecLoop(bs,exit,loop,body))
+  for (j in 0u64 until 4u64) { this.code.push(FI.Mov(ds[j],work[j])) }
+}
+partial fun MfRewrite.expandWords(&mut this,bs: &mut Buf<Buf<FI>>,ds: &Buf<U64>,p: &LPrim,xs: &Buf<FOp>): Bool {
+  if (p.sub(b"sqrNModPM256")) { this.expandPMSqrN(bs,ds,xs); return true }
+  val r = this.flowWords(p,xs)
+  if (r.len != ds.len) { return false }
+  for (j in 0u64 until ds.len) { this.code.push(FI.Mov(ds[j],r[j])) }
+  true
+}

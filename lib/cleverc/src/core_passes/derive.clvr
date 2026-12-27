@@ -1,0 +1,1352 @@
+package cleverc
+
+// Derive.lean. The input is the projection of Syntax.Program read by Derive.
+// A record has one field group, an enum one per variant. Type children index tys.
+data MdType(val pos: MpPos, val kind: String, val name: String, val args: Buf<U64>,
+  val length: U64, val lenName: String, val lenPos: MpPos)
+data MdName(val pos: MpPos, val name: String)
+data MdField(val name: String, val ty: U64)
+data MdVariant(val name: String, val fields: Buf<MdField>, val discr: U64?)
+data MdDecl(val pos: MpPos, val kind: String, val name: String, val tparams: Buf<MdName>,
+  val groups: Buf<MdVariant>, val derives: Buf<MdName>, val isValue: Bool, val hasRequires: Bool,
+  val capModel: Bool, val role: String, val pkg: String, val methods: Buf<String>, val laws: Buf<String>)
+data MdProgram(val tys: Buf<MdType>, val decls: Buf<MdDecl>)
+
+// Every generated node has the position of its derive, except identifiers for
+// named lengths and type parameters. Zero is none, positive edges are one based.
+// Arguments are positional. A WhenSArm has one pattern. Assignment targets
+// represented by Ident and Index denote LValue.var and LValue.index.
+enum MdNode {
+  Ident(val name: String), At(val refName: MdName),
+  Field(val recv: U64, val name: String), Binary(val op: String, val a: U64, val b: U64),
+  BoolLit(val value: Bool), IntLit(val n: U64, val suffix: String), BytesLit(val text: String),
+  NullLit, UnitLit, Index(val a: U64, val i: U64), UnaryNot(val e: U64),
+  MethodCall(val recv: U64, val name: String, val args: Buf<U64>),
+  Call(val name: String, val args: Buf<U64>), TyCall(
+    val name: String,
+    val tys: Buf<U64>,
+    val args: Buf<U64>
+  ),
+  Block(val body: Buf<U64>), IfE(val cond: U64, val yes: U64, val no: U64),
+  IsE(val e: U64, val variant: String), Elvis(val a: U64, val b: U64), TryE(val e: U64),
+  WhenS(val e: U64, val arms: Buf<U64>, val fallback: U64),
+  Arm(
+    val pattern: U64,
+    val body: U64
+  ), Name(val name: String), IsV(val name: String), Lit(val e: U64),
+  ArrayRepeat(val e: U64, val arrayTy: U64), BufCons(val elemTy: U64),
+  Expr(val e: U64), Ret(val e: U64), ValDecl(val name: String, val ty: U64, val e: U64),
+  VarDecl(val name: String, val e: U64), ValTuple(val a: String, val b: String, val e: U64),
+  Assign(val target: U64, val rhs: U64), ForRange(
+    val name: String,
+    val ty: U64,
+    val lo: U64,
+    val hi: U64,
+    val body: Buf<U64>
+  ),
+  WhileLoop(val cond: U64, val measure: U64, val body: Buf<U64>),
+  InputTy(val id: U64), Named(val pos: MpPos, val name: String), App(
+    val name: String,
+    val args: Buf<U64>
+  )
+}
+data MdParam(val name: String, val mode: String, val ty: U64)
+data MdFun(val name: String, val tparams: Buf<MdName>, val bound: String, val params: Buf<MdParam>,
+  val ret: U64, val body: U64, val exprBody: Bool, val decreases: U64)
+data MdLaw(val pos: MpPos, val name: String, val proof: String, val proofPos: MpPos)
+data MdGenerated(val pos: MpPos, val traitName: String, val head: U64, val tparams: Buf<MdName>,
+  val methods: Buf<MdFun>, val laws: Buf<MdLaw>, val nodes: Buf<MdNode>)
+enum MdOut { Original(val index: U64), Generated(val decl: MdGenerated) }
+data MdGen(val pos: MpPos, val nodes: Buf<MdNode>, val errors: Buf<String>)
+partial fun MdGen.add(&mut this, node: MdNode): U64 {
+  this.nodes.push(node)
+  this.nodes.len
+}
+partial fun MdGen.fail(&mut this, p: MpPos, msg: &String) {
+  if (this.errors.len == 0) { this.errors.push(mpError(p, msg)) }
+}
+partial fun MdGen.id(&mut this, n: &String): U64 = this.add(MdNode.Ident(n.share()))
+partial fun MdGen.fld(&mut this, a: U64, n: &String): U64 = this.add(MdNode.Field(a, n.share()))
+partial fun MdGen.bin(&mut this, n: &String, a: U64, b: U64): U64 =
+  this.add(MdNode.Binary(n.share(), a, b))
+partial fun MdGen.bool(&mut this, v: Bool): U64 = this.add(MdNode.BoolLit(v))
+partial fun MdGen.u8(&mut this, a: U64): U64 = this.add(MdNode.IntLit(a, "U8"))
+partial fun MdGen.u64(&mut this, a: U64): U64 = this.add(MdNode.IntLit(a, "U64"))
+partial fun MdGen.bytes(&mut this, n: &String): U64 = this.add(MdNode.BytesLit(n.share()))
+partial fun MdGen.nil(&mut this): U64 = this.add(MdNode.NullLit)
+partial fun MdGen.unit(&mut this): U64 = this.add(MdNode.UnitLit)
+partial fun MdGen.index(&mut this, a: U64, b: U64): U64 = this.add(MdNode.Index(a, b))
+partial fun MdGen.neg(&mut this, a: U64): U64 = this.add(MdNode.UnaryNot(a))
+partial fun MdGen.method(&mut this, a: U64, n: &String, xs: Buf<U64>): U64 =
+  this.add(MdNode.MethodCall(a, n.share(), xs))
+partial fun MdGen.call(&mut this, n: &String, xs: Buf<U64>): U64 =
+  this.add(MdNode.Call(n.share(), xs))
+partial fun MdGen.tyCall(&mut this, n: &String, ts: Buf<U64>, xs: Buf<U64>): U64 =
+  this.add(MdNode.TyCall(n.share(), ts, xs))
+partial fun MdGen.block(&mut this, xs: Buf<U64>): U64 = this.add(MdNode.Block(xs))
+partial fun MdGen.cond(&mut this, a: U64, b: U64, c: U64): U64 = this.add(MdNode.IfE(a, b, c))
+partial fun MdGen.isV(&mut this, a: U64, n: &String): U64 = this.add(MdNode.IsE(a, n.share()))
+partial fun MdGen.elvis(&mut this, a: U64, b: U64): U64 = this.add(MdNode.Elvis(a, b))
+partial fun MdGen.tryE(&mut this, a: U64): U64 = this.add(MdNode.TryE(a))
+partial fun MdGen.cases(&mut this, a: U64, xs: Buf<U64>, b: U64): U64 =
+  this.add(MdNode.WhenS(a, xs, b))
+partial fun MdGen.arm(&mut this, a: U64, b: U64): U64 = this.add(MdNode.Arm(a, b))
+partial fun MdGen.pat(&mut this, n: &String): U64 = this.add(MdNode.Name(n.share()))
+partial fun MdGen.payload(&mut this, n: &String): U64 = this.add(MdNode.IsV(n.share()))
+partial fun MdGen.lit(&mut this, a: U64): U64 = this.add(MdNode.Lit(a))
+partial fun MdGen.repeatE(&mut this, a: U64, b: U64): U64 = this.add(MdNode.ArrayRepeat(a, b))
+partial fun MdGen.buf(&mut this, a: U64): U64 = this.add(MdNode.BufCons(a))
+partial fun MdGen.expr(&mut this, a: U64): U64 = this.add(MdNode.Expr(a))
+partial fun MdGen.ret(&mut this, a: U64): U64 = this.add(MdNode.Ret(a))
+partial fun MdGen.bind(&mut this, n: &String, a: U64): U64 =
+  this.add(MdNode.ValDecl(n.share(), 0, a))
+partial fun MdGen.typed(&mut this, n: &String, a: U64, b: U64): U64 =
+  this.add(MdNode.ValDecl(n.share(), a, b))
+partial fun MdGen.variable(&mut this, n: &String, a: U64): U64 =
+  this.add(MdNode.VarDecl(n.share(), a))
+partial fun MdGen.tuple(&mut this, n: &String, m: &String, a: U64): U64 =
+  this.add(MdNode.ValTuple(n.share(), m.share(), a))
+partial fun MdGen.assign(&mut this, a: U64, b: U64): U64 = this.add(MdNode.Assign(a, b))
+partial fun MdGen.loop(&mut this, n: &String, a: U64, b: U64, c: U64, xs: Buf<U64>): U64 =
+  this.add(MdNode.ForRange(n.share(), a, b, c, xs))
+partial fun MdGen.wh(&mut this, a: U64, b: U64, xs: Buf<U64>): U64 =
+  this.add(MdNode.WhileLoop(a, b, xs))
+partial fun MdGen.input(&mut this, a: U64): U64 = this.add(MdNode.InputTy(a))
+partial fun MdGen.named(&mut this, n: &String): U64 = this.add(MdNode.Named(this.pos, n.share()))
+partial fun MdGen.app(&mut this, n: &String, xs: Buf<U64>): U64 =
+  this.add(MdNode.App(n.share(), xs))
+partial fun MdGen.getField(&mut this, r: &String, n: &String): U64 {
+  val a = this.id(r)
+  this.fld(a, n)
+}
+partial fun MdGen.setVar(&mut this, n: &String, v: U64): U64 {
+  val a = this.id(n)
+  this.assign(a, v)
+}
+partial fun MdGen.stmt(&mut this, n: &String, xs: Buf<U64>): U64 {
+  val a = this.call(n, xs)
+  this.expr(a)
+}
+partial fun MdGen.pushByte(&mut this, a: U64): U64 {
+  val r = this.id("out")
+  val e = this.method(r, "push\$", mpOne(a))
+  this.expr(e)
+}
+partial fun MdGen.errE(&mut this, n: &String): U64 {
+  val f = this.getField("DecodeError", n)
+  val e = this.call("Err", mpOne(f))
+  val r = this.ret(e)
+  this.block(mpOne(r))
+}
+partial fun MdGen.lenE(&mut this, t: &MdType): U64 {
+  if (t.lenName == "") { return this.u64(t.length) }
+  val e = this.add(MdNode.At(MdName(t.lenPos, t.lenName.share())))
+  this.method(e, "toU64\$", Buf<U64>())
+}
+partial fun mdScalar(n: &String): Bool =
+  n == "Bool" || n == "U8" || n == "U16" || n == "U32" || n == "U64" || n == "U128" || n == "I8" ||
+  n == "I16" || n == "I32" || n == "I64" || n == "I128"
+partial fun mdFloat(n: &String): Bool = n == "F32" || n == "F64" || n == "FastF32"
+partial fun mdTp(d: &MdDecl, n: &String): Bool {
+  for (i in 0u64 until d.tparams.len) { if (d.tparams[i].name == n) { return true } }
+  false
+}
+// mentionsTp, mentionsName, mentionsFloat share the same children.
+partial fun mdMentions(ts: &Buf<MdType>, d: &MdDecl, id: U64, what: &String): Bool {
+  val t = ts[id].share()
+  if (t.kind == "named") {
+    if (what == "tp") { return mdTp(d, t.name) }
+    if (what == "float") { return mdFloat(t.name) }
+    return t.name == d.name
+  }
+  if (t.kind == "app" && what == "name" && t.name == d.name) { return true }
+  if (t.kind == "fn" || t.kind == "intArg") { return false }
+  for (i in 0u64 until t.args.len) { if (mdMentions(ts, d, t.args[i], what)) { return true } }
+  false
+}
+partial fun mdHeapField(ts: &Buf<MdType>, d: &MdDecl, id: U64): Bool {
+  val t = ts[id].share()
+  val n = t.name.share()
+  if (t.kind == "named") { return !mdScalar(n) && !mdFloat(n) && n != "Char" && n != "Unit" && !mdTp(
+    d,
+    n
+  ) }
+  if (t.kind == "app") { return n == "Buf" || n == "Map" || n == "Set" || !mdMentions(
+    ts,
+    d,
+    id,
+    "tp"
+  ) }
+  if (t.kind == "array" || t.kind == "optional") { return mdHeapField(ts, d, t.args[0]) }
+  false
+}
+partial fun mdNoGenerator(ts: &Buf<MdType>, id: U64): String {
+  val t = ts[id].share()
+  val n = t.name.share()
+  if (t.kind == "named" && (n == "RawPtr" || n == "Unit")) { return n }
+  if (t.kind == "app" && (n == "Vec" || n == "Slice" || n == "Map" || n == "Set")) { return n }
+  if (t.kind == "tuple") { return "a tuple" }
+  if (t.kind == "fn") { return "a function" }
+  for (i in 0u64 until t.args.len) {
+    val k = mdNoGenerator(ts, t.args[i])
+    if (k != "") { return k }
+  }
+  ""
+}
+
+partial fun mdText(g: &mut MdGen, ss: &mut Buf<U64>, k: U64, s: &String) {
+  if (s == "") { return }
+  val n = "show\$t${k}"
+  val e1 = g.bytes(s)
+  ss.push(g.bind(n, e1))
+  val e2 = g.id("out")
+  val e3 = g.id(n)
+  val e4 = g.method(e2, "append\$", mpOne(e3))
+  ss.push(g.expr(e4))
+}
+partial fun mdShowValue(
+  g: &mut MdGen,
+  ts: &Buf<MdType>,
+  d: &MdDecl,
+  ss: &mut Buf<U64>,
+  k: U64,
+  e: U64,
+  id: U64
+) {
+  val t = ts[id].share()
+  if (t.kind == "named" && t.name == "Bytes") {
+    mdText(g, ss, k * 10, "x\"")
+    val e5 = g.id("out")
+    ss.push(g.stmt("strFmtHex", mpTwo(e5, e)))
+    mdText(g, ss, k * 10 + 1, "\"")
+  } else if (t.kind == "named" && t.name == "String") {
+    val e6 = g.id("out")
+    val e7 = g.fld(e, "utf8")
+    ss.push(g.stmt("strFmtJson", mpTwo(e6, e7)))
+  } else if (t.kind == "array") {
+    val i = "show\$i${k}"
+    var comma = Buf<U64>()
+    mdText(g, comma, k * 10 + 1, ", ")
+    val e8 = g.id(i)
+    val e9 = g.u64(0)
+    val e10 = g.bin("gt", e8, e9)
+    val e11 = g.block(comma)
+    val e12 = g.cond(e10, e11, 0)
+    var body = mpOne(g.expr(e12))
+    val e13 = g.id(i)
+    val x = g.index(e, e13)
+    mdShowValue(g, ts, d, body, k * 10 + 3, x, t.args[0])
+    mdText(g, ss, k * 10, "[")
+    val e14 = g.named("U64")
+    val e15 = g.u64(0)
+    val e16 = g.fld(e, "len")
+    ss.push(g.loop(i, e14, e15, e16, body))
+    mdText(g, ss, k * 10 + 2, "]")
+  } else if (t.kind == "optional") {
+    val o = "show\$o${k}"
+    val v = "show\$v${k}"
+    var some = Buf<U64>()
+    var none = Buf<U64>()
+    mdText(g, some, k * 10 + 1, "Some(")
+    val e17 = g.id(o)
+    some.push(g.bind(v, e17))
+    val x = g.id(v)
+    mdShowValue(g, ts, d, some, k * 10 + 3, x, t.args[0])
+    mdText(g, some, k * 10 + 2, ")")
+    mdText(g, none, k * 10, "None")
+    val r = if (mdHeapField(ts, d, t.args[0])) g.method(e, "share\$", Buf<U64>()) else e
+    ss.push(g.bind(o, r))
+    val e18 = g.id(o)
+    val e19 = g.nil()
+    val e20 = g.bin("ne", e18, e19)
+    val e21 = g.block(some)
+    val e22 = g.block(none)
+    val e23 = g.cond(e20, e21, e22)
+    ss.push(g.expr(e23))
+  } else if (t.kind == "named" || t.kind == "app") {
+    val e24 = g.id("out")
+    ss.push(g.stmt("Show.show", mpTwo(e, e24)))
+  } else { g.fail(t.pos, "not implemented yet: `@derive(Show)` of a field of this type") }
+}
+partial fun mdFields(g: &mut MdGen, ts: &Buf<MdType>, d: &MdDecl, tr: &String, k: U64): U64 {
+  val v = d.groups[k].share()
+  val fs = v.fields.share()
+  val en = d.kind == "enum"
+  var ss = Buf<U64>()
+  if (tr == "Eq") {
+    var acc = 0u64
+    for (i in 0u64 until fs.len) {
+      val e25 = g.getField("this", fs[i].name)
+      val e26 = g.getField("other", fs[i].name)
+      val x = g.bin("eq", e25, e26)
+      acc = if (i == 0) x else g.bin("and", acc, x)
+    }
+    return if (fs.len == 0) g.bool(true) else acc
+  }
+  if (tr == "Ord") {
+    for (i in 0u64 until fs.len) {
+      val c = "c\$${i}"
+      val e27 = g.getField("this", fs[i].name)
+      val e28 = g.getField("other", fs[i].name)
+      val e29 = g.method(e27, "compare", mpOne(e28))
+      ss.push(g.bind(c, e29))
+      val e30 = g.id(c)
+      val e31 = g.getField("Ordering", "Equal")
+      val e32 = g.bin("ne", e30, e31)
+      val e33 = g.id(c)
+      val e34 = g.ret(e33)
+      val e35 = g.block(mpOne(e34))
+      val e36 = g.cond(e32, e35, 0)
+      ss.push(g.expr(e36))
+    }
+    val e37 = g.getField("Ordering", "Equal")
+    ss.push(g.expr(e37))
+  } else if (tr == "Hash") {
+    if (en) {
+      val e38 = g.id("h")
+      val e39 = g.u64(k)
+      val e40 = g.u64(8)
+      val e41 = g.method(e38, "writeWord", mpTwo(e39, e40))
+      ss.push(g.expr(e41))
+    }
+    for (i in 0u64 until fs.len) {
+      val e42 = g.getField("this", fs[i].name)
+      val e43 = g.id("h")
+      val e44 = g.method(e42, "hash", mpOne(e43))
+      ss.push(g.expr(e44))
+    }
+    val e45 = g.unit()
+    ss.push(g.expr(e45))
+  } else {
+    val pre = if (en) "${d.name}.${v.name}" else d.name.share()
+    val base = k * 100000u64
+    mdText(g, ss, base, if (fs.len == 0) pre.share() else "${pre}(")
+    for (i in 0u64 until fs.len) {
+      val j = base + 100u64 * (i + 1)
+      if (i > 0) { mdText(g, ss, j, ", ") }
+      val e = g.getField("this", fs[i].name)
+      mdShowValue(g, ts, d, ss, j + 1, e, fs[i].ty)
+    }
+    if (fs.len > 0) { mdText(g, ss, base + 1, ")") }
+    val e46 = g.unit()
+    ss.push(g.expr(e46))
+  }
+  g.block(ss)
+}
+partial fun mdPat(g: &mut MdGen, en: &String, v: &MdVariant): U64 {
+  val n = "${en}.${v.name}"
+  if (v.fields.len == 0) g.pat(n) else g.payload(n)
+}
+partial fun mdSimple(g: &mut MdGen, ts: &Buf<MdType>, d: &MdDecl, tr: &String, head: U64): MdFun {
+  var body = 0u64
+  if (d.kind == "data") {
+    body = mdFields(g, ts, d, tr, 0)
+  } else {
+    var arms = Buf<U64>()
+    var ranks = Buf<U64>()
+    for (k in 0u64 until d.groups.len) {
+      val v = d.groups[k].share()
+      val pat = mdPat(g, d.name, v)
+      var inner = 0u64
+      if (tr == "Ord" || tr == "Eq") {
+        if (tr == "Ord") {
+          val e47 = g.add(MdNode.IntLit(k, "U32"))
+          ranks.push(g.arm(pat, e47))
+        }
+        if (v.fields.len == 0) {
+          val e48 = g.id("other")
+          inner =
+            if (tr == "Eq") g.isV(e48, "${d.name}.${v.name}") else g.getField("Ordering", "Equal")
+        } else {
+          val x = mdFields(g, ts, d, tr, k)
+          var fallback = 0u64
+          if (d.groups.len > 1) {
+            fallback = if (tr == "Eq") g.bool(false) else g.getField("Ordering", "Equal")
+          }
+          val e49 = g.id("other")
+          val e50 = g.arm(pat, x)
+          inner = g.cases(e49, mpOne(e50), fallback)
+        }
+      } else { inner = mdFields(g, ts, d, tr, k) }
+      arms.push(g.arm(pat, inner))
+    }
+    val e51 = g.id("this")
+    body = g.cases(e51, arms, 0)
+    if (tr == "Ord") {
+      var ss = Buf<U64>()
+      val e52 = g.id("this")
+      val e53 = g.cases(e52, ranks.share(), 0)
+      ss.push(g.bind("r\$a", e53))
+      val e54 = g.id("other")
+      val e55 = g.cases(e54, ranks, 0)
+      ss.push(g.bind("r\$b", e55))
+      val e56 = g.id("r\$a")
+      val e57 = g.id("r\$b")
+      val e58 = g.bin("lt", e56, e57)
+      val e59 = g.getField("Ordering", "Less")
+      val e60 = g.ret(e59)
+      val e61 = g.block(mpOne(e60))
+      val e62 = g.cond(e58, e61, 0)
+      ss.push(g.expr(e62))
+      val e63 = g.id("r\$a")
+      val e64 = g.id("r\$b")
+      val e65 = g.bin("gt", e63, e64)
+      val e66 = g.getField("Ordering", "Greater")
+      val e67 = g.ret(e66)
+      val e68 = g.block(mpOne(e67))
+      val e69 = g.cond(e65, e68, 0)
+      ss.push(g.expr(e69))
+      ss.push(g.expr(body))
+      body = g.block(ss)
+    } else if (tr != "Eq") {
+      val e70 = g.expr(body)
+      val e71 = g.unit()
+      val e72 = g.expr(e71)
+      body = g.block(mpTwo(e70, e72))
+    }
+  }
+  var ps = Buf<MdParam>()
+  ps.push(MdParam("this", "ref", g.named("This")))
+  var tp = Buf<MdName>()
+  if (tr == "Hash") {
+    tp.push(MdName(g.pos, "H"))
+    ps.push(MdParam("h", "refMut", g.named("H")))
+    return MdFun("hash", tp, "Hasher", ps, 0, body, false, 0)
+  }
+  if (tr == "Show") {
+    val e73 = g.named("U8")
+    ps.push(MdParam("out", "refMut", g.app("Buf", mpOne(e73))))
+    return MdFun("show", tp, "", ps, 0, body, false, 0)
+  }
+  ps.push(MdParam("other", "ref", head))
+  MdFun(
+    if (tr == "Eq") "eq" else "compare",
+    tp,
+    "",
+    ps,
+    g.named(if (tr == "Eq") "Bool" else "Ordering"),
+    body,
+    tr == "Eq",
+    0
+  )
+}
+
+data MdCodec(
+  val tr: String,
+  val json: Bool,
+  val scale: Bool,
+  val recFn: String,
+  val tyArgs: Buf<U64>
+)
+partial fun mdNamed(ts: &Buf<MdType>, id: U64, n: &String): Bool =
+  ts[id].kind == "named" && ts[id].name == n
+partial fun mdJsonMax(n: &String): U64 {
+  if (n == "I8") { return 127u64 }
+  if (n == "U8") { return 255u64 }
+  if (n == "I16") { return 32767u64 }
+  if (n == "U16") { return 65535u64 }
+  if (n == "I32") { return 2147483647u64 }
+  if (n == "U32") { return 4294967295u64 }
+  if (n == "I64") { return 9223372036854775807u64 }
+  if (n == "U64") { return 18446744073709551615u64 }
+  0
+}
+partial fun mdKey(n: &String): String = "\"${n}\":"
+partial fun mdOpen(n: &String): String = "{\"${n}\":"
+partial fun mdRaw(g: &mut MdGen, ss: &mut Buf<U64>, n: &String, key: &String, enc: Bool) {
+  val e74 = g.bytes(key)
+  ss.push(g.bind(n, e74))
+  if (enc) {
+    val e75 = g.id("out")
+    val e76 = g.id(n)
+    ss.push(g.stmt("jsonPutRaw", mpTwo(e75, e76)))
+  } else {
+    val e77 = g.id("b")
+    val e78 = g.id("o")
+    val e79 = g.id(n)
+    val e80 = g.call("jsonExpectRaw", mpThree(e77, e78, e79))
+    val e81 = g.tryE(e80)
+    ss.push(g.setVar("o", e81))
+  }
+}
+partial fun mdExpect(g: &mut MdGen, b: U64): U64 {
+  val e82 = g.id("b")
+  val e83 = g.id("o")
+  val e84 = g.u8(b)
+  val e85 = g.call("jsonExpect", mpThree(e82, e83, e84))
+  val e86 = g.tryE(e85)
+  g.setVar("o", e86)
+}
+partial fun mdNoCodec(g: &mut MdGen, p: MpPos, c: &MdCodec) {
+  if (c.json) { g.fail(p, "`@derive(Codec<Json>)`: a field of this type has no JSON form") }
+  else { g.fail(p, "`@derive(${c.tr})`: a field of this type has no encoding") }
+}
+// encValue and jsonEnc. Each recursive call receives the Lean local-name counter.
+partial fun mdEnc(
+  g: &mut MdGen,
+  ts: &Buf<MdType>,
+  d: &MdDecl,
+  c: &MdCodec,
+  ss: &mut Buf<U64>,
+  k: U64,
+  e: U64,
+  id: U64
+) {
+  val t = ts[id].share()
+  val n = t.name.share()
+  val app = t.kind == "app"
+  val named = t.kind == "named"
+  val buf = app && n == "Buf" && t.args.len == 1
+  val sub = k * 10 + 1
+  if (t.kind == "array" || (c.json && buf)) {
+    if (c.scale && mdNamed(ts, t.args[0], "U8")) {
+      val e87 = g.id("out")
+      val e88 = g.method(e87, "append\$", mpOne(e))
+      ss.push(g.expr(e88))
+      return
+    }
+    val i = "cdc\$i${k}"
+    var body = Buf<U64>()
+    if (c.json) {
+      val e89 = g.u8(91)
+      ss.push(g.pushByte(e89))
+      val e90 = g.id(i)
+      val e91 = g.u64(0)
+      val e92 = g.bin("gt", e90, e91)
+      val e93 = g.u8(44)
+      val e94 = g.pushByte(e93)
+      val e95 = g.block(mpOne(e94))
+      val e96 = g.cond(e92, e95, 0)
+      body.push(g.expr(e96))
+    }
+    val e97 = g.id(i)
+    val x = g.index(e, e97)
+    mdEnc(g, ts, d, c, body, sub, x, t.args[0])
+    val hi = if (buf) g.fld(e, "len") else g.lenE(t)
+    val e98 = g.named("U64")
+    val e99 = g.u64(0)
+    ss.push(g.loop(i, e98, e99, hi, body))
+    if (c.json) {
+      val e100 = g.u8(93)
+      ss.push(g.pushByte(e100))
+    }
+  } else if (t.kind == "optional") {
+    val o = "cdc\$o${k}"
+    val v = "cdc\$v${k}"
+    val inner = t.args[0]
+    val r = if (mdHeapField(ts, d, inner)) g.method(e, "share\$", Buf<U64>()) else e
+    ss.push(g.bind(o, r))
+    val e101 = g.id(o)
+    var yes = mpOne(g.bind(v, e101))
+    if (!c.json && mdNamed(ts, inner, "Bool")) {
+      val e102 = g.id(v)
+      val e103 = g.u8(1)
+      val e104 = g.u8(2)
+      val e105 = g.cond(e102, e103, e104)
+      yes.push(g.pushByte(e105))
+    } else {
+      if (!c.json) {
+        val e106 = g.u8(1)
+        yes.push(g.pushByte(e106))
+      }
+      val x = g.id(v)
+      mdEnc(g, ts, d, c, yes, sub, x, inner)
+      if (c.json) {
+        val e107 = g.unit()
+        yes.push(g.expr(e107))
+      }
+    }
+    var no = 0u64
+    if (c.json) {
+      val e108 = g.id("out")
+      no = g.stmt("jsonPutNull", mpOne(e108))
+    } else {
+      val e109 = g.u8(0)
+      no = g.pushByte(e109)
+    }
+    val e110 = g.id(o)
+    val e111 = g.nil()
+    val e112 = g.bin("ne", e110, e111)
+    val e113 = g.block(yes)
+    val e114 = g.block(mpOne(no))
+    val e115 = g.cond(e112, e113, e114)
+    ss.push(g.expr(e115))
+  } else if (app && n == "Result" && t.args.len == 2) {
+    val r = "cdc\$r${k}"
+    val share = c.json || mdHeapField(ts, d, t.args[0]) || mdHeapField(ts, d, t.args[1])
+    val obj = if (share) g.method(e, "share\$", Buf<U64>()) else e
+    ss.push(g.bind(r, obj))
+    var arms = Buf<U64>()
+    for (j in 0u64 until 2u64) {
+      val key = if (j == 0) "Ok" else "Err"
+      var body = Buf<U64>()
+      if (c.json) {
+        val num = j + 1
+        mdRaw(g, body, "cdc\$t${k}_${num}", mdOpen(key), true)
+      } else {
+        val e116 = g.u8(j)
+        body.push(g.pushByte(e116))
+      }
+      val x = g.getField(r, if (j == 0) "value" else "error")
+      mdEnc(g, ts, d, c, body, sub + j, x, t.args[j])
+      if (c.json) {
+        val e117 = g.u8(125)
+        body.push(g.pushByte(e117))
+      }
+      val e118 = g.unit()
+      body.push(g.expr(e118))
+      val e119 = g.payload(key)
+      val e120 = g.block(body)
+      arms.push(g.arm(e119, e120))
+    }
+    val e121 = g.id(r)
+    val e122 = g.cases(e121, arms, 0)
+    ss.push(g.expr(e122))
+  } else if (named && n == "String") {
+    val u = "cdc\$u${k}"
+    val e123 = g.fld(e, "utf8")
+    ss.push(g.bind(u, e123))
+    if (c.json) {
+      val e124 = g.id("out")
+      val e125 = g.id(u)
+      ss.push(g.stmt("jsonPutStr", mpTwo(e124, e125)))
+    } else {
+      val e126 = g.named("Bytes")
+      val e127 = g.id(u)
+      val e128 = g.id("out")
+      val e129 = g.tyCall("${c.tr}.encode", mpOne(e126), mpTwo(e127, e128))
+      ss.push(g.expr(e129))
+    }
+  } else if (c.scale && ((named && n == "Bytes") || (buf && mdNamed(ts, t.args[0], "U8")))) {
+    val e130 = g.id("out")
+    val e131 = g.fld(e, "len")
+    val e132 = g.method(e131, "toU128\$", Buf<U64>())
+    ss.push(g.stmt("scaleCompactPut", mpTwo(e130, e132)))
+    val e133 = g.id("out")
+    val e134 = g.method(e133, "append\$", mpOne(e))
+    ss.push(g.expr(e134))
+  } else if (c.json && named && (n == "Bool" || n == "Bytes")) {
+    val e135 = g.id("out")
+    ss.push(g.stmt(if (n == "Bool") "jsonPutBool" else "jsonPutHex", mpTwo(e135, e)))
+  } else if (c.json && named && mdJsonMax(n) > 0) {
+    val signed = mpStarts(n, "I")
+    val x = g.method(e, if (signed) "toI64\$" else "toU64\$", Buf<U64>())
+    val e136 = g.id("out")
+    ss.push(g.stmt(if (signed) "jsonPutI64" else "jsonPutU64", mpTwo(e136, x)))
+  } else if (named || (app && !(c.json && n == "Result"))) {
+    val e137 = g.id("out")
+    ss.push(g.stmt("${c.tr}.encode", mpTwo(e, e137)))
+  } else { mdNoCodec(g, t.pos, c) }
+}
+
+partial fun mdTag(g: &mut MdGen, ss: &mut Buf<U64>, n: &String) {
+  val e138 = g.id("b")
+  val e139 = g.id("o")
+  val e140 = g.method(e138, "get\$", mpOne(e139))
+  val e141 = g.errE("Eof")
+  val e142 = g.elvis(e140, e141)
+  ss.push(g.bind(n, e142))
+  val e143 = g.id("o")
+  val e144 = g.u64(1)
+  val e145 = g.bin("addWrap", e143, e144)
+  ss.push(g.setVar("o", e145))
+}
+partial fun mdVia(g: &mut MdGen, ss: &mut Buf<U64>, dest: &String, n: &String, call: U64) {
+  val e146 = g.tryE(call)
+  ss.push(g.tuple(dest, n, e146))
+  val e147 = g.id(n)
+  ss.push(g.setVar("o", e147))
+}
+partial fun mdInvoke(g: &mut MdGen, c: &MdCodec, a: Buf<U64>): U64 {
+  val tys = c.tyArgs.share()
+  if (tys.len == 0) g.call(c.recFn, a) else g.tyCall(c.recFn, tys, a)
+}
+partial fun mdDec(
+  g: &mut MdGen,
+  ts: &Buf<MdType>,
+  d: &MdDecl,
+  c: &MdCodec,
+  ss: &mut Buf<U64>,
+  k: U64,
+  id: U64,
+  dest: &String
+) {
+  val t = ts[id].share()
+  val name = t.name.share()
+  val app = t.kind == "app"
+  val named = t.kind == "named"
+  val buf = app && name == "Buf"
+  val bytes = named && name == "Bytes"
+  val sub = k * 10 + 1
+  val i = "cdc\$i${k}"
+  val e = "cdc\$e${k}"
+  val n = "cdc\$n${k}"
+  val m = "cdc\$m${k}"
+  val tag = "cdc\$g${k}"
+  val b = g.id("b")
+  val o = g.id("o")
+  val len = g.fld(b, "len")
+  if (t.kind == "array") {
+    val et = t.args[0]
+    val size = g.lenE(t)
+    if (c.scale && mdNamed(ts, et, "U8")) {
+      val e148 = g.bin("gt", o, len)
+      val e149 = g.bin("sub", len, o)
+      val e150 = g.bin("lt", e149, size)
+      val e151 = g.bin("or", e148, e150)
+      val e152 = g.errE("Eof")
+      val e153 = g.cond(e151, e152, 0)
+      ss.push(g.expr(e153))
+      val e154 = g.u8(0)
+      val e155 = g.repeatE(e154, id)
+      ss.push(g.variable(dest, e155))
+      val e156 = g.id(dest)
+      val e157 = g.id(i)
+      val e158 = g.index(e156, e157)
+      val e159 = g.id(i)
+      val e160 = g.bin("add", o, e159)
+      val e161 = g.index(b, e160)
+      val put = g.assign(e158, e161)
+      val e162 = g.named("U64")
+      val e163 = g.u64(0)
+      ss.push(g.loop(i, e162, e163, size, mpOne(put)))
+      val e164 = g.bin("addWrap", o, size)
+      ss.push(g.setVar("o", e164))
+      return
+    }
+    val first = "cdc\$f${k}"
+    var body = Buf<U64>()
+    if (c.json) {
+      ss.push(mdExpect(g, 91))
+      body.push(mdExpect(g, 44))
+    }
+    mdDec(g, ts, d, c, ss, sub, et, first)
+    val e165 = g.id(first)
+    val e166 = g.repeatE(e165, id)
+    ss.push(g.variable(dest, e166))
+    mdDec(g, ts, d, c, body, sub + 1, et, e)
+    val e167 = g.id(dest)
+    val e168 = g.id(i)
+    val e169 = g.index(e167, e168)
+    val e170 = g.id(e)
+    body.push(g.assign(e169, e170))
+    val e171 = g.named("U64")
+    val e172 = g.u64(1)
+    ss.push(g.loop(i, e171, e172, size, body))
+    if (c.json) { ss.push(mdExpect(g, 93)) }
+  } else if (t.kind == "optional") {
+    val v = "cdc\$v${k}"
+    val et = t.args[0]
+    var body = Buf<U64>()
+    if (c.json || !mdNamed(ts, et, "Bool")) {
+      mdDec(g, ts, d, c, body, sub, et, v)
+      val e173 = g.id(v)
+      body.push(g.expr(e173))
+    }
+    if (c.json) {
+      val e174 = g.u64(4)
+      val e175 = g.bin("addWrap", o, e174)
+      val e176 = g.setVar("o", e175)
+      val e177 = g.nil()
+      val e178 = g.expr(e177)
+      val yes = g.block(mpTwo(e176, e178))
+      val e179 = g.input(id)
+      val e180 = g.call("jsonIsNull", mpTwo(b, o))
+      val e181 = g.block(body)
+      val e182 = g.cond(e180, yes, e181)
+      ss.push(g.typed(dest, e179, e182))
+    } else {
+      mdTag(g, ss, tag)
+      val e183 = g.u8(0)
+      val e184 = g.lit(e183)
+      val e185 = g.nil()
+      var arms = mpOne(g.arm(e184, e185))
+      if (mdNamed(ts, et, "Bool")) {
+        val e186 = g.u8(1)
+        val e187 = g.lit(e186)
+        val e188 = g.bool(true)
+        arms.push(g.arm(e187, e188))
+        val e189 = g.u8(2)
+        val e190 = g.lit(e189)
+        val e191 = g.bool(false)
+        arms.push(g.arm(e190, e191))
+      } else {
+        val e192 = g.u8(1)
+        val e193 = g.lit(e192)
+        val e194 = g.block(body)
+        arms.push(g.arm(e193, e194))
+      }
+      val e195 = g.input(id)
+      val e196 = g.id(tag)
+      val e197 = g.errE("Invalid")
+      val e198 = g.cases(e196, arms, e197)
+      ss.push(g.typed(dest, e195, e198))
+    }
+  } else if (app && name == "Result" && t.args.len == 2) {
+    var arms = Buf<U64>()
+    if (!c.json) { mdTag(g, ss, tag) }
+    for (j in 0u64 until 2u64) {
+      val key = if (j == 0) "Ok" else "Err"
+      val x = if (j == 0) "cdc\$x${k}" else "cdc\$y${k}"
+      var body = Buf<U64>()
+      if (c.json) {
+        val num = j + 1
+        val kn = "cdc\$t${k}_${num}"
+        val e199 = g.bytes(mdOpen(key))
+        ss.push(g.bind(kn, e199))
+        val e200 = g.id(kn)
+        val e201 = g.call("jsonExpectRaw", mpThree(b, o, e200))
+        val e202 = g.tryE(e201)
+        body.push(g.setVar("o", e202))
+      }
+      mdDec(g, ts, d, c, body, sub + j, t.args[j], x)
+      if (c.json) { body.push(mdExpect(g, 125)) }
+      val e203 = g.id(x)
+      val e204 = g.call(key, mpOne(e203))
+      body.push(g.expr(e204))
+      val block = g.block(body)
+      if (c.json) { arms.push(block) } else {
+        val e205 = g.u8(j)
+        val e206 = g.lit(e205)
+        arms.push(g.arm(e206, block))
+      }
+    }
+    if (c.json) {
+      val e207 = g.id("cdc\$t${k}_1")
+      val e208 = g.call("jsonMatchRaw", mpThree(b, o, e207))
+      val e209 = g.u8(0)
+      val cond = g.bin("eq", e208, e209)
+      val e210 = g.input(id)
+      val e211 = g.cond(cond, arms[0], arms[1])
+      ss.push(g.typed(dest, e210, e211))
+    } else {
+      val e212 = g.input(id)
+      val e213 = g.id(tag)
+      val e214 = g.errE("Invalid")
+      val e215 = g.cases(e213, arms, e214)
+      ss.push(g.typed(dest, e212, e215))
+    }
+  } else if (c.json && buf && t.args.len == 1) {
+    ss.push(mdExpect(g, 91))
+    val e216 = g.input(t.args[0])
+    val e217 = g.buf(e216)
+    ss.push(g.variable(dest, e217))
+    val e218 = g.u8(93)
+    val e219 = g.call("jsonAt", mpThree(b, o, e218))
+    val e220 = g.neg(e219)
+    ss.push(g.variable(m, e220))
+    var body = Buf<U64>()
+    mdDec(g, ts, d, c, body, sub, t.args[0], e)
+    val e221 = g.id(dest)
+    val e222 = g.id(e)
+    val e223 = g.method(e221, "push\$", mpOne(e222))
+    body.push(g.expr(e223))
+    val e224 = g.u8(44)
+    val e225 = g.call("jsonAt", mpThree(b, o, e224))
+    body.push(g.setVar(m, e225))
+    val e226 = g.id(m)
+    val e227 = g.u64(1)
+    val e228 = g.bin("addWrap", o, e227)
+    val e229 = g.setVar("o", e228)
+    val e230 = g.block(mpOne(e229))
+    val e231 = g.cond(e226, e230, 0)
+    body.push(g.expr(e231))
+    val e232 = g.id(m)
+    val e233 = g.bin("subWrap", len, o)
+    ss.push(g.wh(e232, e233, body))
+    ss.push(mdExpect(g, 93))
+  } else if (c.json && named && (bytes || name == "Bool" || name == "String")) {
+    val x = "cdc\$w${k}"
+    val fn = if (bytes) "jsonGetHex" else if (name == "Bool") "jsonGetBool" else "jsonGetStr"
+    val call = g.call(fn, mpTwo(b, o))
+    mdVia(g, ss, x, n, call)
+    val e234 = g.id(x)
+    ss.push(g.bind(dest, e234))
+  } else if (c.json && named && mdJsonMax(name) > 0) {
+    val raw = "cdc\$q${k}"
+    val signed = mpStarts(name, "I")
+    val mx = g.add(MdNode.IntLit(mdJsonMax(name), if (signed) "I64" else "U64"))
+    val call = g.call(if (signed) "jsonGetI64" else "jsonGetU64", mpThree(b, o, mx))
+    mdVia(g, ss, raw, n, call)
+    var conv = g.id(raw)
+    if (name != "U64" && name != "I64") { conv = g.method(conv, "trunc${name}\$", Buf<U64>()) }
+    ss.push(g.bind(dest, conv))
+  } else if (!c.json && named && name == "String") {
+    val u = "cdc\$u${k}"
+    val e235 = g.named("Bytes")
+    val call = g.tyCall("${c.tr}.decode", mpOne(e235), mpTwo(b, o))
+    mdVia(g, ss, u, n, call)
+    val e236 = g.id("String")
+    val e237 = g.id(u)
+    val e238 = g.method(e236, "fromUtf8", mpOne(e237))
+    val e239 = g.errE("Invalid")
+    val e240 = g.elvis(e238, e239)
+    ss.push(g.bind(dest, e240))
+  } else if (c.scale && (bytes || buf)) {
+    val count = "cdc\$c${k}"
+    val call = g.call("scaleCompactGet", mpTwo(b, o))
+    mdVia(g, ss, count, n, call)
+    val e241 = g.bin("gt", o, len)
+    val e242 = g.errE("Eof")
+    val e243 = g.cond(e241, e242, 0)
+    ss.push(g.expr(e243))
+    val e244 = g.id(count)
+    val e245 = g.bin("sub", len, o)
+    val e246 = g.method(e245, "toU128\$", Buf<U64>())
+    val e247 = g.bin("gt", e244, e246)
+    val e248 = g.errE("Eof")
+    val e249 = g.cond(e247, e248, 0)
+    ss.push(g.expr(e249))
+    val e250 = g.named("U64")
+    val e251 = g.id(count)
+    val e252 = g.method(e251, "truncU64\$", Buf<U64>())
+    ss.push(g.typed(m, e250, e252))
+    if (bytes || (t.args.len == 1 && mdNamed(ts, t.args[0], "U8"))) {
+      val e253 = g.id(m)
+      val e254 = g.method(b, "copyRange\$", mpTwo(o, e253))
+      val e255 = g.errE("Eof")
+      val e256 = g.elvis(e254, e255)
+      ss.push(g.bind(dest, e256))
+      val e257 = g.id(m)
+      val e258 = g.bin("addWrap", o, e257)
+      ss.push(g.setVar("o", e258))
+    } else {
+      val et = if (t.args.len == 1) t.args[0] else id
+      var body = Buf<U64>()
+      mdDec(g, ts, d, c, body, sub, et, e)
+      val e259 = g.id(dest)
+      val e260 = g.id(e)
+      val e261 = g.method(e259, "push\$", mpOne(e260))
+      body.push(g.expr(e261))
+      val e262 = g.input(et)
+      val e263 = g.buf(e262)
+      ss.push(g.variable(dest, e263))
+      val e264 = g.named("U64")
+      val e265 = g.u64(0)
+      val e266 = g.id(m)
+      ss.push(g.loop(i, e264, e265, e266, body))
+    }
+  } else if (named || (app && !(c.json && name == "Result"))) {
+    var call = 0u64
+    if (c.recFn != "" && name == d.name && t.args.len == d.tparams.len && (c.json || (!bytes && !buf))) {
+      val e267 = g.id("fuel")
+      val e268 = g.u64(1)
+      val fuel = g.bin("sub", e267, e268)
+      call = mdInvoke(g, c, mpThree(b, o, fuel))
+    } else {
+      val e269 = g.input(id)
+      call = g.tyCall("${c.tr}.decode", mpOne(e269), mpTwo(b, o))
+    }
+    mdVia(g, ss, dest, n, call)
+  } else { mdNoCodec(g, t.pos, c) }
+}
+
+partial fun mdCodec(
+  g: &mut MdGen,
+  ts: &Buf<MdType>,
+  d: &MdDecl,
+  c: &MdCodec,
+  head: U64,
+  methods: &mut Buf<MdFun>,
+  extra: &mut Buf<MdFun>
+) {
+  val en = d.kind == "enum"
+  val p = g.pos
+  if (!en && d.isValue && d.hasRequires) {
+    g.fail(
+      p,
+      "not implemented yet: `@derive(${c.tr})` on a value class with `requires` (its decoder must check the invariant without trapping, SPEC-v3 §3.6)"
+    )
+    return
+  }
+  var tags = Buf<U64>()
+  if (en && !c.json) {
+    val count = d.groups.len
+    if (count > 256) {
+      g.fail(
+        p,
+        "`@derive(${c.tr})` on `${d.name}`: ${count} variants do not fit SCALE's one-byte tag (at most 256, SPEC-v3 §3.6)"
+      )
+      return
+    }
+    var next = 0u64
+    for (k in 0u64 until count) {
+      val v = d.groups[k].share()
+      val x = v.discr ?: next
+      if (x > 255) {
+        g.fail(
+          p,
+          "`@derive(${c.tr})` on `${d.name}`: the discriminant ${x} of `${v.name}` does not fit SCALE's one-byte tag"
+        )
+        return
+      }
+      tags.push(x)
+      next = x + 1
+    }
+  }
+  var enc = Buf<U64>()
+  var dec = Buf<U64>()
+  var ea = Buf<U64>()
+  var da = Buf<U64>()
+  val b = g.id("b")
+  val o = g.id("o")
+  val off = g.id("off")
+  val fuel = g.id("fuel")
+  if (c.recFn != "") {
+    var eof = g.errE("Eof")
+    if (!c.json) {
+      val e270 = g.ret(eof)
+      eof = g.block(mpOne(e270))
+    }
+    val e271 = g.u64(0)
+    val e272 = g.bin("eq", fuel, e271)
+    val e273 = g.cond(e272, eof, 0)
+    dec.push(g.expr(e273))
+  }
+  dec.push(g.variable("o", off))
+  if (en && c.json) {
+    val e274 = g.bool(false)
+    dec.push(g.variable("cdc\$eof", e274))
+  }
+  for (k in 0u64 until d.groups.len) {
+    val v = d.groups[k].share()
+    val empty = v.fields.len == 0
+    var es = Buf<U64>()
+    var ds = Buf<U64>()
+    val kn = "cdc\$k${k}"
+    val m = "cdc\$m${k}"
+    var next = o
+    if (en && c.json) {
+      val key = if (empty) "\"${v.name}\"" else "{\"${v.name}\":{"
+      mdRaw(g, es, kn, key, true)
+      val e275 = g.bytes(key)
+      dec.push(g.bind(kn, e275))
+      val e276 = g.id(kn)
+      val e277 = g.call("jsonMatchRaw", mpThree(b, o, e276))
+      dec.push(g.bind(m, e277))
+      val e278 = g.u64(key.utf8.len)
+      val endPos = g.bin("addWrap", o, e278)
+      if (empty) { next = endPos } else { ds.push(g.setVar("o", endPos)) }
+    } else if (en) {
+      val e279 = g.u8(tags[k])
+      es.push(g.pushByte(e279))
+    } else if (c.json) {
+      val e280 = g.u8(123)
+      es.push(g.pushByte(e280))
+      ds.push(mdExpect(g, 123))
+    }
+    var args = Buf<U64>()
+    for (j in 0u64 until v.fields.len) {
+      val f = v.fields[j].share()
+      val base = if (en)(k + 1) * 1000 + j + 1 else j + 1
+      val dest = if (en) "cdc\$x${k}_${j}" else "cdc\$x${j}"
+      if (c.json) {
+        val fk = if (en) "cdc\$f${k}_${j}" else "cdc\$k${j}"
+        if (!en && j > 0) {
+          val e281 = g.u8(44)
+          es.push(g.pushByte(e281))
+          ds.push(mdExpect(g, 44))
+        }
+        val key = if (en && j > 0) ",\"${f.name}\":" else mdKey(f.name)
+        mdRaw(g, es, fk, key, true)
+        mdRaw(g, ds, fk, key, false)
+      }
+      val e = g.getField("this", f.name)
+      mdEnc(g, ts, d, c, es, base, e, f.ty)
+      if (g.errors.len != 0) { return }
+      mdDec(g, ts, d, c, ds, base, f.ty, dest)
+      if (g.errors.len != 0) { return }
+      args.push(g.id(dest))
+    }
+    if (c.json && (!en || !empty)) {
+      val e282 = g.u8(125)
+      es.push(g.pushByte(e282))
+      ds.push(mdExpect(g, 125))
+      if (en) {
+        val e283 = g.u8(125)
+        es.push(g.pushByte(e283))
+        ds.push(mdExpect(g, 125))
+      }
+    }
+    var value = 0u64
+    if (!en) { value = g.call(d.name, args) }
+    else if (empty) { value = g.getField(d.name, v.name) }
+    else {
+      val e284 = g.id(d.name)
+      value = g.method(e284, v.name, args)
+    }
+    val e285 = g.call("Decoded", mpTwo(value, next))
+    val ok = g.call("Ok", mpOne(e285))
+    if (en) {
+      val pat = mdPat(g, d.name, v)
+      val e286 = g.unit()
+      es.push(g.expr(e286))
+      val e287 = g.block(es)
+      ea.push(g.arm(pat, e287))
+      if (c.json) {
+        ds.push(g.ret(ok))
+        val e288 = g.id(m)
+        val e289 = g.u8(0)
+        val e290 = g.bin("eq", e288, e289)
+        val e291 = g.block(ds)
+        val e292 = g.cond(e290, e291, 0)
+        dec.push(g.expr(e292))
+        val e293 = g.id(m)
+        val e294 = g.u8(1)
+        val e295 = g.bin("eq", e293, e294)
+        val e296 = g.bool(true)
+        val e297 = g.setVar("cdc\$eof", e296)
+        val e298 = g.block(mpOne(e297))
+        val e299 = g.cond(e295, e298, 0)
+        dec.push(g.expr(e299))
+      } else {
+        ds.push(g.expr(ok))
+        val e300 = g.u8(tags[k])
+        val e301 = g.lit(e300)
+        val e302 = g.block(ds)
+        da.push(g.arm(e301, e302))
+      }
+    } else {
+      enc = es
+      dec.append(ds)
+      dec.push(g.expr(ok))
+    }
+  }
+  if (en) {
+    val e303 = g.id("this")
+    val e304 = g.cases(e303, ea, 0)
+    enc.push(g.expr(e304))
+    if (c.json) {
+      val e305 = g.id("cdc\$eof")
+      val e306 = g.errE("Eof")
+      val e307 = g.cond(e305, e306, 0)
+      dec.push(g.expr(e307))
+      val e308 = g.getField("DecodeError", "Invalid")
+      dec.push(g.stmt("Err", mpOne(e308)))
+    } else {
+      mdTag(g, dec, "cdc\$tag")
+      val e309 = g.id("cdc\$tag")
+      val e310 = g.errE("Invalid")
+      val e311 = g.cases(e309, da, e310)
+      dec.push(g.expr(e311))
+    }
+  }
+  var ep = Buf<MdParam>()
+  ep.push(MdParam("this", "ref", g.named("This")))
+  val e312 = g.named("U8")
+  ep.push(MdParam("out", "refMut", g.app("Buf", mpOne(e312))))
+  val e313 = g.unit()
+  enc.push(g.expr(e313))
+  methods.push(MdFun("encode", Buf<MdName>(), "", ep, 0, g.block(enc), false, 0))
+  val e314 = g.app("Decoded", mpOne(head))
+  val e315 = g.named("DecodeError")
+  val res = g.app("Result", mpTwo(e314, e315))
+  var dp = Buf<MdParam>()
+  dp.push(MdParam("b", "ref", g.named("Bytes")))
+  dp.push(MdParam("off", "own", g.named("U64")))
+  if (c.recFn != "") {
+    var fp = dp.share()
+    fp.push(MdParam("fuel", "own", g.named("U64")))
+    extra.push(MdFun(
+      c.recFn.share(),
+      d.tparams.share(),
+      c.tr.share(),
+      fp,
+      res,
+      g.block(dec),
+      false,
+      fuel
+    ))
+    var start = Buf<U64>()
+    val len = g.fld(b, "len")
+    var eof = g.errE("Eof")
+    if (!c.json) {
+      val e316 = g.ret(eof)
+      eof = g.block(mpOne(e316))
+    }
+    val e317 = g.bin("gt", off, len)
+    val e318 = g.cond(e317, eof, 0)
+    start.push(g.expr(e318))
+    val e319 = g.bin("sub", len, off)
+    val e320 = g.u64(1)
+    val count = g.bin("addWrap", e319, e320)
+    val call = mdInvoke(g, c, mpThree(b, off, count))
+    start.push(g.expr(call))
+    dec = start
+  }
+  methods.push(MdFun("decode", Buf<MdName>(), "", dp, res, g.block(dec), false, 0))
+}
+
+partial fun mdCandidate(d: &MdDecl): Bool {
+  if ((d.kind != "data" && d.kind != "enum") || d.tparams.len != 0 || d.capModel || d.role == "foreign") { return false }
+  for (i in 0u64 until d.derives.len) { if (d.derives[i].name == "Eq") { return true } }
+  false
+}
+partial fun mdVisible(ds: &Buf<MdDecl>, cs: &Buf<U64>, pkg: &String, x: &String): Bool {
+  for (i in 0u64 until cs.len) {
+    val j = cs[i]
+    if (ds[j].name == x && (ds[j].pkg == pkg || ds[j].pkg == "std")) { return true }
+  }
+  false
+}
+partial fun mdLawfulEq(prog: &MdProgram): Buf<String> {
+  var stdEq = false
+  var cs = Buf<U64>()
+  var used = Buf<String>()
+  var ok = Buf<String>()
+  for (i in 0u64 until prog.decls.len) {
+    val d = prog.decls[i].share()
+    if (d.kind == "trait" && d.name == "Eq" && d.methods.len == 1 && d.methods[0] == "eq" &&
+        d.laws.len == 3 && d.laws[0] == "reflexive" && d.laws[1] == "symmetric" &&
+        d.laws[2] == "transitive") { stdEq = true }
+    if (mdCandidate(d)) {
+      cs.push(i)
+      if (d.role == "own") { used.push(d.name.share()) }
+    }
+  }
+  if (!stdEq) { return ok }
+  for (pass in 0u64 until 2u64) {
+    for (step in 0u64 until cs.len) {
+      var changed = false
+      for (i in 0u64 until cs.len) {
+        val d = prog.decls[cs[i]].share()
+        if (!(if (pass == 0) mpHas(ok, d.name) else !mpHas(used, d.name))) {
+          var good = true
+          for (k in 0u64 until d.groups.len) {
+            val fs = d.groups[k].fields.share()
+            for (j in 0u64 until fs.len) {
+              val t = prog.tys[fs[j].ty].share()
+              if (pass == 0) {
+                if (t.kind != "named" || !(mdScalar(t.name) || (mpHas(ok, t.name) && mdVisible(
+                  prog.decls,
+                  cs,
+                  d.pkg,
+                  t.name
+                )))) { good = false }
+              } else if (t.kind == "named" && !mpHas(used, t.name)) {
+                used.push(t.name.share())
+                changed = true
+              }
+            }
+          }
+          if (pass == 0 && good) {
+            ok.push(d.name.share())
+            changed = true
+          }
+        }
+      }
+      if (!changed) { break }
+    }
+  }
+  var out = Buf<String>()
+  for (i in 0u64 until ok.len) { if (mpHas(used, ok[i])) { out.push(ok[i].share()) } }
+  out
+}
+partial fun mdDerived(prog: &MdProgram, run: Bool): Result<Buf<MdOut>, String> {
+  val lawful = mdLawfulEq(prog)
+  var out = Buf<MdOut>()
+  for (i in 0u64 until prog.decls.len) {
+    val d = prog.decls[i].share()
+    if (run || ((d.kind == "data" || d.kind == "enum") && d.derives.len > 0)) { out.push(MdOut.Original(i)) }
+    if (!(d.kind != "data" && d.kind != "enum")) {
+      if (run && d.capModel && d.derives.len > 0) {
+        return Err(mpError(
+          d.pos,
+          "a capability class cannot derive traits (it would duplicate a capability, SPEC-v3 §3.6)"
+        ))
+      }
+      for (j in 0u64 until d.derives.len) {
+        val tr = d.derives[j].name.share()
+        val p = d.derives[j].pos
+        var g = MdGen(p, Buf<MdNode>(), Buf<String>())
+        var recursive = false
+        for (k in 0u64 until d.groups.len) {
+          val fs = d.groups[k].fields.share()
+          for (l in 0u64 until fs.len) {
+            val f = fs[l].share()
+            if (tr == "Arbitrary") {
+              val x = mdNoGenerator(prog.tys, f.ty)
+              if (x != "") {
+                val what = if (mpStarts(x, "a ")) x.share() else "a `${x}`"
+                return Err(mpError(
+                  p,
+                  "`@derive(Arbitrary)` on `${d.name}`: field `${f.name}` holds ${what}, which `clever test` cannot generate (SPEC-v3 §7.2)"
+                ))
+              }
+            }
+            if ((tr == "Eq" || tr == "Ord" || mpStarts(tr, "Codec")) && mdMentions(
+              prog.tys,
+              d,
+              f.ty,
+              "float"
+            )) {
+              return Err(mpError(
+                p,
+                "`@derive(${tr})` on `${d.name}`: field `${f.name}` is a float, and floats implement neither `Eq` nor `Ord` (NaN is not equal to itself, SPEC-v3 §5.7); write the impl by hand, e.g. comparing `toBits()`"
+              ))
+            }
+            if (d.kind == "enum" && mdMentions(prog.tys, d, f.ty, "name")) { recursive = true }
+          }
+        }
+        if (!(tr == "Arbitrary")) {
+          var tys = Buf<U64>()
+          for (k in 0u64 until d.tparams.len) {
+            tys.push(g.add(MdNode.Named(d.tparams[k].pos, d.tparams[k].name.share())))
+          }
+          val head = if (tys.len == 0) g.named(d.name) else g.app(d.name, tys.share())
+          var methods = Buf<MdFun>()
+          var extra = Buf<MdFun>()
+          if (tr == "Eq" || tr == "Ord" || tr == "Show" || tr == "Hash") {
+            methods.push(mdSimple(g, prog.tys, d, tr, head))
+          } else if (mpStarts(tr, "Codec<")) {
+            val json = tr == "Codec<Json>"
+            val fn =
+              if (!recursive) "" else if (json) "${d.name}\$jsonDec" else "${d.name}\$codecDec"
+            val c = MdCodec(tr.share(), json, tr == "Codec<Scale>", fn, tys)
+            mdCodec(g, prog.tys, d, c, head, methods, extra)
+          } else if (tr == "Codec" && d.kind == "data") {
+            return Err(mpError(
+              p,
+              "`@derive(Codec)` names its format: `@derive(Codec<Scale>)` (SPEC-v3 §3.6)"
+            ))
+          } else {
+            return Err(mpError(
+              p,
+              "`${tr}` cannot be derived; derivable traits are Eq, Ord, Show, Hash, Arbitrary and Codec<F> (SPEC-v3 §3.6)"
+            ))
+          }
+          if (g.errors.len != 0) { return Err(g.errors[0].share()) }
+          if (extra.len != 0) {
+            out.push(MdOut.Generated(MdGenerated(
+              p,
+              "",
+              0,
+              Buf<MdName>(),
+              extra,
+              Buf<MdLaw>(),
+              g.nodes.share()
+            )))
+          }
+          var laws = Buf<MdLaw>()
+          if (tr == "Eq" && mpHas(lawful, d.name)) {
+            laws.push(MdLaw(p, "reflexive", "lean: clever_eq_laws", p))
+            laws.push(MdLaw(p, "symmetric", "lean: clever_eq_laws", p))
+            laws.push(MdLaw(p, "transitive", "lean: clever_eq_laws", p))
+          }
+          out.push(MdOut.Generated(MdGenerated(
+            p,
+            tr,
+            head,
+            d.tparams.share(),
+            methods,
+            laws,
+            g.nodes.share()
+          )))
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+partial fun mpDeriveRun(prog: &MdProgram): Result<Buf<MdOut>, String> = mdDerived(prog, true)
+partial fun mpDerivedDecls(prog: &MdProgram): Result<Buf<MdOut>, String> = mdDerived(prog, false)

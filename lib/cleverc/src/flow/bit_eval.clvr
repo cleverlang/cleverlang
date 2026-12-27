@@ -1,0 +1,160 @@
+package cleverc
+
+
+fun mfMulHigh(w: U64,a: U128,b: U128): U128 {
+  if (w <= 64) { return (a*b) >> w.toU128() }
+  val x = a & lmask(64)
+  val y = b & lmask(64)
+  val u = a >> 64
+  val v = b >> 64
+  val mid = ((x*y) >> 64) + (x*v & lmask(64)) + (u*y & lmask(64))
+  u*v + ((x*v) >> 64) + ((u*y) >> 64) + (mid >> 64)
+}
+
+// Interp.binNat on width-normalized operands.
+fun mfBinNat(k: U8,w: U64,a: U128,b: U128): U128 {
+  val mask = lmask(w)
+  val width = w.toU128()
+  if (k == 0) { return (a +% b) & mask }
+  if (k == 1) { return (a -% b) & mask }
+  if (k == 2) { return (a *% b) & mask }
+  if (k == 3) { return mfMulHigh(w,a,b) }
+  if (k == 4) { return if (b == 0) mask else a/b }
+  if (k == 5) { return if (b == 0) a else a%b }
+  if (k == 6) { return a & b }
+  if (k == 7) { return a | b }
+  if (k == 8) { return a ^ b }
+  if (k == 9) { return if (b >= width) 0 else (a << b) & mask }
+  if (k == 10) { return lshrRange(a,b) }
+  if (k == 11 || k == 12) {
+    val n = b%width
+    if (n == 0) { return a }
+    val r = if (k == 11) n else width-n
+    return ((a << r) | (a >> (width-r))) & mask
+  }
+  if (k == 13) { return mfBool(a == b).v }
+  if (k == 14) { return mfBool(a != b).v }
+  if (k == 15) { return mfBool(a < b).v }
+  if (k == 16) { return mfBool(a <= b).v }
+  if (k == 17) { return mfBool(a > b).v }
+  if (k == 18) { return mfBool(a >= b).v }
+  val x = mfSval(w,a)
+  val y = mfSval(w,b)
+  if (k == 19) { return mfOfInt(w,MfInt(x.negative != y.negative,if (b == 0) mask else x.magnitude/y.magnitude)) }
+  if (k == 20) { return if (b == 0) a else mfOfInt(w,MfInt(x.negative,x.magnitude%y.magnitude)) }
+  if (k == 21) { return if (x.negative) mask ^ lshrRange(mask ^ a,b) else lshrRange(a,b) }
+  val lt = if (x.negative == y.negative) a < b else x.negative
+  if (k == 22) { return mfBool(lt).v }
+  if (k == 23) { return mfBool(lt || a == b).v }
+  if (k == 24) { return mfBool(!lt && a != b).v }
+  if (k == 25) { return mfBool(!lt).v }
+  val hi = mfMulHigh(w,a,b)
+  (hi -% (if (x.negative) b else 0) -% (if (y.negative) a else 0)) & mask
+}
+
+fun mfBinV(k: U8,w: U64,a: U128,b: U128): U128 {
+  val x = mfWrap(w,a)
+  val y = mfWrap(w,b)
+  if (k == 11 || k == 12 || ((k == 4 || k == 19) && y == 0)) { return 0 }
+  mfBinNat(k,w,x,y)
+}
+data MfBitSt(val env: Buf<U128>,val trap: U8)
+partial fun MfBitSt.opv(&this,a: FOp): U128 =
+  if (a.w != 0) a.v else if (a.v < this.env.len.toU128()) this.env[a.v.truncU64()] else 0
+partial fun MfBitSt.set(&mut this,d: U64,v: U128) {
+  while (this.env.len <= d) { this.env.push(0) }
+  this.env[d] = v
+}
+partial fun mfTrapArm(bs: &Buf<Buf<FI>>,yes: U64,no: U64): Bool {
+  if (bs[yes].len != 1 || bs[no].len != 0) { return false }
+  val i = bs[yes][0].share()
+  i is FI.Trap
+}
+partial fun MfBitSt.step(&mut this,bs: &Buf<Buf<FI>>,i: &FI) {
+  if (i is FI.Bin) { val v = mfBinV(i.op,i.w,this.opv(i.a),this.opv(i.b)); this.set(i.d,v) }
+  if (i is FI.Sext) { val v = mfOfInt(i.to,mfSval(i.w,mfWrap(i.w,this.opv(i.a)))); this.set(i.d,v) }
+  if (i is FI.Zext) { val v = mfWrap(i.w,this.opv(i.a)); this.set(i.d,v) }
+  if (i is FI.Trunc) { val v = mfWrap(i.to,this.opv(i.a)); this.set(i.d,v) }
+  if (i is FI.Mov) { val v = this.opv(i.a); this.set(i.d,v) }
+  if (i is FI.Ite) {
+    if (this.trap == 0 && this.opv(i.cond) != 0 && mfTrapArm(bs,i.yes,i.no)) {
+      val t = bs[i.yes][0].share()
+      if (t is FI.Trap) { this.trap = mfCode(t.reason) }
+    }
+  }
+}
+partial fun MfBitSt.exec(&mut this,bs: &Buf<Buf<FI>>,id: U64,fuel: U64) {
+  if (fuel == 0) { return }
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Ite) {
+      val child = if (this.opv(i.cond) != 0) i.yes else i.no
+      this.exec(bs,child,fuel-1)
+    } else if (i is FI.Switch) {
+      val child = mfPick(i.arms,i.fallback,this.opv(i.cond))
+      this.exec(bs,child,fuel-1)
+    } else if (i is FI.Trap) {
+      if (this.trap == 0) { this.trap = mfCode(i.reason) }
+    } else { this.step(bs,i) }
+  }
+}
+partial fun mfRunN(bs: &Buf<Buf<FI>>,id: U64,args: Buf<U128>): MfBitSt {
+  var s = MfBitSt(args,0)
+  s.exec(bs,id,8)
+  s
+}
+partial fun mfRun(bs: &Buf<Buf<FI>>,id: U64,args: Buf<U128>): MfBitSt {
+  var s = MfBitSt(args,0)
+  for (j in 0u64 until bs[id].len) { s.step(bs,bs[id][j]) }
+  s
+}
+partial fun mfRetOf(xs: &Buf<FI>,s: &MfBitSt): U128 {
+  if (xs.len == 0) { return 0 }
+  val i = xs[xs.len-1].share()
+  if (i is FI.Ret) { if (i.args.len == 1) { return s.opv(i.args[0]) } }
+  0u128
+}
+partial fun mfStraight(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Ret) { return j+1 == bs[id].len && i.args.len == 1 }
+    if (i is FI.Ite) {
+      if (!mfTrapArm(bs,i.yes,i.no)) { return false }
+    } else if (!(i is FI.Bin || i is FI.Sext || i is FI.Zext || i is FI.Trunc || i is FI.Mov)) { return false }
+  }
+  false
+}
+
+fun mfBitDbl(w: U64): U64 = 2*w
+fun mfCode(reason: U8): U8 = reason+1
+partial fun mfGrid(w: U64): Buf<U128> {
+  var xs = Buf<U128>()
+  xs.push(0)
+  xs.push(1)
+  xs.push(2)
+  xs.push(3)
+  xs.push((w-1).toU128())
+  xs.push(w.toU128())
+  xs.push(mfMinBits(w)-1)
+  xs.push(mfMinBits(w))
+  xs.push(mfMinBits(w)+1)
+  xs.push(lmask(w)-1)
+  xs.push(lmask(w))
+  xs
+}
+// Runtime counterpart to the Lean elaborator's body selection on typed Core.
+partial fun mfBitBody(c: &MfEnv,desugar: Bool,m: &mut FModule,id: &mut U64): Bytes {
+  val err = mfLowerProgram(c,Bytes(),m)
+  if (err.len > 0) { return err }
+  val j = mfNames(m).find(b"f")
+  if (j == 0) { return b"no function `f`" }
+  var f = m.funcs[j-1].share()
+  if (desugar) {
+    var cfg = mfWasmCfg()
+    cfg.limb = 0
+    mfRewrite(m.bodies,f,cfg,true,false)
+    m.funcs[j-1] = f.share()
+  }
+  id = f.body
+  Bytes()
+}

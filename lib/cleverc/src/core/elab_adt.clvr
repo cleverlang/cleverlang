@@ -1,0 +1,156 @@
+package cleverc
+
+// Elab.lean 9332–9446.
+fun DataDef.payloadFree(&this): Bool {
+  for (i in 0u64 until this.variants.len) { if (this.variants[i].fields.len != 0u64) { return false } }
+  true
+}
+partial fun ElabContext.elabEnumMember(&mut this,h: &ResolveHooks,p: Pos,r: U64,n: &Bytes,args: Buf<SyntaxArg>?,exp: U64?): Result<U64?,Bytes> {
+  val recv = this.sx.exprs[r].share()
+  if (recv is SyntaxExpr.Ident) {
+    val en = recv.name.share()
+    val local = this.s.lookupLocalAt(recv.pos,en)
+    if (local != null) { return Ok(null) }
+    val k = this.s.findDecl(en)
+    if (k == null) { return Ok(null) }
+    if (this.s.decls[k].kind != DeclKind.Enum) { return Ok(null) }
+    val d = this.getEnum(h,recv.pos,en)?
+    if (coreEq(n,b"fromDiscriminant")) {
+      if (d.tparams.len != 0u64) { return Err(p.errorAt(coreEnclose(b"`fromDiscriminant` is not available on the generic enum `",en,b"`"))) }
+      val t = this.a.types.intern(Ty.Adt(en.share(),Buf<U64>()))
+      if (args == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",en,b".fromDiscriminant` is a function: `"),en,b".fromDiscriminant(n)`"))) }
+      if (args.len != 1u64) { return Err(p.errorAt(b"`fromDiscriminant` takes one argument")) }
+      if (!d.payloadFree()) { return Err(p.errorAt(coreEnclose(b"`",en,b".fromDiscriminant` needs an enum whose variants have no fields"))) }
+      val rt = this.a.types.intern(Ty.Uint(d.tagWidth()))
+      val ot = this.a.types.intern(tyOption(t))
+      val ok = this.expect(p,exp,ot)?
+      val one = args[0].share()
+      val value = this.elabExpr(h,one.value,Some(rt))?
+      val x = this.bindTmp(p,value)
+      var out = this.a.addExpr(Expr.Construct(ot,0u64,Buf<U64>()))
+      for (j in 0u64 until d.variants.len) {
+        val i = d.variants.len-j-1u64
+        val tag = this.a.addExpr(Expr.Lit(rt,d.variants[i].discr.toU128()))
+        val c = this.binary(p,BinOp.Eq,x.e,tag)
+        val v = this.a.addExpr(Expr.Construct(t,i,Buf<U64>()))
+        val yes = this.a.addExpr(Expr.Construct(ot,1u64,coreOne(v)))
+        out = this.a.addExpr(Expr.Ite(ot,c,yes,out))
+      }
+      return Ok(Some(this.a.withLets(x.lets.share(),out)))
+    }
+    val v = d.variant(n)
+    if (v == null) {
+      var vs = Buf<Bytes>()
+      for (i in 0u64 until d.variants.len) { vs.push(d.variants[i].name.share()) }
+      return Err(p.errorAt(withHelp(coreEnclose(coreEnclose(b"`enum ",en,b"` has no variant `"),n,b"`"),didYouMean(n,vs))))
+    }
+    val vd = d.variants[v].share()
+    val msg = coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"variant `",en,b"."),n,b"` has fields: construct it with `"),en,b"."),n,b"(..)`")
+    if (d.tparams.len != 0u64) {
+      if (args == null && vd.fields.len != 0u64) { return Err(p.errorAt(msg)) }
+      val actual = args ?: Buf<SyntaxArg>()
+      return Ok(Some(this.elabGenericCons(h,p,d,Some(VariantLookup(v,vd)),actual,exp,null)?))
+    }
+    val t = this.a.types.intern(Ty.Adt(en,Buf<U64>()))
+    val ok = this.expect(p,exp,t)?
+    if (args != null) { return Ok(Some(this.elabVariantCons(h,p,t,v,vd,args)?)) }
+    if (vd.fields.len != 0u64) { return Err(p.errorAt(msg)) }
+    return Ok(Some(this.a.addExpr(Expr.Construct(t,v,Buf<U64>()))))
+  }
+  Ok(null)
+}
+partial fun ElabContext.noSmartCast(&this,p: Pos,n: &Bytes,t: U64,r: U64): Bytes {
+  val text = this.sx.exprText(r)
+  val arms = b"{ is .. -> .. }"
+  p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot read field `",n,b"` of "),this.a.types.render(t),b" without a smart cast: match it first (`when ("),text,b") "),arms,b"` or `if ("),text,b" is ..)`)"))
+}
+partial fun ElabContext.elabAdtField(&mut this,h: &ResolveHooks,p: Pos,r: U64,x: U64,n: &Bytes,exp: U64?,asRecv: Bool): Result<U64,Bytes> {
+  val t = this.a.exprs[x].typeId()
+  val d = this.enumDefOf(h,p,t)?
+  val opt = this.a.types.ts[t].optionArg()
+  val res = this.a.types.ts[t].resultArgs()
+  if (coreEq(n,b"discriminant") && d.payloadFree() && opt == null && res == null) {
+    val rt = this.a.types.intern(Ty.Uint(d.tagWidth()))
+    val ok = this.expect(p,exp,rt)?
+    var arms = Buf<CaseArm>()
+    for (i in 0u64 until d.variants.len) {
+      val v = this.a.addExpr(Expr.Lit(rt,d.variants[i].discr.toU128()))
+      arms.push(CaseArm(coreOne(i),v))
+    }
+    return Ok(this.a.addExpr(Expr.Cases(rt,x,arms,null)))
+  }
+  val recv = this.sx.exprs[r].share()
+  if (recv is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(recv.pos,recv.name)
+    if (l != null) {
+      val nw = this.s.f.lookupNarrow(l.uname)
+      if (nw != null) {
+        val v = nw
+        if (v is Narrow.Unwrapped) {
+          if (opt == null) { return Err(p.errorAt(coreCat(coreEnclose(b"cannot read field `",n,b"` of "),this.a.types.render(t)))) }
+          if (!coreEq(n,b"$some")) { return Err(this.noSmartCast(p,n,opt,r)) }
+          val ok = this.expect(p,exp,opt)?
+          if (!asRecv && !this.s.peeking && this.heapTyE(h,opt)?) {
+            val name = this.sx.exprText(r)
+            return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot move the payload out of ",name,b" in place; use "),name,b" itself")))
+          }
+          return Ok(this.a.addExpr(Expr.VariantField(opt,x,1u64,0u64)))
+        }
+        if (v is Narrow.Variant) {
+          val vd = d.variants[v.v].share()
+          val f = vd.field(n)
+          if (f == null) { return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`",d.name,b"."),vd.name,b"` has no field `"),n,b"`"))) }
+          val ok = this.expect(p,exp,f.second)?
+          if (!asRecv && !this.s.peeking && this.heapTyE(h,f.second)?) {
+            return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot move field ",n,b" out of its enum value; borrow it (`&x."),n,b"`), share it (`x."),n,b".share()`), or read through it (`x."),n,b".len`)")))
+          }
+          return Ok(this.a.addExpr(Expr.VariantField(f.second,x,v.v,f.first)))
+        }
+        return Err(p.errorAt(coreEnclose(b"smart cast impossible: ",this.sx.exprText(r),b" is mutable; bind it with val first")))
+      }
+    }
+  }
+  Err(this.noSmartCast(p,n,t,r))
+}
+partial fun ElabContext.elabAdtMethod(&mut this,h: &ResolveHooks,p: Pos,r: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val ty = this.a.types.ts[this.a.exprs[r].typeId()].share()
+  val opt = ty.optionArg()
+  val res = ty.resultArgs()
+  val t = if (res != null) Some(res.first) else opt
+  if (t == null) { return Ok(null) }
+  val yes = if (opt != null) 1u64 else 0u64
+  val good = if (opt != null) coreEq(m,b"isSome") else coreEq(m,b"isOk")
+  val bad = if (opt != null) coreEq(m,b"isNull") else coreEq(m,b"isErr")
+  if (good || bad) {
+    if (args.len != 0u64) { return Err(p.errorAt(coreEnclose(b"`",m,b"` takes no arguments"))) }
+    val b = this.a.types.intern(Ty.Bool)
+    val ok = this.expect(p,exp,b)?
+    val tmp = this.bindTmp(p,r)
+    val tt = this.a.boolLit(true)
+    val ff = this.a.boolLit(false)
+    val e = this.a.oneCase(b,tmp.e,if (good) yes else 1u64-yes,tt,ff)
+    return Ok(Some(this.a.withLets(tmp.lets.share(),e)))
+  }
+  if (opt == null && coreEq(m,b"ok")) {
+    if (args.len != 0u64) { return Err(p.errorAt(b"`ok` takes no arguments")) }
+    val ot = this.a.types.intern(tyOption(t))
+    val ok = this.expect(p,exp,ot)?
+    val tmp = this.bindTmp(p,r)
+    val payload = this.a.addExpr(Expr.VariantField(t,tmp.e,0u64,0u64))
+    val some = this.a.addExpr(Expr.Construct(ot,1u64,coreOne(payload)))
+    val empty = this.a.addExpr(Expr.Construct(ot,0u64,Buf<U64>()))
+    val e = this.a.twoCases(ot,tmp.e,0u64,some,empty)
+    return Ok(Some(this.a.withLets(tmp.lets.share(),e)))
+  }
+  if (coreEq(m,b"unwrapOr")) {
+    if (args.len != 1u64) { return Err(p.errorAt(b"`unwrapOr` takes one argument: the default value")) }
+    val ok = this.expect(p,exp,t)?
+    val x = this.bindTmp(p,r)
+    val dv = this.elabExpr(h,args[0].value,Some(t))?
+    val dx = this.bindTmp(p,dv)
+    var lets = x.lets.share()
+    lets.append(dx.lets)
+    return Ok(Some(this.a.payloadCases(t,BoundTmp(x.e,lets),yes,dx.e)))
+  }
+  Ok(null)
+}

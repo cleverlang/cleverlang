@@ -1,0 +1,159 @@
+package cleverc
+
+// The relocatable 64-bit module printer. All indices in the symbol tables
+// are one-based, in module order. The call graph includes parallel thunks.
+data LUnit(val names: FlowIndex, val dataNames: FlowIndex, val imports: FlowIndex,
+  val symbols: Buf<Bytes>, val cc: Buf<Bytes>, val cold: Bytes, val callbacks: Bytes,
+  val callees: Buf<Buf<U64>>, val fma: Bytes, val graph: LGraph, val system: Bool, val tag: Bytes)
+
+partial fun lscan(u: &mut LUnit, m: &FModule, f: U64, body: U64) {
+  for (j in 0u64 until m.bodies[body].len) { lscanOne(u,m,f,m.bodies[body][j]) }
+}
+partial fun lscanOne(u: &mut LUnit,m: &FModule,f: U64,i: &FI) {
+  var d = 0u64
+  if (i is FI.Direct) { d = u.names.find(i.name) }
+  if (i is FI.Par) {
+    d = u.names.find(i.name)
+    if (d > 0u64) { u.callbacks[d-1u64] = 1u8 }
+  }
+  if (d > 0u64) { u.callees[f].push(d-1u64) }
+  if (i is FI.Prim && lcontains(i.prim,b"FloatPrim.fma")) { u.fma[f] = 1u8 }
+  if (i is FI.Block) { lscan(u,m,f,i.body) }
+  if (i is FI.Loop) { lscan(u,m,f,i.body) }
+  if (i is FI.Ite) { lscan(u,m,f,i.yes); lscan(u,m,f,i.no) }
+  if (i is FI.Switch) {
+    for (j in 0u64 until i.arms.len) { lscan(u,m,f,i.arms[j].body) }
+    lscan(u,m,f,i.fallback)
+  }
+}
+partial fun LL.unit(&mut this, m: &FModule, system: Bool): LUnit {
+  val n = m.funcs.len
+  val tag = if (system) b"os" else b"app"
+  var u = LUnit(flowIndex(n),flowIndex(m.datas.len),flowIndex(m.imports.len),Buf<Bytes>(),Buf<Bytes>(),
+    Bytes.zeros(n),Bytes.zeros(n),Buf<Buf<U64>>(),Bytes.zeros(n),
+    LGraph(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U64>(),Buf<U64>.zeros(n),Bytes.zeros(n)),system,tag.share())
+  for (j in 0u64 until m.imports.len) {
+    if (!this.bare && !lvalid(m.imports[j].name)) { this.fail() }
+    u.imports.add(m.imports[j].name)
+    if (system && this.darwin && lprefix(m.imports[j].name,b"sysabi_darwin_")) {
+      val name = lpart(m.imports[j].name,14u64,m.imports[j].name.len)
+      this.declare(ll5(b"declare ", lresult(m.imports[j].results), b" @", name, lprototype(m.imports[j],ldarwinFixed(name,m.imports[j].params.len))))
+    } else if (!this.bare) {
+      this.declare(ll5(b"declare ", lresult(m.imports[j].results), b" @", m.imports[j].name, lproto(m.imports[j])))
+    }
+  }
+  if (!this.bare) {
+    this.declare(b"declare ptr @sysio_alloc(i64, i32)")
+    this.declare(b"declare void @sysio_free(ptr)")
+    this.declare(b"declare ptr @sysio_resize(ptr, i64)")
+    this.declare(b"declare i32 @sysio_enter()")
+    this.declare(b"declare void @sysio_leave(i32)")
+    this.declare(b"declare void @sysio_parallel(i64, i64, i64)")
+  }
+  for (j in 0u64 until m.datas.len) {
+    u.dataNames.add(m.datas[j].name)
+    this.out.append(ll7(b"@", tag, b".d", lnum(j), b" = private unnamed_addr constant [", lnum(m.datas[j].bytes.len), b" x i8] c\""))
+    this.byteString(m.datas[j].bytes)
+    this.line(ll2(b"\", align ", lnum(lalign(m.datas[j].align))))
+  }
+  for (j in 0u64 until n) {
+    u.names.add(m.funcs[j].name)
+    u.callees.push(Buf<U64>())
+    if (m.funcs[j].exportName.present) {
+      if (!lvalid(m.funcs[j].exportName.text)) { this.fail() }
+      u.symbols.push(lsym(m.funcs[j].exportName.text))
+      u.callbacks[j] = 1u8
+    } else { u.symbols.push(ll4(b"@", tag, b".f", lnum(j))) }
+    if (feq(m.funcs[j].name,b"clv$dispatch")) { u.callbacks[j] = 1u8 }
+    if (m.funcs[j].cold || (system && (feq(m.funcs[j].name,b"die") || feq(m.funcs[j].name,b"mapPages") || feq(m.funcs[j].name,b"unmap")))) { u.cold[j] = 1u8 }
+  }
+  for (j in 0u64 until n) { lscan(u,m,j,m.funcs[j].body) }
+  var counter = 0u64
+  val edges = u.callees.share()
+  for (j in 0u64 until n) { if (u.graph.numbers[j] == 0u64) { u.graph.visit(edges,j,counter) } }
+  var preserve = true
+  for (j in 0u64 until n) {
+    if ((m.funcs[j].musttail || m.funcs[j].preserveNone) && u.callbacks[j] != 0u8) { preserve = false }
+  }
+  for (j in 0u64 until n) {
+    if (u.callbacks[j] != 0u8) { u.cc.push(Bytes()) }
+    else if (m.funcs[j].musttail || m.funcs[j].preserveNone) { u.cc.push(if (preserve) b"cc 21 " else b"") }
+    else { u.cc.push(if (!this.arm && u.cold[j] != 0u8) b"coldcc " else b"fastcc ") }
+  }
+  u
+}
+
+partial fun lsecret(m: &FModule, name: &Bytes): Bool {
+  var stem = Bytes()
+  for (j in 0u64 until name.len) {
+    if (name[j] == 36u8) { break }
+    stem.push(name[j])
+  }
+  for (j in 0u64 until m.secretFns.len) {
+    if (feq(m.secretFns[j],name) || feq(m.secretFns[j],stem)) { return true }
+  }
+  false
+}
+partial fun LL.function(&mut this, m: &FModule, u: &LUnit, idx: U64, f: &FFunc) {
+  var n = 0u64
+  for (j in 0u64 until f.locals.len) {
+    if (f.locals[j].id >= n) { n = f.locals[j].id + 1u64 }
+  }
+  var c = LFunc(Buf<FTy>(),Bytes.zeros(n),Bytes.zeros(n),Buf<U128>.zeros(n),Buf<Bytes>(),
+    Buf<U64>.zeros(n),Buf<Bytes>(),Buf<U128>(),Buf<LLabel>(),lsecret(m,f.name),Buf<LBuffer>(),Buf<Bytes>(),idx)
+  for (j in 0u64 until n) {
+    c.types.push(FTy(0u64,0u64))
+    c.values.push(Bytes())
+    c.metadata.push(Bytes())
+    c.multiples.push(1u128)
+    c.flags.push(Bytes())
+  }
+  for (j in 0u64 until f.locals.len) {
+    val d = f.locals[j].id
+    c.types[d] = f.locals[j].t
+    if (f.locals[j].mutable) { c.mutable[d] = 1u8 }
+    c.hints[d] = f.locals[j].hint
+  }
+  for (j in 0u64 until f.loadBounds.len) { c.bounds[f.loadBounds[j].id] = f.loadBounds[j].hi }
+  var decls = Buf<Bytes>()
+  val params = this.borrows(m,f,c,decls)
+  val link = if (f.exportName.present && (!u.system || lsystemExport(f.exportName.text))) (if (this.bare) b"hidden " else b"") else b"internal "
+  var attr = if (u.cold[idx] != 0u8) b"cold noinline" else if (f.noinlineHint) b"noinline" else if (f.alwaysInline) b"alwaysinline" else b""
+  if (u.system && feq(f.name,b"die")) { attr.append(b" noreturn nounwind") }
+  if (u.system) { attr.append(b" \"no-builtins\"") }
+  else if (this.darwin && this.bare) { attr.append(b" \"no-builtin-memset_pattern16\"") }
+  if (!this.arm && u.fma[idx] != 0u8) { attr.append(b" \"target-features\"=\"+fma\"") }
+  val native = this.crypto && !u.system && lhardware(f.hw.text)
+  if (native) { this.leaf(u.symbols[idx],params,f) }
+  this.line(ll11(b"define ", link, u.cc[idx], lresult(f.results), b" ", u.symbols[idx], b"(", params, b") ", attr, b" {"))
+  this.line(b"entry:")
+  this.reg[0] = 0u64
+  this.reg[2] = 0u64
+  if (native) { this.dispatch(u.symbols[idx],f,c) }
+  if (this.crypto && !this.darwin && u.system && feq(f.exportName.text,b"sysio_boot")) {
+    this.emit(ll3(b"call void @clv.detect(ptr %a", lnum(f.params[0]), b")"))
+  }
+  if (this.runtimeBody(u,f)) { this.line(b"}\n"); return }
+  var k = decls.len
+  while (k > 0u64) { k = k-1u64; this.emit(decls[k]) }
+  for (j in 0u64 until f.locals.len) {
+    if (f.locals[j].mutable) {
+      val d = f.locals[j].id
+      val t = lty(f.locals[j].t)
+      this.emit(ll4(b"%slot", lnum(d), b" = alloca ", t))
+      this.emit(ll4(b"store ", t, b" zeroinitializer, ptr %slot", lnum(d)))
+    }
+  }
+  for (j in 0u64 until f.params.len) {
+    val d = f.params[j]
+    this.assign(c,d,ll2(b"%a", lnum(d)))
+  }
+  if (this.bare && u.graph.recursive[idx] != 0u8 && !feq(f.name,b"clv$sched$run")) { this.stackCheck() }
+  var fs = lfacts(n)
+  this.instructions(m,u,c,fs,m.bodies[f.body])
+  if (this.reg[2] == 0u64) {
+    if (f.results.len == 0u64 && !(u.system && feq(f.name,b"die"))) { this.wipe(c); this.endBlock(b"ret void") }
+    else { this.trap() }
+  }
+  this.line(b"}\n")
+}

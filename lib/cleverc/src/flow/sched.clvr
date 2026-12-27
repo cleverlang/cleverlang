@@ -1,0 +1,329 @@
+package cleverc
+
+
+// SchedCheck.Env. Root 0 is unknown, 1 is immutable data, and
+// local id + 2 distinguishes non-aliasing parameters and allocations.
+data MfSchedEnv(val hw: Buf<Bytes>,val roots: Buf<U64>,val stable: Buf<Bool>)
+data MfMemAccess(val root: U64,val addr: FAddr,val size: U64,val write: Bool,val fixed: Bool)
+data MfSchedInfo(val reads: Buf<U64>,val writes: Buf<U64>,val mem: Buf<MfMemAccess>,
+  val trapper: Bool,val ordered: Bool,val call: Bool,val barrier: Bool,val mul: Bool,val count: U64)
+fun msMax(a: U64,b: U64): U64 = if (a > b) a else b
+partial fun msEnv(hw: &Buf<Bytes>,bs: &Buf<Buf<FI>>,f: &FFunc): MfSchedEnv {
+  var n = 0u64
+  for (j in 0u64 until f.locals.len) { n = msMax(n,f.locals[j].id+1) }
+  var stable = Buf<Bool>()
+  var roots = Buf<U64>()
+  var writes = Buf<U64>()
+  for (j in 0u64 until n) { stable.push(false); roots.push(0); writes.push(0) }
+  val ps = mfAll(bs,f.body)
+  var defs = Buf<FI>()
+  var ws = Buf<U64>()
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    mfWritesI(i,ws)
+    if (i is FI.Alloca || i is FI.DataAddr || i is FI.Addr || i is FI.Mov) { defs.push(i.share()) }
+  }
+  for (j in 0u64 until ws.len) { writes[ws[j]] += 1 }
+  for (j in 0u64 until f.locals.len) {
+    val l = f.locals[j].share()
+    val param = mfHas(f.params,l.id)
+    stable[l.id] = param || (!l.mutable && writes[l.id] <= 1)
+    if (param && l.t.w == 0 && !mfHas(f.aliased,l.id)) { roots[l.id] = l.id+2 }
+  }
+  for (k in 0u64 until 8) {
+    var changed = false
+    for (j in 0u64 until defs.len) {
+      val i = defs[j].share()
+      var d = 0u64
+      var r = 0u64
+      if (i is FI.Alloca) { d = i.d; r = d+2 }
+      if (i is FI.DataAddr) { d = i.d; r = 1 }
+      if (i is FI.Addr && i.addr.base.w == 0) { d = i.d; r = roots[i.addr.base.v.truncU64()] }
+      if (i is FI.Mov && i.a.w == 0) { d = i.d; r = roots[i.a.v.truncU64()] }
+      if (r != 0 && stable[d] && roots[d] == 0) { roots[d] = r; changed = true }
+    }
+    if (!changed) { break }
+  }
+  MfSchedEnv(hw.share(),roots,stable)
+}
+partial fun msAccess(e: &MfSchedEnv,a: FAddr,len: U64,write: Bool,fixed: Bool): MfMemAccess {
+  var x = a
+  var root = 0u64
+  var known = fixed
+  if (a.base.w == 0) {
+    val d = a.base.v.truncU64()
+    root = e.roots[d]
+    known = known && e.stable[d]
+  }
+  if (a.index.w == 0) { known = known && e.stable[a.index.v.truncU64()] }
+  else {
+    if (a.index.w != 255 && a.scale != 0) {
+      if (a.index.v > ((18446744073709551615u64-a.offset)/a.scale).toU128()) { known = false }
+      else { x.offset = a.offset + a.index.v.truncU64()*a.scale }
+    }
+    x.index = FOp(255,0)
+    x.scale = 0
+  }
+  MfMemAccess(root,x,len,write,known && x.offset.toU128()+len.toU128() <= 18446744073709551616u128)
+}
+fun msOverlap(a: MfMemAccess,b: MfMemAccess): Bool {
+  if ((!a.write && !b.write) || a.root == 1 || b.root == 1) { return false }
+  if (a.root != 0 && b.root != 0 && a.root != b.root) { return false }
+  val x = a.addr
+  val y = b.addr
+  if (!a.fixed || !b.fixed || x.base.w != y.base.w || x.base.v != y.base.v ||
+    x.index.w != y.index.w || x.index.v != y.index.v || x.scale != y.scale) { return true }
+  x.offset.toU128()+a.size.toU128() > y.offset.toU128() && y.offset.toU128()+b.size.toU128() > x.offset.toU128()
+}
+partial fun msUnit(bs: &Buf<Buf<FI>>,id: U64,bound: &Buf<Bytes>): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Loop || i is FI.Ret || i is FI.Par || i is FI.Alloca || i is FI.Switch) { return false }
+    if (i is FI.Br && !mfNamed(bound,i.label)) { return false }
+    if (i is FI.BrIf && !mfNamed(bound,i.label)) { return false }
+    if (i is FI.Block) {
+      var labels = bound.share()
+      labels.push(i.label.share())
+      if (!msUnit(bs,i.body,labels)) { return false }
+    }
+    if (i is FI.Ite && (!msUnit(bs,i.yes,bound) || !msUnit(bs,i.no,bound))) { return false }
+  }
+  true
+}
+partial fun msItem(bs: &Buf<Buf<FI>>,i: &FI): Bool {
+  if (i is FI.Ite) { return mfTrapArm(bs,i.yes,i.no) || mfTrapArm(bs,i.no,i.yes) }
+  if (i is FI.Block) {
+    var labels = Buf<Bytes>()
+    labels.push(i.label.share())
+    return msUnit(bs,i.body,labels)
+  }
+  !(i is FI.Switch || i is FI.Ret || i is FI.Loop || i is FI.Br || i is FI.BrIf || i is FI.Trap ||
+    i is FI.Alloca || i is FI.Par || i is FI.Halloc || i is FI.Hfree || i is FI.Hrealloc ||
+    i is FI.ArenaEnter || i is FI.ArenaExit)
+}
+partial fun msInfo(e: &MfSchedEnv,bs: &Buf<Buf<FI>>,i: &FI,z: &mut MfSchedInfo) {
+  mfReadsI(i,z.reads)
+  mfWritesI(i,z.writes)
+  if (i !is FI.Block) { z.count += 1 }
+  if (i is FI.Bin) {
+    val k = i.op
+    if (k == 2u8 || k == 3u8 || k == 26u8) { z.mul = true }
+    if (k == 4u8 || k == 5u8 || k == 19u8 || k == 20u8 ||
+      ((k == 9u8 || k == 10u8 || k == 21u8) && (i.b.w == 0 || i.b.v >= i.w.toU128()))) { z.ordered = true }
+  }
+  if (i is FI.Load) { z.mem.push(msAccess(e,i.addr,(i.w+7)/8,false,true)) }
+  if (i is FI.Store) { z.mem.push(msAccess(e,i.addr,(i.w+7)/8,true,true)) }
+  if (i is FI.Vload) { z.mem.push(msAccess(e,i.addr,(i.w+7)/8*i.n,false,true)) }
+  if (i is FI.Vstore) { z.mem.push(msAccess(e,i.addr,(i.w+7)/8*i.n,true,true)) }
+  if (i is FI.Memcpy) { z.mem.push(msAccess(e,i.dst,i.size,true,true)); z.mem.push(msAccess(e,i.src,i.size,false,true)) }
+  if (i is FI.Memset) { z.mem.push(msAccess(e,i.dst,i.size,true,true)) }
+  if (i is FI.CopyBytes) { z.mem.push(msAccess(e,i.dst,0,true,false)); z.mem.push(msAccess(e,i.src,0,false,false)) }
+  if (i is FI.FillBytes) { z.mem.push(msAccess(e,i.dst,0,true,false)) }
+  if (i is FI.Extern || i is FI.Direct) { z.call = true }
+  if (i is FI.Direct && mfNamed(e.hw,i.name)) { z.barrier = true }
+  if (i is FI.Assume || i is FI.Extern || i is FI.Halloc || i is FI.Hfree || i is FI.Hrealloc ||
+    i is FI.ArenaEnter || i is FI.ArenaExit) { z.barrier = true }
+  if (z.call || i is FI.Trap || i is FI.Halloc || i is FI.Hrealloc) { z.trapper = true }
+  if (z.trapper || z.mem.len != 0 || i is FI.Addr || i is FI.Hfree || i is FI.ArenaEnter || i is FI.ArenaExit) { z.ordered = true }
+  when (i) {
+    is FI.Block -> { for (j in 0u64 until bs[i.body].len) { msInfo(e,bs,bs[i.body][j],z) } }
+    is FI.Loop -> { for (j in 0u64 until bs[i.body].len) { msInfo(e,bs,bs[i.body][j],z) } }
+    is FI.Ite -> {
+      for (j in 0u64 until bs[i.yes].len) { msInfo(e,bs,bs[i.yes][j],z) }
+      for (j in 0u64 until bs[i.no].len) { msInfo(e,bs,bs[i.no][j],z) }
+    }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) {
+        val bid = i.arms[k].body
+        for (j in 0u64 until bs[bid].len) { msInfo(e,bs,bs[bid][j],z) }
+      }
+      for (j in 0u64 until bs[i.fallback].len) { msInfo(e,bs,bs[i.fallback][j],z) }
+    }
+    else -> {}
+  }
+}
+
+partial fun msIntersects(a: &Buf<U64>,b: &Buf<U64>): Bool {
+  for (j in 0u64 until a.len) { if (mfHas(b,a[j])) { return true } }
+  false
+}
+partial fun msData(a: &MfSchedInfo,b: &MfSchedInfo): Bool =
+  msIntersects(a.writes,b.reads) || msIntersects(a.writes,b.writes) || msIntersects(a.reads,b.writes)
+partial fun msEffects(a: &MfSchedInfo,b: &MfSchedInfo): Bool {
+  if (a.barrier || b.barrier || (a.trapper && b.ordered) ||
+    (a.call && b.mem.len > 0) || (b.call && a.mem.len > 0)) { return true }
+  for (j in 0u64 until a.mem.len) {
+    if (b.trapper && a.mem[j].write) { return true }
+    for (k in 0u64 until b.mem.len) { if (msOverlap(a.mem[j],b.mem[k])) { return true } }
+  }
+  false
+}
+partial fun msFind(parent: &Buf<U64>,a: U64): U64 {
+  var x = a
+  while (parent[x] != x) { x = parent[x] }
+  x
+}
+data MfSchedNode(val preds: Buf<U64>,val succs: Buf<U64>,val pending: U64,
+  val comp: U64,val lat: U64,val size: U64,val height: U64,val start: U64,val time: U64)
+partial fun msOrder(g: &mut Buf<MfSchedNode>,issue: Bool,out: &mut Buf<U64>): Result<U64,Bytes> {
+  val n = g.len
+  var ready = Buf<U64>()
+  var crit = 0u64
+  for (j in 0u64 until n) {
+    val a = n-1-j
+    var h = 0u64
+    for (k in 0u64 until g[a].succs.len) { h = msMax(h,g[g[a].succs[k]].height) }
+    val height = h+g[a].lat
+    g[a].height = height
+    crit = msMax(crit,height)
+    if (g[j].pending == 0) { ready.push(j) }
+  }
+  var cursor = 0u64
+  while (ready.len > 0) {
+    var best = 0u64
+    var start = msMax(cursor,g[ready[0]].start)
+    for (j in 1u64 until ready.len) {
+      val x = ready[j]
+      val y = ready[best]
+      val t = msMax(cursor,g[x].start)
+      val hx = g[x].height
+      val hy = g[y].height
+      var better = false
+      if (issue) {
+        if (t == cursor && start == cursor) { better = x < y }
+        else { better = t < start || (t == start && (hx > hy || (hx == hy && x < y))) }
+      } else {
+        val tx = g[g[x].comp].time
+        val ty = g[g[y].comp].time
+        better = hx > hy || (hx == hy && (tx < ty || (tx == ty && x < y)))
+      }
+      if (better) { best = j; start = t }
+    }
+    val x = ready[best]
+    val end = ready[ready.len-1]
+    ready[best] = end
+    ready.truncate(ready.len-1)
+    out.push(x)
+    val c = g[x].comp
+    g[c].time = out.len
+    val fin = start + g[x].lat*4
+    cursor = start + g[x].size
+    for (j in 0u64 until g[x].succs.len) {
+      val y = g[x].succs[j]
+      val t = msMax(fin,g[y].start)
+      g[y].start = t
+      g[y].pending -= 1
+      if (g[y].pending == 0) { ready.push(y) }
+    }
+  }
+  if (out.len != n) { return Err(b"scheduler: cyclic dependencies") }
+  // Check the permutation and every original dependency before committing.
+  var seen = Buf<Bool>()
+  for (i in 0u64 until n) { seen.push(false) }
+  for (i in 0u64 until n) {
+    val b = out[i]
+    if (seen[b]) { return Err(b"scheduler: duplicate instruction") }
+    for (j in 0u64 until g[b].preds.len) {
+      if (!seen[g[b].preds[j]]) { return Err(b"scheduler: reversed dependency") }
+    }
+    seen[b] = true
+  }
+  Ok(crit)
+}
+partial fun msRegion(e: &MfSchedEnv,bs: &mut Buf<Buf<FI>>,xs: &Buf<FI>,lo: U64,hi: U64,keep: Bool,out: &mut Buf<FI>): Result<U64,Bytes> {
+  val n = hi-lo
+  if (keep || n > 20000) { for (j in lo until hi) { out.push(xs[j].share()) }; return Ok(n) }
+  var infos = Buf<MfSchedInfo>()
+  var parent = Buf<U64>()
+  var g = Buf<MfSchedNode>()
+  var units = Buf<U64>()
+  var issue = false
+  for (b in 0u64 until n) {
+    val i = xs[lo+b].share()
+    var z = MfSchedInfo(Buf<U64>(),Buf<U64>(),Buf<MfMemAccess>(),false,false,false,false,false,0)
+    msInfo(e,bs,i,z)
+    issue = issue || z.mul
+    var lat = 1u64
+    if (i is FI.Block) { units.push(b) }
+    if (i is FI.Load || i is FI.Vload) { lat = 4 }
+    if (i is FI.Bin && z.mul) { lat = 3 }
+    parent.push(b)
+    var ps = Buf<U64>()
+    // Use SchedCheck.depends directly. The reduced edges of Sched have the
+    // same transitive closure, critical path and ready sets.
+    for (a in 0u64 until b) {
+      val dep = msData(infos[a],z)
+      if (dep) { val root = msFind(parent,a); parent[root] = b }
+      if (dep || msEffects(infos[a],z)) { ps.push(a); g[a].succs.push(b) }
+    }
+    val count = ps.len
+    g.push(MfSchedNode(ps,Buf<U64>(),count,0,lat,1,0,0,0))
+    infos.push(z)
+  }
+  for (j in 0u64 until n) { g[j].comp = msFind(parent,j) }
+  for (j in 0u64 until units.len) {
+    val a = units[j]
+    val i = xs[lo+a].share()
+    var lane = false
+    for (k in 0u64 until units.len) { if (g[a].comp != g[units[k]].comp) { lane = true } }
+    if (i is FI.Block) {
+      val c = msList(e,bs,i.body,lane)?
+      g[a].lat = msMax(1,c)
+      g[a].size = infos[a].count
+    }
+  }
+  var order = Buf<U64>()
+  val crit = msOrder(g,issue,order)?
+  for (j in 0u64 until n) { out.push(xs[lo+order[j]].share()) }
+  Ok(crit)
+}
+partial fun msList(e: &MfSchedEnv,bs: &mut Buf<Buf<FI>>,id: U64,keep: Bool): Result<U64,Bytes> {
+  val xs = bs[id].share()
+  var ys = Buf<FI>()
+  var crit = 0u64
+  var lo = 0u64
+  while (lo < xs.len) {
+    var hi = lo
+    while (hi < xs.len && msItem(bs,xs[hi])) { hi += 1 }
+    if (hi > lo) {
+      val path = msRegion(e,bs,xs,lo,hi,keep,ys)?
+      crit += path
+      lo = hi
+    } else {
+      val i = xs[lo].share()
+      var c = 0u64
+      when (i) {
+        is FI.Block -> { c = msMax(c,msList(e,bs,i.body,keep)?) }
+        is FI.Loop -> { c = msMax(c,msList(e,bs,i.body,keep)?) }
+        is FI.Ite -> {
+          c = msMax(c,msList(e,bs,i.yes,keep)?)
+          c = msMax(c,msList(e,bs,i.no,keep)?)
+        }
+        is FI.Switch -> {
+          for (j in 0u64 until i.arms.len) { c = msMax(c,msList(e,bs,i.arms[j].body,keep)?) }
+          c = msMax(c,msList(e,bs,i.fallback,keep)?)
+        }
+        else -> {}
+      }
+      if (i !is FI.Block && i !is FI.Loop) { c += 1 }
+      crit += c
+      ys.push(i.share())
+      lo += 1
+    }
+  }
+  bs[id] = ys
+  Ok(crit)
+}
+partial fun mfSchedule(m: &mut FModule): Result<Bool,Bytes> {
+  var hw = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    if (m.funcs[j].hw.present) { hw.push(m.funcs[j].name.share()) }
+  }
+  mfCompact(m)
+  for (j in 0u64 until m.funcs.len) {
+    val e = msEnv(hw,m.bodies,m.funcs[j])
+    val id = m.funcs[j].body
+    val path = msList(e,m.bodies,id,false)?
+  }
+  Ok(true)
+}

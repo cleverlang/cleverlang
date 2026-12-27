@@ -1,0 +1,172 @@
+package cleverc
+
+// Elab.lean 9511–9598 and 9767–9800.
+data HoistedPlace(val pre: Buf<U64>,val pl: U64)
+fun fieldNames(d: &DataDef): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  for (i in 0u64 until d.fields.len) { ns.push(d.fields[i].name.share()) }
+  ns
+}
+fun missingField(p: Pos,d: &DataDef,n: &Bytes): Bytes =
+  p.errorAt(withHelp(coreEnclose(coreEnclose(b"record `",d.name,b"` has no field `"),n,b"`"),didYouMean(n,fieldNames(d))))
+partial fun ElabContext.elabLValue(&mut this,h: &ResolveHooks,id: U64): Result<U64,Bytes> {
+  val lv = this.sx.lvalues[id].share()
+  when (lv) {
+    is SyntaxLValue.Var -> {
+      val p = lv.pos
+      val n = lv.name.share()
+      val l = this.s.lookupLocalAt(p,n)
+      if (l != null) {
+        val disp = displayName(l.uname)
+        this.s.recordLocal(p,l)
+        val ro = this.s.f.lookupRo(l.uname)
+        if (ro != null) { return Err(p.errorAt(coreEnclose(b"cannot assign to constant `",n,b"`"))) }
+        if (l.kind == LocalKind.Var || l.kind == LocalKind.Param(BorrowMode.RefMut)) {
+          return Ok(this.a.addPlace(Place.Var(l.ty,l.uname.share(),l.mode())))
+        }
+        return Err(p.errorAt(coreCat(coreEnclose(b"cannot assign to `",disp,b"`: it is "),describeKind(Some(l.kind)))))
+      }
+      if (this.isDecl(n,DeclKind.Const)) { return Err(p.errorAt(coreEnclose(b"cannot assign to constant `",n,b"`"))) }
+      if (this.s.findDecl(n) != null) { return Err(p.errorAt(coreEnclose(b"cannot assign to `",n,b"`: it is not a variable"))) }
+      Err(this.s.unknownVar(p,n))
+    }
+    is SyntaxLValue.Index -> {
+      val b = this.elabLValue(h,lv.base)?
+      val t = this.a.places[b].typeId()
+      val ty = this.a.types.ts[t].share()
+      if (ty is Ty.Array) {
+        val i = this.elabIndex(h,lv.idx)?
+        val check = this.s.needCheck(this.a,i,ty.len)
+        return Ok(this.a.addPlace(Place.Index(ty.elem,lv.pos,b,i,check)))
+      }
+      val et = ty.tyElem()
+      if (et != null) {
+        val i = this.elabIndex(h,lv.idx)?
+        return Ok(this.a.addPlace(Place.Index(et,lv.pos,b,i,true)))
+      }
+      Err(lv.pos.errorAt(coreCat(b"cannot index a value of type ",this.a.types.render(t))))
+    }
+    is SyntaxLValue.Field -> {
+      val p = lv.pos
+      val f = lv.name.share()
+      val b = this.elabLValue(h,lv.base)?
+      val t = this.a.places[b].typeId()
+      val ty = this.a.types.ts[t].share()
+      val env = this.s.datas.share()
+      val d = if (ty is Ty.Record) Some(this.getData(h,p,ty.name)?) else this.a.types.genericRecord(env,t)
+      if (d == null) { return Err(p.errorAt(coreCat(coreEnclose(b"cannot assign to field `",f,b"` of a value of type "),this.a.types.render(t)))) }
+      val cap = this.s.capModelOf(d.name)
+      if (cap != null || corePrefix(d.name,b"Locked$") || corePrefix(d.name,b"Atomic$")) {
+        return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot assign to field `",f,b"` of capability `"),d.name,b"`")))
+      }
+      val k = this.s.findDecl(d.name)
+      if (k != null) {
+        if (this.s.decls[k].kind == DeclKind.Data && this.s.valueReq(k)) {
+          return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot assign to field `",f,b"` of value class `"),d.name,b"`: it has a `requires` invariant; construct a new `"),d.name,b"` or use `.copy("),f,b" = ...)`")))
+        }
+      }
+      val pair = d.field(f)
+      if (pair == null) { return Err(missingField(p,d,f)) }
+      val err = checkPrivate(p,d,Some(f.share()))
+      if (err != null) { return Err(err) }
+      val held = this.s.capInTy(this.sx,this.a.types,pair.second)
+      if (held != null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot assign to capability field `",f,b"` of `"),d.name,b"`"))) }
+      Ok(this.a.addPlace(Place.Field(pair.second,b,d.name.share(),f,pair.first)))
+    }
+  }
+}
+partial fun ElabContext.hoistPlace(&mut this,pl: U64): HoistedPlace {
+  val x = this.a.places[pl].share()
+  if (x is Place.Index) {
+    val b = this.hoistPlace(x.base)
+    var pre = b.pre.share()
+    var i = x.idx
+    if (!this.a.isPure(i)) {
+      val n = this.s.f.freshTemp()
+      val a = this.a.share()
+      this.s.setRangeOf(a,n,i)
+      val ty = this.a.exprs[i].typeId()
+      pre.push(this.a.addStmt(Stmt.Let(x.pos,n.share(),ty,false,i)))
+      i = this.a.addExpr(Expr.Var(ty,n,BorrowMode.Own))
+    }
+    return HoistedPlace(pre,this.a.addPlace(Place.Index(x.ty,x.pos,b.pl,i,x.checked)))
+  }
+  if (x is Place.Field) {
+    val b = this.hoistPlace(x.base)
+    return HoistedPlace(b.pre.share(),this.a.addPlace(Place.Field(x.ty,b.pl,x.record.share(),x.name.share(),x.index)))
+  }
+  HoistedPlace(Buf<U64>(),pl)
+}
+fun SyntaxBinOp.bitwise(this): Bool = this == SyntaxBinOp.Band || this == SyntaxBinOp.Bor || this == SyntaxBinOp.Bxor
+partial fun ElabContext.elabCompound(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,cur: U64,v: U64): Result<U64,Bytes> {
+  val t = this.a.exprs[cur].typeId()
+  val ty = this.a.types.ts[t].share()
+  val sym = op.render()
+  if (op == SyntaxBinOp.Shl || op == SyntaxBinOp.Shr) {
+    if (!ty.isInt()) { return Err(p.errorAt(coreCat(coreEnclose(b"`",sym,b"=` needs an integer, found "),this.a.types.render(t)))) }
+    val amt = this.elabAmount(h,v,t)?
+    return Ok(this.binary(p,op.arithOp(),cur,amt))
+  }
+  if (op.arithOp().isComparison() || op.arithOp().isShortCircuit()) {
+    return Err(p.errorAt(coreEnclose(b"`",sym,b"` cannot be used in a compound assignment")))
+  }
+  if (ty is Ty.Float) {
+    val fp = op.floatOp()
+    if (fp == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",sym,b"=` is not defined on "),this.a.types.render(t),b" (floats have `+ - * /`)"))) }
+    val rhs = this.elabExpr(h,v,Some(t))?
+    return Ok(this.a.addExpr(Expr.Prim(t,fprimOf(h,ty,ty.w,fp),corePair(cur,rhs))))
+  }
+  if (!ty.isInt() && !(ty.isBool() && op.bitwise())) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",sym,b"=` needs integers, found "),this.a.types.render(t))))
+  }
+  val rhs = this.elabExpr(h,v,Some(t))?
+  Ok(this.binary(p,op.arithOp(),cur,rhs))
+}
+partial fun ElabContext.elabAssign(&mut this,h: &ResolveHooks,p: Pos,lv: U64,op: SyntaxBinOp?,v: U64): Result<Buf<U64>,Bytes> {
+  if (op == null) {
+    val e = this.elabSetOperator(h,p,lv,v)?
+    if (e != null) { return Ok(coreOne(this.a.addStmt(Stmt.Expr(p,e)))) }
+    val pl = this.elabLValue(h,lv)?
+    val t = this.a.places[pl].typeId()
+    val x = this.elabExpr(h,v,Some(t))?
+    return Ok(coreOne(this.a.addStmt(Stmt.Assign(p,pl,x))))
+  }
+  val target = this.sx.lvalues[lv].share()
+  if (target is SyntaxLValue.Index) {
+    val base = this.sx.lvalueExpr(target.base)
+    val x = this.sx.addExpr(SyntaxExpr.Index(p,base,target.idx))
+    val rhs = this.sx.addExpr(SyntaxExpr.Binary(p,op,x,v))
+    val e = this.elabSetOperator(h,p,lv,rhs)?
+    if (e != null) {
+      val idx = this.sx.exprs[target.idx].share()
+      if (!(idx is SyntaxExpr.Ident || idx is SyntaxExpr.IntLit)) {
+        return Err(p.errorAt(b"with an `operator fun ..set`, the index of a compound assignment must be a variable or a literal"))
+      }
+      return Ok(coreOne(this.a.addStmt(Stmt.Expr(p,e))))
+    }
+  }
+  val on = op.opName()
+  if (on != null) {
+    val left = this.sx.lvalueExpr(lv)
+    val e = this.elabOperator(h,p,on,corePair(left,v),null)?
+    if (e != null) {
+      if (!this.sx.simpleLValue(lv)) {
+        return Err(p.errorAt(coreEnclose(b"with an `operator fun ..",on,b"`, the indices of a compound assignment must be variables or literals")))
+      }
+      val pl = this.elabLValue(h,lv)?
+      val src = this.a.exprs[e].typeId()
+      val dest = this.a.places[pl].typeId()
+      if (src != dest) {
+        return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"`",op.render(),b"=` assigns the result of `operator fun "),on,b"` ("),this.a.types.render(src),b") to a place of type "),this.a.types.render(dest))))
+      }
+      return Ok(coreOne(this.a.addStmt(Stmt.Assign(p,pl,e))))
+    }
+  }
+  val pl = this.elabLValue(h,lv)?
+  val hoisted = this.hoistPlace(pl)
+  val cur = this.a.placeExpr(hoisted.pl)
+  val rhs = this.elabCompound(h,p,op,cur,v)?
+  var pre = hoisted.pre.share()
+  pre.push(this.a.addStmt(Stmt.Assign(p,hoisted.pl,rhs)))
+  Ok(pre)
+}

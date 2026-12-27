@@ -1,0 +1,146 @@
+package cleverc
+
+
+partial fun MfScalarize.shr32(&mut this,a: FOp,k: U64): FOp =
+  if (k == 0) a else this.bin(10,32,a,mfLaneImm(32,k))
+partial fun MfScalarize.mask32(&mut this,a: FOp): FOp {
+  val hi = this.bin(9,32,a,FOp(32,8))
+  this.bin(1,32,hi,a)
+}
+partial fun MfScalarize.tbl16(&mut this,xs: &Buf<Buf<FOp>>): Buf<FOp> {
+  val one = FOp(32,16843009)
+  var table = Buf<FOp>()
+  for (k in 0u64 until 16u64) {
+    val z = this.z(8,32,mfLane(xs,0,k))
+    val h0 = this.bin(9,32,z,FOp(32,8))
+    val h = this.bin(7,32,z,h0)
+    val h1 = this.bin(9,32,h,FOp(32,16))
+    table.push(this.bin(7,32,h,h1))
+  }
+  var out = Buf<FOp>()
+  for (g in 0u64 until 4u64) {
+    var x = this.z(8,32,mfLane(xs,1,g*4))
+    for (k in 1u64 until 4u64) {
+      val z = this.z(8,32,mfLane(xs,1,g*4+k))
+      val sh = this.bin(9,32,z,mfLaneImm(32,k*8))
+      x = this.bin(7,32,x,sh)
+    }
+    var level = table.share()
+    for (b in 0u64 until 4u64) {
+      val v = this.shr32(x,b)
+      val u = this.bin(6,32,v,one)
+      val m = this.mask32(u)
+      var next = Buf<FOp>()
+      for (k in 0u64 until level.len/2) {
+        val a = level[2*k]
+        val delta = this.bin(8,32,a,level[2*k+1])
+        val part = this.bin(6,32,delta,m)
+        next.push(this.bin(8,32,a,part))
+      }
+      level = next
+    }
+    val a = this.shr32(x,4)
+    val b = this.shr32(x,5)
+    val ab = this.bin(7,32,a,b)
+    val c = this.shr32(x,6)
+    val d = this.shr32(x,7)
+    val cd = this.bin(7,32,c,d)
+    val high = this.bin(7,32,ab,cd)
+    val h = this.bin(6,32,high,one)
+    val bit = this.bin(8,32,h,one)
+    val inRange = this.mask32(bit)
+    val r = this.bin(6,32,level[0],inRange)
+    for (k in 0u64 until 4u64) {
+      val t = this.tmp(8)
+      val v = this.shr32(r,k*8)
+      this.out.push(FI.Trunc(t,32,8,v))
+      out.push(lloc(t))
+    }
+  }
+  out
+}
+partial fun MfScalarize.tableSeg(&mut this,bytes: Bytes): Bytes {
+  for (j in 0u64 until this.tables.len) {
+    if (feq(this.tables[j].bytes,bytes)) { return this.tables[j].name.share() }
+  }
+  val name = ll2(b"vec$lut",lnum(this.tables.len))
+  this.tables.push(FData(name.share(),bytes,16))
+  name
+}
+partial fun MfScalarize.lookup(&mut this,tn: U64,n: U64,args: &Buf<FOp>,xs: &Buf<Buf<FOp>>,out: &Buf<U64>) {
+  if (args[0].w == 0 && this.consts[args[0].v.truncU64()].len > 0) {
+    val tab = this.consts[args[0].v.truncU64()].share()
+    var bytes = Buf<U8>.zeros(256)
+    for (j in 0u64 until mfMin64(tn,tab.len)) { bytes[j] = tab[j] }
+    val name = this.tableSeg(bytes)
+    val p = this.fresh(0,b"lut",false)
+    this.out.push(FI.DataAddr(p,name))
+    for (j in 0u64 until n) {
+      val d = this.tmp(8)
+      this.out.push(FI.Load(d,8,FAddr(lloc(p),mfLane(xs,1,j),1,0)))
+      this.setLane(out,j,lloc(d))
+    }
+    return
+  }
+  val levels = if (tn == 16) 4u64 else if (tn == 32) 5u64 else 6u64
+  for (j in 0u64 until n) {
+    val ix = mfLane(xs,1,j)
+    var level = Buf<FOp>()
+    for (q in 0u64 until tn) { level.push(mfLane(xs,0,q)) }
+    for (b in 0u64 until levels) {
+      val bit = this.bin(6,8,ix,mfLaneImm(8,1u64 << b))
+      val clear = this.bin(13,8,bit,FOp(8,0))
+      var next = Buf<FOp>()
+      for (q in 0u64 until level.len/2) { next.push(this.sel(8,clear,level[q*2],level[q*2+1])) }
+      level = next
+    }
+    val ok = this.bin(15,8,ix,mfLaneImm(8,tn))
+    val v = this.sel(8,ok,level[0],FOp(8,0))
+    this.setLane(out,j,v)
+  }
+}
+partial fun MfScalarize.compress(&mut this,wide: Bool,l: U64,n: U64,xs: &Buf<Buf<FOp>>,out: &Buf<U64>,cd: U64) {
+  val k = mfLane(xs,1,0)
+  var cnt = lword(0)
+  if (wide) {
+    var packed = mfArg(FOp(l,0))
+    for (q in 0u64 until n) {
+      val i = n-1-q
+      val sh = this.bin(10,64,k,mfLaneImm(64,i))
+      val keep = this.bin(6,64,sh,lword(1))
+      cnt = this.bin(0,64,cnt,keep)
+      val bit = this.tr(64,l,keep)
+      val mask = this.bin(1,l,FOp(l,0),bit)
+      var next = Buf<FOp>()
+      for (j in 0u64 until n-i) {
+        val a = if (j < packed.len) packed[j] else FOp(l,0)
+        val b = if (j == 0) mfLane(xs,0,i) else packed[j-1]
+        val delta = this.bin(8,l,a,b)
+        val v = this.bin(6,l,mask,delta)
+        next.push(this.bin(8,l,a,v))
+      }
+      packed = next
+    }
+    for (j in 0u64 until packed.len) { this.setLane(out,j,packed[j]) }
+  } else {
+    var keep = Buf<FOp>()
+    var before = Buf<FOp>()
+    for (j in 0u64 until n) {
+      val sh = this.bin(10,64,k,mfLaneImm(64,j))
+      val b = this.bin(6,64,sh,lword(1))
+      keep.push(this.bin(14,64,b,lword(0)))
+      before.push(cnt)
+      cnt = this.bin(0,64,cnt,b)
+    }
+    for (j in 0u64 until n) {
+      var acc = FOp(8,0)
+      for (i in j until n) {
+        val eq = this.bin(13,64,before[i],mfLaneImm(64,j))
+        val c = this.bin(6,1,keep[i],eq)
+        acc = this.sel(8,c,mfLane(xs,0,i),acc)
+      }
+      this.setLane(out,j,acc)
+    }
+  }
+  this.out.push(FI.Mov(cd,cnt))
+}

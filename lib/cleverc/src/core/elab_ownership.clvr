@@ -1,0 +1,74 @@
+package cleverc
+
+// Forward Ownership.writesA (Ownership.lean 135–181). Unlike writesRootS,
+// a mutable chunk counts only when the body writes that chunk.
+partial fun CoreArena.ownershipWritesA(&this, r: &Bytes, a: CallArg): Bool = when (a) {
+  is CallArg.Val -> this.ownershipWritesE(r,a.e)
+  is CallArg.RefTemp -> this.ownershipWritesE(r,a.e)
+  is CallArg.Ref -> this.ownershipWritesP(r,a.p)
+  is CallArg.RefMut -> coreEq(this.root(a.p),r) || this.ownershipWritesP(r,a.p)
+}
+partial fun CoreArena.ownershipWritesStmts(&this, r: &Bytes, ids: &Buf<U64>): Bool {
+  for (i in 0u64 until ids.len) { if (this.ownershipWritesS(r,ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.ownershipWritesS(&this, r: &Bytes, id: U64): Bool {
+  val s = this.stmts[id].share()
+  when (s) {
+    is Stmt.Assign -> coreEq(this.root(s.place),r) || this.ownershipWritesP(r,s.place) || this.ownershipWritesE(r,s.value)
+    is Stmt.Let -> this.ownershipWritesE(r,s.init)
+    is Stmt.LetTuple -> this.ownershipWritesE(r,s.init)
+    is Stmt.Ret -> this.ownershipWritesE(r,s.value)
+    is Stmt.Expr -> this.ownershipWritesE(r,s.e)
+    is Stmt.ForRange -> this.ownershipWritesE(r,s.lo) || this.ownershipWritesE(r,s.hi) || this.ownershipWritesStmts(r,s.body)
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until s.srcs.len) {
+        if (this.ownershipWritesP(r,s.srcs[i].src)) { return true }
+      }
+      if (this.ownershipWritesStmts(r,s.body)) { return true }
+      for (i in 0u64 until s.srcs.len) {
+        if (s.srcs[i].mode == BorrowMode.RefMut && coreEq(this.root(s.srcs[i].src),r) &&
+            this.ownershipWritesStmts(s.srcs[i].name,s.body)) { return true }
+      }
+      false
+    }
+    is Stmt.While -> {
+      if (this.ownershipWritesE(r,s.cond)) { return true }
+      val m = s.measure
+      if (m != null) { if (this.ownershipWritesE(r,m)) { return true } }
+      this.ownershipWritesStmts(r,s.body)
+    }
+    is Stmt.Brk -> false
+  }
+}
+partial fun CoreArena.ownershipWritesP(&this, r: &Bytes, id: U64): Bool {
+  var ids = Buf<U64>()
+  this.foldPlace(ids,id)
+  for (i in 0u64 until ids.len) { if (this.ownershipWritesHit(r,ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.ownershipWritesE(&this, r: &Bytes, id: U64): Bool {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,id)
+  for (i in 0u64 until ids.len) { if (this.ownershipWritesHit(r,ids[i])) { return true } }
+  false
+}
+partial fun CoreArena.ownershipWritesHit(&this, r: &Bytes, id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.SliceOp -> {
+      val ps = e.op.written(e.places)
+      for (i in 0u64 until ps.len) { if (coreEq(this.root(ps[i]),r)) { return true } }
+      false
+    }
+    is Expr.Call -> {
+      for (i in 0u64 until e.args.len) {
+        val a = e.args[i]
+        if (a is CallArg.RefMut) { if (coreEq(this.root(a.p),r)) { return true } }
+      }
+      false
+    }
+    is Expr.Block -> this.ownershipWritesStmts(r,e.stmts)
+    else -> false
+  }
+}

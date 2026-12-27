@@ -1,0 +1,152 @@
+package cleverc
+
+// Elab.lean 6420–6509, 6539–6557, 7517–7521.
+fun ElabContext.elabOld(&mut this,p: Pos,args: &Buf<SyntaxArg>): Result<Placed,Bytes> {
+  if (args.len != 1u64) { return Err(p.errorAt(b"`old` takes one argument: `old(p)`")) }
+  val x = this.sx.exprs[args[0].value].share()
+  if (x is SyntaxExpr.Ident) {
+    val n = x.name.share()
+    val l = this.s.lookupLocalAt(x.pos,n)
+    if (l == null) { return Err(x.pos.errorAt(coreEnclose(coreEnclose(b"`old(",n,b")`: unknown parameter `"),n,b"`"))) }
+    if (l.kind == LocalKind.Param(BorrowMode.RefMut)) {
+      val o = this.s.f.lookupLocal(coreCat(b"old.",n))
+      if (o == null) { return Err(x.pos.errorAt(coreEnclose(b"internal error: no `old.",n,b"`"))) }
+      return Ok(Placed(this.a.addPlace(Place.Var(o.ty,o.uname.share(),BorrowMode.Ref)),Some(LocalKind.Param(BorrowMode.Ref))))
+    }
+    return Err(x.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`old(",n,b")`: `"),n,b"` is "),describeKind(Some(l.kind)),b"; `old` applies to `&mut` parameters, whose value can change")))
+  }
+  Err(args[0].pos.errorAt(b"`old(..)` takes the name of a `&mut` parameter"))
+}
+partial fun TypePool.bytesTy(&mut this): U64 {
+  val u = this.intern(tyU8())
+  this.intern(Ty.Buf(u))
+}
+partial fun CoreArena.strView(&mut this,pl: U64): U64 {
+  val b = this.places[pl].share()
+  if (b is Place.Var) {
+    if (this.types.ts[b.ty].share() is Ty.Str) {
+      val t = this.types.bytesTy()
+      return this.addPlace(Place.Var(t,b.name.share(),b.mode))
+    }
+  }
+  pl
+}
+partial fun ElabContext.elabLen(&mut this,h: &ResolveHooks,p: Pos,r: U64,exp: U64?): Result<U64?,Bytes> {
+  if (!this.isPlaceSyntax(h,r)?) { return Ok(null) }
+  val placed = this.elabPlaceExpr(h,r)?
+  val pl = placed.pl
+  val t = this.a.types.ts[this.a.places[pl].typeId()].share()
+  val u = this.a.types.intern(tyU64())
+  if (t.isSlice() || t.isBuf() || t is Ty.Str) {
+    val ok = this.expect(p,exp,u)?
+    val b = if (t is Ty.Str) this.a.strView(pl) else pl
+    return Ok(Some(this.a.addExpr(Expr.SliceOp(u,p,SliceOp.Len,coreOne(b),Buf<U64>(),false))))
+  }
+  if (t is Ty.Array) {
+    val ok = this.expect(p,exp,u)?
+    val rd = this.a.placeExpr(pl)
+    val size = this.a.u64(t.len.toU128())
+    if (this.a.isPure(rd) && !this.a.viaSlice(pl)) { return Ok(Some(size)) }
+    val len = this.a.addExpr(Expr.SliceOp(u,p,SliceOp.Len,coreOne(pl),Buf<U64>(),false))
+    val stmt = this.a.addStmt(Stmt.Expr(p,len))
+    return Ok(Some(this.a.addExpr(Expr.Block(u,coreOne(stmt),size))))
+  }
+  Ok(null)
+}
+partial fun ElabContext.checkView(&this,t: U64,off: U64,n: U64,scale: U64): Bool {
+  val base = this.a.types.ts[t].share()
+  if (base is Ty.Array) {
+    val x = this.s.rangeE(this.a,off).hi
+    val y = this.s.rangeE(this.a,n).hi
+    val end = base.len.toU128()
+    if (x > end) { return true }
+    return scale != 0u64 && y > (end-x)/scale.toU128()
+  }
+  true
+}
+partial fun ElabContext.elabSub(&mut this,h: &ResolveHooks,p: Pos,r: U64,args: &Buf<SyntaxArg>,asArray: U64?): Result<Placed,Bytes> {
+  if (args.len != 2u64) { return Err(p.errorAt(b"`sub` takes 2 arguments: `X.sub(offset, count)`")) }
+  val base = this.elabPlaceExpr(h,r)?
+  val t = this.a.places[base.pl].typeId()
+  val et = this.a.elemTy(base.pl)
+  if (et == null) { return Err(p.errorAt(coreCat(b"`sub` needs a slice or an array, found ",this.a.types.render(t)))) }
+  val elem = this.a.types.ts[et].share()
+  val ty = this.a.types.ts[t].share()
+  if (!elem.isSliceElem() && !(ty.isSlice() && elem is Ty.Record) && !ty.isBuf()) {
+    return Err(p.errorAt(coreCat(b"`sub` needs elements of type U8, U16, U32 or U64, found ",this.a.types.render(et))))
+  }
+  val u = this.a.types.intern(tyU64())
+  val off = this.elabExpr(h,args[0].value,Some(u))?
+  val n = this.elabExpr(h,args[1].value,Some(u))?
+  val check = this.checkView(t,off,n,1u64)
+  var out = this.a.types.intern(Ty.Slice(et))
+  if (asArray != null) {
+    val wanted = this.a.types.ts[asArray].share()
+    if (wanted is Ty.Array) {
+      val rendered = this.a.types.render(asArray)
+      if (wanted.elem != et) { return Err(p.errorAt(coreCat(coreEnclose(b"type mismatch: expected ",rendered,b", found a slice of "),this.a.types.render(et)))) }
+      val st = this.s.share()
+      val count = st.constNat(this.a,n,h.prims.share())
+      val pos = this.sx.exprs[args[1].value].position()
+      if (count == null) {
+        return Err(pos.errorAt(coreEnclose(coreEnclose(b"`sub` passed as ",rendered,b" needs a constant count (a literal or an integer `const` equal to "),coreNat(wanted.len),b")")))
+      }
+      if (count != wanted.len.toU128()) {
+        return Err(pos.errorAt(coreEnclose(coreEnclose(b"type mismatch: expected ",rendered,b", found `sub` of "),coreNum(count),b" elements")))
+      }
+      out = asArray
+    }
+  }
+  Ok(Placed(this.a.addPlace(Place.Sub(out,p,base.pl,off,n,check)),base.kind))
+}
+partial fun ElabContext.elabRecords(&mut this,h: &ResolveHooks,p: Pos,r: U64,rn: &Bytes,args: &Buf<SyntaxArg>): Result<Placed,Bytes> {
+  if (args.len != 2u64) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`records<",rn,b">` takes 2 arguments: `X.records<"),rn,b">(offset, count)`"))) }
+  val b = this.elabPlaceExpr(h,r)?
+  val t = this.a.places[b.pl].typeId()
+  val et = this.a.elemTy(b.pl)
+  if (et == null) { return Err(p.errorAt(coreCat(coreEnclose(b"`records<",rn,b">` needs a slice or an array, found "),this.a.types.render(t)))) }
+  if (!this.a.types.ts[et].isSliceElem()) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`records<",rn,b">` needs a place with elements of type U8, U16, U32 or U64, found "),this.a.types.render(et))))
+  }
+  if (!this.isDecl(rn,DeclKind.Data)) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`records<",rn,b">`: `"),rn,b"` is not a record type"))) }
+  val rt = this.a.types.intern(Ty.Record(corePart(rn,0u64,rn.len)))
+  val why = this.plainWhy(h,p,rt)?
+  if (why != null) { return Err(p.errorAt(coreCat(coreEnclose(b"`records<",rn,b">` needs a plain record (SPEC-v2 §4.3): "),why))) }
+  val env = this.s.datas.share()
+  val rs = this.a.types.sizeOf(env,rt)
+  val es = this.a.types.sizeOf(env,et)
+  if (rs%es != 0u64) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"`records<",rn,b">`: the size of `"),rn,b"` ("),coreNat(rs),b" bytes) is not a multiple of the element size of "),this.a.types.render(t),b" ("),coreNat(es),b" bytes)")))
+  }
+  val u = this.a.types.intern(tyU64())
+  val off = this.elabExpr(h,args[0].value,Some(u))?
+  val n = this.elabExpr(h,args[1].value,Some(u))?
+  val check = this.checkView(t,off,n,rs/es)
+  val out = this.a.types.intern(Ty.Slice(rt))
+  Ok(Placed(this.a.addPlace(Place.Records(out,p,b.pl,off,n,check)),b.kind))
+}
+partial fun ElabContext.elabBorrow(&mut this,h: &ResolveHooks,v: U64,want: U64): Result<Placed,Bytes> {
+  val e = this.sx.exprs[v].share()
+  val ty = this.a.types.ts[want].share()
+  var sub: Placed? = null
+  if (ty is Ty.Array) {
+    if (e is SyntaxExpr.MethodCall) {
+      if (coreEq(e.method,b"sub") || coreEq(e.method,b"sub$")) { sub = Some(this.elabSub(h,e.pos,e.recv,e.args,Some(want))?) }
+    }
+    if (e is SyntaxExpr.Call) {
+      if (coreEq(e.callee,b"sub") && this.thisSubSyntax(h,e.pos)?) {
+        val recv = this.sx.addExpr(SyntaxExpr.Ident(e.pos,b"this"))
+        sub = Some(this.elabSub(h,e.pos,recv,e.args,Some(want))?)
+      }
+    }
+  }
+  val b = sub ?: this.elabPlaceExpr(h,v)?
+  val id = this.a.places[b.pl].typeId()
+  val t = this.a.types.ts[id].share()
+  if (id == want) { return Ok(b) }
+  if (ty is Ty.Slice) {
+    if (t is Ty.Array) { if (t.elem == ty.elem) { return Ok(b) } }
+    if (t is Ty.Buf) { if (t.elem == ty.elem) { return Ok(b) } }
+  }
+  Err(e.position().errorAt(coreCat(coreEnclose(b"type mismatch: expected ",this.a.types.render(want),b", found "),this.a.types.render(id))))
+}

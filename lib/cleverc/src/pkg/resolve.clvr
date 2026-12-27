@@ -1,0 +1,1454 @@
+package cleverc
+
+import self.syntax.*
+import std.strings.*
+
+data Seg(val path: String, val pkg: String, val mod: String, val deps: Buf<String>,
+  val start: U64, val text: String, val isEntry: Bool = false, val hash: String = "")
+data Segments(val segs: Buf<Seg>, val mode: String)
+partial fun pkgBase(pkg: &String): String {
+  val xs = pkg.split("__")
+  if (xs.size() == 2) {
+    val h = xs.at(1)
+    if (h.len == 8) {
+      for (c in h.codepoints()) { if (!isDigit(c) && (c < 97 || c > 102)) { return pkg.share() } }
+      return xs.at(0)
+    }
+  }
+  pkg.share()
+}
+partial fun depTarget(deps: &Buf<String>, q: &String): String? {
+  for (i in 0u64 until deps.len) {
+    if (deps[i] == q) { return q.share() }
+    val pair = deps[i].split("=")
+    if (pair.size() == 2 && pair.at(0) == q) { return pair.at(1) }
+  }
+  null
+}
+fun markerPrefix(): String = "// ---- clever "
+fun modField(mod: &String): String = if (mod.len == 0) "" else " mod=$mod"
+partial fun depField(deps: &Buf<String>): String = if (deps.len == 0) "-" else strJoin(deps,",")
+partial fun fileMarker(pkg: &String, deps: &Buf<String>, path: &String, hash: String?, mod: &String): String {
+  val h = if (hash == null) "" else " hash=${hash.share()}"
+  "${markerPrefix()}file pkg=$pkg deps=${depField(deps)}$h${modField(mod)} path=$path ----"
+}
+partial fun entryMarker(pkg: &String, deps: &Buf<String>, mode: &String, path: &String, mod: &String): String {
+  val p = if (pkg.len == 0) "-" else pkg.share()
+  "${markerPrefix()}entry pkg=$p deps=${depField(deps)} mode=$mode${modField(mod)} path=$path ----"
+}
+fun nativeReserved(): String =
+  "`@native` is reserved for the compiler's prelude and the standard library (package `std`): its claim, that the alternative computes the reference, is assumed (SPEC-v1 §8.5)"
+partial fun isCombined(src: &String): Bool = src.contains("\n${markerPrefix()}entry ")
+partial fun markConsensus(src: &String): String {
+  if (!isCombined(src)) { return "$src\n@consensus\n" }
+  val i = src.find("\n${markerPrefix()}") ?: return src.share()
+  "${src.slice(0,i)!!}\n@consensus${src.slice(i,src.len)!!}"
+}
+partial fun markerField(l: &String, k: &String): String {
+  val ps = l.split(" $k=")
+  if (ps.size() < 2) { return "" }
+  val r = ps.at(1)
+  if (k == "path") { return r.slice(0,r.len-natMin(5,r.len)) ?: "" }
+  r.split(" ").at(0)
+}
+partial fun splitStrings(s: &String, sep: &String): Buf<String> {
+  val parts = s.split(sep)
+  var out = Buf<String>()
+  for (i in 0u64 until parts.size()) { out.push(parts.at(i)) }
+  out
+}
+partial fun markerSeg(l: &String, start: U64, text: String, entry: Bool): Seg {
+  val pkg = markerField(l,"pkg")
+  val v = markerField(l,"deps")
+  val deps = if (v == "-" || v.len == 0) Buf<String>() else splitStrings(v,",")
+  Seg(markerField(l,"path"),if (entry && pkg == "-") "" else pkg,markerField(l,"mod"),
+    deps,start,text,entry,if (entry) "" else markerField(l,"hash"))
+}
+partial fun segments(src: &String): Segments {
+  val lines = src.split("\n")
+  var segs = Buf<Seg>()
+  var cur = Buf<String>()
+  var hdr = ""
+  var start = 1u64
+  var entry = ""
+  var mode = "file"
+  for (i in 0u64 until lines.size()) {
+    val l = lines.at(i)
+    if (l.startsWith(markerPrefix())) {
+      val text = strJoin(cur,"\n")
+      if (hdr.len == 0) { entry = text } else { segs.push(markerSeg(hdr,start,text,false)) }
+      if (l.startsWith("${markerPrefix()}entry ")) {
+        mode = markerField(l,"mode")
+        var all = Buf<Seg>()
+        all.push(markerSeg(l,1,entry,true))
+        for (j in 0u64 until segs.len) { all.push(segs[j].share()) }
+        return Segments(all,mode)
+      }
+      hdr = l
+      cur = Buf<String>()
+      start = i+2
+    } else { cur.push(l) }
+  }
+  Segments(segs,mode)
+}
+partial fun fileLine(segs: &Buf<Seg>, l: &String): String {
+  val ln = natOf(l) ?: return l.share()
+  for (i in 0u64 until segs.len) {
+    val s = segs[i].share()
+    if (!s.isEntry && s.start <= ln && ln < s.start+s.text.split("\n").size()) { return "${s.path}:${ln+1-s.start}" }
+  }
+  l.share()
+}
+partial fun relocateText(segs: &Buf<Seg>, s: &String): String {
+  val xs = s.split("at ")
+  var acc = xs.at(0)
+  for (j in 1u64 until xs.size()) {
+    var part = xs.at(j)
+    val b = part.utf8
+    var k = 0u64
+    while (k < b.len && isDigit(b[k].toU32())) { k += 1 }
+    if ((acc.len == 0 || acc.endsWith(" ") || acc.endsWith("(")) && k > 0 && k+1 < b.len && b[k] == 58 && isDigit(b[k+1].toU32())) {
+      part = "${fileLine(segs,part.slice(0,k)!!)}${part.slice(k,part.len)!!}"
+    }
+    acc = "${acc}at $part"
+  }
+  acc
+}
+partial fun relocate(src: &String, e: &String): String {
+  if (!isCombined(src)) { return e.share() }
+  val ss = segments(src)
+  val xs = diagSplit(e)
+  var out = Buf<String>()
+  for (i in 0u64 until xs.len) {
+    val ps = xs[i].split(":")
+    if (ps.size() >= 2 && natOf(ps.at(0)) != null && natOf(ps.at(1)) != null) {
+      val l = ps.at(0)
+      val rest = xs[i].slice(l.len+1,xs[i].len)!!
+      out.push("${fileLine(ss.segs,l)}:${relocateText(ss.segs,rest)}")
+    } else { out.push(relocateText(ss.segs,xs[i])) }
+  }
+  diagJoin(out)
+}
+enum Vis { Pub, Internal, Priv }
+fun Vis.word(this): String = when (this) { Vis.Pub -> "public"; Vis.Internal -> "internal"; Vis.Priv -> "private" }
+data GDecl(val name: String, val gname: String, val pkg: String, val mod: String, val file: U64,
+  val vis: Vis, val transparent: Bool, val pos: Pos)
+data PFile(val seg: Seg, val idx: U64, val hdr: Header, val decls: Buf<U64>, val mods: Buf<LocatedModifier>)
+data Options(val wholePackage: Bool = false, val depLaws: Bool = false)
+data Resolved(val prog: Program, val owner: Buf<StringPair>, val transparent: Buf<String>, val segs: Buf<Seg>,
+  val rootPkg: String, val lawText: Buf<StringPair>, val toks: Buf<Token>, val reexported: Buf<StringPair>,
+  val publicKeys: Buf<StringPair>, val arena: SyntaxArena)
+data ParsedFiles(val files: Buf<PFile>, val toks: Buf<Token>, val arena: SyntaxArena)
+
+partial fun lexFile(s: &Seg): Result<Buf<Token>,String> {
+  val r = tokenize(s.text)
+  var out = Buf<Token>()
+  when (r) {
+    is Err -> {
+      val l = r.error.split(":").at(0)
+      val n = natOf(l) ?: return Err(r.error.share())
+      return Err("${n+s.start-1}${r.error.slice(l.len,r.error.len)!!}")
+    }
+    is Ok -> { for (i in 0u64 until r.value.len) { out.push(shiftTok(s.start-1,r.value[i])) } }
+  }
+  Ok(out)
+}
+partial fun parseFile(s: &Seg, i: U64, all: &mut ParsedFiles): Result<Pos,String> {
+  val toks = lexFile(s)?
+  val h = splitHeader(toks)?
+  val body = stripModifiers(h.rest)?
+  var state = parser(body.toks.share(),all.arena.share())
+  all.arena = syntaxArena()
+  val r = state.program(false)?
+  val pk = s.pkg.share()
+  val packageName = h.header.pkg.share()
+  if (packageName != null) {
+    val n = packageName.name.share()
+    if (pk.len == 0) { return Err(packageName.pos.errorAt("`package $n` needs a clever.toml with `name = \"$n\"` in this file's directory")) }
+    if (n != pkgBase(pk)) { return Err(packageName.pos.errorAt("this file is in package `$pk` (its directory's clever.toml), not `$n`")) }
+  } else if (pk.len != 0) { return Err(Pos(s.start,1).errorAt("every file of package `$pk` starts with `package $pk`")) }
+  for (j in 0u64 until body.mods.len) {
+    val m = body.mods[j]
+    var found = false
+    for (k in 0u64 until r.program.decls.len) {
+      if (r.arena.decls[r.program.decls[k]].pos() == m.pos) { found = true; break }
+    }
+    if (!found) { return Err(m.pos.errorAt("`${m.modifier.text()}` applies to a top-level declaration")) }
+  }
+  all.files.push(PFile(s.share(),i,h.header.share(),r.program.decls.share(),body.mods.share()))
+  all.arena = r.arena.share()
+  for (k in 0u64 until toks.len-1) { all.toks.push(toks[k].share()) }
+  Ok(toks[toks.len-1].pos)
+}
+partial fun parseFilesToks(segs: &Buf<Seg>): Result<ParsedFiles,String> {
+  var all = ParsedFiles(Buf<PFile>(),Buf<Token>(),syntaxArena())
+  var last = Pos(1,1)
+  for (i in 0u64 until segs.len) { last = parseFile(segs[i],i,all)? }
+  all.toks.push(Token(Tok.Eof,last,last))
+  Ok(all)
+}
+partial fun parseFiles(segs: &Buf<Seg>): Result<ParsedFiles,String> = parseFilesToks(segs)
+partial fun stem(path: &String): String {
+  val a = path.split("/")
+  val b = a.at(a.size()-1)
+  if (b.endsWith(".clvr")) { return b.slice(0,b.len-5)!! }
+  if (b.endsWith(".clv")) { return b.slice(0,b.len-4)!! }
+  b
+}
+fun keyDecl(d: &Decl): Bool = d !is Decl.Impl && d !is Decl.Limits && d !is Decl.Budget && d !is Decl.Sandbox && d !is Decl.Consensus
+partial fun namedDecl(d: &Decl): Bool = keyDecl(d) && !(d is Decl.Func && d.d.name.contains("\$"))
+fun isExternDecl(d: &Decl): Bool = d is Decl.Func && d.d.isExtern
+fun isExportDecl(d: &Decl): Bool = d is Decl.Func && d.d.isExport
+partial fun PFile.hasMod(&this, p: Pos, m: Modifier): Bool {
+  for (i in 0u64 until this.mods.len) { if (this.mods[i].pos == p && this.mods[i].modifier == m) { return true } }
+  false
+}
+fun isRoot(opts: Options, root: &String, f: &PFile): Bool = f.seg.isEntry || (opts.wholePackage && f.seg.pkg == root)
+partial fun pkgPart(pkg: &String): String = pkg.replace(".","/")
+fun modPart(mod: &String): String = if (mod.len == 0) "" else "/$mod::"
+partial fun gnameOf(opts: Options, root: &String, f: &PFile, d: &Decl, vis: Vis): String {
+  val n = d.name()
+  if (isExternDecl(d) || (f.seg.pkg == "std" && vis != Vis.Priv) || (f.seg.isEntry && !opts.wholePackage) ||
+    (opts.wholePackage && f.seg.pkg == root && vis != Vis.Priv && (f.seg.mod.len == 0 || isExportDecl(d)))) { return n }
+  val priv = if (vis == Vis.Priv) "${stem(f.seg.path)}::" else ""
+  "${pkgPart(f.seg.pkg)}::${modPart(f.seg.mod)}$priv$n"
+}
+partial fun scopeName(pkg: &String, mod: &String): String {
+  val m = mod.replace("/",".")
+  if (m.len == 0) pkg.share() else "$pkg.$m"
+}
+
+data Scope(val pkg: String, val mod: String)
+fun scopeOf(s: &Seg): Scope = Scope(s.pkg.share(),s.mod.share())
+fun Scope.same(&this, other: &Scope): Bool = this.pkg == other.pkg && this.mod == other.mod
+partial fun Scope.name(&this): String = scopeName(this.pkg,this.mod)
+partial fun Scope.what(&this): String = if (this.mod.len == 0) "package `${this.pkg}`" else "module `${this.name()}`"
+partial fun hasScope(xs: &Buf<Scope>, x: &Scope): Bool {
+  for (i in 0u64 until xs.len) { if (xs[i].same(x)) { return true } }
+  false
+}
+data ReExp(val scope: Scope, val target: Scope, val names: Buf<Located>?, val aliases: Buf<StringPair>)
+partial fun ReExp.sourceOf(&this, n: &String): String? {
+  val ns = this.names.share()
+  var renamed = false
+  for (i in 0u64 until this.aliases.len) {
+    if (ns.share() != null && this.aliases[i].second == n) { return this.aliases[i].first.share() }
+    if (this.aliases[i].first == n) { renamed = true }
+  }
+  if (renamed) { return null }
+  if (ns == null) { return n.share() }
+  if (hasParam(ns,n)) { return n.share() }
+  null
+}
+data Binding(val name: String, val index: U64)
+data Tables(val files: Buf<PFile>, val decls: Buf<GDecl>, val explicit: Buf<Buf<Binding>>, val wild: Buf<Buf<Scope>>,
+  val byName: NameIndex, val rootNames: NameIndex, val reexps: Buf<ReExp>)
+partial fun indexName(index: &mut Map<String,Buf<U64>>, n: &String, i: U64) {
+  var xs = index.get(n) ?: Buf<U64>()
+  xs.push(i)
+  index.set(n.share(),xs)
+}
+partial fun Tables.named(&this, n: &String): Buf<U64> = this.byName.get(n)
+partial fun addUnique(xs: &mut Buf<U64>, i: U64): Bool {
+  for (j in 0u64 until xs.len) { if (xs[j] == i) { return false } }
+  xs.push(i)
+  true
+}
+partial fun Tables.exported(&this, p: Pos, scope: &Scope, n: &String, allowInt: Bool, seen: &Buf<Scope>): Result<U64?,String> {
+  if (hasScope(seen,scope)) { return Ok(null) }
+  val idx = this.named(n)
+  for (j in 0u64 until idx.len) {
+    val d = this.decls[idx[j]].share()
+    if (d.pkg == scope.pkg && d.mod == scope.mod && (d.vis == Vis.Pub || (allowInt && d.vis == Vis.Internal))) { return Ok(idx[j]) }
+  }
+  var path = seen.share()
+  path.push(scope.share())
+  for (pass in 0u64 until 2u64) {
+    var hits = Buf<U64>()
+    var names = Buf<String>()
+    for (k in 0u64 until this.reexps.len) {
+      val r = this.reexps[k].share()
+      if (r.scope.same(scope) && (r.names.share() == null) == (pass == 1)) {
+        val src = if (pass == 1) Some(n.share()) else r.sourceOf(n)
+        if (src != null) {
+          val hit = this.exported(p,r.target,src,false,path)?
+          if (hit != null && addUnique(hits,hit)) { names.push(r.target.name()) }
+        }
+      }
+    }
+    if (hits.len == 1) { return Ok(hits[0]) }
+    if (hits.len > 1) {
+      if (pass == 0) {
+        return Err(p.errorAt("`$n` is re-exported by `${scope.name()}` by name from both `${names[0]}` and `${names[1]}`, two different declarations; keep one `public import ..{$n}`"))
+      }
+      val from = strJoin(names,"` and `")
+      return Err(p.errorAt("`$n` is re-exported by `${scope.name()}` from `$from`, two different declarations; re-export the one meant by name (`public import ${names[0]}.{$n}`)"))
+    }
+  }
+  Ok(null)
+}
+partial fun Tables.reexports(&this, r: &ReExp, path: &Buf<Scope>): Result<Buf<U64>,String> {
+  val ns = r.names.share()
+  if (ns == null) { return this.exportsOf(r.target,path) }
+  var xs = Buf<U64>()
+  for (j in 0u64 until ns.len) {
+    val x = ns[j].share(); val i = this.exported(x.pos,r.target,x.name,false,path)?
+    if (i != null) { xs.push(i) }
+  }
+  Ok(xs)
+}
+partial fun Tables.exportsOf(&this, scope: &Scope, seen: &Buf<Scope>): Result<Buf<U64>,String> {
+  var out = Buf<U64>()
+  if (hasScope(seen,scope)) { return Ok(out) }
+  var path = seen.share()
+  path.push(scope.share())
+  for (i in 0u64 until this.decls.len) {
+    val d = this.decls[i].share()
+    if (d.pkg == scope.pkg && d.mod == scope.mod && d.vis == Vis.Pub) { out.push(i) }
+  }
+  for (j in 0u64 until this.reexps.len) {
+    if (this.reexps[j].scope.same(scope)) {
+      val xs = this.reexports(this.reexps[j],path)?
+      for (k in 0u64 until xs.len) { addUnique(out,xs[k]) }
+    }
+  }
+  Ok(out)
+}
+partial fun Tables.crossReexports(&this): Result<Buf<StringPair>,String> {
+  var out = Buf<StringPair>()
+  for (j in 0u64 until this.reexps.len) {
+    val r = this.reexps[j].share()
+    if (r.scope.pkg != r.target.pkg) {
+      var seen = Buf<Scope>()
+      seen.push(r.scope.share())
+      val idx = this.reexports(r,seen)?
+      for (k in 0u64 until idx.len) {
+        val d = this.decls[idx[k]].share()
+        var found = false
+        for (l in 0u64 until out.len) {
+          if (out[l].first == r.scope.pkg && out[l].second == d.gname) { found = true }
+        }
+        if (!found && d.pkg != r.scope.pkg) { out.push(StringPair(r.scope.pkg.share(),d.gname.share())) }
+      }
+    }
+  }
+  Ok(out)
+}
+partial fun Tables.hidden(&this, d: &GDecl): String {
+  val loc = if (d.vis == Vis.Priv) this.files[d.file].seg.path.share() else "package `${d.pkg}`"
+  "`${d.name}` is ${d.vis.word()} to $loc"
+}
+data Lookup(val index: U64?, val hidden: String?)
+partial fun Tables.lookup(&this, fi: U64, p: Pos, n: &String, deferHidden: Bool): Result<Lookup,String> {
+  val s = this.files[fi].seg.share()
+  val cands = this.named(n)
+  var priv = ""
+  var other: U64? = null
+  var hidden = ""
+  var module = ""
+  for (j in 0u64 until cands.len) {
+    val d = this.decls[cands[j]].share()
+    if (d.file == fi) { return Ok(Lookup(cands[j],null)) }
+    if (d.pkg == s.pkg && d.mod == s.mod) {
+      if (d.vis != Vis.Priv && other == null) { other = cands[j] }
+      else if (priv.len == 0) { priv = this.hidden(d) }
+    }
+    if (hidden.len == 0 && d.vis != Vis.Pub && hasScope(this.wild[fi],Scope(d.pkg.share(),d.mod.share()))) { hidden = this.hidden(d) }
+    if (module.len == 0 && s.pkg.len != 0 && d.pkg == s.pkg && d.mod != s.mod && d.vis != Vis.Priv) {
+      val m = scopeName(d.pkg,d.mod)
+      module = "`$n` is declared in module `$m`: import it (`import $m.$n`)"
+    }
+  }
+  if (other != null) { return Ok(Lookup(other,null)) }
+  for (j in 0u64 until this.explicit[fi].len) {
+    if (this.explicit[fi][j].name == n) { return Ok(Lookup(this.explicit[fi][j].index,null)) }
+  }
+  var hits = Buf<U64>()
+  var names = Buf<String>()
+  for (j in 0u64 until this.wild[fi].len) {
+    val w = this.wild[fi][j].share()
+    val same = w.pkg == s.pkg; val hit = this.exported(p,w,n,same,Buf<Scope>())?
+    if (hit != null && addUnique(hits,hit)) { names.push(w.name()) }
+  }
+  if (hits.len > 1) {
+    val ns = strJoin(names,", ")
+    return Err(p.errorAt("`$n` is visible from two wildcard imports ($ns); import it by name (`import ${names[0]}.$n`)"))
+  }
+  if (hits.len == 1) { return Ok(Lookup(hits[0],null)) }
+  val msg = if (priv.len > 0) priv else if (hidden.len > 0) hidden else module
+  if (msg.len == 0) { return Ok(Lookup(null,null)) }
+  if (deferHidden) { return Ok(Lookup(null,msg)) }
+  Err(p.errorAt(msg))
+}
+
+partial fun Tables.addGlobal(&mut this, opts: Options, arena: &SyntaxArena, f: &PFile, d: &Decl,
+    exports: &mut Buf<Binding>): Result<Bool,String> {
+  val root = this.files[0].seg.pkg.share()
+  val s = scopeOf(f.seg)
+  val n = d.name()
+  val p = d.pos()
+  if (isExportDecl(d) && s.pkg == root) {
+    for (i in 0u64 until exports.len) {
+      if (exports[i].name == n) {
+        val g = this.files[exports[i].index].seg.share()
+        if (g.mod != s.mod) {
+          return Err(p.errorAt("`export fun $n` is also exported by ${g.path} (module `${scopeName(root,g.mod)}`); an exported name is a symbol of the program, one per package (rename one)"))
+        }
+        break
+      }
+    }
+    exports.push(Binding(n.share(),f.idx))
+    if (s.mod.len != 0) {
+      for (j in 0u64 until this.files.len) {
+        val g = this.files[j].share()
+        if (g.seg.pkg == root && g.seg.mod.len == 0) {
+          for (k in 0u64 until g.decls.len) {
+            val x = arena.decls[g.decls[k]].share()
+            if (namedDecl(x) && x.name() == n && !g.hasMod(x.pos(),Modifier.Priv)) {
+              return Err(p.errorAt("`export fun $n` of module `${s.name()}` has the name of `$n` in the root module (${g.seg.path}); an exported name is a symbol of the program, and the root module's names keep theirs (rename one, or make the root one `private`)"))
+            }
+          }
+        }
+      }
+    }
+  }
+  val vis = if (f.hasMod(p,Modifier.Priv)) Vis.Priv else if (f.hasMod(p,Modifier.Internal)) Vis.Internal else Vis.Pub
+  val tr = f.hasMod(p,Modifier.Transparent)
+  if (!namedDecl(d)) {
+    if (vis != Vis.Pub || tr) { return Err(p.errorAt("visibility modifiers apply to named declarations (not to `impl`, extension functions or operators)")) }
+    return Ok(true)
+  }
+  if (tr) {
+    if (d !is Decl.Func) { return Err(p.errorAt("`transparent` applies to functions (`transparent fun`)")) }
+    if (d.d.isExtern) { return Err(p.errorAt("`transparent` applies to functions with a body")) }
+  }
+  if (vis != Vis.Priv) {
+    val ids = this.named(n)
+    for (j in 0u64 until ids.len) {
+      val o = this.decls[ids[j]].share()
+      if (o.pkg == s.pkg && o.mod == s.mod && o.vis != Vis.Priv && o.file != f.idx) {
+        return Err(p.errorAt("`$n` is also declared in ${this.files[o.file].seg.path} (${s.what()}); a public or internal name is declared once per module (make one `private`)"))
+      }
+    }
+  }
+  val i = this.decls.len
+  this.byName.insert(n,i)
+  val gn = gnameOf(opts,root,f,d,vis)
+  this.decls.push(GDecl(n,gn,s.pkg.share(),s.mod.share(),f.idx,vis,tr,p))
+  Ok(true)
+}
+partial fun moduleExists(files: &Buf<PFile>, pkg: &String, mod: &String): Bool {
+  for (i in 0u64 until files.len) {
+    if (files[i].seg.pkg == pkg && files[i].seg.mod == mod) { return true }
+  }
+  false
+}
+partial fun Tables.targetOf(&this, f: &PFile, im: &Import): Result<Scope,String> {
+  val own = f.seg.pkg.share()
+  var found = Buf<Scope>()
+  var missing = ""
+  val p = im.pos
+  var q = ""
+  for (k in 0u64 until im.path.len) {
+    q = if (k == 0) im.path[k].share() else "$q.${im.path[k]}"
+    val tp = if (own.len > 0 && (q == own || q == pkgBase(own) || q == "self")) Some(own.share()) else depTarget(f.seg.deps,q)
+    if (tp != null) {
+      var parts = Buf<String>()
+      for (j in k+1 until im.path.len) { parts.push(im.path[j].share()) }
+      val rest = strJoin(parts,"/")
+      if (rest.len == 0 || moduleExists(this.files,tp,rest)) { found.push(Scope(tp.share(),rest)) }
+      else {
+        val m = rest.replace("/",".")
+        missing = "package `${pkgBase(tp)}` has no module `$m` (a directory src/$rest with .clvr files)"
+      }
+    }
+  }
+  if (im.path.len > 0 && im.path[0] == "self" && own.len == 0) {
+    return Err(p.errorAt("`import self..` names a module of this file's package; this file is in none"))
+  }
+  if (found.len == 0) {
+    if (missing.len > 0) { return Err(p.errorAt(missing)) }
+    val name = depTarget(f.seg.deps,q) ?: q.share()
+    var hint = ""
+    for (i in 0u64 until this.files.len) {
+      val k = this.files[i].seg.pkg.share()
+      if (k == name) { hint = "; add it to [deps] in the clever.toml of package `$own`"; break }
+      if (hint.len == 0 && k.startsWith("$name.")) { hint = " (did you mean `import $k.*`?)" }
+    }
+    val what = if (own.len == 0) "this program" else "package `$own`"
+    return Err(p.errorAt("`$name` is not a dependency of $what$hint"))
+  }
+  if (found.len > 1) {
+    var choices = Buf<String>()
+    for (i in 0u64 until found.len) {
+      val tp = found[i].pkg.share()
+      val m = found[i].mod.replace("/",".")
+      choices.push(if (m.len == 0) "package `$tp`" else "module `$m` of package `$tp`")
+    }
+    val msg = strJoin(choices," or ")
+    return Err(p.errorAt("`import $q` could name $msg; rename one of them"))
+  }
+  if (found[0].pkg == own && found[0].mod == f.seg.mod) {
+    val what = if (f.seg.mod.len == 0) "package" else "module"
+    return Err(p.errorAt("`$q` is this file's own $what: its declarations need no import"))
+  }
+  if (im.pub && own.len == 0) { return Err(p.errorAt("`public import` re-exports from a module of a package; this file is in none")) }
+  Ok(found[0].share())
+}
+partial fun Tables.bindImport(&this, f: &PFile, im: &Import, s: &Scope, ex: &mut Buf<Binding>, wl: &mut Buf<Scope>): Result<Bool,String> {
+  val ns = im.names.share()
+  if (ns == null) {
+    if (!hasScope(wl,s)) { wl.push(s.share()) }
+    return Ok(true)
+  }
+  val own = scopeOf(f.seg)
+  val same = s.pkg == own.pkg
+  for (i in 0u64 until ns.len) {
+    val item = ns[i].share(); val p = item.pos
+    val n = item.name.share()
+    val a = im.localName(n)
+    val id = this.exported(p,s,n,same,Buf<Scope>())?
+    if (id == null) {
+      val candidates = this.named(n)
+      for (k in 0u64 until candidates.len) {
+        val d = this.decls[candidates[k]].share()
+        if (d.pkg == s.pkg && d.mod == s.mod) { return Err(p.errorAt(this.hidden(d))) }
+      }
+      val sub = if (s.mod.len == 0) n.share() else "${s.mod}/$n"
+      if (moduleExists(this.files,s.pkg,sub)) {
+        val sn = scopeName(s.pkg,sub)
+        return Err(p.errorAt("`$n` is a module of ${s.what()}, not a declaration: import its names (`import $sn.{..}` or `import $sn.*`)"))
+      }
+      return Err(p.errorAt("${s.what()} has no declaration `$n`"))
+    }
+    for (j in 0u64 until ex.len) {
+      if (ex[j].name == a && ex[j].index != id) {
+        val d = this.decls[ex[j].index].share()
+        val hint = if (a == n) "; rename one (`import ${s.name()}.{$n as ..}`)" else ""
+        return Err(p.errorAt("`$a` is imported twice, from `${scopeName(d.pkg,d.mod)}` and `${s.name()}`$hint"))
+      }
+    }
+    val ids = this.named(a)
+    for (j in 0u64 until ids.len) {
+      val d = this.decls[ids[j]].share()
+      if (d.pkg == own.pkg && d.mod == own.mod && (d.vis != Vis.Priv || d.file == f.idx)) {
+        return Err(p.errorAt("`$a` is imported from `${s.name()}` and also declared in ${own.what()}"))
+      }
+    }
+    if (im.pub && this.exported(p,s,n,false,Buf<Scope>())? == null) {
+      return Err(p.errorAt("`$n` is internal to package `${s.pkg}`: only public declarations are re-exported"))
+    }
+    ex.push(Binding(a,id))
+  }
+  Ok(true)
+}
+partial fun tables(opts: Options, files: &Buf<PFile>, arena: &SyntaxArena): Result<Tables,String> {
+  var t = Tables(files.share(),Buf<GDecl>(),Buf<Buf<Binding>>(),Buf<Buf<Scope>>(),nameIndex(arena.decls.len),nameIndex(arena.decls.len),Buf<ReExp>())
+  var exports = Buf<Binding>()
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    for (j in 0u64 until f.decls.len) {
+      val d = arena.decls[f.decls[j]].share()
+      t.addGlobal(opts,arena,f,d,exports)?
+    }
+  }
+  var targets = Buf<Buf<Scope>>()
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    var ts = Buf<Scope>()
+    for (j in 0u64 until f.hdr.imports.len) {
+      val im = f.hdr.imports[j].share()
+      val target = t.targetOf(f,im)?
+      if (im.pub) { t.reexps.push(ReExp(scopeOf(f.seg),target.share(),im.names.share(),im.aliases.share())) }
+      ts.push(target)
+    }
+    targets.push(ts)
+  }
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    var ex = Buf<Binding>()
+    var wl = Buf<Scope>()
+    for (j in 0u64 until f.hdr.imports.len) {
+      val im = f.hdr.imports[j].share()
+      t.bindImport(f,im,targets[i][j],ex,wl)?
+    }
+    t.explicit.push(ex)
+    t.wild.push(wl)
+  }
+  var roots = nameIndex(t.decls.len)
+  for (i in 0u64 until t.decls.len) {
+    if (t.decls[i].pkg == files[0].seg.pkg) { roots.insert(t.decls[i].name,i) }
+  }
+  t.rootNames = roots
+  Ok(t)
+}
+partial fun modDepth(m: &String): U64 = if (m.len == 0) 0u64 else m.split("/").size()
+partial fun beforeScope(a: &Scope, b: &Scope): Bool {
+  if (a.pkg != b.pkg) { return a.pkg < b.pkg }
+  val x = modDepth(a.mod)
+  val y = modDepth(b.mod)
+  x < y || (x == y && a.mod <= b.mod)
+}
+partial fun Tables.publicKeys(&this): Result<Buf<StringPair>,String> {
+  var mods = Buf<Scope>()
+  for (i in 0u64 until this.files.len) {
+    val s = scopeOf(this.files[i].seg)
+    if (!hasScope(mods,s) && s.pkg != "std") {
+      var j = mods.len
+      mods.push(s.share())
+      while (j > 0 && beforeScope(s,mods[j-1])) {
+        val prev = mods[j-1].share()
+        mods[j] = prev
+        j -= 1
+      }
+      mods[j] = s
+    }
+  }
+  var taken = Set<String>()
+  for (i in 0u64 until this.decls.len) { taken.add(this.decls[i].gname.share()) }
+  var keyed = Set<U64>()
+  var out = Buf<StringPair>()
+  for (i in 0u64 until mods.len) {
+    val s = mods[i].share()
+    val xs = this.exportsOf(s,Buf<Scope>())?
+    for (j in 0u64 until xs.len) {
+      val id = xs[j]
+      val d = this.decls[id].share()
+      if (d.pkg == s.pkg && d.vis == Vis.Pub && !keyed.contains(id) && modDepth(s.mod) < modDepth(d.mod)) {
+        val key = "${pkgPart(s.pkg)}::${modPart(s.mod)}${d.name}"
+        if (!taken.contains(key)) {
+          taken.add(key.share())
+          keyed.add(id)
+          out.push(StringPair(d.gname.share(),key))
+        }
+      }
+    }
+  }
+  Ok(out)
+}
+
+data Env(val t: Tables, val file: U64, val locals: Buf<String>, val inThis: Bool)
+data RState(val refs: Buf<String>, val hiddenErrs: Buf<LocatedPair>, val aliasSrc: Buf<LocatedPair>,
+  val arena: SyntaxArena)
+partial fun Env.bind(&this, ns: &Buf<String>): Env {
+  var env = this.share()
+  for (i in 0u64 until ns.len) { env.locals.push(ns[i].share()) }
+  env
+}
+partial fun Env.bindTypes(&this, ps: &Buf<Located>, receiver: Bool): Env {
+  var env = this.share()
+  if (receiver) { env.locals.push("This") }
+  for (i in 0u64 until ps.len) { env.locals.push(ps[i].name.share()) }
+  env
+}
+partial fun Env.bindParams(&this, ps: &Buf<Param>): Env {
+  var env = this.share()
+  for (i in 0u64 until ps.len) { env.locals.push(ps[i].name.share()) }
+  env
+}
+partial fun RState.rename(&mut this, env: &Env, p: Pos, n: &String, value: Bool, call: Bool): Result<String,String> {
+  if (strMember(env.locals,n)) { return Ok(n.share()) }
+  val defer = value && env.inThis
+  val hit = env.t.lookup(env.file,p,n,defer)?
+  val id = hit.index
+  if (id != null) {
+    val d = env.t.decls[id].share()
+    this.refs.push(d.gname.share())
+    if (defer && d.name != n) { this.aliasSrc.push(LocatedPair(p,d.gname.share(),n.share())) }
+    return Ok(d.gname.share())
+  }
+  val msg = hit.hidden.share()
+  if (msg != null) { this.hiddenErrs.push(LocatedPair(p,n.share(),msg.share())) }
+  if (defer && call) { this.refs.push("\$$n") }
+  Ok(n.share())
+}
+partial fun RState.name(&mut this, e: &Env, p: Pos, n: &String): Result<String,String> = this.rename(e,p,n,false,false)
+partial fun RState.dotted(&mut this, e: &Env, p: Pos, n: &String): Result<String,String> {
+  val dot = n.find(".")
+  if (dot == null) { return this.name(e,p,n) }
+  val head = this.name(e,p,n.slice(0,dot)!!)?
+  Ok("$head${n.slice(dot,n.len)!!}")
+}
+partial fun RState.arrayLen(&mut this, e: &Env, l: &ArrayLen): Result<ArrayLen,String> {
+  if (l is ArrayLen.Name) { return Ok(ArrayLen.Name(l.pos,this.dotted(e,l.pos,l.n)?)) }
+  Ok(l.share())
+}
+partial fun RState.types(&mut this, e: &Env, xs: &Buf<U64>): Result<Buf<U64>,String> {
+  var out = Buf<U64>()
+  for (i in 0u64 until xs.len) { out.push(this.ty(e,xs[i])?) }
+  Ok(out)
+}
+partial fun RState.tyOpt(&mut this, e: &Env, id: U64?): Result<U64?,String> {
+  if (id == null) { return Ok(null) }
+  Ok(this.ty(e,id)?)
+}
+partial fun RState.ty(&mut this, e: &Env, id: U64): Result<U64,String> {
+  val t = this.arena.types[id].share()
+  val p = t.pos()
+  val node = when (t) {
+    is TypeExpr.Named -> TypeExpr.Named(p,this.dotted(e,p,t.name)?)
+    is TypeExpr.Array -> TypeExpr.Array(p,this.ty(e,t.elem)?,this.arrayLen(e,t.len)?)
+    is TypeExpr.App -> TypeExpr.App(p,this.dotted(e,p,t.name)?,this.types(e,t.args)?)
+    is TypeExpr.IntArg -> { return Ok(id) }
+    is TypeExpr.Tuple -> TypeExpr.Tuple(p,this.types(e,t.elems)?)
+    is TypeExpr.Optional -> TypeExpr.Optional(p,this.ty(e,t.inner)?)
+    is TypeExpr.Fn -> {
+      var ps = Buf<FnParam>()
+      for (i in 0u64 until t.params.len) { ps.push(FnParam(t.params[i].mode,this.ty(e,t.params[i].ty)?)) }
+      TypeExpr.Fn(p,ps,this.ty(e,t.ret)?,t.once,t.hasRecv)
+    }
+  }
+  Ok(this.arena.addTypeExpr(node))
+}
+partial fun RState.exprOpt(&mut this, e: &Env, id: U64?): Result<U64?,String> {
+  if (id == null) { return Ok(null) }
+  Ok(this.expr(e,id)?)
+}
+partial fun RState.exprs(&mut this, e: &Env, xs: &Buf<U64>): Result<Buf<U64>,String> {
+  var out = Buf<U64>()
+  for (i in 0u64 until xs.len) { out.push(this.expr(e,xs[i])?) }
+  Ok(out)
+}
+partial fun RState.args(&mut this, e: &Env, xs: &Buf<Arg>): Result<Buf<Arg>,String> {
+  var out = Buf<Arg>()
+  for (i in 0u64 until xs.len) {
+    var a = xs[i].share()
+    var inner = e.share()
+    if (this.arena.exprs[a.value].share() is Expr.Block) { inner.inThis = true }
+    val v = this.expr(inner,a.value)?
+    a.value = v
+    out.push(a)
+  }
+  Ok(out)
+}
+partial fun RState.chunks(&mut this, e: &Env, xs: &Buf<ChunkSrc>): Result<Buf<ChunkSrc>,String> {
+  var out = Buf<ChunkSrc>()
+  for (i in 0u64 until xs.len) {
+    val s = xs[i].share()
+    out.push(ChunkSrc(s.pos,s.name.share(),this.expr(e,s.src)?,this.expr(e,s.size)?,s.exact,s.elems))
+  }
+  Ok(out)
+}
+partial fun Env.bindChunks(&this, idx: &String, xs: &Buf<ChunkSrc>): Env {
+  var inner = this.share()
+  inner.locals.push(idx.share())
+  for (i in 0u64 until xs.len) { inner.locals.push(xs[i].name.share()) }
+  inner
+}
+partial fun RState.pat(&mut this, e: &Env, a: &WhenPat): Result<WhenPat,String> {
+  when (a) {
+    is WhenPat.Name -> Ok(WhenPat.Name(a.pos,this.dotted(e,a.pos,a.qual)?))
+    is WhenPat.IsV -> Ok(WhenPat.IsV(a.pos,this.dotted(e,a.pos,a.qual)?))
+    is WhenPat.Lit -> Ok(WhenPat.Lit(this.expr(e,a.e)?))
+  }
+}
+partial fun RState.expr(&mut this, e: &Env, id: U64): Result<U64,String> {
+  val x = this.arena.exprs[id].share()
+  val p = x.pos()
+  val node = when (x) {
+    is Expr.StrLit -> Expr.StrLit(p,x.texts.share(),this.exprs(e,x.exprs)?)
+    is Expr.Ident -> Expr.Ident(p,this.rename(e,p,x.name,true,false)?)
+    is Expr.Unary -> Expr.Unary(p,x.op,this.expr(e,x.arg)?)
+    is Expr.Binary -> Expr.Binary(p,x.op,this.expr(e,x.lhs)?,this.expr(e,x.rhs)?)
+    is Expr.Call -> {
+      val args = this.args(e,x.args)?
+      Expr.Call(p,this.rename(e,p,x.callee,true,true)?,args)
+    }
+    is Expr.TyCall -> {
+      val ts = this.types(e,x.tyArgs)?
+      val args = this.args(e,x.args)?
+      Expr.TyCall(p,this.rename(e,p,x.callee,true,true)?,ts,args)
+    }
+    is Expr.MethodCall -> {
+      var m = x.method.share()
+      if (m.startsWith("records<") && m.endsWith(">")) {
+        val ty = m.slice(8,m.len-1)!!
+        val n = this.dotted(e,p,ty)?
+        m = "records<$n>"
+      } else { this.refs.push("\$$m") }
+      Expr.MethodCall(p,this.expr(e,x.recv)?,m,this.args(e,x.args)?)
+    }
+    is Expr.Field -> Expr.Field(p,this.expr(e,x.recv)?,x.name.share())
+    is Expr.Index -> Expr.Index(p,this.expr(e,x.arr)?,this.expr(e,x.idx)?)
+    is Expr.IfE -> Expr.IfE(p,this.expr(e,x.cond)?,this.expr(e,x.thenB)?,this.exprOpt(e,x.elseB)?)
+    is Expr.WhenE -> {
+      var arms = Buf<WhenArm>()
+      for (i in 0u64 until x.arms.len) {
+        val a = x.arms[i]
+        arms.push(WhenArm(a.pos,this.expr(e,a.cond)?,this.expr(e,a.body)?))
+      }
+      Expr.WhenE(p,arms,this.exprOpt(e,x.elseB)?)
+    }
+    is Expr.Block -> Expr.Block(p,this.stmts(e,x.stmts)?)
+    is Expr.ArrayLit -> Expr.ArrayLit(p,this.exprs(e,x.elems)?)
+    is Expr.ArrayRepeat -> Expr.ArrayRepeat(p,this.expr(e,x.elem)?,this.arrayLen(e,x.count)?)
+    is Expr.Tuple -> Expr.Tuple(p,this.exprs(e,x.elems)?)
+    is Expr.TupleField -> Expr.TupleField(p,this.expr(e,x.recv)?,x.index.share())
+    is Expr.VecCons -> Expr.VecCons(p,this.ty(e,x.lane)?,this.ty(e,x.lanes)?,x.method.share(),this.args(e,x.args)?)
+    is Expr.BufCons -> Expr.BufCons(p,this.ty(e,x.elem)?,x.method.share(),this.args(e,x.args)?)
+    is Expr.SafeMember -> {
+      val args = x.args.share()
+      if (args.share() != null) { this.refs.push("\$${x.name}") }
+      val recv = this.expr(e,x.recv)?
+      var asOpt: Buf<Arg>? = null
+      if (args != null) { asOpt = this.args(e,args)? }
+      Expr.SafeMember(p,recv,x.name.share(),asOpt)
+    }
+    is Expr.Elvis -> Expr.Elvis(p,this.expr(e,x.lhs)?,this.expr(e,x.rhs)?)
+    is Expr.TryE -> Expr.TryE(p,this.expr(e,x.e)?)
+    is Expr.Unwrap -> Expr.Unwrap(p,this.expr(e,x.e)?)
+    is Expr.IsE -> Expr.IsE(p,this.expr(e,x.e)?,x.negated,this.dotted(e,p,x.qual)?)
+    is Expr.WhenS -> {
+      var arms = Buf<WhenSArm>()
+      for (i in 0u64 until x.arms.len) {
+        val a = x.arms[i].share()
+        var ps = Buf<WhenPat>()
+        for (j in 0u64 until a.pats.len) { ps.push(this.pat(e,a.pats[j])?) }
+        arms.push(WhenSArm(a.pos,ps,this.expr(e,a.body)?))
+      }
+      Expr.WhenS(p,this.expr(e,x.subj)?,arms,this.exprOpt(e,x.elseB)?)
+    }
+    is Expr.ParReduce -> {
+      val srcs = this.chunks(e,x.srcs)?
+      val inner = e.bindChunks(x.idx,x.srcs)
+      Expr.ParReduce(p,x.gpu,this.exprOpt(e,x.grain)?,x.idx.share(),srcs,this.expr(inner,x.body)?)
+    }
+    is Expr.Lambda -> {
+      val ps = x.params.share()
+      var inner = e.share()
+      if (ps != null) { inner = e.bindTypes(ps,false) }
+      inner.inThis = true
+      Expr.Lambda(p,x.params.share(),this.stmts(inner,x.body)?)
+    }
+    is Expr.Arena -> Expr.Arena(p,this.expr(e,x.body)?)
+    else -> { return Ok(id) }
+  }
+  Ok(this.arena.addExpr(node))
+}
+partial fun RState.lv(&mut this, e: &Env, id: U64): Result<U64,String> {
+  val x = this.arena.lvalues[id].share()
+  val node = when (x) {
+    is LValue.Var -> LValue.Var(x.pos,this.rename(e,x.pos,x.name,true,false)?)
+    is LValue.Index -> LValue.Index(x.pos,this.lv(e,x.base)?,this.expr(e,x.idx)?)
+    is LValue.Field -> LValue.Field(x.pos,this.lv(e,x.base)?,x.name.share())
+  }
+  Ok(this.arena.addLValue(node))
+}
+partial fun Env.local(&this, n: &String): Env {
+  var inner = this.share()
+  inner.locals.push(n.share())
+  inner
+}
+partial fun RState.stmts(&mut this, env: &Env, xs: &Buf<U64>): Result<Buf<U64>,String> {
+  var out = Buf<U64>()
+  var e = env.share()
+  for (i in 0u64 until xs.len) {
+    val s = this.arena.stmts[xs[i]].share()
+    val p = s.pos()
+    val node = when (s) {
+      is Stmt.ValDecl -> Stmt.ValDecl(p,s.name.share(),this.tyOpt(e,s.ty)?,this.expr(e,s.init)?)
+      is Stmt.VarDecl -> Stmt.VarDecl(p,s.name.share(),this.tyOpt(e,s.ty)?,this.expr(e,s.init)?)
+      is Stmt.Assign -> Stmt.Assign(p,this.lv(e,s.target)?,s.op,this.expr(e,s.value)?)
+      is Stmt.ForRange -> Stmt.ForRange(p,s.variable.share(),this.tyOpt(e,s.ty)?,this.expr(e,s.lo)?,this.expr(e,s.hi)?,this.stmts(e.local(s.variable),s.body)?)
+      is Stmt.Ret -> Stmt.Ret(p,this.exprOpt(e,s.value)?)
+      is Stmt.Expr -> Stmt.Expr(p,this.expr(e,s.e)?)
+      is Stmt.ValTuple -> Stmt.ValTuple(p,s.pats.share(),this.expr(e,s.init)?)
+      is Stmt.ForChunks -> Stmt.ForChunks(p,s.par,s.idx.share(),this.chunks(e,s.srcs)?,this.stmts(e.bindChunks(s.idx,s.srcs),s.body)?)
+      is Stmt.WhileLoop -> Stmt.WhileLoop(p,this.expr(e,s.cond)?,this.exprOpt(e,s.measure)?,this.stmts(e,s.body)?)
+      is Stmt.Brk -> Stmt.Brk(p)
+      is Stmt.LanesFor -> Stmt.LanesFor(p,s.forPos,s.variable.share(),this.tyOpt(e,s.ty)?,this.expr(e,s.lo)?,this.expr(e,s.hi)?,this.stmts(e.local(s.variable),s.body)?)
+      is Stmt.ForIn -> Stmt.ForIn(p,s.vars.share(),this.expr(e,s.src)?,this.stmts(e.bind(s.vars),s.body)?)
+    }
+    if (s is Stmt.ValDecl) { e.locals.push(s.name.share()) }
+    if (s is Stmt.VarDecl) { e.locals.push(s.name.share()) }
+    if (s is Stmt.ValTuple) {
+      for (j in 0u64 until s.pats.len) {
+        val n = s.pats[j].share()
+        if (n != null) { e.locals.push(n.share()) }
+      }
+    }
+    out.push(this.arena.addStmt(node))
+  }
+  Ok(out)
+}
+
+partial fun RState.params(&mut this, env: &Env, xs: &Buf<Param>): Result<Buf<Param>,String> {
+  var out = Buf<Param>()
+  for (i in 0u64 until xs.len) {
+    var q = xs[i].share()
+    val ty = this.ty(env,q.ty)?
+    q.ty = ty
+    out.push(q)
+  }
+  Ok(out)
+}
+partial fun RState.optName(&mut this, e: &Env, x: Located?): Result<Located?,String> {
+  if (x == null) { return Ok(null) }
+  Ok(Located(x.pos,this.name(e,x.pos,x.name)?))
+}
+partial fun RState.names(&mut this, e: &Env, p: Pos, xs: &Buf<String>): Result<Buf<String>,String> {
+  var out = Buf<String>()
+  for (i in 0u64 until xs.len) { out.push(this.name(e,p,xs[i])?) }
+  Ok(out)
+}
+partial fun RState.bounds(&mut this, e: &Env, p: Pos, xs: &Buf<Bound>): Result<Buf<Bound>,String> {
+  var out = Buf<Bound>()
+  for (i in 0u64 until xs.len) {
+    out.push(Bound(xs[i].name.share(),this.names(e,p,xs[i].traits)?))
+  }
+  Ok(out)
+}
+partial fun Env.keepEnsures(&this, proof: &String): Bool {
+  val roots = this.t.rootNames.share()
+  val root = this.t.files[0].seg.pkg.share()
+  var b = stringBuilder()
+  val text = "$proof "
+  for (c in text.codepoints()) {
+    if (isIdentChar(c)) { b.addChar(c) }
+    else {
+      val w = b.build()
+      if (roots.get(w).len != 0) { return false }
+      val ids = this.t.named(w)
+      for (j in 0u64 until ids.len) {
+        val g = this.t.decls[ids[j]].share()
+        if (g.pkg != root && g.pkg != "std" && g.gname != g.name) { return false }
+      }
+      b.clear()
+    }
+  }
+  true
+}
+partial fun RState.func(&mut this, e: &Env, f: &FunDecl, name: &String, keep: Bool, checkEns: Bool): Result<FunDecl,String> {
+  val tenv = e.bindTypes(f.tparams,true)
+  var inner = tenv.bindParams(f.params)
+  inner.inThis = e.inThis || (f.params.len != 0 && f.params[0].name == "this")
+  val ens = inner.local("result").local("old")
+  var out = f.share()
+  out.name = name.share()
+  out.params = this.params(tenv,f.params)?
+  out.ret = this.tyOpt(tenv,f.ret)?
+  val b = f.body.share()
+  if (b is FunBody.Expr) { out.body = FunBody.Expr(this.expr(inner,b.e)?) }
+  if (b is FunBody.Block) { out.body = FunBody.Block(b.pos,this.stmts(inner,b.stmts)?) }
+  for (j in 0u64 until f.requires.len) { out.requires[j].expr = this.expr(inner,f.requires[j].expr)? }
+  for (j in 0u64 until f.ensures.len) {
+    out.ensures[j].claim = this.expr(ens,f.ensures[j].claim)?
+    val proof = f.ensures[j].proof.share()
+    if (!keep && !(checkEns && proof != null && e.keepEnsures(proof))) { out.ensures[j].proof = null }
+  }
+  var invEnv = inner.share()
+  if (b is FunBody.Block && f.loopInvs.len > 0) { invEnv = inner.bind(this.arena.stmtNames(b.stmts)) }
+  for (j in 0u64 until f.loopInvs.len) {
+    out.loopInvs[j].inv.claim = this.expr(invEnv,f.loopInvs[j].inv.claim)?
+    if (!keep) { out.loopInvs[j].inv.start = null; out.loopInvs[j].inv.step = null }
+  }
+  out.decreases = this.exprs(inner,f.decreases)?
+  out.models = this.optName(e,f.models.share())?
+  out.native = this.optName(e,f.native.share())?
+  out.bounds = this.bounds(e,f.pos,f.bounds)?
+  Ok(out)
+}
+partial fun RState.methods(&mut this, e: &Env, fs: &Buf<FunDecl>, keep: Bool): Result<Buf<FunDecl>,String> {
+  var out = Buf<FunDecl>()
+  for (i in 0u64 until fs.len) {
+    val name = fs[i].name.share()
+    out.push(this.func(e,fs[i],name,keep,false)?)
+  }
+  Ok(out)
+}
+partial fun RState.fields(&mut this, e: &Env, xs: &Buf<FieldDecl>, lines: LineRange?): Result<Buf<FieldDecl>,String> {
+  var out = xs.share()
+  for (i in 0u64 until xs.len) {
+    out[i].ty = this.ty(e,xs[i].ty)?
+    if (lines != null) { if (xs[i].priv) { out[i].privLines = lines } else { out[i].privLines = null } }
+  }
+  Ok(out)
+}
+partial fun Env.gname(&this, n: &String): String {
+  val ids = this.t.named(n)
+  for (i in 0u64 until ids.len) {
+    if (this.t.decls[ids[i]].file == this.file) { return this.t.decls[ids[i]].gname.share() }
+  }
+  n.share()
+}
+partial fun RState.renameDecl(&mut this, e: &Env, opts: Options, d: &Decl, nested: Bool): Result<Decl,String> {
+  val f = e.t.files[e.file].share()
+  val root = e.t.files[0].seg.pkg.share()
+  val keep = f.seg.isEntry && !opts.wholePackage
+  val support = (f.seg.pkg == root && !opts.wholePackage) || f.seg.pkg == "std"
+  val role = if (keep || opts.depLaws) ProofRole.Own else if (support) ProofRole.Support else ProofRole.Foreign
+  val derived = DerivedProofs(role,f.seg.pkg.share())
+  var gn = if (nested) d.name() else e.gname(d.name())
+  if (d is Decl.TypeAlias) { return Ok(Decl.TypeAlias(d.pos,gn,this.ty(e,d.ty)?)) }
+  if (d is Decl.Const) {
+    val c = d.d.share()
+    return Ok(Decl.Const(ConstDecl(c.pos,gn,this.ty(e,c.ty)?,this.expr(e,c.value)?)))
+  }
+  if (d is Decl.Data) {
+    val orig = d.d.share()
+    var dd = orig.share()
+    dd.name = gn
+    if (nested) { dd.fields = this.fields(e,orig.fields,null)?; return Ok(Decl.Data(dd)) }
+    val lines = LineRange(f.seg.start,f.seg.start+f.seg.text.split("\n").size())
+    dd.fields = this.fields(e,orig.fields,lines)?
+    dd.capModel = this.optName(e,orig.capModel.share())?
+    dd.capMembers = this.methods(e,orig.capMembers,keep)?
+    dd.actorMembers = Buf<FunDecl>()
+    for (i in 0u64 until orig.actorMembers.len) {
+      var m = orig.actorMembers[i].share()
+      var ps = Buf<Param>()
+      for (j in 0u64 until orig.fields.len) {
+        val fd = orig.fields[j].share()
+        ps.push(Param(fd.pos,fd.name.share(),BorrowKind.RefMut,fd.ty,null))
+      }
+      for (j in 0u64 until m.params.len) { ps.push(m.params[j].share()) }
+      m.params = ps
+      val n = m.name.share()
+      var r = this.func(e,m,n,keep,false)?
+      var rest = Buf<Param>()
+      for (j in orig.fields.len until r.params.len) { rest.push(r.params[j].share()) }
+      r.params = rest
+      dd.actorMembers.push(r)
+    }
+    dd.derivedProofs = derived
+    return Ok(Decl.Data(dd))
+  }
+  if (d is Decl.Enum) {
+    var x = d.d.share()
+    x.name = gn
+    for (j in 0u64 until x.variants.len) { x.variants[j].fields = this.fields(e,d.d.variants[j].fields,null)? }
+    if (!nested) { x.repr = this.tyOpt(e,d.d.repr)?; x.derivedProofs = derived }
+    return Ok(Decl.Enum(x))
+  }
+  if (d is Decl.Func) {
+    val fd = d.d.share()
+    val native = fd.native.share()
+    if (!nested && native != null && f.seg.pkg != "std") { return Err(native.pos.errorAt(nativeReserved())) }
+    val xs = fd.name.split("\$")
+    if (!nested && xs.size() == 2) {
+      val head = this.name(e,fd.pos,xs.at(0))?
+      gn = "$head\$${xs.at(1)}"
+    }
+    val check = !nested && !f.seg.isEntry && !opts.wholePackage && f.seg.pkg == root
+    var fn = this.func(e,fd,gn,keep,check)?
+    if (!nested) { fn.isExport = fd.isExport && isRoot(opts,root,f) }
+    return Ok(Decl.Func(fn))
+  }
+  if (d is Decl.Law) {
+    val inner = e.bindParams(d.d.params)
+    var l = d.d.share()
+    l.name = gn
+    l.params = this.params(e,d.d.params)?
+    l.claim = this.expr(inner,d.d.claim)?
+    if (!keep && (nested || !opts.depLaws)) { l.proof = null }
+    return Ok(Decl.Law(l))
+  }
+  if (nested) { return Ok(d.share()) }
+  if (d is Decl.Module) {
+    var inner = e.bindParams(d.params)
+    for (i in 0u64 until d.decls.len) { inner.locals.push(this.arena.decls[d.decls[i]].name()) }
+    val ps = this.params(e,d.params)?
+    var ds = Buf<U64>()
+    for (i in 0u64 until d.decls.len) {
+      val md = this.arena.decls[d.decls[i]].share()
+      val nd = this.renameDecl(inner,opts,md,true)?
+      ds.push(this.arena.addDecl(nd))
+    }
+    return Ok(Decl.Module(d.pos,gn,ps,ds))
+  }
+  if (d is Decl.Inst) {
+    val n = this.name(e,d.d.modulePos,d.d.module)?
+    return Ok(Decl.Inst(InstanceDecl(d.d.pos,gn,d.d.modulePos,n,this.exprs(e,d.d.args)?)))
+  }
+  if (d is Decl.Trait) {
+    var tr = d.d.share()
+    tr.name = gn
+    tr.supers = this.names(e,d.d.pos,d.d.supers)?
+    val inner = e.bindTypes(d.d.tparams,true)
+    tr.methods = this.methods(inner,d.d.methods,keep)?
+    return Ok(Decl.Trait(tr))
+  }
+  if (d is Decl.Impl) {
+    var im = d.d.share()
+    im.trait = this.name(e,d.d.pos,d.d.trait)?
+    val tenv = e.bindTypes(d.d.tparams,false)
+    im.bounds = this.bounds(e,d.d.pos,d.d.bounds)?
+    im.head = this.ty(tenv,d.d.head)?
+    im.methods = this.methods(tenv.local("This"),d.d.methods,keep)?
+    if (!keep && !opts.depLaws) { im.laws = Buf<ImplLaw>() }
+    return Ok(Decl.Impl(im))
+  }
+  Ok(d.share())
+}
+
+data Renamed(val source: U64, val id: U64, val file: U64, val refs: Buf<String>,
+  val hidden: Buf<LocatedPair>, val aliases: Buf<LocatedPair>)
+partial fun headName(t: &TypeExpr): String? {
+  if (t is TypeExpr.Named) { return t.name.share() }
+  if (t is TypeExpr.App) { return t.name.share() }
+  null
+}
+partial fun ownerPkg(t: &Tables, n: &String): String? {
+  var i = t.decls.len
+  while (i > 0) {
+    i -= 1
+    if (t.decls[i].gname == n) { return t.decls[i].pkg.share() }
+  }
+  null
+}
+partial fun whose(what: &String, n: &String, pkg: String?): String {
+  if (pkg == null) { return "$what `$n` is built in" }
+  if (pkg.len == 0) { return "$what `$n` is declared in the entry file" }
+  "$what `$n` is declared in package `${pkg.share()}`"
+}
+partial fun checkOrphans(t: &Tables, arena: &SyntaxArena, all: &Buf<Renamed>): Result<Bool,String> {
+  for (i in 0u64 until all.len) {
+    val d = arena.decls[all[i].id].share()
+    val src = arena.decls[all[i].source].share()
+    if (d is Decl.Impl && src is Decl.Impl) {
+      val seg = t.files[all[i].file].seg.share()
+      val here = seg.pkg.share()
+      val tr = ownerPkg(t,d.d.trait.split("<").at(0))
+      val h = headName(arena.types[d.d.head])
+      var hd0: String? = null
+      if (h != null) { hd0 = ownerPkg(t,h) }
+      val hd = hd0
+      val owner = (tr != null && tr == here) || (hd != null && hd == here)
+      val lang = (tr == null || tr == "std") && (hd == null || hd == "std")
+      if (!owner && !(lang && (here == "std" || here == t.files[0].seg.pkg))) {
+        val name = headName(arena.types[src.d.head]) ?: "its type"
+        val loc = if (here.len == 0) "file ${seg.path}" else "package `$here`"
+        val a = whose("trait",src.d.trait,tr.share())
+        val b = whose("type",name,hd.share())
+        val lib = if (lang) "; an impl of a built-in or `std` trait for a built-in or `std` type is written only in the program's own package" else ""
+        return Err(src.d.pos.errorAt("orphan impl: `impl ${src.d.trait} for $name` is in $loc, but $a and $b; an impl is written in the package of its trait or of its type (SPEC-v3 §3.4 rule 2)$lib"))
+      }
+    }
+  }
+  Ok(true)
+}
+data Work(val kept: Buf<Bool>, val queue: Buf<U64>, val names: NameIndex, val packages: NameIndex)
+partial fun Work.enqueue(&mut this, i: U64, pkg: &String) {
+  this.kept[i] = true
+  this.queue.push(i)
+  this.packages.insert(pkg,i)
+}
+partial fun Work.follow(&mut this, index: &Map<String,Buf<U64>>, key: &String, all: &Buf<Renamed>, a: &SyntaxArena, t: &Tables) {
+  val xs = index.get(key) ?: return
+  var j = xs.len
+  while (j > 0) {
+    j -= 1
+    val i = xs[j]
+    if (!this.kept[i] && a.decls[all[i].id].share() !is Decl.Law) { this.enqueue(i,t.files[all[i].file].seg.pkg) }
+  }
+}
+partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: Options): Buf<Bool> {
+  var globals = Set<String>()
+  for (j in 0u64 until t.decls.len) { globals.add(t.decls[j].gname.share()) }
+  var byName = Map<String,Buf<U64>>()
+  var byRecv = Map<String,Buf<U64>>()
+  var byMeth = Map<String,Buf<U64>>()
+  var impls = Buf<U64>()
+  var laws = Buf<U64>()
+  var w = Work(Buf<Bool>.zeros(all.len),Buf<U64>(),nameIndex(all.len),nameIndex(all.len))
+  val root = t.files[0].seg.pkg.share()
+  for (i in 0u64 until all.len) {
+    val d = a.decls[all[i].id].share()
+    if (keyDecl(d)) { indexName(byName,d.name(),i) }
+    if (d is Decl.Func) {
+      val parts = d.d.name.split("\$")
+      if (parts.size() == 2 && parts.at(0).len > 0) {
+        val r = parts.at(0)
+        indexName(byRecv,r,i)
+        if (!globals.contains(r)) { indexName(byMeth,"\$${parts.at(1)}",i) }
+      }
+    }
+    if (d is Decl.Impl) { impls.push(i) }
+    if (d is Decl.Law) { laws.push(i) }
+    val f = t.files[all[i].file].share()
+    if (isRoot(opts,root,f)) { w.enqueue(i,f.seg.pkg) }
+  }
+  var cursor = 0u64
+  var more = true
+  while (more) {
+    while (cursor < w.queue.len) {
+      val i = w.queue[cursor]
+      cursor += 1
+      val d = a.decls[all[i].id].share()
+      if (keyDecl(d)) { w.names.insert(d.name(),i) }
+      for (j in 0u64 until all[i].refs.len) {
+        val r = all[i].refs[j].share()
+        w.follow(byName,r,all,a,t)
+        w.follow(byRecv,r,all,a,t)
+        w.follow(byMeth,r,all,a,t)
+      }
+      if (keyDecl(d)) { w.follow(byRecv,d.name(),all,a,t) }
+    }
+    more = false
+    for (k in 0u64 until impls.len) {
+      val j = impls[k]
+      val d = a.decls[all[j].id].share()
+      if (!w.kept[j] && d is Decl.Impl) {
+        val pkg = t.files[all[j].file].seg.pkg.share()
+        val h = headName(a.types[d.d.head])
+        val want = if (h != null && globals.contains(h)) w.names.has(h) else w.packages.has(pkg)
+        if (want) { w.enqueue(j,pkg); more = true }
+      }
+    }
+    if (opts.depLaws) {
+      for (k in 0u64 until laws.len) {
+        val j = laws[k]
+        if (!w.kept[j]) {
+          for (l in 0u64 until all[j].refs.len) {
+            if (w.names.has(all[j].refs[l])) { w.enqueue(j,t.files[all[j].file].seg.pkg); more = true; break }
+          }
+        }
+      }
+    }
+  }
+  w.kept.share()
+}
+partial fun resolve(src: &String, options: Options): Result<Resolved,String> {
+  val input = segments(src)
+  val opts = Options(options.wholePackage || input.mode == "package",options.depLaws)
+  var parsed = parseFilesToks(input.segs)?
+  if (parsed.files.len == 0) { return Err("expected a combined source") }
+  val root = parsed.files[0].seg.pkg.share()
+  checkIsolation(parsed.files,parsed.arena,root)?
+  val t = tables(opts,parsed.files,parsed.arena)?
+  var st = RState(Buf<String>(),Buf<LocatedPair>(),Buf<LocatedPair>(),parsed.arena.share())
+  parsed.arena = syntaxArena()
+  var all = Buf<Renamed>()
+  for (i in 0u64 until t.files.len) {
+    val f = t.files[i].share()
+    val own = isRoot(opts,root,f)
+    val e = Env(t.share(),i,Buf<String>(),false)
+    for (j in 0u64 until f.decls.len) {
+      val id = f.decls[j]
+      val d = st.arena.decls[id].share()
+      var take = own || keyDecl(d) || d is Decl.Impl
+      if (d is Decl.Law) { take = if (own) !opts.wholePackage else opts.depLaws && !d.d.test }
+      if (take) {
+        st.refs = Buf<String>()
+        st.hiddenErrs = Buf<LocatedPair>()
+        st.aliasSrc = Buf<LocatedPair>()
+        val renamed = st.renameDecl(e,opts,d,false)?
+        val idx = st.arena.addDecl(renamed)
+        var refs = Buf<String>()
+        var seen = Set<String>()
+        for (k in 0u64 until st.refs.len) {
+          if (seen.add(st.refs[k].share())) { refs.push(st.refs[k].share()) }
+        }
+        all.push(Renamed(id,idx,i,refs,st.hiddenErrs.share(),st.aliasSrc.share()))
+      }
+    }
+  }
+  checkOrphans(t,st.arena,all)?
+  val kept = reachable(t,st.arena,all,opts)
+  var prog = newProgram(Buf<U64>())
+  var owner = Buf<StringPair>()
+  var transparent = Buf<String>()
+  var laws = Buf<StringPair>()
+  val lines = src.split("\n")
+  for (i in 0u64 until all.len) {
+    if (kept[i]) {
+      val item = all[i].share()
+      val d = st.arena.decls[item.id].share()
+      prog.decls.push(item.id)
+      if (keyDecl(d)) { owner.push(StringPair(d.name(),t.files[item.file].seg.pkg.share())) }
+      if (d is Decl.Law) {
+        val l = d.d.share()
+        val stop = if (l.proof.share() != null) l.proofPos.line else l.pos.line+1
+        var body = Buf<String>()
+        for (k in l.pos.line until stop) { body.push(if (k <= lines.size()) trimAscii(lines.at(k-1)) else "") }
+        val txt = trimAscii(trimAscii(strJoin(body," ")).split(" proof by").at(0))
+        laws.push(StringPair(l.name.share(),txt))
+      }
+      for (k in 0u64 until item.hidden.len) { prog.hiddenErrs.push(item.hidden[k].share()) }
+      for (k in 0u64 until item.aliases.len) { prog.aliasSrc.push(item.aliases[k].share()) }
+    }
+  }
+  for (i in 0u64 until t.decls.len) {
+    if (t.decls[i].transparent) { transparent.push(t.decls[i].gname.share()) }
+  }
+  Ok(Resolved(prog,owner,transparent,input.segs.share(),root,laws,parsed.toks.share(),t.crossReexports()?,t.publicKeys()?,st.arena.share()))
+}
+
+// Each bucket links to the next entry with the same hash. The index vectors
+// themselves stay in insertion order, including duplicate declarations.
+data NameIndex(val heads: Buf<U64>, val next: Buf<U64>, val keys: Buf<String>, val values: Buf<Buf<U64>>)
+partial fun nameIndex(size: U64): NameIndex =
+  NameIndex(Buf<U64>.zeros(size*2+1),Buf<U64>(),Buf<String>(),Buf<Buf<U64>>())
+partial fun nameHash(n: &String): U64 {
+  var h = 0u64
+  for (c in n.codepoints()) { h = h *% 16777619u64 +% c.toU64() }
+  h
+}
+partial fun NameIndex.findKey(&this, n: &String): U64 {
+  var i = this.heads[nameHash(n)%this.heads.len]
+  while (i > 0) {
+    if (this.keys[i-1] == n) { return i }
+    i = this.next[i-1]
+  }
+  0u64
+}
+partial fun NameIndex.has(&this, n: &String): Bool = this.findKey(n) != 0
+partial fun NameIndex.get(&this, n: &String): Buf<U64> {
+  val i = this.findKey(n)
+  if (i == 0) Buf<U64>() else this.values[i-1].share()
+}
+partial fun NameIndex.insert(&mut this, n: &String, id: U64) {
+  val i = this.findKey(n)
+  if (i != 0) { this.values[i-1].push(id); return }
+  val k = nameHash(n)%this.heads.len
+  val prev = this.heads[k]
+  this.next.push(prev)
+  this.keys.push(n.share())
+  val count = this.keys.len
+  this.heads[k] = count
+  var xs = Buf<U64>()
+  xs.push(id)
+  this.values.push(xs)
+}
+
+partial fun requesters(files: &Buf<PFile>, base: &String, v: &String): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until files.len) {
+    val f = files[i].seg.share()
+    val tp = depTarget(f.deps,base)
+    if (tp != null && tp == v && !strMember(out,f.pkg)) { out.push(f.pkg.share()) }
+  }
+  out
+}
+partial fun packageDir(files: &Buf<PFile>, f: &PFile): Buf<String> {
+  var path = splitStrings(f.seg.path,"/")
+  if (path.len > 0) { path.truncate(path.len-1) }
+  for (i in 0u64 until files.len) {
+    if (files[i].seg.pkg == f.seg.pkg && files[i].seg.mod.len != 0) {
+      path.truncate(path.len-natMin(path.len,modDepth(f.seg.mod)))
+      if (path.len > 0 && path[path.len-1] == "src") { path.truncate(path.len-1) }
+      break
+    }
+  }
+  path
+}
+partial fun relTo(root: &Buf<String>, target: &String): String {
+  if (root.len == 0 || (root[0] == "") != target.startsWith("/")) { return target.share() }
+  val ts = splitStrings(target,"/")
+  var i = 0u64
+  while (i < root.len && i < ts.len && root[i] == ts[i]) { i += 1 }
+  var ps = Buf<String>()
+  for (k in i until root.len) { ps.push("..") }
+  for (k in i until ts.len) { ps.push(ts[k].share()) }
+  if (ps.len == 0) "." else strJoin(ps,"/")
+}
+partial fun signatureRepr(a: &SyntaxArena, d: &Decl): String {
+  var b = reprBuilder()
+  if (d is Decl.Func) {
+    b.begin("[",false)
+    for (i in 0u64 until d.d.params.len) { b.sep(i); b.putParam(a,d.d.params[i],false) }
+    b.close("]")
+    val params = b.render()
+    val ret = d.d.ret ?: return "${params}none"
+    var ty = reprBuilder()
+    ty.some(false)
+    ty.putTypeExpr(a,a.types[ret],true)
+    ty.afterSome(false)
+    return "$params${ty.render()}"
+  }
+  if (d is Decl.Data) {
+    b.begin("[",false)
+    for (i in 0u64 until d.d.fields.len) { b.sep(i); b.putFieldDecl(a,d.d.fields[i],false) }
+    b.close("]")
+    return b.render()
+  }
+  ""
+}
+partial fun PFile.publicAt(&this, p: Pos): Bool = !this.hasMod(p,Modifier.Priv) && !this.hasMod(p,Modifier.Internal)
+partial fun exposedType(files: &Buf<PFile>, a: &SyntaxArena, v: &String, base: &String, root: &String): Exposure? {
+  var tys = Buf<String>()
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    if (f.seg.pkg == v) {
+      for (j in 0u64 until f.decls.len) {
+        val d = a.decls[f.decls[j]].share()
+        if ((d is Decl.Data || d is Decl.Enum) && f.publicAt(d.pos())) { tys.push(d.name()) }
+      }
+    }
+  }
+  val rs = requesters(files,base,v)
+  for (k in 0u64 until rs.len) {
+    val r = rs[k].share()
+    if (r.len == 0 || r != root) {
+      for (i in 0u64 until files.len) {
+        val f = files[i].share()
+        if (f.seg.pkg == r) {
+          for (j in 0u64 until f.decls.len) {
+            val d = a.decls[f.decls[j]].share()
+            if (f.publicAt(d.pos()) && tys.len > 0 && d.name() != "") {
+              val sig = signatureRepr(a,d)
+              for (l in 0u64 until tys.len) {
+                if (sig.contains("\"${tys[l]}\"")) { return Exposure(r,d.name(),tys[l].share()) }
+              }
+            }
+          }
+          for (j in 0u64 until f.hdr.imports.len) {
+            val im = f.hdr.imports[j].share()
+            if (im.pub && im.path.len > 0 && im.path[0] == base) {
+              val ns = im.names.share()
+              for (l in 0u64 until tys.len) {
+                if (ns == null || hasParam(ns,tys[l])) {
+                  val path = strJoin(im.path,".")
+                  return Exposure(r,"public import $path",tys[l].share())
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  null
+}
+partial fun checkIsolation(files: &Buf<PFile>, a: &SyntaxArena, root: &String): Result<Bool,String> {
+  var names = Buf<String>()
+  var first = Buf<U64>()
+  for (i in 0u64 until files.len) {
+    if (!strMember(names,files[i].seg.pkg)) { names.push(files[i].seg.pkg.share()); first.push(i) }
+  }
+  for (i in 0u64 until names.len) {
+    val base = pkgBase(names[i])
+    if (base != names[i]) {
+      var versions = Buf<U64>()
+      var exposed: Exposure? = null
+      for (j in 0u64 until names.len) {
+        if (names[j] == base || pkgBase(names[j]) == base) {
+          versions.push(first[j])
+          if (exposed.share() == null) { exposed = exposedType(files,a,names[j],base,root) }
+        }
+      }
+      val hit = exposed.share()
+      if (hit != null) {
+        var lines = Buf<String>()
+        for (k in 0u64 until versions.len) {
+          val f = files[versions[k]].share()
+          val hash = if (f.seg.hash.len == 0) "(hash)" else f.seg.hash.share()
+          val dir = strJoin(packageDir(files,f),"/")
+          val shown = if (dir.len == 0) "." else dir
+          val rs = requesters(files,base,f.seg.pkg)
+          var req = Buf<String>()
+          for (l in 0u64 until rs.len) { req.push(if (rs[l].len == 0) "`the program`" else "`${rs[l]}`") }
+          val who = if (rs.len == 0) "-" else strJoin(req,", ")
+          lines.push("  $hash at $shown, required by $who")
+        }
+        val text = strJoin(lines,"\n")
+        val f = files[versions[0]].share()
+        val path = relTo(packageDir(files,files[0]),strJoin(packageDir(files,f),"/"))
+        val key = if (base.contains(".")) "\"$base\"" else base.share()
+        return Err("dependency conflict: package `$base` is required at ${versions.len} different content hashes:\n$text\n`${hit.pkg}` exposes `$base`'s type `${hit.ty}` in its public API (`${hit.name}`), so the versions cannot be isolated.\nUnify them with an override in the root clever.toml (paths relative to it):\n[override]\n$key = { path = \"$path\", hash = \"${f.seg.hash}\" }")
+      }
+    }
+  }
+  Ok(true)
+}
+data Exposure(val pkg: String, val name: String, val ty: String)

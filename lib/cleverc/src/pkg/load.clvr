@@ -1,0 +1,609 @@
+package cleverc
+
+import self.syntax.*
+import self.base.sha256Hex
+import self.base.bytesLess
+import std.strings.*
+
+partial fun shaBytes(b: &Bytes): String = "sha256:${String(sha256Hex(b))}"
+
+data PkgInfo(val name: String, val dir: String, val manifest: Manifest, val files: Buf<String>,
+  val mods: Buf<StringPair>, val depEntries: Buf<String>, val hash: String?)
+data LoadOptions(val stdDir: String?, val store: String, val consensus: Bool, val overrides: Buf<StringPair>)
+fun loadOptions(): LoadOptions = LoadOptions(null,".clever/store",false,Buf<StringPair>())
+partial fun loadOptionsFromArgs(args: &Args, stdDir: String?, consensus: Bool, overrides: Buf<StringPair>): LoadOptions {
+  val std = envString(args,"CLEVER_STD") ?: ""
+  val cache = envString(args,"CLEVER_CACHE")
+  val home = envString(args,"HOME")
+  val store = storeRoot(cache,home)
+  if (std != "") { return LoadOptions(std,store,consensus,overrides) }
+  LoadOptions(stdDir,store,consensus,overrides)
+}
+fun manifestFile(): String = "clever.toml"
+
+// Paths and display names are relative to the supplied filesystem view.
+partial fun display(p: &String): String {
+  var parts = Buf<String>()
+  val seg = p.split("/")
+  for (i in 0u64 until seg.size()) {
+    val n = seg.at(i)
+    if (n == ".." && parts.len > 0 && parts[parts.len-1] != "..") { parts.truncate(parts.len-1) }
+    else if (n != "" && n != ".") { parts.push(n) }
+  }
+  val path = strJoin(parts,"/")
+  if (p.startsWith("/")) "/$path" else if (path.len == 0) "." else path
+}
+partial fun joinPath(dir: &String, child: &String): String =
+  if (child.startsWith("/") || dir == "." || dir == "") display(child) else display("$dir/$child")
+partial fun parentDir(path: &String): String {
+  val i = path.rfind("/") ?: return "."
+  if (i == 0) "/" else path.slice(0,i)!!
+}
+partial fun fileName(path: &String): String {
+  val i = path.rfind("/") ?: return path.share()
+  path.slice(i+1,path.len)!!
+}
+// Resolve relative links within the Fs view. On failure keep the original
+// spelling, as in the loader's realPath fallback.
+partial fun realPath(fs: &mut Fs, path: &String): String {
+  val initial = display(path)
+  if (initial.startsWith("/")) { return initial }
+  var todo = splitStrings(path,"/")
+  var dir = "."
+  var i = 0u64
+  var seen = Buf<String>()
+  while (i < todo.len) {
+    val n = todo[i].share()
+    i += 1
+    if (n == "..") {
+      if (dir == ".") { return initial }
+      dir = parentDir(dir)
+    } else if (n != "." && n != "") {
+      val p = joinPath(dir,n)
+      val st = fs.stat(p.utf8) ?: return initial
+      if (st.kind == fsKindLink) {
+        val link = fs.readLink(p.utf8) ?: return initial
+        val target = String.fromUtf8(link) ?: return initial
+        if (target.startsWith("/") || strMember(seen,p)) { return initial }
+        seen.push(p)
+        var next = splitStrings(target,"/")
+        for (j in i until todo.len) { next.push(todo[j].share()) }
+        todo = next
+        i = 0
+      } else { dir = p }
+    }
+  }
+  dir
+}
+partial fun exists(fs: &mut Fs, path: &String): Bool = fs.stat(path.utf8) != null
+partial fun readBinary(fs: &mut Fs, path: &String): Result<Bytes,String> {
+  val n = fs.size(path.utf8)
+  if (n == fsFail) { return Err("$path: no such file") }
+  val h = fs.open(path.utf8,0)
+  if (h == 0) { return Err("$path: cannot open file") }
+  var b = Bytes.zeros(n)
+  val count = fs.read(h,b)
+  fs.close(h)
+  if (count != n) { return Err("$path: cannot read file") }
+  Ok(b)
+}
+partial fun readText(fs: &mut Fs, path: &String): Result<String,String> {
+  val b = readBinary(fs,path)?
+  val s = String.fromUtf8(b) ?: return Err("$path: invalid UTF-8")
+  Ok(s)
+}
+partial fun isSourceFile(name: &String): Bool = name.endsWith(".clvr") || name.endsWith(".clv")
+partial fun directoryNames(fs: &mut Fs, dir: &String): Result<Buf<String>,String> {
+  val names = fs.readDir(dir.utf8) ?: return Err("$dir: no such directory")
+  var ns = Buf<String>()
+  for (i in 0u64 until names.len) {
+    val s = String.fromUtf8(names[i].share()) ?: return Err("$dir: invalid UTF-8")
+    ns.push(s)
+  }
+  Ok(ns)
+}
+partial fun clvFiles(fs: &mut Fs, dir: &String): Result<Buf<String>,String> {
+  val ns = directoryNames(fs,dir)?
+  var out = Buf<String>()
+  for (i in 0u64 until ns.len) { if (isSourceFile(ns[i])) { out.push(joinPath(dir,ns[i])) } }
+  Ok(out)
+}
+partial fun isModuleName(s: &String): Bool {
+  var first = true
+  for (c in s.codepoints()) {
+    if ((c < 97 || c > 122) && (first || (!isDigit(c) && c != 95))) { return false }
+    first = false
+  }
+  !first
+}
+partial fun realDirBelow(fs: &mut Fs, dir: &String, rel: &String): Bool {
+  val stat = fs.stat(joinPath(dir,rel).utf8) ?: return false
+  stat.kind == fsKindDir
+}
+partial fun srcTreeGo(fs: &mut Fs, dir: &String, rel: &String, mod: &String, bad: String?,
+    out: &mut Buf<StringPair>): Result<Bool,String> {
+  val ns = directoryNames(fs,joinPath(dir,rel))?
+  for (i in 0u64 until ns.len) {
+    val n = ns[i].share()
+    val r = "$rel/$n"
+    val p = joinPath(dir,r)
+    if (fs.isDir(p.utf8) != 0) {
+      if (!n.startsWith(".") && realDirBelow(fs,dir,r) && !exists(fs,joinPath(p,manifestFile()))) {
+        val m = if (mod == "") n.share() else "$mod/$n"
+        var b = bad.share()
+        if (bad == null && !isModuleName(n)) { b = r.share() }
+        srcTreeGo(fs,dir,r,m,b,out)?
+      }
+    } else if (isSourceFile(n)) {
+      val st = fs.stat(p.utf8)
+      if (st != null && st.kind == fsKindLink) {
+        return Err("$p: a source file below src/ is a symbolic link; copy the file into the package")
+      }
+      if (bad != null) {
+        return Err("$p: ${bad.share()} is not a module name (lower-case letters, digits and `_`, starting with a letter), so it cannot hold source files")
+      }
+      out.push(StringPair(r,mod.share()))
+    }
+  }
+  Ok(true)
+}
+partial fun sortPairs(xs: &mut Buf<StringPair>) {
+  for (i in 1u64 until xs.len) {
+    val x = xs[i].share()
+    var j = i
+    while (j > 0 && bytesLess(x.first.utf8,xs[j-1].first.utf8)) {
+      val prev = xs[j-1].share()
+      xs[j] = prev
+      j -= 1
+    }
+    xs[j] = x
+  }
+}
+partial fun srcTree(fs: &mut Fs, dir: &String): Result<Buf<StringPair>,String> {
+  var all = Buf<StringPair>()
+  srcTreeGo(fs,dir,"src","",null,all)?
+  sortPairs(all)
+  Ok(all)
+}
+partial fun srcMode(fs: &mut Fs, dir: &String): Result<Bool,String> {
+  if (!realDirBelow(fs,dir,"src") || exists(fs,joinPath(dir,"src/clever.toml"))) { return Ok(false) }
+  val root = clvFiles(fs,dir)?
+  if (root.len == 0) { return Ok(true) }
+  val below = srcTree(fs,dir)?
+  if (below.len == 0) { return Ok(false) }
+  Err("${joinPath(dir,manifestFile())}: the package has source files both beside clever.toml (${fileName(root[0])}) and below src/ (${below[0].first}); a package keeps them in one place: move them into src/ (the root module is src/ itself)")
+}
+partial fun sourcesOf(fs: &mut Fs, dir: &String): Result<Buf<StringPair>,String> {
+  var out = Buf<StringPair>()
+  if (srcMode(fs,dir)?) {
+    val xs = srcTree(fs,dir)?
+    for (i in 0u64 until xs.len) { out.push(StringPair(joinPath(dir,xs[i].first),xs[i].second.share())) }
+  } else {
+    val fs0 = clvFiles(fs,dir)?
+    for (i in 0u64 until fs0.len) { out.push(StringPair(fs0[i].share(),"")) }
+  }
+  Ok(out)
+}
+
+partial fun sortedStrings(xs: &Buf<String>, unique: Bool): Buf<String> {
+  var ps = Buf<StringPair>()
+  for (i in 0u64 until xs.len) { ps.push(StringPair(xs[i].share(),"")) }
+  sortPairs(ps)
+  var ns = Buf<String>()
+  for (i in 0u64 until ps.len) {
+    if (!unique || i == 0 || ps[i].first != ps[i-1].first) { ns.push(ps[i].first.share()) }
+  }
+  ns
+}
+partial fun packageFiles(fs: &mut Fs, dir: &String): Result<Buf<String>,String> {
+  val ns = directoryNames(fs,dir)?
+  var names = Buf<String>()
+  for (i in 0u64 until ns.len) {
+    if (isSourceFile(ns[i]) || ns[i] == manifestFile()) { names.push(ns[i].share()) }
+  }
+  if (srcMode(fs,dir)?) {
+    val xs = srcTree(fs,dir)?
+    for (i in 0u64 until xs.len) { names.push(xs[i].first.share()) }
+  }
+  if (strMember(names,manifestFile())) {
+    val path = joinPath(dir,manifestFile())
+    val m = parseManifest(manifestFile(),readText(fs,path)?)
+    if (m is Ok) {
+      for (i in 0u64 until m.value.objects.len) {
+        val o = m.value.objects[i].share()
+        if (o.startsWith("/") || strMember(splitStrings(o,"/"),"..")) {
+          return Err("$path: a [link] object is a path inside the package, not `$o`")
+        }
+        names.push(o)
+      }
+    }
+  }
+  Ok(sortedStrings(names,true))
+}
+// A collection owns its memo so successive loads can observe file changes.
+partial fun cachedHash(fs: &mut Fs, memo: &mut Buf<StringPair>, dir: &String): Result<String,String> {
+  val real = realPath(fs,dir)
+  val hit = pairLookup(memo,real)
+  if (hit != null) { return Ok(hit.share()) }
+  val h = contentHash(fs,real)?
+  memo.push(StringPair(real,h.share()))
+  Ok(h)
+}
+partial fun contentHash(fs: &mut Fs, dir: &String): Result<String,String> {
+  val ns = packageFiles(fs,dir)?
+  var b = Bytes()
+  for (i in 0u64 until ns.len) {
+    val bytes = readBinary(fs,joinPath(dir,ns[i]))?
+    b.append(ns[i].utf8)
+    b.push(0)
+    b.append("${bytes.len}".utf8)
+    b.push(0)
+    b.append(bytes)
+  }
+  Ok(shaBytes(b))
+}
+partial fun storeRoot(cache: String?, home: String?): String {
+  if (cache != null) { return joinPath(cache,"store") }
+  joinPath(home ?: ".",".clever/store")
+}
+partial fun storeDir(store: &String, hash: &String): String =
+  joinPath(store,"sha256-${hash.slice(natMin(7,hash.len),hash.len)!!}")
+partial fun headerPrefix(text: &String): String {
+  val lines = text.split("\n")
+  var out = Buf<String>()
+  var brace = false
+  var block = false
+  for (i in 0u64 until lines.size()) {
+    val l = lines.at(i)
+    val t = trimAscii(l)
+    if (block) { if (t.contains("*/")) { block = false } }
+    else if (t == "" || t.startsWith("//")) {}
+    else if (t.startsWith("/*")) { block = !t.contains("*/") }
+    else if (brace) { if (t.contains("}")) { brace = false } }
+    else if (t.startsWith("package ") || t.startsWith("package\t") || t.startsWith("import ") ||
+        t.startsWith("import\t") || t.startsWith("public import ") || t.startsWith("public import\t")) {
+      brace = t.contains("{") && !t.contains("}")
+    } else { break }
+    out.push(l)
+  }
+  strJoin(out,"\n")
+}
+partial fun headerResult(text: &String): Result<Header,String> {
+  val ts = tokenize(text)
+  if (ts is Ok) { val h = splitHeader(ts.value)?; return Ok(h.header.share()) }
+  val retry = tokenize(headerPrefix(text))
+  if (retry is Ok) { val h = splitHeader(retry.value)?; return Ok(h.header.share()) }
+  Ok(Header(null,Buf<Import>()))
+}
+partial fun headerOf(text: &String): Header {
+  val h = headerResult(text)
+  if (h is Ok) { return h.value.share() }
+  Header(null,Buf<Import>())
+}
+partial fun Header.importsStd(&this): Bool {
+  for (i in 0u64 until this.imports.len) {
+    val path = this.imports[i].path.share()
+    if (path.len != 0 && path[0] == "std") { return true }
+  }
+  false
+}
+partial fun importsStd(fs: &mut Fs, dir: &String): Result<Bool,String> {
+  val srcs = sourcesOf(fs,dir)?
+  for (i in 0u64 until srcs.len) {
+    if (headerOf(readText(fs,srcs[i].first)?).importsStd()) { return Ok(true) }
+  }
+  Ok(false)
+}
+partial fun withToolchainStd(fs: &mut Fs, dir: &String, input: Manifest, stdDir: String?, extra: Bool): Result<Manifest,String> {
+  var m = input
+  if ((m.name.share() ?: "") == "std" || stdDir == null) { return Ok(m) }
+  var others = Buf<Dep>()
+  var wants = extra
+  for (i in 0u64 until m.deps.len) {
+    if (m.deps[i].name == "std") { wants = true } else { others.push(m.deps[i].share()) }
+  }
+  if (wants || importsStd(fs,dir)?) { others.push(Dep("std",stdDir)) }
+  m.deps = others
+  Ok(m)
+}
+partial fun readManifest(fs: &mut Fs, dir: &String, opts: &LoadOptions, extra: Bool): Result<Manifest,String> {
+  val path = joinPath(dir,manifestFile())
+  if (!exists(fs,path)) { return Err("$path: no such file") }
+  val m = parseManifest(path,readText(fs,path)?)?
+  withToolchainStd(fs,dir,m,opts.stdDir.share(),extra)
+}
+partial fun findManifestUp(fs: &mut Fs, dir: &String): String? {
+  var d = realPath(fs,dir)
+  while (!exists(fs,joinPath(d,manifestFile()))) {
+    val p = parentDir(d)
+    if (p == d) { return null }
+    d = p
+  }
+  d
+}
+partial fun depDir(fs: &mut Fs, fromDir: &String, d: &Dep, opts: &LoadOptions): Result<String,String> {
+  var memo = Buf<StringPair>()
+  depDirCached(fs,fromDir,d,opts,memo)
+}
+partial fun depDirCached(fs: &mut Fs, fromDir: &String, d: &Dep, opts: &LoadOptions,
+    memo: &mut Buf<StringPair>): Result<String,String> {
+  val p = d.path.share()
+  val hash = d.hash.share() ?: ""
+  var dir = ""
+  if (p != null) {
+    val std = opts.stdDir.share()
+    dir = if (d.name == "std" && std != null && std == p) realPath(fs,p) else if (p.startsWith("/")) p.share() else realPath(fs,"$fromDir/${p.share()}")
+  } else {
+    dir = realPath(fs,storeDir(opts.store,hash))
+    if (!exists(fs,joinPath(dir,manifestFile()))) {
+      return Err("dependency `${d.name}` ($hash) is not in the store; run `clever fetch`")
+    }
+  }
+  if (!exists(fs,joinPath(dir,manifestFile()))) {
+    return Err("dependency `${d.name}`: no clever.toml in $dir")
+  }
+  if (d.hash.share() != null) {
+    val got = cachedHash(fs,memo,dir)?
+    if (hash != got) { return Err("dependency `${d.name}` in $dir has content hash $got, but the manifest pins $hash") }
+  }
+  Ok(dir)
+}
+partial fun declaresExtern(fs: &mut Fs, files: &Buf<String>): Result<Bool,String> {
+  for (i in 0u64 until files.len) {
+    val t = readText(fs,files[i])?
+    if (t.contains("extern fun") || t.contains("extern \"")) { return Ok(true) }
+  }
+  Ok(false)
+}
+partial fun isolatedName(n: &String, h: &String): String =
+  "${n}__${h.slice(natMin(7,h.len),natMin(15,h.len))!!}"
+partial fun overrideHint(root: &String, n: &String, dir: &String, h: &String): String {
+  val key = if (n.contains(".")) "\"$n\"" else n.share()
+  "[override]\n$key = { path = \"${display(dir)}\", hash = \"$h\" }"
+}
+
+partial fun pairLookup(ps: &Buf<StringPair>, k: &String): String? {
+  for (i in 0u64 until ps.len) { if (ps[i].first == k) { return ps[i].second.share() } }
+  null
+}
+partial fun firsts(ps: &Buf<StringPair>): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until ps.len) { out.push(ps[i].first.share()) }
+  out
+}
+data Request(val req: U64?, val fromDir: String, val dep: Dep)
+partial fun enqueue(queue: &mut Buf<Request>, req: U64?, dir: &String, deps: &Buf<Dep>) {
+  for (i in 0u64 until deps.len) { queue.push(Request(req,dir.share(),deps[i].share())) }
+}
+partial fun collect(fs: &mut Fs, dir: &String, m: &Manifest, opts: &LoadOptions): Result<Buf<PkgInfo>,String> {
+  var out = Buf<PkgInfo>()
+  var memo = Buf<StringPair>()
+  val name = m.name.share()
+  var root: U64? = null
+  if (name != null) {
+    val srcs = sourcesOf(fs,dir)?
+    out.push(PkgInfo(name.share(),dir.share(),m.share(),firsts(srcs),srcs,Buf<String>(),null))
+    root = 0
+  }
+  var ovs = opts.overrides.share()
+  for (i in 0u64 until m.overrides.len) {
+    val o = m.overrides[i].share()
+    if (pairLookup(ovs,o.name) == null) { ovs.push(StringPair(o.name.share(),depDirCached(fs,dir,o,opts,memo)?)) }
+  }
+  var queue = Buf<Request>()
+  enqueue(queue,root,dir,m.deps)
+  var cursor = 0u64
+  while (cursor < queue.len) {
+    val q = queue[cursor].share()
+    cursor += 1
+    val d = q.dep.share()
+    val ov = pairLookup(ovs,d.name)
+    val dd = if (ov != null) realPath(fs,ov) else depDirCached(fs,q.fromDir,d,opts,memo)?
+    var versions = Buf<U64>()
+    var chosen: U64? = null
+    for (i in 0u64 until out.len) {
+      if (out[i].name == d.name || out[i].name.startsWith("${d.name}__")) {
+        versions.push(i)
+        if (out[i].dir == dd && chosen == null) { chosen = i }
+      }
+    }
+    var hash: String? = null
+    var srcs = Buf<StringPair>()
+    if (chosen == null && versions.len > 0) {
+      val h = cachedHash(fs,memo,dd)?
+      val p0 = out[versions[0]].share()
+      for (j in 0u64 until versions.len) {
+        val i = versions[j]
+        var p = out[i].share()
+        val ph = p.hash.share() ?: cachedHash(fs,memo,p.dir)?
+        if (ph == h && chosen == null) { chosen = i }
+        p.hash = ph
+        out[i] = p
+      }
+      if (chosen == null) {
+        srcs = sourcesOf(fs,dd)?
+        if (d.name == "std" || declaresExtern(fs,firsts(srcs))? || declaresExtern(fs,p0.files)?) {
+          val why = if (d.name == "std") "the standard library has one version per build" else "it declares an `extern` (a link symbol shared by every version)"
+          val ph = p0.hash.share() ?: ""
+          return Err("dependency conflict: package `${d.name}` is required at two different content hashes and cannot be isolated ($why):\n  $ph at ${p0.dir}\n  $h at $dd\nunify them in the root clever.toml:\n${overrideHint(dir,d.name,p0.dir,ph)}")
+        }
+        hash = h
+      }
+    }
+    if (chosen == null) {
+      val dm = readManifest(fs,dd,opts,false)?
+      val dn = dm.name.share() ?: "(none)"
+      if (dn != d.name) { return Err("dependency `${d.name}`: ${joinPath(dd,manifestFile())} declares package `$dn`") }
+      if (hash == null) { srcs = sourcesOf(fs,dd)? }
+      val pkg = if (hash == null) d.name.share() else isolatedName(d.name,hash.share()!!)
+      val k = out.len
+      enqueue(queue,k,dd,dm.deps)
+      out.push(PkgInfo(pkg,dd,dm,firsts(srcs),srcs,Buf<String>(),hash))
+      chosen = k
+    }
+    val target = out[chosen!!].name.share()
+    val entry = if (target == d.name) d.name.share() else "${d.name}=$target"
+    val r = q.req
+    if (r != null) {
+      var p = out[r].share()
+      p.depEntries.push(entry)
+      out[r] = p
+    }
+  }
+  Ok(out)
+}
+partial fun textualImport(line: &String): String? {
+  val t = trimAscii(line)
+  if (!t.startsWith("import \"")) { return null }
+  val xs = t.slice(8,t.len)!!.split("\"")
+  if (xs.size() == 2 && xs.at(0) != "") { return xs.at(0) }
+  null
+}
+partial fun hasBytes(b: &Bytes, pat: &Bytes): Bool {
+  if (pat.len == 0 || b.len < pat.len) { return pat.len == 0 }
+  for (i in 0u64 until b.len-pat.len+1) {
+    if (b[i] == pat[0]) {
+      var j = 1u64
+      while (j < pat.len && b[i+j] == pat[j]) { j += 1 }
+      if (j == pat.len) { return true }
+    }
+  }
+  false
+}
+partial fun refuseTextual(fs: &mut Fs, file: &String, text: &String): Result<Bool,String> {
+  if (!hasBytes(text.utf8,b"import \"")) { return Ok(true) }
+  val lines = text.split("\n")
+  for (i in 0u64 until lines.size()) {
+    val rel = textualImport(lines.at(i))
+    if (rel != null) {
+      val t = readText(fs,joinPath(parentDir(file),rel))
+      var hint = "put the file in a package and import it"
+      if (t is Ok) {
+        val pkg = headerOf(t.value).pkg.share()
+        if (pkg != null) {
+          val p = pkg.name.share()
+          hint = "write `import $p.*` or `import $p.{names}` and list `$p` in [deps] of clever.toml"
+        } else {
+          hint = "put ${rel.share()} in a package (a directory with clever.toml whose files start with `package <name>`) and import it"
+        }
+      }
+      return Err("${display(file)}:${i+1}:1: textual `import \"${rel.share()}\"` was replaced by package imports (SPEC-v3 §8.1): $hint")
+    }
+  }
+  Ok(true)
+}
+partial fun combine(fs: &mut Fs, entry: &String, rootPkg: &String, rootDeps: &Buf<String>, mode: &String,
+    pkgs: &Buf<PkgInfo>, entryMod: &String, entryText: String?): Result<String,String> {
+  val path = realPath(fs,entry)
+  val first = entryText ?: readText(fs,path)?
+  refuseTextual(fs,path,first)?
+  var out = stringBuilder()
+  out.add(first)
+  for (i in 0u64 until pkgs.len) {
+    val p = pkgs[i].share()
+    for (j in 0u64 until p.files.len) {
+      val f = p.files[j].share()
+      val real = realPath(fs,f)
+      if (real != path) {
+        val text = readText(fs,real)?
+        refuseTextual(fs,f,text)?
+        val mod = pairLookup(p.mods,f) ?: ""
+        val hash = p.hash.share()
+        out.add("\n${fileMarker(p.name,p.depEntries,real,hash,mod)}\n")
+        out.add(text)
+      }
+    }
+  }
+  out.add("\n${entryMarker(rootPkg,rootDeps,mode,path,entryMod)}\n")
+  Ok(out.build())
+}
+
+partial fun srcRootOf(fs: &mut Fs, dir: &String): Result<StringPair?,String> {
+  var d = realPath(fs,dir)
+  if (exists(fs,joinPath(d,manifestFile()))) { return Ok(null) }
+  var mod = ""
+  for (i in 0u64 until 64u64) {
+    val p = parentDir(d)
+    val n = fileName(d)
+    if (n == "src" && exists(fs,joinPath(p,manifestFile())) && srcMode(fs,p)?) {
+      return Ok(StringPair(p,mod))
+    }
+    if (p == d) { break }
+    mod = if (mod == "") n.share() else "$n/$mod"
+    d = p
+  }
+  Ok(null)
+}
+partial fun withConsensus(manifest: Bool, src: String, opts: &LoadOptions): String =
+  if (manifest || opts.consensus) markConsensus(src) else src
+partial fun depNames(m: &Manifest): Buf<String> {
+  var out = Buf<String>()
+  for (i in 0u64 until m.deps.len) { out.push(m.deps[i].name.share()) }
+  out
+}
+partial fun loadSourceText(fs: &mut Fs, file: &String, text: &String, opts: &LoadOptions): Result<String,String> {
+  val path = realPath(fs,file)
+  val result = headerResult(text)
+  if (result is Err) { refuseTextual(fs,path,text)?; return Err(result.error.share()) }
+  val h = result!!
+  val extra = h.importsStd()
+  val pkg = h.pkg.share()
+  if (pkg == null && h.imports.len == 0) {
+    refuseTextual(fs,path,text)?
+    return Ok(withConsensus(false,text.share(),opts))
+  }
+  var dir = parentDir(path)
+  var mod = ""
+  var root = ""
+  var m = emptyManifest()
+  if (pkg != null) {
+    root = pkg.name.share()
+    val r = srcRootOf(fs,dir)?
+    if (r != null) { dir = r.first.share(); mod = r.second.share() }
+    else if (!exists(fs,joinPath(dir,manifestFile()))) {
+      val up = findManifestUp(fs,dir)
+      if (up != null && srcMode(fs,up)?) { dir = up.share() }
+    }
+    val f = joinPath(dir,manifestFile())
+    if (!exists(fs,f)) {
+      return Err("$path: `package $root` needs a clever.toml with `name = \"$root\"` in $dir")
+    }
+    m = readManifest(fs,dir,opts,extra)?
+    val mn = m.name.share() ?: "(none)"
+    if (mn != root) { return Err("$path: the file says `package $root` but $f is package `$mn`") }
+  } else {
+    val found = findManifestUp(fs,dir)
+    if (found != null) {
+      dir = found.share()
+      m = readManifest(fs,dir,opts,extra)?
+    } else if (opts.stdDir.share() != null && extra) {
+      m = withToolchainStd(fs,dir,emptyManifest(),opts.stdDir.share(),true)?
+    } else {
+      return Err("$path: `import` needs a clever.toml with [deps] in this directory or above")
+    }
+  }
+  val pkgs = collect(fs,dir,m,opts)?
+  var deps = depNames(m)
+  val name = m.name.share()
+  if (pkg == null && name != null) { deps.push(name.share()) }
+  val src = combine(fs,path,root,deps,"file",pkgs,mod,text.share())?
+  Ok(withConsensus(m.consensus,src,opts))
+}
+partial fun loadSource(fs: &mut Fs, file: &String, opts: &LoadOptions): Result<String,String> {
+  val path = realPath(fs,file)
+  val s = readText(fs,path)?
+  loadSourceText(fs,file,s,opts)
+}
+
+data LoadedPackage(val src: String, val manifest: Manifest, val pkgs: Buf<PkgInfo>)
+partial fun loadPackage(fs: &mut Fs, dir: &String, opts: &LoadOptions): Result<LoadedPackage,String> {
+  val real = realPath(fs,dir)
+  val m = readManifest(fs,real,opts,false)?
+  val name = m.name.share() ?: return Err("${joinPath(dir,manifestFile())} has no [package]: a workspace manifest is not built as a package")
+  val pkgs = collect(fs,real,m,opts)?
+  if (pkgs.len == 0 || pkgs[0].files.len == 0) { return Err("package `$name` in ${display(dir)} has no .clvr file") }
+  val first = pkgs[0].files[0].share()
+  val mod = pairLookup(pkgs[0].mods,first) ?: ""
+  val src = combine(fs,first,name,depNames(m),"package",pkgs,mod,null)?
+  Ok(LoadedPackage(withConsensus(m.consensus,src,opts),m,pkgs))
+}

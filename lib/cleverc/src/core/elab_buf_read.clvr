@@ -1,0 +1,140 @@
+package cleverc
+
+// Elab.lean 7554–7650.
+fun SyntaxArena.valueMethod(&mut this,p: Pos,recv: U64,m: Bytes,es: &Buf<U64>): U64 {
+  val args = this.valueArgs(p,es)
+  this.addExpr(SyntaxExpr.MethodCall(p,recv,m,args))
+}
+fun SyntaxArena.uintBinding(&mut this,p: Pos,n: Bytes,init: U64): U64 {
+  val t = this.addType(SyntaxTypeExpr.Named(p,b"U64"))
+  this.addStmt(SyntaxStmt.ValDecl(p,n,Some(t),init))
+}
+fun SyntaxArena.inRange(&mut this,p: Pos,off: U64,n: U64,len: U64): U64 {
+  val ok = this.binaryExpr(p,SyntaxBinOp.Le,off,len)
+  val left = this.binaryExpr(p,SyntaxBinOp.Sub,len,off)
+  val fits = this.binaryExpr(p,SyntaxBinOp.Le,n,left)
+  this.binaryExpr(p,SyntaxBinOp.And,ok,fits)
+}
+fun SyntaxArena.optionBlock(&mut this,p: Pos,ss: Buf<U64>,cond: U64,some: U64): U64 {
+  var body = ss
+  val empty = this.addExpr(SyntaxExpr.Null(p))
+  val test = this.addExpr(SyntaxExpr.IfE(p,cond,some,Some(empty)))
+  body.push(this.addStmt(SyntaxStmt.Expr(p,test)))
+  this.addExpr(SyntaxExpr.Block(p,body))
+}
+fun SyntaxArena.loadInteger(&mut this,p: Pos,recv: U64,off: U64,kind: BufInt): U64 {
+  if (kind.w != Width.W128) {
+    val m = coreEnclose(if (kind.be) b"loadBe" else b"loadLe",coreNat(kind.w.bits()),b"$")
+    return this.valueMethod(p,recv,m,coreOne(off))
+  }
+  val eight = this.natLit(p,8u64)
+  val next = this.binaryExpr(p,SyntaxBinOp.Add,off,eight)
+  val lo = this.wordLoad(p,recv,if (kind.be) next else off,!kind.be)
+  val hi = this.wordLoad(p,recv,if (kind.be) off else next,!kind.be)
+  val l = this.valueMethod(p,lo,b"toU128$",Buf<U64>())
+  val h = this.valueMethod(p,hi,b"toU128$",Buf<U64>())
+  val count = this.addExpr(SyntaxExpr.IntLit(p,64u128,Some(IntSuffix.U128)))
+  val shift = this.binaryExpr(p,SyntaxBinOp.Shl,h,count)
+  this.binaryExpr(p,SyntaxBinOp.Bor,l,shift)
+}
+partial fun ElabContext.bufReadTemp(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val t = this.peekTy(h,recv)?
+  if (t == null) { return Ok(null) }
+  if (!this.a.types.ts[t].isBuf()) { return Ok(null) }
+  val tmp = coreCat(coreEnclose(b"recv$b",coreNat(p.line),b"_"),coreNat(p.col))
+  var v = recv
+  if (this.sx.exprs[recv].share() is SyntaxExpr.Index && this.isPlaceSyntax(h,recv)?) {
+    v = this.sx.valueMethod(p,recv,b"share$",Buf<U64>())
+  }
+  val bind = if (coreEq(m,b"pop")) SyntaxStmt.VarDecl(p,tmp.share(),null,v) else SyntaxStmt.ValDecl(p,tmp.share(),null,v)
+  val first = this.sx.addStmt(bind)
+  val x = this.sx.ident(p,tmp)
+  val call = this.sx.member(p,x,m,Some(args.share()))
+  val second = this.sx.addStmt(SyntaxStmt.Expr(p,call))
+  val e = this.sx.addExpr(SyntaxExpr.Block(p,corePair(first,second)))
+  Ok(Some(this.elabExpr(h,e,exp)?))
+}
+partial fun ElabContext.elabBufRead(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?,thisTy: U64?): Result<U64?,Bytes> {
+  val pop = coreEq(m,b"pop")
+  val int = bufGetInt(m)
+  if (!pop && !coreEq(m,b"get") && !coreEq(m,b"copyRange") && !coreEq(m,b"compareTo") && !coreEq(m,b"isUtf8") && int == null) { return Ok(null) }
+  if (thisTy != null) { if (pop && !this.a.types.ts[thisTy].isBuf()) { return Ok(null) } }
+  if (!this.bufPlaceSyntax(h,recv)) {
+    if (thisTy != null || this.sx.needsContext(recv)) { return Ok(null) }
+    return this.bufReadTemp(h,p,recv,m,args,exp)
+  }
+  if (coreEq(m,b"isUtf8")) {
+    if (args.len != 0u64) { return Err(p.errorAt(b"`isUtf8` takes no arguments")) }
+    val call = this.sx.valueCall(p,b"strIsUtf8",coreOne(recv))
+    return Ok(Some(this.elabExpr(h,call,exp)?))
+  }
+  val rp = this.sx.exprs[recv].position()
+  val t = this.bufPlaceTy(h,recv)
+  if (t == null) { return Ok(null) }
+  val len = this.sx.addExpr(SyntaxExpr.Field(rp,recv,b"len"))
+  val et = this.a.types.ts[t].tyElem()
+  if (et == null) { return Ok(null) }
+  var rt = et
+  val body = if (coreEq(m,b"get")) {
+    val ok = methodArity(p,m,args.len,1u64,b"b.get(i)")?
+    val i = this.sx.ident(p,b"get$i")
+    val idx = this.sx.addExpr(SyntaxExpr.Index(p,recv,i))
+    val elt = this.elemReadSyntax(h,p,et,idx)?
+    val bind = this.sx.uintBinding(p,b"get$i",args[0].value)
+    val cond = this.sx.binaryExpr(p,SyntaxBinOp.Lt,i,len)
+    val some = this.sx.valueCall(p,b"Some",coreOne(elt))
+    this.sx.optionBlock(p,coreOne(bind),cond,some)
+  } else if (pop) {
+    if (args.len != 0u64) { return Err(p.errorAt(b"`pop` takes no arguments")) }
+    if (!this.a.types.ts[t].isBuf()) { return Err(p.errorAt(coreCat(b"`pop` needs a Buf (`Bytes`, `Buf<T>`), found ",this.a.types.render(t)))) }
+    val bind = this.sx.addStmt(SyntaxStmt.ValDecl(p,b"pop$n",null,len))
+    val n = this.sx.ident(p,b"pop$n")
+    val zero = this.sx.natLit(p,0u64)
+    val one = this.sx.natLit(p,1u64)
+    val cond = this.sx.binaryExpr(p,SyntaxBinOp.Gt,n,zero)
+    val last = this.sx.binaryExpr(p,SyntaxBinOp.Sub,n,one)
+    val idx = this.sx.addExpr(SyntaxExpr.Index(p,recv,last))
+    val elt = this.elemReadSyntax(h,p,et,idx)?
+    val x = this.sx.addStmt(SyntaxStmt.ValDecl(p,b"pop$x",null,elt))
+    val cut = this.sx.valueMethod(p,recv,b"truncate$",coreOne(last))
+    var ss = corePair(x,this.sx.addStmt(SyntaxStmt.Expr(p,cut)))
+    val value = this.sx.ident(p,b"pop$x")
+    val some = this.sx.valueCall(p,b"Some",coreOne(value))
+    ss.push(this.sx.addStmt(SyntaxStmt.Expr(p,some)))
+    val branch = this.sx.addExpr(SyntaxExpr.Block(p,ss))
+    this.sx.optionBlock(p,coreOne(bind),cond,branch)
+  } else if (coreEq(m,b"copyRange")) {
+    val ok = methodArity(p,m,args.len,2u64,b"b.copyRange(off, n)")?
+    val a = this.sx.uintBinding(p,b"cr$o",args[0].value)
+    val b = this.sx.uintBinding(p,b"cr$n",args[1].value)
+    val off = this.sx.ident(p,b"cr$o")
+    val n = this.sx.ident(p,b"cr$n")
+    val cond = this.sx.inRange(p,off,n,len)
+    val sub = this.sx.valueMethod(p,recv,b"sub$",corePair(off,n))
+    val copy = this.sx.valueMethod(p,sub,b"toBuf$",Buf<U64>())
+    val some = this.sx.valueCall(p,b"Some",coreOne(copy))
+    rt = this.a.types.intern(Ty.Buf(et))
+    this.sx.optionBlock(p,corePair(a,b),cond,some)
+  } else if (coreEq(m,b"compareTo")) {
+    val arity = methodArity(p,m,args.len,1u64,b"a.compareTo(b)")?
+    val i = this.a.types.intern(Ty.Sint(Width.W32))
+    val ok = this.expect(p,exp,i)?
+    val byte = this.a.types.intern(tyU8())
+    val cmp = this.bufCompareSyntax(h,p,null,recv,args[0].value,et == byte)?
+    return Ok(Some(this.elabExpr(h,cmp,Some(i))?))
+  } else {
+    if (int == null) { return Ok(null) }
+    val ok = methodArity(p,m,args.len,1u64,coreEnclose(b"b.",m,b"(off)"))?
+    if (et != this.a.types.intern(tyU8())) { return Err(p.errorAt(coreCat(coreEnclose(b"`",m,b"` reads bytes, found "),this.a.types.render(t)))) }
+    val off = this.sx.ident(p,b"get$o")
+    val value = this.sx.loadInteger(p,recv,off,int)
+    val bind = this.sx.uintBinding(p,b"get$o",args[0].value)
+    val n = this.sx.natLit(p,int.w.bytes())
+    val cond = this.sx.inRange(p,off,n,len)
+    val some = this.sx.valueCall(p,b"Some",coreOne(value))
+    rt = this.a.types.intern(Ty.Uint(int.w))
+    this.sx.optionBlock(p,coreOne(bind),cond,some)
+  }
+  val expected = exp ?: this.a.types.intern(tyOption(rt))
+  Ok(Some(this.elabExpr(h,body,Some(expected))?))
+}

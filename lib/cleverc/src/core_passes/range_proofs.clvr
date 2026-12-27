@@ -1,0 +1,166 @@
+package cleverc
+
+// Decidable predicates and explicit witnesses for RangeProofs' relations.
+// Each variable read has its own snapshot, as in EvU.var. Child witnesses
+// are earlier entries in the witness buffer (one-based).
+enum MqRule {
+  Lit, Const, Var(val vars: Buf<MqValue>), Zext(val a: U64), Trunc(val a: U64),
+  BoolToUInt(val b: Bool), Bnot(val a: U64), Binary(val a: U64, val b: U64),
+  IteT(val a: U64), IteF(val a: U64), Block(val a: U64), OpaqueExpr
+}
+data MqWitness(val expr: U64, val n: U128, val rule: MqRule)
+fun mqIn(r: MpRange, n: U128): Bool = r.lo <= n && n <= r.hi
+partial fun mpRangeInv(ir: &MpIR, vr: &Buf<MqBound>, vars: &Buf<MqValue>): Bool {
+  for (i in 0u64 until vr.len) {
+    val b = vr[i].share()
+    if (mqBound(vr, b.name) == i + 1) {
+      val j = mqVal(vars, b.name)
+      if (j != 0) {
+        val v = ir.values[j - 1].share()
+        if (v.kind == "uint" && !mqIn(b.range, v.value)) { return false }
+      }
+    }
+  }
+  true
+}
+partial fun mpOpaque(ir: &MpIR, id: U64): Bool {
+  val x = ir.node(id)
+  val f = x.form.share()
+  when (f) {
+    is MpForm.Lit -> false
+    is MpForm.Const -> false
+    is MpForm.Unary -> f.op != "bnot"
+    is MpForm.Binary -> false
+    MpForm.Ite -> false
+    MpForm.Block -> false
+    is MpForm.Var -> f.mode != "own"
+    is MpForm.Cast -> {
+      val t = mqType(ir, x.kids[0])
+      if (f.kind == "zext" || f.kind == "trunc") t.kind != "uint" else f.kind != "boolToUInt"
+    }
+    else -> true
+  }
+}
+partial fun mpEvB(ir: &MpIR, id: U64, b: Bool): Bool {
+  val f = ir.nodes[id - 1].form.share()
+  if (f is MpForm.BoolLit) f.value == b else true
+}
+partial fun mqUInt(ir: &MpIR, vars: &Buf<MqValue>, name: &String, w: U64, n: U128): Bool {
+  val i = mqVal(vars, name)
+  if (i == 0) { return false }
+  val v = ir.values[i - 1].share()
+  v.kind == "uint" && v.w == w && v.value == n
+}
+// The .ok (.uint w v, s') premise of EvU.binary. All other outcomes
+// (including a Bool result) are outside this relation.
+partial fun mqEvalUInt(op: &String, w: U64, x: U128, y: U128, v: U128): Bool {
+  val m = mqMask(w)
+  if (op == "addChecked") { return mqPlus(x, y, m) && x + y == v }
+  if (op == "subChecked") { return y <= x && x - y == v }
+  if (op == "mulChecked") { return mqTimes(x, y, m) && x * y == v }
+  if (op == "addWrap") { return ((x +% y) & m) == v }
+  if (op == "subWrap") { return ((x -% y) & m) == v }
+  if (op == "mulWrap") { return ((x *% y) & m) == v }
+  if (op == "udivChecked" || op == "udivNZ") { return y != 0 && x / y == v }
+  if (op == "uremChecked" || op == "uremNZ") { return y != 0 && x % y == v }
+  if (op == "band") { return (x & y) == v }
+  if (op == "bor") { return (x | y) == v }
+  if (op == "bxor") { return (x ^ y) == v }
+  if (op == "shlChecked" || op == "shlInRange") { return y < w.toU128() && ((x << y) & m) == v }
+  if (op == "lshrChecked" || op == "lshrInRange") { return y < w.toU128() && (x >> y) == v }
+  false
+}
+partial fun mqChild(
+  ir: &MpIR,
+  vr: &Buf<MqBound>,
+  cv: &Buf<MqValue>,
+  ws: &Buf<MqWitness>,
+  i: U64,
+  j: U64,
+  id: U64,
+  w: U64
+): Bool =
+  j != 0 && j < i && ws[j - 1].expr == id && (w == 0 || mqType(ir, id).w == w) &&
+  mpEvU(ir, vr, cv, ws, j)
+partial fun mpEvU(
+  ir: &MpIR,
+  vr: &Buf<MqBound>,
+  cv: &Buf<MqValue>,
+  ws: &Buf<MqWitness>,
+  i: U64
+): Bool {
+  if (i == 0 || i > ws.len) { return false }
+  val a = ws[i - 1].share()
+  val t = mqType(ir, a.expr)
+  val w = t.w
+  val n = a.n
+  if (t.kind != "uint" || n > mqMask(w)) { return false }
+  val x = ir.node(a.expr)
+  val ks = x.kids.share()
+  val f = x.form.share()
+  val rule = a.rule.share()
+  when (rule) {
+    MqRule.Lit -> if (f is MpForm.Lit) n == f.value else false
+    MqRule.Const -> if (f is MpForm.Const) mqUInt(ir, cv, f.name, w, n) else false
+    is MqRule.Var -> if (f is MpForm.Var) f.mode == "own" && mpRangeInv(ir, vr, rule.vars) &&
+      mqUInt(ir, rule.vars, f.name, w, n) else false
+    is MqRule.Zext -> if (f is MpForm.Cast) f.kind == "zext" && mqType(ir, ks[0]).w <= w &&
+      mqChild(ir, vr, cv, ws, i, rule.a, ks[0], 0) && n == ws[rule.a - 1].n else false
+    is MqRule.Trunc -> if (f is MpForm.Cast) f.kind == "trunc" &&
+      mqChild(ir, vr, cv, ws, i, rule.a, ks[0], 0) && n == (ws[rule.a - 1].n & mqMask(w)) else false
+    is MqRule.BoolToUInt -> if (f is MpForm.Cast) f.kind == "boolToUInt" &&
+      mpEvB(ir, ks[0], rule.b) && n == (if (rule.b) 1u128 else 0u128) else false
+    is MqRule.Bnot -> if (f is MpForm.Unary) f.op == "bnot" &&
+      mqChild(ir, vr, cv, ws, i, rule.a, ks[0], w) && n == mqMask(w) - ws[rule.a - 1].n else false
+    is MqRule.Binary -> if (f is MpForm.Binary) mqChild(ir, vr, cv, ws, i, rule.a, ks[0], w) &&
+      mqChild(ir, vr, cv, ws, i, rule.b, ks[1], w) && mqEvalUInt(
+        f.op,
+        w,
+        ws[rule.a - 1].n,
+        ws[rule.b - 1].n,
+        n
+      ) else false
+    is MqRule.IteT -> f is MpForm.Ite && mpEvB(ir, ks[0], true) &&
+      mqChild(ir, vr, cv, ws, i, rule.a, ks[1], w) && n == ws[rule.a - 1].n
+    is MqRule.IteF -> f is MpForm.Ite && mpEvB(ir, ks[0], false) &&
+      mqChild(ir, vr, cv, ws, i, rule.a, ks[2], w) && n == ws[rule.a - 1].n
+    is MqRule.Block -> f is MpForm.Block && mqChild(ir, vr, cv, ws, i, rule.a, ks[ks.len - 1], w) &&
+      n == ws[rule.a - 1].n
+    MqRule.OpaqueExpr -> mpOpaque(ir, a.expr)
+  }
+}
+partial fun mpSetVars(vars: &Buf<MqValue>, n: &String, v: U64): Buf<MqValue> {
+  var out = Buf<MqValue>()
+  out.push(MqValue(n.share(), v))
+  for (i in 0u64 until vars.len) { if (vars[i].name != n) { out.push(vars[i].share()) } }
+  out
+}
+partial fun mpAllowed(ir: &MpIR, vr: &Buf<MqBound>, cv: &Buf<MqValue>, e: U64, v: &MpValue): Bool {
+  val t = mqType(ir, e)
+  if (v.kind != t.kind || v.w != t.w) { return false }
+  if (t.kind == "sint") { return true }
+  t.kind == "uint" && v.value <= mqMask(t.w) && mqIn(mpRangeOf(ir, vr, cv, e), v.value)
+}
+partial fun mpNeedCheck(
+  ir: &MpIR,
+  vr: &Buf<MqBound>,
+  cv: &Buf<MqValue>,
+  idx: U64,
+  len: U128
+): Bool =
+  mpRangeOf(ir, vr, cv, idx).hi >= len
+
+// Finite-width law statements. Arithmetic in the premises is guarded
+// so all inputs are defined, including at the top of the U128 domain.
+law mqForRangeSound(a: U128, b: U128, c: U128, d: U128, lo: U128, hi: U128, i: U128):
+  !(a <= lo && lo <= b && c <= hi && hi <= d && lo <= i && i < hi) ||
+  (mqMin(a, mqSub(d, 1)) <= i && i <= mqSub(d, 1))
+law mqIndexElideSound(hi: U128, len: U128, k: U128):
+  !(k <= hi && hi < len) || k < len
+law mqSubElideSound(a: U128, b: U128, len: U128, o: U128, n: U128):
+  !(o <= a && n <= b && mqPlus(a, b, len)) || (o <= len && n <= len - o)
+law mqRecordsElideSound(a: U128, b: U128, len: U128, o: U128, n: U128, k: U128):
+  !(k > 0 && o <= a && n <= b && a <= len && mqTimes(b, k, len - a)) ||
+  (o <= len && n <= (len - o) / k)
+law mqAccessElideSound(a: U128, len: U128, o: U128, need: U128):
+  !(o <= a && mqPlus(a, need, len)) || (o <= len && need <= len - o)

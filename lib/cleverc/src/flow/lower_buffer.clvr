@@ -1,0 +1,224 @@
+package cleverc
+
+
+partial fun MfLower.bufCell(&mut this,c: &MfEnv,p: U64): FAddr {
+  val loc = this.placeLoc(c,p,true)
+  if (loc is MfLoc.Mem) { return loc.a }
+  mfAddr(this.fail(b"Buf place that is not in memory"),0)
+}
+partial fun MfLower.heapRange(&mut this,c: &MfEnv,bt: U64,share: Bool,h: FOp,lo: FOp,hi: FOp) {
+  if (c.layout[bt].heapBuf) {
+    val fn = ll2(if (share) b"clv$eshare$" else b"clv$edrop$",lnum(mfIdx(c.heapTb.heap,bt)))
+    this.emit(FI.Direct(Buf<U64>(),fn,mfArgs3(h,lo,hi)))
+  }
+}
+partial fun MfLower.reserveH(&mut this,c: &MfEnv,bt: U64,h: FOp,need: FOp): FOp {
+  val esz = c.flatEsz(bt)
+  val rc = this.fresh(mfBv(64),b"rc",false)
+  this.emit(FI.Load(rc,64,mfAddr(h,0)))
+  val cap = this.fresh(mfBv(64),b"cap",false)
+  this.emit(FI.Load(cap,64,mfAddr(h,16)))
+  val uniq = this.bin(13,64,lloc(rc),lword(1),b"uniq")
+  val fits = this.bin(16,64,need,lloc(cap),b"fits")
+  val ok = this.bin(6,1,uniq,fits,b"inplace")
+  val d = this.fresh(mfPtr(),b"hd",true)
+  var args = mfArgs3(h,need,lword(esz.toU128()))
+  args.push(lword(mfMinCap(esz).toU128()))
+  val yes = mfBody(this.bodies,mfInst(FI.Mov(d,h)))
+  val saved = this.begin()
+  this.emit(FI.Direct(mfOne(d),b"clv$buf$reserve",args))
+  if (c.layout[bt].heapBuf) {
+    val shared = this.bin(14,64,lloc(rc),lword(1),b"shared")
+    val len = this.fresh(mfBv(64),b"blen",false)
+    this.emit(FI.Load(len,64,mfAddr(lloc(d),8)))
+    val start = this.begin()
+    this.heapRange(c,bt,true,lloc(d),lword(0),lloc(len))
+    this.endGuard(start,shared)
+  }
+  val no = this.collect(saved,false)
+  this.emit(FI.Ite(ok,yes,no))
+  lloc(d)
+}
+data MfElem(val agg: Bool,val tmp: FAddr,val v: FOp)
+partial fun MfLower.stableValue(&mut this,c: &MfEnv,id: U64): FOp {
+  val v = this.value(c,id)
+  this.stabilize(v)
+}
+partial fun MfLower.bufElem(&mut this,c: &MfEnv,ty: U64,id: U64): MfElem {
+  if (mfIsAgg(c.core.types[ty])) { return MfElem(true,this.aggCopy(c,id),mfAbsent()) }
+  MfElem(false,mfAddr(mfAbsent(),0),this.stableValue(c,id))
+}
+partial fun MfLower.putElem(&mut this,c: &MfEnv,bt: U64,ty: U64,h: FOp,i: FOp,v: MfElem) {
+  val a = FAddr(h,i,c.flatEsz(bt),32)
+  if (v.agg) {
+    val n = c.layout[ty].size
+    if (n != 0) { this.emit(FI.Memcpy(a,v.tmp,n)) }
+  } else { this.storeTy(c.core.types[ty],a,v.v) }
+}
+partial fun MfLower.dropFill(&mut this,c: &MfEnv,ty: U64,v: MfElem) {
+  if (!c.layout[ty].holdsHeap) { return }
+  if (v.agg) { this.slots(c,v.tmp,ty,1) }
+  else { this.dropHandle(c,ty,v.v) }
+}
+partial fun MfLower.bufResize(&mut this,c: &MfEnv,p: U64,args: &Buf<U64>,truncate: Bool,uninit: Bool) {
+  val bt = mfPlaceTy(c.core.places[p])
+  val ty = c.elem(p)
+  val k = this.stableValue(c,args[0])
+  val f = if (truncate) MfElem(false,mfAddr(mfAbsent(),0),mfAbsent()) else this.bufElem(c,ty,args[1])
+  val cell = this.bufCell(c,p)
+  val h = this.cellHandle(cell)
+  val len = this.lenOf(h)
+  val shrink = this.bin(15,64,k,len,b"shrink")
+  val grow = if (truncate) mfAbsent() else this.bin(17,64,k,len,b"grow")
+  val start = this.begin()
+  val small = this.reserveH(c,bt,h,len)
+  this.emit(FI.Store(64,cell,small))
+  this.emit(FI.Store(64,mfAddr(small,8),k))
+  this.heapRange(c,bt,false,small,k,len)
+  if (truncate) { this.endGuard(start,shrink); return }
+  this.dropFill(c,ty,f)
+  val sb = this.collect(start,false)
+  val pre = this.begin()
+  val big = this.reserveH(c,bt,h,k)
+  this.emit(FI.Store(64,cell,big))
+  val t = c.core.types[ty].share()
+  if (uninit && c.opts.assumes && !c.layout[ty].holdsHeap) {
+    // The caller initializes the newly exposed elements.
+  } else if (c.flatEsz(bt) == 1 && !(t is MfTy.Bool) && !f.agg) {
+    val cnt = this.bin(1,64,k,len,b"cnt")
+    val ptr = this.materialize(FAddr(big,len,1,32))
+    this.emit(FI.FillBytes(mfAddr(ptr,0),f.v,cnt))
+  } else {
+    val i = this.fresh(mfBv(64),b"fill",true)
+    this.emit(FI.Mov(i,len))
+    val exit = this.label(b"resize_end")
+    val lp = this.label(b"resize")
+    val saved = this.begin()
+    val done = this.bn(18,64,lloc(i),k)
+    this.emit(FI.BrIf(done,exit.share()))
+    this.putElem(c,bt,ty,big,lloc(i),f)
+    this.emit(FI.Bin(i,0,64,lloc(i),lword(1)))
+    this.finishLoop(saved,exit,lp)
+  }
+  this.emit(FI.Store(64,mfAddr(big,8),k))
+  if (c.layout[ty].holdsHeap) {
+    val first = this.bin(0,64,len,lword(1),b"first")
+    this.heapRange(c,bt,true,big,first,k)
+  }
+  val gb = this.collect(pre,false)
+  val last = this.begin()
+  this.dropFill(c,ty,f)
+  val eqb = this.collect(last,false)
+  val other = mfBody(this.bodies,mfInst(FI.Ite(grow,gb,eqb)))
+  this.emit(FI.Ite(shrink,sb,other))
+}
+partial fun MfLower.bufSwap(&mut this,c: &MfEnv,ps: &Buf<U64>,args: &Buf<U64>) {
+  val p = ps[0]
+  val bt = mfPlaceTy(c.core.places[p])
+  val ty = c.elem(p)
+  val n = c.layout[ty].size
+  val ops = this.scalars(c,args)
+  val iv = if (args.len == 0) mfAbsent() else this.stabilize(ops[0])
+  val jv = if (args.len == 0) mfAbsent() else this.stabilize(ops[1])
+  val cp = this.bufCell(c,p)
+  val cq = if (ps.len == 1) cp else this.bufCell(c,ps[1])
+  val hp = this.cellHandle(cp)
+  val lp = this.lenOf(hp)
+  this.assumeStableLen(c,p,lp)
+  val pk = c.core.cowChainP(p)
+  if (args.len == 0) {
+    if (!this.cowKnown(pk)) { this.uniqueH(c,bt,cp,hp,lp,n) }
+    this.cowAdd(pk)
+    return
+  }
+  val hq = if (ps.len == 1) hp else this.cellHandle(cq)
+  val lq = if (ps.len == 1) lp else this.lenOf(hq)
+  if (ps.len == 2) { this.assumeStableLen(c,ps[1],lq) }
+  this.check(18,64,iv,lp,b"oob",2)
+  this.check(18,64,jv,lq,b"oob",2)
+  val x = if (this.cowKnown(pk)) hp else this.uniqueH(c,bt,cp,hp,lp,n)
+  this.cowAdd(pk)
+  var y = x
+  if (ps.len == 2) {
+    val qk = c.core.cowChainP(ps[1])
+    y = if (this.cowKnown(qk)) hq else this.uniqueH(c,bt,cq,hq,lq,n)
+    this.cowAdd(qk)
+  }
+  if (n == 0) { return }
+  val a = FAddr(x,iv,n,32)
+  val b = FAddr(y,jv,n,32)
+  if (mfIsAgg(c.core.types[ty])) {
+    var off = 0u64
+    while (off < n) {
+      val left = n-off
+      val w = if (left >= 8) 64u64 else if (left >= 4) 32u64 else if (left >= 2) 16u64 else 8u64
+      val u = this.fresh(mfBv(w),b"swx",false)
+      val v = this.fresh(mfBv(w),b"swy",false)
+      this.emit(FI.Load(u,w,mfOffset(a,off)))
+      this.emit(FI.Load(v,w,mfOffset(b,off)))
+      this.emit(FI.Store(w,mfOffset(a,off),lloc(v)))
+      this.emit(FI.Store(w,mfOffset(b,off),lloc(u)))
+      off = off+mfBytes(w)
+    }
+  } else {
+    val u = this.loadTy(c.core.types[ty],a)
+    val v = this.loadTy(c.core.types[ty],b)
+    this.storeTy(c.core.types[ty],a,v)
+    this.storeTy(c.core.types[ty],b,u)
+  }
+}
+partial fun MfLower.bufOp(&mut this,c: &MfEnv,ty: U64,op: &MfSliceOp,ps: &Buf<U64>,args: &Buf<U64>): FOp {
+  val p = ps[0]
+  val bt = if (op is MfSliceOp.BufOfSlice) ty else mfPlaceTy(c.core.places[p])
+  val esz = c.flatEsz(bt)
+  if (op is MfSliceOp.BufOfSlice) {
+    val s = this.slicePlace(c,p,false)
+    val ptr = this.materialize(s.addr)
+    val d = this.fresh(mfPtr(),b"hd",false)
+    this.emit(FI.Direct(mfOne(d),b"clv$buf$alloc",mfArgs3(s.len,s.len,lword(esz.toU128()))))
+    val bytes = if (esz == 1) s.len else this.bin(2,64,s.len,lword(esz.toU128()),b"nbytes")
+    this.emit(FI.CopyBytes(mfAddr(lloc(d),32),mfAddr(ptr,0),bytes))
+    this.heapRange(c,bt,true,lloc(d),lword(0),s.len)
+    return lloc(d)
+  }
+  if (op is MfSliceOp.BufPush || op is MfSliceOp.BufPushInt) {
+    val et = c.elem(p)
+    var v = this.bufElem(c,et,args[0])
+    var n = 1u64
+    if (op is MfSliceOp.BufPushInt) {
+      n = mfBytes(op.w)
+      if (op.bigEndian) { v.v = this.byteSwap(op.w,v.v) }
+    }
+    val cell = this.bufCell(c,p)
+    val h = this.cellHandle(cell)
+    val len = this.lenOf(h)
+    val next = this.bin(0,64,len,lword(n.toU128()),b"len")
+    val dst = this.reserveH(c,bt,h,next)
+    this.emit(FI.Store(64,cell,dst))
+    if (op is MfSliceOp.BufPushInt) { this.emit(FI.Store(op.w,FAddr(dst,len,1,32),v.v)) }
+    else { this.putElem(c,bt,et,dst,len,v) }
+    this.emit(FI.Store(64,mfAddr(dst,8),next))
+    this.cowAdd(c.core.cowChainP(p))
+  } else if (op is MfSliceOp.BufAppend) {
+    val s = this.slicePlace(c,ps[1],false)
+    val ptr = this.materialize(s.addr)
+    val cell = this.bufCell(c,p)
+    val h = this.cellHandle(cell)
+    val len = this.lenOf(h)
+    val total = this.bin(0,64,len,s.len,b"len")
+    val dst = this.reserveH(c,bt,h,total)
+    this.emit(FI.Store(64,cell,dst))
+    val some = this.bin(14,64,s.len,lword(0),b"nonempty")
+    val saved = this.begin()
+    val bytes = if (esz == 1) s.len else this.bin(2,64,s.len,lword(esz.toU128()),b"nbytes")
+    val dp = this.materialize(FAddr(dst,len,esz,32))
+    this.emit(FI.CopyBytes(mfAddr(dp,0),mfAddr(ptr,0),bytes))
+    this.emit(FI.Store(64,mfAddr(dst,8),total))
+    this.heapRange(c,bt,true,dst,len,total)
+    this.endGuard(saved,some)
+  } else if (op is MfSliceOp.BufSwap) { this.bufSwap(c,ps,args) }
+  else if (op is MfSliceOp.BufResize || op is MfSliceOp.BufResizeUninit || op is MfSliceOp.BufTruncate) {
+    this.bufResize(c,p,args,op is MfSliceOp.BufTruncate,op is MfSliceOp.BufResizeUninit)
+  } else { return this.fail(b"malformed Buf operation") }
+  mfAbsent()
+}

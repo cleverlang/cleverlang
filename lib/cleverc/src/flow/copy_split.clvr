@@ -1,0 +1,134 @@
+package cleverc
+
+
+data MfCopyField(val off: U64,val w: U64)
+data MfCopyEnv(val fields: Buf<Buf<MfCopyField>>,val cands: Buf<U8>,val long: Buf<U8>,val promotedOnly: Bool)
+data MfCopyState(val next: U64,val temps: Buf<FLocal>)
+fun mfPtrBase(a: FAddr): Bool = a.base.w == 0 && a.index.w == 255
+partial fun MfCopyEnv.field(&mut this,a: FAddr,w: U64) {
+  if (mfPtrBase(a)) { this.fields[a.base.v.truncU64()].push(MfCopyField(a.offset,w)) }
+}
+partial fun MfCopyEnv.rel(&this,a: FAddr,n: U64,known: &mut Buf<MfCopyField>) {
+  if (!mfPtrBase(a)) { return }
+  val d = a.base.v.truncU64()
+  var j = this.fields[d].len
+  while (j > 0) {
+    j = j-1
+    val f = this.fields[d][j]
+    if (a.offset <= f.off && f.off-a.offset < n) { known.push(MfCopyField(f.off-a.offset,f.w)) }
+    else if (f.off < a.offset && a.offset-f.off < mfBytes(f.w)) { known.push(MfCopyField(0,128)) }
+  }
+}
+partial fun mfCopyPlan(known: &Buf<MfCopyField>,n: U64,ad: U64,asrc: U64): Buf<MfCopyField> {
+  var out = Buf<MfCopyField>()
+  var pos = 0u64
+  while (pos < n) {
+    var w = 0u64
+    var next = n
+    for (j in 0u64 until known.len) {
+      val f = known[j]
+      if (f.w == 128) { return Buf<MfCopyField>() }
+      if (f.off == pos) {
+        if (w != 0 && w != f.w) { return Buf<MfCopyField>() }
+        w = f.w
+      } else if (pos < f.off && f.off < next) { next = f.off }
+    }
+    val gap = next-pos
+    if (w == 0) {
+      var k = 8u64
+      while (k > 1 && (gap%k != 0 || (ad+pos)%k != 0 || (asrc+pos)%k != 0)) { k = k/2 }
+      if (k == 1) {
+        k = 8
+        while (k > 1 && (k > gap || (ad+pos)%k != 0 || (asrc+pos)%k != 0)) { k = k/2 }
+      }
+      w = k*8
+    }
+    if (mfBytes(w) > gap) { return Buf<MfCopyField>() }
+    out.push(MfCopyField(pos,w))
+    pos = pos+mfBytes(w)
+  }
+  out
+}
+partial fun MfCopyState.split(&mut this,env: &MfCopyEnv,d: FAddr,s: FAddr,n: U64,out: &mut Buf<FI>): Bool {
+  if (n == 0 || n > 256) { return false }
+  val bd = mfPtrBase(d) && env.cands[d.base.v.truncU64()] != 0
+  val bs = mfPtrBase(s) && env.cands[s.base.v.truncU64()] != 0
+  if (!bd && !bs) { return false }
+  val promoted = (bd && env.long[d.base.v.truncU64()] != 0) || (bs && env.long[s.base.v.truncU64()] != 0)
+  if ((env.promotedOnly || n > 64) && !promoted) { return false }
+  var known = Buf<MfCopyField>()
+  env.rel(d,n,known)
+  env.rel(s,n,known)
+  val plan = mfCopyPlan(known,n,d.offset,s.offset)
+  var stores = Buf<FI>()
+  for (j in 0u64 until plan.len) {
+    val t = this.next
+    val f = plan[j]
+    this.next = t+1
+    this.temps.push(FLocal(t,b"copy",mfBv(f.w),false,0))
+    out.push(FI.Load(t,f.w,FAddr(s.base,s.index,s.scale,s.offset+f.off)))
+    stores.push(FI.Store(f.w,FAddr(d.base,d.index,d.scale,d.offset+f.off),lloc(t)))
+  }
+  out.append(stores)
+  plan.len > 0
+}
+partial fun MfCopyState.rw(&mut this,env: &MfCopyEnv,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Memcpy) {
+      if (!this.split(env,i.dst,i.src,i.size,out)) { out.push(i.share()) }
+    } else {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.rw(env,bs,ids[k]) }
+      out.push(mfRebuild(i,ids))
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun mfSplitWith(env: &MfCopyEnv,bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  var s = MfCopyState(mfNext(f),Buf<FLocal>())
+  val id = s.rw(env,bs,f.body)
+  if (s.temps.len > 0) {
+    f.locals.append(s.temps)
+    f.body = id
+    mfPromoteCert(bs,f)
+  }
+}
+partial fun mfSplitFn(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,promotedOnly: Bool) {
+  val n = mfNext(f)
+  var cands = Buf<U8>.zeros(n)
+  var found = false
+  for (j in 0u64 until bs[f.body].len) {
+    val i = bs[f.body][j].share()
+    if (i is FI.Alloca && i.size != 0 && i.size <= 256) { cands[i.d] = 1; found = true }
+  }
+  if (!found) { return }
+  var env = MfCopyEnv(Buf<Buf<MfCopyField>>(),cands.share(),cands,false)
+  for (j in 0u64 until n) { env.fields.push(Buf<MfCopyField>()) }
+  val ps = mfAll(bs,f.body)
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Load) { env.field(i.addr,i.w) }
+    if (i is FI.Store) { env.field(i.addr,i.w) }
+  }
+  val base = bs.len
+  var trial = f.share()
+  mfSplitWith(env,bs,trial)
+  for (j in 0u64 until bs[trial.body].len) {
+    val i = bs[trial.body][j].share()
+    if (i is FI.Alloca) { env.long[i.d] = 0 }
+  }
+  bs.truncate(base)
+  env.promotedOnly = promotedOnly
+  mfSplitWith(env,bs,f)
+}
+partial fun mfCopySplit(m: &mut FModule,promotedOnly: Bool) {
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    mfSplitFn(m.bodies,f,promotedOnly)
+    m.funcs[j] = f
+  }
+  mfCompact(m)
+}

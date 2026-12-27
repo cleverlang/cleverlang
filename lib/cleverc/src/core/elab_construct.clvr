@@ -1,0 +1,223 @@
+package cleverc
+
+// Elab.lean 6865–7032 and 8936–8972.
+fun fieldDefaults(fs: &Buf<SyntaxField>): Buf<U64?> {
+  var ds = Buf<U64?>()
+  for (i in 0u64 until fs.len) { ds.push(fs[i].fallback) }
+  ds
+}
+fun St.variantDefaults(&this,n: &Bytes,v: &Bytes): Buf<U64?> {
+  val k = this.findDecl(n)
+  if (k != null) {
+    val d = this.decls[k].share()
+    if (d.kind == DeclKind.Enum) {
+      for (i in 0u64 until d.variants.len) {
+        if (coreEq(d.variants[i].name,v)) { return fieldDefaults(d.variants[i].fields) }
+      }
+    }
+  }
+  Buf<U64?>()
+}
+fun fieldSig(fs: &Buf<FieldDef>,vars: Buf<Bytes>,ret: U64): FunSig {
+  var ps = Buf<Param>()
+  for (i in 0u64 until fs.len) { ps.push(Param(Pos(0u64,0u64),fs[i].name.share(),fs[i].ty,BorrowMode.Own,0u64)) }
+  FunSig(ps,ret,vars,0u64)
+}
+fun ElabContext.fieldOrder(&this,p: Pos,what: &Bytes,fs: &Buf<FieldDef>,args: &Buf<SyntaxArg>,defaults: &Buf<U64?>): Result<Buf<U64>,Bytes> {
+  var ns = Buf<Bytes>()
+  var optional = Buf<Bool>()
+  for (i in 0u64 until fs.len) { ns.push(fs[i].name.share()) }
+  for (i in 0u64 until defaults.len) { optional.push(defaults[i] != null) }
+  var last = false
+  if (fs.len != 0u64) {
+    val ft = this.s.fnSig(this.a.types.ts[fs[fs.len-1u64].ty])
+    last = ft != null
+  }
+  matchArgs(p,what,ns,args,optional,last)
+}
+fun fieldValues(cs: &Buf<CallArg>): Buf<U64> {
+  var es = Buf<U64>()
+  for (i in 0u64 until cs.len) {
+    val c = cs[i]
+    if (c is CallArg.Val) { es.push(c.e) }
+  }
+  es
+}
+partial fun ElabContext.mkValueNew(&mut this,h: &ResolveHooks,p: Pos,rn: &Bytes,es: &Buf<U64>): Result<U64,Bytes> {
+  val name = coreCat(rn,b"$new")
+  val k = this.s.findDecl(name)
+  if (k != null) {
+    val x = this.s.decls[k].extra.share()
+    if (x is DeclExtra.Func) {
+      val sg = this.getSig(h,p,x.d)?
+      this.s.f.calls = corePrepend(NamePos(x.d.name.share(),p),this.s.f.calls)
+      var cs = Buf<CallArg>()
+      for (i in 0u64 until es.len) { cs.push(CallArg.Val(es[i])) }
+      return Ok(this.a.addExpr(Expr.Call(sg.ret,p,x.d.name.share(),cs)))
+    }
+  }
+  Err(p.errorAt(coreEnclose(b"internal error: no constructor `",name,b"`")))
+}
+partial fun ElabContext.fieldTemp(&mut this,lets: &mut Buf<U64>,p: Pos,e: U64,t: U64,track: Bool): U64 {
+  val n = this.s.f.freshTemp()
+  if (track) { val a = this.a.share(); this.s.setRangeOf(a,n,e) }
+  lets.push(this.a.addStmt(Stmt.Let(p,n.share(),t,false,e)))
+  this.a.addExpr(Expr.Var(t,n,BorrowMode.Own))
+}
+fun CoreArena.constructFields(&mut this,t: U64,n: &Bytes,v: U64?,es: Buf<U64>): U64 {
+  if (v != null) { return this.addExpr(Expr.Construct(t,v,es)) }
+  this.addExpr(Expr.Record(t,corePart(n,0u64,n.len),es))
+}
+partial fun ElabContext.elabFields(&mut this,h: &ResolveHooks,p: Pos,t: U64,n: &Bytes,v: U64?,fs: &Buf<FieldDef>,
+    args: &Buf<SyntaxArg>,defaults: &Buf<U64?>,checked: Bool): Result<U64,Bytes> {
+  val what = if (v == null) coreEnclose(b"record `",n,b"`") else coreEnclose(b"variant `",n,b"`")
+  val order = this.fieldOrder(p,what,fs,args,defaults)?
+  var lets = Buf<U64>()
+  var es = Buf<U64>()
+  if (order.len < fs.len) {
+    val sg = fieldSig(fs,Buf<Bytes>(),t)
+    val setup = this.elabWithDefaults(h,what,defaults,sg,order,args)?
+    es = fieldValues(setup.args)
+    lets = setup.lets.share()
+  } else if (isStrictlyIncreasing(order)) {
+    for (i in 0u64 until fs.len) { es.push(this.elabExpr(h,args[i].value,Some(fs[i].ty))?) }
+  } else {
+    for (i in 0u64 until fs.len) { es.push(0u64) }
+    for (i in 0u64 until order.len) {
+      val k = order[i]
+      val e = this.elabExpr(h,args[i].value,Some(fs[k].ty))?
+      es[k] = this.fieldTemp(lets,args[i].pos,e,fs[k].ty,v == null)
+    }
+  }
+  val e = if (checked) this.mkValueNew(h,p,n,es)? else this.a.constructFields(t,n,v,es)
+  Ok(this.a.withLets(lets,e))
+}
+partial fun ElabContext.elabVariantCons(&mut this,h: &ResolveHooks,p: Pos,t: U64,v: U64,vd: &VariantDef,args: &Buf<SyntaxArg>): Result<U64,Bytes> {
+  val ty = this.a.types.ts[t].share()
+  val ds = if (ty is Ty.Adt) this.s.variantDefaults(ty.name,vd.name) else Buf<U64?>()
+  this.elabFields(h,p,t,vd.name,Some(v),vd.fields,args,ds,false)
+}
+partial fun ElabContext.elabRecordCons(&mut this,h: &ResolveHooks,p: Pos,rn: &Bytes,args: &Buf<SyntaxArg>,exp: U64?,tas: Buf<U64>?): Result<U64,Bytes> {
+  val minted = coreEq(rn,b"Perm") && this.s.f.inUnsafe
+  val model = this.s.capModelOf(rn)
+  val own = sameOptName(this.s.f.capMember.share(),Some(corePart(rn,0u64,rn.len)))
+  if ((model != null && !own && !minted) || this.s.holdsCap(this.sx,rn) != null) {
+    return Err(p.errorAt(coreEnclose(b"cannot construct capability `",rn,b"`: a capability enters a program only as a parameter of `main` or of an `export` (SPEC-v3 §4.4)")))
+  }
+  val dd = this.getData(h,p,rn)?
+  val err = checkPrivate(p,dd,null)
+  if (err != null) { return Err(err) }
+  if (dd.tparams.len != 0u64) { return this.elabGenericCons(h,p,dd,null,args,exp,tas) }
+  val t = this.a.types.intern(Ty.Record(corePart(rn,0u64,rn.len)))
+  val ok = this.expect(p,exp,t)?
+  val k = this.s.findDecl(rn)
+  if (k == null) { return Err(p.errorAt(coreEnclose(b"internal error: no declaration of `",rn,b"`"))) }
+  if (this.s.decls[k].kind != DeclKind.Data) { return Err(p.errorAt(coreEnclose(b"internal error: no declaration of `",rn,b"`"))) }
+  val checked = this.s.valueReq(k) && !coreEq(this.s.f.fname,coreCat(rn,b"$new"))
+  val ds = fieldDefaults(this.s.decls[k].fields)
+  this.elabFields(h,p,t,rn,null,dd.fields,args,ds,checked)
+}
+
+partial fun ElabContext.elabGenericCons(&mut this,h: &ResolveHooks,p: Pos,d: &DataDef,vr: VariantLookup?,
+    args: &Buf<SyntaxArg>,exp: U64?,tas: Buf<U64>?): Result<U64,Bytes> {
+  val vars = d.tparams.share()
+  val what = if (vr != null) coreEnclose(d.name,b".",vr.variant.name) else d.name.share()
+  var sigma = Buf<NamedTy>()
+  if (tas != null) {
+    if (tas.len != vars.len) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",d.name,b"` takes "),coreNat(vars.len),b" type argument(s), found "),coreNat(tas.len)))) }
+    for (i in 0u64 until vars.len) {
+      val t = this.resolveTy(h,tas[i])?
+      val err = this.a.types.checkTyArg(this.sx.types[tas[i]].position(),d.name,vars[i],t)
+      if (err != null) { return Err(err) }
+      sigma.push(NamedTy(vars[i].share(),t))
+    }
+  } else if (exp != null) {
+    val hint = this.a.types.ts[exp].share()
+    if (hint is Ty.Adt) {
+      if (coreEq(hint.name,d.name) && hint.args.len == vars.len) {
+        for (i in 0u64 until vars.len) { sigma.push(NamedTy(vars[i].share(),hint.args[i])) }
+      }
+    }
+  }
+  val fs = if (vr != null) vr.variant.fields.share() else d.fields.share()
+  var ds = Buf<U64?>()
+  if (vr != null) { ds = this.s.variantDefaults(d.name,vr.variant.name) }
+  else {
+    val k = this.s.findDecl(d.name)
+    if (k != null) { if (this.s.decls[k].kind == DeclKind.Data) { ds = fieldDefaults(this.s.decls[k].fields) } }
+  }
+  val order = this.fieldOrder(p,coreEnclose(b"`",what,b"`"),fs,args,ds)?
+  var es = Buf<U64>()
+  for (k in 0u64 until fs.len) { es.push(0u64) }
+  var deferred = Buf<U64>()
+  for (i in 0u64 until order.len) {
+    val k = order[i]
+    val f = fs[k].share()
+    val a = args[i].share()
+    val closed = this.a.types.closedTy(f.ty,vars,sigma)
+    if (!closed && this.sx.needsContext(a.value)) { deferred.push(i) }
+    else {
+      val hint = if (closed) Some(this.a.types.subst(f.ty,sigma)) else null
+      val e = this.elabExpr(h,a.value,hint)?
+      if (this.a.untypedDiv(e)) { return Err(a.pos.errorAt(coreEnclose(coreEnclose(b"cannot infer the type of field `",f.name,b"` of `"),what,b"` from an expression that never returns"))) }
+      val t = this.a.exprs[e].typeId()
+      val next = this.a.types.matchTy(vars,sigma,f.ty,t)
+      if (next == null) {
+        val ty = this.a.types.subst(f.ty,sigma)
+        return Err(a.pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: field `",f.name,b"` of `"),what,b"` expects "),this.a.types.render(ty),b", found "),this.a.types.render(t))))
+      }
+      sigma = next
+      es[k] = e
+    }
+  }
+  for (j in 0u64 until deferred.len) {
+    val i = deferred[j]
+    val k = order[i]
+    val f = fs[k].share()
+    val a = args[i].value
+    if (!this.a.types.closedTy(f.ty,vars,sigma)) {
+      return Err(this.sx.exprs[a].position().errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot infer the type of field `",f.name,b"` of `"),what,b"`: add a suffix (e.g. `5u64`) or write `"),d.name,b"<"),coreJoin(vars,b", "),b">`")))
+    }
+    val ty = this.a.types.subst(f.ty,sigma)
+    es[k] = this.elabExpr(h,a,Some(ty))?
+  }
+  var lets = Buf<U64>()
+  if (order.len < fs.len) {
+    var given = missingArgs(fs.len)
+    for (i in 0u64 until order.len) {
+      val k = order[i]
+      val t = this.a.exprs[es[k]].typeId()
+      given[k] = Some(this.argumentTemp(lets,args[i].pos,es[k],t))
+    }
+    val sg = fieldSig(fs,vars.share(),0u64)
+    val setup = this.completeDefaults(h,p,what,ds,sg,given,lets,sigma)?
+    es = fieldValues(setup.args)
+    lets = setup.lets.share()
+    sigma = setup.sigma.share()
+  }
+  var ts = Buf<U64>()
+  for (i in 0u64 until vars.len) {
+    val v = vars[i].share()
+    val t = lookupTy(sigma,v)
+    if (t == null) {
+      val vs = coreJoin(vars,b", ")
+      val how = if (vr != null) coreEnclose(coreEnclose(b"annotate the expected type (`val x: ",d.name,b"<"),vs,b"> = ..`)") else coreEnclose(coreEnclose(b"write `",d.name,b"<"),vs,b">(..)` or annotate the expected type")
+      return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"cannot infer ",v,b" in `"),what,b"`: "),how)))
+    }
+    val err = this.a.types.checkTyArg(p,d.name,v,t)
+    if (err != null) { return Err(err) }
+    ts.push(t)
+  }
+  val t = this.a.types.intern(Ty.Adt(d.name.share(),ts))
+  val ok = this.expect(p,exp,t)?
+  if (lets.len == 0u64 && !isStrictlyIncreasing(order)) {
+    for (i in 0u64 until order.len) {
+      val k = order[i]
+      val ty = this.a.exprs[es[k]].typeId()
+      es[k] = this.fieldTemp(lets,args[i].pos,es[k],ty,false)
+    }
+  }
+  val v = if (vr != null) Some(vr.index) else null
+  val r = this.a.constructFields(t,d.name,v,es)
+  Ok(this.a.withLets(lets,r))
+}
