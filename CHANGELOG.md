@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`clever wgsl` compiles `atomicAdd`:** the storage and `@shared` arrays it writes are declared `array<atomic<u32>>`, and their other reads and writes use `atomicLoad` and `atomicStore`. All other arrays stay plain. `Array<T>` buffers of host-chosen length compile to WGSL too; texture tables, and `atomicAdd` in a vertex shader, are refused.
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
