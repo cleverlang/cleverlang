@@ -23,6 +23,11 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.Blast.share
 #print axioms Clever.Kernel.Blast.iteE
 #print axioms Clever.Kernel.Blast.trans
+#print axioms Clever.Kernel.Blast.Binds.push
+#print axioms Clever.Kernel.Blast.readE
+#print axioms Clever.Kernel.Blast.claimBit
+#print axioms Clever.Kernel.checkBVBin_sound
+#print axioms Clever.Kernel.Env.set_get
 #print axioms Clever.Kernel.goal_eval
 #print axioms Clever.Kernel.den_eq
 #print axioms Clever.Kernel.inferP_sound
@@ -93,6 +98,7 @@ read-over-write laws, extensionality over chains of writes, and the evaluation l
 included (`Clever/Kernel/FromCoreSound.lean`, SPEC-v3 §9.7). -/
 
 #print axioms Clever.Kernel.FromCoreSound.all
+#print axioms Clever.Kernel.FromCoreSound.finish_ok
 #print axioms Clever.Kernel.FromCoreSound.law_sound
 #print axioms Clever.Kernel.FromCoreSound.law_valid
 #print axioms Clever.Kernel.FromCoreSound.ensures_sound

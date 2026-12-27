@@ -147,6 +147,9 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
     let mut errS := 0
     for f in candidates core do
       let .ok (ps, some k) := FromCore.func core f.name | continue
+      -- the form with named values too, which `func` returns only when the plain one is too large
+      let .ok (_, some ks) := FromCore.funcWith core f.name true
+        | bad := bad + 1; IO.println s!"MISMATCH {f.name}: translated without sharing but not with it"; continue
       funcs := funcs + 1
       for xs in inputs (ps.map (tyWidth ·.2)) n (f.name.hash.toNat + 1) do
         calls := calls + 1
@@ -156,6 +159,11 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
             | .ok v => (interpVal v).getD "?"
             | .error _ => "trap"
           | .error e => s!"error: {e}"
+        let sv := kernelEval ks (toArgs ps xs)
+        if sv != iv then
+          bad := bad + 1
+          if bad ≤ 20 then
+            IO.println s!"MISMATCH {f.name} {" ".intercalate (xs.map toString)}: kernel with sharing {sv}, interpreter {iv}"
         if kv != iv then
           bad := bad + 1
           if bad ≤ 20 then

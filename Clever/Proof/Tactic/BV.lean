@@ -175,6 +175,7 @@ where
     | _, .ite c a b => do hashVisit; pure (mix 13 [← go c, ← go a, ← go b])
     | _, .assert c a => do hashVisit; pure (mix 14 [← go c, ← go a])
     | _, .seq a b => do hashVisit; pure (mix 15 [← go a, ← go b])
+    | _, .letE (w := w) i a b => do hashVisit; pure (mix 16 [num i, num w, ← go a, ← go b])
   hex (x : UInt64) : String :=
     let ds := Nat.toDigits 16 x.toNat
     String.ofList (List.replicate (16 - ds.length) '0' ++ ds)

@@ -5,7 +5,7 @@ import Clever.Kernel.AC
 
 **`tauto`.** A claim that cannot trap is read as a propositional formula: `true`/`false`, `!`,
 `&&`, `||`, Boolean `==` and `if` are connectives; every other Boolean subterm (a comparison
-of words, an `assert`, a `seq`) is an **atom**, and equal atoms are the same proposition. The
+of words, an `assert`, a `seq`, a `letE`) is an **atom**, and equal atoms are the same proposition. The
 checker first puts the claim in AC canonical form (`Clever/Kernel/AC.lean`, so `a & b == c` and
 `c == b & a` are one atom), then evaluates it under every truth assignment of its distinct atoms
 (`tautAll`). Every real assignment of the variables gives its atoms some truth values, so a
@@ -32,7 +32,7 @@ def peval (σ : List (Tm .bool × Bool)) : Tm .bool → Bool
   | .bor a b => peval σ a || peval σ b
   | .beq a b => peval σ a == peval σ b
   | .ite c a b => if peval σ c then peval σ a else peval σ b
-  | x@(.cmp ..) | x@(.assert ..) | x@(.seq ..) => lookupA σ x
+  | x@(.cmp ..) | x@(.assert ..) | x@(.seq ..) | x@(.letE ..) => lookupA σ x
 
 /-- The atoms of a formula. -/
 def atoms : Tm .bool → List (Tm .bool)
@@ -40,7 +40,7 @@ def atoms : Tm .bool → List (Tm .bool)
   | .bnot a => atoms a
   | .band a b | .bor a b | .beq a b => atoms a ++ atoms b
   | .ite c a b => atoms c ++ atoms a ++ atoms b
-  | x@(.cmp ..) | x@(.assert ..) | x@(.seq ..) => [x]
+  | x@(.cmp ..) | x@(.assert ..) | x@(.seq ..) | x@(.letE ..) => [x]
 
 /-- Without repetitions. -/
 def nub : List (Tm .bool) → List (Tm .bool)
@@ -98,7 +98,7 @@ theorem peval_agrees (A : Env) (σ : List (Tm .bool × Bool)) (hσ : Agrees A σ
     simp only [peval, val, peval_agrees A σ hσ c (fun x hx => h x (Or.inl (Or.inl hx))),
       peval_agrees A σ hσ a (fun x hx => h x (Or.inl (Or.inr hx))),
       peval_agrees A σ hσ b (fun x hx => h x (Or.inr hx))]
-  | .cmp .., h | .assert .., h | .seq .., h => by
+  | .cmp .., h | .assert .., h | .seq .., h | .letE .., h => by
     simp only [peval]
     exact lookupA_agrees A σ hσ _ (h _ (by simp [atoms]))
 

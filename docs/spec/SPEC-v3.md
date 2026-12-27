@@ -5727,7 +5727,14 @@ not compile code; every program still runs on all four, and wasm-direct as befor
   blocks, `val`/`var`/assignment to locals,
   calls of non-recursive functions with by-value scalar parameters (unfolded; `requires`
   traps), `for` over literal bounds (unrolled, at most 64 iterations), `return` as the last
-  statement. Terms above 100,000 nodes are refused. Signed integers, arrays, records,
+  statement. A local is substituted into its uses. A term that this takes above 100,000
+  nodes is translated again **with sharing** (2026-12-27): every value that is not a variable
+  or a literal is named once by a kernel `let` (`Tm.letE`), so a chain of calls that each use
+  their argument several times grows with the program and not with the number of paths. The
+  `let` is strict: a bound value that traps traps the term, used or not. The bit-blaster
+  translates a bound value once; the arithmetic rules and `rewrite` do not look inside a
+  `let`. A term above 100,000 nodes with sharing too is refused. `clever kernel diff` tests
+  both forms (`tests/kernel/let_dag.clvr`, `let_rules.lean`). Signed integers, arrays, records,
   slices, enums, heap values, `while`, early `return`, recursion and externs are refused
   with `not in the kernel fragment: …`. It is **proven** (2026-11-15, stream `kernel-trust`,
   below: *The word translation, proven*) against `CoreSem`, and `CoreSem` is **trusted and

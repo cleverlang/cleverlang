@@ -38,6 +38,7 @@ inductive UTm where
   | ite (c a b : UTm)
   | assert (c a : UTm)
   | seq (a b : UTm)
+  | letE (i w : Nat) (a b : UTm)
   deriving BEq, Inhabited, Repr
 
 def erase : Tm t → UTm
@@ -56,6 +57,7 @@ def erase : Tm t → UTm
   | .ite c a b => .ite (erase c) (erase a) (erase b)
   | .assert c a => .assert (erase c) (erase a)
   | .seq a b => .seq (erase a) (erase b)
+  | .letE (w := w) i a b => .letE i w (erase a) (erase b)
 
 def UTm.ty : UTm → Option Ty
   | .var _ w | .lit w _ => some (.bv w)
@@ -63,7 +65,7 @@ def UTm.ty : UTm → Option Ty
   | .bin _ a _ | .not a => a.ty
   | .cast v _ => some (.bv v)
   | .extract _ len _ => some (.bv len)
-  | .ite _ a _ | .assert _ a | .seq _ a => a.ty
+  | .ite _ a _ | .assert _ a | .seq _ a | .letE _ _ _ a => a.ty
 
 /-- Rebuild a typed term (`none` if `u` is not a term of type `t`). Literals keep the value
 `erase` gave them, so `toTm? (erase x) t` is `x` with each literal reduced mod `2^w` (which
@@ -97,6 +99,7 @@ partial def UTm.toTm? : UTm → (t : Ty) → Option (Tm t)
   | .seq a b, t => do
     let s ← a.ty
     pure (.seq (← a.toTm? s) (← b.toTm? t))
+  | .letE i w a b, t => do pure (.letE i (← a.toTm? (.bv w)) (← b.toTm? t))
   | _, _ => none
 
 /-- Literals reduced mod `2^w` (meaning-preserving; makes `erase` and `toTm?` inverse). -/
@@ -116,6 +119,7 @@ def normLits : Tm t → Tm t
   | .ite c a b => .ite (normLits c) (normLits a) (normLits b)
   | .assert c a => .assert (normLits c) (normLits a)
   | .seq a b => .seq (normLits a) (normLits b)
+  | .letE i a b => .letE i (normLits a) (normLits b)
 
 /-- First-order matching: `pat`'s variables below `n` are pattern variables. -/
 partial def mtch (n : Nat) (pat u : UTm) (σ : Array (Option UTm)) : Option (Array (Option UTm)) :=
@@ -140,10 +144,11 @@ partial def mtch (n : Nat) (pat u : UTm) (σ : Array (Option UTm)) : Option (Arr
   | .ite c a b, .ite c' a' b' => mtch n c c' σ >>= mtch n a a' >>= mtch n b b'
   | _, _ => none
 
-/-- Every subterm, outermost first. -/
+/-- Every subterm, outermost first. A `letE` is one piece: the kernel's `Tm.replace` does not go
+under the binder, so nothing inside it can be rewritten. -/
 partial def subterms (u : UTm) : List UTm :=
   u :: match u with
-  | .var .. | .lit .. | .blit _ => []
+  | .var .. | .lit .. | .blit _ | .letE .. => []
   | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
     subterms a ++ subterms b
   | .not a | .cast _ a | .extract _ _ a | .bnot a => subterms a
@@ -154,7 +159,7 @@ partial def abstr (s : UTm) (y w : Nat) (u : UTm) : UTm :=
   if u == s then .var y w else
   let f := abstr s y w
   match u with
-  | .var .. | .lit .. | .blit _ => u
+  | .var .. | .lit .. | .blit _ | .letE .. => u
   | .bin op a b => .bin op (f a) (f b)
   | .not a => .not (f a)
   | .cast v a => .cast v (f a)
@@ -168,12 +173,13 @@ partial def abstr (s : UTm) (y w : Nat) (u : UTm) : UTm :=
   | .assert c a => .assert (f c) (f a)
   | .seq a b => .seq (f a) (f b)
 
-/-- `(index, width)` of every variable read. -/
+/-- `(index, width)` of every (free) variable read. -/
 def vars : Tm t → List (Nat × Nat)
   | .var i w => [(i, w)]
   | .lit .. | .blit _ => []
   | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b | .assert a b =>
     vars a ++ vars b
+  | .letE i a b => vars a ++ (vars b).filter (·.1 != i)
   | .not a | .cast _ a | .extract _ _ a | .bnot a => vars a
   | .ite c a b => vars c ++ vars a ++ vars b
 
@@ -299,7 +305,7 @@ def rewriteAll (L : Lemma) (g : Tm .bool) (limit : Nat := 256) :
 
 /-- Close by evaluation or by splitting every input (at most `maxBits` bits in all). -/
 partial def decideP (g : Tm .bool) (maxBits : Nat := 16) : EM Proof := do
-  if g.varBound == 0 then
+  if g.closedIn [] then
     if den someEnv g == some true then return .eval g
     throw s!"decide: the claim is false: {short g}"
   let vs := (vars g).eraseDups
@@ -323,7 +329,8 @@ private def hasNonlinearOp : Tm t → Bool
     (match b with | .lit .. => false | _ => true) || hasNonlinearOp a || hasNonlinearOp b
   | .bin .mul a b =>
     (match a, b with | .lit .., _ | _, .lit .. => false | _, _ => true) || hasNonlinearOp a || hasNonlinearOp b
-  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
+  | .letE _ a b =>
     hasNonlinearOp a || hasNonlinearOp b
   | .not a | .cast _ a | .extract _ _ a | .bnot a => hasNonlinearOp a
   | .ite c a b => hasNonlinearOp c || hasNonlinearOp a || hasNonlinearOp b
@@ -336,7 +343,8 @@ private def hasBitwiseOp : Tm t → Bool
     (match b with | .lit .. => false | _ => true) || hasBitwiseOp a || hasBitwiseOp b
   | .bin .lshr a b =>
     (match b with | .lit .. => false | _ => true) || hasBitwiseOp a || hasBitwiseOp b
-  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
+  | .letE _ a b =>
     hasBitwiseOp a || hasBitwiseOp b
   | .cast _ a | .extract _ _ a | .bnot a => hasBitwiseOp a
   | .ite c a b => hasBitwiseOp c || hasBitwiseOp a || hasBitwiseOp b

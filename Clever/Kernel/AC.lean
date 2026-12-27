@@ -106,7 +106,7 @@ theorem evalW_perm (A : Env) (op : BOp) (h : op.isAC = true) {l₁ l₂ : List (
 def flatW (op : BOp) : Tm (.bv w) → List (Tm (.bv w))
   | .bin op' a b => if op' = op then flatW op a ++ flatW op b else [.bin op' a b]
   | x@(.var ..) | x@(.lit ..) | x@(.not ..) | x@(.cast ..) | x@(.extract ..) | x@(.ite ..)
-  | x@(.assert ..) | x@(.seq ..) => [x]
+  | x@(.assert ..) | x@(.seq ..) | x@(.letE ..) => [x]
 
 theorem evalW_single (A : Env) (op : BOp) (h : op.isAC = true) (x : Tm (.bv w)) :
     evalW A op [x] = val A x := by
@@ -120,7 +120,8 @@ theorem evalW_flatW (A : Env) (op : BOp) (h : op.isAC = true) :
     · rename_i he; subst he
       rw [evalW_append A _ h, evalW_flatW A _ h a, evalW_flatW A _ h b]; rfl
     · exact evalW_single A op h _
-  | .var .. | .lit .. | .not .. | .cast .. | .extract .. | .ite .. | .assert .. | .seq .. => by
+  | .var .. | .lit .. | .not .. | .cast .. | .extract .. | .ite .. | .assert .. | .seq ..
+  | .letE .. => by
     simp only [flatW]; exact evalW_single A op h _
 
 /-- A chain rebuilt right-nested. -/
@@ -164,7 +165,7 @@ def flatB (conj : Bool) : Tm .bool → List (Tm .bool)
   | .band a b => if conj then flatB conj a ++ flatB conj b else [.band a b]
   | .bor a b => if conj then [.bor a b] else flatB conj a ++ flatB conj b
   | x@(.blit _) | x@(.cmp ..) | x@(.bnot _) | x@(.beq ..) | x@(.ite ..) | x@(.assert ..)
-  | x@(.seq ..) => [x]
+  | x@(.seq ..) | x@(.letE ..) => [x]
 
 theorem evalB_single (A : Env) (conj : Bool) (x : Tm .bool) : evalB A conj [x] = val A x := by
   cases conj <;> simp [evalB, bop]
@@ -182,7 +183,8 @@ theorem evalB_flatB (A : Env) (conj : Bool) : (x : Tm .bool) → evalB A conj (f
     · exact evalB_single A _ _
     · rename_i hc; simp only [Bool.not_eq_true] at hc; subst hc
       rw [evalB_append, evalB_flatB A _ a, evalB_flatB A _ b]; simp [bop, val]
-  | .blit _ | .cmp .. | .bnot _ | .beq .. | .ite .. | .assert .. | .seq .. => by
+  | .blit _ | .cmp .. | .bnot _ | .beq .. | .ite .. | .assert .. | .seq ..
+  | .letE .. => by
     simp only [flatB]; exact evalB_single A _ _
 
 def buildB (conj : Bool) : List (Tm .bool) → Tm .bool
@@ -231,10 +233,11 @@ def canon : Tm t → Tm t
   | .ite c a b => .ite (canon c) (canon a) (canon b)
   | .assert c a => .assert (canon c) (canon a)
   | .seq a b => .seq (canon a) (canon b)
+  | .letE i a b => .letE i (canon a) (canon b)
 
 theorem val_canon (A : Env) : ∀ {t : Ty} (x : Tm t), val A (canon x) = val A x := by
   intro t x
-  induction x with
+  induction x generalizing A with
   | var | lit | blit => rfl
   | bin op a b iha ihb =>
     simp only [canon]
@@ -264,6 +267,7 @@ theorem val_canon (A : Env) : ∀ {t : Ty} (x : Tm t), val A (canon x) = val A x
   | beq a b iha ihb | seq a b iha ihb => simp only [canon, val, iha, ihb]
   | ite c a b ihc iha ihb => simp only [canon, val, ihc, iha, ihb]
   | assert c a ihc iha => simp only [canon, val, iha]
+  | letE i a b iha ihb => simp only [canon, val, iha, ihb]
 
 /-! ## The rule -/
 
