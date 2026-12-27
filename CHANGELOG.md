@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Unix domain sockets:** `net.connectUnix(fs, path)` and `net.listenUnix(fs, path)`; `accept`, `recv`, `send`, pollers and the async operations work on them as on TCP. The path is one of the `Fs` given (below its directory, no symbolic links), so `Net` alone cannot name or create a file.
 - **`net.setKeepAlive(c, idle, interval, count)`:** TCP keepalive, in seconds; `idle` 0 turns it off.
 
+### Added
+
+- **Signed int8 matrix intrinsics:** `smmlaI8` (2×8 by 8×2 tile, Arm I8MM), `sdotI8` (four-way signed dot, Arm DOTPROD) and `smeGemmI8` (16×16 tile over packed panels, Arm SME). They are safe and `@noabort(strict)`. Without the instructions, and on the interpreter, wasm and JS, the reference body gives the same results (SPEC-v1 §8.2).
+
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.

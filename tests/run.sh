@@ -187,10 +187,12 @@ inputs: tests/names/ Clever/Core/
 python3 tests/names/check.py
 
 @@ hardware intrinsics: prelude checks, instruction = reference (tests/hw)
-inputs: Clever/Tests/Hw.lean tests/hw/ tests/models/crypto/aes_model.py tests/models/crypto/keccak_ref.py
+inputs: Clever/Tests/Hw.lean tests/hw/ bench/sme2/gemm.clvr runtime/clever_sme.h tests/models/crypto/aes_model.py tests/models/crypto/keccak_ref.py
 lake env lean Clever/Tests/Hw.lean
 python3 tests/hw/check.py
 python3 tests/hw/keccak.py
+python3 tests/hw/i8mm.py -n 320
+python3 tests/hw/sme2.py -n 4
 
 @@ CUDA host fences: where the host waits for queued launches (SPEC-v3 §5.12)
 inputs: Clever/Tests/GpuFence.lean Clever/Flow/GpuFence.lean
