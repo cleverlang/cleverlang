@@ -2,7 +2,7 @@ package cleverc
 
 // Direct text interchange with lib/nat. SSA values are numbered in definition
 // order. Only mutable Flow locals are lowered through NatIR var/vget/vset.
-data NatNames(val names: FlowIndex,val symbols: Buf<String>,val segments: FlowIndex)
+data NatNames(val names: FlowIndex,val symbols: Buf<String>,val segments: FlowIndex,val files: Bool)
 data NatState(val code: Bytes,val decl: Bytes,val types: Buf<String>,val vars: Buf<U64>,
   val temps: Buf<String>,val bounds: Buf<U128>,val labels: Buf<Bytes>,val targets: Buf<U64>,
   val next: U64 = 0,val blocks: U64 = 1,val slots: U64 = 0,val closed: Bool = false,
@@ -103,6 +103,20 @@ partial fun natHost(n: &Bytes): String {
   if (feq(n,b"clever_io_print_u64")) { return "__rt_flow_print" }
   ""
 }
+// the host calls that rt/flow_fs.clvr defines (in-process native links only)
+partial fun natFile(n: &Bytes): String {
+  if (lprefix(n,b"clever_fs_")) {
+    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat mkdir remove rename open_dir close_dir entry read_link "
+    val name = lpart(n,10,n.len)
+    return if (lcontains(known,ll3(b" ",name,b" "))) "__rt_fs_${String(name)}" else ""
+  }
+  if (lprefix(n,b"clever_io_")) {
+    val known = b" write println print_u64 out_error read read_some read_byte clock_now wall_now random random_fill "
+    val name = lpart(n,10,n.len)
+    if (lcontains(known,ll3(b" ",name,b" "))) { return "__rt_io_${String(name)}" }
+  }
+  ""
+}
 partial fun NatState.args(&mut this,xs: &Buf<FOp>): Buf<String> {
   var vs = Buf<String>()
   for (j in 0u64 until xs.len) { vs.push(this.op(xs[j])) }
@@ -111,7 +125,8 @@ partial fun NatState.args(&mut this,xs: &Buf<FOp>): Buf<String> {
 partial fun NatState.call(&mut this,u: &NatNames,ds: &Buf<U64>,n: &Bytes,xs: &Buf<FOp>,host: Bool) {
   var vs = this.args(xs)
   val idx = u.names.find(n)
-  val name = if (host) natHost(n) else if (idx > 0) u.symbols[idx-1].share() else ""
+  val library = if (host && u.files) natFile(n) else ""
+  val name = if (library != "") library else if (host) natHost(n) else if (idx > 0) u.symbols[idx-1].share() else ""
   if (name == "") { this.error = "unsupported call ${String(lcopy(n))}"; return }
   if (name == "__rt_clock_mono_ns" || name == "__rt_clock_wall_ns") { vs.truncate(0) }
   if (name == "__rt_read_full") { val fd = this.value("load i64 ${vs[0]}"); vs[0] = fd }
@@ -155,7 +170,14 @@ partial fun NatState.fp(&mut this,p: &LPrim,vs: &Buf<String>,t: &String): String
   }
   if (p.op(b"ofInt")) {
     val op = if (sg) "sitofp" else "uitofp"
-    val a = if (w < 32) this.cast(if (sg) "sext" else "zext","i$w","i32",x) else x.share()
+    // narrow operands arrive with zeros above their width
+    var a = x.share()
+    if (w < 32 && sg) {
+      val sign = this.value("const i32 #${1u64 << (w-1)}")
+      val wide = this.value("zext i32 $x")
+      val flip = this.value("xor i32 $wide, $sign")
+      a = this.value("sub i32 $flip, $sign")
+    } else if (w < 32) { a = this.value("zext i32 $x") }
     val f = this.value("$op f$dst $a")
     return this.value("bitcast $t $f")
   }
@@ -200,6 +222,12 @@ partial fun NatState.fp(&mut this,p: &LPrim,vs: &Buf<String>,t: &String): String
     val op = if (sg) "fptosi" else "fptoui"
     val u = if (dst < 32) "i32" else t.share()
     val y = this.value("$op $u $args")
+    // a narrow result that legalization keeps in a wider word has zeros above its width
+    if (dst < 32 && t != "i$dst") {
+      val mask = this.value("const i32 #${(1u64 << dst)-1}")
+      val low = this.value("and i32 $y, $mask")
+      return this.cast("zext",u,t,low)
+    }
     return this.cast("trunc",u,t,y)
   }
   var op = "f${String(p.words[1].share())}"
@@ -214,6 +242,13 @@ partial fun NatState.fp(&mut this,p: &LPrim,vs: &Buf<String>,t: &String): String
   } else { v = this.value("$op $ty $args") }
   this.value("bitcast $t $v")
 }
+// x as a lane of vector type t: legalization keeps a narrow lane value in a wider word
+partial fun NatState.lane(&mut this,a: FOp,x: &String,t: &String): String {
+  val from = this.ty(a)
+  val parts = t.split("i")
+  val to = "i${parts.at(1)}"
+  this.cast("trunc",from,to,x)
+}
 partial fun NatState.prim(&mut this,ds: &Buf<U64>,prim: &Bytes,xs: &Buf<FOp>) {
   val p = lprim(prim)
   if (ds.len == 0 || p.words.len < 2 || xs.len == 0) { this.error = "invalid primitive"; return }
@@ -226,12 +261,16 @@ partial fun NatState.prim(&mut this,ds: &Buf<U64>,prim: &Bytes,xs: &Buf<FOp>) {
     this.put(d,v)
   } else if (feq(p.words[0],b"vec")) {
     if (p.op(b"tbl16") || p.op(b"lookup")) { this.assign(d,"vtbl1 $t $args") }
-    else if (p.op(b"splat")) { this.assign(d,"splat $t $args") }
+    else if (p.op(b"splat")) { val x = this.lane(xs[0],vs[0],t); this.assign(d,"splat $t $x") }
     else if (p.op(b"lane")) { this.assign(d,"extract $t #${p.num(2)} $args") }
-    else if (p.op(b"withLane")) { this.assign(d,"insert $t #${p.num(2)} $args") }
+    else if (p.op(b"withLane")) { val x = this.lane(xs[1],vs[1],t); this.assign(d,"insert $t #${p.num(2)} ${vs[0]}, $x") }
     else if (p.op(b"cons")) {
-      var v = this.value("splat $t ${vs[0]}")
-      for (k in 1u64 until vs.len) { v = this.value("insert $t #$k $v, ${vs[k]}") }
+      val first = this.lane(xs[0],vs[0],t)
+      var v = this.value("splat $t $first")
+      for (k in 1u64 until vs.len) {
+        val x = this.lane(xs[k],vs[k],t)
+        v = this.value("insert $t #$k $v, $x")
+      }
       this.put(d,v)
     } else if (p.sub(b"eq")) { this.assign(d,"vcmpeq $t $args") }
     else if (p.sub(b"lt") || p.sub(b"ltS")) {
@@ -531,10 +570,16 @@ partial fun natFunction(out: &mut Buf<U8>,m: &FModule,u: &NatNames,j: U64,recurs
     val g = s.value("gaddr i64 #${m.datas.len}")
     val base = s.value("load i64 $g")
     val sp = s.slot(8,8)
-    val used = s.value("sub i64 $base, $sp")
-    val limit = s.num(m.limits.stack)
-    val overflow = s.value("icmp i1 sgt $used, $limit")
-    s.line("trapif #15 $overflow")
+    if (u.files) {
+      // the global holds the lowest address of this thread's stack (SPEC-v3 2.5)
+      val overflow = s.value("icmp i1 ult $sp, $base")
+      s.line("trapif #15 $overflow")
+    } else {
+      val used = s.value("sub i64 $base, $sp")
+      val limit = s.num(m.limits.stack)
+      val overflow = s.value("icmp i1 sgt $used, $limit")
+      s.line("trapif #15 $overflow")
+    }
   }
   s.body(m,u,f.body)
   if (s.error != "") { return Err("NatIR in ${String(f.name.share())}: ${s.error}") }
@@ -598,7 +643,9 @@ partial fun natPrepare(m: &mut FModule): Bytes {
   }
   Bytes()
 }
-partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> {
+partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> = emitNatUnit(input,args,false)
+// files: the text is linked in process with rt/flow_fs.clvr
+partial fun emitNatUnit(input: &FModule,args: &Buf<Bytes>,files: Bool): Result<Bytes,String> {
   var m = input.share()
   val hasMain = mfNames(m).find(b"clever_main") != 0
   if (hasMain) {
@@ -611,7 +658,7 @@ partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> {
   if (error.len > 0) { return Err(String(error)) }
   val edges = mfEdges(m)
   val graph = mfGraph(edges)
-  var u = NatNames(edges.names.share(),Buf<String>(),flowIndex(m.datas.len))
+  var u = NatNames(edges.names.share(),Buf<String>(),flowIndex(m.datas.len),files)
   var out = Bytes()
   var stack = false
   for (j in 0u64 until m.datas.len) {
@@ -634,7 +681,8 @@ partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> {
     if (stack) {
       val sp = s.slot(8,8)
       val g = s.value("gaddr i64 #${m.datas.len}")
-      s.line("store $sp, $g")
+      val base = if (files) s.value("call i64 @__rt_stack_floor $sp") else sp.share()
+      s.line("store $base, $g")
     }
     val heap = s.num(m.limits.heap)
     s.line("call @__rt_flow_init $heap")
@@ -649,6 +697,7 @@ partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> {
       val x = s.value("call $t $call")
       status = s.cast("zext",t,"i64",x)
     }
+    if (files) { status = s.value("call i64 @__rt_fs_status $status") }
     s.term("ret $status")
     out.append(b"fun @main(): i64 mayalias {\n"); out.append(s.decl); out.append(s.code); out.append(b"}\n")
   }

@@ -1,0 +1,170 @@
+// The runtime of modules that `cleverc exe --backend=wasm` emits, compiled with the program by
+// clever-nat's front end, in the dialect of lib/nat/rt/natrt.clvr. The heap has the accounting
+// of its __rt_flow_* functions. nat_wasm.clvr replaces __global(k) by a word of one writable
+// global and __syscall(4096, n) by natwasm's growing allocator. Every other system call is an
+// import env.syscall_N, which tests/mirror/wasm_host.mjs provides:
+//   0 read(fd, p, n)   1 write(fd, p, n)   228 monotonic ns   229 wall ns
+//   1000 argument count   1001 length(i)   1002 byte(i, k)
+//   1003 environment length(p, n), all ones when unset   1004 its byte(p, n, k)
+// Words: 0 bytes charged, 1 limit, 2 arena, 3 a free list for each power of two.
+fun __rt_memset(dst: U64, b: U64, n: U64): U64 {
+  val w = (b & 255) *% 0x0101010101010101u64
+  var k = 0u64
+  while (k +% 8 <= n) {
+    __poke64(dst +% k, w)
+    k = k +% 8
+  }
+  while (k < n) {
+    __poke8(dst +% k, w.truncU8())
+    k = k +% 1
+  }
+  dst
+}
+fun __rt_memcpy(dst: U64, src: U64, n: U64): U64 {
+  var k = 0u64
+  while (k +% 8 <= n) {
+    __poke64(dst +% k, __peek64(src +% k))
+    k = k +% 8
+  }
+  while (k < n) {
+    __poke8(dst +% k, __peek8(src +% k))
+    k = k +% 1
+  }
+  dst
+}
+fun __rt_memmove(dst: U64, src: U64, n: U64): U64 {
+  if (dst <= src || dst >= src +% n) { return __rt_memcpy(dst, src, n) }
+  var k = n
+  while (k >= 8) {
+    k = k -% 8
+    __poke64(dst +% k, __peek64(src +% k))
+  }
+  while (k > 0) {
+    k = k -% 1
+    __poke8(dst +% k, __peek8(src +% k))
+  }
+  dst
+}
+
+// size class: the power of two that holds n, at least 64
+fun __wm_class(n: U64): U64 {
+  var c = 6u64
+  while (c < 40 && (1u64 << c) < n) { c = c + 1 }
+  c
+}
+fun __wm_alloc(n: U64): U64 {
+  val c = __wm_class(n)
+  val head = __global(3) +% c *% 8
+  val p = __peek64(head)
+  if (p == 0) { return __syscall(4096, 1u64 << c) }
+  __poke64(head, __peek64(p))
+  __rt_memset(p, 0, n)
+}
+fun __wm_free(p: U64, n: U64) {
+  val head = __global(3) +% __wm_class(n) *% 8
+  __poke64(p, __peek64(head))
+  __poke64(head, p)
+}
+fun __wm_trap(zero: U64): U64 = 1u64 / zero
+fun __wm_check(ok: Bool) { if (!ok) { __poke64(__global(0), __wm_trap(0)) } }
+
+fun __rt_flow_init(limit: U64) { __poke64(__global(1), limit) }
+fun __rt_flow_cost(n: U64): U64 = (n + 31) & 0xFFFFFFFFFFFFFFF0u64
+fun __rt_flow_new(n: U64, owner: U64): U64 {
+  val used = __peek64(__global(0))
+  val avail = __peek64(__global(1)) - used
+  __wm_check(n <= avail && n < 0xFFFFFFF0u64)
+  __wm_check(__rt_flow_cost(n) <= avail)
+  __poke64(__global(0), used + __rt_flow_cost(n))
+  val b = __wm_alloc(n + 32)
+  __poke64(b, n)
+  __poke64(b + 8, owner)
+  if (owner != 0) {
+    __poke64(b + 16, __peek64(owner + 16))
+    __poke64(owner + 16, b)
+  }
+  b + 32
+}
+fun __rt_flow_alloc(n: U64): U64 = __rt_flow_new(n, __peek64(__global(2)))
+fun __rt_flow_release(b: U64) {
+  val n = __peek64(b)
+  __poke64(__global(0), __peek64(__global(0)) - __rt_flow_cost(n))
+  __wm_free(b, n + 32)
+}
+fun __rt_flow_free(p: U64) { if (__peek64(p - 24) == 0) { __rt_flow_release(p - 32) } }
+fun __rt_flow_resize(p: U64, n: U64): U64 {
+  val old = __peek64(p - 32)
+  val q = __rt_flow_new(n, __peek64(p - 24))
+  __rt_memcpy(q, p, if (n < old) n else old)
+  __rt_flow_free(p)
+  q
+}
+fun __rt_flow_enter(): U32 {
+  val parent = __peek64(__global(2))
+  val a = __wm_alloc(24)
+  var depth = 1u64
+  if (parent != 0) { depth = __peek64(parent + 8) + 1 }
+  __poke64(a, parent)
+  __poke64(a + 8, depth)
+  __poke64(__global(2), a)
+  depth.truncU32()
+}
+fun __rt_flow_exit(depth: U32) {
+  val a = __peek64(__global(2))
+  __wm_check(a != 0)
+  __wm_check(__peek64(a + 8) == depth.toU64())
+  var b = __peek64(a + 16)
+  while (b != 0) {
+    val next = __peek64(b + 16)
+    __rt_flow_release(b)
+    b = next
+  }
+  __poke64(__global(2), __peek64(a))
+  __wm_free(a, 24)
+}
+// memory for a host to pass slices of library modules in; exported, never reused
+fun __clever_alloc(n: U64): U64 = __syscall(4096, n)
+
+fun __rt_clock_mono_ns(): U64 = __syscall(228)
+fun __rt_clock_wall_ns(): U64 = __syscall(229)
+fun __rt_flow_args(): U64 = __syscall(1000)
+fun __rt_flow_arglen(i: U64): U64 = __syscall(1001, i)
+fun __rt_flow_argbyte(i: U64, k: U64): U64 = __syscall(1002, i, k)
+fun __rt_flow_envlen(p: U64, n: U64): U64 = __syscall(1003, p, n)
+fun __rt_flow_envbyte(p: U64, n: U64, k: U64): U64 = __syscall(1004, p, n, k)
+fun __rt_flow_write(o: U64, p: U64, n: U64) { val r = __syscall(1, __peek64(o), p, n) }
+fun __rt_flow_println(o: U64, p: U64, n: U64) {
+  __rt_flow_write(o, p, n)
+  var nl = [10u8; 1]
+  __rt_flow_write(o, nl, 1)
+}
+fun __rt_flow_print(o: U64, x: U64) {
+  var buf = [10u8; 24]
+  var i = 23u64
+  var y = x
+  if (y == 0) {
+    i = 22
+    buf[22] = 48u8
+  }
+  while (y > 0) {
+    i = i - 1
+    buf[i] = (y % 10).truncU8() + 48u8
+    y = y / 10
+  }
+  __rt_flow_write(o, buf + i, 24 - i)
+}
+fun __rt_flow_read(stream: U64, p: U64, n: U64): U64 = __syscall(0, __peek64(stream), p, n)
+fun __rt_read_full(fd: U64, p: U64, n: U64): U64 {
+  var off = 0u64
+  while (off < n) {
+    val r = __syscall(0, fd, p + off, n - off)
+    if (r == 0) { return off }
+    off = off + r
+  }
+  off
+}
+fun __rt_flow_read_byte(stream: U64): U64 {
+  var buf = [0u8; 1]
+  if (__rt_flow_read(stream, buf, 1) == 0) { return 256 }
+  __peek8(buf).toU64()
+}
