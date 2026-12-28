@@ -33,7 +33,7 @@ child process, no clang, linker or `codesign`.
 | `--backend=llvm` | As `bundle`: writes `OUT.ll` and `OUT.flow`. Linking them needs `scripts/link-llvm.sh`, that is LLVM and a linker. |
 | `-O0` | No optimizer |
 | `--dev`, `-O1`; `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 1 or 2. |
-| `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code is about 10% faster than with `-O2`. |
+| `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
 | `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
 | `--cache DIR` | Per-function Flow cache and prelude images |
 
