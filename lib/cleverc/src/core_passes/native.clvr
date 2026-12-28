@@ -209,8 +209,9 @@ partial fun mpNativeApply(p: &MpProgram): MpProgram {
     p.caps.share()
   )
 }
-partial fun mpNativeCheck(p: &MpProgram, ls: &Buf<MsLabel>): String {
-  if (mnPairs(p).len == 0) { return "" }
+partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String {
+  val pairs = mnPairs(p)
+  if (pairs.len == 0) { return "" }
   val before = mrGraph(p.ir, p.funcs, Buf<MpPair>(), true)
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
@@ -224,8 +225,16 @@ partial fun mpNativeCheck(p: &MpProgram, ls: &Buf<MsLabel>): String {
       ) }
     }
   }
-  val sub = mpNativeApply(p)
-  val graph = mrGraph(sub.ir, sub.funcs, Buf<MpPair>(), true)
+  // Append the substituted bodies to the arena for the check, then remove them.
+  val nodeMark = p.ir.nodes.len
+  var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
+  for (i in 0u64 until p.funcs.len) {
+    val old = p.funcs[i].share()
+    var didChange = false
+    val f = mnRewriteFunc(p.ir, pairs, old, didChange)
+    fs.push(f)
+  }
+  val graph = mrGraph(p.ir, fs, Buf<MpPair>(), true)
   val cs = mpSccs(graph)
   for (i in 0u64 until cs.len) {
     val comp = cs[i].share()
@@ -247,18 +256,23 @@ partial fun mpNativeCheck(p: &MpProgram, ls: &Buf<MsLabel>): String {
     }
   }
   var info = Buf<MpInfo>()
-  mpInfoOf(sub.ir, sub.funcs, info)
+  mpInfoOf(p.ir, fs, info)
   for (i in 0u64 until info.len) {
     if (info[i].hasPar) {
+      var sub = p.share()
+      sub.funcs = fs.share()
       val r = mpParRun(sub)
       when (r) {
         is Err -> { return r.error.share() }
         is Ok -> {
           val prog = r.value.share()
-          return mvParCheck(prog, mpHeapEnv(prog), true)
+          val msg = mvParCheck(prog, mpHeapEnv(prog), true)
+          p.ir.nodes.truncate(nodeMark)
+          return msg
         }
       }
     }
   }
+  p.ir.nodes.truncate(nodeMark)
   ""
 }

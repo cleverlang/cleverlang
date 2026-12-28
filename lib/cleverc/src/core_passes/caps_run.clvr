@@ -201,12 +201,13 @@ partial fun mcOwned(ir: &MpIR, f: &MpFunc, caps: &Buf<MpPair>): Bool {
 // Four substitutions use the same tree walk. Only host drops arguments,
 // only world exports the I/O entry, and only model removes the members.
 partial fun mcApply(
-  p: &MpProgram,
+  prog: MpProgram,
   stage: &String,
   caps: &Buf<MpPair>,
     models: &Buf<MpPair>,
   links: &mut Buf<MpPair>
 ): Result<MpProgram, String> {
+  var p = prog
   val host = stage == "host"
   val world = stage == "world"
   val model = stage == "model"
@@ -244,8 +245,9 @@ partial fun mcApply(
   for (i in 0u64 until syms.len) { calls.push(syms[i].share()) }
   if (stage == "external") { calls = models.share() }
   val drop = if (host) mcHolders(p, caps) else Buf<MpPair>()
-  val m = McSub(if (host) Buf<MpPair>() else caps.share(), calls, drop.share())
-  var ir = p.ir.share()
+  val callIx = mpPairMap(calls)
+  val m = McSub(if (host) Buf<MpPair>() else caps.share(), calls, drop.share(), callIx)
+  var ir = p.takeIR()
   var fs = Buf<MpFunc>()
   var ls = Buf<MpLaw>()
   var ds = Buf<MpData>()
@@ -308,7 +310,8 @@ partial fun mcApply(
     p.caps.share()
   ))
 }
-partial fun mpCapsRun(w: &McWorld, host: Bool): Result<McWorld, String> {
+partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String> {
+  var w = input
   val error = mcPlatform(w.prog)
   if (error != "") { return Err(error) }
   for (i in 0u64 until w.prog.funcs.len) {
@@ -325,22 +328,10 @@ partial fun mpCapsRun(w: &McWorld, host: Bool): Result<McWorld, String> {
   val empty = Buf<MpPair>()
   val models = mcCheckModels(w.prog, false)?
   var p = w.prog.share()
+  w.prog.dropIR()
   if (models.len != 0) {
-    if (host) { p = MpProgram(
-      w.prog.ir.share(),
-      w.prog.datas.share(),
-      w.prog.funcs.share(),
-      w.prog.consts.share(),
-      Buf<MpLaw>(),
-      w.prog.ctFuncs.share(),
-      w.prog.generics.share(),
-      w.prog.instances.share(),
-      w.prog.traits.share(),
-      w.prog.impls.share(),
-      w.prog.genericImpls.share(),
-      w.prog.caps.share()
-    ) }
-    else { p = mcApply(w.prog, "external", empty, models, links)? }
+    if (host) { p.laws = Buf<MpLaw>() }
+    else { p = mcApply(p, "external", empty, models, links)? }
   }
   if (p.caps.len == 0) { return Ok(McWorld(p, w.worldCaps.share(), w.worldModels.share())) }
   val checked = mcCheckModels(p, true)?

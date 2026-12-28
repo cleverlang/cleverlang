@@ -172,7 +172,10 @@ partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
   for (i in 0u64 until defaults.len) { todo.push(MmTodo(defaults[i].share(), 0)) }
   var ir = p.ir.share()
   var fs = p.funcs.share()
-  var done = Buf<String>()
+  var done = Map<String, U64>()
+  var count = 0u64
+  val funcIx = mpFuncMap(p.funcs)
+  val instIx = mpInstMap(p.instances)
   var more = Buf<MpInst>()
   var j = 0u64
   while (j < todo.len) {
@@ -180,10 +183,11 @@ partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
     val n = x.name.share()
     val generic = x.generic.share()
     j = j + 1
-    if (!mpHas(done, n)) {
-      done.push(n.share())
-      if (mpFuncIdx(p.funcs, n) == 0) {
-        if (done.len > 10000) { return Err(mmLimit(n)) }
+    if (done.get(n) == null) {
+      done.set(n.share(), 1)
+      count = count + 1
+      if (funcIx.find(n) == 0) {
+        if (count > 10000) { return Err(mmLimit(n)) }
         if (mpHasTvar(
           ir,
           x.args
@@ -199,7 +203,7 @@ partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
           ))
         }
         if (gf.body == 0) { return Err("Mono: internal error: `${n}` needs an impl's `${generic}` and there is none") }
-        val m = MpMaps("subst", via.sigma.share(), p.instances.share())
+        val m = MpMaps("subst", via.sigma.share(), p.instances.share(), instIx.share())
         val f = mpMapFunc(ir, p.datas, m, gf, false)
         var info = x.share()
         if (via.via) {
@@ -224,10 +228,10 @@ partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
           f.retLabels, f.bindLabels.share(), f.decreasesList.share(), Buf<String>(), f.eff, Buf<String>(), Some(info), Buf<MpNames>(), f.hostSig.share()))
         val cs = mpCallees(ir, mpCode(gf, true))
         for (i in 0u64 until cs.len) {
-          val a = mpInstance(p.instances, cs[i])
+          val a = instIx.find(cs[i])
           if (a != 0) {
             val y = mpRename(ir, p.datas, m, a)
-            if (!mpHas(done, y.name)) { todo.push(MmTodo(y, j)) }
+            if (done.get(y.name) == null) { todo.push(MmTodo(y, j)) }
           }
         }
       }
@@ -237,7 +241,7 @@ partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
   for (i in 0u64 until methods.len) { more.push(methods[i].share()) }
   var table = p.instances.share()
   for (i in 0u64 until more.len) {
-    if (mpInstance(p.instances, more[i].name) == 0) { table.push(more[i].share()) }
+    if (instIx.find(more[i].name) == 0) { table.push(more[i].share()) }
   }
   Ok(MpProgram(ir, p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), p.generics.share(), table,
     p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share()))
