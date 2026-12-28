@@ -21,6 +21,8 @@ extension function `M.m` of the same signature (with `M` for `C`).
   becomes `M`, every call of a member `C$m` a call of `M$m`, and the capability's record
   and members disappear. What remains is ordinary Core: every backend and the Lean model
   run it unchanged, and laws about functions over `&mut C` are laws about the model.
+  Which functions used which capability is kept beside the program (`uses`,
+  `Program.capUses`), for the tools that audit authority.
 
 Owner: `effects`.
 -/
@@ -191,6 +193,58 @@ def capHolders (datas : List DataDef) (caps : List (String × String)) : List St
           changed := true
   holders
 
+/-- What every function uses of the custom capabilities `caps` (`CapUse`), for the functions
+that use any, in program order. Asked before the models take the capabilities' place. -/
+def uses (p : Program) (caps : List (String × String)) : List CapUse := Id.run do
+  if caps.isEmpty then return []
+  -- each capability with the types that are or hold it
+  let held := caps.map fun c => (c.1, c :: (capHolders p.datas [c]).map (·, ""))
+  let externs : Std.HashSet String := p.funcs.foldl (fun s f => if f.isExtern then s.insert f.name else s) {}
+  -- a `spawn` calls the extern that stands for starting the task's body
+  let target (n : String) : String :=
+    if externs.contains n && n.endsWith "$spawn" then (n.dropEnd "$spawn".length).toString else n
+  let calls (f : Func) : List String :=
+    (f.codeExprs.flatMap Expr.callees).map target ++ f.native.toList
+  let mut callers : Std.HashMap String (List String) := {}
+  let mut direct : Std.HashMap String (List String) := {}
+  for f in p.funcs do
+    let cs := calls f
+    for g in cs do callers := callers.alter g fun o => some (f.name :: o.getD [])
+    let tys := f.ret :: f.params.map (·.ty)
+    let ds := held.filterMap fun (c, types) =>
+      if tys.any (fun t => (capIn types t).isSome) || (f.name :: cs).any (·.startsWith (c ++ "$"))
+      then some c else none
+    unless ds.isEmpty do direct := direct.insert f.name ds
+  -- from the functions that use `c` directly to their callers, each visited once
+  let mut all : Std.HashMap String (List String) := {}
+  for (c, _) in caps do
+    let mut todo := (p.funcs.map (·.name)).filter fun n => (direct.getD n []).contains c
+    let mut seen : Std.HashSet String := {}
+    while !todo.isEmpty do
+      let n := todo.head!
+      todo := todo.tail
+      if seen.contains n then continue
+      seen := seen.insert n
+      all := all.alter n fun o => some (c :: o.getD [])
+      todo := callers.getD n [] ++ todo
+  let sorted (xs : List String) : List String := xs.eraseDups.mergeSort (· ≤ ·)
+  return (p.funcs.filter fun f => target f.name == f.name).filterMap fun f => (all.get? f.name).map fun cs =>
+    { func := f.name, pos := f.pos, direct := sorted (direct.getD f.name []), all := sorted cs }
+
+-- `f` calls a member of `C`, `g` and `h` call each other and `g` calls `f`, `k` holds a `D` in
+-- a record and calls `h`, `z` calls nothing: `C` reaches all but `z`, the cycle ends, and the
+-- extern member is a user too (model mode drops it)
+#guard
+  let fn (name : String) (params : List Ty) (calls : List String) : Func :=
+    { name, params := params.map fun ty => { name := "x", ty }, ret := .unit
+      body := some (.block .unit (calls.map fun c => .expr {} (.call .unit {} c [])) (.unit .unit)) }
+  let p : Program :=
+    { datas := [{ name := "R", fields := [{ name := "d", ty := .record "D" }] }]
+      funcs := [{ fn "C$m" [.record "C"] [] with body := none, isExtern := true },
+        fn "f" [] ["C$m"], fn "g" [] ["h", "f"], fn "h" [] ["g"], fn "k" [.record "R"] ["h"], fn "z" [] []] }
+  (uses p [("D", "N"), ("C", "M")]).map (fun u => (u.func, u.direct, u.all)) ==
+    [("C$m", ["C"], ["C"]), ("f", ["C"], ["C"]), ("g", [], ["C"]), ("h", [], ["C"]), ("k", ["D"], ["C", "D"])]
+
 /-- Check the original authority of a lowered entry, including parameters
 which are unused or hold the authority inside a record. World substitution
 preserves the capability/model association in `Program.caps`. -/
@@ -331,7 +385,8 @@ def runHost (p : Program) (caps : List (String × String)) : Except String Progr
     | none => funcs := funcs.push { f' with params, ensures, varArgs }
   pure { p with
     datas := p.datas.filter fun d => (affCaps.lookup d.name).isNone
-    funcs := funcs.toList, laws := [] }
+    funcs := funcs.toList, laws := []
+    capUses := p.capUses.map fun u => { u with func := callee u.func } }
 
 /-! ## World capabilities (SPEC-v3 §4.4: `Io` and its fields)
 
@@ -378,7 +433,8 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
     laws := p.laws.map fun l => { l with
       params := l.params.map fun q => { q with ty := substTy toModel q.ty }
       claim := substE toModel callee rec_ id l.claim }
-    worldModels := syms.map fun (_, sym, g) => (sym, g) }
+    worldModels := syms.map fun (_, sym, g) => (sym, g)
+    capUses := p.capUses.map fun u => { u with func := callee u.func } }
 
 /-- Reserve both the private ABI and the host symbols that consume world capabilities.
 Test the effective C name too, including default and explicit member symbols. -/
@@ -486,6 +542,7 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
         throw (f.pos.errorAt s!"`{f.name}` takes an `Io`: only `main(io: Io)` receives it (SPEC-v3 §4.5); pass the capability it needs, such as `io.out` as `&mut Out`")
   let world := caps.filter fun (c, _) => p.worldCaps.contains c
   let caps := caps.filter fun (c, _) => !p.worldCaps.contains c
+  let p := { p with capUses := uses p caps }
   if host then return ← worldSubst (← runHost p caps) world
   -- model mode: `C` is `M`, members are their model functions
   let toModel : Ty → Ty := fun t => match t with
@@ -502,6 +559,8 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
   worldSubst { p with
     datas := substDatas caps (substTy toModel) p.datas
     funcs := funcs.map (substFunc toModel callee rec_ id)
+    -- the members are gone; an attenuation is a function like any other
+    capUses := p.capUses.filter fun u => funcs.any (·.name == u.func)
     laws := p.laws.map fun l => { l with
       params := l.params.map fun q => { q with ty := substTy toModel q.ty }
       claim := substE toModel callee rec_ id l.claim } } world

@@ -1,6 +1,7 @@
 import Std.Data.HashMap
 import Clever.Core.Core
 import Clever.Core.Walk
+import Clever.Core.ParOutline
 
 /-!
 # Clever.Core.Effects — effect inference and the fragment rule (SPEC-v3 §4.2, §4.3)
@@ -21,7 +22,9 @@ Runs on elaborated Core, after `Elab` and before every other pass (`Driver.front
   whose set has `partial` is an error at the call. The declared form bounds the inferred
   one, so for a logic function the rule is exactly "`partial` is not inferred".
 
-`clever check --effects F.clv` prints the inferred sets (`render`).
+`clever check --effects F.clv` prints the inferred sets (`render`), each with the custom
+capabilities the function uses, directly or through what it calls (`Program.capUses`,
+recorded by `Core.Caps.run`): `{abort, cap:Eraser}`.
 
 Owner: `effects`.
 -/
@@ -252,11 +255,17 @@ def run (p : Program) : Except String Program := do
     checkNoShared shared s!"the initializer of const {n}" f.pos l
   pure { p with funcs := p.funcs.map fun f => { f with eff := (eff f.name).getD f.eff } }
 
-/-- `clever check --effects`: one line per function, `name: {partial, abort}`. -/
+/-- The custom capabilities function `n` uses, sorted. A `par for` body outlined after
+`Caps.run` has those of the function it was written in. -/
+def capsOf (p : Program) (n : String) : List String :=
+  let owner := if ParOutline.isParName n then (n.splitOn ParOutline.parMark).headD n else n
+  ((p.capUses.find? (·.func == owner)).map (·.all)).getD []
+
+/-- `clever check --effects`: one line per function, `name: {partial, abort, cap:C}`. -/
 def render (p : Program) : String :=
   String.join (p.funcs.map fun f =>
     let kw := if f.isPartial then "partial fun" else if f.isSuspend && !f.isExtern then "suspend fun"
       else if f.isExtern then "extern fun" else "fun"
-    s!"{kw} {f.name}: {f.eff.render}\n")
+    s!"{kw} {f.name}: {f.eff.render (capsOf p f.name)}\n")
 
 end Clever.Core.Effects
