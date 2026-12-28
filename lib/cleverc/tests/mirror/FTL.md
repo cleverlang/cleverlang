@@ -37,7 +37,7 @@ child process, no clang, linker or `codesign`.
 | `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
 | `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
 | `--cache DIR` | Per-function Flow cache, prelude images and the tickets of whole builds |
-| `--jobs N` | Upper bound on the threads of `lib/nat` (default 32, at most 12 are used). The output does not depend on it. Small modules use one. |
+| `--jobs N` | Upper bound on the threads for parsing, core checks, Linear and `lib/nat` (default 32; `lib/nat` uses at most 12). The output does not depend on it. Small modules use one. |
 
 `lib/nat` gets its SSA module straight from Flow, without NatIR text. Its
 per-function passes run on threads, each with a private copy of the functions it
@@ -75,6 +75,12 @@ address and a length, a float its IEEE 754 bits. `wasm_host.mjs` implements the
 imports `env.syscall_N`, `env.fma` and `env.fmaf`. A failed check is a wasm
 trap. There is no `Fs` or `Rng`.
 
+`Vec` values stay in `v128` where that pays (`src/flow/vec128.clvr`). A wider
+vector is split into 128-bit pieces. A function goes to scalar code when an
+operation has no `v128` form, or when it packs and unpacks more lanes than it
+saves in arithmetic; functions that pass vectors to each other are decided
+together.
+
 `src/flow/nat_rt.clvr` embeds `rt/flow_fs.clvr` and `rt/flow_wasm.clvr`. After
 editing them, or any source of `cleverc` or `lib/nat`, run
 `python3 scripts/embed_nat_rt.py` (`--check` in tests). They are
@@ -97,7 +103,7 @@ out/hello
 | `--dev`, `-O1` | Local folding, range simplification and dead code removal |
 | `--standalone-opt`, `-O2`, `-O3` | Full pipeline with inlining, promotion, Linear and scheduling |
 | `--require-noabort` | Reject failed checks. A dev request uses the full optimizer for this proof. |
-| `--jobs N` | Upper bound on logical Linear tasks (default 32). Set 1 for a serial comparison. |
+| `--jobs N` | Upper bound on the threads for parsing, core checks and Linear (default 32). Set 1 for a serial comparison. |
 | `--cgu N` | Partition LLVM output into N shards for parallel external code generation. |
 
 `--time` reports wall milliseconds and Flow counters on stderr. Add the

@@ -222,17 +222,118 @@ partial fun msConstantTime(p: &mut MpProgram, funcIx: &MpNameMap, dataIx: &MpNam
   p.ir = ir
   ""
 }
-partial fun mpSecrecyCheckWithReport(input: MpProgram, meta: &MsMeta): Result<MsResult, String> {
+// Where the declarations have a secret label: by function (parameters and result), in its local
+// bindings, and by data type. By primitive: is it `declassify`?
+data MsSecret(val funcs: Buf<Bool>, val binds: Buf<Bool>, val datas: Buf<Bool>, val declassify: Buf<Bool>)
+partial fun msSecrets(p: &MpProgram, meta: &MsMeta): MsSecret {
+  val s = msState(meta, MpPos(0, 0))
+  var out = MsSecret(Buf<Bool>(), Buf<Bool>(), Buf<Bool>(), Buf<Bool>())
+  for (i in 0u64 until p.funcs.len) {
+    var any = s.sec(p.funcs[i].retLabels)
+    for (j in 0u64 until p.funcs[i].params.len) { if (s.sec(p.funcs[i].params[j].labels)) { any = true } }
+    out.funcs.push(any)
+    var bind = false
+    for (j in 0u64 until p.funcs[i].bindLabels.len) { if (s.sec(p.funcs[i].bindLabels[j].ty)) { bind = true } }
+    out.binds.push(bind)
+  }
+  for (i in 0u64 until p.datas.len) {
+    var any = false
+    for (j in 0u64 until p.datas[i].fields.len) { if (s.sec(p.datas[i].fields[j].labels)) { any = true } }
+    out.datas.push(any)
+  }
+  for (i in 0u64 until meta.prims.len) { out.declassify.push(meta.prims[i].kind == "declassify") }
+  out
+}
+// Can a label below this node be secret, or a rule of this pass apply? All labels come from the
+// declarations, so if neither they nor what the node calls and reads has a secret, the check
+// passes and changes nothing. Runs in tasks: see mpSame in common.clvr.
+partial fun msTouches(ir: &MpIR, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, id: U64): Bool {
+  if (id == 0) { return false }
+  if (msTouchesForm(funcIx, dataIx, m, ir.nodes[id - 1].form)) { return true }
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) {
+    if (msTouches(ir, funcIx, dataIx, m, ir.nodes[id - 1].kids[i])) { return true }
+  }
+  false
+}
+partial fun msTouchesForm(funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, f: &MpForm): Bool {
+  if (f is MpForm.Call) {
+    val j = funcIx.lookup(f.callee)
+    return j == 0 || m.funcs[j - 1]
+  }
+  if (f is MpForm.Field) { return msSecretData(dataIx, m, f.record) }
+  if (f is MpForm.PField) { return msSecretData(dataIx, m, f.record) }
+  if (f is MpForm.Record) { return msSecretData(dataIx, m, f.name) }
+  if (f is MpForm.Prim) { return m.declassify[f.prim - 1] }
+  false
+}
+partial fun msSecretData(dataIx: &MpNameMap, m: &MsSecret, n: &String): Bool {
+  val j = dataIx.lookup(n)
+  j != 0 && m.datas[j - 1]
+}
+partial fun msTouched(p: &MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, i: U64): Bool {
+  if (m.funcs[i] || m.binds[i]) { return true }
+  for (j in 0u64 until p.funcs[i].pres.len) {
+    if (msTouches(p.ir, funcIx, dataIx, m, p.funcs[i].pres[j].clause)) { return true }
+  }
+  for (j in 0u64 until p.funcs[i].posts.len) {
+    if (msTouches(p.ir, funcIx, dataIx, m, p.funcs[i].posts[j].claim)) { return true }
+  }
+  msTouches(p.ir, funcIx, dataIx, m, p.funcs[i].body)
+}
+partial fun msTouchedBlocks(p: &MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  val n = p.funcs.len
+  while (true) {
+    val lo = next.fetchAdd(CK_BLOCK)
+    if (lo >= n) { return out }
+    for (i in lo until ckMin(lo + CK_BLOCK, n)) { if (msTouched(p, funcIx, dataIx, m, i)) { out.push(i) } }
+  }
+  out
+}
+// by function: does it need the check? The functions are read on several threads.
+suspend fun msTouchedAll(p: &MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, m: &MsSecret, jobs: U64): Buf<Bool> {
+  var out = Buf<Bool>()
+  for (i in 0u64 until p.funcs.len) { out.push(false) }
+  val width = ckMin(jobs, 1 + p.ir.nodes.len / CK_GRAIN)
+  val next = Atomic<U64>(0u64)
+  if (width <= 1) {
+    val xs = msTouchedBlocks(p, funcIx, dataIx, m, next)
+    for (k in 0u64 until xs.len) { out[xs[k]] = true }
+    return out
+  }
+  scope {
+    val done = Channel<Buf<U64>>(width)
+    for (j in 0u64 until width) {
+      spawn {
+        val r = msTouchedBlocks(p, funcIx, dataIx, m, next)
+        done.send(r)
+      }
+    }
+    for (j in 0u64 until width) {
+      val xs = done.receive()
+      for (k in 0u64 until xs.len) { out[xs[k]] = true }
+    }
+  }
+  out
+}
+suspend fun mpSecrecyCheckWithReport(input: MpProgram, meta: &MsMeta, jobs: U64): Result<MsResult, String> {
   var p = input
   val funcIx = mpFuncMap(p.funcs)
   val dataIx = mpDataMap(p.datas)
   val bad = msConstantTime(p, funcIx, dataIx, meta)
   if (bad != "") { return Err(bad) }
+  val secrets = msSecrets(p, meta)
+  val touched = msTouchedAll(p, funcIx, dataIx, secrets, jobs)
   var ir = p.takeIR()
   var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
   var ls = Buf<MpLaw>.withCapacity(p.laws.len)
   var reports = Buf<MsReport>.withCapacity(p.funcs.len)
   for (i in 0u64 until p.funcs.len) {
+    if (!touched[i]) {
+      fs.push(p.funcs[i].share())
+      reports.push(MsReport(p.funcs[i].name.share(), Buf<String>(), false, Buf<MpPos>(), 0, 0))
+      continue
+    }
     val nodeMark = ir.nodes.len
     val tyMark = ir.tys.len
     val first = msRunFunc(ir, p, funcIx, dataIx, meta, p.funcs[i], true, Buf<String>())?
@@ -254,7 +355,7 @@ partial fun mpSecrecyCheckWithReport(input: MpProgram, meta: &MsMeta): Result<Ms
       p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
   Ok(MsResult(prog, reports))
 }
-partial fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta): Result<MpProgram, String> {
-  val r = mpSecrecyCheckWithReport(p, meta)?
+suspend fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta, jobs: U64): Result<MpProgram, String> {
+  val r = mpSecrecyCheckWithReport(p, meta, jobs)?
   Ok(r.prog.share())
 }

@@ -1,19 +1,21 @@
 package cleverc
 
-// Moves.lean. env is indexed by Ty id (heap types, or the affine
-// predicate supplied by Caps). A dead path corresponds to State.none.
+// Moves.lean. A dead path corresponds to State.none. The checks also run in tasks (checks.clvr):
+// they read the program without sharing any of it (see mpSame in common.clvr).
 data MvCtx(
   val ir: MpIR,
-  val ds: Buf<MpData>,
+  // by type: does reading a value move it? Heap types, or the affine predicate supplied by Caps
   val env: Buf<Bool>,
   val caps: Bool,
-  val inst: Bool,
-  val whereText: String,
   // by type: does a value hold a locked object, which is never copied?
-  val noCopy: Buf<Bool> = Buf<Bool>()
+  val noCopy: Buf<Bool> = Buf<Bool>(),
+  // the declarations, and whether each is an instance of a generic one
+  val dataIx: MpNameMap = MpNameMap(Buf<String>(), Buf<U64>()),
+  val isInst: Buf<Bool> = Buf<Bool>()
 )
 data MvPath(val live: Bool, val moved: Buf<MdName>)
-data MvState(val paths: Buf<MvPath>, val errors: Buf<String>)
+// inst: the function is an instance over a type that moves. copies: ignore noCopy.
+data MvState(val paths: Buf<MvPath>, val errors: Buf<String>, val inst: Bool = false, val copies: Bool = false)
 partial fun mpHeapEnv(p: &MpProgram): Buf<Bool> {
   var ir = p.ir.share()
   var out = Buf<Bool>()
@@ -74,89 +76,77 @@ partial fun mvNoCopy(p: &MpProgram): Buf<Bool> {
   out
 }
 // The error for a copy of a value of type `t` that holds a locked object.
-partial fun mvLockedCopy(c: &MvCtx, s: &mut MvState, p: MpPos, what: &String, t: U64) {
-  if (t < c.noCopy.len) {
-    if (c.noCopy[t]) { mvErr(
-      c,
-      s,
-      p,
-      "cannot copy ${what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
-    ) }
-  }
+partial fun mvNoCopyTy(c: &MvCtx, s: &MvState, t: U64): Bool = !s.copies && t < c.noCopy.len && c.noCopy[t]
+partial fun mvLockedCopy(s: &mut MvState, p: MpPos, what: &String) {
+  mvErr(
+    s,
+    p,
+    "cannot copy ${what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
+  )
 }
 partial fun mvLockedOp(c: &MvCtx, s: &mut MvState, p: MpPos, op: &String, x: &MpNode, count: U64) {
   if (c.noCopy.len == 0 || x.kids.len == 0) { return }
   val at = if (op == "bufAppend") 1u64 else 0u64
   if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
-    if (at >= count) { return }
+    if (at >= count || !mvNoCopyTy(c, s, c.ir.nodes[x.kids[at] - 1].ty)) { return }
     val r = mpDisplay(mpRoot(c.ir, x.kids[at]))
     val what = if (op == "bufShare") "`${r}` or a part of it with `share()`"
       else if (op == "bufAppend") "the elements of `${r}` with `append`"
       else "the elements of `${r}` with `toBuf()`"
-    mvLockedCopy(c, s, p, what, c.ir.node(x.kids[at]).ty)
+    mvLockedCopy(s, p, what)
   }
   if (op == "bufResize" || op == "bufResizeUninit") {
     val fill = x.kids[x.kids.len - 1]
-    mvLockedCopy(c, s, p, "the fill value of `resize` into each new element", c.ir.node(fill).ty)
+    if (mvNoCopyTy(c, s, c.ir.nodes[fill - 1].ty)) { mvLockedCopy(s, p, "the fill value of `resize` into each new element") }
   }
 }
 partial fun mpPick(q: MpPos, p: MpPos): MpPos = if (q.line == 0) p else q
 partial fun mpPlace(f: &MpForm): Bool =
   f is MpForm.PVar || f is MpForm.PConst || f is MpForm.PIndex || f is MpForm.PField ||
   f is MpForm.PVariantField || f is MpForm.Sub || f is MpForm.Records
-partial fun mpPlaceRoot(ir: &MpIR, id: U64): MpNode {
-  val x = ir.node(id)
-  if (x.form is MpForm.PVar || x.form is MpForm.PConst) { return x }
-  mpPlaceRoot(ir, x.kids[0])
+partial fun mpPlaceRoot(ir: &MpIR, id: U64): MpNode = ir.node(mpRootId(ir, id))
+// The variable a place starts from if reading that variable moves it, else 0.
+partial fun mvRoot(c: &MvCtx, id: U64): U64 {
+  val r = mpRootId(c.ir, id)
+  if (moIsVar(c.ir.nodes[r - 1].form) && c.env[c.ir.nodes[r - 1].ty]) r else 0u64
 }
-partial fun mvRoot(c: &MvCtx, id: U64): String {
-  val x = mpPlaceRoot(c.ir, id)
-  val f = x.form.share()
-  if (f is MpForm.PVar) { if (c.env[x.ty]) { return f.name.share() } }
-  ""
-}
+partial fun mvName(c: &MvCtx, id: U64): String = mpDisplay(mpFormName(c.ir.nodes[id - 1].form))
 partial fun mvDead(): MvPath = MvPath(false, Buf<MdName>())
 partial fun mvJoin(a: &MvPath, b: &MvPath): MvPath {
   if (!a.live) { return b.share() }
-  if (!b.live) { return a.share() }
+  if (!b.live || b.moved.len == 0) { return a.share() }
   var xs = a.moved.share()
   for (i in 0u64 until b.moved.len) {
     var found = false
-    for (j in 0u64 until a.moved.len) { if (a.moved[j].name == b.moved[i].name) { found = true } }
+    for (j in 0u64 until a.moved.len) { if (mpSame(a.moved[j].name, b.moved[i].name)) { found = true } }
     if (!found) { xs.push(b.moved[i].share()) }
   }
   MvPath(true, xs)
 }
-partial fun mvErr(c: &MvCtx, s: &mut MvState, p: MpPos, msg: &String) {
-  if (s.errors.len == 0) {
-    s.errors.push(mpError(p, if (c.whereText == "") msg.share() else "${msg} (in ${c.whereText})"))
-  }
+partial fun mvErr(s: &mut MvState, p: MpPos, msg: &String) {
+  if (s.errors.len == 0) { s.errors.push(mpError(p, msg)) }
 }
 // Is `m` a field of `n` ("n.f")?
-partial fun mvFieldOf(m: &String, n: &String): Bool {
-  val b = m.utf8
-  b.len > n.len && b[n.len] == 46 && mpStarts(m, n)
-}
+partial fun mvFieldOf(m: &String, n: &String): Bool =
+  m.len > n.len && mpStarts(mpCopy(m), "${n}.")
 partial fun mvAccess(c: &MvCtx, s: &mut MvState, p: MpPos, n: &String, field: &String, move: Bool) {
   if (!s.paths[0].live || (!move && s.paths[0].moved.len == 0)) { return }
-  val path = s.paths[0].share()
-  val key = if (field == "") n.share() else "${n}.${field}"
-  for (i in 0u64 until path.moved.len) {
-    val m = path.moved[i].name.share()
-    if (m == n || (if (field == "") mvFieldOf(m, n) else m == key)) {
-      val q = path.moved[i].pos
+  val key = if (field.len == 0) mpCopy(n) else "${n}.${field}"
+  for (i in 0u64 until s.paths[0].moved.len) {
+    if (mpSame(s.paths[0].moved[i].name, n) ||
+        (if (field.len == 0) mvFieldOf(s.paths[0].moved[i].name, n) else mpSame(s.paths[0].moved[i].name, key))) {
+      val q = s.paths[0].moved[i].pos
+      val whole = mpSame(s.paths[0].moved[i].name, n)
       val x = mpDisplay(n)
       if (c.caps) {
-        val what = if (m == n || field != "") "" else " (destructured)"
+        val what = if (whole || field.len != 0) "" else " (destructured)"
         mvErr(
-          c,
           s,
           p,
           "`${x}` was moved at ${q.line}:${q.col}${what}: a capability is affine, so it cannot be used after a move (SPEC-v3 §4.4)"
         )
       } else {
         mvErr(
-          c,
           s,
           p,
           "`${x}` was moved at ${q.line}:${q.col}; write `${x}.share()` before the move to keep a second reference"
@@ -168,31 +158,33 @@ partial fun mvAccess(c: &MvCtx, s: &mut MvState, p: MpPos, n: &String, field: &S
   if (move) { s.paths[0].moved.push(MdName(p, key)) }
 }
 partial fun mvReinit(s: &mut MvState, n: &String) {
+  if (!s.paths[0].live || s.paths[0].moved.len == 0) { return }
   val path = s.paths[0].share()
-  if (!path.live) { return }
   var xs = Buf<MdName>()
   for (i in 0u64 until path.moved.len) {
     val m = path.moved[i].share()
-    if (m.name != n && !mvFieldOf(m.name, n)) { xs.push(m) }
+    if (!mpSame(m.name, n) && !mvFieldOf(m.name, n)) { xs.push(m) }
   }
   s.paths[0] = MvPath(true, xs)
 }
-partial fun mvMoves(c: &MvCtx, r: &String, id: U64, byVal: Bool, recv: Bool): Bool {
-  val x = c.ir.node(id)
-  val f = x.form.share()
-  if (f is MpForm.Var) { return !recv && f.mode == "own" && c.env[x.ty] && f.name == r }
+partial fun mvIsOwn(f: &MpForm, r: &String): Bool {
+  if (f is MpForm.Var) { return mpSame(f.mode, "own") && mpSame(f.name, r) }
+  false
+}
+partial fun mvMoves(c: &MvCtx, r: &String, id: U64, byVal: Bool, recv: Bool): Bool =
+  mvMovesIn(c, r, c.ir.nodes[id - 1], c.ir.nodes[id - 1].form, byVal, recv)
+partial fun mvMovesIn(c: &MvCtx, r: &String, x: &MpNode, f: &MpForm, byVal: Bool, recv: Bool): Bool {
+  if (f is MpForm.Var) { return !recv && c.env[x.ty] && mvIsOwn(f, r) }
   if (f is MpForm.SliceOp) {
-    if (!byVal && f.op.kind == "bufShare") {
-      for (i in 0u64 until mpSlicePlaces(c.ir, x)) { if (mvRoot(
-        c,
-        x.kids[i]
-      ) == r) { return true } }
+    if (!byVal && mpSame(f.op.kind, "bufShare")) {
+      for (i in 0u64 until mpSlicePlaces(c.ir, x)) {
+        if (mvRoot(c, x.kids[i]) != 0 && mpRootIs(c.ir, x.kids[i], r)) { return true }
+      }
     }
   }
   if (f is MpForm.VariantField && !byVal && !recv && c.env[x.ty]) {
     // a heap payload taken out of a variable (`x!!`, `x ?: y`) moves the variable
-    val a = c.ir.node(x.kids[0]).form.share()
-    if (a is MpForm.Var) { if (a.mode == "own" && a.name == r) { return true } }
+    if (mvIsOwn(c.ir.nodes[x.kids[0] - 1].form, r)) { return true }
   }
   val field = f is MpForm.Field || f is MpForm.VariantField
   for (i in 0u64 until x.kids.len) {
@@ -202,44 +194,43 @@ partial fun mvMoves(c: &MvCtx, r: &String, id: U64, byVal: Bool, recv: Bool): Bo
   false
 }
 // The field of the root variable a place goes through first (`fs` in `io.fs`), or "".
-partial fun mvRootField(c: &MvCtx, id: U64): String {
-  val x = c.ir.node(id)
-  val f = x.form.share()
+partial fun mvRootField(c: &MvCtx, id: U64): String = mvRootFieldIn(c, c.ir.nodes[id - 1], c.ir.nodes[id - 1].form)
+partial fun mvRootFieldIn(c: &MvCtx, x: &MpNode, f: &MpForm): String {
   if (f is MpForm.PVar || f is MpForm.PConst || x.kids.len == 0) { return "" }
-  if (f is MpForm.PField) {
-    val b = c.ir.nodes[x.kids[0] - 1].form.share()
-    if (b is MpForm.PVar) { return f.name.share() }
-  }
+  if (f is MpForm.PField) { if (moIsVar(c.ir.nodes[x.kids[0] - 1].form)) { return mpCopy(f.name) } }
   mvRootField(c, x.kids[0])
 }
 // Capabilities only: does evaluating `id` move a field of `r` that the borrowed place overlaps?
-partial fun mvMovesField(c: &MvCtx, r: &String, place: U64, id: U64): Bool {
-  val g = mvRootField(c, place)
-  var ids = Buf<U64>()
-  mpWalk(c.ir, id, ids)
-  for (i in 0u64 until ids.len) {
-    val x = c.ir.node(ids[i])
-    val f = x.form.share()
-    if (f is MpForm.Field) {
-      if (c.env[x.ty] && (g == "" || g == f.name)) {
-        val a = c.ir.node(x.kids[0]).form.share()
-        if (a is MpForm.Var) { if (a.mode == "own" && a.name == r) { return true } }
-      }
-    }
+partial fun mvMovesField(c: &MvCtx, r: &String, place: U64, id: U64): Bool = mvTakesField(c, r, mvRootField(c, place), id)
+partial fun mvTakesField(c: &MvCtx, r: &String, g: &String, id: U64): Bool {
+  if (mvIsTaken(c, r, g, c.ir.nodes[id - 1], c.ir.nodes[id - 1].form)) { return true }
+  for (i in 0u64 until c.ir.nodes[id - 1].kids.len) {
+    if (mvTakesField(c, r, g, c.ir.nodes[id - 1].kids[i])) { return true }
+  }
+  false
+}
+partial fun mvIsTaken(c: &MvCtx, r: &String, g: &String, x: &MpNode, f: &MpForm): Bool {
+  if (f is MpForm.Field) {
+    return c.env[x.ty] && (g.len == 0 || mpSame(f.name, g)) && mvIsOwn(c.ir.nodes[x.kids[0] - 1].form, r)
   }
   false
 }
 partial fun mvTouches(c: &MvCtx, r: &String, id: U64): Bool =
   moWrites(c.ir, r, id) || mvMoves(c, r, id, false, false)
+// The same for the variable at node `root` (mvRoot): not when it is 0.
+partial fun mvRootTouched(c: &MvCtx, root: U64, id: U64): Bool = root != 0 && mvFormTouched(c, c.ir.nodes[root - 1].form, id)
+partial fun mvFormTouched(c: &MvCtx, root: &MpForm, id: U64): Bool {
+  if (root is MpForm.PVar) { return mvTouches(c, root.name, id) }
+  false
+}
 partial fun mpMovedByVal(ir: &MpIR, env: &Buf<Bool>, r: &String, id: U64): Bool {
-  val c = MvCtx(ir.share(), Buf<MpData>(), env.share(), false, false, "")
+  val c = MvCtx(ir.share(), env.share(), false)
   mvMoves(c, r, id, true, false)
 }
 partial fun mpHeapExpr(ir: &MpIR, env: &Buf<Bool>, id: U64): Bool {
-  val x = ir.node(id)
-  if (mpIsExpr(x.form) && env[x.ty]) { return true }
-  for (i in 0u64 until x.kids.len) {
-    if (mpHeapExpr(ir, env, x.kids[i])) { return true }
+  if (env[ir.nodes[id - 1].ty] && mpIsExpr(ir.nodes[id - 1].form)) { return true }
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) {
+    if (mpHeapExpr(ir, env, ir.nodes[id - 1].kids[i])) { return true }
   }
   false
 }
@@ -247,19 +238,16 @@ partial fun mpHeapStmt(ir: &MpIR, env: &Buf<Bool>, id: U64): Bool {
   val x = ir.node(id)
   (x.form is MpForm.Let && env[x.ty]) || mpHeapExpr(ir, env, id)
 }
-partial fun mvBufRead(c: &MvCtx, id: U64, base: Bool): Bool {
-  val x = c.ir.node(id)
-  val f = x.form.share()
+partial fun mvBufRead(c: &MvCtx, id: U64, base: Bool): Bool = mvBufReadIn(c, c.ir.nodes[id - 1], c.ir.nodes[id - 1].form, base)
+partial fun mvBufReadIn(c: &MvCtx, x: &MpNode, f: &MpForm, base: Bool): Bool {
   if (f is MpForm.PIndex) {
-    val b = c.ir.node(x.kids[0])
-    return c.ir.tys[b.ty - 1].kind == "buf" && mvBufRead(c, x.kids[0], true)
+    val t = c.ir.nodes[x.kids[0] - 1].ty
+    return mpSame(c.ir.tys[t - 1].kind, "buf") && mvBufRead(c, x.kids[0], true)
   }
   if (f is MpForm.PField) {
     if (!base) {
-      val j = mpDataIdx(c.ds, f.record)
-      if (j == 0) { return false }
-      val inst = c.ds[j - 1].instOf.share()
-      if (inst == null) { return false }
+      val j = c.dataIx.lookup(f.record)
+      if (j == 0 || !c.isInst[j - 1]) { return false }
     }
     return mvBufRead(c, x.kids[0], base)
   }
@@ -289,7 +277,6 @@ partial fun mvLoop(c: &MvCtx, s: &mut MvState, p: MpPos, x: &MpNode, start: U64,
     state = next
   }
   if (!converged) { mvErr(
-    c,
     s,
     p,
     "move analysis did not converge on loop (too many chained moves across iterations)"
@@ -301,13 +288,11 @@ partial fun mvLoop(c: &MvCtx, s: &mut MvState, p: MpPos, x: &MpNode, start: U64,
 partial fun mvArrayErr(c: &MvCtx, s: &mut MvState, p: MpPos, t: U64) {
   val ty = mpTyText(c.ir, t)
   if (c.caps) { mvErr(
-    c,
     s,
     p,
     "cannot move capability element of type ${ty} out of an array (SPEC-v3 §4.4)"
   ) }
   else { mvErr(
-    c,
     s,
     p,
     "cannot move an element of type ${ty} out of an array; borrow it (`&a[i]`) or share it (`a[i].share()`)"
@@ -315,16 +300,93 @@ partial fun mvArrayErr(c: &MvCtx, s: &mut MvState, p: MpPos, t: U64) {
 }
 partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
   if (s.errors.len != 0 || id == 0) { return }
-  val x = c.ir.node(id)
-  val f = x.form.share()
+  mvNode(c, s, p, id, c.ir.nodes[id - 1], c.ir.nodes[id - 1].form, recv)
+}
+// Capabilities: a read of field `n` of the variable `a`. False: `a` is not a variable.
+partial fun mvCapField(c: &MvCtx, s: &mut MvState, p: MpPos, a: &MpForm, n: &String): Bool {
+  if (a is MpForm.Var) {
+    mvAccess(c, s, p, a.name, n, false)
+    return true
+  }
+  if (a is MpForm.PVar) {
+    mvAccess(c, s, p, a.name, n, false)
+    return true
+  }
+  false
+}
+// Capabilities: field `n` of type `ty` as a value. False: `a` is not a variable to take it from.
+partial fun mvCapTake(c: &MvCtx, s: &mut MvState, p: MpPos, a: &MpForm, n: &String, ty: U64): Bool {
+  if (a is MpForm.Var) {
+    if (!c.env[ty] || mpSame(a.mode, "own")) {
+      mvAccess(c, s, p, a.name, n, c.env[ty])
+      return true
+    }
+  }
+  false
+}
+partial fun mvTakeOwn(c: &MvCtx, s: &mut MvState, p: MpPos, a: &MpForm): Bool {
+  if (a is MpForm.Var) {
+    if (mpSame(a.mode, "own")) {
+      mvAccess(c, s, p, a.name, "", true)
+      return true
+    }
+  }
+  false
+}
+// `A(..).share()` makes the lock word (0); one read from another object is a copy of it
+partial fun mvReadsPlace(a: &MpForm): Bool =
+  a is MpForm.Var || a is MpForm.Field || a is MpForm.VariantField || a is MpForm.Index || a is MpForm.OfPlace
+partial fun mvIsIndex(f: &MpForm): Bool = f is MpForm.PIndex
+partial fun mvIsBorrow(f: &MpForm): Bool = f is MpForm.RefArg || f is MpForm.RefMutArg
+// Is the borrowed root `r` of argument i moved or shared by another argument? True: it is an error.
+partial fun mvArgMoves(c: &MvCtx, s: &mut MvState, q: MpPos, root: &MpForm, ks: &Buf<U64>, i: U64): Bool {
+  if (root is MpForm.PVar) {
+    for (j in 0u64 until ks.len) {
+      if (i != j) {
+        val moves = mvMoves(c, root.name, ks[j], false, false)
+        val place = c.ir.nodes[ks[i] - 1].kids[0]
+        if (c.caps && (moves || mvMovesField(c, root.name, place, ks[j]))) {
+          val g = mvRootField(c, place)
+          val n = mpDisplay(root.name)
+          val what = if (g == "") n else "${n}.${g}"
+          mvErr(
+            s,
+            q,
+            "`${what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
+          )
+          return true
+        }
+        if (moves) {
+          val n = mpDisplay(root.name)
+          mvErr(
+            s,
+            q,
+            "`${n}` is borrowed by this call and moved or shared by another of its arguments; move or share it before the call"
+          )
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+// `x = v` for a whole variable; false: the target is a part of one
+partial fun mvAssignVar(c: &MvCtx, s: &mut MvState, q: MpPos, a: &MpForm, ty: U64, value: U64): Bool {
+  if (a is MpForm.PVar) {
+    mvCheck(c, s, q, value, false)
+    if (c.env[ty]) { mvReinit(s, a.name) }
+    return true
+  }
+  false
+}
+partial fun mvNode(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, x: &MpNode, f: &MpForm, recv: Bool) {
   val q = mpPick(x.pos, p)
-  val ks = x.kids.share()
-  if (mpPlace(f)) {
+  val count = x.kids.len
+  if (count != 0 && mpPlace(f)) {
     val r = mvRoot(c, id)
-    if (r != "" && mvTouches(c, r, id)) {
-      val n = mpDisplay(r)
+    if (mvRootTouched(c, r, id)) {
+      val n = mvName(c, r)
       mvErr(
-        c,
         s,
         p,
         "an index of `${n}` changes `${n}` while its place is evaluated; compute the index first (`val i = ...`)"
@@ -333,25 +395,22 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
     }
   }
   // Capabilities: destructuring moves the capability fields out one by one, and the others stay.
-  if (c.caps && ((recv && f is MpForm.Field) || f is MpForm.PField)) {
-    val a = c.ir.nodes[ks[0] - 1].form.share()
-    val n = if (f is MpForm.Field) f.name.share() else if (f is MpForm.PField) f.name.share() else ""
-    if (a is MpForm.Var) { mvAccess(c, s, p, a.name, n, false)
-      return }
-    if (a is MpForm.PVar) { mvAccess(c, s, p, a.name, n, false)
-      return }
+  if (c.caps) {
+    if (f is MpForm.Field) { if (recv && mvCapField(c, s, p, c.ir.nodes[x.kids[0] - 1].form, f.name)) { return } }
+    if (f is MpForm.PField) { if (mvCapField(c, s, p, c.ir.nodes[x.kids[0] - 1].form, f.name)) { return } }
   }
   if (recv && (f is MpForm.Field || f is MpForm.VariantField)) {
-    mvCheck(c, s, p, ks[0], true)
+    mvCheck(c, s, p, x.kids[0], true)
     return
   }
   when (f) {
     is MpForm.Var -> {
-      if (!recv && f.mode != "own") {
+      val own = mpSame(f.mode, "own")
+      if (!recv && !own && mvNoCopyTy(c, s, x.ty)) {
         val n = mpDisplay(f.name)
-        mvLockedCopy(c, s, p, "`${n}`", x.ty)
+        mvLockedCopy(s, p, "`${n}`")
       }
-      if (c.env[x.ty] && (recv || f.mode == "own")) { mvAccess(c, s, p, f.name, "", !recv) }
+      if (c.env[x.ty] && (recv || own)) { mvAccess(c, s, p, f.name, "", !recv) }
       return
     }
     is MpForm.PVar -> {
@@ -363,80 +422,67 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
     MpForm.UnwrapFail -> { s.paths[0] = mvDead()
       return }
     is MpForm.Field -> {
-      val a = c.ir.nodes[ks[0] - 1].form.share()
-      val field = f.name.share()
       if (c.caps) {
-        if (a is MpForm.Var) {
-          if (!c.env[x.ty] || a.mode == "own") {
-            mvAccess(c, s, p, a.name, field, c.env[x.ty])
-            return
-          }
+        if (mvCapTake(c, s, p, c.ir.nodes[x.kids[0] - 1].form, f.name, x.ty)) { return }
+        if (c.env[x.ty]) {
+          val field = mpCopy(f.name)
+          mvErr(
+            s,
+            p,
+            "cannot move capability field `${field}` out of its record; borrow it (`&mut r.${field}`) or destructure the record (`val (..) = r`)"
+          )
         }
-        if (c.env[x.ty]) { mvErr(
-          c,
-          s,
-          p,
-          "cannot move capability field `${field}` out of its record; borrow it (`&mut r.${field}`) or destructure the record (`val (..) = r`)"
-        ) }
       } else if (c.env[x.ty]) {
+        val field = mpCopy(f.name)
         mvErr(
-          c,
           s,
           p,
           "cannot move field ${field} out of its record; borrow it (`&r.${field}`) or share it (`r.${field}.share()`)"
         )
       }
-      mvCheck(c, s, p, ks[0], true)
+      mvCheck(c, s, p, x.kids[0], true)
       return
     }
     is MpForm.VariantField -> {
       if (c.env[x.ty]) {
-        val a = c.ir.nodes[ks[0] - 1].form.share()
-        if (a is MpForm.Var) {
-          if (a.mode == "own") {
-            mvAccess(c, s, p, a.name, "", true)
-            return
-          }
-        }
+        if (mvTakeOwn(c, s, p, c.ir.nodes[x.kids[0] - 1].form)) { return }
         val ty = mpTyText(c.ir, x.ty)
         mvErr(
-          c,
           s,
           p,
           "cannot move a field of type ${ty} out of its enum value; borrow it (`&x.f`) or share it (`x.f.share()`)"
         )
-      } else { mvCheck(c, s, p, ks[0], true) }
+      } else { mvCheck(c, s, p, x.kids[0], true) }
       return
     }
     is MpForm.ArrayRepeat -> {
-      if (f.count > 1) { mvLockedCopy(c, s, p, "the value of `[x; N]` into each element", c.ir.node(ks[0]).ty) }
+      if (f.count > 1 && mvNoCopyTy(c, s, c.ir.nodes[x.kids[0] - 1].ty)) {
+        mvLockedCopy(s, p, "the value of `[x; N]` into each element")
+      }
     }
     is MpForm.Record -> {
-      // `A(..).share()` makes the lock word (0); one read from another object is a copy of it
-      if (mpStarts(f.name, "Locked\$") && ks.len != 0) {
-        val a = c.ir.node(ks[0]).form.share()
-        if (a is MpForm.Var || a is MpForm.Field || a is MpForm.VariantField || a is MpForm.Index || a is MpForm.OfPlace) {
-          mvLockedCopy(c, s, p, "a locked object", x.ty)
-        }
+      if (mvNoCopyTy(c, s, x.ty) && count != 0 && mpStarts(mpCopy(f.name), "Locked\$")) {
+        if (mvReadsPlace(c.ir.nodes[x.kids[0] - 1].form)) { mvLockedCopy(s, p, "a locked object") }
       }
     }
     is MpForm.Index -> { if (c.env[x.ty]) { mvArrayErr(c, s, q, x.ty) } }
     MpForm.OfPlace -> {
-      if (c.noCopy.len != 0 && !(c.env[x.ty] && !(c.inst && mvBufRead(c, ks[0], false)))) {
-        val r = mpDisplay(mpRoot(c.ir, ks[0]))
-        mvLockedCopy(c, s, p, "an element of `${r}`", x.ty)
+      if (mvNoCopyTy(c, s, x.ty) && !(c.env[x.ty] && !(s.inst && mvBufRead(c, x.kids[0], false)))) {
+        val r = mpDisplay(mpRoot(c.ir, x.kids[0]))
+        mvLockedCopy(s, p, "an element of `${r}`")
       }
-      if (c.env[x.ty] && !c.caps && !(c.inst && mvBufRead(c, ks[0], false))) {
-        val pl = c.ir.node(ks[0])
-        if (pl.form is MpForm.PIndex) {
-          val b = c.ir.node(pl.kids[0])
-          if (c.ir.tys[b.ty - 1].kind == "array") { mvArrayErr(c, s, mpPick(pl.pos, p), x.ty)
-            return }
+      if (c.env[x.ty] && !c.caps && !(s.inst && mvBufRead(c, x.kids[0], false))) {
+        val pl = x.kids[0]
+        if (mvIsIndex(c.ir.nodes[pl - 1].form)) {
+          val b = c.ir.nodes[pl - 1].kids[0]
+          if (mpSame(c.ir.tys[c.ir.nodes[b - 1].ty - 1].kind, "array")) {
+            mvArrayErr(c, s, mpPick(c.ir.nodes[pl - 1].pos, p), x.ty)
+            return
+          }
         }
         val ty = mpTyText(c.ir, x.ty)
-        val r = mpDisplay(mpRoot(c.ir, ks[0]))
+        val r = mpDisplay(mpRoot(c.ir, pl))
         mvErr(
-          c,
           s,
           p,
           "cannot move an element of type ${ty} out of `${r}`; share it (`${r}[i].share()`), borrow it (`&${r}[i]`), or take it out (`pop()`, `removeAt(i)`, `swapRemove(i)`)"
@@ -444,49 +490,24 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       }
     }
     is MpForm.Call -> {
-      for (i in 0u64 until ks.len) {
-        val a = c.ir.node(ks[i])
-        if (a.form is MpForm.RefArg || a.form is MpForm.RefMutArg) {
-          val r = mvRoot(c, a.kids[0])
-          if (r != "") {
-            for (j in 0u64 until ks.len) {
-              if (i != j && c.caps && (mvMoves(c, r, ks[j], false, false) || mvMovesField(c, r, a.kids[0], ks[j]))) {
-                val g = mvRootField(c, a.kids[0])
-                val n = mpDisplay(r)
-                val what = if (g == "") n else "${n}.${g}"
-                mvErr(
-                  c,
-                  s,
-                  q,
-                  "`${what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
-                )
-                return
-              }
-              if (i != j && mvMoves(c, r, ks[j], false, false)) {
-                val n = mpDisplay(r)
-                mvErr(
-                  c,
-                  s,
-                  q,
-                  "`${n}` is borrowed by this call and moved or shared by another of its arguments; move or share it before the call"
-                )
-                return
-              }
-            }
+      if (count > 1) {
+        for (i in 0u64 until count) {
+          if (mvIsBorrow(c.ir.nodes[x.kids[i] - 1].form)) {
+            val r = mvRoot(c, c.ir.nodes[x.kids[i] - 1].kids[0])
+            if (r != 0 && mvArgMoves(c, s, q, c.ir.nodes[r - 1].form, x.kids, i)) { return }
           }
         }
       }
     }
     is MpForm.SliceOp -> {
-      val count = mpSlicePlaces(c.ir, x)
-      for (i in 0u64 until count) {
-        val r = mvRoot(c, ks[i])
-        if (r != "") {
-          for (j in 0u64 until ks.len) {
-            if (mvTouches(c, r, ks[j])) {
-              val n = mpDisplay(r)
+      val places = mpSlicePlaces(c.ir, x)
+      for (i in 0u64 until places) {
+        val r = mvRoot(c, x.kids[i])
+        if (r != 0) {
+          for (j in 0u64 until count) {
+            if (mvRootTouched(c, r, x.kids[j])) {
+              val n = mvName(c, r)
               mvErr(
-                c,
                 s,
                 q,
                 "an argument changes `${n}` while it is being accessed; compute it first (`val v = ...`)"
@@ -496,44 +517,35 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
           }
         }
       }
-      mvLockedOp(c, s, q, f.op.kind, x, count)
+      mvLockedOp(c, s, q, f.op.kind, x, places)
       if (mpIsBuf(f.op.kind)) {
-        for (i in count until ks.len) { mvCheck(c, s, q, ks[i], false) }
-        for (i in 0u64 until count) { mvCheck(c, s, q, ks[i], false) }
+        for (i in places until count) { mvCheck(c, s, q, x.kids[i], false) }
+        for (i in 0u64 until places) { mvCheck(c, s, q, x.kids[i], false) }
         return
       }
     }
     is MpForm.Let -> {
-      if (c.noCopy.len != 0 && mpStarts(f.name, "pop\$x")) {
+      if (c.noCopy.len != 0 && !s.copies && mpStarts(mpCopy(f.name), "pop\$x")) {
         // `pop()` reads the last element and then drops its slot: a move
-        var e = c.share()
-        e.noCopy = Buf<Bool>()
-        mvCheck(e, s, q, ks[0], false)
-      } else { mvCheck(c, s, q, ks[0], false) }
+        s.copies = true
+        mvCheck(c, s, q, x.kids[0], false)
+        s.copies = false
+      } else { mvCheck(c, s, q, x.kids[0], false) }
       mvReinit(s, f.name)
       return
     }
     is MpForm.LetTuple -> {
-      mvCheck(c, s, q, ks[0], false)
-      for (i in 0u64 until f.names.len) { if (f.names[i].name != "") { mvReinit(
-        s,
-        f.names[i].name
-      ) } }
+      mvCheck(c, s, q, x.kids[0], false)
+      for (i in 0u64 until f.names.len) { if (f.names[i].name.len != 0) { mvReinit(s, f.names[i].name) } }
       return
     }
     MpForm.Assign -> {
-      val pl = c.ir.node(ks[0])
-      val a = pl.form.share()
-      if (a is MpForm.PVar) {
-        mvCheck(c, s, q, ks[1], false)
-        if (c.env[pl.ty]) { mvReinit(s, a.name) }
-        return
-      }
-      val r = mvRoot(c, ks[0])
-      if (r != "" && mvTouches(c, r, ks[1])) {
-        val n = mpDisplay(r)
+      val pl = x.kids[0]
+      if (mvAssignVar(c, s, q, c.ir.nodes[pl - 1].form, c.ir.nodes[pl - 1].ty, x.kids[1])) { return }
+      val r = mvRoot(c, pl)
+      if (mvRootTouched(c, r, x.kids[1])) {
+        val n = mvName(c, r)
         mvErr(
-          c,
           s,
           q,
           "the value assigned to an element of `${n}` changes `${n}`; compute it first (`val v = ...`)"
@@ -542,7 +554,7 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       }
     }
     MpForm.Ret -> {
-      mvCheck(c, s, q, ks[0], false)
+      mvCheck(c, s, q, x.kids[0], false)
       s.paths[0] = mvDead()
       return
     }
@@ -555,12 +567,12 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
     else -> {}
   }
   if (f is MpForm.Ite || f is MpForm.Cases) {
-    mvCheck(c, s, p, ks[0], f is MpForm.Cases)
+    mvCheck(c, s, p, x.kids[0], f is MpForm.Cases)
     val before = s.paths[0].share()
     var acc = mvDead()
-    for (i in 1u64 until ks.len) {
+    for (i in 1u64 until count) {
       s.paths[0] = before.share()
-      mvCheck(c, s, p, ks[i], false)
+      mvCheck(c, s, p, x.kids[i], false)
       acc = mvJoin(acc, s.paths[0])
     }
     s.paths[0] = acc
@@ -569,17 +581,17 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
   if (f is MpForm.ForRange || f is MpForm.ForChunks || f is MpForm.While) {
     val cond = f is MpForm.While
     val start = if (cond) 1u64 else if (f is MpForm.ForRange) 2u64 else mpChunkCount(c.ir, x)
-    if (!cond) { for (i in 0u64 until start) { mvCheck(c, s, q, ks[i], false) } }
+    if (!cond) { for (i in 0u64 until start) { mvCheck(c, s, q, x.kids[i], false) } }
     mvLoop(c, s, q, x, start, cond)
     return
   }
-  for (i in 0u64 until ks.len) { mvCheck(c, s, q, ks[i], false) }
+  for (i in 0u64 until count) { mvCheck(c, s, q, x.kids[i], false) }
 }
-partial fun mvBody(c: &MvCtx, p: MpPos, id: U64): String {
+partial fun mvBody(c: &MvCtx, p: MpPos, id: U64, inst: Bool): String {
   var paths = Buf<MvPath>()
   paths.push(MvPath(true, Buf<MdName>()))
   paths.push(mvDead())
-  var s = MvState(paths, Buf<String>())
+  var s = MvState(paths, Buf<String>(), inst)
   mvCheck(c, s, p, id, false)
   if (s.errors.len == 0) "" else s.errors[0].share()
 }

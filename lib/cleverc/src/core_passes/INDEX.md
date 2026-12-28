@@ -10,13 +10,13 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 |---|---:|---|---|
 | `Derive.lean` | 994 | [`derive.clvr`](derive.clvr) 1352 | Complete |
 | `MapGen.lean` | 1311 | [`mapgen.clvr`](mapgen.clvr) 1338 | Complete |
-| `Mono.lean` | 594 | [`mono.clvr`](mono.clvr) 244, [`mono_data.clvr`](mono_data.clvr) 224, [`mono_map.clvr`](mono_map.clvr) 174, [`mono_share.clvr`](mono_share.clvr) 136, [`mono_types.clvr`](mono_types.clvr) 283 | Complete |
+| `Mono.lean` | 594 | [`mono.clvr`](mono.clvr) 244, [`mono_data.clvr`](mono_data.clvr) 224, [`mono_map.clvr`](mono_map.clvr) 174, [`mono_share.clvr`](mono_share.clvr) 136, [`mono_types.clvr`](mono_types.clvr) 288 | Complete |
 | `Instantiate.lean` | 424 | [`instantiate.clvr`](instantiate.clvr) 494 | Complete |
-| `ParOutline.lean` | 671 | [`par_outline.clvr`](par_outline.clvr) 503, [`par_events.clvr`](par_events.clvr) 331 | Complete |
-| `Moves.lean` | 638 | [`moves.clvr`](moves.clvr) 419, [`moves_program.clvr`](moves_program.clvr) 268 | Complete |
-| `Ownership.lean` | 421 | [`ownership.clvr`](ownership.clvr) 407, [`ownership_eq.clvr`](ownership_eq.clvr) 93 | Complete |
-| `Secrecy.lean` | 753 | [`secrecy.clvr`](secrecy.clvr) 568, [`secrecy_labels.clvr`](secrecy_labels.clvr) 180, [`secrecy_run.clvr`](secrecy_run.clvr) 237 | Complete |
-| `Caps.lean` | 446 | [`caps.clvr`](caps.clvr) 366, [`caps_run.clvr`](caps_run.clvr) 375 | Complete |
+| `ParOutline.lean` | 671 | [`par_outline.clvr`](par_outline.clvr) 503, [`par_events.clvr`](par_events.clvr) 354 | Complete |
+| `Moves.lean` | 638 | [`moves.clvr`](moves.clvr) 597, [`moves_program.clvr`](moves_program.clvr) 316 | Complete |
+| `Ownership.lean` | 421 | [`ownership.clvr`](ownership.clvr) 409, [`ownership_eq.clvr`](ownership_eq.clvr) 101 | Complete |
+| `Secrecy.lean` | 753 | [`secrecy.clvr`](secrecy.clvr) 568, [`secrecy_labels.clvr`](secrecy_labels.clvr) 180, [`secrecy_run.clvr`](secrecy_run.clvr) 361 | Complete |
+| `Caps.lean` | 446 | [`caps.clvr`](caps.clvr) 375, [`caps_run.clvr`](caps_run.clvr) 370 | Complete |
 | `Effects.lean` | 236 | [`effects.clvr`](effects.clvr) 247 | Complete |
 | `Hints.lean` | 61 | [`hints.clvr`](hints.clvr) 57 | Complete |
 | `Native.lean` | 147 | [`native.clvr`](native.clvr) 174 | Complete |
@@ -30,7 +30,8 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 | `Arenas.lean` | 207 | [`arenas.clvr`](arenas.clvr) 174 | Complete |
 | `RangeProofs.lean` | 809 | [`range_proofs.clvr`](range_proofs.clvr) 166, [`range_spec.clvr`](range_spec.clvr) 173 | Partial |
 | `Kernel.lean` | 60 | [`kernel.clvr`](kernel.clvr) 84 | Complete |
-| Shared interfaces | — | [`common.clvr`](common.clvr) 30, [`core.clvr`](core.clvr) 187 | Support |
+| Parallel checks | — | [`checks.clvr`](checks.clvr) 99 | Support |
+| Shared interfaces | — | [`common.clvr`](common.clvr) 101, [`core.clvr`](core.clvr) 187 | Support |
 | Total | 9197 | 11544 | |
 
 ## Driver order
@@ -39,7 +40,7 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 2. In `Elab.lean` lines 10037–10042, apply `mpInstantiateRun` → `mpCapsDesugar` → `mpActorsDesugar` → `mpDeriveRun` → `mpTraitsDesugar`. Project the resulting syntax of each step into the next interface. Continue with the elaborator's value constructors, declaration handling and compilation of tasks. Task capture and lending checks run inside elaboration.
 3. At the generic recursion check around line 10165, pass the ordered functions with type parameters as `p.funcs`, plus `p.datas` and a first-match instance-to-generic name list. Save the returned functions in `generics`.
 4. At lines 10230–10238, run `mpMonoRun` → `mpMonoRunData` → `mpResolvePlain` → `mpShareBorrowedReads` → `mpRecursionCheck` on concrete functions with an empty name list. Replace `funcs` with its result and run `mpStringsErase`.
-5. In `Driver.lean` lines 718–740, check the SystemIO boundary, then run `mpKernelCheck` → `mpHintsEraseClaims` → `mpCapsRun` → `mpEffectsRun` → `mpNativeCheck`. The driver checks reduction combiners here. Run `mpSecrecyCheck`, save the result as `beforeOutline`, then run `mpParRun` → `mpStackRun` → `mpOwnershipCheckProgram` → `mpMovesCheckProgram`. Moves includes `mpArenaCheckFunc`. Keep the remaining layout, GPU and proof checks in the driver.
+5. In `Driver.lean` lines 718–740, check the SystemIO boundary, then run `mpKernelCheck` → `mpHintsEraseClaims` → `mpCapsRun` → `mpEffectsRun` → `mpNativeCheck`. The driver checks reduction combiners here. Run `mpSecrecyCheck`, save the result as `beforeOutline`, then run `mpParRun` → `mpStackRun` → `mpChecksRun`, which checks ownership and then moves and arenas of every function on up to `jobs` threads. Keep the remaining layout, GPU and proof checks in the driver.
 6. For the sequential model, after these checks use `mpParSequential(beforeOutline)` → `mpParRun` → `mpParRunGenerics`. The driver removes compile-time functions after selecting the program. Apply `mpNativeApply` only on the optimized C route before lowering.
 
 ## Shared Core interface
@@ -118,6 +119,14 @@ Keep unmodified syntax in the caller's arena. In the syntax projections, `source
 | `ordset:` | `mgOrdSource(k, "")` |
 
 The generators return source bytes. `mgCoreInfo` and `mgCoreTyText` read type IDs. The lower-level `mgInfo` takes the internal ADT name and arguments in Core's printed spelling. A zero from the scalar size helpers encodes an absent size.
+
+## Checks on several threads
+
+Ownership, moves and the secrecy scan only read the program, so `mpChecksRun` and
+`mpSecrecyCheck` run them as tasks. Each task takes the next block of functions from an atomic
+counter. The error of the first function in program order wins, so messages do not depend on
+`jobs`. Code that runs in a task must not take a reference to data it borrows: compare strings
+with `mpSame`, look names up with `MpNameMap.lookup`, and read `.utf8` of an `mpCopy` only.
 
 ## Core pass parameters
 
@@ -198,21 +207,23 @@ partial fun mpDisplay(n: &String): String
 partial fun mpEvents(ir: &MpIR, id: U64, out: &mut Buf<MpEvent>)
 
 // Moves
-partial fun mpMovesCheckProgram(p: &MpProgram): String
+partial fun mvProgram(p: &MpProgram, env: &Buf<Bool>): MvProgram
+partial fun mvFunc(m: &MvProgram, f: &MpFunc, i: U64): String
 partial fun mpHeapEnv(p: &MpProgram): Buf<Bool>
 partial fun mpMovedByVal(ir: &MpIR, env: &Buf<Bool>, r: &String, id: U64): Bool
 partial fun mpHeapExpr(ir: &MpIR, env: &Buf<Bool>, id: U64): Bool
 partial fun mpHeapStmt(ir: &MpIR, env: &Buf<Bool>, id: U64): Bool
 
 // Ownership
-partial fun mpOwnershipCheckProgram(p: &MpProgram): String
+suspend fun mpChecksRun(p: &MpProgram, jobs: U64): String
+partial fun moFunc(p: &MpProgram, funcIx: &MpNameMap, f: &MpFunc): String
 partial fun moMentions(ir: &MpIR, r: &String, id: U64): Bool
 partial fun moWrites(ir: &MpIR, r: &String, id: U64): Bool
 partial fun mpNodeEq(ir: &MpIR, lhs: U64, rhs: U64): Bool
 
 // Secrecy
-partial fun mpSecrecyCheckWithReport(p: MpProgram, meta: &MsMeta): Result<MsResult, String>
-partial fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta): Result<MpProgram, String>
+suspend fun mpSecrecyCheckWithReport(p: MpProgram, meta: &MsMeta, jobs: U64): Result<MsResult, String>
+suspend fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta, jobs: U64): Result<MpProgram, String>
 
 // Caps
 partial fun mpCapsDesugar(ds: &Buf<McDecl>): Result<Buf<McDecl>, String>
