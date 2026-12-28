@@ -17,6 +17,7 @@ cc=lib/cleverc/out/cleverc-unified
 "$cc" exe tests/io/hello.clvr -o out/hello --time
 "$cc" exe tests/io/hello.clvr -o out/hello-linux --platform linux-x86_64
 "$cc" exe tests/io/hello.clvr -o out/hello.wasm
+"$cc" run tests/io/hello.clvr
 node lib/cleverc/tests/mirror/wasm_host.mjs out/hello.wasm
 ```
 
@@ -35,11 +36,33 @@ child process, no clang, linker or `codesign`.
 | `--dev`, `-O1`; `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 1 or 2. |
 | `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
 | `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
-| `--cache DIR` | Per-function Flow cache and prelude images |
+| `--cache DIR` | Per-function Flow cache, prelude images and the tickets of whole builds |
+| `--jobs N` | Upper bound on the threads of `lib/nat` (default 32, at most 12 are used). The output does not depend on it. Small modules use one. |
+
+`lib/nat` gets its SSA module straight from Flow, without NatIR text. Its
+per-function passes run on threads, each with a private copy of the functions it
+takes, largest first; the results are joined in function order. Only the inliner
+sees the whole module and runs on one thread. `--time` shows the parts:
+`nat_build` (Flow to SSA), `nat_prep`, `nat_opt` (first scalar round), `nat_inline`,
+`nat_codegen` (all later passes to machine code), `nat_join`, `nat_link`.
+
+With `--cache DIR` an unchanged build is answered from a ticket in `DIR`: when
+every source file, manifest, searched directory, prelude and the output still
+have the size and modification time they had, nothing else is read. A touched
+input is compared by content first. A build with symbolic links or store
+dependencies has no ticket. The ticket holds `natBuildId`, a hash of the sources
+of `cleverc` and `lib/nat` that `scripts/embed_nat_rt.py` writes: **run the script
+after changing either**, or use a fresh cache directory, because a compiler cannot
+see that its own code is newer than the constant says.
+
+`run FILE [options] [-- ARGS]` is `exe --dev` into the cache (`--cache`, else
+`lib/cleverc/out/run`) and then the program, with its exit status. It goes
+through `Proc.run`, so the program's output arrives when it has ended and its
+standard input is empty. Use `exe` for interactive programs.
 
 A native program can use the `Fs`, `Out`, `Err`, `In`, `Clock`, `Rng` and
-`Args` members that `rt/flow_fs.clvr` and `lib/nat/rt/natrt.clvr` define. `Net`,
-`Proc`, `Jit`, `Threads`, mapped files and directory scans are not there yet:
+`Args` members that `rt/flow_fs.clvr` and `lib/nat/rt/natrt.clvr` define, and
+`Proc`. `Net`, `Jit`, `Threads`, mapped files and directory scans are not there yet:
 the compiler names the call and stops. Use `bundle` for them. A failed check
 prints `trap: <reason>` on standard output and exits with status 3, as every
 `clever-nat` program does. `par` and tasks run on one thread. Recursion may
@@ -53,7 +76,8 @@ imports `env.syscall_N`, `env.fma` and `env.fmaf`. A failed check is a wasm
 trap. There is no `Fs` or `Rng`.
 
 `src/flow/nat_rt.clvr` embeds `rt/flow_fs.clvr` and `rt/flow_wasm.clvr`. After
-editing them run `python3 scripts/embed_nat_rt.py` (`--check` in tests). They are
+editing them, or any source of `cleverc` or `lib/nat`, run
+`python3 scripts/embed_nat_rt.py` (`--check` in tests). They are
 written in the runtime dialect of `lib/nat/rt/natrt.clvr`.
 
 ## Flow, LLVM IR and NatIR
@@ -110,6 +134,7 @@ the known gaps of the front end by name.
 
 ```sh
 python3 lib/cleverc/tests/mirror/exe_programs.py "$cc" --docker
+python3 lib/cleverc/tests/mirror/exe_tickets.py "$cc"
 python3 lib/cleverc/tests/mirror/exe_cases.py "$cc" --levels=-O2
 python3 lib/cleverc/tests/mirror/exe_cases.py "$cc" --backend=wasm --levels=-O2
 ```
