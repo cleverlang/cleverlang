@@ -99,6 +99,7 @@ partial fun msPrim(
   s: &mut MsState,
   c: &MsCtx,
   le: Bool,
+  id: U64,
   x: &MpNode,
   prim: U64,
   kids: Buf<U64>,
@@ -107,7 +108,7 @@ partial fun msPrim(
 ): MsExpr {
   val op = c.meta.prims[prim - 1].share()
   val k = op.kind.share()
-  var form = x.form.share()
+  var selected = false
   var xs = kids
   var l = msLeaf(all)
   if (k == "declassify" && xs.len == 1) {
@@ -126,7 +127,7 @@ partial fun msPrim(
     s.counts[2] = s.counts[2] + 1
     val mask = msMask(ir, s, c, xs[0])
     xs[0] = mask
-    form = MpForm.Prim(op.ctSelect, false)
+    selected = true
   }
   if (k == "sqrNModPM256" && ls.len != 0 && s.sec(ls[ls.len - 1])) {
     s.reject(c, le, "no secret control flow", "`sqrNModPM256` requires a public iteration count")
@@ -150,13 +151,15 @@ partial fun msPrim(
     )
   }
   val label = s.norm(ir, x.ty, l)
-  MsExpr(ir.add(x.ty, x.pos, form, xs), label)
+  if (selected) { return MsExpr(ir.add(x.ty, x.pos, MpForm.Prim(op.ctSelect, false), xs), label) }
+  MsExpr(ir.keep(id, x, xs), label)
 }
 partial fun msCall(
   ir: &mut MpIR,
   s: &mut MsState,
   c: &MsCtx,
   le: Bool,
+  id: U64,
   x: &MpNode,
   callee: &String
 ): MsExpr {
@@ -206,7 +209,7 @@ partial fun msCall(
         "secret argument for the public parameter `${n}` of `${callee}`"
       ) }
     }
-    kids.push(ir.add(a.ty, a.pos, a.form.share(), mpOne(v.id)))
+    kids.push(ir.keep(x.kids[i], a, mpOne(v.id)))
   }
   s.pos[0] = x.pos
   if (cpu && secret) {
@@ -229,7 +232,7 @@ partial fun msCall(
     }
   }
   val label = s.norm(ir, x.ty, if (cpu) msLeaf(secret) else f.retLabels)
-  MsExpr(ir.add(x.ty, x.pos, x.form.share(), kids), label)
+  MsExpr(ir.keep(id, x, kids), label)
 }
 partial fun msExpr(ir: &mut MpIR, s: &mut MsState, c: &MsCtx, le: Bool, id: U64): MsExpr {
   if (s.errors.len > 0) { return MsExpr(id, 0) }
@@ -263,13 +266,13 @@ partial fun msCore(
       f is MpForm.UnwrapFail || f is MpForm.PConst) { return MsExpr(id, 0) }
   val reset = f is MpForm.Binary || f is MpForm.Index || f is MpForm.Call || f is MpForm.SliceOp
   if (reset) { s.pos[0] = x.pos }
-  if (f is MpForm.Call) { return msCall(ir, s, c, le, x, f.callee) }
+  if (f is MpForm.Call) { return msCall(ir, s, c, le, id, x, f.callee) }
   var kids = Buf<U64>()
   if (f is MpForm.Block) {
     msStmts(ir, s, c, le, x, 0, x.kids.len - 1, kids)
     val r = msExpr(ir, s, c, le, x.kids[x.kids.len - 1])
     kids.push(r.id)
-    return MsExpr(ir.add(t, x.pos, f.share(), kids), r.l)
+    return MsExpr(ir.keep(id, x, kids), r.l)
   }
   var ls = Buf<U64>()
   var all = false
@@ -353,7 +356,7 @@ partial fun msCore(
     }
     MpForm.Ite -> { l = s.norm(ir, t, joined) }
     is MpForm.Cases -> { l = s.norm(ir, t, joined) }
-    is MpForm.Prim -> { return msPrim(ir, s, c, le, x, f.prim, kids, ls, all) }
+    is MpForm.Prim -> { return msPrim(ir, s, c, le, id, x, f.prim, kids, ls, all) }
     MpForm.Tuple -> { l = s.compound(true, ls.share()) }
     MpForm.OfPlace -> { l = s.norm(ir, t, a) }
     is MpForm.SliceOp -> {
@@ -392,7 +395,7 @@ partial fun msCore(
     ) }
     l = s.norm(ir, t, a)
   }
-  MsExpr(ir.add(t, x.pos, f, kids), l)
+  MsExpr(ir.keep(id, x, kids), l)
 }
 
 partial fun msReturn(ir: &MpIR, s: &mut MsState, c: &MsCtx, le: Bool, l: U64) {
@@ -423,7 +426,7 @@ partial fun msChunk(ir: &mut MpIR, s: &mut MsState, c: &MsCtx, le: Bool, p: MpPo
       s.pos[0] = p
       if (s.sec(size.l)) { s.reject(c, le, "no secret control flow", "secret `chunks` size") }
       r = MsExpr(
-        ir.add(src.ty, src.pos, src.form.share(), mpThree(base.id, src.kids[1], size.id)),
+        ir.keep(x.kids[0], src, mpThree(base.id, src.kids[1], size.id)),
         base.l
       )
     } else { r = msExpr(ir, s, c, le, x.kids[0]) }
@@ -432,7 +435,7 @@ partial fun msChunk(ir: &mut MpIR, s: &mut MsState, c: &MsCtx, le: Bool, p: MpPo
     val elem = s.elem(r.l)
     val elems = s.compound(false, mpOne(elem))
     s.bind(ir, f.name, t, elems)
-    return ir.add(x.ty, x.pos, f.share(), mpOne(r.id))
+    return ir.keep(id, x, mpOne(r.id))
   }
   id
 }
@@ -562,7 +565,7 @@ partial fun msStmts(
       else -> {}
     }
     if (count < x.kids.len) { msStmts(ir, s, c, le, x, count, x.kids.len, kids) }
-    out.push(ir.add(x.ty, x.pos, f, kids))
+    out.push(ir.keep(parent.kids[i], x, kids))
     out.append(extra)
   }
 }

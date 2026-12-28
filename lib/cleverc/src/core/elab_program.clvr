@@ -149,8 +149,7 @@ fun St.checkExtension(&this,f: &FunDecl,prims: &Buf<Bytes>): Bytes? {
   null
 }
 
-fun St.validateDecl(&this,d: &SyntaxDecl,seen: &Buf<NamePos>,reserved: &Buf<Bytes>,prims: &Buf<Bytes>): Bytes? {
-  val prior = firstPosition(seen,d.name)
+fun St.validateDecl(&this,d: &SyntaxDecl,prior: Pos?,reserved: &Buf<Bytes>,prims: &Buf<Bytes>,primIx: &NameIndex): Bytes? {
   val extra = d.extra.share()
   if (prior != null) {
     if (extra is DeclExtra.Consensus) { return null }
@@ -166,7 +165,7 @@ fun St.validateDecl(&this,d: &SyntaxDecl,seen: &Buf<NamePos>,reserved: &Buf<Byte
   if (coreContains(reserved,d.name)) {
     return Some(d.pos.errorAt(coreEnclose(b"`",d.name,b"` is a built-in type name and cannot be redeclared")))
   }
-  if (intrinsicOfName(d.name) != null || coreContains(prims,d.name)) {
+  if (intrinsicOfName(d.name) != null || primIx.has(d.name)) {
     return Some(d.pos.errorAt(coreEnclose(b"`",d.name,b"` is a built-in intrinsic and cannot be redeclared")))
   }
   val c = convTarget(d.name)
@@ -222,11 +221,16 @@ partial fun ElabContext.elabDecls(&mut this,h: &ProgramHooks): Result<Buf<Law>,B
   }
   var errs = Buf<Bytes>()
   var seen = Buf<NamePos>()
+  var seenIx = nameIndex()
+  var primIx = nameIndex()
+  for (i in 0u64 until h.resolve.primNames.len) { primIx.add(h.resolve.primNames[i].share()) }
   val reserved = reservedNames()
   for (i in 0u64 until ds.len) {
-    val err = this.s.validateDecl(ds[i],seen,reserved,h.resolve.primNames)
+    val at = seenIx.find(ds[i].name)
+    val prior = if (at == 0u64) null else Some(seen[at-1u64].pos)
+    val err = this.s.validateDecl(ds[i],prior,reserved,h.resolve.primNames,primIx)
     if (err != null) { collectReal(errs,err) }
-    if (firstPosition(seen,ds[i].name) == null) { seen.push(NamePos(ds[i].name.share(),ds[i].pos)) }
+    if (at == 0u64) { seen.push(NamePos(ds[i].name.share(),ds[i].pos)); seenIx.add(ds[i].name.share()) }
   }
   for (i in 0u64 until ds.len) {
     val k = ds[i].kind
@@ -312,40 +316,41 @@ partial fun ElabContext.generateApply(&mut this,sig: &FnType) {
   val e = if (arms.len == 0u64) Expr.Unreachable(sig.ret) else Expr.Cases(sig.ret,fv,cases,null)
   val body = this.a.addExpr(e)
   val name = fnApplyName(n)
-  this.s.funcs.push(coreFunc(name.share(),ps.share(),sig.ret,Some(body)))
-  coreAddNew(this.s.funcNames,name)
-  this.s.genFuncs.push(name.share())
-  val sg = NamedSig(name,FunSig(ps,sig.ret,Buf<Bytes>(),0u64))
-  this.s.sigs = corePrepend(sg,this.s.sigs)
+  this.s.t.funcs.push(coreFunc(name.share(),ps.share(),sig.ret,Some(body)))
+  this.s.t.funcNames.addNew(name)
+  this.s.t.genFuncs.push(name.share())
+  // Every declaration is elaborated by now and no other signature has this name.
+  this.s.setSig(name,FunSig(ps,sig.ret,Buf<Bytes>(),0u64))
 }
 
-fun funcNames(fs: &Buf<Func>): Buf<Bytes> {
-  var xs = Buf<Bytes>()
-  for (i in 0u64 until fs.len) { coreAddNew(xs,fs[i].name) }
-  xs
-}
 fun St.orderedFuncs(&this): Buf<Func> {
   var fs = Buf<Func>()
+  var have = nameIndex()
+  // Same first match as St.findFunc, in one pass over the results.
+  var at = nameIndex()
+  for (i in 0u64 until this.t.funcs.len) { at.add(this.t.funcs[i].name.share()) }
   for (i in 0u64 until this.decls.len) {
     if (this.decls[i].kind == DeclKind.Func) {
-      val k = this.findFunc(this.decls[i].name)
-      if (k != null) { fs.push(this.funcs[k].share()) }
+      val k = at.find(this.decls[i].name)
+      if (k != 0u64) { fs.push(this.t.funcs[k-1u64].share()); have.add(this.decls[i].name.share()) }
     }
   }
-  val have0 = funcNames(fs)
-  for (i in 0u64 until this.funcs.len) {
-    if (this.funcs[i].isSuspend && !coreContains(have0,this.funcs[i].name)) { fs.push(this.funcs[i].share()) }
+  // Each group is tested against the names before it, not against its own members.
+  val n0 = fs.len
+  for (i in 0u64 until this.t.funcs.len) {
+    if (this.t.funcs[i].isSuspend && !have.has(this.t.funcs[i].name)) { fs.push(this.t.funcs[i].share()) }
   }
-  val have1 = funcNames(fs)
-  for (i in 0u64 until this.funcs.len) {
-    if (this.funcs[i].isExtern && corePrefix(this.funcs[i].name,b"clv$locked$") &&
-        !coreContains(have1,this.funcs[i].name)) { fs.push(this.funcs[i].share()) }
+  for (i in n0 until fs.len) { have.add(fs[i].name.share()) }
+  val n1 = fs.len
+  for (i in 0u64 until this.t.funcs.len) {
+    if (this.t.funcs[i].isExtern && corePrefix(this.t.funcs[i].name,b"clv$locked$") &&
+        !have.has(this.t.funcs[i].name)) { fs.push(this.t.funcs[i].share()) }
   }
-  val have2 = funcNames(fs)
-  for (i in 0u64 until this.funcs.len) {
-    if (coreContains(this.genFuncs,this.funcs[i].name) && !coreContains(have2,this.funcs[i].name)) {
-      fs.push(this.funcs[i].share())
-    }
+  for (i in n1 until fs.len) { have.add(fs[i].name.share()) }
+  var gen = nameIndex()
+  for (i in 0u64 until this.t.genFuncs.len) { gen.add(this.t.genFuncs[i].share()) }
+  for (i in 0u64 until this.t.funcs.len) {
+    if (gen.has(this.t.funcs[i].name) && !have.has(this.t.funcs[i].name)) { fs.push(this.t.funcs[i].share()) }
   }
   fs
 }
@@ -441,7 +446,7 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
   p.laws = laws
   p.ctFuncs = st.ctFuncs.share()
   p.generics = generic
-  p.instances = st.instances.share()
+  p.instances = st.t.instances.share()
   val tables = this.monoTables(h.resolve)?
   p.traits = tables.traits.share()
   p.impls = tables.impls.share()
@@ -468,6 +473,7 @@ partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Boo
   st.script = script
   st.hiddenErrs = hidden
   st.aliasSrc = aliases
+  st.fillCaps(sx)
   var ctx = ElabContext(st,coreArena(),sx)
   val laws = ctx.elabDecls(h)?
   val p = ctx.assembleProgram(h,laws)?

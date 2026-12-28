@@ -7,11 +7,11 @@ fun St.findTrait(&this,tr: &Bytes): U64? {
   null
 }
 fun St.findSig(&this,n: &Bytes): U64? {
-  for (i in 0u64 until this.sigs.len) { if (coreEq(this.sigs[i].name,n)) { return Some(i) } }
-  null
+  val k = this.t.sigIx.find(n)
+  if (k == 0u64) null else Some(k-1u64)
 }
 fun St.findFunc(&this,n: &Bytes): U64? {
-  for (i in 0u64 until this.funcs.len) { if (coreEq(this.funcs[i].name,n)) { return Some(i) } }
+  for (i in 0u64 until this.t.funcs.len) { if (coreEq(this.t.funcs[i].name,n)) { return Some(i) } }
   null
 }
 fun traitImplName(tr: &Bytes,m: &Bytes,head: &Bytes): Bytes = coreCat(coreEnclose(coreEnclose(tr,b".",m),b"<",head),b">")
@@ -89,8 +89,8 @@ partial fun ElabContext.checkImpl(&mut this,h: &ResolveHooks,info: &ImplInfo): R
     val k = this.s.findSig(coreEnclose(info.traitName,b".",m))
     if (i != null) {
       if (k != null) {
-        val im = this.s.funcs[i].share()
-        val tm = this.s.sigs[k].sig.share()
+        val im = this.s.t.funcs[i].share()
+        val tm = this.s.t.sigs[k].sig.share()
         var want = Buf<ModeTy>()
         for (q in 0u64 until tm.params.len) {
           val src = tm.params[q].ty
@@ -282,7 +282,7 @@ partial fun ElabContext.ensureArrayImpl(&mut this,h: &ResolveHooks,id: U64,tr: &
   if (t is Ty.Array) {
     val m = if (coreEq(tr,b"Eq")) b"eq" else if (coreEq(tr,b"Show")) b"show" else b"compare"
     val name = this.a.types.instName(coreEnclose(tr,b".",m),coreOne(id))
-    if (coreContains(this.s.funcNames,name) || coreContains(this.s.funBusy,name)) { return Ok(true) }
+    if (this.s.t.funcNames.has(name) || coreContains(this.s.funBusy,name)) { return Ok(true) }
     val ty = this.a.types.render(id)
     val src = arrayImplSource(tr,ty,t.len)
     val result = wireHelper(this.sx,src)
@@ -293,7 +293,7 @@ partial fun ElabContext.ensureArrayImpl(&mut this,h: &ResolveHooks,id: U64,tr: &
           var d = x.d.share()
           d.name = name.share()
           val done = this.elabFunc(h,d)?
-          this.s.genFuncs.push(name)
+          this.s.t.genFuncs.push(name)
           this.s.arrayImpls.push(NamedTy(corePart(tr,0u64,tr.len),id))
         }
       }
@@ -351,9 +351,9 @@ partial fun ElabContext.elabTraitMethod(&mut this,h: &ResolveHooks,p: Pos,recv: 
   val stat = this.traitStatic(h,recv)?
   var actual = args.share()
   val id = if (stat != null) stat else {
-    val saved = this.s.share()
+    val saved = this.markState()
     val t = this.peekTy(h,recv)?
-    this.s = saved
+    this.rollbackState(saved)
     if (t == null) { return Ok(null) }
     actual = corePrepend(SyntaxArg(this.sx.exprs[recv].position(),null,recv,false),args)
     t

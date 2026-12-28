@@ -356,9 +356,7 @@ partial fun ElabContext.resolveTyAt(&mut this,h: &ResolveHooks,u: TyUse,id: U64)
     }
   }
   val x = this.resolveTyL(h,id)?
-  val state = this.s.share()
-  val sx = this.sx.share()
-  val err = state.checkTyUse(sx,this.a.types,te.position(),u,x.ty)
+  val err = this.checkUse(te.position(),u,x.ty)
   if (err != null) { return Err(err.share()) }
   val checked = this.checkHeapRecUse(h,te.position(),u,x.ty)?
   Ok(x)
@@ -367,17 +365,35 @@ partial fun ElabContext.resolveTyAt(&mut this,h: &ResolveHooks,u: TyUse,id: U64)
 // Elaboration can backtrack on a statement, a method candidate, or an entire
 // declaration. Edges in both arenas are append-only. Sharing their buffers
 // across a trial would force a copy of all earlier declarations on each push.
-// The type interner also mutates its hash table, so keep its full snapshot.
-data ElabMark(val state: St,val types: TypePool,val labels: U64,val values: U64,
+// The declaration tables and the type interner rewind by length as well.
+data StateMark(val state: St,val tables: TableMark)
+partial fun ElabContext.markState(&this): StateMark {
+  var st = this.s.share()
+  st.t = noTables()
+  StateMark(st,this.s.t.mark())
+}
+partial fun ElabContext.rollbackState(&mut this,m: &StateMark) {
+  var t = this.s.t.share()
+  this.s = m.state.share()
+  t.rewind(m.tables)
+  this.s.t = t
+}
+partial fun ElabContext.checkUse(&mut this,p: Pos,u: TyUse,id: U64): Bytes? {
+  var pool = this.a.types.share()
+  val err = this.s.checkTyUse(this.sx,pool,p,u,id)
+  this.a.types = pool
+  err
+}
+data ElabMark(val state: StateMark,val types: U64,val labels: U64,val values: U64,
   val exprs: U64,val places: U64,val stmts: U64,val syntaxExprs: U64,
   val syntaxStmts: U64,val lvalues: U64,val syntaxTypes: U64)
 partial fun ElabContext.mark(&this): ElabMark =
-  ElabMark(this.s.share(),this.a.types.share(),this.a.labels.len,this.a.values.len,
+  ElabMark(this.markState(),this.a.types.ts.len,this.a.labels.len,this.a.values.len,
     this.a.exprs.len,this.a.places.len,this.a.stmts.len,this.sx.exprs.len,
     this.sx.stmts.len,this.sx.lvalues.len,this.sx.types.len)
 partial fun ElabContext.rollback(&mut this,m: &ElabMark) {
-  this.s = m.state.share()
-  this.a.types = m.types.share()
+  this.rollbackState(m.state)
+  this.a.types.rewind(m.types)
   this.a.labels.truncate(m.labels)
   this.a.values.truncate(m.values)
   this.a.exprs.truncate(m.exprs)

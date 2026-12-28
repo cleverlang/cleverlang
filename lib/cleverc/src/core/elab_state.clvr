@@ -118,16 +118,14 @@ data St(val fieldRecv: Bool,
   val roNames: Buf<Bytes>?,
   val datas: Buf<DataDef>,
   val dataBusy: Buf<Bytes>,
-  val sigs: Buf<NamedSig>,
-  val funcs: Buf<Func>,
-  val funcNames: Buf<Bytes>,
+  val t: DeclTables,
+  val capState: Buf<U8>,
+  val capNames: Buf<Bytes>,
   val funBusy: Buf<Bytes>,
-  val callGraph: Buf<CallEdges>,
   val f: FState,
   val ctFuncs: Buf<NamedFunc>,
   val ctStack: Buf<Bytes>,
   val tvars: Buf<Bytes>,
-  val instances: Buf<Instance>,
   val tbounds: Buf<Bounds>,
   val traits: Buf<TraitInfo>,
   val impls: Buf<ImplInfo>,
@@ -141,7 +139,6 @@ data St(val fieldRecv: Bool,
   val chanTys: Buf<NamedTy>,
   val tsubst: Buf<NamedTy>,
   val tplMemo: Buf<NamePair>,
-  val genFuncs: Buf<Bytes>,
   val arrayImpls: Buf<NamedTy>,
   val tplNext: U64,
   val tplCtx: TplCtx?,
@@ -245,16 +242,14 @@ fun initSt(ds: Buf<SyntaxDecl>, platform: Platform): St {
     null,
     Buf<DataDef>(),
     Buf<Bytes>(),
-    Buf<NamedSig>(),
-    Buf<Func>(),
+    declTables(),
+    Buf<U8>(),
     Buf<Bytes>(),
     Buf<Bytes>(),
-    Buf<CallEdges>(),
     emptyFState(),
     Buf<NamedFunc>(),
     Buf<Bytes>(),
     Buf<Bytes>(),
-    Buf<Instance>(),
     Buf<Bounds>(),
     Buf<TraitInfo>(),
     Buf<ImplInfo>(),
@@ -268,7 +263,6 @@ fun initSt(ds: Buf<SyntaxDecl>, platform: Platform): St {
     Buf<NamedTy>(),
     Buf<NamedTy>(),
     Buf<NamePair>(),
-    Buf<Bytes>(),
     Buf<NamedTy>(),
     0u64,
     null,
@@ -459,6 +453,7 @@ partial fun St.holdsCapGo(&this,sx: &SyntaxArena,seen: &Buf<Bytes>,n: &Bytes): B
   if (coreContains(seen,n)) { return null }
   val i = this.findDecl(n)
   if (i == null) { return null }
+  if (i < this.capState.len && this.capState[i] == 1u8) { return null }
   if (this.decls[i].kind == DeclKind.Data) {
     val model = this.decls[i].capModel.share()
     if (model != null) { return null }
@@ -479,7 +474,25 @@ partial fun St.holdsCapGo(&this,sx: &SyntaxArena,seen: &Buf<Bytes>,n: &Bytes): B
   }
   null
 }
-partial fun St.holdsCap(&this,sx: &SyntaxArena,n: &Bytes): Bytes? = this.holdsCapGo(sx,Buf<Bytes>(),n)
+partial fun St.holdsCap(&this,sx: &SyntaxArena,n: &Bytes): Bytes? {
+  val i = this.findDecl(n) ?: return null
+  if (i < this.capState.len && this.capState[i] != 0u8) {
+    return if (this.capState[i] == 1u8) null else Some(this.capNames[i].share())
+  }
+  this.holdsCapGo(sx,Buf<Bytes>(),n)
+}
+// Declarations never change during elaboration. Only a finished negative
+// answer is reused by another search, so cycles and the reported name are unaffected.
+partial fun St.fillCaps(&mut this,sx: &SyntaxArena) {
+  this.capState = Buf<U8>.zeros(this.decls.len)
+  this.capNames = Buf<Bytes>()
+  for (i in 0u64 until this.decls.len) {
+    val r = this.holdsCapGo(sx,Buf<Bytes>(),this.decls[i].name)
+    val first = this.findDecl(this.decls[i].name) == Some(i)
+    if (r != null) { this.capNames.push(r); if (first) { this.capState[i] = 2u8 } }
+    else { this.capNames.push(Bytes()); if (first) { this.capState[i] = 1u8 } }
+  }
+}
 partial fun St.isCapBinding(&this,sx: &SyntaxArena,pool: &TypePool,ty: U64): Bool {
   val t = pool.ts[ty].share()
   if (t is Ty.Record) {

@@ -18,6 +18,7 @@ partial fun msRunFunc(
   ir: &mut MpIR,
   p: &MpProgram,
   funcIx: &MpNameMap,
+  dataIx: &MpNameMap,
   meta: &MsMeta,
   f: &MpFunc,
   all: Bool,
@@ -29,6 +30,7 @@ partial fun msRunFunc(
     p.funcs.share(),
     p.datas.share(),
     funcIx.share(),
+    dataIx.share(),
     meta.share(),
     f.name.share(),
     f.ret,
@@ -112,13 +114,14 @@ partial fun msCheckLaw(
   ir: &mut MpIR,
   p: &MpProgram,
   funcIx: &MpNameMap,
+  dataIx: &MpNameMap,
   meta: &MsMeta,
   l: &MpLaw
 ): Result<MpLaw, String> {
   var s = msState(meta, MpPos(0, 0))
   val unitTy = ir.basic("unit", "")
   val c =
-    MsCtx(p.funcs.share(), p.datas.share(), funcIx.share(), meta.share(), l.name.share(), unitTy, 0, Buf<MpBinding>(), true, Buf<String>())
+    MsCtx(p.funcs.share(), p.datas.share(), funcIx.share(), dataIx.share(), meta.share(), l.name.share(), unitTy, 0, Buf<MpBinding>(), true, Buf<String>())
   for (i in 0u64 until l.params.len) {
     val q = l.params[i].share()
     s.bind(ir, q.name, q.ty, q.labels)
@@ -135,7 +138,7 @@ partial fun msCheckLaw(
     l.hostParams.share()
   ))
 }
-partial fun msClosure(p: &MpProgram): Buf<U64> {
+partial fun msClosure(p: &MpProgram, funcIx: &MpNameMap): Buf<U64> {
   var work = Buf<U64>()
   var out = Buf<U64>()
   var seen = Buf<String>()
@@ -149,7 +152,7 @@ partial fun msClosure(p: &MpProgram): Buf<U64> {
       if (f.body != 0) {
         val cs = mpCallees(p.ir, mpOne(f.body))
         for (j in 0u64 until cs.len) {
-          val k = mpFuncIdx(p.funcs, cs[j])
+          val k = funcIx.find(cs[j])
           if (k != 0) { work.push(k - 1) }
         }
       }
@@ -178,28 +181,28 @@ partial fun msSecretCopy(f: &MpFunc): MpFunc {
   MpFunc(f.pos, f.name.share(), ps, f.ret, f.body, f.flags.share(), f.pres.share(), f.posts.share(), f.loopInvs.share(),
     1, bind, f.decreasesList.share(), f.recGroup.share(), f.eff, f.tparams.share(), f.instOf.share(), f.bounds.share(), f.hostSig.share())
 }
-partial fun msConstantTime(p: &MpProgram, funcIx: &MpNameMap, meta: &MsMeta): String {
-  val closure = msClosure(p)
+partial fun msConstantTime(p: &mut MpProgram, funcIx: &MpNameMap, dataIx: &MpNameMap, meta: &MsMeta): String {
+  val closure = msClosure(p, funcIx)
   if (closure.len == 0) { return "" }
   var fs = p.funcs.share()
   for (i in 0u64 until closure.len) { fs[closure[i]] = msSecretCopy(p.funcs[closure[i]]) }
+  var ir = p.takeIR()
   val prog =
     MpProgram(p.ir.share(), p.datas.share(), fs, p.consts.share(), p.laws.share(), p.ctFuncs.share(), p.generics.share(), p.instances.share(),
       p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
-  var ir = p.ir.share()
   val nodeMark = ir.nodes.len
   val tyMark = ir.tys.len
   for (i in 0u64 until closure.len) {
     val f = prog.funcs[closure[i]].share()
-    var ok = msLabelled(p.ir, f.ret)
-    for (j in 0u64 until f.params.len) { if (!msLabelled(p.ir, f.params[j].ty)) { ok = false } }
+    var ok = msLabelled(ir, f.ret)
+    for (j in 0u64 until f.params.len) { if (!msLabelled(ir, f.params[j].ty)) { ok = false } }
     var msg = ""
     if (!ok) { msg = "a parameter or result whose labels come from a declaration" }
     else if (f.body == 0) { msg = "it has no body" }
     else {
       ir.nodes.truncate(nodeMark)
       ir.tys.truncate(tyMark)
-      val r = msRunFunc(ir, prog, funcIx, meta, f, false, Buf<String>())
+      val r = msRunFunc(ir, prog, funcIx, dataIx, meta, f, false, Buf<String>())
       when (r) {
         is Err -> { msg = r.error.share() }
         is Ok -> {
@@ -214,33 +217,44 @@ partial fun msConstantTime(p: &MpProgram, funcIx: &MpNameMap, meta: &MsMeta): St
       "`${f.name}` is (part of) a hardware intrinsic, which must be constant time (SPEC-v1 §8.3): ${msg}"
     ) }
   }
+  ir.nodes.truncate(nodeMark)
+  ir.tys.truncate(tyMark)
+  p.ir = ir
   ""
 }
-partial fun mpSecrecyCheckWithReport(p: &MpProgram, meta: &MsMeta): Result<MsResult, String> {
+partial fun mpSecrecyCheckWithReport(input: MpProgram, meta: &MsMeta): Result<MsResult, String> {
+  var p = input
   val funcIx = mpFuncMap(p.funcs)
-  val bad = msConstantTime(p, funcIx, meta)
+  val dataIx = mpDataMap(p.datas)
+  val bad = msConstantTime(p, funcIx, dataIx, meta)
   if (bad != "") { return Err(bad) }
-  var ir = p.ir.share()
+  var ir = p.takeIR()
   var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
   var ls = Buf<MpLaw>.withCapacity(p.laws.len)
   var reports = Buf<MsReport>.withCapacity(p.funcs.len)
   for (i in 0u64 until p.funcs.len) {
     val nodeMark = ir.nodes.len
     val tyMark = ir.tys.len
-    val first = msRunFunc(ir, p, funcIx, meta, p.funcs[i], true, Buf<String>())?
-    ir.nodes.truncate(nodeMark)
-    ir.tys.truncate(tyMark)
-    val r = msRunFunc(ir, p, funcIx, meta, p.funcs[i], false, first.used)?
-    fs.push(r.f.share())
-    reports.push(r.report.share())
+    val first = msRunFunc(ir, p, funcIx, dataIx, meta, p.funcs[i], true, Buf<String>())?
+    if (first.report.barriers == 0) {
+      // Nothing was hoisted, so a run with fewer hoists returns the same result.
+      fs.push(first.f.share())
+      reports.push(first.report.share())
+    } else {
+      ir.nodes.truncate(nodeMark)
+      ir.tys.truncate(tyMark)
+      val r = msRunFunc(ir, p, funcIx, dataIx, meta, p.funcs[i], false, first.used)?
+      fs.push(r.f.share())
+      reports.push(r.report.share())
+    }
   }
-  for (i in 0u64 until p.laws.len) { ls.push(msCheckLaw(ir, p, funcIx, meta, p.laws[i])?) }
+  for (i in 0u64 until p.laws.len) { ls.push(msCheckLaw(ir, p, funcIx, dataIx, meta, p.laws[i])?) }
   val prog =
     MpProgram(ir, p.datas.share(), fs, p.consts.share(), ls, p.ctFuncs.share(), p.generics.share(), p.instances.share(),
       p.traits.share(), p.impls.share(), p.genericImpls.share(), p.caps.share())
   Ok(MsResult(prog, reports))
 }
-partial fun mpSecrecyCheck(p: &MpProgram, meta: &MsMeta): Result<MpProgram, String> {
+partial fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta): Result<MpProgram, String> {
   val r = mpSecrecyCheckWithReport(p, meta)?
   Ok(r.prog.share())
 }

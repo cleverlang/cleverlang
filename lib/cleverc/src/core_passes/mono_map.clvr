@@ -2,8 +2,8 @@ package cleverc
 
 // Mono.mapExprX family. mode selects the type, callee and postorder
 // expression maps. The same child order covers Stmt, Place and CallArg.
-data MpMaps(val mode: String, val sigma: Buf<MpBinding>, val table: Buf<MpInst>)
-partial fun mpMaps(mode: String): MpMaps = MpMaps(mode, Buf<MpBinding>(), Buf<MpInst>())
+data MpMaps(val mode: String, val sigma: Buf<MpBinding>, val table: Buf<MpInst>, val ix: MpNameMap)
+partial fun mpMaps(mode: String): MpMaps = MpMaps(mode, Buf<MpBinding>(), Buf<MpInst>(), mpInstMap(Buf<MpInst>()))
 partial fun mpInstance(table: &Buf<MpInst>, n: &String): U64 {
   for (i in 0u64 until table.len) { if (table[i].name == n) { return i + 1 } }
   0
@@ -40,30 +40,33 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
   var kids = Buf<U64>()
   for (i in 0u64 until x.kids.len) { kids.push(mpMapExprX(ir, ds, m, x.kids[i])) }
   var form = f.share()
+  var changed = t != x.ty
   when (f) {
     is MpForm.Call -> {
-      val j = mpInstance(m.table, f.callee)
+      val j = m.ix.find(f.callee)
       if (j != 0) {
         val c = mpRename(ir, ds, m, j)
         form = MpForm.Call(c.name.share())
+        changed = true
       }
     }
     is MpForm.Field -> {
       val u = ir.ty(ir.nodes[kids[0] - 1].ty)
-      if (u.kind == "record") { form = MpForm.Field(u.name.share(), f.name.share(), f.index) }
+      if (u.kind == "record" && u.name != f.record) { changed = true; form = MpForm.Field(u.name.share(), f.name.share(), f.index) }
     }
     is MpForm.PField -> {
       val u = ir.ty(ir.nodes[kids[0] - 1].ty)
-      if (u.kind == "record") { form = MpForm.PField(u.name.share(), f.name.share(), f.index) }
+      if (u.kind == "record" && u.name != f.record) { changed = true; form = MpForm.PField(u.name.share(), f.name.share(), f.index) }
     }
     is MpForm.Record -> {
       val u = ir.ty(t)
-      if (u.kind == "record") { form = MpForm.Record(u.name.share()) }
+      if (u.kind == "record" && u.name != f.name) { changed = true; form = MpForm.Record(u.name.share()) }
     }
     is MpForm.LetTuple -> {
       var ns = Buf<MpBinding>()
       for (i in 0u64 until f.names.len) {
         val u = mpMapTy(ir, ds, m.mode, m.sigma, f.names[i].ty)
+        if (u != f.names[i].ty) { changed = true }
         ns.push(MpBinding(f.names[i].name.share(), u))
       }
       form = MpForm.LetTuple(ns)
@@ -78,6 +81,7 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
           val bt = ir.basic("bool", "")
           return ir.add(bt, MpPos(0, 0), MpForm.BoolLit(b), Buf<U64>())
         }
+        if (u != op.ty) { changed = true }
         form = MpForm.SliceOp(
           MpOp(
             op.kind.share(),
@@ -109,6 +113,7 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
     }
     else -> {}
   }
+  if (!changed && mpSameIds(x.kids, kids)) { return id }
   ir.add(t, x.pos, form, kids)
 }
 partial fun mpMapParams(

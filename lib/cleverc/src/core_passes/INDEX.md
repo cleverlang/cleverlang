@@ -173,9 +173,9 @@ partial fun mgOrdSource(k: &String, v: &String): Bytes
 
 // Mono
 partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String>
-partial fun mpMonoRunData(p: &MpProgram): Result<MpProgram, String>
-partial fun mpResolvePlain(p: &MpProgram): MpProgram
-partial fun mpShareBorrowedReads(p: &MpProgram): MpProgram
+partial fun mpMonoRunData(p: MpProgram): Result<MpProgram, String>
+partial fun mpResolvePlain(p: MpProgram): MpProgram
+partial fun mpShareBorrowedReads(p: MpProgram): MpProgram
 partial fun mpInstName(ir: &MpIR, g: &String, args: &Buf<U64>): String
 partial fun mpBufBad(ir: &MpIR, id: U64, inner: Bool): U64
 partial fun mpMatchTy(ir: &MpIR, vars: &Buf<String>, sigma: &Buf<MpBinding>, pat: U64, id: U64): Buf<MpBinding>?
@@ -188,9 +188,9 @@ partial fun mpMapFunc(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, f: &MpFunc, c
 partial fun mpInstantiateRun(p: &MiProgram): Result<MiProgram, String>
 
 // ParOutline
-partial fun mpParRun(p: &MpProgram): Result<MpProgram, String>
-partial fun mpParRunGenerics(p: &MpProgram): Result<MpProgram, String>
-partial fun mpParSequential(p: &MpProgram): MpProgram
+partial fun mpParRun(p: MpProgram): Result<MpProgram, String>
+partial fun mpParRunGenerics(p: MpProgram): Result<MpProgram, String>
+partial fun mpParSequential(p: MpProgram): MpProgram
 partial fun mpParRwE(ir: &mut MpIR, st: &mut MpParState, c: &MpParCtx, id: U64): Result<U64, String>
 partial fun mpMark(n: &String): U64
 partial fun mpIsParBody(ir: &MpIR, ss: &Buf<U64>): Bool
@@ -211,12 +211,12 @@ partial fun moWrites(ir: &MpIR, r: &String, id: U64): Bool
 partial fun mpNodeEq(ir: &MpIR, lhs: U64, rhs: U64): Bool
 
 // Secrecy
-partial fun mpSecrecyCheckWithReport(p: &MpProgram, meta: &MsMeta): Result<MsResult, String>
-partial fun mpSecrecyCheck(p: &MpProgram, meta: &MsMeta): Result<MpProgram, String>
+partial fun mpSecrecyCheckWithReport(p: MpProgram, meta: &MsMeta): Result<MsResult, String>
+partial fun mpSecrecyCheck(p: MpProgram, meta: &MsMeta): Result<MpProgram, String>
 
 // Caps
 partial fun mpCapsDesugar(ds: &Buf<McDecl>): Result<Buf<McDecl>, String>
-partial fun mpCapsRun(w: &McWorld, host: Bool): Result<McWorld, String>
+partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String>
 partial fun mpReceivesWorld(w: &McWorld, entry: &MpFunc, name: &String): Bool
 
 // Effects
@@ -227,11 +227,11 @@ partial fun mpEffectsRender(p: &MpProgram): String
 // Hints
 partial fun mpHintsEraseExpr(ir: &mut MpIR, id: U64): U64
 partial fun mpHintedExpr(ir: &MpIR, id: U64): Bool
-partial fun mpHintsEraseClaims(p: &MpProgram): MpProgram
-partial fun mpHintsErase(p: &MpProgram): MpProgram
+partial fun mpHintsEraseClaims(p: MpProgram): MpProgram
+partial fun mpHintsErase(p: MpProgram): MpProgram
 
 // Native
-partial fun mpNativeCheck(p: &MpProgram, ls: &Buf<MsLabel>): String
+partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String
 partial fun mpNativeApply(p: &MpProgram): MpProgram
 
 // Platform
@@ -263,7 +263,7 @@ partial fun mpStackReport(p: &MpProgram, limit: U64?): Result<MpStackReport, Str
 partial fun mpEraseTy(ir: &mut MpIR, id: U64): U64
 partial fun mpHasStr(ir: &MpIR, id: U64): Bool
 partial fun mpEraseFunc(ir: &mut MpIR, ds: &Buf<MpData>, old: &MpFunc): MpFunc
-partial fun mpStringsErase(p: &MpProgram): MpProgram
+partial fun mpStringsErase(p: MpProgram): MpProgram
 
 // Tasks
 partial fun mpTaskCaptures(ir: &MpIR, isCap: &Buf<Bool>, body: U64): Result<Buf<MtCapture>, String>
