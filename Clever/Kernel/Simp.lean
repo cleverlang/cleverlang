@@ -564,10 +564,11 @@ def simpPass : Tm t → Tm t
   | .ite c a b => simpRoot (.ite (simpPass c) (simpPass a) (simpPass b))
   | .assert c a => .assert (simpPass c) (simpPass a)
   | .seq a b => .seq (simpPass a) (simpPass b)
+  | .letE i a b => .letE i (simpPass a) (simpPass b)
   | x => x
 
 theorem den_simpPass (A : Env) {t : Ty} (x : Tm t) : den A (simpPass x) = den A x := by
-  induction x with
+  induction x generalizing A with
   | var | lit | blit => rfl
   | bin op a b iha ihb =>
     simp only [simpPass]; rw [den_simpRoot]; simp only [den, iha, ihb]
@@ -581,6 +582,7 @@ theorem den_simpPass (A : Env) {t : Ty} (x : Tm t) : den A (simpPass x) = den A 
     simp only [simpPass]; rw [den_simpRoot]; simp only [den, ihc, iha, ihb]
   | assert c a ihc iha => simp only [simpPass, den, ihc, iha]
   | seq a b iha ihb => simp only [simpPass, den, iha, ihb]
+  | letE i a b iha ihb => simp only [simpPass, den, iha, ihb]
 
 /-- Passes until nothing changes, at most `n`. -/
 def simpIter : Nat → Tm t → Tm t

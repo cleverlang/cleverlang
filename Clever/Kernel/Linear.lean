@@ -180,6 +180,7 @@ def linWord (b : Branch) : Tm (.bv w) → LExpr × Branch
     let (_, er, b3) := addDivRem b2 e1 (2 ^ len) (.extQuot u lo len a) (.tm len (.extract lo len a))
     (er, b3)
   | .ite c a d => b.addTmAtom w (.ite c a d)
+  | .letE i a d => b.addTmAtom w (.letE i a d)
 
 theorem linWord_spec {w : Nat} (A : Env) :
     ∀ (t : Tm (.bv w)) (b : Branch), b.wf → b.sat A →
@@ -552,6 +553,7 @@ theorem linWord_spec {w : Nat} (A : Env) :
       by rw [he3, he2, he1]; simp [List.append_assoc]⟩, hw3, hs3, hrb, ?_⟩
     simpa [val, BitVec.extractLsb'_toNat, Nat.shiftRight_eq_div_pow] using hrv
   | .ite .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
+  | .letE .., b, hwf, hsat => by simpa [linWord] using Branch.addTmAtom_spec b _ _ A hwf hsat
 
 /-! ## Extracting branches for `val A t = want` and `ok A t = false` -/
 
@@ -581,6 +583,8 @@ def valBranches (b : Branch) (want : Bool) : Tm .bool → List Branch
     (valBranches b false c).flatMap (fun b' => valBranches b' want d)
   | .assert _ a => valBranches b want a
   | .seq _ a => valBranches b want a
+  -- opaque: no fact, which covers every assignment
+  | .letE .. => [b]
   | .cmp op a c =>
     let (ea, b1) := linWord b a
     let (ec, b2) := linWord b1 c
@@ -673,6 +677,7 @@ theorem valBranches_complete (A : Env) :
       exact ⟨b2, by simp only [valBranches, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
   | .assert _ a, b, want, hwf, hsat, hv => by simpa [valBranches] using valBranches_complete A a b want hwf hsat hv
   | .seq _ a, b, want, hwf, hsat, hv => by simpa [valBranches] using valBranches_complete A a b want hwf hsat hv
+  | .letE .., b, want, hwf, hsat, hv => ⟨b, by simp [valBranches], hwf, hsat⟩
   | .cmp op a c, b, want, hwf, hsat, hv => by
     have ha := linWord_spec A a b hwf hsat
     rcases ha with ⟨⟨e1, he1⟩, hw1, hs1, hb1, hv1⟩
@@ -767,6 +772,7 @@ def trapBranches (b : Branch) : Tm ty → List Branch
     (valBranches b false c).flatMap (fun b' => trapBranches b' d)
   | .assert c a =>
     trapBranches b c ++ valBranches b false c ++ trapBranches b a
+  | .letE _ a c => if a.total && c.total then [] else [b]
 
 theorem trapBranches_complete (A : Env) :
     ∀ {ty : Ty} (t : Tm ty) (b : Branch),
@@ -830,12 +836,18 @@ theorem trapBranches_complete (A : Env) :
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
     · obtain ⟨b', hb', hw', hs'⟩ := iha b hwf hsat ha
       exact ⟨b', by simp [trapBranches, hb'], hw', hs'⟩
+  | letE i a c =>
+    intro b hwf hsat h
+    by_cases ht : (a.total && c.total) = true
+    · rw [ok_total A (.letE i a c) ht] at h; cases h
+    · exact ⟨b, by simp only [trapBranches, ht]; simp, hwf, hsat⟩
 
 /-- Bounded AST size of a `Tm`, stopping once `lim` is exceeded. -/
 private def tmSizeUpTo (lim : Nat) : Tm ty → Nat
   | .var .. | .lit .. | .blit _ => 1
   | .not a | .cast _ a | .extract _ _ a | .bnot a => 1 + tmSizeUpTo lim a
-  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b =>
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .assert a b | .seq a b
+  | .letE _ a b =>
     let sa := tmSizeUpTo lim a
     if sa > lim then sa else 1 + sa + tmSizeUpTo lim b
   | .ite c a b =>
@@ -1020,6 +1032,7 @@ theorem den_liftItePass (A : Env) {ty : Ty} (t : Tm ty) : den A (liftItePass t) 
   | ite c a b ihc iha ihb => simp only [liftItePass, den, ihc, iha, ihb]
   | assert c a ihc iha => simp only [liftItePass]; rw [den_liftIteAssert]; simp only [den, ihc, iha]
   | seq a b iha ihb => simp only [liftItePass]; rw [den_liftIteSeq]; simp only [den, iha, ihb]
+  | letE => rfl
 
 /-- Lift word-valued `ite` subterms up to `n` passes, stopping early if the term grows past
 `maxNodes` (prevents exponential blowup on deeply nested `ite` expressions). -/
@@ -1052,7 +1065,8 @@ theorem den_liftIteConj (A : Env) (maxNodes n : Nat) :
     ∀ (x : Tm .bool), den A (liftIteConj maxNodes n x) = den A x
   | .band a b => by
     simp only [liftIteConj, den, den_liftIteConj A maxNodes n a, den_liftIteConj A maxNodes n b]
-  | .blit _ | .cmp .. | .bnot _ | .bor .. | .beq .. | .ite .. | .assert .. | .seq .. => by
+  | .blit _ | .cmp .. | .bnot _ | .bor .. | .beq .. | .ite .. | .assert .. | .seq ..
+  | .letE .. => by
     simp only [liftIteConj]; exact den_liftIte A maxNodes n _
 
 /-- Every assignment that refutes `claim` (either traps or evaluates to `false`) satisfies

@@ -1,5 +1,6 @@
 import Clever.Core.Core
 import Clever.Kernel.Term
+import Clever.Kernel.Rules
 import Clever.Kernel.CoreSem
 
 /-!
@@ -9,8 +10,7 @@ import Clever.Kernel.CoreSem
 elaborated Core of the program (`Driver.frontend`), calls are unfolded into the bodies of the
 functions they call, and every trap of Core becomes an `assert` (`Term.lean`).
 
-This translation is **trusted and tested**, not proven (§9.6): a wrong translation would
-prove a law about different code. `clever kernel eval` evaluates a translated function with
+FromCoreSound proves agreement with CoreSem for laws and postconditions (§9.6). `clever kernel eval` evaluates a translated function with
 `den` and `tests/kernel/run.sh` compares it with the interpreter (`clever run`) on every
 function of `lib/` and `examples/` that the fragment covers.
 
@@ -42,7 +42,7 @@ translated under the class's invariant (`CoreSem.guarded`).
 
 ## How effects are kept
 
-Local values are substituted. An expression that may trap and whose value is discarded or
+Local values are substituted or named (see Sharing). An expression that may trap and whose value is discarded or
 bound (a `val` initializer, an expression statement, a call argument) is also recorded as an
 **effect**, and the result is `seq e₁ (seq e₂ … value)`, so a trap that the value does not
 mention still makes the term trap. A branch's effects are guarded by the branch's condition.
@@ -79,11 +79,23 @@ def KVal.leavesL : List KVal → List KT
   | k :: ks => k.leaves ++ KVal.leavesL ks
 end
 
+/-- A named value: variable `i` stands for `rhs`, a term that cannot trap (`Tm.letE`). -/
+structure Def where
+  i : Nat
+  {w : Nat}
+  rhs : Tm (.bv w)
+
+/-- The values named so far, newest first, and the next free variable. -/
+structure Defs where
+  next : Nat
+  list : List Def := []
+
 structure St where
   /-- Current values of the locals in scope. -/
   env : List (String × KVal) := []
   /-- Effects recorded so far, oldest first. -/
   eff : Array KT := #[]
+  defs : Option Defs := none
 
 abbrev M := StateT St (Except String)
 
@@ -132,6 +144,7 @@ def _root_.Clever.Kernel.Tm.mayTrap : Tm t → Bool
   | .not a | .cast _ a | .extract _ _ a | .bnot a => a.mayTrap
   | .ite c a b => c.mayTrap || a.mayTrap || b.mayTrap
   | .assert .. => true
+  | .letE _ a b => a.mayTrap || b.mayTrap
 
 /-- The value of a term with its traps removed (a term that never traps). -/
 def strip : Tm t → Tm t
@@ -150,12 +163,13 @@ def strip : Tm t → Tm t
   | .ite c a b => .ite (strip c) (strip a) (strip b)
   | .assert _ a => strip a
   | .seq _ b => strip b
+  | .letE i a b => .letE i (strip a) (strip b)
 
 /-- The size of a term, counting at most `budget + 1` nodes (terms are trees that share
 subterms in memory, so an unbounded count can take exponential time). -/
 def _root_.Clever.Kernel.Tm.sizeUpTo (budget : Nat) : Tm t → Nat
   | .var .. | .lit .. | .blit _ => 1
-  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b =>
+  | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b | .letE _ a b =>
     let x := a.sizeUpTo budget
     if x > budget then x else x + b.sizeUpTo (budget - x) + 1
   | .not a | .cast _ a | .extract _ _ a | .bnot a => a.sizeUpTo budget + 1
@@ -171,8 +185,10 @@ def _root_.Clever.Kernel.Tm.sizeUpTo (budget : Nat) : Tm t → Nat
 /-- Terms larger than this are refused (the bit-blaster would not finish either). -/
 def maxSize : Nat := 100000
 
+def tooLarge : String := s!"a term of more than {maxSize} nodes"
+
 def checkSize (k : KT) : M Unit :=
-  if k.2.sizeUpTo maxSize > maxSize then refuse s!"a term of more than {maxSize} nodes" else pure ()
+  if k.2.sizeUpTo maxSize > maxSize then refuse tooLarge else pure ()
 
 def record (k : KT) : M Unit := do
   checkSize k
@@ -187,7 +203,7 @@ def sizeL (budget : Nat) : List KT → Nat
 
 def checkSizeV : KVal → M Unit
   | .s k => checkSize k
-  | v => if sizeL maxSize v.leaves > maxSize then refuse s!"a value of more than {maxSize} nodes" else pure ()
+  | v => if sizeL maxSize v.leaves > maxSize then refuse tooLarge else pure ()
 
 mutual
 /-- Record every scalar of a value. -/
@@ -222,6 +238,96 @@ def scalarOf : KVal → M KT
 def kidsOf : KVal → M (List KVal)
   | .agg ks => pure ks
   | .s _ => throw "kernel translation: expected a record, a tuple or an array"
+
+/-! ## Sharing
+
+A local that is used twice is substituted twice, so a chain `val s1 = f(s0); val s2 = f(s1); ..`
+whose `f` reads its argument `k` times has `k ^ n` nodes. When the plain translation passes
+`maxSize`, the program is translated again with **sharing** (`St.defs`): the value of every
+expression that is not atomic gets a variable of its own (`shareV`), so each use costs one node
+and the term is linear in the code it unfolds.
+
+A named value is kept without its traps (`strip`; they are effects, like those of any bound
+value), so the names need no guard and all of them go around the whole claim, one `Tm.letE`
+each (`bindDefs`), after `wellScoped` has checked that each is fresh and reads only earlier ones.
+
+The plain form is preferred because the rules that compare terms (`rw`, a law used as a lemma)
+and the arithmetic rules see through it, and because the certificates in proof manifests are for it.
+-/
+
+/-- The variable `i` as a value of a type: a word, or for a `Bool` a 1-bit word `== 1`. -/
+def paramTerm (i : Nat) : Kernel.Ty → KT
+  | .bv w => ⟨.bv w, .var i w⟩
+  | .bool => ⟨.bool, .cmp .eq (.var i 1) (.lit 1 1)⟩
+
+/-- A variable or a constant: naming it would save nothing. -/
+def _root_.Clever.Kernel.Tm.atomic : Tm t → Bool
+  | .var .. | .lit .. | .blit _ | .cmp .eq (.var ..) (.lit ..) => true
+  | _ => false
+
+/-- With sharing, a variable that stands for the value of `k` (its traps are left out). -/
+def nameValue (k : KT) : M KT := fun s =>
+  match s with
+  | ⟨_, _, none⟩ => .ok (k, s)
+  | ⟨env, eff, some ⟨i, ds⟩⟩ =>
+    if k.2.atomic then .ok (k, ⟨env, eff, some ⟨i, ds⟩⟩)
+    else if i > maxSize then refuse tooLarge ⟨env, eff, some ⟨i, ds⟩⟩
+    else match k with
+      | ⟨.bv w, t⟩ => .ok (paramTerm i (.bv w), ⟨env, eff, some ⟨i + 1, ⟨i, strip t⟩ :: ds⟩⟩)
+      | ⟨.bool, t⟩ =>
+        .ok (paramTerm i .bool, ⟨env, eff, some ⟨i + 1, ⟨i, .ite (strip t) (.lit 1 1) (.lit 1 0)⟩ :: ds⟩⟩)
+
+/-- Name the value of a term that cannot trap. -/
+def shareTotal (k : KT) : M KT := if k.2.mayTrap then pure k else nameValue k
+
+/-- The named values are fresh (`base ≤ i`, increasing), cannot trap and read only what is named
+before them. The translation makes no others; checking it here spares proving that. -/
+def wellScoped (base : Nat) : Nat → List Def → Bool
+  | _, [] => true
+  | n, d :: ds => decide (d.i < n) && decide (base ≤ d.i) && d.rhs.total &&
+      decide (d.rhs.varBound ≤ d.i) && wellScoped base d.i ds
+
+/-- `let x_i = rhs in ..` for every named value, around `t`. -/
+def bindDefs (ds : List Def) (t : Tm ty) : Tm ty :=
+  ds.foldl (fun t d => .letE d.i d.rhs t) t
+
+/-- The finished term, `base` variables being the parameters. -/
+def finish (base : Nat) (t : Tm ty) : M (Tm ty) := do
+  let s ← get
+  match s.defs with
+  | none => checkSize ⟨ty, t⟩; pure t
+  | some d =>
+    if !wellScoped base d.next d.list then throw "kernel translation: a named value is out of scope"
+    let t := bindDefs d.list t
+    checkSize ⟨ty, t⟩
+    pure t
+
+/-- The plain translation, or the one with sharing when that is too large. -/
+def orShared {α} (f : Bool → Except String α) : Except String α :=
+  match f false with
+  | .ok a => .ok a
+  | .error m => if m = s!"not in the kernel fragment: {tooLarge}" then f true else .error m
+
+mutual
+/-- Name each total leaf independently, keeping the shape for projection and updates. -/
+def shareTotalV : KVal → M KVal
+  | .s k => KVal.s <$> shareTotal k
+  | .agg ks => KVal.agg <$> shareTotalL ks
+
+def shareTotalL : List KVal → M (List KVal)
+  | [] => pure []
+  | k :: ks => do
+    let v ← shareTotalV k
+    let vs ← shareTotalL ks
+    pure (v :: vs)
+end
+
+/-- Keep traps in the current path's effects before lifting values out of that path. -/
+def shareV (k : KVal) : M KVal := do
+  if ← (fun s => .ok (s.defs.isSome, s) : M Bool) then
+    recordV k
+    shareTotalV (cleanV k)
+  else pure k
 
 def mkIte (c : Tm .bool) (a b : KT) : M KT := do
   if h : a.1 = b.1 then
@@ -426,10 +532,6 @@ def shapesOf (cx : Ctx) : Nat → List Core.Ty → M (List Shape)
     pure (s :: ss)
 end
 
-def paramTerm (i : Nat) : Kernel.Ty → KT
-  | .bv w => ⟨.bv w, .var i w⟩
-  | .bool => ⟨.bool, .cmp .eq (.var i 1) (.lit 1 1)⟩
-
 /-- The name of component `i` of `x`. -/
 def Con.sub (x : String) (i : Nat) : Con → String
   | .array _ => s!"{x}[{i}]"
@@ -603,6 +705,7 @@ def mergeEnv (c : Tm .bool) (ea eb : List (String × KVal)) :
   | [] => pure []
   | (n, v0) :: rest => do
     let m ← mkIteV c ((ea.lookup n).getD v0) ((eb.lookup n).getD v0)
+    let m ← shareTotalV m
     let r ← mergeEnv c ea eb rest
     pure ((n, m) :: r)
 
@@ -622,13 +725,13 @@ def branch (c : Tm .bool) (a b : M Unit) : M Unit := do
   set { saved with eff := #[] }
   a
   let sa ← get
-  set { saved with eff := #[] }
+  modify fun s => { s with env := saved.env, eff := #[] }
   b
   let sb ← get
   let env ← mergeEnv c sa.env sb.env saved.env
   let effs := if sa.eff.isEmpty && sb.eff.isEmpty then saved.eff
     else saved.eff.push ⟨.bool, .ite c (effTerm sa.eff) (effTerm sb.eff)⟩
-  set ({ env, eff := effs } : St)
+  modify fun s => { s with env, eff := effs }
 
 def tooDeep {α} : M α := throw "kernel translation: nested too deeply"
 
@@ -636,6 +739,14 @@ mutual
 
 /-- Translate an expression; `none` for a `Unit` value. -/
 def expr : Nat → Ctx → Expr → M (Option KVal)
+  | 0, _, _ => tooDeep
+  | n + 1, cx, e => do
+    match ← exprC n cx e with
+    | some k => some <$> shareV k
+    | none => pure none
+
+/-- The translation of an expression, by its form. -/
+def exprC : Nat → Ctx → Expr → M (Option KVal)
   | 0, _, _ => tooDeep
   | n + 1, cx, e => do
   match e with
@@ -674,7 +785,7 @@ def expr : Nat → Ctx → Expr → M (Option KVal)
       let sr ← get
       let env ← if op == .and then mergeEnv x sr.env saved.env saved.env
         else mergeEnv x saved.env sr.env saved.env
-      set { saved with env }
+      modify fun s => { s with env, eff := saved.eff }
       let y := seqs sr.eff.toList y
       return some (.s ⟨.bool, if op == .and then .band x y else .bor x y⟩)
     let some b ← expr n cx r | refuse "unit operand"
@@ -730,14 +841,14 @@ def expr : Nat → Ctx → Expr → M (Option KVal)
     set { saved with eff := #[] }
     let va ← expr n cx a
     let sa ← get
-    set { saved with eff := #[] }
+    modify fun s => { s with env := saved.env, eff := #[] }
     let vb ← expr n cx b
     let sb ← get
     -- merge: the outer locals take the value of the branch taken
     let env ← mergeEnv ct sa.env sb.env saved.env
     let effs := if sa.eff.isEmpty && sb.eff.isEmpty then saved.eff
       else saved.eff.push ⟨.bool, .ite ct (effTerm sa.eff) (effTerm sb.eff)⟩
-    set ({ env, eff := effs } : St)
+    modify fun s => { s with env, eff := effs }
     match va, vb with
     | some x, some y => some <$> mkIteV ct x y
     | none, none => pure none
@@ -866,12 +977,11 @@ def call : Nat → Ctx → String → List CallArg → M (Option KVal)
   let vals ← argVals n cx callee args
   if f.params.any (·.mode == .refMut) then refuse s!"`&mut` parameters ({callee})"
   let outer ← get
-  set ({ env := f.params.zip vals |>.map (fun (p, v) => (p.name, v)), eff := #[] } : St)
+  modify fun s => { s with env := f.params.zip vals |>.map (fun (p, v) => (p.name, v)), eff := #[] }
   let cx' : Ctx := { cx with depth := cx.depth + 1 }
   reqs n cx' f.requires
   let v ← fnBody n cx' body
-  let inner ← get
-  set { outer with eff := outer.eff ++ inner.eff }
+  modify fun s => { s with env := outer.env, eff := outer.eff ++ s.eff }
   pure v
 
 /-- The `requires` clauses of a callee, in order: each traps when false. -/
@@ -925,6 +1035,7 @@ def stmt : Nat → Ctx → Stmt → M Unit
     recordV v
     let old ← lookupVar x
     let new ← putAt sts (cleanV v) old
+    let new ← shareTotalV new
     bindVar x new
   | .letTuple _ names init =>
     let some v ← expr n cx init | refuse "unit operand"
@@ -998,46 +1109,64 @@ def bindParamsFrom (cx : Ctx) (i : Nat) : List Param → M (List (String × Shap
 
 def bindParams (cx : Ctx) (ps : List Param) : M (List (String × Shape)) := bindParamsFrom cx 0 ps
 
+/-- The first fresh name follows all parameter leaves, including nested fields. -/
+def baseOf (ps : List (String × Shape)) : Nat := (ps.map fun p => p.2.size).sum
+
+def startSharing (share : Bool) (ps : List (String × Shape)) : M Unit :=
+  modify fun s => { s with defs := if share then some { next := baseOf ps } else none }
+
 /-- Translate a law's claim, for the values its parameters can have (`CoreSem.guarded`). With
 `aggs := false` only scalars are translated. -/
-def law (p : Program) (l : Law) (aggs : Bool := true) : Except String KLaw := do
+def lawWith (p : Program) (l : Law) (share : Bool) (aggs : Bool := true) : Except String KLaw := do
   let act : M KLaw := do
     let ps ← bindParams { prog := p, aggs } l.params
+    startSharing share ps
     let some v ← expr fuel { prog := p, aggs } (CoreSem.guarded p l.params l.claim) | refuse "a Unit claim"
     let v ← scalarOf v
     let c ← asBool v
-    let claim := seqs (← get).eff.toList c
-    checkSize ⟨.bool, claim⟩
+    let claim ← finish (baseOf ps) (seqs (← get).eff.toList c)
     pure { name := l.name, params := scalarsOf ps, claim, shapes := ps }
   (·.1) <$> act.run {}
 
-mutual
-/-- Every scalar of a value after the effects `effs`. -/
-def seqsV (effs : List KT) : KVal → KVal
-  | .s k => .s ⟨k.1, seqs effs k.2⟩
-  | .agg ks => .agg (seqsL effs ks)
+def law (p : Program) (l : Law) (aggs : Bool := true) : Except String KLaw :=
+  orShared (fun share => lawWith p l share aggs)
 
-def seqsL (effs : List KT) : List KVal → List KVal
-  | [] => []
-  | k :: ks => seqsV effs k :: seqsL effs ks
+mutual
+/-- Each result leaf is evaluated independently by `kernel diff`. Close its effects and names. -/
+def finishV (base : Nat) (effs : List KT) : KVal → M KVal
+  | .s k => do pure (.s ⟨k.1, ← finish base (seqs effs k.2)⟩)
+  | .agg ks => KVal.agg <$> finishL base effs ks
+
+def finishL (base : Nat) (effs : List KT) : List KVal → M (List KVal)
+  | [] => pure []
+  | k :: ks => do
+    let v ← finishV base effs k
+    let vs ← finishL base effs ks
+    pure (v :: vs)
 end
 
 /-- Translate a function to a value over its parameters' scalars (variables `0 ..`), for testing
 the translation against the interpreter. -/
-def func (p : Program) (name : String) (aggs : Bool := true) :
+def funcWith (p : Program) (name : String) (share : Bool) (aggs : Bool := true) :
     Except String (List (String × Shape) × Option KVal) := do
   let some f := p.findFunc? name | throw s!"unknown function {name}"
   let act : M (List (String × Shape) × Option KVal) := do
     let ps ← bindParams { prog := p, aggs } f.params
+    startSharing share ps
     let args := f.params.map fun q => CallArg.val (.var q.ty q.name .own)
     let v ← call fuel { prog := p, aggs } name args
     let effs := (← get).eff.toList
-    let r := v.map (seqsV effs)
-    if let some k := r then
+    if let some k := v then
       if k.leaves.isEmpty then refuse "a result without a scalar"
-      checkSizeV k
-    pure (ps, r)
+      let r ← finishV (baseOf ps) effs k
+      checkSizeV r
+      return (ps, some r)
+    pure (ps, none)
   (·.1) <$> act.run {}
+
+def func (p : Program) (name : String) (aggs : Bool := true) :
+    Except String (List (String × Shape) × Option KVal) :=
+  orShared (fun share => funcWith p name share aggs)
 
 /-- A term that never traps and is `true` exactly when `t` does not trap (`Term.ok`). -/
 def okTm : Tm t → Tm .bool
@@ -1048,6 +1177,7 @@ def okTm : Tm t → Tm .bool
   | .bor a b => .band (okTm a) (.bor (strip a) (okTm b))
   | .ite c a b => .band (okTm c) (.ite (strip c) (okTm a) (okTm b))
   | .assert c a => .band (.band (okTm c) (strip c)) (okTm a)
+  | .letE i a b => .band (okTm a) (.letE i (strip a) (okTm b))
 
 /-- When a call with effects `effs` and result `r` does not trap. -/
 def retOk (effs : List KT) : KVal → Tm .bool
@@ -1070,26 +1200,29 @@ def bindResult (ty : Core.Ty) (v : KVal) : M Unit := do
 every argument its parameters can have, **if the call does not trap**, the clause holds of the
 arguments and the result, `!ok(f(x̄)) || claim[result := f(x̄)]`, as the Lean model states it
 (`f x̄ = .ok r → claim`). Only by-value and `&` parameters translate. -/
-def ensuresLaw (p : Program) (fname : String) (k : Nat) (aggs : Bool := true) : Except String KLaw := do
+def ensuresLawWith (p : Program) (fname : String) (k : Nat) (share : Bool) (aggs : Bool := true) : Except String KLaw := do
   let some f := p.findFunc? fname | throw s!"unknown function {fname}"
   let some e := f.ensures[k]? | throw s!"{fname} has no ensures clause {k}"
   let act : M KLaw := do
     let cx : Ctx := { prog := p, aggs }
     let ps ← bindParams cx f.params
+    let params ← get
+    startSharing share ps
     let args := f.params.map fun q => CallArg.val (.var q.ty q.name .own)
     let some r ← call fuel cx fname args | refuse "a function returning Unit"
     let effs := (← get).eff.toList
     let okc := retOk effs r
     -- the clause, with `result` bound to the value the call returns
-    set ({} : St)
-    let _ ← bindParams cx f.params
+    modify fun s => { s with env := params.env, eff := #[] }
     bindResult f.ret (retVal effs r)
     let some v ← expr fuel cx (CoreSem.guarded p f.params e.claim) | refuse "a Unit claim"
     let v ← scalarOf v
     let c ← asBool v
-    let claim := Tm.bor (.bnot okc) (seqs (← get).eff.toList c)
-    checkSize ⟨.bool, claim⟩
+    let claim ← finish (baseOf ps) (.bor (.bnot okc) (seqs (← get).eff.toList c))
     pure { name := ensuresName fname k, params := scalarsOf ps, claim, shapes := ps }
   (·.1) <$> act.run {}
+
+def ensuresLaw (p : Program) (fname : String) (k : Nat) (aggs : Bool := true) : Except String KLaw :=
+  orShared (fun share => ensuresLawWith p fname k share aggs)
 
 end Clever.Kernel.FromCore

@@ -6,7 +6,7 @@
 
 A program the translation does not cover exits nonzero without a mismatch: it is left out,
 as before. A MISMATCH (or, for rec-diff, a signature that does not type-check) fails the
-sweep, and its output is printed. Exit 1 on any failure."""
+sweep, as does an internal panic or a process crash. The failing output is printed. Exit 1 on any failure."""
 import argparse
 import concurrent.futures as cf
 import os
@@ -47,7 +47,7 @@ def main(argv):
             out, code = p.stdout + p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            code = -1
+            code = None
         return f, code, out
 
     files = [f for f in o.files if not os.path.basename(f).startswith("err_")]
@@ -57,8 +57,12 @@ def main(argv):
     bad = []
     with cf.ThreadPoolExecutor(max(1, o.jobs)) as ex:
         for f, code, out in ex.map(one, files):
-            if code == -1:
+            if code is None:
                 timeouts.append(f)
+                continue
+            if code < 0 or "INTERNAL PANIC" in out:
+                bad.append((f, f"{f}: exit {code}\n{out}"))
+                continue
             if code != 0:
                 if bad_re.search(out):
                     bad.append((f, out))

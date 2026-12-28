@@ -5754,8 +5754,22 @@ not compile code; every program still runs on all four, and wasm-direct as befor
   blocks, `val`/`var`/assignment to locals,
   calls of non-recursive functions with by-value scalar parameters (unfolded; `requires`
   traps), `for` over literal bounds (unrolled, at most 64 iterations), `return` as the last
-  statement. Terms above 100,000 nodes are refused. Signed integers, arrays, records,
-  slices, enums, heap values, `while`, early `return`, recursion and externs are refused
+  statement. A local is substituted into its uses. A term that this takes above 100,000
+  nodes is translated again **with sharing** (2026-12-27): every value that is not a variable
+  or a literal is named once by a kernel `let` (`Tm.letE`), so a chain of calls that each use
+  their argument several times grows with the program and not with the number of paths. The
+  `let` is strict: a bound value that traps traps the term, used or not. The bit-blaster
+  translates a bound value once; the arithmetic rules and `rewrite` do not look inside a
+  `let`. A term above 100,000 nodes with sharing too is refused. `clever kernel diff` tests
+  both forms (`tests/kernel/let_dag.clvr`, `let_rules.lean`).
+  For `proof by bv`, the word kernel also accepts records, tuples, value classes and
+  fixed arrays of up to 64 elements. It flattens parameters in field order and starts
+  fresh names after the last scalar input. Each computed leaf can be shared across
+  projections, updates and calls. The translator records traps under the original
+  branch conditions before lifting total values into strict lets. A discarded field can
+  still trap. Value class parameters retain their constructor invariants. Other scripts
+  over aggregates use the data kernel. Signed integers, slices, enums, heap values,
+  `while`, early `return`, recursion and externs are refused
   with `not in the kernel fragment: …`. It is **proven** (2026-11-15, stream `kernel-trust`,
   below: *The word translation, proven*) against `CoreSem`, and `CoreSem` is **trusted and
   tested**: `clever kernel diff` runs every translatable function of `lib/`, `examples/` and
