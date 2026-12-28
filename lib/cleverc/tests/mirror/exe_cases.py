@@ -283,7 +283,9 @@ def check(case, o):
             code, _, err = run(["sh", HOST.with_name("link-darwin.sh"), out.relative_to(ROOT)], cwd=ROOT)
         if code != 0:
             return case.stem, "build", 0, 0, f"{flag}: {err.strip()[:300]}"
-        exe = ["node", HOST, out] if o.backend == "wasm" else [out]
+        # Node's default stack is 1 MB. Decoders that recurse 1024 levels (fix1_decode_depth) need more at
+        # -O2 and -O3, where lib/nat inlines and gives each wasm value a local; native programs have 8 MB.
+        exe = ["node", "--stack-size=4000", HOST, out] if o.backend == "wasm" else [out]
         if o.docker:
             exe = ["docker", "exec", o.docker, f"/work/{out.name}"]
         bulk = [(v, t, w) for v in vs if not v.trap for t, w in v.want]
