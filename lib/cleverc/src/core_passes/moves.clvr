@@ -8,7 +8,9 @@ data MvCtx(
   val env: Buf<Bool>,
   val caps: Bool,
   val inst: Bool,
-  val whereText: String
+  val whereText: String,
+  // by type: does a value hold a locked object, which is never copied?
+  val noCopy: Buf<Bool> = Buf<Bool>()
 )
 data MvPath(val live: Bool, val moved: Buf<MdName>)
 data MvState(val paths: Buf<MvPath>, val errors: Buf<String>)
@@ -57,6 +59,46 @@ partial fun mvMoveEnv(p: &MpProgram, heap: &Buf<Bool>): Buf<Bool> {
     if (!heap[i]) { out[i] = mvHoldsLocked(ir, p.datas, i, Buf<U64>()) }
   }
   out
+}
+partial fun mvNoCopy(p: &MpProgram): Buf<Bool> {
+  var out = Buf<Bool>()
+  for (i in 0u64 until p.datas.len) { if (mpStarts(p.datas[i].name, "Locked\$")) { out.push(false); break } }
+  if (out.len == 0) { return out }
+  var ir = p.ir.share()
+  val n = ir.tys.len
+  for (i in 0u64 until n) {
+    val t = ir.tys[i].share()
+    val id = if (t.kind == "slice") t.args[0] else i + 1
+    out.push(mvHoldsLocked(ir, p.datas, id, Buf<U64>()))
+  }
+  out
+}
+// The error for a copy of a value of type `t` that holds a locked object.
+partial fun mvLockedCopy(c: &MvCtx, s: &mut MvState, p: MpPos, what: &String, t: U64) {
+  if (t < c.noCopy.len) {
+    if (c.noCopy[t]) { mvErr(
+      c,
+      s,
+      p,
+      "cannot copy ${what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
+    ) }
+  }
+}
+partial fun mvLockedOp(c: &MvCtx, s: &mut MvState, p: MpPos, op: &String, x: &MpNode, count: U64) {
+  if (c.noCopy.len == 0 || x.kids.len == 0) { return }
+  val at = if (op == "bufAppend") 1u64 else 0u64
+  if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
+    if (at >= count) { return }
+    val r = mpDisplay(mpRoot(c.ir, x.kids[at]))
+    val what = if (op == "bufShare") "`${r}` or a part of it with `share()`"
+      else if (op == "bufAppend") "the elements of `${r}` with `append`"
+      else "the elements of `${r}` with `toBuf()`"
+    mvLockedCopy(c, s, p, what, c.ir.node(x.kids[at]).ty)
+  }
+  if (op == "bufResize" || op == "bufResizeUninit") {
+    val fill = x.kids[x.kids.len - 1]
+    mvLockedCopy(c, s, p, "the fill value of `resize` into each new element", c.ir.node(fill).ty)
+  }
 }
 partial fun mpPick(q: MpPos, p: MpPos): MpPos = if (q.line == 0) p else q
 partial fun mpPlace(f: &MpForm): Bool =
@@ -258,6 +300,10 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
   }
   when (f) {
     is MpForm.Var -> {
+      if (!recv && f.mode != "own") {
+        val n = mpDisplay(f.name)
+        mvLockedCopy(c, s, p, "`${n}`", x.ty)
+      }
       if (c.env[x.ty] && (recv || f.mode == "own")) { mvAccess(c, s, p, f.name, "", !recv) }
       return
     }
@@ -315,8 +361,24 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       } else { mvCheck(c, s, p, ks[0], true) }
       return
     }
+    is MpForm.ArrayRepeat -> {
+      if (f.count > 1) { mvLockedCopy(c, s, p, "the value of `[x; N]` into each element", c.ir.node(ks[0]).ty) }
+    }
+    is MpForm.Record -> {
+      // `A(..).share()` makes the lock word (0); one read from another object is a copy of it
+      if (mpStarts(f.name, "Locked\$") && ks.len != 0) {
+        val a = c.ir.node(ks[0]).form.share()
+        if (a is MpForm.Var || a is MpForm.Field || a is MpForm.VariantField || a is MpForm.Index || a is MpForm.OfPlace) {
+          mvLockedCopy(c, s, p, "a locked object", x.ty)
+        }
+      }
+    }
     is MpForm.Index -> { if (c.env[x.ty]) { mvArrayErr(c, s, q, x.ty) } }
     MpForm.OfPlace -> {
+      if (c.noCopy.len != 0 && !(c.env[x.ty] && !(c.inst && mvBufRead(c, ks[0], false)))) {
+        val r = mpDisplay(mpRoot(c.ir, ks[0]))
+        mvLockedCopy(c, s, p, "an element of `${r}`", x.ty)
+      }
       if (c.env[x.ty] && !c.caps && !(c.inst && mvBufRead(c, ks[0], false))) {
         val pl = c.ir.node(ks[0])
         if (pl.form is MpForm.PIndex) {
@@ -375,6 +437,7 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
           }
         }
       }
+      mvLockedOp(c, s, q, f.op.kind, x, count)
       if (mpIsBuf(f.op.kind)) {
         for (i in count until ks.len) { mvCheck(c, s, q, ks[i], false) }
         for (i in 0u64 until count) { mvCheck(c, s, q, ks[i], false) }

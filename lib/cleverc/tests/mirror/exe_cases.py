@@ -30,19 +30,6 @@ SKIP = {
 # The mirror's front end is behind the reference compiler here, whatever the backend: a wrong
 # result, a crash or a rejected program. The files that need the change are named.
 KNOWN = {
-    "core/elab_*: evaluation order": "fix2_default_order fix2_eq_order fix2_recv_once fix3_operand_order heap_copy_arg_writes",
-    "core/elab_*: `is` test of one value, tuple measure, derived codec": "fix2_is_single fix3_tuple_measure "
-        "derive_codec_empty_array fix1_decode_depth",
-    "core/elab_*: integer literal as a float": "fix2_float_literals flt_int_lit",
-    "core/elab_*: method and overload names": "fix1_trait_contract fix1_trait_unqualified value_class_method_ok w3_flow_version",
-    "core/elab_*: time grows with nested calls": "fix2_nested_calls",
-    "core/elab_map, core_passes/instantiate and mapgen: maps": "fix1_map_names fix1_module_names map_field_methods "
-        "map_index_order map_set_fields shared_locked_once",
-    "core_passes/moves_program: heap literal in par": "conc_par_literal",
-    "syntax/parser: tuple of measures": "termination_lex",
-    "flow/linear_*: check of a sign-extended difference dropped": "fix4_linear_sext",
-    "flow/*: the full pipeline of -O3 takes minutes": "fix4_sqrn_fold",
-    "flow/lower_*: aggregate `requires`": "value_class_array_requires value_class_heap_requires",
     "bundle: sandbox annotations": "sandbox_read",
 }
 KNOWN = {case: why for why, cases in KNOWN.items() for case in cases.split()}
