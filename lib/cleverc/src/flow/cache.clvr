@@ -153,7 +153,7 @@ partial fun MfWork.load(&mut this,blobs: &Buf<Bytes>,j: U64) {
     }
   }
 }
-partial fun mfWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes {
+partial fun mfBatchWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes {
   var h = mfReader(lcopy(head))
   val dev = h.readBool()
   val count = h.readNat()
@@ -221,12 +221,40 @@ partial fun mfWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes {
   }
   b
 }
-suspend fun mfWorkers(head: &Bytes,blobs: &Buf<Bytes>,tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
-  if (hi-lo == 1) { return mfWorker(head,blobs,tasks[lo]) }
+suspend fun mfBatchWorkers(head: &Bytes,blobs: &Buf<Bytes>,tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return mfBatchWorker(head,blobs,tasks[lo]) }
   val mid = (lo+hi)/2
   scope {
-    val a = spawn { mfWorkers(head,blobs,tasks,lo,mid) }
-    val b = spawn { mfWorkers(head,blobs,tasks,mid,hi) }
+    val a = spawn { mfBatchWorkers(head,blobs,tasks,lo,mid) }
+    val b = spawn { mfBatchWorkers(head,blobs,tasks,mid,hi) }
+    var result = a.await()
+    result.append(b.await())
+    result
+  }
+}
+
+// Linear alone, on whole serial functions. The lib/nat route has no other pass to run.
+partial fun mfWorker(input: &Bytes): Bytes {
+  var r = mfReader(lcopy(input))
+  var b = Bytes()
+  while (r.pos[0] < r.bytes.len) {
+    val j = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed()) { return Bytes() }
+    val res = mfLinearRunFunc(r.bodies,f,false)
+    if (res.errors.len != 0) { return Bytes() }
+    putNat(b,j+1)
+    mfPack(res.func,r.bodies,b)
+    r.bodies.truncate(0)
+  }
+  b
+}
+suspend fun mfWorkers(tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return mfWorker(tasks[lo]) }
+  val mid = (lo+hi)/2
+  scope {
+    val a = spawn { mfWorkers(tasks,lo,mid) }
+    val b = spawn { mfWorkers(tasks,mid,hi) }
     var result = a.await()
     result.append(b.await())
     result
@@ -391,7 +419,7 @@ suspend fun mfCachedOptimize(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,
   var result = Bytes()
   if (batch.tasks.len > 0) {
     val start = c.now()
-    result = mfWorkers(batch.head,batch.blobs,batch.tasks,0,batch.tasks.len)
+    result = mfBatchWorkers(batch.head,batch.blobs,batch.tasks,0,batch.tasks.len)
     // Folding, Linear and scheduling of one function run in the same task.
     if (!dev) { linear = c.now()-start }
   }
