@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **`clever prove --strict`** exits 4 unless every law in scope is proven, and lists the others. Without it an unproven law still leaves the exit code 0.
 - **`clever prove` shows a small counterexample** of a law the SAT solver refutes: `false at vw = 383`, `traps at x = 0`. The manifest has it as `"witness": {"vw": 383}` with `"witness_kind"` (`"false"` or `"trap"`); manifests without these fields stay valid.
+- **`clever wgsl` compiles `atomicAdd`:** the storage and `@shared` arrays it writes are declared `array<atomic<u32>>`, and their other reads and writes use `atomicLoad` and `atomicStore`. All other arrays stay plain. `Array<T>` buffers of host-chosen length compile to WGSL too; texture tables, and `atomicAdd` in a vertex shader, are refused.
 
 ### Changed
 

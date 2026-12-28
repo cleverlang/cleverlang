@@ -1,5 +1,5 @@
 import Clever.Driver
-import Clever.Kernel.FromCore
+import Clever.Kernel.WordLaw
 import Clever.Kernel.CoreSem
 import Clever.Proof.Tactic.BV
 import Clever.Proof.Tactic.Rec
@@ -55,16 +55,21 @@ def renderVal : (t : Ty) → t.den → String
   | .bool, b => toString b
   | .bv _, v => toString v.toNat
 
-/-- The kernel's value of a translated function on arguments. -/
-def kernelEval (k : FromCore.KT) (args : List (Σ w, BitVec w)) : String :=
-  match den (envOf args) k.2 with
-  | some v => renderVal k.1 v
+/-- The kernel's value of a translated function on arguments: its scalars in order, one for a
+scalar result, `trap` when one of them traps. -/
+def kernelEval (k : FromCore.KVal) (args : List (Σ w, BitVec w)) : String :=
+  let A := envOf args
+  match k.leaves.mapM fun t => (den A t.2).map (renderVal t.1) with
+  | some vs => " ".intercalate vs
   | none => "trap"
 
-def interpVal : Core.Value → Option String
-  | .uint _ n => some (toString n)
-  | .bool b => some (toString b)
-  | _ => none
+/-- The scalars of a value, in order. -/
+partial def scalars : Core.Value → Option (List String)
+  | .uint _ n => some [toString n]
+  | .bool b => some [toString b]
+  | v => do pure (← (← CoreSem.kids? v).mapM scalars).flatten
+
+def interpVal (v : Core.Value) : Option String := (scalars v).map (" ".intercalate ·)
 
 /-- Edge values for a width, then pseudo-random ones. -/
 def edges (w : Nat) : List Nat :=
@@ -104,12 +109,11 @@ def tyWidth : Ty → Nat
 def toArgs (ps : List (String × Ty)) (xs : List Nat) : List (Σ w, BitVec w) :=
   (ps.zip xs).map fun ((_, t), x) => ⟨tyWidth t, BitVec.ofNat (tyWidth t) x⟩
 
-def coreArgs (f : Core.Func) (xs : List Nat) : List Core.Value :=
-  (f.params.zip xs).map fun (p, x) =>
-    match p.ty with
-    | .bool => .bool (x % 2 == 1)
-    | .uint w => .uint w x
-    | _ => .unit
+/-- The arguments whose scalars are `xs`. -/
+def coreArgs (ps : List (String × FromCore.Shape)) (xs : List Nat) : List Core.Value :=
+  (FromCore.Shape.valueL (ps.map (·.2)) xs).1
+
+def nodes (k : FromCore.KVal) : Nat := FromCore.sizeL FromCore.maxSize k.leaves
 
 def candidates (core : Core.Program) : List Core.Func :=
   core.funcs.filter fun f => f.body.isSome && !f.isExtern && f.tparams.isEmpty
@@ -122,7 +126,7 @@ def cmdFragment (file : String) : IO UInt32 := do
     let fs := candidates core
     for f in fs do
       match FromCore.func core f.name with
-      | .ok (_, some k) => ok := ok + 1; IO.println s!"fun {f.name}: {k.2.sizeUpTo FromCore.maxSize} nodes"
+      | .ok (_, some k) => ok := ok + 1; IO.println s!"fun {f.name}: {nodes k} nodes"
       | .ok (_, none) => ok := ok + 1; IO.println s!"fun {f.name}: Unit"
       | .error e => IO.println s!"fun {f.name}: {e}"
     let mut lok := 0
@@ -148,10 +152,11 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
     for f in candidates core do
       let .ok (ps, some k) := FromCore.func core f.name | continue
       funcs := funcs + 1
-      for xs in inputs (ps.map (tyWidth ·.2)) n (f.name.hash.toNat + 1) do
+      let ss := FromCore.scalarsOf ps
+      for xs in inputs (ss.map (tyWidth ·.2)) n (f.name.hash.toNat + 1) do
         calls := calls + 1
-        let kv := kernelEval k (toArgs ps xs)
-        let iv := match Flow.Interp.runFunction core m f.name (coreArgs f xs) with
+        let kv := kernelEval k (toArgs ss xs)
+        let iv := match Flow.Interp.runFunction core m f.name (coreArgs ps xs) with
           | .ok r => match r.outcome with
             | .ok v => (interpVal v).getD "?"
             | .error _ => "trap"
@@ -160,7 +165,7 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
           bad := bad + 1
           if bad ≤ 20 then
             IO.println s!"MISMATCH {f.name} {" ".intercalate (xs.map toString)}: kernel {kv}, interpreter {iv}"
-        match CoreSem.run core f.name (coreArgs f xs) with
+        match CoreSem.run core f.name (coreArgs ps xs) with
         | .err => errS := errS + 1
         | r =>
           let sv := match r with
@@ -182,12 +187,12 @@ def cmdEval (file fn : String) (args : List String) : IO UInt32 := do
     | .ok (_, none) => IO.println "()"; return 0
     | .ok (ps, some k) =>
       let some xs := args.mapM String.toNat? | IO.eprintln "arguments must be naturals"; return 2
-      IO.println (kernelEval k (toArgs ps xs))
+      IO.println (kernelEval k (toArgs (FromCore.scalarsOf ps) xs))
       return 0
 
 def lawOf (core : Core.Program) (name : String) : Except String FromCore.KLaw := do
   let some l := core.findLaw? name | throw s!"no law {name}"
-  FromCore.law core l
+  wordLaw core l
 
 def cmdCnf (file law : String) (out : Option String) : IO UInt32 := do
   match ← load file with
@@ -238,7 +243,7 @@ def cmdBench (files : List String) : IO UInt32 := do
       let fs := candidates core
       for f in fs do
         match FromCore.func core f.name with
-        | .ok (_, some k) => defs := defs + 1; nodes := nodes + k.2.sizeUpTo FromCore.maxSize
+        | .ok (_, some k) => defs := defs + 1; nodes := nodes + Kernel.nodes k
         | .ok (_, none) => defs := defs + 1
         | .error _ => pure ()
       for l in core.laws do
