@@ -5,12 +5,12 @@ import self.syntax.{diagForDisplay,StringPair,strJoin}
 import self.base.writeFile
 import self.core.ElabOutput
 import self.flow.*
-import self.wire.wireExpand
+import nat.memoBuild
 import std.strings.*
 
 @limits(heap = 8192 MiB)
 
-data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64,val timing: Bool,val level: U64,val backend: String,val rtCache: String)
+data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64,val timing: Bool,val level: U64,val backend: String,val rtCache: String,val run: Buf<Bytes>? = null,val ticket: String = "",val key: String = "")
 partial fun parseCgu(s: &String): U64 {
   val bs = s.utf8
   if (bs.len == 0u64) { return 0u64 }
@@ -23,15 +23,17 @@ partial fun parseCgu(s: &String): U64 {
   n
 }
 partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
-  if (args.len() < 4) { return Err("usage: cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
-  val cmd = String(args.bytes(0))
+  val run = args.len() > 1 && feq(args.bytes(0),b"run")
+  if (args.len() < 4 && !run) { return Err("usage: cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
+  val cmd = if (run) "exe" else String(args.bytes(0))
   val path = String(args.bytes(1))
   var opts = MirrorOptions("","darwin-arm64",false,false)
   var out = ""
   var timing = false
   var cgu = 1u64
   // exe: 2 unless given. Levels 1 and 2 leave the low-level passes to lib/nat.
-  var level = if (cmd == "exe") 2u64 else 0u64
+  var level = if (run) 1u64 else if (cmd == "exe") 2u64 else 0u64
+  var given: Buf<Bytes>? = null
   var backend = ""
   var platform = false
   var rtCache = ""
@@ -39,6 +41,12 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   while (i < args.len()) {
     val flag = String(args.bytes(i))
     i += 1
+    if (run && flag == "--") {
+      var rest = Buf<Bytes>()
+      for (j in i until args.len()) { rest.push(args.bytes(j)) }
+      given = rest
+      break
+    }
     if (flag == "--no-opt" || flag == "-O0") { level = 0 }
     if (flag == "--dev" || flag == "-O1") { level = 1 }
     if (flag == "--standalone-opt" || flag == "-O2") { level = 2 }
@@ -70,7 +78,9 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
       else { return Err("unknown option $flag") }
     }
   }
-  if (out == "") { return Err("expected -o OUTPUT") }
+  if (run && (out != "" || (backend != "" && backend != "nat"))) { return Err("run takes no -o and has only the nat backend") }
+  if (run && given == null) { given = Buf<Bytes>() }
+  if (out == "" && !run) { return Err("expected -o OUTPUT") }
   if (opts.root == ".") { opts.root = "" }
   if (opts.root != "" && !opts.root.endsWith("/")) { val pathPrefix = "${opts.root}/"; opts.root = pathPrefix }
   if (cmd == "exe") {
@@ -88,24 +98,37 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   if (cmd != "exe" && cmd != "flow" && cmd != "natir" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
   val load = loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
-  Ok(MirrorRequest(path,cmd,out,opts,load,cgu,timing,level,backend,rtCache))
+  var r = MirrorRequest(path.share(),cmd.share(),out.share(),opts.share(),load.share(),cgu,timing,level,backend.share(),rtCache.share(),given)
+  // a run always has a ticket; exe has one with --cache
+  if (cmd == "exe" && backend != "llvm" && (run || opts.cache != "")) {
+    val dir = if (opts.cache != "") opts.cache.share() else "${opts.root}lib/cleverc/out"
+    r.ticket = dir.share()
+    val std = load.stdDir.share() ?: "-"
+    val what = "${natBuildId()} $backend ${opts.target} $level ${opts.requireNoAbort} root=${opts.root} std=$std store=${load.store} rt=$rtCache in=$path"
+    if (run) { out = "$dir/run/${programName(path)}-${hexStr(what)}"; r.out = out.share() }
+    r.key = "$what out=$out"
+  }
+  Ok(r)
+}
+partial fun programName(path: &String): String {
+  val n = fileName(path)
+  if (n.endsWith(".clvr")) n.slice(0,n.len-5)!! else n
 }
 // The Flow module becomes OUTPUT itself: no intermediate file and no other process.
-partial fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out): Result<Bool,String> {
+suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
   val entry = mfNames(m).find(b"clever_main") != 0
   if (!entry && r.backend == "nat") { return Err("expected main(io: Io)") }
   var args = Buf<Bytes>()
   if (entry) { args = mirrorArgsBytes(core)? }
-  val ir = emitNatUnit(m,args,r.backend == "nat")?
-  val dtemit = t.tick(c); t.emit = dtemit
-  var n = NatStats()
   var image = Bytes()
   if (r.backend == "wasm") {
+    val ir = emitNatUnit(m,args,false)?
+    val dtemit = t.tick(c); t.emit = dtemit
     image = natWasmImage(ir,r.level,m.limits.heap,entry)?
     val dt = t.tick(c); n.codegen = dt
   } else {
-    val dir = if (r.rtCache != "") r.rtCache.share() else if (r.opts.cache != "") r.opts.cache.share() else "${r.opts.root}lib/cleverc/out"
-    image = natExecutable(fs,c,ir,r.opts.target,r.level,dir,n)?
+    val x = rt ?: return Err("nat: no runtime")
+    image = natExecutable(c,x,m,args,r.opts.target,r.level,r.opts.jobs,n)?
     val dt = t.tick(c)
   }
   val perm = if (r.backend == "wasm") 420u64 else 493u64
@@ -116,40 +139,100 @@ partial fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRe
     if (r.backend == "wasm") { printMs(err,"wasm",n.codegen) }
     else {
       printMs(err,if (n.hit) "nat_runtime (cached)" else "nat_runtime (built)",n.cache)
-      printMs(err,"nat_parse",n.parse)
+      printMs(err,"nat_build",n.build)
+      printMs(err,"nat_prep",n.prep)
       printMs(err,"nat_opt",n.opt)
+      printMs(err,"nat_inline",n.inlined)
       printMs(err,"nat_codegen",n.codegen)
+      printMs(err,"nat_join",n.join)
       printMs(err,"nat_link",n.link)
     }
     printMs(err,"write",n.write)
-    err.println("[nat] natir=${ir.len} output=${image.len}".utf8)
+    err.println("[nat] output=${image.len}".utf8)
   }
   Ok(true)
 }
-suspend fun mirrorCommand(fs: &mut Fs,req: Result<MirrorRequest,String>,c: &mut Clock,err: &mut Out): Result<Bool,String> {
-  val r = req?
-  var opts = r.opts.share()
-  if (opts.requireNoAbort) { opts.dev = false }
-  val linked = r.cmd == "exe" && r.backend == "llvm"
-  val cmd = if (linked) "bundle" else r.cmd.share()
-  val out = r.out.share()
-  val begin = c.now()
-  var t = PhaseTimes(begin,MfStats(0,0,0,0))
-  val raw = loadSource(fs,r.path,r.load)?
-  val src = wireExpand(fs,r.path,raw)?
+data MirrorUnit(val src: String,val core: ElabOutput,val full: FModule)
+suspend fun mirrorUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<MirrorUnit,String> {
+  val src = ticketSource(fs,r)?
   val dtload = t.tick(c); t.load += dtload
   val checked = mirrorFrontend(fs,src,opts,c,t)
   if (checked is Err) { return Err(strJoin(diagForDisplay(relocate(src,checked.error)),"\n")) }
   val core = checked!!
   val result = mirrorFlow(fs,core,opts,c,t)
   if (result is Err) { return Err(strJoin(diagForDisplay(relocate(src,result.error)),"\n")) }
-  val full = result!!
-  val m = mfNativeUnit(full)
-  if (cmd == "exe") {
-    val done = directCommand(fs,core,m,r,c,t,err)?
-    if (r.timing) { printMs(err,"total",c.now()-begin) }
-    return Ok(true)
+  Ok(MirrorUnit(src,core,result!!))
+}
+suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,err: &mut Out): Result<Bool,String> {
+  val begin = c.now()
+  val wall = c.wallNow()
+  var ticket = Ticket("",r.key.share(),"")
+  if (r.ticket != "") {
+    ticket = ticketFor(r.ticket,r.key)
+    val found = ticket.look(fs)
+    var same = found == 1
+    if (found == 2) {
+      // touched, but is it different? An error is reported by the build below.
+      val again = ticketSource(fs,r)
+      if (again is Ok) {
+        val src = again!!
+        val hash = ticketHash(fs,opts.root,src)
+        if (hash != null) { same = hash == ticket.source() }
+        if (same) { val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}") }
+      }
+    }
+    if (same) {
+      if (r.timing) { printMs(err,"unchanged",c.now()-begin); printMs(err,"total",c.now()-begin) }
+      return Ok(true)
+    }
   }
+  if (r.run.share() != null) { createDirAll(fs,parentDir(r.out))? }
+  var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var n = NatStats()
+  var rt: NatRuntime? = null
+  var unit: Result<MirrorUnit,String> = Err("")
+  if (r.backend == "nat") {
+    val dir = if (r.rtCache != "") r.rtCache.share() else if (opts.cache != "") opts.cache.share() else "${opts.root}lib/cleverc/out"
+    var x = natRuntimeOpen(fs,opts.target,r.level,dir)
+    n.hit = x.blob.len != 0
+    n.cache = t.tick(c)
+    if (n.hit) { unit = mirrorUnit(fs,r,opts,c,t) }
+    else {
+      // compile the runtime beside the front end; cache: the time spent waiting for it
+      val source = x.source.share()
+      val regs = x.module.regs.share()
+      var blob = Bytes()
+      scope {
+        val job = spawn { memoBuild(source,regs) }
+        unit = mirrorUnit(fs,r,opts,c,t)
+        blob = job.await()
+      }
+      x.store(fs,c.now(),dir,blob)
+      n.cache += t.tick(c)
+    }
+    rt = x
+  } else { unit = mirrorUnit(fs,r,opts,c,t) }
+  val u = unit?
+  directCommand(fs,u.core,mfNativeUnit(u.full),r,c,t,rt,n,err)?
+  if (r.ticket != "") {
+    val saved = ticket.save(fs,r,u.src,wall,".tmp${c.now()}")
+    if (r.timing) { val dt = t.tick(c); printMs(err,"ticket",dt) }
+  }
+  if (r.timing) { printMs(err,"total",c.now()-begin) }
+  Ok(true)
+}
+suspend fun mirrorCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,err: &mut Out): Result<Bool,String> {
+  var opts = r.opts.share()
+  if (opts.requireNoAbort) { opts.dev = false }
+  val linked = r.cmd == "exe" && r.backend == "llvm"
+  if (r.cmd == "exe" && !linked) { return exeCommand(fs,r,opts,c,err) }
+  val cmd = if (linked) "bundle" else r.cmd.share()
+  val out = r.out.share()
+  var t = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  val u = mirrorUnit(fs,r,opts,c,t)?
+  val core = u.core.share()
+  val full = u.full.share()
+  val m = mfNativeUnit(full)
   if (cmd == "natir") {
     var args = Buf<Bytes>()
     if (mfNames(m).find(b"clever_main") != 0) { args = mirrorArgsBytes(core)? }
@@ -200,10 +283,24 @@ suspend fun mirrorCommand(fs: &mut Fs,req: Result<MirrorRequest,String>,c: &mut 
   if (r.timing) { val dt = t.tick(c); t.emit = dt; t.show(err) }
   Ok(true)
 }
-private suspend fun main(io: Io): U8 {
+// Run the program that exeCommand left in the cache. Its output arrives when it has ended,
+// and its standard input is empty (Proc.run).
+partial fun runProgram(r: &MirrorRequest,args: &Args,proc: &mut Proc,out: &mut Out,err: &mut Out): U8 {
+  val base = envString(args,"CLEVER_ROOT") ?: ""
+  val path = if (base == "") r.out.share() else "$base/${r.out}"
+  val done = proc.run(path.utf8,r.run.share() ?: Buf<Bytes>())
+  if (done == null) { err.println("cannot run $path".utf8); return 1 }
+  out.write(done.out)
+  err.write(done.err)
+  done.status.truncU8()
+}
+private suspend fun main(io: Io,proc: Proc): U8 {
   val (out,err,inp,fs,clock,rng,net,args) = io
   val req = mirrorArgs(args)
-  val r = mirrorCommand(fs,req,clock,err)
-  if (r is Err) { err.println(r.error.utf8); return 1 }
-  0
+  if (req is Err) { err.println(req.error.utf8); return 1 }
+  val r = req!!
+  val done = mirrorCommand(fs,r,clock,err)
+  if (done is Err) { err.println(done.error.utf8); return 1 }
+  if (r.run.share() == null) { return 0 }
+  runProgram(r,args,proc,out,err)
 }

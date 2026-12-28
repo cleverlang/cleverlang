@@ -22,6 +22,32 @@ partial fun natFlowKey(m: &FModule,f: &FFunc,sites: &Buf<U64>): U64 {
   }
   mfBytesHash(b)
 }
+partial fun natLinearWorker(input: &Bytes): Bytes {
+  var r = mfReader(lcopy(input))
+  var b = Bytes()
+  while (r.pos[0] < r.bytes.len) {
+    val j = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed()) { return Bytes() }
+    val res = mfLinearRunFunc(r.bodies,f,false)
+    if (res.errors.len != 0) { return Bytes() }
+    putNat(b,j+1)
+    mfPack(res.func,r.bodies,b)
+    r.bodies.truncate(0)
+  }
+  b
+}
+suspend fun natLinearWorkers(tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return natLinearWorker(tasks[lo]) }
+  val mid = (lo+hi)/2
+  scope {
+    val a = spawn { natLinearWorkers(tasks,lo,mid) }
+    val b = spawn { natLinearWorkers(tasks,mid,hi) }
+    var result = a.await()
+    result.append(b.await())
+    result
+  }
+}
 suspend fun natFlowOptimize(fs: &mut Fs,m: &mut FModule,dir: &String,jobs: U64,c: &mut Clock,linear: &mut U64,stats: &mut MfStats): Bytes {
   val n = m.funcs.len
   val names = mfNames(m)
@@ -76,7 +102,7 @@ suspend fun natFlowOptimize(fs: &mut Fs,m: &mut FModule,dir: &String,jobs: U64,c
   tasks.truncate(mfMin64(width,pending))
   if (pending > 0) {
     val start = c.now()
-    val result = mfWorkers(tasks,0,tasks.len)
+    val result = natLinearWorkers(tasks,0,tasks.len)
     linear = c.now()-start
     var r = mfReader(result)
     for (k in 0u64 until pending) {
