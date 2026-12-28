@@ -21,7 +21,10 @@ AMD64 require FMA-capable hardware. Both Linux targets seal GNU_RELRO and suppor
 `--sandbox` with Landlock and seccomp. Use `darwin-arm64` on Apple Silicon
 for a native Mach-O executable. The driver requires opt and llc and links
 directly with ld.lld on Linux targets or /usr/bin/ld against libSystem on
-macOS. Set SDKROOT if the macOS SDK is in a custom location. Set
+macOS. Where the libLLVM of the same version is installed with the tools (or named
+by `CLEVER_LIBLLVM`), it compiles inside the compiler's process, for every target,
+and no opt or llc runs; `CLEVER_LLVM_INPROC=0` runs the tools. Set SDKROOT if the
+macOS SDK is in a custom location. Set
 `CLEVER_TRACE_EXEC=1` to see the tool arguments.
 
 ## Reproduction

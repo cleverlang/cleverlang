@@ -80,7 +80,7 @@ def build(job):
     command = [compiler, 'c', src(name), '--exe', '--platform', target, '--llvm',
                '--cleverlibc', '--release', '--keep-ll', *flags, '-o', exe]
     with tempfile.TemporaryDirectory(dir=tools) as tmp:
-        env = dict(os.environ, CLEVER_TRACE_EXEC='1', EVENTS=str(events.resolve()),
+        env = dict(os.environ, CLEVER_TRACE_EXEC='1', CLEVER_LLVM_INPROC='0', EVENTS=str(events.resolve()),
                    OBJ=str(obj.resolve()), TMPDIR=str(Path(tmp).resolve()),
                    CC=str((tools/'clang').resolve()), CLEVER_CC=str((tools/'clang').resolve()),
                    PATH=str(tools.resolve())+os.pathsep+os.environ['PATH'])
