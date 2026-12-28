@@ -75,8 +75,9 @@ fun coreCat(a: &Bytes, b: &Bytes): Bytes {
   r
 }
 fun corePart(a: &Bytes, lo: U64, hi: U64): Bytes {
-  var r = Bytes()
-  for (i in lo until hi) { r.push(a[i]) }
+  if (lo >= hi) { return Bytes() }
+  var r = Buf<U8>.withCapacity(hi-lo)
+  r.append(a.sub(lo,hi-lo))
   r
 }
 fun corePrefix(a: &Bytes, b: &Bytes): Bool {
@@ -85,6 +86,7 @@ fun corePrefix(a: &Bytes, b: &Bytes): Bool {
   true
 }
 fun coreNum(n: U128): Bytes {
+  if (n <= 18446744073709551615u128) { return coreNat(n.truncU64()) }
   var r = Bytes()
   var v = n
   for (i in 0u64 until 39u64) {
@@ -100,7 +102,22 @@ fun coreNum(n: U128): Bytes {
   }
   r
 }
-fun coreNat(n: U64): Bytes = coreNum(n.toU128())
+fun coreNat(n: U64): Bytes {
+  var digits = 1u64
+  var v = n
+  for (i in 0u64 until 19u64) {
+    if (v < 10u64) { break }
+    v = v / 10u64
+    digits = digits + 1u64
+  }
+  var r = Buf<U8>.zeros(digits)
+  v = n
+  for (i in 0u64 until digits) {
+    r[digits-1u64-i] = 48u8 + (v % 10u64).truncU8()
+    v = v / 10u64
+  }
+  r
+}
 fun coreOne(id: U64): Buf<U64> {
   var r = Buf<U64>()
   r.push(id)
@@ -191,6 +208,16 @@ partial fun TypePool.slot(&this, t: &Ty): U64 {
     i = (i + 1u64) % this.slots.len
   }
   i
+}
+// Undo the interns made after the pool had len types. Slots empty in reverse order.
+partial fun TypePool.rewind(&mut this, len: U64) {
+  while (this.ts.len > len) {
+    val k = this.ts.len
+    var i = this.ts[k-1u64].hashCode() % this.slots.len
+    while (this.slots[i] != 0u64 && this.slots[i] != k) { i = (i + 1u64) % this.slots.len }
+    this.slots[i] = 0u64
+    this.ts.truncate(k-1u64)
+  }
 }
 partial fun TypePool.intern(&mut this, t: Ty): U64 {
   if (this.ts.len * 2u64 >= this.slots.len) {
@@ -330,7 +357,8 @@ partial fun TypePool.floatWith(&this, id: U64, env: &Buf<DataDef>, fast: Bool): 
 partial fun TypePool.hasFastWith(&this,id: U64, env: &Buf<DataDef>): Bool = this.floatWith(id,env,true)
 partial fun TypePool.hasFloatWith(&this,id: U64, env: &Buf<DataDef>): Bool = this.floatWith(id,env,false)
 fun coreEnclose(pre: &Bytes, inner: &Bytes, post: &Bytes): Bytes {
-  var r = corePart(pre,0u64,pre.len)
+  var r = Buf<U8>.withCapacity(pre.len+inner.len+post.len)
+  r.append(pre)
   r.append(inner)
   r.append(post)
   r

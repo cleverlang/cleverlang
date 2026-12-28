@@ -4,14 +4,10 @@ import self.wire.{wireLending}
 
 // Elab.lean 3029–3343.
 data BodyResult(val body: U64?,val ret: U64,val calls: Buf<NamePos>,val labels: Buf<BindLabels>,val invs: Buf<LoopInv>)
-fun St.setSig(&mut this,n: &Bytes,sig: FunSig) {
-  val i = this.findSig(n)
-  if (i != null) { this.sigs[i].sig = sig }
-  else { this.sigs.push(NamedSig(corePart(n,0u64,n.len),sig)) }
-}
+fun St.setSig(&mut this,n: &Bytes,sig: FunSig) { this.t.setSig(n,sig) }
 partial fun ElabContext.getSig(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl): Result<FunSig,Bytes> {
   val prior = this.s.findSig(d.name)
-  if (prior != null) { return Ok(this.s.sigs[prior].sig.share()) }
+  if (prior != null) { return Ok(this.s.t.sigs[prior].sig.share()) }
   val vs = tparamNames(d.tparams)
   val saved = this.s.pushTvars(vs.share(),d.bounds.share(),Buf<NamedTy>())
   val ann = d.ret
@@ -23,7 +19,7 @@ partial fun ElabContext.getSig(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl): R
     val k = this.s.findSig(d.name)
     if (k == null) { return Err(p.errorAt(coreEnclose(b"internal error: no signature for `",d.name,b"`"))) }
     this.s.popTvars(saved)
-    return Ok(this.s.sigs[k].sig.share())
+    return Ok(this.s.t.sigs[k].sig.share())
   }
   val host = d.host()
   val ps = this.resolveParams(h,d.params,host,false)?
@@ -34,6 +30,8 @@ partial fun ElabContext.getSig(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl): R
   Ok(sg)
 }
 fun St.implOf(&this,n: &Bytes): ImplInfo? {
+  // traitImplName always ends in `>`. Most functions are not impl members.
+  if (n.len == 0u64 || n[n.len-1u64] != 62u8) { return null }
   for (i in 0u64 until this.impls.len) {
     val imp = this.impls[i].share()
     val k = this.findTrait(imp.traitName)
@@ -181,9 +179,7 @@ partial fun ElabContext.elabFuncCore(&mut this,h: &ResolveHooks,d: &FunDecl,tpl:
   if (bodyErr != null) { return Err(bodyErr) }
   val out = this.elabFunBody(h,d,ps,ann,tpl.share())?
   if (ann == null) {
-    val st = this.s.share()
-    val sx = this.sx.share()
-    val err = st.checkTyUse(sx,this.a.types,d.pos,TyUse.Result(host),out.ret)
+    val err = this.checkUse(d.pos,TyUse.Result(host),out.ret)
     if (err != null) { return Err(err) }
   }
   val c = this.elabContracts(h,d,ps,out.ret)?
@@ -209,11 +205,11 @@ partial fun ElabContext.elabFuncCore(&mut this,h: &ResolveHooks,d: &FunDecl,tpl:
   }
   if (!checkOnly) {
     this.s.setSig(d.name,FunSig(ps,out.ret,vs,labels))
-    this.s.funcs.push(fn)
-    coreAddNew(this.s.funcNames,d.name)
+    this.s.t.funcs.push(fn)
+    this.s.t.funcNames.addNew(d.name)
     val edges = reverseEdges(c.calls,out.calls)
-    this.s.callGraph.push(CallEdges(d.name.share(),edges))
-    if (tpl != null) { this.s.genFuncs.push(d.name.share()) }
+    this.s.t.callGraph.push(CallEdges(d.name.share(),edges))
+    if (tpl != null) { this.s.t.genFuncs.push(d.name.share()) }
   }
   this.s.funBusy = eraseName(this.s.funBusy,d.name)
   this.s.popTvars(saved)
@@ -225,7 +221,7 @@ partial fun ElabContext.elabFunc(&mut this,h: &ResolveHooks,d: &FunDecl): Result
   if (tpl == null && this.sx.isTemplate(funcDecl(0u64,d.share()))) {
     return this.checkTemplate(h,d)
   }
-  if (coreContains(this.s.funcNames,d.name)) { return Ok(true) }
+  if (this.s.t.funcNames.has(d.name)) { return Ok(true) }
   val r = this.elabFuncCore(h,d,tpl)
   if (r is Err) { return Err(inInstance(d.name,r.error)) }
   r
