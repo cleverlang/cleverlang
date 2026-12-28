@@ -169,14 +169,14 @@ private theorem last_bit {w : Nat} (hw : Scalar w) (a : BitVec w) (k : Nat) :
   rcases hw with rfl | rfl <;> cases b <;> decide
 
 /-- The masked count as an operand-width value. -/
-private def masked (size : Size) (count : Word) : BitVec size.width :=
+def masked (size : Size) (count : Word) : BitVec size.width :=
   BitVec.ofNat size.width ((count.setWidth size.width).toNat % size.width)
 
-private theorem masked_toNat (size : Size) (count : Word) :
+theorem masked_toNat (size : Size) (count : Word) :
     (masked size count).toNat = (count.setWidth size.width).toNat % size.width := by
   cases size <;> simp only [masked, Size.width, BitVec.toNat_ofNat] <;> omega
 
-private theorem mask_eval (size : Size) (count : Word) :
+theorem mask_eval (size : Size) (count : Word) :
     Bin.eval .band size.width count (BitVec.ofNat 64 (size.width - 1)) =
       (masked size count).setWidth 64 := by
   have h := masked_count (size_scalar size) count
@@ -260,6 +260,90 @@ theorem Shift.run_code (op : Shift) (size : Size) (input : Inputs) (s : State) (
     simp only [Expr.eval, eval_slt, trim_size, zero_trim, msb_slt]; rfl
   · exact old
   · rfl
+
+theorem Rot.run_code (op : Rot) (size : Size) (input : Inputs) (s : State) (mem : Memory)
+    (dst : RegId) (count : Expr Reg) (y : Word) (next : Code)
+    (hc : ∀ regs, Agree regs s → count.eval input regs = y) :
+    let n := (y.setWidth size.width).toNat % size.width
+    let result := op.exec ((s.r dst).setWidth size.width) n
+    let t := { s.write dst (result.setWidth 64) with flags := op.flags result n s.flags }
+    (op.code size.width dst count next).run input machineRegs s.view s.view mem =
+      next.run input machineRegs t.view t.view mem := by
+  have count_eval (regs : Regs) (agree : Agree regs s) :
+      (Expr.bin .band size.width count (.lit (BitVec.ofNat 64 (size.width - 1)))).eval input regs =
+        (masked size y).setWidth 64 := by
+    simp only [Expr.eval, hc regs agree, mask_eval]
+  have result_eval (regs : Regs) (agree : Agree regs s) :
+      (Expr.bin op.bin size.width (var dst)
+        (.bin .band size.width count (.lit (BitVec.ofNat 64 (size.width - 1))))).eval input regs =
+        (op.exec ((s.r dst).setWidth size.width)
+          ((y.setWidth size.width).toNat % size.width)).setWidth 64 := by
+    rw [Expr.eval, count_eval regs agree, eval_var agree]
+    cases op <;> simp only [Rot.bin, Bin.eval, Rot.exec, trim_size, masked_toNat]
+  have keep (regs : Regs) (agree : Agree regs s) (old : Reg) (new : Expr Reg) :
+      (Expr.select (zero size.width
+        (.bin .band size.width count (.lit (BitVec.ofNat 64 (size.width - 1))))) (.var old)
+          new).eval input regs =
+        if (y.setWidth size.width).toNat % size.width = 0 then regs old
+        else new.eval input regs := by
+    have tested : ((zero size.width (.bin .band size.width count
+        (.lit (BitVec.ofNat 64 (size.width - 1))))).eval input regs != 0) =
+          decide ((y.setWidth size.width).toNat % size.width = 0) := by
+      rw [zero, Expr.eval, count_eval regs agree]
+      simp only [Expr.eval, eval_eq, trim_size, zero_trim, bit_ne_zero, mask_zero, masked_toNat]
+    rw [Expr.eval, tested]
+    simp only [decide_eq_true_eq, Expr.eval]
+  simp only [Rot.code]
+  rw [run_assignFlags input s mem
+    (op.flags (op.exec ((s.r dst).setWidth size.width)
+      ((y.setWidth size.width).toNat % size.width))
+      ((y.setWidth size.width).toNat % size.width) s.flags)]
+  · rw [run_write, result_eval _ (agree_flags _ _)]
+    rfl
+  · intro regs agree old
+    rw [keep regs agree]; unfold Rot.flags
+    split
+    · exact old
+    · cases op with
+      | rol =>
+        have low := last_bit (size_scalar size) (Rot.rol.exec ((s.r dst).setWidth size.width)
+          ((y.setWidth size.width).toNat % size.width)) 0
+        rw [BitVec.ushiftRight_zero] at low
+        simp only []
+        rw [Expr.eval, result_eval regs agree]
+        simp only [Expr.eval, Bin.eval, trim_size]
+        rw [show ((1 : Word).setWidth size.width) = 1#size.width by cases size <;> rfl, low]
+        rfl
+      | ror =>
+        simp only []
+        rw [negative, Expr.eval, result_eval regs agree]
+        simp only [Expr.eval, eval_slt, trim_size, zero_trim, msb_slt]; rfl
+  · intro regs _ old
+    rw [Expr.eval, old]; unfold Rot.flags
+    split <;> rfl
+  · intro regs _ old
+    rw [Expr.eval, old]; unfold Rot.flags
+    split <;> rfl
+  · intro regs agree old
+    rw [keep regs agree]; unfold Rot.flags
+    split
+    · exact old
+    · rfl
+
+theorem eval_ea (ea : Ea) (s : State) (input : Inputs) {regs : Regs} (agree : Agree regs s) :
+    ea.expr.eval input regs = ea.value s := by
+  obtain ⟨base, index, scale, disp⟩ := ea
+  have count : (scale.setWidth 64).toNat = scale.toNat := by
+    have := scale.isLt
+    simp; omega
+  have offset : (if index = 4 then Expr.lit 0 else
+      .bin .shl 64 (var index) (.lit (scale.setWidth 64))).eval input regs =
+      if index = 4 then 0 else s.r index <<< scale.toNat := by
+    split
+    · rfl
+    · simp only [Expr.eval, eval_var agree, Bin.eval, BitVec.setWidth_eq, count]
+  cases base <;>
+    simp only [Ea.expr, Ea.value, Expr.eval, offset, eval_var agree, Bin.eval, BitVec.setWidth_eq]
 
 /-! ### Conditions -/
 
@@ -386,6 +470,27 @@ theorem step_sound (i : Instr) (next : Word) (s : State) (input : Inputs) :
       (fun _ agree => eval_var agree rcx input)).trans ?_
     simp only [same]
     rfl
+  | rotImm op size dst count =>
+    have same : ((count.setWidth 64).setWidth size.width).toNat = count.toNat := by
+      have := count.isLt
+      cases size <;> simp [Size.width] <;> omega
+    simp only [Instr.code]
+    refine (Rot.run_code op size input s s.mem dst (.lit (count.setWidth 64))
+      (count.setWidth 64) _ (fun _ _ => rfl)).trans ?_
+    simp only [same]
+    rfl
+  | rotCL op size dst =>
+    have same : ((s.r rcx).setWidth size.width).toNat % size.width =
+        (bits (s.r rcx) 0 8).toNat % size.width := by
+      cases size <;> simp [Size.width] <;> omega
+    simp only [Instr.code]
+    refine (Rot.run_code op size input s s.mem dst (var rcx) (s.r rcx) _
+      (fun _ agree => eval_var agree rcx input)).trans ?_
+    simp only [same]
+    rfl
+  | lea size dst ea =>
+    simp only [Instr.code, run_write, Expr.eval, eval_ea ea s input here, Cast.eval, narrow]
+    cases size <;> simp only [Size.width, BitVec.setWidth_eq] <;> rfl
   | load size dst base disp =>
     have addr : (addressExpr base disp).eval input s.view = address s base disp := by
       simp only [addressExpr, Expr.eval, eval_var here, Bin.eval, address, BitVec.setWidth_eq]

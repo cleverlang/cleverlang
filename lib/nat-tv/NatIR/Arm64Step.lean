@@ -242,6 +242,31 @@ theorem shiftReg_eval (kind : Shift) (size : Size) (x y : Word) :
   have count := masked_count (size_scalar size) y
   cases kind <;> simp only [Shift.bin, Bin.eval, shiftValue, count]
 
+/-- The two shifted halves of `EXTR` select the window of the concatenated operands. -/
+theorem extr_value {w : Nat} (a b : BitVec w) (lsb : Nat) (small : lsb < w) :
+    (a <<< (w - lsb)) ||| (b >>> lsb) = bits (a ++ b) lsb w := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [bits, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight,
+    BitVec.getLsbD_extractLsb', BitVec.getLsbD_append, hi, decide_true, Bool.true_and]
+  by_cases h : lsb + i < w
+  · simp [h, show i < w - lsb by omega]
+  · have : b.getLsbD (lsb + i) = false := BitVec.getLsbD_of_ge _ _ (by omega)
+    simp only [h, this, show ¬ i < w - lsb by omega, decide_false, Bool.not_false, Bool.true_and,
+      Bool.or_false, ite_false, show i - (w - lsb) = lsb + i - w by omega]
+
+theorem small_literal (size : Size) (n : Nat) (h : n ≤ size.width) :
+    ((BitVec.ofNat 64 n).setWidth size.width).toNat = n := by
+  cases size <;> simp only [Size.width] at h ⊢ <;> simp <;> omega
+
+theorem extr_eval (size : Size) (x y : Word) (lsb : Nat) (small : lsb < size.width) :
+    Bin.eval .bor size.width
+        (Bin.eval .shl size.width x (BitVec.ofNat 64 (size.width - lsb)))
+        (Bin.eval .lshr size.width y (BitVec.ofNat 64 lsb)) =
+      (bits (x.setWidth size.width ++ y.setWidth size.width) lsb size.width).setWidth 64 := by
+  simp only [Bin.eval, trim_size, small_literal size _ (Nat.sub_le _ _),
+    small_literal size _ (Nat.le_of_lt small), extr_value _ _ _ small]
+
 theorem movk_eval (size : Size) (x mask lane : Word) :
     Bin.eval .bor size.width (Bin.eval .band size.width x mask) lane =
       narrow size.width ((x &&& mask) ||| lane) := by
@@ -326,6 +351,36 @@ theorem step_sound (i : Instr) (s : State) (input : Inputs) :
       · intro _ _; rfl
     · rw [run_assignX, value _ here]
       rfl
+  | logicImm op size rd rn n immr imms =>
+    have value (regs : Regs) (agree : Agree regs s) :
+        (Expr.bin op.bin size.width (regX rn)
+          (.lit ((bitmask size n immr imms).getD 0))).eval input regs =
+        (op.exec ((s.readX rn).setWidth size.width)
+          (((bitmask size n immr imms).getD 0).setWidth size.width)).setWidth 64 := by
+      simp only [Expr.eval, eval_regX agree, ← Logic.exec_value]
+    simp only [Instr.code, exec]
+    split
+    · rw [Machine.run_assignFlags input s s.mem ⟨(op.exec ((s.readX rn).setWidth size.width)
+          (((bitmask size n immr imms).getD 0).setWidth size.width)).msb, _, false, false⟩]
+      · rw [run_assignX, value _ (agree_flags _ _)]
+        rfl
+      · intro regs agree
+        rw [Expr.eval, value regs agree]
+        simp only [Expr.eval, eval_slt, trim_size, zero_trim, msb_slt]
+      · intro regs agree
+        rw [Expr.eval, value regs agree]
+        simp only [Expr.eval, eval_eq, trim_size, zero_trim]
+        rfl
+      · intro _ _; rfl
+      · intro _ _; rfl
+    · rw [run_assignSP, value _ here]
+      simp only [Instr.observe, State.next, writeSP_pc, writeSP_mem]
+      rfl
+  | extr size rd rn rm lsb =>
+    have small : lsb.toNat % size.width < size.width :=
+      Nat.mod_lt _ (by cases size <;> decide)
+    simp only [Instr.code, run_assignX, Expr.eval, eval_regX here, extr_eval _ _ _ _ small]
+    rfl
   | shiftReg kind size rd rn rm =>
     simp only [Instr.code, run_assignX, Expr.eval, eval_regX here, shiftReg_eval]
     rfl

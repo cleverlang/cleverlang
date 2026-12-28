@@ -44,6 +44,10 @@ inductive Instr where
   | addSubImm (op : AddSub) (setFlags : Bool) (size : Size) (rd rn : RegId)
       (imm12 : BitVec 12) (shift12 : Bool)
   | logic (op : Logic) (size : Size) (rd rn rm : RegId) (shift : Shift) (amount : BitVec 6)
+  /-- `N:immr:imms` is kept as encoded. `bitmask` gives its value. -/
+  | logicImm (op : Logic) (size : Size) (rd rn : RegId) (n : BitVec 1) (immr imms : BitVec 6)
+  /-- `ROR Rd, Rs, #lsb` is the form with equal source registers. -/
+  | extr (size : Size) (rd rn rm : RegId) (lsb : BitVec 6)
   | shiftReg (kind : Shift) (size : Size) (rd rn rm : RegId)
   | shiftImm (kind : Shift) (size : Size) (rd rn : RegId) (amount : BitVec 6)
   | madd (size : Size) (rd rn rm ra : RegId)
@@ -78,10 +82,23 @@ def Cond.bits : Cond → BitVec 4
   | .eq => 0 | .ne => 1 | .hs => 2 | .lo => 3 | .mi => 4 | .pl => 5 | .vs => 6 | .vc => 7
   | .hi => 8 | .ls => 9 | .ge => 10 | .lt => 11 | .gt => 12 | .le => 13
 
+/-- Arm's `DecodeBitMasks` for a logical immediate. Bit `i` of the value is set when its position
+in the element, rotated right by `R`, falls in the run of `S + 1` ones. -/
+def bitmask (size : Size) (n : BitVec 1) (immr imms : BitVec 6) : Option Word :=
+  let len := (n ++ ~~~imms).toNat.log2
+  let esize := 2 ^ len
+  let s := imms.toNat % esize
+  let r := immr.toNat % esize
+  if len = 0 ∨ s = esize - 1 ∨ (size = .w ∧ n = 1) then none
+  else some ((List.range size.width).foldl
+    (fun mask i => if (i + r) % esize ≤ s then mask ||| (1#64 <<< i) else mask) 0)
+
 /-- Side conditions excluding reserved W-form fields and duplicate alias spellings. -/
 def Instr.Valid : Instr → Prop
   | .addSub _ _ size _ _ _ shift amount => shift ≠ .ror ∧ amount.toNat < size.width
   | .logic _ size _ _ _ _ amount => amount.toNat < size.width
+  | .logicImm _ size _ _ n immr imms => (bitmask size n immr imms).isSome = true
+  | .extr size _ _ _ lsb => lsb.toNat < size.width
   | .shiftImm kind size _ _ amount =>
     kind ≠ .ror ∧ amount.toNat < size.width ∧ (kind = .lsl → amount ≠ 0)
   | .wide _ size _ _ hw => 16 * hw.toNat < size.width
@@ -103,6 +120,10 @@ def layout : Instr → (n : Nat) × BitVec n
   | .logic op size rd rn rm shift amount =>
     ⟨_, (sizeBit size ++ op.bits ++ 0b01010#5 ++ shiftBits shift ++ 0#1) ++
       (rm ++ (amount ++ (rn ++ rd)))⟩
+  | .logicImm op size rd rn n immr imms =>
+    ⟨_, (sizeBit size ++ op.bits ++ 0b100100#6) ++ (n ++ (immr ++ (imms ++ (rn ++ rd))))⟩
+  | .extr size rd rn rm lsb =>
+    ⟨_, (sizeBit size ++ 0b00100111#8 ++ sizeBit size ++ 0#1) ++ (rm ++ (lsb ++ (rn ++ rd)))⟩
   | .shiftReg kind size rd rn rm =>
     ⟨_, (sizeBit size ++ 0b0011010110#10) ++ (rm ++ (0b0010#4 ++ (shiftBits kind ++ (rn ++ rd))))⟩
   | .shiftImm kind size rd rn amount =>
@@ -190,6 +211,15 @@ def decodeFields {n : Nat} (w : BitVec n) : Option Instr :=
     if bits w 21 1 = 1 ∨ (sizeField w).width ≤ (imm6Field w).toNat then none
     else some (.logic (decodeLogic (bits w 29 2)) (sizeField w) (rdField w) (rnField w)
       (rmField w) (decodeShift (bits w 22 2)) (imm6Field w))
+  else if bits w 23 6 = 0b100100 then
+    if (bitmask (sizeField w) (bits w 22 1) (bits w 16 6) (imm6Field w)).isSome then
+      some (.logicImm (decodeLogic (bits w 29 2)) (sizeField w) (rdField w) (rnField w)
+        (bits w 22 1) (bits w 16 6) (imm6Field w))
+    else none
+  else if bits w 23 8 = 0b00100111 then
+    if bits w 22 1 ≠ bits w 31 1 ∨ bits w 21 1 = 1 ∨
+        (sizeField w).width ≤ (imm6Field w).toNat then none
+    else some (.extr (sizeField w) (rdField w) (rnField w) (rmField w) (imm6Field w))
   else if bits w 23 6 = 0b100101 then
     if (sizeField w).width ≤ 16 * (bits w 21 2).toNat then none
     else (decodeWide (bits w 29 2)).map
@@ -309,6 +339,16 @@ def exec (i : Instr) (s : State) : Except Fault State :=
     let s' := if op = .ands then
         { s with flags := ⟨result.msb, result == 0, false, false⟩ } else s
     .ok (s'.writeX rd (result.setWidth 64)).next
+  | .logicImm op size rd rn n immr imms =>
+    let mask := (bitmask size n immr imms).getD 0
+    let result := op.exec ((s.readX rn).setWidth size.width) (mask.setWidth size.width)
+    if op = .ands then
+      .ok ({ s with flags := ⟨result.msb, result == 0, false, false⟩ }.writeX rd
+        (result.setWidth 64)).next
+    else .ok (s.writeSP rd (result.setWidth 64)).next
+  | .extr size rd rn rm lsb =>
+    let pair := (s.readX rn).setWidth size.width ++ (s.readX rm).setWidth size.width
+    .ok (s.writeX rd ((bits pair (lsb.toNat % size.width) size.width).setWidth 64)).next
   | .shiftReg kind size rd rn rm =>
     let amount := ((s.readX rm).setWidth size.width).toNat % size.width
     let result := shiftValue kind ((s.readX rn).setWidth size.width) amount
@@ -437,6 +477,17 @@ def Instr.code (i : Instr) (pc : Word) : Code :=
       Machine.assignFlags (.cmp .slt size.width value (.lit 0))
         (.cmp .eq size.width value (.lit 0)) (.lit 0) (.lit 0) write
     else write
+  | .logicImm op size rd rn n immr imms =>
+    let value := .bin op.bin size.width (regX rn) (.lit ((bitmask size n immr imms).getD 0))
+    if op = .ands then
+      Machine.assignFlags (.cmp .slt size.width value (.lit 0))
+        (.cmp .eq size.width value (.lit 0)) (.lit 0) (.lit 0) (assignX rd value next)
+    else .assign rd.toNat value next
+  | .extr size rd rn rm lsb =>
+    let amount := lsb.toNat % size.width
+    assignX rd (.bin .bor size.width
+      (.bin .shl size.width (regX rn) (.lit (BitVec.ofNat 64 (size.width - amount))))
+      (.bin .lshr size.width (regX rm) (.lit (BitVec.ofNat 64 amount)))) next
   | .shiftReg kind size rd rn rm =>
     let amount := .bin .band size.width (regX rm) (.lit (BitVec.ofNat 64 (size.width - 1)))
     assignX rd (.bin kind.bin size.width (regX rn) amount) next

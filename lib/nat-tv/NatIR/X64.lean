@@ -35,8 +35,20 @@ inductive Shift where
   | shl | shr | sar
   deriving DecidableEq, Repr
 
+inductive Rot where
+  | rol | ror
+  deriving DecidableEq, Repr
+
 inductive Cond where
   | o | no | b | ae | e | ne | be | a | s | ns | l | ge | le | g
+  deriving DecidableEq, Repr
+
+/-- An address with an optional base. As in the SIB byte, index 4 (RSP) means no index. -/
+structure Ea where
+  base : Option RegId
+  index : RegId
+  scale : BitVec 2
+  disp : BitVec 32
   deriving DecidableEq, Repr
 
 inductive Instr where
@@ -53,6 +65,9 @@ inductive Instr where
   | imul (size : Size) (dst src : RegId)
   | shiftImm (op : Shift) (size : Size) (dst : RegId) (count : BitVec 8)
   | shiftCL (op : Shift) (size : Size) (dst : RegId)
+  | rotImm (op : Rot) (size : Size) (dst : RegId) (count : BitVec 8)
+  | rotCL (op : Rot) (size : Size) (dst : RegId)
+  | lea (size : Size) (dst : RegId) (ea : Ea)
   | load (size : Size) (dst base : RegId) (disp : BitVec 32)
   | store (size : Size) (base : RegId) (disp : BitVec 32) (src : RegId)
   | push (src : RegId)
@@ -71,11 +86,13 @@ def Size.bit : Size → BitVec 1 | .dword => 0 | .qword => 1
 def Alu.bits : Alu → BitVec 3
   | .add => 0 | .or => 1 | .and => 4 | .sub => 5 | .xor => 6 | .cmp => 7
 def Shift.bits : Shift → BitVec 3 | .shl => 4 | .shr => 5 | .sar => 7
+def Rot.bits : Rot → BitVec 3 | .rol => 0 | .ror => 1
 def Cond.bits : Cond → BitVec 4
   | .o => 0 | .no => 1 | .b => 2 | .ae => 3 | .e => 4 | .ne => 5 | .be => 6 | .a => 7
   | .s => 8 | .ns => 9 | .l => 12 | .ge => 13 | .le => 14 | .g => 15
 
 def rex (w r b : BitVec 1) : Byte := 0b0100#4 ++ (w ++ (r ++ (0#1 ++ b)))
+def rexX (w r x b : BitVec 1) : Byte := 0b0100#4 ++ (w ++ (r ++ (x ++ b)))
 def modrm (mode : BitVec 2) (reg rm : BitVec 3) : Byte := mode ++ (reg ++ rm)
 
 def le32 (v : BitVec 32) : List Byte := [bits v 0 8, bits v 8 8, bits v 16 8, bits v 24 8]
@@ -84,6 +101,8 @@ def le64 (v : BitVec 64) : List Byte := le32 (bits v 0 32) ++ le32 (bits v 32 32
 /-- `[base + disp32]`. RSP and R12 need a SIB byte without an index. -/
 def memOperand (reg : BitVec 3) (base : RegId) (disp : BitVec 32) : List Byte :=
   modrm 2 reg (lo base) :: ((if lo base = 4 then [0x24] else []) ++ le32 disp)
+
+def sib (scale : BitVec 2) (index base : BitVec 3) : Byte := scale ++ (index ++ base)
 
 def encode : Instr → List Byte
   | .mov size dst src => [rex size.bit (hi src) (hi dst), 0x89, modrm 3 (lo src) (lo dst)]
@@ -99,6 +118,15 @@ def encode : Instr → List Byte
     [rex size.bit (hi dst) (hi src), 0x0f, 0xaf, modrm 3 (lo dst) (lo src)]
   | .shiftImm op size dst count => [rex size.bit 0 (hi dst), 0xc1, modrm 3 op.bits (lo dst), count]
   | .shiftCL op size dst => [rex size.bit 0 (hi dst), 0xd3, modrm 3 op.bits (lo dst)]
+  | .rotImm op size dst count => [rex size.bit 0 (hi dst), 0xc1, modrm 3 op.bits (lo dst), count]
+  | .rotCL op size dst => [rex size.bit 0 (hi dst), 0xd3, modrm 3 op.bits (lo dst)]
+  /- Always the SIB form with a 32-bit displacement, which can express every `Ea`. -/
+  | .lea size dst ⟨some base, index, scale, disp⟩ =>
+    rexX size.bit (hi dst) (hi index) (hi base) :: 0x8d :: modrm 2 (lo dst) 4 ::
+      sib scale (lo index) (lo base) :: le32 disp
+  | .lea size dst ⟨none, index, scale, disp⟩ =>
+    rexX size.bit (hi dst) (hi index) 0 :: 0x8d :: modrm 0 (lo dst) 4 ::
+      sib scale (lo index) 5 :: le32 disp
   | .load size dst base disp =>
     rex size.bit (hi dst) (hi base) :: 0x8b :: memOperand (lo dst) base disp
   | .store size base disp src =>
@@ -160,6 +188,33 @@ def decodeAlu (b : BitVec 3) : Option Alu :=
 def decodeShift (b : BitVec 3) : Option Shift :=
   if b = 4 then some .shl else if b = 5 then some .shr else if b = 7 then some .sar else none
 
+def decodeRot (b : BitVec 3) : Option Rot :=
+  if b = 0 then some .rol else if b = 1 then some .ror else none
+
+/-- The address operand of `LEA`. The register form and RIP-relative addresses are rejected. -/
+def decodeEa (x b : BitVec 1) : List Byte → Option (BitVec 3 × Ea × List Byte)
+  | [] => none
+  | byte :: rest =>
+    let mode := bits byte 6 2
+    let rm := bits byte 0 3
+    let withDisp (ea : BitVec 32 → Ea) (wide : Bool) (bytes : List Byte) :=
+      if wide then (read32 bytes).map fun (disp, tail) => (bits byte 3 3, ea disp, tail)
+      else if mode = 1 then (read8 bytes).map fun (disp, tail) => (bits byte 3 3, ea disp, tail)
+      else some (bits byte 3 3, ea 0, bytes)
+    if mode = 3 then none
+    else if rm = 4 then match rest with
+      | [] => none
+      | sib :: rest =>
+        let index := x ++ bits sib 3 3
+        if mode = 0 ∧ bits sib 0 3 = 5 then withDisp (⟨none, index, bits sib 6 2, ·⟩) true rest
+        else withDisp (⟨some (b ++ bits sib 0 3), index, bits sib 6 2, ·⟩) (mode = 2) rest
+    else if mode = 0 ∧ rm = 5 then none
+    else withDisp (⟨some (b ++ rm), 4, 0, ·⟩) (mode = 2) rest
+
+def decodeLea (w r x b : BitVec 1) (bytes : List Byte) : Option (Instr × List Byte) :=
+  (decodeEa x b bytes).map fun (reg, ea, tail) =>
+    (.lea (if w = 1 then .qword else .dword) (r ++ reg) ea, tail)
+
 def decodeCond (b : BitVec 4) : Option Cond :=
   if b = 0 then some .o else if b = 1 then some .no else if b = 2 then some .b
   else if b = 3 then some .ae else if b = 4 then some .e else if b = 5 then some .ne
@@ -196,6 +251,7 @@ def decodeOpcode (w r b : BitVec 1) : List Byte → Option (Instr × List Byte)
           | _ => none
         else none
       | [] => none
+    else if op = 0x8d then decodeLea w r 0 b rest
     else match decodeModRM b rest with
       | none => none
       | some (reg, .mem base disp, tail) =>
@@ -218,26 +274,32 @@ def decodeOpcode (w r b : BitVec 1) : List Byte → Option (Instr × List Byte)
           let alu ← decodeAlu reg
           let (imm, tail) ← read8 tail
           pure (.aluImm alu size rm imm, tail)
-        else if op = 0xc1 then do
-          let shift ← decodeShift reg
-          match tail with
-          | count :: tail => some (.shiftImm shift size rm count, tail)
+        else if op = 0xc1 then match tail with
           | [] => none
-        else if op = 0xd3 then (decodeShift reg).map fun shift => (.shiftCL shift size rm, tail)
+          | count :: tail => match decodeShift reg with
+            | some shift => some (.shiftImm shift size rm count, tail)
+            | none => (decodeRot reg).map fun rot => (.rotImm rot size rm count, tail)
+        else if op = 0xd3 then match decodeShift reg with
+          | some shift => some (.shiftCL shift size rm, tail)
+          | none => (decodeRot reg).map fun rot => (.rotCL rot size rm, tail)
         else if bits op 6 2 = 0 ∧ bits op 0 3 = 1 then
           (decodeAlu (bits op 3 3)).map fun alu => (.alu alu size rm (r ++ reg), tail)
         else if bits op 6 2 = 0 ∧ bits op 0 3 = 3 then
           (decodeAlu (bits op 3 3)).map fun alu => (.alu alu size (r ++ reg) rm, tail)
         else none
 
-/-- Decode one instruction and return the unconsumed bytes. REX.X is rejected because no
-modeled operand has an index register. -/
+/-- Decode one instruction and return the unconsumed bytes. Only the `LEA` operand has an index
+register, so REX.X is rejected for every other opcode. -/
 def decode : List Byte → Option (Instr × List Byte)
   | [] => none
   | first :: rest =>
     if bits first 4 4 = 0b0100 then
       if bits first 1 1 = 0 then decodeOpcode (bits first 3 1) (bits first 2 1) (bits first 0 1) rest
-      else none
+      else match rest with
+        | op :: rest =>
+          if op = 0x8d then decodeLea (bits first 3 1) (bits first 2 1) 1 (bits first 0 1) rest
+          else none
+        | [] => none
     else decodeOpcode 0 0 0 (first :: rest)
 
 /-! ### Machine state and execution -/
@@ -297,6 +359,18 @@ def Shift.flags (op : Shift) (a : BitVec w) (count : Nat) (old : Flags) : Flags 
     ⟨some (a.getLsbD (if op = .shl then w - count else count - 1)), some (result == 0),
       some result.msb, none⟩
 
+def Rot.exec (op : Rot) (a : BitVec w) (count : Nat) : BitVec w :=
+  match op with
+  | .rol => a.rotateLeft count
+  | .ror => a.rotateRight count
+
+/-- A rotate preserves ZF and SF. CF is the bit rotated across the boundary. OF is conservatively
+undefined for every nonzero count, including one. -/
+def Rot.flags (op : Rot) (result : BitVec w) (count : Nat) (old : Flags) : Flags :=
+  if count = 0 then old
+  else { old with
+    cf := some (match op with | .rol => result.getLsbD 0 | .ror => result.msb), of := none }
+
 def Cond.holds (cond : Cond) (f : Flags) : Option Bool :=
   match cond with
   | .o => f.of | .no => f.of.map (!·)
@@ -314,6 +388,11 @@ def Cond.holds (cond : Cond) (f : Flags) : Option Bool :=
 def branchTarget (next : Word) (rel : BitVec 32) : Word := next + rel.signExtend 64
 
 def address (s : State) (base : RegId) (disp : BitVec 32) : Word := s.r base + disp.signExtend 64
+
+/-- The 64-bit effective address. -/
+def Ea.value (ea : Ea) (s : State) : Word :=
+  (match ea.base with | some base => s.r base | none => 0) +
+    (if ea.index = 4 then 0 else s.r ea.index <<< ea.scale.toNat) + ea.disp.signExtend 64
 
 /-- Execute a decoded instruction whose successor is at `next`. Faults are precise. -/
 def exec (i : Instr) (next : Word) (s : State) : Except Fault State :=
@@ -349,6 +428,18 @@ def exec (i : Instr) (next : Word) (s : State) : Except Fault State :=
     let count := (bits (s.r rcx) 0 8).toNat % size.width
     .ok { s.write dst ((op.exec a count).setWidth 64) with
       rip := next, flags := op.flags a count s.flags }
+  | .rotImm op size dst count =>
+    let count := count.toNat % size.width
+    let result := op.exec ((s.r dst).setWidth size.width) count
+    .ok { s.write dst (result.setWidth 64) with
+      rip := next, flags := op.flags result count s.flags }
+  | .rotCL op size dst =>
+    let count := (bits (s.r rcx) 0 8).toNat % size.width
+    let result := op.exec ((s.r dst).setWidth size.width) count
+    .ok { s.write dst (result.setWidth 64) with
+      rip := next, flags := op.flags result count s.flags }
+  | .lea size dst ea =>
+    .ok { s.write dst (((ea.value s).setWidth size.width).setWidth 64) with rip := next }
   | .load size dst base disp =>
     match s.mem.load size.width (address s base disp) with
     | some v => .ok { s.write dst v with rip := next }
@@ -445,6 +536,24 @@ def Shift.code (op : Shift) (w : Width) (dst : RegId) (count : Expr Reg) (next :
   Machine.assignFlags (keep 16 carry) (keep 17 (zero w result)) (keep 18 (negative w result))
     (keep 19 (.lit 2)) (.assign dst.toNat result next)
 
+def Rot.bin : Rot → Bin | .rol => .rotl | .ror => .rotr
+
+def Rot.code (op : Rot) (w : Width) (dst : RegId) (count : Expr Reg) (next : Code) : Code :=
+  let count := .bin .band w count (.lit (BitVec.ofNat 64 (w - 1)))
+  let result := .bin op.bin w (var dst) count
+  let keep (old : Reg) (new : Expr Reg) : Expr Reg := .select (zero w count) (.var old) new
+  let carry := match op with
+    | .rol => .bin .band w result (.lit 1)
+    | .ror => negative w result
+  Machine.assignFlags (keep 16 carry) (.var 17) (.var 18) (keep 19 (.lit 2))
+    (.assign dst.toNat result next)
+
+def Ea.expr (ea : Ea) : Expr Reg :=
+  .bin .add 64 (.bin .add 64
+    (match ea.base with | some base => var base | none => .lit 0)
+    (if ea.index = 4 then .lit 0 else .bin .shl 64 (var ea.index) (.lit (ea.scale.setWidth 64))))
+    (.lit (ea.disp.signExtend 64))
+
 def Cond.reads : Cond → List Reg
   | .o | .no => [19] | .b | .ae => [16] | .e | .ne => [17] | .s | .ns => [18]
   | .be | .a => [16, 17] | .l | .ge => [18, 19] | .le | .g => [17, 18, 19]
@@ -491,6 +600,9 @@ def Instr.code (i : Instr) (next : Word) : Code :=
     Machine.assignFlags overflow (.lit 2) (.lit 2) overflow (.assign dst.toNat product done)
   | .shiftImm op size dst count => op.code size.width dst (.lit (count.setWidth 64)) done
   | .shiftCL op size dst => op.code size.width dst (var rcx) done
+  | .rotImm op size dst count => op.code size.width dst (.lit (count.setWidth 64)) done
+  | .rotCL op size dst => op.code size.width dst (var rcx) done
+  | .lea size dst ea => .assign dst.toNat (.cast .unsigned 64 size.width ea.expr) done
   | .load size dst base disp => .load dst.toNat size.width (addressExpr base disp) done
   | .store size base disp src => .store size.width (addressExpr base disp) (var src) done
   | .push src => .store 64 below (var src) (.assign 4 below done)

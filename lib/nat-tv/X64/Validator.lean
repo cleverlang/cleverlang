@@ -10,7 +10,7 @@ def Program.symbolic (p : Program) (sig : Signature) : Option (List SymExpr) :=
     | _ => none
   | none => none
 
-private def savedSymbols : List SymExpr :=
+def savedSymbols : List SymExpr :=
   preservedRegs.map (fun reg => .var (.incoming reg))
 
 def validateX64 (f : Function) (p : Program) : Bool :=
@@ -53,7 +53,7 @@ theorem Program.runFull_symbolic (p : Program) (sig : Signature) (input : Inputs
       rfl
     · contradiction
 
-private theorem Program.run_of_certificate (p : Program) (sig : Signature) (input : Inputs)
+theorem Program.run_of_certificate (p : Program) (sig : Signature) (input : Inputs)
     (scratch : Regs) (mem : Memory) (source : List SymExpr)
     (arity : source.length = sig.results.length) (h : p.symbolic sig = some (source ++ savedSymbols)) :
     p.run sig input scratch mem = (Flow.ret source).run input scratch mem := by

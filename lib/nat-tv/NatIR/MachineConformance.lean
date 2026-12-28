@@ -171,6 +171,36 @@ example : decode 0xd65f03c0#32 = some (.ret 30) ∧
 -- ret x3
 example : decode 0xd65f0060#32 = some (.ret 3) ∧
     encode (.ret 3) = 0xd65f0060#32 := by decide
+-- and x1, x2, #0xff
+example : decode 0x92401c41#32 = some (.logicImm .and .x 1 2 1 0 7) ∧
+    encode (.logicImm .and .x 1 2 1 0 7) = 0x92401c41#32 := by decide
+-- orr w1, w2, #0x55555555
+example : decode 0x3200f041#32 = some (.logicImm .orr .w 1 2 0 0 60) ∧
+    encode (.logicImm .orr .w 1 2 0 0 60) = 0x3200f041#32 := by decide
+-- eor sp, x2, #0x8000000000000001
+example : decode 0xd241045f#32 = some (.logicImm .eor .x 31 2 1 1 1) ∧
+    encode (.logicImm .eor .x 31 2 1 1 1) = 0xd241045f#32 := by decide
+-- tst w4, #0xffff0000
+example : decode 0x72103c9f#32 = some (.logicImm .ands .w 31 4 0 16 15) ∧
+    encode (.logicImm .ands .w 31 4 0 16 15) = 0x72103c9f#32 := by decide
+-- extr x1, x2, x3, #17
+example : decode 0x93c34441#32 = some (.extr .x 1 2 3 17) ∧
+    encode (.extr .x 1 2 3 17) = 0x93c34441#32 := by decide
+-- extr w1, w2, w3, #31
+example : decode 0x13837c41#32 = some (.extr .w 1 2 3 31) ∧
+    encode (.extr .w 1 2 3 31) = 0x13837c41#32 := by decide
+-- ror x1, x2, #25
+example : decode 0x93c26441#32 = some (.extr .x 1 2 2 25) ∧
+    encode (.extr .x 1 2 2 25) = 0x93c26441#32 := by decide
+-- ror w5, w6, #7
+example : decode 0x13861cc5#32 = some (.extr .w 5 6 6 7) ∧
+    encode (.extr .w 5 6 6 7) = 0x13861cc5#32 := by decide
+-- The immediates named above, as registers read them.
+example : [bitmask .x 1 0 7, bitmask .w 0 0 60, bitmask .x 1 1 1, bitmask .w 0 16 15] =
+    [some 0xff, some 0x55555555, some 0x8000000000000001, some 0xffff0000] := by decide
+-- An all-ones element, a W form with N set, and a W-form EXTR amount of 32 are reserved.
+example : [decode 0x9240fc41#32, decode 0x12401c41#32, decode 0x13838041#32] =
+    [none, none, none] := by decide
 
 /-- MOVZ X1, #5; MOV X0, XZR; loop: ADD X0, X0, X1; SUBS X1, X1, #1; B.NE loop;
 STR X0, [SP]; LDR W2, [SP]; RET -/
@@ -442,6 +472,36 @@ example : decode [0x7f#8, 0x80#8] =
 -- jg .+1006
 example : decode [0x0f#8, 0x8f#8, 0xe8#8, 0x03#8, 0x00#8, 0x00#8] =
     some ((.jcc .g 1000 : Instr), []) := by decide
+-- leaq 8(%rdi,%rsi,4), %rax
+example : decode [0x48#8, 0x8d#8, 0x44#8, 0xb7#8, 0x08#8] =
+    some ((.lea .qword 0 ⟨some 7, 6, 2, 8⟩ : Instr), []) := by decide
+-- leal (%r8,%r10,2), %r9d
+example : decode [0x47#8, 0x8d#8, 0x0c#8, 0x50#8] =
+    some ((.lea .dword 9 ⟨some 8, 10, 1, 0⟩ : Instr), []) := by decide
+-- leaq (%r13), %rcx
+example : decode [0x49#8, 0x8d#8, 0x4d#8, 0x00#8] =
+    some ((.lea .qword 1 ⟨some 13, 4, 0, 0⟩ : Instr), []) := by decide
+-- leaq -300(%r12), %rdx
+example : decode [0x49#8, 0x8d#8, 0x94#8, 0x24#8, 0xd4#8, 0xfe#8, 0xff#8, 0xff#8] =
+    some ((.lea .qword 2 ⟨some 12, 4, 0, -300⟩ : Instr), []) := by decide
+-- leaq 5(,%r9,8), %rbx
+example : decode [0x4a#8, 0x8d#8, 0x1c#8, 0xcd#8, 0x05#8, 0x00#8, 0x00#8, 0x00#8] =
+    some ((.lea .qword 3 ⟨none, 9, 3, 5⟩ : Instr), []) := by decide
+-- leaq (%rsp,%rbp), %r15
+example : decode [0x4c#8, 0x8d#8, 0x3c#8, 0x2c#8] =
+    some ((.lea .qword 15 ⟨some 4, 5, 0, 0⟩ : Instr), []) := by decide
+-- rolq $13, %rax
+example : decode [0x48#8, 0xc1#8, 0xc0#8, 0x0d#8] =
+    some ((.rotImm .rol .qword 0 13 : Instr), []) := by decide
+-- rorl $7, %r8d
+example : decode [0x41#8, 0xc1#8, 0xc8#8, 0x07#8] =
+    some ((.rotImm .ror .dword 8 7 : Instr), []) := by decide
+-- rolq %cl, %r9
+example : decode [0x49#8, 0xd3#8, 0xc1#8] =
+    some ((.rotCL .rol .qword 9 : Instr), []) := by decide
+-- rorl %cl, %edx
+example : decode [0xd3#8, 0xca#8] =
+    some ((.rotCL .ror .dword 2 : Instr), []) := by decide
 
 /-- MOV ECX, 5; XOR EAX, EAX; loop: ADD RAX, RCX; SUB RCX, 1; JNE loop; PUSH RAX; POP RDX; RET -/
 private def sumCode : List Byte :=
