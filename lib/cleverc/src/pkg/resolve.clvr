@@ -141,22 +141,21 @@ data Resolved(val prog: Program, val owner: Buf<StringPair>, val transparent: Bu
 data ParsedFiles(val files: Buf<PFile>, val toks: Buf<Token>, val arena: SyntaxArena)
 
 partial fun lexFile(s: &Seg): Result<Buf<Token>,String> {
-  val r = tokenize(s.text)
-  var out = Buf<Token>()
+  // the tokens' lines are those of the combined source
+  val r = tokenizeShift(s.text,1,1,s.start-1)
   when (r) {
     is Err -> {
       val l = r.error.split(":").at(0)
       val n = natOf(l) ?: return Err(r.error.share())
       return Err("${n+s.start-1}${r.error.slice(l.len,r.error.len)!!}")
     }
-    is Ok -> { for (i in 0u64 until r.value.len) { out.push(shiftTok(s.start-1,r.value[i])) } }
+    is Ok -> { return Ok(r.value.share()) }
   }
-  Ok(out)
 }
 partial fun parseFile(s: &Seg, i: U64, all: &mut ParsedFiles): Result<Pos,String> {
   val toks = lexFile(s)?
-  val h = splitHeader(toks)?
-  val body = stripModifiers(h.rest)?
+  val h = headerCut(toks)?
+  val body = stripModifiersFrom(toks,h.next)?
   var state = parser(body.toks.share(),all.arena.share())
   all.arena = syntaxArena()
   val r = state.program(false)?
@@ -167,17 +166,21 @@ partial fun parseFile(s: &Seg, i: U64, all: &mut ParsedFiles): Result<Pos,String
     if (pk.len == 0) { return Err(packageName.pos.errorAt("`package $n` needs a clever.toml with `name = \"$n\"` in this file's directory")) }
     if (n != pkgBase(pk)) { return Err(packageName.pos.errorAt("this file is in package `$pk` (its directory's clever.toml), not `$n`")) }
   } else if (pk.len != 0) { return Err(Pos(s.start,1).errorAt("every file of package `$pk` starts with `package $pk`")) }
+  // modifiers and declarations are both in the order of the file
+  val n = r.program.decls.len
+  var from = 0u64
   for (j in 0u64 until body.mods.len) {
     val m = body.mods[j]
     var found = false
-    for (k in 0u64 until r.program.decls.len) {
-      if (r.arena.decls[r.program.decls[k]].pos() == m.pos) { found = true; break }
+    for (k in 0u64 until n) {
+      val at = if (from+k < n) from+k else from+k-n
+      if (r.arena.decls[r.program.decls[at]].pos() == m.pos) { found = true; from = at; break }
     }
     if (!found) { return Err(m.pos.errorAt("`${m.modifier.text()}` applies to a top-level declaration")) }
   }
   all.files.push(PFile(s.share(),i,h.header.share(),r.program.decls.share(),body.mods.share()))
   all.arena = r.arena.share()
-  for (k in 0u64 until toks.len-1) { all.toks.push(toks[k].share()) }
+  all.toks.append(toks.sub(0,toks.len-1))
   Ok(toks[toks.len-1].pos)
 }
 partial fun parseFilesToks(segs: &Buf<Seg>): Result<ParsedFiles,String> {
@@ -206,9 +209,11 @@ partial fun PFile.hasMod(&this, p: Pos, m: Modifier): Bool {
 fun isRoot(opts: Options, root: &String, f: &PFile): Bool = f.seg.isEntry || (opts.wholePackage && f.seg.pkg == root)
 partial fun pkgPart(pkg: &String): String = pkg.replace(".","/")
 fun modPart(mod: &String): String = if (mod.len == 0) "" else "/$mod::"
-partial fun gnameOf(opts: Options, root: &String, f: &PFile, d: &Decl, vis: Vis): String {
+// A public name of the standard library is the language's, unless it is a function and the
+// program has one of the same name (`taken`): then it carries its module like any other package's.
+partial fun gnameOf(opts: Options, root: &String, f: &PFile, d: &Decl, vis: Vis, taken: Bool): String {
   val n = d.name()
-  if (isExternDecl(d) || (f.seg.pkg == "std" && vis != Vis.Priv) || (f.seg.isEntry && !opts.wholePackage) ||
+  if (isExternDecl(d) || (f.seg.pkg == "std" && vis != Vis.Priv && !(taken && d is Decl.Func)) || (f.seg.isEntry && !opts.wholePackage) ||
     (opts.wholePackage && f.seg.pkg == root && vis != Vis.Priv && (f.seg.mod.len == 0 || isExportDecl(d)))) { return n }
   val priv = if (vis == Vis.Priv) "${stem(f.seg.path)}::" else ""
   "${pkgPart(f.seg.pkg)}::${modPart(f.seg.mod)}$priv$n"
@@ -382,7 +387,7 @@ partial fun Tables.lookup(&this, fi: U64, p: Pos, n: &String, deferHidden: Bool)
 }
 
 partial fun Tables.addGlobal(&mut this, opts: Options, arena: &SyntaxArena, f: &PFile, d: &Decl,
-    exports: &mut Buf<Binding>): Result<Bool,String> {
+    exports: &mut Buf<Binding>, own: &Set<String>): Result<Bool,String> {
   val root = this.files[0].seg.pkg.share()
   val s = scopeOf(f.seg)
   val n = d.name()
@@ -433,7 +438,7 @@ partial fun Tables.addGlobal(&mut this, opts: Options, arena: &SyntaxArena, f: &
   }
   val i = this.decls.len
   this.byName.insert(n,i)
-  val gn = gnameOf(opts,root,f,d,vis)
+  val gn = gnameOf(opts,root,f,d,vis,s.pkg != root && own.contains(n))
   this.decls.push(GDecl(n,gn,s.pkg.share(),s.mod.share(),f.idx,vis,tr,p))
   Ok(true)
 }
@@ -545,11 +550,22 @@ partial fun Tables.bindImport(&this, f: &PFile, im: &Import, s: &Scope, ex: &mut
 partial fun tables(opts: Options, files: &Buf<PFile>, arena: &SyntaxArena): Result<Tables,String> {
   var t = Tables(files.share(),Buf<GDecl>(),Buf<Buf<Binding>>(),Buf<Buf<Scope>>(),nameIndex(arena.decls.len),nameIndex(arena.decls.len),Buf<ReExp>())
   var exports = Buf<Binding>()
+  // the names the program's own files declare as they are written
+  var own = Set<String>()
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    if (isRoot(opts,files[0].seg.pkg,f)) {
+      for (j in 0u64 until f.decls.len) {
+        val d = arena.decls[f.decls[j]].share()
+        if (namedDecl(d)) { own.add(d.name()) }
+      }
+    }
+  }
   for (i in 0u64 until files.len) {
     val f = files[i].share()
     for (j in 0u64 until f.decls.len) {
       val d = arena.decls[f.decls[j]].share()
-      t.addGlobal(opts,arena,f,d,exports)?
+      t.addGlobal(opts,arena,f,d,exports,own)?
     }
   }
   var targets = Buf<Buf<Scope>>()
@@ -873,11 +889,15 @@ partial fun RState.stmts(&mut this, env: &Env, xs: &Buf<U64>): Result<Buf<U64>,S
 }
 
 partial fun RState.params(&mut this, env: &Env, xs: &Buf<Param>): Result<Buf<Param>,String> {
+  // a default value sees the parameters before it
+  var seen = env.share()
   var out = Buf<Param>()
   for (i in 0u64 until xs.len) {
     var q = xs[i].share()
     val ty = this.ty(env,q.ty)?
     q.ty = ty
+    q.default = this.exprOpt(seen,xs[i].default)?
+    seen.locals.push(xs[i].name.share())
     out.push(q)
   }
   Ok(out)
@@ -957,9 +977,13 @@ partial fun RState.methods(&mut this, e: &Env, fs: &Buf<FunDecl>, keep: Bool): R
   Ok(out)
 }
 partial fun RState.fields(&mut this, e: &Env, xs: &Buf<FieldDecl>, lines: LineRange?): Result<Buf<FieldDecl>,String> {
+  // a default value sees the fields before it
+  var seen = e.share()
   var out = xs.share()
   for (i in 0u64 until xs.len) {
     out[i].ty = this.ty(e,xs[i].ty)?
+    out[i].default = this.exprOpt(seen,xs[i].default)?
+    seen.locals.push(xs[i].name.share())
     if (lines != null) { if (xs[i].priv) { out[i].privLines = lines } else { out[i].privLines = null } }
   }
   Ok(out)

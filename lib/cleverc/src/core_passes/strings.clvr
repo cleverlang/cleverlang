@@ -26,6 +26,38 @@ partial fun mpEraseTy(ir: &mut MpIR, id: U64): U64 {
   if (mpSameIds(t.args, args)) { return id }
   ir.putTy(MpTy(t.kind.share(), t.name.share(), t.w, t.n, t.fast, args))
 }
+// `Map` and `Set` replaced by what they are in memory, inside any type. `String` stays: a
+// field's type tells the host interface how to render it, and its layout is that of `Bytes`.
+partial fun mpEraseMaps(ir: &mut MpIR, id: U64): U64 {
+  if (id == 0) { return 0 }
+  val t = ir.ty(id)
+  if (t.kind == "adt" && ((t.name == "std\$Map" && t.args.len == 2) || (t.name == "std\$Set" && t.args.len == 1))) {
+    return mpEraseTy(ir, id)
+  }
+  if (t.args.len == 0) { return id }
+  var args = Buf<U64>()
+  for (i in 0u64 until t.args.len) { args.push(mpEraseMaps(ir, t.args[i])) }
+  if (mpSameIds(t.args, args)) { return id }
+  ir.putTy(MpTy(t.kind.share(), t.name.share(), t.w, t.n, t.fast, args))
+}
+partial fun mpEraseFields(ir: &mut MpIR, fs: &Buf<MpField>): Buf<MpField> {
+  var out = Buf<MpField>()
+  for (i in 0u64 until fs.len) {
+    val ty = mpEraseMaps(ir, fs[i].ty)
+    val f = fs[i].share()
+    out.push(f.copy(ty = ty))
+  }
+  out
+}
+partial fun mpEraseData(ir: &mut MpIR, d: &MpData): MpData {
+  val fields = mpEraseFields(ir, d.fields)
+  var vs = Buf<MpVariant>()
+  for (i in 0u64 until d.variants.len) {
+    val v = d.variants[i].share()
+    vs.push(MpVariant(v.name.share(), mpEraseFields(ir, v.fields), v.discr))
+  }
+  MpData(d.name.share(), fields, d.isEnum, vs, d.repr, d.tparams.share(), d.instOf.share(), d.align)
+}
 partial fun mpHasStr(ir: &MpIR, id: U64): Bool {
   val t = ir.ty(id)
   if (t.kind == "str" || (t.kind == "adt" && (t.name == "std\$Map" || t.name == "std\$Set"))) { return true }
@@ -75,6 +107,8 @@ partial fun mpStringsErase(prog: MpProgram): MpProgram {
   var cs = Buf<MpConst>()
   var ls = Buf<MpLaw>()
   var xs = Buf<MpInst>()
+  var ds = Buf<MpData>()
+  for (i in 0u64 until p.datas.len) { ds.push(mpEraseData(ir, p.datas[i])) }
   for (i in 0u64 until p.funcs.len) { fs.push(mpEraseFunc(ir, p.datas, p.funcs[i])) }
   for (i in 0u64 until p.generics.len) { gs.push(mpEraseFunc(ir, p.datas, p.generics[i])) }
   for (i in 0u64 until p.ctFuncs.len) { ct.push(MpCt(
@@ -102,7 +136,7 @@ partial fun mpStringsErase(prog: MpProgram): MpProgram {
   }
   MpProgram(
     ir,
-    p.datas.share(),
+    ds,
     fs,
     cs,
     ls,

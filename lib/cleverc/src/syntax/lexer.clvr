@@ -4,41 +4,58 @@ import std.strings.*
 
 data LState(val src: Buf<U32>, val i: U64 = 0, val line: U64 = 1, val col: U64 = 1,
   val toks: Buf<Token>, val inLaw: Bool = false, val inInv: Bool = false,
-  val errs: Buf<String> = Buf<String>())
+  val errs: Buf<String> = Buf<String>(), val shift: U64 = 0,
+  val text: String = "")
 
 // A scalar outside Unicode represents the end of the input, distinct from NUL.
 partial fun LState.at(&this, k: U64): U32 = if (k < this.src.len) this.src[k] else 0x110000u32
 fun LState.pos(&this): Pos = Pos(this.line, this.col)
 partial fun LState.advTo(&mut this, j: U64) {
-  while (this.i < j && this.i < this.src.len) {
-    if (this.src[this.i] == 10) { this.line += 1; this.col = 1 } else { this.col += 1 }
-    this.i += 1
+  var k = this.i
+  val end = natMin(j,this.src.len)
+  var line = this.line
+  var col = this.col
+  while (k < end) {
+    if (this.src[k] == 10) { line += 1; col = 1 } else { col += 1 }
+    k += 1
   }
+  this.i = k
+  this.line = line
+  this.col = col
 }
 partial fun LState.emit(&mut this, j: U64, t: Tok) {
   val p = this.pos()
   this.advTo(j)
-  val stop = this.pos()
-  this.toks.push(Token(t, p, stop))
+  this.toks.push(Token(t, Pos(p.line+this.shift,p.col), Pos(this.line+this.shift,this.col)))
 }
 partial fun LState.newline(&mut this, j: U64) {
   if (this.toks.len > 0 && this.toks[this.toks.len-1].tok.share() is Tok.Newline) { this.advTo(j) }
   else { this.emit(j, Tok.Newline) }
 }
-fun isIdentStart(c: U32): Bool = (65u32 <= c && c <= 90) || (97u32 <= c && c <= 122) || c == 95
+// Character classes, one bit for each of the 128 ASCII characters: letters and `_`, then the digits.
+const wordStart: U128 = 0x07fffffe87fffffe0000000000000000
+const wordPart: U128 = 0x07fffffe87fffffe03ff000000000000
+fun inClass(set: U128, c: U32): Bool = c < 128 && ((set >> c.toU64()) & 1) == 1
+fun isIdentStart(c: U32): Bool = inClass(wordStart,c)
 fun isDigit(c: U32): Bool = c >= 48 && c <= 57
-fun isIdentChar(c: U32): Bool = isIdentStart(c) || isDigit(c)
+fun isIdentChar(c: U32): Bool = inClass(wordPart,c)
 fun isHSpace(c: U32): Bool = c == 32 || c == 9 || c == 13
 fun hexVal(c: U32): U32 = if (isDigit(c)) c-48 else if (c >= 97 && c <= 102) c-87
   else if (c >= 65 && c <= 70) c-55 else 16u32
 partial fun LState.sliceStr(&this, a: U64, b: U64): String {
-  var out = stringBuilder()
-  for (k in a until b) { out.addChar(this.src[k]) }
-  out.build()
+  // as many bytes as scalars: every scalar is ASCII, and the offsets are those of the text
+  if (this.text.len == this.src.len && a < b && b <= this.src.len) { return this.text.slice(a,b)!! }
+  var out = Bytes.withCapacity(if (b > a) b-a else 0u64)
+  for (k in a until b) {
+    val c = this.src[k]
+    if (c < 128) { out.push(c.truncU8()) } else { utf8Encode(out,c) }
+  }
+  String(out)
 }
 partial fun LState.wordEnd(&this, a: U64): U64 {
   var k = a
-  while (isIdentChar(this.at(k))) { k += 1 }
+  val n = this.src.len
+  while (k < n && isIdentChar(this.src[k])) { k += 1 }
   k
 }
 partial fun LState.lineEnd(&this, a: U64): U64 {
@@ -544,8 +561,12 @@ partial fun LState.skipBlockBody(&mut this) {
     this.advTo(j)
   } else if (nl) { this.newline(j) } else { this.advTo(j) }
 }
-partial fun tokenizeAt(src: &String, line: U64, col: U64): Result<Buf<Token>, String> {
-  var s = LState(codeArray(src),0,line,col,Buf<Token>())
+partial fun tokenizeAt(src: &String, line: U64, col: U64): Result<Buf<Token>, String> = tokenizeShift(src,line,col,0)
+// The tokens' lines are `shift` higher. The lines in messages and in the code of templates are not.
+partial fun tokenizeShift(src: &String, line: U64, col: U64, shift: U64): Result<Buf<Token>, String> {
+  var s = LState(codeArray(src),0,line,col,Buf<Token>.withCapacity(src.len/4+16))
+  s.shift = shift
+  s.text = src.share()
   while (s.i < s.src.len) {
     val i = s.i
     val c = s.src[i]
@@ -562,7 +583,8 @@ partial fun tokenizeAt(src: &String, line: U64, col: U64): Result<Buf<Token>, St
   }
   if (s.errs.len > 0) { return Err(diagJoin(s.errs)) }
   val p = s.pos()
-  s.toks.push(Token(Tok.Eof,p))
+  val stop = Token(Tok.Eof,p).stop
+  s.toks.push(Token(Tok.Eof,Pos(p.line+shift,p.col),Pos(stop.line+shift,stop.col)))
   Ok(s.toks.share())
 }
 partial fun tokenize(src: &String): Result<Buf<Token>, String> = tokenizeAt(src,1,1)

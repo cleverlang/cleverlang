@@ -8,6 +8,7 @@ package cleverc
 // Shard 0 owns module data globals, runtime globals/helpers, system (if bare),
 // and entry stubs. Cross-shard internal symbols use `hidden` linkage so the
 // linker resolves them cleanly without exporting them to the dynamic table.
+// Each shard is printed by its own task; the result does not depend on their order.
 
 partial fun cguCountBody(m: &FModule, body: U64): U64 {
   var total = m.bodies[body].len
@@ -382,7 +383,7 @@ partial fun LL.cguScanOne(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>,
 partial fun LL.cguScanRuntimeHooks(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>, k: U64,
     seenFunc: &mut Bytes, f: &FFunc) {
   if (!this.bare || k == 0u64) { return }
-  val name = f.name.share()
+  val name = lcopy(f.name)
   if (feq(name, b"clv$locked$lock")) { this.declare(b"declare hidden void @sysio_lock(ptr)") }
   else if (feq(name, b"clv$locked$unlock")) { this.declare(b"declare hidden void @sysio_unlock(ptr)") }
   else if (feq(name, b"clv$sched$lock")) { this.declare(b"declare hidden void @sysio_taskLock(ptr)") }
@@ -422,7 +423,90 @@ partial fun LL.cguProbe(&mut this) {
   this.line(b"  ret void\n}")
 }
 
-partial fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
+// What every shard reads: the unit, the function partition and the exports of the runtime.
+data CguPlan(val u: LUnit, val shardOf: Buf<U64>, val sysExports: FlowIndex, val sysExportIdx: Buf<U64>,
+  val crypto: Bool, val mainIdx: U64)
+
+// The text of shard `k`. It depends on the inputs alone, so shards can be printed at the same time.
+partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime, p: &CguPlan,
+    k: U64, capacity: U64, ok: &mut Bool): Bytes {
+  var s = lprinter(m, capacity, hasSys, rt, p.crypto)
+  if (k == 0u64) {
+    if (hasSys) {
+      if (p.crypto) { s.cguProbe() }
+      if (!s.arm) {
+        s.line(b"@clv.writable = internal global i8 1")
+        s.line(b"@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\"")
+      }
+      for (j in 0u64 until rt.globals.len) {
+        if (!lvalid(rt.globals[j].name)) { s.fail() }
+        s.line(ll5(b"@", rt.globals[j].name, b" = internal global [", lnum(rt.globals[j].size), b" x i8] zeroinitializer, align 64"))
+      }
+      if (rt.single) { s.line(b"@clv.local = hidden global ptr null, align 8") }
+      else if (s.darwin) { s.line(b"@clv.local = hidden thread_local global ptr null, align 8") }
+      val su = s.unit(system, true)
+      for (j in 0u64 until system.funcs.len) {
+        if (s.reg[3] != 0u64) { break }
+        s.cguFunction(system, su, j, system.funcs[j])
+      }
+      s.entry(rt, m.funcs[p.mainIdx].results)
+      if (p.shardOf[p.mainIdx] != 0u64) {
+        s.cguDeclareFunc(m, p.u, p.mainIdx)
+      }
+    }
+    s.cguEmitDatas(m, p.u.tag)
+  }
+  var seenFunc = Bytes.zeros(m.funcs.len)
+  var seenData = Bytes.zeros(m.datas.len)
+  var needsLocal = false
+  var needsCrypto = false
+  for (j in 0u64 until m.funcs.len) {
+    if (s.reg[3] != 0u64) { break }
+    if (p.shardOf[j] == k) {
+      if (hasSys && k > 0u64) {
+        if (s.darwin && p.u.graph.recursive[j] != 0u8 && !feq(m.funcs[j].name, b"clv$sched$run")) { needsLocal = true }
+        if (p.crypto && lhardware(m.funcs[j].hw.text)) { needsCrypto = true }
+      }
+      s.cguScanBody(m, p.u, p.shardOf, k, seenFunc, seenData, hasSys, system, p.sysExports, p.sysExportIdx, m.funcs[j].body)
+      s.cguScanRuntimeHooks(m, p.u, p.shardOf, k, seenFunc, m.funcs[j])
+      s.cguFunction(m, p.u, j, m.funcs[j])
+    }
+  }
+  if (needsLocal) {
+    if (rt.single) { s.declare(b"@clv.local = external hidden global ptr, align 8") }
+    else { s.declare(b"@clv.local = external hidden thread_local global ptr, align 8") }
+  }
+  if (needsCrypto) {
+    if (s.darwin) { s.declare(b"@clv.crypto = external hidden constant i1") }
+    else { s.declare(b"@clv.crypto = external hidden global i1") }
+  }
+  s.finish(ok)
+}
+
+// Shards lo until hi, each as an ok byte, its length in 8 bytes (low first) and its text: a task
+// returns one buffer of bytes.
+suspend fun cguWorkers(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime, p: &CguPlan,
+    lo: U64, hi: U64, capacity: U64): Bytes {
+  if (hi - lo == 1u64) {
+    var ok = true
+    val text = cguShard(m, hasSys, system, rt, p, lo, capacity, ok)
+    var out = Bytes.withCapacity(text.len + 9u64)
+    out.push(if (ok) 1u8 else 0u8)
+    for (j in 0u64 until 8u64) { out.push((text.len >> (8u64 * j)).truncU8()) }
+    out.append(text)
+    return out
+  }
+  val mid = (lo + hi) / 2u64
+  scope {
+    val a = spawn { cguWorkers(m, hasSys, system, rt, p, lo, mid, capacity) }
+    val b = spawn { cguWorkers(m, hasSys, system, rt, p, mid, hi, capacity) }
+    var out = a.await()
+    out.append(b.await())
+    out
+  }
+}
+
+suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
     numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
   var shards = Buf<Bytes>()
   if (numShards == 0u64) { ok = false; return shards }
@@ -462,74 +546,29 @@ partial fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
       }
     }
   }
+  val plan = CguPlan(u, shardOf, sysExports, sysExportIdx, crypto, mainIdx)
+  val all = cguWorkers(m, hasSys, system, rt, plan, 0u64, numShards, capacity)
   var allOk = true
-  for (k in 0u64 until numShards) {
-    var s = lprinter(m, capacity, hasSys, rt, crypto)
-    if (k == 0u64) {
-      if (hasSys) {
-        if (crypto) { s.cguProbe() }
-        if (!s.arm) {
-          s.line(b"@clv.writable = internal global i8 1")
-          s.line(b"@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\"")
-        }
-        for (j in 0u64 until rt.globals.len) {
-          if (!lvalid(rt.globals[j].name)) { s.fail() }
-          s.line(ll5(b"@", rt.globals[j].name, b" = internal global [", lnum(rt.globals[j].size), b" x i8] zeroinitializer, align 64"))
-        }
-        if (rt.single) { s.line(b"@clv.local = hidden global ptr null, align 8") }
-        else if (s.darwin) { s.line(b"@clv.local = hidden thread_local global ptr null, align 8") }
-        val su = s.unit(system, true)
-        for (j in 0u64 until system.funcs.len) {
-          if (s.reg[3] != 0u64) { break }
-          s.cguFunction(system, su, j, system.funcs[j])
-        }
-        s.entry(rt, m.funcs[mainIdx].results)
-        if (shardOf[mainIdx] != 0u64) {
-          s.cguDeclareFunc(m, u, mainIdx)
-        }
-      }
-      s.cguEmitDatas(m, u.tag)
-    }
-    var seenFunc = Bytes.zeros(m.funcs.len)
-    var seenData = Bytes.zeros(m.datas.len)
-    var needsLocal = false
-    var needsCrypto = false
-    for (j in 0u64 until m.funcs.len) {
-      if (s.reg[3] != 0u64) { break }
-      if (shardOf[j] == k) {
-        if (hasSys && k > 0u64) {
-          if (s.darwin && u.graph.recursive[j] != 0u8 && !feq(m.funcs[j].name, b"clv$sched$run")) { needsLocal = true }
-          if (crypto && lhardware(m.funcs[j].hw.text)) { needsCrypto = true }
-        }
-        s.cguScanBody(m, u, shardOf, k, seenFunc, seenData, hasSys, system, sysExports, sysExportIdx, m.funcs[j].body)
-        s.cguScanRuntimeHooks(m, u, shardOf, k, seenFunc, m.funcs[j])
-        s.cguFunction(m, u, j, m.funcs[j])
-      }
-    }
-    if (needsLocal) {
-      if (rt.single) { s.declare(b"@clv.local = external hidden global ptr, align 8") }
-      else { s.declare(b"@clv.local = external hidden thread_local global ptr, align 8") }
-    }
-    if (needsCrypto) {
-      if (s.darwin) { s.declare(b"@clv.crypto = external hidden constant i1") }
-      else { s.declare(b"@clv.crypto = external hidden global i1") }
-    }
-    var shardOk = true
-    val text = s.finish(shardOk)
-    if (!shardOk) { allOk = false }
-    shards.push(text)
+  var at = 0u64
+  while (at + 9u64 <= all.len) {
+    if (all[at] == 0u8) { allOk = false }
+    var n = 0u64
+    for (j in 0u64 until 8u64) { n = n | all[at + 1u64 + j].toU64() << (8u64 * j) }
+    at = at + 9u64
+    shards.push(all.sub(at, n).toBuf())
+    at = at + n
   }
   ok = allOk
   shards
 }
 
-partial fun emitLLVMShards(m: &FModule, numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
+suspend fun emitLLVMShards(m: &FModule, numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
   val emptySys = FModule(Bytes(), Buf<Bytes>(), Buf<FImport>(), Buf<FData>(), Buf<FSite>(), FLimits(0u64, 0u64, 0u64), Buf<Bytes>(), Buf<FFunc>(), Buf<Buf<FI>>())
   val rt = LRuntime(false, 0u8, Buf<LGlobal>(), Buf<Bytes>())
   cguEmitAll(m, false, emptySys, rt, numShards, capacity, ok)
 }
 
-partial fun emitExecutableShards(m: &FModule, system: &FModule, rt: &LRuntime,
+suspend fun emitExecutableShards(m: &FModule, system: &FModule, rt: &LRuntime,
     numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
   cguEmitAll(m, true, system, rt, numShards, capacity, ok)
 }

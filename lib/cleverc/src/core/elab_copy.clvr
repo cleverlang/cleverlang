@@ -85,6 +85,17 @@ partial fun ElabContext.elabCopy(&mut this,h: &ResolveHooks,p: Pos,recv: U64,arg
   val tmp = if (heap && this.a.exprs[r].share() is Expr.Var) r else this.fieldTemp(lets,p,r,t,false)
   val given = this.copyGiven(h,order,args,dd.fields,lets,isStrictlyIncreasing(order))?
   val base = this.a.exprs[tmp].share()
+  // The record is copied before the arguments run (SPEC-v3 §2.3): when one of them writes a
+  // record read in place, the kept fields are read into temporaries first.
+  var writes = false
+  if (base is Expr.Var) {
+    for (k in 0u64 until given.len) {
+      val e = given[k]
+      if (e != null) { writes = writes || this.a.ownershipWritesE(base.name,e) }
+    }
+    writes = writes || this.a.ownershipWritesStmts(base.name,lets)
+  }
+  var kept = Buf<U64>()
   var fs = Buf<U64>()
   for (k in 0u64 until dd.fields.len) {
     val f = dd.fields[k].share()
@@ -94,15 +105,20 @@ partial fun ElabContext.elabCopy(&mut this,h: &ResolveHooks,p: Pos,recv: U64,arg
       if (base is Expr.Var) {
         val bp = this.a.addPlace(Place.Var(base.ty,base.name.share(),base.mode))
         val q = this.a.addPlace(Place.Field(f.ty,bp,rn.share(),f.name.share(),k))
-        fs.push(this.a.bufShare(p,q))
+        val shared = this.a.bufShare(p,q)
+        fs.push(if (writes) this.fieldTemp(kept,p,shared,f.ty,false) else shared)
       } else { return Err(p.errorAt(b"internal error: copy without a base place")) }
     } else if (this.heapRecE(h,f.ty)?) {
       return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: `copy` that keeps the field `",f.name,b"` of type "),this.a.types.render(f.ty),b", a record holding heap values (give it a new value)")))
-    } else { fs.push(this.a.addExpr(Expr.Field(f.ty,tmp,rn.share(),f.name.share(),k))) }
+    } else {
+      val read = this.a.addExpr(Expr.Field(f.ty,tmp,rn.share(),f.name.share(),k))
+      fs.push(if (writes) this.fieldTemp(kept,p,read,f.ty,false) else read)
+    }
   }
+  kept.append(lets)
   val i = this.s.findDecl(rn)
   if (i == null) { return Err(p.errorAt(coreEnclose(b"internal error: no declaration of `",rn,b"`"))) }
   if (this.s.decls[i].kind != DeclKind.Data) { return Err(p.errorAt(coreEnclose(b"internal error: no declaration of `",rn,b"`"))) }
   val result = if (this.s.valueReq(i)) this.mkValueNew(h,p,rn,fs)? else this.a.addExpr(Expr.Record(t,rn,fs))
-  Ok(this.a.addExpr(Expr.Block(t,lets,result)))
+  Ok(this.a.addExpr(Expr.Block(t,kept,result)))
 }

@@ -63,6 +63,19 @@ partial fun ElabContext.elabBufRead(&mut this,h: &ResolveHooks,p: Pos,recv: U64,
     if (thisTy != null || this.sx.needsContext(recv)) { return Ok(null) }
     return this.bufReadTemp(h,p,recv,m,args,exp)
   }
+  if (!coreEq(m,b"compareTo")) {
+    // `compareTo` binds the indices of both operands itself.
+    var later = Buf<U64>()
+    for (i in 0u64 until args.len) { later.push(args[i].value) }
+    var ixs = Buf<U64>()
+    val fixed = this.sx.hoistIndices(recv,later,ixs)
+    if (ixs.len != 0u64) {
+      val call = this.sx.member(p,fixed,coreCat(m,b"$"),Some(args.share()))
+      ixs.push(this.sx.addStmt(SyntaxStmt.Expr(p,call)))
+      val e = this.sx.addExpr(SyntaxExpr.Block(p,ixs))
+      return Ok(Some(this.elabExpr(h,e,exp)?))
+    }
+  }
   if (coreEq(m,b"isUtf8")) {
     if (args.len != 0u64) { return Err(p.errorAt(b"`isUtf8` takes no arguments")) }
     val call = this.sx.valueCall(p,b"strIsUtf8",coreOne(recv))
@@ -77,6 +90,7 @@ partial fun ElabContext.elabBufRead(&mut this,h: &ResolveHooks,p: Pos,recv: U64,
   var rt = et
   val body = if (coreEq(m,b"get")) {
     val ok = methodArity(p,m,args.len,1u64,b"b.get(i)")?
+    if (this.holdsShared(et,false,Buf<U64>())) { return Err(lockedCopyError(p,b"an element of the buffer with `get(i)`")) }
     val i = this.sx.ident(p,b"get$i")
     val idx = this.sx.addExpr(SyntaxExpr.Index(p,recv,i))
     val elt = this.elemReadSyntax(h,p,et,idx)?
@@ -121,7 +135,8 @@ partial fun ElabContext.elabBufRead(&mut this,h: &ResolveHooks,p: Pos,recv: U64,
     val ok = this.expect(p,exp,i)?
     val byte = this.a.types.intern(tyU8())
     val cmp = this.bufCompareSyntax(h,p,null,recv,args[0].value,et == byte)?
-    return Ok(Some(this.elabExpr(h,cmp,Some(i))?))
+    val r = this.elabExpr(h,cmp,Some(i))?
+    return Ok(Some(this.leftUnchanged(h,p,b"compareTo",recv,args[0].value,r)?))
   } else {
     if (int == null) { return Ok(null) }
     val ok = methodArity(p,m,args.len,1u64,coreEnclose(b"b.",m,b"(off)"))?

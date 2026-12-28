@@ -8,7 +8,9 @@ data MvCtx(
   val env: Buf<Bool>,
   val caps: Bool,
   val inst: Bool,
-  val whereText: String
+  val whereText: String,
+  // by type: does a value hold a locked object, which is never copied?
+  val noCopy: Buf<Bool> = Buf<Bool>()
 )
 data MvPath(val live: Bool, val moved: Buf<MdName>)
 data MvState(val paths: Buf<MvPath>, val errors: Buf<String>)
@@ -18,6 +20,85 @@ partial fun mpHeapEnv(p: &MpProgram): Buf<Bool> {
   out.push(false)
   for (i in 0u64 until p.ir.tys.len) { out.push(mpProp(ir, p.datas, i + 1, false, false)) }
   out
+}
+partial fun mvHoldsLocked(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, seen: &Buf<U64>): Bool {
+  for (i in 0u64 until seen.len) { if (seen[i] == id) { return false } }
+  var path = seen.share()
+  path.push(id)
+  val t = ir.ty(id)
+  if (t.kind == "record") {
+    if (mpStarts(t.name, "Locked\$")) { return true }
+    val j = mpDataIdx(ds, t.name)
+    return j != 0 && mvDefLocked(ir, ds, ds[j - 1], path)
+  }
+  if (t.kind == "adt") {
+    val d = mpEnum(ir, ds, t) ?: return false
+    return mvDefLocked(ir, ds, d, path)
+  }
+  if (t.kind == "buf" || t.kind == "tuple" || (t.kind == "array" && t.n != 0)) {
+    for (i in 0u64 until t.args.len) { if (mvHoldsLocked(ir, ds, t.args[i], path)) { return true } }
+  }
+  false
+}
+partial fun mvDefLocked(ir: &mut MpIR, ds: &Buf<MpData>, d: &MpData, seen: &Buf<U64>): Bool {
+  for (i in 0u64 until d.fields.len) { if (mvHoldsLocked(ir, ds, d.fields[i].ty, seen)) { return true } }
+  for (j in 0u64 until d.variants.len) {
+    val fs = d.variants[j].fields.share()
+    for (i in 0u64 until fs.len) { if (mvHoldsLocked(ir, ds, fs[i].ty, seen)) { return true } }
+  }
+  false
+}
+// What moves when it is read: heap values, and whatever holds a locked object.
+partial fun mvMoveEnv(p: &MpProgram, heap: &Buf<Bool>): Buf<Bool> {
+  var locked = false
+  for (i in 0u64 until p.datas.len) { if (mpStarts(p.datas[i].name, "Locked\$")) { locked = true; break } }
+  var out = heap.share()
+  if (!locked) { return out }
+  var ir = p.ir.share()
+  for (i in 1u64 until heap.len) {
+    if (!heap[i]) { out[i] = mvHoldsLocked(ir, p.datas, i, Buf<U64>()) }
+  }
+  out
+}
+partial fun mvNoCopy(p: &MpProgram): Buf<Bool> {
+  var out = Buf<Bool>()
+  for (i in 0u64 until p.datas.len) { if (mpStarts(p.datas[i].name, "Locked\$")) { out.push(false); break } }
+  if (out.len == 0) { return out }
+  var ir = p.ir.share()
+  val n = ir.tys.len
+  for (i in 0u64 until n) {
+    val t = ir.tys[i].share()
+    val id = if (t.kind == "slice") t.args[0] else i + 1
+    out.push(mvHoldsLocked(ir, p.datas, id, Buf<U64>()))
+  }
+  out
+}
+// The error for a copy of a value of type `t` that holds a locked object.
+partial fun mvLockedCopy(c: &MvCtx, s: &mut MvState, p: MpPos, what: &String, t: U64) {
+  if (t < c.noCopy.len) {
+    if (c.noCopy[t]) { mvErr(
+      c,
+      s,
+      p,
+      "cannot copy ${what}: it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"
+    ) }
+  }
+}
+partial fun mvLockedOp(c: &MvCtx, s: &mut MvState, p: MpPos, op: &String, x: &MpNode, count: U64) {
+  if (c.noCopy.len == 0 || x.kids.len == 0) { return }
+  val at = if (op == "bufAppend") 1u64 else 0u64
+  if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
+    if (at >= count) { return }
+    val r = mpDisplay(mpRoot(c.ir, x.kids[at]))
+    val what = if (op == "bufShare") "`${r}` or a part of it with `share()`"
+      else if (op == "bufAppend") "the elements of `${r}` with `append`"
+      else "the elements of `${r}` with `toBuf()`"
+    mvLockedCopy(c, s, p, what, c.ir.node(x.kids[at]).ty)
+  }
+  if (op == "bufResize" || op == "bufResizeUninit") {
+    val fill = x.kids[x.kids.len - 1]
+    mvLockedCopy(c, s, p, "the fill value of `resize` into each new element", c.ir.node(fill).ty)
+  }
 }
 partial fun mpPick(q: MpPos, p: MpPos): MpPos = if (q.line == 0) p else q
 partial fun mpPlace(f: &MpForm): Bool =
@@ -51,13 +132,18 @@ partial fun mvErr(c: &MvCtx, s: &mut MvState, p: MpPos, msg: &String) {
     s.errors.push(mpError(p, if (c.whereText == "") msg.share() else "${msg} (in ${c.whereText})"))
   }
 }
+// Is `m` a field of `n` ("n.f")?
+partial fun mvFieldOf(m: &String, n: &String): Bool {
+  val b = m.utf8
+  b.len > n.len && b[n.len] == 46 && mpStarts(m, n)
+}
 partial fun mvAccess(c: &MvCtx, s: &mut MvState, p: MpPos, n: &String, field: &String, move: Bool) {
+  if (!s.paths[0].live || (!move && s.paths[0].moved.len == 0)) { return }
   val path = s.paths[0].share()
-  if (!path.live) { return }
   val key = if (field == "") n.share() else "${n}.${field}"
   for (i in 0u64 until path.moved.len) {
     val m = path.moved[i].name.share()
-    if (m == n || (if (field == "") mpStarts(m, "${n}.") else m == key)) {
+    if (m == n || (if (field == "") mvFieldOf(m, n) else m == key)) {
       val q = path.moved[i].pos
       val x = mpDisplay(n)
       if (c.caps) {
@@ -87,7 +173,7 @@ partial fun mvReinit(s: &mut MvState, n: &String) {
   var xs = Buf<MdName>()
   for (i in 0u64 until path.moved.len) {
     val m = path.moved[i].share()
-    if (m.name != n && !mpStarts(m.name, "${n}.")) { xs.push(m) }
+    if (m.name != n && !mvFieldOf(m.name, n)) { xs.push(m) }
   }
   s.paths[0] = MvPath(true, xs)
 }
@@ -103,10 +189,43 @@ partial fun mvMoves(c: &MvCtx, r: &String, id: U64, byVal: Bool, recv: Bool): Bo
       ) == r) { return true } }
     }
   }
+  if (f is MpForm.VariantField && !byVal && !recv && c.env[x.ty]) {
+    // a heap payload taken out of a variable (`x!!`, `x ?: y`) moves the variable
+    val a = c.ir.node(x.kids[0]).form.share()
+    if (a is MpForm.Var) { if (a.mode == "own" && a.name == r) { return true } }
+  }
   val field = f is MpForm.Field || f is MpForm.VariantField
   for (i in 0u64 until x.kids.len) {
     val receiver = i == 0 && (f is MpForm.Cases || (field && (recv || !byVal || !c.env[x.ty])))
     if (mvMoves(c, r, x.kids[i], byVal, receiver)) { return true }
+  }
+  false
+}
+// The field of the root variable a place goes through first (`fs` in `io.fs`), or "".
+partial fun mvRootField(c: &MvCtx, id: U64): String {
+  val x = c.ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.PVar || f is MpForm.PConst || x.kids.len == 0) { return "" }
+  if (f is MpForm.PField) {
+    val b = c.ir.nodes[x.kids[0] - 1].form.share()
+    if (b is MpForm.PVar) { return f.name.share() }
+  }
+  mvRootField(c, x.kids[0])
+}
+// Capabilities only: does evaluating `id` move a field of `r` that the borrowed place overlaps?
+partial fun mvMovesField(c: &MvCtx, r: &String, place: U64, id: U64): Bool {
+  val g = mvRootField(c, place)
+  var ids = Buf<U64>()
+  mpWalk(c.ir, id, ids)
+  for (i in 0u64 until ids.len) {
+    val x = c.ir.node(ids[i])
+    val f = x.form.share()
+    if (f is MpForm.Field) {
+      if (c.env[x.ty] && (g == "" || g == f.name)) {
+        val a = c.ir.node(x.kids[0]).form.share()
+        if (a is MpForm.Var) { if (a.mode == "own" && a.name == r) { return true } }
+      }
+    }
   }
   false
 }
@@ -213,12 +332,25 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       return
     }
   }
+  // Capabilities: destructuring moves the capability fields out one by one, and the others stay.
+  if (c.caps && ((recv && f is MpForm.Field) || f is MpForm.PField)) {
+    val a = c.ir.nodes[ks[0] - 1].form.share()
+    val n = if (f is MpForm.Field) f.name.share() else if (f is MpForm.PField) f.name.share() else ""
+    if (a is MpForm.Var) { mvAccess(c, s, p, a.name, n, false)
+      return }
+    if (a is MpForm.PVar) { mvAccess(c, s, p, a.name, n, false)
+      return }
+  }
   if (recv && (f is MpForm.Field || f is MpForm.VariantField)) {
     mvCheck(c, s, p, ks[0], true)
     return
   }
   when (f) {
     is MpForm.Var -> {
+      if (!recv && f.mode != "own") {
+        val n = mpDisplay(f.name)
+        mvLockedCopy(c, s, p, "`${n}`", x.ty)
+      }
       if (c.env[x.ty] && (recv || f.mode == "own")) { mvAccess(c, s, p, f.name, "", !recv) }
       return
     }
@@ -276,8 +408,24 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       } else { mvCheck(c, s, p, ks[0], true) }
       return
     }
+    is MpForm.ArrayRepeat -> {
+      if (f.count > 1) { mvLockedCopy(c, s, p, "the value of `[x; N]` into each element", c.ir.node(ks[0]).ty) }
+    }
+    is MpForm.Record -> {
+      // `A(..).share()` makes the lock word (0); one read from another object is a copy of it
+      if (mpStarts(f.name, "Locked\$") && ks.len != 0) {
+        val a = c.ir.node(ks[0]).form.share()
+        if (a is MpForm.Var || a is MpForm.Field || a is MpForm.VariantField || a is MpForm.Index || a is MpForm.OfPlace) {
+          mvLockedCopy(c, s, p, "a locked object", x.ty)
+        }
+      }
+    }
     is MpForm.Index -> { if (c.env[x.ty]) { mvArrayErr(c, s, q, x.ty) } }
     MpForm.OfPlace -> {
+      if (c.noCopy.len != 0 && !(c.env[x.ty] && !(c.inst && mvBufRead(c, ks[0], false)))) {
+        val r = mpDisplay(mpRoot(c.ir, ks[0]))
+        mvLockedCopy(c, s, p, "an element of `${r}`", x.ty)
+      }
       if (c.env[x.ty] && !c.caps && !(c.inst && mvBufRead(c, ks[0], false))) {
         val pl = c.ir.node(ks[0])
         if (pl.form is MpForm.PIndex) {
@@ -302,6 +450,18 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
           val r = mvRoot(c, a.kids[0])
           if (r != "") {
             for (j in 0u64 until ks.len) {
+              if (i != j && c.caps && (mvMoves(c, r, ks[j], false, false) || mvMovesField(c, r, a.kids[0], ks[j]))) {
+                val g = mvRootField(c, a.kids[0])
+                val n = mpDisplay(r)
+                val what = if (g == "") n else "${n}.${g}"
+                mvErr(
+                  c,
+                  s,
+                  q,
+                  "`${what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
+                )
+                return
+              }
               if (i != j && mvMoves(c, r, ks[j], false, false)) {
                 val n = mpDisplay(r)
                 mvErr(
@@ -336,6 +496,7 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
           }
         }
       }
+      mvLockedOp(c, s, q, f.op.kind, x, count)
       if (mpIsBuf(f.op.kind)) {
         for (i in count until ks.len) { mvCheck(c, s, q, ks[i], false) }
         for (i in 0u64 until count) { mvCheck(c, s, q, ks[i], false) }
@@ -343,7 +504,12 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       }
     }
     is MpForm.Let -> {
-      mvCheck(c, s, q, ks[0], false)
+      if (c.noCopy.len != 0 && mpStarts(f.name, "pop\$x")) {
+        // `pop()` reads the last element and then drops its slot: a move
+        var e = c.share()
+        e.noCopy = Buf<Bool>()
+        mvCheck(e, s, q, ks[0], false)
+      } else { mvCheck(c, s, q, ks[0], false) }
       mvReinit(s, f.name)
       return
     }

@@ -11,13 +11,15 @@ partial fun ElabContext.heapFields(&mut this,h: &ResolveHooks,fs: &Buf<FieldDef>
 partial fun ElabContext.heapRecE(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
   val t = this.a.types.ts[id].share()
   if (t is Ty.Record) {
+    // A locked object moves whatever its state holds: a copy would be a second object.
+    if (corePrefix(t.name,b"Locked$")) { return Ok(true) }
     if (coreContains(this.s.dataBusy,t.name)) { return Ok(false) }
     if (this.isDecl(t.name,DeclKind.Data)) {
       val d = this.getData(h,Pos(0u64,0u64),t.name)?
       return this.heapFields(h,d.fields,false)
     }
-    if (corePrefix(t.name,b"Atomic$") || corePrefix(t.name,b"Locked$")) {
-      val i = findRecord(this.s.datas,t.name)
+    if (corePrefix(t.name,b"Atomic$")) {
+      val i = this.s.recordAt(t.name)
       if (i != null) {
         val fs = this.s.datas[i].fields.share()
         return this.heapFields(h,fs,false)
@@ -127,11 +129,50 @@ partial fun ElabContext.heapEnumE(&mut this,h: &ResolveHooks,id: U64): Result<Bo
   }
   Ok(false)
 }
+// Does a value of this type hold a locked object or, with `atomics`, an atomic, directly or in
+// a record, an enum, an array or a buffer?
+partial fun ElabContext.holdsShared(&mut this,id: U64,atomics: Bool,seen: &Buf<U64>): Bool {
+  for (i in 0u64 until seen.len) { if (seen[i] == id) { return false } }
+  var path = seen.share()
+  path.push(id)
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Record) {
+    if (corePrefix(t.name,b"Locked$")) { return true }
+    if (corePrefix(t.name,b"Atomic$")) { return atomics }
+    val i = this.s.recordAt(t.name)
+    if (i != null) { val d = this.s.datas[i].share()
+      return this.defHoldsShared(d,atomics,path) }
+  }
+  if (t is Ty.Adt) {
+    val env = this.s.datas.share()
+    val d = this.a.types.genericRecord(env,id)
+    if (d != null) { return this.defHoldsShared(d,atomics,path) }
+    val e = this.a.types.enumDef(env,id)
+    if (e != null) { return this.defHoldsShared(e,atomics,path) }
+  }
+  if (t is Ty.Array) { return this.holdsShared(t.elem,atomics,path) }
+  if (t is Ty.Buf) { return this.holdsShared(t.elem,atomics,path) }
+  if (t is Ty.Tuple) {
+    for (i in 0u64 until t.elems.len) { if (this.holdsShared(t.elems[i],atomics,path)) { return true } }
+  }
+  false
+}
+partial fun ElabContext.defHoldsShared(&mut this,d: &DataDef,atomics: Bool,seen: &Buf<U64>): Bool {
+  for (i in 0u64 until d.fields.len) { if (this.holdsShared(d.fields[i].ty,atomics,seen)) { return true } }
+  for (j in 0u64 until d.variants.len) {
+    for (i in 0u64 until d.variants[j].fields.len) {
+      if (this.holdsShared(d.variants[j].fields[i].ty,atomics,seen)) { return true }
+    }
+  }
+  false
+}
+fun lockedCopyError(p: Pos,what: &Bytes): Bytes =
+  p.errorAt(coreEnclose(b"cannot copy ",what,b": it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"))
 partial fun ElabContext.lockedIn(&this,id: U64): Bool {
   val t = this.a.types.ts[id].share()
   if (t is Ty.Record) {
     if (corePrefix(t.name,b"Locked$") || corePrefix(t.name,b"Atomic$")) { return true }
-    val i = findRecord(this.s.datas,t.name)
+    val i = this.s.recordAt(t.name)
     if (i == null) { return false }
     if (this.s.datas[i].isEnum) { return false }
     for (j in 0u64 until this.s.datas[i].fields.len) {

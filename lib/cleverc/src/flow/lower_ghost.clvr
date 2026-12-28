@@ -81,8 +81,9 @@ partial fun MfLower.assumeInvariant(&mut this,c: &MfEnv,pos: MfPosCore) {
     }
   }
 }
-partial fun MfLower.probeMeasure(&mut this,c: &MfEnv,cond: U64,id: U64,cur: FOp,mw: U64) {
-  if (!c.opts.assumes || !c.core.probeable(cond) || !c.core.probeable(id)) { return }
+partial fun MfLower.probeMeasure(&mut this,c: &MfEnv,cond: U64,ms: &Buf<U64>,cur: &Buf<FOp>,ws: &Buf<U64>) {
+  if (!c.opts.assumes || !c.core.probeable(cond)) { return }
+  for (j in 0u64 until ms.len) { if (!c.core.probeable(ms[j])) { return } }
   val lab = this.label(b"ghost$measure")
   val saved = this.begin()
   this.st.ghost = true
@@ -90,9 +91,10 @@ partial fun MfLower.probeMeasure(&mut this,c: &MfEnv,cond: U64,id: U64,cur: FOp,
   val stop = this.fresh(mfBv(1),b"stop",false)
   this.emit(FI.Not(stop,1,cv))
   this.emit(FI.BrIf(lloc(stop),lab.share()))
-  val v = this.value(c,id)
+  var next = Buf<FOp>()
+  for (j in 0u64 until ms.len) { next.push(this.value(c,ms[j])) }
   this.st.ghost = false
-  val dec = this.bin(15,mw,v,cur,b"dec")
+  val dec = this.lexLess(next,cur,ws)
   this.emit(FI.Assume(dec,b"measure probe"))
   val code = this.collect(saved,false)
   this.emit(FI.Block(lab,code))
@@ -133,15 +135,27 @@ partial fun MfLower.assumeEntry(&mut this,c: &MfEnv,f: &MfFunc) {
         val slot = this.st.vars.values[d-1].share()
         if (nf.params.len == 1 && nf.requires.len != 0 && slot is MfBinding.Mem) {
           val fp = nf.params[0].share()
-          val v = this.loadTy(c.core.types[fp.ty],mfAddr(slot.ptr,c.layout[q.ty].offsets[0]))
-          if (v.w != 255) {
+          val ft = c.core.types[fp.ty].share()
+          val at = mfAddr(slot.ptr,c.layout[q.ty].offsets[0])
+          // an aggregate or a heap value is not loaded: the `requires` reads it in place
+          val inPlace = mfIsAgg(ft) || mfIsHeap(ft)
+          val v = if (inPlace) mfAbsent() else this.loadTy(ft,at)
+          if (inPlace || v.w != 255) {
             val old = this.st.vars.share()
             val fields = this.st.vcFields.share()
-            this.bindVar(fp.name,MfBinding.Val(v))
+            if (inPlace) {
+              val p = this.materialize(at)
+              this.bindVar(fp.name,MfBinding.Mem(p))
+            } else { this.bindVar(fp.name,MfBinding.Val(v)) }
+            // the clause names the constructor's parameter: what is known of the length of a
+            // `Buf` of `f` with that name does not apply
+            val lengths = this.stableLens.share()
+            this.stableLens = mfFields()
             this.ghostRequires(c,nf,ll3(b"ghost invariant ",ty.name,b": "))
+            this.stableLens = lengths
             this.st.vars = old
             this.st.vcFields = fields
-            this.st.vcFields.put(q.name,v)
+            if (!inPlace) { this.st.vcFields.put(q.name,v) }
           }
         }
       }

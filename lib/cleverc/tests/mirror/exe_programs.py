@@ -13,8 +13,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
 LINUX = {"linux-arm64": "linux/arm64", "linux-x86_64": "linux/amd64"}
-# the mirror's capability check does not know that the members of a destructured Io stay usable
-KNOWN = dict.fromkeys(("cap_siblings", "cap_tuple"), "a capability is affine")
+# tests/io programs the front end rejects, with a part of its message
+KNOWN = {}
 STREAMS = """fun main(io: Io) {
   val (out, err, inp, fs, clock, rng, net, args) = io
   var b = Bytes.zeros(21)

@@ -172,6 +172,16 @@ partial fun MfCore.exprText(&this,d: U64,id: U64): Bytes {
   if (e is MfExpr.Unreachable) { return b"unreachable" }
   b".."
 }
+// A measured loop has one expression, or a tuple of expressions in evaluation order.
+fun MfCore.measureParts(&this,m: MfOption): Buf<U64> {
+  var out = Buf<U64>()
+  if (m.present) {
+    val e = this.exprs[m.id].share()
+    if (e is MfExpr.Tuple) { return e.elems.share() }
+    out.push(m.id)
+  }
+  out
+}
 partial fun MfCore.stmtText(&this,s: &MfStmt): MfText {
   when (s) {
     is MfStmt.Let -> { return MfText(s.pos,ll4(if (s.mutable) b"var " else b"val ",s.name,b" = ",this.exprText(3,s.init))) }
@@ -180,7 +190,16 @@ partial fun MfCore.stmtText(&this,s: &MfStmt): MfText {
     is MfStmt.Expr -> { return MfText(s.pos,this.exprText(3,s.e)) }
     is MfStmt.ForRange -> { return MfText(s.pos,ll7(b"for (",s.variable,b" in ",this.exprText(3,s.lo),b" until ",this.exprText(3,s.hi),b")")) }
     is MfStmt.While -> {
-      val suffix = if (s.measure.present) ll3(b" decreases (",this.exprText(3,s.measure.id),b")") else Bytes()
+      var suffix = Bytes()
+      if (s.measure.present) {
+        val ms = this.measureParts(s.measure)
+        suffix.append(b" decreases (")
+        for (j in 0u64 until ms.len) {
+          if (j != 0) { suffix.append(b", ") }
+          suffix.append(this.exprText(3,ms[j]))
+        }
+        suffix.append(b")")
+      }
       return MfText(s.pos,ll4(b"while (",this.exprText(3,s.cond),b")",suffix))
     }
     is MfStmt.LetTuple -> { return MfText(s.pos,Bytes()) }

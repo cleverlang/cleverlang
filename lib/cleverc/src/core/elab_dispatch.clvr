@@ -55,7 +55,10 @@ partial fun ElabContext.optionExpr(&mut this,h: &ResolveHooks,id: U64,exp: U64?)
     val inner = this.a.types.ts[exp].optionArg()
     if (inner != null) {
       val saved = this.mark()
+      val quiet = this.s.quiet
+      this.s.quiet = true
       val r = this.elabExprScoped(h,id,Some(exp))
+      this.s.quiet = quiet
       if (r is Err) {
         this.rollback(saved)
         val v = this.elabExprScoped(h,id,Some(inner))
@@ -63,7 +66,10 @@ partial fun ElabContext.optionExpr(&mut this,h: &ResolveHooks,id: U64,exp: U64?)
           if (this.a.divE(v.value)) { return Ok(this.a.retype(v.value,exp)) }
           return Ok(this.a.addExpr(Expr.Construct(exp,1u64,coreOne(v.value))))
         }
-        return Err(r.error.share())
+        if (quiet || this.s.peeking) { return Err(r.error.share()) }
+        // the message is needed: once more, with its suggestions
+        this.rollback(saved)
+        return this.elabExprScoped(h,id,Some(exp))
       }
       return r
     }
@@ -146,6 +152,9 @@ partial fun ElabContext.elabExprCore(&mut this,h: &ResolveHooks,id: U64,exp: U64
   val e = this.sx.exprs[id].share()
   when (e) {
     is SyntaxExpr.IntLit -> {
+      if (e.suffix == null && exp != null) {
+        if (this.a.types.ts[exp].share() is Ty.Float) { return this.intLitAsFloat(e.pos,exp,false,e.value) }
+      }
       var st = this.s.share()
       val r = st.elabIntLit(this.a,e.pos,e.value,e.suffix,exp)?
       this.s = st
@@ -164,7 +173,15 @@ partial fun ElabContext.elabExprCore(&mut this,h: &ResolveHooks,id: U64,exp: U64
     }
     is SyntaxExpr.TyCall -> this.elabTyCall(h,id,e.pos,e.callee,e.tyArgs,e.args,exp)
     is SyntaxExpr.Call -> this.elabCall(h,id,e.pos,e.callee,e.args,exp)
-    is SyntaxExpr.Ident -> this.elabIdent(h,e.pos,e.name,exp)
+    is SyntaxExpr.Ident -> {
+      // `continue` parses as a name; a loop gives it its meaning unless a local has it
+      if (coreEq(e.name,b"continue") && this.s.f.lookupLocal(e.name) == null) {
+        val s = this.sx.addStmt(SyntaxStmt.Brk(e.pos.asContinue()))
+        val b = this.sx.addExpr(SyntaxExpr.Block(e.pos,coreOne(s)))
+        return this.elabExprCore(h,b,exp)
+      }
+      this.elabIdent(h,e.pos,e.name,exp)
+    }
     is SyntaxExpr.Unary -> {
       val r = this.elabUnary(h,e.pos,e.op,e.arg,exp)?
       Ok(this.foldTarget(id,r))

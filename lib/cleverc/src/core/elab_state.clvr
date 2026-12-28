@@ -96,7 +96,8 @@ data FState(val scopes: Buf<Buf<NamedLocal>>,
   val fnParams: Buf<NamedFnBind>,
   val inLambda: Bool,
   val poisoned: Buf<Bytes>,
-  val roLocals: Buf<NamedConst>)
+  val roLocals: Buf<NamedConst>,
+  val inferTermination: Bool = false)
 
 data FunSig(val params: Buf<Param>, val ret: U64, val tparams: Buf<Bytes>, val retLabels: U64)
 
@@ -106,10 +107,11 @@ data FnType(val name: Bytes, val params: Buf<ModeTy>, val ret: U64)
 data St(val fieldRecv: Bool,
   val consensus: Bool,
   val peeking: Bool,
+  val quiet: Bool,
   val decls: Buf<SyntaxDecl>,
   val declIx: Buf<DeclIndex>,
-  val extSfx: Buf<Bytes>,
-  val opSfx: Buf<Bytes>,
+  val extSfx: NameIndex,
+  val opSfx: NameIndex,
   val sfxIx: Bool,
   val consts: Buf<Const>,
   val constIx: Buf<NamedConst>,
@@ -211,23 +213,24 @@ fun declIndex(ds: &Buf<SyntaxDecl>): Buf<DeclIndex> {
   }
   ix
 }
-fun suffixIndex(ds: &Buf<SyntaxDecl>, ext: &mut Buf<Bytes>, ops: &mut Buf<Bytes>) {
+fun suffixIndex(ds: &Buf<SyntaxDecl>, ext: &mut NameIndex, ops: &mut NameIndex) {
   for (i in 0u64 until ds.len) {
     for (j in 0u64 until ds[i].name.len) {
       if (ds[i].name[j] == 36u8) {
         val tail = corePart(ds[i].name,j+1u64,ds[i].name.len)
-        coreAddNew(ext,tail)
-        if (ds[i].kind == DeclKind.Func && ds[i].isOperator) { coreAddNew(ops,tail) }
+        ext.addNew(tail)
+        if (ds[i].kind == DeclKind.Func && ds[i].isOperator) { ops.addNew(tail) }
       }
     }
   }
 }
 fun initSt(ds: Buf<SyntaxDecl>, platform: Platform): St {
-  var ext = Buf<Bytes>()
-  var ops = Buf<Bytes>()
+  var ext = nameIndex()
+  var ops = nameIndex()
   suffixIndex(ds,ext,ops)
   val ix = declIndex(ds)
   St(false,
+    false,
     false,
     false,
     ds,
@@ -274,6 +277,16 @@ fun initSt(ds: Buf<SyntaxDecl>, platform: Platform): St {
     Buf<PosAlias>(),
     Buf<PosAlias>(),
     platform)
+}
+// `datas` only grows, and a rollback takes entries off its end: `dataIx` has the same names in
+// the same order.
+fun St.recordAt(&this,n: &Bytes): U64? {
+  val k = this.t.dataIx.find(n)
+  if (k == 0u64) null else Some(k-1u64)
+}
+fun St.addRecord(&mut this,d: DataDef) {
+  this.t.dataIx.add(d.name.share())
+  this.datas.push(d)
 }
 fun St.findDecl(&this,n: &Bytes): U64? {
   if (this.declIx.len == 0u64) {

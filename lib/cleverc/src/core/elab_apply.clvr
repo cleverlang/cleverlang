@@ -68,14 +68,14 @@ partial fun ElabContext.trackRange(&mut this,n: &Bytes,id: U64) {
     this.s.f.setRange(n,r)
   }
 }
-partial fun ElabContext.overlapCall(&mut this,t: U64,p: Pos,n: &Bytes,args: Buf<CallArg>): U64 {
+partial fun ElabContext.overlapCall(&mut this,t: U64,p: Pos,n: &Bytes,args: Buf<CallArg>): Result<U64,Bytes> {
   var borrows = 0u64
   for (i in 0u64 until args.len) { if (args[i].argPlace() != null) { borrows = borrows+1u64 } }
-  if (borrows < 2u64) { return this.a.addExpr(Expr.Call(t,p,corePart(n,0u64,n.len),args)) }
+  if (borrows < 2u64) { return Ok(this.a.addExpr(Expr.Call(t,p,corePart(n,0u64,n.len),args))) }
   var st = this.s.share()
-  val r = st.withOverlapChecks(this.a,t,p,corePart(n,0u64,n.len),args)
+  val r = st.withOverlapChecks(this.a,t,p,corePart(n,0u64,n.len),args)?
   this.s = st
-  r
+  Ok(r)
 }
 partial fun ElabContext.argumentTemp(&mut this,lets: &mut Buf<U64>,p: Pos,e: U64,t: U64): CallArg {
   val n = this.s.f.freshTemp()
@@ -156,17 +156,15 @@ partial fun ElabContext.completeDefaults(&mut this,h: &ResolveHooks,p: Pos,name:
 }
 partial fun ElabContext.elabWithDefaults(&mut this,h: &ResolveHooks,name: &Bytes,defaults: &Buf<U64?>,sg: &FunSig,order: &Buf<U64>,args: &Buf<SyntaxArg>): Result<CallSetup,Bytes> {
   var lets = Buf<U64>()
-  var given = missingArgs(sg.params.len)
+  var cargs = missingArgs(sg.params.len)
   for (i in 0u64 until order.len) {
     val k = order[i]
     val prm = sg.params[k].share()
-    if (prm.mode == BorrowMode.Own) {
-      val e = this.elabExpr(h,args[i].value,Some(prm.ty))?
-      given[k] = Some(this.argumentTemp(lets,args[i].pos,e,prm.ty))
-    } else {
-      given[k] = Some(this.elabCallArg(h,name,prm,args[i])?)
-    }
+    cargs[k] = Some(if (prm.mode == BorrowMode.Own) CallArg.Val(this.elabExpr(h,args[i].value,Some(prm.ty))?)
+      else this.elabCallArg(h,name,prm,args[i])?)
   }
+  val at = if (args.len == 0u64) Pos(0u64,0u64) else args[0].pos
+  val given = this.settleArgs(at,name,order,args,cargs,lets)?
   this.completeDefaults(h,Pos(0u64,0u64),name,defaults,sg,given,lets,Buf<NamedTy>())
 }
 partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,args: &Buf<SyntaxArg>,
@@ -184,7 +182,7 @@ partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDec
   val order = this.callOrder(p,d,sg.params,args)?
   if (order.len < sg.params.len) {
     val setup = this.elabWithDefaults(h,d.name,d.paramDefaults(),sg,order,args)?
-    val call = this.overlapCall(sg.ret,p,d.name,setup.args.share())
+    val call = this.overlapCall(sg.ret,p,d.name,setup.args.share())?
     val ok = this.expect(p,exp,sg.ret)?
     return Ok(this.a.addExpr(Expr.Block(sg.ret,setup.lets.share(),call)))
   }
@@ -192,7 +190,7 @@ partial fun ElabContext.elabFunCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDec
   if (isStrictlyIncreasing(order)) {
     var cs = Buf<CallArg>()
     for (i in 0u64 until args.len) { cs.push(this.elabCallArg(h,d.name,sg.params[i],args[i])?) }
-    r = this.overlapCall(sg.ret,p,d.name,cs)
+    r = this.overlapCall(sg.ret,p,d.name,cs)?
   } else {
     if (hasBorrow(sg.params)) { return Err(argOrderError(p,d.name)) }
     val setup = this.elabWithDefaults(h,d.name,d.paramDefaults(),sg,order,args)?

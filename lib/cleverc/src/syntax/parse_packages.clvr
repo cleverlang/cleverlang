@@ -72,6 +72,12 @@ partial fun importAlias(ts: &Buf<Token>, j: U64, n: &String, aliases: &mut Buf<S
   Ok(j+2)
 }
 partial fun splitHeader(ts: &Buf<Token>): Result<HeaderSplit,String> {
+  val cut = headerCut(ts)?
+  Ok(HeaderSplit(cut.header.share(),ts.sub(cut.next,ts.len-cut.next).toBuf()))
+}
+// The header and the index of the first token after it.
+data HeaderCut(val header: Header, val next: U64)
+partial fun headerCut(ts: &Buf<Token>): Result<HeaderCut,String> {
   var k = headerSkip(ts,0)
   var h = Header(null,Buf<Import>())
   val first = headerToken(ts,k)
@@ -134,9 +140,7 @@ partial fun splitHeader(ts: &Buf<Token>): Result<HeaderSplit,String> {
     h.imports.push(Import(p,path,names,pub,aliases))
     k = headerSkip(ts,headerEnd(ts,k,"the import")?)
   }
-  var rest = Buf<Token>()
-  for (i in k until ts.len) { rest.push(ts[i].share()) }
-  Ok(HeaderSplit(h,rest))
+  Ok(HeaderCut(h,k))
 }
 fun modifier(t: &Tok): Modifier? {
   if (t.id("private")) { return Modifier.Priv }
@@ -144,15 +148,16 @@ fun modifier(t: &Tok): Modifier? {
   if (t.id("transparent")) { return Modifier.Transparent }
   null
 }
-partial fun stripModifiers(ts: &Buf<Token>): Result<Stripped,String> {
-  var out = Buf<Token>()
+partial fun stripModifiers(ts: &Buf<Token>): Result<Stripped,String> = stripModifiersFrom(ts,0)
+partial fun stripModifiersFrom(ts: &Buf<Token>, start: U64): Result<Stripped,String> {
+  var out = Buf<Token>.withCapacity(ts.len)
   var mods = Buf<LocatedModifier>()
   var depth = 0i64
   var lineStart = true
-  var j = 0u64
+  var j = start
   while (j < ts.len) {
     val t = ts[j].tok.share()
-    val m = modifier(t)
+    val m = if (depth == 0 && lineStart) modifier(t) else null
     if (m != null && depth == 0 && lineStart) {
       val p = ts[j].pos
       var here = Buf<Modifier>()

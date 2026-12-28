@@ -81,6 +81,7 @@ Unqualified line numbers refer to Elab.lean. Ranges overlap where a definition i
 | [elab_calls.clvr](elab_calls.clvr) | 331 | 1622–1752, 2115–2189 | `ok: 942 functions, 81 laws` |
 | [elab_chunks.clvr](elab_chunks.clvr) | 106 | 9672–9766 | `ok: 1336 functions, 81 laws` |
 | [elab_compare.clvr](elab_compare.clvr) | 232 | 3985–4036, 9119–9243 | `ok: 1336 functions, 81 laws` |
+| [elab_complete.clvr](elab_complete.clvr) | 518 | names and defaults that a declaration takes from its traits, records and enums | `exe_cases.py`, `exe_programs.py` |
 | [elab_conc.clvr](elab_conc.clvr) | 160 | 2495–2562, 4330–4381, 4557–4562 | `ok: 1336 functions, 81 laws` |
 | [elab_const.clvr](elab_const.clvr) | 313 | 2820–2984, 10251–10265 + Comptime | `ok: 1343 functions, 81 laws` |
 | [elab_construct.clvr](elab_construct.clvr) | 223 | 6865–7032, 8936–8972 | `ok: 1336 functions, 81 laws` |
@@ -107,8 +108,10 @@ Unqualified line numbers refer to Elab.lean. Ranges overlap where a definition i
 | [elab_map.clvr](elab_map.clvr) | 276 | 7999–8085, 8113–8181 + MapGen | `ok: 1336 functions, 81 laws` |
 | [elab_match.clvr](elab_match.clvr) | 128 | 9244–9331 | `ok: 1336 functions, 81 laws` |
 | [elab_method.clvr](elab_method.clvr) | 191 | 5076–5099, 8487–8512, 8584–8727 | `ok: 1336 functions, 81 laws` |
+| [elab_measure.clvr](elab_measure.clvr) | 519 | `continue`, tuple measures and inferred measures | `exe_cases.py`, `exe_programs.py` |
 | [elab_operator.clvr](elab_operator.clvr) | 206 | 936, 3846–3890, 3906–3925, 5878–5903, 6035–6058, 7461–7473, 7522–7546 | `ok: 1336 functions, 81 laws` |
 | [elab_optional.clvr](elab_optional.clvr) | 163 | 9010–9118 | `ok: 1336 functions, 81 laws` |
+| [elab_order.clvr](elab_order.clvr) | 206 | evaluation order of operands, places and arguments | `exe_cases.py`, `exe_programs.py` |
 | [elab_ownership.clvr](elab_ownership.clvr) | 74 | Ownership 135–181 | `ok: 817 functions, 81 laws` |
 | [elab_parallel.clvr](elab_parallel.clvr) | 118 | 4249–4310, 9656–9671 | `ok: 1336 functions, 81 laws` |
 | [elab_place.clvr](elab_place.clvr) | 140 | 6780–6864 | `ok: 1336 functions, 81 laws` |

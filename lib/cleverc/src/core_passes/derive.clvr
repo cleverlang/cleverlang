@@ -639,6 +639,8 @@ partial fun mdEnc(
   } else { mdNoCodec(g, t.pos, c) }
 }
 
+// How deep a derived decoder of a recursive enum follows its input.
+fun mdMaxDepth(): U64 = 1024
 partial fun mdTag(g: &mut MdGen, ss: &mut Buf<U64>, n: &String) {
   val e138 = g.id("b")
   val e139 = g.id("o")
@@ -720,10 +722,38 @@ partial fun mdDec(
       ss.push(mdExpect(g, 91))
       body.push(mdExpect(g, 44))
     }
-    mdDec(g, ts, d, c, ss, sub, et, first)
+    // An array of no elements has none in the input: it is made without reading one.
+    val zero = "cdc\$z${k}"
+    val none = g.id("cdc\$none")
+    val empty = g.repeatE(none, id)
+    if (t.lenName == "" && t.length == 0) {
+      val ty = g.input(id)
+      ss.push(g.typed(zero, ty, empty))
+      val z = g.id(zero)
+      ss.push(g.variable(dest, z))
+      if (c.json) { ss.push(mdExpect(g, 93)) }
+      return
+    }
+    var some = Buf<U64>()
+    mdDec(g, ts, d, c, some, sub, et, first)
     val e165 = g.id(first)
     val e166 = g.repeatE(e165, id)
-    ss.push(g.variable(dest, e166))
+    if (t.lenName == "") {
+      ss.append(some)
+      ss.push(g.variable(dest, e166))
+    } else {
+      some.push(g.expr(e166))
+      val none0 = g.u64(0)
+      val isZero = g.bin("eq", size, none0)
+      val emptyE = g.expr(empty)
+      val yes = g.block(mpOne(emptyE))
+      val no = g.block(some)
+      val whole = g.cond(isZero, yes, no)
+      val ty = g.input(id)
+      ss.push(g.typed(zero, ty, whole))
+      val z = g.id(zero)
+      ss.push(g.variable(dest, z))
+    }
     mdDec(g, ts, d, c, body, sub + 1, et, e)
     val e167 = g.id(dest)
     val e168 = g.id(i)
@@ -993,14 +1023,14 @@ partial fun mdCodec(
   val off = g.id("off")
   val fuel = g.id("fuel")
   if (c.recFn != "") {
-    var eof = g.errE("Eof")
+    var deep = g.errE("Invalid")
     if (!c.json) {
-      val e270 = g.ret(eof)
-      eof = g.block(mpOne(e270))
+      val e270 = g.ret(deep)
+      deep = g.block(mpOne(e270))
     }
     val e271 = g.u64(0)
     val e272 = g.bin("eq", fuel, e271)
-    val e273 = g.cond(e272, eof, 0)
+    val e273 = g.cond(e272, deep, 0)
     dec.push(g.expr(e273))
   }
   dec.push(g.variable("o", off))
@@ -1167,9 +1197,18 @@ partial fun mdCodec(
     val e317 = g.bin("gt", off, len)
     val e318 = g.cond(e317, eof, 0)
     start.push(g.expr(e318))
+    // The fuel is the bytes left plus one, which valid input never uses up, and at most
+    // `mdMaxDepth`: the stack a decoder uses grows with the nesting, which the input chooses.
     val e319 = g.bin("sub", len, off)
     val e320 = g.u64(1)
-    val count = g.bin("addWrap", e319, e320)
+    val left = g.bin("addWrap", e319, e320)
+    val cap = g.u64(mdMaxDepth())
+    val short = g.bin("lt", e319, cap)
+    val leftE = g.expr(left)
+    val capE = g.expr(cap)
+    val shortB = g.block(mpOne(leftE))
+    val capB = g.block(mpOne(capE))
+    val count = g.cond(short, shortB, capB)
     val call = mdInvoke(g, c, mpThree(b, off, count))
     start.push(g.expr(call))
     dec = start

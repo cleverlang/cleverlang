@@ -30,19 +30,6 @@ SKIP = {
 # The mirror's front end is behind the reference compiler here, whatever the backend: a wrong
 # result, a crash or a rejected program. The files that need the change are named.
 KNOWN = {
-    "core/elab_*: evaluation order": "fix2_default_order fix2_eq_order fix2_recv_once fix3_operand_order heap_copy_arg_writes",
-    "core/elab_*: `is` test of one value, tuple measure, derived codec": "fix2_is_single fix3_tuple_measure "
-        "derive_codec_empty_array fix1_decode_depth",
-    "core/elab_*: integer literal as a float": "fix2_float_literals flt_int_lit",
-    "core/elab_*: method and overload names": "fix1_trait_contract fix1_trait_unqualified value_class_method_ok w3_flow_version",
-    "core/elab_*: time grows with nested calls": "fix2_nested_calls",
-    "core/elab_map, core_passes/instantiate and mapgen: maps": "fix1_map_names fix1_module_names map_field_methods "
-        "map_index_order map_set_fields shared_locked_once",
-    "core_passes/moves_program: heap literal in par": "conc_par_literal",
-    "syntax/parser: tuple of measures": "termination_lex",
-    "flow/linear_*: check of a sign-extended difference dropped": "fix4_linear_sext",
-    "flow/*: the full pipeline of -O3 takes minutes": "fix4_sqrn_fold",
-    "flow/lower_*: aggregate `requires`": "value_class_array_requires value_class_heap_requires",
     "bundle: sandbox annotations": "sandbox_read",
 }
 KNOWN = {case: why for why, cases in KNOWN.items() for case in cases.split()}
@@ -253,6 +240,9 @@ def vectors(case, limit, traps):
 
 
 def program(src, vs):
+    # the generated main uses the types of the prelude; a case may have its own of that name
+    for name in re.findall(r"^data (Io|In|Out|Err|Fs|Clock|Rng|Net|Args)\b", src, re.M):
+        src = re.sub(rf"\b{name}\b", f"ZzCase{name}", src)
     code = src + "\nfun zzBytes(zzo: &mut Out, b: &Bytes) {\n  zzo.print(\"[\")\n"
     code += '  for (j in 0u64 until b.len) { zzo.print("${b[j]} ") }\n  zzo.println("]")\n}\n'
     code += "".join(v.code for v in vs)
@@ -293,7 +283,9 @@ def check(case, o):
             code, _, err = run(["sh", HOST.with_name("link-darwin.sh"), out.relative_to(ROOT)], cwd=ROOT)
         if code != 0:
             return case.stem, "build", 0, 0, f"{flag}: {err.strip()[:300]}"
-        exe = ["node", HOST, out] if o.backend == "wasm" else [out]
+        # Node's default stack is 1 MB. Decoders that recurse 1024 levels (fix1_decode_depth) need more at
+        # -O2 and -O3, where lib/nat inlines and gives each wasm value a local; native programs have 8 MB.
+        exe = ["node", "--stack-size=4000", HOST, out] if o.backend == "wasm" else [out]
         if o.docker:
             exe = ["docker", "exec", o.docker, f"/work/{out.name}"]
         bulk = [(v, t, w) for v in vs if not v.trap for t, w in v.want]

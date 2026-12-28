@@ -1,0 +1,519 @@
+package cleverc
+
+// Recursion.lean (loop measures, inferred measures) and Elab.lean `elabSequentialBody`.
+
+// `continue` reaches the core as a `break` whose line carries this bit until the loop around it
+// is built (`ElabContext.sequentialBody`).
+fun continueBit(): U64 = 1099511627776u64
+fun Pos.asContinue(this): Pos = Pos(this.line | continueBit(),this.col)
+fun Pos.isContinue(this): Bool = this.line >= continueBit()
+fun Pos.source(this): Pos = Pos(this.line & (continueBit()-1u64),this.col)
+
+data LoopExits(val lists: Buf<U64>,val top: Bool,val breaks: Bool,val continues: Bool)
+// The blocks under `ids` that leave the loop around them, not one inside them.
+partial fun CoreArena.exitsS(&this,ids: &Buf<U64>,x: &mut LoopExits): Bool {
+  var here = false
+  for (i in 0u64 until ids.len) {
+    val s = this.stmts[ids[i]].share()
+    when (s) {
+      is Stmt.Brk -> {
+        here = true
+        if (s.pos.isContinue()) { x.continues = true } else { x.breaks = true }
+      }
+      is Stmt.ForRange -> { this.exitsE(s.lo,x); this.exitsE(s.hi,x) }
+      is Stmt.ForChunks -> {}
+      is Stmt.While -> { this.exitsE(s.cond,x) }
+      is Stmt.Let -> this.exitsE(s.init,x)
+      is Stmt.LetTuple -> this.exitsE(s.init,x)
+      is Stmt.Assign -> this.exitsE(s.value,x)
+      is Stmt.Ret -> this.exitsE(s.value,x)
+      is Stmt.Expr -> this.exitsE(s.e,x)
+    }
+  }
+  here
+}
+partial fun CoreArena.exitsE(&this,id: U64,x: &mut LoopExits) {
+  val e = this.exprs[id].share()
+  if (e is Expr.Block) {
+    if (this.exitsS(e.stmts,x) && !coreHasId(x.lists,id)) { x.lists.push(id) }
+    this.exitsE(e.result,x)
+    return
+  }
+  var kids = Buf<U64>()
+  this.exprKids(id,kids)
+  for (i in 0u64 until kids.len) { this.exitsE(kids[i],x) }
+}
+fun coreHasId(xs: &Buf<U64>,x: U64): Bool {
+  for (i in 0u64 until xs.len) { if (xs[i] == x) { return true } }
+  false
+}
+// The expressions directly inside `id`.
+partial fun CoreArena.exprKids(&this,id: U64,out: &mut Buf<U64>) {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.Unary -> out.push(e.arg)
+    is Expr.Binary -> { out.push(e.lhs); out.push(e.rhs) }
+    is Expr.Cast -> out.push(e.arg)
+    is Expr.Intrinsic -> out.append(e.args)
+    is Expr.Call -> {
+      for (i in 0u64 until e.args.len) {
+        val a = e.args[i]
+        when (a) {
+          is CallArg.Val -> out.push(a.e)
+          is CallArg.RefTemp -> out.push(a.e)
+          is CallArg.Ref -> this.placeKids(a.p,out)
+          is CallArg.RefMut -> this.placeKids(a.p,out)
+        }
+      }
+    }
+    is Expr.Field -> out.push(e.recv)
+    is Expr.Index -> { out.push(e.arr); out.push(e.idx) }
+    is Expr.Record -> out.append(e.fields)
+    is Expr.ArrayLit -> out.append(e.elems)
+    is Expr.ArrayRepeat -> out.push(e.elem)
+    is Expr.Ite -> { out.push(e.cond); out.push(e.thenE); out.push(e.elseE) }
+    is Expr.Prim -> out.append(e.args)
+    is Expr.Tuple -> out.append(e.elems)
+    is Expr.OfPlace -> this.placeKids(e.p,out)
+    is Expr.SliceOp -> {
+      for (i in 0u64 until e.places.len) { this.placeKids(e.places[i],out) }
+      out.append(e.args)
+    }
+    is Expr.Construct -> out.append(e.args)
+    is Expr.Cases -> {
+      out.push(e.scrut)
+      for (i in 0u64 until e.arms.len) { out.push(e.arms[i].body) }
+      val d = e.fallback
+      if (d != null) { out.push(d) }
+    }
+    is Expr.VariantField -> out.push(e.e)
+    else -> {}
+  }
+}
+partial fun CoreArena.placeKids(&this,id: U64,out: &mut Buf<U64>) {
+  val p = this.places[id].share()
+  when (p) {
+    is Place.Index -> { this.placeKids(p.base,out); out.push(p.idx) }
+    is Place.Field -> this.placeKids(p.base,out)
+    is Place.Sub -> { this.placeKids(p.base,out); out.push(p.off); out.push(p.n) }
+    is Place.Records -> { this.placeKids(p.base,out); out.push(p.off); out.push(p.n) }
+    is Place.VariantField -> this.placeKids(p.base,out)
+    else -> {}
+  }
+}
+// `ss` with every exit at its source position, and `flag` set before a break.
+partial fun CoreArena.markExits(&mut this,ss: &Buf<U64>,bool: U64,flag: Bytes?): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    if (s is Stmt.Brk) {
+      if (flag != null && !s.pos.isContinue()) {
+        val yes = this.addExpr(Expr.BoolLit(bool,true))
+        val at = this.addPlace(Place.Var(bool,flag.share(),BorrowMode.Own))
+        out.push(this.addStmt(Stmt.Assign(s.pos,at,yes)))
+      }
+      out.push(this.addStmt(Stmt.Brk(s.pos.source())))
+    } else { out.push(ss[i]) }
+  }
+  out
+}
+// Only a loop that uses `continue` needs a single-iteration inner range. A `continue` breaks out of
+// that range, whereas a `break` also sets the outer exit flag.
+partial fun ElabContext.sequentialBody(&mut this,h: &ResolveHooks,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  val body = this.loopBody(h,LoopKind.Seq,ss)?
+  var x = LoopExits(Buf<U64>(),false,false,false)
+  val top = this.a.exitsS(body,x)
+  x.top = top
+  if (!x.continues) { return Ok(body) }
+  val bool = this.a.types.intern(Ty.Bool)
+  val unit = this.a.types.intern(Ty.Unit)
+  val none = Pos(0u64,0u64)
+  val flag: Bytes? = if (x.breaks) Some(this.s.f.freshFrom(b"break$loop")) else null
+  for (i in 0u64 until x.lists.len) {
+    val b = this.a.exprs[x.lists[i]].share()
+    if (b is Expr.Block) {
+      val fixed = this.a.markExits(b.stmts,bool,flag.share())
+      this.a.exprs[x.lists[i]] = Expr.Block(b.ty,fixed,b.result)
+    }
+  }
+  val inner = if (x.top) this.a.markExits(body,bool,flag.share()) else body
+  val once = this.s.f.freshFrom(b"continue$pass")
+  val zero = this.a.u64(0u128)
+  val one = this.a.u64(1u128)
+  val pass = this.a.addStmt(Stmt.ForRange(none,once,Width.W64,zero,one,inner))
+  if (flag == null) { return Ok(coreOne(pass)) }
+  val no = this.a.addExpr(Expr.BoolLit(bool,false))
+  val u = this.a.addExpr(Expr.Unit(unit))
+  val brk = this.a.addStmt(Stmt.Brk(none))
+  val leave = this.a.addExpr(Expr.Block(unit,coreOne(brk),u))
+  val test = this.a.addExpr(Expr.Var(bool,flag.share(),BorrowMode.Own))
+  val ite = this.a.addExpr(Expr.Ite(unit,test,leave,u))
+  var out = coreOne(this.a.addStmt(Stmt.Let(none,flag.share(),bool,true,no)))
+  out.push(pass)
+  out.push(this.a.addStmt(Stmt.Expr(none,ite)))
+  Ok(out)
+}
+
+// A measured loop has one expression, or a tuple of expressions in evaluation order.
+partial fun CoreArena.loopMeasure(&mut this,ms: &Buf<U64>): U64? {
+  if (ms.len == 0u64) { return null }
+  if (ms.len == 1u64) { return Some(ms[0]) }
+  var ts = Buf<U64>()
+  for (i in 0u64 until ms.len) { ts.push(this.exprs[ms[i]].typeId()) }
+  val t = this.types.intern(Ty.Tuple(ts))
+  Some(this.addExpr(Expr.Tuple(t,ms.share())))
+}
+partial fun ElabContext.elabLoopMeasure(&mut this,h: &ResolveHooks,m: U64): Result<U64?,Bytes> {
+  val whole = this.sx.exprs[m].share()
+  val ms = if (whole is SyntaxExpr.Tuple) whole.elems.share() else coreOne(m)
+  if (ms.len == 0u64 || ms.len > 3u64) {
+    return Err(this.sx.exprs[m].position().errorAt(b"a loop termination measure needs one to three components"))
+  }
+  val u = this.a.types.intern(tyU64())
+  var out = Buf<U64>()
+  for (i in 0u64 until ms.len) {
+    val hint = if (this.sx.needsContext(ms[i])) Some(u) else null
+    val x = this.elabExpr(h,ms[i],hint)?
+    val e = if (this.a.untypedDiv(x)) this.a.retype(x,u) else x
+    val id = this.a.exprs[e].typeId()
+    val t = this.a.types.ts[id].share()
+    val pos = this.sx.exprs[ms[i]].position()
+    if (t is Ty.Uint) {
+      if (t.w == Width.W128) { return Err(pos.errorAt(b"the `decreases` measure must be U8, U16, U32 or U64, found U128")) }
+    } else { return Err(pos.errorAt(coreCat(b"the `decreases` measure must be an unsigned integer (U8, U16, U32 or U64), found ",this.a.types.render(id)))) }
+    out.push(e)
+  }
+  Ok(this.a.loopMeasure(out))
+}
+
+data WordStep(val name: Bytes,val value: U64)
+partial fun CoreArena.assignedWords(&this,ss: &Buf<U64>,out: &mut Buf<WordStep>) {
+  for (i in 0u64 until ss.len) {
+    val s = this.stmts[ss[i]].share()
+    if (s is Stmt.Assign) {
+      val p = this.places[s.place].share()
+      if (p is Place.Var) { out.push(WordStep(p.name.share(),s.value)) }
+    }
+    if (s is Stmt.ForRange) { this.assignedWords(s.body,out) }
+    if (s is Stmt.While) { this.assignedWords(s.body,out) }
+  }
+}
+partial fun CoreArena.litOf(&this,id: U64): U128? {
+  val e = this.exprs[id].share()
+  if (e is Expr.Lit) { return Some(e.value) }
+  null
+}
+partial fun CoreArena.varOf(&this,id: U64): Bytes? {
+  val e = this.exprs[id].share()
+  if (e is Expr.Var) { return Some(e.name.share()) }
+  null
+}
+partial fun CoreArena.isWordVar(&this,id: U64): Bool = this.exprs[id].share() is Expr.Var && this.types.ts[this.exprs[id].typeId()].share() is Ty.Uint
+// Does an assignment take a positive literal from `n`?
+partial fun CoreArena.countsDown(&this,us: &Buf<WordStep>,n: &Bytes): Bool {
+  for (i in 0u64 until us.len) {
+    if (coreEq(us[i].name,n)) {
+      val e = this.exprs[us[i].value].share()
+      if (e is Expr.Binary) {
+        if (e.op == BinOp.SubChecked || e.op == BinOp.SubWrap) {
+          val src = this.varOf(e.lhs)
+          val k = this.litOf(e.rhs) ?: 0u128
+          if (src != null && k > 0u128) { if (coreEq(src,n)) { return true } }
+        }
+      }
+    }
+  }
+  false
+}
+fun writesWord(us: &Buf<WordStep>,n: &Bytes): Bool {
+  for (i in 0u64 until us.len) { if (coreEq(us[i].name,n)) { return true } }
+  false
+}
+partial fun CoreArena.stableRead(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is Expr.Var -> true
+    is Expr.Lit -> true
+    is Expr.Const -> true
+    is Expr.SliceOp -> e.op is SliceOp.Len && e.args.len == 0u64 && e.places.len == 1u64 && this.places[e.places[0]].share() is Place.Var
+    else -> false
+  }
+}
+partial fun CoreArena.measureParts(&mut this,us: &Buf<WordStep>,id: U64,out: &mut Buf<U64>) {
+  val e = this.exprs[id].share()
+  if (e !is Expr.Binary) { return }
+  if (e.op == BinOp.And || e.op == BinOp.Or) {
+    this.measureParts(us,e.lhs,out)
+    this.measureParts(us,e.rhs,out)
+    return
+  }
+  var found: U64? = null
+  var decided = false
+  if (e.op == BinOp.Ugt || e.op == BinOp.Ne) {
+    if (this.isWordVar(e.lhs) && this.litOf(e.rhs) == Some(0u128)) { found = Some(e.lhs); decided = true }
+  }
+  if (!decided && (e.op == BinOp.Ult || e.op == BinOp.Ne)) {
+    if (this.isWordVar(e.rhs) && this.litOf(e.lhs) == Some(0u128)) { found = Some(e.rhs); decided = true }
+  }
+  if (decided) {
+    val v = found ?: 0u64
+    val n = this.varOf(v) ?: b""
+    if (!this.countsDown(us,n)) { return }
+    found = Some(v)
+  } else if (e.op == BinOp.Ult && this.isWordVar(e.lhs) && this.stableRead(e.rhs)) {
+    val n = this.varOf(e.lhs) ?: b""
+    val m = this.varOf(e.rhs)
+    var moves = writesWord(us,n)
+    if (m != null) { if (writesWord(us,m)) { moves = true } }
+    if (!moves) { return }
+    found = Some(this.addExpr(Expr.Binary(this.exprs[e.lhs].typeId(),e.pos,BinOp.SubWrap,e.rhs,e.lhs)))
+  }
+  val e2 = found
+  if (e2 == null) { return }
+  for (i in 0u64 until out.len) { if (this.sameExpr(out[i],e2)) { return } }
+  out.push(e2)
+}
+// Candidate countdowns and narrowing windows. The ordinary measure guard is emitted for inferred
+// measures too; the Flow checker must prove it before a strict compilation.
+partial fun CoreArena.inferLoopMeasure(&mut this,test: U64,body: &Buf<U64>): U64? {
+  var us = Buf<WordStep>()
+  this.assignedWords(body,us)
+  var es = Buf<U64>()
+  this.foldStmts(es,body)
+  for (i in 0u64 until es.len) {
+    val e = this.exprs[es[i]].share()
+    if (e is Expr.Block) { this.assignedWords(e.stmts,us) }
+  }
+  var ms = Buf<U64>()
+  this.measureParts(us,test,ms)
+  if (ms.len > 3u64) { return null }
+  for (i in 0u64 until ms.len) {
+    val t = this.types.ts[this.exprs[ms[i]].typeId()].share()
+    if (t is Ty.Uint) { if (t.w == Width.W128) { return null } }
+  }
+  this.loopMeasure(ms)
+}
+
+// The values a self call passes, by parameter; `null` for a borrowed one.
+data SelfCall(val args: Buf<U64?>)
+data WordParam(val index: U64,val e: U64)
+partial fun CoreArena.sameOpt(&this,a: U64?,b: U64): Bool {
+  if (a == null) { return false }
+  this.sameExpr(a,b)
+}
+// Try ordered projections of the word parameters: on every call a countdown or tree-parent step
+// must follow an unchanged prefix.
+partial fun CoreArena.searchMeasure(&this,calls: &Buf<SelfCall>,pool: &Buf<WordParam>,fuel: U64): Buf<U64>? {
+  if (fuel == 0u64) { return null }
+  for (i in 0u64 until pool.len) {
+    var equal = Buf<SelfCall>()
+    var strict = false
+    var ok = true
+    for (j in 0u64 until calls.len) {
+      val a = calls[j].args[pool[i].index]
+      if (a == null) { ok = false; break }
+      if (this.sameExpr(a,pool[i].e)) { equal.push(calls[j].share()) }
+      else {
+        val e = this.exprs[a].share()
+        var steps = false
+        if (e is Expr.Binary) {
+          val n = this.litOf(e.rhs) ?: 0u128
+          steps = this.sameExpr(e.lhs,pool[i].e) && ((e.op == BinOp.SubChecked && n > 0u128) || (e.op == BinOp.UdivNZ && n > 1u128))
+        }
+        if (!steps) { ok = false; break }
+        strict = true
+      }
+    }
+    if (ok && strict) {
+      if (equal.len == 0u64) { return Some(coreOne(pool[i].e)) }
+      var left = Buf<WordParam>()
+      for (j in 0u64 until pool.len) { if (j != i) { left.push(pool[j].share()) } }
+      val rest = this.searchMeasure(equal,left,fuel-1u64)
+      if (rest != null) { return Some(corePrepend(pool[i].e,rest)) }
+    }
+  }
+  null
+}
+partial fun CoreArena.resolved(&this,locals: &Buf<WordStep>,id: U64): U64 {
+  val n = this.varOf(id)
+  if (n != null) { for (i in 0u64 until locals.len) { if (coreEq(locals[i].name,n)) { return locals[i].value } } }
+  id
+}
+// `lo + (hi - lo) / 2`
+partial fun CoreArena.isMiddle(&this,locals: &Buf<WordStep>,id: U64,lo: U64,hi: U64): Bool {
+  val e = this.exprs[this.resolved(locals,id)].share()
+  if (e !is Expr.Binary) { return false }
+  if (e.op != BinOp.AddChecked || !this.sameExpr(e.lhs,lo)) { return false }
+  val half = this.exprs[e.rhs].share()
+  if (half !is Expr.Binary) { return false }
+  if (half.op != BinOp.UdivNZ || this.litOf(half.rhs) != Some(2u128)) { return false }
+  val span = this.exprs[half.lhs].share()
+  if (span !is Expr.Binary) { return false }
+  span.op == BinOp.SubChecked && this.sameExpr(span.lhs,hi) && this.sameExpr(span.rhs,lo)
+}
+partial fun CoreArena.aboveMiddle(&this,locals: &Buf<WordStep>,id: U64,lo: U64,hi: U64): Bool {
+  val e = this.exprs[this.resolved(locals,id)].share()
+  if (e !is Expr.Binary) { return false }
+  e.op == BinOp.AddChecked && this.litOf(e.rhs) == Some(1u128) && this.isMiddle(locals,e.lhs,lo,hi)
+}
+// A half-open binary-search window is ranked by its upper endpoint, then by the complement of its
+// lower endpoint. An immutable midpoint binding is transparent.
+partial fun CoreArena.windowMeasure(&mut this,body: U64,ps: &Buf<WordParam>,calls: &Buf<SelfCall>): Buf<U64> {
+  var es = Buf<U64>()
+  this.foldExpr(es,body)
+  var locals = Buf<WordStep>()
+  for (i in 0u64 until es.len) {
+    val e = this.exprs[es[i]].share()
+    if (e is Expr.Block) {
+      for (j in 0u64 until e.stmts.len) {
+        val s = this.stmts[e.stmts[j]].share()
+        if (s is Stmt.Let) { if (!s.mutable) { locals.push(WordStep(s.name.share(),s.init)) } }
+      }
+    }
+  }
+  for (i in 0u64 until ps.len) {
+    for (j in 0u64 until ps.len) {
+      val lo = ps[i].e
+      val hi = ps[j].e
+      val t = this.exprs[lo].typeId()
+      if (i != j && t == this.exprs[hi].typeId()) {
+        var ok = true
+        for (k in 0u64 until calls.len) {
+          val l = calls[k].args[ps[i].index]
+          val u = calls[k].args[ps[j].index]
+          if (l == null || u == null) { ok = false; break }
+          val lower = this.sameExpr(l,lo) && this.isMiddle(locals,u,lo,hi)
+          val upper = this.sameExpr(u,hi) && this.aboveMiddle(locals,l,lo,hi)
+          if (!lower && !upper) { ok = false; break }
+        }
+        if (ok) {
+          val w = this.types.ts[t].share()
+          val bits = if (w is Ty.Uint) w.w.bits() else 64u64
+          val top = if (bits >= 128u64) 340282366920938463463374607431768211455u128 else (1u128 << bits.truncU32()) - 1u128
+          val max = this.addExpr(Expr.Lit(t,top))
+          var out = coreOne(hi)
+          out.push(this.addExpr(Expr.Binary(t,Pos(0u64,0u64),BinOp.SubWrap,max,lo)))
+          return out
+        }
+      }
+    }
+  }
+  Buf<U64>()
+}
+// Is `a` a strict part of the parameter `n`: a field of a smart-cast variant of it, borrowed or shared?
+partial fun CoreArena.isPartOf(&this,a: &CallArg,n: &Bytes): Bool {
+  var p = 0u64
+  when (a) {
+    is CallArg.Ref -> { p = a.p }
+    is CallArg.RefMut -> { p = a.p }
+    is CallArg.RefTemp -> { return this.isPartOfE(a.e,n) }
+    is CallArg.Val -> { return this.isPartOfE(a.e,n) }
+  }
+  this.isPartPlace(p,n)
+}
+partial fun CoreArena.isPartPlace(&this,p: U64,n: &Bytes): Bool {
+  val x = this.places[p].share()
+  if (x is Place.VariantField) {
+    val b = this.places[x.base].share()
+    if (b is Place.Var) { return coreEq(b.name,n) }
+  }
+  false
+}
+partial fun CoreArena.isPartOfE(&this,id: U64,n: &Bytes): Bool {
+  val e = this.exprs[id].share()
+  if (e is Expr.SliceOp) { return e.op is SliceOp.BufShare && e.places.len == 1u64 && this.isPartPlace(e.places[0],n) }
+  if (e is Expr.OfPlace) { return this.isPartPlace(e.p,n) }
+  if (e is Expr.VariantField) {
+    val v = this.varOf(e.e)
+    if (v != null) { return coreEq(v,n) }
+  }
+  false
+}
+partial fun genericName(p: &Program,n: &Bytes): Bytes {
+  for (i in 0u64 until p.instances.len) { if (coreEq(p.instances[i].name,n)) { return p.instances[i].base.share() } }
+  coreCat(n,b"")
+}
+partial fun CoreArena.calleesOf(&this,p: &Program,f: &Func): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  val b = f.body
+  if (b == null) { return out }
+  var es = Buf<U64>()
+  this.foldExpr(es,b)
+  for (i in 0u64 until es.len) {
+    val e = this.exprs[es[i]].share()
+    if (e is Expr.Call) { val c = genericName(p,e.callee); if (!coreContains(out,c)) { out.push(c) } }
+  }
+  out
+}
+// Does another function `f` calls lead back to it?
+partial fun CoreArena.inLargerCycle(&this,p: &Program,fs: &Buf<Func>,f: &Func): Bool {
+  var todo = this.calleesOf(p,f)
+  var i = 0u64
+  while (i < todo.len) {
+    val n = todo[i].share()
+    if (!coreEq(n,f.name)) {
+      for (j in 0u64 until fs.len) {
+        if (coreEq(fs[j].name,n)) {
+          val next = this.calleesOf(p,fs[j])
+          for (k in 0u64 until next.len) {
+            if (coreEq(next[k],f.name)) { return true }
+            if (!coreContains(todo,next[k])) { todo.push(next[k].share()) }
+          }
+          break
+        }
+      }
+    }
+    i = i+1u64
+  }
+  false
+}
+// The measure of a `@noabort` function that calls itself and states none. Structural recursion is
+// kept: a numeric guard could trap on a call whose data argument shrinks but whose numeric one does not.
+partial fun CoreArena.inferSelfMeasure(&mut this,p: &Program,fs: &Buf<Func>,f: &Func): Buf<U64> {
+  val none = Buf<U64>()
+  val b = f.body
+  if (b == null) { return none }
+  var es = Buf<U64>()
+  this.foldExpr(es,b)
+  var calls = Buf<SelfCall>()
+  var parts = Buf<Bool>()
+  for (i in 0u64 until f.params.len) { parts.push(true) }
+  for (i in 0u64 until es.len) {
+    val e = this.exprs[es[i]].share()
+    if (e is Expr.Call) {
+      if (coreEq(genericName(p,e.callee),f.name)) {
+        if (e.args.len != f.params.len) { return none }
+        var xs = Buf<U64?>()
+        for (j in 0u64 until e.args.len) {
+          if (!this.isPartOf(e.args[j],f.params[j].name)) { parts[j] = false }
+          val a = e.args[j]
+          xs.push(if (a is CallArg.Val) Some(a.e) else null)
+        }
+        calls.push(SelfCall(xs))
+      }
+    }
+  }
+  if (calls.len == 0u64) { return none }
+  for (i in 0u64 until parts.len) { if (parts[i]) { return none } }
+  if (this.inLargerCycle(p,fs,f)) { return none }
+  var ps = Buf<WordParam>()
+  for (i in 0u64 until f.params.len) {
+    val q = f.params[i].share()
+    if (q.mode == BorrowMode.Own && q.labels == 0u64 && this.types.ts[q.ty].share() is Ty.Uint) {
+      ps.push(WordParam(i,this.addExpr(Expr.Var(q.ty,q.name.share(),BorrowMode.Own))))
+    }
+  }
+  val found = this.searchMeasure(calls,ps,3u64)
+  if (found != null) { return found.share() }
+  this.windowMeasure(b,ps,calls)
+}
+partial fun CoreArena.inferMeasures(&mut this,p: &Program,fs: &Buf<Func>): Buf<Func> {
+  var out = fs.share()
+  for (i in 0u64 until fs.len) {
+    if (fs[i].noabort && fs[i].decreaseBy.len == 0u64 && !fs[i].isPartial) {
+      val ms = this.inferSelfMeasure(p,fs,fs[i])
+      if (ms.len != 0u64) { out[i].decreaseBy = ms }
+    }
+  }
+  out
+}

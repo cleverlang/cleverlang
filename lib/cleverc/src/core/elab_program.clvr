@@ -37,7 +37,7 @@ partial fun ElabContext.visitRecord(&this,ps: &Buf<NamePos>,path: &Buf<Bytes>,n:
     val p = firstPosition(ps,n) ?: Pos(0u64,0u64)
     return Err(p.errorAt(coreEnclose(coreEnclose(b"record `",n,b"` contains itself ("),cycleText(path,n),b"); records must have finite size")))
   }
-  val k = findRecord(this.s.datas,n)
+  val k = this.s.recordAt(n)
   if (k == null) { return Ok(true) }
   val d = this.s.datas[k].share()
   var ts = Buf<U64>()
@@ -115,7 +115,7 @@ fun SyntaxArena.valueNews(&mut this,prog: SyntaxProgram): SyntaxProgram {
         ctor.preconditions = extra.clauses.share()
         ds.push(funcDecl(next,ctor))
         val b = this.addType(SyntaxTypeExpr.Named(p,b"Bool"))
-        ds.push(funcDecl(next+1u64,syntaxFunc(p,coreCat(d.name,b"$ok"),ps,Some(b),SyntaxFunBody.Expr(conj))))
+        ds.push(funcDecl(next+1u64,syntaxFunc(p,coreCat(d.name,b"$$ok"),ps,Some(b),SyntaxFunBody.Expr(conj))))
         next = next+2u64
       }
     }
@@ -428,7 +428,7 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
       if (c != null) { if (!this.a.types.roConstTy(c.ty)) { p.consts.push(c.share()) } }
     }
     if (d.kind == DeclKind.Data || d.kind == DeclKind.Enum) {
-      val ix = findRecord(st.datas,d.name)
+      val ix = st.recordAt(d.name)
       if (ix != null) { p.datas.push(st.datas[ix].share()) }
     }
     if (d.kind == DeclKind.Data) {
@@ -442,11 +442,11 @@ partial fun ElabContext.assembleProgram(&mut this,h: &ProgramHooks,laws: Buf<Law
     val n = st.datas[i].name.share()
     if (concurrencyRecord(n) || corePrefix(n,b"Tuple$") || corePrefix(n,b"Fn<")) { p.datas.push(st.datas[i].share()) }
   }
-  p.funcs = concrete
   p.laws = laws
   p.ctFuncs = st.ctFuncs.share()
-  p.generics = generic
   p.instances = st.t.instances.share()
+  p.generics = this.a.inferMeasures(p,generic)
+  p.funcs = this.a.inferMeasures(p,concrete)
   val tables = this.monoTables(h.resolve)?
   p.traits = tables.traits.share()
   p.impls = tables.impls.share()
@@ -465,7 +465,8 @@ partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Boo
   val hidden = reverseAliases(program.hiddenErrs)
   val aliases = reverseAliases(program.aliasSrc)
   var sx = syntax
-  val d = Desugared(sx.valueNews(program),h.traits.share(),h.impls.share())
+  val whole = sx.completeDecls(program,h)
+  val d = Desugared(sx.valueNews(whole),h.traits.share(),h.impls.share())
   var st = initSt(d.program.decls.share(),platform)
   st.traits = d.traits.share()
   st.impls = d.impls.share()

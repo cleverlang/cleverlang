@@ -56,14 +56,21 @@ partial fun ElabContext.peekTy(&mut this,h: &ResolveHooks,id: U64): Result<U64?,
       if (heap) { return Ok(Some(l.ty)) }
     }
   }
+  val known = this.peeked(id)
+  if (known != null) { return Ok(Some(known)) }
   val saved = this.mark()
   this.s.peeking = true
   val r = this.elabExpr(h,id,null)
   if (r is Ok) {
     val ty = this.a.exprs[r.value].typeId()
     val pool = this.a.types.share()
+    // the pool stays, so only the entries of expressions taken back go
+    this.keepPeeks(saved.syntaxExprs,pool.ts.len)
+    val peeks = this.peeks.share()
     this.rollback(saved)
     this.a.types = pool
+    this.peeks = peeks
+    this.keepPeek(id,ty)
     return Ok(Some(ty))
   }
   this.rollback(saved)
@@ -74,7 +81,7 @@ partial fun ElabContext.elemReadSyntax(&mut this,h: &ResolveHooks,p: Pos,et: U64
   Ok(e)
 }
 fun St.hasOperator(&this,on: &Bytes): Bool {
-  if (this.sfxIx) { return coreContains(this.opSfx,on) }
+  if (this.sfxIx) { return this.opSfx.has(on) }
   val suffix = coreCat(b"$",on)
   for (i in 0u64 until this.decls.len) {
     val d = this.decls[i].share()
@@ -135,6 +142,9 @@ partial fun ElabContext.elabUnary(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxUn
     val e = this.sx.exprs[id].share()
     if (e is SyntaxExpr.IntLit) {
       val suf = e.suffix
+      if (suf == null && exp != null) {
+        if (this.a.types.ts[exp].share() is Ty.Float) { return this.intLitAsFloat(p,exp,true,e.value) }
+      }
       var hint: U64? = null
       if (suf != null) {
         if (suf.signed()) { hint = Some(this.a.types.intern(suf.suffixTy())) }
