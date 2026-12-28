@@ -273,7 +273,7 @@ partial fun MfBestMap.tryUpdate(&mut this, ts: &Buf<MfLinTerm>, k: &MfLInt): Boo
 }
 
 // Label-keyed exits & probes
-data MfExitState(val paths: Buf<MfLinPath>, val joined: Bool, val cur: Buf<MfLinOpt>)
+data MfExitState(val paths: Buf<MfLinPath>, val joined: Bool, val cur: Buf<Buf<MfLinOpt>>)
 data MfExitEntry(val label: Bytes, val states: Buf<MfExitState>)
 data MfProbeEntry(val label: Bytes, val ok: Bool, val maxFacts: U64)
 data MfKeptEntry(val site: U64, val info: MfKeptInfo)
@@ -309,34 +309,36 @@ data MfLinEnv(val widths: Buf<U64>, val kinds: Buf<U8>, val paramNames: Buf<Byte
   val removed: Buf<MfRemoved>, val kept: Buf<MfKeptEntry>,
   val errors: Buf<Bytes>, val probes: Buf<MfProbeEntry>,
   val chunks: Buf<MfFactChunk>,
-  val cur: Buf<MfLinOpt>, val curStamp: Buf<U64>, val curGen: U64, val curNextGen: U64,
-  val curHi: U64, val curLog: Buf<MfCurLog>, val curMarkActive: U64,
+  val cur: Buf<Buf<MfLinOpt>>, val curStamp: Buf<U64>, val curGen: U64, val curNextGen: U64,
+  val curLog: Buf<MfCurLog>, val curMarkActive: U64,
   val markActive: U64,
   val termSlotLog: Buf<U64>, val axFactSlotLog: Buf<U64>, val axUserLog: Buf<U64>,
   val cmpLog: Buf<MfCmpLog>, val boolDefLog: Buf<MfBoolDefLog>, val pendAddLog: Buf<MfPendAddLog>,
   val exitLog: Buf<MfExitLog>, val keptLog: Buf<MfKeptLog>, val probeLog: Buf<MfProbeLog>,
   val sliceAtomGen: Buf<U64>, val sliceTakenGen: Buf<U64>, val sliceGen: U64,
   val slicePending: Buf<U64>, val sliceAtomList: Buf<U64>, val sliceBest: MfBestMap,
-  val curDirty: Bool, val curLastSnap: Buf<MfLinOpt>,
   val wsScratch: Buf<U64>, val wsUniqScratch: Buf<U64>)
 
 partial fun mfLinEnv(nLocals: U64): MfLinEnv {
-  var cur = Buf<MfLinOpt>.withCapacity(nLocals)
+  var cur = Buf<Buf<MfLinOpt>>.withCapacity(nLocals / 64u64 + 1u64)
   val none = mfLinNone()
-  for (j in 0u64 until nLocals) { cur.push(none.share()) }
+  for (p in 0u64 until (nLocals + 63u64) / 64u64) {
+    var page = Buf<MfLinOpt>.withCapacity(64u64)
+    for (j in 0u64 until 64u64) { page.push(none.share()) }
+    cur.push(page)
+  }
   MfLinEnv(Buf<U64>(), Buf<U8>(), Buf<Bytes>(), Buf<U8>(), Buf<Buf<MfLFact>>(),
     mfTermTable(), mfLFactSet(64u64), Buf<Buf<U64>>(), Buf<MfLinCmp>(),
     Buf<MfLinBoolDef>(), Buf<MfLinPendAdd>(), Buf<MfExitEntry>(), 0u64, false,
     Buf<MfRemoved>(), Buf<MfKeptEntry>(), Buf<Bytes>(), Buf<MfProbeEntry>(),
     Buf<MfFactChunk>(),
-    cur, Buf<U64>.zeros(nLocals), 0u64, 1u64, 0u64, Buf<MfCurLog>(), 0u64,
+    cur, Buf<U64>.zeros(nLocals), 0u64, 1u64, Buf<MfCurLog>(), 0u64,
     0u64,
     Buf<U64>(), Buf<U64>(), Buf<U64>(),
     Buf<MfCmpLog>(), Buf<MfBoolDefLog>(), Buf<MfPendAddLog>(),
     Buf<MfExitLog>(), Buf<MfKeptLog>(), Buf<MfProbeLog>(),
     Buf<U64>(), Buf<U64>(), 0u64,
     Buf<U64>(), Buf<U64>(), mfBestMap(64u64),
-    true, Buf<MfLinOpt>(),
     Buf<U64>(), Buf<U64>())
 }
 
@@ -504,18 +506,18 @@ partial fun MfLinEnv.rollback(&mut this, m: &MfLinEnvMark) {
 }
 
 // ---------- `cur` in-place mutation + undo trail ----------
+// Values live in pages of 64. Every exit from a block keeps a snapshot, which
+// shares all pages. A later write copies only the page it touches.
 
 partial fun MfLinEnv.curSet(&mut this, d: U64, v: MfLinOpt) {
-  if (d < this.cur.len) {
-    if (v.ok && d + 1u64 > this.curHi) { this.curHi = d + 1u64 }
+  if (d < this.curStamp.len) {
     if (this.curMarkActive != 0u64 && this.curStamp[d] != this.curGen) {
-      val oldV = this.cur[d].share()
+      val oldV = this.cur[d >> 6u64][d & 63u64].share()
       val ps = this.curStamp[d]
       this.curLog.push(MfCurLog(d, oldV, ps))
       this.curStamp[d] = this.curGen
     }
-    this.cur[d] = v
-    this.curDirty = true
+    this.cur[d >> 6u64][d & 63u64] = v
   }
 }
 
@@ -545,13 +547,12 @@ partial fun MfLinEnv.curEnd(&mut this, m: &MfCurMark) {
 }
 
 partial fun MfLinEnv.curRollback(&mut this, m: &MfCurMark) {
-  if (this.curLog.len > m.logLen) { this.curDirty = true }
   while (this.curLog.len > m.logLen) {
     val top = this.curLog.len - 1u64
     val d = this.curLog[top].idx
     val oldV = this.curLog[top].old.share()
     val ps = this.curLog[top].prevStamp
-    this.cur[d] = oldV
+    this.cur[d >> 6u64][d & 63u64] = oldV
     this.curStamp[d] = ps
     this.curLog.truncate(top)
   }
@@ -560,18 +561,17 @@ partial fun MfLinEnv.curRollback(&mut this, m: &MfCurMark) {
 
 partial fun MfLinEnv.curCaptureAndRollback(&mut this, m: &MfCurMark): MfCurDelta {
   val n = this.curLog.len - m.logLen
-  if (n != 0u64) { this.curDirty = true }
   var idxs = Buf<U64>.withCapacity(n)
   var vals = Buf<MfLinOpt>.withCapacity(n)
   while (this.curLog.len > m.logLen) {
     val top = this.curLog.len - 1u64
     val d = this.curLog[top].idx
-    val curV = this.cur[d].share()
+    val curV = this.cur[d >> 6u64][d & 63u64].share()
     val oldV = this.curLog[top].old.share()
     val ps = this.curLog[top].prevStamp
     idxs.push(d)
     vals.push(curV)
-    this.cur[d] = oldV
+    this.cur[d >> 6u64][d & 63u64] = oldV
     this.curStamp[d] = ps
     this.curLog.truncate(top)
   }
@@ -587,28 +587,14 @@ partial fun MfLinEnv.curApplyDelta(&mut this, delta: &MfCurDelta) {
   }
 }
 
-partial fun MfLinEnv.curCopy(&mut this): Buf<MfLinOpt> {
-  if (!this.curDirty) { return this.curLastSnap.share() }
-  val n = if (this.curHi < this.cur.len) this.curHi else this.cur.len
-  var out = Buf<MfLinOpt>.withCapacity(n)
-  for (j in 0u64 until n) { out.push(this.cur[j].share()) }
-  this.curLastSnap = out.share()
-  this.curDirty = false
-  out
-}
-
-partial fun MfLinEnv.curLoad(&mut this, src: &Buf<MfLinOpt>) {
-  val n = if (src.len < this.cur.len) src.len else this.cur.len
-  for (j in 0u64 until n) {
-    val aOk = src[j].ok
-    val bOk = this.cur[j].ok
-    if (aOk != bOk || (aOk && !mfLinEq(src[j].lin, this.cur[j].lin))) {
-      this.curSet(j, src[j].share())
-    }
-  }
-  for (j in n until this.cur.len) {
-    if (this.cur[j].ok) {
-      this.curSet(j, mfLinNone())
+partial fun MfLinEnv.curLoad(&mut this, src: &Buf<Buf<MfLinOpt>>) {
+  for (p in 0u64 until this.cur.len) {
+    for (q in 0u64 until 64u64) {
+      val aOk = p < src.len && src[p][q].ok
+      val bOk = this.cur[p][q].ok
+      if (aOk != bOk || (aOk && !mfLinEq(src[p][q].lin, this.cur[p][q].lin))) {
+        this.curSet(p * 64u64 + q, if (aOk) src[p][q].share() else mfLinNone())
+      }
     }
   }
 }
@@ -960,14 +946,14 @@ partial fun MfLinEnv.isSlot(&this, ctx: &MfLinCtx, id: U64): Bool =
 partial fun MfLinEnv.opLin(&this, o: FOp): MfLinOpt {
   if (o.w != 0u64) { return MfLinOpt(true, mfLinOfU128(o.v)) }
   val id = o.v.truncU64()
-  if (id < this.cur.len && this.cur[id].ok) { return this.cur[id].share() }
+  if (id < this.curStamp.len && this.cur[id >> 6u64][id & 63u64].ok) { return this.cur[id >> 6u64][id & 63u64].share() }
   mfLinNone()
 }
 
 partial fun MfLinEnv.opLinOr(&mut this, o: FOp, w: U64): MfLin {
   if (o.w != 0u64) { return mfLinOfU128(o.v) }
   val id = o.v.truncU64()
-  if (id < this.cur.len && this.cur[id].ok) { return this.cur[id].lin.share() }
+  if (id < this.curStamp.len && this.cur[id >> 6u64][id & 63u64].ok) { return this.cur[id >> 6u64][id & 63u64].lin.share() }
   val x = this.newAtomSimple(w, 5u8, 0u8)
   mfLinAtom(x)
 }
@@ -1057,7 +1043,7 @@ partial fun MfLinEnv.eraseExits(&mut this, l: &Bytes) {
 }
 
 partial fun MfLinEnv.pushExit(&mut this, l: &Bytes, s: &MfLinS) {
-  val curSnap = if (s.paths.len == 0u64) Buf<MfLinOpt>() else this.curCopy()
+  val curSnap = if (s.paths.len == 0u64) Buf<Buf<MfLinOpt>>() else this.cur.share()
   val st = MfExitState(s.paths.share(), s.joined, curSnap)
   val idx = this.exitIdx(l)
   if (idx == 0u64) {
@@ -1381,10 +1367,10 @@ partial fun MfLinEnv.joinWithExits(&mut this, ctx: &MfLinCtx, bw: &MfLinS, bwCur
     for (si in 0u64 until uniqSlots.len) {
       val x = uniqSlots[si]
       if (liveIsBw[j]) {
-        row.push(if (x < this.cur.len) this.cur[x].share() else mfLinNone())
+        row.push(if (x < this.curStamp.len) this.cur[x >> 6u64][x & 63u64].share() else mfLinNone())
       } else {
         val ei = liveExIdx[j]
-        row.push(if (x < ex[ei].cur.len) ex[ei].cur[x].share() else mfLinNone())
+        row.push(if (x < ex[ei].cur.len * 64u64) ex[ei].cur[x >> 6u64][x & 63u64].share() else mfLinNone())
       }
     }
     slotVals.push(row)
@@ -1651,8 +1637,8 @@ partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &mut MfLinS, d: U64, o
       return
     }
     this.setTerm(s, d, b"shl", w, args2, 5u8, 0u8, z, z, mfLZero())
-    if (la.isConst() && la.k.isPos() && d < this.cur.len && this.cur[d].ok) {
-      val ld = this.cur[d].lin.share()
+    if (la.isConst() && la.k.isPos() && d < this.curStamp.len && this.cur[d >> 6u64][d & 63u64].ok) {
+      val ld = this.cur[d >> 6u64][d & 63u64].lin.share()
       val k = la.k.share()
       val mw = mfLOfU64(w)
       for (j in 0u64 until s.paths.len) {
@@ -1708,8 +1694,8 @@ partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &mut MfLinS, d: U64, o
   // and = 6
   if (op == 6u8) {
     this.setTerm(s, d, b"and", w, args2, 9u8, 3u8, la, lb, mfLZero())
-    if (w == 1u64 && d < this.cur.len && this.cur[d].ok && this.cur[d].lin.isAtom()) {
-      val x = this.cur[d].lin.terms[0].atom
+    if (w == 1u64 && d < this.curStamp.len && this.cur[d >> 6u64][d & 63u64].ok && this.cur[d >> 6u64][d & 63u64].lin.isAtom()) {
+      val x = this.cur[d >> 6u64][d & 63u64].lin.terms[0].atom
       this.setBoolDef(x, MfLinBoolDef(2u8, la, lb))
     }
     return
@@ -1717,8 +1703,8 @@ partial fun MfLinEnv.binDef(&mut this, ctx: &MfLinCtx, s: &mut MfLinS, d: U64, o
   // or = 7
   if (op == 7u8) {
     this.setTerm(s, d, b"or", w, args2, 9u8, 4u8, la, lb, mfLZero())
-    if (w == 1u64 && d < this.cur.len && this.cur[d].ok && this.cur[d].lin.isAtom()) {
-      val x = this.cur[d].lin.terms[0].atom
+    if (w == 1u64 && d < this.curStamp.len && this.cur[d >> 6u64][d & 63u64].ok && this.cur[d >> 6u64][d & 63u64].lin.isAtom()) {
+      val x = this.cur[d >> 6u64][d & 63u64].lin.terms[0].atom
       this.setBoolDef(x, MfLinBoolDef(3u8, la, lb))
     }
     return
