@@ -13,7 +13,8 @@ checks results and prints timings. Pass `--reuse` to use the last CLI.
 To build the CLI separately, run
 `.lake/build/bin/clever c lib/nat/src/wasm/main.clvr --exe -o clever-nat-wasm`.
 The CLI prints three integers on success, giving parse and SSA time in ns,
-emission time in ns, and output bytes. File I/O is outside the timers.
+emission time in ns, and output bytes. File I/O is outside the timers. The
+first integer includes the optimizer.
 
 ```js
 import { readFileSync } from 'node:fs'
@@ -21,6 +22,31 @@ const bytes = readFileSync('lib/nat/tests/wasm/.work/example.wasm')
 const { instance } = await WebAssembly.instantiate(bytes)
 console.log(instance.exports.fib(12n)) // 144n
 ```
+
+`bench.mjs` compares size and speed with the LLVM and `--direct` routes on
+12 programs. It also checks that all routes return the same bytes:
+
+```sh
+node lib/nat/tests/wasm/run.mjs
+node lib/nat/tests/wasm/bench.mjs --build
+```
+
+## Pipeline
+
+1. `wasmOptimize` (`wasm_opt.clvr`) drops what no export reaches, folds
+   identical functions and runs the parent's scalar and loop passes. It
+   expands small constant memory calls and copies tiny leaf functions into
+   loops. Division by a constant stays a division because V8 has its own
+   strength reduction.
+2. `wLayout` (`wasm_emit.clvr`) places reachable globals and used stack
+   slots. Global addresses do not depend on reachability. Data segments
+   leave out long runs of zeros. Leaf functions address their frame below
+   the stack pointer without moving it.
+3. `wPlace` (`wasm_locals.clvr`) decides for every value: leave it on the
+   operand stack, compute it again, `local.tee` it at its first use, or give
+   it a local. Locals are shared by values that are not live together.
+4. `wFunction` (`wasm_struct.clvr`) nests blocks and loops. Only irreducible
+   graphs use a `br_table` dispatcher.
 
 ## Contract
 
@@ -33,6 +59,9 @@ console.log(instance.exports.fib(12n)) // 144n
   address checks at memory and table operations. Function addresses are
   nonzero table indices. JavaScript passes i64 values as BigInt. Use scalar
   wrappers for v128 values at the JavaScript boundary.
+* An address of 4 GiB or more traps. One check of a pointer serves all the
+  accesses that it dominates. Offsets up to 1024 go into the instruction,
+  where Wasm does not wrap them.
 * Results follow `ret` order. Projections use NatIR's separate integer and
   float/vector register indices. The shared text parser retains only the
   first header result. Definitions recover tuples from their returns. Use

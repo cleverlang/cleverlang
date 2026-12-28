@@ -1,24 +1,163 @@
 package natwasm
 import nat.*
 
-// NatIR pointers remain i64 in signatures, locals and memory. Check the
-// effective address before narrowing, including signed displacement wrap.
-partial fun wAddress(m: &M, l: &WLoc, o: &mut Buf<U8>, a: U32, off: U64) {
-  for (q in 0u64 until 2u64) {
-    l.get(m, o, a)
-    if (off != 0u64) { wl(o, off); o.push(124u8) }
-    if (q == 0u64) { wl(o, 0xffffffffu64); o.push(86u8); wtrapIf(o) }
+// Instructions write their operands themselves, so a call of wValue leaves
+// one value on the operand stack and may nest. wPeek writes an operand that
+// an instruction reads several times, and wDone ends that operand's use.
+
+partial fun wRemat(m: &M, p: &WPlan, l: &WLoc, o: &mut Buf<U8>, i: U64) {
+  val op = m.iOp[i]
+  val x = m.iImm[i]
+  if (op == O_CONST) { wconst(o, m.iTy[i], x) }
+  else if (op == O_GADDR) { wl(o, p.addr[x]) }
+  else if (op == O_FADDR) { wl(o, p.tableId[x]) }
+  else {
+    widx(o, 32u8, l.regs[WR_FRAME]); o.push(173u8)
+    if (p.offset[x] != 0u64) { wl(o, p.offset[x]); o.push(124u8) }
   }
-  o.push(167u8)
 }
 
-partial fun wAtomic(m: &M, l: &WLoc, o: &mut Buf<U8>, i: U64) {
+partial fun wPeek(m: &M, p: &WPlan, l: &WLoc, o: &mut Buf<U8>, v: U32) {
+  val k = m.li(v.toU64())
+  if (l.mode[k] == WM_REMAT) { wRemat(m, p, l, o, v.toU64()) }
+  else { widx(o, 32u8, l.slot[k] - 1u64) }
+}
+
+// raw allows garbage above the width of a subword.
+partial fun wValueAs(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  v: U32,
+  raw: Bool,
+  e: &mut Buf<U8>
+) {
+  val k = m.li(v.toU64())
+  if (l.mode[k] == WM_TREE) { l.uses[k] = 0u32; wInstruction(
+    m,
+    p,
+    c,
+    l,
+    o,
+    v.toU64(),
+    raw,
+    e
+  ); return }
+  if (l.mode[k] == WM_TEE) {
+    wInstruction(m, p, c, l, o, v.toU64(), false, e)
+    l.mode[k] = WM_LOCAL
+    if (l.slot[k] == 0u64) { val s = l.take(m.iTy[v.toU64()]); l.slot[k] = s }
+    widx(o, 34u8, l.slot[k] - 1u64)
+  } else { wPeek(m, p, l, o, v) }
+  l.done(m, v)
+}
+
+partial fun wValue(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  v: U32,
+  e: &mut Buf<U8>
+) {
+  wValueAs(m, p, c, l, o, v, false, e)
+}
+
+// Leave the block if the i32 on the stack is not zero.
+partial fun wTrapIf(l: &mut WLoc, o: &mut Buf<U8>) {
+  l.regs[WR_TRAP] = 1u64
+  widx(o, 13u8, l.regs[WR_LEVEL] - 1u64)
+}
+
+// Pointers are i64 in signatures, locals and memory. Turn the one on the
+// stack into an i32 and trap if it does not fit. A pointer that has a local
+// is checked once per path. stable is that local's value or NONE.
+partial fun wNarrow(m: &M, c: &Cfg, l: &mut WLoc, o: &mut Buf<U8>, stable: U32) {
+  val b = l.regs[WR_BLOCK].truncU32()
+  if (stable != NONE) {
+    val k = m.li(stable.toU64())
+    if (l.checked[k] == 0u32 || !m.dominates(c, l.checked[k] - 1u32, b)) {
+      l.checked[k] = b + 1u32
+      wl(o, 32u64); o.push(136u8); o.push(167u8); wTrapIf(l, o)
+      widx(o, 32u8, l.slot[k] - 1u64)
+    }
+    o.push(167u8)
+    return
+  }
+  val s = l.take(T_I64)
+  widx(o, 34u8, s - 1u64); wl(o, 32u64); o.push(136u8); o.push(167u8); wTrapIf(l, o)
+  widx(o, 32u8, s - 1u64); o.push(167u8)
+  l.give(s)
+}
+
+partial fun wPointer(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  v: U32,
+  pre: U64,
+  e: &mut Buf<U8>
+) {
+  val i = v.toU64()
+  val k = m.li(i)
+  val local = l.mode[k] == WM_LOCAL || l.mode[k] == WM_TEE
+  val fits = pre == 0u64 && wBound(m, v, 6u64) <= 0xffffffffu64
+  val wide = m.iTy[i] == T_I64
+  // The slot has to outlive the check, so end the use after it.
+  if (local && l.mode[k] == WM_TEE) {
+    wInstruction(m, p, c, l, o, i, false, e)
+    l.mode[k] = WM_LOCAL
+    if (l.slot[k] == 0u64) { val s = l.take(m.iTy[i]); l.slot[k] = s }
+    widx(o, 34u8, l.slot[k] - 1u64)
+  } else if (local) { wPeek(m, p, l, o, v) }
+  else { wValue(m, p, c, l, o, v, e) }
+  if (pre != 0u64) { wl(o, pre); o.push(124u8) }
+  if (fits) { if (wide) { o.push(167u8) } }
+  else { wNarrow(m, c, l, o, if (local && pre == 0u64) v else NONE) }
+  if (local) { l.done(m, v) }
+}
+
+// The i32 address of a load or store. Its immediate is l.disp.
+partial fun wAddress(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  e: &mut Buf<U8>
+) {
+  val j = m.li(i)
+  val frame = (l.form[j] & WA_FRAME) != 0u8
+  val base = l.base[j]
+  if (base == NONE) {
+    if (frame) { widx(o, 32u8, l.regs[WR_FRAME]) } else { wi(o, 0u64) }
+    return
+  }
+  wPointer(m, p, c, l, o, base, l.pre[j], e)
+  if (frame) { widx(o, 32u8, l.regs[WR_FRAME]); o.push(106u8) }
+}
+
+partial fun wAtomic(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  e: &mut Buf<U8>
+) {
   val op = m.iOp[i]
   if (op == O_FENCE) { widx(o, 254u8, 3u64); o.push(0u8); return }
   val t = if (op == O_ATST) m.iTy[m.iB[i].toU64()] else m.iTy[i]
-  wAddress(m, l, o, m.iA[i], 0u64)
-  if (op != O_ATLD) { l.get(m, o, m.iB[i]) }
-  if (op == O_ATCAS) { l.get(m, o, m.iC[i]) }
+  wPointer(m, p, c, l, o, m.iA[i], 0u64, e)
+  if (op != O_ATLD) { wValue(m, p, c, l, o, m.iB[i], e) }
+  if (op == O_ATCAS) { wValue(m, p, c, l, o, m.iC[i], e) }
   val base =
     if (op == O_ATLD) 16u64 else if (op == O_ATST) 23u64 else 30u64 + (op - O_ATADD).toU64() * 7u64
   val sub = if (t == T_I32) 0u64 else if (t == T_I64) 1u64 else if (t == T_I8) 2u64 else 3u64
@@ -69,26 +208,38 @@ partial fun wTuple(m: &M, p: &WPlan, l: &WLoc, i: U64): U64 {
   sig
 }
 
-partial fun wCall(m: &M, p: &WPlan, l: &WLoc, o: &mut Buf<U8>, i: U64, errors: &mut Buf<U8>) {
+partial fun wCall(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  e: &mut Buf<U8>
+) {
   val op = m.iOp[i]
   val x = m.iX[i]
-  for (j in 0u64 until m.listLen(x)) { l.get(m, o, m.listAt(x, j)) }
+  for (j in 0u64 until m.listLen(x)) { wValue(m, p, c, l, o, m.listAt(x, j), e) }
   var sig = m.iImm[i]
   if (op == O_CALLI) {
     sig = p.signature[i]
     if (sig >= m.fName.len && l.proj[m.li(i)] != 0u32) { sig = wTuple(m, p, l, i) }
-    wAddress(m, l, o, m.iA[i], 0u64)
-    widx(o, 17u8, sig); o.push(0u8)
+    wPointer(m, p, c, l, o, m.iA[i], 0u64, e)
+    widx(
+      o,
+      17u8,
+      if (sig < m.fName.len) p.typeId[sig] else p.signature[i] - m.fName.len
+    ); o.push(0u8)
   } else if (op == O_SYSCALL) { widx(o, 16u8, p.aux[i]); return }
   else { widx(o, 16u8, p.fnId[sig]) }
   // Pop results in reverse stack order. res2 indices count separately
   // within the integer and float/vector classes, including result zero.
   val head = l.proj[m.li(i)]
   if (sig >= m.fName.len) {
-    if (head != 0u32) { errors.append(b"indirect tuple needs a known signature in @") }
+    if (head != 0u32) { e.append(b"indirect tuple needs a known signature in @") }
     return
   }
-  if (!wMatches(m, p, l, i, sig)) { errors.append(b"call signature or res2 mismatch in @"); return }
+  if (!wMatches(m, p, l, i, sig)) { e.append(b"call signature or res2 mismatch in @"); return }
   val start = p.start[sig]
   val end = p.start[sig + 1u64]
   if (head == 0u32) {
@@ -106,14 +257,17 @@ partial fun wCall(m: &M, p: &WPlan, l: &WLoc, o: &mut Buf<U8>, i: U64, errors: &
   while (j > start) {
     j = j - 1u64
     var q = head
+    var last = 0u64
     while (q != 0u32) {
       val v = (q - 1u32).toU64()
-      if (m.iTy[v] == p.results[j] && m.iImm[v] == rank[j - start]) {
-        widx(o, 34u8, l.slot[m.li(v)])
+      if (m.iTy[v] == p.results[j] && m.iImm[v] == rank[j - start] && l.slot[m.li(v)] != 0u64) {
+        if (last != 0u64) { widx(o, 34u8, last - 1u64) }
+        last = l.slot[m.li(v)]
       }
       q = l.link[m.li(v)]
     }
-    if (j != start) { o.push(26u8) }
+    if (last != 0u64) { widx(o, if (j == start) 34u8 else 33u8, last - 1u64) }
+    else if (j != start) { o.push(26u8) }
   }
 }
 
@@ -163,73 +317,110 @@ partial fun wFloat(op: U8, t: U8): U8 {
 }
 
 // Duplicate the subword into both halves, then shift by a reduced count.
-partial fun wRotate(m: &M, l: &WLoc, o: &mut Buf<U8>, i: U64) {
+partial fun wRotate(m: &M, p: &WPlan, l: &mut WLoc, o: &mut Buf<U8>, i: U64) {
   val width = tyBits(m.iTy[i])
-  l.get(m, o, m.iA[i]); l.get(m, o, m.iA[i])
+  wPeek(m, p, l, o, m.iA[i]); wPeek(m, p, l, o, m.iA[i])
   wi(o, width); o.push(116u8); o.push(114u8)
   if (m.iOp[i] == O_ROTL) { wi(o, 0u64) }
-  l.get(m, o, m.iB[i])
+  wPeek(m, p, l, o, m.iB[i])
   if (m.iTy[m.iB[i].toU64()] == T_I64) { o.push(167u8) }
   if (m.iOp[i] == O_ROTL) { o.push(107u8) }
   wi(o, width - 1u64); o.push(113u8); o.push(118u8)
 }
 
-partial fun wSwap(m: &M, l: &WLoc, o: &mut Buf<U8>, i: U64) {
+// Swap neighbours at every width below the word. Rotation finishes a word.
+partial fun wSwap(m: &M, p: &WPlan, l: &mut WLoc, o: &mut Buf<U8>, i: U64) {
   val t = m.iTy[i]
-  val n = tySize(t)
-  for (k in 0u64 until n) {
-    l.get(m, o, m.iA[i])
-    if (k != 0u64) { wconst(o, t, k * 8u64); o.push(wBinary(O_LSHR, t)) }
-    wconst(o, t, 255u64); o.push(wBinary(O_AND, t))
-    if (k + 1u64 < n) { wconst(o, t, (n - k - 1u64) * 8u64); o.push(wBinary(O_SHL, t)) }
-    if (k != 0u64) { o.push(wBinary(O_OR, t)) }
+  val a = m.iA[i]
+  if (t <= T_I8) { wPeek(m, p, l, o, a); return }
+  if (t == T_I16) {
+    wPeek(
+      m,
+      p,
+      l,
+      o,
+      a
+    ); wi(o, 8u64); o.push(116u8); wPeek(m, p, l, o, a); wi(o, 8u64); o.push(118u8); o.push(114u8)
+    return
   }
+  if (t == T_I32) {
+    wPeek(m, p, l, o, a); wi(o, 8u64); o.push(119u8); wi(o, 0x00ff00ffu64); o.push(113u8)
+    wPeek(
+      m,
+      p,
+      l,
+      o,
+      a
+    ); wi(o, 24u64); o.push(119u8); wi(o, 0xff00ff00u64); o.push(113u8); o.push(114u8)
+    return
+  }
+  val s = l.take(T_I64)
+  for (k in 0u64 until 2u64) {
+    val mask = if (k == 0u64) 0x00ff00ff00ff00ffu64 else 0x0000ffff0000ffffu64
+    val by = if (k == 0u64) 8u64 else 16u64
+    for (h in 0u64 until 2u64) {
+      if (k == 0u64) { wPeek(m, p, l, o, a) } else { widx(o, 32u8, s - 1u64) }
+      if (h == 1u64) { wl(o, by); o.push(136u8) }
+      wl(o, mask); o.push(131u8)
+      if (h == 0u64) { wl(o, by); o.push(134u8) }
+    }
+    o.push(132u8)
+    if (k == 0u64) { widx(o, 33u8, s - 1u64) }
+  }
+  wl(o, 32u64); o.push(137u8)
+  l.give(s)
 }
 
-// High word of a product. For i64 split into unsigned low and signed
-// (or unsigned) high limbs. Each intermediate fits in one 64-bit word.
-partial fun wLimb(m: &M, l: &WLoc, o: &mut Buf<U8>, v: U32, high: Bool, shift: U8, k: U64) {
-  l.get(m, o, v)
-  if (isVecTy(m.iTy[v.toU64()])) { wLane(o, T_V64X2, k, false) }
-  if (high) { wl(o, 32u64); o.push(shift) }
-  else { wl(o, 0xffffffffu64); o.push(131u8) }
-}
-
-partial fun wMulHigh(m: &M, l: &WLoc, o: &mut Buf<U8>, i: U64, k: U64) {
+// High word of a product. For i64 split into unsigned low and signed (or
+// unsigned) high limbs. With mid = high * low + (low * low >> 32), the
+// result is high * high + (mid >> 32) + (low * high + low 32 bits of mid
+// >> 32). Each intermediate fits in one 64-bit word.
+partial fun wMulHigh(m: &M, p: &WPlan, l: &mut WLoc, o: &mut Buf<U8>, i: U64, k: U64) {
   val a = m.iA[i]
   val b = m.iB[i]
   val t = laneTy(m.iTy[i])
+  val vec = isVecTy(m.iTy[i])
   val sign = m.iOp[i] == O_SMULH
   val shift = if (sign) 135u8 else 136u8
   if (t != T_I64) {
     for (j in 0u64 until 2u64) {
-      l.get(m, o, if (j == 0u64) a else b)
-      if (isVecTy(m.iTy[i])) { wLane(o, m.iTy[i], k, false) }
+      wPeek(m, p, l, o, if (j == 0u64) a else b)
+      if (vec) { wLane(o, m.iTy[i], k, false) }
       if (sign) { wsign(o, t) }
       o.push(if (sign) 172u8 else 173u8)
     }
     o.push(126u8); wl(o, tyBits(t)); o.push(shift); o.push(167u8)
     return
   }
-  wLimb(m, l, o, a, true, shift, k); wLimb(m, l, o, b, true, shift, k); o.push(126u8)
+  var s = Buf<U64>()
+  for (j in 0u64 until 5u64) { val x = l.take(T_I64); s.push(x - 1u64) }
+  // s = [a low, a high, b low, b high, mid]
   for (j in 0u64 until 2u64) {
-    wLimb(m, l, o, a, true, shift, k); wLimb(m, l, o, b, false, shift, k); o.push(126u8)
-    wLimb(m, l, o, a, false, shift, k); wLimb(m, l, o, b, false, shift, k); o.push(126u8)
-    wl(o, 32u64); o.push(136u8); o.push(124u8)
-    if (j != 0u64) {
-      wl(o, 0xffffffffu64); o.push(131u8)
-      wLimb(
-        m,
-        l,
-        o,
-        a,
-        false,
-        shift,
-        k
-      ); wLimb(m, l, o, b, true, shift, k); o.push(126u8); o.push(124u8)
-    }
-    wl(o, 32u64); o.push(shift); o.push(124u8)
+    val v = if (j == 0u64) a else b
+    wPeek(m, p, l, o, v); if (vec) { wLane(o, T_V64X2, k, false) }
+    widx(
+      o,
+      34u8,
+      s[2u64 * j + 1u64]
+    ); wl(o, 0xffffffffu64); o.push(131u8); widx(o, 33u8, s[2u64 * j])
+    widx(
+      o,
+      32u8,
+      s[2u64 * j + 1u64]
+    ); wl(o, 32u64); o.push(shift); widx(o, 33u8, s[2u64 * j + 1u64])
   }
+  widx(o, 32u8, s[1u64]); widx(o, 32u8, s[2u64]); o.push(126u8)
+  widx(
+    o,
+    32u8,
+    s[0u64]
+  ); widx(o, 32u8, s[2u64]); o.push(126u8); wl(o, 32u64); o.push(136u8); o.push(124u8)
+  widx(o, 34u8, s[4u64]); wl(o, 32u64); o.push(shift)
+  widx(o, 32u8, s[1u64]); widx(o, 32u8, s[3u64]); o.push(126u8); o.push(124u8)
+  widx(o, 32u8, s[4u64]); wl(o, 0xffffffffu64); o.push(131u8)
+  widx(o, 32u8, s[0u64]); widx(o, 32u8, s[3u64]); o.push(126u8); o.push(124u8)
+  wl(o, 32u64); o.push(shift); o.push(124u8)
+  for (j in 0u64 until 5u64) { l.give(s[j] + 1u64) }
 }
 
 partial fun wResize(o: &mut Buf<U8>, from: U8, to: U8) {
@@ -237,118 +428,266 @@ partial fun wResize(o: &mut Buf<U8>, from: U8, to: U8) {
   if (from != T_I64 && to == T_I64) { o.push(173u8) }
 }
 
-partial fun wCarry(m: &M, l: &WLoc, o: &mut Buf<U8>, i: U64) {
+partial fun wZero(m: &M, v: U32): Bool = m.isC(v) && (m.cv(v) & tyMask(m.iTy[v.toU64()])) == 0u64
+
+// Carry out of a + b + c, or borrow out of a - b - c.
+partial fun wCarry(m: &M, p: &WPlan, l: &mut WLoc, o: &mut Buf<U8>, i: U64) {
   val a = m.iA[i]
   val b = m.iB[i]
   val c = m.iC[i]
   val t = m.iTy[a.toU64()]
-  val op = m.iOp[i]
-  val add = op == O_ADC || op == O_ADCO
+  val add = m.iOp[i] == O_ADCO
   val bin = wBinary(if (add) O_ADD else O_SUB, t)
-  l.get(m, o, a); l.get(m, o, b)
-  if (op == O_ADC || op == O_SBC) {
-    o.push(bin)
-    l.get(m, o, c); wResize(o, m.iTy[c.toU64()], t); o.push(bin)
-  } else {
-    // carry = sum < a || (sum == MAX && cin), borrow = a < b || (a == b && cin)
-    if (add) { o.push(bin); wmask(o, t); l.get(m, o, a) }
-    wCompare(o, t, CC_ULT)
-    l.get(m, o, a); l.get(m, o, b)
+  // carry = sum < a || (sum == MAX && cin), borrow = a < b || (a == b && cin)
+  wPeek(m, p, l, o, a); wPeek(m, p, l, o, b)
+  if (add) { o.push(bin); wmask(o, t); wPeek(m, p, l, o, a) }
+  wCompare(o, t, CC_ULT)
+  if (!wZero(m, c)) {
+    wPeek(m, p, l, o, a); wPeek(m, p, l, o, b)
     if (add) { o.push(bin); wmask(o, t); wconst(o, t, tyMask(t)) }
     wCompare(o, t, CC_EQ)
-    l.get(m, o, c); wResize(o, m.iTy[c.toU64()], T_I32)
-    o.push(113u8); o.push(114u8); wResize(o, T_I32, m.iTy[i])
+    wPeek(m, p, l, o, c); wResize(o, m.iTy[c.toU64()], T_I32)
+    o.push(113u8); o.push(114u8)
   }
+  wResize(o, T_I32, m.iTy[i])
 }
 
+partial fun wOpposite(cc: U64): U64 =
+  if (cc == CC_EQ) CC_NE else if (cc == CC_NE) CC_EQ else if (cc == CC_ULT) CC_UGE else if (cc == CC_UGE) CC_ULT
+else if (cc == CC_ULE) CC_UGT else if (cc == CC_UGT) CC_ULE else if (cc == CC_SLT) CC_SGE else if (cc == CC_SGE) CC_SLT
+else if (cc == CC_SLE) CC_SGT else CC_SLE
+
+// Leave a condition. loose permits any nonzero i32 for true.
+partial fun wCompared(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  invert: Bool,
+  loose: Bool,
+  e: &mut Buf<U8>
+) {
+  val at = m.iTy[m.iA[i].toU64()]
+  val cc = if (invert) wOpposite(m.iImm[i]) else m.iImm[i]
+  val sign = isIntTy(at) && cc >= CC_SLT
+  wValue(m, p, c, l, o, m.iA[i], e)
+  if (isIntTy(at) && wZero(m, m.iB[i]) && (cc == CC_EQ || (cc == CC_NE && loose && at != T_I64))) {
+    l.done(m, m.iB[i])
+    if (cc == CC_EQ) { o.push(if (at == T_I64) 80u8 else 69u8) }
+    return
+  }
+  if (sign) { wsign(o, at) }
+  wValue(m, p, c, l, o, m.iB[i], e); if (sign) { wsign(o, at) }
+  wCompare(o, at, cc)
+}
+
+partial fun wCondition(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  v: U32,
+  invert: Bool,
+  e: &mut Buf<U8>
+) {
+  val i = v.toU64()
+  val k = m.li(i)
+  if (l.mode[k] == WM_TREE) {
+    val op = m.iOp[i]
+    if (op == O_ICMP || (op == O_FCMP && (m.iImm[i] <= CC_NE || !invert))) {
+      l.uses[k] = 0u32
+      wCompared(m, p, c, l, o, i, invert, true, e)
+      return
+    }
+    if (op == O_XOR && m.isC(m.iB[i]) && (m.cv(m.iB[i]) & 1u64) == 1u64 && m.iTy[i] == T_I1) {
+      l.uses[k] = 0u32
+      l.done(m, m.iB[i])
+      wCondition(m, p, c, l, o, m.iA[i], !invert, e)
+      return
+    }
+  }
+  wValue(m, p, c, l, o, v, e)
+  if (invert) { o.push(69u8) }
+}
+
+partial fun wLoad(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  sign: Bool,
+  wide: Bool,
+  e: &mut Buf<U8>
+) {
+  wAddress(m, p, c, l, o, i, e)
+  wmem(o, m.iTy[i], false, sign, wide, l.disp[m.li(i)])
+}
+
+// Does the operation leave zeros above a subword, given such operands?
+partial fun wClean(m: &M, i: U64): Bool {
+  val op = m.iOp[i]
+  if (op == O_LOAD) { return m.iTy[i] != T_I1 }
+  if (op == O_CALL) { return m.fDefined[m.iImm[i]] != 0u8 }
+  op == O_AND || op == O_OR || op == O_XOR || op == O_LSHR || op == O_UDIV || op == O_UREM ||
+    op == O_CONST || op == O_COPY ||
+    op == O_ICMP || op == O_FCMP || op == O_SELECT || op == O_ZEXT || op == O_UMIN ||
+    op == O_UMAX || op == O_EXTRACT ||
+    op == O_ADCO || op == O_SBCO || (op >= O_CLZ && op <= O_POPCNT) ||
+    (isAtomicOp(op) && m.iTy[i] != T_I1)
+}
+
+// Write instruction i. A value stays on the operand stack.
 partial fun wInstruction(
   m: &M,
   p: &WPlan,
-  l: &WLoc,
+  c: &Cfg,
+  l: &mut WLoc,
   o: &mut Buf<U8>,
   i: U64,
-  errors: &mut Buf<U8>
+  raw: Bool,
+  e: &mut Buf<U8>
 ) {
   val op = m.iOp[i]
   val t = m.iTy[i]
   val a = m.iA[i]
   val b = m.iB[i]
   val x = m.iImm[i]
-  val j = m.li(i)
-  if (op == O_NOP || op == O_PARAM || op == O_PHI || op == O_RES2) { return }
   val at = if (a == NONE) T_VOID else m.iTy[a.toU64()]
+  val sub = t > T_VOID && t < T_I32
   // The shared text parser permits one to three inputs for plain ops.
   // Reject missing operands before indexing the arenas.
   if (((op >= O_ADD && op <= O_SMULH) || (op >= O_FADD && op <= O_FDIV) ||
       op == O_FMIN || op == O_FMAX || op == O_UMIN || op == O_UMAX ||
       op == O_VCMPEQ || op == O_VCMGT || op == O_VCMHI || op == O_VTBL1) && b == NONE) {
-    errors.append(b"missing binary operand in @"); return
+    e.append(b"missing binary operand in @"); return
   }
   if (((op >= O_ADC && op <= O_SBCO) || op == O_FMA || op == O_VBSL) && m.iC[i] == NONE) {
-    errors.append(b"missing ternary operand in @"); return
+    e.append(b"missing ternary operand in @"); return
   }
-  if (op == O_CONST) { wconst(o, t, x) }
-  else if (op == O_GADDR) {
-    if (x >= p.addr.len) { errors.append(b"unknown global in @"); return }
-    wl(o, p.addr[x])
-  }
-  else if (op == O_SLOTADDR) { widx(o, 35u8, 0u64); wl(o, p.offset[x]); o.push(124u8) }
-  else if (op == O_FADDR) { wl(o, p.tableId[x]) }
-  else if (op == O_LOAD) {
-    wAddress(m, l, o, a, x)
-    val nxt = m.iNext[i].toU64()
-    if (l.stack[j] == 1u8 && t >= T_I8 && t <= T_I32 &&
-        (m.iOp[nxt] == O_SEXT || m.iOp[nxt] == O_ZEXT)) {
-      wmem(o, t, false, m.iOp[nxt] == O_SEXT, m.iTy[nxt] == T_I64, 0u64)
-      return
+  if (op == O_GADDR && x >= p.addr.len) { e.append(b"unknown global in @"); return }
+  if (op == O_CONST || op == O_GADDR || op == O_FADDR || op == O_SLOTADDR) { wRemat(
+    m,
+    p,
+    l,
+    o,
+    i
+  ); return }
+  if (op == O_LOAD) { wLoad(m, p, c, l, o, i, false, false, e) }
+  else if (op == O_STORE) {
+    wAddress(m, p, c, l, o, i, e)
+    val k = m.li(a.toU64())
+    val from = m.iA[a.toU64()]
+    // The narrowing store does the truncation.
+    if (isIntTy(at) && m.iOp[a.toU64()] == O_TRUNC && l.mode[k] == WM_TREE && m.iTy[from.toU64()] == T_I64 && at != T_I1) {
+      l.uses[k] = 0u32
+      wValue(m, p, c, l, o, from, e)
+      o.push(if (at == T_I8) 60u8 else if (at == T_I16) 61u8 else 62u8)
+      o.push(at - T_I8); wu(o, l.disp[m.li(i)])
+    } else {
+      wValueAs(m, p, c, l, o, a, at == T_I8 || at == T_I16, e)
+      wmem(o, at, true, false, false, l.disp[m.li(i)])
     }
-    wmem(o, t, false, false, false, 0u64)
-  } else if (op == O_STORE) {
-    wAddress(m, l, o, b, x); l.get(m, o, a); wmem(o, at, true, false, false, 0u64)
-  } else if (isAtomicOp(op)) { wAtomic(m, l, o, i) }
-  else if (op == O_CALL || op == O_CALLI || op == O_SYSCALL) { wCall(m, p, l, o, i, errors) }
-  else if (op == O_TRAPIF) { l.get(m, o, a); wtrapIf(o) }
-  else if (op == O_COPY) { l.get(m, o, a) }
+  } else if (isAtomicOp(op)) { wAtomic(m, p, c, l, o, i, e) }
+  else if (op == O_CALL || op == O_CALLI || op == O_SYSCALL) { wCall(m, p, c, l, o, i, e) }
+  else if (op == O_TRAPIF) { wCondition(m, p, c, l, o, a, false, e); wTrapIf(l, o) }
+  else if (op == O_COPY) { wValue(m, p, c, l, o, a, e) }
   else if (op == O_SELECT) {
-    l.get(m, o, b); l.get(m, o, m.iC[i]); l.get(m, o, a); o.push(27u8)
-  } else if (op == O_BITCAST && isVecTy(at) && isVecTy(t)) { l.get(m, o, a) }
-  else if (isVecTy(t) || isVecTy(at)) { wVector(m, p, l, o, i, errors) }
+    wValue(m, p, c, l, o, b, e); wValue(
+      m,
+      p,
+      c,
+      l,
+      o,
+      m.iC[i],
+      e
+    ); wCondition(m, p, c, l, o, a, false, e); o.push(27u8)
+  } else if (op == O_BITCAST && isVecTy(at) && isVecTy(t)) { wValue(m, p, c, l, o, a, e) }
+  else if (isVecTy(t) || isVecTy(at)) { wVector(m, p, c, l, o, i, e) }
   else if (op >= O_ZEXT && op <= O_BITCAST) {
-    val fused = (op == O_SEXT || op == O_ZEXT) && at >= T_I8 && at <= T_I32 &&
-      l.stack[m.li(a.toU64())] != 0u8 && m.iOp[a.toU64()] == O_LOAD
-    if (!fused) { l.get(m, o, a); wCast(o, op, at, t) }
-  } else if (op == O_ICMP || op == O_FCMP) {
-    l.get(m, o, a); if (x >= CC_SLT) { wsign(o, at) }
-    l.get(m, o, b); if (x >= CC_SLT) { wsign(o, at) }
-    wCompare(o, at, x)
-  } else if (op == O_UMIN || op == O_UMAX) {
-    l.get(m, o, a); l.get(m, o, b); l.get(m, o, a); l.get(m, o, b)
-    wCompare(o, t, if (op == O_UMIN) CC_ULT else CC_UGT); o.push(27u8)
-  } else if (op == O_UMULH || op == O_SMULH) { wMulHigh(m, l, o, i, 0u64) }
-  else if (op >= O_ADC && op <= O_SBCO) { wCarry(m, l, o, i) }
-  else if (op == O_BSWAP) { wSwap(m, l, o, i) }
-  else if (op >= O_CLZ && op <= O_POPCNT) {
-    l.get(m, o, a)
+    val k = m.li(a.toU64())
+    if ((op == O_SEXT || op == O_ZEXT) && at >= T_I8 && at <= T_I32 && l.mode[k] == WM_TREE && m.iOp[a.toU64()] == O_LOAD) {
+      l.uses[k] = 0u32
+      wLoad(m, p, c, l, o, a.toU64(), op == O_SEXT, t == T_I64, e)
+    } else { wValueAs(
+      m,
+      p,
+      c,
+      l,
+      o,
+      a,
+      op == O_TRUNC || (op == O_SEXT && at != T_I1),
+      e
+    ); wCast(o, op, at, t) }
+  } else if (op == O_ICMP || op == O_FCMP) { wCompared(m, p, c, l, o, i, false, false, e) }
+  else if (op == O_XOR && t == T_I1 && m.isC(b) && (m.cv(b) & 1u64) == 1u64) {
+    l.done(m, b); wCondition(m, p, c, l, o, a, true, e)
+  } else if (op == O_ADC || op == O_SBC) {
+    val bin = wBinary(if (op == O_ADC) O_ADD else O_SUB, t)
+    wValue(m, p, c, l, o, a, e); wValue(m, p, c, l, o, b, e); o.push(bin)
+    if (wZero(m, m.iC[i])) { l.done(m, m.iC[i]) }
+    else { wValue(m, p, c, l, o, m.iC[i], e); wResize(o, m.iTy[m.iC[i].toU64()], t); o.push(bin) }
+  } else if (op >= O_CLZ && op <= O_POPCNT) {
+    wValue(m, p, c, l, o, a, e)
     if (t < T_I32 && op == O_CTZ) { wi(o, 1u64 << tyBits(t)); o.push(114u8) }
     o.push((if (t == T_I64) 121u8 else 103u8) + (op - O_CLZ))
     if (t < T_I32 && op == O_CLZ) { wi(o, 32u64 - tyBits(t)); o.push(107u8) }
-  } else if ((op == O_ROTL || op == O_ROTR) && t < T_I32) { wRotate(m, l, o, i) }
-  else if (op >= O_ADD && op <= O_ROTL) {
-    l.get(m, o, a)
+  } else if (op >= O_ADD && op <= O_ROTL && !(op >= O_ROTR && t < T_I32)) {
+    val low = sub &&
+      (op == O_ADD || op == O_SUB || op == O_MUL || op == O_SHL || (op == O_AND && m.isC(b)) ||
+          (raw && (op == O_AND || op == O_OR || op == O_XOR)))
+    wValueAs(m, p, c, l, o, a, low, e)
     if (op == O_SDIV || op == O_SREM || op == O_ASHR) { wsign(o, t) }
-    l.get(m, o, b)
+    wValueAs(m, p, c, l, o, b, low && op != O_SHL, e)
     if (op == O_SDIV || op == O_SREM) { wsign(o, t) }
     if (op >= O_SHL) { wResize(o, m.iTy[b.toU64()], t) }
     o.push(wBinary(op, t))
   } else if (op >= O_FADD && op <= O_FABS) {
-    l.get(m, o, a)
-    if (b != NONE) { l.get(m, o, b) }
-    if (op == O_FMA) { l.get(m, o, m.iC[i]); widx(o, 16u8, p.aux[i]) }
+    wValue(m, p, c, l, o, a, e)
+    if (b != NONE) { wValue(m, p, c, l, o, b, e) }
+    if (op == O_FMA) { wValue(m, p, c, l, o, m.iC[i], e); widx(o, 16u8, p.aux[i]) }
     else { o.push(wFloat(op, t)) }
-  } else { errors.append(b"unsupported instruction in @"); return }
-  if (t != T_VOID) {
-    if (l.stack[j] == 2u8) { o.push(26u8); return }
-    wmask(o, t)
-    if (l.stack[j] == 0u8) { widx(o, 33u8, l.slot[j]) }
+  } else {
+    if (op == O_UMIN || op == O_UMAX) {
+      wPeek(m, p, l, o, a); wPeek(m, p, l, o, b); wPeek(m, p, l, o, a); wPeek(m, p, l, o, b)
+      wCompare(o, t, if (op == O_UMIN) CC_ULT else CC_UGT); o.push(27u8)
+    } else if (op == O_UMULH || op == O_SMULH) { wMulHigh(m, p, l, o, i, 0u64) }
+    else if (op == O_ADCO || op == O_SBCO) { wCarry(m, p, l, o, i) }
+    else if (op == O_BSWAP) { wSwap(m, p, l, o, i) }
+    else if (op == O_ROTL || op == O_ROTR) { wRotate(m, p, l, o, i) }
+    else { e.append(b"unsupported instruction in @"); return }
+    wDone(m, l, i)
   }
+  if (sub && !raw && !wClean(m, i)) { wmask(o, t) }
+}
+
+// End the uses of an instruction written with wPeek.
+partial fun wDone(m: &M, l: &mut WLoc, i: U64) {
+  if (m.iA[i] != NONE) { l.done(m, m.iA[i]) }
+  if (m.iB[i] != NONE) { l.done(m, m.iB[i]) }
+  if (m.iC[i] != NONE) { l.done(m, m.iC[i]) }
+}
+
+partial fun wStatement(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  e: &mut Buf<U8>
+) {
+  val op = m.iOp[i]
+  val k = m.li(i)
+  val mode = l.mode[k]
+  if (op == O_NOP || op == O_PARAM || op == O_PHI || op == O_RES2 || (mode != WM_LOCAL && mode != WM_DROP)) { return }
+  wInstruction(m, p, c, l, o, i, mode == WM_DROP, e)
+  if (m.iTy[i] == T_VOID) { return }
+  if (mode == WM_DROP) { o.push(26u8); return }
+  if (l.slot[k] == 0u64) { val s = l.take(m.iTy[i]); l.slot[k] = s }
+  widx(o, 33u8, l.slot[k] - 1u64)
 }
