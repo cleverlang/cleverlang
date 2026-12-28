@@ -1,0 +1,37 @@
+// Atomic and plain U32 buffers in one shader: `clever wgsl` declares only the arrays that
+// atomicAdd writes `atomic<u32>`. Run by tests/gpu/wgsl_atomics.py on every target.
+@gpu data Sample(val position: Float3, val weight: U32)
+
+@compute @workgroup_size(64)
+fun tally(@builtin(local_invocation_index) lane: U32,
+    @binding(0) samples: &Array<Sample>, @binding(1) counts: &mut Array<U32>,
+    @binding(2) order: &mut Array<U32, 64>, @binding(3) total: &mut Array<U32, 4>) {
+  @shared var bins: Array<U32, 8>
+  @shared var weights: Array<U32, 64>
+  weights[lane] = samples[lane].weight
+  if (lane == 0u32) { total[1u32] = 40u32 }
+  workgroupBarrier()
+  // an atomicAdd inside the index of a plain store, and one whose operand reads its own array
+  order[atomicAdd(total[0u32], 1u32) & 63u32] = 1u32
+  val before = atomicAdd(bins[weights[lane] & 7u32], weights[lane])
+  workgroupBarrier()
+  if (lane < 8u32) {
+    counts[lane] = bins[lane] +% 100u32
+    counts[lane] +%= 1u32
+  }
+  workgroupBarrier()
+  // past the end of the unsized buffer: clamped to its last element
+  val last = atomicAdd(counts[lane +% 1000u32], 1u32)
+  if (lane == 0u32) {
+    total[1u32] = total[1u32] +% 2u32
+    total[2u32] = bins[1u32]
+  }
+  if (last >= 0x80000000u32 || before >= 0x80000000u32) { order[0u32] = atomicAdd(total[3u32], 1u32) }
+}
+
+// The same slot is an ordinary buffer in an entry point without atomicAdd.
+@compute @workgroup_size(1)
+fun reset(@binding(1) counts: &mut Array<U32>, @binding(3) total: &mut Array<U32, 4>) {
+  counts[0u32] = 0u32
+  total[0u32] = 0u32
+}

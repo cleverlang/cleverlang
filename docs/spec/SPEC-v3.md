@@ -3732,7 +3732,11 @@ Shader entry points (`@compute`, `@vertex`, `@fragment`) take three further tool
   function constant `n`, SPIR-V `SpecId n`, WGSL `@id(n) override`). The driver then removes the code
   the value rules out. Unset, it reads as all ones, so a feature mask defaults to every feature.
 - `atomicAdd(buffer[i], x): U32` adds to a `U32` element of a writable binding or `@shared` array and
-  returns the old value (relaxed order). Metal and SPIR-V; `clever wgsl` rejects it.
+  returns the old value (relaxed order). `clever wgsl` declares the arrays it writes
+  `array<atomic<u32>>` and reads and writes their elements with `atomicLoad` and `atomicStore`; WGSL
+  has no atomics in a vertex shader, so it is rejected there.
+- `Array<T>` buffers have a length the host chooses. In WGSL it is `arrayLength` of the binding, and
+  the reflection has no `cs_lengths` buffer. `clever wgsl` rejects `Array<Texture2D>` tables.
 - A shift amount is a constant below 32 or `n & c` with such a constant `c`.
 - `rayQueryTraceAny(scene, origin, direction, tmin, tmax, mask)` stops at the first opaque hit, for
   visibility rays; which hit it reports is unspecified. Metal and SPIR-V.
