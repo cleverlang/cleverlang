@@ -93,7 +93,7 @@ CleverLang launches in waves of real software, raced against what it replaces.
 | [clever-pq](https://github.com/cleverlang/clever-pq) | ML-KEM and ML-DSA (FIPS 203, 204): 51 wins and 0 losses across 15 operations against OpenSSL, liboqs, RustCrypto and libcrux |
 | [clever-tls13](https://github.com/cleverlang/clever-tls13) | TLS 1.3 with the X25519MLKEM768 hybrid key exchange, at 2.17× OpenSSL's handshake speed |
 
-More waves follow: the network, the foundations, data and media. The compiler itself is also written in CleverLang: [cleverc](https://github.com/cleverlang/cleverc) runs in your browser (experimental).
+More waves follow: the network, the foundations, data and media. The compiler itself is also written in CleverLang: [cleverc](https://github.com/cleverlang/cleverc) runs in your browser (experimental); its source is in [lib/cleverc](lib/cleverc/README.md).
 
 ## Get started
 
@@ -120,7 +120,7 @@ clever prove examples/goldilocks_laws.clvr   # prove every law
 clever c tests/io/hello.clvr --exe -o hello && ./hello
 ```
 
-With [the NatIR backend](docs/NATIR.md), `clever c tests/io/hello.clvr --exe --natir -o hello` writes a native executable for macOS ARM64 or Linux ARM64 and x86-64.
+With [the NatIR backend](docs/NATIR.md), `clever c tests/io/hello.clvr --exe --natir -o hello` writes a native executable for macOS ARM64 or Linux ARM64 and x86-64. `clever wasm F --nat -o F.wasm` is the same for WebAssembly. Neither runs LLVM or `clang` for your program; building the backend the first time does. The compilers and backends in this repository, and how long they take, are in [Compile speed in 0.5](docs/COMPILE_SPEED_05.md).
 
 Then read [the book](docs/book/README.md): a [quickstart](docs/book/01-quickstart.md), a [language tour](docs/book/02-language-tour.md), and a guide [for Rust, Kotlin and Lean programmers](docs/book/07-coming-from-rust-kotlin-lean.md).
 

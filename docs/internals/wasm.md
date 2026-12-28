@@ -1,4 +1,4 @@
-# The two wasm routes
+# The wasm routes
 
 ## `clever wasm F -o out.wasm`: through LLVM (the default)
 
@@ -39,6 +39,17 @@ coalescing, peephole rewrites, instruction selection) are proven to refine their
 (`proofs/wasm_audit.lean`). It does not emit float primitives (a module that needs one is refused, and `clever wasm` without
 `--direct` compiles it), and its modules are larger than LLVM's.
 Design, proofs and measurements: [perf/WASM-DIRECT.md](../perf/WASM-DIRECT.md).
+
+## `clever wasm F --nat -o out.wasm`: through NatIR
+
+Flow becomes NatIR, as for `clever c --natir`, and `lib/nat/src/wasm` (`natwasm`, a CleverLang program)
+writes the module: no clang, LLVM or wasm-opt. `clever` builds `natwasm` once into the build cache. The
+module has the ABI of the other two routes. Floats and SIMD are emitted; `fma` is computed in software, since
+wasm has no such instruction. `Vec` values reach `natwasm` already split into scalars, so programs that depend on
+SIMD, like ChaCha20-Poly1305, are slower than with the other routes. Exports and imports cannot have `Vec`
+parameters or results, and imports come from `env` only. Nothing about this route is proven; it is tested on
+`tests/cases` (`python3 tests/natir/wasm.py --cases`). `cleverc exe F -o out.wasm` uses the same emitter in one
+process. Sizes and speed: [COMPILE_SPEED_05.md](../COMPILE_SPEED_05.md).
 
 An earlier, unverified direct emitter was removed on 2026-11-14; the wasm-only optimizer steps
 in [OPTIMIZER.md](../guides/OPTIMIZER.md) were written for it.
