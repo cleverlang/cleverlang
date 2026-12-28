@@ -13,7 +13,7 @@ partial fun mfSigLimbs(ts: &Buf<FTy>,split: Bool): U64 {
   if (split) { for (j in 0u64 until ts.len) { if (mfSame(ts[j],mfBv(64))) { n = n+1 } } }
   n
 }
-data MfVEnv(val cfg: MfValidation,val tys: Buf<FTy>,val declared: Bytes,val writes: Buf<U64>,val labels: Buf<Bytes>,val error: Bytes)
+data MfVEnv(val cfg: MfValidation,val tys: Buf<FTy>,val declared: Bytes,val writes: Buf<U64>,val labels: Buf<Bytes>,val error: Bytes,val datas: FlowIndex)
 partial fun MfVEnv.fail(&mut this,msg: Bytes) { if (this.error.len == 0) { this.error = msg } }
 partial fun MfVEnv.localTy(&mut this,d: U64): FTy {
   if (d >= this.tys.len || this.declared[d] == 0) {
@@ -65,24 +65,27 @@ partial fun MfVEnv.addr(&mut this,a: FAddr) {
     }
   }
 }
+partial fun mfWho(name: &Bytes,prim: Bool): Bytes = ll2(if (prim) b"primitive " else b"call of ",name)
 partial fun MfVEnv.signature(&mut this,args: &Buf<FOp>,ds: &Buf<U64>,ps: &Buf<FTy>,rs: &Buf<FTy>,name: &Bytes,prim: Bool) {
-  val who = ll2(if (prim) b"primitive " else b"call of ",name)
   if (prim) {
     val p = lprim(name)
     val split = this.cfg.limb == 32 && p.words.len != 0 && feq(p.words[0],b"float")
-    if (mfSigLimbs(ps,split) != args.len) { this.fail(ll2(who,b": argument count")); return }
-    if (mfSigLimbs(rs,split) != ds.len) { this.fail(ll2(who,b": result count")); return }
+    if (mfSigLimbs(ps,split) != args.len) { this.fail(ll2(mfWho(name,prim),b": argument count")); return }
+    if (mfSigLimbs(rs,split) != ds.len) { this.fail(ll2(mfWho(name,prim),b": result count")); return }
     if (this.cfg.limb != 0) {
       for (j in 0u64 until args.len) { this.opTy(args[j]) }
       for (j in 0u64 until ds.len) { this.dstTy(ds[j]) }
       return
     }
   }
-  if (ps.len != args.len) { this.fail(ll2(who,b": argument count")); return }
-  val what = ll2(if (prim) b"argument of primitive " else b"argument of ",name)
-  for (j in 0u64 until ps.len) { this.expect(args[j],ps[j],what) }
-  if (rs.len != ds.len) { this.fail(ll2(who,b": result count")); return }
-  for (j in 0u64 until rs.len) { this.dst(ds[j],rs[j],ll2(who,b": result type")) }
+  if (ps.len != args.len) { this.fail(ll2(mfWho(name,prim),b": argument count")); return }
+  for (j in 0u64 until ps.len) {
+    if (!mfSame(this.opTy(args[j]),ps[j])) { this.expect(args[j],ps[j],ll2(if (prim) b"argument of primitive " else b"argument of ",name)) }
+  }
+  if (rs.len != ds.len) { this.fail(ll2(mfWho(name,prim),b": result count")); return }
+  for (j in 0u64 until rs.len) {
+    if (!mfSame(this.dstTy(ds[j]),rs[j])) { this.fail(ll2(mfWho(name,prim),b": result type")) }
+  }
 }
 partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI) {
   when (i) {
@@ -144,9 +147,7 @@ partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI
     }
     is FI.DataAddr -> {
       this.dst(i.d,mfPtr(),b"dataAddr: dst not ptr")
-      var found = false
-      for (j in 0u64 until m.datas.len) { if (feq(m.datas[j].name,i.name)) { found = true; break } }
-      if (!found) { this.fail(ll2(b"unknown data segment ",i.name)) }
+      if (this.datas.find(i.name) == 0) { this.fail(ll2(b"unknown data segment ",i.name)) }
     }
     is FI.Addr -> { this.addr(i.addr); this.dst(i.d,mfPtr(),b"addr: dst not ptr") }
     is FI.Load -> {
@@ -256,9 +257,9 @@ partial fun MfVEnv.insts(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,id: U
     this.inst(m,names,f,m.bodies[id][j])
   }
 }
-partial fun mfValidateFunc(m: &FModule,names: &FlowIndex,f: &FFunc,cfg: MfValidation): Bytes {
+partial fun mfValidateFunc(m: &FModule,names: &FlowIndex,datas: &FlowIndex,f: &FFunc,cfg: MfValidation): Bytes {
   val n = mfNext(f)
-  var v = MfVEnv(cfg,Buf<FTy>(),Buf<U8>.zeros(n),Buf<U64>.zeros(n),Buf<Bytes>(),Bytes())
+  var v = MfVEnv(cfg,Buf<FTy>(),Buf<U8>.zeros(n),Buf<U64>.zeros(n),Buf<Bytes>(),Bytes(),datas.share())
   for (j in 0u64 until n) { v.tys.push(mfPtr()) }
   for (j in 0u64 until f.locals.len) {
     val d = f.locals[j].id
@@ -285,8 +286,10 @@ partial fun mfValidateFunc(m: &FModule,names: &FlowIndex,f: &FFunc,cfg: MfValida
 partial fun mfValidate(m: &FModule): Bytes = mfValidateTarget(m,MfValidation(0,false,false))
 partial fun mfValidateTarget(m: &FModule,cfg: MfValidation): Bytes {
   val names = mfNames(m)
+  var datas = flowIndex(m.datas.len)
+  for (j in 0u64 until m.datas.len) { datas.add(m.datas[j].name) }
   for (j in 0u64 until m.funcs.len) {
-    val msg = mfValidateFunc(m,names,m.funcs[j],cfg)
+    val msg = mfValidateFunc(m,names,datas,m.funcs[j],cfg)
     if (msg.len != 0) { return ll4(b"invalid Flow in `",m.funcs[j].name,b"`: ",msg) }
   }
   if (cfg.relaxed()) {

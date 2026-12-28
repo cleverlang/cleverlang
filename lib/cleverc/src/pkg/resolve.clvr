@@ -141,22 +141,21 @@ data Resolved(val prog: Program, val owner: Buf<StringPair>, val transparent: Bu
 data ParsedFiles(val files: Buf<PFile>, val toks: Buf<Token>, val arena: SyntaxArena)
 
 partial fun lexFile(s: &Seg): Result<Buf<Token>,String> {
-  val r = tokenize(s.text)
-  var out = Buf<Token>()
+  // the tokens' lines are those of the combined source
+  val r = tokenizeShift(s.text,1,1,s.start-1)
   when (r) {
     is Err -> {
       val l = r.error.split(":").at(0)
       val n = natOf(l) ?: return Err(r.error.share())
       return Err("${n+s.start-1}${r.error.slice(l.len,r.error.len)!!}")
     }
-    is Ok -> { for (i in 0u64 until r.value.len) { out.push(shiftTok(s.start-1,r.value[i])) } }
+    is Ok -> { return Ok(r.value.share()) }
   }
-  Ok(out)
 }
 partial fun parseFile(s: &Seg, i: U64, all: &mut ParsedFiles): Result<Pos,String> {
   val toks = lexFile(s)?
-  val h = splitHeader(toks)?
-  val body = stripModifiers(h.rest)?
+  val h = headerCut(toks)?
+  val body = stripModifiersFrom(toks,h.next)?
   var state = parser(body.toks.share(),all.arena.share())
   all.arena = syntaxArena()
   val r = state.program(false)?
@@ -167,17 +166,21 @@ partial fun parseFile(s: &Seg, i: U64, all: &mut ParsedFiles): Result<Pos,String
     if (pk.len == 0) { return Err(packageName.pos.errorAt("`package $n` needs a clever.toml with `name = \"$n\"` in this file's directory")) }
     if (n != pkgBase(pk)) { return Err(packageName.pos.errorAt("this file is in package `$pk` (its directory's clever.toml), not `$n`")) }
   } else if (pk.len != 0) { return Err(Pos(s.start,1).errorAt("every file of package `$pk` starts with `package $pk`")) }
+  // modifiers and declarations are both in the order of the file
+  val n = r.program.decls.len
+  var from = 0u64
   for (j in 0u64 until body.mods.len) {
     val m = body.mods[j]
     var found = false
-    for (k in 0u64 until r.program.decls.len) {
-      if (r.arena.decls[r.program.decls[k]].pos() == m.pos) { found = true; break }
+    for (k in 0u64 until n) {
+      val at = if (from+k < n) from+k else from+k-n
+      if (r.arena.decls[r.program.decls[at]].pos() == m.pos) { found = true; from = at; break }
     }
     if (!found) { return Err(m.pos.errorAt("`${m.modifier.text()}` applies to a top-level declaration")) }
   }
   all.files.push(PFile(s.share(),i,h.header.share(),r.program.decls.share(),body.mods.share()))
   all.arena = r.arena.share()
-  for (k in 0u64 until toks.len-1) { all.toks.push(toks[k].share()) }
+  all.toks.append(toks.sub(0,toks.len-1))
   Ok(toks[toks.len-1].pos)
 }
 partial fun parseFilesToks(segs: &Buf<Seg>): Result<ParsedFiles,String> {
