@@ -173,7 +173,7 @@ clever gate F.clvr -o receipt.json
 
 runs every check at once (`@noabort`, all laws proven, axioms, no trap or heap identifier in the
 C, no wasm import or live `unreachable`, no `unsafe` / `sorry` / `axiom`, the `declassify`
-inventory) and writes a deterministic JSON receipt. `--allow CHECK` relaxes a check and is
+inventory, the functions that use a `cap class` of your own) and writes a deterministic JSON receipt. `--allow CHECK` relaxes a check and is
 recorded. [The guide](../guides/GATE.md) has the checks, the exit codes and the receipt.
 
 ---
@@ -210,7 +210,7 @@ Every report itemizes:
 - **`proven`** — Proven laws (by kernel vs. Lean), checks removed by proof, discharged preconditions, `@noabort` functions, proven legalization lemmas
 - **`checked`** — Remaining runtime trap sites by reason, validated instruction-scheduling regions, translation-validated optimizer functions (`--tv=on`)
 - **`tested`** — Unproven compiler passes (differentially tested across interp, C, Wasm, JS, Lean)
-- **`assumed`** — Unproven laws, every `declassify` with its place, `extern` contracts, capability refinements, `@hw` intrinsics, `@native` alternatives, `unsafe`, host FFI obligations
+- **`assumed`** — Unproven laws, every `declassify` with its place, `extern` contracts, capability refinements, the functions that use a custom capability, `@hw` intrinsics, `@native` alternatives, `unsafe`, host FFI obligations
 - **`trusted`** — Lean kernel, Clever kernel, C compiler + version/SHA-256, linker, runtime, CPU
 
 ### Dependency Trust-Surface Pinning (`clever.lock`)

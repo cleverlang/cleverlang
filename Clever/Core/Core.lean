@@ -770,10 +770,11 @@ structure Eff where
   abort     : Bool := true
   deriving Repr, BEq, Inhabited, DecidableEq
 
-/-- The set as written by `clever check --effects`: `{}`, `{abort}`, `{partial, abort}`. -/
-def Eff.render (e : Eff) : String :=
+/-- The set as written by `clever check --effects`: `{}`, `{abort}`, `{partial, abort}`; the
+custom capabilities `caps` the function uses come last (`{abort, cap:Eraser}`, `CapUse`). -/
+def Eff.render (e : Eff) (caps : List String := []) : String :=
   let xs := (if e.partial then ["partial"] else []) ++ (if e.suspend then ["suspend"] else []) ++
-    (if e.abort then ["abort"] else [])
+    (if e.abort then ["abort"] else []) ++ caps.map ("cap:" ++ ·)
   "{" ++ ", ".intercalate xs ++ "}"
 
 /-- Union of two effect sets. -/
@@ -942,6 +943,20 @@ calls with `requires` wrappers): the abstract check comes before the interpreter
 100000 nested calls, and the real stacks of 8 × the limit + 1 MiB stay small. -/
 def StackPoint.maxLimit : Nat := 1024 * 1024
 
+/-- The custom capabilities (a `cap class` of the program or of a package, not the standard
+world ones such as `Out`) one function uses. `Core.Caps.run` records it before it puts the
+models in their place, after which no type or call names a capability. The lists are sorted. -/
+structure CapUse where
+  /-- The function, under its name after `Core.Caps.run`. -/
+  func   : String
+  pos    : Pos := {}
+  /-- It takes or returns one (also inside a record, an enum, a tuple or a closure), or calls
+  a member of one. -/
+  direct : List String := []
+  /-- `direct`, and what every function it can call uses. -/
+  all    : List String := []
+  deriving Repr, BEq, Inhabited
+
 /-- An elaborated program. Each list is in source order. Names are unique across
 `consts`, `datas`, `funcs` and `laws`. -/
 structure Program where
@@ -987,6 +1002,10 @@ structure Program where
   /-- After `Caps.run`: each world member's host symbol and its model function, which the
   Lean model calls instead (SPEC-v3 §4.6). -/
   worldModels : List (String × String) := []
+  /-- The functions that use a custom capability, in the order of `funcs` (set by
+  `Caps.run`): for `clever check --effects`, `clever gate` and `clever trust`. No meaning of
+  its own, and no part of any hash. -/
+  capUses : List CapUse := []
   /-- Generic functions as elaborated (SPEC-v3 §3.2), checked once against their bounds.
   Not compiled: Mono puts one instance per use into `funcs` (`Func.instOf`); the Lean model
   emits both and proves each instance equal to its generic (`.mono`). -/
