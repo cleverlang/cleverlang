@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Also support invocation via sh, which can disable Bash process substitution.
+if [ -z "${BASH_VERSION:-}" ] || shopt -oq posix; then exec bash "$0" "$@"; fi
 # Tests of Clever's kernel (SPEC-v3 §9.6). Run by tests/run.sh after the build.
 #
 # The sections and the two sweeps all run at once, one core token per process
@@ -55,17 +57,49 @@ run_section() {
     case "$sec" in
       audit)
         echo "== kernel metatheory: axioms"
-        aout=$(lake env lean tests/kernel/audit.lean 2>&1)
+        if ! aout=$(lake env lean --run tests/kernel/audit.lean 2>&1); then
+          echo "$aout"; echo "FAIL: kernel audit"; exit 1
+        fi
         n=$(grep -c "depends on axioms" <<<"$aout" || true)
         bad=$(grep "depends on axioms" <<<"$aout" | sed 's/.*\[\(.*\)\]/\1/' | tr ',' '\n' | tr -d ' ' \
           | grep -vxE 'propext|Classical\.choice|Quot\.sound' || true)
-        if [[ "$n" -lt 35 || -n "$bad" ]]; then echo "$aout"; echo "FAIL: kernel axioms"; exit 1
+        if [[ "$n" -lt 41 || -n "$bad" ]]; then echo "$aout"; echo "FAIL: kernel axioms"; exit 1
         else echo "ok ($n declarations)"; fi
         ;;
       rules)
         echo "== kernel rules refuse wrong proof objects (tests/kernel/rules.lean)"
         if rout=$(lake env lean tests/kernel/rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
         else echo "$rout"; echo "FAIL: kernel rules"; exit 1; fi
+        ;;
+      let_rules)
+        echo "== shared subterms: the strict let of the kernel, in every rule (tests/kernel/let_rules.lean)"
+        if rout=$(lake env lean --run tests/kernel/let_rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
+        else echo "$rout"; echo "FAIL: kernel let rules"; exit 1; fi
+        ;;
+      let_dag)
+        echo "== bv: chained calls past 4^10 nodes as trees, proven and refuted, under a 512 MB / 30 s watchdog"
+        limited 512 30 "$OUT/let_dag.out" "$CLEVER" prove tests/kernel/let_dag.clvr -o "$OUT/let_dag.json" --cache "$OUT/cache-let-dag"
+        got=$(grep -E '^(proven|FAILED)' "$OUT/let_dag.out" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/' || true)
+        if [[ -n $killed ]]; then echo "FAIL: clever prove tests/kernel/let_dag.clvr killed $killed"; exit 1
+        elif ! python3 tests/kernel/let_witness.py "$OUT/let_dag.json" > "$OUT/let_dag.expected" ||
+            ! diff <(echo "$got") "$OUT/let_dag.expected"; then echo "FAIL: tests/kernel/let_dag.clvr"; exit 1
+        else echo "ok ($(grep -c '^proven' <<<"$got") proven, $(grep -c '^FAILED' <<<"$got") refused, $took s)"; fi
+        echo "== bv: sharing through array updates, records and guarded value classes"
+        limited 512 30 "$OUT/aggregate_dag.out" "$CLEVER" prove tests/kernel/aggregate_dag.clvr -o "$OUT/aggregate_dag.json" --cache "$OUT/cache-aggregate-dag"
+        if [[ -n $killed ]] || ! grep -q '^proven (clever kernel)  unchanged ' "$OUT/aggregate_dag.out" ||
+            ! grep -q '^proven (clever kernel)  evolve\.ensures\.0 ' "$OUT/aggregate_dag.out" ||
+            ! grep -q '^FAILED  *unused_update_traps  traps at .*i = 2$' "$OUT/aggregate_dag.out"; then
+          cat "$OUT/aggregate_dag.out"; echo "FAIL: aggregate_dag.clvr $killed"; exit 1
+        fi
+        for f in let_dag aggregate_dag; do
+          if ! "$CLEVER" kernel fragment "tests/kernel/$f.clvr" >"$OUT/$f.fragment" ||
+              ! grep -q '^law ' "$OUT/$f.fragment" ||
+              grep -E '^(law|fun) ' "$OUT/$f.fragment" | grep -Ev ': [0-9]{1,4} nodes$'; then
+            echo "FAIL: $f refused or above 9999 nodes"; exit 1
+          fi
+          "$CLEVER" kernel diff "tests/kernel/$f.clvr" || exit 1
+        done
+        echo "ok (law and postcondition proven, discarded update traps at i = 2)"
         ;;
       kernel_laws)
         echo "== laws proven by the Clever kernel"
@@ -319,10 +353,18 @@ print(s)" $args)
         ;;
       ucache)
         echo "== cached certificates are rechecked, not trusted"
-        ktimes() { CLEVER_KERNEL_TIMES=1 "$CLEVER" prove examples/u128.clvr -o "$OUT/u128.again.json" --cache "$OUT/ucache" 2>&1; }
+        # add_sub closes by arithmetic. Keep it and test two distinct LRAT
+        # certificates for split/pack and the carry out of a 64-bit sum.
+        sed '/^package examples$/d' examples/u128.clvr > "$OUT/u128.clvr"
+        cat >> "$OUT/u128.clvr" <<'EOF'
+
+law carry(a: U64, b: U64): hi64(a.toU128() +% b.toU128()) == (((a & b) | ((a | b) & ~(a +% b))) >> 63)
+  proof by bv
+EOF
+        ktimes() { CLEVER_KERNEL_TIMES=1 "$CLEVER" prove "$OUT/u128.clvr" -o "$OUT/u128.again.json" --cache "$OUT/ucache" 2>&1; }
         ktimes >/dev/null || true
         kout=$(ktimes || true)
-        if [[ $(grep -c 'certificate from the cache' <<<"$kout") -ne 2 || $(grep -c '^proven (clever kernel)' <<<"$kout") -ne 2 ]]; then
+        if [[ $(grep -c 'certificate from the cache' <<<"$kout") -ne 2 || $(grep -c '^proven (clever kernel)' <<<"$kout") -ne 3 ]]; then
           echo "$kout"; echo "FAIL: cached certificates were not used"; exit 1
         else echo "ok (2 laws rechecked from the cache)"; fi
         certs=("$OUT"/ucache/*.lrat)
@@ -331,7 +373,7 @@ print(s)" $args)
           cp "${certs[1]}" "${certs[0]}"
           kout=$(ktimes || true)
           if [[ $(grep -c 'certificate from the cache' <<<"$kout") -ne 1 || $(grep -c 'kernel: .*solver [0-9]* ms' <<<"$kout") -ne 1 \
-              || $(grep -c '^proven (clever kernel)' <<<"$kout") -ne 2 ]]; then
+              || $(grep -c '^proven (clever kernel)' <<<"$kout") -ne 3 ]]; then
             echo "$kout"; echo "FAIL: a wrong cached certificate was not rejected"; exit 1
           else echo "ok (a wrong cached certificate rejected, the solver ran again)"; fi
         fi
@@ -378,8 +420,8 @@ print(s)" $args)
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large aggregates false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_ORDER=(audit rules let_rules kernel_laws via_lean bv_share let_dag aggregates bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules let_rules data_rules bv_share let_dag aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr

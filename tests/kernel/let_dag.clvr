@@ -1,0 +1,97 @@
+// Chained state transitions whose values are read many times (SPEC-v3 §9.6): `step` reads its
+// state 6 times and `percept` 4 times, so the claims below, with every `val` substituted, have more
+// than 4^10 (a million) nodes. `fromCore` names the values instead (`Tm.letE`), and `bv` translates
+// each once. Run by tests/kernel/run.sh under a memory and time limit; the laws named `*_false` and
+// `*_traps` must be refused.
+
+const LIMIT: U64 = 1000u64
+
+// a saturating counter in the low half, the last event's kind above it
+fun step(s: U64, ev: U64): U64 {
+  val n = s & 0xffffffffu64
+  val kind = ev & 3u64
+  val next = if (kind == 0u64) { n } else if (n >= LIMIT) { LIMIT } else { n + 1u64 }
+  val seen = ((s >> 32) | kind) & 3u64
+  if (s == 0u64 && kind == 0u64) { s } else { next | (seen << 32) }
+}
+
+fun percept(s: U64): U64 =
+  if ((s >> 32) == 0u64) { s & 0xffffffffu64 } else { (s & 0xffffffffu64) +% ((s >> 32) & 3u64) }
+
+fun run10(s0: U64, a: U64, b: U64): U64 {
+  val s1 = step(s0, a)
+  val s2 = step(s1, b)
+  val s3 = step(s2, a >> 2)
+  val s4 = step(s3, b >> 2)
+  val s5 = step(s4, a >> 4)
+  val s6 = step(s5, b >> 4)
+  val s7 = step(s6, a >> 6)
+  val s8 = step(s7, b >> 6)
+  val s9 = step(s8, a >> 8)
+  step(s9, b >> 8)
+}
+
+// the claim holds, and no `n + 1` of the chain overflows
+law chain_bounded(s: U64, a: U64, b: U64):
+    (s & 0xffffffffu64) > LIMIT || percept(run10(s, a, b)) <= LIMIT + 3u64
+  proof by bv
+
+// ten steps can count to ten: false only when every event counts
+law chain_bounded_false(a: U64, b: U64): (run10(0u64, a, b) & 0xffffffffu64) < 10u64
+  proof by bv
+
+// calls nested instead of named, 4 uses of the argument each
+law nested(s: U64, e: U64):
+    (percept(step(step(step(step(step(step(step(step(s, e), e), e), e), e), e), e), e)) & 0xffffffffu64) <= 0xffffffffu64
+  proof by bv
+
+// a loop that assigns a local under a condition
+fun loop12(s0: U64, e: U64): U64 {
+  var s = s0
+  for (i in 0u64 until 12u64) {
+    if (((e >> i) & 1u64) == 1u64) { s = step(s, e >> i) }
+  }
+  s
+}
+law loop_bounded(s: U64, e: U64): (s & 0xffffffffu64) > LIMIT || (loop12(s, e) & 0xffffffffu64) <= LIMIT
+  proof by bv
+law loop_bounded_false(s: U64, e: U64): (s & 0xffffffffu64) > LIMIT || (loop12(s, e) & 0xffffffffu64) < LIMIT
+  proof by bv
+
+// `val` is strict: a value that traps traps the claim, read or not, also inside the chain
+fun unusedDiv(s: U64, a: U64, b: U64): U64 {
+  val r = run10(s, a, b)
+  val unused = 1u64 / (r & 1u64)
+  0u64
+}
+law unused_traps(s: U64, a: U64, b: U64): unusedDiv(s, a, b) == 0u64
+  proof by bv
+
+// .. and only where control reaches it
+fun guardedDiv(s: U64, a: U64, b: U64): U64 {
+  val r = run10(s, a, b)
+  if ((r & 1u64) == 0u64) { 0u64 } else {
+    val unused = 1u64 / (r & 1u64)
+    0u64
+  }
+}
+law guarded(s: U64, a: U64, b: U64): guardedDiv(s, a, b) == 0u64
+  proof by bv
+law short_circuit(s: U64, a: U64, b: U64):
+    (run10(s, a, b) & 1u64) == 0u64 || 1u64 / (run10(s, a, b) & 1u64) == 1u64
+  proof by bv
+
+// an `ensures` clause over a chained body
+export fun clamped(s: U64, a: U64, b: U64): U64
+  requires (s & 0xffffffffu64) <= LIMIT
+  ensures result <= LIMIT
+    proof by bv
+{
+  run10(s, a, b) & 0xffffffffu64
+}
+
+// closed: evaluated, not bit-blasted
+law closed(): (run10(0u64, 0x155u64, 0x155u64) & 0xffffffffu64) == 10u64
+  proof by decide
+law closed_false(): (run10(0u64, 0x155u64, 0x155u64) & 0xffffffffu64) == 9u64
+  proof by decide

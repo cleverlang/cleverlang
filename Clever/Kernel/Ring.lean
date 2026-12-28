@@ -403,6 +403,7 @@ def toPoly {w : Nat} (atoms : List (Tm (.bv w))) : Tm (.bv w) → Poly × List (
   | .ite c a b => toAtomPoly atoms (.ite c a b)
   | .assert c a => toAtomPoly atoms (.assert c a)
   | .seq a b => toAtomPoly atoms (.seq a b)
+  | .letE i a b => toAtomPoly atoms (.letE i a b)
 
 theorem toPoly_spec {w : Nat} (A : Env) :
     ∀ (t : Tm (.bv w)) (atoms : List (Tm (.bv w))),
@@ -461,6 +462,7 @@ theorem toPoly_spec {w : Nat} (A : Env) :
   | .ite .., atoms => by simpa [toPoly] using toAtomPoly_spec A atoms _
   | .assert .., atoms => by simpa [toPoly] using toAtomPoly_spec A atoms _
   | .seq .., atoms => by simpa [toPoly] using toAtomPoly_spec A atoms _
+  | .letE .., atoms => by simpa [toPoly] using toAtomPoly_spec A atoms _
 
 /-! ## Checking equational and conditional ring claims -/
 
@@ -603,7 +605,8 @@ theorem peelRingHyps_sound (w : Nat) (A : Env) :
           · exact hRest x hx)
       · simp [hhk]
     · exact hImp (fun _ hx => by cases hx)
-  | .blit _ | .cmp .. | .bnot _ | .band .. | .beq .. | .ite .. | .assert .. | .seq ..
+  | .blit _ | .cmp .. | .bnot _ | .band .. | .beq .. | .ite .. | .assert .. | .seq .. | .letE ..
+  | .bor (.letE ..) _ | .bor (.bnot (.letE ..)) _
   | .bor (.blit _) _ | .bor (.cmp ..) _ | .bor (.band ..) _ | .bor (.bor ..) _
   | .bor (.beq ..) _ | .bor (.ite ..) _ | .bor (.assert ..) _ | .bor (.seq ..) _
   | .bor (.bnot (.blit _)) _ | .bor (.bnot (.bnot _)) _ | .bor (.bnot (.band ..)) _
