@@ -32,6 +32,61 @@ partial fun mfSameMode(a: MfBorrowMode,b: MfBorrowMode): Bool =
   ((a is MfBorrowMode.Own) && (b is MfBorrowMode.Own)) || ((a is MfBorrowMode.Ref) && (b is MfBorrowMode.Ref)) ||
   ((a is MfBorrowMode.RefMut) && (b is MfBorrowMode.RefMut))
 data MfSelfCopy(val ok: Bool,val news: Buf<MfPos>)
+// Does evaluating `id` write variable `r` or, with `moved`, use it whole (which may take it
+// away)? The kept fields of `r = r.copy(..)` are the ones from before the new values run.
+partial fun MfCore.touchesVar(&this,r: &Bytes,moved: Bool,id: U64): Bool {
+  var ids = Buf<U64>()
+  this.walkExpr(id,ids)
+  var read = Buf<U64>()
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (e is MfExpr.Field) { read.push(e.recv) }
+    if (e is MfExpr.VariantField) { read.push(e.e) }
+    if (e is MfExpr.Cases) { read.push(e.scrut) }
+  }
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (moved && e is MfExpr.Var) {
+      if (feq(e.name,r)) {
+        var place = false
+        for (k in 0u64 until read.len) { if (read[k] == ids[j]) { place = true; break } }
+        if (!place) { return true }
+      }
+    }
+    if (e is MfExpr.Call) {
+      for (k in 0u64 until e.args.len) {
+        val a = e.args[k]
+        if (a is MfCallArg.RefMut) { if (feq(this.root(a.p),r)) { return true } }
+      }
+    }
+    if (e is MfExpr.SliceOp) {
+      val op = e.op.share()
+      val reads = (op is MfSliceOp.Len) || (op is MfSliceOp.Load) || (op is MfSliceOp.Vload) ||
+        (op is MfSliceOp.Disjoint) || (op is MfSliceOp.BufShare)
+      if (!reads) {
+        for (k in 0u64 until e.places.len) { if (feq(this.root(e.places[k]),r)) { return true } }
+      }
+    }
+    if (e is MfExpr.Block) { if (this.assignsVar(r,e.stmts)) { return true } }
+  }
+  false
+}
+partial fun MfCore.assignsVar(&this,r: &Bytes,ss: &Buf<U64>): Bool {
+  for (j in 0u64 until ss.len) {
+    val s = this.stmts[ss[j]].share()
+    if (s is MfStmt.Assign) { if (feq(this.root(s.place),r)) { return true } }
+    if (s is MfStmt.ForRange) { if (this.assignsVar(r,s.body)) { return true } }
+    if (s is MfStmt.While) { if (this.assignsVar(r,s.body)) { return true } }
+    if (s is MfStmt.ForChunks) {
+      for (k in 0u64 until s.srcs.len) {
+        val b = s.srcs[k].share()
+        if (b is MfChunkBind.Mk) { if (feq(this.root(b.src),r)) { return true } }
+      }
+      if (this.assignsVar(r,s.body)) { return true }
+    }
+  }
+  false
+}
 partial fun MfCore.selfCopy(&this,place: U64,value: U64): MfSelfCopy {
   val p = this.places[place].share()
   if (p is MfPlace.Var) {
@@ -40,6 +95,11 @@ partial fun MfCore.selfCopy(&this,place: U64,value: U64): MfSelfCopy {
     val e = if (v is MfExpr.Block && v.stmts.len == 0) this.exprs[v.result].share() else v.share()
     if (ty is MfTy.Record && e is MfExpr.Record && feq(ty.name,e.name)) {
       var news = Buf<MfPos>()
+      var heap = false
+      for (j in 0u64 until e.fields.len) {
+        val a = this.exprs[e.fields[j]].share()
+        if (a is MfExpr.SliceOp) { if (a.op is MfSliceOp.BufShare) { heap = true } }
+      }
       for (j in 0u64 until e.fields.len) {
         val a = this.exprs[e.fields[j]].share()
         var own = false
@@ -57,6 +117,7 @@ partial fun MfCore.selfCopy(&this,place: U64,value: U64): MfSelfCopy {
         if (!own) {
           val t = this.types[mfExprTy(a)].share()
           if (mfScalarW(t) == 0 && !(t is MfTy.Unit)) { return MfSelfCopy(false,Buf<MfPos>()) }
+          if (this.touchesVar(p.name,heap,e.fields[j])) { return MfSelfCopy(false,Buf<MfPos>()) }
           news.push(MfPos(e.fields[j],j))
         }
       }
