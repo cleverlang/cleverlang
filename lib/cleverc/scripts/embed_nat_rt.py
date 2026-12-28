@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Generates src/flow/nat_rt.clvr: rt/flow_fs.clvr and rt/flow_wasm.clvr as byte strings, so that
-cleverc needs no file of its own at run time (as lib/nat/scripts/embed_rt.py does for natrt).
+cleverc needs no file of its own at run time (as lib/nat/scripts/embed_rt.py does for natrt), and
+natBuildId, a hash of the sources of cleverc and lib/nat: tickets of whole builds (src/ticket.clvr)
+carry it, so run this after every change of either.
 With --check, only report whether it is current (exit 1 if not)."""
-import pathlib, sys
+import hashlib, pathlib, sys
 
 here = pathlib.Path(__file__).resolve().parents[1]
 dst = here / 'src/flow/nat_rt.clvr'
@@ -14,6 +16,12 @@ for name in ['fs', 'wasm']:
         if line.strip() and not line.startswith('//'):
             out.append(line.replace('\\', '\\\\').replace('"', '\\"') + '\\n')
     text.append(f'fun nat{name.title()}Source(): Bytes = b"{"".join(out)}"')
+build = hashlib.sha256()
+for base in [here / 'src', here.parent / 'nat/src']:
+    for f in sorted(base.rglob('*.clvr')):
+        if f != dst:
+            build.update(f.relative_to(here.parent).as_posix().encode() + b'\0' + f.read_bytes() + b'\0')
+text.append(f'fun natBuildId(): String = "{build.hexdigest()[:32]}"')
 text = '\n'.join(text) + '\n'
 if '--check' in sys.argv[1:]:
     if not dst.exists() or dst.read_text() != text:

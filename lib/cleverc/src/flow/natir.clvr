@@ -200,6 +200,7 @@ partial fun natFile(n: &Bytes): String {
     val known = b" write println print_u64 out_error read read_some read_byte clock_now wall_now random random_fill "
     val name = lpart(n,10,n.len)
     if (lcontains(known,ll3(b" ",name,b" "))) { return "__rt_io_${String(name)}" }
+    if (feq(name,b"proc_start") || feq(name,b"proc_next") || feq(name,b"proc_finish")) { return "__rt_${String(name)}" }
   }
   ""
 }
@@ -777,6 +778,15 @@ partial fun natNativeVec(m: &FModule,f: &FFunc): Bool {
   }
   true
 }
+partial fun natHasPrim(m: &FModule,id: U64): Bool {
+  for (k in 0u64 until m.bodies[id].len) {
+    val i = m.bodies[id][k].share()
+    if (i is FI.Prim) { return true }
+    val ids = mfChildren(i)
+    for (j in 0u64 until ids.len) { if (natHasPrim(m,ids[j])) { return true } }
+  }
+  false
+}
 partial fun natPrepare(m: &mut FModule): Bytes {
   var keep = Buf<Bytes>()
   var abi = false
@@ -800,9 +810,11 @@ partial fun natPrepare(m: &mut FModule): Bytes {
     for (k in 0u64 until f.results.len) { if (f.results[k].w == 128) { return mfLegalizeCuda(m) } }
   }
   for (j in 0u64 until m.funcs.len) {
-    var f = m.funcs[j].share()
-    mfExpandPrims(m.bodies,f,true,false)
-    m.funcs[j] = f
+    if (natHasPrim(m,m.funcs[j].body)) {
+      var f = m.funcs[j].share()
+      mfExpandPrims(m.bodies,f,true,false)
+      m.funcs[j] = f
+    }
   }
   Bytes()
 }
@@ -819,10 +831,15 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,te
   var m = input.share()
   val hasMain = mfNames(m).find(b"clever_main") != 0
   if (hasMain) {
+    // the callers give a native unit: cut it again only when fewer functions are roots
+    var cut = false
     for (j in 0u64 until m.funcs.len) {
-      if (!feq(m.funcs[j].name,b"clever_main")) { m.funcs[j].exportName = FOptStr(false,Bytes()) }
+      if (m.funcs[j].exportName.present && !feq(m.funcs[j].name,b"clever_main")) {
+        m.funcs[j].exportName = FOptStr(false,Bytes())
+        cut = true
+      }
     }
-    m = mfNativeUnit(m)
+    if (cut) { m = mfNativeUnit(m) }
   }
   val error = natPrepare(m)
   if (error.len > 0) { return Err(String(error)) }

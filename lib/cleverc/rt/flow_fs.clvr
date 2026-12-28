@@ -761,3 +761,190 @@ fun __rt_stack_floor(sp: U64): U64 {
   val spare = if (size > 8388608) 1048576u64 else size / 8
   sp - (size - spare)
 }
+
+// ---- child processes (lib/std/src/sys/cleverlibc/proc.clvr)
+// The record of a child, 128 bytes that Proc.runIn owns: pid 0, the read ends of standard
+// output 8 and standard error 16 (FS_FAIL once closed), the deadline 24 (FS_FAIL: none), an
+// error or status word 56, two poll entries 64. These programs have one thread.
+fun __proc_err(r: U64): U64 = if (__rt_is_err(r)) 0u64 -% r else 0u64
+// a close-on-exec pipe above the standard descriptors: its ends at p and p + 8
+fun __proc_pipe(p: U64): U64 {
+  __poke64(p, FS_FAIL)
+  __poke64(p + 8, FS_FAIL)
+  var a = 0u64
+  var b = 0u64
+  if (TARGET_OS == 0) {
+    // This system call gives the second descriptor in a register that __syscall does not
+    // return. It takes the two lowest free descriptors: find them first.
+    a = __fs_openat(FS_CWD, __peek64(b"/dev/null\x00"), 0, 0)
+    if (__rt_is_err(a)) { return __proc_err(a) }
+    b = __syscall(FS_DUP, a)
+    __rt_close(a)
+    if (__rt_is_err(b)) { return __proc_err(b) }
+    __rt_close(b)
+    val r = __syscall(FS_PIPE)
+    if (__rt_is_err(r)) { return __proc_err(r) }
+    if (r != a) {
+      __rt_close(r)
+      return 5
+    }
+  } else {
+    var fds = [0u8; 8]
+    val r = __syscall(FS_PIPE, fds, 0)
+    if (__rt_is_err(r)) { return __proc_err(r) }
+    a = __peek32(fds).toU64()
+    b = __peek32(fds + 4).toU64()
+  }
+  val x = __syscall(SYS_FCNTL, a, FS_DUPFD, 3)
+  val y = __syscall(SYS_FCNTL, b, FS_DUPFD, 3)
+  __rt_close(a)
+  __rt_close(b)
+  if (!__rt_is_err(x)) { __poke64(p, x) }
+  if (!__rt_is_err(y)) { __poke64(p + 8, y) }
+  if (__rt_is_err(x)) { return __proc_err(x) }
+  __proc_err(y)
+}
+fun __proc_shut(p: U64) {
+  if (__peek64(p) != FS_FAIL) { __rt_close(__peek64(p)) }
+  __poke64(p, FS_FAIL)
+}
+// in the child: only system calls. The error of what failed.
+fun __proc_child(path: U64, argv: U64, cwd: U64, out: U64, err: U64): U64 {
+  __syscall(FS_SETPGID, 0, 0)
+  if (__peek8(cwd) != 0u8) {
+    val r = __syscall(FS_CHDIR, cwd)
+    if (__rt_is_err(r)) { return __proc_err(r) }
+  }
+  val none = __fs_openat(FS_CWD, __peek64(b"/dev/null\x00"), 0, 0)
+  if (__rt_is_err(none)) { return __proc_err(none) }
+  if (none != 0) {
+    val r = __syscall(FS_DUPTO, none, 0, 0)
+    if (__rt_is_err(r)) { return __proc_err(r) }
+  }
+  val a = __syscall(FS_DUPTO, out, 1, 0)
+  if (__rt_is_err(a)) { return __proc_err(a) }
+  val b = __syscall(FS_DUPTO, err, 2, 0)
+  if (__rt_is_err(b)) { return __proc_err(b) }
+  if (none > 2) { __rt_close(none) }
+  __proc_err(__syscall(SYS_EXECVE, path, argv, __rt_envp()))
+}
+fun __proc_wait(pid: U64, st: U64): U64 {
+  var w = __syscall(SYS_WAIT4, pid, st, 0, 0)
+  while (w == RT_EINTR) { w = __syscall(SYS_WAIT4, pid, st, 0, 0) }
+  w
+}
+fun __rt_proc_start(proc: U64, args: U64, n: U64, count: U64, path: U64, pn: U64, cwd: U64, cn: U64, ms: U64, rec: U64, rn: U64): U64 {
+  __fs_count(proc - 8)
+  val argv = __rt_calloc((count + 1) * 8)
+  var at = 0u64
+  for (i in 0u64 until count) {
+    __poke64(argv + i * 8, args + at)
+    at = at + __rt_cstrlen(args + at) + 1
+  }
+  // out, err and report: each a read and a write end
+  val ps = __rt_calloc(48)
+  for (i in 0u64 until 6u64) { __poke64(ps + i * 8, FS_FAIL) }
+  var why = __proc_pipe(ps)
+  if (why == 0) { why = __proc_pipe(ps + 16) }
+  if (why == 0) { why = __proc_pipe(ps + 32) }
+  if (why == 0) {
+    val me = __syscall(SYS_GETPID)
+    val pid = if (TARGET_OS == 0) __syscall(SYS_FORK) else __syscall(SYS_FORK, 17, 0, 0, 0, 0)
+    if (__rt_is_err(pid)) { why = __proc_err(pid) }
+    else {
+      if (__syscall(SYS_GETPID) != me) {
+        __poke64(rec + 56, __proc_child(path, argv, cwd, __peek64(ps + 8), __peek64(ps + 24)))
+        __syscall(SYS_WRITE, __peek64(ps + 40), rec + 56, 8)
+        __rt_exit(127)
+      }
+      // exec closes the child's end; before that, only a failure writes to it
+      __proc_shut(ps + 40)
+      var r = __syscall(SYS_READ, __peek64(ps + 32), rec + 56, 8)
+      while (r == RT_EINTR) { r = __syscall(SYS_READ, __peek64(ps + 32), rec + 56, 8) }
+      if (r == 8) {
+        why = __peek64(rec + 56)
+        __proc_wait(pid, rec + 56)
+        if (why == 0) { why = 5 }
+      }
+      __poke64(rec, pid)
+    }
+  }
+  __proc_shut(ps + 8)
+  __proc_shut(ps + 24)
+  __proc_shut(ps + 32)
+  __proc_shut(ps + 40)
+  if (why != 0) {
+    __proc_shut(ps)
+    __proc_shut(ps + 16)
+  }
+  __poke64(rec + 8, __peek64(ps))
+  __poke64(rec + 16, __peek64(ps + 16))
+  val now = __rt_clock_mono_ns()
+  __poke64(rec + 24, if (ms > (FS_FAIL - 1 - now) / 1000000) FS_FAIL else now + ms * 1000000)
+  __rt_free(ps, 48)
+  __rt_free(argv, (count + 1) * 8)
+  why
+}
+// milliseconds until the deadline, rounded up and at most `most`; 0 once it has passed
+fun __proc_left(rec: U64, most: U64): U64 {
+  val end = __peek64(rec + 24)
+  if (end == FS_FAIL) { return most }
+  val now = __rt_clock_mono_ns()
+  if (now >= end) { return 0 }
+  val ms = (end - now - 1) / 1000000 + 1
+  if (ms < most) ms else most
+}
+fun __rt_proc_next(proc: U64, rec: U64, rn: U64, buf: U64, n: U64): U64 {
+  __fs_count(proc - 8)
+  while (__peek64(rec + 8) != FS_FAIL || __peek64(rec + 16) != FS_FAIL) {
+    val left = __proc_left(rec, 1000000)
+    if (left == 0) { return FS_FAIL }
+    // a closed one is descriptor -1, which poll skips
+    for (k in 0u64 until 2u64) {
+      __poke64(rec + 64 + k * 8, (__peek64(rec + 8 + k * 8) & 0xffffffffu64) | 0x100000000u64)
+    }
+    val ready = __rt_poll(rec + 64, 2, left)
+    if (ready != 0 && !__rt_is_err(ready)) {
+      for (k in 0u64 until 2u64) {
+        val fd = __peek64(rec + 8 + k * 8)
+        if (fd != FS_FAIL && __peek16(rec + 64 + k * 8 + 6).toU64() != 0) {
+          val r = __syscall(SYS_READ, fd, buf, if (n > 0x40000000) 0x40000000u64 else n)
+          if (r != 0 && !__rt_is_err(r)) { return ((k + 1) << 32) | r }
+          if (r != RT_EINTR) { __proc_shut(rec + 8 + k * 8) }
+        }
+      }
+    }
+  }
+  0
+}
+fun __rt_proc_finish(proc: U64, rec: U64, rn: U64, late: U64): U64 {
+  __fs_count(proc - 8)
+  __proc_shut(rec + 8)
+  __proc_shut(rec + 16)
+  val pid = __peek64(rec)
+  var killed = late != 0
+  // a child that closed its output may still run: look again, ever less often
+  if (!killed && __peek64(rec + 24) != FS_FAIL) {
+    var step = 1u64
+    var r = __syscall(SYS_WAIT4, pid, rec + 56, 1, 0)
+    while (r != pid && !killed) {
+      if (__rt_is_err(r) && r != RT_EINTR) { return FS_FAIL }
+      val left = __proc_left(rec, step)
+      if (left == 0) { killed = true }
+      else {
+        __rt_poll(rec + 64, 0, left)
+        if (step < 16) { step = step * 2 }
+        r = __syscall(SYS_WAIT4, pid, rec + 56, 1, 0)
+      }
+    }
+    if (!killed) { return __proc_status(rec) }
+  }
+  // not reaped yet, so its process group's number is still its own
+  if (killed) { __syscall(FS_KILL, 0u64 -% pid, 9, 1) }
+  if (__proc_wait(pid, rec + 56) != pid) { return FS_FAIL }
+  __proc_status(rec) | (if (killed) 256u64 else 0u64)
+}
+fun __proc_status(rec: U64): U64 {
+  val st = __peek32(rec + 56).toU64()
+  if ((st & 127) != 0) 128 + (st & 127) else (st >> 8) & 255
+}

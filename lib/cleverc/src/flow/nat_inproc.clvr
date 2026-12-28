@@ -2,7 +2,7 @@ package cleverc
 
 import self.pkg.createDirAll
 import nat.{M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
-import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoRuntime,linkRuntime,synthStart,buildModuleJobs}
+import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoOpen,memoBuild,memoStore,linkRuntime,synthStart,buildModuleJobs}
 import nat.{ncDeclareImports,ncMerge,ncVerifyImage}
 import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
 
@@ -16,10 +16,10 @@ data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U
 // (FS_DIR: directory, no-follow, close-on-exec. FS_FILE: no-follow, close-on-exec,
 // non-blocking), *at flags and stat offsets.
 partial fun natFsHeader(target: U64): Bytes {
-  val names = b"OPENAT UNLINKAT MKDIRAT RENAMEAT FSTATAT READLINKAT PREAD PWRITE DUP CWD DIR ROOTDIR FILE NOLINK RMDIR EAGAIN ST_MODE ST_MTIME GETDENTS DENT_NAME RLIMIT"
-  val values = if (target == 0) b"463 472 475 465 470 473 153 154 41 0xFFFFFFFFFFFFFFFE 0x1100100 0x1100000 0x1000104 0x20 0x80 35 4 48 344 21 194"
-    else if (target == 1) b"257 263 258 264 262 267 17 18 32 0xFFFFFFFFFFFFFF9C 0xB0000 0x90000 0xA0800 0x100 0x200 11 24 88 217 19 302"
-    else b"56 35 34 38 79 78 67 68 23 0xFFFFFFFFFFFFFF9C 0x8C000 0x84000 0x88800 0x100 0x200 11 16 88 61 19 261"
+  val names = b"OPENAT UNLINKAT MKDIRAT RENAMEAT FSTATAT READLINKAT PREAD PWRITE DUP CWD DIR ROOTDIR FILE NOLINK RMDIR EAGAIN ST_MODE ST_MTIME GETDENTS DENT_NAME RLIMIT PIPE DUPTO DUPFD CHDIR SETPGID KILL"
+  val values = if (target == 0) b"463 472 475 465 470 473 153 154 41 0xFFFFFFFFFFFFFFFE 0x1100100 0x1100000 0x1000104 0x20 0x80 35 4 48 344 21 194 42 90 67 12 82 37"
+    else if (target == 1) b"257 263 258 264 262 267 17 18 32 0xFFFFFFFFFFFFFF9C 0xB0000 0x90000 0xA0800 0x100 0x200 11 24 88 217 19 302 293 292 1030 80 109 62"
+    else b"56 35 34 38 79 78 67 68 23 0xFFFFFFFFFFFFFF9C 0x8C000 0x84000 0x88800 0x100 0x200 11 16 88 61 19 261 59 24 1030 49 154 129"
   val ns = lsplit(names)
   val vs = lsplit(values)
   var b = Bytes()
@@ -40,29 +40,38 @@ partial fun natTarget(platform: &String): U64 =
   if (platform == "darwin-arm64") NAT_DARWIN_ARM64.toU64()
   else if (platform == "linux-x86_64") NAT_LINUX_X86_64.toU64() else NAT_LINUX_ARM64.toU64()
 
+// The runtime for one target and level: its source and, once it is there, its object.
+data NatRuntime(val source: Bytes,val module: M,val view: NcView,val blob: Bytes)
 // The runtime object is compiled once for each target, level and runtime source, and later
 // read from dir. A missing, damaged or unwritable cache only costs time.
-suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,dir: &String,t: &mut NatStats): Result<Bytes,String> {
+partial fun natRuntimeOpen(fs: &mut Fs,platform: &String,level: U64,dir: &String): NatRuntime {
   val target = natTarget(platform)
   var rt = natRuntimeSource()
   rt.append(natFsHeader(target))
   rt.append(natFsSource())
+  val m = natNewModule(target,level)
+  var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
+  val blob = memoOpen(fs,dir.utf8,rt,m.regs,view)
+  NatRuntime(rt,m,view,blob)
+}
+// with memoBuild, which needs no capability and so can run in a task beside the front end
+partial fun NatRuntime.store(&mut this,fs: &mut Fs,stamp: U64,dir: &String,blob: Bytes) {
+  val made = createDirAll(fs,dir)
+  var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
+  if (memoStore(fs,stamp,dir.utf8,this.source,this.module.regs,blob,view)) { this.blob = blob; this.view = view }
+}
+suspend fun natExecutable(c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,t: &mut NatStats): Result<Bytes,String> {
+  val target = natTarget(platform)
   var m = natNewModule(target,level)
   var wall = Buf<U64>.zeros(SW_COUNT)
   var errs = Bytes()
-  var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
   var imports = Buf<U32>()
-  var hit = false
-  val t0 = c.now()
-  val made = createDirAll(fs,dir)
-  val blob = memoRuntime(fs,t0,dir.utf8,rt,m.regs,view,hit)
-  if (blob.len != 0) {
-    ncDeclareImports(m,blob,view,imports)
-    m.regs[R_IMPORTS] = imports.len
-  } else if (!linkRuntime(m,rt,target,errs)) { return Err("nat: ${String(errs)}") }
   val t1 = c.now()
-  t.cache = t1-t0
-  t.hit = hit
+  val blob = rt.blob.share()
+  if (blob.len != 0) {
+    ncDeclareImports(m,blob,rt.view,imports)
+    m.regs[R_IMPORTS] = imports.len
+  } else if (!linkRuntime(m,rt.source,target,errs)) { return Err("nat: ${String(errs)}") }
   val none = natModule(m,input,args,true,null)?
   if (!synthStart(m,errs)) { return Err("nat: ${String(errs)}") }
   val t2 = c.now()
@@ -72,7 +81,7 @@ suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,input: &FModule,args: &Buf<B
   val t3 = c.now()
   t.prep = wall[SW_PREP]; t.opt = wall[SW_OPT]; t.inlined = wall[SW_INLINE]
   t.codegen = wall[SW_CODE]; t.join = wall[SW_JOIN]
-  if (blob.len != 0 && !ncMerge(m,o,blob,view,imports,errs)) { return Err("nat: ${String(errs)}") }
+  if (blob.len != 0 && !ncMerge(m,o,blob,rt.view,imports,errs)) { return Err("nat: ${String(errs)}") }
   val image = natImage(m,o,target)
   if (image.len == 0) { return Err("nat: image layout failed") }
   // decode every relocated site of the finished image again
