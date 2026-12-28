@@ -1,6 +1,7 @@
 import Clever.Driver
 import Clever.Kernel.WordLaw
 import Clever.Kernel.CoreSem
+import Clever.Kernel.Rec.Memo
 import Clever.Proof.Tactic.BV
 import Clever.Proof.Tactic.Rec
 
@@ -590,8 +591,7 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
         (← IO.getStdout).flush
       let mut seed := name.hash.toNat + 1
       for k in List.range n do
-        -- a time budget per function (the kernel's evaluator has no sharing across calls, so
-        -- a large input can be slow): the inputs left are not run
+        -- Keep the per-function time budget for large inputs.
         if (← IO.monoMsNow) - t0 > 4000 then
           undecided := undecided + (n - k)
           break
@@ -613,8 +613,8 @@ def cmdRecDiff (file : String) (n : Nat) : IO UInt32 := do
           let (_, _, fnNames) := Rec.FromCore.funcs core names
           let top := ((counts.toList.zip fnNames).toArray.qsort (fun a b => a.1 > b.1)).toList.take 8
           IO.println s!"profile {name}: {top}"
-        let r1 := match Rec.run S 32 fi arg with
-          | .more => Rec.run S (if reachesRec fi then 400 else 4096) fi arg
+        let r1 := match Rec.Memo.execute S 32 fi arg with
+          | .more => Rec.Memo.execute S (if reachesRec fi then 400 else 4096) fi arg
           | r => r
         let kv : Option (Option Core.Value) := match r1 with
           | .ok v => (RecDiff.ofVal core retT v).map some

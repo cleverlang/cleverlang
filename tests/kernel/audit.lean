@@ -2,6 +2,7 @@ import Lean
 import Clever.Kernel.Kernel
 import Clever.Kernel.LeanRoute
 import Clever.Kernel.Rec.Sound
+import Clever.Kernel.Rec.Memo
 import Clever.Kernel.FromCoreSound
 import Clever.Kernel.Rec.FromCoreSound
 import Clever.Core.Recursion
@@ -30,6 +31,7 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.checkBVBin_sound
 #print axioms Clever.Kernel.Env.set_get
 #print axioms Clever.Kernel.BOp.eval_eq_evalBounded
+#print axioms Clever.Kernel.Rec.Memo.execute_eq
 #print axioms Clever.Kernel.goal_eval
 #print axioms Clever.Kernel.den_eq
 #print axioms Clever.Kernel.inferP_sound
