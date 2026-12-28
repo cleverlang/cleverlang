@@ -184,10 +184,43 @@ partial fun mvMoves(c: &MvCtx, r: &String, id: U64, byVal: Bool, recv: Bool): Bo
       ) == r) { return true } }
     }
   }
+  if (f is MpForm.VariantField && !byVal && c.env[x.ty]) {
+    // a heap payload taken out of a variable (`x!!`, `x ?: y`) moves the variable
+    val a = c.ir.node(x.kids[0]).form.share()
+    if (a is MpForm.Var) { if (a.mode == "own" && a.name == r) { return true } }
+  }
   val field = f is MpForm.Field || f is MpForm.VariantField
   for (i in 0u64 until x.kids.len) {
     val receiver = i == 0 && (f is MpForm.Cases || (field && (recv || !byVal || !c.env[x.ty])))
     if (mvMoves(c, r, x.kids[i], byVal, receiver)) { return true }
+  }
+  false
+}
+// The field of the root variable a place goes through first (`fs` in `io.fs`), or "".
+partial fun mvRootField(c: &MvCtx, id: U64): String {
+  val x = c.ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.PVar || f is MpForm.PConst || x.kids.len == 0) { return "" }
+  if (f is MpForm.PField) {
+    val b = c.ir.nodes[x.kids[0] - 1].form.share()
+    if (b is MpForm.PVar) { return f.name.share() }
+  }
+  mvRootField(c, x.kids[0])
+}
+// Capabilities only: does evaluating `id` move a field of `r` that the borrowed place overlaps?
+partial fun mvMovesField(c: &MvCtx, r: &String, place: U64, id: U64): Bool {
+  val g = mvRootField(c, place)
+  var ids = Buf<U64>()
+  mpWalk(c.ir, id, ids)
+  for (i in 0u64 until ids.len) {
+    val x = c.ir.node(ids[i])
+    val f = x.form.share()
+    if (f is MpForm.Field) {
+      if (c.env[x.ty] && (g == "" || g == f.name)) {
+        val a = c.ir.node(x.kids[0]).form.share()
+        if (a is MpForm.Var) { if (a.mode == "own" && a.name == r) { return true } }
+      }
+    }
   }
   false
 }
@@ -293,6 +326,15 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
       )
       return
     }
+  }
+  // Capabilities: destructuring moves the capability fields out one by one, and the others stay.
+  if (c.caps && ((recv && f is MpForm.Field) || f is MpForm.PField)) {
+    val a = c.ir.nodes[ks[0] - 1].form.share()
+    val n = if (f is MpForm.Field) f.name.share() else if (f is MpForm.PField) f.name.share() else ""
+    if (a is MpForm.Var) { mvAccess(c, s, p, a.name, n, false)
+      return }
+    if (a is MpForm.PVar) { mvAccess(c, s, p, a.name, n, false)
+      return }
   }
   if (recv && (f is MpForm.Field || f is MpForm.VariantField)) {
     mvCheck(c, s, p, ks[0], true)
@@ -403,6 +445,18 @@ partial fun mvCheck(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, recv: Bool) {
           val r = mvRoot(c, a.kids[0])
           if (r != "") {
             for (j in 0u64 until ks.len) {
+              if (i != j && c.caps && (mvMoves(c, r, ks[j], false, false) || mvMovesField(c, r, a.kids[0], ks[j]))) {
+                val g = mvRootField(c, a.kids[0])
+                val n = mpDisplay(r)
+                val what = if (g == "") n else "${n}.${g}"
+                mvErr(
+                  c,
+                  s,
+                  q,
+                  "`${what}` is borrowed by this call and moved by another of its arguments: a capability is affine, so move it in a call of its own (SPEC-v3 §4.4)"
+                )
+                return
+              }
               if (i != j && mvMoves(c, r, ks[j], false, false)) {
                 val n = mpDisplay(r)
                 mvErr(
