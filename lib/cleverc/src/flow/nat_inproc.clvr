@@ -2,13 +2,15 @@ package cleverc
 
 import self.pkg.createDirAll
 import nat.{M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
-import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoRuntime,linkNatIR,synthStart,buildModule}
-import nat.{ncDeclareImports,ncParseApp,ncMerge,ncVerifyImage}
-import nat.{PT_COUNT,PT_PARSE,PT_CACHE,PT_IMAGE,PT_ISEL,PT_REGALLOC,PT_EMIT,R_IMPORTS}
+import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoRuntime,linkRuntime,synthStart,buildModuleJobs}
+import nat.{ncDeclareImports,ncMerge,ncVerifyImage}
+import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
 
-// lib/nat linked into this process: NatIR text -> executable image, with no intermediate file,
+// lib/nat linked into this process: Flow -> SSA module -> executable image, with no text, intermediate file,
 // child process, assembler, linker or signing tool.
-data NatStats(val parse: U64 = 0,val cache: U64 = 0,val opt: U64 = 0,val codegen: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false)
+// opt: SSA and the first scalar round at level 2 and up. codegen: every per-function pass left.
+// build: Flow -> M.
+data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U64 = 0,val inlined: U64 = 0,val codegen: U64 = 0,val join: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false)
 
 // Constants of rt/flow_fs.clvr for one target. System call numbers, then open flags
 // (FS_DIR: directory, no-follow, close-on-exec. FS_FILE: no-follow, close-on-exec,
@@ -40,13 +42,13 @@ partial fun natTarget(platform: &String): U64 =
 
 // The runtime object is compiled once for each target, level and runtime source, and later
 // read from dir. A missing, damaged or unwritable cache only costs time.
-partial fun natExecutable(fs: &mut Fs,c: &mut Clock,ir: &Bytes,platform: &String,level: U64,dir: &String,t: &mut NatStats): Result<Bytes,String> {
+suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,dir: &String,t: &mut NatStats): Result<Bytes,String> {
   val target = natTarget(platform)
   var rt = natRuntimeSource()
   rt.append(natFsHeader(target))
   rt.append(natFsSource())
   var m = natNewModule(target,level)
-  var pt = Buf<U64>.zeros(PT_COUNT)
+  var wall = Buf<U64>.zeros(SW_COUNT)
   var errs = Bytes()
   var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
   var imports = Buf<U32>()
@@ -54,21 +56,22 @@ partial fun natExecutable(fs: &mut Fs,c: &mut Clock,ir: &Bytes,platform: &String
   val t0 = c.now()
   val made = createDirAll(fs,dir)
   val blob = memoRuntime(fs,t0,dir.utf8,rt,m.regs,view,hit)
-  val t1 = c.now()
-  t.cache = t1-t0
-  t.hit = hit
   if (blob.len != 0) {
     ncDeclareImports(m,blob,view,imports)
     m.regs[R_IMPORTS] = imports.len
-    if (!ncParseApp(m,ir,imports.len,errs) || !synthStart(m,errs)) { return Err("nat: ${String(errs)}") }
-  } else if (!linkNatIR(m,ir,rt,target,errs)) { return Err("nat: ${String(errs)}") }
+  } else if (!linkRuntime(m,rt,target,errs)) { return Err("nat: ${String(errs)}") }
+  val t1 = c.now()
+  t.cache = t1-t0
+  t.hit = hit
+  val none = natModule(m,input,args,true,null)?
+  if (!synthStart(m,errs)) { return Err("nat: ${String(errs)}") }
   val t2 = c.now()
-  t.parse = t2-t1
+  t.build = t2-t1
   var o = newObj()
-  if (!buildModule(m,target,level,o,errs,c,pt)) { return Err("nat: ${String(errs)}") }
+  if (!buildModuleJobs(m,target,level,o,errs,jobs,c,wall)) { return Err("nat: ${String(errs)}") }
   val t3 = c.now()
-  t.codegen = pt[PT_ISEL]+pt[PT_REGALLOC]+pt[PT_EMIT]
-  t.opt = t3-t2-t.codegen
+  t.prep = wall[SW_PREP]; t.opt = wall[SW_OPT]; t.inlined = wall[SW_INLINE]
+  t.codegen = wall[SW_CODE]; t.join = wall[SW_JOIN]
   if (blob.len != 0 && !ncMerge(m,o,blob,view,imports,errs)) { return Err("nat: ${String(errs)}") }
   val image = natImage(m,o,target)
   if (image.len == 0) { return Err("nat: image layout failed") }

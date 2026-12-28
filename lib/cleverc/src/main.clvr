@@ -91,21 +91,21 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   Ok(MirrorRequest(path,cmd,out,opts,load,cgu,timing,level,backend,rtCache))
 }
 // The Flow module becomes OUTPUT itself: no intermediate file and no other process.
-partial fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out): Result<Bool,String> {
+suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,err: &mut Out): Result<Bool,String> {
   val entry = mfNames(m).find(b"clever_main") != 0
   if (!entry && r.backend == "nat") { return Err("expected main(io: Io)") }
   var args = Buf<Bytes>()
   if (entry) { args = mirrorArgsBytes(core)? }
-  val ir = emitNatUnit(m,args,r.backend == "nat")?
-  val dtemit = t.tick(c); t.emit = dtemit
   var n = NatStats()
   var image = Bytes()
   if (r.backend == "wasm") {
+    val ir = emitNatUnit(m,args,false)?
+    val dtemit = t.tick(c); t.emit = dtemit
     image = natWasmImage(ir,r.level,m.limits.heap,entry)?
     val dt = t.tick(c); n.codegen = dt
   } else {
     val dir = if (r.rtCache != "") r.rtCache.share() else if (r.opts.cache != "") r.opts.cache.share() else "${r.opts.root}lib/cleverc/out"
-    image = natExecutable(fs,c,ir,r.opts.target,r.level,dir,n)?
+    image = natExecutable(fs,c,m,args,r.opts.target,r.level,r.opts.jobs,dir,n)?
     val dt = t.tick(c)
   }
   val perm = if (r.backend == "wasm") 420u64 else 493u64
@@ -116,13 +116,16 @@ partial fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRe
     if (r.backend == "wasm") { printMs(err,"wasm",n.codegen) }
     else {
       printMs(err,if (n.hit) "nat_runtime (cached)" else "nat_runtime (built)",n.cache)
-      printMs(err,"nat_parse",n.parse)
+      printMs(err,"nat_build",n.build)
+      printMs(err,"nat_prep",n.prep)
       printMs(err,"nat_opt",n.opt)
+      printMs(err,"nat_inline",n.inlined)
       printMs(err,"nat_codegen",n.codegen)
+      printMs(err,"nat_join",n.join)
       printMs(err,"nat_link",n.link)
     }
     printMs(err,"write",n.write)
-    err.println("[nat] natir=${ir.len} output=${image.len}".utf8)
+    err.println("[nat] output=${image.len}".utf8)
   }
   Ok(true)
 }

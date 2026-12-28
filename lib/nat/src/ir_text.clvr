@@ -1203,6 +1203,56 @@ partial fun Np.inst(&mut this, m: &mut M) {
   }
 }
 
+// the last step of building a function body, from text or by a host program (cleverc): i1 select
+// conditions, and the parameters at the front of the entry block
+partial fun M.finishBody(&mut this, f: U32) {
+  // parameters first, in index order, in the entry block (instruction selection reads them there)
+  var pars = Buf<U32>()
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val nx = this.iNext[i.toU64()]
+      if (this.iOp[i.toU64()] == O_PARAM) {
+        this.unlink(i)
+        pars.push(i)
+      } else if (this.iOp[i.toU64()] == O_SELECT) {
+        // The bridge passes some Bool arguments in integer ABI registers.
+        // Normalize their nonzero test here so the verifier and optimizer
+        // always see an i1, even for a forward reference.
+        val cond = this.iA[i.toU64()]
+        if (cond != NONE) {
+          val ty = this.iTy[cond.toU64()]
+          if (isIntTy(ty) && ty != T_I1) {
+            val zero = this.before(i, O_CONST, ty, NONE, NONE, 0u64)
+            val test = this.before(i, O_ICMP, T_I1, cond, zero, CC_NE)
+            this.iA[i.toU64()] = test
+          }
+        }
+      }
+      i = nx
+    }
+  }
+  // insertion sort by index (few parameters)
+  var q = 1u64
+  while (q < pars.len) {
+    var r = q
+    while (r > 0u64 && this.iImm[pars[r - 1u64].toU64()] > this.iImm[pars[r].toU64()]) {
+      val tmp = pars[r]
+      pars[r] = pars[r - 1u64]
+      pars[r - 1u64] = tmp
+      r = r - 1u64
+    }
+    q = q + 1u64
+  }
+  val entry = this.fEntry[f.toU64()]
+  var k = pars.len
+  while (k > 0u64) {
+    k = k - 1u64
+    this.prepend(entry, pars[k])
+  }
+}
+
 // a function body after its header (the cursor on `{`)
 partial fun Np.body(&mut this, m: &mut M, f: U32) {
   this.need(123u8, b"`{`")
@@ -1333,51 +1383,7 @@ partial fun Np.body(&mut this, m: &mut M, f: U32) {
     }
   }
   if (!this.ok()) { return }
-  // parameters first, in index order, in the entry block (instruction selection reads them there)
-  var pars = Buf<U32>()
-  val bs = m.blocksOf(f)
-  for (k in 0u64 until bs.len) {
-    var i = m.bFirst[bs[k].toU64()]
-    while (i != NONE) {
-      val nx = m.iNext[i.toU64()]
-      if (m.iOp[i.toU64()] == O_PARAM) {
-        m.unlink(i)
-        pars.push(i)
-      } else if (m.iOp[i.toU64()] == O_SELECT) {
-        // The bridge passes some Bool arguments in integer ABI registers.
-        // Normalize their nonzero test here so the verifier and optimizer
-        // always see an i1, even for a forward reference.
-        val cond = m.iA[i.toU64()]
-        if (cond != NONE) {
-          val ty = m.iTy[cond.toU64()]
-          if (isIntTy(ty) && ty != T_I1) {
-            val zero = m.before(i, O_CONST, ty, NONE, NONE, 0u64)
-            val test = m.before(i, O_ICMP, T_I1, cond, zero, CC_NE)
-            m.iA[i.toU64()] = test
-          }
-        }
-      }
-      i = nx
-    }
-  }
-  // insertion sort by index (few parameters)
-  var q = 1u64
-  while (q < pars.len) {
-    var r = q
-    while (r > 0u64 && m.iImm[pars[r - 1u64].toU64()] > m.iImm[pars[r].toU64()]) {
-      val tmp = pars[r]
-      pars[r] = pars[r - 1u64]
-      pars[r - 1u64] = tmp
-      r = r - 1u64
-    }
-    q = q + 1u64
-  }
-  val entry = m.fEntry[f.toU64()]
-  var k = pars.len
-  while (k > 0u64) {
-    k = k - 1u64
-    m.prepend(entry, pars[k])
-  }
+  m.finishBody(f)
   // reset the local name maps
   for (k2 in 0u64 until this.vtouch.len) {
     val n = this.vtouch[k2].toU64()
@@ -1501,8 +1507,8 @@ partial fun synthStart(m: &mut M, errs: &mut Buf<U8>): Bool {
   true
 }
 
-// Common entry for both image writers and the in-memory host.
-partial fun linkNatIR(m: &mut M, user: &Bytes, rtSrc: &Bytes, target: U64, errs: &mut Buf<U8>): Bool {
+// lower the runtime's source into m, ahead of a program
+partial fun linkRuntime(m: &mut M, rtSrc: &Bytes, target: U64, errs: &mut Buf<U8>): Bool {
   var rtText = Bytes()
   targetHeader(rtText, target)
   rtText.append(rtSrc)
@@ -1512,5 +1518,9 @@ partial fun linkNatIR(m: &mut M, user: &Bytes, rtSrc: &Bytes, target: U64, errs:
     errs.append(fe.errs)
     return false
   }
-  parseNatIR(m, user, errs) && synthStart(m, errs)
+  true
 }
+
+// Common entry for both image writers and the in-memory host.
+partial fun linkNatIR(m: &mut M, user: &Bytes, rtSrc: &Bytes, target: U64, errs: &mut Buf<U8>): Bool =
+  linkRuntime(m, rtSrc, target, errs) && parseNatIR(m, user, errs) && synthStart(m, errs)
