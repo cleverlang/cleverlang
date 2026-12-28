@@ -303,8 +303,16 @@ partial fun EvalMachine.loopFor(&mut this,n: &Bytes,w: Width,lo: U128,hi: U128,b
   }
   Ok(true)
 }
+// The lexicographic order of two measures of one loop.
+fun wordsBelow(a: &Buf<U128>,b: &Buf<U128>): Bool {
+  for (i in 0u64 until a.len) {
+    if (a[i] < b[i]) { return true }
+    if (a[i] > b[i]) { return false }
+  }
+  false
+}
 partial fun EvalMachine.loopWhile(&mut this,c: U64,m: U64?,body: &Buf<U64>): Result<Bool,Signal> {
-  var prev: U128? = null
+  var prev: Buf<U128>? = null
   while (true) {
     val ticked = this.tick()?
     val x = this.evalE(c)?
@@ -312,10 +320,15 @@ partial fun EvalMachine.loopWhile(&mut this,c: U64,m: U64?,body: &Buf<U64>): Res
     if (cond is Value.Bool) { if (!cond.b) { break } }
     else { return Err(Signal.Err(b"`while` condition is not a Bool")) }
     if (m != null) {
-      val i = this.evalE(m)?
-      val cur = this.asUInt(i)?
-      val last = prev
-      if (last != null) { if (cur >= last) { return Err(Signal.Trap(b"measure")) } }
+      val whole = this.a.exprs[m].share()
+      val ms = if (whole is Expr.Tuple) whole.elems.share() else coreOne(m)
+      var cur = Buf<U128>()
+      for (j in 0u64 until ms.len) {
+        val i = this.evalE(ms[j])?
+        cur.push(this.asUInt(i)?)
+      }
+      val last = prev.share()
+      if (last != null) { if (!wordsBelow(cur,last)) { return Err(Signal.Trap(b"measure")) } }
       prev = Some(cur)
     }
     if (this.execBody(body)?) { break }

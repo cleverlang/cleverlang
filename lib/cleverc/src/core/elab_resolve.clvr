@@ -1,7 +1,18 @@
 package cleverc
 
 // Forward interfaces used by the mutually recursive elaborator.
-data ElabContext(val s: St, val a: CoreArena, val sx: SyntaxArena)
+// A type `peekTy` found, with the locals, casts and type arguments it depends on.
+data PeekEntry(val e: U64,
+  val top: U64,
+  val scopes: Buf<Buf<NamedLocal>>,
+  val narrow: Buf<NamedNarrow>,
+  val tsubst: Buf<NamedTy>,
+  val tupleOk: Bool,
+  val ty: U64)
+// `peeks` holds the types found in the statement being elaborated. An operator or method looks at
+// the type of its operand and then elaborates it: without this, the work doubles with every
+// level of nesting.
+data ElabContext(val s: St, val a: CoreArena, val sx: SyntaxArena, val peeks: Buf<PeekEntry> = Buf<PeekEntry>())
 data ResolveHooks(val prims: EvalPrims,val primNames: Buf<Bytes>,val vecMethods: Buf<Bytes>)
 data Labelled(val ty: U64,val labels: U64)
 fun SyntaxTypeExpr.position(&this): Pos = when (this) {
@@ -403,4 +414,66 @@ partial fun ElabContext.rollback(&mut this,m: &ElabMark) {
   this.sx.stmts.truncate(m.syntaxStmts)
   this.sx.lvalues.truncate(m.lvalues)
   this.sx.types.truncate(m.syntaxTypes)
+  this.keepPeeks(m.syntaxExprs,m.types)
+}
+// Forget what names an expression or a type that a rollback took back.
+fun ElabContext.keepPeeks(&mut this,exprs: U64,types: U64) {
+  var stale = false
+  for (i in 0u64 until this.peeks.len) {
+    if (this.peeks[i].e >= exprs || this.peeks[i].top >= types) { stale = true }
+  }
+  if (!stale) { return }
+  var kept = Buf<PeekEntry>()
+  for (i in 0u64 until this.peeks.len) {
+    if (this.peeks[i].e < exprs && this.peeks[i].top < types) { kept.push(this.peeks[i].share()) }
+  }
+  this.peeks = kept
+}
+fun sameScopes(a: &Buf<Buf<NamedLocal>>,b: &Buf<Buf<NamedLocal>>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i].len != b[i].len) { return false }
+    for (j in 0u64 until a[i].len) {
+      if (a[i][j].local.ty != b[i][j].local.ty || a[i][j].local.pos != b[i][j].local.pos) { return false }
+      if (!coreEq(a[i][j].name,b[i][j].name) || !coreEq(a[i][j].local.uname,b[i][j].local.uname)) { return false }
+    }
+  }
+  true
+}
+fun sameNarrow(a: &Buf<NamedNarrow>,b: &Buf<NamedNarrow>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (!coreEq(a[i].name,b[i].name) || a[i].narrow != b[i].narrow) { return false }
+  }
+  true
+}
+fun sameTyNames(a: &Buf<NamedTy>,b: &Buf<NamedTy>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i].ty != b[i].ty || !coreEq(a[i].name,b[i].name)) { return false }
+  }
+  true
+}
+fun ElabContext.peeked(&this,e: U64): U64? {
+  var i = this.peeks.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (this.peeks[i].e == e && this.peeks[i].tupleOk == this.s.f.tupleOk) {
+      if (sameScopes(this.peeks[i].scopes,this.s.f.scopes) && sameNarrow(this.peeks[i].narrow,this.s.f.narrow)
+          && sameTyNames(this.peeks[i].tsubst,this.s.tsubst)) { return Some(this.peeks[i].ty) }
+    }
+  }
+  null
+}
+fun ElabContext.keepPeek(&mut this,e: U64,ty: U64) {
+  var top = ty
+  for (i in 0u64 until this.s.f.scopes.len) {
+    for (j in 0u64 until this.s.f.scopes[i].len) {
+      val t = this.s.f.scopes[i][j].local.ty
+      if (t > top) { top = t }
+    }
+  }
+  for (i in 0u64 until this.s.tsubst.len) { if (this.s.tsubst[i].ty > top) { top = this.s.tsubst[i].ty } }
+  val entry = PeekEntry(e,top,this.s.f.scopes.share(),this.s.f.narrow.share(),this.s.tsubst.share(),this.s.f.tupleOk,ty)
+  this.peeks.push(entry)
 }

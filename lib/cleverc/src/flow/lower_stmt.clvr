@@ -80,15 +80,18 @@ partial fun MfLower.forScheme(&mut this,c: &MfEnv,s: &MfStmt) {
 }
 partial fun MfLower.whileLoop(&mut this,c: &MfEnv,s: &MfStmt) {
   if (s is MfStmt.While) {
-    var mw = 0u64
+    val ms = c.core.measureParts(s.measure)
     var first = 0u64
-    var prev = 0u64
+    var prev = Buf<FOp>()
+    var ws = Buf<U64>()
     if (s.measure.present) {
-      mw = c.width(s.measure.id)
       first = this.fresh(mfBv(1),b"first",true)
-      prev = this.fresh(mfBv(mw),b"prev",true)
+      for (j in 0u64 until ms.len) {
+        ws.push(c.width(ms[j]))
+        prev.push(lloc(this.fresh(mfBv(ws[j]),b"prev",true)))
+      }
       this.emit(FI.Mov(first,mfBool(true)))
-      this.emit(FI.Mov(prev,FOp(mw,0)))
+      for (j in 0u64 until ms.len) { this.emit(FI.Mov(prev[j].v.truncU64(),FOp(ws[j],0))) }
     }
     val exit = this.label(b"while_end")
     val lp = this.label(b"while")
@@ -99,24 +102,33 @@ partial fun MfLower.whileLoop(&mut this,c: &MfEnv,s: &MfStmt) {
     val nc = this.fresh(mfBv(1),b"stop",false)
     this.emit(FI.Not(nc,1,cv))
     this.emit(FI.BrIf(lloc(nc),exit.share()))
-    var cur = 0u64
+    var cur = Buf<FOp>()
     if (s.measure.present) {
-      cur = this.fresh(mfBv(mw),b"cur",false)
       this.openScope()
-      val v = this.value(c,s.measure.id)
+      for (j in 0u64 until ms.len) {
+        val v = this.value(c,ms[j])
+        val t = this.fresh(mfBv(ws[j]),b"cur",false)
+        this.emit(FI.Mov(t,v))
+        cur.push(lloc(t))
+      }
       this.closeScope()
-      this.emit(FI.Mov(cur,v))
       val pre = this.begin()
-      this.check(18,mw,lloc(cur),lloc(prev),b"bad",7)
+      if (ms.len == 1) { this.check(18,ws[0],cur[0],prev[0],b"bad",7) }
+      else {
+        val ok = this.lexLess(cur,prev,ws)
+        val bad = this.fresh(mfBv(1),b"bad",false)
+        this.emit(FI.Not(bad,1,ok))
+        this.trapIf(lloc(bad),7)
+      }
       val chk = this.collect(pre,false)
       val empty = mfBody(this.bodies,Buf<FI>())
       this.emit(FI.Ite(lloc(first),empty,chk))
-      this.emit(FI.Mov(prev,lloc(cur)))
+      for (j in 0u64 until ms.len) { this.emit(FI.Mov(prev[j].v.truncU64(),cur[j])) }
       this.emit(FI.Mov(first,mfBool(false)))
       this.assumeInvariant(c,s.pos)
     }
     this.loopBody(c,s.body,exit)
-    if (s.measure.present) { this.probeMeasure(c,s.cond,s.measure.id,lloc(cur),mw) }
+    if (s.measure.present) { this.probeMeasure(c,s.cond,ms,cur,ws) }
     this.finishLoop(saved,exit,lp)
   }
 }

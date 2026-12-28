@@ -36,6 +36,21 @@ partial fun MfLower.refArg(&mut this,c: &MfEnv,id: U64,write: Bool,slice: Bool,o
   this.storeTy(c.core.types[ty],mfAddr(tmp,0),o)
   ops.push(tmp)
 }
+// Unsigned lexicographic comparison, shared by loop probes and recursive call guards. The left arm
+// of each `or` covers strict descent; `<=` in the right one gives the checker an ordered complement.
+partial fun MfLower.lexLess(&mut this,xs: &Buf<FOp>,ys: &Buf<FOp>,ws: &Buf<U64>): FOp {
+  if (xs.len == 0) { return mfBool(false) }
+  val last = xs.len-1
+  var acc = this.bin(15,ws[last],xs[last],ys[last],b"dec")
+  for (k in 0u64 until last) {
+    val j = last-1-k
+    val lt = this.bin(15,ws[j],xs[j],ys[j],b"rlt")
+    val le = this.bin(16,ws[j],xs[j],ys[j],b"rle")
+    val both = this.bin(6,1,le,acc,b"rand")
+    acc = this.bin(7,1,lt,both,b"rlex")
+  }
+  acc
+}
 partial fun MfLower.recCheck(&mut this,c: &MfEnv,f: &MfFunc,ops: &Buf<FOp>) {
   if (f.decreases.len != this.measure.len) { this.fail(b"recursion measure length mismatch"); return }
   val saved = this.st.vars.share()
@@ -48,18 +63,10 @@ partial fun MfLower.recCheck(&mut this,c: &MfEnv,f: &MfFunc,ops: &Buf<FOp>) {
   var news = Buf<FOp>()
   for (j in 0u64 until f.decreases.len) { news.push(this.value(c,f.decreases[j])) }
   this.st.vars = saved
-  var acc = mfAbsent()
-  for (k in 0u64 until news.len) {
-    val j = news.len-k-1
-    val m = this.measure[j]
-    val lt = this.bin(15,m.w,news[j],m.op,b"rlt")
-    if (acc.w == 255) { acc = lt }
-    else {
-      val eq = this.bin(13,m.w,news[j],m.op,b"req")
-      val both = this.bin(6,1,eq,acc,b"rand")
-      acc = this.bin(7,1,lt,both,b"rlex")
-    }
-  }
+  var olds = Buf<FOp>()
+  var ws = Buf<U64>()
+  for (j in 0u64 until news.len) { olds.push(this.measure[j].op); ws.push(this.measure[j].w) }
+  val acc = this.lexLess(news,olds,ws)
   val bad = this.fresh(mfBv(1),b"rbad",false)
   this.emit(FI.Not(bad,1,acc))
   this.trapIf(lloc(bad),8)

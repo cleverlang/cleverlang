@@ -11,8 +11,9 @@ package cleverc
 data SynMethod(val name: Bytes,val arity: U64,val static: Bool)
 // `prefix`: the instance (`A.`), or empty. `vars`: variables by their new names.
 // `methods`: a trait's own, called without a receiver. `self`: the type named `This`, or empty.
+// `insts`: the instances whose members `A.f(..)` and `A.c` name.
 data SynRewrite(val prefix: Bytes,val names: NameIndex,val vars: Buf<NamePair>,
-  val methods: Buf<SynMethod>,val self: Bytes)
+  val methods: Buf<SynMethod>,val self: Bytes,val insts: NameIndex = nameIndex())
 
 fun SynRewrite.global(&this,n: &Bytes): Bytes {
   if (this.prefix.len != 0u64) {
@@ -119,6 +120,14 @@ partial fun SyntaxArena.rewriteCall(&mut this,w: &SynRewrite,p: Pos,n: &Bytes,ar
   }
   this.addExpr(SyntaxExpr.Call(p,w.global(n),args))
 }
+// `A.f` where `A` is an instance and no local.
+fun SyntaxArena.memberOf(&this,w: &SynRewrite,local: &Buf<Bytes>,recv: U64,m: &Bytes): Bytes? {
+  val r = this.exprs[recv].share()
+  if (r !is SyntaxExpr.Ident) { return null }
+  if (!w.insts.has(r.name) || coreContains(local,r.name)) { return null }
+  val q = coreEnclose(r.name,b".",m)
+  if (w.names.has(q)) Some(q) else null
+}
 partial fun SyntaxArena.rewriteE(&mut this,w: &SynRewrite,local: &Buf<Bytes>,id: U64): U64 {
   val e = this.exprs[id].share()
   val x: SyntaxExpr = when (e) {
@@ -138,10 +147,19 @@ partial fun SyntaxArena.rewriteE(&mut this,w: &SynRewrite,local: &Buf<Bytes>,id:
       SyntaxExpr.TyCall(e.pos,w.global(e.callee),ts,this.rewriteArgs(w,local,e.args))
     }
     is SyntaxExpr.MethodCall -> {
+      val q = this.memberOf(w,local,e.recv,e.method)
+      if (q != null) {
+        val args = this.rewriteArgs(w,local,e.args)
+        return this.addExpr(SyntaxExpr.Call(e.pos,q.share(),args))
+      }
       val r = this.rewriteE(w,local,e.recv)
       SyntaxExpr.MethodCall(e.pos,r,e.method.share(),this.rewriteArgs(w,local,e.args))
     }
-    is SyntaxExpr.Field -> SyntaxExpr.Field(e.pos,this.rewriteE(w,local,e.recv),e.name.share())
+    is SyntaxExpr.Field -> {
+      val q = this.memberOf(w,local,e.recv,e.name)
+      if (q != null) { return this.addExpr(SyntaxExpr.Ident(e.pos,q.share())) }
+      SyntaxExpr.Field(e.pos,this.rewriteE(w,local,e.recv),e.name.share())
+    }
     is SyntaxExpr.Index -> {
       val a = this.rewriteE(w,local,e.arr)
       SyntaxExpr.Index(e.pos,a,this.rewriteE(w,local,e.idx))
@@ -318,6 +336,10 @@ fun instancePrefix(n: &Bytes,traits: &NameIndex): Bytes {
   }
   Bytes()
 }
+fun untilDot(n: &Bytes): Bytes {
+  for (i in 0u64 until n.len) { if (n[i] == 46u8) { return corePart(n,0u64,i) } }
+  Bytes()
+}
 partial fun SyntaxArena.completeParams(&mut this,w: &SynRewrite,ps: &Buf<SyntaxParam>): Buf<SyntaxParam> {
   var local = Buf<Bytes>()
   var out = Buf<SyntaxParam>()
@@ -465,6 +487,21 @@ partial fun SyntaxArena.completeDecls(&mut this,prog: SyntaxProgram,h: &ProgramH
   for (i in 0u64 until h.traits.len) { traits.add(h.traits[i].name.share()) }
   var names = nameIndex()
   for (i in 0u64 until ds.len) { names.add(ds[i].name.share()) }
+  // the module copier does not reach the methods of an impl
+  var insts = nameIndex()
+  for (i in 0u64 until ds.len) {
+    val p = instancePrefix(ds[i].name,traits)
+    if (p.len != 0u64) { insts.add(corePart(p,0u64,p.len-1u64)) }
+  }
+  if (insts.names.len != 0u64) {
+    val w = SynRewrite(Bytes(),names.share(),Buf<NamePair>(),Buf<SynMethod>(),Bytes(),insts)
+    for (i in 0u64 until ds.len) {
+      if (traits.has(untilDot(ds[i].name))) {
+        val d = this.completeMember(w,ds[i])
+        ds[i] = d
+      }
+    }
+  }
   for (i in 0u64 until ds.len) {
     val p = instancePrefix(ds[i].name,traits)
     if (p.len != 0u64) {

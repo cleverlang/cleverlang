@@ -206,9 +206,11 @@ partial fun PFile.hasMod(&this, p: Pos, m: Modifier): Bool {
 fun isRoot(opts: Options, root: &String, f: &PFile): Bool = f.seg.isEntry || (opts.wholePackage && f.seg.pkg == root)
 partial fun pkgPart(pkg: &String): String = pkg.replace(".","/")
 fun modPart(mod: &String): String = if (mod.len == 0) "" else "/$mod::"
-partial fun gnameOf(opts: Options, root: &String, f: &PFile, d: &Decl, vis: Vis): String {
+// A public name of the standard library is the language's, unless it is a function and the
+// program has one of the same name (`taken`): then it carries its module like any other package's.
+partial fun gnameOf(opts: Options, root: &String, f: &PFile, d: &Decl, vis: Vis, taken: Bool): String {
   val n = d.name()
-  if (isExternDecl(d) || (f.seg.pkg == "std" && vis != Vis.Priv) || (f.seg.isEntry && !opts.wholePackage) ||
+  if (isExternDecl(d) || (f.seg.pkg == "std" && vis != Vis.Priv && !(taken && d is Decl.Func)) || (f.seg.isEntry && !opts.wholePackage) ||
     (opts.wholePackage && f.seg.pkg == root && vis != Vis.Priv && (f.seg.mod.len == 0 || isExportDecl(d)))) { return n }
   val priv = if (vis == Vis.Priv) "${stem(f.seg.path)}::" else ""
   "${pkgPart(f.seg.pkg)}::${modPart(f.seg.mod)}$priv$n"
@@ -382,7 +384,7 @@ partial fun Tables.lookup(&this, fi: U64, p: Pos, n: &String, deferHidden: Bool)
 }
 
 partial fun Tables.addGlobal(&mut this, opts: Options, arena: &SyntaxArena, f: &PFile, d: &Decl,
-    exports: &mut Buf<Binding>): Result<Bool,String> {
+    exports: &mut Buf<Binding>, own: &Set<String>): Result<Bool,String> {
   val root = this.files[0].seg.pkg.share()
   val s = scopeOf(f.seg)
   val n = d.name()
@@ -433,7 +435,7 @@ partial fun Tables.addGlobal(&mut this, opts: Options, arena: &SyntaxArena, f: &
   }
   val i = this.decls.len
   this.byName.insert(n,i)
-  val gn = gnameOf(opts,root,f,d,vis)
+  val gn = gnameOf(opts,root,f,d,vis,s.pkg != root && own.contains(n))
   this.decls.push(GDecl(n,gn,s.pkg.share(),s.mod.share(),f.idx,vis,tr,p))
   Ok(true)
 }
@@ -545,11 +547,22 @@ partial fun Tables.bindImport(&this, f: &PFile, im: &Import, s: &Scope, ex: &mut
 partial fun tables(opts: Options, files: &Buf<PFile>, arena: &SyntaxArena): Result<Tables,String> {
   var t = Tables(files.share(),Buf<GDecl>(),Buf<Buf<Binding>>(),Buf<Buf<Scope>>(),nameIndex(arena.decls.len),nameIndex(arena.decls.len),Buf<ReExp>())
   var exports = Buf<Binding>()
+  // the names the program's own files declare as they are written
+  var own = Set<String>()
+  for (i in 0u64 until files.len) {
+    val f = files[i].share()
+    if (isRoot(opts,files[0].seg.pkg,f)) {
+      for (j in 0u64 until f.decls.len) {
+        val d = arena.decls[f.decls[j]].share()
+        if (namedDecl(d)) { own.add(d.name()) }
+      }
+    }
+  }
   for (i in 0u64 until files.len) {
     val f = files[i].share()
     for (j in 0u64 until f.decls.len) {
       val d = arena.decls[f.decls[j]].share()
-      t.addGlobal(opts,arena,f,d,exports)?
+      t.addGlobal(opts,arena,f,d,exports,own)?
     }
   }
   var targets = Buf<Buf<Scope>>()

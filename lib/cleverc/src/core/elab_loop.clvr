@@ -51,30 +51,22 @@ partial fun ElabContext.loopBody(&mut this,h: &ResolveHooks,kind: LoopKind,ss: &
   Ok(body)
 }
 partial fun ElabContext.elabWhile(&mut this,h: &ResolveHooks,p: Pos,c: U64,m: U64?,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
-  if (m == null && !this.s.f.inPartial && !this.s.f.inSuspend) {
-    return Err(p.errorAt(b"a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"))
-  }
+  val needs = !this.s.f.inPartial && !this.s.f.inSuspend
+  val missing = b"a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"
+  if (m == null && needs && !this.s.f.inferTermination) { return Err(p.errorAt(missing)) }
   val b = this.a.types.intern(Ty.Bool)
   val cond = this.elabExpr(h,c,Some(b))?
-  var measure: U64? = null
-  if (m == null) {
+  var measure = if (m == null) null else this.elabLoopMeasure(h,m)?
+  if (measure == null && !needs) {
     val li = this.s.f.invAt(p)
     if (li != null) { return Err(p.errorAt(b"an `invariant` needs a loop that ends: `while (c) invariant (e) decreases (m) { .. }`")) }
-  } else {
-    val u = this.a.types.intern(tyU64())
-    val hint = if (this.sx.needsContext(m)) Some(u) else null
-    val x = this.elabExpr(h,m,hint)?
-    val e = if (this.a.untypedDiv(x)) this.a.retype(x,u) else x
-    val id = this.a.exprs[e].typeId()
-    val t = this.a.types.ts[id].share()
-    val pos = this.sx.exprs[m].position()
-    if (t is Ty.Uint) {
-      if (t.w == Width.W128) { return Err(pos.errorAt(b"the `decreases` measure must be U8, U16, U32 or U64, found U128 (the Lean model bounds a loop by 2^w + 1 iterations)")) }
-    } else { return Err(pos.errorAt(coreCat(b"the `decreases` measure must be an unsigned integer (U8, U16, U32 or U64), found ",this.a.types.render(id)))) }
-    val inv = this.elabLoopInv(h,p)?
-    measure = Some(e)
   }
-  val body = this.loopBody(h,LoopKind.Seq,ss)?
+  val inv = this.elabLoopInv(h,p)?
+  val body = this.sequentialBody(h,ss)?
+  if (measure == null && needs) {
+    measure = this.a.inferLoopMeasure(cond,body)
+    if (measure == null) { return Err(p.errorAt(missing)) }
+  }
   Ok(coreOne(this.a.addStmt(Stmt.While(p,cond,measure,body))))
 }
 partial fun ElabContext.elabRange(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,ann: U64?,lo: U64,hi: U64,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
@@ -100,7 +92,7 @@ partial fun ElabContext.elabRange(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,an
   val upper = if (b.hi == 0u128) 0u128 else b.hi-1u128
   this.s.f.setRange(l.uname,Range(natMin(a.lo,upper),upper))
   val inv = this.elabLoopInv(h,p)?
-  val body = this.loopBody(h,LoopKind.Seq,ss)?
+  val body = this.sequentialBody(h,ss)?
   this.s.f.popScope()
   Ok(coreOne(this.a.addStmt(Stmt.ForRange(p,l.uname.share(),w,x,y,body))))
 }

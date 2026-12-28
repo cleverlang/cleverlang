@@ -253,6 +253,9 @@ def vectors(case, limit, traps):
 
 
 def program(src, vs):
+    # the generated main uses the types of the prelude; a case may have its own of that name
+    for name in re.findall(r"^data (Io|In|Out|Err|Fs|Clock|Rng|Net|Args)\b", src, re.M):
+        src = re.sub(rf"\b{name}\b", f"ZzCase{name}", src)
     code = src + "\nfun zzBytes(zzo: &mut Out, b: &Bytes) {\n  zzo.print(\"[\")\n"
     code += '  for (j in 0u64 until b.len) { zzo.print("${b[j]} ") }\n  zzo.println("]")\n}\n'
     code += "".join(v.code for v in vs)
