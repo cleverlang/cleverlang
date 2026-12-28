@@ -19,6 +19,14 @@ def hex (bs : Array UInt8) : String := Id.run do
     s := (s.push digits[b.toNat / 16]!).push digits[b.toNat % 16]!
   return s
 
+/-- A host function on wasm: its module's signature after `prepare`, and the checks the host's
+narrow results need (`Legalize.importFixes`). -/
+structure HostImport where
+  params  : List VTy
+  results : List VTy
+  fixes   : Array (Nat × Legalize.HostFix)
+  deriving Inhabited
+
 structure State where
   lines : Array String := #[]
   decls : Array String := #[]
@@ -39,6 +47,19 @@ structure State where
   indirect : Option String := none
   /-- `Func.loadBounds` of the function being emitted: a load into a key gets `@load_bound`. -/
   bounds : Std.HashMap Nat Nat := {}
+  /-- Emitting for `clever wasm --nat`: the host functions of the program (by name) are wasm
+  imports, not calls of the native runtime. -/
+  host : Option (Std.HashMap String HostImport) := none
+  /-- Emitting for wasm, which has no fused multiply-add: the functions that compute it. -/
+  fma : W → Option String := fun _ => none
+  /-- Keep the mutable locals of a function with `manyJoins` in memory. -/
+  spill : Bool := false
+  /-- The mutable locals kept in memory, with their addresses. -/
+  spilled : Std.HashMap Nat String := {}
+  /-- The runtime functions called so far. -/
+  called : Std.HashSet String := {}
+  /-- Bytes of static data so far, laid out as `natwasm` does: from 1024, in order. -/
+  dataEnd : Nat := 1024
   deriving Inhabited
 
 abbrev Emit := StateT State (Except String)
@@ -74,7 +95,9 @@ def global (bs : Array UInt8) (mut_ := false) (al := 16) : Emit Nat := do
   let i := (← get).globals.size
   let attr := if mut_ then "mut " else ""
   let init := if bs.isEmpty then "zero 1" else "hex \"" ++ hex bs ++ "\""
-  modify fun s => { s with globals := s.globals.push s!"global {attr}#{i} align {al} {init}" }
+  modify fun s => { s with
+    globals := s.globals.push s!"global {attr}#{i} align {al} {init}"
+    dataEnd := Core.alignUp s.dataEnd al + max bs.size 1 }
   return i
 
 def data (bs : Array UInt8) (writable := false) : Emit String := do
@@ -91,12 +114,14 @@ def typeOf (d : Nat) : Emit VTy := do
 
 def put (d : Nat) (v : String) : Emit Unit := do
   if let some k := (← get).vars[d]? then line s!"  vset #{k} {v}"
+  else if let some a := (← get).spilled[d]? then line s!"  store {v}, {a}"
   else modify fun s => { s with temps := s.temps.insert d v }
 
 def operand : Operand → Emit String
   | .imm w n => constOf n (toString w)
   | .local d => do
     if let some k := (← get).vars[d]? then valOf s!"vget {ty (← typeOf d)} #{k}"
+    else if let some a := (← get).spilled[d]? then valOf s!"load {ty (← typeOf d)} {a}"
     else
       let some v := (← get).temps[d]? | throw s!"undefined local {d}"
       return v
@@ -122,10 +147,15 @@ def addr (a : Addr) : Emit String := do
   if a.offset != 0 then p ← valOf s!"add i64 {p}, {← constOf (W.w64.wrap a.offset)}"
   return p
 
-def call (name : String) (args : List String) (result := "i64") : Emit String :=
+def noteCall (name : String) : Emit Unit := do
+  if name.startsWith "__rt_" then modify fun s => { s with called := s.called.insert name }
+
+def call (name : String) (args : List String) (result := "i64") : Emit String := do
+  noteCall name
   valOf s!"call {result} @{name} {", ".intercalate args}"
 
-def invoke (name : String) (args : List String) : Emit Unit :=
+def invoke (name : String) (args : List String) : Emit Unit := do
+  noteCall name
   line s!"  call @{name} {", ".intercalate args}"
 
 def results (name : String) (args ts : List String) : Emit (List String) := do
@@ -234,6 +264,8 @@ def floating (p : FloatPrim) (vs : List String) (t : String) : Emit String := do
     let one ← constOf (SoftFloat.ofInt (FloatPrim.fmtOf w) false 1) (fp w)
     bits (← valOf s!"fdiv {fp w} {one}, {root}")
   | .add w | .sub w | .mul w | .div w | .neg w | .abs w | .sqrt w | .fma w =>
+    if p.exact matches .fma _ then
+      if let some f := (← get).fma w then return ← call f vs t
     let op := match p.exact with
       | .add _ => "fadd" | .sub _ => "fsub" | .mul _ => "fmul" | .div _ => "fdiv"
       | .neg _ => "fneg" | .abs _ => "fabs" | .sqrt _ => "fsqrt" | _ => "fma"
@@ -279,6 +311,35 @@ def prim (ds : List Nat) (p : Prim) (xs : List Operand) : Emit Unit := do
     assign d s!"{code} {t} {operands}"
   | _, _, _ => throw s!"unsupported primitive {p.name}"
 
+/-- What a host passed for a `Bool` (0 or 1, else the trap `boundary`) or a narrow integer (its
+low bits), as an `i32`. -/
+def checkHost (fix : Legalize.HostFix) (v : String) : Emit String := do
+  match fix with
+  | .bool =>
+    line s!"  trapif #{trapCode .boundary} {← valOf s!"icmp i1 ugt {v}, {← constOf 1 "i32"}"}"
+    return v
+  | .mask m => valOf s!"and i32 {v}, {← constOf m "i32"}"
+
+/-- The type a value of type `t` has at the wasm boundary: pointers and narrow integers are `i32`. -/
+def hostTy : VTy → String
+  | .ptr => "i32"
+  | .bv w => if w.bits < 32 then "i32" else toString w
+  | t => ty t
+
+/-- A call of the host function `n` as a wasm import, with the ABI of `clever wasm`. -/
+def importCall (n : String) (imp : HostImport) (ds : List Nat) (xs : List Operand) : Emit Unit := do
+  let args ← (xs.zip imp.params).mapM fun (x, t) => do
+    if t == .ptr then cast "trunc" "i64" "i32" (← extend x)
+    else cast "zext" (← opTy x) (hostTy t) (← operand x)
+  let vs ← results n args (imp.results.map hostTy)
+  for ((d, v), k) in (ds.zip vs).zipIdx do
+    let v ← match imp.fixes.find? (·.1 == k) with
+      | some (_, fix) => checkHost fix v
+      | none => pure v
+    let src := ((imp.results[k]?).map hostTy).getD "i64"
+    let dst ← dest d
+    put d (← cast (if dst == "i64" then "zext" else "trunc") src dst v)
+
 def label (l : String) : Emit Nat := do
   let some b := (← get).labels[l]? | throw s!"unbound label {l}"
   return b
@@ -290,7 +351,7 @@ partial def body (is : List Inst) : Emit Unit := do
     | .bin d op w a b =>
       let x ← operand a
       let y ← operand b
-      if (op == .uge || op == .sge) && !(← get).vars.contains d then
+      if (op == .uge || op == .sge) && !(← get).vars.contains d && !(← get).spilled.contains d then
         let cc := if op == .uge then "ult" else "slt"
         modify fun s => { s with inverted := s.inverted.insert d (cc,x,y) }
       if op.isComparison then
@@ -341,6 +402,11 @@ partial def body (is : List Inst) : Emit Unit := do
     | .vstore _ _ a v => line s!"  store #{W.w64.wrap a.offset} {← operand v}, {← addr { a with offset := 0 }}"
     | .par n ctx count => invoke (← symbol n) [← operand ctx, ← constOf 0, ← operand count]
     | .call kind ds n xs =>
+      if kind == .extern then
+        if let some host := (← get).host then
+          let some imp := host[n]? | throw s!"undeclared host function {n}"
+          importCall n imp ds xs
+          continue
       let args ← xs.mapM operand
       let (name, args) ← if kind == .direct then do pure (← symbol n, args) else hostCall n args
       let vs ← results name args (← ds.mapM dest)
@@ -424,7 +490,8 @@ partial def body (is : List Inst) : Emit Unit := do
 
 def function (name : String) (ps rs : List String) (attrs : String) (code : Emit Unit) : Emit String := do
   let st ← get
-  set ({ names := st.names, globals := st.globals, segments := st.segments, wide := st.wide, stack := st.stack } : State)
+  set ({ names := st.names, globals := st.globals, segments := st.segments, wide := st.wide, stack := st.stack,
+         host := st.host, fma := st.fma, spill := st.spill, called := st.called, dataEnd := st.dataEnd } : State)
   line "b0:"
   code
   term (if rs.isEmpty then "ret" else "trap #5")
@@ -560,6 +627,13 @@ def paramFacts (f : Func) (first : Nat) : String := Id.run do
       seen := id :: seen
   return out
 
+/-- May `natwasm` need very many wasm locals for `f`? It merges the mutable locals at the joins. -/
+def manyJoins (f : Func) : Bool :=
+  let joins := (GpuKernel.flat f.body).foldl (fun n i => match i with
+    | .block .. | .loop .. | .ite .. | .brIf .. | .switch .. => n + 1
+    | _ => n) 1
+  (f.locals.filter (·.mutable)).length * joins > 20000
+
 def emitFunc (f : Func) (recursive library : Bool) : Emit String := do
   let alias := if f.aliased.isEmpty then "" else " mayalias"
   -- Inlining reserve propagates mayalias from the cold copy path to the
@@ -577,9 +651,13 @@ def emitFunc (f : Func) (recursive library : Bool) : Emit String := do
     if indirect then
       let p ← valOf "param i64 #0"
       modify fun s => { s with indirect := some p }
+    let spill := (← get).spill && manyJoins f
     for l in f.locals do
       modify fun s => { s with types := s.types.insert l.id l.ty }
-      if l.mutable then
+      if l.mutable && spill then
+        let a ← slot 16 16
+        modify fun s => { s with spilled := s.spilled.insert l.id a }
+      else if l.mutable then
         modify fun s => { s with vars := s.vars.insert l.id s.vars.size, decls := s.decls.push s!"var #{s.vars.size} {ty l.ty}" }
     for (d,i) in f.params.zipIdx do assign d s!"param {← dest d} #{i + (if indirect then 1 else 0)}"
     if recursive then
@@ -863,7 +941,11 @@ def prepare (m : Flow.Module) : Except String (Flow.Module × Bool) := do
   let vectorABI := m.funcs.any fun f => (f.paramTys ++ f.results).any (· matches .vec ..)
   let m ← if vectorABI && keep.size != m.funcs.length then Scalarize.run m
           else Scalarize.runSelective m keep.contains
-  let wide := m.funcs.any fun f => f.results.contains (.bv .w128) || f.locals.any fun l => l.ty == .bv .w128
+  -- (a constant index of 128 bits reaches its bounds check without a local of that width)
+  let wide := m.funcs.any fun f => f.results.contains (.bv .w128) || (f.locals.any fun l => l.ty == .bv .w128) ||
+    (GpuKernel.flat f.body).any fun
+      | .bin _ _ w .. | .trunc _ w .. | .store w .. | .switch _ w .. => w == .w128
+      | _ => false
   if wide then return (← Legalize.legalizeCuda m, true)
   return ({ m with funcs := m.funcs.map (Legalize.expandPrims · true) }, false)
 
@@ -916,19 +998,9 @@ where
       | none => xs
       | some ys => (ys.zip xs).map fun (a,b) => if a == b then a else none)
 
-def emit (core : Core.Program) (input : Flow.Module) (calls : Option (List String)) (exe : Bool) :
-    Except String String := do
-  let cs := calls.map fun lines => lines.filterMap fun s =>
-    match (s.split Char.isWhitespace).toList.map (·.toString) |>.filter (· != "") with
-    | [] => none
-    | fn :: args => some (fn, args)
-  let hasMain := (core.findFunc? "clever_main").isSome
-  if cs.isNone && (exe || hasMain) then Driver.exeMainCheck core
-  -- The prelude includes capability methods even in pure programs. Only lower
-  -- reachable definitions, including the sequential entry of each par thunk.
-  let roots := match cs with
-    | some calls => calls.map Prod.fst
-    | none => if hasMain then ["clever_main"] else input.exports.map (·.2.name)
+/-- `input` with the functions reachable from `roots`, the sequential entry of each par thunk
+included. -/
+def reachable (input : Flow.Module) (roots : List String) : Flow.Module := Id.run do
   let byName := Std.HashMap.ofList (input.funcs.map fun f => (f.name,f))
   let mut todo := roots
   let mut seen := ({} : Std.HashSet String)
@@ -944,7 +1016,22 @@ def emit (core : Core.Program) (input : Flow.Module) (calls : Option (List Strin
           | .call .direct _ c _ | .par c .. => more := c :: more
           | _ => pure ()
     todo := more
-  let live := { input with funcs := input.funcs.filter fun f => seen.contains f.name }
+  return { input with funcs := input.funcs.filter fun f => seen.contains f.name }
+
+def emit (core : Core.Program) (input : Flow.Module) (calls : Option (List String)) (exe : Bool) :
+    Except String String := do
+  let cs := calls.map fun lines => lines.filterMap fun s =>
+    match (s.split Char.isWhitespace).toList.map (·.toString) |>.filter (· != "") with
+    | [] => none
+    | fn :: args => some (fn, args)
+  let hasMain := (core.findFunc? "clever_main").isSome
+  if cs.isNone && (exe || hasMain) then Driver.exeMainCheck core
+  -- The prelude includes capability methods even in pure programs. Only lower
+  -- reachable definitions, including the sequential entry of each par thunk.
+  let roots := match cs with
+    | some calls => calls.map Prod.fst
+    | none => if hasMain then ["clever_main"] else input.exports.map (·.2.name)
+  let live := reachable input roots
   let live ← if let some rows := cs then foldImports core live rows else pure live
   let (m, wide) ← prepare live
   let code : Emit String := do
@@ -966,5 +1053,637 @@ def emit (core : Core.Program) (input : Flow.Module) (calls : Option (List Strin
     if cs.isSome || hasMain then fs := fs.push (← entry core m cs)
     return "\n".intercalate ((← get).globals.toList ++ fs.toList)
   return (← code.run { wide }).1
+
+/-! ## `clever wasm --nat`
+
+The same translation for wasm32, for `natwasm` (`lib/nat/src/wasm`). A module has the ABI of the
+other routes of `clever wasm` (`Backend.C.emitCWith .wasm32`): pointers and narrow integers are
+`i32` at the boundary, a `U128` is two `i64`, `Bool`s from the host are checked, the host
+functions are imports of `env`. `natwasm` keeps pointers in `i64` inside, so each export is a
+wrapper that converts.
+
+The runtime below takes the place of `rt/natrt.clvr`, whose heap needs system calls. Its heap is
+that of `runtime/clever_heap.h` on wasm32: free lists of powers of two over memory it grows
+itself, so that what a host puts above `__heap_base` before a call is never reused, and the
+accounting of `@limits(heap = ..)` in logical bytes. -/
+
+/-- The runtime of a wasm module: `(name, the runtime functions it calls, text)`. `$G` is the
+global of its state: bytes charged (0), limit (8), current arena (16), the fresh region (24, 32),
+free lists by size class (64 + 8k). A block is `[size][arena][next][class]` and its payload, whose
+address is a multiple of 16. -/
+def wasmRuntime : List (String × List String × String) := [
+  ("__rt_memset", [], "fun @__rt_memset(i64, i64, i64): i64 mayalias {
+var #0 i64
+b0:
+  %0 = param i64 #0
+  %1 = param i64 #1
+  %2 = param i64 #2
+  %3 = const i64 #255
+  %4 = and i64 %1, %3
+  %5 = const i64 #0x0101010101010101
+  %6 = mul i64 %4, %5
+  %7 = const i64 #0
+  vset #0 %7
+  %8 = const i64 #8
+  %9 = const i64 #1
+  br b1
+b1:
+  %10 = vget i64 #0
+  %11 = sub i64 %2, %10
+  %12 = icmp i1 uge %11, %8
+  cbr %12, b2, b3
+b2:
+  %13 = vget i64 #0
+  %14 = add i64 %0, %13
+  store %6, %14
+  %15 = add i64 %13, %8
+  vset #0 %15
+  br b1
+b3:
+  %16 = vget i64 #0
+  %17 = icmp i1 ult %16, %2
+  cbr %17, b4, b5
+b4:
+  %18 = vget i64 #0
+  %19 = add i64 %0, %18
+  %20 = trunc i8 %6
+  store %20, %19
+  %21 = add i64 %18, %9
+  vset #0 %21
+  br b3
+b5:
+  ret %0
+}
+"),
+  ("__rt_memcpy", [], "fun @__rt_memcpy(i64, i64, i64): i64 mayalias {
+var #0 i64
+b0:
+  %0 = param i64 #0
+  %1 = param i64 #1
+  %2 = param i64 #2
+  %3 = const i64 #0
+  vset #0 %3
+  %4 = const i64 #8
+  %5 = const i64 #1
+  br b1
+b1:
+  %6 = vget i64 #0
+  %7 = sub i64 %2, %6
+  %8 = icmp i1 uge %7, %4
+  cbr %8, b2, b3
+b2:
+  %9 = vget i64 #0
+  %10 = add i64 %1, %9
+  %11 = load i64 %10
+  %12 = add i64 %0, %9
+  store %11, %12
+  %13 = add i64 %9, %4
+  vset #0 %13
+  br b1
+b3:
+  %14 = vget i64 #0
+  %15 = icmp i1 ult %14, %2
+  cbr %15, b4, b5
+b4:
+  %16 = vget i64 #0
+  %17 = add i64 %1, %16
+  %18 = load i8 %17
+  %19 = add i64 %0, %16
+  store %18, %19
+  %20 = add i64 %16, %5
+  vset #0 %20
+  br b3
+b5:
+  ret %0
+}
+"),
+  ("__rt_memmove", ["__rt_memcpy"], "fun @__rt_memmove(i64, i64, i64): i64 mayalias {
+var #0 i64
+b0:
+  %0 = param i64 #0
+  %1 = param i64 #1
+  %2 = param i64 #2
+  %3 = sub i64 %0, %1
+  %4 = icmp i1 uge %3, %2
+  cbr %4, b1, b2
+b1:
+  %5 = call i64 @__rt_memcpy %0, %1, %2
+  ret %5
+b2:
+  vset #0 %2
+  %6 = const i64 #8
+  %7 = const i64 #1
+  %8 = const i64 #0
+  br b3
+b3:
+  %9 = vget i64 #0
+  %10 = icmp i1 uge %9, %6
+  cbr %10, b4, b5
+b4:
+  %11 = vget i64 #0
+  %12 = sub i64 %11, %6
+  %13 = add i64 %1, %12
+  %14 = load i64 %13
+  %15 = add i64 %0, %12
+  store %14, %15
+  vset #0 %12
+  br b3
+b5:
+  %16 = vget i64 #0
+  %17 = icmp i1 ne %16, %8
+  cbr %17, b6, b7
+b6:
+  %18 = vget i64 #0
+  %19 = sub i64 %18, %7
+  %20 = add i64 %1, %19
+  %21 = load i8 %20
+  %22 = add i64 %0, %19
+  store %21, %22
+  vset #0 %19
+  br b5
+b7:
+  ret %0
+}
+"),
+  -- a block for `n` payload bytes, which are zero; not counted
+  ("__rt_block", ["__rt_memset"], "fun @__wasm_memory_size(): i32
+fun @__wasm_memory_grow(i32): i32
+fun @__rt_block(i64): i64 noinline mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = const i64 #32
+  %2 = add i64 %0, %1
+  %3 = const i64 #1
+  %4 = sub i64 %2, %3
+  %5 = clz i64 %4
+  %6 = const i64 #64
+  %7 = sub i64 %6, %5
+  %8 = icmp i1 uge %7, %1
+  trapif #10 %8
+  %9 = gaddr i64 #$G
+  %10 = const i64 #3
+  %11 = shl i64 %7, %10
+  %12 = add i64 %9, %11
+  %13 = load i64 #64 %12
+  %14 = const i64 #0
+  %15 = icmp i1 ne %13, %14
+  cbr %15, b1, b2
+b1:
+  %16 = load i64 #16 %13
+  store #64 %16, %12
+  %17 = add i64 %13, %1
+  %18 = call i64 @__rt_memset %17, %14, %0
+  ret %13
+b2:
+  %19 = shl i64 %3, %7
+  %20 = load i64 #24 %9
+  %21 = load i64 #32 %9
+  %22 = sub i64 %21, %20
+  %23 = icmp i1 ult %22, %19
+  cbr %23, b3, b6
+b3:
+  %24 = call i32 @__wasm_memory_size
+  %25 = zext i64 %24
+  %26 = const i64 #16
+  %27 = shl i64 %25, %26
+  %28 = icmp i1 ne %27, %21
+  cbr %28, b4, b5
+b4:
+  store #24 %27, %9
+  br b5
+b5:
+  %29 = load i64 #24 %9
+  %30 = sub i64 %27, %29
+  %31 = sub i64 %19, %30
+  %32 = const i64 #65535
+  %33 = add i64 %31, %32
+  %34 = lshr i64 %33, %26
+  %35 = trunc i32 %34
+  %36 = call i32 @__wasm_memory_grow %35
+  %37 = const i32 #0xffffffff
+  %38 = icmp i1 eq %36, %37
+  trapif #10 %38
+  %39 = shl i64 %34, %26
+  %40 = add i64 %27, %39
+  store #32 %40, %9
+  br b6
+b6:
+  %41 = load i64 #24 %9
+  %42 = add i64 %41, %19
+  store #24 %42, %9
+  store #24 %7, %41
+  ret %41
+}
+"),
+  ("__rt_unblock", [], "fun @__rt_unblock(i64): void mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = gaddr i64 #$G
+  %2 = load i64 #24 %0
+  %3 = const i64 #3
+  %4 = shl i64 %2, %3
+  %5 = add i64 %1, %4
+  %6 = load i64 #64 %5
+  store #16 %6, %0
+  store #64 %0, %5
+  ret
+}
+"),
+  ("__rt_flow_new", ["__rt_block"], "fun @__rt_flow_new(i64, i64): i64 noinline mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = param i64 #1
+  %2 = gaddr i64 #$G
+  %3 = load i64 #8 %2
+  %4 = load i64 %2
+  %5 = sub i64 %3, %4
+  %6 = icmp i1 ugt %0, %5
+  trapif #10 %6
+  %7 = const i64 #31
+  %8 = add i64 %0, %7
+  %9 = const i64 #-16
+  %10 = and i64 %8, %9
+  %11 = icmp i1 ugt %10, %5
+  trapif #10 %11
+  %12 = add i64 %4, %10
+  store %12, %2
+  %13 = call i64 @__rt_block %0
+  store %0, %13
+  store #8 %1, %13
+  %14 = const i64 #0
+  %15 = icmp i1 ne %1, %14
+  cbr %15, b1, b2
+b1:
+  %16 = load i64 #48 %1
+  store #16 %16, %13
+  store #48 %13, %1
+  br b2
+b2:
+  %17 = const i64 #32
+  %18 = add i64 %13, %17
+  ret %18
+}
+"),
+  ("__rt_flow_alloc", ["__rt_flow_new"], "fun @__rt_flow_alloc(i64): i64 mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = gaddr i64 #$G
+  %2 = load i64 #16 %1
+  %3 = call i64 @__rt_flow_new %0, %2
+  ret %3
+}
+"),
+  ("__rt_flow_release", ["__rt_unblock"], "fun @__rt_flow_release(i64): void mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = gaddr i64 #$G
+  %2 = load i64 %0
+  %3 = const i64 #31
+  %4 = add i64 %2, %3
+  %5 = const i64 #-16
+  %6 = and i64 %4, %5
+  %7 = load i64 %1
+  %8 = sub i64 %7, %6
+  store %8, %1
+  call @__rt_unblock %0
+  ret
+}
+"),
+  ("__rt_flow_free", ["__rt_flow_release"], "fun @__rt_flow_free(i64): void mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = const i64 #0
+  %2 = icmp i1 eq %0, %1
+  cbr %2, b3, b1
+b1:
+  %3 = const i64 #32
+  %4 = sub i64 %0, %3
+  %5 = load i64 #8 %4
+  %6 = icmp i1 eq %5, %1
+  cbr %6, b2, b3
+b2:
+  call @__rt_flow_release %4
+  br b3
+b3:
+  ret
+}
+"),
+  -- in place while the block's class holds it; a block of an arena always moves (nothing of an
+  -- arena is refunded before its end)
+  ("__rt_flow_resize", ["__rt_flow_new", "__rt_flow_free", "__rt_memcpy"], "fun @__rt_flow_resize(i64, i64): i64 mayalias {
+b0:
+  %0 = param i64 #0
+  %1 = param i64 #1
+  %2 = const i64 #32
+  %3 = sub i64 %0, %2
+  %4 = load i64 %3
+  %5 = load i64 #8 %3
+  %6 = load i64 #24 %3
+  %7 = const i64 #1
+  %8 = shl i64 %7, %6
+  %9 = sub i64 %8, %2
+  %10 = icmp i1 ule %1, %9
+  %11 = const i64 #0
+  %12 = icmp i1 eq %5, %11
+  %13 = and i1 %10, %12
+  cbr %13, b1, b2
+b1:
+  %14 = gaddr i64 #$G
+  %15 = load i64 #8 %14
+  %16 = load i64 %14
+  %17 = sub i64 %15, %16
+  %18 = const i64 #31
+  %19 = const i64 #-16
+  %20 = add i64 %1, %18
+  %21 = and i64 %20, %19
+  %22 = icmp i1 ugt %21, %17
+  trapif #10 %22
+  %23 = add i64 %4, %18
+  %24 = and i64 %23, %19
+  %25 = add i64 %16, %21
+  %26 = sub i64 %25, %24
+  store %26, %14
+  store %1, %3
+  ret %0
+b2:
+  %27 = call i64 @__rt_flow_new %1, %5
+  %28 = umin i64 %4, %1
+  %29 = call i64 @__rt_memcpy %27, %0, %28
+  call @__rt_flow_free %0
+  ret %27
+}
+"),
+  -- an arena is a block that is not counted: [parent][depth][blocks]
+  ("__rt_flow_enter", ["__rt_block"], "fun @__rt_flow_enter(): i32 mayalias {
+var #0 i64
+b0:
+  %0 = gaddr i64 #$G
+  %1 = load i64 #16 %0
+  %2 = const i64 #24
+  %3 = call i64 @__rt_block %2
+  %4 = const i64 #1
+  vset #0 %4
+  %5 = const i64 #0
+  %6 = icmp i1 eq %1, %5
+  cbr %6, b2, b1
+b1:
+  %7 = load i64 #40 %1
+  %8 = add i64 %7, %4
+  vset #0 %8
+  br b2
+b2:
+  %9 = vget i64 #0
+  store #32 %1, %3
+  store #40 %9, %3
+  store #16 %3, %0
+  %10 = trunc i32 %9
+  ret %10
+}
+"),
+  ("__rt_flow_exit", ["__rt_flow_release", "__rt_unblock"], "fun @__rt_flow_exit(i32): void mayalias {
+var #0 i64
+b0:
+  %0 = param i32 #0
+  %1 = gaddr i64 #$G
+  %2 = load i64 #16 %1
+  %3 = const i64 #0
+  %4 = icmp i1 eq %2, %3
+  trapif #5 %4
+  %5 = load i64 #40 %2
+  %6 = zext i64 %0
+  %7 = icmp i1 ne %5, %6
+  trapif #5 %7
+  %8 = load i64 #48 %2
+  vset #0 %8
+  br b1
+b1:
+  %9 = vget i64 #0
+  %10 = icmp i1 ne %9, %3
+  cbr %10, b2, b3
+b2:
+  %11 = vget i64 #0
+  %12 = load i64 #16 %11
+  call @__rt_flow_release %11
+  vset #0 %12
+  br b1
+b3:
+  %13 = load i64 #32 %2
+  store #16 %13, %1
+  call @__rt_unblock %2
+  ret
+}
+")]
+
+/-- The fused multiply-add of `clever wasm --nat`, on the bits of its operands: compiled like the
+program's own functions, into a program that uses it (`usesFma`). A NaN result is the quiet one. -/
+def softFma : String := "partial fun clz128(x: U128): I64 {
+  val hi = (x >> 64u128).truncU64()
+  if (hi != 0u64) { clz(hi).truncI64() } else { 64i64 +% clz(x.truncU64()).truncI64() }
+}
+// The sign bit sg, and m * 2^e (0 < m < 2^127, a sticky bit already folded into bit 0) rounded
+// to nearest, ties to even, in the format of mb fraction and eb exponent bits.
+partial fun fround(sg: U64, m: U128, e: I64, mb: I64, eb: I64): U64 {
+  val one = 1u64
+  val bias = (one << (eb -% 1i64).truncU64()).truncI64() -% 1i64
+  val top = e +% 127i64 -% clz128(m)
+  var q = top -% mb
+  val low = 1i64 -% bias -% mb
+  if (q < low) { q = low }
+  var k = 0u64
+  if (q <= e) { k = (m << (e -% q).truncU64().toU128()).truncU64() }
+  else {
+    val s = q -% e
+    if (s < 128i64) {
+      val n = s.truncU64().toU128()
+      k = (m >> n).truncU64()
+      val r = m & ((1u128 << n) -% 1u128)
+      val half = 1u128 << (n -% 1u128)
+      if (r > half || (r == half && (k & 1u64) == 1u64)) { k = k +% 1u64 }
+    }
+  }
+  val hidden = one << mb.truncU64()
+  if (k < hidden) { return sg | k }
+  // a carry out of the fraction moves into the exponent, as IEEE's encoding intends
+  val be = (q +% mb +% bias).truncU64()
+  val inf = ((one << eb.truncU64()) -% 1u64) << mb.truncU64()
+  val r = (be << mb.truncU64()) +% (k -% hidden)
+  if (be >= (one << eb.truncU64()) || r > inf) { return sg | inf }
+  sg | r
+}
+partial fun fmaBits(a: U64, b: U64, c: U64, mb: I64, eb: I64): U64 {
+  val fw = mb.truncU64()
+  val one = 1u64
+  val emask = (one << eb.truncU64()) -% 1u64
+  val fmask = (one << fw) -% 1u64
+  val inf = emask << fw
+  val sign = one << (fw +% eb.truncU64())
+  val mag = sign -% 1u64
+  val qnan = inf | (one << (fw -% 1u64))
+  val bias = (emask >> 1u64).truncI64()
+  val x = a & mag
+  val y = b & mag
+  val z = c & mag
+  val sp = (a ^ b) & sign
+  val sc = c & sign
+  if (x > inf || y > inf || z > inf) { return qnan }
+  if (x == inf || y == inf) {
+    if (x == 0u64 || y == 0u64 || (z == inf && sc != sp)) { return qnan }
+    return sp | inf
+  }
+  if (z == inf) { return c }
+  val ea = x >> fw
+  val eb2 = y >> fw
+  val ec = z >> fw
+  val ma = if (ea != 0u64) (x & fmask) | (fmask +% 1u64) else x
+  val mb2 = if (eb2 != 0u64) (y & fmask) | (fmask +% 1u64) else y
+  val mc = if (ec != 0u64) (z & fmask) | (fmask +% 1u64) else z
+  val unit = bias +% mb
+  val xa = (if (ea != 0u64) ea else 1u64).truncI64() -% unit
+  val xb = (if (eb2 != 0u64) eb2 else 1u64).truncI64() -% unit
+  val xc = (if (ec != 0u64) ec else 1u64).truncI64() -% unit
+  var p = ma.toU128() *% mb2.toU128()
+  var q = mc.toU128()
+  var ep = xa +% xb
+  var eq = xc
+  if (p == 0u128) {
+    if (q == 0u128) { return sp & sc }
+    return c
+  }
+  if (q == 0u128) { return fround(sp, p, ep, mb, eb) }
+  // both with their top bit at bit 125
+  val sh = clz128(p) -% 2i64
+  p = p << sh.truncU64().toU128()
+  ep = ep -% sh
+  val sh2 = clz128(q) -% 2i64
+  q = q << sh2.truncU64().toU128()
+  eq = eq -% sh2
+  var s1 = sp
+  if (eq > ep || (eq == ep && q > p)) {
+    val t = p
+    p = q
+    q = t
+    val u = ep
+    ep = eq
+    eq = u
+    s1 = sc
+  }
+  val d = ep -% eq
+  var sticky = 0u128
+  if (d >= 126i64) { sticky = 1u128; q = 0u128 }
+  else {
+    val n = d.truncU64().toU128()
+    if ((q & ((1u128 << n) -% 1u128)) != 0u128) { sticky = 1u128 }
+    q = q >> n
+  }
+  // one guard position below, so the sticky bit cannot reach the kept bits
+  p = p << 1u128
+  q = q << 1u128
+  val s = if (sp == sc) p +% q +% sticky else p -% q -% sticky
+  if (s == 0u128) { return 0u64 }
+  fround(s1, s | sticky, ep -% 1i64, mb, eb)
+}
+export partial fun fma32(a: U32, b: U32, c: U32): U32 = fmaBits(a.toU64(), b.toU64(), c.toU64(), 23i64, 8i64).truncU32()
+export partial fun fma64(a: U64, b: U64, c: U64): U64 = fmaBits(a, b, c, 52i64, 11i64)
+"
+
+def usesFma (m : Flow.Module) : Bool :=
+  m.funcs.any fun f => (GpuKernel.flat f.body).any fun
+    | .prim _ (.float p) _ => (p.exact matches .fma _)
+    | _ => false
+
+/-- The exports every module of `clever wasm` has. -/
+def wasmReserved : List String := ["memory", "__heap_base", "__data_end"]
+
+/-- The export `name` of `f` (as it was before `prepare`), which calls `g`, what `prepare` made of
+it: the host's `i32` pointers and narrow integers become the types of `g`. -/
+def wasmExport (name : String) (f g : Func) : Emit String := do
+  if (f.paramTys ++ f.results).any (· matches .vec ..) then
+    throw s!"the exported function {name} takes or returns a `Vec`, which a wasm host cannot pass"
+  let flat (ts : List VTy) : List VTy := ts.flatMap fun
+    | .bv .w128 => [.bv .w64, .bv .w64]
+    | t => [t]
+  let ps := flat f.paramTys
+  let rs := flat f.results
+  let sym ← symbol g.name
+  function name (ps.map hostTy) (rs.map hostTy) " export mayalias" do
+    let mut args := #[]
+    for ((t, u), k) in (ps.zip g.paramTys).zipIdx do
+      let v ← valOf s!"param {hostTy t} #{k}"
+      let v ← match Legalize.HostFix.of t with
+        | some fix => checkHost fix v
+        | none => pure v
+      args := args.push (← cast (if t == .ptr then "zext" else "trunc") (hostTy t) (ty u) v)
+    let vs ← results sym args.toList (g.results.map ty)
+    let out ← ((rs.zip g.results).zip vs).mapM fun ((t, u), v) =>
+      cast (if t == .ptr then "trunc" else "zext") (ty u) (hostTy t) v
+    term ("ret " ++ ", ".intercalate out)
+
+/-- The NatIR of `input` for `natwasm`, and the end of its static data. `fma` is `softFma`, for
+an `input` that needs it. `spill` keeps the mutable locals of large functions in memory: slower
+code, for a module that has more locals than an engine takes otherwise (a `when` over hundreds of
+variants, say). -/
+def emitWasm (input : Flow.Module) (fma : Option Flow.Module := none) (spill := false) : Except String (String × Nat) := do
+  let exports := input.exports
+  for (n, _) in exports do
+    if wasmReserved.contains n || n.startsWith "__rt_" || n.startsWith "__wasm_" then
+      throw s!"the export name {n} is the wasm module's own"
+  let live := reachable input (exports.map (·.2.name))
+  let (m, wide) ← prepare live
+  let mut host : Std.HashMap String HostImport := {}
+  let used : Std.HashSet String := m.funcs.foldl (fun s f => (GpuKernel.flat f.body).foldl (fun s i =>
+    match i with
+    | .call .extern _ n _ => s.insert n
+    | _ => s) s) {}
+  for i in m.imports do
+    unless used.contains i.name do continue
+    unless i.module == "env" do throw s!"host function {i.name}: only imports of `env` are supported"
+    if (i.params ++ i.results).any (· matches .vec ..) then
+      throw s!"host function {i.name}: a wasm host cannot take or return a `Vec`"
+    let orig := (input.findImport? i.name).getD i
+    host := host.insert i.name { params := i.params, results := i.results, fixes := Legalize.importFixes .wasm orig }
+  let code : Emit String := do
+    let rt := (← get).globals.size
+    let word (n : Nat) := "".intercalate ((List.range 8).map fun k => hex #[(n >>> (8*k)).toUInt8])
+    modify fun s => { s with
+      globals := s.globals.push s!"global mut #{rt} align 16 hex \"{word 0}{word m.limits.heap}{"".pushn '0' (2 * 304)}\""
+      dataEnd := Core.alignUp s.dataEnd 16 + 320 }
+    for d in m.datas do
+      let i ← global d.bytes false d.align
+      modify fun s => { s with segments := s.segments.insert d.name i }
+    -- a name with a dot is no export's
+    for (f, k) in m.funcs.zipIdx do
+      modify fun s => { s with names := s.names.insert f.name s!"clv.{k}" }
+    let mut fs := #[]
+    if let some lib := fma then
+      let (lib, wide) ← prepare lib
+      let program ← get
+      let names := Std.HashMap.ofList (lib.funcs.zipIdx.map fun (f, k) => (f.name, s!"clv.fma.{k}"))
+      modify fun s => { s with names, wide }
+      for f in lib.funcs do fs := fs.push (← emitFunc f false false)
+      let entry (w : W) := (lib.exports.lookup s!"fma{w.bits}").bind (names[·.name]?)
+      modify fun s => { s with names := program.names, wide := program.wide, fma := entry }
+    for f in m.funcs do
+      -- (the engine and `natwasm`'s frame guard bound the stack)
+      try fs := fs.push (← emitFunc f false false)
+      catch e => throw s!"NatIR in {f.name}: {e}"
+    for (n, f) in exports do
+      let some g := m.findFunc? f.name | throw s!"no function {f.name}"
+      fs := fs.push (← wasmExport n f g)
+    let decls := host.toList.map fun (n, i) =>
+      let rs := i.results.map hostTy
+      let ret := match rs with
+        | [] => "void" | [r] => r | _ => "(" ++ ", ".intercalate rs ++ ")"
+      s!"fun @{n}({", ".intercalate (i.params.map hostTy)}): {ret}"
+    let mut need := (← get).called
+    -- (callees come first in the table)
+    for (n, deps, _) in wasmRuntime.reverse do
+      if need.contains n then need := deps.foldl (·.insert ·) need
+    for n in need do
+      unless wasmRuntime.any (·.1 == n) do throw s!"no wasm runtime function {n}"
+    let runtime := wasmRuntime.filterMap fun (n, _, text) =>
+      if need.contains n then some (text.replace "$G" (toString rt)) else none
+    return "\n".intercalate ((← get).globals.toList ++ decls ++ fs.toList ++ runtime)
+  let (text, st) ← code.run { wide, spill, host := some host }
+  return (text, st.dataEnd)
 
 end Clever.Backend.NatIR

@@ -13,6 +13,7 @@ parser.add_argument('target', choices=['darwin-arm64', 'linux-arm64', 'linux-x86
 parser.add_argument('only', nargs='*')
 parser.add_argument('--jobs', type=int, default=8)
 parser.add_argument('--work', type=Path)
+parser.add_argument('--level', choices=['dev', 'release', 'no-opt'], help='pass --LEVEL to the compiler')
 parser.add_argument('--jit', action='store_true', help='also compare every call with the ARM64 host JIT')
 args = parser.parse_args()
 work = (args.work or Path(tempfile.mkdtemp())).resolve()
@@ -37,6 +38,8 @@ def compile_case(name):
     inputs.write_bytes(b''.join(c + b'\n' for c, _ in cases[name]))
     cmd = [clever, 'c', 'tests/cases/' + name + '.clvr', '--natir', '--exe',
            '--keep-natir', '--platform', args.target, '--calls', inputs, '-o', work / name]
+    if args.level:
+        cmd.append('--' + args.level)
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:

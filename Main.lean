@@ -3,7 +3,8 @@
 -- after minutes of proofs. They are checked by the library target, which `lake build` (without
 -- `clever`) builds too (`defaultTargets` in lakefile.toml).
 import Clever.Build.FrontCache
-import Clever.Backend.NatIR
+import Clever.Build.Region
+import Clever.Cli.NatIR
 import Clever.Driver
 import Clever.Build.Cache
 import Clever.Pkg.Build
@@ -117,12 +118,14 @@ def usage : String :=
   clever c F --check-stack                      the stack cost of every export and recursive function; exit 1 above @limits(stack = ..)
   clever wasm F -o out.wasm [--no-opt] [--opt-off P1,P2,...] [--via-c | --direct]
     wasm (C route), build --target wasm: [--wasm-features=mvp|modern]  modern: SIMD, bulk memory, sign extension, saturating conversions
+  clever wasm F --nat -o out.wasm [--dev|--no-opt] [--keep-natir]
+      through NatIR and Clever's own wasm32 backend (lib/nat/src/wasm), no clang; floats and SIMD
   clever wasm-c F [-o out.c] [--no-opt]
     c, wasm, wasm-c: [--caps=host] [--trap=return] [--heap=host (wasm)]
     c, wasm, wasm-c: [--no-zeroize-secrets]  keep the stack of secret computations (erased by default, SPEC-v1 §9.7)
     c: [--dit]  exports that handle Secret<..> data run with the ARMv8.4 DIT bit set
     c, check: [--cache | --no-cache]  the content-hash cache, on when $CLEVER_CACHE is set (SPEC-v3 §6.5)
-  clever c F --natir | --backend natir [--exe -o prog [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
+  clever c F --natir | --backend natir [--exe -o prog [--dev|--release] [--keep-natir] [--platform darwin-arm64|linux-arm64|linux-x86_64]]
   clever c F --exe -o prog [--dev|--release] [--cgu N] [--keep-ll]
       a native executable of main(io: Io), by direct LLVM and cleverlibc (the default; needs LLVM's opt and llc)
       --cpu x86-64-v2|x86-64-v3|x86-64-v4  an x86-64 program that needs a CPU of that level (v3: AVX2, BMI2); default x86-64
@@ -619,7 +622,7 @@ def cmdLean (file : String) (out calls : Option String) : IO UInt32 := do
 @[extern "clever_nat_run"]
 opaque runNatJit (ir : @& String) (args : @& Array String) (repeatCount rows : UInt32) : BaseIO UInt32
 
-/-- Direct native compilation. The only subprocess is the NatIR image writer. -/
+/-- `clever c --natir`, and `clever run --jit` (`Cli.NatIR`). -/
 def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
     (jit : Option (Array String × UInt32 × Bool) := none) : IO UInt32 :=
   withSource file fun src => do
@@ -637,12 +640,7 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
       | some f => do
         let some text ← readSource f | return 2
         pure (some (text.splitOn "\n"))
-    let build := do
-      let core ← Driver.frontend src (platform := (Core.Platform.ofCross? target).getD host)
-      let m ← Driver.toFlow core .c o.optimizes proven opts
-      if o.requireNoabort then Driver.checkNoAbortBuild core m
-      Backend.NatIR.emit core m calls o.exe
-    match build with
+    match ← Cli.NatIR.compile src target o proven opts calls with
     | .error e => reportError file e
     | .ok ir =>
       if let some (args, count, allRows) := jit then
@@ -657,29 +655,18 @@ def cmdNatIR (file : String) (o : Opts) (opts : Flow.Optimize.Options)
         return rc
       unless o.exe do return ← writeText o.out ir
       let some out := o.out | IO.eprintln "clever c --exe: -o prog is required"; return 2
-      let compile (path : String) : IO UInt32 := do
-        IO.FS.writeFile path ir
-        -- Prefer in-tree `lib/nat/bin/clever-nat`, then a paired sibling checkout, then PATH.
-        let bin ← IO.appDir
-        let inTree := bin / "../../.." / "lib/nat/bin/clever-nat"
-        let sibling := bin / "../../../.." / "clever-nat-04/bin/clever-nat"
-        let cmd ← match ← IO.getEnv "CLEVER_NAT" with
-          | some path => pure path
-          | none => do
-            if ← inTree.pathExists then pure inTree.toString
-            else if ← sibling.pathExists then pure sibling.toString
-            else pure "clever-nat"
-        let args := #["compile-ir", path, "-o", out, "--target", target, if o.optimizes then "-O2" else "-O0"]
-        try
-          let r ← IO.Process.output { cmd, args }
-          IO.eprint r.stderr
-          IO.print r.stdout
-          return r.exitCode
-        catch e =>
-          IO.eprintln s!"clever: cannot run {cmd} (set CLEVER_NAT): {e}"
-          return 2
-      if o.keepNatir then compile (out ++ ".natir")
-      else IO.FS.withTempDir fun d => compile (d / "program.natir").toString
+      Cli.NatIR.link ir (if o.keepNatir then some (out ++ ".natir" : String) else none) out target
+        (Cli.NatIR.level o)
+
+/-- `clever wasm --nat` (`Cli.NatIR.wasm`). -/
+def cmdWasmNat (file : String) (o : Opts) (opts : Flow.Optimize.Options) : IO UInt32 :=
+  withSource file fun src => do
+    let some out := o.out | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
+    match ← provenOf file src o.useProofs o.verify with
+    | .error e => IO.eprintln e; return 1
+    | .ok proven => match ← Cli.NatIR.wasm src o out proven opts with
+      | .ok rc => return rc
+      | .error e => reportError file e
 
 def mainCompiler (argv : List String) : IO UInt32 := do
   let (pos, o) := parseOpts argv
@@ -720,15 +707,13 @@ def mainCompiler (argv : List String) : IO UInt32 := do
   let o := if exeC && !llvmExe && o.cleverlibc && o.platform.isNone then
       { o with platform := some Cross.hostPlatform } else o
   let { out, target, calls, useProofs, .. } := o
-  if o.keepNatir && !(o.natir && o.exe) then
-    IO.eprintln "clever: --keep-natir requires --natir --exe"
+  if o.keepNatir && !(o.natir && (o.exe || pos.head? == some "wasm")) then
+    IO.eprintln "clever: --keep-natir requires --natir --exe or clever wasm --nat"
     return 2
-  if o.natir && (pos.head? != some "c" || o.keepC || o.debug || o.splitUnits || o.cache ||
-      o.profile.any (· != "release") || o.cleverlibc || !o.links.isEmpty || o.host.caps ||
-      o.host.trapReturn || o.host.heapHost || o.host.freestanding || o.host.sandbox || o.host.dit ||
-      o.printSandbox || o.countChecks || o.checkStack || (o.target.isSome && o.platform.isSome)) then
-    IO.eprintln "use clever c FILE --natir [--exe -o OUT] with one target and no C runtime, linking, debug or cache options"
-    return 2
+  if o.natir then
+    if let some why := Cli.NatIR.conflict? (pos.headD "") o then
+      IO.eprintln why
+      return 2
   let countChecks := o.countChecks
   let optOff := o.optOff
   if let some p := optOff.find? (!Flow.Optimize.phases.contains ·) then
@@ -905,7 +890,8 @@ def mainCompiler (argv : List String) : IO UInt32 := do
           writeText out c
         | .error e => reportError file e
   | ["wasm", file] =>
-    if o.direct && o.viaC then do
+    if o.natir then cmdWasmNat file o opts
+    else if o.direct && o.viaC then do
       IO.eprintln "clever wasm: --via-c and --direct are mutually exclusive"
       return 2
     else if o.direct then
@@ -1065,6 +1051,15 @@ def runCommand (argv0 : List String) : IO UInt32 := do
       IO.eprintln "clever: --wasm-features is an option of `clever wasm` by the C route and of `clever build --target wasm`: clang chooses the instructions there"
       return 2
     Driver.wasmFeatures.set set
+  -- the parsed preludes of this compiler, beside the build caches; named by what the file system
+  -- knows of its file, as `Pkg.Build.digestOnce` does (hashing its bytes takes longer than parsing)
+  unless own.contains "--no-cache" do
+    Driver.preludeStore.set do
+      let root ← Pkg.Build.cacheRoot
+      let some ident ← Pkg.Build.fileIdentity (← IO.appPath) | return none
+      let dir := root / "prelude" / Hash.Fast.hexStr ident
+      return some { read? := fun file => Build.Region.read? Driver.ParsedPrelude (dir / (file ++ ".ast"))
+                    write := fun file p => Build.Region.write (dir / (file ++ ".ast")) file p }
   -- the one-shot compile commands read their program once (`Driver.loadSource`)
   if ["c", "wasm"].contains ((parseOpts argv).1.headD "") then Driver.loadMemoOn.set true
   -- `--require-noabort` (SPEC-v3 §4.3) with a command that does not check it is an error, not
