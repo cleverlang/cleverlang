@@ -5,7 +5,9 @@ In `package cleverc`, import `self.syntax.*` and `self.pkg.*`. The fallible call
 | Call | Success type and use |
 | --- | --- |
 | `tokenize(&String)`, `tokenizeAt(&String,U64,U64)` | `Buf<Token>` including EOF. `Token(tok: Tok, pos: Pos, stop: Pos)` uses one-based scalar positions and exclusive stops. |
+| `tokenizeShift(&String,U64,U64,U64)` | The tokens of `tokenizeAt` with lines moved down by the last argument. Messages keep the lines of the file. |
 | `splitHeader(&Buf<Token>)` | `HeaderSplit(header,rest)` with `Header(pkg,imports)` and `Import(pos,path,names,pub,aliases)`. |
+| `headerCut(&Buf<Token>)`, `stripModifiersFrom(&Buf<Token>,U64)` | The same without a copy of the tokens: `HeaderCut(header,next)`, then the modifiers from index `next`. |
 | `stripModifiers(&Buf<Token>)` | `Stripped(toks,mods)` with `Buf<LocatedModifier>`. Pass the remaining tokens to `parseTokens`. |
 | `parseTokens(Buf<Token>)`, `parseProgram(&String)`, `parseScript(&String)` | `Parsed(program: Program, arena: SyntaxArena, stmts: Buf<U64>)`. Only scripts have top-level statements. |
 | `parseToml(&String)`, `parseManifest(&String,&String)` | `Toml(sections,values)` with indexed `TVal` children, or `Manifest` from file name and text. |
