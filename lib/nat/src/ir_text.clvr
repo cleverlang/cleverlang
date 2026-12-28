@@ -50,7 +50,14 @@ partial fun M.writeFnHeader(&this, out: &mut Buf<U8>, f: U64) {
     tyName(out, this.parTy(f.truncU32(), k))
   }
   out.append(b"): ")
+  val more = this.fMoreResults[f]
+  if (more != 0u32) { out.push(40u8) }
   tyName(out, this.fRet[f])
+  for (k in 0u64 until this.listLen(more)) {
+    out.append(b", ")
+    tyName(out, this.listAt(more, k).truncU8())
+  }
+  if (more != 0u32) { out.push(41u8) }
   val fl = this.fFlags[f]
   if ((fl & FF_NOINLINE) != 0u64) { out.append(b" noinline") }
   if ((fl & FF_ALLOC) != 0u64) { out.append(b" alloc") }
@@ -748,10 +755,11 @@ partial fun Np.header(&mut this, m: &mut M): U32 {
   this.need(41u8, b"`)`")
   this.need(58u8, b"`:`")
   var rt = T_VOID
+  var more = Buf<U32>()
   if (this.eat(40u8)) {
     // several results: the first one is the function's type; the rest come back by res2
     rt = this.ty()
-    while (this.ok() && this.eat(44u8)) { val r2 = this.ty() }
+    while (this.ok() && this.eat(44u8)) { more.push(this.ty().toU32()) }
     this.need(41u8, b"`)`")
   } else {
     rt = this.ty()
@@ -770,11 +778,18 @@ partial fun Np.header(&mut this, m: &mut M): U32 {
   if (f == NONE) {
     val name = sliceBytes(this.src, ns, nn)
     f = m.newFn(name, rt, pars)
+    if (more.len > 0u64) {
+      val extra = m.newList(more)
+      m.fMoreResults[f.toU64()] = extra
+    }
     this.fdef.push(0u8)
     if (4u64 * (this.regs[NP_NFH] + 1u64) > this.fhash.len) { this.rehash(m) } else { this.fhashInsert(m, f) }
   } else {
     // a function the runtime (or an earlier declaration) already has: the signatures must agree
     var same = m.fRet[f.toU64()] == rt && m.fNPar[f.toU64()].toU64() == pars.len
+    val extra = m.fMoreResults[f.toU64()]
+    if (m.listLen(extra) != more.len) { same = false }
+    if (same) { for (k in 0u64 until more.len) { if (m.listAt(extra, k) != more[k]) { same = false } } }
     if (same) { for (k in 0u64 until pars.len) { if (m.parTy(f, k).toU32() != pars[k]) { same = false } } }
     if (!same) {
       var mm = Bytes()
@@ -1328,6 +1343,19 @@ partial fun Np.body(&mut this, m: &mut M, f: U32) {
       if (m.iOp[i.toU64()] == O_PARAM) {
         m.unlink(i)
         pars.push(i)
+      } else if (m.iOp[i.toU64()] == O_SELECT) {
+        // The bridge passes some Bool arguments in integer ABI registers.
+        // Normalize their nonzero test here so the verifier and optimizer
+        // always see an i1, even for a forward reference.
+        val cond = m.iA[i.toU64()]
+        if (cond != NONE) {
+          val ty = m.iTy[cond.toU64()]
+          if (isIntTy(ty) && ty != T_I1) {
+            val zero = m.before(i, O_CONST, ty, NONE, NONE, 0u64)
+            val test = m.before(i, O_ICMP, T_I1, cond, zero, CC_NE)
+            m.iA[i.toU64()] = test
+          }
+        }
       }
       i = nx
     }

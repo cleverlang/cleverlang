@@ -13,13 +13,14 @@ for cleverc + clever-nat (ARM64 Mach-O + Linux x86-64 ELF64 + clang -O2).
   7. map_closure    : std HashMap<U64, U64> + capturing closures + indirect calls (calli)
   8. nested_buf     : nested Buf<Buf<U8>>, .share(), COW mutations across branches, slice/append
 """
-import argparse, collections, concurrent.futures, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures, os, random, shlex, shutil, subprocess, sys, tempfile, time
 
-BRIDGE = "/Users/betterclever/projects/cleverc-nat-bridge"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BRIDGE = os.environ.get("CLEVERC_BRIDGE", os.path.join(ROOT, "..", "cleverc"))
 CLEVERC = f"{BRIDGE}/bin/cleverc"
-CLEVERC_CORE = f"{BRIDGE}/out/dev/cleverc-core"
-NAT_BIN = "/Users/betterclever/projects/clever-nat/bin/clever-nat"
-NAT_RT = "/Users/betterclever/projects/clever-nat/rt/natrt.clvr"
+CLEVERC_CORE = os.environ.get("CLEVERC_CORE", f"{BRIDGE}/out/dev/cleverc-core")
+NAT_BIN = f"{ROOT}/bin/clever-nat"
+NAT_RT = f"{ROOT}/rt/natrt.clvr"
 
 PRINT_HEX_MAIN = """
 partial fun hexBytes(h: U64): Bytes {
@@ -34,9 +35,9 @@ partial fun hexBytes(h: U64): Bytes {
 
 def make_nat_wrapper(tmp, name, extra_flags):
     p = os.path.join(tmp, f"nat_{name}.sh")
-    flags = " ".join(extra_flags)
+    flags = shlex.join(extra_flags)
     with open(p, "w") as f:
-        f.write(f"#!/bin/sh\nexport NAT_RT={NAT_RT}\ncmd=\"$1\"; shift\nexec {NAT_BIN} \"$cmd\" {flags} \"$@\"\n")
+        f.write(f"#!/bin/sh\nexport NAT_RT={shlex.quote(NAT_RT)}\ncmd=\"$1\"; shift\nexec {shlex.quote(NAT_BIN)} \"$cmd\" \"$@\" {flags}\n")
     os.chmod(p, 0o755)
     return p
 
@@ -455,11 +456,12 @@ def main():
     # Spin up ONE persistent Docker container for fast x86-64 ELF64 execution
     docker_cid = None
     if args.x64_every > 0:
-        rc, out, _, _ = run_cmd(["docker", "run", "-d", "--rm", "--platform", "linux/amd64", "-v", f"{tmp}:/w", "alpine", "sleep", "900"], timeout=30)
+        rc, out, _, _ = run_cmd(["docker", "run", "-d", "--rm", "--platform", "linux/amd64", "-v", f"{tmp}:/w", "alpine:3.20", "sleep", "3600"], timeout=30)
         if rc == 0:
             docker_cid = out.strip()
         else:
-            print("WARNING: could not start persistent Docker container; disabling x64 check")
+            shutil.rmtree(tmp, ignore_errors=True)
+            sys.exit("Could not start Docker for requested x64 checks")
 
     env_base = os.environ.copy()
     env_base["CLEVERC_CORE"] = CLEVERC_CORE
@@ -472,7 +474,12 @@ def main():
         rng = random.Random(args.seed * 1000003 + idx)
         fam_name, gen_fn = GENERATORS[idx % len(GENERATORS)]
         src = gen_fn(rng, idx)
-        sp = os.path.join(tmp, f"t_{idx}_{fam_name}.clvr")
+        # Isolate each program from enclosing packages and other concurrent seeds.
+        pkg = os.path.join(tmp, str(idx))
+        os.mkdir(pkg)
+        with open(os.path.join(pkg, "clever.toml"), "w") as manifest:
+            manifest.write('[package]\nname = "fuzz"\n')
+        sp = os.path.join(pkg, f"t_{idx}_{fam_name}.clvr")
         with open(sp, "w") as f: f.write(src)
         b_o2 = os.path.join(tmp, f"b_{idx}_o2")
         b_o0 = os.path.join(tmp, f"b_{idx}_o0")
