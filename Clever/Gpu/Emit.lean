@@ -226,6 +226,9 @@ where
     | .unary _ a | .field a _ _ => scalar a
     | _ => none
 
+/-- WGSL declares the elements of `n` `atomic<u32>`; Metal and SPIR-V keep plain words. -/
+private def isAtomic (g : Target) (f : Func) (n : String) : Bool := g == .wgsl && f.atomics.contains n
+
 private partial def expression (g : Target) (f : Func) (source : Expr) : String :=
   match if g == .wgsl then runtimeOp source else source with
   | .literal s _ _ => s
@@ -240,7 +243,12 @@ private partial def expression (g : Target) (f : Func) (source : Expr) : String 
     else expression g f e
   | .index (.var n) i =>
     let base := s!"{valueName g f n}[{expression g f i}]"
-    if g == .metal && isTable f n then base ++ ".handle" else base
+    if g == .metal && isTable f n then base ++ ".handle"
+    else if isAtomic g f n then s!"atomicLoad(&{base})" else base
+  | .call (.intrinsic "atomicAdd") [.index (.var n) i, v] =>
+    -- The first operand is the place itself, not a load of it.
+    let place := s!"{valueName g f n}[{expression g f i}]"
+    call g "atomicAdd" [if g == .wgsl then "&" ++ place else place, expression g f v]
   | .call (.intrinsic n) (.var q :: rest) =>
     if let some text := (if g == .metal then metalQuery (queryKind f q) n (varName q) else none) then text
     else call g n ((Expr.var q :: rest).map (expression g f))
@@ -284,6 +292,9 @@ private partial def statements (g : Target) (m : Module) (f : Func) (indent : St
     | .decl n (.rayQuery (.trace motion)) _ x =>
       lines := lines.push (indent ++ decl g false (varName n) (if g == .metal then traceResult m motion else "RayQuery") (e x))
     | .decl n t mutVar x => lines := lines.push (indent ++ decl g mutVar (varName n) (typeName g t) (e x))
+    | .assign (.index (.var n) i) r =>
+      let place := s!"{valueName g f n}[{e i}]"
+      lines := lines.push (indent ++ if isAtomic g f n then s!"atomicStore(&{place}, {e r});" else s!"{place} = {e r};")
     | .assign l r => lines := lines.push s!"{indent}{e l} = {e r};"
     | .eval x => lines := lines.push s!"{indent}{e x};"
     | .ret none => lines := lines.push (indent ++ "return;")
@@ -338,6 +349,13 @@ private def mslResource (a : Param) (n : Nat) : String :=
 private def inputExpr (g : Target) (a : Attr) :=
   (if g == .metal && (a matches .location _) then "cs_in." else "") ++ slot a
 
+/-- The declared type of a WGSL binding or workgroup variable. -/
+private def wgslStorage (f : Func) (a : Field) : String :=
+  if !isAtomic .wgsl f a.name then typeName .wgsl a.ty else
+  match a.ty with
+  | .array _ n => s!"array<atomic<u32>, {n}>"
+  | _ => "array<atomic<u32>>"
+
 private def emitFunc (g : Target) (m : Module) (f : Func) : String := Id.run do
   let mut globals := #[]
   let mut params := #[]
@@ -363,7 +381,7 @@ private def emitFunc (g : Target) (m : Module) (f : Func) : String := Id.run do
       else
         let space := if bindingKind a.ty == "buffer" then
           (if a.writable then "<storage, read_write>" else "<storage, read>") else ""
-        globals := globals.push s!"@group(0) @binding({n}) var{space} {resourceName f a.name}: {typeName g a.ty};"
+        globals := globals.push s!"@group(0) @binding({n}) var{space} {resourceName f a.name}: {wgslStorage f a.toField};"
     else if let .specialize n := a.attr then
       prologue := prologue.push ("  " ++ decl g false (varName a.name) (typeName g a.ty) s!"cs_spec{n}")
     else
@@ -386,7 +404,7 @@ private def emitFunc (g : Target) (m : Module) (f : Func) : String := Id.run do
           let v := varName a.name
           prologue := prologue.push s!"  threadgroup {typeName g el} {v}[{count}];"
           prologue := prologue.push s!"  for (uint i = {lane}; i < {count}u; i += cs_group_count) {v}[i] = {typeName g el}(0);"
-        else globals := globals.push s!"var<workgroup> {resourceName f a.name}: {typeName g a.ty};"
+        else globals := globals.push s!"var<workgroup> {resourceName f a.name}: {wgslStorage f a};"
     if g == .metal then prologue := prologue.push ("  " ++ call g "workgroupBarrier" [] ++ ";")
   let head := match g with
     | .wgsl =>

@@ -447,6 +447,10 @@ tests/proof/soundness.sh
 inputs: tests/proof/manifest.sh tests/proof/forged_manifest.clvr tests/proof/honest_manifest.clvr Clever/Proof/ Clever/Cli/ Clever/Trust/Report.lean Main.lean
 tests/proof/manifest.sh
 
+@@ clever prove --strict, and the counterexamples of refuted laws (SPEC-v1 §11.4)
+inputs: tests/proof/strict_witness.sh tests/proof/strict/ Clever/Proof/ Clever/Kernel/ Clever/Cli/Core.lean
+tests/proof/strict_witness.sh
+
 @@ proof manifests: the committed ones are what clever prove says today (SPEC-v1 §11.4)
 tier: full
 inputs: tests/proof/committed.sh lib/ examples/verified-silicon/ tests/cases/vec_tbl16.clvr tests/cases/vec_tbl16.proofs.json Clever/
@@ -501,6 +505,10 @@ python3 tests/compile_cost/run.py
 @@ GPU graphics stages, workgroup memory, and binding reflection
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
 python3 tests/gpu/stages.py
+
+@@ clever wgsl: atomicAdd declares atomic<u32> arrays, unsized buffers (WebGPU run needs deno)
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Driver.lean
+python3 tests/gpu/wgsl_atomics.py
 
 @@ Native SPIR-V shaders and hardware ray queries
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean

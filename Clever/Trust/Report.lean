@@ -725,11 +725,11 @@ derived instances, which have no proof text) went to the data kernel, whose tran
 tested. `core` has no branch hints (`Core.Hints.erase`). -/
 def wordTranslated (core : Core.Program) (n : String) : Bool :=
   match core.findLaw? n with
-  | some l => l.proof.isSome && (Kernel.FromCore.law core l).isOk
+  | some l => l.proof.isSome && (Kernel.wordLaw core l).isOk
   | none =>
     match n.splitOn ".ensures." with
     | [f, k] => match k.toNat? with
-      | some k => (Kernel.FromCore.ensuresLaw core f k).isOk
+      | some k => (Kernel.wordEnsures core f k).isOk
       | none => false
     | _ => false
 
@@ -1026,6 +1026,13 @@ def rows (i : Input) (u : Used) (statuses : List (String × String × List Strin
     rs := add { sec := "assumed", label := "capability refinements",
                 text := s!"{caps.length}: " ++ ", ".intercalate (caps.map fun (c, mm) => s!"{c} ⊑ {mm}"),
                 items := caps.map fun (c, mm) => .obj [("class", .str c), ("model", .str mm)] } rs
+  let users := core.capUses.filter (u.has ·.func)
+  unless users.isEmpty do
+    rs := add { sec := "assumed", label := "custom capabilities",
+                text := s!"{users.length} functions use one, themselves or through what they call (authority their caller grants; `clever gate` compares them with caps.expect): " ++
+                  ", ".intercalate (users.map fun c => s!"{c.func} ({", ".intercalate c.all})"),
+                items := users.map fun c => .obj [("function", .str c.func),
+                  ("direct", .arr (c.direct.map .str)), ("all", .arr (c.all.map .str))] } rs
   let hosts := core.funcs.filter fun f => f.isExport && f.params.any (·.mode != .own)
   unless hosts.isEmpty do
     rs := add { sec := "assumed", label := "host obligations",

@@ -96,6 +96,18 @@ def keys (leanVersion : String) (m : ModelParts) : List Keyed :=
     let text := "\x00".intercalate (["", l.stmt, proof] ++ used.map (·.1.key))
     acc.push ({ law := l, key := "sha256:" ++ (start.updateStr text).hex }, isEqLawful l)) #[]).toList.map (·.1)
 
+/-- The value of a law's parameter at a counterexample. -/
+inductive WitnessValue where
+  | bool (b : Bool)
+  | word (width n : Nat)
+  deriving Repr, Inhabited, BEq
+
+/-- Inputs at which a refuted law is false or traps, found by evaluating its claim there. -/
+structure Witness where
+  traps  : Bool
+  inputs : List (String × WitnessValue)
+  deriving Repr, Inhabited, BEq
+
 /-- An entry of the manifest. -/
 structure Entry where
   name    : String
@@ -106,12 +118,32 @@ structure Entry where
   status  : String
   axioms  : List String := []
   message : String := ""
+  /-- A counterexample of a `failed` law: for the reader of a manifest. It licenses nothing, so
+  `entryOfJson` does not read it back and no comparison of manifests looks at it. -/
+  witness : Option Witness := none
   deriving Repr, Inhabited
 
 def jsonStr (s : String) : String :=
   "\"" ++ String.join (s.toList.map fun c =>
     if c == '"' then "\\\"" else if c == '\\' then "\\\\" else if c == '\n' then "\\n"
     else if c.toNat < 32 then " " else c.toString) ++ "\""
+
+/-- `vw = 383, b = true`. -/
+def Witness.inputsText (w : Witness) : String :=
+  ", ".intercalate (w.inputs.map fun (n, v) => match v with
+    | .bool b => s!"{n} = {b}"
+    | .word _ x => s!"{n} = {x}")
+
+/-- `false at vw = 383`, `traps at x = 0`. -/
+def Witness.text (w : Witness) : String :=
+  (if w.traps then "traps" else "false") ++
+    (if w.inputs.isEmpty then " (the law has no inputs)" else " at " ++ w.inputsText)
+
+/-- `{"vw": 383}`: words of at most 64 bits are numbers, wider ones decimal strings. -/
+def Witness.json (w : Witness) : String :=
+  "{" ++ ", ".intercalate (w.inputs.map fun (n, v) => s!"{jsonStr n}: " ++ match v with
+    | .bool b => toString b
+    | .word width x => if width ≤ 64 then toString x else jsonStr (toString x)) ++ "}"
 
 def Entry.json (e : Entry) : String :=
   let hasAxioms := e.status == "proven" || e.status == "proven-native" ||
@@ -122,7 +154,10 @@ def Entry.json (e : Entry) : String :=
     (if hasAxioms then
       [s!"\"axioms\": [{", ".intercalate (e.axioms.map jsonStr)}]",
        s!"\"native\": {if e.status == "proven-native" then "true" else "false"}"] else []) ++
-    (if e.message.isEmpty then [] else [s!"\"message\": {jsonStr e.message}"])
+    (if e.message.isEmpty then [] else [s!"\"message\": {jsonStr e.message}"]) ++
+    (match e.witness with
+      | some w => [s!"\"witness\": {w.json}", s!"\"witness_kind\": {jsonStr (if w.traps then "trap" else "false")}"]
+      | none => [])
   "{ " ++ ", ".intercalate fields ++ " }"
 
 /-- The manifest file: one law per line (valid JSON). -/

@@ -9,7 +9,7 @@ import Clever.Cli.Trust
 # Clever.Cli.Gate — `clever gate` (SPEC-v3 §6.14)
 
     clever gate F.clv [-o receipt.json] [--json] [--declassify FILE] [--write-declassify]
-                      [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]
+                      [--caps FILE] [--write-caps] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]
 
 One command for "is this program in the state it claims": every check below on one build of
 `F`, and a JSON receipt of what each came to. The build is the one `clever c` / `clever wasm`
@@ -37,12 +37,12 @@ open Clever.Trust
 open Clever.Tools
 
 def usage : List String :=
-  ["clever gate F [-o receipt.json] [--json] [--declassify FILE] [--write-declassify] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]"]
+  ["clever gate F [-o receipt.json] [--json] [--declassify FILE] [--write-declassify] [--caps FILE] [--write-caps] [--allow CHECK,..] [--wasm-route c|direct] [--cache DIR] [--stamp]"]
 
 /-- The checks, in the order they run. -/
 def checkIds : List String :=
   ["noabort", "prove", "axioms", "c-traps", "c-heap", "wasm-imports", "wasm-unreachable",
-   "unsafe", "sorry", "axiom", "declassify"]
+   "unsafe", "sorry", "axiom", "declassify", "caps"]
 
 inductive Status where
   | pass | fail | notApplicable | notRun
@@ -82,6 +82,8 @@ structure Opts where
   json     : Bool := false
   expect   : Option String := none
   write    : Bool := false
+  capsExpect : Option String := none
+  writeCaps  : Bool := false
   allow    : List String := []
   route    : String := "c"
   cache    : Option String := none
@@ -281,26 +283,87 @@ def wordCheck (e : Env) (id : String) (w : Except String Clever.Trust.SourceScan
     else { id, status := .fail, count := hits.length, summary := s!"{hits.length} `{id}` in {files}"
            places := hits.map fun h => { file := h.file, line := h.pos.line, col := h.pos.col, what := s!"in {h.decl}" } }
 
-/-! ## declassify -/
+/-! ## Inventories a person has reviewed: `declassify` and custom capabilities -/
+
+/-- A check of an inventory against a file of reviewed lines. -/
+structure Reviewed where
+  /-- The check. -/
+  id     : String
+  /-- The file's name, `tests/NAME` by default. -/
+  file   : String
+  /-- The option that writes the file. -/
+  write  : String
+  /-- What the functions of the inventory do, after their number. -/
+  does   : String
+  /-- What a program without any lacks. -/
+  noun   : String
+
+def reviewedDeclassify : Reviewed :=
+  { id := "declassify", file := "declassify.expect", write := "--write-declassify"
+    does := "functions declassify", noun := "`declassify`" }
+
+def reviewedCaps : Reviewed :=
+  { id := "caps", file := "caps.expect", write := "--write-caps"
+    does := "functions use a custom capability", noun := "use of a custom capability" }
 
 def dirOf (file : String) : System.FilePath := ((file : System.FilePath).parent).getD "."
 
-/-- The expectation next to the entry. -/
-def findExpect (file : String) : IO (Option String) := do
+/-- The expectation `name` next to the entry. -/
+def findExpect (file name : String) : IO (Option String) := do
   let dir := dirOf file
   let stem := ((file : System.FilePath).fileStem).getD "entry"
-  for p in [dir / s!"{stem}.declassify.expect", dir / "declassify.expect",
-            dir / "tests" / "declassify.expect", dir / ".." / "tests" / "declassify.expect"] do
+  for p in [dir / s!"{stem}.{name}", dir / name, dir / "tests" / name, dir / ".." / "tests" / name] do
     if ← p.pathExists then return some p.toString
   -- an entry in a module of a package with modules: the package's tests/
   if let some (root, _) ← Clever.Pkg.srcRootOf dir then
-    let p := root / "tests" / "declassify.expect"
+    let p := root / "tests" / name
     if ← p.pathExists then return some p.toString
   return none
 
 /-- The lines of an expectation: no blank lines, no `#` comments. -/
 def expectLines (text : String) : List String :=
   ((text.splitOn "\n").map (·.trimAscii.toString)).filter fun l => !l.isEmpty && !l.startsWith "#"
+
+/-- Compare the inventory `inv` with the expectation (`given`, or the one beside the entry),
+which `write` writes first. `place` gives a line of the inventory its place. -/
+def reviewedCheck (e : Env) (r : Reviewed) (given : Option String) (write : Bool)
+    (inv : List String) (place : String → String → Place := fun _ what => { what }) : IO Check := do
+  let find := match given with
+    | some p => pure (some p)
+    | none => findExpect e.file r.file
+  if write then
+    -- an entry below src/ (a package with modules): the package's tests/, beside src/
+    let base ← match ← Clever.Pkg.srcRootOf (dirOf e.file) with
+      | some (root, _) => pure root
+      | none => pure (dirOf e.file)
+    let path := (← find).getD (base / "tests" / r.file).toString
+    if let some d := (path : System.FilePath).parent then IO.FS.createDirAll d
+    IO.FS.writeFile path (String.join (inv.map (· ++ "\n")))
+    IO.eprintln s!"wrote {path}"
+  let unexpected (lines : List String) : List Place :=
+    lines.map fun l => place l ("not expected: " ++ l)
+  match ← find with
+  | some p =>
+    let text ← try IO.FS.readFile p
+      catch x => return { id := r.id, status := .notRun, summary := s!"cannot read the expectation: {x}" }
+    let want := expectLines text
+    if want.isEmpty && inv.isEmpty then
+      return { id := r.id, status := .notApplicable, summary := s!"no {r.noun}, none expected" }
+    if want == inv then
+      return { id := r.id, status := .pass, summary := s!"{inv.length} {r.does}, as expected" }
+    let new := inv.filter (!want.contains ·)
+    let gone := want.filter (!inv.contains ·)
+    let why := if new.isEmpty && gone.isEmpty then "the order of the lines differs from the expectation"
+      else s!"{new.length} lines are not in the expectation, {gone.length} lines of it are not in the program"
+    return { id := r.id, status := .fail, count := max 1 (new.length + gone.length)
+             summary := s!"{why} (after a review: {r.write})"
+             places := unexpected new ++ gone.map fun l => { what := "missing: " ++ l } }
+  | none =>
+    if inv.isEmpty then
+      return { id := r.id, status := .notApplicable, summary := s!"no {r.noun}" }
+    return { id := r.id, status := .fail, count := inv.length
+             summary := s!"{inv.length} {r.does} and there is no expectation; after a review, write tests/{r.file} with {r.write}"
+             places := unexpected inv }
 
 /-- The inventory (`FILE FUNCTION COUNT`): the tokens of the sources, and every function the
 secrecy checker saw a `declassify` in that they do not name (the prelude's). -/
@@ -317,45 +380,21 @@ def declassifyCheck (e : Env) (o : Opts) (w : Except String Clever.Trust.SourceS
     IO (Check × List String) := do
   match (do declassifyInventory e (← w) : Except String (List String)) with
   | .error m => return ({ id := "declassify", status := .notRun, summary := m }, [])
-  | .ok inv =>
-    let found ← match o.expect with
-      | some p => pure (some p)
-      | none => findExpect e.file
-    if o.write then
-      -- an entry below src/ (a package with modules): the package's tests/, beside src/
-      let base ← match ← Clever.Pkg.srcRootOf (dirOf e.file) with
-        | some (root, _) => pure root
-        | none => pure (dirOf e.file)
-      let path := found.getD (base / "tests" / "declassify.expect").toString
-      if let some d := (path : System.FilePath).parent then IO.FS.createDirAll d
-      IO.FS.writeFile path (String.join (inv.map (· ++ "\n")))
-      IO.eprintln s!"wrote {path}"
-    let found ← if o.write then
-        (match o.expect with | some p => pure (some p) | none => findExpect e.file)
-      else pure found
-    let places (lines : List String) (pre : String) : List Place := lines.map fun l => { what := pre ++ l }
-    match found with
-    | some p =>
-      let text ← try IO.FS.readFile p
-        catch x => return ({ id := "declassify", status := .notRun, summary := s!"cannot read the expectation: {x}" }, inv)
-      let want := expectLines text
-      if want.isEmpty && inv.isEmpty then
-        return ({ id := "declassify", status := .notApplicable, summary := "no `declassify`, none expected" }, inv)
-      if want == inv then
-        return ({ id := "declassify", status := .pass, summary := s!"{inv.length} functions declassify, as expected" }, inv)
-      let new := inv.filter (!want.contains ·)
-      let gone := want.filter (!inv.contains ·)
-      let why := if new.isEmpty && gone.isEmpty then "the order of the lines differs from the expectation"
-        else s!"{new.length} lines are not in the expectation, {gone.length} lines of it are not in the program"
-      return ({ id := "declassify", status := .fail, count := max 1 (new.length + gone.length)
-                summary := s!"{why} (after a review: --write-declassify)"
-                places := places new "not expected: " ++ places gone "missing: " }, inv)
-    | none =>
-      if inv.isEmpty then
-        return ({ id := "declassify", status := .notApplicable, summary := "no `declassify`" }, inv)
-      return ({ id := "declassify", status := .fail, count := inv.length
-                summary := s!"{inv.length} functions declassify and there is no expectation; after a review, write tests/declassify.expect with --write-declassify"
-                places := places inv "not expected: " }, inv)
+  | .ok inv => return (← reviewedCheck e reviewedDeclassify o.expect o.write inv, inv)
+
+/-- The functions that use a custom capability, themselves or through what they call
+(`Core.Program.capUses`): `FILE FUNCTION CAP,CAP`, in program order, each with its position.
+Names are those of `clever check --effects`. -/
+def capsInventory (e : Env) : List (String × Clever.Pos) :=
+  e.core.capUses.map fun u =>
+    let file := ((locate e.files u.pos).map (·.1.label)).getD "(compiled)"
+    (s!"{file} {u.func} {",".intercalate u.all}", u.pos)
+
+def capsCheck (e : Env) (o : Opts) : IO (Check × List String) := do
+  let inv := capsInventory e
+  let place (line what : String) : Place := e.place ((inv.lookup line).getD {}) what
+  let rows := inv.map (·.1)
+  return (← reviewedCheck e reviewedCaps o.capsExpect o.writeCaps rows place, rows)
 
 /-! ## The receipt -/
 
@@ -369,7 +408,7 @@ def notChecked : List String :=
    "side channels beyond the secrecy rules (`clever secrets` lists them)"]
 
 def receipt (e : Env) (o : Opts) (checks : List Check) (run : Except String ProveRun)
-    (inv : List String) (verdict : String) (compiler : String)
+    (inv caps : List String) (verdict : String) (compiler : String)
     (c : Except String String) (w : Except String ByteArray) (wasmTool : List (String × J))
     (stamp : List (String × J)) : J :=
   let sha (s : String) : J := .str s!"sha256:{Proof.Sha256.hexOfString s}"
@@ -403,6 +442,7 @@ def receipt (e : Env) (o : Opts) (checks : List Check) (run : Except String Prov
       ("places", .arr (c.places.map (·.json)))] ++ c.extra))),
     ("laws", .arr laws),
     ("declassify", .arr (inv.map .str)),
+    ("caps", .arr (caps.map .str)),
     ("not_checked", .arr (notChecked.map .str))] ++ stamp)
 
 /-- `clever gate F`. -/
@@ -434,12 +474,13 @@ def cmdGate (file : String) (o : Opts) : IO UInt32 := do
   let w := wasm.map (·.1)
   let words := Clever.Trust.SourceScan.scan e.files src
   let (dc, inv) ← declassifyCheck e o words
+  let (cc, caps) ← capsCheck e o
   let cs := match built with
     | .ok m => cChecks e m c
     | .error x => [{ id := "c-traps", status := .notRun, summary := s!"no C build: {x}" },
                    { id := "c-heap", status := .notRun, summary := s!"no C build: {x}" }]
   let checks := [noabortCheck e built] ++ proveChecks e run ++ cs ++ wasmChecks hasExports w ++
-    ["unsafe", "sorry", "axiom"].map (wordCheck e · words) ++ [dc]
+    ["unsafe", "sorry", "axiom"].map (wordCheck e · words) ++ [dc, cc]
   let open_ := checks.filter fun c => c.status == .fail || c.status == .notRun
   let refused := open_.filter (!o.allow.contains ·.id)
   let decided := checks.any fun c => c.status != .notApplicable && ["noabort", "prove", "c-traps"].contains c.id
@@ -452,7 +493,7 @@ def cmdGate (file : String) (o : Opts) : IO UInt32 := do
       catch _ => pure ""
     pure [("stamp", J.obj [("time", .str d), ("entry", .str (← IO.FS.realPath file).toString),
       ("directory", .str (← IO.currentDir).toString)])]
-  let r := receipt e o checks run inv verdict compiler c w ((wasm.toOption.map (·.2)).getD []) stamp
+  let r := receipt e o checks run inv caps verdict compiler c w ((wasm.toOption.map (·.2)).getD []) stamp
   if let some p := o.out then
     if let some d := (p : System.FilePath).parent then
       unless d.toString.isEmpty do IO.FS.createDirAll d
@@ -478,6 +519,8 @@ partial def parse (o : Opts) : List String → Option (Opts × List String)
   | "--json" :: rest => parse { o with json := true } rest
   | "--declassify" :: p :: rest => parse { o with expect := some p } rest
   | "--write-declassify" :: rest => parse { o with write := true } rest
+  | "--caps" :: p :: rest | "--caps-expect" :: p :: rest => parse { o with capsExpect := some p } rest
+  | "--write-caps" :: rest => parse { o with writeCaps := true } rest
   | "--allow" :: a :: rest =>
     parse { o with allow := o.allow ++ (a.splitOn ",").filter (· != "") } rest
   | "--wasm-route" :: r :: rest => parse { o with route := r } rest

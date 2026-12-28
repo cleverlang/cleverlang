@@ -354,6 +354,11 @@ def trimLrat (text : String) : Option String := Id.run do
       next := next + 1
   return some ("\n".intercalate out.toList ++ "\n")
 
+/-- What a refuted claim is reported as (`clever prove` replaces it by the inputs when it finds
+some for the whole law, `Proof.findWitness`). -/
+def satMessage : String :=
+  "false: the SAT solver found inputs for which the claim is false or traps"
+
 /-- Prove `claim` by `bv` and have the kernel check it. Returns the status message, the
 time spent in the solver and in the kernel (ms), and the certificate the kernel accepted.
 
@@ -379,7 +384,7 @@ def proveBV (claim : Tm .bool) (timeout : Nat) (cached : Option String := none)
   let t1 ← IO.monoMsNow
   match r with
   | .timeout => return (.error s!"the SAT solver timed out after {timeout} s (the kernel was not asked)", t1 - t0, 0, none)
-  | .sat => return (.error "false: the SAT solver found inputs for which the claim is false or traps", t1 - t0, 0, none)
+  | .sat => return (.error satMessage, t1 - t0, 0, none)
   | .error m => return (.error m, t1 - t0, 0, none)
   | .cert c =>
     let short := if c.utf8ByteSize ≤ 65536 then trimLrat c else none
@@ -442,7 +447,7 @@ def proveBVBin (claim : Tm .bool) (timeout : Nat) (cached : Option ByteArray := 
   let t1 ← IO.monoMsNow
   match r with
   | .timeout => return (.error s!"the SAT solver timed out after {timeout} s (the kernel was not asked)", t1 - t0, 0, none)
-  | .sat => return (.error "false: the SAT solver found inputs for which the claim is false or traps", t1 - t0, 0, none)
+  | .sat => return (.error satMessage, t1 - t0, 0, none)
   | .error m => return (.error m, t1 - t0, 0, none)
   | .cert c =>
     if !check then return (.ok (), t1 - t0, 0, some c)
