@@ -1,0 +1,267 @@
+package cleverc
+
+import self.base.{imageSeal,imageValid}
+import self.pkg.{readBinary,writeAtomic}
+
+data MfStats(val total: U64,val hits: U64,val folded: U64,val stored: U64)
+data MfPiece(val func: FFunc,val bodies: Buf<Buf<FI>>,val extra: Buf<FSite>)
+data MfBatch(val pieces: Buf<MfPiece>,val owners: Buf<U64>,val paths: Buf<String>,val hits: Bytes,
+  val hw: Buf<Bytes>,val tasks: Buf<Bytes>,val stats: MfStats,val keys: Buf<U64>,val pending: U64)
+
+partial fun mfReader(b: Bytes): FReader = FReader(b,Buf<U64>.zeros(2),flowIndex(0),true,Buf<Buf<FI>>())
+
+// The serial function omits secretParams. Restore these from the original
+// definition at assembly time, together with its name and external linkage.
+partial fun mfPack(f: &FFunc,bs: &Buf<Buf<FI>>,b: &mut Buf<U8>) {
+  var m = mfEmptyModule(Bytes())
+  m.bodies = bs.share()
+  putFunc(b,m,f)
+}
+partial fun mfPiece(f: FFunc,bs: &Buf<Buf<FI>>,sites: Buf<FSite>): MfPiece {
+  var out = Buf<Buf<FI>>()
+  var fn = f
+  fn.body = mfCopyBody(bs,fn.body,out)
+  MfPiece(fn,out,sites)
+}
+partial fun mfLoadPiece(fs: &mut Fs,path: &String,key: U64): MfPiece? {
+  val raw = readBinary(fs,path)
+  if (raw is Err) { return null }
+  val b = raw!!
+  if (!imageValid(b)) { return null }
+  var r = mfReader(b)
+  if (r.readNat() != key) { return null }
+  val f = r.readFunc(512)
+  val sites = r.readSites()
+  if (r.failed() || r.pos[0]+8 != r.bytes.len) { return null }
+  Some(MfPiece(f,r.bodies.share(),sites))
+}
+partial fun mfStorePiece(fs: &mut Fs,path: &String,key: U64,p: &MfPiece,suffix: &String): Bool {
+  var b = Bytes()
+  putNat(b,key)
+  mfPack(p.func,p.bodies,b)
+  putSites(b,p.extra)
+  imageSeal(b)
+  writeAtomic(fs,path,b,suffix) is Ok
+}
+
+// Tarjan emits callees first. A self-edge also retains singleton components
+// in mfGraph. Include every direct/par dependency (conservative for calls
+// that cannot inline), the exact input site numbers and referenced positions.
+// Bump the domain whenever the optimizer, scheduler or serial format changes.
+partial fun mfKeys(m: &FModule,plan: &MfOptPlan,sums: &Buf<MfSummary>,local: &Buf<U64>,hw: &Buf<Bytes>,dev: Bool): Buf<U64> {
+  var domain = b"mirror-flow-v2"
+  putBlob(domain,m.triple)
+  putBool(domain,dev)
+  putLimits(domain,m.limits)
+  putImports(domain,m.imports)
+  putStrings(domain,hw)
+  putNat(domain,m.sites.len)
+  val root = mfBytesHash(domain)
+  var edges = Buf<Buf<U64>>()
+  for (j in 0u64 until sums.len) {
+    var next = sums[j].calls.share()
+    next.push(j)
+    edges.push(next)
+  }
+  val graph = mfGraph(MfEdges(plan.ix.fns.share(),edges))
+  var keys = Buf<U64>.zeros(sums.len)
+  for (k in 0u64 until graph.comps.len) {
+    // mfGraph reverses Tarjan's completion order for its other clients.
+    val group = graph.comps[graph.comps.len-1-k].share()
+    var b = Bytes()
+    putNat(b,root)
+    for (a in 0u64 until group.len) {
+      val j = group[a]
+      putBlob(b,m.funcs[j].name)
+      putNat(b,local[j])
+      if (!dev) { putBlob(b,plan.kept.kept[j]); putBlob(b,plan.kept.written[j]) }
+      for (s in 0u64 until sums[j].sites.len) {
+        val id = sums[j].sites[s]
+        if (id < m.sites.len) { putSite(b,m.sites[id]) }
+      }
+      putNat(b,sums[j].calls.len)
+      for (i in 0u64 until sums[j].calls.len) { putNat(b,keys[sums[j].calls[i]]) }
+    }
+    val digest = mfBytesHash(b)
+    for (a in 0u64 until group.len) {
+      val j = group[a]
+      var name = m.funcs[j].name.share()
+      putNat(name,digest)
+      keys[j] = mfBytesHash(name)
+    }
+  }
+  keys
+}
+
+// Scope tasks cannot share an owning IR arena or return records. Pass only
+// borrowed serial bytes across the task boundary. Every worker decodes into
+// private storage and returns indexed bodies. No filesystem or clock in tasks.
+partial fun mfWorker(input: &Bytes): Bytes {
+  var r = mfReader(lcopy(input))
+  var b = Bytes()
+  while (r.pos[0] < r.bytes.len) {
+    val j = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed()) { return Bytes() }
+    val res = mfLinearRunFunc(r.bodies,f,false)
+    if (res.errors.len != 0) { return Bytes() }
+    putNat(b,j+1)
+    mfPack(res.func,r.bodies,b)
+    r.bodies.truncate(0)
+  }
+  b
+}
+suspend fun mfWorkers(tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return mfWorker(tasks[lo]) }
+  val mid = (lo+hi)/2
+  scope {
+    val a = spawn { mfWorkers(tasks,lo,mid) }
+    val b = spawn { mfWorkers(tasks,mid,hi) }
+    var result = a.await()
+    result.append(b.await())
+    result
+  }
+}
+
+partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: Bool,dir: &String,jobs: U64): MfBatch {
+  var opts = options.share()
+  if (dev) { opts.off.push(b"shadow"); opts.off.push(b"switch") }
+  val plan = mfBeginOptimize(m,false,opts)
+  val n = m.funcs.len
+  var hw = Buf<Bytes>()
+  var sums = Buf<MfSummary>()
+  var weights = Buf<U64>()
+  var owners = Buf<U64>()
+  var local = Buf<U64>()
+  var pieces = Buf<MfPiece>()
+  var unique = flowIndex(n)
+  var first = Buf<U64>()
+  var stats = MfStats(n,0,0,0)
+  for (j in 0u64 until n) {
+    var f = m.funcs[j].share()
+    pieces.push(MfPiece(f.share(),Buf<Buf<FI>>(),Buf<FSite>()))
+    if (f.hw.present) { hw.push(f.name.share()) }
+    var s = MfSummary(0,0,Buf<U64>(),Buf<U64>())
+    s.scan(m.bodies,f.body,plan.ix.fns)
+    weights.push(s.weight)
+    sums.push(s)
+    // Structural equality is checked byte for byte, never by hash alone.
+    f.name = Bytes()
+    f.exportName = FOptStr(false,Bytes())
+    var b = Bytes()
+    putFunc(b,m,f)
+    putIds(b,f.secretParams)
+    if (dir != "") { local.push(mfBytesHash(b)) }
+    val index = unique.add(b)-1
+    if (index == first.len) { first.push(j) } else { stats.folded += 1 }
+    owners.push(first[index])
+  }
+  val keys = if (dir != "") mfKeys(m,plan,sums,local,hw,dev) else Buf<U64>()
+  val order = cguSortDesc(weights)
+  val count = mfMin64(n,jobs)
+  var loads = Buf<U64>.zeros(count)
+  var tasks = Buf<Bytes>()
+  for (k in 0u64 until count) { tasks.push(Bytes()) }
+  var hits = Bytes.zeros(n)
+  var paths = Buf<String>()
+  for (j in 0u64 until n) { paths.push(if (dir == "") "" else "$dir/f-${keys[j]}.bin") }
+  var pending = 0u64
+  for (k in 0u64 until n) {
+    val j = order[k]
+    if (owners[j] == j && dir != "") {
+      val hit = mfLoadPiece(fs,paths[j],keys[j])
+      if (hit != null) {
+        pieces[j] = hit
+        hits[j] = 1
+        stats.hits += 1
+      }
+    }
+    if (owners[j] == j && hits[j] == 0 && dev) {
+      var f = m.funcs[j].share()
+      var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+      mfFoldFunc(m.bodies,f,false,false,log)
+      f.body = mfPruneBody(m.bodies,f.body,Bytes(),true)
+      mfPrune(m.bodies,f)
+      pieces[j] = mfPiece(f,m.bodies,Buf<FSite>())
+    } else if (owners[j] == j && hits[j] == 0) {
+      val r = plan.prepare(m,j)
+      if ((sums[j].flags & 5) != 0 && mfHasTraps(m.bodies,r.func.body)) {
+        var best = 0u64
+        for (w in 1u64 until count) { if (loads[w] < loads[best]) { best = w } }
+        loads[best] += weights[j]
+        putNat(tasks[best],j)
+        putFunc(tasks[best],m,r.func)
+        pending += 1
+        pieces[j].extra = r.sites.share()
+      } else { pieces[j] = mfPiece(r.func.share(),m.bodies,r.sites.share()) }
+    }
+    m.bodies.truncate(plan.count)
+  }
+  tasks.truncate(mfMin64(count,pending))
+  MfBatch(pieces,owners,paths,hits,hw,tasks,stats,keys,pending)
+}
+
+partial fun mfFinishPiece(p: &mut MfPiece) {
+  var f = p.func.share()
+  f.body = mfPruneBody(p.bodies,f.body,Bytes(),true)
+  var log = MfFoldLog(Buf<MfElision>(),Buf<U64>())
+  mfFoldFunc(p.bodies,f,false,true,log)
+  mfPrune(p.bodies,f)
+  mfDropZeroFills(p.bodies,f)
+  p.func = f
+}
+partial fun mfJoinBatch(fs: &mut Fs,m: &mut FModule,batch: &mut MfBatch,result: Bytes,dev: Bool,c: &mut Clock,sched: &mut U64): Bytes {
+  var r = mfReader(result)
+  for (k in 0u64 until batch.pending) {
+    val idx = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed() || idx == 0 || idx > m.funcs.len) { return b"Flow.Linear worker failed" }
+    batch.pieces[idx-1].func = f
+    batch.pieces[idx-1].bodies = r.bodies.share()
+    r.bodies = Buf<Buf<FI>>()
+  }
+  var dest = Buf<Buf<FI>>()
+  val base = m.sites.len
+  val suffix = ".tmp${c.now()}"
+  for (j in 0u64 until m.funcs.len) {
+    val id = batch.owners[j]
+    if (id == j && batch.hits[j] == 0) {
+      if (!dev) {
+        mfFinishPiece(batch.pieces[j])
+        val start = c.now()
+        val e = msEnv(batch.hw,batch.pieces[j].bodies,batch.pieces[j].func)
+        val body = batch.pieces[j].func.body
+        val path = msList(e,batch.pieces[j].bodies,body,false)
+        if (path is Err) { return path.error.share() }
+        sched += c.now()-start
+      }
+      if (batch.paths[j] != "" && mfStorePiece(fs,batch.paths[j],batch.keys[j],batch.pieces[j],suffix)) { batch.stats.stored += 1 }
+    }
+    val p = batch.pieces[id].share()
+    var f = p.func.share()
+    f.name = m.funcs[j].name.share()
+    f.exportName = m.funcs[j].exportName.share()
+    f.secretParams = m.funcs[j].secretParams.share()
+    f.body = mfShiftSites(p.bodies,f.body,dest,base,m.sites.len-base)
+    m.sites.append(p.extra)
+    m.funcs[j] = f
+  }
+  m.bodies = dest
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  // mfLegalizeC in the caller validates the assembled module.
+  Bytes()
+}
+suspend fun mfCachedOptimize(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: Bool,dir: &String,jobs: U64,
+    c: &mut Clock,linear: &mut U64,sched: &mut U64,stats: &mut MfStats): Bytes {
+  var batch = mfPlanBatch(fs,m,options,dev,dir,jobs)
+  var result = Bytes()
+  if (batch.tasks.len > 0) {
+    val start = c.now()
+    result = mfWorkers(batch.tasks,0,batch.tasks.len)
+    linear = c.now()-start
+  }
+  val msg = mfJoinBatch(fs,m,batch,result,dev,c,sched)
+  stats = batch.stats
+  msg
+}

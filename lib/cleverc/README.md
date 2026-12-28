@@ -1,5 +1,8 @@
 # cleverc
 
+For the native LLVM mirror, see [the compiler flags, caches, NatIR examples
+and tests](tests/mirror/FTL.md).
+
 A self-hosted CleverLang compiler written in pure CleverLang (`src/*.clvr`, one package
 `cleverc`, no `unsafe`, no `extern`). It compiles CleverLang to C11 that links against
 CleverLang's own runtime (`runtime/clever_heap.h`, `runtime/clever_io.c`) and is built
