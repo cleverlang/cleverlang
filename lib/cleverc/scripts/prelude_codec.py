@@ -1,10 +1,10 @@
-"""Regenerate the relocatable prelude image codec from the syntax declarations."""
+"""Regenerate the codec of relocatable syntax images (preludes, files parsed by tasks) from the syntax declarations."""
 from pathlib import Path
 import re
 import hashlib
 
 src = Path(__file__).resolve().parents[1] / "src"
-schema = "\n".join((src / "syntax" / f"{p}.clvr").read_text() for p in ("token", "ast"))
+schema = "\n".join((src / "syntax" / f"{p}.clvr").read_text() for p in ("token", "ast", "parse_packages"))
 types = {}
 for kind, name, body in re.findall(r"^(enum|data) (\w+)\s*(\{[^}]*\}|\(.*?\)$)", schema, re.M | re.S):
     arms = re.findall(r"(\w+)(\([^)]*\))?", body[1:-1]) if kind == "enum" else [("", body)]
@@ -89,7 +89,8 @@ def codec(t, off=""):
     return name
 
 
-for ty, off in [("SyntaxArena",""), ("Buf<U64>","decls"), ("Buf<Token>","")]:
+for ty, off in [("SyntaxArena",""), ("Buf<U64>","decls"), ("Buf<Token>",""), ("Header",""),
+                ("Buf<LocatedModifier>",""), ("Pos","")]:
     codec(ty, off)
 version = hashlib.sha256("\n".join(code).encode()).hexdigest()[:16]
 code.append(f'fun imageVersion(): String = "{version}"')

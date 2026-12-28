@@ -37,7 +37,9 @@ node lib/nat/tests/wasm/bench.mjs --build
    identical functions and runs the parent's scalar and loop passes. It
    expands small constant memory calls and copies tiny leaf functions into
    loops. Division by a constant stays a division because V8 has its own
-   strength reduction.
+   strength reduction. Last, `wasmVectors` (`wasm_vec.clvr`) turns vector
+   constants into `v128.const`, and table lookups with constant indices and
+   rotations by half a lane into `i8x16.shuffle`.
 2. `wLayout` (`wasm_emit.clvr`) places reachable globals and used stack
    slots. Global addresses do not depend on reachability. Data segments
    leave out long runs of zeros. Leaf functions address their frame below

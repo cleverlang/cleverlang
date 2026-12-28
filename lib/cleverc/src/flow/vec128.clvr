@@ -1,0 +1,406 @@
+package cleverc
+
+import nat.{O_SHL, O_LSHR, O_ASHR, O_ROTL, O_ROTR}
+
+// Vectors for WebAssembly, whose only vector is v128. A function whose vector operations all have
+// a v128 form keeps them. Its wider vectors (Vec<U64,4>, ..) become several v128 locals, one per
+// 128 bits. Any other function goes to the scalarizer as a whole (natPrepare).
+data MfVec128(val locals: Buf<FLocal>, val next: U64, val parts: Buf<Buf<U64>>, val types: Buf<FTy>,
+  val out: Buf<FI>, val error: Bytes)
+
+// 128-bit pieces of a vector type; 0: it does not divide evenly
+fun mfPieces(t: FTy): U64 {
+  val bits = t.lanes * t.w
+  if (t.w < 8 || t.w > 64 || bits % 128 != 0) 0u64 else bits / 128
+}
+// the pieces that lanes j*k .. j*k+k-1 of a shuffle read: at most two, else null
+data MfSource(val a: U64, val b: U64)
+partial fun mfPairOf(p: &LPrim, j: U64, k: U64): MfSource? {
+  val none = 0xffffffffffffffffu64
+  var a = none
+  var b = none
+  for (q in 0u64 until k) {
+    val x = p.num(j * k + q + 2) / k
+    if (a == none || a == x) { a = x } else if (b == none || b == x) { b = x } else { return null }
+  }
+  Some(MfSource(a, if (b == none) a else b))
+}
+partial fun mfVecOp128(p: &LPrim): Bool {
+  val l = p.num(0)
+  val n = p.num(1)
+  if (p.op(b"splat") || p.op(b"cons") || p.op(b"lane") || p.op(b"withLane") || p.op(b"not") || p.op(b"cast")) { return true }
+  if (p.op(b"tbl16")) { return true }
+  if (p.op(b"lookup")) { return l == 16 && n == 16 }
+  if (p.op(b"bin")) {
+    return p.sub(b"add") || p.sub(b"sub") || p.sub(b"and") || p.sub(b"or") || p.sub(b"xor") ||
+      p.sub(b"eq") ||
+      p.sub(b"lt") || p.sub(b"ltS") || (p.sub(b"mul") && l != 8)
+  }
+  if (p.op(b"shift")) { return p.num(2) < l && p.words.len > 2 && mfShiftOp(p.words[2]) != NAT_BAD }
+  if (p.op(b"shuffle") || p.op(b"shuffle2")) {
+    val k = 128 / l
+    if (p.nums.len != n + 2) { return false }
+    for (j in 0u64 until n / k) { if (mfPairOf(p, j, k) == null) { return false } }
+    return true
+  }
+  false
+}
+partial fun mfShiftOp(n: &Bytes): U8 =
+  if (feq(n, b"shl")) O_SHL else if (feq(n, b"shr")) O_LSHR else if (feq(n, b"sar")) O_ASHR
+else if (feq(n, b"rotl")) O_ROTL else if (feq(n, b"rotr")) O_ROTR else NAT_BAD
+partial fun mfVec128Ok(m: &FModule, f: &FFunc): Bool {
+  for (j in 0u64 until f.locals.len) {
+    val t = f.locals[j].t
+    if (t.lanes != 0 && mfPieces(t) == 0) { return false }
+  }
+  var results = 0u64
+  for (j in 0u64 until f.results.len) { results += if (f.results[j].lanes == 0) 1u64 else mfPieces(f.results[j]) }
+  if (results > 9) { return false }
+  val xs = mfAll(m.bodies, f.body)
+  for (k in 0u64 until xs.len) {
+    val i = m.bodies[xs[k].id][xs[k].index].share()
+    if (i is FI.Prim) {
+      val p = lprim(i.prim)
+      if ((p.op(b"select") || p.op(b"ctSelect") || p.op(b"declassify")) && p.num(1) != 0) { return false }
+      if (p.words.len > 0 && feq(p.words[0], b"vec") && !mfVecOp128(p)) { return false }
+    }
+  }
+  true
+}
+// Whether v128 pays: the scalar instructions it saves against the lanes it packs and unpacks. Code
+// that only moves scalars through vectors, such as the portable SHA-256 rounds, is faster in scalars.
+data MfGain(val saved: U64, val spent: U64, val calls: Buf<MfCallAt>)
+data MfCallAt(val to: U64, val times: U64)
+partial fun MfGain.prim(&mut this, p: &LPrim, args: &Buf<FOp>, times: U64) {
+  if (p.words.len == 0 || !feq(p.words[0], b"vec")) { return }
+  val l = p.num(0)
+  val n = p.num(1)
+  val k = l * n / 128
+  if (p.op(b"bin") && p.sub(b"mul") && l == 64) { this.saved += times * n; this.spent += times * 4 * k }
+  else if (p.op(b"shift") && mfShiftOp(p.words[2]) >= O_ROTL && p.num(2) % 8 != 0) { this.saved += times * n; this.spent += times * 3 * k }
+  else if (p.op(b"bin") || p.op(b"not") || p.op(b"shift") || p.op(b"lookup") || p.op(b"tbl16")) { this.saved += times * n; this.spent += times * k }
+  else if (p.op(b"shuffle") || p.op(b"shuffle2") || p.op(b"splat")) { this.spent += times * k }
+  else if (p.op(b"lane") || p.op(b"withLane")) { this.spent += times * 2 }
+  else if (p.op(b"cons")) { for (j in 0u64 until args.len) { if (args[j].w == 0) { this.spent += times * 2 } } }
+}
+// times: how often the body runs, a loop counting as 8 rounds
+partial fun MfGain.body(&mut this, m: &FModule, names: &FlowIndex, id: U64, times: U64) {
+  for (j in 0u64 until m.bodies[id].len) {
+    val i = m.bodies[id][j].share()
+    if (i is FI.Prim) { this.prim(lprim(i.prim), i.args, times) }
+    else if (i is FI.Vload) { this.saved += times * i.n; this.spent += times * mfPieces(FTy(
+      i.w,
+      i.n
+    )) }
+    else if (i is FI.Vstore) { this.saved += times * i.n; this.spent += times * mfPieces(FTy(
+      i.w,
+      i.n
+    )) }
+    else if (i is FI.Select && i.t.lanes != 0) { this.saved += times * i.t.lanes; this.spent += times * mfPieces(i.t) }
+    else if (i is FI.Direct) {
+      val c = names.find(i.name)
+      if (c != 0) { if (mfVecSignature(m.funcs[c - 1])) { this.calls.push(MfCallAt(
+        c - 1,
+        times
+      )) } }
+    }
+    val ids = mfChildren(i)
+    val inner = if (i is FI.Loop) mfMin64(times * 8, 4096) else times
+    for (q in 0u64 until ids.len) { this.body(m, names, ids[q], inner) }
+  }
+}
+partial fun mfVecSignature(f: &FFunc): Bool {
+  for (k in 0u64 until f.params.len) { if (mfType(f, f.params[k]).lanes != 0) { return true } }
+  for (k in 0u64 until f.results.len) { if (f.results[k].lanes != 0) { return true } }
+  false
+}
+partial fun mfRootOf(roots: &Buf<U64>, j: U64): U64 {
+  var at = j
+  while (roots[at] != at) { at = roots[at] }
+  at
+}
+// The functions that keep their vectors. Functions that pass vectors to each other keep or lose
+// them together.
+partial fun mfKeep128(m: &FModule): Buf<Bytes> {
+  val names = mfNames(m)
+  val n = m.funcs.len
+  var gains = Buf<MfGain>()
+  var roots = Buf<U64>()
+  for (j in 0u64 until n) {
+    var g = MfGain(0, 0, Buf<MfCallAt>())
+    if (mfHasVec(m.funcs[j])) { g.body(m, names, m.funcs[j].body, 1) }
+    gains.push(g)
+    roots.push(j)
+  }
+  // how often each function runs: a helper called in a loop counts that often
+  var runs = Buf<U64>()
+  for (j in 0u64 until n) { runs.push(1) }
+  for (pass in 0u64 until 6u64) {
+    var next = Buf<U64>()
+    for (j in 0u64 until n) { next.push(if (mfVecSignature(m.funcs[j])) 0u64 else 1u64) }
+    for (j in 0u64 until n) {
+      for (k in 0u64 until gains[j].calls.len) {
+        val c = gains[j].calls[k]
+        next[c.to] = mfMin64(next[c.to] + runs[j] * c.times, 1u64 << 20)
+        if (pass == 0) { roots[mfRootOf(roots, j)] = mfRootOf(roots, c.to) }
+      }
+    }
+    runs = next
+  }
+  var saved = Buf<U64>.zeros(n)
+  var spent = Buf<U64>.zeros(n)
+  for (j in 0u64 until n) {
+    if (!mfHasVec(m.funcs[j])) { continue }
+    val r = mfRootOf(roots, j)
+    val times = if (runs[j] == 0) 1u64 else runs[j]
+    saved[r] = saved[r] + gains[j].saved * times
+    spent[r] = mfMin64(
+      spent[r] + (if (mfVec128Ok(m, m.funcs[j])) gains[j].spent * times else 1u64 << 60),
+      1u64 << 62
+    )
+  }
+  var keep = Buf<Bytes>()
+  for (j in 0u64 until m.funcs.len) {
+    val r = mfRootOf(roots, j)
+    if (mfHasVec(m.funcs[j]) && saved[r] > spent[r]) { keep.push(m.funcs[j].name.share()) }
+  }
+  keep
+}
+partial fun mfWide(f: &FFunc): Bool {
+  for (j in 0u64 until f.locals.len) { if (f.locals[j].t.lanes != 0 && mfPieces(f.locals[j].t) > 1) { return true } }
+  false
+}
+partial fun MfVec128.wide(&this, d: U64): Bool = d < this.parts.len && this.parts[d].len != 0
+partial fun MfVec128.fresh(&mut this, t: FTy, name: Bytes, mutable: Bool): U64 {
+  val id = this.next
+  this.locals.push(FLocal(id, name, t, mutable, 0))
+  this.next += 1
+  id
+}
+partial fun MfVec128.ids(&this, ds: &Buf<U64>): Buf<U64> {
+  var xs = Buf<U64>()
+  for (j in 0u64 until ds.len) { if (this.wide(ds[j])) { xs.append(this.parts[ds[j]]) } else { xs.push(ds[j]) } }
+  xs
+}
+partial fun MfVec128.ops(&this, args: &Buf<FOp>): Buf<FOp> {
+  var xs = Buf<FOp>()
+  for (j in 0u64 until args.len) {
+    val a = args[j]
+    if (a.w == 0 && this.wide(a.v.truncU64())) { xs.append(mfLocals(this.parts[a.v.truncU64()])) } else { xs.push(a) }
+  }
+  xs
+}
+// The pieces of each argument. One that is also a result is copied: a later piece may read it.
+partial fun MfVec128.read(&mut this, ds: &Buf<U64>, args: &Buf<FOp>): Buf<Buf<FOp>> {
+  var xs = Buf<Buf<FOp>>()
+  for (j in 0u64 until args.len) {
+    val a = args[j]
+    val d = a.v.truncU64()
+    var ps = mfArg(a)
+    if (a.w == 0 && this.wide(d)) { ps = mfLocals(this.parts[d]) }
+    if (a.w == 0 && d < this.types.len && this.types[d].lanes != 0 && mfHas(ds, d)) {
+      val t = FTy(this.types[d].w, 128 / this.types[d].w)
+      for (k in 0u64 until ps.len) {
+        val c = this.fresh(t, b"part_copy", false)
+        this.out.push(FI.Mov(c, ps[k]))
+        ps[k] = lloc(c)
+      }
+    }
+    xs.push(ps)
+  }
+  xs
+}
+// `op` for vectors of w-bit lanes, one v128 of them; more follows the type
+partial fun mfPrim128(op: &Bytes, sub: &Bytes, w: U64, more: &Bytes): Bytes {
+  val kind = if (sub.len == 0) b"" else ll4(
+    if (feq(op, b"shift")) b" (Clever.VShift." else b" (Clever.VBin.",
+    sub,
+    b")",
+    b""
+  )
+  ll5(
+    ll3(b"Clever.Prim.vec (Clever.VecPrim.", op, kind),
+    ll3(b" (Clever.Flow.W.w", lnum(w), b") "),
+    lnum(128 / w),
+    more,
+    b")"
+  )
+}
+partial fun MfVec128.prim(&mut this, ds: &Buf<U64>, prim: &Bytes, p: &LPrim, args: &Buf<FOp>) {
+  val xs = this.read(ds, args)
+  val l = p.num(0)
+  val out = this.ids(ds)
+  val k = if (l < 8) 0u64 else 128 / l
+  if (k == 0 || xs.len == 0) { this.error = ll2(b"v128: unexpected ", prim); return }
+  if (p.op(b"lane")) {
+    val i = p.num(2)
+    this.out.push(FI.Prim(
+      ds.share(),
+      mfPrim128(b"lane", b"", l, ll2(b" ", lnum(i % k))),
+      mfArg(xs[0][i / k])
+    ))
+    return
+  }
+  for (j in 0u64 until out.len) {
+    val d = mfOne(out[j])
+    if (p.op(b"splat")) { this.out.push(FI.Prim(
+      d,
+      mfPrim128(b"splat", b"", l, b""),
+      mfArg(xs[0][0])
+    )) }
+    else if (p.op(b"cons")) {
+      var ls = Buf<FOp>()
+      for (q in j * k until j * k + k) { ls.push(xs[q][0]) }
+      this.out.push(FI.Prim(d, mfPrim128(b"cons", b"", l, b""), ls))
+    } else if (p.op(b"withLane")) {
+      val i = p.num(2)
+      if (i / k == j) { this.out.push(FI.Prim(
+        d,
+        mfPrim128(b"withLane", b"", l, ll2(b" ", lnum(i % k))),
+        mfArgs(xs[0][j], xs[1][0])
+      )) }
+      else { this.out.push(FI.Mov(out[j], xs[0][j])) }
+    } else if (p.op(b"cast")) {
+      val w = p.num(2)
+      val to = ll4(b" (Clever.Flow.W.w", lnum(w), b") ", lnum(128 / w))
+      this.out.push(FI.Prim(d, mfPrim128(b"cast", b"", l, to), mfArg(xs[0][j])))
+    } else if (p.op(b"shuffle") || p.op(b"shuffle2")) {
+      val pair = mfPairOf(p, j, k) ?: MfSource(0, 0)
+      var list = b" ["
+      for (q in 0u64 until k) {
+        val x = p.num(j * k + q + 2)
+        if (q != 0) { list.append(b", ") }
+        list.append(lnum(if (x / k == pair.a) x % k else k + x % k))
+      }
+      list.push(93)
+      val n = xs[0].len
+      val a = if (pair.a < n) xs[0][pair.a] else xs[1][pair.a - n]
+      val b = if (pair.b < n) xs[0][pair.b] else xs[1][pair.b - n]
+      if (pair.a == pair.b) { this.out.push(FI.Prim(
+        d,
+        mfPrim128(b"shuffle", b"", l, list),
+        mfArg(a)
+      )) }
+      else { this.out.push(FI.Prim(d, mfPrim128(b"shuffle2", b"", l, list), mfArgs(a, b))) }
+    } else if (p.op(b"not")) { this.out.push(FI.Prim(
+      d,
+      mfPrim128(b"not", b"", l, b""),
+      mfArg(xs[0][j])
+    )) }
+    else if (p.op(b"shift")) {
+      this.out.push(FI.Prim(
+        d,
+        mfPrim128(b"shift", p.words[2], l, ll2(b" ", lnum(p.num(2)))),
+        mfArg(xs[0][j])
+      ))
+    } else if (p.op(b"bin")) {
+      this.out.push(FI.Prim(d, mfPrim128(b"bin", p.words[2], l, b""), mfArgs(xs[0][j], xs[1][j])))
+    } else { this.error = ll2(b"v128: no split form of ", prim); return }
+  }
+}
+partial fun MfVec128.inst(&mut this, i: &FI) {
+  if (i is FI.Prim) {
+    var wide = false
+    for (j in 0u64 until i.ds.len) { if (this.wide(i.ds[j])) { wide = true } }
+    for (j in 0u64 until i.args.len) { if (i.args[j].w == 0 && this.wide(i.args[j].v.truncU64())) { wide = true } }
+    if (wide) { this.prim(i.ds, i.prim, lprim(i.prim), i.args); return }
+  }
+  if (i is FI.Mov && this.wide(i.d)) {
+    val xs = this.ops(mfArg(i.a))
+    for (k in 0u64 until this.parts[i.d].len) { this.out.push(FI.Mov(this.parts[i.d][k], xs[k])) }
+    return
+  }
+  if (i is FI.Select && this.wide(i.d)) {
+    val xs = this.ops(mfArg(i.a))
+    val ys = this.ops(mfArg(i.b))
+    for (k in 0u64 until this.parts[i.d].len) {
+      this.out.push(FI.Select(this.parts[i.d][k], FTy(i.t.w, 128 / i.t.w), i.cond, xs[k], ys[k]))
+    }
+    return
+  }
+  if (i is FI.Vload && this.wide(i.d)) {
+    // an address in a wide vector's own pieces does not occur: vectors are not addresses
+    for (k in 0u64 until this.parts[i.d].len) { this.out.push(FI.Vload(
+      this.parts[i.d][k],
+      i.w,
+      128 / i.w,
+      mfLaneAddr(i.addr, 128, k)
+    )) }
+    return
+  }
+  if (i is FI.Vstore) {
+    val xs = this.ops(mfArg(i.v))
+    if (xs.len > 1) {
+      for (k in 0u64 until xs.len) { this.out.push(FI.Vstore(
+        i.w,
+        128 / i.w,
+        mfLaneAddr(i.addr, 128, k),
+        xs[k]
+      )) }
+      return
+    }
+  }
+  if (i is FI.Direct) { this.out.push(FI.Direct(
+    this.ids(i.ds),
+    i.name.share(),
+    this.ops(i.args)
+  )); return }
+  if (i is FI.Extern) { this.out.push(FI.Extern(
+    this.ids(i.ds),
+    i.name.share(),
+    this.ops(i.args)
+  )); return }
+  if (i is FI.Ret) { this.out.push(FI.Ret(this.ops(i.args))); return }
+  this.out.push(i.share())
+}
+partial fun MfVec128.body(&mut this, bs: &mut Buf<Buf<FI>>, id: U64): U64 {
+  val saved = this.out.share()
+  this.out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    if (this.error.len > 0) { break }
+    val i = bs[id][j].share()
+    var ids = mfChildren(i)
+    if (ids.len == 0) { this.inst(i) }
+    else {
+      for (q in 0u64 until ids.len) { ids[q] = this.body(bs, ids[q]) }
+      this.out.push(mfRebuild(i, ids))
+    }
+  }
+  val result = mfBody(bs, this.out.share())
+  this.out = saved
+  result
+}
+// Split the wide vectors of a function that mfVec128Ok accepts.
+partial fun mfSplit128(bs: &mut Buf<Buf<FI>>, f: &mut FFunc): Bytes {
+  if (!mfWide(f)) { return Bytes() }
+  val n = mfNext(f)
+  var s = MfVec128(Buf<FLocal>(), n, Buf<Buf<U64>>(), Buf<FTy>(), Buf<FI>(), Bytes())
+  for (j in 0u64 until n) { s.parts.push(Buf<U64>()); s.types.push(FTy(0, 0)) }
+  for (j in 0u64 until f.locals.len) {
+    val l = f.locals[j].share()
+    s.types[l.id] = l.t
+    if (l.t.lanes == 0 || mfPieces(l.t) == 1) { s.locals.push(l) }
+    else {
+      var ds = Buf<U64>()
+      for (k in 0u64 until mfPieces(l.t)) { ds.push(s.fresh(
+        FTy(l.t.w, 128 / l.t.w),
+        ll3(l.name, b"_", lnum(k)),
+        l.mutable
+      )) }
+      s.parts[l.id] = ds
+    }
+  }
+  f.params = s.ids(f.params)
+  var rs = Buf<FTy>()
+  for (j in 0u64 until f.results.len) {
+    val t = f.results[j]
+    if (t.lanes == 0) { rs.push(t) } else { for (k in 0u64 until mfPieces(t)) { rs.push(FTy(
+      t.w,
+      128 / t.w
+    )) } }
+  }
+  f.results = rs
+  f.body = s.body(bs, f.body)
+  f.locals = s.locals.share()
+  s.error.share()
+}

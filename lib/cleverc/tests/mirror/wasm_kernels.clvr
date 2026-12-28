@@ -160,3 +160,60 @@ export fun chacha20(key: &Slice<U8>, nonce: &Slice<U8>, counter: U32, text: &mut
       at = at + n
     }
   }
+
+// ---- vectors: v128 in wasm. A Vec<U64, 4> is two of them.
+inline fun quarters(
+  a: Vec<U32, 4>, b: Vec<U32, 4>, c: Vec<U32, 4>, d: Vec<U32, 4>
+): (Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>, Vec<U32, 4>) {
+  val a1 = a +% b
+  val d1 = rotl(d ^ a1, 16)
+  val c1 = c +% d1
+  val b1 = rotl(b ^ c1, 12)
+  val a2 = a1 +% b1
+  val d2 = rotl(d1 ^ a2, 8)
+  val c2 = c1 +% d2
+  (a2, rotl(b1 ^ c2, 7), c2, d2)
+}
+// one ChaCha20 block: state is the 16 words of the input block
+export fun chachaBlock(state: &Slice<U32>, out: &mut Slice<U32>) requires state.len == 16 &&
+  out.len == 16 {
+    val a0 = Vec<U32, 4>.load(state, 0)
+    val b0 = Vec<U32, 4>.load(state, 4)
+    val c0 = Vec<U32, 4>.load(state, 8)
+    val d0 = Vec<U32, 4>.load(state, 12)
+    var a = a0
+    var b = b0
+    var c = c0
+    var d = d0
+    for (round in 0u64 until 10u64) {
+      val (a1, b1, c1, d1) = quarters(a, b, c, d)
+      val (a2, b2, c2, d2) =
+        quarters(a1, b1.shuffle(1, 2, 3, 0), c1.shuffle(2, 3, 0, 1), d1.shuffle(3, 0, 1, 2))
+      a = a2
+      b = b2.shuffle(3, 0, 1, 2)
+      c = c2.shuffle(2, 3, 0, 1)
+      d = d2.shuffle(1, 2, 3, 0)
+    }
+    (a +% a0).store(out, 0)
+    (b +% b0).store(out, 4)
+    (c +% c0).store(out, 8)
+    (d +% d0).store(out, 12)
+  }
+// rounds over 256-bit vectors with every operation that wasm splits in two
+export fun wide(xs: &Slice<U64>, out: &mut Slice<U64>, rounds: U64) requires xs.len == 8 &&
+  out.len == 8 && rounds < 1000 {
+    var a = Vec<U64, 4>.load(xs, 0)
+    var b = Vec<U64, 4>.load(xs, 4)
+    val k = Vec<U64, 4>(0x0123456789abcdef, 0xfedcba9876543210, 7, 0x8000000000000000)
+    for (i in 0u64 until rounds) {
+      val s = a +% (b ^ k)
+      val t = rotr(b -% s, 24) ^ rotr(s, 63) ^ rotl(s, 32) ^ rotr(b, 16)
+      val u = (t << 5) | (s >> 11) | sar(t, 3)
+      val odd = a.lane(1) & 1u64 == 1u64
+      val v = if (odd) u ^ ~t else u +% Vec<U64, 4>.splat(i)
+      a = v.shuffle(2, 3, 1, 0) & (s | t)
+      b = v ^ (shuffle2(s, t, 1, 0, 7, 6) | s.lt(t))
+    }
+    a.store(out, 0)
+    b.store(out, 4)
+  }

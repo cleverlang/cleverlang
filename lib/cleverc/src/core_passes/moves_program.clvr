@@ -213,32 +213,39 @@ partial fun mvParBad(
     "par for bodies may not allocate (they read heap values through `&` but may not allocate, move, share or drop one: ${what}; SPEC-v3 §2.3)"
   )
 }
-partial fun mpMovesCheckProgram(p: &MpProgram): String {
-  val env = mpHeapEnv(p)
-  val spawn = mvSpawn(p, env)
-  if (spawn != "") { return spawn }
-  val parErr = mvParCheck(p, env, false)
-  if (parErr != "") { return parErr }
+// What the move check reads besides the functions: by function, is it an instance over a type that moves?
+data MvProgram(val c: MvCtx, val inst: Buf<Bool>)
+partial fun mvProgram(p: &MpProgram, env: &Buf<Bool>): MvProgram {
   val moves = mvMoveEnv(p, env)
-  val noCopy = mvNoCopy(p)
-  for (i in 0u64 until p.funcs.len) {
-    val f = p.funcs[i].share()
-    val inst = f.instOf.share()
-    var generic = f.flags.genericBody
-    if (inst != null) {
-      for (j in 0u64 until inst.args.len) { if (moves[inst.args[j]]) { generic = true } }
-    }
-    val c =
-      MvCtx(p.ir.share(), p.datas.share(), moves.share(), false, generic, "function `${f.name}`", noCopy.share())
-    val err = mvBody(c, f.pos, f.body)
-    if (err != "") { return err }
-    val arena = mpArenaCheckFunc(p.ir, env, f)
-    if (arena != "") { return arena }
+  var names = Buf<String>()
+  var isInst = Buf<Bool>()
+  for (i in 0u64 until p.datas.len) {
+    names.push(p.datas[i].name.share())
+    val of = p.datas[i].instOf.share()
+    isInst.push(of != null)
   }
+  var inst = Buf<Bool>()
   for (i in 0u64 until p.funcs.len) {
-    val f = p.funcs[i].share()
-    for (j in 0u64 until f.pres.len) {
-      val r = f.pres[j].share()
+    val of = p.funcs[i].instOf.share()
+    var generic = p.funcs[i].flags.genericBody
+    if (of != null) {
+      for (j in 0u64 until of.args.len) { if (moves[of.args[j]]) { generic = true } }
+    }
+    inst.push(generic)
+  }
+  MvProgram(MvCtx(p.ir.share(), moves, false, mvNoCopy(p), mpNameMap(names), isInst), inst)
+}
+partial fun mvFunc(m: &MvProgram, f: &MpFunc, i: U64): String {
+  val e = mvBody(m.c, f.pos, f.body, m.inst[i])
+  if (e == "") { return e }
+  val n = mpCopy(f.name)
+  "${e} (in function `${n}`)"
+}
+// a `requires` clause may read heap values but not move them
+partial fun mvPres(p: &MpProgram, env: &Buf<Bool>): String {
+  for (i in 0u64 until p.funcs.len) {
+    for (j in 0u64 until p.funcs[i].pres.len) {
+      val r = p.funcs[i].pres[j].share()
       if (mpHeapExpr(p.ir, env, r.clause)) {
         var ids = Buf<U64>()
         mpWalk(p.ir, r.clause, ids)
@@ -248,7 +255,7 @@ partial fun mpMovesCheckProgram(p: &MpProgram): String {
           if (a is MpForm.Var) {
             if (a.mode == "own" && env[x.ty]) { return mpError(
               r.pos,
-              "a `requires` clause of `${f.name}` moves a heap value"
+              "a `requires` clause of `${p.funcs[i].name}` moves a heap value"
             ) }
           }
         }
@@ -257,7 +264,26 @@ partial fun mpMovesCheckProgram(p: &MpProgram): String {
   }
   ""
 }
+// Is there a parallel loop or loop body? Nodes no function uses any more may say so too.
+partial fun mvHasPar(p: &MpProgram): Bool {
+  for (i in 0u64 until p.funcs.len) { if (mpMark(p.funcs[i].name) != 0) { return true } }
+  for (i in 0u64 until p.ir.nodes.len) { if (mvIsPar(p.ir.nodes[i].form)) { return true } }
+  false
+}
+partial fun mvIsPar(f: &MpForm): Bool {
+  if (f is MpForm.ForChunks) { return !mpSame(f.par, "seq") }
+  false
+}
+partial fun mvIsArena(f: &MpForm): Bool {
+  if (f is MpForm.SliceOp) { return mpSame(f.op.kind, "arena") }
+  false
+}
+partial fun mvHasArena(ir: &MpIR): Bool {
+  for (i in 0u64 until ir.nodes.len) { if (mvIsArena(ir.nodes[i].form)) { return true } }
+  false
+}
 partial fun mvParCheck(p: &MpProgram, env: &Buf<Bool>, native: Bool): String {
+  if (!mvHasPar(p)) { return "" }
   val heap = mvHeapFuncs(p, env)
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()

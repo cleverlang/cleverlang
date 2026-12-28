@@ -6,6 +6,12 @@ partial fun mpHas(xs: &Buf<String>, x: &String): Bool {
   for (i in 0u64 until xs.len) { if (xs[i] == x) { return true } }
   false
 }
+// A task may read what it borrows from its parent, but not share it (SPEC-v3 §10.2). Comparing or
+// copying a string inside an enum or a buffer takes a share of it, and so does reading its bytes
+// (`utf8`); passing it on as `&` does not. So the checks that run in tasks (checks.clvr) use
+// mpSame, mpCopy and lookup, and take a node's form as a parameter instead of sharing the node.
+fun mpSame(a: &String, b: &String): Bool = a == b
+partial fun mpCopy(n: &String): String = "${n}"
 partial fun mpStarts(x: &String, p: &String): Bool {
   val a = x.utf8
   val b = p.utf8
@@ -72,15 +78,18 @@ fun mpPairMap(xs: &Buf<MpPair>): MpNameMap {
   for (i in 0u64 until xs.len) { names.push(xs[i].name.share()) }
   mpNameMap(names)
 }
-fun MpNameMap.find(&this, name: &String): U64 {
+fun MpNameMap.find(&this, name: &String): U64 = this.slot(mpHash(name), name)
+// the same in a task: hashes the bytes of a copy
+partial fun MpNameMap.lookup(&this, name: &String): U64 = this.slot(mpHash(mpCopy(name)), name)
+fun MpNameMap.slot(&this, hash: U64, name: &String): U64 {
   val cap = this.slots.len
   if (cap == 0u64) { return 0u64 }
   val mask = cap - 1u64
-  var p = mpHash(name) & mask
+  var p = hash & mask
   for (step in 0u64 until cap) {
     val s = this.slots[p]
     if (s == 0u64) { return 0u64 }
-    if (this.names[s - 1u64] == name) { return s }
+    if (mpSame(this.names[s - 1u64], name)) { return s }
     p = (p + 1u64) & mask
   }
   0u64

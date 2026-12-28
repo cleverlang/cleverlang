@@ -3,7 +3,7 @@ package cleverc
 import nat.{M,newM,NONE,CC_EQ,CC_NE,CC_ULT,CC_UGT,CC_SGT,CC_SGE,CC_SLT}
 import nat.{T_VOID,T_I1,T_I8,T_I16,T_I32,T_I64,T_F32,T_F64,T_V8X16,T_V16X8,T_V32X4,T_V64X2,tyName,opName,ccName}
 import nat.{FF_NOINLINE,FF_MAYALIAS,FF_EXPORT,EXT_CONST,EXT_PARAM}
-import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_XOR,O_LSHR,O_UMULH,O_SMULH,O_ICMP,O_FCMP,O_SELECT,O_ZEXT,O_SEXT,O_TRUNC,
+import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_OR,O_XOR,O_LSHR,O_UMULH,O_SMULH,O_ICMP,O_FCMP,O_SELECT,O_ZEXT,O_SEXT,O_TRUNC,
   O_FPEXT,O_FPTRUNC,O_UITOFP,O_SITOFP,O_FPTOUI,O_FPTOSI,O_BITCAST,O_FSUB,O_FDIV,O_FSQRT,O_FMA,O_LOAD,O_STORE,O_GADDR,O_SLOTADDR,
   O_VGET,O_VSET,O_CALL,O_BR,O_CBR,O_RET,O_TRAP,O_TRAPIF,O_ADC,O_ADCO,O_SBC,O_SBCO,O_BSWAP,O_SPLAT,O_EXTRACT,O_INSERT,O_RES2,
   O_VCMPEQ,O_VCMGT,O_VCMHI,O_VTBL1,O_COUNT}
@@ -361,6 +361,30 @@ partial fun NatState.lane(&mut this,g: &mut M,a: FOp,x: U32,t: U8): U32 {
   val from = this.ty(a)
   this.cast(g,O_TRUNC,from,natLane(t),x)
 }
+// a vector constant
+partial fun NatState.bytes16(&mut this,g: &mut M,t: U8,lo: U64,hi: U64): U32 {
+  val a = this.num(g,lo)
+  var v = this.value(g,O_SPLAT,T_V64X2,a,NONE)
+  if (hi != lo) {
+    val b = this.num(g,hi)
+    v = this.inst(g,O_INSERT,T_V64X2,v,b,NONE,1,0)
+  }
+  this.cast(g,O_BITCAST,T_V64X2,t,v)
+}
+// The lanes a shuffle takes from its operand with lanes base, base+1, ..; the others are zero.
+partial fun NatState.table(&mut this,g: &mut M,p: &LPrim,base: U64,x: U32): U32 {
+  val size = p.num(0)/8
+  val n = p.num(1)
+  var lo = 0u64
+  var hi = 0u64
+  for (j in 0u64 until 16u64) {
+    val q = p.num(j/size+2)
+    val k = if (q >= base && q < base+n) (q-base)*size+j%size else 255u64
+    if (j < 8) { lo = lo | (k << (8*j)) } else { hi = hi | (k << (8*(j-8))) }
+  }
+  val at = this.bytes16(g,T_V8X16,lo,hi)
+  this.value(g,O_VTBL1,T_V8X16,x,at)
+}
 partial fun NatState.prim(&mut this,g: &mut M,ds: &Buf<U64>,prim: &Bytes,xs: &Buf<FOp>) {
   val p = lprim(prim)
   if (ds.len == 0 || p.words.len < 2 || xs.len == 0) { this.fail("invalid primitive"); return }
@@ -387,6 +411,23 @@ partial fun NatState.prim(&mut this,g: &mut M,ds: &Buf<U64>,prim: &Bytes,xs: &Bu
         val x = this.lane(g,xs[k],vs[k],t)
         v = this.inst(g,O_INSERT,t,v,x,NONE,k,0)
       }
+      this.put(g,d,v)
+    } else if (p.op(b"not")) {
+      val ones = this.bytes16(g,t,lmask(64).truncU64(),lmask(64).truncU64())
+      this.assign(g,d,O_XOR,a,ones)
+    } else if (p.op(b"shift")) {
+      val n = this.konst(g,natLane(t),p.num(2))
+      this.assign(g,d,mfShiftOp(p.words[2]),a,n)
+    } else if (p.op(b"cast")) { val v = this.cast(g,O_BITCAST,this.ty(xs[0]),t,a); this.put(g,d,v) }
+    else if (p.op(b"shuffle") || p.op(b"shuffle2")) {
+      val from = this.cast(g,O_BITCAST,t,T_V8X16,a)
+      var r = this.table(g,p,0,from)
+      if (p.op(b"shuffle2")) {
+        val other = this.cast(g,O_BITCAST,t,T_V8X16,b)
+        val x = this.table(g,p,p.num(1),other)
+        r = this.value(g,O_OR,T_V8X16,r,x)
+      }
+      val v = this.cast(g,O_BITCAST,T_V8X16,t,r)
       this.put(g,d,v)
     } else if (p.sub(b"eq")) { this.assign(g,d,O_VCMPEQ,a,b) }
     else if (p.sub(b"lt") || p.sub(b"ltS")) { this.assign(g,d,if (p.sub(b"lt")) O_VCMHI else O_VCMGT,b,a) }
@@ -788,22 +829,33 @@ partial fun natHasPrim(m: &FModule,id: U64): Bool {
   }
   false
 }
-partial fun natPrepare(m: &mut FModule): Bytes {
+// simd: for WebAssembly, whose lowering has more vector operations (vec128.clvr)
+partial fun natPrepare(m: &mut FModule,simd: Bool): Bytes {
   var keep = Buf<Bytes>()
   var abi = false
   var expand = false
   for (j in 0u64 until m.funcs.len) {
     val f = m.funcs[j].share()
-    if (mfHasVec(f)) {
-      for (k in 0u64 until f.params.len) { if (mfType(f,f.params[k]).lanes != 0) { abi = true } }
-      for (k in 0u64 until f.results.len) { if (f.results[k].lanes != 0) { abi = true } }
+    if (!simd && mfHasVec(f)) {
+      if (mfVecSignature(f)) { abi = true }
       if (natNativeVec(m,f)) { keep.push(f.name.share()) } else { expand = true }
     }
   }
+  if (simd) { keep = mfKeep128(m); expand = true }
   if (expand) {
     if (abi) { keep.truncate(0) }
     val err = mfScalarize(m,keep)
     if (err.len != 0) { return err }
+  }
+  if (simd) {
+    for (j in 0u64 until m.funcs.len) {
+      if (mfNamed(keep,m.funcs[j].name)) {
+        var f = m.funcs[j].share()
+        val err = mfSplit128(m.bodies,f)
+        if (err.len != 0) { return err }
+        m.funcs[j] = f
+      }
+    }
   }
   for (j in 0u64 until m.funcs.len) {
     val f = m.funcs[j].share()
@@ -819,16 +871,17 @@ partial fun natPrepare(m: &mut FModule): Bytes {
   }
   Bytes()
 }
-partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> = emitNatUnit(input,args,false)
-// The module as NatIR text. files: it is linked in process with rt/flow_fs.clvr.
-partial fun emitNatUnit(input: &FModule,args: &Buf<Bytes>,files: Bool): Result<Bytes,String> {
+partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> = emitNatUnit(input,args,false,false)
+// The module as NatIR text. files: it is linked in process with rt/flow_fs.clvr. simd: it is for
+// WebAssembly.
+partial fun emitNatUnit(input: &FModule,args: &Buf<Bytes>,files: Bool,simd: Bool): Result<Bytes,String> {
   var g = newM()
   var out = Bytes()
-  natModule(g,input,args,files,Some(out))
+  natModule(g,input,args,files,simd,Some(out))
 }
 // Add the program to g, which has the runtime's functions (declared or defined). With `text`,
 // g is only scratch space, and the result is the module as text.
-partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,text: Bytes?): Result<Bytes,String> {
+partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,simd: Bool,text: Bytes?): Result<Bytes,String> {
   var m = input.share()
   val hasMain = mfNames(m).find(b"clever_main") != 0
   if (hasMain) {
@@ -842,7 +895,7 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,te
     }
     if (cut) { m = mfNativeUnit(m) }
   }
-  val error = natPrepare(m)
+  val error = natPrepare(m,simd)
   if (error.len > 0) { return Err(String(error)) }
   val edges = mfEdges(m)
   val graph = mfGraph(edges)
