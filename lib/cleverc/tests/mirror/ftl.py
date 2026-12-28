@@ -15,7 +15,7 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
-    parser.add_argument("--ref", type=Path, required=True, help="Clever 0.4.0 root")
+    parser.add_argument("--ref", type=Path, required=True, help="Clever 0.5 root")
     parser.add_argument("--nat", type=Path, default=Path("../nat/bin/clever-nat"))
     args = parser.parse_args()
     root = Path(os.path.commonpath([Path.cwd(), args.ref.resolve()]))
@@ -142,7 +142,22 @@ partial fun main(io: Io): U8 {
                             stem.with_suffix(".ll"), exe], check=True)
             expected = subprocess.run([exe], input=data, capture_output=True, timeout=30)
             assert expected.returncode == (3 if f.stem == "read_some" else 0), f
+            for mode in ["-O0", "--dev", "-O2", "-O3"]:
+                binary = work / f"exe-{f.stem}{mode}"
+                subprocess.run([
+                    args.compiler.resolve(), "exe", f.resolve().relative_to(root), "-o", binary.relative_to(root),
+                    "--toolchain", args.ref.resolve().relative_to(root), "--rt-cache", cache.relative_to(root), mode,
+                ], cwd=root, check=True)
+                actual = subprocess.run([binary], input=data, capture_output=True, timeout=30)
+                assert actual.returncode == expected.returncode, (f, mode, actual.returncode, actual.stderr)
+                assert (actual.stdout, actual.stderr) == (expected.stdout, expected.stderr)
+                print("PASS LLVM vs exe", f.name, mode, flush=True)
             for mode in ["-O0", "--dev", "-O2"]:
+                if f.stem == "read_some":
+                    # it asks for write errors, which clever-nat's own runtime does not keep
+                    log = compile_file("natir", f, mode, fail=True)
+                    assert "unsupported call clever_io_out_error" in log
+                    continue
                 ir = compile_file("natir", f, mode)
                 binary = work / f"native-{f.stem}{mode}"
                 subprocess.run([args.nat, "compile-ir", ir, "-o", binary, "-O2"], check=True)

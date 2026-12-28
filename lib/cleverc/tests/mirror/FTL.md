@@ -1,21 +1,69 @@
 # Native mirror compiler
 
-These examples use the native LLVM mirror built from `src/main.clvr`. Its
-reference toolchain and differential suite target Clever 0.4.0. The legacy
-C driver has a different command line.
+`src/main.clvr` is the compiler: front end, Flow optimizer, LLVM IR printer
+and the native and wasm back ends of `lib/nat`, in one program. It targets the
+prelude and `lib/std` of this repository. `differential.py` still expects a
+0.4.0 reference tree.
 
 Run from a common ancestor of the input, toolchain and output. Use relative
-paths without `..` components for the compiler's filesystem capability.
-Here `out/ref` is a 0.4.0 checkout under `lib/cleverc`. The compiler looks
-for `Clever/Prelude` and `lib/std` in the current directory if you omit
-`--toolchain`.
+paths without `..` components for the compiler's filesystem capability. The
+compiler looks for `Clever/Prelude` and `lib/std` in the current directory if
+you omit `--toolchain`.
 
 ```sh
-cc=out/cleverc-mirror
-"$cc" flow src/main.clvr -o out/self.flow --toolchain out/ref --dev --cache out/cache --time
-"$cc" both src/main.clvr -o out/self --toolchain out/ref -O2 --cache out/cache --jobs 8
-"$cc" natir out/ref/tests/io/hello.clvr -o out/hello.natir --toolchain out/ref -O2
-../nat/bin/clever-nat compile-ir out/hello.natir -o out/hello -O2
+# from the repository root
+.lake/build/bin/clever c lib/cleverc/src/main.clvr --exe -o lib/cleverc/out/cleverc-unified
+cc=lib/cleverc/out/cleverc-unified
+"$cc" exe tests/io/hello.clvr -o out/hello --time
+"$cc" exe tests/io/hello.clvr -o out/hello-linux --platform linux-x86_64
+"$cc" exe tests/io/hello.clvr -o out/hello.wasm
+node lib/cleverc/tests/mirror/wasm_host.mjs out/hello.wasm
+```
+
+## Executables: `cleverc exe`
+
+`exe FILE -o OUT` goes from source to a finished file in one process. It
+writes only the output and, if they are missing, the caches: no NatIR file, no
+child process, no clang, linker or `codesign`.
+
+| Flag | Meaning |
+| --- | --- |
+| `--backend=nat` (default) | Mach-O for `darwin-arm64`, signed ad hoc, or static ELF for `linux-arm64` and `linux-x86_64` |
+| `--backend=wasm` (default for `OUT.wasm` and `--platform wasm32`) | A WebAssembly module |
+| `--backend=llvm` | As `bundle`: writes `OUT.ll` and `OUT.flow`. Linking them needs `scripts/link-llvm.sh`, that is LLVM and a linker. |
+| `-O0` | No optimizer |
+| `--dev`, `-O1`; `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 1 or 2. |
+| `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
+| `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
+| `--cache DIR` | Per-function Flow cache and prelude images |
+
+A native program can use the `Fs`, `Out`, `Err`, `In`, `Clock`, `Rng` and
+`Args` members that `rt/flow_fs.clvr` and `lib/nat/rt/natrt.clvr` define. `Net`,
+`Proc`, `Jit`, `Threads`, mapped files and directory scans are not there yet:
+the compiler names the call and stops. Use `bundle` for them. A failed check
+prints `trap: <reason>` on standard output and exits with status 3, as every
+`clever-nat` program does. `par` and tasks run on one thread. Recursion may
+use the main thread's real stack (`RLIMIT_STACK`).
+
+A wasm module has 32-bit memory, but pointers and lengths are `i64`. With a
+`main` it exports `main`; without one it exports the program's `export`
+functions and `__clever_alloc(bytes)` for slice arguments. A slice is an
+address and a length, a float its IEEE 754 bits. `wasm_host.mjs` implements the
+imports `env.syscall_N`, `env.fma` and `env.fmaf`. A failed check is a wasm
+trap. There is no `Fs` or `Rng`.
+
+`src/flow/nat_rt.clvr` embeds `rt/flow_fs.clvr` and `rt/flow_wasm.clvr`. After
+editing them run `python3 scripts/embed_nat_rt.py` (`--check` in tests). They are
+written in the runtime dialect of `lib/nat/rt/natrt.clvr`.
+
+## Flow, LLVM IR and NatIR
+
+```sh
+cc=out/cleverc-unified
+"$cc" flow lib/cleverc/src/main.clvr -o out/self.flow --dev --cache out/cache --time
+"$cc" both lib/cleverc/src/main.clvr -o out/self -O2 --cache out/cache --jobs 8
+"$cc" natir tests/io/hello.clvr -o out/hello.natir -O2
+lib/nat/bin/clever-nat compile-ir out/hello.natir -o out/hello -O2
 out/hello
 ```
 
@@ -57,12 +105,21 @@ Flow domain in `src/flow/cache.clvr` on optimizer or encoding changes.
 
 ## Tests and measurements
 
+`exe` is tested from the repository root. The scripts print what they skip and
+the known gaps of the front end by name.
+
+```sh
+python3 lib/cleverc/tests/mirror/exe_programs.py "$cc" --docker
+python3 lib/cleverc/tests/mirror/exe_cases.py "$cc" --levels=-O2
+python3 lib/cleverc/tests/mirror/exe_cases.py "$cc" --backend=wasm --levels=-O2
+```
+
 Set `NAT_CORE` to a built nat-core executable if it is outside lib/nat/out.
 A reference with compiled Lean modules and the 23-API library corpus is
 needed for the differential suite. Run these from `lib/cleverc`.
 
 ```sh
-python3 tests/mirror/ftl.py "$cc" --ref out/ref
+python3 tests/mirror/ftl.py "$cc" --ref ../..
 COMPILER="$cc" sh tests/mirror/bootstrap.sh out/ref
 python3 tests/mirror/differential.py --compiler "$cc" --ref out/ref --libs out/libs040
 python3 tests/mirror/differential.py --compiler "$cc" --ref out/ref --libs out/libs040 --standalone-opt
