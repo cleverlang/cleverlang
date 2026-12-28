@@ -1,0 +1,481 @@
+package cleverc
+
+// Declarations finished before the elaborator reads them.
+//
+// * An instance's members (`A.f`): the parts the module copier leaves with the names of the
+//   module (default values, a value class's clauses, measures, patterns) get those of the
+//   instance (Instantiate.lean, renameFun and renameFields).
+// * A trait method's contract holds of every impl (Traits.lean, qualContract, withContract):
+//   its clauses follow the impl's own, over the impl's parameter names.
+
+data SynMethod(val name: Bytes,val arity: U64,val static: Bool)
+// `prefix`: the instance (`A.`), or empty. `vars`: variables by their new names.
+// `methods`: a trait's own, called without a receiver. `self`: the type named `This`, or empty.
+data SynRewrite(val prefix: Bytes,val names: NameIndex,val vars: Buf<NamePair>,
+  val methods: Buf<SynMethod>,val self: Bytes)
+
+fun SynRewrite.global(&this,n: &Bytes): Bytes {
+  if (this.prefix.len != 0u64) {
+    val q = coreCat(this.prefix,n)
+    if (this.names.has(q)) { return q }
+  }
+  corePart(n,0u64,n.len)
+}
+fun SynRewrite.variable(&this,local: &Buf<Bytes>,n: &Bytes): Bytes {
+  if (coreContains(local,n)) { return corePart(n,0u64,n.len) }
+  if (this.self.len != 0u64 && coreEq(n,b"This")) { return this.self.share() }
+  for (i in 0u64 until this.vars.len) { if (coreEq(this.vars[i].first,n)) { return this.vars[i].second.share() } }
+  this.global(n)
+}
+// `E.V`: the enum is a name of the module.
+fun SynRewrite.pattern(&this,q: &Bytes): Bytes {
+  var at = q.len
+  for (i in 0u64 until q.len) { if (q[i] == 46u8) { at = i } }
+  if (at == q.len) { return corePart(q,0u64,q.len) }
+  coreCat(this.global(corePart(q,0u64,at)),corePart(q,at,q.len))
+}
+fun SynRewrite.length(&this,l: &SyntaxArrayLen): SyntaxArrayLen =
+  if (l is SyntaxArrayLen.Name) SyntaxArrayLen.Name(l.pos,this.global(l.n)) else l.share()
+partial fun SyntaxArena.rewriteTy(&mut this,w: &SynRewrite,id: U64): U64 {
+  val t = this.types[id].share()
+  when (t) {
+    is SyntaxTypeExpr.Named -> {
+      val n = if (w.self.len != 0u64 && coreEq(t.name,b"This")) w.self.share() else w.global(t.name)
+      return this.addType(SyntaxTypeExpr.Named(t.pos,n))
+    }
+    is SyntaxTypeExpr.Array -> {
+      val e = this.rewriteTy(w,t.elem)
+      return this.addType(SyntaxTypeExpr.Array(t.pos,e,w.length(t.len)))
+    }
+    is SyntaxTypeExpr.App -> {
+      val xs = this.rewriteTys(w,t.args)
+      return this.addType(SyntaxTypeExpr.App(t.pos,w.global(t.name),xs))
+    }
+    is SyntaxTypeExpr.Tuple -> {
+      val xs = this.rewriteTys(w,t.elems)
+      return this.addType(SyntaxTypeExpr.Tuple(t.pos,xs))
+    }
+    is SyntaxTypeExpr.Optional -> {
+      val x = this.rewriteTy(w,t.inner)
+      return this.addType(SyntaxTypeExpr.Optional(t.pos,x))
+    }
+    else -> id
+  }
+}
+partial fun SyntaxArena.rewriteTys(&mut this,w: &SynRewrite,ids: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until ids.len) { out.push(this.rewriteTy(w,ids[i])) }
+  out
+}
+partial fun SyntaxArena.rewriteOptTy(&mut this,w: &SynRewrite,t: U64?): U64? =
+  if (t == null) null else Some(this.rewriteTy(w,t))
+partial fun SyntaxArena.rewriteOpt(&mut this,w: &SynRewrite,local: &Buf<Bytes>,e: U64?): U64? =
+  if (e == null) null else Some(this.rewriteE(w,local,e))
+partial fun SyntaxArena.rewriteEs(&mut this,w: &SynRewrite,local: &Buf<Bytes>,ids: &Buf<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until ids.len) { out.push(this.rewriteE(w,local,ids[i])) }
+  out
+}
+partial fun SyntaxArena.rewriteArgs(&mut this,w: &SynRewrite,local: &Buf<Bytes>,xs: &Buf<SyntaxArg>): Buf<SyntaxArg> {
+  var out = Buf<SyntaxArg>()
+  for (i in 0u64 until xs.len) {
+    val x = xs[i].share()
+    val v = this.rewriteE(w,local,x.value)
+    out.push(SyntaxArg(x.pos,x.name.share(),v,x.trailing))
+  }
+  out
+}
+partial fun SyntaxArena.rewriteSrcs(&mut this,w: &SynRewrite,local: &Buf<Bytes>,xs: &Buf<SyntaxChunkSrc>): Buf<SyntaxChunkSrc> {
+  var out = Buf<SyntaxChunkSrc>()
+  for (i in 0u64 until xs.len) {
+    val x = xs[i].share()
+    val src = this.rewriteE(w,local,x.src)
+    val size = this.rewriteE(w,local,x.size)
+    out.push(SyntaxChunkSrc(x.pos,x.name.share(),src,size,x.exact,x.elems))
+  }
+  out
+}
+fun chunkLocals(local: &Buf<Bytes>,idx: &Bytes,xs: &Buf<SyntaxChunkSrc>): Buf<Bytes> {
+  var out = local.share()
+  out.push(corePart(idx,0u64,idx.len))
+  for (i in 0u64 until xs.len) { out.push(xs[i].name.share()) }
+  out
+}
+partial fun SyntaxArena.rewriteCall(&mut this,w: &SynRewrite,p: Pos,n: &Bytes,args: Buf<SyntaxArg>): U64 {
+  for (i in 0u64 until w.methods.len) {
+    val m = w.methods[i].share()
+    if (coreEq(m.name,n)) {
+      if (m.static) {
+        val self = if (w.self.len == 0u64) b"This" else w.self.share()
+        val recv = this.addExpr(SyntaxExpr.Ident(p,self))
+        return this.addExpr(SyntaxExpr.MethodCall(p,recv,m.name.share(),args))
+      }
+      if (args.len == m.arity) {
+        var rest = Buf<SyntaxArg>()
+        for (j in 1u64 until args.len) { rest.push(args[j].share()) }
+        return this.addExpr(SyntaxExpr.MethodCall(p,args[0].value,m.name.share(),rest))
+      }
+    }
+  }
+  this.addExpr(SyntaxExpr.Call(p,w.global(n),args))
+}
+partial fun SyntaxArena.rewriteE(&mut this,w: &SynRewrite,local: &Buf<Bytes>,id: U64): U64 {
+  val e = this.exprs[id].share()
+  val x: SyntaxExpr = when (e) {
+    is SyntaxExpr.Ident -> SyntaxExpr.Ident(e.pos,w.variable(local,e.name))
+    is SyntaxExpr.Unary -> SyntaxExpr.Unary(e.pos,e.op,this.rewriteE(w,local,e.arg))
+    is SyntaxExpr.Binary -> {
+      val l = this.rewriteE(w,local,e.lhs)
+      SyntaxExpr.Binary(e.pos,e.op,l,this.rewriteE(w,local,e.rhs))
+    }
+    is SyntaxExpr.Call -> {
+      val args = this.rewriteArgs(w,local,e.args)
+      if (coreContains(local,e.callee)) { return this.addExpr(SyntaxExpr.Call(e.pos,e.callee.share(),args)) }
+      return this.rewriteCall(w,e.pos,e.callee,args)
+    }
+    is SyntaxExpr.TyCall -> {
+      val ts = this.rewriteTys(w,e.tyArgs)
+      SyntaxExpr.TyCall(e.pos,w.global(e.callee),ts,this.rewriteArgs(w,local,e.args))
+    }
+    is SyntaxExpr.MethodCall -> {
+      val r = this.rewriteE(w,local,e.recv)
+      SyntaxExpr.MethodCall(e.pos,r,e.method.share(),this.rewriteArgs(w,local,e.args))
+    }
+    is SyntaxExpr.Field -> SyntaxExpr.Field(e.pos,this.rewriteE(w,local,e.recv),e.name.share())
+    is SyntaxExpr.Index -> {
+      val a = this.rewriteE(w,local,e.arr)
+      SyntaxExpr.Index(e.pos,a,this.rewriteE(w,local,e.idx))
+    }
+    is SyntaxExpr.IfE -> {
+      val c = this.rewriteE(w,local,e.cond)
+      val t = this.rewriteE(w,local,e.thenB)
+      SyntaxExpr.IfE(e.pos,c,t,this.rewriteOpt(w,local,e.elseB))
+    }
+    is SyntaxExpr.WhenE -> {
+      var arms = Buf<SyntaxWhenArm>()
+      for (i in 0u64 until e.arms.len) {
+        val a = e.arms[i].share()
+        val c = this.rewriteE(w,local,a.cond)
+        arms.push(SyntaxWhenArm(a.pos,c,this.rewriteE(w,local,a.body)))
+      }
+      SyntaxExpr.WhenE(e.pos,arms,this.rewriteOpt(w,local,e.elseB))
+    }
+    is SyntaxExpr.Block -> SyntaxExpr.Block(e.pos,this.rewriteSs(w,local,e.stmts))
+    is SyntaxExpr.ArrayLit -> SyntaxExpr.ArrayLit(e.pos,this.rewriteEs(w,local,e.elems))
+    is SyntaxExpr.ArrayRepeat -> SyntaxExpr.ArrayRepeat(e.pos,this.rewriteE(w,local,e.elem),w.length(e.count))
+    is SyntaxExpr.Tuple -> SyntaxExpr.Tuple(e.pos,this.rewriteEs(w,local,e.elems))
+    is SyntaxExpr.TupleField -> SyntaxExpr.TupleField(e.pos,this.rewriteE(w,local,e.recv),e.index)
+    is SyntaxExpr.VecCons -> {
+      val t = this.rewriteTy(w,e.lane)
+      SyntaxExpr.VecCons(e.pos,t,e.lanes,e.method.share(),this.rewriteArgs(w,local,e.args))
+    }
+    is SyntaxExpr.StrLit -> SyntaxExpr.StrLit(e.pos,e.texts.share(),this.rewriteEs(w,local,e.exprs))
+    is SyntaxExpr.BufCons -> {
+      val t = this.rewriteTy(w,e.elem)
+      SyntaxExpr.BufCons(e.pos,t,e.method.share(),this.rewriteArgs(w,local,e.args))
+    }
+    is SyntaxExpr.SafeMember -> {
+      val r = this.rewriteE(w,local,e.recv)
+      val args = e.args.share()
+      val xs: Buf<SyntaxArg>? = if (args == null) null else Some(this.rewriteArgs(w,local,args))
+      SyntaxExpr.SafeMember(e.pos,r,e.name.share(),xs)
+    }
+    is SyntaxExpr.Elvis -> {
+      val l = this.rewriteE(w,local,e.lhs)
+      SyntaxExpr.Elvis(e.pos,l,this.rewriteE(w,local,e.rhs))
+    }
+    is SyntaxExpr.TryE -> SyntaxExpr.TryE(e.pos,this.rewriteE(w,local,e.e))
+    is SyntaxExpr.Unwrap -> SyntaxExpr.Unwrap(e.pos,this.rewriteE(w,local,e.e))
+    is SyntaxExpr.IsE -> SyntaxExpr.IsE(e.pos,this.rewriteE(w,local,e.e),e.negated,w.pattern(e.qual))
+    is SyntaxExpr.WhenS -> {
+      val s = this.rewriteE(w,local,e.subj)
+      var arms = Buf<SyntaxWhenSArm>()
+      for (i in 0u64 until e.arms.len) {
+        val a = e.arms[i].share()
+        var pats = Buf<SyntaxWhenPat>()
+        for (j in 0u64 until a.pats.len) {
+          val q = a.pats[j].share()
+          pats.push(when (q) {
+            is SyntaxWhenPat.Name -> SyntaxWhenPat.Name(q.pos,w.pattern(q.qual))
+            is SyntaxWhenPat.IsV -> SyntaxWhenPat.IsV(q.pos,w.pattern(q.qual))
+            is SyntaxWhenPat.Lit -> SyntaxWhenPat.Lit(this.rewriteE(w,local,q.e))
+          })
+        }
+        arms.push(SyntaxWhenSArm(a.pos,pats,this.rewriteE(w,local,a.body)))
+      }
+      SyntaxExpr.WhenS(e.pos,s,arms,this.rewriteOpt(w,local,e.elseB))
+    }
+    is SyntaxExpr.ParReduce -> {
+      val g = this.rewriteOpt(w,local,e.grain)
+      val srcs = this.rewriteSrcs(w,local,e.srcs)
+      val b = this.rewriteE(w,chunkLocals(local,e.idx,e.srcs),e.body)
+      SyntaxExpr.ParReduce(e.pos,e.gpu,g,e.idx.share(),srcs,b)
+    }
+    is SyntaxExpr.Lambda -> {
+      var inner = local.share()
+      inner.push(b"this")
+      inner.push(b"it")
+      val ps = e.params.share()
+      if (ps != null) { for (i in 0u64 until ps.len) { inner.push(ps[i].name.share()) } }
+      SyntaxExpr.Lambda(e.pos,e.params.share(),this.rewriteSs(w,inner,e.body))
+    }
+    is SyntaxExpr.Arena -> SyntaxExpr.Arena(e.pos,this.rewriteE(w,local,e.body))
+    else -> { return id }
+  }
+  this.addExpr(x)
+}
+partial fun SyntaxArena.rewriteLV(&mut this,w: &SynRewrite,local: &Buf<Bytes>,id: U64): U64 {
+  val l = this.lvalues[id].share()
+  val x: SyntaxLValue = when (l) {
+    is SyntaxLValue.Var -> SyntaxLValue.Var(l.pos,w.variable(local,l.name))
+    is SyntaxLValue.Index -> {
+      val b = this.rewriteLV(w,local,l.base)
+      SyntaxLValue.Index(l.pos,b,this.rewriteE(w,local,l.idx))
+    }
+    is SyntaxLValue.Field -> SyntaxLValue.Field(l.pos,this.rewriteLV(w,local,l.base),l.name.share())
+  }
+  this.lvalues.push(x)
+  this.lvalues.len-1u64
+}
+partial fun SyntaxArena.rewriteSs(&mut this,w: &SynRewrite,local: &Buf<Bytes>,ss: &Buf<U64>): Buf<U64> {
+  var env = local.share()
+  var out = Buf<U64>()
+  for (i in 0u64 until ss.len) { out.push(this.rewriteS(w,env,ss[i])) }
+  out
+}
+partial fun SyntaxArena.rewriteS(&mut this,w: &SynRewrite,local: &mut Buf<Bytes>,id: U64): U64 {
+  val s = this.stmts[id].share()
+  val x: SyntaxStmt = when (s) {
+    is SyntaxStmt.ValDecl -> {
+      val t = this.rewriteOptTy(w,s.ty)
+      val e = this.rewriteE(w,local,s.init)
+      local.push(s.name.share())
+      SyntaxStmt.ValDecl(s.pos,s.name.share(),t,e)
+    }
+    is SyntaxStmt.VarDecl -> {
+      val t = this.rewriteOptTy(w,s.ty)
+      val e = this.rewriteE(w,local,s.init)
+      local.push(s.name.share())
+      SyntaxStmt.VarDecl(s.pos,s.name.share(),t,e)
+    }
+    is SyntaxStmt.Assign -> {
+      val l = this.rewriteLV(w,local,s.target)
+      SyntaxStmt.Assign(s.pos,l,s.op,this.rewriteE(w,local,s.value))
+    }
+    is SyntaxStmt.ForRange -> {
+      val t = this.rewriteOptTy(w,s.ty)
+      val lo = this.rewriteE(w,local,s.lo)
+      val hi = this.rewriteE(w,local,s.hi)
+      var inner = local.share()
+      inner.push(s.varName.share())
+      SyntaxStmt.ForRange(s.pos,s.varName.share(),t,lo,hi,this.rewriteSs(w,inner,s.body))
+    }
+    is SyntaxStmt.LanesFor -> {
+      val t = this.rewriteOptTy(w,s.ty)
+      val lo = this.rewriteE(w,local,s.lo)
+      val hi = this.rewriteE(w,local,s.hi)
+      var inner = local.share()
+      inner.push(s.varName.share())
+      SyntaxStmt.LanesFor(s.pos,s.forPos,s.varName.share(),t,lo,hi,this.rewriteSs(w,inner,s.body))
+    }
+    is SyntaxStmt.Ret -> SyntaxStmt.Ret(s.pos,this.rewriteOpt(w,local,s.value))
+    is SyntaxStmt.Expr -> SyntaxStmt.Expr(s.pos,this.rewriteE(w,local,s.e))
+    is SyntaxStmt.ValTuple -> {
+      val e = this.rewriteE(w,local,s.init)
+      for (i in 0u64 until s.pats.len) {
+        val n = s.pats[i].share()
+        if (n != null) { local.push(n.share()) }
+      }
+      SyntaxStmt.ValTuple(s.pos,s.pats.share(),e)
+    }
+    is SyntaxStmt.ForChunks -> {
+      val srcs = this.rewriteSrcs(w,local,s.srcs)
+      val inner = chunkLocals(local,s.idx,s.srcs)
+      SyntaxStmt.ForChunks(s.pos,s.parMode,s.idx.share(),srcs,this.rewriteSs(w,inner,s.body))
+    }
+    is SyntaxStmt.WhileLoop -> {
+      val c = this.rewriteE(w,local,s.cond)
+      val m = this.rewriteOpt(w,local,s.measure)
+      SyntaxStmt.WhileLoop(s.pos,c,m,this.rewriteSs(w,local,s.body))
+    }
+    is SyntaxStmt.ForIn -> {
+      val e = this.rewriteE(w,local,s.src)
+      var inner = local.share()
+      for (i in 0u64 until s.vars.len) { inner.push(s.vars[i].share()) }
+      SyntaxStmt.ForIn(s.pos,s.vars.share(),e,this.rewriteSs(w,inner,s.body))
+    }
+    is SyntaxStmt.Brk -> { return id }
+  }
+  this.addStmt(x)
+}
+
+// The instance a declaration is a member of, with its dot: `A.` for `A.f`. A trait's methods
+// (`Tr.m`) are named the same way.
+fun instancePrefix(n: &Bytes,traits: &NameIndex): Bytes {
+  for (i in 0u64 until n.len) {
+    if (n[i] == 60u8 || n[i] == 36u8) { return Bytes() }
+    if (n[i] == 46u8) { return if (traits.has(corePart(n,0u64,i))) Bytes() else corePart(n,0u64,i+1u64) }
+  }
+  Bytes()
+}
+partial fun SyntaxArena.completeParams(&mut this,w: &SynRewrite,ps: &Buf<SyntaxParam>): Buf<SyntaxParam> {
+  var local = Buf<Bytes>()
+  var out = Buf<SyntaxParam>()
+  for (i in 0u64 until ps.len) {
+    var q = ps[i].share()
+    q.fallback = this.rewriteOpt(w,local,q.fallback)
+    local.push(q.name.share())
+    out.push(q)
+  }
+  out
+}
+partial fun SyntaxArena.completeFields(&mut this,w: &SynRewrite,fs: &Buf<SyntaxField>): Buf<SyntaxField> {
+  var local = Buf<Bytes>()
+  var out = Buf<SyntaxField>()
+  for (i in 0u64 until fs.len) {
+    var f = fs[i].share()
+    f.fallback = this.rewriteOpt(w,local,f.fallback)
+    local.push(f.name.share())
+    out.push(f)
+  }
+  out
+}
+partial fun SyntaxArena.rewriteClauses(&mut this,w: &SynRewrite,local: &Buf<Bytes>,cs: &Buf<PosExpr>): Buf<PosExpr> {
+  var out = Buf<PosExpr>()
+  for (i in 0u64 until cs.len) { out.push(PosExpr(cs[i].pos,this.rewriteE(w,local,cs[i].e))) }
+  out
+}
+partial fun SyntaxArena.completeMember(&mut this,w: &SynRewrite,d0: &SyntaxDecl): SyntaxDecl {
+  var d = d0.share()
+  val extra = d.extra.share()
+  if (extra is DeclExtra.Func) {
+    var f = extra.d.share()
+    var local = Buf<Bytes>()
+    for (i in 0u64 until f.params.len) { local.push(f.params[i].name.share()) }
+    f.params = this.completeParams(w,f.params)
+    f.decreaseBy = this.rewriteEs(w,local,f.decreaseBy)
+    val b = f.body.share()
+    if (b is SyntaxFunBody.Expr) { f.body = SyntaxFunBody.Expr(this.rewriteE(w,local,b.e)) }
+    if (b is SyntaxFunBody.Block) { f.body = SyntaxFunBody.Block(b.pos,this.rewriteSs(w,local,b.stmts)) }
+    return funcDecl(d.id,f)
+  }
+  d.fields = this.completeFields(w,d.fields)
+  var vs = Buf<SyntaxVariant>()
+  for (i in 0u64 until d.variants.len) {
+    val v = d.variants[i].share()
+    vs.push(SyntaxVariant(v.pos,v.name.share(),this.completeFields(w,v.fields),v.discr))
+  }
+  d.variants = vs
+  if (extra is DeclExtra.ValueClass) {
+    var local = Buf<Bytes>()
+    for (i in 0u64 until d.fields.len) { local.push(d.fields[i].name.share()) }
+    d.extra = DeclExtra.ValueClass(this.rewriteClauses(w,local,extra.clauses))
+  }
+  d
+}
+
+fun traitNamed(ts: &Buf<TraitInfo>,n: &Bytes): U64? {
+  for (i in 0u64 until ts.len) { if (coreEq(ts[i].name,n)) { return Some(i) } }
+  null
+}
+fun funOf(d: &SyntaxDecl): FunDecl? {
+  val x = d.extra.share()
+  if (x is DeclExtra.Func) { return Some(x.d.share()) }
+  null
+}
+fun traitMethods(ds: &Buf<SyntaxDecl>,names: &NameIndex,ts: &Buf<TraitInfo>,t: &TraitInfo): Buf<SynMethod> {
+  var out = Buf<SynMethod>()
+  for (i in 0u64 until t.supers.len + 1u64) {
+    val at: U64? = if (i == 0u64) traitNamed(ts,t.name) else traitNamed(ts,t.supers[i-1u64])
+    if (at != null) {
+      for (j in 0u64 until ts[at].methods.len) {
+        val m = ts[at].methods[j].name.share()
+        val k = names.find(coreEnclose(ts[at].name,b".",m))
+        if (k != 0u64) {
+          val ps = ds[k-1u64].params.share()
+          val member = ps.len != 0u64 && coreEq(ps[0].name,b"this")
+          out.push(SynMethod(m,ps.len,!member))
+        }
+      }
+    }
+  }
+  out
+}
+partial fun SyntaxArena.rewriteEnsures(&mut this,w: &SynRewrite,es: &Buf<SyntaxEnsures>,proofs: Bool): Buf<SyntaxEnsures> {
+  var out = Buf<SyntaxEnsures>()
+  for (i in 0u64 until es.len) {
+    val e = es[i].share()
+    val c = this.rewriteE(w,Buf<Bytes>(),e.claim)
+    out.push(SyntaxEnsures(e.pos,c,if (proofs) e.proof.share() else null,e.proofPos))
+  }
+  out
+}
+partial fun SyntaxArena.traitContract(&mut this,ds: &mut Buf<SyntaxDecl>,names: &NameIndex,h: &ProgramHooks,
+    t: &TraitInfo,m: &Bytes) {
+  val key = coreEnclose(t.name,b".",m)
+  val at = names.find(key)
+  if (at == 0u64) { return }
+  val tf = funOf(ds[at-1u64])
+  if (tf == null) { return }
+  if (tf.preconditions.len == 0u64 && tf.postconditions.len == 0u64) { return }
+  val own = traitMethods(ds,names,h.traits,t)
+  val none = Buf<Bytes>()
+  for (i in 0u64 until h.impls.len) {
+    val x = h.impls[i].share()
+    if (coreEq(x.traitName,t.name)) {
+      val k = names.find(coreCat(key,coreEnclose(b"<",x.headName,b">")))
+      val found: FunDecl? = if (k == 0u64) null else funOf(ds[k-1u64])
+      if (found != null) {
+        var f = found.share()
+        var vars = Buf<NamePair>()
+        for (j in 0u64 until tf.params.len) {
+          if (j < f.params.len) { vars.push(NamePair(tf.params[j].name.share(),f.params[j].name.share())) }
+        }
+        val w = SynRewrite(Bytes(),nameIndex(),vars,own.share(),x.head.share())
+        // A default body and a delegated method carry the trait's own clauses already.
+        var pre = Buf<PosExpr>()
+        for (j in 0u64 until f.preconditions.len) {
+          var copied = false
+          for (q in 0u64 until tf.preconditions.len) { copied = copied || f.preconditions[j].pos == tf.preconditions[q].pos }
+          if (!copied) { pre.push(f.preconditions[j].share()) }
+        }
+        var post = Buf<SyntaxEnsures>()
+        for (j in 0u64 until f.postconditions.len) {
+          var copied = false
+          for (q in 0u64 until tf.postconditions.len) { copied = copied || f.postconditions[j].pos == tf.postconditions[q].pos }
+          if (!copied) { post.push(f.postconditions[j].share()) }
+        }
+        pre.append(this.rewriteClauses(w,none,tf.preconditions))
+        post.append(this.rewriteEnsures(w,tf.postconditions,false))
+        f.preconditions = pre
+        f.postconditions = post
+        ds[k-1u64] = funcDecl(ds[k-1u64].id,f)
+      }
+    }
+  }
+  val w = SynRewrite(Bytes(),nameIndex(),Buf<NamePair>(),own,Bytes())
+  var f = tf.share()
+  f.preconditions = this.rewriteClauses(w,none,tf.preconditions)
+  f.postconditions = this.rewriteEnsures(w,tf.postconditions,true)
+  ds[at-1u64] = funcDecl(ds[at-1u64].id,f)
+}
+partial fun SyntaxArena.completeDecls(&mut this,prog: SyntaxProgram,h: &ProgramHooks): SyntaxProgram {
+  var ds = prog.decls.share()
+  var traits = nameIndex()
+  for (i in 0u64 until h.traits.len) { traits.add(h.traits[i].name.share()) }
+  var names = nameIndex()
+  for (i in 0u64 until ds.len) { names.add(ds[i].name.share()) }
+  for (i in 0u64 until ds.len) {
+    val p = instancePrefix(ds[i].name,traits)
+    if (p.len != 0u64) {
+      val w = SynRewrite(p,names.share(),Buf<NamePair>(),Buf<SynMethod>(),Bytes())
+      val d = this.completeMember(w,ds[i])
+      ds[i] = d
+    }
+  }
+  for (i in 0u64 until h.traits.len) {
+    val t = h.traits[i].share()
+    for (j in 0u64 until t.methods.len) { this.traitContract(ds,names,h,t,t.methods[j].name) }
+  }
+  SyntaxProgram(ds,prog.hiddenErrs.share(),prog.aliasSrc.share())
+}

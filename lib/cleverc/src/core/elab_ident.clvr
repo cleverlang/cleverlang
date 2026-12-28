@@ -8,6 +8,42 @@ partial fun ElabContext.expect(&this,p: Pos,exp: U64?,t: U64): Result<Bool,Bytes
   if (err != null) { return Err(err) }
   Ok(true)
 }
+// The bits of `m * 10^e` without computing `10^e` when the magnitude alone decides: every F64
+// is below `10^309`, and half its least positive value above `10^-324`.
+partial fun floatLitBits(w: Width,m: U128,e: I64): U128 {
+  if (m == 0u128) { return 0u128 }
+  var k = 0i64
+  var x = m
+  for (i in 0u64 until 128u64) {
+    if (x > 1u128) {
+      x = x >> 1u32
+      k = k + 1i64
+    }
+  }
+  // `2^k <= m < 2^(k+1)`, and `0.30102 < log10 2 < 0.30103`
+  if (e >= 400i64 || e + k * 30102i64 / 100000i64 >= 309i64) { return wireDecimal(floatFmt(w),1u128,309i64) }
+  if (e <= -1000i64 || e + (k + 1i64) * 30103i64 / 100000i64 + 1i64 <= -324i64) { return 0u128 }
+  wireDecimal(floatFmt(w),m,e)
+}
+// The integer literal `v` where a float type is expected: rounded like a float literal, but one
+// too large for the type is an error, not an infinity.
+partial fun ElabContext.intLitAsFloat(&mut this,p: Pos,t: U64,neg: Bool,v: U128): Result<U64,Bytes> {
+  val err = this.s.checkNoConsensus(p,b"a float literal")
+  if (err != null) { return Err(err) }
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Float) {
+    val bits = floatLitBits(ty.w,v,0i64)
+    if (bits == floatLitBits(ty.w,1u128,400i64)) {
+      val n = coreCat(if (neg) b"-" else b"",coreNum(v))
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"integer literal ",n,b" does not fit in "),this.a.types.render(t),b": it is larger than every finite value of the type")))
+    }
+    val plain = this.a.types.intern(Ty.Float(ty.w,false))
+    val l = this.a.addExpr(Expr.Lit(plain,if (neg) bits ^ floatFmt(ty.w).minBits() else bits))
+    if (ty.fast) { return Ok(this.a.addExpr(Expr.Prim(t,wireRelabel(ty.w),coreOne(l)))) }
+    return Ok(l)
+  }
+  Err(p.errorAt(b"internal: float literal type"))
+}
 partial fun ElabContext.elabFloatLit(&mut this,h: &ResolveHooks,p: Pos,m: U128,e: I64,bits: U64?,exp: U64?): Result<U64,Bytes> {
   var t = 0u64
   if (bits != null) {
@@ -30,7 +66,7 @@ partial fun ElabContext.elabFloatLit(&mut this,h: &ResolveHooks,p: Pos,m: U128,e
   val ty = this.a.types.ts[t].share()
   if (ty is Ty.Float) {
     val plain = this.a.types.intern(Ty.Float(ty.w,false))
-    val l = this.a.addExpr(Expr.Lit(plain,wireDecimal(floatFmt(ty.w),m,e)))
+    val l = this.a.addExpr(Expr.Lit(plain,floatLitBits(ty.w,m,e)))
     if (ty.fast) {
       return Ok(this.a.addExpr(Expr.Prim(t,wireRelabel(ty.w),coreOne(l))))
     }

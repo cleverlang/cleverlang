@@ -19,6 +19,45 @@ partial fun mpHeapEnv(p: &MpProgram): Buf<Bool> {
   for (i in 0u64 until p.ir.tys.len) { out.push(mpProp(ir, p.datas, i + 1, false, false)) }
   out
 }
+partial fun mvHoldsLocked(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, seen: &Buf<U64>): Bool {
+  for (i in 0u64 until seen.len) { if (seen[i] == id) { return false } }
+  var path = seen.share()
+  path.push(id)
+  val t = ir.ty(id)
+  if (t.kind == "record") {
+    if (mpStarts(t.name, "Locked\$")) { return true }
+    val j = mpDataIdx(ds, t.name)
+    return j != 0 && mvDefLocked(ir, ds, ds[j - 1], path)
+  }
+  if (t.kind == "adt") {
+    val d = mpEnum(ir, ds, t) ?: return false
+    return mvDefLocked(ir, ds, d, path)
+  }
+  if (t.kind == "buf" || t.kind == "tuple" || (t.kind == "array" && t.n != 0)) {
+    for (i in 0u64 until t.args.len) { if (mvHoldsLocked(ir, ds, t.args[i], path)) { return true } }
+  }
+  false
+}
+partial fun mvDefLocked(ir: &mut MpIR, ds: &Buf<MpData>, d: &MpData, seen: &Buf<U64>): Bool {
+  for (i in 0u64 until d.fields.len) { if (mvHoldsLocked(ir, ds, d.fields[i].ty, seen)) { return true } }
+  for (j in 0u64 until d.variants.len) {
+    val fs = d.variants[j].fields.share()
+    for (i in 0u64 until fs.len) { if (mvHoldsLocked(ir, ds, fs[i].ty, seen)) { return true } }
+  }
+  false
+}
+// What moves when it is read: heap values, and whatever holds a locked object.
+partial fun mvMoveEnv(p: &MpProgram, heap: &Buf<Bool>): Buf<Bool> {
+  var locked = false
+  for (i in 0u64 until p.datas.len) { if (mpStarts(p.datas[i].name, "Locked\$")) { locked = true; break } }
+  var out = heap.share()
+  if (!locked) { return out }
+  var ir = p.ir.share()
+  for (i in 1u64 until heap.len) {
+    if (!heap[i]) { out[i] = mvHoldsLocked(ir, p.datas, i, Buf<U64>()) }
+  }
+  out
+}
 partial fun mpPick(q: MpPos, p: MpPos): MpPos = if (q.line == 0) p else q
 partial fun mpPlace(f: &MpForm): Bool =
   f is MpForm.PVar || f is MpForm.PConst || f is MpForm.PIndex || f is MpForm.PField ||
