@@ -33,7 +33,27 @@ private theorem decode_rex (w r b : BitVec 1) (rest : List Byte) :
   have hw : bits (rex w r b) 3 1 = w := by revert w r b; decide
   have hr : bits (rex w r b) 2 1 = r := by revert w r b; decide
   have hb : bits (rex w r b) 0 1 = b := by revert w r b; decide
-  rw [decode, ite_eq_left h4, ite_eq_left h1, hw, hr, hb]
+  rw [decode.eq_def]
+  simp only [h4, h1, hw, hr, hb, ite_true]
+
+/-- A set REX.X is accepted only by `LEA`, which reads its index through it. -/
+private theorem decode_rexX (w r x b : BitVec 1) (rest : List Byte) :
+    decode (rexX w r x b :: 0x8d :: rest) = decodeLea w r x b rest := by
+  have cases_x : x = 0 ∨ x = 1 := by revert x; decide
+  have h4 : bits (rexX w r x b) 4 4 = 0b0100 := by revert w r x b; decide
+  have h1 : bits (rexX w r x b) 1 1 = x := by revert w r x b; decide
+  have hw : bits (rexX w r x b) 3 1 = w := by revert w r x b; decide
+  have hr : bits (rexX w r x b) 2 1 = r := by revert w r x b; decide
+  have hb : bits (rexX w r x b) 0 1 = b := by revert w r x b; decide
+  rw [decode.eq_def]
+  simp only [h4, h1, hw, hr, hb, ite_true]
+  rcases cases_x with rfl | rfl
+  · simp [decodeOpcode, reduceBits]
+  · simp
+
+private theorem sib_fields (scale : BitVec 2) (index base : BitVec 3) :
+    bits (sib scale index base) 6 2 = scale ∧ bits (sib scale index base) 3 3 = index ∧
+      bits (sib scale index base) 0 3 = base := by revert scale index base; decide
 
 private theorem modrm_mode (mode : BitVec 2) (reg rm : BitVec 3) :
     bits (modrm mode reg rm) 6 2 = mode := by revert mode reg rm; decide
@@ -73,6 +93,9 @@ private theorem decodeAlu_bits (op : Alu) : decodeAlu op.bits = some op := by
   cases op <;> decide
 private theorem decodeShift_bits (op : Shift) : decodeShift op.bits = some op := by
   cases op <;> decide
+private theorem decodeRot_bits (op : Rot) :
+    decodeShift op.bits = none ∧ decodeRot op.bits = some op := by
+  cases op <;> decide
 private theorem decodeCond_bits (c : Cond) : decodeCond c.bits = some c := by
   cases c <;> decide
 
@@ -86,6 +109,15 @@ theorem decode_encode (i : Instr) (rest : List Byte) :
   | mov size | test size | imul size | shiftCL _ size | shiftImm _ size =>
     simp only [encode, List.cons_append, List.nil_append, decode_rex]
     simp [decodeOpcode, reduceBits, decode_reg, hi_lo, size_bit, decodeShift_bits]
+  | rotCL op size | rotImm op size =>
+    simp only [encode, List.cons_append, List.nil_append, decode_rex]
+    simp [decodeOpcode, reduceBits, decode_reg, hi_lo, size_bit, decodeRot_bits]
+  | lea size dst ea =>
+    obtain ⟨base, index, scale, disp⟩ := ea
+    cases base <;>
+      simp only [encode, List.cons_append, decode_rexX, decodeLea, decodeEa, modrm_mode,
+        modrm_reg, modrm_rm, sib_fields] <;>
+      simp [read32_le32, hi_lo, size_bit]
   | movImm32 | movImm64 | push | pop =>
     simp only [encode, List.cons_append, List.nil_append, decode_rex]
     simp [decodeOpcode, head5, tail5, hi_lo, read32_le32, read64_le64]

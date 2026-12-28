@@ -263,6 +263,8 @@ def main():
             ("constant-branch", control, "constantBranch", o0, only(9)),
             ("jump-threading", control, "threaded", o0, only(8)),
             ("scalar-licm", control, "invariantLoop", only(0, "-O2"), only(16, "-O2")),
+            ("counted-loop", FIXTURES / "unbounded.clvr", "countedLoop",
+             only(0, "-O2"), only(16, "-O2")),
             ("sqlite-serial-length", serial, "stLen", o0, only(9)),
             ("sqlite-mask", serial, "maskN", o0, only(7)),
             ("sqlite-varint-length", varint, "varintLen", o0, only(8)),
@@ -288,6 +290,7 @@ def main():
         ]
         controls = [
             ("scalar-licm", control, "invariantLoop", "fun", only(16, "-O2")),
+            ("counted-loop", FIXTURES / "unbounded.clvr", "countedLoop", "fun", only(16, "-O2")),
             ("redis-ascii-lower", redis, "lower", "inline fun", only(8)),
         ]
         targets = [(*leaf, only(7), True) for leaf in leaves]

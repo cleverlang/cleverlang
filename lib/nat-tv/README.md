@@ -4,7 +4,8 @@ A standalone Lean 4.34 translation validator for scalar NatIR SSA and machine-co
 from ARM64 Mach-O and x86-64 ELF64. The NatIR theorem compares final return values,
 faults, and byte memory for all inputs, allowing different numbers of internal CFG steps.
 Three kernels have end-to-end proofs from the same unoptimized NatIR to both architectures.
-Two additional kernels exercise ARM64 branching and looping.
+Three additional kernels exercise ARM64 branching and looping, one of them with a trip count that is
+an argument. For all six, the theorems reach executable fetch-decode-execute machines.
 
 ```lean
 theorem validate_sound {pre post : Function}
@@ -21,7 +22,7 @@ lake build
 
 The build uses Lean's bundled libraries and the checked-in captures. The audit additionally
 uses ripgrep. Run `python3 scripts/capture.py` with the sibling compiler and app checkouts to
-reproduce 17 NatIR pairs and eight raw machine-code slices. The capture reads Mach-O
+reproduce 18 NatIR pairs and nine raw machine-code slices. The capture reads Mach-O
 `__TEXT,__text` and ELF64 `.text` directly. Add `--include-disassembly` to also reproduce
 the historical LLVM instruction listings.
 
@@ -43,7 +44,7 @@ the historical LLVM instruction listings.
   modeled as undefined-arithmetic faults.
 
 Replay accepts memory-free paths and proves termination when it succeeds. LICM across
-symbolically unbounded loops, alias-based rewrites, and CFG changes involving ordered
+symbolically unbounded loops between two NatIR functions, alias-based rewrites, and CFG changes involving ordered
 memory effects are outside replay's coverage. The language model treats global and slot
 base addresses and initial bytes as shared inputs. Calls, syscalls, pre-SSA variables,
 floating point, SIMD, global initialization, and stack layout are outside the model.
@@ -95,17 +96,62 @@ fetches from that memory, decodes, and executes. For every modeled instruction a
   comparisons.
 
 ARM64 covers shifted-register and immediate `ADD`/`SUB` with optional flags, `AND`/`ORR`/`EOR`/
-`ANDS`, variable and immediate shifts, `MADD`, wide moves, unsigned-offset `LDR`/`STR` of 1 to 8
+`ANDS`, logical immediates, `EXTR`, variable and immediate shifts, `MADD`, wide moves, unsigned-offset `LDR`/`STR` of 1 to 8
 bytes, `B`, `BL`, `B.cond`, `CBZ`/`CBNZ`, and `RET`. x86-64 covers 32- and 64-bit `MOV`,
-`ADD`/`OR`/`AND`/`SUB`/`XOR`/`CMP`, `TEST`, two-operand `IMUL`, `SHL`/`SHR`/`SAR`, base plus
+`ADD`/`OR`/`AND`/`SUB`/`XOR`/`CMP`, `TEST`, two-operand `IMUL`, `SHL`/`SHR`/`SAR`, `ROL`/`ROR`, `LEA`, base plus
 displacement loads and stores, `PUSH`/`POP`, `Jcc`, `JMP`, `CALL`, and `RET`.
 `NatIR/MachineConformance.lean` checks both decoders against Clang-assembled code.
 
-`Arm64.Machine.prepend_sound` connects machine execution to the lowering used by the ARM64 byte
-validator for shifted `ADD`/`SUB`, logical, variable-shift, and wide-move instructions. The byte
-validators above keep their own decoders. Their agreement with `Machine.decode`, and the
-corresponding connection for the x86-64 validator, are not proven. Alignment faults, page
-permissions, PF, and AF are not modeled. OF after a nonzero x86-64 shift is treated as undefined.
+### From the validators to the machines
+
+```lean
+theorem Arm64.Machine.control_machine_sound
+    (checked : machineCheck f.signature bytes = true) (equiv : ControlTranslationEquiv f bytes) :
+    MachineRefines f bytes
+theorem X64.Machine.natir_pre_to_x64_machine_sound (optimized : validate pre post = true)
+    (accepted : validateX64Bytes post bytes = true) (checked : machineCheck bytes = true) :
+    MachineRefines pre bytes
+```
+
+`MachineRefines` runs `Machine.step` on a memory that contains the bytes. `Entry` fixes the
+arguments, the return address, and where the code is. Other registers, flags, and memory are
+arbitrary.
+
+- ARM64: a terminating source run is a machine run that returns the same values to X30. If the
+  source diverges, the machine keeps stepping without a fault. X18 to X30, SP, and memory are
+  unchanged throughout.
+- x86-64: the machine returns to the address at the entry RSP with the source's results. RSP is
+  popped, the callee-saved registers have their entry values, and memory outside the 4 KiB below the
+  entry RSP is unchanged. The code must not overlap that frame.
+
+`lowered_sound` proves, for every state, that a machine step matches the validator's step for the
+same instruction. On ARM64 this covers the data instructions, `CMP`, `B`, `B.cond` on the ten
+unsigned, signed, and equality conditions, `CBZ`/`CBNZ`, and `RET`. On x86-64 it covers `MOV`, ALU,
+shift, rotate, `LEA`, `PUSH`/`POP`, stack loads and stores, and `RET`.
+
+The validators keep their own decoders. `machineCheck` compares them with `Machine.decode` on every
+instruction of a slice, by kernel evaluation, so a decoder error in a validator cannot make these
+theorems false. That is agreement per slice. Agreement on all words or byte strings is not proven.
+
+### Loops by cutpoints
+
+`Cutpoint.cutpoint_sound` proves that if every path between cutpoints is matched on both sides,
+the two programs have the same terminal observations, for any number of iterations and without
+assuming termination. `validateCutpoints` checks its premise for a NatIR function and an ARM64
+slice, given a list of program-point pairs with register invariants. The list is written by hand and
+is not trusted. Each path is executed once from symbolic registers, and no loop is unrolled.
+
+It proves `invariantLoop`, and `countedLoop`, whose trip count is its third argument, from the
+unoptimized source to the bytes. The compiler hoisted the loop's mask, and the invariant says that
+X1 holds it. The checker is memory-free and has no x86-64 version. It compares normalized
+expressions, so a loop that needs more arithmetic reasoning is rejected.
+
+### Limits
+
+Alignment faults, page permissions, PF, and AF are not modeled. OF after a nonzero x86-64 shift or
+rotate is treated as undefined. The step semantics are written by hand from the
+vendor manuals and are trusted to describe the processors. The decoders are compared with assembler
+output, but execution is not tested against hardware.
 
 The compiler map and container parser establish the provenance of each slice. Proofs
 start from the exact bytes and use the Lean decoders. The x86-64 validator covers
