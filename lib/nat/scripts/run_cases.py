@@ -6,14 +6,18 @@ for byte with the expected block (trap reasons included).
   PASS   every call identical
   FAIL   compiled, some call differs
   CFAIL  not compiled (unsupported feature or compiler error)
+Use --frontend clever for the full language through the reference compiler's NatIR
+call harness. --via-ir then writes the module and runs compile-ir --verify explicitly.
 Usage: run_cases.py [--target a64|x64] [--cases DIR] [--jobs N] [--out RECEIPT]"""
 import os, sys, subprocess, concurrent.futures as cf, argparse, shlex, tempfile, shutil
 
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser()
-ap.add_argument('--cases', default='/Users/betterclever/projects/cleverlang/tests/cases')
+ap.add_argument('--cases', default=os.path.abspath(os.path.join(here, '../../tests/cases')))
+ap.add_argument('--frontend', choices=('standalone', 'clever'), default='standalone')
+ap.add_argument('--regalloc', choices=('auto', 'linear', 'graph'), default='auto')
 ap.add_argument('--jobs', type=int, default=12)
-ap.add_argument('--target', default='a64')
+ap.add_argument('--target', choices=('a64', 'x64'), default='a64')
 ap.add_argument('--out', default=None)
 ap.add_argument('--via-ir', action='store_true', help='emit-ir --harness, then compile-ir (the NatIR round trip)')
 ap.add_argument('only', nargs='*')
@@ -34,6 +38,15 @@ def parse_expect(path):
         while out and out[-1] == '': out.pop()
         res.append((c, '\n'.join(out)))
     return res
+
+names = sorted(f[:-7] for f in os.listdir(args.cases) if f.endswith('.expect') and not f.endswith('.native.expect')
+               and not f.startswith('err_') and os.path.exists(os.path.join(args.cases, f[:-7] + '.clvr')))
+if args.only: names = [n for n in names if n in args.only]
+if args.regalloc != 'auto' and not (args.frontend == 'clever' and args.via_ir):
+    ap.error('--regalloc requires --frontend clever --via-ir')
+if args.frontend == 'clever':
+    from reference_cases import run_reference
+    sys.exit(run_reference(args, names))
 
 work = tempfile.mkdtemp(prefix='natcases-')
 
@@ -90,9 +103,6 @@ def run_case(name):
             return name, 'FAIL', '%s: got %r want %r' % (call[:60], got[:80], want[:80]), len(calls)
     return name, 'PASS', '', len(calls)
 
-names = sorted(f[:-7] for f in os.listdir(args.cases) if f.endswith('.expect') and not f.endswith('.native.expect')
-               and not f.startswith('err_') and os.path.exists(os.path.join(args.cases, f[:-7] + '.clvr')))
-if args.only: names = [n for n in names if n in args.only]
 results = []
 with cf.ThreadPoolExecutor(args.jobs) as ex:
     for res in ex.map(run_case, names):

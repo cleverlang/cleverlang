@@ -14,7 +14,7 @@ package nat
 partial fun main(io: Io): U8 {
   val argc = io.args.len()
   if (argc < 2u64) {
-    io.err.println(b"usage: clever-nat (build|ir|emit-ir) FILE.clvr | compile-ir FILE.natir  [-o OUT] [--harness] [--target darwin-arm64|linux-arm64|linux-x86_64] [-O0|-O2] [--stats] --rt RT")
+    io.err.println(b"usage: clever-nat (build|ir|emit-ir) FILE.clvr | compile-ir FILE.natir  [-o OUT] [--harness] [--target darwin-arm64|linux-arm64|linux-x86_64] [-O0..-O3] [--regalloc=auto|linear|graph] [--no-icf] [--rt-cache DIR|--no-rt-cache] [--stats] --rt RT")
     return 2u8
   }
   val cmd = io.args.bytes(0u64)
@@ -33,7 +33,9 @@ partial fun main(io: Io): U8 {
   var passMask = 0xFFFFFFFFu64
   var vectest = false
   var longBr = false
-  var forceLs = false
+  var ra = RA_AUTO
+  var noIcf = false
+  var cacheDir = Bytes()
   var verifyIr = false
   var lsv = 0u64
   var vecstop = 0u64
@@ -81,8 +83,23 @@ partial fun main(io: Io): U8 {
       for (q in 0u64 until sv.len) { pv = pv * 10u64 + (sv[q] - 48u8).toU64() }
       lsv = pv
       i = i + 2u64
-    } else if (bytesEq(a, b"--linear-scan")) {
-      forceLs = true
+    } else if (bytesEq(a, b"--rt-cache") && i + 1u64 < argc) {
+      cacheDir = io.args.bytes(i + 1u64)
+      i = i + 2u64
+    } else if (bytesEq(a, b"--no-rt-cache")) {
+      cacheDir = Bytes()
+      i = i + 1u64
+    } else if (bytesEq(a, b"--no-icf") || bytesEq(a, b"--icf")) {
+      noIcf = bytesEq(a, b"--no-icf")
+      i = i + 1u64
+    } else if (bytesEq(a, b"--linear-scan") || bytesEq(a, b"--regalloc=linear")) {
+      ra = RA_LINEAR
+      i = i + 1u64
+    } else if (bytesEq(a, b"--regalloc=graph")) {
+      ra = RA_GRAPH
+      i = i + 1u64
+    } else if (bytesEq(a, b"--regalloc=auto")) {
+      ra = RA_AUTO
       i = i + 1u64
     } else if (bytesEq(a, b"--verify")) {
       verifyIr = true
@@ -111,6 +128,12 @@ partial fun main(io: Io): U8 {
     } else if (bytesEq(a, b"-O2")) {
       opt = 2u64
       i = i + 1u64
+    } else if (bytesEq(a, b"-O3")) {
+      opt = 3u64
+      i = i + 1u64
+    } else if (a.len > 0u64 && a[0] == 45u8) {
+      io.err.println(b"clever-nat: unknown or incomplete option")
+      return 2u8
     } else {
       path = a
       i = i + 1u64
@@ -138,22 +161,39 @@ partial fun main(io: Io): U8 {
   }
   var errs = Buf<U8>()
   var pt = Buf<U64>.zeros(PT_COUNT)
-  if (bytesEq(cmd, b"precompile-rt") || bytesEq(cmd, b"link-cached")) {
-    val (cOut, cErr, _, cFs, cClock, _, _, _) = io
-    return cachedCommand(cOut, cErr, cFs, cClock, cmd, user, rtSrc, cachedp, outp, target, opt, showTime)
-  }
-  val tParse = io.clock.now()
+  val start = io.clock.now()
   var m = natNewModule(target, opt)
   m.regs[R_PASSMASK] = passMask
   m.regs[R_LONGBR] = if (longBr) 1u64 else 0u64
-  m.regs[R_FORCELS] = if (forceLs) 1u64 else 0u64
+  m.regs[R_FORCELS] = ra
+  m.regs[R_NOICF] = if (noIcf) 1u64 else 0u64
   m.regs[R_LSVREGS] = lsv
   m.regs[R_VERIFY] = if (verifyIr) 1u64 else 0u64
+  if (bytesEq(cmd, b"precompile-rt") || bytesEq(cmd, b"link-cached")) {
+    val (cOut, cErr, _, cFs, cClock, _, _, _) = io
+    return cachedCommand(cOut, cErr, cFs, cClock, cmd, user, rtSrc, cachedp, outp, m, showTime)
+  }
+  var view = NcView(Buf<U64>(), Buf<U64>(), Buf<U64>())
+  var imp = Buf<U32>()
+  var blob = Bytes()
+  var hit = false
+  if (cacheDir.len != 0u64 && (bytesEq(cmd, b"build") || bytesEq(cmd, b"compile-ir"))) {
+    blob = memoRuntime(io.fs, start, cacheDir, rtSrc, m.regs, view, hit)
+  }
+  val tParse = tick(io.clock, pt, PT_CACHE, start)
+  if (blob.len > 0u64) {
+    ncDeclareImports(m, blob, view, imp)
+    m.regs[R_IMPORTS] = imp.len
+  }
   var fe = newFe()
   var lx = newLx()
   if (bytesEq(cmd, b"compile-ir")) {
-    // NatIR text: the runtime is lowered first, then the text is linked against it
-    if (!linkNatIR(m, user, rtSrc, target, errs)) {
+    if (blob.len > 0u64) {
+      if (!ncParseApp(m, user, imp.len, errs) || !synthStart(m, errs)) {
+        io.err.write(errs)
+        return 1u8
+      }
+    } else if (!linkNatIR(m, user, rtSrc, target, errs)) {
       io.err.write(errs)
       return 1u8
     }
@@ -208,9 +248,17 @@ partial fun main(io: Io): U8 {
     io.out.write(dump)
   }
   val tImg = io.clock.now()
+  if (blob.len > 0u64 && !ncMerge(m, o, blob, view, imp, errs)) {
+    io.err.write(errs)
+    return 1u8
+  }
   val img = natImage(m, o, target)
   if (img.len == 0u64) {
     io.err.println(b"clever-nat: image layout failed")
+    return 1u8
+  }
+  if (blob.len > 0u64 && !ncVerifyImage(m, o, img, target, errs)) {
+    io.err.write(errs)
     return 1u8
   }
   if (showStats) {
@@ -247,6 +295,9 @@ partial fun main(io: Io): U8 {
     appendU64(st, m.regs[R_FORWARDED])
     st.append(b", min/max chains reassociated ")
     appendU64(st, m.regs[R_REASSOC])
+    st.append(b", folded functions ")
+    appendU64(st, m.regs[R_FOLDED])
+    st.append(if (hit) b", runtime cache hit" else if (blob.len > 0u64) b", runtime cache miss" else b", runtime uncached")
     io.out.println(st)
   }
   if (showMap) {
@@ -270,9 +321,8 @@ partial fun main(io: Io): U8 {
   if (showTime) {
     // milliseconds per pass, with three decimals
     var tm = Buf<U8>()
-    var total = 0u64
+    val total = io.clock.now() - start
     for (k in 0u64 until PT_COUNT) {
-      total = total + pt[k]
       passName(tm, k)
       tm.append(b" ")
       appendMs(tm, pt[k])
@@ -303,18 +353,19 @@ partial fun passName(b: &mut Buf<U8>, k: U64) {
     else if (k == PT_LICM) b"licm" else if (k == PT_BCE) b"bce" else if (k == PT_INLINE) b"inline" else if (k == PT_SROA) b"sroa"
     else if (k == PT_UNROLL) b"unroll" else if (k == PT_VEC) b"loop vectorizer" else if (k == PT_SLP) b"slp vectorizer"
     else if (k == PT_ROTATE) b"loop rotation" else if (k == PT_ISEL) b"isel (+ cfg, loops)" else if (k == PT_REGALLOC) b"register allocation"
-    else if (k == PT_EMIT) b"emit" else b"image + write")
+    else if (k == PT_EMIT) b"emit" else if (k == PT_ICF) b"icf" else if (k == PT_CACHE) b"runtime cache" else b"image + write")
 }
 
 // precompile-rt / link-cached (src/obj_cache.clvr); --time prints the in-process milliseconds of
 // the compile or link (the file reads and the write excluded) and of each pass
-partial fun cachedCommand(out: &mut Out, err: &mut Out, fs: &mut Fs, clock: &mut Clock, cmd: &Bytes, user: &Bytes, rtSrc: &Bytes, cachedp: &Bytes, outp: &Bytes, target: U64, opt: U64, showTime: Bool): U8 {
+partial fun cachedCommand(out: &mut Out, err: &mut Out, fs: &mut Fs, clock: &mut Clock, cmd: &Bytes, user: &Bytes, rtSrc: &Bytes, cachedp: &Bytes, outp: &Bytes, m: &mut M, showTime: Bool): U8 {
+  val target = m.regs[R_TARGET]
   var pt = Buf<U64>.zeros(PT_COUNT)
   var img = Bytes()
   var total = 0u64
   if (bytesEq(cmd, b"precompile-rt")) {
     val t0 = clock.now()
-    val r = natPrecompileWith(user, target.truncU32(), opt, rtSrc, clock, pt)
+    val r = ncPrecompile(m, user, rtSrc, clock, pt)
     total = clock.now() - t0
     when (r) {
       is Ok -> { img = r.value.share() }
@@ -331,7 +382,6 @@ partial fun cachedCommand(out: &mut Out, err: &mut Out, fs: &mut Fs, clock: &mut
       return 2u8
     }
     val t0 = clock.now()
-    var m = natNewModule(target, opt)
     var o = newObj()
     val r = natLinkWith(m, o, user, blob, target.truncU32(), ncAbiHash(rtSrc, target), clock, pt)
     total = clock.now() - t0

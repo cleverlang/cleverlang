@@ -103,26 +103,8 @@ partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   val ng = alignUp(g.len, 2u64)
   val saveG = ng * 8u64
   val saveF = fl.len * 16u64
-  // right-sized spill slots: 16B for vector/float spills (first, 16B-aligned), 8B for scalar GPR spills
-  val nsp = mf.regs[MR_NSPILL]
-  var spVec = Buf<U8>.zeros(nsp)
-  if (nsp > 0u64) {
-    for (ii in 0u64 until mf.mOp.len) {
-      if (mf.mAux[ii] == 0xFFFFu64 && (mf.mOp[ii] == A_LDR || mf.mOp[ii] == A_STR) && mf.mImm[ii] < nsp) {
-        val r = if (mf.mOp[ii] == A_LDR) mf.mD[ii] else mf.mA[ii]
-        if (r != NONE && mf.vClass[r.toU64()] == 1u8) { spVec[mf.mImm[ii]] = 1u8 }
-      }
-    }
-  }
-  var spRel = Buf<U64>.zeros(nsp)
-  var spCur = 0u64
-  for (s in 0u64 until nsp) {
-    if (spVec[s] == 1u8) { spRel[s] = spCur; spCur = spCur + 16u64 }
-  }
-  for (s in 0u64 until nsp) {
-    if (spVec[s] == 0u8) { spRel[s] = spCur; spCur = spCur + 8u64 }
-  }
-  val spill = alignUp(spCur, 16u64)
+  var spRel = Buf<U64>.zeros(mf.spillClass.len)
+  val spill = mf.layoutSpills(spRel)
   val out = alignUp(mf.regs[MR_OUTARGS], 16u64)
   // from sp: [outgoing stack arguments][saves G][saves F][spills][slots]
   fr.v.clear()
@@ -152,7 +134,7 @@ partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
       fr.v[FR_HAS] = 2u64
     }
   }
-  for (s in 0u64 until nsp) { fr.v.push(fr.v[FR_SPILL] + spRel[s]) }
+  for (s in 0u64 until spRel.len) { fr.v.push(fr.v[FR_SPILL] + spRel[s]) }
 }
 
 // sp adjust by n bytes (sub when down)
@@ -369,6 +351,19 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
           realCnt[b + 1u64] = 0u64
         }
       }
+    }
+  }
+  // Redirecting a branch can strand a forwarding jump after a terminator.
+  // It then has neither a branch predecessor nor a fallthrough predecessor.
+  // Keep fallthrough live across empty labels that are themselves targets.
+  var falls = true
+  for (b in 0u64 until nmb) {
+    if (refCnt[b] > 0u64) { falls = true }
+    if (realCnt[b] != 0u64) {
+      val last = lastReal[b]
+      val op = mf.mOp[last]
+      if (!falls && realCnt[b] == 1u64 && op == A_B) { mf.mOp[last] = 0u8 }
+      falls = op != A_B && op != A_RET && op != A_TAIL && op != A_TRAPCALL
     }
   }
   // shrink-wrap callee-saved FP/vector registers (`q8..q15`) into a cold single-entry dominated region

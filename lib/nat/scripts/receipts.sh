@@ -6,7 +6,7 @@
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$PATH:$HOME/.elan/toolchains/leanprover--lean4---v4.34.0/bin"
-CLEVER=/Users/betterclever/projects/cleverlang/.lake/build/bin/clever
+CLEVER=${CLEVER:-/Users/betterclever/projects/cleverlang/.lake/build/bin/clever}
 mkdir -p out/rc out/rc/x64 receipts
 R=receipts/kernels_parity.txt; : > $R
 for k in vec bytes field chacha sha256 control matmul; do

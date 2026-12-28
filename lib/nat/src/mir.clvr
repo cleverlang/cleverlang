@@ -15,7 +15,7 @@ import isa.*
 // coloring, biased toward copy partners; actual spills get stack slots and are rewritten into
 // short live ranges (load before use, store after def, or rematerialized constants), then the
 // whole process repeats. Functions with more than LS_VREGS virtual registers use the linear scan
-// of regalloc.clvr instead (O(N log N) time, memory proportional to the live sets).
+// of regalloc_fast.clvr instead (O(N log N) time, memory proportional to the live sets).
 // =============================================================================================
 
 const SH_DEF: U8 = 1u8     // def mD; uses mA, mB, mC
@@ -63,11 +63,12 @@ data Mf(
   val tSysDef: Buf<U32>,
   val usedPhys: Buf<U8>,
   val slotOff: Buf<U64>,    // frame offset of each IR stack slot of the function
-  val slotIr: Buf<U32>
+  val slotIr: Buf<U32>,
+  val spillClass: Buf<U8>
 )
 
 // registers of Mf
-const MR_NSPILL: U64 = 0u64       // spill slots allocated (16 bytes each)
+const MR_NSPILL: U64 = 0u64       // spill slots allocated (8 or 16 bytes)
 const MR_HASCALL: U64 = 1u64
 const MR_ROUNDS: U64 = 2u64
 const MR_SPILLED: U64 = 3u64
@@ -82,9 +83,9 @@ const MR_FMOVOP: U64 = 11u64
 const MR_FORCEFRAME: U64 = 12u64  // needs a frame pointer (parameters passed on the stack)
 const MR_OUTARGS: U64 = 13u64     // bytes of the outgoing argument area at the bottom of the frame
 // 14: x86-64 carry chains fused (isel_x64), 15: instruction selection failure code
-const MR_LINEAR: U64 = 17u64      // allocated by the linear scan (regalloc.clvr)
+const MR_LINEAR: U64 = 17u64      // allocated by the linear scan (regalloc_fast.clvr)
 const MR_MAXV: U64 = 18u64        // virtual registers before allocation
-const MR_FORCELS: U64 = 19u64     // use the linear scan whatever the size (--linear-scan)
+const MR_FORCELS: U64 = 19u64     // RA_AUTO, RA_LINEAR or RA_GRAPH
 const MR_LSVREGS: U64 = 20u64     // --ls-vregs N (0: LS_VREGS)
 const MR_COUNT: U64 = 21u64
 
@@ -94,7 +95,7 @@ partial fun newMf(): Mf {
   var mf = Mf(regs, Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U64>(), Buf<U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
-    Buf<U32>(), Buf<U8>(), Buf<U64>(), Buf<U32>())
+    Buf<U32>(), Buf<U8>(), Buf<U64>(), Buf<U32>(), Buf<U8>())
   for (r in 0u64 until 64u64) {
     mf.vClass.push(if (r < 32u64) 0u8 else 1u8)
     mf.vNoSpill.push(1u8)
@@ -705,7 +706,9 @@ partial fun Mf.rewriteSpills(&mut this, spilled: &Buf<U32>, alias: &Buf<U32>) {
   for (k in 0u64 until spilled.len) {
     val sr = spilled[k].toU64()
     if (this.vRemat[sr] == 1u8) { repSlot[sr] = 0xFFFFFFFEu32 } else {
-      val slot = this.regs[MR_NSPILL]; this.regs[MR_NSPILL] = slot + 1u64; repSlot[sr] = slot.truncU32()
+      repSlot[sr] = this.spillClass.len.truncU32()
+      this.spillClass.push(this.vClass[sr])
+      this.regs[MR_NSPILL] = this.spillClass.len
     }
   }
   // every register coalesced into a spilled representative spills with it
@@ -948,18 +951,7 @@ partial fun Mf.sanitizeRemat(&mut this) {
   }
 }
 
-// allocate registers: graph coloring (color, spill and retry) for functions of up to LS_VREGS
-// virtual registers, the linear scan of regalloc.clvr above that; then replace every register
-// by its color
-partial fun Mf.allocate(&mut this): Bool {
-  this.sanitizeRemat()
-  val nvr = this.vClass.len - RG_FIRSTV.toU64()
-  if (nvr > this.regs[MR_MAXV]) { this.regs[MR_MAXV] = nvr }
-  val lim = if (this.regs[MR_LSVREGS] != 0u64) this.regs[MR_LSVREGS] else LS_VREGS
-  if (nvr > lim || this.regs[MR_FORCELS] == 1u64) {
-    this.regs[MR_LINEAR] = 1u64
-    return this.allocateLinear()
-  }
+partial fun Mf.allocateGraph(&mut this): Bool {
   var rounds = 0u64
   while (rounds < 12u64) {
     rounds = rounds + 1u64

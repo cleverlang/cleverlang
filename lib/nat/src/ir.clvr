@@ -182,13 +182,16 @@ const R_BCE: U64 = 12u64
 const R_AVX2: U64 = 13u64
 const R_PASSMASK: U64 = 14u64   // optimizer passes enabled (bits; debugging)
 const R_LONGBR: U64 = 15u64     // force long conditional branches (testing branch relaxation)
-const R_FORCELS: U64 = 16u64    // allocate every function with the linear scan (testing)
+const R_FORCELS: U64 = 16u64    // RA_AUTO, RA_LINEAR or RA_GRAPH
 const R_LSVREGS: U64 = 17u64    // linear scan above this many virtual registers (0: LS_VREGS)
 const R_VERIFY: U64 = 18u64     // verify SSA IR invariants after each pass (--verify)
 const R_POOLED: U64 = 19u64
 const R_FORWARDED: U64 = 20u64
 const R_REASSOC: U64 = 21u64
-const R_COUNT: U64 = 24u64
+const R_NOICF: U64 = 22u64
+const R_FOLDED: U64 = 23u64
+const R_IMPORTS: U64 = 24u64
+const R_COUNT: U64 = 25u64
 
 data M(
   val regs: Buf<U64>,
@@ -210,7 +213,7 @@ data M(
   val bLoopHint: Buf<U32>,
   val fName: Buf<U32>,
   val fRet: Buf<U8>,
-  val fRet2: Buf<U8>,
+  val fMoreResults: Buf<U32>,  // list of declared result types after the first
   val fNPar: Buf<U32>,
   val fPar: Buf<U32>,
   val fEntry: Buf<U32>,
@@ -266,7 +269,10 @@ data M(
   val fExt: Buf<U32>,
   // `@load_bound`: an exclusive unsigned upper bound of an integer load's value, packed with the
   // load's type (bound | type << 56) so a load retyped in place drops it; 0: unknown
-  val iBound: Buf<U64>
+  val iBound: Buf<U64>,
+  val fn_flags: Buf<U64>,
+  val fAlias: Buf<U32>,
+  val varLocal: Buf<U32>  // reused mem2reg scratch, zero outside a promotion
 )
 
 partial fun newM(): M {
@@ -274,11 +280,11 @@ partial fun newM(): M {
   for (i in 0u64 until R_COUNT) { regs.push(0u64) }
   var m = M(regs, Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U32>(),
     Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
-    Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
+    Buf<U32>(), Buf<U32>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U8>(),
     Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes(), Buf<U64>(),
     Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U32>(), Buf<U32>(),
     Buf<U32>.zeros(1024u64), Buf<U32>(), Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
-    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>())
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>())
   m.lst.push(0u32)   // list 0 is the empty list
   m
 }
@@ -391,7 +397,7 @@ partial fun M.newFn(&mut this, name: &Bytes, ret: U8, pars: &Buf<U32>): U32 {
   this.fName.push(s)
   if (this.symFn[s.toU64()] == NONE) { this.symFn[s.toU64()] = f }
   this.fRet.push(ret)
-  this.fRet2.push(T_VOID)
+  this.fMoreResults.push(0u32)
   this.fNPar.push(pars.len.truncU32())
   val pl = this.newList(pars)
   this.fPar.push(pl)
@@ -409,6 +415,8 @@ partial fun M.newFn(&mut this, name: &Bytes, ret: U8, pars: &Buf<U32>): U32 {
   this.fParRO.push(0u64)
   this.fParNA.push(0u64)
   this.fExt.push(0u32)
+  this.fn_flags.push(0u64)
+  this.fAlias.push(f)
   f
 }
 

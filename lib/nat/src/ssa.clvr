@@ -334,10 +334,11 @@ partial fun M.mem2reg(&mut this, f: U32) {
   var dfCnt = Buf<U32>()
   var dfs = Buf<U32>()
   this.frontiers(f, c, dfStart, dfCnt, dfs)
-  // the variables of f (local numbers 0.. in vl[var] - 1) and their defining blocks
+  // the variables of f (local numbers 0.. in this.varLocal[var] - 1) and their defining blocks
   val bs = this.blocksOf(f)
   var vars = Buf<U32>()
-  var vl = Buf<U32>.zeros(this.vTy.len)
+  // Grow once for the module, reset only the entries touched by this function.
+  while (this.varLocal.len < this.vTy.len) { this.varLocal.push(0u32) }
   var defV = Buf<U32>()   // pairs (local var, block) as two lists
   var defBl = Buf<U32>()
   for (k in 0u64 until bs.len) {
@@ -346,12 +347,12 @@ partial fun M.mem2reg(&mut this, f: U32) {
       val op = this.iOp[i.toU64()]
       if (op == O_VSET || op == O_VGET) {
         val v = this.iImm[i.toU64()]
-        if (vl[v] == 0u32) {
+        if (this.varLocal[v] == 0u32) {
           vars.push(v.truncU32())
-          vl[v] = vars.len.truncU32()
+          this.varLocal[v] = vars.len.truncU32()
         }
         if (op == O_VSET) {
-          defV.push(vl[v] - 1u32)
+          defV.push(this.varLocal[v] - 1u32)
           defBl.push(bs[k])
         }
       }
@@ -444,12 +445,12 @@ partial fun M.mem2reg(&mut this, f: U32) {
         val nx = this.iNext[ii]
         val op = this.iOp[ii]
         if (op == O_PHI && this.li(ii) < phiMark.len && phiMark[this.li(ii)] == 1u8) {
-          val v = (vl[this.iImm[ii]] - 1u32).toU64()
+          val v = (this.varLocal[this.iImm[ii]] - 1u32).toU64()
           undoV.push(v.truncU32())
           undoP.push(cur[v])
           cur[v] = i
         } else if (op == O_VGET) {
-          val v = (vl[this.iImm[ii]] - 1u32).toU64()
+          val v = (this.varLocal[this.iImm[ii]] - 1u32).toU64()
           var d = cur[v]
           if (d == NONE) {
             // read before any write: zero (frontend never does this for user code)
@@ -460,7 +461,7 @@ partial fun M.mem2reg(&mut this, f: U32) {
           repl[this.li(ii)] = d
           this.remove(i)
         } else if (op == O_VSET) {
-          val v = (vl[this.iImm[ii]] - 1u32).toU64()
+          val v = (this.varLocal[this.iImm[ii]] - 1u32).toU64()
           undoV.push(v.truncU32())
           undoP.push(cur[v])
           var x = this.iA[ii]
@@ -486,7 +487,7 @@ partial fun M.mem2reg(&mut this, f: U32) {
         var j = this.bFirst[ss[k].toU64()]
         while (j != NONE && this.iOp[j.toU64()] == O_PHI) {
           if (this.li(j.toU64()) < phiMark.len && phiMark[this.li(j.toU64())] == 1u8) {
-            val v = (vl[this.iImm[j.toU64()]] - 1u32).toU64()
+            val v = (this.varLocal[this.iImm[j.toU64()]] - 1u32).toU64()
             val l = this.iX[j.toU64()]
             var d = cur[v]
             if (d == NONE) {
@@ -512,6 +513,7 @@ partial fun M.mem2reg(&mut this, f: U32) {
       }
     }
   }
+  for (k in 0u64 until vars.len) { this.varLocal[vars[k].toU64()] = 0u32 }
   // phis created for variables: imm back to 0
   for (k in 0u64 until phiVar.len / 2u64) { this.iImm[phiVar[2u64 * k].toU64()] = 0u64 }
   // operands still naming removed variable reads (phis that existed before, visited before the
