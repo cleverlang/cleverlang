@@ -770,7 +770,7 @@ def wordVars : {t : Kernel.Ty} → Kernel.Tm t → Nat
   | _, .var i _ => i + 1
   | _, .lit .. | _, .blit _ => 0
   | _, .bin _ a b | _, .cmp _ a b | _, .band a b | _, .bor a b | _, .beq a b | _, .assert a b
-  | _, .seq a b => max (wordVars a) (wordVars b)
+  | _, .seq a b | _, .letE _ a b => max (wordVars a) (wordVars b)
   | _, .not a | _, .cast _ a | _, .extract _ _ a | _, .bnot a => wordVars a
   | _, .ite c a b => max (wordVars c) (max (wordVars a) (wordVars b))
 
@@ -1211,7 +1211,8 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let fresh ← IO.mkRef ([] : List (String × ByteArray))
     let runBVBin (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String ByteArray) := do
       if quickFalse claim then
-        return .error Tactic.satMessage
+        -- Apply the same circuit limit as the solver before starting witness search.
+        return .error ((Tactic.tooLarge? claim).getD Tactic.satMessage)
       let i ← bvCount.modifyGet fun i => (i, i + 1)
       let nodes := claim.sizeUpTo Kernel.FromCore.maxSize
       let h := Tactic.claimHash claim

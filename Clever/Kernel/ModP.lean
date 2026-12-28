@@ -320,6 +320,7 @@ def constVal? : {w : Nat} → Tm (.bv w) → Option Nat
     | _, _ => none
   | _, .var .. => none
   | _, .ite .. => none
+  | _, .letE .. => none
 
 theorem constVal?_spec (A : Env) :
     ∀ {w : Nat} (t : Tm (.bv w)) {n : Nat}, constVal? t = some n →
@@ -378,6 +379,7 @@ theorem constVal?_spec (A : Env) :
         exact ⟨by simp [val, hbva, hbvb], (op.eval (BitVec.ofNat w x) (BitVec.ofNat w y)).isLt⟩
   | _, .var .., _, h => by simp [constVal?] at h
   | _, .ite .., _, h => by simp [constVal?] at h
+  | _, .letE .., _, h => by simp [constVal?] at h
 
 /-- Recognize a constant left shift `x << s` (looking through `assert`/`seq` and folding `s`). -/
 def asShlConst? : {w : Nat} → Tm (.bv w) → Option (Tm (.bv w) × Nat)
@@ -412,7 +414,8 @@ theorem asShlConst?_spec (A : Env) :
         simp [val, BOp.eval, BitVec.toNat_shiftLeft, ihb.1]
     | _ => simp [asShlConst?] at h
   | _, .var .., _, _, h | _, .lit .., _, _, h | _, .not .., _, _, h
-  | _, .cast .., _, _, h | _, .extract .., _, _, h | _, .ite .., _, _, h => by
+  | _, .cast .., _, _, h | _, .extract .., _, _, h | _, .ite .., _, _, h
+  | _, .letE .., _, _, h => by
     simp [asShlConst?] at h
 
 /-! ## Extended atoms and branches (`MBranch`) -/
@@ -1434,6 +1437,7 @@ def modWord (b : MBranch) : {w : Nat} → Tm (.bv w) → List (LExpr × MBranch)
       | .seq _ a => modWord b a
       | .var i _ => [b.addTmAtom w (.var i w)]
       | .not a => [b.addTmAtom w (.not a)]
+      | .letE i a d => [b.addTmAtom w (.letE i a d)]
       | .ite c a d =>
         (mValBranches b true c).flatMap (fun b1 => modWord b1 a) ++
         (mValBranches b false c).flatMap (fun b1 => modWord b1 d)
@@ -1474,6 +1478,8 @@ def mValBranches (b : MBranch) (want : Bool) (t : Tm .bool) : List MBranch :=
         (mValBranches b false c).flatMap (fun b' => mValBranches b' want d)
       | .assert _ a => mValBranches b want a
       | .seq _ a => mValBranches b want a
+      -- opaque: no fact, which covers every assignment
+      | .letE .. => [b]
       | .cmp op a c =>
         (modWord b a).flatMap fun (ea, b1) =>
           (modWord b1 c).flatMap fun (ec, (b2 : MBranch)) =>
@@ -1950,6 +1956,9 @@ theorem modWord_spec (A : Env) :
       | var i _ =>
         have h := MBranch.addTmAtom_spec b w (.var i w) A hwf hsat
         exact ⟨b.addTmAtom w (.var i w), by simp, h⟩
+      | letE i a d =>
+        have h := MBranch.addTmAtom_spec b w (.letE i a d) A hwf hsat
+        exact ⟨b.addTmAtom w (.letE i a d), by simp, h⟩
       | not a =>
         have h := MBranch.addTmAtom_spec b w (.not a) A hwf hsat
         exact ⟨b.addTmAtom w (.not a), by simp, h⟩
@@ -2088,6 +2097,7 @@ theorem mValBranches_complete (A : Env) :
         simp only [val] at hv
         obtain ⟨b', hb', he, hw', hs'⟩ := mValBranches_complete A a b want hwf hsat hv
         exact ⟨b', hb', he, hw', hs'⟩
+      | letE => exact ⟨b, by simp, ⟨[], by simp⟩, hwf, hsat⟩
       | seq _ a =>
         simp only [val] at hv
         obtain ⟨b', hb', he, hw', hs'⟩ := mValBranches_complete A a b want hwf hsat hv
@@ -2200,6 +2210,7 @@ def mTrapBranches (b : MBranch) : Tm ty → List MBranch
   | .assert c a =>
     mTrapBranches b c ++ mValBranches b false c ++
     (mValBranches b true c).flatMap fun b' => mTrapBranches b' a
+  | .letE _ a c => if a.total && c.total then [] else [b]
 
 theorem mTrapBranches_complete (A : Env) :
     ∀ {ty : Ty} (t : Tm ty) (b : MBranch),
@@ -2253,6 +2264,11 @@ theorem mTrapBranches_complete (A : Env) :
         obtain ⟨b1, hb1, _, hw1, hs1⟩ := mValBranches_complete A c b false hwf hsat hvc
         obtain ⟨b2, hb2, hw2, hs2⟩ := ihd b1 hw1 hs1 hbr
         exact ⟨b2, by simp only [mTrapBranches, List.mem_append, List.mem_flatMap]; exact Or.inr ⟨b1, hb1, hb2⟩, hw2, hs2⟩
+  | letE i a c =>
+    intro b hwf hsat h
+    by_cases ht : (a.total && c.total) = true
+    · rw [ok_total A (.letE i a c) ht] at h; cases h
+    · exact ⟨b, by simp only [mTrapBranches, ht]; simp, hwf, hsat⟩
   | assert c a ihc iha =>
     intro b hwf hsat h
     simp only [ok, Bool.and_eq_false_iff] at h
