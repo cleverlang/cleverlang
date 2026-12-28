@@ -1,0 +1,199 @@
+package cleverc
+
+// Evaluation order (Elab.lean `argWriteConflict?`, `withChecksOf`, `settleArgs`, `quietSyntax`,
+// `hoistIndices`, `leftUnchanged`, `bindTmpBefore`): what is written first runs first, once.
+
+// Does an argument of the call write a variable that another one borrows? With `own`, the
+// operands of a place may not write its root either.
+partial fun CoreArena.argWriteConflict(&this,f: &Bytes,args: &Buf<CallArg>,own: Bool): Bytes? {
+  for (i in 0u64 until args.len) {
+    val pm = args[i].argPlace()
+    if (pm != null) {
+      val r = this.root(pm.place)
+      val head = coreEnclose(b"`",displayName(r),b"` is ")
+      if (own && this.ownershipWritesP(r,pm.place)) {
+        return Some(coreCat(head,coreEnclose(b"borrowed by `",f,b"` and modified by the operands of the same view")))
+      }
+      for (j in 0u64 until args.len) {
+        val other = if (pm.mutable) i != j else i < j
+        if (other && this.ownershipWritesA(r,args[j])) {
+          val how = if (pm.mutable) coreEnclose(b"passed as `&mut` to `",f,b"` and modified by another argument of the same call")
+            else coreEnclose(b"borrowed by `",f,b"` and modified by a later argument of the same call")
+          return Some(coreCat(head,how))
+        }
+      }
+    }
+  }
+  null
+}
+// `made` with the checks of `orig`, the place it was made from.
+partial fun CoreArena.withChecksOf(&mut this,orig: U64,made: U64): U64 {
+  val a = this.places[orig].share()
+  val b = this.places[made].share()
+  if (a is Place.Field && b is Place.Field) {
+    val x = this.withChecksOf(a.base,b.base)
+    return this.addPlace(Place.Field(b.ty,x,b.record.share(),b.name.share(),b.index))
+  }
+  if (a is Place.Index && b is Place.Index) {
+    val x = this.withChecksOf(a.base,b.base)
+    return this.addPlace(Place.Index(b.ty,b.pos,x,b.idx,a.checked))
+  }
+  if (a is Place.Sub && b is Place.Sub) {
+    val x = this.withChecksOf(a.base,b.base)
+    return this.addPlace(Place.Sub(b.ty,b.pos,x,b.off,b.n,a.checked))
+  }
+  if (a is Place.Records && b is Place.Records) {
+    val x = this.withChecksOf(a.base,b.base)
+    return this.addPlace(Place.Records(b.ty,b.pos,x,b.off,b.n,a.checked))
+  }
+  made
+}
+// Reading a variable or a literal has no effect and no trap.
+fun CoreArena.inertArg(&this,a: CallArg): Bool = when (a) {
+  is CallArg.Val -> this.exprs[a.e].isLitOrConst() || this.exprs[a.e].share() is Expr.Var
+  is CallArg.RefTemp -> this.exprs[a.e].isLitOrConst() || this.exprs[a.e].share() is Expr.Var
+  is CallArg.Ref -> this.places[a.p].share() is Place.Var || this.places[a.p].share() is Place.Const
+  is CallArg.RefMut -> this.places[a.p].share() is Place.Var || this.places[a.p].share() is Place.Const
+}
+partial fun ElabContext.settlePlace(&mut this,lets: &mut Buf<U64>,pl: U64,later: Bool): U64 {
+  if (!later) { return pl }
+  var st = this.s.share()
+  val q = st.hoistArgPlace(this.a,lets,pl)
+  this.s = st
+  this.a.withChecksOf(pl,q)
+}
+// The written arguments of a call that leaves out defaults, evaluated in the order they are
+// written into statements before the call. `order[i]` is the parameter of the i-th one.
+partial fun ElabContext.settleArgs(&mut this,p: Pos,f: &Bytes,order: &Buf<U64>,args: &Buf<SyntaxArg>,
+    cargs: &Buf<CallArg?>,lets: &mut Buf<U64>): Result<Buf<CallArg?>,Bytes> {
+  var written = Buf<CallArg>()
+  var at = Buf<U64>()
+  for (i in 0u64 until order.len) {
+    val c = cargs[order[i]]
+    if (c != null) { written.push(c); at.push(i) }
+  }
+  val msg = this.a.argWriteConflict(f,written,false)
+  if (msg != null) { return Err(p.errorAt(msg)) }
+  var given = missingArgs(cargs.len)
+  for (i in 0u64 until written.len) {
+    var later = false
+    for (j in i+1u64 until written.len) { if (!this.a.inertArg(written[j])) { later = true; break } }
+    val c = written[i]
+    val x = when (c) {
+      is CallArg.Val -> this.argumentTemp(lets,args[at[i]].pos,c.e,this.a.exprs[c.e].typeId())
+      is CallArg.RefTemp -> {
+        val stable = !later || this.a.exprs[c.e].isLitOrConst()
+        var st = this.s.share()
+        val e = st.hoistExpr(this.a,lets,stable,c.e)
+        this.s = st
+        CallArg.RefTemp(e)
+      }
+      is CallArg.Ref -> CallArg.Ref(this.settlePlace(lets,c.p,later))
+      is CallArg.RefMut -> CallArg.RefMut(this.settlePlace(lets,c.p,later))
+    }
+    given[order[at[i]]] = Some(x)
+  }
+  Ok(given)
+}
+
+// An expression that can write no variable: names, literals, fields, elements, operators.
+partial fun SyntaxArena.quietSyntax(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.IntLit -> true
+    is SyntaxExpr.FloatLit -> true
+    is SyntaxExpr.BoolLit -> true
+    is SyntaxExpr.UnitLit -> true
+    is SyntaxExpr.StrLit -> e.exprs.len == 0u64
+    is SyntaxExpr.BytesLit -> true
+    is SyntaxExpr.Null -> true
+    is SyntaxExpr.Ident -> true
+    is SyntaxExpr.Unary -> this.quietSyntax(e.arg)
+    is SyntaxExpr.Field -> this.quietSyntax(e.recv)
+    is SyntaxExpr.TupleField -> this.quietSyntax(e.recv)
+    is SyntaxExpr.Binary -> this.quietSyntax(e.lhs) && this.quietSyntax(e.rhs)
+    is SyntaxExpr.Index -> this.quietSyntax(e.arr) && this.quietSyntax(e.idx)
+    else -> false
+  }
+}
+// An index that is bound already, or needs no binding.
+fun SyntaxArena.fixedIndex(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.IntLit) { return true }
+  if (e is SyntaxExpr.Ident) { return corePrefix(e.name,b"ix$") }
+  false
+}
+partial fun SyntaxArena.freeIndices(&this,id: U64,out: &mut Buf<U64>) {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.Index) {
+    this.freeIndices(e.arr,out)
+    if (!this.fixedIndex(e.idx)) { out.push(e.idx) }
+  }
+  if (e is SyntaxExpr.Field) { this.freeIndices(e.recv,out) }
+}
+partial fun SyntaxArena.bindIndices(&mut this,id: U64,ss: &mut Buf<U64>,k: &mut U64): U64 {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.Index) {
+    val b = this.bindIndices(e.arr,ss,k)
+    if (this.fixedIndex(e.idx)) { return this.addExpr(SyntaxExpr.Index(e.pos,b,e.idx)) }
+    // named by its place too: the bindings of both operands are in one block
+    val n = coreCat(coreEnclose(coreEnclose(b"ix$",coreNat(e.pos.line),b"_"),coreNat(e.pos.col),b"_"),coreNat(k))
+    val t = if (this.needsContext(e.idx)) Some(this.addType(SyntaxTypeExpr.Named(e.pos,b"U64"))) else null
+    ss.push(this.addStmt(SyntaxStmt.ValDecl(e.pos,n.share(),t,e.idx)))
+    k = k + 1u64
+    val i = this.ident(e.pos,n)
+    return this.addExpr(SyntaxExpr.Index(e.pos,b,i))
+  }
+  if (e is SyntaxExpr.Field) {
+    val b = this.bindIndices(e.recv,ss,k)
+    return this.addExpr(SyntaxExpr.Field(e.pos,b,e.name.share()))
+  }
+  id
+}
+// The desugarings name a place several times. When an index in it has effects, or something in
+// `later` may change a variable an index reads, every index is bound once, in order, first.
+partial fun SyntaxArena.hoistIndices(&mut this,id: U64,later: &Buf<U64>,ss: &mut Buf<U64>): U64 {
+  var ixs = Buf<U64>()
+  this.freeIndices(id,ixs)
+  if (ixs.len == 0u64) { return id }
+  var quiet = true
+  for (i in 0u64 until ixs.len) { quiet = quiet && this.quietSyntax(ixs[i]) }
+  for (i in 0u64 until later.len) { quiet = quiet && this.quietSyntax(later[i]) }
+  if (quiet) { return id }
+  var k = 0u64
+  this.bindIndices(id,ss,k)
+}
+partial fun SyntaxArena.placeRootName(&this,id: U64): NamePos? {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.Ident) { return Some(NamePos(e.name.share(),e.pos)) }
+  if (e is SyntaxExpr.Index) { return this.placeRootName(e.arr) }
+  if (e is SyntaxExpr.Field) { return this.placeRootName(e.recv) }
+  null
+}
+// `r` is the elaborated comparison `a op b`: `a`, read in place after `b` is evaluated, may not
+// be written by `b`.
+partial fun ElabContext.leftUnchanged(&mut this,h: &ResolveHooks,p: Pos,op: &Bytes,a: U64,b: U64,r: U64): Result<U64,Bytes> {
+  if (this.sx.quietSyntax(b)) { return Ok(r) }
+  val root = this.sx.placeRootName(a)
+  if (root == null) { return Ok(r) }
+  val l = this.s.lookupLocalAt(root.pos,root.name)
+  if (l == null) { return Ok(r) }
+  if (this.a.writesRootE(l.uname,r) && this.isPlaceSyntax(h,a)?) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",root.name,b"` is compared by `"),
+      coreCat(op,b"` and modified by the right operand; bind the right operand to a `val` first"))))
+  }
+  Ok(r)
+}
+// `bindTmp e` for an operand evaluated before `other`: a variable that `other` writes is copied
+// too, so that it is read before the write.
+partial fun ElabContext.bindTmpBefore(&mut this,p: Pos,e: U64,other: U64): BoundTmp {
+  val x = this.a.exprs[e].share()
+  if (x is Expr.Var) {
+    if (this.a.ownershipWritesE(x.name,other)) {
+      val n = this.s.f.freshTemp()
+      val v = this.a.addExpr(Expr.Var(x.ty,n.share(),BorrowMode.Own))
+      return BoundTmp(v,coreOne(this.a.addStmt(Stmt.Let(p,n,x.ty,false,e))))
+    }
+  }
+  this.bindTmp(p,e)
+}
