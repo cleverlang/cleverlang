@@ -2,7 +2,7 @@ package cleverc
 
 import self.syntax.{StringPair,strJoin,strMember}
 import self.pkg.*
-import self.flow.natBuildId
+import self.flow.{natBuildId,feq,lpart}
 import self.wire.wireExpand
 import std.strings.*
 
@@ -34,30 +34,79 @@ partial fun ticketLine(fs: &mut Fs,kind: &String,path: &String): String? {
   val mode = if (kind == "O") st.mode.toU64() else 0u64
   Some("$kind $size ${st.mtime} $mode $path")
 }
-// the path of a line, after four fields
-partial fun ticketPath(l: &Bytes): String {
-  var n = 0u64
-  for (j in 0u64 until l.len) {
-    if (l[j] == 32) { n += 1; if (n == 4) { return String.fromUtf8(l.sub(j+1,l.len-j-1).toBuf()) ?: "" } }
-  }
-  ""
-}
 partial fun ticketTime(l: &String): U64 {
   val b = l.split(" ").at(2)
   var n = 0u64
   for (c in b.codepoints()) { n = n *% 10 +% (c -% 48).toU64() }
   n
 }
+partial fun ticketNumber(b: &Bytes,at: &mut U64): U64 {
+  var n = 0u64
+  while (at < b.len && b[at] >= 48 && b[at] <= 57) { n = n *% 10 +% (b[at] -% 48).toU64(); at += 1 }
+  at += 1
+  n
+}
+partial fun ticketEnd(b: &Bytes,from: U64): U64 {
+  var e = from
+  while (e < b.len && b[e] != 10) { e += 1 }
+  e
+}
+// The line at `at`: its fields, and where its path, the last component of that and the end are.
+data TicketLine(val kind: U8,val size: U64,val time: U64,val mode: U64,val path: U64,val leaf: U64,val end: U64)
+partial fun ticketRead(b: &Bytes,at: U64): TicketLine {
+  var p = at+2
+  val size = ticketNumber(b,p)
+  val time = ticketNumber(b,p)
+  val mode = ticketNumber(b,p)
+  val end = ticketEnd(b,p)
+  var leaf = p
+  for (j in p until end) { if (b[j] == 47) { leaf = j+1 } }
+  TicketLine(b[at],size,time,mode,p,leaf,end)
+}
+fun TicketLine.holds(&this,fs: &mut Fs,name: &Bytes): Bool {
+  val st = fs.stat(name) ?: return false
+  if (this.kind == 68) { return st.kind == fsKindDir && st.mtime == this.time }
+  st.kind == fsKindFile && st.mtime == this.time && st.size == this.size && (this.kind != 79 || st.mode.toU64() == this.mode)
+}
+// do lines i until n hold? fs is a view of the directory that their paths are in
+fun ticketGroup(fs: &mut Fs,b: &Bytes,ls: &Buf<TicketLine>,i: U64,n: U64): U64 {
+  for (k in i until n) {
+    val l = ls[k]
+    if (!l.holds(fs,b.sub(l.leaf,l.end-l.leaf).toBuf())) { return 0 }
+  }
+  1
+}
+partial fun ticketBeside(b: &Bytes,x: TicketLine,y: TicketLine): Bool {
+  if (x.leaf-x.path != y.leaf-y.path) { return false }
+  for (j in 0u64 until x.leaf-x.path) { if (b[x.path+j] != b[y.path+j]) { return false } }
+  true
+}
 // 0: build. 1: nothing changed. 2: the output is as it was, but an input was touched.
+// Most of the time is in system calls, so the files of a directory are looked up in it.
 partial fun Ticket.look(&mut this,fs: &mut Fs): U64 {
-  val b = readBinary(fs,this.file)
-  if (b is Err) { return 0 }
-  this.text = String.fromUtf8(b!!) ?: return 0
-  val ls = splitStrings(this.text,"\n")
-  if (ls.len < 4 || ls[0] != "CLEVER-TICKET ${this.key}" || ls[ls.len-1] != "END") { return 0 }
-  for (j in 2u64 until ls.len-1) {
-    val now = ticketLine(fs,ls[j].slice(0,1) ?: "",ticketPath(ls[j].utf8))
-    if (now == null || now != ls[j]) { return if (j == 2) 0u64 else 2u64 }
+  val r = readBinary(fs,this.file)
+  if (r is Err) { return 0 }
+  val b = r!!
+  val head = "CLEVER-TICKET ${this.key}\n"
+  if (b.len < head.len+8 || !feq(lpart(b,0,head.len),head.utf8) || !feq(lpart(b,b.len-4,b.len),b"\nEND")) { return 0 }
+  this.text = String.fromUtf8(b.share()) ?: return 0
+  var at = ticketEnd(b,head.len)+1
+  val out = ticketRead(b,at)
+  if (out.kind != 79 || !out.holds(fs,lpart(b,out.path,out.end))) { return 0 }
+  at = out.end+1
+  var ls = Buf<TicketLine>()
+  while (at < b.len && b[at] != 69) { val l = ticketRead(b,at); ls.push(l); at = l.end+1 }
+  var i = 0u64
+  while (i < ls.len) {
+    var n = i+1
+    while (n < ls.len && ticketBeside(b,ls[i],ls[n])) { n += 1 }
+    val l = ls[i]
+    val from = i
+    val to = n
+    val good = if (l.leaf == l.path) ticketGroup(fs,b,ls,from,to)
+      else fs.withUnder(lpart(b,l.path,l.leaf-1)) { d -> ticketGroup(d,b,ls,from,to) }
+    if (good == 0) { return 2 }
+    i = n
   }
   1
 }
