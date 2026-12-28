@@ -59,13 +59,28 @@ run_section() {
         n=$(grep -c "depends on axioms" <<<"$aout" || true)
         bad=$(grep "depends on axioms" <<<"$aout" | sed 's/.*\[\(.*\)\]/\1/' | tr ',' '\n' | tr -d ' ' \
           | grep -vxE 'propext|Classical\.choice|Quot\.sound' || true)
-        if [[ "$n" -lt 35 || -n "$bad" ]]; then echo "$aout"; echo "FAIL: kernel axioms"; exit 1
+        if [[ "$n" -lt 41 || -n "$bad" ]]; then echo "$aout"; echo "FAIL: kernel axioms"; exit 1
         else echo "ok ($n declarations)"; fi
         ;;
       rules)
         echo "== kernel rules refuse wrong proof objects (tests/kernel/rules.lean)"
         if rout=$(lake env lean tests/kernel/rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
         else echo "$rout"; echo "FAIL: kernel rules"; exit 1; fi
+        ;;
+      let_rules)
+        echo "== shared subterms: the strict let of the kernel, in every rule (tests/kernel/let_rules.lean)"
+        if rout=$(lake env lean tests/kernel/let_rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
+        else echo "$rout"; echo "FAIL: kernel let rules"; exit 1; fi
+        ;;
+      let_dag)
+        echo "== bv: chained calls past 4^10 nodes as trees, proven and refuted, under a 512 MB / 30 s watchdog"
+        limited 512 30 "$OUT/let_dag.out" "$CLEVER" prove tests/kernel/let_dag.clvr -o "$OUT/let_dag.json" --cache "$OUT/cache-let-dag"
+        got=$(grep -E '^(proven|FAILED)' "$OUT/let_dag.out" | sed 's/  \[sha256:[0-9a-f]*…/ [hash/' || true)
+        big=$("$CLEVER" kernel fragment tests/kernel/let_dag.clvr | grep '^law' | grep -vcE ': [0-9]{1,4} nodes$' || true)
+        if [[ -n $killed ]]; then echo "FAIL: clever prove tests/kernel/let_dag.clvr killed $killed"; exit 1
+        elif ! diff <(echo "$got") tests/kernel/let_dag.expect; then echo "FAIL: tests/kernel/let_dag.clvr"; exit 1
+        elif [[ "$big" -ne 0 ]]; then echo "FAIL: $big claims of let_dag.clvr are refused or not linear in the code"; exit 1
+        else echo "ok ($(grep -c '^proven' <<<"$got") proven, $(grep -c '^FAILED' <<<"$got") refused, $took s)"; fi
         ;;
       kernel_laws)
         echo "== laws proven by the Clever kernel"
@@ -378,8 +393,8 @@ print(s)" $args)
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large aggregates false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_ORDER=(audit rules let_rules kernel_laws via_lean bv_share let_dag bv_too_large aggregates false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules let_rules data_rules bv_share let_dag aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr

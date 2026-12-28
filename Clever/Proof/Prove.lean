@@ -770,7 +770,7 @@ def wordVars : {t : Kernel.Ty} → Kernel.Tm t → Nat
   | _, .var i _ => i + 1
   | _, .lit .. | _, .blit _ => 0
   | _, .bin _ a b | _, .cmp _ a b | _, .band a b | _, .bor a b | _, .beq a b | _, .assert a b
-  | _, .seq a b => max (wordVars a) (wordVars b)
+  | _, .seq a b | _, .letE _ a b => max (wordVars a) (wordVars b)
   | _, .not a | _, .cast _ a | _, .extract _ _ a | _, .bnot a => wordVars a
   | _, .ite c a b => max (wordVars c) (max (wordVars a) (wordVars b))
 

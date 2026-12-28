@@ -96,6 +96,7 @@ def canonDef : {w : Nat} → Tm (.bv w) → AtomDef
   | w, .not a => .tm w (.not a)
   | _, .extract lo len a => .tm len (.extract lo len a)
   | w, .ite c a d => .tm w (.ite c a d)
+  | w, .letE i a d => .tm w (.letE i a d)
 
 theorem canonDef_eval (A : Env) : ∀ {w : Nat} (t : Tm (.bv w)),
     (canonDef t).eval A = ((val A t).toNat : Int)
@@ -110,7 +111,8 @@ theorem canonDef_eval (A : Env) : ∀ {w : Nat} (t : Tm (.bv w)),
       have hpow : 2 ^ u ≤ 2 ^ v := Nat.pow_le_pow_right (by omega) huv
       rw [Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hlt hpow)]
     · simp [AtomDef.eval, val]
-  | _, .var .. | _, .lit .. | _, .bin .. | _, .not .. | _, .extract .. | _, .ite .. => by
+  | _, .var .. | _, .lit .. | _, .bin .. | _, .not .. | _, .extract .. | _, .ite ..
+  | _, .letE .. => by
     simp [canonDef, AtomDef.eval]
 
 /-- The product atom of atoms `ka`, `kb` (defined by `da`, `db`), ordered by index so that a

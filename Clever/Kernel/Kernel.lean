@@ -129,7 +129,7 @@ inductive Derives (Γ : List (Tm .bool)) : Proof → Tm .bool → Prop where
   | induct (P : Tm .bool) (y w : Nat) (base step : Proof) :
       P.readsOnlyAt y w = true → Derives Γ base (P.replace y (.lit w 0)) →
       Derives Γ step (inductStep P y w) → Derives Γ (.induct P y w base step) P
-  | eval (P : Tm .bool) : P.varBound = 0 → den someEnv P = some true → Derives Γ (.eval P) P
+  | eval (P : Tm .bool) : P.closedIn [] = true → den someEnv P = some true → Derives Γ (.eval P) P
   | refl (v : Nat) (s : Tm (.bv v)) : s.total = true → Derives Γ (.refl v s) (.cmp .eq s s)
   | ac (c : Tm .bool) : checkAC c = true → Derives Γ (.ac c) c
   | tauto (c : Tm .bool) : checkTauto c = true → Derives Γ (.tauto c) c
@@ -198,7 +198,7 @@ def inferP (Γ : List (Tm .bool)) : Proof → Except String (Tm .bool)
     | .error e, _ => .error e
     | _, .error e => .error e
   | .eval P =>
-    if P.varBound = 0 then
+    if P.closedIn [] then
       if den someEnv P = some true then .ok P else .error "eval: the claim is false"
     else .error "eval: the claim has variables"
   | .refl _ s => if s.total then .ok (.cmp .eq s s) else .error "refl: the term may trap"

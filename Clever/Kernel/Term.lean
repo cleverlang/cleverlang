@@ -21,6 +21,11 @@ a law holds only when its claim evaluates, without trapping, to `true`. Traps ar
 by one construct, `assert c a` (trap unless `c`), so every checked operation of Core is an
 `assert` around its wrapping form (`Clever/Kernel/FromCore.lean`).
 
+**Sharing** is explicit: `letE i a b` binds variable `i` to the value of `a` in `b`. The binder
+is strict, like Clever's `val`. Variables are named, not de Bruijn indices, so binding is an update
+of the assignment (`Env.set`) and every rule about variables is a rule about assignments;
+capture is never an issue because nothing substitutes under a binder (`Tm.replace`).
+
 Variables are read from an `Assignment` of Lean's `bv_decide` (`var i w` means
 `(A.get i).bv.truncate w`, the same reading as `BVExpr.var`), so that a law quantifies over
 exactly the assignments the bit-blaster's soundness theorem quantifies over.
@@ -79,12 +84,30 @@ inductive Tm : Ty → Type where
   | assert (c : Tm .bool) (a : Tm t) : Tm t
   /-- Evaluate `a` (it may trap) and discard it; then `b`. -/
   | seq (a : Tm s) (b : Tm t) : Tm t
+  /-- `let x_i = a in b`: evaluate `a` once (a trap of `a` is a trap of the whole term, whether
+  or not `b` reads `x_i`), then `b` with variable `i` bound to its value. A Boolean is bound as
+  a 1-bit word, as a law's Boolean parameters are. -/
+  | letE (i : Nat) (a : Tm (.bv w)) (b : Tm t) : Tm t
   deriving Repr
 
 deriving instance DecidableEq for Tm
 
 /-- The assignments of variables: the ones `bv_decide`'s soundness theorem ranges over. -/
 abbrev Env := BVExpr.Assignment
+
+/-- `A` with variable `i` bound to `x`. -/
+def Env.set (A : Env) (i : Nat) (x : BitVec w) : Env :=
+  .branch i A (.branch (i + 1) (.leaf ⟨x⟩) A)
+
+theorem Env.set_get (A : Env) (i : Nat) (x : BitVec w) (j : Nat) :
+    (A.set i x).get j = if j = i then ⟨x⟩ else A.get j := by
+  simp only [Env.set, BVExpr.Assignment.get, Lean.RArray.get_eq_getImpl, Lean.RArray.getImpl]
+  by_cases h : j = i
+  · subst h; simp
+  · by_cases h1 : j < i
+    · simp [h, h1]
+    · have : ¬ j < i + 1 := by omega
+      simp [h, h1, this]
 
 def BOp.eval : BOp → BitVec w → BitVec w → BitVec w
   | .and, a, b => a &&& b
@@ -121,6 +144,7 @@ def den (A : Env) : Tm t → Option t.den
   | .ite c a b => do let x ← den A c; if x then den A a else den A b
   | .assert c a => do let x ← den A c; if x then den A a else none
   | .seq a b => do let _ ← den A a; den A b
+  | .letE i a b => do let x ← den A a; den (A.set i x) b
 
 /-! ## The two halves of `den`: the value ignoring traps, and whether it traps -/
 
@@ -141,6 +165,7 @@ def val (A : Env) : Tm t → t.den
   | .ite c a b => if val A c then val A a else val A b
   | .assert _ a => val A a
   | .seq _ b => val A b
+  | .letE i a b => val (A.set i (val A a)) b
 
 /-- Whether evaluation succeeds (does not trap). -/
 def ok (A : Env) : Tm t → Bool
@@ -157,6 +182,7 @@ def ok (A : Env) : Tm t → Bool
   | .ite c a b => ok A c && (if val A c then ok A a else ok A b)
   | .assert c a => ok A c && val A c && ok A a
   | .seq a b => ok A a && ok A b
+  | .letE i a b => ok A a && ok (A.set i (val A a)) b
 
 /-- Split every `if`, then close by simp. -/
 macro "bool_cases" : tactic =>
@@ -164,7 +190,7 @@ macro "bool_cases" : tactic =>
 
 theorem den_eq (A : Env) (t : Tm ty) :
     den A t = if ok A t then some (val A t) else none := by
-  induction t with
+  induction t generalizing A with
   | var => rfl
   | lit => rfl
   | blit => rfl
@@ -184,6 +210,9 @@ theorem den_eq (A : Env) (t : Tm ty) :
   | assert c a ihc iha =>
     simp only [den, ok, val, ihc, iha]; rcases Bool.eq_false_or_eq_true (val A c) with hv | hv <;> simp only [hv] <;> bool_cases
   | seq a b iha ihb => simp only [den, ok, val, iha, ihb]; bool_cases
+  | letE i a b iha ihb =>
+    simp only [den, ok, val, iha]
+    by_cases h : ok A a = true <;> simp [h, ihb]
 
 /-- A law: a Boolean claim over variables `0 .. n-1` (their widths are the widths at which
 the claim reads them). It is **valid** when the claim evaluates to `true`, without trapping,
@@ -228,13 +257,16 @@ def Tm.render : Tm t → String
   | .ite c a b => s!"(if {c.render} then {a.render} else {b.render})"
   | .assert c a => s!"assert({c.render}, {a.render})"
   | .seq a b => s!"seq({a.render}, {b.render})"
+  | .letE (w := w) i a b => s!"(let x{i}:{w} = {a.render}; {b.render})"
 
-/-- Number of nodes (a term is a tree; shared subterms count once per occurrence). -/
+/-- Number of nodes (a term is a tree: a subterm counts once per occurrence, one bound by
+`letE` once). -/
 def Tm.size : Tm t → Nat
   | .var .. | .lit .. | .blit _ => 1
   | .bin _ a b | .cmp _ a b | .band a b | .bor a b | .beq a b | .seq a b => a.size + b.size + 1
   | .not a | .cast _ a | .extract _ _ a | .bnot a => a.size + 1
   | .ite c a b => c.size + a.size + b.size + 1
   | .assert c a => c.size + a.size + 1
+  | .letE _ a b => a.size + b.size + 1
 
 end Clever.Kernel
