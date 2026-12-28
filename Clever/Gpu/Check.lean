@@ -182,6 +182,8 @@ private structure Context where
 private structure Uses where
   intrinsics : List String := []
   callees : List String := []
+  /-- Arrays whose elements `atomicAdd` writes. -/
+  atomics : List String := []
   conditional : List (Pos × String) := []
   queryCount : Nat := 0
   /-- IR names of the function's query locals. Sibling scopes may reuse a source name, but
@@ -387,7 +389,7 @@ private partial def expr (c : Context) (e : Syntax.Expr) : M Value := do
       let some root := place | error p "atomicAdd needs an element of a U32 array and a U32"
       unless ts == [u32, u32] do error p "atomicAdd needs an element of a U32 array and a U32"
       unless (c.locals.find? (·.name == root)).any (·.writable) do error p s!"cannot write immutable `{root}`"
-      modify fun s => { s with intrinsics := n :: s.intrinsics }
+      modify fun s => { s with intrinsics := n :: s.intrinsics, atomics := root :: s.atomics }
       match as_ with
       | [.guarded arr _ dest, v] => return (u32, .guarded arr u32 (.call (.intrinsic n) [dest, v]))
       | _ => return (u32, .call (.intrinsic n) as_)
@@ -697,7 +699,8 @@ def elaborate (ast : Syntax.Program) : Check (Syntax.Program × Module) := do
       | .expr e => pure [Syntax.Stmt.expr e.pos e]
       | .none => error d.pos "missing shader body"
     let (body, uses) ← (block ⟨rs, sigs, locals, f.result, false, none, []⟩ ss true).run {}
-    return ((d.pos, { f with body, intrinsics := uses.intrinsics.eraseDups, callees := uses.callees.eraseDups }), uses.conditional)
+    return ((d.pos, { f with body, intrinsics := uses.intrinsics.eraseDups, callees := uses.callees.eraseDups,
+                             atomics := uses.atomics.eraseDups }), uses.conditional)
   let fs ← order (bodies.map Prod.fst)
   for (p, n) in bodies.flatMap Prod.snd do
     let ops := (fs.find? (·.name == n)).map (·.intrinsics) |>.getD [n]

@@ -138,8 +138,8 @@ fun count(@specialize(3) mask: U32,
 }
 """)
     compile_shader(src, out, "metal")
-    result = subprocess.run([CLEVER, "wgsl", src, "-o", out / "count.wgsl"], capture_output=True, text=True)
-    assert result.returncode == 1 and "atomicAdd" in result.stderr, result.stderr
+    wgsl, _ = compile_shader(src, out, "wgsl")
+    assert "_v_total: array<atomic<u32>, 1>;" in wgsl and "_v_out: array<u32, 4096>;" in wgsl
     binary = out / "count.spv"
     run(CLEVER, "spirv", src, "-o", binary)
     words = struct.unpack(f"<{binary.stat().st_size // 4}I", binary.read_bytes())

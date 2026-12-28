@@ -106,6 +106,22 @@ run_section() {
           echo "ok (c1 refused, c2 proven, $took s)"
         else echo "FAIL: tests/kernel/bv_too_large.clvr: $(cat "$OUT/bvbig.out")"; exit 1; fi
         ;;
+      aggregates)
+        echo "== bv over data records, tuples, value classes and small fixed arrays (tests/kernel/aggregates*.clvr)"
+        pout=$("$CLEVER" prove tests/kernel/aggregates.clvr -o "$OUT/agg.proofs.json" --cache "$OUT/cache-agg")
+        nprov=$(grep -c '^proven (clever kernel)' <<<"$pout" || true)
+        if [[ "$nprov" -ne 20 ]]; then echo "$pout"; echo "FAIL: aggregates.clvr expected 20 proven, got $nprov"; exit 1; fi
+        fout=$("$CLEVER" prove tests/kernel/aggregates_false.clvr -o "$OUT/agg_false.proofs.json" --cache "$OUT/cache-agg-false" || true)
+        nfail=$(grep -c '^FAILED' <<<"$fout" || true)
+        nctrl=$(grep -c '^proven (clever kernel)  control ' <<<"$fout" || true)
+        if [[ "$nfail" -ne 13 || "$nctrl" -ne 1 ]]; then echo "$fout"; echo "FAIL: aggregates_false.clvr expected 13 refused + 1 control, got $nfail/$nctrl"; exit 1; fi
+        cout=$("$CLEVER" laws tests/kernel/aggregates_false.clvr --cex || true)
+        ncfail=$(grep -c '^bv FAIL law ' <<<"$cout" || true)
+        if [[ "$ncfail" -ne 13 ]]; then echo "$cout"; echo "FAIL: aggregates_false.clvr --cex expected 13 bv FAIL, got $ncfail"; exit 1; fi
+        "$CLEVER" kernel diff tests/kernel/aggregates.clvr >/dev/null
+        "$CLEVER" kernel diff tests/kernel/aggregates_false.clvr >/dev/null
+        echo "ok ($nprov proven, $nfail refused with bv cex, kernel diff clean)"
+        ;;
       false_laws)
         echo "== planted false laws are refused"
         pout=$("$CLEVER" prove tests/kernel/false_laws.clvr -o "$OUT/false.proofs.json" --cache "$OUT/cache-false" || true)
@@ -362,8 +378,8 @@ print(s)" $args)
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_ORDER=(audit rules kernel_laws via_lean bv_share bv_too_large aggregates false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules data_rules bv_share aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr

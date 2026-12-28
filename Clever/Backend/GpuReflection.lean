@@ -21,8 +21,14 @@ private def entry (name stage : String) (size : Option (List Nat)) (bindings : L
   Json.mkObj [("name", toJson name), ("stage", toJson stage), ("workgroupSize", toJson size),
     ("bindings", toJson bindings)]
 
-/-- Keys beyond the Phase 2 schema appear only on bindings that use the new features. -/
-private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
+inductive Target where
+  | metal | wgsl | spirv
+  deriving BEq
+
+/-- Keys beyond the Phase 2 schema appear only on bindings that use the new features. WGSL
+reads the length of an unsized buffer from its binding (`arrayLength`), so it has no hidden
+buffer of element counts. -/
+private def shaderEntry (target : Target) (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
   let mut bs := #[]
   for a in f.params do
     if let .binding i := a.attr then
@@ -33,11 +39,12 @@ private def shaderEntry (m : Gpu.Module) (f : Gpu.Func) : Json := Id.run do
       | .array el _ => b := b.setObjVal! "arrayStride" (toJson (m.byteSize el))
       | .runtimeArray el =>
         unless el matches .texture _ do b := b.setObjVal! "arrayStride" (toJson (m.byteSize el))
-        b := (b.setObjVal! "runtimeSized" true).setObjVal! "lengthIndex" (toJson (f.lengthIndex a.name))
+        b := b.setObjVal! "runtimeSized" true
+        if target != .wgsl then b := b.setObjVal! "lengthIndex" (toJson (f.lengthIndex a.name))
       | _ => pure ()
       if a.constant then b := b.setObjVal! "addressSpace" "constant"
       bs := bs.push b
-  if !f.unsized.isEmpty then
+  if target != .wgsl && !f.unsized.isEmpty then
     let n := f.unsized.length
     let b := binding m.lengthsBinding "cs_lengths" "buffer" "read"
     bs := bs.push (((((((b.setObjVal! "type" "array<u32>").setObjVal! "minBindingSize" (toJson (4 * n))).setObjVal!
@@ -77,10 +84,6 @@ def metalKernel (k : Flow.GpuKernel.Kernel) : Json := Id.run do
                binding (bs.length + 1) "clv_trap" "buffer" "read_write"]
   return entry k.name "compute" none bs
 
-inductive Target where
-  | metal | wgsl | spirv
-  deriving BEq
-
 /-- Source features a Vulkan module cannot honor exactly. -/
 def spirvWarnings (m : Gpu.Module) : List String :=
   if m.usesIntrinsic "rayQueryTraceMotion" then
@@ -94,7 +97,7 @@ def manifest (target : Target) (m : Gpu.Module) (legacy : List Json) : String :=
       ((fieldJson f).setObjVal! "emittedName" (toJson (fieldName f.name))).setObjVal! "offset" (toJson off)
     Json.mkObj [("name", toJson r.name), ("type", toJson (typeName .wgsl (.record r.name))),
       ("size", toJson layout.size), ("alignment", toJson layout.alignment), ("fields", toJson fields)]
-  let entries := (m.funcs.filter (·.stage != .helper)).map (shaderEntry m) ++ legacy
+  let entries := (m.funcs.filter (·.stage != .helper)).map (shaderEntry target m) ++ legacy
   let obj := Json.mkObj [("version", 1), ("target", match target with | .metal => "msl" | .wgsl => "wgsl" | .spirv => "spirv"),
     ("structs", toJson records), ("entryPoints", toJson entries)]
   let obj := match target with

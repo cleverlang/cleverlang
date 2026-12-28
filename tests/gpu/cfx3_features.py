@@ -209,8 +209,9 @@ def diagnostics(out):
               "`@constant` parameter `a` of `f` is not a buffer captured by a `par(gpu) for` in `f`")
     target = out / "unsupported.wgsl"
     rejection(["wgsl", FEATURES, "-o", target], "WebGPU WGSL does not support hardware ray queries")
-    src.write_text("@compute fun f(@binding(0) a: &Array<U32>, @binding(1) b: &mut Array<U32, 4>) {\n  b[0u32] = a[3u32]\n}\n")
-    rejection(["wgsl", src, "-o", target], "does not support `Array<T>` bindings or bindless texture tables")
+    src.write_text("@compute fun f(@binding(0) a: Array<Texture2D>, @binding(1) b: &mut Array<Float4, 4>) {\n"
+                   "  b[0u32] = texLoad(a[3u32], Int2(0i32), 0i32)\n}\n")
+    rejection(["wgsl", src, "-o", target], "does not support bindless texture tables")
     assert not target.exists()
 
 

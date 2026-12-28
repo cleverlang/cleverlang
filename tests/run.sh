@@ -502,6 +502,10 @@ python3 tests/compile_cost/run.py
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Syntax/Parser.lean Clever/Driver.lean
 python3 tests/gpu/stages.py
 
+@@ clever wgsl: atomicAdd declares atomic<u32> arrays, unsized buffers (WebGPU run needs deno)
+inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/GpuReflection.lean Clever/Driver.lean
+python3 tests/gpu/wgsl_atomics.py
+
 @@ Native SPIR-V shaders and hardware ray queries
 inputs: tests/gpu/ Clever/Gpu/ Clever/Backend/SPIRV/ Clever/Backend/SPIRV.lean Clever/Backend/GpuReflection.lean Clever/Driver.lean Main.lean
 python3 tests/gpu/spirv_ray.py

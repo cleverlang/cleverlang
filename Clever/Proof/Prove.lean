@@ -3,7 +3,7 @@ import Clever.Proof.Key
 import Clever.Proof.DepKey
 import Clever.Proof.Audit
 import Clever.Flow.NoAbort
-import Clever.Kernel.FromCore
+import Clever.Kernel.WordLaw
 import Clever.Kernel.Script
 import Clever.Proof.Tactic.BV
 import Clever.Proof.Tactic.Script
@@ -647,15 +647,15 @@ def checkLaws (core : Core.Program) (cacheDir : System.FilePath) (verify : Bool)
   let (ver, entries, ranLean, _) ← checkLawsWithParts core cache
   pure (ver, entries, ranLean)
 
-/-- The kernel translation of an entry's statement. -/
+/-- The word kernel's translation of an entry's statement, if it decides it. -/
 def kernelLaw (core : Core.Program) (e : Entry) : Except String Kernel.FromCore.KLaw :=
   if e.kind == "law" then
     match core.findLaw? e.name with
-    | some l => Kernel.FromCore.law core l
+    | some l => Kernel.wordLaw core l
     | none => .error s!"unknown law {e.name}"
   else match e.function with
     | some f => match (e.name.splitOn ".ensures.").getLast?.bind (·.toNat?) with
-      | some k => Kernel.FromCore.ensuresLaw core f k
+      | some k => Kernel.wordEnsures core f k
       | none => .error s!"bad ensures name {e.name}"
     | none => .error s!"bad ensures name {e.name}"
 
@@ -914,7 +914,8 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     scripts.any (fun (n, _) => !known.contains n && !isWordLaw n)
   -- the data kernel (SPEC-v3 §9.3 K1): only constructed when at least one law/invariant needs it
   let (core', helpers) ← if needRec then recScriptExprs src core scripts elab_ else pure (core, [])
-  let core' := if needRec then Core.Hints.erase core' else core'
+  -- (a law the word kernel decides is a lemma here: it says what that kernel proved)
+  let core' := if needRec then Kernel.asDecided (Core.Hints.erase core') else core'
   let (recSig, recRes, recFns, recExprRes, recInvs, invRefused, recMeasures) :=
     if !needRec then
       ({ datas := [], fns := [] }, [], [], [], [], [], [])
