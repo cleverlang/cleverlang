@@ -6,6 +6,7 @@ import Clever.Hash.Fast
 import Clever.Proof.Cache
 import Clever.Cli.Runtime
 import Clever.Cross
+import Clever.Pkg.Direct
 
 /-!
 # Clever.Pkg.Build — the incremental, content-addressed native build
@@ -139,15 +140,10 @@ def fileStamp (p : FilePath) : IO String := do
 content and last *status* change. Writing a file, or renaming another over it, always changes
 the last, and no program can set it back (`touch` sets only the first): a digest remembered
 under this is not found again for other bytes, as one under path, size and modification time
-could be. `none` where the system's `stat` cannot be asked: then nothing is remembered. -/
+could be. `none` where there is no file: then nothing is remembered. -/
 def fileIdentity (p : FilePath) : IO (Option String) := do
-  let args := if System.Platform.isOSX then #["-L", "-f", "%d %i %z %Fm %Fc", p.toString]
-    else #["-L", "-c", "%d %i %s %y %z", p.toString]
-  try
-    let r ← IO.Process.output { cmd := "/usr/bin/stat", args }
-    let t := r.stdout.trimAscii.toString
-    return if r.exitCode == 0 && !t.isEmpty then some s!"{p}|{t}" else none
-  catch _ => return none
+  let id ← Direct.identity p.toString
+  return if id == "-" then none else some s!"{p}|{id}"
 
 /-- `digest`, a function of the bytes of the file `p`, remembered in `root/tc` under `kind` and
 the file's identity (`fileIdentity`). `ok` recognizes a well-formed answer. -/
@@ -230,15 +226,11 @@ def ccInfo (cc : String) : IO (String × Bool) := do
 
 def ccId (cc : String) : IO String := do return (← ccInfo cc).1
 
+@[extern "clever_cpu_count"] private opaque cpuCountC : BaseIO UInt32
+
 def cpuCount : IO Nat := do
-  for (cmd, args) in [("sysctl", #["-n", "hw.ncpu"]), ("nproc", #[])] do
-    try
-      let r ← IO.Process.output { cmd, args }
-      if r.exitCode == 0 then
-        if let some n := r.stdout.trimAscii.toString.toNat? then
-          if n > 0 then return n
-    catch _ => pure ()
-  return 4
+  let n := (← cpuCountC).toNat
+  return if n == 0 then 4 else n
 
 /-! ## The parallel pool -/
 
@@ -323,9 +315,14 @@ structure Request where
   platform : Option String := none
   /-- Direct LLVM instead of C and the C compiler. -/
   native : Option Native := none
+  /-- Leave the artifact in the cache, where `Result.out` says, and not at `out`, which then
+  only names it (`clever run --native`). -/
+  inPlace : Bool := false
 
 structure Result where
   out : FilePath
+  /-- Made by `Request.native`, not by the C compiler. -/
+  native : Bool := false
   wholeHit : Bool := false
   units : Nat := 0
   unitsCached : Nat := 0
@@ -649,6 +646,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let artifactName := (rq.out.fileName.getD "out")
   let entryDir (key : String) : FilePath := root / "out" / (key.take 2).toString / key
   let hit (entry : FilePath) : IO Result := do
+    if rq.inPlace then return { out := entry, wholeHit := true, ms := ← elapsedMs t0 }
     phase timing "copy artifact" <| copyFile entry rq.out (rq.kind == .exe)
     return { out := rq.out, wholeHit := true, ms := ← elapsedMs t0 }
   -- a program `rq.native` left to C: why, remembered in the entry its artifact would have
@@ -674,7 +672,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let mut sameKey : Option String := none
   if rq.useCache && !rq.profile.debug && !opts.debugLines then
     sameKey ← phase timing "token key" do
-      let idx := root / "tok" / Hash.Fast.hexStr s!"tok1 {cid} {rq.out}"
+      let idx := root / "tok" / Hash.Fast.hexStr s!"tok1 {cid} {if rq.inPlace then "run " ++ rq.name else rq.out.toString}"
       pure ((← tokenHashCached idx rq.src).map (keyFor "tokens "))
     if let some key := sameKey then
       wholeEntry := entryDir key / artifactName
@@ -800,7 +798,8 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       try
         copyFile rq.out wholeEntry (rq.kind == .exe)
         if let some key := sameKey then writeAtomic sameFile key.toUTF8
-      catch _ => pure ()
+      catch e => if rq.inPlace then throw e
+  let made := if rq.inPlace then wholeEntry else rq.out
   if let some nb := rq.native then
     let dump := (← IO.getEnv "CLEVER_BUILD_DUMP").filter (!·.isEmpty)
     match ← phase timing "emit LLVM" (nb.emit core m host platform rq.useCache (nb.keep || dump.isSome)) with
@@ -824,7 +823,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         pure r
       store
       joinWrites
-      return .ok { out := rq.out, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
+      return .ok { out := made, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
                    flow := fst, ms := ← elapsedMs t0 }
   let entry ← if rq.kind == .exe then
       match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none) with
@@ -912,7 +911,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   IO.FS.rename tmpOut rq.out
   store
   joinWrites
-  return .ok { out := rq.out, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
+  return .ok { out := made, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
                flow := fst, ms := ← elapsedMs t0, singleTU }
 
 /-- Say that a build went through C although LLVM is the default, and why. -/
@@ -923,7 +922,7 @@ def noteC (what why : String) : IO Unit :=
 cannot build is built through C, unless it was asked for by name. -/
 def build (rq : Request) : IO Result := do
   match ← buildBy rq with
-  | .ok r => return r
+  | .ok r => return { r with native := rq.native.isSome }
   | .error why =>
     noteC rq.name why
     IO.ofExcept (← buildBy { rq with native := none })

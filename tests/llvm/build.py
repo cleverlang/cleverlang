@@ -33,6 +33,8 @@ for impl in sys.argv[1:] or ["musl", "c", "llvm"]:
             if impl == "llvm":
                 cmd += ["--llvm", "--keep-ll"]
                 env["CLEVER_TRACE_EXEC"] = "1"
+                # (the tools' own invocations are what is checked)
+                env["CLEVER_LLVM_INPROC"] = "0"
                 env["CLEVER_TARGETS"] = str(root/"no-pack")
             # A new incremental cache per invocation also excludes Flow and
             # object hits in the v0.3.0 release pipeline.

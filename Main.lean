@@ -43,6 +43,10 @@ clever run ... --interp=spec   run it in the reference interpreter (default: the
 clever run F --calls CALLS     every `fn args...` line of CALLS, the program compiled once; per
                                call a header `>>> CODE NOUT NERR` then the lines `clever run F fn
                                args...` prints on stdout and stderr (CODE: its exit code)
+clever run --native F [--dev|--release] [--sandbox] [-- ARGS]
+                               the executable `clever c F --exe` makes, built once, kept in the
+                               build cache and run in place of this process; an unchanged
+                               program starts without the compiler (Clever/Pkg/Direct.lean)
 clever run F fn args... --target c|wasm|js [--no-opt]
                                interpret the Flow that target's backend prints instead
                                (`js`: the module legalized for `w32`, SPEC-v3 §11.1)
@@ -133,6 +137,8 @@ def usage : String :=
   clever c F --exe --via-c --cleverlibc [--platform P] [--keep-c] -o prog      through C, with cleverlibc for a runtime
   clever c F --backend llvm [-o module.ll]          emit LLVM IR, not C (--llvm is equivalent)
     c, wasm, wasm-c, js: [-g]  debug information for the .clvr lines, unoptimized (docs/guides/DEBUGGING.md)
+  clever run --native F [--dev|--release] [--sandbox] [-- ARGS]
+      the executable of `clever c F --exe`, built once, kept in the cache and run: no compiler starts for an unchanged program
   clever run --jit|--natir|--clang F [--calls FILE] [--jit-bench N] [-- ARGS]
   clever run F main [--clock T] [--seed S]       main(io: Io) on this process's input
       [--root DIR] [--net FILE] [-- ARGS...]       its file system, network oracle, arguments
@@ -391,22 +397,6 @@ def cmdRunCalls (file callsFile : String) (target : Option String) (optimize : B
         start ← IO.monoMsNow
     return 0
 
-/-- Does `cc --print-targets` list wasm32? -/
-def hasWasm32 (cc : String) : IO Bool := do
-  try
-    let o ← IO.Process.output { cmd := cc, args := #["--print-targets"] }
-    return o.exitCode == 0 && (o.stdout.splitOn "wasm32").length > 1
-  catch _ => return false
-
-/-- clang for the LLVM wasm route: `CLEVER_CC` if set, else the first candidate whose
-`--print-targets` lists wasm32 (Homebrew's LLVM first, which ships wasm-ld). -/
-def findWasmCC : IO (Option String) := do
-  if let some cc ← IO.getEnv "CLEVER_CC" then
-    if cc != "" then return some cc
-  for cc in ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "clang"] do
-    if ← hasWasm32 cc then return some cc
-  return none
-
 /-- `clever wasm --direct`: the direct Wasm 2.0 emitter (`Driver.compileWasmDirect`).
 `CLEVER_WASM_DIRECT_PASSES=0` skips its stackification, coalescing and peephole passes. -/
 def cmdWasmDirect (file : String) (out : Option String) (optimize : Bool)
@@ -434,10 +424,11 @@ def cmdWasmDirect (file : String) (out : Option String) (optimize : Bool)
     | .error e => reportError file e
 
 /-- `clever wasm` (the default route, also `--via-c`): wasm32 C (`Driver.compileWasmC`)
-written to a temporary file and linked by clang with `Driver.wasmCFlags`. -/
+compiled and linked by clang with `Driver.wasmCFlags`, or from the cache (`Cli.LLVM.wasmFromC`). -/
 def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
     (manifest : Option String := none) (opts : Flow.Optimize.Options := {})
-    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) (verify : Bool := true) : IO UInt32 :=
+    (host : Backend.C.HostOpts := {}) (noabort : Bool := false) (verify : Bool := true)
+    (useCache : Bool := true) : IO UInt32 :=
   withSource file fun src => do
     let some p := out
       | IO.eprintln "clever wasm: -o out.wasm is required"; return 2
@@ -447,29 +438,22 @@ def cmdWasmViaC (file : String) (out : Option String) (optimize : Bool)
     match Driver.compileWasmC src optimize proven opts host noabort with
     | .error e => reportError file e
     | .ok csrc =>
-      let some cc ← findWasmCC
-        | IO.eprintln "clever wasm: no clang with the wasm32 target found; set CLEVER_CC"
-          return 2
       let opt := match ← IO.getEnv "CLEVER_WASM_CFLAGS" with
         | some s => (s.splitOn " ").filter (· != "")
         | none => if host.debugFile.isSome then ["-g", "-O1", "-w"] else Driver.wasmCOptFlags
-      let (h, tmp) ← IO.FS.createTempFile
+      let flags := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ opt
       try
-        h.putStr csrc
-        h.flush
-        let args := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ opt ++
-          ["-x", "c", tmp.toString, "-o", p]
-        let r ← IO.Process.output { cmd := cc, args := args.toArray }
-        unless r.stderr.isEmpty do IO.eprint r.stderr
-        if r.exitCode != 0 then
-          IO.eprintln s!"clever wasm: {cc} failed (exit {r.exitCode})"
+        if let .error e ← Cli.LLVM.wasmFromC csrc flags p useCache then
+          IO.eprintln s!"clever wasm: {e}"
           return 2
-        return 0
       catch e =>
-        IO.eprintln s!"clever wasm: cannot run {cc}: {e}"
+        IO.eprintln s!"clever wasm: cannot run clang: {e}"
         return 2
-      finally
-        try IO.FS.removeFile tmp catch _ => pure ()
+      if manifest.isNone && useCache then
+        Pkg.Direct.program file src
+        Pkg.Direct.output p
+        Pkg.Direct.commit
+      return 0
 
 /-- `clever c F --exe -o prog` (SPEC-v3 §4.5): the program with its `main(io: Io)` entry and
 the C host of the standard capabilities, compiled by `$CC` (default `cc`) with `-O3`. The C
@@ -610,7 +594,12 @@ def cmdExeLLVM (file : String) (o : Opts) (opts : Flow.Optimize.Options) (viaC :
         extraKey := s!"clever c --exe --llvm {file}" }
       try
         match ← Pkg.Build.buildBy rq with
-        | .ok _ => return 0
+        | .ok _ =>
+          if o.useProofs.isNone && !o.keepLL then
+            Pkg.Direct.program file src
+            Pkg.Direct.output path
+            Pkg.Direct.commit
+          return 0
         | .error why => return ← limit why
       catch e =>
         return ← reportError file (toString e)
@@ -924,7 +913,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
         IO.eprintln "clever wasm --direct: --caps=host, --trap=return, --heap=host and -g need the C route"
         return 2
       else cmdWasmDirect file out optimize useProofs opts o.requireNoabort o.verify
-    else cmdWasmViaC file out optimize useProofs opts host o.requireNoabort o.verify
+    else cmdWasmViaC file out optimize useProofs opts host o.requireNoabort o.verify (!o.noCache)
   | ["wasm-c", file] => emitProven file out useProofs o.verify fun src proven =>
       Driver.compileWasmC src optimize proven opts host
   | ["lean", file] => cmdLean file out calls
@@ -1046,6 +1035,7 @@ def runCommand (argv0 : List String) : IO UInt32 := do
   if let "run" :: mode :: file :: rest := argv0 then
     if ["--jit", "--natir", "--clang"].contains mode then
       return ← runNative mode file rest
+    if mode == "--native" then return ← Cli.Pkg.cmdRunNative file rest
   if argv0 == ["--version"] || argv0 == ["version"] || argv0 == ["-V"] then
     IO.println (← Toolchain.versionLine)
     return 0

@@ -59,12 +59,32 @@ inductive Failure where
 def Failure.text : Failure → String
   | .source e | .unsupported e => e
 
-/-- The IR modules of an executable: `core`'s `main(io: Io)`, its module `m` after the whole C
-pipeline (the native Flow target) and the `cleverlibc` runtime, in `cgu` codegen units, else as
-many as the program's size asks for. `mirror`: copy small functions across units for inlining. Every error is a limit of this backend. -/
-def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
-    (platform : Core.Platform) (cgu : Option Nat) (mirror : Bool) :
-    Except String (Array CGU.Part) := do
+/-- An executable before its modules are printed: `core`'s `main(io: Io)`, its module `m` after the
+whole C pipeline (the native Flow target), and what the `cleverlibc` runtime depends on. -/
+structure Plan where
+  app : Flow.Module
+  arm : Bool
+  darwin : Bool
+  addon : Bool
+  single : Bool
+  facts : Options
+  args : List (Array UInt8)
+  sandbox : Option Sandbox
+  /-- What determines the runtime. -/
+  envKey : String
+  /-- Lowering `cleverlibc` is a second front end: only for a module that is printed. -/
+  runtime : Thunk (Task (Except String Runtime))
+  shards : Nat
+  mirror : Bool
+  /-- The runtime's module is one that other programs share (`CGU.emitLLVMShards`). -/
+  fullRuntime : Bool
+
+/-- `cgu` codegen units, else as many as the program's size asks for. `mirror`: copy small functions
+across units for inlining. `apart`: compile the runtime apart from a small program too, once for
+all of them; without it, it is optimized together with the program (a release, or `--keep-ll`,
+which writes one module). Every error is a limit of this backend. -/
+def plan (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
+    (platform : Core.Platform) (cgu : Option Nat) (mirror apart : Bool) : Except String Plan := do
   let app := Backend.C.dropUnreachable m
   let arm := platform.arch == "aarch64"
   let darwin := platform.os == "darwin"
@@ -72,23 +92,35 @@ def emitExe (core : Core.Program) (m : Flow.Module) (host : Backend.C.HostOpts)
   let facts := { options core app host (library := false) (addon := inputs.addon) with
     domains := inputs.threads }
   let args ← Driver.initialCapabilities core
+  -- (`linuxModules` checks this too, but a cached runtime is not lowered)
+  if host.sandbox then Backend.Sandbox.check core (Backend.Sandbox.capsOf m)
   let sandbox := if host.sandbox then
       let caps := Backend.Sandbox.capsOf m
       some { fs := caps.fs, net := caps.net, profile := Backend.Sandbox.seatbeltParts caps }
     else none
-  -- lowering `cleverlibc` is a second front end: only for a module that is printed
   let runtime : Thunk (Task (Except String Runtime)) := Thunk.mk fun _ => Task.spawn fun _ => do
     let (u, sm) ← Driver.linuxModules core m host platform (directLLVM := true)
     return { sandbox, single := !u.sharedHeap
              flow := Backend.C.dropUnreachable sm, globals := u.globals, args }
-  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.ringPoller} {inputs.addon} {inputs.threads} {inputs.imports.toList.mergeSort}"
+  -- of the program's imports the runtime depends only on these (`Driver.linuxModules`); that it
+  -- has the others is checked where they are declared
+  let imports := (inputs.imports.toList.filter (·.startsWith "clever_jit_")).mergeSort
+  let envKey := s!"{platform.os} {platform.arch} {m.limits.heap} {inputs.sharedHeap} {inputs.guarded} {inputs.ringPoller} {inputs.addon} {inputs.threads} {imports}"
   -- domains and addons share symbols with the runtime that only one module has
-  let numShards := if inputs.addon || inputs.threads then 1 else match cgu with
+  let shards := if inputs.addon || inputs.threads then 1 else match cgu with
     | some n => max 1 n
-    | none => CGU.autoShards app
-  let parts ← CGU.emitLLVMShards app arm runtime envKey (!inputs.sharedHeap) args sandbox darwin facts
-    numShards mirror
-  return parts.map ({ · with addon := inputs.addon })
+    | none => max (if apart then 2 else 1) (CGU.autoShards app)
+  return { app, arm, darwin, addon := inputs.addon, single := !inputs.sharedHeap, facts, args, sandbox
+           envKey, runtime, shards, mirror, fullRuntime := apart }
+
+/-- The modules of a plan. `abi?` is what an earlier build kept of the same runtime. -/
+def Plan.parts (p : Plan) (abi? : Option CGU.RuntimeAbi := none) : Except String (Array CGU.Part) := do
+  let parts ← CGU.emitLLVMShards p.app p.arm p.runtime p.envKey p.single p.args p.sandbox p.darwin
+    p.facts p.shards p.mirror p.fullRuntime abi?
+  return parts.map ({ · with addon := p.addon })
+
+/-- Whether the runtime is a module of its own in this build (`plan`). -/
+def apart (profile : Option String) (keepLL : Bool) : Bool := profile != some "release" && !keepLL
 
 /-- Emit one or more LLVM IR modules (CGU shards when `o.exe` and shard count > 1). The native
 Flow target historically named `.c` preserves all scalar and vector widths: no source printer
@@ -103,7 +135,8 @@ def compileShards (src : String) (o : Opts) (opts : Flow.Optimize.Options)
     if o.requireNoabort then Driver.checkNoAbortBuild core m
     pure (core, m)
   Except.mapError .unsupported do
-    if o.exe then return ← emitExe core m o.host platform o.cgu (o.profile != some "dev")
+    if o.exe then
+      return ← (← plan core m o.host platform o.cgu (o.profile != some "dev") (apart o.profile o.keepLL)).parts
     let app := Backend.C.dropUnreachable m
     if (Backend.Sandbox.capsOf app).threads then throw "Threads requires --exe --llvm --cleverlibc"
     let ir ← emitLLVM app (platform.arch == "aarch64") (darwin := platform.os == "darwin")
@@ -116,6 +149,7 @@ private def locate (tool : String) : IO (Option String) := do
   for d in dirs do
     if d.isEmpty then continue
     let path := (d : FilePath) / tool
+    Pkg.Direct.file path
     if ← path.pathExists then return some path.toString
   return none
 
@@ -135,6 +169,9 @@ private def appleSDK : IO (String × String) := do
     dev ++ "/SDKs/MacOSX.sdk", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"]
   for path in sdks do
     let root := FilePath.mk path
+    unless path.isEmpty do
+      Pkg.Direct.file (root / "usr/lib/libSystem.tbd")
+      Pkg.Direct.file (root / "SDKSettings.json")
     if !path.isEmpty && (← (root / "usr/lib/libSystem.tbd").pathExists) then
       let info ← IO.FS.readFile (root / "SDKSettings.json")
       if let .ok json := Clever.Util.Json.parse info then
@@ -181,25 +218,39 @@ def missing? (platform : String) : IO (Option String) := do
     if major < oldestLLVM then
       return some s!"{path} is {if major == 0 then "not a working LLVM" else s!"LLVM {major}"} (LLVM {oldestLLVM} or newer is needed)"
   if platform == "darwin-arm64" then
+    Pkg.Direct.file "/usr/bin/ld"
     unless ← (FilePath.mk "/usr/bin/ld").pathExists do return some "/usr/bin/ld was not found"
     try discard appleSDK catch _ => return some "no macOS SDK was found"
   else if (← locate "ld.lld").isNone then return some "LLVM's `ld.lld` was not found"
   return none
 
+/-- Where the libLLVM of the tools in `bin` may be: beside them (Homebrew, a release archive,
+`/usr/lib/llvm-N`), or where a Linux distribution puts it. -/
+private def libraries (bin : FilePath) (major : Nat) : List FilePath :=
+  let beside := (bin.parent.map (· / "lib")).toList
+  if System.Platform.isOSX then beside.map (· / "libLLVM.dylib")
+  else
+    let system : List FilePath := List.map FilePath.mk
+      [s!"/usr/lib/llvm-{major}/lib", s!"/usr/lib/llvm{major}/lib", "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib"]
+    (beside ++ (bin.parent.map (· / "lib64")).toList ++ system).flatMap fun d =>
+        [d / "libLLVM.so", d / s!"libLLVM-{major}.so", d / s!"libLLVM.so.{major}", d / s!"libLLVM.so.{major}.1"]
+
 /-- The libLLVM that compiles in this process in place of the tool `opt` (`CLEVER_LIBLLVM`,
-else the library installed beside it), if it loads and is of the same major version.
+else the library installed with it), if it loads and is of the same major version.
 `CLEVER_LLVM_INPROC=0` runs the tools. -/
 private def inProcess? (opt : String) : IO (Option FilePath) := do
   if (← IO.getEnv "CLEVER_LLVM_INPROC") == some "0" then return none
-  let lib ← match ← IO.getEnv "CLEVER_LIBLLVM" with
-    | some path => pure (FilePath.mk path)
+  let major ← toolMajor opt
+  let libs ← match (← IO.getEnv "CLEVER_LIBLLVM").filter (!·.isEmpty) with
+    | some path => pure [FilePath.mk path]
     | none =>
-      let real ← try IO.FS.realPath opt catch _ => pure opt
-      let some prefix_ := real.parent.bind (·.parent) | return none
-      pure (prefix_ / "lib" / "libLLVM.dylib")
-  unless ← lib.pathExists do return none
-  let major := (← InProcess.load lib.toString).toNat
-  return if major != 0 && major == (← toolMajor opt) then some lib else none
+      let real ← try IO.FS.realPath opt catch _ => pure (FilePath.mk opt)
+      pure ((real.parent.map (libraries · major)).getD [])
+  -- (the first that is there: a process loads one)
+  let some lib ← libs.findM? (·.pathExists) | return none
+  let loaded := (← InProcess.load lib.toString).toNat
+  return if loaded != 0 && loaded == major then some lib else none
 
 /-- How to optimize and link the modules. -/
 structure Level where
@@ -246,9 +297,7 @@ def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain := do
   -- and turns predictable searches and sorts into chains of selects.
   let cpu := if darwin then #["-mcpu=apple-m1"] else #[]
   let archFlags := cpu ++ (if arm then #["-mattr=-outline-atomics"] else #[])
-  -- Only for Mach-O is libLLVM's object the one `llc -function-sections -data-sections`
-  -- writes (which the C API cannot ask for).
-  let lib? ← if darwin then inProcess? opt else pure none
+  let lib? ← inProcess? opt
   let tools := (← try Pkg.Build.fileStamp opt catch _ => pure opt) ++ "\n" ++
     (← try Pkg.Build.fileStamp llc catch _ => pure llc) ++
     (← match lib? with
@@ -256,7 +305,7 @@ def toolchain (platform : Core.Platform) (cfg : Level) : IO Toolchain := do
       | none => pure "")
   -- the compiler's identity: a module's key stands for its text only for the same printer
   let compiler ← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)
-  let stamp := s!"clever-llvm-obj v2\n{compiler}\n{Hash.Fast.hexStr tools}\n{cfg.opt}|{triple}|{" ".intercalate archFlags.toList}\n"
+  let stamp := s!"clever-llvm-obj v3\n{compiler}\n{Hash.Fast.hexStr tools}\n{cfg.opt}|{triple}|{" ".intercalate archFlags.toList}\n"
   return { opt, llc, triple, cpu, archFlags, lib?, stamp }
 
 /-- Where each module's object is cached, printing those that are not there (all of them with
@@ -385,6 +434,86 @@ def buildShards (parts : Array CGU.Part) (out : String) (platform : Core.Platfor
     IO.eprintln s!"clever LLVM: {e}"
     return 2
 
+/-- The runtime's declarations for `plan`, kept beside the objects by an earlier build. -/
+private def abiPath (p : Plan) : IO FilePath := do
+  let root ← Pkg.Build.cacheRoot
+  return Pkg.Build.entryPath (root / "llvm-abi")
+    (Hash.Fast.hexStr s!"abi v1\n{← Pkg.Build.compilerId root}\n{p.envKey}") ""
+
+/-- The cached and the printed modules of a plan, as `prepare` gives them. With the caches, a
+program whose runtime was compiled before does not lower it again. -/
+private def units (p : Plan) (tc : Toolchain) (useCache all : Bool) :
+    IO (Except String (Array Pkg.Build.CodeUnit)) := do
+  unless useCache && p.fullRuntime && p.shards > 1 do
+    match ← IO.lazyPure fun _ => p.parts with
+    | .error e => return .error e
+    | .ok parts => return ← prepare parts tc useCache all
+  let path ← abiPath p
+  let abi? ← try pure (CGU.RuntimeAbi.parse? (← IO.FS.readFile path)) catch _ => pure none
+  match ← IO.lazyPure fun _ => p.parts abi? with
+  | .error e => return .error e
+  | .ok parts =>
+    let r ← prepare parts tc useCache all
+    if abi?.isNone then
+      if let .ok us := r then if us.any (·.ir.isSome) then
+        if let .ok rt := p.runtime.get.get then
+          try Pkg.Build.writeAtomic path (CGU.runtimeAbi rt.flow).render.toUTF8 catch _ => pure ()
+    return r
+
+/-! ## wasm32 through clang -/
+
+/-- clang for the wasm route and its identity: `CLEVER_CC` if set, else the first candidate whose
+`--print-targets` lists wasm32 (Homebrew's LLVM first, which ships wasm-ld). Homebrew's is the
+compiler itself, so what it answered is remembered while it is the same file; another may be a
+shim in front of one that changes, so it is asked each time, and no ticket is written. -/
+private def wasmCC : IO (Option (String × String)) := do
+  if let some cc := (← IO.getEnv "CLEVER_CC").filter (!·.isEmpty) then
+    Pkg.Direct.refuse
+    return some (cc, ← Pkg.Build.ccId cc)
+  let ask (cc : String) : IO String := do
+    try
+      let o ← IO.Process.output { cmd := cc, args := #["--print-targets"] }
+      if o.exitCode == 0 && (o.stdout.splitOn "wasm32").length > 1 then return ← Pkg.Build.ccId cc
+    catch _ => pure ()
+    return "none"
+  for cc in ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"] do
+    Pkg.Direct.file cc
+    unless ← (cc : FilePath).pathExists do continue
+    let id ← Pkg.Build.digestOnce (← Pkg.Build.cacheRoot) "wasm-cc" cc
+      (fun s => s == "none" || Pkg.Build.isHex 32 s) (ask cc)
+    if id != "none" then return some (cc, id)
+  Pkg.Direct.refuse
+  let id ← ask "clang"
+  return if id == "none" then none else some ("clang", id)
+
+/-- Compile and link the wasm32 C `csrc` into `out` with clang and these flags, or copy what the
+same clang, linker, flags and C made before (`wasm/` of the build cache). An error is a message
+and an exit code. -/
+def wasmFromC (csrc : String) (flags : List String) (out : FilePath) (useCache : Bool := true) :
+    IO (Except String Unit) := do
+  let some (cc, id) ← wasmCC
+    | return .error "no clang with the wasm32 target found; set CLEVER_CC"
+  let ld ← match ← locate "wasm-ld" with
+    | some p => pure ((← Pkg.Build.fileIdentity p).getD "")
+    | none => pure ""
+  -- (the linker names the module after the output file)
+  let entry := Pkg.Build.entryPath ((← Pkg.Build.cacheRoot) / "wasm")
+    (Hash.Fast.hexStr s!"clever-wasm v1\n{id}\n{ld}\n{" ".intercalate flags}\n{out.fileName}\n{csrc}") ".wasm"
+  if useCache && (← entry.pathExists) then
+    Pkg.Build.copyFile entry out false
+    return .ok ()
+  let r ← IO.FS.withTempDir fun dir => do
+    let c := dir / "module.c"
+    IO.FS.writeFile c csrc
+    IO.Process.output { cmd := cc, args := (flags ++ ["-x", "c", c.toString, "-o", out.toString]).toArray }
+  unless r.stderr.isEmpty do IO.eprint r.stderr
+  if r.exitCode != 0 then return .error s!"{cc} failed (exit {r.exitCode})"
+  -- (a build that warned warns again)
+  if !r.stderr.isEmpty then Pkg.Direct.refuse
+  else if useCache then
+    try Pkg.Build.copyFile out entry false catch _ => pure ()
+  return .ok ()
+
 /-- This backend for `Pkg.Build` (`clever build`): its identity in the whole-build key is what
 `link` reads of the machine, the tools and the SDK. `forced`: an explicit `--llvm`. -/
 def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : String) :
@@ -398,19 +527,19 @@ def native (cfg : Level) (cgu : Option Nat) (forced keep : Bool) (platform : Str
       pure s!"{← try Pkg.Build.fileStamp "/usr/bin/ld" catch _ => pure ""} {sdk} {version}"
     else stamp "ld.lld"
   return {
-    id := s!"llvm v2 {platform} {reprStr cfg} cgu={cgu}\n{← stamp "opt"}\n{← stamp "llc"}\n{system}"
+    id := s!"llvm v3 {platform} {reprStr cfg} cgu={cgu}\n{← stamp "opt"}\n{← stamp "llc"}\n{system}"
     forced, keep
     emit := fun core m host pf useCache all => do
       -- loading libLLVM takes as long as planning the units: side by side
       let tc ← IO.asTask (toolchain pf cfg)
-      match ← IO.lazyPure fun _ => emitExe core m host pf cgu (cfg.opt != "-O0") with
+      match ← IO.lazyPure fun _ => plan core m host pf cgu (cfg.opt != "-O0") (!cfg.strip && !keep) with
       | .error e => return .error e
-      | .ok parts =>
-        let units ← prepare parts (← IO.ofExcept tc.get) useCache all
+      | .ok p =>
+        let r ← units p (← IO.ofExcept tc.get) useCache all
         -- a build ends with its process: releasing the program here, reference by reference,
         -- costs as much as planning the units (`Main.finish`, `CLEVER_CLEAN_EXIT`)
-        if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (core, m, parts)
-        return units
+        if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (core, m, p)
+        return r
     link := fun units out pf ll jobs => do
       let u ← link units out.toString pf ll cfg jobs
       return (u.cached, u.compiled) }
