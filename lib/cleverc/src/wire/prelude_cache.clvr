@@ -1,0 +1,51 @@
+package cleverc
+
+import self.syntax.*
+import self.flow.{FReader,flowIndex,FI,putNat}
+import self.pkg.{readText,readBinary,writeAtomic}
+import self.base.{imageHash,imageValid,imageSeal}
+
+data PreludeStore(val dir: String,val suffix: String)
+data PreludePart(val ids: Buf<U64>,val tokens: Buf<Token>)
+
+// Images contain a standalone arena, never parser state or user declarations.
+// The token stream is only needed for intrinsic dependencies and Json maps.
+partial fun appendImage(p: &mut Parsed,b: Bytes,key: U64): PreludePart? {
+  if (!imageValid(b)) { return null }
+  var r = FReader(b,Buf<U64>.zeros(2),flowIndex(0),true,Buf<Buf<FI>>())
+  if (r.readNat() != key) { return null }
+  val a = ImageBase(p.arena.types.len,p.arena.exprs.len,p.arena.lvalues.len,p.arena.stmts.len,p.arena.decls.len)
+  val s = loadSyntaxArena(r,a)
+  val ids = loadBufU64decls(r,a)
+  val ts = loadBufToken(r,a)
+  if (r.failed() || r.pos[0]+8 != r.bytes.len) { return null }
+  p.arena.types.append(s.types)
+  p.arena.exprs.append(s.exprs)
+  p.arena.lvalues.append(s.lvalues)
+  p.arena.stmts.append(s.stmts)
+  p.arena.decls.append(s.decls)
+  Some(PreludePart(ids,ts))
+}
+partial fun preludePart(p: &mut Parsed,fs: &mut Fs,root: &String,n: &String,store: &PreludeStore): Result<PreludePart,String> {
+  val src = readText(fs,"${root}Clever/Prelude/$n.clvr")?
+  val key = imageHash(src.utf8,src.utf8.len)
+  val file = "${store.dir}/${imageVersion()}-$n-$key.img"
+  val hit = readBinary(fs,file)
+  if (hit is Ok) {
+    val part = appendImage(p,hit.value.share(),key)
+    if (part != null) { return Ok(part) }
+  }
+  val ts = tokenize(src)?
+  val parsed = parseTokens(ts.share())?
+  var b = Bytes()
+  putNat(b,key)
+  saveSyntaxArena(b,parsed.arena)
+  saveBufU64decls(b,parsed.program.decls)
+  if (n == "hw" || n == "gpu" || n == "text" || n == "json") { saveBufToken(b,ts) }
+  else { putNat(b,0) }
+  imageSeal(b)
+  // A read-only toolchain can still compile from source.
+  val saved = writeAtomic(fs,file,b,store.suffix)
+  val part = appendImage(p,b,key) ?: return Err("failed to relocate prelude $n")
+  Ok(part)
+}

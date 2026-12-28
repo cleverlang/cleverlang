@@ -29,7 +29,7 @@ partial fun mirrorArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
   }
   Ok(args)
 }
-partial fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &FModule,opts: &MirrorOptions): Result<MirrorBundle,String> {
+suspend fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &FModule,opts: &MirrorOptions,c: &mut Clock): Result<MirrorBundle,String> {
   val args = mirrorArgsBytes(checked)?
   var shared = false
   var guarded = false
@@ -52,9 +52,10 @@ partial fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &F
     }
   }
   val root = opts.root.share()
-  val sys = wireSystem(fs,root,opts.target != "linux-x86_64",opts.target == "darwin-arm64",full.limits.heap,shared,guarded)?
-  val options = MirrorOptions(opts.root.share(),opts.target.share(),true,false)
-  var result = mirrorCheck(sys.ast.share(),options)?
+  val sys = wireSystem(fs,root,opts.target != "linux-x86_64",opts.target == "darwin-arm64",full.limits.heap,shared,guarded,opts.store(c))?
+  val options = MirrorOptions(opts.root.share(),opts.target.share(),true,false,opts.cache.share(),false,opts.jobs)
+  var time = PhaseTimes(c.now(),MfStats(0,0,0,0))
+  var result = mirrorCheck(sys.ast.share(),options,c,time)?
   for (i in 0u64 until result.program.funcs.len) {
     val f = result.program.funcs[i].share()
     val n = f.name.share()
@@ -64,7 +65,7 @@ partial fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &F
       result.program.funcs[i].isExport = true
     }
   }
-  val sm = mirrorFlow(result,options)?
+  val sm = mirrorFlow(fs,result,options,c,time)?
   var roots = flowIndex(sm.funcs.len)
   for (j in 0u64 until sm.funcs.len) {
     if (sm.funcs[j].exportName.present) { roots.add(sm.funcs[j].exportName.text.share()) }
