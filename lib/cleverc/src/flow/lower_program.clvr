@@ -44,6 +44,22 @@ partial fun MfEnv.boolBytes(&this,f: &MfFunc): Bool {
 }
 // `f$taskK$spawn` starts a task of this program, so what it writes crosses no host boundary.
 partial fun mfSpawnExtern(f: &MfFunc): Bool = f.isExtern && f.isSuspend && mfSuffix(f.name,b"$spawn")
+// The variables whose address the body gives to a task.
+partial fun MfCore.spawnMutVars(&this,body: U64): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var ids = Buf<U64>()
+  this.walkExpr(body,ids)
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (e is MfExpr.Call && mfSuffix(e.callee,b"$spawn")) {
+      for (k in 0u64 until e.args.len) {
+        val a = e.args[k]
+        if (a is MfCallArg.RefMut) { out.push(this.root(a.p)) }
+      }
+    }
+  }
+  out
+}
 partial fun MfEnv.importResults(&this,f: &MfFunc): Buf<FTy> {
   var ts = this.resultVTys(f.ret)
   if (this.boolBytes(f)) { for (j in 0u64 until ts.len) { if (ts[j].w == 1 && ts[j].lanes == 0) { ts[j] = mfBv(8) } } }
@@ -172,6 +188,7 @@ partial fun mfLowerFunc(m: &mut FModule,notes: &mut MfNotes,c: &MfEnv,f: &MfFunc
   if (!g.sret) { g.results = c.resultVTys(f.ret) }
   if (wrapper) { b.wrapper(c,f,g,target) }
   else {
+    b.spawnMut = c.core.spawnMutVars(f.body.id)
     if (c.opts.assumes) { b.assumeEntry(c,f) }
     if (f.recGroup.len != 0) {
       for (j in 0u64 until f.decreases.len) {

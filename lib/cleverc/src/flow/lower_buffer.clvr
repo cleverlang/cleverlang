@@ -44,6 +44,16 @@ partial fun MfLower.stableValue(&mut this,c: &MfEnv,id: U64): FOp {
   val v = this.value(c,id)
   this.stabilize(v)
 }
+// The cell of `p`, with the element `v` parked while the place is evaluated.
+partial fun MfLower.cellPast(&mut this,c: &MfEnv,p: U64,ty: U64,v: &MfElem): FAddr {
+  var held = Buf<FOp>()
+  if (c.ownsHeap(ty) && c.core.exitsP(p)) {
+    if (v.agg) { this.parkAt(c,v.tmp,ty,held) } else { this.parkHandle(c,v.v,ty,held) }
+  }
+  val a = this.bufCell(c,p)
+  this.unpark(held)
+  a
+}
 partial fun MfLower.bufElem(&mut this,c: &MfEnv,ty: U64,id: U64): MfElem {
   if (mfIsAgg(c.core.types[ty])) { return MfElem(true,this.aggCopy(c,id),mfAbsent()) }
   MfElem(false,mfAddr(mfAbsent(),0),this.stableValue(c,id))
@@ -65,7 +75,7 @@ partial fun MfLower.bufResize(&mut this,c: &MfEnv,p: U64,args: &Buf<U64>,truncat
   val ty = c.elem(p)
   val k = this.stableValue(c,args[0])
   val f = if (truncate) MfElem(false,mfAddr(mfAbsent(),0),mfAbsent()) else this.bufElem(c,ty,args[1])
-  val cell = this.bufCell(c,p)
+  val cell = if (truncate) this.bufCell(c,p) else this.cellPast(c,p,ty,f)
   val h = this.cellHandle(cell)
   val len = this.lenOf(h)
   val shrink = this.bin(15,64,k,len,b"shrink")
@@ -189,7 +199,7 @@ partial fun MfLower.bufOp(&mut this,c: &MfEnv,ty: U64,op: &MfSliceOp,ps: &Buf<U6
       n = mfBytes(op.w)
       if (op.bigEndian) { v.v = this.byteSwap(op.w,v.v) }
     }
-    val cell = this.bufCell(c,p)
+    val cell = if (op is MfSliceOp.BufPush) this.cellPast(c,p,et,v) else this.bufCell(c,p)
     val h = this.cellHandle(cell)
     val len = this.lenOf(h)
     val next = this.bin(0,64,len,lword(n.toU128()),b"len")
