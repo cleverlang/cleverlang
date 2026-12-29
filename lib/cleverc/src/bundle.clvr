@@ -59,6 +59,22 @@ partial fun mainArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
   }
   Ok(args)
 }
+partial fun importPrefix(imports: &FlowIndex,p: &Bytes): Bool {
+  for (j in 0u64 until imports.keys.len) { if (lprefix(imports.keys[j],p)) { return true } }
+  false
+}
+// Do tasks of the module park on descriptors? It makes a wait key of that kind (coro.clvr).
+partial fun fdTasks(m: &FModule): Bool {
+  for (j in 0u64 until m.funcs.len) {
+    val at = mfAll(m.bodies,m.funcs[j].body)
+    for (k in 0u64 until at.len) {
+      val i = m.bodies[at[k].id][at[k].index].share()
+      if (i is FI.Bin) { if (i.op == 7 && (ioKey(i.a) || ioKey(i.b))) { return true } }
+    }
+  }
+  false
+}
+partial fun ioKey(o: FOp): Bool = o.w != 0 && o.w != 255 && (o.v == 5u128 << 60 || o.v == 6u128 << 60)
 suspend fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &FModule,opts: &MirrorOptions,c: &mut Clock): Result<MirrorBundle,String> {
   val args = mirrorArgsBytes(checked)?
   var shared = false
@@ -82,7 +98,15 @@ suspend fun mirrorBundle(fs: &mut Fs,checked: &ElabOutput,full: &FModule,app: &F
     }
   }
   val root = opts.root.share()
-  val sys = wireSystem(fs,root,opts.target != "linux-x86_64",opts.target == "darwin-arm64",full.limits.heap,shared,guarded,opts.store(c))?
+  val darwin = opts.target == "darwin-arm64"
+  val domains = importPrefix(imports,b"clever_domain_")
+  val addon = importPrefix(imports,b"clever_addon_")
+  // the LLVM printer does not end a domain at a failed check, nor link a program dynamically
+  if (domains) { return Err("not implemented yet: `Threads` in an executable") }
+  if (addon) { return Err("not implemented yet: `NativeAddon` in an executable") }
+  val ring = !darwin && imports.find(b"clever_net_poller") != 0 && !fdTasks(app)
+  val host = WireHost(opts.target != "linux-x86_64",darwin,full.limits.heap,shared || domains,guarded,ring,addon,domains)
+  val sys = wireSystem(fs,root,host,opts.store(c))?
   val options = MirrorOptions(opts.root.share(),opts.target.share(),true,false,opts.cache.share(),false,opts.jobs)
   var time = PhaseTimes(c.now(),MfStats(0,0,0,0))
   var none = PassFacts(false)
