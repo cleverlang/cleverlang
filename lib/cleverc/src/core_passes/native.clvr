@@ -175,12 +175,12 @@ partial fun mnRewriteFunc(ir: &mut MpIR, ps: &Buf<MpPair>, f: &MpFunc, didChange
     f.hostSig.share()
   )
 }
-partial fun mpNativeApplyMut(p: &mut MpProgram) {
+suspend fun mpNativeApplyMut(p: &mut MpProgram, jobs: U64) {
   val ps = mnPairs(p)
   if (ps.len == 0) { return }
-  val ix = mpPairMap(ps)
+  val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_CALLSIN, mpPairMap(ps)), jobs)
   for (i in 0u64 until p.funcs.len) {
-    if (mpFuncCallsIn(p.ir, ix, p.funcs[i])) {
+    if (scan.has(i)) {
       val f = p.funcs[i].share()
       var didChange = false
       val nf = mnRewriteFunc(p.ir, ps, f, didChange)
@@ -212,10 +212,16 @@ partial fun mpNativeApply(p: &MpProgram): MpProgram {
     p.caps.share()
   )
 }
-partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String {
+// do these functions have the names, in this order?
+partial fun mnSameNames(group: &Buf<String>, names: &Buf<String>): Bool {
+  if (group.len != names.len) { return false }
+  for (i in 0u64 until names.len) { if (group[i] != names[i]) { return false } }
+  true
+}
+suspend fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>, jobs: U64): String {
   val pairs = mnPairs(p)
   if (pairs.len == 0) { return "" }
-  val before = mrGraph(p.ir, p.funcs, Buf<MpPair>(), true)
+  val before = mpGraph(p.ir, p.funcs, true, jobs)
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     val candidate = f.flags.native.share()
@@ -230,14 +236,14 @@ partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String {
   }
   // Append the substituted bodies to the arena for the check, then remove them.
   val nodeMark = p.ir.nodes.len
-  val ix = mpPairMap(pairs)
+  val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_CALLSIN, mpPairMap(pairs)), jobs)
   var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
   for (i in 0u64 until p.funcs.len) {
     val old = p.funcs[i].share()
     var didChange = false
-    fs.push(if (mpFuncCallsIn(p.ir, ix, old)) mnRewriteFunc(p.ir, pairs, old, didChange) else old)
+    fs.push(if (scan.has(i)) mnRewriteFunc(p.ir, pairs, old, didChange) else old)
   }
-  val graph = mrGraph(p.ir, fs, Buf<MpPair>(), true)
+  val graph = mpGraph(p.ir, fs, true, jobs)
   val cs = mpSccs(graph)
   for (i in 0u64 until cs.len) {
     val comp = cs[i].share()
@@ -245,6 +251,8 @@ partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String {
       val names = mrNames(p.funcs, comp)
       for (j in 0u64 until comp.len) {
         val group = p.funcs[graph.first[comp[j]]].recGroup.share()
+        // a group has the names of its functions as they are declared, and so has names
+        if (mnSameNames(group, names)) { continue }
         for (k in 0u64 until names.len) {
           if (!mpHas(group, names[k])) {
             val shown = mpJoin(names, " → ", true)
@@ -258,24 +266,20 @@ partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String {
       }
     }
   }
-  var info = Buf<MpInfo>()
-  mpInfoOf(p.ir, fs, info)
-  for (i in 0u64 until info.len) {
-    if (info[i].hasPar) {
-      var sub = p.share()
-      sub.funcs = fs.share()
-      val r = mpParRun(sub)
-      when (r) {
-        is Err -> { return r.error.share() }
-        is Ok -> {
-          val prog = r.value.share()
-          val msg = mvParCheck(prog, mpHeapEnv(prog), true)
-          p.ir.nodes.truncate(nodeMark)
-          return msg
-        }
+  val par = mpScan(p.ir, fs, mpHasPar(), jobs)
+  var msg = ""
+  if (par.any()) {
+    var sub = p.share()
+    sub.funcs = fs
+    val r = mpParPass(sub, false, false)
+    when (r) {
+      is Err -> { return r.error.share() }
+      is Ok -> {
+        val prog = r.value.share()
+        msg = mvParCheck(prog, mpHeapEnv(prog), true)
       }
     }
   }
   p.ir.nodes.truncate(nodeMark)
-  ""
+  msg
 }

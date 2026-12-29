@@ -1,7 +1,16 @@
 package cleverc
 
+// Each type is erased once: `erased` holds the result of those done so far.
 partial fun mpEraseTy(ir: &mut MpIR, id: U64): U64 {
   if (id == 0) { return 0 }
+  while (ir.erased.len < id) { ir.erased.push(0) }
+  if (ir.erased[id - 1] == 0) {
+    val t = mpEraseTyNew(ir, id)
+    ir.erased[id - 1] = t
+  }
+  ir.erased[id - 1]
+}
+partial fun mpEraseTyNew(ir: &mut MpIR, id: U64): U64 {
   val t = ir.ty(id)
   val mapTy = t.kind == "adt" && t.name == "std\$Map" && t.args.len == 2
   val setTy = t.kind == "adt" && t.name == "std\$Set"
@@ -58,64 +67,45 @@ partial fun mpEraseData(ir: &mut MpIR, d: &MpData): MpData {
   }
   MpData(d.name.share(), fields, d.isEnum, vs, d.repr, d.tparams.share(), d.instOf.share(), d.align)
 }
-partial fun mpHasStr(ir: &MpIR, id: U64): Bool {
-  val t = ir.ty(id)
-  if (t.kind == "str" || (t.kind == "adt" && (t.name == "std\$Map" || t.name == "std\$Set"))) { return true }
-  for (i in 0u64 until t.args.len) { if (mpHasStr(ir, t.args[i])) { return true } }
-  false
-}
-partial fun mxSig(ir: &MpIR, ps: &Buf<MpParam>, ret: U64): Buf<U64>? {
-  var found = ret != 0 && mpHasStr(ir, ret)
+// the types of a signature that has a String, a Map or a Set. q: the types that are erased
+partial fun mxSig(q: &MpQuery, ps: &Buf<MpParam>, ret: U64): Buf<U64>? {
+  var found = !mqKept(q, ret)
   var ts = Buf<U64>()
   for (i in 0u64 until ps.len) {
-    if (mpHasStr(ir, ps[i].ty)) { found = true }
+    if (!mqKept(q, ps[i].ty)) { found = true }
     ts.push(ps[i].ty)
   }
   if (found) Some(ts) else null
 }
-partial fun mpEraseFunc(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, k: &mut MpKeep, old: &MpFunc): MpFunc {
-  val f = mpMapKept(ir, ds, m, k, old)
-  val ts = mxSig(ir, old.params, old.ret) ?: return f
-  MpFunc(
-    f.pos,
-    f.name.share(),
-    f.params.share(),
-    f.ret,
-    f.body,
-    f.flags.share(),
-    f.pres.share(),
-    f.posts.share(),
-    f.loopInvs.share(),
-    f.retLabels,
-    f.bindLabels.share(),
-    f.decreasesList.share(),
-    f.recGroup.share(),
-    f.eff,
-    f.tparams.share(),
-    f.instOf.share(),
-    f.bounds.share(),
-    Some(MpSig(ts, old.ret))
-  )
+partial fun mpEraseFuncs(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, q: &MpQuery, scan: &MpRecs, fs: &Buf<MpFunc>): Buf<MpFunc> {
+  var out = Buf<MpFunc>.withCapacity(fs.len)
+  for (i in 0u64 until fs.len) {
+    if (!scan.has(i)) { out.push(fs[i].share()) }
+    else {
+      val f = mpMapFunc(ir, ds, m, fs[i], false)
+      val ts = mxSig(q, fs[i].params, fs[i].ret)
+      if (ts == null) { out.push(f) } else { out.push(f.withSig(MpSig(ts.share(), fs[i].ret))) }
+    }
+  }
+  out
 }
-partial fun mpStringsErase(prog: MpProgram): MpProgram {
+partial fun mpEraseQuery(p: &MpProgram): MpQuery = mpChanges(p.ir, p.datas, Buf<MpPair>(), "erase", mpNoNames())
+// q: mpEraseQuery of the program. scan: its answers for the functions
+partial fun mpStringsErase(prog: MpProgram, q: &MpQuery, scan: &MpRecs): MpProgram {
   var p = prog
   var ir = p.takeIR()
   val m = mpMaps("erase")
-  var k = mpKeep("erase")
-  var fs = Buf<MpFunc>()
-  var gs = Buf<MpFunc>()
   var ct = Buf<MpCt>()
   var cs = Buf<MpConst>()
   var ls = Buf<MpLaw>()
   var xs = Buf<MpInst>()
   var ds = Buf<MpData>()
   for (i in 0u64 until p.datas.len) { ds.push(mpEraseData(ir, p.datas[i])) }
-  for (i in 0u64 until p.funcs.len) { fs.push(mpEraseFunc(ir, p.datas, m, k, p.funcs[i])) }
-  for (i in 0u64 until p.generics.len) { gs.push(mpEraseFunc(ir, p.datas, m, k, p.generics[i])) }
-  for (i in 0u64 until p.ctFuncs.len) { ct.push(MpCt(
-    p.ctFuncs[i].name.share(),
-    mpEraseFunc(ir, p.datas, m, k, p.ctFuncs[i].f)
-  )) }
+  val fs = mpEraseFuncs(ir, p.datas, m, q, scan, p.funcs)
+  val gs = mpEraseFuncs(ir, p.datas, m, q, mpScanSeq(ir, p.generics, q), p.generics)
+  val cfs = mpCtFuncs(p)
+  val cts = mpEraseFuncs(ir, p.datas, m, q, mpScanSeq(ir, cfs, q), cfs)
+  for (i in 0u64 until p.ctFuncs.len) { ct.push(MpCt(p.ctFuncs[i].name.share(), cts[i].share())) }
   for (i in 0u64 until p.consts.len) {
     val c = p.consts[i].share()
     val ty = mpEraseTy(ir, c.ty)
@@ -125,7 +115,7 @@ partial fun mpStringsErase(prog: MpProgram): MpProgram {
   for (i in 0u64 until p.laws.len) {
     val l = p.laws[i].share()
     val ps = mpMapParams(ir, p.datas, m, l.params)
-    val ts = mxSig(ir, l.params, 0)
+    val ts = mxSig(q, l.params, 0)
     val claim = mpMapExprX(ir, p.datas, m, l.claim)
     ls.push(MpLaw(l.pos, l.name.share(), ps, claim, l.proof.share(), l.proofPos, ts))
   }
