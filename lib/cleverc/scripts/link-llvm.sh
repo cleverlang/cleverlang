@@ -36,7 +36,7 @@ else
   first="$ll"
 fi
 
-triple=$(sed -n '1s/^target triple = "\([^"]*\)"$/\1/p' "$first")
+triple=$(sed -n '1,2s/^target triple = "\([^"]*\)"$/\1/p' "$first")
 case "$triple" in
   arm64-apple-macos15.0|aarch64-unknown-linux-gnu) arch=-mattr=-outline-atomics;;
   x86_64-unknown-linux-gnu) arch=;;

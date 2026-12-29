@@ -136,6 +136,8 @@ Counts include comments and blank lines. Each linked file is followed by its own
 - [`executor.clvr`](executor.clvr) 678 lines
 - [`expand_cost.clvr`](expand_cost.clvr) 205 lines
 - [`native.clvr`](native.clvr) 64 lines
+- Passes since 0.4.0, run by `mfCachedOptimize` (Optimize.lean order): [`opt_kernel.clvr`](opt_kernel.clvr) specialiseKernels, [`linear_decide.clvr`](linear_decide.clvr) decided branches, [`opt_mod.clvr`](opt_mod.clvr) reduceU128Mod, [`opt_cow.clvr`](opt_cow.clvr) CoWHoist, [`opt_push.clvr`](opt_push.clvr) PushStrip, [`opt_bytes.clvr`](opt_bytes.clvr) ByteLoop, [`opt_version.clvr`](opt_version.clvr) LoopVersion, [`opt_agg.clvr`](opt_agg.clvr) SmallAgg, [`opt_slots.clvr`](opt_slots.clvr) StackSlots. PostCheck, SplitVec (wasm) and Relower (incremental builds) are not mirrored.
+- [`no_abort_tasks.clvr`](no_abort_tasks.clvr) task roots and stack needs of NoAbort.lean
 - [`opt_float.clvr`](opt_float.clvr) 164 lines
 - [`opt_nat.clvr`](opt_nat.clvr) 127 lines
 - [`opt_words.clvr`](opt_words.clvr) 64 lines

@@ -1,6 +1,15 @@
 package cleverc
 
 
+data MfCopies(val from: Buf<FOp>,val to: Buf<FOp>)
+partial fun mfCopies(): MfCopies = MfCopies(Buf<FOp>(),Buf<FOp>())
+partial fun MfCopies.args(&this,ps: &Buf<U64>): Buf<FOp> {
+  var xs = mfLocals(ps)
+  for (j in 0u64 until xs.len) {
+    for (k in 0u64 until this.from.len) { if (leq(this.from[k],xs[j])) { xs[j] = this.to[k]; break } }
+  }
+  xs
+}
 partial fun MfEnv.checks(&this,id: U64,vc: Bool): Bool {
   val t = this.core.types[id].share()
   if (t is MfTy.Bool || t is MfTy.Adt || t is MfTy.Str) { return true }
@@ -18,7 +27,50 @@ partial fun MfEnv.checks(&this,id: U64,vc: Bool): Bool {
   }
   false
 }
-partial fun MfLower.checkHostElements(&mut this,c: &MfEnv,ty: U64,base: FAddr,len: FOp) {
+// The labels of an element of an array, slice or `Buf` labelled `l`.
+partial fun MfEnv.elemLabels(&this,l: U64): U64 {
+  val x = this.core.labels[l].share()
+  if (x is MfLabels.Elems) x.elem else l
+}
+// The labels of a field declared with labels `fl`, in a value labelled `l`.
+partial fun MfEnv.partLabels(&this,l: U64,fl: U64): U64 {
+  val x = this.core.labels[l].share()
+  if (x is MfLabels.Leaf && x.secret) l else fl
+}
+// Does a value of type `id` hold a `Secret<Bool>` in its own memory, not behind a handle?
+partial fun MfEnv.holdsSecretBool(&this,l: U64,id: U64,seen: &Buf<Bytes>): Bool {
+  val t = this.core.types[id].share()
+  if (t is MfTy.Bool) { return this.labelsSecret(l) }
+  if (t is MfTy.Array) { return t.len > 0 && this.holdsSecretBool(this.elemLabels(l),t.elem,seen) }
+  if (t is MfTy.Record) {
+    if (mfNamed(seen,t.name)) { return false }
+    var path = seen.share()
+    path.push(t.name.share())
+    val fs = this.layout[id].fields.share()
+    for (j in 0u64 until fs.len) { if (this.holdsSecretBool(this.partLabels(l,fs[j].labels),fs[j].ty,path)) { return true } }
+  }
+  if (t is MfTy.Adt) {
+    if (mfNamed(seen,t.name)) { return false }
+    var path = seen.share()
+    path.push(t.name.share())
+    for (k in 0u64 until this.layout[id].variants.len) {
+      val fs = this.layout[id].variants[k].defn.fields.share()
+      for (j in 0u64 until fs.len) {
+        if (!fs[j].boxed && this.holdsSecretBool(this.partLabels(l,fs[j].labels),fs[j].ty,path)) { return true }
+      }
+    }
+  }
+  false
+}
+// The scalar or record elements of nested fixed arrays: what unrolling their check costs.
+partial fun MfEnv.arrayLeaves(&this,id: U64): U64 {
+  val t = this.core.types[id].share()
+  if (t is MfTy.Array) t.len*this.arrayLeaves(t.elem) else 1u64
+}
+// Up to this many elements of a fixed array are checked one after the other, more in a loop.
+const HOST_UNROLL: U64 = 16u64
+// l: the labels of the elements. ro: see checkHostValue.
+partial fun MfLower.checkHostElements(&mut this,c: &MfEnv,ty: U64,base: FAddr,len: FOp,l: U64,ro: Bool) {
   if (!c.checks(ty,true)) { return }
   val size = c.layout[ty].size
   val idx = this.fresh(mfBv(64),b"hi",true)
@@ -29,7 +81,7 @@ partial fun MfLower.checkHostElements(&mut this,c: &MfEnv,ty: U64,base: FAddr,le
   val done = this.bin(18,64,lloc(idx),len,b"hdone")
   this.emit(FI.BrIf(done,exit.share()))
   val ea = this.indexAddr(base,lloc(idx),if (size == 0) 1u64 else size)
-  this.checkHostValue(c,true,ty,ea)
+  this.checkHostValue(c,true,ty,ea,l,ro)
   val next = this.bin(0,64,lloc(idx),lword(1),b"hnext")
   this.emit(FI.Mov(idx,next))
   this.finishLoop(saved,exit,lp)
@@ -79,10 +131,22 @@ partial fun mfHostFields(t: &MfTy,v: &MfVariantDef): Buf<U64> {
   }
   fs
 }
-partial fun MfLower.checkHostValue(&mut this,c: &MfEnv,vc: Bool,ty: U64,a: FAddr) {
+// l: the declared labels of the value. A `Secret<Bool>` byte is never tested, since a trap on it
+// would be a branch on a secret: it is replaced by its low bit. ro: the memory may not be written
+// (elements of a `&Slice`), and such a byte is left as it is.
+partial fun MfLower.checkHostValue(&mut this,c: &MfEnv,vc: Bool,ty: U64,a: FAddr,l: U64,ro: Bool) {
   if (!c.checks(ty,vc)) { return }
   val t = c.core.types[ty].share()
   if (t is MfTy.Bool) {
+    if (c.labelsSecret(l)) {
+      if (!ro) {
+        val b = this.fresh(mfBv(8),b"byte",false)
+        this.emit(FI.Load(b,8,a))
+        val bit = this.bin(6,8,lloc(b),FOp(8,1),b"bit")
+        this.emit(FI.Store(8,a,bit))
+      }
+      return
+    }
     val d = this.fresh(mfBv(8),b"byte",false)
     this.emit(FI.Load(d,8,a))
     this.check(17,8,lloc(d),FOp(8,1),b"bad",12)
@@ -98,50 +162,62 @@ partial fun MfLower.checkHostValue(&mut this,c: &MfEnv,vc: Bool,ty: U64,a: FAddr
     this.boundaryOk(b"strIsUtf8",mfArgs(ptr,len),b"utf8")
   }
   if (t is MfTy.Record) {
-    val l = c.layout[ty].share()
-    for (j in 0u64 until l.fields.len) { this.checkHostValue(c,vc,l.fields[j].ty,mfOffset(a,l.offsets[j])) }
+    val lay = c.layout[ty].share()
+    for (j in 0u64 until lay.fields.len) {
+      this.checkHostValue(c,vc,lay.fields[j].ty,mfOffset(a,lay.offsets[j]),c.partLabels(l,lay.fields[j].labels),ro)
+    }
     val k = c.funcs.find(ll2(t.name,b"$$ok"))
     if (vc && k != 0) {
-      val off = if (l.offsets.len == 0) 0u64 else l.offsets[0]
+      val off = if (lay.offsets.len == 0) 0u64 else lay.offsets[0]
       this.checkVC(c,c.core.program.funcs[k-1],mfOffset(a,off))
     }
   }
   if (t is MfTy.Array) {
-    val stride = c.layout[t.elem].size
-    for (j in 0u64 until t.len) { this.checkHostValue(c,true,t.elem,mfOffset(a,j*stride)) }
+    val el = c.elemLabels(l)
+    if (c.arrayLeaves(ty) > HOST_UNROLL) {
+      val base = this.materialize(a)
+      this.checkHostElements(c,t.elem,mfAddr(base,0),lword(t.len.toU128()),el,ro)
+    } else {
+      val stride = c.layout[t.elem].size
+      for (j in 0u64 until t.len) { this.checkHostValue(c,true,t.elem,mfOffset(a,j*stride),el,ro) }
+    }
   }
   if (t is MfTy.Buf) {
     val h = this.cellHandle(a)
     val len = this.lenOf(h)
-    this.checkHostElements(c,t.elem,mfAddr(h,32),len)
+    this.checkHostElements(c,t.elem,mfAddr(h,32),len,c.elemLabels(l),false)
   }
   if (t is MfTy.Adt) {
-    val l = c.layout[ty].share()
-    val w = l.tagWidth
+    val lay = c.layout[ty].share()
+    val w = lay.tagWidth
     val tag = this.fresh(mfBv(w),b"tag",false)
     this.emit(FI.Load(tag,w,a))
     var bad = mfAbsent()
-    for (j in 0u64 until l.variants.len) {
-      val test = this.bin(14,w,lloc(tag),FOp(w,l.variants[j].defn.discr),b"bad")
+    for (j in 0u64 until lay.variants.len) {
+      val test = this.bin(14,w,lloc(tag),FOp(w,lay.variants[j].defn.discr),b"bad")
       bad = if (bad.w == 255) test else this.bin(6,1,bad,test,b"bad")
     }
     val cond = this.need(bad)
     this.trapIf(cond,12)
-    for (j in 0u64 until l.variants.len) {
-      val v = l.variants[j].share()
+    for (j in 0u64 until lay.variants.len) {
+      val v = lay.variants[j].share()
       val ts = mfHostFields(t,v.defn)
       var check = false
       for (k in 0u64 until ts.len) { if (c.checks(ts[k],true)) { check = true } }
       if (check) {
         val hit = this.bin(13,w,lloc(tag),FOp(w,v.defn.discr),b"is")
         val saved = this.begin()
-        for (k in 0u64 until ts.len) { this.checkHostValue(c,true,ts[k],mfOffset(a,v.offsets[k])) }
+        for (k in 0u64 until ts.len) {
+          this.checkHostValue(c,true,ts[k],mfOffset(a,v.offsets[k]),c.partLabels(l,v.defn.fields[k].labels),ro)
+        }
         this.endGuard(saved,hit)
       }
     }
   }
 }
-partial fun MfLower.hostParams(&mut this,c: &MfEnv,f: &MfFunc,external: Bool) {
+// copies: the `&` parameters passed on as a copy with their secret `Bool`s normalized, since what
+// they point to is the host's.
+partial fun MfLower.hostParams(&mut this,c: &MfEnv,f: &MfFunc,external: Bool,copies: &mut MfCopies) {
   for (j in 0u64 until f.params.len) {
     val p = f.params[j].share()
     val ty = if (f.hostSig.present && j < f.hostSig.params.len) f.hostSig.params[j] else p.ty
@@ -150,14 +226,27 @@ partial fun MfLower.hostParams(&mut this,c: &MfEnv,f: &MfFunc,external: Bool) {
     if (check && c.checks(ty,external)) {
       val text = if (external) ll5(b"`&mut` parameter ",p.name,b" of extern `",f.name,b"`")
         else ll3(b"parameter ",p.name,b" from the host")
+      if (!external && p.mode is MfBorrowMode.Ref && c.holdsSecretBool(p.labels,ty,Buf<Bytes>())) {
+        val z = this.st.vars.names.find(p.name)
+        if (z != 0) {
+          val b = this.st.vars.values[z-1]
+          if (b is MfBinding.Mem) {
+            val to = this.allocaTy(c,p.ty,b"norm")
+            this.emit(FI.Memcpy(mfAddr(to,0),mfAddr(b.ptr,0),c.layout[p.ty].size))
+            this.bindVar(p.name,MfBinding.Mem(to))
+            copies.from.push(b.ptr)
+            copies.to.push(to)
+          }
+        }
+      }
       val saved = this.atSite(f.pos,text)
       val k = this.st.vars.names.find(p.name)
       if (k != 0) {
         val b = this.st.vars.values[k-1]
-        if (b is MfBinding.Mem) { this.checkHostValue(c,external,ty,mfAddr(b.ptr,0)) }
+        if (b is MfBinding.Mem) { this.checkHostValue(c,external,ty,mfAddr(b.ptr,0),p.labels,false) }
         if (b is MfBinding.Slice) {
           val ht = c.core.types[ty].share()
-          if (ht is MfTy.Slice) { this.checkHostElements(c,ht.elem,mfAddr(b.ptr,0),b.len) }
+          if (ht is MfTy.Slice) { this.checkHostElements(c,ht.elem,mfAddr(b.ptr,0),b.len,c.elemLabels(p.labels),!external && p.mode is MfBorrowMode.Ref) }
           else if (!external) { this.fail(b"Lower: non-slice host parameter") }
         }
       } else if (!external) { this.fail(ll5(b"Lower: parameter ",p.name,b" of ",f.name,b" is not in memory")) }
@@ -169,13 +258,14 @@ partial fun MfLower.hostResult(&mut this,c: &MfEnv,f: &MfFunc,g: &FFunc,ret: &Bu
   val ty = if (f.hostSig.present) f.hostSig.ret else f.ret
   if (c.checks(ty,true)) {
     val saved = this.atSite(f.pos,ll3(b"result of extern `",f.name,b"`"))
-    if (g.sret) { this.checkHostValue(c,true,ty,mfAddr(lloc(g.params[0]),0)) }
+    if (g.sret) { this.checkHostValue(c,true,ty,mfAddr(lloc(g.params[0]),0),f.retLabels,false) }
     else if (mfIsHeap(c.core.types[f.ret]) && ret.len == 1) {
       val tmp = this.alloca(8,8,b"extret")
       this.emit(FI.Store(64,mfAddr(tmp,0),ret[0]))
-      this.checkHostValue(c,true,ty,mfAddr(tmp,0))
+      this.checkHostValue(c,true,ty,mfAddr(tmp,0),f.retLabels,false)
     }
     this.st.here = saved
   }
-  this.hostParams(c,f,true)
+  var none = mfCopies()
+  this.hostParams(c,f,true,none)
 }

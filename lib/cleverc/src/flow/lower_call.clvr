@@ -8,6 +8,16 @@ partial fun MfCore.argPure(&this,a: &MfCallArg): Bool {
   if (a is MfCallArg.RefMut) { return this.placePure(a.p) }
   false
 }
+partial fun MfCore.argsPure(&this,args: &Buf<MfCallArg>,start: U64): Bool {
+  for (j in start until args.len) { if (!this.argPure(args[j])) { return false } }
+  true
+}
+// Does an argument of type `ty` own heap values that a later one, from `start` on, can leave behind?
+partial fun MfEnv.argWaits(&this,ty: U64,args: &Buf<MfCallArg>,start: U64): Bool {
+  if (!this.ownsHeap(ty) || this.core.argsPure(args,start)) { return false }
+  for (j in start until args.len) { if (this.core.exitsArg(args[j])) { return true } }
+  false
+}
 partial fun MfLower.refArg(&mut this,c: &MfEnv,id: U64,write: Bool,slice: Bool,ops: &mut Buf<FOp>,post: &mut Buf<FI>) {
   if (slice) {
     val v = this.slicePlace(c,id,write)
@@ -92,7 +102,8 @@ partial fun MfEnv.hostChecks(&this,id: U64,seen: &mut Buf<U64>): Bool {
 partial fun MfEnv.boundary(&this,f: &MfFunc): Bool {
   var seen = Buf<U64>()
   if (f.isExtern) {
-    if (lprefix(f.name,b"clv$")) { return false }
+    if (lprefix(f.name,b"clv$") || mfSpawnExtern(f)) { return false }
+    if (this.boolBytes(f)) { return true }
     if ((mfIsHeap(this.core.types[f.ret]) || mfIsAgg(this.core.types[f.ret])) &&
         this.hostChecks(if (f.hostSig.present) f.hostSig.ret else f.ret,seen)) { return true }
   } else if (!f.isExport) { return false }
@@ -119,18 +130,22 @@ partial fun MfLower.callInto(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallA
   }
   var post = Buf<FI>()
   var ops = Buf<FOp>()
+  var held = Buf<FOp>()
   for (j in 0u64 until args.len) {
     val a = args[j]
     val t = c.core.types[f.params[j].ty].share()
     if (a is MfCallArg.Val) {
       val et = c.core.types[c.ty(a.e)].share()
       if (t is MfTy.Unit || et is MfTy.Unit) { this.effect(c,a.e) }
-      else if (mfIsAgg(et)) { ops.push(this.aggCopy(c,a.e).base) }
-      else {
+      else if (mfIsAgg(et)) {
+        val tmp = this.aggCopy(c,a.e)
+        ops.push(tmp.base)
+        if (c.argWaits(c.ty(a.e),args,j+1)) { this.parkAt(c,tmp,c.ty(a.e),held) }
+      } else {
         val v = this.value(c,a.e)
-        var pure = true
-        for (q in j+1 until args.len) { if (!c.core.argPure(args[q])) { pure = false; break } }
-        ops.push(if (pure) v else this.stabilize(v))
+        val x = if (c.core.argsPure(args,j+1)) v else this.stabilize(v)
+        ops.push(x)
+        if (c.argWaits(c.ty(a.e),args,j+1)) { this.parkHandle(c,x,c.ty(a.e),held) }
       }
     }
     if (a is MfCallArg.Ref) { this.refArg(c,a.p,false,t is MfTy.Slice,ops,post) }
@@ -148,6 +163,7 @@ partial fun MfLower.callInto(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallA
         this.dropHandle(c,tid,h)
         val body = this.collect(saved,false)
         post.append(this.bodies[body])
+        if (c.argWaits(tid,args,j+1)) { this.parkHandle(c,h,tid,held) }
       } else {
         val tmp = this.allocaTy(c,tid,b"reft")
         this.elemInto(c,a.e,mfAddr(tmp,0),true)
@@ -166,9 +182,11 @@ partial fun MfLower.callInto(&mut this,c: &MfEnv,name: &Bytes,args: &Buf<MfCallA
           post.append(this.bodies[body])
         }
         ops.push(tmp)
+        if (c.argWaits(tid,args,j+1)) { this.parkAt(c,mfAddr(tmp,0),tid,held) }
       }
     }
   }
+  this.unpark(held)
   if (this.error.len > 0) { return Buf<FOp>() }
   val tuple = c.core.types[ty].share() is MfTy.Tuple
   if (!tuple) { this.crossing(c,f,ops) }

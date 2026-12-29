@@ -1,0 +1,182 @@
+package cleverc
+
+// Optimize.specialiseKernels. A kernel is an inline function with a loop or of more than 180
+// instructions. A small function that calls one with constants calls kern$with$.. instead, which
+// passes them on: a copy of that small function then keeps one call, with the constants inside.
+
+partial fun mfKernelMark(name: &Bytes): Bool = lcontains(name,b"$with$")
+// A loop, or more than limit instructions.
+partial fun mfKernelBody(bs: &Buf<Buf<FI>>,id: U64,limit: U64,count: &mut U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    count = count+1
+    val i = bs[id][j].share()
+    if (i is FI.Loop || count > limit) { return true }
+    if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (mfKernelBody(bs,ids[k],limit,count)) { return true } }
+    }
+  }
+  false
+}
+partial fun mfIsKernel(bs: &Buf<Buf<FI>>,f: &FFunc): Bool {
+  var count = 0u64
+  f.inlineHint && mfKernelBody(bs,f.body,180,count)
+}
+// The direct calls below a body, in order.
+partial fun mfDirectCalls(bs: &Buf<Buf<FI>>,id: U64,out: &mut Buf<FI>) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct) { out.push(i.share()); continue }
+    if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { mfDirectCalls(bs,ids[k],out) }
+    }
+  }
+}
+partial fun mfLocalName(f: &FFunc,id: U64): Bytes {
+  for (j in 0u64 until f.locals.len) { if (f.locals[j].id == id) { return f.locals[j].name.share() } }
+  Bytes()
+}
+// Parameter k is the length of the slice before it: the size of a view, not a flag.
+partial fun mfSliceLen(f: &FFunc,k: U64): Bool {
+  if (k == 0 || k >= f.params.len) { return false }
+  feq(mfLocalName(f,f.params[k]),ll2(mfLocalName(f,f.params[k-1]),b"_len"))
+}
+// calls: the functions each one calls. reach: 0 unknown, 1 no kernel, 2 a kernel is behind it.
+data MfKernels(val fns: FlowIndex,val calls: Buf<Buf<U64>>,val big: Bytes,val open: Bytes,val reach: Bytes)
+partial fun MfKernels.kernel(&mut this,seen: &mut Bytes,g: U64): Bool {
+  if (this.open[g] == 0) { return false }
+  if (this.reach[g] != 0) { return this.reach[g] == 2 }
+  if (seen[g] != 0) { return false }
+  var r = this.big[g] != 0
+  if (!r) {
+    seen[g] = 1
+    for (k in 0u64 until this.calls[g].len) {
+      val c = this.calls[g][k]
+      if (this.kernel(seen,c)) { r = true; break }
+    }
+    seen[g] = 0
+  }
+  this.reach[g] = if (r) 2 else 1
+  r
+}
+// The positions of the constants that go into the name, or none if the call stays.
+partial fun mfKernelConsts(g: &FFunc,args: &Buf<FOp>): Buf<U64> {
+  var at = Buf<U64>()
+  var flag = false
+  for (k in 0u64 until args.len) {
+    if (args[k].w != 0) {
+      at.push(k)
+      if (!mfSliceLen(g,k)) { flag = true }
+    }
+  }
+  if (flag) at else Buf<U64>()
+}
+partial fun mfKernelName(g: &Bytes,at: &Buf<U64>,args: &Buf<FOp>): Bytes {
+  var name = ll2(g,b"$with$")
+  for (j in 0u64 until at.len) {
+    if (j != 0) { name.push(95) }
+    name.append(lnum(at[j]))
+    name.push(95)
+    name.append(lwide(args[at[j]].v))
+  }
+  name
+}
+// g with the parameters at the given positions replaced by those constants. The signature stays.
+partial fun mfKernelFor(bs: &mut Buf<Buf<FI>>,g: &FFunc,at: &Buf<U64>,args: &Buf<FOp>,name: Bytes): FFunc {
+  val base = mfNext(g)
+  var locals = Buf<FLocal>()
+  for (j in 0u64 until g.locals.len) { if (mfHas(g.params,g.locals[j].id)) { locals.push(g.locals[j].share()) } }
+  var ds = Buf<U64>()
+  var rets = Buf<FOp>()
+  for (j in 0u64 until g.results.len) {
+    locals.push(FLocal(base+j,ll2(b"r",lnum(j)),g.results[j],false,0))
+    ds.push(base+j)
+    rets.push(lloc(base+j))
+  }
+  var xs = Buf<FOp>()
+  for (j in 0u64 until g.params.len) { xs.push(if (mfHas(at,j) && j < args.len) args[j] else lloc(g.params[j])) }
+  var code = Buf<FI>()
+  code.push(FI.Direct(ds,g.name.share(),xs))
+  code.push(FI.Ret(rets))
+  var f = g.share()
+  f.name = name
+  f.locals = locals
+  f.body = mfBody(bs,code)
+  f.exportName = FOptStr(false,Bytes())
+  f.loadBounds = Buf<FBound>()
+  f
+}
+data MfRedirect(val to: Bytes,val made: FlowIndex,val fresh: Buf<FFunc>,val secret: Buf<Bytes>)
+partial fun MfRedirect.go(&mut this,bs: &mut Buf<Buf<FI>>,m: &FModule,ks: &MfKernels,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (mfIsCompound(i)) {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.go(bs,m,ks,ids[k]) }
+      out.push(mfRebuild(i,ids))
+      continue
+    }
+    if (i is FI.Direct) {
+      val z = ks.fns.find(i.name)
+      if (z != 0 && this.to[z-1] != 0) {
+        val at = mfKernelConsts(m.funcs[z-1],i.args)
+        if (at.len != 0) {
+          val name = mfKernelName(i.name,at,i.args)
+          if (this.made.find(name) == 0) {
+            this.made.add(name)
+            this.fresh.push(mfKernelFor(bs,m.funcs[z-1],at,i.args,name.share()))
+            if (mfNamed(m.secretFns,i.name)) { this.secret.push(name.share()) }
+          }
+          out.push(FI.Direct(i.ds.share(),name,i.args.share()))
+          continue
+        }
+      }
+    }
+    out.push(i.share())
+  }
+  mfBody(bs,out)
+}
+partial fun mfSpecialiseKernels(m: &mut FModule,keep: &Buf<Bytes>) {
+  val n = m.funcs.len
+  var big = Bytes.zeros(n)
+  var any = false
+  for (j in 0u64 until n) { if (mfIsKernel(m.bodies,m.funcs[j])) { big[j] = 1; any = true } }
+  if (!any) { return }
+  val ix = mfFuncIx(m)
+  var ks = MfKernels(ix.fns.share(),Buf<Buf<U64>>(),big,Bytes.zeros(n),Bytes.zeros(n))
+  var called = Bytes.zeros(n)
+  for (j in 0u64 until n) {
+    if (m.funcs[j].inlineHint && !m.funcs[j].hw.present && !m.funcs[j].noinlineHint) { ks.open[j] = 1 }
+    var calls = Buf<FI>()
+    mfDirectCalls(m.bodies,m.funcs[j].body,calls)
+    var ids = Buf<U64>()
+    for (k in 0u64 until calls.len) {
+      val i = calls[k].share()
+      if (i is FI.Direct) {
+        val z = ix.fns.find(i.name)
+        if (z != 0) { ids.push(z-1); called[z-1] = 1 }
+      }
+    }
+    ks.calls.push(ids)
+  }
+  val src = m.share()
+  var r = MfRedirect(Bytes.zeros(n),flowIndex(0),Buf<FFunc>(),Buf<Bytes>())
+  var seen = Bytes.zeros(n)
+  for (j in 0u64 until n) {
+    if (called[j] == 0) { continue }
+    var count = 0u64
+    if (!mfSmallCallee(m.bodies,m.funcs[j],keep,ix.mmio,180,count)) { continue }
+    r.to = Bytes.zeros(n)
+    var some = false
+    for (k in 0u64 until ks.calls[j].len) {
+      val c = ks.calls[j][k]
+      if (ks.kernel(seen,c)) { r.to[c] = 1; some = true }
+    }
+    if (some) { val b = r.go(m.bodies,src,ks,src.funcs[j].body); m.funcs[j].body = b }
+  }
+  m.funcs.append(r.fresh)
+  m.secretFns.append(r.secret)
+}

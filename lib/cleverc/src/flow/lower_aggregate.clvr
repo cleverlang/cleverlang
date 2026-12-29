@@ -1,10 +1,17 @@
 package cleverc
 
 
+// (Part of) a constant at a fixed offset: nothing writes it.
+partial fun MfCore.constPlace(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Field) { return this.constPlace(e.recv) }
+  if (e is MfExpr.Index) { return this.exprs[e.idx].share() is MfExpr.Lit && this.constPlace(e.arr) }
+  e is MfExpr.Const
+}
 partial fun MfLower.elemAddr(&mut this,c: &MfEnv,arr: U64,idx: U64,chk: Bool): FAddr {
   val t = c.core.types[c.ty(arr)].share()
   if (t is MfTy.Array) {
-    val a = if (c.core.pureE(idx)) this.aggPtr(c,arr) else this.aggCopy(c,arr)
+    val a = if (c.core.pureE(idx) || c.core.constPlace(arr)) this.aggPtr(c,arr) else this.aggCopy(c,arr)
     val i = this.value(c,idx)
     if (chk) { this.boundsCheck(i,c.width(idx),t.len) }
     return this.indexAddr(a,i,c.layout[t.elem].size)
@@ -83,7 +90,7 @@ partial fun MfLower.aggInto(&mut this,c: &MfEnv,id: U64,dst: FAddr,fresh: Bool) 
     return
   }
   if (e is MfExpr.Record) {
-    for (j in 0u64 until e.fields.len) { this.elemInto(c,e.fields[j],mfOffset(dst,c.layout[ty].offsets[j]),fresh) }
+    this.fieldsInto(c,ty,e.fields,c.layout[ty].offsets,dst,fresh)
     if (lprefix(e.name,b"Locked$")) { this.uniqueLeaves(c,ty,dst,b"unique") }
     return
   }
@@ -91,7 +98,9 @@ partial fun MfLower.aggInto(&mut this,c: &MfEnv,id: U64,dst: FAddr,fresh: Bool) 
     val t = c.core.types[ty].share()
     if (t is MfTy.Array) {
       val size = c.layout[t.elem].size
-      for (j in 0u64 until e.elems.len) { this.elemInto(c,e.elems[j],mfOffset(dst,j*size),fresh) }
+      var offs = Buf<U64>.withCapacity(e.elems.len)
+      for (j in 0u64 until e.elems.len) { offs.push(j*size) }
+      this.fieldsInto(c,ty,e.elems,offs,dst,fresh)
     } else { this.fail(b"array literal of non-array type") }
     return
   }

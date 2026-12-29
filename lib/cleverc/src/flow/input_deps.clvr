@@ -1,52 +1,77 @@
 package cleverc
 
-
-data MfInputCall(val name: Bytes,val positions: Buf<U64>)
-data MfInputs(val locals: Bytes,val mem: Bool,val calls: Buf<MfInputCall>,val count: U64)
+// What is known of the whole module: memory is one cell that holds input or not, the functions
+// reached with their input parameters, and those that can return input. It only grows.
+data MfInputFacts(val names: FlowIndex,val mem: Bool,val reached: Bytes,val params: Buf<Buf<U64>>,val rets: Bytes,val grew: Bool)
+partial fun MfInputFacts.reach(&mut this,name: &Bytes,ks: &Buf<U64>) {
+  val z = this.names.find(name)
+  if (z == 0) { return }
+  if (this.reached[z-1] == 0) { this.reached[z-1] = 1; this.grew = true }
+  for (j in 0u64 until ks.len) {
+    if (!mfHas(this.params[z-1],ks[j])) { this.params[z-1].push(ks[j]); this.grew = true }
+  }
+}
+partial fun MfInputFacts.setMem(&mut this) { if (!this.mem) { this.mem = true; this.grew = true } }
+data MfInputs(val locals: Bytes,val count: U64)
 partial fun MfInputs.tainted(&this,o: FOp): Bool = o.w == 0 && this.locals[o.v.truncU64()] != 0
 partial fun MfInputs.addr(&this,a: FAddr): Bool = this.tainted(a.base) || this.tainted(a.index)
 partial fun MfInputs.add(&mut this,d: U64) {
   if (this.locals[d] == 0) { this.locals[d] = 1; this.count = this.count+1 }
 }
-partial fun MfInputs.call(&mut this,name: &Bytes,args: &Buf<FOp>,ds: &Buf<U64>) {
-  var ins = Buf<U64>()
-  for (j in 0u64 until args.len) {
-    if (this.mem || this.tainted(args[j])) { ins.push(j) }
-  }
-  if (ins.len != 0) {
-    this.calls.push(MfInputCall(lcopy(name),ins))
-    for (j in 0u64 until ds.len) { this.add(ds[j]) }
-  }
+partial fun MfInputs.positions(&this,args: &Buf<FOp>): Buf<U64> {
+  var ks = Buf<U64>()
+  for (j in 0u64 until args.len) { if (this.tainted(args[j])) { ks.push(j) } }
+  ks
 }
-partial fun MfInputs.step(&mut this,i: &FI) {
-  if (i is FI.Direct) { this.call(i.name,i.args,i.ds); return }
-  if (i is FI.Extern) { this.call(i.name,i.args,i.ds); return }
-  if (i is FI.Store) { if (this.tainted(i.v)) { this.mem = true }; return }
-  if (i is FI.Vstore) { if (this.tainted(i.v)) { this.mem = true }; return }
-  if (i is FI.Memcpy) { if (this.addr(i.src)) { this.mem = true }; return }
-  if (i is FI.CopyBytes) { if (this.addr(i.src) || this.tainted(i.size)) { this.mem = true }; return }
-  if (i is FI.FillBytes) { if (this.tainted(i.byte) || this.tainted(i.size)) { this.mem = true }; return }
-  if (i is FI.Hrealloc) { if (this.tainted(i.size)) { this.add(i.d) }; return }
-  var t = this.mem && (i is FI.Load || i is FI.Vload)
+partial fun MfInputs.step(&mut this,i: &FI,fn: U64,g: &mut MfInputFacts) {
+  if (i is FI.Direct) {
+    val ks = this.positions(i.args)
+    g.reach(i.name,ks)
+    val z = g.names.find(i.name)
+    if (ks.len != 0 || (z != 0 && g.rets[z-1] != 0)) { for (j in 0u64 until i.ds.len) { this.add(i.ds[j]) } }
+    return
+  }
+  if (i is FI.Extern) {
+    // a host function given input may also write it to memory
+    if (this.positions(i.args).len != 0) {
+      g.setMem()
+      for (j in 0u64 until i.ds.len) { this.add(i.ds[j]) }
+    }
+    return
+  }
+  if (i is FI.Par) {
+    // the thunk takes (ctx, lo, hi), lo and hi cut from the count
+    var ks = Buf<U64>()
+    if (this.tainted(i.ctx)) { ks.push(0) }
+    if (this.tainted(i.count)) { ks.push(1); ks.push(2) }
+    g.reach(i.name,ks)
+    return
+  }
+  // a branch says nothing of what the locals hold
+  if (i is FI.Ite || i is FI.Switch || i is FI.BrIf || i is FI.Assume || i is FI.Hfree || i is FI.ArenaExit) { return }
+  var t = g.mem && (i is FI.Load || i is FI.Vload)
   var ids = Buf<U64>()
   mfReadsI(i,ids)
   for (j in 0u64 until ids.len) { if (this.locals[ids[j]] != 0) { t = true; break } }
-  if (t) {
-    ids.truncate(0)
-    mfWritesI(i,ids)
-    for (j in 0u64 until ids.len) { this.add(ids[j]) }
-  }
+  if (!t) { return }
+  if (i is FI.Ret) { if (g.rets[fn] == 0) { g.rets[fn] = 1; g.grew = true }; return }
+  // input stored, or anything stored at a place that depends on input
+  if (i is FI.Store || i is FI.Vstore || i is FI.Memcpy || i is FI.Memset || i is FI.CopyBytes || i is FI.FillBytes) { g.setMem(); return }
+  ids.truncate(0)
+  mfWritesI(i,ids)
+  for (j in 0u64 until ids.len) { this.add(ids[j]) }
 }
-partial fun mfAnalyze(bs: &Buf<Buf<FI>>,f: &FFunc,params: &Buf<U64>): MfInputs {
-  var s = MfInputs(Buf<U8>.zeros(mfNext(f)),false,Buf<MfInputCall>(),0)
-  for (j in 0u64 until f.params.len) { if (mfHas(params,j)) { s.add(f.params[j]) } }
-  val ps = mfAll(bs,f.body)
-  for (j in 0u64 until 64u64) {
+// The input locals of function fn: repeated until nothing changes, a loop carries input backwards.
+partial fun mfAnalyze(m: &FModule,fn: U64,g: &mut MfInputFacts): MfInputs {
+  var s = MfInputs(Buf<U8>.zeros(mfNext(m.funcs[fn])),0)
+  for (j in 0u64 until m.funcs[fn].params.len) { if (mfHas(g.params[fn],j)) { s.add(m.funcs[fn].params[j]) } }
+  val ps = mfAll(m.bodies,m.funcs[fn].body)
+  var again = true
+  while (again) {
     val count = s.count
-    val mem = s.mem
-    s.calls.truncate(0)
-    for (k in 0u64 until ps.len) { s.step(bs[ps[k].id][ps[k].index]) }
-    if (s.count == count && s.mem == mem) { break }
+    val mem = g.mem
+    for (k in 0u64 until ps.len) { s.step(m.bodies[ps[k].id][ps[k].index],fn,g) }
+    again = s.count != count || g.mem != mem
   }
   s
 }
@@ -66,34 +91,27 @@ partial fun mfInputGuards(bs: &Buf<Buf<FI>>,id: U64,s: &MfInputs): Buf<U64> {
   out
 }
 partial fun mfInputSites(m: &FModule): Buf<U64> {
-  val names = mfNames(m)
-  var inputs = Buf<Buf<U64>>()
-  for (j in 0u64 until m.funcs.len) {
+  val n = m.funcs.len
+  var g = MfInputFacts(mfNames(m),false,Bytes.zeros(n),Buf<Buf<U64>>(),Bytes.zeros(n),true)
+  for (j in 0u64 until n) {
     var ps = Buf<U64>()
-    if (m.funcs[j].exportName.present) { for (k in 0u64 until m.funcs[j].params.len) { ps.push(k) } }
-    inputs.push(ps)
-  }
-  var out = Buf<U64>()
-  for (round in 0u64 until 64u64) {
-    val before = inputs.share()
-    var changed = false
-    for (j in 0u64 until m.funcs.len) {
-      if (before[j].len != 0 || m.funcs[j].exportName.present) {
-        val a = mfAnalyze(m.bodies,m.funcs[j],before[j])
-        val sites = mfInputGuards(m.bodies,m.funcs[j].body,a)
-        for (k in 0u64 until sites.len) { if (!mfHas(out,sites[k])) { out.push(sites[k]) } }
-        for (k in 0u64 until a.calls.len) {
-          val z = names.find(a.calls[k].name)
-          if (z != 0) {
-            val ks = a.calls[k].positions.share()
-            for (q in 0u64 until ks.len) {
-              if (!mfHas(inputs[z-1],ks[q])) { inputs[z-1].push(ks[q]); changed = true }
-            }
-          }
-        }
-      }
+    if (m.funcs[j].exportName.present) {
+      g.reached[j] = 1
+      for (k in 0u64 until m.funcs[j].params.len) { ps.push(k) }
     }
-    if (!changed) { break }
+    g.params.push(ps)
+  }
+  while (g.grew) {
+    g.grew = false
+    for (j in 0u64 until n) { if (g.reached[j] != 0) { mfAnalyze(m,j,g) } }
+  }
+  // the facts are final: one last look at every function reached
+  var out = Buf<U64>()
+  for (j in 0u64 until n) {
+    if (g.reached[j] == 0) { continue }
+    val s = mfAnalyze(m,j,g)
+    val sites = mfInputGuards(m.bodies,m.funcs[j].body,s)
+    for (k in 0u64 until sites.len) { if (!mfHas(out,sites[k])) { out.push(sites[k]) } }
   }
   out
 }

@@ -30,6 +30,63 @@ partial fun MfLower.slots(&mut this,c: &MfEnv,a: FAddr,ty: U64,mode: U8) {
     }
   }
 }
+// An owned value waiting for the rest of its operands is parked while one of them can exit
+// early: it is a cell of the innermost heap scope until its new owner takes it.
+partial fun MfEnv.ownsHeap(&this,ty: U64): Bool = mfIsHeap(this.core.types[ty]) || this.heapAgg(ty)
+partial fun MfLower.cells(&this): U64 =
+  if (this.st.heapScopes.len == 0) 0u64 else this.st.heapScopes[this.st.heapScopes.len-1].len
+partial fun MfLower.heldFrom(&this,n: U64,held: &mut Buf<FOp>) {
+  for (j in n until this.cells()) { held.push(this.st.heapScopes[this.st.heapScopes.len-1][j].op) }
+}
+partial fun MfLower.parkHandle(&mut this,c: &MfEnv,h: FOp,ty: U64,held: &mut Buf<FOp>) {
+  val n = this.cells()
+  this.newCell(c,h,b"held",ty)
+  this.heldFrom(n,held)
+}
+// Nothing writes the memory at `a` until `unpark`.
+partial fun MfLower.parkAt(&mut this,c: &MfEnv,a: FAddr,ty: U64,held: &mut Buf<FOp>) {
+  val n = this.cells()
+  this.slots(c,a,ty,0)
+  this.heldFrom(n,held)
+}
+partial fun MfLower.unpark(&mut this,held: &Buf<FOp>) {
+  if (held.len == 0 || this.st.heapScopes.len == 0) { return }
+  val k = this.st.heapScopes.len-1
+  var kept = Buf<MfCell>()
+  for (j in 0u64 until this.st.heapScopes[k].len) {
+    val e = this.st.heapScopes[k][j].share()
+    var parked = false
+    for (q in 0u64 until held.len) { if (leq(held[q],e.op)) { parked = true; break } }
+    if (!parked) { kept.push(e) }
+  }
+  this.st.heapScopes[k] = kept
+}
+// The parts of an object (each at its offset), in order, into the private memory at `a`.
+partial fun MfLower.partsInto(&mut this,c: &MfEnv,es: &Buf<U64>,offs: &Buf<U64>,a: FAddr,fresh: Bool) {
+  var held = Buf<FOp>()
+  for (j in 0u64 until es.len) {
+    val at = mfOffset(a,offs[j])
+    this.elemInto(c,es[j],at,fresh)
+    if (c.ownsHeap(c.ty(es[j])) && c.core.laterExit(es,j+1)) { this.parkAt(c,at,c.ty(es[j]),held) }
+  }
+  this.unpark(held)
+}
+// Built in a temporary first when a part has to wait: the exit may write `dst` itself (a
+// `return` builds its value there) before it drops the parts.
+partial fun MfLower.fieldsInto(&mut this,c: &MfEnv,ty: U64,es: &Buf<U64>,offs: &Buf<U64>,dst: FAddr,fresh: Bool) {
+  var waits = false
+  for (j in 0u64 until es.len) {
+    if (c.ownsHeap(c.ty(es[j])) && c.core.laterExit(es,j+1)) { waits = true; break }
+  }
+  if (!waits) {
+    for (j in 0u64 until es.len) { this.elemInto(c,es[j],mfOffset(dst,offs[j]),fresh) }
+    return
+  }
+  val tmp = mfAddr(this.allocaTy(c,ty,b"held"),0)
+  this.partsInto(c,es,offs,tmp,true)
+  val n = c.layout[ty].size
+  if (n > 0) { this.emit(FI.Memcpy(dst,tmp,n)) }
+}
 partial fun MfLower.resetSlots(&mut this,c: &MfEnv,a: FAddr,ty: U64) {
   for (j in 0u64 until c.layout[ty].reset.len) {
     val empty = this.dataPtr(b"clv$empty")
@@ -89,14 +146,19 @@ partial fun MfLower.construct(&mut this,c: &MfEnv,ty: U64,variant: U64,fields: &
   val a = mfAddr(this.allocaTy(c,ty,b"enm"),0)
   this.emit(FI.Memset(a,0,size))
   var boxes = Buf<MfBox>()
+  var held = Buf<FOp>()
   for (j in 0u64 until fields.len) {
+    val ft = c.ty(fields[j])
+    var at = mfOffset(a,vd.offsets[j])
     if (vd.defn.fields[j].boxed) {
-      val ft = c.ty(fields[j])
       val tmp = this.allocaTy(c,ft,b"box")
-      this.elemInto(c,fields[j],mfAddr(tmp,0),true)
       boxes.push(MfBox(vd.offsets[j],tmp,c.layout[ft].size,ft))
-    } else { this.elemInto(c,fields[j],mfOffset(a,vd.offsets[j]),true) }
+      at = mfAddr(tmp,0)
+    }
+    this.elemInto(c,fields[j],at,true)
+    if (c.ownsHeap(ft) && c.core.laterExit(fields,j+1)) { this.parkAt(c,at,ft,held) }
   }
+  this.unpark(held)
   for (j in 0u64 until boxes.len) { this.box(c,boxes[j],a) }
   this.emit(FI.Store(w,a,FOp(w,vd.defn.discr)))
   if (size > 0) { this.emit(FI.Memcpy(dst,a,size)) }

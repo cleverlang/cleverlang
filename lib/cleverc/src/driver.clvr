@@ -69,6 +69,72 @@ suspend fun mirrorCheck(p: Parsed,opts: &MirrorOptions,c: &mut Clock,t: &mut Pha
   val dtpasses = t.tick(c); t.passes += dtpasses
   result
 }
+// `@inline(always)` and `@musttail` against the call graph. That every call into a `@musttail`
+// group is a tail call is decided on the unoptimized Flow, whatever the target and options.
+partial fun mfMusttailBase(n: &Bytes): Bytes {
+  var b = Bytes()
+  b.append(n)
+  if (String(b.share()).endsWith("\$impl")) { b.truncate(b.len-5) }
+  b
+}
+partial fun mirrorLayout(checked: &ElabOutput,env: &mut MfEnv,triple: Bytes): Bytes {
+  var tail = false
+  for (i in 0u64 until checked.program.funcs.len) {
+    val f = checked.program.funcs[i].share()
+    if (f.inlineAlways && f.recGroup.len != 0) {
+      return f.pos.errorAt(ll3(b"`@inline(always) fun ",f.name,b"` is recursive; a recursive function cannot be inlined at every call"))
+    }
+    if (f.musttail) {
+      if (f.recGroup.len == 0) { return f.pos.errorAt(ll3(b"`@musttail fun ",f.name,b"` is not recursive: its stack is bounded as it is; remove `@musttail`")) }
+      for (k in 0u64 until f.recGroup.len) {
+        val j = checked.program.findFunc(f.recGroup[k])
+        if (j != null) {
+          val other = checked.program.funcs[j].share()
+          if (!other.musttail) {
+            return f.pos.errorAt(ll5(b"`@musttail fun ",f.name,b"`: `",other.name,b"` is in the same recursive group and is not `@musttail`, so the stack would still grow; mark it too"))
+          }
+          if (other.preserveNone != f.preserveNone) {
+            val pn = if (f.preserveNone) f.name.share() else other.name.share()
+            val not = if (f.preserveNone) other.name.share() else f.name.share()
+            return f.pos.errorAt(ll5(ll3(b"`@musttail fun ",f.name,b"`: `"),pn,b"` is `@preserve_none` and `",not,b"`, in the same recursive group, is not; a tail call needs the same calling convention on both sides, so mark every function of the group or none"))
+          }
+        }
+      }
+      tail = true
+    }
+  }
+  if (!tail) { return Bytes() }
+  var m = mfEmptyModule(Bytes())
+  wireFill(env)
+  val err = mfLowerProgram(env,triple,m)
+  if (err.len != 0) { return err }
+  val bad = mfTailCheck(m)
+  if (bad.len != 0) {
+    val fn = mfMusttailBase(bad[0].func)
+    val msg = ll7(b"`@musttail fun ",fn,b"`: the call of `",mfMusttailBase(bad[0].callee),b"` is not a tail call: ",bad[0].why,b"")
+    val k = checked.program.findFunc(fn) ?: return msg
+    return checked.program.funcs[k].pos.errorAt(msg)
+  }
+  Bytes()
+}
+// The checks of `check` that need Flow code: the above, and the kernel profile of `par(gpu) for`
+// loops and `kernel fun`s.
+suspend fun mirrorProfile(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<Bool,String> {
+  var flow = false
+  for (i in 0u64 until checked.program.funcs.len) {
+    val f = checked.program.funcs[i].share()
+    if (f.musttail || f.isKernel || (f.inlineAlways && f.recGroup.len != 0)) { flow = true }
+  }
+  for (i in 0u64 until checked.arena.stmts.len) {
+    val s = checked.arena.stmts[i].share()
+    if (s is Stmt.ForChunks) { if (s.parMode == ParMode.Gpu) { flow = true } }
+  }
+  if (flow) {
+    val plain = MirrorOptions(opts.root.share(),opts.target.share(),false,false,"",false,opts.jobs)
+    val m = mirrorFlow(fs,checked,plain,c,t)?
+  }
+  Ok(true)
+}
 suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> =
   mirrorFlowOf(fs,checked,wireEnv(checked.arena,checked.program),opts,c,t)
 suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> {
@@ -79,31 +145,8 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
   env.core.program.concSeed = options.seed
   var m = mfEmptyModule(Bytes())
   var notes = mfNotes()
-  var tail = false
-  for (i in 0u64 until checked.program.funcs.len) {
-    val f = checked.program.funcs[i].share()
-    if (f.inlineAlways && f.recGroup.len != 0) { return Err(String(f.pos.errorAt(b"recursive function cannot be inlined at every call"))) }
-    if (f.musttail) {
-      if (f.recGroup.len == 0) { return Err(String(f.pos.errorAt(b"@musttail requires recursion"))) }
-      for (k in 0u64 until f.recGroup.len) {
-        val j = checked.program.findFunc(f.recGroup[k])
-        if (j != null) {
-          val other = checked.program.funcs[j].share()
-          if (!other.musttail) { return Err(String(f.pos.errorAt(b"all functions of a @musttail group must be marked"))) }
-          if (other.preserveNone != f.preserveNone) { return Err(String(f.pos.errorAt(b"@musttail group requires one calling convention"))) }
-        }
-      }
-      tail = true
-    }
-  }
-  if (tail) {
-    wireFill(env)
-    val err = mfLowerProgram(env,triple.share(),m)
-    if (err.len != 0) { return Err(String(err)) }
-    val bad = mfTailCheck(m)
-    if (bad.len != 0) { return Err(String(bad[0].why.share())) }
-    m = mfEmptyModule(Bytes())
-  }
+  val layout = mirrorLayout(checked,env,triple.share())
+  if (layout.len != 0) { return Err(String(layout)) }
   val semantic = opts.direct && opts.dev
   env.opts.assumes = opts.optimize && !opts.quick
   env.opts.unroll = opts.optimize && !opts.dev && options.on(b"expand") && !semantic
@@ -130,9 +173,10 @@ suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &Mi
   if (later) { return Ok(m) }
   val legal = mfLegalizeC(m)
   if (legal.len != 0) { return Err(String(legal)) }
+  if (opts.optimize && !opts.quick) { mfStackSlots(m) }
   mfTailRec(m,true)
   if (opts.requireNoAbort) {
-    val report = mfReport(env.core.program,m,true)
+    val report = mfReport(env.core,m,true)
     if (!report.ok) { return Err(String(coreJoin(report.lines,b"\n"))) }
   }
   val dtlegal = t.tick(c); t.legal += dtlegal

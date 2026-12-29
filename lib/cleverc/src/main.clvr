@@ -25,7 +25,8 @@ partial fun parseCgu(s: &String): U64 {
 }
 partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   val run = args.len() > 1 && feq(args.bytes(0),b"run")
-  if (args.len() < 4 && !run) { return Err("usage: cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
+  val check = args.len() > 1 && feq(args.bytes(0),b"check")
+  if (args.len() < 4 && !run && !check) { return Err("usage: cleverc check FILE [--toolchain DIR] [--platform TARGET] [--jobs N] [--cache DIR] [--require-noabort] [--time]\n       cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
   val cmd = if (run) "exe" else String(args.bytes(0))
   val path = String(args.bytes(1))
   var opts = MirrorOptions("","darwin-arm64",false,false)
@@ -83,7 +84,9 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   }
   if (run && (out != "" || (backend != "" && backend != "nat"))) { return Err("run takes no -o and has only the nat backend") }
   if (run && given == null) { given = Buf<Bytes>() }
-  if (out == "" && !run) { return Err("expected -o OUTPUT") }
+  if (check && (out != "" || backend != "" || cgu != 1 || pages)) { return Err("check takes no -o, --backend, --cgu or --page-patch") }
+  if (check && !platform) { opts.target = hostPlatform() }
+  if (out == "" && !run && !check) { return Err("expected -o OUTPUT") }
   if (opts.root == ".") { opts.root = "" }
   if (opts.root != "" && !opts.root.endsWith("/")) { val pathPrefix = "${opts.root}/"; opts.root = pathPrefix }
   if (cmd == "exe") {
@@ -101,7 +104,8 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
     // --require-noabort needs the Flow passes: they remove the checks that it is about
     opts.quick = level == 1 && opts.direct && !opts.requireNoAbort
   } else if (backend != "" || rtCache != "") { return Err("--backend and --rt-cache belong to exe") }
-  if (cmd != "exe" && cmd != "flow" && cmd != "natir" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
+  if (check) { opts.optimize = opts.requireNoAbort }
+  if (cmd != "exe" && !check && cmd != "flow" && cmd != "natir" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
   val load = loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
   var r = MirrorRequest(path.share(),cmd.share(),out.share(),opts.share(),load.share(),cgu,timing,level,backend.share(),rtCache.share(),given)
@@ -120,6 +124,11 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   }
   Ok(r)
 }
+partial fun hostPlatform(): String {
+  val arch = targetArch()
+  val arm = arch.startsWith("aarch64") || arch.startsWith("arm64")
+  if (targetOs() == "darwin") "darwin-arm64" else if (arm) "linux-arm64" else "linux-x86_64"
+}
 partial fun programName(path: &String): String {
   val n = fileName(path)
   if (n.endsWith(".clvr")) n.slice(0,n.len-5)!! else n
@@ -129,7 +138,7 @@ suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &mut FModule,r: &Mirr
   val entry = mfNames(m).find(b"clever_main") != 0
   if (!entry && r.backend == "nat") { return Err("expected main(io: Io)") }
   var args = Buf<Bytes>()
-  if (entry) { args = mirrorArgsBytes(core)? }
+  if (entry) { args = natArgsBytes(core,m)? }
   var image = Bytes()
   if (r.backend == "wasm") {
     val ir = emitNatUnit(m,args,false,true)?
@@ -221,7 +230,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     val u = mirrorUnitOf(fs,src.share(),opts,c,t)?
     val full = u.full.share()
     if (mfNames(full).find(b"clever_main") == 0) { return Err("expected main(io: Io)") }
-    args = mirrorArgsBytes(u.core)?
+    args = natArgsBytes(u.core,full)?
     keys = natDigests(full,opts.jobs)
     var none = ""
     val fixed = u.evaluated.share()
@@ -410,6 +419,32 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
   if (r.timing) { printMs(err,"total",c.now()-begin) }
   Ok(true)
 }
+// Everything `clever check` checks, and no code: --require-noabort alone needs the Flow of the program.
+suspend fun checkCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,out: &mut Out,err: &mut Out): Result<Bool,String> {
+  val begin = c.now()
+  var t = PhaseTimes(begin,MfStats(0,0,0,0))
+  var line = ""
+  if (r.opts.requireNoAbort) {
+    val u = mirrorUnit(fs,r,r.opts,c,t)?
+    line = checkLine(u.core)
+  }
+  else {
+    val src = ticketSource(fs,r)?
+    val dtload = t.tick(c); t.load += dtload
+    var facts = PassFacts(false)
+    val checked = mirrorFrontend(fs,src,r.opts,c,t,facts)
+    if (checked is Err) { return Err(strJoin(diagForDisplay(relocate(src,checked.error)),"\n")) }
+    val core = checked!!
+    val flow = mirrorProfile(fs,core,r.opts,c,t)
+    if (flow is Err) { return Err(strJoin(diagForDisplay(relocate(src,flow.error)),"\n")) }
+    line = checkLine(core)
+  }
+  out.println(line.utf8)
+  if (r.timing) { t.show(err); printMs(err,"total",c.now()-begin) }
+  Ok(true)
+}
+// the line of `clever check`
+partial fun checkLine(core: &ElabOutput): String = "ok: ${core.program.funcs.len} functions, ${core.program.laws.len} laws"
 suspend fun mirrorCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,err: &mut Out): Result<Bool,String> {
   var opts = r.opts.share()
   if (opts.requireNoAbort) { opts.dev = false }
@@ -427,7 +462,7 @@ suspend fun mirrorCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,err: &mut 
   val m = mfNativeUnit(full)
   if (cmd == "natir") {
     var args = Buf<Bytes>()
-    if (mfNames(m).find(b"clever_main") != 0) { args = mirrorArgsBytes(core)? }
+    if (mfNames(m).find(b"clever_main") != 0) { args = natArgsBytes(core,m)? }
     val ir = emitNatIR(m,args)?
     if (!writeFile(fs,out.utf8,ir)) { return Err("cannot write $out") }
     if (r.timing) { val dt = t.tick(c); t.emit = dt; t.show(err) }
@@ -435,16 +470,17 @@ suspend fun mirrorCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,err: &mut 
   }
   if (cmd == "bundle") {
     val bundle = mirrorBundle(fs,core,full,m,opts,c)?
+    val code = lexpanded(m)?
     var ok = true
     if (r.cgu > 1u64) {
-      val shards = emitExecutableShards(m,bundle.system,bundle.rt,r.cgu,65536,ok)
+      val shards = emitExecutableShards(code,bundle.system,bundle.rt,r.cgu,65536,ok)
       if (!ok) { return Err("executable LLVM emission failed") }
       for (k in 0u64 until shards.len) {
         val ks = String(lnum(k))
         if (!writeFile(fs,"$out.$ks.ll".utf8,shards[k])) { return Err("cannot write $out.$ks.ll") }
       }
     } else {
-      val ll = emitExecutable(m,bundle.system,bundle.rt,65536,ok)
+      val ll = emitExecutable(code,bundle.system,bundle.rt,65536,ok)
       if (!ok) { return Err("executable LLVM emission failed") }
       if (!writeFile(fs,"$out.ll".utf8,ll)) { return Err("cannot write $out.ll") }
     }
@@ -453,16 +489,17 @@ suspend fun mirrorCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,err: &mut 
     return Ok(true)
   }
   if (cmd != "flow") {
+    val code = lexpanded(m)?
     var ok = true
     if (r.cgu > 1u64) {
-      val shards = emitLLVMShards(m,r.cgu,65536,ok)
+      val shards = emitLLVMShards(code,r.cgu,65536,ok)
       if (!ok) { return Err("LLVM emission failed") }
       for (k in 0u64 until shards.len) {
         val ks = String(lnum(k))
         if (!writeFile(fs,"$out.$ks.ll".utf8,shards[k])) { return Err("cannot write $out.$ks.ll") }
       }
     } else {
-      val ll = emitLLVM(m,65536,ok)
+      val ll = emitLLVM(code,65536,ok)
       if (!ok) { return Err("LLVM emission failed") }
       val file = if (cmd == "both") "$out.ll" else out.share()
       if (!writeFile(fs,file.utf8,ll)) { return Err("cannot write $file") }
@@ -496,7 +533,7 @@ private suspend fun main(io: Io,proc: Proc): U8 {
   val req = mirrorArgs(args)
   if (req is Err) { err.println(req.error.utf8); return 1 }
   val r = req!!
-  val done = mirrorCommand(fs,r,clock,err)
+  val done = if (r.cmd == "check") checkCommand(fs,r,clock,out,err) else mirrorCommand(fs,r,clock,err)
   if (done is Err) { err.println(done.error.utf8); return 1 }
   if (r.run.share() == null) { return 0 }
   runProgram(r,args,proc,out,err)
