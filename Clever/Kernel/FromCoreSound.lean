@@ -425,12 +425,98 @@ theorem record_ok {k : KT} {s s' : St} {u : Unit} (h : record k s = .ok (u, s'))
   have := checkSize_ok h1; subst this
   split at h2
   · have := pushEff_ok h2; subst this
-    refine ⟨rfl, (.same [k] (by simp) rfl), fun A => ?_⟩
+    refine ⟨rfl, .same [k] (by simp) rfl, fun A => ?_⟩
     simp only [effOk, allOk_push, Bool.and_eq_true]
   · have := (pure_ok h2).2; subst this
     refine ⟨rfl, Ext.refl _, fun A => ?_⟩
     have := kOk_of_mayTrap A k (by simpa using ‹¬k.snd.mayTrap = true›)
     simp [this]
+
+/-! ## Named values -/
+
+theorem den_strip (A : Env) (t : Tm ty) : den A (strip t) = some (val A t) := by
+  induction t generalizing A with
+  | var | lit | blit => rfl
+  | letE i a b iha ihb => simp [strip, den, Kernel.val, iha, ihb]
+  | _ => simp_all [strip, den, Kernel.val] <;> split <;> simp_all
+
+theorem den_okTm (A : Env) (t : Tm ty) : den A (okTm t) = some (ok A t) := by
+  induction t generalizing A with
+  | var | lit | blit => rfl
+  | letE i a b iha ihb =>
+    simp only [okTm, den, Kernel.ok, den_strip, iha, ihb]; cases ok A a <;> simp
+  | _ => simp_all [okTm, den, Kernel.ok, den_strip] <;> split <;> simp_all <;> split <;> simp_all
+
+theorem denK_strip {A : Env} {ty : Ty} {t : Tm ty} (h : ok A t = true) :
+    denK A ⟨ty, strip t⟩ = denK A ⟨ty, t⟩ := by
+  cases ty <;> simp [denK, den_strip, den_eq A t, h]
+
+theorem val_strip (A : Env) (t : Tm ty) : val A (strip t) = val A t := by
+  have h := den_strip A t
+  rw [den_eq] at h
+  split at h
+  · exact Option.some.inj h
+  · cases h
+
+theorem nameValue_ok {k k' : KT} {s s' : St} (h : nameValue k s = .ok (k', s')) :
+    s'.env = s.env ∧ s'.eff = s.eff ∧ Ext s s' ∧
+      ∀ A, Sat A s' → kOk A k = true → denK A k' = denK A k := by
+  obtain ⟨env, eff, defs⟩ := s
+  unfold nameValue at h
+  cases defs with
+  | none => cases h; exact ⟨rfl, rfl, Ext.refl _, fun _ _ _ => rfl⟩
+  | some d =>
+  obtain ⟨i, ds⟩ := d
+  simp only at h
+  split at h
+  · cases h; exact ⟨rfl, rfl, Ext.refl _, fun _ _ _ => rfl⟩
+  split at h
+  · exact absurd h refuse_ne
+  obtain ⟨ty, t⟩ := k
+  cases ty with
+  | bv w =>
+    cases h
+    refine ⟨rfl, rfl, ⟨⟨[], by simp⟩, fun d hd => List.mem_cons_of_mem _ hd⟩, fun A hS hk => ?_⟩
+    have hg := hS _ List.mem_cons_self
+    have hk : ok A t = true := by rw [← ok_isSome]; exact hk
+    simp only [paramTerm, denK, den, den_eq A t, hk, ite_true]
+    rw [hg, val_strip]; simp
+  | bool =>
+    cases h
+    refine ⟨rfl, rfl, ⟨⟨[], by simp⟩, fun d hd => List.mem_cons_of_mem _ hd⟩, fun A hS hk => ?_⟩
+    have hg := hS _ List.mem_cons_self
+    have hk : ok A t = true := by rw [← ok_isSome]; exact hk
+    simp only [paramTerm, denK, den, den_eq A t, hk, ite_true]
+    rw [hg]; simp only [val, val_strip]
+    cases val A t <;> rfl
+
+theorem shareTotal_ok {k k' : KT} {s s' : St} (h : shareTotal k s = .ok (k', s')) :
+    s'.env = s.env ∧ s'.eff = s.eff ∧ Ext s s' ∧ ∀ A, Sat A s' → denK A k' = denK A k := by
+  unfold shareTotal at h
+  split at h
+  · obtain ⟨rfl, rfl⟩ := pure_ok h; exact ⟨rfl, rfl, Ext.refl _, fun _ _ => rfl⟩
+  · rename_i ht
+    obtain ⟨h1, h2, h3, h4⟩ := nameValue_ok h
+    exact ⟨h1, h2, h3, fun A hS => h4 A hS (kOk_of_mayTrap A k (by simpa using ht))⟩
+
+theorem shareK_ok {k k' : KT} {s s' : St} (h : shareK k s = .ok (k', s')) :
+    s'.env = s.env ∧ Ext s s' ∧ ∀ A, Sat A s' →
+      (effOk A s' → kOk A k' = true → effOk A s ∧ kOk A k = true) ∧
+      (effOk A s → kOk A k = true → effOk A s' ∧ denK A k' = denK A k) := by
+  unfold shareK at h
+  obtain ⟨b, s1, h1, h2⟩ := bind_ok h
+  cases h1
+  split at h2
+  · obtain ⟨_, s2, h3, h4⟩ := bind_ok h2
+    obtain ⟨re, rx, rk⟩ := record_ok h3
+    obtain ⟨ne, nf, nx, nk⟩ := nameValue_ok h4
+    refine ⟨ne.trans re, rx.trans nx, fun A hS => ⟨fun hk _ => ?_, fun hk hv => ?_⟩⟩
+    · exact (rk A).1 (nx.effOk hk)
+    · refine ⟨?_, nk A hS hv⟩
+      have := (rk A).2 ⟨hk, hv⟩
+      simpa only [effOk, nf] using this
+  · obtain ⟨rfl, rfl⟩ := pure_ok h2
+    exact ⟨rfl, Ext.refl _, fun A _ => ⟨fun a b => ⟨a, b⟩, fun a _ => ⟨a, rfl⟩⟩⟩
 
 theorem checkSizeV_ok {k : KVal} {s s' : St} {u : Unit} (h : checkSizeV k s = .ok (u, s')) :
     s' = s := by
@@ -585,73 +671,6 @@ theorem recordL_ok : ∀ {ks : List KVal} {s s' : St} {u : Unit}, recordL ks s =
     simp only [vOk, denV, denL, DV.ok, DV.okL, Bool.and_eq_true, and_assoc]
 end
 
-/-! ## Named values -/
-
-theorem den_strip (A : Env) (t : Tm ty) : den A (strip t) = some (val A t) := by
-  induction t generalizing A with
-  | var | lit | blit => rfl
-  | letE i a b iha ihb => simp [strip, den, Kernel.val, iha, ihb]
-  | _ => simp_all [strip, den, Kernel.val] <;> split <;> simp_all
-
-theorem den_okTm (A : Env) (t : Tm ty) : den A (okTm t) = some (ok A t) := by
-  induction t generalizing A with
-  | var | lit | blit => rfl
-  | letE i a b iha ihb =>
-    simp only [okTm, den, Kernel.ok, den_strip, iha, ihb]; cases ok A a <;> simp
-  | _ => simp_all [okTm, den, Kernel.ok, den_strip] <;> split <;> simp_all <;> split <;> simp_all
-
-theorem denK_strip {A : Env} {ty : Ty} {t : Tm ty} (h : ok A t = true) :
-    denK A ⟨ty, strip t⟩ = denK A ⟨ty, t⟩ := by
-  cases ty <;> simp [denK, den_strip, den_eq A t, h]
-
-theorem val_strip (A : Env) (t : Tm ty) : val A (strip t) = val A t := by
-  have h := den_strip A t
-  rw [den_eq] at h
-  split at h
-  · exact Option.some.inj h
-  · cases h
-
-theorem nameValue_ok {k k' : KT} {s s' : St} (h : nameValue k s = .ok (k', s')) :
-    s'.env = s.env ∧ s'.eff = s.eff ∧ Ext s s' ∧
-      ∀ A, Sat A s' → kOk A k = true → denK A k' = denK A k := by
-  obtain ⟨env, eff, defs⟩ := s
-  unfold nameValue at h
-  cases defs with
-  | none => cases h; exact ⟨rfl, rfl, Ext.refl _, fun _ _ _ => rfl⟩
-  | some d =>
-  obtain ⟨i, ds⟩ := d
-  simp only at h
-  split at h
-  · cases h; exact ⟨rfl, rfl, Ext.refl _, fun _ _ _ => rfl⟩
-  split at h
-  · exact absurd h refuse_ne
-  obtain ⟨ty, t⟩ := k
-  cases ty with
-  | bv w =>
-    cases h
-    refine ⟨rfl, rfl, ⟨⟨[], by simp⟩, fun d hd => List.mem_cons_of_mem _ hd⟩, fun A hS hk => ?_⟩
-    have hg := hS _ List.mem_cons_self
-    have hk : ok A t = true := by rw [← ok_isSome]; exact hk
-    simp only [paramTerm, denK, den, den_eq A t, hk, ite_true]
-    rw [hg, val_strip]; simp
-  | bool =>
-    cases h
-    refine ⟨rfl, rfl, ⟨⟨[], by simp⟩, fun d hd => List.mem_cons_of_mem _ hd⟩, fun A hS hk => ?_⟩
-    have hg := hS _ List.mem_cons_self
-    have hk : ok A t = true := by rw [← ok_isSome]; exact hk
-    simp only [paramTerm, denK, den, den_eq A t, hk, ite_true]
-    rw [hg]; simp only [val, val_strip]
-    cases val A t <;> rfl
-
-theorem shareTotal_ok {k k' : KT} {s s' : St} (h : shareTotal k s = .ok (k', s')) :
-    s'.env = s.env ∧ s'.eff = s.eff ∧ Ext s s' ∧ ∀ A, Sat A s' → denK A k' = denK A k := by
-  unfold shareTotal at h
-  split at h
-  · obtain ⟨rfl, rfl⟩ := pure_ok h; exact ⟨rfl, rfl, Ext.refl _, fun _ _ => rfl⟩
-  · rename_i ht
-    obtain ⟨h1, h2, h3, h4⟩ := nameValue_ok h
-    exact ⟨h1, h2, h3, fun A hS => h4 A hS (kOk_of_mayTrap A k (by simpa using ht))⟩
-
 theorem ok_strip (A : Env) (t : Tm ty) : ok A (strip t) = true := by
   rw [← ok_isSome, den_strip]; rfl
 
@@ -739,50 +758,83 @@ end
 mutual
 theorem shareTotalV_ok : ∀ {k k' : KVal} {s s' : St}, shareTotalV k s = .ok (k', s') →
     s'.env = s.env ∧ s'.eff = s.eff ∧ Ext s s' ∧ ∀ A, Sat A s' → denV A k' = denV A k
-  | .s k, _, _, _, h => by
+  | .s k, k', s, s', h => by
     simp only [shareTotalV] at h
-    obtain ⟨k', hn, rfl⟩ := map_ok h
-    obtain ⟨e, f, x, v⟩ := shareTotal_ok hn
-    exact ⟨e, f, x, fun A hs => congrArg DV.s (v A hs)⟩
-  | .agg ks, _, _, _, h => by
+    obtain ⟨x, h1, rfl⟩ := map_ok h
+    obtain ⟨a1, a2, a3, a4⟩ := shareTotal_ok h1
+    exact ⟨a1, a2, a3, fun A hS => by simp only [denV, a4 A hS]⟩
+  | .agg ks, k', s, s', h => by
     simp only [shareTotalV] at h
-    obtain ⟨ks', hn, rfl⟩ := map_ok h
-    obtain ⟨e, f, x, v⟩ := shareTotalL_ok hn
-    exact ⟨e, f, x, fun A hs => congrArg DV.agg (v A hs)⟩
+    obtain ⟨x, h1, rfl⟩ := map_ok h
+    obtain ⟨a1, a2, a3, a4⟩ := shareTotalL_ok h1
+    exact ⟨a1, a2, a3, fun A hS => by simp only [denV, a4 A hS]⟩
 
 theorem shareTotalL_ok : ∀ {ks ks' : List KVal} {s s' : St}, shareTotalL ks s = .ok (ks', s') →
     s'.env = s.env ∧ s'.eff = s.eff ∧ Ext s s' ∧ ∀ A, Sat A s' → denL A ks' = denL A ks
-  | [], _, _, _, h => by
+  | [], ks', s, s', h => by
     simp only [shareTotalL] at h
     obtain ⟨rfl, rfl⟩ := pure_ok h
     exact ⟨rfl, rfl, Ext.refl _, fun _ _ => rfl⟩
-  | k :: ks, _, _, _, h => by
+  | k :: ks, ks', s, s', h => by
     simp only [shareTotalL] at h
-    obtain ⟨v, s1, h1, h2⟩ := bind_ok h
-    obtain ⟨vs, s2, h3, h4⟩ := bind_ok h2
+    obtain ⟨k1, s1, h1, h2⟩ := bind_ok h
+    obtain ⟨r, s2, h3, h4⟩ := bind_ok h2
     obtain ⟨rfl, rfl⟩ := pure_ok h4
-    obtain ⟨a, b, x, hv⟩ := shareTotalV_ok h1
-    obtain ⟨c, d, y, hvs⟩ := shareTotalL_ok h3
-    refine ⟨c.trans a, d.trans b, x.trans y, fun A hs => ?_⟩
-    simp only [denL, hv A (y.sat hs), hvs A hs]
+    obtain ⟨a1, a2, a3, a4⟩ := shareTotalV_ok h1
+    obtain ⟨b1, b2, b3, b4⟩ := shareTotalL_ok h3
+    exact ⟨b1.trans a1, b2.trans a2, a3.trans b3, fun A hS => by
+      simp only [denL, a4 A (b3.sat hS), b4 A hS]⟩
 end
 
-theorem shareV_ok {k k' : KVal} {s s' : St} (h : shareV k s = .ok (k', s')) :
+mutual
+/-- Naming every scalar of a value: their traps are effects, the value is the same. -/
+theorem shareV_ok : ∀ {k k' : KVal} {s s' : St}, shareV k s = .ok (k', s') →
     s'.env = s.env ∧ Ext s s' ∧ ∀ A, Sat A s' →
       (effOk A s' → vOk A k' = true → effOk A s ∧ vOk A k = true) ∧
-      (effOk A s → vOk A k = true → effOk A s' ∧ denV A k' = denV A k) := by
-  unfold shareV at h
-  obtain ⟨b, s1, h1, h2⟩ := bind_ok h
-  cases h1
-  split at h2
-  · obtain ⟨_, s2, h3, h4⟩ := bind_ok h2
-    obtain ⟨re, rx, rk⟩ := recordV_ok h3
-    obtain ⟨ne, nf, nx, nk⟩ := shareTotalV_ok h4
-    refine ⟨ne.trans re, rx.trans nx, fun A hS => ⟨fun hk _ => ?_, fun hk hv => ?_⟩⟩
-    · exact (rk A).1 (nx.effOk hk)
-    · exact ⟨by simpa only [effOk, nf] using (rk A).2 ⟨hk, hv⟩, (nk A hS).trans (denV_clean hv)⟩
-  · obtain ⟨rfl, rfl⟩ := pure_ok h2
+      (effOk A s → vOk A k = true → effOk A s' ∧ denV A k' = denV A k)
+  | .s k, k', s, s', h => by
+    simp only [shareV] at h
+    obtain ⟨x, h1, rfl⟩ := map_ok h
+    obtain ⟨a1, a2, a3⟩ := shareK_ok h1
+    refine ⟨a1, a2, fun A hS => ?_⟩
+    simp only [vOk_s]
+    exact ⟨(a3 A hS).1, fun hk hv => ⟨((a3 A hS).2 hk hv).1, by
+      simp only [denV, ((a3 A hS).2 hk hv).2]⟩⟩
+  | .agg ks, k', s, s', h => by
+    simp only [shareV] at h
+    obtain ⟨x, h1, rfl⟩ := map_ok h
+    obtain ⟨a1, a2, a3⟩ := shareL_ok h1
+    refine ⟨a1, a2, fun A hS => ?_⟩
+    simp only [vOk, denV, DV.ok]
+    exact ⟨(a3 A hS).1, fun hk hv => ⟨((a3 A hS).2 hk hv).1, by rw [((a3 A hS).2 hk hv).2]⟩⟩
+
+theorem shareL_ok : ∀ {ks ks' : List KVal} {s s' : St}, shareL ks s = .ok (ks', s') →
+    s'.env = s.env ∧ Ext s s' ∧ ∀ A, Sat A s' →
+      (effOk A s' → DV.okL (denL A ks') = true → effOk A s ∧ DV.okL (denL A ks) = true) ∧
+      (effOk A s → DV.okL (denL A ks) = true → effOk A s' ∧ denL A ks' = denL A ks)
+  | [], ks', s, s', h => by
+    simp only [shareL] at h
+    obtain ⟨rfl, rfl⟩ := pure_ok h
     exact ⟨rfl, Ext.refl _, fun A _ => ⟨fun a b => ⟨a, b⟩, fun a _ => ⟨a, rfl⟩⟩⟩
+  | k :: ks, ks', s, s', h => by
+    simp only [shareL] at h
+    obtain ⟨k1, s1, h1, h2⟩ := bind_ok h
+    obtain ⟨r, s2, h3, h4⟩ := bind_ok h2
+    obtain ⟨rfl, rfl⟩ := pure_ok h4
+    obtain ⟨a1, a2, a3⟩ := shareV_ok h1
+    obtain ⟨b1, b2, b3⟩ := shareL_ok h3
+    refine ⟨b1.trans a1, a2.trans b2, fun A hS => ?_⟩
+    have p := a3 A (b2.sat hS)
+    have q := b3 A hS
+    simp only [denL, DV.okL, Bool.and_eq_true]
+    refine ⟨fun hk ⟨hv, hr⟩ => ?_, fun hk ⟨hv, hr⟩ => ?_⟩
+    · obtain ⟨hk1, hr1⟩ := q.1 hk hr
+      obtain ⟨hk0, hv0⟩ := p.1 hk1 hv
+      exact ⟨hk0, hv0, hr1⟩
+    · obtain ⟨hk1, e1⟩ := p.2 hk hv
+      obtain ⟨hk2, e2⟩ := q.2 hk1 hr
+      exact ⟨hk2, by rw [e1, e2]⟩
+end
 
 /-- `mergeEnv`: the merged locals are those of `saved`, each the branch value under `c`. -/
 theorem mergeEnv_ok {c : Tm .bool} {ea eb : List (String × KVal)} :
@@ -1044,6 +1096,11 @@ theorem binop_ok {op : BinOp} {a b k : KT} {s s' : St} (h : binop op a b s = .ok
         exact (hs A).2 wd X Y hw.symm hX hY
       | _ => exact hy.elim
     | _ => exact hx.elim
+
+/-- `Sat` of an earlier state, from `Sat` of a later one. -/
+macro "sat" : tactic => `(tactic| first
+  | assumption
+  | solve_by_elim (maxDepth := 8) [Ext.sat])
 
 /-! ## Operations on structured values -/
 
@@ -1307,7 +1364,7 @@ theorem idxStep_ok {k : KT} {n : Nat} {checked : Bool} {st : Step} {s s' : St}
         obtain ⟨_, s2, h3, h4⟩ := bind_ok h2
         obtain rfl := pushEff_ok h3
         obtain ⟨rfl, rfl⟩ := pure_ok h4
-        exact ⟨rfl, rfl, (.same _ (Array.toList_push ..) rfl), fun A => by
+        exact ⟨rfl, rfl, .same _ (Array.toList_push ..) rfl, fun A => by
           simp only [effOk, allOk_push, Bool.and_eq_true, forall_const]⟩
       | false =>
         simp only [Bool.false_eq_true, ite_false] at h2
@@ -1373,15 +1430,15 @@ theorem bindVars_ok : ∀ {ns : List (Option String × Core.Ty)} {ks : List KVal
     simp only [bindVars] at h
     obtain ⟨_, s1, h1, h2⟩ := bind_ok h
     have := bindVar_ok h1; subst this
-    obtain ⟨e1, ed, hr⟩ := bindVars_ok h2
-    refine ⟨e1, ed, fun A ρ vs hvs hρ => ?_⟩
+    obtain ⟨e1, e2, hr⟩ := bindVars_ok h2
+    refine ⟨e1, e2, fun A ρ vs hvs hρ => ?_⟩
     cases vs with
     | nil => exact absurd hvs (by simp [Forall2])
     | cons v vs => simp only [CoreSem.setVars]; exact hr A _ vs hvs.2 (hρ.set hvs.1)
   | (none, t) :: ns, k :: ks, s, s', u, h => by
     simp only [bindVars] at h
-    obtain ⟨e1, ed, hr⟩ := bindVars_ok h
-    refine ⟨e1, ed, fun A ρ vs hvs hρ => ?_⟩
+    obtain ⟨e1, e2, hr⟩ := bindVars_ok h
+    refine ⟨e1, e2, fun A ρ vs hvs hρ => ?_⟩
     cases vs with
     | nil => exact absurd hvs (by simp [Forall2])
     | cons v vs => simp only [CoreSem.setVars]; exact hr A _ vs hvs.2 hρ
@@ -1461,11 +1518,6 @@ def callE (m : Nat) (p : Program) (ρ : VEnv) (f : String) (args : List CallArg)
   let (vs, ρ1) ← CoreSem.evalArgs m p ρ args
   let v ← CoreSem.callFn m p f vs
   pure (v, ρ1)
-
-/-- `Sat` of an earlier state, from `Sat` of a later one. -/
-macro "sat" : tactic => `(tactic| first
-  | assumption
-  | solve_by_elim (maxDepth := 5) [Ext.sat])
 
 def PE (n : Nat) : Prop := ∀ (cx : Ctx) (e : Expr) (s s' : St) (r : Option KVal),
   expr n cx e s = .ok (r, s') → Ext s s' ∧ ∀ A ρ m, Sat A s' → EnvRel A ρ s.env → effOk A s →
@@ -1673,7 +1725,7 @@ theorem preqs_succ {n : Nat} (ih : All n) : PReqs (n + 1) := by
     have := pushEff_ok h5; subst this
     obtain ⟨e2, ih2⟩ := ih.reqs cx rs _ s' u h6
     have e12 : Ext s1 { s1 with eff := s1.eff.push ⟨.bool, .assert t (.blit true)⟩ } :=
-      (.same [⟨.bool, .assert t (.blit true)⟩] (by simp) rfl)
+      .same [⟨.bool, .assert t (.blit true)⟩] (by simp) rfl
     refine ⟨e1.trans (e12.trans e2), fun A ρ m hS hρ hok => ?_⟩
     cases m with
     | zero => trivial
@@ -1736,7 +1788,7 @@ theorem punroll_succ {n : Nat} (ih : All n) : PUnroll (n + 1) := by
     obtain ⟨_, s2, h3, h4⟩ := bind_ok h2
     obtain ⟨e1, ih1⟩ := ih.stmts cx body _ s2 () h3
     obtain ⟨e2, ih2⟩ := ih.unroll cx x w body ks s2 s' u h4
-    refine ⟨(show Ext s _ from (.same [] (by simp) rfl)).trans (e1.trans e2), fun A ρ m k hi hks hhi hS hρ hok => ?_⟩
+    refine ⟨(show Ext s _ from .same [] (by simp) rfl).trans (e1.trans e2), fun A ρ m k hi hks hhi hS hρ hok => ?_⟩
     have hks' := hks.symm
     rw [List.range'_eq_cons_iff] at hks'
     obtain ⟨rfl, hlt0, hks⟩ := hks'
@@ -1979,8 +2031,10 @@ theorem parg_succ {n : Nat} (ih : All n) : PArg (n + 1) := by
       simp only at h2
       obtain ⟨v, s2, h3, h4⟩ := bind_ok h2
       obtain ⟨rfl, hl⟩ := lookupVar_ok h3
-      obtain ⟨rfl, hg⟩ := getAt_ok h4
-      refine ⟨x1, fun A ρ m hS hρ hok => ?_⟩
+      obtain ⟨r0, s3, h5, h6⟩ := bind_ok h4
+      obtain ⟨rfl, hg⟩ := getAt_ok h5
+      obtain ⟨ne, nf, nx, nk⟩ := shareTotalV_ok h6
+      refine ⟨x1.trans nx, fun A ρ m hS hρ hok => ?_⟩
       cases m with
       | zero => trivial
       | succ m =>
@@ -1989,7 +2043,7 @@ theorem parg_succ {n : Nat} (ih : All n) : PArg (n + 1) := by
       revert o
       cases CoreSem.evalPlace m cx.prog ρ _ with
       | err => intro _; trivial
-      | trap => intro o; exact o
+      | trap => intro o; exact fun hk => o (nx.effOk hk)
       | ok q =>
         obtain ⟨l, ρ1⟩ := q
         intro ⟨hk1, hx, hst, hρ1⟩
@@ -2001,7 +2055,8 @@ theorem parg_succ {n : Nat} (ih : All n) : PArg (n + 1) := by
           obtain ⟨w, hw, hrd⟩ := hrd
           have := hρ1 l.1
           rw [hx, hl, ← hx, hw] at this
-          exact ⟨hk1, hg A w _ hst this u hrd, hρ1⟩
+          exact ⟨by simpa only [effOk, nf] using hk1,
+            vrel_congr (nk A hS).symm (hg A w _ hst this u hrd), ne ▸ hρ1⟩
 
 theorem pargs_succ {n : Nat} (ih : All n) : PArgs (n + 1) := by
   intro cx f args s s' ks h
@@ -2142,7 +2197,7 @@ theorem pplace_succ {n : Nat} (ih : All n) : PPlace (n + 1) := by
     cases m with
     | zero => trivial
     | succ m =>
-      have o := o1 A ρ m ((x2.trans rext).sat hS) hρ hok
+      have o := o1 A ρ m (by sat) hρ hok
       simp only [CoreSem.evalPlace]
       revert o
       cases CoreSem.evalPlace m cx.prog ρ b with
@@ -2222,30 +2277,30 @@ theorem assign_place {n : Nat} (ih : All n) {cx : Ctx} {pos : Pos} {pl : Place} 
   obtain ⟨rfl, hl⟩ := lookupVar_ok h7
   obtain ⟨new, s5, h9, h10⟩ := bind_ok h8
   obtain ⟨rfl, hp⟩ := putAt_ok h9
-  obtain ⟨vnew, sn, hn, hb⟩ := bind_ok h10
-  obtain ⟨ne, nf, nx, nv⟩ := shareTotalV_ok hn
-  have := bindVar_ok hb; subst this
+  obtain ⟨new', s6, h11, h12⟩ := bind_ok h10
+  obtain ⟨ne, nf, nx, nk⟩ := shareTotalV_ok h11
+  have := bindVar_ok h12; subst this
+  have hf : ∀ A, effOk A s6 ↔ effOk A s5 := fun A => by simp only [effOk, nf]
   refine ⟨x1.trans (x2.trans (rext.trans (nx.trans (.same [] (by simp) rfl)))), fun A ρ m hS hρ hok => ?_⟩
-  have hs : Sat A sn := hS
   cases m with
   | zero => trivial
   | succ m =>
   rw [hex]
-  have o := o1 A ρ m ((x2.trans (rext.trans nx)).sat hs) hρ hok
+  have o := o1 A ρ m (by sat) hρ hok
   revert o
   cases CoreSem.evalPlace m cx.prog ρ pl with
   | err => intro _; trivial
-  | trap => intro o; exact fun hk => o (x2.effOk (rext.effOk (nx.effOk hk)))
+  | trap => intro o; exact fun hk => o (x2.effOk (rext.effOk ((hf A).1 hk)))
   | ok q =>
     obtain ⟨l, ρ1⟩ := q
     intro ⟨hk1, hx, hst, hρ1⟩
     simp only [CoreSem.ok_bind]
-    have p2 := o2 A ρ1 m ((rext.trans nx).sat hs) hρ1 hk1
+    have p2 := o2 A ρ1 m (by sat) hρ1 hk1
     cases hv : CoreSem.eval m cx.prog ρ1 value with
     | err => trivial
     | trap =>
       simp only [hv, OutE, rOk] at p2
-      exact fun hk => p2 ((reff A).1 (nx.effOk hk))
+      exact fun hk => p2 ((reff A).1 ((hf A).1 hk))
     | ok q2 =>
       obtain ⟨vv, ρ2⟩ := q2
       simp only [hv, OutE, RelO] at p2
@@ -2260,10 +2315,9 @@ theorem assign_place {n : Nat} (ih : All n) {cx : Ctx} {pos : Pos} {pl : Place} 
         rw [← renv, hx, hl, ← hx, hw] at hrel
         have hy := hp A w0 _ vv y hst hrel hvv.clean hrd
         simp only [CoreSem.pure_ok, OutS]
-        refine ⟨by simpa only [effOk, nf] using (reff A).2 ⟨hk2, hvv.ok⟩, ?_⟩
+        refine ⟨(hf A).2 ((reff A).2 ⟨hk2, hvv.ok⟩), ?_⟩
         rw [hx]
-        exact (show EnvRel A ρ2 sn.env from by rw [ne, renv]; exact hρ2).set
-          (show VRel A y vnew from by unfold VRel; rw [nv A hs]; exact hy)
+        exact (ne ▸ renv ▸ hρ2 : EnvRel A ρ2 s6.env).set (vrel_congr (nk A hS).symm hy)
 
 /-- `val (a, b) = e`. -/
 theorem let_tuple {n : Nat} (ih : All n) {cx : Ctx} {pos : Pos}
@@ -2287,12 +2341,13 @@ theorem let_tuple {n : Nat} (ih : All n) {cx : Ctx} {pos : Pos}
   obtain ⟨rfl, rfl⟩ := kidsOf_ok h5
   obtain ⟨he, hd, hb⟩ := bindVars_ok h6
   have heff : ∀ A, effOk A s' ↔ effOk A s3 := fun A => by simp [effOk, he]
-  refine ⟨x1.trans (rext.trans (.same [] (by simp [he]) hd)), fun A ρ m hS hρ hok => ?_⟩
+  have nx : Ext s3 s' := .same [] (by simp [he]) hd
+  refine ⟨x1.trans (rext.trans nx), fun A ρ m hS hρ hok => ?_⟩
   cases m with
   | zero => trivial
   | succ m =>
   simp only [CoreSem.exec]
-  have p := o1 A ρ m (rext.sat (by simpa [Sat, St.named, hd] using hS)) hρ hok
+  have p := o1 A ρ m (by sat) hρ hok
   cases hv : CoreSem.eval m cx.prog ρ init with
   | err => trivial
   | trap =>
@@ -2314,7 +2369,8 @@ theorem let_tuple {n : Nat} (ih : All n) {cx : Ctx} {pos : Pos}
 
 theorem branch_eq {c : Tm .bool} {a b : M Unit} {s s' : St} {u : Unit}
     (h : branch c a b s = .ok (u, s')) :
-    ∃ sa sb sm env, a { s with eff := #[] } = .ok ((), sa) ∧ b { sa with env := s.env, eff := #[] } = .ok ((), sb) ∧
+    ∃ sa sb sm env, a { s with eff := #[] } = .ok ((), sa) ∧
+      b { sa with env := s.env, eff := #[] } = .ok ((), sb) ∧
       mergeEnv c sa.env sb.env s.env sb = .ok (env, sm) ∧
       s' = { sm with env, eff := if sa.eff.isEmpty && sb.eff.isEmpty then s.eff
         else s.eff.push ⟨.bool, .ite c (effTerm sa.eff) (effTerm sb.eff)⟩ } := by
@@ -2332,8 +2388,7 @@ theorem branch_eq {c : Tm .bool} {a b : M Unit} {s s' : St} {u : Unit}
   obtain ⟨sb', s8, h19, h20⟩ := bind_ok h18
   obtain ⟨rfl, rfl⟩ := get_ok h19
   obtain ⟨env, s9, h21, h22⟩ := bind_ok h20
-  exact ⟨_, _, _, env, h11, h17, h21, modify_ok h22⟩
-
+  exact ⟨_, _, s9, env, h11, h17, h21, modify_ok h22⟩
 
 theorem pstmt_succ {n : Nat} (ih : All n) : PStmt (n + 1) := by
   intro cx st s s' u h
@@ -3040,7 +3095,7 @@ theorem pe_and {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {pos : Pos} {l r0
         exact this.of_lookup (fun z => (restore_self ρ1 z).symm)
       | true =>
         simp only
-        have hok2 : effOk A ({ env := s3.env } : St) := by simp [effOk, allOk]
+        have hok2 : effOk A ({ s3 with eff := #[] } : St) := by simp [effOk, allOk]
         have p2 := o2 A ρ1 m (by sat) hρ1 hok2
         cases hw : CoreSem.eval m cx.prog ρ1 r0 with
         | err => trivial
@@ -3148,7 +3203,7 @@ theorem pe_or {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {pos : Pos} {l r0 
         exact this.of_lookup (fun z => (restore_self ρ1 z).symm)
       | false =>
         simp only
-        have hok2 : effOk A ({ env := s3.env } : St) := by simp [effOk, allOk]
+        have hok2 : effOk A ({ s3 with eff := #[] } : St) := by simp [effOk, allOk]
         have p2 := o2 A ρ1 m (by sat) hρ1 hok2
         cases hw : CoreSem.eval m cx.prog ρ1 r0 with
         | err => trivial
@@ -3295,7 +3350,8 @@ theorem pe_ite {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {c a b : Expr} :
       have hcb := rel_bool.1 hr1
       have hk4 : effOk A s4 := (reff A).2 ⟨hk1, by simp [kOk, hcb]⟩
       have hρ4 : EnvRel A ρ1 s4.env := renv ▸ hρ1
-      have hok0 : effOk A ({ env := s4.env } : St) := by simp [effOk, allOk]
+      have hok0 : effOk A ({ s4 with eff := #[] } : St) := by simp [effOk, allOk]
+      have hok0b : effOk A ({ s6 with env := s4.env, eff := #[] } : St) := by simp [effOk, allOk]
       have hfin := ite_effs (e := env) (ds := s9.defs) (saved := s4) (sa := s6) (sb := s8) hcb
       cases cb with
       | true =>
@@ -3331,7 +3387,7 @@ theorem pe_ite {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {c a b : Expr} :
             simpa using this
       | false =>
         simp only [Bool.false_eq_true, ite_false] at hfin
-        have p2 := ob A ρ1 m (by sat) hρ4 hok0
+        have p2 := ob A ρ1 m (by sat) hρ4 hok0b
         simp only
         cases hw : CoreSem.eval m cx.prog ρ1 b with
         | err => trivial
@@ -3888,21 +3944,22 @@ theorem punrollBrk_succ {n : Nat} (ih : All n) : PUnrollBrk (n + 1) := by
     obtain ⟨renv, rext, reff⟩ := record_ok h9
     obtain ⟨sa, sb, sm, env, ha, hb, hm, rfl⟩ := branch_eq h10
     obtain ⟨xa, iha⟩ := ih.stmts cx ss _ sa () ha
-    obtain ⟨xr, ihb⟩ := ih.unrollBrk cx x w pre c ss ks _ sb () hb
+    obtain ⟨xb0, ihb⟩ := ih.unrollBrk cx x w pre c ss ks _ sb () hb
     obtain ⟨-, -, xm, -⟩ := mergeEnv_ok hm
-    have xb : Ext s5 ({ sm with env, eff := (if sa.eff.isEmpty && sb.eff.isEmpty then s5.eff
-        else s5.eff.push ⟨.bool, .ite ct (effTerm sa.eff) (effTerm sb.eff)⟩) } : St) := by
-      refine ⟨?_, fun d hd => xm.2 d (xr.2 d (xa.2 d hd))⟩
+    have xb : Ext s5 ({ sm with
+        env, eff := if sa.eff.isEmpty && sb.eff.isEmpty then s5.eff
+          else s5.eff.push ⟨.bool, .ite ct (effTerm sa.eff) (effTerm sb.eff)⟩ } : St) := by
+      refine ⟨?_, fun d hd => xm.2 d (xb0.2 d (xa.2 d hd))⟩
       simp only
       split
       · exact ⟨[], by simp⟩
       · exact ⟨_, Array.toList_push ..⟩
     refine ⟨(show Ext s _ from .same [] (by simp) rfl).trans (e1.trans (e2.trans (rext.trans xb))),
       fun A ρ m k hi hks hhi hS hρ hok => ?_⟩
-    have hsm : Sat A sm := hS
-    have hsb := xm.sat hsm
-    have hsa : Sat A sa := xr.sat hsb
-    have hs5 : Sat A s5 := xa.sat hsa
+    have hSm : Sat A sm := hS
+    have hSb : Sat A sb := xm.sat hSm
+    have hSa : Sat A sa := xb0.sat hSb
+    have hS5 : Sat A s5 := xa.sat hSa
     have hks' := hks.symm
     rw [List.range'_eq_cons_iff] at hks'
     obtain ⟨rfl, hlt0, hks⟩ := hks'
@@ -3913,7 +3970,7 @@ theorem punrollBrk_succ {n : Nat} (ih : All n) : PUnrollBrk (n + 1) := by
       simp only [CoreSem.loopBrk, hlt, ite_true]
       have hρ1 : EnvRel A (CoreSem.setVar ρ x (.uint w k)) ((x, .s (lit w.bits k)) :: s.env.filter (·.1 != x)) :=
         hρ.set (by simp only [VRel_s, Rel]; exact denK_lit A _ _ (by omega))
-      have o1 := ih1 A _ m ((e2.trans rext).sat hs5) hρ1 hok
+      have o1 := ih1 A _ m (by sat) hρ1 hok
       cases hv : CoreSem.execs m cx.prog (CoreSem.setVar ρ x (.uint w k)) pre with
       | err => trivial
       | trap =>
@@ -3938,7 +3995,8 @@ theorem punrollBrk_succ {n : Nat} (ih : All n) : PUnrollBrk (n + 1) := by
             have hcb := rel_bool.1 hr2
             have hk5 : effOk A s5 := (reff A).2 ⟨hk2, by simp [kOk, hcb]⟩
             have hρ5 : EnvRel A ρ2 s5.env := renv ▸ hρ2
-            have hok0 : effOk A ({ env := s5.env, eff := #[] } : St) := by simp [effOk, allOk]
+            have hok0 : effOk A ({ s5 with eff := #[] } : St) := by simp [effOk, allOk]
+            have hok0b : effOk A ({ sa with env := s5.env, eff := #[] } : St) := by simp [effOk, allOk]
             have hfin := ite_effs (e := env) (ds := sm.defs) (saved := s5) (sa := sa) (sb := sb) hcb
             cases cb with
             | true =>
@@ -3951,11 +4009,11 @@ theorem punrollBrk_succ {n : Nat} (ih : All n) : PUnrollBrk (n + 1) := by
               | ok ρ3 =>
                 simp only [hw, OutS] at p
                 refine ⟨hfin.2 ⟨hk5, p.1⟩, ?_⟩
-                have := EnvRel.merge (cb := true) (ρb := ρ2) hρ5 (fun _ => p.2) (fun h => nomatch h) hm hsm hcb
+                have := EnvRel.merge (cb := true) (ρb := ρ2) hρ5 (fun _ => p.2) (fun h => nomatch h) hm hSm hcb
                 simpa using this
             | false =>
               simp only [Bool.false_eq_true, ite_false] at hfin
-              have p := ihb A ρ2 m (k + 1) hi (by rw [hks]; congr 1) hhi (by sat) hρ5 hok0
+              have p := ihb A ρ2 m (k + 1) hi (by rw [hks]; congr 1) hhi (by sat) hρ5 hok0b
               simp only
               cases hw : CoreSem.loopBrk m cx.prog ρ2 x w pre c ss (k + 1) hi with
               | err => trivial
@@ -3963,7 +4021,7 @@ theorem punrollBrk_succ {n : Nat} (ih : All n) : PUnrollBrk (n + 1) := by
               | ok ρ3 =>
                 simp only [hw, OutS] at p
                 refine ⟨hfin.2 ⟨hk5, p.1⟩, ?_⟩
-                have := EnvRel.merge (cb := false) (ρa := ρ2) hρ5 (fun h => nomatch h) (fun _ => p.2) hm hsm hcb
+                have := EnvRel.merge (cb := false) (ρa := ρ2) hρ5 (fun h => nomatch h) (fun _ => p.2) hm hSm hcb
                 simpa using this
           | _ => trivial
 
@@ -4035,7 +4093,7 @@ theorem pe_index {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {pos : Pos} {a 
   | zero => trivial
   | succ m =>
   simp only [CoreSem.eval]
-  have o := o1 A ρ m ((x2.trans (rext.trans iext)).sat hS) hρ hok
+  have o := o1 A ρ m (by sat) hρ hok
   cases hv : CoreSem.eval m cx.prog ρ a with
   | err => trivial
   | trap =>
@@ -4048,7 +4106,7 @@ theorem pe_index {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {pos : Pos} {a 
     simp only [hv, OutE, RelO] at o
     obtain ⟨hk1, hw, hρ1⟩ := o
     simp only [CoreSem.ok_bind]
-    have p := o2 A ρ1 m ((rext.trans iext).sat hS) hρ1 hk1
+    have p := o2 A ρ1 m (by sat) hρ1 hk1
     cases hj : CoreSem.eval m cx.prog ρ1 i with
     | err => trivial
     | trap =>
@@ -4142,7 +4200,7 @@ theorem pe_arrayLit {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {es : List E
   | succ m =>
     cases t <;> try trivial
     rename_i e k
-    exact (pack_ok ih (mk := .array e) (fun _ => rfl) h).2 A ρ m (by sat) hρ hok
+    exact (pack_ok ih (mk := .array e) (fun _ => rfl) h).2 A ρ m hS hρ hok
 
 theorem pe_arrayRepeat {n : Nat} (ih : All n) {cx : Ctx} {t : Core.Ty} {a : Expr} {k : Nat} :
     PE1 n cx (.arrayRepeat t a k) := by
@@ -4191,7 +4249,7 @@ theorem pe_unreachable {n : Nat} {cx : Ctx} {t : Core.Ty} : PE1 n cx (.unreachab
     obtain ⟨_, s2, hp, h3⟩ := bind_ok h2
     obtain rfl := pushEff_ok hp
     obtain ⟨-, rfl⟩ := pure_ok h3
-    refine ⟨(.same [⟨.bool, .assert (.blit false) (.blit true)⟩] (by simp) rfl), fun A ρ m _ _ _ => ?_⟩
+    refine ⟨.same [⟨.bool, .assert (.blit false) (.blit true)⟩] (by simp) rfl, fun A ρ m _ _ _ => ?_⟩
     cases m with
     | zero => trivial
     | succ m =>
@@ -4211,7 +4269,7 @@ theorem pe_unreachable {n : Nat} {cx : Ctx} {t : Core.Ty} : PE1 n cx (.unreachab
     | none => intro h3; exact (pure_ok h3).2
     | some ty => cases ty <;> intro h3 <;> exact (pure_ok h3).2
   subst hs'
-  refine ⟨(.same [⟨.bool, .assert (.blit false) (.blit true)⟩] (by simp) rfl), fun A ρ m _ _ _ => ?_⟩
+  refine ⟨.same [⟨.bool, .assert (.blit false) (.blit true)⟩] (by simp) rfl, fun A ρ m _ _ _ => ?_⟩
   cases m with
   | zero => trivial
   | succ m =>
@@ -4274,7 +4332,7 @@ theorem pe_succ {n : Nat} (ih : All n) : PE (n + 1) := by
     simp only [hv, OutE, RelO] at o ⊢
     obtain ⟨hk1, hr1, hρ1⟩ := o
     obtain ⟨hk2, hd⟩ := hf hk1 hr1.ok
-    exact ⟨hk2, by unfold VRel; rw [hd]; exact hr1, henv ▸ hρ1⟩
+    exact ⟨hk2, vrel_congr hd.symm hr1, henv ▸ hρ1⟩
 
 theorem all_succ {n : Nat} (ih : All n) : All (n + 1) :=
   ⟨pe_succ ih, pec_succ ih, pes_succ ih, pargs_succ ih, parg_succ ih, pcall_succ ih, preqs_succ ih,
@@ -4371,28 +4429,35 @@ theorem under_ok (A : Env) (base : Nat) : ∀ (ds : List Def) (n : Nat), wellSco
       rw [h4]
       simp only [den, den_total _ _ ht, under]; rfl
 
-/-- A finished term means what the term inside means where the named values have their values. -/
-theorem finish_ok {base : Nat} {ty : Ty} {t t' : Tm ty} {s s' : St}
-    (h : finish base t s = .ok (t', s')) (A : Env) :
-    ∃ B : Env, (∀ j, j < base → B.get j = A.get j) ∧ Sat B s ∧ den A t' = den B t := by
-  unfold finish at h
+theorem scopedDefs_ok {base : Nat} {ds : List Def} {s s' : St} (h : scopedDefs base s = .ok (ds, s')) :
+    s' = s ∧ St.named s = ds ∧ ∃ n, wellScoped base n ds = true := by
+  unfold scopedDefs at h
   obtain ⟨s0, s1, h1, h2⟩ := bind_ok h
   obtain ⟨rfl, rfl⟩ := get_ok h1
   cases hd : s1.defs with
   | none =>
     simp only [hd] at h2
-    obtain ⟨_, s2, _, h4⟩ := bind_ok h2
-    obtain ⟨rfl, -⟩ := pure_ok h4
-    exact ⟨A, fun _ _ => rfl, by simp [Sat, St.named, hd], rfl⟩
+    obtain ⟨rfl, rfl⟩ := pure_ok h2
+    exact ⟨rfl, by simp [St.named, hd], 0, rfl⟩
   | some d =>
     simp only [hd] at h2
     split at h2
-    · obtain ⟨_, _, g, _⟩ := bind_ok h2; exact absurd g throw_ne
+    · exact absurd h2 throw_bind_ne
     rename_i hw
-    obtain ⟨_, s2, _, h4⟩ := bind_ok h2
-    obtain ⟨rfl, -⟩ := pure_ok h4
-    obtain ⟨h1, -, h3, h4⟩ := under_ok A base d.list d.next (by simpa using hw)
-    exact ⟨under A d.list, h1, by simpa [Sat, St.named, hd] using h3, h4 t⟩
+    obtain ⟨rfl, rfl⟩ := pure_ok h2
+    exact ⟨rfl, by simp [St.named, hd], d.next, by simpa using hw⟩
+
+/-- A finished term means what the term inside means where the named values have their values. -/
+theorem finish_ok {base : Nat} {ty : Ty} {t t' : Tm ty} {s s' : St}
+    (h : finish base t s = .ok (t', s')) (A : Env) :
+    ∃ B : Env, (∀ j, j < base → B.get j = A.get j) ∧ Sat B s ∧ den A t' = den B t := by
+  unfold finish at h
+  obtain ⟨ds, s1, h1, h2⟩ := bind_ok h
+  obtain ⟨rfl, hn, n, hw⟩ := scopedDefs_ok h1
+  obtain ⟨_, s2, _, h4⟩ := bind_ok h2
+  obtain ⟨rfl, -⟩ := pure_ok h4
+  obtain ⟨h1, -, h3, h4⟩ := under_ok A base ds n hw
+  exact ⟨under A ds, h1, by simpa only [Sat, hn] using h3, h4 t⟩
 
 theorem orShared_ok {α} {f : Bool → Except String α} {a : α} (h : orShared f = .ok a) :
     ∃ share, f share = .ok a := by
@@ -4403,38 +4468,42 @@ theorem orShared_ok {α} {f : Bool → Except String α} {a : α} (h : orShared 
     · exact ⟨true, h⟩
     · cases h
 
+theorem startSharing_ok {share : Bool} {base : Nat} {s s' : St} {u : Unit}
+    (h : startSharing share base s = .ok (u, s')) : s'.env = s.env ∧ s'.eff = s.eff := by
+  unfold startSharing at h
+  have := modify_ok h; subst this; exact ⟨rfl, rfl⟩
+
 mutual
-/-- A shape reads only its contiguous interval of input variables. -/
-theorem denV_shape {A B : Env} : ∀ (sh : Shape) (i : Nat),
+/-- A parameter's value reads only the parameter's own variables. -/
+theorem denV_val_congr {A B : Env} : ∀ (sh : Shape) (i : Nat),
     (∀ j, j < i + sh.size → B.get j = A.get j) → denV B (sh.val i) = denV A (sh.val i)
   | .bool, i, h => by
-    simp only [Shape.val, paramTerm, denV, denK, den]; rw [h i (by simp [Shape.size])]
+    simp only [Shape.val, denV, paramTerm, denK, den]; rw [h i (by simp [Shape.size])]
   | .word w, i, h => by
-    simp only [Shape.val, paramTerm, denV, denK, den]; rw [h i (by simp [Shape.size])]
-  | .agg c ss, i, h => by
-    simp only [Shape.val, denV]
-    exact congrArg DV.agg (denL_shape ss i h)
+    simp only [Shape.val, denV, paramTerm, denK, den]; rw [h i (by simp [Shape.size])]
+  | .agg _ ss, i, h => by
+    simp only [Shape.size] at h
+    simp only [Shape.val, denV, denL_val_congr ss i h]
 
-theorem denL_shape {A B : Env} : ∀ (ss : List Shape) (i : Nat),
+theorem denL_val_congr {A B : Env} : ∀ (ss : List Shape) (i : Nat),
     (∀ j, j < i + Shape.sizeL ss → B.get j = A.get j) →
-      denL B (Shape.valL ss i) = denL A (Shape.valL ss i)
+    denL B (Shape.valL ss i) = denL A (Shape.valL ss i)
   | [], _, _ => rfl
   | sh :: ss, i, h => by
     simp only [Shape.sizeL] at h
-    simp only [Shape.valL, denL]
-    rw [denV_shape (A := A) (B := B) sh i (fun j hj => h j (by omega)),
-        denL_shape (A := A) (B := B) ss (i + sh.size) (fun j hj => h j (by omega))]
+    simp only [Shape.valL, denL, denV_val_congr sh i (fun j hj => h j (by omega)),
+      denL_val_congr ss (i + sh.size) (fun j hj => h j (by omega))]
 end
 
 theorem argsRel_congr {A B : Env} : ∀ (out : List (String × Shape)) (i : Nat) (args : List Value),
-    (∀ j, j < i + baseOf out → B.get j = A.get j) → ArgsRel A i out args → ArgsRel B i out args
+    (∀ j, j < i + scalarCount out → B.get j = A.get j) → ArgsRel A i out args → ArgsRel B i out args
   | [], _, [], _, _ => trivial
   | (_, sh) :: out, i, v :: vs, h, ⟨hv, hr⟩ => by
-    simp only [baseOf, List.map_cons, List.sum_cons] at h
-    refine ⟨?_, argsRel_congr out (i + sh.size) vs (fun j hj => h j (by unfold baseOf at hj; omega)) hr⟩
-    unfold VRel
-    rw [denV_shape (A := A) (B := B) sh i (fun j hj => h j (by omega))]
-    exact hv
+    simp only [scalarCount, List.map_cons, Shape.sizeL] at h
+    refine ⟨?_, argsRel_congr out (i + sh.size) vs
+      (fun j hj => h j (by simp only [scalarCount] at hj; omega)) hr⟩
+    unfold VRel at hv ⊢
+    rw [denV_val_congr sh i (fun j hj => h j (by omega))]; exact hv
   | [], _, _ :: _, _, h => h.elim
   | _ :: _, _, [], _, h => h.elim
 
@@ -4447,7 +4516,6 @@ theorem law_sound {p : Program} {l : Law} {aggs : Bool} {kl : KLaw} (h : law p l
     | .ok b => den A kl.claim = some b
     | .trap => den A kl.claim = none
     | .err => True := by
-  unfold law at h
   obtain ⟨share, h⟩ := orShared_ok h
   unfold lawWith at h
   simp only [Functor.map, Except.map] at h
@@ -4458,10 +4526,9 @@ theorem law_sound {p : Program} {l : Law} {aggs : Bool} {kl : KLaw} (h : law p l
   simp only [Except.ok.injEq] at h
   subst h
   simp only [StateT.run] at hq
-  obtain ⟨ps, s1, h1, h2⟩ := bind_ok hq
-  obtain ⟨_, si, hi, h2⟩ := bind_ok h2
-  unfold startSharing at hi
-  have := modify_ok hi; subst this
+  obtain ⟨ps, s0, h1, h2⟩ := bind_ok hq
+  obtain ⟨_, s1, h0, h2⟩ := bind_ok h2
+  obtain ⟨henv0, heff0⟩ := startSharing_ok h0
   obtain ⟨v?, s2, h3, h4⟩ := bind_ok h2
   cases v? with
   | none => exact absurd h4 refuse_ne
@@ -4473,7 +4540,7 @@ theorem law_sound {p : Program} {l : Law} {aggs : Bool} {kl : KLaw} (h : law p l
   subst hc
   obtain ⟨st, s4, h7, h8⟩ := bind_ok h6
   obtain ⟨rfl, rfl⟩ := get_ok h7
-  obtain ⟨_, s5, h9, h10⟩ := bind_ok h8
+  obtain ⟨claim, s5, h9, h10⟩ := bind_ok h8
   obtain ⟨rfl, rfl⟩ := pure_ok h10
   simp only at hargs ⊢
   obtain ⟨B, hB, hS, hden⟩ := finish_ok h9 A
@@ -4484,10 +4551,11 @@ theorem law_sound {p : Program} {l : Law} {aggs : Bool} {kl : KLaw} (h : law p l
   generalize B = A
   intro hS hargs
   have hρ0 : EnvRel A [] ([] : List (String × KVal)) := fun x => by simp [ER, List.lookup]
-  obtain ⟨he1, hρ1⟩ := bindParams_ok l.params 0 {} s1 ps [] args h1 hargs hρ0
-  have hok1 : effOk A s1 := by simp [effOk, allOk, he1]
-  obtain ⟨-, o⟩ := (all fuel).e { prog := p, aggs } _ _ _ _ h3
-  have o' := o A _ m (by sat) hρ1 hok1
+  obtain ⟨he1, hρ1⟩ := bindParams_ok l.params 0 {} s0 ps [] args h1 hargs hρ0
+  rw [← henv0] at hρ1
+  have hok1 : effOk A s1 := by simp [effOk, allOk, heff0, he1]
+  obtain ⟨-, o⟩ := (all fuel).e { prog := p, aggs } _ s1 _ _ h3
+  have o' := o A _ m hS hρ1 hok1
   simp only [CoreSem.law]
   cases hv : CoreSem.eval m p (CoreSem.bindArgs l.params args [])
       (CoreSem.guarded p l.params l.claim) with
@@ -4782,7 +4850,6 @@ theorem ensures_sound {p : Program} {fname : String} {k : Nat} {aggs : Bool} {kl
     | .ok b => den A kl.claim = some b
     | .trap => den A kl.claim = none
     | .err => True := by
-  unfold ensuresLaw at h
   obtain ⟨share, h⟩ := orShared_ok h
   unfold ensuresLawWith at h
   cases hf : p.findFunc? fname with
@@ -4801,13 +4868,14 @@ theorem ensures_sound {p : Program} {fname : String} {k : Nat} {aggs : Bool} {kl
   simp only [Except.ok.injEq] at h
   subst h
   simp only [StateT.run] at hq
-  obtain ⟨ps, s1, h1, h2⟩ := bind_ok hq
-  obtain ⟨params, sp, hp, h2⟩ := bind_ok h2
-  obtain ⟨ha, hb⟩ := get_ok hp; subst params sp
-  obtain ⟨_, si, hi, h2⟩ := bind_ok h2
-  unfold startSharing at hi
-  have := modify_ok hi; subst this
-  obtain ⟨r?, s2, h3, h4⟩ := bind_ok h2
+  obtain ⟨ps, s0, h1, h2⟩ := bind_ok hq
+  obtain ⟨_, s1, h0, h2a⟩ := bind_ok h2
+  obtain ⟨henv0, heff0⟩ := startSharing_ok h0
+  obtain ⟨start, s1', hst, h2b⟩ := bind_ok h2a
+  obtain ⟨hst1, hst2⟩ := get_ok hst
+  subst hst1
+  subst hst2
+  obtain ⟨r?, s2, h3, h4⟩ := bind_ok h2b
   cases r? with
   | none => exact absurd h4 refuse_ne
   | some r =>
@@ -4829,7 +4897,7 @@ theorem ensures_sound {p : Program} {fname : String} {k : Nat} {aggs : Bool} {kl
   subst hc
   obtain ⟨st8, s9, h17, h18⟩ := bind_ok h16
   obtain ⟨rfl, rfl⟩ := get_ok h17
-  obtain ⟨_, s10, h19, h20⟩ := bind_ok h18
+  obtain ⟨claim, s10, h19, h20⟩ := bind_ok h18
   obtain ⟨rfl, rfl⟩ := pure_ok h20
   simp only at hargs ⊢
   obtain ⟨B, hB, hS, hden⟩ := finish_ok h19 A
@@ -4840,9 +4908,10 @@ theorem ensures_sound {p : Program} {fname : String} {k : Nat} {aggs : Bool} {kl
   generalize B = A
   intro hS hargs
   have hρ0 : EnvRel A [] ([] : List (String × KVal)) := fun x => by simp [ER, List.lookup]
-  obtain ⟨he1, hρ1⟩ := bindParams_ok f.params 0 {} s1 ps [] args h1 hargs hρ0
-  have hok1 : effOk A s1 := by simp [effOk, allOk, he1]
-  obtain ⟨-, oc⟩ := (all fuel).call { prog := p, aggs } fname _ _ _ _ h3
+  obtain ⟨he1, hρ1⟩ := bindParams_ok f.params 0 {} s0 ps [] args h1 hargs hρ0
+  rw [← henv0] at hρ1
+  have hok1 : effOk A s1' := by simp [effOk, allOk, heff0, he1]
+  obtain ⟨-, oc⟩ := (all fuel).call { prog := p, aggs } fname _ s1' _ _ h3
   obtain ⟨xcl, ocl⟩ := (all fuel).e { prog := p, aggs } _ _ _ _ h13
   have hS6 := xcl.sat hS
   have hS3 : Sat A s3 := by simpa [Sat, St.named, hd11] using hS6
@@ -4868,8 +4937,8 @@ theorem ensures_sound {p : Program} {fname : String} {k : Nat} {aggs : Bool} {kl
     simp only [effOk] at hk2
     have hok : (allOk A s3.eff.toList && vOk A r) = true := by rw [hk2, hr2.ok]; rfl
     have hρ6 := hb11 A _ vr (retVal_rel hk2 hr2) hρ1
-    have hok6 : effOk A s6 := by simp [effOk, he11, allOk]
-    have ocl' := ocl A _ m (by sat) hρ6 hok6
+    have hok6 : effOk A s6 := by simp [effOk, allOk, he11]
+    have ocl' := ocl A _ m hS hρ6 hok6
     simp only
     cases hcl : CoreSem.eval m p (CoreSem.setResult (CoreSem.bindArgs f.params args []) f.ret vr)
         (CoreSem.guarded p f.params e.claim) with

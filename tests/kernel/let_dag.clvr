@@ -95,3 +95,64 @@ law closed(): (run10(0u64, 0x155u64, 0x155u64) & 0xffffffffu64) == 10u64
   proof by decide
 law closed_false(): (run10(0u64, 0x155u64, 0x155u64) & 0xffffffffu64) == 9u64
   proof by decide
+
+// The same over aggregates: every scalar of a record, a tuple or an array gets its own name, so
+// neither calls that read a field many times nor writes at an index known only at run time (an
+// `if` per element, each write) double the terms.
+data Counter(val n: U64, val kind: U64)
+
+fun advance(c: Counter, ev: U64): Counter {
+  val kind = ev & 3u64
+  val n = if (kind == 0u64) { c.n } else if (c.n >= LIMIT) { LIMIT } else { c.n + 1u64 }
+  if (c.n == 0u64 && kind == 0u64) { c } else { Counter(n, (c.kind | kind) & 3u64) }
+}
+
+fun advance10(c0: Counter, a: U64, b: U64): Counter {
+  val c1 = advance(c0, a)
+  val c2 = advance(c1, b)
+  val c3 = advance(c2, a >> 2)
+  val c4 = advance(c3, b >> 2)
+  val c5 = advance(c4, a >> 4)
+  val c6 = advance(c5, b >> 4)
+  val c7 = advance(c6, a >> 6)
+  val c8 = advance(c7, b >> 6)
+  val c9 = advance(c8, a >> 8)
+  advance(c9, b >> 8)
+}
+law record_bounded(c: Counter, a: U64, b: U64): c.n > LIMIT || advance10(c, a, b).n <= LIMIT
+  proof by bv
+law record_bounded_false(a: U64, b: U64): advance10(Counter(0u64, 0u64), a, b).n < 10u64
+  proof by bv
+
+fun mix(x: U8, y: U8): (U8, U8) = (y ^ (x & 1u8), (x & y) | (x & 254u8 & (x | y)))
+fun mix12(x0: U8, y0: U8): (U8, U8) {
+  var x = x0
+  var y = y0
+  for (i in 0u64 until 12u64) {
+    val (a, b) = mix(x, y)
+    x = a
+    y = b
+  }
+  return (x, y)
+}
+fun mixSmall(x: U8, y: U8): Bool {
+  val (a, b) = mix12(x, y)
+  return a <= 15u8 && b <= 15u8
+}
+law tuple_bounded(x: U8, y: U8): (x | y) > 15u8 || mixSmall(x, y)
+  proof by bv
+
+fun scatter(xs0: Array<U8, 4>, at: U8): Array<U8, 4> {
+  var xs = xs0
+  for (i in 0u32 until 12u32) {
+    val j = (at +% i.truncU8()) & 3u8
+    xs[j] = (xs[(j +% 1u8) & 3u8] & xs[j]) | (xs[j] & 1u8)
+  }
+  xs
+}
+law array_bounded(a: U8, b: U8, c: U8, d: U8, at: U8, k: U8):
+    (a | b | c | d) > 15u8 || k > 3u8 || scatter([a, b, c, d], at)[k] <= 15u8
+  proof by bv
+law array_index_traps(a: U8, b: U8, c: U8, d: U8, at: U8, k: U8):
+    (a | b | c | d) > 15u8 || k > 4u8 || scatter([a, b, c, d], at)[k] <= 15u8
+  proof by bv

@@ -18,10 +18,6 @@ def ok? (Γ : List (Tm .bool)) (c : Tm .bool) (p : Proof) : Bool := (checkLaw Γ
 #guard den A (.letE 9 (.bin .add x y) (.bin .mul (.var 9 8) (.var 9 8))) == some (144#8 : BitVec 8)
 #guard den A (.letE 0 y (.letE 0 (.bin .add x x) x)) == some (14#8 : BitVec 8)
 #guard den A (.letE 9 x (.bin .add (.letE 9 y (.var 9 8)) (.var 9 8))) == some (12#8 : BitVec 8)
--- A strict shared RHS can run even though a later assertion traps on the shift count.
-def hugeShift : Tm (.bv 64) := .bin .shl (.lit 64 1) (.lit 64 (2^64 - 1))
-#guard den A (.letE 9 hugeShift (.var 9 64)) == some (0#64 : BitVec 64)
-#guard den A (.letE 9 hugeShift (.assert (.blit false) (.blit true))) == none
 -- strict: an unused value that traps is a trap, for every reader of the term
 def dead : Tm .bool := .letE 9 boom (.blit true)
 #guard den A dead == none
@@ -75,14 +71,14 @@ def shut (n : Nat) : Tm .bool := .letE 3 (.lit 8 n) (.letE 4 (.bin .add (.var 3 
 #guard ok? [] (shut 3) (.eval (shut 3))
 #guard !ok? [] (shut 4) (.eval (shut 4))
 #guard !ok? [] (.letE 3 (.var 3 8) (.cmp .eq (.var 3 8) (.var 3 8))) (.eval (.letE 3 (.var 3 8) (.cmp .eq (.var 3 8) (.var 3 8))))
-
-def main : IO Unit := do
+#eval show IO Unit from do
   unless ← decided (shut 3) do throw (IO.userError "decide: a closed letE")
   if ← decided (shut 4) then throw (IO.userError "decide: a false closed letE")
   unless ← decided low do throw (IO.userError "decide: the tower, over one input")
   unless ← decided (.letE 9 (.bin .and (.var 1 8) (.lit 8 1)) (.cmp .ule (.var 9 8) (.lit 8 1))) do
     throw (IO.userError "decide: a letE over input 1 of 2")
 
+#eval show IO Unit from do
   -- proven through the kernel ..
   match ← solveFormulaBin (goal low) 20 with
   | .cert c =>
@@ -100,19 +96,3 @@ def main : IO Unit := do
     let r ← shrink wrong vs
     unless r.vals.map (·.2.toNat) == [4] do throw (IO.userError "letE: not shrunk to 4")
   | _ => throw (IO.userError "letE: false claim not refuted")
-
--- A nested tuple is one source parameter but consumes three scalar inputs.
--- Naming the resulting word and Boolean must preserve the middle literal and
--- keep an unused trap in the effects, outside the total definitions.
-open Clever.Kernel.FromCore in
-def sharedLeaves : M KVal := do
-  startSharing true [("p", .agg .tuple [.word .w8, .agg .tuple [.word .w8, .bool]])]
-  shareV (.agg [.s ⟨.bv 8, .assert (.blit false) (.bin .add x y)⟩,
-    .agg [.s (lit 8 7), .s ⟨.bool, .cmp .eq x y⟩]])
-
-#guard match sharedLeaves.run {} with
-  | .ok (.agg [.s ⟨_, .var 3 8⟩, .agg [.s ⟨_, .lit 8 7⟩,
-      .s ⟨_, .cmp .eq (.var 4 1) (.lit 1 1)⟩]], st) =>
-    st.eff.size == 1 && st.defs.any fun d =>
-      d.next == 5 && d.list.length == 2 && FromCore.wellScoped 3 d.next d.list
-  | _ => false

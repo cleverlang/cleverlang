@@ -170,7 +170,7 @@ def cmdDiff (file : String) (n : Nat) : IO UInt32 := do
     for f in candidates core do
       let .ok (ps, some k) := FromCore.func core f.name | continue
       -- the form with named values too, which `func` returns only when the plain one is too large
-      let .ok (_, some ks) := FromCore.funcWith core f.name true
+      let .ok (_, some ks) := FromCore.funcWith core f.name (aggs := true) (share := true)
         | bad := bad + 1; IO.println s!"MISMATCH {f.name}: translated without sharing but not with it"; continue
       funcs := funcs + 1
       let ss := FromCore.scalarsOf ps

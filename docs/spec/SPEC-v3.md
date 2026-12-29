@@ -5757,7 +5757,8 @@ not compile code; every program still runs on all four, and wasm-direct as befor
   statement. A local is substituted into its uses. A term that this takes above 100,000
   nodes is translated again **with sharing** (2026-12-27): every value that is not a variable
   or a literal is named once by a kernel `let` (`Tm.letE`), so a chain of calls that each use
-  their argument several times grows with the program and not with the number of paths. The
+  their argument several times grows with the program and not with the number of paths. Each
+  scalar of a record, a tuple or an array is named by itself. The
   `let` is strict: a bound value that traps traps the term, used or not. The bit-blaster
   translates a bound value once; the arithmetic rules and `rewrite` do not look inside a
   `let`. A term above 100,000 nodes with sharing too is refused. `clever kernel diff` tests
