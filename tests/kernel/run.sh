@@ -73,7 +73,7 @@ run_section() {
         ;;
       let_rules)
         echo "== shared subterms: the strict let of the kernel, in every rule (tests/kernel/let_rules.lean)"
-        if rout=$(lake env lean --run tests/kernel/let_rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
+        if rout=$(lake env lean tests/kernel/let_rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
         else echo "$rout"; echo "FAIL: kernel let rules"; exit 1; fi
         ;;
       let_dag)
@@ -362,7 +362,10 @@ law carry(a: U64, b: U64): hi64(a.toU128() +% b.toU128()) == (((a & b) | ((a | b
   proof by bv
 EOF
         ktimes() { CLEVER_KERNEL_TIMES=1 "$CLEVER" prove "$OUT/u128.clvr" -o "$OUT/u128.again.json" --cache "$OUT/ucache" 2>&1; }
-        ktimes >/dev/null || true
+        if ! kout=$(ktimes) || [[ $(grep -c 'kernel: .*solver [0-9]* ms' <<<"$kout") -ne 2 ]] ||
+            ! grep -q 'kernel: make_split: .*solver ' <<<"$kout" || ! grep -q 'kernel: carry: .*solver ' <<<"$kout"; then
+          echo "$kout"; echo "FAIL: expected cold certificates for make_split and carry"; exit 1
+        fi
         kout=$(ktimes || true)
         if [[ $(grep -c 'certificate from the cache' <<<"$kout") -ne 2 || $(grep -c '^proven (clever kernel)' <<<"$kout") -ne 3 ]]; then
           echo "$kout"; echo "FAIL: cached certificates were not used"; exit 1
