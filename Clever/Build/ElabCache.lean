@@ -1,3 +1,4 @@
+import Clever.Build.AutoGc
 import Clever.Build.Region
 import Clever.Driver
 import Clever.Hash.Fast
@@ -10,6 +11,10 @@ elaborator, which compares the declarations themselves.
 
 The functions, in the forms the steps keep them, are nearly all of it. They are written in `Slice`s
 beside the rest (`Region.writeParts`).
+
+A base is tens of megabytes, and good for one compiler. So its name ends in that of its project (the
+platform and the files), and when another compiler writes one of the same project, the last one's
+goes (`AutoGc.supersede`).
 -/
 
 namespace Clever.Build.ElabCache
@@ -17,7 +22,8 @@ open System (FilePath)
 
 /-- Where the base of the program of the files `paths` lives. -/
 def path (dir : FilePath) (compiler platform : String) (paths : List String) : FilePath :=
-  let name := Hash.Fast.hexStr s!"elab5 {compiler} {platform} {paths}"
+  let name := Hash.Fast.hexStr s!"elab5 {compiler} {platform} {paths}" ++ "-" ++
+    Hash.Fast.hexStr s!"elab project {platform} {paths}"
   dir / (name.take 2).toString / (name ++ ".elab")
 
 /-- A part of every long list of a base. They are in about the same order, so the forms of one
@@ -91,5 +97,12 @@ def write (p : FilePath) (b : Driver.Base) : IO Unit := do
   Region.write (placesPath p) "places" (placesOf b)
   let (root, parts) := split b
   Region.writeParts p (p.fileName.getD "elab") root parts
+  let some snaps := p.parent.bind (·.parent) | return
+  -- (`writeParts` says nothing where it could not write)
+  if ← p.pathExists then AutoGc.supersede snaps (p.fileStem.getD "")
+  -- `clever check` and `clever test` keep theirs in `units/`, and are done with that cache now; a
+  -- build is not with its own, and looks after it at its end (`Pkg.Build.buildBy`)
+  if let some cache := snaps.parent then
+    if cache.fileName == some "units" then AutoGc.maybeRun cache ""
 
 end Clever.Build.ElabCache
