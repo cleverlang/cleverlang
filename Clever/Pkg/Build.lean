@@ -1,4 +1,5 @@
 import Clever.Driver
+import Clever.Build.AutoGc
 import Clever.Build.FrontCache
 import Clever.Flow.Cache
 import Clever.Build.AstCache
@@ -34,6 +35,9 @@ stays the store of fetched packages):
 An executable is made by direct LLVM and `cleverlibc` when the request says so (`Request.native`,
 the default of `clever build`): caches 1 and 2 are the same, and the objects of the codegen units
 are in `llvm-obj/` (`Cli.LLVM.link`).
+
+At the end of a build the cache is brought back within its budget, if that was not done for a while
+(`Build.AutoGc`).
 
 Every entry is written to a temporary name and renamed into place, so an interrupted build
 leaves no partial entry. `--no-cache` reads and writes none of them.
@@ -497,7 +501,9 @@ def readFlowHits (dir : FilePath) (keys : Array String) (jobs : Nat := 8) :
   let rs ← pool jobs chunks fun ks => do
     let mut out : Array (String × ByteArray) := #[]
     for k in ks do
-      try out := out.push (k, ← IO.FS.readBinFile (entryPath dir k ""))
+      try
+        if let some b := Flow.Cache.readEntry (← IO.FS.readBinFile (entryPath dir k "")) then
+          out := out.push (k, b)
       catch _ => pure ()
     return out
   return rs.foldl (fun h r => r.foldl (fun h (k, b) => h.insert k b) h) {}
@@ -622,7 +628,8 @@ private def ownFuncs (ast : Syntax.Program) (r : Resolved) (core : Core.Program)
 
 /-- One program by one backend: the result, or why `rq.native`, not asked for by name, cannot
 build it. -/
-private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool) : IO (Except String Result) := do
+private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool)
+    (mark : IO.Ref (Option FilePath)) : IO (Except String Result) := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
@@ -703,6 +710,8 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool) : IO
       if !dump && !keepLL && (← wholeEntry.pathExists) then
         try writeAtomic sameFile key.toUTF8 catch _ => pure ()
         return .ok (← hit wholeEntry)
+  -- (no sweep of the cache takes the objects this build finds, until it has linked them)
+  if rq.useCache && (← mark.get).isNone then mark.set (← Build.AutoGc.building root)
   -- 2. front end, Lower, the optimizer through the Flow cache, the rest of the pipeline
   let fail {α} (e : String) : IO α := throw (IO.userError e)
   -- the front end: the steps of `Driver.frontend`. The checks after `ParOutline` change
@@ -851,8 +860,10 @@ private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool) : IO
   -- costs as much as the entries, and only a tree built a second time reads it.
   let writes ← IO.asTask (prio := Task.Priority.dedicated) do
     if rq.useCache then
-      for (k, b) in entries do
-        try writeAtomic (entryPath flowDir k "") b catch _ => pure ()
+      -- (a few threads: packing takes a fifth of a millisecond each, writing about as long)
+      discard <| pool 4 (Par.chunks 16 entries) fun es => do
+        for (k, b) in es do
+          try writeAtomic (entryPath flowDir k "") (Flow.Cache.fileOf b) catch _ => pure ()
       if !snapNew.isEmpty && fst.hits > 0 then
         writeSnap snapDir snapOld snapNew (← cpuCount)
   -- this process ends with the build: freeing the lowered module would only delay it
@@ -1008,10 +1019,24 @@ done again in its own: the message says where the source is. (Not what `CLEVER_I
 found: that is an error of this compiler, which another try would hide.) -/
 def buildBy (rq : Request) : IO (Except String Result) := do
   let aligned ← IO.mkRef false
-  try buildOnce rq true aligned
-  catch e =>
-    if Driver.incrVerifyFound (toString e) || !(← aligned.get) then throw e
-    buildOnce rq false aligned
+  let mark ← IO.mkRef none
+  let r ←
+    try buildOnce rq true aligned mark
+    catch e =>
+      if Driver.incrVerifyFound (toString e) || !(← aligned.get) then
+        Build.AutoGc.built (← mark.get)
+        throw e
+      try buildOnce rq false aligned mark
+      catch e =>
+        Build.AutoGc.built (← mark.get)
+        throw e
+  Build.AutoGc.built (← mark.get)
+  -- the build is done with the cache, but for an artifact it left there (`Request.inPlace`)
+  if rq.useCache then
+    let root ← cacheRoot
+    if ← Build.AutoGc.due root then
+      Build.AutoGc.maybeRun root (← compilerId root) (r.toOption.map (·.out)).toArray
+  return r
 
 /-- Say that a build went through C although LLVM is the default, and why. -/
 def noteC (what why : String) : IO Unit :=
