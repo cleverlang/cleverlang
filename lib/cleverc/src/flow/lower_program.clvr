@@ -226,43 +226,55 @@ partial fun mfLowerWithLoops(c: &MfEnv,triple: Bytes,out: &mut FModule,loops: &m
   loops = notes.gpuLoops.share()
   msg
 }
+// heap: a type holds a heap value. abi: one crosses an export
+data MfLowered(val heap: Bool,val abi: Bool)
+// one function of the program, with its wrapper
+partial fun mfLowerOne(m: &mut FModule,notes: &mut MfNotes,c: &MfEnv,f: &MfFunc,st: &mut MfLowered): Bytes {
+  val checked = c.boundary(f) || f.requires.len != 0
+  if (c.secret(f)) { m.secretFns.push(f.name.share()) }
+  if (c.usesHeap(f)) { st.heap = true }
+  if (f.isExport) {
+    if (mfIsHeap(c.core.types[f.ret])) { st.abi = true }
+    for (u in 0u64 until f.params.len) {
+      if (f.params[u].mode is MfBorrowMode.Own && mfIsHeap(c.core.types[f.params[u].ty])) { st.abi = true }
+    }
+  }
+  if (f.isExtern) {
+    m.imports.push(c.lowerImport(f))
+    if (checked || lprefix(f.name,b"clever_mmio_")) {
+      val err = mfLowerFunc(m,notes,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
+      if (err.len != 0) { return err }
+    }
+  } else {
+    if (!f.body.present) { return ll3(b"Lower: function `",f.name,b"` has no body") }
+    var name = f.name.share()
+    if (checked) {
+      name = ll2(f.name,b"$impl")
+      if (c.funcs.find(name) != 0) { return ll5(b"Lower: function name `",name,b"` is reserved for the body of `",f.name,b"`") }
+      val err = mfLowerFunc(m,notes,c,f,lcopy(f.name),true,name.share(),f.isExport)
+      if (err.len != 0) { return err }
+    }
+    val err = mfLowerFunc(m,notes,c,f,name,false,Bytes(),f.isExport && !checked)
+    if (err.len != 0) { return err }
+  }
+  Bytes()
+}
 partial fun mfLowerProgramWith(env: &MfEnv,triple: Bytes,out: &mut FModule,notes: &mut MfNotes): Bytes {
   var c = env.share()
   if (c.opts.assumes) { c.cowSummaries() }
   if (c.opts.unroll) { c.expandCosts() }
   var m = mfEmptyModule(triple)
-  var heap = false
-  var abi = false
+  var st = MfLowered(false,false)
   for (j in 0u64 until c.core.program.funcs.len) {
-    val f = c.core.program.funcs[j].share()
-    val checked = c.boundary(f) || f.requires.len != 0
-    if (c.secret(f)) { m.secretFns.push(f.name.share()) }
-    if (c.usesHeap(f)) { heap = true }
-    if (f.isExport) {
-      if (mfIsHeap(c.core.types[f.ret])) { abi = true }
-      for (u in 0u64 until f.params.len) {
-        if (f.params[u].mode is MfBorrowMode.Own && mfIsHeap(c.core.types[f.params[u].ty])) { abi = true }
-      }
-    }
-    if (f.isExtern) {
-      m.imports.push(c.lowerImport(f))
-      if (checked || lprefix(f.name,b"clever_mmio_")) {
-        val err = mfLowerFunc(m,notes,c,f,ll2(f.name,b"$checked"),true,lcopy(f.name),false)
-        if (err.len != 0) { return err }
-      }
-    } else {
-      if (!f.body.present) { return ll3(b"Lower: function `",f.name,b"` has no body") }
-      var name = f.name.share()
-      if (checked) {
-        name = ll2(f.name,b"$impl")
-        if (c.funcs.find(name) != 0) { return ll5(b"Lower: function name `",name,b"` is reserved for the body of `",f.name,b"`") }
-        val err = mfLowerFunc(m,notes,c,f,lcopy(f.name),true,name.share(),f.isExport)
-        if (err.len != 0) { return err }
-      }
-      val err = mfLowerFunc(m,notes,c,f,name,false,Bytes(),f.isExport && !checked)
-      if (err.len != 0) { return err }
-    }
+    val err = mfLowerOne(m,notes,c,c.core.program.funcs[j],st)
+    if (err.len != 0) { return err }
   }
+  mfLowerRest(c,m,st,flowIndex(0),out)
+}
+// What follows the functions: data, helpers and the passes on the whole module.
+// packed: the names called by packed code.
+partial fun mfLowerRest(c: &MfEnv,lowered: FModule,st: &MfLowered,packed: &FlowIndex,out: &mut FModule): Bytes {
+  var m = lowered
   for (j in 0u64 until c.core.program.consts.len) {
     val d = c.core.program.consts[j].share()
     if (mfIsAgg(c.core.types[d.ty])) {
@@ -272,9 +284,9 @@ partial fun mfLowerProgramWith(env: &MfEnv,triple: Bytes,out: &mut FModule,notes
       m.datas.push(FData(d.name.share(),bytes,if (align == 0) 1u64 else align))
     }
   }
-  if (heap) {
+  if (st.heap) {
     mfHelpers(m,m.sites.len)
-    if (abi) { mfAbiFuncs(m) }
+    if (st.abi) { mfAbiFuncs(m) }
     var lockedClass = false
     for (j in 0u64 until c.core.program.datas.len) {
       if (lprefix(c.core.program.datas[j].name,b"Locked$")) { lockedClass = true }
@@ -285,7 +297,8 @@ partial fun mfLowerProgramWith(env: &MfEnv,triple: Bytes,out: &mut FModule,notes
     if (c.heapTb.heap.len != 0) { mfEnumHelpers(m,c) }
     m.sites.push(FSite(0,0,b"Buf capacity",10,Buf<Bytes>()))
   }
-  val called = mfCalledNames(m)
+  var called = mfCalledNames(m)
+  for (j in 0u64 until packed.keys.len) { val at = called.add(packed.keys[j]) }
   mfAtomics(m,called)
   if (c.core.program.heapLimit.present) { m.limits.heap = c.core.program.heapLimit.id }
   if (c.core.program.stackLimit.present) {
@@ -299,9 +312,11 @@ partial fun mfLowerProgramWith(env: &MfEnv,triple: Bytes,out: &mut FModule,notes
   if (locked.len != 0) { return locked }
   val coro = c.lowerCoro(m,c.opts.unroll && !c.opts.debugLines)
   if (coro.len > 0) { return coro }
-  mfCompact(m)
-  val prims = mfPrimTable(m)
-  m.primitives = prims
+  if (!c.opts.raw) {
+    mfCompact(m)
+    val prims = mfPrimTable(m)
+    m.primitives = prims
+  }
   out = m
   Bytes()
 }

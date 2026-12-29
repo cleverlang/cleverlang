@@ -32,6 +32,12 @@ partial fun FReader.readWide(&mut this): U128 {
 }
 
 partial fun FReader.readNat(&mut this): U64 {
+  // most numbers are one byte
+  val p = this.pos[0]
+  if (p < this.bytes.len && this.bytes[p] < 128u8) {
+    this.pos[0] = p + 1u64
+    return this.bytes[p].toU64()
+  }
   val x = this.readWide()
   if (x > 0xffffffffffffffffu128) { this.fail() }
   x.truncU64()
@@ -71,7 +77,7 @@ partial fun FReader.readBlob(&mut this): Bytes {
   val p = this.pos[0]
   this.pos[0] = p + n
   var s = Buf<U8>.withCapacity(n)
-  for (j in p until p + n) { s.push(this.bytes[j]) }
+  s.append(this.bytes.sub(p,n))
   s
 }
 partial fun FReader.readStr(&mut this): Bytes {
@@ -177,7 +183,7 @@ partial fun FReader.readPrim(&mut this): Bytes {
 partial fun FReader.readBody(&mut this, depth: U64): U64 {
   if (depth == 0u64) { this.fail(); return 0u64 }
   val n = this.readCount()
-  var xs = Buf<FI>()
+  var xs = Buf<FI>.withCapacity(mfMin64(n, 1024u64))
   for (j in 0u64 until n) {
     if (this.failed()) { break }
     xs.push(this.readInst(depth))
@@ -527,12 +533,15 @@ partial fun FReader.readFunc(&mut this, depth: U64): FFunc {
 }
 
 partial fun putFunc(b: &mut Buf<U8>, m: &FModule, x: &FFunc) {
-  putBlob(b, x.name)
+  putFuncAs(b, m, x, x.name, x.exportName)
+}
+partial fun putFuncAs(b: &mut Buf<U8>, m: &FModule, x: &FFunc, name: &Bytes, exported: &FOptStr) {
+  putBlob(b, name)
   putIds(b, x.params)
   putTys(b, x.results)
   putLocals(b, x.locals)
   putBody(b, m, x.body)
-  putOptStr(b, x.exportName)
+  putOptStr(b, exported)
   putBool(b, x.sret)
   putOptStr(b, x.hw)
   putIds(b, x.readOnly)

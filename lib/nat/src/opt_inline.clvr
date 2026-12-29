@@ -273,31 +273,35 @@ partial fun M.linkRes2(&this, r2Head: &mut Buf<U32>, r2Next: &mut Buf<U32>, c: U
 // (a rejected call is never accepted later in the same function: the caller only grows), with
 // instruction counts kept up to date instead of recounted and callee facts cached until the
 // callee changes; result uses are forwarded once per function.
-partial fun M.inlineModule(&mut this) {
+// x: an incremental build's records, in which virtual functions repeat what they did (src/incr.clvr)
+partial fun M.inlineModule(&mut this, x: &mut Incr) {
   val nf = this.fName.len
-  var size = Buf<U64>()       // current instruction count
-  var hasLp = Buf<U8>()       // facts of each function, valid while dirty == 0
-  var selfc = Buf<U8>()
-  var hcall = Buf<U8>()
-  var dirty = Buf<U8>()
+  // current instruction counts, and facts of each function, valid while dirty == 0
+  var t = InlineFacts(Buf<U64>(), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>(), Buf<U64>())
   for (f in 0u64 until nf) {
-    size.push(if (this.fDefined[f] == 1u8) this.instCount(f.truncU32()) else 0u64)
-    hasLp.push(0u8)
-    selfc.push(0u8)
-    hcall.push(0u8)
-    dirty.push(1u8)
+    t.size.push(if (this.fDefined[f] == 1u8) this.instCount(f.truncU32()) else 0u64)
+    t.dirty.push(1u8)
   }
-  for (round in 0u64 until 3u64) {
-    var callCnt = Buf<U64>.zeros(nf)
+  var cur = Buf<U64>()
+  var tr = InlineTrail(Buf<U32>(), Buf<U32>(), false, Buf<U32>(), 0u32)
+  var mark = Buf<U32>()
+  if (x.on) {
+    x.inlineStart(this, t, cur)
+    tr.mark = Buf<U32>.zeros(4u64 * nf)
+    mark = Buf<U32>.zeros(nf)
+  }
+  for (round in 0u64 until IC_ROUNDS) {
+    t.callCnt = Buf<U64>.zeros(nf)
     for (cf in 0u64 until nf) {
-      if (this.fDefined[cf] == 1u8 && (this.fn_flags[cf] & HAS_CALLS) != 0u64) {
+      if (x.on) { if (this.fDefined[cf] == 1u8) { x.countCalls(this, t, cf, cur, mark) } }
+      else if (this.fDefined[cf] == 1u8 && (this.fn_flags[cf] & HAS_CALLS) != 0u64) {
         val cbs = this.blocksOf(cf.truncU32())
         for (ck in 0u64 until cbs.len) {
           var ci = this.bFirst[cbs[ck].toU64()]
           while (ci != NONE) {
             if (this.iOp[ci.toU64()] == O_CALL) {
               val tgt = this.iImm[ci.toU64()]
-              if (tgt < nf) { callCnt[tgt] = callCnt[tgt] + 1u64 }
+              if (tgt < nf) { t.callCnt[tgt] = t.callCnt[tgt] + 1u64 }
             }
             ci = this.iNext[ci.toU64()]
           }
@@ -305,74 +309,78 @@ partial fun M.inlineModule(&mut this) {
       }
     }
     for (f in 0u64 until nf) {
-      if (this.fDefined[f] == 1u8 && (this.fn_flags[f] & HAS_CALLS) != 0u64) {
-        val fu = f.truncU32()
-        val start = size[f]
-        var fw = this.fwdNew(fu)
-        var r2Head = Buf<U32>()
-        var r2Next = Buf<U32>()
-        val bs0 = this.blocksOf(fu)
-        for (k in 0u64 until bs0.len) {
-          var i = this.bFirst[bs0[k].toU64()]
-          while (i != NONE) {
-            if (this.iOp[i.toU64()] == O_RES2) { this.linkRes2(r2Head, r2Next, this.iA[i.toU64()], i) }
-            i = this.iNext[i.toU64()]
+      if (x.on && x.virt[f] == 1u8) {
+        if (this.fDefined[f] == 1u8) { x.replay(this, t, f, cur) }
+      } else if (this.fDefined[f] == 1u8 && (this.fn_flags[f] & HAS_CALLS) != 0u64) {
+        this.inlineInto(f, t, x, tr)
+        if (x.on) { x.endRound(this, t, tr, f) }
+      } else if (x.on && this.fDefined[f] == 1u8) { x.endRound(this, t, tr, f) }
+    }
+    if (x.on && (x.needDirty.len != 0u64 || x.needBody.len != 0u64)) { return }
+  }
+}
+
+// one round of function f
+partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, tr: &mut InlineTrail) {
+  if (x.on) { tr.stamp = tr.stamp + 1u32 }
+  val fu = f.truncU32()
+  val start = t.size[f]
+  var fw = this.fwdNew(fu)
+  var r2Head = Buf<U32>()
+  var r2Next = Buf<U32>()
+  val bs0 = this.blocksOf(fu)
+  for (k in 0u64 until bs0.len) {
+    var i = this.bFirst[bs0[k].toU64()]
+    while (i != NONE) {
+      if (this.iOp[i.toU64()] == O_RES2) { this.linkRes2(r2Head, r2Next, this.iA[i.toU64()], i) }
+      i = this.iNext[i.toU64()]
+    }
+  }
+  var c = newCfg()
+  this.computeCfg(fu, c)
+  var lp = newLoops()
+  this.findLoops(fu, c, lp)
+  var inLp = Buf<U8>()
+  for (q in 0u64 until this.nLocB(fu)) { inLp.push(if (lp.depth[q] > 0u32) 1u8 else 0u8) }
+  var changed = false
+  var b = this.fEntry[f]
+  while (b != NONE) {
+    if (this.bDead[b.toU64()] == 0u8) {
+      val bLoop = inLp[this.lb(b.toU64())] == 1u8
+      var i = this.bFirst[b.toU64()]
+      var stop = false
+      while (i != NONE && !stop) {
+        val nx = this.iNext[i.toU64()]
+        if (this.iOp[i.toU64()] == O_CALL) {
+          val g = this.iImm[i.toU64()].truncU32()
+          val gi = g.toU64()
+          this.inlineFacts(t, gi)
+          val fits = g != fu && this.inlinable(t, gi, bLoop)
+          val room = t.size[f] < start + INLINE_GROWTH
+          if (x.on && g != fu && this.fDefined[gi] == 1u8 && room) {
+            if (fits && x.virt[gi] == 1u8) { x.needBody.push(x.fsid[gi]) }
+            x.decide(tr, gi, bLoop, fits)
+          }
+          // a virtual callee has no body here: the build starts again with it
+          if (fits && room && !(x.on && x.virt[gi] == 1u8)) {
+            var dropped = 0u64
+            val added = this.inlineCall(fu, i, fw, r2Head, r2Next, dropped)
+            while (inLp.len < this.nLocB(fu)) { inLp.push(if (bLoop) 1u8 else 0u8) }
+            t.size[f] = t.size[f] + added - dropped
+            changed = true
+            if ((this.fFlags[gi] & FF_MAYALIAS) != 0u64) { this.fFlags[f] = this.fFlags[f] | FF_MAYALIAS }
+            // the rest of this block moved to the continuation (visited later)
+            stop = true
           }
         }
-        var c = newCfg()
-        this.computeCfg(fu, c)
-        var lp = newLoops()
-        this.findLoops(fu, c, lp)
-        var inLp = Buf<U8>()
-        for (q in 0u64 until this.nLocB(fu)) { inLp.push(if (lp.depth[q] > 0u32) 1u8 else 0u8) }
-        var changed = false
-        var b = this.fEntry[f]
-        while (b != NONE) {
-          if (this.bDead[b.toU64()] == 0u8) {
-            val bLoop = inLp[this.lb(b.toU64())] == 1u8
-            var i = this.bFirst[b.toU64()]
-            var stop = false
-            while (i != NONE && !stop) {
-              val nx = this.iNext[i.toU64()]
-              if (this.iOp[i.toU64()] == O_CALL) {
-                val g = this.iImm[i.toU64()].truncU32()
-                val gi = g.toU64()
-                if (this.fDefined[gi] == 1u8 && dirty[gi] == 1u8) {
-                  hasLp[gi] = if (this.hasLoop(g)) 1u8 else 0u8
-                  selfc[gi] = if (this.callsItself(g)) 1u8 else 0u8
-                  hcall[gi] = if (this.hasCalls(g)) 1u8 else 0u8
-                  dirty[gi] = 0u8
-                }
-                val gs = size[gi]
-                // avoid inlining looping functions into callers (keeps 0 spills & clean param noalias),
-                // boost single-caller acyclic helpers (0 net code growth) and hot-loop acyclic helpers
-                val limit = if (hasLp[gi] == 1u8) 35u64
-                  else if (callCnt[gi] == 1u64 && selfc[gi] == 0u8) 260u64
-                  else if (bLoop) (if (hcall[gi] == 0u8) 180u64 else 140u64)
-                  else if (hcall[gi] == 0u8) INLINE_MAX * 2u64 else INLINE_MAX
-                if (g != fu && this.fDefined[gi] == 1u8 && (this.fFlags[gi] & FF_NOINLINE) == 0u64 && gs <= limit &&
-                    selfc[gi] == 0u8 && size[f] < start + INLINE_GROWTH) {
-                  var dropped = 0u64
-                  val added = this.inlineCall(fu, i, fw, r2Head, r2Next, dropped)
-                  while (inLp.len < this.nLocB(fu)) { inLp.push(if (bLoop) 1u8 else 0u8) }
-                  size[f] = size[f] + added - dropped
-                  changed = true
-                  if ((this.fFlags[gi] & FF_MAYALIAS) != 0u64) { this.fFlags[f] = this.fFlags[f] | FF_MAYALIAS }
-                  // the rest of this block moved to the continuation (visited later)
-                  stop = true
-                }
-              }
-              i = nx
-            }
-          }
-          b = this.bNext[b.toU64()]
-        }
-        if (changed) {
-          this.fwdFinish(fu, fw)
-          this.fn_flags[f] = this.fnFlags(fu) | HAS_CALLS
-          dirty[f] = 1u8
-        }
+        i = nx
       }
     }
+    b = this.bNext[b.toU64()]
+  }
+  if (changed) {
+    this.fwdFinish(fu, fw)
+    this.fn_flags[f] = this.fnFlags(fu) | HAS_CALLS
+    t.dirty[f] = 1u8
   }
 }

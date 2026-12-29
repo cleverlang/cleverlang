@@ -489,10 +489,12 @@ inputs: tests/keep_c/ tests/stack/exe.clvr tests/io/mapfile.clvr Main.lean Cleve
 tests/keep_c/run.sh
 
 @@ native executables: direct LLVM and cleverlibc by default, C where asked for or needed
-inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Pkg/Direct.lean runtime/clever_llvm_ffi.c Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
+inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Pkg/Direct.lean runtime/clever_llvm_ffi.c Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean Clever/Driver.lean Clever/Build/ Clever/Core/ Clever/Flow/ Clever/Pkg/Resolve.lean lib/std/src/sys/
 tests/cases/w4_llvm_default.sh | tail -n 1
 # builds answered before the compiler starts, and every change they have to see; `run --native`
 tests/buildsys/direct.sh | tail -n 1
+# checks and builds after an edit answer as cold ones do
+tests/buildsys/incr_check.sh | tail -n 1
 
 @@ cleverlibc: stale file handles, DNS names with zero bytes, a long resolv.conf (tests/cleverlibc/names_handles.sh)
 inputs: tests/cleverlibc/ lib/std/src/sys/cleverlibc/ Clever/Prelude/System.lean

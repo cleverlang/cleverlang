@@ -4021,6 +4021,17 @@ inductive Part where
   order, trap `contract` on a false one, then call `target` with the same arguments. -/
   | wrapper (target : String) (kind : CallKind)
 
+/-- What a Core function became: its Flow functions (its checking wrapper, body and thunks), next
+to each other in the module, and its trap sites, next to each other in the module's table. -/
+structure Placed where
+  name  : String
+  /-- The number of its Flow functions. -/
+  funcs : Nat
+  /-- Its first trap site, and how many it has. -/
+  base  : Nat
+  sites : Nat
+  deriving Repr, BEq, Inhabited
+
 /-- What Lower reports beside the module (SPEC-v1 §12): the assumptions it emitted, as
 `(function, origin)`, and the proven `ensures` conjuncts it could not use, as
 `(law, reason)`. -/
@@ -4031,6 +4042,8 @@ structure Notes where
   gpuLoops : List GpuLoop := []
   /-- Function, source position, check elided?, and uniqueness evidence. -/
   cow : List (String × Pos × Bool × String) := []
+  /-- Where each Core function went, in the program's order (`Flow.Relower`). -/
+  placed : Array Placed := #[]
   deriving Repr, Inhabited
 
 /-- Collect the root variable names of `&mut` captures passed to `$spawn` calls in `e`. -/
@@ -4356,10 +4369,8 @@ def usesHeap (p : Core.Program) : Bool :=
     h f.ret || f.params.any (h ·.ty) ||
       f.codeExprs.any (Core.foldExpr (fun b e => b || h e.ty) false)
 
-/-- The heap enums of the program and the types held in cells (SPEC-v3 §1.7 D4), from
-every type its functions mention. -/
-def heapTables (p : Core.Program) : HeapEnum.Tables :=
-  let env := p.recordEnv
+/-- Every type the functions of `p` mention, each once, in order of first occurrence. -/
+def mentionedTypes (p : Core.Program) : List Core.Ty :=
   let tys := p.funcs.flatMap fun f =>
     f.params.map (·.ty) ++ [f.ret] ++ f.codeExprs.flatMap fun e =>
       Core.foldExpr (fun acc x => match x with
@@ -4368,10 +4379,15 @@ def heapTables (p : Core.Program) : HeapEnum.Tables :=
             | _ => acc) (x.ty :: acc)
         | _ => x.ty :: acc) [] e
   -- `tys.eraseDups` (first occurrences, in order), through a hash set
-  let tys := (tys.foldl (fun (seen, acc) t =>
+  (tys.foldl (fun (seen, acc) t =>
       if seen.contains t then (seen, acc) else (seen.insert t, t :: acc))
     ((∅ : Std.HashSet Core.Ty), ([] : List Core.Ty))).2.reverse
-  let (heap, cells) := HeapEnum.collectTypes env tys
+
+/-- The heap enums of the program and the types held in cells (SPEC-v3 §1.7 D4), from
+every type its functions mention. -/
+def heapTables (p : Core.Program) : HeapEnum.Tables :=
+  let env := p.recordEnv
+  let (heap, cells) := HeapEnum.collectTypes env (mentionedTypes p)
   { env, heap, cells }
 
 /-- The contents of every `Bytes` literal, each once, in order of first occurrence. -/
@@ -4398,6 +4414,30 @@ def secretFuncs (p : Core.Program) : List String :=
     labelsSecret f.retLabels || tySecret env [] f.ret ||
     f.bindLabels.any (labelsSecret ·.2) ||
     ((f.body.map letTys).getD []).any (tySecret env [])).map (·.name)
+
+/-- Lower the function `f`, on its own (`lowerFunc` numbers its sites from 0): its import, and its
+Flow functions with what they say. -/
+def lowerOne (ctx : Ctx) (f : Core.Func) :
+    Except String (Option Import × List (Func × Notes × List Func × Array Site)) := do
+  let env := ctx.env
+  if f.isExtern then
+    -- an extern with `requires`, MMIO, or boundary-checked return/`&mut` out-params is called through a wrapper
+    if f.requires.isEmpty && !isMmioExtern f && !externNeedsCheck env f then
+      return (some (lowerImport f), [])
+    return (some (lowerImport f), [← lowerFunc ctx f (callTarget env f) (.wrapper f.name .extern) false])
+  match f.body with
+  | some b =>
+    if f.requires.isEmpty && !hostChecked env ctx.funcs f then
+      return (none, [← lowerFunc ctx f f.name (.body b) f.isExport])
+    else
+      -- v1 §6.3: `f` checks the clauses and calls `f$impl`, the body; `f` keeps the
+      -- export name
+      let impl := Core.implName f.name
+      if ctx.funcs.contains impl then
+        throw s!"Lower: function name `{impl}` is reserved for the body of `{f.name}`"
+      let w ← lowerFunc ctx f f.name (.wrapper impl .direct) f.isExport
+      return (none, [w, ← lowerFunc ctx f impl (.body b) false])
+  | none => throw s!"Lower: function `{f.name}` has no body"
 
 /-- Lower an elaborated, ownership-checked program to Flow.
 
@@ -4454,33 +4494,19 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
     lits := litsT.get
     litNames := litsT.get.foldl (fun m (bs, n) => m.insert bs n) {}
     heapTb := heapT.get }
-  -- each function is lowered on its own (`lowerFunc` numbers its sites locally), in
-  -- parallel tasks; the results are added in program order (which renumbers the sites), and
-  -- the first error in that order is the error, as when lowered one after the other
-  let lowerOne (f : Core.Func) :
-      Except String (Option Import × List (Func × Notes × List Func × Array Site)) := do
-    if f.isExtern then
-      -- an extern with `requires`, MMIO, or boundary-checked return/`&mut` out-params is called through a wrapper
-      if f.requires.isEmpty && !isMmioExtern f && !externNeedsCheck env f then
-        return (some (lowerImport f), [])
-      return (some (lowerImport f), [← lowerFunc ctx f (callTarget env f) (.wrapper f.name .extern) false])
-    match f.body with
-    | some b =>
-      if f.requires.isEmpty && !hostChecked env ctx.funcs f then
-        return (none, [← lowerFunc ctx f f.name (.body b) f.isExport])
-      else
-        -- v1 §6.3: `f` checks the clauses and calls `f$impl`, the body; `f` keeps the
-        -- export name
-        let impl := Core.implName f.name
-        if (p.findFunc? impl).isSome then
-          throw s!"Lower: function name `{impl}` is reserved for the body of `{f.name}`"
-        let w ← lowerFunc ctx f f.name (.wrapper impl .direct) f.isExport
-        return (none, [w, ← lowerFunc ctx f impl (.body b) false])
-    | none => throw s!"Lower: function `{f.name}` has no body"
+  -- each function is lowered on its own (`lowerOne`), in parallel tasks; the results are added
+  -- in program order (which renumbers the sites), and the first error in that order is the
+  -- error, as when lowered one after the other
   let mut imps : Array Import := #[]
   let mut parts : Array (Func × Notes × List Func × Array Site) := #[]
-  for (im?, rs) in ← Par.parMapE lowerOne p.funcs.toArray (minChunk := 2) do
+  let mut placed_ : Array Placed := Array.mkEmpty p.funcs.length
+  let mut nSites := 0
+  let coreFuncs := p.funcs.toArray
+  for (im?, rs) in ← Par.parMapE (lowerOne ctx) coreFuncs (minChunk := 2) do
     if let some im := im? then imps := imps.push im
+    let (funcs, sites) := rs.foldl (fun (n, k) r => (n + 1 + r.2.2.1.length, k + r.2.2.2.size)) (0, 0)
+    placed_ := placed_.push { name := (coreFuncs[placed_.size]?.map (·.name)).getD "", funcs, base := nSites, sites }
+    nSites := nSites + sites
     for r in rs do parts := parts.push r
   -- where each result's trap sites start in the module's table, so that all of them can be
   -- renumbered at once: a function, then the thunks of its `par for` loops
@@ -4577,7 +4603,8 @@ def lowerProgramWith (p : Core.Program) (unroll : Bool := false) (unrollInnermos
         { assumed := fs.toList.flatMap (·.2.assumed)
           notUsed := (fs.toList.flatMap (·.2.notUsed)).eraseDups
           cow := if optNotes then fs.toList.flatMap (·.2.cow) else []
-          gpuLoops := fs.toList.flatMap (·.2.gpuLoops) })
+          gpuLoops := fs.toList.flatMap (·.2.gpuLoops)
+          placed := placed_ })
 
 /-- `lowerProgramWith` on the reference path: no assumptions (`Core.lean` invariants only). -/
 def lowerProgram (p : Core.Program) (unroll : Bool := false) (unrollInnermost : Bool := false) :

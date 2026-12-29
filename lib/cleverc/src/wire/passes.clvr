@@ -121,7 +121,14 @@ partial fun wireRunStack(p: MpProgram,limit: U64?,points: &mut Buf<MpStackPoint>
   points = stack.points.share()
   Ok(stack.prog.share())
 }
-suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64): Result<ElabOutput,String> {
+// What the passes find out about functions through the functions they call, apart from Func.eff.
+data PassFacts(val want: Bool,val shared: Buf<String> = Buf<String>(),val heap: Buf<String> = Buf<String>(),val evaluated: Buf<Bytes> = Buf<Bytes>())
+partial fun wireFacts(p: &MpProgram,facts: &mut PassFacts) {
+  val es = mpEffectsInfer(p)
+  for (i in 0u64 until es.len) { if (es[i].shared) { facts.shared.push(es[i].name.share()) } }
+  facts.heap = mvHeapFuncs(p,mpHeapEnv(p))
+}
+suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64,facts: &mut PassFacts): Result<ElabOutput,String> {
   var w = passArena(a)
   var p = w.project(a,raw)
   p = wireFinishMono(p)?
@@ -146,6 +153,7 @@ suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64): Result<
   p = wireRunStack(p,raw.stackLimit,stackPoints)?
   val checks = wireCheck(mpChecksRun(p,jobs))?
   val proofs = wireCheck(wireProofs(p))?
+  if (facts.want) { wireFacts(p,facts) }
   var live = Buf<MpFunc>()
   for (i in 0u64 until p.funcs.len) { if (!p.funcs[i].flags.comptime) { live.push(p.funcs[i].share()) } }
   p.funcs = live

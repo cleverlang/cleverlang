@@ -352,7 +352,11 @@ private def hasBitwiseOp : Tm t → Bool
 
 /-- Fast kernel-verified proofs tried before bit-blasting (`proof by bv`): every proof returned
 here is checked by `Kernel.checkLaw` (`checkLaws_sound`). -/
-private def fastBV? (g : Tm .bool) : Option Proof :=
+private def fastBV? (g : Tm .bool) : Option Proof := do
+  -- simpNorm traverses the unfolded tree on each pass. Bound that work before
+  -- the first pass and leave larger goals to the sharing-aware BV backend.
+  let budget := 200
+  guard (g.sizeUpTo budget ≤ budget)
   let g' := simpNorm g
   if g' == .blit true then some (.simp g (.eval g'))
   else match rflP? g' with
@@ -362,7 +366,7 @@ private def fastBV? (g : Tm .bool) : Option Proof :=
       else if checkTauto g' then some (.simp g (.tauto g'))
       -- Branch enumeration and nonlinear product search can dominate even a small
       -- circuit. Keep these speculative steps within the bitwise fast path's budget.
-      else if g'.sizeUpTo 200 > 200 then none
+      else if g'.sizeUpTo budget > budget then none
       else
         let wrap (p : Proof) : Proof := if g' == g then p else .simp g p
         if !hasBitwiseOp g' then

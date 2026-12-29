@@ -1,0 +1,317 @@
+package cleverc
+
+// A private copy of what lowering reads, for one worker (lower_par.clvr). A task may read its
+// parent's MfEnv but not share what is in it (SPEC-v3 10.2), and lowering shares all the time.
+// The tables are copied once. Of the code only the clauses other functions can ask for
+// (`requires` and `decreases`) are kept, and one body at a time: node ids are the copy's own.
+
+partial fun ownIds(xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  r.append(xs)
+  r
+}
+partial fun ownNames(xs: &Buf<Bytes>): Buf<Bytes> {
+  var r = Buf<Bytes>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(lcopy(xs[j])) }
+  r
+}
+partial fun ownKeys(xs: &Buf<Buf<Bytes>>): Buf<Buf<Bytes>> {
+  var r = Buf<Buf<Bytes>>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(ownNames(xs[j])) }
+  r
+}
+partial fun ownIndex(x: &FlowIndex): FlowIndex = FlowIndex(ownNames(x.keys),ownIds(x.slots))
+partial fun ownText(x: &FOptStr): FOptStr = FOptStr(x.present,lcopy(x.text))
+partial fun ownTy(t: &MfTy): MfTy = when (t) {
+  is MfTy.Bool -> MfTy.Bool
+  is MfTy.Uint -> MfTy.Uint(t.w)
+  is MfTy.Sint -> MfTy.Sint(t.w)
+  is MfTy.Float -> MfTy.Float(t.w,t.fast)
+  is MfTy.Unit -> MfTy.Unit
+  is MfTy.Array -> MfTy.Array(t.elem,t.len)
+  is MfTy.Record -> MfTy.Record(lcopy(t.name))
+  is MfTy.Vec -> MfTy.Vec(t.lane,t.n)
+  is MfTy.Slice -> MfTy.Slice(t.elem)
+  is MfTy.Tuple -> MfTy.Tuple(ownIds(t.elems))
+  is MfTy.Adt -> MfTy.Adt(lcopy(t.name),ownIds(t.args))
+  is MfTy.Buf -> MfTy.Buf(t.elem)
+  is MfTy.Tvar -> MfTy.Tvar(lcopy(t.name))
+  is MfTy.Str -> MfTy.Str
+  is MfTy.RawPtr -> MfTy.RawPtr
+}
+partial fun ownLabels(l: &MfLabels): MfLabels = when (l) {
+  is MfLabels.Leaf -> MfLabels.Leaf(l.secret)
+  is MfLabels.Elems -> MfLabels.Elems(l.elem)
+  is MfLabels.Tuple -> MfLabels.Tuple(ownIds(l.elems))
+}
+// Lowering reads the value of a scalar constant only. The others are data of the module.
+partial fun ownValue(v: &MfValue): MfValue = when (v) {
+  is MfValue.Bool -> MfValue.Bool(v.b)
+  is MfValue.Uint -> MfValue.Uint(v.w,v.n)
+  is MfValue.Sint -> MfValue.Sint(v.w,v.n)
+  is MfValue.Float -> MfValue.Float(v.w,v.bits)
+  is MfValue.Unit -> MfValue.Unit
+  else -> MfValue.Array(0,Buf<U64>())
+}
+partial fun ownFields(xs: &Buf<MfFieldDef>): Buf<MfFieldDef> {
+  var r = Buf<MfFieldDef>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    r.push(MfFieldDef(lcopy(xs[j].name),xs[j].ty,xs[j].labels,xs[j].boxed,xs[j].priv,xs[j].privLines))
+  }
+  r
+}
+partial fun ownItems(xs: &Buf<MfDropItem>): Buf<MfDropItem> {
+  var r = Buf<MfDropItem>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(xs[j]) }
+  r
+}
+partial fun ownLayout(l: &MfLayout): MfLayout {
+  var vs = Buf<MfVariantLayout>.withCapacity(l.variants.len)
+  for (j in 0u64 until l.variants.len) {
+    val d = MfVariantDef(lcopy(l.variants[j].defn.name),ownFields(l.variants[j].defn.fields),l.variants[j].defn.discr)
+    vs.push(MfVariantLayout(d,ownIds(l.variants[j].offsets),ownItems(l.variants[j].items)))
+  }
+  MfLayout(l.size,l.align,ownFields(l.fields),ownIds(l.offsets),l.tagWidth,vs,ownItems(l.items),ownIds(l.reset),
+    l.heapEnum,l.heapBuf,l.holdsHeap)
+}
+
+// ---- code: `this` is the copy, s the parent's ----
+partial fun MfCore.ownExprs(&mut this,s: &MfCore,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(this.ownExpr(s,xs[j])) }
+  r
+}
+partial fun MfCore.ownPlaces(&mut this,s: &MfCore,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(this.ownPlace(s,xs[j])) }
+  r
+}
+partial fun MfCore.ownStmts(&mut this,s: &MfCore,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val x = this.ownStmtOf(s,s.stmts[xs[j]])
+    r.push(this.stmts.len)
+    this.stmts.push(x)
+  }
+  r
+}
+partial fun MfCore.ownOpt(&mut this,s: &MfCore,x: MfOption): MfOption =
+  if (x.present) MfOption(true,this.ownExpr(s,x.id)) else x
+partial fun MfCore.ownExpr(&mut this,s: &MfCore,id: U64): U64 {
+  val x = this.ownExprOf(s,s.exprs[id])
+  this.exprs.push(x)
+  this.exprs.len-1
+}
+partial fun MfCore.ownPlace(&mut this,s: &MfCore,id: U64): U64 {
+  val x = this.ownPlaceOf(s,s.places[id])
+  this.places.push(x)
+  this.places.len-1
+}
+partial fun MfCore.ownArgs(&mut this,s: &MfCore,xs: &Buf<MfCallArg>): Buf<MfCallArg> {
+  var r = Buf<MfCallArg>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val a = xs[j]
+    r.push(when (a) {
+      is MfCallArg.Val -> MfCallArg.Val(this.ownExpr(s,a.e))
+      is MfCallArg.Ref -> MfCallArg.Ref(this.ownPlace(s,a.p))
+      is MfCallArg.RefMut -> MfCallArg.RefMut(this.ownPlace(s,a.p))
+      is MfCallArg.RefTemp -> MfCallArg.RefTemp(this.ownExpr(s,a.e))
+    })
+  }
+  r
+}
+partial fun MfCore.ownArm(&mut this,s: &MfCore,a: &MfCaseArm): MfCaseArm = when (a) {
+  is MfCaseArm.Mk -> MfCaseArm.Mk(ownIds(a.variants),this.ownExpr(s,a.body))
+}
+partial fun MfCore.ownArms(&mut this,s: &MfCore,xs: &Buf<MfCaseArm>): Buf<MfCaseArm> {
+  var r = Buf<MfCaseArm>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(this.ownArm(s,xs[j])) }
+  r
+}
+partial fun ownSliceOp(x: &MfSliceOp): MfSliceOp = when (x) {
+  is MfSliceOp.Len -> MfSliceOp.Len
+  is MfSliceOp.Load -> MfSliceOp.Load(x.w,x.bigEndian)
+  is MfSliceOp.Store -> MfSliceOp.Store(x.w,x.bigEndian)
+  is MfSliceOp.CopyFrom -> MfSliceOp.CopyFrom
+  is MfSliceOp.Fill -> MfSliceOp.Fill
+  is MfSliceOp.Vload -> MfSliceOp.Vload(x.lane,x.n,x.bigEndian,x.elems)
+  is MfSliceOp.Vstore -> MfSliceOp.Vstore(x.lane,x.n,x.bigEndian,x.elems)
+  is MfSliceOp.Disjoint -> MfSliceOp.Disjoint
+  is MfSliceOp.BufNew -> MfSliceOp.BufNew
+  is MfSliceOp.BufWithCap -> MfSliceOp.BufWithCap
+  is MfSliceOp.BufZeros -> MfSliceOp.BufZeros
+  is MfSliceOp.BufLit -> MfSliceOp.BufLit(ownIds(x.bytes))
+  is MfSliceOp.BufShare -> MfSliceOp.BufShare
+  is MfSliceOp.BufPush -> MfSliceOp.BufPush
+  is MfSliceOp.BufPushInt -> MfSliceOp.BufPushInt(x.w,x.bigEndian)
+  is MfSliceOp.BufAppend -> MfSliceOp.BufAppend
+  is MfSliceOp.BufResize -> MfSliceOp.BufResize
+  is MfSliceOp.BufResizeUninit -> MfSliceOp.BufResizeUninit
+  is MfSliceOp.BufTruncate -> MfSliceOp.BufTruncate
+  is MfSliceOp.BufSwap -> MfSliceOp.BufSwap
+  is MfSliceOp.BufOfSlice -> MfSliceOp.BufOfSlice
+  is MfSliceOp.PlainTy -> MfSliceOp.PlainTy(x.ty)
+  is MfSliceOp.WordTy -> MfSliceOp.WordTy(x.ty)
+  is MfSliceOp.RawAlloc -> MfSliceOp.RawAlloc
+  is MfSliceOp.RawFree -> MfSliceOp.RawFree
+  is MfSliceOp.RawLoad -> MfSliceOp.RawLoad
+  is MfSliceOp.RawStore -> MfSliceOp.RawStore
+  is MfSliceOp.RawOffset -> MfSliceOp.RawOffset
+  is MfSliceOp.Atomic -> MfSliceOp.Atomic(x.op)
+  is MfSliceOp.Arena -> MfSliceOp.Arena
+}
+partial fun MfCore.ownExprOf(&mut this,s: &MfCore,e: &MfExpr): MfExpr = when (e) {
+  is MfExpr.Lit -> MfExpr.Lit(e.ty,e.value)
+  is MfExpr.BoolLit -> MfExpr.BoolLit(e.ty,e.value)
+  is MfExpr.Unit -> MfExpr.Unit(e.ty)
+  is MfExpr.Var -> MfExpr.Var(e.ty,lcopy(e.name),e.mode)
+  is MfExpr.Const -> MfExpr.Const(e.ty,lcopy(e.name))
+  is MfExpr.Unary -> MfExpr.Unary(e.ty,e.op,this.ownExpr(s,e.arg))
+  is MfExpr.Binary -> {
+    val a = this.ownExpr(s,e.lhs)
+    MfExpr.Binary(e.ty,e.pos,e.op,a,this.ownExpr(s,e.rhs))
+  }
+  is MfExpr.Cast -> MfExpr.Cast(e.ty,e.kind,this.ownExpr(s,e.arg))
+  is MfExpr.Intrinsic -> MfExpr.Intrinsic(e.ty,e.op,this.ownExprs(s,e.args))
+  is MfExpr.Call -> MfExpr.Call(e.ty,e.pos,lcopy(e.callee),this.ownArgs(s,e.args))
+  is MfExpr.Field -> MfExpr.Field(e.ty,this.ownExpr(s,e.recv),lcopy(e.record),lcopy(e.name),e.index)
+  is MfExpr.Index -> {
+    val a = this.ownExpr(s,e.arr)
+    MfExpr.Index(e.ty,e.pos,a,this.ownExpr(s,e.idx),e.checked)
+  }
+  is MfExpr.Record -> MfExpr.Record(e.ty,lcopy(e.name),this.ownExprs(s,e.fields))
+  is MfExpr.ArrayLit -> MfExpr.ArrayLit(e.ty,this.ownExprs(s,e.elems))
+  is MfExpr.ArrayRepeat -> MfExpr.ArrayRepeat(e.ty,this.ownExpr(s,e.elem),e.count)
+  is MfExpr.Ite -> {
+    val c = this.ownExpr(s,e.cond)
+    val a = this.ownExpr(s,e.thenE)
+    MfExpr.Ite(e.ty,c,a,this.ownExpr(s,e.elseE))
+  }
+  is MfExpr.Block -> {
+    val ss = this.ownStmts(s,e.stmts)
+    MfExpr.Block(e.ty,ss,this.ownExpr(s,e.result))
+  }
+  is MfExpr.Unreachable -> MfExpr.Unreachable(e.ty)
+  is MfExpr.Prim -> MfExpr.Prim(e.ty,lcopy(e.p),this.ownExprs(s,e.args))
+  is MfExpr.Tuple -> MfExpr.Tuple(e.ty,this.ownExprs(s,e.elems))
+  is MfExpr.OfPlace -> MfExpr.OfPlace(e.ty,this.ownPlace(s,e.p))
+  is MfExpr.SliceOp -> {
+    val ps = this.ownPlaces(s,e.places)
+    MfExpr.SliceOp(e.ty,e.pos,ownSliceOp(e.op),ps,this.ownExprs(s,e.args),e.checked)
+  }
+  is MfExpr.Construct -> MfExpr.Construct(e.ty,e.variant,this.ownExprs(s,e.args))
+  is MfExpr.Cases -> {
+    val c = this.ownExpr(s,e.scrut)
+    val arms = this.ownArms(s,e.arms)
+    MfExpr.Cases(e.ty,c,arms,this.ownOpt(s,e.fallback))
+  }
+  is MfExpr.VariantField -> MfExpr.VariantField(e.ty,this.ownExpr(s,e.e),e.variant,e.field)
+  is MfExpr.UnwrapFail -> MfExpr.UnwrapFail(e.ty,e.pos)
+}
+partial fun MfCore.ownPlaceOf(&mut this,s: &MfCore,p: &MfPlace): MfPlace = when (p) {
+  is MfPlace.Var -> MfPlace.Var(p.ty,lcopy(p.name),p.mode)
+  is MfPlace.Const -> MfPlace.Const(p.ty,lcopy(p.name))
+  is MfPlace.Index -> {
+    val b = this.ownPlace(s,p.base)
+    MfPlace.Index(p.ty,p.pos,b,this.ownExpr(s,p.idx),p.checked)
+  }
+  is MfPlace.Field -> MfPlace.Field(p.ty,this.ownPlace(s,p.base),lcopy(p.record),lcopy(p.name),p.index)
+  is MfPlace.Sub -> {
+    val b = this.ownPlace(s,p.base)
+    val o = this.ownExpr(s,p.off)
+    MfPlace.Sub(p.ty,p.pos,b,o,this.ownExpr(s,p.n),p.checked)
+  }
+  is MfPlace.Records -> {
+    val b = this.ownPlace(s,p.base)
+    val o = this.ownExpr(s,p.off)
+    MfPlace.Records(p.ty,p.pos,b,o,this.ownExpr(s,p.n),p.checked)
+  }
+  is MfPlace.VariantField -> MfPlace.VariantField(p.ty,this.ownPlace(s,p.base),p.variant,p.field)
+}
+partial fun MfCore.ownChunk(&mut this,s: &MfCore,b: &MfChunkBind): MfChunkBind = when (b) {
+  is MfChunkBind.Mk -> MfChunkBind.Mk(lcopy(b.name),this.ownPlace(s,b.src),b.elem,b.n,b.mode)
+}
+partial fun MfCore.ownStmtOf(&mut this,s: &MfCore,x: &MfStmt): MfStmt = when (x) {
+  is MfStmt.Let -> MfStmt.Let(x.pos,lcopy(x.name),x.ty,x.mutable,this.ownExpr(s,x.init))
+  is MfStmt.Assign -> {
+    val p = this.ownPlace(s,x.place)
+    MfStmt.Assign(x.pos,p,this.ownExpr(s,x.value))
+  }
+  is MfStmt.ForRange -> {
+    val lo = this.ownExpr(s,x.lo)
+    val hi = this.ownExpr(s,x.hi)
+    MfStmt.ForRange(x.pos,lcopy(x.variable),x.w,lo,hi,this.ownStmts(s,x.body))
+  }
+  is MfStmt.Ret -> MfStmt.Ret(x.pos,this.ownExpr(s,x.value))
+  is MfStmt.Expr -> MfStmt.Expr(x.pos,this.ownExpr(s,x.e))
+  is MfStmt.LetTuple -> {
+    var ns = Buf<MfTupleField>.withCapacity(x.names.len)
+    for (j in 0u64 until x.names.len) { ns.push(MfTupleField(ownText(x.names[j].name),x.names[j].ty)) }
+    MfStmt.LetTuple(x.pos,ns,this.ownExpr(s,x.init))
+  }
+  is MfStmt.ForChunks -> {
+    var bs = Buf<MfChunkBind>.withCapacity(x.srcs.len)
+    for (j in 0u64 until x.srcs.len) { bs.push(this.ownChunk(s,x.srcs[j])) }
+    MfStmt.ForChunks(x.pos,x.par,lcopy(x.idx),bs,this.ownStmts(s,x.body))
+  }
+  is MfStmt.While -> {
+    val c = this.ownExpr(s,x.cond)
+    val m = this.ownOpt(s,x.measure)
+    MfStmt.While(x.pos,c,m,this.ownStmts(s,x.body))
+  }
+  is MfStmt.Brk -> MfStmt.Brk(x.pos)
+}
+
+// A function as its callers see it: without the body, the proofs and what only the front end reads.
+partial fun MfCore.ownFunc(&mut this,s: &MfCore,f: &MfFunc): MfFunc {
+  var ps = Buf<MfParam>.withCapacity(f.params.len)
+  for (j in 0u64 until f.params.len) {
+    ps.push(MfParam(f.params[j].pos,lcopy(f.params[j].name),f.params[j].ty,f.params[j].mode,f.params[j].labels))
+  }
+  var rs = Buf<MfRequires>.withCapacity(f.requires.len)
+  for (j in 0u64 until f.requires.len) {
+    val e = this.ownExpr(s,f.requires[j].clause)
+    rs.push(MfRequires(f.requires[j].pos,e,lcopy(f.requires[j].text),f.requires[j].boundary))
+  }
+  var bs = Buf<MfBindLabel>.withCapacity(f.bindLabels.len)
+  for (j in 0u64 until f.bindLabels.len) { bs.push(MfBindLabel(lcopy(f.bindLabels[j].name),f.bindLabels[j].labels)) }
+  val none = FOptStr(false,Bytes())
+  MfFunc(MfModuleOrigin.User,f.pos,lcopy(f.name),ps,f.ret,MfOption(false,0),f.isExport,f.isExtern,f.isInline,
+    ownText(f.hw),ownText(f.native),rs,Buf<MfEnsures>(),Buf<MfLoopInv>(),f.retLabels,bs,
+    this.ownExprs(s,f.decreases),ownNames(f.recGroup),f.eff,f.isPartial,f.isSuspend,f.isKernel,f.comptime,
+    f.noabort,f.noabortStrict,f.cold,f.inlineAlways,f.musttail,f.preserveNone,f.isPure,none.share(),none.share(),
+    ownText(f.hostSymbol),f.varArgs,Buf<Bytes>(),MfInstance(false,Bytes(),Buf<U64>()),f.genericBody,Buf<MfBound>(),
+    MfHostSig(f.hostSig.present,ownIds(f.hostSig.params),f.hostSig.ret))
+}
+partial fun ownProgram(): MfProgram = MfProgram(Buf<Bytes>(),Buf<MfConst>(),Buf<MfDataDef>(),Buf<MfFunc>(),Buf<MfLaw>(),
+  Buf<MfCtFunc>(),MfOption(false,0),MfOption(false,0),Buf<MfStackPoint>(),0,MfOption(false,0),
+  MfNetwork(false,MfNetPolicy(Buf<U64>(),Buf<U64>(),Buf<Bytes>())),Buf<MfHint>(),Buf<MfNames>(),Buf<Bytes>(),Buf<MfNames>(),
+  Buf<MfFunc>(),Buf<MfImpl>(),Buf<MfTrait>(),Buf<MfNamedTy>(),Buf<MfGenericImpl>(),Buf<MfText>(),Buf<Bytes>())
+partial fun ownEnv(c: &MfEnv): MfEnv {
+  var core = MfCore(ownProgram(),Buf<MfTy>(),Buf<MfLabels>(),Buf<MfValue>(),Buf<MfExpr>(),Buf<MfPlace>(),Buf<MfStmt>())
+  for (j in 0u64 until c.core.types.len) { core.types.push(ownTy(c.core.types[j])) }
+  for (j in 0u64 until c.core.labels.len) { core.labels.push(ownLabels(c.core.labels[j])) }
+  for (j in 0u64 until c.core.program.consts.len) {
+    core.values.push(ownValue(c.core.values[c.core.program.consts[j].value]))
+    core.program.consts.push(MfConst(c.core.program.consts[j].pos,lcopy(c.core.program.consts[j].name),c.core.program.consts[j].ty,0,j))
+  }
+  // of the records only the locked classes are looked up by name
+  for (j in 0u64 until c.core.program.datas.len) {
+    if (lprefix(c.core.program.datas[j].name,b"Locked$")) {
+      core.program.datas.push(MfDataDef(lcopy(c.core.program.datas[j].name),Buf<MfFieldDef>(),false,Buf<MfVariantDef>(),
+        MfOption(false,0),Buf<Bytes>(),MfInstance(false,Bytes(),Buf<U64>()),0))
+    }
+  }
+  for (j in 0u64 until c.core.program.loopHints.len) { core.program.loopHints.push(c.core.program.loopHints[j]) }
+  for (j in 0u64 until c.core.program.funcs.len) {
+    val f = core.ownFunc(c.core,c.core.program.funcs[j])
+    core.program.funcs.push(f)
+  }
+  var layout = Buf<MfLayout>.withCapacity(c.layout.len)
+  for (j in 0u64 until c.layout.len) { layout.push(ownLayout(c.layout[j])) }
+  var sums = Buf<MfCowSum>.withCapacity(c.cowSums.len)
+  for (j in 0u64 until c.cowSums.len) { sums.push(MfCowSum(c.cowSums[j].top,ownKeys(c.cowSums[j].kills),ownKeys(c.cowSums[j].est))) }
+  val opts = MfLowerOptions(c.opts.unroll,c.opts.innermost,c.opts.assumes,Buf<MfProven>(),c.opts.debugLines,c.opts.raw)
+  MfEnv(core,layout,MfTables(ownIds(c.heapTb.heap),ownIds(c.heapTb.cells),ownNames(c.heapTb.names)),ownNames(c.lits),ownIndex(c.funcs),
+    ownIndex(c.consts),opts,sums,ownIds(c.callCost))
+}

@@ -5,7 +5,8 @@ import self.syntax.{diagForDisplay,StringPair,strJoin}
 import self.base.writeFile
 import self.core.ElabOutput
 import self.flow.*
-import nat.memoBuild
+import self.wire.{PassFacts,wireEnv,wireStableEnv}
+import nat.{memoBuild,newIncr}
 import std.strings.*
 
 @limits(heap = 8192 MiB)
@@ -92,8 +93,11 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
       opts.target = "linux-arm64"
     }
     opts.direct = backend != "llvm"
+    opts.nat = backend == "nat"
     opts.optimize = level > 0
     opts.dev = level == 1 || (level == 2 && opts.direct)
+    // --require-noabort needs the Flow passes: they remove the checks that it is about
+    opts.quick = level == 1 && opts.direct && !opts.requireNoAbort
   } else if (backend != "" || rtCache != "") { return Err("--backend and --rt-cache belong to exe") }
   if (cmd != "exe" && cmd != "flow" && cmd != "natir" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
@@ -115,7 +119,7 @@ partial fun programName(path: &String): String {
   if (n.endsWith(".clvr")) n.slice(0,n.len-5)!! else n
 }
 // The Flow module becomes OUTPUT itself: no intermediate file and no other process.
-suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
+suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &mut FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
   val entry = mfNames(m).find(b"clever_main") != 0
   if (!entry && r.backend == "nat") { return Err("expected main(io: Io)") }
   var args = Buf<Bytes>()
@@ -128,7 +132,7 @@ suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRe
     val dt = t.tick(c); n.codegen = dt
   } else {
     val x = rt ?: return Err("nat: no runtime")
-    image = natExecutable(c,x,m,args,r.opts.target,r.level,r.opts.jobs,n)?
+    image = natExecutable(fs,c,x,m,args,r.opts.target,r.level,r.opts.jobs,r.opts.tidyNat(),r.opts.cache,n,t.stats)?
     val dt = t.tick(c)
   }
   val perm = if (r.backend == "wasm") 420u64 else 493u64
@@ -152,16 +156,109 @@ suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRe
   }
   Ok(true)
 }
-data MirrorUnit(val src: String,val core: ElabOutput,val full: FModule)
+data MirrorUnit(val src: String,val core: ElabOutput,val full: FModule,val lowered: MfCore,val evaluated: Buf<Bytes>)
 suspend fun mirrorUnit(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<MirrorUnit,String> {
   val src = ticketSource(fs,r)?
   val dtload = t.tick(c); t.load += dtload
-  val checked = mirrorFrontend(fs,src,opts,c,t)
+  mirrorUnitOf(fs,src,opts,c,t)
+}
+suspend fun mirrorUnitOf(fs: &mut Fs,src: String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<MirrorUnit,String> {
+  var facts = PassFacts(false)
+  val checked = mirrorFrontend(fs,src,opts,c,t,facts)
   if (checked is Err) { return Err(strJoin(diagForDisplay(relocate(src,checked.error)),"\n")) }
   val core = checked!!
-  val result = mirrorFlow(fs,core,opts,c,t)
+  val env = if (opts.incr) wireStableEnv(core.arena,core.program) else wireEnv(core.arena,core.program)
+  val lowered = env.core.share()
+  val result = mirrorFlowOf(fs,core,env,opts,c,t)
   if (result is Err) { return Err(strJoin(diagForDisplay(relocate(src,result.error)),"\n")) }
-  Ok(MirrorUnit(src,core,result!!))
+  Ok(MirrorUnit(src,core,result!!,lowered,facts.evaluated.share()))
+}
+// The same for the functions that changed since the last build of the program, target and level:
+// its snapshot (slice.clvr) and its machine code (flow/nat_incr.clvr) are kept beside the tickets.
+suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,rt: &NatRuntime,n: &mut NatStats,err: &mut Out): Result<String,String> {
+  val src = ticketSource(fs,r)?
+  val dtload = t.tick(c); t.load += dtload
+  val what = "${natBuildId()} ${opts.target} ${r.level} root=${opts.root} in=${r.path}"
+  val file = "${r.ticket}/incr-${hexStr(what)}"
+  // the preludes are part of the program too
+  val preludes = ticketHash(fs,opts.root,"") ?: ""
+  val config = snapDigest("$what $preludes".utf8)
+  var snap = newSnap()
+  var have = false
+  var note = SliceNote("no snapshot")
+  val old = readBinary(fs,"$file.snap")
+  if (old is Ok) {
+    val s = snapDecode(old.value.share(),config)
+    if (s != null) { snap = s; have = true }
+  }
+  val dtopen = t.tick(c)
+  if (have) {
+    val done = sliceUpdate(fs,snap,src,opts,c,t,note)
+    if (done is Err) { note.why = done.error.share(); have = false }
+    else { note.why = "used" }
+  }
+  val dtslice = t.tick(c)
+  var program = mfEmptyModule(Bytes())
+  var keys = Buf<U32>()
+  var args = Buf<Bytes>()
+  if (!have) {
+    val u = mirrorUnitOf(fs,src.share(),opts,c,t)?
+    val full = u.full.share()
+    if (mfNames(full).find(b"clever_main") == 0) { return Err("expected main(io: Io)") }
+    args = mirrorArgsBytes(u.core)?
+    keys = natDigests(full,opts.jobs)
+    var none = ""
+    val fixed = u.evaluated.share()
+    val s = snapOf(src.utf8,args.share(),u.lowered,full,keys.share(),fixed,opts.jobs,none)
+    if (s != null) { snap = s; have = true }
+    else {
+      val both = "${note.why}; none kept: $none"
+      note.why = both
+      program = full
+    }
+    n.keys = t.tick(c)
+  }
+  if (have) {
+    keys = Buf<U32>()
+    program = snap.input(keys)
+    args = snap.args.share()
+    n.keys += t.tick(c)
+  }
+  val pack = readBinary(fs,"$file.pack")
+  var inc = NatIncr(newIncr())
+  val image = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)?
+  val dt = t.tick(c)
+  natPublish(fs,c,r.out,image,493)?
+  val dtwrite = t.tick(c); n.write = dtwrite
+  // a cache that cannot be written only costs the next build time
+  val tmp = ".tmp${c.now()}"
+  val saved = writeAtomic(fs,"$file.pack",inc.pack,tmp)
+  if (have) { val kept = writeAtomic(fs,"$file.snap",snap.encode(config),tmp) }
+  val dtsave = t.tick(c)
+  if (r.timing) {
+    t.stats = MfStats(inc.total,inc.hits,0,inc.x.built)
+    t.show(err)
+    printMs(err,"snap_open",dtopen)
+    printMs(err,"slice_split",note.split)
+    printMs(err,"slice_old",note.old)
+    printMs(err,"slice_new",note.fresh)
+    printMs(err,if (n.hit) "nat_runtime (cached)" else "nat_runtime (built)",n.cache)
+    printMs(err,"incr_keys",n.keys)
+    printMs(err,"incr_flow",n.flow)
+    printMs(err,"nat_build",n.build)
+    printMs(err,"nat_prep",n.prep)
+    printMs(err,"nat_opt",n.opt)
+    printMs(err,"nat_inline",n.inlined)
+    printMs(err,"nat_codegen",n.codegen)
+    printMs(err,"nat_join",n.join)
+    printMs(err,"nat_link",n.link)
+    printMs(err,"write",n.write)
+    printMs(err,"incr_save",dtsave)
+    err.println("[slice] ${note.why}: funcs=${note.funcs} changed=${note.changed} bytes=${note.bytes} of ${src.len}".utf8)
+    err.println("[incr] funcs=${inc.total} hits=${inc.hits} reused=${inc.x.reused} compiled=${inc.x.built} tries=${inc.tries} pack=${inc.pack.len}".utf8)
+    err.println("[nat] output=${image.len}".utf8)
+  }
+  Ok(src)
 }
 suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,err: &mut Out): Result<Bool,String> {
   val begin = c.now()
@@ -191,12 +288,22 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
   var n = NatStats()
   var rt: NatRuntime? = null
   var unit: Result<MirrorUnit,String> = Err("")
+  var done: Result<String,String> = Err("")
   if (r.backend == "nat") {
     val dir = if (r.rtCache != "") r.rtCache.share() else if (opts.cache != "") opts.cache.share() else "${opts.root}lib/cleverc/out"
     var x = natRuntimeOpen(fs,opts.target,r.level,dir)
     n.hit = x.blob.len != 0
     n.cache = t.tick(c)
-    if (n.hit) { unit = mirrorUnit(fs,r,opts,c,t) }
+    if (opts.incr) {
+      if (!n.hit) {
+        val source = x.source.share()
+        val regs = x.module.regs.share()
+        val blob = memoBuild(source,regs)
+        x.store(fs,c.now(),dir,blob)
+        n.cache += t.tick(c)
+      }
+      done = incrCommand(fs,r,opts,c,t,x,n,err)
+    } else if (n.hit) { unit = mirrorUnit(fs,r,opts,c,t) }
     else {
       // compile the runtime beside the front end; cache: the time spent waiting for it
       val source = x.source.share()
@@ -212,10 +319,16 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
     }
     rt = x
   } else { unit = mirrorUnit(fs,r,opts,c,t) }
-  val u = unit?
-  directCommand(fs,u.core,mfNativeUnit(u.full),r,c,t,rt,n,err)?
+  if (!opts.incr) {
+    var u = unit?
+    var code = if (r.backend == "nat") u.full.share() else mfLiveUnit(u.full)
+    u.full = mfEmptyModule(Bytes())
+    directCommand(fs,u.core,code,r,c,t,rt,n,err)?
+    done = Ok(u.src.share())
+  }
+  val src = done?
   if (r.ticket != "") {
-    val saved = ticket.save(fs,r,u.src,wall,".tmp${c.now()}")
+    val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}")
     if (r.timing) { val dt = t.tick(c); printMs(err,"ticket",dt) }
   }
   if (r.timing) { printMs(err,"total",c.now()-begin) }
@@ -225,6 +338,9 @@ suspend fun mirrorCommand(fs: &mut Fs,r: &MirrorRequest,c: &mut Clock,err: &mut 
   var opts = r.opts.share()
   if (opts.requireNoAbort) { opts.dev = false }
   val linked = r.cmd == "exe" && r.backend == "llvm"
+  // -O3 inlines in Flow, where functions depend on each other in other ways
+  val incr = r.cmd == "exe" && r.backend == "nat" && opts.cache != "" && r.level < 3 && !opts.requireNoAbort
+  opts.incr = incr
   if (r.cmd == "exe" && !linked) { return exeCommand(fs,r,opts,c,err) }
   val cmd = if (linked) "bundle" else r.cmd.share()
   val out = r.out.share()

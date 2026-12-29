@@ -99,6 +99,7 @@ structure Tables where
   env   : RecordEnv
   heap  : List Ty
   cells : List Ty
+  deriving Inhabited
 
 def Tables.idx (tb : Tables) (t : Ty) : Nat := (tb.heap.idxOf? t).getD 0
 def Tables.cellId (tb : Tables) (t : Ty) : Nat := (tb.cells.idxOf? t).getD 0

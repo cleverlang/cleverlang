@@ -9,8 +9,9 @@ import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
 // lib/nat linked into this process: Flow -> SSA module -> executable image, with no text, intermediate file,
 // child process, assembler, linker or signing tool.
 // opt: SSA and the first scalar round at level 2 and up. codegen: every per-function pass left.
-// build: Flow -> M.
-data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U64 = 0,val inlined: U64 = 0,val codegen: U64 = 0,val join: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false)
+// build: Flow -> M. keys and flow: of an incremental build (nat_incr.clvr), the digests of the
+// functions and the Flow passes of the changed ones.
+data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U64 = 0,val inlined: U64 = 0,val codegen: U64 = 0,val join: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false,val keys: U64 = 0,val flow: U64 = 0)
 
 // Constants of rt/flow_fs.clvr for one target. System call numbers, then open flags
 // (FS_DIR: directory, no-follow, close-on-exec. FS_FILE: no-follow, close-on-exec,
@@ -43,12 +44,14 @@ partial fun natTarget(platform: &String): U64 =
 // The runtime for one target and level: its source and, once it is there, its object.
 data NatRuntime(val source: Bytes,val module: M,val view: NcView,val blob: Bytes)
 // The runtime object is compiled once for each target, level and runtime source, and later
-// read from dir. A missing, damaged or unwritable cache only costs time.
+// read from dir. A missing, damaged or unwritable cache only costs time. The object is found by
+// its source, which names this compiler: another one may generate other code.
 partial fun natRuntimeOpen(fs: &mut Fs,platform: &String,level: U64,dir: &String): NatRuntime {
   val target = natTarget(platform)
   var rt = natRuntimeSource()
   rt.append(natFsHeader(target))
   rt.append(natFsSource())
+  rt.append("// ${natBuildId()}\n".utf8)
   val m = natNewModule(target,level)
   var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
   val blob = memoOpen(fs,dir.utf8,rt,m.regs,view)
@@ -60,7 +63,9 @@ partial fun NatRuntime.store(&mut this,fs: &mut Fs,stamp: U64,dir: &String,blob:
   var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
   if (memoStore(fs,stamp,dir.utf8,this.source,this.module.regs,blob,view)) { this.blob = blob; this.view = view }
 }
-suspend fun natExecutable(c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,t: &mut NatStats): Result<Bytes,String> {
+// tidy: the module comes from lowering, and Linear and the passes after it run here (nat_par.clvr).
+suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
+    tidy: Bool,dir: &String,t: &mut NatStats,stats: &mut MfStats): Result<Bytes,String> {
   val target = natTarget(platform)
   var m = natNewModule(target,level)
   var wall = Buf<U64>.zeros(SW_COUNT)
@@ -72,7 +77,7 @@ suspend fun natExecutable(c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &B
     ncDeclareImports(m,blob,rt.view,imports)
     m.regs[R_IMPORTS] = imports.len
   } else if (!linkRuntime(m,rt.source,target,errs)) { return Err("nat: ${String(errs)}") }
-  val none = natModule(m,input,args,true,false,null)?
+  natModuleJobs(fs,c,m,input,args,tidy,dir,jobs,stats)?
   if (!synthStart(m,errs)) { return Err("nat: ${String(errs)}") }
   val t2 = c.now()
   t.build = t2-t1

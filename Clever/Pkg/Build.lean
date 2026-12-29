@@ -698,18 +698,21 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   -- `--platform`: `targetOs()` / `targetArch()` answer for that machine (`Core.Platform`)
   let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   -- the parsed files and elaboration snapshot of the last build of these files
-  let cached ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src)
+  let cached ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src
+      (if rq.optimize then "" else " flow"))
     else pure {}
+  let verify := Driver.incrVerify ()
   let front ← phase timing "front end" (do
       let (ast, r?) ← stage "parse+resolve" fun _ =>
-        Driver.parseResolved rq.src (parsed := cached.parsed)
-      let (core, _, snap) ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
-        (platform := platform) (snap := cached.snap) (keepSnap := cached.snapPath.isSome)
-      pure (core, r?, snap)).run
-  let (core0, r?, snap) ← match front with
+        Driver.parseResolved rq.src (parsed := cached.parsed) (last := cached.snap.bind (·.names))
+      let c ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
+        (platform := platform) (last := cached.snap) (keep := cached.snapPath.isSome) (verify := verify)
+        (names := r?.bind (·.kept))
+      pure (c, r?)).run
+  let (checked, r?) ← match front with
     | .ok c => pure c
     | .error e => fail (Pkg.relocate rq.src e)
-  phase timing "  snapshot write" (cached.keep snap)
+  let core0 := checked.core
   let sealT := Task.spawn fun _ => Driver.sealPackages rq.src core0 r?
   let joinFront : IO Core.Program := do
     for (name, t) in ← deferred.get do
@@ -726,7 +729,15 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     | .error e => fail (Pkg.relocate rq.src e)
   -- an error of a later step: the front end's own come first
   let failLate {α} (e : String) : IO α := do discard joinFront; fail e
-  let lw ← phase timing "lower" do
+  -- without the optimizer, an edit of a few functions has those alone lowered (`Flow.Relower`)
+  let relowered ← match cached.snap.bind (·.flow), checked.changed with
+    | some b, some fs =>
+      if rq.optimize then pure none else
+        phase timing "lower again" (IO.lazyPure fun _ => Flow.Relower.again b core0 fs opts.debugLines opts.seed)
+    | _, _ => pure none
+  let lw ← if let some m := relowered.filter fun _ => !verify then
+      pure { module := m, target := .c, enabled := false, wasmLike := false, opts : Driver.Lowered }
+    else phase timing "lower" do
     match ← IO.lazyPure (fun _ => Driver.lowerStage core0 .c rq.optimize rq.proven opts) with
     | .ok l => pure l
     | .error e => failLate e
@@ -759,7 +770,8 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         Runtime.forget prep
         pure (m, st, store, snapOld, snap)
     else pure (lw.module, {}, #[], #[], #[])
-  let m ← phase timing "sched+legalize" do
+  let m ← if let some m := relowered.filter fun _ => !verify then pure m else
+    phase timing "sched+legalize" do
     -- the Flow cache's functions are scheduled already (`Flow.Cache`, `sched`)
     let lw' := if lw.enabled then { lw with opts := { lw.opts with sched := false } } else lw
     -- `Legalize` checks the functions that were not in the cache (`Flow.Cache.legalizeC`)
@@ -767,6 +779,11 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     match ← IO.lazyPure (fun _ => Driver.finishStage lw' m rq.optimize legal) with
     | .ok (m, _) => pure m
     | .error e => failLate e
+  if verify then
+    if let some m' := relowered then
+      if let some what := Flow.Relower.differ? m' m then
+        failLate s!"CLEVER_INCR_VERIFY: the changed functions lowered alone give another module: {what}"
+  let placed := lw.notes.placed
   -- the Flow cache's new entries and snapshot, written beside the back end. Only now: an entry
   -- says its function passed those checks. A build that found nothing writes no snapshot: it
   -- costs as much as the entries, and only a tree built a second time reads it.
@@ -776,11 +793,17 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         try writeAtomic (entryPath flowDir k "") b catch _ => pure ()
       if !snapNew.isEmpty && fst.hits > 0 then
         writeSnap snapDir snapOld snapNew (← cpuCount)
-  let joinWrites : IO Unit := phase timing "flow cache write (joined)" do
-    discard <| IO.wait writes
   -- this process ends with the build: freeing the lowered module would only delay it
   Runtime.forget lw
   let core ← phase timing "front-end checks (joined)" joinFront
+  -- what the next build's front end starts from, written beside the back end too: every check
+  -- of the program passed
+  let base ← IO.asTask (prio := Task.Priority.dedicated) (cached.keep checked fun _ =>
+    if rq.optimize then none else
+      Flow.Relower.of core0 m placed (Flow.Relower.settings opts.debugLines opts.seed))
+  let joinWrites : IO Unit := phase timing "cache writes (joined)" do
+    discard <| IO.wait writes
+    discard <| IO.wait base
   if noabort then
     match Driver.checkNoAbortBuild core m with
     | .ok _ => pure ()
@@ -789,14 +812,13 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     match Driver.checkFreestandingBuild core m with
     | .ok _ => pure ()
     | .error e => fail e
-  let caps := Backend.Sandbox.capsOf m
   let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   let jobs ← if rq.jobs == 0 then cpuCount else pure rq.jobs
   -- keep the finished executable, and remember its entry under this very source
-  let store : IO Unit := do
+  let store (made : FilePath) : IO Unit := do
     if rq.useCache then
       try
-        copyFile rq.out wholeEntry (rq.kind == .exe)
+        copyFile made wholeEntry (rq.kind == .exe)
         if let some key := sameKey then writeAtomic sameFile key.toUTF8
       catch e => if rq.inPlace then throw e
   let made := if rq.inPlace then wholeEntry else rq.out
@@ -819,12 +841,17 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         let made := dir / artifactName
         let ll := if nb.keep then some rq.out.toString else none
         let r ← phase timing "opt, llc, link" <| nb.link shards made platform ll jobs
-        copyFile made rq.out true
+        -- (the copy the cache keeps is made beside the one asked for)
+        let kept ← IO.asTask (prio := .dedicated) (phase timing "store" <| store made)
+        phase timing "copy out" <| copyFile made rq.out true
+        IO.ofExcept (← IO.wait kept)
         pure r
-      store
       joinWrites
+      -- (as `lw` above)
+      if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (cached, checked, r?, core, m)
       return .ok { out := made, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
                    flow := fst, ms := ← elapsedMs t0 }
+  let caps := Backend.Sandbox.capsOf m
   let entry ← if rq.kind == .exe then
       match Driver.exeEntryLines core (if host.sandbox || core.netPolicy.isSome then some caps else none) with
       | .ok l => pure l
@@ -909,7 +936,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
       try IO.FS.removeFile tmpOut catch _ => pure ()
       fail s!"--freestanding: the object of {rq.name} has undefined symbols: {", ".intercalate (undef.map (·.trimAscii.toString))}"
   IO.FS.rename tmpOut rq.out
-  store
+  store rq.out
   joinWrites
   return .ok { out := made, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
                flow := fst, ms := ← elapsedMs t0, singleTU }

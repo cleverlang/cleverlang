@@ -655,6 +655,31 @@ partial fun joinCode(m: &mut M, o: &mut Obj, src: &Buf<U32>, start: U64) {
   at = takeWords(src, at, o.text)
 }
 
+// The optimized bodies replace the code of the module: empty it, but keep every signature.
+partial fun dropBodies(m: &mut M) {
+  val nf = m.fName.len
+  var lists = newM()
+  lists.fPar.append(m.fPar)
+  lists.fMoreResults.append(m.fMoreResults)
+  lists.fExt.append(m.fExt)
+  for (f in 0u64 until nf) { lists.copySignature(m, f) }
+  m.clearCode()
+  m.lst.clear()
+  m.lst.append(lists.lst)
+  for (f in 0u64 until nf) {
+    m.fPar[f] = lists.fPar[f]
+    m.fMoreResults[f] = lists.fMoreResults[f]
+    m.fExt[f] = lists.fExt[f]
+    m.fEntry[f] = NONE
+    m.fLastBlk[f] = NONE
+    m.fSlot0[f] = NONE
+    m.fSlotN[f] = NONE
+    m.fNS[f] = 0u32
+    m.fNI[f] = 0u32
+    m.fNB[f] = 0u32
+  }
+}
+
 // buildModule on up to `jobs` threads. The cold runtime helpers that preserve all registers
 // (FF_PRESERVE; only in a build that links the runtime from source) wait for the whole call
 // graph's register use, so this thread compiles them in place.
@@ -677,33 +702,14 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
         return false
       }
     }
-    // the optimized bodies replace the code of the module
-    var lists = newM()
-    lists.fPar.append(m.fPar)
-    lists.fMoreResults.append(m.fMoreResults)
-    lists.fExt.append(m.fExt)
-    for (f in 0u64 until nf) { lists.copySignature(m, f) }
-    m.clearCode()
-    m.lst.clear()
-    m.lst.append(lists.lst)
-    for (f in 0u64 until nf) {
-      m.fPar[f] = lists.fPar[f]
-      m.fMoreResults[f] = lists.fMoreResults[f]
-      m.fExt[f] = lists.fExt[f]
-      m.fEntry[f] = NONE
-      m.fLastBlk[f] = NONE
-      m.fSlot0[f] = NONE
-      m.fSlotN[f] = NONE
-      m.fNS[f] = 0u32
-      m.fNI[f] = 0u32
-      m.fNB[f] = 0u32
-    }
+    dropBodies(m)
     for (f in 0u64 until nf) {
       if (ix.part[f] != 0u32) { m.unpackFn(parts[ix.part[f].toU64() - 1u64], ix.at[f]) }
     }
     t = tick(clk, wall, SW_OPT, t)
     if ((m.regs[R_PASSMASK] & 64u64) != 0u64) {
-      m.inlineModule()
+      var none = newIncr()
+      m.inlineModule(none)
       if (!m.verifyModule(b"inline")) {
         errs.append(m.errs)
         return false

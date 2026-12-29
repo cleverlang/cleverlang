@@ -20,7 +20,7 @@ Check `ok` and apply the driver's noabort policy to `result.report`. The caller 
 
 - `mfEnv(core: MfCore,layout: Buf<MfLayout>): MfEnv` indexes functions, constants, heap types and byte literals.
 - `mfBuildNative(c: &MfEnv,triple: Bytes,optimize: Bool,options: &MfOptOptions): MfNative` returns `module`, lowering `notes`, optimization log `opt`, `graph`, noabort `report`, tail diagnostics `bad` and `error`. It sets the seed and debug setting from options. Its sequence follows the requested native order. Lower includes stack and lock processing and Coro. C legalization checks the exact form. Optimization is optional. Tail checking precedes loop conversion for marked functions. Call graph analysis and noabort reporting use the resulting module.
-- `mfNativeUnit(src: &FModule): FModule` retains functions reachable from exports and rebuilds body and primitive tables for library output. Use the full module for reports. Existing `flowTransform` handles a complete CX04 executable bundle.
+- `mfNativeUnit(src: &FModule): FModule` retains functions reachable from exports and rebuilds body and primitive tables for library output. `mfLiveUnit` only drops the functions and leaves both tables alone, which is enough for lib/nat. Use the full module for reports. Existing `flowTransform` handles a complete CX04 executable bundle.
 - The release driver's `buildFlow` runs optimization before optional native scheduling and C legalization. The driver also checks tail obligations on unoptimized Flow. The C legalizer only validates. To follow the release driver, call the separate stages in that order. Native replacement selection, scheduling, executable assembly and command-line policy remain driver responsibilities.
 
 ## Core transfer contract
@@ -127,6 +127,10 @@ Counts include comments and blank lines. Each linked file is followed by its own
 ### Supporting sources
 
 - [`core.clvr`](core.clvr) 350 lines
+- [`lower_par.clvr`](lower_par.clvr) 176 lines: `mfLowerJobs`, lowering on several threads. Each worker has its own copy of the environment and returns its functions in serial form; they are joined in the order of the program. Kernels, GPU loops, actors, locks, stack limits and proven facts are lowered on one thread.
+- [`lower_own.clvr`](lower_own.clvr) 317 lines: that copy. A task may not `share()` what it borrows (SPEC-v3 10.2), so everything is copied by value.
+- [`nat_par.clvr`](nat_par.clvr) 531 lines: `natModuleJobs`, from lowered Flow to the SSA module of `lib/nat`. One task does all steps for a function: Linear, ghost code, zero fills, validation, tail calls, legalization, NatIR. The parent joins the results in function order.
+- [`nat_incr.clvr`](nat_incr.clvr) 438 lines: `natExecutableIncr`, the same for `exe --cache`: digests of lowered functions, and a plan in which unchanged functions take part with their records (`lib/nat/src/incr.clvr`) and are only declared.
 - [`executor.clvr`](executor.clvr) 678 lines
 - [`expand_cost.clvr`](expand_cost.clvr) 205 lines
 - [`native.clvr`](native.clvr) 64 lines

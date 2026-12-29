@@ -1,25 +1,82 @@
 import Clever.Build.Region
-import Clever.Core.Elab
+import Clever.Driver
 import Clever.Hash.Fast
 
 /-!
-The elaboration snapshot of a program (`Core.Elab.Snapshot`), kept in `$CLEVER_CACHE/elab`.
-The file is named by the compiler, the platform and the files of the build; whether it serves
-is decided by the elaborator, which compares the declarations themselves.
+What the last build of a program left for the next one's front end (`Driver.Base`: the
+elaboration snapshot, the checked program and its Flow), kept in `$CLEVER_CACHE/elab`. The file is
+named by the compiler, the platform and the files of the build; whether it serves is decided by the
+elaborator, which compares the declarations themselves.
+
+The functions, in the forms the steps keep them, are nearly all of it. They are written in `Slice`s
+beside the rest (`Region.writeParts`).
 -/
 
 namespace Clever.Build.ElabCache
 open System (FilePath)
 
-/-- Where the snapshot of the program of the files `paths` lives. -/
+/-- Where the base of the program of the files `paths` lives. -/
 def path (dir : FilePath) (compiler platform : String) (paths : List String) : FilePath :=
-  let name := Hash.Fast.hexStr s!"elab1 {compiler} {platform} {paths}"
+  let name := Hash.Fast.hexStr s!"elab4 {compiler} {platform} {paths}"
   dir / (name.take 2).toString / (name ++ ".elab")
 
-def read (p : FilePath) : IO (Option Core.Elab.Snapshot) :=
-  Region.read? Core.Elab.Snapshot p
+/-- A part of every long list of a base. They are in about the same order, so the forms of one
+function, which share much, are in one slice. -/
+structure Slice where
+  names   : Array (String × Array Pkg.Renamed) := #[]
+  decls   : Array Syntax.Decl := #[]
+  funcs   : Array Core.Func := #[]
+  tail    : Array Core.Func := #[]
+  checked : Array Core.Func := #[]
+  flow    : Array Flow.Func := #[]
+  datas   : Array Flow.DataSeg := #[]
+  deriving Inhabited
 
-def write (p : FilePath) (s : Core.Elab.Snapshot) : IO Unit :=
-  Region.write p (p.fileName.getD "elab") s
+private def slices : Nat := 16
+
+/-- Slice `k` of `xs`. -/
+private def cut {α : Type} (xs : Array α) (k : Nat) : Array α :=
+  xs.extract (xs.size * k / slices) (xs.size * (k + 1) / slices)
+
+/-- `b` without its long lists, and those. -/
+def split (b : Driver.Base) : Driver.Base × Array Slice :=
+  let files := (b.names.map (·.files)).getD #[]
+  let decls := b.snap.decls.toArray
+  let funcs := b.snap.st.funcs
+  let tail := b.snap.tail.prog.funcs.toArray
+  let checked := (b.checked.map (·.prog.funcs.toArray)).getD #[]
+  let flow := (b.flow.map (·.module.funcs.toArray)).getD #[]
+  let datas := (b.flow.map (·.module.datas.toArray)).getD #[]
+  let { names, snap, checked := c, flow := fl } := b
+  let names := names.map ({ · with files := #[] })
+  let snap := { snap with decls := [], st := { snap.st with funcs := #[] }
+                          tail := { snap.tail with prog := { snap.tail.prog with funcs := [] } } }
+  let c := c.map fun c => { c with prog := { c.prog with funcs := [] }, shares := { c.shares with funcs := {} } }
+  let fl := fl.map fun f => { f with module := { f.module with funcs := [], datas := [] } }
+  ({ names, snap, checked := c, flow := fl }, (Array.range slices).map fun k =>
+    { names := cut files k, decls := cut decls k, funcs := cut funcs k, tail := cut tail k, checked := cut checked k
+      flow := cut flow k, datas := cut datas k })
+
+/-- What `split` took apart. -/
+def join (b : Driver.Base) (parts : Array Slice) : Driver.Base :=
+  let all {α : Type} (f : Slice → Array α) : Array α := parts.foldl (fun out s => out ++ f s) #[]
+  let { names, snap, checked := c, flow := fl } := b
+  { names := names.map ({ · with files := all (·.names) })
+    snap := { snap with decls := (all (·.decls)).toList, st := { snap.st with funcs := all (·.funcs) }
+                        tail := { snap.tail with prog := { snap.tail.prog with funcs := (all (·.tail)).toList } } }
+    checked := c.map fun c =>
+      let fs := all (·.checked)
+      { c with prog := { c.prog with funcs := fs.toList }
+               -- (as `Moves.sharesOf` makes it: `Checked.of` holds the names to be distinct)
+               shares := { c.shares with funcs := fs.foldl (fun h f => h.insert f.name f) (Std.HashMap.emptyWithCapacity fs.size) } }
+    flow := fl.map fun f =>
+      { f with module := { f.module with funcs := (all (·.flow)).toList, datas := (all (·.datas)).toList } } }
+
+def read (p : FilePath) : IO (Option Driver.Base) :=
+  return (← Region.readParts? Driver.Base Slice p).map fun (b, parts) => join b parts
+
+def write (p : FilePath) (b : Driver.Base) : IO Unit := do
+  let (root, parts) := split b
+  Region.writeParts p (p.fileName.getD "elab") root parts
 
 end Clever.Build.ElabCache
