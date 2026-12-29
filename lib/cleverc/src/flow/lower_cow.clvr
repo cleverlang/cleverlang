@@ -32,27 +32,21 @@ partial fun mfSameMode(a: MfBorrowMode,b: MfBorrowMode): Bool =
   ((a is MfBorrowMode.Own) && (b is MfBorrowMode.Own)) || ((a is MfBorrowMode.Ref) && (b is MfBorrowMode.Ref)) ||
   ((a is MfBorrowMode.RefMut) && (b is MfBorrowMode.RefMut))
 data MfSelfCopy(val ok: Bool,val news: Buf<MfPos>)
-// Does evaluating `id` write variable `r` or, with `moved`, use it whole (which may take it
-// away)? The kept fields of `r = r.copy(..)` are the ones from before the new values run.
-partial fun MfCore.touchesVar(&this,r: &Bytes,moved: Bool,id: U64): Bool {
+partial fun mfWritten(op: &MfSliceOp,n: U64): U64 {
+  if (op is MfSliceOp.BufSwap) { return mfMin64(n,2) }
+  val one = op is MfSliceOp.Store || op is MfSliceOp.CopyFrom || op is MfSliceOp.Fill || op is MfSliceOp.Vstore ||
+    mfLenOp(op) || op is MfSliceOp.RawAlloc || op is MfSliceOp.RawFree || op is MfSliceOp.RawStore
+  if (one) mfMin64(n,1) else 0u64
+}
+// Does evaluating `id` write variable `r`?
+partial fun MfCore.writesE(&this,r: &Bytes,id: U64): Bool {
   var ids = Buf<U64>()
   this.walkExpr(id,ids)
-  var read = Buf<U64>()
+  this.writesIn(r,ids)
+}
+partial fun MfCore.writesIn(&this,r: &Bytes,ids: &Buf<U64>): Bool {
   for (j in 0u64 until ids.len) {
     val e = this.exprs[ids[j]].share()
-    if (e is MfExpr.Field) { read.push(e.recv) }
-    if (e is MfExpr.VariantField) { read.push(e.e) }
-    if (e is MfExpr.Cases) { read.push(e.scrut) }
-  }
-  for (j in 0u64 until ids.len) {
-    val e = this.exprs[ids[j]].share()
-    if (moved && e is MfExpr.Var) {
-      if (feq(e.name,r)) {
-        var place = false
-        for (k in 0u64 until read.len) { if (read[k] == ids[j]) { place = true; break } }
-        if (!place) { return true }
-      }
-    }
     if (e is MfExpr.Call) {
       for (k in 0u64 until e.args.len) {
         val a = e.args[k]
@@ -60,12 +54,7 @@ partial fun MfCore.touchesVar(&this,r: &Bytes,moved: Bool,id: U64): Bool {
       }
     }
     if (e is MfExpr.SliceOp) {
-      val op = e.op.share()
-      val reads = (op is MfSliceOp.Len) || (op is MfSliceOp.Load) || (op is MfSliceOp.Vload) ||
-        (op is MfSliceOp.Disjoint) || (op is MfSliceOp.BufShare)
-      if (!reads) {
-        for (k in 0u64 until e.places.len) { if (feq(this.root(e.places[k]),r)) { return true } }
-      }
+      for (k in 0u64 until mfWritten(e.op,e.places.len)) { if (feq(this.root(e.places[k]),r)) { return true } }
     }
     if (e is MfExpr.Block) { if (this.assignsVar(r,e.stmts)) { return true } }
   }
@@ -78,12 +67,36 @@ partial fun MfCore.assignsVar(&this,r: &Bytes,ss: &Buf<U64>): Bool {
     if (s is MfStmt.ForRange) { if (this.assignsVar(r,s.body)) { return true } }
     if (s is MfStmt.While) { if (this.assignsVar(r,s.body)) { return true } }
     if (s is MfStmt.ForChunks) {
+      if (this.assignsVar(r,s.body)) { return true }
+      // a write to a `&mut` chunk is a write to its source
       for (k in 0u64 until s.srcs.len) {
         val b = s.srcs[k].share()
-        if (b is MfChunkBind.Mk) { if (feq(this.root(b.src),r)) { return true } }
+        if (b is MfChunkBind.Mk) {
+          if (b.mode is MfBorrowMode.RefMut && feq(this.root(b.src),r)) {
+            var ids = Buf<U64>()
+            this.walkStmts(s.body,ids)
+            if (this.assignsVar(b.name,s.body) || this.writesIn(b.name,ids)) { return true }
+          }
+        }
       }
-      if (this.assignsVar(r,s.body)) { return true }
     }
+  }
+  false
+}
+// Does evaluating `id` move variable `r` of type `ty`? A field or a tag read is no move.
+partial fun MfCore.movesVar(&this,r: &Bytes,ty: U64,id: U64): Bool {
+  var ids = Buf<U64>()
+  this.walkExpr(id,ids)
+  var read = Buf<U64>()
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (e is MfExpr.Field) { read.push(e.recv) }
+    if (e is MfExpr.VariantField) { read.push(e.e) }
+    if (e is MfExpr.Cases) { read.push(e.scrut) }
+  }
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (e is MfExpr.Var && e.mode is MfBorrowMode.Own && e.ty == ty && feq(e.name,r) && !mfHas(read,ids[j])) { return true }
   }
   false
 }
@@ -117,7 +130,7 @@ partial fun MfCore.selfCopy(&this,place: U64,value: U64): MfSelfCopy {
         if (!own) {
           val t = this.types[mfExprTy(a)].share()
           if (mfScalarW(t) == 0 && !(t is MfTy.Unit)) { return MfSelfCopy(false,Buf<MfPos>()) }
-          if (this.touchesVar(p.name,heap,e.fields[j])) { return MfSelfCopy(false,Buf<MfPos>()) }
+          if (this.writesE(p.name,e.fields[j]) || (heap && this.movesVar(p.name,p.ty,e.fields[j]))) { return MfSelfCopy(false,Buf<MfPos>()) }
           news.push(MfPos(e.fields[j],j))
         }
       }
