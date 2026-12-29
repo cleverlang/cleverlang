@@ -820,6 +820,11 @@ partial fun natNativeVec(m: &FModule,f: &FFunc): Bool {
   }
   true
 }
+partial fun natWide(f: &FFunc): Bool {
+  for (k in 0u64 until f.locals.len) { if (f.locals[k].t.w == 128) { return true } }
+  for (k in 0u64 until f.results.len) { if (f.results[k].w == 128) { return true } }
+  false
+}
 partial fun natHasPrim(m: &FModule,id: U64): Bool {
   for (k in 0u64 until m.bodies[id].len) {
     val i = m.bodies[id][k].share()
@@ -830,10 +835,15 @@ partial fun natHasPrim(m: &FModule,id: U64): Bool {
   false
 }
 // simd: for WebAssembly, whose lowering has more vector operations (vec128.clvr)
-partial fun natPrepare(m: &mut FModule,simd: Bool): Bytes {
+partial fun natPrepare(m: &mut FModule,simd: Bool): Bytes = natPrepareAs(m,simd,NatModes(false,false,false,false))
+// What one function makes the whole module do: vectors go to scalar code (expand) in every function
+// (abi), 128-bit integers to pairs (wide), and there is a division function (div). `also` is what
+// functions outside m need (nat_incr.clvr).
+data NatModes(val expand: Bool,val abi: Bool,val wide: Bool,val div: Bool)
+partial fun natPrepareAs(m: &mut FModule,simd: Bool,also: NatModes): Bytes {
   var keep = Buf<Bytes>()
-  var abi = false
-  var expand = false
+  var abi = also.abi
+  var expand = also.expand
   for (j in 0u64 until m.funcs.len) {
     val f = m.funcs[j].share()
     if (!simd && mfHasVec(f)) {
@@ -857,10 +867,12 @@ partial fun natPrepare(m: &mut FModule,simd: Bool): Bytes {
       }
     }
   }
-  for (j in 0u64 until m.funcs.len) {
-    val f = m.funcs[j].share()
-    for (k in 0u64 until f.locals.len) { if (f.locals[k].t.w == 128) { return mfLegalizeCuda(m) } }
-    for (k in 0u64 until f.results.len) { if (f.results[k].w == 128) { return mfLegalizeCuda(m) } }
+  var wide = also.wide
+  for (j in 0u64 until m.funcs.len) { wide = wide || natWide(m.funcs[j]) }
+  if (wide) {
+    val err = mfLegalizeCuda(m)
+    if (err.len == 0 && also.div && mfNames(m).find(natDivName()) == 0) { mfPushDiv(m) }
+    return err
   }
   for (j in 0u64 until m.funcs.len) {
     if (natHasPrim(m,m.funcs[j].body)) {
@@ -899,9 +911,14 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,si
   if (error.len > 0) { return Err(String(error)) }
   val edges = mfEdges(m)
   val graph = mfGraph(edges)
+  natUnit(g,m,edges.names,graph.out,args,files,hasMain,text,Bytes())
+}
+// The prepared module m. recursive: by function. virt, by function if it is not empty: 1 has no body
+// here (nat_incr.clvr) and is only declared.
+partial fun natUnit(g: &mut M,m: &FModule,names: &FlowIndex,recursive: &Bytes,args: &Buf<Bytes>,files: Bool,hasMain: Bool,text: Bytes?,virt: &Bytes): Result<Bytes,String> {
   var out = Bytes()
   val print = text != null
-  var u = NatNames(edges.names.share(),flowIndex(m.datas.len),files,g.fName.len,g.gOff.len,natOps(),print)
+  var u = NatNames(names.share(),flowIndex(m.datas.len),files,g.fName.len,g.gOff.len,natOps(),print)
   var stack = false
   for (j in 0u64 until m.datas.len) {
     u.segments.add(m.datas[j].name)
@@ -909,7 +926,7 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,si
   }
   for (j in 0u64 until m.funcs.len) {
     val f = m.funcs[j].share()
-    if (graph.out[j] != 0) { stack = true }
+    if (recursive[j] != 0) { stack = true }
     var n = f.name.share()
     for (k in 0u64 until n.len) { if (!lletter(n[k]) && !ldigit(n[k])) { n[k] = 95 } }
     val name = if (!hasMain && f.exportName.present) String(f.exportName.text.share()) else "f${j}_${String(n)}"
@@ -921,8 +938,14 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,si
   val main = if (hasMain) g.newFn(b"main",T_I64,Buf<U32>()) else NONE
   if (print) { natGlobalText(out,g) }
   for (j in 0u64 until m.funcs.len) {
-    val s = natFunction(g,m,u,j,graph.out[j] != 0,!hasMain)?
-    if (print) { natText(out,g,s) }
+    if (virt.len != 0 && virt[j] != 0) {
+      val f = m.funcs[j].share()
+      natFacts(g,(u.first+j).truncU32(),f,Buf<U64>.zeros(mfNext(f)),0,false)
+      g.fDefined[u.first+j] = 1
+    } else {
+      val s = natFunction(g,m,u,j,recursive[j] != 0,!hasMain)?
+      if (print) { natText(out,g,s) }
+    }
   }
   if (hasMain) {
     var s = natState(g,main,0)
