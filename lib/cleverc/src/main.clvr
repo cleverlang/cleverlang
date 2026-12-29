@@ -197,7 +197,7 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     if (s != null) { snap = s; have = true }
   }
   val dtopen = t.tick(c)
-  val fast = if (have) snap.refresh(fs,wall) else null
+  val fast = if (have) snap.refresh(fs,wall,note) else null
   val src = fast.share() ?: ticketSource(fs,r)?
   if (previous != null) {
     val hash = ticketHash(fs,opts.root,src)
@@ -240,33 +240,72 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     args = snap.args.share()
     n.keys += t.tick(c)
   }
+
+  val dtinput = n.keys
   val pack = readBinary(fs,"$file.pack")
   var inc = NatIncr(newIncr())
+  val tmp = "${r.out}.tmp${c.now()}"
+  var clone = 0u64
   if (r.pages) {
     val map = readBinary(fs,"$file.pages")
-    val prev = readBinary(fs,r.out)
+    // Read the actual clone. A concurrent rename of OUT cannot change our base.
+    if (map is Ok) { clone = fs.open(ll3(r.out.utf8,b"\x00",tmp.utf8),4) }
+    val prev = readBinary(fs,if (clone != 0) tmp.share() else r.out.share())
     inc.x.dev = DevMap(true,if (prev is Ok) prev.value.share() else Bytes(),if (map is Ok) map.value.share() else Bytes())
   }
-  val image = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)?
+  val dtread = t.tick(c)
+  // Packing a verified snapshot is pure. Run it alongside the back end
+  // and defer publication until the executable has succeeded.
+  var encoded = Bytes()
+  var built: Result<Bytes,String> = Err("")
+  val overlap = have && opts.jobs > 1 && snap.files.len != 0
+  if (overlap) {
+    val snapshot = snap.share()
+    val stamps = snap.encodeStamps()
+    scope {
+      val job = spawn { snapshot.encode(config,stamps) }
+      built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)
+      encoded = job.await()
+    }
+  } else {
+    built = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)
+  }
+  val result = built
+  if (result is Err) {
+    if (clone != 0) { fs.close(clone); fs.remove(tmp.utf8) }
+    return Err(result.error.share())
+  }
+  val image = result!!
   val dt = t.tick(c)
-  natPublishDev(fs,c,r.out,image,inc.x.dev)?
+  natPublishDev(fs,c,r.out,image,inc.x.dev,tmp,clone)?
   val dtwrite = t.tick(c); n.write = dtwrite
-  // a cache that cannot be written only costs the next build time
+  // Ticket.save rejects files too recent to timestamp safely. Avoid a
+  // second source expansion and hash when the index already proves this.
+  for (j in 0u64 until snap.files.len) { if (snap.files[j].time == 0) { n.recent = true } }
   val saved = natPublish(fs,c,"$file.pack",inc.pack,384)
+  val dtpack = c.now()
   if (r.pages) {
     val kept = natPublish(fs,c,"$file.pages",inc.x.dev.next,384)
-    if (r.timing) { err.println("[pages] generation=${inc.x.dev.generation} hashed=${inc.x.dev.hashed} overflow=${inc.x.dev.overflow}".utf8) }
+    if (r.timing) { err.println("[pages] generation=${inc.x.dev.generation} hashed=${inc.x.dev.hashed} overflow=${inc.x.dev.overflow} selective=${inc.x.dev.selective} cloned=${clone != 0}".utf8) }
   }
   if (have && snap.files.len == 0) {
     val stamps = snap.indexFiles(fs,r,wall)
     if (stamps != null) { snap.files = stamps }
   }
-  if (have) { val kept = natPublish(fs,c,"$file.snap",snap.encode(config),384) }
+  if (have && !overlap) { encoded = snap.encode(config,snap.encodeStamps()) }
+  val dtencoded = c.now()
+  if (have) { val kept = natPublish(fs,c,"$file.snap",encoded,384) }
+  val dtend = c.now()
   val dtsave = t.tick(c)
   if (r.timing) {
     t.stats = MfStats(inc.total,inc.hits,inc.folded,inc.x.built)
     t.show(err)
     printMs(err,"snap_open",dtopen)
+    printMs(err,"input_keys",dtinput)
+    printMs(err,"pack_read_clone",dtread)
+    printMs(err,"backend_wall",dt)
+    printMs(err,"pack_open",n.opened)
+    printMs(err,"patch_reloc_sign",inc.x.dev.patchTime)
     err.println("[source] indexed=${snap.files.len} reused=${fast != null}".utf8)
     printMs(err,"slice_split",note.split)
     printMs(err,"slice_old",note.old)
@@ -283,6 +322,8 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     printMs(err,"nat_link",n.link)
     printMs(err,"write",n.write)
     printMs(err,"incr_save",dtsave)
+    printMs(err,"pages_snap_encode",dtencoded-dtpack)
+    printMs(err,"snap_write",dtend-dtencoded)
     err.println("[slice] ${note.why}: funcs=${note.funcs} changed=${note.changed} bytes=${note.bytes} of ${src.len}".utf8)
     err.println("[incr] funcs=${inc.total} hits=${inc.hits} reused=${inc.x.reused} compiled=${inc.x.built} tries=${inc.tries} pack=${inc.pack.len}".utf8)
     err.println("[nat] output=${image.len}".utf8)
@@ -362,7 +403,7 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
     done = Ok(u.src.share())
   }
   val src = done?
-  if (r.ticket != "") {
+  if (r.ticket != "" && !n.recent) {
     val saved = ticket.save(fs,r,src,wall,".tmp${c.now()}")
     if (r.timing) { val dt = t.tick(c); printMs(err,"ticket",dt) }
   }
@@ -447,6 +488,11 @@ partial fun runProgram(r: &MirrorRequest,args: &Args,proc: &mut Proc,out: &mut O
 }
 private suspend fun main(io: Io,proc: Proc): U8 {
   val (out,err,inp,fs,clock,rng,net,args) = io
+  if (args.len() != 0 && (feq(args.bytes(0),b"cache-stats") || feq(args.bytes(0),b"cache-gc"))) {
+    val result = cacheCommand(fs,args,out,feq(args.bytes(0),b"cache-gc"))
+    if (result is Err) { err.println(result.error.utf8); return 1 }
+    return 0
+  }
   val req = mirrorArgs(args)
   if (req is Err) { err.println(req.error.utf8); return 1 }
   val r = req!!
@@ -454,4 +500,93 @@ private suspend fun main(io: Io,proc: Proc): U8 {
   if (done is Err) { err.println(done.error.utf8); return 1 }
   if (r.run.share() == null) { return 0 }
   runProgram(r,args,proc,out,err)
+}
+
+// Only compiler-owned names qualify. In particular, never collect a run
+// executable, an in-progress temporary file or an arbitrary file by suffix.
+partial fun cacheHex(b: &Bytes,at: U64,n: U64): Bool {
+  if (at+n > b.len) { return false }
+  for (j in at until at+n) {
+    val c = b[j]
+    if (!(c >= 48 && c <= 57) && !(c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+partial fun cacheCategory(name: &String): U64 {
+  val b = name.utf8
+  if (name.startsWith("incr-") && cacheHex(b,5,32)) {
+    if (b.len == 42 && name.endsWith(".snap")) { return 0 }
+    if (b.len == 42 && name.endsWith(".pack")) { return 1 }
+    if (b.len == 43 && name.endsWith(".pages")) { return 2 }
+  }
+  if (name.startsWith("rt-") && b.len == 40 && cacheHex(b,3,16) && b[19] == 45 && cacheHex(b,20,16) && name.endsWith(".nco")) { return 3 }
+  if (b.len == 39 && name.startsWith("ticket-") && cacheHex(b,7,32)) { return 4 }
+  if (name.endsWith(".img") && cacheHex(b,0,16) && b[16] == 45) {
+    val parts = name.split("-")
+    if (parts.size() == 3 && parts.at(2).len > 4) {
+      val key = parts.at(2).utf8
+      for (j in 0u64 until key.len-4) { if (key[j] < 48 || key[j] > 57) { return 6 } }
+      return 5
+    }
+  }
+  6
+}
+data CacheEntry(val path: String,val size: U64,val time: U64,val kind: U64)
+// Keep the oldest entry at the root, including for very large caches.
+partial fun cacheSift(entries: &mut Buf<CacheEntry>,root: U64) {
+  var i = root
+  while (2*i+1 < entries.len) {
+    var child = 2*i+1
+    if (child+1 < entries.len && entries[child+1].time < entries[child].time) { child += 1 }
+    if (entries[i].time <= entries[child].time) { break }
+    val a = entries[i].share()
+    val b = entries[child].share()
+    entries[child] = a
+    entries[i] = b
+    i = child
+  }
+}
+partial fun cacheCommand(fs: &mut Fs,args: &Args,out: &mut Out,gc: Bool): Result<Bool,String> {
+  var limit = fsFail
+  if (gc) {
+    if (args.len() != 4 || !feq(args.bytes(2),b"--max-mb")) { return Err("usage: cleverc cache-gc DIR --max-mb N") }
+    val mb = String(args.bytes(3))
+    val n = parseCgu(mb)
+    if (n == 0 && mb != "0") { return Err("invalid cache limit") }
+    limit = n*1048576
+  } else if (args.len() != 2) { return Err("usage: cleverc cache-stats DIR") }
+  val dir = String(args.bytes(1))
+  val names = directoryNames(fs,dir)?
+  var entries = Buf<CacheEntry>()
+  var sizes = Buf<U64>.zeros(6)
+  var total = 0u64
+  for (i in 0u64 until names.len) {
+    val kind = cacheCategory(names[i])
+    if (kind == 6) { continue }
+    val path = joinPath(dir,names[i])
+    val st = fs.stat(path.utf8) ?: continue
+    if (st.kind != fsKindFile) { continue }
+    sizes[kind] += st.size
+    total += st.size
+    if (gc) { entries.push(CacheEntry(path,st.size,st.mtime,kind)) }
+  }
+  val initial = total
+  var root = entries.len/2
+  while (root > 0) { root -= 1; cacheSift(entries,root) }
+  // Cache hits are immutable. Unlink is atomic and readers retain their
+  // open inode. Skip replacements published since the directory scan.
+  while (total > limit && entries.len != 0) {
+    val e = entries[0].share()
+    val last = entries.pop()!!
+    if (entries.len != 0) { entries[0] = last; cacheSift(entries,0) }
+    val now = fs.stat(e.path.utf8) ?: continue
+    if (now.kind != fsKindFile || now.mtime != e.time || now.size != e.size) { continue }
+    if (fs.remove(e.path.utf8) != 0) { return Err("cannot evict ${e.path}") }
+    total -= e.size
+    sizes[e.kind] -= e.size
+  }
+  if (gc) { out.println("evicted=${initial-total}".utf8) }
+  out.println(".snap=${sizes[0]} .pack=${sizes[1]} .pages=${sizes[2]} runtime=${sizes[3]} tickets=${sizes[4]} preludes=${sizes[5]} total=$total".utf8)
+  if (total > limit) { return Err("cache limit not reached, entries changed") }
+  Ok(true)
 }
