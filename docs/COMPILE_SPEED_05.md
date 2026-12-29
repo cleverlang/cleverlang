@@ -85,6 +85,8 @@ The commit is where its numbers come from.
 | `cleverc`'s elaboration of itself (`--no-opt`) | 5,626 ms | 1,063 ms | `aadd1aae` |
 | `cleverc`'s core passes on itself (`--no-opt`) | 2,251 ms | 983 ms | `aadd1aae` |
 | `cleverc`'s peak memory on itself (`--no-opt`) | 2,579 MB | 982 MB | `aadd1aae` |
+| `cleverc exe --dev` of `lib/cleverc`, `--jobs 12` | 6,176 ms | 3,256 ms | `bb02dcba` |
+| `cleverc exe -O2` of `lib/cleverc`, `--jobs 12` | 10,212 ms | 7,515 ms | `bb02dcba` |
 | `cleverc bundle --cgu 8`, printing the IR of `lib/cleverc` | 564.7 ms | 286.4 ms | `b0aaad8f` |
 | `clever-nat`, NatIR to executable, a generated input with repeated functions, `-O2` | 64.3 ms | 27.5 ms | `5b6edf9f` |
 | `clever c --exe` of hello after a one-line edit | 735 ms | 131 ms | `6f686706` |
@@ -102,8 +104,9 @@ What is behind them:
 
 - **One process.** `lib/nat` is linked into `cleverc`, which builds its SSA module straight from Flow; before, NatIR was
   written as text and parsed again.
-- **Functions in parallel.** Optimization and code generation run on up to 12 threads, largest function first, and
-  are joined in source order: `--jobs 1` and `--jobs 8` give the same bytes. The inliner and the front end run on one.
+- **Functions in parallel.** Lowering, optimization, building NatIR and code generation run on several threads, and
+  are joined in source order: `--jobs 1` and `--jobs 12` give the same bytes. Files are parsed in parallel too. Elaboration,
+  most core passes and the inliner run on one.
 - **Whole-build tickets.** A finished build records the identity of every file it read. `clever` checks the record in a C
   constructor, before Lean's runtime starts; `cleverc --cache` checks it before it parses anything.
 - **The runtime once.** `lib/nat`'s runtime and `cleverlibc` are compiled objects shared by all programs.

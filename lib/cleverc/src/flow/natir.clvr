@@ -740,9 +740,10 @@ partial fun natDeclare(g: &mut M,name: &Bytes,f: &FFunc): Result<U32,String> {
   if (more.len > 0) { val l = g.newList(more); g.fMoreResults[id.toU64()] = l }
   Ok(id)
 }
-partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,recursive: Bool,library: Bool): Result<NatState,String> {
+// Function j of m becomes function at of g. stack: the global with the bound of the stack.
+partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack: U64,recursive: Bool,library: Bool): Result<NatState,String> {
   val f = m.funcs[j].share()
-  val id = (u.first+j).truncU32()
+  val id = at.truncU32()
   var s = natState(g,id,mfNext(f))
   var count = 0u64
   for (k in 0u64 until f.locals.len) {
@@ -775,7 +776,7 @@ partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,recursive: Boo
     s.put(g,d,v)
   }
   if (recursive) {
-    val p = s.global(g,u.globals+m.datas.len)
+    val p = s.global(g,stack)
     val base = s.load(g,T_I64,0,p)
     s.plain.push(base)
     val sp = s.slot(g,8,8)
@@ -1059,6 +1060,58 @@ partial fun emitNatUnit(input: &FModule,args: &Buf<Bytes>,files: Bool,simd: Bool
   var m = input.share()
   natModule(g,m,args,files,simd,Some(out))
 }
+// The data segments become the first globals and the functions of m are declared. Whether a
+// function is recursive: then a global with the bound of the stack follows (natArgs).
+partial fun natDeclareAll(g: &mut M,u: &mut NatNames,m: &FModule,datas: &Buf<FData>,rec: &Bytes,hasMain: Bool): Result<Bool,String> {
+  var stack = false
+  for (j in 0u64 until datas.len) {
+    u.segments.add(datas[j].name)
+    natGlobal(g,datas[j].bytes,datas[j].align,false)?
+  }
+  for (j in 0u64 until m.funcs.len) {
+    val f = m.funcs[j].share()
+    if (rec[j] != 0) { stack = true }
+    var n = f.name.share()
+    for (k in 0u64 until n.len) { if (!lletter(n[k]) && !ldigit(n[k])) { n[k] = 95 } }
+    val name = if (!hasMain && f.exportName.present) String(f.exportName.text.share()) else "f${j}_${String(n)}"
+    natDeclare(g,name.utf8,f)?
+  }
+  Ok(stack)
+}
+// the first global of main's arguments
+partial fun natArgs(g: &mut M,datas: U64,stack: Bool,args: &Buf<Bytes>,u: &NatNames): Result<U64,String> {
+  if (stack) { natGlobal(g,Bytes.zeros(8),16,true)? }
+  for (j in 0u64 until args.len) { natGlobal(g,args[j],16,true)? }
+  Ok(u.globals+datas+(if (stack) 1u64 else 0u64))
+}
+// the process entry: the stack bound (global `stack`, or NONE), the heap, clever_main, the status
+partial fun natMain(g: &mut M,u: &NatNames,m: &FModule,main: U32,stack: U64,next: U64,args: U64,files: Bool): Result<NatState,String> {
+  var s = natState(g,main,0)
+  g.fFlags[main.toU64()] = FF_MAYALIAS
+  if (stack != NONE.toU64()) {
+    val sp = s.slot(g,8,8)
+    val p = s.global(g,stack)
+    val base = if (files) s.rt(g,u,b"__rt_stack_floor",T_I64,sp,NONE) else sp
+    val i = s.inst(g,O_STORE,T_VOID,base,p,NONE,0,0)
+    s.plain.push(i)
+  }
+  val heap = s.num(g,m.limits.heap)
+  val init = s.rt(g,u,b"__rt_flow_init",T_VOID,heap,NONE)
+  var vs = Buf<U32>()
+  for (j in 0u64 until args) { vs.push(s.global(g,next+j)) }
+  val id = u.names.find(b"clever_main")-1
+  val f = (u.first+id).truncU32()
+  val t = g.fRet[f.toU64()]
+  val x = s.invoke(g,u,f,t,vs)
+  var status = NONE
+  if (s.error == "") { status = if (t == T_VOID) s.num(g,0) else s.cast(g,O_ZEXT,t,T_I64,x) }
+  if (files && s.error == "") { status = s.rt(g,u,b"__rt_fs_status",T_I64,status,NONE) }
+  var rs = Buf<U32>()
+  rs.push(status)
+  s.ret(g,rs,false)
+  if (!s.finish(g,u)) { return Err("NatIR in main: ${s.error}") }
+  Ok(s)
+}
 // Add the program to g, which has the runtime's functions (declared or defined). With `text`,
 // g is only scratch space, and the result is the module as text. m is prepared in place: when the
 // caller holds the only reference, its table of bodies is not copied.
@@ -1083,54 +1136,17 @@ partial fun natModule(g: &mut M,m: &mut FModule,args: &Buf<Bytes>,files: Bool,si
   var out = Bytes()
   val print = text != null
   var u = NatNames(edges.names.share(),flowIndex(m.datas.len),files,g.fName.len,g.gOff.len,natOps(),print)
-  var stack = false
-  for (j in 0u64 until m.datas.len) {
-    u.segments.add(m.datas[j].name)
-    natGlobal(g,m.datas[j].bytes,m.datas[j].align,false)?
-  }
-  for (j in 0u64 until m.funcs.len) {
-    val f = m.funcs[j].share()
-    if (graph.out[j] != 0) { stack = true }
-    var n = f.name.share()
-    for (k in 0u64 until n.len) { if (!lletter(n[k]) && !ldigit(n[k])) { n[k] = 95 } }
-    val name = if (!hasMain && f.exportName.present) String(f.exportName.text.share()) else "f${j}_${String(n)}"
-    natDeclare(g,name.utf8,f)?
-  }
-  var next = u.globals+m.datas.len
-  if (stack) { natGlobal(g,Bytes.zeros(8),16,true)?; next += 1 }
-  for (j in 0u64 until args.len) { natGlobal(g,args[j],16,true)? }
+  val stack = natDeclareAll(g,u,m,m.datas,graph.out,hasMain)?
+  val next = natArgs(g,m.datas.len,stack,args,u)?
   val main = if (hasMain) g.newFn(b"main",T_I64,Buf<U32>()) else NONE
   // three for each Flow instruction is more than usual; memory that is not used costs nothing
   if (print) { natGlobalText(out,g) } else { g.reserveInsts(3*count) }
   for (j in 0u64 until m.funcs.len) {
-    val s = natFunction(g,m,u,j,graph.out[j] != 0,!hasMain)?
+    val s = natFunction(g,m,u,j,u.first+j,u.globals+m.datas.len,graph.out[j] != 0,!hasMain)?
     if (print) { natText(out,g,s) }
   }
   if (hasMain) {
-    var s = natState(g,main,0)
-    g.fFlags[main.toU64()] = FF_MAYALIAS
-    if (stack) {
-      val sp = s.slot(g,8,8)
-      val p = s.global(g,u.globals+m.datas.len)
-      val base = if (files) s.rt(g,u,b"__rt_stack_floor",T_I64,sp,NONE) else sp
-      val i = s.inst(g,O_STORE,T_VOID,base,p,NONE,0,0)
-      s.plain.push(i)
-    }
-    val heap = s.num(g,m.limits.heap)
-    val init = s.rt(g,u,b"__rt_flow_init",T_VOID,heap,NONE)
-    var vs = Buf<U32>()
-    for (j in 0u64 until args.len) { vs.push(s.global(g,next+j)) }
-    val id = u.names.find(b"clever_main")-1
-    val f = (u.first+id).truncU32()
-    val t = g.fRet[f.toU64()]
-    val x = s.invoke(g,u,f,t,vs)
-    var status = NONE
-    if (s.error == "") { status = if (t == T_VOID) s.num(g,0) else s.cast(g,O_ZEXT,t,T_I64,x) }
-    if (files && s.error == "") { status = s.rt(g,u,b"__rt_fs_status",T_I64,status,NONE) }
-    var rs = Buf<U32>()
-    rs.push(status)
-    s.ret(g,rs,false)
-    if (!s.finish(g,u)) { return Err("NatIR in main: ${s.error}") }
+    val s = natMain(g,u,m,main,if (stack) u.globals+m.datas.len else NONE.toU64(),next,args.len,files)?
     if (print) { natText(out,g,s); out.pop() }
   }
   Ok(out)

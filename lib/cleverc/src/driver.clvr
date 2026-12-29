@@ -33,9 +33,10 @@ partial fun PhaseTimes.show(&this,err: &mut Out) {
   printMs(err,"emit",this.emit)
   err.println("[flow] funcs=${this.stats.total} hits=${this.stats.hits} folded=${this.stats.folded} stored=${this.stats.stored}".utf8)
 }
+// nat: and its passes on Flow run there too, unless the no-abort report needs their result.
 // direct: the module goes to lib/nat in this process, which has its own optimizer.
 // quick (-O1): it goes there as lowered, without the Flow passes and without the facts for them.
-data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false,val quick: Bool = false)
+data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false,val nat: Bool = false,val quick: Bool = false)
 partial fun MirrorOptions.store(&this,c: &mut Clock): PreludeStore {
   val dir = if (this.cache == "") "${this.root}lib/cleverc/out" else this.cache.share()
   PreludeStore(dir,".tmp${c.now()}")
@@ -97,10 +98,16 @@ suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: 
   val semantic = opts.direct && opts.dev
   env.opts.assumes = opts.optimize && !opts.quick
   env.opts.unroll = opts.optimize && !opts.dev && options.on(b"expand") && !semantic
-  val err = mfLowerProgramWith(env,triple,m,notes)
+  val later = opts.nat && !opts.requireNoAbort
+  env.opts.raw = later && (semantic || !opts.optimize)
+  val err = mfLowerJobs(env,triple,m,notes,opts.jobs)
   if (err.len != 0) { return Err(String(err)) }
   val gpu = wireGpu(env,m,notes)
   if (gpu.len != 0) { return Err(String(gpu)) }
+  if (env.opts.raw) {
+    val dtlower = t.tick(c); t.lower += dtlower
+    return Ok(m)
+  }
   if (opts.direct && !opts.requireNoAbort) { m = natEntryUnit(m) }
   val dtlower = t.tick(c); t.lower += dtlower
   if (opts.optimize && !opts.quick) {
@@ -111,6 +118,7 @@ suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: 
     if (msg.len != 0) { return Err(String(msg)) }
     val dtopt = t.tick(c); t.opt += dtopt-t.sched
   }
+  if (later) { return Ok(m) }
   val legal = mfLegalizeC(m)
   if (legal.len != 0) { return Err(String(legal)) }
   mfTailRec(m,true)

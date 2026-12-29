@@ -8,20 +8,32 @@ package cleverc
 // attributes. -O1 skips even this (MirrorOptions.quick), and -O3 runs the whole Flow pipeline
 // (mfCachedOptimize) instead.
 // Functions are independent here: a cached result depends on its own body and sites only.
-partial fun natFlowKey(m: &FModule,f: &FFunc,sites: &Buf<U64>): U64 {
-  var g = f.share()
-  g.name = Bytes()
-  g.exportName = FOptStr(false,Bytes())
+// code: the module that holds the body of f
+partial fun natFlowKey(m: &FModule,code: &FModule,f: &FFunc): U64 {
   var b = b"nat-flow-v1"
   putBlob(b,m.triple)
   putLimits(b,m.limits)
-  putFunc(b,m,g)
-  putIds(b,g.secretParams)
-  for (k in 0u64 until sites.len) {
-    putNat(b,sites[k])
-    if (sites[k] < m.sites.len) { putSite(b,m.sites[sites[k]]) }
-  }
+  putFuncAs(b,code,f,Bytes(),FOptStr(false,Bytes()))
+  putIds(b,f.secretParams)
+  natKeySites(b,m,code,f.body)
   mfBytesHash(b)
+}
+partial fun natKeySites(b: &mut Buf<U8>,m: &FModule,code: &FModule,id: U64) {
+  for (k in 0u64 until code.bodies[id].len) { natKeySite(b,m,code,code.bodies[id][k]) }
+}
+// the sites of the traps, in the order of MfSummary.scan
+partial fun natKeySite(b: &mut Buf<U8>,m: &FModule,code: &FModule,i: &FI) {
+  when (i) {
+    is FI.Trap -> { putNat(b,i.site); if (i.site < m.sites.len) { putSite(b,m.sites[i.site]) } }
+    is FI.Block -> natKeySites(b,m,code,i.body)
+    is FI.Loop -> natKeySites(b,m,code,i.body)
+    is FI.Ite -> { natKeySites(b,m,code,i.yes); natKeySites(b,m,code,i.no) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { natKeySites(b,m,code,i.arms[k].body) }
+      natKeySites(b,m,code,i.fallback)
+    }
+    else -> {}
+  }
 }
 // Whether a body has a trap, and its instructions.
 data NatWeigh(val trap: Bool,val count: U64)
@@ -138,10 +150,7 @@ suspend fun natFlowOptimize(fs: &mut Fs,m: &mut FModule,dir: &String,jobs: U64,c
     if (s.trap) {
       state[j] = 1
       if (dir != "") {
-        val f = m.funcs[j].share()
-        var t = MfSummary(0,0,Buf<U64>(),Buf<U64>())
-        t.scan(m.bodies,f.body,names)
-        keys[j] = natFlowKey(m,f,t.sites)
+        keys[j] = natFlowKey(m,m,m.funcs[j])
         paths[j] = "$dir/n-${keys[j]}.bin"
         val piece = mfLoadPiece(fs,paths[j],keys[j])
         if (piece != null) {
