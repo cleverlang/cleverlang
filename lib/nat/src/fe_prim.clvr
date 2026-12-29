@@ -156,7 +156,19 @@ partial fun Fe.intrinsicArgs(&mut this, lx: &Lx, m: &mut M, vals: &mut Buf<U32>,
   if (his.len > 0u64) { this.setHi(his[0]) }
 }
 
+// __fn(f): the address of runtime function f
+partial fun Fe.fnAddress(&mut this, lx: &Lx, m: &mut M): U32 {
+  this.expect(lx, K_LP, b"`(`")
+  val f = m.findFn(lx.symText(lx.sym[this.regs[P_POS]]))
+  this.bump()
+  this.expect(lx, K_RP, b"`)`")
+  if (f == NONE) { this.err(lx, b"__fn: unknown function"); return NONE }
+  this.setTy(ST_U64)
+  m.emit(this.blk(), O_FADDR, T_I64, NONE, NONE, f.toU64())
+}
+
 partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U32): U32 {
+  if (this.regs[P_RT] != 0u64 && bytesEq(name, b"__fn")) { return this.fnAddress(lx, m) }
   var vals = Buf<U32>()
   var tys = Buf<U32>()
   this.intrinsicArgs(lx, m, vals, tys, expect)
@@ -321,6 +333,54 @@ partial fun Fe.intrinsic(&mut this, lx: &Lx, m: &mut M, name: &Bytes, expect: U3
       this.setTy(ST_U64)
       return i
     }
+    // Sequentially consistent operations on the 8-byte word at vals[0]. The optimizer moves no
+    // memory access across one. __atcas(p, expected, new): the old value.
+    if (bytesEq(name, b"__atld")) {
+      this.setTy(ST_U64)
+      return m.emit(this.blk(), O_ATLD, T_I64, vals[0], NONE, 0u64)
+    }
+    if (bytesEq(name, b"__atst")) {
+      val s = m.emit(this.blk(), O_ATST, T_VOID, vals[0], vals[1], 0u64)
+      this.setTy(ST_UNIT)
+      return NONE
+    }
+    if (bytesEq(name, b"__atadd") || bytesEq(name, b"__atxchg")) {
+      this.setTy(ST_U64)
+      return m.emit(this.blk(), if (bytesEq(name, b"__atadd")) O_ATADD else O_ATXCHG, T_I64, vals[0], vals[1], 0u64)
+    }
+    if (bytesEq(name, b"__atcas")) {
+      this.setTy(ST_U64)
+      return m.emit3(this.blk(), O_ATCAS, T_I64, vals[0], vals[1], vals[2], 0u64)
+    }
+    // an address in this function's own frame: tells threads apart by their stacks
+    if (bytesEq(name, b"__sp")) { this.setTy(ST_U64); return this.slot(m, 8u64, 8u64) }
+    // the address of the runtime function named by a literal, and a call through an address
+    if (bytesEq(name, b"__callp") || bytesEq(name, b"__import")) {
+      var as = Buf<U32>()
+      for (k in 1u64 until n) { as.push(vals[k]) }
+      var tgt = vals[0]
+      if (bytesEq(name, b"__import")) {
+        // __import(k, ..): dyld bound entry k of the import table (macho_import.clvr) before main
+        val got = m.emit(this.blk(), O_GADDR, T_I64, NONE, NONE, 0xFFFF0000u64 + RT_IMPORT0 + m.iImm[vals[0].toU64()])
+        tgt = this.load(m, T_I64, got, 0u64)
+      }
+      val l = m.newList(as)
+      val i = m.mkInst(O_CALLI, T_I64, tgt, NONE, NONE, 0u64, l)
+      m.append(this.blk(), i)
+      this.setTy(ST_U64)
+      return i
+    }
+    if (bytesEq(name, b"__clone")) {
+      // __clone(nr, args..): the child pops {function, argument} from its new stack and calls
+      // it at once (emit_*.clvr), so it never runs with the caller's frame
+      var as = Buf<U32>()
+      for (k in 1u64 until n) { as.push(vals[k]) }
+      val l = m.newList(as)
+      val i = m.mkInst(O_SYSCALL, T_I64, NONE, NONE, NONE, SYS_CLONE_FLAG + m.iImm[vals[0].toU64()], l)
+      m.append(this.blk(), i)
+      this.setTy(ST_U64)
+      return i
+    }
     if (bytesEq(name, b"__arg")) {
       // __arg(text, f, k): the argument k of function f from its text
       val at = this.parSt[this.fnPar0[m.iImm[vals[1].toU64()]].toU64() + m.iImm[vals[2].toU64()]]
@@ -361,7 +421,9 @@ partial fun isIntrinsicName(n: &Bytes): Bool =
   bytesEq(n, b"select") || bytesEq(n, b"min") || bytesEq(n, b"max") || bytesEq(n, b"addCarry") ||
   bytesEq(n, b"subBorrow") || bytesEq(n, b"uabs") || bytesEq(n, b"mulWide") || bytesEq(n, b"__peek8") || bytesEq(n, b"__peek64") ||
   bytesEq(n, b"__poke8") || bytesEq(n, b"__poke64") || bytesEq(n, b"__syscall") || bytesEq(n, b"__global") ||
-  bytesEq(n, b"__peek16") || bytesEq(n, b"__peek32") || bytesEq(n, b"__poke16") || bytesEq(n, b"__poke32") || bytesEq(n, b"__mrs") || bytesEq(n, b"__show") || bytesEq(n, b"__arg")
+  bytesEq(n, b"__peek16") || bytesEq(n, b"__peek32") || bytesEq(n, b"__poke16") || bytesEq(n, b"__poke32") || bytesEq(n, b"__mrs") || bytesEq(n, b"__show") || bytesEq(n, b"__arg") ||
+  bytesEq(n, b"__atld") || bytesEq(n, b"__atst") || bytesEq(n, b"__atadd") || bytesEq(n, b"__atxchg") || bytesEq(n, b"__atcas") ||
+  bytesEq(n, b"__sp") || bytesEq(n, b"__fn") || bytesEq(n, b"__callp") || bytesEq(n, b"__import") || bytesEq(n, b"__clone")
 
 // scalar type named by an identifier (for `U64.MAX`, `F64.fromBits`)
 partial fun scalarByName(n: &Bytes): U32 {

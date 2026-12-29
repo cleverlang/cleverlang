@@ -182,11 +182,13 @@ def lane(level, target):
     now = dict(FILES)
     lines, bad = [], 0
     outputs = {}
+    last = None
     def write():
         for f, t in now.items():
             if not (src / f).exists() or (src / f).read_text() != t: (src / f).write_text(t)
     def step(why, least, cache=d / "c", sliced=None):
-        nonlocal bad
+        nonlocal bad, last
+        same, last = last == now, dict(now)
         try:
             write()
             text = exe(d / "a", src, flags, cache)
@@ -198,6 +200,10 @@ def lane(level, target):
                 lines.append(f"ok  {name}: {why}: identical clean image")
                 return
             s = stats(text)
+            if s is None and same:
+                # nothing changed and the files are older than ticketTick: the ticket has the image
+                lines.append(f"ok  {name}: {why}: the same sources, a ticket")
+                return
             if s is None: raise AssertionError("no [incr] line")
             m = re.search(r"\[slice\] (.*): funcs=", text)
             if sliced is not None and (m[1] == "used") != sliced: raise AssertionError(f"slice: {m[1]}")

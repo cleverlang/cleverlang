@@ -1,9 +1,8 @@
 // Net handles are fd+1. Keep them separate from files and validate the kind
 // before every syscall. 1 stream, 2 listener, 3 poller, 4 datagram.
-fun __net_op(net: U64) { __poke64(net+8,__peek64(net+8) +% 1) }
+fun __net_op(net: U64) { __rt_bump(net+8,1) }
 fun __net_slot(h: U64): U64 {
-  if (__peek64(__global(310)) == 0) { __poke64(__global(310),__rt_calloc(65536)) }
-  __peek64(__global(310))+h
+  __rt_table(__global(310),65536)+h
 }
 fun __net_kind(h: U64): U64 = if (h == 0 || h >= 65536) 0u64 else __peek8(__net_slot(h)).toU64()
 fun __net_ok(r: U64): U64 = if (r == 0) 0u64 else FS_FAIL
@@ -38,7 +37,18 @@ fun __net_drop(h: U64,udp: Bool): U64 {
   val k = __net_kind(h)
   if (k == 0 || (udp && k != 4)) { return FS_FAIL }
   __poke8(__net_slot(h),0u8)
+  __sched_closed(h-1)
   __net_ok(__rt_close(h-1))
+}
+// A call on descriptor fd that blocks would hold up its thread and every task that waits for one.
+// While threads run, wait for `events` first, giving up the thread's place in the team, unless the
+// socket does not block at all. False: the run is over.
+fun __net_await(fd: U64,events: U64): Bool {
+  if (__peek64(__rt_self()+T_RUN) == 0) { return true }
+  if (__rt_poll1(fd,events,0) != 0) { return true }
+  val bit = if (TARGET_OS == 0) 4u64 else 2048u64
+  if ((__syscall(SYS_FCNTL,fd,3,0) & bit) != 0) { return true }
+  __team_poll1(fd,events,0xffffffffu64) != 0
 }
 fun __rt_net_close(net: U64,h: U64): U64 { __net_op(net); __net_drop(h,false) }
 fun __rt_net_udp_close(net: U64,h: U64): U64 { __net_op(net); __net_drop(h,true) }
@@ -206,7 +216,7 @@ fun __net_addr(sa: U64,p: U64,n: U64,port: U64,dial: Bool,ms: U64): U64 {
   len
 }
 fun __net_check(fd: U64,ms: U64): U64 {
-  val ready = __rt_poll1(fd,4,ms)
+  val ready = __team_poll1(fd,4,ms)
   if (ready == 0) { return FS_FAIL-1 }
   if (__rt_is_err(ready)) { return FS_FAIL }
   val p = __rt_calloc(16)
@@ -278,6 +288,7 @@ fun __rt_net_udp_port(net: U64,h: U64): U64 {
 fun __net_accept(net: U64,h: U64,nb: Bool): U64 {
   __net_op(net)
   if (__net_kind(h) != 2 || (nb && __net_nb(h-1,true) != 0)) { return 0 }
+  if (!__net_await(h-1,1)) { return 0 }
   val fd = __rt_accept(h-1)
   if (__rt_is_err(fd)) { return if (nb && fd == 0u64 -% FS_EAGAIN) FS_FAIL-1 else 0u64 }
   val bit = if (TARGET_OS == 0) 4u64 else 2048u64
@@ -312,6 +323,7 @@ fun __rt_net_send(net: U64,h: U64,p: U64,n: U64): U64 {
   __net_op(net)
   if (__net_kind(h) != 1) { return FS_FAIL }
   val flags = if (TARGET_OS == 0) 0u64 else 16384u64
+  if (!__net_await(h-1,4)) { return FS_FAIL }
   var r = __syscall(SYS_SENDTO,h-1,p,n,flags,0,0)
   while (r == RT_EINTR) { r = __syscall(SYS_SENDTO,h-1,p,n,flags,0,0) }
   __net_result(r)
@@ -362,11 +374,11 @@ fun __rt_net_send_file(net: U64,h: U64,file: U64,off: U64,n: U64): U64 {
 }
 fun __rt_net_recv(net: U64,h: U64,p: U64,n: U64): U64 {
   __net_op(net)
-  if (__net_kind(h) != 1) FS_FAIL else __net_result(__rt_recv(h-1,p,n))
+  if (__net_kind(h) != 1 || !__net_await(h-1,1)) FS_FAIL else __net_result(__rt_recv(h-1,p,n))
 }
 fun __rt_net_recv_timeout(net: U64,h: U64,p: U64,n: U64,ms: U64): U64 {
   if (__net_kind(h) != 1) { __net_op(net); return FS_FAIL }
-  val ready = __rt_poll1(h-1,1,ms)
+  val ready = __team_poll1(h-1,1,ms)
   if (ready == 0 || __rt_is_err(ready)) { __net_op(net); return if (ready == 0) FS_FAIL-1 else FS_FAIL }
   __rt_net_recv(net,h,p,n)
 }
@@ -439,15 +451,14 @@ fun __rt_net_watch_batch(net: U64,p: U64,src: U64,n: U64): U64 {
 // Block INT and TERM and observe pending signals without an async handler.
 fun __rt_net_trap_signals(net: U64): U64 {
   __net_op(net)
-  val mask = __global(311)
-  __poke64(mask,0x4002)
-  val r = if (TARGET_OS == 0) __syscall(48,1,mask,0) else if (TARGET_OS == 1) __syscall(14,0,mask,0,8) else __syscall(135,0,mask,0,8)
-  if (__rt_is_err(r)) { __poke64(mask,0); return FS_FAIL }
+  if (__rt_is_err(__team_mask_main())) { return FS_FAIL }
+  __atst(__global(311),0x4002)
   0
 }
 fun __net_stop(): Bool {
   if (__peek64(__global(311)) == 0) { return false }
-  val set = __global(312)
+  var room = [0u8; 8]
+  val set = room + 0
   val r = if (TARGET_OS == 0) __syscall(52,set) else if (TARGET_OS == 1) __syscall(127,set,8) else __syscall(136,set,8)
   !__rt_is_err(r) && (__peek64(set) & 0x4002) != 0
 }
@@ -470,8 +481,14 @@ fun __rt_net_wait(net: U64,p: U64,dst: U64,n: U64,ms: U64): U64 {
   var left = ms
   var got = 0u64
   while (!__net_stop()) {
-    val slice = if (__peek64(__global(311)) != 0 && left > 50) 50u64 else left
-    got = __net_events(p-1,ev,cap,slice)
+    val slice = if ((__peek64(__global(311)) != 0 || __rt_threaded()) && left > 50) 50u64 else left
+    got = __net_events(p-1,ev,cap,0)
+    if (got == 0 && slice != 0) {
+      val on = __team_block()
+      got = __net_events(p-1,ev,cap,slice)
+      __team_unblock(on)
+      if (on) { if (__atld(__team()+TM_STOP) != 0) { break } }
+    }
     if (got == RT_EINTR) { got = 0 }
     if (got != 0 || slice == left) { break }
     if (left != FS_FAIL) { left = left-slice }
@@ -529,7 +546,7 @@ fun __rt_net_udp_recv_from(net: U64,h: U64,p: U64,n: U64,peer: U64,cap: U64): U6
   if (__net_kind(h) != 4) { return FS_FAIL }
   val sa = __rt_calloc(40)
   __poke64(sa+32,32)
-  val r = __net_result(__syscall(SYS_RECVFROM,h-1,p,n,0,sa,sa+32))
+  val r = if (__net_await(h-1,1)) __net_result(__syscall(SYS_RECVFROM,h-1,p,n,0,sa,sa+32)) else FS_FAIL
   if (r <= n) { __rt_zero(peer,cap); __net_peerText(sa,peer,cap) }
   __rt_free(sa,40)
   r
@@ -803,7 +820,7 @@ fun __net_resolve(dst: U64,host: U64,n: U64,ms: U64): U64 {
           if (size == 0) { break }
           if (k == 1) { __net_be16(q,size-4,28) }
           if (__rt_send(fd,q,size) != size) { break }
-          val ready = __rt_poll1(fd,1,if (ms < 2000) ms else 2000u64)
+          val ready = __team_poll1(fd,1,if (ms < 2000) ms else 2000u64)
           if (ready == 0 || __rt_is_err(ready)) { break }
           val got = __rt_recv(fd,q+800,4096)
           if (got <= 4096) { ip = __net_dnsAnswer(dst,q,size,q+800,got) }

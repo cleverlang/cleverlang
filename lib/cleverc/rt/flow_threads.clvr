@@ -1,0 +1,829 @@
+// Threads of programs that `cleverc exe` links in process: the team, `par for`, and the
+// scheduler of suspend functions. The rules are those of lib/std/src/sys/cleverlibc/threads.clvr.
+// This text comes after natrt.clvr, whose section "threads" has the locks, the state of a thread
+// and the allocator, and before flow_fs.clvr.
+//
+// One lock (word 0 of the team) protects everything here except the claims of a range. Threads
+// start when there is first work for them, up to CLEVER_THREADS or the number of CPUs, at most 64,
+// and stay. One with nothing to do looks for new work a moment longer, then sleeps on TM_SEQ.
+// The program is `threaded` only while another thread may run program code. Then the allocator and
+// the reference counts are the ones for several threads. The main thread turns this on, under the
+// lock, when it announces work (__team_release), and off again when it finds itself alone: at the
+// end of a range or a run, and before a step of a task with nothing else to do (__team_alone).
+// Other threads take no work while it is off, so nobody can become busy behind its back.
+//
+// A thread that blocks in the kernel inside a task (`__team_block`) gives up its place to another.
+const TM_SEQ: U64 = 128u64          // changes with every announcement of work; idle threads sleep on it
+const TM_JOBS: U64 = 256u64         // ranges with chunks to claim, linked through JB_NEXT
+const TM_SIZE: U64 = 264u64         // threads started, with the main one
+const TM_LIMIT: U64 = 272u64        // how many may run at once
+const TM_SLEEPERS: U64 = 280u64     // threads asleep on TM_SEQ
+const TM_PENDING: U64 = 288u64      // of those, already woken
+const TM_SPINNERS: U64 = 296u64     // idle but still looking
+const TM_BUSY: U64 = 304u64         // threads other than the caller of the run that run its tasks
+const TM_WANT: U64 = 312u64         // work added since the last announcement
+const TM_BLOCKED: U64 = 320u64      // threads that wait in the kernel inside a task
+const TM_CTX: U64 = 328u64          // Flow's scheduler record while a run is on, else 0
+const TM_DISPATCH: U64 = 336u64     // clv$dispatch
+const TM_STOP: U64 = 344u64         // the first task is done
+const TM_KNOWN: U64 = 352u64        // tasks seen in Flow's table
+const TM_ACTIVE: U64 = 360u64       // tasks queued or running
+const TM_POLLING: U64 = 368u64      // a thread waits for descriptors and timers
+const TM_POKE: U64 = 376u64         // it must look again
+const TM_UNTIL: U64 = 384u64        // the deadline it waits for
+const TM_RUN: U64 = 392u64          // the number of the run
+const TM_PIPE: U64 = 400u64         // read and write end + 1 of the pipe that wakes it
+const TM_QUEUE: U64 = 416u64        // {base, bytes}; the ring of runnable ids
+const TM_HEAD: U64 = 432u64
+const TM_TAIL: U64 = 440u64
+const TM_SCOPES: U64 = 448u64       // {base, bytes}: live children of each scope
+const TM_NODES: U64 = 464u64        // {base, bytes}: {key, next, i/o entry + 1, unused} of each task
+const TM_IO: U64 = 480u64           // {base, bytes}: {key, id, deadline, stamp} of each i/o wait
+const TM_IOS: U64 = 496u64
+const TM_TIMERS: U64 = 504u64       // {base, bytes}: a heap of {deadline, id}
+const TM_TIMERN: U64 = 520u64
+const TM_POLLS: U64 = 528u64        // {base, bytes}: poll entries, then the stamps they are for
+const TM_STAMP: U64 = 544u64
+const TM_DIRTY: U64 = 552u64        // the buckets have been used
+const TM_MASK: U64 = 560u64         // 1: the main thread shall block INT and TERM; 2: it has
+const TM_SINCE: U64 = 568u64        // when the program became threaded
+const TM_ALL: U64 = 576u64          // the next announcement is for every thread: only one of them can act on it
+const TM_GATE: U64 = 640u64         // the caller of a run waits here for TM_BUSY == 0
+const TM_BUCKETS: U64 = 4096u64     // 4096 of {generation, first waiter + 1, last waiter + 1}
+const TM_BYTES: U64 = 114688u64
+const TEAM_SLOTS: U64 = 128u64
+const TEAM_MOST: U64 = 64u64
+const T_MODE: U64 = 904u64          // words 113 .. 116 of a thread's state
+const T_KEY: U64 = 912u64
+const T_GEN: U64 = 920u64
+const T_DEADLINE: U64 = 928u64
+const T_TICKS: U64 = 944u64
+const T_RUN: U64 = 952u64           // the run whose task this thread runs, + 1
+const JB_NEXT: U64 = 48u64          // a range: {fn, ctx, n, step, helpers, closed, next}
+const JB_CLAIM: U64 = 128u64
+const JB_DONE: U64 = 256u64
+const TEAM_NONE: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+fun __team(): U64 = __peek64(__global(130))
+fun __team_add(p: U64, n: U64): U64 {
+  val x = __peek64(p) +% n
+  __poke64(p, x)
+  x
+}
+fun __team_protect(p: U64, n: U64): Bool {
+  val r = if (TARGET_OS == 0) __syscall(74, p, n, 3) else if (TARGET_OS == 1) __syscall(10, p, n, 3) else __syscall(226, p, n, 3)
+  r == 0
+}
+// The number of processors this program may use (Darwin HW_AVAILCPU, Linux sched_getaffinity).
+fun __team_cpus(): U64 {
+  val buf = __rt_calloc(512)
+  var count = 0u64
+  if (TARGET_OS == 0) {
+    __poke32(buf,6)
+    __poke32(buf+4,25)
+    __poke64(buf+8,4)
+    if (__syscall(202,buf,2,buf+16,buf+8,0,0) == 0) { count = __peek32(buf+16) }
+  } else {
+    val n = if (TARGET_OS == 1) __syscall(204,0,512,buf) else __syscall(123,0,512,buf)
+    if (n <= 512) {
+      for (i in 0u64 until n) {
+        val b = __peek8(buf+i).toU64()
+        for (j in 0u64 until 8u64) { count = count+((b >> j) & 1) }
+      }
+    }
+  }
+  __rt_free(buf,512)
+  if (count == 0) 1u64 else count
+}
+fun __rt_io_cpus(): U64 = __team_cpus()
+// CLEVER_THREADS: any positive decimal number
+fun __team_setting(): U64 {
+  val p = __rt_getenv(__peek64(b"CLEVER_THREADS"), 14)
+  if (p == 0) { return 0 }
+  var v = 0u64
+  var i = 0u64
+  while (__peek8(p + i) >= 48u8 && __peek8(p + i) <= 57u8) {
+    v = v *% 10 +% __peek8(p + i).toU64() -% 48
+    if (v > TEAM_MOST) { v = TEAM_MOST }
+    i = i + 1
+  }
+  if (i == 0 || __peek8(p + i) != 0u8) 0u64 else v
+}
+// The team, made by the main thread before there are others. The stacks are only reserved.
+fun __team_open(): U64 {
+  if (__team() != 0) { return __team() }
+  val s = __rt_map_heap(TM_BYTES)
+  if (__rt_is_err(s)) { __rt_trap(10) }
+  var limit = __team_setting()
+  if (limit == 0) { limit = __team_cpus() }
+  if (limit > TEAM_MOST) { limit = TEAM_MOST }
+  // a team of one also needs stacks: a blocked task gives its place to another thread
+  val size = TEAM_SLOTS * RT_SLOT
+  val at = __syscall(SYS_MMAP, 0, size + RT_SLOT, 0, MAP_FLAGS, TEAM_NONE, 0)
+  if (__rt_is_err(at)) { __rt_trap(10) }
+  val base = (at + RT_SLOT - 1) & (0u64 -% RT_SLOT)
+  __poke64(__global(128), base)
+  __poke64(__global(129), size)
+  val seen = __peek64(__global(132))
+  if (seen != 0) { __poke64(seen, base) }
+  __poke64(s + TM_SIZE, 1)
+  __poke64(s + TM_LIMIT, limit)
+  __poke64(__global(130), s)
+  s
+}
+// Start one more thread (under the lock). A system that refuses leaves a smaller team.
+fun __team_launch(s: U64): Bool {
+  val i = __peek64(s + TM_SIZE)
+  if (i >= TEAM_SLOTS) { return false }
+  val base = __peek64(__global(128)) + (i - 1) * RT_SLOT
+  val block = base + RT_SLOT - 65536
+  var ok = __team_protect(base + 65536, RT_SLOT - 65536)
+  if (ok) {
+    __poke64(block + 1016, i)
+    if (TARGET_OS == 0) {
+      // the entries of src/macho_import.clvr: pthread_attr_init, _setstack, _destroy, pthread_create
+      val attr = block + 2048
+      __import(3, attr)
+      __import(4, attr, base + 65536, RT_SLOT - 131072)
+      ok = (__import(0, block + 2040, attr, __fn(__team_worker), s) & 0xffffffffu64) == 0
+      __import(5, attr)
+    } else {
+      // VM FS FILES SIGHAND THREAD SYSVSEM CHILD_CLEARTID; the two systems order the last two
+      // arguments differently, and the thread pointer among them is not used
+      val sp = block - 64
+      __poke64(sp, __fn(__team_worker))
+      __poke64(sp + 8, s)
+      val r = if (TARGET_OS == 1) __clone(56, 0x250f00u64, sp, 0, block + 2032, block + 2032) else __clone(220, 0x250f00u64, sp, 0, block + 2032, block + 2032)
+      ok = !__rt_is_err(r)
+    }
+  }
+  if (!ok) { __poke64(s + TM_LIMIT, i - __peek64(s + TM_BLOCKED)); return false }
+  __poke64(s + TM_SIZE, i + 1)
+  true
+}
+
+// Release the lock and let others know of the work that was added under it.
+fun __team_release(s: U64) {
+  var k = __peek64(s + TM_WANT)
+  val poke = __peek64(s + TM_POKE) == 1 && __peek64(s + TM_POLLING) != 0
+  val all = __peek64(s + TM_ALL) != 0
+  if (k == 0 && !poke && !all) { __rt_unlock(s); return }
+  __poke64(s + TM_WANT, 0)
+  __poke64(s + TM_ALL, 0)
+  var n = 0u64
+  // a team of one that has not had to start a second thread
+  if (__peek64(s + TM_LIMIT) == 1 && __peek64(s + TM_SIZE) == 1 && __peek64(s + TM_BLOCKED) == 0) { k = 0 }
+  if (k != 0 && !__rt_threaded()) {
+    __rt_mt_begin()
+    __poke64(s + TM_SINCE, __rt_clock_mono_ns())
+  }
+  if (k != 0 || all) {
+    __atst(s + TM_SEQ, __peek64(s + TM_SEQ) +% 1)
+    val spin = __peek64(s + TM_SPINNERS)
+    k = if (k > spin) k - spin else 0u64
+    val asleep = __peek64(s + TM_SLEEPERS)
+    val pending = __peek64(s + TM_PENDING)
+    n = if (asleep > pending) asleep - pending else 0u64
+    if (n > k && !all) { n = k }
+    __poke64(s + TM_PENDING, pending + n)
+    k = if (k > n) k - n else 0u64
+    while (k != 0 && __peek64(s + TM_SIZE) - __peek64(s + TM_BLOCKED) < __peek64(s + TM_LIMIT)) {
+      if (!__team_launch(s)) { break }
+      k = k - 1
+    }
+    // the thread that waits for descriptors is the last one to take away
+    if (k != 0 && __peek64(s + TM_POLLING) != 0 && __peek64(s + TM_POKE) == 0) { __poke64(s + TM_POKE, 1) }
+  }
+  val ring = __peek64(s + TM_POKE) == 1 && __peek64(s + TM_POLLING) != 0
+  if (ring) { __poke64(s + TM_POKE, 2) }
+  __rt_unlock(s)
+  // One by one is not enough for `all`: a thread that woke and sleeps again could take the turn of
+  // the one that is meant.
+  if (all) { __rt_wake(s + TM_SEQ, 100) } else if (n != 0) { __rt_wake(s + TM_SEQ, n) }
+  if (ring) { __syscall(SYS_WRITE, __peek64(s + TM_PIPE + 8) - 1, s + TM_PIPE, 1) }
+}
+// Before a step of the main thread: is there nobody else, and nothing for anybody else? A program
+// that hands tasks back and forth stays threaded, which is cheaper than to change every time.
+fun __team_alone(s: U64) {
+  if (!__rt_threaded() || __rt_clock_mono_ns() -% __peek64(s + TM_SINCE) < 100000) { return }
+  if (__team_quiet(s)) { __rt_mt_end() }
+}
+// No other thread runs program code or has a reason to.
+fun __team_quiet(s: U64): Bool {
+  if (__peek64(s + TM_BUSY) != 0 || __peek64(s + TM_BLOCKED) != 0 || __peek64(s + TM_WANT) != 0) { return false }
+  __peek64(s + TM_JOBS) == 0 && __peek64(s + TM_HEAD) == __peek64(s + TM_TAIL) && __sched_waits(s) == 0
+}
+fun __team_idle(s: U64) {
+  val seen = __peek64(s + TM_SEQ)
+  if (__peek64(s + TM_SPINNERS) < 2) {
+    __team_add(s + TM_SPINNERS, 1)
+    __team_release(s)
+    var k = 0u64
+    while (k < 6000 && __atld(s + TM_SEQ) == seen) { k = k +% 1 }
+    __rt_lock(s)
+    __team_add(s + TM_SPINNERS, TEAM_NONE)
+    if (__peek64(s + TM_SEQ) != seen) { return }
+  }
+  __team_add(s + TM_SLEEPERS, 1)
+  __team_release(s)
+  __rt_park(s + TM_SEQ, seen, 0)
+  __rt_lock(s)
+  __team_add(s + TM_SLEEPERS, TEAM_NONE)
+  if (__peek64(s + TM_PENDING) != 0) { __team_add(s + TM_PENDING, TEAM_NONE) }
+}
+fun __team_mask(): U64 {
+  var room = [0u8; 8]
+  val mask = room + 0
+  __poke64(mask, 0x4002)
+  if (TARGET_OS == 0) __syscall(48, 1, mask, 0) else if (TARGET_OS == 1) __syscall(14, 0, mask, 0, 8) else __syscall(135, 0, mask, 0, 8)
+}
+// Block INT and TERM for the process: every other thread does so from its start.
+fun __team_mask_main(): U64 {
+  if (__rt_self() == __global(0)) { return __team_mask() }
+  val s = __team()
+  __rt_lock(s)
+  if (__peek64(s + TM_MASK) == 0) {
+    __poke64(s + TM_MASK, 1)
+    __poke64(s + TM_ALL, 1)
+    if (__peek64(s + TM_POKE) == 0) { __poke64(s + TM_POKE, 1) }
+  }
+  __team_release(s)
+  while (__atld(s + TM_MASK) == 1) { __rt_park(s + TM_MASK, 1, 0) }
+  0
+}
+fun __team_worker(s: U64): U64 {
+  // INT and TERM are for the main thread, which net.trapSignals makes block them too
+  __team_mask()
+  val me = __rt_self()
+  __rt_lock(s)
+  while (true) { __team_turn(s, me) }
+  0
+}
+// One step of a thread, with the lock held before and after.
+fun __team_turn(s: U64, me: U64) {
+  if (__peek64(s + TM_MASK) == 1 && me == __global(0)) {
+    __team_mask()
+    __atst(s + TM_MASK, 2)
+    __rt_wake(s + TM_MASK, 100)
+  }
+  if (me != __global(0) && !__rt_threaded()) { __team_idle(s); return }
+  var job = __peek64(s + TM_JOBS)
+  while (job != 0) {
+    if (__atld(job + JB_CLAIM) < __peek64(job + 16)) { __team_help(s, job, me); return }
+    job = __peek64(job + JB_NEXT)
+  }
+  if (__peek64(s + TM_CTX) != 0 && __peek64(s + TM_STOP) == 0) {
+    val ticks = __team_add(me + T_TICKS, 1)
+    val late = (ticks & 31) == 0
+    if (late && __peek64(s + TM_POLLING) == 0 && __sched_waits(s) != 0) { __sched_poll(s, me, false) }
+    val id = __sched_take(s, late)
+    if (id != TEAM_NONE) { __sched_step(s, me, id); return }
+    if (__sched_waits(s) != 0) {
+      if (__peek64(s + TM_POLLING) == 0) { __sched_poll(s, me, true); return }
+    } else if (__peek64(s + TM_ACTIVE) == 0) { __rt_trap(13) }
+  }
+  __team_idle(s)
+}
+
+// ---- par for ----
+fun __team_claim(job: U64, me: U64) {
+  val fn = __peek64(job)
+  val ctx = __peek64(job + 8)
+  val n = __peek64(job + 16)
+  val step = __peek64(job + 24)
+  val mode = __peek64(me + T_MODE)
+  __poke64(me + T_MODE, 2)
+  var lo = __atadd(job + JB_CLAIM, step)
+  while (lo < n) {
+    __callp(fn, ctx, lo, if (n - lo < step) n else lo + step)
+    lo = __atadd(job + JB_CLAIM, step)
+  }
+  __poke64(me + T_MODE, mode)
+}
+fun __team_help(s: U64, job: U64, me: U64) {
+  __team_add(job + 32, 1)
+  if (__peek64(s + TM_WANT) != 0) { __team_add(s + TM_WANT, TEAM_NONE) }
+  __team_release(s)
+  __team_claim(job, me)
+  if (me != __global(0)) { __rt_flow_settle(me) }
+  __rt_lock(s)
+  if (__team_add(job + 32, TEAM_NONE) == 0 && __peek64(job + 40) != 0) {
+    // the caller may take its record away as soon as it sees this; a late wake hurts nobody
+    __atst(job + JB_DONE, 1)
+    __rt_wake(job + JB_DONE, 1)
+  }
+}
+// The body fn(ctx, lo, hi) over 0 .. n. Inside another range it runs here at once. A long range
+// starts with a timed first chunk: when little is left, waking others costs more than it saves.
+fun __rt_par(n: U64, ctx: U64, fn: U64) {
+  if (n == 0) { return }
+  val me = __rt_self()
+  if (n == 1 || __peek64(me + T_MODE) == 2) { __callp(fn, ctx, 0, n); return }
+  val s = __team_open()
+  val limit = __peek64(s + TM_LIMIT)
+  if (limit == 1) { __callp(fn, ctx, 0, n); return }
+  val step = (n - 1) / (limit * 16) + 1
+  var first = 0u64
+  if (n >= 64) {
+    val t0 = __rt_clock_mono_ns()
+    __poke64(me + T_MODE, 2)
+    __callp(fn, ctx, 0, step)
+    val spent = __rt_clock_mono_ns() -% t0
+    __poke64(me + T_MODE, 0)
+    first = step
+    if (first >= n) { return }
+    if (spent < 20000 / ((n - first - 1) / step + 1)) {
+      __poke64(me + T_MODE, 2)
+      __callp(fn, ctx, first, n)
+      __poke64(me + T_MODE, 0)
+      return
+    }
+  }
+  var room = [0u8; 448]
+  val job = (room + 127) & 0xFFFFFFFFFFFFFF80u64
+  __poke64(job, fn)
+  __poke64(job + 8, ctx)
+  __poke64(job + 16, n)
+  __poke64(job + 24, step)
+  __poke64(job + 32, 0)
+  __poke64(job + 40, 0)
+  __poke64(job + JB_CLAIM, first)
+  __poke64(job + JB_DONE, 0)
+  val alone = !__rt_threaded()
+  __rt_lock(s)
+  __poke64(job + JB_NEXT, __peek64(s + TM_JOBS))
+  __poke64(s + TM_JOBS, job)
+  val chunks = (n - first - 1) / step + 1
+  __team_add(s + TM_WANT, if (chunks < limit) chunks - 1 else limit - 1)
+  __team_release(s)
+  __team_claim(job, me)
+  __rt_lock(s)
+  var at = s + TM_JOBS
+  while (__peek64(at) != job) { at = __peek64(at) + JB_NEXT }
+  __poke64(at, __peek64(job + JB_NEXT))
+  __poke64(job + 40, 1)
+  if (__peek64(job + 32) != 0) {
+    __team_release(s)
+    var k = 0u64
+    while (k < 4000 && __atld(job + JB_DONE) == 0) { k = k +% 1 }
+    while (__atld(job + JB_DONE) == 0) { __rt_park(job + JB_DONE, 0, 0) }
+    __rt_lock(s)
+  }
+  if (alone && __rt_threaded()) { if (__team_quiet(s)) { __rt_mt_end() } }
+  __team_release(s)
+}
+
+// ---- tasks ----
+// A growable array {base, bytes}: the address of entry i, of `stride` bytes. Not from the heap,
+// whose limit counts only what the program allocates.
+fun __sched_entry(v: U64, i: U64, stride: U64): U64 {
+  val need = (i + 1) * stride
+  val old = __peek64(v + 8)
+  if (old < need) {
+    var size = if (old == 0) 65536u64 else old * 2
+    while (size < need) { size = size * 2 }
+    val p = __rt_map_heap(size)
+    if (__rt_is_err(p)) { __rt_trap(10) }
+    if (old != 0) {
+      __rt_copy(p, __peek64(v), old)
+      __rt_unmap_heap(__peek64(v), old)
+    }
+    __poke64(v, p)
+    __poke64(v + 8, size)
+  }
+  __peek64(v) + i * stride
+}
+fun __sched_waits(s: U64): U64 = __peek64(s + TM_IOS) + __peek64(s + TM_TIMERN)
+// The ring of runnable tasks. The newest runs first, which keeps few tasks alive; `front` puts one
+// behind all others, and now and then a thread takes from there.
+fun __sched_put(s: U64, id: U64, front: Bool) {
+  __team_add(s + TM_ACTIVE, 1)
+  __team_add(s + TM_WANT, 1)
+  val head = __peek64(s + TM_HEAD)
+  val tail = __peek64(s + TM_TAIL)
+  val old = __peek64(s + TM_QUEUE + 8) / 8
+  if (tail -% head == old) {
+    val base = __peek64(s + TM_QUEUE)
+    val size = if (old == 0) 8192u64 else old * 2
+    val p = __rt_map_heap(size * 8)
+    if (__rt_is_err(p)) { __rt_trap(10) }
+    var i = head
+    while (i != tail) { __poke64(p + (i & (size - 1)) * 8, __peek64(base + (i & (old - 1)) * 8)); i = i +% 1 }
+    if (old != 0) { __rt_unmap_heap(base, old * 8) }
+    __poke64(s + TM_QUEUE, p)
+    __poke64(s + TM_QUEUE + 8, size * 8)
+  }
+  val mask = __peek64(s + TM_QUEUE + 8) / 8 - 1
+  if (front) {
+    __poke64(__peek64(s + TM_QUEUE) + ((head -% 1) & mask) * 8, id)
+    __poke64(s + TM_HEAD, head -% 1)
+  } else {
+    __poke64(__peek64(s + TM_QUEUE) + (tail & mask) * 8, id)
+    __poke64(s + TM_TAIL, tail +% 1)
+  }
+}
+fun __sched_take(s: U64, front: Bool): U64 {
+  val head = __peek64(s + TM_HEAD)
+  val tail = __peek64(s + TM_TAIL)
+  if (head == tail) { return TEAM_NONE }
+  if (__peek64(s + TM_WANT) != 0) { __team_add(s + TM_WANT, TEAM_NONE) }
+  val mask = __peek64(s + TM_QUEUE + 8) / 8 - 1
+  if (front) {
+    __poke64(s + TM_HEAD, head +% 1)
+    return __peek64(__peek64(s + TM_QUEUE) + (head & mask) * 8)
+  }
+  __poke64(s + TM_TAIL, tail -% 1)
+  __peek64(__peek64(s + TM_QUEUE) + ((tail -% 1) & mask) * 8)
+}
+// Tasks that Flow added to its table: {frame, function, scope, state} of 32 bytes each, new ones
+// at the end and reused ones on the list `fresh` (word 6 of ctx, through word 4 of the aux entry).
+fun __sched_absorb(s: U64, ctx: U64) {
+  val n = __peek64(ctx + 8)
+  val tab = __peek64(ctx + 24)
+  var i = __peek64(s + TM_KNOWN)
+  while (i < n) { __sched_new(s, tab, i); i = i +% 1 }
+  __poke64(s + TM_KNOWN, n)
+  var f = __peek64(ctx + 48)
+  __poke64(ctx + 48, 0)
+  while (f != 0) {
+    val next = __peek64(__peek64(ctx + 32) + (f - 1) * 48 + 32)
+    __sched_new(s, tab, f - 1)
+    f = next
+  }
+}
+fun __sched_new(s: U64, tab: U64, i: U64) {
+  val e = tab + i * 32
+  if (__peek64(e + 24) != 0) { return }
+  val scope = __peek64(e + 16)
+  if (scope != 0) { __team_add(__sched_entry(s + TM_SCOPES, scope, 8), 1) }
+  __sched_put(s, i, false)
+}
+
+// The hooks of the generated executor (clv$sched$*, see llvm_linux.clvr) and of Locked.
+fun __rt_task_lock(ctx: U64) { __rt_lock(__team()) }
+fun __rt_task_unlock(ctx: U64) {
+  val s = __team()
+  if (__peek64(ctx + 8) != __peek64(s + TM_KNOWN) || __peek64(ctx + 48) != 0) { __sched_absorb(s, ctx) }
+  __team_release(s)
+}
+fun __rt_shared_lock(p: U64) { __rt_guard(p) }
+fun __rt_shared_unlock(p: U64) { __rt_unguard(p) }
+fun __sched_bucket(s: U64, key: U64): U64 = s + TM_BUCKETS + ((key *% 0x9e3779b97f4a7c15u64) >> 52) * 24
+// The running task is about to wait for key. The caller holds the lock: a signal after it is
+// released changes the generation, and the task then runs again instead of waiting.
+fun __rt_task_wait(key: U64) {
+  val me = __rt_self()
+  __poke64(me + T_KEY, key)
+  if ((key >> 60) < 5) { __poke64(me + T_GEN, __peek64(__sched_bucket(__team(), key))) }
+}
+fun __rt_task_iokey(key: U64, deadline: U64): U64 {
+  __poke64(__rt_self() + T_DEADLINE, deadline)
+  key
+}
+fun __sched_node(s: U64, link: U64): U64 = __peek64(s + TM_NODES) + (link - 1) * 32
+// Make the tasks that wait for key runnable: one for a channel (tags 3 and 4), else all.
+fun __rt_task_signal(key: U64) { __sched_signal(__team(), key) }
+fun __sched_signal(s: U64, key: U64) {
+  val b = __sched_bucket(s, key)
+  __team_add(b, 1)
+  val tag = key >> 60
+  var prev = 0u64
+  var i = __peek64(b + 8)
+  while (i != 0) {
+    val node = __sched_node(s, i)
+    val next = __peek64(node + 8)
+    if (__peek64(node) == key) {
+      if (prev == 0) { __poke64(b + 8, next) } else { __poke64(__sched_node(s, prev) + 8, next) }
+      if (next == 0) { __poke64(b + 16, prev) }
+      __sched_put(s, i - 1, false)
+      if (tag == 3 || tag == 4) { return }
+    } else { prev = i }
+    i = next
+  }
+}
+fun __sched_wait(s: U64, me: U64, id: U64) {
+  val key = __peek64(me + T_KEY)
+  val tag = key >> 60
+  if (tag == 7) {
+    val deadline = key & 0xfffffffffffffffu64
+    if (deadline == 0) { __sched_put(s, id, true); return }
+    __sched_timer(s, id, deadline)
+    if (__peek64(s + TM_POLLING) == 0) { __team_add(s + TM_WANT, 1) }
+    else if (deadline < __peek64(s + TM_UNTIL) && __peek64(s + TM_POKE) == 0) { __poke64(s + TM_POKE, 1) }
+    return
+  }
+  if (tag == 5 || tag == 6) {
+    val k = __peek64(s + TM_IOS)
+    val e = __sched_entry(s + TM_IO, k, 32)
+    __poke64(e, key)
+    __poke64(e + 8, id)
+    __poke64(e + 16, __peek64(me + T_DEADLINE))
+    __poke64(e + 24, __team_add(s + TM_STAMP, 1))
+    __poke64(__sched_entry(s + TM_NODES, id, 32) + 16, k + 1)
+    __poke64(s + TM_IOS, k + 1)
+    if (__peek64(s + TM_POLLING) == 0) { __team_add(s + TM_WANT, 1) }
+    else if (__peek64(s + TM_POKE) == 0) { __poke64(s + TM_POKE, 1) }
+    return
+  }
+  val b = __sched_bucket(s, key)
+  if (key == 0 || __peek64(me + T_GEN) != __peek64(b)) { __sched_put(s, id, false); return }
+  val node = __sched_entry(s + TM_NODES, id, 32)
+  __poke64(node, key)
+  __poke64(node + 8, 0)
+  val tail = __peek64(b + 16)
+  if (tail == 0) { __poke64(b + 8, id + 1) } else { __poke64(__sched_node(s, tail) + 8, id + 1) }
+  __poke64(b + 16, id + 1)
+}
+fun __sched_done(s: U64, ctx: U64, id: U64) {
+  val e = __peek64(ctx + 24) + id * 32
+  __poke64(e + 24, 2)
+  if (id == 0) {
+    // the end of the run, which its caller has to see
+    __poke64(s + TM_STOP, 1)
+    if (__rt_self() != __global(0)) { __poke64(s + TM_ALL, 1) }
+    if (__peek64(s + TM_POKE) == 0) { __poke64(s + TM_POKE, 1) }
+    return
+  }
+  __sched_signal(s, 0x1000000000000000u64 | id)
+  val scope = __peek64(e + 16)
+  if (scope != 0) {
+    if (__team_add(__sched_entry(s + TM_SCOPES, scope, 8), TEAM_NONE) == 0) { __sched_signal(s, 0x2000000000000000u64 | scope) }
+  }
+}
+fun __sched_enter(s: U64, me: U64) { if (me != __global(0)) { __team_add(s + TM_BUSY, 1) } }
+fun __sched_leave(s: U64, me: U64) {
+  if (me == __global(0)) { return }
+  if (__peek64(s + TM_HEAD) == __peek64(s + TM_TAIL) || __peek64(s + TM_STOP) != 0) { __rt_flow_settle(me) }
+  if (__team_add(s + TM_BUSY, TEAM_NONE) == 0 && __peek64(s + TM_STOP) != 0) {
+    __atst(s + TM_GATE, 1)
+    __rt_wake(s + TM_GATE, 1)
+  }
+}
+// Run task id up to its next wait.
+fun __sched_step(s: U64, me: U64, id: U64) {
+  val ctx = __peek64(s + TM_CTX)
+  val e = __peek64(ctx + 24) + id * 32
+  val fn = __peek64(e + 8)
+  val frame = __peek64(e)
+  __sched_enter(s, me)
+  if (me == __global(0)) { __team_alone(s) }
+  __team_release(s)
+  __poke64(me + T_KEY, 0)
+  __poke64(me + T_DEADLINE, 0)
+  __poke64(me + T_RUN, __peek64(s + TM_RUN) + 1)
+  val r = __callp(__peek64(s + TM_DISPATCH), fn, frame, ctx)
+  __poke64(me + T_RUN, 0)
+  __rt_lock(s)
+  __team_add(s + TM_ACTIVE, TEAM_NONE)
+  if (r == 0) { __sched_done(s, ctx, id) } else { __sched_wait(s, me, id) }
+  __sched_leave(s, me)
+}
+// Run the tasks of Flow's scheduler record ctx until the first one is done.
+fun __rt_tasks(ctx: U64, dispatch: U64) {
+  val s = __team_open()
+  val me = __rt_self()
+  __rt_lock(s)
+  if (__peek64(s + TM_CTX) != 0) { __rt_trap(5) }
+  if (__peek64(s + TM_DIRTY) != 0) { __rt_memset(s + TM_BUCKETS, 0, 98304) }
+  if (__peek64(s + TM_SCOPES + 8) != 0) { __rt_memset(__peek64(s + TM_SCOPES), 0, __peek64(s + TM_SCOPES + 8)) }
+  __poke64(s + TM_DIRTY, 1)
+  __poke64(s + TM_DISPATCH, dispatch)
+  __poke64(s + TM_STOP, 0)
+  __poke64(s + TM_KNOWN, 0)
+  __poke64(s + TM_ACTIVE, 0)
+  __poke64(s + TM_HEAD, 0)
+  __poke64(s + TM_TAIL, 0)
+  __poke64(s + TM_IOS, 0)
+  __poke64(s + TM_TIMERN, 0)
+  __poke64(s + TM_GATE, 0)
+  __team_add(s + TM_RUN, 1)
+  __poke64(s + TM_CTX, ctx)
+  // this executor reads `fresh`: Flow may reuse the entries of finished tasks
+  __poke64(ctx + 56, 1)
+  __sched_absorb(s, ctx)
+  while (__peek64(s + TM_STOP) == 0) { __team_turn(s, me) }
+  while (__peek64(s + TM_BUSY) != 0) {
+    __team_release(s)
+    __rt_park(s + TM_GATE, 0, 0)
+    __rt_lock(s)
+    if (__peek64(s + TM_BUSY) != 0) { __poke64(s + TM_GATE, 0) }
+  }
+  __poke64(s + TM_CTX, 0)
+  __poke64(s + TM_WANT, 0)
+  if (__rt_threaded()) { __rt_mt_end() }
+  __team_release(s)
+}
+
+// A call inside a task that may block in the kernel, between these two. Another thread takes the
+// place of this one meanwhile. When the run ends first, the task is abandoned like any other that
+// is not done, so its thread never comes back.
+fun __team_block(): Bool {
+  val me = __rt_self()
+  if (__peek64(me + T_RUN) == 0 || __peek64(me + T_MODE) == 2) { return false }
+  val s = __team()
+  __rt_lock(s)
+  __team_add(s + TM_BLOCKED, 1)
+  if (__peek64(s + TM_HEAD) != __peek64(s + TM_TAIL) || __sched_waits(s) != 0) { __team_add(s + TM_WANT, 1) }
+  if (me != __global(0)) { __rt_flow_settle(me) }
+  __sched_leave(s, me)
+  __team_release(s)
+  true
+}
+fun __team_unblock(on: Bool) {
+  if (!on) { return }
+  val me = __rt_self()
+  val s = __team()
+  __rt_lock(s)
+  if (__peek64(s + TM_CTX) == 0 || __peek64(s + TM_STOP) != 0 || __peek64(s + TM_RUN) + 1 != __peek64(me + T_RUN)) {
+    if (me != __global(0)) {
+      __rt_unlock(s)
+      while (true) { __rt_park(me + T_RUN, __peek64(me + T_RUN), 0) }
+    }
+  }
+  __team_add(s + TM_BLOCKED, TEAM_NONE)
+  __sched_enter(s, me)
+  __team_release(s)
+}
+
+// Wait for events (POLLIN 1, POLLOUT 4) of one descriptor, as __rt_poll1. The main thread also
+// comes back, as if the time had passed, when the run is over: it has to end the program.
+fun __team_poll1(fd: U64, events: U64, ms: U64): U64 {
+  val now = __rt_poll1(fd, events, 0)
+  if (now != 0 || ms == 0) { return now }
+  val on = __team_block()
+  if (!on) { return __rt_poll1(fd, events, ms) }
+  if (__rt_self() != __global(0)) {
+    val r = __rt_poll1_raw(fd, events, ms)
+    __team_unblock(on)
+    return r
+  }
+  var left = ms
+  var r = 0u64
+  while (r == 0 && left != 0 && __atld(__team() + TM_STOP) == 0) {
+    val part = if (left < 50) left else 50u64
+    r = __rt_poll1_raw(fd, events, part)
+    if (left < 0x80000000) { left = left - part }
+  }
+  __team_unblock(on)
+  r
+}
+// without the heap, which an abandoned thread must not touch
+fun __rt_poll1_raw(fd: U64, events: U64, ms: U64): U64 {
+  var space = [0u8; 24]
+  val room = space + 0
+  __poke64(room, (fd & 0xffffffffu64) | (events << 32))
+  var r = 0u64
+  if (TARGET_OS != 2) { r = __syscall(SYS_POLL, room, 1, ms) }
+  else {
+    __poke64(room + 8, ms / 1000)
+    __poke64(room + 16, ms % 1000 * 1000000)
+    val ts = if (ms >= 0x80000000) 0u64 else room + 8
+    r = __syscall(SYS_POLL, room, 1, ts, 0, 8)
+  }
+  if (__rt_is_err(r) || r == 0) { return r }
+  __peek16(room + 6).toU64()
+}
+
+// ---- timers and descriptors ----
+fun __sched_timer(s: U64, id: U64, deadline: U64) {
+  var i = __peek64(s + TM_TIMERN)
+  __poke64(s + TM_TIMERN, i + 1)
+  __sched_entry(s + TM_TIMERS, i, 16)
+  val h = __peek64(s + TM_TIMERS)
+  while (i > 0) {
+    val up = (i - 1) / 2
+    if (__peek64(h + up * 16) <= deadline) { break }
+    __poke64(h + i * 16, __peek64(h + up * 16))
+    __poke64(h + i * 16 + 8, __peek64(h + up * 16 + 8))
+    i = up
+  }
+  __poke64(h + i * 16, deadline)
+  __poke64(h + i * 16 + 8, id)
+}
+fun __sched_expire(s: U64) {
+  if (__peek64(s + TM_TIMERN) == 0) { return }
+  val h = __peek64(s + TM_TIMERS)
+  val now = __rt_clock_mono_ns()
+  while (__peek64(s + TM_TIMERN) != 0 && __peek64(h) <= now) {
+    val id = __peek64(h + 8)
+    val n = __peek64(s + TM_TIMERN) - 1
+    __poke64(s + TM_TIMERN, n)
+    val deadline = __peek64(h + n * 16)
+    val last = __peek64(h + n * 16 + 8)
+    var i = 0u64
+    while (i * 2 + 1 < n) {
+      var c = i * 2 + 1
+      if (c + 1 < n) { if (__peek64(h + c * 16 + 16) < __peek64(h + c * 16)) { c = c + 1 } }
+      if (__peek64(h + c * 16) >= deadline) { break }
+      __poke64(h + i * 16, __peek64(h + c * 16))
+      __poke64(h + i * 16 + 8, __peek64(h + c * 16 + 8))
+      i = c
+    }
+    __poke64(h + i * 16, deadline)
+    __poke64(h + i * 16 + 8, last)
+    __sched_put(s, id, false)
+  }
+}
+// i/o wait k is over: the task runs again
+fun __sched_ready(s: U64, k: U64) {
+  val e = __peek64(s + TM_IO) + k * 32
+  val id = __peek64(e + 8)
+  val last = __peek64(s + TM_IOS) - 1
+  __poke64(s + TM_IOS, last)
+  __poke64(__sched_node(s, id + 1) + 16, 0)
+  if (k != last) {
+    val f = __peek64(s + TM_IO) + last * 32
+    for (j in 0u64 until 4u64) { __poke64(e + j * 8, __peek64(f + j * 8)) }
+    __poke64(__sched_node(s, __peek64(e + 8) + 1) + 16, k + 1)
+  }
+  __sched_put(s, id, false)
+}
+fun __sched_pipe(s: U64) {
+  if (__peek64(s + TM_PIPE) != 0) { return }
+  var ends = [0u8; 16]
+  if (__proc_pipe(ends) != 0) { __rt_trap(10) }
+  __poke64(s + TM_PIPE, __peek64(ends) + 1)
+  __poke64(s + TM_PIPE + 8, __peek64(ends + 8) + 1)
+}
+// Look for descriptors that are ready and deadlines that have passed, and with `block` wait for
+// one. The lock is not held in the kernel; entries may come and go meanwhile, so what was asked is
+// matched by its stamp.
+fun __sched_poll(s: U64, me: U64, block: Bool) {
+  __sched_pipe(s)
+  // this thread is the one that the last wait asked for
+  if (block && __peek64(s + TM_WANT) != 0) { __team_add(s + TM_WANT, TEAM_NONE) }
+  val n = __peek64(s + TM_IOS)
+  __sched_entry(s + TM_POLLS, n, 24)
+  val fds = __peek64(s + TM_POLLS)
+  val marks = fds + (n + 1) * 8
+  __poke64(fds, (__peek64(s + TM_PIPE) - 1) | 0x100000000u64)
+  var first = TEAM_NONE
+  if (__peek64(s + TM_TIMERN) != 0) { first = __peek64(__peek64(s + TM_TIMERS)) }
+  for (i in 0u64 until n) {
+    val e = __peek64(s + TM_IO) + i * 32
+    val key = __peek64(e)
+    val due = __peek64(e + 16)
+    if (due != 0 && due < first) { first = due }
+    __poke64(fds + i * 8 + 8, (key & 0xffffffffu64) | (if ((key >> 60) == 5) 0x100000000u64 else 0x400000000u64))
+    __poke64(marks + i * 16, __peek64(e + 24))
+    __poke64(marks + i * 16 + 8, __peek64(e + 8))
+  }
+  var ms = if (block) 0xffffffffu64 else 0u64
+  if (block && first != TEAM_NONE) {
+    val now = __rt_clock_mono_ns()
+    ms = if (now >= first) 0u64 else (first - now + 999999) / 1000000
+    if (ms > 2147483647) { ms = 2147483647 }
+  }
+  var hits = 0u64
+  if (n != 0 || ms != 0) {
+    __poke64(s + TM_UNTIL, first)
+    __poke64(s + TM_POKE, 0)
+    __poke64(s + TM_POLLING, 1)
+    __sched_enter(s, me)
+    __team_release(s)
+    hits = __rt_poll(fds, n + 1, ms)
+    if (__rt_is_err(hits)) { hits = 0 }
+    if (hits != 0 && __peek16(fds + 6).toU64() != 0) {
+      var drain = [0u8; 16]
+      __syscall(SYS_READ, __peek64(s + TM_PIPE) - 1, drain, 1)
+    }
+    __rt_lock(s)
+    __poke64(s + TM_POLLING, 0)
+    __poke64(s + TM_POKE, 0)
+  }
+  if (__peek64(s + TM_STOP) == 0) {
+    if (hits != 0) {
+      for (i in 0u64 until n) {
+        if (__peek16(fds + i * 8 + 14).toU64() != 0) {
+          val k = __peek64(__sched_node(s, __peek64(marks + i * 16 + 8) + 1) + 16)
+          if (k != 0) { if (__peek64(__peek64(s + TM_IO) + k * 32 - 8) == __peek64(marks + i * 16)) { __sched_ready(s, k - 1) } }
+        }
+      }
+    }
+    if (first != TEAM_NONE) {
+      __sched_expire(s)
+      val now = __rt_clock_mono_ns()
+      var i = 0u64
+      while (i < __peek64(s + TM_IOS)) {
+        val due = __peek64(__peek64(s + TM_IO) + i * 32 + 16)
+        if (due != 0 && due <= now) { __sched_ready(s, i) } else { i = i + 1 }
+      }
+    }
+    // somebody else has to wait for the rest
+    if (__sched_waits(s) != 0) { __team_add(s + TM_WANT, 1) }
+  }
+  if (n != 0 || ms != 0) { __sched_leave(s, me) }
+}
+// Descriptor fd is about to be closed: whoever waits for it runs and finds out.
+fun __sched_closed(fd: U64) {
+  if (!__rt_threaded()) { return }
+  val s = __team()
+  if (__peek64(s + TM_CTX) == 0) { return }
+  __rt_lock(s)
+  var i = 0u64
+  while (i < __peek64(s + TM_IOS)) {
+    if ((__peek64(__peek64(s + TM_IO) + i * 32) & 0xffffffffu64) == fd) { __sched_ready(s, i) } else { i = i + 1 }
+  }
+  if (__peek64(s + TM_POLLING) != 0 && __peek64(s + TM_POKE) == 0) { __poke64(s + TM_POKE, 1) }
+  __team_release(s)
+}
