@@ -55,6 +55,39 @@ partial fun MfLenScan.expr(&mut this,c: &MfCore,id: U64) {
   }
   if (e is MfExpr.Block) { this.stmts(c,e.stmts) }
 }
+partial fun MfLenScan.stmt(&mut this,c: &MfCore,id: U64) {
+  this.stmts(c,mfOne(id))
+  var es = Buf<U64>()
+  c.walkStmt(id,es)
+  for (j in 0u64 until es.len) { this.expr(c,es[j]) }
+}
+// The length facts inside statement `id`: without those of a variable it may resize or bind
+// again, whatever order it runs in.
+partial fun MfLower.lenEnter(&mut this,c: &MfEnv,id: U64) {
+  this.lastZeros = mfAbsent()
+  if (this.lenFacts.values.len == 0) { return }
+  var sc = MfLenScan(Buf<U64>(),Buf<Bytes>(),Buf<Bytes>(),false)
+  sc.stmt(c.core,id)
+  val old = this.lenFacts.share()
+  this.lenFacts = mfFields()
+  if (sc.raw) { return }
+  for (j in 0u64 until old.values.len) {
+    val name = old.names.keys[j].share()
+    if (!mfNamed(sc.changed,name) && !mfNamed(sc.binds,name)) { this.lenFacts.put(name,old.values[j]) }
+  }
+}
+// After the statement: `facts`, those it started with, and the length of a `Buf` it made.
+partial fun MfLower.lenLeave(&mut this,c: &MfEnv,s: &MfStmt,facts: MfFieldMap) {
+  this.lenFacts = facts
+  if (s is MfStmt.Let && this.lastZeros.w != 255 && c.core.types[s.ty].share() is MfTy.Buf) {
+    val e = c.core.exprs[s.init].share()
+    if (e is MfExpr.SliceOp && e.op is MfSliceOp.BufZeros && e.places.len == 0) {
+      val len = this.lastZeros
+      this.lenFacts.put(s.name,len)
+    }
+  }
+  this.lastZeros = mfAbsent()
+}
 partial fun MfCore.parBody(&this,ss: &Buf<U64>): Bool {
   if (ss.len == 1) {
     val s = this.stmts[ss[0]].share()
@@ -67,21 +100,22 @@ partial fun MfCore.parBody(&this,ss: &Buf<U64>): Bool {
 }
 partial fun MfLower.stableBounds(&mut this,c: &MfEnv,id: U64,statement: Bool) {
   var sc = MfLenScan(Buf<U64>(),Buf<Bytes>(),Buf<Bytes>(),false)
-  var es = Buf<U64>()
   if (statement) {
     val s = c.core.stmts[id].share()
     if (s is MfStmt.ForRange && c.core.parBody(s.body)) { return }
     if (s is MfStmt.While && c.core.parBody(s.body)) { return }
-    sc.stmts(c.core,mfOne(id))
-    c.core.walkStmt(id,es)
-  } else { c.core.walkExpr(id,es) }
-  for (j in 0u64 until es.len) { sc.expr(c.core,es[j]) }
+    sc.stmt(c.core,id)
+  } else {
+    var es = Buf<U64>()
+    c.core.walkExpr(id,es)
+    for (j in 0u64 until es.len) { sc.expr(c.core,es[j]) }
+  }
   if (sc.raw) { return }
   for (j in 0u64 until sc.places.len) {
     val root = c.core.bufRoot(sc.places[sc.places.len-1-j])
     val p = c.core.places[root].share()
     if (p is MfPlace.Var && c.core.types[p.ty].share() is MfTy.Buf && !mfNamed(sc.changed,p.name) &&
-        !mfNamed(sc.binds,p.name) && this.stableLens.names.find(p.name) == 0) {
+        !mfNamed(sc.binds,p.name) && this.stableLens.names.find(p.name) == 0 && this.lenFacts.names.find(p.name) == 0) {
       val d = this.st.vars.names.find(p.name)
       if (d != 0 && this.st.vars.values[d-1].share() is MfBinding.Mem) {
         val lab = this.label(b"ghost$len")
@@ -100,13 +134,15 @@ partial fun MfLower.stableBounds(&mut this,c: &MfEnv,id: U64,statement: Bool) {
 partial fun MfLower.assumeStableLen(&mut this,c: &MfEnv,id: U64,len: FOp) {
   val p = c.core.places[id].share()
   if (p is MfPlace.Var && c.opts.assumes) {
-    val bound = this.stableLens.getOp(p.name)
+    val known = this.lenFacts.getOp(p.name)
+    val bound = if (known.w != 255) known else this.stableLens.getOp(p.name)
     if (bound.w == 255 || leq(bound,len)) { return }
     val lab = this.label(b"ghost$len")
     val saved = this.begin()
     val d = this.fresh(mfBv(1),b"samelen",false)
     this.emit(FI.Bin(d,13,64,len,bound))
-    this.emit(FI.Assume(lloc(d),ll3(b"ghost: `",p.name,b".len` unchanged in the loop")))
+    this.emit(FI.Assume(lloc(d),ll3(b"ghost: `",p.name,
+      if (known.w != 255) b".len` is the length of its `zeros`" else b".len` unchanged in the loop")))
     val code = this.collect(saved,false)
     this.emit(FI.Block(lab,code))
   }

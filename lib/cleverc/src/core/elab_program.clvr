@@ -32,7 +32,9 @@ fun firstPosition(table: &Buf<NamePos>,n: &Bytes): Pos? {
   for (i in 0u64 until table.len) { if (coreEq(table[i].name,n)) { return Some(table[i].pos) } }
   null
 }
-partial fun ElabContext.visitRecord(&this,ps: &Buf<NamePos>,path: &Buf<Bytes>,n: &Bytes): Result<Bool,Bytes> {
+// done: the types known to reach no cycle
+partial fun ElabContext.visitRecord(&this,ps: &Buf<NamePos>,path: &Buf<Bytes>,n: &Bytes,done: &mut NameIndex): Result<Bool,Bytes> {
+  if (done.has(n)) { return Ok(true) }
   if (coreContains(path,n)) {
     val p = firstPosition(ps,n) ?: Pos(0u64,0u64)
     return Err(p.errorAt(coreEnclose(coreEnclose(b"record `",n,b"` contains itself ("),cycleText(path,n),b"); records must have finite size")))
@@ -50,13 +52,15 @@ partial fun ElabContext.visitRecord(&this,ps: &Buf<NamePos>,path: &Buf<Bytes>,n:
   val next = corePrepend(d.name.share(),path)
   for (i in 0u64 until ts.len) {
     val rs = this.a.types.tyRecords(ts[i])
-    for (j in 0u64 until rs.len) { val checked = this.visitRecord(ps,next,rs[j])? }
+    for (j in 0u64 until rs.len) { val checked = this.visitRecord(ps,next,rs[j],done)? }
   }
+  done.addNew(n)
   Ok(true)
 }
 partial fun ElabContext.checkRecordCycles(&this,ps: &Buf<NamePos>): Result<Bool,Bytes> {
+  var done = nameIndex()
   for (i in 0u64 until this.s.datas.len) {
-    val checked = this.visitRecord(ps,Buf<Bytes>(),this.s.datas[i].name)?
+    val checked = this.visitRecord(ps,Buf<Bytes>(),this.s.datas[i].name,done)?
   }
   Ok(true)
 }
@@ -267,6 +271,7 @@ partial fun ElabContext.elabLaws(&mut this,h: &ProgramHooks,errs: &mut Buf<Bytes
       }
     }
   }
+  this.valueWrites(laws,errs)
   if (errs.len != 0u64) { return Err(coreJoin(errs,b"\x1e")) }
   Ok(laws)
 }

@@ -1,0 +1,187 @@
+package cleverc
+
+// StackCost.temps: the memory Flow.Lower gives the arrays and records of a function that are not
+// variables. peak: the most in use at one time outside loops. kept: the sum of those made inside a
+// loop, which keep their memory for as long as the function runs.
+data MkTemps(val peak: U64, val kept: U64)
+fun mkNone(): MkTemps = MkTemps(0, 0)
+// one after the other, or one of two
+fun MkTemps.or(this, b: MkTemps): MkTemps = MkTemps(if (this.peak > b.peak) this.peak else b.peak, this.kept + b.kept)
+// `n` more bytes while `t` is evaluated
+fun mkHold(lp: Bool, n: U64, t: MkTemps): MkTemps =
+  if (lp) MkTemps(t.peak, t.kept + n) else MkTemps(t.peak + n, t.kept)
+
+partial fun mkIsAgg(c: &MkSizes, t: U64): Bool = t != 0 && mpAggregate(c.ir.tys[t - 1])
+partial fun mkOwn(c: &mut MkSizes, id: U64): U64 {
+  val t = c.ir.nodes[id - 1].ty
+  if (mkIsAgg(c, t)) mpSlot(c, t) else 0u64
+}
+partial fun mkIsVar(c: &MkSizes, id: U64): Bool {
+  val x = c.ir.node(id)
+  x.form is MpForm.Var || (x.form is MpForm.Field && mkIsVar(c, x.kids[0]))
+}
+// Is it read from memory that is there? It is copied whole when it is copied.
+partial fun mkIsPlace(c: &MkSizes, id: U64): Bool {
+  val x = c.ir.node(id)
+  if (x.form is MpForm.Var || x.form is MpForm.Const || x.form is MpForm.OfPlace) { return true }
+  (x.form is MpForm.Field || x.form is MpForm.VariantField || x.form is MpForm.Index) && mkIsPlace(c, x.kids[0])
+}
+// Nothing that calls a function or writes a variable; cases: nor a `when`.
+partial fun mkNoCall(c: &MkSizes, id: U64, cases: Bool): Bool {
+  val x = c.ir.node(id)
+  if (x.form is MpForm.Call || x.form is MpForm.Block || x.form is MpForm.SliceOp || (cases && x.form is MpForm.Cases)) { return false }
+  for (i in 0u64 until x.kids.len) { if (!mkNoCall(c, x.kids[i], cases)) { return false } }
+  true
+}
+// Copied from where it is (Lower.isPlaceRead)?
+partial fun mkIsRead(c: &MkSizes, id: U64): Bool {
+  val x = c.ir.node(id)
+  if (x.form is MpForm.Var || x.form is MpForm.Const) { return true }
+  if (x.form is MpForm.Field) { return mkIsRead(c, x.kids[0]) }
+  x.form is MpForm.Index && mkIsRead(c, x.kids[0]) && mkNoCall(c, x.kids[1], true)
+}
+// fresh: the memory for the value of the expression is new, so a call writes its result there.
+// lp: it is inside a loop
+partial fun mkTemps(c: &mut MkSizes, lp: Bool, id: U64, fresh: Bool): MkTemps {
+  val x = c.ir.node(id)
+  val f = x.form.share()
+  val n = x.kids.len
+  var t = mkNone()
+  when (f) {
+    is MpForm.Unary -> { return mkOperand(c, lp, x.kids[0]) }
+    is MpForm.Cast -> { return mkOperand(c, lp, x.kids[0]) }
+    is MpForm.Field -> { return mkOperand(c, lp, x.kids[0]) }
+    is MpForm.VariantField -> { return mkOperand(c, lp, x.kids[0]) }
+    is MpForm.ArrayRepeat -> { return mkTemps(c, lp, x.kids[0], true) }
+    is MpForm.Index -> {
+      // the index runs while the array waits, in a copy if the index could change it
+      val a = x.kids[0]
+      val i = mkTemps(c, lp, x.kids[1], false)
+      val base = c.ir.node(a)
+      if (base.form is MpForm.Const) { return i }
+      val copy = if (mkNoCall(c, x.kids[1], false) && mkIsVar(c, a)) 0u64 else mkOwn(c, a)
+      return mkOperand(c, lp, a).or(mkHold(lp, if (lp && !mkIsPlace(c, a)) 0u64 else copy, i))
+    }
+    is MpForm.Binary -> { for (i in 0u64 until n) { t = t.or(mkOperand(c, lp, x.kids[i])) } }
+    is MpForm.Intrinsic -> { for (i in 0u64 until n) { t = t.or(mkOperand(c, lp, x.kids[i])) } }
+    is MpForm.Prim -> { for (i in 0u64 until n) { t = t.or(mkOperand(c, lp, x.kids[i])) } }
+    is MpForm.Record -> { for (i in 0u64 until n) { t = t.or(mkTemps(c, lp, x.kids[i], true)) } }
+    MpForm.ArrayLit -> { for (i in 0u64 until n) { t = t.or(mkTemps(c, lp, x.kids[i], true)) } }
+    MpForm.Tuple -> { for (i in 0u64 until n) { t = t.or(mkTemps(c, lp, x.kids[i], true)) } }
+    is MpForm.Construct -> {
+      for (i in 0u64 until n) { t = t.or(mkTemps(c, lp, x.kids[i], true)) }
+      return mkHold(lp, mkOwn(c, id), t)
+    }
+    is MpForm.Call -> { return mkHold(lp, if (fresh) 0u64 else mkOwn(c, id), mkArgs(c, lp, x)) }
+    MpForm.Ite -> {
+      t = mkTemps(c, lp, x.kids[0], false)
+      for (i in 1u64 until n) { t = t.or(mkTemps(c, lp, x.kids[i], fresh)) }
+    }
+    MpForm.Block -> { return mkStmtTemps(c, lp, x.kids, 0, n - 1).or(mkTemps(c, lp, x.kids[n - 1], fresh)) }
+    MpForm.OfPlace -> { return mkPlaceTemps(c, lp, x.kids[0]) }
+    is MpForm.SliceOp -> {
+      val places = mpSlicePlaces(c.ir, x)
+      for (i in 0u64 until places) { t = t.or(mkPlaceTemps(c, lp, x.kids[i])) }
+      for (i in places until n) { t = t.or(mkOperand(c, lp, x.kids[i])) }
+    }
+    is MpForm.Cases -> {
+      t = mkOperand(c, lp, x.kids[0])
+      for (i in 1u64 until n) {
+        val arm = c.ir.node(x.kids[i])
+        t = t.or(mkTemps(c, lp, if (arm.form is MpForm.Arm) arm.kids[0] else x.kids[i], fresh))
+      }
+    }
+    else -> {}
+  }
+  t
+}
+// The arguments wait for each other and for the call. A by-value copy is a parameter of the callee
+// and in its frame: it counts here only while a later argument is evaluated that makes calls
+// itself. lent, all: the temporaries so far, without and with those copies. In a loop every
+// argument that is not read from a variable has memory of its own.
+partial fun mkArgs(c: &mut MkSizes, lp: Bool, x: &MpNode): MkTemps {
+  var t = mkNone()
+  var lent = 0u64
+  var all = 0u64
+  for (i in 0u64 until x.kids.len) {
+    val a = c.ir.node(x.kids[i])
+    val e = a.kids[0]
+    if (a.form is MpForm.RefArg || a.form is MpForm.RefMutArg) {
+      val k = mkPlaceTemps(c, lp, e)
+      t = t.or(if (lp || k.peak == 0) k else mkHold(lp, all, k))
+    } else {
+      val temp = a.form is MpForm.RefTemp
+      val own = mkOwn(c, e)
+      if (lp) { t = t.or(mkHold(lp, if (!temp && mkIsPlace(c, e)) 0u64 else own, mkTemps(c, lp, e, true))) }
+      else {
+        val k = if (temp) own else 0u64
+        t = t.or(if (mkNoCall(c, e, false)) MkTemps(lent + k, 0) else mkHold(lp, all + k, mkTemps(c, lp, e, true)))
+        if (temp) { lent += own }
+        all += own
+      }
+    }
+  }
+  t
+}
+// mkTemps, with the memory of the value when it is an array or record that no variable holds
+partial fun mkOperand(c: &mut MkSizes, lp: Bool, id: U64): MkTemps {
+  val x = c.ir.node(id)
+  val f = x.form.share()
+  if (f is MpForm.Var || f is MpForm.Const || f is MpForm.Field || f is MpForm.VariantField ||
+      f is MpForm.Index || f is MpForm.OfPlace) { return mkTemps(c, lp, id, false) }
+  if (f is MpForm.Block) {
+    val n = x.kids.len
+    return mkStmtTemps(c, lp, x.kids, 0, n - 1).or(mkOperand(c, lp, x.kids[n - 1]))
+  }
+  if (mkIsAgg(c, x.ty)) mkHold(lp, mpSlot(c, x.ty), mkTemps(c, lp, id, true)) else mkTemps(c, lp, id, false)
+}
+partial fun mkPlaceTemps(c: &mut MkSizes, lp: Bool, id: U64): MkTemps {
+  val x = c.ir.node(id)
+  if (x.kids.len == 0) { return mkNone() }
+  var t = mkPlaceTemps(c, lp, x.kids[0])
+  for (i in 1u64 until x.kids.len) { t = t.or(mkTemps(c, lp, x.kids[i], false)) }
+  t
+}
+partial fun mkStmtTemps(c: &mut MkSizes, lp: Bool, ss: &MpKids, lo: U64, hi: U64): MkTemps {
+  var t = mkNone()
+  for (j in lo until hi) {
+    val x = c.ir.node(ss[j])
+    val f = x.form.share()
+    val n = x.kids.len
+    when (f) {
+      is MpForm.Let -> { t = t.or(mkTemps(c, lp, x.kids[0], true)) }
+      is MpForm.LetTuple -> { t = t.or(mkTemps(c, lp, x.kids[0], true)) }
+      MpForm.Ret -> { t = t.or(mkTemps(c, lp, x.kids[0], false)) }
+      MpForm.Expr -> { t = t.or(mkOperand(c, lp, x.kids[0])) }
+      MpForm.Assign -> {
+        // a new array or record is made in memory of its own, then copied (Lower.assign); one
+        // with heap values always is, as it moves
+        val v = x.kids[1]
+        val ty = c.ir.nodes[v - 1].ty
+        val ds = c.ds.share()
+        t = t.or(mkPlaceTemps(c, lp, x.kids[0]))
+        t = t.or(if (mkIsAgg(c, ty) && (mpProp(c.ir, ds, ty, false, false) || !mkIsRead(c, v)))
+          mkHold(lp, mpSlot(c, ty), mkTemps(c, lp, v, true)) else mkTemps(c, lp, v, false))
+      }
+      is MpForm.ForRange -> {
+        t = t.or(mkTemps(c, lp, x.kids[0], false)).or(mkTemps(c, lp, x.kids[1], false))
+        t = t.or(mkStmtTemps(c, true, x.kids, 2, n))
+      }
+      is MpForm.ForChunks -> {
+        val count = mpChunkCount(c.ir, x)
+        for (i in 0u64 until count) {
+          val src = c.ir.node(x.kids[i])
+          t = t.or(mkPlaceTemps(c, lp, src.kids[0]))
+        }
+        t = t.or(mkStmtTemps(c, true, x.kids, count, n))
+      }
+      is MpForm.While -> {
+        val start = if (f.hasMeasure) 2u64 else 1u64
+        for (i in 0u64 until start) { t = t.or(mkTemps(c, true, x.kids[i], false)) }
+        t = t.or(mkStmtTemps(c, true, x.kids, start, n))
+      }
+      else -> {}
+    }
+  }
+  t
+}

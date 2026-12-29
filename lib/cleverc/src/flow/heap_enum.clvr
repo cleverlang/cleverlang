@@ -35,12 +35,27 @@ partial fun mfCollectTypes(core: &MfCore,layout: &Buf<MfLayout>,seeds: &Buf<U64>
     }
   }
   for (j in 0u64 until cells.len) { if (!mfHas(heap,cells[j])) { heap.push(cells[j]) } }
-  MfTables(heap,cells)
+  var listed = Buf<U64>()
+  for (j in 0u64 until heap.len) { if (mfViaList(core,layout,heap[j])) { listed.push(heap[j]) } }
+  MfTables(heap,cells,Buf<Bytes>(),listed)
 }
+// Does an element of the heap `Buf` type t hold anything but plain handles (a cell, a heap enum, a
+// `Buf` of heap elements)? Dropping it can reach further blocks, so the `Buf` goes on the worklist.
+partial fun mfViaList(core: &MfCore,layout: &Buf<MfLayout>,t: U64): Bool {
+  if (!layout[t].heapBuf) { return false }
+  val ty = core.types[t].share()
+  if (ty is MfTy.Buf) {
+    for (j in 0u64 until layout[ty.elem].items.len) { if (!(layout[ty.elem].items[j] is MfDropItem.Handle)) { return true } }
+  }
+  false
+}
+// the worklist number of a listed `Buf` type, after those of the cell types
+partial fun MfTables.bufId(&this,t: U64): FOp = lword((this.cells.len+mfIdx(this.listed,t)).toU128())
 partial fun mfHRel(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hrel$",tb.name(j))
 partial fun mfHShare(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hshare$",tb.name(j))
 partial fun mfHDrop(tb: &MfTables,j: U64): Bytes = ll2(b"clv$hdrop$",tb.name(j))
 partial fun mfHElems(tb: &MfTables,share: Bool,j: U64): Bytes = ll2(if (share) b"clv$eshare$" else b"clv$edrop$",tb.name(j))
+partial fun mfHBlock(tb: &MfTables,j: U64): Bytes = ll2(b"clv$helems$",tb.name(j))
 partial fun mfNilName(tb: &MfTables,j: U64,k: U64): Bytes = ll4(b"clv$nil$",tb.cellName(j),b"$",lnum(k))
 partial fun MfB.ldp(&mut this,p: FOp,off: U64): FOp {
   val d = this.fresh(mfPtr(),b"p",false)
@@ -67,6 +82,11 @@ partial fun MfB.items(&mut this,tb: &MfTables,its: &Buf<MfDropItem>,a: FOp,wl: F
       else { this.call(b"clv$cell$rel",mfArgs3(p,wl,lword(mfIdx(tb.cells,it.content).toU128()))) }
     }
     if (it is MfDropItem.Enm) {
+      if (!share && mfHas(tb.listed,it.ty)) {
+        val h = this.ldp(a,it.off)
+        this.call(b"clv$cell$rel",mfArgs3(h,wl,tb.bufId(it.ty)))
+        continue
+      }
       val p = this.addrOf(a,it.off)
       val k = mfIdx(tb.heap,it.ty)
       if (share) { this.call(mfHShare(tb,k),mfArg(p)) } else { this.call(mfHRel(tb,k),mfArgs(p,wl)) }
@@ -147,7 +167,10 @@ partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8): FFunc {
   val a = b.param(if (kind < 3) b"a" else b"h",0)
   if (kind == 0) {
     val wl = b.param(b"wl",0)
-    if (c.layout[t].heapBuf) {
+    if (mfHas(c.heapTb.listed,t)) {
+      val h = b.ldp(a,0)
+      b.call(b"clv$cell$rel",mfArgs3(h,wl,c.heapTb.bufId(t)))
+    } else if (c.layout[t].heapBuf) {
       val h = b.ldp(a,0)
       b.release(bs,c,t,h,wl,false)
     } else { b.onItems(bs,c,t,a,wl) }
@@ -166,6 +189,13 @@ partial fun mfEnumFunc(bs: &mut Buf<Buf<FI>>,c: &MfEnv,j: U64,kind: U8): FFunc {
     b.call(mfHRel(c.heapTb,j),mfArgs(a,lloc(wl)))
     b.call(b"clv$cells$drain",mfArg(lloc(wl)))
     return b.finish(bs,mfHDrop(c.heapTb,j),1,255)
+  }
+  // release the elements of a block whose last reference is gone; the block is the caller's to free
+  if (kind == 5) {
+    val wl = b.param(b"wl",0)
+    val len = b.ld(a,8,b"len")
+    b.forElems(bs,c,t,a,lword(0),len,wl)
+    return b.finish(bs,mfHBlock(c.heapTb,j),2,255)
   }
   val lo = b.param(b"from",64)
   val hi = b.param(b"to",64)
@@ -187,15 +217,17 @@ partial fun mfCellRel(bs: &mut Buf<Buf<FI>>,c: &MfEnv): FFunc {
   b.release(bs,c,0,p,wl,true)
   b.finish(bs,b"clv$cell$rel",3,255)
 }
-// All dispatch comparisons belong to the enclosing drain loop. Only the
-// calls and nested conditionals are collected into the two branch bodies.
-partial fun MfB.chainCells(&mut this,bs: &mut Buf<Buf<FI>>,tb: &MfTables,j: U64,id: FOp,p: FOp,wl: FOp): Buf<FI> {
-  if (j >= tb.cells.len) { return Buf<FI>() }
-  val name = mfHRel(tb,mfIdx(tb.heap,tb.cells[j]))
-  val here = mfInst(FI.Direct(Buf<U64>(),name,mfArgs(p,wl)))
-  if (j+1 == tb.cells.len) { return here }
+// What releases the contents of each kind of block, a cell's value or a `Buf`'s elements. All
+// dispatch comparisons belong to the enclosing drain loop. Only the calls and nested conditionals
+// are collected into the two branch bodies.
+partial fun MfB.chainKinds(&mut this,bs: &mut Buf<Buf<FI>>,tb: &MfTables,j: U64,id: FOp,block: FOp,p: FOp,wl: FOp): Buf<FI> {
+  val n = tb.cells.len+tb.listed.len
+  if (j >= n) { return Buf<FI>() }
+  val here = mfInst(if (j < tb.cells.len) FI.Direct(Buf<U64>(),mfHRel(tb,mfIdx(tb.heap,tb.cells[j])),mfArgs(p,wl))
+    else FI.Direct(Buf<U64>(),mfHBlock(tb,mfIdx(tb.heap,tb.listed[j-tb.cells.len])),mfArgs(block,wl)))
+  if (j+1 == n) { return here }
   val hit = this.bin(13,64,id,lword(j.toU128()))
-  val rest = this.chainCells(bs,tb,j+1,id,p,wl)
+  val rest = this.chainKinds(bs,tb,j+1,id,block,p,wl)
   val yes = mfBody(bs,here)
   val no = mfBody(bs,rest)
   mfInst(FI.Ite(hit,yes,no))
@@ -217,8 +249,8 @@ partial fun mfDrain(bs: &mut Buf<Buf<FI>>,tb: &MfTables): FFunc {
   val pop = b.collect(outer)
   b.ite(bs,nz,pop,Buf<FI>())
   val id = b.ld(cell,16,b"id")
-  val p = b.addrOf(cell,32)
-  val dispatch = b.chainCells(bs,tb,0,id,p,wl)
+  val p = if (tb.cells.len == 0) cell else b.addrOf(cell,32)
+  val dispatch = b.chainKinds(bs,tb,0,id,cell,p,wl)
   b.code.append(dispatch)
   b.code.push(FI.Hfree(cell))
   b.code.push(FI.Br(b"drain"))
@@ -251,7 +283,7 @@ partial fun mfEnumHelpers(m: &mut FModule,c: &MfEnv) {
     }
   }
   for (j in 0u64 until c.heapTb.heap.len) {
-    val n = if (c.layout[c.heapTb.heap[j]].heapBuf) 5u64 else 3u64
+    val n = if (mfHas(c.heapTb.listed,c.heapTb.heap[j])) 6u64 else if (c.layout[c.heapTb.heap[j]].heapBuf) 5u64 else 3u64
     for (k in 0u64 until n) {
       val f = mfEnumFunc(m.bodies,c,j,k.truncU8())
       m.funcs.push(f)

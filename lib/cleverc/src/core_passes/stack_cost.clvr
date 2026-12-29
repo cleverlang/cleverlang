@@ -17,14 +17,20 @@ data MkGraph(
   val frame: Buf<U64>,
   val rec: Buf<U64>,
   val points: Buf<U64>,
-  val order: Buf<U64>
+  val order: Buf<U64>,
+  // the most bytes of arrays and records that the functions inlined into this one have at one time,
+  // and those functions, outermost first
+  val held: Buf<MkChain>
 )
+// Is a call of `f` expanded in the caller?
+partial fun mkInlined(f: &MpFunc): Bool = (f.flags.isInline || f.flags.inlineAlways) && f.body != 0
+partial fun MkGraph.isInlined(&this, p: &MpProgram, i: U64): Bool = this.points[i] == 0 && mkInlined(p.funcs[i])
 partial fun mkExport(f: &MpFunc): Bool =
   f.name == "main" || f.name == "clever_main" || f.flags.isExport
 partial fun mpStackGraph(p: &MpProgram): MkGraph {
-  val graph = mrGraph(p.ir, p.funcs, Buf<MpPair>(), false)
+  val graph = mrGraph(p.ir, p.funcs, Buf<MpPair>(), true)
   val n = p.funcs.len
-  var ir = p.ir.share()
+  var sizes = mkSizes(p)
   var frame = Buf<U64>.zeros(n)
   var edges = Buf<Buf<U64>>()
   var rec = Buf<U64>.zeros(n)
@@ -34,7 +40,7 @@ partial fun mpStackGraph(p: &MpProgram): MkGraph {
     var es = Buf<U64>()
     if (graph.first[i] == i) {
       val f = p.funcs[i].share()
-      if (f.body != 0) { frame[i] = mpFrameCost(ir, p.datas, f) }
+      if (f.body != 0) { frame[i] = mpFrameCost(sizes, f) }
       if (mkExport(f)) { points[i] = 1 }
       for (j in 0u64 until graph.edges[i].len) {
         val c = graph.edges[i][j]
@@ -55,48 +61,114 @@ partial fun mpStackGraph(p: &MpProgram): MkGraph {
       }
     }
   }
-  MkGraph(graph.first.share(), edges, frame, rec, points, mkOrder(p.funcs, keys))
+  // callees come first, so that each one's own value is there
+  var held = Buf<MkChain>()
+  for (i in 0u64 until n) { held.push(MkChain(0, Buf<U64>())) }
+  for (j in 0u64 until cs.len) {
+    for (k in 0u64 until cs[j].len) {
+      val i = graph.first[cs[j][k]]
+      var best = MkChain(0, Buf<U64>())
+      for (h in 0u64 until edges[i].len) {
+        val c = edges[i][h]
+        if (rec[c] == 0 && mkInlined(p.funcs[c])) {
+          val cost = held[c].cost + mkAlign(mkMemory(sizes, p.funcs[c]), 16)
+          if (cost > best.cost) {
+            var path = mpOne(c)
+            path.append(held[c].path)
+            best = MkChain(cost, path)
+          }
+        }
+      }
+      held[i] = best
+    }
+  }
+  MkGraph(graph.first.share(), edges, frame, rec, points, mkOrder(p.funcs, keys), held)
 }
 data MkChain(val cost: U64, val path: Buf<U64>)
-partial fun mkBelow(
+// chain: the largest sum from the frame of a function on, down to the next check points. out: the
+// largest chain of a function that is not inlined and that it calls, itself or through inlined ones.
+// held: the chain has in it what is inlined into its first function.
+data MkBelow(val chain: MkChain, val out: MkChain, val held: Bool, val done: Bool)
+fun mkNoBelow(done: Bool): MkBelow = MkBelow(MkChain(0, Buf<U64>()), MkChain(0, Buf<U64>()), false, done)
+partial fun mkChains(
+  p: &MpProgram,
   graph: &MkGraph,
   seen: &mut Buf<U64>,
-  memo: &mut Buf<MkChain>,
+  memo: &mut Buf<MkBelow>,
   i: U64
-): MkChain {
-  if (memo[i].path.len != 0) { return memo[i].share() }
-  if (seen[i] != 0) { return MkChain(0, Buf<U64>()) }
+): MkBelow {
+  if (memo[i].done) { return memo[i].share() }
+  if (seen[i] != 0) { return mkNoBelow(true) }
   seen[i] = 1
   var best = MkChain(0, Buf<U64>())
+  var out = MkChain(0, Buf<U64>())
   for (j in 0u64 until graph.edges[i].len) {
     val c = graph.edges[i][j]
     if (graph.points[c] == 0) {
-      val b = mkBelow(graph, seen, memo, c)
-      if (b.cost > best.cost) { best = b }
+      val b = mkChains(p, graph, seen, memo, c)
+      if (b.chain.cost > best.cost) { best = b.chain.share() }
+      var o = b.chain.share()
+      if (graph.isInlined(p, c)) {
+        o = b.out.share()
+        if (o.path.len != 0) {
+          var path = mpOne(c)
+          path.append(o.path)
+          o = MkChain(o.cost, path)
+        }
+      }
+      if (o.cost > out.cost) { out = o }
     }
   }
   seen[i] = 0
   var path = mpOne(i)
   path.append(best.path)
-  val result = MkChain(graph.frame[i] + best.cost, path)
-  if (graph.points[i] == 0) { memo[i] = result.share() }
+  var chain = MkChain(graph.frame[i] + best.cost, path)
+  var held = false
+  // the frame of a function holds what is inlined into it during every call it makes
+  if (!graph.isInlined(p, i)) {
+    val with = graph.frame[i] + graph.held[i].cost + out.cost
+    if (graph.held[i].cost != 0 && out.path.len != 0 && with > chain.cost) {
+      var rest = mpOne(i)
+      for (j in 0u64 until out.path.len) { if (!graph.isInlined(p, out.path[j])) { rest.push(out.path[j]) } }
+      chain = MkChain(with, rest)
+      held = true
+    }
+  }
+  val result = MkBelow(chain, out, held, true)
+  memo[i] = result.share()
   result
 }
+// The names on a chain; a function whose inlined ones count is shown with them.
+partial fun mkPath(p: &MpProgram, graph: &MkGraph, memo: &Buf<MkBelow>, path: &Buf<U64>): Buf<String> {
+  var names = Buf<String>()
+  for (i in 0u64 until path.len) {
+    val k = path[i]
+    val n = p.funcs[k].name.share()
+    if (memo[k].held) {
+      var shown = Buf<String>()
+      for (j in 0u64 until graph.held[k].path.len) { shown.push(mpDisplay(p.funcs[graph.held[k].path[j]].name)) }
+      val what = mpJoin(shown, " and ", false)
+      val d = mpDisplay(n)
+      names.push("${d} (with ${what} inline)")
+    } else { names.push(n) }
+  }
+  names
+}
 partial fun mpStackAnalyze(p: &MpProgram, graph: &MkGraph): Buf<MpStackPoint> {
-  var memo = Buf<MkChain>()
+  var memo = Buf<MkBelow>()
   var seen = Buf<U64>.zeros(p.funcs.len)
   var out = Buf<MpStackPoint>()
-  for (i in 0u64 until p.funcs.len) { memo.push(MkChain(0, Buf<U64>())) }
+  for (i in 0u64 until p.funcs.len) { memo.push(mkNoBelow(false)) }
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     if (graph.first[i] == i && graph.points[i] != 0 && f.body != 0) {
-      val b = mkBelow(graph, seen, memo, i)
+      val b = mkChains(p, graph, seen, memo, i)
       out.push(MpStackPoint(
         f.name.share(),
         f.pos,
         graph.frame[i],
-        b.cost,
-        mrNames(p.funcs, b.path),
+        b.chain.cost,
+        mkPath(p, graph, memo, b.chain.path),
         mkExport(f),
         graph.rec[i] != 0
       ))

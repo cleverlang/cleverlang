@@ -1,20 +1,65 @@
 package cleverc
 
-partial fun LL.tls(&mut this): Bytes {
-  if (this.darwin) { return this.bind(b"load ptr, ptr @clv.local, align 8") }
+partial fun LL.tls(&mut this,system: Bool): Bytes {
+  if (this.darwin || (this.single && !system)) { return this.bind(b"load ptr, ptr @clv.local, align 8") }
   val asm = if (this.arm) b"mrs $0, tpidr_el0" else b"movq %fs:0, $0"
   this.bind(ll3(b"call ptr asm sideeffect \"", asm, b"\", \"=r,~{memory}\"()"))
 }
 partial fun LL.syscall(&mut this,clone: Bool,vs: &Buf<Bytes>): Bytes {
   val asm = if (this.arm) (if (clone) b"svc #0\\0Acbnz x0, 1f\\0Abl sysio_worker\\0Abrk #0\\0A1:" else b"svc #0")
     else if (clone) b"syscall\\0Atestq %rax, %rax\\0Ajnz 1f\\0Acallq sysio_worker\\0Aud2\\0A1:" else b"syscall"
-  val regs = if (this.arm) ll2(if (clone) b"={x0},{x8},0,{x1},{x3}" else b"={x0},{x8},0,{x1},{x2},{x3},{x4},{x5}",b",~{cc},~{memory}")
-    else ll2(if (clone) b"={ax},0,{di},{si},{r8}" else b"={ax},0,{di},{si},{dx},{r10},{r8},{r9}",b",~{rcx},~{r11},~{flags},~{memory}")
+  val regs = if (this.arm) ll2(if (clone && vs.len == 6u64) b"={x0},{x8},0,{x1},{x3},{x2},{x4}" else if (clone) b"={x0},{x8},0,{x1},{x3}" else b"={x0},{x8},0,{x1},{x2},{x3},{x4},{x5}",b",~{cc},~{memory}")
+    else ll2(if (clone && vs.len == 6u64) b"={ax},0,{di},{si},{r8},{dx},{r10}" else if (clone) b"={ax},0,{di},{si},{r8}" else b"={ax},0,{di},{si},{dx},{r10},{r8},{r9}",b",~{rcx},~{r11},~{flags},~{memory}")
   var args = Bytes()
   for (j in 0u64 until vs.len) { lcomma(args); args.append(ll2(b"i64 ", vs[j])) }
   this.bind(ll7(b"call i64 asm sideeffect \"", asm, b"\", \"", regs, b"\"(", args, b")"))
 }
-partial fun LL.privileged(&mut this,name: &Bytes,vs: &Buf<Bytes>): Bytes {
+// The checked unit validates the profile before dispatch. Each Uniform arm uses exactly one LLVM
+// atomic of the declared width and gives the observed value, also on a failed comparison.
+partial fun LL.uniform(&mut this,vs: &Buf<Bytes>): Bytes {
+  if (vs.len != 5u64) { this.fail(); return Bytes() }
+  val shifted = this.bind(ll3(b"shl i64 ", vs[1], b", 4"))
+  val key = this.bind(ll4(b"or i64 ", shifted, b", ", vs[2]))
+  val done = this.fresh(b"atomicDone")
+  val invalid = this.fresh(b"atomicInvalid")
+  var ops = Buf<Bytes>()
+  ops.push(b"load"); ops.push(b"store"); ops.push(b"add"); ops.push(b"xchg"); ops.push(b"compare")
+  ops.push(b"sub"); ops.push(b"and"); ops.push(b"or"); ops.push(b"xor")
+  var labels = Buf<Bytes>()
+  var cases = Bytes()
+  for (w in 0u64 until 4u64) {
+    for (k in 0u64 until ops.len) {
+      val l = this.fresh(b"atomic")
+      if (cases.len > 0u64) { cases.push(32u8) }
+      cases.append(ll4(b"i64 ", lnum((16u64 << w)+k), b", label %", l))
+      labels.push(l)
+    }
+  }
+  this.endBlock(ll7(b"switch i64 ", key, b", label %", invalid, b" [ ", cases, b" ]"))
+  this.label(invalid)
+  this.endBlock(b"unreachable")
+  var values = Bytes()
+  for (w in 0u64 until 4u64) {
+    val bits = 8u64 << w
+    for (k in 0u64 until ops.len) {
+      val l = labels[w*ops.len+k].share()
+      this.label(l)
+      val v = this.resize(64u64,bits,vs[3])
+      var xs = Buf<Bytes>()
+      xs.push(vs[0].share())
+      if (feq(ops[k],b"compare")) { xs.push(this.resize(64u64,bits,vs[4])) }
+      xs.push(v)
+      val r = this.atomic(ops[k],bits,b"seq_cst",xs)
+      val x = if (feq(ops[k],b"store")) b"0" else this.resize(bits,64u64,r)
+      lcomma(values)
+      values.append(ll5(b"[ ", x, b", %", l, b" ]"))
+      this.jump(done)
+    }
+  }
+  this.label(done)
+  this.bind(ll2(b"phi i64 ", values))
+}
+partial fun LL.privileged(&mut this,m: &FModule,u: &LUnit,name: &Bytes,vs: &Buf<Bytes>): Bytes {
   for (j in 0u64 until this.globals.len) {
     if (feq(name,this.globals[j].name)) { return ll2(b"@", name) }
   }
@@ -23,15 +68,17 @@ partial fun LL.privileged(&mut this,name: &Bytes,vs: &Buf<Bytes>): Bytes {
   if (feq(name,b"sysabi_ptr")) { return this.cast(b"inttoptr",b"i64",b"ptr",a) }
   if (feq(name,b"sysabi_tls")) {
     if (this.single) { return this.bind(b"load ptr, ptr @clv.local, align 8") }
-    return this.tls()
+    return this.tls(true)
   }
   if (feq(name,b"sysabi_callback") && this.darwin) { return this.cast(b"ptrtoint",b"ptr",b"i64",b"@sysio_thread") }
-  if (feq(name,b"sysabi_raw") || feq(name,b"sysabi_clone")) {
+  if (feq(name,b"sysabi_uniform")) { return this.uniform(vs) }
+  if (feq(name,b"sysabi_raw") || feq(name,b"sysabi_clone") || feq(name,b"sysabi_cloneJoin")) {
     if (this.darwin) { this.fail(); return Bytes() }
-    return this.syscall(feq(name,b"sysabi_clone"),vs)
+    return this.syscall(!feq(name,b"sysabi_raw"),vs)
   }
   if (feq(name,b"sysabi_install")) {
-    if (this.darwin) { this.emit(ll3(b"store ptr ", a, b", ptr @clv.local, align 8")); return Bytes() }
+    // The dynamic loader owns the platform TLS register.
+    if (this.darwin || u.imports.find(b"sysabi_loader_dlopen") != 0u64) { this.emit(ll3(b"store ptr ", a, b", ptr @clv.local, align 8")); return Bytes() }
     if (this.arm) { this.emit(ll3(b"call void asm sideeffect \"msr tpidr_el0, $0\", \"r,~{memory}\"(ptr ",a,b")")) }
     else {
       var args = Buf<Bytes>()
@@ -40,7 +87,7 @@ partial fun LL.privileged(&mut this,name: &Bytes,vs: &Buf<Bytes>): Bytes {
       for (j in 0u64 until 4u64) { args.push(b"0") }
       this.syscall(false,args)
     }
-    if (this.single) { val p = this.tls(); this.emit(ll3(b"store ptr ", p, b", ptr @clv.local, align 8")) }
+    if (this.single) { val p = this.tls(true); this.emit(ll3(b"store ptr ", p, b", ptr @clv.local, align 8")) }
     return Bytes()
   }
   if (feq(name,b"sysabi_main")) { return this.bind(b"call i64 @sysabi_main()") }
@@ -54,6 +101,13 @@ partial fun LL.privileged(&mut this,name: &Bytes,vs: &Buf<Bytes>): Bytes {
     val fn = this.cast(b"inttoptr",b"i64",b"ptr",a)
     return this.bind(ll9(b"call i64 ", fn, b"(i64 ", vs[1], b", ptr ", vs[2], b", ptr ", vs[3], b")"))
   }
+  if (feq(name,b"sysabi_domainWorker")) { return this.bind(ll5(b"call i64 @domainWorker(ptr ", a, b", i32 ", vs[1], b")")) }
+  if (feq(name,b"sysabi_domainIngress")) { return this.bind(ll5(b"call i8 @domainIngress(ptr ", a, b", ptr ", vs[1], b")")) }
+  if (feq(name,b"sysabi_addon_call")) {
+    val fn = this.cast(b"inttoptr",b"i64",b"ptr",a)
+    return this.bind(ll7(b"call i64 ", fn, b"(i64 ", vs[1], b", i64 ", vs[2], b")"))
+  }
+  if (feq(name,b"sysabi_trap_handler")) { return this.cast(b"ptrtoint",b"ptr",b"i64",b"@sysio_trap_signal") }
   if (feq(name,b"sysabi_jit_handler")) { return this.cast(b"ptrtoint",b"ptr",b"i64",b"@sysio_jit_signal") }
   if (feq(name,b"sysabi_jit_frame")) {
     val x = this.unary(b"frameaddress.p0",b"ptr",b"i32",b"0")
@@ -88,9 +142,10 @@ partial fun LL.privileged(&mut this,name: &Bytes,vs: &Buf<Bytes>): Bytes {
   val order = if (feq(last,b"0")) b"monotonic" else if (feq(last,b"2")) b"acquire"
     else if (feq(last,b"3")) b"release" else if (feq(last,b"4")) b"acq_rel" else if (feq(last,b"5")) b"seq_cst" else b""
   if (order.len == 0u64) { this.fail(); return Bytes() }
-  val narrow = feq(lpart(name,name.len-2u64,name.len),b"32")
-  val op = lpart(name,7u64,if (narrow) name.len-2u64 else name.len)
-  this.atomic(op,if (narrow) 32u64 else 64u64,order,vs)
+  val two = lpart(name,name.len-2u64,name.len)
+  val bits = if (two[1] == 56u8) 8u64 else if (feq(two,b"16")) 16u64 else if (feq(two,b"32")) 32u64 else 64u64
+  val suffix = if (bits == 64u64) 0u64 else if (bits == 8u64) 1u64 else 2u64
+  this.atomic(lpart(name,7u64,name.len-suffix),bits,order,vs)
 }
 
 partial fun LL.hook(&mut this,u: &LUnit,f: &FFunc): Bool {

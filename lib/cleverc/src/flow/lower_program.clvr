@@ -24,7 +24,46 @@ partial fun MfEnv.lowerImport(&this,f: &MfFunc): FImport {
     }
   }
   if (!mmio && f.varArgs.present) { fixed = ps.len-signed.len+1 }
-  FImport(f.name.share(),b"env",ps,this.resultVTys(f.ret),fixed,signed)
+  FImport(f.name.share(),b"env",ps,this.importResults(f),fixed,signed)
+}
+// An `extern` the compiler itself supplies: the operations of the scheduler and the locks, and the
+// platform symbols of the embedded I/O runtime, names no program may declare.
+partial fun mfRuntimeExtern(f: &MfFunc): Bool =
+  f.origin is MfModuleOrigin.System || lprefix(f.name,b"clv$") || lprefix(f.name,b"sysabi_") || lprefix(f.name,b"sysio_") ||
+  lprefix(f.name,b"clever_io_") || lprefix(f.name,b"clever_fs_") || lprefix(f.name,b"clever_net_") || lprefix(f.name,b"clever_jit_")
+// Does the host function f return `Bool`s by value? Such a result is received as the byte it is,
+// since a C `bool` that is neither 0 nor 1 is undefined before any check can read it, and checked
+// in the `$checked` wrapper.
+partial fun MfEnv.boolBytes(&this,f: &MfFunc): Bool {
+  if (!f.isExtern || mfRuntimeExtern(f)) { return false }
+  val t = this.core.types[f.ret].share()
+  if (t is MfTy.Tuple) {
+    for (j in 0u64 until t.elems.len) { if (this.core.types[t.elems[j]].share() is MfTy.Bool) { return true } }
+  }
+  t is MfTy.Bool
+}
+// `f$taskK$spawn` starts a task of this program, so what it writes crosses no host boundary.
+partial fun mfSpawnExtern(f: &MfFunc): Bool = f.isExtern && f.isSuspend && mfSuffix(f.name,b"$spawn")
+// The variables whose address the body gives to a task.
+partial fun MfCore.spawnMutVars(&this,body: U64): Buf<Bytes> {
+  var out = Buf<Bytes>()
+  var ids = Buf<U64>()
+  this.walkExpr(body,ids)
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (e is MfExpr.Call && mfSuffix(e.callee,b"$spawn")) {
+      for (k in 0u64 until e.args.len) {
+        val a = e.args[k]
+        if (a is MfCallArg.RefMut) { out.push(this.root(a.p)) }
+      }
+    }
+  }
+  out
+}
+partial fun MfEnv.importResults(&this,f: &MfFunc): Buf<FTy> {
+  var ts = this.resultVTys(f.ret)
+  if (this.boolBytes(f)) { for (j in 0u64 until ts.len) { if (ts[j].w == 1 && ts[j].lanes == 0) { ts[j] = mfBv(8) } } }
+  ts
 }
 partial fun MfLower.negated(&mut this,c: &MfEnv,id: U64): FOp {
   val e = c.core.exprs[id].share()
@@ -49,7 +88,8 @@ partial fun MfLower.negated(&mut this,c: &MfEnv,id: U64): FOp {
   lloc(d)
 }
 partial fun MfLower.wrapper(&mut this,c: &MfEnv,f: &MfFunc,g: &FFunc,target: Bytes) {
-  if (f.isExport && !f.isExtern) { this.hostParams(c,f,false) }
+  var copies = mfCopies()
+  if (f.isExport && !f.isExtern) { this.hostParams(c,f,false,copies) }
   for (j in 0u64 until f.requires.len) {
     val r = f.requires[j].share()
     val pos = if (r.pos.line == 0 && r.pos.col == 0) f.pos else r.pos
@@ -77,11 +117,32 @@ partial fun MfLower.wrapper(&mut this,c: &MfEnv,f: &MfFunc,g: &FFunc,target: Byt
     this.emit(FI.Bin(next,0,64,lloc(ops),lword(1)))
     this.emit(FI.Store(64,mfAddr(p,16),lloc(next)))
   } else if (f.isExtern) {
-    this.emit(FI.Extern(rs,target,mfLocals(g.params)))
+    if (c.boolBytes(f)) { this.boolResults(c,f,g,target,rs) }
+    else { this.emit(FI.Extern(rs,target,mfLocals(g.params))) }
     this.hostResult(c,f,g,ret)
   }
-  else { this.emit(FI.Direct(rs,target,mfLocals(g.params))) }
+  else { this.emit(FI.Direct(rs,target,copies.args(g.params))) }
   this.emit(FI.Ret(ret))
+}
+// The call of a host function whose `Bool` results arrive as bytes: a public one is checked, a
+// secret one normalized without a branch (its low bit).
+partial fun MfLower.boolResults(&mut this,c: &MfEnv,f: &MfFunc,g: &FFunc,target: Bytes,rs: &Buf<U64>) {
+  val ts = c.importResults(f)
+  var raws = Buf<U64>()
+  for (j in 0u64 until ts.len) { raws.push(this.fresh(ts[j],b"raw",false)) }
+  this.emit(FI.Extern(raws.share(),target,mfLocals(g.params)))
+  val l = c.core.labels[f.retLabels].share()
+  val saved = this.atSite(f.pos,ll3(b"result of extern `",f.name,b"`"))
+  for (j in 0u64 until rs.len) {
+    if (g.results[j].w == 1 && ts[j].w == 8) {
+      var secret = false
+      if (l is MfLabels.Tuple) { secret = j < l.elems.len && c.labelsSecret(l.elems[j]) }
+      else { secret = j == 0 && c.labelsSecret(f.retLabels) }
+      if (!secret) { this.check(17,8,lloc(raws[j]),FOp(8,1),b"bad",12) }
+      this.emit(FI.Trunc(rs[j],8,1,lloc(raws[j])))
+    } else { this.emit(FI.Mov(rs[j],lloc(raws[j]))) }
+  }
+  this.st.here = saved
 }
 partial fun MfLower.param(&mut this,c: &MfEnv,p: &MfParam,g: &mut FFunc) {
   val secret = c.labelsSecret(p.labels) || c.tySecret(p.ty)
@@ -127,6 +188,7 @@ partial fun mfLowerFunc(m: &mut FModule,notes: &mut MfNotes,c: &MfEnv,f: &MfFunc
   if (!g.sret) { g.results = c.resultVTys(f.ret) }
   if (wrapper) { b.wrapper(c,f,g,target) }
   else {
+    b.spawnMut = c.core.spawnMutVars(f.body.id)
     if (c.opts.assumes) { b.assumeEntry(c,f) }
     if (f.recGroup.len != 0) {
       for (j in 0u64 until f.decreases.len) {

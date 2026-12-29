@@ -225,13 +225,12 @@ partial fun ElabContext.elabMapMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U6
   if (pt == null) { return Ok(null) }
   if (this.a.types.mapInfo(pt) == null) { return Ok(null) }
   val rp = r.position()
-  // A `String` key is evaluated before the call: the receiver's indices come first, bound when
-  // the key may have an effect (`ms[f()].get(g())`).
-  if (args.len != 0u64 && mapKeyed(m) && this.stringKeyed(pt)) {
-    if (!this.sx.quietSyntax(args[0].value)) {
+  // A `String` key is evaluated before the call: the receiver's indices come first, held in
+  // temporaries when the key may have an effect (`ms[f()].get(g())`).
+  if (args.len != 0u64 && this.stringKeyed(pt)) {
+    if (!this.sx.plainKey(args[0].value)) {
       var ss = Buf<U64>()
-      var k = 0u64
-      val held = this.sx.bindIndices(recv,ss,k)
+      val held = this.sx.holdIndices(recv,ss)
       if (ss.len != 0u64) {
         val call = this.sx.addExpr(SyntaxExpr.MethodCall(p,held,corePart(m,0u64,m.len),args.share()))
         ss.push(this.sx.addStmt(SyntaxStmt.Expr(p,call)))
@@ -244,6 +243,34 @@ partial fun ElabContext.elabMapMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U6
   val l = Local(Bytes(),pt,placed.kind ?: LocalKind.Val,rp)
   val view = this.sx.addExpr(SyntaxExpr.Field(rp,recv,b"$map"))
   this.elabMapCall(h,p,rp,l,b"this field",view,false,m,args,exp)
+}
+fun SyntaxArena.plainKey(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.StrLit) { return e.exprs.len == 0u64 }
+  if (e is SyntaxExpr.Field) { return this.exprs[e.recv].share() is SyntaxExpr.Ident }
+  e is SyntaxExpr.Ident
+}
+// The place `id` with each index held in a temporary, declared in `ss` in order of evaluation.
+partial fun SyntaxArena.holdIndices(&mut this,id: U64,ss: &mut Buf<U64>): U64 {
+  val e = this.exprs[id].share()
+  if (e is SyntaxExpr.Field) {
+    val b = this.holdIndices(e.recv,ss)
+    return this.addExpr(SyntaxExpr.Field(e.pos,b,e.name.share()))
+  }
+  if (e is SyntaxExpr.Index) {
+    val b = this.holdIndices(e.arr,ss)
+    val i = this.exprs[e.idx].share()
+    var held = i is SyntaxExpr.IntLit
+    if (i is SyntaxExpr.Ident) { held = corePrefix(i.name,b"idx$") }
+    if (held) { return this.addExpr(SyntaxExpr.Index(e.pos,b,e.idx)) }
+    val p = i.position()
+    val n = coreCat(b"idx$",coreNat(ss.len))
+    val t = if (this.needsContext(e.idx)) Some(this.addType(SyntaxTypeExpr.Named(p,b"U64"))) else null
+    ss.push(this.addStmt(SyntaxStmt.ValDecl(p,n.share(),t,e.idx)))
+    val x = this.ident(p,n)
+    return this.addExpr(SyntaxExpr.Index(e.pos,b,x))
+  }
+  id
 }
 // `share` is the one of every heap field, and `clear` needs a variable.
 fun mapPlaceMethod(m: &Bytes): Bool =

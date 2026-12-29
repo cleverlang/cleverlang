@@ -23,6 +23,36 @@ partial fun MfCore.cowRet(&this,id: U64,stmt: Bool): Bool {
   }
   false
 }
+// Can evaluating one of `ids` leave the expression it is an operand of, by a `return` (a
+// propagated `?` is one) or a `break`?
+partial fun MfCore.exitsIn(&this,ids: &Buf<U64>): Bool {
+  for (j in 0u64 until ids.len) {
+    val e = this.exprs[ids[j]].share()
+    if (e is MfExpr.Block && (this.retHere(e.stmts) || this.stmtsBreak(e.stmts))) { return true }
+  }
+  false
+}
+partial fun MfCore.exitsE(&this,id: U64): Bool {
+  var ids = Buf<U64>()
+  this.walkExpr(id,ids)
+  this.exitsIn(ids)
+}
+partial fun MfCore.exitsP(&this,id: U64): Bool {
+  var ids = Buf<U64>()
+  this.walkPlace(id,ids)
+  this.exitsIn(ids)
+}
+partial fun MfCore.exitsArg(&this,a: &MfCallArg): Bool {
+  if (a is MfCallArg.Val) { return this.exitsE(a.e) }
+  if (a is MfCallArg.RefTemp) { return this.exitsE(a.e) }
+  if (a is MfCallArg.Ref) { return this.exitsP(a.p) }
+  if (a is MfCallArg.RefMut) { return this.exitsP(a.p) }
+  false
+}
+partial fun MfCore.laterExit(&this,es: &Buf<U64>,start: U64): Bool {
+  for (j in start until es.len) { if (this.exitsE(es[j])) { return true } }
+  false
+}
 partial fun MfCore.cowWriteChain(&this,id: U64): Buf<Bytes> {
   val p = this.places[id].share()
   if (p is MfPlace.Field) { return this.cowWriteChain(p.base) }
@@ -111,7 +141,7 @@ partial fun MfEnv.cowSummary(&this,f: &MfFunc): MfCowSum {
       }
       if (stmt) {
         val adds = this.cowAdds(this.core.stmts[id])
-        for (q in 0u64 until adds.len) { if (!ks.hits(adds[q])) { est.push(adds[q].share()) } }
+        for (q in 0u64 until adds.len) { if (!ks.hits(adds[q]) && !mfContainsKey(est,adds[q])) { est.push(adds[q].share()) } }
       }
     }
     for (j in 0u64 until est.len) {
