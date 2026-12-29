@@ -33,8 +33,9 @@ partial fun PhaseTimes.show(&this,err: &mut Out) {
   printMs(err,"emit",this.emit)
   err.println("[flow] funcs=${this.stats.total} hits=${this.stats.hits} folded=${this.stats.folded} stored=${this.stats.stored}".utf8)
 }
-// direct: the module goes to lib/nat in this process, which has its own optimizer
-data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false)
+// direct: the module goes to lib/nat in this process, which has its own optimizer.
+// quick (-O1): it goes there as lowered, without the Flow passes and without the facts for them.
+data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false,val quick: Bool = false)
 partial fun MirrorOptions.store(&this,c: &mut Clock): PreludeStore {
   val dir = if (this.cache == "") "${this.root}lib/cleverc/out" else this.cache.share()
   PreludeStore(dir,".tmp${c.now()}")
@@ -94,7 +95,7 @@ suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: 
     m = mfEmptyModule(Bytes())
   }
   val semantic = opts.direct && opts.dev
-  env.opts.assumes = opts.optimize
+  env.opts.assumes = opts.optimize && !opts.quick
   env.opts.unroll = opts.optimize && !opts.dev && options.on(b"expand") && !semantic
   val err = mfLowerProgramWith(env,triple,m,notes)
   if (err.len != 0) { return Err(String(err)) }
@@ -102,7 +103,7 @@ suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: 
   if (gpu.len != 0) { return Err(String(gpu)) }
   if (opts.direct && !opts.requireNoAbort) { m = natEntryUnit(m) }
   val dtlower = t.tick(c); t.lower += dtlower
-  if (opts.optimize) {
+  if (opts.optimize && !opts.quick) {
     var linear = 0u64; var sched = 0u64; var stats = MfStats(0,0,0,0)
     val msg = if (semantic) natFlowOptimize(fs,m,opts.cache,opts.jobs,c,linear,stats)
       else mfCachedOptimize(fs,m,options,opts.dev,opts.cache,opts.jobs,c,linear,sched,stats)
@@ -113,8 +114,10 @@ suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: 
   val legal = mfLegalizeC(m)
   if (legal.len != 0) { return Err(String(legal)) }
   mfTailRec(m,true)
-  val report = mfReport(env.core.program,m,true)
-  if (opts.requireNoAbort && !report.ok) { return Err(String(coreJoin(report.lines,b"\n"))) }
+  if (opts.requireNoAbort) {
+    val report = mfReport(env.core.program,m,true)
+    if (!report.ok) { return Err(String(coreJoin(report.lines,b"\n"))) }
+  }
   val dtlegal = t.tick(c); t.legal += dtlegal
   Ok(m)
 }
