@@ -80,6 +80,8 @@ that constants are computed with; new functions; a change of effects or recursio
 functions that use more than about a quarter of the program. Programs with `generate`
 lines always do. `--time` says which it was (`[slice]`) and what was reused (`[incr]`).
 `tests/mirror/exe_incr_cache.py` compares each kind of edit with a clean build.
+`tests/mirror/exe_fold.py` checks which functions share their code, and that a function of
+secrets never does with one of public values.
 
 | ms, M5 Max, load average 9 to 12 | no cache | first build | first edit | next edits |
 | --- | --- | --- | --- | --- |

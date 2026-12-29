@@ -15,7 +15,7 @@ import nat.{M,NONE,PackMaps,shardModule,putWords,takeWords,FF_MAYALIAS,O_STORE,T
 // (natTables), in the order of the functions, and a task meets only tables it knows.
 
 const NS_TRAPS: U64 = 1u64     // Linear has something to remove
-const NS_WIDE: U64 = 2u64      // 128-bit integers: legalize the whole module
+const NS_WIDE: U64 = 2u64      // 128-bit integers: legalize it
 const NS_PRIMS: U64 = 4u64
 const NS_SCALAR: U64 = 8u64    // vectors that lib/nat cannot keep
 const NS_VECSIG: U64 = 16u64
@@ -58,9 +58,9 @@ partial fun NatScan.body(&mut this,bs: &Buf<Buf<FI>>,names: &FlowIndex,id: U64) 
   for (k in 0u64 until bs[id].len) { this.inst(bs,names,bs[id][k]) }
 }
 partial fun NatScan.func(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc) {
+  if (natNeed(m,f).wide) { this.flags = this.flags | NS_WIDE }
   this.body(m.bodies,names,f.body)
   for (k in 0u64 until f.locals.len) {
-    if (f.locals[k].t.w == 128) { this.flags = this.flags | NS_WIDE }
     if (f.locals[k].t.lanes != 0) { this.flags = this.flags | NS_VEC }
   }
 }
@@ -90,7 +90,6 @@ partial fun natScanWork(m: &FModule,names: &FlowIndex,skip: &Bytes,next: &Atomic
         val own = natOwn(m,j)
         if (own.funcs.len != 0) { s.func(own,names,own.funcs[0]) }
       }
-      for (k in 0u64 until m.funcs[j].results.len) { if (m.funcs[j].results[k].w == 128) { s.flags = s.flags | NS_WIDE } }
       if ((s.flags & NS_VEC) != 0) {
         if (mfVecSignature(m.funcs[j])) { s.flags = s.flags | NS_VECSIG }
         val own = natOwn(m,j)
@@ -142,10 +141,14 @@ suspend fun natScanOf(m: &FModule,names: &FlowIndex,skip: &Bytes,jobs: U64): Buf
 }
 
 // ---- one function ----
-// heads: the functions to compile in their order, without code, as they are after legalization.
-// src: their numbers in the lowered module. names: of the lowered module. hits: cached results.
-data NatPar(val heads: FModule,val src: Buf<U64>,val flags: Buf<U64>,val names: FlowIndex,val u: NatNames,val recursive: Bytes,
-  val stack: U64,val scalar: Bytes,val wide: Bool,val tidy: Bool,val keep: Bool,val tables: Buf<FData>,val hits: Buf<Bytes>)
+// heads: the functions to compile in their order, without code, as their callers see them. Only the
+// functions with 128-bit values are legalized (natMeet in natir.clvr); legal: the heads that those
+// see until then, their own and those of their callees. src: the numbers in the lowered module.
+// names: of the lowered module. rep: by function of it, the one that stands for it (nat_fold.clvr).
+// moved, by function to compile: 1 if it calls one that another stands for. secret: its
+// natSecretFlags. hits: cached results.
+data NatPar(val heads: FModule,val legal: FModule,val src: Buf<U64>,val flags: Buf<U64>,val names: FlowIndex,val u: NatNames,val recursive: Bytes,
+  val rep: Buf<U64>,val moved: Bytes,val secret: Buf<U64>,val stack: U64,val scalar: Bytes,val tidy: Bool,val keep: Bool,val tables: Buf<FData>,val hits: Buf<Bytes>)
 fun natWideCfg(): MfCfg = MfCfg(64,true,true,false,true,true,true)
 
 // Linear (when there is a check to remove), then ghost code and zero fills. A cached result is
@@ -177,9 +180,28 @@ partial fun natTidy(p: &NatPar,own: &mut FModule,q: U64,piece: &mut Buf<U8>): Bo
   own.funcs[0] = f
   true
 }
-partial fun natLegal(p: &NatPar,own: &mut FModule,scalar: Bool,wide: Bool): Bytes {
+partial fun natCheckLegal(p: &NatPar,own: &FModule): Bytes {
+  val bad = mfValidateFunc(own.bodies,p.legal,p.u.names,p.u.segments,own.funcs[0],MfValidation(64,true,true))
+  if (bad.len == 0) bad else ll4(b"invalid Flow in `",own.funcs[0].name,b"`: ",bad)
+}
+// call the functions that stand for others
+partial fun natMove(m: &FModule,p: &NatPar,own: &mut FModule) {
+  for (j in 0u64 until own.bodies.len) {
+    for (k in 0u64 until own.bodies[j].len) {
+      val i = own.bodies[j][k].share()
+      if (i is FI.Direct) {
+        val z = p.names.find(i.name)
+        if (z != 0) { if (p.rep[z-1] != z-1) { own.bodies[j][k] = FI.Direct(i.ds.share(),lcopy(m.funcs[p.rep[z-1]].name),i.args.share()) } }
+      } else if (i is FI.Par) {
+        val z = p.names.find(i.name)
+        if (z != 0) { if (p.rep[z-1] != z-1) { own.bodies[j][k] = FI.Par(lcopy(m.funcs[p.rep[z-1]].name),i.ctx,i.count) } }
+      }
+    }
+  }
+}
+partial fun natLegal(p: &NatPar,own: &mut FModule,q: U64): Bytes {
   var f = own.funcs[0].share()
-  if (scalar) {
+  if (p.scalar[q] != 0) {
     var tables = Buf<FData>()
     for (k in 0u64 until p.tables.len) { tables.push(FData(lcopy(p.tables[k].name),lcopy(p.tables[k].bytes),p.tables[k].align)) }
     val err = mfScalarizeFunc(own.bodies,f,tables)
@@ -187,7 +209,8 @@ partial fun natLegal(p: &NatPar,own: &mut FModule,scalar: Bool,wide: Bool): Byte
     if (err.len != 0) { return err }
     if (tables.len != p.tables.len) { return b"a table outside of the scan" }
   }
-  if (wide) {
+  val need = natNeed(own,f)
+  if (need.wide) {
     mfUnswitchFunc(own.bodies,f,Buf<U64>())
     var one = mfEmptyModule(Bytes())
     one.funcs.push(f)
@@ -195,9 +218,15 @@ partial fun natLegal(p: &NatPar,own: &mut FModule,scalar: Bool,wide: Bool): Byte
     own = mfEmptyModule(Bytes())
     val err = mfLegalizeFunc(one,natWideCfg())
     own = one
-    return err
+    if (err.len != 0) { return err }
+    val bad = natCheckLegal(p,own)
+    if (bad.len != 0) { return bad }
+    var g = own.funcs[0].share()
+    natMeet(p.heads,p.u.names,own.bodies,g,mfParams(p.heads.funcs[q]),p.heads.funcs[q].results)
+    own.funcs[0] = g
+    return Bytes()
   }
-  if (natNeed(own,f).prim) {
+  if (need.prim) {
     mfExpandPrims(own.bodies,f,true,false)
     own.funcs[0] = f.share()
   }
@@ -210,12 +239,15 @@ partial fun natBuildOne(m: &FModule,p: &NatPar,w: &mut M,q: U64,piece: &mut Buf<
     var st = mfLeg(natWideCfg(),Buf<Buf<FI>>())
     own.funcs.push(st.s.divHelper())
     own.bodies = st.s.bodies.share()
+    val bad = natCheckLegal(p,own)
+    if (bad.len != 0) { return String(bad) }
   } else {
     own = natOwn(m,p.src[q])
     if (own.funcs.len == 0) { return "Flow of a function is nested too deeply" }
     val name = own.funcs[0].name.share()
     if (p.tidy && !natTidy(p,own,q,piece)) { return "Flow.Linear worker failed" }
     own.funcs[0].name = name.share()
+    if (p.moved[q] != 0) { natMove(m,p,own) }
     var bad = mfCheckMulhi(own)
     if (bad.len == 0) {
       bad = mfValidateFunc(own.bodies,m,p.names,p.u.segments,own.funcs[0],MfValidation(0,false,false))
@@ -223,16 +255,13 @@ partial fun natBuildOne(m: &FModule,p: &NatPar,w: &mut M,q: U64,piece: &mut Buf<
     }
     if (bad.len != 0) { return String(bad) }
     mfTailRec(own,true)
-    val err = natLegal(p,own,p.scalar[q] != 0,p.wide)
+    val err = natLegal(p,own,q)
     if (err.len != 0) { return String(err) }
-  }
-  if (p.wide) {
-    val bad = mfValidateFunc(own.bodies,p.heads,p.u.names,p.u.segments,own.funcs[0],MfValidation(64,true,true))
-    if (bad.len != 0) { return String(ll4(b"invalid Flow in `",own.funcs[0].name,b"`: ",bad)) }
   }
   own.limits = p.heads.limits
   val s = natFunction(w,own,p.u,0,p.u.first+q,p.stack,p.recursive[q] != 0,false)
   if (s is Err) { return s.error.share() }
+  w.fFlags[p.u.first+q] = w.fFlags[p.u.first+q] | p.secret[q]
   ""
 }
 // Records: number, length, 1, attributes and borrow facts, the piece to cache, packFn's record;
@@ -355,6 +384,16 @@ partial fun natHead(f: &FFunc,scalar: Bool,wide: Bool): FFunc {
   }
   h
 }
+// the head of a function as its callers see it: only 128-bit values are split
+partial fun natSplitHead(f: &FFunc): FFunc {
+  val ts = natFlat(mfParams(f))
+  var h = f.share()
+  h.params = Buf<U64>()
+  h.locals = Buf<FLocal>()
+  for (k in 0u64 until ts.len) { h.params.push(k); h.locals.push(FLocal(k,b"p",ts[k],false,0)) }
+  h.results = natFlat(f.results)
+  h
+}
 partial fun natTables(m: &FModule,j: U64,tables: &mut Buf<FData>) {
   var own = natOwn(m,j)
   if (own.funcs.len == 0) { return }
@@ -362,22 +401,14 @@ partial fun natTables(m: &FModule,j: U64,tables: &mut Buf<FData>) {
   val err = mfScalarizeFunc(own.bodies,f,tables)
 }
 // What natModuleJobs decides before it builds a function. The functions that the entry reaches are
-// numbered as in p.src; with 128-bit integers the division function follows them. The module g has
+// numbered as in p.src; if one has 128-bit integers, the division function follows them. The module g has
 // the data segments, the arguments (from global `args`) and the declarations.
 data NatPlan(val p: NatPar,val datas: Buf<FData>,val stack: Bool,val args: U64,val main: U32,val scan: Buf<NatScan>)
-partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,args: &Buf<Bytes>,tidy: Bool,keep: Bool): Result<NatPlan,String> {
+partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,rep: Buf<U64>,args: &Buf<Bytes>,tidy: Bool,keep: Bool): Result<NatPlan,String> {
   // only what the entry reaches is compiled
   val entry = names.find(b"clever_main")
   if (entry == 0) { return Err("expected main(io: Io)") }
-  var place = Buf<U64>.zeros(m.funcs.len)
-  var todo = mfOne(entry-1)
-  while (todo.len != 0) {
-    val j = todo.pop()!!
-    if (place[j] == 0) {
-      place[j] = 1
-      for (k in 0u64 until scan[j].calls.len) { if (place[scan[j].calls[k]/2] == 0) { todo.push(scan[j].calls[k]/2) } }
-    }
-  }
+  var place = natReached(scan,rep,entry-1)
   var src = Buf<U64>()
   var flags = Buf<U64>()
   var all = 0u64
@@ -405,25 +436,53 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,ar
   var heads = mfEmptyModule(Bytes())
   heads.limits = m.limits
   heads.imports = m.imports.share()
-  for (q in 0u64 until n) { heads.funcs.push(natHead(m.funcs[src[q]],scalar[q] != 0,wide)) }
+  for (q in 0u64 until n) { heads.funcs.push(natHead(m.funcs[src[q]],scalar[q] != 0,false)) }
+  var legal = mfEmptyModule(Bytes())
   if (wide) {
+    legal = heads.share()
+    var seen = Bytes.zeros(n)
+    for (q in 0u64 until n) {
+      if ((flags[q] & NS_WIDE) != 0) {
+        seen[q] = 1
+        for (k in 0u64 until scan[src[q]].calls.len) {
+          val z = place[rep[scan[src[q]].calls[k]/2]]
+          if (z != 0) { seen[z-1] = 1 }
+        }
+      }
+    }
+    for (q in 0u64 until n) {
+      if (seen[q] != 0) { legal.funcs[q] = natHead(m.funcs[src[q]],scalar[q] != 0,true) }
+      if ((flags[q] & NS_WIDE) != 0) { val h = natSplitHead(heads.funcs[q]); heads.funcs[q] = h }
+    }
+    for (k in 0u64 until heads.imports.len) {
+      heads.imports[k].params = natFlat(heads.imports[k].params)
+      heads.imports[k].results = natFlat(heads.imports[k].results)
+    }
     if (names.find(mfDivName(64)) != 0) { return Err("Legalize: function name ${String(mfDivName(64))} is reserved") }
     var st = mfLeg(natWideCfg(),Buf<Buf<FI>>())
-    heads.funcs.push(natHead(st.s.divHelper(),false,false))
-    val err = mfLegalizeImports(heads,natWideCfg())
+    val div = natHead(st.s.divHelper(),false,false)
+    heads.funcs.push(div.share())
+    legal.funcs.push(div)
+    val err = mfLegalizeImports(legal,natWideCfg())
     if (err.len != 0) { return Err(String(err)) }
-    val msg = mfValidateImports(heads,MfValidation(64,true,true))
+    val msg = mfValidateImports(legal,MfValidation(64,true,true))
     if (msg.len != 0) { return Err(String(msg)) }
   }
+  val hidden = natSecrets(m)
+  var secret = Buf<U64>()
+  var moved = Bytes.zeros(n+1)
   var succ = Buf<Buf<U64>>()
   for (q in 0u64 until heads.funcs.len) {
     var ids = Buf<U64>()
     if (q < n) {
       for (k in 0u64 until scan[src[q]].calls.len) {
         val x = scan[src[q]].calls[k]
-        if (x%2 == 0) { ids.push(place[x/2]-1) }
+        if (x%2 == 0) { ids.push(place[rep[x/2]]-1) }
+        if (rep[x/2] != x/2) { moved[q] = 1 }
       }
+      secret.push(natSecretFlags(m.funcs[src[q]],hidden[src[q]] != 0))
     }
+    if (q == n) { secret.push(0) }
     succ.push(ids)
   }
   val edges = MfEdges(mfNames(heads),succ)
@@ -434,7 +493,7 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,ar
   val stack = natDeclareAll(g,u,heads,datas,graph.out,true)?
   val at = natArgs(g,datas.len,stack,args,u)?
   val main = g.newFn(b"main",T_I64,Buf<U32>())
-  var p = NatPar(heads.share(),src.share(),flags.share(),names,u.share(),graph.out.share(),u.globals+datas.len,scalar,wide,tidy,keep,tables,Buf<Bytes>())
+  var p = NatPar(heads.share(),legal,src.share(),flags.share(),names,u.share(),graph.out.share(),rep,moved,secret,u.globals+datas.len,scalar,tidy,keep,tables,Buf<Bytes>())
   for (q in 0u64 until n) { p.hits.push(Bytes()) }
   Ok(NatPlan(p,datas,stack,at,main,scan))
 }
@@ -465,11 +524,14 @@ partial fun NatPlan.finish(&this,g: &mut M,args: U64): Result<Bool,String> {
 suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: &Buf<Bytes>,tidy: Bool,dir: &String,jobs: U64,stats: &mut MfStats): Result<Bool,String> {
   val names = mfNames(m)
   val scan = natScan(m,names,jobs)
-  val plan = natPlan(g,m,names,scan,args,tidy,tidy && dir != "")?
+  val rep = natFoldScan(m,names,scan.share(),jobs)
+  val folded = natFolded(rep)
+  val plan = natPlan(g,m,names,scan,rep,args,tidy,tidy && dir != "")?
   var p = plan.p.share()
   val n = p.src.len
   // otherwise they are the counts of the Flow optimizer
   if (tidy) { stats = MfStats(n,0,0,0) }
+  stats.folded += folded
   var weight = 0u64
   val queue = plan.queue(Bytes(),weight)
   val width = natWidth(jobs,weight,queue.len)
@@ -501,6 +563,18 @@ partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<B
       at += parts[k][at+1].toU64()
     }
   }
+  // the instructions of all functions; growing copies them again and again
+  var count = 0u64
+  for (q in 0u64 until n) {
+    if (part[q] != 0) {
+      val k = part[q]-1
+      if (parts[k][start[q]+2] != 0) {
+        val at = start[q]+10+parts[k][start[q]+9].toU64()
+        count += parts[k][at+1+(parts[k][at].toU64()+3)/4+4].toU64()
+      }
+    }
+  }
+  g.reserveInsts(count+1000)   // and main
   val suffix = ".tmp${c.now()}"
   for (q in 0u64 until n) {
     if (skip.len != 0 && skip[q] != 0) { continue }
