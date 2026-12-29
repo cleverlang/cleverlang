@@ -2,22 +2,25 @@ package cleverc
 
 // runData. foldExpr prepends types, so reverse the complete accumulation
 // for one function, and the individual accumulations for constants and laws.
+partial fun mpIsBlock(f: &MpForm): Bool = f is MpForm.Block
+partial fun mpIsLet(f: &MpForm): Bool = f is MpForm.Let
 partial fun mmExprTypes(ir: &MpIR, roots: &Buf<U64>, full: Bool, out: &mut Buf<U64>) {
   var ids = Buf<U64>()
   for (i in 0u64 until roots.len) { mpWalk(ir, roots[i], ids) }
   for (i in 0u64 until ids.len) {
-    val x = ir.node(ids[ids.len - i - 1])
+    val k = ids[ids.len - i - 1] - 1
     if (full) {
-      if (x.form is MpForm.Block) {
-        for (j in 1u64 until x.kids.len) {
-          val s = ir.node(x.kids[x.kids.len - j - 1])
-          if (s.form is MpForm.Let) { out.push(s.ty) }
+      if (mpIsBlock(ir.nodes[k].form)) {
+        val n = ir.nodes[k].kids.len
+        for (j in 1u64 until n) {
+          val s = ir.nodes[k].kids[n - j - 1] - 1
+          if (mpIsLet(ir.nodes[s].form)) { out.push(ir.nodes[s].ty) }
         }
       }
-      val q = mpQuery(x.form)
+      val q = mpQuery(ir.nodes[k].form)
       if (q != 0) { out.push(q) }
     }
-    out.push(x.ty)
+    out.push(ir.nodes[k].ty)
   }
 }
 partial fun mmFuncTys(ir: &MpIR, f: &MpFunc, out: &mut Buf<U64>) {
@@ -106,7 +109,8 @@ partial fun mmMapProgram(
   ls: &mut Buf<MpLaw>,
   ct: &mut Buf<MpCt>
 ) {
-  for (i in 0u64 until p.funcs.len) { fs.push(mpMapFunc(ir, p.datas, m, p.funcs[i], false)) }
+  var k = mpKeep(if (m.mode == "inst") "inst" else "")
+  for (i in 0u64 until p.funcs.len) { fs.push(mpMapKept(ir, p.datas, m, k, p.funcs[i])) }
   for (i in 0u64 until p.consts.len) {
     val c = p.consts[i].share()
     val t = mpMapTy(ir, p.datas, m.mode, m.sigma, c.ty)
@@ -122,7 +126,7 @@ partial fun mmMapProgram(
   }
   for (i in 0u64 until p.ctFuncs.len) {
     val c = p.ctFuncs[i].share()
-    ct.push(MpCt(c.name.share(), mpMapFunc(ir, p.datas, m, c.f, false)))
+    ct.push(MpCt(c.name.share(), mpMapKept(ir, p.datas, m, k, c.f)))
   }
 }
 partial fun mmFix(p: &MpProgram, arena: MpIR, datas: Buf<MpData>, mode: String): MpProgram {
@@ -158,7 +162,10 @@ partial fun mpMonoRunData(prog: MpProgram): Result<MpProgram, String> {
   var count = 0u64
   var out = Buf<MpData>()
   var ir = p.takeIR()
-  for (i in 0u64 until ts.len) { mpGenericUses(ir, p.datas, ts[i], todo) }
+  var seen = Buf<U8>.zeros(ir.tys.len + 1)
+  for (i in 0u64 until ts.len) {
+    if (seen[ts[i]] == 0) { seen[ts[i]] = 1; mpGenericUses(ir, p.datas, ts[i], todo) }
+  }
   var j = 0u64
   while (j < todo.len) {
     val x = todo[j].share()
