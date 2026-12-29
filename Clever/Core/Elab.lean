@@ -12,6 +12,7 @@ import Clever.Core.Recursion
 import Clever.Core.Caps
 import Clever.Core.Mono
 import Clever.Core.Strings
+import Clever.Core.Tail
 import Clever.Core.MapGen
 import Clever.Core.Traits
 import Clever.Core.Derive
@@ -10691,7 +10692,19 @@ structure Snapshot where
   st : St
   /-- The functions whose bodies no other declaration's elaboration reads or follows from. -/
   apart : Std.HashSet String
+  /-- The program finished from that state, for `Tail.again`. -/
+  tail : Tail := default
   deriving Inhabited
+
+/-- What `elabProgramFrom` answers. -/
+structure Elabbed where
+  prog : Program
+  index : Array Index.Entry := #[]
+  /-- With `keep`: the state to start from next time (`fun _`: it is only made to be written). -/
+  snap : Option (Unit → Snapshot) := none
+  /-- Some: every step started from the snapshot it was given, and `prog` is that one's
+  finished program (`Snapshot.tail`) with these functions for the ones of their names. -/
+  changed : Option (List Changed) := none
 
 private def Snapshot.strip (st : St) : St :=
   { st with decls := [], declIx := {}, extSfx := {}, opSfx := {}, hiddenErrs := {},
@@ -10763,12 +10776,43 @@ private def elabAgain (f : Syntax.FunDecl) : ElabM Unit := do
                  callGraph := old.callGraph.map (fun (e : String × List (String × Pos)) =>
                    if e.1 == f.name then entry else e) }
 
+/-- What the steps after the bodies reject in one finished function: `Buf<T>.zeros` in generic
+code, at an instance whose element holds a class of `req` (the value classes with `requires`) or
+an enum with no discriminant 0. -/
+private def badZeros? (req : Std.HashSet String) (datas : RecordEnv) (e : Expr) :
+    Option (Pos × String) :=
+  foldExpr (fun acc x => acc <|> match x with
+    | .sliceOp bt@(.buf et) p .bufZeros _ _ _ =>
+      if tyHasClass req datas et then some (p, zerosMsg bt)
+      else (Ty.noZeroEnum? datas et).map fun en => (p, zerosEnumMsg bt en)
+    | _ => none) none e
+
+/-- `Tail.again` for the functions `fs`, elaborated again in this state (`elabAgain`; `old` is
+the snapshot's), with the checks of single functions that `elabProgramFrom` makes after the
+bodies. The laws are the snapshot's: they were elaborated from the same declarations. -/
+private def tailAgain (old : Snapshot) (decls : List Syntax.Decl) (fs : List Syntax.FunDecl) :
+    ElabM (Option (Program × List Changed)) := do
+  let st ← get
+  let names : Std.HashSet String := fs.foldl (·.insert ·.name) {}
+  let pick (xs : Array Func) := xs.filter (names.contains ·.name)
+  let (was, now) := (pick old.st.funcs, pick st.funcs)
+  unless was.size == names.size && now.size == names.size do return none
+  let req := valueReqClasses decls
+  unless req.isEmpty do
+    for f in now do
+      for e in f.body.toList ++ f.requires.map (·.clause) do
+        if (valueReqWrite? req f.pos e).isSome then return none
+  let some (p, cs) := old.tail.again (was.zip now).toList | return none
+  for c in cs do
+    if c.mono.body.any fun e => (badZeros? req old.tail.datas e).isSome then return none
+  return some (p, cs)
+
 /-- `elabProgramWith`, starting from `snap` where it serves (`Snapshot`), and the snapshot to
 keep: `none` where `snap` served and is near enough to keep using. `keep`: make one. -/
 def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     (script : Option Script.Info := none) (platform : Platform := Platform.host)
     (snap : Option Snapshot := none) (keep : Bool := false) :
-    Except String (Program × Array Index.Entry × Option Snapshot) := do
+    Except String Elabbed := do
   let (hiddenErrList, aliasList) := (prog.hiddenErrs, prog.aliasSrc)
   let hiddenErrs : Std.HashMap (Pos × String) String :=
     prog.hiddenErrs.foldl (fun m (p, k, msg) => m.insert (p, k) msg) {}
@@ -10782,15 +10826,23 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
   let rest := (prog.decls.filter (fun d => d matches .trait _ | .impl _), hiddenErrList, aliasList)
   let (prog, traitInfos, implInfos) ← Traits.desugar prog
   let prog := valueNews prog
-  let act (again : Option (List Syntax.FunDecl)) : ElabM (Program × Option Snapshot) := do
+  let act (again : Option (List Syntax.FunDecl)) : ElabM Elabbed := do
     let mut errs : List String := []
     let mut kept : Option Snapshot := none
     if let some fs := again then
       for f in fs do elabAgain f
       -- (a snapshot this far from the source is made anew)
-      if keep && fs.length > 16 then
-        let apart := (snap.map (·.apart)).getD {}
-        kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get), apart }
+      if let some old := snap then
+        if fs.length ≤ 16 then
+          if let some (p, cs) ← tailAgain old prog.decls fs then
+            let st ← get
+            let next := if !keep then none else some fun _ =>
+              { decls := prog.decls, rest, platform, st := Snapshot.strip st, apart := old.apart
+                tail := old.tail.update p cs }
+            return { prog := p, changed := some cs, snap := next }
+        if keep then
+          kept := some { decls := prog.decls, rest, platform, st := Snapshot.strip (← get),
+                         apart := old.apart }
     else
       -- `@consensus` (SPEC-v3 §5.7)
       if prog.decls.any (· matches .consensus _) then
@@ -11002,17 +11054,15 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
     if !reqClasses.isEmpty || p1.datas.any (fun d => d.isEnum && d.zeroVariant?.isNone) then
       for f in p1.funcs do
         for e in f.body.toList do
-          let bad := foldExpr (fun acc x => acc <|> match x with
-            | .sliceOp bt@(.buf et) p .bufZeros _ _ _ =>
-              if tyHasClass reqClasses p1.datas et then some (p, zerosMsg bt)
-              else (Ty.noZeroEnum? p1.datas et).map fun en => (p, zerosEnumMsg bt en)
-            | _ => none) none e
-          if let some (p, msg) := bad then throwAt p s!"{msg} (in `{f.name}`)"
+          if let some (p, msg) := badZeros? reqClasses p1.datas e then
+            throwAt p s!"{msg} (in `{f.name}`)"
     let funcs ← match Recursion.check p1.funcs id p1.datas with
       | .ok fs => pure fs
       | .error e => throw e
     -- `String` becomes `Bytes` for everything after elaboration (SPEC-v3 §2.2)
-    pure (Strings.erase { p1 with funcs }, kept)
+    let done := Strings.erase { p1 with funcs }
+    pure { prog := done
+           snap := kept.map fun k _ => { k with tail := Tail.of done p1.datas p0.instances } }
   let fresh : St := { initSt prog.decls with
     traits := traitInfos, impls := implInfos,
     index := if index || script.isSome then some #[] else none, script := script,
@@ -11025,10 +11075,9 @@ def elabProgramFrom (prog : Syntax.Program) (index : Bool)
           decls := fresh.decls, declIx := fresh.declIx, extSfx := fresh.extSfx,
           opSfx := fresh.opSfx, hiddenErrs, aliasSrc, traits := traitInfos, impls := implInfos }
         -- (any failure: the whole elaboration says what is wrong, in its order)
-        if let .ok ((p, kept), s) := (act (some fs)).run st then
-          return (p, s.index.getD #[], kept)
-  let ((p, kept), s) ← (act none).run fresh
-  pure (p, s.index.getD #[], if !index && script.isNone then kept else none)
+        if let .ok (r, _) := (act (some fs)).run st then return r
+  let (r, s) ← (act none).run fresh
+  pure { r with index := s.index.getD #[], snap := if !index && script.isNone then r.snap else none }
 
 /-- Elaborate and type-check a parsed program.
 
@@ -11048,7 +11097,7 @@ Errors are `"line:col: message"`. -/
 def elabProgramWith (prog : Syntax.Program) (index : Bool)
     (script : Option Script.Info := none) (platform : Platform := Platform.host) :
     Except String (Program × Array Index.Entry) :=
-  (fun (p, ix, _) => (p, ix)) <$> elabProgramFrom prog index script platform
+  (fun r => (r.prog, r.index)) <$> elabProgramFrom prog index script platform
 
 def elabProgram (prog : Syntax.Program) : Except String Program :=
   (·.1) <$> elabProgramWith prog false

@@ -56,6 +56,7 @@ lowest level shared; `depth` the number of blocks the borrowed place goes throug
 inductive Use where
   | share (root what : String) (level : Nat)
   | lend (root callee : String) (idx depth : Nat)
+  deriving BEq, Inhabited
 
 def Use.root : Use → String
   | .share r .. | .lend r .. => r
@@ -192,9 +193,20 @@ structure Shares where
   shared : Std.HashMap (String × Nat) Nat := {}
   /-- The functions that may call a member of a locked object, which can keep a reference. -/
   lockers : Std.HashSet String := {}
+  deriving Inhabited
 
 def Shares.arity (funcs : Std.HashMap String Func) (n : String) : Option Nat :=
   funcs[n]?.map (·.params.length)
+
+/-- The parameters `f` borrows whose value's reference count it can reach. -/
+def countedParams (datas : RecordEnv) (f : Func) : List (Param × Nat) :=
+  f.params.zipIdx.filter fun (q, _) => q.mode != .own && countedTy datas q.ty
+
+/-- The uses of the parameters `borrowed` of `f`, `funcs` being the program's functions. -/
+def paramUses (datas : RecordEnv) (funcs : Std.HashMap String Func) (f : Func)
+    (borrowed : List (Param × Nat)) : List (Nat × Array Use) :=
+  let us := f.codeExprs.foldl (Core.foldExpr (useV datas (Shares.arity funcs))) (#[], #[])
+  borrowed.map fun (q, i) => (i, usesOf us q.name)
 
 /-- The summaries of every function: the least fixed point over the call graph. -/
 partial def sharesOf (prog : Program) : Shares := Id.run do
@@ -210,14 +222,12 @@ partial def sharesOf (prog : Program) : Shares := Id.run do
     if f.name.startsWith "clv$locked$" then lockWork := f.name :: lockWork
     for g in f.codeExprs.flatMap (·.callees) do
       callers := callers.insert g (f.name :: callers.getD g [])
-    let borrowed := f.params.zipIdx.filter fun (q, _) => q.mode != .own && countedTy prog.datas q.ty
+    let borrowed := countedParams prog.datas f
     if borrowed.isEmpty then continue
     if f.body.isNone then
       for (_, i) in borrowed do work := ((f.name, i), 1) :: work
       continue
-    let us := f.codeExprs.foldl (Core.foldExpr (useV prog.datas (Shares.arity funcs))) (#[], #[])
-    for (q, i) in borrowed do
-      let mine := usesOf us q.name
+    for (i, mine) in paramUses prog.datas funcs f borrowed do
       uses := uses.insert (f.name, i) mine
       for u in mine do
         match u with
@@ -844,14 +854,18 @@ partial def stmt (p : Pos) (s : Stmt) : MM Unit := do
     loop q (body.forM (stmt q))
 end
 
+/-- Does `f` itself allocate, move, share or drop a heap value, or perform shared-state or unsafe
+operations? -/
+def heapDirect (datas : RecordEnv) (f : Func) : Bool :=
+  let env : Ty → Bool := RecordEnv.isHeapTy datas
+  f.name.startsWith "clv$locked$" ||
+    f.params.any (fun q => env q.ty && q.mode == .own) || env f.ret ||
+      f.codeExprs.any (heapWorkE env)
+
 /-- The functions that may allocate, move, share or drop a heap value, or perform shared-state
 or unsafe operations, directly or through a call. -/
 partial def heapFuncs (prog : Program) : List String := Id.run do
-  let env : Ty → Bool := (RecordEnv.isHeapTy prog.datas)
-  let direct := prog.funcs.filter fun f =>
-    f.name.startsWith "clv$locked$" ||
-    f.params.any (fun q => env q.ty && q.mode == .own) || env f.ret ||
-      f.codeExprs.any (heapWorkE env)
+  let direct := prog.funcs.filter (heapDirect prog.datas)
   -- the same rounds, membership through a set and each function's callees computed once
   let mut out : Array String := (direct.map (·.name)).toArray
   let mut inOut : Std.HashSet String := out.foldl (·.insert ·) {}
@@ -891,16 +905,50 @@ private partial def checkSpawnShares (prog : Program) (sh : Shares) : Except Str
           | .lend _ g k _ =>
             if sh.funcs.contains g then work := (g, k) :: work else bad "passing it on"
 
+/-- What the checks of single functions read of the program: its types, and which calls may
+leave a second reference (`Shares.retains`). -/
+structure Env where
+  datas : RecordEnv
+  retains : String → Nat → Option Nat
+  moves : Ty → Bool
+  noCopy : Ty → Bool
+
+def envOf (datas : RecordEnv) (sh : Shares) : Env :=
+  let retains := sh.retains datas
+  -- what moves: heap values, and whatever holds a locked object (SPEC-v3 §10.12)
+  let locked := RecordEnv.hasLocked datas
+  let moves : Ty → Bool := RecordEnv.moves datas locked
+  let noCopy : Ty → Bool := fun t => locked && (match t with
+    | .slice e => RecordEnv.holdsLocked datas e
+    | t => RecordEnv.holdsLocked datas t)
+  { datas, retains, moves, noCopy }
+
+/-- Check an expression that is no function's body. -/
+def checkNonFunc (env : Env) (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
+  let ctx : Ctx := { where_, retains := env.retains, env := env.moves, noCopy := env.noCopy,
+                     inst := false, datas := env.datas }
+  ((expr pos e).run ctx).run' {}
+  Arenas.checkExpr env.datas where_ pos e
+
+/-- Check one function's body and clauses. -/
+def checkFunc (env : Env) (f : Func) : Except String Unit := do
+  if let some b := f.body then
+    let hasHeapArg := match f.instOf with
+      | some (_, args) => args.any env.moves
+      | none => false
+    let ctx : Ctx := { where_ := s!"function `{f.name}`", retains := env.retains, env := env.moves, noCopy := env.noCopy,
+                       inst := hasHeapArg || f.genericBody, datas := env.datas }
+    ((expr f.pos b).run ctx).run' {}
+  -- the static rules of `arena { }` (SPEC-v3 §2.6)
+  Arenas.checkFunc env.datas f
+  for r in f.requires do
+    checkNonFunc env s!"`requires` of `{f.name}`" r.pos r.clause
+  for e in f.ensures do
+    checkNonFunc env s!"`ensures` of `{f.name}`" e.pos e.claim
+
 /-- Check every function body (SPEC-v3 §2.3). -/
 def checkProgram (prog : Program) : Except String Unit := do
   let sh := sharesOf prog
-  let retains := sh.retains prog.datas
-  -- what moves: heap values, and whatever holds a locked object (SPEC-v3 §10.12)
-  let locked := RecordEnv.hasLocked prog.datas
-  let moves : Ty → Bool := RecordEnv.moves prog.datas locked
-  let noCopy : Ty → Bool := fun t => locked && (match t with
-    | .slice e => RecordEnv.holdsLocked prog.datas e
-    | t => RecordEnv.holdsLocked prog.datas t)
   checkSpawnShares prog sh
   -- no heap work in a parallel region (SPEC-v3 §2.3): the body of every `par for` is an
   -- outlined function `..$$par..` (`ParOutline`), or a `par` chunk loop
@@ -924,28 +972,10 @@ def checkProgram (prog : Program) : Except String Unit := do
         let direct := if body.any (heapWorkS (RecordEnv.isHeapTy prog.datas)) then
           some ((body.findSome? (heapWhatS prog.datas)).getD "a heap value") else none
         if let some what := parBad callees direct then parErr q what
-  let checkNonFunc (where_ : String) (pos : Pos) (e : Expr) : Except String Unit := do
-    let ctx : Ctx := { where_, retains, env := moves, noCopy,
-                       inst := false, datas := prog.datas }
-    ((expr pos e).run ctx).run' {}
-    Arenas.checkExpr prog.datas where_ pos e
+  let env := envOf prog.datas sh
   -- every function on its own, in parallel tasks (the first error in program order is the
   -- error, as one after the other)
-  let checkFunc (f : Func) : Except String Unit := do
-    if let some b := f.body then
-      let hasHeapArg := match f.instOf with
-        | some (_, args) => args.any moves
-        | none => false
-      let ctx : Ctx := { where_ := s!"function `{f.name}`", retains, env := moves, noCopy,
-                         inst := hasHeapArg || f.genericBody, datas := prog.datas }
-      ((expr f.pos b).run ctx).run' {}
-    -- the static rules of `arena { }` (SPEC-v3 §2.6)
-    Arenas.checkFunc prog.datas f
-    for r in f.requires do
-      checkNonFunc s!"`requires` of `{f.name}`" r.pos r.clause
-    for e in f.ensures do
-      checkNonFunc s!"`ensures` of `{f.name}`" e.pos e.claim
-  discard <| Par.parMapE checkFunc prog.funcs.toArray
+  discard <| Par.parMapE (checkFunc env) prog.funcs.toArray
   -- a heap value cannot be moved by a contract clause (Elab rejects it; checked again here)
   for f in prog.funcs do
     for r in f.requires do
@@ -955,8 +985,8 @@ def checkProgram (prog : Program) : Except String Unit := do
         throw (r.pos.errorAt s!"a `requires` clause of `{f.name}` moves a heap value")
   -- laws and constant initializers follow the same move and arena rules as functions
   for l in prog.laws do
-    checkNonFunc s!"law `{l.name}`" l.pos l.claim
+    checkNonFunc env s!"law `{l.name}`" l.pos l.claim
   for c in prog.consts do
-    checkNonFunc s!"constant `{c.name}`" c.pos c.init
+    checkNonFunc env s!"constant `{c.name}`" c.pos c.init
 
 end Clever.Core.Moves

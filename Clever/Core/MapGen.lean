@@ -1272,29 +1272,46 @@ def builtinTypes : List String :=
   ["Bool", "U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128", "F32", "F64",
    "Bytes", "String", "Buf", "Map", "Set", "Array", "Option", "Result"]
 
+/-- The tokens from `i`, a `Map` or `Set`, as far as its type goes, and the type 4 tokens on (a
+map's value). `Map<K, Buf<Buf<U64>>>` ends in `>>` and `>`: each `>>` is split. -/
+private partial def window (toks : Array Syntax.Token) (i : Nat) (n : Nat := 24) :
+    Array Syntax.Token × Option (String × List String × Nat) :=
+  let part := (toks.extract i (i + n)).foldl (fun a tk => match tk.tok with
+    | .shr => (a.push { tk with tok := .gt }).push { tk with tok := .gt }
+    | _ => a.push tk) (Array.mkEmpty (n + 4))
+  let val := match part[1]?.map (·.tok), part[3]?.map (·.tok) with
+    | some .lt, some .comma => typeAt part 4
+    | _, _ => none
+  -- a type that ends well before the window does was read whole; one that does not may only seem
+  -- wrong for want of the tokens after it
+  match val, part[1]?.map (·.tok), part[3]?.map (·.tok) with
+  | none, some .lt, some .comma => if i + n ≥ toks.size then (part, val) else window toks i (16 * n)
+  | some (_, _, j), _, _ => if j + 4 > part.size && i + n < toks.size then window toks i (16 * n) else (part, val)
+  | _, _, _ => (part, val)
+
 /-- The map and set types a program names, from its tokens: `Map<K, V>` and `Set<K>` with
 `K` a simple type name and `V` a type whose names are built in or in `known` (the types the
 program declares; others, such as type parameters, are reported by Elab). A wide map also
-needs the tree of `Map<K, U64>`. -/
-def instancesOf (toks : Array Syntax.Token) (known : List String := [])
-    (ordered : List String := []) : List (String × Option String) := Id.run do
-  let mut out : List (String × Option String) := []
-  -- most programs name neither: one pass, no copy of the tokens
-  unless toks.any (fun tk => match tk.tok with | .ident "Map" | .ident "Set" => true | _ => false) do
-    return out
-  -- `Map<K, Buf<Buf<U64>>>` ends in `>>` and `>`: split the `>>`
-  let toks := toks.foldl (fun a tk => match tk.tok with
-    | .shr => (a.push { tk with tok := .gt }).push { tk with tok := .gt }
-    | _ => a.push tk) (Array.mkEmpty toks.size)
-  let t (i : Nat) : Syntax.Tok := (toks[i]?.map (·.tok)).getD .eof
-  for i in [0:toks.size] do
+needs the tree of `Map<K, U64>`. Added to `found`. -/
+def instancesOf (toks : Array Syntax.Token) (known : Unit → List String := fun _ => [])
+    (ordered : List String := []) (found : List (String × Option String) := []) :
+    List (String × Option String) := Id.run do
+  let mut out := found
+  let known := Thunk.mk fun _ => Std.HashSet.ofList (known ())
+  let whole := toks
+  for at_ in [0:whole.size] do
+    unless (match whole[at_]? with | some { tok := .ident n, .. } => n == "Map" || n == "Set" | _ => false) do
+      continue
+    let (toks, val) := window whole at_
+    let i := 0
+    let t (i : Nat) : Syntax.Tok := (toks[i]?.map (·.tok)).getD .eof
     match t i, t (i + 1), t (i + 2), t (i + 3) with
     | .ident "Map", .lt, .ident k, .comma =>
       if (keySizeOf? k).isSome || byteKey k then
-        match typeAt toks (i + 4) with
+        match val with
         | some (v0, ns, j) =>
           let v := if v0 == "Buf<U8>" then "Bytes" else v0
-          if t j == .gt && ns.all (fun n => builtinTypes.contains n || known.contains n) &&
+          if t j == .gt && ns.all (fun n => builtinTypes.contains n || known.get.contains n) &&
               !v.endsWith "?" then
             if wide v then
               if !out.contains (k, some "U64") then out := out ++ [(k, some "U64")]
@@ -1303,10 +1320,10 @@ def instancesOf (toks : Array Syntax.Token) (known : List String := [])
         | none => pure ()
       else if ordered.contains k then
         -- an ordered map (SPEC-v3 §2.2): a key type of the program with an `Ord` impl
-        match typeAt toks (i + 4) with
+        match val with
         | some (v0, ns, j) =>
           let v := if v0 == "Buf<U8>" then "Bytes" else v0
-          if t j == .gt && ns.all (fun n => builtinTypes.contains n || known.contains n) &&
+          if t j == .gt && ns.all (fun n => builtinTypes.contains n || known.get.contains n) &&
               !v.endsWith "?" && !out.contains (k, some ("ord:" ++ v)) then
             out := out ++ [(k, some ("ord:" ++ v))]
         | none => pure ()

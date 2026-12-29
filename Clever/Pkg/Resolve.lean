@@ -91,7 +91,7 @@ structure Seg where
   /-- The package's content hash, when the loader recorded it (`hash=`; packages in a
   dependency conflict). -/
   hash : String := ""
-  deriving Repr, Inhabited
+  deriving Repr, BEq, Inhabited
 
 /-- The package an isolated version `name__<hash8>` is a version of (`Load.collect`). -/
 def pkgBase (pkg : String) : String :=
@@ -275,6 +275,9 @@ structure PFile where
   hdr : Header
   decls : List Decl
   mods : List (Pos × Modifier)
+  /-- Names the file's text and place in the build, where they are known (`Build.AstCache`): two
+  files of one key are the same. -/
+  key : String := ""
   deriving Inhabited
 
 def stem (path : String) : String :=
@@ -707,6 +710,21 @@ def Env.extName (env : Env) (p : Pos) (n : String) : R String := do
 
 /-! ## The program -/
 
+/-- What `renameDecl` answers. -/
+abbrev Renamed := Decl × List String × List (Pos × String × String) × List (Pos × String × String)
+
+/-- What a resolution leaves for the next one of the same files (`resolve`). -/
+structure Kept where
+  /-- `Options` and the root package, as text. -/
+  key : String
+  /-- Made from the files without their function bodies (`PFile.head`), which it holds. -/
+  tables : Tables
+  /-- The key of each file and its declarations, renamed (those `resolve` renames). -/
+  files : Array (String × Array Renamed)
+  reexported : List (String × String)
+  publicKeys : List (String × String)
+  deriving Inhabited
+
 structure Options where
   /-- `package` mode: every file of the entry's package is a root (`clever build`). -/
   wholePackage : Bool := false
@@ -719,6 +737,8 @@ structure Options where
   /-- What `parseFile` answered for each file, by index, where the caller knows it
   (`Build.AstCache`). -/
   parsed : Array (Option (PFile × Array Token)) := #[]
+  /-- What the last resolution left. -/
+  last : Option Kept := none
 
 /-- The result of resolution. -/
 structure Resolved where
@@ -744,6 +764,8 @@ structure Resolved where
   root that offers it (`mlib::/net::fetch` offered by `mlib` itself: `mlib::fetch`), so moving
   it between modules behind a re-export changes no lock (`Tables.publicKeys`). -/
   publicKeys : List (String × String) := []
+  /-- For the next resolution, where the files have keys (`PFile.key`). -/
+  kept : Option Kept := none
   deriving Inhabited
 
 private def lexFile (s : Seg) : Except String (Array Token) := do
@@ -802,6 +824,15 @@ def parseFiles (segs : List Seg) : Except String (Array PFile) :=
 
 def modsOf (f : PFile) (d : Decl) : List Modifier :=
   f.mods.filterMap fun (p, m) => if p == d.pos then some m else none
+
+/-- `f` without its text and the bodies of its functions: all that `tables` is given. -/
+def PFile.head (f : PFile) : PFile :=
+  { f with key := "", seg := { f.seg with text := "" }, decls := f.decls.map fun
+      | .func fd => .func { fd with body := .none }
+      | d => d }
+
+private def PFile.sameHead (f g : PFile) : Bool :=
+  f.seg == g.seg && f.idx == g.idx && f.hdr == g.hdr && f.mods == g.mods && f.decls == g.decls
 
 /-- Is file `f` a root of the build? -/
 def isRoot (opts : Options) (rootPkg : String) (f : PFile) : Bool :=
@@ -1279,12 +1310,24 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
     | .func fd => fd.name == "main" && fd.params.any (fun p => p.ty matches .named _ "NativeAddon")
     | _ => false
   let opts := { opts with nativeExports }
-  let t ← tables opts files
+  -- An edit that leaves the head of every file as it was leaves the tables and the names of the
+  -- other files as they were.
+  let keyed := files.all (!·.key.isEmpty)
+  let key := s!"{opts.wholePackage} {opts.nativeExports} {opts.depLaws} {rootPkg}"
+  let last := opts.last.filter fun k => keyed && k.key == key && k.files.size == files.size &&
+    files.all fun f => (k.files[f.idx]?.any (·.1 == f.key)) ||
+      (k.tables.files[f.idx]?.any f.head.sameHead)
+  let t ← match last with
+    | some k => pure k.tables
+    | none => tables opts (files.map (·.head))
   -- rename every declaration, remembering what it references
   -- the declarations to rename, then each renamed on its own in parallel tasks (in order;
   -- the first error in that order is the error)
   let mut todo : Array (Decl × PFile) := #[]
+  let mut had : Array (Option (Array Renamed)) := #[]
+  let mut ends : Array Nat := #[]
   for f in files do
+    had := had.push <| (last.bind (·.files[f.idx]?)).bind fun (key, rs) => if key == f.key then some rs else none
     for d in f.decls do
       let root := isRoot opts rootPkg f
       if !root then
@@ -1295,7 +1338,20 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       if root && opts.wholePackage then
         if let .law _ := d then continue
       todo := todo.push (d, f)
-  let renamed ← Par.parMapE (fun (d, f) => renameDecl t opts rootPkg f d) todo (minChunk := 8)
+    ends := ends.push todo.size
+  let new ← Par.parMapE (fun (d, f) => renameDecl t opts rootPkg f d)
+    (todo.filter fun (_, f) => (had[f.idx]?.join).isNone) (minChunk := 8)
+  let mut renamed : Array Renamed := Array.mkEmpty todo.size
+  let mut fileNames : Array (String × Array Renamed) := #[]
+  let mut from_ := 0
+  for f in files do
+    let mut rs := #[]
+    if let some old := had[f.idx]?.join then rs := old
+    else
+      rs := new.extract from_ (from_ + (ends[f.idx]?.getD 0 - renamed.size))
+      from_ := from_ + rs.size
+    renamed := renamed ++ rs
+    fileNames := fileNames.push (f.key, rs)
   let all : Array (Decl × List String × PFile) :=
     (renamed.zip todo).map fun ((d', refs, _, _), (_, f)) => (d', refs, f)
   checkOrphans t rootPkg todo all
@@ -1366,15 +1422,19 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       | d => some (d.name, f.seg.pkg)) else none
   let transparent := t.decls.toList.filterMap fun g => if g.transparent then some g.gname else none
   -- the statement text of every kept law, from its source lines
-  let lines := (src.splitOn "\n").toArray
-  let lawText := out.filterMap fun d => match d with
-    | .law l =>
-      let stop := if l.proof.isSome then l.proofPos.line else l.pos.line + 1
-      let body := (List.range (stop - l.pos.line)).map fun k => (lines[l.pos.line - 1 + k]?.getD "")
-      let txt := (" ".intercalate (body.map (·.trimAscii.toString))).trimAscii.toString
-      let txt := ((txt.splitOn " proof by").headD txt).trimAscii.toString
-      some (l.name, txt)
-    | _ => none
+  let mut lines : Std.HashMap Nat (Array String) := {}
+  let mut lawText : List (String × String) := []
+  for ((d, _, f), k) in all.zip kept do
+    let .law l := d | continue
+    unless k do continue
+    unless lines.contains f.idx do lines := lines.insert f.idx (f.seg.text.splitOn "\n").toArray
+    let own := lines.getD f.idx #[]
+    let stop := if l.proof.isSome then l.proofPos.line else l.pos.line + 1
+    let body := (List.range (stop - l.pos.line)).map fun k => (own[l.pos.line - f.seg.start + k]?.getD "")
+    let txt := (" ".intercalate (body.map (·.trimAscii.toString))).trimAscii.toString
+    let txt := ((txt.splitOn " proof by").headD txt).trimAscii.toString
+    lawText := (l.name, txt) :: lawText
+  lawText := lawText.reverse
   let mut hiddenErrs : Array (Pos × String × String) := #[]
   let mut aliasSrc : Array (Pos × String × String) := #[]
   for i in [0:renamed.size] do
@@ -1382,9 +1442,11 @@ def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
       let (_, _, hs, as_) := renamed[i]!
       for h in hs do hiddenErrs := hiddenErrs.push h
       for a in as_ do aliasSrc := aliasSrc.push a
-  let reexported ← t.crossReexports
-  let publicKeys ← t.publicKeys
+  let (reexported, publicKeys) ← match last with
+    | some k => pure (k.reexported, k.publicKeys)
+    | none => pure (← t.crossReexports, ← t.publicKeys)
+  let kept_ := if keyed then some { key, tables := t, files := fileNames, reexported, publicKeys } else none
   return { prog := { decls := out, hiddenErrs := hiddenErrs.toList, aliasSrc := aliasSrc.toList },
-           owner, transparent, segs, rootPkg, lawText, toks, reexported, publicKeys }
+           owner, transparent, segs, rootPkg, lawText, toks, reexported, publicKeys, kept := kept_ }
 
 end Clever.Pkg
