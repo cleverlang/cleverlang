@@ -324,7 +324,7 @@ The linked files contain the exact signatures, constructors and field order. The
 
 `Conv`, `Conversion`
 
-`St.mkBinary`, `SyntaxArena.needsContext`, `widthHalf`, `convTarget`, `intFits`, `SyntaxBinOp.arithOp`, `isStrictlyIncreasing`, `St.elabIntLit`
+`St.mkBinary`, `SyntaxArena.needsContext`, `widthHalf`, `convTarget`, `intFits`, `SyntaxBinOp.arithOp`, `isStrictlyIncreasing`, `ElabContext.elabIntLit`
 
 ### [elab_field.clvr](elab_field.clvr)
 
