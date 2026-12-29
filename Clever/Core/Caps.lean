@@ -396,12 +396,22 @@ the host keeps up to date) and the model type for the capability. `worldModels` 
 each symbol's model function, which the Lean model calls instead (state passing). `main`
 with an `Io` parameter is the program's entry, the export `clever_main`. -/
 
-def worldSubst (p : Program) (wc : List (String × String)) : Except String Program := do
+/-- What `worldSubst` of `p` makes of a function, and of a claim: a function of the signatures
+and attributes of `p`'s functions, its types, and whether `main` calls `Threads$run`. -/
+structure WorldStep where
+  func : Func → Func
+  /-- The new name of a callee. -/
+  callee : String → String
+  toModel : Ty → Ty
+  /-- Each member with its host symbol and its model function. -/
+  syms : List (String × String × String)
+
+def worldStep (p : Program) (wc : List (String × String)) : WorldStep :=
   let toModel : Ty → Ty := fun t => match t with
     | .record n => .record (instName wc n)
     | t => t
   let isMember (f : Func) : Option (String × String) :=
-    wc.find? fun (c, _) => f.isExtern && f.name.startsWith (c ++ "$")
+    if f.isExtern then wc.find? fun (c, _) => f.name.startsWith (c ++ "$") else none
   let syms := p.funcs.filterMap fun f => (isMember f).map fun (c, m) =>
     (f.name, hostSymbol c f, modelFn c m f.name)
   let entry := p.funcs.find? fun f => f.name == "main" && f.params.any (·.ty == .record "Io")
@@ -414,11 +424,13 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
   let noAddon := entry.any fun f => !f.params.any (native ·.ty)
   let domains := entry.any fun f => f.params.any (·.ty == .record "Threads") &&
     f.codeExprs.any (·.callees.contains "Threads$run")
+  -- (the first of a name, as `find?`)
+  let symIx : Std.HashMap String String :=
+    syms.foldl (fun h (n, sym, _) => if h.contains n then h else h.insert n sym) {}
   let callee : String → String := fun n =>
-    if n == "main" && entry.isSome then "clever_main"
-    else ((syms.find? (·.1 == n)).map (·.2.1)).getD n
+    if n == "main" && entry.isSome then "clever_main" else symIx.getD n n
   let rec_ : String → String := fun n => instName wc n
-  let funcs := p.funcs.map fun f =>
+  let func (f : Func) : Func :=
     let f' := substFunc toModel callee rec_ id f
     let f' := if noAddon && f.isExport && f.params.any (native ·.ty) then { f' with isExport := false } else f'
     match isMember f with
@@ -427,14 +439,18 @@ def worldSubst (p : Program) (wc : List (String × String)) : Except String Prog
       if f.name == "main" && entry.isSome then { f' with name := "clever_main", isExport := true }
       else if domains && ["domainWorker", "domainIngress"].contains f.name then { f' with isExport := true }
       else f'
+  { func, callee, toModel, syms }
+
+def worldSubst (p : Program) (wc : List (String × String)) : Except String Program := do
+  let w := worldStep p wc
   pure { p with
-    datas := substDatas wc (substTy toModel) p.datas
-    funcs
+    datas := substDatas wc (substTy w.toModel) p.datas
+    funcs := p.funcs.map w.func
     laws := p.laws.map fun l => { l with
-      params := l.params.map fun q => { q with ty := substTy toModel q.ty }
-      claim := substE toModel callee rec_ id l.claim }
-    worldModels := syms.map fun (_, sym, g) => (sym, g)
-    capUses := p.capUses.map fun u => { u with func := callee u.func } }
+      params := l.params.map fun q => { q with ty := substTy w.toModel q.ty }
+      claim := substE w.toModel w.callee (instName wc) id l.claim }
+    worldModels := w.syms.map fun (_, sym, g) => (sym, g)
+    capUses := p.capUses.map fun u => { u with func := w.callee u.func } }
 
 /-- Reserve both the private ABI and the host symbols that consume world capabilities.
 Test the effective C name too, including default and explicit member symbols. -/
@@ -502,6 +518,10 @@ private def checkDomains (p : Program) : Except String Unit := do
         f.ret == ret && !f.isExtern && !f.isSuspend && !f.usesUnsafe do
       throw (f.pos.errorAt s!"expected synchronous `{name}` with parameters {params} and result {ret}")
 
+/-- The affine types of `p` (`affine`, by `capIn`): the capabilities and what holds them. -/
+def affineCaps (p : Program) : List (String × String) :=
+  p.caps ++ (capHolders p.datas p.caps).map (·, "")
+
 /-- Check the members' model functions and affinity, then substitute the models
 (model mode). `p.caps` lists `(capability, model)`. -/
 def run (p : Program) (host : Bool := false) : Except String Program := do
@@ -532,8 +552,8 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
       if gf.isPartial || gf.isSuspend then
         throw (gf.pos.errorAt s!"cap class {c}: the model function `{m}.{member}` must be logic (not `partial` or `suspend`)")
   -- affinity, in every body (contracts are specifications and see the model, §4.6)
-  let holders := capHolders p.datas caps
-  let aff : Ty → Bool := fun t => (capIn (caps ++ holders.map (·, "")) t).isSome
+  let holders := affineCaps p
+  let aff : Ty → Bool := fun t => (capIn holders t).isSome
   for f in p.funcs do affine aff f
   -- SPEC-v3 §4.5 rule 1: only `main` receives `Io`
   if !p.worldCaps.isEmpty then
@@ -544,6 +564,8 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
   let caps := caps.filter fun (c, _) => !p.worldCaps.contains c
   let p := { p with capUses := uses p caps }
   if host then return ← worldSubst (← runHost p caps) world
+  -- (every capability is the world's: no model takes the place of one here)
+  if caps.isEmpty then return ← worldSubst { p with datas := substDatas [] id p.datas } world
   -- model mode: `C` is `M`, members are their model functions
   let toModel : Ty → Ty := fun t => match t with
     | .record n => .record (instName caps n)
@@ -564,5 +586,21 @@ def run (p : Program) (host : Bool := false) : Except String Program := do
     laws := p.laws.map fun l => { l with
       params := l.params.map fun q => { q with ty := substTy toModel q.ty }
       claim := substE toModel callee rec_ id l.claim } } world
+
+/-- Do the capabilities of `p` leave its calls as they are, apart from the names of the world's
+members? (`again` is for these programs.) -/
+def onlyWorld (p : Program) : Bool :=
+  p.caps.all (p.worldCaps.contains ·.1) && p.funcs.all (·.models.isNone)
+
+/-- `run`, in model mode, of the functions `fs` of `p`: what it makes of each, where it makes of
+every other function of `p` what it made of it when `fs` had other bodies. `p` is `onlyWorld`,
+and none of `fs` is a runtime entry or calls one. -/
+def again (p : Program) (fs : List Func) : Except String (List Func × (String → String)) := do
+  if p.caps.isEmpty then return (fs, id)
+  let holders := affineCaps p
+  let aff : Ty → Bool := fun t => (capIn holders t).isSome
+  for f in fs do affine aff f
+  let w := worldStep p p.caps
+  return (fs.map w.func, w.callee)
 
 end Clever.Core.Caps

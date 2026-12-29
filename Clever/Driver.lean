@@ -1,8 +1,10 @@
+import Clever.Core.Recheck
 import Std.Internal.UV.System
 import Clever.Prelude.System
 import Clever.Gpu.Check
 import Clever.Backend.GpuReflection
 import Clever.Toolchain
+import Clever.Hash.Fast
 import Clever.Syntax.Parser
 import Clever.Syntax.Tests
 import Clever.Syntax.Print
@@ -20,6 +22,7 @@ import Clever.Core.ParOutline
 import Clever.Core.StackCost
 import Clever.Flow.StackSlots
 import Clever.Flow.Lower
+import Clever.Flow.Relower
 import Clever.Flow.Legalize
 import Clever.Flow.Optimize
 import Clever.Flow.TailRec
@@ -404,8 +407,8 @@ private def usesOf (toks : Array Syntax.Token) (decls : List Syntax.Decl) : Arra
     out := out.push (names ++ natives.filter fun g => known.contains g && !seen.contains g)
   return out
 
-/-- Where parsed preludes are kept from one run of this compiler to the next, by the name of
-their file: at a sixth of the cost of parsing. What is there is what parsing answers, since the
+/-- Where parsed preludes (and the helpers of each `Map`, by a hash of its types) are kept from one run of
+this compiler to the next, by the name of their file: at a sixth of the cost of parsing. What is there is what parsing answers, since the
 preludes are embedded in the compiler. -/
 structure PreludeStore where
   read? : String → IO (Option ParsedPrelude)
@@ -510,7 +513,7 @@ private def declares (prog : Syntax.Program) (names : Array String) : Bool :=
   prog.decls.any (names.contains ·.name)
 
 /-- The helpers of each `Map<K, V>` / `Set<K>` the program names (SPEC-v3 §2.2). -/
-private def mapHelpers (prog : Syntax.Program) (toks : Array Syntax.Token) :
+private def mapHelpers (prog : Syntax.Program) (toks : List (Array Syntax.Token)) :
     Except String (List Syntax.Decl) := do
   -- the types of the program with an `Ord` impl (derived or written): keys of ordered maps
   let ordered := prog.decls.filterMap fun d => match d with
@@ -521,23 +524,28 @@ private def mapHelpers (prog : Syntax.Program) (toks : Array Syntax.Token) :
       | _, _ => none
     | _ => none
   let mut maps := #[]
-  for (k, v) in Core.MapGen.instancesOf toks (prog.decls.map (·.name)) ordered do
-    -- a wide map (SPEC-v3 §2.13): its record and helpers over the tree of `Map<K, U64>`
-    let src := match v with
-      | some w =>
-        if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
-        else if w.startsWith "ord:" then Core.MapGen.ordSource k (some (w.drop 4).toString)
-        else if w == "ordset:" then Core.MapGen.ordSource k none
-        else Core.MapGen.source k v
-      | none => Core.MapGen.source k v
-    let p ← (Syntax.Parser.parseProgram src).mapError
-      (s!"internal error in the helpers of {if v.isSome then "Map" else "Set"}<{k}, ..>: " ++ ·)
-    maps := maps ++ p.decls
+  let insts := toks.foldl (init := []) fun out toks =>
+    Core.MapGen.instancesOf toks (fun _ => prog.decls.map (·.name)) ordered out
+  for (k, v) in insts do
+    -- (the text is a function of the types, and making it costs more than reading what it says)
+    let p ← stored s!"map-{Hash.Fast.hexStr s!"{k} {v}"}" fun _ => do
+      -- a wide map (SPEC-v3 §2.13): its record and helpers over the tree of `Map<K, U64>`
+      let src := match v with
+        | some w =>
+          if w.startsWith "wide:" then Core.MapGen.wideSource k (w.drop 5).toString
+          else if w.startsWith "ord:" then Core.MapGen.ordSource k (some (w.drop 4).toString)
+          else if w == "ordset:" then Core.MapGen.ordSource k none
+          else Core.MapGen.source k v
+        | none => Core.MapGen.source k v
+      let prog ← (Syntax.Parser.parseProgram src).mapError
+        (s!"internal error in the helpers of {if v.isSome then "Map" else "Set"}<{k}, ..>: " ++ ·)
+      return { toks := #[], prog, uses := #[], index := {} }
+    maps := maps ++ p.prog.decls
   return maps.toList
 
 /-- `prog` with the declarations of the intrinsic preludes it uses appended, and those they use in
 turn. -/
-private def withIntrinsics (prog : Syntax.Program) (toks : Array Syntax.Token) (use : Uses) :
+private def withIntrinsics (prog : Syntax.Program) (toks : List (Array Syntax.Token)) (use : Uses) :
     Except String Syntax.Program := do
   let maps ← if use.ids.contains "Map" || use.ids.contains "Set" then mapHelpers prog toks else pure []
   let known := intrinsicNames.get
@@ -615,15 +623,15 @@ private def withCodecPrelude (prog : Syntax.Program) (use : Uses) : Except Strin
 declares none of its names), and the tokens with the prelude's, so that the text, codec and
 other preludes it uses are found by name afterwards. -/
 private def withJsonPrelude (prog : Syntax.Program) (toks : Array Syntax.Token) (use : Uses) :
-    Except String (Syntax.Program × Array Syntax.Token × Uses) := do
+    Except String (Syntax.Program × List (Array Syntax.Token) × Uses) := do
   let derives := fun (_ : Unit) => prog.decls.any fun d => match d with
     | .data dd => dd.derives.any (·.2 == "Codec<Json>")
     | .enum ed => ed.derives.any (·.2 == "Codec<Json>")
     | _ => false
-  unless use.any jsonPre.names || derives () do return (prog, toks, use)
-  if declares prog jsonPre.names then return (prog, toks, use)
+  unless use.any jsonPre.names || derives () do return (prog, [toks], use)
+  if declares prog jsonPre.names then return (prog, [toks], use)
   let pre ← jsonPre.parsed.get
-  return ({ prog with decls := prog.decls ++ pre.prog.decls }, toks ++ pre.toks, scanUses pre.toks use)
+  return ({ prog with decls := prog.decls ++ pre.prog.decls }, [toks, pre.toks], scanUses pre.toks use)
 
 /-- `prog` with every declaration of the io prelude appended when it names any of them
 (they refer to each other through extension functions, so they come together). A program
@@ -680,13 +688,26 @@ def finishParse (prog : Syntax.Program) (src : String)
   let prog ← withShowPrelude prog use
   withOrdPrelude prog use
 
+private unsafe def envOnImpl (name : String) : Bool :=
+  unsafeBaseIO (return (← IO.getEnv name) == some "1")
+
+@[implemented_by envOnImpl] private opaque envOn (name : String) : Bool
+
+/-- `CLEVER_INCR_VERIFY=1` (`checkAstStaged`). -/
+def incrVerify (_ : Unit) : Bool := envOn "CLEVER_INCR_VERIFY"
+
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`
 needs it; resolving lexes and parses every file again). -/
 def parseResolved (src : String) (keepTests := false)
-    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) :
+    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) (last : Option Pkg.Kept := none) :
     Except String (Syntax.Program × Option Pkg.Resolved) := do
   if Pkg.isCombined src then
-    let r ← Pkg.resolve src { parsed }
+    let r ← Pkg.resolve src { parsed, last }
+    if last.isSome && incrVerify () then
+      let whole ← Pkg.resolve src { parsed }
+      unless whole.prog.decls == r.prog.decls && whole.prog.hiddenErrs == r.prog.hiddenErrs &&
+          whole.prog.aliasSrc == r.prog.aliasSrc && whole.owner == r.owner && whole.lawText == r.lawText do
+        throw "CLEVER_INCR_VERIFY: the changed files resolved alone give another program"
     pure (← finishParse r.prog src r.toks keepTests, some r)
   else
     let toks ← Syntax.Lexer.tokenize src
@@ -891,11 +912,52 @@ inductive GpuBackend where
   | metal | cuda | wgsl
   deriving BEq, Repr, Inhabited
 
+private unsafe def timedImpl {α : Type} (name : String) (act : Unit → Except String α) :
+    Except String α :=
+  if !envOn "CLEVER_BUILD_TIMING" then act () else
+    let run : IO (Except String α) := do
+      let t ← IO.monoNanosNow
+      let r ← IO.lazyPure act
+      IO.eprintln s!"  [time]   {name}: {((← IO.monoNanosNow) - t) / 1000000} ms"
+      return r
+    match unsafeIO run with
+    | .ok r => r
+    | .error _ => act ()
+
+/-- `act ()`; `CLEVER_BUILD_TIMING=1` prints its time on standard error. -/
+@[implemented_by timedImpl]
+private def timed {α : Type} (_name : String) (act : Unit → Except String α) : Except String α :=
+  act ()
+
+/-- What the last build of a program leaves for the next one's front end. -/
+structure Base where
+  /-- The names of the build's files (`Pkg.resolve`). -/
+  names : Option Pkg.Kept := none
+  snap : Core.Elab.Snapshot
+  /-- The checked program, with its facts: none for a program that is always checked whole. -/
+  checked : Option Core.Checked := none
+  /-- `checked`'s module, where that was built without the optimizer (`Pkg.Build`). -/
+  flow : Option Flow.Relower.Base := none
+  deriving Inhabited
+
+/-- What `checkAstStaged` answers. -/
+structure Checked where
+  core : Core.Program
+  index : Array Core.Index.Entry := #[]
+  /-- The functions of `core` that are not `Base.checked`'s, where that is all that is: each as
+  it was and is. -/
+  changed : Option (List (Core.Func × Core.Func)) := none
+  /-- To start from next time, where that is nearer than the base there was. Only for a program
+  whose checks all passed. (`fun _`: it is only made to be written.) -/
+  base : Option (Unit → Base) := none
+
 /-- The checks of `frontend` after parsing, as named stages in any monad: `stage name act`
 runs one step (`CLEVER_BUILD_TIMING=1` times each, `Pkg.Build`); `checkAstWith` is this in
 `Except`. `index` turns on the position index (SPEC-v3 §7.6) and `script` script mode (§7.1).
 Comptime functions (§7.3) are removed at the end. `kernelsLater`: the caller builds the Metal
-kernels itself and checks those (`metalFront`). -/
+kernels itself and checks those (`metalFront`). `last`: what the last build left; `keep`: make
+what the next can use, with `names`. `verify` (`CLEVER_INCR_VERIFY=1`): where an edit was checked alone, check
+the whole program too and compare. -/
 def checkAstStaged {m : Type → Type} [Monad m]
     (stage : {α : Type} → String → (Unit → Except String α) → m α)
     (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
@@ -903,14 +965,33 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (check : Option (String → (Unit → Except String Unit) → m Unit) := none)
     (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host)
     (kernelsLater : Bool := false)
-    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
-    m (Core.Program × Array Core.Index.Entry × Option Core.Elab.Snapshot) := do
+    (last : Option Base := none) (keep : Bool := false) (verify : Bool := false)
+    (names : Option Pkg.Kept := none) :
+    m Checked := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
   let check : String → (Unit → Except String Unit) → m Unit := check.getD fun n act => stage n act
   let (ast, shaders) ← stage "shader" fun _ => Gpu.elaborate ast
-  let (core, ix, newSnap) ← stage "elab" fun _ =>
-    Core.Elab.elabProgramFrom ast index script platform snap keepSnap
+  let constantParams := ast.decls.flatMap fun
+    | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
+    | _ => []
+  -- comptime functions (SPEC-v3 §7.3) have been checked and run; nothing after this sees them
+  let finish (core : Core.Program) : Core.Program :=
+    { core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }
+  let el ← stage "elab" fun _ =>
+    Core.Elab.elabProgramFrom ast index script platform (last.map (·.snap)) keep
+  -- an edit of bodies whose effects on the others are none: those functions alone
+  let again ← if hostCaps || seqPar || gpu != .metal then pure none else
+    match last, el.changed with
+    | some b, some cs => match b.checked with
+      | some k => stage "again" fun _ => pure <| (k.again b.snap.tail el.prog cs).map fun (core, fs) =>
+        (core, fs.map fun (_, f) => ((k.shares.funcs[f.name]?).getD f, f))
+      | none => pure none
+    | _, _ => pure none
+  if let some (core, fs) := again then
+    unless verify do
+      return { core := finish core, index := el.index, changed := some fs }
+  let core := el.prog
   stage "kernel" fun _ => do
     SystemIO.checkBoundary core
     Core.Kernel.check core
@@ -979,19 +1060,24 @@ def checkAstStaged {m : Type → Type} [Monad m]
       stage "seq-par" fun _ =>
         Core.ParOutline.run (Core.ParOutline.sequential beforeOutline) >>= Core.ParOutline.runGenerics
     else pure core
-  -- comptime functions (SPEC-v3 §7.3) have been checked and run; nothing after this sees them
-  let constantParams := ast.decls.flatMap fun
-    | .func f => (f.params.filter (·.gpuConstant)).map (f.name, ·.name)
-    | _ => []
-  pure ({ core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }, ix,
-    newSnap)
+  if let some (core', _) := again then
+    check "verify" fun _ => unless core' == core do
+      throw "CLEVER_INCR_VERIFY: the changed functions checked alone give another program"
+  let base := el.snap.map fun snap _ =>
+    let snap := snap ()
+    -- (a kernel's helpers are held to the kernel profile, by their bodies: checked whole)
+    { names, snap, checked := if hostCaps || seqPar || gpu != .metal || Flow.GpuKernel.programHasGpu core then none
+        else Core.Checked.of snap.tail core }
+  -- (`el.changed`, and no base for the checks: the program is always checked whole)
+  let base := if again.isSome || (el.changed.isSome && last.any (·.checked.isNone)) then none else base
+  pure { core := finish core, index := el.index, base, changed := again.map (·.2) }
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
     (hostCaps : Bool := false) (seqPar : Bool := false) (gpu : GpuBackend := .metal)
     (platform : Core.Platform := Core.Platform.host) :
     Except String (Core.Program × Array Core.Index.Entry) :=
-  (fun (core, ix, _) => (core, ix)) <$>
+  (fun r => (r.core, r.index)) <$>
     checkAstStaged (m := Except String) (fun _ act => act ()) ast index script hostCaps seqPar
       (gpu := gpu) (platform := platform)
 
@@ -1056,13 +1142,14 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
 bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
 package build it costs as much as a twentieth of the whole check. -/
 def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
-    (snap : Option Core.Elab.Snapshot := none) (keepSnap : Bool := false) :
-    Except String (Core.Program × Option Core.Elab.Snapshot) :=
+    (last : Option Base := none) (keep : Bool := false) :
+    Except String (Core.Program × Checked) :=
   (do
-    let ast := (← parseResolved src (parsed := parsed)).1
-    let (core, _, newSnap) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
-      (snap := snap) (keepSnap := keepSnap)
-    pure (core, newSnap)).mapError (Pkg.relocate src)
+    let (ast, r?) ← timed "parse+resolve" fun _ =>
+      parseResolved src (parsed := parsed) (last := last.bind (·.names))
+    let c ← checkAstStaged (m := Except String) timed ast false (last := last) (keep := keep)
+      (verify := incrVerify ()) (names := r?.bind (·.kept))
+    pure (c.core, c)).mapError (Pkg.relocate src)
 
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so
@@ -1073,7 +1160,7 @@ def metalFront (src : String) (optimize : Bool) (proven : List (String × Nat ×
   if optimize && proven.isEmpty then
     let once : Except String _ := do
       let (ast, r?) ← parseResolved src
-      let (core, _, _) ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
+      let { core, .. } ← checkAstStaged (m := Except String) (fun _ act => act ()) ast false
         (kernelsLater := true)
       let core ← sealPackages src core r?
       let (host, ks) ← buildMetal core
@@ -2429,7 +2516,8 @@ structure LinuxInputs where
 
 def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platform)
     (directLLVM := false) (reached : Option Flow.Module := none) : Except String LinuxInputs := do
-  let caps := Backend.Sandbox.capsOf m
+  let app := reached.getD (Backend.C.dropUnreachable m)
+  let caps := Backend.Sandbox.capsOfLive app
   if core.netPolicy.isSome then throw "cleverlibc does not support annotated sandbox policies"
   let darwin := platform.os == "darwin" && platform.arch == "aarch64"
   if !darwin && (platform.os != "linux" || !["aarch64", "x86_64"].contains platform.arch) then
@@ -2441,7 +2529,6 @@ def linuxInputs (core : Core.Program) (m : Flow.Module) (platform : Core.Platfor
   -- through the ordinary direct-call graph used for dead-code elimination.
   let sharedHeap := caps.threads || !directLLVM || core.funcs.any (fun f => f.isSuspend && f.isExport) ||
     scans.any fun (name, _, par) => name == Flow.Executor.runFn || par
-  let app := reached.getD (Backend.C.dropUnreachable m)
   let live : Std.HashSet String := app.funcs.foldl (fun h f => h.insert f.name) {}
   -- Use actual foreign calls after lowering, not declarations from the prelude.
   let imports : Std.HashSet String := scans.foldl (init := {}) fun h (name, externs, _) =>

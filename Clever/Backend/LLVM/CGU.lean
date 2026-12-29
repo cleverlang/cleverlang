@@ -356,10 +356,9 @@ def emitLLVMShards (app : Flow.Module) (arm : Bool) (runtime : Thunk (Task (Exce
   -- The functions of every module, in the order of their symbols.
   let mut shardFuncs : Array (Array Nat) := Array.replicate eff #[]
   let syms := funcs.map fun f => names.getD f.name ""
-  let order := (Array.range n).qsort fun i j => syms[i]! < syms[j]!
-  for i in order do
-    let k := shardOf[i]!
-    shardFuncs := shardFuncs.set! k (shardFuncs[k]!.push i)
+  for i in [:n] do
+    shardFuncs := shardFuncs.modify shardOf[i]! (·.push i)
+  shardFuncs := Par.parMap (·.qsort fun i j => syms[i]! < syms[j]!) shardFuncs (minChunk := 1)
   -- Scan what each module needs, mirrored bodies included.
   let scanShard (k : Nat) : Array Nat × ShardNeeds := Id.run do
     let scan (needs : ShardNeeds) (i : Nat) : ShardNeeds := Id.run do

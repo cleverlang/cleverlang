@@ -87,25 +87,34 @@ def Caps.names (c : Caps) : List String :=
 def namesUnixSocket (n : String) : Bool :=
   n == "clever_net_connect_unix" || n == "clever_net_listen_unix"
 
+/-- `c` with the class of the host symbol `n`. -/
+private def Caps.add (c : Caps) (n : String) : Caps :=
+  if !n.startsWith "clever_" then c
+  else if n.startsWith "clever_fs_" then { c with fs := true }
+  else if namesUnixSocket n then { c with fs := true, net := true, unixSockets := true }
+  else if n.startsWith "clever_net_" then { c with net := true }
+  else if n.startsWith "clever_io_random" then { c with rng := true }
+  else if n.startsWith "clever_io_read" then { c with inp := true }
+  else if n.startsWith "clever_io_clock" || n.startsWith "clever_io_wall" then { c with clock := true }
+  else if n.startsWith "clever_jit_" then { c with jit := true }
+  else if n.startsWith "clever_addon_" then { c with nativeAddon := true }
+  else if n.startsWith "clever_domain_" then { c with threads := true }
+  else c
+
+private def Caps.join (a b : Caps) : Caps :=
+  { fs := a.fs || b.fs, net := a.net || b.net, unixSockets := a.unixSockets || b.unixSockets
+    rng := a.rng || b.rng, inp := a.inp || b.inp, clock := a.clock || b.clock, jit := a.jit || b.jit
+    nativeAddon := a.nativeAddon || b.nativeAddon, threads := a.threads || b.threads }
+
+/-- `capsOf` of a module without unreachable functions (`dropUnreachable`). -/
+def capsOfLive (live : Module) : Caps :=
+  (Par.parMap (fun f => (Backend.C.flatInsts f.body).foldl (fun c i => match i with
+    | .call .extern _ n _ => c.add n
+    | _ => c) ({} : Caps)) live.funcs.toArray (minChunk := 64)).foldl Caps.join {}
+
 /-- The host symbols a call reaches in the build (the extern calls of every function that
 remains after `dropUnreachable`), grouped into capability classes. -/
-def capsOf (m : Module) : Caps := Id.run do
-  let live := Backend.C.dropUnreachable m
-  let names := (Backend.C.flatInsts (live.funcs.flatMap (·.body))).filterMap fun
-    | .call .extern _ n _ => some n
-    | _ => none
-  let mut c : Caps := {}
-  for n in names do
-    if n.startsWith "clever_fs_" then c := { c with fs := true }
-    else if namesUnixSocket n then c := { c with fs := true, net := true, unixSockets := true }
-    else if n.startsWith "clever_net_" then c := { c with net := true }
-    else if n.startsWith "clever_io_random" then c := { c with rng := true }
-    else if n.startsWith "clever_io_read" then c := { c with inp := true }
-    else if n.startsWith "clever_io_clock" || n.startsWith "clever_io_wall" then c := { c with clock := true }
-    else if n.startsWith "clever_jit_" then c := { c with jit := true }
-    else if n.startsWith "clever_addon_" then c := { c with nativeAddon := true }
-    else if n.startsWith "clever_domain_" then c := { c with threads := true }
-  return c
+def capsOf (m : Module) : Caps := capsOfLive (Backend.C.dropUnreachable m)
 
 /-- Reject even an unused grant at the entry point. A native library is not
 constrained by the checked host ABI or by the sandbox's syscall policy. -/

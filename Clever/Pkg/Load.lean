@@ -1,3 +1,4 @@
+import Clever.Par
 import Clever.Syntax.Lexer
 import Clever.Syntax.Parse.Packages
 import Clever.Proof.Sha256
@@ -505,12 +506,23 @@ def combine (entry : FilePath) (rootPkg : String) (rootDeps : List String) (mode
     | some t => pure t
     | none => IO.FS.readFile entry
   refuseTextual entry out
+  -- the files are read side by side, then put together in order (the first error is the error)
+  let read (f : FilePath) : IO (Option (FilePath × String)) := do
+    let real ← try IO.FS.realPath f catch _ => pure f
+    if real == entryReal then return none
+    let text ← IO.FS.readFile f
+    refuseTextual f text
+    return some (real, text)
+  let texts ← (Par.chunks 8 (pkgs.flatMap (·.files)).toArray).mapM fun fs =>
+    IO.asTask (fs.mapM fun f => (read f).toBaseIO)
+  let mut todo := #[]
+  for t in texts do todo := todo ++ (← IO.ofExcept (← IO.wait t))
+  let mut i := 0
   for p in pkgs do
     for f in p.files do
-      let real ← try IO.FS.realPath f catch _ => pure f
-      if real == entryReal then continue
-      let text ← IO.FS.readFile f
-      refuseTextual f text
+      let r := todo[i]?.getD (.ok none)
+      i := i + 1
+      let some (real, text) ← IO.ofExcept r | continue
       -- real paths (when not below the working directory), so paths in one build compare
       let mod := ((p.mods.find? (·.1 == f)).map (·.2)).getD ""
       out := out ++ "\n" ++ fileMarker p.name p.depEntries (← display real) p.hash mod ++ "\n" ++ text

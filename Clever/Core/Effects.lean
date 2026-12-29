@@ -112,19 +112,25 @@ def localOf (f : Func) : Local :=
   -- a recursive call is guarded by the measure check (`recMeasure`, SPEC-v3 §3.7)
   { s with traps := s.traps || f.isExtern || !f.requires.isEmpty || !f.decreases.isEmpty }
 
+/-- The effects of `f` itself, `l` being its `localOf`. -/
+def ownEff (f : Func) (l : Local) : Eff :=
+  { «partial» := f.isPartial, suspend := f.isSuspend, abort := l.traps }
+
+/-- Does `f` itself touch shared state, `l` being its `localOf`? -/
+def ownShared (f : Func) (l : Local) : Bool := l.shared || f.name.startsWith "clv$locked$"
+
 /-- The inferred effect set of every function, by name: the least fixpoint of the rules
 above (iterating to a fixpoint handles strongly connected components together). -/
-def infer (p : Program) : List (String × Eff) := Id.run do
-  let locals := (p.funcs.map fun f => (f.name, f, localOf f)).toArray
+def inferFrom (locals : Array (String × Func × Local)) : List (String × Eff) := Id.run do
   -- the same rounds as a list of `(name, effect)` read with `lookup` (the first entry of a
   -- name), each computed from the previous round only; kept as an array and a map of first
   -- entries
   let firstIx (xs : Array (String × Eff)) : Std.HashMap String Eff :=
     xs.foldl (fun h (n, e) => if h.contains n then h else h.insert n e) {}
   let mut cur : Array (String × Eff) := locals.map fun (n, f, l) =>
-    (n, { «partial» := f.isPartial, suspend := f.isSuspend, abort := l.traps })
+    (n, ownEff f l)
   let mut changed := true
-  let mut fuel := p.funcs.length + 1
+  let mut fuel := locals.size + 1
   while changed && fuel > 0 do
     changed := false
     fuel := fuel - 1
@@ -139,6 +145,10 @@ def infer (p : Program) : List (String × Eff) := Id.run do
       next := next.push (n, e)
     cur := next
   return cur.toList
+
+/-- `inferFrom` of the functions of `p`. -/
+def infer (p : Program) : List (String × Eff) :=
+  inferFrom (p.funcs.map fun f => (f.name, f, localOf f)).toArray
 
 /-- `msg` at `p` in the usual `line:col: message` form. -/
 private def errAt (p : Pos) (msg : String) : String := p.errorAt msg
@@ -160,27 +170,29 @@ private def checkPartialCalls (eff : String → Option Eff) (f : String) (calls 
       throw (errAt p s!"partial fun {f} cannot call suspend fun {c}: only a suspend fun can (SPEC-v3 §10.2)")
 
 /-- Which functions use `Atomic` or `Locked` shared state, directly or transitively. -/
-def inferShared (p : Program) : List (String × Bool) := Id.run do
-  let locals := (p.funcs.map fun f => (f.name, localOf f)).toArray
+def inferSharedFrom (locals : Array (String × Func × Local)) : List (String × Bool) := Id.run do
   -- rounds as in `infer`: an array and a map of first entries
   let firstIx (xs : Array (String × Bool)) : Std.HashMap String Bool :=
     xs.foldl (fun h (n, b) => if h.contains n then h else h.insert n b) {}
-  let mut cur : Array (String × Bool) := locals.map fun (n, l) =>
-    (n, l.shared || n.startsWith "clv$locked$")
+  let mut cur : Array (String × Bool) := locals.map fun (n, f, l) => (n, ownShared f l)
   let mut changed := true
-  let mut fuel := p.funcs.length + 1
+  let mut fuel := locals.size + 1
   while changed && fuel > 0 do
     changed := false
     fuel := fuel - 1
     let ix := firstIx cur
     let mut next : Array (String × Bool) := Array.mkEmpty locals.size
-    for (n, l) in locals do
+    for (n, _, l) in locals do
       let base := (ix.get? n).getD false
       let sh := l.calls.foldl (fun b (c, _) => b || (ix.get? c).getD false) base
       if sh != base then changed := true
       next := next.push (n, sh)
     cur := next
   return cur.toList
+
+/-- `inferSharedFrom` of the functions of `p`. -/
+def inferShared (p : Program) : List (String × Bool) :=
+  inferSharedFrom (p.funcs.map fun f => (f.name, f, localOf f)).toArray
 
 /-- Contracts, laws, loop invariants and constants may not use `Atomic` or `Locked` shared
 state, directly or through callees (SPEC-v3 §10.12). -/
@@ -218,11 +230,12 @@ def checkWorker (p : Program) : Except String Unit := do
 /-- Infer every function's effects, store them in `Func.eff`, and check the fragment rule. -/
 def run (p : Program) : Except String Program := do
   checkWorker p
+  let locals := (p.funcs.map fun f => (f.name, f, localOf f)).toArray
   -- `lookup` (the first entry of a name) through maps
   let effIx : Std.HashMap String Eff :=
-    (infer p).foldl (fun h (n, e) => if h.contains n then h else h.insert n e) {}
+    (inferFrom locals).foldl (fun h (n, e) => if h.contains n then h else h.insert n e) {}
   let sharedIx : Std.HashMap String Bool :=
-    (inferShared p).foldl (fun h (n, b) => if h.contains n then h else h.insert n b) {}
+    (inferSharedFrom locals).foldl (fun h (n, b) => if h.contains n then h else h.insert n b) {}
   let eff := effIx.get?
   let shared := sharedIx.get?
   for f in p.funcs do
