@@ -45,7 +45,7 @@ fun shHow(op: &String): String =
   if (op == "bufShare") "`share()`" else if (op == "bufAppend") "`append` of its elements" else "`toBuf()` of its elements"
 // The parameter that borrowed argument k of n reaches: the member behind a call on a locked object,
 // the body of a spawned task. False: the locked object itself, whose state is reached only under its lock.
-partial fun shLentTo(p: &MpProgram, funcs: &MpNameMap, callee: &String, k: U64, n: U64, name: &mut String, idx: &mut U64): Bool {
+partial fun shLentTo(fs: &Buf<MpFunc>, funcs: &MpNameMap, callee: &String, k: U64, n: U64, name: &mut String, idx: &mut U64): Bool {
   name = callee.share()
   idx = k
   if (mpStarts(callee, "clv\$locked\$")) {
@@ -54,7 +54,7 @@ partial fun shLentTo(p: &MpProgram, funcs: &MpNameMap, callee: &String, k: U64, 
     val member = mpPart(b, 11, b.len)
     val j = funcs.find(member)
     if (j != 0) {
-      val total = p.funcs[j - 1].params.len + k
+      val total = fs[j - 1].params.len + k
       idx = if (total < n) 0u64 else total - n
       name = member
     }
@@ -65,38 +65,38 @@ partial fun shLentTo(p: &MpProgram, funcs: &MpNameMap, callee: &String, k: U64, 
   }
   true
 }
-partial fun shCollect(p: &MpProgram, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, id: U64, out: &mut ShUses) {
+partial fun shCollect(ir: &MpIR, fs: &Buf<MpFunc>, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, id: U64, out: &mut ShUses) {
   if (id == 0) { return }
-  val x = p.ir.node(id)
+  val x = ir.node(id)
   val f = x.form.share()
   if (f is MpForm.SliceOp) {
     val op = f.ops[0].kind.share()
     if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
-      val n = mpSlicePlaces(p.ir, x)
+      val n = mpSlicePlaces(ir, x)
       for (i in 0u64 until n) {
-        val l = shOpLevel(p.ir, elems, op, i, x.kids[i])
-        if (l != 0) { out.uses.push(ShUse(false, mpRoot(p.ir, x.kids[i]), shHow(op), 0, l)) }
+        val l = shOpLevel(ir, elems, op, i, x.kids[i])
+        if (l != 0) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[i]), shHow(op), 0, l)) }
       }
     }
   }
   if (f is MpForm.OfPlace) {
-    if (heap[x.ty]) { out.uses.push(ShUse(false, mpRoot(p.ir, x.kids[0]), "a second reference to an element", 0, shDepth(p.ir, x.kids[0], false) + 1)) }
+    if (heap[x.ty]) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[0]), "a second reference to an element", 0, shDepth(ir, x.kids[0], false) + 1)) }
   }
   if (f is MpForm.Call) {
     val n = x.kids.len
     for (i in 0u64 until n) {
-      val a = p.ir.node(x.kids[i])
+      val a = ir.node(x.kids[i])
       if (mvIsBorrow(a.form)) {
         var name = ""
         var idx = 0u64
-        if (shLentTo(p, funcs, f.callee, i, n, name, idx)) {
-          out.uses.push(ShUse(true, mpRoot(p.ir, a.kids[0]), name, idx, shDepth(p.ir, a.kids[0], false)))
+        if (shLentTo(fs, funcs, f.callee, i, n, name, idx)) {
+          out.uses.push(ShUse(true, mpRoot(ir, a.kids[0]), name, idx, shDepth(ir, a.kids[0], false)))
         }
       }
     }
   }
-  if (f is MpForm.Chunk) { out.views.push(MpPair(f.name.share(), mpRoot(p.ir, x.kids[0]))) }
-  for (i in 0u64 until x.kids.len) { shCollect(p, funcs, heap, elems, x.kids[i], out) }
+  if (f is MpForm.Chunk) { out.views.push(MpPair(f.name.share(), mpRoot(ir, x.kids[0]))) }
+  for (i in 0u64 until x.kids.len) { shCollect(ir, fs, funcs, heap, elems, x.kids[i], out) }
 }
 // The uses of variable `r`, directly or through a chunk variable over it.
 partial fun shUsesOf(us: &ShUses, r: &String): Buf<ShUse> {
@@ -116,7 +116,7 @@ partial fun shUsesOf(us: &ShUses, r: &String): Buf<ShUse> {
 partial fun shFuncUses(p: &MpProgram, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, f: &MpFunc): ShUses {
   var us = ShUses(Buf<ShUse>(), Buf<MpPair>())
   val es = mpCode(f, false)
-  for (i in 0u64 until es.len) { shCollect(p, funcs, heap, elems, es[i], us) }
+  for (i in 0u64 until es.len) { shCollect(p.ir, p.funcs, funcs, heap, elems, es[i], us) }
   us
 }
 partial fun shHolds(ir: &MpIR, counted: &Buf<Bool>, t: U64): Bool {
