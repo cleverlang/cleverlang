@@ -101,6 +101,118 @@ partial fun readText(fs: &mut Fs, path: &String): Result<String,String> {
   val s = String.fromUtf8(b) ?: return Err("$path: invalid UTF-8")
   Ok(s)
 }
+// ---- the files of one load ----
+// A load looks at the files of a package several times: is there an import of std, which files are
+// there, what is in them. Each directory is read once, and each file once and from its directory:
+// opening a path costs one call for each of its components.
+
+data SourceDirs(val dirs: Buf<String>, val files: Buf<Buf<StringPair>>)
+// plain: read without following a link
+data SourceTexts(val at: NameIndex, val texts: Buf<String>, val plain: Buf<Bool>, val dir: String, val h: U64, val buf: Bytes)
+data LoadMemo(val dirs: SourceDirs, val texts: SourceTexts)
+partial fun loadMemo(): LoadMemo =
+  LoadMemo(SourceDirs(Buf<String>(),Buf<Buf<StringPair>>()),SourceTexts(nameIndex(512),Buf<String>(),Buf<Bool>(),"",0,Bytes()))
+// A scan handle for a directory below the view, no link followed: 0 for the view's own, or an error.
+partial fun sourceDir(fs: &mut Fs,path: &String): U64 {
+  if (path == "." || path == "" || path == "/") { return 0 }
+  val parent = parentDir(path)
+  if (parent == path) { return fsFail }
+  val h = sourceDir(fs,parent)
+  if (h >> 63 != 0) { return fsFail }
+  val next = fs.scanOpen(h,fileName(path).utf8)
+  if (h != 0) { val closed = fs.scanClose(h) }
+  next
+}
+partial fun SourceTexts.close(&mut this, fs: &mut Fs) {
+  if (this.h != 0 && this.h >> 63 == 0) { val closed = fs.scanClose(this.h) }
+  this.h = 0
+  this.dir = ""
+}
+// The text of a regular file, or null: then readText tells what is wrong, or follows the link.
+partial fun SourceTexts.direct(&mut this, fs: &mut Fs, path: &String): String? {
+  if (path.startsWith("/")) { return null }
+  val dir = parentDir(path)
+  if (this.dir != dir) {
+    this.close(fs)
+    this.h = sourceDir(fs,dir)
+    this.dir = dir
+  }
+  if (this.h == 0 || this.h >> 63 != 0) { return null }
+  if (this.buf.len == 0) { this.buf = Bytes.zeros(262144) }
+  val n = fs.scanReadFile(this.h,fileName(path).utf8,this.buf)
+  if (n >= this.buf.len) { return null }
+  var b = Bytes.withCapacity(n)
+  b.append(this.buf.sub(0,n))
+  String.fromUtf8(b)
+}
+partial fun SourceTexts.read(&mut this, fs: &mut Fs, path: &String): Result<String,String> {
+  if (!this.there(fs,path) && this.at.get(path).len == 0) {
+    val t = readText(fs,path)?
+    this.keep(path,t,false)
+  }
+  val z = this.at.get(path)
+  Ok(this.texts[z[0]].share())
+}
+partial fun SourceTexts.keep(&mut this, path: &String, text: String, plain: Bool) {
+  this.at.insert(path,this.texts.len)
+  this.texts.push(text)
+  this.plain.push(plain)
+}
+// Is it a regular file, no link? Its text is kept.
+partial fun SourceTexts.there(&mut this, fs: &mut Fs, path: &String): Bool {
+  val z = this.at.get(path)
+  if (z.len != 0) { return this.plain[z[0]] }
+  val t = this.direct(fs,path) ?: return false
+  this.keep(path,t,true)
+  true
+}
+partial fun SourceDirs.of(&mut this, fs: &mut Fs, dir: &String): Result<Buf<StringPair>,String> {
+  for (i in 0u64 until this.dirs.len) { if (this.dirs[i] == dir) { return Ok(this.files[i].share()) } }
+  val xs = sourcesOf(fs,dir)?
+  this.dirs.push(dir.share())
+  this.files.push(xs.share())
+  Ok(xs)
+}
+// srcTreeGo below the open directory h, by what the directories say of their entries. false: there
+// is something else than files and directories with proper names, and srcTreeGo has to look.
+partial fun srcTreeScan(fs: &mut Fs, h: U64, rel: &String, mod: &String, out: &mut Buf<StringPair>): Bool {
+  var buf = Bytes.zeros(16384)
+  var names = Buf<String>()
+  var below = Buf<String>()
+  var last = false
+  while (!last) {
+    val r = fs.scanReadSlim(h,buf,0)
+    val n = r & 0x1fffffffffffffff
+    if (r >> 63 != 0 || n > buf.len || (n == 0 && r >> 62 == 0)) { return false }
+    last = r >> 62 != 0
+    var p = 0u64
+    while (p < n) {
+      if (n-p < 11) { return false }
+      val len = buf[p+1].toU64()+256*buf[p+2].toU64()
+      if (len > n-p-11) { return false }
+      var b = Bytes.withCapacity(len)
+      b.append(buf.sub(p+11,len))
+      val name = String.fromUtf8(b) ?: return false
+      if (buf[p] == 2) { if (!name.startsWith(".")) { below.push(name.share()) } }
+      else if (buf[p] != 1) { return false }
+      else if (name == manifestFile() && mod != "") { return true }         // another package
+      else if (isSourceFile(name)) { names.push(name.share()) }
+      p += 11+len
+    }
+  }
+  for (i in 0u64 until names.len) { out.push(StringPair("$rel/${names[i]}",mod.share())) }
+  for (i in 0u64 until below.len) {
+    val n = below[i].share()
+    if (!isModuleName(n)) { return false }
+    val sub = fs.scanOpen(h,n.utf8)
+    if (sub >> 63 != 0 || sub == 0) { return false }
+    val ok = srcTreeScan(fs,sub,"$rel/$n",if (mod == "") n.share() else "$mod/$n",out)
+    val closed = fs.scanClose(sub)
+    if (!ok) { return false }
+  }
+  true
+}
+
 partial fun isSourceFile(name: &String): Bool = name.endsWith(".clvr") || name.endsWith(".clv")
 partial fun directoryNames(fs: &mut Fs, dir: &String): Result<Buf<String>,String> {
   val names = fs.readDir(dir.utf8) ?: return Err("$dir: no such directory")
@@ -172,7 +284,16 @@ partial fun sortPairs(xs: &mut Buf<StringPair>) {
 }
 partial fun srcTree(fs: &mut Fs, dir: &String): Result<Buf<StringPair>,String> {
   var all = Buf<StringPair>()
-  srcTreeGo(fs,dir,"src","",null,all)?
+  val h = if (dir.startsWith("/")) fsFail else sourceDir(fs,joinPath(dir,"src"))
+  var ok = false
+  if (h != 0 && h >> 63 == 0) {
+    ok = srcTreeScan(fs,h,"src","",all)
+    val closed = fs.scanClose(h)
+  }
+  if (!ok) {
+    all = Buf<StringPair>()
+    srcTreeGo(fs,dir,"src","",null,all)?
+  }
   sortPairs(all)
   Ok(all)
 }
@@ -307,14 +428,14 @@ partial fun textImportsStd(text: &String): Bool {
   }
   headerOf(text).importsStd()
 }
-partial fun importsStd(fs: &mut Fs, dir: &String): Result<Bool,String> {
-  val srcs = sourcesOf(fs,dir)?
+partial fun importsStd(fs: &mut Fs, dir: &String, memo: &mut LoadMemo): Result<Bool,String> {
+  val srcs = memo.dirs.of(fs,dir)?
   for (i in 0u64 until srcs.len) {
-    if (textImportsStd(readText(fs,srcs[i].first)?)) { return Ok(true) }
+    if (textImportsStd(memo.texts.read(fs,srcs[i].first)?)) { return Ok(true) }
   }
   Ok(false)
 }
-partial fun withToolchainStd(fs: &mut Fs, dir: &String, input: Manifest, stdDir: String?, extra: Bool): Result<Manifest,String> {
+partial fun withToolchainStd(fs: &mut Fs, dir: &String, input: Manifest, stdDir: String?, extra: Bool, memo: &mut LoadMemo): Result<Manifest,String> {
   var m = input
   if ((m.name.share() ?: "") == "std" || stdDir == null) { return Ok(m) }
   var others = Buf<Dep>()
@@ -322,15 +443,15 @@ partial fun withToolchainStd(fs: &mut Fs, dir: &String, input: Manifest, stdDir:
   for (i in 0u64 until m.deps.len) {
     if (m.deps[i].name == "std") { wants = true } else { others.push(m.deps[i].share()) }
   }
-  if (wants || importsStd(fs,dir)?) { others.push(Dep("std",stdDir)) }
+  if (wants || importsStd(fs,dir,memo)?) { others.push(Dep("std",stdDir)) }
   m.deps = others
   Ok(m)
 }
-partial fun readManifest(fs: &mut Fs, dir: &String, opts: &LoadOptions, extra: Bool): Result<Manifest,String> {
+partial fun readManifest(fs: &mut Fs, dir: &String, opts: &LoadOptions, extra: Bool, memo: &mut LoadMemo): Result<Manifest,String> {
   val path = joinPath(dir,manifestFile())
   if (!exists(fs,path)) { return Err("$path: no such file") }
   val m = parseManifest(path,readText(fs,path)?)?
-  withToolchainStd(fs,dir,m,opts.stdDir.share(),extra)
+  withToolchainStd(fs,dir,m,opts.stdDir.share(),extra,memo)
 }
 partial fun findManifestUp(fs: &mut Fs, dir: &String): String? {
   var d = realPath(fs,dir)
@@ -395,13 +516,13 @@ data Request(val req: U64?, val fromDir: String, val dep: Dep)
 partial fun enqueue(queue: &mut Buf<Request>, req: U64?, dir: &String, deps: &Buf<Dep>) {
   for (i in 0u64 until deps.len) { queue.push(Request(req,dir.share(),deps[i].share())) }
 }
-partial fun collect(fs: &mut Fs, dir: &String, m: &Manifest, opts: &LoadOptions): Result<Buf<PkgInfo>,String> {
+partial fun collect(fs: &mut Fs, dir: &String, m: &Manifest, opts: &LoadOptions, files: &mut LoadMemo): Result<Buf<PkgInfo>,String> {
   var out = Buf<PkgInfo>()
   var memo = Buf<StringPair>()
   val name = m.name.share()
   var root: U64? = null
   if (name != null) {
-    val srcs = sourcesOf(fs,dir)?
+    val srcs = files.dirs.of(fs,dir)?
     out.push(PkgInfo(name.share(),dir.share(),m.share(),firsts(srcs),srcs,Buf<String>(),null))
     root = 0
   }
@@ -451,10 +572,10 @@ partial fun collect(fs: &mut Fs, dir: &String, m: &Manifest, opts: &LoadOptions)
       }
     }
     if (chosen == null) {
-      val dm = readManifest(fs,dd,opts,false)?
+      val dm = readManifest(fs,dd,opts,false,files)?
       val dn = dm.name.share() ?: "(none)"
       if (dn != d.name) { return Err("dependency `${d.name}`: ${joinPath(dd,manifestFile())} declares package `$dn`") }
-      if (hash == null) { srcs = sourcesOf(fs,dd)? }
+      if (hash == null) { srcs = files.dirs.of(fs,dd)? }
       val pkg = if (hash == null) d.name.share() else isolatedName(d.name,hash.share()!!)
       val k = out.len
       enqueue(queue,k,dd,dm.deps)
@@ -502,7 +623,7 @@ partial fun refuseTextual(fs: &mut Fs, file: &String, text: &String): Result<Boo
   Ok(true)
 }
 partial fun combine(fs: &mut Fs, entry: &String, rootPkg: &String, rootDeps: &Buf<String>, mode: &String,
-    pkgs: &Buf<PkgInfo>, entryMod: &String, entryText: String?): Result<String,String> {
+    pkgs: &Buf<PkgInfo>, entryMod: &String, entryText: String?, memo: &mut LoadMemo): Result<String,String> {
   val path = realPath(fs,entry)
   val first = entryText ?: readText(fs,path)?
   refuseTextual(fs,path,first)?
@@ -516,9 +637,11 @@ partial fun combine(fs: &mut Fs, entry: &String, rootPkg: &String, rootDeps: &Bu
     for (j in 0u64 until p.files.len) {
       val f = p.files[j].share()
       if (dir == "" || parentDir(f) != dir) { dir = parentDir(f); realDir = realPath(fs,dir) }
-      val real = realPathIn(fs,realDir,f)
+      // a file that is read without following a link has the path of its directory
+      var real = if (f.startsWith("/") || realDir.startsWith("/")) "" else joinPath(realDir,fileName(f))
+      if (real == "" || (real != path && !memo.texts.there(fs,real))) { real = realPathIn(fs,realDir,f) }
       if (real != path) {
-        val text = readText(fs,real)?
+        val text = memo.texts.read(fs,real)?
         refuseTextual(fs,f,text)?
         val mod = pairLookup(p.mods,f) ?: ""
         val hash = p.hash.share()
@@ -565,6 +688,7 @@ partial fun loadSourceText(fs: &mut Fs, file: &String, text: &String, opts: &Loa
     refuseTextual(fs,path,text)?
     return Ok(withConsensus(false,text.share(),opts))
   }
+  var memo = loadMemo()
   var dir = parentDir(path)
   var mod = ""
   var root = ""
@@ -581,25 +705,26 @@ partial fun loadSourceText(fs: &mut Fs, file: &String, text: &String, opts: &Loa
     if (!exists(fs,f)) {
       return Err("$path: `package $root` needs a clever.toml with `name = \"$root\"` in $dir")
     }
-    m = readManifest(fs,dir,opts,extra)?
+    m = readManifest(fs,dir,opts,extra,memo)?
     val mn = m.name.share() ?: "(none)"
     if (mn != root) { return Err("$path: the file says `package $root` but $f is package `$mn`") }
   } else {
     val found = findManifestUp(fs,dir)
     if (found != null) {
       dir = found.share()
-      m = readManifest(fs,dir,opts,extra)?
+      m = readManifest(fs,dir,opts,extra,memo)?
     } else if (opts.stdDir.share() != null && extra) {
-      m = withToolchainStd(fs,dir,emptyManifest(),opts.stdDir.share(),true)?
+      m = withToolchainStd(fs,dir,emptyManifest(),opts.stdDir.share(),true,memo)?
     } else {
       return Err("$path: `import` needs a clever.toml with [deps] in this directory or above")
     }
   }
-  val pkgs = collect(fs,dir,m,opts)?
+  val pkgs = collect(fs,dir,m,opts,memo)?
   var deps = depNames(m)
   val name = m.name.share()
   if (pkg == null && name != null) { deps.push(name.share()) }
-  val src = combine(fs,path,root,deps,"file",pkgs,mod,text.share())?
+  val src = combine(fs,path,root,deps,"file",pkgs,mod,text.share(),memo)?
+  memo.texts.close(fs)
   Ok(withConsensus(m.consensus,src,opts))
 }
 partial fun loadSource(fs: &mut Fs, file: &String, opts: &LoadOptions): Result<String,String> {
@@ -611,12 +736,14 @@ partial fun loadSource(fs: &mut Fs, file: &String, opts: &LoadOptions): Result<S
 data LoadedPackage(val src: String, val manifest: Manifest, val pkgs: Buf<PkgInfo>)
 partial fun loadPackage(fs: &mut Fs, dir: &String, opts: &LoadOptions): Result<LoadedPackage,String> {
   val real = realPath(fs,dir)
-  val m = readManifest(fs,real,opts,false)?
+  var memo = loadMemo()
+  val m = readManifest(fs,real,opts,false,memo)?
   val name = m.name.share() ?: return Err("${joinPath(dir,manifestFile())} has no [package]: a workspace manifest is not built as a package")
-  val pkgs = collect(fs,real,m,opts)?
+  val pkgs = collect(fs,real,m,opts,memo)?
   if (pkgs.len == 0 || pkgs[0].files.len == 0) { return Err("package `$name` in ${display(dir)} has no .clvr file") }
   val first = pkgs[0].files[0].share()
   val mod = pairLookup(pkgs[0].mods,first) ?: ""
-  val src = combine(fs,first,name,depNames(m),"package",pkgs,mod,null)?
+  val src = combine(fs,first,name,depNames(m),"package",pkgs,mod,null,memo)?
+  memo.texts.close(fs)
   Ok(LoadedPackage(withConsensus(m.consensus,src,opts),m,pkgs))
 }
