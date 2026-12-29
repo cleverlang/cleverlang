@@ -123,6 +123,8 @@ class Parity:
         self.pool = ThreadPoolExecutor(o.jobs)
         cases, io = (sorted((ROOT / "tests" / d).glob("*.clvr")) for d in ("cases", "io"))
         self.sources = [p for p in cases + io if re.search(o.only, p.stem)]
+        k, n = o.shard
+        self.sources = self.sources[k - 1::n]
         self.io = {p for p in io}
 
     def differ(self, *what):
@@ -283,7 +285,7 @@ class Parity:
         if "bytes" in o.parts:
             self.oracle = oracle(o.work)
             for target in o.target or TARGETS[:1]:
-                for mode in MODES:
+                for mode in o.mode or MODES:
                     self.bytes(target, mode)
             t = self.total
             print(f"total: {t['flow']}/{t['pairs']} .flow and {t['ll']}/{t['pairs']} .ll byte-identical", flush=True)
@@ -300,6 +302,9 @@ def main():
     ap.add_argument("--target", action="append", choices=TARGETS, help="may be repeated; darwin-arm64 if not given")
     ap.add_argument("--parts", type=lambda s: s.split(","), default=["check", "bytes", "matrix"],
                     help="a comma-separated part of check,bytes,matrix")
+    ap.add_argument("--mode", action="append", choices=MODES, help="may be repeated; both if not given")
+    ap.add_argument("--shard", type=lambda s: tuple(map(int, s.split("/"))), default=(1, 1), metavar="K/N",
+                    help="every N-th program from the K-th on; give shards that run together their own --work")
     ap.add_argument("--only", default="", help="a regular expression that the file's name contains")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) // 2))
     ap.add_argument("--work", type=Path, default=CLEVERC / "out/parity-05")
