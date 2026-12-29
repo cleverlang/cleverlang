@@ -1,0 +1,161 @@
+package cleverc
+
+// Replay Flow.Optimize intervals. A missing interval is the full width.
+// Comparisons carry write versions so overwriting a slot invalidates all
+// dependent facts without scanning the local table.
+fun lmask(w: U64): U128 = if (w == 128u64) 0u128 -% 1u128 else (1u128 << w.toU128()) - 1u128
+fun lmin(a: U128,b: U128): U128 = if (a < b) a else b
+fun lmax(a: U128,b: U128): U128 = if (a > b) a else b
+fun leq(a: FOp,b: FOp): Bool = a.w == b.w && a.v == b.v
+fun lis(a: FOp,d: U64): Bool = a.w == 0u64 && a.v == d.toU128()
+fun lcmp(k: U8): Bool = (k >= 13u8 && k <= 18u8) || (k >= 22u8 && k <= 25u8)
+
+data LRange(val lo: U128, val hi: U128)
+data LTest(val op: U8, val a: FOp, val b: FOp, val va: U64, val vb: U64)
+data LFact(val range: LRange, val test: LTest, val version: U64)
+data LChange(val d: U64, val old: LFact)
+data LFacts(val current: Buf<LFact>, val undo: Buf<LChange>, val edges: Buf<LTest>)
+fun lnone(): LTest = LTest(255u8,FOp(0u64,0u128),FOp(0u64,0u128),0u64,0u64)
+fun lunknown(): LRange = LRange(1u128,0u128)
+partial fun lfacts(n: U64): LFacts {
+  var a = Buf<LFact>.withCapacity(n)
+  for (j in 0u64 until n) { a.push(LFact(lunknown(),lnone(),0u64)) }
+  LFacts(a,Buf<LChange>(),Buf<LTest>())
+}
+partial fun LFacts.version(&this, a: FOp): U64 =
+  if (a.w != 0u64) 0u64 else this.current[a.v.truncU64()].version
+partial fun LFacts.valid(&this, t: LTest): Bool =
+  t.op != 255u8 && t.va == this.version(t.a) && t.vb == this.version(t.b)
+partial fun LFacts.test(&this, a: FOp): LTest {
+  if (a.w != 0u64) { return lnone() }
+  val t = this.current[a.v.truncU64()].test
+  if (this.valid(t)) t else lnone()
+}
+partial fun LFacts.getRange(&this, w: U64, a: FOp): LRange {
+  if (a.w != 0u64) { return LRange(a.v,a.v) }
+  val r = this.current[a.v.truncU64()].range
+  if (r.lo <= r.hi) r else LRange(0u128,lmask(w))
+}
+partial fun LFacts.set(&mut this, d: U64, r: LRange, t: LTest, write: Bool) {
+  val old = this.current[d]
+  this.undo.push(LChange(d,old))
+  this.current[d] = LFact(r,t,old.version + (if (write) 1u64 else 0u64))
+}
+partial fun LFacts.restore(&mut this, pos: U64, edges: U64) {
+  var j = this.undo.len
+  while (j > pos) {
+    j = j - 1u64
+    this.current[this.undo[j].d] = this.undo[j].old
+  }
+  this.undo.truncate(pos)
+  this.edges.truncate(edges)
+}
+fun lnorm(k: U8, truth: Bool): U8 =
+  if (truth) k else if (k == 15u8) 18u8 else if (k == 18u8) 15u8
+  else if (k == 16u8) 17u8 else if (k == 17u8) 16u8
+  else if (k == 13u8) 14u8 else if (k == 14u8) 13u8 else k
+
+partial fun LFacts.edge(&mut this, cond: FOp, truth: Bool) {
+  val t = this.test(cond)
+  if (t.op > 18u8) { return }
+  val op = lnorm(t.op,truth)
+  if (op >= 17u8) { this.edges.push(LTest(op-2u8,t.b,t.a,t.vb,t.va)) }
+  else { this.edges.push(LTest(op,t.a,t.b,t.va,t.vb)) }
+  val rev = t.a.w != 0u64
+  val a = if (rev) t.b else t.a
+  val b = if (rev) t.a else t.b
+  if (a.w != 0u64 || b.w == 0u64) { return }
+  val k = if (!rev || op < 15u8) op else if (op < 17u8) op+2u8 else op-2u8
+  val r = this.getRange(b.w,a)
+  var lo = r.lo
+  var hi = r.hi
+  if (k == 15u8 && b.v != 0u128) { hi = lmin(hi,b.v-1u128) }
+  if (k == 16u8 || k == 13u8) { hi = lmin(hi,b.v) }
+  if (k == 17u8 || (k == 14u8 && b.v == 0u128)) {
+    if (b.v == lmask(128u64)) { return }
+    lo = lmax(lo,b.v+1u128)
+  }
+  if (k == 18u8 || k == 13u8) { lo = lmax(lo,b.v) }
+  val d = a.v.truncU64()
+  val test = this.current[d].test
+  if (lo <= hi) { this.set(d,LRange(lo,hi),test,false) }
+}
+partial fun LFacts.holds(&this, x: FOp, y: FOp, strictLeft: Bool): Bool {
+  for (j in 0u64 until this.edges.len) {
+    val f = this.edges[j]
+    if (this.valid(f)) {
+      if (strictLeft) {
+        if (f.op == 15u8 && leq(f.a,x)) { return true }
+      } else if (f.op != 14u8 && (leq(f.a,x) || (f.op == 13u8 && leq(f.b,x)))) {
+        val mid = if (leq(f.a,x)) f.b else f.a
+        if (f.op >= 15u8 && leq(mid,y)) { return true }
+        for (p in 0u64 until this.edges.len) {
+          val g = this.edges[p]
+          if (g.op != 14u8 && !(f.op == 13u8 && g.op == 13u8) && this.valid(g)) {
+            if ((leq(g.a,mid) && leq(g.b,y)) || (g.op == 13u8 && leq(g.b,mid) && leq(g.a,y))) { return true }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fun lshrRange(x: U128, k: U128): U128 = if (k >= 128u128) 0u128 else x >> k
+fun lfits(k: U8, a: LRange, b: LRange, mask: U128): Bool =
+  if (k == 0u8) (b.hi <= mask && a.hi <= mask-b.hi)
+  else if (k == 1u8) b.hi <= a.lo else b.hi == 0u128 || a.hi <= mask / b.hi
+partial fun lrange(k: U8, w: U64, a: LRange, b: LRange): LRange {
+  val mask = lmask(w)
+  if (k <= 2u8 && lfits(k,a,b,mask)) {
+    if (k == 0u8) { return LRange(a.lo+b.lo,a.hi+b.hi) }
+    if (k == 1u8) { return LRange(a.lo-b.hi,a.hi-b.lo) }
+    return LRange(a.lo*b.lo,a.hi*b.hi)
+  }
+  if (k == 3u8 && w <= 64u64) { return LRange((a.lo*b.lo) >> w.toU128(),(a.hi*b.hi) >> w.toU128()) }
+  if (k == 6u8) { return LRange(0u128,lmin(a.hi,b.hi)) }
+  if (k == 10u8) { return LRange(lshrRange(a.lo,b.hi),lshrRange(a.hi,b.lo)) }
+  if (k == 9u8 && b.hi < w.toU128() && a.hi <= (mask >> b.hi)) { return LRange(a.lo << b.lo,a.hi << b.hi) }
+  if (k == 4u8 && b.lo > 0u128) { return LRange(a.lo/b.hi,a.hi/b.lo) }
+  if (k == 5u8 && b.lo > 0u128) { return LRange(0u128,lmin(a.hi,b.hi-1u128)) }
+  LRange(0u128,mask)
+}
+
+// Signed endpoints are kept as width-bit two's complement. Test signs
+// before wrapping the sum, and divide the limit before multiplying.
+fun lsafe(k: U8, a: U128, b: U128, sign: U128, mask: U128): Bool {
+  val neg = a >= sign
+  val other = b >= sign
+  if (k == 2u8) {
+    val x = if (neg) (mask-a)+1u128 else a
+    val y = if (other) (mask-b)+1u128 else b
+    val limit = if (neg == other) sign-1u128 else sign
+    return y == 0u128 || x <= limit/y
+  }
+  val z = if (k == 0u8) a +% b else a -% b
+  (neg == other) != (k == 0u8) || ((z & sign) != 0u128) == neg
+}
+fun lsigned(r: LRange, s: U128): LRange =
+  if (r.lo < s && r.hi >= s) LRange(s,s-1u128) else r
+
+partial fun lflags(c: &LFunc, fs: &LFacts, k: U8, w: U64, a: FOp, b: FOp): Bytes {
+  if (k > 2u8 && k != 4u8 && k != 10u8) { return Bytes() }
+  val x = fs.getRange(w,a)
+  val y = fs.getRange(w,b)
+  if (k == 4u8 || k == 10u8) {
+    if (y.lo != y.hi || (k == 4u8 && w == 128u64) || (k == 10u8 && y.lo >= w.toU128())) { return Bytes() }
+    val div = if (k == 10u8) 1u128 << y.lo else y.lo
+    val mul = if (a.w == 0u64) c.multiples[a.v.truncU64()] else 1u128
+    if (div > 0u128 && (mul % div == 0u128 || (x.lo == x.hi && x.lo % div == 0u128))) { return b" exact" }
+    return Bytes()
+  }
+  val mask = lmask(w)
+  val nuw = lfits(k,x,y,mask) || (k == 1u8 && fs.holds(b,a,false)) || (k == 0u8 && y.hi == 1u128 && fs.holds(a,b,true))
+  val s = 1u128 << (w-1u64).toU128()
+  val p = lsigned(x,s)
+  val q = lsigned(y,s)
+  val nsw = lsafe(k,p.lo,if (k == 1u8) q.hi else q.lo,s,mask) &&
+    lsafe(k,p.hi,if (k == 1u8) q.lo else q.hi,s,mask) &&
+    (k != 2u8 || (lsafe(k,p.lo,q.hi,s,mask) && lsafe(k,p.hi,q.lo,s,mask)))
+  if (nuw && nsw) b" nuw nsw" else if (nuw) b" nuw" else if (nsw) b" nsw" else Bytes()
+}

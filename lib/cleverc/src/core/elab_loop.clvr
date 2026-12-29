@@ -1,0 +1,135 @@
+package cleverc
+
+// Elab.lean 3891–3905, 9641–9653, 9801–9836, 9863–9920.
+partial fun ElabContext.elabPair(&mut this,h: &ResolveHooks,l: U64,r: U64,exp: U64?): Result<TyPair,Bytes> {
+  if (exp != null) {
+    val x = this.elabExpr(h,l,Some(exp))?
+    val y = this.elabExpr(h,r,Some(exp))?
+    return Ok(TyPair(x,y))
+  }
+  val left = !(this.sx.needsContext(l) && !this.sx.needsContext(r))
+  val a = this.elabExpr(h,if (left) l else r,null)?
+  val div = this.a.untypedDiv(a)
+  val hint = if (div) null else Some(this.a.exprs[a].typeId())
+  val b = this.elabExpr(h,if (left) r else l,hint)?
+  val t = this.a.exprs[b].typeId()
+  val x = if (div) this.a.retype(a,t) else a
+  Ok(if (left) TyPair(x,b) else TyPair(b,x))
+}
+fun FState.invAt(&this,p: Pos): SyntaxLoopInv? {
+  for (i in 0u64 until this.invsAst.len) {
+    if (this.invsAst[i].pos == p) { return Some(this.invsAst[i].inv.share()) }
+  }
+  null
+}
+partial fun ElabContext.elabLoopInv(&mut this,h: &ResolveHooks,p: Pos): Result<Bool,Bytes> {
+  val li = this.s.f.invAt(p)
+  if (li == null) { return Ok(true) }
+  val ctx = this.s.f.ctx
+  this.s.f.ctx = Ctxt.Contract
+  val b = this.a.types.intern(Ty.Bool)
+  val r = this.elabExpr(h,li.claim,Some(b))
+  this.s.f.ctx = ctx
+  val ce = r?
+  if (this.a.writesAnyE(ce)) { return Err(this.sx.exprs[li.claim].position().errorAt(b"a loop invariant cannot assign or pass `&mut` arguments")) }
+  val inv = LoopInv(p,ce,this.sx.exprText(li.claim),li.start.share(),li.step.share(),li.proofPos)
+  var out = Buf<LoopInv>()
+  for (i in 0u64 until this.s.f.invsOut.len) {
+    if (this.s.f.invsOut[i].pos != p) { out.push(this.s.f.invsOut[i].share()) }
+  }
+  out.push(inv)
+  this.s.f.invsOut = out
+  Ok(true)
+}
+partial fun ElabContext.loopBody(&mut this,h: &ResolveHooks,kind: LoopKind,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  this.s.f.pushScope()
+  val saved = this.s.f.loops.share()
+  this.s.f.loops = corePrepend(kind,saved)
+  val body = this.elabStmtList(h,ss,false)?
+  this.s.f.loops = saved
+  this.s.f.popScope()
+  Ok(body)
+}
+partial fun ElabContext.elabWhile(&mut this,h: &ResolveHooks,p: Pos,c: U64,m: U64?,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  val needs = !this.s.f.inPartial && !this.s.f.inSuspend
+  val missing = b"a `while` loop needs a termination measure: `while (c) decreases (m) { ... }`, where `m` is an unsigned integer that every iteration makes smaller (or declare the function `partial fun`, which may diverge)"
+  if (m == null && needs && !this.s.f.inferTermination) { return Err(p.errorAt(missing)) }
+  val b = this.a.types.intern(Ty.Bool)
+  val cond = this.elabExpr(h,c,Some(b))?
+  var measure = if (m == null) null else this.elabLoopMeasure(h,m)?
+  if (measure == null && !needs) {
+    val li = this.s.f.invAt(p)
+    if (li != null) { return Err(p.errorAt(b"an `invariant` needs a loop that ends: `while (c) invariant (e) decreases (m) { .. }`")) }
+  }
+  val inv = this.elabLoopInv(h,p)?
+  val body = this.sequentialBody(h,ss)?
+  if (measure == null && needs) {
+    measure = this.a.inferLoopMeasure(cond,body)
+    if (measure == null) { return Err(p.errorAt(missing)) }
+  }
+  Ok(coreOne(this.a.addStmt(Stmt.While(p,cond,measure,body))))
+}
+partial fun ElabContext.elabRange(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,ann: U64?,lo: U64,hi: U64,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  val u = this.a.types.intern(tyU64())
+  var hint: U64? = null
+  if (ann != null) { hint = Some(this.resolveTy(h,ann)?) }
+  else if (this.sx.needsContext(lo) && this.sx.needsContext(hi)) { hint = Some(u) }
+  val pair = this.elabPair(h,lo,hi,hint)?
+  var x = pair.first
+  var y = pair.second
+  if (hint == null && this.a.untypedDiv(x) && this.a.untypedDiv(y)) {
+    x = this.a.retype(x,u)
+    y = this.a.retype(y,u)
+  }
+  val id = this.a.exprs[x].typeId()
+  val u32 = this.a.types.intern(Ty.Uint(Width.W32))
+  if (id != u32 && id != u) { return Err(p.errorAt(coreCat(b"`for` range bounds must be U32 or U64, found ",this.a.types.render(id)))) }
+  val w = if (id == u32) Width.W32 else Width.W64
+  val a = this.s.rangeE(this.a,x)
+  val b = this.s.rangeE(this.a,y)
+  this.s.f.pushScope()
+  val l = this.bind(p,n,id,LocalKind.ForVar)?
+  val upper = if (b.hi == 0u128) 0u128 else b.hi-1u128
+  this.s.f.setRange(l.uname,Range(natMin(a.lo,upper),upper))
+  val inv = this.elabLoopInv(h,p)?
+  val body = this.sequentialBody(h,ss)?
+  this.s.f.popScope()
+  Ok(coreOne(this.a.addStmt(Stmt.ForRange(p,l.uname.share(),w,x,y,body))))
+}
+fun Expr.laneBound(&this): Bool = this is Expr.Lit || this is Expr.Const
+partial fun ElabContext.elabLanes(&mut this,h: &ResolveHooks,p: Pos,fp: Pos,n: &Bytes,ann: U64?,lo: U64,hi: U64,ss: &Buf<U64>): Result<Buf<U64>,Bytes> {
+  val err = this.sx.lanesForbidden(false,ss)
+  if (err != null) { return Err(err.pos.errorAt(coreCat(err.msg,b" is not allowed inside `lanes for`"))) }
+  val hint = if (ann != null) Some(this.resolveTy(h,ann)?) else null
+  val pair = this.elabPair(h,lo,hi,hint)?
+  val t = this.a.exprs[pair.first].typeId()
+  val u32 = this.a.types.intern(Ty.Uint(Width.W32))
+  val u64 = this.a.types.intern(tyU64())
+  if (t != u32 && t != u64) { return Err(fp.errorAt(coreCat(b"`lanes for` bounds must be U32 or U64, found ",this.a.types.render(t)))) }
+  val msg = b"`lanes for` bounds must be integer literals or `const`s"
+  if (!this.a.exprs[pair.first].laneBound() || !this.a.exprs[pair.second].laneBound()) { return Err(fp.errorAt(msg)) }
+  val rl = this.s.rangeE(this.a,pair.first)
+  val rh = this.s.rangeE(this.a,pair.second)
+  if (rl.lo != rl.hi || rh.lo != rh.hi) { return Err(fp.errorAt(msg)) }
+  val a = rl.lo
+  val b = rh.lo
+  val count = if (a >= b) 0u128 else b-a
+  if (count == 0u128 || count > 16u128) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"`lanes for` needs between 1 and 16 lanes, found ",coreNum(count),b" ("),coreNum(a),b" until "),coreNum(b),b")")))
+  }
+  var out = Buf<U64>()
+  for (i in 0u64 until count.checkedU64()) {
+    val k = a+i.toU128()
+    this.s.f.pushScope()
+    val l = this.bind(fp,n,t,LocalKind.ForVar)?
+    this.s.f.setRange(l.uname,rangeExact(k))
+    this.s.f.pushScope()
+    val body = this.elabStmtList(h,ss,false)?
+    this.s.f.popScope()
+    this.s.f.popScope()
+    val init = this.a.addExpr(Expr.Lit(t,k))
+    out.push(this.a.addStmt(Stmt.Let(fp,l.uname.share(),t,false,init)))
+    out.append(body)
+  }
+  Ok(out)
+}

@@ -1,0 +1,179 @@
+package cleverc
+
+// Mono.mapExprX family. mode selects the type, callee and postorder
+// expression maps. The same child order covers Stmt, Place and CallArg.
+data MpMaps(val mode: String, val sigma: Buf<MpBinding>, val table: Buf<MpInst>, val ix: MpNameMap)
+partial fun mpMaps(mode: String): MpMaps = MpMaps(mode, Buf<MpBinding>(), Buf<MpInst>(), mpInstMap(Buf<MpInst>()))
+partial fun mpInstance(table: &Buf<MpInst>, n: &String): U64 {
+  for (i in 0u64 until table.len) { if (table[i].name == n) { return i + 1 } }
+  0
+}
+partial fun mpRename(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, j: U64): MpInst {
+  val f = m.table[j - 1].share()
+  var args = Buf<U64>()
+  for (i in 0u64 until f.args.len) { args.push(mpMapTy(ir, ds, "subst", m.sigma, f.args[i])) }
+  val n = mpInstName(ir, f.generic, args)
+  MpInst(n, f.generic.share(), args)
+}
+partial fun mpQuery(f: &MpForm): U64 {
+  if (f is MpForm.SliceOp) {
+    if (f.op.kind == "plainTy" || f.op.kind == "wordTy") { return f.op.ty }
+  }
+  0
+}
+partial fun mpUses(ir: &MpIR, roots: &Buf<U64>, hint: Bool): Bool {
+  var ids = Buf<U64>()
+  for (i in 0u64 until roots.len) { mpWalk(ir, roots[i], ids) }
+  for (i in 0u64 until ids.len) {
+    val f = ir.nodes[ids[i] - 1].form.share()
+    if (hint) {
+      if (f is MpForm.Prim) { if (f.expect) { return true } }
+    } else if (mpQuery(f) != 0) { return true }
+  }
+  false
+}
+partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U64 {
+  if (id == 0) { return 0 }
+  val x = ir.node(id)
+  val f = x.form.share()
+  val t = mpMapTy(ir, ds, m.mode, m.sigma, x.ty)
+  var kids = Buf<U64>()
+  for (i in 0u64 until x.kids.len) { kids.push(mpMapExprX(ir, ds, m, x.kids[i])) }
+  var form = f.share()
+  var changed = t != x.ty
+  when (f) {
+    is MpForm.Call -> {
+      val j = m.ix.find(f.callee)
+      if (j != 0) {
+        val c = mpRename(ir, ds, m, j)
+        form = MpForm.Call(c.name.share())
+        changed = true
+      }
+    }
+    is MpForm.Field -> {
+      val u = ir.ty(ir.nodes[kids[0] - 1].ty)
+      if (u.kind == "record" && u.name != f.record) { changed = true; form = MpForm.Field(u.name.share(), f.name.share(), f.index) }
+    }
+    is MpForm.PField -> {
+      val u = ir.ty(ir.nodes[kids[0] - 1].ty)
+      if (u.kind == "record" && u.name != f.record) { changed = true; form = MpForm.PField(u.name.share(), f.name.share(), f.index) }
+    }
+    is MpForm.Record -> {
+      val u = ir.ty(t)
+      if (u.kind == "record" && u.name != f.name) { changed = true; form = MpForm.Record(u.name.share()) }
+    }
+    is MpForm.LetTuple -> {
+      var ns = Buf<MpBinding>()
+      for (i in 0u64 until f.names.len) {
+        val u = mpMapTy(ir, ds, m.mode, m.sigma, f.names[i].ty)
+        if (u != f.names[i].ty) { changed = true }
+        ns.push(MpBinding(f.names[i].name.share(), u))
+      }
+      form = MpForm.LetTuple(ns)
+    }
+    is MpForm.SliceOp -> {
+      val op = f.op.share()
+      if (op.kind == "plainTy" || op.kind == "wordTy") {
+        val u = mpMapTy(ir, ds, m.mode, m.sigma, op.ty)
+        if (m.mode == "plain") {
+          val b =
+            if (op.kind == "wordTy") mpWordTy(ir.tys[u - 1]) else mpProp(ir, ds, u, true, false)
+          val bt = ir.basic("bool", "")
+          return ir.add(bt, MpPos(0, 0), MpForm.BoolLit(b), Buf<U64>())
+        }
+        if (u != op.ty) { changed = true }
+        form = MpForm.SliceOp(
+          MpOp(
+            op.kind.share(),
+            op.w,
+            op.n,
+            op.bigEndian,
+            op.elems,
+            op.bytes.share(),
+            u,
+            op.atomicOp.share()
+          ),
+          f.checked
+        )
+      }
+    }
+    is MpForm.Unary -> {
+      if (m.mode == "plain" && f.op == "not") {
+        val a = ir.nodes[kids[0] - 1].form.share()
+        if (a is MpForm.BoolLit) { return ir.add(
+          t,
+          MpPos(0, 0),
+          MpForm.BoolLit(!a.value),
+          Buf<U64>()
+        ) }
+      }
+    }
+    is MpForm.Prim -> {
+      if (m.mode == "hints" && f.expect && kids.len == 1) { return kids[0] }
+    }
+    else -> {}
+  }
+  if (!changed && mpSameIds(x.kids, kids)) { return id }
+  ir.add(t, x.pos, form, kids)
+}
+partial fun mpMapParams(
+  ir: &mut MpIR,
+  ds: &Buf<MpData>,
+  m: &MpMaps,
+  ps: &Buf<MpParam>
+): Buf<MpParam> {
+  var out = Buf<MpParam>()
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    val t = mpMapTy(ir, ds, m.mode, m.sigma, q.ty)
+    out.push(MpParam(q.pos, q.name.share(), t, q.mode.share(), q.labels))
+  }
+  out
+}
+partial fun mpMapFunc(
+  ir: &mut MpIR,
+  ds: &Buf<MpData>,
+  m: &MpMaps,
+  f: &MpFunc,
+  claimsOnly: Bool
+): MpFunc {
+  if (m.mode == "plain" && !mpUses(ir, mpCode(f, true), false)) { return f.share() }
+  val ps = mpMapParams(ir, ds, m, f.params)
+  val ret = mpMapTy(ir, ds, m.mode, m.sigma, f.ret)
+  val body = if (claimsOnly) f.body else mpMapExprX(ir, ds, m, f.body)
+  var pres = Buf<MpRequires>()
+  var posts = Buf<MpEnsures>()
+  var invs = Buf<MpLoopInv>()
+  var dec = Buf<U64>()
+  for (i in 0u64 until f.pres.len) {
+    val r = f.pres[i].share()
+    pres.push(MpRequires(r.pos, mpMapExprX(ir, ds, m, r.clause), r.text.share(), r.boundary))
+  }
+  for (i in 0u64 until f.posts.len) {
+    val r = f.posts[i].share()
+    posts.push(MpEnsures(
+      r.pos,
+      mpMapExprX(ir, ds, m, r.claim),
+      r.text.share(),
+      r.proof.share(),
+      r.proofPos
+    ))
+  }
+  for (i in 0u64 until f.loopInvs.len) {
+    val r = f.loopInvs[i].share()
+    invs.push(MpLoopInv(
+      r.pos,
+      mpMapExprX(ir, ds, m, r.claim),
+      r.text.share(),
+      r.start.share(),
+      r.step.share(),
+      r.proofPos
+    ))
+  }
+  for (i in 0u64 until f.decreasesList.len) { dec.push(mpMapExprX(ir, ds, m, f.decreasesList[i])) }
+  MpFunc(f.pos, f.name.share(), ps, ret, body, f.flags.share(), pres, posts, invs, f.retLabels, f.bindLabels.share(), dec,
+    f.recGroup.share(), f.eff, f.tparams.share(), f.instOf.share(), f.bounds.share(), f.hostSig.share())
+}
+partial fun mpWithBody(f: &MpFunc, body: U64): MpFunc =
+  MpFunc(f.pos, f.name.share(), f.params.share(), f.ret, body, f.flags.share(), f.pres.share(), f.posts.share(), f.loopInvs.share(),
+    f.retLabels, f.bindLabels.share(), f.decreasesList.share(), f.recGroup.share(), f.eff, f.tparams.share(), f.instOf.share(), f.bounds.share(), f.hostSig.share())

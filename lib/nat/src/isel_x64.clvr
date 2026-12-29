@@ -421,7 +421,8 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     }
     return
   }
-  if (isVecTy(t) || (op == O_STORE && isVecTy(m.iTy[a.toU64()])) || op == O_REDADD || op == O_REDXOR || op == O_EXTRACT || op == O_SPLAT || op == O_VBITMASK) {
+  // Vector results use the ordinary call ABI, including secondary results.
+  if ((isVecTy(t) && !isCallOp(op) && op != O_RES2) || (op == O_STORE && isVecTy(m.iTy[a.toU64()])) || op == O_REDADD || op == O_REDXOR || op == O_EXTRACT || op == O_SPLAT || op == O_VBITMASK) {
     this.xvec(m, mf, i)
     return
   }
@@ -651,19 +652,17 @@ partial fun Isel.xinst(&mut this, m: &M, mf: &mut Mf, i: U32) {
     }
     return
   }
-  if (op == O_GADDR) {
+  if (op == O_GADDR || op == O_FADDR || op == O_SLOTADDR) {
+    // LEA has no inputs other than a stable frame or PC-relative base.
+    // Recreate addresses at reloads instead of keeping them in spill slots.
     val r = this.xreg(m, mf, i)
-    val z = this.xdef(mf, X_LEARIP, r, NONE, m.iImm[ii], 0u64)
-    return
-  }
-  if (op == O_FADDR) {
-    val r = this.xreg(m, mf, i)
-    val z = this.xdef(mf, X_LEAFN, r, NONE, m.iImm[ii], 0u64)
-    return
-  }
-  if (op == O_SLOTADDR) {
-    val r = this.xreg(m, mf, i)
-    val z = this.xdef(mf, X_SLOTADDR, r, NONE, m.iImm[ii], 0u64)
+    val lea = if (op == O_GADDR) X_LEARIP else if (op == O_FADDR) X_LEAFN else X_SLOTADDR
+    val z = this.xdef(mf, lea, r, NONE, m.iImm[ii], 0u64)
+    if (r >= RG_FIRSTV) {
+      mf.vRemat[r.toU64()] = 1u8
+      mf.vRematOp[r.toU64()] = lea
+      mf.vRematImm[r.toU64()] = m.iImm[ii]
+    }
     return
   }
   if (op == O_COPY) {

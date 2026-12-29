@@ -1,0 +1,138 @@
+package cleverc
+
+
+data MfCont(val known: Bool,val args: Buf<FOp>)
+data MfEnvCont(val label: Bytes,val cont: MfCont)
+data MfTre(val next: U64,val temps: Buf<FLocal>,val changed: Bool)
+data MfRewritten(val id: U64,val cont: MfCont)
+partial fun mfUnknown(): MfCont = MfCont(false,Buf<FOp>())
+partial fun mfContEq(a: &MfCont,b: &MfCont): Bool {
+  if (a.known != b.known || a.args.len != b.args.len) { return false }
+  for (j in 0u64 until a.args.len) { if (!leq(a.args[j],b.args[j])) { return false } }
+  true
+}
+partial fun mfLookup(env: &Buf<MfEnvCont>,label: &Bytes): MfCont {
+  var j = env.len
+  while (j > 0) {
+    j = j-1
+    if (feq(env[j].label,label)) { return env[j].cont.share() }
+  }
+  mfUnknown()
+}
+partial fun mfAssign(f: &FFunc,args: &Buf<FOp>,st: &mut MfTre): Buf<FI> {
+  var pre = Buf<FI>()
+  var post = Buf<FI>()
+  for (j in 0u64 until f.params.len) {
+    val p = f.params[j]
+    val a = args[j]
+    if (!lis(a,p)) {
+      if (mfHit(a,f.params)) {
+        pre.push(FI.Mov(st.next,a))
+        post.push(FI.Mov(p,lloc(st.next)))
+        st.temps.push(FLocal(st.next,b"tre",mfType(f,p),false,0))
+        st.next = st.next+1
+      } else { post.push(FI.Mov(p,a)) }
+    }
+  }
+  pre.append(post)
+  pre
+}
+partial fun mfBlocker(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  val ps = mfAll(bs,id)
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Alloca) { return true }
+    if (i is FI.Block && feq(i.label,b"tre_loop")) { return true }
+    if (i is FI.Loop && feq(i.label,b"tre_loop")) { return true }
+  }
+  false
+}
+partial fun mfLocals(ds: &Buf<U64>): Buf<FOp> {
+  var xs = Buf<FOp>()
+  for (j in 0u64 until ds.len) { xs.push(lloc(ds[j])) }
+  xs
+}
+
+// Both passes walk lists right to left, but arms and the two sides of an
+// if are visited in source order. Bad calls are accumulated in cons order.
+partial fun MfTail.rwL(&mut this,bs: &mut Buf<Buf<FI>>,f: &FFunc,id: U64,end: MfCont): MfRewritten {
+  var k = end
+  var rev = Buf<FI>()
+  var j = bs[id].len
+  while (j > 0) {
+    j = j-1
+    val i = bs[id][j].share()
+    var emit = true
+    if (i is FI.Mov) {
+      for (q in 0u64 until k.args.len) { if (lis(k.args[q],i.d)) { k.args[q] = i.a } }
+    } else if (i is FI.Ret) { k = MfCont(true,i.args.share()) }
+    else if (i is FI.Br) { k = mfLookup(this.env,i.label) }
+    else if (i is FI.BrIf) {
+      if (!mfContEq(k,mfLookup(this.env,i.label))) { k = mfUnknown() }
+    } else if (i is FI.Direct) {
+      val target = MfCont(true,mfLocals(i.ds))
+      val tail = mfContEq(k,target)
+      if (this.selfOnly) {
+        if (tail && feq(i.name,f.name) && i.args.len == f.params.len) {
+          val code = mfAssign(f,i.args,this.st)
+          rev.push(FI.Br(b"tre_loop"))
+          for (q in 0u64 until code.len) { rev.push(code[code.len-q-1].share()) }
+          this.st.changed = true
+          emit = false
+        }
+      } else if (mfNamed(this.group,i.name)) {
+        if (!tail) {
+          this.bad.push(MfBad(f.name.share(),i.name.share(),b"the function still has something to do after it (an operation on the result, a drop of an owned value, a copy of an aggregate)"))
+        } else if (mfAnyFrame(this.frame,i.args)) {
+          this.bad.push(MfBad(f.name.share(),i.name.share(),b"an argument is a borrow or a by-value aggregate in the caller's frame, which the tail call gives up"))
+        } else { rev.push(FI.Ret(target.args.share())) }
+      }
+      k = mfUnknown()
+    } else if (i is FI.Par) {
+      if (!this.selfOnly && mfNamed(this.group,i.name)) {
+        this.bad.push(MfBad(f.name.share(),i.name.share(),b"it is made by a `par for`"))
+      }
+      k = mfUnknown()
+    } else {
+      val ids = mfChildren(i)
+      val saved = this.env.len
+      if (i is FI.Block) { this.env.push(MfEnvCont(i.label.share(),k.share())) }
+      if (i is FI.Loop) { this.env.push(MfEnvCont(i.label.share(),mfUnknown())) }
+      var rewritten = Buf<U64>()
+      var before = mfUnknown()
+      for (q in 0u64 until ids.len) {
+        val r = this.rwL(bs,f,ids[q],k.share())
+        rewritten.push(r.id)
+        if (q == 0) { before = r.cont.share() }
+        else if (!mfContEq(before,r.cont)) { before = mfUnknown() }
+      }
+      this.env.truncate(saved)
+      k = if (i is FI.Loop) mfUnknown() else before
+      if (ids.len != 0) { rev.push(mfRebuild(i,rewritten)); emit = false }
+    }
+    if (emit) { rev.push(i) }
+  }
+  for (q in 0u64 until rev.len/2) { rev.swap(q,rev.len-q-1) }
+  MfRewritten(mfBody(bs,rev),k)
+}
+partial fun mfTailRecFn(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
+  if (f.hw.present || mfBlocker(bs,f.body)) { return }
+  val start = bs.len
+  var t = mfTail(f,true)
+  val r = t.rwL(bs,f,f.body,MfCont(f.results.len == 0,Buf<FOp>()))
+  if (!t.st.changed) { bs.truncate(start); return }
+  f.body = mfBody(bs,mfInst(FI.Loop(b"tre_loop",r.id)))
+  for (j in 0u64 until f.locals.len) {
+    if (mfHas(f.params,f.locals[j].id)) { f.locals[j].mutable = true }
+  }
+  f.locals.append(t.st.temps)
+}
+partial fun mfTailRec(m: &mut FModule,onlyMusttail: Bool) {
+  for (j in 0u64 until m.funcs.len) {
+    if (!onlyMusttail || m.funcs[j].musttail) {
+      var f = m.funcs[j].share()
+      mfTailRecFn(m.bodies,f)
+      m.funcs[j] = f
+    }
+  }
+}

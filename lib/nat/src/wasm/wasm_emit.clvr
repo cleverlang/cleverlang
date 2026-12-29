@@ -1,0 +1,371 @@
+package natwasm
+import nat.*
+
+// Result slices include every register returned, in NatIR ret order. fn is
+// the Wasm index (imports first), while table addresses start at 1 (0 is null).
+data WPlan(
+  val fnId: Buf<U64>, val tableId: Buf<U64>, val targets: Buf<U64>,
+  val start: Buf<U64>, val results: Bytes,
+  val aux: Buf<U64>, val signature: Buf<U64>, val addr: Buf<U64>,
+  val frame: Buf<U64>, val offset: Buf<U64>, val floor: U64,
+  val top: Buf<U64>, val leaf: Bytes, val typeId: Buf<U64>
+)
+
+// Function types by their encoding, each written once.
+data WTypes(val code: Bytes, val at: Buf<U64>, val tab: Buf<U64>)
+
+partial fun WTypes.add(&mut this, sig: &Bytes): U64 {
+  val mask = this.tab.len - 1u64
+  var h = fnvHash(sig, 0u64, sig.len).toU64() & mask
+  while (this.tab[h] != 0u64) {
+    val k = this.tab[h] - 1u64
+    val end = if (k + 1u64 < this.at.len) this.at[k + 1u64] else this.code.len
+    if (end - this.at[k] == sig.len && bytesEqAt(this.code, this.at[k], sig)) { return k }
+    h = (h + 1u64) & mask
+  }
+  this.at.push(this.code.len)
+  this.code.append(sig)
+  this.tab[h] = this.at.len
+  this.at.len - 1u64
+}
+
+partial fun wImport(o: &mut Buf<U8>, name: &Bytes, ty: U64) {
+  wstr(o, b"env"); wstr(o, name); widx(o, 0u8, ty)
+}
+
+// Append the result types of f, in ret order.
+partial fun wResults(m: &M, f: U64, results: &mut Buf<U8>, errors: &mut Buf<U8>) {
+  val start = results.len
+  var found = false
+  if (m.fDefined[f] != 0u8) {
+    var b = m.fEntry[f]
+    while (b != NONE) {
+      val term = m.bLast[b.toU64()]
+      if (m.bDead[b.toU64()] == 0u8 && m.iOp[term.toU64()] == O_RET) {
+        val rs = m.operands(term)
+        if (found && rs.len != results.len - start) { errors.append(b"inconsistent return arity\n"); return }
+        for (q in 0u64 until rs.len) {
+          val t = m.iTy[rs[q].toU64()]
+          if (!found) { results.push(t) }
+          else if (t != results[start + q]) { errors.append(b"inconsistent return type\n"); return }
+        }
+        found = true
+      }
+      b = m.bNext[b.toU64()]
+    }
+  }
+  if (!found && m.fRet[f] != T_VOID) {
+    results.push(m.fRet[f])
+    val more = m.fMoreResults[f]
+    for (j in 0u64 until m.listLen(more)) { results.push(m.listAt(more, j).truncU8()) }
+  }
+  val first = if (results.len == start) T_VOID else results[start]
+  if (first != m.fRet[f]) { errors.append(b"return differs from signature\n") }
+}
+
+partial fun wSignature(m: &M, p: &mut WPlan, f: U64, types: &mut WTypes, errors: &mut Buf<U8>) {
+  val start = p.results.len
+  p.start.push(start)
+  wResults(m, f, p.results, errors)
+  if (errors.len != 0u64) { return }
+  var sig = Bytes()
+  widx(sig, 96u8, m.fNPar[f].toU64())
+  for (j in 0u64 until m.fNPar[f].toU64()) { sig.push(wt(m.parTy(f.truncU32(), j))) }
+  wu(sig, p.results.len - start)
+  for (j in start until p.results.len) { sig.push(wt(p.results[j])) }
+  val id = types.add(sig)
+  p.typeId[f] = id
+}
+
+partial fun wBuiltin(m: &M, f: U64): U8 {
+  if (m.fDefined[f] != 0u8) { return 0u8 }
+  val name = m.symBytes(m.fName[f])
+  if (name == b"__rt_alloc" && m.fNPar[f] == 1u32 && m.parTy(
+    f.truncU32(),
+    0u64
+  ) == T_I64 && m.fRet[f] == T_I64) { return 1u8 }
+  if (name == b"__wasm_memory_size" && m.fNPar[f] == 0u32 && m.fRet[f] == T_I32) { return 2u8 }
+  if (name == b"__wasm_memory_grow" && m.fNPar[f] == 1u32 && m.parTy(
+    f.truncU32(),
+    0u64
+  ) == T_I32 && m.fRet[f] == T_I32) { return 3u8 }
+  0u8
+}
+
+partial fun wBuiltinBody(code: &mut Buf<U8>, kind: U8) {
+  var o = Bytes()
+  if (kind == 1u8) {
+    // Checked, 64-byte aligned bump allocation. Publish the new break only
+    // after memory.grow succeeds. Compute page counts in i64 even at 4 GiB.
+    o.push(1u8); o.push(2u8); o.push(126u8)
+    // Trap if the request itself exceeds 32 bits.
+    widx(o, 32u8, 0u64); wl(o, 0xffffffffu64); o.push(86u8); wtrapIf(o)
+    // end = alignUp(heap + request, 64)
+    widx(o, 35u8, 1u64); widx(o, 32u8, 0u64); o.push(124u8)
+    wl(o, 63u64); o.push(124u8); wl(o, 0xffffffffffffffc0u64); o.push(131u8)
+    widx(o, 34u8, 1u64); wl(o, 0x100000000u64); o.push(86u8); wtrapIf(o)
+    // delta = ceil(end / 65536) - memory.size
+    widx(o, 32u8, 1u64); wl(o, 65535u64); o.push(124u8); wl(o, 16u64); o.push(136u8)
+    widx(o, 63u8, 0u64); o.push(173u8); o.push(125u8); widx(o, 34u8, 2u64)
+    wl(o, 0u64); o.push(85u8); o.push(4u8); o.push(64u8)
+    widx(o, 32u8, 2u64); o.push(167u8); widx(o, 64u8, 0u64)
+    wi(o, 0xffffffffu64); o.push(70u8); wtrapIf(o); o.push(11u8)
+    // Leave the old heap pointer on the operand stack as the result.
+    widx(o, 35u8, 1u64); widx(o, 32u8, 1u64); widx(o, 36u8, 1u64)
+  } else {
+    o.push(0u8)
+    if (kind == 3u8) { widx(o, 32u8, 0u64); widx(o, 64u8, 0u64) }
+    else { widx(o, 63u8, 0u64) }
+  }
+  o.push(11u8); wstr(code, o)
+}
+
+// Is instruction i part of a function that is written?
+partial fun wLiveInst(m: &M, i: U64): Bool {
+  val b = m.iBlk[i]
+  b != NONE && m.bDead[b.toU64()] == 0u8 && m.fDefined[m.bFn[b.toU64()].toU64()] != 0u8
+}
+
+// Only slots whose address is taken occupy the frame.
+partial fun wLayout(m: &M, p: &mut WPlan, used: &Bytes, errors: &mut Buf<U8>) {
+  var al = 16u64
+  for (s in 0u64 until m.sSize.len) { if (m.sAlign[s] > al) { al = m.sAlign[s] } }
+  for (s in 0u64 until m.sSize.len) {
+    val f = m.sFn[s].toU64()
+    val off = alignUp(p.frame[f], m.sAlign[s])
+    if (m.sSize[s] > 0xffffffffu64 || off + m.sSize[s] > 0xffffffffu64) {
+      errors.append(b"stack frame exceeds wasm32 address space\n"); return
+    }
+    p.offset.push(off)
+    if (used[s] != 0u8) { p.frame[f] = off + m.sSize[s] }
+  }
+  for (f in 0u64 until p.frame.len) { p.frame[f] = alignUp(p.frame[f], al) }
+}
+
+// Auxiliary signatures for indirect calls, host system calls and fused
+// multiply-add. Core Wasm has no scalar single-rounding fma instruction.
+// signature is a function, or the number of functions plus a type.
+partial fun wAux(
+  m: &M,
+  p: &mut WPlan,
+  i: U64,
+  types: &mut WTypes,
+  imports: &mut Buf<U8>,
+  count: &mut U64
+) {
+  val op = m.iOp[i]
+  if (op == O_CALLI && m.iOp[m.iA[i].toU64()] == O_FADDR) {
+    p.signature[i] = m.iImm[m.iA[i].toU64()]
+    return
+  }
+  val t = m.iTy[i]
+  var sig = Bytes()
+  if (op == O_FMA) {
+    widx(sig, 96u8, 3u64)
+    for (j in 0u64 until 3u64) { sig.push(wt(laneTy(t))) }
+  } else {
+    val x = m.iX[i]
+    widx(sig, 96u8, m.listLen(x))
+    for (j in 0u64 until m.listLen(x)) { sig.push(wt(m.iTy[m.listAt(x, j).toU64()])) }
+  }
+  if (t == T_VOID) { sig.push(0u8) }
+  else { sig.push(1u8); sig.push(wt(if (op == O_FMA) laneTy(t) else t)) }
+  val ty = types.add(sig)
+  p.signature[i] = m.fName.len + ty
+  if (op != O_CALLI) {
+    var name = Bytes()
+    if (op == O_FMA) { name.append(if (laneTy(t) == T_F32) b"fmaf" else b"fma") }
+    else { name.append(b"syscall_"); appendU64(name, m.iImm[i]) }
+    wImport(imports, name, ty)
+    p.aux[i] = count
+    count = count + 1u64
+  }
+}
+
+// Initialized memory as active segments. Memory starts as zeros, so long
+// runs of them are left out. The pieces of neighbouring globals join.
+data WData(val code: Bytes, val open: Bytes, val regs: Buf<U64>)
+
+partial fun WData.close(&mut this) {
+  if (this.open.len == 0u64) { return }
+  this.code.push(0u8); wi(this.code, this.regs[0u64]); this.code.push(11u8)
+  wu(this.code, this.open.len)
+  for (j in 0u64 until this.open.len) { this.code.push(this.open[j]) }
+  this.open.clear()
+  this.regs[1u64] = this.regs[1u64] + 1u64
+}
+
+partial fun WData.global(&mut this, m: &M, g: U64, pos: U64) {
+  val off = m.gOff[g]
+  for (j in 0u64 until m.gLen[g]) {
+    val x = m.gData[off + j]
+    if (x != 0u8) {
+      val at = pos + j
+      val end = this.regs[0u64] + this.open.len
+      if (this.open.len == 0u64 || at - end > 8u64) { this.close(); this.regs[0u64] = at }
+      else { for (z in end until at) { this.open.push(0u8) } }
+      this.open.push(x)
+    }
+  }
+}
+
+partial fun wasmEmit(m: &M, errors: &mut Buf<U8>): Bytes {
+  val nf = m.fName.len
+  val ni = m.iOp.len
+  var addr = Buf<U64>()
+  var pos = 1024u64
+  // Every global has its place, used or not. Producers predict the layout.
+  for (g in 0u64 until m.gLen.len) {
+    pos = alignUp(pos, m.gAlign[g])
+    if (m.gLen[g] > 0xffffffffu64 || pos + m.gLen[g] > 0xffffffffu64) {
+      errors.append(b"global exceeds wasm32 address space\n"); return Bytes()
+    }
+    addr.push(pos)
+    pos = pos + m.gLen[g]
+  }
+  // The stack grows down to floor. The heap grows up from top. Both
+  // start page-aligned with respect to every permitted NatIR alignment.
+  val floor = alignUp(pos, 4096u64)
+  var p =
+    WPlan(Buf<U64>.zeros(nf), Buf<U64>.zeros(nf), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U64>.zeros(ni),
+      Buf<U64>.zeros(ni), addr, Buf<U64>.zeros(nf), Buf<U64>(), floor, Buf<U64>(), Bytes(), Buf<U64>.zeros(nf))
+  for (f in 0u64 until nf) { p.leaf.push(1u8) }
+  var used = Bytes.zeros(nf)
+  var slots = Bytes.zeros(m.sSize.len)
+  var globals = Bytes.zeros(m.gLen.len)
+  var special = Buf<U32>()
+  var table = false
+  var shared = false
+  for (i in 0u64 until ni) {
+    if (wLiveInst(m, i)) {
+      val op = m.iOp[i]
+      if (op == O_FADDR || op == O_CALLI) { table = true }
+      if (op == O_FADDR && p.tableId[m.iImm[i]] == 0u64) {
+        p.targets.push(m.iImm[i])
+        p.tableId[m.iImm[i]] = p.targets.len
+      }
+      if (op == O_FADDR || op == O_CALL) { used[m.iImm[i]] = 1u8 }
+      if (op == O_SLOTADDR) { slots[m.iImm[i]] = 1u8 }
+      if (op == O_GADDR && m.iImm[i] < globals.len) { globals[m.iImm[i]] = 1u8 }
+      if (op == O_CALLI || op == O_SYSCALL || op == O_FMA) { special.push(i.truncU32()) }
+      if (isCallOp(op)) { p.leaf[m.bFn[m.iBlk[i].toU64()].toU64()] = 0u8 }
+      if (isAtomicOp(op)) { shared = true }
+    }
+  }
+  wLayout(m, p, slots, errors)
+  if (errors.len != 0u64) { return Bytes() }
+  var stack = if (m.sSize.len == 0u64) 0u64 else 4194304u64
+  var size = 16u64
+  while (size < 2u64 * (nf + special.len)) { size = size * 2u64 }
+  var types = WTypes(Bytes(), Buf<U64>(), Buf<U64>.zeros(size))
+  var imports = Bytes()
+  var funcs = Bytes()
+  var exports = Bytes()
+  var code = Bytes()
+  var imported = 0u64
+  for (f in 0u64 until nf) {
+    if (p.frame[f] > stack) { stack = p.frame[f] }
+    val out = wExported(m, f)
+    if (out) { used[f] = 1u8 }
+    if (m.fDefined[f] == 0u8 && used[f] == 0u8) { p.start.push(p.results.len) }
+    else {
+      wSignature(m, p, f, types, errors)
+      if (errors.len != 0u64) { return Bytes() }
+      if (m.fDefined[f] == 0u8 && wBuiltin(m, f) == 0u8) {
+        wImport(imports, m.symBytes(m.fName[f]), p.typeId[f])
+        p.fnId[f] = imported
+        imported = imported + 1u64
+      }
+    }
+  }
+  p.start.push(p.results.len)
+  for (k in 0u64 until special.len) { wAux(m, p, special[k].toU64(), types, imports, imported) }
+  val top = floor + stack
+  if (top > 0xffffffffu64) { errors.append(b"shadow stack exceeds wasm32 address space\n"); return Bytes() }
+  p.top.push(top)
+  var defined = 0u64
+  var ne = 0u64
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] != 0u8 || (used[f] != 0u8 && wBuiltin(m, f) != 0u8)) {
+      p.fnId[f] = imported + defined
+      wu(funcs, p.typeId[f])
+      defined = defined + 1u64
+    }
+    if (wExported(m, f)) {
+      wstr(exports, m.symBytes(m.fName[f])); widx(exports, 0u8, p.fnId[f])
+      ne = ne + 1u64
+    }
+  }
+  var memName = Bytes()
+  memName.append(b"memory")
+  while (m.findFn(memName) != NONE) { memName.push(95u8) }
+  wstr(exports, memName); widx(exports, 2u8, 0u64)
+  var out = Bytes()
+  put32(out, 0x6d736100u64); put32(out, 1u64)
+  wsection(out, 1u8, types.at.len, types.code)
+  wsection(out, 2u8, imported, imports)
+  wsection(out, 3u8, defined, funcs)
+  var elems = Bytes()
+  if (table) {
+    var tables = Bytes()
+    tables.push(112u8); widx(tables, 0u8, p.targets.len + 1u64)
+    wsection(out, 4u8, 1u64, tables)
+    elems.push(0u8); wi(elems, 1u64); elems.push(11u8); wu(elems, p.targets.len)
+    for (j in 0u64 until p.targets.len) { wu(elems, p.fnId[p.targets[j]]) }
+  }
+  var mem = Bytes()
+  widx(mem, if (shared) 3u8 else 0u8, (top + 65535u64) / 65536u64)
+  if (shared) { wu(mem, 65536u64) }
+  wsection(out, 5u8, 1u64, mem)
+  var regs = Bytes()
+  // global 0 = __sp, global 1 = heap break
+  for (j in 0u64 until 2u64) {
+    regs.push(126u8); regs.push(1u8); wl(regs, top); regs.push(11u8)
+  }
+  wsection(out, 6u8, 2u64, regs)
+  wsection(out, 7u8, ne + 1u64, exports)
+  if (table) { wsection(out, 9u8, 1u64, elems) }
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] != 0u8) {
+      wFunction(m, f.truncU32(), p, code, errors)
+      if (errors.len != 0u64) { m.appendSym(errors, m.fName[f]); return Bytes() }
+    } else if (used[f] != 0u8 && wBuiltin(m, f) != 0u8) { wBuiltinBody(code, wBuiltin(m, f)) }
+  }
+  wsection(out, 10u8, defined, code)
+  var image = WData(Bytes(), Bytes(), Buf<U64>.zeros(2u64))
+  for (g in 0u64 until m.gLen.len) {
+    if (globals[g] != 0u8 && m.gMut[g] != 2u8) { image.global(m, g, p.addr[g]) }
+  }
+  image.close()
+  wsection(out, 11u8, image.regs[1u64], image.code)
+  out
+}
+
+// Use the same parser passes as parseNatIR. Its final native-only link
+// check rejects unresolved declarations, which are valid Wasm imports.
+partial fun wasmParse(m: &mut M, src: &Bytes, errors: &mut Buf<U8>): Bool {
+  var parser = newNp(src)
+  parser.rehash(m)
+  parser.pass1(m)
+  if (parser.ok()) { parser.pass2(m) }
+  if (!parser.ok()) { errors.append(parser.errs); return false }
+  var pre = Bytes.zeros(m.fName.len)
+  for (v in 0u64 until m.vFn.len) { pre[m.vFn[v].toU64()] = 1u8 }
+  for (f in 0u64 until m.fName.len) {
+    if (m.fDefined[f] != 0u8) {
+      if (m.fEntry[f] == NONE) { errors.append(b"empty function body\n"); return false }
+      if (pre[f] != 0u8) { m.mem2reg(f.truncU32()) }
+      else { m.removeUnreachable(f.truncU32()) }
+    }
+  }
+  m.regs[R_VERIFY] = 1u64
+  if (!m.verifyModule(b"wasm")) { errors.append(m.errs); return false }
+  // Check functions here that pruning may drop before they get a signature.
+  var results = Bytes()
+  for (f in 0u64 until m.fName.len) {
+    results.clear()
+    if (m.fDefined[f] != 0u8) { wResults(m, f, results, errors) }
+    if (errors.len != 0u64) { return false }
+  }
+  true
+}

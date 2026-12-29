@@ -1,0 +1,179 @@
+package natwasm
+import nat.*
+
+// SIMD128. Narrow extracts are unsigned to preserve NatIR subword form.
+partial fun wLane(o: &mut Buf<U8>, t: U8, k: U64, replace: Bool) {
+  val extract =
+    if (t == T_V8X16) 22u64 else if (t == T_V16X8) 25u64 else 27u64 + 2u64 * (t - T_V32X4).toU64()
+  wvec(o, if (replace) extract + 1u64 else extract)
+  o.push(k.truncU8())
+}
+
+// Integer opcodes repeat in groups of 32, with gaps for operations
+// unavailable at some widths. Zero selects lane-wise scalar lowering.
+partial fun wSimdOpcode(t: U8, op: U8): U64 {
+  if (op == O_AND) { return 78u64 }
+  if (op == O_OR) { return 80u64 }
+  if (op == O_XOR) { return 81u64 }
+  if (op == O_VTBL1) { return 14u64 }
+  if (isFltTy(t)) {
+    val base = if (t == T_VF32X4) 224u64 else 236u64
+    if (op == O_FABS) { return base }
+    if (op == O_FNEG) { return base + 1u64 }
+    if (op == O_FSQRT) { return base + 3u64 }
+    if (op >= O_FADD && op <= O_FDIV) { return base + 4u64 + (op - O_FADD).toU64() }
+    if (op == O_FMIN || op == O_FMAX) { return base + 8u64 + (op - O_FMIN).toU64() }
+    return 0u64
+  }
+  val width = (t - T_V8X16).toU64()
+  val base = 96u64 + 32u64 * width
+  if (op == O_ADD) { return base + 14u64 }
+  if (op == O_SUB) { return base + 17u64 }
+  if (op == O_MUL && width != 0u64) { return base + 21u64 }
+  if (op == O_SHL) { return base + 11u64 }
+  if (op == O_ASHR) { return base + 12u64 }
+  if (op == O_LSHR) { return base + 13u64 }
+  if (op == O_POPCNT && width == 0u64) { return 98u64 }
+  if (op == O_UMIN && width < 3u64) { return base + 23u64 }
+  if (op == O_UMAX && width < 3u64) { return base + 25u64 }
+  if (op == O_VCMPEQ) { return if (width == 3u64) 214u64 else 35u64 + width * 10u64 }
+  if (op == O_VCMGT) { return if (width == 3u64) 217u64 else 39u64 + width * 10u64 }
+  if (op == O_VCMHI && width < 3u64) { return 40u64 + width * 10u64 }
+  0u64
+}
+
+// The vector operations of wOnce.
+partial fun wVectorOnce(m: &M, i: U64): Bool {
+  val op = m.iOp[i]
+  if (op == O_SPLAT || op == O_EXTRACT || op == O_INSERT || op == O_VBSL || op == O_VBITMASK || op == O_BITCAST) { return true }
+  val t = if (isVecTy(m.iTy[i])) m.iTy[i] else m.iTy[m.iA[i].toU64()]
+  if (op == O_UMULH || op == O_SMULH || op == O_BSWAP || op == O_REDADD || op == O_REDXOR) { return false }
+  if (op >= O_SHL && op <= O_ROTL && m.iB[i] == NONE) { return false }
+  wSimdOpcode(t, op) != 0u64 && !(op >= O_SHL && op <= O_ROTL && isVecTy(m.iTy[m.iB[i].toU64()]))
+}
+
+partial fun wVector(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  i: U64,
+  e: &mut Buf<U8>
+) {
+  val op = m.iOp[i]
+  val a = m.iA[i]
+  val b = m.iB[i]
+  val at = m.iTy[a.toU64()]
+  val t = if (isVecTy(m.iTy[i])) m.iTy[i] else at
+  val lane = laneTy(t)
+  val x = m.iImm[i]
+  if (op == O_SPLAT) {
+    wValue(m, p, c, l, o, a, e); wvec(o, 15u64 + (t - T_V8X16).toU64())
+  } else if (op == O_EXTRACT || op == O_INSERT) {
+    if (x >= laneCount(t)) { e.append(b"bad lane in @"); return }
+    wValue(m, p, c, l, o, a, e)
+    if (op == O_INSERT) { wValue(m, p, c, l, o, b, e) }
+    wLane(o, t, x, op == O_INSERT)
+  } else if (op == O_REDADD || op == O_REDXOR) {
+    for (k in 0u64 until laneCount(t)) {
+      wPeek(m, p, l, o, a); wLane(o, t, k, false)
+      if (k != 0u64) {
+        if (isFltTy(t)) { o.push(wFloat(O_FADD, lane)) }
+        else { o.push(wBinary(if (op == O_REDADD) O_ADD else O_XOR, lane)) }
+      }
+    }
+    wDone(m, l, i)
+  } else if (op == O_BSWAP) {
+    // Reverse bytes within each lane, using a single i8x16.shuffle.
+    wPeek(m, p, l, o, a); wPeek(m, p, l, o, a); wvec(o, 13u64)
+    for (k in 0u64 until 16u64) { o.push((k ^ (tySize(lane) - 1u64)).truncU8()) }
+    wDone(m, l, i)
+  } else if (op == O_UMULH || op == O_SMULH) {
+    wconst(o, t, 0u64)
+    for (k in 0u64 until laneCount(t)) {
+      wMulHigh(m, p, l, o, i, k); wLane(o, t, k, true)
+    }
+    wDone(m, l, i)
+  } else if (op == O_VBSL) {
+    wValue(m, p, c, l, o, b, e); wValue(
+      m,
+      p,
+      c,
+      l,
+      o,
+      m.iC[i],
+      e
+    ); wValue(m, p, c, l, o, a, e); wvec(o, 82u64)
+  } else if (op == O_VTBL1 && m.iX[i] != 0u32) {
+    wValue(m, p, c, l, o, a, e); wValue(m, p, c, l, o, b, e); wvec(o, 13u64); wBytes(m, o, i)
+  } else if (op == O_VBITMASK) {
+    wValue(m, p, c, l, o, a, e); wvec(o, 100u64 + 32u64 * (t - T_V8X16).toU64()); o.push(173u8)
+  } else {
+    val sub = wSimdOpcode(t, op)
+    val bt = if (b == NONE) T_VOID else m.iTy[b.toU64()]
+    val shift = op >= O_SHL && op <= O_ROTL
+    if (sub != 0u64 && !(shift && isVecTy(bt))) {
+      wValue(m, p, c, l, o, a, e)
+      if (b != NONE) { wValue(m, p, c, l, o, b, e); if (shift) { wResize(o, bt, T_I32) } }
+      wvec(o, sub)
+    } else if ((op == O_ROTL || op == O_ROTR) && !isVecTy(bt)) {
+      // Packed shifts reduce their count modulo the lane width.
+      val base = 96u64 + 32u64 * (t - T_V8X16).toU64()
+      for (k in 0u64 until 2u64) {
+        val left = (op == O_ROTL) == (k == 0u64)
+        wPeek(m, p, l, o, a)
+        if (k == 1u64) { wi(o, 0u64) }
+        wPeek(m, p, l, o, b); wResize(o, bt, T_I32)
+        if (k == 1u64) { o.push(107u8) }
+        wvec(o, base + (if (left) 11u64 else 13u64))
+      }
+      wvec(o, 80u64)
+      wDone(m, l, i)
+    } else {
+      // No native packed divide, byte multiply, vector rotate, 64-bit unsigned
+      // compare/min/max or fused multiply-add in baseline SIMD128.
+      wconst(o, t, 0u64)
+      for (k in 0u64 until laneCount(t)) {
+        wPeek(m, p, l, o, a); wLane(o, t, k, false)
+        if (op == O_SDIV || op == O_SREM || op == O_ASHR) { wsign(o, lane) }
+        if ((op == O_ROTL || op == O_ROTR) && lane < T_I32) {
+          wPeek(
+            m,
+            p,
+            l,
+            o,
+            a
+          ); wLane(o, t, k, false); wi(o, tyBits(lane)); o.push(116u8); o.push(114u8)
+          if (op == O_ROTL) { wi(o, 0u64) }
+        }
+        if (b != NONE) {
+          wPeek(m, p, l, o, b)
+          if (isVecTy(bt)) { wLane(o, bt, k, false) } else { wResize(o, bt, lane) }
+          if (op == O_SDIV || op == O_SREM) { wsign(o, lane) }
+        }
+        if (op == O_VCMHI) { wCompare(
+          o,
+          lane,
+          CC_UGT
+        ); o.push(173u8); wl(o, 0xffffffffffffffffu64); o.push(126u8) }
+        else if (op == O_UMIN || op == O_UMAX) {
+          wPeek(m, p, l, o, a); wLane(o, t, k, false); wPeek(m, p, l, o, b); wLane(o, t, k, false)
+          wCompare(o, lane, if (op == O_UMIN) CC_ULT else CC_UGT); o.push(27u8)
+        } else if (op == O_FMA) {
+          wPeek(m, p, l, o, m.iC[i]); wLane(o, t, k, false); widx(o, 16u8, p.aux[i])
+        } else if ((op == O_ROTL || op == O_ROTR) && lane < T_I32) {
+          if (op == O_ROTL) { o.push(107u8) }
+          wi(o, tyBits(lane) - 1u64); o.push(113u8); o.push(118u8)
+        } else if (op >= O_ADD && op <= O_ROTL) { o.push(wBinary(op, lane)) }
+        else if (op >= O_CLZ && op <= O_POPCNT) {
+          if (lane < T_I32 && op == O_CTZ) { wi(o, 1u64 << tyBits(lane)); o.push(114u8) }
+          o.push((if (lane == T_I64) 121u8 else 103u8) + (op - O_CLZ))
+          if (lane < T_I32 && op == O_CLZ) { wi(o, 32u64 - tyBits(lane)); o.push(107u8) }
+        } else { e.append(b"unsupported vector instruction in @"); return }
+        wLane(o, t, k, true)
+      }
+      wDone(m, l, i)
+    }
+  }
+}

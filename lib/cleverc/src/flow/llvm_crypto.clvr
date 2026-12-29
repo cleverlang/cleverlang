@@ -1,0 +1,91 @@
+package cleverc
+
+partial fun lhardware(s: &Bytes): Bool =
+  feq(s,b"clmulLo") || feq(s,b"clmulHi") || feq(s,b"aesEncRound") || feq(s,b"aesEncLastRound") ||
+  feq(s,b"aesDecRound") || feq(s,b"aesDecLastRound") || feq(s,b"aesInvMixColumns") || feq(s,b"aesSubWord") ||
+  feq(s,b"aesEncRound4") || feq(s,b"aesEncLastRound4") || feq(s,b"aesHardware")
+
+partial fun LL.probe(&mut this) {
+  if (this.darwin) { this.line(b"@clv.crypto = internal constant i1 true"); return }
+  this.line(b"@clv.crypto = internal global i1 false")
+  this.line(b"define internal void @clv.detect(ptr %stack) {")
+  this.line(if (this.arm) b"entry:\n  %argc = load i64, ptr %stack\n  %first = add i64 %argc, 2\n  %env = getelementptr i64, ptr %stack, i64 %first\n  br label %scan\nscan:\n  %p = phi ptr [ %env, %entry ], [ %next, %scan ]\n  %v = load i64, ptr %p\n  %next = getelementptr i64, ptr %p, i64 1\n  %end = icmp eq i64 %v, 0\n  br i1 %end, label %aux, label %scan\naux:\n  %a = phi ptr [ %next, %scan ], [ %pair, %aux ]\n  %type = load i64, ptr %a\n  %pair = getelementptr i64, ptr %a, i64 2\n  switch i64 %type, label %aux [i64 0, label %done i64 16, label %found]\nfound:\n  %q = getelementptr i64, ptr %a, i64 1\n  %hw = load i64, ptr %q\n  %bits = and i64 %hw, 24\n  %ok = icmp eq i64 %bits, 24\n  store i1 %ok, ptr @clv.crypto\n  br label %done\ndone:" else b"  %hw = call i32 asm sideeffect \"cpuid\", \"={cx},{ax},~{bx},~{dx},~{flags}\"(i32 1)\n  %bits = and i32 %hw, 33554434\n  %ok = icmp eq i32 %bits, 33554434\n  store i1 %ok, ptr @clv.crypto")
+  this.line(b"  ret void\n}")
+}
+
+partial fun LL.clmulOp(&mut this,hi: Bool,a: &Bytes,b: &Bytes): Bytes {
+  val t = b"<16 x i8>"
+  val w = b"<2 x i64>"
+  if (this.arm) {
+    val k = if (hi) b"1" else b"0"
+    val x = this.bind(ll6(b"extractelement ", w, b" ", a, b", i32 ", k))
+    val y = this.bind(ll6(b"extractelement ", w, b" ", b, b", i32 ", k))
+    val z = this.pair(b"aarch64.neon.pmull64",t,b"i64",x,y)
+    return this.cast(b"bitcast",t,w,z)
+  }
+  val lane = if (hi) b"17" else b"0"
+  this.intrinsic(b"x86.pclmulqdq",w,ll4(w, b", ", w, b", i8"),ll9(w, b" ", a, b", ", w, b" ", b, b", i8 ", lane),b"")
+}
+partial fun LL.aesOp(&mut this,op: &Bytes,a: &Bytes,b: &Bytes): Bytes {
+  val dec = lprefix(op,b"aesDec")
+  val last = lcontains(op,b"Last")
+  val inv = feq(op,b"aesInvMixColumns")
+  val t = b"<16 x i8>"
+  val w = b"<2 x i64>"
+  if (this.arm) {
+    if (inv) { return this.unary(b"aarch64.crypto.aesimc",t,t,a) }
+    val x = this.pair(if (dec) b"aarch64.crypto.aesd" else b"aarch64.crypto.aese",t,t,a,b"zeroinitializer")
+    val y = if (last) x.share() else this.unary(if (dec) b"aarch64.crypto.aesimc" else b"aarch64.crypto.aesmc",t,t,x)
+    return this.bind(ll6(b"xor ", t, b" ", y, b", ", b))
+  }
+  val fn = if (inv) b"aesimc" else ll2(if (dec) b"aesdec" else b"aesenc",if (last) b"last" else b"")
+  val x = this.cast(b"bitcast",t,w,a)
+  var r = Bytes()
+  if (inv) { r = this.unary(ll2(b"x86.aesni.", fn),w,w,x) }
+  else {
+    val y = this.cast(b"bitcast",t,w,b)
+    r = this.pair(ll2(b"x86.aesni.", fn),w,w,x,y)
+  }
+  this.cast(b"bitcast",w,t,r)
+}
+partial fun LL.leaf(&mut this,sym: &Bytes,params: &Bytes,f: &FFunc) {
+  val op = lcopy(f.hw.text)
+  val t = lresult(f.results)
+  val features = if (this.arm) b"+aes" else b"+aes,+pclmul"
+  this.line(ll9(b"define internal fastcc ", t, b" ", sym, b".hw(", params, b") \"target-features\"=\"", features, b"\" {"))
+  var args = Buf<Bytes>()
+  for (j in 0u64 until f.params.len) { args.push(ll2(b"%a", lnum(f.params[j]))) }
+  var v = lcopy(b"poison")
+  if (feq(op,b"aesHardware")) { v = b"1" }
+  else if (lprefix(op,b"clmul")) { v = this.clmulOp(feq(op,b"clmulHi"),args[0],args[1]) }
+  else if (feq(op,b"aesSubWord")) {
+    val init = this.bind(ll3(b"insertelement <4 x i32> poison, i32 ", args[0], b", i32 0"))
+    val all = this.bind(ll3(b"shufflevector <4 x i32> ", init, b", <4 x i32> poison, <4 x i32> zeroinitializer"))
+    val a = this.cast(b"bitcast",b"<4 x i32>",b"<16 x i8>",all)
+    val z = this.aesOp(b"aesEncLastRound",a,b"zeroinitializer")
+    val x = this.cast(b"bitcast",b"<16 x i8>",b"<4 x i32>",z)
+    v = this.bind(ll3(b"extractelement <4 x i32> ", x, b", i32 0"))
+  } else if (op[op.len-1u64] == 52u8) {
+    for (j in 0u64 until 4u64) {
+      val x = this.aesOp(op,args[j],args[4])
+      v = this.bind(ll8(b"insertvalue ", t, b" ", v, b", <16 x i8> ", x, b", ", lnum(j)))
+    }
+  } else { val other = if (args.len > 1u64) args[1].share() else b""; v = this.aesOp(op,args[0],other) }
+  this.emit(ll4(b"ret ", t, b" ", v))
+  this.line(b"}")
+}
+partial fun LL.dispatch(&mut this,sym: &Bytes,f: &FFunc,c: &LFunc) {
+  var params = Bytes()
+  for (j in 0u64 until f.params.len) {
+    lcomma(params)
+    val d = f.params[j]
+    params.append(ll3(lty(c.types[d]), b" %a", lnum(d)))
+  }
+  val t = lresult(f.results)
+  val ok = this.bind(b"load i1, ptr @clv.crypto")
+  this.endBlock(ll3(b"br i1 ", ok, b", label %native, label %portable"))
+  this.label(b"native")
+  val r = this.bind(ll7(b"tail call fastcc ", t, b" ", sym, b".hw(", params, b")"))
+  this.endBlock(ll4(b"ret ", t, b" ", r))
+  this.label(b"portable")
+}

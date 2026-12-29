@@ -76,6 +76,37 @@ import NatIR
 #print axioms NatIR.RealPasses.sha256_small_sigma1_dual_arch
 #print axioms NatIR.RealPasses.scalar_licm_to_arm64_bytes
 #print axioms NatIR.RealPasses.redis_ascii_lower_to_arm64_bytes
+#print axioms NatIR.Machine.CodeAt.fetch
+#print axioms NatIR.Machine.CodeAt.transport
+#print axioms NatIR.Machine.store_spec
+#print axioms NatIR.Arm64.Machine.data_sound
+#print axioms NatIR.Arm64.Machine.lowered_sound
+#print axioms NatIR.Arm64.Machine.run_sound
+#print axioms NatIR.Arm64.Machine.control_machine_sound
+#print axioms NatIR.X64.Machine.decode_append
+#print axioms NatIR.X64.Machine.lowered_sound
+#print axioms NatIR.X64.Machine.x64_machine_sound
+#print axioms NatIR.X64.Machine.natir_pre_to_x64_machine_sound
+#print axioms NatIR.Cutpoint.cutpoint_sound
+#print axioms NatIR.Cutpoint.segment_sound
+#print axioms NatIR.Cutpoint.agree_sound
+#print axioms NatIR.Cutpoint.validate_cutpoints_sound
+#print axioms NatIR.Cutpoint.natir_pre_to_cutpoints_sound
+#print axioms NatIR.MachineKernels.scalar_licm_arm64
+#print axioms NatIR.MachineKernels.redis_ascii_lower_arm64
+#print axioms NatIR.MachineKernels.arithmetic_arm64
+#print axioms NatIR.MachineKernels.chacha_quarter_round_arm64
+#print axioms NatIR.MachineKernels.sha256_small_sigma1_arm64
+#print axioms NatIR.MachineKernels.arithmetic_x64
+#print axioms NatIR.MachineKernels.chacha_quarter_round_x64
+#print axioms NatIR.MachineKernels.sha256_small_sigma1_x64
+#print axioms NatIR.MachineKernels.arithmetic_machines
+#print axioms NatIR.MachineKernels.chacha_quarter_round_machines
+#print axioms NatIR.MachineKernels.sha256_small_sigma1_machines
+#print axioms NatIR.MachineKernels.scalar_licm_cutpoints
+#print axioms NatIR.MachineKernels.scalar_licm_cutpoints_machine
+#print axioms NatIR.MachineKernels.counted_loop_cutpoints
+#print axioms NatIR.MachineKernels.counted_loop_arm64
 
 open NatIR NatIR.Arm64 in
 example : validateArm64 RealPasses.arithmeticPost (RealPasses.arithmeticArm64.map fun

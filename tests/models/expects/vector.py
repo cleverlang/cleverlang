@@ -9,6 +9,38 @@ for its generated per-type programs. Nothing here is derived from `clever run`.
 import functools
 import importlib.util
 import pathlib
+import random
+
+
+def i8mm_records(n=10000):
+    """Signed extrema, both accumulator wrap directions, every lane-pair basis, random."""
+    out = []
+    for acc in (0, 0x7fffffff, 0x80000000, 0xffffffff):
+        for a, b in ((128, 128), (127, 127), (128, 127), (255, 1), (0, 255)):
+            out.append(list(acc.to_bytes(4, "little") * 4) + [a] * 16 + [b] * 16)
+    # Asymmetric values expose swapped rows/columns or a mistaken RHS interleave.
+    out.append(list(range(48)))
+    for i in range(16):
+        for j in range(16):
+            a, b = [0] * 16, [0] * 16
+            a[i], b[j] = 128, 127
+            out.append([0] * 16 + a + b)
+    rng = random.Random(0x18AA)
+    while len(out) < n:
+        out.append([rng.randrange(256) for _ in range(48)])
+    return out[:n]
+
+
+def i8mm_result(inp, dot=False):
+    """Independent signed integer arithmetic, reduced only at the final 32-bit result."""
+    acc = [int.from_bytes(bytes(inp[4*i:4*i+4]), "little") for i in range(4)]
+    a, b = [x if x < 128 else x - 256 for x in inp[16:32]], [x if x < 128 else x - 256 for x in inp[32:48]]
+    result = []
+    for lane in range(4):
+        ai, bi, kmax = (4*lane, 4*lane, 4) if dot else (8*(lane//2), 8*(lane%2), 8)
+        value = (acc[lane] + sum(a[ai+k] * b[bi+k] for k in range(kmax))) & 0xffffffff
+        result.extend(value.to_bytes(4, "little"))
+    return result
 
 
 def aes_model():
@@ -180,6 +212,14 @@ def register(m):
     add, mul = m.add, m.mul
     CASE = m.CASE
     M32, M64 = mask(32), mask(64)
+
+    # Small committed goldens; tests/hw/i8mm.py also sweeps every basis pair.
+    all_recs = i8mm_records(320)
+    recs = all_recs[:21] + all_recs[277:304]
+    CASE["simd_i8mm"] = [
+        ("tile", lambda out, inp: Out(None, ("out", i8mm_result(inp))), [[[0]*16, r] for r in recs]),
+        ("dot16", lambda out, inp: Out(None, ("out", i8mm_result(inp, True))), [[[0]*16, r] for r in recs]),
+    ]
 
     def ld(buf, off, b, n, be=False):
         k = b // 8

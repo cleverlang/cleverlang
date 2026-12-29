@@ -51,6 +51,17 @@ def hwNames : List String := match prelude with
 #guard isOk prelude
 #guard hwNames.length == Prim.Hw.table.length
 #guard Prim.Hw.table.all fun i => hwNames.contains i.name
+-- Signed matrix/dot operations use the established unsigned vector bit carriers. The
+-- ordinary function typechecker enforces all three shapes; no new unchecked primitive.
+#guard isOk (Driver.frontend "fun f(c: Vec<U32, 4>, a: Vec<U8, 16>, b: Vec<U8, 16>): Vec<U32, 4> = smmlaI8(c, a, b)")
+#guard !(isOk (Driver.frontend "fun f(c: Vec<U32, 4>, a: Vec<U8, 32>): Vec<U32, 4> = smmlaI8(c, a, a)"))
+#guard !(isOk (Driver.frontend "fun f(c: Vec<U64, 2>, a: Vec<U8, 16>): Vec<U32, 4> = smmlaI8(c, a, a)"))
+#guard !(isOk (Driver.frontend "fun f(c: Vec<U32, 4>, a: Vec<U8, 16>): Vec<U32, 4> = smmlaI8(c, a)"))
+-- SME exposes only a checked fixed-size output and safe read-only slices.
+#guard isOk (Driver.frontend "fun f(o: &mut Array<U32, 256>, a: &Bytes, b: &Bytes) { smeGemmI8(o, a, b) }")
+#guard !(isOk (Driver.frontend "fun f(o: &mut Array<U32, 255>, a: &Bytes) { smeGemmI8(o, a, a) }"))
+#guard !(isOk (Driver.frontend "fun f(o: &mut Array<U32, 256>, a: &Slice<U32>) { smeGemmI8(o, a, a) }"))
+#guard !(isOk (Driver.frontend "fun f(o: &mut Array<U32, 256>, a: &Bytes) { smeGemmI8(o, a) }"))
 -- the intrinsic's name is its function's name
 #guard match prelude with
   | .ok c => c.funcs.all fun f => f.hw.all (· == f.name)
@@ -105,6 +116,8 @@ def mutant (old new : String) : Except String Core.Program :=
 #guard errorHas (mutant "lo.truncU32()\n}" "declassify(lo).truncU32()\n}") "`declassify`"
 #guard errorHas (mutant "  lo.truncU32()\n}" "  if (w == 0u32) { 0u32 } else { lo.truncU32() }\n}")
   "no secret control flow"
+#guard errorHas (mutant "val i = 16u64 * r + c"
+  "val i = if (a[0] == 0u8) { 16u64 * r + c } else { 0u64 }") "no secret control flow"
 
 /-! ## 4. `Driver.parse` -/
 

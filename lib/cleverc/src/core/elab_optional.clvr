@@ -1,0 +1,172 @@
+package cleverc
+
+// Elab.lean 9010–9118.
+fun CoreArena.oneCase(&mut this,t: U64,x: U64,v: U64,yes: U64,no: U64): U64 {
+  var arms = Buf<CaseArm>()
+  arms.push(CaseArm(coreOne(v),yes))
+  this.addExpr(Expr.Cases(t,x,arms,Some(no)))
+}
+fun CoreArena.twoCases(&mut this,t: U64,x: U64,v: U64,yes: U64,no: U64): U64 {
+  var arms = Buf<CaseArm>()
+  arms.push(CaseArm(coreOne(v),yes))
+  arms.push(CaseArm(coreOne(1u64-v),no))
+  this.addExpr(Expr.Cases(t,x,arms,null))
+}
+partial fun ElabContext.elabIs(&mut this,h: &ResolveHooks,p: Pos,e: U64,neg: Bool,q: &Bytes,exp: U64?): Result<U64,Bytes> {
+  val b = this.a.types.intern(Ty.Bool)
+  val ok = this.expect(p,exp,b)?
+  val hp = this.heapPlace(h,e)?
+  val x = if (hp != null) this.a.placeExpr(hp) else this.elabExpr(h,e,null)?
+  val t = this.a.exprs[x].typeId()
+  if (!this.a.types.ts[t].isAdt()) { return Err(p.errorAt(coreCat(b"`is` needs an enum, Option or Result, found ",this.a.types.render(t)))) }
+  val v = this.variantOf(h,p,t,q)?
+  val d = this.enumDefOf(h,p,t)?
+  val yes = this.a.boolLit(!neg)
+  if (d.variants.len == 1u64) {
+    if (hp != null) {
+      // Nothing to test, but the operands of the place are evaluated and its checks run (an
+      // index may trap). The value is neither read nor moved.
+      var ss = Buf<U64>()
+      var st = this.s.share()
+      val q = st.hoistArgPlace(this.a,ss,hp)
+      this.s = st
+      if (ss.len == 0u64) { return Ok(yes) }
+      return Ok(this.a.addExpr(Expr.Block(b,ss,yes)))
+    }
+    val s = this.a.addStmt(Stmt.Expr(p,x))
+    return Ok(this.a.addExpr(Expr.Block(b,coreOne(s),yes)))
+  }
+  val no = this.a.boolLit(neg)
+  Ok(this.a.oneCase(b,x,v.index,yes,no))
+}
+fun CoreArena.payloadCases(&mut this,t: U64,b: BoundTmp,success: U64,otherwise: U64): U64 {
+  val value = this.addExpr(Expr.VariantField(t,b.e,success,0u64))
+  val e = this.twoCases(t,b.e,success,value,otherwise)
+  this.withLets(b.lets.share(),e)
+}
+partial fun ElabContext.elabElvis(&mut this,h: &ResolveHooks,p: Pos,a: U64,b: U64,exp: U64?): Result<U64,Bytes> {
+  val hint = if (exp != null) Some(this.a.types.intern(tyOption(exp))) else null
+  val x = this.elabExpr(h,a,hint)?
+  val id = this.a.exprs[x].typeId()
+  val t = this.a.types.ts[id].optionArg()
+  if (t == null) { return Err(p.errorAt(coreCat(b"`?:` needs an optional value (T?) on its left, found ",this.a.types.render(id)))) }
+  val tmp = this.bindTmp(p,x)
+  val y = this.elabExpr(h,b,Some(t))?
+  val fallback = this.a.retype(y,t)
+  Ok(this.a.payloadCases(t,tmp,1u64,fallback))
+}
+partial fun ElabContext.elabUnwrap(&mut this,h: &ResolveHooks,p: Pos,e: U64,exp: U64?): Result<U64,Bytes> {
+  var hint: U64? = null
+  if (this.sx.needsContext(e)) { if (exp != null) { hint = Some(this.a.types.intern(tyOption(exp))) } }
+  val v = this.elabExpr(h,e,hint)?
+  val tmp = this.bindTmp(p,v)
+  val id = this.a.exprs[v].typeId()
+  val opt = this.a.types.ts[id].optionArg()
+  val pair = this.a.types.ts[id].resultArgs()
+  val ty = if (pair != null) Some(pair.first) else opt
+  if (ty == null) { return Err(p.errorAt(coreCat(b"`!!` needs an optional value or a Result, found ",this.a.types.render(id)))) }
+  val ok = this.expect(p,exp,ty)?
+  val fail = this.a.addExpr(Expr.UnwrapFail(ty,p))
+  Ok(this.a.payloadCases(ty,tmp,if (opt == null) 0u64 else 1u64,fail))
+}
+fun CoreArena.propagate(&mut this,p: Pos,t: U64,rt: U64,tmp: BoundTmp,variant: U64,args: Buf<U64>): U64 {
+  val value = this.addExpr(Expr.Construct(rt,variant,args))
+  val ret = this.addStmt(Stmt.Ret(p,value))
+  val dead = this.addExpr(Expr.Unreachable(t))
+  val fallback = this.addExpr(Expr.Block(t,coreOne(ret),dead))
+  this.payloadCases(t,tmp,1u64-variant,fallback)
+}
+partial fun ElabContext.elabTry(&mut this,h: &ResolveHooks,p: Pos,e: U64,exp: U64?): Result<U64,Bytes> {
+  val f = this.s.f.share()
+  if (f.inLambda) { return Err(p.errorAt(b"non-local exit from a lambda: `?` would return from the enclosing function (SPEC-v3 §3.5)")) }
+  val x = this.elabExpr(h,e,null)?
+  if (f.ctx != Ctxt.Func) { return Err(p.errorAt(b"`?` returns from the function: it is only allowed inside a function body")) }
+  val rt = f.ret ?: this.a.types.intern(Ty.Unit)
+  val tmp = this.bindTmp(p,x)
+  val id = this.a.exprs[x].typeId()
+  val pair = this.a.types.ts[id].resultArgs()
+  if (pair != null) {
+    val target = this.a.types.ts[rt].resultArgs()
+    if (target == null) {
+      return Err(p.errorAt(coreCat(coreEnclose(b"`?` on a Result needs a function returning Result<_, ",this.a.types.render(pair.second),b">, but this one returns "),this.a.types.render(rt))))
+    }
+    if (target.second != pair.second) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"`?` propagates the error type ",this.a.types.render(pair.second),b", but the function returns "),this.a.types.render(rt),b"; the error types must be equal (map the error first)")))
+    }
+    val ok = this.expect(p,exp,pair.first)?
+    val err = this.a.addExpr(Expr.VariantField(pair.second,tmp.e,1u64,0u64))
+    return Ok(this.a.propagate(p,pair.first,rt,tmp,1u64,coreOne(err)))
+  }
+  val t = this.a.types.ts[id].optionArg()
+  if (t != null) {
+    if (this.a.types.ts[rt].optionArg() == null) {
+      return Err(p.errorAt(coreCat(b"`?` on an optional value needs a function returning an optional (U?), but this one returns ",this.a.types.render(rt))))
+    }
+    val ok = this.expect(p,exp,t)?
+    return Ok(this.a.propagate(p,t,rt,tmp,0u64,Buf<U64>()))
+  }
+  Err(p.errorAt(coreCat(b"`?` needs a Result or an optional value, found ",this.a.types.render(id))))
+}
+fun SyntaxArena.member(&mut this,p: Pos,r: U64,n: &Bytes,args: Buf<SyntaxArg>?): U64 {
+  val name = corePart(n,0u64,n.len)
+  if (args == null) { return this.addExpr(SyntaxExpr.Field(p,r,name)) }
+  this.addExpr(SyntaxExpr.MethodCall(p,r,name,args))
+}
+partial fun ElabContext.liftMember(&mut this,p: Pos,m: U64,exp: U64?): Result<U64,Bytes> {
+  val mt = this.a.exprs[m].typeId()
+  val err = checkPayload(p,this.a.types.ts[mt])
+  if (err != null) { return Err(err) }
+  val opt = this.a.types.ts[mt].optionArg()
+  val rt = if (opt == null) this.a.types.intern(tyOption(mt)) else mt
+  val v = if (opt == null) this.a.addExpr(Expr.Construct(rt,1u64,coreOne(m))) else m
+  val ok = this.expect(p,exp,rt)?
+  Ok(v)
+}
+partial fun ElabContext.elabSafeMember(&mut this,h: &ResolveHooks,p: Pos,r: U64,n: &Bytes,args: Buf<SyntaxArg>?,exp: U64?): Result<U64,Bytes> {
+  val recv = this.sx.exprs[r].share()
+  if (recv is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(recv.pos,recv.name)
+    if (l != null) {
+      val t = this.a.types.ts[l.ty].optionArg()
+      if (t != null) {
+        if (this.heapTyE(h,t)?) {
+          val inner = this.sx.member(p,r,n,args.share())
+          val saved = this.s.f.narrow.share()
+          this.s.f.narrow = corePrepend(NamedNarrow(l.uname.share(),Narrow.Unwrapped),saved)
+          val m = this.elabExpr(h,inner,null)?
+          this.s.f.narrow = saved
+          val v = this.liftMember(p,m,exp)?
+          val rt = this.a.exprs[v].typeId()
+          val x = this.a.addExpr(Expr.Var(l.ty,l.uname.share(),l.mode()))
+          val empty = this.a.addExpr(Expr.Construct(rt,0u64,Buf<U64>()))
+          return Ok(this.a.twoCases(rt,x,1u64,v,empty))
+        }
+      }
+    }
+  }
+  val e = this.elabExpr(h,r,null)?
+  val id = this.a.exprs[e].typeId()
+  val t = this.a.types.ts[id].optionArg()
+  if (t == null) {
+    val ty = this.a.types.ts[id].share()
+    if (ty is Ty.Adt) {
+      if (coreEq(ty.name,b"Result")) { return Err(p.errorAt(b"?. needs an optional value; to propagate the error and then read the field, write (e?).f")) }
+    }
+    return Err(p.errorAt(coreCat(b"?. needs an optional value (T?), found ",this.a.types.render(id))))
+  }
+  val tmp = this.bindTmp(p,e)
+  this.s.f.pushScope()
+  val l = this.bind(p,b"$value",t,LocalKind.Val)?
+  val x = this.sx.addExpr(SyntaxExpr.Ident(p,b"$value"))
+  val inner = this.sx.member(p,x,n,args)
+  val m = this.elabExpr(h,inner,null)?
+  this.s.f.popScope()
+  val v = this.liftMember(p,m,exp)?
+  val rt = this.a.exprs[v].typeId()
+  val payload = this.a.addExpr(Expr.VariantField(t,tmp.e,1u64,0u64))
+  val s = this.a.addStmt(Stmt.Let(p,l.uname.share(),t,false,payload))
+  val arm = this.a.addExpr(Expr.Block(rt,coreOne(s),v))
+  val empty = this.a.addExpr(Expr.Construct(rt,0u64,Buf<U64>()))
+  val cases = this.a.twoCases(rt,tmp.e,1u64,arm,empty)
+  Ok(this.a.withLets(tmp.lets.share(),cases))
+}

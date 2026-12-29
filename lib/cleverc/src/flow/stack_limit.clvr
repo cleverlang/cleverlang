@@ -1,0 +1,126 @@
+package cleverc
+
+
+data MfPoint(val name: Bytes,val cost: U64,val recursive: Bool,val site: FSite)
+partial fun mfPoints(points: &Buf<MfStackPoint>,limit: U64): Buf<MfPoint> {
+  var out = Buf<MfPoint>()
+  for (j in 0u64 until points.len) {
+    val text = ll7(b"stack limit ",lnum(limit),b" B at `",points[j].name,b"` (chain ",lnum(points[j].chain),b" B)")
+    val site = FSite(points[j].pos.line,points[j].pos.col,text,13,Buf<Bytes>())
+    out.push(MfPoint(points[j].name.share(),points[j].chain,points[j].recursive,site))
+  }
+  out
+}
+partial fun mfIsEntry(f: &FFunc): Bool = f.exportName.present || feq(f.name,b"main") || feq(f.name,b"clever_main")
+partial fun mfMapCalls(bs: &mut Buf<Buf<FI>>,id: U64,ns: &FlowIndex,targets: &Bytes,cur: FOp): U64 {
+  var out = Buf<FI>()
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Direct) {
+      val k = ns.find(i.name)
+      if (k != 0 && targets[k-1] != 0) {
+        var args = i.args.share()
+        args.push(cur)
+        val name = if (targets[k-1] == 2) ll2(i.name,b"$stk") else i.name.share()
+        out.push(FI.Direct(i.ds.share(),name,args))
+      } else { out.push(i) }
+    } else {
+      var ids = mfChildren(i)
+      for (q in 0u64 until ids.len) { ids[q] = mfMapCalls(bs,ids[q],ns,targets,cur) }
+      out.push(mfRebuild(i,ids))
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun mfStackLimit(m: &mut FModule,limit: U64,points: &Buf<MfPoint>): Bytes {
+  val e = mfEdges(m)
+  val n = m.funcs.len
+  var pred = Buf<Buf<U64>>()
+  var reach = Buf<U8>.zeros(n)
+  var work = Buf<U64>()
+  var pts = Buf<U64>.zeros(n)
+  var parCs = flowIndex(n)
+  var called = flowIndex(n)
+  for (j in 0u64 until n) { pred.push(Buf<U64>()) }
+  for (j in 0u64 until n) {
+    val ps = mfCallees(m.bodies,m.funcs[j].body,2)
+    val cs = mfCallees(m.bodies,m.funcs[j].body,1)
+    for (k in 0u64 until ps.len) { parCs.add(ps[k]) }
+    for (k in 0u64 until cs.len) { called.add(cs[k]) }
+    for (k in 0u64 until e.succ[j].len) { pred[e.succ[j][k]].push(j) }
+  }
+  for (j in 0u64 until points.len) {
+    val v = e.names.find(points[j].name)
+    if (v != 0) { pts[v-1] = j+1 }
+  }
+  for (v in 0u64 until n) {
+    if (pts[v] != 0 && points[pts[v]-1].recursive) { reach[v] = 1; work.push(v) }
+  }
+  if (work.len == 0) { return Bytes() }
+  while (work.len > 0) {
+    val v = work[work.len-1]
+    work.truncate(work.len-1)
+    for (k in 0u64 until pred[v].len) {
+      val q = pred[v][k]
+      if (reach[q] == 0) { reach[q] = 1; work.push(q) }
+    }
+  }
+  // 1 adds the count in place, 2 makes an internal copy.
+  var targets = Buf<U8>.zeros(n)
+  for (v in 0u64 until n) {
+    if (reach[v] != 0) {
+      if (parCs.find(m.funcs[v].name) != 0) {
+        return ll3(b"not implemented yet: `@limits(stack = ..)` with a recursive call inside a `par for` body (`",m.funcs[v].name,b"`, SPEC-v3 §2.5)")
+      }
+      if (called.find(m.funcs[v].name) != 0) { targets[v] = if (mfIsEntry(m.funcs[v])) 2u8 else 1u8 }
+    }
+  }
+  var funcs = Buf<FFunc>()
+  var sites = m.sites.share()
+  val start = m.bodies.len
+  for (v in 0u64 until n) {
+    if (reach[v] == 0) { funcs.push(m.funcs[v].share()) }
+    else {
+      val copies = if (targets[v] == 2) 2u64 else 1u64
+      for (kind in 0u64 until copies) {
+        var f = m.funcs[v].share()
+        if (kind == 1) {
+          val name = ll2(f.name,b"$stk")
+          f.name = name
+          f.exportName = FOptStr(false,Bytes())
+        }
+        val cost = if (pts[v] == 0) 0u64 else points[pts[v]-1].cost
+        var cur = lword(cost.toU128())
+        var pre = Buf<FI>()
+        if (kind == 1 || targets[v] == 1) {
+          val s = mfNext(f)
+          f.locals.push(FLocal(s,b"stackUsed",mfBv(64),false,0))
+          f.params.push(s)
+          if (pts[v] != 0) {
+            f.locals.push(FLocal(s+1,b"stackUsed",mfBv(64),false,0))
+            f.locals.push(FLocal(s+2,b"stackOver",mfBv(1),false,1))
+            val site = sites.len
+            sites.push(points[pts[v]-1].site.share())
+            pre.push(FI.Bin(s+1,0,64,lloc(s),cur))
+            pre.push(FI.Bin(s+2,17,64,lloc(s+1),lword(limit.toU128())))
+            val yes = mfBody(m.bodies,mfInst(FI.Trap(13,site)))
+            val no = mfBody(m.bodies,Buf<FI>())
+            pre.push(FI.Ite(lloc(s+2),yes,no))
+            cur = lloc(s+1)
+          } else { cur = lloc(s) }
+        } else if (cost > limit) {
+          m.bodies.truncate(start)
+          return ll7(b"stack limit exceeded: `",f.name,b"` needs ",lnum(cost),b" B of stack, the limit is ",lnum(limit),b" B (SPEC-v3 §2.5)")
+        }
+        val root = mfMapCalls(m.bodies,f.body,e.names,targets,cur)
+        pre.append(m.bodies[root])
+        m.bodies[root] = pre
+        f.body = root
+        funcs.push(f)
+      }
+    }
+  }
+  m.sites = sites
+  m.funcs = funcs
+  Bytes()
+}

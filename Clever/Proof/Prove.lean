@@ -1211,7 +1211,8 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let fresh ← IO.mkRef ([] : List (String × ByteArray))
     let runBVBin (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String ByteArray) := do
       if quickFalse claim then
-        return .error Tactic.satMessage
+        -- Apply the same circuit limit as the solver before starting witness search.
+        return .error ((Tactic.tooLarge? claim).getD Tactic.satMessage)
       let i ← bvCount.modifyGet fun i => (i, i + 1)
       let nodes := claim.sizeUpTo Kernel.FromCore.maxSize
       let h := Tactic.claimHash claim

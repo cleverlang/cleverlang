@@ -1,0 +1,431 @@
+package cleverc
+
+import self.core.*
+import self.core_passes.*
+
+partial fun WirePass.passExpr(&mut this,a: &CoreArena,id: U64): U64 {
+  val x = a.exprs[id].share()
+  var kids = Buf<U64>()
+  when (x) {
+    is Expr.Lit -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Lit(x.value),kids)
+    }
+    is Expr.BoolLit -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.BoolLit(x.value),kids)
+    }
+    is Expr.Unit -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.UnitE,kids)
+    }
+    is Expr.Var -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Var(String(x.name.share()),passBorrowMode(x.mode)),kids)
+    }
+    is Expr.Const -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Const(String(x.name.share())),kids)
+    }
+    is Expr.Unary -> {
+      kids.push(this.passExpr(a,x.arg))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Unary(passUnOp(x.op)),kids)
+    }
+    is Expr.Binary -> {
+      kids.push(this.passExpr(a,x.lhs))
+      kids.push(this.passExpr(a,x.rhs))
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.Binary(passBinOp(x.op)),kids)
+    }
+    is Expr.Cast -> {
+      kids.push(this.passExpr(a,x.arg))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Cast(passCastKind(x.kind)),kids)
+    }
+    is Expr.Intrinsic -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.passExpr(a,x.args[i])) }
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Intrinsic(passIntrinsic(x.op)),kids)
+    }
+    is Expr.Call -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.passCallArg(a,x.args[i])) }
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.Call(String(x.callee.share())),kids)
+    }
+    is Expr.Field -> {
+      kids.push(this.passExpr(a,x.recv))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Field(String(x.record.share()),String(x.name.share()),x.index),kids)
+    }
+    is Expr.Index -> {
+      kids.push(this.passExpr(a,x.arr))
+      kids.push(this.passExpr(a,x.idx))
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.Index(x.checked),kids)
+    }
+    is Expr.Record -> {
+      for (i in 0u64 until x.fields.len) { kids.push(this.passExpr(a,x.fields[i])) }
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Record(String(x.name.share())),kids)
+    }
+    is Expr.ArrayLit -> {
+      for (i in 0u64 until x.elems.len) { kids.push(this.passExpr(a,x.elems[i])) }
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.ArrayLit,kids)
+    }
+    is Expr.ArrayRepeat -> {
+      kids.push(this.passExpr(a,x.elem))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.ArrayRepeat(x.count),kids)
+    }
+    is Expr.Ite -> {
+      kids.push(this.passExpr(a,x.cond))
+      kids.push(this.passExpr(a,x.thenE))
+      kids.push(this.passExpr(a,x.elseE))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Ite,kids)
+    }
+    is Expr.Block -> {
+      for (i in 0u64 until x.stmts.len) { kids.push(this.passStmt(a,x.stmts[i])) }
+      kids.push(this.passExpr(a,x.result))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Block,kids)
+    }
+    is Expr.Unreachable -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Unreachable,kids)
+    }
+    is Expr.Prim -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.passExpr(a,x.args[i])) }
+      val prim = this.prim(x.p)
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Prim(prim,coreEq(x.p.kind,b"expect")),kids)
+    }
+    is Expr.Tuple -> {
+      for (i in 0u64 until x.elems.len) { kids.push(this.passExpr(a,x.elems[i])) }
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Tuple,kids)
+    }
+    is Expr.OfPlace -> {
+      kids.push(this.passPlace(a,x.p))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.OfPlace,kids)
+    }
+    is Expr.SliceOp -> {
+      for (i in 0u64 until x.places.len) { kids.push(this.passPlace(a,x.places[i])) }
+      for (i in 0u64 until x.args.len) { kids.push(this.passExpr(a,x.args[i])) }
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.SliceOp(passSliceOp(x.op),x.checked),kids)
+    }
+    is Expr.Construct -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.passExpr(a,x.args[i])) }
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Construct(x.variant),kids)
+    }
+    is Expr.Cases -> {
+      kids.push(this.passExpr(a,x.scrut))
+      for (i in 0u64 until x.arms.len) { kids.push(this.passCaseArm(a,x.arms[i])) }
+      val opt = x.fallback
+      if (opt != null) { kids.push(this.passExpr(a,opt)) }
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.Cases(x.fallback != null),kids)
+    }
+    is Expr.VariantField -> {
+      kids.push(this.passExpr(a,x.e))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.VariantField(x.variant,x.field),kids)
+    }
+    is Expr.UnwrapFail -> {
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.UnwrapFail,kids)
+    }
+  }
+}
+
+partial fun WireRestore.restoreExpr(&mut this,ir: &MpIR,id: U64): U64 {
+  val node = ir.node(id)
+  val ks = node.kids.share()
+  val f = node.form.share()
+  val t = this.ts[node.ty]
+  val p = Pos(node.pos.line,node.pos.col)
+  when (f) {
+    is MpForm.Lit -> {
+      return this.a.addExpr(Expr.Lit(t,f.value))
+    }
+    is MpForm.BoolLit -> {
+      return this.a.addExpr(Expr.BoolLit(t,f.value))
+    }
+    is MpForm.UnitE -> {
+      return this.a.addExpr(Expr.Unit(t))
+    }
+    is MpForm.Var -> {
+      return this.a.addExpr(Expr.Var(t,f.name.utf8,restoreBorrowMode(f.mode)))
+    }
+    is MpForm.Const -> {
+      return this.a.addExpr(Expr.Const(t,f.name.utf8))
+    }
+    is MpForm.Unary -> {
+      val a2 = this.restoreExpr(ir,ks[0])
+      return this.a.addExpr(Expr.Unary(t,restoreUnOp(f.op),a2))
+    }
+    is MpForm.Binary -> {
+      val a3 = this.restoreExpr(ir,ks[0])
+      val a4 = this.restoreExpr(ir,ks[1])
+      return this.a.addExpr(Expr.Binary(t,p,restoreBinOp(f.op),a3,a4))
+    }
+    is MpForm.Cast -> {
+      val a2 = this.restoreExpr(ir,ks[0])
+      return this.a.addExpr(Expr.Cast(t,restoreCastKind(f.kind),a2))
+    }
+    is MpForm.Intrinsic -> {
+      val a2 = this.restoreExprs(ir,ks,0,ks.len)
+      return this.a.addExpr(Expr.Intrinsic(t,restoreIntrinsic(f.op),a2))
+    }
+    is MpForm.Call -> {
+      val a3 = this.restoreCallArgs(ir,node)
+      return this.a.addExpr(Expr.Call(t,p,f.callee.utf8,a3))
+    }
+    is MpForm.Field -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      return this.a.addExpr(Expr.Field(t,a1,f.record.utf8,f.name.utf8,f.index))
+    }
+    is MpForm.Index -> {
+      val a2 = this.restoreExpr(ir,ks[0])
+      val a3 = this.restoreExpr(ir,ks[1])
+      return this.a.addExpr(Expr.Index(t,p,a2,a3,f.checked))
+    }
+    is MpForm.Record -> {
+      val a2 = this.restoreExprs(ir,ks,0,ks.len)
+      return this.a.addExpr(Expr.Record(t,f.name.utf8,a2))
+    }
+    is MpForm.ArrayLit -> {
+      val a1 = this.restoreExprs(ir,ks,0,ks.len)
+      return this.a.addExpr(Expr.ArrayLit(t,a1))
+    }
+    is MpForm.ArrayRepeat -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      return this.a.addExpr(Expr.ArrayRepeat(t,a1,f.count))
+    }
+    is MpForm.Ite -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      val a2 = this.restoreExpr(ir,ks[1])
+      val a3 = this.restoreExpr(ir,ks[2])
+      return this.a.addExpr(Expr.Ite(t,a1,a2,a3))
+    }
+    is MpForm.Block -> {
+      val a1 = this.restoreStmts(ir,ks,0,ks.len-1)
+      val a2 = this.restoreExpr(ir,ks[ks.len-1])
+      return this.a.addExpr(Expr.Block(t,a1,a2))
+    }
+    is MpForm.Unreachable -> {
+      return this.a.addExpr(Expr.Unreachable(t))
+    }
+    is MpForm.Prim -> {
+      val a2 = this.restoreExprs(ir,ks,0,ks.len)
+      val prim = this.prims[f.prim-1].share(); return this.a.addExpr(Expr.Prim(t,prim,a2))
+    }
+    is MpForm.Tuple -> {
+      val a1 = this.restoreExprs(ir,ks,0,ks.len)
+      return this.a.addExpr(Expr.Tuple(t,a1))
+    }
+    is MpForm.OfPlace -> {
+      val a1 = this.restorePlace(ir,ks[0])
+      return this.a.addExpr(Expr.OfPlace(t,a1))
+    }
+    is MpForm.SliceOp -> {
+      val a3 = this.restorePlaces(ir,ks,0,mpSlicePlaces(ir,node))
+      val a4 = this.restoreExprs(ir,ks,mpSlicePlaces(ir,node),ks.len)
+      val op = restoreSliceOp(f.op,this.ts); return this.a.addExpr(Expr.SliceOp(t,p,op,a3,a4,f.checked))
+    }
+    is MpForm.Construct -> {
+      val a2 = this.restoreExprs(ir,ks,0,ks.len)
+      return this.a.addExpr(Expr.Construct(t,f.variant,a2))
+    }
+    is MpForm.Cases -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      val a2 = this.restoreCaseArms(ir,node)
+      val a3 = if (f.hasDefault) Some(this.restoreExpr(ir,ks[ks.len-1])) else null
+      return this.a.addExpr(Expr.Cases(t,a1,a2,a3))
+    }
+    is MpForm.VariantField -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      return this.a.addExpr(Expr.VariantField(t,a1,f.variant,f.field))
+    }
+    is MpForm.UnwrapFail -> {
+      return this.a.addExpr(Expr.UnwrapFail(t,p))
+    }
+    else -> { val bad: U64? = null; return bad!! }
+  }
+}
+partial fun WireRestore.restoreExprs(&mut this,ir: &MpIR,ks: &Buf<U64>,lo: U64,hi: U64): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in lo until hi) { out.push(this.restoreExpr(ir,ks[i])) }
+  out
+}
+
+partial fun WirePass.passStmt(&mut this,a: &CoreArena,id: U64): U64 {
+  val x = a.stmts[id].share()
+  var kids = Buf<U64>()
+  when (x) {
+    is Stmt.Let -> {
+      kids.push(this.passExpr(a,x.init))
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.Let(String(x.name.share()),x.mutable),kids)
+    }
+    is Stmt.Assign -> {
+      kids.push(this.passPlace(a,x.place))
+      kids.push(this.passExpr(a,x.value))
+      return this.ir.add(0,passPos(x.pos),MpForm.Assign,kids)
+    }
+    is Stmt.ForRange -> {
+      kids.push(this.passExpr(a,x.lo))
+      kids.push(this.passExpr(a,x.hi))
+      for (i in 0u64 until x.body.len) { kids.push(this.passStmt(a,x.body[i])) }
+      return this.ir.add(0,passPos(x.pos),MpForm.ForRange(String(x.varName.share()),x.w.bits()),kids)
+    }
+    is Stmt.Ret -> {
+      kids.push(this.passExpr(a,x.value))
+      return this.ir.add(0,passPos(x.pos),MpForm.Ret,kids)
+    }
+    is Stmt.Expr -> {
+      kids.push(this.passExpr(a,x.e))
+      return this.ir.add(0,passPos(x.pos),MpForm.Expr,kids)
+    }
+    is Stmt.LetTuple -> {
+      kids.push(this.passExpr(a,x.init))
+      return this.ir.add(0,passPos(x.pos),MpForm.LetTuple(passTuple(x.names)),kids)
+    }
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until x.srcs.len) { kids.push(this.passChunkBind(a,x.srcs[i])) }
+      for (i in 0u64 until x.body.len) { kids.push(this.passStmt(a,x.body[i])) }
+      return this.ir.add(0,passPos(x.pos),MpForm.ForChunks(passParMode(x.parMode),String(x.idx.share())),kids)
+    }
+    is Stmt.While -> {
+      kids.push(this.passExpr(a,x.cond))
+      val opt = x.measure
+      if (opt != null) { kids.push(this.passExpr(a,opt)) }
+      for (i in 0u64 until x.body.len) { kids.push(this.passStmt(a,x.body[i])) }
+      return this.ir.add(0,passPos(x.pos),MpForm.While(x.measure != null),kids)
+    }
+    is Stmt.Brk -> {
+      return this.ir.add(0,passPos(x.pos),MpForm.Brk,kids)
+    }
+  }
+}
+
+partial fun WireRestore.restoreStmt(&mut this,ir: &MpIR,id: U64): U64 {
+  val node = ir.node(id)
+  val ks = node.kids.share()
+  val f = node.form.share()
+  val t = this.ts[node.ty]
+  val p = Pos(node.pos.line,node.pos.col)
+  when (f) {
+    is MpForm.Let -> {
+      val a4 = this.restoreExpr(ir,ks[0])
+      return this.a.addStmt(Stmt.Let(p,f.name.utf8,t,f.mutable,a4))
+    }
+    is MpForm.Assign -> {
+      val a1 = this.restorePlace(ir,ks[0])
+      val a2 = this.restoreExpr(ir,ks[1])
+      return this.a.addStmt(Stmt.Assign(p,a1,a2))
+    }
+    is MpForm.ForRange -> {
+      val a3 = this.restoreExpr(ir,ks[0])
+      val a4 = this.restoreExpr(ir,ks[1])
+      val a5 = this.restoreStmts(ir,ks,2,ks.len)
+      return this.a.addStmt(Stmt.ForRange(p,f.name.utf8,widthOfBits(f.w)!!,a3,a4,a5))
+    }
+    is MpForm.Ret -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      return this.a.addStmt(Stmt.Ret(p,a1))
+    }
+    is MpForm.Expr -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      return this.a.addStmt(Stmt.Expr(p,a1))
+    }
+    is MpForm.LetTuple -> {
+      val a2 = this.restoreExpr(ir,ks[0])
+      val names = restoreTuple(this.ts,f.names); return this.a.addStmt(Stmt.LetTuple(p,names,a2))
+    }
+    is MpForm.ForChunks -> {
+      val a3 = this.restoreChunkBinds(ir,node)
+      val a4 = this.restoreStmts(ir,ks,mpChunkCount(ir,node),ks.len)
+      return this.a.addStmt(Stmt.ForChunks(p,restoreParMode(f.par),f.idx.utf8,a3,a4))
+    }
+    is MpForm.While -> {
+      val a1 = this.restoreExpr(ir,ks[0])
+      val a2 = if (f.hasMeasure) Some(this.restoreExpr(ir,ks[1])) else null
+      val a3 = this.restoreStmts(ir,ks,if (f.hasMeasure) 2u64 else 1u64,ks.len)
+      return this.a.addStmt(Stmt.While(p,a1,a2,a3))
+    }
+    is MpForm.Brk -> {
+      return this.a.addStmt(Stmt.Brk(p))
+    }
+    else -> { val bad: U64? = null; return bad!! }
+  }
+}
+partial fun WireRestore.restoreStmts(&mut this,ir: &MpIR,ks: &Buf<U64>,lo: U64,hi: U64): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in lo until hi) { out.push(this.restoreStmt(ir,ks[i])) }
+  out
+}
+
+partial fun WirePass.passPlace(&mut this,a: &CoreArena,id: U64): U64 {
+  val x = a.places[id].share()
+  var kids = Buf<U64>()
+  when (x) {
+    is Place.Var -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.PVar(String(x.name.share()),passBorrowMode(x.mode)),kids)
+    }
+    is Place.Const -> {
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.PConst(String(x.name.share())),kids)
+    }
+    is Place.Index -> {
+      kids.push(this.passPlace(a,x.base))
+      kids.push(this.passExpr(a,x.idx))
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.PIndex(x.checked),kids)
+    }
+    is Place.Field -> {
+      kids.push(this.passPlace(a,x.base))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.PField(String(x.record.share()),String(x.name.share()),x.index),kids)
+    }
+    is Place.Sub -> {
+      kids.push(this.passPlace(a,x.base))
+      kids.push(this.passExpr(a,x.off))
+      kids.push(this.passExpr(a,x.n))
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.Sub(x.checked),kids)
+    }
+    is Place.Records -> {
+      kids.push(this.passPlace(a,x.base))
+      kids.push(this.passExpr(a,x.off))
+      kids.push(this.passExpr(a,x.n))
+      return this.ir.add(x.ty+1,passPos(x.pos),MpForm.Records(x.checked),kids)
+    }
+    is Place.VariantField -> {
+      kids.push(this.passPlace(a,x.base))
+      return this.ir.add(x.ty+1,MpPos(0,0),MpForm.PVariantField(x.variant,x.field),kids)
+    }
+  }
+}
+
+partial fun WireRestore.restorePlace(&mut this,ir: &MpIR,id: U64): U64 {
+  val node = ir.node(id)
+  val ks = node.kids.share()
+  val f = node.form.share()
+  val t = this.ts[node.ty]
+  val p = Pos(node.pos.line,node.pos.col)
+  when (f) {
+    is MpForm.PVar -> {
+      return this.a.addPlace(Place.Var(t,f.name.utf8,restoreBorrowMode(f.mode)))
+    }
+    is MpForm.PConst -> {
+      return this.a.addPlace(Place.Const(t,f.name.utf8))
+    }
+    is MpForm.PIndex -> {
+      val a2 = this.restorePlace(ir,ks[0])
+      val a3 = this.restoreExpr(ir,ks[1])
+      return this.a.addPlace(Place.Index(t,p,a2,a3,f.checked))
+    }
+    is MpForm.PField -> {
+      val a1 = this.restorePlace(ir,ks[0])
+      return this.a.addPlace(Place.Field(t,a1,f.record.utf8,f.name.utf8,f.index))
+    }
+    is MpForm.Sub -> {
+      val a2 = this.restorePlace(ir,ks[0])
+      val a3 = this.restoreExpr(ir,ks[1])
+      val a4 = this.restoreExpr(ir,ks[2])
+      return this.a.addPlace(Place.Sub(t,p,a2,a3,a4,f.checked))
+    }
+    is MpForm.Records -> {
+      val a2 = this.restorePlace(ir,ks[0])
+      val a3 = this.restoreExpr(ir,ks[1])
+      val a4 = this.restoreExpr(ir,ks[2])
+      return this.a.addPlace(Place.Records(t,p,a2,a3,a4,f.checked))
+    }
+    is MpForm.PVariantField -> {
+      val a1 = this.restorePlace(ir,ks[0])
+      return this.a.addPlace(Place.VariantField(t,a1,f.variant,f.field))
+    }
+    else -> { val bad: U64? = null; return bad!! }
+  }
+}
+partial fun WireRestore.restorePlaces(&mut this,ir: &MpIR,ks: &Buf<U64>,lo: U64,hi: U64): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in lo until hi) { out.push(this.restorePlace(ir,ks[i])) }
+  out
+}
+

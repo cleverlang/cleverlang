@@ -1,0 +1,314 @@
+package cleverc
+
+// Elab.lean 4563–4797. Runtime interfaces are Core declarations in the output program.
+fun FState.forbidSharedState(&this,p: Pos,what: &Bytes): Result<Bool,Bytes> {
+  if (this.ctx != Ctxt.Func || this.inEnsures || this.inConstFun || this.inComptime) {
+    return Err(p.errorAt(coreCat(what,b" is not allowed in a contract, law, loop invariant or constant (SPEC-v3 §10.12)")))
+  }
+  for (i in 0u64 until this.loops.len) {
+    if (this.loops[i] == LoopKind.Par) { return Err(p.errorAt(coreCat(what,b" is not allowed inside `par for` or `par(..)` (SPEC-v3 §10.12)"))) }
+  }
+  Ok(true)
+}
+fun runtimeParam(n: Bytes,t: U64): Param = Param(Pos(0u64,0u64),n,t,BorrowMode.Own,0u64)
+fun lookupPair(xs: &Buf<NamePair>,n: &Bytes): Bytes? {
+  for (i in 0u64 until xs.len) { if (coreEq(xs[i].first,n)) { return Some(xs[i].second.share()) } }
+  null
+}
+fun ElabContext.recordReceiver(&this,recv: U64): Bytes? {
+  val e = this.sx.exprs[recv].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) {
+      val ty = this.a.types.ts[l.ty].share()
+      if (ty is Ty.Record) { return Some(ty.name.share()) }
+    }
+  }
+  null
+}
+fun ElabContext.stateConstructor(&this,recv: U64): SyntaxDecl? {
+  val e = this.sx.exprs[recv].share()
+  if (e is SyntaxExpr.Call) {
+    val k = this.s.findDecl(e.callee)
+    if (k != null) { if (this.s.decls[k].kind == DeclKind.Data) { return Some(this.s.decls[k].share()) } }
+  }
+  null
+}
+partial fun ElabContext.newHandle(&mut this,p: Pos,rn: Bytes,ext: Bytes,param: Param,value: U64,exp: U64?): Result<U64,Bytes> {
+  val u = this.a.types.intern(tyU64())
+  var ps = Buf<Param>()
+  ps.push(param)
+  this.s.addConcExtern(ext.share(),ps,u)
+  val t = this.a.types.intern(Ty.Record(rn.share()))
+  val ok = this.expect(p,exp,t)?
+  var cs = Buf<CallArg>()
+  cs.push(CallArg.Val(value))
+  val id = this.a.addExpr(Expr.Call(u,p,ext,cs))
+  Ok(this.a.addExpr(Expr.Record(t,rn,coreOne(id))))
+}
+partial fun ElabContext.elabActorStart(&mut this,h: &ResolveHooks,p: Pos,recv: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val dd = this.stateConstructor(recv)
+  if (dd == null) { return Ok(null) }
+  if (!dd.isActor) { return Ok(null) }
+  val a = dd.name.share()
+  if (dd.isLocked) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",a,b"` is a `locked class`: share it with `"),a,b"(..).share()` (SPEC-v3 §10.12)"))) }
+  if (args.len != 0u64) { return Err(p.errorAt(b"`start()` takes no arguments")) }
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(b"an actor is started in a `suspend fun` (SPEC-v3 §10.2)")) }
+  val t = this.a.types.intern(Ty.Record(a.share()))
+  val st = this.elabExpr(h,recv,Some(t))?
+  val d = this.getData(h,p,a)?
+  for (i in 0u64 until d.fields.len) {
+    val f = d.fields[i].share()
+    if (this.heapTyE(h,f.ty)?) {
+      val tag = this.a.types.taskTag(f.ty)
+      if (tag == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: heap values other than `Bytes`, `String` and `Buf`s of scalars in the state of an actor (`",a,b"."),f.name,b"`)"))) }
+    }
+  }
+  val rn = coreCat(b"ActorRef$",a)
+  this.handleData(rn)
+  val prior = lookupPair(this.s.actorRefs,rn)
+  if (prior == null) { this.s.actorRefs.push(NamePair(rn.share(),a.share())) }
+  Ok(Some(this.newHandle(p,rn,coreCat(b"clv$start$",a),runtimeParam(b"state",t),st,exp)?))
+}
+partial fun ElabContext.elabLockedNew(&mut this,h: &ResolveHooks,p: Pos,recv: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val dd = this.stateConstructor(recv)
+  if (dd == null) { return Ok(null) }
+  if (!dd.isLocked) { return Ok(null) }
+  val a = dd.name.share()
+  val allowed = this.s.f.forbidSharedState(p,coreEnclose(b"`",a,b"(..).share()`"))?
+  if (args.len != 0u64) { return Err(p.errorAt(b"`share()` takes no arguments")) }
+  val rn = this.lockedData(h,p,a)?
+  val t = this.a.types.intern(Ty.Record(a.share()))
+  val id = this.elabExpr(h,recv,Some(t))?
+  val st = this.a.exprs[id].share()
+  if (st is Expr.Record) {
+    val tt = this.a.types.intern(Ty.Record(rn.share()))
+    val ok = this.expect(p,exp,tt)?
+    val zero = this.a.u64(0u128)
+    return Ok(Some(this.a.addExpr(Expr.Record(tt,rn,corePrepend(zero,st.fields)))))
+  }
+  Err(p.errorAt(coreEnclose(b"a locked object is made from its state written out: `",a,b"(..).share()`")))
+}
+data SharedPlace(val pl: U64,val ty: U64,val rn: Bytes)
+partial fun ElabContext.sharedPlace(&mut this,h: &ResolveHooks,recv: U64,locked: Bool): SharedPlace? {
+  val saved = this.mark()
+  val r = this.elabPlaceExpr(h,recv)
+  if (r is Ok) {
+    val pl = r.value.pl
+    val t = this.a.places[pl].typeId()
+    val ty = this.a.types.ts[t].share()
+    if (ty is Ty.Record) {
+      val atomic = atomicElem(ty.name)
+      if (if (locked) corePrefix(ty.name,b"Locked$") else atomic != null) { return Some(SharedPlace(pl,t,ty.name.share())) }
+    }
+  }
+  this.rollback(saved)
+  null
+}
+fun memberParams(sg: &FunSig,skip: U64): Buf<Param> {
+  var out = Buf<Param>()
+  for (i in skip until sg.params.len) { out.push(sg.params[i].share()) }
+  out
+}
+partial fun ElabContext.elabLockedCall(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val found = this.sharedPlace(h,recv,true)
+  if (found == null) { return Ok(null) }
+  val q = found
+  val a = corePart(q.rn,7u64,q.rn.len)
+  val valid = this.s.f.forbidSharedState(p,coreEnclose(coreEnclose(coreEnclose(b"calling `",a,b"."),m,b"` on a `Locked<"),a,b">`"))?
+  val md = this.s.lookupFunDecl(coreEnclose(a,b"$",m))
+  if (md == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`locked class ",a,b"` has no member `"),m,b"`"))) }
+  val d = this.getData(h,p,a)?
+  val sg = this.getSig(h,p,md)?
+  val ps = memberParams(sg,d.fields.len)
+  for (i in 0u64 until ps.len) {
+    if (this.holdsShared(ps[i].ty,true,Buf<U64>())) {
+        return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"a member of a locked class takes no locked object or atomic (no lock is taken inside a lock): parameter `",ps[i].name,b"` of `"),a,b"."),m,b"` (SPEC-v3 §10.12)")))
+    }
+  }
+  val rt = this.a.types.ts[sg.ret].share()
+  if (!rt.isScalar() && !rt.isUnit() && !rt.isBuf()) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"not implemented yet: a member result of type ",this.a.types.render(sg.ret),b" (`"),a,b"."),m,b"`; a locked member returns a scalar, `Bytes` or a `Buf` of scalars)")))
+  }
+  if (namedArgs(args)) { return Err(p.errorAt(b"a locked member takes positional arguments")) }
+  if (args.len != ps.len) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"`",a,b"."),m,b"` takes "),coreNat(ps.len),b" arguments, found "),coreNat(args.len)))) }
+  val ext = coreCat(b"clv$locked$",coreEnclose(a,b"$",m))
+  var cs = Buf<CallArg>()
+  cs.push(CallArg.Ref(q.pl))
+  for (i in 0u64 until ps.len) { cs.push(this.elabCallArg(h,ext,ps[i],args[i])?) }
+  if (!this.s.t.funcNames.has(ext)) {
+    val first = Param(Pos(0u64,0u64),b"lk",q.ty,BorrowMode.Ref,0u64)
+    var f = coreFunc(ext.share(),corePrepend(first,ps),sg.ret,null)
+    f.isExtern = true
+    this.s.t.funcs.push(f)
+    this.s.t.funcNames.add(ext.share())
+  }
+  val ok = this.expect(p,exp,sg.ret)?
+  this.s.f.calls = corePrepend(NamePos(md.name.share(),p),this.s.f.calls)
+  Ok(Some(this.a.addExpr(Expr.Call(sg.ret,p,ext,cs))))
+}
+
+partial fun ElabContext.elabActorSend(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val rn = this.recordReceiver(recv)
+  if (rn == null) { return Ok(null) }
+  val a = lookupPair(this.s.actorRefs,rn)
+  if (a == null) { return Ok(null) }
+  val md = this.s.lookupFunDecl(coreEnclose(a,b"$",m))
+  if (md == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`actor class ",a,b"` has no member `"),m,b"`"))) }
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(coreEnclose(b"a message to an actor suspends the sender: only a `suspend fun` can send `",m,b"` (SPEC-v3 §10.2)"))) }
+  val d = this.getData(h,p,a)?
+  val sg = this.getSig(h,p,md)?
+  val ps = memberParams(sg,d.fields.len)
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    if (q.mode != BorrowMode.Own) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"a message moves its arguments: parameter `",q.name,b"` of `"),a,b"."),m,b"` is a borrow, which cannot be sent to an actor (SPEC-v3 §10.2)")))
+    }
+    val tag = this.a.types.taskTag(q.ty)
+    if (!this.a.types.ts[q.ty].isScalar() && tag == null) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"not implemented yet: a message argument of type ",this.a.types.render(q.ty),b" (`"),a,b"."),m,b"`; a message carries "),concCarried(),b")")))
+    }
+  }
+  val ret = this.a.types.taskTag(sg.ret)
+  if (!this.a.types.ts[sg.ret].isScalar() && ret == null) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"not implemented yet: a message result of type ",this.a.types.render(sg.ret),b" (`"),a,b"."),m,b"`; a message carries "),concCarried(),b")")))
+  }
+  if (namedArgs(args)) { return Err(p.errorAt(b"a message takes positional arguments")) }
+  if (args.len != ps.len) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"`",a,b"."),m,b"` takes "),coreNat(ps.len),b" arguments, found "),coreNat(args.len)))) }
+  var cs = Buf<CallArg>()
+  for (i in 0u64 until ps.len) { cs.push(CallArg.Val(this.elabExpr(h,args[i].value,Some(ps[i].ty))?)) }
+  val r = this.elabExpr(h,recv,null)?
+  val ext = coreCat(b"clv$send$",coreEnclose(a,b"$",m))
+  val u = this.a.types.intern(tyU64())
+  this.s.addConcExtern(ext.share(),corePrepend(runtimeParam(b"actor",u),ps),sg.ret)
+  val ok = this.expect(p,exp,sg.ret)?
+  this.s.f.calls = corePrepend(NamePos(md.name.share(),p),this.s.f.calls)
+  val id = this.a.addExpr(Expr.Field(u,r,rn,b"id",0u64))
+  Ok(Some(this.a.addExpr(Expr.Call(sg.ret,p,ext,corePrepend(CallArg.Val(id),cs)))))
+}
+partial fun ElabContext.elabChannelNew(&mut this,h: &ResolveHooks,p: Pos,tas: &Buf<U64>,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  if (tas.len != 1u64) { return Err(p.errorAt(b"`Channel<T>(capacity)` takes one type argument")) }
+  val t = this.resolveTy(h,tas[0])?
+  val tag = this.a.types.taskTag(t)
+  if (tag == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: a channel of ",this.a.types.render(t),b" (a channel carries "),concCarried(),b")"))) }
+  if (this.a.types.ts[t].isUnit()) { return Err(p.errorAt(b"a channel of Unit carries nothing; use a scalar")) }
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(b"a channel is made in a `suspend fun` (SPEC-v3 §10.2)")) }
+  if (args.len != 1u64 || namedArgs(args)) { return Err(p.errorAt(b"`Channel<T>(capacity)` takes the capacity")) }
+  val u = this.a.types.intern(tyU64())
+  val c = this.elabExpr(h,args[0].value,Some(u))?
+  val st = this.s.share()
+  if (st.constNat(this.a,c,h.prims.share()) == Some(0u128)) { return Err(this.sx.exprs[args[0].value].position().errorAt(b"a channel's capacity must be at least 1")) }
+  val rn = coreCat(b"Channel$",tag)
+  this.handleData(rn)
+  if (lookupTy(this.s.chanTys,rn) == null) { this.s.chanTys.push(NamedTy(rn.share(),t)) }
+  this.newHandle(p,rn,b"clv$channel$new",runtimeParam(b"capacity",u),c,exp)
+}
+partial fun ElabContext.elabAtomicNew(&mut this,h: &ResolveHooks,p: Pos,tas: &Buf<U64>,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val allowed = this.s.f.forbidSharedState(p,b"`Atomic<T>(..)`")?
+  if (tas.len != 1u64) { return Err(p.errorAt(b"`Atomic<T>(v)` takes one type argument")) }
+  val id = this.resolveTy(h,tas[0])?
+  val rn = this.atomicData(p,id)?
+  val elem = atomicElem(rn)
+  if (elem == null) { return Err(p.errorAt(b"internal: atomic type")) }
+  val t = this.a.types.intern(elem)
+  if (args.len != 1u64 || namedArgs(args)) { return Err(p.errorAt(b"`Atomic<T>(v)` takes the initial value")) }
+  val v = this.elabExpr(h,args[0].value,Some(t))?
+  val tt = this.a.types.intern(Ty.Record(rn.share()))
+  val ok = this.expect(p,exp,tt)?
+  val tmp = this.s.f.freshTemp()
+  val ct = this.a.types.intern(Ty.Buf(t))
+  val cell = this.a.addPlace(Place.Var(ct,tmp.share(),BorrowMode.Own))
+  val one = this.a.u64(1u128)
+  val zero = this.a.addExpr(Expr.SliceOp(ct,p,SliceOp.BufZeros,Buf<U64>(),coreOne(one),false))
+  val bind = this.a.addStmt(Stmt.Let(p,tmp.share(),ct,true,zero))
+  val swap = this.a.addExpr(Expr.SliceOp(t,p,SliceOp.Atomic(AtomicOp.Swap),coreOne(cell),coreOne(v),false))
+  val init = this.a.addStmt(Stmt.Expr(p,swap))
+  val varRef = this.a.addExpr(Expr.Var(ct,tmp,BorrowMode.Own))
+  val result = this.a.addExpr(Expr.Record(tt,rn,coreOne(varRef)))
+  Ok(this.a.addExpr(Expr.Block(tt,corePair(bind,init),result)))
+}
+fun atomicMethod(m: &Bytes): AtomicOp? {
+  if (coreEq(m,b"load")) { return Some(AtomicOp.Load) }
+  if (coreEq(m,b"store")) { return Some(AtomicOp.Swap) }
+  if (coreEq(m,b"swap")) { return Some(AtomicOp.Swap) }
+  if (coreEq(m,b"fetchAdd")) { return Some(AtomicOp.Add) }
+  if (coreEq(m,b"fetchSub")) { return Some(AtomicOp.Sub) }
+  if (coreEq(m,b"fetchAnd")) { return Some(AtomicOp.And) }
+  if (coreEq(m,b"fetchOr")) { return Some(AtomicOp.Or) }
+  if (coreEq(m,b"compareAndSwap")) { return Some(AtomicOp.Cas) }
+  null
+}
+partial fun ElabContext.elabAtomicOp(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val op = atomicMethod(m)
+  if (op == null) { return Ok(null) }
+  val q = this.sharedPlace(h,recv,false)
+  if (q == null) { return Ok(null) }
+  val elem = atomicElem(q.rn)
+  if (elem == null) { return Ok(null) }
+  val t = this.a.types.intern(elem)
+  val allowed = this.s.f.forbidSharedState(p,coreEnclose(b"`",m,b"` on an `Atomic`"))?
+  val n = if (op == AtomicOp.Load) 0u64 else if (op == AtomicOp.Cas) 2u64 else 1u64
+  if (args.len != n || namedArgs(args)) {
+    val suffix = if (n == 1u64) b"" else b"s"
+    return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",m,b"` on an atomic takes "),coreNat(n),b" positional argument"),suffix)))
+  }
+  var vs = Buf<U64>()
+  for (i in 0u64 until n) { vs.push(this.elabExpr(h,args[i].value,Some(t))?) }
+  val ct = this.a.types.intern(Ty.Buf(t))
+  val cell = this.a.addPlace(Place.Field(ct,q.pl,q.rn.share(),b"cell",0u64))
+  val rt = if (op == AtomicOp.Cas) this.a.types.intern(Ty.Bool) else t
+  val e = this.a.addExpr(Expr.SliceOp(rt,p,SliceOp.Atomic(op),coreOne(cell),vs,false))
+  if (coreEq(m,b"store")) {
+    val u = this.a.types.intern(Ty.Unit)
+    val ok = this.expect(p,exp,u)?
+    val s = this.a.addStmt(Stmt.Expr(p,e))
+    val out = this.a.addExpr(Expr.Unit(u))
+    return Ok(Some(this.a.addExpr(Expr.Block(u,coreOne(s),out))))
+  }
+  val ok = this.expect(p,exp,rt)?
+  Ok(Some(e))
+}
+partial fun ElabContext.elabChannelOp(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val rn = this.recordReceiver(recv)
+  if (rn == null) { return Ok(null) }
+  val t = lookupTy(this.s.chanTys,rn)
+  if (t == null) { return Ok(null) }
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(coreEnclose(b"`",m,b"` on a channel suspends: only a `suspend fun` can call it (SPEC-v3 §10.2)"))) }
+  val tag = this.a.types.taskTag(t)
+  if (tag == null) { return Err(p.errorAt(b"internal: channel tag")) }
+  val r = this.elabExpr(h,recv,null)?
+  val u = this.a.types.intern(tyU64())
+  val id = this.a.addExpr(Expr.Field(u,r,rn,b"id",0u64))
+  var cs = Buf<CallArg>()
+  var ps = Buf<Param>()
+  cs.push(CallArg.Val(id))
+  ps.push(runtimeParam(b"ch",u))
+  val send = coreEq(m,b"send")
+  if (send) {
+    if (args.len != 1u64 || namedArgs(args)) { return Err(p.errorAt(b"`send` takes the value")) }
+    cs.push(CallArg.Val(this.elabExpr(h,args[0].value,Some(t))?))
+    ps.push(runtimeParam(b"v",t))
+  } else if (args.len != 0u64) { return Err(p.errorAt(b"`receive()` takes no arguments")) }
+  val name = coreCat(if (send) b"clv$chsend$" else b"clv$chrecv$",tag)
+  val rt = if (send) this.a.types.intern(Ty.Unit) else t
+  this.s.addConcExtern(name.share(),ps,rt)
+  val ok = this.expect(p,exp,rt)?
+  Ok(Some(this.a.addExpr(Expr.Call(rt,p,name,cs))))
+}
+partial fun ElabContext.elabAwait(&mut this,h: &ResolveHooks,p: Pos,recv: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  val rn = this.recordReceiver(recv)
+  if (rn == null) { return Ok(null) }
+  val t = lookupTy(this.s.taskTys,rn)
+  if (t == null) { return Ok(null) }
+  if (args.len != 0u64) { return Err(p.errorAt(b"`await()` takes no arguments")) }
+  if (!this.s.f.inSuspend) { return Err(p.errorAt(b"`await()` is only available in a `suspend fun` (SPEC-v3 §10.2)")) }
+  val tag = this.a.types.taskTag(t)
+  if (tag == null) { return Err(p.errorAt(b"internal: task tag")) }
+  val ok = this.expect(p,exp,t)?
+  val r = this.elabExpr(h,recv,null)?
+  val u = this.a.types.intern(tyU64())
+  val id = this.a.addExpr(Expr.Field(u,r,rn,b"id",0u64))
+  var cs = Buf<CallArg>()
+  cs.push(CallArg.Val(id))
+  Ok(Some(this.a.addExpr(Expr.Call(t,p,coreCat(b"clv$await$",tag),cs))))
+}

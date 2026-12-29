@@ -1,0 +1,201 @@
+package cleverc
+
+
+partial fun MfCore.retHere(&this,ss: &Buf<U64>): Bool {
+  for (j in 0u64 until ss.len) {
+    val s = this.stmts[ss[j]].share()
+    if (s is MfStmt.Ret) { return true }
+    if (s is MfStmt.ForRange && this.retHere(s.body)) { return true }
+    if (s is MfStmt.ForChunks && this.retHere(s.body)) { return true }
+    if (s is MfStmt.While && this.retHere(s.body)) { return true }
+  }
+  false
+}
+partial fun MfCore.cowRet(&this,id: U64,stmt: Bool): Bool {
+  var es = Buf<U64>()
+  if (stmt) {
+    if (this.retHere(mfOne(id))) { return true }
+    this.walkStmt(id,es)
+  } else { this.walkExpr(id,es) }
+  for (j in 0u64 until es.len) {
+    val e = this.exprs[es[j]].share()
+    if (e is MfExpr.Block && this.retHere(e.stmts)) { return true }
+  }
+  false
+}
+partial fun MfCore.cowWriteChain(&this,id: U64): Buf<Bytes> {
+  val p = this.places[id].share()
+  if (p is MfPlace.Field) { return this.cowWriteChain(p.base) }
+  var b = this.places.len
+  if (p is MfPlace.Index) { b = p.base }
+  if (p is MfPlace.Sub) { b = p.base }
+  if (p is MfPlace.Records) { b = p.base }
+  if (b == this.places.len) { return Buf<Bytes>() }
+  if (this.types[mfPlaceTy(this.places[b])].share() is MfTy.Buf) {
+    val chain = this.cowChainP(b)
+    if (chain.len > 0) { return chain }
+  }
+  this.cowWriteChain(b)
+}
+partial fun MfEnv.cowEst(&this,name: &Bytes,args: &Buf<MfCallArg>): Buf<Buf<Bytes>> {
+  var out = Buf<Buf<Bytes>>()
+  val z = this.funcs.find(name)
+  if (z == 0 || z > this.cowSums.len) { return out }
+  val ps = this.core.program.funcs[z-1].params.share()
+  for (j in 0u64 until mfMin64(ps.len,args.len)) {
+    val a = args[j]
+    if (a is MfCallArg.RefMut) { mfCowSub(this.core.cowChainP(a.p),ps[j].name,this.cowSums[z-1].est,out) }
+  }
+  out
+}
+partial fun MfEnv.cowAdds(&this,s: &MfStmt): Buf<Buf<Bytes>> {
+  var out = Buf<Buf<Bytes>>()
+  if (s is MfStmt.Assign) {
+    val k = this.core.cowWriteChain(s.place)
+    if (k.len != 0) { out.push(k) }
+  }
+  if (s is MfStmt.Expr) {
+    val e = this.core.exprs[s.e].share()
+    if (e is MfExpr.Call) { return this.cowEst(e.callee,e.args) }
+    if (e is MfExpr.SliceOp) {
+      val op = e.op.share()
+      if ((op is MfSliceOp.BufSwap) || (op is MfSliceOp.BufPush) || (op is MfSliceOp.BufPushInt) ||
+          (op is MfSliceOp.Store) || (op is MfSliceOp.Fill) || (op is MfSliceOp.CopyFrom) || (op is MfSliceOp.Vstore)) {
+        for (j in 0u64 until e.places.len) {
+          if (j > 0 && !(op is MfSliceOp.BufSwap)) { break }
+          val p = e.places[j]
+          if (this.core.types[mfPlaceTy(this.core.places[p])].share() is MfTy.Buf) {
+            val k = this.core.cowChainP(p)
+            if (k.len != 0) { out.push(k) }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+partial fun mfCowUnknown(): MfCowSum = MfCowSum(true,Buf<Buf<Bytes>>(),Buf<Buf<Bytes>>())
+partial fun MfEnv.cowSummary(&this,f: &MfFunc): MfCowSum {
+  if (!f.body.present || f.isSuspend || f.isExtern) { return mfCowUnknown() }
+  var k = mfCowEmpty()
+  this.cowE(k,f.body.id)
+  if (k.top) { return mfCowUnknown() }
+  var sum = MfCowSum(false,Buf<Buf<Bytes>>(),Buf<Buf<Bytes>>())
+  var bound = Buf<Bytes>()
+  for (j in 0u64 until k.keys.len) {
+    if (k.keys[j].len == 1) { bound.push(k.keys[j][0].share()) }
+    for (q in 0u64 until f.params.len) {
+      if (!(f.params[q].mode is MfBorrowMode.Own) && feq(k.keys[j][0],f.params[q].name)) { sum.kills.push(k.keys[j].share()); break }
+    }
+  }
+  val body = this.core.exprs[f.body.id].share()
+  if (body is MfExpr.Block) {
+    var est = Buf<Buf<Bytes>>()
+    var cap = Buf<Buf<Bytes>>()
+    var capped = false
+    for (j in 0u64 until body.stmts.len+1) {
+      val stmt = j < body.stmts.len
+      val id = if (stmt) body.stmts[j] else body.result
+      var ks = mfCowEmpty()
+      if (stmt) { this.cowS(ks,this.core.stmts[id]) } else { this.cowE(ks,id) }
+      var next = Buf<Buf<Bytes>>()
+      for (q in 0u64 until est.len) { if (!ks.hits(est[q])) { next.push(est[q].share()) } }
+      est = next
+      if (this.core.cowRet(id,stmt)) {
+        if (!capped) { cap = est.share(); capped = true }
+        else {
+          var common = Buf<Buf<Bytes>>()
+          for (q in 0u64 until cap.len) { if (mfContainsKey(est,cap[q])) { common.push(cap[q].share()) } }
+          cap = common
+        }
+      }
+      if (stmt) {
+        val adds = this.cowAdds(this.core.stmts[id])
+        for (q in 0u64 until adds.len) { if (!ks.hits(adds[q])) { est.push(adds[q].share()) } }
+      }
+    }
+    for (j in 0u64 until est.len) {
+      if ((!capped || mfContainsKey(cap,est[j])) && !mfNamed(bound,est[j][0])) {
+        for (q in 0u64 until f.params.len) {
+          if (f.params[q].mode is MfBorrowMode.RefMut && feq(f.params[q].name,est[j][0])) { sum.est.push(est[j].share()); break }
+        }
+      }
+    }
+  }
+  sum
+}
+partial fun MfEnv.cowVisit(&mut this,j: U64,seen: &mut Buf<U8>) {
+  if (seen[j] != 0) { return }
+  seen[j] = 1
+  val f = this.core.program.funcs[j].share()
+  if (f.body.present) {
+    var es = Buf<U64>()
+    this.core.walkExpr(f.body.id,es)
+    for (q in 0u64 until es.len) {
+      val e = this.core.exprs[es[q]].share()
+      if (e is MfExpr.Call) {
+        val z = this.funcs.find(e.callee)
+        if (z != 0) { this.cowVisit(z-1,seen) }
+      }
+    }
+  }
+  val sum = this.cowSummary(f)
+  this.cowSums[j] = sum
+}
+partial fun MfEnv.cowSummaries(&mut this) {
+  val n = this.core.program.funcs.len
+  this.cowSums = Buf<MfCowSum>()
+  var seen = Buf<U8>.zeros(n)
+  for (j in 0u64 until n) { this.cowSums.push(mfCowUnknown()) }
+  for (j in 0u64 until n) { this.cowVisit(j,seen) }
+}
+data MfPoison(val present: Bool,val kill: MfCowKill)
+partial fun MfLower.cowKnown(&this,key: &Buf<Bytes>): Bool =
+  key.len != 0 && this.cowOn && !this.st.ghost && mfContainsKey(this.st.cowFacts,key)
+partial fun MfLower.cowAdd(&mut this,key: &Buf<Bytes>) {
+  if (key.len == 0 || !this.cowOn || this.st.ghost || this.parUniqueBufs || !this.poison.present || this.poison.kill.hits(key)) { return }
+  if (!mfContainsKey(this.st.cowFacts,key)) {
+    var facts = Buf<Buf<Bytes>>()
+    facts.push(key.share())
+    facts.append(this.st.cowFacts)
+    this.st.cowFacts = facts
+  }
+}
+partial fun MfLower.cowScope(&mut this,kill: MfCowKill) {
+  this.cowKill(kill)
+  if (this.poison.present) { this.poison.kill.union(kill) }
+  else { this.poison = MfPoison(true,kill) }
+}
+partial fun MfLower.cowUnit(&mut this,c: &MfEnv,id: U64): MfPoison {
+  val saved = this.poison.share()
+  if (this.cowOn && !(c.core.exprs[id].share() is MfExpr.Block)) {
+    var k = mfCowEmpty()
+    c.cowE(k,id)
+    this.cowScope(k)
+  }
+  saved
+}
+partial fun MfLower.cowExit(&mut this,c: &MfEnv,ss: &Buf<U64>,old: MfPoison) {
+  this.poison = old
+  if (!this.cowOn) { return }
+  var k = mfCowEmpty()
+  for (j in 0u64 until ss.len) {
+    val s = c.core.stmts[ss[j]].share()
+    if (s is MfStmt.Let) { k.keys.push(mfCowKey(s.name)) }
+    if (s is MfStmt.LetTuple) {
+      for (q in 0u64 until s.names.len) { if (s.names[q].name.present) { k.keys.push(mfCowKey(s.names[q].name.text)) } }
+    }
+  }
+  this.cowKill(k)
+}
+partial fun MfLower.cowLet(&mut this,c: &MfEnv,s: &MfStmt,old: MfPoison) {
+  this.poison = old.share()
+  if (this.cowOn && s is MfStmt.Let && c.core.types[s.ty].share() is MfTy.Buf) {
+    val e = c.core.exprs[s.init].share()
+    if (e is MfExpr.SliceOp && e.places.len == 0 && ((e.op is MfSliceOp.BufNew) || (e.op is MfSliceOp.BufWithCap) || (e.op is MfSliceOp.BufZeros))) {
+      this.poison.present = true
+      this.cowAdd(mfCowKey(s.name))
+      this.poison = old
+    }
+  }
+}

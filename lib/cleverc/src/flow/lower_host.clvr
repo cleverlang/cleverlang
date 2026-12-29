@@ -1,0 +1,181 @@
+package cleverc
+
+
+partial fun MfEnv.checks(&this,id: U64,vc: Bool): Bool {
+  val t = this.core.types[id].share()
+  if (t is MfTy.Bool || t is MfTy.Adt || t is MfTy.Str) { return true }
+  if (t is MfTy.Array) { return this.checks(t.elem,true) }
+  if (t is MfTy.Buf) { return this.checks(t.elem,true) }
+  if (t is MfTy.Slice) { return this.checks(t.elem,true) }
+  if (t is MfTy.Tuple) {
+    for (j in 0u64 until t.elems.len) { if (this.checks(t.elems[j],true)) { return true } }
+  }
+  if (t is MfTy.Record) {
+    if (vc && this.funcs.find(ll2(t.name,b"$$ok")) != 0) { return true }
+    for (j in 0u64 until this.layout[id].fields.len) {
+      if (this.checks(this.layout[id].fields[j].ty,vc)) { return true }
+    }
+  }
+  false
+}
+partial fun MfLower.checkHostElements(&mut this,c: &MfEnv,ty: U64,base: FAddr,len: FOp) {
+  if (!c.checks(ty,true)) { return }
+  val size = c.layout[ty].size
+  val idx = this.fresh(mfBv(64),b"hi",true)
+  this.emit(FI.Mov(idx,lword(0)))
+  val exit = this.label(b"hchk_end")
+  val lp = this.label(b"hchk")
+  val saved = this.begin()
+  val done = this.bin(18,64,lloc(idx),len,b"hdone")
+  this.emit(FI.BrIf(done,exit.share()))
+  val ea = this.indexAddr(base,lloc(idx),if (size == 0) 1u64 else size)
+  this.checkHostValue(c,true,ty,ea)
+  val next = this.bin(0,64,lloc(idx),lword(1),b"hnext")
+  this.emit(FI.Mov(idx,next))
+  this.finishLoop(saved,exit,lp)
+}
+partial fun MfLower.boundaryOk(&mut this,fn: Bytes,args: Buf<FOp>,name: &Bytes) {
+  val ok = this.fresh(mfBv(1),ll2(name,b"ok"),false)
+  this.emit(FI.Direct(mfOne(ok),fn,args))
+  val bad = this.fresh(mfBv(1),ll2(name,b"bad"),false)
+  this.emit(FI.Not(bad,1,lloc(ok)))
+  this.trapIf(lloc(bad),12)
+}
+partial fun MfLower.checkVC(&mut this,c: &MfEnv,f: &MfFunc,a: FAddr) {
+  if (f.params.len != 1) { this.fail(ll2(b"Lower: malformed value-class checker ",f.name)); return }
+  val ty = f.params[0].ty
+  val t = c.core.types[ty].share()
+  var args = Buf<FOp>()
+  if (mfIsHeap(t)) {
+    val h = this.cellHandle(a)
+    if (c.layout[ty].heapBuf) {
+      val tmp = this.alloca(8,8,b"vcsh")
+      this.emit(FI.Store(64,mfAddr(tmp,0),h))
+      this.emit(FI.Direct(Buf<U64>(),mfHShare(mfIdx(c.heapTb.heap,ty)),mfArg(tmp)))
+    } else { this.emit(FI.Direct(Buf<U64>(),b"clv$buf$share",mfArg(h))) }
+    args.push(h)
+  } else if (mfIsAgg(t)) {
+    if (c.heapAgg(ty)) {
+      val tmp = this.allocaTy(c,ty,b"vcarg")
+      this.emit(FI.Memcpy(mfAddr(tmp,0),a,c.layout[ty].size))
+      this.slots(c,mfAddr(tmp,0),ty,2)
+      args.push(tmp)
+    } else { args.push(this.materialize(a)) }
+  } else if (!(t is MfTy.Unit)) { args.push(this.loadTy(t,a)) }
+  this.boundaryOk(f.name.share(),args,b"vc")
+}
+partial fun mfHostFields(t: &MfTy,v: &MfVariantDef): Buf<U64> {
+  var fs = Buf<U64>()
+  for (j in 0u64 until v.fields.len) {
+    var ty = v.fields[j].ty
+    if (j == 0 && t is MfTy.Adt) {
+      if (feq(t.name,b"Option") && feq(v.name,b"Some") && t.args.len == 1) { ty = t.args[0] }
+      if (feq(t.name,b"Result") && t.args.len == 2) {
+        if (feq(v.name,b"Ok")) { ty = t.args[0] }
+        if (feq(v.name,b"Err")) { ty = t.args[1] }
+      }
+    }
+    fs.push(ty)
+  }
+  fs
+}
+partial fun MfLower.checkHostValue(&mut this,c: &MfEnv,vc: Bool,ty: U64,a: FAddr) {
+  if (!c.checks(ty,vc)) { return }
+  val t = c.core.types[ty].share()
+  if (t is MfTy.Bool) {
+    val d = this.fresh(mfBv(8),b"byte",false)
+    this.emit(FI.Load(d,8,a))
+    this.check(17,8,lloc(d),FOp(8,1),b"bad",12)
+  }
+  if (t is MfTy.Str) {
+    if (c.funcs.find(b"strIsUtf8") == 0) {
+      this.fail(b"Lower: `strIsUtf8` missing for String host-boundary validation")
+      return
+    }
+    val h = this.cellHandle(a)
+    val len = this.lenOf(h)
+    val ptr = this.materialize(mfAddr(h,32))
+    this.boundaryOk(b"strIsUtf8",mfArgs(ptr,len),b"utf8")
+  }
+  if (t is MfTy.Record) {
+    val l = c.layout[ty].share()
+    for (j in 0u64 until l.fields.len) { this.checkHostValue(c,vc,l.fields[j].ty,mfOffset(a,l.offsets[j])) }
+    val k = c.funcs.find(ll2(t.name,b"$$ok"))
+    if (vc && k != 0) {
+      val off = if (l.offsets.len == 0) 0u64 else l.offsets[0]
+      this.checkVC(c,c.core.program.funcs[k-1],mfOffset(a,off))
+    }
+  }
+  if (t is MfTy.Array) {
+    val stride = c.layout[t.elem].size
+    for (j in 0u64 until t.len) { this.checkHostValue(c,true,t.elem,mfOffset(a,j*stride)) }
+  }
+  if (t is MfTy.Buf) {
+    val h = this.cellHandle(a)
+    val len = this.lenOf(h)
+    this.checkHostElements(c,t.elem,mfAddr(h,32),len)
+  }
+  if (t is MfTy.Adt) {
+    val l = c.layout[ty].share()
+    val w = l.tagWidth
+    val tag = this.fresh(mfBv(w),b"tag",false)
+    this.emit(FI.Load(tag,w,a))
+    var bad = mfAbsent()
+    for (j in 0u64 until l.variants.len) {
+      val test = this.bin(14,w,lloc(tag),FOp(w,l.variants[j].defn.discr),b"bad")
+      bad = if (bad.w == 255) test else this.bin(6,1,bad,test,b"bad")
+    }
+    val cond = this.need(bad)
+    this.trapIf(cond,12)
+    for (j in 0u64 until l.variants.len) {
+      val v = l.variants[j].share()
+      val ts = mfHostFields(t,v.defn)
+      var check = false
+      for (k in 0u64 until ts.len) { if (c.checks(ts[k],true)) { check = true } }
+      if (check) {
+        val hit = this.bin(13,w,lloc(tag),FOp(w,v.defn.discr),b"is")
+        val saved = this.begin()
+        for (k in 0u64 until ts.len) { this.checkHostValue(c,true,ts[k],mfOffset(a,v.offsets[k])) }
+        this.endGuard(saved,hit)
+      }
+    }
+  }
+}
+partial fun MfLower.hostParams(&mut this,c: &MfEnv,f: &MfFunc,external: Bool) {
+  for (j in 0u64 until f.params.len) {
+    val p = f.params[j].share()
+    val ty = if (f.hostSig.present && j < f.hostSig.params.len) f.hostSig.params[j] else p.ty
+    val t = c.core.types[p.ty].share()
+    val check = if (external) p.mode is MfBorrowMode.RefMut else !(p.mode is MfBorrowMode.Own) || mfIsAgg(t) || mfIsHeap(t)
+    if (check && c.checks(ty,external)) {
+      val text = if (external) ll5(b"`&mut` parameter ",p.name,b" of extern `",f.name,b"`")
+        else ll3(b"parameter ",p.name,b" from the host")
+      val saved = this.atSite(f.pos,text)
+      val k = this.st.vars.names.find(p.name)
+      if (k != 0) {
+        val b = this.st.vars.values[k-1]
+        if (b is MfBinding.Mem) { this.checkHostValue(c,external,ty,mfAddr(b.ptr,0)) }
+        if (b is MfBinding.Slice) {
+          val ht = c.core.types[ty].share()
+          if (ht is MfTy.Slice) { this.checkHostElements(c,ht.elem,mfAddr(b.ptr,0),b.len) }
+          else if (!external) { this.fail(b"Lower: non-slice host parameter") }
+        }
+      } else if (!external) { this.fail(ll5(b"Lower: parameter ",p.name,b" of ",f.name,b" is not in memory")) }
+      this.st.here = saved
+    }
+  }
+}
+partial fun MfLower.hostResult(&mut this,c: &MfEnv,f: &MfFunc,g: &FFunc,ret: &Buf<FOp>) {
+  val ty = if (f.hostSig.present) f.hostSig.ret else f.ret
+  if (c.checks(ty,true)) {
+    val saved = this.atSite(f.pos,ll3(b"result of extern `",f.name,b"`"))
+    if (g.sret) { this.checkHostValue(c,true,ty,mfAddr(lloc(g.params[0]),0)) }
+    else if (mfIsHeap(c.core.types[f.ret]) && ret.len == 1) {
+      val tmp = this.alloca(8,8,b"extret")
+      this.emit(FI.Store(64,mfAddr(tmp,0),ret[0]))
+      this.checkHostValue(c,true,ty,mfAddr(tmp,0))
+    }
+    this.st.here = saved
+  }
+  this.hostParams(c,f,true)
+}

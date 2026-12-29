@@ -17,7 +17,7 @@ def argSubst (sig : Signature) : Subst := fun reg =>
   | some width => .param width i
   | none => .var (.incoming reg)
 
-private def isDataReg (r : Reg) : Bool := r < 16 && r != 4 && r != 5
+def isDataReg (r : Reg) : Bool := r < 16 && r != 4 && r != 5
 
 /-- RSP and the live frame pointer are modeled as signed offsets from the incoming RSP.
 A frame slot is an aligned private eight-byte cell strictly below the return address. -/
@@ -63,17 +63,17 @@ def Frame.addressSlot (frame : Frame) (addr : Address) : Option Reg := do
       | _ => none
     frame.slot (base + addr.displacement)
 
-private def dataExpr : Operand → Option (Expr Reg)
+def dataExpr : Operand → Option (Expr Reg)
   | .reg r => if isDataReg r then some (.var r) else none
   | .imm x => some (.lit x)
   | .mem _ => none
 
-private def castWidth (sz : Size) (e : Expr Reg) : Expr Reg :=
+def castWidth (sz : Size) (e : Expr Reg) : Expr Reg :=
   if sz.width == 64 then e else .cast .unsigned 64 32 e
 
-private abbrev Assignment := Reg × Expr Reg
+abbrev Assignment := Reg × Expr Reg
 
-private def addressExpr (addr : Address) (sz : Size) : Option (Expr Reg) := do
+def addressExpr (addr : Address) (sz : Size) : Option (Expr Reg) := do
   let base ← addr.base.mapM (fun r => dataExpr (.reg r))
   let idx ← addr.index.mapM (fun (r, scale) => do
     let operand ← dataExpr (.reg r)
@@ -93,12 +93,12 @@ private def addressExpr (addr : Address) (sz : Size) : Option (Expr Reg) := do
       if base.isSome && idx.isSome then pure expr else pure (castWidth sz expr)
     else pure (.bin .add sz.width expr disp)
 
-private def aluOps (op : Bin) : Bool :=
+def aluOps (op : Bin) : Bool :=
   match op with
   | .add | .sub | .bxor | .band | .bor | .shl | .lshr | .rotl | .rotr => true
   | _ => false
 
-private def masksCount (op : Bin) : Bool :=
+def masksCount (op : Bin) : Bool :=
   match op with
   | .shl | .lshr | .rotl | .rotr => true
   | _ => false
@@ -151,7 +151,7 @@ def Instr.step (frame : Frame) : Instr → Option (Frame × List Assignment)
     else pure (frame, [(dst, ← addressExpr addr sz)])
   | _ => none
 
-private def Program.codeFrom (regs : List Reg) (frame : Frame) : Program → Option Code
+def Program.codeFrom (regs : List Reg) (frame : Frame) : Program → Option Code
   | [.ret] =>
     if frame.sp == 0 then some (.exit (.ret (regs.map Expr.var))) else none
   | [] => none

@@ -1,0 +1,165 @@
+package cleverc
+
+
+data MfLine(val label: Bytes,val saved: MfSaved)
+partial fun MfLower.openLine(&mut this,c: &MfEnv,id: MfOption,dflt: MfPosCore): MfLine {
+  var pos = dflt
+  if (c.opts.debugLines && id.present) {
+    if (c.core.exprs[id.id].share() is MfExpr.Block) { pos = MfPosCore(0,0) }
+    else {
+      var es = Buf<U64>()
+      c.core.walkExpr(id.id,es)
+      for (j in 0u64 until es.len) {
+        val e = c.core.exprs[es[j]].share()
+        var p = MfPosCore(0,0)
+        if (e is MfExpr.Binary) { p = e.pos }
+        if (e is MfExpr.Call) { p = e.pos }
+        if (e is MfExpr.Index) { p = e.pos }
+        if (e is MfExpr.SliceOp) { p = e.pos }
+        if (e is MfExpr.UnwrapFail) { p = e.pos }
+        if (p.line != 0 || p.col != 0) { pos = p; break }
+      }
+    }
+  }
+  if (!c.opts.debugLines || (pos.line == 0 && pos.col == 0)) {
+    return MfLine(Bytes(),MfSaved(Buf<FI>(),Buf<Buf<Bytes>>()))
+  }
+  val label = this.label(ll3(b"line$",lnum(pos.line),b"$"))
+  MfLine(label,this.begin())
+}
+partial fun MfLower.closeLine(&mut this,line: MfLine) {
+  if (line.label.len != 0) {
+    val id = this.collect(line.saved.share(),true)
+    this.emit(FI.Block(line.label.share(),id))
+  }
+}
+partial fun mfCallsOrLoops(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if ((i is FI.Direct) || (i is FI.Extern) || (i is FI.Loop)) { return true }
+    if (i is FI.Block && mfCallsOrLoops(bs,i.body)) { return true }
+    if (i is FI.Ite && (mfCallsOrLoops(bs,i.yes) || mfCallsOrLoops(bs,i.no))) { return true }
+  }
+  false
+}
+partial fun MfLower.assumeGhost(&mut this,c: &MfEnv,prefix: &Bytes,id: U64,note: Bytes): Bool {
+  if (c.core.probe(id,1)) { return false }
+  val label = this.label(prefix)
+  val old = this.st.ghost
+  val saved = this.begin()
+  this.st.ghost = true
+  val v = this.scalar(c,id)
+  this.st.ghost = old
+  if (v.w != 255) { this.emit(FI.Assume(v,note)) }
+  val code = this.collect(saved,false)
+  if (mfCallsOrLoops(this.bodies,code)) { return false }
+  this.emit(FI.Block(label,code))
+  true
+}
+partial fun MfLower.assumeInvariant(&mut this,c: &MfEnv,pos: MfPosCore) {
+  if (!c.opts.assumes || c.opts.proven.len == 0) { return }
+  val z = c.funcs.find(this.source)
+  if (z == 0) { return }
+  val f = c.core.program.funcs[z-1].share()
+  for (j in 0u64 until f.loopInvs.len) {
+    val li = f.loopInvs[j].share()
+    if (li.pos.line == pos.line && li.pos.col == pos.col) {
+      for (q in 0u64 until c.opts.proven.len) {
+        val p = c.opts.proven[q].share()
+        if (p.index == j && feq(p.name,f.name) && lprefix(p.key,b"invariant ")) {
+          val origin = ll4(b"invariant ",f.name,b".invariant.",lnum(j))
+          var cs = Buf<U64>()
+          c.core.conjuncts(li.claim,cs)
+          for (u in 0u64 until cs.len) {
+            if (!c.core.probe(cs[u],0) && this.assumeGhost(c,b"ghost$inv",cs[u],ll4(b"ghost ",origin,b": ",c.core.exprText(3,cs[u])))) {
+              this.st.assumed.push(origin.share())
+            }
+          }
+          return
+        }
+      }
+    }
+  }
+}
+partial fun MfLower.probeMeasure(&mut this,c: &MfEnv,cond: U64,ms: &Buf<U64>,cur: &Buf<FOp>,ws: &Buf<U64>) {
+  if (!c.opts.assumes || !c.core.probeable(cond)) { return }
+  for (j in 0u64 until ms.len) { if (!c.core.probeable(ms[j])) { return } }
+  val lab = this.label(b"ghost$measure")
+  val saved = this.begin()
+  this.st.ghost = true
+  val cv = this.value(c,cond)
+  val stop = this.fresh(mfBv(1),b"stop",false)
+  this.emit(FI.Not(stop,1,cv))
+  this.emit(FI.BrIf(lloc(stop),lab.share()))
+  var next = Buf<FOp>()
+  for (j in 0u64 until ms.len) { next.push(this.value(c,ms[j])) }
+  this.st.ghost = false
+  val dec = this.lexLess(next,cur,ws)
+  this.emit(FI.Assume(dec,b"measure probe"))
+  val code = this.collect(saved,false)
+  this.emit(FI.Block(lab,code))
+}
+partial fun MfLower.ghostRequires(&mut this,c: &MfEnv,f: &MfFunc,pfx: &Bytes) {
+  for (j in 0u64 until f.requires.len) {
+    val r = f.requires[j].share()
+    var cs = Buf<U64>()
+    c.core.conjuncts(r.clause,cs)
+    for (u in 0u64 until cs.len) { this.assumeGhost(c,b"ghost$",cs[u],ll2(pfx,r.text)) }
+  }
+}
+partial fun MfLower.assumeEntry(&mut this,c: &MfEnv,f: &MfFunc) {
+  var vars = mfFields()
+  var lens = mfFields()
+  for (j in 0u64 until f.params.len) {
+    val name = f.params[j].name.share()
+    val z = this.st.vars.names.find(name)
+    if (z > 0) {
+      val v = this.st.vars.values[z-1].share()
+      if (v is MfBinding.Val) { vars.put(name,v.op) }
+      if (v is MfBinding.Slice) { lens.put(name,v.len) }
+    }
+  }
+  for (j in 0u64 until f.requires.len) {
+    val r = f.requires[j].share()
+    this.assumeConjunct(c,vars,lens,r.clause,ll2(b"requires ",r.text),false)
+  }
+  this.stableBounds(c,f.body.id,false)
+  for (j in 0u64 until f.params.len) {
+    val q = f.params[j].share()
+    val ty = c.core.types[q.ty].share()
+    if (ty is MfTy.Record && !(q.mode is MfBorrowMode.RefMut)) {
+      val z = c.funcs.find(ll2(ty.name,b"$new"))
+      val d = this.st.vars.names.find(q.name)
+      if (z > 0 && d > 0) {
+        val nf = c.core.program.funcs[z-1].share()
+        val slot = this.st.vars.values[d-1].share()
+        if (nf.params.len == 1 && nf.requires.len != 0 && slot is MfBinding.Mem) {
+          val fp = nf.params[0].share()
+          val ft = c.core.types[fp.ty].share()
+          val at = mfAddr(slot.ptr,c.layout[q.ty].offsets[0])
+          // an aggregate or a heap value is not loaded: the `requires` reads it in place
+          val inPlace = mfIsAgg(ft) || mfIsHeap(ft)
+          val v = if (inPlace) mfAbsent() else this.loadTy(ft,at)
+          if (inPlace || v.w != 255) {
+            val old = this.st.vars.share()
+            val fields = this.st.vcFields.share()
+            if (inPlace) {
+              val p = this.materialize(at)
+              this.bindVar(fp.name,MfBinding.Mem(p))
+            } else { this.bindVar(fp.name,MfBinding.Val(v)) }
+            // the clause names the constructor's parameter: what is known of the length of a
+            // `Buf` of `f` with that name does not apply
+            val lengths = this.stableLens.share()
+            this.stableLens = mfFields()
+            this.ghostRequires(c,nf,ll3(b"ghost invariant ",ty.name,b": "))
+            this.stableLens = lengths
+            this.st.vars = old
+            this.st.vcFields = fields
+            if (!inPlace) { this.st.vcFields.put(q.name,v) }
+          }
+        }
+      }
+    }
+  }
+  this.ghostRequires(c,f,b"ghost requires ")
+}

@@ -60,6 +60,8 @@ structure Opts where
   that is removed once `$CC` has run. `-g` keeps them too: its debug information names the C
   file. -/
   keepC : Bool := false
+  /-- `--natir`, `--nat`, `--backend natir`: through NatIR and `lib/nat` (`Cli.NatIR`): `clever c`
+  and `clever wasm`. -/
   natir : Bool := false
   keepNatir : Bool := false
   /-- `--link F` (with `--exe`): more C sources or objects for `$CC`, such as the host of a
@@ -158,6 +160,7 @@ where
     | "--exe" :: rest, pos, o => go rest pos { o with exe := true }
     | "--backend" :: "natir" :: rest, pos, o
     | "--backend=natir" :: rest, pos, o
+    | "--nat" :: rest, pos, o
     | "--natir" :: rest, pos, o => go rest pos { o with natir := true }
     | "--keep-natir" :: rest, pos, o => go rest pos { o with keepNatir := true }
     | "--keep-c" :: rest, pos, o => go rest pos { o with keepC := true }

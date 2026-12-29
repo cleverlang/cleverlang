@@ -1,0 +1,261 @@
+package cleverc
+
+
+partial fun MfCore.pureEs(&this,es: &Buf<U64>,start: U64): Bool {
+  for (j in start until es.len) { if (!this.pureE(es[j])) { return false } }
+  true
+}
+partial fun MfCore.placePure(&this,id: U64): Bool {
+  val p = this.places[id].share()
+  if (p is MfPlace.Index) { return this.placePure(p.base) && this.pureE(p.idx) }
+  if (p is MfPlace.Field) { return this.placePure(p.base) }
+  if (p is MfPlace.VariantField) { return this.placePure(p.base) }
+  if (p is MfPlace.Sub) { return this.placePure(p.base) && this.pureE(p.off) && this.pureE(p.n) }
+  if (p is MfPlace.Records) { return this.placePure(p.base) && this.pureE(p.off) && this.pureE(p.n) }
+  true
+}
+partial fun mfSliceEffect(op: &MfSliceOp): Bool =
+  op is MfSliceOp.Store || op is MfSliceOp.CopyFrom || op is MfSliceOp.Fill || op is MfSliceOp.Vstore ||
+  op is MfSliceOp.BufPush || op is MfSliceOp.BufPushInt || op is MfSliceOp.BufAppend ||
+  op is MfSliceOp.BufResize || op is MfSliceOp.BufResizeUninit || op is MfSliceOp.BufTruncate ||
+  op is MfSliceOp.BufSwap || op is MfSliceOp.RawAlloc || op is MfSliceOp.RawFree ||
+  op is MfSliceOp.RawStore || op is MfSliceOp.Atomic
+partial fun MfCore.pureE(&this,id: U64): Bool {
+  val e = this.exprs[id].share()
+  if (e is MfExpr.Call || e is MfExpr.Block || e is MfExpr.Cases) { return false }
+  if (e is MfExpr.Unary) { return this.pureE(e.arg) }
+  if (e is MfExpr.Cast) { return this.pureE(e.arg) }
+  if (e is MfExpr.Field) { return this.pureE(e.recv) }
+  if (e is MfExpr.Binary) { return this.pureE(e.lhs) && this.pureE(e.rhs) }
+  if (e is MfExpr.Intrinsic) { return this.pureEs(e.args,0) }
+  if (e is MfExpr.Record) { return this.pureEs(e.fields,0) }
+  if (e is MfExpr.ArrayLit) { return this.pureEs(e.elems,0) }
+  if (e is MfExpr.ArrayRepeat) { return this.pureE(e.elem) }
+  if (e is MfExpr.Index) { return this.pureE(e.arr) && this.pureE(e.idx) }
+  if (e is MfExpr.Ite) { return this.pureE(e.cond) && this.pureE(e.thenE) && this.pureE(e.elseE) }
+  if (e is MfExpr.Prim) { return this.pureEs(e.args,0) }
+  if (e is MfExpr.Tuple) { return this.pureEs(e.elems,0) }
+  if (e is MfExpr.OfPlace) { return this.placePure(e.p) }
+  if (e is MfExpr.SliceOp) {
+    if (mfSliceEffect(e.op)) { return false }
+    for (j in 0u64 until e.places.len) { if (!this.placePure(e.places[j])) { return false } }
+    return this.pureEs(e.args,0)
+  }
+  if (e is MfExpr.Construct) { return this.pureEs(e.args,0) }
+  if (e is MfExpr.VariantField) { return this.pureE(e.e) }
+  true
+}
+partial fun MfLower.atSite(&mut this,pos: MfPosCore,text: Bytes): MfText {
+  val saved = this.st.here.share()
+  if (pos.line != 0 || pos.col != 0) { this.st.here = MfText(pos,text) }
+  saved
+}
+partial fun MfLower.value(&mut this,c: &MfEnv,id: U64): FOp {
+  val o = this.scalar(c,id)
+  this.need(o)
+}
+partial fun MfLower.scalars(&mut this,c: &MfEnv,es: &Buf<U64>): Buf<FOp> {
+  var vs = Buf<FOp>()
+  for (j in 0u64 until es.len) {
+    val v = this.value(c,es[j])
+    vs.push(if (c.core.pureEs(es,j+1)) v else this.stabilize(v))
+  }
+  vs
+}
+partial fun MfLower.binary(&mut this,c: &MfEnv,op: MfBinOp,l: U64,r: U64): FOp {
+  val lv = this.value(c,l)
+  if (op is MfBinOp.And || op is MfBinOp.Or) {
+    val both = op is MfBinOp.And
+    val s = this.fresh(mfBv(1),if (both) b"and" else b"or",true)
+    val saved = this.begin()
+    this.openScope()
+    val rv = this.value(c,r)
+    this.closeScope()
+    this.emit(FI.Mov(s,rv))
+    val rb = this.collect(saved,false)
+    val other = mfBody(this.bodies,mfInst(FI.Mov(s,mfBool(!both))))
+    this.emit(if (both) FI.Ite(lv,rb,other) else FI.Ite(lv,other,rb))
+    return lloc(s)
+  }
+  val x = if (c.core.pureE(r)) lv else this.stabilize(lv)
+  val y = this.value(c,r)
+  this.binScheme(op,c.width(l),x,y)
+}
+partial fun MfLower.primE(&mut this,c: &MfEnv,p: &Bytes,args: &Buf<U64>): Buf<FOp> {
+  val vs = this.scalars(c,args)
+  val sig = mfPrimSig(lprim(p))
+  var ds = Buf<U64>()
+  for (j in 0u64 until sig.results.len) { ds.push(this.fresh(sig.results[j],b"pr",false)) }
+  val result = mfLocals(ds)
+  this.emit(FI.Prim(ds,lcopy(p),vs))
+  result
+}
+partial fun MfLower.iteArm(&mut this,c: &MfEnv,id: U64,slots: &Buf<U64>,tuple: Bool): U64 {
+  val saved = this.begin()
+  this.openScope()
+  if (tuple) {
+    val vs = this.multi(c,id)
+    for (j in 0u64 until slots.len) { if (j < vs.len) { this.emit(FI.Mov(slots[j],vs[j])) } }
+    this.closeScope()
+  } else {
+    val v = this.scalar(c,id)
+    this.closeScope()
+    if (slots.len != 0) { this.emit(FI.Mov(slots[0],v)) }
+  }
+  this.collect(saved,false)
+}
+partial fun MfLower.iteScheme(&mut this,c: &MfEnv,t: U64,cond: U64,th: U64,el: U64,tuple: Bool): Buf<FOp> {
+  val cv = this.value(c,cond)
+  val ts = c.resultVTys(t)
+  var slots = Buf<U64>()
+  for (j in 0u64 until ts.len) { slots.push(this.fresh(ts[j],b"ite",true)) }
+  val yes = this.iteArm(c,th,slots,tuple)
+  val no = this.iteArm(c,el,slots,tuple)
+  this.emit(FI.Ite(cv,yes,no))
+  mfLocals(slots)
+}
+partial fun MfLower.readBinding(&mut this,t: &MfTy,name: &Bytes,own: Bool): FOp {
+  val k = this.st.vars.names.find(name)
+  if (k == 0) { return this.fail(ll2(b"unbound variable ",name)) }
+  val b = this.st.vars.values[k-1]
+  if (b is MfBinding.Val) { return b.op }
+  if (b is MfBinding.Slot) { return lloc(b.id) }
+  if (b is MfBinding.Mem) {
+    val a = mfAddr(b.ptr,0)
+    val v = this.loadTy(t,a)
+    if (mfIsHeap(t) && own) {
+      val empty = this.dataPtr(b"clv$empty")
+      this.emit(FI.Store(64,a,empty))
+    }
+    return v
+  }
+  this.fail(ll3(b"slice ",name,b" used as a value"))
+}
+partial fun mfHead(xs: &Buf<FOp>): FOp = if (xs.len > 0) xs[0] else mfAbsent()
+partial fun MfLower.scalar(&mut this,c: &MfEnv,id: U64): FOp {
+  if (this.error.len != 0) { return mfAbsent() }
+  val e = c.core.exprs[id].share()
+  val t = c.core.types[mfExprTy(e)].share()
+  if (e is MfExpr.Lit) { return FOp(mfScalarW(t),e.value) }
+  if (e is MfExpr.BoolLit) { return mfBool(e.value) }
+  if (e is MfExpr.Unit) { return mfAbsent() }
+  if (e is MfExpr.Var) { return this.readBinding(t,e.name,e.mode is MfBorrowMode.Own) }
+  if (e is MfExpr.Const) { return this.constOperand(c,e.name) }
+  if (e is MfExpr.Unary) {
+    val v = this.value(c,e.arg)
+    return this.unaryScheme(if (e.op is MfUnOp.Not) 1u64 else mfScalarW(t),v)
+  }
+  if (e is MfExpr.Binary) {
+    val saved = this.atSite(e.pos,c.core.exprText(4,id))
+    val r = this.binary(c,e.op,e.lhs,e.rhs)
+    this.st.here = saved
+    return r
+  }
+  if (e is MfExpr.Cast) {
+    val v = this.value(c,e.arg)
+    val a = c.core.types[c.ty(e.arg)].share()
+    if (a is MfTy.Float) { return this.floatCast(v,a.w,mfScalarW(t),t is MfTy.Sint) }
+    return this.castScheme(e.kind,mfScalarW(a),mfScalarW(t),a is MfTy.Sint,t is MfTy.Sint,v)
+  }
+  if (e is MfExpr.Intrinsic) {
+    val vs = this.scalars(c,e.args)
+    return this.intrinsic(e.op,mfScalarW(t),c.width(e.args[0]),vs)
+  }
+  if (e is MfExpr.Call) {
+    val saved = this.atSite(e.pos,c.core.exprText(4,id))
+    val vs = this.callE(c,e.callee,e.args,e.ty)
+    this.st.here = saved
+    return mfHead(vs)
+  }
+  if (e is MfExpr.Ite) {
+    val test = c.core.exprs[e.cond].share()
+    if (test is MfExpr.BoolLit) { return this.scalar(c,if (test.value) e.thenE else e.elseE) }
+    return mfHead(this.iteScheme(c,e.ty,e.cond,e.thenE,e.elseE,false))
+  }
+  if (e is MfExpr.Block) {
+    this.openScope()
+    this.stmts(c,e.stmts)
+    val line = this.openLine(c,MfOption(true,e.result),MfPosCore(0,0))
+    val poison = this.cowUnit(c,e.result)
+    val v = this.scalar(c,e.result)
+    this.closeLine(line)
+    this.cowExit(c,e.stmts,poison)
+    this.closeScope()
+    return v
+  }
+  if (e is MfExpr.Unreachable || e is MfExpr.UnwrapFail) {
+    this.trapNow(if (e is MfExpr.Unreachable) 4u8 else 9u8)
+    return this.dummy(t)
+  }
+  if (e is MfExpr.Prim) {
+    val p = lprim(e.p)
+    if (p.op(b"expect") && e.args.len == 1) {
+      val v = this.value(c,e.args[0])
+      return this.hinted(p.flag(0),v)
+    }
+    val vs = this.primE(c,e.p,e.args)
+    if (t is MfTy.Unit) { return mfAbsent() }
+    if (vs.len != 1) { return this.fail(b"multiple primitive results in scalar position") }
+    return vs[0]
+  }
+  if (e is MfExpr.OfPlace) {
+    val loc = this.placeLoc(c,e.p,false)
+    if (loc is MfLoc.Val) { return loc.op }
+    if (loc is MfLoc.Slot) { return lloc(loc.id) }
+    if (loc is MfLoc.Mem) {
+      val v = this.loadTy(t,loc.a)
+      if (mfIsHeap(t)) { this.emit(FI.Direct(Buf<U64>(),b"clv$buf$share",mfArg(v))) }
+      return v
+    }
+  }
+  if (e is MfExpr.SliceOp) {
+    if (e.op is MfSliceOp.Arena && e.args.len == 1) {
+      this.arena()
+      val result = this.scalar(c,e.args[0])
+      this.closeScope()
+      return result
+    }
+    val saved = this.atSite(e.pos,c.core.exprText(4,id))
+    val result = this.sliceOp(c,e.ty,e.op,e.places,e.args,e.checked)
+    this.st.here = saved
+    return result
+  }
+  this.projection(c,id,e,t)
+}
+partial fun MfLower.multi(&mut this,c: &MfEnv,id: U64): Buf<FOp> {
+  val e = c.core.exprs[id].share()
+  val t = c.core.types[mfExprTy(e)].share()
+  if (t is MfTy.Tuple) {
+    if (e is MfExpr.Tuple) { return this.scalars(c,e.elems) }
+    if (e is MfExpr.Call) { return this.callE(c,e.callee,e.args,e.ty) }
+    if (e is MfExpr.Prim) { return this.primE(c,e.p,e.args) }
+    if (e is MfExpr.Ite) { return this.iteScheme(c,e.ty,e.cond,e.thenE,e.elseE,true) }
+    if (e is MfExpr.Block) {
+      this.openScope()
+      this.stmts(c,e.stmts)
+      val line = this.openLine(c,MfOption(true,e.result),MfPosCore(0,0))
+      val poison = this.cowUnit(c,e.result)
+      val vs = this.multi(c,e.result)
+      this.closeLine(line)
+      this.cowExit(c,e.stmts,poison)
+      this.closeScope()
+      return vs
+    }
+    if (e is MfExpr.SliceOp && e.op is MfSliceOp.Arena) {
+      this.arena()
+      val vs = this.multi(c,e.args[0])
+      this.closeScope()
+      return vs
+    }
+    if (e is MfExpr.Unreachable) {
+      this.trapNow(4)
+      var vs = Buf<FOp>()
+      for (j in 0u64 until t.elems.len) { vs.push(this.dummy(c.core.types[t.elems[j]])) }
+      return vs
+    }
+    this.fail(b"unsupported tuple-typed expression")
+    return Buf<FOp>()
+  }
+  val v = this.scalar(c,id)
+  if (v.w == 255) Buf<FOp>() else mfArg(v)
+}

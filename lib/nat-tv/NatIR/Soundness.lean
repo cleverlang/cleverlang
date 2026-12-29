@@ -14,7 +14,7 @@ def Subst.eval (env : Subst) (input : Inputs) (initial : Regs) : Regs :=
   simp only [Subst.eval, Subst.set, Regs.set]
   split <;> rfl
 
-private theorem eval_substIncoming (value : SymExpr) (env : Subst) (input : Inputs)
+theorem eval_substIncoming (value : SymExpr) (env : Subst) (input : Inputs)
     (initial : Regs) :
     (value.subst (substIncoming env)).eval input (Symbol.eval initial fun _ => 0) =
       value.eval input (Symbol.eval (env.eval input initial) fun _ => 0) := by

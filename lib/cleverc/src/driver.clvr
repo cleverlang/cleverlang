@@ -1,0 +1,120 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.Parsed
+import self.core.*
+import self.core_passes.*
+import self.flow.*
+import self.wire.*
+
+data PhaseTimes(val last: U64,val stats: MfStats,val load: U64 = 0,val preludes: U64 = 0,val parse: U64 = 0,val elab: U64 = 0,val passes: U64 = 0,val lower: U64 = 0,val opt: U64 = 0,val linear: U64 = 0,val sched: U64 = 0,val legal: U64 = 0,val emit: U64 = 0)
+partial fun PhaseTimes.tick(&mut this,c: &mut Clock): U64 {
+  val now = c.now()
+  val dt = now - this.last
+  this.last = now
+  dt
+}
+partial fun printMs(err: &mut Out,label: &String,ns: U64) {
+  val frac = ns % 1000000 + 1000000
+  val digits = "$frac"
+  err.println("[time] $label ${ns/1000000}.${mpPart(digits.utf8,1,7)} ms".utf8)
+}
+partial fun PhaseTimes.show(&this,err: &mut Out) {
+  printMs(err,"load",this.load)
+  printMs(err,"preludes",this.preludes)
+  printMs(err,"parse+resolve",this.parse)
+  printMs(err,"elab",this.elab)
+  printMs(err,"core_passes",this.passes)
+  printMs(err,"lower",this.lower)
+  printMs(err,"flow_opt",this.opt)
+  printMs(err,"flow_linear",this.linear)
+  printMs(err,"sched",this.sched)
+  printMs(err,"legalize",this.legal)
+  printMs(err,"emit",this.emit)
+  err.println("[flow] funcs=${this.stats.total} hits=${this.stats.hits} folded=${this.stats.folded} stored=${this.stats.stored}".utf8)
+}
+// direct: the module goes to lib/nat in this process, which has its own optimizer
+data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false)
+partial fun MirrorOptions.store(&this,c: &mut Clock): PreludeStore {
+  val dir = if (this.cache == "") "${this.root}lib/cleverc/out" else this.cache.share()
+  PreludeStore(dir,".tmp${c.now()}")
+}
+suspend fun mirrorFrontend(fs: &mut Fs,src: &String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<ElabOutput,String> {
+  val input = wireParse(src,opts.jobs)?
+  val dtparse = t.tick(c); t.parse += dtparse
+  val p = wirePreludes(fs,opts.root,src,input,opts.store(c))?
+  val dtpreludes = t.tick(c); t.preludes += dtpreludes
+  mirrorCheck(p,opts,c,t)
+}
+suspend fun mirrorCheck(p: Parsed,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<ElabOutput,String> {
+  val target = mpPlatformOfCross(opts.target) ?: return Err("invalid platform")
+  var parsed = p
+  val hooks = wireSurface(parsed)?
+  var sx = syntaxArena()
+  val ast = wireSource(parsed,sx)?
+  val dtparse = t.tick(c); t.parse += dtparse
+  val raw = elabProgramRaw(sx,ast,false,null,Platform(target.os.utf8,target.arch.utf8),hooks)
+  if (raw is Err) { return Err(String(raw.error.share())) }
+  val x = raw!!
+  val dtelab = t.tick(c); t.elab += dtelab
+  val result = wirePasses(x.arena,x.program,opts.optimize,opts.jobs)
+  val dtpasses = t.tick(c); t.passes += dtpasses
+  result
+}
+suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> {
+  val triple = if (opts.target == "darwin-arm64") b"arm64-apple-macos15.0"
+    else if (opts.target == "linux-arm64") b"aarch64-unknown-linux-gnu" else b"x86_64-unknown-linux-gnu"
+  var env = wireEnv(checked.arena,checked.program)
+  val options = mfOptOptions()
+  env.core.program.concSeed = options.seed
+  var m = mfEmptyModule(Bytes())
+  var notes = mfNotes()
+  var tail = false
+  for (i in 0u64 until checked.program.funcs.len) {
+    val f = checked.program.funcs[i].share()
+    if (f.inlineAlways && f.recGroup.len != 0) { return Err(String(f.pos.errorAt(b"recursive function cannot be inlined at every call"))) }
+    if (f.musttail) {
+      if (f.recGroup.len == 0) { return Err(String(f.pos.errorAt(b"@musttail requires recursion"))) }
+      for (k in 0u64 until f.recGroup.len) {
+        val j = checked.program.findFunc(f.recGroup[k])
+        if (j != null) {
+          val other = checked.program.funcs[j].share()
+          if (!other.musttail) { return Err(String(f.pos.errorAt(b"all functions of a @musttail group must be marked"))) }
+          if (other.preserveNone != f.preserveNone) { return Err(String(f.pos.errorAt(b"@musttail group requires one calling convention"))) }
+        }
+      }
+      tail = true
+    }
+  }
+  if (tail) {
+    val err = mfLowerProgram(env,triple.share(),m)
+    if (err.len != 0) { return Err(String(err)) }
+    val bad = mfTailCheck(m)
+    if (bad.len != 0) { return Err(String(bad[0].why.share())) }
+    m = mfEmptyModule(Bytes())
+  }
+  val semantic = opts.direct && opts.dev
+  env.opts.assumes = opts.optimize
+  env.opts.unroll = opts.optimize && !opts.dev && options.on(b"expand") && !semantic
+  val err = mfLowerProgramWith(env,triple,m,notes)
+  if (err.len != 0) { return Err(String(err)) }
+  val gpu = wireGpu(env,m,notes)
+  if (gpu.len != 0) { return Err(String(gpu)) }
+  if (opts.direct && !opts.requireNoAbort) { m = natEntryUnit(m) }
+  val dtlower = t.tick(c); t.lower += dtlower
+  if (opts.optimize) {
+    var linear = 0u64; var sched = 0u64; var stats = MfStats(0,0,0,0)
+    val msg = if (semantic) natFlowOptimize(fs,m,opts.cache,opts.jobs,c,linear,stats)
+      else mfCachedOptimize(fs,m,options,opts.dev,opts.cache,opts.jobs,c,linear,sched,stats)
+    t.linear = linear; t.sched = sched; t.stats = stats
+    if (msg.len != 0) { return Err(String(msg)) }
+    val dtopt = t.tick(c); t.opt += dtopt-t.sched
+  }
+  val legal = mfLegalizeC(m)
+  if (legal.len != 0) { return Err(String(legal)) }
+  mfTailRec(m,true)
+  val report = mfReport(env.core.program,m,true)
+  if (opts.requireNoAbort && !report.ok) { return Err(String(coreJoin(report.lines,b"\n"))) }
+  val dtlegal = t.tick(c); t.legal += dtlegal
+  Ok(m)
+}

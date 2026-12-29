@@ -1,0 +1,153 @@
+// Every Fs member that rt/flow_fs.clvr defines, run in a directory laid out by
+// exe_programs.py. The expected output is what the reference compiler's program prints.
+fun show(out: &mut Out, what: &String, r: U64) {
+  if (r > 18446744073709551600u64) { out.println("$what fail ${18446744073709551615u64 - r}") }
+  else { out.println("$what $r") }
+}
+fun open(out: &mut Out, fs: &mut Fs, path: &Bytes, mode: U64): U64 {
+  val h = fs.open(path, mode)
+  out.println("open $mode of ${path.len} bytes ${h != 0}")
+  h
+}
+fun text(out: &mut Out, fs: &mut Fs, path: &Bytes) {
+  val h = fs.open(path, 0)
+  if (h == 0) { out.println("cannot read"); return }
+  var b = Bytes.zeros(64)
+  val n = fs.read(h, b)
+  out.print("$n:")
+  if (n <= 64) { out.println(b.sub(0, n)) }
+  show(out, "close", fs.close(h))
+}
+fun list(out: &mut Out, fs: &mut Fs, path: &Bytes) {
+  val names = fs.readDir(path)
+  if (names == null) { out.println("no directory"); return }
+  out.print("${names.len} entries:")
+  for (i in 0u64 until names.len) {
+    out.print(" ")
+    out.print(names[i])
+  }
+  out.println("")
+}
+fun info(out: &mut Out, fs: &mut Fs, path: &Bytes) {
+  val s = fs.stat(path)
+  show(out, "size", fs.size(path))
+  show(out, "code", fs.fileSizeCode(path))
+  out.println("dir ${fs.isDir(path)} time ${fs.mtime(path) != 18446744073709551615u64}")
+  if (s == null) { out.println("no entry"); return }
+  out.println("kind ${s.kind} mode ${s.mode} same ${s.mtime == fs.mtime(path)}")
+  if (s.kind != 2) { out.println("length ${s.size}") }
+}
+fun main(io: Io) {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  // paths that do not stay below the view, or go through a symbolic link
+  val paths =
+    [b"a.txt", b"", b"/a.txt", b"/etc/hosts", b"..", b"../secret", b"sub/../a.txt", b"./a.txt", b"sub//b.txt",
+      b"sub/", b"sub", b".", b"missing", b"missing/a", b"a.txt/x", b"link.txt", b"linkdir/b.txt", b"dangling", b"up.txt",
+      b"a\x00.txt", b"loop", b"sub/b.txt"]
+  for (i in 0u64 until paths.len) {
+    out.println("-- $i")
+    for (mode in 0u64 until 5) {
+      if (mode != 1 && mode != 2 || i > 0 && i < 12) {
+        val h = open(out, fs, paths[i], mode)
+        if (h != 0) { show(out, "close", fs.close(h)) }
+      }
+    }
+    info(out, fs, paths[i])
+    list(out, fs, paths[i])
+    val to = fs.readLink(paths[i])
+    if (to == null) { out.println("no link") } else { out.print("-> "); out.println(to) }
+  }
+  out.println("-- files")
+  val w = open(out, fs, b"new.txt", 1)
+  show(out, "write", fs.write(w, b"hello, world"))
+  show(out, "writeAt", fs.writeAt(w, 7, b"W"))
+  var few = Bytes.zeros(4)
+  show(out, "read a writer", fs.read(w, few))
+  show(out, "sync", fs.sync(w))
+  show(out, "close", fs.close(w))
+  show(out, "close again", fs.close(w))
+  show(out, "write closed", fs.write(w, b"x"))
+  text(out, fs, b"new.txt")
+  val a = open(out, fs, b"new.txt", 2)
+  show(out, "append", fs.write(a, b"!!"))
+  show(out, "append at", fs.writeAt(a, 0, b"x"))
+  show(out, "append seek", fs.seek(a, 0))
+  show(out, "close", fs.close(a))
+  val r = open(out, fs, b"new.txt", 3)
+  show(out, "seek", fs.seek(r, 7))
+  var b = Bytes.zeros(5)
+  show(out, "read", fs.read(r, b))
+  out.println(b)
+  show(out, "readAt", fs.readAt(r, 1, b))
+  out.println(b)
+  show(out, "past", fs.readAt(r, 100, b))
+  show(out, "huge", fs.readAt(r, 1u64 << 63, b))
+  show(out, "truncate", fs.truncate(r, 5))
+  show(out, "grow", fs.truncate(r, 9))
+  show(out, "close", fs.close(r))
+  show(out, "size", fs.size(b"new.txt"))
+  val c = fs.create(b"made", 384)
+  out.println("create ${c != 0}")
+  show(out, "create again", fs.create(b"made", 384))
+  show(out, "create over a link", fs.create(b"dangling", 384))
+  show(out, "create set-ID", fs.create(b"bad", 512))
+  show(out, "write", fs.write(c, b"12345"))
+  show(out, "seek", fs.seek(c, 1))
+  show(out, "read", fs.read(c, b))
+  show(out, "close", fs.close(c))
+  info(out, fs, b"made")
+  out.println("-- directories")
+  show(out, "mkdir", fs.mkdir(b"d"))
+  show(out, "mkdir again", fs.mkdir(b"d"))
+  show(out, "mkdir deep", fs.mkdir(b"x/y/z"))
+  show(out, "mkdir up", fs.mkdir(b"../evil"))
+  show(out, "mkdir through link", fs.mkdir(b"linkdir/evil"))
+  for (i in 0u64 until 300) {
+    val h = fs.open("d/n${i * 7919 % 1000}".utf8, 1)
+    if (h == 0 || fs.close(h) != 0) { out.println("cannot make $i") }
+  }
+  list(out, fs, b"d")
+  show(out, "rename", fs.rename(b"d/n0", b"d/a longer name"))
+  show(out, "remove", fs.remove(b"d/n7"))
+  list(out, fs, b"d")
+  show(out, "remove full", fs.remove(b"d"))
+  show(out, "rename dir", fs.rename(b"d", b"e"))
+  show(out, "rename over", fs.rename(b"made", b"new.txt"))
+  text(out, fs, b"new.txt")
+  show(out, "rename up", fs.rename(b"new.txt", b"../new.txt"))
+  show(out, "rename through link", fs.rename(b"new.txt", b"linkdir/new.txt"))
+  show(out, "rename missing", fs.rename(b"missing", b"m2"))
+  show(out, "remove link", fs.remove(b"link.txt"))
+  show(out, "remove dangling", fs.remove(b"dangling"))
+  show(out, "remove missing", fs.remove(b"missing"))
+  show(out, "remove .", fs.remove(b"."))
+  show(out, "mkdir empty", fs.mkdir(b"empty"))
+  show(out, "remove empty", fs.remove(b"empty"))
+  out.println("-- views")
+  show(out, "under", fs.withUnder(b"sub") { v -> v.size(b"b.txt") })
+  show(out, "under up", fs.withUnder(b"sub") { v -> v.size(b"../a.txt") })
+  show(out, "under link", fs.withUnder(b"linkdir") { v -> v.size(b"b.txt") })
+  show(out, "under file", fs.withUnder(b"a.txt") { v -> v.size(b"b.txt") })
+  show(out, "under write", fs.withUnder(b"sub") { v -> v.mkdir(b"made") })
+  show(out, "made", fs.isDir(b"sub/made"))
+  var many = 0u64
+  for (i in 0u64 until 5000) { if (fs.withUnder(b"sub") { v -> v.size(b"b.txt") } == 5) { many = many + 1 } }
+  show(out, "under many times", many)
+  val mine = fs.open(b"a.txt", 0)
+  show(out, "foreign handle", fs.withUnder(b"sub") { v -> v.close(mine) })
+  show(out, "own handle", fs.close(mine))
+  show(out, "error", fs.takeError())
+  list(out, fs, b".")
+  var ro = fs.readOnly()
+  out.println("-- read only")
+  text(out, ro, b"a.txt")
+  open(out, ro, b"a.txt", 1)
+  open(out, ro, b"a.txt", 3)
+  show(out, "create", ro.create(b"r", 384))
+  show(out, "mkdir", ro.mkdir(b"r"))
+  show(out, "remove", ro.remove(b"a.txt"))
+  show(out, "rename", ro.rename(b"a.txt", b"r"))
+  var sub = ro.under(b"sub")
+  list(out, sub, b".")
+  show(out, "release", sub.release())
+}

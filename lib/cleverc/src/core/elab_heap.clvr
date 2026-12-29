@@ -1,0 +1,271 @@
+package cleverc
+
+// Elab.lean 2646–2793. Definitions are forced only on the paths used by Elab.
+partial fun ElabContext.heapFields(&mut this,h: &ResolveHooks,fs: &Buf<FieldDef>,boxes: Bool): Result<Bool,Bytes> {
+  for (i in 0u64 until fs.len) {
+    if (boxes && fs[i].boxed) { return Ok(true) }
+    if (this.heapTyE(h,fs[i].ty)?) { return Ok(true) }
+  }
+  Ok(false)
+}
+partial fun ElabContext.heapRecE(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Record) {
+    // A locked object moves whatever its state holds: a copy would be a second object.
+    if (corePrefix(t.name,b"Locked$")) { return Ok(true) }
+    if (coreContains(this.s.dataBusy,t.name)) { return Ok(false) }
+    if (this.isDecl(t.name,DeclKind.Data)) {
+      val d = this.getData(h,Pos(0u64,0u64),t.name)?
+      return this.heapFields(h,d.fields,false)
+    }
+    if (corePrefix(t.name,b"Atomic$")) {
+      val i = this.s.recordAt(t.name)
+      if (i != null) {
+        val fs = this.s.datas[i].fields.share()
+        return this.heapFields(h,fs,false)
+      }
+    }
+  }
+  if (t is Ty.Adt) {
+    if (t.args.len != 0u64) {
+      val env = this.s.datas.share()
+      val d = this.a.types.genericRecord(env,id)
+      if (d != null) { return this.heapFields(h,d.fields,false) }
+    }
+  }
+  if (t is Ty.Array) { if (t.len != 0u64) { return this.heapTyE(h,t.elem) } }
+  Ok(false)
+}
+partial fun CoreArena.viaIndex(&this,id: U64): Bool {
+  val p = this.places[id].share()
+  when (p) {
+    is Place.Index -> this.types.ts[this.places[p.base].typeId()].share() is Ty.Array
+    is Place.Field -> this.viaIndex(p.base)
+    is Place.VariantField -> this.viaIndex(p.base)
+    else -> false
+  }
+}
+fun CoreArena.bufShare(&mut this,p: Pos,pl: U64): U64 {
+  val t = this.places[pl].typeId()
+  this.addExpr(Expr.SliceOp(t,p,SliceOp.BufShare,coreOne(pl),Buf<U64>(),false))
+}
+partial fun ElabContext.shareOwned(&mut this,h: &ResolveHooks,p: Pos,pl: U64,inHeap: Bool): Result<U64,Bytes> {
+  val id = this.a.places[pl].typeId()
+  if (this.a.types.hasTvar(id) || this.a.types.isHeap(id)) { return Ok(this.a.bufShare(p,pl)) }
+  if (this.heapEnumE(h,id)?) { return Ok(this.a.bufShare(p,pl)) }
+  val rec = this.heapRecE(h,id)?
+  if (!rec) {
+    if (inHeap && this.a.viaIndex(pl)) { return Ok(this.a.addExpr(Expr.OfPlace(id,pl))) }
+    return Ok(this.a.placeExpr(pl))
+  }
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Array) { return Ok(this.a.bufShare(p,pl)) }
+  val d = if (t is Ty.Record) this.getData(h,p,t.name)? else {
+    val env = this.s.datas.share()
+    val generic = this.a.types.genericRecord(env,id)
+    if (generic == null) { return Err(p.errorAt(coreCat(b"internal error: no record definition for ",this.a.types.render(id)))) }
+    generic.share()
+  }
+  var fs = Buf<U64>()
+  for (i in 0u64 until d.fields.len) {
+    val q = this.a.addPlace(Place.Field(d.fields[i].ty,pl,d.name.share(),d.fields[i].name.share(),i))
+    fs.push(this.shareOwned(h,p,q,true)?)
+  }
+  Ok(this.a.addExpr(Expr.Record(id,d.name.share(),fs)))
+}
+partial fun TypePool.isHeapTyElab(&mut this,env: &Buf<DataDef>,id: U64,seen: &Buf<Bytes>): Bool {
+  if (this.isHeapTy(env,id)) { return true }
+  val t = this.ts[id].share()
+  if (t is Ty.Record) {
+    if (coreContains(seen,t.name)) { return false }
+    val i = findRecord(env,t.name)
+    if (i == null) { return false }
+    if (env[i].isEnum) { return false }
+    val ns = corePrepend(t.name.share(),seen)
+    for (j in 0u64 until env[i].fields.len) { if (this.isHeapTyElab(env,env[i].fields[j].ty,ns)) { return true } }
+  }
+  if (t is Ty.Array) { return t.len > 0u64 && this.isHeapTyElab(env,t.elem,seen) }
+  if (t is Ty.Adt) {
+    if (coreContains(seen,t.name)) { return false }
+    val ns = corePrepend(t.name.share(),seen)
+    val d = this.genericRecord(env,id)
+    if (d != null) {
+      for (i in 0u64 until d.fields.len) { if (this.isHeapTyElab(env,d.fields[i].ty,ns)) { return true } }
+    } else {
+      val ed = this.enumDef(env,id)
+      if (ed != null) {
+        for (i in 0u64 until ed.variants.len) {
+          for (j in 0u64 until ed.variants[i].fields.len) {
+            if (ed.variants[i].fields[j].boxed || this.isHeapTyElab(env,ed.variants[i].fields[j].ty,ns)) { return true }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+partial fun ElabContext.heapTyE(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  if (this.a.types.isHeap(id)) { return Ok(true) }
+  if (this.heapRecE(h,id)?) { return Ok(true) }
+  this.heapEnumE(h,id)
+}
+partial fun ElabContext.heapEnumE(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreEq(t.name,b"std$Map") || coreEq(t.name,b"std$Set")) { return Ok(false) }
+    if (coreContains(this.s.dataBusy,t.name) && this.isDecl(t.name,DeclKind.Enum)) { return Ok(true) }
+    if (corePrefix(t.name,b"Tuple$")) { return Ok(false) }
+    if (!coreEq(t.name,b"Option") && !coreEq(t.name,b"Result")) {
+      if (!this.isDecl(t.name,DeclKind.Enum)) { return Ok(false) }
+      val ed = this.getEnum(h,Pos(0u64,0u64),t.name)?
+    }
+    val env = this.s.datas.share()
+    val d = this.a.types.enumDef(env,id)
+    if (d != null) {
+      for (i in 0u64 until d.variants.len) {
+        if (this.heapFields(h,d.variants[i].fields,true)?) { return Ok(true) }
+      }
+    }
+  }
+  Ok(false)
+}
+// Does a value of this type hold a locked object or, with `atomics`, an atomic, directly or in
+// a record, an enum, an array or a buffer?
+partial fun ElabContext.holdsShared(&mut this,id: U64,atomics: Bool,seen: &Buf<U64>): Bool {
+  for (i in 0u64 until seen.len) { if (seen[i] == id) { return false } }
+  var path = seen.share()
+  path.push(id)
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Record) {
+    if (corePrefix(t.name,b"Locked$")) { return true }
+    if (corePrefix(t.name,b"Atomic$")) { return atomics }
+    val i = this.s.recordAt(t.name)
+    if (i != null) { val d = this.s.datas[i].share()
+      return this.defHoldsShared(d,atomics,path) }
+  }
+  if (t is Ty.Adt) {
+    val env = this.s.datas.share()
+    val d = this.a.types.genericRecord(env,id)
+    if (d != null) { return this.defHoldsShared(d,atomics,path) }
+    val e = this.a.types.enumDef(env,id)
+    if (e != null) { return this.defHoldsShared(e,atomics,path) }
+  }
+  if (t is Ty.Array) { return this.holdsShared(t.elem,atomics,path) }
+  if (t is Ty.Buf) { return this.holdsShared(t.elem,atomics,path) }
+  if (t is Ty.Tuple) {
+    for (i in 0u64 until t.elems.len) { if (this.holdsShared(t.elems[i],atomics,path)) { return true } }
+  }
+  false
+}
+partial fun ElabContext.defHoldsShared(&mut this,d: &DataDef,atomics: Bool,seen: &Buf<U64>): Bool {
+  for (i in 0u64 until d.fields.len) { if (this.holdsShared(d.fields[i].ty,atomics,seen)) { return true } }
+  for (j in 0u64 until d.variants.len) {
+    for (i in 0u64 until d.variants[j].fields.len) {
+      if (this.holdsShared(d.variants[j].fields[i].ty,atomics,seen)) { return true }
+    }
+  }
+  false
+}
+fun lockedCopyError(p: Pos,what: &Bytes): Bytes =
+  p.errorAt(coreEnclose(b"cannot copy ",what,b": it is or holds a locked object, which is never copied; lend it instead (a `&` parameter, SPEC-v3 §10.12)"))
+partial fun ElabContext.lockedIn(&this,id: U64): Bool {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Record) {
+    if (corePrefix(t.name,b"Locked$") || corePrefix(t.name,b"Atomic$")) { return true }
+    val i = this.s.recordAt(t.name)
+    if (i == null) { return false }
+    if (this.s.datas[i].isEnum) { return false }
+    for (j in 0u64 until this.s.datas[i].fields.len) {
+      if (this.lockedIn(this.s.datas[i].fields[j].ty)) { return true }
+    }
+  }
+  if (t is Ty.Array) { return this.lockedIn(t.elem) }
+  false
+}
+partial fun ElabContext.checkHeapRecUse(&mut this,h: &ResolveHooks,p: Pos,u: TyUse,id: U64): Result<Bool,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Array) {
+    if (this.lockedIn(t.elem)) {
+      return Err(p.errorAt(coreEnclose(b"not implemented yet: an array holding locked objects or atomics (",this.a.types.render(id),b")")))
+    }
+  }
+  if (t is Ty.Tuple) {
+    for (i in 0u64 until t.elems.len) {
+      if (this.heapRecE(h,t.elems[i])? || this.heapEnumE(h,t.elems[i])?) {
+        return Err(p.errorAt(coreEnclose(b"not implemented yet: a record holding heap values inside an array or a tuple (",this.a.types.render(id),b")")))
+      }
+    }
+  }
+  if (this.heapEnumE(h,id)?) {
+    if (u is TyUse.ConstTy) { return Err(p.errorAt(coreEnclose(b"not implemented yet: constants of ",this.a.types.render(id),b", an enum holding heap values"))) }
+    if (u.hostBoundary()) {
+      return Err(p.errorAt(coreEnclose(b"not implemented yet: ",this.a.types.render(id),b", an enum holding heap values (a recursive enum), at an export or extern boundary")))
+    }
+  }
+  if (t is Ty.Buf) {
+    if (this.heapTyE(h,t.elem)?) {
+      if (u is TyUse.ConstTy) { return Err(p.errorAt(coreEnclose(b"not implemented yet: constants of ",this.a.types.render(id),b", a Buf of heap elements"))) }
+      if (u.hostBoundary()) {
+        return Err(p.errorAt(coreEnclose(b"not implemented yet: ",this.a.types.render(id),b", a Buf of heap elements, at an export or extern boundary")))
+      }
+    }
+  }
+  if (this.heapRecE(h,id)?) {
+    val what = if (t is Ty.Array) b"an array of heap values" else b"a record holding heap values"
+    if (u is TyUse.ConstTy && !this.a.types.roConstTy(id)) {
+      return Err(p.errorAt(coreCat(coreEnclose(b"not implemented yet: constants of ",this.a.types.render(id),b", "),what)))
+    }
+    if (u.hostBoundary()) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: ",this.a.types.render(id),b", "),what,b", at an export or extern boundary")))
+    }
+  }
+  Ok(true)
+}
+
+// Plain record layout (Elab.lean 6510–6536).
+partial fun TypePool.packed(&this,env: &Buf<DataDef>,id: U64): U64 {
+  val t = this.ts[id].share()
+  if (t is Ty.Uint) { return t.w.bytes() }
+  if (t is Ty.Array) { return t.len*this.packed(env,t.elem) }
+  if (t is Ty.Record) {
+    val i = findRecord(env,t.name)
+    if (i == null) { return 0u64 }
+    var sz = 0u64
+    for (j in 0u64 until env[i].fields.len) { sz = sz+this.packed(env,env[i].fields[j].ty) }
+    return sz
+  }
+  0u64
+}
+partial fun ElabContext.fieldWhy(&mut this,h: &ResolveHooks,p: Pos,id: U64): Result<Bytes?,Bytes> {
+  val t = this.a.types.ts[id].share()
+  when (t) {
+    is Ty.Uint -> if (t.w == Width.W128) Ok(Some(b"is U128")) else Ok(null)
+    is Ty.Array -> this.fieldWhy(h,p,t.elem)
+    is Ty.Record -> {
+      val why = this.plainWhy(h,p,id)?
+      if (why != null) { return Ok(Some(coreEnclose(b"is a record that is not plain (",why,b")"))) }
+      Ok(null)
+    }
+    is Ty.Bool -> Ok(Some(b"is Bool (a view of memory could hold any byte there)"))
+    else -> Ok(Some(coreCat(b"has type ",this.a.types.render(id))))
+  }
+}
+partial fun ElabContext.plainWhy(&mut this,h: &ResolveHooks,p: Pos,id: U64): Result<Bytes?,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Record) {
+    val d = this.getData(h,p,t.name)?
+    for (i in 0u64 until d.fields.len) {
+      val why = this.fieldWhy(h,p,d.fields[i].ty)?
+      if (why != null) { return Ok(Some(coreCat(coreEnclose(b"field `",d.fields[i].name,b"` "),why))) }
+    }
+    val env = this.s.datas.share()
+    val size = this.a.types.sizeOf(env,id)
+    if (size == 0u64) { return Ok(Some(b"it has no data")) }
+    val packed = this.a.types.packed(this.s.datas,id)
+    if (size != packed) {
+      return Ok(Some(coreEnclose(coreEnclose(b"its fields need padding (",coreNat(size),b" bytes laid out, "),coreNat(packed),b" of data); order them from widest to narrowest")))
+    }
+    return Ok(null)
+  }
+  Ok(Some(coreCat(this.a.types.render(id),b" is not a record")))
+}

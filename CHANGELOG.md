@@ -8,6 +8,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+These changes will be 0.5.0. How the parts fit together, and the timings: [docs/COMPILE_SPEED_05.md](docs/COMPILE_SPEED_05.md). What is proven: [docs/verification.md](docs/verification.md).
+
+### One repository
+
+- **The compilers, backends and checkers live here now:** `lib/cleverc` (the compiler written in CleverLang, experimental), `lib/nat` (NatIR to machine code and wasm), `lib/nat-tv` (its validators and machine models in Lean), `lib/isa` (ARM64 and x86-64 encoders), `lib/ssa` (the Machine-SSA library of clever-wasm) and `lib/weave` (structural checks of machine code). `clever` finds `lib/nat` by itself.
+
+### Compiling
+
+- **`cleverc exe F -o OUT`** (experimental) goes from source to a signed Mach-O (macOS ARM64), a static ELF (Linux ARM64 and x86-64) or a `.wasm` module in one process, without clang, a linker, `codesign` or temporary files. `cleverc run F` builds and runs. With `--cache DIR` an unchanged build is answered in about 4 ms, whatever the size of the program. Known gaps: `@sandbox` policies are refused, 38 of the repository's 825 invalid test programs are still accepted, and native programs cannot use `Net`, `Threads`, mapped files or directory scans.
+- **`clever wasm F --nat -o OUT.wasm`** compiles through NatIR and Clever's own wasm32 emitter, without clang. Same ABI as the other wasm routes; exports and imports with `Vec` are refused.
+- **`clever run --native F [-- ARGS]`** builds the executable once, keeps it in the build cache and runs it.
+- **An unchanged build is answered before the compiler starts.** `clever c --exe`, `clever build`, `clever wasm` and `clever run --native` record what they read; a check in C, ahead of Lean's startup, compares it and exits. `clever build` with nothing to do went from 47 to 6 ms.
+- **`clever c --natir --exe`** takes `--dev`, needs no wrapper or environment variable, and builds `nat-core` once if there is none.
+- **LLVM runs inside the compiler for Linux targets too**, and `cleverlibc` is compiled once and shared between programs (not with `--release`). A one-line edit of a small program takes 131 ms where it took 735. The first build with an empty cache is not faster, and code of the default profile may run slightly slower, because the runtime is no longer optimized together with the program (6% on a print loop).
+- **`lib/nat`** allocates registers by linear scan at `-O0` and `-O1` and in large functions, folds identical functions, keeps its compiled runtime between builds, and compiles functions in parallel; the output does not depend on the number of threads. Executables linked with the kept runtime are larger; `NAT_RT_CACHE=` (empty) gives the small ones.
+
+### Proofs
+
+- **`proof by bv` over aggregates:** `data` records, tuples, value classes and small fixed arrays, also nested. Counterexamples are printed as records and arrays.
+- **`proof by bv` shares repeated values.** The kernel's terms have a strict `let`, so chained calls no longer grow exponentially: a chain of more than 4^10 nodes as a tree is proven in about a second. The two features work together, and the kernel's soundness proof covers both without `sorry` or new axioms.
+- **`lib/nat-tv`: from NatIR to the machine step.** For six small functions, Lean theorems carry the unoptimized NatIR down to a model of the processor that fetches and decodes the bytes: three on x86-64 (`X64Bridge`), six on ARM64, with branches and loops (`Arm64ControlBridge`). `Cutpoint` proves loops with any number of iterations. 5,778 declarations audited, no `sorry`, no added axiom. No whole program is covered, and the processor models are trusted.
+- **`examples/verified-silicon/verify.sh` failed** since `lib/nat` keeps a compiled runtime, because its auditor links the runtime with the program; it now builds that way. Started with `sh`, it stopped at a syntax error before the benchmark and still exited 0.
+
+### I/O
+
+- **Unix domain sockets:** `net.connectUnix(fs, path)` and `net.listenUnix(fs, path)`; `accept`, `recv`, `send`, pollers and the async operations work on them as on TCP. The path is one of the `Fs` given (below its directory, no symbolic links), so `Net` alone cannot name or create a file.
+- **`net.setKeepAlive(c, idle, interval, count)`:** TCP keepalive, in seconds; `idle` 0 turns it off.
+
+### Added
+
+- **Signed int8 matrix intrinsics:** `smmlaI8` (2×8 by 8×2 tile, Arm I8MM), `sdotI8` (four-way signed dot, Arm DOTPROD) and `smeGemmI8` (16×16 tile over packed panels, Arm SME). They are safe and `@noabort(strict)`. Without the instructions, and on the interpreter, wasm and JS, the reference body gives the same results (SPEC-v1 §8.2).
+
 ### Added
 
 - **`clever prove --strict`** exits 4 unless every law in scope is proven, and lists the others. Without it an unproven law still leaves the exit code 0.
@@ -18,6 +50,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **`--use-proofs M` proves the manifest again before using it**, on every command, and refuses one that differs from what Lean and Clever's kernel say. An outdated manifest is now an error, not ignored. `--no-verify` restores the old behaviour; the trust report then lists the laws and the removed checks as `claimed, not verified`, under `assumed`.
+
+- **`--sandbox` on macOS allows Unix domain sockets only beneath the `Fs` root**, and only in a program that uses `connectUnix` or `listenUnix`. Before, foreign code linked into a program with `Net` could reach every one on the machine. On Linux, a program with an `@sandbox(..)` that uses `Net` can no longer create one.
 
 - **`clever test` tests every law**, also those a manifest beside the file calls proven: an edited manifest hid a false law. `--skip-proven` skips them, as was the default.
 
@@ -32,6 +66,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **An edited proof manifest removed bounds checks:** a false `ensures` marked `proven` by hand in the JSON let `clever c --use-proofs` drop a check that was needed (a read outside an array), and `clever trust` called the law proven.
 - **`clever trust` lists every `declassify`** with its function and place, under `assumed`.
 - **A closed file handle could name another file** (cleverlibc): file handles now carry a generation, as sockets and directories do, so a handle used after `close` always fails.
+- **`Net.peerAddr` of a `pair()` handle** is `unix` with cleverlibc too; it was a meaningless address.
+- **Closing a listener with the io_uring poller** ends it at once. After its poller was closed, a peer could still connect to it for a moment.
 - **DNS (cleverlibc):** names in an answer are compared whole, not up to the first zero byte, and a `nameserver` line after the first 8,192 bytes of `/etc/resolv.conf` is found.
 - **Weave and CPC2 are described as what they are:** checks of the structure of machine code, with receipts that detect accidents. They do not prove what the code computes. `examples/verified-silicon` says so, prints how many bit flips structure alone rejects, and tests that a changed executable is refused.
 - **`clever-nat` hung** on a program with more than 8,192 distinct names.

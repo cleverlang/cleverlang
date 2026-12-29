@@ -75,7 +75,7 @@ def Alu.checkRhs (op : Alu) (size : Size) (rhs : Operand) : Bool :=
   | .reg _ => true
   | .shifted kind _ _ => !op.isShift && !((op == .add || op == .sub) && kind == .ror)
 
-private def Alu.rhsExpr (op : Alu) (size : Size) (rhs : Operand) : Option (Expr Reg) := do
+def Alu.rhsExpr (op : Alu) (size : Size) (rhs : Operand) : Option (Expr Reg) := do
   let x ← rhs.expr size
   match rhs with
   | .reg _ =>

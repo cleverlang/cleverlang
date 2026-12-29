@@ -1,0 +1,178 @@
+package cleverc
+
+// Executable input carries the checked system Flow module separately.
+// Private operations are resolved only while lowering that module.
+data LGlobal(val name: Bytes,val size: U64,val align: U64)
+data LRuntime(val single: Bool,val sandbox: U8,val globals: Buf<LGlobal>,val args: Buf<Bytes>)
+
+partial fun flowTransform(input: Bytes, llvm: Bool, ok: &mut Bool): Bytes {
+  val n = input.len
+  if (!lprefix(input,b"CX04")) {
+    if (!llvm && !lprefix(input,b"CF04")) { return roundtripFunc(input,ok) }
+    var app = decodeFlow(input,ok)
+    if (!ok) { return Bytes() }
+    if (!llvm) { return encodeFlow(app,n) }
+    if (!app.legalizeLimbs()) { ok = false; return Bytes() }
+    return emitLLVM(app,n*3u64,ok)
+  }
+  var r = FReader(input,Buf<U64>.zeros(2u64),flowIndex(0u64),false,Buf<Buf<FI>>())
+  r.pos[0] = 4u64
+  var app = decodeFlow(r.readBlob(),ok)
+  if (!ok) { return Bytes() }
+  val system = decodeFlow(r.readBlob(),ok)
+  if (!ok || !feq(app.triple,system.triple)) { ok = false; return Bytes() }
+  val single = r.readBool()
+  var sandbox = 0u8
+  if (r.some()) {
+    sandbox = 1u8
+    if (r.readBool()) { sandbox = sandbox | 2u8 }
+    if (r.readBool()) { sandbox = sandbox | 4u8 }
+  }
+  var globals = Buf<LGlobal>()
+  val ng = r.readCount()
+  for (j in 0u64 until ng) {
+    if (r.failed()) { break }
+    globals.push(LGlobal(r.readStr(),r.readNat(),r.readNat()))
+  }
+  var args = Buf<Bytes>()
+  val na = r.readCount()
+  for (j in 0u64 until na) { if (r.failed()) { break }; args.push(r.readBlob()) }
+  ok = !r.failed() && r.pos[0] == n
+  if (!ok) { return Bytes() }
+  if (llvm && !app.legalizeLimbs()) { ok = false; return Bytes() }
+  if (llvm) { return emitExecutable(app,system,LRuntime(single,sandbox,globals,args),n*3u64,ok) }
+  var b = Buf<U8>.withCapacity(n)
+  b.append(b"CX04")
+  putBlob(b,encodeFlow(app,n))
+  putBlob(b,encodeFlow(system,n))
+  putBool(b,single)
+  putBool(b,sandbox != 0u8)
+  if (sandbox != 0u8) { putBool(b,(sandbox & 2u8) != 0u8); putBool(b,(sandbox & 4u8) != 0u8) }
+  putNat(b,ng)
+  for (j in 0u64 until ng) { putBlob(b,globals[j].name); putNat(b,globals[j].size); putNat(b,globals[j].align) }
+  putNat(b,na)
+  for (j in 0u64 until na) { putBlob(b,args[j]) }
+  b
+}
+partial fun LL.finish(&mut this,ok: &mut Bool): Bytes {
+  val sorted = lsorted(this.decls.keys)
+  for (j in 0u64 until sorted.len) {
+    val decl = this.decls.keys[sorted[j]].share()
+    this.line(decl)
+  }
+  ok = this.reg[3] == 0u64
+  this.out.share()
+}
+partial fun LL.printUnit(&mut this,m: &FModule,system: Bool) {
+  val u = this.unit(m,system)
+  for (j in 0u64 until m.funcs.len) {
+    if (this.reg[3] != 0u64) { break }
+    this.function(m,u,j,m.funcs[j])
+  }
+}
+partial fun lprinter(m: &FModule,capacity: U64,bare: Bool,rt: &LRuntime,crypto: Bool): LL {
+  val arm = !feq(m.triple,b"x86_64-unknown-linux-gnu")
+  val darwin = feq(m.triple,b"arm64-apple-macos15.0")
+  // copied, not shared: a task prints a shard from the module and runtime of its parent
+  var globals = Buf<LGlobal>()
+  for (j in 0u64 until rt.globals.len) { globals.push(LGlobal(lcopy(rt.globals[j].name),rt.globals[j].size,rt.globals[j].align)) }
+  var s = LL(Buf<U8>.withCapacity(capacity),flowIndex(64u64),Buf<U64>.zeros(4u64),arm,darwin,bare,rt.single,globals,crypto)
+  if (arm && !darwin && !feq(m.triple,b"aarch64-unknown-linux-gnu")) { s.fail() }
+  s.reg[1] = 2u64
+  s.line(ll3(b"target triple = \"", m.triple, b"\""))
+  s
+}
+partial fun emitLLVM(m: &FModule, capacity: U64, ok: &mut Bool): Bytes {
+  var s = lprinter(m,capacity,false,LRuntime(false,0u8,Buf<LGlobal>(),Buf<Bytes>()),false)
+  s.printUnit(m,false)
+  s.finish(ok)
+}
+
+partial fun emitExecutable(m: &FModule,system: &FModule,rt: &LRuntime,capacity: U64,ok: &mut Bool): Bytes {
+  var crypto = false
+  for (j in 0u64 until m.funcs.len) {
+    if (lhardware(m.funcs[j].hw.text)) { crypto = true }
+  }
+  var s = lprinter(m,capacity,true,rt,crypto)
+  if (crypto) { s.probe() }
+  if (!s.arm) {
+    s.line(b"@clv.writable = internal global i8 1")
+    s.line(b"@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\"")
+  }
+  for (j in 0u64 until rt.globals.len) {
+    if (!lvalid(rt.globals[j].name)) { s.fail() }
+    s.line(ll5(b"@", rt.globals[j].name, b" = internal global [", lnum(rt.globals[j].size), b" x i8] zeroinitializer, align 64"))
+  }
+  if (rt.single) { s.line(b"@clv.local = internal global ptr null, align 8") }
+  else if (s.darwin) { s.line(b"@clv.local = internal thread_local global ptr null, align 8") }
+  s.printUnit(system,true)
+  for (j in 0u64 until m.funcs.len) {
+    if (feq(m.funcs[j].exportName.text,b"clever_main")) {
+      s.entry(rt,m.funcs[j].results)
+      s.printUnit(m,false)
+      return s.finish(ok)
+    }
+  }
+  ok = false
+  Bytes()
+}
+
+partial fun LL.entry(&mut this,rt: &LRuntime,ts: &Buf<FTy>) {
+  if (this.darwin) { this.line(b"define i32 @main(i32 %argc, ptr %argv, ptr %env) {\n  %n = zext i32 %argc to i64\n  %v = ptrtoint ptr %argv to i64\n  %e = ptrtoint ptr %env to i64\n  %result = call i64 @clever_entry(i64 %n, i64 %v, i64 %e)\n  %status = trunc i64 %result to i32\n  ret i32 %status\n}") }
+  else {
+    val asm = if (this.arm) b"mov x0, sp\\0Abl clever_entry\\0Abrk #0"
+      else b"movq %rsp, %rdi\\0Aandq $$-16, %rsp\\0Acallq clever_entry\\0Aud2"
+    this.line(ll3(b"define void @_start() naked noreturn nounwind {\n  call void asm sideeffect \"", asm, b"\", \"~{memory}\"()\n  unreachable\n}\n"))
+  }
+  var params = Bytes()
+  for (j in 0u64 until rt.args.len) {
+    this.out.append(ll5(b"@cap", lnum(j), b" = internal global [", lnum(rt.args[j].len), b" x i8] c\""))
+    this.byteString(rt.args[j])
+    this.line(b"\", align 16")
+    lcomma(params)
+    params.append(ll2(b"ptr @cap", lnum(j)))
+  }
+  this.line(b"define internal i64 @sysabi_main() {")
+  if (rt.sandbox != 0u8) {
+    if (this.darwin) { this.fail() }
+    val fs = if ((rt.sandbox & 2u8) != 0u8) b"1" else b"0"
+    val net = if ((rt.sandbox & 4u8) != 0u8) b"1" else b"0"
+    this.emit(ll5(b"call void @sysio_sandbox(i64 ", fs, b", i64 ", net, b")"))
+  }
+  val call = ll5(b"call ", lresult(ts), b" @clever_main(", params, b")")
+  if (ts.len == 0u64) { this.emit(call); this.emit(b"ret i64 0") }
+  else if (ts.len == 1u64 && ts[0].w != 0u64 && ts[0].lanes == 0u64) {
+    val x = this.bind(call)
+    val v = this.resize(ts[0].w,64u64,x)
+    this.emit(ll2(b"ret i64 ", v))
+  } else { this.fail() }
+  this.line(b"}")
+}
+
+partial fun LL.byteString(&mut this,bytes: &Bytes) {
+  val digits = b"0123456789ABCDEF"
+  for (k in 0u64 until bytes.len) {
+    val x = bytes[k].toU64()
+    this.out.push(92u8)
+    this.out.push(digits[x/16u64])
+    this.out.push(digits[x%16u64])
+  }
+}
+
+partial fun lsystemExport(s: &Bytes): Bool =
+  feq(s,b"sysio_boot") || feq(s,b"sysio_worker") || feq(s,b"sysio_memcpy") ||
+  feq(s,b"sysio_memmove") || feq(s,b"sysio_memset") || feq(s,b"sysio_memcmp") ||
+  feq(s,b"sysio_strlen") || feq(s,b"sysio_bzero")
+
+partial fun LL.stackCheck(&mut this) {
+  val frame = this.unary(b"frameaddress.p0",b"ptr",b"i32",b"0")
+  val tls = this.tls()
+  val limit = this.bind(ll3(b"getelementptr i8, ptr ", tls, b", i64 32"))
+  val low = this.bind(ll3(b"load ptr, ptr ", limit, b", align 8"))
+  val ok = this.bind(ll4(b"icmp uge ptr ", frame, b", ", low))
+  this.declare(b"!1 = !{!\"branch_weights\", i32 2000, i32 1}")
+  this.endBlock(ll3(b"br i1 ", ok, b", label %body, label %overflow, !prof !1"))
+  this.label(b"overflow")
+  this.trap()
+  this.label(b"body")
+}

@@ -1,0 +1,136 @@
+package cleverc
+
+// Elab.lean 3816–3845, 5626–5679.
+fun St.valueReq(&this,k: U64): Bool {
+  val d = this.decls[k].extra.share()
+  if (d is DeclExtra.ValueClass) { return d.clauses.len != 0u64 }
+  false
+}
+partial fun ElabContext.tyHasValueReq(&mut this,h: &ResolveHooks,p: Pos,id: U64,seen: &Buf<Bytes>): Result<Bool,Bytes> {
+  val t = this.a.types.ts[id].share()
+  if (t is Ty.Record) {
+    val n = t.name.share()
+    val cap = this.s.capModelOf(n)
+    if (coreContains(seen,n) || cap != null) { return Ok(false) }
+    val k = this.s.findDecl(n)
+    if (k == null) { return Ok(false) }
+    if (this.s.decls[k].kind != DeclKind.Data) { return Ok(false) }
+    if (this.s.valueReq(k)) { return Ok(true) }
+    val d = this.getData(h,p,n)?
+    val next = corePrepend(n,seen)
+    for (i in 0u64 until d.fields.len) {
+      if (this.tyHasValueReq(h,p,d.fields[i].ty,next)?) { return Ok(true) }
+    }
+  }
+  if (t is Ty.Array) { return this.tyHasValueReq(h,p,t.elem,seen) }
+  if (t is Ty.Slice) { return this.tyHasValueReq(h,p,t.elem,seen) }
+  if (t is Ty.Buf) { return this.tyHasValueReq(h,p,t.elem,seen) }
+  if (t is Ty.Tuple) {
+    for (i in 0u64 until t.elems.len) {
+      if (this.tyHasValueReq(h,p,t.elems[i],seen)?) { return Ok(true) }
+    }
+  }
+  if (t is Ty.Adt) {
+    if (coreContains(seen,t.name)) { return Ok(false) }
+    val next = corePrepend(t.name.share(),seen)
+    val env = this.s.datas.share()
+    val d = this.a.types.genericRecord(env,id)
+    if (d != null) {
+      for (i in 0u64 until d.fields.len) {
+        if (this.tyHasValueReq(h,p,d.fields[i].ty,next)?) { return Ok(true) }
+      }
+    } else {
+      val ed = this.a.types.enumDef(env,id)
+      if (ed != null) {
+        for (i in 0u64 until ed.variants.len) {
+          for (j in 0u64 until ed.variants[i].fields.len) {
+            if (this.tyHasValueReq(h,p,ed.variants[i].fields[j].ty,next)?) { return Ok(true) }
+          }
+        }
+      }
+    }
+    for (i in 0u64 until t.args.len) {
+      if (this.tyHasValueReq(h,p,t.args[i],next)?) { return Ok(true) }
+    }
+  }
+  Ok(false)
+}
+data HostPath(val name: Bytes,val e: U64)
+partial fun ElabContext.hostValuePaths(&mut this,h: &ResolveHooks,p: Pos,e: U64,id: U64): Result<Buf<HostPath>,Bytes> {
+  var out = Buf<HostPath>()
+  val t = this.a.types.ts[id].share()
+  var fields = Buf<FieldDef>()
+  if (t is Ty.Record) {
+    val cap = this.s.capModelOf(t.name)
+    if (cap != null) { return Ok(out) }
+    val k = this.s.findDecl(t.name)
+    if (k == null) { return Ok(out) }
+    if (this.s.decls[k].kind != DeclKind.Data) { return Ok(out) }
+    val d = this.getData(h,p,t.name)?
+    fields = d.fields.share()
+    if (this.s.valueReq(k)) {
+      val n = if (fields.len == 0u64) b"" else fields[0].name.share()
+      out.push(HostPath(t.name.share(),this.sx.addExpr(SyntaxExpr.Field(p,e,n))))
+    }
+  }
+  if (t is Ty.Adt) {
+    val env = this.s.datas.share()
+    val dd = this.a.types.genericRecord(env,id)
+    if (dd != null) { fields = dd.fields.share() }
+  }
+  for (i in 0u64 until fields.len) {
+    val f = this.sx.addExpr(SyntaxExpr.Field(p,e,fields[i].name.share()))
+    out.append(this.hostValuePaths(h,p,f,fields[i].ty)?)
+  }
+  Ok(out)
+}
+fun FState.lookupNarrow(&this,n: &Bytes): Narrow? {
+  for (i in 0u64 until this.narrow.len) {
+    if (coreEq(this.narrow[i].name,n)) { return Some(this.narrow[i].narrow) }
+  }
+  null
+}
+fun unqualName(n: &Bytes): Bytes {
+  var lo = 0u64
+  for (i in 0u64 until n.len) {
+    if (i >= lo && i+1u64 < n.len && n[i] == 58u8 && n[i+1u64] == 58u8) { lo = i+2u64 }
+  }
+  corePart(n,lo,n.len)
+}
+fun DataDef.hasField(&this,n: &Bytes): Bool {
+  for (i in 0u64 until this.fields.len) { if (coreEq(this.fields[i].name,n)) { return true } }
+  false
+}
+partial fun ElabContext.thisFieldName(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<Bytes?,Bytes> {
+  val l = this.s.f.lookupLocal(b"this")
+  if (l == null) { return Ok(null) }
+  val fn = aliasLookup(this.s.aliasSrc,p,n) ?: unqualName(n)
+  val inner = this.a.types.ts[l.ty].optionArg()
+  val narrow = this.s.f.lookupNarrow(l.uname)
+  var id = l.ty
+  if (narrow != null) { val v = narrow; if (v is Narrow.Unwrapped) { if (inner != null) { id = inner } } }
+  val t = this.a.types.ts[id].share()
+  if (coreEq(fn,b"len") && (t.isBuf() || t.isSlice() || t is Ty.Str || t is Ty.Array)) { return Ok(Some(fn)) }
+  val env = this.s.datas.share()
+  val d = this.a.types.genericRecord(env,id)
+  if (d != null) {
+    if (t.isTupleRec() || !d.hasField(fn)) { return Ok(null) }
+    return Ok(Some(fn))
+  }
+  if (t is Ty.Record) {
+    val rn = t.name.share()
+    val cap = this.s.capModelOf(rn)
+    if (cap != null || corePrefix(rn,b"Locked$") || corePrefix(rn,b"Atomic$") ||
+        corePrefix(rn,b"ActorRef$") || corePrefix(rn,b"Task$") || corePrefix(rn,b"Channel$")) { return Ok(null) }
+    val dd = this.getData(h,p,rn)?
+    if (dd.hasField(fn)) { return Ok(Some(fn)) }
+  }
+  Ok(null)
+}
+partial fun ElabContext.elabThisField(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,exp: U64?): Result<U64?,Bytes> {
+  val fn = this.thisFieldName(h,p,n)?
+  if (fn == null) { return Ok(null) }
+  val recv = this.sx.addExpr(SyntaxExpr.Ident(p,b"this"))
+  val f = this.sx.addExpr(SyntaxExpr.Field(p,recv,fn))
+  Ok(Some(this.elabExpr(h,f,exp)?))
+}

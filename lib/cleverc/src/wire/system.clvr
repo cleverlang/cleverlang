@@ -1,0 +1,95 @@
+package cleverc
+
+import self.syntax.*
+import self.pkg.readText
+import self.flow.*
+import std.strings.*
+
+data WireSystem(val ast: Parsed,val globals: Buf<LGlobal>)
+partial fun wireSystem(fs: &mut Fs,root: &String,arm: Bool,darwin: Bool,heap: U64,shared: Bool,guarded: Bool,store: &PreludeStore): Result<WireSystem,String> {
+  val base = "${root}lib/std/src/sys"
+  val platform = if (darwin) "darwin_arm64/system darwin_arm64/events" else "linux"
+  // guard defines the signal entry of signals, with the recovery of guarded code.
+  // Native addons and OS domains have no executable form here, so their units and
+  // every @domains line are left out, as in Clever/Prelude/System.lean.
+  val signals = if (guarded) "" else " signals"
+  // One signal entry serves the process: the printer knows sysio_jit_signal, and the
+  // signals of a failed check (SIGILL, SIGTRAP) reach sysio_trap_signal through it.
+  val extra = if (guarded) " guard" else ""
+  val files = "$platform abi bytes sync laws mem threads io jit fs mapping scan net uring proc$signals dns math memory console clock args$extra".split(" ")
+  val flags = "const ringPoller: Bool = false\nconst dynamicHost: Bool = false\nconst withDomains: Bool = false"
+  val limits = "const heapLimit: U64 = ${heap}u64\nconst sharedHeap: Bool = $shared\n$flags"
+  var p = parseTokens(tokenize(limits)?)?
+  var entry = ""
+  var globals = Buf<LGlobal>()
+  var own = flowIndex(1024)
+  for (i in 0u64 until files.size()) {
+    val name = files.at(i)
+    val file = "$name.clvr"
+    val direct = name == "memory" || name == "console" || name == "clock" || name == "args"
+    val path = if (direct) "$base/$file" else "$base/cleverlibc/$file"
+    val src = readText(fs,path)?
+    val lines = src.split("\n")
+    var code = Buf<String>()
+    for (j in 0u64 until lines.size()) {
+      val line = lines.at(j)
+      if (line == "@domains") { break }
+      val words = line.split(" ")
+      val op = words.at(0)
+      if (op == "@domains") { code.push("") }
+      else if (words.size() == 4 && op == "@sys_global") {
+        val ty = words.at(1)
+        val size = natOf(words.at(2)) ?: return Err("invalid global extent")
+        val sym = words.at(3)
+        var w = 0u64
+        if (ty == "Atomic<U32>" || ty == "Atomic<I32>") { w = 4 }
+        if (ty == "Atomic<U64>" || ty == "Atomic<I64>") { w = 8 }
+        if (w == 0 || size == 0 || size%w != 0) { return Err("invalid atomic global") }
+        globals.push(LGlobal(sym.utf8,size,w))
+        code.push("extern fun $sym(): RawPtr")
+      } else if (words.size() == 3 && op == "@sys_tls" && words.at(2) == "sysabi_tls") {
+        val size = natOf(words.at(1)) ?: return Err("invalid TLS extent")
+        if (size < 131072 || size%16 != 0) { return Err("invalid TLS size") }
+        code.push("extern fun sysabi_tls(): RawPtr\nconst tlsSize: U64 = ${size}u64")
+      } else if (words.size() == 5 && op == "@repr(C)") {
+        val n = natOf(words.at(if (arm) 3u64 else 4u64)) ?: return Err("invalid kernel ABI offset")
+        code.push("const ${words.at(1)}_${words.at(2)}: U64 = ${n}u64")
+      } else if (words.size() == 2 && op == "@entry(\"_start\")") {
+        if (entry != "") { return Err("duplicate system entry") }
+        entry = words.at(1)
+      } else {
+        code.push(line.replace("@syscall(","sysabi_raw(").replace("(sysabi_trap_handler())","(sysabi_jit_handler())"))
+        if (line.startsWith("unsafe fun sysio_jit_signal(")) { code.push("  if (signo == 4 || signo == 5) { sysio_trap_signal(signo, info, uc); return }") }
+      }
+    }
+    val ids = wireAppend(p,tokenize(strJoin(code,"\n"))?)?
+    for (j in 0u64 until ids.len) {
+      val id = ids[j]
+      val x = p.arena.decls[id].share()
+      var keep = true
+      if (x is Decl.Func) {
+        var f = x.d.share()
+        if (f.isExport) { return Err(f.pos.errorAt("a system module cannot export platform handles or scratch storage")) }
+        if (f.isExtern && name != "abi" && name != "guard" && !file.startsWith("darwin_arm64/")) { keep = false }
+        // a definition of cleverlibc replaces the shared console routine of that name
+        if (keep) {
+          if (name != "console") { own.add(f.name.utf8) }
+          else if (own.find(f.name.utf8) != 0) { keep = false }
+        }
+        f.origin = ModuleOrigin.System(file.share())
+        f.isUnsafe = f.isUnsafe || f.isExtern
+        p.arena.decls[id] = Decl.Func(f)
+      }
+      if (x is Decl.Data) {
+        var d = x.d.share()
+        for (k in 0u64 until d.capMembers.len) { d.capMembers[k].origin = ModuleOrigin.System(file.share()) }
+        p.arena.decls[id] = Decl.Data(d)
+      }
+      if (keep) { p.program.decls.push(id) }
+    }
+  }
+  if (entry != "sysio_boot") { return Err("expected system entry sysio_boot") }
+  val prelude = preludePart(p,fs,root,"unsafe",store)?
+  p.program.decls.append(prelude.ids)
+  Ok(WireSystem(p,globals))
+}

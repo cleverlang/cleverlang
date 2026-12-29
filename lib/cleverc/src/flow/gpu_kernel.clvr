@@ -1,0 +1,333 @@
+package cleverc
+
+
+data MfGpuSt(val kernels: Buf<MfKernel>,val imports: Buf<FImport>,val moved: Buf<U64>,val error: Bytes)
+partial fun mfGpuSanitize(s: &Bytes): Bytes {
+  var out = Bytes()
+  for (j in 0u64 until s.len) {
+    val c = s[j]
+    if (c < 128) { out.push(if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) c else 95u8) }
+    else { if (c >= 192) { out.push(95) } }
+  }
+  out
+}
+partial fun mfGpuName(f: &FFunc,id: U64): Bytes {
+  for (j in 0u64 until f.locals.len) { if (f.locals[j].id == id) { return f.locals[j].name.share() } }
+  ll2(b"#",lnum(id))
+}
+partial fun mfGpuOutside(bs: &Buf<Buf<FI>>,id: U64,exit: &Bytes,r: &mut Buf<U64>,w: &mut Buf<U64>): U64 {
+  var first = bs[id].len
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Block && feq(i.label,exit)) { first = mfMin64(first,j) }
+    else {
+      mfReadsI(i,r)
+      mfWritesI(i,w)
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) {
+        if (mfGpuOutside(bs,ids[k],exit,r,w) < bs[ids[k]].len) { first = mfMin64(first,j) }
+      }
+    }
+  }
+  first
+}
+partial fun mfSafePreDef(i: &FI): Bool {
+  if (i is FI.Bin) {
+    if (i.op == 4 || i.op == 5) { return i.b.w != 0 && i.b.v != 0 }
+    if (i.op == 19 || i.op == 20) { return false }
+    if (i.op == 9 || i.op == 10 || i.op == 21) { return i.b.w != 0 && i.b.v < i.w.toU128() }
+    return true
+  }
+  if (i is FI.Select) { return i.t.w != 0 && i.t.lanes == 0 }
+  (i is FI.Not) || (i is FI.Zext) || (i is FI.Trunc) || (i is FI.Sext) || (i is FI.Mov)
+}
+partial fun mfGpuCallWrites(m: &FModule,ns: &FlowIndex,n: &Bytes,args: &Buf<FOp>,ds: &Buf<U64>): Bool {
+  val k = ns.find(n)
+  if (k == 0) { return false }
+  val f = m.funcs[k-1].share()
+  for (j in 0u64 until mfMin64(f.params.len,args.len)) {
+    if (mfHit(args[j],ds) && !mfHas(f.readOnly,f.params[j])) { return true }
+  }
+  false
+}
+partial fun mfGpuWrites(m: &FModule,ns: &FlowIndex,i: &FI,ds: &Buf<U64>): Bool {
+  if (i is FI.Store) { return mfHit(i.addr.base,ds) }
+  if (i is FI.Vstore) { return mfHit(i.addr.base,ds) }
+  if (i is FI.Memset) { return mfHit(i.dst.base,ds) }
+  if (i is FI.FillBytes) { return mfHit(i.dst.base,ds) }
+  if (i is FI.Memcpy) { return mfHit(i.dst.base,ds) }
+  if (i is FI.CopyBytes) { return mfHit(i.dst.base,ds) }
+  if (i is FI.Direct) { return mfGpuCallWrites(m,ns,i.name,i.args,ds) }
+  if (i is FI.Extern) { return mfGpuCallWrites(m,ns,i.name,i.args,ds) }
+  false
+}
+partial fun mfGpuInternal(f: &FFunc,msg: &Bytes): Bytes = ll4(b"internal error in `",f.name,b"`: ",msg)
+partial fun mfGpuOutline(st: &mut MfGpuSt,m: &FModule,loops: &Buf<MfGpuLoop>,f: &FFunc,g: &MfGpuLoop,body: &Buf<FI>,prefix: &Bytes,out: &mut Buf<FI>): Bytes {
+  val n = g.writable.len
+  val z = body.len
+  val head = mfGpuInternal(f,b"unexpected loop head")
+  if (z < 2) { return head }
+  val a = body[0].share()
+  val b = body[1].share()
+  var idx = 0u64
+  var count = mfAbsent()
+  if (a is FI.Bin && a.op == 18 && a.w == 64 && a.a.w == 0 && b is FI.BrIf && b.cond.w == 0 && b.cond.v == a.d.toU128() && feq(b.label,g.exit)) {
+    idx = a.a.v.truncU64()
+    count = a.b
+  } else { return head }
+  if (z < n+4) { return mfGpuInternal(f,b"unexpected loop shape") }
+  var chunks = Buf<U64>()
+  var strides = Buf<U64>()
+  var ro = Buf<U64>()
+  var args = mfArg(count)
+  var ps = Buf<FTy>()
+  ps.push(mfBv(64))
+  for (j in 0u64 until n) {
+    val i = body[j+2].share()
+    if (i is FI.Addr && i.addr.index.w == 0 && i.addr.index.v == idx.toU128() && i.addr.offset == 0) {
+      chunks.push(i.d)
+      if (!g.writable[j]) { ro.push(i.d) }
+      strides.push(i.addr.scale)
+      args.push(i.addr.base)
+      ps.push(mfPtr())
+    } else { return mfGpuInternal(f,b"unexpected chunk pointer") }
+  }
+  val t = body[z-2].share()
+  val u = body[z-1].share()
+  if (!(t is FI.Bin && t.d == idx && t.op == 0 && t.w == 64 && t.a.w == 0 && t.a.v == idx.toU128() && t.b.w == 64 && t.b.v == 1 && u is FI.Br && feq(u.label,g.loop))) {
+    return mfGpuInternal(f,b"unexpected loop tail")
+  }
+  var km = mfEmptyModule(Bytes())
+  km.bodies = m.bodies.share()
+  val id = mfBody(km.bodies,mfSegment(body,n+2,z-2))
+  val all = mfAll(km.bodies,id)
+  var defined = Buf<Bytes>()
+  var refs = Buf<Bytes>()
+  for (j in 0u64 until all.len) {
+    val i = km.bodies[all[j].id][all[j].index].share()
+    if (i is FI.Ret) { return b"`return` is not allowed inside the body (§10.2)" }
+    if (i is FI.Block) { defined.push(i.label.share()) }
+    if (i is FI.Loop) { defined.push(i.label.share()) }
+    if (i is FI.Br) { refs.push(i.label.share()) }
+    if (i is FI.BrIf) { refs.push(i.label.share()) }
+  }
+  for (j in 0u64 until refs.len) {
+    if (!mfNamed(defined,refs[j])) { return mfGpuInternal(f,ll3(b"branch to `",refs[j],b"` leaves the body")) }
+  }
+  for (j in 0u64 until loops.len) {
+    if (mfNamed(defined,loops[j].exit)) { return b"a `par(gpu) for` cannot be nested in another one (§10.2)" }
+  }
+  val reads = mfAccess(km.bodies,id,false)
+  val writes = mfAccess(km.bodies,id,true)
+  var readOut = Buf<U64>()
+  var outside = Buf<U64>()
+  val pfx = mfGpuOutside(m.bodies,f.body,g.exit,readOut,outside)
+  outside.append(readOut)
+  outside.append(f.params)
+  outside.push(idx)
+  outside.append(chunks)
+  for (j in 0u64 until writes.len) {
+    if (mfHas(outside,writes[j])) { return ll3(b"the body assigns `",mfGpuName(f,writes[j]),b"`, which is declared outside the loop (§10.2: everything from outside is read-only)") }
+  }
+  var pre = Buf<FI>()
+  var moved = Buf<U64>()
+  var caps = Buf<U64>()
+  var bufs = Buf<FExtent>()
+  for (d in 0u64 until mfNext(f)) {
+    if (mfHas(reads,d) && !mfHas(writes,d) && d != idx && !mfHas(chunks,d)) {
+      var found = false
+      for (j in 0u64 until m.bodies[f.body].len) {
+        val i = m.bodies[f.body][j].share()
+        if (i is FI.Alloca && i.d == d) {
+          if (mfHas(readOut,d)) { bufs.push(FExtent(d,lword(1),i.size)) } else { pre.push(i); moved.push(d) }
+          found = true
+          break
+        }
+        if (i is FI.DataAddr && i.d == d) { pre.push(i); found = true; break }
+      }
+      if (!found) {
+        val ty = mfType(f,d)
+        val nm = mfGpuName(f,d)
+        if (ty.lanes != 0) { return ll3(b"the body captures `",nm,b"`, which is not a scalar") }
+        if (ty.w == 128) { return ll3(b"the body captures `",nm,b"`, a U128; capture its two halves instead") }
+        if (ty.w != 0) { caps.push(d) }
+        else {
+          for (q in 0u64 until g.extents.len) {
+            if (g.extents[q].id == d) { bufs.push(g.extents[q]); found = true; break }
+          }
+          if (!found) { return ll3(b"the body uses `",nm,b"`, memory from outside the loop that is neither a parameter nor a local array or record; bind it to a parameter or pass it as a chunk source (SPEC-v3 §5.3)") }
+        }
+      }
+    }
+  }
+  var derived = Buf<U64>()
+  for (j in 0u64 until bufs.len) { derived.push(bufs[j].id) }
+  for (j in 0u64 until all.len) {
+    val i = km.bodies[all[j].id][all[j].index].share()
+    if (i is FI.Addr && mfHit(i.addr.base,derived)) { derived.push(i.d) }
+    if (i is FI.Mov && mfHit(i.a,derived)) { derived.push(i.d) }
+  }
+  val ns = mfNames(m)
+  for (j in 0u64 until all.len) {
+    if (mfGpuWrites(m,ns,km.bodies[all[j].id][all[j].index],derived)) {
+      return b"the body writes memory from outside the loop; captured memory is read-only in a kernel (SPEC-v3 §5.3)"
+    }
+  }
+  val ws = mfAccess(m.bodies,f.body,true)
+  var wc = Buf<U64>.zeros(mfNext(f))
+  for (j in 0u64 until ws.len) { wc[ws[j]] += 1 }
+  var cloned = Buf<U64>()
+  for (j in 0u64 until pfx) {
+    val i = m.bodies[f.body][j].share()
+    if (mfSafePreDef(i)) {
+      var ds = Buf<U64>()
+      var ops = Buf<U64>()
+      mfWritesI(i,ds)
+      mfReadsI(i,ops)
+      val d = ds[0]
+      var ok = mfHas(caps,d) && !mfHas(f.params,d) && wc[d] == 1
+      for (q in 0u64 until ops.len) {
+        val x = ops[q]
+        ok = ok && mfHas(caps,x) && wc[x] == (if (mfHas(f.params,x)) 0u64 else 1u64)
+      }
+      if (ok) { cloned.push(d); pre.push(i) }
+    }
+  }
+  val k = st.kernels.len
+  val entry = ll4(b"gpu$",lnum(k),b"$",f.name)
+  var kf = mfFunc(entry.share())
+  kf.params.push(idx)
+  kf.params.append(chunks)
+  var capBufs = Buf<U64>()
+  var widths = Buf<U64>()
+  for (j in 0u64 until bufs.len) {
+    val v = bufs[j]
+    kf.params.push(v.id)
+    ro.push(v.id)
+    capBufs.push(v.stride)
+    args.push(lloc(v.id))
+    args.push(v.length)
+    ps.push(mfPtr())
+    ps.push(mfBv(64))
+  }
+  for (j in 0u64 until caps.len) {
+    val d = caps[j]
+    if (!mfHas(cloned,d)) {
+      val ty = mfType(f,d)
+      kf.params.push(d)
+      widths.push(ty.w)
+      args.push(lloc(d))
+      ps.push(ty)
+    }
+  }
+  kf.readOnly = ro
+  for (j in 0u64 until f.locals.len) {
+    var l = f.locals[j].share()
+    if (mfHas(kf.params,l.id)) { l.mutable = false; kf.locals.push(l) }
+    else { if (mfHas(reads,l.id) || mfHas(writes,l.id) || mfHas(moved,l.id)) { kf.locals.push(l) } }
+  }
+  if (count.w == 64 || (count.w == 0 && (count.v == idx.toU128() || mfHit(count,caps)))) {
+    val cmp = mfNext(f)
+    kf.locals.push(FLocal(cmp,b"gpu_i_lt_n",mfBv(1),false,0))
+    pre.push(FI.Bin(cmp,15,64,lloc(idx),count))
+    pre.push(FI.Assume(lloc(cmp),b"par(gpu) thread index < count"))
+  }
+  pre.append(km.bodies[id])
+  kf.body = mfBody(km.bodies,pre)
+  val cs = mfGpuReachable(m,mfGpuDirect(km.bodies,id))
+  for (j in 0u64 until cs.len) {
+    for (q in 0u64 until loops.len) {
+      if (feq(loops[q].func,cs[j].name)) { return ll3(b"the body calls `",cs[j].name,b"`, which contains a `par(gpu) for` (§10.2: no nested launch)") }
+    }
+  }
+  km.funcs.push(kf)
+  km.funcs.append(cs)
+  km.datas = m.datas.share()
+  km.sites = m.sites.share()
+  mfCompact(km)
+  val table = mfPrimTable(km)
+  km.primitives = table
+  val err = mfCheckProfile(g.pos,km,b"par(gpu)")
+  if (err.len > 0) { st.error = err; return Bytes() }
+  val name = ll5(prefix,b"_",mfGpuSanitize(f.name),b"_k",lnum(k))
+  st.kernels.push(MfKernel(name.share(),entry,km,strides,g.writable.share(),capBufs,widths,g.pos,f.name.share(),b"par(gpu)",1,Buf<Bytes>()))
+  st.imports.push(FImport(name.share(),b"env",ps,Buf<FTy>(),0,Buf<Bool>()))
+  for (j in 0u64 until moved.len) { st.moved.push(moved[moved.len-1-j]) }
+  out.push(FI.Extern(Buf<U64>(),name,args))
+  Bytes()
+}
+partial fun mfGpuRewrite(st: &mut MfGpuSt,m: &FModule,loops: &Buf<MfGpuLoop>,f: &FFunc,id: U64,prefix: &Bytes,bs: &mut Buf<Buf<FI>>): U64 {
+  var out = Buf<FI>()
+  for (j in 0u64 until m.bodies[id].len) {
+    if (st.error.len > 0) { break }
+    val i = m.bodies[id][j].share()
+    var found = false
+    if (i is FI.Block) {
+      for (k in 0u64 until loops.len) {
+        val g = loops[k].share()
+        if (feq(g.func,f.name) && feq(g.exit,i.label)) {
+          found = true
+          var msg = mfGpuInternal(f,b"the loop was not found")
+          if (m.bodies[i.body].len == 1) {
+            val lp = m.bodies[i.body][0].share()
+            if (lp is FI.Loop) {
+              if (!feq(lp.label,g.loop)) { msg = mfGpuInternal(f,b"loop label mismatch") }
+              else { msg = mfGpuOutline(st,m,loops,f,g,m.bodies[lp.body],prefix,out) }
+            }
+          }
+          if (msg.len > 0) { st.error = mfGpuError(g.pos,b"par(gpu)",msg) }
+          break
+        }
+      }
+    }
+    if (!found) {
+      if (i is FI.Switch) { out.push(i) }
+      else {
+        var ids = mfChildren(i)
+        for (q in 0u64 until ids.len) { ids[q] = mfGpuRewrite(st,m,loops,f,ids[q],prefix,bs) }
+        out.push(mfRebuild(i,ids))
+      }
+    }
+  }
+  mfBody(bs,out)
+}
+partial fun mfExtract(m: &mut FModule,loops: &Buf<MfGpuLoop>,prefix: &Bytes,kernels: &mut Buf<MfKernel>): Bytes {
+  if (loops.len == 0) { return Bytes() }
+  mfUnswitchModule(m,Buf<U64>())
+  var st = MfGpuSt(Buf<MfKernel>(),Buf<FImport>(),Buf<U64>(),Bytes())
+  var bs = m.bodies.share()
+  var fs = m.funcs.share()
+  for (j in 0u64 until fs.len) {
+    for (q in 0u64 until loops.len) {
+      if (feq(loops[q].func,fs[j].name)) {
+        st.moved = Buf<U64>()
+        val id = mfGpuRewrite(st,m,loops,fs[j],fs[j].body,prefix,bs)
+        if (st.error.len > 0) { return st.error.share() }
+        var body = Buf<FI>()
+        for (u in 0u64 until bs[id].len) {
+          val i = bs[id][u].share()
+          if (!(i is FI.Alloca && mfHas(st.moved,i.d))) { body.push(i) }
+        }
+        bs[id] = body
+        fs[j].body = id
+        break
+      }
+    }
+  }
+  if (st.kernels.len != loops.len) { return b"par(gpu): internal error: a loop reported by Lower was not found in the module" }
+  val ns = mfNames(m)
+  for (j in 0u64 until st.imports.len) {
+    val name = st.imports[j].name.share()
+    var clash = ns.find(name) != 0
+    for (q in 0u64 until m.imports.len) { if (feq(m.imports[q].name,name)) { clash = true } }
+    if (clash) { return ll3(b"par(gpu): the name `",name,b"` is reserved for a Metal launch stub") }
+  }
+  m.funcs = fs
+  m.bodies = bs
+  m.imports.append(st.imports)
+  mfCompact(m)
+  val table = mfPrimTable(m)
+  m.primitives = table
+  kernels = st.kernels.share()
+  Bytes()
+}

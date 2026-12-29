@@ -1,0 +1,145 @@
+package cleverc
+
+
+partial fun MfEnv.hasLocked(&this,id: U64,seen: &mut Buf<Bytes>): Bool {
+  val t = this.core.types[id].share()
+  if (t is MfTy.Array) { return this.hasLocked(t.elem,seen) }
+  if (t is MfTy.Buf) { return this.hasLocked(t.elem,seen) }
+  if (t is MfTy.Slice) { return this.hasLocked(t.elem,seen) }
+  if (t is MfTy.Tuple) {
+    for (j in 0u64 until t.elems.len) { if (this.hasLocked(t.elems[j],seen)) { return true } }
+  }
+  var name = Bytes()
+  if (t is MfTy.Record) {
+    if (lprefix(t.name,b"Locked$")) { return true }
+    name = t.name.share()
+  }
+  if (t is MfTy.Adt) {
+    for (j in 0u64 until t.args.len) { if (this.hasLocked(t.args[j],seen)) { return true } }
+    name = t.name.share()
+  }
+  if (name.len == 0 || mfNamed(seen,name)) { return false }
+  seen.push(name)
+  val lay = this.layout[id].share()
+  for (j in 0u64 until lay.fields.len) { if (this.hasLocked(lay.fields[j].ty,seen)) { return true } }
+  for (j in 0u64 until lay.variants.len) {
+    for (q in 0u64 until lay.variants[j].defn.fields.len) {
+      if (this.hasLocked(lay.variants[j].defn.fields[q].ty,seen)) { return true }
+    }
+  }
+  seen.truncate(seen.len-1)
+  false
+}
+partial fun MfEnv.holdsLocked(&this,id: U64): Bool {
+  for (j in 0u64 until this.core.program.datas.len) {
+    if (lprefix(this.core.program.datas[j].name,b"Locked$")) {
+      var seen = Buf<Bytes>()
+      return this.hasLocked(id,seen)
+    }
+  }
+  false
+}
+partial fun MfLower.taskEsz(&mut this,c: &MfEnv,id: U64): FOp {
+  val t = c.core.types[id].share()
+  if (t is MfTy.Buf && c.layout[t.elem].holdsHeap) { this.fail(b"not implemented yet: a Buf of heap elements sent between tasks") }
+  lword(c.flatEsz(id).toU128())
+}
+partial fun MfLower.crossing(&mut this,c: &MfEnv,f: &MfFunc,ops: &mut Buf<FOp>) {
+  if (lprefix(f.name,b"clv$start$") && f.isExtern && f.params.len == 1 && ops.len == 1 && c.core.types[f.params[0].ty].share() is MfTy.Record) {
+    val l = c.layout[f.params[0].ty].share()
+    for (j in 0u64 until l.fields.len) {
+      val ty = l.fields[j].ty
+      if (mfIsHeap(c.core.types[ty])) {
+        val h = this.fresh(mfPtr(),b"state",false)
+        val a = mfAddr(ops[0],l.offsets[j])
+        this.emit(FI.Load(h,64,a))
+        val u = this.fresh(mfPtr(),b"stateu",false)
+        val esz = this.taskEsz(c,ty)
+        this.emit(FI.Direct(mfOne(u),b"clv$buf$unique",mfArgs(lloc(h),esz)))
+        this.emit(FI.Store(64,a,lloc(u)))
+      }
+    }
+  }
+  if (lprefix(f.name,b"clv$chsend$") || lprefix(f.name,b"clv$send$") || (f.isExtern && f.isSuspend && mfSuffix(f.name,b"$spawn"))) {
+    var off = 0u64
+    for (j in 0u64 until f.params.len) {
+      val q = f.params[j].share()
+      val n = c.paramVTys(q).len
+      if (n == 1 && off < ops.len) {
+        if (mfIsHeap(c.core.types[q.ty]) && q.mode is MfBorrowMode.Own) {
+          val u = this.fresh(mfPtr(),b"sent",false)
+          val esz = this.taskEsz(c,q.ty)
+          this.emit(FI.Direct(mfOne(u),b"clv$buf$unique",mfArgs(ops[off],esz)))
+          ops[off] = lloc(u)
+        } else if (q.mode is MfBorrowMode.RefMut) { this.uniqueLeaves(c,q.ty,mfAddr(ops[off],0),b"lentu") }
+      }
+      off += n
+    }
+  }
+}
+partial fun MfEnv.crosses(&this): Bool {
+  for (j in 0u64 until this.core.program.funcs.len) {
+    val f = this.core.program.funcs[j].share()
+    if (f.isExtern && f.isSuspend) {
+      if (mfIsHeap(this.core.types[f.ret])) { return true }
+      for (q in 0u64 until f.params.len) { if (this.layout[f.params[q].ty].holdsHeap) { return true } }
+    }
+  }
+  false
+}
+partial fun MfEnv.lowerCoro(&this,m: &mut FModule,fuse: Bool): Bytes {
+  var susp = Buf<Bytes>()
+  var tasks = Buf<Bytes>()
+  var actors = Buf<MfActor>()
+  var own = Buf<MfOwnRec>()
+  val ns = mfNames(m)
+  for (j in 0u64 until this.core.program.funcs.len) {
+    val f = this.core.program.funcs[j].share()
+    if (f.isSuspend && !f.isExtern) {
+      susp.push(f.name.share())
+      if (this.funcs.find(ll2(f.name,b"$spawn")) != 0) { tasks.push(f.name.share()) }
+      val z = ns.find(f.name)
+      if (z != 0) {
+        var pidx = if (mfIsAgg(this.core.types[f.ret])) 1u64 else 0u64
+        var copies = Buf<MfLeaf>()
+        for (q in 0u64 until f.params.len) {
+          val p = f.params[q].share()
+          val ty = this.core.types[p.ty].share()
+          if (p.mode is MfBorrowMode.Own && (mfIsHeap(ty) || ty is MfTy.RawPtr)) { pidx += 1 }
+          else {
+            if (p.mode is MfBorrowMode.Own && mfIsAgg(ty) && pidx < m.funcs[z-1].params.len) {
+              copies.push(MfLeaf(m.funcs[z-1].params[pidx],this.layout[p.ty].size))
+            }
+            pidx += this.paramVTys(p).len
+          }
+        }
+        if (copies.len != 0) { own.push(MfOwnRec(f.name.share(),copies)) }
+      }
+    }
+    if (f.isExtern && lprefix(f.name,b"clv$start$")) {
+      val a = mfBytesPart(f.name,10,f.name.len)
+      val pre = ll3(b"clv$send$",a,b"$")
+      for (q in 0u64 until this.core.types.len) {
+        val ty = this.core.types[q].share()
+        if (ty is MfTy.Record && feq(ty.name,a)) {
+          val l = this.layout[q].share()
+          var info = MfActor(a.share(),l.size,l.offsets.share(),Buf<Bytes>(),Buf<U64>(),Buf<MfLeaf>(),Buf<MfMsg>())
+          for (k in 0u64 until this.core.program.funcs.len) {
+            val g = this.core.program.funcs[k].share()
+            if (lprefix(g.name,pre)) {
+              info.members.push(mfBytesPart(g.name,pre.len,g.name.len))
+              info.resultEsz.push(if (mfIsHeap(this.core.types[g.ret])) this.flatEsz(g.ret) else 0u64)
+            }
+          }
+          for (k in 0u64 until l.fields.len) {
+            val t = l.fields[k].ty
+            if (mfIsHeap(this.core.types[t])) { info.heapFields.push(MfLeaf(l.offsets[k],this.flatEsz(t))) }
+          }
+          actors.push(info)
+          break
+        }
+      }
+    }
+  }
+  mfCoro(m,susp,tasks,this.core.program.concSeed,actors,own,fuse)
+}

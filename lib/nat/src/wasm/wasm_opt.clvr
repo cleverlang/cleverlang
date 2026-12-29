@@ -1,0 +1,272 @@
+package natwasm
+import nat.*
+
+// The module pipeline before emission. It keeps what the exports reach and
+// runs the parent package's scalar passes on it. The passes that only pay on
+// a machine target (unrolling, vectorizing, module inlining, multiply-high
+// for division) stay out: V8 repeats them, and here they only add bytes.
+
+const EXPAND_SET: U64 = 64u64
+const EXPAND_COPY: U64 = 64u64
+
+partial fun wExported(m: &M, f: U64): Bool =
+  m.fExport[f] != 0u8 || (m.fFlags[f] & FF_EXPORT) != 0u64
+
+// Drop functions no export reaches through calls and function addresses.
+partial fun wasmPrune(m: &mut M) {
+  val nf = m.fName.len
+  var live = Bytes.zeros(nf)
+  var work = Buf<U32>()
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] != 0u8 && wExported(m, f)) { live[f] = 1u8; work.push(f.truncU32()) }
+  }
+  while (work.len > 0u64) {
+    val f = work[work.len - 1u64].toU64()
+    work.pop()
+    var b = m.fEntry[f]
+    while (b != NONE) {
+      if (m.bDead[b.toU64()] == 0u8) {
+        var v = m.bFirst[b.toU64()]
+        while (v != NONE) {
+          val i = v.toU64()
+          if (m.iOp[i] == O_CALL || m.iOp[i] == O_FADDR) {
+            val g = m.iImm[i]
+            if (live[g] == 0u8) {
+              live[g] = 1u8
+              if (m.fDefined[g] != 0u8) { work.push(g.truncU32()) }
+            }
+          }
+          v = m.iNext[i]
+        }
+      }
+      b = m.bNext[b.toU64()]
+    }
+  }
+  for (f in 0u64 until nf) { if (live[f] == 0u8) { m.fDefined[f] = 0u8 } }
+}
+
+// A memset, memcpy or memmove of the runtime with a small constant size
+// becomes loads and stores, which stack-slot promotion then sees through. A
+// copy reads everything before it writes, so overlap does not matter.
+partial fun wExpand(m: &mut M, f: U32, set: U32, copy: U32, move: U32) {
+  if (set == NONE && copy == NONE && move == NONE) { return }
+  var hit = false
+  val bs = m.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var v = m.bFirst[bs[k].toU64()]
+    while (v != NONE) {
+      val i = v.toU64()
+      val nx = m.iNext[i]
+      if (m.iOp[i] == O_CALL) {
+        val g = m.iImm[i].truncU32()
+        val x = m.iX[i]
+        if ((g == set || g == copy || g == move) && m.listLen(x) == 3u64 && m.isC(m.listAt(
+          x,
+          2u64
+        ))) {
+          val dst = m.listAt(x, 0u64)
+          val src = m.listAt(x, 1u64)
+          val n = m.cv(m.listAt(x, 2u64))
+          val fill = g == set
+          if (n <= (if (fill) EXPAND_SET else EXPAND_COPY) && (!fill || m.isC(src))) {
+            var vals = Buf<U32>()
+            for (pass in 0u64 until 2u64) {
+              var off = 0u64
+              var q = 0u64
+              while (off < n) {
+                val left = n - off
+                val t =
+                  if (left >= 8u64) T_I64 else if (left >= 4u64) T_I32 else if (left >= 2u64) T_I16 else T_I8
+                if (pass == 0u64) {
+                  val part =
+                    if (fill) m.before(
+                      v,
+                      O_CONST,
+                      t,
+                      NONE,
+                      NONE,
+                      ((m.cv(src) & 255u64) *% 0x0101010101010101u64) & tyMask(t)
+                    )
+                  else m.before(v, O_LOAD, t, src, NONE, off)
+                  vals.push(part)
+                } else { val s = m.before(v, O_STORE, T_VOID, vals[q], dst, off) }
+                off = off + tySize(t)
+                q = q + 1u64
+              }
+            }
+            // The call returned its destination.
+            m.iOp[i] = O_COPY
+            m.iTy[i] = T_I64
+            m.iA[i] = dst
+            m.iX[i] = 0u32
+            m.iImm[i] = 0u64
+            hit = true
+          }
+        }
+      }
+      v = nx
+    }
+  }
+  if (hit) { val c = m.simplifyPhis(f) }
+}
+
+// M.simplify turns division by a constant into a 128-bit product. Wasm has
+// no such product and V8 selects it by itself, so hide the divisor behind a
+// copy, which the phi pass removes again.
+// (x >> n) | (x << (bits - n)) is a rotation.
+partial fun wRotation(m: &mut M, i: U64) {
+  val bits = if (m.iTy[i] == T_I32) 32u64 else if (m.iTy[i] == T_I64) 64u64 else { return }
+  val down = m.iA[i].toU64()
+  val up = m.iB[i].toU64()
+  if (m.iOp[down] == O_SHL && m.iOp[up] == O_LSHR) { wRotationOf(m, i, up, down, bits) }
+  else if (m.iOp[down] == O_LSHR && m.iOp[up] == O_SHL) { wRotationOf(m, i, down, up, bits) }
+}
+
+partial fun wRotationOf(m: &mut M, i: U64, down: U64, up: U64, bits: U64) {
+  if (m.iA[down] != m.iA[up] || !m.isC(m.iB[down]) || !m.isC(m.iB[up])) { return }
+  val n = m.cv(m.iB[down])
+  if (n == 0u64 || n >= bits || m.cv(m.iB[up]) != bits - n) { return }
+  m.iOp[i] = O_ROTR
+  m.iA[i] = m.iA[down]
+  m.iB[i] = m.iB[down]
+}
+
+partial fun wSimplify(m: &mut M, f: U32, divides: Bool) {
+  var b = m.fEntry[f.toU64()]
+  while (b != NONE) {
+    if (m.bDead[b.toU64()] == 0u8) {
+      var v = m.bFirst[b.toU64()]
+      while (v != NONE) {
+        val i = v.toU64()
+        if (m.iOp[i] == O_OR) { wRotation(m, i) }
+        else if (divides && (m.iOp[i] == O_UDIV || m.iOp[i] == O_UREM) && m.isC(m.iB[i])) {
+          val d = m.cv(m.iB[i]) & tyMask(m.iTy[i])
+          if (d != 0u64 && !isPow2(d)) {
+            val h = m.before(v, O_COPY, m.iTy[i], m.iB[i], NONE, 0u64)
+            m.iB[i] = h
+          }
+        }
+        v = m.iNext[i]
+      }
+    }
+    b = m.bNext[b.toU64()]
+  }
+  val n = m.simplify(f)
+}
+
+partial fun wDivides(m: &M, f: U32): Bool {
+  var b = m.fEntry[f.toU64()]
+  while (b != NONE) {
+    var v = m.bFirst[b.toU64()]
+    while (v != NONE) {
+      val i = v.toU64()
+      if (m.iOp[i] == O_UDIV || m.iOp[i] == O_UREM) { return true }
+      v = m.iNext[i]
+    }
+    b = m.bNext[b.toU64()]
+  }
+  false
+}
+
+partial fun wScalar(m: &mut M, f: U32, flags: U64, divides: Bool) {
+  val branched = (flags & HAS_BRANCH) != 0u64
+  val a = m.sccp(f)
+  wSimplify(m, f, divides)
+  if (divides || branched || (flags & HAS_PHI) != 0u64) { val p = m.simplifyPhis(f) }
+  val g = m.gvn(f)
+  val d = m.dce(f)
+  if ((flags & (HAS_BRANCH | HAS_TRAPS)) != 0u64) { val e = m.factsElim(f) }
+  if (branched) {
+    val s = m.simplifyCfg(f)
+    if (m.ifConvert(f) > 0u64) {
+      val s2 = m.simplifyCfg(f)
+      wSimplify(m, f, divides)
+      if (divides) { val p = m.simplifyPhis(f) }
+    }
+  }
+}
+
+const W_INLINE: U64 = 40u64
+
+// 1 for a function that is worth copying into a loop: a leaf of a few instructions.
+partial fun wTiny(m: &M, f: U32): U8 {
+  if (m.fDefined[f.toU64()] == 0u8 || (m.fFlags[f.toU64()] & FF_NOINLINE) != 0u64) { return 0u8 }
+  if (m.instCount(f) > W_INLINE || m.hasCalls(f) || m.hasLoop(f)) { return 0u8 }
+  1u8
+}
+
+// V8 inlines hot calls itself, within a budget that a comparator or accessor called all over
+// a loop can exceed. Copy only tiny leaves, and only into loops: elsewhere the call is
+// smaller and does not matter.
+partial fun wInline(m: &mut M, f: U32, tiny: &Buf<U8>): Bool {
+  var c = newCfg()
+  m.computeCfg(f, c)
+  var loops = newLoops()
+  m.findLoops(f, c, loops)
+  var calls = Buf<U32>()
+  var head = Buf<U32>()
+  var next = Buf<U32>()
+  for (k in 0u64 until c.rpo.len) {
+    val b = c.rpo[k].toU64()
+    val hot = loops.depth[m.lb(b)] > 0u32
+    var i = m.bFirst[b]
+    while (i != NONE) {
+      val x = i.toU64()
+      if (m.iOp[x] == O_RES2) { m.linkRes2(head, next, m.iA[x], i) }
+      if (hot && m.iOp[x] == O_CALL && tiny[m.iImm[x]] != 0u8 && m.iImm[x] != f.toU64()) { calls.push(i) }
+      i = m.iNext[x]
+    }
+  }
+  if (calls.len == 0u64) { return false }
+  var forward = m.fwdNew(f)
+  for (k in 0u64 until calls.len) {
+    val g = m.iImm[calls[k].toU64()]
+    var dropped = 0u64
+    val added = m.inlineCall(f, calls[k], forward, head, next, dropped)
+    m.fFlags[f.toU64()] = m.fFlags[f.toU64()] | (m.fFlags[g] & FF_MAYALIAS)
+  }
+  m.fwdFinish(f, forward)
+  true
+}
+
+partial fun wOptimizeFn(m: &mut M, f: U32, set: U32, copy: U32, move: U32) {
+  val flags = m.fnFlags(f)
+  m.fn_flags[f.toU64()] = flags
+  val divides = wDivides(m, f)
+  if ((flags & HAS_CALLS) != 0u64) { wExpand(m, f, set, copy, move) }
+  if ((flags & HAS_ALLOCA) != 0u64) { val s = m.sroa(f) }
+  wScalar(m, f, flags, divides)
+  if ((flags & HAS_LOOPS) != 0u64) {
+    val h = m.licm(f)
+    if ((flags & HAS_TRAPS) != 0u64) { val e = m.bce(f) }
+    wSimplify(m, f, divides)
+    val p = m.simplifyPhis(f)
+    val g = m.gvn(f)
+    val s = m.simplifyCfg(f)
+  }
+  val d = m.dce(f)
+}
+
+partial fun wasmOptimize(m: &mut M) {
+  wasmPrune(m)
+  m.foldIdentical()
+  val set = m.findFn(b"__rt_memset")
+  val copy = m.findFn(b"__rt_memcpy")
+  val move = m.findFn(b"__rt_memmove")
+  val verify = m.regs[R_VERIFY]
+  m.regs[R_VERIFY] = 0u64
+  for (f in 0u64 until m.fName.len) {
+    if (m.fDefined[f] != 0u8) { wOptimizeFn(m, f.truncU32(), set, copy, move) }
+  }
+  // Decide first: the callees change size as they are optimized.
+  var tiny = Buf<U8>()
+  for (f in 0u64 until m.fName.len) { tiny.push(wTiny(m, f.truncU32())) }
+  for (f in 0u64 until m.fName.len) {
+    if (m.fDefined[f] != 0u8 && (m.fn_flags[f] & (HAS_CALLS | HAS_LOOPS)) == (HAS_CALLS | HAS_LOOPS)) {
+      if (wInline(m, f.truncU32(), tiny)) { wOptimizeFn(m, f.truncU32(), NONE, NONE, NONE) }
+    }
+  }
+  m.regs[R_VERIFY] = verify
+  wasmPrune(m)
+  wasmVectors(m)
+}

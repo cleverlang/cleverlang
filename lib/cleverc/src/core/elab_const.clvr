@@ -1,0 +1,318 @@
+package cleverc
+
+import self.wire.{wireCompileMono,wireInterp}
+
+import self.wire.{wireEvents}
+
+// Elab.lean 2820–2984 and 10251–10265.
+enum CompileOutcome { Value(val id: U64), Trap(val reason: Bytes) }
+data CompileRoot(val name: Bytes,val path: Buf<Bytes>)
+data BindingEvents(val bound: Buf<Bytes>,val used: Buf<Bytes>,val useTypes: Buf<U64>,val hasReturn: Bool)
+data MacroResult(val value: U64,val arena: CoreArena)
+data ConstInit(val init: U64,val calls: Buf<NamePos>)
+
+// Comptime.notCallable
+fun notCallable(d: &FunDecl): Bytes? {
+  if (d.isExtern) {
+    return Some(coreEnclose(b"`",d.name,b"` is an `extern fun`; compile-time code has no capabilities and calls no host function (SPEC-v3 §7.3)"))
+  }
+  val cap = d.capOf.share()
+  if (cap != null) {
+    return Some(coreEnclose(b"`",d.name,b"` is a capability member; compile-time code has no capabilities (SPEC-v3 §7.3)"))
+  }
+  if (d.isPartial && !d.isComptime) {
+    return Some(coreEnclose(b"`",d.name,b"` is a `partial fun` (the program fragment); only a `comptime partial fun` may run at compile time (SPEC-v3 §7.3)"))
+  }
+  null
+}
+fun St.lookupEdges(&this,n: &Bytes): Buf<NamePos> {
+  for (k in 0u64 until this.t.callGraph.len) {
+    val i = this.t.callGraph.len - 1u64 - k
+    if (coreEq(this.t.callGraph[i].name,n)) { return this.t.callGraph[i].edges.share() }
+  }
+  Buf<NamePos>()
+}
+fun St.lookupFunDecl(&this,n: &Bytes): FunDecl? {
+  val k = this.findDecl(n)
+  if (k != null) {
+    val x = this.decls[k].extra.share()
+    if (x is DeclExtra.Func) { return Some(x.d.share()) }
+  }
+  null
+}
+fun St.compileTargets(&this,seen: &Buf<Bytes>): Buf<Bytes> {
+  var next = Buf<Bytes>()
+  for (i in 0u64 until this.t.instances.len) {
+    val inst = this.t.instances[i].share()
+    if (coreContains(seen,inst.base) && !coreContains(seen,inst.name)) { next.push(inst.name.share()) }
+  }
+  for (i in 0u64 until this.impls.len) {
+    val tr = this.impls[i].traitName.share()
+    val ti = this.findTrait(tr)
+    if (ti != null) {
+      for (j in 0u64 until this.traits[ti].methods.len) {
+        val m = this.traits[ti].methods[j].name.share()
+        if (coreContains(seen,coreEnclose(tr,b".",m))) { next.push(traitImplName(tr,m,this.impls[i].headName)) }
+      }
+    }
+  }
+  next
+}
+partial fun ElabContext.evalAtCompileTime(&mut this,h: &ResolveHooks,c: &Bytes,pos: Pos,ty: U64,
+    init: U64,roots: &Buf<NamePos>): Result<U64,Bytes> {
+  var seen = Buf<Bytes>()
+  var usesComptime = false
+  var todo = Buf<CompileRoot>()
+  var path = Buf<Bytes>()
+  path.push(corePart(c,0u64,c.len))
+  var names = Buf<Bytes>()
+  for (i in 0u64 until roots.len) {
+    if (!coreContains(names,roots[i].name)) {
+      names.push(roots[i].name.share())
+      todo.push(CompileRoot(roots[i].name.share(),path.share()))
+    }
+  }
+  var cursor = 0u64
+  while (cursor < todo.len) {
+    val f = todo[cursor].name.share()
+    path = todo[cursor].path.share()
+    cursor = cursor+1u64
+    if (!coreContains(seen,f)) {
+      seen.push(f.share())
+      path.push(f.share())
+      if (coreContains(this.s.funBusy,f)) {
+        path.push(corePart(c,0u64,c.len))
+        val chain = coreJoin(path,b" → ")
+        return Err(pos.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cyclic constant: `",c,b"` calls `"),f,b"`, which uses `"),c,b"` ("),chain,b")")))
+      }
+      val d = this.s.lookupFunDecl(f)
+      if (d == null) { return Err(pos.errorAt(coreEnclose(b"unknown function `",f,b"`"))) }
+      val why = notCallable(d)
+      if (why != null) { return Err(pos.errorAt(coreCat(coreEnclose(coreEnclose(b"compile-time evaluation of `",c,b"` reaches `"),f,b"`: "),why))) }
+      if (d.isComptime) { usesComptime = true }
+      this.s.ctStack = corePrepend(f.share(),this.s.ctStack)
+      val done = this.elabFunc(h,d)?
+      this.s.ctStack = eraseName(this.s.ctStack,f)
+      val edges = this.s.lookupEdges(f)
+      for (i in 0u64 until edges.len) { todo.push(CompileRoot(edges[i].name.share(),path.share())) }
+    }
+  }
+  var fn = coreFunc(coreCat(c,b"$ct"),Buf<Param>(),ty,Some(init))
+  fn.pos = pos
+  var prog = coreProgram()
+  var rounds = 0u64
+  while (true) {
+    var todo2 = this.s.compileTargets(seen)
+    var more = false
+    var k = 0u64
+    while (k < todo2.len) {
+      val g = todo2[k].share()
+      k = k+1u64
+      if (!coreContains(seen,g)) {
+        val d = this.s.lookupFunDecl(g)
+        if (d != null) {
+          val why = notCallable(d)
+          if (why != null) { return Err(pos.errorAt(coreCat(coreEnclose(coreEnclose(b"compile-time evaluation of `",c,b"` reaches `"),g,b"`: "),why))) }
+          seen.push(g.share())
+          val done = this.elabFunc(h,d)?
+          more = true
+          val edges = this.s.lookupEdges(g)
+          for (i in 0u64 until edges.len) { todo2.push(edges[i].name.share()) }
+        }
+      }
+    }
+    val st = this.s.share()
+    val tables = this.monoTables(h)?
+    var p = coreProgram()
+    p.datas = st.datas.share()
+    for (i in 0u64 until st.t.funcs.len) {
+      if (coreContains(seen,st.t.funcs[i].name)) {
+        if (st.t.funcs[i].tparams.len == 0u64) { p.funcs.push(st.t.funcs[i].share()) }
+        else { p.generics.push(st.t.funcs[i].share()) }
+      }
+    }
+    p.funcs.push(fn.share())
+    p.instances = st.t.instances.share()
+    p.traits = tables.traits.share()
+    p.impls = tables.impls.share()
+    p.genericImpls = tables.generics.share()
+    rounds = rounds+1u64
+    val r = wireCompileMono(this.a,p)
+    when (r) {
+      is Ok -> {
+        prog = r.value.share()
+        prog.consts = Buf<Const>()
+        for (i in 0u64 until st.consts.len) { prog.consts.push(st.consts[st.consts.len-1u64-i].share()) }
+        if (!more) { break }
+      }
+      is Err -> {
+        if (!more || rounds > 100u64) { return Err(pos.errorAt(coreCat(coreEnclose(b"compile-time evaluation of `",c,b"` failed: "),r.error))) }
+      }
+    }
+  }
+  val res = wireInterp(this.a,prog,fn.name,100000000u64)
+  when (res) {
+    is Ok -> {
+      val result = res.value.share()
+      when (result) {
+        is CompileOutcome.Value -> {
+          if (!usesComptime) { this.s.ctFuncs.push(NamedFunc(corePart(c,0u64,c.len),fn)) }
+          Ok(result.id)
+        }
+        is CompileOutcome.Trap -> Err(pos.errorAt(coreCat(b"compile-time evaluation trapped: ",result.reason)))
+      }
+    }
+    is Err -> {
+      if (corePrefix(res.error,b"Interp: out of fuel")) {
+        return Err(pos.errorAt(coreEnclose(b"compile-time evaluation of `",c,b"` exceeded its budget of 10^8 instructions")))
+      }
+      Err(pos.errorAt(coreCat(coreEnclose(b"compile-time evaluation of `",c,b"` failed: "),res.error)))
+    }
+  }
+}
+partial fun ElabContext.constInit(&mut this,h: &ResolveHooks,e: U64,ty: U64): Result<ConstInit,Bytes> {
+  val saved = this.s.f.share()
+  this.s.f = emptyFState()
+  this.s.f.ctx = Ctxt.ConstInit
+  val init = this.elabExpr(h,e,Some(ty))?
+  val calls = this.s.f.calls.share()
+  this.s.f = saved
+  Ok(ConstInit(init,calls))
+}
+partial fun ElabContext.elabConstant(&mut this,h: &ResolveHooks,n: &Bytes,d: &ConstDecl): Result<Const,Bytes> {
+  this.s.constBusy = corePrepend(corePart(n,0u64,n.len),this.s.constBusy)
+  this.s.ctStack = corePrepend(corePart(n,0u64,n.len),this.s.ctStack)
+  val label = this.resolveTyAt(h,TyUse.ConstTy,d.ty)?
+  val ty = label.ty
+  val out = this.constInit(h,d.value,ty)?
+  val init = out.init
+  val pos = this.sx.exprs[d.value].position()
+  val ro = this.a.types.roConstTy(ty)
+  if (ro && !this.a.roLitE(init)) {
+    val prefix = coreCat(coreEnclose(b"the initializer of the constant `",n,b"` of type "),this.a.types.render(ty))
+    return Err(pos.errorAt(coreCat(prefix,b" must be a literal (`b\"..\"`, `x\"..\"`, a string without `${..}`, or an array literal of those): a heap constant is immortal static data")))
+  }
+  var v = 0u64
+  if (ro) { v = this.a.roLitValue(init) }
+  else if (out.calls.len == 0u64) {
+    val cv = this.s.cvals.share()
+    val r = this.a.evalClosed(cv,init,h.prims.share())
+    when (r) {
+      is Ok -> { v = r.value }
+      is Err -> { return Err(d.pos.errorAt(coreCat(coreEnclose(b"cannot evaluate constant `",n,b"` at compile time: "),r.error))) }
+    }
+  } else { v = this.evalAtCompileTime(h,n,pos,ty,init,out.calls)? }
+  val c = Const(d.pos,corePart(n,0u64,n.len),ty,init,v)
+  this.s.consts = corePrepend(c.share(),this.s.consts)
+  this.s.cvals = corePrepend(NamedValue(c.name.share(),v),this.s.cvals)
+  var found = false
+  for (i in 0u64 until this.s.constIx.len) { if (coreEq(this.s.constIx[i].name,n)) { found = true; break } }
+  if (!found) { this.s.constIx.push(NamedConst(c.name.share(),c.share())) }
+  this.s.constBusy = eraseName(this.s.constBusy,n)
+  this.s.ctStack = eraseName(this.s.ctStack,n)
+  Ok(c)
+}
+partial fun ElabContext.getConst(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<Const,Bytes> {
+  val cached = this.s.cachedConst(n)
+  if (cached != null) { return Ok(cached) }
+  if (coreContains(this.s.constBusy,n)) {
+    val chain = cycleText(this.s.ctStack,n)
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"constant `",n,b"` is defined in terms of itself ("),chain,b")")))
+  }
+  val k = this.s.findDecl(n)
+  if (k != null) {
+    val x = this.s.decls[k].extra.share()
+    if (x is DeclExtra.Const) {
+      val r = this.elabConstant(h,n,x.d)
+      if (r is Err) { return Err(inInstance(n,r.error)) }
+      return r
+    }
+  }
+  Err(p.errorAt(coreEnclose(b"unknown constant `",n,b"`")))
+}
+
+partial fun ElabContext.bindRoConsts(&mut this,h: &ResolveHooks): Result<Bool,Bytes> {
+  val prior = this.s.roNames.share()
+  var names = Buf<Bytes>()
+  if (prior != null) { names = prior.share() }
+  else {
+    for (i in 0u64 until this.s.decls.len) {
+      val x = this.s.decls[i].extra.share()
+      if (x is DeclExtra.Const) { if (this.sx.roConstSyntax(x.d.ty)) { names.push(x.d.name.share()) } }
+    }
+    this.s.roNames = Some(names.share())
+  }
+  if (names.len == 0u64) { return Ok(true) }
+  var ro = Buf<NamedLocal>()
+  var ls = Buf<NamedConst>()
+  val p = Pos(0u64,0u64)
+  for (i in 0u64 until names.len) {
+    val n = names[i].share()
+    if (!coreContains(this.s.constBusy,n)) {
+      val field = this.thisFieldName(h,p,n)?
+      if (field == null) {
+        val saved = this.mark()
+        val r = this.getConst(h,p,n)
+        when (r) {
+          is Err -> { this.rollback(saved) }
+          is Ok -> {
+            val c = r.value.share()
+            if (this.a.types.roConstTy(c.ty)) {
+              val u = coreCat(n,b"'ro")
+              ro.push(NamedLocal(n,Local(u.share(),c.ty,LocalKind.Val,c.pos)))
+              ls.push(NamedConst(u,c))
+            }
+          }
+        }
+      }
+    }
+  }
+  this.s.f.scopes = corePrepend(ro,this.s.f.scopes)
+  ls.append(this.s.f.roLocals)
+  this.s.f.roLocals = ls
+  Ok(true)
+}
+fun CoreArena.prependLets(&mut this,ss: Buf<U64>,e: U64): U64 {
+  if (ss.len == 0u64) { return e }
+  val x = this.exprs[e].share()
+  if (x is Expr.Block) {
+    var stmts = ss
+    stmts.append(x.stmts)
+    return this.addExpr(Expr.Block(x.ty,stmts,x.result))
+  }
+  this.addExpr(Expr.Block(x.typeId(),ss,e))
+}
+partial fun ElabContext.wrapRoLets(&mut this,h: &ResolveHooks,e: U64): U64 {
+  val ro = this.s.f.roLocals.share()
+  if (ro.len == 0u64) { return e }
+  val evs = wireEvents(this.a,e)
+  var lets = Buf<U64>()
+  var seen = Buf<Bytes>()
+  for (i in 0u64 until ro.len) {
+    val u = ro[i].name.share()
+    if (!coreContains(seen,u)) {
+      seen.push(u.share())
+      if (coreContains(evs.used,u) && !coreContains(evs.bound,u)) {
+        val c = ro[i].c.share()
+        lets.push(this.a.addStmt(Stmt.Let(c.pos,u,c.ty,false,c.init)))
+      }
+    }
+  }
+  this.a.prependLets(lets,e)
+}
+partial fun evalMacroCall(syntax: SyntaxArena,program: SyntaxProgram,e: U64,platform: Platform,h: &ProgramHooks): Result<MacroResult,Bytes> {
+  var sx = syntax
+  val whole = sx.completeDecls(program,h)
+  val d = Desugared(sx.valueNews(whole),h.traits.share(),h.impls.share())
+  var st = initSt(d.program.decls.share(),platform)
+  st.traits = d.traits.share()
+  st.impls = d.impls.share()
+  st.fillCaps(sx)
+  var ctx = ElabContext(st,coreArena(),sx)
+  val byte = ctx.a.types.intern(Ty.Uint(Width.W8))
+  val ty = ctx.a.types.intern(Ty.Buf(byte))
+  val out = ctx.constInit(h.resolve,e,ty)?
+  val pos = ctx.sx.exprs[e].position()
+  val v = ctx.evalAtCompileTime(h.resolve,b"generate",pos,ty,out.init,out.calls)?
+  Ok(MacroResult(v,ctx.a.share()))
+}

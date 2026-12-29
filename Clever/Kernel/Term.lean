@@ -121,6 +121,21 @@ def BOp.eval : BOp → BitVec w → BitVec w → BitVec w
   | .shl, a, b => a <<< b
   | .lshr, a, b => a >>> b
 
+/-- A shared definition can evaluate a shift even on a path where the source
+traps first. Avoid constructing a huge Nat before truncation in the evaluator. -/
+private def BOp.evalBounded (op : BOp) (x y : BitVec w) : BitVec w :=
+  match op with
+  | .shl => if w ≤ y.toNat then 0#w else x <<< y
+  | _ => op.eval x y
+
+@[csimp] theorem BOp.eval_eq_evalBounded : @BOp.eval = @BOp.evalBounded := by
+  funext w op x y
+  cases op <;> try rfl
+  simp only [BOp.eval, BOp.evalBounded, BitVec.shiftLeft_eq']
+  split
+  · exact BitVec.shiftLeft_eq_zero (by assumption)
+  · rfl
+
 def COp.eval : COp → BitVec w → BitVec w → Bool
   | .eq, a, b => a == b
   | .ult, a, b => a.ult b

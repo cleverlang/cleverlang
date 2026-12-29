@@ -1,0 +1,84 @@
+package cleverc
+
+partial fun mpKernelIsCapTy(p: &MpProgram, id: U64): Bool {
+  val t = p.ir.ty(id)
+  if (t.kind == "record") { return mpFindPair(p.caps, t.name) != 0 }
+  if (t.kind == "array" || t.kind == "slice" || t.kind == "tuple") {
+    for (i in 0u64 until t.args.len) { if (mpKernelIsCapTy(p, t.args[i])) { return true } }
+  }
+  false
+}
+// Walk.Program.reach, with the leftmost callee at the top of the stack.
+partial fun mpReach(p: &MpProgram, roots: &Buf<String>): Buf<String> {
+  var seen = Buf<String>()
+  var work = Buf<String>()
+  for (i in 0u64 until roots.len) { work.push(roots[roots.len - 1 - i].share()) }
+  while (work.len != 0) {
+    val n = work.pop()!!
+    if (!mpHas(seen, n)) {
+      seen.push(n.share())
+      val j = mpFuncIdx(p.funcs, n)
+      if (j != 0) {
+        val cs = mpCallees(p.ir, mpCode(p.funcs[j - 1], false))
+        for (k in 0u64 until cs.len) { work.push(cs[cs.len - k - 1].share()) }
+      }
+    }
+  }
+  seen
+}
+partial fun mpKernelCheck(p: &MpProgram): String {
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (f.flags.isKernel) {
+      val prefix = "kernel fun ${f.name}: "
+      if (f.flags.isExtern) { return mpError(f.pos, "${prefix}a `kernel fun` needs a body") }
+      var roots = Buf<String>()
+      roots.push(f.name.share())
+      val names = mpReach(p, roots)
+      for (j in 0u64 until names.len) {
+        val idx = mpFuncIdx(p.funcs, names[j])
+        if (idx != 0) {
+          val callee = p.funcs[idx - 1].share()
+          val n = callee.name.share()
+          if (callee.flags.isExtern) { return mpError(
+            f.pos,
+            "${prefix}calls the extern function `${n}`, which cannot run on the GPU"
+          ) }
+          if (callee.flags.isPartial || callee.eff.isPartial) { return mpError(
+            f.pos,
+            "${prefix}`${n}` is a `partial fun`; GPU code is total"
+          ) }
+          if (callee.recGroup.len != 0) { return mpError(
+            f.pos,
+            "${prefix}`${n}` is recursive; GPU code has no call stack for recursion"
+          ) }
+          for (k in 0u64 until callee.params.len) {
+            val q = callee.params[k].share()
+            if (mpIsHeap(p.ir, q.ty)) {
+              val ty = mpTyText(p.ir, q.ty)
+              return mpError(
+                f.pos,
+                "${prefix}parameter `${q.name}` of `${n}` is a heap value (${ty}); GPU code cannot allocate or free"
+              )
+            }
+            if (mpKernelIsCapTy(
+              p,
+              q.ty
+            )) { return mpError(
+              f.pos,
+              "${prefix}parameter `${q.name}` of `${n}` is a capability; GPU code has no host to act on"
+            ) }
+          }
+          if (mpIsHeap(p.ir, callee.ret)) {
+            val ty = mpTyText(p.ir, callee.ret)
+            return mpError(
+              f.pos,
+              "${prefix}`${n}` returns a heap value (${ty}); GPU code cannot allocate or free"
+            )
+          }
+        }
+      }
+    }
+  }
+  ""
+}

@@ -1,0 +1,288 @@
+package cleverc
+
+partial fun mpTyList(ir: &MpIR, args: &Buf<U64>): String {
+  var b = Bytes()
+  for (i in 0u64 until args.len) {
+    if (i > 0) { b.append(b", ") }
+    val s = mpTyText(ir, args[i])
+    b.append(s.utf8)
+  }
+  String.fromUtf8(b)!!
+}
+partial fun mpInstName(ir: &MpIR, g: &String, args: &Buf<U64>): String {
+  val a = mpTyList(ir, args)
+  "${g}<${a}>"
+}
+partial fun mpTyText(ir: &MpIR, id: U64): String =
+  mpTyTextOf(ir, ir.tys[id - 1], ir.tys[id - 1].kind)
+partial fun mpTyTextOf(ir: &MpIR, t: &MpTy, k: &String): String {
+  if (k == "bool") { return "Bool" }
+  if (k == "unit") { return "Unit" }
+  if (k == "uint") { return "U${t.w}" }
+  if (k == "sint") { return "I${t.w}" }
+  if (k == "float") { return if (t.fast) "FastF32" else "F${t.w}" }
+  if (k == "str") { return "String" }
+  if (k == "rawPtr") { return "RawPtr" }
+  if (k == "vec") { return "Vec<U${t.w}, ${t.n}>" }
+  val a = mpTyList(ir, t.args)
+  if (k == "tuple") { return "(${a})" }
+  if (k == "array") { return "Array<${a}, ${t.n}>" }
+  if (k == "slice") { return "Slice<${a}>" }
+  if (k == "buf") {
+    val byte = ir.tys[t.args[0] - 1].w == 8 && mpSame(ir.tys[t.args[0] - 1].kind, "uint")
+    return if (byte) "Bytes" else "Buf<${a}>"
+  }
+  val n = mpCopy(t.name)
+  if (k == "adt" && t.args.len != 0) {
+    if (n == "Option" && t.args.len == 1) { return "${a}?" }
+    if (n == "std\$Map" && t.args.len == 2) { return "Map<${a}>" }
+    if (n == "std\$Set" && t.args.len == 1) { return "Set<${a}>" }
+    if (mpStarts(n, "Tuple\$")) { return "(${a})" }
+    return "${n}<${a}>"
+  }
+  n
+}
+partial fun mpTyEq(ir: &MpIR, a: U64, b: U64): Bool {
+  if (a == b) { return true }
+  if (a == 0 || b == 0) { return false }
+  mpTyEqOf(ir, ir.tys[a - 1], ir.tys[b - 1])
+}
+partial fun mpTyEqOf(ir: &MpIR, t: &MpTy, u: &MpTy): Bool {
+  if (t.w != u.w || t.n != u.n || t.fast != u.fast || t.args.len != u.args.len || !mpSame(
+    t.kind,
+    u.kind
+  ) ||
+      !mpSame(t.name, u.name)) { return false }
+  for (i in 0u64 until t.args.len) { if (!mpTyEq(ir, t.args[i], u.args[i])) { return false } }
+  true
+}
+partial fun mpHasTvar(ir: &MpIR, args: &Buf<U64>): Bool {
+  for (i in 0u64 until args.len) {
+    val t = ir.ty(args[i])
+    if (t.kind == "tvar" || mpHasTvar(ir, t.args)) { return true }
+  }
+  false
+}
+partial fun mpTotal(ir: &MpIR, args: &Buf<U64>): U64 {
+  var size = args.len
+  for (i in 0u64 until args.len) { size = size + mpTotal(ir, ir.tys[args[i] - 1].args) }
+  size
+}
+partial fun mpBufBad(ir: &MpIR, id: U64, inner: Bool): U64 {
+  val t = ir.ty(id)
+  if (inner && (t.kind == "slice" || t.kind == "unit")) { return id }
+  for (i in 0u64 until t.args.len) {
+    val u = mpBufBad(ir, t.args[i], inner || t.kind == "buf")
+    if (u != 0) { return u }
+  }
+  0
+}
+partial fun mpLookup(s: &Buf<MpBinding>, name: &String): U64 {
+  for (i in 0u64 until s.len) { if (s[i].name == name) { return s[i].ty } }
+  0
+}
+partial fun mpZip(s: &mut Buf<MpBinding>, ns: &Buf<String>, a: U64, ts: &Buf<U64>, b: U64) {
+  var i = 0u64
+  while (a + i < ns.len && b + i < ts.len) {
+    s.push(MpBinding(ns[a + i].share(), ts[b + i]))
+    i = i + 1
+  }
+}
+partial fun mpMatch(
+  ir: &MpIR,
+  vars: &Buf<String>,
+  s: &mut Buf<MpBinding>,
+  pat: U64,
+  id: U64
+): Bool {
+  val p = ir.ty(pat)
+  val t = ir.ty(id)
+  if (p.kind == "tvar" && mpHas(vars, p.name)) {
+    val u = mpLookup(s, p.name)
+    if (u != 0) { return mpTyEq(ir, u, id) }
+    s.push(MpBinding(p.name.share(), id))
+    return true
+  }
+  if (p.kind != t.kind || p.name != t.name || p.n != t.n || p.w != t.w || p.fast != t.fast || p.args.len != t.args.len) { return false }
+  for (i in 0u64 until p.args.len) {
+    if (!mpMatch(ir, vars, s, p.args[i], t.args[i])) { return false }
+  }
+  true
+}
+partial fun mpMatchTy(
+  ir: &MpIR,
+  vars: &Buf<String>,
+  sigma: &Buf<MpBinding>,
+  pat: U64,
+  id: U64
+): Buf<MpBinding>? {
+  var s = sigma.share()
+  if (!mpMatch(ir, vars, s, pat, id)) { return null }
+  Some(s)
+}
+partial fun mpGeneric(ds: &Buf<MpData>, name: &String): U64 {
+  for (i in 0u64 until ds.len) { if (ds[i].tparams.len > 0 && ds[i].name == name) { return i + 1 } }
+  0
+}
+partial fun mpGenericUses(ir: &MpIR, ds: &Buf<MpData>, id: U64, todo: &mut Buf<MpInst>) {
+  val t = ir.ty(id)
+  for (i in 0u64 until t.args.len) { mpGenericUses(ir, ds, t.args[i], todo) }
+  if (t.kind == "adt" && mpGeneric(ds, t.name) != 0 && !mpHasTvar(ir, t.args)) {
+    val n = mpInstName(ir, t.name, t.args)
+    todo.push(MpInst(n, t.name.share(), t.args.share()))
+  }
+}
+partial fun mpMapTy(
+  ir: &mut MpIR,
+  ds: &Buf<MpData>,
+  mode: &String,
+  s: &Buf<MpBinding>,
+  id: U64
+): U64 {
+  if (mode == "erase") { return mpEraseTy(ir, id) }
+  if (id == 0 || (mode != "subst" && mode != "inst")) { return id }
+  val t = ir.ty(id)
+  if (mode == "subst" && t.kind == "tvar") {
+    val u = mpLookup(s, t.name)
+    return if (u == 0) id else u
+  }
+  if (mode == "inst" && t.kind == "adt") {
+    val j = mpGeneric(ds, t.name)
+    if (j != 0 && !mpHasTvar(ir, t.args)) {
+      val n = mpInstName(ir, t.name, t.args)
+      return ir.basic(if (ds[j - 1].isEnum) "adt" else "record", n)
+    }
+  }
+  var args = Buf<U64>()
+  var changed = false
+  for (i in 0u64 until t.args.len) {
+    val u = mpMapTy(ir, ds, mode, s, t.args[i])
+    if (u != t.args[i]) { changed = true }
+    args.push(u)
+  }
+  if (!changed) { return id }
+  ir.putTy(MpTy(t.kind.share(), t.name.share(), t.w, t.n, t.fast, args))
+}
+partial fun mpIsHeap(ir: &MpIR, id: U64): Bool {
+  val t = ir.ty(id)
+  if (t.kind == "buf" || t.kind == "str" || (t.kind == "adt" && (t.name == "std\$Map" || t.name == "std\$Set"))) { return true }
+  if (t.kind == "tuple" || t.kind == "slice") {
+    for (i in 0u64 until t.args.len) { if (mpIsHeap(ir, t.args[i])) { return true } }
+  }
+  false
+}
+partial fun mpWordTy(t: &MpTy): Bool =
+  t.kind == "bool" || t.kind == "float" || t.kind == "rawPtr" ||
+  ((t.kind == "uint" || t.kind == "sint") && t.w != 128)
+
+partial fun mpMapFields(
+  ir: &mut MpIR,
+  ds: &Buf<MpData>,
+  mode: &String,
+  s: &Buf<MpBinding>,
+  fs: &Buf<MpField>
+): Buf<MpField> {
+  var out = Buf<MpField>()
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    val ty = mpMapTy(ir, ds, mode, s, f.ty)
+    out.push(MpField(f.name.share(), ty, f.labels, f.boxed, f.priv, f.privLines))
+  }
+  out
+}
+partial fun mpMapData(
+  ir: &mut MpIR,
+  ds: &Buf<MpData>,
+  mode: &String,
+  s: &Buf<MpBinding>,
+  d: &MpData
+): MpData {
+  val fs = mpMapFields(ir, ds, mode, s, d.fields)
+  var vs = Buf<MpVariant>()
+  for (i in 0u64 until d.variants.len) {
+    val v = d.variants[i].share()
+    val fields = mpMapFields(ir, ds, mode, s, v.fields)
+    vs.push(MpVariant(v.name.share(), fields, v.discr))
+  }
+  MpData(d.name.share(), fs, d.isEnum, vs, d.repr, d.tparams.share(), d.instOf.share(), d.align)
+}
+partial fun mpEnum(ir: &mut MpIR, ds: &Buf<MpData>, t: &MpTy): MpData? {
+  if (t.kind != "adt") { return null }
+  val opt = t.name == "Option" && t.args.len == 1
+  if (opt || (t.name == "Result" && t.args.len == 2)) {
+    var vs = Buf<MpVariant>()
+    for (i in 0u64 until 2u64) {
+      var fs = Buf<MpField>()
+      if (!opt || i == 1) {
+        fs.push(MpField(
+          if (i == 0 || opt) "value" else "error",
+          t.args[if (opt) 0u64 else i],
+          0,
+          false,
+          false,
+          null
+        ))
+      }
+      val n = if (opt)(if (i == 0) "None" else "Some") else if (i == 0) "Ok" else "Err"
+      vs.push(MpVariant(n, fs, i))
+    }
+    return Some(MpData(t.name.share(), Buf<MpField>(), true, vs, 0, Buf<String>(), null, 0))
+  }
+  val j = mpDataIdx(ds, t.name)
+  if (j == 0 || !ds[j - 1].isEnum) { return null }
+  if (t.args.len == 0) { return Some(ds[j - 1].share()) }
+  if (ds[j - 1].tparams.len != t.args.len) { return null }
+  var s = Buf<MpBinding>()
+  mpZip(s, ds[j - 1].tparams, 0, t.args, 0)
+  Some(mpMapData(ir, ds, "subst", s, ds[j - 1]))
+}
+// The plain query rejects all handles, boxed fields, slices and unknowns.
+// The heap query looks for a drop item (including boxed enum fields).
+partial fun mpProp(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, plain: Bool, inEnum: Bool): Bool {
+  val t = ir.ty(id)
+  if (mpIsHeap(ir, id)) { return !plain }
+  if (t.kind == "array") {
+    if (!plain && !inEnum && t.n == 0) { return false }
+    return mpProp(ir, ds, t.args[0], plain, inEnum)
+  }
+  if (t.kind == "tuple" && plain) {
+    for (i in 0u64 until t.args.len) { if (!mpProp(
+      ir,
+      ds,
+      t.args[i],
+      true,
+      false
+    )) { return false } }
+    return true
+  }
+  if (t.kind == "record") {
+    val j = mpDataIdx(ds, t.name)
+    if (j == 0 || ds[j - 1].isEnum) { return false }
+    val fs = ds[j - 1].fields.share()
+    for (i in 0u64 until fs.len) {
+      if ((plain && fs[i].boxed) || mpProp(
+        ir,
+        ds,
+        fs[i].ty,
+        plain,
+        inEnum
+      ) != plain) { return !plain }
+    }
+    return plain
+  }
+  if (t.kind == "adt") {
+    val d = mpEnum(ir, ds, t) ?: return false
+    for (i in 0u64 until d.variants.len) {
+      val fs = d.variants[i].fields.share()
+      for (j in 0u64 until fs.len) { if (fs[j].boxed || mpProp(
+        ir,
+        ds,
+        fs[j].ty,
+        plain,
+        true
+      ) != plain) { return !plain } }
+    }
+    return plain
+  }
+  plain && t.kind != "slice" && t.kind != "tvar"
+}

@@ -1,0 +1,328 @@
+package natwasm
+import nat.*
+
+// Each backward edge defines a loop interval [target, last latch] in RPO.
+// Stackify nested single-entry intervals. If intervals cross or a forward
+// jump would enter a loop's interior, use a br_table dispatcher instead.
+data WRegions(val endAt: Buf<U64>, val head: Buf<U64>, val prev: Buf<U64>)
+
+// Blocks that only trap share one landing place, outside every other block.
+// They have no rank. W_TRAP stands for them as a target.
+const W_TRAP: U64 = 0xffffffffu64
+
+partial fun wRank(m: &M, c: &Cfg, b: U32): U64 = c.rpoIdx[m.lb(b.toU64())].toU64()
+
+partial fun wDropTraps(m: &M, c: &mut Cfg) {
+  var n = 1u64
+  for (k in 1u64 until c.rpo.len) {
+    val b = c.rpo[k]
+    if (m.iOp[m.bFirst[b.toU64()].toU64()] == O_TRAP) { c.rpoIdx[m.lb(b.toU64())] = NONE }
+    else {
+      c.rpo[n] = b
+      c.rpoIdx[m.lb(b.toU64())] = n.truncU32()
+      n = n + 1u64
+    }
+  }
+  while (c.rpo.len > n) { c.rpo.pop() }
+}
+
+// Reverse postorder may put an exit between the blocks of a loop. Move every
+// block of a natural loop up behind its header, in the same relative order.
+// Control enters such a loop at the header only, so forward edges stay
+// forward and loops become intervals that nest.
+partial fun wGroupLoops(m: &M, f: U32, c: &mut Cfg) {
+  val n = c.rpo.len
+  var loops = false
+  for (k in 0u64 until n) {
+    val ss = m.succs(c.rpo[k])
+    for (q in 0u64 until ss.len) { if (c.rpoIdx[m.lb(ss[q].toU64())].toU64() <= k) { loops = true } }
+  }
+  if (!loops) { return }
+  var lp = newLoops()
+  m.findLoops(f, c, lp)
+  // List 0 is the function and l + 1 is loop l. An item is a rank, or n plus
+  // the list of a loop. Lists are linked in reverse and unrolled on a stack.
+  val nl = lp.header.len
+  var head = Buf<U64>.zeros(nl + 1u64)
+  var item = Buf<U64>()
+  var next = Buf<U64>()
+  var own = Buf<U32>.zeros(m.nLocB(f))
+  for (l in 0u64 until nl) { own[m.lb(lp.header[l].toU64())] = l.truncU32() + 1u32 }
+  for (k in 0u64 until n) {
+    val b = m.lb(c.rpo[k].toU64())
+    var list = if (lp.inner[b] == NONE) 0u64 else lp.inner[b].toU64() + 1u64
+    if (own[b] != 0u32) {
+      val l = own[b].toU64() - 1u64
+      val up = if (lp.parent[l] == NONE) 0u64 else lp.parent[l].toU64() + 1u64
+      item.push(n + l + 1u64); next.push(head[up]); head[up] = item.len
+      list = l + 1u64
+    }
+    item.push(k); next.push(head[list]); head[list] = item.len
+  }
+  var order = Buf<U32>()
+  var stack = Buf<U64>()
+  stack.push(n)
+  while (stack.len > 0u64) {
+    val x = stack[stack.len - 1u64]
+    stack.pop()
+    if (x < n) { order.push(c.rpo[x]) }
+    else {
+      var q = head[x - n]
+      while (q != 0u64) { stack.push(item[q - 1u64]); q = next[q - 1u64] }
+    }
+  }
+  if (order.len != n) { return }
+  for (k in 0u64 until n) {
+    c.rpo[k] = order[k]
+    c.rpoIdx[m.lb(order[k].toU64())] = k.truncU32()
+  }
+}
+
+// How a two-way branch at rank k is written. first is the target tested
+// for, on the condition or (when invert) its opposite. If hop, a br_if
+// reaches it directly. Otherwise an if block holds its copies and jump. The
+// code for the other target follows and may fall through.
+data WBranch(val first: U64, val arm: U64, val invert: Bool, val hop: Bool)
+
+partial fun wBranch(m: &M, c: &Cfg, l: &WLoc, k: U64, dispatch: Bool): WBranch {
+  val i = m.bLast[c.rpo[k].toU64()].toU64()
+  val a = wRank(m, c, m.iB[i])
+  val z = wRank(m, c, m.iC[i])
+  if (a == W_TRAP) { return WBranch(a, 0u64, false, true) }
+  if (z == W_TRAP) { return WBranch(z, 1u64, true, true) }
+  val ca = l.edge[2u64 * k] != 0u32
+  val cz = l.edge[2u64 * k + 1u64] != 0u32
+  if (dispatch) { return WBranch(a, 0u64, false, false) }
+  if (a == k + 1u64) { return WBranch(z, 1u64, true, !cz) }
+  if (z == k + 1u64) { return WBranch(a, 0u64, false, !ca) }
+  if (!ca) { return WBranch(a, 0u64, false, true) }
+  if (!cz) { return WBranch(z, 1u64, true, true) }
+  WBranch(a, 0u64, false, false)
+}
+
+partial fun wRegions(m: &M, c: &Cfg, l: &WLoc, r: &mut WRegions): Bool {
+  val n = c.rpo.len
+  // Only forward jumps need blocks. Ordinary fallthrough needs neither a
+  // label nor a branch.
+  var needs = Bytes.zeros(n)
+  for (k in 0u64 until n) {
+    val i = m.bLast[c.rpo[k].toU64()].toU64()
+    val ss = m.succs(c.rpo[k])
+    var first = W_TRAP
+    if (ss.len == 2u64) { val h = wBranch(m, c, l, k, false); first = h.first }
+    for (q in 0u64 until ss.len) {
+      val j = wRank(m, c, ss[q])
+      if (j != W_TRAP) {
+        if (j <= k) { r.endAt[j] = k + 1u64 }
+        else if (j != k + 1u64 || j == first) { needs[j] = 1u8 }
+      }
+    }
+  }
+  // Region 0 encloses the function. Region k+1 is the loop at k.
+  var active = Buf<U64>()
+  active.push(0u64)
+  for (k in 0u64 until n) {
+    while (active.len > 1u64 && r.endAt[active[active.len - 1u64] - 1u64] == k) { active.pop() }
+    val p = active[active.len - 1u64]
+    val b = m.lb(c.rpo[k].toU64())
+    if (p != 0u64) {
+      // An outer loop may jump back from the header of an inner one. It ends
+      // no earlier than the inner loop does.
+      for (q in 1u64 until active.len) {
+        if (r.endAt[active[q] - 1u64] < r.endAt[k]) { r.endAt[active[q] - 1u64] = r.endAt[k] }
+      }
+      for (q in 0u64 until c.pCnt[b].toU64()) {
+        val pred = c.preds[c.pStart[b].toU64() + q]
+        if (wRank(m, c, pred) < p - 1u64) { return false }
+      }
+    }
+    if (needs[k] != 0u8) {
+      r.prev[k] = r.head[p]
+      r.head[p] = k
+    }
+    if (r.endAt[k] != 0u64) { active.push(k + 1u64) }
+  }
+  true
+}
+
+partial fun wOpen(
+  o: &mut Buf<U8>,
+  r: &WRegions,
+  region: U64,
+  labels: &mut Buf<U64>,
+  level: U64
+): U64 {
+  var d = level
+  var q = r.head[region]
+  while (q != 0u64) {
+    o.push(2u8); o.push(64u8)
+    d = d + 1u64
+    labels[q] = d
+    q = r.prev[q]
+  }
+  d
+}
+
+// Read every source before writing any phi, so cycles need no scratch.
+partial fun wCopies(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  edge: U64,
+  e: &mut Buf<U8>
+) {
+  var q = l.edge[edge]
+  var dst = Buf<U64>()
+  while (q != 0u32) {
+    val j = (q - 1u32).toU64()
+    wValue(m, p, c, l, o, l.src[j], e)
+    dst.push(l.slot[m.li(l.phi[j].toU64())] - 1u64)
+    q = l.next[j]
+  }
+  while (dst.len > 0u64) { widx(o, 33u8, dst[dst.len - 1u64]); dst.pop() }
+}
+
+partial fun wJump(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  edge: U64,
+  target: U64,
+  labels: &Buf<U64>,
+  pc: U64,
+  e: &mut Buf<U8>
+) {
+  val level = l.regs[WR_LEVEL]
+  if (target == W_TRAP) { o.push(0u8); return }
+  wCopies(m, p, c, l, o, edge, e)
+  if (pc != 0u64) { wi(o, target); widx(o, 33u8, pc - 1u64); widx(o, 12u8, level - 2u64) }
+  else if (target != edge / 2u64 + 1u64) { widx(o, 12u8, level - labels[target]) }
+}
+
+partial fun wReturn(
+  m: &M,
+  p: &WPlan,
+  c: &Cfg,
+  l: &mut WLoc,
+  o: &mut Buf<U8>,
+  v: U32,
+  old: U64,
+  e: &mut Buf<U8>
+) {
+  val args = m.operands(v)
+  for (q in 0u64 until args.len) { wValue(m, p, c, l, o, args[q], e) }
+  if (old != 0u64) { widx(o, 32u8, old - 1u64); widx(o, 36u8, 0u64) }
+  o.push(15u8)
+}
+
+partial fun wFunction(m: &M, f: U32, p: &WPlan, code: &mut Buf<U8>, e: &mut Buf<U8>) {
+  var c = newCfg()
+  m.computeCfg(f, c)
+  wGroupLoops(m, f, c)
+  wDropTraps(m, c)
+  val n = c.rpo.len
+  var l = wNewLoc(m, f, m.nLoc(f), n)
+  wCount(m, p, c, l)
+  wPlace(m, p, c, l)
+  var r = WRegions(Buf<U64>.zeros(n), Buf<U64>.zeros(n + 1u64), Buf<U64>.zeros(n))
+  val dispatch = !wRegions(m, c, l, r)
+  wLive(m, c, r, l, dispatch)
+  var o = Bytes()
+  l.regs[WR_LEVEL] = 1u64
+  val fi = f.toU64()
+  if (wExported(m, fi)) {
+    for (j in 0u64 until l.np) {
+      val t = m.parTy(f, j)
+      if (t < T_I32) { widx(o, 32u8, j); wmask(o, t); widx(o, 33u8, j) }
+    }
+  }
+  val frame = p.frame[fi]
+  var old = 0u64
+  if (frame != 0u64) {
+    // Calls below this one take the frame's end from the global. Without
+    // calls it stays as it is.
+    val leaf = p.leaf[fi] != 0u8
+    val s = l.take(T_I32)
+    l.regs[WR_FRAME] = s - 1u64
+    widx(o, 35u8, 0u64)
+    if (!leaf) { val x = l.take(T_I64); old = x; widx(o, 34u8, old - 1u64) }
+    o.push(167u8); widx(o, 34u8, s - 1u64); wi(o, p.floor + frame); o.push(73u8); wTrapIf(l, o)
+    widx(o, 32u8, s - 1u64); wi(o, frame); o.push(107u8)
+    if (leaf) { widx(o, 33u8, s - 1u64) }
+    else { widx(o, 34u8, s - 1u64); o.push(173u8); widx(o, 36u8, 0u64) }
+  }
+  var pc = 0u64
+  var labels = Buf<U64>.zeros(n)
+  var closing = Buf<U64>.zeros(n + 1u64)
+  if (dispatch) {
+    // The zero-initialized pc selects the entry. Each case closes one
+    // nested block, so the remaining depth also locates the outer loop.
+    val s = l.take(T_I32)
+    pc = s
+    o.push(3u8); o.push(64u8)
+    for (j in 0u64 until n) { o.push(2u8); o.push(64u8) }
+    widx(o, 32u8, pc - 1u64); widx(o, 14u8, n)
+    for (j in 0u64 until n) { wu(o, j) }
+    wu(o, n)
+    l.regs[WR_LEVEL] = n + 2u64
+  } else { val d = wOpen(o, r, 0u64, labels, 1u64); l.regs[WR_LEVEL] = d }
+
+  for (k in 0u64 until n) {
+    l.regs[WR_BLOCK] = c.rpo[k].toU64()
+    l.enter(m, k)
+    if (dispatch || labels[k] != 0u64) { o.push(11u8); l.regs[WR_LEVEL] = l.regs[WR_LEVEL] - 1u64 }
+    if (!dispatch && r.endAt[k] != 0u64) {
+      o.push(3u8); o.push(64u8)
+      labels[k] = l.regs[WR_LEVEL] + 1u64
+      closing[r.endAt[k]] = closing[r.endAt[k]] + 1u64
+      val d = wOpen(o, r, k + 1u64, labels, labels[k])
+      l.regs[WR_LEVEL] = d
+    }
+    val b = c.rpo[k].toU64()
+    var v = m.bFirst[b]
+    while (v != m.bLast[b]) {
+      wStatement(m, p, c, l, o, v.toU64(), e)
+      if (e.len != 0u64) { return }
+      v = m.iNext[v.toU64()]
+    }
+    val i = v.toU64()
+    val op = m.iOp[i]
+    if (op == O_RET) { wReturn(m, p, c, l, o, v, old, e) }
+    else if (op == O_TRAP) { o.push(0u8) }
+    else if (op == O_BR || m.iB[i] == m.iC[i]) {
+      if (op == O_CBR) { wValue(m, p, c, l, o, m.iA[i], e); o.push(26u8) }
+      wJump(m, p, c, l, o, k * 2u64, wRank(m, c, m.iB[i]), labels, pc, e)
+    } else {
+      val h = wBranch(m, c, l, k, dispatch)
+      wCondition(m, p, c, l, o, m.iA[i], h.invert, e)
+      if (h.hop) {
+        if (h.first == W_TRAP) { wTrapIf(l, o) }
+        else { widx(o, 13u8, l.regs[WR_LEVEL] - labels[h.first]) }
+      } else {
+        o.push(4u8); o.push(64u8)
+        l.regs[WR_LEVEL] = l.regs[WR_LEVEL] + 1u64
+        wJump(m, p, c, l, o, k * 2u64 + h.arm, h.first, labels, pc, e)
+        l.regs[WR_LEVEL] = l.regs[WR_LEVEL] - 1u64
+        o.push(11u8)
+      }
+      val other = wRank(m, c, if (h.arm == 0u64) m.iC[i] else m.iB[i])
+      wJump(m, p, c, l, o, k * 2u64 + 1u64 - h.arm, other, labels, pc, e)
+    }
+    if (e.len != 0u64) { return }
+    for (q in 0u64 until closing[k + 1u64]) { o.push(11u8); l.regs[WR_LEVEL] = l.regs[WR_LEVEL] - 1u64 }
+  }
+  if (dispatch) { o.push(11u8) }
+  // Wasm's validator cannot infer non-fallthrough through a void loop/if.
+  val last = m.iOp[m.bLast[c.rpo[n - 1u64].toU64()].toU64()]
+  val open = dispatch || closing[n] != 0u64
+  if (l.regs[WR_TRAP] == 0u64) {
+    // The end of the function returns by itself.
+    if (!open && last == O_RET) { o.pop() }
+    else if (open || last == O_CBR) { o.push(0u8) }
+  }
+  l.body(code, o)
+}

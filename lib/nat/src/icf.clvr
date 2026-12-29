@@ -1,0 +1,136 @@
+package nat
+
+// Compare local numbers, never arena offsets. Preserve the identities of
+// globals and callees, including those reached through address constants.
+partial fun M.icfRef(&this, x: U32, block: Bool): U64 {
+  if (x == NONE) { return NONE.toU64() }
+  if (block) this.lb(x.toU64()) else this.li(x.toU64())
+}
+
+// An unambiguous word stream, with length-prefixed lists and block markers.
+// Variable numbers are assigned in order of first mention. Scratch space is
+// reused for all candidates and cleared only at the touched indices.
+partial fun M.icfKey(&this, f: U64, vars: &mut Buf<U32>, touched: &mut Buf<U32>, w: &mut Buf<U64>) {
+  w.clear()
+  w.push(this.fFlags[f])
+  w.push(this.fRet[f].toU64())
+  val more = this.fMoreResults[f]
+  w.push(this.listLen(more))
+  for (k in 0u64 until this.listLen(more)) { w.push(this.listAt(more, k).toU64()) }
+  w.push(this.fParRO[f])
+  w.push(this.fParNA[f])
+  val pars = this.fPar[f]
+  w.push(this.listLen(pars))
+  for (k in 0u64 until this.listLen(pars)) { w.push(this.listAt(pars, k).toU64()) }
+  val ext = this.fExt[f]
+  w.push(this.listLen(ext))
+  for (k in 0u64 until this.listLen(ext)) { w.push(this.listAt(ext, k).toU64()) }
+  w.push(this.fNS[f].toU64())
+  var slot = this.fSlot0[f]
+  while (slot != NONE) {
+    w.push(this.sSize[slot.toU64()])
+    w.push(this.sAlign[slot.toU64()])
+    slot = this.sNext[slot.toU64()]
+  }
+  var b = this.fEntry[f]
+  while (b != NONE) {
+    val bi = b.toU64()
+    w.push(POS_NONE)
+    w.push(this.lb(bi))
+    w.push(this.bLoopHint[bi].toU64())
+    w.push(this.bDead[bi].toU64())
+    var cur = this.bFirst[bi]
+    while (cur != NONE) {
+      val i = cur.toU64()
+      val op = this.iOp[i]
+      w.push((this.li(i) << 16u64) | (this.iTy[i].toU64() << 8u64) | op.toU64())
+      var imm = this.iImm[i]
+      if (op == O_SLOTADDR) { imm = this.sLoc[imm].toU64() }
+      if (op == O_VGET || op == O_VSET) {
+        if (vars[imm] == 0u32) {
+          touched.push(imm.truncU32())
+          vars[imm] = touched.len.truncU32()
+        }
+        imm = (vars[imm].toU64() << 8u64) | this.vTy[imm].toU64()
+      }
+      w.push(imm)
+      w.push(this.icfRef(this.iA[i], false))
+      w.push(this.icfRef(this.iB[i], op == O_BR || op == O_CBR))
+      w.push(this.icfRef(this.iC[i], op == O_CBR))
+      if (op == O_LOAD) { w.push(this.iBound[i]) }
+      val l = this.iX[i]
+      if (op == O_PHI || op == O_RET || isCallOp(op)) {
+        w.push(this.listLen(l))
+        for (k in 0u64 until this.listLen(l)) {
+          w.push(this.icfRef(this.listAt(l, k), op == O_PHI && (k & 1u64) == 0u64))
+        }
+      } else { w.push(l.toU64()) }
+      cur = this.iNext[i]
+    }
+    b = this.bNext[bi]
+  }
+  for (k in 0u64 until touched.len) { vars[touched[k].toU64()] = 0u32 }
+  touched.clear()
+}
+
+partial fun icfEqual(a: &Buf<U64>, b: &Buf<U64>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+
+// Only internal, non-address-taken functions may share a start. Runtime
+// helpers have name-dependent ABI and optimization rules. A hash hit only
+// selects candidates, equality is always checked against the original IR.
+partial fun M.foldIdentical(&mut this) {
+  val nf = this.fName.len
+  var keep = Buf<U8>.zeros(nf)
+  for (i in 0u64 until this.iOp.len) {
+    if (this.iOp[i] == O_FADDR && this.iImm[i] < nf) { keep[this.iImm[i]] = 1u8 }
+  }
+  var size = 16u64
+  while (size < nf * 2u64) { size = size * 2u64 }
+  val mask = size - 1u64
+  var counts = Buf<U32>.zeros(size)
+  for (f in 0u64 until nf) {
+    if (this.fDefined[f] != 1u8 || this.fExport[f] != 0u8 || (this.fFlags[f] & FF_EXPORT) != 0u64 || this.isRtFn(f.truncU32())) { keep[f] = 1u8 }
+    if (keep[f] == 0u8) {
+      val j = this.fNI[f].toU64() & mask
+      counts[j] = counts[j] + 1u32
+    }
+  }
+  var tab = Buf<U32>.zeros(size)
+  var hashes = Buf<U64>.zeros(nf)
+  var vars = Buf<U32>.zeros(this.vTy.len)
+  var touched = Buf<U32>()
+  var key = Buf<U64>()
+  var other = Buf<U64>()
+  for (f in 0u64 until nf) {
+    if (keep[f] == 0u8 && counts[this.fNI[f].toU64() & mask] > 1u32) {
+      this.icfKey(f, vars, touched, key)
+      var h = 14695981039346656037u64
+      for (k in 0u64 until key.len) { h = (h ^ key[k]) *% 1099511628211u64 }
+      hashes[f] = h
+      var j = (h ^ (h >> 32u64)) & mask
+      while (tab[j] != 0u32) {
+        val g = tab[j].toU64() - 1u64
+        if (hashes[g] == h) {
+          this.icfKey(g, vars, touched, other)
+          if (icfEqual(key, other)) {
+            this.fAlias[f] = g.truncU32()
+            this.fDefined[f] = 0u8
+            this.regs[R_FOLDED] = this.regs[R_FOLDED] + 1u64
+            break
+          }
+        }
+        j = (j + 1u64) & mask
+      }
+      if (tab[j] == 0u32) { tab[j] = f.truncU32() + 1u32 }
+    }
+  }
+  if (this.regs[R_FOLDED] > 0u64) {
+    for (i in 0u64 until this.iOp.len) {
+      if (this.iOp[i] == O_CALL) { this.iImm[i] = this.fAlias[this.iImm[i]].toU64() }
+    }
+  }
+}

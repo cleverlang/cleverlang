@@ -1,0 +1,234 @@
+package cleverc
+
+// Native Legalize.expandPrims with limbsOnly. Emit ordinary Flow so the
+// same checked-add recognizer, value numbering and range transfers apply.
+data LBuild(val base: U64,val locals: Buf<FLocal>,val code: Buf<FI>)
+fun lword(x: U128): FOp = FOp(64u64,x)
+fun lloc(d: U64): FOp = FOp(0u64,d.toU128())
+
+partial fun LBuild.temp(&mut this,w: U64,mutable: Bool): U64 {
+  val d = this.base+this.locals.len
+  this.locals.push(FLocal(d,b"px",FTy(w,0u64),mutable,0u8))
+  d
+}
+partial fun LBuild.bin(&mut this,k: U8,a: FOp,b: FOp): FOp {
+  val d = this.temp(if (lcmp(k)) 1u64 else 64u64,false)
+  this.code.push(FI.Bin(d,k,64u64,a,b))
+  lloc(d)
+}
+partial fun LBuild.wordChain(&mut this,sub: Bool,x: FOp,y: FOp,carry: &mut FOp): FOp {
+  val op = if (sub) 1u8 else 0u8
+  val xy = this.bin(op,x,y)
+  val r = this.bin(op,xy,carry)
+  val c0 = if (sub) this.bin(15u8,x,y) else this.bin(15u8,xy,x)
+  val c1 = if (sub) this.bin(15u8,xy,carry) else this.bin(15u8,r,xy)
+  val bit = this.temp(1u64,false)
+  this.code.push(FI.Bin(bit,7u8,1u64,c0,c1))
+  val d = this.temp(64u64,false)
+  this.code.push(FI.Zext(d,1u64,64u64,lloc(bit)))
+  carry = lloc(d)
+  r
+}
+partial fun lwords(xs: &Buf<FOp>,start: U64,n: U64): Buf<FOp> {
+  var r = Buf<FOp>()
+  for (j in 0u64 until n) { r.push(if (start+j < xs.len) xs[start+j] else lword(0u128)) }
+  r
+}
+partial fun LBuild.chain(&mut this,sub: Bool,x: &Buf<FOp>,y: &Buf<FOp>,n: U64): Buf<FOp> {
+  var carry = lword(0u128)
+  var r = Buf<FOp>()
+  for (j in 0u64 until n) { r.push(this.wordChain(sub,x[j],y[j],carry)) }
+  r.push(carry)
+  r
+}
+partial fun LBuild.columns(&mut this,cross: Bool,x: &Buf<FOp>,y: &Buf<FOp>): Buf<FOp> {
+  val zero = lword(0u128)
+  var lo = zero
+  var mid = zero
+  var r = Buf<FOp>()
+  val n = if (cross) 6u64 else 7u64
+  for (col in 0u64 until n) {
+    var hi = zero
+    for (k in 0u64 until 4u64) {
+      val i = 3u64-k
+      if (i <= col && col-i < 4u64 && (!cross || i < col-i)) {
+        val pl = this.bin(2u8,x[i],y[col-i])
+        val ph = this.bin(3u8,x[i],y[col-i])
+        var carry = zero
+        lo = this.wordChain(false,lo,pl,carry)
+        mid = this.wordChain(false,mid,ph,carry)
+        hi = this.bin(0u8,hi,carry)
+      }
+    }
+    r.push(lo)
+    lo = mid
+    mid = hi
+  }
+  r.push(lo)
+  r
+}
+partial fun LBuild.square(&mut this,x: &Buf<FOp>): Buf<FOp> {
+  val cross = this.columns(true,x,x)
+  val twice = this.chain(false,cross,cross,7u64)
+  var diag = Buf<FOp>()
+  for (j in 0u64 until 4u64) {
+    diag.push(this.bin(2u8,x[j],x[j]))
+    diag.push(this.bin(3u8,x[j],x[j]))
+  }
+  lwords(this.chain(false,twice,diag,8u64),0u64,8u64)
+}
+partial fun LBuild.mulAdd(&mut this,x: &Buf<FOp>,k: FOp,y: &Buf<FOp>): Buf<FOp> {
+  var lo = Buf<FOp>()
+  var hi = Buf<FOp>()
+  hi.push(lword(0u128))
+  for (j in 0u64 until 4u64) {
+    lo.push(this.bin(2u8,x[j],k))
+    hi.push(this.bin(3u8,x[j],k))
+  }
+  lo.push(lword(0u128))
+  val prod = this.chain(false,lo,hi,5u64)
+  lwords(this.chain(false,prod,lwords(y,0u64,5u64),5u64),0u64,5u64)
+}
+partial fun LBuild.correction(&mut this,c: FOp,bit: FOp): FOp {
+  val mask = this.bin(1u8,lword(0u128),bit)
+  this.bin(6u8,c,mask)
+}
+partial fun lpad(x: FOp): Buf<FOp> {
+  var r = Buf<FOp>()
+  r.push(x)
+  lwords(r,0u64,4u64)
+}
+partial fun LBuild.fold(&mut this,x: &Buf<FOp>,c: FOp): Buf<FOp> {
+  val t = this.mulAdd(lwords(x,4u64,4u64),c,lwords(x,0u64,4u64))
+  var v = lpad(this.bin(2u8,t[4],c))
+  v[1] = this.bin(3u8,t[4],c)
+  val u = this.chain(false,t,v,4u64)
+  val k = this.correction(c,u[4])
+  var r = this.chain(false,u,lpad(k),2u64)
+  r[2] = u[2]
+  r.push(u[3])
+  r
+}
+partial fun LBuild.words(&mut this,op: &LPrim,args: &Buf<FOp>): Buf<FOp> {
+  val a = lwords(args,0u64,4u64)
+  val b = lwords(args,4u64,4u64)
+  val c = args[args.len-1u64]
+  if (op.sub(b"add256c") || op.sub(b"sub256b")) { return this.chain(op.sub(b"sub256b"),a,b,4u64) }
+  if (op.sub(b"mul256")) { return this.columns(false,a,b) }
+  if (op.sub(b"mulAdd4x1")) { return this.mulAdd(a,b[0],lwords(args,5u64,4u64)) }
+  if (op.sub(b"sqr256")) { return this.square(a) }
+  if (op.sub(b"mulModPM256") || op.sub(b"sqrModPM256")) {
+    val x = if (op.sub(b"sqrModPM256")) this.square(a) else this.columns(false,a,b)
+    return this.fold(x,c)
+  }
+  if (op.sub(b"addModPM256") || op.sub(b"subModPM256")) {
+    val sub = op.sub(b"subModPM256")
+    val t = this.chain(sub,a,b,4u64)
+    val k = this.correction(c,t[4])
+    var u = this.chain(sub,t,lpad(k),4u64)
+    val fix = this.correction(c,u[4])
+    u[0] = this.bin(if (sub) 1u8 else 0u8,u[0],fix)
+    u.truncate(4u64)
+    return u
+  }
+  var r = Buf<FOp>()
+  if (op.sub(b"halfModPM256")) {
+    val odd = this.bin(6u8,a[0],lword(1u128))
+    val k = this.correction(c,odd)
+    var t = this.chain(true,a,lpad(k),4u64)
+    t[4] = this.bin(1u8,odd,t[4])
+    for (j in 0u64 until 4u64) {
+      val lo = this.bin(10u8,t[j],lword(1u128))
+      val hi = this.bin(9u8,t[j+1u64],lword(63u128))
+      r.push(this.bin(7u8,lo,hi))
+    }
+  }
+  r
+}
+partial fun LBuild.repeatSquare(&mut this,bodies: &mut Buf<Buf<FI>>,args: &Buf<FOp>): Buf<FOp> {
+  var words = Buf<FOp>()
+  val base = this.base+this.locals.len
+  for (j in 0u64 until 5u64) {
+    val d = this.temp(64u64,true)
+    this.code.push(FI.Mov(d,args[if (j < 4u64) j else 5u64]))
+    if (j < 4u64) { words.push(lloc(d)) }
+  }
+  val remaining = base+4u64
+  val done = this.temp(1u64,false)
+  val exit = ll2(b"lg_pm_exit_", lnum(base))
+  val loop = ll2(b"lg_pm_loop_", lnum(base))
+  var inner = LBuild(done+1u64,Buf<FLocal>(),Buf<FI>())
+  inner.code.push(FI.Bin(done,13u8,64u64,lloc(remaining),lword(0u128)))
+  inner.code.push(FI.BrIf(lloc(done),exit.share()))
+  val sq = inner.square(words)
+  val result = inner.fold(sq,args[4])
+  for (j in 0u64 until 4u64) { inner.code.push(FI.Mov(base+j,result[j])) }
+  inner.code.push(FI.Bin(remaining,1u8,64u64,lloc(remaining),lword(1u128)))
+  inner.code.push(FI.Br(loop.share()))
+  for (j in 0u64 until inner.locals.len) {
+    val t = inner.locals[j].t
+    this.temp(t.w,false)
+  }
+  val id = bodies.len
+  bodies.push(inner.code.share())
+  var outer = Buf<FI>()
+  outer.push(FI.Loop(loop,id))
+  bodies.push(outer)
+  this.code.push(FI.Block(exit,id+1u64))
+  words
+}
+
+partial fun lhasLimb(i: &FI): Bool = i is FI.Prim && lcontains(i.prim,b"ScalarPrim.limb")
+partial fun LBuild.expand(&mut this,bodies: &mut Buf<Buf<FI>>,i: &FI): Bool {
+  if (i is FI.Prim) {
+    val op = lprim(i.prim)
+    val result = if (op.sub(b"sqrNModPM256")) this.repeatSquare(bodies,i.args) else this.words(op,i.args)
+    if (result.len != i.ds.len) { return false }
+    for (j in 0u64 until i.ds.len) { this.code.push(FI.Mov(i.ds[j],result[j])) }
+    return true
+  }
+  false
+}
+
+// Decoded bodies form a postorder arena ending at each function's root.
+// Only lists containing a limb operation need rebuilding.
+partial fun FModule.legalizeLimbs(&mut this): Bool {
+  var needed = false
+  for (j in 0u64 until this.primitives.len) {
+    if (lcontains(this.primitives[j],b"ScalarPrim.limb")) { needed = true }
+  }
+  if (!needed) { return true }
+  var first = 0u64
+  for (f in 0u64 until this.funcs.len) {
+    var next = 0u64
+    for (j in 0u64 until this.funcs[f].locals.len) {
+      val d = this.funcs[f].locals[j].id
+      if (d >= next) { next = d+1u64 }
+    }
+    val end = this.funcs[f].body+1u64
+    for (id in first until end) {
+      var found = false
+      for (j in 0u64 until this.bodies[id].len) {
+        if (lhasLimb(this.bodies[id][j])) { found = true; break }
+      }
+      if (found) {
+        var xs = this.bodies[id].share()
+        this.bodies[id] = Buf<FI>()
+        var b = LBuild(next,Buf<FLocal>(),Buf<FI>())
+        for (j in 0u64 until xs.len/2u64) { xs.swap(j,xs.len-j-1u64) }
+        while (xs.len > 0u64) {
+          val i = xs.pop() ?: return false
+          if (lhasLimb(i)) { if (!b.expand(this.bodies,i)) { return false } }
+          else { b.code.push(i) }
+        }
+        this.bodies[id] = b.code.share()
+        for (j in 0u64 until b.locals.len) {
+          this.funcs[f].locals.push(FLocal(next,b"px",b.locals[j].t,b.locals[j].mutable,0u8))
+          next = next+1u64
+        }
+      }
+    }
+    first = end
+  }
+  true
+}

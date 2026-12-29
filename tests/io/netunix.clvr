@@ -1,0 +1,228 @@
+// Unix domain sockets and TCP keepalive (SPEC-v3 §4.13). `netunix oracle` uses the network
+// oracle, `netunix live` real sockets below CLEVER_ROOT, `netunix keep` leaves a TCP connection
+// with keepalive (idle 47 s, interval 11 s, 5 probes) and one with it turned off again open for
+// whoever inspects them until standard input ends. `netunix bind` leaves the file `out.sock`.
+// tests/io/netunix.sh runs them.
+fun say(out: &mut Out, what: &Bytes, v: U64) {
+  out.write(what)
+  out.write(b" ")
+  out.printU64(v)
+}
+
+fun same(a: &Bytes, b: &Bytes): Bool = a == b
+
+// prints what did not hold; how many did not
+fun expect(out: &mut Out, what: &Bytes, ok: Bool): U64 {
+  if (ok) { return 0u64 }
+  out.write(b"FAIL ")
+  out.println(what)
+  1u64
+}
+
+partial fun sendWhole(net: &mut Net, c: U64, msg: &Bytes): U64 {
+  var done = 0u64
+  while (done < msg.len) {
+    val k = net.send(c, msg.sub(done, msg.len - done))
+    if (k == 0u64 || k >= netAgain) { return done }
+    done = done + k
+  }
+  done
+}
+
+partial fun recvWhole(net: &mut Net, c: U64, buf: &mut Bytes): U64 {
+  var done = 0u64
+  while (done < buf.len) {
+    val k = net.recv(c, buf.sub(done, buf.len - done))
+    if (k == 0u64 || k >= netAgain) { return done }
+    done = done + k
+  }
+  done
+}
+
+partial fun oracle(net: &mut Net, fs0: Fs, out: &mut Out) {
+  var fs = fs0
+  // a path that `fs` refuses takes no peer
+  say(out, b"absolute", net.connectUnix(fs, b"/tmp/a.sock"))
+  say(out, b"parent", net.connectUnix(fs, b"../a.sock"))
+  say(out, b"empty", net.listenUnix(fs, b""))
+  val l = net.listenUnix(fs, b"run/a.sock")
+  say(out, b"listener", l)
+  say(out, b"port", net.port(l))
+  val c = net.connectUnix(fs, b"run/a.sock")
+  say(out, b"connection", c)
+  val s = net.accept(l)
+  say(out, b"accepted", s)
+  var buf = Bytes.zeros(32)
+  val n = net.recv(c, buf)
+  out.println(buf.sub(0, n))
+  say(out, b"sent", net.send(s, b"over a file"))
+  say(out, b"keepalive", net.setKeepAlive(c, 60, 10, 3))
+  say(out, b"off", net.setKeepAlive(c, 0, 0, 0))
+  say(out, b"most", net.setKeepAlive(c, 32767, 32767, 127))
+  say(out, b"idle over", net.setKeepAlive(c, 32768, 10, 3))
+  say(out, b"interval 0", net.setKeepAlive(c, 60, 0, 3))
+  say(out, b"interval over", net.setKeepAlive(c, 60, 32768, 3))
+  say(out, b"count 0", net.setKeepAlive(c, 60, 10, 0))
+  say(out, b"count over", net.setKeepAlive(c, 60, 10, 128))
+  say(out, b"of a listener", net.setKeepAlive(l, 60, 10, 3))
+  net.close(c)
+  say(out, b"of a closed one", net.setKeepAlive(c, 60, 10, 3))
+  say(out, b"no peer left", net.connectUnix(fs, b"run/a.sock"))
+  var ro = fs.readOnly()
+  say(out, b"read-only listener", net.listenUnix(ro, b"run/b.sock"))
+}
+
+partial fun roundTrip(net: &mut Net, c: U64, s: U64, out: &mut Out): U64 {
+  var bad = 0u64
+  // small enough for the socket's buffer: one thread is both ends
+  var msg = Bytes.zeros(4000)
+  for (i in 0u64 until msg.len) { msg[i] = (i *% 31 +% (i >> 8)).truncU8() }
+  bad = bad + expect(out, b"send", sendWhole(net, c, msg) == 4000u64)
+  var got = Bytes.zeros(4000)
+  bad = bad + expect(out, b"recv", recvWhole(net, s, got) == 4000u64 && same(got, msg))
+  bad = bad + expect(out, b"send2", net.send2(s, b"two ", b"parts") == 9u64)
+  var small = Bytes.zeros(9)
+  bad = bad + expect(out, b"reply", recvWhole(net, c, small) == 9u64 && same(small, b"two parts"))
+  bad = bad + expect(out, b"timeout", net.recvTimeout(c, small, 20) == netAgain)
+  bad = bad + expect(out, b"shutdown", net.shutdown(c) == 0u64)
+  bad + expect(out, b"end of stream", net.recv(s, small) == 0u64)
+}
+
+partial fun live(net: &mut Net, fs0: Fs, out: &mut Out): U64 {
+  var fs = fs0
+  var bad = 0u64
+  bad = bad + expect(out, b"mkdir", fs.mkdir(b"run") == 0u64)
+  bad = bad + expect(out, b"nobody listens", net.connectUnix(fs, b"run/a.sock") == 0u64)
+  val l = net.listenUnix(fs, b"run/a.sock")
+  bad = bad + expect(out, b"listen", l != 0u64)
+  bad = bad + expect(out, b"port", net.port(l) == 0u64)
+  // the listing was not kept from before
+  bad = bad + expect(out, b"file", fs.stat(b"run/a.sock")!!.kind == fsKindOther)
+  bad = bad + expect(out, b"taken", net.listenUnix(fs, b"run/a.sock") == 0u64)
+  val c = net.connectUnix(fs, b"run/a.sock")
+  val s = net.accept(l)
+  bad = bad + expect(out, b"connect", c != 0u64 && s != 0u64)
+  var name = Bytes.zeros(16)
+  bad =
+    bad + expect(out, b"peerAddr", net.peerAddr(c, name) == 4u64 && same(name.sub(0, 4), b"unix"))
+  bad = bad + expect(out, b"accepted peerAddr", net.peerAddr(s, name) == 4u64)
+  // options of TCP
+  bad =
+    bad + expect(out, b"nodelay", net.setNoDelay(c, 1) == fsFail && net.setNoDelay(s, 1) == fsFail)
+  bad = bad + expect(out, b"keepalive", net.setKeepAlive(c, 60, 10, 3) == fsFail)
+  bad = bad + expect(out, b"keepalive off", net.setKeepAlive(s, 0, 0, 0) == fsFail)
+  bad = bad + roundTrip(net, c, s, out)
+  net.close(c)
+  net.close(s)
+
+  // through a poller, without blocking
+  val p = net.poller()
+  bad = bad + expect(out, b"watch", net.watch(p, l, 1) == 0u64)
+  bad = bad + expect(out, b"accept again", net.acceptNonBlock(l) == netAgain)
+  val c2 = net.connectUnix(fs, b"run/a.sock")
+  var ev = Bytes.zeros(64)
+  bad = bad + expect(out, b"wait", net.wait(p, ev, 2000) == 1u64)
+  val s2 = net.acceptNonBlock(l)
+  bad = bad + expect(out, b"accept", s2 != 0u64 && s2 != netAgain)
+  bad = bad + expect(out, b"recv again", net.recv(s2, ev) == netAgain)
+  net.close(c2)
+  net.close(s2)
+  net.close(p)
+
+  // a view of a folder, and a view that only reads
+  val c3 = fs.withUnder(b"run") { sub -> net.connectUnix(sub, b"a.sock") }
+  bad = bad + expect(out, b"under", c3 != 0u64)
+  net.close(c3)
+
+  // names: what `Fs` refuses, links, other files, and more than an address holds
+  bad = bad + expect(out, b"absolute", net.connectUnix(fs, b"/tmp/x.sock") == 0u64)
+  bad = bad + expect(out, b"parent", net.connectUnix(fs, b"run/../run/a.sock") == 0u64)
+  bad = bad + expect(out, b"link", net.connectUnix(fs, b"link.sock") == 0u64)
+  bad = bad + expect(out, b"link to a folder", net.connectUnix(fs, b"linkdir/out.sock") == 0u64)
+  bad = bad + expect(out, b"bind a link to nothing", net.listenUnix(fs, b"dangling.sock") == 0u64)
+  bad = bad + expect(out, b"bind below a link", net.listenUnix(fs, b"linkdir/new.sock") == 0u64)
+  bad = bad + expect(out, b"plain file", net.connectUnix(fs, b"plain") == 0u64)
+  var long = Bytes()
+  for (i in 0u64 until 80u64) { long.push(110u8) }
+  val l80 = net.listenUnix(fs, long)
+  bad = bad + expect(out, b"80 bytes", l80 != 0u64)
+  val c80 = net.connectUnix(fs, long)
+  bad = bad + expect(out, b"connect to 80 bytes", c80 != 0u64)
+  net.close(c80)
+  net.close(l80)
+  for (i in 0u64 until 80u64) { long.push(110u8) }
+  bad = bad + expect(out, b"160 bytes", net.listenUnix(fs, long) == 0u64)
+  // a folder further down than a socket address could spell
+  var deep = Bytes()
+  for (i in 0u64 until 4u64) {
+    if (i != 0) { deep.push(47u8) }
+    for (j in 0u64 until 60u64) { deep.push(100u8) }
+    bad = bad + expect(out, b"mkdir deep", fs.mkdir(deep) == 0u64)
+  }
+  deep.append(b"/d.sock")
+  val ld = net.listenUnix(fs, deep)
+  val cd = net.connectUnix(fs, deep)
+  bad = bad + expect(out, b"deep", ld != 0u64 && cd != 0u64)
+  net.close(cd)
+  net.close(ld)
+
+  net.close(l)
+  bad = bad + expect(out, b"closed", net.accept(l) == 0u64)
+  bad = bad + expect(out, b"stale", net.connectUnix(fs, b"run/a.sock") == 0u64)
+  bad = bad + expect(out, b"remove", fs.remove(b"run/a.sock") == 0u64)
+  // relative paths of this thread mean what they did
+  bad = bad + expect(out, b"folder", fs.isDir(b"run") == 1u64)
+  val again = net.listenUnix(fs, b"run/a.sock")
+  bad = bad + expect(out, b"listen again", again != 0u64)
+  net.close(again)
+
+  val pair = net.pair()
+  bad = bad + expect(out, b"pair", net.setKeepAlive(pair >> 32, 60, 10, 3) == fsFail)
+  net.close(pair >> 32)
+  net.close(pair & 0xffffffff)
+  var ro = fs.readOnly()
+  bad + expect(out, b"read-only", net.listenUnix(ro, b"ro.sock") == 0u64)
+}
+
+partial fun keep(net: &mut Net, inp: &mut In, out: &mut Out): U64 {
+  val l = net.listen(0)
+  val port = net.port(l)
+  val a = net.connect(b"127.0.0.1", port)
+  val b = net.connect(b"127.0.0.1", port)
+  var bad = expect(out, b"on", net.setKeepAlive(a, 47, 11, 5) == 0u64)
+  bad = bad + expect(
+    out,
+    b"on, off",
+    net.setKeepAlive(b, 90, 30, 4) == 0u64 && net.setKeepAlive(b, 0, 0, 0) == 0u64
+  )
+  bad = bad + expect(out, b"limits", net.setKeepAlive(
+    b,
+    32768,
+    1,
+    1
+  ) == fsFail && net.setKeepAlive(b, 1, 0, 1) == fsFail &&
+      net.setKeepAlive(b, 1, 1, 128) == fsFail && net.setKeepAlive(l, 1, 1, 1) == fsFail)
+  out.println(b"ready")
+  var end = Bytes.zeros(1)
+  inp.read(end)
+  bad
+}
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() == 0) { return 2u8 }
+  val mode = args.bytes(0)
+  if (mode == b"oracle") {
+    oracle(net, fs, out)
+    return 0u8
+  }
+  if (mode == b"bind") {
+    // the file stays when the program ends
+    var top = fs
+    return if (net.listenUnix(top, b"out.sock") == 0u64) { 1u8 } else { 0u8 }
+  }
+  val bad = if (mode == b"keep") { keep(net, inp, out) } else { live(net, fs, out) }
+  if (bad != 0u64) { return 1u8 }
+  if (mode == b"live") { out.println(b"unix sockets ok") }
+  0u8
+}

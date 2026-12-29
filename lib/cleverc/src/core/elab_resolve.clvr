@@ -1,0 +1,479 @@
+package cleverc
+
+// Forward interfaces used by the mutually recursive elaborator.
+// A type `peekTy` found, with the locals, casts and type arguments it depends on.
+data PeekEntry(val e: U64,
+  val top: U64,
+  val scopes: Buf<Buf<NamedLocal>>,
+  val narrow: Buf<NamedNarrow>,
+  val tsubst: Buf<NamedTy>,
+  val tupleOk: Bool,
+  val ty: U64)
+// `peeks` holds the types found in the statement being elaborated. An operator or method looks at
+// the type of its operand and then elaborates it: without this, the work doubles with every
+// level of nesting.
+data ElabContext(val s: St, val a: CoreArena, val sx: SyntaxArena, val peeks: Buf<PeekEntry> = Buf<PeekEntry>())
+data ResolveHooks(val prims: EvalPrims,val primNames: Buf<Bytes>,val vecMethods: Buf<Bytes>)
+data Labelled(val ty: U64,val labels: U64)
+fun SyntaxTypeExpr.position(&this): Pos = when (this) {
+  is SyntaxTypeExpr.Named -> this.pos
+  is SyntaxTypeExpr.Array -> this.pos
+  is SyntaxTypeExpr.App -> this.pos
+  is SyntaxTypeExpr.IntArg -> this.pos
+  is SyntaxTypeExpr.Tuple -> this.pos
+  is SyntaxTypeExpr.Optional -> this.pos
+  is SyntaxTypeExpr.Fn -> this.pos
+}
+fun SyntaxBorrowKind.mode(this): BorrowMode = when (this) {
+  is SyntaxBorrowKind.Own -> BorrowMode.Own
+  is SyntaxBorrowKind.Ref -> BorrowMode.Ref
+  is SyntaxBorrowKind.RefMut -> BorrowMode.RefMut
+}
+fun CoreArena.addLabels(&mut this,l: Labels): U64 {
+  if (l is Labels.Leaf) { return if (l.secret) 1u64 else 0u64 }
+  val id = this.labels.len
+  this.labels.push(l)
+  id
+}
+fun CoreArena.elemLabels(&mut this,id: U64): U64 =
+  if (id == 0u64) 0u64 else this.addLabels(Labels.Elems(id))
+partial fun ElabContext.publicTy(&mut this,t: Ty): Result<Labelled,Bytes> =
+  Ok(Labelled(this.a.types.intern(t),0u64))
+fun ElabContext.isDecl(&this,n: &Bytes,k: DeclKind): Bool {
+  val i = this.s.findDecl(n)
+  if (i == null) false else this.s.decls[i].kind == k
+}
+fun tparamNames(ps: &Buf<PosName>): Buf<Bytes> {
+  var ns = Buf<Bytes>()
+  for (i in 0u64 until ps.len) { ns.push(ps[i].name.share()) }
+  ns
+}
+partial fun ElabContext.resolveLen(&mut this,h: &ResolveHooks,len: &SyntaxArrayLen): Result<U64,Bytes> {
+  when (len) {
+    is SyntaxArrayLen.Lit -> Ok(len.n)
+    is SyntaxArrayLen.Name -> {
+      if (!this.isDecl(len.n,DeclKind.Const)) { return Err(len.pos.errorAt(coreEnclose(b"array length `",len.n,b"` is not a constant"))) }
+      val c = this.getConst(h,len.pos,len.n)?
+      val v = this.a.values[c.value].share()
+      if (v is Value.Uint) { return Ok(v.n.checkedU64()) }
+      Err(len.pos.errorAt(coreCat(coreEnclose(b"array length `",len.n,b"` must be an integer constant, but it has type "),this.a.types.render(c.ty))))
+    }
+  }
+}
+fun checkPayload(p: Pos,t: &Ty): Bytes? {
+  if (t.isSlice()) { return Some(p.errorAt(sliceMsg())) }
+  if (t.isTupleLike()) { return Some(p.errorAt(b"a tuple cannot be a field of an enum, Option or Result")) }
+  if (t.isVec()) { return Some(p.errorAt(vecMsg())) }
+  null
+}
+partial fun TypePool.tyArgOk(&this,id: U64): Bool {
+  val t = this.ts[id].share()
+  if (t.isUnit() || t.isSlice() || t.isTupleLike() || t.isVec() || t is Ty.RawPtr) { return false }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (!this.tyArgOk(cs[i])) { return false } }
+  true
+}
+partial fun TypePool.checkTyArg(&this,p: Pos,f: &Bytes,v: &Bytes,t: U64): Bytes? {
+  if (this.tyArgOk(t)) { return null }
+  Some(p.errorAt(coreEnclose(coreEnclose(coreEnclose(b"type argument ",v,b" = "),this.render(t),b" of `"),f,b"` is not allowed: generic code takes Bool, integer, float, array, record, enum and buffer types")))
+}
+
+partial fun ElabContext.resolveNamed(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes): Result<Labelled,Bytes> {
+  for (i in 0u64 until this.s.tsubst.len) {
+    if (coreEq(this.s.tsubst[i].name,n)) { return Ok(Labelled(this.s.tsubst[i].ty,0u64)) }
+  }
+  if (coreContains(this.s.tvars,n)) { return this.publicTy(Ty.Tvar(corePart(n,0u64,n.len))) }
+  val builtin = builtinTy(n)
+  if (builtin != null) {
+    if (builtin.isFloat()) {
+      val err = this.s.checkNoConsensus(p,coreCat(b"the type ",n))
+      if (err != null) { return Err(err.share()) }
+    }
+    return this.publicTy(builtin.share())
+  }
+  if (coreEq(n,b"Bytes")) {
+    val b = this.a.types.intern(tyU8())
+    return this.publicTy(Ty.Buf(b))
+  }
+  val di = this.s.findDecl(n)
+  if (di != null) {
+    val d = this.s.decls[di].share()
+    if (d.kind != DeclKind.Data && d.kind != DeclKind.Enum) { return Err(p.errorAt(coreEnclose(b"`",n,b"` is not a type"))) }
+    if (d.tparams.len != 0u64) {
+      val ps = coreJoin(tparamNames(d.tparams),b", ")
+      return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"`",n,b"` takes "),coreNat(d.tparams.len),b" type argument(s): `"),n,b"<"),ps,b">`")))
+    }
+    if (d.kind == DeclKind.Data) { return this.publicTy(Ty.Record(d.name.share())) }
+    val ed = this.getEnum(h,p,n)?
+    return this.publicTy(Ty.Adt(d.name.share(),Buf<U64>()))
+  }
+  if (coreEq(n,b"String")) { return this.publicTy(Ty.Str) }
+  if (coreEq(n,b"RawPtr")) { return this.publicTy(Ty.RawPtr) }
+  if (coreEq(n,b"Array")) { return Err(p.errorAt(b"`Array` needs an element type and a length: `Array<T, N>`")) }
+  if (coreEq(n,b"Slice") || coreEq(n,b"Secret")) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",n,b"` needs a type argument: `"),n,b"<T>`"))) }
+  if (coreEq(n,b"Vec")) { return Err(p.errorAt(b"`Vec` needs a lane type and a lane count: `Vec<T, N>`")) }
+  if (coreEq(n,b"Buf")) { return Err(p.errorAt(b"`Buf` needs an element type: `Buf<T>`")) }
+  Err(p.errorAt(withHelp(coreEnclose(b"unknown type `",n,b"`"),this.s.typeHelp(n))))
+}
+partial fun ElabContext.resolveTyL(&mut this,h: &ResolveHooks,id: U64): Result<Labelled,Bytes> {
+  val te = this.sx.types[id].share()
+  when (te) {
+    is SyntaxTypeExpr.Named -> this.resolveNamed(h,te.pos,te.name)
+    is SyntaxTypeExpr.Array -> {
+      val x = this.resolveTyL(h,te.elem)?
+      val p = this.sx.types[te.elem].position()
+      if (this.a.types.ts[x.ty].isSlice()) { return Err(p.errorAt(sliceMsg())) }
+      if (this.a.types.ts[x.ty].isTupleLike()) { return Err(p.errorAt(b"an array element cannot be a tuple")) }
+      val n = this.resolveLen(h,te.len)?
+      val t = this.a.types.intern(Ty.Array(x.ty,n))
+      Ok(Labelled(t,this.a.elemLabels(x.labels)))
+    }
+    is SyntaxTypeExpr.App -> this.resolveApp(h,te.pos,te.name,te.args)
+    is SyntaxTypeExpr.Optional -> this.resolveOptional(h,te.pos,te.inner)
+    is SyntaxTypeExpr.IntArg -> Err(te.pos.errorAt(b"expected a type, found an integer"))
+    is SyntaxTypeExpr.Fn -> this.resolveStoredFn(h,te.pos,te.params,te.ret,te.isOnce,te.hasRecv)
+    is SyntaxTypeExpr.Tuple -> this.resolveTyTuple(h,te.pos,te.elems)
+  }
+}
+partial fun ElabContext.resolveOptional(&mut this,h: &ResolveHooks,p: Pos,id: U64): Result<Labelled,Bytes> {
+  val a = this.sx.types[id].share()
+  if (a is SyntaxTypeExpr.Optional) {
+    return Err(p.errorAt(b"`T??` is not allowed; write `Option<Option<T>>` if you mean it"))
+  }
+  val x = this.resolveTyL(h,id)?
+  if (x.labels != 0u64) { return Err(p.errorAt(b"the payload of an optional value is public (no `Secret`)")) }
+  val err = checkPayload(a.position(),this.a.types.ts[x.ty])
+  if (err != null) { return Err(err.share()) }
+  this.publicTy(tyOption(x.ty))
+}
+partial fun ElabContext.resolveApp(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,args: &Buf<U64>): Result<Labelled,Bytes> {
+  if (coreEq(n,b"Slice") && args.len == 1u64) {
+    val x = this.resolveTyL(h,args[0])?
+    val t = this.a.types.ts[x.ty].share()
+    if (t is Ty.Record) {
+      val why = this.plainWhy(h,p,x.ty)?
+      if (why != null) { return Err(p.errorAt(coreCat(coreEnclose(b"`Slice<",t.name,b">` needs a plain record (SPEC-v2 §4.3): "),why))) }
+      return this.publicTy(Ty.Slice(x.ty))
+    }
+    if (!t.isSliceElem()) {
+      return Err(p.errorAt(coreEnclose(b"`Slice<T>` needs T in U8, U16, U32 or U64, found ",this.a.types.render(x.ty),b" (or a plain record; also I8..I64, F32, F64)")))
+    }
+    val ty = this.a.types.intern(Ty.Slice(x.ty))
+    return Ok(Labelled(ty,this.a.elemLabels(x.labels)))
+  }
+  if (coreEq(n,b"Vec") && args.len == 2u64) {
+    val id = this.resolveTy(h,args[0])?
+    val count = this.sx.types[args[1]].share()
+    val k = when (count) {
+      is SyntaxTypeExpr.IntArg -> count.value
+      is SyntaxTypeExpr.Named -> this.resolveLen(h,SyntaxArrayLen.Name(count.pos,count.name.share()))?
+      else -> { return Err(count.position().errorAt(b"the lane count of `Vec<T, N>` must be an integer")) }
+    }
+    val w = this.a.types.ts[id].width()
+    if (w == null) {
+      return Err(p.errorAt(coreCat(b"`Vec<T, N>` needs T in U8, U16, U32 or U64, found ",this.a.types.render(id))))
+    }
+    val total = k.toU128()*w.bits().toU128()
+    if (w == Width.W128 || k == 0u64 || !(total == 128u128 || total == 256u128 || total == 512u128 ||
+        (w == Width.W8 && k == 48u64))) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"`Vec<",this.a.types.render(id),b", "),coreNat(k),b">`: the lane type must be U8..U64 and the vector 128, 256 or 512 bits wide")))
+    }
+    return this.publicTy(Ty.Vec(w,k))
+  }
+  if (coreEq(n,b"Buf") && args.len == 1u64) {
+    val x = this.resolveTyL(h,args[0])?
+    if (x.labels != 0u64) {
+      return Err(p.errorAt(b"not implemented yet: `Secret` elements in `Buf<T>` (a Buf's elements are public)"))
+    }
+    val c = this.s.capInTy(this.sx,this.a.types,x.ty)
+    if (c != null) { return Err(p.errorAt(coreEnclose(b"capability `",c,b"` cannot be an element of a `Buf` (SPEC-v3 §4.4)"))) }
+    val t = this.a.types.ts[x.ty].share()
+    if (t.isSlice() || t.isTupleLike() || t.isUnit()) {
+      return Err(p.errorAt(coreEnclose(b"`Buf<",this.a.types.render(x.ty),b">`: a Buf holds values (not a slice, a bare tuple or Unit)")))
+    }
+    return this.publicTy(Ty.Buf(x.ty))
+  }
+  if (coreEq(n,b"Secret") && args.len == 1u64) {
+    val x = this.resolveTyL(h,args[0])?
+    if (x.labels != 0u64) { return Err(p.errorAt(b"`Secret<Secret<T>>`: a type is labelled once")) }
+    val t = this.a.types.ts[x.ty].share()
+    if (!t.isBool() && !t.isInt() && !t.isVec()) {
+      return Err(p.errorAt(coreEnclose(b"`Secret<..>` labels a scalar or a Vec, not ",this.a.types.render(x.ty),b"; label the elements instead")))
+    }
+    return Ok(Labelled(x.ty,this.a.addLabels(Labels.Leaf(true))))
+  }
+  if (coreEq(n,b"Option") && args.len == 1u64) { return this.resolveOptional(h,p,args[0]) }
+  if (coreEq(n,b"Result") && args.len == 2u64) {
+    val x = this.resolveTyL(h,args[0])?
+    val y = this.resolveTyL(h,args[1])?
+    if (x.labels != 0u64 || y.labels != 0u64) { return Err(p.errorAt(b"the fields of a Result are public (no `Secret`)")) }
+    val e1 = checkPayload(this.sx.types[args[0]].position(),this.a.types.ts[x.ty])
+    if (e1 != null) { return Err(e1.share()) }
+    val e2 = checkPayload(this.sx.types[args[1]].position(),this.a.types.ts[y.ty])
+    if (e2 != null) { return Err(e2.share()) }
+    return this.publicTy(tyResult(x.ty,y.ty))
+  }
+  if (args.len == 1u64) {
+    val arg = this.sx.types[args[0]].share()
+    if (coreEq(n,b"Fn")) {
+      if (arg is SyntaxTypeExpr.Fn) {
+        if (this.s.findDecl(n) != null) {
+          return Err(p.errorAt(b"`Fn` is declared by this program; `Fn<(..) -> R>` is the built-in stored function type"))
+        }
+        return this.resolveStoredFn(h,arg.pos,arg.params,arg.ret,arg.isOnce,arg.hasRecv)
+      }
+    }
+    if (this.s.findDecl(n) == null) {
+      if (coreEq(n,b"Task") || coreEq(n,b"ActorRef") || coreEq(n,b"Channel")) {
+        return this.resolveConcTy(h,p,n,args[0])
+      }
+      if (coreEq(n,b"Atomic")) {
+        val t = this.resolveTy(h,args[0])?
+        val rn = this.atomicData(p,t)?
+        return this.publicTy(Ty.Record(rn))
+      }
+      if (coreEq(n,b"Locked")) {
+        if (arg is SyntaxTypeExpr.Named) {
+          val rn = this.lockedData(h,p,arg.name)?
+          return this.publicTy(Ty.Record(rn))
+        }
+        return Err(p.errorAt(b"`Locked<A>` takes a locked class"))
+      }
+    }
+  }
+  this.resolveTyApp(h,p,n,args)
+}
+
+partial fun ElabContext.resolveTyApp(&mut this,h: &ResolveHooks,p: Pos,n: &Bytes,args: &Buf<U64>): Result<Labelled,Bytes> {
+  val i = this.s.findDecl(n)
+  if (coreEq(n,b"Map") || coreEq(n,b"Set")) {
+    if (i != null) {
+      val d = this.s.decls[i].share()
+      if ((d.kind != DeclKind.Data && d.kind != DeclKind.Enum) || d.tparams.len == 0u64) {
+        return Err(p.errorAt(coreEnclose(b"`",n,b"` is declared by the program; it has no type arguments")))
+      }
+    } else {
+      if (coreEq(n,b"Map") && args.len == 2u64) {
+        val k = this.resolveTy(h,args[0])?
+        val v = this.resolveTy(h,args[1])?
+        return Ok(Labelled(this.mapTy(h,p,k,Some(v))?,0u64))
+      }
+      if (coreEq(n,b"Set") && args.len == 1u64) {
+        val k = this.resolveTy(h,args[0])?
+        return Ok(Labelled(this.mapTy(h,p,k,null)?,0u64))
+      }
+    }
+  }
+  val noArgs = coreEnclose(coreEnclose(b"`",n,b"` does not take type arguments ("),coreNat(args.len),b" given)")
+  if (i != null) {
+    val d = this.s.decls[i].share()
+    if (d.kind == DeclKind.Data || d.kind == DeclKind.Enum) {
+      if (d.tparams.len == 0u64) { return Err(p.errorAt(noArgs)) }
+      if (d.tparams.len != args.len) {
+        return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",n,b"` takes "),coreNat(d.tparams.len),b" type argument(s), found "),coreNat(args.len))))
+      }
+      var ts = Buf<U64>()
+      for (j in 0u64 until args.len) {
+        val x = this.resolveTyL(h,args[j])?
+        val q = this.sx.types[args[j]].position()
+        if (x.labels != 0u64) { return Err(q.errorAt(coreEnclose(b"the type arguments of `",n,b"` are public (no `Secret`)"))) }
+        val err = this.a.types.checkTyArg(q,n,d.tparams[j].name,x.ty)
+        if (err != null) { return Err(err.share()) }
+        ts.push(x.ty)
+      }
+      if (d.kind == DeclKind.Enum) { val ed = this.getEnum(h,p,n)? }
+      else { val dd = this.getData(h,p,n)? }
+      return this.publicTy(Ty.Adt(d.name.share(),ts))
+    }
+  }
+  if (coreEq(n,b"Option")) { return Err(p.errorAt(b"`Option` takes one type argument")) }
+  if (coreEq(n,b"Result")) { return Err(p.errorAt(b"`Result` takes two type arguments")) }
+  if (coreEq(n,b"Slice") || coreEq(n,b"Secret") || coreEq(n,b"Buf")) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"`",n,b"` takes one type argument: `"),n,b"<T>`")))
+  }
+  if (coreEq(n,b"Vec")) { return Err(p.errorAt(b"`Vec` takes a lane type and a lane count: `Vec<T, N>`")) }
+  Err(p.errorAt(noArgs))
+}
+partial fun ElabContext.resolveTyTuple(&mut this,h: &ResolveHooks,p: Pos,ts: &Buf<U64>): Result<Labelled,Bytes> {
+  if (ts.len > 8u64) { return Err(p.errorAt(coreCat(b"a tuple has at most 8 components, found ",coreNat(ts.len)))) }
+  var tys = Buf<U64>()
+  var ls = Buf<U64>()
+  var scalar = true
+  var pub = true
+  for (i in 0u64 until ts.len) {
+    val x = this.resolveTyL(h,ts[i])?
+    tys.push(x.ty)
+    ls.push(x.labels)
+    scalar = scalar && this.a.types.ts[x.ty].isScalarComponent()
+    pub = pub && x.labels == 0u64
+  }
+  if (scalar) {
+    val label = if (pub) 0u64 else this.a.addLabels(Labels.Tuple(ls))
+    return Ok(Labelled(this.a.types.intern(Ty.Tuple(tys)),label))
+  }
+  for (i in 0u64 until ts.len) {
+    val err = this.a.types.checkTupleRecComponent(this.sx.types[ts[i]].position(),tys[i])
+    if (err != null) { return Err(err.share()) }
+  }
+  if (!pub) {
+    return Err(p.errorAt(b"not implemented yet: a tuple with a Secret component and an aggregate or heap component (a tuple of secrets holds scalars)"))
+  }
+  var pool = this.a.types.share()
+  val ty = this.s.tupleRecTy(pool,tys)
+  this.a.types = pool
+  Ok(Labelled(ty,0u64))
+}
+partial fun ElabContext.resolveTy(&mut this,h: &ResolveHooks,id: U64): Result<U64,Bytes> {
+  val x = this.resolveTyL(h,id)?
+  Ok(x.ty)
+}
+partial fun ElabContext.resolveStoredFn(&mut this,h: &ResolveHooks,p: Pos,ps: &Buf<SyntaxFnParam>,r: U64,
+    isOnce: Bool,hasRecv: Bool): Result<Labelled,Bytes> {
+  if (hasRecv) {
+    return Err(p.errorAt(b"a stored function cannot have a receiver: `(&mut T).(..) -> R` is only the type of a template parameter"))
+  }
+  if (isOnce) {
+    return Err(p.errorAt(b"a stored function cannot be `once`: it may be called any number of times (SPEC-v3 §3.5); `once (..) -> R` is the type of a template parameter"))
+  }
+  val msg = b"not implemented yet: `Secret` in a function type"
+  var params = Buf<ModeTy>()
+  var generic = false
+  for (i in 0u64 until ps.len) {
+    val mode = ps[i].mode.mode()
+    val u = if (mode == BorrowMode.Own) TyUse.ParamOwn(false) else TyUse.ParamRef(false)
+    val x = this.resolveTyAt(h,u,ps[i].ty)?
+    if (x.labels != 0u64) { return Err(this.sx.types[ps[i].ty].position().errorAt(msg)) }
+    params.push(ModeTy(mode,x.ty))
+    generic = generic || this.a.types.hasTvar(x.ty)
+  }
+  val ret = this.resolveTyAt(h,TyUse.Result(false),r)?
+  if (ret.labels != 0u64) { return Err(this.sx.types[r].position().errorAt(msg)) }
+  if (generic || this.a.types.hasTvar(ret.ty)) {
+    return Err(p.errorAt(b"not implemented yet: a stored function type that mentions a type parameter (SPEC-v3 §3.5 P6: each signature is one enum of the whole program)"))
+  }
+  var pool = this.a.types.share()
+  val ty = this.s.fnTypeOf(pool,params,ret.ty)
+  this.a.types = pool
+  Ok(Labelled(ty,0u64))
+}
+partial fun ElabContext.resolveTyAt(&mut this,h: &ResolveHooks,u: TyUse,id: U64): Result<Labelled,Bytes> {
+  val te = this.sx.types[id].share()
+  if (u is TyUse.ParamRef) {
+    if (te is SyntaxTypeExpr.Named) {
+      if (coreEq(te.name,b"Bytes")) {
+        val byte = this.a.types.intern(tyU8())
+        return this.publicTy(Ty.Slice(byte))
+      }
+    }
+  }
+  val x = this.resolveTyL(h,id)?
+  val err = this.checkUse(te.position(),u,x.ty)
+  if (err != null) { return Err(err.share()) }
+  val checked = this.checkHeapRecUse(h,te.position(),u,x.ty)?
+  Ok(x)
+}
+
+// Elaboration can backtrack on a statement, a method candidate, or an entire
+// declaration. Edges in both arenas are append-only. Sharing their buffers
+// across a trial would force a copy of all earlier declarations on each push.
+// The declaration tables and the type interner rewind by length as well.
+data StateMark(val state: St,val tables: TableMark)
+partial fun ElabContext.markState(&this): StateMark {
+  var st = this.s.share()
+  st.t = noTables()
+  StateMark(st,this.s.t.mark())
+}
+partial fun ElabContext.rollbackState(&mut this,m: &StateMark) {
+  var t = this.s.t.share()
+  this.s = m.state.share()
+  t.rewind(m.tables)
+  this.s.t = t
+}
+partial fun ElabContext.checkUse(&mut this,p: Pos,u: TyUse,id: U64): Bytes? {
+  var pool = this.a.types.share()
+  val err = this.s.checkTyUse(this.sx,pool,p,u,id)
+  this.a.types = pool
+  err
+}
+data ElabMark(val state: StateMark,val types: U64,val labels: U64,val values: U64,
+  val exprs: U64,val places: U64,val stmts: U64,val syntaxExprs: U64,
+  val syntaxStmts: U64,val lvalues: U64,val syntaxTypes: U64)
+partial fun ElabContext.mark(&this): ElabMark =
+  ElabMark(this.markState(),this.a.types.ts.len,this.a.labels.len,this.a.values.len,
+    this.a.exprs.len,this.a.places.len,this.a.stmts.len,this.sx.exprs.len,
+    this.sx.stmts.len,this.sx.lvalues.len,this.sx.types.len)
+partial fun ElabContext.rollback(&mut this,m: &ElabMark) {
+  this.rollbackState(m.state)
+  this.a.types.rewind(m.types)
+  this.a.labels.truncate(m.labels)
+  this.a.values.truncate(m.values)
+  this.a.exprs.truncate(m.exprs)
+  this.a.places.truncate(m.places)
+  this.a.stmts.truncate(m.stmts)
+  this.sx.exprs.truncate(m.syntaxExprs)
+  this.sx.stmts.truncate(m.syntaxStmts)
+  this.sx.lvalues.truncate(m.lvalues)
+  this.sx.types.truncate(m.syntaxTypes)
+  this.keepPeeks(m.syntaxExprs,m.types)
+}
+// Forget what names an expression or a type that a rollback took back.
+fun ElabContext.keepPeeks(&mut this,exprs: U64,types: U64) {
+  var stale = false
+  for (i in 0u64 until this.peeks.len) {
+    if (this.peeks[i].e >= exprs || this.peeks[i].top >= types) { stale = true }
+  }
+  if (!stale) { return }
+  var kept = Buf<PeekEntry>()
+  for (i in 0u64 until this.peeks.len) {
+    if (this.peeks[i].e < exprs && this.peeks[i].top < types) { kept.push(this.peeks[i].share()) }
+  }
+  this.peeks = kept
+}
+fun sameScopes(a: &Buf<Buf<NamedLocal>>,b: &Buf<Buf<NamedLocal>>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i].len != b[i].len) { return false }
+    for (j in 0u64 until a[i].len) {
+      if (a[i][j].local.ty != b[i][j].local.ty || a[i][j].local.pos != b[i][j].local.pos) { return false }
+      if (!coreEq(a[i][j].name,b[i][j].name) || !coreEq(a[i][j].local.uname,b[i][j].local.uname)) { return false }
+    }
+  }
+  true
+}
+fun sameNarrow(a: &Buf<NamedNarrow>,b: &Buf<NamedNarrow>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (!coreEq(a[i].name,b[i].name) || a[i].narrow != b[i].narrow) { return false }
+  }
+  true
+}
+fun sameTyNames(a: &Buf<NamedTy>,b: &Buf<NamedTy>): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (a[i].ty != b[i].ty || !coreEq(a[i].name,b[i].name)) { return false }
+  }
+  true
+}
+fun ElabContext.peeked(&this,e: U64): U64? {
+  var i = this.peeks.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (this.peeks[i].e == e && this.peeks[i].tupleOk == this.s.f.tupleOk) {
+      if (sameScopes(this.peeks[i].scopes,this.s.f.scopes) && sameNarrow(this.peeks[i].narrow,this.s.f.narrow)
+          && sameTyNames(this.peeks[i].tsubst,this.s.tsubst)) { return Some(this.peeks[i].ty) }
+    }
+  }
+  null
+}
+fun ElabContext.keepPeek(&mut this,e: U64,ty: U64) {
+  var top = ty
+  for (i in 0u64 until this.s.f.scopes.len) {
+    for (j in 0u64 until this.s.f.scopes[i].len) {
+      val t = this.s.f.scopes[i][j].local.ty
+      if (t > top) { top = t }
+    }
+  }
+  for (i in 0u64 until this.s.tsubst.len) { if (this.s.tsubst[i].ty > top) { top = this.s.tsubst[i].ty } }
+  val entry = PeekEntry(e,top,this.s.f.scopes.share(),this.s.f.narrow.share(),this.s.tsubst.share(),this.s.f.tupleOk,ty)
+  this.peeks.push(entry)
+}

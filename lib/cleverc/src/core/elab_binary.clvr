@@ -1,0 +1,144 @@
+package cleverc
+
+// Elab.lean 3926–4081.
+partial fun ElabContext.castOperand(&mut this,h: &ResolveHooks,id: U64,exp: U64?): Result<U64,Bytes> {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Binary) { return this.elabBinary(h,e.pos,e.op,e.lhs,e.rhs,exp) }
+  if (e is SyntaxExpr.MethodCall) { return this.elabMethod(h,e.pos,e.recv,e.method,e.args,exp) }
+  Err(e.position().errorAt(b"internal error: expected a binary expression or method call"))
+}
+fun SyntaxBinOp.equality(this): Bool = this == SyntaxBinOp.Eq || this == SyntaxBinOp.Ne
+fun SyntaxArena.tupleComparison(&mut this,p: Pos,n: U64,op: SyntaxBinOp,l: U64,r: U64): U64 {
+  var ls = Buf<Bytes?>()
+  var rs = Buf<Bytes?>()
+  var left = Buf<U64>()
+  var right = Buf<U64>()
+  for (i in 0u64 until n) {
+    val a = coreCat(b"tup$l",coreNat(i))
+    val b = coreCat(b"tup$r",coreNat(i))
+    left.push(this.addExpr(SyntaxExpr.Ident(p,a.share())))
+    right.push(this.addExpr(SyntaxExpr.Ident(p,b.share())))
+    ls.push(Some(a))
+    rs.push(Some(b))
+  }
+  val strict = if (op == SyntaxBinOp.Le) SyntaxBinOp.Lt else if (op == SyntaxBinOp.Ge) SyntaxBinOp.Gt else op
+  var cmp = 0u64
+  for (k in 0u64 until n) {
+    val i = n-1u64-k
+    val a = left[i]
+    val b = right[i]
+    if (k == 0u64) {
+      cmp = this.addExpr(SyntaxExpr.Binary(p,if (op.equality()) SyntaxBinOp.Eq else op,a,b))
+    } else {
+      val eq = this.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Eq,a,b))
+      cmp = this.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.And,eq,cmp))
+      if (!op.equality()) {
+        val prior = this.addExpr(SyntaxExpr.Binary(p,strict,a,b))
+        cmp = this.addExpr(SyntaxExpr.Binary(p,SyntaxBinOp.Or,prior,cmp))
+      }
+    }
+  }
+  if (op == SyntaxBinOp.Ne) { cmp = this.addExpr(SyntaxExpr.Unary(p,SyntaxUnOp.Not,cmp)) }
+  var ss = Buf<U64>()
+  ss.push(this.addStmt(SyntaxStmt.ValTuple(p,ls,l)))
+  ss.push(this.addStmt(SyntaxStmt.ValTuple(p,rs,r)))
+  ss.push(this.addStmt(SyntaxStmt.Expr(p,cmp)))
+  this.addExpr(SyntaxExpr.Block(p,ss))
+}
+partial fun ElabContext.elabTupleCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64): Result<U64?,Bytes> {
+  val saved = this.mark()
+  this.s.f.tupleOk = true
+  val probe = this.elabExpr(h,l,null)
+  var n = 0u64
+  if (probe is Ok) {
+    val t = this.a.types.ts[this.a.exprs[probe.value].typeId()].share()
+    if (t is Ty.Tuple) { n = t.elems.len }
+    if (t is Ty.Adt) { if (t.isTupleRec()) { n = t.args.len } }
+  }
+  this.rollback(saved)
+  if (n == 0u64) { return Ok(null) }
+  val block = this.sx.tupleComparison(p,n,op,l,r)
+  val ty = this.a.types.intern(Ty.Bool)
+  Ok(Some(this.elabExpr(h,block,Some(ty))?))
+}
+partial fun ElabContext.elabCompare(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64,exp: U64?): Result<U64,Bytes> {
+  val b = this.a.types.intern(Ty.Bool)
+  val ok = this.expect(p,exp,b)?
+  val buf = this.elabBufCompare(h,p,op,l,r)?
+  if (buf != null) { return Ok(buf) }
+  val tuple = this.elabTupleCompare(h,p,op,l,r)?
+  if (tuple != null) { return Ok(tuple) }
+  val tr = this.elabCmpTrait(h,p,op,l,r)?
+  if (tr != null) { return Ok(tr) }
+  val heap = this.elabHeapEq(h,p,op,l,r)?
+  if (heap != null) { return Ok(heap) }
+  val args = this.elabPair(h,l,r,null)?
+  val x = args.first
+  val y = args.second
+  if (this.a.untypedDiv(x) && this.a.untypedDiv(y)) { return Ok(this.a.retype(x,b)) }
+  val id = this.a.exprs[x].typeId()
+  val t = this.a.types.ts[id].share()
+  if (t.isAggregate()) {
+    return this.elabAggregateCompare(h,p,op,x,y)
+  }
+  if (t is Ty.Float) {
+    val checked = this.expect(p,Some(id),this.a.exprs[y].typeId())?
+    return Ok(this.a.addExpr(Expr.Prim(b,fprimOf(h,t,t.w,FloatOp.Cmp(op)),corePair(x,y))))
+  }
+  if (t.isBool()) {
+    if (!op.equality()) { return Err(p.errorAt(coreEnclose(b"`",op.render(),b"` needs integers, found Bool"))) }
+  } else if (t.isVec()) {
+    return Err(p.errorAt(coreEnclose(b"cannot compare Vec values with `",op.render(),b"`; use the lane masks `a.eq(b)` / `a.lt(b)`")))
+  } else if (!t.isInt()) {
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"cannot compare values of type ",this.a.types.render(id),b" with `"),op.render(),b"`")))
+  }
+  Ok(this.binary(p,op.arithOp(),x,y))
+}
+partial fun ElabContext.elabBinary(&mut this,h: &ResolveHooks,p: Pos,op: SyntaxBinOp,l: U64,r: U64,exp: U64?): Result<U64,Bytes> {
+  val on = op.opName()
+  if (on != null) {
+    val custom = this.elabOperator(h,p,on,corePair(l,r),exp)?
+    if (custom != null) { return Ok(custom) }
+  }
+  if (op == SyntaxBinOp.And || op == SyntaxBinOp.Or) {
+    val b = this.a.types.intern(Ty.Bool)
+    val ok = this.expect(p,exp,b)?
+    val x = this.elabExpr(h,l,Some(b))?
+    val ns = this.condNarrow(h,l)?
+    val saved = if (op == SyntaxBinOp.And) this.s.f.pushNarrow(ns.yes) else this.s.f.pushNarrow(ns.no)
+    val y = this.elabExpr(h,r,Some(b))?
+    this.s.f.narrow = saved
+    return Ok(this.binary(p,op.arithOp(),x,y))
+  }
+  if (op.arithOp().isComparison()) { return this.elabCompare(h,p,op,l,r,exp) }
+  if (op == SyntaxBinOp.Shl || op == SyntaxBinOp.Shr) {
+    val v = this.elabExpr(h,l,exp)?
+    if (this.a.untypedDiv(v)) {
+      val ignored = this.elabExpr(h,r,null)?
+      return Ok(v)
+    }
+    val t = this.a.exprs[v].typeId()
+    if (this.a.types.ts[t].isVec()) { return this.elabPrimOn(h,p,op.render(),coreOne(v),Some(r),exp) }
+    if (!this.a.types.ts[t].isInt()) { return Err(p.errorAt(coreCat(coreEnclose(b"`",op.render(),b"` needs an integer, found "),this.a.types.render(t)))) }
+    val amt = this.elabAmount(h,r,t)?
+    return Ok(this.binary(p,op.arithOp(),v,amt))
+  }
+  val args = this.elabPair(h,l,r,exp)?
+  val x = args.first
+  val y = args.second
+  if (this.a.untypedDiv(x) && this.a.untypedDiv(y)) { return Ok(x) }
+  val id = this.a.exprs[x].typeId()
+  val rhs = this.a.exprs[y].typeId()
+  val t = this.a.types.ts[id].share()
+  if (t.isVec() || this.a.types.ts[rhs].isVec()) { return this.elabPrimOn(h,p,op.render(),corePair(x,y),null,exp) }
+  if (t is Ty.Float) {
+    val ok = this.expect(p,Some(id),rhs)?
+    val fp = op.floatOp()
+    if (fp == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`",op.render(),b"` is not defined on "),this.a.types.render(id),b" (floats have `+ - * /`)"))) }
+    return Ok(this.a.addExpr(Expr.Prim(id,fprimOf(h,t,t.w,fp),corePair(x,y))))
+  }
+  if (!t.isInt() && !(t.isBool() && op.bitwise())) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",op.render(),b"` needs integers, found "),this.a.types.render(id))))
+  }
+  Ok(this.binary(p,op.arithOp(),x,y))
+}

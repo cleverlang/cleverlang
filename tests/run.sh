@@ -187,10 +187,12 @@ inputs: tests/names/ Clever/Core/
 python3 tests/names/check.py
 
 @@ hardware intrinsics: prelude checks, instruction = reference (tests/hw)
-inputs: Clever/Tests/Hw.lean tests/hw/ tests/models/crypto/aes_model.py tests/models/crypto/keccak_ref.py
+inputs: Clever/Tests/Hw.lean tests/hw/ bench/sme2/gemm.clvr runtime/clever_sme.h tests/models/crypto/aes_model.py tests/models/crypto/keccak_ref.py
 lake env lean Clever/Tests/Hw.lean
 python3 tests/hw/check.py
 python3 tests/hw/keccak.py
+python3 tests/hw/i8mm.py -n 320
+python3 tests/hw/sme2.py -n 4
 
 @@ CUDA host fences: where the host waits for queued launches (SPEC-v3 §5.12)
 inputs: Clever/Tests/GpuFence.lean Clever/Flow/GpuFence.lean
@@ -487,8 +489,10 @@ inputs: tests/keep_c/ tests/stack/exe.clvr tests/io/mapfile.clvr Main.lean Cleve
 tests/keep_c/run.sh
 
 @@ native executables: direct LLVM and cleverlibc by default, C where asked for or needed
-inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
+inputs: tests/cases/w4_llvm_default.sh tests/buildsys/ tests/sandbox/ Main.lean Clever/Cli/ Clever/Pkg/Build.lean Clever/Pkg/Direct.lean runtime/clever_llvm_ffi.c Clever/Backend/LLVM/ Clever/Backend/Sandbox.lean lib/std/src/sys/
 tests/cases/w4_llvm_default.sh | tail -n 1
+# builds answered before the compiler starts, and every change they have to see; `run --native`
+tests/buildsys/direct.sh | tail -n 1
 
 @@ cleverlibc: stale file handles, DNS names with zero bytes, a long resolv.conf (tests/cleverlibc/names_handles.sh)
 inputs: tests/cleverlibc/ lib/std/src/sys/cleverlibc/ Clever/Prelude/System.lean

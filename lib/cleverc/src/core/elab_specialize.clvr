@@ -1,0 +1,326 @@
+package cleverc
+
+// Elab.lean 5162–5386.
+data TplParam(val q: SyntaxParam,val prm: Param?,val fn: FnBind?)
+partial fun ElabContext.tplParams(&mut this,h: &ResolveHooks,d: &FunDecl): Result<Buf<TplParam>,Bytes> {
+  var out = Buf<TplParam>()
+  for (i in 0u64 until d.params.len) {
+    val q = d.params[i].share()
+    val te = this.sx.types[q.ty].share()
+    if (te is SyntaxTypeExpr.Fn) {
+      if (q.mode != SyntaxBorrowKind.Own) {
+        val sig = if (te.hasRecv) b"(&mut T).(..) -> R" else b"(..) -> R"
+        return Err(q.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"function parameter `",q.name,b"` is written `"),q.name,b": "),sig,b"` (it is neither copied nor borrowed)")))
+      }
+      if (q.fallback != null) { return Err(q.pos.errorAt(coreEnclose(b"function parameter `",q.name,b"` cannot have a default value"))) }
+      var ps = Buf<ModeTy>()
+      var labels = Buf<U64>()
+      for (j in 0u64 until te.params.len) {
+        val mode = te.params[j].mode.mode()
+        val u = if (mode == BorrowMode.Own) TyUse.ParamOwn(false) else TyUse.ParamRef(false)
+        val x = this.resolveTyAt(h,u,te.params[j].ty)?
+        ps.push(ModeTy(mode,x.ty))
+        labels.push(x.labels)
+      }
+      val r = this.resolveTyAt(h,TyUse.Result(false),te.ret)?
+      val b = FnBind(ps,r.ty,te.isOnce,labels,r.labels,Buf<U64>(),null,Buf<Capture>(),te.hasRecv)
+      out.push(TplParam(q,null,Some(b)))
+    } else {
+      var single = Buf<SyntaxParam>()
+      single.push(q.share())
+      val ps = this.resolveParams(h,single,false,false)?
+      if (ps.len != 1u64) { return Err(q.pos.errorAt(b"internal error: template parameter")) }
+      out.push(TplParam(q,Some(ps[0].share()),null))
+    }
+  }
+  Ok(out)
+}
+fun valueParams(ps: &Buf<TplParam>): Buf<SyntaxParam> {
+  var out = Buf<SyntaxParam>()
+  for (i in 0u64 until ps.len) { if (ps[i].prm.share() != null) { out.push(ps[i].q.share()) } }
+  out
+}
+partial fun ElabContext.checkTemplate(&mut this,h: &ResolveHooks,d: &FunDecl): Result<Bool,Bytes> {
+  if (d.isExport || d.isExtern || d.isConst || d.nativeName.share() != null || d.isInline || d.isSuspend ||
+      d.isKernel || d.isComptime || d.isMacro || d.isOperator || d.isPartial) {
+    return Err(d.pos.errorAt(coreEnclose(b"`",d.name,b"` takes a function, so it is a template (SPEC-v3 §3.5): only its copies at the call sites exist, and it cannot be `export`, `extern`, `const`, `inline`, `partial`, `suspend`, `kernel`, `comptime`, a macro or an operator")))
+  }
+  val body = d.body.share()
+  if (d.ret == null && body is SyntaxFunBody.Expr) { return Err(d.pos.errorAt(coreEnclose(coreEnclose(b"template `",d.name,b"`: declare its result type (`fun "),d.name,b"(..): T = ..`)"))) }
+  val saved = this.markState()
+  val vars = tparamNames(d.tparams)
+  val prior = this.s.pushTvars(vars.share(),d.bounds.share(),Buf<NamedTy>())
+  val ps = this.tplParams(h,d)?
+  this.s.popTvars(prior)
+  var stmts = Buf<U64>()
+  if (body is SyntaxFunBody.Expr) {
+    val pos = this.sx.exprs[body.e].position()
+    stmts.push(this.sx.addStmt(SyntaxStmt.Expr(pos,body.e)))
+  }
+  if (body is SyntaxFunBody.Block) { stmts = body.stmts.share() }
+  var binds = Buf<NamedFnBind>()
+  var hasOnce = false
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].q.share()
+    val b = ps[i].fn.share()
+    if (b != null) {
+      if (b.isOnce) {
+        hasOnce = true
+        val uses = this.sx.onceS(q.name,stmts)
+        when (uses) {
+          is Ok -> {
+            if (uses.value > 1u64) { return Err(q.pos.errorAt(coreEnclose(coreEnclose(coreEnclose(b"the `once` function parameter `",q.name,b"` may be used "),coreNat(uses.value),b" times on one path of `"),d.name,b"`; a `once` function is called or passed on at most once (SPEC-v3 §3.5)"))) }
+          }
+          is Err -> { return Err(uses.error.pos.errorAt(uses.error.msg.share())) }
+        }
+      }
+      binds.push(NamedFnBind(q.name.share(),b))
+    }
+  }
+  this.s.tplCtx = Some(TplCtx(Buf<Param>(),binds,Buf<NamedTy>(),vars,d.bounds.share(),true,d.name.share()))
+  if (hasOnce) { this.s.tplBusy = corePrepend(d.name.share(),this.s.tplBusy) }
+  var decl = d.share()
+  decl.params = valueParams(ps)
+  val checked = this.elabFunc(h,decl)?
+  this.rollbackState(saved)
+  Ok(true)
+}
+
+// Lean's ToString for a list of optional targets applies addParenHeuristic to each name.
+fun templateTarget(n: Bytes?): Bytes {
+  if (n == null) { return b"none" }
+  if (!corePrefix(n,b"(") && !corePrefix(n,b"[") && !corePrefix(n,b"{") && !corePrefix(n,b"#[")) {
+    for (i in 0u64 until n.len) {
+      if (n[i] == 32u8 || n[i] == 9u8 || n[i] == 13u8 || n[i] == 10u8) { return coreEnclose(b"(some (",n,b"))") }
+    }
+  }
+  coreEnclose(b"(some ",n,b")")
+}
+partial fun TypePool.templateKey(&this,d: &FunDecl,ts: &Buf<U64>,binds: &Buf<NamedFnBind>,tvs: &Buf<Bytes>): Bytes {
+  var types = Buf<Bytes>()
+  var targets = Buf<Bytes>()
+  for (i in 0u64 until ts.len) { types.push(this.render(ts[i])) }
+  for (i in 0u64 until binds.len) { targets.push(templateTarget(binds[i].binding.target.share())) }
+  coreCat(coreEnclose(coreEnclose(coreEnclose(d.name,b"|[",coreJoin(types,b", ")),b"]|[",coreJoin(targets,b", ")),b"]|[",coreJoin(tvs,b", ")),b"]")
+}
+fun recursiveTemplate(p: Pos,d: &FunDecl): Bytes = p.errorAt(coreEnclose(b"template `",d.name,b"` has a `once` function parameter, so it cannot be recursive (SPEC-v3 §3.5)"))
+partial fun ElabContext.templateCopy(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,ps: &Buf<TplParam>,ts: &Buf<U64>,
+    binds: &Buf<NamedFnBind>,sigma: &Buf<NamedTy>,tvs: &Buf<Bytes>,hasOnce: Bool): Result<Bytes,Bytes> {
+  val tbs = this.s.tbounds.share()
+  val key = this.a.types.templateKey(d,ts,binds,tvs)
+  val found = lookupPair(this.s.tplMemo,key)
+  if (found != null) {
+    if (hasOnce) { return Err(recursiveTemplate(p,d)) }
+    return Ok(found)
+  }
+  if (hasOnce && coreContains(this.s.tplBusy,d.name)) { return Err(recursiveTemplate(p,d)) }
+  val k = this.s.tplNext
+  val c = coreEnclose(d.name,b"$tpl",coreNat(k))
+  this.s.tplNext = k+1u64
+  this.s.tplMemo = corePrepend(NamePair(key,c.share()),this.s.tplMemo)
+  var extra = Buf<Param>()
+  var cbinds = Buf<NamedFnBind>()
+  for (i in 0u64 until binds.len) {
+    val fnm = binds[i].name.share()
+    var b = binds[i].binding.share()
+    var caps = Buf<Capture>()
+    for (j in 0u64 until b.caps.len) {
+      val ct = b.caps[j].ty
+      val cm = b.caps[j].mode
+      val pn = coreEnclose(fnm,b"$",coreNat(extra.len))
+      extra.push(Param(p,pn.share(),ct,cm,fnLabel(b.capLabels,j)))
+      caps.push(Capture(pn,ct,cm,cm))
+    }
+    b.caps = caps
+    cbinds.push(NamedFnBind(fnm,b))
+  }
+  if (hasOnce) { this.s.tplBusy = corePrepend(d.name.share(),this.s.tplBusy) }
+  this.s.tplCtx = Some(TplCtx(extra,cbinds,sigma.share(),tvs.share(),tbs,false,c.share()))
+  var decl = d.share()
+  decl.name = c.share()
+  decl.params = valueParams(ps)
+  decl.tparams = Buf<PosName>()
+  decl.bounds = Buf<Bounds>()
+  decl.isInline = d.isInline || corePrefix(d.name,b"Mmio$withWindow")
+  val checked = this.elabFunc(h,decl)?
+  this.s.tplBusy = eraseName(this.s.tplBusy,d.name)
+  Ok(c)
+}
+
+partial fun ElabContext.elabTemplateCall(&mut this,h: &ResolveHooks,p: Pos,d: &FunDecl,args: &Buf<SyntaxArg>,
+    exp: U64?,tas: Buf<U64>?): Result<U64,Bytes> {
+  if (this.s.f.ctx == Ctxt.ConstInit) { return Err(p.errorAt(coreEnclose(b"not implemented yet: a template (`",d.name,b"`) in a constant initializer"))) }
+  val vars = tparamNames(d.tparams)
+  val prior = this.s.pushTvars(vars.share(),d.bounds.share(),Buf<NamedTy>())
+  val ps = this.tplParams(h,d)?
+  this.s.popTvars(prior)
+  val saved = this.s.pushTvars(vars.share(),d.bounds.share(),Buf<NamedTy>())
+  val ann = d.ret
+  val ret = if (ann != null) (this.resolveTyAt(h,TyUse.Result(false),ann)?).ty else this.a.types.intern(Ty.Unit)
+  this.s.popTvars(saved)
+  var sigma = Buf<NamedTy>()
+  if (tas != null) {
+    if (vars.len == 0u64) { return Err(p.errorAt(coreEnclose(b"`",d.name,b"` is not a generic function; it takes no type arguments"))) }
+    if (tas.len != vars.len) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",d.name,b"` takes "),coreNat(vars.len),b" type argument(s), found "),coreNat(tas.len)))) }
+    for (i in 0u64 until vars.len) {
+      val t = this.resolveTy(h,tas[i])?
+      val pos = this.sx.types[tas[i]].position()
+      val err = this.a.types.checkTyArg(pos,d.name,vars[i],t)
+      if (err != null) { return Err(err) }
+      sigma.push(NamedTy(vars[i].share(),t))
+    }
+  }
+  var optional = Buf<Bool>()
+  var names = Buf<Bytes>()
+  var borrowed = false
+  var last = false
+  var fnArgs = Buf<U64?>()
+  for (i in 0u64 until ps.len) {
+    val prm = ps[i].prm.share()
+    optional.push(prm != null && ps[i].q.fallback != null)
+    names.push(ps[i].q.name.share())
+    fnArgs.push(null)
+    if (prm != null) {
+      borrowed = borrowed || prm.mode != BorrowMode.Own
+      if (i+1u64 == ps.len) { last = this.s.fnSig(this.a.types.ts[prm.ty]) != null }
+    } else { last = i+1u64 == ps.len }
+  }
+  val order = matchArgs(p,coreEnclose(b"`",d.name,b"`"),names,args,optional,last)?
+  var valOrder = Buf<U64>()
+  for (i in 0u64 until order.len) {
+    if (ps[order[i]].prm.share() != null) { valOrder.push(order[i]) }
+  }
+  val ordered = isStrictlyIncreasing(valOrder)
+  if (!ordered && borrowed) { return Err(argOrderError(p,d.name)) }
+  var cargs = missingArgs(ps.len)
+  var deferred = Buf<U64>()
+  for (i in 0u64 until order.len) {
+    val k = order[i]
+    val prm = ps[k].prm.share()
+    if (prm == null) { fnArgs[k] = Some(i) }
+    else {
+      val a = args[i].share()
+      if (!this.a.types.closedTy(prm.ty,vars,sigma) && prm.mode == BorrowMode.Own && this.sx.needsContext(a.value)) {
+        deferred.push(i)
+      } else {
+        val carg = this.elabGenericArg(h,d.name,vars,sigma,prm,a)?
+        sigma = carg.sigma.share()
+        cargs[k] = Some(carg.arg)
+      }
+    }
+  }
+  if (exp != null) {
+    val next = this.a.types.matchTy(vars,sigma,ret,exp)
+    if (next != null) { sigma = next }
+  }
+  for (j in 0u64 until deferred.len) {
+    val i = deferred[j]
+    val k = order[i]
+    val prm = ps[k].prm.share()
+    if (prm != null) {
+      val a = args[i].share()
+      if (!this.a.types.closedTy(prm.ty,vars,sigma)) {
+        val pos = this.sx.exprs[a.value].position()
+        return Err(pos.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot infer the type of this argument of `",d.name,b"` (parameter `"),prm.name,b"`): add a suffix (e.g. `5u64`) or write "),d.name,b"<"),coreJoin(vars,b", "),b">(..)")))
+      }
+      val carg = this.elabGenericArg(h,d.name,vars,sigma,prm,a)?
+      sigma = carg.sigma.share()
+      cargs[k] = Some(carg.arg)
+    }
+  }
+  var lets = Buf<U64>()
+  var valArgs = Buf<CallArg>()
+  if (order.len < ps.len || !ordered) {
+    val given = this.settleArgs(p,d.name,order,args,cargs,lets)?
+    var priorParams = Buf<Param>()
+    for (k in 0u64 until ps.len) {
+      val prm = ps[k].prm.share()
+      if (prm != null) {
+        val c = given[k]
+        if (c != null) { valArgs.push(c) }
+        else {
+          val init = ps[k].q.fallback
+          if (init == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"internal error: no default for `",prm.name,b"` of `"),d.name,b"`"))) }
+          val scopes = this.a.defaultScope(priorParams,valArgs)
+          val f0 = this.s.f.share()
+          this.s.f.scopes = scopes
+          this.s.f.narrow = Buf<NamedNarrow>()
+          val hint = if (this.a.types.closedTy(prm.ty,vars,sigma)) Some(this.a.types.subst(prm.ty,sigma)) else null
+          val e = this.elabExpr(h,init,hint)?
+          this.s.f.scopes = f0.scopes.share()
+          this.s.f.narrow = f0.narrow.share()
+          val pos = this.sx.exprs[init].position()
+          val t = this.a.exprs[e].typeId()
+          val next = this.a.types.matchTy(vars,sigma,prm.ty,t)
+          if (next == null) {
+            val expected = this.a.types.subst(prm.ty,sigma)
+            return Err(pos.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(b"type mismatch: the default of `",prm.name,b"` of `"),d.name,b"` has type "),this.a.types.render(t),b", expected "),this.a.types.render(expected))))
+          }
+          sigma = next
+          valArgs.push(this.argumentTemp(lets,pos,e,t))
+        }
+        priorParams.push(prm)
+      }
+    }
+  } else {
+    for (k in 0u64 until cargs.len) {
+      val c = cargs[k]
+      if (c != null) { valArgs.push(c) }
+    }
+  }
+  var ts = Buf<U64>()
+  for (i in 0u64 until vars.len) {
+    val v = vars[i].share()
+    val t = lookupTy(sigma,v)
+    if (t == null) { return Err(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot infer ",v,b" in "),d.name,b": write "),d.name,b"<"),coreJoin(vars,b", "),b">(..)"))) }
+    val err = this.a.types.checkTyArg(p,d.name,v,t)
+    if (err != null) { return Err(err) }
+    val bs = boundNames(d.bounds,v)
+    for (j in 0u64 until bs.len) {
+      val tr = bs[j].share()
+      if (!this.implements(h,t,tr)?) { return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(coreEnclose(coreEnclose(this.a.types.render(t),b" does not implement trait `",tr),b"` (needed by `",v),b": ",tr),b"` of `",d.name),b"`)"))) }
+    }
+    ts.push(t)
+  }
+  var binds = Buf<NamedFnBind>()
+  var hasOnce = false
+  var abstractFn = false
+  for (k in 0u64 until ps.len) {
+    val b = ps[k].fn.share()
+    if (b != null) {
+      val q = ps[k].q.share()
+      val idx = fnArgs[k]
+      if (idx == null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"internal error: missing function argument `",q.name,b"` of `"),d.name,b"`"))) }
+      var want = b.share()
+      for (j in 0u64 until b.params.len) { want.params[j].ty = this.a.types.subst(b.params[j].ty,sigma) }
+      want.ret = this.a.types.subst(b.ret,sigma)
+      val actual = this.elabFnArg(h,d.name,q.name,want,args[idx])?
+      hasOnce = hasOnce || b.isOnce
+      abstractFn = abstractFn || actual.target.share() == null
+      binds.push(NamedFnBind(q.name.share(),actual))
+    }
+  }
+  val r = this.a.types.subst(ret,sigma)
+  val ok = this.expect(p,exp,r)?
+  if (abstractFn) {
+    if (hasOnce && coreContains(this.s.tplBusy,d.name)) { return Err(recursiveTemplate(p,d)) }
+    val call = this.a.addExpr(Expr.Call(r,p,coreCat(b"$tpl$",d.name),valArgs))
+    return Ok(this.a.withLets(lets,call))
+  }
+  val tvs = this.s.tvars.share()
+  val copy = this.templateCopy(h,p,d,ps,ts,binds,sigma,tvs,hasOnce)?
+  var callee = copy.share()
+  if (tvs.len != 0u64) {
+    var ids = Buf<U64>()
+    for (i in 0u64 until tvs.len) { ids.push(this.a.types.intern(Ty.Tvar(tvs[i].share()))) }
+    callee = this.a.types.instName(copy,ids)
+    this.s.addInstance(callee,copy,ids)
+  }
+  this.s.recordIx(IndexEntry(p,null,Some(d.pos),b"fun",d.name.share(),b""))
+  for (i in 0u64 until binds.len) {
+    val caps = binds[i].binding.caps.share()
+    for (j in 0u64 until caps.len) { valArgs.push(this.a.capArg(caps[j])) }
+  }
+  val call = this.overlapCall(r,p,callee,valArgs)?
+  Ok(this.a.withLets(lets,call))
+}

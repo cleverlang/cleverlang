@@ -11,6 +11,8 @@
 #   2b. tests/hw/keccak.py: lib/crypto/keccak.clvr's keccakF1600x2 (the SHA-3 vector
 #      primitives) with and without the instructions agrees with the FIPS 202 model on
 #      10,000 pairs of states.
+#   2c. tests/hw/i8mm.py, tests/hw/sme2.py: the signed int8 tiles (SMMLA, SDOT, SMOPA) on C with
+#      and without the instructions, the interpreter, both wasm routes and JS agree with a model.
 #   3. tests/crypto/sha2_kat.py: the NIST SHA-256 / SHA-512 vectors through lib/crypto with
 #      the instructions, without them, and on wasm.
 #   4. clever prove of the AES kernels: `@noabort(strict)`.
@@ -33,6 +35,9 @@ echo "== instruction = reference body = model (tests/hw/check.py)"
 python3 tests/hw/check.py
 echo "== keccakF1600x2 with and without the SHA-3 instructions = model (tests/hw/keccak.py)"
 python3 tests/hw/keccak.py
+echo "== signed int8 tiles on every backend = model (tests/hw/i8mm.py, tests/hw/sme2.py)"
+python3 tests/hw/i8mm.py
+python3 tests/hw/sme2.py --sanitize
 echo "== SHA-256 / SHA-512 known answers (tests/crypto/sha2_kat.py)"
 python3 tests/crypto/sha2_kat.py
 echo "== the run-time choice through split units (tests/hw/rt_pkg: clever build --release, no CPU named)"
@@ -59,6 +64,6 @@ done
 echo "== no trap in the AES kernels (clever prove)"
 mkdir -p out/hw
 .lake/build/bin/clever prove tests/hw/aes_kernel.clvr -o out/hw/aes_kernel.proofs.json
-echo "== assembly (tests/asm/sha256_hw.toml, sha512_hw.toml, keccak_x1.toml, keccak_x2.toml, keccak_32.toml, keccak_64.toml, clmul.toml, crc32_hw.toml, crc32c_hw.toml, udot_hw.toml, aes_ctr.toml, aes_dec.toml)"
-python3 tools/check_asm.py sha256_hw sha512_hw keccak_x1 keccak_x2 keccak_32 keccak_64 clmul crc32_hw crc32c_hw udot_hw aes_ctr aes_dec
+echo "== assembly (tests/asm/sha256_hw.toml, sha512_hw.toml, keccak_x1.toml, keccak_x2.toml, keccak_32.toml, keccak_64.toml, clmul.toml, crc32_hw.toml, crc32c_hw.toml, udot_hw.toml, smmla_hw.toml, sme2_hw.toml, aes_ctr.toml, aes_dec.toml)"
+python3 tools/check_asm.py sha256_hw sha512_hw keccak_x1 keccak_x2 keccak_32 keccak_64 clmul crc32_hw crc32c_hw udot_hw smmla_hw sme2_hw aes_ctr aes_dec
 echo "hw: all checks passed"

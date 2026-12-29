@@ -1,0 +1,226 @@
+package cleverc
+
+
+data MfFoldLog(val log: Buf<MfElision>,val always: Buf<U64>)
+data MfComparison(val op: U8,val w: U64,val a: FOp,val b: FOp)
+data MfUndo(val slot: U64,val prevStamp: U64,val mapVal: FOp,val range: LRange,
+  val comparison: MfComparison,val boolVal: FOp,val cmp: LTest,val why: Bytes,val version: U64)
+data MfMark(val trailLen: U64,val gen: U64,val inArm: Bool)
+data MfOptFacts(val map: MfMap,val ranges: Buf<LRange>,val comparisons: Buf<MfComparison>,
+  val bools: Buf<FOp>,val boolSelect: Bool,val useFacts: Bool,val fs: MfFactSet,
+  val cmps: Buf<LTest>,val why: Buf<Bytes>,val inArm: Bool,
+  val versions: Buf<U64>,val mutable: Buf<U8>,val widths: Buf<U64>,
+  val stamp: Buf<U64>,val trail: Buf<MfUndo>,val fsTrail: Buf<MfFactSet>,
+  val curGen: U64,val nextGen: U64)
+
+fun mfNoCmp(): MfComparison = MfComparison(255,0,mfAbsent(),mfAbsent())
+partial fun mfOptFacts(f: &FFunc,wasm: Bool,useFacts: Bool): MfOptFacts {
+  val n = mfNext(f)
+  var s = MfOptFacts(MfMap(Buf<FOp>.withCapacity(n),Buf<U64>(),Bytes(),true),
+    Buf<LRange>.withCapacity(n),Buf<MfComparison>.withCapacity(n),
+    Buf<FOp>.withCapacity(n),wasm,useFacts,MfFactSet(Buf<MfFact>()),
+    Buf<LTest>.withCapacity(n),Buf<Bytes>.withCapacity(n),false,
+    Buf<U64>.zeros(n),Buf<U8>.zeros(n),Buf<U64>.zeros(n),
+    Buf<U64>.zeros(n),Buf<MfUndo>(),Buf<MfFactSet>(),0u64,0u64)
+  for (j in 0u64 until n) {
+    s.map.values.push(mfAbsent())
+    s.ranges.push(lunknown())
+    s.comparisons.push(mfNoCmp())
+    s.bools.push(mfAbsent())
+    s.cmps.push(lnone())
+    s.why.push(Bytes())
+  }
+  var j = f.locals.len
+  while (j > 0) {
+    j = j-1
+    val d = f.locals[j].id
+    s.mutable[d] = if (f.locals[j].mutable) 1u8 else 0u8
+    s.widths[d] = if (f.locals[j].t.lanes == 0) f.locals[j].t.w else 0u64
+  }
+  s
+}
+partial fun MfOptFacts.stable(&this,a: FOp): Bool = a.w != 0 || this.mutable[a.v.truncU64()] == 0
+partial fun MfOptFacts.version(&this,a: FOp): U64 = if (a.w != 0) 0 else this.versions[a.v.truncU64()]
+partial fun MfOptFacts.cmp(&this,c: FOp): LTest {
+  if (c.w != 0) { return lnone() }
+  val t = this.cmps[c.v.truncU64()]
+  if (t.op != 255 && t.va == this.version(t.a) && t.vb == this.version(t.b)) t else lnone()
+}
+partial fun MfOptFacts.range(&this,w: U64,o: FOp): LRange {
+  val a = this.map.resolve(o)
+  if (a.w != 0) { return LRange(a.v,a.v) }
+  val r = this.ranges[a.v.truncU64()]
+  if (r.lo <= r.hi) r else LRange(0,lmask(w))
+}
+partial fun MfOptFacts.saveSlot(&mut this,d: U64) {
+  if (this.curGen == 0 || this.stamp[d] == this.curGen) { return }
+  val prev = this.stamp[d]
+  this.stamp[d] = this.curGen
+  val w = if (this.why[d].len == 0) Bytes() else this.why[d].share()
+  this.trail.push(MfUndo(d,prev,this.map.values[d],this.ranges[d],
+    this.comparisons[d],this.bools[d],this.cmps[d],w,this.versions[d]))
+}
+partial fun MfOptFacts.setRange(&mut this,d: U64,r: LRange) {
+  this.saveSlot(d)
+  this.ranges[d] = r
+}
+partial fun MfOptFacts.saveMark(&mut this): MfMark {
+  val m = MfMark(this.trail.len,this.curGen,this.inArm)
+  this.nextGen = this.nextGen+1
+  this.curGen = this.nextGen
+  val fs = this.fs.share()
+  this.fsTrail.push(fs)
+  m
+}
+partial fun MfOptFacts.restore(&mut this,m: MfMark) {
+  var i = this.trail.len
+  while (i > m.trailLen) {
+    i = i-1
+    val d = this.trail[i].slot
+    this.map.values[d] = this.trail[i].mapVal
+    this.ranges[d] = this.trail[i].range
+    this.comparisons[d] = this.trail[i].comparison
+    this.bools[d] = this.trail[i].boolVal
+    this.cmps[d] = this.trail[i].cmp
+    if (this.why[d].len != 0 || this.trail[i].why.len != 0) { val w = this.trail[i].why.share(); this.why[d] = w }
+    this.versions[d] = this.trail[i].version
+    this.stamp[d] = this.trail[i].prevStamp
+  }
+  this.trail.truncate(m.trailLen)
+  this.curGen = m.gen
+  this.inArm = m.inArm
+  val fi = this.fsTrail.len-1
+  val f = this.fsTrail[fi].share()
+  this.fs = f
+  this.fsTrail.truncate(fi)
+}
+partial fun MfOptFacts.forgetOne(&mut this,d: U64) {
+  this.saveSlot(d)
+  this.map.values[d] = mfAbsent()
+  this.ranges[d] = lunknown()
+  this.comparisons[d] = mfNoCmp()
+  this.bools[d] = mfAbsent()
+  this.cmps[d] = lnone()
+  if (this.why[d].len != 0) { this.why[d] = Bytes() }
+  this.versions[d] = this.versions[d]+1
+  this.fs.killOne(d)
+}
+partial fun MfOptFacts.forget(&mut this,ids: &Buf<U64>) {
+  if (ids.len == 0) { return }
+  for (j in 0u64 until ids.len) {
+    val d = ids[j]
+    this.saveSlot(d)
+    this.map.values[d] = mfAbsent()
+    this.ranges[d] = lunknown()
+    this.comparisons[d] = mfNoCmp()
+    this.bools[d] = mfAbsent()
+    this.cmps[d] = lnone()
+    if (this.why[d].len != 0) { this.why[d] = Bytes() }
+    this.versions[d] = this.versions[d]+1
+  }
+  this.fs.kill(ids)
+}
+partial fun MfOptFacts.known(&mut this,d: U64,v: FOp,r: LRange) {
+  this.forgetOne(d)
+  if (this.stable(v)) { this.map.values[d] = v }
+  this.ranges[d] = r
+}
+partial fun MfOptFacts.forgetInst(&mut this,i: &FI) {
+  if (i is FI.Bin) { this.forgetOne(i.d); return }
+  if (i is FI.Not) { this.forgetOne(i.d); return }
+  if (i is FI.Zext) { this.forgetOne(i.d); return }
+  if (i is FI.Trunc) { this.forgetOne(i.d); return }
+  if (i is FI.Sext) { this.forgetOne(i.d); return }
+  if (i is FI.Select) { this.forgetOne(i.d); return }
+  if (i is FI.Mov) { this.forgetOne(i.d); return }
+  if (i is FI.Alloca) { this.forgetOne(i.d); return }
+  if (i is FI.DataAddr) { this.forgetOne(i.d); return }
+  if (i is FI.Addr) { this.forgetOne(i.d); return }
+  if (i is FI.Load) { this.forgetOne(i.d); return }
+  if (i is FI.Prim) { this.forget(i.ds); return }
+  if (i is FI.Vload) { this.forgetOne(i.d); return }
+  if (i is FI.Direct) { this.forget(i.ds); return }
+  if (i is FI.Extern) { this.forget(i.ds); return }
+  if (i is FI.Halloc) { this.forgetOne(i.d); return }
+  if (i is FI.Hrealloc) { this.forgetOne(i.d); return }
+  if (i is FI.ArenaEnter) { this.forgetOne(i.d); return }
+}
+partial fun MfOptFacts.refine(&mut this,c: FOp,truth: Bool) {
+  if (c.w != 0) { return }
+  val t = this.comparisons[c.v.truncU64()]
+  val alt = this.cmp(c)
+  val op = if (t.op == 255) alt.op else t.op
+  if (op > 18) { return }
+  val x = if (t.op == 255) alt.a else t.a
+  val y = if (t.op == 255) alt.b else t.b
+  val a = if (x.w == 0) x else y
+  val b = if (x.w == 0) y else x
+  if (a.w != 0 || b.w == 0) { return }
+  val k = lnorm(if (x.w == 0 || op < 15) op else if (op < 17) op+2 else op-2,truth)
+  val r = this.range(if (t.op == 255) b.w else t.w,a)
+  var lo = r.lo
+  var hi = r.hi
+  if (k == 15 && b.v != 0) { hi = lmin(hi,b.v-1) }
+  if (k == 16 || k == 13) { hi = lmin(hi,b.v) }
+  if (k == 17 || (k == 14 && b.v == 0)) {
+    if (b.v == lmask(128)) { return }
+    lo = lmax(lo,b.v+1)
+  }
+  if (k == 18 || k == 13) { lo = lmax(lo,b.v) }
+  if (lo <= hi) { this.setRange(a.v.truncU64(),LRange(lo,hi)) }
+}
+partial fun MfOptFacts.addFact(&mut this,c: FOp,truth: Bool,origin: &Bytes) {
+  this.refine(c,truth)
+  val t = this.cmp(c)
+  if (t.op != 255) { this.fs.add(t.op,t.a,t.b,truth,origin) }
+}
+fun mfTruth(yes: Bool,no: Bool): LRange =
+  if (yes) LRange(1,1) else if (no) LRange(0,0) else LRange(0,1)
+partial fun mfResultRange(k: U8,w: U64,a: LRange,b: LRange): LRange {
+  val same = a.lo == a.hi && b.lo == b.hi && a.lo == b.lo
+  val diff = a.hi < b.lo || b.hi < a.lo
+  if (k == 13) { return mfTruth(same,diff) }
+  if (k == 14) { return mfTruth(diff,same) }
+  if (k == 15) { return mfTruth(a.hi < b.lo,a.lo >= b.hi) }
+  if (k == 16) { return mfTruth(a.hi <= b.lo,a.lo > b.hi) }
+  if (k == 17) { return mfTruth(a.lo > b.hi,a.hi <= b.lo) }
+  if (k == 18) { return mfTruth(a.lo >= b.hi,a.hi < b.lo) }
+  if (k == 3 && w == 128) { return LRange(mfMulHigh(w,a.lo,b.lo),mfMulHigh(w,a.hi,b.hi)) }
+  lrange(k,w,a,b)
+}
+partial fun MfOptFacts.foldBin(&mut this,d: U64,k: U8,w: U64,a: FOp,b: FOp): FI {
+  val r = mfResultRange(k,w,this.range(w,a),this.range(w,b))
+  val rw = if (!lcmp(k)) w else if (this.widths[d] == 0) 1u64 else this.widths[d]
+  var v = mfAbsent()
+  if (a.w != 0 && b.w != 0) { v = FOp(rw,mfBinNat(k,w,a.v,b.v)) }
+  else if (leq(a,b)) {
+    if (k == 13 || k == 16 || k == 18 || k == 23 || k == 25) { v = FOp(rw,1) }
+    else if (lcmp(k) || k == 1 || k == 8) { v = FOp(rw,0) }
+  }
+  if (v.w == 255 && r.lo == r.hi) { v = FOp(rw,r.lo) }
+  val by = if (this.useFacts && lcmp(k)) this.fs.decide(k,a,b) else MfDecision(0,Bytes())
+  if (v.w == 255 && by.truth != 0) { v = FOp(rw,if (by.truth == 2) 1u128 else 0u128) }
+  if (v.w != 255) {
+    this.known(d,v,LRange(v.v,v.v))
+    if (lcmp(k)) { this.why[d] = if (by.truth != 0) by.why.share() else b"range" }
+    return FI.Mov(d,v)
+  }
+  if (this.boolSelect && k == 2) {
+    val ca = if (a.w == 0) this.bools[a.v.truncU64()] else mfAbsent()
+    val cb = if (b.w == 0) this.bools[b.v.truncU64()] else mfAbsent()
+    if (ca.w != 255 || cb.w != 255) {
+      val y = if (ca.w != 255) b else a
+      val hi = this.range(w,y).hi
+      this.forgetOne(d)
+      this.ranges[d] = LRange(0,hi)
+      return FI.Select(d,mfBv(w),if (ca.w != 255) ca else cb,y,FOp(w,0))
+    }
+  }
+  this.forgetOne(d)
+  this.ranges[d] = r
+  if (lcmp(k)) {
+    if (this.stable(a) && this.stable(b)) { this.comparisons[d] = MfComparison(k,w,a,b) }
+    if (!lis(a,d) && !lis(b,d)) { this.cmps[d] = LTest(k,a,b,this.version(a),this.version(b)) }
+  }
+  FI.Bin(d,k,w,a,b)
+}

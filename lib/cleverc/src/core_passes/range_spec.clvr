@@ -1,0 +1,173 @@
+package cleverc
+
+// Elab.Range helpers used by RangeProofs. Guard before arithmetic so
+// the branch agrees with a comparison of unbounded natural numbers.
+data MpRange(val lo: U128, val hi: U128)
+data MqBound(val name: String, val range: MpRange)
+data MqValue(val name: String, val value: U64)
+fun mqMask(w: U64): U128 = if (w == 128) 0u128 -% 1u128 else (1u128 << w.toU128()) - 1u128
+fun mqMin(a: U128, b: U128): U128 = if (a < b) a else b
+fun mqMax(a: U128, b: U128): U128 = if (a > b) a else b
+fun mqSub(a: U128, b: U128): U128 = if (a < b) 0u128 else a - b
+fun mqShift(a: U128, b: U128): U128 = if (b >= 128) 0u128 else a >> b
+fun mqExact(n: U128): MpRange = MpRange(n, n)
+fun mqFull(w: U64): MpRange = MpRange(0, mqMask(w))
+fun mqBitMask(a: U128): U128 {
+  val b = a | (a >> 1)
+  val c = b | (b >> 2)
+  val d = c | (c >> 4)
+  val e = d | (d >> 8)
+  val f = e | (e >> 16)
+  val g = f | (f >> 32)
+  g | (g >> 64)
+}
+fun mqPlus(x: U128, y: U128, m: U128): Bool = x <= m && y <= m - x
+fun mqTimes(x: U128, y: U128, m: U128): Bool = x == 0 || y <= m / x
+partial fun mpBinRange(w: U64, a: MpRange, b: MpRange, op: &String): MpRange {
+  val m = mqMask(w)
+  if (op == "addChecked" || op == "addWrap") {
+    if (mqPlus(a.hi, b.hi, m)) { return MpRange(a.lo + b.lo, a.hi + b.hi) }
+  } else if (op == "subChecked" || op == "subWrap") {
+    if (op == "subChecked" || b.hi <= a.lo) { return MpRange(mqSub(a.lo, b.hi), mqSub(a.hi, b.lo)) }
+  } else if (op == "mulChecked" || op == "mulWrap") {
+    if (mqTimes(a.hi, b.hi, m)) { return MpRange(a.lo * b.lo, a.hi * b.hi) }
+  } else if (op == "udivChecked" || op == "udivNZ") {
+    if (b.lo > 0) { return MpRange(a.lo / b.hi, a.hi / b.lo) }
+    return MpRange(0, a.hi)
+  } else if (op == "uremChecked" || op == "uremNZ") { return MpRange(
+    0,
+    mqMin(a.hi, mqSub(b.hi, 1))
+  ) }
+  else if (op == "band") { return MpRange(0, mqMin(a.hi, b.hi)) }
+  else if (op == "bor" || op == "bxor") { return MpRange(0, mqBitMask(mqMax(a.hi, b.hi))) }
+  else if (op == "shlChecked" || op == "shlInRange") {
+    if (b.hi < w.toU128() && a.hi <= (m >> b.hi)) { return MpRange(a.lo << b.lo, a.hi << b.hi) }
+  } else if (op == "lshrChecked" || op == "lshrInRange") {
+    return MpRange(mqShift(a.lo, b.hi), mqShift(a.hi, b.lo))
+  }
+  mqFull(w)
+}
+partial fun mpCanElide(w: U64, op: &String, a: MpRange, b: MpRange): Bool {
+  if (op == "addChecked") { return mqPlus(a.hi, b.hi, mqMask(w)) }
+  if (op == "subChecked") { return b.hi <= a.lo }
+  if (op == "mulChecked") { return mqTimes(a.hi, b.hi, mqMask(w)) }
+  if (op == "udivChecked" || op == "uremChecked") { return b.lo > 0 }
+  (op == "shlChecked" || op == "lshrChecked") && b.hi < w.toU128()
+}
+partial fun mqVal(vs: &Buf<MqValue>, n: &String): U64 {
+  for (i in 0u64 until vs.len) { if (vs[i].name == n) { return vs[i].value } }
+  0
+}
+partial fun mqBound(vr: &Buf<MqBound>, n: &String): U64 {
+  for (i in 0u64 until vr.len) { if (vr[i].name == n) { return i + 1 } }
+  0
+}
+partial fun mqType(ir: &MpIR, id: U64): MpTy = ir.ty(ir.nodes[id - 1].ty)
+partial fun mpRangeOf(ir: &MpIR, vr: &Buf<MqBound>, cv: &Buf<MqValue>, id: U64): MpRange {
+  val x = ir.node(id)
+  val t = ir.ty(x.ty)
+  if (t.kind != "uint") { return MpRange(0, 0) }
+  val w = t.w
+  val m = mqMask(w)
+  var r = mqFull(w)
+  val f = x.form.share()
+  val ks = x.kids.share()
+  when (f) {
+    is MpForm.Lit -> { r = mqExact(f.value) }
+    is MpForm.Const -> {
+      val j = mqVal(cv, f.name)
+      if (j != 0 && ir.values[j - 1].kind == "uint") { r = mqExact(ir.values[j - 1].value) }
+    }
+    is MpForm.Var -> {
+      val j = mqBound(vr, f.name)
+      if (f.mode == "own" && j != 0) { r = vr[j - 1].range }
+    }
+    is MpForm.Cast -> {
+      val a = mqType(ir, ks[0])
+      if ((f.kind == "zext" || f.kind == "trunc") && a.kind == "uint") {
+        r = mpRangeOf(ir, vr, cv, ks[0])
+      } else if (f.kind == "boolToUInt") {
+        val v = ir.nodes[ks[0] - 1].form.share()
+        r = if (v is MpForm.BoolLit) mqExact(if (v.value) 1u128 else 0u128) else MpRange(0, 1)
+      }
+    }
+    is MpForm.Unary -> {
+      if (f.op == "bnot") {
+        val a = mpRangeOf(ir, vr, cv, ks[0])
+        r = MpRange(mqSub(m, a.hi), mqSub(m, a.lo))
+      }
+    }
+    is MpForm.Binary -> { r = mpBinRange(
+      w,
+      mpRangeOf(ir, vr, cv, ks[0]),
+      mpRangeOf(ir, vr, cv, ks[1]),
+      f.op
+    ) }
+    MpForm.Ite -> {
+      val a = mpRangeOf(ir, vr, cv, ks[1])
+      val b = mpRangeOf(ir, vr, cv, ks[2])
+      r = MpRange(mqMin(a.lo, b.lo), mqMax(a.hi, b.hi))
+    }
+    MpForm.Block -> { r = mpRangeOf(ir, vr, cv, ks[ks.len - 1]) }
+    else -> {}
+  }
+  if (r.lo <= r.hi && r.hi <= m) r else mqFull(w)
+}
+partial fun mqComparison(op: &String): Bool =
+  op == "eq" || op == "ne" || op == "ult" || op == "ule" || op == "ugt" || op == "uge" ||
+  op == "slt" || op == "sle" || op == "sgt" || op == "sge"
+partial fun mqSigned(op: &String): String {
+  if (op == "addChecked" || op == "subChecked" || op == "mulChecked") { return "s${op}" }
+  if (op == "udivChecked") { return "sdivChecked" }
+  if (op == "uremChecked") { return "sremChecked" }
+  if (op == "lshrChecked") { return "ashrChecked" }
+  if (op == "lshrInRange") { return "ashrInRange" }
+  if (op == "ult") { return "slt" }
+  if (op == "ule") { return "sle" }
+  if (op == "ugt") { return "sgt" }
+  if (op == "uge") { return "sge" }
+  op.share()
+}
+partial fun mqElide(op: &String): String {
+  if (op == "addChecked" || op == "saddChecked") { return "addWrap" }
+  if (op == "subChecked" || op == "ssubChecked") { return "subWrap" }
+  if (op == "mulChecked" || op == "smulChecked") { return "mulWrap" }
+  if (op == "udivChecked") { return "udivNZ" }
+  if (op == "uremChecked") { return "uremNZ" }
+  if (op == "shlChecked") { return "shlInRange" }
+  if (op == "lshrChecked") { return "lshrInRange" }
+  if (op == "ashrChecked") { return "ashrInRange" }
+  op.share()
+}
+partial fun mpMkBinarySpec(
+  ir: &mut MpIR,
+  vr: &Buf<MqBound>,
+  cv: &Buf<MqValue>,
+  p: MpPos,
+  op: &String,
+  l: U64,
+  r: U64
+): U64 {
+  val t = mqType(ir, l)
+  val ty = if (mqComparison(op)) ir.basic("bool", "") else ir.nodes[l - 1].ty
+  var name = op.share()
+  if (t.kind == "uint") {
+    if (mpCanTrap(op) && mpCanElide(
+      t.w,
+      op,
+      mpRangeOf(ir, vr, cv, l),
+      mpRangeOf(ir, vr, cv, r)
+    )) { name = mqElide(op) }
+  } else if (t.kind == "sint") {
+    val signed = mqSigned(op)
+    if ((signed == "shlChecked" || signed == "ashrChecked") && mpRangeOf(
+      ir,
+      vr,
+      cv,
+      r
+    ).hi < t.w.toU128()) {
+      name = mqElide(signed)
+    } else { name = signed.share() }
+  }
+  ir.add(ty, p, MpForm.Binary(name), mpTwo(l, r))
+}

@@ -57,6 +57,18 @@ private theorem logic_round (op : Logic) (size : Size) (rd rn rm : RegId) (shift
   cases op <;> cases size <;> cases shift <;> round_trip <;>
     simp [decodeSize, decodeShift, decodeLogic, small]
 
+private theorem logicImm_round (op : Logic) (size : Size) (rd rn : RegId) (n : BitVec 1)
+    (immr imms : BitVec 6) (valid : (bitmask size n immr imms).isSome = true) :
+    decodeFields (layout (.logicImm op size rd rn n immr imms)).2 =
+      some (.logicImm op size rd rn n immr imms) := by
+  cases op <;> cases size <;> round_trip <;> simp [decodeSize, decodeLogic, valid]
+
+private theorem extr_round (size : Size) (rd rn rm : RegId) (lsb : BitVec 6)
+    (small : lsb.toNat < size.width) :
+    decodeFields (layout (.extr size rd rn rm lsb)).2 = some (.extr size rd rn rm lsb) := by
+  have small := Nat.not_le.mpr small
+  cases size <;> round_trip <;> simp [decodeSize, small]
+
 private theorem shiftReg_round (kind : Shift) (size : Size) (rd rn rm : RegId) :
     decodeFields (layout (.shiftReg kind size rd rn rm)).2 =
       some (.shiftReg kind size rd rn rm) := by
@@ -110,6 +122,32 @@ private theorem bcond_round (cond : Cond) (imm : BitVec 19) :
     ite_eq_left head, ite_eq_left zero, offset, condition, known]
   rfl
 
+private theorem cbz_round (size : Size) (nonzero : Bool) (rt : RegId) (imm : BitVec 19) :
+    decodeFields (layout (.cbz size nonzero rt imm)).2 = some (.cbz size nonzero rt imm) := by
+  generalize hw : (layout (.cbz size nonzero rt imm)).2 = w
+  have top : bits w 24 8 = sizeBit size ++ 0b011010#6 ++ boolBit nonzero := by
+    subst w; simp only [layout]; resolve_fields [bits_all]
+  have head : bits w 25 6 = 0b011010 := by
+    subst w; cases size <;> cases nonzero <;> simp only [layout, sizeBit, boolBit,
+      BitVec.reduceAppend] <;> resolve_fields [bits_all]
+  have opcode : bits w 26 6 = sizeBit size ++ 0b01101#5 := by
+    subst w; cases size <;> cases nonzero <;> simp only [layout, sizeBit, boolBit,
+      BitVec.reduceAppend] <;> resolve_fields [bits_all]
+  have sf : bits w 31 1 = sizeBit size := by
+    subst w; cases size <;> cases nonzero <;> simp only [layout, sizeBit, boolBit,
+      BitVec.reduceAppend] <;> resolve_fields [bits_all]
+  have sense : bits w 24 1 = boolBit nonzero := by
+    subst w; cases size <;> cases nonzero <;> simp only [layout, sizeBit, boolBit,
+      BitVec.reduceAppend] <;> resolve_fields [bits_all]
+  have offset : bits w 5 19 = imm := by subst w; simp only [layout]; resolve_fields [bits_all]
+  have tested : rdField w = rt := by
+    subst w; simp only [layout, rdField]; resolve_fields [bits_all]
+  rw [decodeFields, ite_eq_right (by rw [opcode]; cases size <;> decide),
+    ite_eq_right (by rw [opcode]; cases size <;> decide),
+    ite_eq_right (by rw [top]; cases size <;> cases nonzero <;> decide),
+    ite_eq_left head, offset, tested, sizeField, sf, sense]
+  cases size <;> cases nonzero <;> rfl
+
 /-- Every valid instruction survives an encode/decode round trip. -/
 theorem decode_encode (i : Instr) (valid : i.Valid) : decode (encode i) = some i := by
   rw [encode, decodeFields_cast]
@@ -117,6 +155,8 @@ theorem decode_encode (i : Instr) (valid : i.Valid) : decode (encode i) = some i
   | addSub => exact addSub_round _ _ _ _ _ _ _ _ valid.1 valid.2
   | addSubImm => exact addSubImm_round ..
   | logic => exact logic_round _ _ _ _ _ _ _ valid
+  | logicImm => exact logicImm_round _ _ _ _ _ _ _ valid
+  | extr => exact extr_round _ _ _ _ _ valid
   | shiftReg => exact shiftReg_round ..
   | shiftImm => exact shiftImm_round _ _ _ _ _ valid
   | wide => exact wide_round _ _ _ _ _ valid
@@ -125,7 +165,7 @@ theorem decode_encode (i : Instr) (valid : i.Valid) : decode (encode i) = some i
   | b => exact branch_round _
   | bl => exact call_round _
   | bcond => exact bcond_round _ _
-  | cbz size nonzero => cases size <;> cases nonzero <;> round_trip <;> simp [decodeSize]
+  | cbz => exact cbz_round ..
   | ret => round_trip
 
 /-- Distinct valid instructions have distinct machine words. -/

@@ -1,0 +1,98 @@
+package cleverc
+
+import self.core.*
+import self.core_passes.*
+
+partial fun wireEvents(a: &CoreArena,e: U64): BindingEvents {
+  var w = passArena(a)
+  val id = w.passExpr(a,e)
+  var es = Buf<MpEvent>()
+  mpEvents(w.ir,id,es)
+  var r = BindingEvents(Buf<Bytes>(),Buf<Bytes>(),Buf<U64>(),false)
+  for (i in 0u64 until es.len) {
+    val x = es[i].share()
+    if (x.kind == "bind") { r.bound.push(x.name.utf8) }
+    if (x.kind == "use") { r.used.push(x.name.utf8); r.useTypes.push(x.ty-1) }
+    if (x.kind == "ret") { r.hasReturn = true }
+  }
+  r
+}
+partial fun wireMeasure(a: &CoreArena,ps: &Buf<Param>,e: U64): Bytes? {
+  var w = passArena(a)
+  val id = w.passExpr(a,e)
+  val params = w.passParams(a,ps)
+  val msg = mpMeasureProblem(w.ir,params,id)
+  if (msg == "") null else Some(msg.utf8)
+}
+partial fun wireCaptures(a: &CoreArena,e: U64,caps: &Buf<U64>): Result<Buf<TaskCapture>,Bytes> {
+  var w = passArena(a)
+  val id = w.passExpr(a,e)
+  var bits = Buf<Bool>()
+  bits.push(false)
+  for (j in 0u64 until a.types.ts.len) { bits.push(coreHasIndex(caps,j)) }
+  val cs = mpTaskCaptures(w.ir,bits,id)
+  if (cs is Err) { return Err(cs.error.utf8) }
+  var result = Buf<TaskCapture>()
+  val xs = cs!!
+  for (i in 0u64 until xs.len) {
+    val c = xs[i].share()
+    result.push(TaskCapture(c.name.utf8,c.ty-1,restoreBorrowMode(c.mode),restoreBorrowMode(c.binder),c.excl))
+  }
+  Ok(result)
+}
+partial fun wireHeap(a: &CoreArena,env: &Buf<DataDef>): Buf<Bool> {
+  var ts = a.types.share()
+  var heap = Buf<Bool>()
+  heap.push(false)
+  for (i in 0u64 until a.types.ts.len) { heap.push(ts.isHeapTyElab(env,i,Buf<Bytes>())) }
+  heap
+}
+partial fun wireMoved(a: &CoreArena,ds: &Buf<DataDef>,name: &Bytes,e: U64): Bool {
+  var w = passArena(a)
+  val id = w.passExpr(a,e)
+  // the arena of `w` holds this one expression, and only the types of its nodes matter
+  var ts = a.types.share()
+  var asked = Buf<Bool>()
+  var heap = Buf<Bool>()
+  for (i in 0u64 until a.types.ts.len+1) { asked.push(false); heap.push(false) }
+  for (i in 0u64 until w.ir.nodes.len) {
+    val t = w.ir.nodes[i].ty
+    if (t != 0 && !asked[t]) { asked[t] = true; heap[t] = ts.isHeapTyElab(ds,t-1,Buf<Bytes>()) }
+  }
+  mpMovedByVal(w.ir,heap,String(corePart(name,0,name.len)),id)
+}
+partial fun wireLending(a: &CoreArena,spawns: &Buf<Spawn>,e: U64,ds: &Buf<DataDef>): Result<Bool,Bytes> {
+  var w = passArena(a)
+  val id = w.passExpr(a,e)
+  var table = Buf<MtSpawn>()
+  for (i in 0u64 until spawns.len) {
+    val s = spawns[i].share()
+    var loans = Buf<MtBorrow>()
+    for (j in 0u64 until s.loans.len) {
+      loans.push(MtBorrow(String(s.loans[j].name.share()),s.loans[j].exclusive))
+    }
+    table.push(MtSpawn(String(s.name.share()),loans))
+  }
+  val msg = mpCheckLending(w.ir,table,id,wireHeap(a,ds))
+  if (msg == "") Ok(true) else Err(msg.utf8)
+}
+partial fun wireRewrite(a: &mut CoreArena,e: U64,name: &Bytes,modes: &Buf<CaptureMode>): Result<U64,Bytes> {
+  var w = passArena(a)
+  val id = w.passExpr(a,e)
+  var pairs = Buf<MpPair>()
+  for (i in 0u64 until modes.len) {
+    pairs.push(MpPair(String(modes[i].name.share()),passBorrowMode(modes[i].mode)))
+  }
+  val owner = w.passFunc(a,coreFunc(corePart(name,0,name.len),Buf<Param>(),a.exprs[e].typeId(),null))
+  val ctx = MpParCtx(Buf<MpInfo>(),owner,Buf<MpEvent>(),0,pairs,false)
+  var st = MpParState(mpOne(0),Buf<MpFunc>(),Buf<U64>(),Buf<MpInst>(),Buf<String>())
+  val result = mpParRwE(w.ir,st,ctx,id)
+  if (result is Err) { return Err(result.error.utf8) }
+  var r = restoreArena(w.ir,w.prims,a.labels)
+  r.a.exprs = a.exprs.share()
+  r.a.places = a.places.share()
+  r.a.stmts = a.stmts.share()
+  val body = r.restoreExpr(w.ir,result!!)
+  a = r.a.share()
+  Ok(body)
+}

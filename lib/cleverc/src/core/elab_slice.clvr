@@ -1,0 +1,101 @@
+package cleverc
+
+// Elab.lean 8288–8364.
+partial fun ElabContext.accessChecked(&this,t: U64,off: U64,need: U64): Bool {
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.Array) {
+    val range = this.s.rangeE(this.a,off)
+    return need > ty.len || range.hi > (ty.len-need).toU128()
+  }
+  true
+}
+partial fun CoreArena.writableError(&this,p: Pos,q: Placed,m: &Bytes): Bytes? {
+  if (q.writable()) { return null }
+  Some(p.errorAt(coreCat(coreEnclose(coreEnclose(b"cannot write through `",displayName(this.root(q.pl)),b"` with `"),m,b"`: it is "),describeKind(q.kind))))
+}
+partial fun ElabContext.elabCopyFrom(&mut this,h: &ResolveHooks,p: Pos,pl: U64,et: U64,src: U64,u: U64): Result<U64?,Bytes> {
+  val q = this.sx.exprs[src].position()
+  if (!this.isPlaceSyntax(h,src)?) { return Err(q.errorAt(b"`copyFrom` needs a slice or array place as its source")) }
+  val sp = this.elabPlaceExpr(h,src)?
+  val st = this.a.elemTy(sp.pl)
+  val id = this.a.places[sp.pl].typeId()
+  if (st == null) { return Err(q.errorAt(coreCat(b"`copyFrom` needs a slice or an array, found ",this.a.types.render(id)))) }
+  if (st != et) { return Err(q.errorAt(coreCat(coreEnclose(b"type mismatch: `copyFrom` copies elements of type ",this.a.types.render(et),b", the source has "),this.a.types.render(st)))) }
+  val left = this.a.rangeRoot(pl)
+  val right = this.a.rangeRoot(sp.pl)
+  val views = left != null && sameOptName(left.share(),right)
+  val root = this.a.root(pl)
+  if (coreEq(root,this.a.root(sp.pl)) && !views) {
+    return Err(p.errorAt(coreEnclose(b"`copyFrom`: source and destination are both `",displayName(root),b"`; use two `sub` views of it (their overlap is checked) or two different variables")))
+  }
+  val a = this.a.types.ts[this.a.places[pl].typeId()].share()
+  val b = this.a.types.ts[id].share()
+  var checked = true
+  if (a is Ty.Array) {
+    if (b is Ty.Array) {
+      if (a.len != b.len) { return Err(p.errorAt(coreEnclose(coreEnclose(b"`copyFrom`: the lengths differ (",coreNat(a.len),b" and "),coreNat(b.len),b")"))) }
+      checked = false
+    }
+  }
+  if (!views) { return Ok(Some(this.a.addExpr(Expr.SliceOp(u,p,SliceOp.CopyFrom,corePair(pl,sp.pl),Buf<U64>(),checked)))) }
+  var st0 = this.s.share()
+  var ss = Buf<U64>()
+  val x = st0.hoistArgPlace(this.a,ss,pl)
+  val y = st0.hoistArgPlace(this.a,ss,sp.pl)
+  var ps = Buf<PlaceMode?>()
+  ps.push(Some(PlaceMode(x,true)))
+  ps.push(Some(PlaceMode(y,false)))
+  var pairs = Buf<ViewPair>()
+  pairs.push(ViewPair(0u64,1u64))
+  this.a.disjointChecks(st0.datas,p,ps,pairs,ss)
+  this.s = st0
+  val e = this.a.addExpr(Expr.SliceOp(u,p,SliceOp.CopyFrom,corePair(x,y),Buf<U64>(),checked))
+  Ok(Some(this.a.addExpr(Expr.Block(u,ss,e))))
+}
+partial fun ElabContext.elabSliceMethod(&mut this,h: &ResolveHooks,p: Pos,recv: U64,m: &Bytes,
+    args: &Buf<SyntaxArg>,exp: U64?,thisTy: U64?): Result<U64?,Bytes> {
+  val ls = sliceLoadStore(m)
+  val view = coreEq(m,b"sub") || corePrefix(m,b"records<")
+  if (ls == null && !coreEq(m,b"copyFrom") && !coreEq(m,b"fill") && !view) { return Ok(null) }
+  if (thisTy != null) { if (!this.bufMethodAllowed(p,recv,b"toBuf",thisTy)) { return Ok(null) } }
+  if (!this.isPlaceSyntax(h,recv)?) { return Err(p.errorAt(coreEnclose(b"`",m,b"` needs a slice or array place (a variable, a parameter, or `X.sub(..)`)"))) }
+  if (view) { return Err(p.errorAt(sliceMsg())) }
+  val q = this.elabPlaceExpr(h,recv)?
+  val t = this.a.places[q.pl].typeId()
+  val et = this.a.elemTy(q.pl)
+  if (et == null) { return Err(p.errorAt(coreCat(coreEnclose(b"`",m,b"` needs a slice or an array, found "),this.a.types.render(t)))) }
+  val elem = this.a.types.ts[et].share()
+  if (!elem.isSliceElem() && !(coreEq(m,b"copyFrom") && this.a.types.ts[t].isSlice() && elem is Ty.Record)) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",m,b"` needs elements of type U8, U16, U32 or U64, found "),this.a.types.render(et))))
+  }
+  val u = this.a.types.intern(Ty.Unit)
+  if (ls != null) {
+    if (et != this.a.types.intern(tyU8())) { return Err(p.errorAt(coreCat(coreEnclose(b"`",m,b"` needs a byte place (elements of type U8), found elements of type "),this.a.types.render(et)))) }
+    if (ls.store) {
+      val err = this.a.writableError(p,q,m)
+      if (err != null) { return Err(err) }
+    }
+    val form = if (ls.store) coreEnclose(b"b.",m,b"(offset, value)") else coreEnclose(b"b.",m,b"(offset)")
+    val arity = methodArity(p,m,args.len,if (ls.store) 2u64 else 1u64,form)?
+    val word = this.a.types.intern(tyU64())
+    val off = this.elabExpr(h,args[0].value,Some(word))?
+    val ty = this.a.types.intern(Ty.Uint(ls.w))
+    var vals = coreOne(off)
+    if (ls.store) { vals.push(this.elabExpr(h,args[1].value,Some(ty))?) }
+    val rt = if (ls.store) u else ty
+    val ok = this.expect(p,exp,rt)?
+    val checked = this.accessChecked(t,off,ls.w.bytes())
+    val op = if (ls.store) SliceOp.Store(ls.w,ls.bigEndian) else SliceOp.Load(ls.w,ls.bigEndian)
+    return Ok(Some(this.a.addExpr(Expr.SliceOp(rt,p,op,coreOne(q.pl),vals,checked))))
+  }
+  val err = this.a.writableError(p,q,m)
+  if (err != null) { return Err(err) }
+  val ok = this.expect(p,exp,u)?
+  if (coreEq(m,b"fill")) {
+    val arity = methodArity(p,m,args.len,1u64,b"dst.fill(value)")?
+    val v = this.elabExpr(h,args[0].value,Some(et))?
+    return Ok(Some(this.a.addExpr(Expr.SliceOp(u,p,SliceOp.Fill,coreOne(q.pl),coreOne(v),false))))
+  }
+  val arity = methodArity(p,m,args.len,1u64,b"dst.copyFrom(src)")?
+  this.elabCopyFrom(h,p,q.pl,et,args[0].value,u)
+}

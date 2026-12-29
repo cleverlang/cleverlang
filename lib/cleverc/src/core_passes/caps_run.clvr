@@ -1,0 +1,370 @@
+package cleverc
+
+partial fun mcMember(caps: &Buf<MpPair>, n: &String): U64 {
+  for (i in 0u64 until caps.len) {
+    val a = caps[i].name.share()
+    if (mpStarts(n, "${a}\$")) { return i + 1 }
+  }
+  0
+}
+partial fun mcSuffix(cap: &String, name: &String): String {
+  val b = name.utf8
+  mpPart(b, cap.utf8.len + 1, b.len)
+}
+partial fun mcModelFn(a: &MpPair, n: &String): String {
+  val member = mcSuffix(a.name, n)
+  "${a.value}\$${member}"
+}
+partial fun mcHostSymbol(cap: &String, f: &MpFunc): String {
+  val sym = f.flags.hostSymbol.share()
+  if (sym != null) { return sym.share() }
+  val b = cap.utf8
+  var bytes = Bytes()
+  for (i in 0u64 until b.len) {
+    if (mpIdByte(b[i])) { bytes.push(b[i]) }
+    else if (b[i] < 128 || b[i] >= 192) { bytes.push(95) }
+  }
+  bytes.push(95)
+  val suffix = mcSuffix(cap, f.name)
+  bytes.append(suffix.utf8)
+  String.fromUtf8(bytes)!!
+}
+partial fun mcPlatform(p: &MpProgram): String {
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val a = f.flags.share()
+    if (mpStarts(a.origin, "system")) {
+      if (a.isExport) { return mpError(
+        f.pos,
+        "a system module cannot export platform handles or scratch storage"
+      ) }
+      if (a.isExtern && !mpStarts(
+        f.name,
+        "sysabi_"
+      )) { return mpError(f.pos, "expected a private platform extern") }
+    } else if (a.origin == "user" && (a.isExtern || a.isExport)) {
+      val j = mcMember(p.caps, f.name)
+      val n = if (j == 0) f.name.share() else mcHostSymbol(p.caps[j - 1].name, f)
+      if (mpStarts(
+        n,
+        "sysabi_"
+      ) || mpStarts(n, "sysio_") || mpStarts(n, "clever_io_") || mpStarts(n, "clever_fs_") ||
+          mpStarts(n, "clever_net_") || mpStarts(n, "clever_jit_") ||
+          n == "ioArgCount" || n == "ioArgLen" || n == "ioArgByte" || n == "ioEnvLen" ||
+          n == "ioEnvByte") {
+        return mpError(
+          f.pos,
+          "private platform symbol `${n}` is reserved for compiler-embedded I/O"
+        )
+      }
+    }
+  }
+  ""
+}
+partial fun mcCheckModels(p: &MpProgram, cap: Bool): Result<Buf<MpPair>, String> {
+  var out = Buf<MpPair>()
+  var ir = p.ir.share()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val j = mcMember(p.caps, f.name)
+    val explicit = f.flags.models.share()
+    if ((cap && f.flags.isExtern && j != 0) || (!cap && explicit != null)) {
+      val pair = if (cap) p.caps[j - 1].share() else MpPair("", "")
+      val n = pair.name.share()
+      val m = pair.value.share()
+      val member = if (cap) mcSuffix(n, f.name) else ""
+      val model = if (cap) mcModelFn(pair, f.name) else (explicit ?: "")
+      val k = mpFuncIdx(p.funcs, model)
+      if (k == 0) {
+        if (cap) { return Err(mpError(
+          f.pos,
+          "cap class ${n}: member `${member}` has no model function: declare `fun ${m}.${member}(..)` with the member's signature (`${m}` for `${n}`)"
+        )) }
+        return Err(mpError(
+          f.pos,
+          "pure extern fun ${f.name}: its model `${model}` is not a function of this program"
+        ))
+      }
+      val gf = p.funcs[k - 1].share()
+      val logic = !gf.flags.isPartial && !gf.flags.isSuspend
+      if (!cap && gf.flags.isExtern) { return Err(mpError(
+        f.pos,
+        "pure extern fun ${f.name}: its model `${model}` is an extern; a model is a Clever function"
+      )) }
+      if (!cap && !logic) { return Err(mpError(
+        f.pos,
+        "pure extern fun ${f.name}: its model `${model}` must be logic (not `partial` or `suspend`)"
+      )) }
+      val ret = if (cap) mcTy(ir, p.caps, f.ret, true) else f.ret
+      var same = mpTyEq(ir, ret, gf.ret) && f.params.len == gf.params.len
+      var want = ""
+      for (a in 0u64 until f.params.len) {
+        val q = f.params[a].share()
+        val t = if (cap) mcTy(ir, p.caps, q.ty, true) else q.ty
+        if (a >= gf.params.len || q.mode != gf.params[a].mode || !mpTyEq(
+          ir,
+          t,
+          gf.params[a].ty
+        )) { same = false }
+        val ty = mpTyText(ir, t)
+        val mode = if (q.mode == "own") "" else if (q.mode == "ref") "&" else "&mut "
+        val sep = if (a == 0) "" else ", "
+        want = "${want}${sep}${mode}${ty}"
+      }
+      if (!same) {
+        val result = mpTyText(ir, ret)
+        if (cap) { return Err(mpError(
+          gf.pos,
+          "cap class ${n}: model signature mismatch: `${m}.${member}` must take ${want} and return ${result}, as member `${member}` does (with `${m}` for `${n}`)"
+        )) }
+        return Err(mpError(
+          f.pos,
+          "pure extern fun ${f.name}: model signature mismatch: `${model}` must take ${want} and return ${result}"
+        ))
+      }
+      if (cap && !logic) { return Err(mpError(
+        gf.pos,
+        "cap class ${n}: the model function `${m}.${member}` must be logic (not `partial` or `suspend`)"
+      )) }
+      out.push(MpPair(f.name.share(), model))
+    }
+  }
+  Ok(out)
+}
+partial fun mcCount(xs: &Buf<String>, n: &String): U64 {
+  var count = 0u64
+  for (i in 0u64 until xs.len) { if (xs[i] == n) { count = count + 1 } }
+  count
+}
+partial fun mcAffine(p: &MpProgram, env: &Buf<Bool>, f: &MpFunc): String {
+  if (f.body == 0) { return "" }
+  var reads = Buf<String>()
+  var fields = Buf<String>()
+  var ids = Buf<U64>()
+  var bad = ""
+  mpWalk(p.ir, f.body, ids)
+  // nothing here is a capability: there is nothing to move
+  var any = false
+  for (i in 0u64 until ids.len) { if (env[p.ir.nodes[ids[i] - 1].ty]) { any = true; break } }
+  if (!any) { return "" }
+  for (i in 0u64 until ids.len) {
+    val x = p.ir.node(ids[i])
+    val a = x.form.share()
+    if (a is MpForm.Var) { if (env[x.ty] && a.mode != "own") { reads.push(a.name.share()) } }
+    if (a is MpForm.Field) {
+      val r = p.ir.node(x.kids[0])
+      val b = r.form.share()
+      if (b is MpForm.Var) { if (env[r.ty] && b.mode != "own") { fields.push(b.name.share()) } }
+    }
+    if (a is MpForm.OfPlace && env[x.ty] && bad == "") {
+      val n = mpRoot(p.ir, x.kids[0])
+      bad =
+        "function `${f.name}`: a capability cannot be moved out of `${n}` (a field or an element); borrow it (`&mut`) or destructure the record that holds it (SPEC-v3 §4.4)"
+    }
+  }
+  for (i in 0u64 until reads.len) {
+    val n = reads[i].share()
+    if (mcCount(reads, n) > mcCount(fields, n)) {
+      return mpError(
+        f.pos,
+        "function `${f.name}`: capability `${n}` is borrowed: a capability cannot be moved out of a borrow; pass it on as `&` or `&mut` (SPEC-v3 §4.4)"
+      )
+    }
+  }
+  if (bad != "") { return mpError(f.pos, bad) }
+  val e = mvBody(MvCtx(p.ir.share(), env.share(), true), f.pos, f.body, false)
+  if (e == "") "" else "${e} (in function `${f.name}`)"
+}
+partial fun mcIo(ir: &MpIR, f: &MpFunc): Bool {
+  for (i in 0u64 until f.params.len) {
+    val t = ir.ty(f.params[i].ty)
+    if (t.kind == "record" && t.name == "Io") { return true }
+  }
+  false
+}
+partial fun mcOwned(ir: &MpIR, f: &MpFunc, caps: &Buf<MpPair>): Bool {
+  for (i in 0u64 until f.params.len) {
+    val q = f.params[i].share()
+    if (q.mode == "own" && mcCapIn(ir, caps, q.ty) != "") { return true }
+  }
+  if (mcCapIn(ir, caps, f.ret) != "") { return true }
+  if (f.body == 0) { return false }
+  var ids = Buf<U64>()
+  mpWalk(ir, f.body, ids)
+  for (i in 0u64 until ids.len) {
+    val x = ir.node(ids[i])
+    if (x.form is MpForm.Block) {
+      for (j in 0u64 until x.kids.len - 1) {
+        val a = ir.node(x.kids[j])
+        if (a.form is MpForm.Let && mcCapIn(ir, caps, a.ty) != "") { return true }
+      }
+    }
+  }
+  false
+}
+// Four substitutions use the same tree walk. Only host drops arguments,
+// only world exports the I/O entry, and only model removes the members.
+partial fun mcApply(
+  prog: MpProgram,
+  stage: &String,
+  caps: &Buf<MpPair>,
+    models: &Buf<MpPair>,
+  links: &mut Buf<MpPair>
+): Result<MpProgram, String> {
+  var p = prog
+  val host = stage == "host"
+  val world = stage == "world"
+  val model = stage == "model"
+  var entry = false
+  var syms = Buf<MpPair>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    if (world && f.name == "main" && mcIo(p.ir, f)) { entry = true }
+    val j = mcMember(caps, f.name)
+    if (f.flags.isExtern && j != 0) {
+      val pair = caps[j - 1].share()
+      val sym = mcHostSymbol(pair.name, f)
+      val target = mcModelFn(pair, f.name)
+      if (world) { links.push(MpPair(sym.share(), target.share())) }
+      syms.push(MpPair(f.name.share(), if (model) target.share() else sym.share()))
+    }
+  }
+  if (host) {
+    for (i in 0u64 until syms.len) {
+      val n = syms[i].name.share()
+      val sym = syms[i].value.share()
+      var dup = mpFuncIdx(p.funcs, sym) != 0
+      for (j in 0u64 until syms.len) { if (i != j && syms[j].value == sym) { dup = true } }
+      if (dup) {
+        val pos = p.funcs[mpFuncIdx(p.funcs, n) - 1].pos
+        return Err(mpError(
+          pos,
+          "host symbol `${sym}` of `${n}` is also the name of another function or member"
+        ))
+      }
+    }
+  }
+  var calls = Buf<MpPair>()
+  if (entry) { calls.push(MpPair("main", "clever_main")) }
+  for (i in 0u64 until syms.len) { calls.push(syms[i].share()) }
+  if (stage == "external") { calls = models.share() }
+  val drop = if (host) mcHolders(p, caps) else Buf<MpPair>()
+  val callIx = mpPairMap(calls)
+  val m = McSub(if (host) Buf<MpPair>() else caps.share(), calls, drop.share(), callIx)
+  var ir = p.takeIR()
+  var fs = Buf<MpFunc>()
+  var ls = Buf<MpLaw>()
+  var ds = Buf<MpData>()
+  for (i in 0u64 until p.funcs.len) {
+    val f = p.funcs[i].share()
+    val member = f.flags.isExtern && mcMember(caps, f.name) != 0
+    if (host) {
+      if (!member && mcOwned(ir, f, drop)) {
+        return Err(mpError(
+          f.pos,
+          "function `${f.name}`: a capability passed, bound or returned by value is not supported in a `--caps=host` build yet (SPEC-v3 §4.13); borrow it"
+        ))
+      }
+      for (j in 0u64 until f.pres.len) {
+        val r = f.pres[j].share()
+        if (mcMentions(ir, drop, f, r.clause)) {
+          return Err(mpError(
+            r.pos,
+            "function `${f.name}`: a `requires` that reads a capability cannot be checked in a `--caps=host` build (the capability is the host's)"
+          ))
+        }
+      }
+    }
+    val isEntry = entry && f.name == "main"
+    if (!(member && model)) { fs.push(mcFunc(ir, m, f, member, isEntry)) }
+  }
+  if (host) {
+    for (i in 0u64 until p.datas.len) {
+      if (mpFindPair(drop, p.datas[i].name) == 0) { ds.push(p.datas[i].share()) }
+    }
+  } else {
+    ds = if (stage == "external") p.datas.share() else mcDatas(ir, caps, p.datas)
+    for (i in 0u64 until p.laws.len) {
+      val l = p.laws[i].share()
+      val ps = mcParams(ir, m, l.params)
+      val claim = mcExpr(ir, m, l.claim)
+      ls.push(MpLaw(
+        l.pos,
+        l.name.share(),
+        ps,
+        claim,
+        l.proof.share(),
+        l.proofPos,
+        l.hostParams.share()
+      ))
+    }
+  }
+  Ok(MpProgram(
+    ir,
+    ds,
+    fs,
+    p.consts.share(),
+    ls,
+    p.ctFuncs.share(),
+    p.generics.share(),
+    p.instances.share(),
+    p.traits.share(),
+    p.impls.share(),
+    p.genericImpls.share(),
+    p.caps.share()
+  ))
+}
+partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String> {
+  var w = input
+  val error = mcPlatform(w.prog)
+  if (error != "") { return Err(error) }
+  for (i in 0u64 until w.prog.funcs.len) {
+    val f = w.prog.funcs[i].share()
+    val proof = f.flags.existsProof.share()
+    if (proof != null && !f.flags.isPure) {
+      return Err(mpError(
+        f.pos,
+        "extern fun ${f.name}: `exists by` is only allowed on a `pure extern fun` (SPEC-v3 §4.7)"
+      ))
+    }
+  }
+  var links = Buf<MpPair>()
+  val empty = Buf<MpPair>()
+  val models = mcCheckModels(w.prog, false)?
+  var p = w.prog.share()
+  w.prog.dropIR()
+  if (models.len != 0) {
+    if (host) { p.laws = Buf<MpLaw>() }
+    else { p = mcApply(p, "external", empty, models, links)? }
+  }
+  if (p.caps.len == 0) { return Ok(McWorld(p, w.worldCaps.share(), w.worldModels.share())) }
+  val checked = mcCheckModels(p, true)?
+  val holders = mcHolders(p, p.caps)
+  var env = Buf<Bool>()
+  env.push(false)
+  for (i in 0u64 until p.ir.tys.len) { env.push(mcCapIn(p.ir, holders, i + 1) != "") }
+  for (i in 0u64 until p.funcs.len) {
+    val err = mcAffine(p, env, p.funcs[i])
+    if (err != "") { return Err(err) }
+  }
+  if (w.worldCaps.len != 0) {
+    for (i in 0u64 until p.funcs.len) {
+      val f = p.funcs[i].share()
+      if (f.name != "main" && f.name != "domainIngress" && f.flags.origin != "ioPrelude" && mcIo(p.ir, f)) {
+        return Err(mpError(
+          f.pos,
+          "`${f.name}` takes an `Io`: only `main(io: Io)` receives it (SPEC-v3 §4.5); pass the capability it needs, such as `io.out` as `&mut Out`"
+        ))
+      }
+    }
+  }
+  var world = Buf<MpPair>()
+  var caps = Buf<MpPair>()
+  for (i in 0u64 until p.caps.len) {
+    if (mpHas(w.worldCaps, p.caps[i].name)) { world.push(p.caps[i].share()) }
+    else { caps.push(p.caps[i].share()) }
+  }
+  val sub = mcApply(p, if (host) "host" else "model", caps, empty, links)?
+  val result = mcApply(sub, "world", world, empty, links)?
+  Ok(McWorld(result, w.worldCaps.share(), links))
+}

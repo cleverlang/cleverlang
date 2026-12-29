@@ -12,6 +12,7 @@ same result before it reports a time.
 | `base64/`, `utf8/` | Base64 encoding, UTF-8 validation | simdutf |
 | `text/` | lib/std's float and integer text and parsing, UTF-8 check, search, Base64 ([docs/perf/TEXT.md](../docs/perf/TEXT.md)) | ryu, zmij, itoa, fast-float2, atoi_simd, simdutf8, memchr, base64, base64-simd, Rust std |
 | `json/` | JSON validation, minification and parsing to a tape | simdjson |
+| `i8mm/`, `sme2/` | signed int8 matrix product, 256³ and 1024³, on SMMLA and on the SME tile (`SIMD_I8MM_RECEIPTS.md`, `SIMD_SME2_RECEIPTS.md`) | the same product on SDOT (and SMMLA), in Clever |
 | `map/`, `tasks/`, `forkjoin/` | ordered maps, the task runtime, fork-join | Rust `BTreeMap`, tokio, rayon |
 | `gpu/` | Metal: n-body, kernels (Poseidon2, MSM, reductions) | the CPU build |
 | `js/` | the JS target | wasm, @noble |

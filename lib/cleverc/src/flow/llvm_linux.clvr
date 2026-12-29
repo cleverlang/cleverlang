@@ -1,0 +1,124 @@
+package cleverc
+
+partial fun LL.tls(&mut this): Bytes {
+  if (this.darwin) { return this.bind(b"load ptr, ptr @clv.local, align 8") }
+  val asm = if (this.arm) b"mrs $0, tpidr_el0" else b"movq %fs:0, $0"
+  this.bind(ll3(b"call ptr asm sideeffect \"", asm, b"\", \"=r,~{memory}\"()"))
+}
+partial fun LL.syscall(&mut this,clone: Bool,vs: &Buf<Bytes>): Bytes {
+  val asm = if (this.arm) (if (clone) b"svc #0\\0Acbnz x0, 1f\\0Abl sysio_worker\\0Abrk #0\\0A1:" else b"svc #0")
+    else if (clone) b"syscall\\0Atestq %rax, %rax\\0Ajnz 1f\\0Acallq sysio_worker\\0Aud2\\0A1:" else b"syscall"
+  val regs = if (this.arm) ll2(if (clone) b"={x0},{x8},0,{x1},{x3}" else b"={x0},{x8},0,{x1},{x2},{x3},{x4},{x5}",b",~{cc},~{memory}")
+    else ll2(if (clone) b"={ax},0,{di},{si},{r8}" else b"={ax},0,{di},{si},{dx},{r10},{r8},{r9}",b",~{rcx},~{r11},~{flags},~{memory}")
+  var args = Bytes()
+  for (j in 0u64 until vs.len) { lcomma(args); args.append(ll2(b"i64 ", vs[j])) }
+  this.bind(ll7(b"call i64 asm sideeffect \"", asm, b"\", \"", regs, b"\"(", args, b")"))
+}
+partial fun LL.privileged(&mut this,name: &Bytes,vs: &Buf<Bytes>): Bytes {
+  for (j in 0u64 until this.globals.len) {
+    if (feq(name,this.globals[j].name)) { return ll2(b"@", name) }
+  }
+  val a = if (vs.len > 0u64) vs[0].share() else Bytes()
+  if (feq(name,b"sysabi_addr")) { return this.cast(b"ptrtoint",b"ptr",b"i64",a) }
+  if (feq(name,b"sysabi_ptr")) { return this.cast(b"inttoptr",b"i64",b"ptr",a) }
+  if (feq(name,b"sysabi_tls")) {
+    if (this.single) { return this.bind(b"load ptr, ptr @clv.local, align 8") }
+    return this.tls()
+  }
+  if (feq(name,b"sysabi_callback") && this.darwin) { return this.cast(b"ptrtoint",b"ptr",b"i64",b"@sysio_thread") }
+  if (feq(name,b"sysabi_raw") || feq(name,b"sysabi_clone")) {
+    if (this.darwin) { this.fail(); return Bytes() }
+    return this.syscall(feq(name,b"sysabi_clone"),vs)
+  }
+  if (feq(name,b"sysabi_install")) {
+    if (this.darwin) { this.emit(ll3(b"store ptr ", a, b", ptr @clv.local, align 8")); return Bytes() }
+    if (this.arm) { this.emit(ll3(b"call void asm sideeffect \"msr tpidr_el0, $0\", \"r,~{memory}\"(ptr ",a,b")")) }
+    else {
+      var args = Buf<Bytes>()
+      args.push(b"158"); args.push(b"4098")
+      args.push(this.cast(b"ptrtoint",b"ptr",b"i64",a))
+      for (j in 0u64 until 4u64) { args.push(b"0") }
+      this.syscall(false,args)
+    }
+    if (this.single) { val p = this.tls(); this.emit(ll3(b"store ptr ", p, b", ptr @clv.local, align 8")) }
+    return Bytes()
+  }
+  if (feq(name,b"sysabi_main")) { return this.bind(b"call i64 @sysabi_main()") }
+  if (feq(name,b"sysabi_invoke")) {
+    val fn = this.cast(b"inttoptr",b"i64",b"ptr",a)
+    val ctx = this.cast(b"inttoptr",b"i64",b"ptr",vs[1])
+    this.emit(ll9(b"call void ", fn, b"(ptr ", ctx, b", i64 ", vs[2], b", i64 ", vs[3], b")"))
+    return Bytes()
+  }
+  if (feq(name,b"sysabi_dispatch")) {
+    val fn = this.cast(b"inttoptr",b"i64",b"ptr",a)
+    return this.bind(ll9(b"call i64 ", fn, b"(i64 ", vs[1], b", ptr ", vs[2], b", ptr ", vs[3], b")"))
+  }
+  if (feq(name,b"sysabi_jit_handler")) { return this.cast(b"ptrtoint",b"ptr",b"i64",b"@sysio_jit_signal") }
+  if (feq(name,b"sysabi_jit_frame")) {
+    val x = this.unary(b"frameaddress.p0",b"ptr",b"i32",b"0")
+    return this.cast(b"ptrtoint",b"ptr",b"i64",x)
+  }
+  if (feq(name,b"sysabi_jit_restorer") && !this.arm) {
+    this.declare(b"define internal void @clv.sigreturn() naked noreturn nounwind {\n  call void asm sideeffect \"movq $$15, %rax\\0Asyscall\\0Aud2\", \"~{memory}\"()\n  unreachable\n}")
+    return this.cast(b"ptrtoint",b"ptr",b"i64",b"@clv.sigreturn")
+  }
+  if (feq(name,b"sysabi_jit_gate")) {
+    val sym = if (this.darwin) b"_sysabi_jit_gate" else b"sysabi_jit_gate"
+    val vis = if (this.darwin) b".private_extern " else b".hidden "
+    val body = if (this.arm) b"sub sp, sp, #176\\0Astp x19, x20, [sp]\\0Astp x21, x22, [sp, #16]\\0Astp x23, x24, [sp, #32]\\0Astp x25, x26, [sp, #48]\\0Astp x27, x28, [sp, #64]\\0Astp x29, x30, [sp, #80]\\0Astp d8, d9, [sp, #96]\\0Astp d10, d11, [sp, #112]\\0Astp d12, d13, [sp, #128]\\0Astp d14, d15, [sp, #144]\\0Amrs x9, fpcr\\0Amrs x10, fpsr\\0Astp x9, x10, [sp, #160]\\0Amov x9, sp\\0Aadr x10, 1f\\0Astp x9, x10, [x4]\\0Amov x16, x0\\0Amov x0, x1\\0Amov x1, x2\\0Amov x2, x3\\0Ablr x16\\0A1:\\0Aldp x9, x10, [sp, #160]\\0Amsr fpcr, x9\\0Amsr fpsr, x10\\0Aldp d14, d15, [sp, #144]\\0Aldp d12, d13, [sp, #128]\\0Aldp d10, d11, [sp, #112]\\0Aldp d8, d9, [sp, #96]\\0Aldp x29, x30, [sp, #80]\\0Aldp x27, x28, [sp, #64]\\0Aldp x25, x26, [sp, #48]\\0Aldp x23, x24, [sp, #32]\\0Aldp x21, x22, [sp, #16]\\0Aldp x19, x20, [sp]\\0Aadd sp, sp, #176\\0Aret" else b"pushq %rbp\\0Apushq %rbx\\0Apushq %r12\\0Apushq %r13\\0Apushq %r14\\0Apushq %r15\\0Asubq $8, %rsp\\0Astmxcsr (%rsp)\\0Afnstcw 4(%rsp)\\0Amovq %rsp, (%r8)\\0Aleaq 1f(%rip), %rax\\0Amovq %rax, 8(%r8)\\0Amovq %rdi, %rax\\0Amovq %rsi, %rdi\\0Amovq %rdx, %rsi\\0Amovq %rcx, %rdx\\0Acallq *%rax\\0A1:\\0Acld\\0Aldmxcsr (%rsp)\\0Afldcw 4(%rsp)\\0Aaddq $8, %rsp\\0Apopq %r15\\0Apopq %r14\\0Apopq %r13\\0Apopq %r12\\0Apopq %rbx\\0Apopq %rbp\\0Aretq"
+    this.declare(ll10(b"module asm \".text\\0A.p2align 4\\0A.globl ", sym, b"\\0A", vis, sym, b"\\0A", sym, b":\\0A", body, b"\\0A\""))
+    this.declare(b"declare hidden i64 @sysabi_jit_gate(i64, i64, i64, i64, ptr)")
+    return this.bind(ll11(b"call i64 @sysabi_jit_gate(i64 ", a, b", i64 ", vs[1], b", i64 ", vs[2], b", i64 ", vs[3], b", ptr ", vs[4], b")"))
+  }
+  if (feq(name,b"sysabi_jit_call4") || feq(name,b"sysabi_jit_call_mem")) {
+    val fn = this.cast(b"inttoptr",b"i64",b"ptr",a)
+    val t = if (feq(name,b"sysabi_jit_call4")) b"i64" else b"ptr"
+    return this.bind(ll13(b"call i64 ", fn, b"(", t, b" ", vs[1], b", i64 ", vs[2], b", i64 ", vs[3], b", i64 ", vs[4], b")"))
+  }
+  if (feq(name,b"sysabi_clear_cache")) {
+    if (this.arm && !this.darwin) {
+      val asm = b"cbz $1, 3f\\0Amrs x9, ctr_el0\\0Aubfx x10, x9, #16, #4\\0Amov x11, #4\\0Alsl x10, x11, x10\\0Asub x12, x10, #1\\0Aadd x13, $0, $1\\0Abic x12, $0, x12\\0A1: dc cvau, x12\\0Aadd x12, x12, x10\\0Acmp x12, x13\\0Ab.lo 1b\\0Adsb ish\\0Aand x10, x9, #15\\0Alsl x10, x11, x10\\0Asub x12, x10, #1\\0Abic x12, $0, x12\\0A2: ic ivau, x12\\0Aadd x12, x12, x10\\0Acmp x12, x13\\0Ab.lo 2b\\0Adsb ish\\0Aisb\\0A3:"
+      this.emit(ll7(b"call void asm sideeffect \"", asm, b"\", \"r,r,~{x9},~{x10},~{x11},~{x12},~{x13},~{cc},~{memory}\"(ptr ", a, b", i64 ", vs[1], b")"))
+    }
+    return Bytes()
+  }
+  if (vs.len == 0u64 || !lprefix(name,b"sysabi_")) { this.fail(); return Bytes() }
+  val last = vs[vs.len-1u64].share()
+  val order = if (feq(last,b"0")) b"monotonic" else if (feq(last,b"2")) b"acquire"
+    else if (feq(last,b"3")) b"release" else if (feq(last,b"4")) b"acq_rel" else if (feq(last,b"5")) b"seq_cst" else b""
+  if (order.len == 0u64) { this.fail(); return Bytes() }
+  val narrow = feq(lpart(name,name.len-2u64,name.len),b"32")
+  val op = lpart(name,7u64,if (narrow) name.len-2u64 else name.len)
+  this.atomic(op,if (narrow) 32u64 else 64u64,order,vs)
+}
+
+partial fun LL.hook(&mut this,u: &LUnit,f: &FFunc): Bool {
+  val name = lcopy(f.name)
+  if (!lprefix(name,b"clv$sched$") && !lprefix(name,b"clv$locked$")) { return false }
+  val p = if (f.params.len > 0u64) ll2(b"%a", lnum(f.params[0])) else Bytes()
+  val key = if (f.params.len > 1u64) ll2(b"%a", lnum(f.params[1])) else Bytes()
+  if (feq(name,b"clv$locked$lock")) { this.emit(ll3(b"call void @sysio_lock(ptr ", p, b")")) }
+  else if (feq(name,b"clv$locked$unlock")) { this.emit(ll3(b"call void @sysio_unlock(ptr ", p, b")")) }
+  else if (feq(name,b"clv$sched$lock")) { this.emit(ll3(b"call void @sysio_taskLock(ptr ", p, b")")) }
+  else if (feq(name,b"clv$sched$unlock")) { this.emit(ll3(b"call void @sysio_taskUnlock(ptr ", p, b")")) }
+  else if (feq(name,b"clv$sched$waitid") || feq(name,b"clv$sched$waitptr") ||
+           feq(name,b"clv$sched$sigid") || feq(name,b"clv$sched$sigptr")) {
+    val k = if (lcontains(name,b"ptr")) this.cast(b"ptrtoint",b"ptr",b"i64",key) else key.share()
+    val fn = if (lcontains(name,b"wait")) b"sysio_waitKey" else b"sysio_signal"
+    this.emit(ll5(b"call void @", fn, b"(i64 ", k, b")"))
+  } else if (feq(name,b"clv$sched$waitstatus")) { this.endBlock(ll3(b"ret ", lresult(f.results), b" 3")); return true }
+  else if (feq(name,b"clv$sched$iokey")) {
+    val a = if (f.params.len > 2u64) ll2(b"%a", lnum(f.params[2])) else b"0"
+    val b = if (f.params.len > 3u64) ll2(b"%a", lnum(f.params[3])) else b"0"
+    val r = this.bind(ll7(b"call i64 @sysio_ioKey(i64 ", key, b", i64 ", a, b", i64 ", b, b")"))
+    this.endBlock(ll2(b"ret i64 ", r))
+    return true
+  } else if (feq(name,b"clv$sched$run")) {
+    val fn = u.names.find(b"clv$dispatch")
+    if (fn == 0u64) { this.fail(); return true }
+    this.emit(ll5(b"call void @sysio_tasks(ptr ", p, b", i64 ptrtoint (ptr ", u.symbols[fn-1u64], b" to i64))"))
+  } else { return false }
+  this.endBlock(b"ret void")
+  true
+}

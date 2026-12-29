@@ -84,6 +84,122 @@ def loopNat {m : Type u → Type v} {β : Type u} [Monad m] (i : Nat) :
     | .done b => pure b
     | .yield b => loopNat (i + 1) n b f
 
+/-! Loops whose body always continues (no `break`): `loopNat` is a fold (`loopNat_yield`), and
+the lemmas whole-algorithm proofs use about such folds. -/
+
+/-- `n` iterations of `F`, from index `i`. -/
+def foldNat {β : Type u} (i : Nat) : Nat → β → (Nat → β → β) → β
+  | 0, b, _ => b
+  | n + 1, b, F => foldNat (i + 1) n (F i b) F
+
+theorem foldNat_zero {β : Type u} (i : Nat) (b : β) (F : Nat → β → β) : foldNat i 0 b F = b := rfl
+
+theorem foldNat_succ {β : Type u} (i n : Nat) (b : β) (F : Nat → β → β) :
+    foldNat i (n + 1) b F = foldNat (i + 1) n (F i b) F := rfl
+
+theorem loopNat_yield {β : Type u} (i n : Nat) (b : β) (F : Nat → β → β) :
+    loopNat (m := Id) i n b (fun j s => pure (ForInStep.yield (F j s))) = pure (foldNat i n b F) := by
+  induction n generalizing i b with
+  | zero => rfl
+  | succ n ih => exact ih (i + 1) (F i b)
+
+theorem ite_pure_yield {β : Type u} (c : Prop) [Decidable c] (x y : β) :
+    (if c then (pure (ForInStep.yield x) : Id (ForInStep β)) else pure (ForInStep.yield y)) =
+      pure (ForInStep.yield (if c then x else y)) := by
+  split <;> rfl
+
+theorem foldNat_add {β : Type u} (i m n : Nat) (b : β) (F : Nat → β → β) :
+    foldNat i (m + n) b F = foldNat (i + m) n (foldNat i m b F) F := by
+  induction m generalizing i b with
+  | zero => simp only [Nat.zero_add, Nat.add_zero, foldNat_zero]
+  | succ m ih =>
+    rw [Nat.add_right_comm, foldNat_succ, foldNat_succ, ih]
+    congr 1
+    omega
+
+/-- Simulation: `n` passes of `P` against `k * n` steps of `S`. `inv` holds before every pass,
+and each pass does to the projection what `k` steps do. -/
+theorem foldNat_sim {α β : Type u} (P : Nat → β → β) (S : Nat → α → α) (k n : Nat)
+    (proj : β → α) (inv : Nat → β → Prop) (b : β) (a : α)
+    (h0 : inv 0 b) (ha : proj b = a)
+    (h : ∀ i b, i < n → inv i b → inv (i + 1) (P i b) ∧ proj (P i b) = foldNat (k * i) k (proj b) S) :
+    proj (foldNat 0 n b P) = foldNat 0 (k * n) a S := by
+  subst ha
+  have gen : ∀ m i b, i + m ≤ n → inv i b →
+      inv (i + m) (foldNat i m b P) ∧ proj (foldNat i m b P) = foldNat (k * i) (k * m) (proj b) S := by
+    intro m
+    induction m with
+    | zero => intro i b _ hb; exact ⟨hb, rfl⟩
+    | succ m ih =>
+      intro i b hle hb
+      have ⟨h1, h2⟩ := h i b (by omega) hb
+      have ⟨h3, h4⟩ := ih (i + 1) (P i b) (by omega) h1
+      refine ⟨by rw [show i + (m + 1) = i + 1 + m by omega]; exact h3, ?_⟩
+      rw [foldNat_succ, h4, h2, Nat.mul_succ k i, Nat.mul_succ k m, Nat.add_comm (k * m) k, foldNat_add]
+  have := (gen n 0 b (by omega) h0).2
+  simpa using this
+
+/-- A fold that writes index `t` at step `t`, from values that read only indices below `t`
+(a schedule): index `t` of the result is the value computed from the result, and indices
+below the first step keep their initial value. -/
+theorem foldNat_writeOnce {α : Type} [Inhabited α] {N : Nat} (a n : Nat) (w0 : Vector α N)
+    (F : Nat → Vector α N → Vector α N) (G : Nat → Vector α N → α)
+    (hF : ∀ t w, a ≤ t → t < a + n → F t w = vset w t (G t w))
+    (hG : ∀ t w w', a ≤ t → t < a + n → (∀ s, s < t → idxU w s = idxU w' s) → G t w = G t w') :
+    (∀ s, s < a → idxU (foldNat a n w0 F) s = idxU w0 s) ∧
+    (∀ t, a ≤ t → t < a + n → t < N → idxU (foldNat a n w0 F) t = G t (foldNat a n w0 F)) := by
+  induction n generalizing a w0 with
+  | zero =>
+    exact ⟨fun _ _ => rfl, fun t h1 h2 _ => absurd h2 (by omega)⟩
+  | succ n ih =>
+    have hF' : ∀ t w, a + 1 ≤ t → t < a + 1 + n → F t w = vset w t (G t w) :=
+      fun t w h1 h2 => hF t w (by omega) (by omega)
+    have hG' : ∀ t w w', a + 1 ≤ t → t < a + 1 + n → (∀ s, s < t → idxU w s = idxU w' s) →
+        G t w = G t w' := fun t w w' h1 h2 => hG t w w' (by omega) (by omega)
+    have ⟨lo, hi⟩ := ih (a + 1) (F a w0) hF' hG'
+    rw [foldNat_succ]
+    have hw1 : ∀ s, s ≤ a → idxU (foldNat (a + 1) n (F a w0) F) s = idxU (F a w0) s :=
+      fun s hs => lo s (by omega)
+    have step : ∀ s, s < a → idxU (F a w0) s = idxU w0 s := by
+      intro s hs
+      rw [hF a w0 (by omega) (by omega)]
+      simp only [vset, idxU]
+      split
+      · split
+        · rename_i h1 h2; simp only [Vector.getElem_set]; split <;> first | omega | rfl
+        · rfl
+      · rfl
+    refine ⟨fun s hs => by rw [hw1 s (by omega), step s hs], ?_⟩
+    intro t h1 h2 h3
+    by_cases ht : t = a
+    · subst ht
+      have e1 : idxU (foldNat (t + 1) n (F t w0) F) t = G t w0 := by
+        rw [hw1 t (Nat.le_refl t), hF t w0 (by omega) (by omega)]
+        simp only [vset, idxU, h3, dite_true, Vector.getElem_set_self]
+      rw [e1]
+      apply hG t w0 _ (by omega) (by omega)
+      intro s hs
+      rw [hw1 s (by omega), step s hs]
+    · exact hi t (by omega) (by omega) h3
+
+theorem idxU_vset {α : Type} [Inhabited α] {n : Nat} (v : Vector α n) (i j : Nat) (x : α) :
+    idxU (vset v i x) j = if i = j ∧ j < n then x else idxU v j := by
+  simp only [idxU, vset]
+  by_cases hj : j < n
+  · by_cases hi : i < n
+    · simp only [hi, hj, dite_true, Vector.getElem_set, and_true]
+    · have : i ≠ j := by omega
+      simp only [hi, hj, dite_false, dite_true, this, false_and, ite_false]
+  · simp only [hj, dite_false, and_false, ite_false]
+
+theorem idxU_replicate {α : Type} [Inhabited α] {n : Nat} (x : α) (j : Nat) (h : j < n) :
+    idxU (Vector.replicate n x) j = x := by
+  simp only [idxU, h, dite_true, Vector.getElem_replicate]
+
+theorem UInt64.toNat_and_15 (x : UInt64) : (x &&& 15).toNat = x.toNat % 16 := by
+  rw [UInt64.toNat_and]
+  exact Nat.and_two_pow_sub_one_eq_mod x.toNat 4
+
 namespace U8
 @[simp] def addC (a b : UInt8) : Except Trap (UInt8) :=
   if BitVec.uaddOverflow a.toBitVec b.toBitVec then .error .overflow else .ok (a + b)
@@ -121,6 +237,13 @@ structure Range8 where
 def Range8.forIn {m : Type u → Type v} {β : Type u} [Monad m] (r : Range8) (b : β)
     (f : UInt8 → β → m (ForInStep β)) : m β :=
   loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt8.ofNat i) b)
+
+/-- The unfolding of `Range8.forIn`, for proofs: `simp only [Range8.forIn]` would make Lean
+generate an equation lemma inside the proof, which `clever prove` refuses (proof text must not
+add declarations). -/
+theorem Range8.forIn_eq {m : Type u → Type v} {β : Type u} [Monad m] (r : Range8) (b : β)
+    (f : UInt8 → β → m (ForInStep β)) :
+    r.forIn b f = loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt8.ofNat i) b) := rfl
 
 instance [Monad m] : ForIn m Range8 (UInt8) := ⟨Range8.forIn⟩
 
@@ -162,6 +285,13 @@ def Range16.forIn {m : Type u → Type v} {β : Type u} [Monad m] (r : Range16) 
     (f : UInt16 → β → m (ForInStep β)) : m β :=
   loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt16.ofNat i) b)
 
+/-- The unfolding of `Range16.forIn`, for proofs: `simp only [Range16.forIn]` would make Lean
+generate an equation lemma inside the proof, which `clever prove` refuses (proof text must not
+add declarations). -/
+theorem Range16.forIn_eq {m : Type u → Type v} {β : Type u} [Monad m] (r : Range16) (b : β)
+    (f : UInt16 → β → m (ForInStep β)) :
+    r.forIn b f = loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt16.ofNat i) b) := rfl
+
 instance [Monad m] : ForIn m Range16 (UInt16) := ⟨Range16.forIn⟩
 
 namespace U32
@@ -201,6 +331,13 @@ structure Range32 where
 def Range32.forIn {m : Type u → Type v} {β : Type u} [Monad m] (r : Range32) (b : β)
     (f : UInt32 → β → m (ForInStep β)) : m β :=
   loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt32.ofNat i) b)
+
+/-- The unfolding of `Range32.forIn`, for proofs: `simp only [Range32.forIn]` would make Lean
+generate an equation lemma inside the proof, which `clever prove` refuses (proof text must not
+add declarations). -/
+theorem Range32.forIn_eq {m : Type u → Type v} {β : Type u} [Monad m] (r : Range32) (b : β)
+    (f : UInt32 → β → m (ForInStep β)) :
+    r.forIn b f = loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt32.ofNat i) b) := rfl
 
 instance [Monad m] : ForIn m Range32 (UInt32) := ⟨Range32.forIn⟩
 
@@ -242,6 +379,13 @@ def Range64.forIn {m : Type u → Type v} {β : Type u} [Monad m] (r : Range64) 
     (f : UInt64 → β → m (ForInStep β)) : m β :=
   loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt64.ofNat i) b)
 
+/-- The unfolding of `Range64.forIn`, for proofs: `simp only [Range64.forIn]` would make Lean
+generate an equation lemma inside the proof, which `clever prove` refuses (proof text must not
+add declarations). -/
+theorem Range64.forIn_eq {m : Type u → Type v} {β : Type u} [Monad m] (r : Range64) (b : β)
+    (f : UInt64 → β → m (ForInStep β)) :
+    r.forIn b f = loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (UInt64.ofNat i) b) := rfl
+
 instance [Monad m] : ForIn m Range64 (UInt64) := ⟨Range64.forIn⟩
 
 namespace U128
@@ -277,6 +421,13 @@ structure Range128 where
 def Range128.forIn {m : Type u → Type v} {β : Type u} [Monad m] (r : Range128) (b : β)
     (f : BitVec 128 → β → m (ForInStep β)) : m β :=
   loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (BitVec.ofNat 128 i) b)
+
+/-- The unfolding of `Range128.forIn`, for proofs: `simp only [Range128.forIn]` would make Lean
+generate an equation lemma inside the proof, which `clever prove` refuses (proof text must not
+add declarations). -/
+theorem Range128.forIn_eq {m : Type u → Type v} {β : Type u} [Monad m] (r : Range128) (b : β)
+    (f : BitVec 128 → β → m (ForInStep β)) :
+    r.forIn b f = loopNat r.lo.toNat (r.hi.toNat - r.lo.toNat) b (fun i b => f (BitVec.ofNat 128 i) b) := rfl
 
 instance [Monad m] : ForIn m Range128 (BitVec 128) := ⟨Range128.forIn⟩
 

@@ -13,7 +13,8 @@ tests/leanmodel/check.sh                          # the above + checks every emi
 Programs are hand-built Core (the frontend is developed in parallel). Each emitted model gets
 `#guard` lines (built with `emitGuardCall`) whose expected strings are the `clever run` outputs
 computed by hand from the interpreter semantics, plus laws proven with `decide`, `bv_decide`,
-`simp` and `omega`.
+`simp` and `omega`. A Lean proof text starts with `lean:` (SPEC-v3 §9.3); any other text is a script
+of Clever's kernel, which the model states as an axiom.
 -/
 
 namespace Clever.Tests.LeanModel
@@ -138,31 +139,31 @@ def goldProg : Program := {
   laws := [
     law "canonical_lt" [param "x" u64]
       (bin .ult (call u64 "canonical" [.val (var "x")]) (.const u64 "P"))
-      (some "simp [canonical, P]\n    bv_decide"),
+      (some "lean: simp [canonical, P]\n    bv_decide"),
     law "addMod_comm" [param "a" u64, param "b" u64]
       (bin .eq (call u64 "addMod" [.val (var "a"), .val (var "b")])
                (call u64 "addMod" [.val (var "b"), .val (var "a")]))
-      (some "simp [addMod, canonical, P]\n  bv_decide"),
+      (some "lean: simp [addMod, canonical, P]\n  bv_decide"),
     law "addMod_example" []
       (bin .eq (call u64 "addMod" [.val (lit (P - 1)), .val (lit 5)]) (lit 4))
-      (some "decide"),
+      (some "lean: decide"),
     -- the claim traps for some inputs (checked add) — stated over Except
     law "addChk_ge" [param "a" u32, param "b" u32]
       (bin .uge (call u64 "addChk" [.val (cast u64 .zext (var "a" u32)), .val (cast u64 .zext (var "b" u32))])
                 (cast u64 .zext (var "a" u32)))
-      (some "intro a b\n  simp [addChk]\n  split <;> simp <;> bv_decide"),
+      (some "lean: intro a b\n  simp [addChk]\n  split <;> simp <;> bv_decide"),
     law "zext_lt" [param "x" u32]
       (bin .ult (cast u64 .zext (var "x" u32)) (lit 4294967296))
-      (some "intro x\n  simp only [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, UInt32.toNat_toUInt64]\n  have := x.toNat_lt\n  simp only [UInt64.reduceToNat]\n  omega"),
+      (some "lean: intro x\n  simp only [decide_eq_true_eq, UInt64.lt_iff_toNat_lt, UInt32.toNat_toUInt64]\n  have := x.toNat_lt\n  simp only [UInt64.reduceToNat]\n  omega"),
     law "safeDiv_zero" [param "a" u64]
       (bin .eq (call .bool "safeDiv" [.val (var "a"), .val (lit 0)]) (.boolLit .bool false))
-      (some "simp [safeDiv]"),
+      (some "lean: simp [safeDiv]"),
     law "rot_zero" [param "x" u32]
       (bin .eq (call u32 "rot" [.val (var "x" u32), .val (lit 0 u32)]) (lit 0 u32))
-      (some "simp only [rot, U32.rotl, U32.rotr]\n  bv_decide"),
+      (some "lean: simp only [rot, U32.rotl, U32.rotr]\n  bv_decide"),
     law "mulParts_one" [param "a" u64]
       (bin .eq (call u64 "mulParts" [.val (var "a"), .val (lit 1)]) (var "a"))
-      (some "simp only [mulParts, U64.mulHi]\n  bv_decide"),
+      (some "lean: simp only [mulParts, U64.mulHi]\n  bv_decide"),
     law "unproved_assoc" [param "a" u64, param "b" u64, param "c" u64]
       (bin .eq (call u64 "addMod" [.val (call u64 "addMod" [.val (var "a"), .val (var "b")]), .val (var "c")])
                (call u64 "addMod" [.val (var "a"), .val (call u64 "addMod" [.val (var "b"), .val (var "c")])]))
@@ -332,27 +333,35 @@ def aFirstOver : Func :=
       ]
     ] (var "acc"))
 
+/-- `fun sumTo(n: U64): U64 decreases n = if (n == 0) 0 else n +% sumTo(n -% 1)` — recursion
+justified by a measure (SPEC-v3 §3.7), as `Core.Recursion.check` leaves it: `recGroup` set. -/
+def aSumTo : Func :=
+  { func "sumTo" [param "n" u64] u64
+      (ite u64 (bin .eq (var "n") (lit 0)) (lit 0)
+        (bin .addWrap (var "n") (call u64 "sumTo" [.val (bin .subWrap (var "n") (lit 1))])))
+    with decreases := [var "n"], recGroup := ["sumTo"] }
+
 def arrProg : Program := {
   funcs := [aSum, aBump, aSetAt, aFind, aCaller, aNested, aOrder, aReadMod, aRep, aSwap,
-            aUseSwap, aCountUp, aFrz, aFirstOver]
+            aUseSwap, aCountUp, aFrz, aFirstOver, aSumTo]
   laws := [
     law "sum_example" [] (bin .eq (call u64 "sum" [.refTemp (.arrayLit a4 [lit 1, lit 2, lit 3, lit 4])]) (lit 10))
-      (some "decide"),
+      (some "lean: decide"),
     law "caller_example" [] (bin .eq (call u64 "caller" [.val (lit 1 u32), .val (lit 1)]) (lit 11))
-      (some "decide"),
+      (some "lean: decide"),
     law "find_example" [] (bin .eq (call u32 "find" [.refTemp (.arrayLit a4 [lit 5, lit 6, lit 7, lit 8]), .val (lit 7)]) (lit 2 u32))
-      (some "decide"),
+      (some "lean: decide"),
     law "countUp_example" [] (bin .eq (call u64 "countUp" [.val (lit 6)]) (lit 12))
-      (some "rfl"),
+      (some "lean: rfl"),
     law "rep_example" [param "x" u8]
       (bin .eq (idx (call (arr u8 3) "rep" [.val (var "x" u8)]) (lit 2) false) (bin .addWrap (var "x" u8) (lit 1 u8)))
-      (some "simp [rep]"),
+      (some "lean: simp [rep]"),
     law "block_claim" [param "x" u64]
       (bin .eq (block u64 [letS "y" u64 (bin .addWrap (var "x") (lit 1))] (bin .subWrap (var "y") (lit 1))) (var "x"))
-      (some "simp"),
+      (some "lean: simp"),
     law "firstOver_example" []
       (bin .eq (call u64 "firstOver" [.refTemp (.arrayLit a4 [lit 1, lit 2, lit 3, lit 4]), .val (lit 2)]) (lit 1))
-      (some "decide")
+      (some "lean: decide")
   ]
 }
 
@@ -384,6 +393,8 @@ def arrCalls : List (String × List Value × String) := [
   ("countUp", [uintV .w64 6], "12"),
   ("countUp", [uintV .w64 2], "0"),
   ("frz", [], "6"),
+  ("sumTo", [uintV .w64 0], "0"),
+  ("sumTo", [uintV .w64 100], "5050"),
   ("firstOver", [arrV u64 [1, 2, 3, 4], uintV .w64 2], "1"),
   ("firstOver", [arrV u64 [1, 2, 3, 4], uintV .w64 100], "10"),
   ("firstOver", [arrV u64 [maxU64, 1, 0, 0], uintV .w64 maxU64], "trap: overflow")
@@ -468,14 +479,14 @@ def recProg : Program := {
   laws := [
     law "split_join" [param "x" u128]
       (bin .eq (call u128 "join" [.val (call pairTy "split" [.val (var "x" u128)])]) (var "x" u128))
-      (some "simp only [join, split]\n  bv_decide"),
+      (some "lean: simp only [join, split]\n  bv_decide"),
     law "setHi_lo" [param "p" pairTy]
       (bin .eq (.field u64 (call pairTy "setHi" [.val (var "p" pairTy)]) "Pair" "lo" 0) (.field u64 (var "p" pairTy) "Pair" "lo" 0))
-      (some "simp [setHi]"),
+      (some "lean: simp [setHi]"),
     law "origin_join" [] (bin .eq (call u128 "join" [.ref (.const pairTy "ORIGIN")]) (lit (2 * 2 ^ 64 + 1) u128))
-      (some "decide"),
+      (some "lean: decide"),
     law "table_sum" [] (bin .eq (bin .addChecked (idx (.const (arr u8 3) "TABLE") (lit 0) false) (idx (.const (arr u8 3) "TABLE") (lit 2) false)) (lit 16 u8))
-      (some "decide")
+      (some "lean: decide")
   ]
 }
 
@@ -515,18 +526,18 @@ def namesProg : Program := {
   funcs := [nRun, nCheck, nMk]
   laws := [
     law "xor_self" [param "x" u64] (bin .eq (bin .bxor (var "x") (var "x")) (lit 0))
-      (some "intro x; simp"),
+      (some "lean: intro x; simp"),
     law "xor_self_bv" [param "x" u64] (bin .eq (bin .bxor (var "x") (var "x")) (lit 0))
-      (some "bv_decide"),
+      (some "lean: bv_decide"),
     law "xor_self_simp" [param "x" u64] (bin .eq (bin .bxor (var "x") (var "x")) (lit 0))
-      (some "simp"),
+      (some "lean: simp"),
     law "check_succ" [param "x" u64]
       (bin .eq (call u64 "check" [.val (var "x")]) (bin .addWrap (call u64 "run" [.val (var "x")]) (lit 1)))
-      (some "intro y\n  simp [u_check, u_run]"),
+      (some "lean: intro y\n  simp [u_check, u_run]"),
     law "mk_self" [param "a" u64, param "b" u64]
       (bin .eq (call u64 "mk" [.val (var "a"), .val (var "a")]) (bin .bxor (var "b") (var "b")))
-      (some "intro a b\n  simp [u_mk]"),
-    law "run_example" [] (bin .eq (call u64 "run" [.val (lit 4)]) (lit 4)) (some "decide")
+      (some "lean: intro a b\n  simp [u_mk]"),
+    law "run_example" [] (bin .eq (call u64 "run" [.val (lit 4)]) (lit 4)) (some "lean: decide")
   ]
 }
 
@@ -604,8 +615,27 @@ def contains (s pat : String) : Bool := (s.splitOn pat).length > 1
              !contains s "def run " && !contains s "def check "
   | .error _ => false
 
--- recursion is rejected
-#guard !isOk (emitLeanModel { funcs := [func "f" [param "x" u64] u64 (call u64 "f" [.val (var "x")])] } "M")
+-- recursion needs a measure (SPEC-v3 §3.7): with one, the definition ends with its termination
+-- proof (`sumTo` in Arrays.lean, which Lean checks) and a call that does not decrease traps
+#guard match emitLeanModel arrProg "Arrays" with
+  | .ok s => contains s "def sumTo.measure (n : UInt64) : Nat :=" &&
+             contains s "termination_by sumTo.measure n\ndecreasing_by all_goals assumption"
+  | .error _ => false
+-- a cycle that `Core.Recursion.check` did not justify (`recGroup` empty) is refused
+#guard !isOk (emitLeanModel { funcs := [func "f" [param "x" u64] u64 (call u64 "g" [.val (var "x")]),
+                                        func "g" [param "x" u64] u64 (call u64 "f" [.val (var "x")])] } "M")
+-- ... and a function that calls itself is emitted without a termination proof, so Lean refuses
+-- the model
+#eval show IO Unit from do
+  let p : Program := { funcs := [func "f" [param "x" u64] u64 (call u64 "f" [.val (var "x")])] }
+  let .ok s := emitLeanModel p "M" | throw (IO.userError "unjustified recursion: not emitted")
+  if contains s "termination_by" then throw (IO.userError "unjustified recursion: has a termination proof")
+  IO.FS.withTempFile fun h path => do
+    h.putStr s
+    h.flush
+    let out ← IO.Process.output { cmd := "lean", args := #[path.toString] }
+    unless out.exitCode != 0 && contains out.stdout "fail to show termination" do
+      throw (IO.userError s!"unjustified recursion: Lean says {out.exitCode}\n{out.stdout}{out.stderr}")
 #guard !isOk (emitLeanModel { funcs := [func "f" [] u64 (call u64 "g" [])] } "M")
 
 -- proof text re-indentation
@@ -622,6 +652,20 @@ def contains (s pat : String) : Bool := (s.splitOn pat).length > 1
 #guard unprovedLaws goldProg == ["unproved_assoc"]
 #guard unprovedLaws { laws := [law "blank" [] Expr.tt (some "  \n ")] } == ["blank"]
 #guard contains (proofStatus goldProg "Gold") "| `unproved_assoc` | **sorry** |"
+#guard contains (proofStatus goldProg "Gold") "| `canonical_lt` | proof given |"
+
+-- a proof without `lean:` is a Clever script (SPEC-v3 §9.3): the kernel's verdict, as an axiom named
+-- after the law, and no `sorry`; text that is neither is unproved
+def routed (proof : String) : Program := { laws := [law "l" [] Expr.tt (some proof)] }
+#guard unprovedLaws (routed "decide") == []
+#guard match emitLeanModel (routed "decide") "M" with
+  | .ok s => contains s "axiom kernel.l : l.stmt" && contains s "theorem l : l.stmt := kernel.l" &&
+             !contains s "  sorry"
+  | .error _ => false
+#guard match emitLeanModel (routed "lean: decide") "M" with
+  | .ok s => contains s "theorem l : l.stmt := by\n  unfold l.stmt\n  decide" && !contains s "axiom"
+  | .error _ => false
+#guard unprovedLaws (routed "bv_decide") == ["l"]
 -- Lean token words are quoted, including atoms of `syntax` declarations (fuzz regression
 -- lean_keyword_identifiers); other words, and those that only look special, are not
 #guard ["while", "repeat", "using", "hiding", "renaming", "nonrec", "generalizing",

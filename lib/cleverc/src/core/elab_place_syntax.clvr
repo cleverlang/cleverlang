@@ -1,0 +1,186 @@
+package cleverc
+
+// Elab.lean 6313–6419 and 7474–7516.
+partial fun ElabContext.rooted(&this,id: U64): Bool {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    return l != null
+  }
+  if (e is SyntaxExpr.Index) { return this.rooted(e.arr) }
+  if (e is SyntaxExpr.Field) { return this.rooted(e.recv) }
+  false
+}
+partial fun CoreArena.viaBufElem(&this,id: U64): Bool {
+  val p = this.places[id].share()
+  if (p is Place.Index) {
+    val t = this.types.ts[this.places[p.base].typeId()].share()
+    return !(t is Ty.Array) || this.viaBufElem(p.base)
+  }
+  if (p is Place.Field) { return this.viaBufElem(p.base) }
+  if (p is Place.VariantField) { return this.viaBufElem(p.base) }
+  false
+}
+// Preserve the type interner when the result escapes a speculative read.
+partial fun ElabContext.probePlace(&mut this,h: &ResolveHooks,id: U64,restore: Bool,noBufElem: Bool): U64? {
+  val saved = this.mark()
+  val r = this.elabPlaceExpr(h,id)
+  if (r is Ok) {
+    val pl = r.value.pl
+    val t = this.a.places[pl].typeId()
+    val skip = noBufElem && this.a.viaBufElem(pl)
+    if (restore) {
+      val pool = this.a.types.share()
+      this.rollback(saved)
+      this.a.types = pool
+    }
+    if (skip) { return null }
+    return Some(t)
+  }
+  this.rollback(saved)
+  null
+}
+partial fun ElabContext.bufFieldSyntax(&mut this,h: &ResolveHooks,id: U64): Bool {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Field) {
+    if (!this.rooted(e.recv)) { return false }
+    val t = this.probePlace(h,id,true,true)
+    if (t != null) { return this.a.types.ts[t].isBuf() }
+  }
+  false
+}
+partial fun ElabContext.bufPlaceSyntax(&mut this,h: &ResolveHooks,id: U64): Bool {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) {
+      val t = this.a.types.ts[this.localViewTy(l)].share()
+      return t.isBuf() || t.isSlice()
+    }
+  }
+  if (e is SyntaxExpr.Field) { return this.bufFieldSyntax(h,id) }
+  false
+}
+partial fun ElabContext.bufPlaceTy(&mut this,h: &ResolveHooks,id: U64): U64? {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) { return Some(this.localViewTy(l)) }
+  }
+  if (e is SyntaxExpr.Field) {
+    if (this.bufFieldSyntax(h,id)) { return this.probePlace(h,id,true,false) }
+  }
+  null
+}
+partial fun ElabContext.isPlaceSyntax(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  val key = this.unwrapHeapRecv(h,id)?
+  val e = this.sx.exprs[key].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) { return Ok(true) }
+    val f = this.thisFieldName(h,e.pos,e.name)?
+    if (f != null) { return Ok(false) }
+    return Ok(this.isDecl(e.name,DeclKind.Const))
+  }
+  if (e is SyntaxExpr.Index) { return this.isPlaceSyntax(h,e.arr) }
+  if (e is SyntaxExpr.Field) {
+    if (!this.isPlaceSyntax(h,e.recv)?) { return Ok(false) }
+    val r = this.sx.exprs[e.recv].share()
+    if (r is SyntaxExpr.Ident) {
+      val l = this.s.lookupLocalAt(r.pos,r.name)
+      if (l != null) {
+        if (this.a.types.ts[l.ty].isAdt()) {
+          val env = this.s.datas.share()
+          val d = this.a.types.genericRecord(env,l.ty)
+          if (d == null) {
+            val field = this.heapVariantField(h,l,e.name)?
+            return Ok(field != null)
+          }
+        }
+      }
+    }
+    val utf = coreEq(e.name,b"utf8")
+    if (!utf && !coreEq(e.name,b"len")) { return Ok(true) }
+    val id0 = this.probePlace(h,e.recv,false,false)
+    if (id0 == null) { return Ok(true) }
+    val t = this.a.types.ts[id0].share()
+    if (utf) { return Ok(!(t is Ty.Str)) }
+    return Ok(!(t.isSlice() || t is Ty.Array || t.isBuf()))
+  }
+  this.viewCallSyntax(h,key,false)
+}
+partial fun ElabContext.viewCallSyntax(&mut this,h: &ResolveHooks,id: U64,via: Bool): Result<Bool,Bytes> {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.MethodCall) {
+    if (coreEq(e.method,b"sub")) { return this.subViewSyntax(h,e.recv) }
+    if (coreEq(e.method,b"sub$") || corePrefix(e.method,b"records<")) { return this.isPlaceSyntax(h,e.recv) }
+  }
+  if (e is SyntaxExpr.Call) {
+    if (coreEq(e.callee,b"sub")) { return this.thisSubSyntax(h,e.pos) }
+    if (coreEq(e.callee,b"old") && e.args.len == 1u64 && this.s.f.inEnsures && this.s.findDecl(b"old") == null) {
+      if (via) { return this.viaSliceSyntax(h,e.args[0].value) }
+      return this.isPlaceSyntax(h,e.args[0].value)
+    }
+  }
+  Ok(false)
+}
+partial fun ElabContext.subViewSyntax(&mut this,h: &ResolveHooks,r: U64): Result<Bool,Bytes> {
+  if (!this.isPlaceSyntax(h,r)?) { return Ok(false) }
+  val id = this.probePlace(h,r,true,false)
+  if (id == null) { return Ok(true) }
+  val t = this.a.types.ts[id].share()
+  if (!(t.isSlice() || t is Ty.Array || t.isBuf() || t is Ty.Str)) { return Ok(false) }
+  val byte = this.a.types.intern(tyU8())
+  val slice = this.a.types.intern(Ty.Slice(byte))
+  val ty = if (id == slice) this.a.types.bytesTy() else id
+  val traits = this.s.traits.share()
+  for (i in 0u64 until traits.len) {
+    for (j in 0u64 until traits[i].methods.len) {
+      if (coreEq(traits[i].methods[j].name,b"sub")) {
+        if (this.implements(h,ty,traits[i].name)?) { return Ok(false) }
+        break
+      }
+    }
+  }
+  Ok(true)
+}
+partial fun ElabContext.thisSubSyntax(&mut this,h: &ResolveHooks,p: Pos): Result<Bool,Bytes> {
+  val local = this.s.f.lookupLocal(b"sub")
+  val fn = this.s.f.lookupFnParam(b"sub")
+  if (local != null || fn != null || coreContains(this.s.f.poisoned,b"sub") || this.s.findDecl(b"sub") != null) { return Ok(false) }
+  val recv = this.s.f.lookupLocal(b"this")
+  if (recv == null) { return Ok(false) }
+  val x = this.sx.addExpr(SyntaxExpr.Ident(p,b"this"))
+  val id = this.probePlace(h,x,true,false)
+  if (id != null) {
+    val t = this.a.types.ts[id].share()
+    if (t.isSlice() || t is Ty.Array || t.isBuf()) { return this.subViewSyntax(h,x) }
+  }
+  Ok(false)
+}
+partial fun ElabContext.heapArrayPlaceSyntax(&mut this,h: &ResolveHooks,a: U64): Result<Bool,Bytes> {
+  if (!this.rooted(a)) { return Ok(false) }
+  if (!this.isPlaceSyntax(h,a)?) { return Ok(false) }
+  val id = this.probePlace(h,a,true,false)
+  if (id != null) {
+    if (this.a.types.ts[id].share() is Ty.Array) { return this.heapRecE(h,id) }
+  }
+  Ok(false)
+}
+partial fun ElabContext.viaSliceSyntax(&mut this,h: &ResolveHooks,id: U64): Result<Bool,Bytes> {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l == null) { return Ok(false) }
+    return Ok(this.a.types.ts[l.ty].isSlice() || this.a.types.ts[l.ty].isBuf())
+  }
+  if (e is SyntaxExpr.Index) {
+    if (this.viaSliceSyntax(h,e.arr)?) { return Ok(true) }
+    return this.heapArrayPlaceSyntax(h,e.arr)
+  }
+  if (e is SyntaxExpr.Field) {
+    if (this.viaSliceSyntax(h,e.recv)?) { return Ok(true) }
+    return Ok(this.bufFieldSyntax(h,id))
+  }
+  this.viewCallSyntax(h,id,true)
+}

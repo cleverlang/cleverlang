@@ -1,6 +1,8 @@
+import Lean
 import Clever.Kernel.Kernel
 import Clever.Kernel.LeanRoute
 import Clever.Kernel.Rec.Sound
+import Clever.Kernel.Rec.Memo
 import Clever.Kernel.FromCoreSound
 import Clever.Kernel.Rec.FromCoreSound
 import Clever.Core.Recursion
@@ -28,6 +30,8 @@ tests/kernel/run.sh, which accepts only `propext`, `Classical.choice` and `Quot.
 #print axioms Clever.Kernel.Blast.claimBit
 #print axioms Clever.Kernel.checkBVBin_sound
 #print axioms Clever.Kernel.Env.set_get
+#print axioms Clever.Kernel.BOp.eval_eq_evalBounded
+#print axioms Clever.Kernel.Rec.Memo.execute_eq
 #print axioms Clever.Kernel.goal_eval
 #print axioms Clever.Kernel.den_eq
 #print axioms Clever.Kernel.inferP_sound
@@ -98,6 +102,8 @@ read-over-write laws, extensionality over chains of writes, and the evaluation l
 included (`Clever/Kernel/FromCoreSound.lean`, SPEC-v3 §9.7). -/
 
 #print axioms Clever.Kernel.FromCoreSound.all
+#print axioms Clever.Kernel.FromCoreSound.shareV_ok
+#print axioms Clever.Kernel.FromCoreSound.argsRel_congr
 #print axioms Clever.Kernel.FromCoreSound.finish_ok
 #print axioms Clever.Kernel.FromCoreSound.law_sound
 #print axioms Clever.Kernel.FromCoreSound.law_valid
@@ -177,3 +183,16 @@ runs out of fuel, unfolds exactly, and agrees with the fuel semantics where it h
 #print axioms Clever.Kernel.Rec.holds_cT
 #print axioms Clever.Kernel.Rec.den_cT
 #print axioms Clever.Kernel.Rec.lim_den
+
+-- Make --run enforce the allowlist for the translation even outside the shell suite.
+open Lean in
+elab "translationAxioms" : term => do
+  let mut deps : List Name := []
+  for n in [``Clever.Kernel.FromCoreSound.law_valid, ``Clever.Kernel.FromCoreSound.ensures_valid] do
+    deps := (← collectAxioms n).toList ++ deps
+  return toExpr deps.eraseDups
+
+def main : IO Unit := do
+  let allowed := [``propext, ``Classical.choice, ``Quot.sound]
+  for ax in translationAxioms do
+    unless allowed.contains ax do throw (IO.userError s!"unexpected translation axiom {ax}")

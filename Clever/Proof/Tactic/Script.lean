@@ -360,6 +360,9 @@ private def fastBV? (g : Tm .bool) : Option Proof :=
     | none =>
       if checkAC g' then some (.simp g (.ac g'))
       else if checkTauto g' then some (.simp g (.tauto g'))
+      -- Branch enumeration and nonlinear product search can dominate even a small
+      -- circuit. Keep these speculative steps within the bitwise fast path's budget.
+      else if g'.sizeUpTo 200 > 200 then none
       else
         let wrap (p : Proof) : Proof := if g' == g then p else .simp g p
         if !hasBitwiseOp g' then
@@ -371,11 +374,10 @@ private def fastBV? (g : Tm .bool) : Option Proof :=
               | some cert => some (wrap (.nlinear g' cert))
               | none => none
             else none
-        else if g'.sizeUpTo 200 ≤ 200 then
+        else
           match proveLinear? g' { elim := 24, rows := 600 } with
           | some cert => some (wrap (.linear g' cert))
           | none => none
-        else none
 
 /-- Run a script on goal `g`; the proof of `g`. -/
 partial def run (cx : Cx) : List Tactic → Tm .bool → EM Proof

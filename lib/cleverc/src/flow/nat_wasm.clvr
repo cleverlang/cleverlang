@@ -1,0 +1,52 @@
+package cleverc
+
+import nat.{M,natNewModule,NoClock,newFe,newLx,lowerSource,newNp,pruneUnreachable,optimizeModule}
+import nat.{PT_COUNT,O_GADDR,O_SYSCALL,O_CALL,T_I64,R_NERR}
+import natwasm.{wasmEmit,wasmVectors}
+
+// NatIR text -> a WebAssembly module, in this process. The program and its runtime
+// (rt/flow_wasm.clvr) become one SSA module, so lib/nat's optimizer sees both.
+// `main(io: Io)` is exported as main. Without it the module's own exports remain, and
+// __clever_alloc(n) gives a host memory for slice arguments.
+partial fun natWasmImage(ir: &Bytes,level: U64,heap: U64,entry: Bool): Result<Bytes,String> {
+  var m = natNewModule(2,level)
+  var errs = Bytes()
+  var fe = newFe()
+  var lx = newLx()
+  if (!lowerSource(fe,lx,m,natWasmSource(),true)) { return Err("wasm runtime: ${String(fe.errs.share())}") }
+  // Four writable globals: bytes charged, limit, arena, 64 free lists.
+  val state = m.gOff.len
+  while (m.gData.len % 16 != 0) { m.gData.push(0) }
+  for (k in 0u64 until 4u64) {
+    val size = if (k == 3) 512u64 else 16u64
+    m.gOff.push(m.gData.len); m.gLen.push(size); m.gAlign.push(16); m.gMut.push(1)
+    for (j in 0u64 until size) { m.gData.push(if (k == 1 && j < 8) (heap >> (8*j)).truncU8() else 0u8) }
+  }
+  var pars = Buf<U32>()
+  pars.push(T_I64.toU32())
+  val grow = m.newFn(b"__rt_alloc",T_I64,pars)
+  for (i in 0u64 until m.iOp.len) {
+    if (m.iOp[i] == O_SYSCALL && m.iImm[i] == 4096) { m.iOp[i] = O_CALL; m.iImm[i] = grow.toU64() }
+    if (m.iOp[i] == O_GADDR && m.iImm[i] >= 0xFFFF0000u64) { m.iImm[i] = m.iImm[i]-0xFFFF0000u64+state }
+  }
+  // the program's text, with the runtime's functions already defined
+  var parser = newNp(ir)
+  parser.rehash(m)
+  for (f in 0u64 until m.fName.len) { parser.fdef.push(0) }
+  parser.pass1(m)
+  if (parser.ok()) { parser.pass2(m) }
+  if (!parser.ok()) { return Err("wasm: ${String(parser.errs.share())}") }
+  val root = m.findFn(if (entry) b"main" else b"__clever_alloc").toU64()
+  if (root >= m.fName.len) { return Err("wasm: missing entry point") }
+  m.fExport[root] = 1
+  val dropped = pruneUnreachable(m)
+  for (j in 0u64 until m.bFn.len) { if (m.fDefined[m.bFn[j].toU64()] == 0) { m.bDead[j] = 1 } }
+  var clock = NoClock(0u8)
+  var pt = Buf<U64>.zeros(PT_COUNT)
+  optimizeModule(m,level,clock,pt)
+  if (m.regs[R_NERR] != 0 || !m.verifyModule(b"wasm")) { return Err("wasm: ${String(m.errs.share())}") }
+  wasmVectors(m)
+  val image = wasmEmit(m,errs)
+  if (errs.len != 0) { return Err("wasm: ${String(errs)}") }
+  Ok(image)
+}

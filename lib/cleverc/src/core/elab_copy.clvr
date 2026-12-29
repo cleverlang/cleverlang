@@ -1,0 +1,124 @@
+package cleverc
+
+// Elab.lean 7033–7134.
+fun copyOrder(d: &DataDef,v: U64?,args: &Buf<SyntaxArg>): Result<Buf<U64>,Bytes> {
+  var order = Buf<U64>()
+  for (i in 0u64 until args.len) {
+    val n = args[i].name.share()
+    val p = args[i].pos
+    if (n == null) { return Err(p.errorAt(b"`copy` arguments must be named: `copy(field = value)`")) }
+    val f = if (v == null) d.field(n) else d.variants[v].field(n)
+    if (f == null) {
+      if (v != null) { return Err(p.errorAt(coreEnclose(coreEnclose(b"variant `",d.variants[v].name,b"` has no field `"),n,b"`"))) }
+      return Err(missingField(p,d,n))
+    }
+    if (coreHasIndex(order,f.first)) { return Err(p.errorAt(coreEnclose(b"field `",n,b"` is given twice"))) }
+    order.push(f.first)
+  }
+  Ok(order)
+}
+partial fun ElabContext.copyGiven(&mut this,h: &ResolveHooks,order: &Buf<U64>,args: &Buf<SyntaxArg>,fs: &Buf<FieldDef>,
+    lets: &mut Buf<U64>,sorted: Bool): Result<Buf<U64?>,Bytes> {
+  var given = Buf<U64?>()
+  for (i in 0u64 until fs.len) { given.push(null) }
+  for (i in 0u64 until order.len) {
+    val k = order[i]
+    val t = fs[k].ty
+    val e = this.elabExpr(h,args[i].value,Some(t))?
+    given[k] = Some(if (sorted) e else this.fieldTemp(lets,args[i].pos,e,t,true))
+  }
+  Ok(given)
+}
+partial fun ElabContext.elabVariantCopy(&mut this,h: &ResolveHooks,p: Pos,l: &Local,v: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val d = this.enumDefOf(h,p,l.ty)?
+  val vd = d.variants[v].share()
+  val ok = this.expect(p,exp,l.ty)?
+  val order = copyOrder(d,Some(v),args)?
+  val x = this.a.addExpr(Expr.Var(l.ty,l.uname.share(),l.mode()))
+  var lets = Buf<U64>()
+  val given = this.copyGiven(h,order,args,vd.fields,lets,false)?
+  val pl = this.a.addPlace(Place.Var(l.ty,l.uname.share(),l.mode()))
+  var fs = Buf<U64>()
+  for (k in 0u64 until vd.fields.len) {
+    val e = given[k]
+    val t = vd.fields[k].ty
+    if (e != null) { fs.push(e) }
+    else if (this.heapTyE(h,t)?) {
+      val q = this.a.addPlace(Place.VariantField(t,pl,v,k))
+      fs.push(this.shareOwned(h,p,q,false)?)
+    } else { fs.push(this.a.addExpr(Expr.VariantField(t,x,v,k))) }
+  }
+  val out = this.a.addExpr(Expr.Construct(l.ty,v,fs))
+  Ok(this.a.addExpr(Expr.Block(l.ty,lets,out)))
+}
+partial fun ElabContext.elabCopy(&mut this,h: &ResolveHooks,p: Pos,recv: U64,args: &Buf<SyntaxArg>,exp: U64?): Result<U64,Bytes> {
+  val x = this.sx.exprs[recv].share()
+  if (x is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(x.pos,x.name)
+    if (l != null) {
+      val nw = this.s.f.lookupNarrow(l.uname)
+      if (nw != null) {
+        val n = nw
+        if (n is Narrow.Variant) {
+          if (this.a.types.ts[l.ty].isAdt()) { return this.elabVariantCopy(h,p,l,n.v,args,exp) }
+        }
+      }
+    }
+  }
+  val r = this.elabFieldRecv(h,recv)?
+  val t = this.a.exprs[r].typeId()
+  val env = this.s.datas.share()
+  val gen = this.a.types.genericRecord(env,t)
+  val ty = this.a.types.ts[t].share()
+  val dd = if (gen != null) gen else if (ty is Ty.Record) this.getData(h,p,ty.name)? else {
+    return Err(p.errorAt(coreCat(b"`copy` needs a record, a value class or an enum variant under a smart cast (`is E.V`), found ",this.a.types.render(t))))
+  }
+  val rn = dd.name.share()
+  val model = this.s.capModelOf(rn)
+  if (model != null || this.s.holdsCap(this.sx,rn) != null) { return Err(p.errorAt(coreEnclose(b"cannot copy capability `",rn,b"`: a capability is affine (SPEC-v3 §4.4)"))) }
+  val err = checkPrivate(p,dd,null)
+  if (err != null) { return Err(err) }
+  val heap = this.heapRecE(h,t)?
+  val ok = this.expect(p,exp,t)?
+  val order = copyOrder(dd,null,args)?
+  var lets = Buf<U64>()
+  val tmp = if (heap && this.a.exprs[r].share() is Expr.Var) r else this.fieldTemp(lets,p,r,t,false)
+  val given = this.copyGiven(h,order,args,dd.fields,lets,isStrictlyIncreasing(order))?
+  val base = this.a.exprs[tmp].share()
+  // The record is copied before the arguments run (SPEC-v3 §2.3): when one of them writes a
+  // record read in place, the kept fields are read into temporaries first.
+  var writes = false
+  if (base is Expr.Var) {
+    for (k in 0u64 until given.len) {
+      val e = given[k]
+      if (e != null) { writes = writes || this.a.ownershipWritesE(base.name,e) }
+    }
+    writes = writes || this.a.ownershipWritesStmts(base.name,lets)
+  }
+  var kept = Buf<U64>()
+  var fs = Buf<U64>()
+  for (k in 0u64 until dd.fields.len) {
+    val f = dd.fields[k].share()
+    val e = given[k]
+    if (e != null) { fs.push(e) }
+    else if (this.a.types.isHeap(f.ty)) {
+      if (base is Expr.Var) {
+        val bp = this.a.addPlace(Place.Var(base.ty,base.name.share(),base.mode))
+        val q = this.a.addPlace(Place.Field(f.ty,bp,rn.share(),f.name.share(),k))
+        val shared = this.a.bufShare(p,q)
+        fs.push(if (writes) this.fieldTemp(kept,p,shared,f.ty,false) else shared)
+      } else { return Err(p.errorAt(b"internal error: copy without a base place")) }
+    } else if (this.heapRecE(h,f.ty)?) {
+      return Err(p.errorAt(coreEnclose(coreEnclose(b"not implemented yet: `copy` that keeps the field `",f.name,b"` of type "),this.a.types.render(f.ty),b", a record holding heap values (give it a new value)")))
+    } else {
+      val read = this.a.addExpr(Expr.Field(f.ty,tmp,rn.share(),f.name.share(),k))
+      fs.push(if (writes) this.fieldTemp(kept,p,read,f.ty,false) else read)
+    }
+  }
+  kept.append(lets)
+  val i = this.s.findDecl(rn)
+  if (i == null) { return Err(p.errorAt(coreEnclose(b"internal error: no declaration of `",rn,b"`"))) }
+  if (this.s.decls[i].kind != DeclKind.Data) { return Err(p.errorAt(coreEnclose(b"internal error: no declaration of `",rn,b"`"))) }
+  val result = if (this.s.valueReq(i)) this.mkValueNew(h,p,rn,fs)? else this.a.addExpr(Expr.Record(t,rn,fs))
+  Ok(this.a.addExpr(Expr.Block(t,kept,result)))
+}

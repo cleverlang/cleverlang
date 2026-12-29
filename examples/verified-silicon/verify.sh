@@ -1,4 +1,6 @@
 #!/bin/bash
+# Under `sh`, which has no process substitution, Bash takes over.
+if [ -z "${BASH_VERSION:-}" ] || shopt -oq posix; then exec bash "$0" "$@"; fi
 # From a proven source to structurally checked and tested machine code, live. Exits nonzero if any
 # step fails. No step proves that the machine code computes SHA-256: README.md, "What is not".
 #   examples/verified-silicon/verify.sh
@@ -77,7 +79,9 @@ for t in $targets; do
   # CLEVER_TV=strict: refused if the validator cannot check one optimized Flow function.
   # --no-verify: step 2 has just proven this manifest again, and there is no Lean on this PATH.
   # --require-noabort: refused if a @noabort function keeps a trap site after optimization.
-  PATH="$OUT/bin" NAT_CORE="$OUT/nat-core" CLEVER_NAT="$root/lib/nat/bin/clever-nat" \
+  # NAT_RT_CACHE empty: the runtime compiled with the program, one link the auditor can repeat, and
+  # not the precompiled runtime object that clever-nat keeps by default (README.md).
+  PATH="$OUT/bin" NAT_CORE="$OUT/nat-core" NAT_RT_CACHE= CLEVER_NAT="$root/lib/nat/bin/clever-nat" \
     "$CLEVER" c $src --natir --exe --keep-natir --platform "$t" --use-proofs sha256.proofs.json --no-verify \
     --require-noabort -o "$OUT/$t" || die "build $t"
 done

@@ -1,0 +1,163 @@
+package cleverc
+
+
+// SoftFloat on bit patterns. Exponents are stored as e + 4096, including
+// the product and quotient exponents before the single final rounding.
+data MfFmt(val mb: U64,val bias: U64,val expMax: U64,val sign: U128)
+fun mfFmt(w: U64): MfFmt = if (w == 32) MfFmt(23,127,255,mfMinBits(32)) else MfFmt(52,1023,2047,mfMinBits(64))
+fun MfFmt.zero(this,n: Bool): U128 = if (n) this.sign else 0u128
+fun MfFmt.inf(this,n: Bool): U128 = this.zero(n) | (this.expMax.toU128() << this.mb.toU128())
+fun MfFmt.qnan(this): U128 = this.inf(false) | mfMinBits(this.mb)
+data MfCls(val nan: Bool,val inf: Bool,val neg: Bool,val m: U128,val e: U64)
+fun MfCls.zero(this): Bool = !this.nan && !this.inf && this.m == 0
+fun MfFmt.decode(this,x: U128): MfCls {
+  val n = (x & this.sign) != 0
+  val ef = (x >> this.mb.toU128()).truncU64() & this.expMax
+  val fr = x & lmask(this.mb)
+  val e = 4096-this.bias-this.mb
+  if (ef == this.expMax) { return MfCls(fr != 0,fr == 0,n,0,4096) }
+  if (ef == 0) MfCls(false,false,n,fr,e+1) else MfCls(false,false,n,fr+mfMinBits(this.mb+1),e+ef)
+}
+partial fun MfFmt.round(this,neg: Bool,m: &MfNat,e: U64): U128 {
+  if (m.a.len == 0) { return this.zero(neg) }
+  val top = e+m.bits()-1
+  val emin = 4097-this.bias
+  var q = (if (top > emin) top else emin)-this.mb
+  var k = 0u128
+  if (q <= e) { k = m.low() << (e-q).toU128() }
+  else {
+    val s = q-e
+    k = m.shr(s).low()
+    if (m.bit(s-1) && (m.anyLow(s-1) || (k & 1) != 0)) { k = k+1 }
+    if (k == mfMinBits(this.mb+2)) { k = k/2; q += 1 }
+  }
+  val sgn = this.zero(neg)
+  val implicit = mfMinBits(this.mb+1)
+  if (k < implicit) { return sgn+k }
+  val be = q+this.mb+this.bias-4096
+  if (be >= this.expMax) this.inf(neg) else sgn+be.toU128()*implicit+(k-implicit)
+}
+partial fun MfFmt.addFin(this,x: MfCls,y: MfCls): U128 {
+  val e = if (x.e < y.e) x.e else y.e
+  val a = mfNat(x.m).shl(x.e-e)
+  val b = mfNat(y.m).shl(y.e-e)
+  if (x.neg == y.neg) { return this.round(x.neg,a.add(b),e) }
+  if (a.less(b)) { return this.round(y.neg,b.sub(a),e) }
+  if (b.less(a)) { return this.round(x.neg,a.sub(b),e) }
+  this.zero(x.neg && y.neg)
+}
+partial fun MfFmt.add(this,x: MfCls,y: MfCls): U128 {
+  if (x.nan || y.nan || (x.inf && y.inf && x.neg != y.neg)) { return this.qnan() }
+  if (x.inf) { return this.inf(x.neg) }
+  if (y.inf) { return this.inf(y.neg) }
+  this.addFin(x,y)
+}
+partial fun MfFmt.product(this,x: MfCls,y: MfCls,z: MfCls,fma: Bool): U128 {
+  val neg = x.neg != y.neg
+  if (x.nan || y.nan || (fma && z.nan) || (x.inf && y.zero()) || (y.inf && x.zero())) { return this.qnan() }
+  if (x.inf || y.inf) {
+    if (fma && z.inf && z.neg != neg) { return this.qnan() }
+    return this.inf(neg)
+  }
+  if (fma && z.inf) { return this.inf(z.neg) }
+  val m = x.m*y.m
+  val e = x.e+y.e-4096
+  if (fma) this.addFin(MfCls(false,false,neg,m,e),z) else this.round(neg,mfNat(m),e)
+}
+partial fun MfFmt.div(this,x: MfCls,y: MfCls): U128 {
+  val neg = x.neg != y.neg
+  if (x.nan || y.nan || (x.inf && y.inf) || (x.zero() && y.zero())) { return this.qnan() }
+  if (x.inf || y.zero()) { return this.inf(neg) }
+  if (y.inf || x.zero()) { return this.zero(neg) }
+  val k = this.mb+4+mfNat(y.m).bits()
+  val t = mfNat(x.m).shl(k).divRem(y.m)
+  val e = x.e+4096-y.e-k
+  if (t.r == 0) this.round(neg,mfNat(t.q),e) else this.round(neg,mfNat(2*t.q+1),e-1)
+}
+partial fun MfFmt.sqrt(this,a: U128): U128 {
+  val x = this.decode(a)
+  if (x.zero()) { return a }
+  if (x.nan || x.neg) { return this.qnan() }
+  if (x.inf) { return this.inf(false) }
+  val m = if (x.e%2 == 0) x.m else x.m*2
+  val k = this.mb+4
+  val num = mfNat(m).shl(2*k)
+  val s = num.isqrt()
+  val e = (x.e+4096)/2-k
+  val root = mfNat(s)
+  if (root.mul(root).less(num)) this.round(false,mfNat(2*s+1),e-1) else this.round(false,root,e)
+}
+partial fun mfFloatCmp(p: &LPrim,x: MfCls,y: MfCls): Bool {
+  if (x.nan || y.nan) { return p.sub(b"ne") }
+  var lt = false
+  var eq = false
+  if (x.inf || y.inf) {
+    eq = x.inf && y.inf && x.neg == y.neg
+    lt = !eq && ((x.inf && x.neg) || (y.inf && !y.neg))
+  } else {
+    val e = if (x.e < y.e) x.e else y.e
+    val a = mfNat(x.m).shl(x.e-e)
+    val b = mfNat(y.m).shl(y.e-e)
+    eq = (x.neg == y.neg && !a.less(b) && !b.less(a)) || (x.zero() && y.zero())
+    lt = !eq && (if (x.neg != y.neg) x.neg else if (x.neg) b.less(a) else a.less(b))
+  }
+  if (p.sub(b"eq")) { return eq }
+  if (p.sub(b"ne")) { return !eq }
+  if (p.sub(b"lt")) { return lt }
+  if (p.sub(b"le")) { return lt || eq }
+  if (p.sub(b"gt")) { return !lt && !eq }
+  !lt
+}
+partial fun mfFloatInt(x: MfCls,sg: Bool,bits: U64,check: Bool): FOp {
+  val m = mfNat(x.m)
+  val v = if (x.e >= 4096) m.shl(x.e-4096) else m.shr(4096-x.e)
+  val valid = !x.nan && !x.inf && (v.a.len == 0 ||
+    (if (sg) v.bits() < bits || (x.neg && v.bits() == bits && v.low() == mfMinBits(bits))
+     else !x.neg && v.bits() <= bits))
+  if (check) mfBool(valid) else FOp(bits,if (valid) mfOfInt(bits,MfInt(x.neg,v.low())) else 0u128)
+}
+partial fun mfConstFloat(p: &LPrim,args: &Buf<FOp>): Buf<FOp> {
+  val sig = mfPrimSig(p)
+  var xs = Buf<U128>()
+  var j = 0u64
+  for (k in 0u64 until sig.params.len) {
+    if (j == args.len) { return Buf<FOp>() }
+    var x = args[j].v
+    if (sig.params[k].w == 64 && args[j].w == 32) {
+      j += 1
+      if (j == args.len) { return Buf<FOp>() }
+      x = x+(args[j].v << 32)
+    }
+    xs.push(x)
+    j += 1
+  }
+  if (j != args.len || xs.len == 0) { return Buf<FOp>() }
+  val w = p.num(0)
+  val t = p.num(1)
+  val f = mfFmt(w)
+  val a = xs[0]
+  val x = f.decode(a)
+  val b = if (xs.len >= 2) xs[1] else 0u128
+  val y = f.decode(b)
+  var r = a
+  if (p.op(b"add") || p.op(b"sub")) { r = f.add(x,if (p.op(b"add")) y else f.decode(b ^ f.sign)) }
+  else if (p.op(b"mul") || p.op(b"fma")) {
+    val z = f.decode(if (xs.len == 3) xs[2] else 0u128)
+    r = f.product(x,y,z,p.op(b"fma"))
+  } else if (p.op(b"div")) { r = f.div(x,y) }
+  else if (p.op(b"sqrt") || p.op(b"rsqrt")) {
+    r = f.sqrt(a)
+    if (p.op(b"rsqrt")) { r = f.div(f.decode(f.round(false,mfNat(1),4096)),f.decode(r)) }
+  } else if (p.op(b"neg")) { r = a ^ f.sign }
+  else if (p.op(b"abs")) { r = a & (f.sign-1) }
+  else if (p.op(b"cmp")) { return mfArg(mfBool(mfFloatCmp(p,x,y))) }
+  else if (p.op(b"cvt")) {
+    val g = mfFmt(t)
+    return mfArg(FOp(t,if (x.nan) g.qnan() else if (x.inf) g.inf(x.neg) else g.round(x.neg,mfNat(x.m),x.e)))
+  } else if (p.op(b"ofInt")) {
+    val n = if (p.flag(0)) mfSval(w,a) else MfInt(false,a)
+    return mfArg(FOp(t,mfFmt(t).round(n.negative,mfNat(n.magnitude),4096)))
+  } else if (p.op(b"toInt") || p.op(b"toIntOk")) { return mfArg(mfFloatInt(x,p.flag(0),t,p.op(b"toIntOk"))) }
+  else if (p.op(b"toBits") && x.nan) { r = f.qnan() }
+  mfArg(FOp(w,r))
+}

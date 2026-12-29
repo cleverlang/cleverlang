@@ -468,6 +468,11 @@ def nativeFor (m : Manifest) (o : BuildOpts) (prof : Build.Profile) (hasObjects 
 def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := do
   let name := m.name.getD "pkg"
   let pkgs ← checkLockCached dir o.noCache (!o.noLock)
+  -- what the ticket of this build depends on, beside its programs (`Direct`)
+  Direct.file (lockPath dir)
+  Direct.package dir
+  for p in pkgs do Direct.package p.dir
+  if o.tests || o.noCache || o.keepLL then Direct.refuse
   let profName := o.profile.getD "dev"
   let prof ← profileFor m profName
   let hasClvr ← (dir / "main.clvr").pathExists
@@ -533,6 +538,11 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
     let r ← try Build.build rq catch e =>
       throw (IO.userError (Driver.formatError (← display entry) (Pkg.relocate src (toString e))))
     IO.println (r.summary t.name prof.name (← display out))
+    Direct.say ({ r with wholeHit := true, ms := 0 }.summary t.name prof.name (← display out))
+    Direct.program entry src
+    Direct.output out
+    -- (a C compiler may be a shim that says nothing of the one behind it: `Build.ccInfo`)
+    unless r.native do Direct.refuse
     built := built ++ [(t.name, out)]
   unless o.tests do return 0
   -- run every test, in parallel
@@ -553,7 +563,7 @@ def buildTargets (dir : FilePath) (m : Manifest) (o : BuildOpts) : IO UInt32 := 
   return (if failed == 0 then 0 else 1)
 
 /-- `--target wasm`: the package's wasm32 C (`clever build --target wasm-c`) linked by clang. -/
-def buildWasm (dir : FilePath) (out : Option String) : IO UInt32 := do
+def buildWasm (dir : FilePath) (out : Option String) (noCache : Bool := false) : IO UInt32 := do
   let (src, m, _) ← loadPackage dir
   let name := (m.name.getD "pkg").replace "." "_"
   let outDir : FilePath := (out.map (· : String → FilePath)).getD (dir / "build")
@@ -561,15 +571,12 @@ def buildWasm (dir : FilePath) (out : Option String) : IO UInt32 := do
   match Driver.compileWasmC src with
   | .error e => IO.eprintln (Driver.formatError (← display dir) (Pkg.relocate src e)); return 1
   | .ok csrc =>
-    let cc := ((← IO.getEnv "CLEVER_CC").filter (· != "")).getD "clang"
     let cfile := outDir / (name ++ ".wasm.c")
     IO.FS.writeFile cfile csrc
     let wasm := outDir / (name ++ ".wasm")
-    let args := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ Driver.wasmCOptFlags ++
-      ["-x", "c", cfile.toString, "-o", wasm.toString]
-    let r ← IO.Process.output { cmd := cc, args := args.toArray }
-    if r.exitCode != 0 then
-      IO.eprintln s!"clever build --target wasm: {cc} failed (exit {r.exitCode}):\n{r.stderr}"
+    let args := Driver.wasmCFlags ++ (← Driver.wasmFeatureFlags) ++ Driver.wasmCExtraFlags csrc ++ Driver.wasmCOptFlags
+    if let .error e ← Cli.LLVM.wasmFromC csrc args wasm !noCache then
+      IO.eprintln s!"clever build --target wasm: {e}"
       return 2
     IO.println s!"built {m.name.getD ""}: {← display wasm}"
     return 0
@@ -593,6 +600,7 @@ def selectMembers (dir : FilePath) (m : Manifest) (pkg : Option String) : IO (Li
 
 /-- `clever build` (see `usage`). -/
 partial def cmdBuildWith (dir : FilePath) (o : BuildOpts) : IO UInt32 := withErrors do
+  Direct.file (dir / manifestFile)
   let m ← readManifest dir
   if m.workspace && !m.members.isEmpty then
     let mut code : UInt32 := 0
@@ -603,14 +611,60 @@ partial def cmdBuildWith (dir : FilePath) (o : BuildOpts) : IO UInt32 := withErr
       if c != 0 then code := c
     if m.name.isSome && o.package.isNone then
       -- the workspace root is also a package
+      if o.legacy m then Direct.refuse
       let c ← if o.legacy m then cmdBuild dir o.out (o.target.getD "c") o.noCache else buildTargets dir m o
       if c != 0 then code := c
     return code
-  if o.target == some "wasm" then return ← buildWasm dir o.out
+  if o.target == some "wasm" then Direct.refuse; return ← buildWasm dir o.out o.noCache
   if o.target.isSome && !["c", "wasm-c", "exe"].contains (o.target.getD "") then
     throw (IO.userError s!"clever build: unknown target {o.target.getD ""} (c, exe, wasm, wasm-c)")
-  if o.legacy m then return ← cmdBuild dir o.out (o.target.getD "c") o.noCache
+  if o.legacy m then
+    Direct.refuse
+    return ← cmdBuild dir o.out (o.target.getD "c") o.noCache
   buildTargets dir m o
+
+/-- `cmdBuildWith` as a command: when it succeeds, the next run of it is answered by a ticket. -/
+def cmdBuildDirect (dir : FilePath) (o : BuildOpts) : IO UInt32 := do
+  let code ← cmdBuildWith dir o
+  if code == 0 then Direct.commit
+  return code
+
+/-- `clever run --native F [--dev|--release] [--sandbox] [--cgu N] [--jobs N] [-- ARGS]`: F as an
+executable of `main(io: Io)`, built as `clever c F --exe` builds it but left in the cache, and
+then run in place of this process: with its streams, environment, exit status and signals. Built
+once: the same command on the same program starts it without starting the compiler (`Direct`). -/
+def cmdRunNative (file : String) (rest : List String) : IO UInt32 := do
+  let own := rest.takeWhile (· != "--")
+  let (pos, o) := Cli.parseOpts own
+  let known := own.all fun a => !a.startsWith "-" ||
+    ["--dev", "--release", "--sandbox", "--cgu", "--jobs"].contains a || a.startsWith "--cgu="
+  unless pos.isEmpty && known && !file.startsWith "-" do
+    IO.eprintln "clever run --native F [--dev|--release] [--sandbox] [--cgu N] [--jobs N] [-- ARGS]"
+    return 2
+  let args := rest.drop (own.length + 1)
+  let src ← try Driver.loadSource file catch e =>
+    IO.eprintln s!"clever: cannot read {file}: {e}"; return 2
+  let exe ← try
+      let tv ← o.tvMode
+      -- as `clever c F --exe`: the validator is strict in a release unless its mode is given
+      let strict := o.profile == some "release" && (← IO.getEnv "CLEVER_TV").isNone
+      let opts := o.flow (if strict then "strict" else tv)
+      let native ← match ← Cli.LLVM.missing? Cross.hostPlatform with
+        | some why => Build.noteC file why; pure none
+        | none => some <$> Cli.LLVM.native (.ofProfile o.profile) o.cgu false false Cross.hostPlatform
+      let r ← IO.FS.withTempDir fun tmp => Build.build {
+        name := file, src, out := tmp / ((file : FilePath).fileStem.getD "program"), jobs := o.jobs, opts,
+        profile := { name := o.profile.getD "exe", opt := "-O3" }, optimize := o.profile != some "dev",
+        host := o.host, native, inPlace := true, extraKey := s!"clever run --native {file}" }
+      unless r.native do Direct.refuse
+      pure r.out
+    catch e =>
+      IO.eprintln (Driver.formatError file (← Driver.withImportHelp (toString e)))
+      return 1
+  Direct.program file src
+  Direct.output exe
+  Direct.commit (some exe)
+  Direct.exec exe args
 
 /-- Copy a package's manifest and sources into the store. -/
 def storePackage (src : FilePath) (h : String) : IO FilePath := do
@@ -804,8 +858,8 @@ def buildArgs (rest : List String) (tests : Bool) : Option (IO UInt32) :=
                          zeroize := !noZ, dit, sandbox := sbx, platform, llvm, viaC, keepLL,
                          cgu := cgu.bind (·.toNat?), cpu, tv }
   match rest with
-  | [] => some (cmdBuildWith "." o)
-  | [d] => some (cmdBuildWith d o)
+  | [] => some (cmdBuildDirect "." o)
+  | [d] => some (cmdBuildDirect d o)
   | _ => none
 
 /-- Run `act` on the package in `dir`, or on each selected member of the workspace there. -/

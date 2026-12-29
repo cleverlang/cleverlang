@@ -1,0 +1,48 @@
+package cleverc
+
+import self.pkg.*
+import self.syntax.*
+
+private partial fun main(io: Io): U8 {
+  val old = parseLock("version 1\ntoolchain a b\ndep p\n  def p::x fun code=c spec=s\n  law p::l tested K\n  cap M models N\n")!!
+  val new = parseLock("toolchain a c\ndep p\n  def p::y fun code=c spec=s\n  law p::l claimed K\n")!!
+  val msgs = strJoin(diff(old,new),"\n")
+  if (msgs != "toolchain: a changed from b to c\np: definition p::x moved to p::y (the same code, spec and signature)\np: law p::l changed from tested to claimed\np: capability class M removed") { return 1 }
+  val bad = parseLock("# test\n  law bad")
+  if (bad !is Err) { return 2 }
+  if (bad.error != "clever.lock:2: an item outside a `dep`") { return 3 }
+  var deps = Buf<String>()
+  deps.push("lib")
+  val file = fileMarker("lib",Buf<String>(),"lib.clvr",null,"")
+  val entry = entryMarker("app",deps,"file","app.clvr","")
+  val src = "package app\nimport lib.f\nfun main() = f()\n$file\npackage lib\nunsafe fun f(): U64 { unsafe { 42u64 } }\n$entry"
+  val r = resolve(src,Options(false,false))!!
+  val p = emptyLockInput()
+  val text = LockFile(Buf<StringPair>(),surface(r,p)).render()
+  if (sha(text) != "sha256:ea05b266d61de0d7ec16fd0e18806aac3f2e84cf9b7be6ad43a7e9c0f77e95c6") { io.err.println(text.utf8); return 4 }
+  if (parseLock(text)!!.render() != text) { return 5 }
+  val uses = capUses(r,p)
+  if (uses.len != 2 || uses[1].name != "lib::f#block1" || uses[0].cap != "unsafe") { return 6 }
+  var input = emptyLockInput()
+  var f = LockFunc(Pos(5,1),"lib::f",Buf<LockParam>(),"U64",true,null,Buf<LockRequires>(),
+    Buf<LockEnsures>(),LockEff(true,false,false),true,true,true,true,true,true,false,
+    null,Buf<String>(),null,0,Buf<LockOp>(),"[\"Holder\"]")
+  f.requires.push(LockRequires(Pos(5,2),8,"  x\n  > 0",true))
+  f.ensures.push(LockEnsures(Pos(6,2),9,"ok",null,Pos()))
+  f.ops.push(LockOp.SliceOp("rawLoad"))
+  f.ops.push(LockOp.SliceOp("bufResizeUninit"))
+  val code = funcCode(f)
+  val spec = funcSpec(f)
+  if (code.noabort || code.cold || code.ensures.len != 0 || !code.eff.abort || code.requires[0].text != "") { return 7 }
+  if (!spec.noabortStrict || spec.ensures[0].text != "" || f.ensures[0].text != "ok") { return 8 }
+  input.funcs.push(f)
+  input.caps.push(StringPair("Fs","FsAt"))
+  input.holders.push(StringPair("Holder","[\"FsAt\"]"))
+  input.entries.push(DefHash("lib::f","fun","a","b"))
+  val lines = surface(r,input)
+  if (lines.len != 1 || lines[0].items[0].rest != "extern code=sha256:a spec=sha256:b sig=(): U64") { return 9 }
+  val caps = capUses(r,input)
+  if (caps.len != 6 || caps[0].cap != "Fs" || caps[1].cap != "extern") { return 10 }
+  io.out.println(b"ok")
+  0u8
+}

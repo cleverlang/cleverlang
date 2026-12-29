@@ -1,0 +1,71 @@
+package cleverc
+
+partial fun mpActorsDesugar(p: &TrProgram): Result<TrProgram, String> {
+  var out = Buf<TrDecl>()
+  for (i in 0u64 until p.decls.len) {
+    val d = p.decls[i].share()
+    if (d.kind == "data" && d.isActor) {
+      var state = Buf<TrField>()
+      for (j in 0u64 until d.fields.len) {
+        val f = d.fields[j].share()
+        if (!f.mutable) { return Err(mpError(
+          f.pos,
+          "the state of `actor class ${d.name}` is `var` fields; write `var ${f.name}: ..`"
+        )) }
+        state.push(TrField(f.source, f.pos, f.name.share(), f.ty, false))
+      }
+      out.push(TrDecl(
+        d.source,
+        d.kind.share(),
+        d.pos,
+        d.name.share(),
+        d.tparams.share(),
+        d.bounds.share(),
+        d.head,
+        Buf<TrFun>(),
+        d.laws.share(),
+        d.supers.share(),
+        state,
+        d.delegates.share(),
+        true
+      ))
+      for (j in 0u64 until d.methods.len) {
+        val m = d.methods[j].share()
+        val b = m.flags
+        if (b.isExport || b.isExtern || b.isSuspend || b.isPartial || b.isInline || m.tparams.len != 0) {
+          return Err(mpError(
+            m.pos,
+            "member `${m.name}` of `actor class ${d.name}` is a plain `fun` (no `export`, `extern`, `suspend`, `partial`, `inline` or type parameters)"
+          ))
+        }
+        var ps = Buf<MiParam>()
+        for (k in 0u64 until d.fields.len) {
+          val f = d.fields[k].share()
+          ps.push(MiParam(f.pos, f.name.share(), "refMut", f.ty))
+        }
+        for (k in 0u64 until m.params.len) {
+          val q = m.params[k].share()
+          for (l in 0u64 until d.fields.len) {
+            if (d.fields[l].name == q.name) { return Err(mpError(
+              q.pos,
+              "parameter `${q.name}` of `${d.name}.${m.name}` hides the actor's state field `${q.name}`"
+            )) }
+          }
+          ps.push(q)
+        }
+        out.push(trFunc(TrFun(
+          m.source,
+          m.pos,
+          "${d.name}\$${m.name}",
+          m.tparams.share(),
+          m.bounds.share(),
+          ps,
+          m.ret,
+          m.body,
+          b
+        )))
+      }
+    } else { out.push(d) }
+  }
+  Ok(TrProgram(p.nodes.share(), out))
+}

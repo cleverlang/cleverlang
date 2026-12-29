@@ -1,0 +1,241 @@
+package cleverc
+
+// Elab.lean 3362–3674. The option retry starts with the same state as the first attempt.
+data HeapUnwrapped(val local: Local,val ty: U64)
+partial fun ElabContext.heapUnwrapped(&mut this,h: &ResolveHooks,p: Pos,x: &Bytes): Result<HeapUnwrapped?,Bytes> {
+  val l = this.s.lookupLocalAt(p,x)
+  if (l == null) { return Ok(null) }
+  val t = this.a.types.ts[l.ty].optionArg()
+  if (t == null) { return Ok(null) }
+  val n = this.s.f.lookupNarrow(l.uname)
+  if (n != null) {
+    val kind = n
+    if (kind is Narrow.Unwrapped) {
+      if (this.heapTyE(h,t)?) { return Ok(Some(HeapUnwrapped(l,t))) }
+    }
+  }
+  Ok(null)
+}
+partial fun ElabContext.unwrapHeapRecv(&mut this,h: &ResolveHooks,id: U64): Result<U64,Bytes> {
+  val e = this.sx.exprs[id].share()
+  val base = when (e) {
+    is SyntaxExpr.Field -> if (coreEq(e.name,b"$some")) null else Some(e.recv)
+    is SyntaxExpr.MethodCall -> Some(e.recv)
+    is SyntaxExpr.Index -> Some(e.arr)
+    else -> null
+  }
+  if (base == null) { return Ok(id) }
+  val x = this.sx.exprs[base].share()
+  if (x is SyntaxExpr.Ident) {
+    val l = this.heapUnwrapped(h,x.pos,x.name)?
+    if (l != null) {
+      val b = this.sx.addExpr(SyntaxExpr.Field(x.pos,base,b"$some"))
+      when (e) {
+        is SyntaxExpr.Field -> { return Ok(this.sx.addExpr(SyntaxExpr.Field(e.pos,b,e.name.share()))) }
+        is SyntaxExpr.MethodCall -> { return Ok(this.sx.addExpr(SyntaxExpr.MethodCall(e.pos,b,e.method.share(),e.args.share()))) }
+        is SyntaxExpr.Index -> { return Ok(this.sx.addExpr(SyntaxExpr.Index(e.pos,b,e.idx))) }
+        else -> {}
+      }
+    }
+  }
+  Ok(id)
+}
+fun SyntaxExpr.transparent(&this): Bool =
+  this is SyntaxExpr.IfE || this is SyntaxExpr.WhenE || this is SyntaxExpr.Block ||
+  this is SyntaxExpr.WhenS || this is SyntaxExpr.Arena
+partial fun ElabContext.elabExprScoped(&mut this,h: &ResolveHooks,id: U64,exp: U64?): Result<U64,Bytes> {
+  val saved = this.s.f.tupleOk
+  if (!this.sx.exprs[id].transparent()) { this.s.f.tupleOk = false }
+  val r = this.elabExprCore(h,id,exp)?
+  this.s.f.tupleOk = saved
+  Ok(r)
+}
+partial fun ElabContext.optionExpr(&mut this,h: &ResolveHooks,id: U64,exp: U64?): Result<U64,Bytes> {
+  if (exp != null) {
+    val inner = this.a.types.ts[exp].optionArg()
+    if (inner != null) {
+      val saved = this.mark()
+      val quiet = this.s.quiet
+      this.s.quiet = true
+      val r = this.elabExprScoped(h,id,Some(exp))
+      this.s.quiet = quiet
+      if (r is Err) {
+        this.rollback(saved)
+        val v = this.elabExprScoped(h,id,Some(inner))
+        if (v is Ok) {
+          if (this.a.divE(v.value)) { return Ok(this.a.retype(v.value,exp)) }
+          return Ok(this.a.addExpr(Expr.Construct(exp,1u64,coreOne(v.value))))
+        }
+        if (quiet || this.s.peeking) { return Err(r.error.share()) }
+        // the message is needed: once more, with its suggestions
+        this.rollback(saved)
+        return this.elabExprScoped(h,id,Some(exp))
+      }
+      return r
+    }
+  }
+  this.elabExprScoped(h,id,exp)
+}
+partial fun ElabContext.elabExpr(&mut this,h: &ResolveHooks,e: U64,exp: U64?): Result<U64,Bytes> {
+  val id = this.unwrapHeapRecv(h,e)?
+  val allowed = this.s.f.tupleOk
+  val r = this.optionExpr(h,id,exp)?
+  val t = this.a.exprs[r].typeId()
+  val p = this.sx.exprs[id].position()
+  if (this.a.types.ts[t].isTupleLike() && !allowed) { return Err(p.errorAt(tupleUseMsg())) }
+  if (this.s.index.share() != null) {
+    val name = this.a.types.render(t)
+    this.s.recordIx(IndexEntry(p,Some(name),null,b"",b"",b""))
+  }
+  Ok(r)
+}
+partial fun ElabContext.elabStmtExpr(&mut this,h: &ResolveHooks,id: U64): Result<U64,Bytes> {
+  val exp = if (this.sx.exprs[id].transparent()) Some(this.a.types.intern(Ty.Unit)) else null
+  this.elabExpr(h,id,exp)
+}
+partial fun ElabContext.elabIndex(&mut this,h: &ResolveHooks,id: U64): Result<U64,Bytes> {
+  val u = this.a.types.intern(tyU64())
+  val exp = if (this.sx.needsContext(id)) Some(u) else null
+  val i = this.elabExpr(h,id,exp)?
+  if (this.a.untypedDiv(i)) { return Ok(this.a.retype(i,u)) }
+  val ty = this.a.exprs[i].typeId()
+  if (!this.a.types.ts[ty].isUInt()) {
+    return Err(this.sx.exprs[id].position().errorAt(coreCat(b"array index must be an unsigned integer, found ",this.a.types.render(ty))))
+  }
+  Ok(i)
+}
+fun ElabContext.blockedOperand(&this,id: U64): NamePos? {
+  val e = this.sx.exprs[id].share()
+  if (e is SyntaxExpr.Ident) {
+    val l = this.s.lookupLocalAt(e.pos,e.name)
+    if (l != null) {
+      val n = this.s.f.lookupNarrow(l.uname)
+      if (n != null) {
+        val v = n
+        if (v is Narrow.Blocked && this.a.types.ts[l.ty].optionArg() != null) { return Some(NamePos(l.uname.share(),e.pos)) }
+      }
+    }
+  }
+  null
+}
+partial fun ElabContext.withBlockedCastHint(&mut this,h: &ResolveHooks,id: U64,exp: U64?,ops: &Buf<U64>): Result<U64,Bytes> {
+  var blocked = Buf<NamePos>()
+  for (i in 0u64 until ops.len) {
+    val op = this.blockedOperand(ops[i])
+    if (op != null) { blocked.push(op) }
+  }
+  if (blocked.len == 0u64) { return this.castOperand(h,id,exp) }
+  val saved = this.mark()
+  val r = this.castOperand(h,id,exp)
+  if (r is Err) {
+    this.rollback(saved)
+    var ns = Buf<NamedNarrow>()
+    for (i in 0u64 until blocked.len) { ns.push(NamedNarrow(blocked[i].name.share(),Narrow.Unwrapped)) }
+    ns.append(this.s.f.narrow)
+    this.s.f.narrow = ns
+    val probe = this.castOperand(h,id,exp)
+    this.rollback(saved)
+    if (probe is Ok) {
+      val d = displayName(blocked[0].name)
+      return Err(blocked[0].pos.errorAt(coreEnclose(b"smart cast impossible: ",d,b" is mutable; bind it with val first")))
+    }
+  }
+  r
+}
+partial fun ElabContext.foldTarget(&mut this,id: U64,r: U64): U64 {
+  val known = this.s.staticTarget(this.sx,id)
+  if (known == null) { return r }
+  val t = this.a.types.intern(Ty.Bool)
+  this.a.addExpr(Expr.BoolLit(t,known))
+}
+partial fun ElabContext.elabExprCore(&mut this,h: &ResolveHooks,id: U64,exp: U64?): Result<U64,Bytes> {
+  val e = this.sx.exprs[id].share()
+  when (e) {
+    is SyntaxExpr.IntLit -> {
+      if (e.suffix == null && exp != null) {
+        if (this.a.types.ts[exp].share() is Ty.Float) { return this.intLitAsFloat(e.pos,exp,false,e.value) }
+      }
+      var st = this.s.share()
+      val r = st.elabIntLit(this.a,e.pos,e.value,e.suffix,exp)?
+      this.s = st
+      Ok(r)
+    }
+    is SyntaxExpr.FloatLit -> this.elabFloatLit(h,e.pos,e.mant,e.exp10,e.bits,exp)
+    is SyntaxExpr.BoolLit -> {
+      val t = this.a.types.intern(Ty.Bool)
+      val ok = this.expect(e.pos,exp,t)?
+      Ok(this.a.addExpr(Expr.BoolLit(t,e.value)))
+    }
+    is SyntaxExpr.UnitLit -> {
+      val t = this.a.types.intern(Ty.Unit)
+      val ok = this.expect(e.pos,exp,t)?
+      Ok(this.a.addExpr(Expr.Unit(t)))
+    }
+    is SyntaxExpr.TyCall -> this.elabTyCall(h,id,e.pos,e.callee,e.tyArgs,e.args,exp)
+    is SyntaxExpr.Call -> this.elabCall(h,id,e.pos,e.callee,e.args,exp)
+    is SyntaxExpr.Ident -> {
+      // `continue` parses as a name; a loop gives it its meaning unless a local has it
+      if (coreEq(e.name,b"continue") && this.s.f.lookupLocal(e.name) == null) {
+        val s = this.sx.addStmt(SyntaxStmt.Brk(e.pos.asContinue()))
+        val b = this.sx.addExpr(SyntaxExpr.Block(e.pos,coreOne(s)))
+        return this.elabExprCore(h,b,exp)
+      }
+      this.elabIdent(h,e.pos,e.name,exp)
+    }
+    is SyntaxExpr.Unary -> {
+      val r = this.elabUnary(h,e.pos,e.op,e.arg,exp)?
+      Ok(this.foldTarget(id,r))
+    }
+    is SyntaxExpr.Binary -> {
+      val r = this.withBlockedCastHint(h,id,exp,corePair(e.lhs,e.rhs))?
+      Ok(this.foldTarget(id,r))
+    }
+    is SyntaxExpr.MethodCall -> this.withBlockedCastHint(h,id,exp,coreOne(e.recv))
+    is SyntaxExpr.Lambda -> {
+      if (exp != null) {
+        val ft = this.s.fnSig(this.a.types.ts[exp])
+        if (ft != null) {
+          val ps = e.params.share()
+          return this.elabStoredLambda(h,e.pos,ps,e.body,exp,ft)
+        }
+      }
+      Err(e.pos.errorAt(b"a lambda is only the argument of a function-typed parameter, or a stored function where a function type is expected (`val f: (U64) -> U64 = { x -> .. }`, SPEC-v3 §3.5)"))
+    }
+    is SyntaxExpr.IfE -> this.elabIf(h,e.pos,e.cond,e.thenB,e.elseB,exp)
+    is SyntaxExpr.Field -> this.elabField(h,id,e.pos,e.recv,e.name,exp)
+    is SyntaxExpr.Index -> this.elabIndexed(h,id,e.pos,e.arr,e.idx,exp)
+    is SyntaxExpr.WhenS -> this.elabWhenS(h,e.pos,e.subj,e.arms,e.elseB,exp)
+    is SyntaxExpr.WhenE -> this.elabWhen(h,e.pos,e.arms,e.elseB,exp)
+    is SyntaxExpr.Tuple -> this.elabTuple(h,e.pos,e.elems,exp)
+    is SyntaxExpr.TupleField -> this.elabTupleField(e.pos,e.recv,e.index,exp)
+    is SyntaxExpr.IsE -> this.elabIs(h,e.pos,e.e,e.negated,e.qual,exp)
+    is SyntaxExpr.Elvis -> this.elabElvis(h,e.pos,e.lhs,e.rhs,exp)
+    is SyntaxExpr.Unwrap -> this.elabUnwrap(h,e.pos,e.e,exp)
+    is SyntaxExpr.TryE -> this.elabTry(h,e.pos,e.e,exp)
+    is SyntaxExpr.SafeMember -> {
+      val args = e.args.share()
+      this.elabSafeMember(h,e.pos,e.recv,e.name,args,exp)
+    }
+    is SyntaxExpr.Null -> this.elabNull(e.pos,b"null",exp)
+    is SyntaxExpr.ArrayRepeat -> this.elabRepeat(h,e.pos,e.elem,e.count,exp)
+    is SyntaxExpr.ArrayLit -> this.elabArrayLit(h,e.pos,e.elems,exp)
+    is SyntaxExpr.StrLit -> this.elabTemplate(h,e.pos,e.texts,e.exprs,exp)
+    is SyntaxExpr.VecCons -> {
+      val m = e.method.share()
+      this.elabVecCons(h,e.pos,e.lane,e.lanes,m,e.args,exp)
+    }
+    is SyntaxExpr.BufCons -> {
+      val m = e.method.share()
+      this.elabBufCons(h,e.pos,e.elem,m,e.args,exp)
+    }
+    is SyntaxExpr.BytesLit -> {
+      val u = this.a.types.intern(Ty.Uint(Width.W8))
+      val t = this.a.types.intern(Ty.Buf(u))
+      val ok = this.expect(e.pos,exp,t)?
+      Ok(this.a.addExpr(Expr.SliceOp(t,e.pos,SliceOp.BufLit(e.bytes.share()),Buf<U64>(),Buf<U64>(),false)))
+    }
+    is SyntaxExpr.Block -> this.elabBlock(h,e.pos,e.stmts,exp)
+    is SyntaxExpr.ParReduce -> this.elabParReduce(h,e.pos,e.gpu,e.grain,e.idx,e.srcs,e.body,exp)
+    is SyntaxExpr.Arena -> this.elabArena(h,e.pos,e.body,exp)
+  }
+}

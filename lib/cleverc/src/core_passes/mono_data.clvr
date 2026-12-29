@@ -1,0 +1,229 @@
+package cleverc
+
+// runData. foldExpr prepends types, so reverse the complete accumulation
+// for one function, and the individual accumulations for constants and laws.
+partial fun mmExprTypes(ir: &MpIR, roots: &Buf<U64>, full: Bool, out: &mut Buf<U64>) {
+  var ids = Buf<U64>()
+  for (i in 0u64 until roots.len) { mpWalk(ir, roots[i], ids) }
+  for (i in 0u64 until ids.len) {
+    val x = ir.node(ids[ids.len - i - 1])
+    if (full) {
+      if (x.form is MpForm.Block) {
+        for (j in 1u64 until x.kids.len) {
+          val s = ir.node(x.kids[x.kids.len - j - 1])
+          if (s.form is MpForm.Let) { out.push(s.ty) }
+        }
+      }
+      val q = mpQuery(x.form)
+      if (q != 0) { out.push(q) }
+    }
+    out.push(x.ty)
+  }
+}
+partial fun mmFuncTys(ir: &MpIR, f: &MpFunc, out: &mut Buf<U64>) {
+  for (i in 0u64 until f.params.len) { out.push(f.params[i].ty) }
+  out.push(f.ret)
+  mmExprTypes(ir, mpCode(f, true), true, out)
+}
+partial fun mmFieldTys(d: &MpData, out: &mut Buf<U64>) {
+  for (i in 0u64 until d.fields.len) { out.push(d.fields[i].ty) }
+  for (i in 0u64 until d.variants.len) {
+    val fs = d.variants[i].fields.share()
+    for (j in 0u64 until fs.len) { out.push(fs[j].ty) }
+  }
+}
+partial fun mmProgTys(p: &MpProgram): Buf<U64> {
+  var out = Buf<U64>()
+  for (i in 0u64 until p.funcs.len) { mmFuncTys(p.ir, p.funcs[i], out) }
+  for (i in 0u64 until p.consts.len) { out.push(p.consts[i].ty) }
+  for (i in 0u64 until p.consts.len) { mmExprTypes(p.ir, mpOne(p.consts[i].init), false, out) }
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    for (j in 0u64 until l.params.len) { out.push(l.params[j].ty) }
+    mmExprTypes(p.ir, mpOne(l.claim), false, out)
+  }
+  for (i in 0u64 until p.ctFuncs.len) { mmFuncTys(p.ir, p.ctFuncs[i].f, out) }
+  for (i in 0u64 until p.datas.len) {
+    if (p.datas[i].tparams.len == 0) { mmFieldTys(p.datas[i], out) }
+  }
+  out
+}
+partial fun mmValueFields(ir: &mut MpIR, ds: &Buf<MpData>, t: &MpTy, v: &MpValue): Buf<MpField> {
+  if (v.kind == "variant") {
+    val d = mpEnum(ir, ds, t)
+    if (d != null) {
+      for (i in 0u64 until d.variants.len) {
+        if (d.variants[i].name == v.name) { return d.variants[i].fields.share() }
+      }
+    }
+  } else if (v.kind == "record") {
+    val j = mpDataIdx(ds, t.name)
+    if (t.kind == "adt" && t.args.len != 0 && j != 0 && !ds[j - 1].isEnum && ds[j - 1].tparams.len == t.args.len) {
+      var s = Buf<MpBinding>()
+      mpZip(s, ds[j - 1].tparams, 0, t.args, 0)
+      return mpMapFields(ir, ds, "subst", s, ds[j - 1].fields)
+    }
+    val k = mpDataIdx(ds, v.name)
+    if (k != 0) { return ds[k - 1].fields.share() }
+  }
+  Buf<MpField>()
+}
+partial fun mmInstValue(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, value: U64): U64 {
+  val v = ir.values[value - 1].share()
+  val t = ir.ty(id)
+  val k = v.kind.share()
+  if (k != "array" && k != "record" && k != "variant" && k != "buf" && k != "slice") { return value }
+  val fs = mmValueFields(ir, ds, t, v)
+  val ty =
+    mpMapTy(ir, ds, "inst", Buf<MpBinding>(), if (k == "record" || k == "variant") id else v.ty)
+  val u = ir.ty(ty)
+  val n = if (k == "record" && u.kind == "record") u.name.share() else v.name.share()
+  var xs = Buf<U64>()
+  if (k == "buf" || k == "slice") { xs = v.elems.share() }
+  else {
+    for (i in 0u64 until v.elems.len) {
+      val ft = if (k == "array") v.ty else if (i < fs.len) fs[i].ty else ir.basic("unit", "")
+      xs.push(mmInstValue(ir, ds, ft, v.elems[i]))
+    }
+  }
+  ir.values.push(MpValue(
+    k.share(),
+    v.w,
+    v.value,
+    n,
+    if (k == "record") 0u64 else ty,
+    xs,
+    v.bytes.share()
+  ))
+  ir.values.len
+}
+partial fun mmMapProgram(
+  p: &MpProgram,
+  ir: &mut MpIR,
+  m: &MpMaps,
+  fs: &mut Buf<MpFunc>,
+  cs: &mut Buf<MpConst>,
+  ls: &mut Buf<MpLaw>,
+  ct: &mut Buf<MpCt>
+) {
+  for (i in 0u64 until p.funcs.len) { fs.push(mpMapFunc(ir, p.datas, m, p.funcs[i], false)) }
+  for (i in 0u64 until p.consts.len) {
+    val c = p.consts[i].share()
+    val t = mpMapTy(ir, p.datas, m.mode, m.sigma, c.ty)
+    val e = mpMapExprX(ir, p.datas, m, c.init)
+    val v = if (m.mode == "inst") mmInstValue(ir, p.datas, c.ty, c.value) else c.value
+    cs.push(MpConst(c.pos, c.name.share(), t, e, v))
+  }
+  for (i in 0u64 until p.laws.len) {
+    val l = p.laws[i].share()
+    val ps = mpMapParams(ir, p.datas, m, l.params)
+    val e = mpMapExprX(ir, p.datas, m, l.claim)
+    ls.push(MpLaw(l.pos, l.name.share(), ps, e, l.proof.share(), l.proofPos, l.hostParams.share()))
+  }
+  for (i in 0u64 until p.ctFuncs.len) {
+    val c = p.ctFuncs[i].share()
+    ct.push(MpCt(c.name.share(), mpMapFunc(ir, p.datas, m, c.f, false)))
+  }
+}
+partial fun mmFix(p: &MpProgram, arena: MpIR, datas: Buf<MpData>, mode: String): MpProgram {
+  var ir = arena
+  var fs = Buf<MpFunc>()
+  var cs = Buf<MpConst>()
+  var ls = Buf<MpLaw>()
+  var ct = Buf<MpCt>()
+  mmMapProgram(p, ir, mpMaps(mode), fs, cs, ls, ct)
+  MpProgram(
+    ir,
+    datas,
+    fs,
+    cs,
+    ls,
+    ct,
+    p.generics.share(),
+    p.instances.share(),
+    p.traits.share(),
+    p.impls.share(),
+    p.genericImpls.share(),
+    p.caps.share()
+  )
+}
+partial fun mpMonoRunData(prog: MpProgram): Result<MpProgram, String> {
+  var p = prog
+  var any = false
+  for (i in 0u64 until p.datas.len) { if (p.datas[i].tparams.len != 0) { any = true } }
+  if (!any) { return Ok(p) }
+  val ts = mmProgTys(p)
+  var todo = Buf<MpInst>()
+  var made = Map<String, U64>()
+  var count = 0u64
+  var out = Buf<MpData>()
+  var ir = p.takeIR()
+  for (i in 0u64 until ts.len) { mpGenericUses(ir, p.datas, ts[i], todo) }
+  var j = 0u64
+  while (j < todo.len) {
+    val x = todo[j].share()
+    j = j + 1
+    if (made.get(x.name) == null) {
+      made.set(x.name.share(), 1)
+      count = count + 1
+      if (count > 10000) { return Err(mmLimit(x.name)) }
+      val a = mpGeneric(p.datas, x.generic)
+      if (a != 0) {
+        val d = p.datas[a - 1].share()
+        var sigma = Buf<MpBinding>()
+        mpZip(sigma, d.tparams, 0, x.args, 0)
+        val di = mpMapData(ir, p.datas, "subst", sigma, d)
+        var fts = Buf<U64>()
+        mmFieldTys(di, fts)
+        for (k in 0u64 until fts.len) { mpGenericUses(ir, p.datas, fts[k], todo) }
+        val fix = mpMapData(ir, p.datas, "inst", Buf<MpBinding>(), di)
+        out.push(MpData(
+          x.name.share(),
+          fix.fields.share(),
+          fix.isEnum,
+          fix.variants.share(),
+          fix.repr,
+          Buf<String>(),
+          Some(x.share()),
+          fix.align
+        ))
+      }
+    }
+  }
+  var ds = Buf<MpData>()
+  for (i in 0u64 until p.datas.len) {
+    val d = p.datas[i].share()
+    if (d.tparams.len != 0) { ds.push(d) }
+    else { ds.push(mpMapData(ir, p.datas, "inst", Buf<MpBinding>(), d)) }
+  }
+  for (i in 0u64 until out.len) { ds.push(out[i].share()) }
+  Ok(mmFix(p, ir, ds, "inst"))
+}
+partial fun mpResolvePlain(prog: MpProgram): MpProgram {
+  var p = prog
+  var any = false
+  for (i in 0u64 until p.funcs.len) { if (mpUses(
+    p.ir,
+    mpCode(p.funcs[i], true),
+    false
+  )) { any = true } }
+  for (i in 0u64 until p.laws.len) { if (mpUses(
+    p.ir,
+    mpOne(p.laws[i].claim),
+    false
+  )) { any = true } }
+  for (i in 0u64 until p.consts.len) { if (mpUses(
+    p.ir,
+    mpOne(p.consts[i].init),
+    false
+  )) { any = true } }
+  for (i in 0u64 until p.ctFuncs.len) { if (mpUses(
+    p.ir,
+    mpCode(p.ctFuncs[i].f, false),
+    false
+  )) { any = true } }
+  if (!any) { return p }
+  val ds = p.datas.share()
+  val ir = p.takeIR()
+  mmFix(p, ir, ds, "plain")
+}

@@ -1,0 +1,1125 @@
+package cleverc
+
+enum Width { W8, W16, W32, W64, W128 }
+
+@derive(Eq)
+enum Ty {
+  Bool,
+  Uint(val w: Width),
+  Sint(val w: Width),
+  Float(val w: Width, val fast: Bool),
+  Unit,
+  Array(val elem: U64, val len: U64),
+  Record(val name: Bytes),
+  Vec(val lane: Width, val n: U64),
+  Slice(val elem: U64),
+  Tuple(val elems: Buf<U64>),
+  Adt(val name: Bytes, val args: Buf<U64>),
+  Buf(val elem: U64),
+  Tvar(val name: Bytes),
+  Str,
+  RawPtr
+}
+
+enum Labels { Leaf(val secret: Bool), Elems(val elem: U64), Tuple(val elems: Buf<U64>) }
+
+data LineSpan(val first: U64, val last: U64)
+data InstanceOf(val name: Bytes, val args: Buf<U64>)
+data NamedTy(val name: Bytes, val ty: U64)
+data FieldDef(val name: Bytes,
+  val ty: U64,
+  val labels: U64,
+  val boxed: Bool,
+  val priv: Bool,
+  val privLines: LineSpan?)
+
+data VariantDef(val name: Bytes, val fields: Buf<FieldDef>, val discr: U64)
+
+data DataDef(val name: Bytes,
+  val fields: Buf<FieldDef>,
+  val isEnum: Bool,
+  val variants: Buf<VariantDef>,
+  val repr: Width?,
+  val tparams: Buf<Bytes>,
+  val instOf: InstanceOf?,
+  val align: U64)
+
+enum DropItem {
+  Handle(val off: U64),
+  Enm(val off: U64, val ty: U64),
+  Cell(val off: U64, val content: U64)
+}
+
+enum Value {
+  Bool(val b: Bool),
+  Uint(val w: Width, val n: U128),
+  Sint(val w: Width, val n: U128),
+  Float(val w: Width, val bits: U128),
+  Unit,
+  Array(val elemTy: U64, val elems: Buf<U64>),
+  Record(val name: Bytes, val fields: Buf<U64>),
+  Slice(val elemTy: U64, val elems: Buf<U64>),
+  Tuple(val elems: Buf<U64>),
+  Variant(val ty: U64, val variant: Bytes, val fields: Buf<U64>),
+  Buf(val elemTy: U64, val elems: Buf<U64>),
+  Str(val bytes: Buf<U64>)
+}
+
+data TypePool(val ts: Buf<Ty>, val slots: Buf<U64>)
+
+// Qualified names share long prefixes, so the last byte settles most mismatches.
+fun coreEq(a: &Bytes, b: &Bytes): Bool {
+  val n = a.len
+  if (n != b.len) { return false }
+  if (n == 0u64) { return true }
+  a[n-1u64] == b[n-1u64] && a == b
+}
+fun coreCat(a: &Bytes, b: &Bytes): Bytes {
+  var r = Buf<U8>.withCapacity(a.len + b.len)
+  r.append(a)
+  r.append(b)
+  r
+}
+fun corePart(a: &Bytes, lo: U64, hi: U64): Bytes {
+  if (lo >= hi) { return Bytes() }
+  var r = Buf<U8>.withCapacity(hi-lo)
+  r.append(a.sub(lo,hi-lo))
+  r
+}
+fun corePrefix(a: &Bytes, b: &Bytes): Bool {
+  if (b.len > a.len) { return false }
+  for (i in 0u64 until b.len) { if (a[i] != b[i]) { return false } }
+  true
+}
+fun coreNum(n: U128): Bytes {
+  if (n <= 18446744073709551615u128) { return coreNat(n.truncU64()) }
+  var r = Bytes()
+  var v = n
+  for (i in 0u64 until 39u64) {
+    r.push(48u8 + (v % 10u128).truncU8())
+    v = v / 10u128
+    if (v == 0u128) { break }
+  }
+  for (i in 0u64 until r.len / 2u64) {
+    val j = r.len - 1u64 - i
+    val d = r[i]
+    r[i] = r[j]
+    r[j] = d
+  }
+  r
+}
+fun coreNat(n: U64): Bytes {
+  var digits = 1u64
+  var v = n
+  for (i in 0u64 until 19u64) {
+    if (v < 10u64) { break }
+    v = v / 10u64
+    digits = digits + 1u64
+  }
+  var r = Buf<U8>.zeros(digits)
+  v = n
+  for (i in 0u64 until digits) {
+    r[digits-1u64-i] = 48u8 + (v % 10u64).truncU8()
+    v = v / 10u64
+  }
+  r
+}
+fun coreOne(id: U64): Buf<U64> {
+  var r = Buf<U64>()
+  r.push(id)
+  r
+}
+fun corePair(x: U64, y: U64): Buf<U64> {
+  var r = coreOne(x)
+  r.push(y)
+  r
+}
+fun coreMax(x: U64, y: U64): U64 = if (x > y) x else y
+
+fun Width.bits(this): U64 = when (this) {
+  is Width.W8 -> 8u64
+  is Width.W16 -> 16u64
+  is Width.W32 -> 32u64
+  is Width.W64 -> 64u64
+  is Width.W128 -> 128u64
+}
+fun Width.bytes(this): U64 = this.bits() / 8u64
+fun widthOfBits(n: U64): Width? {
+  if (n == 8u64) { return Some(Width.W8) }
+  if (n == 16u64) { return Some(Width.W16) }
+  if (n == 32u64) { return Some(Width.W32) }
+  if (n == 64u64) { return Some(Width.W64) }
+  if (n == 128u64) { return Some(Width.W128) }
+  null
+}
+fun allWidths(): Buf<Width> {
+  var r = Buf<Width>()
+  r.push(Width.W8)
+  r.push(Width.W16)
+  r.push(Width.W32)
+  r.push(Width.W64)
+  r.push(Width.W128)
+  r
+}
+// The high bit is needed only for 2^128.
+data Modulus(val high: Bool, val low: U128)
+fun Width.minBits(this): U128 = 1u128 << (this.bits() - 1u64).toU128()
+fun Width.modulus(this): Modulus = Modulus(this == Width.W128, this.minBits() << 1u128)
+fun Width.maxVal(this): U128 = this.modulus().low -% 1u128
+fun Width.fits(this, n: U128): Bool = n <= this.maxVal()
+fun Width.wrap(this, n: U128): U128 = n & this.maxVal()
+fun Width.doubleWidth(this): Width? = widthOfBits(this.bits() * 2u64)
+fun Width.typeName(this): Bytes = coreCat(b"U", coreNat(this.bits()))
+fun Width.sTypeName(this): Bytes = coreCat(b"I", coreNat(this.bits()))
+fun Width.sval(this, n: U128): I128 =
+  if (n < this.minBits()) n.truncI128() else (n -% this.modulus().low).truncI128()
+fun Width.ofInt(this, n: I128): U128 = this.wrap(n.truncU128())
+fun Width.sfits(this, n: I128): Bool = this.sval(this.ofInt(n)) == n
+fun Width.lt(this, b: Width): Bool = this.bits() < b.bits()
+fun Width.le(this, b: Width): Bool = this.bits() <= b.bits()
+
+// Hash-consing makes structural type equality an index comparison within a pool.
+fun typePool(): TypePool = TypePool(Buf<Ty>(), Buf<U64>.zeros(32u64))
+fun coreHash(s: &Bytes): U64 {
+  var h = 2166136261u64
+  for (i in 0u64 until s.len) { h = (h ^ s[i].toU64()) *% 16777619u64 }
+  h
+}
+fun typeHashArgs(seed: U64, ts: &Buf<U64>): U64 {
+  var h = seed
+  for (i in 0u64 until ts.len) { h = (h ^ ts[i]) *% 16777619u64 }
+  h
+}
+fun Ty.hashCode(&this): U64 = when (this) {
+  is Ty.Bool -> 0u64
+  is Ty.Uint -> this.w.bits()
+  is Ty.Sint -> this.w.bits() + 1u64
+  is Ty.Float -> this.w.bits() + (if (this.fast) 2u64 else 3u64)
+  is Ty.Unit -> 4u64
+  is Ty.Array -> this.elem *% 31u64 +% this.len
+  is Ty.Record -> coreHash(this.name)
+  is Ty.Vec -> this.lane.bits() *% 31u64 +% this.n
+  is Ty.Slice -> this.elem *% 31u64 +% 5u64
+  is Ty.Tuple -> typeHashArgs(6u64, this.elems)
+  is Ty.Adt -> typeHashArgs(coreHash(this.name), this.args)
+  is Ty.Buf -> this.elem *% 31u64 +% 7u64
+  is Ty.Tvar -> coreHash(this.name)
+  is Ty.Str -> 10u64
+  is Ty.RawPtr -> 11u64
+}
+partial fun TypePool.slot(&this, t: &Ty): U64 {
+  var i = t.hashCode() % this.slots.len
+  while (this.slots[i] != 0u64) {
+    if (this.ts[this.slots[i]-1u64].share() == t.share()) { break }
+    i = (i + 1u64) % this.slots.len
+  }
+  i
+}
+// Undo the interns made after the pool had len types. Slots empty in reverse order.
+partial fun TypePool.rewind(&mut this, len: U64) {
+  while (this.ts.len > len) {
+    val k = this.ts.len
+    var i = this.ts[k-1u64].hashCode() % this.slots.len
+    while (this.slots[i] != 0u64 && this.slots[i] != k) { i = (i + 1u64) % this.slots.len }
+    this.slots[i] = 0u64
+    this.ts.truncate(k-1u64)
+  }
+}
+partial fun TypePool.intern(&mut this, t: Ty): U64 {
+  if (this.ts.len * 2u64 >= this.slots.len) {
+    var slots = Buf<U64>.zeros(this.slots.len * 2u64)
+    for (j in 0u64 until this.ts.len) {
+      var k = this.ts[j].hashCode() % slots.len
+      while (slots[k] != 0u64) { k = (k + 1u64) % slots.len }
+      slots[k] = j + 1u64
+    }
+    this = TypePool(this.ts.share(), slots)
+  }
+  val i = this.slot(t)
+  if (this.slots[i] == 0u64) {
+    this.ts.push(t)
+    this.slots[i] = this.ts.len
+  }
+  this.slots[i] - 1u64
+}
+
+fun tyU8(): Ty = Ty.Uint(Width.W8)
+fun tyU16(): Ty = Ty.Uint(Width.W16)
+fun tyU32(): Ty = Ty.Uint(Width.W32)
+fun tyU64(): Ty = Ty.Uint(Width.W64)
+fun tyU128(): Ty = Ty.Uint(Width.W128)
+data IntType(val signed: Bool, val w: Width)
+data TyPair(val first: U64, val second: U64)
+fun Ty.width(&this): Width? = when (this) {
+  is Ty.Uint -> Some(this.w)
+  else -> null
+}
+fun Ty.intType(&this): IntType? = when (this) {
+  is Ty.Uint -> Some(IntType(false, this.w))
+  is Ty.Sint -> Some(IntType(true, this.w))
+  else -> null
+}
+fun Ty.intWidth(&this): Width? = when (this) {
+  is Ty.Uint -> Some(this.w)
+  is Ty.Sint -> Some(this.w)
+  else -> null
+}
+fun Ty.isUInt(&this): Bool = this is Ty.Uint
+fun Ty.isSInt(&this): Bool = this is Ty.Sint
+fun Ty.isBool(&this): Bool = this is Ty.Bool
+fun Ty.isFloat(&this): Bool = this is Ty.Float
+fun Ty.isUnit(&this): Bool = this is Ty.Unit
+fun Ty.isAdt(&this): Bool = this is Ty.Adt
+fun Ty.isVec(&this): Bool = this is Ty.Vec
+fun Ty.isSlice(&this): Bool = this is Ty.Slice
+fun Ty.isTuple(&this): Bool = this is Ty.Tuple
+fun Ty.isBuf(&this): Bool = this is Ty.Buf
+fun Ty.isInt(&this): Bool = this.isUInt() || this.isSInt()
+fun Ty.isFast(&this): Bool = when (this) {
+  is Ty.Float -> this.fast
+  else -> false
+}
+fun Ty.isScalar(&this): Bool = this.isBool() || this.isInt() || this.isFloat() || this.isUnit()
+fun Ty.isAggregate(&this): Bool = this is Ty.Array || this is Ty.Record || this.isAdt()
+fun Ty.optionArg(&this): U64? {
+  if (this is Ty.Adt) {
+    if (coreEq(this.name, b"Option") && this.args.len == 1u64) { return Some(this.args[0]) }
+  }
+  null
+}
+fun Ty.resultArgs(&this): TyPair? {
+  if (this is Ty.Adt) {
+    if (coreEq(this.name, b"Result") && this.args.len == 2u64) {
+      return Some(TyPair(this.args[0], this.args[1]))
+    }
+  }
+  null
+}
+fun tyOption(t: U64): Ty = Ty.Adt(b"Option", coreOne(t))
+fun tyResult(t: U64, e: U64): Ty = Ty.Adt(b"Result", corePair(t, e))
+fun tupleRecName(n: U64): Bytes = coreCat(b"Tuple$", coreNat(n))
+fun Ty.isTupleRec(&this): Bool = when (this) {
+  is Ty.Adt -> this.args.len != 0u64 && corePrefix(this.name, b"Tuple$")
+  else -> false
+}
+fun Ty.isTupleLike(&this): Bool = this.isTuple() || this.isTupleRec()
+fun Ty.bufElem(&this): U64? = when (this) {
+  is Ty.Buf -> Some(this.elem)
+  else -> null
+}
+fun Ty.sliceElem(&this): U64? = when (this) {
+  is Ty.Slice -> Some(this.elem)
+  else -> null
+}
+fun Ty.arrayInfo(&this): TyPair? = when (this) {
+  is Ty.Array -> Some(TyPair(this.elem, this.len))
+  else -> null
+}
+fun TypePool.components(&this, id: U64): Buf<U64> {
+  val t = this.ts[id].share()
+  return when (t) {
+    is Ty.Tuple -> t.elems.share()
+    is Ty.Unit -> Buf<U64>()
+    else -> coreOne(id)
+  }
+}
+partial fun TypePool.isHeap(&this, id: U64): Bool {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Buf -> true
+    is Ty.Str -> true
+    is Ty.Adt -> coreEq(t.name,b"std$Map") || coreEq(t.name,b"std$Set")
+    is Ty.Slice -> this.isHeap(t.elem)
+    is Ty.Tuple -> {
+      for (i in 0u64 until t.elems.len) { if (this.isHeap(t.elems[i])) { return true } }
+      false
+    }
+    else -> false
+  }
+}
+fun Ty.children(&this): Buf<U64> = when (this) {
+  is Ty.Slice -> coreOne(this.elem)
+  is Ty.Buf -> coreOne(this.elem)
+  is Ty.Array -> coreOne(this.elem)
+  is Ty.Tuple -> this.elems.share()
+  is Ty.Adt -> this.args.share()
+  else -> Buf<U64>()
+}
+partial fun TypePool.floatWith(&this, id: U64, env: &Buf<DataDef>, fast: Bool): Bool {
+  val t = this.ts[id].share()
+  if (t is Ty.Float) { return !fast || t.fast }
+  if (t is Ty.Record) {
+    val d = findRecord(env, t.name)
+    if (d != null) {
+      for (i in 0u64 until env[d].fields.len) {
+        if (this.floatWith(env[d].fields[i].ty,env,fast)) { return true }
+      }
+    }
+  }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { if (this.floatWith(cs[i],env,fast)) { return true } }
+  false
+}
+partial fun TypePool.hasFastWith(&this,id: U64, env: &Buf<DataDef>): Bool = this.floatWith(id,env,true)
+partial fun TypePool.hasFloatWith(&this,id: U64, env: &Buf<DataDef>): Bool = this.floatWith(id,env,false)
+fun coreEnclose(pre: &Bytes, inner: &Bytes, post: &Bytes): Bytes {
+  var r = Buf<U8>.withCapacity(pre.len+inner.len+post.len)
+  r.append(pre)
+  r.append(inner)
+  r.append(post)
+  r
+}
+partial fun TypePool.typeList(&this, ids: &Buf<U64>): Bytes {
+  var out = Bytes()
+  for (i in 0u64 until ids.len) {
+    if (i != 0u64) { out.append(b", ") }
+    out.append(this.render(ids[i]))
+  }
+  out
+}
+partial fun TypePool.render(&this, id: U64): Bytes {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Bool -> b"Bool"
+    is Ty.Uint -> t.w.typeName()
+    is Ty.Sint -> t.w.sTypeName()
+    is Ty.Float -> if (t.fast) b"FastF32" else coreCat(b"F",coreNat(t.w.bits()))
+    is Ty.Unit -> b"Unit"
+    is Ty.Array -> coreEnclose(b"Array<",coreEnclose(this.render(t.elem),b", ",coreNat(t.len)),b">")
+    is Ty.Record -> t.name.share()
+    is Ty.Vec -> coreEnclose(b"Vec<",coreEnclose(t.lane.typeName(),b", ",coreNat(t.n)),b">")
+    is Ty.Slice -> coreEnclose(b"Slice<",this.render(t.elem),b">")
+    is Ty.Tuple -> coreEnclose(b"(",this.typeList(t.elems),b")")
+    is Ty.Adt -> {
+      if (t.args.len == 0u64) { return t.name.share() }
+      val s = this.typeList(t.args)
+      if (coreEq(t.name,b"Option") && t.args.len == 1u64) { return coreCat(s,b"?") }
+      if (coreEq(t.name,b"std$Map") && t.args.len == 2u64) { return coreEnclose(b"Map<",s,b">") }
+      if (coreEq(t.name,b"std$Set") && t.args.len == 1u64) { return coreEnclose(b"Set<",s,b">") }
+      if (t.isTupleRec()) { return coreEnclose(b"(",s,b")") }
+      coreCat(t.name,coreEnclose(b"<",s,b">"))
+    }
+    is Ty.Buf -> if (this.ts[t.elem].width() == Some(Width.W8)) b"Bytes" else coreEnclose(b"Buf<",this.render(t.elem),b">")
+    is Ty.Tvar -> t.name.share()
+    is Ty.Str -> b"String"
+    is Ty.RawPtr -> b"RawPtr"
+  }
+}
+partial fun TypePool.hasTvar(&this, id: U64): Bool {
+  if (this.ts[id].share() is Ty.Tvar) { return true }
+  val cs = this.ts[id].children()
+  for (i in 0u64 until cs.len) { if (this.hasTvar(cs[i])) { return true } }
+  false
+}
+partial fun TypePool.tvarsOf(&this, id: U64): Buf<Bytes> {
+  val t = this.ts[id].share()
+  var ns = Buf<Bytes>()
+  if (t is Ty.Tvar) { ns.push(t.name.share()) }
+  val cs = t.children()
+  for (i in 0u64 until cs.len) { ns.append(this.tvarsOf(cs[i])) }
+  ns
+}
+partial fun TypePool.subst(&mut this, id: U64, sigma: &Buf<NamedTy>): U64 {
+  val t = this.ts[id].share()
+  if (t is Ty.Tvar) {
+    for (i in 0u64 until sigma.len) { if (coreEq(t.name,sigma[i].name)) { return sigma[i].ty } }
+    return id
+  }
+  val cs = t.children()
+  var xs = Buf<U64>()
+  for (i in 0u64 until cs.len) { xs.push(this.subst(cs[i],sigma)) }
+  when (t) {
+    is Ty.Array -> this.intern(Ty.Array(xs[0],t.len))
+    is Ty.Slice -> this.intern(Ty.Slice(xs[0]))
+    is Ty.Buf -> this.intern(Ty.Buf(xs[0]))
+    is Ty.Adt -> this.intern(Ty.Adt(t.name.share(),xs))
+    is Ty.Tuple -> this.intern(Ty.Tuple(xs))
+    else -> id
+  }
+}
+partial fun TypePool.size(&this, id: U64): U64 {
+  val cs = this.ts[id].children()
+  var n = 1u64
+  for (i in 0u64 until cs.len) { n = n + this.size(cs[i]) }
+  n
+}
+fun builtinTy(n: &Bytes): Ty? {
+  if (coreEq(n,b"Bool")) { return Some(Ty.Bool) }
+  if (coreEq(n,b"U8")) { return Some(Ty.Uint(Width.W8)) }
+  if (coreEq(n,b"U16")) { return Some(Ty.Uint(Width.W16)) }
+  if (coreEq(n,b"U32")) { return Some(Ty.Uint(Width.W32)) }
+  if (coreEq(n,b"U64")) { return Some(Ty.Uint(Width.W64)) }
+  if (coreEq(n,b"U128")) { return Some(Ty.Uint(Width.W128)) }
+  if (coreEq(n,b"I8")) { return Some(Ty.Sint(Width.W8)) }
+  if (coreEq(n,b"I16")) { return Some(Ty.Sint(Width.W16)) }
+  if (coreEq(n,b"I32")) { return Some(Ty.Sint(Width.W32)) }
+  if (coreEq(n,b"I64")) { return Some(Ty.Sint(Width.W64)) }
+  if (coreEq(n,b"I128")) { return Some(Ty.Sint(Width.W128)) }
+  if (coreEq(n,b"F32")) { return Some(Ty.Float(Width.W32,false)) }
+  if (coreEq(n,b"F64")) { return Some(Ty.Float(Width.W64,false)) }
+  if (coreEq(n,b"FastF32")) { return Some(Ty.Float(Width.W32,true)) }
+  if (coreEq(n,b"Unit")) { return Some(Ty.Unit) }
+  null
+}
+
+fun findRecord(env: &Buf<DataDef>, n: &Bytes): U64? {
+  val len = n.len
+  for (i in 0u64 until env.len) { if (env[i].name.len == len && coreEq(env[i].name,n)) { return Some(i) } }
+  null
+}
+
+fun findField(fs: &Buf<FieldDef>, n: &Bytes): TyPair? {
+  for (i in 0u64 until fs.len) { if (coreEq(fs[i].name,n)) { return Some(TyPair(i,fs[i].ty)) } }
+  null
+}
+fun VariantDef.field(&this, n: &Bytes): TyPair? = findField(this.fields,n)
+fun DataDef.field(&this, n: &Bytes): TyPair? = findField(this.fields,n)
+fun DataDef.variant(&this, n: &Bytes): U64? {
+  for (i in 0u64 until this.variants.len) {
+    if (coreEq(this.variants[i].name,n)) { return Some(i) }
+  }
+  null
+}
+fun DataDef.tagWidth(&this): Width =
+  this.repr ?: (if (this.variants.len <= 256u64) Width.W8 else Width.W16)
+
+partial fun TypePool.substFields(&mut this, fs: &Buf<FieldDef>, sigma: &Buf<NamedTy>): Buf<FieldDef> {
+  var r = Buf<FieldDef>()
+  for (i in 0u64 until fs.len) {
+    val ty = this.subst(fs[i].ty,sigma)
+    r.push(FieldDef(fs[i].name.share(),ty,fs[i].labels,fs[i].boxed,fs[i].priv,fs[i].privLines))
+  }
+  r
+}
+partial fun TypePool.instantiate(&mut this, d: &DataDef, args: &Buf<U64>): DataDef {
+  var sigma = Buf<NamedTy>()
+  for (i in 0u64 until d.tparams.len) {
+    if (i >= args.len) { break }
+    sigma.push(NamedTy(d.tparams[i].share(),args[i]))
+  }
+  val fields = this.substFields(d.fields,sigma)
+  var vs = Buf<VariantDef>()
+  for (i in 0u64 until d.variants.len) {
+    vs.push(VariantDef(d.variants[i].name.share(),this.substFields(d.variants[i].fields,sigma),
+      d.variants[i].discr))
+  }
+  DataDef(d.name.share(),fields,d.isEnum,vs,d.repr,d.tparams.share(),d.instOf.share(),d.align)
+}
+partial fun TypePool.genericRecord(&mut this, env: &Buf<DataDef>, id: U64): DataDef? {
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (t.args.len == 0u64) { return null }
+    val i = findRecord(env,t.name)
+    if (i != null) {
+      if (!env[i].isEnum && env[i].tparams.len == t.args.len) {
+        return Some(this.instantiate(env[i],t.args))
+      }
+    }
+  }
+  null
+}
+fun publicField(n: Bytes, t: U64): FieldDef = FieldDef(n,t,0u64,false,false,null)
+fun payloadField(n: Bytes, t: U64): Buf<FieldDef> {
+  var r = Buf<FieldDef>()
+  r.push(publicField(n,t))
+  r
+}
+fun builtinEnum(n: Bytes, a: VariantDef, b: VariantDef): DataDef {
+  var vs = Buf<VariantDef>()
+  vs.push(a)
+  vs.push(b)
+  DataDef(n,Buf<FieldDef>(),true,vs,null,Buf<Bytes>(),null,0u64)
+}
+partial fun TypePool.enumDef(&mut this, env: &Buf<DataDef>, id: U64): DataDef? {
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreEq(t.name,b"Option") && t.args.len == 1u64) {
+      return Some(builtinEnum(b"Option",VariantDef(b"None",Buf<FieldDef>(),0u64),
+        VariantDef(b"Some",payloadField(b"value",t.args[0]),1u64)))
+    }
+    if (coreEq(t.name,b"Result") && t.args.len == 2u64) {
+      return Some(builtinEnum(b"Result",VariantDef(b"Ok",payloadField(b"value",t.args[0]),0u64),
+        VariantDef(b"Err",payloadField(b"error",t.args[1]),1u64)))
+    }
+    val i = findRecord(env,t.name)
+    if (i != null) {
+      if (!env[i].isEnum) { return null }
+      if (t.args.len == 0u64) { return Some(env[i].share()) }
+      if (env[i].tparams.len == t.args.len) { return Some(this.instantiate(env[i],t.args)) }
+    }
+  }
+  null
+}
+
+fun alignUp(n: U64, a: U64): U64 = if (a == 0u64) n else (n + a - 1u64) / a * a
+partial fun TypePool.alignIn(&mut this, env: &Buf<DataDef>, f: &FieldDef): U64 =
+  if (f.boxed) 8u64 else this.alignOf(env,f.ty)
+partial fun TypePool.sizeIn(&mut this, env: &Buf<DataDef>, f: &FieldDef): U64 =
+  if (f.boxed) 8u64 else this.sizeOf(env,f.ty)
+partial fun TypePool.payloadAlign(&mut this, env: &Buf<DataDef>, d: &DataDef): U64 {
+  var a = 1u64
+  for (i in 0u64 until d.variants.len) {
+    for (j in 0u64 until d.variants[i].fields.len) {
+      a = coreMax(a,this.alignIn(env,d.variants[i].fields[j]))
+    }
+  }
+  a
+}
+partial fun TypePool.sizeOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Bool -> 1u64
+    is Ty.Uint -> t.w.bytes()
+    is Ty.Sint -> t.w.bytes()
+    is Ty.Float -> t.w.bytes()
+    is Ty.Array -> t.len * this.sizeOf(env,t.elem)
+    is Ty.Vec -> t.n * t.lane.bytes()
+    is Ty.Buf -> 8u64
+    is Ty.Str -> 8u64
+    is Ty.RawPtr -> 8u64
+    is Ty.Record -> {
+      val i = findRecord(env,t.name)
+      if (i == null) { return 0u64 }
+      var al = coreMax(env[i].align,1u64)
+      var off = 0u64
+      for (j in 0u64 until env[i].fields.len) {
+        val f = env[i].fields[j].ty
+        val fa = this.alignOf(env,f)
+        off = alignUp(off,fa) + this.sizeOf(env,f)
+        al = coreMax(al,fa)
+      }
+      alignUp(off,al)
+    }
+    is Ty.Adt -> {
+      val d = this.enumDef(env,id)
+      if (d == null) { return 0u64 }
+      val tw = d.tagWidth().bytes()
+      val a = this.payloadAlign(env,d)
+      val p = alignUp(tw,a)
+      var payload = 0u64
+      for (i in 0u64 until d.variants.len) {
+        var off = 0u64
+        for (j in 0u64 until d.variants[i].fields.len) {
+          val fa = this.alignIn(env,d.variants[i].fields[j])
+          off = alignUp(off,fa) + this.sizeIn(env,d.variants[i].fields[j])
+        }
+        payload = coreMax(payload,off)
+      }
+      alignUp(p + payload,coreMax(tw,a))
+    }
+    else -> 0u64
+  }
+}
+partial fun TypePool.alignOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
+  val t = this.ts[id].share()
+  when (t) {
+    is Ty.Uint -> t.w.bytes()
+    is Ty.Sint -> t.w.bytes()
+    is Ty.Float -> t.w.bytes()
+    is Ty.Array -> this.alignOf(env,t.elem)
+    is Ty.Vec -> t.lane.bytes()
+    is Ty.Buf -> 8u64
+    is Ty.Str -> 8u64
+    is Ty.RawPtr -> 8u64
+    is Ty.Record -> {
+      val i = findRecord(env,t.name)
+      if (i == null) { return 1u64 }
+      var al = coreMax(env[i].align,1u64)
+      for (j in 0u64 until env[i].fields.len) {
+        al = coreMax(al,this.alignOf(env,env[i].fields[j].ty))
+      }
+      al
+    }
+    is Ty.Adt -> {
+      val d = this.enumDef(env,id)
+      if (d == null) { return 1u64 }
+      coreMax(d.tagWidth().bytes(),this.payloadAlign(env,d))
+    }
+    else -> 1u64
+  }
+}
+partial fun TypePool.payloadOffset(&mut this, env: &Buf<DataDef>, d: &DataDef): U64 =
+  alignUp(d.tagWidth().bytes(),this.payloadAlign(env,d))
+partial fun TypePool.variantFieldOffsets(&mut this, env: &Buf<DataDef>, d: &DataDef, v: &VariantDef): Buf<U64> {
+  val p = this.payloadOffset(env,d)
+  var r = Buf<U64>()
+  var off = 0u64
+  for (i in 0u64 until v.fields.len) {
+    val o = alignUp(off,this.alignIn(env,v.fields[i]))
+    r.push(p + o)
+    off = o + this.sizeIn(env,v.fields[i])
+  }
+  r
+}
+partial fun TypePool.fieldOffsets(&mut this, env: &Buf<DataDef>, d: &DataDef): Buf<U64> {
+  var r = Buf<U64>()
+  var off = 0u64
+  for (i in 0u64 until d.fields.len) {
+    val o = alignUp(off,this.alignOf(env,d.fields[i].ty))
+    r.push(o)
+    off = o + this.sizeOf(env,d.fields[i].ty)
+  }
+  r
+}
+partial fun TypePool.fieldOffset(&mut this, env: &Buf<DataDef>, d: &DataDef, idx: U64): U64 {
+  val os = this.fieldOffsets(env,d)
+  if (idx < os.len) os[idx] else 0u64
+}
+
+fun coreAddOffset(r: &mut Buf<U64>, o: U64) {
+  for (i in 0u64 until r.len) { if (r[i] == o) { return } }
+  r.push(o)
+}
+// Only resetOffsets descends into active or inactive enum payloads. Its
+// deduplication applies at the enum boundary, preserving first occurrences.
+partial fun TypePool.handleOffsets(&mut this, env: &Buf<DataDef>, id: U64): Buf<U64> =
+  this.heapOffsets(env,id,false)
+partial fun TypePool.resetOffsets(&mut this, env: &Buf<DataDef>, id: U64): Buf<U64> =
+  this.heapOffsets(env,id,true)
+partial fun TypePool.heapOffsets(&mut this, env: &Buf<DataDef>, id: U64, reset: Bool): Buf<U64> {
+  if (this.isHeap(id)) { return coreOne(0u64) }
+  val t = this.ts[id].share()
+  var r = Buf<U64>()
+  if (t is Ty.Record) {
+    val i = findRecord(env,t.name)
+    if (i == null) { return r }
+    if (env[i].isEnum) { return r }
+    val offs = this.fieldOffsets(env,env[i])
+    for (j in 0u64 until offs.len) {
+      val sub = this.heapOffsets(env,env[i].fields[j].ty,reset)
+      for (k in 0u64 until sub.len) { r.push(offs[j]+sub[k]) }
+    }
+  }
+  if (t is Ty.Array) {
+    val sub = this.heapOffsets(env,t.elem,reset)
+    if (sub.len == 0u64) { return r }
+    val sz = this.sizeOf(env,t.elem)
+    for (i in 0u64 until t.len) {
+      for (k in 0u64 until sub.len) { r.push(i*sz+sub[k]) }
+    }
+  }
+  if (reset && t.isAdt() && this.isHeapEnum(env,id)) {
+    val d = this.enumDef(env,id)
+    if (d == null) { return r }
+    for (i in 0u64 until d.variants.len) {
+      val offs = this.variantFieldOffsets(env,d,d.variants[i])
+      for (j in 0u64 until offs.len) {
+        if (d.variants[i].fields[j].boxed) { coreAddOffset(r,offs[j]) }
+        else {
+          val sub = this.resetOffsets(env,d.variants[i].fields[j].ty)
+          for (k in 0u64 until sub.len) { coreAddOffset(r,offs[j]+sub[k]) }
+        }
+      }
+    }
+  }
+  r
+}
+partial fun TypePool.isHeapEnum(&mut this, env: &Buf<DataDef>, id: U64): Bool {
+  val t = this.ts[id].share()
+  if (t is Ty.Adt) {
+    if (coreEq(t.name,b"std$Map") || coreEq(t.name,b"std$Set")) { return false }
+    val d = this.enumDef(env,id)
+    if (d == null) { return false }
+    for (i in 0u64 until d.variants.len) {
+      for (j in 0u64 until d.variants[i].fields.len) {
+        if (d.variants[i].fields[j].boxed ||
+            this.fieldHeap(env,d.variants[i].fields[j].ty,true)) { return true }
+      }
+    }
+  }
+  false
+}
+partial fun TypePool.holdsHeap(&mut this, env: &Buf<DataDef>, id: U64): Bool =
+  this.fieldHeap(env,id,false)
+partial fun TypePool.fieldHeap(&mut this, env: &Buf<DataDef>, id: U64, inEnum: Bool): Bool {
+  if (this.isHeap(id)) { return true }
+  if (inEnum) {
+    if (this.handleOffsets(env,id).len > 0u64 || this.isHeapEnum(env,id)) { return true }
+  } else {
+    if (this.isHeapEnum(env,id) || this.handleOffsets(env,id).len > 0u64) { return true }
+  }
+  val t = this.ts[id].share()
+  if (t is Ty.Record) {
+    val i = findRecord(env,t.name)
+    if (i == null) { return false }
+    if (env[i].isEnum) { return false }
+    for (j in 0u64 until env[i].fields.len) {
+      if (this.fieldHeap(env,env[i].fields[j].ty,inEnum)) { return true }
+    }
+  }
+  if (t is Ty.Array) { return (inEnum || t.len > 0u64) && this.fieldHeap(env,t.elem,inEnum) }
+  false
+}
+partial fun TypePool.isHeapBuf(&mut this, env: &Buf<DataDef>, id: U64): Bool {
+  val t = this.ts[id].share()
+  if (t is Ty.Buf) { return this.holdsHeap(env,t.elem) }
+  false
+}
+fun DropItem.shift(this, k: U64): DropItem = when (this) {
+  is DropItem.Handle -> DropItem.Handle(this.off+k)
+  is DropItem.Enm -> DropItem.Enm(this.off+k,this.ty)
+  is DropItem.Cell -> DropItem.Cell(this.off+k,this.content)
+}
+partial fun TypePool.dropItems(&mut this, env: &Buf<DataDef>, id: U64): Buf<DropItem> {
+  var r = Buf<DropItem>()
+  if (this.isHeapBuf(env,id)) { r.push(DropItem.Enm(0u64,id)); return r }
+  if (this.isHeap(id)) { r.push(DropItem.Handle(0u64)); return r }
+  if (this.isHeapEnum(env,id)) { r.push(DropItem.Enm(0u64,id)); return r }
+  val t = this.ts[id].share()
+  if (t is Ty.Record) {
+    val i = findRecord(env,t.name)
+    if (i == null) { return r }
+    if (env[i].isEnum) { return r }
+    val offs = this.fieldOffsets(env,env[i])
+    for (j in 0u64 until offs.len) {
+      val sub = this.dropItems(env,env[i].fields[j].ty)
+      for (k in 0u64 until sub.len) { r.push(sub[k].shift(offs[j])) }
+    }
+  }
+  if (t is Ty.Array) {
+    val sub = this.dropItems(env,t.elem)
+    if (sub.len == 0u64) { return r }
+    val sz = this.sizeOf(env,t.elem)
+    for (i in 0u64 until t.len) {
+      for (k in 0u64 until sub.len) { r.push(sub[k].shift(i*sz)) }
+    }
+  }
+  r
+}
+data FieldDrops(val field: FieldDef, val off: U64, val items: Buf<DropItem>)
+partial fun TypePool.variantDropItems(&mut this, env: &Buf<DataDef>, d: &DataDef, v: &VariantDef): Buf<FieldDrops> {
+  val offs = this.variantFieldOffsets(env,d,v)
+  var r = Buf<FieldDrops>()
+  for (i in 0u64 until v.fields.len) {
+    var items = Buf<DropItem>()
+    if (v.fields[i].boxed) { items.push(DropItem.Cell(offs[i],v.fields[i].ty)) }
+    else {
+      val sub = this.dropItems(env,v.fields[i].ty)
+      for (k in 0u64 until sub.len) { items.push(sub[k].shift(offs[i])) }
+    }
+    if (items.len != 0u64) { r.push(FieldDrops(v.fields[i].share(),offs[i],items)) }
+  }
+  r
+}
+partial fun TypePool.isHeapRecord(&mut this, env: &Buf<DataDef>, id: U64): Bool {
+  val t = this.ts[id].share()
+  return (t is Ty.Array || t is Ty.Record) && this.dropItems(env,id).len != 0u64
+}
+partial fun TypePool.isHeapAgg(&mut this, env: &Buf<DataDef>, id: U64): Bool =
+  this.isHeapRecord(env,id) || this.isHeapEnum(env,id)
+partial fun TypePool.isHeapTy(&mut this, env: &Buf<DataDef>, id: U64): Bool =
+  this.isHeap(id) || this.isHeapAgg(env,id)
+
+fun pushValue(vs: &mut Buf<Value>, v: Value): U64 {
+  val id = vs.len
+  vs.push(v)
+  id
+}
+partial fun TypePool.valueTy(&mut this, vs: &Buf<Value>, id: U64): U64 {
+  val v = vs[id].share()
+  when (v) {
+    is Value.Bool -> this.intern(Ty.Bool)
+    is Value.Uint -> this.intern(Ty.Uint(v.w))
+    is Value.Sint -> this.intern(Ty.Sint(v.w))
+    is Value.Float -> this.intern(Ty.Float(v.w,false))
+    is Value.Unit -> this.intern(Ty.Unit)
+    is Value.Array -> this.intern(Ty.Array(v.elemTy,v.elems.len))
+    is Value.Record -> this.intern(Ty.Record(v.name.share()))
+    is Value.Slice -> this.intern(Ty.Slice(v.elemTy))
+    is Value.Tuple -> {
+      var ts = Buf<U64>()
+      for (i in 0u64 until v.elems.len) { ts.push(this.valueTy(vs,v.elems[i])) }
+      this.intern(Ty.Tuple(ts))
+    }
+    is Value.Variant -> v.ty
+    is Value.Buf -> this.intern(Ty.Buf(v.elemTy))
+    is Value.Str -> this.intern(Ty.Str)
+  }
+}
+partial fun TypePool.checkElems(&mut this, env: &Buf<DataDef>, vs: &Buf<Value>, xs: &Buf<U64>, elem: U64): Bool {
+  for (i in 0u64 until xs.len) { if (!this.hasType(env,vs,xs[i],elem)) { return false } }
+  true
+}
+partial fun TypePool.checkFields(&mut this, env: &Buf<DataDef>, vs: &Buf<Value>, xs: &Buf<U64>, fs: &Buf<FieldDef>): Bool {
+  if (xs.len != fs.len) { return false }
+  for (i in 0u64 until xs.len) { if (!this.hasType(env,vs,xs[i],fs[i].ty)) { return false } }
+  true
+}
+partial fun TypePool.hasType(&mut this, env: &Buf<DataDef>, vs: &Buf<Value>, id: U64, ty: U64): Bool {
+  val v = vs[id].share()
+  val t = this.ts[ty].share()
+  when (v) {
+    is Value.Bool -> t.isBool()
+    is Value.Unit -> t.isUnit()
+    is Value.Uint -> {
+      if (t is Ty.Uint) { return v.w == t.w && v.w.fits(v.n) }
+      false
+    }
+    is Value.Sint -> {
+      if (t is Ty.Sint) { return v.w == t.w && v.w.fits(v.n) }
+      false
+    }
+    is Value.Float -> {
+      if (t is Ty.Float) { return v.w == t.w && v.w.fits(v.bits) }
+      false
+    }
+    is Value.Array -> {
+      if (t is Ty.Array) {
+        return v.elemTy == t.elem && v.elems.len == t.len && this.checkElems(env,vs,v.elems,t.elem)
+      }
+      false
+    }
+    is Value.Slice -> {
+      if (t is Ty.Slice) {
+        return v.elemTy == t.elem && this.checkElems(env,vs,v.elems,t.elem)
+      }
+      false
+    }
+    is Value.Buf -> {
+      if (t is Ty.Buf) {
+        return v.elemTy == t.elem && this.checkElems(env,vs,v.elems,t.elem)
+      }
+      false
+    }
+    is Value.Record -> {
+      if (t is Ty.Record) {
+        if (!coreEq(t.name,v.name)) { return false }
+        val i = findRecord(env,t.name)
+        if (i != null) { return this.checkFields(env,vs,v.fields,env[i].fields) }
+      }
+      false
+    }
+    is Value.Tuple -> {
+      if (t is Ty.Tuple) {
+        if (v.elems.len != t.elems.len) { return false }
+        for (i in 0u64 until v.elems.len) {
+          if (!this.hasType(env,vs,v.elems[i],t.elems[i])) { return false }
+        }
+        return true
+      }
+      false
+    }
+    is Value.Variant -> {
+      if (ty != v.ty) { return false }
+      val d = this.enumDef(env,ty)
+      if (d == null) { return false }
+      val i = d.variant(v.variant)
+      if (i == null) { return false }
+      this.checkFields(env,vs,v.fields,d.variants[i].fields)
+    }
+    is Value.Str -> {
+      if (!(t is Ty.Str)) { return false }
+      for (i in 0u64 until v.bytes.len) { if (v.bytes[i] >= 256u64) { return false } }
+      true
+    }
+  }
+}
+partial fun TypePool.zeroFields(&mut this, env: &Buf<DataDef>, vs: &mut Buf<Value>, fs: &Buf<FieldDef>): Buf<U64> {
+  var xs = Buf<U64>()
+  for (i in 0u64 until fs.len) { xs.push(this.zero(env,vs,fs[i].ty)) }
+  xs
+}
+partial fun TypePool.zero(&mut this, env: &Buf<DataDef>, vs: &mut Buf<Value>, ty: U64): U64 {
+  val t = this.ts[ty].share()
+  val v = when (t) {
+    is Ty.Bool -> Value.Bool(false)
+    is Ty.Uint -> Value.Uint(t.w,0u128)
+    is Ty.Sint -> Value.Sint(t.w,0u128)
+    is Ty.Float -> Value.Float(t.w,0u128)
+    is Ty.Array -> {
+      val e = this.zero(env,vs,t.elem)
+      var xs = Buf<U64>()
+      for (j in 0u64 until t.len) { xs.push(e) }
+      Value.Array(t.elem,xs)
+    }
+    is Ty.Record -> {
+      val i = findRecord(env,t.name)
+      val xs = if (i == null) Buf<U64>() else this.zeroFields(env,vs,env[i].fields)
+      Value.Record(t.name.share(),xs)
+    }
+    is Ty.Slice -> Value.Slice(t.elem,Buf<U64>())
+    is Ty.Tuple -> {
+      var xs = Buf<U64>()
+      for (i in 0u64 until t.elems.len) { xs.push(this.zero(env,vs,t.elems[i])) }
+      Value.Tuple(xs)
+    }
+    is Ty.Adt -> {
+      val d = this.enumDef(env,ty)
+      if (d != null) {
+        if (d.variants.len != 0u64) {
+          val xs = this.zeroFields(env,vs,d.variants[0].fields)
+          return pushValue(vs,Value.Variant(ty,d.variants[0].name.share(),xs))
+        }
+      }
+      Value.Variant(ty,b"",Buf<U64>())
+    }
+    is Ty.Buf -> Value.Buf(t.elem,Buf<U64>())
+    is Ty.Str -> Value.Str(Buf<U64>())
+    is Ty.RawPtr -> Value.Uint(Width.W64,0u128)
+    else -> Value.Unit
+  }
+  pushValue(vs,v)
+}
+partial fun TypePool.asHost(&mut this, vs: &mut Buf<Value>, ty: U64, id: U64): U64 {
+  val t = this.ts[ty].share()
+  val v = vs[id].share()
+  if (t is Ty.Str) {
+    if (v is Value.Buf) {
+      var bs = Buf<U64>()
+      for (i in 0u64 until v.elems.len) {
+        val b = vs[v.elems[i]].share()
+        bs.push(if (b is Value.Uint) b.n.truncU64() else 0u64)
+      }
+      return pushValue(vs,Value.Str(bs))
+    }
+  }
+  if (t is Ty.Adt) {
+    if (v is Value.Variant) {
+      val d = this.enumDef(Buf<DataDef>(),ty)
+      if (d == null) { return id }
+      val k = d.variant(v.variant)
+      if (k == null) { return id }
+      var xs = Buf<U64>()
+      for (i in 0u64 until v.fields.len) {
+        if (i >= d.variants[k].fields.len) { break }
+        xs.push(this.asHost(vs,d.variants[k].fields[i].ty,v.fields[i]))
+      }
+      return pushValue(vs,Value.Variant(v.ty,v.variant.share(),xs))
+    }
+  }
+  if (t is Ty.Tuple) {
+    if (v is Value.Tuple) {
+      var xs = Buf<U64>()
+      for (i in 0u64 until v.elems.len) {
+        if (i >= t.elems.len) { break }
+        xs.push(this.asHost(vs,t.elems[i],v.elems[i]))
+      }
+      return pushValue(vs,Value.Tuple(xs))
+    }
+  }
+  if (t is Ty.Array) {
+    if (v is Value.Array) {
+      var xs = Buf<U64>()
+      for (i in 0u64 until v.elems.len) { xs.push(this.asHost(vs,t.elem,v.elems[i])) }
+      return pushValue(vs,Value.Array(v.elemTy,xs))
+    }
+  }
+  id
+}
+
+fun srcName(n: &Bytes): Bytes {
+  var lo = 0u64
+  var hi = n.len
+  for (i in 0u64 until n.len) {
+    if (n[i] == 60u8) { hi = i; break }
+    if (i >= lo && i+1u64 < n.len && n[i] == 58u8 && n[i+1u64] == 58u8) { lo = i + 2u64 }
+  }
+  corePart(n,lo,hi)
+}
+fun coreHex(out: &mut Buf<U8>, n: U128, digits: U64) {
+  val alphabet = b"0123456789abcdef"
+  for (i in 0u64 until digits) {
+    out.push(alphabet[((n >> ((digits-i-1u64)*4u64).toU128()) & 15u128).truncU64()])
+  }
+}
+fun coreFloatText(w: Width, n: U128): Bytes {
+  val single = w == Width.W32
+  val exp = if (single) 0x7f800000u128 else 0x7ff0000000000000u128
+  val mant = if (single) 0x7fffffu128 else 0xfffffffffffffu128
+  val nan = if (single) 0x7fc00000u128 else 0x7ff8000000000000u128
+  var r = if (single) b"f32:0x" else b"f64:0x"
+  coreHex(r,if ((n & exp) == exp && (n & mant) != 0u128) nan else n,if (single) 8u64 else 16u64)
+  r
+}
+fun coreJsonString(bs: &Buf<U64>): Bytes {
+  var s = Bytes()
+  for (i in 0u64 until bs.len) { s.push(bs[i].truncU8()) }
+  if (!s.isUtf8()) { return b"\"�\"" }
+  var r = b"\""
+  for (i in 0u64 until s.len) {
+    val b = s[i]
+    if (b == 34u8 || b == 92u8) { r.push(92u8); r.push(b) }
+    else if (b == 10u8) { r.append(b"\\n") }
+    else if (b == 13u8) { r.append(b"\\r") }
+    else if (b == 9u8) { r.append(b"\\t") }
+    else if (b == 8u8) { r.append(b"\\b") }
+    else if (b == 12u8) { r.append(b"\\f") }
+    else if (b < 32u8) { r.append(b"\\u00"); coreHex(r,b.toU128(),2u64) }
+    else { r.push(b) }
+  }
+  r.push(34u8)
+  r
+}
+partial fun TypePool.valueList(&this, vs: &Buf<Value>, xs: &Buf<U64>): Bytes {
+  var r = Bytes()
+  for (i in 0u64 until xs.len) {
+    if (i > 0u64) { r.append(b", ") }
+    r.append(this.renderValue(vs,xs[i]))
+  }
+  r
+}
+partial fun TypePool.renderValue(&this, vs: &Buf<Value>, id: U64): Bytes {
+  val v = vs[id].share()
+  when (v) {
+    is Value.Bool -> if (v.b) b"true" else b"false"
+    is Value.Uint -> coreNum(v.n)
+    is Value.Sint -> {
+      val x = v.w.sval(v.n)
+      if (x < 0i128) coreCat(b"-",coreNum(0u128 -% x.truncU128())) else coreNum(x.truncU128())
+    }
+    is Value.Float -> coreFloatText(v.w,v.bits)
+    is Value.Unit -> b"()"
+    is Value.Array -> coreEnclose(b"[",this.valueList(vs,v.elems),b"]")
+    is Value.Slice -> coreEnclose(b"[",this.valueList(vs,v.elems),b"]")
+    is Value.Tuple -> coreEnclose(b"(",this.valueList(vs,v.elems),b")")
+    is Value.Record -> {
+      val n = srcName(v.name)
+      val xs = coreEnclose(b"(",this.valueList(vs,v.fields),b")")
+      if (corePrefix(n,b"Tuple$")) xs else coreCat(n,xs)
+    }
+    is Value.Variant -> {
+      if (coreEq(v.variant,b"map$entries") && v.fields.len > 0u64) {
+        val ks = vs[v.fields[0]].share()
+        if (ks is Value.Buf) {
+          if (v.fields.len == 1u64) { return coreEnclose(b"Set{",this.valueList(vs,ks.elems),b"}") }
+          if (v.fields.len == 2u64) {
+            val vals = vs[v.fields[1]].share()
+            if (vals is Value.Buf) {
+              var r = b"Map{"
+              for (i in 0u64 until ks.elems.len) {
+                if (i >= vals.elems.len) { break }
+                if (i > 0u64) { r.append(b", ") }
+                r.append(this.renderValue(vs,ks.elems[i]))
+                r.append(b": ")
+                r.append(this.renderValue(vs,vals.elems[i]))
+              }
+              r.push(125u8)
+              return r
+            }
+          }
+        }
+      }
+      val t = this.ts[v.ty].share()
+      var pre = v.variant.share()
+      if (t is Ty.Adt) {
+        if (!coreEq(t.name,b"Option") && !coreEq(t.name,b"Result")) {
+          pre = coreEnclose(srcName(t.name),b".",v.variant)
+        }
+      }
+      if (v.fields.len == 0u64) pre else coreCat(pre,coreEnclose(b"(",this.valueList(vs,v.fields),b")"))
+    }
+    is Value.Buf -> {
+      if (this.ts[v.elemTy].width() == Some(Width.W8)) {
+        var r = b"x\""
+        for (i in 0u64 until v.elems.len) {
+          val b = vs[v.elems[i]].share()
+          if (b is Value.Uint) { coreHex(r,b.n,2u64) } else { r.append(b"??") }
+        }
+        r.push(34u8)
+        return r
+      }
+      coreEnclose(b"Buf[",this.valueList(vs,v.elems),b"]")
+    }
+    is Value.Str -> coreJsonString(v.bytes)
+  }
+}

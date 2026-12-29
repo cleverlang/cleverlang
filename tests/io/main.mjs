@@ -632,6 +632,20 @@ const imports = { env: {
     const h = netGet(c);
     return !h || h.listener || h.poller || h.udp || on > 1n ? FAIL : 0n;
   },
+  clever_net_set_keepalive: (o, c, idle, interval, count) => {
+    netOp(o);
+    const h = netGet(c);
+    const ok = idle === 0n || (idle <= 32767n && interval >= 1n && interval <= 32767n && count >= 1n && count <= 127n);
+    return !h || h.listener || h.poller || h.udp || !ok ? FAIL : 0n;
+  },
+  // the path is checked by the rules of `Fs`; the oracle makes and needs no socket file
+  clever_net_connect_unix: (o, f, p, n) => { netOp(o); return relPath(0n, p, n) === null ? 0n : peer(); },
+  clever_net_listen_unix: (o, f, p, n) => {
+    netOp(o);
+    if (!peers || relPath(0n, p, n) === null || ld(f + 8) !== 0n) return 0n;
+    netHs.push({ listener: true, port: 0n });
+    return BigInt(netHs.length);
+  },
   clever_net_peer_addr: (o, c, b, n) => {
     netOp(o);
     const h = netGet(c);

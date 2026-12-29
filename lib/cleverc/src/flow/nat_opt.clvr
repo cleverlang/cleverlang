@@ -1,0 +1,159 @@
+package cleverc
+
+// The Flow passes for the in-process lib/nat back ends. lib/nat has its own inlining, SCCP,
+// simplification, GVN, LICM, unrolling, vectorizer and scheduling-independent selection on
+// SSA, so at -O1 and -O2 Flow does only what needs its own facts: Linear removes checks that
+// it proves redundant, redundant zero fills go, and ghost code is stripped. Borrow facts
+// (read-only, no-alias and extent parameters) come from lowering and travel as NatIR
+// attributes. -O3 runs the whole Flow pipeline (mfCachedOptimize) instead.
+// Functions are independent here: a cached result depends on its own body and sites only.
+partial fun natFlowKey(m: &FModule,f: &FFunc,sites: &Buf<U64>): U64 {
+  var g = f.share()
+  g.name = Bytes()
+  g.exportName = FOptStr(false,Bytes())
+  var b = b"nat-flow-v1"
+  putBlob(b,m.triple)
+  putLimits(b,m.limits)
+  putFunc(b,m,g)
+  putIds(b,g.secretParams)
+  for (k in 0u64 until sites.len) {
+    putNat(b,sites[k])
+    if (sites[k] < m.sites.len) { putSite(b,m.sites[sites[k]]) }
+  }
+  mfBytesHash(b)
+}
+partial fun natLinearWorker(input: &Bytes): Bytes {
+  var r = mfReader(lcopy(input))
+  var b = Bytes()
+  while (r.pos[0] < r.bytes.len) {
+    val j = r.readNat()
+    val f = r.readFunc(512)
+    if (r.failed()) { return Bytes() }
+    val res = mfLinearRunFunc(r.bodies,f,false)
+    if (res.errors.len != 0) { return Bytes() }
+    putNat(b,j+1)
+    mfPack(res.func,r.bodies,b)
+    r.bodies.truncate(0)
+  }
+  b
+}
+suspend fun natLinearWorkers(tasks: &Buf<Bytes>,lo: U64,hi: U64): Bytes {
+  if (hi-lo == 1) { return natLinearWorker(tasks[lo]) }
+  val mid = (lo+hi)/2
+  scope {
+    val a = spawn { natLinearWorkers(tasks,lo,mid) }
+    val b = spawn { natLinearWorkers(tasks,mid,hi) }
+    var result = a.await()
+    result.append(b.await())
+    result
+  }
+}
+suspend fun natFlowOptimize(fs: &mut Fs,m: &mut FModule,dir: &String,jobs: U64,c: &mut Clock,linear: &mut U64,stats: &mut MfStats): Bytes {
+  val n = m.funcs.len
+  val names = mfNames(m)
+  val count = m.bodies.len
+  stats = MfStats(n,0,0,0)
+  var weights = Buf<U64>()
+  var traps = Bytes.zeros(n)
+  var pieces = Buf<MfPiece>()
+  var paths = Buf<String>()
+  var keys = Buf<U64>.zeros(n)
+  for (j in 0u64 until n) {
+    val f = m.funcs[j].share()
+    var s = MfSummary(0,0,Buf<U64>(),Buf<U64>())
+    s.scan(m.bodies,f.body,names)
+    weights.push(s.weight)
+    pieces.push(MfPiece(f.share(),Buf<Buf<FI>>(),Buf<FSite>()))
+    paths.push("")
+    // Linear also uses the bounds of loads and measures, but without a trap
+    // there is nothing for it to remove.
+    if ((s.flags & 1) != 0) {
+      traps[j] = 1
+      if (dir != "") {
+        keys[j] = natFlowKey(m,f,s.sites)
+        paths[j] = "$dir/n-${keys[j]}.bin"
+      }
+    }
+  }
+  val order = cguSortDesc(weights)
+  val width = mfMin64(n,jobs)
+  var loads = Buf<U64>.zeros(width)
+  var tasks = Buf<Bytes>()
+  for (k in 0u64 until width) { tasks.push(Bytes()) }
+  var pending = 0u64
+  for (k in 0u64 until n) {
+    val j = order[k]
+    if (traps[j] != 0) {
+      val hit = if (paths[j] == "") null else mfLoadPiece(fs,paths[j],keys[j])
+      if (hit != null) {
+        pieces[j] = hit
+        traps[j] = 2
+        stats.hits += 1
+      } else {
+        var best = 0u64
+        for (w in 1u64 until width) { if (loads[w] < loads[best]) { best = w } }
+        loads[best] += weights[j]
+        putNat(tasks[best],j)
+        putFunc(tasks[best],m,m.funcs[j])
+        pending += 1
+      }
+    }
+  }
+  tasks.truncate(mfMin64(width,pending))
+  if (pending > 0) {
+    val start = c.now()
+    val result = natLinearWorkers(tasks,0,tasks.len)
+    linear = c.now()-start
+    var r = mfReader(result)
+    for (k in 0u64 until pending) {
+      val id = r.readNat()
+      val f = r.readFunc(512)
+      if (r.failed() || id == 0 || id > n) { return b"Flow.Linear worker failed" }
+      pieces[id-1].func = f
+      pieces[id-1].bodies = r.bodies.share()
+      r.bodies = Buf<Buf<FI>>()
+    }
+  }
+  val suffix = ".tmp${c.now()}"
+  var dest = Buf<Buf<FI>>()
+  for (j in 0u64 until n) {
+    var f = m.funcs[j].share()
+    if (traps[j] == 0) {
+      f.body = mfPruneBody(m.bodies,f.body,Bytes(),true)
+      mfDropZeroFills(m.bodies,f)
+      f.body = mfCopyBody(m.bodies,f.body,dest)
+      m.bodies.truncate(count)
+    } else {
+      var p = pieces[j].share()
+      if (traps[j] == 1) {
+        var g = p.func.share()
+        g.body = mfPruneBody(p.bodies,g.body,Bytes(),true)
+        mfDropZeroFills(p.bodies,g)
+        p = mfPiece(g,p.bodies,Buf<FSite>())
+        if (paths[j] != "" && mfStorePiece(fs,paths[j],keys[j],p,suffix)) { stats.stored += 1 }
+      }
+      // the serial form does not keep these, and a cached body may come from a twin
+      var g = p.func.share()
+      g.name = f.name.share()
+      g.exportName = f.exportName.share()
+      g.secretParams = f.secretParams.share()
+      g.body = mfCopyBody(p.bodies,g.body,dest)
+      f = g
+    }
+    m.funcs[j] = f
+  }
+  m.bodies = dest
+  val prims = mfPrimTable(m)
+  m.primitives = prims
+  Bytes()
+}
+// Only what the entry reaches is compiled, so nothing else needs optimizing.
+partial fun natEntryUnit(m: &FModule): FModule {
+  var out = m.share()
+  if (mfNames(m).find(b"clever_main") != 0) {
+    for (j in 0u64 until out.funcs.len) {
+      if (!feq(out.funcs[j].name,b"clever_main")) { out.funcs[j].exportName = FOptStr(false,Bytes()) }
+    }
+  }
+  mfNativeUnit(out)
+}

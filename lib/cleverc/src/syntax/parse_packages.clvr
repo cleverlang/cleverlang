@@ -1,0 +1,192 @@
+package cleverc
+
+data Import(val pos: Pos, val path: Buf<String>, val names: Buf<Located>?,
+  val pub: Bool, val aliases: Buf<StringPair>)
+partial fun Import.localName(&this, n: &String): String {
+  for (i in 0u64 until this.aliases.len) {
+    if (this.aliases[i].first == n) { return this.aliases[i].second.share() }
+  }
+  n.share()
+}
+data Header(val pkg: Located?, val imports: Buf<Import>)
+enum Modifier { Priv, Internal, Transparent }
+fun Modifier.text(this): String = when (this) {
+  Modifier.Priv -> "private"
+  Modifier.Internal -> "internal"
+  Modifier.Transparent -> "transparent"
+}
+data LocatedModifier(val pos: Pos, val modifier: Modifier)
+data HeaderSplit(val header: Header, val rest: Buf<Token>)
+data Stripped(val toks: Buf<Token>, val mods: Buf<LocatedModifier>)
+data Dotted(val segs: Buf<String>, val next: U64, val selector: Bool)
+
+partial fun headerToken(ts: &Buf<Token>, j: U64): Token {
+  if (j < ts.len) { return ts[j].share() }
+  val p = if (ts.len == 0) Pos() else ts[ts.len-1].pos
+  Token(Tok.Eof,p,p)
+}
+partial fun headerSkip(ts: &Buf<Token>, start: U64): U64 {
+  var j = start
+  while (j < ts.len) {
+    val t = ts[j].tok.share()
+    if (t !is Tok.Newline) { break }
+    j += 1
+  }
+  j
+}
+partial fun dotted(ts: &Buf<Token>, start: U64, what: &String): Result<Dotted,String> {
+  var segs = Buf<String>()
+  var j = start
+  while (true) {
+    val t = headerToken(ts,j)
+    val k = t.tok.share()
+    if (k !is Tok.Ident) { return Err(t.pos.errorAt("expected $what, got ${k.describe()}")) }
+    segs.push(k.name.share())
+    j += 1
+    val dot = headerToken(ts,j)
+    if (dot.tok.share() !is Tok.Dot) { return Ok(Dotted(segs,j,false)) }
+    j += 1
+    val sel = headerToken(ts,j)
+    val n = sel.tok.share()
+    if (n is Tok.Star || n is Tok.Lbrace) { return Ok(Dotted(segs,j,true)) }
+  }
+  Ok(Dotted(segs,j,false))
+}
+partial fun headerEnd(ts: &Buf<Token>, k: U64, what: &String): Result<U64,String> {
+  val t = headerToken(ts,k)
+  val n = t.tok.share()
+  if (n is Tok.Newline || n is Tok.Semi) { return Ok(k+1) }
+  if (n is Tok.Eof) { return Ok(k) }
+  Err(t.pos.errorAt("expected a newline after $what, got ${n.describe()}"))
+}
+partial fun importAlias(ts: &Buf<Token>, j: U64, n: &String, aliases: &mut Buf<StringPair>): Result<U64,String> {
+  val t = headerToken(ts,j)
+  if (!t.tok.id("as")) { return Ok(j) }
+  val next = headerToken(ts,j+1)
+  val k = next.tok.share()
+  if (k !is Tok.Ident) { return Err(t.pos.errorAt("expected a name after `as`")) }
+  for (i in 0u64 until aliases.len) {
+    if (aliases[i].second == k.name) { return Err(next.pos.errorAt("`${k.name}` names two imports of this line")) }
+  }
+  aliases.push(StringPair(n.share(),k.name.share()))
+  Ok(j+2)
+}
+partial fun splitHeader(ts: &Buf<Token>): Result<HeaderSplit,String> {
+  val cut = headerCut(ts)?
+  Ok(HeaderSplit(cut.header.share(),ts.sub(cut.next,ts.len-cut.next).toBuf()))
+}
+// The header and the index of the first token after it.
+data HeaderCut(val header: Header, val next: U64)
+partial fun headerCut(ts: &Buf<Token>): Result<HeaderCut,String> {
+  var k = headerSkip(ts,0)
+  var h = Header(null,Buf<Import>())
+  val first = headerToken(ts,k)
+  if (first.tok.id("package")) {
+    val d = dotted(ts,k+1,"a package name after `package`")?
+    if (d.selector) { return Err(first.pos.errorAt("a package name has no `*` or `{..}`")) }
+    h.pkg = Located(first.pos,strJoin(d.segs,"."))
+    k = headerSkip(ts,headerEnd(ts,d.next,"the package name")?)
+  }
+  while (true) {
+    val start = headerToken(ts,k)
+    val pub = start.tok.id("public")
+    val j = if (pub) k+1 else k
+    val t = headerToken(ts,j)
+    if (!t.tok.id("import")) { break }
+    val p = t.pos
+    val d = dotted(ts,j+1,"a package path after `import`")?
+    var path = d.segs.share()
+    var aliases = Buf<StringPair>()
+    var names: Buf<Located>? = null
+    var ns = Buf<Located>()
+    k = d.next
+    if (d.selector) {
+      val sel = headerToken(ts,k)
+      k += 1
+      if (sel.tok.share() is Tok.Star) {
+        val nx = headerToken(ts,k)
+        if (nx.tok.id("as")) { return Err(nx.pos.errorAt("`import ..* as ..` has no single name to rename; rename names one by one (`import ..{x as y}`)")) }
+      } else {
+        while (true) {
+          k = headerSkip(ts,k)
+          val item = headerToken(ts,k)
+          val a = item.tok.share()
+          if (a is Tok.Rbrace) { break }
+          if (a !is Tok.Ident) { return Err(item.pos.errorAt("expected a name in `import ..{..}`, got ${a.describe()}")) }
+          ns.push(Located(item.pos,a.name.share()))
+          k = importAlias(ts,k+1,a.name,aliases)?
+          k = headerSkip(ts,k)
+          val sep = headerToken(ts,k)
+          val b = sep.tok.share()
+          if (b is Tok.Rbrace) { break }
+          if (b !is Tok.Comma) { return Err(sep.pos.errorAt("expected `,` or `}` in `import ..{..}`")) }
+          k += 1
+        }
+        k += 1
+        if (ns.len == 0) { return Err(p.errorAt("an import list `{..}` names at least one declaration")) }
+        names = ns
+      }
+    } else {
+      if (path.len < 2) {
+        val n = strJoin(path,".")
+        return Err(p.errorAt("`import $n` names a package only; write `import $n.*` or `import $n.{x, y}`"))
+      }
+      val n = path[path.len-1].share()
+      path.truncate(path.len-1)
+      ns.push(Located(p,n.share()))
+      names = ns
+      k = importAlias(ts,k,n,aliases)?
+    }
+    h.imports.push(Import(p,path,names,pub,aliases))
+    k = headerSkip(ts,headerEnd(ts,k,"the import")?)
+  }
+  Ok(HeaderCut(h,k))
+}
+fun modifier(t: &Tok): Modifier? {
+  if (t.id("private")) { return Modifier.Priv }
+  if (t.id("internal")) { return Modifier.Internal }
+  if (t.id("transparent")) { return Modifier.Transparent }
+  null
+}
+partial fun stripModifiers(ts: &Buf<Token>): Result<Stripped,String> = stripModifiersFrom(ts,0)
+partial fun stripModifiersFrom(ts: &Buf<Token>, start: U64): Result<Stripped,String> {
+  var out = Buf<Token>.withCapacity(ts.len)
+  var mods = Buf<LocatedModifier>()
+  var depth = 0i64
+  var lineStart = true
+  var j = start
+  while (j < ts.len) {
+    val t = ts[j].tok.share()
+    val m = if (depth == 0 && lineStart) modifier(t) else null
+    if (m != null && depth == 0 && lineStart) {
+      val p = ts[j].pos
+      var here = Buf<Modifier>()
+      var priv = false
+      var internal = false
+      while (j < ts.len) {
+        val x = modifier(ts[j].tok) ?: break
+        var seen = false
+        for (i in 0u64 until here.len) { if (here[i] == x) { seen = true } }
+        if (!seen) { here.push(x) }
+        priv = priv || x == Modifier.Priv
+        internal = internal || x == Modifier.Internal
+        j += 1
+      }
+      if (priv && internal) { return Err(p.errorAt("`private` and `internal` cannot be combined")) }
+      val next = headerToken(ts,j)
+      val n = next.tok.share()
+      if (n is Tok.Newline || n is Tok.Eof) { return Err(p.errorAt("`${m.text()}` must be followed by a declaration on the same line")) }
+      for (i in 0u64 until here.len) { mods.push(LocatedModifier(next.pos,here[i])) }
+      lineStart = false
+    } else {
+      if (t is Tok.Lbrace || t is Tok.Lparen || t is Tok.Lbracket) { depth += 1 }
+      if (t is Tok.Rbrace || t is Tok.Rparen || t is Tok.Rbracket) { depth -= 1 }
+      lineStart = t is Tok.Newline || t is Tok.Semi
+      out.push(ts[j].share())
+      j += 1
+    }
+  }
+  Ok(Stripped(out,mods))
+}
+partial fun shiftTok(dl: U64, t: &Token): Token =
+  Token(t.tok.share(),Pos(t.pos.line+dl,t.pos.col),Pos(t.stop.line+dl,t.stop.col))

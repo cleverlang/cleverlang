@@ -1,0 +1,108 @@
+package cleverc
+
+// Elab.lean 4810–4880. Constructs Core nodes and checks permissions.
+fun rawBuiltin(n: &Bytes): Bool =
+  coreEq(n,b"unsafe") || coreEq(n,b"alloc") || coreEq(n,b"alloc$raw") || coreEq(n,b"free") ||
+  coreEq(n,b"load") || coreEq(n,b"store") || coreEq(n,b"offset")
+fun SyntaxArena.blockArg(&this,args: &Buf<SyntaxArg>): U64? {
+  if (args.len != 1u64 || namedArgs(args)) { return null }
+  val x = args[0].value
+  if (this.exprs[x].share() is SyntaxExpr.Block) Some(x) else null
+}
+partial fun ElabContext.permissionPlace(&mut this,h: &ResolveHooks,f: &Bytes,id: U64,full: Bool): Result<U64,Bytes> {
+  val b = this.elabPlaceExpr(h,id)?
+  val t = this.a.places[b.pl].typeId()
+  val p = this.sx.exprs[id].position()
+  if (t != this.a.types.intern(Ty.Record(b"Perm"))) {
+    return Err(p.errorAt(coreCat(coreEnclose(b"`",f,b"` needs a permission token (`Perm`) for the memory it touches, found "),this.a.types.render(t))))
+  }
+  if (full && !b.writable()) {
+    val n = displayName(this.a.root(b.pl))
+    return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",f,b"` needs the full permission (`&mut Perm`): `"),n,b"` is "),describeKind(b.kind))))
+  }
+  Ok(b.pl)
+}
+partial fun ElabContext.rawElement(&mut this,h: &ResolveHooks,p: Pos,f: &Bytes,tas: Buf<U64>?): Result<U64,Bytes> {
+  val err = coreEnclose(coreEnclose(b"`",f,b"` takes the type it reads or writes: `"),f,b"<U64>(..)`")
+  if (tas == null) { return Err(p.errorAt(err)) }
+  if (tas.len != 1u64) { return Err(p.errorAt(err)) }
+  val t = this.resolveTy(h,tas[0])?
+  val ty = this.a.types.ts[t].share()
+  if (ty is Ty.RawPtr) { return Ok(t) }
+  if (ty.isInt()) {
+    if (ty is Ty.Sint) { if (ty.w.bits() <= 64u64) { return Ok(t) } }
+    if (ty is Ty.Uint) { if (ty.w.bits() <= 64u64) { return Ok(t) } }
+    return Err(p.errorAt(coreEnclose(coreEnclose(b"`",f,b"<"),this.a.types.render(t),b">`: at most 64 bits")))
+  }
+  Err(p.errorAt(coreEnclose(coreEnclose(b"`",f,b"<"),this.a.types.render(t),b">`: unsafe memory holds integers of at most 64 bits and RawPtr")))
+}
+partial fun ElabContext.elabUnsafeBuiltin(&mut this,h: &ResolveHooks,p: Pos,f: &Bytes,tas: Buf<U64>?,args: &Buf<SyntaxArg>,exp: U64?): Result<U64?,Bytes> {
+  if (!rawBuiltin(f) || this.s.findDecl(f) != null) { return Ok(null) }
+  if (coreEq(f,b"unsafe")) {
+    val err = this.s.f.forbidUnsafeCtx(p,b"`unsafe { .. }`")
+    if (err != null) { return Err(err) }
+    val b = this.sx.blockArg(args)
+    if (b == null) { return Err(p.errorAt(b"`unsafe` takes a block: `unsafe { .. }`")) }
+    val saved = this.s.f.inUnsafe
+    this.s.f.inUnsafe = true
+    val x = this.elabExpr(h,b,exp)?
+    this.s.f.inUnsafe = saved
+    return Ok(Some(x))
+  }
+  val err = this.s.f.forbidUnsafeCtx(p,coreEnclose(b"`",f,b"`"))
+  if (err != null) { return Err(err) }
+  if (!this.s.f.inUnsafe) {
+    return Err(p.errorAt(coreEnclose(b"`",f,b"` is an operation of unsafe code: use it in `unsafe { .. }` or an `unsafe fun` (SPEC-v3 §11.4)")))
+  }
+  if (namedArgs(args)) { return Err(p.errorAt(coreEnclose(b"`",f,b"` takes positional arguments"))) }
+  if (coreEq(f,b"alloc") && args.len == 1u64) {
+    var xs = Buf<SyntaxArg>()
+    xs.push(SyntaxArg(p,null,args[0].value,false))
+    val raw = this.sx.addExpr(SyntaxExpr.Call(p,b"alloc$raw",xs))
+    val token = this.sx.addExpr(SyntaxExpr.Call(p,b"Perm",Buf<SyntaxArg>()))
+    val pair = this.sx.addExpr(SyntaxExpr.Tuple(p,corePair(raw,token)))
+    val old = this.s.f.tupleOk
+    this.s.f.tupleOk = true
+    val x = this.elabExpr(h,pair,exp)?
+    this.s.f.tupleOk = old
+    return Ok(Some(x))
+  }
+  val ptrTy = this.a.types.intern(Ty.RawPtr)
+  val u = this.a.types.intern(tyU64())
+  val unit = this.a.types.intern(Ty.Unit)
+  if (coreEq(f,b"alloc$raw") && args.len == 1u64) {
+    val n = this.elabExpr(h,args[0].value,Some(u))?
+    return Ok(Some(this.a.addExpr(Expr.SliceOp(ptrTy,p,SliceOp.RawAlloc,Buf<U64>(),coreOne(n),false))))
+  }
+  if (coreEq(f,b"free") && args.len == 2u64) {
+    val ok = this.expect(p,exp,unit)?
+    val ptr = this.elabExpr(h,args[0].value,Some(ptrTy))?
+    val token = this.a.types.intern(Ty.Record(b"Perm"))
+    val tok = this.elabExpr(h,args[1].value,Some(token))?
+    val tmp = this.s.f.freshTemp()
+    val t = this.a.exprs[tok].typeId()
+    val s = this.a.addStmt(Stmt.Let(p,tmp,t,false,tok))
+    val e = this.a.addExpr(Expr.SliceOp(unit,p,SliceOp.RawFree,Buf<U64>(),coreOne(ptr),false))
+    return Ok(Some(this.a.addExpr(Expr.Block(unit,coreOne(s),e))))
+  }
+  val store = coreEq(f,b"store")
+  if ((store && args.len == 4u64) || (coreEq(f,b"load") && args.len == 3u64)) {
+    val t = this.rawElement(h,p,f,tas)?
+    val ret = if (store) unit else t
+    val ok = this.expect(p,exp,ret)?
+    val ptr = this.elabExpr(h,args[0].value,Some(ptrTy))?
+    val off = this.elabExpr(h,args[1].value,Some(u))?
+    var xs = corePair(ptr,off)
+    if (store) { xs.push(this.elabExpr(h,args[2].value,Some(t))?) }
+    val pl = this.permissionPlace(h,f,args[args.len-1u64].value,store)?
+    val op = if (store) SliceOp.RawStore else SliceOp.RawLoad
+    return Ok(Some(this.a.addExpr(Expr.SliceOp(ret,p,op,coreOne(pl),xs,false))))
+  }
+  if (coreEq(f,b"offset") && args.len == 2u64) {
+    val ok = this.expect(p,exp,ptrTy)?
+    val ptr = this.elabExpr(h,args[0].value,Some(ptrTy))?
+    val k = this.elabExpr(h,args[1].value,Some(u))?
+    return Ok(Some(this.a.addExpr(Expr.SliceOp(ptrTy,p,SliceOp.RawOffset,Buf<U64>(),corePair(ptr,k),false))))
+  }
+  Err(p.errorAt(coreEnclose(b"`",f,b"`: wrong number of arguments (SPEC-v3 §11.4)")))
+}

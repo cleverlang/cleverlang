@@ -1,0 +1,72 @@
+package cleverc
+
+
+data MfUnswitch(val next: U64,val locals: Buf<FLocal>)
+partial fun MfUnswitch.fresh(&mut this): U64 {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,b"sw",mfBv(1),false,0))
+  d
+}
+partial fun MfUnswitch.anyEq(&mut this,c: FOp,w: U64,keys: &Buf<U128>,out: &mut Buf<FI>): FOp {
+  if (keys.len == 0) { return mfBool(false) }
+  val base = this.next
+  for (k in 0u64 until keys.len) { out.push(FI.Bin(this.fresh(),13,w,c,FOp(w,keys[k]))) }
+  var n = keys.len-1
+  var test = lloc(base+n)
+  while (n > 0) {
+    n = n-1
+    val d = this.fresh()
+    out.push(FI.Bin(d,7,1,lloc(base+n),test))
+    test = lloc(d)
+  }
+  test
+}
+partial fun MfUnswitch.chain(&mut this,bs: &mut Buf<Buf<FI>>,c: FOp,w: U64,arms: &Buf<FArm>,k: U64,d: U64): U64 {
+  if (k == arms.len) { return d }
+  if (arms[k].keys.len == 0) { return this.chain(bs,c,w,arms,k+1,d) }
+  var xs = Buf<FI>()
+  val test = this.anyEq(c,w,arms[k].keys,xs)
+  val rest = this.chain(bs,c,w,arms,k+1,d)
+  xs.push(FI.Ite(test,arms[k].body,rest))
+  mfBody(bs,xs)
+}
+partial fun MfUnswitch.go(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,keep: &Buf<U64>): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>()
+  for (j in 0u64 until xs.len) {
+    var ids = mfChildren(xs[j])
+    for (k in 0u64 until ids.len) { ids[k] = this.go(bs,ids[k],keep) }
+    val i = mfRebuild(xs[j],ids)
+    if (i is FI.Switch) {
+      if (mfHas(keep,i.w)) { out.push(i.share()) }
+      else {
+        val b = this.chain(bs,i.cond,i.w,i.arms,0,i.fallback)
+        out.append(bs[b])
+      }
+    } else { out.push(i.share()) }
+  }
+  mfBody(bs,out)
+}
+partial fun mfHasSwitch(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  val ps = mfAll(bs,id)
+  for (j in 0u64 until ps.len) {
+    val i = bs[ps[j].id][ps[j].index].share()
+    if (i is FI.Switch) { return true }
+  }
+  false
+}
+partial fun mfUnswitchFunc(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,keep: &Buf<U64>) {
+  if (!mfHasSwitch(bs,f.body)) { return }
+  var s = MfUnswitch(mfNext(f),f.locals.share())
+  f.body = s.go(bs,f.body,keep)
+  f.locals = s.locals.share()
+}
+partial fun mfUnswitchModule(m: &mut FModule,keep: &Buf<U64>) {
+  for (j in 0u64 until m.funcs.len) {
+    var f = m.funcs[j].share()
+    mfUnswitchFunc(m.bodies,f,keep)
+    m.funcs[j] = f
+  }
+  mfCompact(m)
+}

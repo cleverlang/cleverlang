@@ -1,0 +1,178 @@
+package cleverc
+
+// Decimal digits, least significant first, then reversed. Nearly every number
+// printed fits 64 bits, where division by ten is a multiplication.
+fun lnum(x: U64): Bytes {
+  var n = x
+  var s = Buf<U8>.withCapacity(20u64)
+  // U64 has at most 20 decimal digits.
+  for (digit in 0u64 until 19u64) {
+    if (n < 10u64) { break }
+    s.push(48u8 + (n % 10u64).truncU8())
+    n = n / 10u64
+  }
+  s.push(48u8 + n.truncU8())
+  lreverse(s)
+  s
+}
+fun lreverse(s: &mut Bytes) {
+  for (j in 0u64 until s.len / 2u64) {
+    val k = s.len - j - 1u64
+    val d = s[j]
+    s[j] = s[k]
+    s[k] = d
+  }
+}
+fun lwide(x: U128): Bytes {
+  if (x <= 18446744073709551615u128) { return lnum(x.truncU64()) }
+  var n = x
+  var s = Buf<U8>.withCapacity(40u64)
+  // U128 has at most 39 decimal digits.
+  for (digit in 0u64 until 38u64) {
+    if (n < 10u128) { break }
+    s.push(48u8 + (n % 10u128).truncU8())
+    n = n / 10u128
+  }
+  s.push(48u8 + n.truncU8())
+  lreverse(s)
+  s
+}
+fun lint(w: U64): Bytes = ll2(b"i", lnum(w))
+fun lvec(w: U64, n: U64): Bytes = ll5(b"<", lnum(n), b" x i", lnum(w), b">")
+fun lty(t: FTy): Bytes =
+  if (t.w == 0u64) b"ptr" else if (t.lanes == 0u64) lint(t.w) else lvec(t.w,t.lanes)
+
+fun lcomma(b: &mut Buf<U8>) { if (b.len > 0u64) { b.append(b", ") } }
+
+fun lresult(ts: &Buf<FTy>): Bytes {
+  if (ts.len == 0u64) { return b"void" }
+  if (ts.len == 1u64) { return lty(ts[0]) }
+  var r = Bytes()
+  for (j in 0u64 until ts.len) { lcomma(r); r.append(lty(ts[j])) }
+  ll3(b"{ ", r, b" }")
+}
+
+fun lproto(im: &FImport): Bytes = lprototype(im,im.fixed)
+partial fun ldarwinFixed(name: &Bytes,n: U64): U64 = if (feq(name,b"openat") || feq(name,b"fcntl")) n else 0u64
+fun lprototype(im: &FImport,fixed: U64): Bytes {
+  var r = Bytes()
+  for (j in 0u64 until im.params.len) {
+    if (fixed > 0u64 && j + 1u64 >= fixed) { break }
+    lcomma(r)
+    r.append(lty(im.params[j]))
+  }
+  if (fixed > 0u64) { lcomma(r); r.append(b"...") }
+  ll3(b"(", r, b")")
+}
+
+fun lsym(s: &Bytes): Bytes {
+  if (feq(s,b"sysio_boot")) { return b"@clever_entry" }
+  if (feq(s,b"sysio_memcpy") || feq(s,b"sysio_memmove") || feq(s,b"sysio_memset") ||
+      feq(s,b"sysio_memcmp") || feq(s,b"sysio_strlen") || feq(s,b"sysio_bzero")) {
+    var r = lcopy(b"@")
+    for (j in 6u64 until s.len) { r.push(s[j]) }
+    return r
+  }
+  ll2(b"@", s)
+}
+
+partial fun lvalid(s: &Bytes): Bool {
+  for (j in 0u64 until s.len) {
+    val c = s[j]
+    if (!(c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 ||
+      j > 0u64 && c >= 48u8 && c <= 57u8 || c == 95u8 || c == 46u8 || c == 36u8 || c == 45u8)) { return false }
+  }
+  s.len != 0u64
+}
+
+// Module printer. Registers are next temporary, next scope, closed, error.
+data LL(val out: Bytes, val decls: FlowIndex, val reg: Buf<U64>, val arm: Bool,
+  val darwin: Bool, val bare: Bool, val single: Bool, val globals: Buf<LGlobal>, val crypto: Bool)
+
+partial fun LL.fail(&mut this) { this.reg[3] = 1u64 }
+partial fun LL.line(&mut this, s: &Bytes) { this.out.append(s); this.out.push(10u8) }
+partial fun LL.emit(&mut this, s: &Bytes) { this.out.append(b"  "); this.line(s) }
+partial fun LL.fresh(&mut this, tag: &Bytes): Bytes {
+  val n = this.reg[0]
+  this.reg[0] = n + 1u64
+  ll2(tag, lnum(n))
+}
+partial fun LL.bind(&mut this, s: &Bytes): Bytes {
+  val x = this.fresh(b"%t")
+  this.out.append(b"  ")
+  this.out.append(x)
+  this.out.append(b" = ")
+  this.line(s)
+  x
+}
+partial fun LL.endBlock(&mut this, s: &Bytes) { this.emit(s); this.reg[2] = 1u64 }
+partial fun LL.jump(&mut this, label: &Bytes) {
+  if (this.reg[2] == 0u64) { this.endBlock(ll2(b"br label %", label)) }
+}
+partial fun LL.label(&mut this, label: &Bytes) {
+  this.jump(label)
+  this.line(ll2(label, b":"))
+  this.reg[2] = 0u64
+}
+partial fun LL.declare(&mut this, s: &Bytes) { this.decls.add(s) }
+partial fun LL.trap(&mut this) {
+  val cc = if (this.arm) b"fastcc " else b"coldcc "
+  this.declare(b"declare void @llvm.trap()")
+  this.declare(ll3(b"define internal ", cc, b"void @clv.trap() cold noinline noreturn nounwind {\n  call void @llvm.trap()\n  unreachable\n}"))
+  this.emit(ll3(b"call ", cc, b"void @clv.trap()"))
+  this.endBlock(b"unreachable")
+}
+partial fun LL.cast(&mut this, op: &Bytes, src: &Bytes, dst: &Bytes, x: &Bytes): Bytes =
+  if (feq(src,dst)) lcopy(x) else this.bind(ll7(op, b" ", src, b" ", x, b" to ", dst))
+partial fun LL.resize(&mut this, a: U64, b: U64, x: &Bytes): Bytes =
+  this.cast(if (a > b) b"trunc" else b"zext",lint(a),lint(b),x)
+
+partial fun LL.intrinsic(&mut this, name: &Bytes, ret: &Bytes, types: &Bytes, args: &Bytes, md: &Bytes): Bytes {
+  this.declare(ll7(b"declare ", ret, b" @llvm.", name, b"(", types, b")"))
+  val call = ll8(b"call ", ret, b" @llvm.", name, b"(", args, b")", md)
+  if (feq(ret,b"void")) { this.emit(call); return Bytes() }
+  this.bind(call)
+}
+partial fun LL.unary(&mut this, name: &Bytes, ret: &Bytes, t: &Bytes, a: &Bytes): Bytes =
+  this.intrinsic(name,ret,t,ll3(t, b" ", a),b"")
+partial fun LL.pair(&mut this, name: &Bytes, ret: &Bytes, t: &Bytes, a: &Bytes, b: &Bytes): Bytes =
+  this.intrinsic(name,ret,ll3(t, b", ", t),ll7(t, b" ", a, b", ", t, b" ", b),b"")
+partial fun LL.trio(&mut this, name: &Bytes, t: &Bytes, a: &Bytes, b: &Bytes, c: &Bytes): Bytes =
+  this.intrinsic(name,t,ll5(t, b", ", t, b", ", t),ll11(t, b" ", a, b", ", t, b" ", b, b", ", t, b" ", c),b"")
+partial fun LL.fill(&mut this, p: &Bytes, b: &Bytes, n: &Bytes, wipe: Bool) {
+  val flag = if (wipe) b"true" else b"false"
+  this.intrinsic(b"memset.p0.i64",b"void",b"ptr, i8, i64, i1",ll8(b"ptr ", p, b", i8 ", b, b", i64 ", n, b", i1 ", flag),b"")
+}
+partial fun LL.memcopy(&mut this, op: &Bytes, p: &Bytes, q: &Bytes, n: &Bytes) {
+  this.intrinsic(ll2(op, b".p0.p0.i64"),b"void",b"ptr, ptr, i64, i1",ll7(b"ptr ", p, b", ptr ", q, b", i64 ", n, b", i1 false"),b"")
+}
+
+data LBuffer(val p: Bytes, val size: U64)
+data LLabel(val name: Bytes, val target: Bytes)
+data LFunc(val types: Buf<FTy>, val mutable: Bytes, val hints: Bytes, val bounds: Buf<U128>,
+  val values: Buf<Bytes>, val align: Buf<U64>, val metadata: Buf<Bytes>,
+  val multiples: Buf<U128>, val labels: Buf<LLabel>, val secret: Bool, val buffers: Buf<LBuffer>,
+  val flags: Buf<Bytes>, val index: U64)
+
+partial fun LFunc.operandTy(&this, a: FOp): FTy =
+  if (a.w == 0u64) this.types[a.v.truncU64()] else FTy(a.w,0u64)
+partial fun LL.value(&mut this, c: &LFunc, a: FOp): Bytes {
+  if (a.w != 0u64) { return lwide(a.v) }
+  val d = a.v.truncU64()
+  if (c.mutable[d] != 0u8) { return this.bind(ll4(b"load ", lty(c.types[d]), b", ptr %slot", lnum(d))) }
+  if (c.values[d].len == 0u64) { this.fail() }
+  c.values[d].share()
+}
+partial fun LL.typed(&mut this, c: &LFunc, a: FOp): Bytes =
+  ll3(lty(c.operandTy(a)), b" ", this.value(c,a))
+partial fun LL.assign(&mut this, c: &mut LFunc, d: U64, v: Bytes) {
+  if (c.mutable[d] != 0u8) { this.emit(ll6(b"store ", lty(c.types[d]), b" ", v, b", ptr %slot", lnum(d))) }
+  else { c.values[d] = v }
+}
+partial fun LL.wipe(&mut this, c: &LFunc) {
+  var j = c.buffers.len
+  while (j > 0u64) {
+    j = j - 1u64
+    this.fill(c.buffers[j].p,b"0",lnum(c.buffers[j].size),true)
+  }
+}

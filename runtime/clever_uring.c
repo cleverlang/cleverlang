@@ -743,9 +743,9 @@ static bool clv_ring_accept(uint64_t l, uint64_t *out) {
   if (r->dead) (void)clv_usock_release(r, s, (uint32_t)(l - 1));
   clv_ring_unlock(r, true);
   if (ask) return false;
-  /* the listener gave it TCP_NODELAY, accept_flags the rest */
+  /* accept_flags made it non-blocking */
   if (fd < 0) *out = CLV_AGAIN;
-  else if (clv_net_track_fd(fd, 1u | CLV_FD_NONBLOCK | CLV_FD_NODELAY)) *out = (uint64_t)fd + 1;
+  else if (clv_net_track_fd(fd, clv_net_accepted(l) | CLV_FD_NONBLOCK)) *out = (uint64_t)fd + 1;
   else { close(fd); *out = 0; }
   return true;
 }

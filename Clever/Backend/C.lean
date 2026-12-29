@@ -3086,6 +3086,7 @@ def emitCWith (dialect : Dialect) (m : Flow.Module) (count : Bool := false)
        (if hwPlan.isEmpty then [] else Prim.Hw.rtPrelude) ++
        (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
        (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
+       (if hws.any (·.usesSme) then Prim.Hw.smeInclude else []) ++
        (if hws.any (fun h => h.x86.any (!·.usesImmintrin)) then Prim.Hw.wmmInclude else []) ++
        (if hws.any (fun h => h.x86.any (·.usesImmintrin)) then VecPrim.immintrinInclude else []) ++
        (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++
@@ -3453,6 +3454,7 @@ def emitCSplitWith (dialect : Dialect) (m : Flow.Module) (host : HostOpts := {})
       (if hws.isEmpty then [] else
         (if hws.any (·.usesNeon) then VecPrim.neonInclude else []) ++
         (if hws.any (·.usesAcle) then Prim.Hw.acleInclude else []) ++
+        (if hws.any (·.usesSme) then Prim.Hw.smeInclude else []) ++
         (if hws.any (fun h => h.x86.any (!·.usesImmintrin)) then Prim.Hw.wmmInclude else []) ++
         (if hws.any (fun h => h.x86.any (·.usesImmintrin)) then VecPrim.immintrinInclude else []) ++
         (if hws.any (·.usesSse42) then Prim.Hw.nmmInclude else []) ++

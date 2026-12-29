@@ -1,0 +1,375 @@
+package cleverc
+
+// Caps.lean. The surface projection preserves all unmodified payloads by id.
+data McDecl(val source: U64, val kind: String, val pos: MpPos, val name: String, val model: MdName?,
+  val fields: Buf<U64>, val members: Buf<MdName>, val memberIds: Buf<U64>)
+data McWorld(val prog: MpProgram, val worldCaps: Buf<String>, val worldModels: Buf<MpPair>)
+data McSub(val types: Buf<MpPair>, val calls: Buf<MpPair>, val drop: Buf<MpPair>, val callIx: MpNameMap)
+partial fun mpCapsDesugar(ds: &Buf<McDecl>): Result<Buf<McDecl>, String> {
+  var out = Buf<McDecl>()
+  for (i in 0u64 until ds.len) {
+    val d = ds[i].share()
+    val model = d.model.share()
+    if (model != null) {
+      val m = model.name.share()
+      var found = false
+      for (j in 0u64 until ds.len) {
+        if (ds[j].kind == "data" && ds[j].name == m) {
+          val nested = ds[j].model.share()
+          if (nested != null) { return Err(mpError(
+            model.pos,
+            "cap class ${d.name}: its model `${m}` is a capability; a model is plain data"
+          )) }
+          out.push(McDecl(
+            d.source,
+            "data",
+            d.pos,
+            d.name.share(),
+            Some(model.share()),
+            ds[j].fields.share(),
+            Buf<MdName>(),
+            Buf<U64>()
+          ))
+          found = true
+          break
+        }
+      }
+      if (!found) { return Err(mpError(
+        model.pos,
+        "cap class ${d.name}: its model `${m}` is not a `data` type of this program"
+      )) }
+      for (j in 0u64 until d.members.len) {
+        val q = d.members[j].share()
+        out.push(McDecl(
+          d.memberIds[j],
+          "func",
+          q.pos,
+          "${d.name}\$${q.name}",
+          null,
+          Buf<U64>(),
+          Buf<MdName>(),
+          Buf<U64>()
+        ))
+      }
+    } else { out.push(d) }
+  }
+  Ok(out)
+}
+partial fun mpFindPair(m: &Buf<MpPair>, n: &String): U64 {
+  for (i in 0u64 until m.len) { if (m[i].name == n) { return i + 1 } }
+  0
+}
+partial fun mpReplaceName(m: &Buf<MpPair>, n: &String): String {
+  val j = mpFindPair(m, n)
+  if (j == 0) n.share() else m[j - 1].value.share()
+}
+partial fun mpIdByte(x: U8): Bool =
+  (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || (x >= 48 && x <= 57) || x == 95
+partial fun mcInstName(m: &Buf<MpPair>, n: &String): String {
+  if (m.len == 0) { return n.share() }
+  val b = n.utf8
+  var generic = false
+  for (i in 0u64 until b.len) { if (b[i] == 60) { generic = true } }
+  if (!generic) { return mpReplaceName(m, n) }
+  var out = Bytes()
+  var start = 0u64
+  for (i in 0u64 until b.len) {
+    val x = b[i]
+    if (!mpIdByte(x) && x != 36 && x != 58 && x != 47 && (x < 128 || x >= 192)) {
+      val word = mpReplaceName(m, mpPart(b, start, i))
+      out.append(word.utf8)
+      out.push(x)
+      start = i + 1
+      while (start < b.len && b[start] >= 128 && b[start] < 192) {
+        out.push(b[start])
+        start = start + 1
+      }
+    }
+  }
+  val last = mpReplaceName(m, mpPart(b, start, b.len))
+  out.append(last.utf8)
+  String.fromUtf8(out)!!
+}
+partial fun mcTy(ir: &mut MpIR, m: &Buf<MpPair>, t: U64, simple: Bool): U64 {
+  if (t == 0 || m.len == 0) { return t }
+  val u = ir.ty(t)
+  if (u.kind == "record") {
+    val n = if (simple) mpReplaceName(m, u.name) else mcInstName(m, u.name)
+    if (n == u.name) { return t }
+    return ir.basic("record", n)
+  }
+  if (u.args.len == 0) { return t }
+  var args = Buf<U64>()
+  for (i in 0u64 until u.args.len) { args.push(mcTy(ir, m, u.args[i], simple)) }
+  if (mpSameIds(u.args, args)) { return t }
+  ir.putTy(MpTy(u.kind.share(), u.name.share(), u.w, u.n, u.fast, args))
+}
+partial fun mcCapIn(ir: &MpIR, caps: &Buf<MpPair>, t: U64): String {
+  val u = ir.ty(t)
+  if ((u.kind == "record" || u.kind == "adt") && mpFindPair(
+    caps,
+    u.name
+  ) != 0) { return u.name.share() }
+  for (i in 0u64 until u.args.len) {
+    val n = mcCapIn(ir, caps, u.args[i])
+    if (n != "") { return n }
+  }
+  ""
+}
+partial fun mcHolders(p: &MpProgram, caps: &Buf<MpPair>): Buf<MpPair> {
+  var out = caps.share()
+  var changed = true
+  while (changed) {
+    changed = false
+    val known = out.share()
+    for (i in 0u64 until p.datas.len) {
+      val d = p.datas[i].share()
+      if (mpFindPair(out, d.name) == 0) {
+        var ts = Buf<U64>()
+        mmFieldTys(d, ts)
+        for (j in 0u64 until ts.len) {
+          if (mcCapIn(p.ir, known, ts[j]) != "") {
+            out.push(MpPair(d.name.share(), ""))
+            changed = true
+            break
+          }
+        }
+      }
+    }
+  }
+  out
+}
+partial fun mpReceivesWorld(w: &McWorld, entry: &MpFunc, name: &String): Bool {
+  if (!mpHas(w.worldCaps, name)) { return false }
+  val j = mpFindPair(w.prog.caps, name)
+  if (j == 0) { return false }
+  var caps = Buf<MpPair>()
+  caps.push(MpPair(w.prog.caps[j - 1].value.share(), name.share()))
+  val all = mcHolders(w.prog, caps)
+  for (i in 0u64 until entry.params.len) { if (mcCapIn(
+    w.prog.ir,
+    all,
+    entry.params[i].ty
+  ) != "") { return true } }
+  false
+}
+partial fun mcFields(ir: &mut MpIR, m: &Buf<MpPair>, fs: &Buf<MpField>): Buf<MpField> {
+  var out = Buf<MpField>()
+  for (i in 0u64 until fs.len) {
+    val f = fs[i].share()
+    out.push(MpField(
+      f.name.share(),
+      mcTy(ir, m, f.ty, false),
+      f.labels,
+      f.boxed,
+      f.priv,
+      f.privLines
+    ))
+  }
+  out
+}
+partial fun mcDatas(ir: &mut MpIR, m: &Buf<MpPair>, ds: &Buf<MpData>): Buf<MpData> {
+  var out = Buf<MpData>()
+  for (i in 0u64 until ds.len) {
+    val d = ds[i].share()
+    val name = mcInstName(m, d.name)
+    if (mpFindPair(m, d.name) == 0 && mpDataIdx(out, name) == 0) {
+      val fs = mcFields(ir, m, d.fields)
+      var vs = Buf<MpVariant>()
+      for (j in 0u64 until d.variants.len) {
+        val v = d.variants[j].share()
+        vs.push(MpVariant(v.name.share(), mcFields(ir, m, v.fields), v.discr))
+      }
+      val old = d.instOf.share()
+      var inst: MpInst? = null
+      if (old != null) {
+        var args = Buf<U64>()
+        for (j in 0u64 until old.args.len) { args.push(mcTy(ir, m, old.args[j], false)) }
+        inst = Some(MpInst(name.share(), old.generic.share(), args))
+      }
+      out.push(MpData(name, fs, d.isEnum, vs, d.repr, d.tparams.share(), inst, d.align))
+    }
+  }
+  out
+}
+partial fun mcExpr(ir: &mut MpIR, m: &McSub, id: U64): U64 {
+  if (id == 0 || (m.types.len == 0 && m.calls.len == 0 && m.drop.len == 0)) { return id }
+  val x = ir.node(id)
+  val f = x.form.share()
+  var form = f.share()
+  var changed = false
+  var ks = Buf<U64>()
+  for (i in 0u64 until x.kids.len) {
+    val k = x.kids[i]
+    var keep = true
+    if (f is MpForm.Call && m.drop.len != 0) {
+      val a = ir.nodes[k - 1].kids[0]
+      keep = mcCapIn(ir, m.drop, ir.nodes[a - 1].ty) == ""
+    }
+    if (keep) { ks.push(mcExpr(ir, m, k)) }
+  }
+  when (f) {
+    is MpForm.Call -> {
+      val j = m.callIx.find(f.callee)
+      if (j != 0) { changed = true; form = MpForm.Call(m.calls[j - 1].value.share()) }
+    }
+    is MpForm.Field -> {
+      val n = mcInstName(m.types, f.record)
+      if (n != f.record) { changed = true; form = MpForm.Field(n, f.name.share(), f.index) }
+    }
+    is MpForm.PField -> {
+      val n = mcInstName(m.types, f.record)
+      if (n != f.record) { changed = true; form = MpForm.PField(n, f.name.share(), f.index) }
+    }
+    is MpForm.Record -> {
+      val n = mcInstName(m.types, f.name)
+      if (n != f.name) { changed = true; form = MpForm.Record(n) }
+    }
+    is MpForm.LetTuple -> {
+      var ns = Buf<MpBinding>()
+      for (i in 0u64 until f.names.len) {
+        val u = mcTy(ir, m.types, f.names[i].ty, false)
+        if (u != f.names[i].ty) { changed = true }
+        ns.push(MpBinding(f.names[i].name.share(), u))
+      }
+      form = MpForm.LetTuple(ns)
+    }
+    else -> {}
+  }
+  val t = mcTy(ir, m.types, x.ty, false)
+  if (!changed && t == x.ty && mpSameIds(x.kids, ks)) { return id }
+  ir.add(t, x.pos, form, ks)
+}
+partial fun mcParams(ir: &mut MpIR, m: &McSub, ps: &Buf<MpParam>): Buf<MpParam> {
+  var out = Buf<MpParam>()
+  for (i in 0u64 until ps.len) {
+    val q = ps[i].share()
+    if (mcCapIn(ir, m.drop, q.ty) == "") { out.push(MpParam(
+      q.pos,
+      q.name.share(),
+      mcTy(ir, m.types, q.ty, false),
+      q.mode.share(),
+      q.labels
+    )) }
+  }
+  out
+}
+partial fun mcMentions(ir: &MpIR, caps: &Buf<MpPair>, f: &MpFunc, id: U64): Bool {
+  var names = Buf<String>()
+  for (i in 0u64 until f.params.len) {
+    if (mcCapIn(ir, caps, f.params[i].ty) != "") { names.push(f.params[i].name.share()) }
+  }
+  if (names.len == 0) { return false }
+  var ids = Buf<U64>()
+  mpWalk(ir, id, ids)
+  for (i in 0u64 until ids.len) {
+    val x = ir.node(ids[i])
+    val a = x.form.share()
+    if (a is MpForm.Var) { if (mpHas(names, a.name)) { return true } }
+    if (a is MpForm.OfPlace) { if (mpHas(names, mpRoot(ir, x.kids[0]))) { return true } }
+    if (a is MpForm.Call) {
+      for (j in 0u64 until x.kids.len) {
+        val b = ir.node(x.kids[j])
+        if ((b.form is MpForm.RefArg || b.form is MpForm.RefMutArg) && mpHas(
+          names,
+          mpRoot(ir, b.kids[0])
+        )) { return true }
+      }
+    }
+  }
+  false
+}
+partial fun mcFunc(ir: &mut MpIR, m: &McSub, f: &MpFunc, member: Bool, entry: Bool): MpFunc {
+  val ps = mcParams(ir, m, f.params)
+  val ret = mcTy(ir, m.types, f.ret, false)
+  val body = mcExpr(ir, m, f.body)
+  var pres = Buf<MpRequires>()
+  var posts = Buf<MpEnsures>()
+  var invs = Buf<MpLoopInv>()
+  for (i in 0u64 until f.pres.len) {
+    val r = f.pres[i].share()
+    pres.push(MpRequires(r.pos, mcExpr(ir, m, r.clause), r.text.share(), r.boundary))
+  }
+  for (i in 0u64 until f.posts.len) {
+    val r = f.posts[i].share()
+    if (m.drop.len == 0 || !mcMentions(ir, m.drop, f, r.claim)) {
+      posts.push(MpEnsures(
+        r.pos,
+        mcExpr(ir, m, r.claim),
+        r.text.share(),
+        r.proof.share(),
+        r.proofPos
+      ))
+    }
+  }
+  for (i in 0u64 until f.loopInvs.len) {
+    val r = f.loopInvs[i].share()
+    invs.push(MpLoopInv(
+      r.pos,
+      mcExpr(ir, m, r.claim),
+      r.text.share(),
+      r.start.share(),
+      r.step.share(),
+      r.proofPos
+    ))
+  }
+  val a = f.flags.share()
+  val old = a.varArgs
+  var variadic = old
+  if (old != null && m.drop.len != 0) {
+    var total: U64 = old
+    for (i in 0u64 until f.params.len) {
+      if (i + old >= f.params.len && mcCapIn(
+        ir,
+        m.drop,
+        f.params[i].ty
+      ) != "" && total > 0) { total = total - 1 }
+    }
+    variadic = Some(total)
+  }
+  val flags = MpFlags(
+    a.origin.share(),
+    entry || a.isExport,
+    a.isExtern,
+    a.isInline,
+    a.hw.share(),
+    a.native.share(),
+    a.isPartial,
+    a.isSuspend,
+    a.isKernel,
+    a.comptime,
+    a.noabort,
+    a.noabortStrict,
+    a.cold,
+    a.inlineAlways,
+    a.musttail,
+    a.preserveNone,
+    !member && a.isPure,
+    a.models.share(),
+    a.existsProof.share(),
+    a.hostSymbol.share(),
+    variadic,
+    a.genericBody
+  )
+  val name = if (member || entry) mpReplaceName(m.calls, f.name) else f.name.share()
+  MpFunc(
+    f.pos,
+    name,
+    ps,
+    ret,
+    body,
+    flags,
+    pres,
+    posts,
+    invs,
+    f.retLabels,
+    f.bindLabels.share(),
+    f.decreasesList.share(),
+    f.recGroup.share(),
+    f.eff,
+    f.tparams.share(),
+    f.instOf.share(),
+    f.bounds.share(),
+    f.hostSig.share()
+  )
+}
