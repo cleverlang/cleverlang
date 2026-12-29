@@ -1820,8 +1820,8 @@ interpreter on generated inputs and prints counterexamples.
   `requires too narrow for random testing (k of n accepted)` and reports the law as
   **untested**.
 - **Inputs.** For an integer of width `w` the edge set is `{0, 1, 2, 2^w-1, 2^w-2, 2^(w-1),
-  2^(w-1) ± 1}` plus `c - 1, c, c + 1` for every integer literal and constant in the file
-  that fits. First all combinations of edge values across parameters, capped at 256 (sampled
+  2^(w-1) ± 1}` plus `c - 1, c, c + 1` for every integer literal and constant that fits of
+  the code the law reaches (an edit elsewhere changes no input). First all combinations of edge values across parameters, capped at 256 (sampled
   beyond that); then `n` random inputs from a seeded xorshift generator where each scalar is
   an edge value with probability 1/4, a value below 16 with probability 1/8, and uniform
   otherwise. Arrays are filled per element; slices get a length in 0..64.
@@ -1835,6 +1835,13 @@ interpreter on generated inputs and prints counterexamples.
   ```
 
   and exit code 4. Counterexamples are shrunk by trying, per parameter, 0, then halving.
+- **Only what an edit affects.** A law or test that passed is kept in `$CLEVER_CACHE/tests`
+  (else `~/.clever/cache/tests`) under a key of everything its run depends on: the compiler, the
+  seed and `n`, and the elaborated form of every function, constant, type and impl it reaches,
+  with their effects, labels and limits (`Clever/Proof/TestKey.lean`). While the key is the same
+  it is reported `[cached]` and not run. A failure is never kept, and a test that reaches a
+  capability or its model always runs. `--no-cache` (or `--all`) runs everything. A proven
+  contract of a callee does not stand for its body: it does not say which value is returned.
 
 ### 11.2 `clever spec-mutate F.clvr [--fn NAME] [--max 200] [--n 300] [--seed S]`
 
