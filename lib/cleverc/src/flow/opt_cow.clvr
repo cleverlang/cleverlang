@@ -1,0 +1,324 @@
+package cleverc
+
+// CoWHoist: the copy-on-write checks of a counted loop move in front of it, and the loop gets a
+// copy without bounds checks when the lengths read there cover its limit.
+
+data MfUnique(val start: U64,val cell: FAddr,val base: U64,val h: U64,val len: U64,val rc: U64,val eq: U64,val dst: U64)
+partial fun mfNoUnique(): MfUnique = MfUnique(0,mfAddr(mfAbsent(),0),0,0,0,0,0,0)
+
+partial fun mfForbidden(bs: &Buf<Buf<FI>>,xs: &Buf<FI>): Bool {
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if ((i is FI.Direct) || (i is FI.Extern) || (i is FI.Par) || (i is FI.Halloc) || (i is FI.Hfree) || (i is FI.Hrealloc) ||
+        (i is FI.ArenaEnter) || (i is FI.ArenaExit) || (i is FI.Ret) || (i is FI.Br) || (i is FI.BrIf)) { return true }
+    if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (mfForbidden(bs,bs[ids[k]])) { return true } }
+    }
+  }
+  false
+}
+partial fun mfPureOrLoad(i: &FI): Bool =
+  (i is FI.Bin) || (i is FI.Not) || (i is FI.Zext) || (i is FI.Trunc) || (i is FI.Sext) || (i is FI.Select) || (i is FI.Mov) ||
+  (i is FI.DataAddr) || (i is FI.Addr) || (i is FI.Load) || (i is FI.Vload) || (i is FI.Prim) || (i is FI.Assume)
+fun mfOverlap(a: U64,n: U64,b: U64,m: U64): Bool = a < b+m && b < a+n
+partial fun mfIsIn(a: FOp,ds: &Buf<U64>): Bool = a.w == 0 && mfHas(ds,a.v.truncU64())
+
+// A write of the loop: its address and size (size 2^64-1: a copy or fill of any length).
+data MfWrite(val on: Bool,val a: FAddr,val size: U64,val v: FOp,val any: Bool)
+partial fun mfWrite(i: &FI): MfWrite = when (i) {
+  is FI.Store -> MfWrite(true,i.addr,mfBytes(i.w),i.v,false)
+  is FI.Vstore -> MfWrite(true,i.addr,mfBytes(i.w)*i.n,i.v,false)
+  is FI.Memcpy -> MfWrite(true,i.dst,i.size,mfAbsent(),false)
+  is FI.Memset -> MfWrite(true,i.dst,i.size,mfAbsent(),false)
+  is FI.CopyBytes -> MfWrite(true,i.dst,0,mfAbsent(),true)
+  is FI.FillBytes -> MfWrite(true,i.dst,0,mfAbsent(),true)
+  else -> MfWrite(false,mfAddr(mfAbsent(),0),0,mfAbsent(),false)
+}
+partial fun MfLoops.apart(&this,q: U64,p: U64): Bool {
+  if (q == p) { return false }
+  if (this.alloca(q) || this.alloca(p)) { return true }
+  mfHas(this.f.params,q) && mfHas(this.f.params,p) && !mfHas(this.f.aliased,q) && !mfHas(this.f.aliased,p)
+}
+partial fun MfLoops.writeSafe(&this,w: &MfWrite,sites: &Buf<MfUnique>,dsts: &Buf<U64>): Bool {
+  if (mfIsIn(w.v,dsts) || w.a.base.w != 0) { return false }
+  val q = w.a.base.v.truncU64()
+  if (mfHas(dsts,q)) { return w.a.offset >= 32 }
+  if (w.any || w.a.index.w != 255 || !(this.alloca(q) || mfHas(this.f.params,q))) { return false }
+  for (k in 0u64 until sites.len) {
+    val u = sites[k]
+    if (if (q == u.base) mfOverlap(w.a.offset,w.size,u.cell.offset,8) else !this.apart(q,u.base)) { return false }
+  }
+  true
+}
+// Writes reach only payloads of hoisted blocks and fixed fields apart from the hoisted cells.
+partial fun MfLoops.writesSafe(&this,bs: &Buf<Buf<FI>>,xs: &Buf<FI>,sites: &Buf<MfUnique>,dsts: &Buf<U64>): Bool {
+  for (j in 0u64 until xs.len) {
+    val w = mfWrite(xs[j])
+    if (w.on && !this.writeSafe(w,sites,dsts)) { return false }
+    if (mfIsCompound(xs[j])) {
+      val ids = mfChildren(xs[j])
+      for (k in 0u64 until ids.len) { if (!this.writesSafe(bs,bs[ids[k]],sites,dsts)) { return false } }
+    }
+  }
+  true
+}
+partial fun mfDstAddr(a: FAddr,min: U64,dsts: &Buf<U64>): Bool =
+  !mfIsIn(a.index,dsts) && (!mfIsIn(a.base,dsts) || a.offset >= min)
+// Every use of a hoisted block address is the base of an access.
+partial fun mfDstUses(bs: &Buf<Buf<FI>>,xs: &Buf<FI>,dsts: &Buf<U64>): Bool {
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    val ok = when (i) {
+      is FI.Load -> mfDstAddr(i.addr,8,dsts)
+      is FI.Vload -> mfDstAddr(i.addr,8,dsts)
+      is FI.Store -> !mfIsIn(i.v,dsts) && mfDstAddr(i.addr,32,dsts)
+      is FI.Vstore -> !mfIsIn(i.v,dsts) && mfDstAddr(i.addr,32,dsts)
+      is FI.Memcpy -> mfDstAddr(i.dst,32,dsts) && mfDstAddr(i.src,32,dsts)
+      is FI.Memset -> mfDstAddr(i.dst,32,dsts)
+      is FI.CopyBytes -> !mfIsIn(i.size,dsts) && mfDstAddr(i.dst,32,dsts) && mfDstAddr(i.src,32,dsts)
+      is FI.FillBytes -> !mfIsIn(i.byte,dsts) && !mfIsIn(i.size,dsts) && mfDstAddr(i.dst,32,dsts)
+      else -> {
+        var ids = Buf<U64>()
+        mfReadsI(i,ids)
+        var clean = true
+        for (k in 0u64 until ids.len) { if (mfHas(dsts,ids[k])) { clean = false } }
+        clean
+      }
+    }
+    if (!ok) { return false }
+    if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (!mfDstUses(bs,bs[ids[k]],dsts)) { return false } }
+    }
+  }
+  true
+}
+// call reserve(h, len, esz, mc), perhaps a call that shares the elements, then the store of the cell
+partial fun mfUniqueSlow(xs: &Buf<FI>,h: U64,len: U64,dst: U64,cell: FAddr): Bool {
+  if (xs.len != 2 && xs.len != 3) { return false }
+  val c = xs[0].share()
+  val s = xs[xs.len-1].share()
+  if (!(c is FI.Direct) || !(s is FI.Store)) { return false }
+  if (!feq(c.name,mfReserveName()) || c.ds.len != 1 || c.ds[0] != dst || c.args.len != 4) { return false }
+  if (!lis(c.args[0],h) || !lis(c.args[1],len) || c.args[2].w != 64 || c.args[3].w != 64) { return false }
+  if (s.w != 64 || !lis(s.v,dst) || !mfSameAddr(s.addr,cell)) { return false }
+  if (xs.len == 2) { return true }
+  val e = xs[1].share()
+  if (!(e is FI.Direct)) { return false }
+  e.ds.len == 0 && lprefix(e.name,b"clv$eshare$") && e.args.len == 3 && lis(e.args[0],dst) &&
+    e.args[1].w == 64 && e.args[1].v == 0 && lis(e.args[2],len)
+}
+partial fun mfUniqueAt(bs: &Buf<Buf<FI>>,xs: &Buf<FI>,j: U64,end: U64,out: &mut MfUnique): Bool {
+  if (j+5 > end) { return false }
+  val a = xs[j].share()
+  val b = xs[j+1].share()
+  val c = xs[j+2].share()
+  val e = xs[j+3].share()
+  val t = xs[j+4].share()
+  if (!(a is FI.Load) || !(b is FI.Load) || !(c is FI.Load) || !(e is FI.Bin) || !(t is FI.Ite)) { return false }
+  if (a.w != 64 || a.addr.base.w != 0 || a.addr.index.w != 255 || a.addr.scale != 0 || b.w != 64 || c.w != 64) { return false }
+  val lenFirst = mfAtWord(b.addr,a.d,8) && mfAtWord(c.addr,a.d,0)
+  if (!lenFirst && !(mfAtWord(b.addr,a.d,0) && mfAtWord(c.addr,a.d,8))) { return false }
+  val len = if (lenFirst) b.d else c.d
+  val rc = if (lenFirst) c.d else b.d
+  if (e.op != 13 || e.w != 64 || !lis(e.a,rc) || !leq(e.b,lword(1)) || !lis(t.cond,e.d) || bs[t.yes].len != 1) { return false }
+  val m = bs[t.yes][0].share()
+  if (!(m is FI.Mov)) { return false }
+  if (!lis(m.a,a.d) || !mfUniqueSlow(bs[t.no],a.d,len,m.d,a.addr)) { return false }
+  out = MfUnique(j,a.addr,a.addr.base.v.truncU64(),a.d,len,rc,e.d,m.d)
+  true
+}
+partial fun mfPayloadStore(i: &FI,dsts: &Buf<U64>): Bool {
+  val w = mfWrite(i)
+  w.on && !w.any && mfIsIn(w.a.base,dsts) && w.a.offset >= 32
+}
+// Is the fixed field [off, off+8) of base written, as far as one can tell?
+partial fun mfFieldWritten(bs: &Buf<Buf<FI>>,xs: &Buf<FI>,dsts: &Buf<U64>,base: U64,off: U64): Bool {
+  for (j in 0u64 until xs.len) {
+    val w = mfWrite(xs[j])
+    if (w.on && !mfIsIn(w.a.base,dsts)) {
+      if (w.any || !lis(w.a.base,base) || w.a.index.w != 255 || mfOverlap(w.a.offset,w.size,off,8)) { return true }
+    }
+    if (mfIsCompound(xs[j])) {
+      val ids = mfChildren(xs[j])
+      for (k in 0u64 until ids.len) { if (mfFieldWritten(bs,bs[ids[k]],dsts,base,off)) { return true } }
+    }
+  }
+  false
+}
+partial fun mfListAccess(bs: &Buf<Buf<FI>>,xs: &Buf<FI>,write: Bool): Buf<U64> {
+  var out = Buf<U64>()
+  for (j in 0u64 until xs.len) { mfAccessInst(bs,xs[j],write,out) }
+  out
+}
+partial fun mfListCost(bs: &Buf<Buf<FI>>,xs: &Buf<FI>): U64 {
+  var n = xs.len
+  for (j in 0u64 until xs.len) {
+    if (mfIsCompound(xs[j])) {
+      val ids = mfChildren(xs[j])
+      for (k in 0u64 until ids.len) { n += mfCost(bs,ids[k]) }
+    }
+  }
+  n
+}
+partial fun MfLoops.hoist(&mut this,bs: &mut Buf<Buf<FI>>,exit: &Bytes,back: &Bytes,body: U64,result: &mut Buf<FI>): Bool {
+  val zs = bs[body].share()
+  if (zs.len < 9) { return false }
+  val head = mfCounted(zs,exit,back)
+  if (head.op == 255) { return false }
+  val iv = head.id
+  val limit = head.b
+  val end = zs.len-2
+  val inner = mfSegment(zs,2,end)
+  val innerWrites = mfListAccess(bs,inner,true)
+  if (mfHas(innerWrites,iv) || (limit.w == 0 && (lis(limit,iv) || mfIsIn(limit,innerWrites)))) { return false }
+  // the checks before any trap, call, branch or other store
+  var sites = Buf<MfUnique>()
+  var dsts = Buf<U64>()
+  var rem = Buf<FI>()
+  var scanning = true
+  var j = 0u64
+  while (j < inner.len) {
+    var u = mfNoUnique()
+    if (scanning && mfUniqueAt(bs,inner,j,inner.len,u) && (this.alloca(u.base) || mfHas(this.f.params,u.base)) &&
+        !mfHas(innerWrites,u.base) && u.base != iv) {
+      sites.push(u)
+      dsts.push(u.dst)
+      j += 5
+    } else {
+      if (!mfPureOrLoad(inner[j]) && !mfPayloadStore(inner[j],dsts)) { scanning = false }
+      rem.push(inner[j].share())
+      j += 1
+    }
+  }
+  if (sites.len == 0 || mfForbidden(bs,rem) || !this.writesSafe(bs,rem,sites,dsts) || !mfDstUses(bs,rem,dsts)) { return false }
+  val writes = mfListAccess(bs,rem,true)
+  val written = mfBits(writes)
+  val read = mfBits(mfListAccess(bs,rem,false))
+  val after = this.after(bs)
+  for (k in 0u64 until sites.len) {
+    val u = sites[k]
+    if (mfFlag(written,u.dst) || mfFlag(written,u.h) || mfFlag(written,u.len) || mfFlag(written,u.rc) || mfFlag(written,u.eq) ||
+        mfFlag(read,u.h) || mfFlag(read,u.rc) || mfFlag(read,u.eq) ||
+        mfFlag(after,u.dst) || mfFlag(after,u.h) || mfFlag(after,u.len) || mfFlag(after,u.rc) || mfFlag(after,u.eq) ||
+        mfCount(dsts,u.dst) > 1) { return false }
+  }
+  var pre = Buf<FI>()
+  for (k in 0u64 until sites.len) { pre.append(mfSegment(inner,sites[k].start,sites[k].start+5)) }
+  // two cells may have shared a block
+  if (sites.len > 1) { for (k in 0u64 until sites.len) { pre.push(FI.Load(sites[k].dst,64,sites[k].cell)) } }
+  var handles = mfBits(dsts)
+  var lens = Bytes()
+  for (k in 0u64 until sites.len) { mfBit(lens,sites[k].len) }
+  var alias = Buf<MfLvAt>()
+  var loop = Buf<FI>()
+  for (k in 0u64 until rem.len) {
+    val i = rem[k].share()
+    var moved = false
+    if (i is FI.Load) {
+      if (i.w == 64 && mfCount(writes,i.d) == 1 && !mfFlag(after,i.d) && !this.isMutable(i.d)) {
+        moved = this.hoistLoad(bs,i.d,i.addr,iv,sites,dsts,innerWrites,rem,handles,lens,alias,pre)
+      }
+    }
+    if (!moved) { loop.push(i.share()) }
+  }
+  // the checks iv < length at the top level
+  val counts = mfListAccess(bs,loop,false)
+  var drop = Bytes.zeros(loop.len)
+  var checked = Buf<U64>()
+  var g = 0u64
+  while (g+1 < loop.len) {
+    val c = loop[g].share()
+    val t = loop[g+1].share()
+    var hit = false
+    if (c is FI.Bin && t is FI.Ite) {
+      if (c.op == 18 && c.w == 64 && lis(c.a,iv) && c.b.w == 0 && lis(t.cond,c.d) && mfBareTrap(bs,t.yes) && bs[t.no].len == 0) {
+        val trap = bs[t.yes][0].share()
+        val bound = c.b.v.truncU64()
+        if (trap is FI.Trap) {
+          hit = trap.reason == 2 && mfFlag(lens,bound) && mfCount(counts,c.d) == 1 && mfCount(writes,c.d) == 1 &&
+            !mfFlag(after,c.d) && !this.isMutable(c.d)
+        }
+        if (hit) { drop[g] = 1; drop[g+1] = 1; if (!mfHas(checked,bound)) { checked.push(bound) } }
+      }
+    }
+    g += if (hit) 2u64 else 1u64
+  }
+  val enter = this.bit(b"cow_enter")
+  var slow = mfSegment(zs,0,2)
+  slow.append(loop)
+  slow.append(mfSegment(zs,end,zs.len))
+  val slowLoop = mfLoopOf(bs,lcopy(exit),lcopy(back),slow)
+  if (checked.len != 0 && mfListCost(bs,loop) <= 120) {
+    var ok = 0u64
+    for (k in 0u64 until checked.len) {
+      val c = this.bit(b"cow_bok")
+      pre.push(FI.Bin(c,16,64,limit,lloc(checked[k])))
+      if (k == 0) { ok = c }
+      else {
+        val both = this.bit(b"cow_allok")
+        pre.push(FI.Bin(both,6,1,lloc(ok),lloc(c)))
+        ok = both
+      }
+    }
+    var fast = mfSegment(zs,0,2)
+    for (k in 0u64 until loop.len) { if (drop[k] == 0) { fast.push(loop[k].share()) } }
+    fast.append(mfSegment(zs,end,zs.len))
+    val prefix = this.freshLabel(b"fast",b"_cow")
+    var keep = handles.share()
+    for (k in 0u64 until lens.len) { if (lens[k] != 0) { mfBit(keep,k) } }
+    mfBit(keep,iv)
+    val whole = mfLoopOf(bs,lcopy(exit),lcopy(back),fast)
+    val copy = mfBody(bs,mfInst(whole))
+    val map = this.cloneMap(mfAccess(bs,copy,true),keep,prefix,true)
+    val yes = mfMapBody(bs,map,copy)
+    pre.push(FI.Ite(lloc(ok),yes,mfBody(bs,mfInst(slowLoop))))
+  } else { pre.push(slowLoop) }
+  this.changed = true
+  result.push(FI.Bin(enter,15,64,lloc(iv),limit))
+  val code = mfBody(bs,pre)
+  result.push(FI.Ite(lloc(enter),code,mfBody(bs,Buf<FI>())))
+  true
+}
+// Move the load of a hoisted cell, of a cell the loop does not write or of a hoisted block's length.
+partial fun MfLoops.hoistLoad(&this,bs: &Buf<Buf<FI>>,d: U64,a: FAddr,iv: U64,sites: &Buf<MfUnique>,dsts: &Buf<U64>,
+    innerWrites: &Buf<U64>,rem: &Buf<FI>,handles: &mut Buf<U8>,lens: &mut Buf<U8>,alias: &mut Buf<MfLvAt>,pre: &mut Buf<FI>): Bool {
+  for (k in 0u64 until sites.len) {
+    if (mfSameAddr(sites[k].cell,a)) {
+      pre.push(FI.Mov(d,lloc(sites[k].dst)))
+      mfBit(handles,d)
+      mfDropAt(alias,d,false)
+      alias.push(MfLvAt(d,lloc(sites[k].dst)))
+      return true
+    }
+  }
+  if (a.base.w != 0 || a.index.w != 255 || a.scale != 0) { return false }
+  val p = a.base.v.truncU64()
+  if ((mfHas(this.f.params,p) || this.alloca(p)) && !mfHas(innerWrites,p) && p != iv && !mfHas(this.f.aliased,p) &&
+      !mfFieldWritten(bs,rem,dsts,p,a.offset)) {
+    val k = this.at(d)
+    if (k < this.locals.len && this.locals[k].t.w == 0) {
+      pre.push(FI.Load(d,64,a))
+      mfBit(handles,d)
+      return true
+    }
+  }
+  val r = mfFindAt(alias,p)
+  val h = if (r.w == 0) r.v.truncU64() else p
+  if (a.offset != 8 || !mfFlag(handles,h)) { return false }
+  var known = mfHas(dsts,h)
+  for (k in 0u64 until this.loadBounds.len) {
+    if (this.loadBounds[k].id == d && this.loadBounds[k].hi == mfMaxCap().v) { known = true }
+  }
+  if (!known) { return false }
+  pre.push(FI.Load(d,64,FAddr(lloc(h),a.index,a.scale,a.offset)))
+  mfBit(lens,d)
+  true
+}
+partial fun mfCowHoist(bs: &mut Buf<Buf<FI>>,f: &mut FFunc): Bool {
+  if (!mfCalls(bs,f.body,mfReserveName())) { return false }
+  var s = mfLoops(bs,f)
+  val b = s.go(bs,f.body,false,Bytes(),flowIndex(0),Bytes())
+  s.done(f,b)
+}

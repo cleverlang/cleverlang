@@ -67,12 +67,13 @@ partial fun mfStorePiece(fs: &mut Fs,path: &String,key: U64,p: &MfPiece,suffix: 
 // that cannot inline), the exact input site numbers and referenced positions.
 // Bump the domain whenever the optimizer, scheduler or serial format changes.
 partial fun mfKeys(m: &FModule,plan: &MfOptPlan,sums: &Buf<MfSummary>,local: &Buf<U64>,hw: &Buf<Bytes>,dev: Bool): Buf<U64> {
-  var domain = b"mirror-flow-v3"
+  var domain = b"mirror-flow-v4"
   putBlob(domain,m.triple)
   putBool(domain,dev)
   putLimits(domain,m.limits)
   putImports(domain,m.imports)
   putStrings(domain,hw)
+  putStrings(domain,m.secretFns)
   putNat(domain,m.sites.len)
   val root = mfBytesHash(domain)
   var edges = Buf<Buf<U64>>()
@@ -116,12 +117,15 @@ partial fun mfKeys(m: &FModule,plan: &MfOptPlan,sums: &Buf<MfSummary>,local: &Bu
 // private storage and returns indexed bodies. No filesystem or clock in tasks.
 // The head holds what all functions share: names, parameter sets, options and
 // for each function the callees that inlining may copy into it.
-partial fun mfTaskHead(plan: &MfOptPlan,need: &Buf<Buf<U64>>,names: &Buf<Bytes>,hw: &Buf<Bytes>,sites: U64,dev: Bool): Bytes {
+partial fun mfTaskHead(plan: &MfOptPlan,need: &Buf<Buf<U64>>,names: &Buf<Bytes>,hw: &Buf<Bytes>,secrets: &Buf<Bytes>,pure: &Bytes,
+    sites: U64,dev: Bool): Bytes {
   var b = Bytes()
   putBool(b,dev)
   putNat(b,sites)
   putStrings(b,names)
   putStrings(b,hw)
+  putStrings(b,secrets)
+  putBlob(b,pure)
   putStrings(b,plan.ix.mmio)
   putStrings(b,plan.opts.off)
   putStrings(b,plan.opts.inlineKeep)
@@ -177,6 +181,8 @@ partial fun mfBatchWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes 
   val count = h.readNat()
   val names = h.readStrings()
   val hw = h.readStrings()
+  val secrets = h.readStrings()
+  val pure = h.readBlob()
   val mmio = h.readStrings()
   var opts = mfOptOptions()
   opts.off = h.readStrings()
@@ -227,6 +233,7 @@ partial fun mfBatchWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes 
         p.func = res.func.share()
       }
       mfFinishPiece(p)
+      mfLatePiece(p,mfSecretFunc(secrets,p.func.name),plan.ix.fns,pure)
       val e = msEnv(hw,p.bodies,p.func)
       val body = p.func.body
       val path = msList(e,p.bodies,body,false)
@@ -308,7 +315,10 @@ partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: 
     var b = Bytes()
     putFunc(b,m,f)
     if (dir != "") { local.push(mfBytesHash(b)) }
-    val index = unique.add(b)-1
+    // the loop passes look at more than the code
+    var id = b.share()
+    if (mfSecretFunc(m.secretFns,m.funcs[j].name) || lprefix(m.funcs[j].name,b"gpu$")) { id.push(1) }
+    val index = unique.add(id)-1
     blobs.push(b)
     if (index == first.len) { first.push(j) } else { stats.folded += 1 }
     owners.push(first[index])
@@ -364,9 +374,11 @@ partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: 
   tasks.truncate(mfMin64(count,pending))
   if (pending == 0) { return MfBatch(pieces,owners,paths,hits,Bytes(),blobs,tasks,stats,keys,pending) }
   var usable = Bytes()
+  var pure = Bytes()
   var names = Buf<Bytes>.withCapacity(n)
   for (j in 0u64 until n) {
     usable.push(if (!dev && mfInlinable(m,plan,j)) 1u8 else 0u8)
+    pure.push(if (!dev && mfPureFunc(m.bodies,m.funcs[j])) 1u8 else 0u8)
     names.push(m.funcs[j].name.share())
   }
   var need = Buf<Buf<U64>>.withCapacity(n)
@@ -378,7 +390,7 @@ partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: 
     }
     need.push(ids)
   }
-  MfBatch(pieces,owners,paths,hits,mfTaskHead(plan,need,names,hw,m.sites.len,dev),blobs,tasks,stats,keys,pending)
+  MfBatch(pieces,owners,paths,hits,mfTaskHead(plan,need,names,hw,m.secretFns,pure,m.sites.len,dev),blobs,tasks,stats,keys,pending)
 }
 
 partial fun mfFinishPiece(p: &mut MfPiece) {
