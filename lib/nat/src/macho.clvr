@@ -259,13 +259,13 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   img.push(0u8)
   var hs = Bytes()
   val hashes = dev.next.len
-  val reuse = dev.generation != 0 && dev.old.len == hashes+32*nPages+8 && dev.prev.len == img.len+32*nPages && dev.old.loadLe64(dev.old.len-8) == icSum(dev.prev,0)
+  val reuse = dev.generation != 0 && dev.old.len == hashes+48+8*m.regs[R_IMPORTS] && dev.prev.len == img.len+32*nPages && dev.old.loadLe64(dev.old.len-8) == icSum(dev.prev,0)
   if (reuse) { dev.signature = sigOff }
   for (p in 0u64 until nPages) {
     val s = p * page
     val e = if (s + page < sigOff) s + page else sigOff
     if (reuse && dev.samePage(img,s,e)) {
-      hs.append(dev.old.sub(hashes+32*p,32))
+      hs.append(dev.prev.sub(img.len+32*p,32))
     } else {
       sha256Into(img, s, e - s, hs)
       if (reuse) { dev.dirty.push(s) }
@@ -274,7 +274,13 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   }
   img.append(hs)
   if (dev.enabled) {
-    dev.next.append(hs)
+    dev.hashStart = img.len-hs.len
+    dev.next.pushLe64(dev.layoutKey)
+    dev.next.pushLe64(dev.packKey)
+    dev.next.pushLe64(sigOff)
+    dev.next.pushLe64(constOff)
+    dev.next.pushLe64(dataOff)
+    for (j in 0u64 until m.regs[R_IMPORTS]) { dev.next.pushLe64(o.fnOff[j]) }
     dev.next.pushLe64(icSum(img,0))
     val sum = icSum(dev.next,8)
     patch32(dev.next,0,sum & 0xffffffff)
@@ -283,13 +289,14 @@ partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut Dev
   img
 }
 
-// A private link map for cached development builds. The previous image is only
-// a comparison source. No instruction or relocation is trusted from that file.
-// map: checksum, generation, count, (symbol, capacity, used)*, page hashes, image checksum.
+// A private link map for cached development builds. The image, pack and layout must agree.
+// map: checksum, generation, count, (symbol, capacity, used)*, layout and pack keys, signature, const/data offsets, imports, image checksum.
 data DevMap(val enabled: Bool = false, val prev: Bytes = Bytes(), val old: Bytes = Bytes(),
   val funcs: Buf<U64> = Buf<U64>(), val fixes: Buf<U64> = Buf<U64>(),
   val next: Bytes = Bytes(), val generation: U64 = 0, val hashed: U64 = 0, val overflow: U64 = 0,
-  val signature: U64 = 0, val dirty: Buf<U64> = Buf<U64>())
+  val signature: U64 = 0, val dirty: Buf<U64> = Buf<U64>(),
+  val selective: Bool = false, val layoutKey: U64 = 0, val packKey: U64 = 0,
+  val hashStart: U64 = 0, val patchTime: U64 = 0)
 
 partial fun devTraps(out: &mut Buf<U8>, end: U64) {
   while (out.len < end) { out.pushLe32(0xd4200000u32) }
