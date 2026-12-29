@@ -8,31 +8,32 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 
 | Reference | Lean lines | CleverLang files and lines | Status |
 |---|---:|---|---|
-| `Derive.lean` | 994 | [`derive.clvr`](derive.clvr) 1352 | Complete |
-| `MapGen.lean` | 1311 | [`mapgen.clvr`](mapgen.clvr) 1338 | Complete |
-| `Mono.lean` | 594 | [`mono.clvr`](mono.clvr) 244, [`mono_data.clvr`](mono_data.clvr) 224, [`mono_map.clvr`](mono_map.clvr) 174, [`mono_share.clvr`](mono_share.clvr) 136, [`mono_types.clvr`](mono_types.clvr) 288 | Complete |
+| `Derive.lean` | 994 | [`derive.clvr`](derive.clvr) 1391 | Complete |
+| `MapGen.lean` | 1311 | [`mapgen.clvr`](mapgen.clvr) 1350 | Complete |
+| `Mono.lean` | 594 | [`mono.clvr`](mono.clvr) 225, [`mono_data.clvr`](mono_data.clvr) 242, [`mono_map.clvr`](mono_map.clvr) 177, [`mono_share.clvr`](mono_share.clvr) 137, [`mono_types.clvr`](mono_types.clvr) 288 | Complete |
 | `Instantiate.lean` | 424 | [`instantiate.clvr`](instantiate.clvr) 494 | Complete |
-| `ParOutline.lean` | 671 | [`par_outline.clvr`](par_outline.clvr) 503, [`par_events.clvr`](par_events.clvr) 354 | Complete |
-| `Moves.lean` | 638 | [`moves.clvr`](moves.clvr) 597, [`moves_program.clvr`](moves_program.clvr) 316 | Complete |
+| `ParOutline.lean` | 671 | [`par_outline.clvr`](par_outline.clvr) 509, [`par_events.clvr`](par_events.clvr) 359 | Complete |
+| `Moves.lean` | 638 | [`moves.clvr`](moves.clvr) 597, [`moves_program.clvr`](moves_program.clvr) 307 | Complete |
 | `Ownership.lean` | 421 | [`ownership.clvr`](ownership.clvr) 409, [`ownership_eq.clvr`](ownership_eq.clvr) 101 | Complete |
-| `Secrecy.lean` | 753 | [`secrecy.clvr`](secrecy.clvr) 568, [`secrecy_labels.clvr`](secrecy_labels.clvr) 180, [`secrecy_run.clvr`](secrecy_run.clvr) 361 | Complete |
-| `Caps.lean` | 446 | [`caps.clvr`](caps.clvr) 375, [`caps_run.clvr`](caps_run.clvr) 370 | Complete |
-| `Effects.lean` | 236 | [`effects.clvr`](effects.clvr) 247 | Complete |
-| `Hints.lean` | 61 | [`hints.clvr`](hints.clvr) 57 | Complete |
-| `Native.lean` | 147 | [`native.clvr`](native.clvr) 174 | Complete |
+| `Secrecy.lean` | 753 | [`secrecy.clvr`](secrecy.clvr) 571, [`secrecy_labels.clvr`](secrecy_labels.clvr) 180, [`secrecy_run.clvr`](secrecy_run.clvr) 361 | Complete |
+| `Caps.lean` | 446 | [`caps.clvr`](caps.clvr) 375, [`caps_run.clvr`](caps_run.clvr) 374 | Complete |
+| `Effects.lean` | 236 | [`effects.clvr`](effects.clvr) 209 | Complete |
+| `Hints.lean` | 61 | [`hints.clvr`](hints.clvr) 58 | Complete |
+| `Native.lean` | 147 | [`native.clvr`](native.clvr) 285 | Complete |
 | `Platform.lean` | 49 | [`platform.clvr`](platform.clvr) 16 | Complete |
-| `Recursion.lean` | 315 | [`recursion.clvr`](recursion.clvr) 341, [`recursion_graph.clvr`](recursion_graph.clvr) 144 | Complete |
+| `Recursion.lean` | 315 | [`recursion.clvr`](recursion.clvr) 322, [`recursion_graph.clvr`](recursion_graph.clvr) 176 | Complete |
 | `StackCost.lean` | 224 | [`stack_cost.clvr`](stack_cost.clvr) 292, [`stack_layout.clvr`](stack_layout.clvr) 109, [`stack_order.clvr`](stack_order.clvr) 54 | Complete |
-| `Strings.lean` | 67 | [`strings.clvr`](strings.clvr) 115 | Complete |
+| `Strings.lean` | 67 | [`strings.clvr`](strings.clvr) 142 | Complete |
 | `Tasks.lean` | 191 | [`tasks.clvr`](tasks.clvr) 207 | Complete |
-| `Traits.lean` | 526 | [`traits.clvr`](traits.clvr) 351, [`traits_markers.clvr`](traits_markers.clvr) 322, [`traits_syntax.clvr`](traits_syntax.clvr) 238 | Complete |
+| `Traits.lean` | 526 | [`traits.clvr`](traits.clvr) 351, [`traits_markers.clvr`](traits_markers.clvr) 322, [`traits_syntax.clvr`](traits_syntax.clvr) 234 | Complete |
 | `Actors.lean` | 53 | [`actors.clvr`](actors.clvr) 71 | Complete |
 | `Arenas.lean` | 207 | [`arenas.clvr`](arenas.clvr) 174 | Complete |
 | `RangeProofs.lean` | 809 | [`range_proofs.clvr`](range_proofs.clvr) 166, [`range_spec.clvr`](range_spec.clvr) 173 | Partial |
 | `Kernel.lean` | 60 | [`kernel.clvr`](kernel.clvr) 84 | Complete |
-| Parallel checks | — | [`checks.clvr`](checks.clvr) 99 | Support |
-| Functions a pass leaves alone | — | [`keep.clvr`](keep.clvr) 97 | Support |
-| Shared interfaces | — | [`common.clvr`](common.clvr) 101, [`core.clvr`](core.clvr) 187 | Support |
+| Parallel checks | — | [`checks.clvr`](checks.clvr) 103 | Support |
+| Reading every body on several threads | — | [`scan.clvr`](scan.clvr) 213 | Support |
+| Types a pass changes | — | [`keep.clvr`](keep.clvr) 18 | Support |
+| Shared interfaces | — | [`common.clvr`](common.clvr) 101, [`core.clvr`](core.clvr) 220 | Support |
 | Total | 9197 | 11544 | |
 
 ## Driver order

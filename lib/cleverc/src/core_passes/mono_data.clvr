@@ -35,9 +35,10 @@ partial fun mmFieldTys(d: &MpData, out: &mut Buf<U64>) {
     for (j in 0u64 until fs.len) { out.push(fs[j].ty) }
   }
 }
-partial fun mmProgTys(p: &MpProgram): Buf<U64> {
+// scan: MQ_TYPES. What it leaves out is a repetition, and only the first of those matters.
+partial fun mmProgTys(p: &MpProgram, scan: &MpRecs): Buf<U64> {
   var out = Buf<U64>()
-  for (i in 0u64 until p.funcs.len) { mmFuncTys(p.ir, p.funcs[i], out) }
+  for (i in 0u64 until p.funcs.len) { for (k in 0u64 until scan.size(i)) { out.push(scan.get(i, k)) } }
   for (i in 0u64 until p.consts.len) { out.push(p.consts[i].ty) }
   for (i in 0u64 until p.consts.len) { mmExprTypes(p.ir, mpOne(p.consts[i].init), false, out) }
   for (i in 0u64 until p.laws.len) {
@@ -100,8 +101,11 @@ partial fun mmInstValue(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, value: U64): U
   ))
   ir.values.len
 }
+// changed: does the map change a function? ctChanged: the same for the functions of constants
 partial fun mmMapProgram(
   p: &MpProgram,
+  changed: &MpRecs,
+  ctChanged: &MpRecs,
   ir: &mut MpIR,
   m: &MpMaps,
   fs: &mut Buf<MpFunc>,
@@ -109,8 +113,7 @@ partial fun mmMapProgram(
   ls: &mut Buf<MpLaw>,
   ct: &mut Buf<MpCt>
 ) {
-  var k = mpKeep(if (m.mode == "inst") "inst" else "")
-  for (i in 0u64 until p.funcs.len) { fs.push(mpMapKept(ir, p.datas, m, k, p.funcs[i])) }
+  for (i in 0u64 until p.funcs.len) { fs.push(if (changed.has(i)) mpMapFunc(ir, p.datas, m, p.funcs[i], false) else p.funcs[i].share()) }
   for (i in 0u64 until p.consts.len) {
     val c = p.consts[i].share()
     val t = mpMapTy(ir, p.datas, m.mode, m.sigma, c.ty)
@@ -126,16 +129,16 @@ partial fun mmMapProgram(
   }
   for (i in 0u64 until p.ctFuncs.len) {
     val c = p.ctFuncs[i].share()
-    ct.push(MpCt(c.name.share(), mpMapKept(ir, p.datas, m, k, c.f)))
+    ct.push(MpCt(c.name.share(), if (ctChanged.has(i)) mpMapFunc(ir, p.datas, m, c.f, false) else c.f.share()))
   }
 }
-partial fun mmFix(p: &MpProgram, arena: MpIR, datas: Buf<MpData>, mode: String): MpProgram {
+partial fun mmFix(p: &MpProgram, arena: MpIR, datas: Buf<MpData>, mode: String, changed: &MpRecs, ctChanged: &MpRecs): MpProgram {
   var ir = arena
   var fs = Buf<MpFunc>()
   var cs = Buf<MpConst>()
   var ls = Buf<MpLaw>()
   var ct = Buf<MpCt>()
-  mmMapProgram(p, ir, mpMaps(mode), fs, cs, ls, ct)
+  mmMapProgram(p, changed, ctChanged, ir, mpMaps(mode), fs, cs, ls, ct)
   MpProgram(
     ir,
     datas,
@@ -151,12 +154,17 @@ partial fun mmFix(p: &MpProgram, arena: MpIR, datas: Buf<MpData>, mode: String):
     p.caps.share()
   )
 }
-partial fun mpMonoRunData(prog: MpProgram): Result<MpProgram, String> {
+partial fun mpHasGenericData(p: &MpProgram): Bool {
+  for (i in 0u64 until p.datas.len) { if (p.datas[i].tparams.len != 0) { return true } }
+  false
+}
+partial fun mpDataQuery(p: &MpProgram): MpQuery = mpChanges(p.ir, p.datas, Buf<MpPair>(), "inst", mpNoNames())
+// For a program with generic data types. types: the types of each function (MQ_TYPES).
+// changed: the functions that use an instance (mpDataQuery q)
+partial fun mpMonoRunData(prog: MpProgram, types: &MpRecs, q: &MpQuery, changed: &MpRecs): Result<MpProgram, String> {
   var p = prog
-  var any = false
-  for (i in 0u64 until p.datas.len) { if (p.datas[i].tparams.len != 0) { any = true } }
-  if (!any) { return Ok(p) }
-  val ts = mmProgTys(p)
+  val ts = mmProgTys(p, types)
+  val ctChanged = mpScanSeq(p.ir, mpCtFuncs(p), q)
   var todo = Buf<MpInst>()
   var made = Map<String, U64>()
   var count = 0u64
@@ -204,16 +212,13 @@ partial fun mpMonoRunData(prog: MpProgram): Result<MpProgram, String> {
     else { ds.push(mpMapData(ir, p.datas, "inst", Buf<MpBinding>(), d)) }
   }
   for (i in 0u64 until out.len) { ds.push(out[i].share()) }
-  Ok(mmFix(p, ir, ds, "inst"))
+  Ok(mmFix(p, ir, ds, "inst", changed, ctChanged))
 }
-partial fun mpResolvePlain(prog: MpProgram): MpProgram {
+partial fun mpPlainQuery(): MpQuery = mpQueryOf(MQ_QUERY, mpNoNames())
+// scan: the functions that ask about a type (mpPlainQuery)
+partial fun mpResolvePlain(prog: MpProgram, scan: &MpRecs): MpProgram {
   var p = prog
-  var any = false
-  for (i in 0u64 until p.funcs.len) { if (mpUses(
-    p.ir,
-    mpCode(p.funcs[i], true),
-    false
-  )) { any = true } }
+  var any = scan.any()
   for (i in 0u64 until p.laws.len) { if (mpUses(
     p.ir,
     mpOne(p.laws[i].claim),
@@ -230,7 +235,8 @@ partial fun mpResolvePlain(prog: MpProgram): MpProgram {
     false
   )) { any = true } }
   if (!any) { return p }
+  val ct = mpScanSeq(p.ir, mpCtFuncs(p), mpPlainQuery())
   val ds = p.datas.share()
   val ir = p.takeIR()
-  mmFix(p, ir, ds, "plain")
+  mmFix(p, ir, ds, "plain", scan, ct)
 }

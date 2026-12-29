@@ -1,13 +1,14 @@
 package cleverc
 
-data MeLocal(val flags: Buf<Bool>, val calls: Buf<MdName>)
-data MeEffect(val name: String, val eff: MpEff, val shared: Bool)
-partial fun meLocal(): MeLocal {
-  var b = Buf<Bool>()
-  b.push(false)
-  b.push(false)
-  MeLocal(b, Buf<MdName>())
-}
+data MeLocal(val shared: Bool, val calls: Buf<MdName>)
+// What a function does, itself or through the functions it calls
+const EF_PARTIAL: U8 = 1u8
+const EF_SUSPEND: U8 = 2u8
+const EF_ABORT: U8 = 4u8
+const EF_SHARED: U8 = 8u8
+// By function. index: its first declaration for a name
+data MeTable(val index: MpNameMap, val effects: Buf<U8>, val scan: MpRecs)
+fun meHas(e: U8, what: U8): Bool = (e & what) != 0
 partial fun mpCanTrap(n: &String): Bool =
   n == "addChecked" ||
   n == "subChecked" ||
@@ -16,113 +17,104 @@ partial fun mpCanTrap(n: &String): Bool =
   n == "uremChecked" ||
   n == "shlChecked" || n == "lshrChecked" || n == "saddChecked" || n == "ssubChecked" ||
   n == "smulChecked" || n == "sdivChecked" || n == "sremChecked" || n == "ashrChecked"
+// Both read without sharing: they run in tasks (scan.clvr).
+partial fun meTraps(ir: &MpIR, f: &MpForm, x: &MpNode): Bool = when (f) {
+  is MpForm.Binary -> mpCanTrap(f.op)
+  is MpForm.Cast -> mpSame(f.kind, "checked")
+  is MpForm.SliceOp -> f.checked
+  is MpForm.Index -> f.checked
+  is MpForm.PIndex -> f.checked
+  is MpForm.Sub -> f.checked
+  is MpForm.Records -> f.checked
+  is MpForm.While -> f.hasMeasure
+  is MpForm.ForChunks -> mpChunkCount(ir, x) > 1
+  MpForm.UnwrapFail -> true
+  else -> false
+}
+partial fun meShares(f: &MpForm): Bool {
+  if (f is MpForm.Call) { return mpStarts(mpCopy(f.callee), "clv\$locked\$") }
+  if (f is MpForm.SliceOp) { return mpSame(f.op.kind, "atomic") }
+  false
+}
 partial fun meSum(ir: &MpIR, s: &mut MeLocal, id: U64) {
   if (id == 0) { return }
   for (i in 0u64 until ir.nodes[id - 1].kids.len) { meSum(ir, s, ir.nodes[id - 1].kids[i]) }
-  meNode(ir, s, ir.nodes[id - 1].form, ir.nodes[id - 1])
+  meNode(s, ir.nodes[id - 1].form, ir.nodes[id - 1].pos)
 }
-partial fun meNode(ir: &MpIR, s: &mut MeLocal, f: &MpForm, x: &MpNode) {
-  val traps = when (f) {
-    is MpForm.Binary -> mpCanTrap(f.op)
-    is MpForm.Cast -> f.kind == "checked"
-    is MpForm.Call -> {
-      s.calls.push(MdName(x.pos, f.callee.share()))
-      if (mpStarts(f.callee, "clv\$locked\$")) { s.flags[1] = true }
-      false
-    }
-    is MpForm.SliceOp -> {
-      if (f.op.kind == "atomic") { s.flags[1] = true }
-      f.checked
-    }
-    is MpForm.Index -> f.checked
-    is MpForm.PIndex -> f.checked
-    is MpForm.Sub -> f.checked
-    is MpForm.Records -> f.checked
-    is MpForm.While -> f.hasMeasure
-    is MpForm.ForChunks -> mpChunkCount(ir, x) > 1
-    MpForm.UnwrapFail -> true
-    else -> false
-  }
-  if (traps) { s.flags[0] = true }
+partial fun meNode(s: &mut MeLocal, f: &MpForm, p: MpPos) {
+  if (f is MpForm.Call) { s.calls.push(MdName(p, f.callee.share())) }
+  if (meShares(f)) { s.shared = true }
 }
-partial fun meLocalOf(ir: &MpIR, f: &MpFunc): MeLocal {
-  var s = meLocal()
-  meSum(ir, s, f.body)
-  for (i in 0u64 until f.pres.len) { meSum(ir, s, f.pres[i].clause) }
-  if (f.flags.isExtern || f.pres.len > 0 || f.decreasesList.len > 0) { s.flags[0] = true }
-  s
+// The least fixed point over the calls. A name stands for its first declaration.
+suspend fun mpEffectsInfer(p: &MpProgram, jobs: U64): MeTable {
+  val index = mpFuncMap(p.funcs)
+  val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_EFFECT, index.share()), jobs)
+  meInfer(p.funcs, index, scan)
 }
-partial fun meFirst(fs: &Buf<MpFunc>): Map<String, U64> {
-  var index = Map<String, U64>()
+partial fun meInfer(fs: &Buf<MpFunc>, index: MpNameMap, scan: MpRecs): MeTable {
+  var effects = Buf<U8>.withCapacity(fs.len)
+  var first = Buf<U64>.withCapacity(fs.len)
   for (i in 0u64 until fs.len) {
-    val n = fs[i].name.share()
-    if ((index.get(n) ?: 0u64) == 0) { index.set(n, i + 1) }
+    val own = scan.get(i, 0)
+    var e = 0u8
+    if (fs[i].flags.isPartial) { e = e | EF_PARTIAL }
+    if (fs[i].flags.isSuspend) { e = e | EF_SUSPEND }
+    if ((own & ME_TRAP) != 0 || fs[i].flags.isExtern || fs[i].pres.len != 0 || fs[i].decreasesList.len != 0) { e = e | EF_ABORT }
+    if ((own & ME_SHARED) != 0 || mpStarts(fs[i].name, "clv\$locked\$")) { e = e | EF_SHARED }
+    effects.push(e)
+    first.push(index.find(fs[i].name) - 1)
   }
-  index
-}
-// Both least fixed points have the same edges. Resolve the first occurrence
-// of each name once, then update all entries from the preceding round.
-partial fun mpEffectsInfer(p: &MpProgram): Buf<MeEffect> = meInfer(p, meFirst(p.funcs))
-partial fun meInfer(p: &MpProgram, index: &Map<String, U64>): Buf<MeEffect> {
-  var cur = Buf<MeEffect>()
-  var edges = Buf<Buf<U64>>()
-  var first = Buf<U64>()
-  for (i in 0u64 until p.funcs.len) {
-    val f = p.funcs[i].share()
-    val l = meLocalOf(p.ir, f)
-    val e = MpEff(f.flags.isPartial, f.flags.isSuspend, l.flags[0])
-    cur.push(MeEffect(f.name.share(), e, l.flags[1] || mpStarts(f.name, "clv\$locked\$")))
-    first.push(index.get(f.name)!! - 1)
-    var ks = Buf<U64>()
-    for (j in 0u64 until l.calls.len) {
-      val k = index.get(l.calls[j].name) ?: 0u64
-      if (k != 0) { ks.push(k - 1) }
-    }
-    edges.push(ks)
-  }
-  for (round in 0u64 until p.funcs.len + 1) {
-    var changed = false
-    var next = Buf<MeEffect>()
-    for (i in 0u64 until cur.len) {
-      val base = cur[first[i]].share()
-      var e = base.eff
-      var sh = base.shared
-      for (j in 0u64 until edges[i].len) {
-        val a = cur[edges[i][j]].share()
-        e =
-          MpEff(e.isPartial || a.eff.isPartial, e.suspend || a.eff.suspend, e.abort || a.eff.abort)
-        sh = sh || a.shared
+  var changed = true
+  while (changed) {
+    changed = false
+    for (i in 0u64 until fs.len) {
+      if (first[i] == i) {
+        val e = meJoin(scan, effects, i, effects[i])
+        if (e != effects[i]) { effects[i] = e; changed = true }
       }
-      if (e.isPartial != base.eff.isPartial || e.suspend != base.eff.suspend || e.abort != base.eff.abort || sh != base.shared) { changed = true }
-      next.push(MeEffect(base.name.share(), e, sh))
     }
-    cur = next
-    if (!changed) { break }
   }
-  cur
+  for (i in 0u64 until fs.len) { if (first[i] != i) { effects[i] = meJoin(scan, effects, i, effects[first[i]]) } }
+  MeTable(index, effects, scan)
+}
+partial fun meJoin(scan: &MpRecs, effects: &Buf<U8>, i: U64, own: U8): U8 {
+  var e = own
+  for (k in 2u64 until scan.size(i)) {
+    val j = scan.get(i, k)
+    if (j != 0) { e = e | effects[j - 1] }
+  }
+  e
+}
+// Does the body of function i call something that it may not? Then meCheck tells what.
+partial fun meBadBody(t: &MeTable, i: U64, isPartial: Bool): Bool {
+  val bad = if (isPartial) EF_SUSPEND else EF_SUSPEND | EF_PARTIAL
+  for (k in 0u64 until t.scan.get(i, 1)) {
+    val j = t.scan.get(i, 2 + k)
+    if (j != 0 && meHas(t.effects[j - 1], bad)) { return true }
+  }
+  false
 }
 partial fun meCheck(
   p: &MpProgram,
-  index: &Map<String, U64>,
-  table: &Buf<MeEffect>,
+  table: &MeTable,
   what: &String,
   pos: MpPos,
   id: U64,
   isPartial: Bool,
   noShared: Bool
 ): String {
-  var l = meLocal()
+  var l = MeLocal(false, Buf<MdName>())
   meSum(p.ir, l, id)
   for (i in 0u64 until l.calls.len) {
     val a = l.calls[i].share()
-    val j = index.get(a.name) ?: 0u64
+    val j = table.index.find(a.name)
     if (j != 0) {
-      val e = table[j - 1].eff
-      if (!isPartial && e.isPartial) { return mpError(
+      val e = table.effects[j - 1]
+      if (!isPartial && meHas(e, EF_PARTIAL)) { return mpError(
         a.pos,
         "${what} is logic and cannot call partial fun ${a.name}"
       ) }
-      if (e.suspend) {
+      if (meHas(e, EF_SUSPEND)) {
         if (isPartial) { return mpError(
           a.pos,
           "partial fun ${what} cannot call suspend fun ${a.name}: only a suspend fun can (SPEC-v3 §10.2)"
@@ -135,14 +127,14 @@ partial fun meCheck(
     }
   }
   if (noShared) {
-    if (l.flags[1]) { return mpError(
+    if (l.shared) { return mpError(
       pos,
       "${what} cannot use `Atomic` or `Locked` shared state (SPEC-v3 §10.12)"
     ) }
     for (i in 0u64 until l.calls.len) {
       val a = l.calls[i].share()
-      val j = index.get(a.name) ?: 0u64
-      if (j != 0 && table[j - 1].shared) { return mpError(
+      val j = table.index.find(a.name)
+      if (j != 0 && meHas(table.effects[j - 1], EF_SHARED)) { return mpError(
         a.pos,
         "${what} cannot call `${a.name}`, which uses `Atomic` or `Locked` shared state (SPEC-v3 §10.12)"
       ) }
@@ -150,82 +142,51 @@ partial fun meCheck(
   }
   ""
 }
-partial fun mpEffectsRun(p: &MpProgram): Result<MpProgram, String> {
-  val index = meFirst(p.funcs)
-  val table = meInfer(p, index)
+suspend fun mpEffectsRun(input: MpProgram, jobs: U64): Result<MpProgram, String> {
+  var p = input
+  val table = mpEffectsInfer(p, jobs)
   var fs = Buf<MpFunc>()
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
-    if (f.flags.isPartial || !f.flags.isSuspend) {
+    if ((f.flags.isPartial || !f.flags.isSuspend) && meBadBody(table, i, f.flags.isPartial)) {
       val what = if (f.flags.isPartial) f.name.share() else "fun ${f.name}"
-      val err = meCheck(p, index, table, what, f.pos, f.body, f.flags.isPartial, false)
+      val err = meCheck(p, table, what, f.pos, f.body, f.flags.isPartial, false)
       if (err != "") { return Err(err) }
     }
     for (j in 0u64 until f.pres.len) {
       val r = f.pres[j].share()
       val err =
-        meCheck(p, index, table, "the `requires` clause of ${f.name}", r.pos, r.clause, false, true)
+        meCheck(p, table, "the `requires` clause of ${f.name}", r.pos, r.clause, false, true)
       if (err != "") { return Err(err) }
     }
     for (j in 0u64 until f.posts.len) {
       val r = f.posts[j].share()
       val err =
-        meCheck(p, index, table, "the `ensures` clause of ${f.name}", r.pos, r.claim, false, true)
+        meCheck(p, table, "the `ensures` clause of ${f.name}", r.pos, r.claim, false, true)
       if (err != "") { return Err(err) }
     }
     for (j in 0u64 until f.loopInvs.len) {
       val r = f.loopInvs[j].share()
       val err =
-        meCheck(p, index, table, "the `invariant` clause in ${f.name}", r.pos, r.claim, false, true)
+        meCheck(p, table, "the `invariant` clause in ${f.name}", r.pos, r.claim, false, true)
       if (err != "") { return Err(err) }
     }
-    val eff = table[index.get(f.name)!! - 1].eff
-    fs.push(MpFunc(
-      f.pos,
-      f.name.share(),
-      f.params.share(),
-      f.ret,
-      f.body,
-      f.flags.share(),
-      f.pres.share(),
-      f.posts.share(),
-      f.loopInvs.share(),
-      f.retLabels,
-      f.bindLabels.share(),
-      f.decreasesList.share(),
-      f.recGroup.share(),
-      eff,
-      f.tparams.share(),
-      f.instOf.share(),
-      f.bounds.share(),
-      f.hostSig.share()
-    ))
+    val e = table.effects[table.index.find(f.name) - 1]
+    fs.push(f.withEff(MpEff(meHas(e, EF_PARTIAL), meHas(e, EF_SUSPEND), meHas(e, EF_ABORT))))
   }
   for (i in 0u64 until p.laws.len) {
     val l = p.laws[i].share()
-    val err = meCheck(p, index, table, "law ${l.name}", l.pos, l.claim, false, true)
+    val err = meCheck(p, table, "law ${l.name}", l.pos, l.claim, false, true)
     if (err != "") { return Err(err) }
   }
   for (i in 0u64 until p.ctFuncs.len) {
     val a = p.ctFuncs[i].share()
     val err =
-      meCheck(p, index, table, "the initializer of const ${a.name}", a.f.pos, a.f.body, false, true)
+      meCheck(p, table, "the initializer of const ${a.name}", a.f.pos, a.f.body, false, true)
     if (err != "") { return Err(err) }
   }
-  Ok(MpProgram(
-    p.ir.share(),
-    p.datas.share(),
-    fs,
-    p.consts.share(),
-    p.laws.share(),
-    p.ctFuncs.share(),
-    p.generics.share(),
-    p.instances.share(),
-    p.traits.share(),
-    p.impls.share(),
-    p.genericImpls.share(),
-    p.caps.share()
-  ))
+  p.funcs = fs
+  Ok(p)
 }
 partial fun meRender(e: MpEff): String {
   var s = if (e.isPartial) "partial" else ""
