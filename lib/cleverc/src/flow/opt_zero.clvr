@@ -25,7 +25,7 @@ partial fun mfBufWrite(i: &FI): FOp {
   if (i is FI.CopyBytes) { return i.dst.base }
   mfAbsent()
 }
-data MfZero(val size: Buf<U64>,val root: Buf<U64>,val candidate: Buf<U8>)
+data MfZero(val size: Buf<U64>,val root: Buf<U64>,val candidate: Buf<U8>,val dropped: Bool)
 partial fun MfZero.wr(&this,i: &FI,z: &mut Buf<U8>) {
   val p = mfBufWrite(i)
   if (p.w == 0) { z[this.root[p.v.truncU64()]] = 0 }
@@ -47,7 +47,7 @@ partial fun MfZero.killBody(&this,bs: &Buf<Buf<FI>>,id: U64,z: &mut Buf<U8>) {
   val n = bs[id].len
   for (j in 0u64 until n) { this.killInst(bs,bs[id][j],z) }
 }
-partial fun MfZero.body(&this,bs: &mut Buf<Buf<FI>>,id: U64,z0: Bytes): U64 {
+partial fun MfZero.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,z0: Bytes): U64 {
   var z = z0
   val xs = bs[id].share()
   var out = Buf<FI>.withCapacity(xs.len)
@@ -62,7 +62,7 @@ partial fun MfZero.body(&this,bs: &mut Buf<Buf<FI>>,id: U64,z0: Bytes): U64 {
         if (i.dst.base.w == 0 && i.dst.index.w == 255 && i.dst.offset == 0 && i.byte == 0) {
           val d = i.dst.base.v.truncU64()
           if (this.candidate[d] == 1 && this.size[d] == i.size) {
-            if (z[d] == 0) { out.push(i.share()); z[d] = 1 }
+            if (z[d] == 0) { out.push(i.share()); z[d] = 1 } else { this.dropped = true }
           } else { out.push(i.share()); this.wr(i,z) }
         } else { out.push(i.share()); this.wr(i,z) }
       }
@@ -101,7 +101,7 @@ partial fun MfZero.body(&this,bs: &mut Buf<Buf<FI>>,id: U64,z0: Bytes): U64 {
 }
 partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
   val n = mfNext(f)
-  var s = MfZero(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U8>.zeros(n))
+  var s = MfZero(Buf<U64>.zeros(n),Buf<U64>.zeros(n),Buf<U8>.zeros(n),false)
   var found = false
   for (j in 0u64 until bs[f.body].len) {
     val i = bs[f.body][j].share()
@@ -137,6 +137,10 @@ partial fun mfDropZeroFills(bs: &mut Buf<Buf<FI>>,f: &mut FFunc) {
   for (j in 0u64 until ps.len) { mfNonBase(bs[ps[j].id][ps[j].index],alias,escapes) }
   for (j in 0u64 until escapes.len) { s.candidate[s.root[escapes[j]]] = 0 }
   for (j in 0u64 until n) {
-    if (s.candidate[j] == 1) { f.body = s.body(bs,f.body,Buf<U8>.zeros(n)); return }
+    if (s.candidate[j] == 1) {
+      val b = s.body(bs,f.body,Buf<U8>.zeros(n))
+      if (s.dropped) { f.body = b }
+      return
+    }
   }
 }
