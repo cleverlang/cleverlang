@@ -1,0 +1,555 @@
+package cleverc
+
+import self.core.*
+import self.core_passes.*
+import self.flow.{FlowIndex,flowIndex,mfMin64}
+
+// WirePass.passFuncs on several threads. A task hands back flat data only and may not share what
+// it borrows, so a worker writes the nodes of some functions that follow each other as words. The
+// parent reads the messages in the order of the program: a node is a few words of a stream that it
+// reads once, and a name, which a message has only once, is shared instead of made again for each
+// node. The numbers of nodes and primitives are those of a single pass (nodes.clvr).
+//
+//   message   chunk, nodes, roots, primitives, names; lengths of the names; names; primitives (4
+//             names each); roots; origins; nodes
+//   node      tag | flag << 7 | children << 8, type, line, column, what the form has, children
+
+// expressions, statements and places that are worth another thread
+const PJ_GRAIN: U64 = 16000u64
+const PJ_CHUNK: U64 = 32u64
+const PJ_MOST: U64 = 12u64
+
+data PassOut(val w: Buf<U32>,val names: FlowIndex,val prims: FlowIndex,val primNames: Buf<U32>,val origin: Buf<U32>,
+  val roots: Buf<U32>,val nodes: U64)
+partial fun passOut(): PassOut = PassOut(Buf<U32>(),flowIndex(256),flowIndex(16),Buf<U32>(),Buf<U32>(),Buf<U32>(),0)
+partial fun PassOut.known(&mut this,x: &Bytes): U32 {
+  var k = this.names.find(x)
+  if (k == 0) { k = this.names.add(x) }
+  (k-1).truncU32()
+}
+partial fun PassOut.name(&mut this,x: &Bytes) { val k = this.known(x); this.w.push(k) }
+partial fun PassOut.text(&mut this,x: String) { this.name(x.utf8) }
+partial fun PassOut.long(&mut this,x: U64) { this.w.push(x.truncU32()); this.w.push((x >> 32).truncU32()) }
+partial fun PassOut.prim(&mut this,p: &Prim): U32 {
+  var k = this.prims.find(p.key)
+  if (k == 0) {
+    k = this.prims.add(p.key)
+    val key = this.known(p.key)
+    val name = this.known(p.name)
+    val kind = this.known(p.kind)
+    val sel = this.known(p.ctSelect)
+    this.primNames.push(key); this.primNames.push(name); this.primNames.push(kind); this.primNames.push(sel)
+  }
+  k.truncU32()
+}
+// A node begins; what its form has comes next, then `end`.
+partial fun PassOut.node(&mut this,tag: U32,flag: Bool,ty: U64,p: Pos,kids: &MpKids) {
+  this.w.push(tag | (if (flag) 128u32 else 0u32) | (kids.len.truncU32() << 8))
+  this.w.push(ty.truncU32())
+  this.w.push(p.line.truncU32())
+  this.w.push(p.col.truncU32())
+}
+partial fun PassOut.end(&mut this,kids: &MpKids): U64 {
+  for (j in 0u64 until kids.len) { this.w.push(kids[j].truncU32()) }
+  this.nodes += 1
+  this.nodes
+}
+partial fun PassOut.plain(&mut this,tag: U32,flag: Bool,ty: U64,p: Pos,kids: &MpKids): U64 {
+  this.node(tag,flag,ty,p,kids)
+  this.end(kids)
+}
+partial fun PassOut.one(&mut this,tag: U32,ty: U64,p: Pos,name: &Bytes,kids: &MpKids): U64 {
+  this.node(tag,false,ty,p,kids)
+  this.name(name)
+  this.end(kids)
+}
+partial fun PassOut.note(&mut this,node: U64,id: U64) { while (this.origin.len < node) { this.origin.push(id.truncU32()) } }
+partial fun PassOut.expr(&mut this,a: &CoreArena,id: U64): U64 {
+  val r = this.exprNew(a,a.exprs[id])
+  this.note(r,id)
+  r
+}
+partial fun PassOut.exprNew(&mut this,a: &CoreArena,x: &Expr): U64 {
+  var kids = mpNoKids()
+  val none = Pos(0,0)
+  when (x) {
+    is Expr.Lit -> {
+      this.node(0,false,x.ty+1,none,kids)
+      this.long(x.value.truncU64())
+      this.long((x.value >> 64).truncU64())
+      return this.end(kids)
+    }
+    is Expr.BoolLit -> { return this.plain(1,x.value,x.ty+1,none,kids) }
+    is Expr.Unit -> { return this.plain(2,false,x.ty+1,none,kids) }
+    is Expr.Var -> {
+      this.node(3,false,x.ty+1,none,kids)
+      this.name(x.name)
+      this.text(passBorrowMode(x.mode))
+      return this.end(kids)
+    }
+    is Expr.Const -> { return this.one(4,x.ty+1,none,x.name,kids) }
+    is Expr.Unary -> {
+      kids.push(this.expr(a,x.arg))
+      return this.one(5,x.ty+1,none,passUnOp(x.op).utf8,kids)
+    }
+    is Expr.Binary -> {
+      kids.push(this.expr(a,x.lhs))
+      kids.push(this.expr(a,x.rhs))
+      return this.one(6,x.ty+1,x.pos,passBinOp(x.op).utf8,kids)
+    }
+    is Expr.Cast -> {
+      kids.push(this.expr(a,x.arg))
+      return this.one(7,x.ty+1,none,passCastKind(x.kind).utf8,kids)
+    }
+    is Expr.Intrinsic -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.expr(a,x.args[i])) }
+      return this.one(8,x.ty+1,none,passIntrinsic(x.op).utf8,kids)
+    }
+    is Expr.Call -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.callArg(a,x.args[i])) }
+      return this.one(9,x.ty+1,x.pos,x.callee,kids)
+    }
+    is Expr.Field -> {
+      kids.push(this.expr(a,x.recv))
+      this.node(10,false,x.ty+1,none,kids)
+      this.name(x.record)
+      this.name(x.name)
+      this.long(x.index)
+      return this.end(kids)
+    }
+    is Expr.Index -> {
+      kids.push(this.expr(a,x.arr))
+      kids.push(this.expr(a,x.idx))
+      return this.plain(11,x.checked,x.ty+1,x.pos,kids)
+    }
+    is Expr.Record -> {
+      for (i in 0u64 until x.fields.len) { kids.push(this.expr(a,x.fields[i])) }
+      return this.one(12,x.ty+1,none,x.name,kids)
+    }
+    is Expr.ArrayLit -> {
+      for (i in 0u64 until x.elems.len) { kids.push(this.expr(a,x.elems[i])) }
+      return this.plain(13,false,x.ty+1,none,kids)
+    }
+    is Expr.ArrayRepeat -> {
+      kids.push(this.expr(a,x.elem))
+      this.node(14,false,x.ty+1,none,kids)
+      this.long(x.count)
+      return this.end(kids)
+    }
+    is Expr.Ite -> {
+      kids.push(this.expr(a,x.cond))
+      kids.push(this.expr(a,x.thenE))
+      kids.push(this.expr(a,x.elseE))
+      return this.plain(15,false,x.ty+1,none,kids)
+    }
+    is Expr.Block -> {
+      for (i in 0u64 until x.stmts.len) { kids.push(this.stmt(a,x.stmts[i])) }
+      kids.push(this.expr(a,x.result))
+      return this.plain(16,false,x.ty+1,none,kids)
+    }
+    is Expr.Unreachable -> { return this.plain(17,false,x.ty+1,none,kids) }
+    is Expr.Prim -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.expr(a,x.args[i])) }
+      val prim = this.prim(x.p)
+      this.node(18,coreEq(x.p.kind,b"expect"),x.ty+1,none,kids)
+      this.w.push(prim)
+      return this.end(kids)
+    }
+    is Expr.Tuple -> {
+      for (i in 0u64 until x.elems.len) { kids.push(this.expr(a,x.elems[i])) }
+      return this.plain(19,false,x.ty+1,none,kids)
+    }
+    is Expr.OfPlace -> {
+      kids.push(this.place(a,x.p))
+      return this.plain(20,false,x.ty+1,none,kids)
+    }
+    is Expr.SliceOp -> {
+      for (i in 0u64 until x.places.len) { kids.push(this.place(a,x.places[i])) }
+      for (i in 0u64 until x.args.len) { kids.push(this.expr(a,x.args[i])) }
+      val op = passSliceOp(x.op)
+      this.node(21,x.checked,x.ty+1,x.pos,kids)
+      this.name(op.kind.utf8)
+      this.long(op.w)
+      this.long(op.n)
+      this.w.push((if (op.bigEndian) 1u32 else 0u32) | (if (op.elems) 2u32 else 0u32))
+      this.long(op.ty)
+      this.name(op.atomicOp.utf8)
+      this.w.push(op.bytes.len.truncU32())
+      for (j in 0u64 until op.bytes.len) { this.w.push(op.bytes[j].toU32()) }
+      return this.end(kids)
+    }
+    is Expr.Construct -> {
+      for (i in 0u64 until x.args.len) { kids.push(this.expr(a,x.args[i])) }
+      this.node(22,false,x.ty+1,none,kids)
+      this.long(x.variant)
+      return this.end(kids)
+    }
+    is Expr.Cases -> {
+      kids.push(this.expr(a,x.scrut))
+      for (i in 0u64 until x.arms.len) {
+        val one = mpOneKid(this.expr(a,x.arms[i].body))
+        this.node(26,false,0,none,one)
+        this.w.push(x.arms[i].variants.len.truncU32())
+        for (j in 0u64 until x.arms[i].variants.len) { this.long(x.arms[i].variants[j]) }
+        kids.push(this.end(one))
+      }
+      val opt = x.fallback
+      if (opt != null) { kids.push(this.expr(a,opt)) }
+      return this.plain(23,x.fallback != null,x.ty+1,none,kids)
+    }
+    is Expr.VariantField -> {
+      kids.push(this.expr(a,x.e))
+      this.node(24,false,x.ty+1,none,kids)
+      this.long(x.variant)
+      this.long(x.field)
+      return this.end(kids)
+    }
+    is Expr.UnwrapFail -> { return this.plain(25,false,x.ty+1,x.pos,kids) }
+  }
+}
+partial fun PassOut.callArg(&mut this,a: &CoreArena,x: CallArg): U64 {
+  val child = when (x) {
+    is CallArg.Val -> this.expr(a,x.e)
+    is CallArg.RefTemp -> this.expr(a,x.e)
+    is CallArg.Ref -> this.place(a,x.p)
+    is CallArg.RefMut -> this.place(a,x.p)
+  }
+  val tag = when (x) {
+    is CallArg.Val -> 27u32
+    is CallArg.Ref -> 28u32
+    is CallArg.RefMut -> 29u32
+    is CallArg.RefTemp -> 30u32
+  }
+  this.plain(tag,false,0,Pos(0,0),mpOneKid(child))
+}
+partial fun PassOut.place(&mut this,a: &CoreArena,id: U64): U64 {
+  val r = this.placeNew(a,a.places[id])
+  this.note(r,id)
+  r
+}
+partial fun PassOut.placeNew(&mut this,a: &CoreArena,x: &Place): U64 {
+  var kids = mpNoKids()
+  val none = Pos(0,0)
+  when (x) {
+    is Place.Var -> {
+      this.node(31,false,x.ty+1,none,kids)
+      this.name(x.name)
+      this.text(passBorrowMode(x.mode))
+      return this.end(kids)
+    }
+    is Place.Const -> { return this.one(32,x.ty+1,none,x.name,kids) }
+    is Place.Index -> {
+      kids.push(this.place(a,x.base))
+      kids.push(this.expr(a,x.idx))
+      return this.plain(33,x.checked,x.ty+1,x.pos,kids)
+    }
+    is Place.Field -> {
+      kids.push(this.place(a,x.base))
+      this.node(34,false,x.ty+1,none,kids)
+      this.name(x.record)
+      this.name(x.name)
+      this.long(x.index)
+      return this.end(kids)
+    }
+    is Place.Sub -> {
+      kids.push(this.place(a,x.base))
+      kids.push(this.expr(a,x.off))
+      kids.push(this.expr(a,x.n))
+      return this.plain(35,x.checked,x.ty+1,x.pos,kids)
+    }
+    is Place.Records -> {
+      kids.push(this.place(a,x.base))
+      kids.push(this.expr(a,x.off))
+      kids.push(this.expr(a,x.n))
+      return this.plain(36,x.checked,x.ty+1,x.pos,kids)
+    }
+    is Place.VariantField -> {
+      kids.push(this.place(a,x.base))
+      this.node(37,false,x.ty+1,none,kids)
+      this.long(x.variant)
+      this.long(x.field)
+      return this.end(kids)
+    }
+  }
+}
+partial fun PassOut.stmt(&mut this,a: &CoreArena,id: U64): U64 {
+  val r = this.stmtNew(a,a.stmts[id])
+  this.note(r,id)
+  r
+}
+partial fun PassOut.stmtNew(&mut this,a: &CoreArena,x: &Stmt): U64 {
+  var kids = mpNoKids()
+  when (x) {
+    is Stmt.Let -> {
+      kids.push(this.expr(a,x.init))
+      this.node(38,x.mutable,x.ty+1,x.pos,kids)
+      this.name(x.name)
+      return this.end(kids)
+    }
+    is Stmt.Assign -> {
+      kids.push(this.place(a,x.place))
+      kids.push(this.expr(a,x.value))
+      return this.plain(39,false,0,x.pos,kids)
+    }
+    is Stmt.ForRange -> {
+      kids.push(this.expr(a,x.lo))
+      kids.push(this.expr(a,x.hi))
+      for (i in 0u64 until x.body.len) { kids.push(this.stmt(a,x.body[i])) }
+      this.node(40,false,0,x.pos,kids)
+      this.name(x.varName)
+      this.long(x.w.bits())
+      return this.end(kids)
+    }
+    is Stmt.Ret -> {
+      kids.push(this.expr(a,x.value))
+      return this.plain(41,false,0,x.pos,kids)
+    }
+    is Stmt.Expr -> {
+      kids.push(this.expr(a,x.e))
+      return this.plain(42,false,0,x.pos,kids)
+    }
+    is Stmt.LetTuple -> {
+      kids.push(this.expr(a,x.init))
+      this.node(43,false,0,x.pos,kids)
+      this.w.push(x.names.len.truncU32())
+      for (i in 0u64 until x.names.len) {
+        this.optional(x.names[i].name)
+        this.long(x.names[i].ty+1)
+      }
+      return this.end(kids)
+    }
+    is Stmt.ForChunks -> {
+      for (i in 0u64 until x.srcs.len) {
+        val one = mpOneKid(this.place(a,x.srcs[i].src))
+        this.node(47,false,x.srcs[i].elem+1,Pos(0,0),one)
+        this.name(x.srcs[i].name)
+        this.long(x.srcs[i].n)
+        this.text(passBorrowMode(x.srcs[i].mode))
+        kids.push(this.end(one))
+      }
+      for (i in 0u64 until x.body.len) { kids.push(this.stmt(a,x.body[i])) }
+      this.node(44,false,0,x.pos,kids)
+      this.text(passParMode(x.parMode))
+      this.name(x.idx)
+      return this.end(kids)
+    }
+    is Stmt.While -> {
+      kids.push(this.expr(a,x.cond))
+      val opt = x.measure
+      if (opt != null) { kids.push(this.expr(a,opt)) }
+      for (i in 0u64 until x.body.len) { kids.push(this.stmt(a,x.body[i])) }
+      return this.plain(45,x.measure != null,0,x.pos,kids)
+    }
+    is Stmt.Brk -> { return this.plain(46,false,0,x.pos,kids) }
+  }
+}
+partial fun PassOut.optional(&mut this,x: &Bytes?) {
+  when (x) {
+    is Some -> this.name(x.value)
+    null -> this.name(Bytes())
+  }
+}
+partial fun PassOut.root(&mut this,a: &CoreArena,id: U64) { val r = this.expr(a,id); this.roots.push(r.truncU32()) }
+// The roots of a function, in the order in which passFunc takes them.
+partial fun PassOut.func(&mut this,a: &CoreArena,x: &Func) {
+  val body = x.body
+  if (body != null) { this.root(a,body) }
+  for (i in 0u64 until x.preconditions.len) { this.root(a,x.preconditions[i].clause) }
+  for (i in 0u64 until x.postconditions.len) { this.root(a,x.postconditions[i].claim) }
+  for (i in 0u64 until x.loopInvs.len) { this.root(a,x.loopInvs[i].claim) }
+  for (i in 0u64 until x.decreaseBy.len) { this.root(a,x.decreaseBy[i]) }
+}
+partial fun PassOut.finish(&this,chunk: U64): Buf<U32> {
+  var bytes = 0u64
+  for (j in 0u64 until this.names.keys.len) { bytes += this.names.keys[j].len }
+  var out = Buf<U32>.withCapacity(5+2*this.names.keys.len+bytes/4+this.primNames.len+this.roots.len+this.origin.len+this.w.len)
+  out.push(chunk.truncU32())
+  out.push(this.nodes.truncU32())
+  out.push(this.roots.len.truncU32())
+  out.push(this.prims.keys.len.truncU32())
+  out.push(this.names.keys.len.truncU32())
+  for (j in 0u64 until this.names.keys.len) { out.push(this.names.keys[j].len.truncU32()) }
+  for (j in 0u64 until this.names.keys.len) {
+    val n = this.names.keys[j].len
+    var p = 0u64
+    while (p+4 <= n) { out.push(this.names.keys[j].loadLe32(p)); p += 4 }
+    if (p < n) {
+      var x = 0u32
+      for (k in p until n) { x = x | (this.names.keys[j][k].toU32() << (8*(k-p)).truncU32()) }
+      out.push(x)
+    }
+  }
+  out.append(this.primNames)
+  out.append(this.roots)
+  out.append(this.origin)
+  out.append(this.w)
+  out
+}
+suspend fun passWork(a: &CoreArena,xs: &Buf<Func>,next: &Atomic<U64>,done: &Channel<Buf<U32>>) {
+  while (true) {
+    val lo = next.fetchAdd(PJ_CHUNK)
+    if (lo >= xs.len) { return }
+    var o = passOut()
+    for (i in lo until mfMin64(lo+PJ_CHUNK,xs.len)) { o.func(a,xs[i]) }
+    done.send(o.finish(lo/PJ_CHUNK))
+  }
+}
+
+data PassIn(val w: Buf<U32>,val at: U64,val names: Buf<String>)
+partial fun PassIn.next(&mut this): U64 {
+  val x = this.w[this.at].toU64()
+  this.at += 1
+  x
+}
+partial fun PassIn.long(&mut this): U64 {
+  val x = this.next()
+  x | (this.next() << 32)
+}
+partial fun PassIn.name(&mut this): String {
+  val k = this.next()
+  this.names[k].share()
+}
+partial fun PassIn.form(&mut this,tag: U64,flag: Bool,prims: &Buf<U64>): MpForm {
+  when (tag) {
+    0 -> { val x = this.long(); MpForm.Lit(x.toU128() | (this.long().toU128() << 64)) }
+    1 -> MpForm.BoolLit(flag)
+    2 -> MpForm.UnitE
+    3 -> { val x = this.name(); MpForm.Var(x,this.name()) }
+    4 -> MpForm.Const(this.name())
+    5 -> MpForm.Unary(this.name())
+    6 -> MpForm.Binary(this.name())
+    7 -> MpForm.Cast(this.name())
+    8 -> MpForm.Intrinsic(this.name())
+    9 -> MpForm.Call(this.name())
+    10 -> { val x = this.name(); val y = this.name(); MpForm.Field(x,y,this.long()) }
+    11 -> MpForm.Index(flag)
+    12 -> MpForm.Record(this.name())
+    13 -> MpForm.ArrayLit
+    14 -> MpForm.ArrayRepeat(this.long())
+    15 -> MpForm.Ite
+    16 -> MpForm.Block
+    17 -> MpForm.Unreachable
+    18 -> { val x = this.next(); MpForm.Prim(prims[x-1],flag) }
+    19 -> MpForm.Tuple
+    20 -> MpForm.OfPlace
+    21 -> {
+      val kind = this.name()
+      val w = this.long()
+      val n = this.long()
+      val bits = this.next()
+      val ty = this.long()
+      val atomicOp = this.name()
+      val len = this.next()
+      var bytes = Bytes()
+      for (j in 0u64 until len) { bytes.push(this.next().truncU8()) }
+      MpForm.SliceOp(mpOneOp(MpOp(kind,w,n,bits%2 != 0,bits/2 != 0,bytes,ty,atomicOp)),flag)
+    }
+    22 -> MpForm.Construct(this.long())
+    23 -> MpForm.Cases(flag)
+    24 -> { val x = this.long(); MpForm.VariantField(x,this.long()) }
+    25 -> MpForm.UnwrapFail
+    26 -> {
+      val n = this.next()
+      var vs = Buf<U64>()
+      for (j in 0u64 until n) { vs.push(this.long()) }
+      MpForm.Arm(vs)
+    }
+    27 -> MpForm.ValArg
+    28 -> MpForm.RefArg
+    29 -> MpForm.RefMutArg
+    30 -> MpForm.RefTemp
+    31 -> { val x = this.name(); MpForm.PVar(x,this.name()) }
+    32 -> MpForm.PConst(this.name())
+    33 -> MpForm.PIndex(flag)
+    34 -> { val x = this.name(); val y = this.name(); MpForm.PField(x,y,this.long()) }
+    35 -> MpForm.Sub(flag)
+    36 -> MpForm.Records(flag)
+    37 -> { val x = this.long(); MpForm.PVariantField(x,this.long()) }
+    38 -> MpForm.Let(this.name(),flag)
+    39 -> MpForm.Assign
+    40 -> { val x = this.name(); MpForm.ForRange(x,this.long()) }
+    41 -> MpForm.Ret
+    42 -> MpForm.Expr
+    43 -> {
+      val n = this.next()
+      var ns = Buf<MpBinding>()
+      for (j in 0u64 until n) { val x = this.name(); ns.push(MpBinding(x,this.long())) }
+      MpForm.LetTuple(ns)
+    }
+    44 -> { val x = this.name(); MpForm.ForChunks(x,this.name()) }
+    45 -> MpForm.While(flag)
+    46 -> MpForm.Brk
+    else -> { val x = this.name(); val n = this.long(); MpForm.Chunk(x,n,this.name()) }
+  }
+}
+// The nodes of a message go behind those there are; its roots, to `given`.
+partial fun WirePass.take(&mut this,b: Buf<U32>) {
+  var r = PassIn(b,1,Buf<String>())
+  val nodes = r.next()
+  val roots = r.next()
+  val prims = r.next()
+  val names = r.next()
+  var p = r.at+names
+  for (j in 0u64 until names) {
+    val len = r.next()
+    var s = Buf<U8>.withCapacity(len+3)
+    for (k in 0u64 until (len+3)/4) { s.pushLe32(r.w[p]); p += 1 }
+    s.truncate(len)
+    r.names.push(String(s))
+  }
+  r.at = p
+  var here = Buf<U64>()
+  for (j in 0u64 until prims) {
+    val key = r.name()
+    val name = r.name()
+    val kind = r.name()
+    val sel = r.name()
+    val id = this.prim(Prim(key.utf8,name.utf8,kind.utf8,sel.utf8))
+    here.push(id)
+  }
+  val base = this.ir.nodes.len
+  this.given.clear()
+  this.at = 0
+  for (j in 0u64 until roots) { this.given.push(r.next()+base) }
+  for (j in 0u64 until nodes) { this.origin.push(r.next()) }
+  for (j in 0u64 until nodes) {
+    val head = r.next()
+    val ty = r.next()
+    val line = r.next()
+    val col = r.next()
+    val form = r.form(head & 127,(head & 128) != 0,here)
+    var kids = mpNoKids()
+    for (k in 0u64 until head >> 8) { kids.push(r.next()+base) }
+    this.ir.nodes.push(MpNode(ty,MpPos(line,col),form,kids))
+  }
+}
+// WirePass.passFuncs
+suspend fun passFuncsJobs(w: &mut WirePass,a: &CoreArena,xs: &Buf<Func>,jobs: U64): Buf<MpFunc> {
+  val weight = a.exprs.len+a.stmts.len+a.places.len
+  val width = mfMin64(mfMin64(jobs,PJ_MOST),mfMin64(1+weight/PJ_GRAIN,1+xs.len/PJ_CHUNK))
+  // the numbers of nodes, types and places are 32 bits in a message
+  if (width <= 1 || weight >= 1073741824) { return w.passFuncs(a,xs) }
+  val chunks = (xs.len+PJ_CHUNK-1)/PJ_CHUNK
+  var out = Buf<MpFunc>.withCapacity(xs.len)
+  var parts = Buf<Buf<U32>>()
+  for (j in 0u64 until chunks) { parts.push(Buf<U32>()) }
+  val next = Atomic<U64>(0u64)
+  scope {
+    val done = Channel<Buf<U32>>(chunks)
+    for (j in 0u64 until width) { spawn { passWork(a,xs,next,done) } }
+    var at = 0u64
+    for (k in 0u64 until chunks) {
+      val b = done.receive()
+      parts[b[0].toU64()] = b
+      while (at < chunks && parts[at].len != 0) {
+        w.take(parts[at].share())
+        parts[at] = Buf<U32>()
+        for (i in at*PJ_CHUNK until mfMin64((at+1)*PJ_CHUNK,xs.len)) { out.push(w.passFunc(a,xs[i])) }
+        w.given.clear()
+        w.at = 0
+        at += 1
+      }
+    }
+  }
+  out
+}
