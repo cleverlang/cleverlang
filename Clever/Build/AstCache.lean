@@ -63,19 +63,19 @@ private def one (dir : FilePath) (compiler : String) (s : Pkg.Seg) (i : Nat) :
   return (← kept? dir key name) <|> some (file, toks)
 
 /-- `Pkg.parseFile` of every file of the combined source `src`, from `dir` where it is there,
-else parsed now and kept. A cache
+else parsed now and kept (`segs`: its files). A cache
 that cannot be read or written is one that has nothing. The files are read, or parsed, side by
 side; a parsed one is mapped back in from its entry, as a later build does: the objects of a
 region are shared by threads at no cost, those a task made are counted atomically. -/
-def files (dir : FilePath) (compiler src : String) : IO Files :=
-  each (Pkg.segments src).1.toArray (one dir compiler)
+def files (dir : FilePath) (compiler : String) (segs : Array Pkg.Seg) : IO Files :=
+  each segs (one dir compiler)
 
 /-- The files of `src` in the lines of the last build, whose files `last` says (`Pkg.Align`):
-those with the text they had are those that build read. `none`: it reads the same in its own lines
-(nothing the last build had is elsewhere), or cannot be read in those. -/
-def aligned (dir : FilePath) (compiler src : String) (last : Array Pkg.Place) :
-    IO (Option (Files × Pkg.Moved)) := do
-  let segs := (Pkg.segments src).1.toArray
+those with the text they had are those that build read. No `Pkg.Moved`: nothing the last build had
+is elsewhere, and these are the files in their own lines (`files`). `none`: they cannot be read in
+those of the last build. -/
+def aligned (dir : FilePath) (compiler : String) (segs : Array Pkg.Seg) (last : Array Pkg.Place) :
+    IO (Option (Files × Option Pkg.Moved)) := do
   if segs.size != last.size || segs.isEmpty then return none
   -- each file, its place then and now, and its tokens' places where it is another
   let edited ← IO.mkRef (#[] : Array (Nat × Array (Pos × Pos)))
@@ -103,9 +103,15 @@ def aligned (dir : FilePath) (compiler src : String) (last : Array Pkg.Place) :
     edited.modify (·.push (i, places))
     return some (file, there)
   let files ← each segs read
-  if (← failed.get) || !(← moved.get) then return none
+  if ← failed.get then return none
+  if !(← moved.get) then
+    let mut files := files
+    for (i, _) in ← edited.get do
+      let some s := segs[i]? | return none
+      files := files.set! i (← one dir compiler s i)
+    return some (files, none)
   let mut out := (last.zip segs).map fun (p, s) => (p, s.start, (#[] : Array (Pos × Pos)))
   for (i, ps) in ← edited.get do out := out.modify i fun (p, now, _) => (p, now, ps)
-  return some (files, { files := out })
+  return some (files, some { files := out })
 
 end Clever.Build.AstCache

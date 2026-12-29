@@ -92,8 +92,8 @@ def section_test():
     for text, name in want.items():
         check(name, text in out, out)
     # seeds are reproducible, and the rerun line reproduces the failure
-    a = sh([CLEVER, "test", fx, "--seed", "7"])
-    b = sh([CLEVER, "test", fx, "--seed", "7"])
+    a = sh([CLEVER, "test", fx, "--seed", "7", "--no-cache"])
+    b = sh([CLEVER, "test", fx, "--seed", "7", "--no-cache"])
     c = sh([CLEVER, "test", LAWS, "--seed", "7", "--json"])
     d = sh([CLEVER, "test", LAWS, "--seed", "8", "--json"])
     check("the same seed gives the same report", a == b)

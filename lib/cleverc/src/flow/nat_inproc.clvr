@@ -11,7 +11,7 @@ import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
 // opt: SSA and the first scalar round at level 2 and up. codegen: every per-function pass left.
 // build: Flow -> M. keys and flow: of an incremental build (nat_incr.clvr), the digests of the
 // functions and the Flow passes of the changed ones.
-data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U64 = 0,val inlined: U64 = 0,val codegen: U64 = 0,val join: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false,val keys: U64 = 0,val flow: U64 = 0)
+data NatStats(val build: U64 = 0,val cache: U64 = 0,val prep: U64 = 0,val opt: U64 = 0,val inlined: U64 = 0,val codegen: U64 = 0,val join: U64 = 0,val link: U64 = 0,val write: U64 = 0,val hit: Bool = false,val keys: U64 = 0,val flow: U64 = 0,val recent: Bool = false,val opened: U64 = 0)
 
 // Constants of rt/flow_fs.clvr for one target. System call numbers, then open flags
 // (FS_DIR: directory, no-follow, close-on-exec. FS_FILE: no-follow, close-on-exec,
@@ -99,11 +99,11 @@ suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FMod
 // image against the signature it remembers for the old one.
 partial fun natPublish(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,perm: U64): Result<Bool,String> {
   val tmp = "$out.tmp${c.now()}"
-  val h = fs.create(tmp.utf8,perm)
+  val h = fs.create(tmp.utf8,384)
   if (h == 0) { return Err("cannot create $out") }
   val n = fs.write(h,image)
   val closed = fs.close(h)
-  if (n != image.len || closed != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
+  if (n != image.len || closed != 0 || (perm != 384 && fs.setMode(tmp.utf8,perm) != 0) || fs.rename(tmp.utf8,out.utf8) != 0) {
     val removed = fs.remove(tmp.utf8)
     val taken = fs.takeError()
     return Err("cannot write $out")
@@ -111,21 +111,29 @@ partial fun natPublish(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,perm
   Ok(true)
 }
 
-// Copy the verified previous image to an exclusive, non-executable inode.
-// Only differing pages and the rebuilt signature are written over this copy.
-partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,dev: &DevMap): Result<Bool,String> {
-  if (dev.signature == 0 || dev.dirty.len > 64) { return natPublish(fs,c,out,image,493) }
-  val tmp = "$out.tmp${c.now()}"
-  val h = fs.create(tmp.utf8,384)
+// The clone has already been checked against the map. Without cloning,
+// seed a new inode from exactly the bytes that passed that check.
+partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,dev: &DevMap,tmp: &String,clone: U64): Result<Bool,String> {
+  if (dev.signature == 0 || dev.dirty.len > 64) {
+    if (clone != 0) { fs.close(clone); fs.remove(tmp.utf8) }
+    return natPublish(fs,c,out,image,493)
+  }
+  val h = if (clone != 0) clone else fs.create(tmp.utf8,384)
   if (h == 0) { return Err("cannot create $out") }
-  var ok = fs.write(h,dev.prev) == image.len
+  var ok = clone != 0 || fs.write(h,dev.prev) == image.len
   for (j in 0u64 until dev.dirty.len) {
     val off = dev.dirty[j]
     val n = mfMin64(4096,dev.signature-off)
     if (fs.writeAt(h,off,image.sub(off,n)) != n) { ok = false; break }
+    if (dev.selective) {
+      val hash = dev.hashStart+32*(off/4096)
+      if (fs.writeAt(h,hash,image.sub(hash,32)) != 32) { ok = false; break }
+    }
   }
-  val len = image.len-dev.signature
-  if (ok && fs.writeAt(h,dev.signature,image.sub(dev.signature,len)) != len) { ok = false }
+  if (!dev.selective) {
+    val len = image.len-dev.signature
+    if (ok && fs.writeAt(h,dev.signature,image.sub(dev.signature,len)) != len) { ok = false }
+  }
   if (fs.close(h) != 0 || !ok || fs.setMode(tmp.utf8,493) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
     val removed = fs.remove(tmp.utf8)
     val taken = fs.takeError()

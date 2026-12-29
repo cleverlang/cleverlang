@@ -124,12 +124,14 @@ partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,lits: &
 partial fun ofAllTypes(n: &Bytes): Bool =
   lprefix(n,b"clv$hrel$") || lprefix(n,b"clv$hshare$") || lprefix(n,b"clv$hdrop$") || lprefix(n,b"clv$eshare$") || lprefix(n,b"clv$edrop$") ||
   feq(n,b"clv$cell$rel") || feq(n,b"clv$cells$drain")
-data SliceNote(val why: String,val funcs: U64 = 0,val changed: U64 = 0,val bytes: U64 = 0,val split: U64 = 0,val old: U64 = 0,val fresh: U64 = 0)
+data SliceNote(val why: String,val funcs: U64 = 0,val changed: U64 = 0,val bytes: U64 = 0,val split: U64 = 0,val old: U64 = 0,val fresh: U64 = 0,val edit: SrcEdit? = null)
 // Bring the snapshot to the new source. On an error, whose text is for --time, it is unchanged.
 suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,note: &mut SliceNote): Result<Bool,String> {
   val t0 = c.now()
   val b = src.utf8
-  val e = snap.edit(b) ?: return Err("an edit outside of the bodies of plain functions")
+  val checked = note.edit.share()
+  val edit = if (checked != null) Some(checked.share()) else snap.edit(b)
+  val e = edit ?: return Err("an edit outside of the bodies of plain functions")
   if (e.dirty.len > 24) { return Err("${e.dirty.len} functions edited") }
   var s = snap.share()
   s.src = b.share()
@@ -310,7 +312,7 @@ partial fun Snap.indexFiles(&this,fs: &mut Fs,r: &MirrorRequest,begin: U64): Buf
   Some(stamps)
 }
 // Only a verified body edit may bypass the package loader.
-partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64): String? {
+partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64,note: &mut SliceNote): String? {
   if (this.files.len == 0) { return null }
   val ends = this.markers()
   if (ends.len < 2 || ends.len >= this.files.len) { return null }
@@ -334,7 +336,8 @@ partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64): String? {
     if (j < ends.len) { start = scLine(this.src,ends[j])+1 }
   }
   out.append(this.src.sub(copied,this.src.len-copied))
-  if (this.edit(out) == null) { return null }
+  val edit = this.edit(out) ?: return null
+  note.edit = Some(edit)
   this.files = now
   Some(String(out))
 }
