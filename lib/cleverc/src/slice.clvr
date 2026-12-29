@@ -213,7 +213,9 @@ data Snap(
   val slice: Bytes,
   val said: Bytes,
   // Immutable storage for packed bodies. Nonempty bodies[j] overrides its range.
-  val backing: Bytes = Bytes(), val offsets: Buf<U64> = Buf<U64>(),val files: Buf<SourceStamp> = Buf<SourceStamp>()
+  val backing: Bytes = Bytes(), val offsets: Buf<U64> = Buf<U64>(),val files: Buf<SourceStamp> = Buf<SourceStamp>(),
+  // Absolute record, call list and stub offsets, then a final sentinel.
+  val meta: Buf<U64> = Buf<U64>()
 )
 partial fun newSnap(): Snap = Snap(Bytes(),Buf<SrcChunk>(),Buf<Bytes>(),mfEmptyModule(Bytes()),0,Buf<Bytes>(),flowIndex(0),
   Buf<Buf<U64>>(),flowIndex(0),Buf<U32>(),Buf<Buf<U64>>(),Buf<Bytes>(),Buf<Bytes>(),Buf<Bytes>(),Bytes(),Bytes())
@@ -335,7 +337,19 @@ partial fun scFirst(b: &Bytes): U64 {
   p
 }
 const SNAP_HEAD: U64 = 32
-partial fun Snap.encode(&this,config: &Bytes): Bytes {
+partial fun Snap.encodeStamps(&this): Bytes {
+  var b = Bytes()
+  putNat(b,this.files.len)
+  for (j in 0u64 until this.files.len) {
+    putBlob(b,this.files[j].path.utf8)
+    putBool(b,this.files[j].dir)
+    putNat(b,this.files[j].size)
+    putNat(b,this.files[j].time)
+    putNat(b,this.files[j].inode)
+  }
+  b
+}
+partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
   var size = this.src.len+1000000+this.backing.len
   for (j in 0u64 until this.bodies.len) { size += this.bodies[j].len+this.stubs[j].len+80 }
   var b = Buf<U8>.withCapacity(size)
@@ -343,15 +357,7 @@ partial fun Snap.encode(&this,config: &Bytes): Bytes {
   b.append(config)
   b.pushLe64(0)
   putBlob(b,this.src)
-  putNat(b,this.files.len)
-  for (j in 0u64 until this.files.len) {
-    val f = this.files[j].share()
-    putBlob(b,f.path.utf8)
-    putBool(b,f.dir)
-    putNat(b,f.size)
-    putNat(b,f.time)
-    putNat(b,f.inode)
-  }
+  b.append(stamps)
   putNat(b,this.chunks.len)
   var last = 0u64
   for (j in 0u64 until this.chunks.len) {
@@ -370,12 +376,17 @@ partial fun Snap.encode(&this,config: &Bytes): Bytes {
   putBlob(b,this.slice)
   putBlob(b,this.said)
   putNat(b,this.bodies.len)
+  var first = 0u64
   for (j in 0u64 until this.bodies.len) {
+    if (this.meta.len != 0 && this.stubs[j].len == 0) { continue }
+    if (first < j) { b.append(this.backing.sub(this.meta[3*first],this.meta[3*j]-this.meta[3*first])) }
+    first = j+1
     putBlob(b,this.names.keys[j])
     for (k in 0u64 until 4u64) { b.pushLe32(this.keys[4*j+k]) }
     putIds(b,this.calls[j])
     putBlob(b,this.stubs[j])
   }
+  if (first < this.bodies.len) { b.append(this.backing.sub(this.meta[3*first],this.meta[3*this.bodies.len]-this.meta[3*first])) }
   // Absolute offsets including a sentinel. Unchanged runs are copied together.
   val table = b.len
   b.append(Bytes.zeros(8*(this.bodies.len+1)))
@@ -450,14 +461,22 @@ partial fun snapDecode(b: Bytes,config: &Bytes): Snap? {
   s.names = flowIndex(n)
   for (j in 0u64 until n) {
     if (r.failed()) { return null }
+    s.meta.push(r.pos[0])
     if (s.names.add(r.readBlob()) != j+1) { return null }
     if (r.bytes.len-r.pos[0] < 16) { return null }
     for (k in 0u64 until 4u64) { s.keys.push(r.bytes.loadLe32(r.pos[0])); r.pos[0] += 4 }
-    s.calls.push(r.readIds())
-    s.stubs.push(r.readBlob())
-    for (k in 0u64 until s.calls[j].len) { if (s.calls[j][k] > n) { return null } }
+    s.meta.push(r.pos[0])
+    val count = r.readCount()
+    for (k in 0u64 until count) { val z = r.readNat(); if (z == 0 || z > n || r.failed()) { return null } }
+    val len = r.readCount()
+    if (len == 0) { return null }
+    s.meta.push(r.pos[0])
+    r.pos[0] += len
+    s.calls.push(Buf<U64>())
+    s.stubs.push(Bytes())
     s.bodies.push(Bytes())
   }
+  s.meta.push(r.pos[0])
   val table = r.pos[0]
   if (r.failed() || n+1 > (r.bytes.len-table)/8) { return null }
   var prev = table+8*(n+1)
@@ -486,6 +505,7 @@ partial fun Snap.input(&this,keys: &mut Buf<U32>): FModule {
   }
   for (j in this.lead until this.m.datas.len) { datas.push(this.m.datas[j].share()) }
   m.datas = datas
+  var reader = mfReader(this.backing.share())
   var live = Bytes.zeros(this.bodies.len)
   var todo = Buf<U64>()
   todo.push(this.names.find(b"clever_main"))
@@ -493,13 +513,28 @@ partial fun Snap.input(&this,keys: &mut Buf<U32>): FModule {
   while (q < todo.len) {
     val z = todo[q]
     q += 1
-    if (z != 0 && live[z-1] == 0) { live[z-1] = 1; todo.append(this.calls[z-1]) }
+    if (z != 0 && live[z-1] == 0) {
+      live[z-1] = 1
+      if (this.stubs[z-1].len != 0) { todo.append(this.calls[z-1]) }
+      else {
+        reader.pos[0] = this.meta[3*(z-1)+1]
+        val count = reader.readCount()
+        for (i in 0u64 until count) { todo.push(reader.readNat()) }
+      }
+    }
   }
   for (j in 0u64 until this.bodies.len) {
     if (live[j] != 0) {
-      var r = mfReader(this.stubs[j].share())
-      var f = r.readFunc(512)
-      f.secretParams = r.readIds()
+      if (this.stubs[j].len == 0) {
+        reader.bytes = this.backing.share()
+        reader.pos[0] = this.meta[3*j+2]
+      } else {
+        reader.bytes = this.stubs[j].share()
+        reader.pos[0] = 0
+      }
+      reader.bodies.clear()
+      var f = reader.readFunc(512)
+      f.secretParams = reader.readIds()
       f.body = 0
       if (this.bodies[j].len != 0) { m.packed.push(FPacked(this.bodies[j].share(),0)) }
       else { m.packed.push(FPacked(this.backing.share(),0,this.offsets[j],this.offsets[j+1]-this.offsets[j])) }
@@ -651,6 +686,13 @@ partial fun SliceNeed.add(&mut this,c: U64) {
   this.take[c] = 1
   this.todo.push(c)
 }
+// Slice closure visits only part of the graph. Decode those edges on demand.
+partial fun Snap.edges(&this,f: U64): Buf<U64> {
+  if (this.stubs[f].len != 0) { return this.calls[f].share() }
+  var r = mfReader(this.backing.share())
+  r.pos[0] = this.meta[3*f+1]
+  r.readIds()
+}
 // function j of the module and all it calls
 partial fun SliceNeed.visit(&mut this,j: U64) {
   var work = Buf<U64>()
@@ -661,7 +703,8 @@ partial fun SliceNeed.visit(&mut this,j: U64) {
     if (this.seen[f] == 0) {
       this.seen[f] = 1
       if (this.owner[f] != 0) { this.add(this.owner[f]-1) }
-      for (k in 0u64 until this.snap.calls[f].len) { work.push(this.snap.calls[f][k]-1) }
+      val edges = this.snap.edges(f)
+      for (k in 0u64 until edges.len) { work.push(edges[k]-1) }
     }
   }
 }
@@ -674,8 +717,9 @@ partial fun SliceNeed.names(&mut this,src: &Bytes,chunks: &Buf<SrcChunk>,c: U64,
   if (!all) {
     for (q in 0u64 until this.flows[c].len) {
       val f = this.flows[c][q]
-      for (k in 0u64 until this.snap.calls[f].len) {
-        val o = this.owner[this.snap.calls[f][k]-1]
+      val edges = this.snap.edges(f)
+      for (k in 0u64 until edges.len) {
+        val o = this.owner[edges[k]-1]
         if (o != 0) { known.add(scShort(this.chunks[o-1].name)) }
       }
     }

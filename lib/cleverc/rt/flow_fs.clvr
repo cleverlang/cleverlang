@@ -149,8 +149,9 @@ fun __fs_kind(st: U64): U64 {
 
 fun __rt_fs_open(fs: U64, p: U64, n: U64, mode: U64): U64 {
   __fs_count(fs)
-  if (mode > 3) { return 0 }
   if (mode != 0 && __peek64(fs + 8) != 0) { return 0 }
+  if (mode == 4 && TARGET_OS == 0) { return __fs_clone(fs,p,n) }
+  if (mode > 3) { return 0 }
   if (mode != 0) { __fs_forget() }
   val flags = if (mode == 0) 0u64 else if (mode == 1) 1u64 | O_CREAT else if (mode == 2) 1u64 | O_CREAT | O_APPEND else 2u64 | O_CREAT
   val fd = __fs_open(fs, p, n, flags | FS_FILE, 438)
@@ -1044,4 +1045,39 @@ fun __rt_fs_scan_read_full(fs: U64, h: U64, dst: U64, cap: U64, times: U64): U64
   __rt_free(st, 256)
   __poke64(s + 32, k)
   if (k == __peek64(c + 40)) used | (1u64 << 62) else used
+}
+
+// Optional Fs.open mode 4, source NUL destination. Both walks stay in view.
+fun __fs_clone(fs: U64,p: U64,n: U64): U64 {
+  val view = __fs_view(fs)
+  if (view == FS_FAIL) { return 0 }
+  var i = 0u64
+  while (i < n && __peek8(p+i) != 0u8) { i = i+1 }
+  if (i == n) { return 0 }
+  val a = __fs_path(p,i)
+  if (a == 0) { return 0 }
+  val b = __fs_path(p+i+1,n-i-1)
+  if (b == 0) { __rt_free(a,i+1); return 0 }
+  val x = __fs_leaf(a,i)
+  val y = __fs_leaf(b,n-i-1)
+  val src = __fs_parent(view,a,x)
+  val dst = __fs_parent(view,b,y)
+  var h = 0u64
+  if (!__rt_is_err(src) && !__rt_is_err(dst)) {
+    val st = __rt_calloc(256)
+    if (__fs_lstat(src,a+x,st) == 1 && __syscall(462,src,a+x,dst,b+y,1) == 0) {
+      __fs_forget()
+      if (__syscall(467,dst,b+y,384,FS_NOLINK) == 0) {
+        val fd = __fs_openat(dst,b+y,2 | FS_FILE,0)
+        if (!__rt_is_err(fd)) { h = __fs_track(fd,4,__peek64(fs)) }
+      }
+      if (h == 0) { __syscall(FS_UNLINKAT,dst,b+y,0) }
+    }
+    __rt_free(st,256)
+  }
+  if (!__rt_is_err(src)) { __rt_close(src) }
+  if (!__rt_is_err(dst)) { __rt_close(dst) }
+  __rt_free(a,i+1)
+  __rt_free(b,n-i)
+  h
 }
