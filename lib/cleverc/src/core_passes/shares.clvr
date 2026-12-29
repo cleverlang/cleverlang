@@ -65,38 +65,42 @@ partial fun shLentTo(fs: &Buf<MpFunc>, funcs: &MpNameMap, callee: &String, k: U6
   }
   true
 }
+// The nodes are lent, not shared: this walks the whole program.
 partial fun shCollect(ir: &MpIR, fs: &Buf<MpFunc>, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, id: U64, out: &mut ShUses) {
-  if (id == 0) { return }
-  val x = ir.node(id)
-  val f = x.form.share()
-  if (f is MpForm.SliceOp) {
-    val op = f.ops[0].kind.share()
-    if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
-      val n = mpSlicePlaces(ir, x)
-      for (i in 0u64 until n) {
-        val l = shOpLevel(ir, elems, op, i, x.kids[i])
-        if (l != 0) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[i]), shHow(op), 0, l)) }
-      }
+  if (id != 0) { shCollectIn(ir, fs, funcs, heap, elems, ir.nodes[id - 1], ir.nodes[id - 1].form, out) }
+}
+partial fun shCollectIn(ir: &MpIR, fs: &Buf<MpFunc>, funcs: &MpNameMap, heap: &Buf<Bool>, elems: &Buf<Bool>, x: &MpNode, f: &MpForm, out: &mut ShUses) {
+  val n = x.kids.len
+  when (f) {
+    is MpForm.SliceOp -> shSliceOp(ir, elems, x, f.ops[0].kind, out)
+    is MpForm.OfPlace -> {
+      if (heap[x.ty]) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[0]), "a second reference to an element", 0, shDepth(ir, x.kids[0], false) + 1)) }
     }
-  }
-  if (f is MpForm.OfPlace) {
-    if (heap[x.ty]) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[0]), "a second reference to an element", 0, shDepth(ir, x.kids[0], false) + 1)) }
-  }
-  if (f is MpForm.Call) {
-    val n = x.kids.len
-    for (i in 0u64 until n) {
-      val a = ir.node(x.kids[i])
-      if (mvIsBorrow(a.form)) {
-        var name = ""
-        var idx = 0u64
-        if (shLentTo(fs, funcs, f.callee, i, n, name, idx)) {
-          out.uses.push(ShUse(true, mpRoot(ir, a.kids[0]), name, idx, shDepth(ir, a.kids[0], false)))
+    is MpForm.Call -> {
+      for (i in 0u64 until n) {
+        if (mvIsBorrow(ir.nodes[x.kids[i] - 1].form)) {
+          val place = ir.nodes[x.kids[i] - 1].kids[0]
+          var name = ""
+          var idx = 0u64
+          if (shLentTo(fs, funcs, f.callee, i, n, name, idx)) {
+            out.uses.push(ShUse(true, mpRoot(ir, place), name, idx, shDepth(ir, place, false)))
+          }
         }
       }
     }
+    is MpForm.Chunk -> out.views.push(MpPair(f.name.share(), mpRoot(ir, x.kids[0])))
+    else -> {}
   }
-  if (f is MpForm.Chunk) { out.views.push(MpPair(f.name.share(), mpRoot(ir, x.kids[0]))) }
-  for (i in 0u64 until x.kids.len) { shCollect(ir, fs, funcs, heap, elems, x.kids[i], out) }
+  for (i in 0u64 until n) { shCollect(ir, fs, funcs, heap, elems, x.kids[i], out) }
+}
+partial fun shSliceOp(ir: &MpIR, elems: &Buf<Bool>, x: &MpNode, op: &String, out: &mut ShUses) {
+  if (op == "bufShare" || op == "bufAppend" || op == "bufOfSlice") {
+    val n = mpSlicePlaces(ir, x)
+    for (i in 0u64 until n) {
+      val l = shOpLevel(ir, elems, op, i, x.kids[i])
+      if (l != 0) { out.uses.push(ShUse(false, mpRoot(ir, x.kids[i]), shHow(op), 0, l)) }
+    }
+  }
 }
 // The uses of variable `r`, directly or through a chunk variable over it.
 partial fun shUsesOf(us: &ShUses, r: &String): Buf<ShUse> {
