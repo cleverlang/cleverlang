@@ -98,11 +98,19 @@ standard input is empty. Use `exe` for interactive programs.
 
 A native program can use the `Fs`, `Out`, `Err`, `In`, `Clock`, `Rng` and
 `Args` members that `rt/flow_fs.clvr` and `lib/nat/rt/natrt.clvr` define, and
-`Proc`. `Net`, `Jit`, `Threads`, mapped files and directory scans are not there yet:
-the compiler names the call and stops. Use `bundle` for them. A failed check
-prints `trap: <reason>` on standard output and exits with status 3, as every
-`clever-nat` program does. `par` and tasks run on one thread. Recursion may
-use the main thread's real stack (`RLIMIT_STACK`).
+`Proc`, `Net`, `Jit`, mapped files and directory scans. Domains
+(`clever_domain_*`) are not there: the compiler names the call and stops. A
+failed check on any thread prints one `trap: <reason>` on standard output and
+exits with status 3, as every `clever-nat` program does. Recursion may use the
+main thread's real stack (`RLIMIT_STACK`), and 15 MiB on other threads.
+
+`par` and tasks run on up to `CLEVER_THREADS` threads (default: the CPUs, at
+most 64), see `rt/flow_threads.clvr`. Threads start with the first work for
+them. While there is one, the allocator and the reference counts use no atomic
+operations. On Darwin threads come from `libSystem` through the import table in
+`lib/nat/src/macho_import.clvr`, where a new function is one line; only images
+that use an entry have `LC_DYLD_CHAINED_FIXUPS`. On Linux they come from
+`clone`. `tests/mirror/exe_multicore.py` tests all this.
 
 A wasm module has 32-bit memory, but pointers and lengths are `i64`. With a
 `main` it exports `main`; without one it exports the program's `export`

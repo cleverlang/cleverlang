@@ -1,12 +1,12 @@
 package cleverc
 
-import nat.{M,newM,NONE,CC_EQ,CC_NE,CC_ULT,CC_UGT,CC_SGT,CC_SGE,CC_SLT}
+import nat.{M,newM,NONE,CC_EQ,CC_NE,CC_ULT,CC_UGT,CC_UGE,CC_SGT,CC_SGE,CC_SLT}
 import nat.{T_VOID,T_I1,T_I8,T_I16,T_I32,T_I64,T_F32,T_F64,T_V8X16,T_V16X8,T_V32X4,T_V64X2,tyName,opName,ccName}
 import nat.{FF_NOINLINE,FF_MAYALIAS,FF_EXPORT,EXT_CONST,EXT_PARAM}
 import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_OR,O_XOR,O_LSHR,O_UMULH,O_SMULH,O_ICMP,O_FCMP,O_SELECT,O_ZEXT,O_SEXT,O_TRUNC,
   O_FPEXT,O_FPTRUNC,O_UITOFP,O_SITOFP,O_FPTOUI,O_FPTOSI,O_BITCAST,O_FSUB,O_FDIV,O_FSQRT,O_FMA,O_LOAD,O_STORE,O_GADDR,O_SLOTADDR,
   O_VGET,O_VSET,O_CALL,O_CALLI,O_BR,O_CBR,O_RET,O_TRAP,O_TRAPIF,O_ADC,O_ADCO,O_SBC,O_SBCO,O_BSWAP,O_SPLAT,O_EXTRACT,O_INSERT,O_RES2,
-  O_VCMPEQ,O_VCMGT,O_VCMHI,O_VTBL1,O_COUNT}
+  O_VCMPEQ,O_VCMGT,O_VCMHI,O_VTBL1,O_FADDR,O_ATADD,O_ATSUB,O_ATAND,O_ATOR,O_ATXCHG,O_ATCAS,O_ATLD,O_COUNT}
 
 // Flow to lib/nat's SSA module, instruction by instruction, without a text in between. Values are
 // instructions of M. Only mutable Flow locals become NatIR variables (vget / vset).
@@ -631,7 +631,15 @@ partial fun NatState.body(&mut this,g: &mut M,m: &FModule,u: &NatNames,id: U64) 
         val x = this.op(g,i.v); val p = this.addr(g,i.addr,false)
         this.store(g,i.addr.offset,x,p)
       }
-      is FI.Par -> {
+      is FI.Par -> if (u.files) {
+        // __rt_par(count, ctx, body) of rt/flow_threads.clvr
+        val f = u.names.find(i.name)
+        if (f == 0) { this.fail("unknown range body"); return }
+        var vs = Buf<U32>()
+        vs.push(this.extend(g,i.count)); vs.push(this.op(g,i.ctx))
+        vs.push(this.inst(g,O_FADDR,T_I64,NONE,NONE,NONE,u.first+f-1,0))
+        val done = this.library(g,u,b"__rt_par",T_VOID,vs)
+      } else {
         var args = Buf<FOp>()
         args.push(i.ctx); args.push(FOp(64,0)); args.push(i.count)
         this.call(g,u,Buf<U64>(),i.name,args,false)
@@ -796,6 +804,50 @@ partial fun natDeclare(g: &mut M,name: &Bytes,f: &FFunc): Result<U32,String> {
   if (more.len > 0) { val l = g.newList(more); g.fMoreResults[id.toU64()] = l }
   Ok(id)
 }
+// Functions of Flow whose body only serves a program with one thread. In a native image they are
+// the runtime's scheduler and locks (rt/flow_threads.clvr) and atomic instructions, as in the LLVM
+// backend (llvm_linux.clvr, atomic.clvr).
+partial fun natIsHook(n: &Bytes): Bool =
+  lprefix(n,b"clv$atomic$") || feq(n,b"clv$locked$lock") || feq(n,b"clv$locked$unlock") ||
+  feq(n,b"clv$sched$run") || feq(n,b"clv$sched$lock") || feq(n,b"clv$sched$unlock") ||
+  feq(n,b"clv$sched$waitid") || feq(n,b"clv$sched$waitptr") || feq(n,b"clv$sched$sigid") ||
+  feq(n,b"clv$sched$sigptr") || feq(n,b"clv$sched$waitstatus") || feq(n,b"clv$sched$iokey")
+partial fun NatState.hook(&mut this,g: &mut M,u: &NatNames,n: &Bytes,ps: &Buf<U32>) {
+  var out = Buf<U32>()
+  if (lprefix(n,b"clv$atomic$")) {
+    val w = lsplitAtomic(n)
+    val k = w.op
+    val t = natW(w.w)
+    val op = if (k == 0) O_ATLD else if (k == 1) O_ATXCHG else if (k == 2) O_ATADD else if (k == 3) O_ATSUB
+      else if (k == 4) O_ATAND else if (k == 5) O_ATOR else O_ATCAS
+    val v = this.inst(g,op,t,ps[0],if (k == 0) NONE else ps[1],if (k == 6) ps[2] else NONE,0,0)
+    out.push(if (k == 6) this.icmp(g,CC_EQ,v,ps[1]) else v)
+  } else if (feq(n,b"clv$sched$waitstatus")) { out.push(this.num(g,3)) }
+  else if (feq(n,b"clv$sched$iokey")) { out.push(this.rt(g,u,b"__rt_task_iokey",T_I64,ps[1],ps[2])) }
+  else if (feq(n,b"clv$sched$run")) {
+    val f = u.names.find(b"clv$dispatch")
+    if (f == 0) { this.fail("no task dispatcher"); return }
+    val at = this.inst(g,O_FADDR,T_I64,NONE,NONE,NONE,u.first+f-1,0)
+    val done = this.rt(g,u,b"__rt_tasks",T_VOID,ps[0],at)
+  } else {
+    val wait = feq(n,b"clv$sched$waitid") || feq(n,b"clv$sched$waitptr")
+    val signal = feq(n,b"clv$sched$sigid") || feq(n,b"clv$sched$sigptr")
+    val name = if (wait) b"__rt_task_wait" else if (signal) b"__rt_task_signal"
+      else if (feq(n,b"clv$sched$lock")) b"__rt_task_lock" else if (feq(n,b"clv$sched$unlock")) b"__rt_task_unlock"
+      else if (feq(n,b"clv$locked$lock")) b"__rt_shared_lock" else b"__rt_shared_unlock"
+    val done = this.rt(g,u,name,T_VOID,ps[if (wait || signal) 1u64 else 0u64],NONE)
+  }
+  this.ret(g,out,false)
+}
+// clv$atomic$OP$W: the number of the operation (mfAtomicOp) and its width
+data NatAtomic(val op: U8,val w: U64)
+partial fun lsplitAtomic(n: &Bytes): NatAtomic {
+  for (k in 0u64 until 7u64) {
+    if (feq(n,mfAtomicName(k.truncU8(),32))) { return NatAtomic(k.truncU8(),32) }
+    if (feq(n,mfAtomicName(k.truncU8(),64))) { return NatAtomic(k.truncU8(),64) }
+  }
+  NatAtomic(0,0)
+}
 // Function j of m becomes function at of g. stack: the global with the bound of the stack.
 partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack: U64,recursive: Bool,library: Bool): Result<NatState,String> {
   val f = m.funcs[j].share()
@@ -826,10 +878,17 @@ partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack:
     first = 1
   }
   natFacts(g,id,f,s.vars,first,library)
+  var ps = Buf<U32>()
   for (k in 0u64 until f.params.len) {
     val d = f.params[k]
     val v = s.param(g,s.types[d],first+k)
+    ps.push(v)
     s.put(g,d,v)
+  }
+  if (u.files && natIsHook(f.name)) {
+    s.hook(g,u,f.name,ps)
+    if (!s.finish(g,u)) { return Err("NatIR in ${String(f.name.share())}: ${s.error}") }
+    return Ok(s)
   }
   if (recursive) {
     val p = s.global(g,stack)
@@ -837,9 +896,27 @@ partial fun natFunction(g: &mut M,m: &FModule,u: &NatNames,j: U64,at: U64,stack:
     s.plain.push(base)
     val sp = s.slot(g,8,8)
     if (u.files) {
-      // the global holds the lowest address of this thread's stack (SPEC-v3 2.5)
-      val overflow = s.icmp(g,CC_ULT,sp,base)
+      // The first word is the lowest address of the main thread's stack (SPEC-v3 2.5), which has
+      // less than 1 GiB above it. Elsewhere this is another thread: its stack is a slot of 16 MiB
+      // in the 2 GiB region at the second word, usable above its first 512 KiB.
+      val up = s.value(g,O_SUB,T_I64,sp,base)
+      val gib = s.num(g,1073741824)
+      val other = s.icmp(g,CC_UGE,up,gib)
+      val check = s.fresh()
+      val good = s.fresh()
+      s.cbr(g,other,check,good)
+      s.start(g,check)
+      val region = s.load(g,T_I64,8,p)
+      val off = s.value(g,O_SUB,T_I64,sp,region)
+      val size = s.num(g,2147483648)
+      val outside = s.icmp(g,CC_UGE,off,size)
+      s.trapif(g,15,outside)
+      val mask = s.num(g,16777215)
+      val low = s.value(g,O_AND,T_I64,sp,mask)
+      val least = s.num(g,524288)
+      val overflow = s.icmp(g,CC_ULT,low,least)
       s.trapif(g,15,overflow)
+      s.start(g,good)
     } else {
       val used = s.value(g,O_SUB,T_I64,base,sp)
       val limit = s.num(g,m.limits.stack)
@@ -1142,7 +1219,7 @@ partial fun natDeclareAll(g: &mut M,u: &mut NatNames,m: &FModule,datas: &Buf<FDa
 }
 // the first global of main's arguments
 partial fun natArgs(g: &mut M,datas: U64,stack: Bool,args: &Buf<Bytes>,u: &NatNames): Result<U64,String> {
-  if (stack) { natGlobal(g,Bytes.zeros(8),16,true)? }
+  if (stack) { natGlobal(g,Bytes.zeros(if (u.files) 16u64 else 8u64),16,true)? }
   for (j in 0u64 until args.len) { natGlobal(g,args[j],16,true)? }
   Ok(u.globals+datas+(if (stack) 1u64 else 0u64))
 }
@@ -1153,7 +1230,7 @@ partial fun natMain(g: &mut M,u: &NatNames,m: &FModule,main: U32,stack: U64,next
   if (stack != NONE.toU64()) {
     val sp = s.slot(g,8,8)
     val p = s.global(g,stack)
-    val base = if (files) s.rt(g,u,b"__rt_stack_floor",T_I64,sp,NONE) else sp
+    val base = if (files) s.rt(g,u,b"__rt_stack_floor",T_I64,sp,p) else sp
     val i = s.inst(g,O_STORE,T_VOID,base,p,NONE,0,0)
     s.plain.push(i)
   }
