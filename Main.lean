@@ -24,6 +24,7 @@ import Clever.Cli.Script
 import Clever.Cli.Sim
 import Clever.Cli.Kernel
 import Clever.Cli.Tools
+import Clever.Cli.Cache
 import Clever.Cli.Vector
 import Clever.Cli.Safety
 import Clever.Cli.Metal
@@ -233,14 +234,18 @@ def finish {α : Type} (code : UInt32) (keep : α) : IO UInt32 := do
   if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then fastExit code keep
   return code
 
-def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 :=
+def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt32 := do
+  let phase ← Build.FrontCache.phases
   withSource file fun src => do
+    phase "load"
     -- the content-hash cache (`$CLEVER_CACHE`, `Build.Cache`): this exact source checked before
-    if let some d := cache? then
-      if let some (line, ws) ← Build.Cache.checkHit? d file src then
+    let entry? ← cache?.mapM (Build.Cache.checkEntry · file src)
+    if let some entry := entry? then
+      if let some (line, ws) ← Build.Cache.checkHit? entry then
         for w in ws do IO.eprintln w
         IO.println line
         return 0
+    phase "check key"
     -- one thread unless `CLEVER_CHECK_JOBS` says more: the passes share the whole program, and
     -- tasks cost more CPU in atomic reference counts and waking than they save in time
     Par.widthRef.set (((← IO.getEnv "CLEVER_CHECK_JOBS").bind (·.toNat?)).getD 1)
@@ -250,15 +255,20 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
       | some d =>
         Build.FrontCache.load d (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)) Core.Platform.host src
       | none => pure {}
+    phase "front load"
     match ← front.check src with
     | .ok (core, snap) =>
+      phase "front check"
       front.keep snap
+      phase "keep"
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"
-      let ws := Driver.frontWarnings file src core
+      let ws := front.warnings file src core
       for w in ws do IO.eprintln w
+      phase "warnings"
       let line := s!"ok: {core.funcs.length} functions, {core.laws.length} laws{shaders}"
       IO.println line
-      if let some d := cache? then Build.Cache.checkStore d file src line ws
+      if let some entry := entry? then Build.Cache.checkStore entry line ws
+      phase "store"
       finish 0 core
     | .error e => reportError file e
 
@@ -969,7 +979,7 @@ def mainCompiler (argv : List String) : IO UInt32 := do
           | some act => act
           | none => do
             IO.eprintln usage
-            for l in Cli.Core.usage ++ Cli.Checks.usage ++ Cli.Measure.usage ++ Cli.Tools.usage ++ Cli.Vector.usage ++ Cli.Safety.usage ++ Cli.Metal.usage ++ Cli.Cuda.usage ++ Cli.Runtime.usage ++ Cli.Effects.usage ++ Cli.Interop.usage ++ Cli.Pkg.usage ++ Cli.Script.usage ++ Cli.Trust.usage ++ Cli.Gate.usage ++ Cli.Sim.usage ++ Cli.Kernel.usage do
+            for l in Cli.Core.usage ++ Cli.Checks.usage ++ Cli.Measure.usage ++ Cli.Tools.usage ++ [Cli.Cache.usage] ++ Cli.Vector.usage ++ Cli.Safety.usage ++ Cli.Metal.usage ++ Cli.Cuda.usage ++ Cli.Runtime.usage ++ Cli.Effects.usage ++ Cli.Interop.usage ++ Cli.Pkg.usage ++ Cli.Script.usage ++ Cli.Trust.usage ++ Cli.Gate.usage ++ Cli.Sim.usage ++ Cli.Kernel.usage do
               IO.eprintln ("  " ++ l)
             return 2
 
@@ -1074,6 +1084,9 @@ def runCommand (argv0 : List String) : IO UInt32 := do
   | some act => act
   | none =>
   match Cli.Gate.dispatch argv with
+  | some act => act
+  | none =>
+  match Cli.Cache.dispatch argv with
   | some act => act
   | none =>
   match Cli.Core.dispatch argv with

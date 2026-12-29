@@ -6,7 +6,7 @@ import Clever.Tools.Equiv
 /-!
 # Clever.Cli.Tools — the law tools (SPEC-v1 §11.1–§11.3)
 
-    clever test [F.clv | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven]
+    clever test [F.clv | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven] [--no-cache]
     clever spec-mutate F.clv [--fn NAME] [--max 200] [--n 300] [--seed S] [--fuel N]
                              [--vectors F.expect | --no-vectors] [--all] [-o R.json]
     clever mutate F.clv [--fn NAME] [--max N] [--timeout 60] [--n 100] [--seed S] [--all]
@@ -24,7 +24,7 @@ Owner: tooling.
 namespace Clever.Cli.Tools
 
 def usage : List String :=
-  ["clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven]",
+  ["clever test [F | DIR] [--law NAME] [--n 1000] [--seed S] [--json] [--skip-proven] [--no-cache]",
    "clever spec-mutate F [--fn NAME] [--max 200] [--n 300] [--seed S] [--fuel N] [--vectors E | --no-vectors] [--all] [-o R.json]",
    "clever equiv F f g [--n 10000] [--seed S] [--timeout 60]",
    "clever mutate F [--fn NAME] [--max N] [--timeout 60] [--n 100] [--seed S] [--all] [--json] [-o FILE] [--cache DIR]"]
@@ -65,11 +65,11 @@ def usageError (line : String) : IO UInt32 := do
 def dispatch (argv : List String) : Option (IO UInt32) :=
   match argv with
   | "test" :: rest => some <|
-    match parseArgs ["--law", "--n", "--seed"] ["--json", "--all", "--skip-proven"] rest with
+    match parseArgs ["--law", "--n", "--seed"] ["--json", "--all", "--skip-proven", "--no-cache"] rest with
     | some a =>
       match a.pos, a.nat "--n" 1000, a.nat "--seed" 1 with
-      | [file], some n, some seed => Tools.cmdTest file (a.opt "--law") n seed (a.flag "--json") (!a.flag "--skip-proven")
-      | [], some n, some seed => Tools.cmdTest "." (a.opt "--law") n seed (a.flag "--json") (!a.flag "--skip-proven")
+      | [file], some n, some seed => Tools.cmdTest file (a.opt "--law") n seed (a.flag "--json") (!a.flag "--skip-proven") (!a.flag "--no-cache" && !a.flag "--all")
+      | [], some n, some seed => Tools.cmdTest "." (a.opt "--law") n seed (a.flag "--json") (!a.flag "--skip-proven") (!a.flag "--no-cache" && !a.flag "--all")
       | _, _, _ => usageError (usage.headD "")
     | none => usageError (usage.headD "")
   | "spec-mutate" :: rest => some <|

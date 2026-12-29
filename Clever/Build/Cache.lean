@@ -156,13 +156,17 @@ def compileCWarn (d : FilePath) (file src : String) (optimize : Bool)
       else note "miss, not stored (the build has warnings)"
       return .ok (c, front ++ bws)
 
-/-- `clever check F` from the cache in `d`: the line it prints and its warnings, when this
-exact source checked before. -/
-def checkHit? (d : FilePath) (file src : String) : IO (Option (String × List String)) := do
+/-- The entry of `clever check F` in the cache in `d`, for this exact source. -/
+def checkEntry (d : FilePath) (file src : String) : IO FilePath := do
   let cid ← Pkg.Build.compilerId d
   let key := keyOf ["clever-unit-check v1", cid, s!"consensus={← Driver.consensusBuild.get}", file,
     Hash.Fast.hexStr src]
-  match ← readText? (Pkg.Build.entryPath (d / "check") key "") with
+  return Pkg.Build.entryPath (d / "check") key ""
+
+/-- What is at a `checkEntry`: the line `clever check` prints and its warnings, when this exact
+source checked before. -/
+def checkHit? (entry : FilePath) : IO (Option (String × List String)) := do
+  match ← readText? entry with
   | some t =>
     match t.splitOn "\n" with
     | line :: ws => note "hit (source)"; return some (line, linesOf ("\n".intercalate ws))
@@ -170,11 +174,8 @@ def checkHit? (d : FilePath) (file src : String) : IO (Option (String × List St
   | none => return none
 
 /-- Store what `clever check F` printed for a program that checked. -/
-def checkStore (d : FilePath) (file src line : String) (ws : List String) : IO Unit := do
-  let cid ← Pkg.Build.compilerId d
-  let key := keyOf ["clever-unit-check v1", cid, s!"consensus={← Driver.consensusBuild.get}", file,
-    Hash.Fast.hexStr src]
-  write (Pkg.Build.entryPath (d / "check") key "") ("\n".intercalate (line :: ws))
+def checkStore (entry : FilePath) (line : String) (ws : List String) : IO Unit := do
+  write entry ("\n".intercalate (line :: ws))
   note "miss, stored"
 
 end Clever.Build.Cache
