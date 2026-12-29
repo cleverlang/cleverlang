@@ -77,6 +77,35 @@ fun main(io: Io) { io.out.println("${total(4)} ${total(100)}") }
 TWICE = "pushIds (encodeFuncInto id primText b f) f.secretParams"
 
 
+ESCAPE = {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"0": b"\0"}
+
+
+def literals(c):
+    """The bytes of the C strings in c, one after another."""
+    unescape = lambda m: bytes([int(m[1][1:], 16)]) if m[1][0] == 120 else ESCAPE.get(m[1], m[1])
+    parts = re.findall(rb'"((?:[^"\\\n]|\\.)*)"', c)
+    return b"\0".join(re.sub(rb"\\(x[0-9a-fA-F]{2}|.)", unescape, x) for x in parts)
+
+
+def embedding(work, env, objects):
+    """Lake does not rebuild a module when a file it embeds with include_str changes, so the reference
+    could carry an old lib/std. Such modules are compiled again here; .lake stays as it is."""
+    out = []
+    for o in objects:
+        name = o.relative_to(ROOT / ".lake/build/ir").as_posix().removesuffix(".c.o.export")
+        src, built = ROOT / f"{name}.lean", ROOT / f".lake/build/ir/{name}.c"
+        files = re.findall(r'include_str\s+"([^"]+)"', src.read_text()) if src.exists() else []
+        held = literals(built.read_bytes()) if files else b""
+        if any((src.parent / f).read_bytes() not in held for f in files):
+            c = work / (name.replace("/", ".") + ".c")
+            subprocess.run(["lean", "--setup", built.with_suffix(".setup.json"), "-c", c, src], cwd=ROOT, env=env, check=True)
+            o = c.with_suffix(".o")
+            subprocess.run(["leanc", "-c", "-o", o, c], cwd=ROOT, env=env, check=True)
+            print(f"reference: {name} compiled again, a file it embeds has changed since .lake/build", flush=True)
+        out.append(o)
+    return out
+
+
 def oracle(work):
     """tests/flow/Golden.lean with the objects of .lake/build, linked once for each build of them."""
     objects = sorted((ROOT / ".lake/build/ir/Clever").rglob("*.c.o.export"))
@@ -85,13 +114,14 @@ def oracle(work):
     source = (CLEVERC / "tests/flow/Golden.lean").read_text()
     source = source.replace(TWICE, "encodeFuncInto id primText b f")
     lean, c, exe = work / "Golden.lean", work / "Golden.c", work / "oracle"
-    newest = max(p.stat().st_mtime for p in objects)
+    embedded = [p for d in ("lib/std", "runtime") for p in (ROOT / d).rglob("*") if p.is_file()]
+    newest = max(p.stat().st_mtime for p in objects + embedded)
     if exe.exists() and exe.stat().st_mtime > newest and lean.exists() and lean.read_text() == source:
         return exe
     lean.write_text(source)
     env = dict(os.environ, LEAN_PATH=str(ROOT / ".lake/build/lib/lean"))
     subprocess.run(["lean", "-c", c, lean], cwd=ROOT, env=env, check=True)
-    subprocess.run(["leanc", "-o", exe, c, *objects], cwd=ROOT, env=env, check=True)
+    subprocess.run(["leanc", "-o", exe, c, *embedding(work, env, objects)], cwd=ROOT, env=env, check=True)
     return exe
 
 
