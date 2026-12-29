@@ -7,8 +7,8 @@ import nat.{incrDigest,icSum,icSumTo,icSumJobs,IC_PATCH}
 // The front end of an incremental build (`cleverc exe --cache DIR`).
 //
 // When an edit stays inside the bodies of plain functions, the front end need not see the rest of
-// the program: it compiles a slice, the declarations with the bodies of only the edited functions
-// and of all that they call. The slice is source text, so the passes are the ones of a full build.
+// the program: it compiles a slice, the bodies of the edited functions and of what they call, with
+// only the declarations that these need. The slice is source text, so the passes are the ones of a full build.
 // What the edited functions became goes into the snapshot of the last build: its source, its
 // lowered functions and their digests (natDigests in flow/nat_incr.clvr).
 //
@@ -242,6 +242,55 @@ partial fun scEnd(cs: &Buf<SrcChunk>,j: U64,len: U64): U64 = if (j+1 < cs.len) c
 
 // ---- the snapshot ----
 
+// FlowIndex for the ten thousands of names of a whole program, which every edit has to index: a hash of
+// words instead of bytes, and a look at a key only when the hashes agree.
+data NameTable(val keys: Buf<Bytes>,val hashes: Buf<U64>,val slots: Buf<U32>)
+partial fun nameTable(n: U64): NameTable {
+  var size = 16u64
+  while (size < 2*n+2) { size = 2*size }
+  NameTable(Buf<Bytes>.withCapacity(n),Buf<U64>.withCapacity(n),Buf<U32>.zeros(size))
+}
+partial fun nameHash(b: &Bytes): U64 {
+  var h = b.len *% 0x9FB21C651E98DF25u64
+  var p = 0u64
+  while (p+8 <= b.len) { h = (h ^ b.loadLe64(p)) *% 0x9FB21C651E98DF25u64; h = h ^ (h >> 32); p += 8 }
+  var last = 0u64
+  while (p < b.len) { last = (last << 8) | b[p].toU64(); p += 1 }
+  h = (h ^ last) *% 0x9FB21C651E98DF25u64
+  h ^ (h >> 32)
+}
+partial fun NameTable.slot(&this,key: &Bytes,h: U64): U64 {
+  val mask = this.slots.len-1
+  var p = h & mask
+  while (this.slots[p] != 0) {
+    val j = this.slots[p].toU64()-1
+    if (this.hashes[j] == h && feq(this.keys[j],key)) { return p }
+    p = (p+1) & mask
+  }
+  p
+}
+partial fun NameTable.find(&this,key: &Bytes): U64 = this.slots[this.slot(key,nameHash(key))].toU64()
+partial fun NameTable.add(&mut this,key: Bytes): U64 {
+  if (2*this.keys.len+2 > this.slots.len) {
+    val mask = 2*this.slots.len-1
+    var slots = Buf<U32>.zeros(mask+1)
+    for (j in 0u64 until this.keys.len) {
+      var p = this.hashes[j] & mask
+      while (slots[p] != 0) { p = (p+1) & mask }
+      slots[p] = j.truncU32()+1
+    }
+    this.slots = slots
+  }
+  val h = nameHash(key)
+  val p = this.slot(key,h)
+  if (this.slots[p] == 0) {
+    this.keys.push(key)
+    this.hashes.push(h)
+    this.slots[p] = this.keys.len.truncU32()
+  }
+  this.slots[p].toU64()
+}
+
 data Snap(
   val src: Bytes,
   val chunks: Buf<SrcChunk>,
@@ -251,10 +300,10 @@ data Snap(
   val lead: U64,
   // data of the literals, by the number in clv$bytes<n>; the functions of the core program and their literals
   val lits: Buf<Bytes>,
-  val units: FlowIndex,
+  val units: NameTable,
   val uses: Buf<Buf<U64>>,
   // by function, in the module's order
-  val names: FlowIndex,
+  val names: NameTable,
   val keys: Buf<U32>,
   val calls: Buf<Buf<U64>>,     // function + 1, or 0
   val stubs: Buf<Bytes>,        // encoded without (snapFunc) and with the body (snapCode)
@@ -275,8 +324,8 @@ data Snap(
   // the digest before it, its functions, and whether nothing but their code is different.
   val program: U64 = 0,val before: U64 = 0,val edited: Buf<U64> = Buf<U64>(),val only: Bool = false,val paged: Bool = false
 )
-partial fun newSnap(): Snap = Snap(Bytes(),Buf<SrcChunk>(),Buf<Bytes>(),mfEmptyModule(Bytes()),0,Buf<Bytes>(),flowIndex(0),
-  Buf<Buf<U64>>(),flowIndex(0),Buf<U32>(),Buf<Buf<U64>>(),Buf<Bytes>(),Buf<Bytes>(),Buf<Bytes>(),Bytes(),Bytes())
+partial fun newSnap(): Snap = Snap(Bytes(),Buf<SrcChunk>(),Buf<Bytes>(),mfEmptyModule(Bytes()),0,Buf<Bytes>(),nameTable(0),
+  Buf<Buf<U64>>(),nameTable(0),Buf<U32>(),Buf<Buf<U64>>(),Buf<Bytes>(),Buf<Bytes>(),Buf<Bytes>(),Bytes(),Bytes())
 partial fun snapDigest(b: &Bytes): Bytes {
   var w = Buf<U32>.withCapacity(b.len/4+2)
   var p = 0u64
@@ -356,14 +405,14 @@ suspend fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: 
     if (litNumber(m.datas[j].name) == 0) { if (s.lits.len == 0) { s.lead += 1 }; s.m.datas.push(m.datas[j].share()) }
     else { s.lits.push(m.datas[j].bytes.share()) }
   }
-  s.names = flowIndex(m.funcs.len)
-  for (j in 0u64 until m.funcs.len) { if (s.names.add(m.funcs[j].name) != j+1) { why = "two functions of one name"; return null } }
+  s.names = nameTable(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) { if (s.names.add(m.funcs[j].name.share()) != j+1) { why = "two functions of one name"; return null } }
   s.keys = keys
   var at = flowIndex(s.lits.len)
   for (j in 0u64 until s.lits.len) { at.add(s.lits[j]) }
   var next = 1u64
   for (j in 0u64 until core.program.funcs.len) {
-    if (s.units.add(core.program.funcs[j].name) != j+1) { why = "two functions of one name"; return null }
+    if (s.units.add(core.program.funcs[j].name.share()) != j+1) { why = "two functions of one name"; return null }
     val us = core.litsOf(j)
     var b = Buf<U64>()
     for (k in 0u64 until us.len) {
@@ -374,7 +423,7 @@ suspend fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: 
     }
     s.uses.push(b)
   }
-  val scan = natScan(m,s.names,jobs)
+  val scan = natScan(m,mfNames(m),jobs)
   var seen = Buf<U64>.zeros(m.funcs.len)
   for (j in 0u64 until m.funcs.len) {
     var a = Buf<U64>()
@@ -417,11 +466,12 @@ partial fun Snap.encodeStamps(&this): Bytes {
 fun zigzag(d: U64): U64 = (d << 1) ^ (if (d >> 63 != 0) 0xffffffffffffffffu64 else 0u64)
 fun unzigzag(x: U64): U64 = (x >> 1) ^ (if ((x & 1) != 0) 0xffffffffffffffffu64 else 0u64)
 // All that differs from the first part, which is this itself when that is about to be written.
-partial fun Snap.changes(&this,stamps: &Bytes,whole: Bool): Bytes {
+// code: only what Snap.all reads, so nothing of the source.
+partial fun Snap.changes(&this,stamps: &Bytes,whole: Bool,code: Bool): Bytes {
   var b = Buf<U8>.withCapacity(stamps.len+100000)
   b.append(Bytes.zeros(SNAP_TAIL))
   b.pushLe64(this.program)
-  if (whole) { putNat(b,0); putNat(b,0); putBlob(b,Bytes()) }
+  if (whole || code) { putNat(b,0); putNat(b,0); putBlob(b,Bytes()) }
   else {
     // the source: the first and the last bytes are the same
     val n = mfMin64(this.size,this.src.len)
@@ -439,7 +489,7 @@ partial fun Snap.changes(&this,stamps: &Bytes,whole: Bool): Bytes {
   b.append(stamps)
   // runs of declarations that moved by one distance
   var runs = Buf<U64>()
-  if (!whole) {
+  if (!whole && !code) {
     var off = 0u64
     for (j in 0u64 until this.chunks.len) {
       val d = this.chunks[j].at -% this.starts[j]
@@ -471,7 +521,7 @@ partial fun Snap.changes(&this,stamps: &Bytes,whole: Bool): Bytes {
 // The file, or the patch that makes it of the one this came from (natPublish).
 partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
   if (this.base != 0) {
-    var tail = this.changes(stamps,false)
+    var tail = this.changes(stamps,false,false)
     if (tail.len <= this.base/4+SNAP_SLACK) {
       patch64(tail,0,icSum(tail,SNAP_TAIL) ^ this.backing.loadLe64(24))
       var p = Buf<U8>.withCapacity(tail.len+100)
@@ -538,7 +588,7 @@ partial fun Snap.encode(&this,config: &Bytes,stamps: &Bytes): Bytes {
   patch64(b,table+8*this.bodies.len,end)
   patch64(b,32,end)
   patch64(b,24,icSum(b,SNAP_HEAD))
-  var tail = this.changes(stamps,true)
+  var tail = this.changes(stamps,true,false)
   patch64(tail,0,icSum(tail,SNAP_TAIL) ^ b.loadLe64(24))
   b.append(tail)
   b
@@ -611,14 +661,14 @@ partial fun snapRead(b: Bytes,end: U64,tail: &Bytes): Snap? {
   if (s.lead > s.m.datas.len) { return null }
   s.lits = r.readBlobs()
   val us = r.readBlobs()
-  s.units = flowIndex(us.len)
-  for (j in 0u64 until us.len) { s.units.add(us[j]); s.uses.push(r.readIds()) }
+  s.units = nameTable(us.len)
+  for (j in 0u64 until us.len) { s.units.add(us[j].share()); s.uses.push(r.readIds()) }
   for (j in 0u64 until s.uses.len) {
     for (k in 0u64 until s.uses[j].len) { if (s.uses[j][k] >= s.lits.len) { return null } }
   }
   val n = r.readCount()
   if (n > (r.bytes.len-r.pos[0])/24) { return null }
-  s.names = flowIndex(n)
+  s.names = nameTable(n)
   for (j in 0u64 until n) {
     if (r.failed()) { return null }
     s.meta.push(r.pos[0])
@@ -774,7 +824,7 @@ partial fun Snap.few(&this,keys: &mut Buf<U32>): FModule {
     for (q in 0u64 until 4u64) { keys.push(this.keys[4*j+q]) }
   }
   m.packed.push(FPacked(this.backing.share(),0,this.base))
-  m.packed.push(FPacked(this.changes(this.encodeStamps(),false),0))
+  m.packed.push(FPacked(this.changes(b"\x00",false,true),0))
   m
 }
 partial fun Snap.all(&this,keys: &mut Buf<U32>): FModule {
@@ -908,9 +958,9 @@ data SliceNeed(
   val snap: Snap,
   val src: Bytes,
   val chunks: Buf<SrcChunk>,
-  val at: FlowIndex,            // full names of functions
+  val at: NameTable,            // full names of functions
   val chunkOf: Buf<U64>,        // their chunks
-  val short: FlowIndex,         // names without type and module
+  val short: NameTable,         // names without type and module
   val those: Buf<Buf<U64>>,     // the chunks that have one
   val flows: Buf<Buf<U64>>,     // by chunk: functions of the module
   val owner: Buf<U64>,          // by function: chunk + 1, or 0
@@ -920,7 +970,7 @@ data SliceNeed(
   val size: U64,
   val fixed: Buf<U64> = Buf<U64>(),  // impls that are always there
   // types with methods, whether they are in the slice, their methods, and which of those are asked for
-  val types: FlowIndex = flowIndex(256),
+  val types: NameTable = nameTable(256),
   val there: Bytes = Bytes(),
   val members: Buf<Buf<U64>> = Buf<Buf<U64>>(),
   val asked: Bytes = Bytes()
@@ -945,7 +995,7 @@ partial fun sliceNeed(s: Snap,text: Bytes,chunks: Buf<SrcChunk>): SliceNeed {
   val n = s.bodies.len
   val nc = chunks.len
   var impls = Buf<U64>()
-  var x = SliceNeed(s,text,chunks,flowIndex(nc),Buf<U64>(),flowIndex(nc),Buf<Buf<U64>>(),Buf<Buf<U64>>(),Buf<U64>.zeros(n),
+  var x = SliceNeed(s,text,chunks,nameTable(nc),Buf<U64>(),nameTable(nc),Buf<Buf<U64>>(),Buf<Buf<U64>>(),Buf<U64>.zeros(n),
     Bytes.zeros(nc),Bytes.zeros(n),Buf<U64>(),0)
   var pre = Bytes()
   var hid = Bytes()
@@ -1013,7 +1063,7 @@ partial fun sliceNeed(s: Snap,text: Bytes,chunks: Buf<SrcChunk>): SliceNeed {
 }
 // chunk c is wanted by those who mention n
 partial fun SliceNeed.known(&mut this,n: &Bytes,c: U64) {
-  val z = this.short.add(n)
+  val z = this.short.add(n.toBuf())
   if (z > this.those.len) { this.those.push(Buf<U64>()) }
   this.those[z-1].push(c)
 }
