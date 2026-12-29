@@ -429,8 +429,8 @@ partial fun natTables(m: &FModule,j: U64,tables: &mut Buf<FData>) {
 // What natModuleJobs decides before it builds a function. The functions that the entry reaches are
 // numbered as in p.src; if one has 128-bit integers, the division function follows them. The module g has
 // the data segments, the arguments (from global `args`) and the declarations.
-data NatPlan(val p: NatPar,val datas: Buf<FData>,val stack: Bool,val args: U64,val main: U32,val scan: Buf<NatScan>)
-partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,rep: Buf<U64>,args: &Buf<Bytes>,tidy: Bool,keep: Bool): Result<NatPlan,String> {
+data NatPlan(val p: NatPar,val datas: Buf<FData>,val stack: Bool,val args: U64,val main: U32,val scan: Buf<NatScan>,val sec: NatSec)
+partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,rep: Buf<U64>,args: &Buf<Bytes>,tidy: Bool,keep: Bool,sec: &NatSec): Result<NatPlan,String> {
   // only what the entry reaches is compiled
   val entry = names.find(b"clever_main")
   if (entry == 0) { return Err("expected main(io: Io)") }
@@ -511,6 +511,8 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,re
     if (q == n) { secret.push(0) }
     succ.push(ids)
   }
+  // clever_main is called by the entry, which is public
+  natMarkEntries(m,src,succ,place[entry-1]-1,sec,secret)
   val edges = MfEdges(mfNames(heads),succ)
   val graph = mfGraph(edges)
   var u = NatNames(edges.names.share(),flowIndex(m.datas.len),true,g.fName.len,g.gOff.len,natOps(),false)
@@ -521,7 +523,7 @@ partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,re
   val main = g.newFn(b"main",T_I64,Buf<U32>())
   var p = NatPar(heads.share(),legal,src.share(),flags.share(),names,u.share(),graph.out.share(),rep,moved,secret,u.globals+datas.len,scalar,tidy,keep,tables,Buf<Bytes>())
   for (q in 0u64 until n) { p.hits.push(Bytes()) }
-  Ok(NatPlan(p,datas,stack,at,main,scan))
+  Ok(NatPlan(p,datas,stack,at,main,scan,sec.share()))
 }
 // Build the functions of the queue, largest first: it never ends on a long one.
 partial fun NatPlan.queue(&this,skip: &Bytes,weight: &mut U64): Buf<U64> {
@@ -542,17 +544,17 @@ partial fun NatPlan.queue(&this,skip: &Bytes,weight: &mut U64): Buf<U64> {
   out
 }
 partial fun NatPlan.finish(&this,g: &mut M,args: U64): Result<Bool,String> {
-  val s = natMain(g,this.p.u,this.p.heads,this.main,if (this.stack) this.p.stack else NONE.toU64(),this.args,args,true)?
+  val s = natMain(g,this.p.u,this.p.heads,this.main,if (this.stack) this.p.stack else NONE.toU64(),this.args,args,true,this.sec)?
   Ok(true)
 }
 // Add the program to g, as natModule does.
 // tidy: Flow has not been optimized, so run Linear and what follows it.
-suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: &Buf<Bytes>,tidy: Bool,dir: &String,jobs: U64,stats: &mut MfStats): Result<Bool,String> {
+suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: &Buf<Bytes>,tidy: Bool,dir: &String,jobs: U64,sec: &NatSec,stats: &mut MfStats): Result<Bool,String> {
   val names = mfNames(m)
   val scan = natScan(m,names,jobs)
   val rep = natFoldScan(m,names,scan.share(),jobs)
   val folded = natFolded(rep)
-  val plan = natPlan(g,m,names,scan,rep,args,tidy,tidy && dir != "")?
+  val plan = natPlan(g,m,names,scan,rep,args,tidy,tidy && dir != "",sec)?
   var p = plan.p.share()
   val n = p.src.len
   // otherwise they are the counts of the Flow optimizer

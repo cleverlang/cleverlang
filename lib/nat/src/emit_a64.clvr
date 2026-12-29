@@ -36,6 +36,7 @@ const FX_RIPLEA: U8 = 4u8
 const FX_ADRF: U8 = 5u8      // adrp+add of a function's address (arm64)
 const FX_RIPFN: U8 = 6u8     // rip-relative lea of a function's address (x86-64)
 const FX_B: U8 = 7u8         // tail-call b (arm64)
+const FX_SCRUB: U8 = 8u8     // the scrub size of the function it is in (scrub.clvr)
 
 partial fun newObj(): Obj = Obj(Bytes(), Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U64>(), Buf<U64>.zeros(16u64), Buf<U64>(), Buf<U64>())
 
@@ -54,7 +55,8 @@ const FR_NSAVEG: U64 = 5u64
 const FR_NSAVEF: U64 = 6u64
 const FR_SAVEF: U64 = 7u64
 const FR_OUT: U64 = 8u64       // outgoing stack-argument bytes (at sp)
-const FR_SPILLOFF: U64 = 9u64  // per-spill-slot SP byte offsets follow at 9 + slot
+const FR_FN: U64 = 9u64        // the function
+const FR_SPILLOFF: U64 = 10u64 // per-spill-slot SP byte offsets follow at 10 + slot
 
 // callee-saved registers the function uses (general x19..x28, vector v8..v15; FF_PRESERVE cold
 // runtime helpers additionally save x3..x15 and all vector registers v0..v31 so hot loops keep them live;
@@ -110,6 +112,7 @@ partial fun layoutFrame(m: &M, f: U32, mf: &mut Mf, fr: &mut Frame) {
   fr.v.clear()
   for (k in 0u64 until FR_SPILLOFF) { fr.v.push(0u64) }
   fr.v[FR_OUT] = out
+  fr.v[FR_FN] = f.toU64()
   fr.v[FR_SAVEG] = out
   fr.v[FR_SAVEF] = out + saveG
   fr.v[FR_SPILL] = out + saveG + saveF
@@ -235,7 +238,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   var fr = Frame(Buf<U64>())
   layoutFrame(m, f, mf, fr)
   // from the entry SP down: fp / lr (16 bytes; at the bottom of a compact frame), the slots, ..
-  val above = if (fr.v[FR_HAS] == 1u64) 16u64 else 0u64
+  val above = (if (fr.v[FR_HAS] == 1u64) 16u64 else 0u64) + ditBytes(m, f.toU64())
   if (fr.v[FR_HAS] != 0u64) { o.noteSlots(f, above, above + fr.v[FR_SIZE] - fr.v[FR_SLOTS]) }
   val start = o.text.len
   o.fnOff[f.toU64()] = start
@@ -558,6 +561,7 @@ partial fun memPairInfo(m: &M, mf: &Mf, fr: &Frame, ii: U64, outBase: &mut U32, 
 partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>,
     swSave: U32, swInD: &Buf<U8>, swExitPos: &Buf<U64>, long: Bool): Bool {
   val doFPro = swSave == NONE
+  if (entryDit(m, fr.v[FR_FN])) { emitDitEnter(m, o) }
   if (fr.v[FR_HAS] == 2u64) {
     o.w32(encStpPre(29u32, 30u32, 31u32, ((0u64 -% (fr.v[FR_SIZE] / 8u64)) & 127u64).truncU32()))
     o.w32(encAddImm(1u32, 29u32, 31u32, 0u32, 0u32))   // mov x29, sp
@@ -1031,7 +1035,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     return
   }
   if (op == A_LDARG) {
-    val off = 16u64 + imm
+    val off = 16u64 + ditBytes(m, fr.v[FR_FN]) + imm
     val szl = aux & 7u64
     if ((off >> szl) >= 4096u64) {
       emitMovImm(o, 17u32, off, 1u32)
@@ -1107,6 +1111,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   }
   if (op == A_RET) {
     emitEpilogue(o, fr, g, fl, doF)
+    if (isSecretEntry(m, fr.v[FR_FN])) { emitEntryExit(m, o, fr.v[FR_FN], aux & 255u64, aux >> 8u64) }
     o.w32(encRet())
     return
   }
