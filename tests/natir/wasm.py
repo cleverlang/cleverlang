@@ -49,6 +49,12 @@ os.execv({clever!r}, [{clever!r}] + a)
 
 SOURCE = '''
 export fun mix(a: U64, b: U64, c: U32): U64 = (a *% b) ^ (c.toU64() << 7) +% (a >> 3)
+export fun permute(a: U32, b: U32): U32 {
+  val x = Vec<U32, 4>(a, b, a, b)
+  val y = rotl(x, 8)
+  val z = shuffle2(x, y, 5, 0, 7, 2)
+  z.shuffle(1, 0, 3, 2).lane(1) ^ z.lane(3)
+}
 export fun divide(a: U32, b: U32): U32 = a / b
 export fun wide(a: U128, b: U128): U128 = a *% b
 export fun flip(b: Bool): Bool = !b
@@ -101,6 +107,7 @@ for (const level of ['release', 'dev', 'no-opt']) {
   for (const [a, b, c] of [[0n, 0n, 0], [M, 3n, 0xffffffff], [0x123456789abcdefn, 0xfedcba987654321n, 77]])
     // (`+%` binds tighter than `^`)
     assert.equal(u64(x.mix(a, b, c)), u64(a * b) ^ u64((BigInt(c) << 7n) + (a >> 3n)))
+  assert.equal(x.permute(0x12345678, 0x89abcdef) >>> 0, (0xabcdef89 ^ 0x12345678) >>> 0)
   assert.equal(x.divide(0xfffffffe, 7) >>> 0, Math.floor(0xfffffffe / 7))
   assert.throws(() => x.divide(1, 0), WebAssembly.RuntimeError)
   const p = 0x0123456789abcdef0011223344556677n, q = 0xffeeddccbbaa99887766554433221100n
@@ -170,6 +177,9 @@ def main():
             for level in ['release', 'dev', 'no-opt']:
                 p = run([clever, 'wasm', '--nat', src, '--' + level, '-o', work / f'{name}.{level}.wasm'])
                 assert p.returncode == 0, (name, level, p.stderr.decode())
+        # shuffle2(x, y, 5, 0, 7, 2) should survive lowering as one i8x16.shuffle.
+        mask = bytes(4 * lane + byte for lane in (5, 0, 7, 2) for byte in range(4))
+        assert bytes([0xfd, 13]) + mask in (work / 'unit.release.wasm').read_bytes()
         p = run([clever, 'wasm', work / 'unit.clvr', '-o', work / 'unit.c.wasm'])
         assert p.returncode == 0, p.stderr.decode()
         # `--backend natir` is the same option; the output is deterministic

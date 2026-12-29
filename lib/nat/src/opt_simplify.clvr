@@ -891,3 +891,44 @@ partial fun M.foldFloatBits(&mut this, f: U32) {
   }
   this.fwdFinish(f, fw)
 }
+
+// Shorten the dependency chain of a wrapping sum (((x + y) + z) + w).
+// If w is an earlier sum and y is a late bitwise result, compute x + w
+// in parallel with y. Only swap leaves when the partial sums are private.
+partial fun M.balanceSum(&mut this, j: U64, uses: &Buf<U32>) {
+  val mid = this.iA[j].toU64()
+  val w = this.iB[j]
+  if (this.iOp[mid] != O_ADD || this.iOp[w.toU64()] != O_ADD ||
+      this.iBlk[mid] != this.iBlk[j] || uses[this.li(mid)] != 1u32) { return }
+  val first = this.iA[mid].toU64()
+  if (this.iOp[first] != O_ADD || this.iBlk[first] != this.iBlk[j] || uses[this.li(first)] != 1u32) { return }
+  val y = this.iB[first]
+  if (this.iOp[y.toU64()] != O_XOR) { return }
+  // A bounded backwards walk checks both dominance and proximity.
+  var v = this.iPrev[first]
+  for (k in 0u64 until 48u64) {
+    if (v == NONE) { return }
+    if (v == w) {
+      this.iB[first] = w
+      this.iB[j] = y
+      this.regs[R_REASSOC] = this.regs[R_REASSOC] + 1u64
+      return
+    }
+    v = this.iPrev[v.toU64()]
+  }
+}
+
+partial fun M.balanceSums(&mut this, f: U32) {
+  val uses = this.useCounts(f)
+  val bs = this.blocksOf(f)
+  for (k in 0u64 until bs.len) {
+    var i = this.bFirst[bs[k].toU64()]
+    while (i != NONE) {
+      val j = i.toU64()
+      if (this.iOp[j] == O_ADD && (this.iTy[j] == T_I32 || this.iTy[j] == T_I64)) {
+        this.balanceSum(j, uses)
+      }
+      i = this.iNext[j]
+    }
+  }
+}

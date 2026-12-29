@@ -93,8 +93,11 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
       opts.target = "linux-arm64"
     }
     opts.direct = backend != "llvm"
+    opts.nat = backend == "nat"
     opts.optimize = level > 0
     opts.dev = level == 1 || (level == 2 && opts.direct)
+    // --require-noabort needs the Flow passes: they remove the checks that it is about
+    opts.quick = level == 1 && opts.direct && !opts.requireNoAbort
   } else if (backend != "" || rtCache != "") { return Err("--backend and --rt-cache belong to exe") }
   if (cmd != "exe" && cmd != "flow" && cmd != "natir" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
@@ -116,7 +119,7 @@ partial fun programName(path: &String): String {
   if (n.endsWith(".clvr")) n.slice(0,n.len-5)!! else n
 }
 // The Flow module becomes OUTPUT itself: no intermediate file and no other process.
-suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
+suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &mut FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
   val entry = mfNames(m).find(b"clever_main") != 0
   if (!entry && r.backend == "nat") { return Err("expected main(io: Io)") }
   var args = Buf<Bytes>()
@@ -129,7 +132,7 @@ suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRe
     val dt = t.tick(c); n.codegen = dt
   } else {
     val x = rt ?: return Err("nat: no runtime")
-    image = natExecutable(c,x,m,args,r.opts.target,r.level,r.opts.jobs,n)?
+    image = natExecutable(fs,c,x,m,args,r.opts.target,r.level,r.opts.jobs,r.opts.tidyNat(),r.opts.cache,n,t.stats)?
     val dt = t.tick(c)
   }
   val perm = if (r.backend == "wasm") 420u64 else 493u64
@@ -195,35 +198,35 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     else { note.why = "used" }
   }
   val dtslice = t.tick(c)
-  var program = NatInput(mfEmptyModule(Bytes()),Buf<U32>())
+  var program = mfEmptyModule(Bytes())
+  var keys = Buf<U32>()
   var args = Buf<Bytes>()
   if (!have) {
     val u = mirrorUnitOf(fs,src.share(),opts,c,t)?
-    var full = u.full.share()
+    val full = u.full.share()
     if (mfNames(full).find(b"clever_main") == 0) { return Err("expected main(io: Io)") }
     args = mirrorArgsBytes(u.core)?
-    natEntryOnly(full)
-    val all = natKeys(full,opts.jobs)
+    keys = natDigests(full,opts.jobs)
     var none = ""
     val fixed = u.evaluated.share()
-    val s = snapOf(src.utf8,args.share(),u.lowered,full,all,fixed,none)
+    val s = snapOf(src.utf8,args.share(),u.lowered,full,keys.share(),fixed,opts.jobs,none)
     if (s != null) { snap = s; have = true }
     else {
       val both = "${note.why}; none kept: $none"
       note.why = both
-      program.m = mfNativeUnit(full)
-      program.keys = natKeys(program.m,opts.jobs)
+      program = full
     }
     n.keys = t.tick(c)
   }
   if (have) {
-    program = snap.input()
+    keys = Buf<U32>()
+    program = snap.input(keys)
     args = snap.args.share()
     n.keys += t.tick(c)
   }
   val pack = readBinary(fs,"$file.pack")
   var inc = NatIncr(newIncr())
-  val image = natExecutableIncr(fs,c,rt,program,args,opts.target,r.level,opts.jobs,n,if (pack is Ok) pack.value.share() else Bytes(),inc)?
+  val image = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)?
   val dt = t.tick(c)
   natPublish(fs,c,r.out,image,493)?
   val dtwrite = t.tick(c); n.write = dtwrite
@@ -317,8 +320,10 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
     rt = x
   } else { unit = mirrorUnit(fs,r,opts,c,t) }
   if (!opts.incr) {
-    val u = unit?
-    directCommand(fs,u.core,mfNativeUnit(u.full),r,c,t,rt,n,err)?
+    var u = unit?
+    var code = if (r.backend == "nat") u.full.share() else mfLiveUnit(u.full)
+    u.full = mfEmptyModule(Bytes())
+    directCommand(fs,u.core,code,r,c,t,rt,n,err)?
     done = Ok(u.src.share())
   }
   val src = done?

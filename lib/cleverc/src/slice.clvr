@@ -10,7 +10,7 @@ import nat.{incrDigest,icSum}
 // the program: it compiles a slice, the declarations with the bodies of only the edited functions
 // and of all that they call. The slice is source text, so the passes are the ones of a full build.
 // What the edited functions became goes into the snapshot of the last build: its source, its
-// lowered functions and their digests (natKeys in flow/nat_incr.clvr).
+// lowered functions and their digests (natDigests in flow/nat_incr.clvr).
 //
 // A slice is trusted only as far as it was checked. The slice of the old source must give every
 // function in it, the edited ones too, the digest the full build gave it. The slice of the new
@@ -206,7 +206,7 @@ data Snap(
   val names: FlowIndex,
   val keys: Buf<U32>,
   val calls: Buf<Buf<U64>>,     // function + 1, or 0
-  val stubs: Buf<Bytes>,        // encoded without and with the body
+  val stubs: Buf<Bytes>,        // encoded without (snapFunc) and with the body (snapCode)
   val bodies: Buf<Bytes>,
   val fixed: Buf<Bytes>,        // functions that constants are computed with
   // the last slice: digest of its source, and what it said
@@ -237,10 +237,12 @@ partial fun litNumber(n: &Bytes): U64 {
   for (j in 9u64 until n.len) { x = x*10+(n[j]-48).toU64() }
   x+1
 }
-// the names function f calls
-partial fun snapScan(m: &FModule,f: &FFunc,calls: &mut Buf<Bytes>) {
+// the names function j calls
+partial fun snapScan(m: &FModule,j: U64,calls: &mut Buf<Bytes>) {
   var seen = flowIndex(8)
-  snapWalk(m.bodies,f.body,seen,calls)
+  if (m.funcs[j].packed == 0) { snapWalk(m.bodies,m.funcs[j].body,seen,calls); return }
+  val own = natOwn(m,j)
+  if (own.funcs.len != 0) { snapWalk(own.bodies,own.funcs[0].body,seen,calls) }
 }
 partial fun snapWalk(bs: &Buf<Buf<FI>>,id: U64,seen: &mut FlowIndex,calls: &mut Buf<Bytes>) {
   for (k in 0u64 until bs[id].len) {
@@ -263,9 +265,16 @@ partial fun snapFunc(m: &FModule,f: &FFunc): Bytes {
   putIds(b,f.secretParams)
   b
 }
-// Of a full build: the module as lowering left it, with the entry point the only export. null if
-// the order of the literals could not be found again.
-partial fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: Buf<U32>,fixed: Buf<Bytes>,why: &mut String): Snap? {
+// function j with its code, as FPacked.code has it. The numbers of its trap sites are of no use here.
+partial fun snapCode(m: &FModule,j: U64): Bytes {
+  if (m.funcs[j].packed != 0) { return m.packed[m.funcs[j].packed-1].code.share() }
+  var b = Bytes()
+  putFunc(b,m,m.funcs[j])
+  b
+}
+// Of a full build: the module as lowering left it. null if the order of the literals could not be
+// found again.
+suspend fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: Buf<U32>,fixed: Buf<Bytes>,jobs: U64,why: &mut String): Snap? {
   var s = newSnap()
   s.src = src.toBuf()
   if (!srcSplit(src,scFirst(src),src.len,s.chunks)) { why = "the source does not split"; return null }
@@ -277,6 +286,7 @@ partial fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: 
   s.m.funcs = Buf<FFunc>()
   s.m.bodies = Buf<Buf<FI>>()
   s.m.bodies.push(Buf<FI>())
+  s.m.packed = Buf<FPacked>()
   s.m.sites = Buf<FSite>()
   s.m.datas = Buf<FData>()
   for (j in 0u64 until m.datas.len) {
@@ -301,13 +311,16 @@ partial fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: 
     }
     s.uses.push(b)
   }
+  val scan = natScan(m,s.names,jobs)
+  var seen = Buf<U64>.zeros(m.funcs.len)
   for (j in 0u64 until m.funcs.len) {
-    var cs = Buf<Bytes>()
-    snapScan(m,m.funcs[j],cs)
     var a = Buf<U64>()
-    for (k in 0u64 until cs.len) { val z = s.names.find(cs[k]); if (z != 0) { a.push(z) } }
+    for (k in 0u64 until scan[j].calls.len) {
+      val z = scan[j].calls[k]/2
+      if (seen[z] != j+1) { seen[z] = j+1; a.push(z+1) }
+    }
     s.calls.push(a)
-    s.bodies.push(snapFunc(m,m.funcs[j]))
+    s.bodies.push(snapCode(m,j))
     s.stubs.push(snapFunc(s.m,natStub(m.funcs[j],0)))
   }
   if (next != s.lits.len+1) { why = "${s.lits.len} literals, ${next-1} mentioned"; return null }
@@ -324,7 +337,7 @@ partial fun Snap.encode(&this,config: &Bytes): Bytes {
   var size = this.src.len+1000000
   for (j in 0u64 until this.bodies.len) { size += this.bodies[j].len+this.stubs[j].len+80 }
   var b = Buf<U8>.withCapacity(size)
-  b.append(b"CLVSNAP1")
+  b.append(b"CLVSNAP2")
   b.append(config)
   b.pushLe64(0)
   putBlob(b,this.src)
@@ -364,7 +377,7 @@ partial fun FReader.readBlobs(&mut this): Buf<Bytes> {
   xs
 }
 partial fun snapDecode(b: Bytes,config: &Bytes): Snap? {
-  if (b.len < SNAP_HEAD || !scIs(b,0,b"CLVSNAP1") || !scIs(b,8,config) || b.loadLe64(24) != icSum(b,SNAP_HEAD)) { return null }
+  if (b.len < SNAP_HEAD || !scIs(b,0,b"CLVSNAP2") || !scIs(b,8,config) || b.loadLe64(24) != icSum(b,SNAP_HEAD)) { return null }
   var r = mfReader(b)
   r.pos[0] = SNAP_HEAD
   var s = newSnap()
@@ -407,7 +420,7 @@ partial fun snapDecode(b: Bytes,config: &Bytes): Snap? {
 }
 // The input of the back end: the functions the entry point reaches, and all literals in the order
 // a full build has them.
-partial fun Snap.input(&this): NatInput {
+partial fun Snap.input(&this,keys: &mut Buf<U32>): FModule {
   var m = this.m.share()
   var datas = Buf<FData>()
   for (j in 0u64 until this.lead) { datas.push(this.m.datas[j].share()) }
@@ -429,19 +442,19 @@ partial fun Snap.input(&this): NatInput {
     q += 1
     if (z != 0 && live[z-1] == 0) { live[z-1] = 1; todo.append(this.calls[z-1]) }
   }
-  var x = NatInput(m,Buf<U32>(),true,Buf<Bytes>())
   for (j in 0u64 until this.bodies.len) {
     if (live[j] != 0) {
       var r = mfReader(this.stubs[j].share())
       var f = r.readFunc(512)
       f.secretParams = r.readIds()
       f.body = 0
-      x.m.funcs.push(f)
-      for (k in 0u64 until 4u64) { x.keys.push(this.keys[4*j+k]) }
-      x.bodies.push(this.bodies[j].share())
+      m.packed.push(FPacked(this.bodies[j].share(),0))
+      f.packed = m.packed.len
+      m.funcs.push(f)
+      for (k in 0u64 until 4u64) { keys.push(this.keys[4*j+k]) }
     }
   }
-  x
+  m
 }
 
 // ---- the edit ----

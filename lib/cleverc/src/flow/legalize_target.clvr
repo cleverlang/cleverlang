@@ -3,25 +3,57 @@ package cleverc
 
 partial fun mfLegError(c: MfCfg,name: &Bytes,msg: &Bytes): Bytes =
   ll6(b"Legalize (",c.target(),b"): in function `",name,b"`: ",msg)
-partial fun mfLegalizeWith(m: &mut FModule,c: MfCfg): Bytes {
-  var needDiv = false
-  var dest = Buf<Buf<FI>>()
+fun mfLegWidths(limb: U64): Buf<U64> {
   var keep = Buf<U64>()
   for (k in 0u64 until 8u64) {
     val w = 1u64 << k
-    if (mfOfBits(w) != 0 && w != 2*c.limb) { keep.push(w) }
+    if (mfOfBits(w) != 0 && w != 2*limb) { keep.push(w) }
   }
+  keep
+}
+// Function f, whose code is in bs; the new code goes to dest. Nothing else of the module matters.
+partial fun mfLegalizeInto(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,c: MfCfg,keep: &Buf<U64>,dest: &mut Buf<Buf<FI>>,needDiv: &mut Bool): Bytes {
+  mfExpandPrims(bs,f,c.keepScalarPrim,false)
+  mfUnswitchFunc(bs,f,keep)
+  mfRewrite(bs,f,c,true,false)
+  var st = mfLeg(c,dest.share())
+  dest = Buf<Buf<FI>>()
+  st.func(bs,f)
+  if (st.error.len != 0) { return mfLegError(c,f.name,st.error) }
+  needDiv = needDiv || st.needDiv
+  dest = st.s.bodies.share()
+  Bytes()
+}
+// a module with one function; the division helper it may call is the caller's business
+partial fun mfLegalizeFunc(m: &mut FModule,c: MfCfg): Bytes {
+  var dest = Buf<Buf<FI>>()
+  var needDiv = false
+  var f = m.funcs[0].share()
+  val err = mfLegalizeInto(m.bodies,f,c,mfLegWidths(c.limb),dest,needDiv)
+  m.funcs[0] = f
+  m.bodies = dest
+  err
+}
+partial fun mfLegalizeImports(m: &mut FModule,c: MfCfg): Bytes {
+  for (j in 0u64 until m.imports.len) {
+    var st = mfLeg(c,Buf<Buf<FI>>())
+    val ps = st.flatTy(m.imports[j].params)
+    val rs = st.flatTy(m.imports[j].results)
+    if (st.error.len != 0) { return mfLegError(c,ll2(b"import ",m.imports[j].name),st.error) }
+    m.imports[j].params = ps
+    m.imports[j].results = rs
+  }
+  Bytes()
+}
+partial fun mfLegalizeWith(m: &mut FModule,c: MfCfg): Bytes {
+  var needDiv = false
+  var dest = Buf<Buf<FI>>()
+  val keep = mfLegWidths(c.limb)
   val base = m.bodies.len
   for (j in 0u64 until m.funcs.len) {
     var f = m.funcs[j].share()
-    mfExpandPrims(m.bodies,f,c.keepScalarPrim,false)
-    mfUnswitchFunc(m.bodies,f,keep)
-    mfRewrite(m.bodies,f,c,true,false)
-    var st = mfLeg(c,dest)
-    st.func(m.bodies,f)
-    if (st.error.len != 0) { return mfLegError(c,f.name,st.error) }
-    needDiv = needDiv || st.needDiv
-    dest = st.s.bodies.share()
+    val err = mfLegalizeInto(m.bodies,f,c,keep,dest,needDiv)
+    if (err.len != 0) { return err }
     m.bodies.truncate(base)
     m.funcs[j] = f
   }
@@ -34,14 +66,8 @@ partial fun mfLegalizeWith(m: &mut FModule,c: MfCfg): Bytes {
     dest = st.s.bodies.share()
   }
   m.bodies = dest
-  for (j in 0u64 until m.imports.len) {
-    var st = mfLeg(c,Buf<Buf<FI>>())
-    val ps = st.flatTy(m.imports[j].params)
-    val rs = st.flatTy(m.imports[j].results)
-    if (st.error.len != 0) { return mfLegError(c,ll2(b"import ",m.imports[j].name),st.error) }
-    m.imports[j].params = ps
-    m.imports[j].results = rs
-  }
+  val err = mfLegalizeImports(m,c)
+  if (err.len != 0) { return err }
   val table = mfPrimTable(m)
   m.primitives = table
   Bytes()
@@ -152,18 +178,9 @@ partial fun mfLegalizeWasmDirectSelective(m: &mut FModule,keep: &Buf<Bytes>,shor
   }
   mfLegFinish(m,MfCfg(64,true,keepVec,false,shortMulhi,false,false),false)
 }
-partial fun mfCudaCfg(): MfCfg = MfCfg(64,true,true,false,true,true,true)
-partial fun natDivName(): Bytes = mfDivName(64)
-// the division function that mfLegalizeCuda adds when something calls it
-partial fun mfPushDiv(m: &mut FModule) {
-  var st = mfLeg(mfCudaCfg(),m.bodies.share())
-  val helper = st.s.divHelper()
-  m.funcs.push(helper)
-  m.bodies = st.s.bodies.share()
-}
 partial fun mfLegalizeCuda(m: &mut FModule): Bytes {
   mfUnswitchModule(m,Buf<U64>())
-  val err = mfLegalizeWith(m,mfCudaCfg())
+  val err = mfLegalizeWith(m,MfCfg(64,true,true,false,true,true,true))
   if (err.len != 0) { return err }
   mfValidateTarget(m,MfValidation(64,true,true))
 }

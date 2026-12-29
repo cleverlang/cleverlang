@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""The incremental cache of `cleverc exe --cache DIR`: exe_incr_cache.py COMPILER [LEVEL ..], from
-the repository root. After every edit the image must be that of a clean build, byte for byte, and
+"""The incremental cache of `cleverc exe --cache DIR`: exe_incr_cache.py COMPILER [--work DIR]
+[LEVEL ..], from the repository root. After every edit the image must be that of a clean build, byte for byte, and
 the program must print what the edited source says. A small edit must leave > 90% of the functions
 alone. Levels -O0, --dev and -O2 on the host; -O2 for the Linux targets, images only."""
-import concurrent.futures, os, pathlib, platform, re, shutil, subprocess, sys
-C = os.path.abspath(sys.argv[1])
-W = pathlib.Path(f"lib/cleverc/out/incr-{os.getpid()}")
+import argparse, concurrent.futures, os, pathlib, platform, re, shutil, subprocess, sys
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("compiler")
+ap.add_argument("levels", nargs="*", metavar="LEVEL", help="O0, dev or O2: only these")
+ap.add_argument("--work", default=f"lib/cleverc/out/incr-{os.getpid()}")
+opts = ap.parse_args()
+C = os.path.abspath(opts.compiler)
+W = pathlib.Path(opts.work)
 HOST = sys.platform == "darwin" and platform.machine() == "arm64"
 
 SHAPE = '''package shop
@@ -68,13 +73,29 @@ partial fun main(io: Io) {
   io.out.println("seeded ${seeded(1)} ${items[1].worth()}".utf8)
   io.out.println(name(4))
   io.out.println("many ${many(3)}".utf8)
+  io.out.println(vectors().utf8)
 }
 '''
 N = 160
 MANY = "package shop\n" + "".join(
     f"fun many{k}(x: U64): U64 = {'leaf(x)' if k % 3 else 'small(x)'} *% {2 * k + 3} +% {'scaled(x)' if k % 40 == 0 else 'x'}\n" for k in range(N)
 ) + "fun many(x: U64): U64 {\n  var h = x\n" + "".join(f"  h = h ^ many{k}(h)\n" for k in range(N)) + "  h\n}\n"
-FILES = {"shape.clvr": SHAPE, "calc.clvr": CALC, "main.clvr": MAIN, "many.clvr": MANY}
+VEC = '''package shop
+fun lanes(x: U32): U32 {
+  val v = Vec<U32, 4>.splat(x) +% Vec<U32, 4>(1, 2, 3, 4)
+  v.lane(0) ^ v.lane(3)
+}
+fun split(x: U64): U64 = x *% 3
+fun pickA(x: U8): U8 = x ^ 1
+fun pickB(x: U8): U8 = x ^ 2
+fun turned(x: U32): U32 = x *% 5
+partial fun vectors(): String = "${lanes(3)} ${split(4)} ${pickA(5)} ${pickB(6)} ${turned(9)}"
+'''
+PICK = "{\n  val r = lookup32(Vec<U8, 32>(%s), Vec<U8, 16>.splat(x & 31))\n  r.lane(2)\n}"
+def pick(k): return PICK % ", ".join(str((j * k + 1) % 251) for j in range(32))
+TURN = "= passes(Vec<U32, 4>.splat(x), x).lane(1)\nfun passes(v: Vec<U32, 4>, n: U32): Vec<U32, 4> {\n  var h = v\n" + "".join(
+    f"  for (i in 0u32 until n) {{ h = rotl(h ^ Vec<U32, 4>.splat(i), {k}) +% v }}\n" for k in (3, 5, 7, 11, 13)) + "  h\n}"
+FILES = {"vec.clvr": VEC, "shape.clvr": SHAPE, "calc.clvr": CALC, "main.clvr": MAIN, "many.clvr": MANY}
 
 # name, file, old text, new text, least share of functions whose key must still hold
 EDITS = [
@@ -99,6 +120,22 @@ EDITS = [
     ("function gone", "main.clvr", '  io.out.println("kind ${weight(Kind.Plain)} ${weight(Kind.Heavy)} ${up(9)}".utf8)\n', "", .9),
     ("lines shift", "calc.clvr", "package shop\n", "package shop\n// a comment\n\n\n", 1),
     ("back to the original", None, None, None, .6),
+]
+# How the back end treats vectors and 128-bit integers depends on all functions together, and tables of
+# lookups are numbered over the program.
+MODES = [
+    ("vector body", "vec.clvr", "1, 2, 3, 4", "1, 2, 3, 5", .9),
+    ("a vector that is split", "vec.clvr", "x *% 3", "{\n  val v = Vec<U64, 4>.splat(x) +% Vec<U64, 4>(5, 6, 7, 8)\n  v.lane(1) ^ v.lane(3)\n}", .9),
+    ("body beside it", "calc.clvr", "h >> 7", "h >> 9", .9),
+    ("a table", "vec.clvr", "= x ^ 2", pick(3), .9),
+    ("a table before it", "vec.clvr", "= x ^ 1", pick(5), .9),
+    ("another table", "vec.clvr", pick(5), pick(7), .9),
+    ("the same table twice", "vec.clvr", pick(7), pick(3), .9),
+    ("a vector in a signature", "vec.clvr", "= x *% 5", TURN, .9),
+    ("128-bit beside vectors", "calc.clvr", '"n=${n}"', '"n=${(n.toU128() *% 0xFFFFFFFFFFFFFFFFu128 / 7u128).truncU64()}"', .9),
+    ("body with both", "vec.clvr", "1, 2, 3, 5", "1, 2, 3, 6", .9),
+    ("no 128-bit", "calc.clvr", '"n=${(n.toU128() *% 0xFFFFFFFFFFFFFFFFu128 / 7u128).truncU64()}"', '"n=${n}"', .9),
+    ("no table", "vec.clvr", pick(3), "= x ^ 1", .9),
 ]
 # The same, and whether the front end may compile a slice of the program (slice.clvr): it must, or
 # it must not. None: either.
@@ -183,6 +220,12 @@ def lane(level, target):
             if seen[k] == seen[k - 1]: bad += 1; lines.append(f"BAD {name}: {w}: the output did not change")
         if outputs["back to the original"] != outputs["cold"] or want is None: bad += 1; lines.append(f"BAD {name}: output of the original\n{seen[0]}")
     now = dict(FILES)
+    step("modes: original", 0)
+    for why, f, old, new, least in MODES:
+        assert old in now[f], (why, old)
+        now[f] = now[f].replace(old, new, 1)
+        step(f"modes: {why}", least)
+    now = dict(FILES)
     step("bodies: original", 0)
     for why, f, old, new, sliced in SLICES:
         for a, b in [(old, new)] if old else new:
@@ -210,7 +253,8 @@ def lane(level, target):
     return lines, bad
 
 LANES = [(x, None) for x in ("-O0", "--dev", "-O2")] + [("-O2", "linux-x86_64"), ("-O2", "linux-arm64")]
-if len(sys.argv) > 2: LANES = [x for x in LANES if x[0] in sys.argv[2:]]
+if opts.levels: LANES = [x for x in LANES if x[0].lstrip("-") in opts.levels]
+if not LANES: sys.exit("no such level")
 shutil.rmtree(W, ignore_errors=True)
 total = 0
 with concurrent.futures.ThreadPoolExecutor(3) as pool:

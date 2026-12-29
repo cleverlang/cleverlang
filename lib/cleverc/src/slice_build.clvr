@@ -36,7 +36,7 @@ partial fun sliceOwn(env: &MfEnv,m: &FModule,j: U64,k: U64,at: &FlowIndex): Byte
   for (q in 0u64 until tb.heap.len) { putBlob(b,env.heapTb.name(mfIdx(env.heapTb.heap,tb.heap[q]))) }
   b.push(0)
   var cs = Buf<Bytes>()
-  snapScan(m,m.funcs[j],cs)
+  snapScan(m,j,cs)
   for (q in 0u64 until cs.len) { if (at.find(cs[q]) != 0 && generated(cs[q])) { putBlob(b,cs[q]) } }
   b
 }
@@ -54,8 +54,7 @@ suspend fun sliceRun(fs: &mut Fs,src: String,roots: &Buf<String>,opts: &MirrorOp
   if (core.program.stackLimit != null || core.program.codeBudget != null) { return Err("a limit on the stack or the code") }
   for (j in 0u64 until core.program.funcs.len) { if (core.program.funcs[j].isKernel) { return Err("a kernel") } }
   var env = wireStableEnv(core.arena,core.program)
-  var m = mirrorFlowOf(fs,core,env.share(),opts,c,t)?
-  natEntryOnly(m)
+  val m = mirrorFlowOf(fs,core,env.share(),opts,c,t)?
   env.cowSummaries()
   var shared = flowIndex(16)
   var heap = flowIndex(16)
@@ -63,7 +62,7 @@ suspend fun sliceRun(fs: &mut Fs,src: String,roots: &Buf<String>,opts: &MirrorOp
   for (j in 0u64 until facts.heap.len) { heap.add(facts.heap[j].utf8) }
   var at = flowIndex(core.program.funcs.len)
   for (j in 0u64 until core.program.funcs.len) { at.add(core.program.funcs[j].name) }
-  val keys = natKeys(m,opts.jobs)
+  val keys = natDigests(m,opts.jobs)
   var said = SliceSaid(flowIndex(m.funcs.len),keys,Buf<Bytes>(),Buf<Bytes>(),Bytes())
   for (j in 0u64 until m.funcs.len) {
     if (said.names.add(m.funcs[j].name) != j+1) { return Err("two functions of one name") }
@@ -95,14 +94,12 @@ partial fun Snap.lit(&mut this,x: &Bytes): U64 {
 }
 partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,lits: &FlowIndex): Bool {
   var cs = Buf<Bytes>()
-  snapScan(m,m.funcs[j],cs)
+  snapScan(m,j,cs)
   var a = Buf<U64>()
   for (k in 0u64 until cs.len) { val z = this.names.find(cs[k]); if (z != 0) { a.push(z) } }
   // its literals under the numbers they have here
-  var one = m.share()
-  one.bodies = Buf<Buf<FI>>()
-  var f = m.funcs[j].share()
-  f.body = mfCopyBody(m.bodies,f.body,one.bodies)
+  var one = natOwn(m,j)
+  if (one.funcs.len == 0) { return false }
   for (p in 0u64 until one.bodies.len) {
     for (q in 0u64 until one.bodies[p].len) {
       val x = one.bodies[p][q].share()
@@ -117,8 +114,8 @@ partial fun Snap.put(&mut this,i: U64,m: &FModule,j: U64,keys: &Buf<U32>,lits: &
     }
   }
   this.calls[i] = a
-  this.bodies[i] = snapFunc(one,f)
-  this.stubs[i] = snapFunc(this.m,natStub(f,0))
+  this.bodies[i] = snapCode(one,0)
+  this.stubs[i] = snapFunc(this.m,natStub(m.funcs[j],0))
   for (k in 0u64 until 4u64) { this.keys[4*i+k] = keys[4*j+k] }
   true
 }
