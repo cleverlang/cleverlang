@@ -1,0 +1,133 @@
+package cleverc
+
+// NoAbort: the step functions of tasks and actors that a function starts or sends to, and the
+// stack its longest call chain needs.
+
+// The task X started by the extern X$spawn, or nothing.
+partial fun mfSpawned(n: &Bytes): Bytes = if (mfSuffix(n,b"$spawn")) lpart(n,0,n.len-6) else Bytes()
+// The actor class A that clv$start$A starts or clv$send$A$m sends to, or nothing.
+partial fun mfActor(n: &Bytes): Bytes {
+  val start = lprefix(n,b"clv$start$")
+  if (!start && !lprefix(n,b"clv$send$")) { return Bytes() }
+  val from = if (start) 10u64 else 9u64
+  var end = from
+  while (end < n.len && n[end] != 36) { end = end+1 }
+  if (start && end != n.len) { return Bytes() }
+  lpart(n,from,end)
+}
+// Core function: its callees, for a program that starts tasks or actors; else on is false.
+data MfTaskCalls(val on: Bool,val names: FlowIndex,val callees: Buf<Buf<Bytes>>)
+partial fun mfTaskCalls(core: &MfCore): MfTaskCalls {
+  val fs = core.program.funcs.len
+  var out = MfTaskCalls(false,flowIndex(0),Buf<Buf<Bytes>>())
+  for (j in 0u64 until fs) {
+    if (core.program.funcs[j].isExtern) {
+      val n = core.program.funcs[j].name.share()
+      if (mfSpawned(n).len != 0 || mfActor(n).len != 0) { out.on = true; break }
+    }
+  }
+  if (!out.on) { return out }
+  for (j in 0u64 until fs) {
+    var ids = Buf<U64>()
+    if (core.program.funcs[j].body.present) { core.walkExpr(core.program.funcs[j].body.id,ids) }
+    var seen = flowIndex(0)
+    for (k in 0u64 until ids.len) {
+      val e = core.exprs[ids[k]].share()
+      if (e is MfExpr.Call) { seen.add(e.callee) }
+    }
+    if (out.names.add(core.program.funcs[j].name) > out.callees.len) { out.callees.push(seen.keys.share()) }
+  }
+  out
+}
+data MfTaskRoots(val seen: FlowIndex,val out: FlowIndex)
+// A step function the optimizer inlined is looked for in the dispatcher.
+partial fun MfTaskRoots.step(&mut this,known: &FlowIndex,n: Bytes) {
+  val s = ll2(n,b"$step")
+  if (known.find(s) != 0) { this.out.add(s) } else { this.out.add(b"clv$dispatch") }
+}
+partial fun MfTaskRoots.go(&mut this,calls: &MfTaskCalls,known: &FlowIndex,n: &Bytes) {
+  if (this.seen.find(n) != 0) { return }
+  this.seen.add(n)
+  val task = mfSpawned(n)
+  if (task.len != 0) {
+    this.out.add(ll2(task,b"$new"))
+    this.step(known,task.share())
+    this.go(calls,known,task)
+    return
+  }
+  val a = mfActor(n)
+  if (a.len != 0) {
+    // any message can be waiting when the actor runs
+    this.step(known,ll2(a,b"$actor"))
+    val pre = ll3(b"clv$send$",a,b"$")
+    for (k in 0u64 until calls.names.keys.len) {
+      val g = calls.names.keys[k].share()
+      if (lprefix(g,pre)) { this.go(calls,known,ll3(a,b"$",lpart(g,pre.len,g.len))) }
+    }
+    return
+  }
+  val z = calls.names.find(n)
+  if (z != 0) { for (k in 0u64 until calls.callees[z-1].len) { this.go(calls,known,calls.callees[z-1][k]) } }
+}
+partial fun mfTaskRoots(calls: &MfTaskCalls,known: &FlowIndex,f: &Bytes): Buf<Bytes> {
+  if (!calls.on) { return Buf<Bytes>() }
+  var r = MfTaskRoots(flowIndex(0),flowIndex(0))
+  r.go(calls,known,f)
+  r.out.keys.share()
+}
+
+// The bytes of stack memory a body reserves, whatever path runs.
+partial fun mfFrameBytes(bs: &Buf<Buf<FI>>,id: U64): U64 {
+  var n = 0u64
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Alloca) { n = n+(i.size+15)/16*16 }
+    if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { n = n+mfFrameBytes(bs,ids[k]) }
+    }
+  }
+  n
+}
+// The most stack memory a strict function may use: half of the smallest default stack of a
+// thread on the hosted targets, or @limits(stack = ..) when that is larger.
+partial fun mfStackBound(m: &FModule): U64 {
+  // abstractStack is the limit plus one, 0 for none
+  if (m.limits.abstractStack > 256*1024+1) m.limits.abstractStack-1 else 256u64*1024
+}
+// Of each function the frames of the longest call chain from it, and the function with the
+// largest frame on that chain. The members of a cycle count once, by their largest frame.
+data MfStackNeeds(val frames: Buf<U64>,val comp: Buf<U64>,val done: Bytes,val sum: Buf<U64>,val big: Buf<U64>)
+partial fun MfStackNeeds.need(&mut this,e: &MfEdges,g: &MfGraph,v: U64) {
+  if (this.done[v] != 0) { return }
+  val members = if (this.comp[v] == 0) mfOne(v) else g.comps[this.comp[v]-1].share()
+  var own = 0u64
+  var ownBig = v
+  for (k in 0u64 until members.len) {
+    if (this.frames[members[k]] > own) { own = this.frames[members[k]]; ownBig = members[k] }
+  }
+  var below = 0u64
+  var belowBig = v
+  for (k in 0u64 until members.len) {
+    for (q in 0u64 until e.succ[members[k]].len) {
+      val c = e.succ[members[k]][q]
+      if (mfHas(members,c)) { continue }
+      this.need(e,g,c)
+      if (this.sum[c] > below) { below = this.sum[c]; belowBig = this.big[c] }
+    }
+  }
+  val big = if (below != 0 && this.frames[belowBig] > own) belowBig else ownBig
+  for (k in 0u64 until members.len) {
+    this.done[members[k]] = 1
+    this.sum[members[k]] = own+below
+    this.big[members[k]] = big
+  }
+}
+partial fun mfStackNeeds(m: &FModule,e: &MfEdges,g: &MfGraph): MfStackNeeds {
+  val n = m.funcs.len
+  var s = MfStackNeeds(Buf<U64>(),Buf<U64>.zeros(n),Bytes.zeros(n),Buf<U64>.zeros(n),Buf<U64>.zeros(n))
+  for (j in 0u64 until n) { s.frames.push(mfFrameBytes(m.bodies,m.funcs[j].body)) }
+  for (k in 0u64 until g.comps.len) { for (q in 0u64 until g.comps[k].len) { s.comp[g.comps[k][q]] = k+1 } }
+  for (j in 0u64 until n) { s.need(e,g,j) }
+  s
+}

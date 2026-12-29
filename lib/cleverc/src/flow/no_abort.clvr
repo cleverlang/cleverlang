@@ -24,7 +24,6 @@ fun mfReason(k: U8): Bytes {
   if (k == 13) { return b"stack overflow" }
   Bytes()
 }
-fun mfExcluded(k: U8): Bool = k == 10 || k == 12 || k == 13
 partial fun mfEmptyReach(): MfReach = MfReach(Buf<MfSiteRef>(),false,0,0,Buf<Bytes>())
 partial fun MfScan.scan(&mut this,m: &FModule,fn: &Bytes,id: U64) {
   for (j in 0u64 until m.bodies[id].len) {
@@ -32,8 +31,8 @@ partial fun MfScan.scan(&mut this,m: &FModule,fn: &Bytes,id: U64) {
     if (i is FI.Ret || i is FI.Br) { break }
     if (i is FI.Trap) {
       if (i.reason == 10) { this.reach.allocates = true }
-      if (i.reason == 12) { this.reach.checkPoints = this.reach.checkPoints+1 }
-      if (!mfExcluded(i.reason)) {
+      else if (i.reason == 12 || i.reason == 13) { this.reach.checkPoints = this.reach.checkPoints+1 }
+      else {
         val site = if (i.site < m.sites.len) m.sites[i.site].share() else FSite(0,0,Bytes(),4,Buf<Bytes>())
         this.reach.sites.push(MfSiteRef(lcopy(fn),i.reason,site))
       }
@@ -88,7 +87,8 @@ partial fun MfScans.reachIn(&this,roots: &Buf<Bytes>): MfReach {
 }
 partial fun mfReach(m: &FModule,roots: &Buf<Bytes>): MfReach = mfScans(m).reachIn(roots)
 partial fun mfTailExempt(core: &MfProgram,m: &FModule,g: &MfGraph,native: Bool): Bytes {
-  if (!native) { return Buf<U8>.zeros(m.funcs.len) }
+  // the count of @limits(stack = ..) goes up at each call, tail calls included, and traps
+  if (!native || m.limits.abstractStack != 0) { return Buf<U8>.zeros(m.funcs.len) }
   var tb = mfTailBounded(m,g)
   for (j in 0u64 until m.funcs.len) {
     if (tb[j] != 0) {
@@ -130,6 +130,10 @@ partial fun mfSiteText(r: &MfReach,sep: &Bytes): Bytes {
   }
   out
 }
+partial fun mfMeasureLeft(r: &MfReach): Bool {
+  for (j in 0u64 until r.sites.len) { if (r.sites[j].reason == 7 || r.sites[j].reason == 8) { return true } }
+  false
+}
 partial fun mfRecs(r: &MfReach,ns: &FlowIndex,g: &MfGraph,ex: &Bytes,count: &mut U64): Bytes {
   var out = Bytes()
   for (j in 0u64 until r.funcs.len) {
@@ -138,17 +142,28 @@ partial fun mfRecs(r: &MfReach,ns: &FlowIndex,g: &MfGraph,ex: &Bytes,count: &mut
   }
   out
 }
-partial fun mfVerdicts(core: &MfProgram,m: &FModule,native: Bool): Buf<MfVerdict> {
+partial fun mfVerdicts(c: &MfCore,m: &FModule,native: Bool): Buf<MfVerdict> {
   var vs = Buf<MfVerdict>()
+  val core = c.program.share()
   var any = false
-  for (j in 0u64 until core.funcs.len) { if (core.funcs[j].noabort) { any = true; break } }
+  var strictly = false
+  for (j in 0u64 until core.funcs.len) {
+    if (core.funcs[j].noabort) { any = true; if (core.funcs[j].noabortStrict) { strictly = true } }
+  }
   if (!any) { return vs }
   val table = mfScans(m)
-  val g = mfGraph(mfEdges(m))
+  val edges = mfEdges(m)
+  val g = mfGraph(edges)
   val ex = mfTailExempt(core,m,g,native)
+  val calls = mfTaskCalls(c)
+  val needs = if (strictly) mfStackNeeds(m,edges,g) else MfStackNeeds(Buf<U64>(),Buf<U64>(),Bytes(),Buf<U64>(),Buf<U64>())
   for (j in 0u64 until core.funcs.len) {
     if (core.funcs[j].noabort) {
-      var r = table.reachIn(mfRoots(core.funcs[j]))
+      var roots = mfRoots(core.funcs[j])
+      var here = false
+      for (k in 0u64 until roots.len) { if (table.names.find(roots[k]) != 0) { here = true } }
+      if (here) { roots.append(mfTaskRoots(calls,table.names,core.funcs[j].name)) }
+      var r = table.reachIn(roots)
       var n = 0u64
       val recs = mfRecs(r,table.names,g,ex,n)
       r.checkPoints = r.checkPoints+n
@@ -157,11 +172,27 @@ partial fun mfVerdicts(core: &MfProgram,m: &FModule,native: Bool): Buf<MfVerdict
       var ok = false
       var line = ll3(b"noabort     ",core.funcs[j].name,b": ")
       if (r.funcs.len == 0) { line.append(b"FAILED (no code in this build to check)") }
-      else if (r.sites.len > 0) { line.append(ll3(b"FAILED (sites ",mfSiteText(r,b"; "),b")")) }
+      else if (r.sites.len > 0) { line.append(ll3(b"FAILED (sites ",mfSiteText(r,b"; "),if (mfMeasureLeft(r)) b") (termination measure is not proven to decrease)" else b")")) }
       else if (strict) {
-        if (r.allocates || r.checkPoints > 0 || r.hostCalls > 0) {
+        var stack = 0u64
+        var big = core.funcs[j].name.share()
+        for (k in 0u64 until roots.len) {
+          val z = table.names.find(roots[k])
+          if (z != 0 && needs.sum[z-1] > stack) { stack = needs.sum[z-1]; big = m.funcs[needs.big[z-1]].name.share() }
+        }
+        val bound = mfStackBound(m)
+        val deep = stack > bound
+        if (r.allocates || r.checkPoints > 0 || r.hostCalls > 0 || deep) {
           val note = if (n == 0) Bytes() else ll2(b"; recursive: ",recs)
-          line.append(ll4(b"FAILED (strict: ",counts,note,b")"))
+          val over = if (!deep) Bytes() else ll6(b"; stack: ",lnum(stack),b" bytes of frames, largest in ",big,b", more than ",lnum(bound))
+          line.append(ll4(b"FAILED (strict: ",counts,ll2(note,over),b")"))
+          if (deep) {
+            var text = lnum(stack)
+            text.append(b" bytes of frames")
+            val p = core.funcs[j].pos
+            r.sites = Buf<MfSiteRef>()
+            r.sites.push(MfSiteRef(big,13,FSite(p.line,p.col,text,13,Buf<Bytes>())))
+          }
         } else { ok = true; line.append(b"noabort: proven") }
       } else {
         ok = true
@@ -172,7 +203,7 @@ partial fun mfVerdicts(core: &MfProgram,m: &FModule,native: Bool): Buf<MfVerdict
   }
   vs
 }
-partial fun mfReport(core: &MfProgram,m: &FModule,native: Bool): MfReport {
+partial fun mfReport(core: &MfCore,m: &FModule,native: Bool): MfReport {
   val vs = mfVerdicts(core,m,native)
   var out = MfReport(Buf<Bytes>(),true)
   for (j in 0u64 until vs.len) {
