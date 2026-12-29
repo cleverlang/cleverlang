@@ -235,6 +235,7 @@ partial fun emitMem(o: &mut Obj, load: Bool, rt: U32, rn: U32, off: U64, szl: U6
 
 // emit function f's MIR (registers allocated) into o
 partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
+  if (m.regs[R_OPT] >= 2u64 && (m.regs[R_PASSMASK] & PM_POSTRA) != 0u64) { mf.tidyA64() }
   var fr = Frame(Buf<U64>())
   layoutFrame(m, f, mf, fr)
   // from the entry SP down: fp / lr (16 bytes; at the bottom of a compact frame), the slots, ..
@@ -270,7 +271,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   for (b in 0u64 until nmb) {
     for (ii in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
       val op = mf.mOp[ii]
-      if (op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) {
+      if (isBranchA64(op)) {
         var tgt = mf.mImm[ii].truncU32()
         var hops = 0u64
         while (hops < 8u64 && tgt.toU64() < nmb && fwd[tgt.toU64()] != NONE && fwd[tgt.toU64()] != tgt) {
@@ -306,14 +307,12 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
         }
         if (prev != NONE.toU64()) {
           val pop = mf.mOp[prev]
-          if (pop == A_BCC || pop == A_CBZ || pop == A_CBNZ) {
+          if (isCondA64(pop)) {
             var nxt = b + 1u64
             while (nxt < nmb && realCnt[nxt] == 0u64) { nxt = nxt + 1u64 }
             val t1 = mf.mImm[prev]
             if (t1 == nxt) {
-              if (pop == A_BCC) { mf.mC[prev] = (mf.mC[prev].toU64() ^ 1u64).truncU32() }
-              else if (pop == A_CBZ) { mf.mOp[prev] = A_CBNZ }
-              else { mf.mOp[prev] = A_CBZ }
+              invertA64(mf, prev)
               mf.mImm[prev] = mf.mImm[li]
               mf.mOp[li] = 0u8
               realCnt[b] = realCnt[b] - 1u64
@@ -328,7 +327,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   for (b in 0u64 until nmb) {
     for (ii in mf.bStart[b].toU64() until mf.bEnd[b].toU64()) {
       val op = mf.mOp[ii]
-      if (op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) {
+      if (isBranchA64(op)) {
         val tgt = mf.mImm[ii]
         if (tgt < nmb) { refCnt[tgt] = refCnt[tgt] + 1u64 }
       }
@@ -339,16 +338,14 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
       val li = lastReal[b]
       val ni = lastReal[b + 1u64]
       val lop = mf.mOp[li]
-      if ((lop == A_BCC || lop == A_CBZ || lop == A_CBNZ) && mf.mOp[ni] == A_B) {
+      if (isCondA64(lop) && mf.mOp[ni] == A_B) {
         val t1 = mf.mImm[li]
         val t2 = mf.mImm[ni]
         var nxt = b + 2u64
         while (nxt < nmb && realCnt[nxt] == 0u64) { nxt = nxt + 1u64 }
         val nextReal = if (fwd[b + 2u64] != NONE) fwd[b + 2u64].toU64() else nxt
         if (t1 == b + 2u64 || t1 == nxt || t1 == nextReal) {
-          if (lop == A_BCC) { mf.mC[li] = (mf.mC[li].toU64() ^ 1u64).truncU32() }
-          else if (lop == A_CBZ) { mf.mOp[li] = A_CBNZ }
-          else { mf.mOp[li] = A_CBZ }
+          invertA64(mf, li)
           mf.mImm[li] = t2
           mf.mOp[ni] = 0u8
           realCnt[b + 1u64] = 0u64
@@ -366,7 +363,7 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
       val last = lastReal[b]
       val op = mf.mOp[last]
       if (!falls && realCnt[b] == 1u64 && op == A_B) { mf.mOp[last] = 0u8 }
-      falls = op != A_B && op != A_RET && op != A_TAIL && op != A_TRAPCALL
+      falls = op != A_B && op != A_JTE && op != A_RET && op != A_TAIL && op != A_TRAPCALL
     }
   }
   // shrink-wrap callee-saved FP/vector registers (`q8..q15`) into a cold single-entry dominated region
@@ -379,16 +376,40 @@ partial fun emitA64(m: &M, f: U32, mf: &mut Mf, o: &mut Obj) {
   // the body; conditional branches reach +-1 MiB: when one does not, emit again with every
   // conditional branch as `b.!cc +8; b target` (+-128 MiB)
   val fix0 = o.fixOff.len
-  val long0 = m.regs[R_LONGBR] != 0u64
-  if (!emitBodyA64(m, mf, o, fr, g, fl, swSave, swInD, swExitPos, long0)) {
+  // (tbz / tbnz reach +-32 KiB: they get the long form first, with the tables inline)
+  var long = if (m.regs[R_LONGBR] != 0u64) 2u64 else 0u64
+  while (!emitBodyA64(m, mf, o, fr, g, fl, swSave, swInD, swExitPos, long) && long < 2u64) {
+    long = long + 1u64
     while (o.text.len > start) { o.text.pop() }
     while (o.fixOff.len > fix0) {
       o.fixOff.pop()
       o.fixKind.pop()
       o.fixTgt.pop()
     }
-    val ok = emitBodyA64(m, mf, o, fr, g, fl, swSave, swInD, swExitPos, true)
   }
+}
+
+partial fun isCondA64(op: U8): Bool = op == A_BCC || op == A_CBZ || op == A_CBNZ || op == A_TBZ || op == A_TBNZ
+partial fun isBranchA64(op: U8): Bool = op == A_B || op == A_JTE || isCondA64(op)
+// make conditional branch i test for the opposite
+partial fun invertA64(mf: &mut Mf, i: U64) {
+  val op = mf.mOp[i]
+  if (op == A_BCC) { mf.mC[i] = mf.mC[i] ^ 1u32 }
+  else { mf.mOp[i] = if (op == A_CBZ) A_CBNZ else if (op == A_CBNZ) A_CBZ else if (op == A_TBZ) A_TBNZ else A_TBZ }
+}
+// cbz / cbnz / tbz / tbnz i with displacement imm in words, or its opposite
+partial fun encTestA64(mf: &Mf, i: U64, inv: Bool, imm: U32): U32 {
+  val op = mf.mOp[i]
+  val aux = mf.mAux[i]
+  val r = hw(mf.mA[i])
+  if (op == A_CBZ || op == A_CBNZ) {
+    val sf = if ((aux & 2u64) != 0u64) 0u32 else 1u32
+    return if ((op == A_CBZ) != inv) encCbz(sf, r, imm) else encCbnz(sf, r, imm)
+  }
+  // b5 (bit 31) is the high bit of the bit number, bit 24 tells tbnz from tbz
+  val bit = (aux >> 8u64).truncU32()
+  val w = encTbnz(r, bit & 31u32, imm) | ((bit >> 5u32) << 31u32)
+  if ((op == A_TBNZ) != inv) w else w & 0xFEFFFFFFu32
 }
 
 partial fun domInterA64(idom: &Buf<U32>, rpoNum: &Buf<U32>, a0: U32, b0: U32): U32 {
@@ -418,9 +439,9 @@ partial fun findFpShrinkWrap(mf: &Mf, fl: &Buf<U32>, outSave: &mut U32, outInD: 
         for (k in 0u64 until ds.len) { if (ds[k] < 64u32 && inFl[ds[k].toU64()] == 1u8) { usesF[b] = 1u8 } }
         mf.usesOf(ii, us)
         for (k in 0u64 until us.len) { if (us[k] < 64u32 && inFl[us[k].toU64()] == 1u8) { usesF[b] = 1u8 } }
-        if (op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) {
+        if (isBranchA64(op)) {
           if (mf.mImm[ii] < nmb) { eFrom.push(b.truncU32()); eTo.push(mf.mImm[ii].truncU32()) }
-          if (op == A_B) { falls = false; break }
+          if (mf.mAux[ii] == 0u64 || op == A_B) { falls = false; break }
         } else if (op == A_RET || op == A_TAIL) { falls = false; break }
         else if (op == A_TRAPCALL) { isTrap[b] = 1u8; falls = false; break }
       }
@@ -494,12 +515,12 @@ partial fun findFpShrinkWrap(mf: &Mf, fl: &Buf<U32>, outSave: &mut U32, outInD: 
         var pos = mf.bEnd[b].toU64(); var k = pos
         while (k > mf.bStart[b].toU64()) {
           k = k - 1u64; val op = mf.mOp[k]
-          if (op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) { pos = k }
+          if (isBranchA64(op) || op == A_JT) { pos = k }
           else if (op != 0u8) { break }
         }
         for (j in mf.bStart[b].toU64() until pos) {
           val op = mf.mOp[j]
-          if ((op == A_B || op == A_BCC || op == A_CBZ || op == A_CBNZ) && (mf.mImm[j] >= nmb || isTrap[mf.mImm[j]] == 0u8)) { return false }
+          if (isBranchA64(op) && (mf.mImm[j] >= nmb || isTrap[mf.mImm[j]] == 0u8)) { return false }
         }
         outExitPos[b] = pos
       }
@@ -559,7 +580,7 @@ partial fun memPairInfo(m: &M, mf: &Mf, fr: &Frame, ii: U64, outBase: &mut U32, 
 
 // prologue, blocks and branch patching; false when a short branch is out of range
 partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, fl: &Buf<U32>,
-    swSave: U32, swInD: &Buf<U8>, swExitPos: &Buf<U64>, long: Bool): Bool {
+    swSave: U32, swInD: &Buf<U8>, swExitPos: &Buf<U64>, long: U64): Bool {
   val doFPro = swSave == NONE
   if (entryDit(m, fr.v[FR_FN])) { emitDitEnter(m, o) }
   if (fr.v[FR_HAS] == 2u64) {
@@ -584,6 +605,11 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
   var brOff = Buf<U64>()
   var brBlk = Buf<U32>()
   var brKind = Buf<U8>()
+  // jump tables: the adr of each (0: its place), its place, its first A_JTE, how many
+  var jtAdr = Buf<U64>()
+  var jtAt = Buf<U64>()
+  var jtFirst = Buf<U64>()
+  var jtLen = Buf<U64>()
   for (b in 0u64 until mf.bStart.len) {
     bOff.push(o.text.len)
     if (swSave != NONE && b == swSave.toU64()) { saveRegsF(o, fr, fl, false) }
@@ -733,11 +759,28 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
         if (bop == A_MOV || bop == A_FMOV || ((bop == A_LDR || bop == A_STR) && ax1 != 0xFFFFu64 && (ax1 & 64u64) == 0u64)) {
           keepX17 = true
         }
-        if (long && (bop == A_BCC || bop == A_CBZ || bop == A_CBNZ)) {
+        if (bop == A_JT) {
+          // adr x16, table; ldrsw x17, [x16, index, #2]; add x16, x16, x17; br x16. The table has the
+          // distance of each target from its own start, so it stays right wherever the code goes.
+          val n = mf.mImm[ii]
+          jtAdr.push(o.text.len)
+          jtFirst.push(ii + 1u64)
+          jtLen.push(n)
+          o.w32(encAdr(16u32, 0u32, 0u32))
+          o.w32(0xB8A00800u32 | (if ((mf.mAux[ii] & 2u64) != 0u64) 0x5000u32 else 0x7000u32) | (hw(mf.mA[ii]) << 16u32) | (16u32 << 5u32) | 17u32)
+          o.w32(encAddReg(1u32, 16u32, 16u32, 17u32))
+          o.w32(encBr(16u32))
+          if (long != 0u64) {
+            jtAt.push(o.text.len)
+            for (j in 0u64 until n) { o.w32(0u32) }
+          } else { jtAt.push(0u64) }
+          ii = bend
+          break
+        }
+        if ((long == 2u64 && isCondA64(bop)) || (long == 1u64 && (bop == A_TBZ || bop == A_TBNZ))) {
           // inverted short branch over an unconditional one
           if (bop == A_BCC) { o.w32(encBcond(2u32, mf.mC[ii] ^ 1u32)) }
-          else if (bop == A_CBZ) { o.w32(encCbnz(1u32, hw(mf.mA[ii]), 2u32)) }
-          else { o.w32(encCbz(1u32, hw(mf.mA[ii]), 2u32)) }
+          else { o.w32(encTestA64(mf, ii, true, 2u32)) }
           brOff.push(o.text.len)
           brBlk.push(mf.mImm[ii].truncU32())
           brKind.push(0u8)
@@ -751,6 +794,20 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
     }
     if (exitPos != 0xFFFFFFFFFFFFFFFFu64 && !restoredF) { saveRegsF(o, fr, fl, true) }
   }
+  // tables, behind the code
+  for (k in 0u64 until jtAdr.len) {
+    if (jtAt[k] == 0u64) {
+      jtAt[k] = o.text.len
+      for (j in 0u64 until jtLen[k]) { o.w32(0u32) }
+    }
+    val at = jtAt[k]
+    val d = at - jtAdr[k]
+    if (d >= 0x100000u64) { return false }
+    patch32(o.text, jtAdr[k], encAdr(16u32, 0u32, (d >> 2u64).truncU32()).toU64())
+    for (j in 0u64 until jtLen[k]) {
+      patch32(o.text, at + 4u64 * j, (bOff[mf.mImm[jtFirst[k] + j]] -% at) & 0xFFFFFFFFu64)
+    }
+  }
   // patch branches
   for (k in 0u64 until brOff.len) {
     val at = brOff[k]
@@ -758,9 +815,11 @@ partial fun emitBodyA64(m: &M, mf: &Mf, o: &mut Obj, fr: &Frame, g: &Buf<U32>, f
     val d = tgt -% at
     // +-1 MiB for b.cond / cbz / cbnz
     if (brKind[k] != 0u8 && d >= 0x100000u64 && d < 0xFFFFFFFFFFF00000u64) { return false }
+    if (brKind[k] == 2u8 && d >= 0x8000u64 && d < 0xFFFFFFFFFFFF8000u64) { return false }
     val old = get32(o.text, at).truncU32()
     var nw = old
     if (brKind[k] == 0u8) { nw = (old & 0xFC000000u32) | dispImm26(d) }
+    else if (brKind[k] == 2u8) { nw = (old & 0xFFF8001Fu32) | ((dispImm19(d) & 0x3FFFu32) << 5u32) }
     else { nw = (old & 0xFF00001Fu32) | (dispImm19(d) << 5u32) }
     patch32(o.text, at, nw.toU64())
   }
@@ -865,11 +924,9 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_SUBSHL) { o.w32(encSubReg(sf, rd, ra, rb) | ((imm & 63u64).truncU32() << 10u32)); return }
   if (op == A_ADDLSR) { o.w32(encAddReg(sf, rd, ra, rb) | (1u32 << 22u32) | ((imm & 63u64).truncU32() << 10u32)); return }
   if (op == A_ADC) { o.w32(encAdc(sf, rd, ra, rb)); return }
-  if (op == A_AND) { o.w32(encAndReg(sf, rd, ra, rb)); return }
-  if (op == A_ORR) { o.w32(encOrrReg(sf, rd, ra, rb)); return }
-  if (op == A_EOR) {
+  if (op == A_AND || op == A_ORR || op == A_EOR) {
     val shift = imm.truncU32()
-    o.w32(encEorReg(sf, rd, ra, rb) | ((shift >> 6u32) << 22u32) | ((shift & 63u32) << 10u32))
+    o.w32((if (op == A_AND) encAndReg(sf, rd, ra, rb) else if (op == A_ORR) encOrrReg(sf, rd, ra, rb) else encEorReg(sf, rd, ra, rb)) | ((shift >> 6u32) << 22u32) | ((shift & 63u32) << 10u32))
     return
   }
   if (op == A_BIC) { o.w32(encBicReg(sf, rd, ra, rb)); return }
@@ -918,7 +975,7 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     return
   }
   if (op == A_EXTR) {
-    o.w32(encExtr(sf, rd, ra, ra, imm.truncU32()) | (sf << 22u32))
+    o.w32(encExtr(sf, rd, ra, if (b == NONE) ra else rb, imm.truncU32()) | (sf << 22u32))
     return
   }
   if (op == A_CMP) { o.w32(encSubsReg(sf, 31u32, ra, rb)); return }
@@ -926,6 +983,20 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_CSET) { o.w32(encCset(0u32, rd, imm.truncU32())); return }
   if (op == A_CSEL) { o.w32(encCsel(sf, rd, ra, rb, imm.truncU32())); return }
   if (op == A_CSINC) { o.w32(encCsinc(sf, rd, ra, rb, imm.truncU32())); return }
+  if (op == A_CSNEG) { o.w32(encCsneg(sf, rd, ra, rb, imm.truncU32())); return }
+  if (op == A_CSINV) { o.w32(encCsneg(sf, rd, ra, rb, imm.truncU32()) & 0xFFFFFBFFu32); return }   // csneg without o2
+  if (op == A_FCSEL) {
+    o.w32(0x1E200C00u32 | (sf << 22u32) | (rb << 16u32) | ((imm.truncU32() & 15u32) << 12u32) | (ra << 5u32) | rd)
+    return
+  }
+  if (op == A_CCMP) {
+    // ccmp / ccmn: sf op 1 11010010 (Rm or imm5) cond i 0 Rn 0 nzcv
+    val byImm = (aux & 2u64) != 0u64
+    val w = (if ((aux & 4u64) != 0u64) 0x3A400000u32 else 0x7A400000u32) | (if (byImm) 0x800u32 else 0u32)
+    val y = if (byImm) imm.truncU32() & 31u32 else rb
+    o.w32(w | (sf << 31u32) | (y << 16u32) | (((imm >> 12u64) & 15u64).truncU32() << 12u32) | (ra << 5u32) | ((imm >> 8u64) & 15u64).truncU32())
+    return
+  }
   if (op == A_ADDS) { o.w32(encAddsReg(sf, rd, ra, rb)); return }
   if (op == A_SUBS) { o.w32(encSubsReg(sf, rd, ra, rb)); return }
   if (op == A_ADCS) { o.w32(encAdcs(sf, rd, ra, rb)); return }
@@ -1015,7 +1086,14 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
     brOff.push(o.text.len)
     brBlk.push(imm.truncU32())
     brKind.push(1u8)
-    o.w32(if (op == A_CBZ) encCbz(1u32, ra, 0u32) else encCbnz(1u32, ra, 0u32))
+    o.w32(encTestA64(mf, i, false, 0u32))
+    return
+  }
+  if (op == A_TBZ || op == A_TBNZ) {
+    brOff.push(o.text.len)
+    brBlk.push(imm.truncU32())
+    brKind.push(2u8)
+    o.w32(encTestA64(mf, i, false, 0u32))
     return
   }
   if (op == A_BLR) {
@@ -1213,4 +1291,229 @@ partial fun emitA64Inst(m: &M, mf: &Mf, o: &mut Obj, i: U64, fr: &Frame, g: &Buf
   if (op == A_VREV32_16) { o.w32(encVRev32_16(rd, ra)); return }
   // unknown: brk
   o.w32(encBrk(op.toU32()))
+}
+
+// ---- after register allocation ----
+// The allocator rewrites a spilled register one use at a time and leaves copies it could not
+// coalesce. In each block (and on into the next when only this one leads there):
+//   - a reload of a slot whose value a register still has is a copy of that register;
+//   - an operand that is a copy is read from the original instead;
+//   - `d <- ..; .. ; e <- d` with d dead after it writes e.
+// Then copies, constants and reloads nobody reads, and spills to slots nobody loads, go away.
+// None of it depends on values, only on which registers and slots the code names.
+
+// ver counts the writes of each register: a fact about a register holds while its number does
+data Held(val ver: Buf<U64>, val src: Buf<U32>, val srcVer: Buf<U64>, val slotReg: Buf<U32>, val slotVer: Buf<U64>, val tick: Buf<U64>)
+partial fun Held.wrote(&mut this, r: U64) {
+  this.tick[0] = this.tick[0] + 1u64
+  this.ver[r] = this.tick[0]
+  this.src[r] = NONE
+}
+partial fun Held.reset(&mut this) { for (r in 0u64 until 64u64) { this.wrote(r) } }
+// the register that r is a copy of (r itself when none)
+partial fun Held.root(&this, r: U32): U32 {
+  if (r >= 64u32) { return r }
+  val s = this.src[r.toU64()]
+  if (s != NONE && this.ver[s.toU64()] == this.srcVer[r.toU64()]) s else r
+}
+
+partial fun Mf.dropInst(&mut this, i: U64) {
+  this.mOp[i] = 0u8
+  this.mShape[i] = SH_NONE
+  this.mD[i] = NONE
+  this.mA[i] = NONE
+  this.mB[i] = NONE
+  this.mC[i] = NONE
+  this.mImm[i] = 0u64
+  this.mAux[i] = 0u64
+}
+partial fun isSpillA64(mf: &Mf, i: U64): Bool = mf.mAux[i] == 0xFFFFu64 && (mf.mOp[i] == A_LDR || mf.mOp[i] == A_STR)
+
+partial fun Mf.tidyA64(&mut this) {
+  val nb = this.bStart.len
+  val slots = this.spillClass.len
+  var h = Held(Buf<U64>.zeros(64u64), Buf<U32>(), Buf<U64>.zeros(64u64), Buf<U32>.zeros(slots), Buf<U64>.zeros(slots), Buf<U64>.zeros(1u64))
+  for (r in 0u64 until 64u64) { h.src.push(NONE) }
+  var target = Buf<U8>.zeros(nb)
+  for (i in 0u64 until this.mOp.len) { if (this.mShape[i] == SH_BR && this.mImm[i] < nb) { target[this.mImm[i]] = 1u8 } }
+  var ds = Buf<U32>()
+  for (b in 0u64 until nb) {
+    if (b == 0u64 || target[b] == 1u8) { h.reset() }
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      val op = this.mOp[i]
+      if (op == 0u8) { continue }
+      val sh = this.mShape[i]
+      // operands (xzr and sp are number 31: never the source of a copy here)
+      if (sh == SH_DEF || sh == SH_USE || sh == SH_MOV || sh == SH_DU || sh == SH_BR || sh == SH_CALL) {
+        if (this.mA[i] != NONE) { this.mA[i] = h.root(this.mA[i]) }
+        if (sh != SH_CALL && this.mB[i] != NONE) { this.mB[i] = h.root(this.mB[i]) }
+        if (sh != SH_CALL && sh != SH_BR && this.mC[i] != NONE) { this.mC[i] = h.root(this.mC[i]) }
+      }
+      if (isSpillA64(this, i)) {
+        val slot = this.mImm[i]
+        if (op == A_STR) {
+          h.slotReg[slot] = this.mA[i]
+          h.slotVer[slot] = h.ver[this.mA[i].toU64()]
+          continue
+        }
+        val d = this.mD[i]
+        val r = h.slotReg[slot]
+        if (h.slotVer[slot] != 0u64 && h.ver[r.toU64()] == h.slotVer[slot] && this.vClass[r.toU64()] == this.vClass[d.toU64()]) {
+          if (r == d) {
+            this.dropInst(i)
+            continue
+          }
+          this.mOp[i] = if (this.vClass[d.toU64()] == 1u8) A_FMOV else A_MOV
+          this.mShape[i] = SH_MOV
+          this.mA[i] = r
+          this.mImm[i] = 0u64
+          this.mAux[i] = 1u64
+        } else {
+          h.wrote(d.toU64())
+          h.slotReg[slot] = d
+          h.slotVer[slot] = h.ver[d.toU64()]
+          continue
+        }
+      }
+      if (this.mShape[i] == SH_MOV) {
+        val d = this.mD[i]
+        val a = this.mA[i]
+        if (d == a || h.root(d) == a) {
+          this.dropInst(i)
+          continue
+        }
+        h.wrote(d.toU64())
+        if (a != 31u32 && a < 64u32) {
+          h.src[d.toU64()] = a
+          h.srcVer[d.toU64()] = h.ver[a.toU64()]
+        }
+        continue
+      }
+      this.defsOf(i, ds)
+      for (k in 0u64 until ds.len) { h.wrote(ds[k].toU64()) }
+    }
+    // the next block goes on from here only by falling through
+    if (b + 1u64 < nb && this.endsA64(b)) { target[b + 1u64] = 1u8 }
+  }
+  this.sweepA64()
+}
+
+// does control never leave block b at its end?
+partial fun Mf.endsA64(&this, b: U64): Bool {
+  for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+    val sh = this.mShape[i]
+    if ((sh == SH_BR && this.mAux[i] == 0u64) || sh == SH_RET || (sh == SH_NONE && this.mAux[i] == 1u64)) { return true }
+  }
+  false
+}
+
+partial fun regMask(xs: &Buf<U32>): U64 {
+  var s = 0u64
+  for (k in 0u64 until xs.len) { if (xs[k] < 64u32) { s = s | (1u64 << xs[k].toU64()) } }
+  s
+}
+
+partial fun Mf.sweepA64(&mut this) {
+  val nb = this.bStart.len
+  var ds = Buf<U32>()
+  var us = Buf<U32>()
+  // the physical registers of an instruction are one word, so are the live sets
+  var df = Buf<U64>()
+  var uf = Buf<U64>()
+  for (i in 0u64 until this.mOp.len) {
+    this.defsOf(i, ds)
+    this.usesOf(i, us)
+    df.push(regMask(ds))
+    uf.push(regMask(us))
+  }
+  var use = Buf<U64>.zeros(nb)
+  var def = Buf<U64>.zeros(nb)
+  var liveIn = Buf<U64>.zeros(nb)
+  var liveOut = Buf<U64>.zeros(nb)
+  var from = Buf<U32>()
+  var to = Buf<U32>()
+  var succ = Buf<U32>()
+  for (b in 0u64 until nb) {
+    for (i in this.bStart[b].toU64() until this.bEnd[b].toU64()) {
+      use[b] = use[b] | (uf[i] & ~def[b])
+      def[b] = def[b] | df[i]
+    }
+    this.succsOf(b, succ)
+    for (k in 0u64 until succ.len) {
+      from.push(b.truncU32())
+      to.push(succ[k])
+    }
+  }
+  var sAt = Buf<U32>()
+  var sTo = Buf<U32>()
+  csrGroup(from, to, nb, sAt, sTo)
+  var changed = true
+  while (changed) {
+    changed = false
+    var b = nb
+    while (b > 0u64) {
+      b = b - 1u64
+      var o = 0u64
+      for (q in sAt[b].toU64() until sAt[b + 1u64].toU64()) { o = o | liveIn[sTo[q].toU64()] }
+      liveOut[b] = o
+      val n = use[b] | (o & ~def[b])
+      if (n != liveIn[b]) {
+        liveIn[b] = n
+        changed = true
+      }
+    }
+  }
+  for (b in 0u64 until nb) {
+    var live = liveOut[b]
+    val first = this.bStart[b].toU64()
+    // where blocks are left in the middle, what lives there is live from there up
+    var i = this.bEnd[b].toU64()
+    while (i > first) {
+      i = i - 1u64
+      val op = this.mOp[i]
+      if (op == 0u8) { continue }
+      if (this.mShape[i] == SH_BR && this.mImm[i] < nb) { live = live | liveIn[this.mImm[i]] }
+      val sh = this.mShape[i]
+      val pure = sh == SH_MOV || op == A_MOVI || (op == A_LDR && this.mAux[i] == 0xFFFFu64)
+      if (pure && (df[i] & live) == 0u64) {
+        this.dropInst(i)
+        continue
+      }
+      if (sh == SH_MOV && this.mA[i] < 64u32 && this.mA[i] != 31u32 && (live & uf[i]) == 0u64) {
+        // the copied register dies here: let its definition write the copy
+        val at = this.defBefore(i, first, df, uf)
+        if (at != POS_NONE) {
+          this.mD[at] = this.mD[i]
+          df[at] = df[i]
+          this.dropInst(i)
+          continue
+        }
+      }
+      live = (live & ~df[i]) | uf[i]
+    }
+  }
+  // spills
+  var loads = Buf<U8>.zeros(this.spillClass.len)
+  for (i in 0u64 until this.mOp.len) { if (this.mOp[i] == A_LDR && this.mAux[i] == 0xFFFFu64) { loads[this.mImm[i]] = 1u8 } }
+  for (i in 0u64 until this.mOp.len) { if (this.mOp[i] == A_STR && this.mAux[i] == 0xFFFFu64 && loads[this.mImm[i]] == 0u8) { this.dropInst(i) } }
+  // registers no longer written need no saving
+  for (r in 0u64 until 64u64) { this.usedPhys[r] = 0u8 }
+  for (i in 0u64 until this.mOp.len) { if (this.mD[i] != NONE && this.mD[i] < 64u32) { this.usedPhys[this.mD[i].toU64()] = 1u8 } }
+}
+
+// the instruction, a few before copy i in its block, that defines the copied register, when it can
+// define the copy instead: nothing between touches either, or leaves the block
+partial fun Mf.defBefore(&this, i: U64, first: U64, df: &Buf<U64>, uf: &Buf<U64>): U64 {
+  val both = df[i] | uf[i]
+  var j = i
+  var steps = 0u64
+  while (j > first && steps < 8u64) {
+    j = j - 1u64
+    if (this.mOp[j] == 0u8) { continue }
+    steps = steps + 1u64
+    if (this.mShape[j] == SH_BR) { return POS_NONE }
+    if (df[j] == uf[i]) { return if (this.mShape[j] == SH_DEF || this.mShape[j] == SH_MOV) j else POS_NONE }
+    if (((df[j] | uf[j]) & both) != 0u64) { return POS_NONE }
+  }
+  POS_NONE
 }

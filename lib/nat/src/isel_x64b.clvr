@@ -11,6 +11,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
   val b = m.iB[ii]
   val w = xw(t)
   val narrowT = t == T_I8 || t == T_I16
+  val clean = narrowT && !this.isLow(m, i)     // the upper bits must be zero
   if (op == O_ADD || op == O_SUB) {
     var x = a
     var y = b
@@ -19,7 +20,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       y = a
     }
     val d = this.xreg(m, mf, i)
-    val d0 = if (narrowT) mf.newVreg(0u8) else d
+    val d0 = if (clean) mf.newVreg(0u8) else d
     val rx = this.xreg(m, mf, x)
     if (this.isConst(m, y) && this.vr[m.li(y.toU64())] == NONE && (t != T_I64 || xFits32(if (op == O_ADD) this.cval(m, y) else (0u64 -% this.cval(m, y))))) {
       val cv = this.cval(m, y) & tyMask(t)
@@ -38,7 +39,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       this.xmov(mf, d0, rx)
       val z = this.xe(mf, X_ALU, SH_DU, d0, ry, NONE, NONE, 5u64, w)
     }
-    if (narrowT) { this.xnarrow(mf, d, d0, t) }
+    if (clean) { this.xnarrow(mf, d, d0, t) }
     return
   }
   if (op == O_AND || op == O_OR || op == O_XOR) {
@@ -69,7 +70,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       y = a
     }
     val d = this.xreg(m, mf, i)
-    val d0 = if (narrowT) mf.newVreg(0u8) else d
+    val d0 = if (clean) mf.newVreg(0u8) else d
     val rx = this.xreg(m, mf, x)
     if (this.isConst(m, y) && this.vr[m.li(y.toU64())] == NONE && (t != T_I64 || xFits32(this.cval(m, y)))) {
       val __h4 = this.cval(m, y) & 0xFFFFFFFFu64
@@ -79,7 +80,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       this.xmov(mf, d0, rx)
       val z = this.xdu(mf, X_IMUL, d0, ry, 0u64, w)
     }
-    if (narrowT) { this.xnarrow(mf, d, d0, t) }
+    if (clean) { this.xnarrow(mf, d, d0, t) }
     return
   }
   if (op == O_UMULH || op == O_SMULH) {
@@ -144,7 +145,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
     var opsz = if (isRot) sz else (if (t == T_I64) 3u64 else 2u64)
     if (op == O_ASHR && narrowT) { ra = this.xsext(mf, ra, t, false) }
     val d = this.xreg(m, mf, i)
-    val d0 = if (narrowT && op != O_LSHR && !isRot) mf.newVreg(0u8) else d
+    val d0 = if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) mf.newVreg(0u8) else d
     this.xmov(mf, d0, ra)
     if (t == T_I1) { opsz = 2u64 }
     if (this.isConst(m, b) && this.vr[m.li(b.toU64())] == NONE) {
@@ -157,7 +158,7 @@ partial fun Isel.xint(&mut this, m: &M, mf: &mut Mf, i: U32) {
       this.xmov(mf, XR_RCX, rk)
       val z = this.xe(mf, X_SHIFT, SH_DU, d0, NONE, XR_RCX, NONE, n, opsz)
     }
-    if (narrowT && op != O_LSHR && !isRot) { this.xnarrow(mf, d, d0, t) }
+    if (narrowT && (op == O_ASHR || (op == O_SHL && clean))) { this.xnarrow(mf, d, d0, t) }
     return
   }
   if (op == O_ZEXT || op == O_BITCAST) {
@@ -663,5 +664,90 @@ partial fun Isel.xshiftV(&mut this, mf: &mut Mf, d: U32, a: U32, k: U64, bits: U
     this.xmovi(mf, g, if (left) (255u64 << k) & 255u64 else 255u64 >> k)
     this.xsplatG(mf, mask, g, T_I8)
     this.s2(mf, d, d, mask, 0xDBu64, sseAux(0x66u64, 0u64))
+  }
+}
+
+// ---- switches (Sw: isel_a64b.clvr) ----
+// compare v (register r, type t) with key
+partial fun Isel.swCmpX(&mut this, mf: &mut Mf, r: U32, t: U8, key: U64) {
+  if (key == 0u64) { val z = this.xe(mf, X_TEST, SH_USE, NONE, r, r, NONE, 0u64, xw(t)) }
+  else if (t != T_I64 || xFits32(key)) { val z = this.xe(mf, X_CMPI, SH_USE, NONE, r, NONE, NONE, key & 0xFFFFFFFFu64, xw(t)) }
+  else {
+    val k = mf.newVreg(0u8)
+    this.xmovi(mf, k, key)
+    val z = this.xe(mf, X_CMP, SH_USE, NONE, r, k, NONE, 0u64, 1u64)
+  }
+}
+
+// the part of a switch that MIR block k decides
+partial fun Isel.switchX64(&mut this, m: &M, mf: &mut Mf, k: U64) {
+  val s = this.sw.node[k].toU64()
+  if (this.mb(m, this.sw.pool[this.sw.from[s].toU64()]).toU64() == k) {
+    var cs = Buf<U32>()
+    this.swConsts(m, s, cs)
+    for (j in 0u64 until cs.len) { this.xinst(m, mf, cs[j]) }
+  }
+  val v = this.sw.of[s]
+  val t = m.iTy[v.toU64()]
+  val r = this.xreg(m, mf, v)
+  val dfl = this.mb(m, this.sw.dfl[s])
+  val lo = this.sw.nLo[k].toU64()
+  var hi = this.sw.nHi[k].toU64()
+  while (this.swWide(lo, hi)) {
+    val mid = (lo + hi + 1u64) / 2u64
+    val right = this.swSplit(m, s, mid, hi)
+    this.swCmpX(mf, r, t, this.sw.key[this.sw.cLo[mid].toU64()])
+    this.xjcc(mf, XC_AE, right)
+    hi = mid - 1u64
+  }
+  val q0 = this.sw.cLo[lo].toU64()
+  val q1 = this.sw.cHi[lo].toU64()
+  if (q0 == q1) {
+    for (c in lo until hi + 1u64) {
+      val q = this.sw.cLo[c].toU64()
+      this.swCmpX(mf, r, t, this.sw.key[q])
+      this.xjcc(mf, XC_E, this.mb(m, this.sw.tgt[q].truncU32()))
+    }
+    if (dfl.toU64() != k + 1u64) { val z = mf.add(X_JMP, SH_BR, NONE, NONE, NONE, NONE, dfl.toU64(), 0u64) }
+    return
+  }
+  // a few entries more are cheaper than a subtraction; the index has 64 bits
+  val first = this.sw.key[q0]
+  val min = if (first <= 4u64) 0u64 else first
+  val span = this.sw.key[q1] - min
+  var idx = r
+  if (min != 0u64) {
+    idx = mf.newVreg(0u8)
+    if (t != T_I64 || xFits32(min)) {
+      this.xmov(mf, idx, r)
+      val z = this.xdu(mf, X_ALUI, idx, NONE, min & 0xFFFFFFFFu64, xw(t) | (5u64 << 4u64))
+    } else {
+      val c = mf.newVreg(0u8)
+      this.xmovi(mf, c, min)
+      this.xmov(mf, idx, r)
+      val z = this.xdu(mf, X_ALU, idx, c, 5u64, 1u64)
+    }
+  } else if (t != T_I64) {
+    idx = mf.newVreg(0u8)
+    val z = this.xdef(mf, X_MOV32, idx, r, 0u64, 0u64)
+  }
+  if (!(t == T_I8 && min == 0u64 && span == 255u64)) {
+    val z = this.xe(mf, X_CMPI, SH_USE, NONE, idx, NONE, NONE, span, xw(t))
+    this.xjcc(mf, XC_A, dfl)
+  }
+  val tb = mf.newVreg(0u8)
+  val to = mf.newVreg(0u8)
+  val z0 = this.xdef(mf, X_JTLEA, tb, NONE, 0u64, 0u64)
+  val z1 = this.xe(mf, X_JTLD, SH_DEF, to, tb, idx, NONE, 0u64, 0u64)
+  val z2 = this.xdu(mf, X_ALU, to, tb, 0u64, 1u64)
+  val z3 = this.xe(mf, X_JMPR, SH_USE, NONE, to, NONE, NONE, span + 1u64, 0u64)
+  var q = q0
+  for (j in 0u64 until span + 1u64) {
+    var at = dfl
+    if (this.sw.key[q] == min + j) {
+      at = this.mb(m, this.sw.tgt[q].truncU32())
+      q = q + 1u64
+    }
+    val z4 = mf.add(X_JTE, SH_BR, NONE, NONE, NONE, NONE, at.toU64(), if (j == span) 0u64 else 1u64)
   }
 }
