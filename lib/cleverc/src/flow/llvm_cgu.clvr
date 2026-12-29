@@ -118,52 +118,6 @@ partial fun cguPartition(m: &FModule, u: &LUnit, numShards: U64): Buf<U64> {
   shardOf
 }
 
-// Build LUnit metadata without writing any data globals or declarations to LL.out.
-partial fun cguBuildUnit(m: &FModule, arm: Bool, bare: Bool, system: Bool, ok: &mut Bool): LUnit {
-  val n = m.funcs.len
-  val tag = if (system) b"os" else b"app"
-  var u = LUnit(flowIndex(n), flowIndex(m.datas.len), flowIndex(m.imports.len), Buf<Bytes>(), Buf<Bytes>(),
-    Bytes.zeros(n), Bytes.zeros(n), Buf<Buf<U64>>(), Bytes.zeros(n),
-    LGraph(Buf<U64>.zeros(n), Buf<U64>.zeros(n), Buf<U64>(), Buf<U64>.zeros(n), Bytes.zeros(n)),
-    system, tag.share())
-  for (j in 0u64 until m.imports.len) {
-    if (!bare && !lvalid(m.imports[j].name)) { ok = false }
-    u.imports.add(m.imports[j].name)
-  }
-  for (j in 0u64 until m.datas.len) {
-    u.dataNames.add(m.datas[j].name)
-  }
-  for (j in 0u64 until n) {
-    u.names.add(m.funcs[j].name)
-    u.callees.push(Buf<U64>())
-    if (m.funcs[j].exportName.present) {
-      if (!lvalid(m.funcs[j].exportName.text)) { ok = false }
-      u.symbols.push(lsym(m.funcs[j].exportName.text))
-      u.callbacks[j] = 1u8
-    } else {
-      u.symbols.push(ll4(b"@", tag, b".f", lnum(j)))
-    }
-    if (feq(m.funcs[j].name, b"clv$dispatch")) { u.callbacks[j] = 1u8 }
-    if (m.funcs[j].cold || (system && (feq(m.funcs[j].name, b"die") || feq(m.funcs[j].name, b"mapPages") || feq(m.funcs[j].name, b"unmap")))) {
-      u.cold[j] = 1u8
-    }
-  }
-  for (j in 0u64 until n) { lscan(u, m, j, m.funcs[j].body) }
-  var counter = 0u64
-  val edges = u.callees.share()
-  for (j in 0u64 until n) { if (u.graph.numbers[j] == 0u64) { u.graph.visit(edges, j, counter) } }
-  var preserve = true
-  for (j in 0u64 until n) {
-    if ((m.funcs[j].musttail || m.funcs[j].preserveNone) && u.callbacks[j] != 0u8) { preserve = false }
-  }
-  for (j in 0u64 until n) {
-    if (u.callbacks[j] != 0u8) { u.cc.push(Bytes()) }
-    else if (m.funcs[j].musttail || m.funcs[j].preserveNone) { u.cc.push(if (preserve) b"cc 21 " else b"") }
-    else { u.cc.push(if (!arm && u.cold[j] != 0u8) b"coldcc " else b"fastcc ") }
-  }
-  u
-}
-
 partial fun cguFuncParams(f: &FFunc): Bytes {
   var n = 0u64
   for (j in 0u64 until f.locals.len) {
@@ -180,84 +134,16 @@ partial fun cguFuncParams(f: &FFunc): Bytes {
   ll3(b"(", r, b")")
 }
 
-partial fun cguFuncLink(f: &FFunc, system: Bool, bare: Bool): Bytes {
-  if (f.exportName.present && (!system || lsystemExport(f.exportName.text))) {
-    if (bare) b"hidden " else b""
-  } else if (system) {
-    if (f.exportName.present) b"hidden " else b"internal "
-  } else {
-    b"hidden "
-  }
-}
-
-partial fun LL.cguFunction(&mut this, m: &FModule, u: &LUnit, idx: U64, f: &FFunc) {
-  var n = 0u64
-  for (j in 0u64 until f.locals.len) {
-    if (f.locals[j].id >= n) { n = f.locals[j].id + 1u64 }
-  }
-  var c = LFunc(Buf<FTy>(), Bytes.zeros(n), Bytes.zeros(n), Buf<U128>.zeros(n), Buf<Bytes>(),
-    Buf<U64>.zeros(n), Buf<Bytes>(), Buf<U128>(), Buf<LLabel>(), lsecret(m, f.name), Buf<LBuffer>(), Buf<Bytes>(), idx)
-  for (j in 0u64 until n) {
-    c.types.push(FTy(0u64, 0u64))
-    c.values.push(Bytes())
-    c.metadata.push(Bytes())
-    c.multiples.push(1u128)
-    c.flags.push(Bytes())
-  }
-  for (j in 0u64 until f.locals.len) {
-    val d = f.locals[j].id
-    c.types[d] = f.locals[j].t
-    if (f.locals[j].mutable) { c.mutable[d] = 1u8 }
-    c.hints[d] = f.locals[j].hint
-  }
-  for (j in 0u64 until f.loadBounds.len) { c.bounds[f.loadBounds[j].id] = f.loadBounds[j].hi }
-  var decls = Buf<Bytes>()
-  val params = this.borrows(m, f, c, decls)
-  val link = cguFuncLink(f, u.system, this.bare)
-  var attr = if (u.cold[idx] != 0u8) b"cold noinline" else if (f.noinlineHint) b"noinline" else if (f.alwaysInline) b"alwaysinline" else b""
-  if (u.system && feq(f.name, b"die")) { attr.append(b" noreturn nounwind") }
-  if (u.system) { attr.append(b" \"no-builtins\"") }
-  else if (this.darwin && this.bare) { attr.append(b" \"no-builtin-memset_pattern16\"") }
-  if (!this.arm && u.fma[idx] != 0u8) { attr.append(b" \"target-features\"=\"+fma\"") }
-  val native = this.crypto && !u.system && lhardware(f.hw.text)
-  if (native) { this.leaf(u.symbols[idx], params, f) }
-  this.line(ll11(b"define ", link, u.cc[idx], lresult(f.results), b" ", u.symbols[idx], b"(", params, b") ", attr, b" {"))
-  this.line(b"entry:")
-  this.reg[0] = 0u64
-  this.reg[2] = 0u64
-  if (native) { this.dispatch(u.symbols[idx], f, c) }
-  if (this.crypto && !this.darwin && u.system && feq(f.exportName.text, b"sysio_boot")) {
-    this.emit(ll3(b"call void @clv.detect(ptr %a", lnum(f.params[0]), b")"))
-  }
-  if (this.runtimeBody(u, f)) { this.line(b"}\n"); return }
-  var k = decls.len
-  while (k > 0u64) { k = k - 1u64; this.emit(decls[k]) }
-  for (j in 0u64 until f.locals.len) {
-    if (f.locals[j].mutable) {
-      val d = f.locals[j].id
-      val t = lty(f.locals[j].t)
-      this.emit(ll4(b"%slot", lnum(d), b" = alloca ", t))
-      this.emit(ll4(b"store ", t, b" zeroinitializer, ptr %slot", lnum(d)))
-    }
-  }
-  for (j in 0u64 until f.params.len) {
-    val d = f.params[j]
-    this.assign(c, d, ll2(b"%a", lnum(d)))
-  }
-  if (this.bare && u.graph.recursive[idx] != 0u8 && !feq(f.name, b"clv$sched$run")) { this.stackCheck() }
-  var fs = lfacts(n)
-  this.instructions(m, u, c, fs, m.bodies[f.body])
-  if (this.reg[2] == 0u64) {
-    if (f.results.len == 0u64 && !(u.system && feq(f.name, b"die"))) { this.wipe(c); this.endBlock(b"ret void") }
-    else { this.trap() }
-  }
-  this.line(b"}\n")
-}
-
 partial fun LL.cguDeclareFunc(&mut this, m: &FModule, u: &LUnit, target: U64) {
-  val link = cguFuncLink(m.funcs[target], u.system, this.bare)
-  val params = cguFuncParams(m.funcs[target])
-  this.declare(ll8(b"declare ", link, u.cc[target], lresult(m.funcs[target].results), b" ", u.symbols[target], params, b""))
+  val sym = lcopy(u.symbols[target])
+  val ret = lresult(m.funcs[target].results)
+  var params = cguFuncParams(m.funcs[target])
+  if (u.limited[target] != 0u8) {
+    params.truncate(params.len-1u64)
+    params.append(if (m.funcs[target].params.len > 0u64) b", i64)" else b"i64)")
+  }
+  this.declare(ll6(b"declare hidden ", u.cc[target], ret, b" ", sym, params))
+  if (u.leaves[target] != 0u8) { this.declare(ll6(b"declare hidden fastcc ", ret, b" ", sym, b".hw", params)) }
 }
 
 partial fun LL.cguDeclareData(&mut this, m: &FModule, u: &LUnit, d: U64) {
@@ -277,7 +163,6 @@ partial fun LL.cguScanBody(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>
 partial fun LL.cguScanOne(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>, k: U64,
     seenFunc: &mut Bytes, seenData: &mut Bytes,
     hasSys: Bool, sys: &FModule, sysExports: &FlowIndex, sysExportIdx: &Buf<U64>, i: &FI) {
-  val vis = if (this.bare) b"hidden " else b""
   when (i) {
     is FI.Direct -> {
       val fn = u.names.find(i.name)
@@ -298,8 +183,8 @@ partial fun LL.cguScanOne(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>,
           this.cguDeclareFunc(m, u, d)
         }
       }
-      if (k > 0u64 || !this.bare) {
-        this.declare(ll3(b"declare ", vis, b"void @sysio_parallel(i64, i64, i64)"))
+      if (k > 0u64 && this.bare) {
+        this.declare(b"declare hidden void @sysio_parallel(i64, i64, i64)")
       }
     }
     is FI.DataAddr -> {
@@ -322,46 +207,31 @@ partial fun LL.cguScanOne(&mut this, m: &FModule, u: &LUnit, shardOf: &Buf<U64>,
           val params = cguFuncParams(sys.funcs[sidx])
           this.declare(ll6(b"declare hidden ", lresult(sys.funcs[sidx].results), b" ", lsym(sys.funcs[sidx].exportName.text), params, b""))
         }
-      } else if (!this.bare) {
-        val im = u.imports.find(i.name)
-        if (im > 0u64) {
-          val impIdx = im - 1u64
-          this.declare(ll5(b"declare ", lresult(m.imports[impIdx].results), b" @", m.imports[impIdx].name, lproto(m.imports[impIdx])))
-        }
       }
     }
     is FI.Halloc -> {
-      if (k > 0u64 || !this.bare) {
-        this.declare(ll3(b"declare ", vis, b"ptr @sysio_alloc(i64, i32)"))
+      if (k > 0u64 && this.bare) {
+        this.declare(b"declare hidden ptr @sysio_alloc(i64, i32)")
       }
     }
     is FI.Hfree -> {
-      if (k > 0u64 || !this.bare) {
-        this.declare(ll3(b"declare ", vis, b"void @sysio_free(ptr)"))
+      if (k > 0u64 && this.bare) {
+        this.declare(b"declare hidden void @sysio_free(ptr)")
       }
     }
     is FI.Hrealloc -> {
-      if (k > 0u64 || !this.bare) {
-        this.declare(ll3(b"declare ", vis, b"ptr @sysio_resize(ptr, i64)"))
+      if (k > 0u64 && this.bare) {
+        this.declare(b"declare hidden ptr @sysio_resize(ptr, i64)")
       }
     }
     is FI.ArenaEnter -> {
-      if (k > 0u64 || !this.bare) {
-        this.declare(ll3(b"declare ", vis, b"i32 @sysio_enter()"))
+      if (k > 0u64 && this.bare) {
+        this.declare(b"declare hidden i32 @sysio_enter()")
       }
     }
     is FI.ArenaExit -> {
-      if (k > 0u64 || !this.bare) {
-        this.declare(ll3(b"declare ", vis, b"void @sysio_leave(i32)"))
-      }
-    }
-    is FI.Prim -> {
-      if (this.bare && k > 0u64 && (lcontains(i.prim, b"sqrt") || lcontains(i.prim, b"rsqrt"))) {
-        val op = lprim(i.prim)
-        if (op.words.len >= 2u64 && feq(op.words[0], b"float") && op.num(0u64) == 64u64 &&
-            (op.op(b"sqrt") || op.op(b"rsqrt"))) {
-          this.declare(b"declare hidden i64 @sysio_sqrt(i64)")
-        }
+      if (k > 0u64 && this.bare) {
+        this.declare(b"declare hidden void @sysio_leave(i32)")
       }
     }
     is FI.Block -> { this.cguScanBody(m, u, shardOf, k, seenFunc, seenData, hasSys, sys, sysExports, sysExportIdx, i.body) }
@@ -415,14 +285,6 @@ partial fun LL.cguEmitDatas(&mut this, m: &FModule, tag: &Bytes) {
   }
 }
 
-partial fun LL.cguProbe(&mut this) {
-  if (this.darwin) { this.line(b"@clv.crypto = hidden constant i1 true"); return }
-  this.line(b"@clv.crypto = hidden global i1 false")
-  this.line(b"define internal void @clv.detect(ptr %stack) {")
-  this.line(if (this.arm) b"entry:\n  %argc = load i64, ptr %stack\n  %first = add i64 %argc, 2\n  %env = getelementptr i64, ptr %stack, i64 %first\n  br label %scan\nscan:\n  %p = phi ptr [ %env, %entry ], [ %next, %scan ]\n  %v = load i64, ptr %p\n  %next = getelementptr i64, ptr %p, i64 1\n  %end = icmp eq i64 %v, 0\n  br i1 %end, label %aux, label %scan\naux:\n  %a = phi ptr [ %next, %scan ], [ %pair, %aux ]\n  %type = load i64, ptr %a\n  %pair = getelementptr i64, ptr %a, i64 2\n  switch i64 %type, label %aux [i64 0, label %done i64 16, label %found]\nfound:\n  %q = getelementptr i64, ptr %a, i64 1\n  %hw = load i64, ptr %q\n  %bits = and i64 %hw, 24\n  %ok = icmp eq i64 %bits, 24\n  store i1 %ok, ptr @clv.crypto\n  br label %done\ndone:" else b"  %hw = call i32 asm sideeffect \"cpuid\", \"={cx},{ax},~{bx},~{dx},~{flags}\"(i32 1)\n  %bits = and i32 %hw, 33554434\n  %ok = icmp eq i32 %bits, 33554434\n  store i1 %ok, ptr @clv.crypto")
-  this.line(b"  ret void\n}")
-}
-
 // What every shard reads: the unit, the function partition and the exports of the runtime.
 data CguPlan(val u: LUnit, val shardOf: Buf<U64>, val sysExports: FlowIndex, val sysExportIdx: Buf<U64>,
   val crypto: Bool, val mainIdx: U64)
@@ -433,7 +295,7 @@ partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
   var s = lprinter(m, capacity, hasSys, rt, p.crypto)
   if (k == 0u64) {
     if (hasSys) {
-      if (p.crypto) { s.cguProbe() }
+      if (p.crypto && !s.darwin) { s.probe(b"hidden ") }
       if (!s.arm) {
         s.line(b"@clv.writable = internal global i8 1")
         s.line(b"@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\"")
@@ -444,41 +306,36 @@ partial fun cguShard(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntime,
       }
       if (rt.single) { s.line(b"@clv.local = hidden global ptr null, align 8") }
       else if (s.darwin) { s.line(b"@clv.local = hidden thread_local global ptr null, align 8") }
-      val su = s.unit(system, true)
+      val su = s.unit(system, true, true)
       for (j in 0u64 until system.funcs.len) {
         if (s.reg[3] != 0u64) { break }
-        s.cguFunction(system, su, j, system.funcs[j])
+        s.function(system, su, j, system.funcs[j])
       }
       s.entry(rt, m.funcs[p.mainIdx].results)
       if (p.shardOf[p.mainIdx] != 0u64) {
-        s.cguDeclareFunc(m, p.u, p.mainIdx)
+        s.declare(ll4(b"declare hidden ", lresult(m.funcs[p.mainIdx].results), b" @clever_main", cguFuncParams(m.funcs[p.mainIdx])))
       }
     }
     s.cguEmitDatas(m, p.u.tag)
   }
+  // Unused copies of the shims and declarations go away: the shims are internal.
+  s.preamble(m, p.u)
+  if (hasSys && k > 0u64) {
+    if (rt.single) { s.declare(b"@clv.local = external hidden global ptr, align 8") }
+    else if (s.darwin) { s.declare(b"@clv.local = external hidden thread_local global ptr, align 8") }
+    if (p.crypto && !s.darwin) {
+      for (g in 1u64 until 4u64) { s.declare(ll2(lflag(g.truncU8()), b" = external hidden global i1")) }
+    }
+  }
   var seenFunc = Bytes.zeros(m.funcs.len)
   var seenData = Bytes.zeros(m.datas.len)
-  var needsLocal = false
-  var needsCrypto = false
   for (j in 0u64 until m.funcs.len) {
     if (s.reg[3] != 0u64) { break }
     if (p.shardOf[j] == k) {
-      if (hasSys && k > 0u64) {
-        if (s.darwin && p.u.graph.recursive[j] != 0u8 && !feq(m.funcs[j].name, b"clv$sched$run")) { needsLocal = true }
-        if (p.crypto && lhardware(m.funcs[j].hw.text)) { needsCrypto = true }
-      }
       s.cguScanBody(m, p.u, p.shardOf, k, seenFunc, seenData, hasSys, system, p.sysExports, p.sysExportIdx, m.funcs[j].body)
       s.cguScanRuntimeHooks(m, p.u, p.shardOf, k, seenFunc, m.funcs[j])
-      s.cguFunction(m, p.u, j, m.funcs[j])
+      s.function(m, p.u, j, m.funcs[j])
     }
-  }
-  if (needsLocal) {
-    if (rt.single) { s.declare(b"@clv.local = external hidden global ptr, align 8") }
-    else { s.declare(b"@clv.local = external hidden thread_local global ptr, align 8") }
-  }
-  if (needsCrypto) {
-    if (s.darwin) { s.declare(b"@clv.crypto = external hidden constant i1") }
-    else { s.declare(b"@clv.crypto = external hidden global i1") }
   }
   s.finish(ok)
 }
@@ -510,13 +367,7 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
     numShards: U64, capacity: U64, ok: &mut Bool): Buf<Bytes> {
   var shards = Buf<Bytes>()
   if (numShards == 0u64) { ok = false; return shards }
-  val arm = !feq(m.triple, b"x86_64-unknown-linux-gnu")
-  var crypto = false
-  if (hasSys) {
-    for (j in 0u64 until m.funcs.len) {
-      if (lhardware(m.funcs[j].hw.text)) { crypto = true }
-    }
-  }
+  val plain = lprinter(m, 0u64, hasSys, rt, laccelerated(m) && (hasSys || feq(m.triple, b"arm64-apple-macos15.0")))
   var mainIdx = 0u64
   var hasMain = false
   if (hasSys) {
@@ -530,7 +381,7 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
     if (!hasMain) { ok = false; return shards }
   }
   var unitOk = true
-  val u = cguBuildUnit(m, arm, hasSys, false, unitOk)
+  val u = lunit(m, plain, false, true, unitOk)
   if (!unitOk) { ok = false; return shards }
   val shardOf = cguPartition(m, u, numShards)
   var sysExports = flowIndex(if (hasSys) system.funcs.len else 0u64)
@@ -546,7 +397,7 @@ suspend fun cguEmitAll(m: &FModule, hasSys: Bool, system: &FModule, rt: &LRuntim
       }
     }
   }
-  val plan = CguPlan(u, shardOf, sysExports, sysExportIdx, crypto, mainIdx)
+  val plan = CguPlan(u, shardOf, sysExports, sysExportIdx, plain.crypto, mainIdx)
   val all = cguWorkers(m, hasSys, system, rt, plan, 0u64, numShards, capacity)
   var allOk = true
   var at = 0u64

@@ -64,11 +64,21 @@ partial fun LL.finish(&mut this,ok: &mut Bool): Bytes {
   this.out.share()
 }
 partial fun LL.printUnit(&mut this,m: &FModule,system: Bool) {
-  val u = this.unit(m,system)
+  val u = this.unit(m,system,false)
   for (j in 0u64 until m.funcs.len) {
     if (this.reg[3] != 0u64) { break }
     this.function(m,u,j,m.funcs[j])
   }
+}
+// What clang 23 prints for the target.
+fun ldataLayout(arm: Bool,darwin: Bool): Bytes =
+  if (darwin) b"e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+  else if (arm) b"e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+  else b"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+partial fun laccelerated(m: &FModule): Bool {
+  val arm = !feq(m.triple,b"x86_64-unknown-linux-gnu")
+  for (j in 0u64 until m.funcs.len) { if (lgroup(arm,m.funcs[j].hw.text) != 0u8) { return true } }
+  false
 }
 partial fun lprinter(m: &FModule,capacity: U64,bare: Bool,rt: &LRuntime,crypto: Bool): LL {
   val arm = !feq(m.triple,b"x86_64-unknown-linux-gnu")
@@ -79,22 +89,20 @@ partial fun lprinter(m: &FModule,capacity: U64,bare: Bool,rt: &LRuntime,crypto: 
   var s = LL(Buf<U8>.withCapacity(capacity),flowIndex(64u64),Buf<U64>.zeros(4u64),arm,darwin,bare,rt.single,globals,crypto)
   if (arm && !darwin && !feq(m.triple,b"aarch64-unknown-linux-gnu")) { s.fail() }
   s.reg[1] = 2u64
+  s.line(ll3(b"target datalayout = \"", ldataLayout(arm,darwin), b"\""))
   s.line(ll3(b"target triple = \"", m.triple, b"\""))
   s
 }
 partial fun emitLLVM(m: &FModule, capacity: U64, ok: &mut Bool): Bytes {
-  var s = lprinter(m,capacity,false,LRuntime(false,0u8,Buf<LGlobal>(),Buf<Bytes>()),false)
+  var s = lprinter(m,capacity,false,LRuntime(false,0u8,Buf<LGlobal>(),Buf<Bytes>()),feq(m.triple,b"arm64-apple-macos15.0") && laccelerated(m))
   s.printUnit(m,false)
   s.finish(ok)
 }
 
 partial fun emitExecutable(m: &FModule,system: &FModule,rt: &LRuntime,capacity: U64,ok: &mut Bool): Bytes {
-  var crypto = false
-  for (j in 0u64 until m.funcs.len) {
-    if (lhardware(m.funcs[j].hw.text)) { crypto = true }
-  }
+  val crypto = laccelerated(m)
   var s = lprinter(m,capacity,true,rt,crypto)
-  if (crypto) { s.probe() }
+  if (crypto && !s.darwin) { s.probe(b"internal ") }
   if (!s.arm) {
     s.line(b"@clv.writable = internal global i8 1")
     s.line(b"@llvm.used = appending global [1 x ptr] [ptr @clv.writable], section \"llvm.metadata\"")
@@ -164,15 +172,11 @@ partial fun lsystemExport(s: &Bytes): Bool =
   feq(s,b"sysio_memmove") || feq(s,b"sysio_memset") || feq(s,b"sysio_memcmp") ||
   feq(s,b"sysio_strlen") || feq(s,b"sysio_bzero")
 
-partial fun LL.stackCheck(&mut this) {
+partial fun LL.stackCheck(&mut this,system: Bool) {
   val frame = this.unary(b"frameaddress.p0",b"ptr",b"i32",b"0")
-  val tls = this.tls()
+  val tls = this.tls(system)
   val limit = this.bind(ll3(b"getelementptr i8, ptr ", tls, b", i64 32"))
   val low = this.bind(ll3(b"load ptr, ptr ", limit, b", align 8"))
   val ok = this.bind(ll4(b"icmp uge ptr ", frame, b", ", low))
-  this.declare(b"!1 = !{!\"branch_weights\", i32 2000, i32 1}")
-  this.endBlock(ll3(b"br i1 ", ok, b", label %body, label %overflow, !prof !1"))
-  this.label(b"overflow")
-  this.trap()
-  this.label(b"body")
+  this.overflowUnless(ok)
 }

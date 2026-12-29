@@ -1,0 +1,71 @@
+package cleverc
+
+// Clever.Backend.LaneBound. On x86-64 a comparison of the smallest or largest byte lane with a
+// constant is one lane compare and a byte mask. On arm64 the mask of a vector whose lanes are
+// all 0 or all ones needs no test of the top bit.
+
+// The byte minimum or maximum d of a vector.
+data LRed(val d: U64,val isMax: Bool,val lanes: U64,val vector: U64)
+// Some lane is below bound (maximum: at least bound), or no lane is. No test has 0 lanes.
+data LLane(val isMax: Bool,val lanes: U64,val vector: U64,val bound: U64,val negate: Bool)
+
+partial fun LFunc.scanLanes(&mut this,m: &FModule,body: U64,arm: Bool) {
+  for (j in 0u64 until m.bodies[body].len) { this.scanLane(m,m.bodies[body][j],arm) }
+}
+partial fun LFunc.scanLane(&mut this,m: &FModule,i: &FI,arm: Bool) {
+  when (i) {
+    is FI.Block -> { this.scanLanes(m,i.body,arm) }
+    is FI.Loop -> { this.scanLanes(m,i.body,arm) }
+    is FI.Ite -> { this.scanLanes(m,i.yes,arm); this.scanLanes(m,i.no,arm) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { this.scanLanes(m,i.arms[k].body,arm) }
+      this.scanLanes(m,i.fallback,arm)
+    }
+    is FI.Prim -> {
+      if (i.ds.len != 1u64 || this.mutable[i.ds[0]] != 0u8 || !lcontains(i.prim,b"VecPrim.")) { return }
+      val op = lprim(i.prim)
+      if (arm) { if (this.maskResult(op,i.args)) { this.masks[i.ds[0]] = 1u8 } }
+      else if (op.op(b"reduce") && (op.sub(b"min") || op.sub(b"max")) && op.num(0u64) == 8u64 && i.args.len == 1u64 && i.args[0].w == 0u64) {
+        val v = i.args[0].v.truncU64()
+        if (this.mutable[v] == 0u8) { this.reds.push(LRed(i.ds[0],op.sub(b"max"),op.num(1u64),v)) }
+      }
+    }
+    else -> {}
+  }
+}
+partial fun LFunc.maskResult(&this,op: &LPrim,args: &Buf<FOp>): Bool {
+  if (op.op(b"bin")) {
+    if (op.sub(b"eq") || op.sub(b"lt") || op.sub(b"ltS")) { return true }
+    if (!op.sub(b"and") && !op.sub(b"or") && !op.sub(b"xor")) { return false }
+  } else if (!op.op(b"not") && !op.op(b"shuffle") && !op.op(b"shuffle2") && !op.op(b"concat") && !op.op(b"half") && !op.op(b"blend")) { return false }
+  for (j in 0u64 until args.len) {
+    if (args[j].w != 0u64 || this.masks[args[j].v.truncU64()] == 0u8) { return false }
+  }
+  true
+}
+
+partial fun LFunc.laneTest(&this,k: U8,a: FOp,n: U128): LLane {
+  val none = LLane(false,0u64,0u64,0u64,false)
+  if (a.w != 0u64 || n > 255u128) { return none }
+  for (j in 0u64 until this.reds.len) {
+    val r = this.reds[j]
+    if (a.v == r.d.toU128()) {
+      val x = n.truncU64()
+      // the comparison is `below` the bound x or x+1, or the negation of that
+      val next = k == 16u8 || k == 17u8
+      val equal = k == 13u8 || k == 14u8
+      if (!next && !equal && k != 15u8 && k != 18u8) { return none }
+      if (equal && x != 0u64) { return none }
+      val bound = if (next || equal) x+1u64 else x
+      if (bound == 0u64 || bound > 255u64) { return none }
+      val below = k == 15u8 || k == 16u8 || k == 13u8
+      return LLane(r.isMax,r.lanes,r.vector,bound,below == r.isMax)
+    }
+  }
+  none
+}
+partial fun LL.laneTest(&mut this,t: LLane,a: &Bytes): Bytes {
+  val hit = this.bind(ll8(b"icmp ", if (t.isMax) b"uge" else b"ult", b" ", lvec(8u64,t.lanes), b" ", a, b", ", lsplat(8u64,t.lanes,t.bound.toU128())))
+  val bits = this.cast(b"bitcast",lvec(1u64,t.lanes),lint(t.lanes),hit)
+  this.bind(ll7(b"icmp ", if (t.negate) b"eq" else b"ne", b" ", lint(t.lanes), b" ", bits, b", 0"))
+}

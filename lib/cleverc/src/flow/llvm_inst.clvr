@@ -28,7 +28,7 @@ partial fun LL.conversion(&mut this,c: &mut LFunc,fs: &mut LFacts,d: U64,w: U64,
 }
 partial fun LL.load(&mut this,c: &mut LFunc,fs: &mut LFacts,d: U64,a: FAddr) {
   val p = this.address(c,a,true)
-  val x = this.bind(ll6(b"load ", lty(c.types[d]), b", ptr ", p, c.attrs(a), c.loadRange(d)))
+  val x = this.bind(ll6(b"load ", lty(c.types[d]), b", ptr ", p, c.attrs(a,true), c.loadRange(d)))
   this.assign(c,d,x)
   if (c.bounds[d] > 0u128 && c.bounds[d] <= lmask(c.types[d].w)) {
     fs.set(d,LRange(0u128,c.bounds[d]-1u128),lnone(),true)
@@ -37,7 +37,7 @@ partial fun LL.load(&mut this,c: &mut LFunc,fs: &mut LFacts,d: U64,a: FAddr) {
 partial fun LL.store(&mut this,c: &LFunc,a: FAddr,v: FOp) {
   val x = this.typed(c,v)
   val p = this.address(c,a,true)
-  this.emit(ll5(b"store ", x, b", ptr ", p, c.attrs(a)))
+  this.emit(ll5(b"store ", x, b", ptr ", p, c.attrs(a,false)))
 }
 partial fun LL.instructions(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mut LFacts,xs: &Buf<FI>) {
   for (p in 0u64 until xs.len) {
@@ -68,6 +68,11 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       val y = this.value(c,i.b)
       val t = lty(i.t)
       val v = this.bind(ll10(b"select i1 ", cond, b", ", t, b" ", x, b", ", t, b" ", y))
+      if (i.t.w == 0u64 && i.a.w == 0u64 && i.b.w == 0u64) {
+        val p = i.a.v.truncU64()
+        val q = i.b.v.truncU64()
+        if (c.align[p] != 0u64 && c.align[q] != 0u64) { c.object(i.d,lgcd(c.align[p],c.align[q]),c.storage[p] & c.storage[q],0u8) }
+      }
       this.assign(c,i.d,v)
       fs.kill(c,i.d)
     }
@@ -77,6 +82,8 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       if (c.mutable[i.d] == 0u8 && i.a.w == 0u64) {
         val d = i.a.v.truncU64()
         c.align[i.d] = c.align[d]
+        c.storage[i.d] = c.storage[d]
+        c.constant[i.d] = c.constant[d]
         val md = c.metadata[d].share(); c.metadata[i.d] = md
       }
       val t = c.types[i.d]
@@ -90,13 +97,13 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       val x = this.bind(ll4(b"alloca [", lnum(lalign(i.size)), b" x i8], align ", lnum(a)))
       this.fill(x,b"0",lnum(i.size),false)
       if (c.secret) { c.buffers.push(LBuffer(x.share(),i.size)) }
-      if (c.mutable[i.d] == 0u8) { c.align[i.d] = a }
+      c.object(i.d,a,if (i.size > 0u64) 1u8 else 0u8,0u8)
       this.assign(c,i.d,x)
     }
     is FI.DataAddr -> {
       val idx = u.dataNames.find(i.name)
       if (idx == 0u64) { this.fail(); return }
-      if (c.mutable[i.d] == 0u8) { c.align[i.d] = lalign(m.datas[idx-1u64].align) }
+      c.object(i.d,lalign(m.datas[idx-1u64].align),1u8,1u8)
       this.assign(c,i.d,ll4(b"@", u.tag, b".d", lnum(idx-1u64)))
     }
     is FI.Addr -> {
@@ -104,7 +111,10 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       val a = c.pointer(i.addr)
       if (a > 0u64 && c.mutable[i.d] == 0u8) {
         c.align[i.d] = a
-        val md = c.metadata[i.addr.base.v.truncU64()].share(); c.metadata[i.d] = md
+        c.storage[i.d] = 0u8
+        val base = i.addr.base.v.truncU64()
+        c.constant[i.d] = c.constant[base]
+        val md = c.metadata[base].share(); c.metadata[i.d] = md
       }
       this.assign(c,i.d,x)
     }
@@ -147,7 +157,12 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       val n = this.value(c,i.count)
       this.emit(ll7(b"call void @sysio_parallel(i64 ", n, b", i64 ", ptr, b", i64 ptrtoint (ptr ", u.symbols[idx-1u64], b" to i64))"))
     }
-    is FI.Direct -> { this.call(m,u,c,true,i.ds,i.name,i.args); fs.forgetOne(c,m,i) }
+    is FI.Direct -> {
+      this.call(m,u,c,true,i.ds,i.name,i.args)
+      val fn = u.names.find(i.name)
+      if (i.ds.len == 1u64 && fn != 0u64 && u.aligned[fn-1u64] != 0u8) { c.object(i.ds[0],16u64,1u8,0u8) }
+      fs.forgetOne(c,m,i)
+    }
     is FI.Extern -> { this.call(m,u,c,false,i.ds,i.name,i.args); fs.forgetOne(c,m,i) }
     is FI.Trap -> { this.trap() }
     is FI.Block -> { this.named(m,u,c,fs,i.label,i.body,false) }
@@ -172,6 +187,7 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       val n = this.value(c,i.size)
       val attr = if (this.bare) b"align 16 " else b""
       val x = this.bind(ll7(b"call ", attr, b"ptr @sysio_alloc(i64 ", n, b", i32 ", lnum(i.align), b")"))
+      c.object(i.d,if (this.bare && i.align < 16u64) 16u64 else lalign(i.align),1u8,0u8)
       this.assign(c,i.d,x)
     }
     is FI.Hfree -> { val x = this.value(c,i.p); this.emit(ll3(b"call void @sysio_free(ptr ", x, b")")) }
@@ -180,6 +196,7 @@ partial fun LL.instruction(&mut this,m: &FModule,u: &LUnit,c: &mut LFunc,fs: &mu
       val n = this.value(c,i.size)
       val attr = if (this.bare) b"align 16 " else b""
       val x = this.bind(ll7(b"call ", attr, b"ptr @sysio_resize(ptr ", ptr, b", i64 ", n, b")"))
+      if (this.bare) { c.object(i.d,16u64,1u8,0u8) }
       this.assign(c,i.d,x)
     }
     is FI.ArenaEnter -> {
