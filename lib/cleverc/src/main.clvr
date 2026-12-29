@@ -6,12 +6,12 @@ import self.base.writeFile
 import self.core.ElabOutput
 import self.flow.*
 import self.wire.{PassFacts,wireEnv,wireStableEnv}
-import nat.{memoBuild,newIncr}
+import nat.{memoBuild,newIncr,DevMap}
 import std.strings.*
 
 @limits(heap = 8192 MiB)
 
-data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64,val timing: Bool,val level: U64,val backend: String,val rtCache: String,val run: Buf<Bytes>? = null,val ticket: String = "",val key: String = "")
+data MirrorRequest(val path: String,val cmd: String,val out: String,val opts: MirrorOptions,val load: LoadOptions,val cgu: U64,val timing: Bool,val level: U64,val backend: String,val rtCache: String,val run: Buf<Bytes>? = null,val ticket: String = "",val key: String = "",val pages: Bool = false)
 partial fun parseCgu(s: &String): U64 {
   val bs = s.utf8
   if (bs.len == 0u64) { return 0u64 }
@@ -25,12 +25,13 @@ partial fun parseCgu(s: &String): U64 {
 }
 partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   val run = args.len() > 1 && feq(args.bytes(0),b"run")
-  if (args.len() < 4 && !run) { return Err("usage: cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
+  if (args.len() < 4 && !run) { return Err("usage: cleverc run FILE [--dev|-O0..3] [--cache DIR] [--toolchain DIR] [--platform TARGET] [--jobs N] [-- ARGS]\n       cleverc exe FILE -o OUTPUT [--backend=nat|wasm|llvm] [--platform darwin-arm64|linux-arm64|linux-x86_64|wasm32] [--dev|-O0..3] [--cache DIR] [--page-patch] [--rt-cache DIR] [--toolchain DIR] [--time] [--jobs N]\n       cleverc flow|llvm|natir|both|bundle FILE -o OUTPUT [--toolchain DIR] [--platform TARGET] [--no-opt|--dev|--standalone-opt|-O0..3] [--time] [--cache DIR] [--cgu N] [--jobs N]") }
   val cmd = if (run) "exe" else String(args.bytes(0))
   val path = String(args.bytes(1))
   var opts = MirrorOptions("","darwin-arm64",false,false)
   var out = ""
   var timing = false
+  var pages = false
   var cgu = 1u64
   // exe: 2 unless given. Levels 1 and 2 leave the low-level passes to lib/nat.
   var level = if (run) 1u64 else if (cmd == "exe") 2u64 else 0u64
@@ -55,6 +56,7 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
     if (flag.startsWith("--backend=")) { backend = flag.slice(10,flag.len)!! }
     else if (flag == "--standalone-opt" || flag == "-O2" || flag == "-O3") { opts.optimize = true; opts.dev = false }
     else if (flag == "--dev" || flag == "-O1") { opts.optimize = true; opts.dev = true }
+    else if (flag == "--page-patch") { pages = true }
     else if (flag == "--time") { timing = true }
     else if (flag == "--no-opt" || flag == "-O0") { opts.optimize = false; opts.dev = false }
     else if (flag == "--require-noabort") { opts.requireNoAbort = true }
@@ -103,6 +105,10 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
   val load = loadOptionsFromArgs(args,Some("${opts.root}lib/std"),false,Buf<StringPair>())
   var r = MirrorRequest(path.share(),cmd.share(),out.share(),opts.share(),load.share(),cgu,timing,level,backend.share(),rtCache.share(),given)
+  if (pages && (targetOs() != "darwin" || !(targetArch().startsWith("aarch64") || targetArch().startsWith("arm64")) || run || backend != "nat" || level != 1 || opts.requireNoAbort || opts.cache == "" || opts.target != "darwin-arm64")) {
+    return Err("--page-patch needs exe --dev --cache DIR on darwin-arm64")
+  }
+  r.pages = pages
   // a run always has a ticket; exe has one with --cache
   if (cmd == "exe" && backend != "llvm" && (run || opts.cache != "")) {
     val dir = if (opts.cache != "") opts.cache.share() else "${opts.root}lib/cleverc/out"
@@ -110,7 +116,7 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
     val std = load.stdDir.share() ?: "-"
     val what = "${natBuildId()} $backend ${opts.target} $level ${opts.requireNoAbort} root=${opts.root} std=$std store=${load.store} rt=$rtCache in=$path"
     if (run) { out = "$dir/run/${programName(path)}-${hexStr(what)}"; r.out = out.share() }
-    r.key = "$what out=$out"
+    r.key = "$what out=$out pages=$pages"
   }
   Ok(r)
 }
@@ -175,10 +181,9 @@ suspend fun mirrorUnitOf(fs: &mut Fs,src: String,opts: &MirrorOptions,c: &mut Cl
 }
 // The same for the functions that changed since the last build of the program, target and level:
 // its snapshot (slice.clvr) and its machine code (flow/nat_incr.clvr) are kept beside the tickets.
-suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,rt: &NatRuntime,n: &mut NatStats,err: &mut Out): Result<String,String> {
-  val src = ticketSource(fs,r)?
-  val dtload = t.tick(c); t.load += dtload
-  val what = "${natBuildId()} ${opts.target} ${r.level} root=${opts.root} in=${r.path}"
+suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,rt: &NatRuntime,n: &mut NatStats,err: &mut Out,previous: String?,wall: U64): Result<String,String> {
+  val std = r.load.stdDir.share() ?: "-"
+  val what = "${natBuildId()} ${opts.target} ${r.level} root=${opts.root} std=$std store=${r.load.store} in=${r.path}"
   val file = "${r.ticket}/incr-${hexStr(what)}"
   // the preludes are part of the program too
   val preludes = ticketHash(fs,opts.root,"") ?: ""
@@ -192,6 +197,17 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
     if (s != null) { snap = s; have = true }
   }
   val dtopen = t.tick(c)
+  val fast = if (have) snap.refresh(fs,wall) else null
+  val src = fast.share() ?: ticketSource(fs,r)?
+  if (previous != null) {
+    val hash = ticketHash(fs,opts.root,src)
+    if (hash != null && hash == previous) {
+      if (r.timing) { printMs(err,"unchanged",dtopen+t.tick(c)) }
+      return Ok(src)
+    }
+  }
+  if (fast == null) { snap.files = Buf<SourceStamp>() }
+  val dtload = t.tick(c); t.load += dtload
   if (have) {
     val done = sliceUpdate(fs,snap,src,opts,c,t,note)
     if (done is Err) { note.why = done.error.share(); have = false }
@@ -226,19 +242,32 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
   }
   val pack = readBinary(fs,"$file.pack")
   var inc = NatIncr(newIncr())
+  if (r.pages) {
+    val map = readBinary(fs,"$file.pages")
+    val prev = readBinary(fs,r.out)
+    inc.x.dev = DevMap(true,if (prev is Ok) prev.value.share() else Bytes(),if (map is Ok) map.value.share() else Bytes())
+  }
   val image = natExecutableIncr(fs,c,rt,program,keys,args,opts.target,r.level,opts.jobs,opts.tidyNat(),n,if (pack is Ok) pack.value.share() else Bytes(),inc)?
   val dt = t.tick(c)
-  natPublish(fs,c,r.out,image,493)?
+  natPublishDev(fs,c,r.out,image,inc.x.dev)?
   val dtwrite = t.tick(c); n.write = dtwrite
   // a cache that cannot be written only costs the next build time
-  val tmp = ".tmp${c.now()}"
-  val saved = writeAtomic(fs,"$file.pack",inc.pack,tmp)
-  if (have) { val kept = writeAtomic(fs,"$file.snap",snap.encode(config),tmp) }
+  val saved = natPublish(fs,c,"$file.pack",inc.pack,384)
+  if (r.pages) {
+    val kept = natPublish(fs,c,"$file.pages",inc.x.dev.next,384)
+    if (r.timing) { err.println("[pages] generation=${inc.x.dev.generation} hashed=${inc.x.dev.hashed} overflow=${inc.x.dev.overflow}".utf8) }
+  }
+  if (have && snap.files.len == 0) {
+    val stamps = snap.indexFiles(fs,r,wall)
+    if (stamps != null) { snap.files = stamps }
+  }
+  if (have) { val kept = natPublish(fs,c,"$file.snap",snap.encode(config),384) }
   val dtsave = t.tick(c)
   if (r.timing) {
-    t.stats = MfStats(inc.total,inc.hits,0,inc.x.built)
+    t.stats = MfStats(inc.total,inc.hits,inc.folded,inc.x.built)
     t.show(err)
     printMs(err,"snap_open",dtopen)
+    err.println("[source] indexed=${snap.files.len} reused=${fast != null}".utf8)
     printMs(err,"slice_split",note.split)
     printMs(err,"slice_old",note.old)
     printMs(err,"slice_new",note.fresh)
@@ -263,12 +292,18 @@ suspend fun incrCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &m
 suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mut Clock,err: &mut Out): Result<Bool,String> {
   val begin = c.now()
   val wall = c.wallNow()
+  var previous: String? = null
   var ticket = Ticket("",r.key.share(),"")
   if (r.ticket != "") {
+    if (fs.isDir(r.ticket.utf8) == 0) {
+      val made = createDirAll(fs,parentDir(r.ticket))
+      if (made is Ok && fs.mkdir(r.ticket.utf8) == 0) { val mode = fs.setMode(r.ticket.utf8,448) }
+    }
     ticket = ticketFor(r.ticket,r.key)
     val found = ticket.look(fs)
     var same = found == 1
-    if (found == 2) {
+    if (found == 2 && opts.incr) { previous = Some(ticket.source()) }
+    else if (found == 2) {
       // touched, but is it different? An error is reported by the build below.
       val again = ticketSource(fs,r)
       if (again is Ok) {
@@ -302,7 +337,7 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
         x.store(fs,c.now(),dir,blob)
         n.cache += t.tick(c)
       }
-      done = incrCommand(fs,r,opts,c,t,x,n,err)
+      done = incrCommand(fs,r,opts,c,t,x,n,err,previous,wall)
     } else if (n.hit) { unit = mirrorUnit(fs,r,opts,c,t) }
     else {
       // compile the runtime beside the front end; cache: the time spent waiting for it

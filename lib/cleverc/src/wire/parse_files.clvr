@@ -2,12 +2,12 @@ package cleverc
 
 import self.syntax.*
 import self.pkg.*
-import self.flow.{FReader, flowIndex, FI, putBlob, putBool, putNat, cguSortDesc}
+import self.flow.{flowIndex, cguSortDesc}
 
 // Lexing and parsing the files of a combined source on several threads. A task hands back flat
 // data only, so a worker writes each parsed file as a relocatable image (prelude_codec.clvr). The
-// parent loads the images in the order of the files, which gives every node the id it has when
-// one parser reads all files, and reports the error of the first file that has one.
+// parent reads the images in the order of the files and reports the error of the first file that has
+// one. It takes only the heads of the declarations; resolve_files.clvr has the rest of an image.
 
 // source bytes that are worth another thread
 const PF_GRAIN: U64 = 65536u64
@@ -58,25 +58,29 @@ partial fun pfTokens(ts: &Buf<Token>): Buf<Token> {
   }
   out
 }
-// The file's number, then an error or the parsed file.
+// The file's number, then an error, or the parsed file: what is needed of it at once, with only the
+// heads of its declarations, and at the end the declarations, whose length comes first.
 partial fun pfEncode(s: &Seg, i: U64): Bytes {
-  var b = Bytes()
-  putNat(b, i)
+  var o = imageOut()
+  saveU64(o, i)
   var one = ParsedFiles(Buf<PFile>(), Buf<Token>(), syntaxArena())
   val r = parseFile(s, i, one)
   when (r) {
-    is Err -> { putBool(b, false); putBlob(b, r.error.utf8) }
+    is Err -> { saveBool(o, false); saveString(o, r.error) }
     is Ok -> {
-      putBool(b, true)
-      savePos(b, r.value)
-      saveSyntaxArena(b, one.arena)
-      saveHeader(b, one.files[0].hdr)
-      saveBufU64decls(b, one.files[0].decls)
-      saveBufLocatedModifier(b, one.files[0].mods)
-      saveBufToken(b, pfTokens(one.toks))
+      saveBool(o, true)
+      savePos(o, r.value)
+      saveHeader(o, one.files[0].hdr)
+      saveBufLocatedModifier(o, one.files[0].mods)
+      saveBufToken(o, pfTokens(one.toks))
+      rfSaveHeads(o, one.arena, one.files[0].decls)
+      var body = imageOut()
+      saveArena(body, one.arena)
+      saveBufU64decls(body, one.files[0].decls)
+      saveBytes(o, body.finish())
     }
   }
-  b
+  o.finish()
 }
 suspend fun pfWork(segs: &Buf<Seg>, order: &Buf<U64>, next: &Atomic<U64>, done: &Channel<Bytes>) {
   while (true) {
@@ -86,43 +90,35 @@ suspend fun pfWork(segs: &Buf<Seg>, order: &Buf<U64>, next: &Atomic<U64>, done: 
     done.send(pfEncode(pfSeg(segs[i]), i))
   }
 }
-partial fun pfLoad(all: &mut ParsedFiles, segs: &Buf<Seg>, b: Bytes): Result<Pos, String> {
-  var r = FReader(b, Buf<U64>.zeros(2), flowIndex(0), true, Buf<Buf<FI>>())
-  val i = r.readNat()
-  if (!r.readBool()) { return Err(String(r.readBlob())) }
-  val a = ImageBase(
-    all.arena.types.len,
-    all.arena.exprs.len,
-    all.arena.lvalues.len,
-    all.arena.stmts.len,
-    all.arena.decls.len
-  )
-  val last = loadPos(r, a)
-  val s = loadSyntaxArena(r, a)
-  val hdr = loadHeader(r, a)
-  val decls = loadBufU64decls(r, a)
-  val mods = loadBufLocatedModifier(r, a)
-  val ts = loadBufToken(r, a)
-  if (r.failed() || r.pos[0] != r.bytes.len) { return Err("internal error: cannot read the image of ${segs[i].path}") }
-  all.arena.types.append(s.types)
-  all.arena.exprs.append(s.exprs)
-  all.arena.lvalues.append(s.lvalues)
-  all.arena.stmts.append(s.stmts)
-  all.arena.decls.append(s.decls)
+// Adds the file to `all`, and the image of its declarations to `bodies`.
+partial fun pfLoad(all: &mut ParsedFiles, bodies: &mut Buf<Bytes>, segs: &Buf<Seg>, b: Bytes): Result<Pos, String> {
+  var r = imageIn(b)
+  val i = r.next()
+  if (r.next() == 0) { return Err(r.loadString()) }
+  val last = r.loadPos()
+  val hdr = r.loadHeader()
+  val mods = r.loadBufLocatedModifier()
+  val ts = r.loadBufToken()
+  r.loadArena(all.arena)
+  val decls = r.loadBufU64decls()
+  bodies.push(r.loadBytes())
   all.files.push(PFile(segs[i].share(), i, hdr, decls, mods))
   all.toks.append(ts)
   Ok(last)
 }
-// `tokens` of the result are only those pfTokens keeps
-suspend fun parseFilesJobs(segs: &Buf<Seg>, jobs: U64): Result<ParsedFiles, String> {
-  val n = segs.len
-  var sizes = Buf<U64>()
+partial fun pfWidth(segs: &Buf<Seg>, jobs: U64): U64 {
   var total = 0u64
-  for (i in 0u64 until n) { sizes.push(segs[i].text.len); total += segs[i].text.len }
+  for (i in 0u64 until segs.len) { total += segs[i].text.len }
   var width = 1 + total / PF_GRAIN
   if (width > jobs) { width = jobs }
-  if (width > n) { width = n }
-  if (width <= 1) { return parseFilesToks(segs) }
+  if (width > segs.len) { width = segs.len }
+  width
+}
+// `toks` of the result are only those pfTokens keeps, and its declarations are heads
+suspend fun parseFilesJobs(segs: &Buf<Seg>, width: U64, bodies: &mut Buf<Bytes>): Result<ParsedFiles, String> {
+  val n = segs.len
+  var sizes = Buf<U64>()
+  for (i in 0u64 until n) { sizes.push(segs[i].text.len) }
   // largest first: the queue never ends on a long file
   val order = cguSortDesc(sizes)
   var all = ParsedFiles(Buf<PFile>(), Buf<Token>(), syntaxArena())
@@ -138,11 +134,10 @@ suspend fun parseFilesJobs(segs: &Buf<Seg>, jobs: U64): Result<ParsedFiles, Stri
     var at = 0u64
     for (k in 0u64 until n) {
       val b = done.receive()
-      var head = FReader(b.share(), Buf<U64>.zeros(2), flowIndex(0), true, Buf<Buf<FI>>())
-      images[head.readNat()] = b
+      images[b.loadLe32(4).toU64()] = b
       while (at < n && images[at].len != 0) {
         if (!failed) {
-          val r = pfLoad(all, segs, images[at].share())
+          val r = pfLoad(all, bodies, segs, images[at].share())
           if (r is Ok) { last = r.value } else if (r is Err) { failed = true; err = r.error.share() }
         }
         images[at] = Bytes()

@@ -130,6 +130,72 @@ partial def effects (calls : CallMap) (changed : List String) (own eff : String 
         more := true
   return cur.toList.filter fun (n, e) => e != eff n
 
+/-- The lowest level at which uses `us` of a borrowed parameter share it (`Moves.sharesOf`). -/
+private def levelOf (sh : Moves.Shares) (us : Array Moves.Use) : Option Nat :=
+  us.foldl (init := none) fun (m : Option Nat) u =>
+    let l := match u with
+      | .share _ _ l => some l
+      | .lend _ g q d =>
+        if sh.funcs.contains g then (sh.shared[(g, q)]?).map (· + d) else some (d + 1)
+    match m, l with
+    | some a, some b => some (min a b)
+    | a, b => a <|> b
+
+/-- `k` with the fields of `g` at the end of its records: the functions that depend on those are
+to be checked again. `none` where a record would be a heap value and was not: whether a function
+works on the heap, and what it may do to what it borrows, is then another question for more than
+those. -/
+def grow (k : Checked) (g : Tail.Growth) : Option Checked := do
+  if g.isEmpty then return k
+  let datas : RecordEnv := Tail.growDatas g k.prog.datas
+  for (n, fs) in g do
+    unless (RecordEnv.find? k.prog.datas n).isSome && !fs.any (fun f => f.labels != .pub || f.boxed) do none
+    unless RecordEnv.isHeapTy k.prog.datas (.record n) == RecordEnv.isHeapTy datas (.record n) do none
+  pure { k with prog := { k.prog with datas } }
+
+/-- `k` with the function `f`, new in the program `pre` (`Tail.add`), after the function `after`:
+what `of` makes of the whole. Nothing `k` knows calls `f`, so nothing it knows changes. `none`: `f`
+may be an error, or asks more than the checks of single functions. -/
+def add (k : Checked) (t : Tail) (pre : Program) (f : Func) (after : Option String) :
+    Option Checked := do
+  let datas : RecordEnv := k.prog.datas
+  let calls := CallMap.callsOf f
+  if entries.contains f.name || ParOutline.isParName f.name || k.index.contains f.name ||
+    calls.any (fun g => entries.contains g || g == "Threads$run") ||
+    f.body.any (fun b => (ParOutline.evE b).any (· matches .par)) then none
+  -- `SystemIO.checkBoundary`; what `Caps.run` says of a signature
+  for g in calls do
+    let some i := t.index[g]? | none
+    let some g := t.prog.funcs[i]? | none
+    if g.origin.isSystem then none
+  let own : List String := ["Io", "Threads", "Domain", "Ports", "NativeAddon", "NativeModule", "Jit"]
+  if (f.ret :: f.params.map (·.ty)).any fun | .record n => own.contains n | _ => false then none
+  let [hinted] := (Hints.eraseClaims { funcs := [f] }).funcs | none
+  let ([g], rename) ← (Caps.again pre [hinted]).toOption | none
+  let l := Effects.localOf f
+  let mine : Eff × Bool := (Effects.ownEff f l, Effects.ownShared f l)
+  let (eff, shared) := calls.foldl (fun e c =>
+    joinEff e ((((k.shares.funcs[rename c]?).map (·.eff)).getD {}), k.shared.contains c)) mine
+  -- (a `fun` is logic: it calls nothing that is not, SPEC-v3 §4.2)
+  if eff.partial || eff.suspend then none
+  let (g, _) ← (Secrecy.checkFunc k.prog k.shares.funcs { g with eff }).toOption
+  (Ownership.checkFunc k.shares.funcs g).toOption
+  let callees := CallMap.callsOf g
+  unless k.shares.lockers.isEmpty do
+    if callees.any k.shares.lockers.contains then none
+  let mut shares := { k.shares with funcs := k.shares.funcs.insert g.name g }
+  for (j, us) in Moves.paramUses datas shares.funcs g (Moves.countedParams datas g) do
+    shares := { shares with uses := shares.uses.insert (g.name, j) us }
+    if let some l := levelOf shares us then
+      shares := { shares with shared := shares.shared.insert (g.name, j) l }
+  (Moves.checkFunc (Moves.envOf datas shares) g).toOption
+  let (funcs, index) ← Tail.insertAfter k.prog.funcs k.index (after.map rename) g
+  pure { k with
+    prog := { k.prog with funcs }, index, shares
+    heap := if Moves.heapDirect datas g || callees.any k.heap.contains then k.heap.insert g.name else k.heap
+    own := k.own.insert f.name mine
+    shared := if shared then k.shared.insert f.name else k.shared }
+
 /-- Check the program `pre`, which is `t.prog` with the functions `cs` changed: the checked
 program and what is new in it (its index and the function), or `none` (see the module
 comment). -/
@@ -153,6 +219,8 @@ def again (k : Checked) (t : Tail) (pre : Program) (cs : List Changed) :
           cs.foldl (fun h c => h.insert c.new.name (CallMap.callsOf c.new)) {}
         for g in t.calls.reach t.native new c.more do
           if k.heap.contains g || (preFunc g).all (·.isExtern) then none
+          -- (what `heap` says of a function is from before this edit)
+          if cs.any fun c => c.new.name == g && Moves.heapDirect datas c.new then none
   let hinted := (Hints.eraseClaims { funcs := cs.map (·.new) }).funcs
   let (fs, rename) ← (Caps.again pre hinted).toOption
   -- effects
@@ -198,14 +266,7 @@ def again (k : Checked) (t : Tail) (pre : Program) (cs : List Changed) :
         if some us == k.shares.uses[(f.name, j)]? then continue
         sameUses := false
         unless f.recGroup.isEmpty do none
-        let level := us.foldl (init := none) fun (m : Option Nat) u =>
-          let l := match u with
-            | .share _ _ l => some l
-            | .lend _ g q d =>
-              if k.shares.funcs.contains g then (k.shares.shared[(g, q)]?).map (· + d) else some (d + 1)
-          match m, l with
-          | some a, some b => some (min a b)
-          | a, b => a <|> b
+        let level := levelOf k.shares us
         unless level == k.shares.shared[(f.name, j)]? do none
     unless sameUses do
       -- a task's captures are followed through the uses themselves

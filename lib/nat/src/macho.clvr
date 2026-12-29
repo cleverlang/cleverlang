@@ -121,6 +121,10 @@ partial fun textBase(m: &M, o: &Obj, target: U64): U64 {
 
 // the whole executable image; entry = IR function run by dyld as main(argc, argv)
 partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
+  var dev = DevMap()
+  machoLinked(m,o,entry,ident,dev)
+}
+partial fun machoLinked(m: &M,o: &mut Obj,entry: U32,ident: &Bytes,dev: &mut DevMap): Bytes {
   // load commands first (sizes are fixed), to know where __text starts
   val ncmds = 10u64
   val lcSize = (72u64 + 0u64) + (72u64 + 160u64) + (72u64 + 80u64) + 72u64 + 32u64 + 56u64 + 24u64 + 24u64 + 80u64 + 24u64 + 16u64
@@ -143,7 +147,8 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   // __LINKEDIT: 16 bytes (an empty string table), then the signature at a 16-aligned offset
   val strOff = linkOff
   val sigOff = linkOff + 16u64
-  val nPages = (sigOff + MO_PAGE - 1u64) / MO_PAGE
+  val page = if (dev.enabled) 4096u64 else MO_PAGE
+  val nPages = (sigOff + page - 1u64) / page
   val identLen = ident.len + 1u64
   val cdLen = 88u64 + identLen + 32u64 * nPages
   val sbLen = 12u64 + 8u64 + cdLen
@@ -241,7 +246,7 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   img.push(32u8)             // hashSize
   img.push(2u8)              // SHA-256
   img.push(0u8)
-  img.push(14u8)             // 16 KiB pages
+  img.push(if (dev.enabled) 12u8 else 14u8)
   put32be(img, 0u64)
   put32be(img, 0u64)
   put32be(img, 0u64)
@@ -253,11 +258,104 @@ partial fun machoImage(m: &M, o: &mut Obj, entry: U32, ident: &Bytes): Bytes {
   img.append(ident)
   img.push(0u8)
   var hs = Bytes()
+  val hashes = dev.next.len
+  val reuse = dev.generation != 0 && dev.old.len == hashes+32*nPages+8 && dev.prev.len == img.len+32*nPages && dev.old.loadLe64(dev.old.len-8) == icSum(dev.prev,0)
+  if (reuse) { dev.signature = sigOff }
   for (p in 0u64 until nPages) {
-    val s = p * MO_PAGE
-    val e = if (s + MO_PAGE < sigOff) s + MO_PAGE else sigOff
-    sha256Into(img, s, e - s, hs)
+    val s = p * page
+    val e = if (s + page < sigOff) s + page else sigOff
+    if (reuse && dev.samePage(img,s,e)) {
+      hs.append(dev.old.sub(hashes+32*p,32))
+    } else {
+      sha256Into(img, s, e - s, hs)
+      if (reuse) { dev.dirty.push(s) }
+      dev.hashed += 1
+    }
   }
   img.append(hs)
+  if (dev.enabled) {
+    dev.next.append(hs)
+    dev.next.pushLe64(icSum(img,0))
+    val sum = icSum(dev.next,8)
+    patch32(dev.next,0,sum & 0xffffffff)
+    patch32(dev.next,4,sum >> 32)
+  }
   img
+}
+
+// A private link map for cached development builds. The previous image is only
+// a comparison source. No instruction or relocation is trusted from that file.
+// map: checksum, generation, count, (symbol, capacity, used)*, page hashes, image checksum.
+data DevMap(val enabled: Bool = false, val prev: Bytes = Bytes(), val old: Bytes = Bytes(),
+  val funcs: Buf<U64> = Buf<U64>(), val fixes: Buf<U64> = Buf<U64>(),
+  val next: Bytes = Bytes(), val generation: U64 = 0, val hashed: U64 = 0, val overflow: U64 = 0,
+  val signature: U64 = 0, val dirty: Buf<U64> = Buf<U64>())
+
+partial fun devTraps(out: &mut Buf<U8>, end: U64) {
+  while (out.len < end) { out.pushLe32(0xd4200000u32) }
+}
+
+partial fun DevMap.layout(&mut this, o: &mut Obj, symbols: &Buf<U32>) {
+  val n = this.funcs.len
+  val b = this.old.share()
+  var reuse = b.len >= 16+12*n && b.loadLe64(0) == icSum(b,8) && b.loadLe32(8) < 20 && b.loadLe32(12).toU64() == n
+  var total = 0u64
+  var extra = 0u64
+  var sizes = Buf<U64>()
+  for (j in 0u64 until n) {
+    val f = this.funcs[j]
+    val end = if (j+1 < n) o.fnOff[this.funcs[j+1]] else o.text.len
+    val size = end-o.fnOff[f]
+    sizes.push(size)
+    if (reuse) {
+      val cap = b.loadLe32(20+12*j).toU64()
+      if (symbols[f] != b.loadLe32(16+12*j) || cap == 0 || cap%64 != 0) { reuse = false }
+      total += cap
+      if (size > cap) { extra += size }
+    }
+  }
+  if (total > o.text.len+128*n || extra > total/10 || total+extra >= 134217728) { reuse = false }
+  if (reuse) { this.generation = b.loadLe32(8).toU64()+1 }
+  this.next.pushLe64(0)
+  this.next.pushLe32(this.generation.truncU32())
+  this.next.pushLe32(n.truncU32())
+  var text = Buf<U8>.withCapacity(o.text.len+128*n)
+  var spill = Bytes()
+  for (j in 0u64 until n) {
+    val f = this.funcs[j]
+    val start = o.fnOff[f]
+    val size = sizes[j]
+    val cap = if (reuse) b.loadLe32(20+12*j).toU64() else alignUp(size+16,64)
+    this.next.pushLe32(symbols[f])
+    this.next.pushLe32(cap.truncU32())
+    this.next.pushLe32(size.truncU32())
+    val slot = text.len
+    o.fnOff[f] = slot
+    var dest = slot
+    if (size > cap) {
+      dest = total+spill.len
+      text.pushLe32(encB(dispImm26(dest-slot)))
+      spill.append(o.text.sub(start,size))
+    } else { text.append(o.text.sub(start,size)) }
+    devTraps(text,slot+cap)
+    val limit = if (j+1 < n) this.fixes[j+1] else o.fixOff.len
+    for (k in this.fixes[j] until limit) { o.fixOff[k] = dest+(o.fixOff[k]-start) }
+  }
+  this.overflow = spill.len
+  val reserve = alignUp(text.len/10,16)
+  val end = text.len+reserve
+  text.append(spill)
+  devTraps(text,end)
+  o.text = text
+}
+
+partial fun DevMap.samePage(&this, img: &Bytes, start: U64, end: U64): Bool {
+  if (this.prev.len < end) { return false }
+  var p = start
+  while (p+8 <= end) {
+    if (this.prev.loadLe64(p) != img.loadLe64(p)) { return false }
+    p += 8
+  }
+  while (p < end) { if (this.prev[p] != img[p]) { return false }; p += 1 }
+  true
 }

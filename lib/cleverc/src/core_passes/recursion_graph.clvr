@@ -12,28 +12,58 @@ partial fun mrCallee(ir: &MpIR, id: U64): String {
   if (f is MpForm.Call) { return f.callee.share() }
   ""
 }
+// gpu: by function, may it have a `par(gpu)` loop?
 data MrGraph(
   val first: Buf<U64>,
   val calls: Buf<Buf<U64>>,
   val edges: Buf<Buf<U64>>,
-  val occ: Buf<Buf<U64>>
+  val occ: Buf<Buf<U64>>,
+  val gpu: Buf<Bool>
 )
-partial fun mrGraph(ir: &MpIR, fs: &Buf<MpFunc>, norm: &Buf<MpPair>, requiresToo: Bool): MrGraph {
-  var first = Buf<U64>()
-  var calls = Buf<Buf<U64>>()
-  var edges = Buf<Buf<U64>>()
-  var occ = Buf<Buf<U64>>()
-  var ix = Map<String, U64>()
+partial fun mrNodes(fs: &Buf<MpFunc>, ix: &MpNameMap): MrGraph {
+  var g = MrGraph(Buf<U64>(), Buf<Buf<U64>>(), Buf<Buf<U64>>(), Buf<Buf<U64>>(), Buf<Bool>())
   for (i in 0u64 until fs.len) {
-    val n = fs[i].name.share()
-    val k = ix.get(n) ?: i
-    if (k == i) { ix.set(n, i) }
-    first.push(k)
-    occ.push(Buf<U64>())
-    occ[k].push(i)
+    val k = ix.find(fs[i].name) - 1
+    g.first.push(k)
+    g.occ.push(Buf<U64>())
+    g.occ[k].push(i)
   }
+  g
+}
+// scan: MQ_CALLS with the names of these functions
+partial fun mrGraphOf(fs: &Buf<MpFunc>, ix: &MpNameMap, scan: &MpRecs): MrGraph {
+  var g = mrNodes(fs, ix)
   for (i in 0u64 until fs.len) {
-    val f = fs[first[i]].share()
+    val k = g.first[i]
+    var ids = Buf<U64>()
+    var es = Buf<U64>()
+    for (j in 0u64 until scan.size(k) / 2) {
+      val to = scan.get(k, 2 + 2 * j)
+      ids.push(scan.get(k, 1 + 2 * j))
+      es.push(if (to == 0) fs.len else to - 1)
+    }
+    g.calls.push(ids)
+    g.edges.push(es)
+    g.gpu.push(scan.get(k, 0) != 0)
+  }
+  g
+}
+suspend fun mpGraph(ir: &MpIR, fs: &Buf<MpFunc>, requiresToo: Bool, jobs: U64): MrGraph {
+  val ix = mpFuncMap(fs)
+  val scan = mpScan(ir, fs, MpQuery(MQ_CALLS, ix.share(), Buf<U8>(), requiresToo), jobs)
+  mrGraphOf(fs, ix, scan)
+}
+// norm: names of callees that stand for others
+partial fun mrGraph(ir: &MpIR, fs: &Buf<MpFunc>, norm: &Buf<MpPair>, requiresToo: Bool): MrGraph {
+  val ix = mpFuncMap(fs)
+  if (norm.len == 0) {
+    val scan = mpScanSeq(ir, fs, MpQuery(MQ_CALLS, ix.share(), Buf<U8>(), requiresToo))
+    return mrGraphOf(fs, ix, scan)
+  }
+  val normIx = mpPairMap(norm)
+  var g = mrNodes(fs, ix)
+  for (i in 0u64 until fs.len) {
+    val f = fs[g.first[i]].share()
     var ids = Buf<U64>()
     mrCalls(ir, f.body, ids)
     if (requiresToo) {
@@ -41,13 +71,16 @@ partial fun mrGraph(ir: &MpIR, fs: &Buf<MpFunc>, norm: &Buf<MpPair>, requiresToo
     }
     var es = Buf<U64>()
     for (j in 0u64 until ids.len) {
-      val n = mpReplaceName(norm, mrCallee(ir, ids[j]))
-      es.push(ix.get(n) ?: fs.len)
+      val n = mrCallee(ir, ids[j])
+      val k = normIx.find(n)
+      val to = if (k == 0) ix.find(n) else ix.find(norm[k - 1].value)
+      es.push(if (to == 0) fs.len else to - 1)
     }
-    calls.push(ids)
-    edges.push(es)
+    g.calls.push(ids)
+    g.edges.push(es)
+    g.gpu.push(true)
   }
-  MrGraph(first, calls, edges, occ)
+  g
 }
 partial fun mrCycle(graph: &MrGraph, comp: &Buf<U64>): Bool {
   if (comp.len != 1) { return true }

@@ -104,14 +104,33 @@ partial fun WireRestore.restore(&mut this,p: &MpProgram,old: &Program): Program 
   r
 }
 
-partial fun wireMono(p: &MpProgram): Result<MpProgram,String> {
-  val m = mpMonoRun(p)?
-  val d = mpMonoRunData(m)?
-  Ok(mpShareBorrowedReads(mpResolvePlain(d)))
+partial fun wireMono(input: MpProgram): Result<MpProgram,String> {
+  val calls = mpScanSeq(input.ir,input.funcs,mpMonoQuery(input))
+  var p = mpMonoRun(input,calls)?
+  if (mpHasGenericData(p)) {
+    val types = mpScanSeq(p.ir,p.funcs,mpQueryOf(MQ_TYPES,mpNoNames()))
+    val q = mpDataQuery(p)
+    val changed = mpScanSeq(p.ir,p.funcs,q)
+    p = mpMonoRunData(p,types,q,changed)?
+  }
+  val asks = mpScanSeq(p.ir,p.funcs,mpPlainQuery())
+  Ok(mpShareBorrowedReads(mpResolvePlain(p,asks)))
+}
+suspend fun wireMonoJobs(input: MpProgram,jobs: U64): Result<MpProgram,String> {
+  val calls = mpScan(input.ir,input.funcs,mpMonoQuery(input),jobs)
+  var p = mpMonoRun(input,calls)?
+  if (mpHasGenericData(p)) {
+    val types = mpScan(p.ir,p.funcs,mpQueryOf(MQ_TYPES,mpNoNames()),jobs)
+    val q = mpDataQuery(p)
+    val changed = mpScan(p.ir,p.funcs,q,jobs)
+    p = mpMonoRunData(p,types,q,changed)?
+  }
+  val asks = mpScan(p.ir,p.funcs,mpPlainQuery(),jobs)
+  Ok(mpShareBorrowedReads(mpResolvePlain(p,asks)))
 }
 partial fun wireCheck(msg: String): Result<Bool,String> = if (msg == "") Ok(true) else Err(msg)
-partial fun wireRunCaps(p: MpProgram,caps: Buf<String>,models: &mut Buf<MpPair>,outCaps: &mut Buf<String>): Result<MpProgram,String> {
-  val world = mpCapsRun(McWorld(p,caps,Buf<MpPair>()),false)?
+suspend fun wireRunCaps(p: MpProgram,caps: Buf<String>,jobs: U64,models: &mut Buf<MpPair>,outCaps: &mut Buf<String>): Result<MpProgram,String> {
+  val world = mpCapsRun(McWorld(p,caps,Buf<MpPair>()),false,jobs)?
   models = world.worldModels.share()
   outCaps = world.worldCaps.share()
   Ok(world.prog.share())
@@ -123,23 +142,24 @@ partial fun wireRunStack(p: MpProgram,limit: U64?,points: &mut Buf<MpStackPoint>
 }
 // What the passes find out about functions through the functions they call, apart from Func.eff.
 data PassFacts(val want: Bool,val shared: Buf<String> = Buf<String>(),val heap: Buf<String> = Buf<String>(),val evaluated: Buf<Bytes> = Buf<Bytes>())
-partial fun wireFacts(p: &MpProgram,facts: &mut PassFacts) {
-  val es = mpEffectsInfer(p)
-  for (i in 0u64 until es.len) { if (es[i].shared) { facts.shared.push(es[i].name.share()) } }
+suspend fun wireFacts(p: &MpProgram,facts: &mut PassFacts,jobs: U64) {
+  val t = mpEffectsInfer(p,jobs)
+  for (i in 0u64 until p.funcs.len) { if (meHas(t.effects[i],EF_SHARED)) { facts.shared.push(p.funcs[i].name.share()) } }
   facts.heap = mvHeapFuncs(p,mpHeapEnv(p))
 }
 suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64,facts: &mut PassFacts): Result<ElabOutput,String> {
   var w = passArena(a)
   var p = w.project(a,raw)
-  p = wireFinishMono(p)?
+  w.ir = MpIR(Buf<MpTy>(),Buf<MpNode>(),Buf<MpValue>())
+  p = wireFinishMonoJobs(p,jobs)?
   val boundary = wireBoundary(p)?
   val kernel = wireCheck(mpKernelCheck(p))?
   p = mpHintsEraseClaims(p)
   var worldModels = Buf<MpPair>()
   var worldCaps = Buf<String>()
-  p = wireRunCaps(p,passNames(raw.worldCaps),worldModels,worldCaps)?
-  p = mpEffectsRun(p)?
-  val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels))?
+  p = wireRunCaps(p,passNames(raw.worldCaps),jobs,worldModels,worldCaps)?
+  p = mpEffectsRun(p,jobs)?
+  val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels,jobs))?
   for (i in 0u64 until raw.reduces.len) {
     val n = String(raw.reduces[i].name.share())
     val k = mpFuncIdx(p.funcs,n)
@@ -148,17 +168,17 @@ suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64,facts: &m
     }
   }
   p = mpSecrecyCheck(p,w.meta,jobs)?
-  p = mpParRun(p)?
+  p = mpParRun(p,jobs)?
   var stackPoints = Buf<MpStackPoint>()
   p = wireRunStack(p,raw.stackLimit,stackPoints)?
   val checks = wireCheck(mpChecksRun(p,jobs))?
   val proofs = wireCheck(wireProofs(p))?
-  if (facts.want) { wireFacts(p,facts) }
+  if (facts.want) { wireFacts(p,facts,jobs) }
   var live = Buf<MpFunc>()
   for (i in 0u64 until p.funcs.len) { if (!p.funcs[i].flags.comptime) { live.push(p.funcs[i].share()) } }
   p.funcs = live
-  if (opt) { mpNativeApplyMut(p) }
-  var r = restoreArena(p.ir,w.prims,a.labels)
+  if (opt) { mpNativeApplyMut(p,jobs) }
+  var r = restoreOver(p.ir,w,a)
   var core = r.restore(p,raw)
   core.stackPoints = r.restoreStackPoints(p.ir,stackPoints)
   core.worldModels = r.restoreNamePairs(p.ir,worldModels)
@@ -212,21 +232,34 @@ partial fun wireBoundary(p: &MpProgram): Result<Bool,String> {
   Ok(true)
 }
 
-partial fun wireFinishMono(input: &MpProgram): Result<MpProgram,String> {
-  var p = input.share()
+// recursion among the generic functions, whose calls name instances
+partial fun wireGenerics(p: &mut MpProgram): Result<Bool,String> {
   var norm = Buf<MpPair>()
-  for (i in 0u64 until p.instances.len) {
-    val x = p.instances[i].share()
-    norm.push(MpPair(x.name.share(),x.generic.share()))
-  }
+  for (i in 0u64 until p.instances.len) { norm.push(MpPair(p.instances[i].name.share(),p.instances[i].generic.share())) }
+  val graph = mrGraph(p.ir,p.generics,norm,false)
   var generic = p.share()
   generic.funcs = p.generics.share()
-  p.generics = mpRecursionCheck(generic,norm)?
+  p.generics = mpRecursionCheck(generic,norm,graph)?
+  Ok(true)
+}
+partial fun wireFinishMono(input: MpProgram): Result<MpProgram,String> {
+  var p = input
+  wireGenerics(p)?
   p = wireMono(p)?
-  val fs = mpRecursionCheck(p,Buf<MpPair>())?
-  p.funcs = fs
-  p = mpStringsErase(p)
-  Ok(p)
+  p.funcs = mpRecursionCheck(p,Buf<MpPair>(),mrGraph(p.ir,p.funcs,Buf<MpPair>(),false))?
+  val q = mpEraseQuery(p)
+  val scan = mpScanSeq(p.ir,p.funcs,q)
+  Ok(mpStringsErase(p,q,scan))
+}
+suspend fun wireFinishMonoJobs(input: MpProgram,jobs: U64): Result<MpProgram,String> {
+  var p = input
+  wireGenerics(p)?
+  p = wireMonoJobs(p,jobs)?
+  val graph = mpGraph(p.ir,p.funcs,false,jobs)
+  p.funcs = mpRecursionCheck(p,Buf<MpPair>(),graph)?
+  val q = mpEraseQuery(p)
+  val scan = mpScan(p.ir,p.funcs,q,jobs)
+  Ok(mpStringsErase(p,q,scan))
 }
 partial fun wireElab(raw: &ElabOutput): Result<ElabOutput,Bytes> {
   var w = passArena(raw.arena)

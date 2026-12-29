@@ -14,7 +14,7 @@ In `package cleverc`, import `self.syntax.*` and `self.pkg.*`. The fallible call
 | `loadSource(&mut Fs,&String,&LoadOptions)`, `loadSourceText(&mut Fs,&String,&String,&LoadOptions)` | `String` from path or path and buffer. Use `isCombined` to choose `resolve` or `parseProgram`. |
 | `loadPackage(&mut Fs,&String,&LoadOptions)` | `LoadedPackage(src,manifest,pkgs)` from a directory. `pkgs` is a `Buf<PkgInfo>`. |
 | `resolve(&String,Options)` | `Resolved(prog,owner,transparent,segs,rootPkg,lawText,toks,reexported,publicKeys,arena)`. `Options(wholePackage,depLaws)` defaults to false for both flags. |
-| `resolveParsed(&String,&Segments,Options,ParsedFiles)` | `resolve` for files that are parsed already. `parseFilesJobs(&Buf<Seg>,jobs)` in [`../wire/parse_files.clvr`](../wire/parse_files.clvr) parses them on several threads, in file order. |
+| `resolveParsed(&String,&Segments,Options,ParsedFiles)` | `resolve` for files that are parsed already. `parseFilesJobs` in [`../wire/parse_files.clvr`](../wire/parse_files.clvr) and `resolveImages` in [`../wire/resolve_files.clvr`](../wire/resolve_files.clvr) parse and resolve on several threads, with the same result. |
 | `parseLock(&String)` | `LockFile(toolchain,deps)`. Use `LockFile.render()` and `diff(&LockFile,&LockFile)`. |
 | `build(&mut Fs,&mut Clock,&mut Out,&Args,&mut D,&BuildContext,&BuildRequest)` | `BuildResult`. Construct the request with `buildRequest(name,src,out)` and implement `D: BuildDriver`. |
 

@@ -7,7 +7,7 @@ The reference is Clever 0.4.0 at `39ce9600`. This directory forms one sibling mo
 ## Entry points and representation
 
 - `coreArena()` owns the type pool and the label, value, expression, statement and place buffers. Keep it with each `Program`. Construct types with `a.types.intern(t)`, then use `a.addExpr`, `a.addStmt`, `a.addPlace`, `a.addLabels` and `pushValue`. Label 0 is public. A type ID is canonical within its pool. Compare labels with `sameLabels`. Syntax has a separate `syntaxArena()` and independent IDs.
-- `elabProgramWith(syntax, program, index, script, platform, h)` returns `Result<ElabOutput,Bytes>`. The output holds `program`, `index` and `arena`. `elabProgram(syntax,program,platform,h)` disables indexing and script mode. `evalMacroCall(syntax,program,e,platform,h)` returns a `MacroResult` containing a value ID and arena.
+- `elabProgramWith(syntax, program, index, script, platform, h)` returns `Result<ElabOutput,Bytes>`. The output holds `program`, `index` and `arena`. `elabProgram(syntax,program,platform,h)` disables indexing and script mode. `elabProgramJobs(syntax,program,platform,h,jobs)` does the same with the function bodies on several threads; its result and its messages do not depend on `jobs`. `evalMacroCall(syntax,program,e,platform,h)` returns a `MacroResult` containing a value ID and arena.
 - Use `ElabContext(initSt(decls,platform),coreArena(),sx)` for individual operations. `resolveTyL` returns a type and label ID. `elabExpr`, `elabBlock` and `elabStmt` append Core nodes. `getData`, `getEnum`, `getSig`, `getConst`, `elabFunc` and `elabLaw` perform on-demand declaration processing. `indexAt` yields entries at a position newest first.
 - `a.evalClosed` and `a.runFunction` implement Core evaluation. The latter returns the result and mutable outputs. `foldExpr`, `foldStmt`, `foldPlace` and `foldArg` append ordered expression occurrences, including duplicates, to a caller buffer. `reach`, `reachFrom`, `constsOf` and `interestingNats` operate on the corresponding arena and program.
 
@@ -430,7 +430,13 @@ The linked files contain the exact signatures, constructors and field order. The
 
 `Desugared`, `SyntaxPasses`, `CorePasses`, `ProgramHooks`, `ElabOutput`, `MonoTables`
 
-`TypePool.tyRecords`, `cycleText`, `firstPosition`, `ElabContext.visitRecord`, `ElabContext.checkRecordCycles`, `reservedNames`, `SyntaxArena.valueNews`, `desugarProgram`, `St.checkExtension`, `St.validateDecl`, `collectReal`, `ElabContext.elabLawCore`, `ElabContext.elabLaw`, `ElabContext.elabDecls`, `ElabContext.generateApply`, `funcNames`, `St.orderedFuncs`, `St.cachedConst`, `programLimits`, `CorePasses.runMono`, `ElabContext.assembleProgram`, `reverseAliases`, `elabProgramWith`, `elabProgram`
+`TypePool.tyRecords`, `cycleText`, `firstPosition`, `ElabContext.visitRecord`, `ElabContext.checkRecordCycles`, `reservedNames`, `SyntaxArena.valueNews`, `desugarProgram`, `St.checkExtension`, `St.validateDecl`, `collectReal`, `ElabContext.elabLawCore`, `ElabContext.elabLaw`, `ElabContext.elabTables`, `ElabContext.elabLaws`, `elabStart`, `ElabContext.elabFinish`, `elabProgramJobs`, `ElabContext.generateApply`, `funcNames`, `St.orderedFuncs`, `St.cachedConst`, `programLimits`, `CorePasses.runMono`, `ElabContext.assembleProgram`, `reverseAliases`, `elabProgramWith`, `elabProgram`
+
+### [elab_jobs.clvr](elab_jobs.clvr)
+
+`ownContext`, `ElabContext.plainDelta`, `ElabContext.putDelta`, `ElabContext.takeDelta`, `elabWork`, `ElabContext.elabFuncs`, `ElabContext.elabFuncsHere`, `ElabContext.funcDecls`
+
+[elab_own.clvr](elab_own.clvr) (copies for the workers) and [elab_delta.clvr](elab_delta.clvr) (what one function adds) are generated: run `python3 scripts/elab_codec.py` after a change of a declaration in `types`, `core`, `index`, `names`, `elab_syntax`, `elab_state` or `elab_range`.
 
 ### [elab_range.clvr](elab_range.clvr)
 

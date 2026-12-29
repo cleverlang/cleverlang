@@ -64,32 +64,48 @@ partial fun markerSeg(l: &String, start: U64, text: String, entry: Bool): Seg {
   Seg(markerField(l,"path"),if (entry && pkg == "-") "" else pkg,markerField(l,"mod"),
     deps,start,text,entry,if (entry) "" else markerField(l,"hash"))
 }
+fun newlines(b: &Bytes, lo: U64, hi: U64): U64 {
+  var n = 0u64
+  for (i in lo until hi) { if (b[i] == 10u8) { n = n + 1u64 } }
+  n
+}
+// as many as split("\n") gives
+fun lineCount(s: &String): U64 = newlines(s.utf8,0u64,s.utf8.len)+1u64
 partial fun segments(src: &String): Segments {
-  val lines = src.split("\n")
+  val b = src.utf8
+  val mark = "\n${markerPrefix()}"
+  val last = "${markerPrefix()}entry "
   var segs = Buf<Seg>()
-  var cur = Buf<String>()
   var hdr = ""
   var start = 1u64
   var entry = ""
-  var mode = "file"
-  for (i in 0u64 until lines.size()) {
-    val l = lines.at(i)
-    if (l.startsWith(markerPrefix())) {
-      val text = strJoin(cur,"\n")
-      if (hdr.len == 0) { entry = text } else { segs.push(markerSeg(hdr,start,text,false)) }
-      if (l.startsWith("${markerPrefix()}entry ")) {
-        mode = markerField(l,"mode")
-        var all = Buf<Seg>()
-        all.push(markerSeg(l,1,entry,true))
-        for (j in 0u64 until segs.len) { all.push(segs[j].share()) }
-        return Segments(all,mode)
-      }
-      hdr = l
-      cur = Buf<String>()
-      start = i+2
-    } else { cur.push(l) }
+  // the first byte of the text after the last marker, and its line
+  var from = 0u64
+  var line = 1u64
+  while (from <= b.len) {
+    var at = 0u64
+    var text = ""
+    if (from != 0 || !src.startsWith(markerPrefix())) {
+      val j = src.findFrom(mark,if (from == 0) 0u64 else from-1) ?: return Segments(segs,"file")
+      at = j+1
+      if (j > from) { text = src.slice(from,j)!! }
+    }
+    line += newlines(b,from,at)
+    val end = src.findFrom("\n",at) ?: b.len
+    val l = src.slice(at,end)!!
+    if (hdr.len == 0) { entry = text } else { segs.push(markerSeg(hdr,start,text,false)) }
+    if (l.startsWith(last)) {
+      var all = Buf<Seg>()
+      all.push(markerSeg(l,1,entry,true))
+      for (j in 0u64 until segs.len) { all.push(segs[j].share()) }
+      return Segments(all,markerField(l,"mode"))
+    }
+    hdr = l
+    line += 1
+    start = line
+    from = end+1
   }
-  Segments(segs,mode)
+  Segments(segs,"file")
 }
 partial fun fileLine(segs: &Buf<Seg>, l: &String): String {
   val ln = natOf(l) ?: return l.share()
@@ -249,11 +265,6 @@ partial fun ReExp.sourceOf(&this, n: &String): String? {
 data Binding(val name: String, val index: U64)
 data Tables(val files: Buf<PFile>, val decls: Buf<GDecl>, val explicit: Buf<Buf<Binding>>, val wild: Buf<Buf<Scope>>,
   val byName: NameIndex, val rootNames: NameIndex, val reexps: Buf<ReExp>)
-partial fun indexName(index: &mut Map<String,Buf<U64>>, n: &String, i: U64) {
-  var xs = index.get(n) ?: Buf<U64>()
-  xs.push(i)
-  index.set(n.share(),xs)
-}
 partial fun Tables.named(&this, n: &String): Buf<U64> = this.byName.get(n)
 partial fun addUnique(xs: &mut Buf<U64>, i: U64): Bool {
   for (j in 0u64 until xs.len) { if (xs[j] == i) { return false } }
@@ -644,9 +655,13 @@ partial fun Tables.publicKeys(&this): Result<Buf<StringPair>,String> {
   Ok(out)
 }
 
-data Env(val t: Tables, val file: U64, val locals: Buf<String>, val inThis: Bool)
+data Env(val file: U64, val locals: Buf<String>, val inThis: Bool)
+// src: the files as parsed. arena: the renamed declarations, with nodes of their own.
+// stop: the line after the current file. plain: copy, names stay as they are written.
 data RState(val refs: Buf<String>, val hiddenErrs: Buf<LocatedPair>, val aliasSrc: Buf<LocatedPair>,
-  val arena: SyntaxArena)
+  val t: Tables, val src: SyntaxArena, val arena: SyntaxArena, val stop: U64, val plain: Bool)
+partial fun rstate(t: &Tables, src: SyntaxArena): RState =
+  RState(Buf<String>(),Buf<LocatedPair>(),Buf<LocatedPair>(),t.share(),src,syntaxArena(),0,false)
 partial fun Env.bind(&this, ns: &Buf<String>): Env {
   var env = this.share()
   for (i in 0u64 until ns.len) { env.locals.push(ns[i].share()) }
@@ -664,21 +679,22 @@ partial fun Env.bindParams(&this, ps: &Buf<Param>): Env {
   env
 }
 partial fun RState.rename(&mut this, env: &Env, p: Pos, n: &String, value: Bool, call: Bool): Result<String,String> {
-  if (strMember(env.locals,n)) { return Ok(n.share()) }
+  if (this.plain || strMember(env.locals,n)) { return Ok(n.share()) }
   val defer = value && env.inThis
-  val hit = env.t.lookup(env.file,p,n,defer)?
+  val hit = this.t.lookup(env.file,p,n,defer)?
   val id = hit.index
   if (id != null) {
-    val d = env.t.decls[id].share()
+    val d = this.t.decls[id].share()
     this.refs.push(d.gname.share())
     if (defer && d.name != n) { this.aliasSrc.push(LocatedPair(p,d.gname.share(),n.share())) }
     return Ok(d.gname.share())
   }
   val msg = hit.hidden.share()
   if (msg != null) { this.hiddenErrs.push(LocatedPair(p,n.share(),msg.share())) }
-  if (defer && call) { this.refs.push("\$$n") }
+  if (defer && call) { this.uses("\$$n") }
   Ok(n.share())
 }
+partial fun RState.uses(&mut this, m: String) { if (!this.plain) { this.refs.push(m) } }
 partial fun RState.name(&mut this, e: &Env, p: Pos, n: &String): Result<String,String> = this.rename(e,p,n,false,false)
 partial fun RState.dotted(&mut this, e: &Env, p: Pos, n: &String): Result<String,String> {
   val dot = n.find(".")
@@ -700,13 +716,13 @@ partial fun RState.tyOpt(&mut this, e: &Env, id: U64?): Result<U64?,String> {
   Ok(this.ty(e,id)?)
 }
 partial fun RState.ty(&mut this, e: &Env, id: U64): Result<U64,String> {
-  val t = this.arena.types[id].share()
+  val t = this.src.types[id].share()
   val p = t.pos()
   val node = when (t) {
     is TypeExpr.Named -> TypeExpr.Named(p,this.dotted(e,p,t.name)?)
     is TypeExpr.Array -> TypeExpr.Array(p,this.ty(e,t.elem)?,this.arrayLen(e,t.len)?)
     is TypeExpr.App -> TypeExpr.App(p,this.dotted(e,p,t.name)?,this.types(e,t.args)?)
-    is TypeExpr.IntArg -> { return Ok(id) }
+    is TypeExpr.IntArg -> t.share()
     is TypeExpr.Tuple -> TypeExpr.Tuple(p,this.types(e,t.elems)?)
     is TypeExpr.Optional -> TypeExpr.Optional(p,this.ty(e,t.inner)?)
     is TypeExpr.Fn -> {
@@ -731,7 +747,7 @@ partial fun RState.args(&mut this, e: &Env, xs: &Buf<Arg>): Result<Buf<Arg>,Stri
   for (i in 0u64 until xs.len) {
     var a = xs[i].share()
     var inner = e.share()
-    if (this.arena.exprs[a.value].share() is Expr.Block) { inner.inThis = true }
+    if (this.src.exprs[a.value].share() is Expr.Block) { inner.inThis = true }
     val v = this.expr(inner,a.value)?
     a.value = v
     out.push(a)
@@ -760,7 +776,7 @@ partial fun RState.pat(&mut this, e: &Env, a: &WhenPat): Result<WhenPat,String> 
   }
 }
 partial fun RState.expr(&mut this, e: &Env, id: U64): Result<U64,String> {
-  val x = this.arena.exprs[id].share()
+  val x = this.src.exprs[id].share()
   val p = x.pos()
   val node = when (x) {
     is Expr.StrLit -> Expr.StrLit(p,x.texts.share(),this.exprs(e,x.exprs)?)
@@ -782,7 +798,7 @@ partial fun RState.expr(&mut this, e: &Env, id: U64): Result<U64,String> {
         val ty = m.slice(8,m.len-1)!!
         val n = this.dotted(e,p,ty)?
         m = "records<$n>"
-      } else { this.refs.push("\$$m") }
+      } else { this.uses("\$$m") }
       Expr.MethodCall(p,this.expr(e,x.recv)?,m,this.args(e,x.args)?)
     }
     is Expr.Field -> Expr.Field(p,this.expr(e,x.recv)?,x.name.share())
@@ -805,7 +821,7 @@ partial fun RState.expr(&mut this, e: &Env, id: U64): Result<U64,String> {
     is Expr.BufCons -> Expr.BufCons(p,this.ty(e,x.elem)?,x.method.share(),this.args(e,x.args)?)
     is Expr.SafeMember -> {
       val args = x.args.share()
-      if (args.share() != null) { this.refs.push("\$${x.name}") }
+      if (args.share() != null) { this.uses("\$${x.name}") }
       val recv = this.expr(e,x.recv)?
       var asOpt: Buf<Arg>? = null
       if (args != null) { asOpt = this.args(e,args)? }
@@ -838,12 +854,12 @@ partial fun RState.expr(&mut this, e: &Env, id: U64): Result<U64,String> {
       Expr.Lambda(p,x.params.share(),this.stmts(inner,x.body)?)
     }
     is Expr.Arena -> Expr.Arena(p,this.expr(e,x.body)?)
-    else -> { return Ok(id) }
+    else -> x.share()
   }
   Ok(this.arena.addExpr(node))
 }
 partial fun RState.lv(&mut this, e: &Env, id: U64): Result<U64,String> {
-  val x = this.arena.lvalues[id].share()
+  val x = this.src.lvalues[id].share()
   val node = when (x) {
     is LValue.Var -> LValue.Var(x.pos,this.rename(e,x.pos,x.name,true,false)?)
     is LValue.Index -> LValue.Index(x.pos,this.lv(e,x.base)?,this.expr(e,x.idx)?)
@@ -860,7 +876,7 @@ partial fun RState.stmts(&mut this, env: &Env, xs: &Buf<U64>): Result<Buf<U64>,S
   var out = Buf<U64>()
   var e = env.share()
   for (i in 0u64 until xs.len) {
-    val s = this.arena.stmts[xs[i]].share()
+    val s = this.src.stmts[xs[i]].share()
     val p = s.pos()
     val node = when (s) {
       is Stmt.ValDecl -> Stmt.ValDecl(p,s.name.share(),this.tyOpt(e,s.ty)?,this.expr(e,s.init)?)
@@ -919,7 +935,7 @@ partial fun RState.bounds(&mut this, e: &Env, p: Pos, xs: &Buf<Bound>): Result<B
   }
   Ok(out)
 }
-partial fun Env.keepEnsures(&this, proof: &String): Bool {
+partial fun RState.keepEnsures(&this, proof: &String): Bool {
   val roots = this.t.rootNames.share()
   val root = this.t.files[0].seg.pkg.share()
   var b = stringBuilder()
@@ -955,10 +971,10 @@ partial fun RState.func(&mut this, e: &Env, f: &FunDecl, name: &String, keep: Bo
   for (j in 0u64 until f.ensures.len) {
     out.ensures[j].claim = this.expr(ens,f.ensures[j].claim)?
     val proof = f.ensures[j].proof.share()
-    if (!keep && !(checkEns && proof != null && e.keepEnsures(proof))) { out.ensures[j].proof = null }
+    if (!keep && !(checkEns && proof != null && this.keepEnsures(proof))) { out.ensures[j].proof = null }
   }
   var invEnv = inner.share()
-  if (b is FunBody.Block && f.loopInvs.len > 0) { invEnv = inner.bind(this.arena.stmtNames(b.stmts)) }
+  if (b is FunBody.Block && f.loopInvs.len > 0) { invEnv = inner.bind(this.src.stmtNames(b.stmts)) }
   for (j in 0u64 until f.loopInvs.len) {
     out.loopInvs[j].inv.claim = this.expr(invEnv,f.loopInvs[j].inv.claim)?
     if (!keep) { out.loopInvs[j].inv.start = null; out.loopInvs[j].inv.step = null }
@@ -989,21 +1005,82 @@ partial fun RState.fields(&mut this, e: &Env, xs: &Buf<FieldDecl>, lines: LineRa
   }
   Ok(out)
 }
-partial fun Env.gname(&this, n: &String): String {
+partial fun RState.gname(&this, file: U64, n: &String): String {
   val ids = this.t.named(n)
   for (i in 0u64 until ids.len) {
-    if (this.t.decls[ids[i]].file == this.file) { return this.t.decls[ids[i]].gname.share() }
+    if (this.t.decls[ids[i]].file == file) { return this.t.decls[ids[i]].gname.share() }
   }
   n.share()
 }
+// The parts no name is looked up in: nodes of their own, and no reference of the declaration.
+partial fun RState.carryFuns(&mut this, e: &Env, fs: &Buf<FunDecl>): Result<Buf<FunDecl>,String> {
+  val was = this.plain
+  this.plain = true
+  val out = this.methods(e,fs,true)?
+  this.plain = was
+  Ok(out)
+}
+partial fun RState.carryClauses(&mut this, e: &Env, xs: &Buf<LocatedExpr>): Result<Buf<LocatedExpr>,String> {
+  val was = this.plain
+  this.plain = true
+  var out = xs.share()
+  for (i in 0u64 until xs.len) { out[i].expr = this.expr(e,xs[i].expr)? }
+  this.plain = was
+  Ok(out)
+}
+partial fun RState.carryLaws(&mut this, e: &Env, xs: &Buf<LawDecl>): Result<Buf<LawDecl>,String> {
+  val was = this.plain
+  this.plain = true
+  var out = xs.share()
+  for (i in 0u64 until xs.len) {
+    out[i].params = this.params(e,xs[i].params)?
+    out[i].claim = this.expr(e,xs[i].claim)?
+  }
+  this.plain = was
+  Ok(out)
+}
+partial fun RState.carryDecl(&mut this, e: &Env, d: &Decl): Result<Decl,String> {
+  val was = this.plain
+  this.plain = true
+  var out = d.share()
+  if (d is Decl.Trait) {
+    var tr = d.d.share()
+    tr.methods = this.methods(e,d.d.methods,true)?
+    tr.laws = this.carryLaws(e,d.d.laws)?
+    out = Decl.Trait(tr)
+  }
+  if (d is Decl.Impl) {
+    var im = d.d.share()
+    im.head = this.ty(e,d.d.head)?
+    im.methods = this.methods(e,d.d.methods,true)?
+    out = Decl.Impl(im)
+  }
+  if (d is Decl.Inst) {
+    var x = d.d.share()
+    x.args = this.exprs(e,d.d.args)?
+    out = Decl.Inst(x)
+  }
+  if (d is Decl.Module) {
+    val ps = this.params(e,d.params)?
+    var ds = Buf<U64>()
+    for (i in 0u64 until d.decls.len) {
+      val md = this.src.decls[d.decls[i]].share()
+      val nd = this.renameDecl(e,Options(false,true),md,true)?
+      ds.push(this.arena.addDecl(nd))
+    }
+    out = Decl.Module(d.pos,d.name.share(),ps,ds)
+  }
+  this.plain = was
+  Ok(out)
+}
 partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nested: Bool): Result<Decl,String> {
-  val f = e.t.files[e.file].share()
-  val root = e.t.files[0].seg.pkg.share()
+  val f = this.t.files[e.file].share()
+  val root = this.t.files[0].seg.pkg.share()
   val keep = f.seg.isEntry && !opts.wholePackage
   val support = (f.seg.pkg == root && !opts.wholePackage) || f.seg.pkg == "std"
   val role = if (keep || opts.depLaws) ProofRole.Own else if (support) ProofRole.Support else ProofRole.Foreign
   val derived = DerivedProofs(role,f.seg.pkg.share())
-  var gn = if (nested) d.name() else e.gname(d.name())
+  var gn = if (nested) d.name() else this.gname(e.file,d.name())
   if (d is Decl.TypeAlias) { return Ok(Decl.TypeAlias(d.pos,gn,this.ty(e,d.ty)?)) }
   if (d is Decl.Const) {
     val c = d.d.share()
@@ -1013,8 +1090,15 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
     val orig = d.d.share()
     var dd = orig.share()
     dd.name = gn
-    if (nested) { dd.fields = this.fields(e,orig.fields,null)?; return Ok(Decl.Data(dd)) }
-    val lines = LineRange(f.seg.start,f.seg.start+f.seg.text.split("\n").size())
+    dd.requires = this.carryClauses(e,orig.requires)?
+    dd.members = this.carryFuns(e,orig.members)?
+    if (nested) {
+      dd.fields = this.fields(e,orig.fields,null)?
+      dd.capMembers = this.carryFuns(e,orig.capMembers)?
+      dd.actorMembers = this.carryFuns(e,orig.actorMembers)?
+      return Ok(Decl.Data(dd))
+    }
+    val lines = LineRange(f.seg.start,this.stop)
     dd.fields = this.fields(e,orig.fields,lines)?
     dd.capModel = this.optName(e,orig.capModel.share())?
     dd.capMembers = this.methods(e,orig.capMembers,keep)?
@@ -1042,7 +1126,13 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
     var x = d.d.share()
     x.name = gn
     for (j in 0u64 until x.variants.len) { x.variants[j].fields = this.fields(e,d.d.variants[j].fields,null)? }
-    if (!nested) { x.repr = this.tyOpt(e,d.d.repr)?; x.derivedProofs = derived }
+    x.members = this.carryFuns(e,d.d.members)?
+    if (nested) {
+      val was = this.plain
+      this.plain = true
+      x.repr = this.tyOpt(e,d.d.repr)?
+      this.plain = was
+    } else { x.repr = this.tyOpt(e,d.d.repr)?; x.derivedProofs = derived }
     return Ok(Decl.Enum(x))
   }
   if (d is Decl.Func) {
@@ -1068,14 +1158,14 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
     if (!keep && (nested || !opts.depLaws)) { l.proof = null }
     return Ok(Decl.Law(l))
   }
-  if (nested) { return Ok(d.share()) }
+  if (nested) { return this.carryDecl(e,d) }
   if (d is Decl.Module) {
     var inner = e.bindParams(d.params)
-    for (i in 0u64 until d.decls.len) { inner.locals.push(this.arena.decls[d.decls[i]].name()) }
+    for (i in 0u64 until d.decls.len) { inner.locals.push(this.src.decls[d.decls[i]].name()) }
     val ps = this.params(e,d.params)?
     var ds = Buf<U64>()
     for (i in 0u64 until d.decls.len) {
-      val md = this.arena.decls[d.decls[i]].share()
+      val md = this.src.decls[d.decls[i]].share()
       val nd = this.renameDecl(inner,opts,md,true)?
       ds.push(this.arena.addDecl(nd))
     }
@@ -1091,6 +1181,7 @@ partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nest
     tr.supers = this.names(e,d.d.pos,d.d.supers)?
     val inner = e.bindTypes(d.d.tparams,true)
     tr.methods = this.methods(inner,d.d.methods,keep)?
+    tr.laws = this.carryLaws(e,d.d.laws)?
     return Ok(Decl.Trait(tr))
   }
   if (d is Decl.Impl) {
@@ -1126,10 +1217,10 @@ partial fun whose(what: &String, n: &String, pkg: String?): String {
   if (pkg.len == 0) { return "$what `$n` is declared in the entry file" }
   "$what `$n` is declared in package `${pkg.share()}`"
 }
-partial fun checkOrphans(t: &Tables, arena: &SyntaxArena, all: &Buf<Renamed>): Result<Bool,String> {
+partial fun checkOrphans(t: &Tables, before: &SyntaxArena, arena: &SyntaxArena, all: &Buf<Renamed>): Result<Bool,String> {
   for (i in 0u64 until all.len) {
     val d = arena.decls[all[i].id].share()
-    val src = arena.decls[all[i].source].share()
+    val src = before.decls[all[i].source].share()
     if (d is Decl.Impl && src is Decl.Impl) {
       val seg = t.files[all[i].file].seg.share()
       val here = seg.pkg.share()
@@ -1141,7 +1232,7 @@ partial fun checkOrphans(t: &Tables, arena: &SyntaxArena, all: &Buf<Renamed>): R
       val owner = (tr != null && tr == here) || (hd != null && hd == here)
       val lang = (tr == null || tr == "std") && (hd == null || hd == "std")
       if (!owner && !(lang && (here == "std" || here == t.files[0].seg.pkg))) {
-        val name = headName(arena.types[src.d.head]) ?: "its type"
+        val name = headName(before.types[src.d.head]) ?: "its type"
         val loc = if (here.len == 0) "file ${seg.path}" else "package `$here`"
         val a = whose("trait",src.d.trait,tr.share())
         val b = whose("type",name,hd.share())
@@ -1152,14 +1243,26 @@ partial fun checkOrphans(t: &Tables, arena: &SyntaxArena, all: &Buf<Renamed>): R
   }
   Ok(true)
 }
-data Work(val kept: Buf<Bool>, val queue: Buf<U64>, val names: NameIndex, val packages: NameIndex)
+// names: what is kept by name. keys: every name declarations are found by, with the declarations
+// of the name, the functions `name$m` and the functions `r$m` with `$m` the name, r no declaration.
+data Work(val kept: Buf<Bool>, val queue: Buf<U64>, val names: NameIndex, val packages: NameIndex,
+  val keys: NameIndex, val byName: Buf<Buf<U64>>, val byRecv: Buf<Buf<U64>>, val byMeth: Buf<Buf<U64>>, val done: Buf<Bool>)
+partial fun Work.key(&mut this, n: &String): U64 {
+  val i = this.keys.findKey(n)
+  if (i != 0) { return i-1 }
+  this.keys.insert(n,0)
+  this.byName.push(Buf<U64>())
+  this.byRecv.push(Buf<U64>())
+  this.byMeth.push(Buf<U64>())
+  this.done.push(false)
+  this.done.len-1
+}
 partial fun Work.enqueue(&mut this, i: U64, pkg: &String) {
   this.kept[i] = true
   this.queue.push(i)
-  this.packages.insert(pkg,i)
+  if (!this.packages.has(pkg)) { this.packages.insert(pkg,i) }
 }
-partial fun Work.follow(&mut this, index: &Map<String,Buf<U64>>, key: &String, all: &Buf<Renamed>, a: &SyntaxArena, t: &Tables) {
-  val xs = index.get(key) ?: return
+partial fun Work.follow(&mut this, xs: &Buf<U64>, all: &Buf<Renamed>, a: &SyntaxArena, t: &Tables) {
   var j = xs.len
   while (j > 0) {
     j -= 1
@@ -1168,24 +1271,23 @@ partial fun Work.follow(&mut this, index: &Map<String,Buf<U64>>, key: &String, a
   }
 }
 partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: &Options): Buf<Bool> {
-  var globals = Set<String>()
-  for (j in 0u64 until t.decls.len) { globals.add(t.decls[j].gname.share()) }
-  var byName = Map<String,Buf<U64>>()
-  var byRecv = Map<String,Buf<U64>>()
-  var byMeth = Map<String,Buf<U64>>()
+  var globals = nameIndex(t.decls.len)
+  for (j in 0u64 until t.decls.len) { if (!globals.has(t.decls[j].gname)) { globals.insert(t.decls[j].gname,j) } }
   var impls = Buf<U64>()
   var laws = Buf<U64>()
-  var w = Work(Buf<Bool>.zeros(all.len),Buf<U64>(),nameIndex(all.len),nameIndex(all.len))
+  var w = Work(Buf<Bool>.zeros(all.len),Buf<U64>(),nameIndex(all.len),nameIndex(16),
+    nameIndex(all.len),Buf<Buf<U64>>(),Buf<Buf<U64>>(),Buf<Buf<U64>>(),Buf<Bool>())
   val root = t.files[0].seg.pkg.share()
   for (i in 0u64 until all.len) {
     val d = a.decls[all[i].id].share()
-    if (keyDecl(d)) { indexName(byName,d.name(),i) }
-    if (d is Decl.Func) {
+    if (keyDecl(d)) { val k = w.key(d.name()); w.byName[k].push(i) }
+    if (d is Decl.Func && d.d.name.contains("\$")) {
       val parts = d.d.name.split("\$")
       if (parts.size() == 2 && parts.at(0).len > 0) {
         val r = parts.at(0)
-        indexName(byRecv,r,i)
-        if (!globals.contains(r)) { indexName(byMeth,"\$${parts.at(1)}",i) }
+        val k = w.key(r)
+        w.byRecv[k].push(i)
+        if (!globals.has(r)) { val m = w.key("\$${parts.at(1)}"); w.byMeth[m].push(i) }
       }
     }
     if (d is Decl.Impl) { impls.push(i) }
@@ -1200,14 +1302,24 @@ partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: &Op
       val i = w.queue[cursor]
       cursor += 1
       val d = a.decls[all[i].id].share()
-      if (keyDecl(d)) { w.names.insert(d.name(),i) }
+      if (keyDecl(d)) { val n = d.name(); if (!w.names.has(n)) { w.names.insert(n,i) } }
       for (j in 0u64 until all[i].refs.len) {
-        val r = all[i].refs[j].share()
-        w.follow(byName,r,all,a,t)
-        w.follow(byRecv,r,all,a,t)
-        w.follow(byMeth,r,all,a,t)
+        val k = w.keys.findKey(all[i].refs[j])
+        // once is enough: all it leads to is kept from then on
+        if (k != 0 && !w.done[k-1]) {
+          w.done[k-1] = true
+          val named = w.byName[k-1].share()
+          val recv = w.byRecv[k-1].share()
+          val meth = w.byMeth[k-1].share()
+          w.follow(named,all,a,t)
+          w.follow(recv,all,a,t)
+          w.follow(meth,all,a,t)
+        }
       }
-      if (keyDecl(d)) { w.follow(byRecv,d.name(),all,a,t) }
+      if (keyDecl(d)) {
+        val k = w.keys.findKey(d.name())
+        if (k != 0) { val recv = w.byRecv[k-1].share(); w.follow(recv,all,a,t) }
+      }
     }
     more = false
     for (k in 0u64 until impls.len) {
@@ -1216,7 +1328,7 @@ partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: &Op
       if (!w.kept[j] && d is Decl.Impl) {
         val pkg = t.files[all[j].file].seg.pkg.share()
         val h = headName(a.types[d.d.head])
-        val want = if (h != null && globals.contains(h)) w.names.has(h) else w.packages.has(pkg)
+        val want = if (h != null && globals.has(h)) w.names.has(h) else w.packages.has(pkg)
         if (want) { w.enqueue(j,pkg); more = true }
       }
     }
@@ -1237,6 +1349,26 @@ partial fun resolve(src: &String, options: Options): Result<Resolved,String> {
   val input = segments(src)
   resolveParsed(src,input,options,parseFilesToks(input.segs)?)
 }
+// is a declaration of the file renamed at all?
+partial fun takesDecl(opts: &Options, own: Bool, d: &Decl): Bool {
+  if (d is Decl.Law) { return if (own) !opts.wholePackage else opts.depLaws && !d.d.test }
+  own || keyDecl(d) || d is Decl.Impl
+}
+// The declaration `id` of file i, renamed.
+partial fun RState.renamed(&mut this, opts: &Options, i: U64, id: U64): Result<Renamed,String> {
+  this.refs = Buf<String>()
+  this.hiddenErrs = Buf<LocatedPair>()
+  this.aliasSrc = Buf<LocatedPair>()
+  val d = this.src.decls[id].share()
+  val x = this.renameDecl(Env(i,Buf<String>(),false),opts,d,false)?
+  val idx = this.arena.addDecl(x)
+  var refs = Buf<String>()
+  var seen = Set<String>()
+  for (k in 0u64 until this.refs.len) {
+    if (seen.add(this.refs[k].share())) { refs.push(this.refs[k].share()) }
+  }
+  Ok(Renamed(id,idx,i,refs,this.hiddenErrs.share(),this.aliasSrc.share()))
+}
 // `files`: the segments of `input`, parsed
 partial fun resolveParsed(src: &String, input: &Segments, options: Options, files: ParsedFiles): Result<Resolved,String> {
   val opts = Options(options.wholePackage || input.mode == "package",options.depLaws,options.roots.share())
@@ -1245,47 +1377,31 @@ partial fun resolveParsed(src: &String, input: &Segments, options: Options, file
   val root = parsed.files[0].seg.pkg.share()
   checkIsolation(parsed.files,parsed.arena,root)?
   val t = tables(opts,parsed.files,parsed.arena)?
-  var st = RState(Buf<String>(),Buf<LocatedPair>(),Buf<LocatedPair>(),parsed.arena.share())
+  var st = rstate(t,parsed.arena.share())
   parsed.arena = syntaxArena()
   var all = Buf<Renamed>()
   for (i in 0u64 until t.files.len) {
     val f = t.files[i].share()
     val own = isRoot(opts,root,f)
-    val e = Env(t.share(),i,Buf<String>(),false)
+    st.stop = f.seg.start+lineCount(f.seg.text)
     for (j in 0u64 until f.decls.len) {
-      val id = f.decls[j]
-      val d = st.arena.decls[id].share()
-      var take = own || keyDecl(d) || d is Decl.Impl
-      if (d is Decl.Law) { take = if (own) !opts.wholePackage else opts.depLaws && !d.d.test }
-      if (take) {
-        st.refs = Buf<String>()
-        st.hiddenErrs = Buf<LocatedPair>()
-        st.aliasSrc = Buf<LocatedPair>()
-        val renamed = st.renameDecl(e,opts,d,false)?
-        val idx = st.arena.addDecl(renamed)
-        var refs = Buf<String>()
-        var seen = Set<String>()
-        for (k in 0u64 until st.refs.len) {
-          if (seen.add(st.refs[k].share())) { refs.push(st.refs[k].share()) }
-        }
-        all.push(Renamed(id,idx,i,refs,st.hiddenErrs.share(),st.aliasSrc.share()))
-      }
+      if (takesDecl(opts,own,st.src.decls[f.decls[j]])) { all.push(st.renamed(opts,i,f.decls[j])?) }
     }
   }
-  checkOrphans(t,st.arena,all)?
+  checkOrphans(t,st.src,st.arena,all)?
   val kept = reachable(t,st.arena,all,opts)
-  var prog = newProgram(Buf<U64>())
+  val prog = keptProgram(all,kept)
   var owner = Buf<StringPair>()
   var transparent = Buf<String>()
   var laws = Buf<StringPair>()
-  val lines = src.split("\n")
+  var lines = stringList()
   for (i in 0u64 until all.len) {
     if (kept[i]) {
       val item = all[i].share()
       val d = st.arena.decls[item.id].share()
-      prog.decls.push(item.id)
       if (keyDecl(d)) { owner.push(StringPair(d.name(),t.files[item.file].seg.pkg.share())) }
       if (d is Decl.Law) {
+        if (lines.size() == 0) { lines = src.split("\n") }
         val l = d.d.share()
         val stop = if (l.proof.share() != null) l.proofPos.line else l.pos.line+1
         var body = Buf<String>()
@@ -1293,14 +1409,23 @@ partial fun resolveParsed(src: &String, input: &Segments, options: Options, file
         val txt = trimAscii(trimAscii(strJoin(body," ")).split(" proof by").at(0))
         laws.push(StringPair(l.name.share(),txt))
       }
-      for (k in 0u64 until item.hidden.len) { prog.hiddenErrs.push(item.hidden[k].share()) }
-      for (k in 0u64 until item.aliases.len) { prog.aliasSrc.push(item.aliases[k].share()) }
     }
   }
   for (i in 0u64 until t.decls.len) {
     if (t.decls[i].transparent) { transparent.push(t.decls[i].gname.share()) }
   }
   Ok(Resolved(prog,owner,transparent,input.segs.share(),root,laws,parsed.toks.share(),t.crossReexports()?,t.publicKeys()?,st.arena.share()))
+}
+partial fun keptProgram(all: &Buf<Renamed>, kept: &Buf<Bool>): Program {
+  var prog = newProgram(Buf<U64>())
+  for (i in 0u64 until all.len) {
+    if (kept[i]) {
+      prog.decls.push(all[i].id)
+      for (k in 0u64 until all[i].hidden.len) { prog.hiddenErrs.push(all[i].hidden[k].share()) }
+      for (k in 0u64 until all[i].aliases.len) { prog.aliasSrc.push(all[i].aliases[k].share()) }
+    }
+  }
+  prog
 }
 
 // Each bucket links to the next entry with the same hash. The index vectors
@@ -1309,8 +1434,9 @@ data NameIndex(val heads: Buf<U64>, val next: Buf<U64>, val keys: Buf<String>, v
 partial fun nameIndex(size: U64): NameIndex =
   NameIndex(Buf<U64>.zeros(size*2+1),Buf<U64>(),Buf<String>(),Buf<Buf<U64>>())
 partial fun nameHash(n: &String): U64 {
+  val b = n.utf8
   var h = 0u64
-  for (c in n.codepoints()) { h = h *% 16777619u64 +% c.toU64() }
+  for (i in 0u64 until b.len) { h = h *% 16777619u64 +% b[i].toU64() }
   h
 }
 partial fun NameIndex.findKey(&this, n: &String): U64 {

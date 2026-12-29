@@ -381,6 +381,10 @@ EOF
           else echo "ok (a wrong cached certificate rejected, the solver ran again)"; fi
         fi
         ;;
+      contract_cutoff)
+        echo "== a proof is keyed on the contract of what it does not open, and rechecked (tests/kernel/contract_cutoff.py)"
+        CLEVER="$CLEVER" python3 tests/kernel/contract_cutoff.py
+        ;;
       array_rules)
         echo "== array theory: hand-built read-over-write and ext proofs (tests/kernel/array_rules.lean)"
         if rout=$(lake env lean tests/kernel/array_rules.lean 2>&1) && [[ -z "$rout" ]]; then echo "ok"
@@ -423,8 +427,8 @@ EOF
 export -f run_section
 
 # Order longest sections first for parallel dispatch, then print results in canonical order.
-SECTIONS_ORDER=(audit rules let_rules kernel_laws via_lean bv_share let_dag aggregates bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
-SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules let_rules data_rules bv_share let_dag aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_ORDER=(audit rules let_rules kernel_laws via_lean bv_share let_dag aggregates bv_too_large false_laws lemmas data_rules data imperative invariant facts std_bounds std_search cond_assign certs ucache contract_cutoff array_rules arrays arith framing showcase axiom_sweep)
+SECTIONS_DISPATCH=(invariant imperative data std_bounds facts via_lean audit rules let_rules data_rules bv_share let_dag aggregates std_search lemmas kernel_laws bv_too_large false_laws cond_assign certs ucache contract_cutoff array_rules arrays arith framing showcase axiom_sweep)
 
 SLOW_REC="lib/crypto/src/zk/bls12381.clvr lib/crypto/src/ec/ecdsa.clvr lib/crypto/src/ec/ed448.clvr lib/crypto/src/field/montfield.clvr
   lib/crypto/src/ec/x448.clvr examples/poseidon2_lazy.clvr tests/cases/adt_rec_list.clvr tests/cases/adt_rec_tree.clvr

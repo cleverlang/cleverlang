@@ -1,14 +1,8 @@
 package cleverc
 
-// Does a pass leave a function as it is? The passes that rename types or callees rebuild the lists
-// of every node they visit, and most functions have nothing for them. These walks only read, in
-// place, and what is known of a type is noted once. An answer of "no" may be wrong, "yes" may not.
-const KP_NEW: U8 = 0u8
-const KP_KEPT: U8 = 1u8
-const KP_CHANGES: U8 = 2u8
-data MpKeep(val mode: String, val memo: Buf<U8>)
-partial fun mpKeep(mode: String): MpKeep = MpKeep(mode, Buf<U8>())
-
+// Does a pass replace a type? The passes that rename types or callees rebuild the lists of every
+// node they visit, and most functions have nothing for them: see MQ_CHANGES in scan.clvr.
+//
 // Mode "erase": String, Map or Set. "inst": an instance of a generic record. "caps": a record that
 // mcTy renames.
 partial fun mpTyAlters(ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, mode: &String, t: &MpTy): Bool {
@@ -20,78 +14,5 @@ partial fun mpTyAlters(ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, mode: &S
   for (i in 0u64 until t.args.len) {
     if (t.args[i] != 0 && mpTyAlters(ir, ds, caps, mode, ir.tys[t.args[i] - 1])) { return true }
   }
-  false
-}
-partial fun MpKeep.ty(&mut this, ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, id: U64): Bool {
-  if (id == 0) { return true }
-  while (this.memo.len < ir.tys.len) { this.memo.push(KP_NEW) }
-  if (this.memo[id - 1] == KP_NEW) {
-    this.memo[id - 1] =
-      if (mpTyAlters(ir, ds, caps, this.mode, ir.tys[id - 1])) KP_CHANGES else KP_KEPT
-  }
-  this.memo[id - 1] == KP_KEPT
-}
-// a record type and the name in a field access or a constructor agree
-partial fun mpNamesTy(t: &MpTy, n: &String): Bool = t.kind != "record" || t.name == n
-partial fun MpKeep.form(&mut this, ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, calls: &MpNameMap, f: &MpForm, x: &MpNode): Bool {
-  when (f) {
-    is MpForm.Call -> { return calls.slots.len == 0 || calls.find(f.callee) == 0 }
-    is MpForm.Field -> { return this.record(ir, caps, f.record, ir.nodes[x.kids[0] - 1].ty) }
-    is MpForm.PField -> { return this.record(ir, caps, f.record, ir.nodes[x.kids[0] - 1].ty) }
-    is MpForm.Record -> { return this.record(ir, caps, f.name, x.ty) }
-    is MpForm.LetTuple -> {
-      for (i in 0u64 until f.names.len) { if (!this.ty(ir, ds, caps, f.names[i].ty)) { return false } }
-    }
-    is MpForm.SliceOp -> {
-      if (f.op.ty != 0) { return this.ty(ir, ds, caps, f.op.ty) }
-    }
-    else -> {}
-  }
-  true
-}
-partial fun MpKeep.record(&this, ir: &MpIR, caps: &Buf<MpPair>, n: &String, ty: U64): Bool {
-  if (ty != 0 && ir.tys[ty - 1].kind == "record" && ir.tys[ty - 1].name == n) { return true }
-  if (this.mode == "caps") { return mcInstName(caps, n) == n }
-  ty != 0 && mpNamesTy(ir.tys[ty - 1], n)
-}
-partial fun MpKeep.expr(&mut this, ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, calls: &MpNameMap, id: U64): Bool {
-  if (id == 0) { return true }
-  val j = id - 1
-  if (!this.ty(ir, ds, caps, ir.nodes[j].ty) || !this.form(ir, ds, caps, calls, ir.nodes[j].form, ir.nodes[j])) { return false }
-  for (i in 0u64 until ir.nodes[j].kids.len) {
-    if (!this.expr(ir, ds, caps, calls, ir.nodes[j].kids[i])) { return false }
-  }
-  true
-}
-partial fun MpKeep.func(&mut this, ir: &MpIR, ds: &Buf<MpData>, caps: &Buf<MpPair>, calls: &MpNameMap, f: &MpFunc): Bool {
-  if (!this.ty(ir, ds, caps, f.ret) || !this.expr(ir, ds, caps, calls, f.body)) { return false }
-  for (i in 0u64 until f.params.len) { if (!this.ty(ir, ds, caps, f.params[i].ty)) { return false } }
-  for (i in 0u64 until f.pres.len) { if (!this.expr(ir, ds, caps, calls, f.pres[i].clause)) { return false } }
-  for (i in 0u64 until f.posts.len) { if (!this.expr(ir, ds, caps, calls, f.posts[i].claim)) { return false } }
-  for (i in 0u64 until f.loopInvs.len) { if (!this.expr(ir, ds, caps, calls, f.loopInvs[i].claim)) { return false } }
-  for (i in 0u64 until f.decreasesList.len) { if (!this.expr(ir, ds, caps, calls, f.decreasesList[i])) { return false } }
-  true
-}
-// mpMapFunc in the modes "erase" and "inst"
-partial fun mpMapKept(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, k: &mut MpKeep, f: &MpFunc): MpFunc {
-  if (k.mode != "" && k.func(ir, ds, Buf<MpPair>(), m.ix, f)) { return f.share() }
-  mpMapFunc(ir, ds, m, f, false)
-}
-// a call of a name in ix below this node
-partial fun mpCallsIn(ir: &MpIR, ix: &MpNameMap, id: U64): Bool {
-  if (id == 0) { return false }
-  if (mpCallIn(ir.nodes[id - 1].form, ix)) { return true }
-  for (i in 0u64 until ir.nodes[id - 1].kids.len) { if (mpCallsIn(ir, ix, ir.nodes[id - 1].kids[i])) { return true } }
-  false
-}
-partial fun mpCallIn(f: &MpForm, ix: &MpNameMap): Bool {
-  if (f is MpForm.Call) { return ix.find(f.callee) != 0 }
-  false
-}
-partial fun mpFuncCallsIn(ir: &MpIR, ix: &MpNameMap, f: &MpFunc): Bool {
-  if (mpCallsIn(ir, ix, f.body)) { return true }
-  for (i in 0u64 until f.pres.len) { if (mpCallsIn(ir, ix, f.pres[i].clause)) { return true } }
-  for (i in 0u64 until f.posts.len) { if (mpCallsIn(ir, ix, f.posts[i].claim)) { return true } }
-  for (i in 0u64 until f.loopInvs.len) { if (mpCallsIn(ir, ix, f.loopInvs[i].claim)) { return true } }
   false
 }

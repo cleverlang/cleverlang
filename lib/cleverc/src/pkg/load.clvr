@@ -75,6 +75,15 @@ partial fun realPath(fs: &mut Fs, path: &String): String {
   }
   dir
 }
+// realPath(fs,path), when `dir` is that of the directory of `path`
+partial fun realPathIn(fs: &mut Fs, dir: &String, path: &String): String {
+  if (!path.startsWith("/") && !dir.startsWith("/")) {
+    val p = joinPath(dir,fileName(path))
+    val st = fs.stat(p.utf8)
+    if (st != null && st.kind != fsKindLink) { return p }
+  }
+  realPath(fs,path)
+}
 partial fun exists(fs: &mut Fs, path: &String): Bool = fs.stat(path.utf8) != null
 partial fun readBinary(fs: &mut Fs, path: &String): Result<Bytes,String> {
   val n = fs.size(path.utf8)
@@ -127,7 +136,10 @@ partial fun srcTreeGo(fs: &mut Fs, dir: &String, rel: &String, mod: &String, bad
     val n = ns[i].share()
     val r = "$rel/$n"
     val p = joinPath(dir,r)
-    if (fs.isDir(p.utf8) != 0) {
+    val st = fs.stat(p.utf8)
+    // a link is followed only to tell a directory from a file
+    val folder = st != null && (st.kind == fsKindDir || (st.kind == fsKindLink && fs.isDir(p.utf8) != 0))
+    if (folder) {
       if (!n.startsWith(".") && realDirBelow(fs,dir,r) && !exists(fs,joinPath(p,manifestFile()))) {
         val m = if (mod == "") n.share() else "$mod/$n"
         var b = bad.share()
@@ -135,7 +147,6 @@ partial fun srcTreeGo(fs: &mut Fs, dir: &String, rel: &String, mod: &String, bad
         srcTreeGo(fs,dir,r,m,b,out)?
       }
     } else if (isSourceFile(n)) {
-      val st = fs.stat(p.utf8)
       if (st != null && st.kind == fsKindLink) {
         return Err("$p: a source file below src/ is a symbolic link; copy the file into the package")
       }
@@ -249,13 +260,12 @@ partial fun storeRoot(cache: String?, home: String?): String {
 partial fun storeDir(store: &String, hash: &String): String =
   joinPath(store,"sha256-${hash.slice(natMin(7,hash.len),hash.len)!!}")
 partial fun headerPrefix(text: &String): String {
-  val lines = text.split("\n")
-  var out = Buf<String>()
   var brace = false
   var block = false
-  for (i in 0u64 until lines.size()) {
-    val l = lines.at(i)
-    val t = trimAscii(l)
+  var from = 0u64
+  while (from <= text.len) {
+    val end = text.findFrom("\n",from) ?: text.len
+    val t = trimAscii(text.slice(from,end)!!)
     if (block) { if (t.contains("*/")) { block = false } }
     else if (t == "" || t.startsWith("//")) {}
     else if (t.startsWith("/*")) { block = !t.contains("*/") }
@@ -264,9 +274,9 @@ partial fun headerPrefix(text: &String): String {
         t.startsWith("import\t") || t.startsWith("public import ") || t.startsWith("public import\t")) {
       brace = t.contains("{") && !t.contains("}")
     } else { break }
-    out.push(l)
+    from = end+1
   }
-  strJoin(out,"\n")
+  if (from == 0) "" else text.slice(0,from-1)!!
 }
 partial fun headerResult(text: &String): Result<Header,String> {
   val ts = tokenize(text)
@@ -287,10 +297,20 @@ partial fun Header.importsStd(&this): Bool {
   }
   false
 }
+// headerOf(text).importsStd(), mostly without lexing the whole file
+partial fun textImportsStd(text: &String): Bool {
+  if (!text.contains("std")) { return false }
+  val ts = tokenize(headerPrefix(text))
+  if (ts is Ok) {
+    val h = splitHeader(ts.value)
+    if (h is Ok && h.value.header.importsStd()) { return true }
+  }
+  headerOf(text).importsStd()
+}
 partial fun importsStd(fs: &mut Fs, dir: &String): Result<Bool,String> {
   val srcs = sourcesOf(fs,dir)?
   for (i in 0u64 until srcs.len) {
-    if (headerOf(readText(fs,srcs[i].first)?).importsStd()) { return Ok(true) }
+    if (textImportsStd(readText(fs,srcs[i].first)?)) { return Ok(true) }
   }
   Ok(false)
 }
@@ -459,19 +479,8 @@ partial fun textualImport(line: &String): String? {
   if (xs.size() == 2 && xs.at(0) != "") { return xs.at(0) }
   null
 }
-partial fun hasBytes(b: &Bytes, pat: &Bytes): Bool {
-  if (pat.len == 0 || b.len < pat.len) { return pat.len == 0 }
-  for (i in 0u64 until b.len-pat.len+1) {
-    if (b[i] == pat[0]) {
-      var j = 1u64
-      while (j < pat.len && b[i+j] == pat[j]) { j += 1 }
-      if (j == pat.len) { return true }
-    }
-  }
-  false
-}
 partial fun refuseTextual(fs: &mut Fs, file: &String, text: &String): Result<Bool,String> {
-  if (!hasBytes(text.utf8,b"import \"")) { return Ok(true) }
+  if (!text.contains("import \"")) { return Ok(true) }
   val lines = text.split("\n")
   for (i in 0u64 until lines.size()) {
     val rel = textualImport(lines.at(i))
@@ -499,11 +508,15 @@ partial fun combine(fs: &mut Fs, entry: &String, rootPkg: &String, rootDeps: &Bu
   refuseTextual(fs,path,first)?
   var out = stringBuilder()
   out.add(first)
+  // files come one directory after the other
+  var dir = ""
+  var realDir = ""
   for (i in 0u64 until pkgs.len) {
     val p = pkgs[i].share()
     for (j in 0u64 until p.files.len) {
       val f = p.files[j].share()
-      val real = realPath(fs,f)
+      if (dir == "" || parentDir(f) != dir) { dir = parentDir(f); realDir = realPath(fs,dir) }
+      val real = realPathIn(fs,realDir,f)
       if (real != path) {
         val text = readText(fs,real)?
         refuseTextual(fs,f,text)?

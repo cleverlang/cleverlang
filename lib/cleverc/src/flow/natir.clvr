@@ -192,7 +192,7 @@ partial fun natHost(n: &Bytes): String {
 // the host calls that rt/flow_fs.clvr defines (in-process native links only)
 partial fun natFile(n: &Bytes): String {
   if (lprefix(n,b"clever_fs_")) {
-    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat mkdir remove rename open_dir close_dir entry read_link "
+    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat set_mode scan_open scan_close scan_read_full mkdir remove rename open_dir close_dir entry read_link "
     val name = lpart(n,10,n.len)
     return if (lcontains(known,ll3(b" ",name,b" "))) "__rt_fs_${String(name)}" else ""
   }
@@ -869,7 +869,7 @@ partial fun natNeed(m: &FModule,f: &FFunc): NatNeed {
 // Legalization splits 128-bit values into two words and also keeps values of less than 32 bits in
 // 32-bit locals, with zeros above their width. Only the functions with 128-bit values go through
 // it, so where such a function meets another one, narrow values have their own type again.
-data NatEdge(val next: U64,val locals: Buf<FLocal>,val names: FlowIndex,val funcs: Buf<FFunc>,val imports: Buf<FImport>)
+data NatEdge(val next: U64,val locals: Buf<FLocal>)
 fun natNarrow(t: FTy): Bool = t.lanes == 0 && t.w != 0 && t.w < 32
 fun natSplit(t: FTy): Bool = t.lanes == 0 && t.w == 128
 partial fun NatEdge.fresh(&mut this,t: FTy): U64 {
@@ -910,32 +910,29 @@ partial fun NatEdge.widen(&mut this,ts: &Buf<FTy>,ds: &Buf<U64>,code: &mut Buf<F
   }
   out
 }
-partial fun NatEdge.import(&this,n: &Bytes): U64 {
-  for (k in 0u64 until this.imports.len) { if (feq(this.imports[k].name,n)) { return k+1 } }
-  0
-}
-partial fun NatEdge.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,results: &Buf<FTy>): U64 {
+// m, names: the signatures of the functions and imports it calls; 128-bit values in them may be split
+// already. Nothing of m is shared: a task may borrow it.
+partial fun NatEdge.body(&mut this,m: &FModule,names: &FlowIndex,bs: &mut Buf<Buf<FI>>,id: U64,results: &Buf<FTy>): U64 {
   val xs = bs[id].share()
   var out = Buf<FI>.withCapacity(xs.len)
   for (j in 0u64 until xs.len) {
     val i = xs[j].share()
     var after = Buf<FI>()
     if (i is FI.Direct) {
-      val z = this.names.find(i.name)
+      val z = names.find(i.name)
       if (z == 0) { out.push(i.share()) }   // the division helper: words only
       else {
-        val f = this.funcs[z-1].share()
-        val args = this.narrow(mfParams(f),i.args,out)
-        val ds = this.widen(f.results,i.ds,after)
+        val args = this.narrow(mfParams(m.funcs[z-1]),i.args,out)
+        val ds = this.widen(m.funcs[z-1].results,i.ds,after)
         out.push(FI.Direct(ds,i.name.share(),args))
       }
     } else if (i is FI.Extern) {
-      val z = this.import(i.name)
-      if (z == 0) { out.push(i.share()) }
+      var z = 0u64
+      while (z < m.imports.len && !feq(m.imports[z].name,i.name)) { z += 1 }
+      if (z == m.imports.len) { out.push(i.share()) }
       else {
-        val f = this.imports[z-1].share()
-        val args = this.narrow(f.params,i.args,out)
-        val ds = this.widen(f.results,i.ds,after)
+        val args = this.narrow(m.imports[z].params,i.args,out)
+        val ds = this.widen(m.imports[z].results,i.ds,after)
         out.push(FI.Extern(ds,i.name.share(),args))
       }
     } else if (i is FI.Ret) {
@@ -943,12 +940,32 @@ partial fun NatEdge.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,results: &Buf<F
       out.push(FI.Ret(args))
     } else if (mfIsCompound(i)) {
       var ids = mfChildren(i)
-      for (k in 0u64 until ids.len) { ids[k] = this.body(bs,ids[k],results) }
+      for (k in 0u64 until ids.len) { ids[k] = this.body(m,names,bs,ids[k],results) }
       out.push(mfRebuild(i,ids))
     } else { out.push(i.share()) }
     out.append(after)
   }
   mfBody(bs,out)
+}
+// ts with its 128-bit values split
+partial fun natFlat(ts: &Buf<FTy>): Buf<FTy> {
+  var out = Buf<FTy>()
+  for (k in 0u64 until ts.len) {
+    if (natSplit(ts[k])) { out.push(mfBv(64)); out.push(mfBv(64)) } else { out.push(ts[k]) }
+  }
+  out
+}
+// f, just legalized, with the parameters and results of its callers: types ps and rs.
+partial fun natMeet(m: &FModule,names: &FlowIndex,bs: &mut Buf<Buf<FI>>,f: &mut FFunc,ps: &Buf<FTy>,rs: &Buf<FTy>) {
+  var e = NatEdge(mfNext(f),f.locals.share())
+  var code = Buf<FI>()
+  val params = e.widen(ps,f.params,code)
+  val b = e.body(m,names,bs,f.body,rs)
+  code.append(bs[b])
+  f.params = params
+  f.results = natFlat(rs)
+  f.locals = e.locals.share()
+  f.body = mfBody(bs,code)
 }
 // split the 128-bit values of the functions ids
 partial fun natLegalize(m: &mut FModule,ids: &Buf<U64>): Bytes {
@@ -982,24 +999,13 @@ partial fun natLegalize(m: &mut FModule,ids: &Buf<U64>): Bytes {
   val count = u.funcs.len
   val err = mfLegalizeCuda(u)
   if (err.len != 0) { return err }
-  val before = m.funcs.share()
+  var before = m.share()
+  before.bodies = Buf<Buf<FI>>()
   for (k in 0u64 until ids.len) {
-    val old = before[ids[k]].share()
+    val old = before.funcs[ids[k]].share()
     var f = u.funcs[k].share()
-    var e = NatEdge(mfNext(f),f.locals.share(),names.share(),before.share(),m.imports.share())
-    var code = Buf<FI>()
-    val ps = e.widen(mfParams(old),f.params,code)
-    val b = e.body(u.bodies,f.body,old.results)
-    code.append(u.bodies[b])
-    f.params = ps
-    f.results = Buf<FTy>()
-    for (q in 0u64 until old.results.len) {
-      if (natSplit(old.results[q])) { f.results.push(mfBv(64)); f.results.push(mfBv(64)) }
-      else { f.results.push(old.results[q]) }
-    }
-    f.locals = e.locals.share()
-    val whole = mfBody(u.bodies,code)
-    f.body = mfCopyBody(u.bodies,whole,m.bodies)
+    natMeet(before,names,u.bodies,f,mfParams(old),old.results)
+    f.body = mfCopyBody(u.bodies,f.body,m.bodies)
     m.funcs[ids[k]] = f
   }
   if (u.funcs.len > count) {
