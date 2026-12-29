@@ -1,7 +1,7 @@
 package cleverc
 
 import self.pkg.createDirAll
-import nat.{M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
+import nat.{DevMap,M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
 import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoOpen,memoBuild,memoStore,linkRuntime,synthStart,buildModuleJobs}
 import nat.{ncDeclareImports,ncMerge,ncVerifyImage}
 import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
@@ -107,6 +107,29 @@ partial fun natPublish(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,perm
     val removed = fs.remove(tmp.utf8)
     val taken = fs.takeError()
     return Err("cannot write $out")
+  }
+  Ok(true)
+}
+
+// Copy the verified previous image to an exclusive, non-executable inode.
+// Only differing pages and the rebuilt signature are written over this copy.
+partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,dev: &DevMap): Result<Bool,String> {
+  if (dev.signature == 0 || dev.dirty.len > 64) { return natPublish(fs,c,out,image,493) }
+  val tmp = "$out.tmp${c.now()}"
+  val h = fs.create(tmp.utf8,384)
+  if (h == 0) { return Err("cannot create $out") }
+  var ok = fs.write(h,dev.prev) == image.len
+  for (j in 0u64 until dev.dirty.len) {
+    val off = dev.dirty[j]
+    val n = mfMin64(4096,dev.signature-off)
+    if (fs.writeAt(h,off,image.sub(off,n)) != n) { ok = false; break }
+  }
+  val len = image.len-dev.signature
+  if (ok && fs.writeAt(h,dev.signature,image.sub(dev.signature,len)) != len) { ok = false }
+  if (fs.close(h) != 0 || !ok || fs.setMode(tmp.utf8,493) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
+    val removed = fs.remove(tmp.utf8)
+    val taken = fs.takeError()
+    return Err("cannot patch $out")
   }
   Ok(true)
 }

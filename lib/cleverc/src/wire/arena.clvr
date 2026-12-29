@@ -5,8 +5,13 @@ import self.core_passes.*
 
 // MpIR reserves 0 for absence. The type table can grow during rewrites,
 // so its reverse map must intern structural duplicates before lowering.
-data WirePass(val ir: MpIR,val prims: Buf<Prim>,val meta: MsMeta)
-data WireRestore(val a: CoreArena,val ts: Buf<U64>,val prims: Buf<Prim>)
+// origin: by node, the expression, statement or place of the core arena that it comes from. The nodes
+// of arguments, arms and chunks have none of their own and are only looked at with their parent.
+data WirePass(val ir: MpIR,val prims: Buf<Prim>,val meta: MsMeta,val origin: Buf<U64> = Buf<U64>())
+// origin: of WirePass, if `a` has what the arena that was projected had. Passes add nodes and never
+// change one, so these nodes and everything below them are still what they were.
+data WireRestore(val a: CoreArena,val ts: Buf<U64>,val prims: Buf<Prim>,val origin: Buf<U64> = Buf<U64>())
+partial fun WirePass.note(&mut this,node: U64,id: U64) { while (this.origin.len < node) { this.origin.push(id) } }
 
 partial fun passPos(p: Pos): MpPos = MpPos(p.line,p.col)
 partial fun restorePos(p: MpPos): Pos = Pos(p.line,p.col)
@@ -39,7 +44,9 @@ partial fun WirePass.prim(&mut this,p: &Prim): U64 {
   this.prims.len
 }
 partial fun passArena(a: &CoreArena): WirePass {
-  var w = WirePass(MpIR(Buf<MpTy>(),Buf<MpNode>(),Buf<MpValue>()),Buf<Prim>(),MsMeta(Buf<MsLabel>(),Buf<MsPrim>(),1))
+  // room for the nodes, those of arguments and what the passes add: growing copies them all
+  val n = a.exprs.len+a.stmts.len+a.places.len
+  var w = WirePass(MpIR(Buf<MpTy>(),Buf<MpNode>.withCapacity(n+n/3),Buf<MpValue>()),Buf<Prim>(),MsMeta(Buf<MsLabel>(),Buf<MsPrim>(),1),Buf<U64>.withCapacity(n+n/3))
   val mask = w.prim(Prim(b"Clever.Prim.ct (Clever.CtPrim.ctBool)",b"ctBool",b"ctBool",Bytes()))
   for (i in 0u64 until a.types.ts.len) { w.ir.tys.push(passTy(a.types.ts[i])) }
   for (i in 0u64 until a.values.len) { w.ir.values.push(passValue(a.values[i])) }
@@ -54,6 +61,23 @@ partial fun restoreArena(ir: &MpIR,prims: &Buf<Prim>,labels: &Buf<Labels>): Wire
   var r = WireRestore(coreArena(),mpOne(0),prims.share())
   r.a.labels = labels.share()
   for (i in 0u64 until ir.tys.len) {
+    val t = restoreTy(ir.tys[i],r.ts)
+    val id = r.a.types.intern(t); r.ts.push(id)
+  }
+  for (i in 0u64 until ir.values.len) { r.a.values.push(restoreValue(ir.values[i],r.ts)) }
+  r
+}
+// The same on top of the arena w was made from: only what the passes added is made again.
+partial fun restoreOver(ir: &MpIR,w: &WirePass,a: &CoreArena): WireRestore {
+  var r = WireRestore(coreArena(),mpOne(0),w.prims.share(),w.origin.share())
+  r.a.types = a.types.share()
+  r.a.labels = a.labels.share()
+  r.a.exprs = a.exprs.share()
+  r.a.places = a.places.share()
+  r.a.stmts = a.stmts.share()
+  val n = a.types.ts.len
+  for (i in 0u64 until n) { r.ts.push(i) }
+  for (i in n until ir.tys.len) {
     val t = restoreTy(ir.tys[i],r.ts)
     val id = r.a.types.intern(t); r.ts.push(id)
   }

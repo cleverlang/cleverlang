@@ -1,5 +1,5 @@
 import Clever.Build.Region
-import Clever.Pkg.Resolve
+import Clever.Pkg.Align
 import Clever.Hash.Fast
 import Clever.Par
 
@@ -29,31 +29,83 @@ private def keyOf (compiler : String) (s : Pkg.Seg) (i : Nat) : String :=
 /-- Re-exported for callers (`Pkg.Build` Flow snapshot checksums). -/
 abbrev sum64 := Region.sum64
 
-/-- `Pkg.parseFile` of every file of the combined source `src`, from `dir` where it is there,
-else parsed now and kept. `none`: the file does not parse (`Pkg.resolve` says why). A cache
-that cannot be read or written is one that has nothing. The files are read, or parsed, side by
-side; a parsed one is mapped back in from its entry, as a later build does: the objects of a
-region are shared by threads at no cost, those a task made are counted atomically. -/
-def files (dir : FilePath) (compiler src : String) :
-    IO (Array (Option (Pkg.PFile × Array Syntax.Token))) := do
-  let one (s : Pkg.Seg) (i : Nat) : IO (Option (Pkg.PFile × Array Syntax.Token)) := do
-    let key := keyOf compiler s i
-    let name := Hash.Fast.hexStr key
-    let path := dir / (name.take 2).toString / (name ++ ".ast")
-    let kept : IO (Option (Pkg.PFile × Array Syntax.Token)) := do
-      let some e ← Region.read? Entry path | return none
-      return if e.key == key then some (e.file, e.toks) else none
-    if let some r ← kept then return some r
-    let .ok (file, toks) := Pkg.parseFile s i | return none
-    let file := { file with key := name }
-    Region.write path name ({ key, file, toks } : Entry)
-    return (← kept) <|> some (file, toks)
-  let segs := (Pkg.segments src).1.toArray
-  -- a few files a task: most are small
+private def pathOf (dir : FilePath) (name : String) : FilePath :=
+  dir / (name.take 2).toString / (name ++ ".ast")
+
+/-- The files of a build, by index: what `Pkg.parseFile` answered (`none`: it does not parse;
+`Pkg.resolve` says why). -/
+abbrev Files := Array (Option (Pkg.PFile × Array Syntax.Token))
+
+/-- `one` of every file, side by side, a few files a task: most are small. -/
+private def each (segs : Array Pkg.Seg)
+    (one : Pkg.Seg → Nat → IO (Option (Pkg.PFile × Array Syntax.Token))) : IO Files := do
   let tasks ← (Par.chunks ((segs.size + 63) / 64) segs.zipIdx).mapM fun c =>
     IO.asTask (c.mapM fun (s, i) => one s i)
   let mut out := #[]
   for t in tasks do out := out ++ (← IO.ofExcept (← IO.wait t))
   return out
+
+/-- The file `s` from its entry, `key` being its whole key and `name` that key's hash. -/
+private def kept? (dir : FilePath) (key name : String) :
+    IO (Option (Pkg.PFile × Array Syntax.Token)) := do
+  let some e ← Region.read? Entry (pathOf dir name) | return none
+  return if e.key == key then some (e.file, e.toks) else none
+
+/-- `Pkg.parseFile` of file `s`, from `dir` where it is there, else parsed now and kept. -/
+private def one (dir : FilePath) (compiler : String) (s : Pkg.Seg) (i : Nat) :
+    IO (Option (Pkg.PFile × Array Syntax.Token)) := do
+  let key := keyOf compiler s i
+  let name := Hash.Fast.hexStr key
+  if let some r ← kept? dir key name then return some r
+  let .ok (file, toks) := Pkg.parseFile s i | return none
+  let file := { file with key := name }
+  Region.write (pathOf dir name) name ({ key, file, toks } : Entry)
+  return (← kept? dir key name) <|> some (file, toks)
+
+/-- `Pkg.parseFile` of every file of the combined source `src`, from `dir` where it is there,
+else parsed now and kept. A cache
+that cannot be read or written is one that has nothing. The files are read, or parsed, side by
+side; a parsed one is mapped back in from its entry, as a later build does: the objects of a
+region are shared by threads at no cost, those a task made are counted atomically. -/
+def files (dir : FilePath) (compiler src : String) : IO Files :=
+  each (Pkg.segments src).1.toArray (one dir compiler)
+
+/-- The files of `src` in the lines of the last build, whose files `last` says (`Pkg.Align`):
+those with the text they had are those that build read. `none`: it reads the same in its own lines
+(nothing the last build had is elsewhere), or cannot be read in those. -/
+def aligned (dir : FilePath) (compiler src : String) (last : Array Pkg.Place) :
+    IO (Option (Files × Pkg.Moved)) := do
+  let segs := (Pkg.segments src).1.toArray
+  if segs.size != last.size || segs.isEmpty then return none
+  -- each file, its place then and now, and its tokens' places where it is another
+  let edited ← IO.mkRef (#[] : Array (Nat × Array (Pos × Pos)))
+  let failed ← IO.mkRef false
+  let moved ← IO.mkRef false
+  let read (s : Pkg.Seg) (i : Nat) : IO (Option (Pkg.PFile × Array Syntax.Token)) := do
+    let some was := last[i]? | return none
+    let now := s.start
+    let s := { s with start := was.start }
+    if now != was.start then moved.set true
+    let key := keyOf compiler s i
+    let name := Hash.Fast.hexStr key
+    if name == was.key then
+      if let some r ← kept? dir key name then return some r
+    let r : Option (Pkg.PFile × Array Syntax.Token × Array Syntax.Token) ← do
+      let some e ← Region.read? Entry (pathOf dir was.key) | pure none
+      if Hash.Fast.hexStr e.key != was.key then pure none else
+      let .ok toks := Pkg.lexFile s | pure none
+      let some there := Pkg.Align.align e.toks toks | pure none
+      let .ok file := Pkg.parseToks s i there was.lines | pure none
+      pure (some ({ file with key := "moved " ++ name }, there, toks))
+    let some (file, there, toks) := r | failed.set true; return none
+    let places := (there.zip toks).map fun (a, b) => (a.pos, { b.pos with line := b.pos.line - was.start + now })
+    if (there.zip toks).any fun (a, b) => a.pos.col < Pkg.Align.far && a.pos != b.pos then moved.set true
+    edited.modify (·.push (i, places))
+    return some (file, there)
+  let files ← each segs read
+  if (← failed.get) || !(← moved.get) then return none
+  let mut out := (last.zip segs).map fun (p, s) => (p, s.start, (#[] : Array (Pos × Pos)))
+  for (i, ps) in ← edited.get do out := out.modify i fun (p, now, _) => (p, now, ps)
+  return some (files, { files := out })
 
 end Clever.Build.AstCache

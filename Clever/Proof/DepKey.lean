@@ -76,6 +76,14 @@ what they say is true of those functions. Which of them exist depends on the oth
 program, so they can decide whether a *search* succeeds: that is why only `proven` is stored under
 this key. `--incremental` shows such a verdict; no manifest is ever written from one (`Cache`).
 
+*Where only a contract is used.* This key holds the body of every callee, because a verdict under
+it is shown without a check. An edit of a callee's body therefore makes the law be decided again,
+but not searched for again when its proof never looked into the callee: the proof *object* is
+found by a key that has the callee's `interfaceKey` in place of its body, and the kernel checks
+it against the program as it is (`Tactic.RecFile`, "Keys"). A law over words has no such key:
+its claim is translated with every call opened (`Kernel.FromCore`), and its certificate is
+found by the hash of that claim.
+
 ## The whole program (`programKey`)
 
 The canonical form of every declaration and table of the program. Under it are stored: the
@@ -426,6 +434,35 @@ def defForm (loops : List (Pos × String)) : Hash.Def → W Unit
     expr l.claim
     opt l.proof text
     opt l.hostParams (list · ty)
+
+open Hash in
+/-- The **interface** of `f`: what a caller that does not look into it may rest on. Its types,
+modes, requires and ensures clauses (the contract; not the scripts that prove it), and everything
+about it that is not a value: the secrecy labels of parameters and result, the inferred effects,
+the capabilities it uses, `@noabort`, `unsafe`, `@hw` and `@native` (constant time), and, by
+`Repr`, every other attribute of the declaration, present or added later. Left out is what only
+describes the body: itself, its invariants, its measure and recursion group, the labels of its
+locals. -/
+def interfaceKey (p : Program) (f : Func) : String :=
+  let w : W Unit := do
+    tag "K.interface"; text f.name
+    text (repr0 { f with pos := {}, params := [], body := none, requires := [], ensures := []
+                         loopInvs := [], decreases := [], recGroup := [], bindLabels := [] })
+    bool f.body.isSome
+    list (Effects.capsOf p f.name) text
+    list f.params fun q => do
+      param q; labels q.labels; bind q.name; text q.name
+    ty f.ret
+    labels f.retLabels
+    list f.requires fun q => do expr q.clause; bool q.boundary
+    list f.ensures fun e => expr e.claim
+  keyOf ["clever-interface-v1", Sha256.hex ((w.run fun _ => none).run { named := true }).2.out]
+
+/-- What the program declares for all its functions: capabilities and their models, limits, the
+network it may reach. -/
+def programInterface (p : Program) : String :=
+  keyOf ["clever-program-interface-v1", repr0 p.caps, repr0 p.worldCaps, repr0 p.worldModels,
+    repr0 p.heapLimit, repr0 p.stackLimit, repr0 p.codeBudget, repr0 p.netPolicy]
 
 private def scriptsOf : Hash.Def → List String
   | .func f | .generic f =>

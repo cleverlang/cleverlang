@@ -10,7 +10,8 @@ A directory of small files. Two kinds:
 * **verdicts**, `<key>.json`: what was decided for the thing the key names. A verdict is a claim:
   whoever can write the directory can write one;
 * **proofs**: `<hash of the claim>.lrat`, SAT refutations, and `<key>.proof`, proof objects of the
-  data kernel. They are untrusted: Clever's kernel checks one every time it is used, so a wrong
+  data kernel, with `<key>.reads` and `<key>.contract`, which lead to one after an edit it does
+  not depend on (`Tactic.RecFile`). They are untrusted: Clever's kernel checks one every time it is used, so a wrong
   one costs the search it would have saved. `<key>.none` says that an automatic search (for a
   lemma nobody wrote) finds nothing; it is written and read locally only, and believing it can
   only lose a lemma.

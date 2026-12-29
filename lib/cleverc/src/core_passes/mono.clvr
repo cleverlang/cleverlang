@@ -5,23 +5,17 @@ package cleverc
 data MmTodo(val inst: MpInst, val parent: U64)
 data MmVia(val index: U64, val sigma: Buf<MpBinding>, val via: Bool)
 
-partial fun mmRoot(
-  ir: &MpIR,
-  table: &Buf<MpInst>,
-  roots: &Buf<U64>,
-  seen: &mut Buf<String>,
-  todo: &mut Buf<MmTodo>
-) {
-  val cs = mpCallees(ir, roots)
-  for (i in 0u64 until cs.len) {
-    val j = mpInstance(table, cs[i])
-    if (j != 0 && !mpHas(seen, cs[i])) {
-      seen.push(cs[i].share())
-      todo.push(MmTodo(table[j - 1].share(), 0))
-    }
+partial fun mmRootAt(table: &Buf<MpInst>, j: U64, seen: &mut Buf<Bool>, todo: &mut Buf<MmTodo>) {
+  if (j != 0 && !seen[j - 1]) {
+    seen[j - 1] = true
+    todo.push(MmTodo(table[j - 1].share(), 0))
   }
 }
-partial fun mmImplMethods(p: &MpProgram, defaults: Bool): Buf<MpInst> {
+partial fun mmRoot(p: &MpProgram, instIx: &MpNameMap, roots: &Buf<U64>, seen: &mut Buf<Bool>, todo: &mut Buf<MmTodo>) {
+  val cs = mpCallees(p.ir, roots)
+  for (i in 0u64 until cs.len) { mmRootAt(p.instances, instIx.find(cs[i]), seen, todo) }
+}
+partial fun mmImplMethods(p: &MpProgram, funcIx: &MpNameMap, defaults: Bool): Buf<MpInst> {
   var out = Buf<MpInst>()
   for (i in 0u64 until p.impls.len) {
     val h = p.impls[i].share()
@@ -32,7 +26,7 @@ partial fun mmImplMethods(p: &MpProgram, defaults: Bool): Buf<MpInst> {
           val m = ms[k].share()
           val g = "${h.tr}.${m.name}"
           val n = mpInstName(p.ir, g, mpOne(h.head))
-          if (!defaults || (m.hasDefault && mpFuncIdx(p.funcs, n) == 0)) { out.push(MpInst(
+          if (!defaults || (m.hasDefault && funcIx.find(n) == 0)) { out.push(MpInst(
             n,
             g,
             mpOne(h.head)
@@ -136,46 +130,30 @@ partial fun mmBad(ir: &MpIR, f: &MpFunc): U64 {
 }
 partial fun mmLimit(n: &String): String =
   "more than 10000 generic instances (SPEC-v3 §3.2); the last: ${n}"
-partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
-  if (p.generics.len == 0) { return Ok(p.share()) }
+partial fun mpMonoQuery(p: &MpProgram): MpQuery = mpQueryOf(MQ_FOUND, mpInstMap(p.instances))
+// calls: by function, the instances it calls (mpMonoQuery)
+partial fun mpMonoRun(prog: MpProgram, calls: &MpRecs): Result<MpProgram, String> {
+  var p = prog
+  if (p.generics.len == 0) { return Ok(p) }
   var todo = Buf<MmTodo>()
-  var roots = Buf<String>()
-  for (i in 0u64 until p.funcs.len) { mmRoot(
-    p.ir,
-    p.instances,
-    mpCode(p.funcs[i], true),
-    roots,
-    todo
-  ) }
-  for (i in 0u64 until p.laws.len) { mmRoot(
-    p.ir,
-    p.instances,
-    mpOne(p.laws[i].claim),
-    roots,
-    todo
-  ) }
-  for (i in 0u64 until p.consts.len) { mmRoot(
-    p.ir,
-    p.instances,
-    mpOne(p.consts[i].init),
-    roots,
-    todo
-  ) }
-  for (i in 0u64 until p.ctFuncs.len) { mmRoot(
-    p.ir,
-    p.instances,
-    mpCode(p.ctFuncs[i].f, false),
-    roots,
-    todo
-  ) }
-  val defaults = mmImplMethods(p, true)
-  for (i in 0u64 until defaults.len) { todo.push(MmTodo(defaults[i].share(), 0)) }
-  var ir = p.ir.share()
-  var fs = p.funcs.share()
-  var done = Map<String, U64>()
-  var count = 0u64
+  var roots = Buf<Bool>()
+  for (i in 0u64 until p.instances.len) { roots.push(false) }
   val funcIx = mpFuncMap(p.funcs)
   val instIx = mpInstMap(p.instances)
+  for (i in 0u64 until p.funcs.len) {
+    for (k in 0u64 until calls.size(i)) { mmRootAt(p.instances, calls.get(i, k), roots, todo) }
+  }
+  for (i in 0u64 until p.laws.len) { mmRoot(p, instIx, mpOne(p.laws[i].claim), roots, todo) }
+  for (i in 0u64 until p.consts.len) { mmRoot(p, instIx, mpOne(p.consts[i].init), roots, todo) }
+  for (i in 0u64 until p.ctFuncs.len) { mmRoot(p, instIx, mpCode(p.ctFuncs[i].f, false), roots, todo) }
+  val defaults = mmImplMethods(p, funcIx, true)
+  for (i in 0u64 until defaults.len) { todo.push(MmTodo(defaults[i].share(), 0)) }
+  val methods = mmImplMethods(p, funcIx, false)
+  var ir = p.takeIR()
+  var fs = p.funcs.share()
+  p.funcs = Buf<MpFunc>()
+  var done = Map<String, U64>()
+  var count = 0u64
   var more = Buf<MpInst>()
   var j = 0u64
   while (j < todo.len) {
@@ -237,7 +215,6 @@ partial fun mpMonoRun(p: &MpProgram): Result<MpProgram, String> {
       }
     }
   }
-  val methods = mmImplMethods(p, false)
   for (i in 0u64 until methods.len) { more.push(methods[i].share()) }
   var table = p.instances.share()
   for (i in 0u64 until more.len) {

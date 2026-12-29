@@ -66,7 +66,7 @@ partial fun mcCheckModels(p: &MpProgram, cap: Bool): Result<Buf<MpPair>, String>
   var ir = p.ir.share()
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
-    val j = mcMember(p.caps, f.name)
+    val j = if (cap && f.flags.isExtern) mcMember(p.caps, f.name) else 0u64
     val explicit = f.flags.models.share()
     if ((cap && f.flags.isExtern && j != 0) || (!cap && explicit != null)) {
       val pair = if (cap) p.caps[j - 1].share() else MpPair("", "")
@@ -136,6 +136,7 @@ partial fun mcCount(xs: &Buf<String>, n: &String): U64 {
   for (i in 0u64 until xs.len) { if (xs[i] == n) { count = count + 1 } }
   count
 }
+// for a function that has a capability
 partial fun mcAffine(p: &MpProgram, env: &Buf<Bool>, f: &MpFunc): String {
   if (f.body == 0) { return "" }
   var reads = Buf<String>()
@@ -143,10 +144,6 @@ partial fun mcAffine(p: &MpProgram, env: &Buf<Bool>, f: &MpFunc): String {
   var ids = Buf<U64>()
   var bad = ""
   mpWalk(p.ir, f.body, ids)
-  // nothing here is a capability: there is nothing to move
-  var any = false
-  for (i in 0u64 until ids.len) { if (env[p.ir.nodes[ids[i] - 1].ty]) { any = true; break } }
-  if (!any) { return "" }
   for (i in 0u64 until ids.len) {
     val x = p.ir.node(ids[i])
     val a = x.form.share()
@@ -204,7 +201,8 @@ partial fun mcOwned(ir: &MpIR, f: &MpFunc, caps: &Buf<MpPair>): Bool {
 }
 // Four substitutions use the same tree walk. Only host drops arguments,
 // only world exports the I/O entry, and only model removes the members.
-partial fun mcApply(
+suspend fun mcApply(
+  jobs: U64,
   prog: MpProgram,
   stage: &String,
   caps: &Buf<MpPair>,
@@ -220,8 +218,8 @@ partial fun mcApply(
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     if (world && f.name == "main" && mcIo(p.ir, f)) { entry = true }
-    val j = mcMember(caps, f.name)
-    if (f.flags.isExtern && j != 0) {
+    val j = if (f.flags.isExtern) mcMember(caps, f.name) else 0u64
+    if (j != 0) {
       val pair = caps[j - 1].share()
       val sym = mcHostSymbol(pair.name, f)
       val target = mcModelFn(pair, f.name)
@@ -251,11 +249,12 @@ partial fun mcApply(
   val drop = if (host) mcHolders(p, caps) else Buf<MpPair>()
   val callIx = mpPairMap(calls)
   val m = McSub(if (host) Buf<MpPair>() else caps.share(), calls, drop.share(), callIx)
+  val names = m.callIx.share()
+  val scan = mpScan(p.ir, p.funcs, mpChanges(p.ir, p.datas, m.types, "caps", names), jobs)
   var ir = p.takeIR()
   var fs = Buf<MpFunc>()
   var ls = Buf<MpLaw>()
   var ds = Buf<MpData>()
-  var k = mpKeep("caps")
   for (i in 0u64 until p.funcs.len) {
     val f = p.funcs[i].share()
     val member = f.flags.isExtern && mcMember(caps, f.name) != 0
@@ -278,7 +277,7 @@ partial fun mcApply(
     }
     val isEntry = entry && f.name == "main"
     if (!(member && model)) {
-      val same = !member && !isEntry && m.drop.len == 0 && k.func(ir, ds, m.types, m.callIx, f)
+      val same = !member && !isEntry && m.drop.len == 0 && !scan.has(i)
       fs.push(if (same) f.share() else mcFunc(ir, m, f, member, isEntry))
     }
   }
@@ -318,7 +317,7 @@ partial fun mcApply(
     p.caps.share()
   ))
 }
-partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String> {
+suspend fun mpCapsRun(input: McWorld, host: Bool, jobs: U64): Result<McWorld, String> {
   var w = input
   val error = mcPlatform(w.prog)
   if (error != "") { return Err(error) }
@@ -339,7 +338,7 @@ partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String> {
   w.prog.dropIR()
   if (models.len != 0) {
     if (host) { p.laws = Buf<MpLaw>() }
-    else { p = mcApply(p, "external", empty, models, links)? }
+    else { p = mcApply(jobs, p, "external", empty, models, links)? }
   }
   if (p.caps.len == 0) { return Ok(McWorld(p, w.worldCaps.share(), w.worldModels.share())) }
   val checked = mcCheckModels(p, true)?
@@ -347,8 +346,9 @@ partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String> {
   var env = Buf<Bool>()
   env.push(false)
   for (i in 0u64 until p.ir.tys.len) { env.push(mcCapIn(p.ir, holders, i + 1) != "") }
+  val moves = mpScan(p.ir, p.funcs, mpTyped(env), jobs)
   for (i in 0u64 until p.funcs.len) {
-    val err = mcAffine(p, env, p.funcs[i])
+    val err = if (moves.has(i)) mcAffine(p, env, p.funcs[i]) else ""
     if (err != "") { return Err(err) }
   }
   if (w.worldCaps.len != 0) {
@@ -368,7 +368,7 @@ partial fun mpCapsRun(input: McWorld, host: Bool): Result<McWorld, String> {
     if (mpHas(w.worldCaps, p.caps[i].name)) { world.push(p.caps[i].share()) }
     else { caps.push(p.caps[i].share()) }
   }
-  val sub = mcApply(p, if (host) "host" else "model", caps, empty, links)?
-  val result = mcApply(sub, "world", world, empty, links)?
+  val sub = mcApply(jobs, p, if (host) "host" else "model", caps, empty, links)?
+  val result = mcApply(jobs, sub, "world", world, empty, links)?
   Ok(McWorld(result, w.worldCaps.share(), links))
 }
