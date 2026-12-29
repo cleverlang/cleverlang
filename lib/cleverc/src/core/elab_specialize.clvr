@@ -300,6 +300,21 @@ partial fun ElabContext.elabTemplateCall(&mut this,h: &ResolveHooks,p: Pos,d: &F
       binds.push(NamedFnBind(q.name.share(),actual))
     }
   }
+  // a variable one lambda assigns is captured `&mut`: another lambda of the call that reads a
+  // scalar holds a copy made at the call, which would miss the assignments
+  for (i in 0u64 until binds.len) {
+    val cs = binds[i].binding.caps.share()
+    for (c in 0u64 until cs.len) {
+      if (cs[c].mode == BorrowMode.RefMut) {
+        for (j in 0u64 until binds.len) {
+          if (j != i && copiesCapture(binds[j].binding,cs[c].name)) {
+            return Err(p.errorAt(coreCat(coreEnclose(coreEnclose(b"`",displayName(cs[c].name),b"` is changed by the function argument `"),binds[i].name,b"` of `"),
+              coreEnclose(coreEnclose(d.name,b"` and read by `",binds[j].name),b"",b"` in the same call: a variable a lambda assigns is captured `&mut`, so no other argument may use it (SPEC-v3 §3.5)"))))
+          }
+        }
+      }
+    }
+  }
   val r = this.a.types.subst(ret,sigma)
   val ok = this.expect(p,exp,r)?
   if (abstractFn) {
@@ -323,4 +338,8 @@ partial fun ElabContext.elabTemplateCall(&mut this,h: &ResolveHooks,p: Pos,d: &F
   }
   val call = this.overlapCall(r,p,callee,valArgs)?
   Ok(this.a.withLets(lets,call))
+}
+fun copiesCapture(b: &FnBind,n: &Bytes): Bool {
+  for (i in 0u64 until b.caps.len) { if (b.caps[i].mode == BorrowMode.Own && coreEq(b.caps[i].name,n)) { return true } }
+  false
 }

@@ -4,22 +4,23 @@ partial fun LL.call(&mut this, m: &FModule, u: &LUnit, c: &mut LFunc,
     direct: Bool, ds: &Buf<U64>, name: &Bytes, args: &Buf<FOp>) {
   val fn = u.names.find(name)
   if (direct && fn == 0u64) { this.fail(); return }
-  val platform = u.system && !direct && this.darwin && lprefix(name,b"sysabi_darwin_")
+  val im = if (direct) 0u64 else u.imports.find(name)
+  val os = if (u.system && im != 0u64) this.foreign(m.imports[im-1u64]) else LForeign(Bytes(),0u64)
+  val platform = os.name.len != 0u64
   if (u.system && !direct && !platform) {
     var values = Buf<Bytes>()
     for (j in 0u64 until args.len) { values.push(this.value(c,args[j])) }
-    val x = this.privileged(name,values)
+    val x = this.privileged(m,u,name,values)
     if (ds.len == 1u64) { this.assign(c,ds[0],x) }
     return
   }
-  val osName = if (platform) lpart(name,14u64,name.len) else Bytes()
-  val sym = if (platform) lsym(osName) else if (direct) lcopy(u.symbols[fn-1u64]) else lsym(name)
+  val fixed = if (platform) os.fixed else if (im == 0u64 || this.bare) 0u64 else m.imports[im-1u64].fixed
+  val sym = if (platform) ll2(b"@",os.name) else if (direct) (if (c.hw && u.leaves[fn-1u64] != 0u8) ll2(u.symbols[fn-1u64],b".hw") else lcopy(u.symbols[fn-1u64]))
+    else if (this.bare) lsym(name) else if (fixed != 0u64) ll2(b"@",name) else lshim(name)
   val cc = if (direct) lcopy(u.cc[fn-1u64]) else Bytes()
   var results = Buf<FTy>()
-  for (j in 0u64 until ds.len) { results.push(c.types[ds[j]]) }
+  if (platform) { results.append(m.imports[im-1u64].results) } else { for (j in 0u64 until ds.len) { results.push(c.types[ds[j]]) } }
   val r = lresult(results)
-  val im = if (direct) 0u64 else u.imports.find(name)
-  val fixed = if (platform) ldarwinFixed(osName,args.len) else if (im == 0u64 || this.bare) 0u64 else m.imports[im-1u64].fixed
   val sig = if (fixed == 0u64) Bytes() else ll2(lprototype(m.imports[im-1u64],fixed), b" ")
   var vs = Bytes()
   for (j in 0u64 until args.len) {
@@ -31,9 +32,18 @@ partial fun LL.call(&mut this, m: &FModule, u: &LUnit, c: &mut LFunc,
       val a = this.value(c,args[j])
       val x = this.cast(if (sg) b"sext" else b"zext",lint(w.w),b"i32",a)
       vs.append(ll2(b"i32 ", x))
+    } else if (platform || fixed > 0u64) {
+      val a = this.value(c,args[j])
+      vs.append(ll4(lty(w), b" ", lzeroext(w), a))
     } else { vs.append(this.typed(c,args[j])) }
   }
-  val instr = ll9(b"call ", cc, r, b" ", sig, sym, b"(", vs, b")")
+  if (direct && u.limited[fn-1u64] != 0u8) {
+    val limit = this.stackLimitArg(c)
+    lcomma(vs)
+    vs.append(ll2(b"i64 ", limit))
+  }
+  val after = if (!platform && !this.bare && fixed != 0u64) b") nobuiltin" else b")"
+  val instr = ll9(b"call ", cc, r, b" ", sig, sym, b"(", vs, after)
   if (direct && u.tail(m,c.index,name)) {
     this.wipe(c)
     if (ds.len == 0u64) { this.emit(ll2(b"musttail ", instr)); this.endBlock(b"ret void") }

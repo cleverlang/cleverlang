@@ -108,6 +108,11 @@ def last(text):
     return lines[-1][:200] if lines else "no message"
 
 
+def plus(stem, ext):
+    """with_suffix would take the `.gen` of `macro_fields.gen` for a suffix."""
+    return stem.with_name(stem.name + ext)
+
+
 def rel(p):
     """cleverc opens files beneath its root, the current directory."""
     return Path(p).relative_to(ROOT)
@@ -170,7 +175,7 @@ class Parity:
                 raise SystemExit(f"the reference failed on {manifest}: {last(err + out)}")
 
         list(self.pool.map(batch, range(self.o.jobs)))
-        return {stem: stem.with_suffix(".flow").exists() and stem.with_suffix(".ll").exists()
+        return {stem: plus(stem, ".flow").exists() and plus(stem, ".ll").exists()
                 for _, stem, _ in rows}
 
     def bytes(self, target, mode):
@@ -189,7 +194,7 @@ class Parity:
             same = {}
             if code == 0 and accepted[stem]:
                 for ext in (".flow", ".ll"):
-                    a, b = stem.with_suffix(ext), new.with_suffix(ext)
+                    a, b = plus(stem, ext), plus(new, ext)
                     same[ext] = b.exists() and cmp(a, b, shallow=False)
                     if same[ext]:
                         a.unlink()

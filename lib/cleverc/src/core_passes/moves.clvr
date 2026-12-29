@@ -11,7 +11,10 @@ data MvCtx(
   val noCopy: Buf<Bool> = Buf<Bool>(),
   // the declarations, and whether each is an instance of a generic one
   val dataIx: MpNameMap = MpNameMap(Buf<String>(), Buf<U64>()),
-  val isInst: Buf<Bool> = Buf<Bool>()
+  val isInst: Buf<Bool> = Buf<Bool>(),
+  // by type: is it a heap value? (env has what holds a locked object too)
+  val heap: Buf<Bool> = Buf<Bool>(),
+  val shares: MvShares = mvNoShares()
 )
 data MvPath(val live: Bool, val moved: Buf<MdName>)
 // inst: the function is an instance over a type that moves. copies: ignore noCopy.
@@ -23,30 +26,33 @@ partial fun mpHeapEnv(p: &MpProgram): Buf<Bool> {
   for (i in 0u64 until p.ir.tys.len) { out.push(mpProp(ir, p.datas, i + 1, false, false)) }
   out
 }
-partial fun mvHoldsLocked(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, seen: &Buf<U64>): Bool {
+partial fun mvHoldsLocked(ir: &mut MpIR, ds: &Buf<MpData>, id: U64): Bool {
+  var seen = Buf<U64>()
+  mvLockedIn(ir, ds, id, seen)
+}
+partial fun mvLockedIn(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, seen: &mut Buf<U64>): Bool {
   for (i in 0u64 until seen.len) { if (seen[i] == id) { return false } }
-  var path = seen.share()
-  path.push(id)
+  seen.push(id)
   val t = ir.ty(id)
   if (t.kind == "record") {
     if (mpStarts(t.name, "Locked\$")) { return true }
     val j = mpDataIdx(ds, t.name)
-    return j != 0 && mvDefLocked(ir, ds, ds[j - 1], path)
+    return j != 0 && mvDefLocked(ir, ds, ds[j - 1], seen)
   }
   if (t.kind == "adt") {
     val d = mpEnum(ir, ds, t) ?: return false
-    return mvDefLocked(ir, ds, d, path)
+    return mvDefLocked(ir, ds, d, seen)
   }
   if (t.kind == "buf" || t.kind == "tuple" || (t.kind == "array" && t.n != 0)) {
-    for (i in 0u64 until t.args.len) { if (mvHoldsLocked(ir, ds, t.args[i], path)) { return true } }
+    for (i in 0u64 until t.args.len) { if (mvLockedIn(ir, ds, t.args[i], seen)) { return true } }
   }
   false
 }
-partial fun mvDefLocked(ir: &mut MpIR, ds: &Buf<MpData>, d: &MpData, seen: &Buf<U64>): Bool {
-  for (i in 0u64 until d.fields.len) { if (mvHoldsLocked(ir, ds, d.fields[i].ty, seen)) { return true } }
+partial fun mvDefLocked(ir: &mut MpIR, ds: &Buf<MpData>, d: &MpData, seen: &mut Buf<U64>): Bool {
+  for (i in 0u64 until d.fields.len) { if (mvLockedIn(ir, ds, d.fields[i].ty, seen)) { return true } }
   for (j in 0u64 until d.variants.len) {
     val fs = d.variants[j].fields.share()
-    for (i in 0u64 until fs.len) { if (mvHoldsLocked(ir, ds, fs[i].ty, seen)) { return true } }
+    for (i in 0u64 until fs.len) { if (mvLockedIn(ir, ds, fs[i].ty, seen)) { return true } }
   }
   false
 }
@@ -58,7 +64,7 @@ partial fun mvMoveEnv(p: &MpProgram, heap: &Buf<Bool>): Buf<Bool> {
   if (!locked) { return out }
   var ir = p.ir.share()
   for (i in 1u64 until heap.len) {
-    if (!heap[i]) { out[i] = mvHoldsLocked(ir, p.datas, i, Buf<U64>()) }
+    if (!heap[i]) { out[i] = mvHoldsLocked(ir, p.datas, i) }
   }
   out
 }
@@ -71,7 +77,7 @@ partial fun mvNoCopy(p: &MpProgram): Buf<Bool> {
   for (i in 0u64 until n) {
     val t = ir.tys[i].share()
     val id = if (t.kind == "slice") t.args[0] else i + 1
-    out.push(mvHoldsLocked(ir, p.datas, id, Buf<U64>()))
+    out.push(mvHoldsLocked(ir, p.datas, id))
   }
   out
 }
@@ -255,15 +261,18 @@ partial fun mvBufReadIn(c: &MvCtx, x: &MpNode, f: &MpForm, base: Bool): Bool {
   base && (f is MpForm.PVar || f is MpForm.PConst)
 }
 partial fun mvLoop(c: &MvCtx, s: &mut MvState, p: MpPos, x: &MpNode, start: U64, cond: Bool) {
-  val outer = s.paths[1].share()
+  var outer = s.paths[1].share()
   var state = s.paths[0].share()
   var exits = mvDead()
   var converged = false
   for (step in 0u64 until 64u64) {
     s.paths[0] = state.share()
-    s.paths[1] = mvDead()
-    if (cond) { mvCheck(c, s, p, x.kids[0], false) }
+    // the condition and the measure belong to the enclosing loop: a `break` in them leaves that one
+    s.paths[1] = outer.share()
+    if (cond) { for (i in 0u64 until start) { mvCheck(c, s, p, x.kids[i], false) } }
     val after = s.paths[0].share()
+    outer = s.paths[1].share()
+    s.paths[1] = mvDead()
     for (i in start until x.kids.len) { mvCheck(c, s, p, x.kids[i], false) }
     if (s.errors.len > 0) { return }
     exits = if (cond) mvJoin(exits, mvJoin(after, s.paths[1])) else mvJoin(exits, s.paths[1])
@@ -285,6 +294,10 @@ partial fun mvLoop(c: &MvCtx, s: &mut MvState, p: MpPos, x: &MpNode, start: U64,
   s.paths[1] = outer
 }
 
+partial fun mvWhileStart(f: &MpForm): U64 {
+  if (f is MpForm.While) { return if (f.hasMeasure) 2u64 else 1u64 }
+  1
+}
 partial fun mvArrayErr(c: &MvCtx, s: &mut MvState, p: MpPos, t: U64) {
   val ty = mpTyText(c.ir, t)
   if (c.caps) { mvErr(
@@ -356,7 +369,11 @@ partial fun mvArgMoves(c: &MvCtx, s: &mut MvState, q: MpPos, root: &MpForm, ks: 
           )
           return true
         }
-        if (moves) {
+        // a `&mut` argument is the address of a block made unique before the others run: no callee
+        // among them may take a second reference to it
+        val kept = !moves && !c.caps && c.shares.at.len != 0 && moIsRefMut(c.ir.nodes[ks[i] - 1].form) &&
+          mvKeeps(c, root.name, shDepth(c.ir, place, true) + 1, ks[j])
+        if (moves || kept) {
           val n = mpDisplay(root.name)
           mvErr(
             s,
@@ -384,7 +401,7 @@ partial fun mvNode(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, x: &MpNode, f:
   val count = x.kids.len
   if (count != 0 && mpPlace(f)) {
     val r = mvRoot(c, id)
-    if (mvRootTouched(c, r, id)) {
+    if (mvRootTouched(c, r, id) || mvRootKept(c, r, shDepth(c.ir, id, true), id)) {
       val n = mvName(c, r)
       mvErr(
         s,
@@ -505,7 +522,9 @@ partial fun mvNode(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, x: &MpNode, f:
         val r = mvRoot(c, x.kids[i])
         if (r != 0) {
           for (j in 0u64 until count) {
-            if (mvRootTouched(c, r, x.kids[j])) {
+            if (mvRootTouched(c, r, x.kids[j]) ||
+                ((j < places || (mpWrites(f.ops[0].kind) && !mvArgsFirst(f.ops[0].kind))) &&
+                mvRootKept(c, r, shDepth(c.ir, x.kids[i], true) + 1, x.kids[j]))) {
               val n = mvName(c, r)
               mvErr(
                 s,
@@ -543,7 +562,7 @@ partial fun mvNode(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, x: &MpNode, f:
       val pl = x.kids[0]
       if (mvAssignVar(c, s, q, c.ir.nodes[pl - 1].form, c.ir.nodes[pl - 1].ty, x.kids[1])) { return }
       val r = mvRoot(c, pl)
-      if (mvRootTouched(c, r, x.kids[1])) {
+      if (mvRootTouched(c, r, x.kids[1]) || mvRootKept(c, r, shDepth(c.ir, pl, true), x.kids[1])) {
         val n = mvName(c, r)
         mvErr(
           s,
@@ -578,15 +597,29 @@ partial fun mvNode(c: &MvCtx, s: &mut MvState, p: MpPos, id: U64, x: &MpNode, f:
     s.paths[0] = acc
     return
   }
+  if (mvDecides(f)) {
+    // when the left operand decides, the right one does not run and control goes on from the
+    // state after the left one (also when the right one never comes back: `c || { return x }`)
+    mvCheck(c, s, q, x.kids[0], false)
+    val decided = s.paths[0].share()
+    mvCheck(c, s, q, x.kids[1], false)
+    s.paths[0] = mvJoin(decided, s.paths[0])
+    return
+  }
   if (f is MpForm.ForRange || f is MpForm.ForChunks || f is MpForm.While) {
     val cond = f is MpForm.While
-    val start = if (cond) 1u64 else if (f is MpForm.ForRange) 2u64 else mpChunkCount(c.ir, x)
+    val start = if (cond) mvWhileStart(f) else if (f is MpForm.ForRange) 2u64 else mpChunkCount(c.ir, x)
     if (!cond) { for (i in 0u64 until start) { mvCheck(c, s, q, x.kids[i], false) } }
     mvLoop(c, s, q, x, start, cond)
     return
   }
   for (i in 0u64 until count) { mvCheck(c, s, q, x.kids[i], false) }
 }
+partial fun mvDecides(f: &MpForm): Bool {
+  if (f is MpForm.Binary) { return mpSame(f.op, "and") || mpSame(f.op, "or") }
+  false
+}
+partial fun moIsRefMut(f: &MpForm): Bool = f is MpForm.RefMutArg
 partial fun mvBody(c: &MvCtx, p: MpPos, id: U64, inst: Bool): String {
   var paths = Buf<MvPath>()
   paths.push(MvPath(true, Buf<MdName>()))

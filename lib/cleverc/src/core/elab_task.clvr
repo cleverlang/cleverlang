@@ -1,6 +1,6 @@
 package cleverc
 
-import self.wire.{wireEvents,wireCaptures,wireMoved,wireLending,wireRewrite}
+import self.wire.{wireEvents,wireCaptures,wireMoved,wireLending,wireRewrite,wireShares}
 
 // Elab.lean 4382–4556.
 partial fun TypePool.hasTaskTyIn(&mut this,env: &Buf<DataDef>,tys: &Buf<NamedTy>,id: U64): Bool {
@@ -232,18 +232,6 @@ fun captureModes(caps: &Buf<TaskCapture>,stored: Bool): Buf<CaptureMode> {
   }
   modes
 }
-partial fun CoreArena.sharedIn(&this,e: U64): Buf<Bytes> {
-  var ids = Buf<U64>()
-  this.foldExpr(ids,e)
-  var out = Buf<Bytes>()
-  for (i in 0u64 until ids.len) {
-    val x = this.exprs[ids[i]].share()
-    if (x is Expr.SliceOp) {
-      if (x.op.share() is SliceOp.BufShare && x.places.len == 1u64) { out.push(this.root(x.places[0])) }
-    }
-  }
-  out
-}
 partial fun ElabContext.elabSpawn(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: U64?): Result<U64,Bytes> {
   val f0 = this.s.f.share()
   if (f0.concScopes.len == 0u64) { return Err(p.errorAt(b"`spawn` is only legal directly inside a `scope { }` (SPEC-v3 §10.2)")) }
@@ -262,10 +250,12 @@ partial fun ElabContext.elabSpawn(&mut this,h: &ResolveHooks,p: Pos,b: U64,exp: 
     is Ok -> result.value.share()
     is Err -> { return Err(p.errorAt(result.error.share())) }
   }
-  val shared = this.a.sharedIn(body)
+  val shares = wireShares(this.a,body,this.s.datas)
   for (i in 0u64 until caps.len) {
-    if (coreContains(shared,caps[i].name)) {
-      return Err(p.errorAt(coreEnclose(b"`",displayName(caps[i].name),b"` is captured by this task; `share()` of it inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)")))
+    val what = shares.of(caps[i].name)
+    if (what.len != 0u64) {
+      return Err(p.errorAt(coreCat(coreEnclose(b"`",displayName(caps[i].name),b"` is captured by this task; "),
+        coreCat(what,b" inside the task would change its parent's reference count from another task (SPEC-v3 §10.2)"))))
     }
   }
   val heaps = this.captureHeaps(h,caps)?

@@ -239,33 +239,43 @@ partial fun mpEnum(ir: &mut MpIR, ds: &Buf<MpData>, t: &MpTy): MpData? {
 // The plain query rejects all handles, boxed fields, slices and unknowns.
 // The heap query looks for a drop item (including boxed enum fields).
 partial fun mpProp(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, plain: Bool, inEnum: Bool): Bool {
+  var seen = Buf<String>()
+  mtProp(ir, ds, id, plain, inEnum, seen)
+}
+partial fun mtProp(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, plain: Bool, inEnum: Bool, seen: &mut Buf<String>): Bool {
   val t = ir.ty(id)
   if (mpIsHeap(ir, id)) { return !plain }
   if (t.kind == "array") {
     if (!plain && !inEnum && t.n == 0) { return false }
-    return mpProp(ir, ds, t.args[0], plain, inEnum)
+    return mtProp(ir, ds, t.args[0], plain, inEnum, seen)
   }
   if (t.kind == "tuple" && plain) {
-    for (i in 0u64 until t.args.len) { if (!mpProp(
+    for (i in 0u64 until t.args.len) { if (!mtProp(
       ir,
       ds,
       t.args[i],
       true,
-      false
+      false,
+      seen
     )) { return false } }
     return true
   }
   if (t.kind == "record") {
     val j = mpDataIdx(ds, t.name)
     if (j == 0 || ds[j - 1].isEnum) { return false }
+    // records nest: one that was looked at has nothing that decides
+    val key = if (inEnum && !plain) "!${t.name}" else t.name.share()
+    if (mpHas(seen, key)) { return plain }
+    seen.push(key)
     val fs = ds[j - 1].fields.share()
     for (i in 0u64 until fs.len) {
-      if ((plain && fs[i].boxed) || mpProp(
+      if ((plain && fs[i].boxed) || mtProp(
         ir,
         ds,
         fs[i].ty,
         plain,
-        inEnum
+        inEnum,
+        seen
       ) != plain) { return !plain }
     }
     return plain
@@ -274,12 +284,13 @@ partial fun mpProp(ir: &mut MpIR, ds: &Buf<MpData>, id: U64, plain: Bool, inEnum
     val d = mpEnum(ir, ds, t) ?: return false
     for (i in 0u64 until d.variants.len) {
       val fs = d.variants[i].fields.share()
-      for (j in 0u64 until fs.len) { if (fs[j].boxed || mpProp(
+      for (j in 0u64 until fs.len) { if (fs[j].boxed || mtProp(
         ir,
         ds,
         fs[j].ty,
         plain,
-        true
+        true,
+        seen
       ) != plain) { return !plain } }
     }
     return plain

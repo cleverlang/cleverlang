@@ -24,24 +24,26 @@ partial fun LL.atomic(&mut this,op: &Bytes,bits: U64,order: &Bytes,vs: &Buf<Byte
     this.emit(ll9(b"store atomic ", t, b" ", v, b", ptr ", p, b" ", order, align))
     return Bytes()
   }
-  if (feq(op,b"cas")) {
+  if (feq(op,b"cas") || feq(op,b"compare")) {
     val failure = if (feq(order,b"seq_cst")) b"seq_cst" else b"monotonic"
     val pair = this.bind(ll15(b"cmpxchg ptr ", p, b", ", t, b" ", v, b", ", t, b" ", vs[2], b" ", order, b" ", failure, align))
-    return this.bind(ll5(b"extractvalue { ", t, b", i1 } ", pair, b", 1"))
+    return this.bind(ll5(b"extractvalue { ", t, b", i1 } ", pair, if (feq(op,b"cas")) b", 1" else b", 0"))
   }
   val instr = if (feq(op,b"swap")) b"xchg" else if (feq(op,b"fetchAdd")) b"add" else lcopy(op)
-  if (!feq(instr,b"xchg") && !feq(instr,b"add") && !feq(instr,b"sub") && !feq(instr,b"and") && !feq(instr,b"or")) { this.fail() }
+  if (!feq(instr,b"xchg") && !feq(instr,b"add") && !feq(instr,b"sub") && !feq(instr,b"and") && !feq(instr,b"or") && !feq(instr,b"xor")) { this.fail() }
   this.bind(ll11(b"atomicrmw ", instr, b" ptr ", p, b", ", t, b" ", v, b" ", order, align))
 }
 
 partial fun LL.runtimeBody(&mut this,u: &LUnit,f: &FFunc): Bool {
   if (lprefix(f.name,b"clv$atomic$")) {
-    val n = f.name.len
-    if (n < 15u64) { this.fail(); return true }
-    val op = lpart(f.name,11u64,n-3u64)
+    var at = 11u64
+    while (at < f.name.len && f.name[at] != 36u8) { at = at+1u64 }
+    if (at == f.name.len) { this.fail(); return true }
+    val op = lpart(f.name,11u64,at)
+    val bits = lconstant(lpart(f.name,at+1u64,f.name.len)).truncU64()
     var vs = Buf<Bytes>()
     for (j in 0u64 until f.params.len) { vs.push(ll2(b"%a", lnum(f.params[j]))) }
-    val x = this.atomic(op,if (f.name[n-2u64] == 51u8) 32u64 else 64u64,b"seq_cst",vs)
+    val x = this.atomic(op,bits,b"seq_cst",vs)
     this.endBlock(ll4(b"ret ", lresult(f.results), b" ", x))
     return true
   }

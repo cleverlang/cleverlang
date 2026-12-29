@@ -66,7 +66,34 @@ enum Value {
 }
 
 // recs: a cache for TypePool.record, positions + 1 by hash of the name
-data TypePool(val ts: Buf<Ty>, val slots: Buf<U64>, val recs: Buf<U32> = Buf<U32>())
+// memo: by type and question (TM_), 1 + the answer, or 0. Records nest, so each answer is computed
+// once. missing: counts what an answer took from outside the records there are; it is not kept then
+data TypePool(val ts: Buf<Ty>, val slots: Buf<U64>, val recs: Buf<U32> = Buf<U32>(), val memo: Buf<U64> = Buf<U64>(), val missing: U64 = 0u64)
+const TM_SIZE: U64 = 0u64
+const TM_ALIGN: U64 = 1u64
+const TM_ENUM: U64 = 2u64      // isHeapEnum
+const TM_FIELD: U64 = 3u64     // fieldHeap, outside enums
+const TM_PAYLOAD: U64 = 4u64   // fieldHeap, in an enum
+const TM_HANDLES: U64 = 5u64   // has heapOffsets
+const TM_RESETS: U64 = 6u64    // has heapOffsets, with reset
+const TM_DROPS: U64 = 7u64     // has dropItems
+const TM_ELAB: U64 = 8u64      // ElabContext.heapTyE
+const TM_COUNT: U64 = 9u64
+fun TypePool.known(&this, id: U64, what: U64): U64 {
+  val k = id * TM_COUNT + what
+  if (k < this.memo.len) this.memo[k] else 0u64
+}
+// missing: its count when the answer was begun
+fun TypePool.keep(&mut this, id: U64, what: U64, missing: U64, answer: U64) {
+  if (this.missing != missing) { return }
+  val n = this.ts.len * TM_COUNT
+  if (this.memo.len < n) { this.memo.resize(n + n / 2u64, 0u64) }
+  this.memo[id * TM_COUNT + what] = answer + 1u64
+}
+fun TypePool.keepIs(&mut this, id: U64, what: U64, missing: U64, answer: Bool): Bool {
+  this.keep(id,what,missing,if (answer) 1u64 else 0u64)
+  answer
+}
 
 // Qualified names share long prefixes, so the last byte settles most mismatches.
 fun coreEq(a: &Bytes, b: &Bytes): Bool {
@@ -224,6 +251,7 @@ partial fun TypePool.rewind(&mut this, len: U64) {
     while (this.slots[i] != 0u64 && this.slots[i] != k) { i = (i + 1u64) % this.slots.len }
     this.slots[i] = 0u64
     this.ts.truncate(k-1u64)
+    if (this.memo.len > (k-1u64) * TM_COUNT) { this.memo.truncate((k-1u64) * TM_COUNT) }
   }
 }
 partial fun TypePool.intern(&mut this, t: Ty): U64 {
@@ -347,18 +375,24 @@ fun Ty.children(&this): Buf<U64> = when (this) {
   else -> Buf<U64>()
 }
 partial fun TypePool.floatWith(&this, id: U64, env: &Buf<DataDef>, fast: Bool): Bool {
+  var seen = Buf<U64>()
+  this.floatIn(id,env,fast,seen)
+}
+partial fun TypePool.floatIn(&this, id: U64, env: &Buf<DataDef>, fast: Bool, seen: &mut Buf<U64>): Bool {
   val t = this.ts[id].share()
   if (t is Ty.Float) { return !fast || t.fast }
   if (t is Ty.Record) {
+    for (i in 0u64 until seen.len) { if (seen[i] == id) { return false } }
+    seen.push(id)
     val d = findRecord(env, t.name)
     if (d != null) {
       for (i in 0u64 until env[d].fields.len) {
-        if (this.floatWith(env[d].fields[i].ty,env,fast)) { return true }
+        if (this.floatIn(env[d].fields[i].ty,env,fast,seen)) { return true }
       }
     }
   }
   val cs = t.children()
-  for (i in 0u64 until cs.len) { if (this.floatWith(cs[i],env,fast)) { return true } }
+  for (i in 0u64 until cs.len) { if (this.floatIn(cs[i],env,fast,seen)) { return true } }
   false
 }
 partial fun TypePool.hasFastWith(&this,id: U64, env: &Buf<DataDef>): Bool = this.floatWith(id,env,true)
@@ -479,7 +513,8 @@ partial fun TypePool.record(&mut this, env: &Buf<DataDef>, n: &Bytes): U64? {
   val p = (h *% 11400714819323198485u64) >> 52u64
   val k = this.recs[p].toU64()
   if (k != 0u64 && k <= env.len && coreEq(env[k - 1u64].name,n)) { return Some(k - 1u64) }
-  val i = findRecord(env,n) ?: return null
+  val i = findRecord(env,n)
+  if (i == null) { this.missing += 1u64; return null }
   this.recs[p] = i.truncU32() + 1u32
   Some(i)
 }
@@ -582,6 +617,14 @@ partial fun TypePool.payloadAlign(&mut this, env: &Buf<DataDef>, d: &DataDef): U
   a
 }
 partial fun TypePool.sizeOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
+  val known = this.known(id,TM_SIZE)
+  if (known != 0u64) { return known - 1u64 }
+  val missing = this.missing
+  val n = this.sizeOfIn(env,id)
+  this.keep(id,TM_SIZE,missing,n)
+  n
+}
+partial fun TypePool.sizeOfIn(&mut this, env: &Buf<DataDef>, id: U64): U64 {
   val t = this.ts[id].share()
   when (t) {
     is Ty.Bool -> 1u64
@@ -608,7 +651,7 @@ partial fun TypePool.sizeOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
     }
     is Ty.Adt -> {
       val d = this.enumDef(env,id)
-      if (d == null) { return 0u64 }
+      if (d == null) { this.missing += 1u64; return 0u64 }
       val tw = d.tagWidth().bytes()
       val a = this.payloadAlign(env,d)
       val p = alignUp(tw,a)
@@ -627,6 +670,14 @@ partial fun TypePool.sizeOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
   }
 }
 partial fun TypePool.alignOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
+  val known = this.known(id,TM_ALIGN)
+  if (known != 0u64) { return known - 1u64 }
+  val missing = this.missing
+  val n = this.alignOfIn(env,id)
+  this.keep(id,TM_ALIGN,missing,n)
+  n
+}
+partial fun TypePool.alignOfIn(&mut this, env: &Buf<DataDef>, id: U64): U64 {
   val t = this.ts[id].share()
   when (t) {
     is Ty.Uint -> t.w.bytes()
@@ -648,7 +699,7 @@ partial fun TypePool.alignOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
     }
     is Ty.Adt -> {
       val d = this.enumDef(env,id)
-      if (d == null) { return 1u64 }
+      if (d == null) { this.missing += 1u64; return 1u64 }
       coreMax(d.tagWidth().bytes(),this.payloadAlign(env,d))
     }
     else -> 1u64
@@ -693,6 +744,14 @@ partial fun TypePool.handleOffsets(&mut this, env: &Buf<DataDef>, id: U64): Buf<
 partial fun TypePool.resetOffsets(&mut this, env: &Buf<DataDef>, id: U64): Buf<U64> =
   this.heapOffsets(env,id,true)
 partial fun TypePool.heapOffsets(&mut this, env: &Buf<DataDef>, id: U64, reset: Bool): Buf<U64> {
+  val what = if (reset) TM_RESETS else TM_HANDLES
+  if (this.known(id,what) == 1u64) { return Buf<U64>() }
+  val missing = this.missing
+  val r = this.heapOffsetsIn(env,id,reset)
+  this.keep(id,what,missing,if (r.len != 0u64) 1u64 else 0u64)
+  r
+}
+partial fun TypePool.heapOffsetsIn(&mut this, env: &Buf<DataDef>, id: U64, reset: Bool): Buf<U64> {
   if (this.isHeap(id)) { return coreOne(0u64) }
   val t = this.ts[id].share()
   var r = Buf<U64>()
@@ -731,11 +790,19 @@ partial fun TypePool.heapOffsets(&mut this, env: &Buf<DataDef>, id: U64, reset: 
   r
 }
 partial fun TypePool.isHeapEnum(&mut this, env: &Buf<DataDef>, id: U64): Bool {
+  if (!this.ts[id].isAdt()) { return false }
+  val known = this.known(id,TM_ENUM)
+  if (known != 0u64) { return known == 2u64 }
+  val missing = this.missing
+  val yes = this.heapEnumIn(env,id)
+  this.keepIs(id,TM_ENUM,missing,yes)
+}
+partial fun TypePool.heapEnumIn(&mut this, env: &Buf<DataDef>, id: U64): Bool {
   val t = this.ts[id].share()
   if (t is Ty.Adt) {
     if (coreEq(t.name,b"std$Map") || coreEq(t.name,b"std$Set")) { return false }
     val d = this.enumDef(env,id)
-    if (d == null) { return false }
+    if (d == null) { this.missing += 1u64; return false }
     for (i in 0u64 until d.variants.len) {
       for (j in 0u64 until d.variants[i].fields.len) {
         if (d.variants[i].fields[j].boxed ||
@@ -748,6 +815,14 @@ partial fun TypePool.isHeapEnum(&mut this, env: &Buf<DataDef>, id: U64): Bool {
 partial fun TypePool.holdsHeap(&mut this, env: &Buf<DataDef>, id: U64): Bool =
   this.fieldHeap(env,id,false)
 partial fun TypePool.fieldHeap(&mut this, env: &Buf<DataDef>, id: U64, inEnum: Bool): Bool {
+  val what = if (inEnum) TM_PAYLOAD else TM_FIELD
+  val known = this.known(id,what)
+  if (known != 0u64) { return known == 2u64 }
+  val missing = this.missing
+  val yes = this.fieldHeapIn(env,id,inEnum)
+  this.keepIs(id,what,missing,yes)
+}
+partial fun TypePool.fieldHeapIn(&mut this, env: &Buf<DataDef>, id: U64, inEnum: Bool): Bool {
   if (this.isHeap(id)) { return true }
   if (inEnum) {
     if (this.handleOffsets(env,id).len > 0u64 || this.isHeapEnum(env,id)) { return true }
@@ -777,6 +852,13 @@ fun DropItem.shift(this, k: U64): DropItem = when (this) {
   is DropItem.Cell -> DropItem.Cell(this.off+k,this.content)
 }
 partial fun TypePool.dropItems(&mut this, env: &Buf<DataDef>, id: U64): Buf<DropItem> {
+  if (this.known(id,TM_DROPS) == 1u64) { return Buf<DropItem>() }
+  val missing = this.missing
+  val r = this.dropItemsIn(env,id)
+  this.keep(id,TM_DROPS,missing,if (r.len != 0u64) 1u64 else 0u64)
+  r
+}
+partial fun TypePool.dropItemsIn(&mut this, env: &Buf<DataDef>, id: U64): Buf<DropItem> {
   var r = Buf<DropItem>()
   if (this.isHeapBuf(env,id)) { r.push(DropItem.Enm(0u64,id)); return r }
   if (this.isHeap(id)) { r.push(DropItem.Handle(0u64)); return r }
