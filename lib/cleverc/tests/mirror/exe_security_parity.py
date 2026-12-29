@@ -278,7 +278,8 @@ def part4():
     else: skip("Seatbelt (macOS)")
     for name, sig in [("Jit", "io: Io, jit: Jit"), ("Threads", "io: Io, threads: Threads"), ("NativeAddon", "io: Io, addon: NativeAddon")]:
         r = cleverc(program("cap" + name, f"fun main({sig}) {{ }}\n"), W / "x", "--sandbox"); check(f"--sandbox refuses a main with {name}", r.returncode != 0 and r.stderr.startswith("--sandbox: ") and name in r.stderr, r.stderr.strip())
-    r = cleverc("tests/sandbox/ports.clvr", W / "x"); check("an @sandbox(..) policy is refused, not ignored", r.returncode != 0 and "@sandbox(..)" in r.stderr, r.stderr.strip())
+    for flags in [[], ["--sandbox"], ["--print-sandbox"]]:
+        r = cleverc("tests/sandbox/ports.clvr", W / "x", *flags); check(f"an @sandbox(..) policy is refused, not ignored {' '.join(flags)}", r.returncode != 0 and r.stdout == "" and "@sandbox(..)" in r.stderr, r.stderr.strip())
 # ---- 5. @limits and stack bounds ----
 def part5():
     heap = W / "heap.clvr"
