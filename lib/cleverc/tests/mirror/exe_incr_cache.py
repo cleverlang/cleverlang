@@ -42,6 +42,17 @@ fun sameA(n: U64): U64 = leaf(n) *% 9
 fun sameB(n: U64): U64 = leaf(n) *% 10
 fun checked(x: U64): U64 = Small(x).v +% 1
 fun text(n: U64): String = "n=${n}"
+fun seed(x: U64): U64 = x *% 3
+const SEED: U64 = seed(5)
+fun seeded(x: U64): U64 = x +% SEED
+private fun hidden(x: U64): U64 = leaf(x) ^ 77
+fun Item.worth(&this): U64 = hidden(this.id) *% 5
+partial fun name(n: U64): Bytes {
+  var b = Bytes()
+  b.append(b"name ")
+  b.push((n % 10).truncU8() + 48)
+  b
+}
 '''
 MAIN = '''package shop
 partial fun main(io: Io) {
@@ -54,6 +65,8 @@ partial fun main(io: Io) {
   io.out.println("kind ${weight(Kind.Plain)} ${weight(Kind.Heavy)} ${up(9)}".utf8)
   io.out.println("same ${sameA(2)} ${sameB(2)}".utf8)
   io.out.println(text(8).utf8)
+  io.out.println("seeded ${seeded(1)} ${items[1].worth()}".utf8)
+  io.out.println(name(4))
   io.out.println("many ${many(3)}".utf8)
 }
 '''
@@ -87,6 +100,29 @@ EDITS = [
     ("lines shift", "calc.clvr", "package shop\n", "package shop\n// a comment\n\n\n", 1),
     ("back to the original", None, None, None, .6),
 ]
+# The same, and whether the front end may compile a slice of the program (slice.clvr): it must, or
+# it must not. None: either.
+SLICES = [
+    ("body", "calc.clvr", "h >> 7", "h >> 9", True),
+    ("the same body again", "calc.clvr", "h >> 9", "h >> 10", True),
+    ("a new literal", "calc.clvr", 'b"name "', 'b"another name "', True),
+    ("a literal the program has", "calc.clvr", 'b"another name "', 'b"name "', True),
+    ("private function", "calc.clvr", "leaf(x) ^ 77", "leaf(x) ^ 78", True),
+    ("method", "calc.clvr", "hidden(this.id) *% 5", "hidden(this.id) *% 6", True),
+    ("two functions", "calc.clvr", None, [("leaf(x) ^ 78", "leaf(x) ^ 79"), ("(b << 3)", "(b << 4)")], True),
+    ("a call of a function the program has", "calc.clvr", "(b << 4)", "small(b << 4)", True),
+    ("without the call", "calc.clvr", "small(b << 4)", "(b << 4)", None),
+    ("function that a constant uses", "calc.clvr", "x *% 3", "x *% 4", False),
+    ("constant's function behind another", "calc.clvr", "fun seed(x: U64): U64 = x *% 4", "fun seed(x: U64): U64 = seed2(x)\nfun seed2(x: U64): U64 = x *% 6", False),
+    ("the other", "calc.clvr", "x *% 6", "x *% 7", False),
+    ("a trap appears", "calc.clvr", "leaf(n) *% 9", "leaf(n) / n", None),
+    ("recursion appears", "calc.clvr", "if (n == 0) 1u64 else n", "if (n == 0) 1u64 else up(n - 1)", False),
+    ("body in the group", "calc.clvr", "down(n / 2) +% 1", "down(n / 2) +% 3", None),
+    ("a function more", "calc.clvr", "fun seeded", "fun extra(x: U64): U64 = x\nfun seeded", False),
+    ("inline fun", "calc.clvr", "x *% SCALE", "(x +% 1) *% SCALE", False),
+    ("body after full builds", "calc.clvr", "h >> 10", "h >> 11", True),
+    ("main", "main.clvr", "many(3)", "many(4)", None),
+]
 
 def exe(out, src, flags, cache=None):
     cmd = [C, "exe", str(src / "main.clvr"), "-o", str(out), "--toolchain", ".", "--time", *flags]
@@ -112,7 +148,7 @@ def lane(level, target):
     def write():
         for f, t in now.items():
             if not (src / f).exists() or (src / f).read_text() != t: (src / f).write_text(t)
-    def step(why, least, cache=d / "c"):
+    def step(why, least, cache=d / "c", sliced=None):
         nonlocal bad
         try:
             write()
@@ -122,10 +158,12 @@ def lane(level, target):
             if a != b: raise AssertionError(f"not the clean image: {len(a)} and {len(b)} bytes")
             s = stats(text)
             if s is None: raise AssertionError("no [incr] line")
+            m = re.search(r"\[slice\] (.*): funcs=", text)
+            if sliced is not None and (m[1] == "used") != sliced: raise AssertionError(f"slice: {m[1]}")
             if s[1] < least * s[0]: raise AssertionError(f"hits {s[1]} of {s[0]}")
             if not target and HOST:
                 outputs[why] = subprocess.run([str(d / "a")], capture_output=True, text=True, timeout=20).stdout
-            lines.append(f"ok  {name}: {why}: {s[1]} of {s[0]} functions unchanged, {s[3]} compiled")
+            lines.append(f"ok  {name}: {why}: {s[1]} of {s[0]} functions unchanged, {s[3]} compiled; slice {m[1]}")
         except AssertionError as e:
             bad += 1
             lines.append(f"BAD {name}: {why}: {e}")
@@ -144,15 +182,24 @@ def lane(level, target):
         for k, w in ((1, "function body"), (2, "inline fun body"), (3, "signature"), (5, "const")):
             if seen[k] == seen[k - 1]: bad += 1; lines.append(f"BAD {name}: {w}: the output did not change")
         if outputs["back to the original"] != outputs["cold"] or want is None: bad += 1; lines.append(f"BAD {name}: output of the original\n{seen[0]}")
-    # a damaged or foreign pack is no pack
+    now = dict(FILES)
+    step("bodies: original", 0)
+    for why, f, old, new, sliced in SLICES:
+        for a, b in [(old, new)] if old else new:
+            assert a in now[f], (why, a)
+            now[f] = now[f].replace(a, b, 1)
+        step(f"bodies: {why}", 0, sliced=sliced)
+    now = dict(FILES)
+    step("bodies: back to the original", 0)
+    # a damaged or foreign pack or snapshot is none
     for p in (d / "c").glob("incr-*"):
         good = p.read_bytes()
         now["calc.clvr"] = CALC.replace("h >> 7", "h >> 5")
-        p.write_bytes(good[:len(good) // 2]); step("pack cut short", 0)
+        p.write_bytes(good[:len(good) // 2]); step(f"{p.suffix} cut short", 0)
         now["calc.clvr"] = CALC.replace("h >> 7", "h >> 6")
-        good = bytearray(p.read_bytes()); good[len(good) // 2] ^= 1; p.write_bytes(good); step("a bit of the pack flipped", 0)
+        good = bytearray(p.read_bytes()); good[len(good) // 2] ^= 1; p.write_bytes(good); step(f"a bit of {p.suffix} flipped", 0)
         now["calc.clvr"] = CALC
-        p.write_bytes(b""); step("pack empty", 0)
+        p.write_bytes(b""); step(f"{p.suffix} empty", 0)
     # an error leaves the cache usable
     now["calc.clvr"] = CALC.replace("h >> 7", "h >> nothing")
     write()

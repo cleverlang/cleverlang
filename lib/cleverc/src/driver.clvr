@@ -35,19 +35,20 @@ partial fun PhaseTimes.show(&this,err: &mut Out) {
 }
 // direct: the module goes to lib/nat in this process, which has its own optimizer. incr: and only
 // the functions that changed (flow/nat_incr.clvr), so mirrorFlow ends after lowering
+// with all functions
 data MirrorOptions(val root: String,val target: String,val optimize: Bool,val requireNoAbort: Bool,val cache: String = "",val dev: Bool = false,val jobs: U64 = 32,val direct: Bool = false,val incr: Bool = false)
 partial fun MirrorOptions.store(&this,c: &mut Clock): PreludeStore {
   val dir = if (this.cache == "") "${this.root}lib/cleverc/out" else this.cache.share()
   PreludeStore(dir,".tmp${c.now()}")
 }
-suspend fun mirrorFrontend(fs: &mut Fs,src: &String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<ElabOutput,String> {
-  val input = wireParse(src,opts.jobs)?
+suspend fun mirrorFrontend(fs: &mut Fs,src: &String,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,facts: &mut PassFacts): Result<ElabOutput,String> {
+  val input = wireParse(src,opts.jobs,Buf<String>())?
   val dtparse = t.tick(c); t.parse += dtparse
   val p = wirePreludes(fs,opts.root,src,input,opts.store(c))?
   val dtpreludes = t.tick(c); t.preludes += dtpreludes
-  mirrorCheck(p,opts,c,t)
+  mirrorCheck(p,opts,c,t,facts)
 }
-suspend fun mirrorCheck(p: Parsed,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<ElabOutput,String> {
+suspend fun mirrorCheck(p: Parsed,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes,facts: &mut PassFacts): Result<ElabOutput,String> {
   val target = mpPlatformOfCross(opts.target) ?: return Err("invalid platform")
   var parsed = p
   val hooks = wireSurface(parsed)?
@@ -58,14 +59,17 @@ suspend fun mirrorCheck(p: Parsed,opts: &MirrorOptions,c: &mut Clock,t: &mut Pha
   if (raw is Err) { return Err(String(raw.error.share())) }
   val x = raw!!
   val dtelab = t.tick(c); t.elab += dtelab
-  val result = wirePasses(x.arena,x.program,opts.optimize,opts.jobs)
+  facts.evaluated = x.arena.evaluated.share()
+  val result = wirePasses(x.arena,x.program,opts.optimize,opts.jobs,facts)
   val dtpasses = t.tick(c); t.passes += dtpasses
   result
 }
-suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> {
+suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> =
+  mirrorFlowOf(fs,checked,wireEnv(checked.arena,checked.program),opts,c,t)
+suspend fun mirrorFlowOf(fs: &mut Fs,checked: &ElabOutput,whole: MfEnv,opts: &MirrorOptions,c: &mut Clock,t: &mut PhaseTimes): Result<FModule,String> {
   val triple = if (opts.target == "darwin-arm64") b"arm64-apple-macos15.0"
     else if (opts.target == "linux-arm64") b"aarch64-unknown-linux-gnu" else b"x86_64-unknown-linux-gnu"
-  var env = wireEnv(checked.arena,checked.program)
+  var env = whole
   val options = mfOptOptions()
   env.core.program.concSeed = options.seed
   var m = mfEmptyModule(Bytes())
@@ -101,7 +105,7 @@ suspend fun mirrorFlow(fs: &mut Fs,checked: &ElabOutput,opts: &MirrorOptions,c: 
   if (err.len != 0) { return Err(String(err)) }
   val gpu = wireGpu(env,m,notes)
   if (gpu.len != 0) { return Err(String(gpu)) }
-  if (opts.direct && !opts.requireNoAbort) { m = natEntryUnit(m) }
+  if (opts.direct && !opts.requireNoAbort && !opts.incr) { m = natEntryUnit(m) }
   val dtlower = t.tick(c); t.lower += dtlower
   if (opts.incr) { return Ok(m) }
   if (opts.optimize) {

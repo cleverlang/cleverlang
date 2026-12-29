@@ -137,7 +137,7 @@ partial fun alignUp(x: U64, a: U64): U64 = (x + a - 1u64) / a * a
 
 // ---- SHA-256 (FIPS 180-4) of b[off .. off+n): the raw 32-byte digest, for code signatures -----
 
-partial fun shaK(i: U64): U32 {
+partial fun shaTable(): Buf<U32> {
   val k = [0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
     0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
     0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
@@ -146,7 +146,9 @@ partial fun shaK(i: U64): U32 {
     0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
     0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
     0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32]
-  k[i]
+  var b = Buf<U32>.withCapacity(64u64)
+  for (i in 0u64 until 64u64) { b.push(k[i]) }
+  b
 }
 
 partial fun rotr32(x: U32, n: U32): U32 = (x >> n) | (x << (32u32 - n))
@@ -160,17 +162,13 @@ partial fun sha256Into(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>) {
   while (tail.len % 64u64 != 56u64) { tail.push(0u8) }
   val bits = n *% 8u64
   for (i in 0u64 until 8u64) { tail.push((bits >> (56u64 - 8u64 * i)).truncU8()) }
+  val ks = shaTable()
   var w = [0u32; 64]
   val nblk = full / 64u64 + tail.len / 64u64
   for (blk in 0u64 until nblk) {
     for (t in 0u64 until 16u64) {
       val p = blk * 64u64 + 4u64 * t
-      var bs = [0u8; 4]
-      for (j in 0u64 until 4u64) {
-        val q = p + j
-        bs[j] = if (q < full) src[off + q] else tail[q - full]
-      }
-      w[t] = (bs[0].toU32() << 24u32) | (bs[1].toU32() << 16u32) | (bs[2].toU32() << 8u32) | bs[3].toU32()
+      w[t] = if (p < full) src.loadBe32(off + p) else tail.loadBe32(p - full)
     }
     for (t in 16u64 until 64u64) {
       val x = w[t - 15u64]
@@ -190,7 +188,7 @@ partial fun sha256Into(src: &Bytes, off: U64, n: U64, out: &mut Buf<U8>) {
     for (t in 0u64 until 64u64) {
       val s1 = rotr32(ee, 6u32) ^ rotr32(ee, 11u32) ^ rotr32(ee, 25u32)
       val ch = (ee & ff) ^ (~ee & gg)
-      val t1 = hh +% s1 +% ch +% shaK(t) +% w[t]
+      val t1 = hh +% s1 +% ch +% ks[t] +% w[t]
       val s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
       val mj = (a & bb) ^ (a & cc) ^ (bb & cc)
       val t2 = s0 +% mj

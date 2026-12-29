@@ -36,7 +36,7 @@ child process, no clang, linker or `codesign`.
 | `--dev`, `-O1`; `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 1 or 2. |
 | `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
 | `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
-| `--cache DIR` | Per-function Flow cache, prelude images and the tickets of whole builds |
+| `--cache DIR` | Per-function Flow cache, prelude images, the tickets of whole builds, and what `exe` keeps per function (below) |
 | `--jobs N` | Upper bound on the threads for parsing, core checks, Linear and `lib/nat` (default 32; `lib/nat` uses at most 12). The output does not depend on it. Small modules use one. |
 
 `lib/nat` gets its SSA module straight from Flow, without NatIR text. Its
@@ -54,6 +54,34 @@ dependencies has no ticket. The ticket holds `natBuildId`, a hash of the sources
 of `cleverc` and `lib/nat` that `scripts/embed_nat_rt.py` writes: **run the script
 after changing either**, or use a fresh cache directory, because a compiler cannot
 see that its own code is newer than the constant says.
+
+When something did change, `exe --cache DIR` at `-O0`, `--dev` and `-O2` for the native
+targets compiles only what the edit reaches. The image is the clean build's, byte
+for byte. `DIR` has two files per program, target and level:
+
+- `incr-*.pack`, the back end (`lib/nat/src/incr.clvr`, `src/flow/nat_incr.clvr`): machine code
+  and inliner decisions by the SHA-256 of a function's lowered Flow. Layouts,
+  constants, checks, trait instances and callee signatures are all in the lowered code, so
+  whatever changes them changes the digest. A caller also depends on the digests of what
+  was inlined into it.
+- `incr-*.snap`, the front end (`src/slice.clvr`, `src/slice_build.clvr`): the last source and its
+  lowered functions. When the edit stays in the bodies of plain functions, the
+  front end compiles only a slice: those functions, what they call, and all
+  declarations. The slice of the old source must reproduce the recorded digests, and the new
+  one must differ from it in the edited functions alone.
+
+Everything else runs the whole front end and still reuses the machine code: an edit of a signature,
+type, constant, import, `inline`, generic or `suspend` function, contract or `main`; a function
+that constants are computed with; new functions; a change of effects or recursion; and
+functions that use more than about a quarter of the program. Programs with `generate`
+lines always do. `--time` says which it was (`[slice]`) and what was reused (`[incr]`).
+`tests/mirror/exe_incr_cache.py` compares each kind of edit with a clean build.
+
+| ms, M-series laptop under load | no cache | first build | first edit | next edits | unchanged | full front end |
+| --- | --- | --- | --- | --- | --- | --- |
+| SHA-256 kernel `--dev` / `-O2` | 18 / 19 | 45 / 80 | 14 / 14 | 10 / 10 | 3 / 3 | |
+| `lib/nat` `--dev` / `-O2` | 820 / 1047 | 919 / 1194 | 211 / 224 | 120 / 130 | 3 / 3 | |
+| `cleverc` `--dev` / `-O2` | 6479 / 9852 | 6660 / 10236 | 406 / 474 | 273 / 340 | 4 / 4 | 3750 / 4100 |
 
 `run FILE [options] [-- ARGS]` is `exe --dev` into the cache (`--cache`, else
 `lib/cleverc/out/run`) and then the program, with its exit status. It goes

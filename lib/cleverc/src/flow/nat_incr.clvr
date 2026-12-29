@@ -137,7 +137,8 @@ partial fun nkFunc(w: &mut Buf<U32>,bs: &Buf<Buf<FI>>,f: &FFunc,datas: &FlowInde
     nk64(w,f.locals[j].id)
     nkTy(w,f.locals[j].t)
     w.push((if (f.locals[j].mutable) 1u32 else 0u32) | (f.locals[j].hint.toU32() << 1))
-    nkText(w,f.locals[j].name)
+    // named after a literal, which has a number
+    if (!lprefix(f.locals[j].name,b"clv$bytes")) { nkText(w,f.locals[j].name) } else { nkText(w,b"clv$bytes") }
   }
   nkOptStr(w,f.exportName)
   nkOptStr(w,f.hw)
@@ -220,15 +221,24 @@ partial fun natStub(f: &FFunc,body: U64): FFunc {
   g.musttail = false
   g
 }
-partial fun natReduce(m: &FModule,sids: &Buf<U32>,x: &Incr): FModule {
+// The program: functions with their keys. packed: the functions of m are stubs, and bodies has the
+// encoding of each with its body.
+data NatInput(val m: FModule,val keys: Buf<U32>,val packed: Bool = false,val bodies: Buf<Bytes> = Buf<Bytes>())
+partial fun natReduce(input: &NatInput,sids: &Buf<U32>,x: &Incr): FModule {
+  val m = input.m.share()
   var out = FModule(m.triple.share(),Buf<Bytes>(),m.imports.share(),m.datas.share(),m.sites.share(),m.limits,m.secretFns.share(),Buf<FFunc>(),Buf<Buf<FI>>())
   out.bodies.push(Buf<FI>())
   for (j in 0u64 until m.funcs.len) {
     if (x.real[sids[j].toU64()] != 0) {
       var f = m.funcs[j].share()
-      f.body = mfCopyBody(m.bodies,f.body,out.bodies)
+      if (input.packed) {
+        var r = mfReader(input.bodies[j].share())
+        f = r.readFunc(512)
+        f.secretParams = r.readIds()
+        f.body = mfCopyBody(r.bodies,f.body,out.bodies)
+      } else { f.body = mfCopyBody(m.bodies,f.body,out.bodies) }
       out.funcs.push(f)
-    } else { out.funcs.push(natStub(m.funcs[j],0)) }
+    } else { out.funcs.push(if (input.packed) m.funcs[j].share() else natStub(m.funcs[j],0)) }
   }
   out
 }
@@ -270,13 +280,10 @@ partial fun natConfig(rt: &NatRuntime,m: &FModule,platform: &String,level: U64):
   incrDigest(w,0,d)
   d
 }
-// input: the program after lowering, cut to what clever_main reaches. old: the pack of the last
+// program: after lowering, cut to what clever_main reaches. old: the pack of the last
 // build, if there is one.
-suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
-    t: &mut NatStats,old: Bytes,inc: &mut NatIncr): Result<Bytes,String> {
-  val target = natTarget(platform)
-  val t0 = c.now()
-  var x = incrOpen(old,natConfig(rt,input,platform,level))
+// the digests of all functions, 4 words each
+suspend fun natKeys(input: &FModule,jobs: U64): Buf<U32> {
   val digests = natDataDigests(input)
   var datas = flowIndex(input.datas.len)
   for (j in 0u64 until input.datas.len) { datas.add(input.datas[j].name) }
@@ -289,6 +296,14 @@ suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &
       at += 5
     }
   }
+  keys
+}
+suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program: &NatInput,args: &Buf<Bytes>,platform: &String,level: U64,jobs: U64,
+    t: &mut NatStats,old: Bytes,inc: &mut NatIncr): Result<Bytes,String> {
+  val target = natTarget(platform)
+  val t0 = c.now()
+  val input = program.m.share()
+  var x = incrOpen(old,natConfig(rt,input,platform,level))
   var sids = Buf<U32>()
   var dirty = Buf<U32>()
   var body = Buf<U32>()
@@ -300,7 +315,7 @@ suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &
   for (j in 0u64 until input.funcs.len) {
     val s = x.sid(input.funcs[j].name)
     sids.push(s)
-    x.setKey(s,keys,4*j)
+    x.setKey(s,program.keys,4*j)
     if (x.valid[s.toU64()] == 0) { dirty.push(s) }
     else {
       inc.hits += 1
@@ -308,10 +323,10 @@ suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &
     }
   }
   x.expand(dirty,body)
-  t.keys = c.now()-t0
+  t.keys += c.now()-t0
   while (true) {
     inc.tries += 1
-    val r = natTry(fs,c,rt,input,args,target,level,jobs,t,sids,x,inc)
+    val r = natTry(fs,c,rt,program,args,target,level,jobs,t,sids,x,inc)
     if (r is Err) { return Err(r.error.share()) }
     val image = r!!
     if (image != null) { inc.x = x; return Ok(image.share()) }
@@ -323,7 +338,7 @@ suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &
   Err("nat: unreachable")
 }
 // one attempt; null: x.needDirty and x.needBody name functions whose bodies it lacked
-suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FModule,args: &Buf<Bytes>,target: U64,level: U64,jobs: U64,
+suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &NatInput,args: &Buf<Bytes>,target: U64,level: U64,jobs: U64,
     t: &mut NatStats,sids: &Buf<U32>,x: &mut Incr,inc: &mut NatIncr): Result<Bytes?,String> {
   val t0 = c.now()
   x.needDirty = Buf<U32>()
