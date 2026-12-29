@@ -175,18 +175,21 @@ partial fun mnRewriteFunc(ir: &mut MpIR, ps: &Buf<MpPair>, f: &MpFunc, didChange
     f.hostSig.share()
   )
 }
-suspend fun mpNativeApplyMut(p: &mut MpProgram, jobs: U64) {
+// Returns the functions it changed.
+suspend fun mpNativeApplyMut(p: &mut MpProgram, jobs: U64): Buf<U64> {
   val ps = mnPairs(p)
-  if (ps.len == 0) { return }
+  var out = Buf<U64>()
+  if (ps.len == 0) { return out }
   val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_CALLSIN, mpPairMap(ps)), jobs)
   for (i in 0u64 until p.funcs.len) {
     if (scan.has(i)) {
       val f = p.funcs[i].share()
       var didChange = false
       val nf = mnRewriteFunc(p.ir, ps, f, didChange)
-      if (didChange) { p.funcs[i] = nf }
+      if (didChange) { p.funcs[i] = nf; out.push(i) }
     }
   }
+  out
 }
 partial fun mpNativeApply(p: &MpProgram): MpProgram {
   val ps = mnPairs(p)
@@ -218,7 +221,27 @@ partial fun mnSameNames(group: &Buf<String>, names: &Buf<String>): Bool {
   for (i in 0u64 until names.len) { if (group[i] != names[i]) { return false } }
   true
 }
-suspend fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>, jobs: U64): String {
+// the graph once the alternatives take the calls
+partial fun mnSwapped(fs: &Buf<MpFunc>, g: &MrGraph, pairs: &Buf<MpPair>): MrGraph {
+  val ix = mpFuncMap(fs)
+  var to = Buf<U64>()
+  for (i in 0u64 until fs.len + 1) { to.push(i) }
+  for (k in 0u64 until pairs.len) {
+    // the first of the pairs of a name counts
+    val j = pairs.len - 1 - k
+    val alt = ix.find(pairs[j].value)
+    to[ix.find(pairs[j].name) - 1] = if (alt == 0) fs.len else alt - 1
+  }
+  var out = g.share()
+  for (i in 0u64 until fs.len) {
+    for (j in 0u64 until g.edges[i].len) {
+      val e = g.edges[i][j]
+      if (to[e] != e) { out.edges[i][j] = to[e] }
+    }
+  }
+  out
+}
+suspend fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>, has: &MpHas, jobs: U64): String {
   val pairs = mnPairs(p)
   if (pairs.len == 0) { return "" }
   val before = mpGraph(p.ir, p.funcs, true, jobs)
@@ -234,16 +257,7 @@ suspend fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>, jobs: U64): Stri
       ) }
     }
   }
-  // Append the substituted bodies to the arena for the check, then remove them.
-  val nodeMark = p.ir.nodes.len
-  val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_CALLSIN, mpPairMap(pairs)), jobs)
-  var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
-  for (i in 0u64 until p.funcs.len) {
-    val old = p.funcs[i].share()
-    var didChange = false
-    fs.push(if (scan.has(i)) mnRewriteFunc(p.ir, pairs, old, didChange) else old)
-  }
-  val graph = mpGraph(p.ir, fs, true, jobs)
+  val graph = mnSwapped(p.funcs, before, pairs)
   val cs = mpSccs(graph)
   for (i in 0u64 until cs.len) {
     val comp = cs[i].share()
@@ -265,6 +279,16 @@ suspend fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>, jobs: U64): Stri
         }
       }
     }
+  }
+  if (!has.par) { return "" }
+  // Append the substituted bodies to the arena for the check, then remove them.
+  val nodeMark = p.ir.nodes.len
+  val scan = mpScan(p.ir, p.funcs, mpQueryOf(MQ_CALLSIN, mpPairMap(pairs)), jobs)
+  var fs = Buf<MpFunc>.withCapacity(p.funcs.len)
+  for (i in 0u64 until p.funcs.len) {
+    val old = p.funcs[i].share()
+    var didChange = false
+    fs.push(if (scan.has(i)) mnRewriteFunc(p.ir, pairs, old, didChange) else old)
   }
   val par = mpScan(p.ir, fs, mpHasPar(), jobs)
   var msg = ""

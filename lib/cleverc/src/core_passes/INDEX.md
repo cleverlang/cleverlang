@@ -10,30 +10,30 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 |---|---:|---|---|
 | `Derive.lean` | 994 | [`derive.clvr`](derive.clvr) 1391 | Complete |
 | `MapGen.lean` | 1311 | [`mapgen.clvr`](mapgen.clvr) 1350 | Complete |
-| `Mono.lean` | 594 | [`mono.clvr`](mono.clvr) 225, [`mono_data.clvr`](mono_data.clvr) 242, [`mono_map.clvr`](mono_map.clvr) 177, [`mono_share.clvr`](mono_share.clvr) 137, [`mono_types.clvr`](mono_types.clvr) 288 | Complete |
+| `Mono.lean` | 594 | [`mono.clvr`](mono.clvr) 225, [`mono_data.clvr`](mono_data.clvr) 242, [`mono_map.clvr`](mono_map.clvr) 180, [`mono_share.clvr`](mono_share.clvr) 137, [`mono_types.clvr`](mono_types.clvr) 288 | Complete |
 | `Instantiate.lean` | 424 | [`instantiate.clvr`](instantiate.clvr) 494 | Complete |
-| `ParOutline.lean` | 671 | [`par_outline.clvr`](par_outline.clvr) 509, [`par_events.clvr`](par_events.clvr) 359 | Complete |
-| `Moves.lean` | 638 | [`moves.clvr`](moves.clvr) 597, [`moves_program.clvr`](moves_program.clvr) 307 | Complete |
+| `ParOutline.lean` | 671 | [`par_outline.clvr`](par_outline.clvr) 508, [`par_events.clvr`](par_events.clvr) 359 | Complete |
+| `Moves.lean` | 638 | [`moves.clvr`](moves.clvr) 597, [`moves_program.clvr`](moves_program.clvr) 311 | Complete |
 | `Ownership.lean` | 421 | [`ownership.clvr`](ownership.clvr) 409, [`ownership_eq.clvr`](ownership_eq.clvr) 101 | Complete |
 | `Secrecy.lean` | 753 | [`secrecy.clvr`](secrecy.clvr) 571, [`secrecy_labels.clvr`](secrecy_labels.clvr) 180, [`secrecy_run.clvr`](secrecy_run.clvr) 361 | Complete |
-| `Caps.lean` | 446 | [`caps.clvr`](caps.clvr) 375, [`caps_run.clvr`](caps_run.clvr) 374 | Complete |
-| `Effects.lean` | 236 | [`effects.clvr`](effects.clvr) 209 | Complete |
+| `Caps.lean` | 446 | [`caps.clvr`](caps.clvr) 378, [`caps_run.clvr`](caps_run.clvr) 378 | Complete |
+| `Effects.lean` | 236 | [`effects.clvr`](effects.clvr) 216 | Complete |
 | `Hints.lean` | 61 | [`hints.clvr`](hints.clvr) 58 | Complete |
-| `Native.lean` | 147 | [`native.clvr`](native.clvr) 285 | Complete |
+| `Native.lean` | 147 | [`native.clvr`](native.clvr) 309 | Complete |
 | `Platform.lean` | 49 | [`platform.clvr`](platform.clvr) 16 | Complete |
 | `Recursion.lean` | 315 | [`recursion.clvr`](recursion.clvr) 322, [`recursion_graph.clvr`](recursion_graph.clvr) 176 | Complete |
 | `StackCost.lean` | 224 | [`stack_cost.clvr`](stack_cost.clvr) 292, [`stack_layout.clvr`](stack_layout.clvr) 109, [`stack_order.clvr`](stack_order.clvr) 54 | Complete |
-| `Strings.lean` | 67 | [`strings.clvr`](strings.clvr) 142 | Complete |
+| `Strings.lean` | 67 | [`strings.clvr`](strings.clvr) 143 | Complete |
 | `Tasks.lean` | 191 | [`tasks.clvr`](tasks.clvr) 207 | Complete |
 | `Traits.lean` | 526 | [`traits.clvr`](traits.clvr) 351, [`traits_markers.clvr`](traits_markers.clvr) 322, [`traits_syntax.clvr`](traits_syntax.clvr) 234 | Complete |
 | `Actors.lean` | 53 | [`actors.clvr`](actors.clvr) 71 | Complete |
 | `Arenas.lean` | 207 | [`arenas.clvr`](arenas.clvr) 174 | Complete |
 | `RangeProofs.lean` | 809 | [`range_proofs.clvr`](range_proofs.clvr) 166, [`range_spec.clvr`](range_spec.clvr) 173 | Partial |
 | `Kernel.lean` | 60 | [`kernel.clvr`](kernel.clvr) 84 | Complete |
-| Parallel checks | — | [`checks.clvr`](checks.clvr) 103 | Support |
-| Reading every body on several threads | — | [`scan.clvr`](scan.clvr) 213 | Support |
+| Parallel checks | — | [`checks.clvr`](checks.clvr) 85 | Support |
+| Reading every body on several threads | — | [`scan.clvr`](scan.clvr) 233 | Support |
 | Types a pass changes | — | [`keep.clvr`](keep.clvr) 18 | Support |
-| Shared interfaces | — | [`common.clvr`](common.clvr) 101, [`core.clvr`](core.clvr) 220 | Support |
+| Shared interfaces | — | [`common.clvr`](common.clvr) 101, [`core.clvr`](core.clvr) 258 | Support |
 | Total | 9197 | 11544 | |
 
 ## Driver order
@@ -52,7 +52,7 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 - `MpIR(tys, nodes, values)` stores type, node and value IDs starting at 1. ID 0 is absent. Buffer subscripts, field and variant numbers, discriminants and graph vertices are zero-based where the original uses zero-based indices. No pointer identity is required for types or places. Use `mpTyEq` and `mpNodeEq` for structural equality.
 - `MpTy(kind, name, w, n, fast, args)` uses Core tags `bool`, `uint`, `sint`, `float`, `unit`, `array`, `record`, `vec`, `slice`, `tuple`, `adt`, `buf`, `tvar`, `str`, `rawPtr`. Use bit widths for `w`, array length or lane count for `n`, and a single argument for array, slice or buffer elements. A vector stores the lane width in `w`. Use empty, false or zero for unused fields. Represent Bytes as a buffer of U8. Keep the names `std$Map`, `std$Set` and the original generic type names.
 - `MpValue` uses the value constructor tag, width, scalar bits, name, type ID, ordered children and byte payload as applicable. The recursive cases for data instantiation are `array`, `record` and `variant`. Arrays, buffers and slices carry element types. Preserve buffer and slice payloads during type substitution.
-- `MpNode(ty, pos, form, kids)` stores the explicit result type on each expression and place, the declared type on a let and the element type on a chunk binding. Use type ID 0 for all other wrappers and statements. Only constructors with a Lean position carry a position. Others, including blocks, have `MpPos(0, 0)`. Use the original position for statements and for `Binary`, `Call`, `Index`, `SliceOp`, `UnwrapFail`, `PIndex`, `Sub` and `Records`.
+- `MpNode(ty, pos, form, kids)` stores the explicit result type on each expression and place, the declared type on a let and the element type on a chunk binding. Use type ID 0 for all other wrappers and statements. Only constructors with a Lean position carry a position. Others, including blocks, have `MpPos(0, 0)`. `kids` holds up to two IDs in the node itself; read them with `kids[i]` and `kids.len`. `SliceOp` keeps its operation in `ops[0]`, outside the node. Use the original position for statements and for `Binary`, `Call`, `Index`, `SliceOp`, `UnwrapFail`, `PIndex`, `Sub` and `Records`.
 - `MpForm` keeps nonrecursive fields. The constructor tags for operators, casts, intrinsics and slice operations retain Lean spelling, including signed and checked variants. `MpOp` packs the width, lane count, endian and element flags, literal bytes, queried type or atomic operation. Borrow modes are `own`, `ref`, `refMut`. Chunk parallelism uses `seq`, `cpu`, `gpu`. Empty names in `LetTuple` discard a component.
 - `mpWalk` visits expressions in preorder through every wrapper and statement, following `Walk.foldExpr`. `mpCode` lists preconditions, body if present, then optionally decreases expressions. `mpCallees` deduplicates separately within each root. `mpFuncIdx` and `mpDataIdx` return the first match plus one or 0. The spawn check builds the last-definition table used in Moves.
 - `MpFunc` groups attributes in `MpFlags`. `pres`, `posts` and `decreasesList` represent requires, ensures and decreases. `MpBinding.ty` stores a label ID in `bindLabels`. `MpInst(name, generic, args)` records the full instance name, source declaration and ordered type arguments. Keep declaration-level host signatures through subsequent rewrites.
@@ -124,8 +124,9 @@ The generators return source bytes. `mgCoreInfo` and `mgCoreTyText` read type ID
 
 ## Checks on several threads
 
-Ownership, moves and the secrecy scan only read the program, so `mpChecksRun` and
-`mpSecrecyCheck` run them as tasks. Each task takes the next block of functions from an atomic
+Ownership, moves and the secrecy scan only read the program, so `wireChecksRestore`
+(`../wire/passes.clvr`) and `mpSecrecyCheck` run them as tasks. The former turns the program back
+into core on the main task at the same time. Each task takes the next block of functions from an atomic
 counter. The error of the first function in program order wins, so messages do not depend on
 `jobs`. Code that runs in a task must not take a reference to data it borrows: compare strings
 with `mpSame`, look names up with `MpNameMap.lookup`, and read `.utf8` of an `mpCopy` only.
@@ -199,7 +200,7 @@ partial fun mpMapFunc(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, f: &MpFunc, c
 partial fun mpInstantiateRun(p: &MiProgram): Result<MiProgram, String>
 
 // ParOutline
-partial fun mpParRun(p: MpProgram): Result<MpProgram, String>
+partial fun mpParRun(p: MpProgram, has: &MpHas): Result<MpProgram, String>
 partial fun mpParRunGenerics(p: MpProgram): Result<MpProgram, String>
 partial fun mpParSequential(p: MpProgram): MpProgram
 partial fun mpParRwE(ir: &mut MpIR, st: &mut MpParState, c: &MpParCtx, id: U64): Result<U64, String>
@@ -217,7 +218,8 @@ partial fun mpHeapExpr(ir: &MpIR, env: &Buf<Bool>, id: U64): Bool
 partial fun mpHeapStmt(ir: &MpIR, env: &Buf<Bool>, id: U64): Bool
 
 // Ownership
-suspend fun mpChecksRun(p: &MpProgram, jobs: U64): String
+partial fun ckStart(p: &MpProgram): CkInput
+suspend fun ckFinish(p: &MpProgram, c: &CkInput, has: &MpHas, parts: &Buf<Bytes>, jobs: U64): String
 partial fun moFunc(p: &MpProgram, funcIx: &MpNameMap, f: &MpFunc): String
 partial fun moMentions(ir: &MpIR, r: &String, id: U64): Bool
 partial fun moWrites(ir: &MpIR, r: &String, id: U64): Bool
@@ -234,7 +236,7 @@ partial fun mpReceivesWorld(w: &McWorld, entry: &MpFunc, name: &String): Bool
 
 // Effects
 partial fun mpEffectsInfer(p: &MpProgram): Buf<MeEffect>
-partial fun mpEffectsRun(p: &MpProgram): Result<MpProgram, String>
+suspend fun mpEffectsRun(input: MpProgram, jobs: U64, has: &mut MpHas): Result<MpProgram, String>
 partial fun mpEffectsRender(p: &MpProgram): String
 
 // Hints
@@ -244,8 +246,9 @@ partial fun mpHintsEraseClaims(p: MpProgram): MpProgram
 partial fun mpHintsErase(p: MpProgram): MpProgram
 
 // Native
-partial fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>): String
+suspend fun mpNativeCheck(p: &mut MpProgram, ls: &Buf<MsLabel>, has: &MpHas, jobs: U64): String
 partial fun mpNativeApply(p: &MpProgram): MpProgram
+suspend fun mpNativeApplyMut(p: &mut MpProgram, jobs: U64): Buf<U64>
 
 // Platform
 partial fun mpHostFor(os: &String, target: &String): MpPlatform

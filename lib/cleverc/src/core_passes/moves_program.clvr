@@ -15,7 +15,7 @@ partial fun mvStaticLit(ir: &MpIR, id: U64): Bool {
   val x = ir.node(id)
   if (x.form is MpForm.SliceOp) {
     val f = x.form.share()
-    if (f is MpForm.SliceOp) { return f.op.kind == "bufLit" && x.kids.len == 0 }
+    if (f is MpForm.SliceOp) { return f.ops[0].kind == "bufLit" && x.kids.len == 0 }
   }
   if (x.form is MpForm.ArrayLit) {
     for (i in 0u64 until x.kids.len) { if (!mvStaticLit(ir, x.kids[i])) { return false } }
@@ -35,7 +35,7 @@ partial fun mvHeapWork(ir: &MpIR, env: &Buf<Bool>, id: U64, recv: Bool): Bool {
   if (f is MpForm.RefTemp) { if (mvStaticLit(ir, x.kids[0])) { return false } }
   if ((mpIsExpr(f) || f is MpForm.Let) && env[x.ty]) { return true }
   if (f is MpForm.SliceOp) {
-    val op = f.op.kind.share()
+    val op = f.ops[0].kind.share()
     if (op == "atomic" || mpRaw(op) || op == "bufResizeUninit" || op == "arena") { return true }
   }
   for (i in 0u64 until x.kids.len) {
@@ -51,7 +51,7 @@ partial fun mvHeapWhat(ir: &MpIR, env: &Buf<Bool>, id: U64): String {
     val x = ir.node(ids[i])
     val f = x.form.share()
     if (f is MpForm.SliceOp) {
-      val op = f.op.kind.share()
+      val op = f.ops[0].kind.share()
       if (op == "bufShare") { return "a `share()`" }
       if (op == "atomic") { return "an `Atomic` operation" }
       if (mpRaw(op) || op == "bufResizeUninit") { return "an unsafe operation" }
@@ -102,15 +102,19 @@ partial fun mvHeapFuncs(p: &MpProgram, env: &Buf<Bool>): Buf<String> {
   mpPropagate(calls, out)
   out
 }
+// position in the program plus one of an entry of a map of its n functions in reverse, or 0
+fun mvLast(n: U64, k: U64): U64 = if (k == 0) 0 else n + 1 - k
 partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
   // checkSpawnShares builds its index by insertion, so the last declaration
   // wins here. Program.findFunc? elsewhere returns the first declaration.
-  var funcs = Map<String, U64>()
-  for (i in 0u64 until p.funcs.len) { funcs.set(p.funcs[i].name, i + 1) }
+  val n = p.funcs.len
+  var names = Buf<String>.withCapacity(n)
+  for (i in 0u64 until n) { names.push(p.funcs[n - 1 - i].name.share()) }
+  val funcs = mpNameMap(names)
   var seen = Buf<MpBinding>()
   for (t in 0u64 until p.funcs.len) {
     val task = p.funcs[t].share()
-    if (task.flags.isSuspend && (funcs.get("${task.name}\$spawn") ?: 0u64) != 0) {
+    if (task.flags.isSuspend && funcs.find("${task.name}\$spawn") != 0) {
       for (i in 0u64 until task.params.len) {
         val cap = task.params[i].share()
         if (cap.mode != "own" && env[cap.ty]) {
@@ -120,7 +124,7 @@ partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
             val item = work.pop()!!
             var fresh = true
             for (j in 0u64 until seen.len) { if (seen[j].name == item.name && seen[j].ty == item.ty) { fresh = false } }
-            val a = funcs.get(item.name) ?: 0u64
+            val a = mvLast(n, funcs.find(item.name))
             if (fresh) { seen.push(item.share()) }
             if (fresh && a != 0 && item.ty < p.funcs[a - 1].params.len) {
               val param = p.funcs[a - 1].params[item.ty].name.share()
@@ -132,7 +136,7 @@ partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
                   val x = p.ir.node(ids[j])
                   val f = x.form.share()
                   if (f is MpForm.SliceOp) {
-                    if (f.op.kind == "bufShare") {
+                    if (f.ops[0].kind == "bufShare") {
                       for (k in 0u64 until mpSlicePlaces(p.ir, x)) {
                         if (mpRoot(p.ir, x.kids[k]) == param) {
                           val n = mpDisplay(cap.name)
@@ -158,7 +162,7 @@ partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
                         else if (k != 0) {
                           val b = f.callee.utf8
                           val member = mpPart(b, 11, b.len)
-                          val jx = funcs.get(member) ?: 0u64
+                          val jx = mvLast(n, funcs.find(member))
                           if (jx != 0) {
                             val total = p.funcs[jx - 1].params.len + k
                             work.push(MpBinding(
@@ -270,7 +274,7 @@ partial fun mvHasMark(p: &MpProgram): Bool {
   false
 }
 partial fun mvIsArena(f: &MpForm): Bool {
-  if (f is MpForm.SliceOp) { return mpSame(f.op.kind, "arena") }
+  if (f is MpForm.SliceOp) { return mpSame(f.ops[0].kind, "arena") }
   false
 }
 // for a program with parallel loops or their bodies

@@ -10,15 +10,18 @@ const MQ_CALLS: U8 = 0u8     // 1 if there is a `par(gpu)` loop, then each call:
 const MQ_FOUND: U8 = 1u8     // each callee that is in `names`
 const MQ_TYPES: U8 = 2u8     // its types in the order of mmFuncTys, each once
 const MQ_EFFECT: U8 = 3u8    // ME_ flags, number of calls in the body, their callees, those of `requires`
+// The nodes that have, themselves or below them, a type, a callee or a record name to be replaced; there
+// is a record too if only the signature has one
+const MQ_CHANGES: U8 = 4u8
 // The others only mark the functions that have
-const MQ_CHANGES: U8 = 4u8   // a type, a callee or a record name that is to be replaced
 const MQ_QUERY: U8 = 5u8     // a question about a type (mpQuery)
 const MQ_TYPED: U8 = 6u8     // an expression in the body with a type of `types`
 const MQ_PAR: U8 = 7u8       // a parallel loop in the body
 const MQ_CALLSIN: U8 = 8u8   // a call of one of `names`
-const MQ_ARENA: U8 = 9u8     // an `arena` block in the body
 const ME_TRAP: U64 = 1u64
 const ME_SHARED: U64 = 2u64
+const ME_PAR: U64 = 4u64       // a parallel loop
+const ME_ARENA: U64 = 8u64     // an `arena` block
 // types, by id, for MQ_CHANGES: does it stay as it is, and is it a record?
 const MT_KEPT: U8 = 1u8
 const MT_RECORD: U8 = 2u8
@@ -54,18 +57,14 @@ partial fun mqHit(ir: &MpIR, q: &MpQuery, f: &MpForm, x: &MpNode): Bool {
       is MpForm.PField -> { return !mqNamed(ir, q, ir.nodes[x.kids[0] - 1].ty, f.record) }
       is MpForm.Record -> { return !mqNamed(ir, q, x.ty, f.name) }
       is MpForm.LetTuple -> { for (i in 0u64 until f.names.len) { if (!mqKept(q, f.names[i].ty)) { return true } } }
-      is MpForm.SliceOp -> { return !mqKept(q, f.op.ty) }
+      is MpForm.SliceOp -> { return !mqKept(q, f.ops[0].ty) }
       else -> {}
     }
     return false
   }
   if (q.kind == MQ_QUERY) { return mpQuery(f) != 0 }
   if (q.kind == MQ_TYPED) { return x.ty != 0 && q.types[x.ty] != 0 && mpIsExpr(f) }
-  if (q.kind == MQ_ARENA) { return mvIsArena(f) }
-  if (q.kind == MQ_PAR) {
-    if (f is MpForm.ForChunks) { return !mpSame(f.par, "seq") }
-    return false
-  }
+  if (q.kind == MQ_PAR) { return mqIsPar(f) }
   if (f is MpForm.Call) { return q.names.lookup(f.callee) != 0 }
   false
 }
@@ -74,6 +73,20 @@ partial fun mqAny(ir: &MpIR, q: &MpQuery, id: U64): Bool {
   if (mqHit(ir, q, ir.nodes[id - 1].form, ir.nodes[id - 1])) { return true }
   for (i in 0u64 until ir.nodes[id - 1].kids.len) { if (mqAny(ir, q, ir.nodes[id - 1].kids[i])) { return true } }
   false
+}
+// MQ_CHANGES: appends the nodes to be replaced below id, and id if it is one
+partial fun mqDirty(ir: &MpIR, q: &MpQuery, id: U64, out: &mut Buf<U64>): Bool {
+  if (id == 0) { return false }
+  var hit = mqHit(ir, q, ir.nodes[id - 1].form, ir.nodes[id - 1])
+  for (i in 0u64 until ir.nodes[id - 1].kids.len) { if (mqDirty(ir, q, ir.nodes[id - 1].kids[i], out)) { hit = true } }
+  if (hit) { out.push(id) }
+  hit
+}
+// by node, 1 for those in the answers to MQ_CHANGES
+partial fun MpRecs.marks(&this, nodes: U64): Bytes {
+  var out = Bytes.zeros(nodes + 1)
+  for (i in 0u64 until this.at.len) { for (k in 0u64 until this.size(i)) { out[this.get(i, k)] = 1 } }
+  out
 }
 partial fun mqCall(q: &MpQuery, f: &MpForm, id: U64, gpu: &mut Bool, out: &mut Buf<U64>) {
   if (f is MpForm.Call) {
@@ -91,6 +104,12 @@ partial fun mqEffect(ir: &MpIR, q: &MpQuery, f: &MpForm, x: &MpNode, flags: &mut
   if (f is MpForm.Call) { out.push(q.names.lookup(f.callee)) }
   if (meTraps(ir, f, x)) { flags = flags | ME_TRAP }
   if (meShares(f)) { flags = flags | ME_SHARED }
+  if (mqIsPar(f)) { flags = flags | ME_PAR }
+  if (mvIsArena(f)) { flags = flags | ME_ARENA }
+}
+partial fun mqIsPar(f: &MpForm): Bool {
+  if (f is MpForm.ForChunks) { return !mpSame(f.par, "seq") }
+  false
 }
 partial fun mqEffects(ir: &MpIR, q: &MpQuery, id: U64, flags: &mut U64, out: &mut Buf<U64>) {
   if (id == 0) { return }
@@ -106,7 +125,7 @@ partial fun mqSigChanges(q: &MpQuery, f: &MpFunc): Bool {
 partial fun mqRoots(q: &MpQuery, f: &MpFunc): Buf<U64> {
   if (q.kind == MQ_QUERY || q.kind == MQ_FOUND) { return mpCode(f, true) }
   var out = mpOne(f.body)
-  if (q.kind == MQ_TYPED || q.kind == MQ_PAR || q.kind == MQ_ARENA || (q.kind == MQ_CALLS && !q.requires)) { return out }
+  if (q.kind == MQ_TYPED || q.kind == MQ_PAR || (q.kind == MQ_CALLS && !q.requires)) { return out }
   for (i in 0u64 until f.pres.len) { out.push(f.pres[i].clause) }
   if (q.kind == MQ_CALLS) { return out }
   for (i in 0u64 until f.posts.len) { out.push(f.posts[i].claim) }
@@ -141,7 +160,8 @@ partial fun mqFunc(ir: &MpIR, q: &MpQuery, f: &MpFunc, i: U64, seen: &mut Buf<U6
       if (gpu && q.kind == MQ_CALLS) { out[start + 2] = 1 }
     } else {
       keep = q.kind == MQ_CHANGES && mqSigChanges(q, f)
-      for (k in 0u64 until roots.len) { if (!keep && mqAny(ir, q, roots[k])) { keep = true } }
+      if (q.kind == MQ_CHANGES) { for (k in 0u64 until roots.len) { if (mqDirty(ir, q, roots[k], out)) { keep = true } } }
+      else { for (k in 0u64 until roots.len) { if (!keep && mqAny(ir, q, roots[k])) { keep = true } } }
     }
   }
   if (keep) { out[start + 1] = out.len - start - 2 } else { out.truncate(start) }

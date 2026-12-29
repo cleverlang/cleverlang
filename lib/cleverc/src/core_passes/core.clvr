@@ -14,6 +14,11 @@ data MpTy(
 )
 data MpOp(val kind: String, val w: U64, val n: U64, val bigEndian: Bool, val elems: Bool,
   val bytes: Bytes, val ty: U64, val atomicOp: String)
+partial fun mpOneOp(op: MpOp): Buf<MpOp> {
+  var ops = Buf<MpOp>()
+  ops.push(op)
+  ops
+}
 data MpBinding(val name: String, val ty: U64)
 enum MpForm {
   Lit(val value: U128), BoolLit(val value: Bool), UnitE, Var(val name: String, val mode: String),
@@ -25,10 +30,8 @@ enum MpForm {
   ),
   Index(val checked: Bool), Record(val name: String), ArrayLit, ArrayRepeat(val count: U64),
   Ite, Block, Unreachable, Prim(val prim: U64, val expect: Bool), Tuple, OfPlace,
-  SliceOp(
-    val op: MpOp,
-    val checked: Bool
-  ), Construct(val variant: U64), Cases(val hasDefault: Bool),
+  // ops has the one operation. It is large and few nodes have one, so it is not part of the node.
+  SliceOp(val ops: Buf<MpOp>, val checked: Bool), Construct(val variant: U64), Cases(val hasDefault: Bool),
   VariantField(val variant: U64, val field: U64), UnwrapFail,
   Arm(val variants: Buf<U64>), ValArg, RefArg, RefMutArg, RefTemp,
   PVar(val name: String, val mode: String), PConst(val name: String), PIndex(val checked: Bool),
@@ -42,7 +45,38 @@ enum MpForm {
   Ret, Expr, LetTuple(val names: Buf<MpBinding>), ForChunks(val par: String, val idx: String),
   While(val hasMeasure: Bool), Brk, Chunk(val name: String, val n: U64, val mode: String)
 }
-data MpNode(val ty: U64, val pos: MpPos, val form: MpForm, val kids: Buf<U64>)
+data MpNode(val ty: U64, val pos: MpPos, val form: MpForm, val kids: MpKids)
+// Children in their order. Most nodes have at most two, a and b, and need no memory of their own;
+// more has all of them otherwise.
+data MpKids(val len: U64, val a: U32, val b: U32, val more: Buf<U64>)
+fun mpNoKids(): MpKids = MpKids(0, 0, 0, Buf<U64>())
+operator fun MpKids.get(&this, i: U64): U64 =
+  if (this.len > 2) this.more[i] else if (i == 0) this.a.toU64() else this.b.toU64()
+partial fun MpKids.push(&mut this, id: U64) {
+  if (this.len == 0) { this.a = id.truncU32() }
+  else if (this.len == 1) { this.b = id.truncU32() }
+  else {
+    if (this.len == 2) { this.more = mpTwo(this.a.toU64(), this.b.toU64()) }
+    this.more.push(id)
+  }
+  this.len += 1
+}
+partial fun mpOneKid(id: U64): MpKids = MpKids(1, id.truncU32(), 0, Buf<U64>())
+partial fun mpKidsOf(ids: &Buf<U64>): MpKids {
+  var ks = mpNoKids()
+  for (i in 0u64 until ids.len) { ks.push(ids[i]) }
+  ks
+}
+partial fun MpKids.all(&this): Buf<U64> {
+  var ids = Buf<U64>.withCapacity(this.len)
+  for (i in 0u64 until this.len) { ids.push(this[i]) }
+  ids
+}
+partial fun mpSameKids(a: &MpKids, b: &MpKids): Bool {
+  if (a.len != b.len) { return false }
+  if (a.len > 2) { return mpSameIds(a.more, b.more) }
+  a.a == b.a && a.b == b.b
+}
 data MpValue(
   val kind: String,
   val w: U64,
@@ -110,6 +144,9 @@ data MpProgram(val ir: MpIR, val datas: Buf<MpData>, val funcs: Buf<MpFunc>, val
 partial fun MpIR.node(&this, id: U64): MpNode = this.nodes[id - 1].share()
 partial fun MpIR.ty(&this, id: U64): MpTy = this.tys[id - 1].share()
 partial fun MpIR.add(&mut this, ty: U64, p: MpPos, f: MpForm, kids: Buf<U64>): U64 {
+  this.put(ty, p, f, mpKidsOf(kids))
+}
+partial fun MpIR.put(&mut this, ty: U64, p: MpPos, f: MpForm, kids: MpKids): U64 {
   this.nodes.push(MpNode(ty, p, f, kids))
   this.nodes.len
 }
@@ -119,9 +156,10 @@ partial fun mpSameIds(a: &Buf<U64>, b: &Buf<U64>): Bool {
   true
 }
 // Node id with its children replaced. An unchanged node keeps its id.
-partial fun MpIR.keep(&mut this, id: U64, x: &MpNode, kids: Buf<U64>): U64 {
-  if (mpSameIds(x.kids, kids)) { return id }
-  this.add(x.ty, x.pos, x.form.share(), kids)
+partial fun MpIR.keep(&mut this, id: U64, x: &MpNode, kids: Buf<U64>): U64 = this.keepKids(id, x, mpKidsOf(kids))
+partial fun MpIR.keepKids(&mut this, id: U64, x: &MpNode, kids: MpKids): U64 {
+  if (mpSameKids(x.kids, kids)) { return id }
+  this.put(x.ty, x.pos, x.form.share(), kids)
 }
 // Passes that own their program detach its arena, so appending never copies it.
 partial fun MpProgram.takeIR(&mut this): MpIR {
@@ -148,11 +186,11 @@ partial fun mpCtFuncs(p: &MpProgram): Buf<MpFunc> {
   fs
 }
 partial fun mpFuncIdx(fs: &Buf<MpFunc>, name: &String): U64 {
-  for (i in 0u64 until fs.len) { if (fs[i].name == name) { return i + 1 } }
+  for (i in 0u64 until fs.len) { if (mpSame(fs[i].name, name)) { return i + 1 } }
   0
 }
 partial fun mpDataIdx(ds: &Buf<MpData>, name: &String): U64 {
-  for (i in 0u64 until ds.len) { if (ds[i].name == name) { return i + 1 } }
+  for (i in 0u64 until ds.len) { if (mpSame(ds[i].name, name)) { return i + 1 } }
   0
 }
 partial fun mpIsExpr(f: &MpForm): Bool = when (f) {

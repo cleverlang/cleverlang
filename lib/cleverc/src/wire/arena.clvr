@@ -67,15 +67,13 @@ partial fun restoreArena(ir: &MpIR,prims: &Buf<Prim>,labels: &Buf<Labels>): Wire
   for (i in 0u64 until ir.values.len) { r.a.values.push(restoreValue(ir.values[i],r.ts)) }
   r
 }
-// The same on top of the arena w was made from: only what the passes added is made again.
-partial fun restoreOver(ir: &MpIR,w: &WirePass,a: &CoreArena): WireRestore {
-  var r = WireRestore(coreArena(),mpOne(0),w.prims.share(),w.origin.share())
-  r.a.types = a.types.share()
-  r.a.labels = a.labels.share()
-  r.a.exprs = a.exprs.share()
-  r.a.places = a.places.share()
-  r.a.stmts = a.stmts.share()
+// The same on top of the arena w was made from: only what the passes added is made again. The caller
+// must not keep `a`, or the first new node copies all the others.
+partial fun restoreOver(ir: &MpIR,w: &WirePass,a: CoreArena): WireRestore {
   val n = a.types.ts.len
+  var r = WireRestore(a,mpOne(0),w.prims.share(),w.origin.share())
+  r.a.values = Buf<Value>()
+  r.a.evaluated = Buf<Bytes>()
   for (i in 0u64 until n) { r.ts.push(i) }
   for (i in n until ir.tys.len) {
     val t = restoreTy(ir.tys[i],r.ts)
@@ -99,11 +97,11 @@ partial fun restoreTuple(ts: &Buf<U64>,ns: &Buf<MpBinding>): Buf<TupleBind> {
 }
 partial fun WirePass.passCaseArm(&mut this,a: &CoreArena,x: &CaseArm): U64 {
   val child = this.passExpr(a,x.body)
-  this.ir.add(0,MpPos(0,0),MpForm.Arm(x.variants.share()),mpOne(child))
+  this.ir.put(0,MpPos(0,0),MpForm.Arm(x.variants.share()),mpOneKid(child))
 }
 partial fun WirePass.passChunkBind(&mut this,a: &CoreArena,x: &ChunkBind): U64 {
   val child = this.passPlace(a,x.src)
-  this.ir.add(x.elem+1,MpPos(0,0),MpForm.Chunk(String(x.name.share()),x.n,passBorrowMode(x.mode)),mpOne(child))
+  this.ir.put(x.elem+1,MpPos(0,0),MpForm.Chunk(String(x.name.share()),x.n,passBorrowMode(x.mode)),mpOneKid(child))
 }
 partial fun WirePass.passCallArg(&mut this,a: &CoreArena,x: CallArg): U64 {
   val child = when (x) {
@@ -118,7 +116,7 @@ partial fun WirePass.passCallArg(&mut this,a: &CoreArena,x: CallArg): U64 {
     is CallArg.Ref -> MpForm.RefArg
     is CallArg.RefMut -> MpForm.RefMutArg
   }
-  this.ir.add(0,MpPos(0,0),f,mpOne(child))
+  this.ir.put(0,MpPos(0,0),f,mpOneKid(child))
 }
 partial fun WireRestore.restoreCallArgs(&mut this,ir: &MpIR,x: &MpNode): Buf<CallArg> {
   var out = Buf<CallArg>()

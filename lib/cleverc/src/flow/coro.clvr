@@ -154,8 +154,38 @@ partial fun mfCoroDispatch(bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,site: U64): FFu
 }
 partial fun mfCoro(m: &mut FModule,susp: Buf<Bytes>,tasks: &Buf<Bytes>,seed: U64,actors: Buf<MfActor>,own: Buf<MfOwnRec>,fuse: Bool): Bytes {
   if (susp.len == 0) { return Bytes() }
-  val ns = mfNames(m)
   var ctx = MfCoroCtx(susp,Buf<Bytes>(),Buf<Bytes>(),actors,own)
+  val ns = mfNames(m)
+  val bad = mfCoroBegin(m,ns,ctx,tasks)
+  if (bad.len != 0) { return bad }
+  var wrappers = Buf<FFunc>()
+  if (fuse) {
+    for (j in 0u64 until m.funcs.len) {
+      if (mfNamed(ctx.susp,m.funcs[j].name) && mfWaitWrapper(ctx,m.bodies,m.funcs[j])) { wrappers.push(m.funcs[j].share()) }
+    }
+  }
+  var out = Buf<FFunc>()
+  for (j in 0u64 until m.funcs.len) {
+    val f = m.funcs[j].share()
+    if (mfNamed(ctx.susp,f.name)) {
+      if (ctx.fnids.len > 0) {
+        val err = mfCoroOne(m.bodies,ctx,f,wrappers,seed,out)
+        if (err.len > 0) { return err }
+      }
+    } else { out.push(f) }
+  }
+  mfCoroEnd(m,ns,ctx,out)
+  Bytes()
+}
+// what stands for the suspend function f
+partial fun mfCoroOne(bs: &mut Buf<Buf<FI>>,ctx: &MfCoroCtx,f: &FFunc,wrappers: &Buf<FFunc>,seed: U64,out: &mut Buf<FFunc>): Bytes {
+  val err = mfCoroTransform(bs,ctx,f,wrappers,out)
+  if (err.len > 0) { return err }
+  if (mfNamed(ctx.entries,f.name)) { mfCoroEntry(bs,f,seed,mfNameIndex(ctx.fnids,ll2(f.name,b"$body")),out) }
+  Bytes()
+}
+// entries, functions with a number and layouts of messages; reads the signatures of m only
+partial fun mfCoroBegin(m: &mut FModule,ns: &FlowIndex,ctx: &mut MfCoroCtx,tasks: &Buf<Bytes>): Bytes {
   var imps = Buf<FImport>()
   for (j in 0u64 until m.imports.len) {
     val n = m.imports[j].name.share()
@@ -180,23 +210,11 @@ partial fun mfCoro(m: &mut FModule,susp: Buf<Bytes>,tasks: &Buf<Bytes>,seed: U64
       ctx.actors[j].layouts.push(mfMsgLayout(m.funcs[z-1],a.offsets.len))
     }
   }
-  var wrappers = Buf<FFunc>()
-  if (fuse) {
-    for (j in 0u64 until m.funcs.len) {
-      if (mfNamed(ctx.susp,m.funcs[j].name) && mfWaitWrapper(ctx,m.bodies,m.funcs[j])) { wrappers.push(m.funcs[j].share()) }
-    }
-  }
-  var out = Buf<FFunc>()
-  for (j in 0u64 until m.funcs.len) {
-    val f = m.funcs[j].share()
-    if (mfNamed(ctx.susp,f.name)) {
-      if (ctx.fnids.len > 0) {
-        val err = mfCoroTransform(m.bodies,ctx,f,wrappers,out)
-        if (err.len > 0) { return err }
-        if (mfNamed(ctx.entries,f.name)) { mfCoroEntry(m.bodies,f,seed,mfNameIndex(ctx.fnids,ll2(f.name,b"$body")),out) }
-      }
-    } else { out.push(f) }
-  }
+  Bytes()
+}
+// rest: the functions of m with the suspend functions replaced
+partial fun mfCoroEnd(m: &mut FModule,ns: &FlowIndex,ctx: &MfCoroCtx,rest: Buf<FFunc>) {
+  var out = rest
   val fs = m.funcs.share()
   for (j in 0u64 until ctx.actors.len) { out.push(mfActorStep(m.bodies,fs,ns,ctx.actors[j])) }
   val heapActors = mfCoroDrop(m.bodies,ctx,out)
@@ -210,5 +228,4 @@ partial fun mfCoro(m: &mut FModule,susp: Buf<Bytes>,tasks: &Buf<Bytes>,seed: U64
     val dispatch = mfCoroDispatch(m.bodies,ctx,site)
     m.funcs.push(dispatch)
   }
-  Bytes()
 }

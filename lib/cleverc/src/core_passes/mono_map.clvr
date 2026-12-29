@@ -2,7 +2,9 @@ package cleverc
 
 // Mono.mapExprX family. mode selects the type, callee and postorder
 // expression maps. The same child order covers Stmt, Place and CallArg.
-data MpMaps(val mode: String, val sigma: Buf<MpBinding>, val table: Buf<MpInst>, val ix: MpNameMap)
+data MpMaps(val mode: String, val sigma: Buf<MpBinding>, val table: Buf<MpInst>, val ix: MpNameMap,
+  // by node, 0 if it stays as it is (MpRecs.marks); empty if that is not known
+  val marks: Bytes = Bytes())
 partial fun mpMaps(mode: String): MpMaps = MpMaps(mode, Buf<MpBinding>(), Buf<MpInst>(), mpInstMap(Buf<MpInst>()))
 partial fun mpRename(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, j: U64): MpInst {
   val f = m.table[j - 1].share()
@@ -14,7 +16,7 @@ partial fun mpRename(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, j: U64): MpIns
 // also in tasks
 partial fun mpQuery(f: &MpForm): U64 {
   if (f is MpForm.SliceOp) {
-    if (mpSame(f.op.kind, "plainTy") || mpSame(f.op.kind, "wordTy")) { return f.op.ty }
+    if (mpSame(f.ops[0].kind, "plainTy") || mpSame(f.ops[0].kind, "wordTy")) { return f.ops[0].ty }
   }
   0
 }
@@ -33,10 +35,11 @@ partial fun mpUses(ir: &MpIR, roots: &Buf<U64>, hint: Bool): Bool {
 }
 partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U64 {
   if (id == 0) { return 0 }
+  if (id < m.marks.len && m.marks[id] == 0) { return id }
   val x = ir.node(id)
   val f = x.form.share()
   val t = mpMapTy(ir, ds, m.mode, m.sigma, x.ty)
-  var kids = Buf<U64>()
+  var kids = mpNoKids()
   for (i in 0u64 until x.kids.len) { kids.push(mpMapExprX(ir, ds, m, x.kids[i])) }
   var form = f.share()
   var changed = t != x.ty
@@ -71,7 +74,7 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
       form = MpForm.LetTuple(ns)
     }
     is MpForm.SliceOp -> {
-      val op = f.op.share()
+      val op = f.ops[0].share()
       if (op.kind == "plainTy" || op.kind == "wordTy") {
         val u = mpMapTy(ir, ds, m.mode, m.sigma, op.ty)
         if (m.mode == "plain") {
@@ -82,7 +85,7 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
         }
         if (u != op.ty) { changed = true }
         form = MpForm.SliceOp(
-          MpOp(
+          mpOneOp(MpOp(
             op.kind.share(),
             op.w,
             op.n,
@@ -91,7 +94,7 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
             op.bytes.share(),
             u,
             op.atomicOp.share()
-          ),
+          )),
           f.checked
         )
       }
@@ -112,8 +115,8 @@ partial fun mpMapExprX(ir: &mut MpIR, ds: &Buf<MpData>, m: &MpMaps, id: U64): U6
     }
     else -> {}
   }
-  if (!changed && mpSameIds(x.kids, kids)) { return id }
-  ir.add(t, x.pos, form, kids)
+  if (!changed && mpSameKids(x.kids, kids)) { return id }
+  ir.put(t, x.pos, form, kids)
 }
 partial fun mpMapParams(
   ir: &mut MpIR,
