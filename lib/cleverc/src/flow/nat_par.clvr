@@ -57,8 +57,16 @@ partial fun NatScan.body(&mut this,bs: &Buf<Buf<FI>>,names: &FlowIndex,id: U64) 
   this.weight += bs[id].len
   for (k in 0u64 until bs[id].len) { this.inst(bs,names,bs[id][k]) }
 }
+partial fun NatScan.func(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc) {
+  this.body(m.bodies,names,f.body)
+  for (k in 0u64 until f.locals.len) {
+    if (f.locals[k].t.w == 128) { this.flags = this.flags | NS_WIDE }
+    if (f.locals[k].t.lanes != 0) { this.flags = this.flags | NS_VEC }
+  }
+}
 // a private copy of function j: a module with this function and its code only
 partial fun natOwn(m: &FModule,j: U64): FModule {
+  if (m.funcs[j].packed != 0) { return mfUnpack(m.packed[m.funcs[j].packed-1]) }
   var b = Bytes()
   putFunc(b,m,m.funcs[j])
   var r = mfReader(b)
@@ -76,10 +84,10 @@ partial fun natScanWork(m: &FModule,names: &FlowIndex,next: &Atomic<U64>): Buf<U
     if (lo >= n) { return out }
     for (j in lo until mfMin64(lo+16,n)) {
       var s = NatScan(0,0,Buf<U64>())
-      s.body(m.bodies,names,m.funcs[j].body)
-      for (k in 0u64 until m.funcs[j].locals.len) {
-        if (m.funcs[j].locals[k].t.w == 128) { s.flags = s.flags | NS_WIDE }
-        if (m.funcs[j].locals[k].t.lanes != 0) { s.flags = s.flags | NS_VEC }
+      if (m.funcs[j].packed == 0) { s.func(m,names,m.funcs[j]) }
+      else {
+        val own = natOwn(m,j)
+        if (own.funcs.len != 0) { s.func(own,names,own.funcs[0]) }
       }
       for (k in 0u64 until m.funcs[j].results.len) { if (m.funcs[j].results[k].w == 128) { s.flags = s.flags | NS_WIDE } }
       if ((s.flags & NS_VEC) != 0) {
@@ -97,7 +105,7 @@ suspend fun natScan(m: &FModule,names: &FlowIndex,jobs: U64): Buf<NatScan> {
   var all = Buf<NatScan>.withCapacity(m.funcs.len)
   for (j in 0u64 until m.funcs.len) { all.push(NatScan(0,0,Buf<U64>())) }
   val next = Atomic<U64>(0u64)
-  val width = natWidth(jobs,m.bodies.len,m.funcs.len/16+1)
+  val width = natWidth(jobs,m.bodies.len+m.packed.len*4,m.funcs.len/16+1)
   var parts = Buf<Buf<U64>>()
   if (width <= 1) { parts.push(natScanWork(m,names,next)) }
   else {
@@ -286,7 +294,12 @@ partial fun natKeyWork(m: &FModule,p: &NatPar,next: &Atomic<U64>): Buf<U64> {
   while (true) {
     val q = next.fetchAdd(1u64)
     if (q >= p.src.len) { return out }
-    if ((p.flags[q] & NS_TRAPS) != 0) { out.push(q); out.push(natFlowKey(m,m.funcs[p.src[q]])) }
+    if ((p.flags[q] & NS_TRAPS) != 0) { 
+      var own = natOwn(m,p.src[q])
+      // the serial form is without them
+      if (own.funcs.len != 0) { own.funcs[0].secretParams = ownIds(m.funcs[p.src[q]].secretParams) }
+      out.push(q); out.push(if (own.funcs.len == 0) 0u64 else natFlowKey(m,own,own.funcs[0]))
+    }
   }
   out
 }

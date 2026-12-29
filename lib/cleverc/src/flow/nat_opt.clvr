@@ -7,28 +7,29 @@ package cleverc
 // (read-only, no-alias and extent parameters) come from lowering and travel as NatIR
 // attributes. -O3 runs the whole Flow pipeline (mfCachedOptimize) instead.
 // Functions are independent here: a cached result depends on its own body and sites only.
-partial fun natFlowKey(m: &FModule,f: &FFunc): U64 {
+// code: the module that holds the body of f
+partial fun natFlowKey(m: &FModule,code: &FModule,f: &FFunc): U64 {
   var b = b"nat-flow-v1"
   putBlob(b,m.triple)
   putLimits(b,m.limits)
-  putFuncAs(b,m,f,Bytes(),FOptStr(false,Bytes()))
+  putFuncAs(b,code,f,Bytes(),FOptStr(false,Bytes()))
   putIds(b,f.secretParams)
-  natKeySites(b,m,f.body)
+  natKeySites(b,m,code,f.body)
   mfBytesHash(b)
 }
-partial fun natKeySites(b: &mut Buf<U8>,m: &FModule,id: U64) {
-  for (k in 0u64 until m.bodies[id].len) { natKeySite(b,m,m.bodies[id][k]) }
+partial fun natKeySites(b: &mut Buf<U8>,m: &FModule,code: &FModule,id: U64) {
+  for (k in 0u64 until code.bodies[id].len) { natKeySite(b,m,code,code.bodies[id][k]) }
 }
 // the sites of the traps, in the order of MfSummary.scan
-partial fun natKeySite(b: &mut Buf<U8>,m: &FModule,i: &FI) {
+partial fun natKeySite(b: &mut Buf<U8>,m: &FModule,code: &FModule,i: &FI) {
   when (i) {
     is FI.Trap -> { putNat(b,i.site); if (i.site < m.sites.len) { putSite(b,m.sites[i.site]) } }
-    is FI.Block -> natKeySites(b,m,i.body)
-    is FI.Loop -> natKeySites(b,m,i.body)
-    is FI.Ite -> { natKeySites(b,m,i.yes); natKeySites(b,m,i.no) }
+    is FI.Block -> natKeySites(b,m,code,i.body)
+    is FI.Loop -> natKeySites(b,m,code,i.body)
+    is FI.Ite -> { natKeySites(b,m,code,i.yes); natKeySites(b,m,code,i.no) }
     is FI.Switch -> {
-      for (k in 0u64 until i.arms.len) { natKeySites(b,m,i.arms[k].body) }
-      natKeySites(b,m,i.fallback)
+      for (k in 0u64 until i.arms.len) { natKeySites(b,m,code,i.arms[k].body) }
+      natKeySites(b,m,code,i.fallback)
     }
     else -> {}
   }
@@ -81,7 +82,7 @@ suspend fun natFlowOptimize(fs: &mut Fs,m: &mut FModule,dir: &String,jobs: U64,c
     if ((s.flags & 1) != 0) {
       traps[j] = 1
       if (dir != "") {
-        keys[j] = natFlowKey(m,f)
+        keys[j] = natFlowKey(m,m,f)
         paths[j] = "$dir/n-${keys[j]}.bin"
       }
     }
