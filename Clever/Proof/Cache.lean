@@ -16,7 +16,13 @@ A directory of small files. Two kinds:
   lemma nobody wrote) finds nothing; it is written and read locally only, and believing it can
   only lose a lemma.
 
-**Directories.** The local one is `--cache DIR`, or `out/proof-cache`. `CLEVER_PROVE_CACHE`, when
+**Certificates** are most of the bytes, so a `.lrat` file is compressed (`Zlib`: a `CLZ1` frame, or
+the plain bytes, as older compilers wrote them and as an incompressible one is kept), and one that
+the solver finds again quickly, or that is very large, is not stored (`Cache.putCert`). A frame that
+is damaged is a miss.
+
+**Directories.** The local one is `--cache DIR`, or `$CLEVER_CACHE/proofs`, else
+`~/.clever/cache/proofs` (`defaultCacheDir`): one for all projects of a user. `CLEVER_PROVE_CACHE`, when
 set and not empty, names a second, shared one, read when the local one has no entry and written
 as well (best effort: it may be read-only). `--cache` does not turn it off. `--verify` reads
 neither.
@@ -123,11 +129,33 @@ def warnAuditOverride : IO Unit := do
     IO.eprintln s!"clever prove: warning: CLEVER_PROOF_AUDIT is set: {p} decides which Lean proofs \
       count, not the audit built into this compiler; a wrong script makes a false law `proven`"
 
+/-! ## Compression (`runtime/clever_exit.c`) -/
+
+namespace Zlib
+
+/-- `bytes` as a `CLZ1` frame (magic, length, zlib stream), or `bytes` when that is not shorter. -/
+@[extern "clever_zlib_compress"]
+opaque compress (bytes : @& ByteArray) : ByteArray
+
+/-- The data of a `CLZ1` frame, `none` when it is damaged; other bytes are themselves. -/
+@[extern "clever_zlib_decompress"]
+opaque decompress (bytes : @& ByteArray) : Option ByteArray
+
+end Zlib
+
 /-! ## The handle -/
+
+/-- The directory without `--cache`: `$CLEVER_CACHE/proofs`, else `~/.clever/cache/proofs`. It is
+the *local* directory, whose Lean verdicts may end in a manifest; `CLEVER_PROVE_CACHE` does not
+replace it, as what that names is never licensing. -/
+def defaultCacheDir : IO FilePath := do
+  if let some c ← IO.getEnv "CLEVER_CACHE" then
+    if !c.isEmpty then return (c : FilePath) / "proofs"
+  return ((← IO.getEnv "HOME").getD "." : FilePath) / ".clever" / "cache" / "proofs"
 
 /-- An open cache: what several runs in one process share. -/
 structure Cache where
-  dir    : FilePath := "out/proof-cache"
+  dir    : FilePath
   shared : Option FilePath := none
   /-- `none`: verdicts are neither read nor written. Computed lazily on first need. -/
   fingerprint : IO.Ref (Option (Task (Option String)))
@@ -138,13 +166,16 @@ structure Cache where
   /-- Read nothing (`--verify`); certificates are then not used either. -/
   off    : Bool := false
 
-/-- Open the cache `--cache DIR` (default `out/proof-cache`) and `CLEVER_PROVE_CACHE`. -/
+/-- Open the cache `--cache DIR` (default `defaultCacheDir`) and `CLEVER_PROVE_CACHE`. -/
 def Cache.openDir (dir : Option String) (off : Bool := false) : IO Cache := do
   let shared ← match ← IO.getEnv "CLEVER_PROVE_CACHE" with
     | some p => pure (if p.isEmpty then none else some (FilePath.mk p))
     | none => pure none
   warnAuditOverride
-  return { dir := (dir.getD "out/proof-cache" : String), shared
+  let dir ← match dir with
+    | some d => pure (d : FilePath)
+    | none => defaultCacheDir
+  return { dir, shared
            fingerprint := ← IO.mkRef none
            audit := ← IO.mkRef none
            lean := ← IO.mkRef none, off }
@@ -249,30 +280,39 @@ private def Verdict.parse (text kind key : String) : Option Verdict := do
 private def Cache.file (dir : FilePath) (key ext : String) : FilePath :=
   dir / ((if key.startsWith "sha256:" then (key.drop 7).toString else key) ++ ext)
 
-/-- The text of a file of the cache, `none` when it cannot be read. -/
-private def readText (f : FilePath) : IO (Option String) := do
-  try return some (← IO.FS.readFile f) catch _ => return none
+/-- The bytes of a file of the cache (a certificate's: decompressed), `none` when it cannot be read
+or is a damaged frame. -/
+private def readBytes (dir : FilePath) (key ext : String) : IO (Option ByteArray) := do
+  try
+    let b ← IO.FS.readBinFile (Cache.file dir key ext)
+    return if ext == ".lrat" then Zlib.decompress b else some b
+  catch _ => return none
 
-/-- Write `text` to `dir/<key><ext>` so that no reader sees part of it. A directory that cannot
-be written is left alone: the cache only ever saves time. -/
-private def writeText (dir : FilePath) (key ext text : String) : IO Unit := do
+/-- The same as text, `none` also when it is not UTF-8. -/
+private def readText (dir : FilePath) (key ext : String) : IO (Option String) := do
+  return (← readBytes dir key ext).bind String.fromUTF8?
+
+/-- Write `data` as it is to `dir/<key><ext>` so that no reader sees part of it. A directory that
+cannot be written is left alone: the cache only ever saves time. -/
+private def writeRaw (dir : FilePath) (key ext : String) (data : ByteArray) : IO Unit := do
   try
     IO.FS.createDirAll dir
     let tmp := dir / s!".tmp-{← IO.Process.getPID}-{← IO.monoNanosNow}-{← IO.rand 0 0xffffffff}"
-    IO.FS.writeFile tmp text
-    let moved ← (IO.FS.rename tmp (Cache.file dir key ext)).toBaseIO
-    unless moved.isOk do IO.FS.removeFile tmp
+    let stored ← (do
+      IO.FS.writeBinFile tmp data
+      IO.FS.rename tmp (Cache.file dir key ext) : IO Unit).toBaseIO
+    unless stored.isOk do IO.FS.removeFile tmp
   catch _ => pure ()
 
 /-- The verdict stored for `key`; `withShared`: also from the shared directory (only for what
 licenses nothing). -/
 def Cache.get? (c : Cache) (kind key : String) (withShared : Bool) : IO (Option Verdict) := do
   if c.off then return none
-  if let some t ← readText (Cache.file c.dir key ".json") then
+  if let some t ← readText c.dir key ".json" then
     if let some v := Verdict.parse t kind key then return some v
   if withShared then
     if let some s := c.shared then
-      if let some t ← readText (Cache.file s key ".json") then
+      if let some t ← readText s key ".json" then
         return Verdict.parse t kind key
   return none
 
@@ -280,51 +320,60 @@ def Cache.get? (c : Cache) (kind key : String) (withShared : Bool) : IO (Option 
 def Cache.put (c : Cache) (kind key : String) (v : Verdict) : IO Unit := do
   if c.off then return
   let text := v.json kind key
-  writeText c.dir key ".json" text
-  if let some s := c.shared then writeText s key ".json" text
+  writeRaw c.dir key ".json" text.toUTF8
+  if let some s := c.shared then writeRaw s key ".json" text.toUTF8
 
-/-- A file of untrusted text (a certificate, a proof object: checked by the kernel wherever it is
+/-- A file of untrusted bytes (a certificate, a proof object: checked by the kernel wherever it is
 used), local first; `withShared := false`: local only. -/
-def Cache.text? (c : Cache) (name ext : String) (withShared : Bool := true) : IO (Option String) := do
-  if c.off then return none
-  if let some t ← readText (Cache.file c.dir name ext) then return some t
-  if withShared then
-    if let some s := c.shared then return ← readText (Cache.file s name ext)
-  return none
-
-def Cache.putText (c : Cache) (name ext text : String) (toShared : Bool := true) : IO Unit := do
-  if c.off then return
-  writeText c.dir name ext text
-  if toShared then
-    if let some s := c.shared then writeText s name ext text
-
-/-- The bytes of a file of the cache, `none` when it cannot be read. -/
-private def readBytes (f : FilePath) : IO (Option ByteArray) := do
-  try return some (← IO.FS.readBinFile f) catch _ => return none
-
-/-- Write raw bytes to `dir/<key><ext>` atomically. -/
-private def writeBytes (dir : FilePath) (key ext : String) (data : ByteArray) : IO Unit := do
-  try
-    IO.FS.createDirAll dir
-    let tmp := dir / s!".tmp-{← IO.Process.getPID}-{← IO.monoNanosNow}-{← IO.rand 0 0xffffffff}"
-    IO.FS.writeBinFile tmp data
-    let moved ← (IO.FS.rename tmp (Cache.file dir key ext)).toBaseIO
-    unless moved.isOk do IO.FS.removeFile tmp
-  catch _ => pure ()
-
 def Cache.bytes? (c : Cache) (name ext : String) (withShared : Bool := true) :
     IO (Option ByteArray) := do
   if c.off then return none
-  if let some b ← readBytes (Cache.file c.dir name ext) then return some b
+  if let some b ← readBytes c.dir name ext then return some b
   if withShared then
-    if let some s := c.shared then return ← readBytes (Cache.file s name ext)
+    if let some s := c.shared then return ← readBytes s name ext
   return none
 
+/-- `bytes?` as text. -/
+def Cache.text? (c : Cache) (name ext : String) (withShared : Bool := true) : IO (Option String) := do
+  if c.off then return none
+  if let some t ← readText c.dir name ext then return some t
+  if withShared then
+    if let some s := c.shared then return ← readText s name ext
+  return none
+
+/-- Store what is already in the form a file has. -/
+private def Cache.putRaw (c : Cache) (name ext : String) (data : ByteArray) (toShared : Bool) :
+    IO Unit := do
+  writeRaw c.dir name ext data
+  if toShared then
+    if let some s := c.shared then writeRaw s name ext data
+
+/-- Store a file; a `.lrat` is compressed. -/
 def Cache.putBytes (c : Cache) (name ext : String) (data : ByteArray) (toShared : Bool := true) :
     IO Unit := do
   if c.off then return
-  writeBytes c.dir name ext data
-  if toShared then
-    if let some s := c.shared then writeBytes s name ext data
+  c.putRaw name ext (if ext == ".lrat" then Zlib.compress data else data) toShared
+
+def Cache.putText (c : Cache) (name ext text : String) (toShared : Bool := true) : IO Unit :=
+  c.putBytes name ext text.toUTF8 toShared
+
+/-! ## Which certificates are worth their bytes -/
+
+/-- A certificate of at most this many bytes is always kept. -/
+def smallCert : Nat := 65536
+
+private def envNat (name : String) (default : Nat) : IO Nat := do
+  return ((← IO.getEnv name).bind (·.trimAscii.toString.toNat?)).getD default
+
+/-- Store the SAT certificate `cert` of the claim `name`, which the solver took `solverMs` to find,
+if it is worth it: it took at least `CLEVER_PROVE_LRAT_MIN_MS` (default 500; 0: always) or is small
+(`smallCert`), and its file has at most `CLEVER_PROVE_LRAT_MAX_MB` MiB (default 32; 0: no limit).
+One that is not stored costs a later run the solver's time and changes no verdict. -/
+def Cache.putCert (c : Cache) (name : String) (cert : ByteArray) (solverMs : Nat) : IO Unit := do
+  if c.off then return
+  unless cert.size ≤ smallCert || solverMs ≥ (← envNat "CLEVER_PROVE_LRAT_MIN_MS" 500) do return
+  let file := Zlib.compress cert
+  let maxMb ← envNat "CLEVER_PROVE_LRAT_MAX_MB" 32
+  if maxMb == 0 || file.size ≤ maxMb * 1024 * 1024 then c.putRaw name ".lrat" file true
 
 end Clever.Proof

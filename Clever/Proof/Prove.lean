@@ -865,8 +865,8 @@ where every law a script names (a lemma) comes first. A law named as a lemma tha
 proved is added to the kernel's context too (its translation by `fromCore`); the entry
 records the lemmas used. `CLEVER_KERNEL_TIMES` prints the solver and kernel times.
 
-Every certificate the kernel accepted is kept in `cache` under a hash of its claim
-(`Tactic.claimHash`); a later run that meets the claim hands it to the kernel, which rechecks it,
+A certificate the kernel accepted is kept in `cache` under a hash of its claim
+(`Tactic.claimHash`) when it is worth its bytes (`Cache.putCert`); a later run that meets the claim hands it to the kernel, which rechecks it,
 and starts the solver only if the kernel rejects it (SPEC-v3 §9.3 K3: the fast, untrusted side is
 skipped, the kernel's check never is).
 
@@ -1009,11 +1009,11 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let kept ← match h with
       | some h => cache.text? h ".lrat"
       | none => pure none
-    let (r, _, _, cert) ← Tactic.proveBV t 4 kept
+    let (r, solverMs, _, cert) ← Tactic.proveBV t 4 kept
     noteAnswer r
     let ans := if r.isOk then cert else none
     if let (some h, some c) := (h, ans) then
-      if kept != ans then cache.putText h ".lrat" c
+      if kept != ans then cache.putCert h c.toUTF8 solverMs
     bvMemo.modify (·.insert key ans)
     if (← IO.getEnv "CLEVER_SOLVER_TRACE").isSome then
       IO.eprintln s!"solver: {(← IO.monoMsNow) - t0} ms, {if ans.isSome then "unsat" else "no"}, {(toString (repr t)).length} chars"
@@ -1228,7 +1228,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     -- it once, in the law's proof below. The solver's go to the cache when that is accepted
     let optimist ← IO.mkRef true
     let unchecked ← IO.mkRef false
-    let fresh ← IO.mkRef ([] : List (String × ByteArray))
+    let fresh ← IO.mkRef ([] : List (String × ByteArray × Nat))
     let runBVBin (claim : Kernel.Tm .bool) (timeout : Nat) : IO (Except String ByteArray) := do
       if quickFalse claim then
         -- Apply the same circuit limit as the solver before starting witness search.
@@ -1253,7 +1253,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
       | .ok (), some c =>
         if trust then unchecked.set true
         if let some h := h then
-          if cert != cached then fresh.modify ((h, c) :: ·)
+          if cert != cached then fresh.modify ((h, c, ts) :: ·)
         let how := if cert == cached then "certificate from the cache" else s!"solver {ts} ms"
         times.modify (· ++ s!" bv#{i}: {nodes} nodes, {how}{if trust then "" else s!", kernel {tk} ms"};")
         return .ok c
@@ -1291,7 +1291,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
       return .error (m, none)
     | .ok (.error m, _) => return .error (s!"the kernel rejected the proof: {m}", none)
     | .ok (.ok (), checkMs) =>
-      for (h, c) in ← fresh.get do cache.putBytes h ".lrat" c
+      for (h, c, ts) in ← fresh.get do cache.putCert h c ts
       return .ok (← times.get, checkMs)
   -- what the lemmas a script names say, for the key of its proofs: a proof that rests on a contract
   -- is looked for under that contract

@@ -460,7 +460,7 @@ def cmdGate (file : String) (o : Opts) : IO UInt32 := do
   let e : Env := { file, src, files := sourceFiles file src, core }
   -- the proofs, then the build they license
   let run : Except String ProveRun ← try
-      pure (.ok (← proveProgram src core (o.cache.getD "out/proof-cache") o.cache.isNone))
+      pure (.ok (← proveProgram src core (← o.cache.elim Proof.defaultCacheDir (pure ·)) o.cache.isNone))
     catch x => pure (.error (toString x))
   let proven := match run with
     | .ok r => (Proof.accepted core (Proof.manifestText r.lean file r.entries (Proof.sourceHash src)) src).toOption.getD []
