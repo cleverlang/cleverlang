@@ -169,6 +169,55 @@ def again (t : Tail) (fs : List (Func × Func)) : Option (Program × List Change
 def update (t : Tail) (prog : Program) (cs : List Changed) : Tail :=
   { t with prog, calls := cs.foldl (fun h c => h.insert c.new.name (CallMap.callsOf c.new)) t.calls }
 
+/-! ### A function more, a field more
+
+An edit that adds a function changes nothing for those that do not call it, and before the edit
+nobody does: `add` puts it, alone, in a finished program, as if it had always been there, and the
+functions that call it now are then changed ones (`again`). `grow` puts fields at the end of a
+record: what depends on the record is then changed too (`Elab` says which functions). -/
+
+/-- Fields put at the end of the records of these names. -/
+abbrev Growth := List (String × List FieldDef)
+
+/-- `datas` with the fields of `g`. (Their types are the same before and after `Strings.erase`,
+which leaves those of fields.) -/
+def growDatas (g : Growth) (datas : List DataDef) : List DataDef :=
+  if g.isEmpty then datas else datas.map fun d => match g.lookup d.name with
+    | some fs => { d with fields := d.fields ++ fs }
+    | none => d
+
+/-- `xs` with `x` after the element `after` (`none`: before all) of those `index` places. -/
+def insertAfter (xs : List Func) (index : Std.HashMap String Nat) (after : Option String)
+    (x : Func) : Option (List Func × Std.HashMap String Nat) := do
+  let i ← match after with
+    | some n => (index[n]?).map (· + 1)
+    | none => some 0
+  unless i ≤ xs.length && !index.contains x.name do none
+  let xs := (xs.toArray.insertIdx! i x).toList
+  pure (xs, (xs.foldl (fun (h, i) f =>
+    (if h.contains f.name then h else h.insert f.name i, i + 1)) (({} : Std.HashMap String Nat), 0)).1)
+
+def grow (t : Tail) (g : Growth) : Tail :=
+  { t with prog := { t.prog with datas := growDatas g t.prog.datas }, datas := growDatas g t.datas }
+
+/-- `t` with the function `f`, as elaborated, after the function `after`; also `f` finished, and
+before `Strings.erase`. No function of `t` calls `f`. `none`: it is not one that leaves every
+other as it is (it uses an instance or a generic type, whose order is that of their first uses), or
+may be an error. -/
+def add (t : Tail) (f : Func) (after : Option String) : Option (Tail × Func × Func) := do
+  let gs := t.datas.filter (!·.tparams.isEmpty)
+  unless f.tparams.isEmpty && !f.isExtern && !f.isExport && !f.isKernel && !f.isSuspend && !f.isPartial &&
+    !f.comptime && !f.musttail && !f.preserveNone && !f.usesUnsafe && !f.noabort && !f.genericBody && f.native.isNone && f.hw.isNone && f.models.isNone &&
+    f.instOf.isNone && f.requires.isEmpty && f.ensures.isEmpty && f.loopInvs.isEmpty && f.decreases.isEmpty &&
+    f.existsProof.isNone && f.hostSymbol.isNone && f.varArgs.isNone && f.origin == .user do none
+  unless says t gs f == ([], [], false) do none
+  let calls := CallMap.callsOf f
+  unless calls.all fun c => c != f.name && t.index.contains c do none
+  let mono := { f with recGroup := [] }
+  let g := Strings.eraseFunc mono
+  let (funcs, index) ← insertAfter t.prog.funcs t.index after g
+  pure ({ t with prog := { t.prog with funcs }, index, calls := t.calls.insert g.name (CallMap.callsOf g) }, g, mono)
+
 end Tail
 
 end Clever.Core

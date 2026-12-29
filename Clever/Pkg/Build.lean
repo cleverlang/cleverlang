@@ -598,9 +598,31 @@ def deadStrip (os : String) : List String × List String :=
   else if os == "linux" then (["-ffunction-sections", "-fdata-sections"], ["-Wl,--gc-sections"])
   else ([], [])
 
+/-- The functions of `core` that a file of the build declares or is the reason for: all but those
+of the preludes, which `Driver.finishParse` puts after the declarations of `r`. -/
+private def ownFuncs (ast : Syntax.Program) (r : Resolved) (core : Core.Program) : Std.HashSet String := Id.run do
+  let package : Std.HashSet String := r.prog.decls.foldl (fun h d => h.insert d.name) {}
+  -- the parts of a name: an impl's method is `Trait.method$Type`, a capability's `Model$member`
+  let parts (n : String) : List String := (n.split fun c => c == '<' || c == '$' || c == '.').toList.map (·.toString)
+  let mut prelude_ : Std.HashSet (Pos × String) := {}
+  for d in ast.decls do
+    unless package.contains d.name do
+      let fs := match d with
+        | .func f => [f]
+        | .impl i => i.methods
+        | .trait t => t.methods
+        | .data d => d.capMembers ++ d.actorMembers
+        | _ => []
+      for f in fs do
+        -- (an extern has the name of its host symbol)
+        for n in (parts f.name).getLast?.toList ++ (f.hostSymbol.map parts).getD [] do
+          prelude_ := prelude_.insert (f.pos, n)
+  return core.funcs.foldl (fun h f =>
+    if (parts f.name).any fun n => prelude_.contains (f.pos, n) then h else h.insert f.name) {}
+
 /-- One program by one backend: the result, or why `rq.native`, not asked for by name, cannot
 build it. -/
-def buildBy (rq : Request) : IO (Except String Result) := do
+private def buildOnce (rq : Request) (align : Bool) (aligned : IO.Ref Bool) : IO (Except String Result) := do
   let t0 ← IO.monoNanosNow
   let timing := (← IO.getEnv "CLEVER_BUILD_TIMING") == some "1"
   let root ← cacheRoot
@@ -698,18 +720,30 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   -- `--platform`: `targetOs()` / `targetArch()` answer for that machine (`Core.Platform`)
   let platform := (rq.platform.bind Core.Platform.ofCross?).getD Core.Platform.host
   -- the parsed files and elaboration snapshot of the last build of these files
-  let cached ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src
-      (if rq.optimize then "" else " flow"))
+  let mut start ← if rq.useCache then phase timing "  front cache" (Build.FrontCache.load root cid platform rq.src
+      (if rq.optimize then "" else " flow") (align && !rq.profile.debug && !opts.debugLines))
     else pure {}
   let verify := Driver.incrVerify ()
-  let front ← phase timing "front end" (do
+  let frontOf (cached : Build.FrontCache.Loaded) := phase timing "front end" (do
       let (ast, r?) ← stage "parse+resolve" fun _ =>
         Driver.parseResolved rq.src (parsed := cached.parsed) (last := cached.snap.bind (·.names))
       let c ← Driver.checkAstStaged stage ast false none host.caps (check := some check)
         (platform := platform) (last := cached.snap) (keep := cached.snapPath.isSome) (verify := verify)
-        (names := r?.bind (·.kept))
-      pure (c, r?)).run
-  let (checked, r?) ← match front with
+        (names := r?.bind (·.kept)) (onlyAgain := cached.moved.isSome)
+        (uses := r?.bind Driver.usersOf)
+      pure (c, ast, r?)).run
+  let mut front ← frontOf start
+  -- read in the lines of the last build (`Pkg.Align`), and not to be checked alone
+  if front.toOption.isNone && start.moved.isSome then
+    if let .error e := front then
+      if Driver.incrVerifyFound e then fail e
+      Build.FrontCache.tell s!"not checked alone: {e}"
+    start ← start.inPlace
+    deferred.set #[]
+    front ← frontOf start
+  aligned.set start.moved.isSome
+  let started := start
+  let (checked, ast, r?) ← match front with
     | .ok c => pure c
     | .error e => fail (Pkg.relocate rq.src e)
   let core0 := checked.core
@@ -730,16 +764,24 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   -- an error of a later step: the front end's own come first
   let failLate {α} (e : String) : IO α := do discard joinFront; fail e
   -- without the optimizer, an edit of a few functions has those alone lowered (`Flow.Relower`)
-  let relowered ← match cached.snap.bind (·.flow), checked.changed with
+  let relowered ← match started.snap.bind (·.flow), checked.changed with
     | some b, some fs =>
       if rq.optimize then pure none else
-        phase timing "lower again" (IO.lazyPure fun _ => Flow.Relower.again b core0 fs opts.debugLines opts.seed)
+        phase timing "lower again" (IO.lazyPure fun _ => Flow.Relower.again b core0 fs checked.retyped opts.debugLines opts.seed)
     | _, _ => pure none
+  -- the trap sites go back to the lines of the source (`Pkg.Align`), but for those of the
+  -- preludes' functions, which have the lines they had
+  let place : Array Flow.Lower.Placed → Flow.Module → Flow.Module := match started.moved, r? with
+    | some moved, some r => fun placed m =>
+      let own := ownFuncs ast r core0
+      { m with sites := Flow.Relower.place placed m.sites own.contains moved.real }
+    | _, _ => fun _ m => m
+  let relowered := relowered.map fun (m, placed) => place placed m
   let lw ← if let some m := relowered.filter fun _ => !verify then
       pure { module := m, target := .c, enabled := false, wasmLike := false, opts : Driver.Lowered }
     else phase timing "lower" do
     match ← IO.lazyPure (fun _ => Driver.lowerStage core0 .c rq.optimize rq.proven opts) with
-    | .ok l => pure l
+    | .ok l => pure { l with module := place l.notes.placed l.module }
     | .error e => failLate e
   let flowDir := root / "flow"
   let entryPath_ := ((Pkg.segments rq.src).1.find? (·.isEntry)).map (·.path) |>.getD ""
@@ -783,6 +825,26 @@ def buildBy (rq : Request) : IO (Except String Result) := do
     if let some m' := relowered then
       if let some what := Flow.Relower.differ? m' m then
         failLate s!"CLEVER_INCR_VERIFY: the changed functions lowered alone give another module: {what}"
+    -- read in the lines of the last build: the module of the source in its own (its functions may
+    -- have other names for locals that are named by a place; the executables are compared by tests)
+    if started.moved.isSome && !rq.optimize then
+      let own ← match ← frontOf {} with
+        | .ok (c, _, _) => pure c.core
+        | .error e => failLate s!"CLEVER_INCR_VERIFY: refused in its own lines: {Pkg.relocate rq.src e}"
+      let own ← match ← IO.lazyPure (fun _ => Driver.lowerStage own .c rq.optimize rq.proven opts) with
+        | .ok l => match Driver.finishStage l l.module rq.optimize none with
+          | .ok (m, _) => pure m
+          | .error e => failLate e
+        | .error e => failLate e
+      let what? : Option String := Id.run do
+        for (a, k) in own.sites.zipIdx do
+          unless m.sites[k]? == some a do
+            return some s!"trap site {k} ({((lw.notes.placed.find? fun q => q.base ≤ k && k < q.base + q.sites).map (·.name)).getD "?"}) is at {a.pos}, not at {(m.sites[k]?).map (·.pos)}"
+        if own.sites.size != m.sites.size then return some "another number of trap sites"
+        if own.funcs.map (·.name) != m.funcs.map (·.name) then return some "other functions"
+        if own.datas != m.datas then return some "other data"
+        return none
+      if let some what := what? then failLate s!"CLEVER_INCR_VERIFY: in the source's own lines: {what}"
   let placed := lw.notes.placed
   -- the Flow cache's new entries and snapshot, written beside the back end. Only now: an entry
   -- says its function passed those checks. A build that found nothing writes no snapshot: it
@@ -798,7 +860,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   let core ← phase timing "front-end checks (joined)" joinFront
   -- what the next build's front end starts from, written beside the back end too: every check
   -- of the program passed
-  let base ← IO.asTask (prio := Task.Priority.dedicated) (cached.keep checked fun _ =>
+  let base ← IO.asTask (prio := Task.Priority.dedicated) (started.keep checked fun _ =>
     if rq.optimize then none else
       Flow.Relower.of core0 m placed (Flow.Relower.settings opts.debugLines opts.seed))
   let joinWrites : IO Unit := phase timing "cache writes (joined)" do
@@ -848,7 +910,7 @@ def buildBy (rq : Request) : IO (Except String Result) := do
         pure r
       joinWrites
       -- (as `lw` above)
-      if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (cached, checked, r?, core, m)
+      if (← IO.getEnv "CLEVER_CLEAN_EXIT") != some "1" then Runtime.forget (started, checked, r?, core, m)
       return .ok { out := made, units := shards.size, unitsCached := cached, unitsCompiled := compiled,
                    flow := fst, ms := ← elapsedMs t0 }
   let caps := Backend.Sandbox.capsOf m
@@ -940,6 +1002,16 @@ def buildBy (rq : Request) : IO (Except String Result) := do
   joinWrites
   return .ok { out := made, units := units.length, unitsCached := cached, unitsCompiled := todo.size,
                flow := fst, ms := ← elapsedMs t0, singleTU }
+
+/-- `buildOnce`. One that was read in the lines of the last (`Pkg.Align`) and fails, whatever for, is
+done again in its own: the message says where the source is. (Not what `CLEVER_INCR_VERIFY`
+found: that is an error of this compiler, which another try would hide.) -/
+def buildBy (rq : Request) : IO (Except String Result) := do
+  let aligned ← IO.mkRef false
+  try buildOnce rq true aligned
+  catch e =>
+    if Driver.incrVerifyFound (toString e) || !(← aligned.get) then throw e
+    buildOnce rq false aligned
 
 /-- Say that a build went through C although LLVM is the default, and why. -/
 def noteC (what why : String) : IO Unit :=

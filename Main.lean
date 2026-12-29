@@ -250,7 +250,7 @@ def cmdCheck (file : String) (cache? : Option System.FilePath := none) : IO UInt
       | some d =>
         Build.FrontCache.load d (← Pkg.Build.compilerId (← Pkg.Build.cacheRoot)) Core.Platform.host src
       | none => pure {}
-    match Driver.checkSource src front.parsed front.snap front.snapPath.isSome with
+    match ← front.check src with
     | .ok (core, snap) =>
       front.keep snap
       let shaders := if core.shaders.funcs.isEmpty then "" else s!", {core.shaders.funcs.length} shader functions"

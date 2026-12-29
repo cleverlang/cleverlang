@@ -200,9 +200,13 @@ def stripModifiers (ts : Array Token) : Except String (Array Token × List (Pos 
     j := j + 1
   return (out, mods)
 
-/-- `t` with its positions moved down by `dl` lines (a file inside a combined source). -/
+/-- `t` with its positions moved down by `dl` lines (a file inside a combined source), those of
+the code in a string's templates too. -/
 def shiftTok (dl : Nat) (t : Token) : Token :=
-  { t with pos := { t.pos with line := t.pos.line + dl },
+  { t with tok := match t.tok with
+             | .strLit texts codes => .strLit texts (codes.map fun (c, l, k) => (c, l + dl, k))
+             | x => x
+           pos := { t.pos with line := t.pos.line + dl },
            stop := { t.stop with line := t.stop.line + dl } }
 
 end Clever.Syntax.Parse.Packages

@@ -1029,16 +1029,36 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     | some (.ok r) => some r
     | _ => none
   -- proofs found before (`Tactic.RecFile`), and the searches that find none
-  let sigIx := if !needRec then { fns := [], datas := "", texts := #[], calls := #[] }
+  let coreFuncs : Thunk (Std.HashMap String Core.Func) := Thunk.mk fun _ =>
+    core'.funcs.foldl (fun m f => m.insert f.name f) {}
+  let sigIx := if !needRec then Tactic.Rec.sigIndex { datas := [], fns := [] } []
     else Tactic.Rec.sigIndex recSig recFns
+      (fun n => (coreFuncs.get[n]?).map (DepKey.interfaceKey core')) (DepKey.programInterface core')
+  let sayKeys := (← IO.getEnv "CLEVER_PROOF_KEYS").isSome
   let store (extra : List String) : Tactic.Rec.ProofStore := {
     get := fun n Δ L => do
-      match ← cache.text? (sigIx.key n extra L) ".proof" with
-      | some t => return Tactic.Rec.decodeProof recFns (Δ.map (·.1)) t
-      | none => return none
+      let read (t : String) := Tactic.Rec.decodeProof recFns (Δ.map (·.1)) t
+      if let some t ← cache.text? (sigIx.key n extra L) ".proof" then
+        if let some p := read t then return some p
+      -- a callee has another body, or a function was not there: a proof that did not look
+      let some rs ← cache.text? (sigIx.statementKey n extra L) ".reads" | return none
+      let some rs := Tactic.Rec.Reads.of? rs | return none
+      let some (key, opaques) := sigIx.contractKey n extra Δ L rs | return none
+      let t? ← match ← cache.text? key ".contract" with
+        | some full => cache.text? full ".proof"
+        | none => pure none
+      if sayKeys then
+        IO.eprintln s!"contract key: {n}: {key}: {if t?.isSome then "hit" else "miss"}; by contract: {", ".intercalate opaques}"
+      return t?.bind read
     put := fun n Δ L p => do
-      if let some t := Tactic.Rec.encodeProof recFns (Δ.map (·.1)) p then
-        cache.putText (sigIx.key n extra L) ".proof" t
+      if let some (t, rs) := Tactic.Rec.encodeProof recFns (Δ.map (·.1)) p then
+        let full := sigIx.key n extra L
+        cache.putText full ".proof" t
+        if let some (key, opaques) := sigIx.contractKey n extra Δ L rs then
+          cache.putText (sigIx.statementKey n extra L) ".reads" rs.text
+          cache.putText key ".contract" full
+          if sayKeys then
+            IO.eprintln s!"contract key: {n}: {key}: stored; by contract: {", ".intercalate opaques}; unfolded: {", ".intercalate rs.bodies}"
     -- another compiler may search better; an answer of the solver that is one of time may have
     -- decided a search
     failed := fun n Δ L => do
@@ -1273,6 +1293,10 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     | .ok (.ok (), checkMs) =>
       for (h, c) in ← fresh.get do cache.putBytes h ".lrat" c
       return .ok (← times.get, checkMs)
+  -- what the lemmas a script names say, for the key of its proofs: a proof that rests on a contract
+  -- is looked for under that contract
+  let saysOf (Δ : Array (String × Kernel.Rec.Law)) (names : List String) : List String :=
+    names.map fun n => n ++ " : " ++ ((Δ.toList.lookup n).map sigIx.statementOf).getD "-"
   let nextWord ← IO.mkRef 0
   let wordWorker : IO Unit := do
     repeat
@@ -1291,7 +1315,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
   -- where a law reaches the loop)?
   let tryInv (Δ : Array (String × Kernel.Rec.Law)) (ig : Kernel.Rec.FromCore.InvGen) :
       IO (Except String Bool) := do
-    let texts := [ig.start?.getD "", ig.step?.getD ""]
+    let texts := [ig.start?.getD "", ig.step?.getD ""] ++ saysOf Δ (invDeps ig)
     let mut startHere := false
     if let some L := ig.start then
       if let .error m ← checked (ig.name ++ ".start") texts Δ.toList L do
@@ -1313,6 +1337,7 @@ def kernelEntries (src : String) (core : Core.Program) (entries : List Entry)
     let exprs := recExprsOf n
     let script := (proofTextOf core e).getD "" :: exprs.map fun (x, t) =>
       x ++ " = " ++ (Tactic.Rec.encodeTm recFns t).getD "?"
+    let script := script ++ saysOf Δ (Kernel.scriptLaws ts)
     checked n script Δ.toList rl.law do
       (Tactic.Rec.prove (← withBudget) Δ.toList rl ts exprs).run
   -- the attempts made together so far, by name, with the number of lemmas they had

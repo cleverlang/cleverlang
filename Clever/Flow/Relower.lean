@@ -103,14 +103,70 @@ def of (p : Core.Program) (m : Module) (placed : Array Placed) (key : String) : 
     fun (l, i) => if l.isEmpty then none else some (i, l)
   pure { module := m, placed := out, suspended, heapTb := heapTables p, lits, key }
 
+/-- The trap sites `sites` of the functions `placed`, with `real` applied to the places of those of
+which `moved` holds (of the others, whose lines are a prelude's, they are already right). -/
+def place (placed : Array Placed) (sites : Array Site) (moved : String → Bool) (real : Pos → Pos) :
+    Array Site := Id.run do
+  let mut out := sites
+  for q in placed do
+    if q.sites > 0 && moved q.name then
+      for k in [q.base:q.base + q.sites] do
+        out := out.modify k fun s => { s with pos := real s.pos }
+  return out
+
+/-- `b` with a place for each function of `p` that `b` was made without: no Flow functions yet, and
+no trap sites. -/
+def Base.withPlaces (b : Base) (p : Core.Program) : Option Base := do
+  if b.placed.size == p.funcs.length then return b
+  let had : Std.HashSet String := b.placed.foldl (fun h q => h.insert q.name) {}
+  let mut placed : Array Placed := Array.mkEmpty p.funcs.length
+  -- where each entry of `b` goes
+  let mut at_ : Array Nat := Array.mkEmpty b.placed.size
+  let mut site := 0
+  for f in p.funcs do
+    if had.contains f.name then
+      let q ← b.placed[at_.size]?
+      unless q.name == f.name do none
+      at_ := at_.push placed.size
+      placed := placed.push q
+      site := max site (q.base + q.sites)
+    else placed := placed.push { name := f.name, funcs := 0, base := site, sites := 0 }
+  unless at_.size == b.placed.size do none
+  pure { b with
+    placed
+    suspended := b.suspended.fold (fun h i => h.insert (at_[i]?.getD i)) {}
+    lits := b.lits.map fun (i, l) => (at_[i]?.getD i, l) }
+
+/-- Does `t` name one of the types `ns`? -/
+private partial def names (ns : Std.HashSet String) : Core.Ty → Bool
+  | .record n => ns.contains n
+  | .adt n as => ns.contains n || as.any (names ns)
+  | .array e _ | .slice e | .buf e => names ns e
+  | .tuple ts => ts.any (names ns)
+  | _ => false
+
 /-- The finished module of `p`, which is the program `b` was made from with the functions
-`changed` (each as it was and is); see the module comment. -/
+`changed` (each as it was and is; a new one is what it was) and other definitions of the types
+`retyped`, and where its trap sites are; see the module comment. -/
 def again (b : Base) (p : Core.Program) (changed : List (Core.Func × Core.Func))
-    (debugLines : Bool) (seed : Nat) : Option Module := do
+    (retyped : Std.HashSet String) (debugLines : Bool) (seed : Nat) : Option (Module × Array Placed) := do
   unless b.key == settings debugLines seed do none
   let env := p.recordEnv
+  let had : Std.HashSet String := b.placed.foldl (fun h q => h.insert q.name) {}
+  let b ← b.withPlaces p
+  -- the functions that drop and share a heap value are made from its type
+  if (b.heapTb.heap ++ b.heapTb.cells).any (names retyped) then none
+  let (new, changed') := changed.partition fun (_, f) => !had.contains f.name
+  for (_, f) in new do
+    if f.isSuspend || f.isExtern then none
+    unless (secretFuncs (ofFunc p f)).isEmpty do none
+    if usesHeap (ofFunc p f) && !usesHeap { p with funcs := p.funcs.filter (had.contains ·.name) } then none
+  -- (the order of the types is that of their first uses)
+  if new.any fun (_, f) => !(heapSeeds p f).isEmpty then
+    let tb := heapTables p
+    unless tb.heap == b.heapTb.heap && tb.cells == b.heapTb.cells do none
   -- the same words to the tables of the whole program
-  for (f₀, f) in changed do
+  for (f₀, f) in changed' do
     if f.isSuspend || f.isExtern then none
     unless heapSeeds p f₀ == heapSeeds p f do none
     unless usesHeap (ofFunc p f₀) == usesHeap (ofFunc p f) do none
@@ -141,7 +197,7 @@ def again (b : Base) (p : Core.Program) (changed : List (Core.Func × Core.Func)
     consts := p.consts.foldl (fun m c => m.insert c.name c) {}
     lits := names
     litNames := Std.HashMap.ofList names
-    heapTb := b.heapTb }
+    heapTb := { b.heapTb with env } }
   -- the changed functions, their sites numbered from 0
   let mut fresh : Std.HashMap Nat (List Func × Array Site) := {}
   for (i, f) in news do
@@ -159,6 +215,7 @@ def again (b : Base) (p : Core.Program) (changed : List (Core.Func × Core.Func)
   let mut pieces : Array (Nat × Nat × Int × Bool) := #[]
   let mut placedFuncs : Array (Array Func) := #[]
   let mut sites : Array Site := #[]
+  let mut placed : Array Placed := Array.mkEmpty b.placed.size
   let mut at_ := 0
   let mut checked : Std.HashSet String := {}
   let mut from_ := 0
@@ -177,9 +234,11 @@ def again (b : Base) (p : Core.Program) (changed : List (Core.Func × Core.Func)
       for g in fs do
         checked := checked.insert g.name
         out := out.push { g with body := mapSites (sites.size + ·) g.body }
+      placed := placed.push { q with funcs := fs.length, base := sites.size, sites := own.size }
       sites := sites ++ own
       moved := moved + own.size - q.sites
     else
+      placed := placed.push { q with base := ((q.base : Int) + moved).toNat }
       let l := !renamed.isEmpty && (hasLits.contains i || b.suspended.contains i)
       pieces := push pieces out.size q.funcs moved l
       for j in [at_:at_ + q.funcs] do
@@ -213,7 +272,7 @@ def again (b : Base) (p : Core.Program) (changed : List (Core.Func × Core.Func)
     let e :: after := after | none
     some (before ++ e :: segs ++ after.dropWhile isLit)
   let m : Module := { b.module with funcs := out.toList, sites, datas }
-  (Cache.legalizeC checked m).toOption
+  pure (← (Cache.legalizeC checked m).toOption, placed)
 
 /-- Where `a` and `b` differ first, for `CLEVER_INCR_VERIFY=1`; `none`: they are the same. -/
 def differ? (a b : Module) : Option String := Id.run do

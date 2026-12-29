@@ -5,6 +5,8 @@
 #
 # * an edit that is right gives the same messages, the same exit code and the same executable, byte
 #   for byte, and did take the short way;
+# * so is an edit that moves lines, adds functions, or adds fields to a record: what comes after it is
+#   not checked again, and its warnings, errors and trap sites are at the lines they are at now;
 # * an edit that is wrong (a move, a borrow, an effect that breaks a caller, a leaked secret, the
 #   use of a capability) is refused with the same message, and leaves the cache as good as it was.
 #
@@ -56,6 +58,13 @@ fun cell(i: U64): U64 = i *% 7u64
 fun isEven(n: U64): Bool decreases (n) = if (n == 0u64) { true } else { isOdd(n - 1u64) }
 fun isOdd(n: U64): Bool decreases (n) = if (n == 0u64) { false } else { isEven(n - 1u64) }
 fun lone(n: U64): U64 = n
+fun shown(n: U64): String = "<${n / 3u64}>"
+fun late(n: U64): U64 {
+  var five = n / 5u64
+  five = five + 1u64
+  if (n > 90u64) { val five = 6u64; return five }
+  five
+}
 fun eat(o: Out): U64 = 1u64
 fun say(o: &mut Out, n: U64) { o.printU64(n) }
 P
@@ -79,16 +88,19 @@ fun table(): U64 {
   t[3u64] +% t[15u64]
 }
 
+fun purse(n: U64): U64 = spend(Acc(b"a", n))
+
 fun main(io: Io): U8 {
   val xs: Array<U64, 4> = [1u64, 2u64, 3u64, 4u64]
   io.out.printU64(total(xs))
   io.out.printU64(step(hot(9u64)))
-  io.out.printU64(spend(Acc(b"a", 7u64)))
+  io.out.printU64(purse(7u64))
   io.out.printU64(borrowTwo(5u64))
   io.out.printU64(publicPart(mask(3u64), 8u64) +% pick(xs, 1u64, 2u64))
   io.out.write(label(1u64))
   io.out.write(other())
   io.out.printU64(table() +% lone(2u64))
+  io.out.write(shown(late(40u64)))
   say(io.out, 6u64)
   if (isEven(10u64) && eat(io.out) == 1u64) 0u8 else 1u8
 }
@@ -171,16 +183,19 @@ done
 "$T/warm/p.exe" > "$T/warm/ran" || { echo "FAIL the program does not run"; exit 1; }
 
 # ---- the cases
-# good NAME LINE NEW..: the line that starts with LINE becomes NEW. Right, and checked on its own
-#   (`good`) or by the whole check (`whole`)
-# bad NAME CMDS TEXT LINE NEW: refused by each of CMDS, with TEXT in the message
+# good NAME [FILE LINE NEW]..: the line of FILE that starts with LINE becomes NEW (`@del`: it goes).
+#   Right, and checked on its own (`good`), by the whole check (`whole`), or, where no token changes,
+#   by `check` on its own and answered by the whole-build cache (`noted`)
+# wrong NAME CMDS TEXT [FILE LINE NEW]..: refused by each of CMDS, with TEXT in the message
+edits() { while (( $# >= 3 )); do edit "$1" "$2" "$3" || return 1; shift 3; done; }
 edit() {
   python3 -I - "$1" "$2" "$3" <<'P'
 import sys
 f, line, new = sys.argv[1:]
 s = open(f).read().split("\n")
 k, = [i for i, l in enumerate(s) if l.startswith(line)]
-s[k] = new
+if new == "@del": del s[k]
+else: s[k] = new
 open(f, "w").write("\n".join(s))
 P
 }
@@ -190,15 +205,15 @@ same() { # LABEL FILE FILE
 }
 right() { # how NAME FILE LINE NEW
   local how=$1 n=$2 k bad=0; shift 2; setup "$n" || return
-  edit "$1" "$2" "$3"
+  edits "$@" || { echo "FAIL $n: the edit"; return; }
   for k in check exe dev; do
     CLEVER_ELAB_VERBOSE=1 run $k cache > "$k.verbose"
     grep -v '^clever cache: ' "$k.verbose" > "$k.new"; [[ $k == dev ]] && mv p.exe p.new; [[ $k == exe ]] && mv p.opt p.opt.new
     run $k "cold.$k" > "$k.cold"
     same "$n: $k: another answer than a cold build" "$k.new" "$k.cold" || bad=1
     [[ $(tail -1 "$k.new") == "exit 0" ]] || { echo "FAIL $n: $k: refused"; cat "$k.new"; bad=1; }
-    if [[ $how == good ]] && ! grep -q "$short" "$k.verbose"; then
-      echo "FAIL $n: $k: checked whole"; bad=1; fi
+    if [[ $how == good || $how$k == notedcheck ]] && ! grep -q "$short" "$k.verbose"; then
+      echo "FAIL $n: $k: checked whole"; grep '^clever cache: ' "$k.verbose"; bad=1; fi
     if [[ $how == whole ]] && grep -q "$short" "$k.verbose"; then
       echo "FAIL $n: $k: checked alone"; bad=1; fi
   done
@@ -221,9 +236,10 @@ right() { # how NAME FILE LINE NEW
 }
 good() { right good "$@"; }
 whole() { right whole "$@"; }
+noted() { right noted "$@"; }
 wrong() { # NAME CMDS TEXT FILE LINE NEW
   local n=$1 cmds=$2 text=$3 k bad=0; shift 3; setup "$n" || return
-  edit "$1" "$2" "$3"
+  edits "$@" || { echo "FAIL $n: the edit"; return; }
   for k in $cmds; do
     # twice: a refused program leaves nothing the next check could start from
     run "$k" cache > "$k.new"; run "$k" cache > "$k.again"
@@ -292,7 +308,31 @@ cases() {
   echo "good abort_allowed $L '  n +% t' '  n / t'"
   # right, and not to be checked alone
   echo "whole signature $L 'fun lone' 'fun lone(n: U64, m: U64 = 1u64): U64 = n +% m'"
-  echo "whole new_line $L 'fun lone' \$'fun more(): U64 = 1u64\nfun lone(n: U64): U64 = n +% more()'"
+  # ---- other lines (`Pkg.Align`)
+  echo "good new_line $L 'fun lone' \$'fun more(): U64 = 1u64\nfun lone(n: U64): U64 = n +% more()'"
+  echo "good lines_in_body $L 'fun step' \$'fun step(x: U64): U64 {\n  // three more\n\n  val three = 3u64\n  x +% three +% 1u64\n}'"
+  echo "good line_added $L '  val n = a.bal' \$'  val n = a.bal\n  val one = 1u64' $L '  n +% t' '  n +% t +% one'"
+  echo "good line_removed $L '  val t = closeAcc(a)' '@del' $L '  n +% t' '  n +% closeAcc(a)'"
+  echo "good lines_two_files $L '  val n = a.bal' \$'\n  val n = a.bal +% 1u64\n' p/main.clvr 'fun purse' \$'fun purse(n: U64): U64 {\n  // both\n  val s = spend(Acc(b\"a\", n))\n  s + 1u64\n}'"
+  # trap sites before and in what is after the edit
+  echo "good lines_trap_sites $L 'fun step' \$'fun step(x: U64): U64 {\n  val a = x + 3u64\n\n  val b = a / 1u64\n  b * 1u64\n}'"
+  echo "good lines_template $L 'fun shown' \$'fun shown(n: U64): String {\n  val m = n / 3u64\n\n  \"<\${m + 1u64}|\${n / 7u64}>\"\n}'"
+  echo "noted comment $L 'fun step' \$'// a note\n\n/* and\n   another */\nfun step(x: U64): U64 = x +% 3u64 // here'"
+  echo "noted comment_in_body $L '  val n = a.bal' \$'\n  // the balance\n  val n = a.bal'"
+  echo "noted reformat $L 'fun adder' \$'fun adder(\n  a: U64,\n  b: U64\n): U64 =\n  a +% b'"
+  echo "noted blank_removed p/main.clvr '@noabort' \$'@noabort\n'"
+  # ---- functions and fields nothing else depends on
+  echo "good helper $L 'fun lone' \$'fun more(q: U64): U64 = q / 9u64\nfun lone(n: U64): U64 = more(n)'"
+  echo "good helper_first $L 'fun step' \$'fun first(q: U64): U64 = adder(q, 9u64)\nfun step(x: U64): U64 = first(x)'"
+  echo "good helper_unused $L 'fun lone' \$'fun more(q: U64): U64 = q / 9u64\nfun lone(n: U64): U64 = n'"
+  echo "good helpers $L 'fun step' \$'fun deep(q: U64): U64 = deeper(q) +% 1u64\nfun deeper(q: U64): U64 = adder(q, 9u64)\nfun step(x: U64): U64 = deep(x)'"
+  echo "good helper_literal $L 'fun other' \$'fun another(): Bytes = b\"new\"\nfun other(): Bytes = another()'"
+  echo "good field $L 'data Acc' 'data Acc(val name: Bytes, val bal: U64, val memo: U64 = 5u64)'"
+  echo "good field_read $L 'data Acc' 'data Acc(val name: Bytes, val bal: U64, val memo: U64 = 5u64)' $L 'fun closeAcc' 'fun closeAcc(a: Acc): U64 = a.bal +% a.memo'"
+  # a secret, a word that already means something: everything is looked at again
+  echo "whole field_secret $L 'data Acc' 'data Acc(val name: Bytes, val bal: U64, val pin: Secret<U64> = 5u64)'"
+  echo "whole field_middle $L 'data Acc' 'data Acc(val name: Bytes, val memo: Bytes = b\"m\", val bal: U64 = 7u64)' p/main.clvr 'fun purse' 'fun purse(n: U64): U64 = spend(Acc(b\"a\")) +% n'"
+  echo "whole helper_impl $L 'fun lone' \$'fun U64.halved(this): U64 = this / 2u64\nfun lone(n: U64): U64 = n.halved()'"
   # wrong
   echo "wrong move 'check dev' 'was moved' $L '  n +% t' '  n +% t +% a.bal'"
   echo "wrong ownership 'check dev' 'is passed as \`&mut\`' $L '  bump(x, y)' '  bump(x, x)'"
@@ -308,6 +348,27 @@ cases() {
   echo "wrong type 'check dev' 'leaf.clvr' $L 'fun step' 'fun step(x: U64): U64 = true'"
   echo "wrong unknown 'check dev' 'nowhere' $L 'fun step' 'fun step(x: U64): U64 = nowhere(x)'"
   echo "wrong syntax 'check dev' 'leaf.clvr' $L 'fun step' 'fun step(x: U64): U64 = )'"
+  # the same, by what is new: a function that may trap, allocates, leaks or recurs
+  echo "wrong helper_reduce 'check dev' 'can trap; the \`combine\` of a reduction' $L 'fun adder' \$'fun sneak(a: U64, b: U64): U64 = a / b\nfun adder(a: U64, b: U64): U64 = sneak(a, b)'"
+  echo "wrong helper_noabort strict 'noabort' $L 'fun hotLeaf' \$'fun sneak(a: U64): U64 = a + 1u64\nfun hotLeaf(x: U64): U64 = sneak(x)'"
+  echo "wrong helper_alloc 'check dev' 'par for bodies may not' $L 'fun cell' \$'fun sneak(i: U64): U64 = closeAcc(Acc(other(), i))\nfun cell(i: U64): U64 = sneak(i)'"
+  echo "wrong two_alloc 'check dev' 'par for bodies may not' $L 'fun cell' 'fun cell(i: U64): U64 = lone(i)' $L 'fun lone' 'fun lone(n: U64): U64 = closeAcc(Acc(other(), n))'"
+  echo "wrong helper_leak 'check dev' 'secret' $L 'fun mask' \$'fun sneak(k: Secret<U64>): U64 = k\nfun mask(k: Secret<U64>): Secret<U64> = sneak(k)'"
+  echo "wrong helper_leak_arg 'check dev' 'secret' $L 'fun publicPart' \$'fun sneak(k: U64): U64 = k\nfun publicPart(k: Secret<U64>, n: U64): U64 = sneak(k)'"
+  echo "wrong helper_cap 'check dev' 'leaf.clvr' $L 'fun say' \$'fun forge(): Out = Out()\nfun say(o: &mut Out, n: U64) { forge().printU64(n) }'"
+  echo "wrong helper_move 'check dev' 'was moved' $L 'fun step' \$'fun sneak(a: Acc): U64 = closeAcc(a) +% a.bal\nfun step(x: U64): U64 = sneak(Acc(b\"b\", x))'"
+  echo "wrong helper_recursion 'check dev' 'recurs' $L 'fun lone' \$'fun sneak(n: U64): U64 = lone(n)\nfun lone(n: U64): U64 = sneak(n)'"
+  echo "wrong helper_twice 'check dev' 'duplicate' $L 'fun lone' \$'fun step(n: U64): U64 = n\nfun lone(n: U64): U64 = n'"
+  # a field its users do not know of, of another type, or secret
+  echo "wrong field_missing 'check dev' 'main.clvr' $L 'data Acc' 'data Acc(val name: Bytes, val bal: U64, val memo: U64)'"
+  echo "wrong field_type 'check dev' 'leaf.clvr' $L 'data Acc' 'data Acc(val name: Bytes, val bal: U32)'"
+  echo "wrong field_leak 'check dev' 'secret' $L 'data Acc' 'data Acc(val name: Bytes, val bal: U64, val pin: Secret<U64> = 5u64)' $L 'fun closeAcc' 'fun closeAcc(a: Acc): U64 = a.pin'"
+  echo "wrong field_made_secret 'check dev' 'secret' $L 'data Acc' 'data Acc(val name: Bytes, val bal: Secret<U64>)'"
+  # an error below other lines: at the line it is at
+  echo "wrong lines_type 'check dev' 'leaf.clvr' $L 'fun step' \$'// one\n\n// two\nfun step(x: U64): U64 = x +% 4u64' $L 'fun lone' 'fun lone(n: U64): U64 = true'"
+  echo "wrong lines_leak 'check dev' 'secret' $L 'fun step' \$'\n\nfun step(x: U64): U64 = x +% 4u64' $L 'fun publicPart' 'fun publicPart(k: Secret<U64>, n: U64): U64 = k'"
+  echo "wrong lines_template_error 'check dev' 'leaf.clvr' $L 'fun step' \$'\n\nfun step(x: U64): U64 = x +% 4u64' $L 'fun shown' 'fun shown(n: U64): String = \"<\${nowhere}>\"'"
+  echo "wrong lines_syntax 'check dev' 'leaf.clvr' $L 'fun step' \$'\n\nfun step(x: U64): U64 = x +% 4u64' $L 'fun lone' 'fun lone(n: U64): U64 = )'"
   # a new cycle of calls, which needs a measure
   echo "wrong recursion 'check dev' 'recurs' $L 'fun lone' 'fun lone(n: U64): U64 = lone(n)'"
   echo "wrong recursion_mutual 'check dev' 'recurs' $L 'fun closeAcc' 'fun closeAcc(a: Acc): U64 = spend(a)'"
