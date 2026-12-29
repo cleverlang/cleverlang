@@ -29,9 +29,7 @@ SKIP = {
 }
 # The mirror's front end is behind the reference compiler here, whatever the backend: a wrong
 # result, a crash or a rejected program. The files that need the change are named.
-KNOWN = {
-    "bundle: sandbox annotations": "sandbox_read",
-}
+KNOWN = {}
 KNOWN = {case: why for why, cases in KNOWN.items() for case in cases.split()}
 FLOAT = {"F32": 32, "F64": 64}
 

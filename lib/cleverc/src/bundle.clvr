@@ -6,8 +6,38 @@ import self.flow.*
 
 data MirrorBundle(val system: FModule,val rt: LRuntime)
 partial fun mirrorArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
+  if (checked.program.netPolicy.share() != null) { return Err("cleverlibc does not support annotated sandbox policies") }
+  mainArgsBytes(checked)
+}
+// The same for lib/nat. Its runtime installs no kernel sandbox, so a program with `@sandbox(..)` is
+// built only if it has nothing for the kernel to deny: none of the host calls that main reaches
+// needs a permission (Clever/Backend/Sandbox.lean: the standard descriptors, the arguments and the
+// environment, the clock and random numbers). Any other is an error, never an unenforced policy.
+partial fun natArgsBytes(checked: &ElabOutput,m: &FModule): Result<Buf<Bytes>,String> {
+  if (checked.program.netPolicy.share() != null) {
+    val ns = mfNames(m)
+    var calls = Buf<Bytes>()
+    calls.push(b"clever_main")
+    var seen = flowIndex(m.funcs.len)
+    var q = 0u64
+    while (q < calls.len) {
+      val n = calls[q].share()
+      q += 1
+      if (seen.find(n) != 0) { continue }
+      seen.add(n.share())
+      val at = ns.find(n)
+      if (at != 0) { snapScan(m,at-1,calls) }
+      else if (!unprivileged(n)) { return Err("lib/nat cannot enforce `@sandbox(..)`, and this program calls ${String(n)}") }
+    }
+  }
+  mainArgsBytes(checked)
+}
+partial fun unprivileged(n: &Bytes): Bool =
+  lprefix(n,b"ioArg") || lprefix(n,b"ioEnv") || lprefix(n,b"clever_io_read") || lprefix(n,b"clever_io_write") ||
+  lprefix(n,b"clever_io_print") || lprefix(n,b"clever_io_random") || lprefix(n,b"clever_io_clock") ||
+  feq(n,b"clever_io_wall_now") || feq(n,b"clever_io_out_error")
+partial fun mainArgsBytes(checked: &ElabOutput): Result<Buf<Bytes>,String> {
   val core = checked.program.share()
-  if (core.netPolicy.share() != null) { return Err("cleverlibc does not support annotated sandbox policies") }
   val id = core.findFunc(b"clever_main") ?: return Err("expected main(io: Io)")
   val f = core.funcs[id].share()
   var ts = checked.arena.types.share()
