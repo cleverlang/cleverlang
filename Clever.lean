@@ -16,6 +16,7 @@ import Clever.Syntax.Parser
 import Clever.Syntax.Parse.Packages
 import Clever.Pkg.Manifest
 import Clever.Pkg.Resolve
+import Clever.Pkg.Align
 import Clever.Pkg.Load
 import Clever.Pkg.Lock
 import Clever.Pkg.Build

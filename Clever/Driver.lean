@@ -1,4 +1,5 @@
 import Clever.Core.Recheck
+import Clever.Pkg.Align
 import Std.Internal.UV.System
 import Clever.Prelude.System
 import Clever.Gpu.Check
@@ -696,6 +697,9 @@ private unsafe def envOnImpl (name : String) : Bool :=
 /-- `CLEVER_INCR_VERIFY=1` (`checkAstStaged`). -/
 def incrVerify (_ : Unit) : Bool := envOn "CLEVER_INCR_VERIFY"
 
+/-- Is the error `e` one of `CLEVER_INCR_VERIFY`? -/
+def incrVerifyFound (e : String) : Bool := (e.splitOn "CLEVER_INCR_VERIFY").length > 1
+
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`
 needs it; resolving lexes and parses every file again). -/
 def parseResolved (src : String) (keepTests := false)
@@ -947,6 +951,8 @@ structure Checked where
   /-- The functions of `core` that are not `Base.checked`'s, where that is all that is: each as
   it was and is. -/
   changed : Option (List (Core.Func × Core.Func)) := none
+  /-- With `changed`: the types that are not what they were, by name. -/
+  retyped : Std.HashSet String := {}
   /-- To start from next time, where that is nearer than the base there was. Only for a program
   whose checks all passed. (`fun _`: it is only made to be written.) -/
   base : Option (Unit → Base) := none
@@ -957,7 +963,8 @@ runs one step (`CLEVER_BUILD_TIMING=1` times each, `Pkg.Build`); `checkAstWith` 
 Comptime functions (§7.3) are removed at the end. `kernelsLater`: the caller builds the Metal
 kernels itself and checks those (`metalFront`). `last`: what the last build left; `keep`: make
 what the next can use, with `names`. `verify` (`CLEVER_INCR_VERIFY=1`): where an edit was checked alone, check
-the whole program too and compare. -/
+the whole program too and compare. `onlyAgain`: an error where the edit cannot be checked
+alone (the caller has another way: `Pkg.Align`). `uses`: `Core.Elab.elabProgramFrom`. -/
 def checkAstStaged {m : Type → Type} [Monad m]
     (stage : {α : Type} → String → (Unit → Except String α) → m α)
     (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
@@ -966,7 +973,8 @@ def checkAstStaged {m : Type → Type} [Monad m]
     (gpu : GpuBackend := .metal) (platform : Core.Platform := Core.Platform.host)
     (kernelsLater : Bool := false)
     (last : Option Base := none) (keep : Bool := false) (verify : Bool := false)
-    (names : Option Pkg.Kept := none) :
+    (names : Option Pkg.Kept := none) (onlyAgain : Bool := false)
+    (uses : Option Core.Elab.Uses := none) :
     m Checked := do
   -- the checks after `ParOutline` change nothing: `check` may run them later (`Pkg.Build`
   -- runs them beside Lower and the optimizer, and joins them in this order)
@@ -979,18 +987,26 @@ def checkAstStaged {m : Type → Type} [Monad m]
   let finish (core : Core.Program) : Core.Program :=
     { core with funcs := core.funcs.filter (!·.comptime), shaders, constantParams }
   let el ← stage "elab" fun _ =>
-    Core.Elab.elabProgramFrom ast index script platform (last.map (·.snap)) keep
+    Core.Elab.elabProgramFrom ast index script platform (last.map (·.snap)) keep onlyAgain uses
   -- an edit of bodies whose effects on the others are none: those functions alone
   let again ← if hostCaps || seqPar || gpu != .metal then pure none else
     match last, el.changed with
     | some b, some cs => match b.checked with
-      | some k => stage "again" fun _ => pure <| (k.again b.snap.tail el.prog cs).map fun (core, fs) =>
-        (core, fs.map fun (_, f) => ((k.shares.funcs[f.name]?).getD f, f))
+      | some k => stage "again" fun _ => pure <| do
+        let x := el.extended
+        let mut k ← k.grow x.grown
+        for (f, after) in x.added do k ← k.add x.tail el.prog f after
+        let (core, fs) ← k.again x.tail el.prog cs
+        let done : Std.HashSet String := fs.foldl (fun h (_, f) => h.insert f.name) {}
+        let new := x.added.filterMap fun (f, _) => if done.contains f.name then none else k.shares.funcs[f.name]?
+        pure (core, (fs.map fun (_, f) => ((k.shares.funcs[f.name]?).getD f, f)) ++ new.map fun f => (f, f))
       | none => pure none
     | _, _ => pure none
   if let some (core, fs) := again then
     unless verify do
-      return { core := finish core, index := el.index, changed := some fs }
+      return { core := finish core, index := el.index, changed := some fs, retyped := el.extended.holders }
+  else if onlyAgain then
+    stage "again" fun _ => throw "not to be checked alone"
   let core := el.prog
   stage "kernel" fun _ => do
     SystemIO.checkBoundary core
@@ -1070,7 +1086,7 @@ def checkAstStaged {m : Type → Type} [Monad m]
         else Core.Checked.of snap.tail core }
   -- (`el.changed`, and no base for the checks: the program is always checked whole)
   let base := if again.isSome || (el.changed.isSome && last.any (·.checked.isNone)) then none else base
-  pure { core := finish core, index := el.index, base, changed := again.map (·.2) }
+  pure { core := finish core, index := el.index, base, changed := again.map (·.2), retyped := el.extended.holders }
 
 /-- The checks of `frontend` after parsing: surface AST → checked Core (`checkAstStaged`). -/
 def checkAstWith (ast : Syntax.Program) (index : Bool) (script : Option Script.Info := none)
@@ -1138,18 +1154,35 @@ def frontend (src : String) (hostCaps : Bool := false) (gpu : GpuBackend := .met
     let (ast, r?) ← parseResolved src
     sealPackages src (← checkAst ast hostCaps gpu platform) r?).mapError (Pkg.relocate src)
 
+/-- Who names what in the program `r`, which was read in the lines of the last build (`Pkg.Align`:
+the words of the source as it was are in columns a source has; one that is read in its own lines
+says every word of its own, so no name of a new function is fresh there). -/
+def usersOf (r : Pkg.Resolved) : Option Core.Elab.Uses := r.kept.map fun k =>
+  { users := fun n => k.files.toList.flatMap fun (_, rs) => rs.toList.filterMap fun (d, refs, _, _) =>
+      if refs.contains n then some d.name else none
+    fresh := fun n => !r.toks.any fun t => t.pos.col < Pkg.Align.far && match t.tok with
+      | .ident m => m == n
+      | .strLit _ codes => codes.any fun (c, _, _) => (c.splitOn n).length > 1
+      | _ => false }
+
 /-- `frontend` without `sealPackages`: what `clever check` needs. Sealing only marks which
 bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
-package build it costs as much as a twentieth of the whole check. -/
+package build it costs as much as a twentieth of the whole check. `moved`: `parsed` is in the
+lines of `last` (`Pkg.Align`), and an error means only that the source is to be checked in its
+own. -/
 def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
-    (last : Option Base := none) (keep : Bool := false) :
+    (last : Option Base := none) (keep : Bool := false) (moved : Option Pkg.Moved := none) :
     Except String (Core.Program × Checked) :=
   (do
     let (ast, r?) ← timed "parse+resolve" fun _ =>
       parseResolved src (parsed := parsed) (last := last.bind (·.names))
     let c ← checkAstStaged (m := Except String) timed ast false (last := last) (keep := keep)
-      (verify := incrVerify ()) (names := r?.bind (·.kept))
-    pure (c.core, c)).mapError (Pkg.relocate src)
+      (verify := incrVerify ()) (names := r?.bind (·.kept)) (onlyAgain := moved.isSome)
+      (uses := r?.bind usersOf)
+    let core := match moved with
+      | some m => { c.core with warnings := c.core.warnings.map m.text }
+      | none => c.core
+    pure (core, c)).mapError (Pkg.relocate src)
 
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so

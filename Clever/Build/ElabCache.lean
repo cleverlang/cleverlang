@@ -17,7 +17,7 @@ open System (FilePath)
 
 /-- Where the base of the program of the files `paths` lives. -/
 def path (dir : FilePath) (compiler platform : String) (paths : List String) : FilePath :=
-  let name := Hash.Fast.hexStr s!"elab4 {compiler} {platform} {paths}"
+  let name := Hash.Fast.hexStr s!"elab5 {compiler} {platform} {paths}"
   dir / (name.take 2).toString / (name ++ ".elab")
 
 /-- A part of every long list of a base. They are in about the same order, so the forms of one
@@ -75,7 +75,20 @@ def join (b : Driver.Base) (parts : Array Slice) : Driver.Base :=
 def read (p : FilePath) : IO (Option Driver.Base) :=
   return (← Region.readParts? Driver.Base Slice p).map fun (b, parts) => join b parts
 
+/-- The files of a build (`Pkg.Place`), beside its base: they are read first, for the places of
+the next one's. -/
+private def placesPath (p : FilePath) : FilePath := p.toString ++ ".places"
+
+def placesOf (b : Driver.Base) : Array Pkg.Place :=
+  match b.names with
+  | some k => (k.tables.files.zip k.files).map fun (f, key, _) => { start := f.seg.start, lines := f.lines, key }
+  | none => #[]
+
+def readPlaces (p : FilePath) : IO (Array Pkg.Place) :=
+  return (← Region.read? (Array Pkg.Place) (placesPath p)).getD #[]
+
 def write (p : FilePath) (b : Driver.Base) : IO Unit := do
+  Region.write (placesPath p) "places" (placesOf b)
   let (root, parts) := split b
   Region.writeParts p (p.fileName.getD "elab") root parts
 
