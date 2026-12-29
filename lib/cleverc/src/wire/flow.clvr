@@ -587,6 +587,7 @@ partial fun wireLayout(ts: &mut TypePool,ds: &Buf<DataDef>,i: U64): MfLayout {
   val buf = ts.isHeapBuf(ds,i)
   MfLayout(size,align,fs,offsets,width,vs,drops,reset,en,buf,ts.holdsHeap(ds,i))
 }
+// Without the code: see MfEnv.
 partial fun wireEnv(a: &CoreArena,p: &Program): MfEnv {
   var ts = a.types.share()
   var layout = Buf<MfLayout>()
@@ -599,15 +600,37 @@ partial fun wireEnv(a: &CoreArena,p: &Program): MfEnv {
   }
   for (i in 0u64 until a.labels.len) { core.labels.push(lowerLabels(a.labels[i])) }
   for (i in 0u64 until a.values.len) { core.values.push(lowerValue(a.values[i])) }
-  for (i in 0u64 until a.exprs.len) { core.exprs.push(lowerExpr(a.exprs[i])) }
-  for (i in 0u64 until a.places.len) { core.places.push(lowerPlace(a.places[i])) }
-  for (i in 0u64 until a.stmts.len) { core.stmts.push(lowerStmt(a.stmts[i])) }
-  mfEnv(core,layout)
+  var env = mfEnvOf(core,layout,MfTables(Buf<U64>(),Buf<U64>()),Buf<Bytes>())
+  env.src = a.share()
+  env.lazy = true
+  env
+}
+partial fun wireFill(env: &mut MfEnv) {
+  if (!env.lazy) { return }
+  val a = env.src.share()
+  var exprs = Buf<MfExpr>.withCapacity(a.exprs.len)
+  var places = Buf<MfPlace>.withCapacity(a.places.len)
+  var stmts = Buf<MfStmt>.withCapacity(a.stmts.len)
+  for (i in 0u64 until a.exprs.len) { exprs.push(lowerExpr(a.exprs[i])) }
+  for (i in 0u64 until a.places.len) { places.push(lowerPlace(a.places[i])) }
+  for (i in 0u64 until a.stmts.len) { stmts.push(lowerStmt(a.stmts[i])) }
+  env.core.exprs = exprs
+  env.core.places = places
+  env.core.stmts = stmts
+  val full = mfEnv(env.core.share(),env.layout.share())
+  env.heapTb = full.heapTb.share()
+  env.lits = full.lits.share()
+  env.lazy = false
+}
+partial fun wireFullEnv(a: &CoreArena,p: &Program): MfEnv {
+  var env = wireEnv(a,p)
+  wireFill(env)
+  env
 }
 // The environment of an incremental build: helpers of types have names that do not depend on the
 // other types of the program.
 partial fun wireStableEnv(a: &CoreArena,p: &Program): MfEnv {
-  var env = wireEnv(a,p)
+  var env = wireFullEnv(a,p)
   for (j in 0u64 until env.heapTb.heap.len) { val n = a.types.render(env.heapTb.heap[j]); env.heapTb.names.push(n) }
   env
 }

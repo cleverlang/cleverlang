@@ -2,13 +2,13 @@ package nat
 
 // ---- CFG analyses and SSA construction ---------------------------------------------------------
 //
-// Dominators: Cooper, Harvey & Kennedy, "A Simple, Fast Dominance Algorithm" (iterative over the
-// reverse postorder). Dominance frontiers as in the same paper. mem2reg: Cytron et al. phi
+// Dominators: Semi-NCA (M.dominators). Dominance frontiers: Cooper, Harvey & Kennedy, "A Simple,
+// Fast Dominance Algorithm". mem2reg: Cytron et al. phi
 // placement at the iterated dominance frontier of each variable's definitions, then renaming in
 // a dominator-tree walk with one undo log for all variables.
 //
 // Every array here is per function, indexed by local block / instruction numbers (M.lb, M.li),
-// and every step is linear in the function (plus the iterations of the dominator fixpoint):
+// and every step is (almost) linear in the function:
 // nothing is sized by, or iterates over, the whole module.
 
 // the CFG facts of one function (arrays indexed by local block number, M.lb)
@@ -102,10 +102,12 @@ partial fun M.predLists(&this, f: U32, c: &mut Cfg) {
   }
   val bs = this.blocksOf(f)
   for (k in 0u64 until bs.len) {
-    val ss = this.succs(bs[k])
-    for (j in 0u64 until ss.len) {
-      val s = this.lb(ss[j].toU64())
-      c.pCnt[s] = c.pCnt[s] + 1u32
+    for (j in 0u64 until 2u64) {
+      val sb = this.succAt(bs[k], j)
+      if (sb != NONE) {
+        val s = this.lb(sb.toU64())
+        c.pCnt[s] = c.pCnt[s] + 1u32
+      }
     }
   }
   var acc = 0u32
@@ -116,12 +118,70 @@ partial fun M.predLists(&this, f: U32, c: &mut Cfg) {
   }
   for (b in 0u64 until acc.toU64()) { c.preds.push(NONE) }
   for (k in 0u64 until bs.len) {
-    val ss = this.succs(bs[k])
-    for (j in 0u64 until ss.len) {
-      val s = this.lb(ss[j].toU64())
-      c.preds[(c.pStart[s] + c.pCnt[s]).toU64()] = bs[k]
-      c.pCnt[s] = c.pCnt[s] + 1u32
+    for (j in 0u64 until 2u64) {
+      val sb = this.succAt(bs[k], j)
+      if (sb != NONE) {
+        val s = this.lb(sb.toU64())
+        c.preds[(c.pStart[s] + c.pCnt[s]).toU64()] = bs[k]
+        c.pCnt[s] = c.pCnt[s] + 1u32
+      }
     }
+  }
+}
+
+// Immediate dominators by semidominators with path compression (Georgiadis, "Linear-Time
+// Algorithms for Dominators and Related Problems", 2005: Semi-NCA). Walking up idom chains from
+// each predecessor instead is quadratic when a block with many predecessors (the continuation
+// after an inlined callee, a shared exit) ends a long chain of branches.
+partial fun M.dominators(&this, c: &mut Cfg, num: &Buf<U32>, vert: &Buf<U32>, par: &mut Buf<U32>) {
+  val n = vert.len
+  var idom = par.share()
+  var semi = Buf<U32>()
+  var label = Buf<U32>()
+  for (k in 0u64 until n) {
+    semi.push(k.truncU32())
+    label.push(k.truncU32())
+  }
+  var path = Buf<U32>()
+  var i = n
+  while (i > 1u64) {
+    i = i - 1u64
+    // numbers from i + 1 on are linked to their parents
+    val linked = i.truncU32() + 1u32
+    val b = this.lb(vert[i].toU64())
+    var best = par[i]
+    for (j in 0u64 until c.pCnt[b].toU64()) {
+      val v = num[this.lb(c.preds[c.pStart[b].toU64() + j].toU64())]
+      if (v != NONE) {
+        if (v >= linked && par[v.toU64()] >= linked) {
+          // compress the path from v to the root of its tree
+          path.clear()
+          var x = v
+          while (par[x.toU64()] >= linked) {
+            path.push(x)
+            x = par[x.toU64()]
+          }
+          val root = par[x.toU64()]
+          var low = label[x.toU64()]
+          while (path.len > 0u64) {
+            val y = path[path.len - 1u64].toU64()
+            path.pop()
+            par[y] = root
+            if (semi[low.toU64()] < semi[label[y].toU64()]) { label[y] = low } else { low = label[y] }
+          }
+        }
+        val s = semi[label[v.toU64()].toU64()]
+        if (s < best) { best = s }
+      }
+    }
+    semi[i] = best
+  }
+  if (n > 0u64) { c.idom[this.lb(vert[0u64].toU64())] = vert[0u64] }
+  for (k in 1u64 until n) {
+    var d = idom[k]
+    while (d > semi[k]) { d = idom[d.toU64()] }
+    idom[k] = d
+    c.idom[this.lb(vert[k].toU64())] = vert[d.toU64()]
   }
 }
 
@@ -136,27 +196,33 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
     c.idom.push(NONE)
     c.depth.push(0u32)
   }
-  // iterative DFS postorder
+  // iterative DFS: the postorder, and the preorder with each block's parent for the dominators
   var post = Buf<U32>()
-  var visited = Buf<U8>.zeros(nb)
+  var num = Buf<U32>()       // preorder number by local block, NONE: not visited
+  for (b in 0u64 until nb) { num.push(NONE) }
+  var vert = Buf<U32>()      // block and parent (a number) by preorder number
+  var par = Buf<U32>()
   var stB = Buf<U32>()
-  var stK = Buf<U32>()
+  var stK = Buf<U8>()
   val e = this.fEntry[f.toU64()]
   stB.push(e)
-  stK.push(0u32)
-  visited[this.lb(e.toU64())] = 1u8
+  stK.push(0u8)
+  num[this.lb(e.toU64())] = 0u32
+  vert.push(e)
+  par.push(0u32)
   while (stB.len > 0u64) {
     val top = stB.len - 1u64
     val b = stB[top]
-    val ss = this.succs(b)
-    val k = stK[top].toU64()
-    if (k < ss.len) {
-      stK[top] = stK[top] + 1u32
-      val s = ss[k]
-      if (visited[this.lb(s.toU64())] == 0u8) {
-        visited[this.lb(s.toU64())] = 1u8
+    val s = this.succAt(b, stK[top].toU64())
+    if (s != NONE) {
+      stK[top] = stK[top] + 1u8
+      val sl = this.lb(s.toU64())
+      if (num[sl] == NONE) {
+        num[sl] = vert.len.truncU32()
+        vert.push(s)
+        par.push(num[this.lb(b.toU64())])
         stB.push(s)
-        stK.push(0u32)
+        stK.push(0u8)
       }
     } else {
       post.push(b)
@@ -171,26 +237,7 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
     c.rpo.push(post[r])
   }
   this.predLists(f, c)
-  // dominators
-  c.idom[this.lb(e.toU64())] = e
-  var changed = true
-  while (changed) {
-    changed = false
-    for (k in 1u64 until c.rpo.len) {
-      val b = this.lb(c.rpo[k].toU64())
-      var nd = NONE
-      for (j in 0u64 until c.pCnt[b].toU64()) {
-        val p = c.preds[(c.pStart[b] + j.truncU32()).toU64()]
-        if (c.idom[this.lb(p.toU64())] != NONE) {
-          if (nd == NONE) { nd = p } else { nd = this.intersect(c, p, nd) }
-        }
-      }
-      if (nd != NONE && c.idom[b] != nd) {
-        c.idom[b] = nd
-        changed = true
-      }
-    }
-  }
+  this.dominators(c, num, vert, par)
   // dominator-tree children and depth
   c.kidStart.clear()
   c.kidCnt.clear()
@@ -250,16 +297,6 @@ partial fun M.computeCfg(&this, f: U32, c: &mut Cfg) {
       sK.pop()
     }
   }
-}
-
-partial fun M.intersect(&this, c: &Cfg, b1: U32, b2: U32): U32 {
-  var f1 = b1
-  var f2 = b2
-  while (f1 != f2) {
-    while (c.rpoIdx[this.lb(f1.toU64())] > c.rpoIdx[this.lb(f2.toU64())]) { f1 = c.idom[this.lb(f1.toU64())] }
-    while (c.rpoIdx[this.lb(f2.toU64())] > c.rpoIdx[this.lb(f1.toU64())]) { f2 = c.idom[this.lb(f2.toU64())] }
-  }
-  f1
 }
 
 // does block a dominate block b? (O(1): dominator-tree pre / post numbers)

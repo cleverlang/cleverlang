@@ -1,0 +1,332 @@
+package nat
+
+// Functions that stay as records (packFn in shard.clvr) of the workers that built them. The
+// workers of buildModuleJobs read records anyway, so reading them into the module's arenas first,
+// and packing them again, only costs time: one thread did it for the whole program.
+//
+// The module then has the signature, the flags and the counts of such a function, and no code.
+// What looks at the code of all functions before the workers start (what is reachable, which
+// functions are the same) works on the records here, with the results of pruneUnreachable and
+// foldIdentical on the unpacked module.
+
+// by function: part: 1 + its buffer in recs, 0: its code is in the arenas. at: the record there.
+// refs: the position of the functions it names (putRefs). g0: its first new global in the module.
+data Packs(val recs: Buf<Buf<U32>>, val part: Buf<U32>, val at: Buf<U64>, val refs: Buf<U64>, val g0: Buf<U64>)
+partial fun noPacks(): Packs = Packs(Buf<Buf<U32>>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U64>())
+const PK_ADDRESS: U32 = 0x80000000u32    // in refs: its address is taken, not only called
+
+partial fun M.isPacked(&this, f: U64): Bool = f < this.pk.part.len && this.pk.part[f] != 0u32
+
+// The functions that the code of f names, each once for each way: their number, then the functions.
+// seen: by function, bits of the ways that were met; zero again at the end
+partial fun M.putRefs(&this, f: U32, seen: &mut Buf<U8>, out: &mut Buf<U32>) {
+  val at = out.len
+  out.push(0u32)
+  while (seen.len < this.fName.len) { seen.push(0u8) }
+  var b = this.fEntry[f.toU64()]
+  while (b != NONE) {
+    var i = this.bFirst[b.toU64()]
+    while (i != NONE) {
+      val op = this.iOp[i.toU64()]
+      if (op == O_CALL || op == O_FADDR) {
+        val g = this.iImm[i.toU64()]
+        val way = if (op == O_CALL) 1u8 else 2u8
+        if (g < seen.len && (seen[g] & way) == 0u8) {
+          seen[g] = seen[g] | way
+          out.push(g.truncU32() | (if (op == O_CALL) 0u32 else PK_ADDRESS))
+        }
+      }
+      i = this.iNext[i.toU64()]
+    }
+    b = this.bNext[b.toU64()]
+  }
+  for (k in at + 1u64 until out.len) { seen[(out[k] & ~PK_ADDRESS).toU64()] = 0u8 }
+  out[at] = (out.len - at - 1u64).truncU32()
+}
+
+// Function f is the record at `at` of buffer `part` of pk.recs. Only its globals go to the module.
+partial fun M.keepPacked(&mut this, f: U64, part: U64, refs: U64, at: U64) {
+  while (this.pk.part.len < this.fName.len) {
+    this.pk.part.push(0u32)
+    this.pk.at.push(0u64)
+    this.pk.refs.push(0u64)
+    this.pk.g0.push(0u64)
+  }
+  this.pk.part[f] = part.truncU32() + 1u32
+  this.pk.at[f] = at
+  this.pk.refs[f] = refs
+  this.pk.g0[f] = this.gOff.len
+  this.fn_flags[f] = this.pk.recs[part][at + 3u64].toU64()
+  this.fNI[f] = this.pk.recs[part][at + 4u64]
+  this.fNB[f] = this.pk.recs[part][at + 5u64]
+  if (this.pk.recs[part][at + 6u64] != 0u32) {
+    val src = this.pk.recs[part].share()
+    val end = this.unpackGlobals(src, at + 6u64)
+  }
+}
+partial fun skipGlobals(src: &Buf<U32>, start: U64): U64 {
+  var at = start + 1u64
+  for (k in 0u64 until src[start].toU64()) { at = at + 1u64 + (src[at].toU64() + 3u64) / 4u64 }
+  at
+}
+// the code of f, which is packed in m, into this module; its calls go to what stands for the callee
+partial fun M.loadPacked(&mut this, m: &M, f: U64) {
+  val p = m.pk.part[f].toU64() - 1u64
+  val i0 = this.iOp.len
+  this.unpackCode(m.pk.recs[p], m.pk.at[f], skipGlobals(m.pk.recs[p], m.pk.at[f] + 6u64), m.pk.g0[f])
+  if (m.regs[R_FOLDED] > 0u64) {
+    for (i in i0 until this.iOp.len) {
+      if (this.iOp[i] == O_CALL) { this.iImm[i] = m.fAlias[this.iImm[i]].toU64() }
+    }
+  }
+}
+
+// pruneUnreachable
+partial fun prunePacked(m: &mut M): U64 {
+  val nf = m.fName.len
+  val start = m.findFn(b"__nat_start").toU64()
+  val trap = m.findFn(b"__rt_trap").toU64()
+  var live = Buf<U8>.zeros(nf)
+  var work = Buf<U32>()
+  for (f in 0u64 until nf) {
+    val root = f == start || f == trap || m.fExport[f] != 0u8 || (m.fFlags[f] & FF_EXPORT) != 0u64
+    if (root && m.fDefined[f] == 1u8) {
+      live[f] = 1u8
+      work.push(f.truncU32())
+    }
+  }
+  var seen = Buf<U8>()
+  var refs = Buf<U32>()
+  while (work.len > 0u64) {
+    val f = work[work.len - 1u64].toU64()
+    work.pop()
+    refs.clear()
+    m.refsOf(f, seen, refs)
+    for (k in 0u64 until refs.len) {
+      val g = (refs[k] & ~PK_ADDRESS).toU64()
+      if (g < nf && live[g] == 0u8) {
+        live[g] = 1u8
+        if (m.fDefined[g] == 1u8) { work.push(g.truncU32()) }
+      }
+    }
+  }
+  var dropped = 0u64
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] == 1u8 && live[f] == 0u8) {
+      m.fDefined[f] = 0u8
+      dropped = dropped + 1u64
+    }
+  }
+  dropped
+}
+// what putRefs lists, without the number
+partial fun M.refsOf(&this, f: U64, seen: &mut Buf<U8>, out: &mut Buf<U32>) {
+  if (this.isPacked(f)) {
+    val p = this.pk.part[f].toU64() - 1u64
+    val at = this.pk.refs[f]
+    for (k in 0u64 until this.pk.recs[p][at].toU64()) { out.push(this.pk.recs[p][at + 1u64 + k]) }
+  } else {
+    var tmp = Buf<U32>()
+    this.putRefs(f.truncU32(), seen, tmp)
+    for (k in 1u64 until tmp.len) { out.push(tmp[k]) }
+  }
+}
+
+// ---- functions with the same code ----
+partial fun pkRef(x: U32): U64 = x.toU64()    // NONE stays NONE
+// the words of icfKey for a function in either form
+partial fun M.anyKey(&this, f: U64, vars: &mut Buf<U32>, touched: &mut Buf<U32>, w: &mut Buf<U64>) {
+  if (this.isPacked(f)) { this.packedKey(this.pk.recs[this.pk.part[f].toU64() - 1u64], f, vars, touched, w) }
+  else {
+    while (vars.len < this.vTy.len) { vars.push(0u32) }
+    this.icfKey(f, vars, touched, w)
+  }
+}
+partial fun M.packedKey(&this, src: &Buf<U32>, f: U64, vars: &mut Buf<U32>, touched: &mut Buf<U32>, w: &mut Buf<U64>) {
+  w.clear()
+  w.push(this.fFlags[f])
+  w.push(this.fRet[f].toU64())
+  val more = this.fMoreResults[f]
+  w.push(this.listLen(more))
+  for (k in 0u64 until this.listLen(more)) { w.push(this.listAt(more, k).toU64()) }
+  w.push(this.fParRO[f])
+  w.push(this.fParNA[f])
+  val pars = this.fPar[f]
+  w.push(this.listLen(pars))
+  for (k in 0u64 until this.listLen(pars)) { w.push(this.listAt(pars, k).toU64()) }
+  val ext = this.fExt[f]
+  w.push(this.listLen(ext))
+  for (k in 0u64 until this.listLen(ext)) { w.push(this.listAt(ext, k).toU64()) }
+  val start = this.pk.at[f]
+  var at = skipGlobals(src, start + 6u64)
+  val ns = src[at].toU64()
+  w.push(ns)
+  at = at + 1u64
+  for (k in 0u64 until ns) {
+    w.push(src[at].toU64() | (src[at + 1u64].toU64() << 32u64))
+    w.push(src[at + 2u64].toU64())
+    at = at + 3u64
+  }
+  val nv = src[at].toU64()
+  val types = at + 1u64
+  while (vars.len < nv) { vars.push(0u32) }
+  at = types + nv
+  for (q in 0u64 until src[start + 5u64].toU64()) {
+    w.push(POS_NONE)
+    w.push(src[at].toU64())
+    w.push(src[at + 1u64].toU64())
+    w.push(0u64)
+    val count = src[at + 2u64].toU64()
+    at = at + 3u64
+    for (k in 0u64 until count) {
+      val head = src[at]
+      val op = (head & 255u32).truncU8()
+      w.push((src[at + 1u64].toU64() << 16u64) | (head & 0xFFFFu32).toU64())
+      val a = src[at + 2u64]
+      val b = src[at + 3u64]
+      val c = src[at + 4u64]
+      var imm = src[at + 5u64].toU64()
+      at = at + 6u64
+      if ((head & PK_IMMHI) != 0u32) {
+        imm = imm | (src[at].toU64() << 32u64)
+        at = at + 1u64
+      }
+      if ((head & PK_NEWG) != 0u32) { imm = imm + this.pk.g0[f] }
+      if (op == O_VGET || op == O_VSET) {
+        val v = imm
+        if (vars[v] == 0u32) {
+          touched.push(v.truncU32())
+          vars[v] = touched.len.truncU32()
+        }
+        imm = (vars[v].toU64() << 8u64) | src[types + v].toU64()
+      }
+      w.push(imm)
+      w.push(pkRef(a))
+      w.push(pkRef(b))
+      w.push(pkRef(c))
+      var bound = 0u64
+      if ((head & PK_BOUND) != 0u32) {
+        bound = src[at].toU64() | (src[at + 1u64].toU64() << 32u64)
+        at = at + 2u64
+      }
+      if (op == O_LOAD) { w.push(bound) }
+      if ((head & PK_LIST) != 0u32) {
+        val n = src[at].toU64()
+        w.push(n)
+        for (r in 0u64 until n) { w.push(pkRef(src[at + 1u64 + r])) }
+        at = at + 1u64 + n
+      } else { w.push(0u64) }
+    }
+  }
+  for (k in 0u64 until touched.len) { vars[touched[k].toU64()] = 0u32 }
+  touched.clear()
+}
+partial fun foldWork(m: &M, queue: &Buf<U32>, next: &Atomic<U64>): Buf<U64> {
+  var out = Buf<U64>()
+  var vars = Buf<U32>()
+  var touched = Buf<U32>()
+  var key = Buf<U64>()
+  while (true) {
+    val lo = next.fetchAdd(16u64)
+    if (lo >= queue.len) { return out }
+    for (q in lo until (if (lo + 16u64 < queue.len) lo + 16u64 else queue.len)) {
+      m.anyKey(queue[q].toU64(), vars, touched, key)
+      var h = 14695981039346656037u64
+      for (k in 0u64 until key.len) { h = (h ^ key[k]) *% 1099511628211u64 }
+      out.push(queue[q].toU64())
+      out.push(h)
+    }
+  }
+  out
+}
+// foldIdentical, with the hashes made on several threads
+suspend fun foldPacked(m: &mut M, jobs: U64) {
+  val nf = m.fName.len
+  var keep = Buf<U8>.zeros(nf)
+  for (i in 0u64 until m.iOp.len) {
+    if (m.iOp[i] == O_FADDR && m.iImm[i] < nf) { keep[m.iImm[i]] = 1u8 }
+  }
+  for (f in 0u64 until nf) {
+    if (m.isPacked(f)) {
+      val p = m.pk.part[f].toU64() - 1u64
+      val at = m.pk.refs[f]
+      for (k in 0u64 until m.pk.recs[p][at].toU64()) {
+        val x = m.pk.recs[p][at + 1u64 + k]
+        if ((x & PK_ADDRESS) != 0u32) { keep[(x & ~PK_ADDRESS).toU64()] = 1u8 }
+      }
+    }
+  }
+  var size = 16u64
+  while (size < nf * 2u64) { size = size * 2u64 }
+  val mask = size - 1u64
+  var counts = Buf<U32>.zeros(size)
+  for (f in 0u64 until nf) {
+    if (m.fDefined[f] != 1u8 || m.fExport[f] != 0u8 || (m.fFlags[f] & FF_EXPORT) != 0u64 || m.isRtFn(f.truncU32())) { keep[f] = 1u8 }
+    if (keep[f] == 0u8) {
+      val j = m.fNI[f].toU64() & mask
+      counts[j] = counts[j] + 1u32
+    }
+  }
+  var queue = Buf<U32>()
+  var weight = 0u64
+  for (f in 0u64 until nf) {
+    if (keep[f] == 0u8 && counts[m.fNI[f].toU64() & mask] > 1u32) {
+      queue.push(f.truncU32())
+      weight = weight + m.fNI[f].toU64()
+    }
+  }
+  var hashes = Buf<U64>.zeros(nf)
+  val next = Atomic<U64>(0u64)
+  val width = shardJobs(jobs, weight / 4u64, queue.len / 16u64 + 1u64)
+  var parts = Buf<Buf<U64>>()
+  if (width <= 1u64) { parts.push(foldWork(m, queue, next)) }
+  else {
+    val all = m.share()
+    scope {
+      val done = Channel<Buf<U64>>(width)
+      for (j in 0u64 until width) {
+        spawn {
+          val r = foldWork(all, queue, next)
+          done.send(r)
+        }
+      }
+      for (j in 0u64 until width) {
+        val r = done.receive()
+        parts.push(r)
+      }
+    }
+  }
+  for (p in 0u64 until parts.len) {
+    for (k in 0u64 until parts[p].len / 2u64) { hashes[parts[p][2u64 * k]] = parts[p][2u64 * k + 1u64] }
+  }
+  var tab = Buf<U32>.zeros(size)
+  var vars = Buf<U32>()
+  var touched = Buf<U32>()
+  var key = Buf<U64>()
+  var other = Buf<U64>()
+  for (q in 0u64 until queue.len) {
+    val f = queue[q].toU64()
+    val h = hashes[f]
+    var j = (h ^ (h >> 32u64)) & mask
+    while (tab[j] != 0u32) {
+      val g = tab[j].toU64() - 1u64
+      if (hashes[g] == h) {
+        m.anyKey(f, vars, touched, key)
+        m.anyKey(g, vars, touched, other)
+        if (icfEqual(key, other)) {
+          m.fAlias[f] = g.truncU32()
+          m.fDefined[f] = 0u8
+          m.regs[R_FOLDED] = m.regs[R_FOLDED] + 1u64
+          break
+        }
+      }
+      j = (j + 1u64) & mask
+    }
+    if (tab[j] == 0u32) { tab[j] = f.truncU32() + 1u32 }
+  }
+  if (m.regs[R_FOLDED] > 0u64) {
+    for (i in 0u64 until m.iOp.len) {
+      if (m.iOp[i] == O_CALL) { m.iImm[i] = m.fAlias[m.iImm[i]].toU64() }
+    }
+  }
+}

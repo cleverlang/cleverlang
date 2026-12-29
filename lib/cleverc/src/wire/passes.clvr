@@ -87,10 +87,17 @@ partial fun WirePass.project(&mut this,a: &CoreArena,x: &Program): MpProgram {
   val caps = this.passNamePairs(a,x.caps)
   MpProgram(this.ir.share(),ds,fs,cs,ls,ct,gs,ins,trs,impls,gens,caps)
 }
-partial fun WireRestore.restore(&mut this,p: &MpProgram,old: &Program): Program {
+// without the functions that only the compiler runs
+partial fun wireLive(p: &MpProgram): Buf<MpFunc> {
+  var live = Buf<MpFunc>.withCapacity(p.funcs.len)
+  for (i in 0u64 until p.funcs.len) { if (!p.funcs[i].flags.comptime) { live.push(p.funcs[i].share()) } }
+  live
+}
+// funcs: those of p, or its wireLive
+partial fun WireRestore.restore(&mut this,p: &MpProgram,funcs: &Buf<MpFunc>,old: &Program): Program {
   var r = old.share()
   r.datas = this.restoreDataDefs(p.ir,p.datas)
-  r.funcs = this.restoreFuncs(p.ir,p.funcs)
+  r.funcs = this.restoreFuncs(p.ir,funcs)
   r.consts = this.restoreConsts(p.ir,p.consts)
   r.laws = this.restoreLaws(p.ir,p.laws)
   r.ctFuncs = this.restoreNamedFuncs(p.ir,p.ctFuncs)
@@ -147,7 +154,41 @@ suspend fun wireFacts(p: &MpProgram,facts: &mut PassFacts,jobs: U64) {
   for (i in 0u64 until p.funcs.len) { if (meHas(t.effects[i],EF_SHARED)) { facts.shared.push(p.funcs[i].name.share()) } }
   facts.heap = mvHeapFuncs(p,mpHeapEnv(p))
 }
-suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64,facts: &mut PassFacts): Result<ElabOutput,String> {
+// The checks of core_passes/checks.clvr. While the workers read p, the parent turns it into core.
+suspend fun wireChecksRestore(p: &MpProgram,r: &mut WireRestore,raw: &Program,core: &mut Program,has: &MpHas,jobs: U64): String {
+  val c = ckStart(p)
+  val next = Atomic<U64>(0u64)
+  val bad = Atomic<U64>(2*p.funcs.len)
+  val width = ckWidth(p,jobs)
+  var parts = Buf<Bytes>()
+  if (width <= 1) {
+    parts.push(ckWork(p,c,next,bad))
+    core = r.restore(p,wireLive(p),raw)
+  } else {
+    scope {
+      val done = Channel<Bytes>(width)
+      for (j in 0u64 until width) {
+        spawn {
+          val b = ckWork(p,c,next,bad)
+          done.send(b)
+        }
+      }
+      core = r.restore(p,wireLive(p),raw)
+      for (j in 0u64 until width) {
+        val b = done.receive()
+        parts.push(b)
+      }
+    }
+  }
+  ckFinish(p,c,has,parts,jobs)
+}
+// late: gets the program of the passes. Freeing its nodes takes a while, so it is left to a moment when
+// the main task would only wait (mfLowerJobs).
+suspend fun wirePasses(input: ElabOutput,opt: Bool,jobs: U64,facts: &mut PassFacts,late: &mut Buf<MpProgram>): Result<ElabOutput,String> {
+  val raw = input.program.share()
+  var whole = input
+  val a = whole.arena.share()
+  whole.arena = coreArena()
   var w = passArena(a)
   var p = w.project(a,raw)
   w.ir = MpIR(Buf<MpTy>(),Buf<MpNode>(),Buf<MpValue>())
@@ -158,8 +199,9 @@ suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64,facts: &m
   var worldModels = Buf<MpPair>()
   var worldCaps = Buf<String>()
   p = wireRunCaps(p,passNames(raw.worldCaps),jobs,worldModels,worldCaps)?
-  p = mpEffectsRun(p,jobs)?
-  val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels,jobs))?
+  var has = MpHas(false,false)
+  p = mpEffectsRun(p,jobs,has)?
+  val nativeCheck = wireCheck(mpNativeCheck(p,w.meta.labels,has,jobs))?
   for (i in 0u64 until raw.reduces.len) {
     val n = String(raw.reduces[i].name.share())
     val k = mpFuncIdx(p.funcs,n)
@@ -168,21 +210,24 @@ suspend fun wirePasses(a: &CoreArena,raw: &Program,opt: Bool,jobs: U64,facts: &m
     }
   }
   p = mpSecrecyCheck(p,w.meta,jobs)?
-  p = mpParRun(p,jobs)?
+  p = mpParRun(p,has)?
   var stackPoints = Buf<MpStackPoint>()
   p = wireRunStack(p,raw.stackLimit,stackPoints)?
-  val checks = wireCheck(mpChecksRun(p,jobs))?
+  var core = raw.share()
+  var r = restoreOver(p.ir,w,a)
+  val checks = wireCheck(wireChecksRestore(p,r,raw,core,has,jobs))?
   val proofs = wireCheck(wireProofs(p))?
   if (facts.want) { wireFacts(p,facts,jobs) }
-  var live = Buf<MpFunc>()
-  for (i in 0u64 until p.funcs.len) { if (!p.funcs[i].flags.comptime) { live.push(p.funcs[i].share()) } }
-  p.funcs = live
-  if (opt) { mpNativeApplyMut(p,jobs) }
-  var r = restoreOver(p.ir,w,a)
-  var core = r.restore(p,raw)
+  if (opt) {
+    // `@native` replaces calls in the output, but the checks see the program without that
+    p.funcs = wireLive(p)
+    val changed = mpNativeApplyMut(p,jobs)
+    for (i in 0u64 until changed.len) { core.funcs[changed[i]] = r.restoreFunc(p.ir,p.funcs[changed[i]]) }
+  }
   core.stackPoints = r.restoreStackPoints(p.ir,stackPoints)
   core.worldModels = r.restoreNamePairs(p.ir,worldModels)
   core.worldCaps = wireListString(worldCaps)
+  late.push(p.share())
   Ok(ElabOutput(core,Buf<IndexEntry>(),r.a.share()))
 }
 partial fun wireHasAddress(p: &MpProgram,seen: &Buf<String>,id: U64): Bool {
@@ -268,7 +313,7 @@ partial fun wireElab(raw: &ElabOutput): Result<ElabOutput,Bytes> {
   if (res is Err) { return Err(res.error.utf8) }
   val out = res!!
   var r = restoreArena(out.ir,w.prims,raw.arena.labels)
-  val core = r.restore(out,raw.program)
+  val core = r.restore(out,out.funcs,raw.program)
   Ok(ElabOutput(core,raw.index.share(),r.a.share()))
 }
 partial fun wireCompileMono(a: &mut CoreArena,p: &Program): Result<Program,Bytes> {
@@ -281,7 +326,7 @@ partial fun wireCompileMono(a: &mut CoreArena,p: &Program): Result<Program,Bytes
   r.a.exprs = a.exprs.share()
   r.a.stmts = a.stmts.share()
   r.a.places = a.places.share()
-  val core = r.restore(out,p)
+  val core = r.restore(out,out.funcs,p)
   a = r.a.share()
   Ok(core)
 }

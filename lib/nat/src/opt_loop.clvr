@@ -291,6 +291,7 @@ partial fun M.hoistSide(&mut this, x: U32, at: U32) {
 
 // ---- loop rotation for 2-block loops {h, b} -> pre-guard h + bottom-tested b ----
 partial fun M.rotateLoops(&mut this, f: U32): U64 {
+  var ops = Buf<U32>()
   var count = 0u64
   var c = newCfg()
   this.computeCfg(f, c)
@@ -390,7 +391,7 @@ partial fun M.rotateLoops(&mut this, f: U32): U64 {
                 if (bk != h && bk != b) {
                   var j = this.bFirst[bk.toU64()]
                   while (j != NONE) {
-                    val ops = this.operands(j)
+                    this.operandsInto(j, ops)
                     for (q in 0u64 until ops.len) { if (ops[q] == p) { usedOut = true } }
                     j = this.iNext[j.toU64()]
                   }
@@ -700,26 +701,28 @@ partial fun M.ensurePreheaders(&mut this, f: U32): Bool {
   this.computeCfg(f, c)
   var lp = newLoops()
   this.findLoops(f, c, lp)
+  var changed = false
+  // a new preheader only changes the predecessors of its own header: one walk makes them all
   for (l in 0u64 until lp.header.len) {
     val h = lp.header[l]
     val hi = h.toU64()
     var outs = Buf<U32>()
     for (q in 0u64 until c.pCnt[this.lb(hi)].toU64()) {
       val p = c.preds[(c.pStart[this.lb(hi)] + q.truncU32()).toU64()]
-      if (!lp.contains(l.truncU32(), p)) { outs.push(p) }
+      if (!this.inLoop(lp, l.truncU32(), p)) { outs.push(p) }
     }
     if (outs.len == 1u64) {
       val t = this.bLast[outs[0].toU64()]
       if (!(t != NONE && this.iOp[t.toU64()] == O_BR)) {
         this.makePreheader(f, h, outs)
-        return true
+        changed = true
       }
     } else if (outs.len > 1u64) {
       this.makePreheader(f, h, outs)
-      return true
+      changed = true
     }
   }
-  false
+  changed
 }
 
 partial fun M.makePreheader(&mut this, f: U32, h: U32, outs: &Buf<U32>) {
@@ -787,14 +790,13 @@ partial fun M.preheaderOf(&this, c: &Cfg, lp: &Loops, l: U32): U32 {
   var pre = NONE
   for (q in 0u64 until c.pCnt[this.lb(h)].toU64()) {
     val p = c.preds[(c.pStart[this.lb(h)] + q.truncU32()).toU64()]
-    if (!lp.contains(l, p)) { pre = p }
+    if (!this.inLoop(lp, l, p)) { pre = p }
   }
   pre
 }
 
 partial fun M.licm(&mut this, f: U32): U64 {
-  var guard = 0u64
-  while (this.ensurePreheaders(f) && guard < 100u64) { guard = guard + 1u64 }
+  val made = this.ensurePreheaders(f)
   var c = newCfg()
   this.computeCfg(f, c)
   var lp = newLoops()

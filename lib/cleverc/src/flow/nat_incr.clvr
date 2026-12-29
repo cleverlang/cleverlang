@@ -318,6 +318,7 @@ suspend fun natExecutableIncr(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,program:
   val target = natTarget(platform)
   val t0 = c.now()
   var x = incrOpen(old,natConfig(rt,program,platform,level))
+  t.opened = c.now()-t0
   x.dev = inc.x.dev.share()
   var sids = Buf<U32>()
   var dirty = Buf<U32>()
@@ -385,8 +386,12 @@ suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,args: &
     if (old[j] != 0 && rep[j] == j) {
       val s = sids[j].toU64()
       var cs = Buf<U64>()
-      natOldCalls(x,s,0,at,0,cs)
-      natOldCalls(x,s,1,at,1,cs)
+      if (x.rw(x.rec[s],x.list(x.rec[s],IR_HEAD,3)) == 4 && folds.on[j] != 0) {
+        cs = folds.scan[j].calls.share()
+      } else {
+        natOldCalls(x,s,0,at,0,cs)
+        natOldCalls(x,s,1,at,1,cs)
+      }
       scan[j] = NatScan((x.rw(x.rec[s],IR_FLAGS) & NI_SCAN).toU64(),0,cs)
     }
   }
@@ -466,14 +471,13 @@ suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,args: &
     } else {
       val r = x.rec[x.fsid[id].toU64()]
       val z = x.list(r,IR_HEAD,2)
-      var a = Buf<U32>()
-      for (k in 0u64 until x.rw(r,z).toU64()) { a.push(x.rw(r,z+1+k)) }
+
       mods.fDefined[id] = 1
-      mods.fFlags[id] = natGet64(a,0)
-      mods.fParRO[id] = natGet64(a,2)
-      mods.fParNA[id] = natGet64(a,4)
+      mods.fFlags[id] = x.old.loadLe64(r+4*(z+1))
+      mods.fParRO[id] = x.old.loadLe64(r+4*(z+3))
+      mods.fParNA[id] = x.old.loadLe64(r+4*(z+5))
       var ext = Buf<U32>()
-      for (k in 6u64 until a.len) { ext.push(a[k]) }
+      for (k in 6u64 until x.rw(r,z).toU64()) { ext.push(x.rw(r,z+1+k)) }
       val l = mods.newList(ext)
       mods.fExt[id] = l
     }
@@ -500,6 +504,7 @@ suspend fun natTry(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,m: &FModule,args: &
   if (done == IB_AGAIN) { return Ok(null) }
   val t3 = c.now()
   inc.pack = pack
+  if (x.dev.selective) { return Ok(Some(o.text.share())) }
   if (!ncMerge(mods,o,rt.blob,rt.view,imports,errs)) { return Err("nat: ${String(errs)}") }
   val image = if (x.dev.enabled) machoLinked(mods,o,mods.findFn(b"__nat_start"),b"clever-nat",x.dev) else natImage(mods,o,target)
   if (image.len == 0) { return Err("nat: image layout failed") }

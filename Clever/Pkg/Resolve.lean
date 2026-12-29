@@ -130,29 +130,49 @@ private def matchesAt (b m : ByteArray) (i k : Nat) : Bool :=
   if h : k < m.size then b.get! (i + k) == m[k] && matchesAt b m i (k + 1) else true
 termination_by m.size - k
 
-/-- The loop of `markerSpans`: its state is in the arguments, which are not allocated. -/
-private partial def markerScan (b m : ByteArray) (i start line : Nat) (marker : Bool)
+private theorem usize_lt_size {b : ByteArray} {i : USize} (h : i < b.size.toUSize) :
+    i.toNat < b.size :=
+  Nat.lt_of_lt_of_le (USize.lt_iff_toNat_lt.mp h)
+    (by simp only [Nat.toUSize_eq, USize.toNat_ofNat']; exact Nat.mod_le _ _)
+
+/-- The next newline of `b` at or after `i` (its size: there is none). -/
+@[specialize] private partial def lineEnd (b : ByteArray) (i : USize) : USize :=
+  if h : i < b.size.toUSize then
+    if b.uget i (usize_lt_size h) == 10 then i else lineEnd b (i + 1)
+  else b.size.toUSize
+
+/-- The loop of `markerSpans`, a line a step: the line that starts at `start` is number `line`. -/
+private partial def markerScan (b m : ByteArray) (start : USize) (line : Nat)
     (out : Array (Nat × Nat × Nat)) : Array (Nat × Nat × Nat) :=
-  if i < b.size then
-    let c := b.get! i
-    let marker := if i == start && c == 47 then i + m.size ≤ b.size && matchesAt b m i 0 else marker
-    if c == 10 then
-      markerScan b m (i + 1) (i + 1) (line + 1) false
-        (if marker then out.push (start, i, line) else out)
-    else markerScan b m (i + 1) start line marker out
-  else if marker && start < b.size then out.push (start, b.size, line) else out
+  if h : start < b.size.toUSize then
+    let stop := lineEnd b start
+    let out := if b.uget start (usize_lt_size h) == 47 && start.toNat + m.size ≤ b.size &&
+        matchesAt b m start.toNat 0 then out.push (start.toNat, stop.toNat, line) else out
+    if stop < b.size.toUSize then markerScan b m (stop + 1) (line + 1) out else out
+  else out
 
 /-- The lines of `src` that start with `markerPrefix`: the bytes they span (without the
 newline) and their line numbers. (A scan of the bytes: `splitOn` over a whole program, several
 times a run, is a measurable part of the front end.) -/
 private def markerSpans (src : String) : Array (Nat × Nat × Nat) :=
-  markerScan src.toUTF8 markerPrefix.toUTF8 0 0 1 false #[]
+  markerScan src.toUTF8 markerPrefix.toUTF8 0 1 #[]
 
 private def slice (src : String) (a b : Nat) : String :=
   String.Pos.Raw.extract src ⟨a⟩ ⟨b⟩
 
+/-- Is the last line of `src` that is not empty an entry marker, and not its first line? `combine`
+ends every source with one, so this answers for a combined source without reading it. -/
+private def endsInEntry (src : String) : Bool := Id.run do
+  let b := src.toUTF8
+  let mut stop := b.size
+  while stop > 0 && b.get! (stop - 1) == 10 do stop := stop - 1
+  let mut start := stop
+  while start > 0 && b.get! (start - 1) != 10 do start := start - 1
+  let m := (markerPrefix ++ "entry ").toUTF8
+  return start > 0 && start + m.size ≤ stop && matchesAt b m start 0
+
 def isCombined (src : String) : Bool :=
-  (markerSpans src).any fun (a, b, line) =>
+  endsInEntry src || (markerSpans src).any fun (a, b, line) =>
     line > 1 && (slice src a b).startsWith (markerPrefix ++ "entry ")
 
 /-- The program marked as consensus code (SPEC-v3 §5.7): `@consensus` added as the last line
@@ -205,20 +225,20 @@ def segments (src : String) : List Seg × String := Id.run do
     start := line + 1
   return (segs.toList, mode)
 
-/-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when
-the line is in a file other than the entry (the entry's own positions are unchanged). A
-position the message cites in its text, `at L:C` (`the first is at 11:1`, written by a pass
-that sees only the combined source, `Core.Traits`), is moved the same way. -/
-def relocate (src e : String) : String :=
-  if !isCombined src then e else
-  let (segs, _) := segments src
+/-- The number of lines of a file's text. -/
+def Seg.lineCount (s : Seg) : Nat :=
+  s.text.toUTF8.foldl (fun n b => if b == 10 then n + 1 else n) 1
+
+/-- `relocate` in the source whose files are `segs`. -/
+def relocateIn (segs : List Seg) (e : String) : String :=
   Diag.map (relocateOne segs) e
 where
   /-- `path:line` of line `ln` of the combined source, when it is in a file other than the entry. -/
   fileLine? (segs : List Seg) (ln : Nat) : Option (String × Nat) :=
-    let hit := segs.find? fun s =>
-      !s.isEntry && s.start ≤ ln && ln < s.start + (s.text.splitOn "\n").length
-    hit.map fun s => (s.path, ln + 1 - s.start)
+    -- (the files follow each other: only the last that starts at or before the line can hold it)
+    let last := segs.foldl (init := (none : Option Seg)) fun m s =>
+      if !s.isEntry && s.start ≤ ln && m.all (·.start ≤ s.start) then some s else m
+    (last.filter fun s => ln < s.start + s.lineCount).map fun s => (s.path, ln + 1 - s.start)
   /-- Every `at L:C` in `t` at a line of another file, as `at path:L':C`. -/
   inText (segs : List Seg) (t : String) : String :=
     match t.splitOn "at " with
@@ -246,6 +266,13 @@ where
         | none => l ++ ":" ++ rest
       | _, _ => inText segs e
     | _ => inText segs e
+
+/-- An error `line:col: msg` at a line of a combined source, as `path:line:col: msg` when
+the line is in a file other than the entry (the entry's own positions are unchanged). A
+position the message cites in its text, `at L:C` (`the first is at 11:1`, written by a pass
+that sees only the combined source, `Core.Traits`), is moved the same way. -/
+def relocate (src e : String) : String :=
+  if !isCombined src then e else relocateIn (segments src).1 e
 
 /-! ## Global declarations -/
 
@@ -741,6 +768,8 @@ structure Options where
   parsed : Array (Option (PFile × Array Token)) := #[]
   /-- What the last resolution left. -/
   last : Option Kept := none
+  /-- `segments` of the source, where the caller has them. -/
+  segs : Option (List Seg × String) := none
 
 /-- The result of resolution. -/
 structure Resolved where
@@ -779,10 +808,6 @@ def lexFile (s : Seg) : Except String (Array Token) := do
       | none => e
     | _ => e
   return toks.map (Parse.Packages.shiftTok (s.start - 1))
-
-/-- The number of lines of a file's text. -/
-def Seg.lineCount (s : Seg) : Nat :=
-  s.text.toUTF8.foldl (fun n b => if b == 10 then n + 1 else n) 1
 
 /-- The file with the tokens `toks`: header, modifiers, declarations, checked against the package
 the loader put it in. -/
@@ -825,7 +850,7 @@ def parseFilesToks (segs : List Seg) (parsed : Array (Option (PFile × Array Tok
     let (f, toks) ← t.get
     out := out.push f
     for tk in toks do
-      if tk.tok == .eof then last := tk.pos else all := all.push tk
+      if tk.tok matches .eof then last := tk.pos else all := all.push tk
   return (out, all.push { tok := .eof, pos := last, stop := last })
 
 /-- Parse every file: header, modifiers, declarations. -/
@@ -1310,7 +1335,9 @@ def Tables.publicKeys (t : Tables) : Except String (List (String × String)) := 
 
 /-- Resolve a combined source into one program (see the module doc). -/
 def resolve (src : String) (opts : Options := {}) : Except String Resolved := do
-  let (segs, mode) := segments src
+  let (segs, mode) := match opts.segs with
+    | some s => s
+    | none => segments src
   let opts := if mode == "package" then { opts with wholePackage := true } else opts
   let (files, toks) ← parseFilesToks segs opts.parsed
   let rootPkg := files[0]!.seg.pkg

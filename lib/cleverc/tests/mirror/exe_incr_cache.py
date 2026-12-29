@@ -2,11 +2,11 @@
 """The incremental cache of `cleverc exe --cache DIR`: exe_incr_cache.py COMPILER [--work DIR]
 [LEVEL ..], from the repository root. After every edit the image must be that of a clean build, byte for byte, and
 the program must print what the edited source says. A small edit must leave > 90% of the functions
-alone. Levels -O0, --dev and -O2 on the host; -O2 for the Linux targets, images only."""
-import argparse, concurrent.futures, os, pathlib, platform, re, shutil, subprocess, sys
+alone. Levels -O0, --dev, -O2 and -O3 on the host; -O2 for the Linux targets, images only."""
+import argparse, concurrent.futures, ctypes, hashlib, os, pathlib, platform, re, shutil, subprocess, sys
 ap = argparse.ArgumentParser(description=__doc__)
 ap.add_argument("compiler")
-ap.add_argument("levels", nargs="*", metavar="LEVEL", help="O0, dev or O2: only these")
+ap.add_argument("levels", nargs="*", metavar="LEVEL", help="O0, dev, O2 or O3: only these")
 ap.add_argument("--work", default=f"lib/cleverc/out/incr-{os.getpid()}")
 opts = ap.parse_args()
 C = os.path.abspath(opts.compiler)
@@ -193,6 +193,10 @@ def lane(level, target):
             exe(d / "b", src, flags)
             a, b = (d / "a").read_bytes(), (d / "b").read_bytes()
             if a != b: raise AssertionError(f"not the clean image: {len(a)} and {len(b)} bytes")
+            # -O3 runs whole-program Flow inlining, with a ticket but no pack.
+            if level == "-O3":
+                lines.append(f"ok  {name}: {why}: identical clean image")
+                return
             s = stats(text)
             if s is None: raise AssertionError("no [incr] line")
             m = re.search(r"\[slice\] (.*): funcs=", text)
@@ -212,6 +216,7 @@ def lane(level, target):
             assert old in now[f], (why, old)
             now[f] = now[f].replace(old, new, 1)
         step(why, least)
+    if level == "-O3": return lines, bad
     if outputs:
         # what the edits must show, against a cache that serves old code to both builds alike
         seen = [outputs["cold"], *(outputs.get(w) for w in ("function body", "inline fun body", "signature", "data layout", "const"))]
@@ -267,8 +272,23 @@ def page_edits():
         rejected = subprocess.run([C, "exe", src / "main.clvr", "-o", out, "--cache", cache,
                                    "--page-patch", *flags], capture_output=True)
         assert rejected.returncode and b"--page-patch needs" in rejected.stderr
-    for i in range(26):
+    probe = d / "clone-probe"
+    can_clone = ctypes.CDLL(None).clonefile(os.fsencode(src / "main.clvr"), os.fsencode(probe), 0) == 0
+    if can_clone:
+        probe.unlink()
+    for i in range(31):
+        if i in (26, 27, 28):
+            path = out if i == 28 else next(cache.glob("*.snap" if i == 26 else "*.pack"))
+            damaged = bytearray(path.read_bytes())
+            damaged[len(damaged)//2] ^= 1
+            replacement = d / "corrupt"
+            replacement.write_bytes(damaged)
+            replacement.replace(path)
         body = CALC.replace("h >> 7", f"h >> {7+i}")
+        if i >= 29:
+            body = body.replace("leaf(a) +% (b << 3)", "leaf(a) +% (b << 4)")
+        if i == 30:
+            body = body.replace('b"name "', 'b"person "')
         if i in (2, 3):
             body = body.replace("  h\n}", "  h = (h *% 31) ^ (h >> 7)\n"*16 + "  h\n}", 1)
         if i == 23:
@@ -288,11 +308,22 @@ def page_edits():
             if i == 25:
                 body = (src / "calc.clvr").read_text().replace("fun leaf", "// moved\n\nfun leaf")
             (src / "calc.clvr").write_text(body)
+        old = out.open("rb") if i else None
         log = exe(out, src, ["--dev", "--page-patch"], cache)
+        if old:
+            if i != 28:
+                assert old.read() == img
+            old.close()
+        assert out.stat().st_mode & 0o777 == 0o755
         match = re.search(r"\[pages\] generation=(\d+) hashed=(\d+) overflow=(\d+)", log)
         assert match, log
         gen, hashed, spill = map(int, match.groups())
-        assert gen == (i-23 if i >= 23 else i % 21), log
+        if i <= 25: assert gen == (i-23 if i >= 23 else i % 21), log
+        if i in (1, 2, 3, 4, 20, 22, 24, 25, 29):
+            assert "selective=true" in log, log
+            if can_clone:
+                assert "cloned=true" in log, log
+        if i in (21, 23, 27, 28, 30): assert "selective=false" in log, log
         if i == 25: assert hashed == 0 and "[slice] used: funcs=0 changed=0" in log, log
         if i == 1: assert 0 < hashed <= 3, log
         assert bool(spill) == (i in (2, 3)), log
@@ -308,7 +339,11 @@ def page_edits():
         signature = img.rindex(bytes.fromhex("fade0c02"))
         assert img[signature+39] == 12
         hash_offset, = struct.unpack_from(">I", img, signature+16)
-        assert table[16+12*count:-8] == img[signature+hash_offset:]
+        hashes = b"".join(hashlib.sha256(img[p:min(p+4096, signature-20)]).digest()
+                          for p in range(0, signature-20, 4096))
+        assert img[signature+hash_offset:] == hashes
+        assert len(table) >= 16+12*count+48
+        assert struct.unpack_from("<Q", table, 16+12*count+16)[0] == signature-20
         slots = [struct.unpack_from("<III", table, 16+12*j) for j in range(count)]
         text, = struct.unpack_from("<I", img, img.index(b"__text\0")+48)
         end = text + sum(cap for _, cap, _ in slots)
@@ -329,7 +364,28 @@ def page_edits():
             assert next(cache.glob("*."+ext)).stat().st_mode & 0o077 == 0
         print(f"ok  pages edit {i}: generation={gen} hashed={hashed} overflow={spill}", flush=True)
 
-LANES = [(x, None) for x in ("-O0", "--dev", "-O2")] + [("-O2", "linux-x86_64"), ("-O2", "linux-arm64")]
+    files = list(cache.iterdir())
+    assert all((f.stat().st_mode & 0o777) == 0o600 for f in files)
+    keep = cache / "unrelated.pack"
+    keep.write_bytes(b"keep")
+    link = cache / ("incr-" + "f"*32 + ".snap")
+    link.symlink_to(keep.name)
+    stats = subprocess.check_output([C, "cache-stats", cache], text=True)
+    counts = dict(x.split("=") for x in stats.split())
+    assert int(counts["total"]) == sum(f.stat().st_size for f in files), stats
+    for ext in (".snap", ".pack", ".pages"):
+        assert int(counts[ext]) == sum(f.stat().st_size for f in files if f.suffix == ext)
+    assert subprocess.run([C, "cache-gc", cache, "--max-mb", "bad"], capture_output=True).returncode
+    oldest = cache / ("ticket-" + "1"*32)
+    oldest.write_bytes(b"0" * (2**20))
+    os.utime(oldest, (1, 1))
+    subprocess.run([C, "cache-gc", cache, "--max-mb", "2"], check=True)
+    assert not oldest.exists() and all(f.exists() for f in files)
+    subprocess.run([C, "cache-gc", cache, "--max-mb", "0"], check=True)
+    assert set(cache.iterdir()) == {keep, link}
+    assert keep.read_bytes() == b"keep" and link.is_symlink()
+
+LANES = [(x, None) for x in ("-O0", "--dev", "-O2", "-O3")] + [("-O2", "linux-x86_64"), ("-O2", "linux-arm64")]
 if opts.levels: LANES = [x for x in LANES if x[0].lstrip("-") in opts.levels]
 if not LANES: sys.exit("no such level")
 shutil.rmtree(W, ignore_errors=True)

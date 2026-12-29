@@ -181,7 +181,9 @@ unsafe fun statTime(): U64 =
 
 unsafe partial fun clever_fs_open(fs: RawPtr, p: RawPtr, n: U64, mode: U64): U64 {
   advance(fs, 16, 1)
-  if (mode > 3 || (mode != 0 && wordAt(fs, 8) != 0)) { return 0 }
+  if (mode != 0 && wordAt(fs, 8) != 0) { return 0 }
+  if (mode == 4 && targetOs() == "darwin") { return cloneOpen(fs, p, n) }
+  if (mode > 3) { return 0 }
   val flags = if (mode == 0) 0u64 else if (mode == 1) 65u64 else if (mode == 2) 1089u64 else 66u64
   val fd = confined(viewFd(fs), p, n, noFollow() | flags | 2048)
   if (failed(fd)) { return 0 }
@@ -534,3 +536,34 @@ unsafe partial fun clever_fs_move_to(
   m: U64
 ): U64 =
   moveFile(fs, p, n, to, q, m, true)
+
+// Optional open mode 4: two separately confined paths separated by NUL.
+// CLONE_NOFOLLOW, exclusive destination. Never truncate an existing path.
+unsafe partial fun cloneOpen(fs: RawPtr, p: RawPtr, n: U64): U64 {
+  var i = 0u64
+  while (i < n && byteAt(p, i) != 0) { i = i +% 1 }
+  if (i == n) { return 0 }
+  val a = tls(25600)
+  val b = tls(26624)
+  val src = parentAt(viewFd(fs), p, i, a)
+  if (failed(src)) { return 0 }
+  val dst = parentAt(viewFd(fs), offset(p, i +% 1), n -% i -% 1, b)
+  var h = 0u64
+  if (!failed(dst)) {
+    if (statAt(src, a, 256) == 0 && statKind() == 1 &&
+        kernel(462, src, addr(a), dst, addr(b), 1, 0) == 0) {
+      dirChanged()
+      if (modeAt(dst, b, 384) == 0) {
+        val fd = openAt(dst, b, noFollow() | 2050)
+        if (!failed(fd)) {
+          if (statFd(fd) && statKind() == 1) { h = publishFile(fd, 3, wordAt(fs, 0)) }
+          else { closeFd(fd) }
+        }
+      }
+      if (h == 0) { k3(35, dst, addr(b), 0) }
+    }
+    closeFd(dst)
+  }
+  closeFd(src)
+  h
+}

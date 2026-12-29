@@ -13,10 +13,14 @@ C = os.path.abspath(opts.compiler)
 W = pathlib.Path(opts.work)
 HOST = sys.platform == "darwin" and platform.machine() == "arm64"
 
+# more than -O2 inlines: a function that is inlined everywhere has no code of its own to count
+ROUNDS = "\n".join(f"    h = (h *% {31 + 2 * j}) ^ (h >> {7 + j})" for j in range(16))
 def mix(name, params, result, k, start="x"):
     return f"""fun {name}({params}): {result} {{
   var h = {start} ^ {k}
-  for (i in 0u64 until 40u64) {{ h = (h *% 31) ^ (h >> 7) }}
+  for (i in 0u64 until 40u64) {{
+{ROUNDS}
+  }}
   h
 }}
 """
@@ -44,7 +48,9 @@ CASES = [
     ("one generic function for two types", 1,
      lambda k: "data A(val n: U64)\ndata B(val m: U64)\n" + f"""fun <T> a(x: &T, n: U64): U64 {{
   var h = n ^ {k}
-  for (i in 0u64 until 40u64) {{ h = (h *% 31) ^ (h >> 7) }}
+  for (i in 0u64 until 40u64) {{
+{ROUNDS}
+  }}
   h
 }}
 """, "a(A(1), 2)", "a(B(1), 2)"),

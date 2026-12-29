@@ -4,12 +4,31 @@ package nat
 // Function inlining (callees already in SSA form): the call's block is split, the callee's
 // blocks are cloned with values, blocks and stack slots remapped, parameters become the
 // arguments, returns branch to the continuation where phis join the results.
-// Cost model: callees of at most INLINE_MAX instructions (more for leaf callees called in loops),
-// never self-recursive, bounded growth of the caller.
+//
+// Order: callees before callers (inlineOrder; the calls that close a cycle of the call graph are
+// ignored), in two rounds (IL_ROUNDS). A round looks at the calls that a function has when its turn comes,
+// not at those that come in with inlined code: these wait for the next round. So what a function
+// becomes depends only on itself and the functions it calls directly, and functions of one wave
+// (inlineWaves) are rewritten on several threads with the result of doing it one by one.
+//
+// Cost model: callees of at most INLINE_MAX units (M.inlinable, src/incr.clvr: more for leaves, in
+// loops and for the only call), never self-recursive, and bounded growth of the caller. A unit is an
+// instruction at -O3 and two thirds of one at -O2 (M.inlineCost).
+// A function that no call is left of has no code in the image (dropInlined).
 // =============================================================================================
 
 const INLINE_MAX: U64 = 60u64
+// growth of a caller in a round, in units
 const INLINE_GROWTH: U64 = 4000u64
+// and at -O2: of its calls outside of loops, and in all
+const INLINE_COLD: U64 = 600u64
+const INLINE_HOT: U64 = 3000u64
+
+// The last of the IC_ROUNDS of a record inlines nothing: its calls are those that are left.
+const IL_ROUNDS: U64 = IC_ROUNDS - 1u64
+
+// n instructions in units
+partial fun M.inlineCost(&this, n: U64): U64 = if (this.regs[R_OPT] >= 3u64) n else n * 3u64 / 2u64
 
 partial fun M.callsItself(&this, g: U32): Bool {
   val bs = this.blocksOf(g)
@@ -268,85 +287,529 @@ partial fun M.linkRes2(&this, r2Head: &mut Buf<U32>, r2Next: &mut Buf<U32>, c: U
   r2Head[cl] = r
 }
 
-// inline small callees everywhere (rounds, bottom-up by repetition)
-// Each function is scanned once per round, in block order, continuing after an inlined call
-// (a rejected call is never accepted later in the same function: the caller only grows), with
-// instruction counts kept up to date instead of recounted and callee facts cached until the
-// callee changes; result uses are forwarded once per function.
-// x: an incremental build's records, in which virtual functions repeat what they did (src/incr.clvr)
-partial fun M.inlineModule(&mut this, x: &mut Incr) {
+// ---- the order ----
+
+// the distinct callees of each function, in the order of their first calls, and how many calls:
+// calls[f] = callee, count, callee, count, ..
+partial fun M.callsOf(&this, f: U32, mark: &mut Buf<U32>): Buf<U32> {
+  var out = Buf<U32>()
+  if ((this.fn_flags[f.toU64()] & HAS_CALLS) == 0u64) { return out }
   val nf = this.fName.len
-  // current instruction counts, and facts of each function, valid while dirty == 0
-  var t = InlineFacts(Buf<U64>(), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>(), Buf<U64>())
-  for (f in 0u64 until nf) {
-    t.size.push(if (this.fDefined[f] == 1u8) this.instCount(f.truncU32()) else 0u64)
-    t.dirty.push(1u8)
-  }
-  var cur = Buf<U64>()
-  var tr = InlineTrail(Buf<U32>(), Buf<U32>(), false, Buf<U32>(), 0u32)
-  var mark = Buf<U32>()
-  if (x.on) {
-    x.inlineStart(this, t, cur)
-    tr.mark = Buf<U32>.zeros(4u64 * nf)
-    mark = Buf<U32>.zeros(nf)
-  }
-  for (round in 0u64 until IC_ROUNDS) {
-    t.callCnt = Buf<U64>.zeros(nf)
-    for (cf in 0u64 until nf) {
-      if (x.on) { if (this.fDefined[cf] == 1u8) { x.countCalls(this, t, cf, cur, mark) } }
-      else if (this.fDefined[cf] == 1u8 && (this.fn_flags[cf] & HAS_CALLS) != 0u64) {
-        val cbs = this.blocksOf(cf.truncU32())
-        for (ck in 0u64 until cbs.len) {
-          var ci = this.bFirst[cbs[ck].toU64()]
-          while (ci != NONE) {
-            if (this.iOp[ci.toU64()] == O_CALL) {
-              val tgt = this.iImm[ci.toU64()]
-              if (tgt < nf) { t.callCnt[tgt] = t.callCnt[tgt] + 1u64 }
-            }
-            ci = this.iNext[ci.toU64()]
+  var b = this.fEntry[f.toU64()]
+  while (b != NONE) {
+    if (this.bDead[b.toU64()] == 0u8) {
+      var i = this.bFirst[b.toU64()]
+      while (i != NONE) {
+        if (this.iOp[i.toU64()] == O_CALL && this.iImm[i.toU64()] < nf) {
+          val g = this.iImm[i.toU64()]
+          if (mark[g] == 0u32) {
+            out.push(g.truncU32())
+            out.push(0u32)
           }
+          mark[g] = mark[g] + 1u32
+        }
+        i = this.iNext[i.toU64()]
+      }
+    }
+    b = this.bNext[b.toU64()]
+  }
+  for (k in 0u64 until out.len / 2u64) {
+    val g = out[2u64 * k].toU64()
+    out[2u64 * k + 1u64] = mark[g]
+    mark[g] = 0u32
+  }
+  out
+}
+// defined functions, callees first: the postorder of a walk from each function in turn
+partial fun inlineOrder(m: &M, calls: &Buf<Buf<U32>>): Buf<U32> {
+  val nf = m.fName.len
+  var out = Buf<U32>()
+  var seen = Buf<U8>.zeros(nf)
+  var stF = Buf<U32>()
+  var stK = Buf<U64>()
+  for (r in 0u64 until nf) {
+    if (seen[r] == 0u8 && m.fDefined[r] == 1u8) {
+      seen[r] = 1u8
+      stF.push(r.truncU32())
+      stK.push(0u64)
+      while (stF.len > 0u64) {
+        val top = stF.len - 1u64
+        val f = stF[top].toU64()
+        val k = stK[top]
+        if (k < calls[f].len) {
+          stK[top] = k + 2u64
+          val g = calls[f][k].toU64()
+          if (seen[g] == 0u8 && m.fDefined[g] == 1u8) {
+            seen[g] = 1u8
+            stF.push(g.truncU32())
+            stK.push(0u64)
+          }
+        } else {
+          out.push(stF[top])
+          stF.pop()
+          stK.pop()
         }
       }
     }
-    for (f in 0u64 until nf) {
+  }
+  out
+}
+// The wave of each function in a round: after the waves of the callees that come before it in the
+// order, and not after that of a callee that comes later, whose code it must see unchanged.
+partial fun inlineWaves(calls: &Buf<Buf<U32>>, order: &Buf<U32>, wave: &mut Buf<U32>): U64 {
+  var done = Buf<U8>.zeros(calls.len)
+  wave = Buf<U32>.zeros(calls.len)
+  var most = 0u32
+  for (q in 0u64 until order.len) {
+    val f = order[q].toU64()
+    done[f] = 1u8
+    for (k in 0u64 until calls[f].len / 2u64) {
+      val g = calls[f][2u64 * k].toU64()
+      if (g != f && done[g] == 1u8 && wave[g] >= wave[f]) { wave[f] = wave[g] + 1u32 }
+    }
+    for (k in 0u64 until calls[f].len / 2u64) {
+      val g = calls[f][2u64 * k].toU64()
+      if (done[g] == 0u8 && wave[g] < wave[f]) { wave[g] = wave[f] }
+    }
+    if (wave[f] > most) { most = wave[f] }
+  }
+  most.toU64() + 1u64
+}
+
+// ---- the rounds ----
+
+partial fun M.inlineStart(&this, scan: Bool): InlineFacts {
+  val nf = this.fName.len
+  var t = InlineFacts(Buf<U64>(), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>.zeros(nf), Buf<U8>(), Buf<U64>())
+  for (f in 0u64 until nf) {
+    t.size.push(if (scan && this.fDefined[f] == 1u8) this.inlineCost(this.instCount(f.truncU32())) else 0u64)
+    t.dirty.push(1u8)
+  }
+  t
+}
+partial fun M.countCallers(&this, t: &mut InlineFacts, calls: &Buf<Buf<U32>>) {
+  t.callCnt = Buf<U64>.zeros(calls.len)
+  for (f in 0u64 until calls.len) {
+    for (k in 0u64 until calls[f].len / 2u64) {
+      val g = calls[f][2u64 * k].toU64()
+      t.callCnt[g] = t.callCnt[g] + calls[f][2u64 * k + 1u64].toU64()
+    }
+  }
+}
+// Could a round change f? (A call in a loop has the higher limits, but not for the only call.)
+// Brings the facts of all callees up to date: inlineWork has no code to compute them from.
+partial fun M.inlineAny(&this, t: &mut InlineFacts, calls: &Buf<U32>, f: U64): Bool {
+  var any = false
+  for (k in 0u64 until calls.len / 2u64) {
+    val g = calls[2u64 * k].toU64()
+    if (g != f) {
+      this.inlineFacts(t, g)
+      if (this.inlinable(t, g, true) || this.inlinable(t, g, false)) { any = true }
+    }
+  }
+  any
+}
+
+// On this thread. x: an incremental build's records, in which virtual functions repeat what they
+// did (src/incr.clvr)
+partial fun M.inlineModule(&mut this, x: &mut Incr) {
+  val nf = this.fName.len
+  var t = this.inlineStart(true)
+  var cur = Buf<U64>()
+  var tr = InlineTrail(Buf<U32>(), Buf<U32>(), false, Buf<U32>(), 0u32)
+  var mark = Buf<U32>.zeros(nf)
+  if (x.on) {
+    x.inlineStart(this, t, cur)
+    tr.mark = Buf<U32>.zeros(4u64 * nf)
+  }
+  var calls = Buf<Buf<U32>>()
+  for (f in 0u64 until nf) {
+    calls.push(if (this.fDefined[f] == 0u8) Buf<U32>() else if (x.on && x.virt[f] == 1u8) x.callsAt(f, cur[f]) else this.callsOf(f.truncU32(), mark))
+  }
+  val order = inlineOrder(this, calls)
+  var last = Buf<U64>()
+  for (round in 0u64 until IC_ROUNDS) {
+    if (x.on) {
+      if (round == IL_ROUNDS) { last = cur.share() }
+      t.callCnt = Buf<U64>.zeros(nf)
+      for (f in 0u64 until nf) { if (this.fDefined[f] == 1u8) { x.countCalls(this, t, f, cur, mark) } }
+    } else { this.countCallers(t, calls) }
+    if (round == IL_ROUNDS && !x.on) { return }
+    for (q in 0u64 until order.len) {
+      val f = order[q].toU64()
       if (x.on && x.virt[f] == 1u8) {
-        if (this.fDefined[f] == 1u8) { x.replay(this, t, f, cur) }
-      } else if (this.fDefined[f] == 1u8 && (this.fn_flags[f] & HAS_CALLS) != 0u64) {
-        this.inlineInto(f, t, x, tr)
+        if (round == IL_ROUNDS) { calls[f] = x.callsAt(f, last[f]) }
+        x.replay(this, t, f, cur)
+      } else if (round == IL_ROUNDS) {
+        calls[f] = this.callsOf(order[q], mark)
+        x.endRound(this, t, tr, f)
+      } else {
+        if ((this.fn_flags[f] & HAS_CALLS) != 0u64 && (x.on || this.inlineAny(t, calls[f], f)) && this.inlineInto(f, t, x, tr) && !x.on) {
+          calls[f] = this.callsOf(order[q], mark)
+        }
         if (x.on) { x.endRound(this, t, tr, f) }
-      } else if (x.on && this.fDefined[f] == 1u8) { x.endRound(this, t, tr, f) }
+      }
     }
     if (x.on && (x.needDirty.len != 0u64 || x.needBody.len != 0u64)) { return }
   }
+  // functions whose address is taken, as M.addressTaken finds them
+  var keep = Buf<U8>.zeros(nf)
+  var addrs = Buf<U32>()
+  for (f in 0u64 until nf) {
+    if (this.fDefined[f] == 1u8) {
+      addrs.clear()
+      x.addresses(f, addrs)
+      for (k in 0u64 until addrs.len) { if (addrs[k] != NONE) { keep[addrs[k].toU64()] = 1u8 } }
+    }
+  }
+  val gone = this.dropInlined(calls, keep)
+  // Such a function keeps its record, without code. To the join it is another name of the entry
+  // (no code refers to it); one that comes back has to be compiled.
+  val start = this.findFn(b"__nat_start")
+  for (f in 0u64 until nf) {
+    if (gone[f] == 1u8) { this.fAlias[f] = start }
+    else if (this.fDefined[f] == 1u8 && x.virt[f] == 1u8 && x.rw(x.recOf(f), IR_CODE) == 0u32) { x.needDirty.push(x.fsid[f]) }
+  }
+}
+// functions whose address an instruction of a defined function takes
+partial fun M.addressTaken(&this): Buf<U8> {
+  val nf = this.fName.len
+  var keep = Buf<U8>.zeros(nf)
+  for (i in 0u64 until this.iOp.len) {
+    if (this.iOp[i] == O_FADDR && this.iLocF[i] != NONE && this.fDefined[this.iLocF[i].toU64()] == 1u8) { keep[this.iImm[i]] = 1u8 }
+  }
+  var seen = Buf<U8>()
+  var refs = Buf<U32>()
+  for (f in 0u64 until nf) {
+    if (this.fDefined[f] == 1u8 && this.isPacked(f)) {
+      refs.clear()
+      this.refsOf(f, seen, refs)
+      for (k in 0u64 until refs.len) {
+        if ((refs[k] & PK_ADDRESS) != 0u32) {
+          val g = (refs[k] & ~PK_ADDRESS).toU64()
+          if (g < nf) { keep[g] = 1u8 }
+        }
+      }
+    }
+  }
+  keep
+}
+// Undefine the functions that nothing calls any more; 1 for each of them. calls: after inlining.
+// The runtime stays (code generation calls it), as does what is exported or in `keep`.
+partial fun M.dropInlined(&mut this, calls: &Buf<Buf<U32>>, keep: &Buf<U8>): Buf<U8> {
+  val nf = this.fName.len
+  var gone = Buf<U8>.zeros(nf)
+  var live = Buf<U8>.zeros(nf)
+  var work = Buf<U32>()
+  for (f in 0u64 until nf) {
+    if (this.fDefined[f] == 1u8 && (keep[f] != 0u8 || this.fExport[f] != 0u8 || (this.fFlags[f] & FF_EXPORT) != 0u64 || this.isRtFn(f.truncU32()))) {
+      live[f] = 1u8
+      work.push(f.truncU32())
+    }
+  }
+  while (work.len > 0u64) {
+    val f = work[work.len - 1u64].toU64()
+    work.pop()
+    for (k in 0u64 until calls[f].len / 2u64) {
+      val g = calls[f][2u64 * k].toU64()
+      if (live[g] == 0u8) {
+        live[g] = 1u8
+        if (this.fDefined[g] == 1u8) { work.push(g.truncU32()) }
+      }
+    }
+  }
+  for (f in 0u64 until nf) {
+    if (this.fDefined[f] == 1u8 && live[f] == 0u8) {
+      this.fDefined[f] = 0u8
+      gone[f] = 1u8
+    }
+  }
+  gone
+}
+// the calls of virtual function f in the round whose record starts at word `at` (Incr.countCalls)
+partial fun Incr.callsAt(&this, f: U64, at: U64): Buf<U32> {
+  var out = Buf<U32>()
+  val r = this.recOf(f)
+  for (k in 0u64 until this.rw(r, at).toU64()) {
+    val g = this.fnOf[this.rw(r, at + 1u64 + 2u64 * k).toU64()]
+    if (g != NONE) {
+      out.push(g)
+      out.push(this.rw(r, at + 2u64 + 2u64 * k))
+    }
+  }
+  out
 }
 
-// one round of function f
-partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, tr: &mut InlineTrail) {
+// ---- on several threads ----
+//
+// The bodies stay packed (packFn, src/shard.clvr) from the first scalar round to code generation: a
+// task unpacks what it needs, and the parent only learns where the new record of a function is.
+
+const IW_GRAIN: U64 = 12000u64    // units for each thread
+const IW_MOST: U64 = 12u64
+
+// where the body of each function is: record at[f] of parts[part[f]]
+data Bodies(val parts: Buf<Buf<U32>>, val part: Buf<U32>, val at: Buf<U64>)
+
+// What the inliner reads of a function: size, facts (IF_*), calls. A record is its function, its
+// length in words, 1 if packFn's record follows, size, facts, number of words of calls, calls.
+partial fun M.inlineNote(&this, f: U64, size: U64, packed: Bool, mark: &mut Buf<U32>, out: &mut Buf<U32>): U64 {
+  val start = out.len
+  val fu = f.truncU32()
+  out.push(fu)
+  out.push(0u32)
+  out.push(if (packed) 1u32 else 0u32)
+  out.push(size.truncU32())
+  val calls = this.callsOf(fu, mark)
+  var bits = 0u32
+  if ((this.fn_flags[f] & HAS_LOOPS) != 0u64 && this.hasLoop(fu)) { bits = bits | IF_LOOP }
+  if ((this.fn_flags[f] & HAS_CALLS) != 0u64) {
+    bits = bits | IF_VISIT
+    for (k in 0u64 until calls.len / 2u64) { if (calls[2u64 * k] == fu) { bits = bits | IF_SELF } }
+    if (calls.len != 0u64 || this.hasCalls(fu)) { bits = bits | IF_CALL }
+  }
+  if ((this.fFlags[f] & FF_MAYALIAS) != 0u64) { bits = bits | IF_ALIAS }
+  out.push(bits)
+  out.push(calls.len.truncU32())
+  out.append(calls)
+  start
+}
+// a private module for bodies: only the tables that the inliner and packFn read
+partial fun inlineShard(m: &M): M {
+  var w = newM()
+  w.regs.clear()
+  w.regs.append(m.regs)
+  w.fName.append(m.fName)
+  w.fEntry.append(m.fEntry)
+  w.fLastBlk.append(m.fLastBlk)
+  w.fFlags.append(m.fFlags)
+  w.fDefined.append(m.fDefined)
+  w.fNI.append(m.fNI)
+  w.fNB.append(m.fNB)
+  w.fSlot0.append(m.fSlot0)
+  w.fSlotN.append(m.fSlotN)
+  w.fNS.append(m.fNS)
+  w.fn_flags.append(m.fn_flags)
+  w.gOff.append(m.gOff)
+  w
+}
+partial fun inlineScan(m: &M, bodies: &Bodies, next: &Atomic<U64>): Buf<U32> {
+  var out = Buf<U32>()
+  val nf = m.fName.len
+  var mark = Buf<U32>.zeros(nf)
+  var w = inlineShard(m)
+  while (true) {
+    val lo = next.fetchAdd(32u64)
+    if (lo >= nf) { return out }
+    for (f in lo until (if (lo + 32u64 < nf) lo + 32u64 else nf)) {
+      if (m.fDefined[f] == 1u8) {
+        w.clearCode()
+        w.unpackFn(bodies.parts[bodies.part[f].toU64()], bodies.at[f])
+        val start = w.inlineNote(f, m.inlineCost(w.instCount(f.truncU32())), false, mark, out)
+        out[start + 1u64] = (out.len - start).truncU32()
+      }
+    }
+  }
+  out
+}
+// a thread's scratch; haveP, haveA: 1 + part and place of the body that its module has of a function
+data InlineTask(val mp: PackMaps, val mark: Buf<U32>, val haveP: Buf<U32>, val haveA: Buf<U64>)
+partial fun inlineTask(nf: U64): InlineTask =
+  InlineTask(PackMaps(Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>.zeros(1u64)), Buf<U32>.zeros(nf), Buf<U32>.zeros(nf), Buf<U64>.zeros(nf))
+partial fun noFacts(): InlineFacts = InlineFacts(Buf<U64>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U8>(), Buf<U64>())
+// (a task may read the parent's tables but not share them)
+partial fun InlineFacts.take(&mut this, t: &InlineFacts) {
+  this.size.clear(); this.size.append(t.size)
+  this.hasLp.clear(); this.hasLp.append(t.hasLp)
+  this.selfc.clear(); this.selfc.append(t.selfc)
+  this.hcall.clear(); this.hcall.append(t.hcall)
+  this.dirty.clear(); this.dirty.append(t.dirty)
+  this.callCnt.clear(); this.callCnt.append(t.callCnt)
+}
+// one round of function f in module w: its new record goes to `out`, if it has changed
+partial fun inlineOne(m: &M, t0: &InlineFacts, calls: &Buf<Buf<U32>>, bodies: &Bodies, f: U64, w: &mut M, t: &mut InlineFacts, task: &mut InlineTask, none: &mut Incr, out: &mut Buf<U32>) {
+  for (q in 0u64 until calls[f].len / 2u64) {
+    val g = calls[f][2u64 * q].toU64()
+    if (g != f && (task.haveP[g] != bodies.part[g] + 1u32 || task.haveA[g] != bodies.at[g]) && (m.inlinable(t0, g, true) || m.inlinable(t0, g, false))) {
+      w.unpackFn(bodies.parts[bodies.part[g].toU64()], bodies.at[g])
+      w.fFlags[g] = m.fFlags[g]
+      task.haveP[g] = bodies.part[g] + 1u32
+      task.haveA[g] = bodies.at[g]
+    }
+  }
+  w.unpackFn(bodies.parts[bodies.part[f].toU64()], bodies.at[f])
+  w.fFlags[f] = m.fFlags[f]
+  task.haveP[f] = 0u32
+  var tr = InlineTrail(Buf<U32>(), Buf<U32>(), false, Buf<U32>(), 0u32)
+  if (w.inlineInto(f, t, none, tr)) {
+    val start = w.inlineNote(f, t.size[f], true, task.mark, out)
+    if (!w.packFn(f.truncU32(), w.gOff.len, task.mp, out)) { out[start + 2u64] = 2u32 }
+    out[start + 1u64] = (out.len - start).truncU32()
+  }
+  // the others of this wave read f as it was
+  t.size[f] = t0.size[f]
+  t.dirty[f] = t0.dirty[f]
+}
+partial fun inlineWork(m: &M, t: &InlineFacts, calls: &Buf<Buf<U32>>, bodies: &Bodies, queue: &Buf<U32>, next: &Atomic<U64>): Buf<U32> {
+  var out = Buf<U32>()
+  var k = next.fetchAdd(1u64)
+  if (k >= queue.len) { return out }
+  var w = inlineShard(m)
+  var own = noFacts()
+  own.take(t)
+  var task = inlineTask(m.fName.len)
+  var none = newIncr()
+  while (k < queue.len) {
+    inlineOne(m, t, calls, bodies, queue[k].toU64(), w, own, task, none, out)
+    k = next.fetchAdd(1u64)
+  }
+  out
+}
+suspend fun inlineScanRun(m: &M, bodies: &Bodies, jobs: U64): Buf<Buf<U32>> {
+  var parts = Buf<Buf<U32>>()
+  val next = Atomic<U64>(0u64)
+  if (jobs <= 1u64) { parts.push(inlineScan(m, bodies, next)); return parts }
+  scope {
+    val done = Channel<Buf<U32>>(jobs)
+    for (j in 0u64 until jobs) { spawn { val r = inlineScan(m, bodies, next); done.send(r) } }
+    for (j in 0u64 until jobs) { val r = done.receive(); parts.push(r) }
+  }
+  parts
+}
+suspend fun inlineWaveRun(m: &M, t: &InlineFacts, calls: &Buf<Buf<U32>>, bodies: &Bodies, queue: &Buf<U32>, jobs: U64): Buf<Buf<U32>> {
+  var parts = Buf<Buf<U32>>()
+  val next = Atomic<U64>(0u64)
+  scope {
+    val done = Channel<Buf<U32>>(jobs)
+    for (j in 0u64 until jobs) { spawn { val r = inlineWork(m, t, calls, bodies, queue, next); done.send(r) } }
+    for (j in 0u64 until jobs) { val r = done.receive(); parts.push(r) }
+  }
+  parts
+}
+// Take the records of a scan or of a task. false: one of them failed.
+partial fun M.inlineTake(&mut this, rec: Buf<U32>, t: &mut InlineFacts, calls: &mut Buf<Buf<U32>>, bodies: &mut Bodies): Bool {
+  val id = bodies.parts.len.truncU32()
+  var at = 0u64
+  var good = true
+  while (at < rec.len) {
+    val f = rec[at].toU64()
+    val n = rec[at + 5u64].toU64()
+    val bits = rec[at + 4u64]
+    t.size[f] = rec[at + 3u64].toU64()
+    t.hasLp[f] = if ((bits & IF_LOOP) != 0u32) 1u8 else 0u8
+    t.selfc[f] = if ((bits & IF_SELF) != 0u32) 1u8 else 0u8
+    t.hcall[f] = if ((bits & IF_CALL) != 0u32) 1u8 else 0u8
+    t.dirty[f] = 0u8
+    if ((bits & IF_ALIAS) != 0u32) { this.fFlags[f] = this.fFlags[f] | FF_MAYALIAS }
+    var cs = Buf<U32>.withCapacity(n)
+    for (k in 0u64 until n) { cs.push(rec[at + 6u64 + k]) }
+    calls[f] = cs
+    if (rec[at + 2u64] != 0u32) {
+      if (rec[at + 2u64] == 2u32) { good = false }
+      this.regs[R_INLINED] = this.regs[R_INLINED] + 1u64
+      bodies.part[f] = id
+      bodies.at[f] = at + 6u64 + n
+    }
+    at = at + rec[at + 1u64].toU64()
+  }
+  bodies.parts.push(rec)
+  good
+}
+// M.inlineModule for packed bodies on up to `jobs` threads, with the same result, and dropInlined
+suspend fun inlineModuleJobs(m: &mut M, jobs: U64, keep: &Buf<U8>, bodies: &mut Bodies): Bool {
+  val nf = m.fName.len
+  var t = m.inlineStart(false)
+  var calls = Buf<Buf<U32>>()
+  for (f in 0u64 until nf) { calls.push(Buf<U32>()) }
+  val scan = inlineScanRun(m, bodies, if (jobs < nf / 256u64 + 1u64) jobs else nf / 256u64 + 1u64)
+  for (p in 0u64 until scan.len) { val ok = m.inlineTake(scan[p].share(), t, calls, bodies) }
+  val order = inlineOrder(m, calls)
+  // this thread runs the small waves
+  var w = inlineShard(m)
+  var own = noFacts()
+  var task = inlineTask(nf)
+  var none = newIncr()
+  for (round in 0u64 until IL_ROUNDS) {
+    m.countCallers(t, calls)
+    var wave = Buf<U32>()
+    val waves = inlineWaves(calls, order, wave)
+    var key = Buf<U32>()
+    for (q in 0u64 until order.len) { key.push(wave[order[q].toU64()]) }
+    var start = Buf<U32>()
+    var byWave = Buf<U32>()
+    csrGroup(key, order, waves, start, byWave)
+    for (v in 0u64 until waves) {
+      var keys = Buf<U64>()
+      var fns = Buf<U64>()
+      var weight = 0u64
+      for (q in start[v].toU64() until start[v + 1u64].toU64()) {
+        val f = byWave[q].toU64()
+        if (m.inlineAny(t, calls[f], f)) {
+          var n = t.size[f] + 200u64
+          for (k in 0u64 until calls[f].len / 2u64) { n = n + 8u64 * calls[f][2u64 * k + 1u64].toU64() }
+          weight = weight + n
+          keys.push(0xFFFFFFFFFFFFu64 - n)
+          fns.push(f)
+        }
+      }
+      val most = weight / IW_GRAIN
+      val a = if (jobs < IW_MOST) jobs else IW_MOST
+      val b = if (a < most) a else most
+      val width = if (b < fns.len) b else fns.len
+      if (width > 1u64) {
+        // largest first: the queue never ends on a long one
+        sortKV(keys, fns)
+        var queue = Buf<U32>()
+        for (k in 0u64 until fns.len) { queue.push(fns[k].truncU32()) }
+        val parts = inlineWaveRun(m, t, calls, bodies, queue, width)
+        for (p in 0u64 until parts.len) { if (!m.inlineTake(parts[p].share(), t, calls, bodies)) { return false } }
+      } else if (fns.len != 0u64) {
+        own.take(t)
+        var out = Buf<U32>()
+        for (k in 0u64 until fns.len) { inlineOne(m, t, calls, bodies, fns[k], w, own, task, none, out) }
+        if (!m.inlineTake(out, t, calls, bodies)) { return false }
+      }
+    }
+  }
+  val gone = m.dropInlined(calls, keep)
+  true
+}
+
+// one round of function f; true if something was inlined
+partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, tr: &mut InlineTrail): Bool {
   if (x.on) { tr.stamp = tr.stamp + 1u32 }
   val fu = f.truncU32()
   val start = t.size[f]
+  val full = this.regs[R_OPT] >= 3u64
+  val hotRoom = start + (if (full) INLINE_GROWTH else INLINE_HOT)
+  val coldRoom = start + (if (full) INLINE_GROWTH else INLINE_COLD)
   var fw = this.fwdNew(fu)
   var r2Head = Buf<U32>()
   var r2Next = Buf<U32>()
-  val bs0 = this.blocksOf(fu)
-  for (k in 0u64 until bs0.len) {
-    var i = this.bFirst[bs0[k].toU64()]
+  var b = this.fEntry[f]
+  while (b != NONE) {
+    var i = this.bFirst[b.toU64()]
     while (i != NONE) {
       if (this.iOp[i.toU64()] == O_RES2) { this.linkRes2(r2Head, r2Next, this.iA[i.toU64()], i) }
       i = this.iNext[i.toU64()]
     }
+    b = this.bNext[b.toU64()]
   }
-  var c = newCfg()
-  this.computeCfg(fu, c)
-  var lp = newLoops()
-  this.findLoops(fu, c, lp)
-  var inLp = Buf<U8>()
-  for (q in 0u64 until this.nLocB(fu)) { inLp.push(if (lp.depth[q] > 0u32) 1u8 else 0u8) }
+  // by local block number: 1 in a loop, 2 inlined code (its calls wait for the next round)
+  var kind = Buf<U8>.zeros(this.nLocB(fu))
+  if ((this.fn_flags[f] & HAS_LOOPS) != 0u64) {
+    var c = newCfg()
+    this.computeCfg(fu, c)
+    var lp = newLoops()
+    this.findLoops(fu, c, lp)
+    for (q in 0u64 until kind.len) { if (lp.depth[q] > 0u32) { kind[q] = 1u8 } }
+  }
   var changed = false
-  var b = this.fEntry[f]
+  b = this.fEntry[f]
   while (b != NONE) {
-    if (this.bDead[b.toU64()] == 0u8) {
-      val bLoop = inLp[this.lb(b.toU64())] == 1u8
+    val how = kind[this.lb(b.toU64())]
+    if (this.bDead[b.toU64()] == 0u8 && how < 2u8) {
+      val bLoop = how == 1u8
       var i = this.bFirst[b.toU64()]
       var stop = false
       while (i != NONE && !stop) {
@@ -356,7 +819,7 @@ partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, t
           val gi = g.toU64()
           this.inlineFacts(t, gi)
           val fits = g != fu && this.inlinable(t, gi, bLoop)
-          val room = t.size[f] < start + INLINE_GROWTH
+          val room = t.size[f] < (if (bLoop) hotRoom else coldRoom)
           if (x.on && g != fu && this.fDefined[gi] == 1u8 && room) {
             if (fits && x.virt[gi] == 1u8) { x.needBody.push(x.fsid[gi]) }
             x.decide(tr, gi, bLoop, fits)
@@ -365,11 +828,12 @@ partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, t
           if (fits && room && !(x.on && x.virt[gi] == 1u8)) {
             var dropped = 0u64
             val added = this.inlineCall(fu, i, fw, r2Head, r2Next, dropped)
-            while (inLp.len < this.nLocB(fu)) { inLp.push(if (bLoop) 1u8 else 0u8) }
-            t.size[f] = t.size[f] + added - dropped
+            // the first new block is the continuation: the rest of this one, visited later
+            kind.push(how)
+            while (kind.len < this.nLocB(fu)) { kind.push(2u8) }
+            t.size[f] = t.size[f] + this.inlineCost(added) - this.inlineCost(dropped)
             changed = true
             if ((this.fFlags[gi] & FF_MAYALIAS) != 0u64) { this.fFlags[f] = this.fFlags[f] | FF_MAYALIAS }
-            // the rest of this block moved to the continuation (visited later)
             stop = true
           }
         }
@@ -383,4 +847,5 @@ partial fun M.inlineInto(&mut this, f: U64, t: &mut InlineFacts, x: &mut Incr, t
     this.fn_flags[f] = this.fnFlags(fu) | HAS_CALLS
     t.dirty[f] = 1u8
   }
+  changed
 }

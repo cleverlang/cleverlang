@@ -276,7 +276,8 @@ data M(
   val iBound: Buf<U64>,
   val fn_flags: Buf<U64>,
   val fAlias: Buf<U32>,
-  val varLocal: Buf<U32>  // reused mem2reg scratch, zero outside a promotion
+  val varLocal: Buf<U32>,  // reused mem2reg scratch, zero outside a promotion
+  val pk: Packs   // the functions whose code is not in the arenas (packs.clvr)
 )
 
 partial fun newM(): M {
@@ -288,7 +289,7 @@ partial fun newM(): M {
     Buf<U64>(), Buf<U32>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Bytes(), Buf<U64>(),
     Buf<U64>(), Buf<U64>(), Buf<U8>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Bytes(), Buf<U32>(), Buf<U32>(),
     Buf<U32>.zeros(1024u64), Buf<U32>(), Bytes(), Bytes(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
-    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>())
+    Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U64>(), Buf<U64>(), Buf<U32>(), Buf<U32>(), noPacks())
   m.lst.push(0u32)   // list 0 is the empty list
   m
 }
@@ -700,6 +701,16 @@ partial fun M.cbr(&mut this, b: U32, c: U32, t: U32, e: U32) { val i = this.emit
 @noabort(strict)
 fun isTerm(op: U8): Bool = op == O_BR || op == O_CBR || op == O_RET || op == O_TRAP
 
+// successor k (0, 1) of block b, or NONE; M.succs lists them
+partial fun M.succAt(&this, b: U32, k: U64): U32 {
+  val t = this.bLast[b.toU64()]
+  if (t == NONE) { return NONE }
+  val op = this.iOp[t.toU64()]
+  if (op != O_BR && op != O_CBR) { return NONE }
+  if (k == 0u64) { return this.iB[t.toU64()] }
+  if (k > 1u64 || op == O_BR || this.iC[t.toU64()] == this.iB[t.toU64()]) { return NONE }
+  this.iC[t.toU64()]
+}
 // successors of block b
 partial fun M.succs(&this, b: U32): Buf<U32> {
   var r = Buf<U32>()
@@ -764,26 +775,26 @@ fun isCallOp(op: U8): Bool = op == O_CALL || op == O_CALLI || op == O_SYSCALL
 
 // the operand list of i (value operands, in order): a, b, c (when they are values), call args,
 // phi values
-partial fun M.operands(&this, i: U32): Buf<U32> {
-  var r = Buf<U32>()
+partial fun M.operandsInto(&this, i: U32, r: &mut Buf<U32>) {
+  r.clear()
   val ii = i.toU64()
   val op = this.iOp[ii]
   if (op == O_PHI) {
     val l = this.iX[ii]
     val n = this.listLen(l) / 2u64
     for (k in 0u64 until n) { r.push(this.listAt(l, 2u64 * k + 1u64)) }
-    return r
+    return
   }
   if (op == O_CALL || op == O_SYSCALL || op == O_CALLI) {
     if (op == O_CALLI) { r.push(this.iA[ii]) }
     val l = this.iX[ii]
     for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
-    return r
+    return
   }
-  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return r }
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return }
   if (op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) {
     if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
-    return r
+    return
   }
   if (op == O_RET) {
     if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
@@ -791,11 +802,15 @@ partial fun M.operands(&this, i: U32): Buf<U32> {
     // several results (a tuple): all of them in the list x
     val l = this.iX[ii]
     for (k in 0u64 until this.listLen(l)) { r.push(this.listAt(l, k)) }
-    return r
+    return
   }
   if (this.iA[ii] != NONE) { r.push(this.iA[ii]) }
   if (this.iB[ii] != NONE) { r.push(this.iB[ii]) }
   if (this.iC[ii] != NONE) { r.push(this.iC[ii]) }
+}
+partial fun M.operands(&this, i: U32): Buf<U32> {
+  var r = Buf<U32>()
+  this.operandsInto(i, r)
   r
 }
 
@@ -845,11 +860,17 @@ partial fun M.replaceAllUses(&mut this, f: U32, old: U32, nw: U32) {
 // instead records old -> new in a forwarding table (indexed by local number), forwards the
 // operands of each instruction when it reaches it (fwdOperands: chains are followed), and
 // forwards the whole function once at the end (fwdFinish): O(n) per pass.
-// (entries hold the new value + 1; 0: not replaced, so a fresh table is zero-filled memory)
-partial fun M.fwdNew(&this, f: U32): Buf<U32> = Buf<U32>.zeros(this.nLoc(f))
+// (entries hold the new value + 1; 0: not replaced. The table is empty until the first replacement:
+// a pass that replaces nothing pays nothing)
+partial fun M.fwdNew(&this, f: U32): Buf<U32> = Buf<U32>()
 partial fun M.fwdSet(&this, fw: &mut Buf<U32>, old: U32, nw: U32) {
   val l = this.li(old.toU64())
-  while (fw.len <= l) { fw.push(0u32) }
+  if (fw.len <= l) {
+    // room for every local number of the function, and for the instructions a pass goes on to add
+    val n = this.nLoc(this.iLocF[old.toU64()])
+    if (fw.len == 0u64) { fw = Buf<U32>.zeros(n + 16u64) }
+    while (fw.len <= l) { fw.push(0u32) }
+  }
   fw[l] = nw + 1u32
 }
 // the value v stands for now (v itself when it was not replaced)
@@ -864,16 +885,36 @@ partial fun M.fwdGet(&this, fw: &Buf<U32>, v: U32): U32 {
   r
 }
 partial fun M.fwdOperands(&mut this, fw: &Buf<U32>, i: U32) {
-  val ops = this.operands(i)
-  for (k in 0u64 until ops.len) {
-    val o = ops[k]
-    if (o != NONE) {
-      val r = this.fwdGet(fw, o)
-      if (r != o) { this.replaceIn(i, o, r) }
+  if (fw.len == 0u64) { return }
+  // the fields of M.operandsInto, in place
+  val ii = i.toU64()
+  val op = this.iOp[ii]
+  if (op == O_BR || op == O_CONST || op == O_PARAM || op == O_GADDR || op == O_SLOTADDR || op == O_VGET || op == O_TRAP || op == O_NOP || op == O_FADDR || op == O_FENCE) { return }
+  if (op == O_PHI || isCallOp(op) || op == O_RET) {
+    val l = this.iX[ii].toU64()
+    val n = this.lst[l].toU64()
+    var p = l + (if (op == O_PHI) 2u64 else 1u64)
+    while (p <= l + n) {
+      val o = this.lst[p]
+      if (o != NONE) {
+        val r = this.fwdGet(fw, o)
+        if (r != o) { this.lst[p] = r }
+      }
+      p = p + (if (op == O_PHI) 2u64 else 1u64)
     }
+    if (op != O_CALLI && op != O_RET) { return }
   }
+  val a = this.iA[ii]
+  if (a != NONE) { val r = this.fwdGet(fw, a); if (r != a) { this.iA[ii] = r } }
+  if (op == O_CALLI || op == O_CBR || op == O_TRAPIF || op == O_VSET || op == O_LOAD || op == O_RES2 || op == O_ATLD) { return }
+  val b = this.iB[ii]
+  if (b != NONE) { val r = this.fwdGet(fw, b); if (r != b) { this.iB[ii] = r } }
+  if (op == O_RET) { return }
+  val c = this.iC[ii]
+  if (c != NONE) { val r = this.fwdGet(fw, c); if (r != c) { this.iC[ii] = r } }
 }
 partial fun M.fwdFinish(&mut this, f: U32, fw: &Buf<U32>) {
+  if (fw.len == 0u64) { return }
   val bs = this.blocksOf(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
@@ -886,12 +927,13 @@ partial fun M.fwdFinish(&mut this, f: U32, fw: &Buf<U32>) {
 
 // use counts of every instruction of f (indexed by local number, M.li)
 partial fun M.useCounts(&this, f: U32): Buf<U32> {
+  var ops = Buf<U32>()
   var uses = Buf<U32>.zeros(this.nLoc(f))
   val bs = this.blocksOf(f)
   for (k in 0u64 until bs.len) {
     var i = this.bFirst[bs[k].toU64()]
     while (i != NONE) {
-      val ops = this.operands(i)
+      this.operandsInto(i, ops)
       for (j in 0u64 until ops.len) {
         if (ops[j] != NONE) {
           val o = this.li(ops[j].toU64())
