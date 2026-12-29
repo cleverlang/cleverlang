@@ -1,0 +1,257 @@
+package cleverc
+
+// PushStrip: a counted loop that ends in Buf.push makes one checked push, then fills the spare
+// capacity in an inner loop without checks and writes the length back once.
+
+data MfPushSite(val base: U64,val h: U64,val len: U64,val len1: U64,val rc: U64,val cap: U64,val uniq: U64,val fits: U64,
+  val ok: U64,val fresh: U64,val esz: U64,val copy: Bool,val w: U64,val v: FOp,val src: FAddr)
+partial fun mfPureList(bs: &Buf<Buf<FI>>,id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    val ok = (i is FI.Bin) || (i is FI.Not) || (i is FI.Zext) || (i is FI.Trunc) || (i is FI.Sext) || (i is FI.Select) ||
+      (i is FI.Mov) || (i is FI.Prim) || (i is FI.Ret) || (i is FI.Br) || (i is FI.BrIf) || (i is FI.Assume)
+    if (!ok) {
+      if ((i is FI.Loop) || !mfIsCompound(i)) { return false }
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { if (!mfPureList(bs,ids[k])) { return false } }
+    }
+  }
+  true
+}
+// PushStrip.isPureFunc: no memory, no trap, no call.
+partial fun mfPureFunc(bs: &Buf<Buf<FI>>,f: &FFunc): Bool {
+  if (f.hw.present || f.sret) { return false }
+  for (j in 0u64 until f.params.len) { if (mfType(f,f.params[j]).w == 0) { return false } }
+  for (j in 0u64 until f.results.len) { if (f.results[j].w == 0) { return false } }
+  mfPureList(bs,f.body)
+}
+partial fun mfMarkIn(a: FOp,allocas: &Bytes,out: &mut Buf<U8>) {
+  if (a.w == 0) { val d = a.v.truncU64(); if (mfFlag(allocas,d)) { mfBit(out,d) } }
+}
+// Stack buffers used other than as the base of an access.
+partial fun mfEscaping(bs: &Buf<Buf<FI>>,id: U64,allocas: &Bytes,out: &mut Buf<U8>) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    when (i) {
+      is FI.Load -> mfMarkIn(i.addr.index,allocas,out)
+      is FI.Vload -> mfMarkIn(i.addr.index,allocas,out)
+      is FI.Memset -> mfMarkIn(i.dst.index,allocas,out)
+      is FI.Store -> { mfMarkIn(i.addr.index,allocas,out); mfMarkIn(i.v,allocas,out) }
+      is FI.Vstore -> { mfMarkIn(i.addr.index,allocas,out); mfMarkIn(i.v,allocas,out) }
+      is FI.Memcpy -> { mfMarkIn(i.dst.index,allocas,out); mfMarkIn(i.src.index,allocas,out) }
+      is FI.CopyBytes -> {
+        mfMarkIn(i.dst.index,allocas,out)
+        mfMarkIn(i.src.index,allocas,out)
+        mfMarkIn(i.size,allocas,out)
+      }
+      is FI.FillBytes -> {
+        mfMarkIn(i.dst.index,allocas,out)
+        mfMarkIn(i.byte,allocas,out)
+        mfMarkIn(i.size,allocas,out)
+      }
+      else -> {
+        var ids = Buf<U64>()
+        mfReadsI(i,ids)
+        for (k in 0u64 until ids.len) { mfMarkIn(lloc(ids[k]),allocas,out) }
+        if (mfIsCompound(i)) {
+          val bodies = mfChildren(i)
+          for (k in 0u64 until bodies.len) { mfEscaping(bs,bodies[k],allocas,out) }
+        }
+      }
+    }
+  }
+}
+partial fun mfIsWord(i: &FI,h: U64,off: U64): Bool = when (i) {
+  is FI.Load -> i.w == 64 && mfAtWord(i.addr,h,off)
+  else -> false
+}
+partial fun mfDst(i: &FI): U64 { var ds = Buf<U64>(); mfWritesI(i,ds); ds[0] }
+partial fun mfIsBin(i: &FI,op: U8,w: U64,a: FOp,b: FOp): Bool = when (i) {
+  is FI.Bin -> i.op == op && i.w == w && leq(i.a,a) && leq(i.b,b)
+  else -> false
+}
+// The 12 instructions of Buf.push as Lower writes them, from xs[at].
+partial fun mfPushTail(bs: &Buf<Buf<FI>>,xs: &Buf<FI>,at: U64): MfPushSite? {
+  val i0 = xs[at].share()
+  if (!(i0 is FI.Load)) { return null }
+  val cell = i0.addr
+  if (i0.w != 64 || cell.base.w != 0 || cell.index.w != 255 || cell.scale != 0) { return null }
+  val h = i0.d
+  if (!mfIsWord(xs[at+1],h,8)) { return null }
+  val len = mfDst(xs[at+1])
+  if (!mfIsBin(xs[at+2],0,64,lloc(len),lword(1)) || !mfIsWord(xs[at+3],h,0) || !mfIsWord(xs[at+4],h,16)) { return null }
+  val len1 = mfDst(xs[at+2])
+  val rc = mfDst(xs[at+3])
+  val cap = mfDst(xs[at+4])
+  if (!mfIsBin(xs[at+5],13,64,lloc(rc),lword(1)) || !mfIsBin(xs[at+6],16,64,lloc(len1),lloc(cap))) { return null }
+  val uniq = mfDst(xs[at+5])
+  val fits = mfDst(xs[at+6])
+  if (!mfIsBin(xs[at+7],6,1,lloc(uniq),lloc(fits)) && !mfIsBin(xs[at+7],6,1,lloc(fits),lloc(uniq))) { return null }
+  val ok = mfDst(xs[at+7])
+  val t = xs[at+8].share()
+  if (!(t is FI.Ite)) { return null }
+  if (!lis(t.cond,ok) || bs[t.yes].len != 1 || bs[t.no].len != 1) { return null }
+  val m = bs[t.yes][0].share()
+  val c = bs[t.no][0].share()
+  if (!(m is FI.Mov) || !(c is FI.Direct)) { return null }
+  if (!lis(m.a,h) || !feq(c.name,mfReserveName()) || c.ds.len != 1 || c.ds[0] != m.d || c.args.len != 4) { return null }
+  if (!lis(c.args[0],h) || !lis(c.args[1],len1) || c.args[2].w != 64 || c.args[2].v == 0 || c.args[3].w != 64) { return null }
+  val esz = c.args[2].v.truncU64()
+  val s = xs[at+9].share()
+  val n = xs[at+11].share()
+  if (!(s is FI.Store) || !(n is FI.Store)) { return null }
+  if (s.w != 64 || !mfSameAddr(s.addr,cell) || !lis(s.v,m.d)) { return null }
+  if (n.w != 64 || !mfAtWord(n.addr,m.d,8) || !lis(n.v,len1)) { return null }
+  val slot = FAddr(lloc(m.d),lloc(len),esz,32)
+  val e = xs[at+10].share()
+  var site = MfPushSite(cell.base.v.truncU64(),h,len,len1,rc,cap,uniq,fits,ok,m.d,esz,false,0,mfAbsent(),mfAddr(mfAbsent(),0))
+  if (e is FI.Store) {
+    if (!mfSameAddr(e.addr,slot) || mfBytes(e.w) != esz) { return null }
+    site.w = e.w
+    site.v = e.v
+    return Some(site)
+  }
+  if (e is FI.Memcpy) {
+    if (!mfSameAddr(e.dst,slot) || e.size != esz || e.src.index.w != 255) { return null }
+    site.copy = true
+    site.src = e.src
+    return Some(site)
+  }
+  null
+}
+data MfPushCx(val names: FlowIndex,val pure: Bytes,val escaping: Bytes,val cell: U64)
+partial fun MfLoops.scratch(&this,cx: &MfPushCx,a: FOp): Bool {
+  if (a.w != 0) { return false }
+  val d = a.v.truncU64()
+  d != cx.cell && this.alloca(d) && !mfFlag(cx.escaping,d)
+}
+partial fun MfLoops.readable(&this,cx: &MfPushCx,a: FOp): Bool {
+  if (a.w != 0 || lis(a,cx.cell)) { return false }
+  val d = a.v.truncU64()
+  this.scratch(cx,a) || (mfHas(this.f.readOnly,d) && !mfHas(this.f.aliased,d))
+}
+// The computation of the element cannot trap or leave and touches no memory of the buffer.
+partial fun MfLoops.valueSafe(&this,bs: &Buf<Buf<FI>>,cx: &MfPushCx,xs: &Buf<FI>): Bool {
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    val ok = when (i) {
+      is FI.Bin -> true
+      is FI.Not -> true
+      is FI.Zext -> true
+      is FI.Trunc -> true
+      is FI.Sext -> true
+      is FI.Select -> true
+      is FI.Mov -> true
+      is FI.Prim -> true
+      is FI.DataAddr -> true
+      is FI.Assume -> true
+      is FI.Load -> this.readable(cx,i.addr.base)
+      is FI.Vload -> this.readable(cx,i.addr.base)
+      is FI.Store -> this.scratch(cx,i.addr.base)
+      is FI.Vstore -> this.scratch(cx,i.addr.base)
+      is FI.Memset -> this.scratch(cx,i.dst.base)
+      is FI.Memcpy -> this.scratch(cx,i.dst.base) && this.readable(cx,i.src.base)
+      is FI.Direct -> { val z = cx.names.find(i.name); z != 0 && mfFlag(cx.pure,z-1) }
+      is FI.Ite -> this.valueSafe(bs,cx,bs[i.yes]) && this.valueSafe(bs,cx,bs[i.no])
+      is FI.Switch -> {
+        var all = this.valueSafe(bs,cx,bs[i.fallback])
+        for (k in 0u64 until i.arms.len) { if (!this.valueSafe(bs,cx,bs[i.arms[k].body])) { all = false } }
+        all
+      }
+      else -> false
+    }
+    if (!ok) { return false }
+  }
+  true
+}
+partial fun MfLoops.strip(&mut this,bs: &mut Buf<Buf<FI>>,exit: &Bytes,back: &Bytes,body: U64,escaping: &Bytes,
+    names: &FlowIndex,pure: &Bytes,out: &mut Buf<FI>): Bool {
+  val zs = bs[body].share()
+  if (zs.len < 16) { return false }
+  val head = mfCounted(zs,exit,back)
+  if (head.op == 255) { return false }
+  val iv = head.id
+  val limit = head.b
+  val at = zs.len-14
+  val found = mfPushTail(bs,zs,at)
+  if (found == null) { return false }
+  val ps = found
+  if (!(this.alloca(ps.base) || mfHas(this.f.params,ps.base)) || ps.base == iv) { return false }
+  val value = mfSegment(zs,2,at)
+  val writes = mfListAccess(bs,value,true)
+  if (mfHas(writes,iv) || mfHas(writes,ps.base) || lis(limit,iv) || mfIsIn(limit,writes)) { return false }
+  var own = Buf<U64>()
+  own.push(ps.h)
+  own.push(ps.len)
+  own.push(ps.len1)
+  own.push(ps.rc)
+  own.push(ps.cap)
+  own.push(ps.uniq)
+  own.push(ps.fits)
+  own.push(ps.ok)
+  own.push(ps.fresh)
+  val reads = mfListAccess(bs,value,false)
+  val after = this.after(bs)
+  for (k in 0u64 until own.len) {
+    if (mfHas(writes,own[k]) || mfHas(reads,own[k]) || mfFlag(after,own[k])) { return false }
+  }
+  if (!this.valueSafe(bs,MfPushCx(names.share(),lcopy(pure),lcopy(escaping),ps.base),value)) { return false }
+  // the inner loop would see the push's locals as the checked push left them
+  if (ps.copy) {
+    if (ps.src.base.w != 0 || lis(ps.src.base,ps.base)) { return false }
+    val s = ps.src.base.v.truncU64()
+    if (!this.alloca(s) || mfFlag(escaping,s)) { return false }
+  } else if (lis(ps.v,ps.base) || mfIsIn(ps.v,own)) { return false }
+  if (value.len > 64) { return false }
+  val cap = this.word(b"ps_cap")
+  this.loadBounds.push(FBound(cap,mfMaxCap().v))
+  val spare = this.word(b"ps_spare")
+  val rem = this.word(b"ps_rem")
+  val less = this.bit(b"ps_min")
+  val k = this.word(b"ps_k")
+  val some = this.bit(b"ps_hask")
+  val end = this.word(b"ps_end")
+  val cur = this.fresh(mfBv(64),b"ps_len",true)
+  val done = this.bit(b"ps_done")
+  val innerExit = this.freshLabel(exit,b"_inner_ps")
+  val innerBack = this.freshLabel(back,b"_inner_ps")
+  val prefix = this.freshLabel(b"ps",b"_ps")
+  val map = this.cloneMap(writes,Bytes(),prefix,false)
+  var inner = Buf<FI>()
+  inner.push(FI.Bin(done,18,64,lloc(iv),lloc(end)))
+  inner.push(FI.BrIf(lloc(done),innerExit.share()))
+  val old = mfBody(bs,value)
+  val copy = mfMapBody(bs,map,old)
+  inner.append(bs[copy])
+  val slot = FAddr(lloc(ps.fresh),lloc(cur),ps.esz,32)
+  inner.push(if (ps.copy) FI.Memcpy(slot,map.addr(ps.src),ps.esz) else FI.Store(ps.w,slot,map.resolve(ps.v)))
+  inner.push(mfStep(cur,1))
+  inner.push(mfStep(iv,1))
+  inner.push(FI.Br(innerBack.share()))
+  var fast = Buf<FI>()
+  fast.push(FI.Bin(end,0,64,lloc(iv),lloc(k)))
+  fast.push(FI.Mov(cur,lloc(ps.len1)))
+  fast.push(mfLoopOf(bs,innerExit,innerBack,inner))
+  fast.push(FI.Store(64,mfAddr(lloc(ps.fresh),8),lloc(cur)))
+  var code = mfSegment(zs,0,zs.len-1)
+  code.push(FI.Load(cap,64,mfAddr(lloc(ps.fresh),16)))
+  code.push(FI.Bin(spare,1,64,lloc(cap),lloc(ps.len1)))
+  code.push(FI.Bin(rem,1,64,limit,lloc(iv)))
+  code.push(FI.Bin(less,15,64,lloc(spare),lloc(rem)))
+  code.push(FI.Select(k,mfBv(64),lloc(less),lloc(spare),lloc(rem)))
+  code.push(FI.Bin(some,14,64,lloc(k),lword(0)))
+  val yes = mfBody(bs,fast)
+  code.push(FI.Ite(lloc(some),yes,mfBody(bs,Buf<FI>())))
+  code.push(FI.Br(lcopy(back)))
+  this.changed = true
+  out.push(mfLoopOf(bs,lcopy(exit),lcopy(back),code))
+  true
+}
+partial fun mfPushStrip(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,names: &FlowIndex,pure: &Bytes): Bool {
+  if (!mfCalls(bs,f.body,mfReserveName())) { return false }
+  var s = mfLoops(bs,f)
+  var escaping = Bytes()
+  mfEscaping(bs,f.body,s.allocas,escaping)
+  val b = s.go(bs,f.body,true,escaping,names,pure)
+  s.done(f,b)
+}

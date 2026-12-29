@@ -159,6 +159,23 @@ partial fun mfLinSwitchDefaultRange(keys: &Buf<U128>, lo0: U128, hi0: U128): LRa
   LRange(1u128, 0u128)
 }
 
+// The block around a branch whose condition is known. No branch names it.
+partial fun mfDecidedMark(truth: Bool): Bytes = if (truth) b"decided$1" else b"decided$0"
+partial fun mfPushMarked(bs: &mut Buf<Buf<FI>>, known: U8, i: FI, out: &mut Buf<FI>) {
+  if (known == 2u8) { out.push(i); return }
+  out.push(FI.Block(mfDecidedMark(known == 1u8), mfBody(bs, mfInst(i))))
+}
+// Does this body end by leaving?
+partial fun mfLeaves(bs: &Buf<Buf<FI>>, id: U64): Bool = bs[id].len != 0u64 && mfLeavesI(bs[id][bs[id].len - 1u64])
+partial fun mfLeavesI(i: &FI): Bool = i is FI.Br || i is FI.Ret || i is FI.Trap
+partial fun MfLinEnv.slotsOf(&this, ctx: &MfLinCtx, raw: &Buf<U64>): Buf<U64> {
+  var ws = Buf<U64>()
+  for (j in 0u64 until raw.len) {
+    if (this.isSlot(ctx, raw[j]) && !mfHas(ws, raw[j])) { ws.push(raw[j]) }
+  }
+  ws
+}
+
 partial fun MfLinEnv.walk(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, id: U64, s0: &MfLinS): MfWalkRes {
   val xs = bs[id].share()
   if (ctx.dry) {
@@ -360,6 +377,32 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
       this.guard(ctx, bs, i, i.cond, false, mfSingleTrapReason(bs, i.no), mfSingleTrapSite(bs, i.no), out, s)
       return
     }
+    val known = this.decide(ctx, s, i.cond)
+    if (known != 2u8 && ctx.branches == 2u8) {
+      // the state after it is the one the open branch would leave, less the dead arm: with no
+      // slot written the state before it still holds, and a slot an arm wrote holds an atom
+      val truth = known == 1u8
+      val dead = if (truth) i.no else i.yes
+      var raw = Buf<U64>()
+      mfLinWritesOf(bs, i.yes, raw)
+      mfLinWritesOf(bs, i.no, raw)
+      val ws = this.slotsOf(ctx, raw)
+      val deadLeaves = mfLeaves(bs, dead)
+      val s0 = this.knowCond(ctx, s, i.cond, truth)
+      val cm = this.curBegin()
+      val aw = this.walk(ctx, bs, if (truth) i.yes else i.no, s0)
+      if (ws.len == 0u64 && aw.state.paths.len != 0u64 && !deadLeaves) {
+        this.curRollback(cm)
+        this.curEnd(cm)
+      } else {
+        this.curEnd(cm)
+        s = aw.state.share()
+        this.weaken(s, 3u64)
+        this.nameSlots(ctx, s, ws)
+      }
+      mfPushMarked(bs, known, if (truth) FI.Ite(i.cond, aw.body, dead) else FI.Ite(i.cond, dead, aw.body), out)
+      return
+    }
     val st0 = this.knowCond(ctx, s, i.cond, true)
     val se0 = this.knowCond(ctx, s, i.cond, false)
     val cm = this.curBegin()
@@ -380,13 +423,13 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     if (this.wsUniqScratch.len == 0u64 && tLive && eLive) {
       this.curRollback(cm)
       this.curEnd(cm)
-      out.push(FI.Ite(i.cond, tw.body, ew.body))
+      mfPushMarked(bs, known, FI.Ite(i.cond, tw.body, ew.body), out)
       return
     }
     if (!tLive && !eLive) {
       this.curEnd(cm)
       s.paths = Buf<MfLinPath>()
-      out.push(FI.Ite(i.cond, tw.body, ew.body))
+      mfPushMarked(bs, known, FI.Ite(i.cond, tw.body, ew.body), out)
       return
     }
     if (tLive && !eLive) {
@@ -394,14 +437,14 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
       this.curApplyDelta(twDelta)
       this.curEnd(cm)
       s = tw.state.share()
-      out.push(FI.Ite(i.cond, tw.body, ew.body))
+      mfPushMarked(bs, known, FI.Ite(i.cond, tw.body, ew.body), out)
       return
     }
     if (!tLive && eLive) {
       // this.cur already holds ew's state!
       this.curEnd(cm)
       s = ew.state.share()
-      out.push(FI.Ite(i.cond, tw.body, ew.body))
+      mfPushMarked(bs, known, FI.Ite(i.cond, tw.body, ew.body), out)
       return
     }
     // Both live and ws.len != 0: capture ew's ws values, restore tw, join.
@@ -451,7 +494,7 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     var jfs = Buf<Bool>.withCapacity(2u64)
     jfs.push(tw.state.joined); jfs.push(ew.state.joined)
     s = this.collapsePaths(ctx, per, jfs)
-    out.push(FI.Ite(i.cond, tw.body, ew.body))
+    mfPushMarked(bs, known, FI.Ite(i.cond, tw.body, ew.body), out)
     return
   }
   if (i is FI.Switch) {
@@ -644,12 +687,15 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     if (ex.len != 0u64) {
       this.wsScratch.clear()
       mfLinWritesOf(bs, i.body, this.wsScratch)
-      this.wsUniqScratch.clear()
-      for (j in 0u64 until this.wsScratch.len) {
-        if (this.isSlot(ctx, this.wsScratch[j])) { this.wsUniqScratch.push(this.wsScratch[j]) }
+      val ws = this.slotsOf(ctx, this.wsScratch)
+      var live = false
+      for (j in 0u64 until ex.len) { if (ex[j].paths.len != 0u64) { live = true } }
+      if (bw.state.paths.len != 0u64 && !live) {
+        s = bw.state.share()
+        this.nameSlots(ctx, s, ws)
+      } else {
+        s = this.joinWithExits(ctx, bw.state, true, ex, ws)
       }
-      val ws = this.wsUniqScratch.share()
-      s = this.joinWithExits(ctx, bw.state, true, ex, ws)
     } else {
       s = bw.state.share()
     }
@@ -667,10 +713,23 @@ partial fun MfLinEnv.step(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, i: &
     return
   }
   if (i is FI.BrIf) {
+    val known = this.decide(ctx, s, i.cond)
+    if (known != 2u8 && ctx.branches == 2u8) {
+      s = this.knowCond(ctx, s, i.cond, known == 1u8)
+      if (known == 1u8) {
+        this.pushExit(i.label, s)
+        s.paths = Buf<MfLinPath>()
+      } else {
+        // an exit all the same, a dead one: the block's end is a join
+        this.pushExit(i.label, MfLinS(Buf<MfLinPath>(), s.joined))
+      }
+      mfPushMarked(bs, known, i.share(), out)
+      return
+    }
     val taken = this.knowCond(ctx, s, i.cond, true)
     this.pushExit(i.label, taken)
     s = this.knowCond(ctx, s, i.cond, false)
-    out.push(i.share())
+    mfPushMarked(bs, known, i.share(), out)
     return
   }
   if (i is FI.Ret || i is FI.Trap) {
@@ -692,6 +751,35 @@ partial fun mfHeadOf(headLocals: &Buf<U64>, headAtoms: &Buf<U64>, x: U64): U64 {
     if (headLocals[j] == x) { return headAtoms[j] + 1u64 }
   }
   0u64
+}
+
+// A candidate invariant with its template: 0 for an entry fact (T1), else the slot and which
+// bound of it (T2-T4).
+data MfCand(val tag: U64, val f: MfLFact)
+
+// What the candidate is called in every walk of loop `l`. A walk is repeated only with fewer
+// facts than before, so what failed in one is not tried again. Atoms are numbered anew in
+// each walk, except those below `base`.
+partial fun MfLinEnv.candKey(&this, l: &Bytes, base: U64, c: &MfCand): Bytes {
+  var b = Bytes()
+  var others = 0u64
+  for (j in 0u64 until c.f.lin.terms.len) {
+    val a = c.f.lin.terms[j].atom
+    if (this.headAt[a].label.len != 0u64) { b.push(1u8); putBlob(b, this.headAt[a].label); putNat(b, this.headAt[a].slot) }
+    else if (a < base) { b.push(2u8); putNat(b, a) }
+    else {
+      // a counter template has one candidate per slot, whatever its atoms are called; an
+      // entry fact is told apart by them
+      others += 1
+      if (c.tag == 0u64) { b.push(2u8); putNat(b, a) } else { b.push(3u8); putNat(b, others) }
+    }
+    putBlob(b, mfLToText(c.f.lin.terms[j].coeff))
+  }
+  putBlob(b, mfLToText(c.f.lin.k))
+  putNat(b, c.tag)
+  putNat(b, if (c.tag == 0u64 && others != 0u64) this.widths.len else 0u64)
+  putBlob(b, l)
+  b
 }
 
 partial fun mfLFactListHas(fs: &Buf<MfLFact>, f: &MfLFact): Bool {
@@ -719,10 +807,11 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
       val h = this.newAtomSimple(w, 7u8, t)
       headLocals.push(x)
       headAtoms.push(h)
+      this.headAt[h] = MfHeadAt(lcopy(l), x)
       entryLins.push(ev)
     }
   }
-  var cands = Buf<MfLFact>()
+  var cands = Buf<MfCand>()
   // T1: entry facts about entry atom of a written slot, restated at head
   var entryKeys = Buf<U64>()
   var entryVals = Buf<MfLin>()
@@ -748,7 +837,7 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
           if (f.lin.mentions(entryKeys[k])) { hit = true; break }
         }
         if (hit) {
-          cands.push(mfLFactSubst(sigmaT1, f))
+          cands.push(MfCand(0u64, mfLFactSubst(sigmaT1, f)))
           taken = taken + 1u64
         }
       }
@@ -758,50 +847,102 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
   // T2: counters
   var nested = Buf<U64>()
   mfLinWritesInLoops(bs, bodyId, nested)
-  var defs = Buf<MfAddDef>()
-  mfLinAddDefs(bs, bodyId, defs)
-  val fh = mfLinForHead(bs, bodyId)
+  var defs = Buf<MfDeltaDef>()
+  mfLinDeltaDefs(bs, bodyId, defs)
+  val ct = mfLinCounterHead(bs, bodyId)
+  // the counter's head atom + 1 and its form at entry
+  val hI = if (ct.ok) mfHeadOf(headLocals, headAtoms, ct.i) else 0u64
+  val ei = if (ct.ok) this.opLin(FOp(0u64, ct.i.toU128())) else mfLinNone()
+  val moving = hI != 0u64 && ei.ok
+  val progress = if (moving) mfLinSub(mfLinAtom(hI - 1u64), ei.lin) else mfLinOfU64(0u64)
+  val stride = if (moving) mfLinUpdateStep(bs, defs, ct.i, bodyId) else null
   for (j in 0u64 until headLocals.len) {
     val x = headLocals[j]
-    val h = headAtoms[j]
-    if (!mfHas(nested, x) && entryLins[j].ok) {
-      val ex = entryLins[j].lin.share()
-      val stp = mfLinIncrStep(bs, defs, x, bodyId)
-      if (stp.ok) {
-        val kInt = mfLOfU128(stp.v)
-        val hx = mfLinAtom(h)
-        cands.push(mfLFactLe(ex, hx))
-        if (fh.ok) {
-          if (fh.i == x) {
-            val hl = this.opLin(fh.hi)
-            if (hl.ok) {
-              var mentHead = false
-              for (hi in 0u64 until headAtoms.len) {
-                if (hl.lin.mentions(headAtoms[hi])) { mentHead = true; break }
-              }
-              if (!mentHead) { cands.push(mfLFactLe(hx, hl.lin)) }
-            }
-          } else {
-            val hI = mfHeadOf(headLocals, headAtoms, fh.i)
-            if (hI != 0u64 && fh.i < this.curStamp.len && this.cur[fh.i >> 6u64][fh.i & 63u64].ok) {
-              val ei = this.cur[fh.i >> 6u64][fh.i & 63u64].lin.share()
-              val ic = mfLinIncrCount(bs, defs, x, stp.v, bodyId)
-              if (ic.ok) {
-                val steps = mfLinScale(kInt, mfLinSub(mfLinAtom(hI - 1u64), ei))
-                if (ic.hi <= 1u64) { cands.push(mfLFactLe(hx, mfLinAdd(ex, steps))) }
-                else if (ic.hi <= 8u64) { cands.push(mfLFactLe(hx, mfLinAdd(ex, mfLinScale(mfLOfU64(ic.hi), steps)))) }
-                if (ic.lo >= 1u64) { cands.push(mfLFactLe(mfLinAdd(ex, steps), hx)) }
-              }
-            }
-          }
+    if (mfHas(nested, x) || !entryLins[j].ok) { continue }
+    val ex = entryLins[j].lin.share()
+    val found = mfLinUpdateStep(bs, defs, x, bodyId)
+    if (found == null) { continue }
+    val delta: MfDelta = found
+    val hx = mfLinAtom(headAtoms[j])
+    val tag = 16u64 * x + 1u64
+    val k = mfLOfU128(delta.k)
+    if (delta.neg) {
+      cands.push(MfCand(tag + 4u64, mfLFactLe(hx, ex)))
+      if (stride != null) {
+        val by: MfDelta = stride
+        val n = mfLinUpdateCount(bs, defs, x, delta, bodyId)
+        if (!by.neg && by.k != 0u128 && n.ok && n.lo == 1u64 && n.hi == 1u64) {
+          val lost = mfLinScale(mfLOfU128(by.k), mfLinSub(ex, hx))
+          val gained = mfLinScale(k, progress)
+          cands.push(MfCand(tag + 5u64, mfLFactLe(lost, gained)))
+          cands.push(MfCand(tag + 6u64, mfLFactLe(gained, lost)))
+        }
+      }
+      continue
+    }
+    cands.push(MfCand(tag, mfLFactLe(ex, hx)))
+    if (ct.ok && ct.i == x) {
+      // the counter does not pass its bound
+      val hl = this.opLin(ct.hi)
+      if (hl.ok) {
+        var moves = false
+        for (hi in 0u64 until headAtoms.len) { if (hl.lin.mentions(headAtoms[hi])) { moves = true } }
+        if (!moves) { cands.push(MfCand(tag + 1u64, mfLFactLe(hx, hl.lin))) }
+      }
+    } else if (moving) {
+      val n = mfLinUpdateCount(bs, defs, x, delta, bodyId)
+      if (!n.ok) { continue }
+      val steps = mfLinScale(k, progress)
+      // at most n.hi increments a pass
+      if (n.hi <= 1u64) { cands.push(MfCand(tag + 2u64, mfLFactLe(hx, mfLinAdd(ex, steps)))) }
+      else if (n.hi <= 8u64) { cands.push(MfCand(tag + 2u64, mfLFactLe(hx, mfLinAdd(ex, mfLinScale(mfLOfU64(n.hi), steps))))) }
+      if (n.lo >= 1u64) { cands.push(MfCand(tag + 3u64, mfLFactLe(mfLinAdd(ex, steps), hx))) }
+      // the rates of two cursors of constant stride
+      if (stride != null) {
+        val by: MfDelta = stride
+        if (!by.neg && by.k > 1u128) {
+          val change = mfLinScale(mfLOfU128(by.k), mfLinSub(hx, ex))
+          if (n.hi <= 8u64) { cands.push(MfCand(tag + 7u64, mfLFactLe(change, mfLinScale(mfLMul(mfLOfU64(n.hi), k), progress)))) }
+          if (n.lo >= 1u64) { cands.push(MfCand(tag + 8u64, mfLFactLe(steps, change))) }
         }
       }
     }
   }
-  // Deduplicate candidates and check initiation
-  var dedup = Buf<MfLFact>()
-  for (j in 0u64 until cands.len) {
-    if (!mfLFactListHas(dedup, cands[j])) { dedup.push(cands[j].share()) }
+  // T3: two moving endpoints of a narrowing window
+  if (hI != 0u64 && ct.hi.w == 0u64) {
+    val hi = ct.hi.v.truncU64()
+    val hH = mfHeadOf(headLocals, headAtoms, hi)
+    val init = this.opLin(ct.hi)
+    if (hH != 0u64 && init.ok) {
+      cands.push(MfCand(16u64 * ct.i + 10u64, mfLFactLe(mfLinAtom(hI - 1u64), mfLinAtom(hH - 1u64))))
+      cands.push(MfCand(16u64 * hi + 11u64, mfLFactLe(mfLinAtom(hH - 1u64), init.lin)))
+    }
+  }
+  // T4: a countdown may reset to a stable initial limit; the last one found comes first
+  var resets = Buf<MfReset>()
+  mfLinResets(bs, bodyId, resets)
+  var ordered = Buf<MfCand>()
+  var ri = resets.len
+  while (ri > 0u64) {
+    ri = ri - 1u64
+    val r = resets[ri]
+    if (r.src.w == 0u64 && mfHas(ws, r.src.v.truncU64())) { continue }
+    val h = mfHeadOf(headLocals, headAtoms, r.d)
+    val init = this.opLin(FOp(0u64, r.d.toU128()))
+    val reset = this.opLin(r.src)
+    if (h != 0u64 && init.ok && reset.ok && mfLinEq(init.lin, reset.lin)) {
+      ordered.push(MfCand(16u64 * r.d + 12u64, mfLFactLe(mfLinAtom(h - 1u64), init.lin)))
+    }
+  }
+  ordered.append(cands)
+  val base = if (ctx.loopBase != 0u64) ctx.loopBase - 1u64 else this.widths.len
+  var met = Buf<MfLFact>()
+  var dedup = Buf<MfCand>()
+  for (j in 0u64 until ordered.len) {
+    if (!mfLFactListHas(met, ordered[j].f)) {
+      met.push(ordered[j].f.share())
+      if (this.failedInv.find(this.candKey(l, base, ordered[j])) == 0u64) { dedup.push(ordered[j].share()) }
+    }
   }
   var initKeys = Buf<U64>()
   var initVals = Buf<MfLin>()
@@ -812,10 +953,16 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
     }
   }
   val sigmaE = MfLinSubst(initKeys, initVals)
+  // the facts that still stand, and what each is called
   var activeCands = Buf<MfLFact>()
+  var names = Buf<Bytes>()
   for (j in 0u64 until dedup.len) {
-    if (this.implies(ctx, s, mfLFactSubst(sigmaE, dedup[j]), false)) {
-      activeCands.push(dedup[j].share())
+    val name = this.candKey(l, base, dedup[j])
+    if (this.implies(ctx, s, mfLFactSubst(sigmaE, dedup[j].f), false)) {
+      activeCands.push(dedup[j].f.share())
+      names.push(name)
+    } else {
+      this.failedInv.add(name)
     }
   }
   // Houdini fixpoint (up to 4 rounds) using undo marks (zero full-env CoW copies!).
@@ -834,7 +981,8 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
     val dry = outerDry || round > 0u64
     var rCtx = ctx.share()
     rCtx.dry = dry
-    val bw = if (dry == outerDry) this.walk(ctx, bs, bodyId, sH) else this.walk(rCtx, bs, bodyId, sH)
+    rCtx.loopBase = base + 1u64
+    val bw = this.walk(rCtx, bs, bodyId, sH)
     val backs = this.takeExits(l)
     var failed = Buf<MfLFact>()
     for (ci in 0u64 until activeCands.len) {
@@ -851,7 +999,7 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
         }
         val sigmaB = MfLinSubst(bKeys, bVals)
         val beS = MfLinS(backs[bi].paths.share(), backs[bi].joined)
-        if (!this.implies(rCtx, beS, mfLFactSubst(sigmaB, f), false)) {
+        if (!this.implies(ctx, beS, mfLFactSubst(sigmaB, f), false)) {
           failed.push(f.share())
           break
         }
@@ -874,7 +1022,8 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
       for (j in 0u64 until headLocals.len) {
         this.curSet(headLocals[j], MfLinOpt(true, mfLinAtom(headAtoms[j])))
       }
-      val bw2 = this.walk(ctx, bs, bodyId, sH2)
+      rCtx.dry = outerDry
+      val bw2 = this.walk(rCtx, bs, bodyId, sH2)
       this.eraseExits(l)
       this.curEnd(curMark)
       this.commit(envMark)
@@ -885,15 +1034,15 @@ partial fun MfLinEnv.loopStep(&mut this, ctx: &MfLinCtx, bs: &mut Buf<Buf<FI>>, 
     round = round + 1u64
     this.curRollback(curMark)
     this.rollback(envMark)
-    if (round >= 4u64) {
-      activeCands = Buf<MfLFact>()
-    } else {
-      var nextC = Buf<MfLFact>()
-      for (ci in 0u64 until activeCands.len) {
-        if (!mfLFactListHas(failed, activeCands[ci])) { nextC.push(activeCands[ci].share()) }
-      }
-      activeCands = nextC
+    // at the last round every candidate is given up
+    var nextC = Buf<MfLFact>()
+    var nextN = Buf<Bytes>()
+    for (ci in 0u64 until activeCands.len) {
+      if (round >= 4u64 || mfLFactListHas(failed, activeCands[ci])) { this.failedInv.add(names[ci]) }
+      else { nextC.push(activeCands[ci].share()); nextN.push(names[ci].share()) }
     }
+    activeCands = nextC
+    names = nextN
     if (round > 4u64) { break }
   }
   this.curEnd(curMark)
@@ -1009,7 +1158,8 @@ partial fun mfMeasurePass(probes: &Buf<MfProbeEntry>, bs: &mut Buf<Buf<FI>>, ce:
   mfBody(bs, out)
 }
 
-partial fun mfLinearRunFunc(bs: &mut Buf<Buf<FI>>, f: &FFunc, checkElisions: Bool): MfLinearResult {
+// One run of the engine over `f`. `branches`: see MfLinCtx.
+partial fun mfLinearRunOnce(bs: &mut Buf<Buf<FI>>, f: &FFunc, checkElisions: Bool, branches: U8): MfLinearRun {
   val n = mfNext(f)
   var widths = Buf<U64>.zeros(n)
   var muts = Buf<U8>.zeros(n)
@@ -1021,7 +1171,7 @@ partial fun mfLinearRunFunc(bs: &mut Buf<Buf<FI>>, f: &FFunc, checkElisions: Boo
     muts[l.id] = if (l.mutable) 1u8 else 0u8
     names[l.id] = l.name.share()
   }
-  val ctx = MfLinCtx(widths, muts, names, checkElisions, 2000u64, 8u64, 96u64, 1024u64, false, false, false, Bytes())
+  val ctx = MfLinCtx(widths, muts, names, checkElisions, 2000u64, 8u64, 96u64, 1024u64, false, false, false, Bytes(), branches, 0u64)
   var env = mfLinEnv(n)
   var s = mfLinEmptyS()
   for (j in 0u64 until f.params.len) {
@@ -1059,5 +1209,9 @@ partial fun mfLinearRunFunc(bs: &mut Buf<Buf<FI>>, f: &FFunc, checkElisions: Boo
   }
   var outF = f.share()
   outF.body = body
-  MfLinearResult(outF, env.queries, removed, kept, env.errors.share(), Buf<Bytes>())
+  MfLinearRun(MfLinearResult(outF, env.queries, removed, kept, env.errors.share(), Buf<Bytes>()), env.decided)
 }
+data MfLinearRun(val r: MfLinearResult, val decided: U64)
+
+partial fun mfLinearRunFunc(bs: &mut Buf<Buf<FI>>, f: &FFunc, checkElisions: Bool): MfLinearResult =
+  mfLinearRunOnce(bs, f, checkElisions, 0u8).r.share()

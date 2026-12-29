@@ -1,0 +1,245 @@
+package cleverc
+
+// ByteLoop: loops that look for a byte or compare two byte ranges, and return at the first hit,
+// read 16 bytes at a time while the preheader shows the limit is within the buffer.
+
+data MfBytes(val s: MfLoops,val lens: Buf<FOp>,val handles: Bytes)
+// Code and conditions that show the limit is within one buffer.
+data MfWithin(val ok: Bool,val code: Buf<FI>,val conds: Buf<U64>)
+partial fun MfBytes.scan(&mut this,bs: &Buf<Buf<FI>>,id: U64) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Alloca) { this.lens[i.d] = lword(i.size.toU128()) }
+    else if (i is FI.Load) {
+      if (i.w == 64 && i.addr.base.w == 0 && i.addr.index.w == 255 && i.addr.offset == 8) {
+        var q = this.s.loadBounds.len
+        while (q > 0) {
+          q -= 1
+          if (this.s.loadBounds[q].id == i.d) {
+            if (this.s.loadBounds[q].hi == mfMaxCap().v) { mfBit(this.handles,i.addr.base.v.truncU64()) }
+            break
+          }
+        }
+      }
+    } else if (mfIsCompound(i)) {
+      val ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { this.scan(bs,ids[k]) }
+    }
+  }
+}
+partial fun MfBytes.below(&mut this,limit: FOp,len: FOp,code: Buf<FI>): MfWithin {
+  if (limit.w != 0 && len.w != 0) { return MfWithin(limit.v <= len.v,code,Buf<U64>()) }
+  if (leq(limit,len)) { return MfWithin(true,code,Buf<U64>()) }
+  val ok = this.s.bit(b"bl_in")
+  var xs = code
+  xs.push(FI.Bin(ok,16,64,limit,len))
+  MfWithin(true,xs,mfOne(ok))
+}
+partial fun MfBytes.within(&mut this,limit: FOp,a: FAddr): MfWithin {
+  val none = MfWithin(false,Buf<FI>(),Buf<U64>())
+  if (a.base.w != 0) { return none }
+  val b = a.base.v.truncU64()
+  if (a.offset == 32 && mfFlag(this.handles,b)) {
+    // read again: the block may have shrunk since
+    val len = this.s.word(b"bl_len")
+    this.s.loadBounds.push(FBound(len,mfMaxCap().v))
+    return this.below(limit,lloc(len),mfInst(FI.Load(len,64,mfAddr(a.base,8))))
+  }
+  if (a.offset == 0 && b < this.lens.len && this.lens[b].w != 255) { return this.below(limit,this.lens[b],Buf<FI>()) }
+  none
+}
+partial fun mfInvariant(o: FOp,ws: &Buf<U64>): Bool = o.w != 0 || !mfIsIn(o,ws)
+partial fun mfByteAddr(a: FAddr,iv: U64): Bool = lis(a.index,iv) && a.scale == 1 && (a.offset == 0 || a.offset == 32)
+fun mfVec16(): FTy = FTy(8,16)
+partial fun mfVecBin(d: U64,op: Bytes,a: U64,b: U64): FI =
+  FI.Prim(mfOne(d),ll3(b"Clever.Prim.vec (Clever.VecPrim.bin (Clever.VBin.",op,b") (Clever.Flow.W.w8) 16)"),mfArgs(lloc(a),lloc(b)))
+partial fun mfVecRed(d: U64,op: Bytes,a: U64): FI =
+  FI.Prim(mfOne(d),ll3(b"Clever.Prim.vec (Clever.VecPrim.reduce (Clever.VRed.",op,b") (Clever.Flow.W.w8) 16)"),mfArg(lloc(a)))
+
+// What the find and the compare loop have in common.
+data MfByteScan(val iv: U64,val limit: FOp,val op: U8,val hit: FOp,val x: U64,val y: FOp,val a: FAddr,val b: FAddr,val two: Bool)
+partial fun mfByteScan(bs: &Buf<Buf<FI>>,exit: &Bytes,back: &Bytes,zs: &Buf<FI>): MfByteScan? {
+  if (zs.len != 7 && zs.len != 8) { return null }
+  val two = zs.len == 8
+  val head = mfCounted(zs,exit,back)
+  if (head.op == 255) { return null }
+  val iv = head.id
+  val l = zs[2].share()
+  if (!(l is FI.Load)) { return null }
+  if (l.w != 8 || !mfByteAddr(l.addr,iv)) { return null }
+  val n = if (two) 4u64 else 3u64
+  val c = zs[n].share()
+  val t = zs[n+1].share()
+  if (!(c is FI.Bin) || !(t is FI.Ite)) { return null }
+  if (c.w != 8 || (c.op != 13 && c.op != 14)) { return null }
+  if (!lis(t.cond,c.d) || bs[t.no].len != 0 || bs[t.yes].len != 1) { return null }
+  val r = bs[t.yes][0].share()
+  if (!(r is FI.Ret)) { return null }
+  if (r.args.len != 1) { return null }
+  var ws = Buf<U64>()
+  mfWritesI(zs[0],ws)
+  ws.push(l.d)
+  ws.push(c.d)
+  ws.push(iv)
+  var y = mfAbsent()
+  var b = l.addr
+  if (two) {
+    val m = zs[3].share()
+    if (!(m is FI.Load)) { return null }
+    if (m.w != 8 || !mfByteAddr(m.addr,iv)) { return null }
+    ws.push(m.d)
+    y = lloc(m.d)
+    b = m.addr
+    if (!(lis(c.a,l.d) && leq(c.b,y)) && !(leq(c.a,y) && lis(c.b,l.d))) { return null }
+    if (!mfInvariant(b.base,ws)) { return null }
+  } else {
+    if (lis(c.a,l.d)) { y = c.b } else if (lis(c.b,l.d)) { y = c.a } else { return null }
+    if (!mfInvariant(y,ws)) { return null }
+  }
+  if (!mfInvariant(head.b,ws) || !mfInvariant(l.addr.base,ws)) { return null }
+  if (!lis(r.args[0],iv) && !mfInvariant(r.args[0],ws)) { return null }
+  Some(MfByteScan(iv,head.b,c.op,r.args[0],l.d,y,l.addr,b,two))
+}
+// The 16-byte loop behind its conditions; the original loop follows as the tail.
+partial fun MfBytes.wrap(&mut this,bs: &mut Buf<Buf<FI>>,s: &MfByteScan,ins: &Buf<MfWithin>,ok: U64,rem: U64,has: U64,last: U64,
+    code: Buf<FI>,out: &mut Buf<FI>) {
+  val none = mfBody(bs,Buf<FI>())
+  var vec = mfInst(FI.Bin(last,1,64,s.limit,lword(16)))
+  vec.append(code)
+  var xs = Buf<FI>()
+  xs.push(FI.Bin(rem,1,64,s.limit,lloc(s.iv)))
+  xs.push(FI.Bin(has,18,64,lloc(rem),lword(16)))
+  xs.push(FI.Ite(lloc(has),mfBody(bs,vec),none))
+  var pre = Buf<FI>()
+  var conds = Buf<U64>()
+  for (k in 0u64 until ins.len) { pre.append(ins[k].code); conds.append(ins[k].conds) }
+  var k = conds.len
+  while (k > 0) { k -= 1; xs = mfInst(FI.Ite(lloc(conds[k]),mfBody(bs,xs),none)) }
+  pre.append(xs)
+  out.push(FI.Bin(ok,15,64,lloc(s.iv),s.limit))
+  out.push(FI.Ite(lloc(ok),mfBody(bs,pre),none))
+  this.s.changed = true
+}
+partial fun MfBytes.find(&mut this,bs: &mut Buf<Buf<FI>>,exit: &Bytes,back: &Bytes,s: &MfByteScan,out: &mut Buf<FI>): Bool {
+  val inB = this.within(s.limit,s.a)
+  if (!inB.ok) { return false }
+  val ok = this.s.bit(b"bl_rem_ok")
+  val rem = this.s.word(b"bl_rem")
+  val has = this.s.bit(b"bl_has16")
+  val last = this.s.word(b"bl_vlim")
+  val needle = this.s.fresh(mfVec16(),b"bl_needle",false)
+  val done = this.s.bit(b"bl_done")
+  val chunk = this.s.fresh(mfVec16(),b"bl_chunk",false)
+  val eq = this.s.fresh(mfVec16(),b"bl_eq",false)
+  val hit = this.s.bit(b"bl_hit")
+  val vecExit = this.s.freshLabel(exit,b"_find_vec")
+  val vecBack = this.s.freshLabel(back,b"_find_vec")
+  var loop = Buf<FI>()
+  loop.push(FI.Bin(done,17,64,lloc(s.iv),lloc(last)))
+  loop.push(FI.BrIf(lloc(done),vecExit.share()))
+  loop.push(FI.Vload(chunk,8,16,FAddr(s.a.base,lloc(s.iv),1,s.a.offset)))
+  loop.push(mfVecBin(eq,b"eq",chunk,needle))
+  var m = eq
+  if (s.op == 14) {
+    m = this.s.fresh(mfVec16(),b"bl_neq",false)
+    loop.push(FI.Prim(mfOne(m),b"Clever.Prim.vec (Clever.VecPrim.not (Clever.Flow.W.w8) 16)",mfArg(lloc(eq))))
+  }
+  var found = Buf<FI>()
+  if (lis(s.hit,s.iv)) {
+    val mask = this.s.word(b"bl_mask")
+    val tz = this.s.word(b"bl_tz")
+    val at = this.s.word(b"bl_found")
+    found.push(mfVecRed(mask,b"mask",m))
+    found.push(FI.Prim(mfOne(tz),b"Clever.Prim.scalar (Clever.ScalarPrim.ctz (Clever.Flow.W.w64))",mfArg(lloc(mask))))
+    found.push(FI.Bin(at,0,64,lloc(s.iv),lloc(tz)))
+    found.push(FI.Ret(mfArg(lloc(at))))
+  } else { found.push(FI.Ret(mfArg(s.hit))) }
+  loop.push(mfVecRed(hit,b"any",m))
+  val yes = mfBody(bs,found)
+  loop.push(FI.Ite(lloc(hit),yes,mfBody(bs,Buf<FI>())))
+  loop.push(mfStep(s.iv,16))
+  loop.push(FI.Br(vecBack.share()))
+  var code = mfInst(FI.Prim(mfOne(needle),b"Clever.Prim.vec (Clever.VecPrim.splat (Clever.Flow.W.w8) 16)",mfArg(s.y)))
+  code.push(mfLoopOf(bs,vecExit,vecBack,loop))
+  var ins = Buf<MfWithin>()
+  ins.push(inB)
+  this.wrap(bs,s,ins,ok,rem,has,last,code,out)
+  true
+}
+partial fun MfBytes.same(&mut this,bs: &mut Buf<Buf<FI>>,exit: &Bytes,back: &Bytes,s: &MfByteScan,out: &mut Buf<FI>): Bool {
+  val inA = this.within(s.limit,s.a)
+  if (!inA.ok) { return false }
+  val inB = this.within(s.limit,s.b)
+  if (!inB.ok) { return false }
+  val ok = this.s.bit(b"be_rem_ok")
+  val rem = this.s.word(b"be_rem")
+  val has = this.s.bit(b"be_has16")
+  val last = this.s.word(b"be_vlim")
+  val done = this.s.bit(b"be_done")
+  val va = this.s.fresh(mfVec16(),b"be_va",false)
+  val vb = this.s.fresh(mfVec16(),b"be_vb",false)
+  val cmp = this.s.fresh(mfVec16(),b"be_cmp",false)
+  val hit = this.s.bit(b"be_hit")
+  val vecExit = this.s.freshLabel(exit,b"_eq_vec")
+  val vecBack = this.s.freshLabel(back,b"_eq_vec")
+  var loop = Buf<FI>()
+  loop.push(FI.Bin(done,17,64,lloc(s.iv),lloc(last)))
+  loop.push(FI.BrIf(lloc(done),vecExit.share()))
+  loop.push(FI.Vload(va,8,16,FAddr(s.a.base,lloc(s.iv),1,s.a.offset)))
+  loop.push(FI.Vload(vb,8,16,FAddr(s.b.base,lloc(s.iv),1,s.b.offset)))
+  loop.push(mfVecBin(cmp,if (s.op == 14) b"xor" else b"eq",va,vb))
+  loop.push(mfVecRed(hit,b"any",cmp))
+  // an index is found by the scalar loop
+  val yes = mfBody(bs,mfInst(if (lis(s.hit,s.iv)) FI.Br(vecExit.share()) else FI.Ret(mfArg(s.hit))))
+  loop.push(FI.Ite(lloc(hit),yes,mfBody(bs,Buf<FI>())))
+  loop.push(mfStep(s.iv,16))
+  loop.push(FI.Br(vecBack.share()))
+  val code = mfInst(mfLoopOf(bs,vecExit,vecBack,loop))
+  var ins = Buf<MfWithin>()
+  ins.push(inA)
+  ins.push(inB)
+  this.wrap(bs,s,ins,ok,rem,has,last,code,out)
+  true
+}
+partial fun MfBytes.go(&mut this,bs: &mut Buf<Buf<FI>>,id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (!mfIsCompound(i)) { out.push(i.share()); continue }
+    if (i is FI.Block && bs[i.body].len == 1) {
+      val l = bs[i.body][0].share()
+      if (l is FI.Loop) {
+        val zs = this.go(bs,l.body)
+        val s = mfByteScan(bs,i.label,l.label,bs[zs])
+        if (s != null) {
+          val t: MfByteScan = s
+          if (t.two) { this.same(bs,i.label,l.label,t,out) } else { this.find(bs,i.label,l.label,t,out) }
+        }
+        out.push(FI.Block(i.label.share(),mfBody(bs,mfInst(FI.Loop(l.label.share(),zs)))))
+        continue
+      }
+    }
+    var ids = mfChildren(i)
+    for (k in 0u64 until ids.len) { ids[k] = this.go(bs,ids[k]) }
+    out.push(mfRebuild(i,ids))
+  }
+  mfBody(bs,out)
+}
+partial fun mfByteLoop(bs: &mut Buf<Buf<FI>>,f: &mut FFunc,secret: Bool): Bool {
+  if (secret || f.secretParams.len != 0 || lprefix(f.name,b"gpu$") || f.results.len == 0 || !mfHasLoop(bs,f.body)) {
+    return false
+  }
+  var b = MfBytes(mfLoops(bs,f),Buf<FOp>(),Bytes())
+  for (d in 0u64 until b.s.next) { b.lens.push(mfAbsent()) }
+  for (k in 0u64 until f.extents.len) {
+    val e = f.extents[k]
+    if (e.id < b.lens.len) {
+      if (e.length.w != 0) { b.lens[e.id] = lword(e.length.v*e.stride.toU128()) }
+      else if (e.stride == 1) { b.lens[e.id] = e.length }
+    }
+  }
+  b.scan(bs,f.body)
+  val body = b.go(bs,f.body)
+  b.s.done(f,body)
+}

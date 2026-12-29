@@ -1,0 +1,149 @@
+package cleverc
+
+
+// Branches the linear engine decided (Clever/Flow/Linear/Query.lean, "Decided branches"), and
+// the engine's place in the pipeline (`optimizeFunc`): the arm that runs takes the place of a
+// branch whose condition is known. The validator of the reference is not here: the guards it
+// is given (`guardDecided`) leave nothing in the code but the test of a condition known true.
+
+partial fun mfMarkedAs(l: &Bytes): U8 =
+  if (feq(l, b"decided$1")) 1u8 else if (feq(l, b"decided$0")) 0u8 else 2u8
+
+data MfDecided(val take: Bool, val next: U64, val locals: Buf<FLocal>)
+
+// Rewrite every block of a decided branch, inner ones first: with `take` to the arm that
+// runs, else to the branch as it was.
+partial fun MfDecided.go(&mut this, bs: &mut Buf<Buf<FI>>, id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Block) {
+      val b = this.go(bs, i.body)
+      val known = mfMarkedAs(i.label)
+      if (known == 2u8) { out.push(FI.Block(i.label.share(), b)) }
+      else if (this.take) {
+        val branch = bs[b][0].share()
+        this.arm(bs, known == 1u8, branch, out)
+      }
+      else { out.append(bs[b]) }
+    } else if (i is FI.Loop) {
+      out.push(FI.Loop(i.label.share(), this.go(bs, i.body)))
+    } else if (i is FI.Ite) {
+      val t = this.go(bs, i.yes)
+      out.push(FI.Ite(i.cond, t, this.go(bs, i.no)))
+    } else if (i is FI.Switch) {
+      var arms = Buf<FArm>.withCapacity(i.arms.len)
+      for (k in 0u64 until i.arms.len) { arms.push(FArm(i.arms[k].keys.share(), this.go(bs, i.arms[k].body))) }
+      out.push(FI.Switch(i.cond, i.w, arms, this.go(bs, i.fallback)))
+    } else { out.push(i) }
+  }
+  mfBody(bs, out)
+}
+partial fun MfDecided.arm(&mut this, bs: &Buf<Buf<FI>>, truth: Bool, i: FI, out: &mut Buf<FI>) {
+  if (truth) {
+    val c = if (i is FI.Ite) i.cond else if (i is FI.BrIf) i.cond else mfAbsent()
+    this.locals.push(FLocal(this.next, b"undecided", FTy(1, 0), false, 0))
+    out.push(FI.Bin(this.next, 13, 1, c, FOp(1, 0)))
+    this.next += 1
+  }
+  if (i is FI.Ite) { out.append(bs[if (truth) i.yes else i.no]) }
+  else if (i is FI.BrIf && truth) { out.push(FI.Br(i.label.share())) }
+}
+
+// Without what follows an instruction that leaves.
+partial fun mfCutDead(bs: &mut Buf<Buf<FI>>, id: U64): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    if (i is FI.Block) { out.push(FI.Block(i.label.share(), mfCutDead(bs, i.body))) }
+    else if (i is FI.Loop) { out.push(FI.Loop(i.label.share(), mfCutDead(bs, i.body))) }
+    else if (i is FI.Ite) {
+      val t = mfCutDead(bs, i.yes)
+      out.push(FI.Ite(i.cond, t, mfCutDead(bs, i.no)))
+    } else if (i is FI.Switch) {
+      var arms = Buf<FArm>.withCapacity(i.arms.len)
+      for (k in 0u64 until i.arms.len) { arms.push(FArm(i.arms[k].keys.share(), mfCutDead(bs, i.arms[k].body))) }
+      out.push(FI.Switch(i.cond, i.w, arms, mfCutDead(bs, i.fallback)))
+    } else {
+      out.push(i.share())
+      if (mfLeavesI(i)) { break }
+    }
+  }
+  mfBody(bs, out)
+}
+
+partial fun mfTakeDecided(bs: &mut Buf<Buf<FI>>, f: &FFunc): FFunc {
+  var d = MfDecided(true, mfNext(f), Buf<FLocal>())
+  var g = f.share()
+  val taken = d.go(bs, f.body)
+  g.body = mfCutDead(bs, taken)
+  g.locals.append(d.locals)
+  g
+}
+partial fun mfDropDecided(bs: &mut Buf<Buf<FI>>, f: &FFunc): FFunc {
+  var d = MfDecided(false, 0, Buf<FLocal>())
+  var g = f.share()
+  g.body = d.go(bs, f.body)
+  g
+}
+
+partial fun mfSitesIn(bs: &Buf<Buf<FI>>, id: U64, out: &mut Buf<U64>) {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Trap) { out.push(i.site) }
+    else if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { mfSitesIn(bs, inner[k], out) }
+    }
+  }
+}
+// Is there a check or a branch for the engine to look at?
+partial fun mfAsksLinear(bs: &Buf<Buf<FI>>, id: U64): Bool {
+  for (j in 0u64 until bs[id].len) {
+    val i = bs[id][j].share()
+    if (i is FI.Trap || i is FI.Ite || i is FI.BrIf) { return true }
+    if (mfIsCompound(i)) {
+      val inner = mfChildren(i)
+      for (k in 0u64 until inner.len) { if (mfAsksLinear(bs, inner[k])) { return true } }
+    }
+  }
+  false
+}
+
+// The engine and the cleaning after it. False: it rejected a certificate of its own.
+partial fun mfLinearPiece(p: &mut MfPiece): Bool {
+  val before = p.func.share()
+  var run = mfLinearRunOnce(p.bodies, before, false, 2)
+  if (run.r.errors.len != 0) { return false }
+  if (run.decided == 0) { p.func = run.r.func.share(); mfFinishPiece(p); return true }
+  val again = run.r.kept.len != 0
+  if (again) {
+    // the arms left out may have helped a proof: the first walk counts only if it keeps no
+    // check that the walk through every arm removes
+    val full = mfLinearRunOnce(p.bodies, before, false, 1)
+    if (full.r.errors.len != 0) { return false }
+    var sites = Buf<U64>()
+    for (j in 0u64 until full.r.kept.len) { sites.push(full.r.kept[j].site) }
+    var fewer = true
+    for (j in 0u64 until run.r.kept.len) { if (!mfHas(sites, run.r.kept[j].site)) { fewer = false } }
+    if (!fewer) { run = full.share() }
+    val open = mfDropDecided(p.bodies, full.r.func)
+    p.func = open
+    mfFinishPiece(p)
+  }
+  val every = p.func.share()
+  val taken = mfTakeDecided(p.bodies, run.r.func)
+  p.func = taken
+  mfFinishPiece(p)
+  if (again) {
+    // the folder may need what a branch says to remove a check the engine kept
+    var left = Buf<U64>()
+    mfSitesIn(p.bodies, every.body, left)
+    var got = Buf<U64>()
+    mfSitesIn(p.bodies, p.func.body, got)
+    for (j in 0u64 until got.len) { if (!mfHas(left, got[j])) { p.func = every.share(); break } }
+  }
+  true
+}

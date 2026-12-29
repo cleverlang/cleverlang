@@ -1,0 +1,127 @@
+package cleverc
+
+// Elab.lean: valueReqClasses, valueReqField?, valueReqWrite?, zerosMsg. The invariant of a value
+// class with `requires` is checked by its constructor only, so nothing may change a value in place.
+fun zerosMsg(bt: &Bytes): Bytes =
+  coreEnclose(coreEnclose(b"`",bt,b".zeros(n)`: an element holds a value class with a `requires` invariant, which a zero value does not go through; use `"),bt,b".withCapacity(n)` and `push`, or `resize(n, fill)`")
+fun zerosEnumMsg(bt: &Bytes,en: &Bytes): Bytes =
+  coreEnclose(coreEnclose(coreEnclose(b"`",bt,b".zeros(n)`: enum `"),en,b"` has no variant with discriminant 0, so a zero element is not a value of it; use `"),bt,b".withCapacity(n)` and `push`, or `resize(n, fill)`")
+// The first enum in a value of this type made of zero bytes whose tag 0 is no variant.
+partial fun TypePool.noZeroEnum(&mut this,env: &Buf<DataDef>,id: U64): U64? {
+  var seen = Buf<U64>()
+  this.noZeroGo(env,id,seen)
+}
+partial fun TypePool.noZeroGo(&mut this,env: &Buf<DataDef>,id: U64,seen: &mut Buf<U64>): U64? {
+  for (i in 0u64 until seen.len) { if (seen[i] == id) { return null } }
+  seen.push(id)
+  val t = this.ts[id].share()
+  if (t is Ty.Array) { return if (t.len == 0u64) null else this.noZeroGo(env,t.elem,seen) }
+  if (t is Ty.Tuple) {
+    for (i in 0u64 until t.elems.len) {
+      val r = this.noZeroGo(env,t.elems[i],seen)
+      if (r != null) { return Some(r) }
+    }
+  }
+  if (t is Ty.Record) {
+    val i = this.record(env,t.name)
+    if (i != null) { return this.noZeroFields(env,env[i].fields,seen) }
+  }
+  if (t is Ty.Adt) {
+    val d = this.genericRecord(env,id)
+    if (d != null) { return this.noZeroFields(env,d.fields,seen) }
+    val e = this.enumDef(env,id)
+    if (e != null) {
+      for (i in 0u64 until e.variants.len) {
+        if (e.variants[i].discr == 0u64) { return this.noZeroFields(env,e.variants[i].fields,seen) }
+      }
+      return Some(id)
+    }
+  }
+  null
+}
+partial fun TypePool.noZeroFields(&mut this,env: &Buf<DataDef>,fs: &Buf<FieldDef>,seen: &mut Buf<U64>): U64? {
+  for (i in 0u64 until fs.len) {
+    val r = this.noZeroGo(env,fs[i].ty,seen)
+    if (r != null) { return Some(r) }
+  }
+  null
+}
+// The error for a write inside a value of a class of cls through place id, or null.
+partial fun CoreArena.valueReqField(&this,cls: &NameIndex,p: Pos,id: U64): Bytes? {
+  val pl = this.places[id].share()
+  when (pl) {
+    is Place.Field -> {
+      if (!cls.has(pl.record)) { return this.valueReqField(cls,p,pl.base) }
+      Some(p.errorAt(coreEnclose(coreEnclose(coreEnclose(coreEnclose(b"cannot change field `",pl.name,b"` of value class `"),pl.record,b"` in place: it has a `requires` invariant, which only its constructor checks; construct a new `"),pl.record,b"` or use `.copy("),pl.name,b" = ...)`")))
+    }
+    is Place.Index -> this.valueReqField(cls,p,pl.base)
+    is Place.Sub -> this.valueReqField(cls,p,pl.base)
+    is Place.Records -> this.valueReqField(cls,p,pl.base)
+    is Place.VariantField -> this.valueReqField(cls,p,pl.base)
+    else -> null
+  }
+}
+partial fun CoreArena.valueReqWrite(&this,cls: &NameIndex,pos: Pos,e: U64): Bytes? {
+  var ids = Buf<U64>()
+  this.foldExpr(ids,e)
+  for (i in 0u64 until ids.len) {
+    val x = this.exprs[ids[i]].share()
+    when (x) {
+      is Expr.Call -> {
+        val p = if (x.pos.line == 0u64) pos else x.pos
+        for (j in 0u64 until x.args.len) {
+          val a = x.args[j]
+          if (a is CallArg.RefMut) {
+            val m = this.valueReqField(cls,p,a.p)
+            if (m != null) { return Some(m.share()) }
+          }
+        }
+      }
+      is Expr.SliceOp -> {
+        val p = if (x.pos.line == 0u64) pos else x.pos
+        val ps = if (x.op.isAtomic()) x.places.share() else x.op.written(x.places)
+        for (j in 0u64 until ps.len) {
+          val m = this.valueReqField(cls,p,ps[j])
+          if (m != null) { return Some(m.share()) }
+        }
+      }
+      is Expr.Block -> {
+        for (k in 0u64 until x.stmts.len) {
+          val s = this.stmts[x.stmts[k]].share()
+          if (s is Stmt.ForChunks) {
+            val p = if (s.pos.line == 0u64) pos else s.pos
+            for (j in 0u64 until s.srcs.len) {
+              if (s.srcs[j].mode == BorrowMode.RefMut) {
+                val m = this.valueReqField(cls,p,s.srcs[j].src)
+                if (m != null) { return Some(m.share()) }
+              }
+            }
+          }
+        }
+      }
+      else -> {}
+    }
+  }
+  null
+}
+partial fun ElabContext.valueWrites(&this,laws: &Buf<Law>,errs: &mut Buf<Bytes>) {
+  var cls = nameIndex()
+  for (i in 0u64 until this.s.decls.len) { if (this.s.valueReq(i)) { cls.addNew(this.s.decls[i].name) } }
+  if (cls.names.len == 0u64) { return }
+  for (i in 0u64 until this.s.t.funcs.len) {
+    val f = this.s.t.funcs[i].share()
+    val b = f.body
+    if (b != null) {
+      val m = this.a.valueReqWrite(cls,f.pos,b)
+      if (m != null) { coreAddNew(errs,m) }
+    }
+    for (j in 0u64 until f.preconditions.len) {
+      val m = this.a.valueReqWrite(cls,f.pos,f.preconditions[j].clause)
+      if (m != null) { coreAddNew(errs,m) }
+    }
+  }
+  for (i in 0u64 until laws.len) {
+    val m = this.a.valueReqWrite(cls,laws[i].pos,laws[i].claim)
+    if (m != null) { coreAddNew(errs,m) }
+  }
+}
