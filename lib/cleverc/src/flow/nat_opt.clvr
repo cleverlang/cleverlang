@@ -7,20 +7,31 @@ package cleverc
 // (read-only, no-alias and extent parameters) come from lowering and travel as NatIR
 // attributes. -O3 runs the whole Flow pipeline (mfCachedOptimize) instead.
 // Functions are independent here: a cached result depends on its own body and sites only.
-partial fun natFlowKey(m: &FModule,f: &FFunc,sites: &Buf<U64>): U64 {
-  var g = f.share()
-  g.name = Bytes()
-  g.exportName = FOptStr(false,Bytes())
+partial fun natFlowKey(m: &FModule,f: &FFunc): U64 {
   var b = b"nat-flow-v1"
   putBlob(b,m.triple)
   putLimits(b,m.limits)
-  putFunc(b,m,g)
-  putIds(b,g.secretParams)
-  for (k in 0u64 until sites.len) {
-    putNat(b,sites[k])
-    if (sites[k] < m.sites.len) { putSite(b,m.sites[sites[k]]) }
-  }
+  putFuncAs(b,m,f,Bytes(),FOptStr(false,Bytes()))
+  putIds(b,f.secretParams)
+  natKeySites(b,m,f.body)
   mfBytesHash(b)
+}
+partial fun natKeySites(b: &mut Buf<U8>,m: &FModule,id: U64) {
+  for (k in 0u64 until m.bodies[id].len) { natKeySite(b,m,m.bodies[id][k]) }
+}
+// the sites of the traps, in the order of MfSummary.scan
+partial fun natKeySite(b: &mut Buf<U8>,m: &FModule,i: &FI) {
+  when (i) {
+    is FI.Trap -> { putNat(b,i.site); if (i.site < m.sites.len) { putSite(b,m.sites[i.site]) } }
+    is FI.Block -> natKeySites(b,m,i.body)
+    is FI.Loop -> natKeySites(b,m,i.body)
+    is FI.Ite -> { natKeySites(b,m,i.yes); natKeySites(b,m,i.no) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { natKeySites(b,m,i.arms[k].body) }
+      natKeySites(b,m,i.fallback)
+    }
+    else -> {}
+  }
 }
 partial fun natLinearWorker(input: &Bytes): Bytes {
   var r = mfReader(lcopy(input))
@@ -70,7 +81,7 @@ suspend fun natFlowOptimize(fs: &mut Fs,m: &mut FModule,dir: &String,jobs: U64,c
     if ((s.flags & 1) != 0) {
       traps[j] = 1
       if (dir != "") {
-        keys[j] = natFlowKey(m,f,s.sites)
+        keys[j] = natFlowKey(m,f)
         paths[j] = "$dir/n-${keys[j]}.bin"
       }
     }
