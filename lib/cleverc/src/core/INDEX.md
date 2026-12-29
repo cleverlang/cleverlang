@@ -388,7 +388,7 @@ The linked files contain the exact signatures, constructors and field order. The
 
 ### [elab_method.clvr](elab_method.clvr)
 
-`St.hasExtension`, `ElabContext.elabExtMethod`, `ElabContext.elabMethod`, `ElabContext.elabUserMethod`, `ElabContext.copyAllowed`, `TypePool.adtBuiltin`, `functionHint`, `ElabContext.elabBuiltinMethod`, `ElabContext.tryThisMethod`, `ElabContext.elabThisMethod`
+`St.hasExtension`, `ElabContext.elabExtMethod`, `ElabContext.elabMethod`, `ElabContext.storesMember`, `ElabContext.elabUserMethod`, `ElabContext.copyAllowed`, `TypePool.adtBuiltin`, `functionHint`, `ElabContext.elabBuiltinMethod`, `ElabContext.tryThisMethod`, `ElabContext.elabThisMethod`
 
 ### [elab_operator.clvr](elab_operator.clvr)
 
@@ -478,7 +478,7 @@ The linked files contain the exact signatures, constructors and field order. The
 
 `DeclKind`, `SyntaxParam`, `SyntaxField`, `SyntaxVariant`, `SyntaxDecl`, `DeclIndex`, `Platform`, `ScriptInfo`, `TraitInfo`, `ImplInfo`, `TaskCapture`, `Loan`, `Spawn`, `CaptureMode`, `PosAlias`, `LocalKind`, `Local`, `Ctxt`, `TyUse`, `LoopKind`, `Narrow`, `ModeTy`, `Capture`, `FnBind`, `NamedFnBind`, `TplCtx`, `NamedLocal`, `NamePos`, `NamedNarrow`, `NamedConst`, `FState`, `FunSig`, `NamedSig`, `CallEdges`, `FnType`, `St`, `TargetSide`, `TargetTest`
 
-`emptyFState`, `declIndex`, `suffixIndex`, `initSt`, `St.findDecl`, `LocalKind.tag`, `Local.mode`, `Pos.render`, `Pos.errorAt`, `aliasLookup`, `St.hiddenErr`, `St.unknownVar`, `St.capModelOf`, `St.capWorld`, `corePrepend`, `FState.freshFrom`, `FState.freshName`, `FState.freshTemp`, `FState.pushScope`, `FState.popScope`, `St.recordIx`, `FState.lookupScoped`, `FState.lookupLocal`, `St.lookupLocalAt`, `FState.setRange`, `St.rangeE`, `St.setRangeOf`, `St.needCheck`, `SyntaxArena.mentionsSecret`, `St.holdsCapIn`, `St.holdsCapGo`, `St.holdsCap`, `St.isCapBinding`, `St.modelView`, `checkPrivate`, `St.noCapFields`, `St.bindLocal`, `SyntaxArena.addExpr`, `SyntaxArena.addStmt`, `syntaxArena`, `postTemp`, `St.postState`, `St.targetQuery`, `St.targetSide`, `St.targetTest`, `St.staticTarget`
+`emptyFState`, `declIndex`, `suffixIndex`, `memberNames`, `initSt`, `St.findDecl`, `LocalKind.tag`, `Local.mode`, `Pos.render`, `Pos.errorAt`, `aliasLookup`, `St.hiddenErr`, `St.unknownVar`, `St.capModelOf`, `St.capWorld`, `corePrepend`, `FState.freshFrom`, `FState.freshName`, `FState.freshTemp`, `FState.pushScope`, `FState.popScope`, `St.recordIx`, `FState.lookupScoped`, `FState.lookupLocal`, `St.lookupLocalAt`, `FState.setRange`, `St.rangeE`, `St.setRangeOf`, `St.needCheck`, `SyntaxArena.mentionsSecret`, `St.holdsCapIn`, `St.holdsCapGo`, `St.holdsCap`, `St.isCapBinding`, `St.modelView`, `checkPrivate`, `St.noCapFields`, `St.bindLocal`, `SyntaxArena.addExpr`, `SyntaxArena.addStmt`, `syntaxArena`, `postTemp`, `St.postState`, `St.targetQuery`, `St.targetSide`, `St.targetTest`, `St.staticTarget`
 
 ### [elab_stmt.clvr](elab_stmt.clvr)
 
