@@ -42,20 +42,23 @@ partial fun natTarget(platform: &String): U64 =
   else if (platform == "linux-x86_64") NAT_LINUX_X86_64.toU64() else NAT_LINUX_ARM64.toU64()
 
 // The runtime for one target and level: its source and, once it is there, its object.
-data NatRuntime(val source: Bytes,val module: M,val view: NcView,val blob: Bytes)
+// sec: how the executables that are linked against it are hardened (nat_secure.clvr). Those with
+// --sandbox have a runtime of their own, so no other image has code or an import for it.
+data NatRuntime(val source: Bytes,val module: M,val view: NcView,val blob: Bytes,val sec: NatSec)
 // The runtime object is compiled once for each target, level and runtime source, and later
 // read from dir. A missing, damaged or unwritable cache only costs time. The object is found by
 // its source, which names this compiler: another one may generate other code.
-partial fun natRuntimeOpen(fs: &mut Fs,platform: &String,level: U64,dir: &String): NatRuntime {
+partial fun natRuntimeOpen(fs: &mut Fs,platform: &String,level: U64,dir: &String,sec: &NatSec): NatRuntime {
   val target = natTarget(platform)
   var rt = natRuntimeSource()
   rt.append(natFsHeader(target))
   rt.append(natFsSource())
+  if (sec.sandbox) { rt.append(natSandboxSource()) }
   rt.append("// ${natBuildId()}\n".utf8)
   val m = natNewModule(target,level)
   var view = NcView(Buf<U64>(),Buf<U64>(),Buf<U64>())
   val blob = memoOpen(fs,dir.utf8,rt,m.regs,view)
-  NatRuntime(rt,m,view,blob)
+  NatRuntime(rt,m,view,blob,sec.share())
 }
 // with memoBuild, which needs no capability and so can run in a task beside the front end
 partial fun NatRuntime.store(&mut this,fs: &mut Fs,stamp: U64,dir: &String,blob: Bytes) {
@@ -77,7 +80,7 @@ suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FMod
     ncDeclareImports(m,blob,rt.view,imports)
     m.regs[R_IMPORTS] = imports.len
   } else if (!linkRuntime(m,rt.source,target,errs)) { return Err("nat: ${String(errs)}") }
-  natModuleJobs(fs,c,m,input,args,tidy,dir,jobs,stats)?
+  natModuleJobs(fs,c,m,input,args,tidy,dir,jobs,rt.sec,stats)?
   if (!synthStart(m,errs)) { return Err("nat: ${String(errs)}") }
   val t2 = c.now()
   t.build = t2-t1

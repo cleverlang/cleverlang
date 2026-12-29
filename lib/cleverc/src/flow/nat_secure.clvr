@@ -1,0 +1,212 @@
+package cleverc
+
+import self.core.*
+import nat.{FF_NOINLINE,FF_SECRET,FF_SCRUB,FF_DIT}
+
+// How `cleverc exe --backend=nat` hardens an executable.
+//
+// scrub (on unless --no-zeroize-secrets) and dit (--dit, arm64): a function that handles secrets
+// and is called by one that does not is a secret entry. It erases the stack it used when it
+// returns, and runs with PSTATE.DIT set (lib/nat/src/scrub.clvr). lib/nat never inlines it, so no
+// secret gets into the frame of public code. What main calls is an entry even if main has secrets
+// of its own: main returns when the program ends, which is too late to erase what they left.
+//
+// sandbox (--sandbox): the kernel enforces the capabilities that main can exercise, by the rules
+// of Clever/Backend/Sandbox.lean (rt/flow_sandbox.clvr installs it). They are known statically: each
+// is a class of host functions, and code that main does not reach does not count.
+data NatSec(val scrub: Bool = true,val dit: Bool = false,val sandbox: Bool = false,val caps: U64 = 0)
+fun natNoSec(): NatSec = NatSec(false)
+// for the keys of caches and tickets
+fun NatSec.key(&this): String = "scrub=${this.scrub} dit=${this.dit} sandbox=${this.sandbox}"
+
+// ---- secret entries ----
+fun natIsEntry(flags: U64): Bool = (flags & (FF_SCRUB | FF_DIT)) != 0
+// Mark the entries among the functions of a plan (nat_par.clvr): src, their numbers in m; succ,
+// whom they call; secret, their flags.
+partial fun natMarkEntries(m: &FModule,src: &Buf<U64>,succ: &Buf<Buf<U64>>,main: U64,sec: &NatSec,secret: &mut Buf<U64>) {
+  if (!sec.scrub && !sec.dit) { return }
+  var out = Bytes.zeros(succ.len)
+  out[main] = 1
+  for (q in 0u64 until succ.len) {
+    if (secret[q] != 0 && q != main) { continue }
+    for (k in 0u64 until succ[q].len) { out[succ[q][k]] = 1 }
+  }
+  val bits = FF_NOINLINE | (if (sec.scrub) FF_SCRUB else 0u64) | (if (sec.dit) FF_DIT else 0u64)
+  for (q in 0u64 until src.len) {
+    if (secret[q] == 0 || m.funcs[src[q]].musttail) { continue }
+    // a chunk of `par for` runs on the stacks of other threads, whoever starts it
+    if (out[q] != 0 || m.funcs[src[q]].exportName.present || lcontains(m.funcs[src[q]].name,b"$$par")) { secret[q] = secret[q] | bits }
+  }
+}
+// what the function with the body id calls, by name; hosts: the host functions
+partial fun natCallees(bs: &Buf<Buf<FI>>,id: U64,calls: &mut Buf<Bytes>,hosts: &mut Buf<Bytes>) {
+  for (k in 0u64 until bs[id].len) {
+    val i = bs[id][k].share()
+    when (i) {
+      is FI.Direct -> calls.push(i.name.share())
+      is FI.Par -> calls.push(i.name.share())
+      is FI.Extern -> hosts.push(i.name.share())
+      is FI.Block -> natCallees(bs,i.body,calls,hosts)
+      is FI.Loop -> natCallees(bs,i.body,calls,hosts)
+      is FI.Ite -> { natCallees(bs,i.yes,calls,hosts); natCallees(bs,i.no,calls,hosts) }
+      is FI.Switch -> {
+        for (a in 0u64 until i.arms.len) { natCallees(bs,i.arms[a].body,calls,hosts) }
+        natCallees(bs,i.fallback,calls,hosts)
+      }
+      else -> {}
+    }
+  }
+}
+partial fun natCalleesOf(m: &FModule,j: U64,calls: &mut Buf<Bytes>,hosts: &mut Buf<Bytes>) {
+  if (m.funcs[j].packed == 0) { natCallees(m.bodies,m.funcs[j].body,calls,hosts); return }
+  val own = natOwn(m,j)
+  if (own.funcs.len != 0) { natCallees(own.bodies,own.funcs[0].body,calls,hosts) }
+}
+// Before the Flow passes of -O3: they inline too, and must leave the entries alone.
+partial fun natKeepEntries(m: &mut FModule) {
+  val names = mfNames(m)
+  val secret = natSecrets(m)
+  var keep = Bytes.zeros(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) {
+    if (secret[j] != 0 && !feq(m.funcs[j].name,b"clever_main")) { continue }
+    var calls = Buf<Bytes>()
+    var hosts = Buf<Bytes>()
+    natCalleesOf(m,j,calls,hosts)
+    for (k in 0u64 until calls.len) {
+      val z = names.find(calls[k])
+      if (z != 0) { keep[z-1] = secret[z-1] }
+    }
+  }
+  for (j in 0u64 until m.funcs.len) { if (keep[j] != 0) { m.funcs[j].noinlineHint = true } }
+}
+
+// ---- capabilities ----
+// The first three are those of __rt_sandbox.
+const NC_FS: U64 = 1
+const NC_NET: U64 = 2
+const NC_UNIX: U64 = 4
+const NC_RNG: U64 = 8
+const NC_IN: U64 = 16
+const NC_CLOCK: U64 = 32
+const NC_JIT: U64 = 64
+const NC_ADDON: U64 = 128
+const NC_THREADS: U64 = 256
+partial fun natHostCap(n: &Bytes): U64 {
+  if (lprefix(n,b"clever_fs_")) { return NC_FS }
+  if (feq(n,b"clever_net_connect_unix") || feq(n,b"clever_net_listen_unix")) { return NC_FS | NC_NET | NC_UNIX }
+  if (lprefix(n,b"clever_net_")) { return NC_NET }
+  if (lprefix(n,b"clever_io_random")) { return NC_RNG }
+  if (lprefix(n,b"clever_io_read")) { return NC_IN }
+  if (lprefix(n,b"clever_io_clock") || lprefix(n,b"clever_io_wall")) { return NC_CLOCK }
+  if (lprefix(n,b"clever_jit_")) { return NC_JIT }
+  if (lprefix(n,b"clever_addon_")) { return NC_ADDON }
+  if (lprefix(n,b"clever_domain_")) { return NC_THREADS }
+  0
+}
+// the classes of the host functions that main reaches
+partial fun natCapsOf(m: &FModule): U64 {
+  val names = mfNames(m)
+  val entry = names.find(b"clever_main")
+  if (entry == 0) { return 0 }
+  var seen = Bytes.zeros(m.funcs.len)
+  var todo = Buf<U64>()
+  todo.push(entry-1)
+  seen[entry-1] = 1
+  var caps = 0u64
+  while (todo.len != 0) {
+    val j = todo.pop()!!
+    var calls = Buf<Bytes>()
+    var hosts = Buf<Bytes>()
+    natCalleesOf(m,j,calls,hosts)
+    for (k in 0u64 until hosts.len) { caps = caps | natHostCap(hosts[k]) }
+    for (k in 0u64 until calls.len) {
+      val z = names.find(calls[k])
+      if (z != 0) { if (seen[z-1] == 0) { seen[z-1] = 1; todo.push(z-1) } }
+    }
+  }
+  caps
+}
+// Does main get capability name, by itself or inside a record? Unused ones count.
+partial fun natReceives(core: &ElabOutput,name: &Bytes): Bool {
+  val p = core.program.share()
+  var ts = core.arena.types.share()
+  var world = false
+  for (j in 0u64 until p.worldCaps.len) { if (feq(p.worldCaps[j],name)) { world = true } }
+  if (!world) { return false }
+  var model = Bytes()
+  for (j in 0u64 until p.caps.len) { if (feq(p.caps[j].first,name)) { model = p.caps[j].second.share() } }
+  if (model.len == 0) { return false }
+  val id = p.findFunc(b"clever_main") ?: return false
+  var todo = Buf<U64>()
+  for (j in 0u64 until p.funcs[id].params.len) { todo.push(p.funcs[id].params[j].ty) }
+  var seen = flowIndex(16)
+  while (todo.len != 0) {
+    val t = ts.ts[todo.pop()!!].share()
+    var n = Bytes()
+    when (t) {
+      is Ty.Record -> { n = t.name.share() }
+      is Ty.Adt -> { n = t.name.share(); todo.append(t.args) }
+      is Ty.Tuple -> todo.append(t.elems)
+      is Ty.Array -> todo.push(t.elem)
+      is Ty.Slice -> todo.push(t.elem)
+      is Ty.Buf -> todo.push(t.elem)
+      else -> {}
+    }
+    if (n.len == 0 || seen.find(n) != 0) { continue }
+    if (feq(n,model) || feq(n,name)) { return true }
+    seen.add(n.share())
+    for (j in 0u64 until p.datas.len) {
+      if (!feq(p.datas[j].name,n)) { continue }
+      val d = p.datas[j].share()
+      for (k in 0u64 until d.fields.len) { todo.push(d.fields[k].ty) }
+      for (v in 0u64 until d.variants.len) {
+        for (k in 0u64 until d.variants[v].fields.len) { todo.push(d.variants[v].fields[k].ty) }
+      }
+    }
+  }
+  false
+}
+// the capabilities of a build with --sandbox, or why it cannot have one
+partial fun natSandboxCaps(core: &ElabOutput,m: &FModule): Result<U64,String> {
+  if (natReceives(core,b"Jit")) { return Err("--sandbox: main cannot receive Jit, even when unused (native code bypasses the sandbox)") }
+  val caps = natCapsOf(m)
+  if ((caps & NC_JIT) != 0) { return Err("--sandbox: capability Jit is forbidden (native code bypasses the sandbox)") }
+  if ((caps & NC_THREADS) != 0 || natReceives(core,b"Threads")) { return Err("--sandbox: capability Threads is forbidden (native domain threads)") }
+  if ((caps & NC_ADDON) != 0 || natReceives(core,b"NativeAddon")) { return Err("--sandbox: capability NativeAddon is forbidden (unrestricted native code)") }
+  Ok(caps)
+}
+
+// ---- --print-sandbox: the text of Sandbox.describe ----
+fun natDescribe(caps: U64): Bytes {
+  val fs = (caps & NC_FS) != 0
+  val net = (caps & NC_NET) != 0
+  val unix = (caps & NC_UNIX) != 0
+  var b = Bytes()
+  b.append(b"capabilities this build can exercise (host calls reachable from main): ")
+  if (fs) { b.append(b"Fs, ") }
+  if (net) { b.append(b"Net, ") }
+  if ((caps & NC_RNG) != 0) { b.append(b"Rng, ") }
+  if ((caps & NC_IN) != 0) { b.append(b"In, ") }
+  if ((caps & NC_CLOCK) != 0) { b.append(b"Clock, ") }
+  b.append(b"Out\nmacOS Seatbelt profile (ROOT = realpath($CLEVER_ROOT), default `.`):\n")
+  b.append(b"(version 1)\n(deny default)\n(allow sysctl-read (sysctl-name \"hw.optional.arm.FEAT_DIT\"))\n(deny dynamic-code-generation)\n")
+  if (unix) { b.append(b"(define clv-root \"ROOT\")(allow file-read* file-write* (subpath clv-root))\n") }
+  else if (fs) { b.append(b"(allow file-read* file-write* (subpath \"ROOT\"))\n") }
+  if (net) {
+    b.append(b"(allow network*)\n(allow system-socket)\n(deny network* (remote unix-socket) (local unix-socket))\n")
+    b.append(b"(allow mach-lookup (global-name \"com.apple.dnssd.service\"))\n(allow file-read-metadata (literal \"/var\") (literal \"/etc\"))\n")
+    b.append(b"(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n(allow file-read* (literal \"/private/etc/hosts\") (literal \"/private/etc/services\") ")
+    b.append(b"(literal \"/private/etc/resolv.conf\") (literal \"/private/var/run/resolv.conf\"))\n")
+  }
+  if (unix) { b.append(b"(allow network* (remote unix-socket (subpath clv-root)) (local unix-socket (subpath clv-root)))\n") }
+  b.append(b"Linux: Landlock handles every file right of the running ABI")
+  b.append(if (fs) b", allows them (but EXECUTE) beneath $CLEVER_ROOT" else b", allows none")
+  if (net) {
+    b.append(b"; resolver files readable; TCP not restricted")
+    if (unix) { b.append(b"; Unix domain sockets: bound only beneath $CLEVER_ROOT, connect not restricted by the kernel") }
+  } else { b.append(b"; TCP bind/connect denied (ABI >= 4)") }
+  b.append(b"; no_new_privs; seccomp: execve, execveat, fork, vfork, clone without CLONE_THREAD -> EPERM, clone3 -> ENOSYS")
+  if (!net) { b.append(b", socket(non-AF_UNIX) -> EPERM") }
+  b.append(b", mmap/mprotect(PROT_EXEC), shmat(SHM_EXEC), pkey_mprotect, io_uring_setup -> EPERM\n")
+  b
+}
