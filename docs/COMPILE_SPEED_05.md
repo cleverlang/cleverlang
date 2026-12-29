@@ -94,6 +94,11 @@ The commit is where its numbers come from.
 | `clever build`, nothing changed | 46.9 ms | 6.0 ms | `6f686706` |
 | `clever wasm` of SHA-256, unchanged | 389 ms | 5.2 ms | `6f686706` |
 | wasm modules of `lib/nat`, 12 programs together | 2,679,950 B | 830,647 B | `a6bada32` |
+| `cleverc exe --dev` of `cleverc` | 6,277 ms | 4,099 ms | `perf/05-cleverc-dev-and-o-n2` |
+| `cleverc exe --dev` of `lib/nat` | 892 ms | 663 ms | `perf/05-cleverc-dev-and-o-n2` |
+| `cleverc exe --dev` of `cleverc`, peak memory | 2,020 MB | 1,266 MB | `perf/05-cleverc-dev-and-o-n2` |
+
+The last three rows are minimums of 3 to 5 alternating runs at load average 16 to 24.
 
 What is behind them:
 
@@ -107,6 +112,9 @@ What is behind them:
 - **The runtime once.** `lib/nat`'s runtime and `cleverlibc` are compiled objects shared by all programs.
 - **Less work per function.** `lib/nat` uses linear-scan register allocation at `-O0` and `-O1` and for large functions, skips
   passes that a function has no use for, and compiles identical functions once.
+- **No Flow passes at `cleverc exe --dev`.** Lowered Flow goes to `lib/nat` as it is, unless `--require-noabort` is given.
+- **128-bit values cost only the functions that have them.** One such function used to send the whole module through
+  legalization.
 - **Better lookups in `cleverc`:** hash tables for names and instances, and no copies of tables that are only read.
 
 ### What did not get faster
@@ -128,6 +136,36 @@ What is behind them:
 
 SHA-256, SHA-512, SHA-3, X25519, Ed25519 and `HashMap` are level with LLVM or faster (up to 8% behind).
 ChaCha20-Poly1305 takes 2.7 times as long and Poseidon2 1.9 times: vectors reach `lib/nat` split into scalars.
+
+### Track 5 follow-up on Apple M5 Max
+
+The baseline is `0cf8d2ab`. Both versions of `cleverc` were built with the Lean compiler.
+Medians of nine alternating runs of `sha256 bench 64` on 2026-12-29, with process cycles
+from `/usr/bin/time -l` and hash time from the program. Cold builds used fresh build caches
+and a warm runtime cache, seven rounds for SHA-256.
+
+| Route | Cycles before → after | Hash ms before → after | Build ms before → after |
+|---|---:|---:|---:|
+| `cleverc exe -O2` | 917M → 894M | 149.4 → 139.3 | 50.0 → 44.8 |
+| `cleverc exe -O3` | 846M → 803M | 127.2 → 117.4 | 71.2 → 74.2 |
+| `clever c --exe` (unchanged LLVM reference) | 810M | 121.3 | 705.5 |
+
+In the ARM64 round body, three rotates and two XORs became one rotate and two
+`eor` instructions with rotated operands. The first two additions of the four-term
+sum can run independently of the rotated XORs. The `-O2` schedule still loops over
+eight words with masked indices. The unrolled `-O3` code still reloads some state
+from stack slots. Small timing differences vary with machine load.
+
+For `lib/nat/src/main.clvr`, ten alternating cold builds with `cleverc exe -O2` gave
+medians of 1,391 ms before and 1,368 ms after. Both compilers built the same source.
+
+On Node 26.13.1, `lib/nat/tests/wasm/bench.mjs --rounds=5 --ms=20` measured a
+geometric mean of 1.224× LLVM before and 1.171× after across 23 workloads.
+ChaCha20-Poly1305 (64 KiB) fell from 121.3 to 41.3 µs (LLVM 44.9 µs) by retaining
+128-bit shifts and permutations through NatIR. The other eleven release modules
+were byte-identical, including Poseidon2, which still took 363 µs per 100 iterations
+(LLVM 208 µs). Keeping vector arguments in helpers dominated by lane extraction
+slowed SHA-256 and SHA-512 in an earlier trial, so those still use scalar lowering.
 
 ## Tests of these parts
 

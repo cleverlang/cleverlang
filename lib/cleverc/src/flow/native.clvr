@@ -29,9 +29,8 @@ partial fun mfBuildNative(c: &MfEnv,triple: Bytes,optimize: Bool,options: &MfOpt
   MfNative(m,notes,log,graph,report,bad,err)
 }
 
-// Cli.LLVM uses Backend.C.dropUnreachable before handing the unit to LLVM.
-// The full module stays available for reports and interpreter calls.
-partial fun mfNativeUnit(src: &FModule): FModule {
+// The functions that an exported one reaches. The bodies of the others stay in m.bodies.
+partial fun mfLiveUnit(src: &FModule): FModule {
   val ns = mfNames(src)
   var todo = Buf<U64>()
   var live = Buf<U8>.zeros(src.funcs.len)
@@ -42,20 +41,18 @@ partial fun mfNativeUnit(src: &FModule): FModule {
     q += 1
     if (live[j] == 0) {
       live[j] = 1
-      val ps = mfAll(src.bodies,src.funcs[j].body)
-      for (k in 0u64 until ps.len) {
-        val i = src.bodies[ps[k].id][ps[k].index].share()
-        var z = 0u64
-        if (i is FI.Direct) { z = ns.find(i.name) }
-        if (i is FI.Extern) { z = ns.find(i.name) }
-        if (i is FI.Par) { z = ns.find(i.name) }
-        if (z != 0) { todo.push(z-1) }
-      }
+      mfTargets(src.bodies,src.funcs[j].body,ns,true,todo)
     }
   }
   var m = src.share()
   m.funcs = Buf<FFunc>()
   for (j in 0u64 until src.funcs.len) { if (live[j] != 0) { m.funcs.push(src.funcs[j].share()) } }
+  m
+}
+// Cli.LLVM uses Backend.C.dropUnreachable before handing the unit to LLVM.
+// The full module stays available for reports and interpreter calls.
+partial fun mfNativeUnit(src: &FModule): FModule {
+  var m = mfLiveUnit(src)
   mfCompact(m)
   val table = mfPrimTable(m)
   m.primitives = table

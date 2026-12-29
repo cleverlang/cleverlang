@@ -821,17 +821,197 @@ partial fun natNativeVec(m: &FModule,f: &FFunc): Bool {
   }
   true
 }
-partial fun natHasPrim(m: &FModule,id: U64): Bool {
-  for (k in 0u64 until m.bodies[id].len) {
-    val i = m.bodies[id][k].share()
-    if (i is FI.Prim) { return true }
-    val ids = mfChildren(i)
-    for (j in 0u64 until ids.len) { if (natHasPrim(m,ids[j])) { return true } }
+// What a function needs before the walk. wide: 128-bit values. They are all in 128-bit locals or
+// are immediates. count: Flow instructions.
+data NatNeed(val prim: Bool,val wide: Bool,val count: U64)
+partial fun NatNeed.op(&mut this,a: FOp) { if (a.w == 128) { this.wide = true } }
+partial fun NatNeed.ops(&mut this,xs: &Buf<FOp>) { for (k in 0u64 until xs.len) { this.op(xs[k]) } }
+partial fun NatNeed.inst(&mut this,bs: &Buf<Buf<FI>>,i: &FI) {
+  when (i) {
+    is FI.Bin -> { this.op(i.a); this.op(i.b) }
+    is FI.Trunc -> this.op(i.a)
+    is FI.Addr -> this.op(i.addr.index)
+    is FI.Load -> this.op(i.addr.index)
+    is FI.Store -> { this.op(i.v); this.op(i.addr.index) }
+    is FI.Vload -> this.op(i.addr.index)
+    is FI.Vstore -> this.op(i.addr.index)
+    is FI.Memset -> this.op(i.dst.index)
+    is FI.Memcpy -> { this.op(i.dst.index); this.op(i.src.index) }
+    is FI.CopyBytes -> { this.op(i.dst.index); this.op(i.src.index) }
+    is FI.FillBytes -> this.op(i.dst.index)
+    is FI.Prim -> { this.prim = true; this.ops(i.args) }
+    is FI.Direct -> this.ops(i.args)
+    is FI.Extern -> this.ops(i.args)
+    is FI.Block -> this.body(bs,i.body)
+    is FI.Loop -> this.body(bs,i.body)
+    is FI.Ite -> { this.body(bs,i.yes); this.body(bs,i.no) }
+    is FI.Switch -> {
+      this.op(i.cond)
+      for (k in 0u64 until i.arms.len) { this.body(bs,i.arms[k].body) }
+      this.body(bs,i.fallback)
+    }
+    else -> {}
   }
-  false
+}
+partial fun NatNeed.body(&mut this,bs: &Buf<Buf<FI>>,id: U64) {
+  val n = bs[id].len
+  this.count += n
+  for (k in 0u64 until n) { this.inst(bs,bs[id][k]) }
+}
+partial fun natNeed(m: &FModule,f: &FFunc): NatNeed {
+  var s = NatNeed(false,false,0)
+  for (k in 0u64 until f.locals.len) { if (f.locals[k].t.w == 128) { s.wide = true } }
+  for (k in 0u64 until f.results.len) { if (f.results[k].w == 128) { s.wide = true } }
+  s.body(m.bodies,f.body)
+  s
+}
+
+// Legalization splits 128-bit values into two words and also keeps values of less than 32 bits in
+// 32-bit locals, with zeros above their width. Only the functions with 128-bit values go through
+// it, so where such a function meets another one, narrow values have their own type again.
+data NatEdge(val next: U64,val locals: Buf<FLocal>,val names: FlowIndex,val funcs: Buf<FFunc>,val imports: Buf<FImport>)
+fun natNarrow(t: FTy): Bool = t.lanes == 0 && t.w != 0 && t.w < 32
+fun natSplit(t: FTy): Bool = t.lanes == 0 && t.w == 128
+partial fun NatEdge.fresh(&mut this,t: FTy): U64 {
+  val d = this.next
+  this.next = d+1
+  this.locals.push(FLocal(d,b"edge",t,false,0))
+  d
+}
+// xs, the legal form of values of types ts, with narrow values in their own type
+partial fun NatEdge.narrow(&mut this,ts: &Buf<FTy>,xs: &Buf<FOp>,code: &mut Buf<FI>): Buf<FOp> {
+  var out = Buf<FOp>()
+  for (k in 0u64 until ts.len) {
+    val x = xs[out.len]
+    if (natSplit(ts[k])) { out.push(x); out.push(xs[out.len]) }
+    else if (!natNarrow(ts[k])) { out.push(x) }
+    else if (x.w != 0) { out.push(FOp(ts[k].w,x.v)) }
+    else {
+      val d = this.fresh(ts[k])
+      code.push(FI.Trunc(d,32,ts[k].w,x))
+      out.push(lloc(d))
+    }
+  }
+  out
+}
+// Locals that receive values of types ts, with narrow ones in their own type; `code` extends
+// those into ds.
+partial fun NatEdge.widen(&mut this,ts: &Buf<FTy>,ds: &Buf<U64>,code: &mut Buf<FI>): Buf<U64> {
+  var out = Buf<U64>()
+  for (k in 0u64 until ts.len) {
+    val d = ds[out.len]
+    if (natSplit(ts[k])) { out.push(d); out.push(ds[out.len]) }
+    else if (!natNarrow(ts[k])) { out.push(d) }
+    else {
+      val x = this.fresh(ts[k])
+      code.push(FI.Zext(d,ts[k].w,32,lloc(x)))
+      out.push(x)
+    }
+  }
+  out
+}
+partial fun NatEdge.import(&this,n: &Bytes): U64 {
+  for (k in 0u64 until this.imports.len) { if (feq(this.imports[k].name,n)) { return k+1 } }
+  0
+}
+partial fun NatEdge.body(&mut this,bs: &mut Buf<Buf<FI>>,id: U64,results: &Buf<FTy>): U64 {
+  val xs = bs[id].share()
+  var out = Buf<FI>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val i = xs[j].share()
+    var after = Buf<FI>()
+    if (i is FI.Direct) {
+      val z = this.names.find(i.name)
+      if (z == 0) { out.push(i.share()) }   // the division helper: words only
+      else {
+        val f = this.funcs[z-1].share()
+        val args = this.narrow(mfParams(f),i.args,out)
+        val ds = this.widen(f.results,i.ds,after)
+        out.push(FI.Direct(ds,i.name.share(),args))
+      }
+    } else if (i is FI.Extern) {
+      val z = this.import(i.name)
+      if (z == 0) { out.push(i.share()) }
+      else {
+        val f = this.imports[z-1].share()
+        val args = this.narrow(f.params,i.args,out)
+        val ds = this.widen(f.results,i.ds,after)
+        out.push(FI.Extern(ds,i.name.share(),args))
+      }
+    } else if (i is FI.Ret) {
+      val args = this.narrow(results,i.args,out)
+      out.push(FI.Ret(args))
+    } else if (mfIsCompound(i)) {
+      var ids = mfChildren(i)
+      for (k in 0u64 until ids.len) { ids[k] = this.body(bs,ids[k],results) }
+      out.push(mfRebuild(i,ids))
+    } else { out.push(i.share()) }
+    out.append(after)
+  }
+  mfBody(bs,out)
+}
+// split the 128-bit values of the functions ids
+partial fun natLegalize(m: &mut FModule,ids: &Buf<U64>): Bytes {
+  val names = mfNames(m)
+  var u = m.share()
+  u.funcs = Buf<FFunc>()
+  u.bodies = Buf<Buf<FI>>()
+  var seen = Buf<U8>.zeros(m.funcs.len)
+  var calls = Buf<U64>()
+  for (k in 0u64 until ids.len) {
+    var f = m.funcs[ids[k]].share()
+    seen[ids[k]] = 1
+    mfTargets(m.bodies,f.body,names,false,calls)
+    f.body = mfCopyBody(m.bodies,f.body,u.bodies)
+    u.funcs.push(f)
+  }
+  // a signature is enough of the other functions that they call
+  val none = mfBody(u.bodies,Buf<FI>())
+  for (k in 0u64 until calls.len) {
+    if (seen[calls[k]] == 0) {
+      seen[calls[k]] = 1
+      val f = m.funcs[calls[k]].share()
+      var g = mfFunc(f.name.share())
+      g.params = f.params.share()
+      g.results = f.results.share()
+      for (q in 0u64 until f.locals.len) { if (mfHas(f.params,f.locals[q].id)) { g.locals.push(f.locals[q].share()) } }
+      g.body = none
+      u.funcs.push(g)
+    }
+  }
+  val count = u.funcs.len
+  val err = mfLegalizeCuda(u)
+  if (err.len != 0) { return err }
+  val before = m.funcs.share()
+  for (k in 0u64 until ids.len) {
+    val old = before[ids[k]].share()
+    var f = u.funcs[k].share()
+    var e = NatEdge(mfNext(f),f.locals.share(),names.share(),before.share(),m.imports.share())
+    var code = Buf<FI>()
+    val ps = e.widen(mfParams(old),f.params,code)
+    val b = e.body(u.bodies,f.body,old.results)
+    code.append(u.bodies[b])
+    f.params = ps
+    f.results = Buf<FTy>()
+    for (q in 0u64 until old.results.len) {
+      if (natSplit(old.results[q])) { f.results.push(mfBv(64)); f.results.push(mfBv(64)) }
+      else { f.results.push(old.results[q]) }
+    }
+    f.locals = e.locals.share()
+    val whole = mfBody(u.bodies,code)
+    f.body = mfCopyBody(u.bodies,whole,m.bodies)
+    m.funcs[ids[k]] = f
+  }
+  if (u.funcs.len > count) {
+    var f = u.funcs[count].share()
+    if (names.find(f.name) != 0) { return ll3(b"Legalize (wasm): function name ",f.name,b" is reserved") }
+    f.body = mfCopyBody(u.bodies,f.body,m.bodies)
+    m.funcs.push(f)
+  }
+  Bytes()
 }
 // simd: for WebAssembly, whose lowering has more vector operations (vec128.clvr)
-partial fun natPrepare(m: &mut FModule,simd: Bool): Bytes {
+partial fun natPrepare(m: &mut FModule,simd: Bool,count: &mut U64): Bytes {
   var keep = Buf<Bytes>()
   var abi = false
   var expand = false
@@ -858,19 +1038,18 @@ partial fun natPrepare(m: &mut FModule,simd: Bool): Bytes {
       }
     }
   }
+  var wide = Buf<U64>()
   for (j in 0u64 until m.funcs.len) {
-    val f = m.funcs[j].share()
-    for (k in 0u64 until f.locals.len) { if (f.locals[k].t.w == 128) { return mfLegalizeCuda(m) } }
-    for (k in 0u64 until f.results.len) { if (f.results[k].w == 128) { return mfLegalizeCuda(m) } }
-  }
-  for (j in 0u64 until m.funcs.len) {
-    if (natHasPrim(m,m.funcs[j].body)) {
+    val need = natNeed(m,m.funcs[j])
+    count += need.count
+    if (need.wide) { wide.push(j) }
+    else if (need.prim) {
       var f = m.funcs[j].share()
       mfExpandPrims(m.bodies,f,true,false)
       m.funcs[j] = f
     }
   }
-  Bytes()
+  if (wide.len == 0) Bytes() else natLegalize(m,wide)
 }
 partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> = emitNatUnit(input,args,false,false)
 // The module as NatIR text. files: it is linked in process with rt/flow_fs.clvr. simd: it is for
@@ -878,7 +1057,8 @@ partial fun emitNatIR(input: &FModule,args: &Buf<Bytes>): Result<Bytes,String> =
 partial fun emitNatUnit(input: &FModule,args: &Buf<Bytes>,files: Bool,simd: Bool): Result<Bytes,String> {
   var g = newM()
   var out = Bytes()
-  natModule(g,input,args,files,simd,Some(out))
+  var m = input.share()
+  natModule(g,m,args,files,simd,Some(out))
 }
 // The data segments become the first globals and the functions of m are declared. Whether a
 // function is recursive: then a global with the bound of the stack follows (natArgs).
@@ -933,9 +1113,9 @@ partial fun natMain(g: &mut M,u: &NatNames,m: &FModule,main: U32,stack: U64,next
   Ok(s)
 }
 // Add the program to g, which has the runtime's functions (declared or defined). With `text`,
-// g is only scratch space, and the result is the module as text.
-partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,simd: Bool,text: Bytes?): Result<Bytes,String> {
-  var m = input.share()
+// g is only scratch space, and the result is the module as text. m is prepared in place: when the
+// caller holds the only reference, its table of bodies is not copied.
+partial fun natModule(g: &mut M,m: &mut FModule,args: &Buf<Bytes>,files: Bool,simd: Bool,text: Bytes?): Result<Bytes,String> {
   val hasMain = mfNames(m).find(b"clever_main") != 0
   if (hasMain) {
     // the callers give a native unit: cut it again only when fewer functions are roots
@@ -946,9 +1126,10 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,si
         cut = true
       }
     }
-    if (cut) { m = mfNativeUnit(m) }
+    if (cut) { m = mfLiveUnit(m) }
   }
-  val error = natPrepare(m,simd)
+  var count = 0u64
+  val error = natPrepare(m,simd,count)
   if (error.len > 0) { return Err(String(error)) }
   val edges = mfEdges(m)
   val graph = mfGraph(edges)
@@ -958,7 +1139,8 @@ partial fun natModule(g: &mut M,input: &FModule,args: &Buf<Bytes>,files: Bool,si
   val stack = natDeclareAll(g,u,m,m.datas,graph.out,hasMain)?
   val next = natArgs(g,m.datas.len,stack,args,u)?
   val main = if (hasMain) g.newFn(b"main",T_I64,Buf<U32>()) else NONE
-  if (print) { natGlobalText(out,g) }
+  // three for each Flow instruction is more than usual; memory that is not used costs nothing
+  if (print) { natGlobalText(out,g) } else { g.reserveInsts(3*count) }
   for (j in 0u64 until m.funcs.len) {
     val s = natFunction(g,m,u,j,u.first+j,u.globals+m.datas.len,graph.out[j] != 0,!hasMain)?
     if (print) { natText(out,g,s) }
