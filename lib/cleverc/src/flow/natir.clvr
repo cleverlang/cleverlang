@@ -5,7 +5,7 @@ import nat.{T_VOID,T_I1,T_I8,T_I16,T_I32,T_I64,T_F32,T_F64,T_V8X16,T_V16X8,T_V32
 import nat.{FF_NOINLINE,FF_MAYALIAS,FF_EXPORT,EXT_CONST,EXT_PARAM}
 import nat.{O_CONST,O_PARAM,O_ADD,O_SUB,O_MUL,O_AND,O_OR,O_XOR,O_LSHR,O_UMULH,O_SMULH,O_ICMP,O_FCMP,O_SELECT,O_ZEXT,O_SEXT,O_TRUNC,
   O_FPEXT,O_FPTRUNC,O_UITOFP,O_SITOFP,O_FPTOUI,O_FPTOSI,O_BITCAST,O_FSUB,O_FDIV,O_FSQRT,O_FMA,O_LOAD,O_STORE,O_GADDR,O_SLOTADDR,
-  O_VGET,O_VSET,O_CALL,O_BR,O_CBR,O_RET,O_TRAP,O_TRAPIF,O_ADC,O_ADCO,O_SBC,O_SBCO,O_BSWAP,O_SPLAT,O_EXTRACT,O_INSERT,O_RES2,
+  O_VGET,O_VSET,O_CALL,O_CALLI,O_BR,O_CBR,O_RET,O_TRAP,O_TRAPIF,O_ADC,O_ADCO,O_SBC,O_SBCO,O_BSWAP,O_SPLAT,O_EXTRACT,O_INSERT,O_RES2,
   O_VCMPEQ,O_VCMGT,O_VCMHI,O_VTBL1,O_COUNT}
 
 // Flow to lib/nat's SSA module, instruction by instruction, without a text in between. Values are
@@ -189,15 +189,19 @@ partial fun natHost(n: &Bytes): String {
   if (feq(n,b"clever_io_print_u64")) { return "__rt_flow_print" }
   ""
 }
-// the host calls that rt/flow_fs.clvr defines (in-process native links only)
+// the host calls that rt/flow_*.clvr defines (in-process native links only)
 partial fun natFile(n: &Bytes): String {
+  if (feq(n,b"ioCpuCount")) { return "__rt_io_cpus" }
+  if (lprefix(n,b"clever_net_") || lprefix(n,b"clever_jit_")) {
+    return "__rt_${String(lpart(n,7,n.len))}"
+  }
   if (lprefix(n,b"clever_fs_")) {
-    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat set_mode scan_open scan_close scan_read_full mkdir remove rename open_dir close_dir entry read_link "
+    val known = b" open create read write read_at write_at close seek truncate sync take_error size file_size is_dir mtime stat set_mode sync_dir links copy_owner map_open map_direct map_len map_view map_read map_close scan_read scan_read_slim scan_read_names scan_open_file scan_read_file scan_unlink scan_open scan_close scan_read_full mkdir remove rename open_dir close_dir entry read_link "
     val name = lpart(n,10,n.len)
     return if (lcontains(known,ll3(b" ",name,b" "))) "__rt_fs_${String(name)}" else ""
   }
   if (lprefix(n,b"clever_io_")) {
-    val known = b" write println print_u64 out_error read read_some read_byte clock_now wall_now random random_fill "
+    val known = b" write println print_u64 out_error read read_some read_byte clock_now clock_deadline wall_now random random_fill "
     val name = lpart(n,10,n.len)
     if (lcontains(known,ll3(b" ",name,b" "))) { return "__rt_io_${String(name)}" }
     if (feq(name,b"proc_start") || feq(name,b"proc_next") || feq(name,b"proc_finish")) { return "__rt_${String(name)}" }
@@ -227,6 +231,39 @@ partial fun NatState.library(&mut this,g: &mut M,u: &NatNames,name: &Bytes,t: U8
 }
 partial fun NatState.call(&mut this,g: &mut M,u: &NatNames,ds: &Buf<U64>,n: &Bytes,xs: &Buf<FOp>,host: Bool) {
   var vs = this.args(g,xs)
+  // The raw runtime validates the handle. Only the SSA backend can
+  // issue an indirect call. Keep the invalid-handle path out of CALLI.
+  if (host && u.files && lprefix(n,b"clever_jit_call")) {
+    val guarded = lprefix(n,b"clever_jit_call_guarded")
+    val vm = feq(n,b"clever_jit_call_guarded_vm")
+    val raw = feq(n,b"clever_jit_call_guarded")
+    if (ds.len != 1 || vs.len != (if (raw) 5u64 else 6u64)) { this.fail("unexpected Jit call ABI"); return }
+    val entry = this.rt(g,u,if (raw) b"__rt_jit_entry" else b"__rt_jit_exec_addr",T_I64,vs[0],vs[1])
+    val result = this.slot(g,8,8)
+    val fallback = this.num(g,if (guarded) 22u64 else 0u64)
+    this.store(g,0,fallback,result)
+    val zero = this.num(g,0)
+    val rec = if (guarded) this.rt(g,u,b"__rt_jit_prepare",T_I64,entry,NONE) else entry
+    val valid = this.icmp(g,CC_NE,rec,zero)
+    val run = this.fresh()
+    val done = this.fresh()
+    this.cbr(g,valid,run,done)
+    this.start(g,run)
+    var args = Buf<U32>()
+    if (guarded) { args.push(entry) }
+    for (j in 2u64 until vs.len) { if (!vm || j != 3) { args.push(vs[j]) } }
+    if (guarded) { args.push(rec) }
+    val target = if (guarded) this.load(g,T_I64,40,rec) else entry
+    val list = g.newList(args)
+    val answer = this.inst(g,O_CALLI,T_I64,target,NONE,NONE,0,list)
+    if (guarded) { val ignored = this.rt(g,u,b"__rt_jit_leave",T_VOID,rec,NONE) }
+    this.store(g,0,answer,result)
+    this.br(g,done)
+    this.start(g,done)
+    val v = this.load(g,T_I64,0,result)
+    this.put(g,ds[0],v)
+    return
+  }
   val idx = if (host) 0u64 else u.names.find(n)
   val library = if (host && u.files) natFile(n) else ""
   val name = if (library != "") library else if (host) natHost(n) else ""
@@ -249,6 +286,25 @@ partial fun NatState.call(&mut this,g: &mut M,u: &NatNames,ds: &Buf<U64>,n: &Byt
   val t = if (ds.len == 0 || ds.len > 9) T_VOID else this.types[ds[0]]
   val first = if (idx > 0) this.invoke(g,u,(u.first+idx-1).truncU32(),t,vs) else this.library(g,u,name.utf8,t,vs)
   if (this.error != "") { return }
+  if (name == "__rt_jit_alloc" || name == "__rt_jit_write_exec") {
+    val flush = this.rt(g,u,b"__rt_jit_flush_fn",T_I64,NONE,NONE)
+    val zero = this.num(g,0)
+    val hasFlush = this.icmp(g,CC_NE,flush,zero)
+    val present = if (name == "__rt_jit_alloc") hasFlush else this.value(g,O_AND,T_I1,hasFlush,first)
+    val run = this.fresh()
+    val done = this.fresh()
+    this.cbr(g,present,run,done)
+    this.start(g,run)
+    val handle = if (name == "__rt_jit_alloc") first else vs[1]
+    val addr = this.rt(g,u,b"__rt_jit_code",T_I64,handle,NONE)
+    var args = Buf<U32>()
+    args.push(addr)
+    args.push(vs[vs.len-1])
+    val list = g.newList(args)
+    val ignored = this.inst(g,O_CALLI,T_I64,flush,NONE,NONE,0,list)
+    this.br(g,done)
+    this.start(g,done)
+  }
   for (k in 0u64 until ds.len) {
     val d = ds[k]
     if (ds.len > 9) { val v = this.load(g,this.types[d],16*k,buf); this.put(g,d,v) }

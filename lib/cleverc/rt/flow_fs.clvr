@@ -160,7 +160,7 @@ fun __rt_fs_open(fs: U64, p: U64, n: U64, mode: U64): U64 {
   val st = __rt_calloc(256)
   val r = __syscall(SYS_FSTAT, fd, st)
   var ok = !__rt_is_err(r)
-  if (ok) { ok = __fs_kind(st) == 1 }
+  if (ok) { ok = __fs_kind(st) == 1 && (mode == 0 || !__fs_conflict(st, true)) }
   __rt_free(st, 256)
   if (ok && mode == 1) { ok = !__rt_is_err(__rt_ftruncate(fd, 0)) }
   if (!ok) {
@@ -601,7 +601,18 @@ fun __rt_fs_close_dir(fs: U64): U64 {
 // output failed; 306: the same for standard error; 307: a buffer for one line.
 fun __io_word(k: U64): U64 = __global(300) + (k - 300) * 8
 fun __io_note(k: U64, r: U64) { if (__peek64(__io_word(k)) == 0) { __poke64(__io_word(k), 0u64 -% r) } }
+// Preserve EPIPE for Out.error even when the parent restored SIG_DFL.
+fun __io_ignore_pipe() {
+  if (__peek64(__global(308)) == 0) {
+    val act = __rt_calloc(32)
+    __poke64(act,1)
+    val r = if (TARGET_OS == 0) __syscall(46,13,act,0) else if (TARGET_OS == 1) __syscall(13,13,act,0,8) else __syscall(134,13,act,0,8)
+    __rt_free(act,32)
+    if (r == 0) { __poke64(__global(308),1) }
+  }
+}
 fun __io_put(o: U64, p: U64, n: U64) {
+  __io_ignore_pipe()
   val fd = __peek64(o)
   val r = __rt_write(fd, p, n)
   if (__rt_is_err(r)) { __io_note(if (fd == 2) 306u64 else 305u64, r) }
@@ -984,11 +995,12 @@ fun __rt_fs_scan_open(fs: U64, h: U64, p: U64, n: U64): U64 {
   }
   if (base == FS_FAIL || n == 0 || n >= 1024) { return FS_FAIL }
   for (i in 0u64 until n) { if (__peek8(p + i) == 47u8) { return FS_FAIL } }
-  val name = __fs_path(p, n)
+  var name = __fs_path(p, n)
+  if (n == 1 && __peek8(p) == 46u8) { name = __rt_calloc(2); __poke8(name, 46u8) }
   if (name == 0) { return FS_FAIL }
   val fd = __fs_openat(base, name, FS_DIR, 0)
   __rt_free(name, n + 1)
-  if (__rt_is_err(fd)) { return FS_FAIL }
+  if (__rt_is_err(fd)) { return if (fd == 0u64 -% 23 || fd == 0u64 -% 24) FS_FAIL-1 else FS_FAIL }
   val id = __fs_track(fd, 6, __peek64(fs))
   if (id == 0) { return FS_FAIL - 1 }
   __poke64(__fs_slot(fd) + 24, 0)
@@ -1008,7 +1020,12 @@ fun __rt_fs_scan_close(fs: U64, h: U64): U64 {
   __poke64(s, 0)
   if (__rt_is_err(__rt_close(__fs_fd(h)))) FS_FAIL else 0u64
 }
-fun __rt_fs_scan_read_full(fs: U64, h: U64, dst: U64, cap: U64, times: U64): U64 {
+fun __rt_fs_scan_read_full(fs: U64, h: U64, dst: U64, cap: U64, times: U64): U64 = __fs_records(fs,h,dst,cap,times,false,true)
+fun __rt_fs_scan_read(fs: U64, h: U64, dst: U64, cap: U64): U64 = __fs_records(fs,h,dst,cap,1,false,false)
+fun __rt_fs_scan_read_slim(fs: U64, h: U64, dst: U64, cap: U64, sizes: U64): U64 = __fs_records(fs,h,dst,cap,sizes,true,true)
+fun __rt_fs_scan_read_names(fs: U64, h: U64, dst: U64, cap: U64): U64 = __fs_records(fs,h,dst,cap,0,true,true)
+fun __fs_records(fs: U64, h: U64, dst: U64, cap: U64, times: U64, slim: Bool, eof: Bool): U64 {
+  val header = if (slim) 11u64 else 43u64
   __fs_count(fs)
   val s = __fs_scan_slot(fs, h)
   if (s == 0 || cap < 4096) { return FS_FAIL }
@@ -1025,26 +1042,30 @@ fun __rt_fs_scan_read_full(fs: U64, h: U64, dst: U64, cap: U64, times: U64): U64
   while (k < __peek64(c + 40)) {
     val e = __peek64(__peek64(c + 48) + k * 8)
     val len = e & 0xffffu64
-    if (43 + len > cap - used) { break }
+    if (header + len > cap - used) { break }
     val name = __peek64(c + 64) + (e >> 16)
     val kind = __fs_lstat(fd, name, st)
     if (kind > 4) { __rt_free(st, 256); return FS_FAIL }
     val at = dst + used
     __poke8(at, kind.truncU8())
     __poke16(at + 1, len.truncU16())
-    if (TARGET_OS == 0) { __poke32(at + 3, __peek16(st + 6).toU32()) } else { __poke32(at + 3, __peek32(st + (if (TARGET_OS == 1) 16u64 else 20u64))) }
-    __poke32(at + 7, __peek32(st))
-    __poke64(at + 11, __peek64(st + (if (TARGET_OS == 0) 104u64 else 64u64)) *% 512)
-    __poke64(at + 19, if (kind == 2) 0u64 else __peek64(st + STAT_SIZE))
-    __poke64(at + 27, __peek64(st + 8))
-    __poke64(at + 35, if (times == 0) 0u64 else __fs_time(st))
-    __rt_copy(at + 43, name, len)
+    if (slim) {
+      __poke64(at + 3, if (kind == 1 && times != 0) __peek64(st + STAT_SIZE) else 0u64)
+    } else {
+      if (TARGET_OS == 0) { __poke32(at + 3, __peek16(st + 6).toU32()) } else { __poke32(at + 3, __peek32(st + (if (TARGET_OS == 1) 16u64 else 20u64))) }
+      __poke32(at + 7, __peek32(st))
+      __poke64(at + 11, __peek64(st + (if (TARGET_OS == 0) 104u64 else 64u64)) *% 512)
+      __poke64(at + 19, if (kind == 2) 0u64 else __peek64(st + STAT_SIZE))
+      __poke64(at + 27, __peek64(st + 8))
+      __poke64(at + 35, if (times == 0) 0u64 else __fs_time(st))
+    }
+    __rt_copy(at + header, name, len)
     k = k + 1
-    used = used + 43 + len
+    used = used + header + len
   }
   __rt_free(st, 256)
   __poke64(s + 32, k)
-  if (k == __peek64(c + 40)) used | (1u64 << 62) else used
+  if (eof && k == __peek64(c + 40)) used | (1u64 << 62) else used
 }
 
 // Optional Fs.open mode 4, source NUL destination. Both walks stay in view.
@@ -1080,4 +1101,195 @@ fun __fs_clone(fs: U64,p: U64,n: U64): U64 {
   __rt_free(a,i+1)
   __rt_free(b,n-i)
   h
+}
+
+fun __rt_fs_sync_dir(fs: U64, p: U64, n: U64): U64 {
+  __fs_count(fs)
+  val fd = __fs_open(fs,p,n,FS_DIR,0)
+  if (__rt_is_err(fd)) { return FS_FAIL }
+  val r = __rt_fsync(fd)
+  __rt_close(fd)
+  if (r == 0) 0u64 else FS_FAIL
+}
+fun __rt_fs_links(fs: U64, p: U64, n: U64): U64 {
+  val st = __rt_calloc(256)
+  var r = FS_FAIL
+  if (__fs_meta(fs,p,n,st,false) <= 4) {
+    r = if (TARGET_OS == 0) __peek16(st+6).toU64() else if (TARGET_OS == 1) __peek64(st+16) else __peek32(st+20).toU64()
+  }
+  __rt_free(st,256)
+  r
+}
+fun __fs_chown(fd: U64, u: U64, g: U64): U64 =
+  if (TARGET_OS == 0) __syscall(123,fd,u,g) else if (TARGET_OS == 1) __syscall(93,fd,u,g) else __syscall(55,fd,u,g)
+fun __rt_fs_copy_owner(fs: U64,p: U64,n: U64,q: U64,m: U64): U64 {
+  val st = __rt_calloc(512)
+  var r = FS_FAIL
+  if (__fs_meta(fs,p,n,st,false) <= 2 && __peek64(fs+8) == 0) {
+    val fd = __fs_open(fs,q,m,FS_FILE,0)
+    if (!__rt_is_err(fd)) {
+      if (__syscall(SYS_FSTAT,fd,st+256) == 0 && __fs_kind(st+256) <= 2) {
+        val a = st + (if (TARGET_OS == 0) 16u64 else if (TARGET_OS == 1) 28u64 else 24u64)
+        val u = __peek32(a).toU64()
+        val g = __peek32(a+4).toU64()
+        if (__peek64(a) == __peek64(a+256) || __fs_chown(fd,u,g) == 0) { r = 0 }
+        else if (__peek32(a+260).toU64() == g || __fs_chown(fd,FS_FAIL,g) == 0) {
+          r = if (__peek32(a+256).toU64() == u) 0u64 else FS_FAIL-1
+        }
+      }
+      __rt_close(fd)
+    }
+  }
+  __rt_free(st,512)
+  r
+}
+
+// Check the identity of live descriptors, including aliases through hard links.
+fun __fs_conflict(st: U64, writing: Bool): Bool {
+  if (writing && __peek64(__global(309)) == 0) { return false }
+  val tmp = __rt_calloc(256)
+  val table = __fs_slot(0)
+  var found = false
+  for (i in 0u64 until FS_SLOTS) {
+    val kind = __peek64(table+i*40)
+    if ((writing && kind == 7) || (!writing && kind >= 2 && kind <= 4)) {
+      if (__syscall(SYS_FSTAT,i,tmp) != 0 || (__peek64(tmp+8) == __peek64(st+8) && __peek32(tmp) == __peek32(st))) { found = true; break }
+    }
+  }
+  __rt_free(tmp,256)
+  found
+}
+// Kind 7 holds the anonymous header page followed by the private read-only file.
+fun __rt_fs_map_open(fs: U64,p: U64,n: U64): U64 {
+  __fs_count(fs)
+  val fd = __fs_open(fs,p,n,FS_FILE,0)
+  if (__rt_is_err(fd)) { return if (fd == FS_FAIL-1) FS_FAIL-1 else FS_FAIL }
+  val st = __rt_calloc(256)
+  var id = FS_FAIL
+  if (fd < FS_SLOTS && __syscall(SYS_FSTAT,fd,st) == 0 && __fs_kind(st) == 1 && !__fs_conflict(st,false)) {
+    val len = __peek64(st+STAT_SIZE)
+    if (len < (1u64 << 63)) {
+      val base = __rt_map_heap(65536+len)
+      if (!__rt_is_err(base)) {
+        val data = base+65536
+        if (len == 0 || (__syscall(SYS_MMAP,data,len,1,18,fd,0) == data && __syscall(SYS_FSTAT,fd,st) == 0 && __peek64(st+STAT_SIZE) == len)) {
+          __poke64(data-32,1u64 << 62)
+          __poke64(data-24,len)
+          __poke64(data-16,len)
+          __poke64(__global(309),__peek64(__global(309))+1)
+          id = __fs_track(fd,7,__peek64(fs))
+          __poke64(__fs_slot(fd)+24,data)
+          __poke64(__fs_slot(fd)+32,len)
+        } else { __rt_unmap_heap(base,65536+len) }
+      }
+    }
+  }
+  __rt_free(st,256)
+  if (id == FS_FAIL) { __rt_close(fd) }
+  id
+}
+fun __fs_mapping(fs: U64,h: U64): U64 {
+  __fs_count(fs)
+  val s = __fs_find(h)
+  if (s == 0 || __peek64(s) != 7 || __peek64(s+8) != __peek64(fs)) 0u64 else s
+}
+fun __rt_fs_map_len(fs: U64,h: U64): U64 {
+  val s = __fs_mapping(fs,h)
+  if (s == 0) FS_FAIL else __peek64(s+32)
+}
+fun __rt_fs_map_direct(fs: U64,h: U64): U64 = if (__fs_mapping(fs,h) == 0) 0u64 else 1u64
+fun __rt_fs_map_view(fs: U64,h: U64,n: U64): U64 {
+  val s = __fs_mapping(fs,h)
+  if (s == 0 || __peek64(s+32) != n) 0u64 else __peek64(s+24)-32
+}
+fun __rt_fs_map_read(fs: U64,h: U64,p: U64,n: U64): U64 {
+  val s = __fs_mapping(fs,h)
+  if (s == 0) { return FS_FAIL }
+  val k = if (n < __peek64(s+32)) n else __peek64(s+32)
+  __rt_copy(p,__peek64(s+24),k)
+  k
+}
+fun __rt_fs_map_close(fs: U64,h: U64): U64 {
+  val s = __fs_mapping(fs,h)
+  if (s == 0) { return FS_FAIL }
+  __poke64(__global(309),__peek64(__global(309))-1)
+  __rt_unmap_heap(__peek64(s+24)-65536,65536+__peek64(s+32))
+  __poke64(s,0)
+  __rt_close(__fs_fd(h))
+  0
+}
+
+fun __fs_child(fs: U64,h: U64,p: U64,n: U64,op: U64): U64 {
+  __fs_count(fs)
+  if (n == 0 || n >= 1024 || (h != 0 && __fs_scan_slot(fs,h) == 0)) { return FS_FAIL }
+  for (i in 0u64 until n) { if (__peek8(p+i) == 47u8) { return FS_FAIL } }
+  val dir = if (h == 0) __fs_view(fs) else __fs_fd(h)
+  if (dir == FS_FAIL) { return FS_FAIL }
+  val name = __fs_path(p,n)
+  if (name == 0) { return FS_FAIL }
+  val st = __rt_calloc(256)
+  var r = FS_FAIL
+  if (op <= 1) {
+    if (__peek64(fs+8) == 0 && __syscall(FS_UNLINKAT,dir,name,if (op == 1) FS_RMDIR else 0u64) == 0) { __fs_forget(); r = 0 }
+  } else if (op <= 3) {
+    val fd = __fs_openat(dir,name,FS_FILE,0)
+    if (__rt_is_err(fd)) {
+      val e = 0u64 -% fd
+      if (e == 23 || e == 24) { r = FS_FAIL-1 }
+      if (e == 2) { r = FS_FAIL-2 }
+      if (e == (if (TARGET_OS == 0) 62u64 else 40u64)) { r = FS_FAIL-3 }
+    } else if (__syscall(SYS_FSTAT,fd,st) == 0 && __fs_kind(st) == 1) {
+      if (op == 3) { r = fd } else { r = __fs_track(fd,1,__peek64(fs)); if (r == 0) { r = FS_FAIL } }
+    } else {
+      if (op == 3 && __fs_kind(st) == 2) { r = FS_FAIL-3 }
+      __rt_close(fd)
+    }
+  }
+  __rt_free(st,256)
+  __rt_free(name,n+1)
+  r
+}
+fun __rt_fs_scan_unlink(fs: U64,h: U64,p: U64,n: U64,dir: U64): U64 = __fs_child(fs,h,p,n,if (dir > 1) 4u64 else dir)
+fun __rt_fs_scan_open_file(fs: U64,h: U64,p: U64,n: U64): U64 = __fs_child(fs,h,p,n,2)
+fun __rt_fs_scan_read_file(fs: U64,h: U64,p: U64,n: U64,dst: U64,cap: U64): U64 {
+  val fd = __fs_child(fs,h,p,n,3)
+  if (__rt_is_err(fd)) { return fd }
+  val r = __rt_read_full(fd,dst,cap)
+  __rt_close(fd)
+  if (__rt_is_err(r)) FS_FAIL else r
+}
+
+// Clock.sleepMs in a suspend main uses a saturating 60-bit deadline.
+fun __rt_io_clock_deadline(log: U64,ms: U64): U64 {
+  __io_next(log,1)
+  val name = b"CLEVER_CLOCK"
+  var fixed = [0u8; 8]
+  if (__io_setting(__peek64(name),12,fixed)) { return 0 }
+  val now = __rt_clock_mono_ns()
+  if (now == 0) { return 0 }
+  val limit = 0xfffffffffffffffu64
+  if (now >= limit || ms > (limit-now)/1000000) limit else now+ms*1000000
+}
+
+// Args.cpus, used by directory walkers to size their worker pools.
+// Darwin CTL_HW/HW_AVAILCPU and Linux sched_getaffinity.
+fun __rt_io_cpus(): U64 {
+  val buf = __rt_calloc(512)
+  var count = 0u64
+  if (TARGET_OS == 0) {
+    __poke32(buf,6)
+    __poke32(buf+4,25)
+    __poke64(buf+8,4)
+    if (__syscall(202,buf,2,buf+16,buf+8,0,0) == 0) { count = __peek32(buf+16) }
+  } else {
+    val n = if (TARGET_OS == 1) __syscall(204,0,512,buf) else __syscall(123,0,512,buf)
+    if (n <= 512) {
+      for (i in 0u64 until n) {
+        val b = __peek8(buf+i).toU64()
+        for (j in 0u64 until 8u64) { count = count+((b >> j) & 1) }
+      }
+    }
+  }
+  __rt_free(buf,512)
+  if (count == 0) 1u64 else count
 }
