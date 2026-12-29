@@ -67,7 +67,7 @@ partial fun mfStorePiece(fs: &mut Fs,path: &String,key: U64,p: &MfPiece,suffix: 
 // that cannot inline), the exact input site numbers and referenced positions.
 // Bump the domain whenever the optimizer, scheduler or serial format changes.
 partial fun mfKeys(m: &FModule,plan: &MfOptPlan,sums: &Buf<MfSummary>,local: &Buf<U64>,hw: &Buf<Bytes>,dev: Bool): Buf<U64> {
-  var domain = b"mirror-flow-v4"
+  var domain = b"mirror-flow-v6"
   putBlob(domain,m.triple)
   putBool(domain,dev)
   putLimits(domain,m.limits)
@@ -226,13 +226,9 @@ partial fun mfBatchWorker(head: &Bytes,blobs: &Buf<Bytes>,input: &Bytes): Bytes 
     } else {
       val x = plan.prepare(w.m,j)
       var p = mfPiece(x.func.share(),w.m.bodies,x.sites.share())
-      if (linear && mfHasTraps(p.bodies,p.func.body)) {
-        val before = p.func.share()
-        val res = mfLinearRunFunc(p.bodies,before,false)
-        if (res.errors.len != 0) { return Bytes() }
-        p.func = res.func.share()
-      }
-      mfFinishPiece(p)
+      if (linear && mfAsksLinear(p.bodies,p.func.body)) {
+        if (!mfLinearPiece(p)) { return Bytes() }
+      } else { mfFinishPiece(p) }
       mfLatePiece(p,mfSecretFunc(secrets,p.func.name),plan.ix.fns,pure)
       val e = msEnv(hw,p.bodies,p.func)
       val body = p.func.body
@@ -331,7 +327,7 @@ partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: 
   var total = 0u64
   var longest = 1u64
   for (j in 0u64 until n) {
-    val linear = !dev && (sums[j].flags & 5) != 0
+    val linear = !dev && (sums[j].flags & 37) != 0
     val w = weights[j]
     val cost = if (linear) 64+4*w+w*w/256 else 16+w
     costs.push(cost)
@@ -362,7 +358,7 @@ partial fun mfPlanBatch(fs: &mut Fs,m: &mut FModule,options: &MfOptOptions,dev: 
     }
     if (owners[j] == j && hits[j] == 0) {
       // Linear dominates where it runs.
-      val linear = !dev && (sums[j].flags & 5) != 0
+      val linear = !dev && (sums[j].flags & 37) != 0
       var best = 0u64
       for (w in 1u64 until count) { if (loads[w] < loads[best]) { best = w } }
       loads[best] += costs[j]
