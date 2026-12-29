@@ -703,10 +703,11 @@ def incrVerifyFound (e : String) : Bool := (e.splitOn "CLEVER_INCR_VERIFY").leng
 /-- `parse`, also returning the package resolution of a combined source (`sealPackages`
 needs it; resolving lexes and parses every file again). -/
 def parseResolved (src : String) (keepTests := false)
-    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) (last : Option Pkg.Kept := none) :
+    (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[]) (last : Option Pkg.Kept := none)
+    (segs : Option (List Pkg.Seg × String) := none) :
     Except String (Syntax.Program × Option Pkg.Resolved) := do
   if Pkg.isCombined src then
-    let r ← Pkg.resolve src { parsed, last }
+    let r ← Pkg.resolve src { parsed, last, segs }
     if last.isSome && incrVerify () then
       let whole ← Pkg.resolve src { parsed }
       unless whole.prog.decls == r.prog.decls && whole.prog.hiddenErrs == r.prog.hiddenErrs &&
@@ -1169,20 +1170,34 @@ def usersOf (r : Pkg.Resolved) : Option Core.Elab.Uses := r.kept.map fun k =>
 bodies the Lean model hides; it reports no error on a program `parse` resolved, and on a large
 package build it costs as much as a twentieth of the whole check. `moved`: `parsed` is in the
 lines of `last` (`Pkg.Align`), and an error means only that the source is to be checked in its
-own. -/
-def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
-    (last : Option Base := none) (keep : Bool := false) (moved : Option Pkg.Moved := none) :
-    Except String (Core.Program × Checked) :=
+own. `segs`: `Pkg.segments src`, where the caller has them. `tests`: with the tests of the source,
+lowered (`Syntax.Tests.lower`), and those. -/
+def checkSourceWith (tests : Bool) (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
+    (last : Option Base := none) (keep : Bool := false) (moved : Option Pkg.Moved := none)
+    (segs : Option (List Pkg.Seg × String) := none) :
+    Except String (Core.Program × Checked × List Syntax.Tests.TestCase) :=
   (do
     let (ast, r?) ← timed "parse+resolve" fun _ =>
-      parseResolved src (parsed := parsed) (last := last.bind (·.names))
+      parseResolved src (keepTests := tests) (parsed := parsed) (last := last.bind (·.names)) (segs := segs)
+    let (ast, cases) ← if tests then Syntax.Tests.lower ast else pure (ast, [])
     let c ← checkAstStaged (m := Except String) timed ast false (last := last) (keep := keep)
       (verify := incrVerify ()) (names := r?.bind (·.kept)) (onlyAgain := moved.isSome)
       (uses := r?.bind usersOf)
     let core := match moved with
       | some m => { c.core with warnings := c.core.warnings.map m.text }
       | none => c.core
-    pure (core, c)).mapError (Pkg.relocate src)
+    let cases := match moved with
+      | some m => cases.map fun (t : Syntax.Tests.TestCase) =>
+        let checks := t.checks.map fun (k : Syntax.Tests.Check) => { k with pos := m.real k.pos }
+        { t with pos := m.real t.pos, checks }
+      | none => cases
+    pure (core, c, cases)).mapError (Pkg.relocate src)
+
+/-- `checkSourceWith` of the program without its tests. -/
+def checkSource (src : String) (parsed : Array (Option (Pkg.PFile × Array Syntax.Token)) := #[])
+    (last : Option Base := none) (keep : Bool := false) (moved : Option Pkg.Moved := none)
+    (segs : Option (List Pkg.Seg × String) := none) : Except String (Core.Program × Checked) :=
+  (checkSourceWith false src parsed last keep moved segs).map fun (core, c, _) => (core, c)
 
 /-- The front end and the Metal build of `src`. The front end builds every kernel to check it
 (`checkAstStaged`); the build a command makes with no proven facts holds the same kernels, so

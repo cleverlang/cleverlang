@@ -20,6 +20,17 @@ structure Loaded where
   moved : Option Pkg.Moved := none
   /-- With `moved`: the same in the lines of the source, with nothing to start from. -/
   whole : Option (IO AstCache.Files) := none
+  /-- `Pkg.segments` of the source, where it is a combined one. -/
+  segs : Option (List Pkg.Seg × String) := none
+
+/-- `phase NAME` under `CLEVER_BUILD_TIMING=1`: the time since the last one, on standard error. -/
+def phases : IO (String → IO Unit) := do
+  if (← IO.getEnv "CLEVER_BUILD_TIMING") != some "1" then return fun _ => pure ()
+  let last ← IO.mkRef (← IO.monoNanosNow)
+  return fun name => do
+    let now ← IO.monoNanosNow
+    IO.eprintln s!"  [time] {name}: {(now - (← last.get)) / 100000 |> fun t => s!"{t / 10}.{t % 10}"} ms"
+    last.set now
 
 /-- What `dir` holds for the combined source `src` (a single file is not cached: it is small).
 `tag`: builds that keep more than others have their own. `align`: the files may be read in the
@@ -28,26 +39,29 @@ def load (dir : FilePath) (compiler : String) (platform : Core.Platform) (src : 
     (tag : String := "") (align : Bool := true) : IO Loaded := do
   unless Pkg.isCombined src do return {}
   let ast := dir / "ast"
+  let split := Pkg.segments src
+  let segs := split.1.toArray
   if (← IO.getEnv "CLEVER_ELAB_CACHE") == some "0" then
-    return { parsed := ← AstCache.files ast compiler src }
-  let p := ElabCache.path (dir / "elab") compiler (reprStr platform ++ tag)
-    ((Pkg.segments src).1.map (·.path))
+    return { parsed := ← AstCache.files ast compiler segs, segs := some split }
+  let p := ElabCache.path (dir / "elab") compiler (reprStr platform ++ tag) (split.1.map (·.path))
   let base ← IO.asTask (ElabCache.read p)
   if align then
     let places ← ElabCache.readPlaces p
-    if let some (parsed, moved) ← AstCache.aligned ast compiler src places then
-      if let some b ← IO.ofExcept (← IO.wait base) then
+    if let some (parsed, moved) ← AstCache.aligned ast compiler segs places then
+      let last ← IO.ofExcept (← IO.wait base)
+      if moved.isNone then return { parsed, snap := last, snapPath := some p, segs := some split }
+      if let some b := last then
         -- (another build may have written one and not yet the other)
         if ElabCache.placesOf b == places then
-          return { parsed, snap := some b, snapPath := some p, moved := some moved
-                   whole := some (AstCache.files ast compiler src) }
-  let parsed ← AstCache.files ast compiler src
-  return { parsed, snap := ← IO.ofExcept (← IO.wait base), snapPath := some p }
+          return { parsed, snap := some b, snapPath := some p, moved, segs := some split
+                   whole := some (AstCache.files ast compiler segs) }
+  let parsed ← AstCache.files ast compiler segs
+  return { parsed, snap := ← IO.ofExcept (← IO.wait base), snapPath := some p, segs := some split }
 
 /-- `l` in the lines of the source. -/
 def Loaded.inPlace (l : Loaded) : IO Loaded := do
   match l.whole with
-  | some files => return { parsed := ← files, snapPath := l.snapPath }
+  | some files => return { parsed := ← files, snapPath := l.snapPath, segs := l.segs }
   | none => return l
 
 /-- Say it under `CLEVER_ELAB_VERBOSE=1`. -/
@@ -70,9 +84,15 @@ def Loaded.keep (l : Loaded) (c : Driver.Checked)
   if let some p := l.snapPath then
     if let some b := c.base then ElabCache.write p { b () with flow := flow () }
 
+/-- `Driver.frontWarnings` of `src`, which `l` was loaded for. -/
+def Loaded.warnings (l : Loaded) (file src : String) (core : Core.Program) : List String :=
+  match l.segs with
+  | some (segs, _) => core.warnings.map fun w => Driver.formatError file (Pkg.relocateIn segs w)
+  | none => Driver.frontWarnings file src core
+
 /-- `Driver.checkSource` from `l`, and what it was in the end made from. -/
 def Loaded.check (l : Loaded) (src : String) : IO (Except String (Core.Program × Driver.Checked)) := do
-  let go (l : Loaded) := Driver.checkSource src l.parsed l.snap l.snapPath.isSome l.moved
+  let go (l : Loaded) := Driver.checkSource src l.parsed l.snap l.snapPath.isSome l.moved l.segs
   match go l with
   | .ok r =>
     -- (what is said of the program, against what is said of it in its own lines)
@@ -83,6 +103,17 @@ def Loaded.check (l : Loaded) (src : String) : IO (Except String (Core.Program �
           return .error "CLEVER_INCR_VERIFY: in the source's own lines the check says something else"
       | .error e => return .error s!"CLEVER_INCR_VERIFY: refused in its own lines: {e}"
     return .ok r
+  | .error e =>
+    if Driver.incrVerifyFound e || l.moved.isNone then return .error e
+    tell s!"not checked alone: {e}"
+    return go (← l.inPlace)
+
+/-- `Driver.checkSourceWith` with the tests, from `l`. -/
+def Loaded.checkTests (l : Loaded) (src : String) :
+    IO (Except String (Core.Program × Driver.Checked × List Syntax.Tests.TestCase)) := do
+  let go (l : Loaded) := Driver.checkSourceWith true src l.parsed l.snap l.snapPath.isSome l.moved l.segs
+  match go l with
+  | .ok r => return .ok r
   | .error e =>
     if Driver.incrVerifyFound e || l.moved.isNone then return .error e
     tell s!"not checked alone: {e}"
