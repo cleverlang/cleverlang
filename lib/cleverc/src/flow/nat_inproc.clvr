@@ -3,7 +3,7 @@ package cleverc
 import self.pkg.createDirAll
 import nat.{DevMap,M,Obj,NcView,NATOBJ_VERSION,NAT_DARWIN_ARM64,NAT_LINUX_X86_64,NAT_LINUX_ARM64}
 import nat.{natNewModule,natRuntimeSource,natImage,newObj,memoOpen,memoBuild,memoStore,linkRuntime,synthStart,buildModuleJobs}
-import nat.{ncDeclareImports,ncMerge,ncVerifyImage}
+import nat.{ncDeclareImports,ncMerge,ncVerifyImage,IC_PATCH}
 import nat.{SW_COUNT,SW_PREP,SW_OPT,SW_INLINE,SW_CODE,SW_JOIN,R_IMPORTS}
 
 // lib/nat linked into this process: Flow -> SSA module -> executable image, with no text, intermediate file,
@@ -100,16 +100,53 @@ suspend fun natExecutable(fs: &mut Fs,c: &mut Clock,rt: &NatRuntime,input: &FMod
 
 // Publish OUT in one step. A new inode also keeps macOS from checking the new
 // image against the signature it remembers for the old one.
+// A patch (IC_PATCH) replaces the end of a cache file. It is for the file that begins with the given bytes,
+// which are a checksum of all that stays; a build that ran beside this one may have put another there.
 partial fun natPublish(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,perm: U64): Result<Bool,String> {
   val tmp = "$out.tmp${c.now()}"
+  if (image.len >= 24 && lprefix(image,IC_PATCH)) { return natPublishTail(fs,out,image,tmp,perm) }
   val h = fs.create(tmp.utf8,384)
   if (h == 0) { return Err("cannot create $out") }
   val n = fs.write(h,image)
+  val flagged = natPaged(fs,h,out,if (image.len >= 40) image.loadLe64(32)+8 else 0u64)
   val closed = fs.close(h)
   if (n != image.len || closed != 0 || (perm != 384 && fs.setMode(tmp.utf8,perm) != 0) || fs.rename(tmp.utf8,out.utf8) != 0) {
     val removed = fs.remove(tmp.utf8)
     val taken = fs.takeError()
     return Err("cannot write $out")
+  }
+  Ok(true)
+}
+
+// A snapshot says, at `at`, whether there is a map of the image's pages: only then can an edit of it be small
+// (Snap.input).
+partial fun natPaged(fs: &mut Fs,h: U64,out: &String,at: U64): Bool {
+  if (!out.endsWith(".snap")) { return false }
+  fs.stat(ll2(lpart(out.utf8,0,out.len-5),b".pages")) != null && fs.writeAt(h,at,b"\x01") == 1
+}
+partial fun natPublishTail(fs: &mut Fs,out: &String,p: &Bytes,tmp: &String,perm: U64): Result<Bool,String> {
+  val base = p.loadLe64(8)
+  val n = p.loadLe64(16)
+  val size = p.len-24-n
+  // a clone shares the unchanged part with the old file
+  var h = fs.open(ll3(out.utf8,b"\x00",tmp.utf8),4)
+  var ok = h != 0
+  if (h == 0) {
+    var b = Bytes.zeros(base)
+    val from = fs.open(out.utf8,0)
+    if (from != 0) { ok = fs.read(from,b) == base; fs.close(from) }
+    h = fs.create(tmp.utf8,384)
+    if (h == 0) { return Err("cannot create $out") }
+    ok = ok && fs.write(h,b) == base
+  }
+  var head = Bytes.zeros(n)
+  ok = ok && fs.readAt(h,0,head) == n && feq(head,lpart(p,24,24+n))
+  ok = ok && fs.writeAt(h,base,p.sub(24+n,size)) == size && fs.truncate(h,base+size) == 0
+  val flagged = natPaged(fs,h,out,base+8)
+  if (fs.close(h) != 0 || !ok || fs.setMode(tmp.utf8,perm) != 0 || fs.rename(tmp.utf8,out.utf8) != 0) {
+    val removed = fs.remove(tmp.utf8)
+    val taken = fs.takeError()
+    return Err("cannot patch $out")
   }
   Ok(true)
 }
@@ -123,7 +160,8 @@ partial fun natPublishDev(fs: &mut Fs,c: &mut Clock,out: &String,image: &Bytes,d
   }
   val h = if (clone != 0) clone else fs.create(tmp.utf8,384)
   if (h == 0) { return Err("cannot create $out") }
-  var ok = clone != 0 || fs.write(h,dev.prev) == image.len
+  // after natFew the image is all there is
+  var ok = clone != 0 || (if (dev.prev.len == image.len) fs.write(h,dev.prev) else fs.write(h,image)) == image.len
   for (j in 0u64 until dev.dirty.len) {
     val off = dev.dirty[j]
     val n = mfMin64(4096,dev.signature-off)
