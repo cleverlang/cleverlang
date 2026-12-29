@@ -214,7 +214,8 @@ partial fun ElabContext.elabLaw(&mut this,h: &ResolveHooks,d: &LawDecl): Result<
   if (r is Err) { return Err(inInstance(d.name,r.error)) }
   r
 }
-partial fun ElabContext.elabDecls(&mut this,h: &ProgramHooks): Result<Buf<Law>,Bytes> {
+// Everything a function body is elaborated against: records, enums and constants. The errors found.
+partial fun ElabContext.elabTables(&mut this,h: &ProgramHooks): Result<Buf<Bytes>,Bytes> {
   val ds = this.s.decls.share()
   this.fields = Some(memberNames(ds))
   for (i in 0u64 until ds.len) {
@@ -250,14 +251,10 @@ partial fun ElabContext.elabDecls(&mut this,h: &ProgramHooks): Result<Buf<Law>,B
       if (r is Err) { this.rollback(saved); collectReal(errs,r.error) }
     }
   }
-  for (i in 0u64 until ds.len) {
-    val extra = ds[i].extra.share()
-    if (extra is DeclExtra.Func) {
-      val saved = this.mark()
-      val r = this.elabFunc(h.resolve,extra.d)
-      if (r is Err) { this.rollback(saved); collectReal(errs,r.error) }
-    }
-  }
+  Ok(errs)
+}
+partial fun ElabContext.elabLaws(&mut this,h: &ProgramHooks,errs: &mut Buf<Bytes>): Result<Buf<Law>,Bytes> {
+  val ds = this.s.decls.share()
   var laws = Buf<Law>()
   for (i in 0u64 until ds.len) {
     val extra = ds[i].extra.share()
@@ -461,8 +458,8 @@ fun reverseAliases(xs: &Buf<PosAlias>): Buf<PosAlias> {
   for (i in 0u64 until xs.len) { out.push(xs[xs.len-1u64-i].share()) }
   out
 }
-partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
-    platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
+partial fun elabStart(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+    platform: Platform,h: &ProgramHooks): ElabContext {
   val hidden = reverseAliases(program.hiddenErrs)
   val aliases = reverseAliases(program.aliasSrc)
   var sx = syntax
@@ -476,11 +473,28 @@ partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Boo
   st.hiddenErrs = hidden
   st.aliasSrc = aliases
   st.fillCaps(sx)
-  var ctx = ElabContext(st,coreArena(),sx)
-  val laws = ctx.elabDecls(h)?
-  val p = ctx.assembleProgram(h,laws)?
-  val entries = ctx.s.index.share() ?: Buf<IndexEntry>()
-  Ok(ElabOutput(p,entries,ctx.a.share()))
+  ElabContext(st,coreArena(),sx)
+}
+partial fun ElabContext.elabFinish(&mut this,h: &ProgramHooks,errs: &mut Buf<Bytes>): Result<ElabOutput,Bytes> {
+  val laws = this.elabLaws(h,errs)?
+  val p = this.assembleProgram(h,laws)?
+  val entries = this.s.index.share() ?: Buf<IndexEntry>()
+  Ok(ElabOutput(p,entries,this.a.share()))
+}
+partial fun elabProgramRaw(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
+    platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
+  var ctx = elabStart(syntax,program,index,script,platform,h)
+  var errs = ctx.elabTables(h)?
+  ctx.elabFuncsHere(h,ctx.funcDecls(),errs)
+  ctx.elabFinish(h,errs)
+}
+// The same with the function bodies on several threads (elab_jobs.clvr).
+suspend fun elabProgramJobs(syntax: SyntaxArena,program: SyntaxProgram,platform: Platform,h: &ProgramHooks,
+    jobs: U64): Result<ElabOutput,Bytes> {
+  var ctx = elabStart(syntax,program,false,null,platform,h)
+  var errs = ctx.elabTables(h)?
+  ctx.elabFuncs(h,jobs,errs)
+  ctx.elabFinish(h,errs)
 }
 partial fun elabProgramWith(syntax: SyntaxArena,program: SyntaxProgram,index: Bool,script: ScriptInfo?,
     platform: Platform,h: &ProgramHooks): Result<ElabOutput,Bytes> {
