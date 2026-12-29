@@ -78,6 +78,15 @@ partial fun mfLockName(name: &Bytes): Bool =
   feq(name,b"clv$locked$unlock") || feq(name,b"clv$sched$lock") || feq(name,b"clv$sched$unlock") ||
   feq(name,b"clv$sched$waitid") || feq(name,b"clv$sched$waitptr") || feq(name,b"clv$sched$sigid") ||
   feq(name,b"clv$sched$sigptr") || feq(name,b"clv$sched$waitstatus") || feq(name,b"clv$sched$iokey")
+// Optimize.smallCallee: may the heuristic inliner copy f? count: its instructions, at most limit.
+partial fun mfSmallCallee(bs: &Buf<Buf<FI>>,f: &FFunc,keep: &Buf<Bytes>,mmio: &Buf<Bytes>,
+  limit: U64,count: &mut U64): Bool {
+  if (f.hw.present || f.noinlineHint || f.cold || f.musttail) { return false }
+  if (mfLockName(f.name) || feq(f.name,b"clv$buf$reserve")) { return false }
+  var ptr = false
+  for (j in 0u64 until f.params.len) { if (mfType(f,f.params[j]).w == 0) { ptr = true } }
+  ptr && mfAcceptScan(bs,f.body,keep,mmio,limit,count)
+}
 partial fun MfInlineState.accept(&mut this,bs: &Buf<Buf<FI>>,fs: &Buf<FFunc>,ix: &MfFuncIx,
   f: &FFunc,depth: U64,always: Bool): Bool {
   if (depth == 0 || f.hw.present || f.noinlineHint) { return false }
@@ -88,13 +97,9 @@ partial fun MfInlineState.accept(&mut this,bs: &Buf<Buf<FI>>,fs: &Buf<FFunc>,ix:
     for (j in 0u64 until f.results.len) { if (f.results[j].lanes != 0) { return true } }
     return mfInlineCost(bs,fs,ix,f.body,this.alwaysMax.id,depth) <= this.alwaysMax.id
   }
-  if (f.cold || f.musttail || mfLockName(f.name) || feq(f.name,b"clv$buf$reserve")) { return false }
-  var ptr = false
-  for (j in 0u64 until f.params.len) { if (mfType(f,f.params[j]).w == 0) { ptr = true } }
-  if (!ptr) { return false }
-  val limit = mfMin64(180u64,this.budget)
+  if (mfKernelMark(f.name)) { return false }
   var count = 0u64
-  if (!mfAcceptScan(bs,f.body,this.keep,ix.mmio,limit,count)) { return false }
+  if (!mfSmallCallee(bs,f,this.keep,ix.mmio,mfMin64(180u64,this.budget),count)) { return false }
   this.budget = this.budget-count
   true
 }
