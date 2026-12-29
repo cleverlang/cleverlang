@@ -55,8 +55,9 @@ partial fun TypePool.tyHasAdt(&this,id: U64): Bool {
   }
 }
 partial fun TypePool.tyHasFn(&this,env: &Buf<DataDef>,d: U64,id: U64): Bool =
-  this.hasFnGo(env,Buf<Bytes>(),d,id)
-partial fun TypePool.hasFnGo(&this,env: &Buf<DataDef>,seen: &Buf<Bytes>,d: U64,id: U64): Bool {
+  { var seen = Buf<Bytes>()
+    this.hasFnGo(env,seen,d,id) }
+partial fun TypePool.hasFnGo(&this,env: &Buf<DataDef>,seen: &mut Buf<Bytes>,d: U64,id: U64): Bool {
   if (d == 0u64) { return false }
   val t = this.ts[id].share()
   if (t is Ty.Adt) {
@@ -65,10 +66,10 @@ partial fun TypePool.hasFnGo(&this,env: &Buf<DataDef>,seen: &Buf<Bytes>,d: U64,i
       if (coreContains(seen,t.name)) { return false }
       val i = findRecord(env,t.name)
       if (i == null) { return false }
-      val ns = corePrepend(t.name.share(),seen)
+      seen.push(t.name.share())
       for (j in 0u64 until env[i].variants.len) {
         for (k in 0u64 until env[i].variants[j].fields.len) {
-          if (this.hasFnGo(env,ns,15u64,env[i].variants[j].fields[k].ty)) { return true }
+          if (this.hasFnGo(env,seen,15u64,env[i].variants[j].fields[k].ty)) { return true }
         }
       }
       return false
@@ -78,9 +79,9 @@ partial fun TypePool.hasFnGo(&this,env: &Buf<DataDef>,seen: &Buf<Bytes>,d: U64,i
     if (coreContains(seen,t.name)) { return false }
     val i = findRecord(env,t.name)
     if (i == null) { return false }
-    val ns = corePrepend(t.name.share(),seen)
+    seen.push(t.name.share())
     for (j in 0u64 until env[i].fields.len) {
-      if (this.hasFnGo(env,ns,d-1u64,env[i].fields[j].ty)) { return true }
+      if (this.hasFnGo(env,seen,d-1u64,env[i].fields[j].ty)) { return true }
     }
   }
   if (t.isBuf()) { return false }
@@ -89,37 +90,43 @@ partial fun TypePool.hasFnGo(&this,env: &Buf<DataDef>,seen: &Buf<Bytes>,d: U64,i
   false
 }
 partial fun TypePool.tyHasConc(&this,env: &Buf<DataDef>,d: U64,id: U64): Bool {
+  var seen = Buf<Bytes>()
+  this.hasConcGo(env,seen,d,id)
+}
+partial fun TypePool.hasConcGo(&this,env: &Buf<DataDef>,seen: &mut Buf<Bytes>,d: U64,id: U64): Bool {
   if (d == 0u64) { return false }
   val t = this.ts[id].share()
   if (t is Ty.Record) {
     if (corePrefix(t.name,b"Task$") || corePrefix(t.name,b"ActorRef$") || corePrefix(t.name,b"Channel$")) { return true }
+    if (coreContains(seen,t.name)) { return false }
+    seen.push(t.name.share())
     val i = findRecord(env,t.name)
     if (i == null) { return false }
     for (j in 0u64 until env[i].fields.len) {
-      if (this.tyHasConc(env,d-1u64,env[i].fields[j].ty)) { return true }
+      if (this.hasConcGo(env,seen,d-1u64,env[i].fields[j].ty)) { return true }
     }
   }
   if (t.isBuf()) { return false }
   val cs = t.children()
-  for (i in 0u64 until cs.len) { if (this.tyHasConc(env,d-1u64,cs[i])) { return true } }
+  for (i in 0u64 until cs.len) { if (this.hasConcGo(env,seen,d-1u64,cs[i])) { return true } }
   false
 }
-partial fun TypePool.tyHasEnum(&mut this,env: &Buf<DataDef>,id: U64,seen: &Buf<Bytes>): Bool {
+partial fun TypePool.tyHasEnum(&mut this,env: &Buf<DataDef>,id: U64,seen: &mut Buf<Bytes>): Bool {
   val t = this.ts[id].share()
   if (t is Ty.Adt) {
     if (coreContains(seen,t.name)) { return false }
     val d = this.genericRecord(env,id)
     if (d == null) { return true }
-    val ns = corePrepend(t.name.share(),seen)
-    for (i in 0u64 until d.fields.len) { if (this.tyHasEnum(env,d.fields[i].ty,ns)) { return true } }
+    seen.push(t.name.share())
+    for (i in 0u64 until d.fields.len) { if (this.tyHasEnum(env,d.fields[i].ty,seen)) { return true } }
     return false
   }
   if (t is Ty.Record) {
     if (coreContains(seen,t.name)) { return false }
     val i = findRecord(env,t.name)
     if (i == null) { return false }
-    val ns = corePrepend(t.name.share(),seen)
-    for (j in 0u64 until env[i].fields.len) { if (this.tyHasEnum(env,env[i].fields[j].ty,ns)) { return true } }
+    seen.push(t.name.share())
+    for (j in 0u64 until env[i].fields.len) { if (this.tyHasEnum(env,env[i].fields[j].ty,seen)) { return true } }
   }
   val cs = t.children()
   for (i in 0u64 until cs.len) { if (this.tyHasEnum(env,cs[i],seen)) { return true } }
@@ -130,33 +137,42 @@ fun Ty.hasMapInfo(&this): Bool = when (this) {
     (coreEq(this.name,b"std$Set") && this.args.len == 1u64)
   else -> false
 }
-partial fun TypePool.tyHasMap(&mut this,env: &Buf<DataDef>,id: U64,seen: &Buf<Bytes>): Bool {
+partial fun TypePool.hasMapTy(&mut this,env: &Buf<DataDef>,id: U64): Bool {
+  var seen = Buf<Bytes>()
+  this.tyHasMap(env,id,seen)
+}
+partial fun TypePool.hasEnumTy(&mut this,env: &Buf<DataDef>,id: U64): Bool {
+  var seen = Buf<Bytes>()
+  this.tyHasEnum(env,id,seen)
+}
+// `seen` has the types that were looked at, on any path: looking again finds nothing new.
+partial fun TypePool.tyHasMap(&mut this,env: &Buf<DataDef>,id: U64,seen: &mut Buf<Bytes>): Bool {
   val t = this.ts[id].share()
   if (t.hasMapInfo()) { return true }
   if (t is Ty.Record) {
     if (coreContains(seen,t.name)) { return false }
     val i = findRecord(env,t.name)
     if (i == null) { return false }
-    val ns = corePrepend(t.name.share(),seen)
-    for (j in 0u64 until env[i].fields.len) { if (this.tyHasMap(env,env[i].fields[j].ty,ns)) { return true } }
+    seen.push(t.name.share())
+    for (j in 0u64 until env[i].fields.len) { if (this.tyHasMap(env,env[i].fields[j].ty,seen)) { return true } }
   }
   if (t is Ty.Adt) {
     if (coreContains(seen,t.name)) { return false }
-    val ns = corePrepend(t.name.share(),seen)
+    seen.push(t.name.share())
     val d = this.genericRecord(env,id)
     if (d != null) {
-      for (i in 0u64 until d.fields.len) { if (this.tyHasMap(env,d.fields[i].ty,ns)) { return true } }
+      for (i in 0u64 until d.fields.len) { if (this.tyHasMap(env,d.fields[i].ty,seen)) { return true } }
     } else {
       val ed = this.enumDef(env,id)
       if (ed != null) {
         for (j in 0u64 until ed.variants.len) {
           for (k in 0u64 until ed.variants[j].fields.len) {
-            if (this.tyHasMap(env,ed.variants[j].fields[k].ty,ns)) { return true }
+            if (this.tyHasMap(env,ed.variants[j].fields[k].ty,seen)) { return true }
           }
         }
       }
     }
-    for (i in 0u64 until t.args.len) { if (this.tyHasMap(env,t.args[i],ns)) { return true } }
+    for (i in 0u64 until t.args.len) { if (this.tyHasMap(env,t.args[i],seen)) { return true } }
     return false
   }
   when (t) {
@@ -330,14 +346,14 @@ partial fun St.checkTyUse(&this,sx: &SyntaxArena,pool: &mut TypePool,p: Pos,u: T
     if (pool.tyHasFn(this.datas,16u64,id)) {
       return Some(p.errorAt(coreEnclose(b"a stored function (",pool.render(id),b") cannot cross an export or extern boundary: its values are the lambdas and functions of this program (SPEC-v3 §3.5 P6)")))
     }
-    if (pool.tyHasMap(this.datas,id,Buf<Bytes>())) {
+    if (pool.hasMapTy(this.datas,id)) {
       return Some(p.errorAt(coreEnclose(b"not implemented yet: ",pool.render(id),b" at an export or extern boundary (SPEC-v3 §2.4)")))
     }
     if (t is Ty.RawPtr) {
       return Some(p.errorAt(b"a RawPtr cannot cross an export or extern boundary (SPEC-v3 §11.4)"))
     }
   }
-  if (u is TyUse.ConstTy && pool.tyHasAdt(id) && pool.tyHasEnum(this.datas,id,Buf<Bytes>())) {
+  if (u is TyUse.ConstTy && pool.tyHasAdt(id) && pool.hasEnumTy(this.datas,id)) {
     return Some(p.errorAt(b"not implemented yet: constants of an enum, Option or Result type"))
   }
   if (t.isTupleLike() && !(u is TyUse.Result)) {

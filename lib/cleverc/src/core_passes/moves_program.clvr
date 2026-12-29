@@ -36,7 +36,7 @@ partial fun mvHeapWork(ir: &MpIR, env: &Buf<Bool>, id: U64, recv: Bool): Bool {
   if ((mpIsExpr(f) || f is MpForm.Let) && env[x.ty]) { return true }
   if (f is MpForm.SliceOp) {
     val op = f.ops[0].kind.share()
-    if (op == "atomic" || mpRaw(op) || op == "bufResizeUninit" || op == "arena") { return true }
+    if (op == "atomic" || mpRaw(op) || op == "bufResizeUninit" || op == "arena" || op == "bufAppend") { return true }
   }
   for (i in 0u64 until x.kids.len) {
     if (mvHeapWork(ir, env, x.kids[i], i == 0 && (field || f is MpForm.Cases))) { return true }
@@ -102,88 +102,6 @@ partial fun mvHeapFuncs(p: &MpProgram, env: &Buf<Bool>): Buf<String> {
   mpPropagate(calls, out)
   out
 }
-// position in the program plus one of an entry of a map of its n functions in reverse, or 0
-fun mvLast(n: U64, k: U64): U64 = if (k == 0) 0 else n + 1 - k
-partial fun mvSpawn(p: &MpProgram, env: &Buf<Bool>): String {
-  // checkSpawnShares builds its index by insertion, so the last declaration
-  // wins here. Program.findFunc? elsewhere returns the first declaration.
-  val n = p.funcs.len
-  var names = Buf<String>.withCapacity(n)
-  for (i in 0u64 until n) { names.push(p.funcs[n - 1 - i].name.share()) }
-  val funcs = mpNameMap(names)
-  var seen = Buf<MpBinding>()
-  for (t in 0u64 until p.funcs.len) {
-    val task = p.funcs[t].share()
-    if (task.flags.isSuspend && funcs.find("${task.name}\$spawn") != 0) {
-      for (i in 0u64 until task.params.len) {
-        val cap = task.params[i].share()
-        if (cap.mode != "own" && env[cap.ty]) {
-          var work = Buf<MpBinding>()
-          work.push(MpBinding(task.name.share(), i))
-          while (work.len != 0) {
-            val item = work.pop()!!
-            var fresh = true
-            for (j in 0u64 until seen.len) { if (seen[j].name == item.name && seen[j].ty == item.ty) { fresh = false } }
-            val a = mvLast(n, funcs.find(item.name))
-            if (fresh) { seen.push(item.share()) }
-            if (fresh && a != 0 && item.ty < p.funcs[a - 1].params.len) {
-              val param = p.funcs[a - 1].params[item.ty].name.share()
-              val es = mpCode(p.funcs[a - 1], false)
-              for (l in 0u64 until es.len) {
-                var ids = Buf<U64>()
-                mpWalk(p.ir, es[l], ids)
-                for (j in 0u64 until ids.len) {
-                  val x = p.ir.node(ids[j])
-                  val f = x.form.share()
-                  if (f is MpForm.SliceOp) {
-                    if (f.ops[0].kind == "bufShare") {
-                      for (k in 0u64 until mpSlicePlaces(p.ir, x)) {
-                        if (mpRoot(p.ir, x.kids[k]) == param) {
-                          val n = mpDisplay(cap.name)
-                          return mpError(
-                            task.pos,
-                            "`${n}` is captured by this task; `share()` through `${item.name}` would change its parent's reference count from another task (SPEC-v3 §10.2)"
-                          )
-                        }
-                      }
-                    }
-                  }
-                  if (f is MpForm.Call) {
-                    for (k in 0u64 until x.kids.len) {
-                      val arg = p.ir.node(x.kids[k])
-                      if ((arg.form is MpForm.RefArg || arg.form is MpForm.RefMutArg) && mpRoot(
-                        p.ir,
-                        arg.kids[0]
-                      ) == param) {
-                        if (!mpStarts(f.callee, "clv\$locked\$")) { work.push(MpBinding(
-                          f.callee.share(),
-                          k
-                        )) }
-                        else if (k != 0) {
-                          val b = f.callee.utf8
-                          val member = mpPart(b, 11, b.len)
-                          val jx = mvLast(n, funcs.find(member))
-                          if (jx != 0) {
-                            val total = p.funcs[jx - 1].params.len + k
-                            work.push(MpBinding(
-                              member,
-                              if (total < x.kids.len) 0u64 else total - x.kids.len
-                            ))
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  ""
-}
 partial fun mvParBad(
   ir: &MpIR,
   env: &Buf<Bool>,
@@ -237,13 +155,42 @@ partial fun mvProgram(p: &MpProgram, env: &Buf<Bool>): MvProgram {
     }
     inst.push(generic)
   }
-  MvProgram(MvCtx(p.ir.share(), moves, false, mvNoCopy(p), mpNameMap(names), isInst), inst)
+  MvProgram(MvCtx(p.ir.share(), moves, false, mvNoCopy(p), mpNameMap(names), isInst, env.share(), mvShares(p, env)), inst)
 }
 partial fun mvFunc(m: &MvProgram, f: &MpFunc, i: U64): String {
   val e = mvBody(m.c, f.pos, f.body, m.inst[i])
   if (e == "") { return e }
   val n = mpCopy(f.name)
   "${e} (in function `${n}`)"
+}
+// Contract clauses, laws and constant initializers follow the same move and arena rules as functions.
+partial fun mvClause(m: &MvProgram, env: &Buf<Bool>, pos: MpPos, id: U64, where: &String): String {
+  if (id == 0) { return "" }
+  var e = mvBody(m.c, pos, id, false)
+  if (e == "") { e = mpArenaCheckExpr(m.c.ir, env, pos, id) }
+  if (e == "") "" else "${e} (in ${where})"
+}
+partial fun mvClauses(m: &MvProgram, env: &Buf<Bool>, f: &MpFunc): String {
+  for (i in 0u64 until f.pres.len) {
+    val e = mvClause(m, env, f.pres[i].pos, f.pres[i].clause, "`requires` of `${f.name}`")
+    if (e != "") { return e }
+  }
+  for (i in 0u64 until f.posts.len) {
+    val e = mvClause(m, env, f.posts[i].pos, f.posts[i].claim, "`ensures` of `${f.name}`")
+    if (e != "") { return e }
+  }
+  ""
+}
+partial fun mvOthers(p: &MpProgram, m: &MvProgram, env: &Buf<Bool>): String {
+  for (i in 0u64 until p.laws.len) {
+    val e = mvClause(m, env, p.laws[i].pos, p.laws[i].claim, "law `${p.laws[i].name}`")
+    if (e != "") { return e }
+  }
+  for (i in 0u64 until p.consts.len) {
+    val e = mvClause(m, env, p.consts[i].pos, p.consts[i].init, "constant `${p.consts[i].name}`")
+    if (e != "") { return e }
+  }
+  ""
 }
 // a `requires` clause may read heap values but not move them
 partial fun mvPres(p: &MpProgram, env: &Buf<Bool>): String {

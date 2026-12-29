@@ -129,7 +129,51 @@ partial fun mfProfileFunc(m: &FModule,f: &FFunc,heap: Bool): Bytes {
   }
   Bytes()
 }
+// A function of `m` whose direct calls can reach itself (its position plus one), or 0. Whatever is
+// left after removing, again and again, the functions that call none of the others lies on a
+// cycle or calls into one; the function on a cycle is found by following calls.
+partial fun mfRecursive(m: &FModule): U64 {
+  val ns = mfNames(m)
+  var calls = Buf<Buf<U64>>()
+  var left = Buf<Bool>()
+  for (j in 0u64 until m.funcs.len) {
+    val names = mfGpuDirect(m.bodies,m.funcs[j].body)
+    var ks = Buf<U64>()
+    for (k in 0u64 until names.len) {
+      val to = ns.find(names[k])
+      if (to != 0) { ks.push(to-1) }
+    }
+    calls.push(ks)
+    left.push(true)
+  }
+  var count = left.len+1
+  var now = left.len
+  while (now < count) {
+    count = now
+    var next = left.share()
+    now = 0
+    for (j in 0u64 until left.len) {
+      if (left[j]) { next[j] = mfNextLeft(calls[j],left) != 0 }
+      if (next[j]) { now += 1 }
+    }
+    left = next
+  }
+  if (now == 0) { return 0 }
+  var cur = 0u64
+  while (!left[cur]) { cur += 1 }
+  for (j in 0u64 until now) { cur = mfNextLeft(calls[cur],left)-1 }
+  cur+1
+}
+partial fun mfNextLeft(calls: &Buf<U64>,left: &Buf<Bool>): U64 {
+  for (k in 0u64 until calls.len) { if (left[calls[k]]) { return calls[k]+1 } }
+  0
+}
 partial fun mfCheckProfile(pos: MfPosCore,m: &FModule,who: &Bytes): Bytes {
+  val loop = mfRecursive(m)
+  if (loop != 0) {
+    val n = m.funcs[loop-1].name.share()
+    return mfGpuError(pos,who,ll4(ll3(b"`",n,b"` is recursive; GPU code has no call stack for recursion"),b" (in `",n,b"`); this is outside the GPU kernel profile (SPEC-v1 §10.5)"))
+  }
   for (pass in 0u64 until 2u64) {
     for (j in 0u64 until m.funcs.len) {
       val msg = mfProfileFunc(m,m.funcs[j],pass == 0)
