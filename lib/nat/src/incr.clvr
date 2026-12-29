@@ -28,7 +28,7 @@ package nat
 // =============================================================================================
 
 const IC_MAGIC: U32 = 0x4B504E43u32    // "CNPK"
-const IC_FORMAT: U32 = 1u32
+const IC_FORMAT: U32 = 2u32
 const IC_HDR: U64 = 44u64
 const IC_ROUNDS: U64 = 3u64            // of inlineModule
 
@@ -91,7 +91,8 @@ data Incr(
   val needDirty: Buf<U32>,     // symbols
   val needBody: Buf<U32>,
   val reused: U64,
-  val built: U64
+  val built: U64,
+  val dev: DevMap = DevMap()
 )
 partial fun newIncr(): Incr = Incr(false, Bytes(), Buf<U32>(), newM(), Buf<U64>(), Buf<U8>(), Buf<U8>(), Buf<U32>(), Buf<U32>(), Buf<U32>(),
   Buf<U32>(), Buf<Buf<U32>>(), Buf<U8>(), Buf<Buf<U32>>(), Buf<Buf<U32>>(), Buf<U32>(), Buf<U32>(), Buf<Buf<U32>>(), Buf<U64>(),
@@ -202,6 +203,78 @@ partial fun Incr.sid(&mut this, name: &Bytes): U32 {
   }
   s
 }
+// Validate all variable-width sections before publishing a record offset.
+// The hot readers can then walk these lists without repeating range checks.
+partial fun Incr.globalsEnd(&this,r: U64,start: U64,end: U64): U64 {
+  if (start >= end) { return 0 }
+  var p = start+1
+  for (k in 0u64 until this.rw(r,start).toU64()) {
+    if (p >= end) { return 0 }
+    p += 1+(this.rw(r,p).toU64()+3)/4
+  }
+  if (p > end) 0u64 else p
+}
+partial fun Incr.recordOk(&this,r: U64,words: U64,lists: U64,inl: U64,code: U64): Bool {
+  var p = IR_HEAD
+  for (j in 0u64 until 6u64) {
+    if (j == 3 && p != lists) { return false }
+    if (p >= words) { return false }
+    val count = this.rw(r,p).toU64()
+    p += 1
+    if (count > words-p) { return false }
+    if (j == 2) {
+      // The two synthesized entry points have no ABI list.
+      if (count != 0 && count < 6) { return false }
+    } else {
+      for (k in p until p+count) { if (this.rw(r,k).toU64() >= this.rec.len) { return false } }
+    }
+    p += count
+  }
+  val stop = if (code == 0) words else code
+  p = this.globalsEnd(r,p,stop)
+  if (p == 0) { return false }
+  if (inl != 0) {
+    if (p != inl) { return false }
+    if (p+4 == stop) { p += 4 }
+    else {
+      p += 6
+      for (round in 0u64 until IC_ROUNDS) {
+        for (kind in 0u64 until 2u64) {
+          if (p >= stop) { return false }
+          val count = this.rw(r,p).toU64()
+          val stride = if (kind == 0) 2u64 else 6u64
+          p += 1
+          if (count > (stop-p)/stride) { return false }
+          for (j in 0u64 until count) {
+            if (this.rw(r,p).toU64() >= this.rec.len) { return false }
+            p += stride
+          }
+        }
+        p += 6
+      }
+    }
+  }
+  if (p != stop) { return false }
+  if (code == 0) { return true }
+  p = this.globalsEnd(r,code+5,words)
+  if (p == 0 || p >= words) { return false }
+  val fixes = this.rw(r,p).toU64()
+  p += 1
+  val sizeAt = p+4*fixes
+  if (sizeAt >= words) { return false }
+  val size = this.rw(r,sizeAt).toU64()
+  if (sizeAt+1+(size+3)/4 != words) { return false }
+  for (j in 0u64 until fixes) {
+    val at = this.rw(r,p).toU64()
+    val kind = this.rw(r,p+1)
+    val cls = kind >> 8
+    val target = this.rw(r,p+2).toU64()
+    if (at+4 > size || cls > IG_POST) { return false }
+    if ((!ncFixIsGlobal(kind.truncU8()) || cls == IG_SYM || cls == IG_PRE) && target >= this.rec.len) { return false }
+    p += 4
+  }
+  true
+}
 // Take the pack of the last build. One of another configuration, a damaged one and one whose
 // symbols are mostly of functions long gone count as none.
 partial fun incrOpen(old: Bytes, config: &Buf<U32>): Incr {
@@ -212,7 +285,7 @@ partial fun incrOpen(old: Bytes, config: &Buf<U32>): Incr {
   if (n < IC_HDR || n % 4u64 != 0u64) { return x }
   if (old.loadLe32(0u64) != IC_MAGIC || old.loadLe32(4u64) != IC_FORMAT || old.loadLe32(32u64).toU64() * 4u64 != n) { return x }
   for (k in 0u64 until 4u64) { if (old.loadLe32(8u64 + 4u64 * k) != config[k]) { return x } }
-  val sum = icSum(old, IC_HDR)
+  val sum = icSum(old, IC_HDR) ^ old.loadLe64(24)
   if (old.loadLe32(36u64) != sum.truncU32() || old.loadLe32(40u64) != (sum >> 32u64).truncU32()) { return x }
   val syms = old.loadLe32(24u64).toU64()
   val recs = old.loadLe32(28u64).toU64()
@@ -220,14 +293,28 @@ partial fun incrOpen(old: Bytes, config: &Buf<U32>): Incr {
   x.old = old
   var at = IC_HDR
   for (k in 0u64 until syms) {
+    if (n-at < 4) { return incrOpen(Bytes(),config) }
     val len = x.w(at).toU64()
+    if (len > n-at-4) { return incrOpen(Bytes(),config) }
     val s = x.sid(x.old.sub(at + 4u64, len).toBuf())
     at = at + 4u64 + (len + 3u64) / 4u64 * 4u64
   }
   for (k in 0u64 until recs) {
-    x.rec[x.rw(at, IR_NAME).toU64()] = at
-    at = at + 4u64 * x.rw(at, IR_LEN).toU64()
+    if (n-at < 4*IR_HEAD) { return incrOpen(Bytes(),config) }
+    val words = x.rw(at,IR_LEN).toU64()
+    val id = x.rw(at,IR_NAME).toU64()
+    val lists = x.rw(at,IR_LISTS).toU64()
+    val code = x.rw(at,IR_CODE).toU64()
+    val inl = x.rw(at,IR_INL).toU64()
+    if (words > (n-at)/4 || id >= x.rec.len || x.rec[id] != 0 || lists < IR_HEAD || lists+4 > words ||
+        (code != 0 && (code < lists+4 || code+8 > words)) || (inl != 0 && (inl < lists+4 || inl >= words))) {
+      return incrOpen(Bytes(),config)
+    }
+    if (!x.recordOk(at,words,lists,inl,code)) { return incrOpen(Bytes(),config) }
+    x.rec[id] = at
+    at += 4*words
   }
+  if (at != n) { return incrOpen(Bytes(),config) }
   x
 }
 // this build's digest of function s
@@ -967,7 +1054,7 @@ partial fun Incr.seal(&this, count: U64, recs: &Bytes): Bytes {
   }
   b.append(recs)
   icPatch(b, 32u64, b.len / 4u64)
-  val sum = icSum(b, IC_HDR)
+  val sum = icSum(b, IC_HDR) ^ b.loadLe64(24)
   icPatch(b, 36u64, sum & 0xFFFFFFFFu64)
   icPatch(b, 40u64, sum >> 32u64)
   b
@@ -1052,6 +1139,7 @@ suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
     if (m.fDefined[f] == 1u8 || m.fAlias[f].toU64() != f) {
       val part = ix.part[f]
       if (m.fDefined[f] == 1u8) {
+        if (x.dev.enabled) { x.dev.funcs.push(f); x.dev.fixes.push(o.fixOff.len) }
         if (part != 0u32) {
           val g0 = m.gOff.len
           joinCode(m, o, parts[part.toU64() - 1u64], ix.at[f])
@@ -1079,6 +1167,7 @@ suspend fun buildModuleIncr(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
       }
     }
   }
+  if (x.dev.enabled) { val symbols = x.fsid.share(); x.dev.layout(o,symbols) }
   joinAliases(m, o)
   pack = x.seal(count, recs)
   t = tick(clk, wall, SW_JOIN, t)

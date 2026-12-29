@@ -948,3 +948,100 @@ fun __proc_status(rec: U64): U64 {
   val st = __peek32(rec + 56).toU64()
   if ((st & 127) != 0) 128 + (st & 127) else (st >> 8) & 255
 }
+
+// Pin the object before changing its permissions. Never follow a final link.
+fun __rt_fs_set_mode(fs: U64, p: U64, n: U64, perm: U64): U64 {
+  __fs_count(fs)
+  if (__peek64(fs + 8) != 0 || perm > 4095) { return FS_FAIL }
+  val fd = __fs_open(fs, p, n, FS_FILE, 0)
+  if (__rt_is_err(fd)) { return FS_FAIL }
+  val st = __rt_calloc(256)
+  var result = FS_FAIL
+  if (!__rt_is_err(__syscall(SYS_FSTAT, fd, st)) && __fs_kind(st) <= 2) {
+    // __syscall takes an immediate syscall number.
+    val rc = if (TARGET_OS == 0) __syscall(124, fd, perm) else if (TARGET_OS == 1) __syscall(91, fd, perm) else __syscall(52, fd, perm)
+    if (rc == 0) { result = 0 }
+  }
+  __rt_free(st, 256)
+  __rt_close(fd)
+  result
+}
+
+// A scan owns its listing and cursor. Kind 6 is distinct from file and view
+// handles. The two remaining slot words hold the listing and next index.
+fun __fs_scan_slot(fs: U64, h: U64): U64 {
+  val s = __fs_find(h)
+  if (s == 0 || __peek64(s) != 6 || __peek64(s + 8) != __peek64(fs)) { return 0 }
+  s
+}
+fun __rt_fs_scan_open(fs: U64, h: U64, p: U64, n: U64): U64 {
+  __fs_count(fs)
+  var base = __fs_view(fs)
+  if (h != 0) {
+    if (__fs_scan_slot(fs, h) == 0) { return FS_FAIL }
+    base = __fs_fd(h)
+  }
+  if (base == FS_FAIL || n == 0 || n >= 1024) { return FS_FAIL }
+  for (i in 0u64 until n) { if (__peek8(p + i) == 47u8) { return FS_FAIL } }
+  val name = __fs_path(p, n)
+  if (name == 0) { return FS_FAIL }
+  val fd = __fs_openat(base, name, FS_DIR, 0)
+  __rt_free(name, n + 1)
+  if (__rt_is_err(fd)) { return FS_FAIL }
+  val id = __fs_track(fd, 6, __peek64(fs))
+  if (id == 0) { return FS_FAIL - 1 }
+  __poke64(__fs_slot(fd) + 24, 0)
+  __poke64(__fs_slot(fd) + 32, 0)
+  id
+}
+fun __rt_fs_scan_close(fs: U64, h: U64): U64 {
+  __fs_count(fs)
+  val s = __fs_scan_slot(fs, h)
+  if (s == 0) { return FS_FAIL }
+  val c = __peek64(s + 24)
+  if (c != 0) {
+    if (__peek64(c + 56) != 0) { __rt_free(__peek64(c + 48), __peek64(c + 56)) }
+    if (__peek64(c + 72) != 0) { __rt_free(__peek64(c + 64), __peek64(c + 72)) }
+    __rt_free(c, 80)
+  }
+  __poke64(s, 0)
+  if (__rt_is_err(__rt_close(__fs_fd(h)))) FS_FAIL else 0u64
+}
+fun __rt_fs_scan_read_full(fs: U64, h: U64, dst: U64, cap: U64, times: U64): U64 {
+  __fs_count(fs)
+  val s = __fs_scan_slot(fs, h)
+  if (s == 0 || cap < 4096) { return FS_FAIL }
+  val fd = __fs_fd(h)
+  var c = __peek64(s + 24)
+  if (c == 0) {
+    c = __rt_calloc(80)
+    __poke64(s + 24, c)
+    if (!__fs_list(fd, c)) { return FS_FAIL }
+  }
+  var k = __peek64(s + 32)
+  val st = __rt_calloc(256)
+  var used = 0u64
+  while (k < __peek64(c + 40)) {
+    val e = __peek64(__peek64(c + 48) + k * 8)
+    val len = e & 0xffffu64
+    if (43 + len > cap - used) { break }
+    val name = __peek64(c + 64) + (e >> 16)
+    val kind = __fs_lstat(fd, name, st)
+    if (kind > 4) { __rt_free(st, 256); return FS_FAIL }
+    val at = dst + used
+    __poke8(at, kind.truncU8())
+    __poke16(at + 1, len.truncU16())
+    if (TARGET_OS == 0) { __poke32(at + 3, __peek16(st + 6).toU32()) } else { __poke32(at + 3, __peek32(st + (if (TARGET_OS == 1) 16u64 else 20u64))) }
+    __poke32(at + 7, __peek32(st))
+    __poke64(at + 11, __peek64(st + (if (TARGET_OS == 0) 104u64 else 64u64)) *% 512)
+    __poke64(at + 19, if (kind == 2) 0u64 else __peek64(st + STAT_SIZE))
+    __poke64(at + 27, __peek64(st + 8))
+    __poke64(at + 35, if (times == 0) 0u64 else __fs_time(st))
+    __rt_copy(at + 43, name, len)
+    k = k + 1
+    used = used + 43 + len
+  }
+  __rt_free(st, 256)
+  __poke64(s + 32, k)
+  if (k == __peek64(c + 40)) used | (1u64 << 62) else used
+}
