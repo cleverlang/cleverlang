@@ -134,7 +134,8 @@ fun Vis.word(this): String = when (this) { Vis.Pub -> "public"; Vis.Internal -> 
 data GDecl(val name: String, val gname: String, val pkg: String, val mod: String, val file: U64,
   val vis: Vis, val transparent: Bool, val pos: Pos)
 data PFile(val seg: Seg, val idx: U64, val hdr: Header, val decls: Buf<U64>, val mods: Buf<LocatedModifier>)
-data Options(val wholePackage: Bool = false, val depLaws: Bool = false)
+// roots: names of declarations to keep besides those the entry file reaches
+data Options(val wholePackage: Bool = false, val depLaws: Bool = false, val roots: Buf<String> = Buf<String>())
 data Resolved(val prog: Program, val owner: Buf<StringPair>, val transparent: Buf<String>, val segs: Buf<Seg>,
   val rootPkg: String, val lawText: Buf<StringPair>, val toks: Buf<Token>, val reexported: Buf<StringPair>,
   val publicKeys: Buf<StringPair>, val arena: SyntaxArena)
@@ -206,12 +207,12 @@ partial fun PFile.hasMod(&this, p: Pos, m: Modifier): Bool {
   for (i in 0u64 until this.mods.len) { if (this.mods[i].pos == p && this.mods[i].modifier == m) { return true } }
   false
 }
-fun isRoot(opts: Options, root: &String, f: &PFile): Bool = f.seg.isEntry || (opts.wholePackage && f.seg.pkg == root)
+fun isRoot(opts: &Options, root: &String, f: &PFile): Bool = f.seg.isEntry || (opts.wholePackage && f.seg.pkg == root)
 partial fun pkgPart(pkg: &String): String = pkg.replace(".","/")
 fun modPart(mod: &String): String = if (mod.len == 0) "" else "/$mod::"
 // A public name of the standard library is the language's, unless it is a function and the
 // program has one of the same name (`taken`): then it carries its module like any other package's.
-partial fun gnameOf(opts: Options, root: &String, f: &PFile, d: &Decl, vis: Vis, taken: Bool): String {
+partial fun gnameOf(opts: &Options, root: &String, f: &PFile, d: &Decl, vis: Vis, taken: Bool): String {
   val n = d.name()
   if (isExternDecl(d) || (f.seg.pkg == "std" && vis != Vis.Priv && !(taken && d is Decl.Func)) || (f.seg.isEntry && !opts.wholePackage) ||
     (opts.wholePackage && f.seg.pkg == root && vis != Vis.Priv && (f.seg.mod.len == 0 || isExportDecl(d)))) { return n }
@@ -386,7 +387,7 @@ partial fun Tables.lookup(&this, fi: U64, p: Pos, n: &String, deferHidden: Bool)
   Err(p.errorAt(msg))
 }
 
-partial fun Tables.addGlobal(&mut this, opts: Options, arena: &SyntaxArena, f: &PFile, d: &Decl,
+partial fun Tables.addGlobal(&mut this, opts: &Options, arena: &SyntaxArena, f: &PFile, d: &Decl,
     exports: &mut Buf<Binding>, own: &Set<String>): Result<Bool,String> {
   val root = this.files[0].seg.pkg.share()
   val s = scopeOf(f.seg)
@@ -547,7 +548,7 @@ partial fun Tables.bindImport(&this, f: &PFile, im: &Import, s: &Scope, ex: &mut
   }
   Ok(true)
 }
-partial fun tables(opts: Options, files: &Buf<PFile>, arena: &SyntaxArena): Result<Tables,String> {
+partial fun tables(opts: &Options, files: &Buf<PFile>, arena: &SyntaxArena): Result<Tables,String> {
   var t = Tables(files.share(),Buf<GDecl>(),Buf<Buf<Binding>>(),Buf<Buf<Scope>>(),nameIndex(arena.decls.len),nameIndex(arena.decls.len),Buf<ReExp>())
   var exports = Buf<Binding>()
   // the names the program's own files declare as they are written
@@ -995,7 +996,7 @@ partial fun Env.gname(&this, n: &String): String {
   }
   n.share()
 }
-partial fun RState.renameDecl(&mut this, e: &Env, opts: Options, d: &Decl, nested: Bool): Result<Decl,String> {
+partial fun RState.renameDecl(&mut this, e: &Env, opts: &Options, d: &Decl, nested: Bool): Result<Decl,String> {
   val f = e.t.files[e.file].share()
   val root = e.t.files[0].seg.pkg.share()
   val keep = f.seg.isEntry && !opts.wholePackage
@@ -1166,7 +1167,7 @@ partial fun Work.follow(&mut this, index: &Map<String,Buf<U64>>, key: &String, a
     if (!this.kept[i] && a.decls[all[i].id].share() !is Decl.Law) { this.enqueue(i,t.files[all[i].file].seg.pkg) }
   }
 }
-partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: Options): Buf<Bool> {
+partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: &Options): Buf<Bool> {
   var globals = Set<String>()
   for (j in 0u64 until t.decls.len) { globals.add(t.decls[j].gname.share()) }
   var byName = Map<String,Buf<U64>>()
@@ -1190,7 +1191,7 @@ partial fun reachable(t: &Tables, a: &SyntaxArena, all: &Buf<Renamed>, opts: Opt
     if (d is Decl.Impl) { impls.push(i) }
     if (d is Decl.Law) { laws.push(i) }
     val f = t.files[all[i].file].share()
-    if (isRoot(opts,root,f)) { w.enqueue(i,f.seg.pkg) }
+    if (isRoot(opts,root,f) || (opts.roots.len != 0 && keyDecl(d) && strMember(opts.roots,d.name()))) { w.enqueue(i,f.seg.pkg) }
   }
   var cursor = 0u64
   var more = true
@@ -1238,7 +1239,7 @@ partial fun resolve(src: &String, options: Options): Result<Resolved,String> {
 }
 // `files`: the segments of `input`, parsed
 partial fun resolveParsed(src: &String, input: &Segments, options: Options, files: ParsedFiles): Result<Resolved,String> {
-  val opts = Options(options.wholePackage || input.mode == "package",options.depLaws)
+  val opts = Options(options.wholePackage || input.mode == "package",options.depLaws,options.roots.share())
   var parsed = files
   if (parsed.files.len == 0) { return Err("expected a combined source") }
   val root = parsed.files[0].seg.pkg.share()

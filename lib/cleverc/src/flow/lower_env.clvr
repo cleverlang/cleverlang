@@ -77,6 +77,53 @@ partial fun MfCore.walkExpr(&this,id: U64,out: &mut Buf<U64>) {
     if (e.fallback.present) { this.walkExpr(e.fallback.id,out) }
   }
 }
+partial fun mfLitOf(e: &MfExpr,lits: &mut FlowIndex) {
+  if (e is MfExpr.SliceOp) {
+    val op = e.op.share()
+    if (op is MfSliceOp.BufLit) {
+      var bytes = Bytes()
+      for (u in 0u64 until op.bytes.len) { bytes.push(op.bytes[u].truncU8()) }
+      lits.add(bytes)
+    }
+  }
+}
+// The Bytes literals of function j in the order in which mfEnv numbers new ones.
+partial fun MfCore.litsOf(&this,j: U64): Buf<Bytes> {
+  var seeds = Buf<U64>()
+  var lits = flowIndex(0)
+  this.seed(j,seeds,lits)
+  lits.keys.share()
+}
+// The types that function j mentions, and its Bytes literals.
+partial fun MfCore.seed(&this,j: U64,seeds: &mut Buf<U64>,lits: &mut FlowIndex) {
+  val f = this.program.funcs[j].share()
+  for (q in 0u64 until f.params.len) { seeds.push(f.params[q].ty) }
+  seeds.push(f.ret)
+  val n = f.requires.len
+  for (q in 0u64 until n+(if (f.body.present) 1u64 else 0u64)) {
+    var es = Buf<U64>()
+    this.walkExpr(if (q == n) f.body.id else f.requires[q].clause,es)
+    var types = Buf<U64>()
+    for (k in 0u64 until es.len) {
+      val e = this.exprs[es[k]].share()
+      types.push(mfExprTy(e))
+      if (e is MfExpr.Block) {
+        for (u in 0u64 until e.stmts.len) {
+          val s = this.stmts[e.stmts[u]].share()
+          if (s is MfStmt.Let) { types.push(s.ty) }
+        }
+      }
+      mfLitOf(e,lits)
+    }
+    for (k in 0u64 until types.len) { seeds.push(types[types.len-1-k]) }
+  }
+}
+partial fun MfCore.seedsOf(&this,j: U64): Buf<U64> {
+  var seeds = Buf<U64>()
+  var lits = flowIndex(0)
+  this.seed(j,seeds,lits)
+  seeds
+}
 partial fun mfEnv(core: MfCore,layout: Buf<MfLayout>): MfEnv {
   var ns = flowIndex(core.program.funcs.len)
   var cs = flowIndex(core.program.consts.len)
@@ -84,35 +131,8 @@ partial fun mfEnv(core: MfCore,layout: Buf<MfLayout>): MfEnv {
   var lits = flowIndex(0)
   for (j in 0u64 until core.program.consts.len) { cs.add(core.program.consts[j].name) }
   for (j in 0u64 until core.program.funcs.len) {
-    val f = core.program.funcs[j].share()
-    ns.add(f.name)
-    for (q in 0u64 until f.params.len) { seeds.push(f.params[q].ty) }
-    seeds.push(f.ret)
-    val n = f.requires.len
-    for (q in 0u64 until n+(if (f.body.present) 1u64 else 0u64)) {
-      var es = Buf<U64>()
-      core.walkExpr(if (q == n) f.body.id else f.requires[q].clause,es)
-      var types = Buf<U64>()
-      for (k in 0u64 until es.len) {
-        val e = core.exprs[es[k]].share()
-        types.push(mfExprTy(e))
-        if (e is MfExpr.Block) {
-          for (u in 0u64 until e.stmts.len) {
-            val s = core.stmts[e.stmts[u]].share()
-            if (s is MfStmt.Let) { types.push(s.ty) }
-          }
-        }
-        if (e is MfExpr.SliceOp) {
-          val op = e.op.share()
-          if (op is MfSliceOp.BufLit) {
-            var bytes = Bytes()
-            for (u in 0u64 until op.bytes.len) { bytes.push(op.bytes[u].truncU8()) }
-            lits.add(bytes)
-          }
-        }
-      }
-      for (k in 0u64 until types.len) { seeds.push(types[types.len-1-k]) }
-    }
+    ns.add(core.program.funcs[j].name)
+    core.seed(j,seeds,lits)
   }
   val tb = mfCollectTypes(core,layout,seeds)
   MfEnv(core,layout,tb,lits.keys.share(),ns,cs,mfLowerOptions(),Buf<MfCowSum>(),Buf<U64>())

@@ -97,8 +97,11 @@ The commit is where its numbers come from.
 | `cleverc exe --dev` of `cleverc` | 6,277 ms | 4,099 ms | `perf/05-cleverc-dev-and-o-n2` |
 | `cleverc exe --dev` of `lib/nat` | 892 ms | 663 ms | `perf/05-cleverc-dev-and-o-n2` |
 | `cleverc exe --dev` of `cleverc`, peak memory | 2,020 MB | 1,266 MB | `perf/05-cleverc-dev-and-o-n2` |
+| `cleverc exe --dev --cache` of `lib/nat` after a one-line edit | 517 ms | 93 ms | `perf/05-cleverc-incr-cache` |
+| `cleverc exe --dev --cache` of `cleverc` after a one-line edit | 3,410 ms | 320 ms | `perf/05-cleverc-incr-cache` |
 
-The last three rows are minimums of 3 to 5 alternating runs at load average 16 to 24.
+In the last two rows "before" is the same compiler without a cache, one run each at load average 9 to 12. The three
+above them are minimums of 3 to 5 alternating runs at load average 16 to 24.
 
 What is behind them:
 
@@ -112,6 +115,9 @@ What is behind them:
 - **The runtime once.** `lib/nat`'s runtime and `cleverlibc` are compiled objects shared by all programs.
 - **Less work per function.** `lib/nat` uses linear-scan register allocation at `-O0` and `-O1` and for large functions, skips
   passes that a function has no use for, and compiles identical functions once.
+- **Only what an edit reaches.** `cleverc exe --cache` keeps machine code by the digest of a function's lowered Flow, and
+  after an edit inside function bodies its front end reads a slice of the program. The image is the clean build's, byte for
+  byte ([FTL.md](../lib/cleverc/tests/mirror/FTL.md)).
 - **No Flow passes at `cleverc exe --dev`.** Lowered Flow goes to `lib/nat` as it is, unless `--require-noabort` is given.
 - **128-bit values cost only the functions that have them.** One such function used to send the whole module through
   legalization.

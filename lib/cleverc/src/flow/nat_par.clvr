@@ -76,13 +76,14 @@ partial fun natOwn(m: &FModule,j: U64): FModule {
   own
 }
 // records of function, flags, weight, number of calls, calls
-partial fun natScanWork(m: &FModule,names: &FlowIndex,next: &Atomic<U64>): Buf<U64> {
+partial fun natScanWork(m: &FModule,names: &FlowIndex,skip: &Bytes,next: &Atomic<U64>): Buf<U64> {
   var out = Buf<U64>()
   val n = m.funcs.len
   while (true) {
     val lo = next.fetchAdd(16)
     if (lo >= n) { return out }
     for (j in lo until mfMin64(lo+16,n)) {
+      if (skip.len != 0 && skip[j] != 0) { continue }
       var s = NatScan(0,0,Buf<U64>())
       if (m.funcs[j].packed == 0) { s.func(m,names,m.funcs[j]) }
       else {
@@ -101,19 +102,23 @@ partial fun natScanWork(m: &FModule,names: &FlowIndex,next: &Atomic<U64>): Buf<U
   }
   out
 }
-suspend fun natScan(m: &FModule,names: &FlowIndex,jobs: U64): Buf<NatScan> {
+suspend fun natScan(m: &FModule,names: &FlowIndex,jobs: U64): Buf<NatScan> = natScanOf(m,names,Bytes(),jobs)
+// skip, by function if it is not empty: leave out those with 1
+suspend fun natScanOf(m: &FModule,names: &FlowIndex,skip: &Bytes,jobs: U64): Buf<NatScan> {
   var all = Buf<NatScan>.withCapacity(m.funcs.len)
   for (j in 0u64 until m.funcs.len) { all.push(NatScan(0,0,Buf<U64>())) }
   val next = Atomic<U64>(0u64)
-  val width = natWidth(jobs,m.bodies.len+m.packed.len*4,m.funcs.len/16+1)
+  var most = m.funcs.len
+  for (j in 0u64 until skip.len) { if (skip[j] != 0) { most -= 1 } }
+  val width = natWidth(jobs,if (skip.len == 0) m.bodies.len+m.packed.len*4 else most*8,most/16+1)
   var parts = Buf<Buf<U64>>()
-  if (width <= 1) { parts.push(natScanWork(m,names,next)) }
+  if (width <= 1) { parts.push(natScanWork(m,names,skip,next)) }
   else {
     scope {
       val done = Channel<Buf<U64>>(width)
       for (w in 0u64 until width) {
         spawn {
-          val r = natScanWork(m,names,next)
+          val r = natScanWork(m,names,skip,next)
           done.send(r)
         }
       }
@@ -356,11 +361,11 @@ partial fun natTables(m: &FModule,j: U64,tables: &mut Buf<FData>) {
   var f = own.funcs[0].share()
   val err = mfScalarizeFunc(own.bodies,f,tables)
 }
-// Add the program to g, as natModule does.
-// tidy: Flow has not been optimized, so run Linear and what follows it.
-suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: &Buf<Bytes>,tidy: Bool,dir: &String,jobs: U64,stats: &mut MfStats): Result<Bool,String> {
-  val names = mfNames(m)
-  val scan = natScan(m,names,jobs)
+// What natModuleJobs decides before it builds a function. The functions that the entry reaches are
+// numbered as in p.src; with 128-bit integers the division function follows them. The module g has
+// the data segments, the arguments (from global `args`) and the declarations.
+data NatPlan(val p: NatPar,val datas: Buf<FData>,val stack: Bool,val args: U64,val main: U32,val scan: Buf<NatScan>)
+partial fun natPlan(g: &mut M,m: &FModule,names: FlowIndex,scan: Buf<NatScan>,args: &Buf<Bytes>,tidy: Bool,keep: Bool): Result<NatPlan,String> {
   // only what the entry reaches is compiled
   val entry = names.find(b"clever_main")
   if (entry == 0) { return Err("expected main(io: Io)") }
@@ -376,14 +381,12 @@ suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: 
   var src = Buf<U64>()
   var flags = Buf<U64>()
   var all = 0u64
-  var weight = 0u64
   for (j in 0u64 until m.funcs.len) {
     if (place[j] != 0) {
       src.push(j)
       place[j] = src.len
       flags.push(scan[j].flags)
       all = all | scan[j].flags
-      weight += scan[j].weight
     }
   }
   val wide = (all & NS_WIDE) != 0
@@ -431,35 +434,62 @@ suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: 
   val stack = natDeclareAll(g,u,heads,datas,graph.out,true)?
   val at = natArgs(g,datas.len,stack,args,u)?
   val main = g.newFn(b"main",T_I64,Buf<U32>())
-  var p = NatPar(heads.share(),src.share(),flags.share(),names,u.share(),graph.out.share(),u.globals+datas.len,scalar,wide,tidy,tidy && dir != "",tables,Buf<Bytes>())
+  var p = NatPar(heads.share(),src.share(),flags.share(),names,u.share(),graph.out.share(),u.globals+datas.len,scalar,wide,tidy,keep,tables,Buf<Bytes>())
   for (q in 0u64 until n) { p.hits.push(Bytes()) }
-  val width = natWidth(jobs,weight,heads.funcs.len)
+  Ok(NatPlan(p,datas,stack,at,main,scan))
+}
+// Build the functions of the queue, largest first: it never ends on a long one.
+partial fun NatPlan.queue(&this,skip: &Bytes,weight: &mut U64): Buf<U64> {
+  val n = this.p.src.len
+  var costs = Buf<U64>()
+  var ids = Buf<U64>()
+  for (q in 0u64 until this.p.heads.funcs.len) {
+    if (skip.len == 0 || skip[q] == 0) {
+      val w = if (q < n) this.scan[this.p.src[q]].weight else 0u64
+      weight += w
+      ids.push(q)
+      costs.push(if (this.p.tidy && q < n && (this.p.flags[q] & NS_TRAPS) != 0) 64+4*w+w*w/256 else 16+w)
+    }
+  }
+  val order = cguSortDesc(costs)
+  var out = Buf<U64>()
+  for (k in 0u64 until order.len) { out.push(ids[order[k]]) }
+  out
+}
+partial fun NatPlan.finish(&this,g: &mut M,args: U64): Result<Bool,String> {
+  val s = natMain(g,this.p.u,this.p.heads,this.main,if (this.stack) this.p.stack else NONE.toU64(),this.args,args,true)?
+  Ok(true)
+}
+// Add the program to g, as natModule does.
+// tidy: Flow has not been optimized, so run Linear and what follows it.
+suspend fun natModuleJobs(fs: &mut Fs,c: &mut Clock,g: &mut M,m: &FModule,args: &Buf<Bytes>,tidy: Bool,dir: &String,jobs: U64,stats: &mut MfStats): Result<Bool,String> {
+  val names = mfNames(m)
+  val scan = natScan(m,names,jobs)
+  val plan = natPlan(g,m,names,scan,args,tidy,tidy && dir != "")?
+  var p = plan.p.share()
+  val n = p.src.len
   // otherwise they are the counts of the Flow optimizer
   if (tidy) { stats = MfStats(n,0,0,0) }
+  var weight = 0u64
+  val queue = plan.queue(Bytes(),weight)
+  val width = natWidth(jobs,weight,queue.len)
   var keys = Buf<U64>()
   if (p.keep) {
     keys = natKeys(m,p,width)
     for (q in 0u64 until n) {
-      if ((flags[q] & NS_TRAPS) != 0) {
+      if ((p.flags[q] & NS_TRAPS) != 0) {
         val b = mfLoadImage(fs,"$dir/n-${keys[q]}.bin",keys[q])
         if (b.len != 0) { p.hits[q] = b; stats.hits += 1 }
       }
     }
   }
-  // largest first: the queue never ends on a long one
-  var costs = Buf<U64>()
-  for (q in 0u64 until heads.funcs.len) {
-    val w = if (q < n) scan[src[q]].weight else 0u64
-    costs.push(if (tidy && q < n && (flags[q] & NS_TRAPS) != 0) 64+4*w+w*w/256 else 16+w)
-  }
-  val queue = cguSortDesc(costs)
   val parts = natBuildRun(m,p,g,queue,width)
-  natJoin(fs,c,g,p,parts,keys,dir,stats)?
-  natMain(g,u,heads,main,if (stack) u.globals+datas.len else NONE.toU64(),at,args.len,true)?
-  Ok(true)
+  natJoin(fs,c,g,p,parts,keys,dir,Bytes(),stats)?
+  plan.finish(g,args.len)
 }
 // the records in the order of the functions, so g and the error do not depend on the workers
-partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,dir: &String,stats: &mut MfStats): Result<Bool,String> {
+// skip, by function if it is not empty: 1 was not built (nat_incr.clvr)
+partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<Buf<U32>>,keys: &Buf<U64>,dir: &String,skip: &Bytes,stats: &mut MfStats): Result<Bool,String> {
   val n = p.heads.funcs.len
   var part = Buf<U64>.zeros(n)
   var start = Buf<U64>.zeros(n)
@@ -473,6 +503,7 @@ partial fun natJoin(fs: &mut Fs,c: &mut Clock,g: &mut M,p: &NatPar,parts: &Buf<B
   }
   val suffix = ".tmp${c.now()}"
   for (q in 0u64 until n) {
+    if (skip.len != 0 && skip[q] != 0) { continue }
     if (part[q] == 0) { return Err("NatIR: a function is missing") }
     val k = part[q]-1
     var at = start[q]

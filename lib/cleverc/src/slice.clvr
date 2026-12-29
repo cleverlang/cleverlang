@@ -1,0 +1,740 @@
+package cleverc
+
+import self.pkg.*
+import self.flow.*
+import nat.{incrDigest,icSum}
+
+// The front end of an incremental build (`cleverc exe --cache DIR`).
+//
+// When an edit stays inside the bodies of plain functions, the front end need not see the rest of
+// the program: it compiles a slice, the declarations with the bodies of only the edited functions
+// and of all that they call. The slice is source text, so the passes are the ones of a full build.
+// What the edited functions became goes into the snapshot of the last build: its source, its
+// lowered functions and their digests (natDigests in flow/nat_incr.clvr).
+//
+// A slice is trusted only as far as it was checked. The slice of the old source must give every
+// function in it, the edited ones too, the digest the full build gave it. The slice of the new
+// source must then agree with the old one on everything but the edited functions: the same
+// functions in the same order, the same digests, constants and imports. And what a caller, or a
+// pass that looks at callers, can learn of an edited function must be the same: its effects, its
+// recursion group, whether it allocates or has shared state, what it does to buffers it borrows.
+// Anything else is a full build.
+
+const SC_FIXED: U8 = 0      // always in the slice
+const SC_PLAIN: U8 = 1      // a function whose body may change
+const SC_FUN: U8 = 2        // another function: generic, inline, const, suspend
+const SC_LAW: U8 = 4        // a law: checked by full builds, and no code comes from it
+const SC_MARK: U8 = 3       // the marker of a file; its name: prefix of the public functions, !, of the private
+// name: of a method, Type$name; of a private function, with ! before it
+data SrcChunk(val at: U64,val kind: U8,val name: Bytes)
+
+fun scLetter(c: U8): Bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+fun scWord(c: U8): Bool = scLetter(c) || (c >= 48 && c <= 57)
+fun scIs(b: &Bytes,p: U64,t: &Bytes): Bool {
+  if (p > b.len || t.len > b.len-p) { return false }
+  for (j in 0u64 until t.len) { if (b[p+j] != t[j]) { return false } }
+  true
+}
+partial fun scWordEnd(b: &Bytes,p: U64): U64 {
+  var e = p
+  while (e < b.len && scWord(b[e])) { e += 1 }
+  e
+}
+partial fun scBlank(b: &Bytes,p: U64): U64 {
+  var e = p
+  while (e < b.len && (b[e] == 32 || b[e] == 10)) { e += 1 }
+  e
+}
+partial fun scLine(b: &Bytes,p: U64): U64 {
+  var e = p
+  while (e < b.len && b[e] != 10) { e += 1 }
+  e
+}
+// Behind the comment, string or character at p; an open one ends the text.
+partial fun scStep(b: &Bytes,p: U64): U64 {
+  val c = b[p]
+  if (c == 34) {
+    var e = p+1
+    while (e < b.len && b[e] != 34) { e += if (b[e] == 92) 2u64 else 1u64 }
+    return e+1
+  }
+  if (c == 47 && p+1 < b.len) {
+    if (b[p+1] == 47) { return scLine(b,p) }
+    if (b[p+1] == 42) {
+      var e = p+2
+      var depth = 1u64
+      while (depth > 0) {
+        if (e+1 >= b.len) { return b.len+1 }
+        if (b[e] == 42 && b[e+1] == 47) { depth -= 1; e += 2 }
+        else if (b[e] == 47 && b[e+1] == 42) { depth += 1; e += 2 }
+        else { e += 1 }
+      }
+      return e
+    }
+  }
+  p+1
+}
+// Behind the bracket that closes the one at p, or 0.
+partial fun scClose(b: &Bytes,p: U64): U64 {
+  var e = p
+  var depth = 0u64
+  while (e < b.len) {
+    val c = b[e]
+    if (c == 40 || c == 91 || c == 123) { depth += 1 }
+    if (c == 41 || c == 93 || c == 125) { depth -= 1; if (depth == 0) { return e+1 } }
+    e = scStep(b,e)
+  }
+  0
+}
+partial fun scAngle(b: &Bytes,p: U64): U64 {
+  var e = p
+  var depth = 0u64
+  while (e < b.len) {
+    if (b[e] == 60) { depth += 1 }
+    if (b[e] == 62 && b[e-1] != 45) { depth -= 1; if (depth == 0) { return e+1 } }
+    e += 1
+  }
+  e
+}
+// the declaration at p
+partial fun scDecl(b: &Bytes,p: U64): SrcChunk {
+  var kind = SC_PLAIN
+  var hidden = false
+  var q = p
+  while (true) {
+    val e = scWordEnd(b,q)
+    val w = lpart(b,q,e)
+    if (e == q || e >= b.len) { return SrcChunk(p,SC_FIXED,Bytes()) }
+    q = scBlank(b,e)
+    if (feq(w,b"fun")) { break }
+    if (feq(w,b"law")) { return SrcChunk(p,SC_LAW,Bytes()) }
+    if (feq(w,b"inline") || feq(w,b"suspend") || feq(w,b"const") || feq(w,b"export") || feq(w,b"pure")) { kind = SC_FUN }
+    else if (feq(w,b"private")) { hidden = true }
+    else if (!feq(w,b"partial")) { return SrcChunk(p,SC_FIXED,Bytes()) }
+  }
+  if (q < b.len && b[q] == 60) { kind = SC_FUN; q = scBlank(b,scAngle(b,q)) }
+  var e = scWordEnd(b,q)
+  var name = lpart(b,q,e)
+  if (e < b.len && b[e] == 60) { kind = SC_FUN; e = scAngle(b,e) }
+  if (e < b.len && b[e] == 46) {
+    val f = scWordEnd(b,e+1)
+    name = ll3(name,b"$",lpart(b,e+1,f))
+    e = f
+  }
+  if (e >= b.len || b[e] != 40 || name.len == 0) { return SrcChunk(p,SC_FIXED,Bytes()) }
+  if (feq(name,b"main")) { return SrcChunk(p,SC_FUN,b"clever_main") }
+  SrcChunk(p,kind,if (hidden) ll2(b"!",name) else name)
+}
+partial fun scMark(b: &Bytes,p: U64): SrcChunk {
+  val l = String(lpart(b,p,scLine(b,p)))
+  if (!l.startsWith("${markerPrefix()}file ")) { return SrcChunk(p,SC_MARK,Bytes()) }
+  val pkg = markerField(l,"pkg")
+  val mod = markerField(l,"mod")
+  val base = "${pkgPart(pkg)}::${modPart(mod)}"
+  // public names of std are the language's; the name of the file is part of private ones
+  SrcChunk(p,SC_MARK,"${if (pkg == std()) none() else base.share()}!$base${stem(markerField(l,path()))}::".utf8)
+}
+fun std(): String = "std"
+fun none(): String = ""
+fun path(): String = "path"
+// The top-level declarations of b[from ..to], which begins one. false: brackets do not match, or
+// a comment or string goes on behind the end.
+partial fun srcSplit(b: &Bytes,from: U64,to: U64,out: &mut Buf<SrcChunk>): Bool {
+  var p = from
+  var depth = 0u64
+  var line = true
+  var pin = false
+  while (p < to) {
+    val c = b[p]
+    if (line && depth == 0) {
+      if (scIs(b,p,b"else") && !scWord(b[p+4])) { }        // the function above goes on
+      else if (scLetter(c) || c == 64) {
+        var d = scDecl(b,p)
+        // an attribute belongs to the declaration behind it, except these
+        if (pin) { d.kind = SC_FIXED }
+        pin = c == 64 && !scIs(b,p,b"@limits(") && !scIs(b,p,b"@budget(") && !scIs(b,p,b"@sandbox(") && !scIs(b,p,b"@consensus\n")
+        out.push(d)
+      } else if (c == 47 && (scIs(b,p,b"// ---- clever ") || scIs(b,p,b"// ---- generated: "))) { out.push(scMark(b,p)); pin = false }
+    }
+    line = c == 10
+    if (c == 40 || c == 91 || c == 123) { depth += 1 }
+    if (c == 41 || c == 93 || c == 125) { if (depth == 0) { return false }; depth -= 1 }
+    p = scStep(b,p)
+  }
+  depth == 0 && p == to
+}
+// Where the body of the plain function in b[from ..to] begins, or 0 if callers may see more of the
+// function than what is before that: an inferred result, a contract.
+partial fun scBody(b: &Bytes,from: U64,to: U64): U64 {
+  var p = from
+  while (p < to && b[p] != 40) { p += 1 }
+  if (p >= to) { return 0 }
+  p = scClose(b,p)
+  if (p == 0) { return 0 }
+  p = scBlank(b,p)
+  val typed = p < to && b[p] == 58
+  while (p < to) {
+    val c = b[p]
+    if (c == 123) { return p }
+    if (c == 61) { return if (typed) p else 0 }
+    if (scLetter(c)) {
+      val e = scWordEnd(b,p)
+      val w = lpart(b,p,e)
+      if (feq(w,b"requires") || feq(w,b"ensures") || feq(w,b"decreases") || feq(w,b"where") || feq(w,b"invariant")) { return 0 }
+      p = e
+    } else if (c == 40 || c == 91) { p = scClose(b,p); if (p == 0) { return 0 } }
+    else { p = scStep(b,p) }
+  }
+  0
+}
+partial fun scEnd(cs: &Buf<SrcChunk>,j: U64,len: U64): U64 = if (j+1 < cs.len) cs[j+1].at else len
+
+// ---- the snapshot ----
+
+data Snap(
+  val src: Bytes,
+  val chunks: Buf<SrcChunk>,
+  val args: Buf<Bytes>,
+  // the module but for its functions; datas without the literals, which come at `lead`
+  val m: FModule,
+  val lead: U64,
+  // data of the literals, by the number in clv$bytes<n>; the functions of the core program and their literals
+  val lits: Buf<Bytes>,
+  val units: FlowIndex,
+  val uses: Buf<Buf<U64>>,
+  // by function, in the module's order
+  val names: FlowIndex,
+  val keys: Buf<U32>,
+  val calls: Buf<Buf<U64>>,     // function + 1, or 0
+  val stubs: Buf<Bytes>,        // encoded without (snapFunc) and with the body (snapCode)
+  val bodies: Buf<Bytes>,
+  val fixed: Buf<Bytes>,        // functions that constants are computed with
+  // the last slice: digest of its source, and what it said
+  val slice: Bytes,
+  val said: Bytes
+)
+partial fun newSnap(): Snap = Snap(Bytes(),Buf<SrcChunk>(),Buf<Bytes>(),mfEmptyModule(Bytes()),0,Buf<Bytes>(),flowIndex(0),
+  Buf<Buf<U64>>(),flowIndex(0),Buf<U32>(),Buf<Buf<U64>>(),Buf<Bytes>(),Buf<Bytes>(),Buf<Bytes>(),Bytes(),Bytes())
+partial fun snapDigest(b: &Bytes): Bytes {
+  var w = Buf<U32>.withCapacity(b.len/4+2)
+  var p = 0u64
+  while (p+4 <= b.len) { w.push(b.loadLe32(p)); p += 4 }
+  while (p < b.len) { w.push(b[p].toU32()); p += 1 }
+  w.push(b.len.truncU32())
+  var d = Buf<U32>()
+  incrDigest(w,0,d)
+  var out = Bytes()
+  for (k in 0u64 until 4u64) { out.pushLe32(d[k]) }
+  out
+}
+partial fun litBytes(b: &Bytes): Bytes {
+  val d = mfLitData(Bytes(),b)
+  d.bytes.share()
+}
+partial fun litNumber(n: &Bytes): U64 {
+  if (!lprefix(n,b"clv$bytes")) { return 0 }
+  var x = 0u64
+  for (j in 9u64 until n.len) { x = x*10+(n[j]-48).toU64() }
+  x+1
+}
+// the names function j calls
+partial fun snapScan(m: &FModule,j: U64,calls: &mut Buf<Bytes>) {
+  var seen = flowIndex(8)
+  if (m.funcs[j].packed == 0) { snapWalk(m.bodies,m.funcs[j].body,seen,calls); return }
+  val own = natOwn(m,j)
+  if (own.funcs.len != 0) { snapWalk(own.bodies,own.funcs[0].body,seen,calls) }
+}
+partial fun snapWalk(bs: &Buf<Buf<FI>>,id: U64,seen: &mut FlowIndex,calls: &mut Buf<Bytes>) {
+  for (k in 0u64 until bs[id].len) {
+    val i = bs[id][k].share()
+    if (i is FI.Direct) { if (seen.find(i.name) == 0) { seen.add(i.name); calls.push(i.name.share()) } }
+    if (i is FI.Extern) { if (seen.find(i.name) == 0) { seen.add(i.name); calls.push(i.name.share()) } }
+    if (i is FI.Par) { if (seen.find(i.name) == 0) { seen.add(i.name); calls.push(i.name.share()) } }
+    if (i is FI.Block) { snapWalk(bs,i.body,seen,calls) }
+    if (i is FI.Loop) { snapWalk(bs,i.body,seen,calls) }
+    if (i is FI.Ite) { snapWalk(bs,i.yes,seen,calls); snapWalk(bs,i.no,seen,calls) }
+    if (i is FI.Switch) {
+      for (a in 0u64 until i.arms.len) { snapWalk(bs,i.arms[a].body,seen,calls) }
+      snapWalk(bs,i.fallback,seen,calls)
+    }
+  }
+}
+partial fun snapFunc(m: &FModule,f: &FFunc): Bytes {
+  var b = Bytes()
+  putFunc(b,m,f)
+  putIds(b,f.secretParams)
+  b
+}
+// function j with its code, as FPacked.code has it. The numbers of its trap sites are of no use here.
+partial fun snapCode(m: &FModule,j: U64): Bytes {
+  if (m.funcs[j].packed != 0) { return m.packed[m.funcs[j].packed-1].code.share() }
+  var b = Bytes()
+  putFunc(b,m,m.funcs[j])
+  b
+}
+// Of a full build: the module as lowering left it. null if the order of the literals could not be
+// found again.
+suspend fun snapOf(src: &Bytes,args: Buf<Bytes>,core: &MfCore,m: &FModule,keys: Buf<U32>,fixed: Buf<Bytes>,jobs: U64,why: &mut String): Snap? {
+  var s = newSnap()
+  s.src = src.toBuf()
+  if (!srcSplit(src,scFirst(src),src.len,s.chunks)) { why = "the source does not split"; return null }
+  // the source does not show what a macro makes
+  for (j in 0u64 until s.chunks.len) { if (scIs(src,s.chunks[j].at,b"generate ")) { why = "a macro"; return null } }
+  s.args = args
+  s.fixed = fixed
+  s.m = m.share()
+  s.m.funcs = Buf<FFunc>()
+  s.m.bodies = Buf<Buf<FI>>()
+  s.m.bodies.push(Buf<FI>())
+  s.m.packed = Buf<FPacked>()
+  s.m.sites = Buf<FSite>()
+  s.m.datas = Buf<FData>()
+  for (j in 0u64 until m.datas.len) {
+    if (litNumber(m.datas[j].name) == 0) { if (s.lits.len == 0) { s.lead += 1 }; s.m.datas.push(m.datas[j].share()) }
+    else { s.lits.push(m.datas[j].bytes.share()) }
+  }
+  s.names = flowIndex(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) { if (s.names.add(m.funcs[j].name) != j+1) { why = "two functions of one name"; return null } }
+  s.keys = keys
+  var at = flowIndex(s.lits.len)
+  for (j in 0u64 until s.lits.len) { at.add(s.lits[j]) }
+  var next = 1u64
+  for (j in 0u64 until core.program.funcs.len) {
+    if (s.units.add(core.program.funcs[j].name) != j+1) { why = "two functions of one name"; return null }
+    val us = core.litsOf(j)
+    var b = Buf<U64>()
+    for (k in 0u64 until us.len) {
+      val n = at.find(litBytes(us[k]))
+      if (n > next || n == 0) { why = "literal $n before $next"; return null }
+      if (n == next) { next += 1 }
+      b.push(n-1)
+    }
+    s.uses.push(b)
+  }
+  val scan = natScan(m,s.names,jobs)
+  var seen = Buf<U64>.zeros(m.funcs.len)
+  for (j in 0u64 until m.funcs.len) {
+    var a = Buf<U64>()
+    for (k in 0u64 until scan[j].calls.len) {
+      val z = scan[j].calls[k]/2
+      if (seen[z] != j+1) { seen[z] = j+1; a.push(z+1) }
+    }
+    s.calls.push(a)
+    s.bodies.push(snapCode(m,j))
+    s.stubs.push(snapFunc(s.m,natStub(m.funcs[j],0)))
+  }
+  if (next != s.lits.len+1) { why = "${s.lits.len} literals, ${next-1} mentioned"; return null }
+  Some(s)
+}
+// the first declaration may have comments before it
+partial fun scFirst(b: &Bytes): U64 {
+  var p = 0u64
+  while (p < b.len && !scLetter(b[p]) && b[p] != 64) { p = scStep(b,p) }
+  p
+}
+const SNAP_HEAD: U64 = 32
+partial fun Snap.encode(&this,config: &Bytes): Bytes {
+  var size = this.src.len+1000000
+  for (j in 0u64 until this.bodies.len) { size += this.bodies[j].len+this.stubs[j].len+80 }
+  var b = Buf<U8>.withCapacity(size)
+  b.append(b"CLVSNAP2")
+  b.append(config)
+  b.pushLe64(0)
+  putBlob(b,this.src)
+  putNat(b,this.chunks.len)
+  var last = 0u64
+  for (j in 0u64 until this.chunks.len) {
+    putNat(b,this.chunks[j].at-last)
+    last = this.chunks[j].at
+    b.push(this.chunks[j].kind)
+    putBlob(b,this.chunks[j].name)
+  }
+  putStrings(b,this.args)
+  putStrings(b,this.fixed)
+  putBlob(b,encodeFlow(this.m,4096))
+  putNat(b,this.lead)
+  putStrings(b,this.lits)
+  putStrings(b,this.units.keys)
+  for (j in 0u64 until this.uses.len) { putIds(b,this.uses[j]) }
+  putBlob(b,this.slice)
+  putBlob(b,this.said)
+  putNat(b,this.bodies.len)
+  for (j in 0u64 until this.bodies.len) {
+    putBlob(b,this.names.keys[j])
+    for (k in 0u64 until 4u64) { b.pushLe32(this.keys[4*j+k]) }
+    putIds(b,this.calls[j])
+    putBlob(b,this.stubs[j])
+    putBlob(b,this.bodies[j])
+  }
+  patch64(b,24,icSum(b,SNAP_HEAD))
+  b
+}
+partial fun patch64(b: &mut Buf<U8>,at: U64,x: U64) { for (k in 0u64 until 8u64) { b[at+k] = (x >> (8*k)).truncU8() } }
+partial fun FReader.readBlobs(&mut this): Buf<Bytes> {
+  val n = this.readCount()
+  var xs = Buf<Bytes>()
+  for (j in 0u64 until n) { if (this.failed()) { break }; xs.push(this.readBlob()) }
+  xs
+}
+partial fun snapDecode(b: Bytes,config: &Bytes): Snap? {
+  if (b.len < SNAP_HEAD || !scIs(b,0,b"CLVSNAP2") || !scIs(b,8,config) || b.loadLe64(24) != icSum(b,SNAP_HEAD)) { return null }
+  var r = mfReader(b)
+  r.pos[0] = SNAP_HEAD
+  var s = newSnap()
+  s.src = r.readBlob()
+  val nc = r.readCount()
+  var at = 0u64
+  for (j in 0u64 until nc) {
+    if (r.failed()) { return null }
+    at += r.readNat()
+    val kind = r.byte()
+    s.chunks.push(SrcChunk(at,kind,r.readBlob()))
+  }
+  s.args = r.readBlobs()
+  s.fixed = r.readBlobs()
+  var ok = false
+  s.m = decodeFlow(r.readBlob(),ok)
+  if (!ok) { return null }
+  s.m.bodies = Buf<Buf<FI>>()
+  s.m.bodies.push(Buf<FI>())
+  s.lead = r.readNat()
+  s.lits = r.readBlobs()
+  val us = r.readBlobs()
+  s.units = flowIndex(us.len)
+  for (j in 0u64 until us.len) { s.units.add(us[j]); s.uses.push(r.readIds()) }
+  s.slice = r.readBlob()
+  s.said = r.readBlob()
+  val n = r.readCount()
+  s.names = flowIndex(n)
+  for (j in 0u64 until n) {
+    if (r.failed()) { return null }
+    s.names.add(r.readBlob())
+    if (r.bytes.len-r.pos[0] < 16) { return null }
+    for (k in 0u64 until 4u64) { s.keys.push(r.bytes.loadLe32(r.pos[0])); r.pos[0] += 4 }
+    s.calls.push(r.readIds())
+    s.stubs.push(r.readBlob())
+    s.bodies.push(r.readBlob())
+  }
+  if (r.failed() || r.pos[0] != r.bytes.len) { return null }
+  Some(s)
+}
+// The input of the back end: the functions the entry point reaches, and all literals in the order
+// a full build has them.
+partial fun Snap.input(&this,keys: &mut Buf<U32>): FModule {
+  var m = this.m.share()
+  var datas = Buf<FData>()
+  for (j in 0u64 until this.lead) { datas.push(this.m.datas[j].share()) }
+  var seen = Bytes.zeros(this.lits.len)
+  for (j in 0u64 until this.uses.len) {
+    for (k in 0u64 until this.uses[j].len) {
+      val u = this.uses[j][k]
+      if (seen[u] == 0) { seen[u] = 1; datas.push(FData(ll2(b"clv$bytes",lnum(u)),this.lits[u].share(),mfLitData(Bytes(),Bytes()).align)) }
+    }
+  }
+  for (j in this.lead until this.m.datas.len) { datas.push(this.m.datas[j].share()) }
+  m.datas = datas
+  var live = Bytes.zeros(this.bodies.len)
+  var todo = Buf<U64>()
+  todo.push(this.names.find(b"clever_main"))
+  var q = 0u64
+  while (q < todo.len) {
+    val z = todo[q]
+    q += 1
+    if (z != 0 && live[z-1] == 0) { live[z-1] = 1; todo.append(this.calls[z-1]) }
+  }
+  for (j in 0u64 until this.bodies.len) {
+    if (live[j] != 0) {
+      var r = mfReader(this.stubs[j].share())
+      var f = r.readFunc(512)
+      f.secretParams = r.readIds()
+      f.body = 0
+      m.packed.push(FPacked(this.bodies[j].share(),0))
+      f.packed = m.packed.len
+      m.funcs.push(f)
+      for (k in 0u64 until 4u64) { keys.push(this.keys[4*j+k]) }
+    }
+  }
+  m
+}
+
+// ---- the edit ----
+
+// Compare with the new source: its declarations, and which of them have a new body. null: the
+// edit is of another kind.
+data SrcEdit(val chunks: Buf<SrcChunk>,val dirty: Buf<U64>,val from: U64,val to: U64)
+partial fun Snap.edit(&this,b: &Bytes): SrcEdit? {
+  val a = this.src.share()
+  val n = mfMin64(a.len,b.len)
+  var lo = 0u64
+  while (lo+8 <= n && a.loadLe64(lo) == b.loadLe64(lo)) { lo += 8 }
+  while (lo < n && a[lo] == b[lo]) { lo += 1 }
+  if (lo == a.len && lo == b.len) { return Some(SrcEdit(this.chunks.share(),Buf<U64>(),0,0)) }
+  var hi = 0u64
+  while (hi+8 <= n-lo && a.loadLe64(a.len-hi-8) == b.loadLe64(b.len-hi-8)) { hi += 8 }
+  while (hi < n-lo && a[a.len-hi-1] == b[b.len-hi-1]) { hi += 1 }
+  // chunks i ..j hold the difference
+  var i = this.chunks.len
+  while (i > 0 && this.chunks[i-1].at >= lo) { i -= 1 }
+  if (i == 0) { return null }
+  i -= 1
+  var j = i+1
+  while (j < this.chunks.len && this.chunks[j].at < a.len-hi) { j += 1 }
+  val from = this.chunks[i].at
+  val end = if (j < this.chunks.len) this.chunks[j].at else a.len
+  val to = b.len-(a.len-end)
+  if (to <= from || (to < b.len && b[to-1] != 10)) { return null }
+  var mid = Buf<SrcChunk>()
+  if (!srcSplit(b,from,to,mid) || mid.len != j-i) { return null }
+  var e = SrcEdit(Buf<SrcChunk>(),Buf<U64>(),i,j)
+  for (k in 0u64 until i) { e.chunks.push(this.chunks[k].share()) }
+  for (k in 0u64 until mid.len) {
+    val p = this.chunks[i+k].share()
+    val r = mid[k].share()
+    if (p.kind != r.kind || !feq(p.name,r.name)) { return null }
+    val pe = if (i+k+1 < j) this.chunks[i+k+1].at else end
+    val re = if (k+1 < mid.len) mid[k+1].at else to
+    if (!feq(lpart(a,p.at,pe),lpart(b,r.at,re))) {
+      if (p.kind != SC_PLAIN) { return null }
+      val x = scBody(a,p.at,pe)
+      val y = scBody(b,r.at,re)
+      if (x == 0 || y == 0 || !feq(lpart(a,p.at,x),lpart(b,r.at,y))) { return null }
+      e.dirty.push(i+k)
+    }
+    e.chunks.push(r)
+  }
+  for (k in j until this.chunks.len) {
+    val c = this.chunks[k].share()
+    e.chunks.push(SrcChunk(c.at+b.len-a.len,c.kind,c.name.share()))
+  }
+  Some(e)
+}
+
+// ---- what the slice needs ----
+
+data SliceNeed(
+  val snap: Snap,
+  val src: Bytes,
+  val chunks: Buf<SrcChunk>,
+  val at: FlowIndex,            // full names of functions
+  val chunkOf: Buf<U64>,        // their chunks
+  val short: FlowIndex,         // names without type and module
+  val those: Buf<Buf<U64>>,     // the chunks that have one
+  val flows: Buf<Buf<U64>>,     // by chunk: functions of the module
+  val owner: Buf<U64>,          // by function: chunk + 1, or 0
+  val take: Bytes,
+  val seen: Bytes,
+  val todo: Buf<U64>,
+  val size: U64
+)
+partial fun scShort(n: &Bytes): Bytes {
+  for (j in 0u64 until n.len) { if (n[j] == 36) { return lpart(n,j+1,n.len) } }
+  if (n.len > 0 && n[0] == 33) { return lpart(n,1,n.len) }
+  n.toBuf()
+}
+fun scMethod(n: &Bytes): Bool {
+  for (j in 0u64 until n.len) { if (n[j] == 36) { return true } }
+  false
+}
+partial fun sliceNeed(s: Snap,src: Bytes,chunks: Buf<SrcChunk>): SliceNeed {
+  val n = s.bodies.len
+  val nc = chunks.len
+  var x = SliceNeed(s,src,chunks,flowIndex(nc),Buf<U64>(),flowIndex(nc),Buf<Buf<U64>>(),Buf<Buf<U64>>(),Buf<U64>.zeros(n),
+    Bytes.zeros(nc),Bytes.zeros(n),Buf<U64>(),0)
+  var pre = Bytes()
+  var hid = Bytes()
+  for (j in 0u64 until x.chunks.len) {
+    val c = x.chunks[j].share()
+    x.flows.push(Buf<U64>())
+    if (c.kind == SC_MARK) {
+      var k = 0u64
+      while (k < c.name.len && c.name[k] != 33) { k += 1 }
+      pre = lpart(c.name,0,k)
+      hid = lpart(c.name,mfMin64(k+1,c.name.len),c.name.len)
+    }
+    if (c.kind == SC_PLAIN || c.kind == SC_FUN) {
+      if (x.at.add(if (c.name[0] == 33) ll2(hid,lpart(c.name,1,c.name.len)) else ll2(pre,c.name)) > x.chunkOf.len) { x.chunkOf.push(j) }
+      val z = x.short.add(scShort(c.name))
+      if (z > x.those.len) { x.those.push(Buf<U64>()) }
+      x.those[z-1].push(j)
+    }
+  }
+  for (j in 0u64 until n) {
+    val name = x.snap.names.keys[j].share()
+    // f<..>, f$step, f$task1$new are parts of f
+    var e = 0u64
+    while (e < name.len && name[e] != 60) { e += 1 }
+    while (e > 0) {
+      val z = x.at.find(lpart(name,0,e))
+      if (z != 0) { x.owner[j] = x.chunkOf[z-1]+1; x.flows[x.chunkOf[z-1]].push(j); break }
+      e -= 1
+      while (e > 0 && name[e] != 36) { e -= 1 }
+    }
+  }
+  x
+}
+partial fun SliceNeed.add(&mut this,c: U64) {
+  if (this.take[c] != 0) { return }
+  this.take[c] = 1
+  this.todo.push(c)
+}
+// function j of the module and all it calls
+partial fun SliceNeed.visit(&mut this,j: U64) {
+  var work = Buf<U64>()
+  work.push(j)
+  while (work.len > 0) {
+    val f = work[work.len-1]
+    work.pop()
+    if (this.seen[f] == 0) {
+      this.seen[f] = 1
+      if (this.owner[f] != 0) { this.add(this.owner[f]-1) }
+      for (k in 0u64 until this.snap.calls[f].len) { work.push(this.snap.calls[f][k]-1) }
+    }
+  }
+}
+// The functions that chunk c names. The calls of an unchanged function are known from its code, so
+// only names that are not among them count: of functions that leave no call.
+partial fun SliceNeed.names(&mut this,src: &Bytes,chunks: &Buf<SrcChunk>,c: U64,all: Bool) {
+  val to = scEnd(chunks,c,src.len)
+  var p = chunks[c].at
+  var known = flowIndex(8)
+  if (!all) {
+    for (q in 0u64 until this.flows[c].len) {
+      val f = this.flows[c][q]
+      for (k in 0u64 until this.snap.calls[f].len) {
+        val o = this.owner[this.snap.calls[f][k]-1]
+        if (o != 0) { known.add(scShort(this.chunks[o-1].name)) }
+      }
+    }
+  }
+  while (p < to) {
+    if (!scLetter(src[p])) {
+      if (src[p] >= 48 && src[p] <= 57) { p = scWordEnd(src,p) }
+      // the code in a string counts too
+      else if (src[p] == 34) { p += 1 }
+      else { p = scStep(src,p) }
+    } else {
+      val e = scWordEnd(src,p)
+      val before = if (p > 0) src[p-1] else 0u8
+      val after = if (e < src.len) src[e] else 0u8
+      if (after == 40 || after == 60 || before == 58) {
+        val z = this.short.find(lpart(src,p,e))
+        if (z != 0 && known.find(this.short.keys[z-1]) == 0) {
+          for (k in 0u64 until this.those[z-1].len) {
+            val d = this.those[z-1][k]
+            val method = scMethod(this.chunks[d].name)
+            if (method == (before == 46) && (all || this.chunks[d].kind == SC_FUN || !method || this.flows[d].len == 0)) { this.add(d) }
+          }
+        }
+      }
+      p = e
+    }
+  }
+}
+partial fun SliceNeed.close(&mut this,dirty: &Buf<U64>) {
+  val src = this.src.share()
+  val cs = this.chunks.share()
+  val before = this.snap.src.share()
+  val bs = this.snap.chunks.share()
+  for (c in 0u64 until cs.len) { if (cs[c].kind == SC_FIXED) { this.take[c] = 1; if (!scIs(src,cs[c].at,b"import ")) { this.names(src,cs,c,true) } } }
+  for (k in 0u64 until dirty.len) { this.add(dirty[k]); this.names(before,bs,dirty[k],true) }
+  var q = 0u64
+  while (q < this.todo.len) {
+    val c = this.todo[q]
+    q += 1
+    this.size += scEnd(this.chunks,c,this.src.len)-this.chunks[c].at
+    for (k in 0u64 until this.flows[c].len) { this.visit(this.flows[c][k]) }
+    this.names(src,cs,c,has64(dirty,c))
+  }
+}
+// the full names of the functions of chunks xs
+partial fun SliceNeed.fullNames(&this,xs: &Buf<U64>): Buf<String> {
+  var out = Buf<String>()
+  for (j in 0u64 until this.chunkOf.len) { if (has64(xs,this.chunkOf[j])) { out.push(String(this.at.keys[j].share())) } }
+  out
+}
+partial fun has64(xs: &Buf<U64>,x: U64): Bool {
+  for (k in 0u64 until xs.len) { if (xs[k] == x) { return true } }
+  false
+}
+// `import a.f` and `import a.{f,g}` without the functions the slice leaves out
+partial fun SliceNeed.importLine(&this,p: U64,to: U64,out: &mut Buf<U8>) {
+  val e = mfMin64(scLine(this.src,p),to)
+  var open = p
+  while (open < to && this.src[open] != 123 && this.src[open] != 10) { open += 1 }
+  if (open < to && this.src[open] == 123) {
+    val close = scClose(this.src,open)
+    var kept = Buf<Bytes>()
+    var q = open+1
+    while (q < close) {
+      if (scLetter(this.src[q])) {
+        // a name, or `name as other`
+        var z = q
+        while (z < close-1 && this.src[z] != 44) { z += 1 }
+        if (!this.gone(lpart(this.src,q,scWordEnd(this.src,q)))) { kept.push(lpart(this.src,q,z)) }
+        q = z
+      } else { q = scStep(this.src,q) }
+    }
+    if (kept.len != 0) {
+      out.append(this.src.sub(p,open-p))
+      out.push(123)
+      out.append(joinBytes(kept))
+      out.append(b"}\n")
+    }
+    return
+  }
+  var last = p
+  for (q in p until e) { if (this.src[q] == 46) { last = q+1 } }
+  if (!this.gone(lpart(this.src,last,scWordEnd(this.src,last)))) { out.append(this.src.sub(p,e-p)); out.push(10) }
+}
+partial fun joinBytes(xs: &Buf<Bytes>): Bytes {
+  var b = Bytes()
+  for (j in 0u64 until xs.len) { if (j > 0) { b.push(44) }; b.append(xs[j]) }
+  b
+}
+partial fun SliceNeed.gone(&this,n: &Bytes): Bool {
+  val z = this.short.find(n)
+  if (z == 0) { return false }
+  for (k in 0u64 until this.those[z-1].len) { if (this.take[this.those[z-1][k]] != 0) { return false } }
+  true
+}
+partial fun SliceNeed.text(&this,src: &Bytes,chunks: &Buf<SrcChunk>): Bytes {
+  var out = Buf<U8>()
+  if (chunks.len > 0) { out.append(src.sub(0,chunks[0].at)) }
+  for (c in 0u64 until chunks.len) {
+    val from = chunks[c].at
+    val to = scEnd(chunks,c,src.len)
+    if (chunks[c].kind == SC_FIXED && scIs(src,from,b"import ")) { this.importLine(this.chunks[c].at,scEnd(this.chunks,c,this.src.len),out) }
+    else if (chunks[c].kind == SC_MARK || this.take[c] != 0) { out.append(src.sub(from,to-from)) }
+  }
+  out
+}
+
+// ---- what a slice says ----
+
+// name and digest of each function; everything else that must not change, as one digest; and the
+// facts of the functions that may be edited. own: what in the program's order comes from the
+// function: the types with helpers and the instances it mentions
+data SliceSaid(val names: FlowIndex,val keys: Buf<U32>,val facts: Buf<Bytes>,val own: Buf<Bytes>,val rest: Bytes)
+partial fun SliceSaid.encode(&this): Bytes {
+  var b = Bytes()
+  putStrings(b,this.names.keys)
+  for (j in 0u64 until this.keys.len) { b.pushLe32(this.keys[j]) }
+  putNat(b,this.facts.len)
+  for (j in 0u64 until this.facts.len) { putBlob(b,this.facts[j]) }
+  putStrings(b,this.own)
+  putBlob(b,this.rest)
+  b
+}
+partial fun saidDecode(b: Bytes): SliceSaid? {
+  var r = mfReader(b)
+  val ns = r.readBlobs()
+  var x = SliceSaid(flowIndex(ns.len),Buf<U32>(),Buf<Bytes>(),Buf<Bytes>(),Bytes())
+  for (j in 0u64 until ns.len) { x.names.add(ns[j]) }
+  if (r.failed() || 16*ns.len > r.bytes.len-r.pos[0]) { return null }
+  for (j in 0u64 until 4*ns.len) { x.keys.push(r.bytes.loadLe32(r.pos[0])); r.pos[0] += 4 }
+  x.facts = r.readBlobs()
+  x.own = r.readBlobs()
+  x.rest = r.readBlob()
+  if (r.failed()) { return null }
+  Some(x)
+}

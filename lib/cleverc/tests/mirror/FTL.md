@@ -33,10 +33,11 @@ child process, no clang, linker or `codesign`.
 | `--backend=wasm` (default for `OUT.wasm` and `--platform wasm32`) | A WebAssembly module |
 | `--backend=llvm` | As `bundle`: writes `OUT.ll` and `OUT.flow`. Linking them needs `scripts/link-llvm.sh`, that is LLVM and a linker. |
 | `-O0` | No optimizer |
-| `--dev`, `-O1`; `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 1 or 2. |
+| `--dev`, `-O1` | No Flow passes, unless `--require-noabort` is given; `lib/nat` at level 1. |
+| `-O2` (default) | Flow runs only its semantic passes: Linear removes checks it proves redundant, zero fills and ghost code go, and borrow facts travel as NatIR attributes. `lib/nat` does the rest at its level 2. |
 | `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
 | `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
-| `--cache DIR` | Per-function Flow cache, prelude images and the tickets of whole builds |
+| `--cache DIR` | Per-function Flow cache, prelude images, the tickets of whole builds, and what `exe` keeps per function (below) |
 | `--jobs N` | Upper bound on the threads for parsing, core checks, lowering, Linear, building NatIR and `lib/nat` (default 32; building NatIR uses at most 16, code generation at most 12). Elaboration runs on one. The output does not depend on it. Small modules use one. |
 
 `lib/nat` gets its SSA module straight from Flow, without NatIR text. Its
@@ -54,7 +55,39 @@ input is compared by content first. A build with symbolic links or store
 dependencies has no ticket. The ticket holds `natBuildId`, a hash of the sources
 of `cleverc` and `lib/nat` that `scripts/embed_nat_rt.py` writes: **run the script
 after changing either**, or use a fresh cache directory, because a compiler cannot
-see that its own code is newer than the constant says.
+see that its own code is newer than the constant says. The compiled runtime (`rt-*.nco`) is
+also found by `natBuildId`: another compiler may generate other code for it.
+
+When something did change, `exe --cache DIR` at `-O0`, `--dev` and `-O2` for the native
+targets compiles only what the edit reaches. The image is the clean build's, byte
+for byte: both take the same way from lowered Flow to `lib/nat` (`src/flow/nat_par.clvr`), where an
+unchanged function is only declared, and the first build with `DIR` runs in parallel like any other. `DIR` has two files per program, target and level:
+
+- `incr-*.pack`, the back end (`lib/nat/src/incr.clvr`, `src/flow/nat_incr.clvr`): machine code
+  and inliner decisions by the SHA-256 of a function's lowered Flow. Layouts,
+  constants, checks, trait instances and callee signatures are all in the lowered code, so
+  whatever changes them changes the digest. A caller also depends on the digests of what
+  was inlined into it.
+- `incr-*.snap`, the front end (`src/slice.clvr`, `src/slice_build.clvr`): the last source and its
+  lowered functions. When the edit stays in the bodies of plain functions, the
+  front end compiles only a slice: those functions, what they call, and all
+  declarations. The slice of the old source must reproduce the recorded digests, and the new
+  one must differ from it in the edited functions alone.
+
+Everything else runs the whole front end and still reuses the machine code: an edit of a signature,
+type, constant, import, `inline`, generic or `suspend` function, contract or `main`; a function
+that constants are computed with; new functions; a change of effects or recursion; and
+functions that use more than about a quarter of the program. Programs with `generate`
+lines always do. `--time` says which it was (`[slice]`) and what was reused (`[incr]`).
+`tests/mirror/exe_incr_cache.py` compares each kind of edit with a clean build.
+
+| ms, M5 Max, load average 9 to 12 | no cache | first build | first edit | next edits |
+| --- | --- | --- | --- | --- |
+| `lib/nat` `--dev` / `-O2` | 517 / 867 | 604 / 935 | 162 / 316 | 93 / 246 |
+| `cleverc` `--dev` / `-O2` | 3410 / 8054 | 3703 / 8555 | 508 / 596 | 320 / 407 |
+
+One run each, with `cleverc` built through LLVM at `-O2` as one module. The edit of `lib/nat` is in
+`alignUp`, which is inlined: at `-O2` 14 functions are compiled again, at `--dev` 3.
 
 `run FILE [options] [-- ARGS]` is `exe --dev` into the cache (`--cache`, else
 `lib/cleverc/out/run`) and then the program, with its exit status. It goes
