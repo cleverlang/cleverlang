@@ -65,7 +65,8 @@ enum Value {
   Str(val bytes: Buf<U64>)
 }
 
-data TypePool(val ts: Buf<Ty>, val slots: Buf<U64>)
+// recs: a cache for TypePool.record, positions + 1 by hash of the name
+data TypePool(val ts: Buf<Ty>, val slots: Buf<U64>, val recs: Buf<U32> = Buf<U32>())
 
 // Qualified names share long prefixes, so the last byte settles most mismatches.
 fun coreEq(a: &Bytes, b: &Bytes): Bool {
@@ -233,7 +234,7 @@ partial fun TypePool.intern(&mut this, t: Ty): U64 {
       while (slots[k] != 0u64) { k = (k + 1u64) % slots.len }
       slots[k] = j + 1u64
     }
-    this = TypePool(this.ts.share(), slots)
+    this.slots = slots
   }
   val i = this.slot(t)
   if (this.slots[i] == 0u64) {
@@ -468,6 +469,21 @@ fun findRecord(env: &Buf<DataDef>, n: &Bytes): U64? {
   null
 }
 
+// findRecord. A name has one record, and records are only added or taken from the end, so a
+// position found once is right while the name there is this one.
+partial fun TypePool.record(&mut this, env: &Buf<DataDef>, n: &Bytes): U64? {
+  if (this.recs.len == 0u64) { this.recs = Buf<U32>.zeros(4096u64) }
+  var h = n.len
+  if (n.len >= 8u64) { h = h ^ n.loadLe64(n.len - 8u64) ^ (n.loadLe64(n.len / 2u64 - 4u64) *% 31u64) }
+  else { for (i in 0u64 until n.len) { h = h *% 31u64 +% n[i].toU64() } }
+  val p = (h *% 11400714819323198485u64) >> 52u64
+  val k = this.recs[p].toU64()
+  if (k != 0u64 && k <= env.len && coreEq(env[k - 1u64].name,n)) { return Some(k - 1u64) }
+  val i = findRecord(env,n) ?: return null
+  this.recs[p] = i.truncU32() + 1u32
+  Some(i)
+}
+
 fun findField(fs: &Buf<FieldDef>, n: &Bytes): TyPair? {
   for (i in 0u64 until fs.len) { if (coreEq(fs[i].name,n)) { return Some(TyPair(i,fs[i].ty)) } }
   null
@@ -509,7 +525,7 @@ partial fun TypePool.genericRecord(&mut this, env: &Buf<DataDef>, id: U64): Data
   val t = this.ts[id].share()
   if (t is Ty.Adt) {
     if (t.args.len == 0u64) { return null }
-    val i = findRecord(env,t.name)
+    val i = this.record(env,t.name)
     if (i != null) {
       if (!env[i].isEnum && env[i].tparams.len == t.args.len) {
         return Some(this.instantiate(env[i],t.args))
@@ -541,7 +557,7 @@ partial fun TypePool.enumDef(&mut this, env: &Buf<DataDef>, id: U64): DataDef? {
       return Some(builtinEnum(b"Result",VariantDef(b"Ok",payloadField(b"value",t.args[0]),0u64),
         VariantDef(b"Err",payloadField(b"error",t.args[1]),1u64)))
     }
-    val i = findRecord(env,t.name)
+    val i = this.record(env,t.name)
     if (i != null) {
       if (!env[i].isEnum) { return null }
       if (t.args.len == 0u64) { return Some(env[i].share()) }
@@ -578,7 +594,7 @@ partial fun TypePool.sizeOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
     is Ty.Str -> 8u64
     is Ty.RawPtr -> 8u64
     is Ty.Record -> {
-      val i = findRecord(env,t.name)
+      val i = this.record(env,t.name)
       if (i == null) { return 0u64 }
       var al = coreMax(env[i].align,1u64)
       var off = 0u64
@@ -622,7 +638,7 @@ partial fun TypePool.alignOf(&mut this, env: &Buf<DataDef>, id: U64): U64 {
     is Ty.Str -> 8u64
     is Ty.RawPtr -> 8u64
     is Ty.Record -> {
-      val i = findRecord(env,t.name)
+      val i = this.record(env,t.name)
       if (i == null) { return 1u64 }
       var al = coreMax(env[i].align,1u64)
       for (j in 0u64 until env[i].fields.len) {
@@ -681,7 +697,7 @@ partial fun TypePool.heapOffsets(&mut this, env: &Buf<DataDef>, id: U64, reset: 
   val t = this.ts[id].share()
   var r = Buf<U64>()
   if (t is Ty.Record) {
-    val i = findRecord(env,t.name)
+    val i = this.record(env,t.name)
     if (i == null) { return r }
     if (env[i].isEnum) { return r }
     val offs = this.fieldOffsets(env,env[i])
@@ -740,7 +756,7 @@ partial fun TypePool.fieldHeap(&mut this, env: &Buf<DataDef>, id: U64, inEnum: B
   }
   val t = this.ts[id].share()
   if (t is Ty.Record) {
-    val i = findRecord(env,t.name)
+    val i = this.record(env,t.name)
     if (i == null) { return false }
     if (env[i].isEnum) { return false }
     for (j in 0u64 until env[i].fields.len) {
@@ -767,7 +783,7 @@ partial fun TypePool.dropItems(&mut this, env: &Buf<DataDef>, id: U64): Buf<Drop
   if (this.isHeapEnum(env,id)) { r.push(DropItem.Enm(0u64,id)); return r }
   val t = this.ts[id].share()
   if (t is Ty.Record) {
-    val i = findRecord(env,t.name)
+    val i = this.record(env,t.name)
     if (i == null) { return r }
     if (env[i].isEnum) { return r }
     val offs = this.fieldOffsets(env,env[i])
@@ -884,7 +900,7 @@ partial fun TypePool.hasType(&mut this, env: &Buf<DataDef>, vs: &Buf<Value>, id:
     is Value.Record -> {
       if (t is Ty.Record) {
         if (!coreEq(t.name,v.name)) { return false }
-        val i = findRecord(env,t.name)
+        val i = this.record(env,t.name)
         if (i != null) { return this.checkFields(env,vs,v.fields,env[i].fields) }
       }
       false
@@ -933,7 +949,7 @@ partial fun TypePool.zero(&mut this, env: &Buf<DataDef>, vs: &mut Buf<Value>, ty
       Value.Array(t.elem,xs)
     }
     is Ty.Record -> {
-      val i = findRecord(env,t.name)
+      val i = this.record(env,t.name)
       val xs = if (i == null) Buf<U64>() else this.zeroFields(env,vs,env[i].fields)
       Value.Record(t.name.share(),xs)
     }

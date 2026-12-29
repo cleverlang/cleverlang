@@ -259,12 +259,17 @@ partial fun M.packInst(&this, f: U32, i: U64, gBase: U64, mp: &mut PackMaps, out
 
 // read the record at `start` back into this module's arenas
 partial fun M.unpackFn(&mut this, src: &Buf<U32>, start: U64) {
+  val g0 = this.gOff.len
+  val at = this.unpackGlobals(src, start + 6u64)
+  this.unpackCode(src, start, at, g0)
+}
+// what follows the globals of the record, at `rest`; g0: the first of them in this module
+partial fun M.unpackCode(&mut this, src: &Buf<U32>, start: U64, rest: U64, g0: U64) {
   val f = src[start]
   val fi = f.toU64()
   val ni = src[start + 4u64].toU64()
   val nb = src[start + 5u64].toU64()
-  val g0 = this.gOff.len
-  var at = this.unpackGlobals(src, start + 6u64)
+  var at = rest
   this.fn_flags[fi] = src[start + 3u64].toU64()
   this.fNI[fi] = ni.truncU32()
   this.fNB[fi] = nb.truncU32()
@@ -600,10 +605,14 @@ partial fun shardWork(m: &M, bodies: &Bodies, queue: &Buf<U32>, next: &Atomic<U6
     tmp.clear()
     w.clearCode()
     w.copySignature(m, f.toU64())
-    var ok = bodies.parts.len != 0u64 || m.packFn(f, gBase, mp, tmp)
+    var ok = true
+    if (bodies.parts.len != 0u64) { w.unpackFn(bodies.parts[bodies.part[f.toU64()].toU64()], bodies.at[f.toU64()]) }
+    else if (m.isPacked(f.toU64())) { w.loadPacked(m, f.toU64()) }
+    else {
+      ok = m.packFn(f, gBase, mp, tmp)
+      if (ok) { w.unpackFn(tmp, 0u64) }
+    }
     if (ok) {
-      if (bodies.parts.len != 0u64) { w.unpackFn(bodies.parts[bodies.part[f.toU64()].toU64()], bodies.at[f.toU64()]) }
-      else { w.unpackFn(tmp, 0u64) }
       if ((mode & SH_PRE) != 0u64) { ok = preFn(w, f, opt, zero, clk, pt) }
       if (ok && (mode & SH_POST) != 0u64) { ok = postFn(w, f, clk, pt) }
       if (ok && (mode & SH_CODE) == 0u64) { ok = w.packFn(f, gBase, mp, out) }
@@ -781,6 +790,7 @@ partial fun dropBodies(m: &mut M) {
   lists.fExt.append(m.fExt)
   for (f in 0u64 until nf) { lists.copySignature(m, f) }
   m.clearCode()
+  m.pk = noPacks()
   m.lst.clear()
   m.lst.append(lists.lst)
   for (f in 0u64 until nf) {
@@ -804,8 +814,8 @@ suspend fun buildModuleJobs(m: &mut M, target: U64, opt: U64, o: &mut Obj, errs:
   val nf = m.fName.len
   m.regs[R_OPT] = opt
   var t = clk.now()
-  o.stats[3] = pruneUnreachable(m)
-  if (m.regs[R_NOICF] == 0u64) { m.foldIdentical() }
+  o.stats[3] = prunePacked(m)
+  if (m.regs[R_NOICF] == 0u64) { foldPacked(m, jobs) }
   markRuntime(m)
   t = tick(clk, wall, SW_PREP, t)
   var weight = 0u64

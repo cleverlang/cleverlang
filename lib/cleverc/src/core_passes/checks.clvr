@@ -2,23 +2,24 @@ package cleverc
 
 // The ownership and move checks (Ownership.lean, Moves.lean) over all functions, on several
 // threads. Both only read the program. Workers take blocks of functions from one queue and each
-// reports the error of its lowest item, so the message is the one a single pass would stop at.
+// reports the error of its lowest item, so the message is the one a single pass would stop at. The
+// workers are started by wireChecksRestore (wire/passes.clvr).
 const CK_BLOCK: U64 = 16u64
 // below this many nodes for each worker a thread costs more than it saves
 const CK_GRAIN: U64 = 12000u64
 fun ckMin(a: U64, b: U64): U64 = if (a < b) a else b
 
+data CkInput(val funcIx: MpNameMap, val env: Buf<Bool>, val m: MvProgram)
 // Item i < funcs.len is the ownership check of function i, the rest are the move checks.
-partial fun ckItem(p: &MpProgram, funcIx: &MpNameMap, m: &MvProgram, k: U64): String {
+partial fun ckItem(p: &MpProgram, c: &CkInput, k: U64): String {
   val n = p.funcs.len
-  if (k < n) moFunc(p, funcIx, p.funcs[k]) else mvFunc(m, p.funcs[k - n], k - n)
+  if (k < n) moFunc(p, c.funcIx, p.funcs[k]) else mvFunc(c.m, p.funcs[k - n], k - n)
 }
 // Item and message of the first error this worker met, or nothing. `bad`: no item from there on
 // matters any more.
 partial fun ckWork(
   p: &MpProgram,
-  funcIx: &MpNameMap,
-  m: &MvProgram,
+  c: &CkInput,
   next: &Atomic<U64>,
   bad: &Atomic<U64>
 ): Bytes {
@@ -28,7 +29,7 @@ partial fun ckWork(
     val lo = next.fetchAdd(CK_BLOCK)
     if (lo >= total || lo >= bad.load()) { return out }
     for (k in lo until ckMin(lo + CK_BLOCK, total)) {
-      val e = ckItem(p, funcIx, m, k)
+      val e = ckItem(p, c, k)
       if (e != "") {
         // the queue only grows, so this worker meets no lower item later
         var seen = bad.load()
@@ -41,35 +42,15 @@ partial fun ckWork(
   }
   out
 }
-suspend fun ckRun(p: &MpProgram, funcIx: &MpNameMap, m: &MvProgram, jobs: U64): Buf<Bytes> {
-  var parts = Buf<Bytes>()
-  val next = Atomic<U64>(0u64)
-  val bad = Atomic<U64>(2 * p.funcs.len)
-  if (jobs <= 1) {
-    parts.push(ckWork(p, funcIx, m, next, bad))
-    return parts
-  }
-  scope {
-    val done = Channel<Bytes>(jobs)
-    for (j in 0u64 until jobs) {
-      spawn {
-        val r = ckWork(p, funcIx, m, next, bad)
-        done.send(r)
-      }
-    }
-    for (j in 0u64 until jobs) {
-      val r = done.receive()
-      parts.push(r)
-    }
-  }
-  parts
+partial fun ckWidth(p: &MpProgram, jobs: U64): U64 = ckMin(jobs, 1 + p.ir.nodes.len / CK_GRAIN)
+partial fun ckStart(p: &MpProgram): CkInput {
+  val env = mpHeapEnv(p)
+  CkInput(mpFuncMap(p.funcs), env.share(), mvProgram(p, env))
 }
 // Ownership of all functions, laws and constants, then tasks and `par`, then moves and arenas.
-suspend fun mpChecksRun(p: &MpProgram, jobs: U64): String {
-  val funcIx = mpFuncMap(p.funcs)
-  val env = mpHeapEnv(p)
-  val m = mvProgram(p, env)
-  val parts = ckRun(p, funcIx, m, ckMin(jobs, 1 + p.ir.nodes.len / CK_GRAIN))
+// parts: what the workers returned
+suspend fun ckFinish(p: &MpProgram, c: &CkInput, has: &MpHas, parts: &Buf<Bytes>, jobs: U64): String {
+  val env = c.env.share()
   val n = p.funcs.len
   var at = 2 * n
   var err = ""
@@ -81,17 +62,18 @@ suspend fun mpChecksRun(p: &MpProgram, jobs: U64): String {
     }
   }
   if (at < n) { return err }
-  val rest = moOthers(p, funcIx)
+  val rest = moOthers(p, c.funcIx)
   if (rest != "") { return rest }
   val spawned = mvSpawn(p, env)
   if (spawned != "") { return spawned }
-  val par = mpScan(p.ir, p.funcs, mpHasPar(), jobs)
-  if (par.any() || mvHasMark(p)) {
+  // outlining has taken away the loops that it could
+  var par = mvHasMark(p)
+  if (!par && has.par) { par = mpScan(p.ir, p.funcs, mpHasPar(), jobs).any() }
+  if (par) {
     val pars = mvParCheck(p, env, false)
     if (pars != "") { return pars }
   }
-  val arenas = mpScan(p.ir, p.funcs, mpQueryOf(MQ_ARENA, mpNoNames()), jobs)
-  if (arenas.any()) {
+  if (has.arena) {
     for (i in 0u64 until n) {
       if (n + i >= at) { break }
       val e = mpArenaCheckFunc(p.ir, env, p.funcs[i])

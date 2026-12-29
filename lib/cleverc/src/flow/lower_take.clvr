@@ -1,0 +1,369 @@
+package cleverc
+
+import self.core.{CoreArena,Expr,Place,Stmt,CallArg,CaseArm,ChunkBind,SliceOp}
+import self.wire.{lowerPos,lowerBorrowMode,lowerUnOp,lowerBinOp,lowerCastKind,lowerIntrinsic,lowerAtomicOp,lowerParMode}
+
+// The code of one function from the arena of the front end into the environment of a worker
+// (lower_par.clvr): what lowerExpr, lowerPlace and lowerStmt make of its nodes (wire/flow.clvr), but
+// numbered in the worker's own core, and with copies of names and lists. A task may not share them.
+
+partial fun takeText(b: &Bytes?): FOptStr {
+  when (b) {
+    is Some -> FOptStr(true,lcopy(b.value))
+    null -> FOptStr(false,Bytes())
+  }
+}
+partial fun MfCore.takeExprs(&mut this,s: &CoreArena,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(this.takeExpr(s,xs[j])) }
+  r
+}
+partial fun MfCore.takePlaces(&mut this,s: &CoreArena,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(this.takePlace(s,xs[j])) }
+  r
+}
+partial fun MfCore.takeStmts(&mut this,s: &CoreArena,xs: &Buf<U64>): Buf<U64> {
+  var r = Buf<U64>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val x = this.takeStmtOf(s,s.stmts[xs[j]])
+    r.push(this.stmts.len)
+    this.stmts.push(x)
+  }
+  r
+}
+partial fun MfCore.takeOpt(&mut this,s: &CoreArena,x: U64?): MfOption {
+  val id = x ?: return MfOption(false,0)
+  MfOption(true,this.takeExpr(s,id))
+}
+partial fun MfCore.takeExpr(&mut this,s: &CoreArena,id: U64): U64 {
+  val x = this.takeExprOf(s,s.exprs[id])
+  this.exprs.push(x)
+  this.exprs.len-1
+}
+partial fun MfCore.takePlace(&mut this,s: &CoreArena,id: U64): U64 {
+  val x = this.takePlaceOf(s,s.places[id])
+  this.places.push(x)
+  this.places.len-1
+}
+partial fun MfCore.takeArgs(&mut this,s: &CoreArena,xs: &Buf<CallArg>): Buf<MfCallArg> {
+  var r = Buf<MfCallArg>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) {
+    val a = xs[j]
+    r.push(when (a) {
+      is CallArg.Val -> MfCallArg.Val(this.takeExpr(s,a.e))
+      is CallArg.Ref -> MfCallArg.Ref(this.takePlace(s,a.p))
+      is CallArg.RefMut -> MfCallArg.RefMut(this.takePlace(s,a.p))
+      is CallArg.RefTemp -> MfCallArg.RefTemp(this.takeExpr(s,a.e))
+    })
+  }
+  r
+}
+partial fun MfCore.takeArms(&mut this,s: &CoreArena,xs: &Buf<CaseArm>): Buf<MfCaseArm> {
+  var r = Buf<MfCaseArm>.withCapacity(xs.len)
+  for (j in 0u64 until xs.len) { r.push(MfCaseArm.Mk(ownIds(xs[j].variants),this.takeExpr(s,xs[j].body))) }
+  r
+}
+partial fun takeSliceOp(x: &SliceOp): MfSliceOp = when (x) {
+  is SliceOp.Len -> MfSliceOp.Len
+  is SliceOp.Load -> MfSliceOp.Load(x.w.bits(),x.bigEndian)
+  is SliceOp.Store -> MfSliceOp.Store(x.w.bits(),x.bigEndian)
+  is SliceOp.CopyFrom -> MfSliceOp.CopyFrom
+  is SliceOp.Fill -> MfSliceOp.Fill
+  is SliceOp.Vload -> MfSliceOp.Vload(x.lane.bits(),x.n,x.bigEndian,x.elems)
+  is SliceOp.Vstore -> MfSliceOp.Vstore(x.lane.bits(),x.n,x.bigEndian,x.elems)
+  is SliceOp.Disjoint -> MfSliceOp.Disjoint
+  is SliceOp.BufNew -> MfSliceOp.BufNew
+  is SliceOp.BufWithCap -> MfSliceOp.BufWithCap
+  is SliceOp.BufZeros -> MfSliceOp.BufZeros
+  is SliceOp.BufLit -> MfSliceOp.BufLit(ownIds(x.bytes))
+  is SliceOp.BufShare -> MfSliceOp.BufShare
+  is SliceOp.BufPush -> MfSliceOp.BufPush
+  is SliceOp.BufPushInt -> MfSliceOp.BufPushInt(x.w.bits(),x.bigEndian)
+  is SliceOp.BufAppend -> MfSliceOp.BufAppend
+  is SliceOp.BufResize -> MfSliceOp.BufResize
+  is SliceOp.BufResizeUninit -> MfSliceOp.BufResizeUninit
+  is SliceOp.BufTruncate -> MfSliceOp.BufTruncate
+  is SliceOp.BufSwap -> MfSliceOp.BufSwap
+  is SliceOp.BufOfSlice -> MfSliceOp.BufOfSlice
+  is SliceOp.PlainTy -> MfSliceOp.PlainTy(x.ty)
+  is SliceOp.WordTy -> MfSliceOp.WordTy(x.ty)
+  is SliceOp.RawAlloc -> MfSliceOp.RawAlloc
+  is SliceOp.RawFree -> MfSliceOp.RawFree
+  is SliceOp.RawLoad -> MfSliceOp.RawLoad
+  is SliceOp.RawStore -> MfSliceOp.RawStore
+  is SliceOp.RawOffset -> MfSliceOp.RawOffset
+  is SliceOp.Atomic -> MfSliceOp.Atomic(lowerAtomicOp(x.op))
+  is SliceOp.Arena -> MfSliceOp.Arena
+}
+partial fun MfCore.takeExprOf(&mut this,s: &CoreArena,e: &Expr): MfExpr = when (e) {
+  is Expr.Lit -> MfExpr.Lit(e.ty,e.value)
+  is Expr.BoolLit -> MfExpr.BoolLit(e.ty,e.value)
+  is Expr.Unit -> MfExpr.Unit(e.ty)
+  is Expr.Var -> MfExpr.Var(e.ty,lcopy(e.name),lowerBorrowMode(e.mode))
+  is Expr.Const -> MfExpr.Const(e.ty,lcopy(e.name))
+  is Expr.Unary -> MfExpr.Unary(e.ty,lowerUnOp(e.op),this.takeExpr(s,e.arg))
+  is Expr.Binary -> {
+    val a = this.takeExpr(s,e.lhs)
+    MfExpr.Binary(e.ty,lowerPos(e.pos),lowerBinOp(e.op),a,this.takeExpr(s,e.rhs))
+  }
+  is Expr.Cast -> MfExpr.Cast(e.ty,lowerCastKind(e.kind),this.takeExpr(s,e.arg))
+  is Expr.Intrinsic -> MfExpr.Intrinsic(e.ty,lowerIntrinsic(e.op),this.takeExprs(s,e.args))
+  is Expr.Call -> MfExpr.Call(e.ty,lowerPos(e.pos),lcopy(e.callee),this.takeArgs(s,e.args))
+  is Expr.Field -> MfExpr.Field(e.ty,this.takeExpr(s,e.recv),lcopy(e.record),lcopy(e.name),e.index)
+  is Expr.Index -> {
+    val a = this.takeExpr(s,e.arr)
+    MfExpr.Index(e.ty,lowerPos(e.pos),a,this.takeExpr(s,e.idx),e.checked)
+  }
+  is Expr.Record -> MfExpr.Record(e.ty,lcopy(e.name),this.takeExprs(s,e.fields))
+  is Expr.ArrayLit -> MfExpr.ArrayLit(e.ty,this.takeExprs(s,e.elems))
+  is Expr.ArrayRepeat -> MfExpr.ArrayRepeat(e.ty,this.takeExpr(s,e.elem),e.count)
+  is Expr.Ite -> {
+    val c = this.takeExpr(s,e.cond)
+    val a = this.takeExpr(s,e.thenE)
+    MfExpr.Ite(e.ty,c,a,this.takeExpr(s,e.elseE))
+  }
+  is Expr.Block -> {
+    val ss = this.takeStmts(s,e.stmts)
+    MfExpr.Block(e.ty,ss,this.takeExpr(s,e.result))
+  }
+  is Expr.Unreachable -> MfExpr.Unreachable(e.ty)
+  is Expr.Prim -> MfExpr.Prim(e.ty,lcopy(e.p.key),this.takeExprs(s,e.args))
+  is Expr.Tuple -> MfExpr.Tuple(e.ty,this.takeExprs(s,e.elems))
+  is Expr.OfPlace -> MfExpr.OfPlace(e.ty,this.takePlace(s,e.p))
+  is Expr.SliceOp -> {
+    val ps = this.takePlaces(s,e.places)
+    MfExpr.SliceOp(e.ty,lowerPos(e.pos),takeSliceOp(e.op),ps,this.takeExprs(s,e.args),e.checked)
+  }
+  is Expr.Construct -> MfExpr.Construct(e.ty,e.variant,this.takeExprs(s,e.args))
+  is Expr.Cases -> {
+    val c = this.takeExpr(s,e.scrut)
+    val arms = this.takeArms(s,e.arms)
+    MfExpr.Cases(e.ty,c,arms,this.takeOpt(s,e.fallback))
+  }
+  is Expr.VariantField -> MfExpr.VariantField(e.ty,this.takeExpr(s,e.e),e.variant,e.field)
+  is Expr.UnwrapFail -> MfExpr.UnwrapFail(e.ty,lowerPos(e.pos))
+}
+partial fun MfCore.takePlaceOf(&mut this,s: &CoreArena,p: &Place): MfPlace = when (p) {
+  is Place.Var -> MfPlace.Var(p.ty,lcopy(p.name),lowerBorrowMode(p.mode))
+  is Place.Const -> MfPlace.Const(p.ty,lcopy(p.name))
+  is Place.Index -> {
+    val b = this.takePlace(s,p.base)
+    MfPlace.Index(p.ty,lowerPos(p.pos),b,this.takeExpr(s,p.idx),p.checked)
+  }
+  is Place.Field -> MfPlace.Field(p.ty,this.takePlace(s,p.base),lcopy(p.record),lcopy(p.name),p.index)
+  is Place.Sub -> {
+    val b = this.takePlace(s,p.base)
+    val o = this.takeExpr(s,p.off)
+    MfPlace.Sub(p.ty,lowerPos(p.pos),b,o,this.takeExpr(s,p.n),p.checked)
+  }
+  is Place.Records -> {
+    val b = this.takePlace(s,p.base)
+    val o = this.takeExpr(s,p.off)
+    MfPlace.Records(p.ty,lowerPos(p.pos),b,o,this.takeExpr(s,p.n),p.checked)
+  }
+  is Place.VariantField -> MfPlace.VariantField(p.ty,this.takePlace(s,p.base),p.variant,p.field)
+}
+partial fun MfCore.takeStmtOf(&mut this,s: &CoreArena,x: &Stmt): MfStmt = when (x) {
+  is Stmt.Let -> MfStmt.Let(lowerPos(x.pos),lcopy(x.name),x.ty,x.mutable,this.takeExpr(s,x.init))
+  is Stmt.Assign -> {
+    val p = this.takePlace(s,x.place)
+    MfStmt.Assign(lowerPos(x.pos),p,this.takeExpr(s,x.value))
+  }
+  is Stmt.ForRange -> {
+    val lo = this.takeExpr(s,x.lo)
+    val hi = this.takeExpr(s,x.hi)
+    MfStmt.ForRange(lowerPos(x.pos),lcopy(x.varName),x.w.bits(),lo,hi,this.takeStmts(s,x.body))
+  }
+  is Stmt.Ret -> MfStmt.Ret(lowerPos(x.pos),this.takeExpr(s,x.value))
+  is Stmt.Expr -> MfStmt.Expr(lowerPos(x.pos),this.takeExpr(s,x.e))
+  is Stmt.LetTuple -> {
+    var ns = Buf<MfTupleField>.withCapacity(x.names.len)
+    for (j in 0u64 until x.names.len) { ns.push(MfTupleField(takeText(x.names[j].name),x.names[j].ty)) }
+    MfStmt.LetTuple(lowerPos(x.pos),ns,this.takeExpr(s,x.init))
+  }
+  is Stmt.ForChunks -> {
+    var bs = Buf<MfChunkBind>.withCapacity(x.srcs.len)
+    for (j in 0u64 until x.srcs.len) {
+      val src = this.takePlace(s,x.srcs[j].src)
+      bs.push(MfChunkBind.Mk(lcopy(x.srcs[j].name),src,x.srcs[j].elem,x.srcs[j].n,lowerBorrowMode(x.srcs[j].mode)))
+    }
+    MfStmt.ForChunks(lowerPos(x.pos),lowerParMode(x.parMode),lcopy(x.idx),bs,this.takeStmts(s,x.body))
+  }
+  is Stmt.While -> {
+    val c = this.takeExpr(s,x.cond)
+    val m = this.takeOpt(s,x.measure)
+    MfStmt.While(lowerPos(x.pos),c,m,this.takeStmts(s,x.body))
+  }
+  is Stmt.Brk -> MfStmt.Brk(lowerPos(x.pos))
+}
+
+// ---- the types and the Bytes literals of all functions (MfCore.seed), on several threads ----
+// types, lits: of one function, in the order of MfCore.walkExpr, if `seeds`. calls: the expressions
+data SeedWalk(val seeds: Bool,val types: Buf<U64>,val lits: FlowIndex,val calls: Buf<U64>)
+partial fun SeedWalk.exprs(&mut this,s: &CoreArena,xs: &Buf<U64>) { for (j in 0u64 until xs.len) { this.expr(s,xs[j]) } }
+partial fun SeedWalk.stmts(&mut this,s: &CoreArena,xs: &Buf<U64>) { for (j in 0u64 until xs.len) { this.stmt(s,s.stmts[xs[j]]) } }
+partial fun SeedWalk.expr(&mut this,s: &CoreArena,id: U64) {
+  if (takeIsCall(s.exprs[id])) { this.calls.push(id) }
+  this.node(s,s.exprs[id])
+}
+partial fun takeIsCall(e: &Expr): Bool = e is Expr.Call
+partial fun SeedWalk.node(&mut this,s: &CoreArena,e: &Expr) {
+  if (this.seeds) { this.types.push(e.typeId()) }
+  when (e) {
+    is Expr.Unary -> this.expr(s,e.arg)
+    is Expr.Cast -> this.expr(s,e.arg)
+    is Expr.Field -> this.expr(s,e.recv)
+    is Expr.ArrayRepeat -> this.expr(s,e.elem)
+    is Expr.Binary -> { this.expr(s,e.lhs); this.expr(s,e.rhs) }
+    is Expr.Index -> { this.expr(s,e.arr); this.expr(s,e.idx) }
+    is Expr.Intrinsic -> this.exprs(s,e.args)
+    is Expr.Record -> this.exprs(s,e.fields)
+    is Expr.ArrayLit -> this.exprs(s,e.elems)
+    is Expr.Prim -> this.exprs(s,e.args)
+    is Expr.Tuple -> this.exprs(s,e.elems)
+    is Expr.Ite -> { this.expr(s,e.cond); this.expr(s,e.thenE); this.expr(s,e.elseE) }
+    is Expr.Block -> {
+      for (j in 0u64 until e.stmts.len) { this.letTy(s.stmts[e.stmts[j]]) }
+      this.stmts(s,e.stmts)
+      this.expr(s,e.result)
+    }
+    is Expr.OfPlace -> this.place(s,s.places[e.p])
+    is Expr.Construct -> this.exprs(s,e.args)
+    is Expr.VariantField -> this.expr(s,e.e)
+    is Expr.Call -> {
+      for (j in 0u64 until e.args.len) {
+        val a = e.args[j]
+        when (a) {
+          is CallArg.Val -> this.expr(s,a.e)
+          is CallArg.RefTemp -> this.expr(s,a.e)
+          is CallArg.Ref -> this.place(s,s.places[a.p])
+          is CallArg.RefMut -> this.place(s,s.places[a.p])
+        }
+      }
+    }
+    is Expr.SliceOp -> {
+      this.lit(e.op)
+      for (j in 0u64 until e.places.len) { this.place(s,s.places[e.places[j]]) }
+      this.exprs(s,e.args)
+    }
+    is Expr.Cases -> {
+      this.expr(s,e.scrut)
+      for (j in 0u64 until e.arms.len) { this.expr(s,e.arms[j].body) }
+      this.opt(s,e.fallback)
+    }
+    else -> {}
+  }
+}
+partial fun SeedWalk.opt(&mut this,s: &CoreArena,x: U64?) {
+  val id = x ?: return
+  this.expr(s,id)
+}
+partial fun SeedWalk.letTy(&mut this,x: &Stmt) { if (this.seeds && x is Stmt.Let) { this.types.push(x.ty) } }
+partial fun SeedWalk.lit(&mut this,op: &SliceOp) {
+  if (this.seeds && op is SliceOp.BufLit) {
+    var b = Bytes.withCapacity(op.bytes.len)
+    for (j in 0u64 until op.bytes.len) { b.push(op.bytes[j].truncU8()) }
+    this.lits.add(b)
+  }
+}
+partial fun SeedWalk.place(&mut this,s: &CoreArena,p: &Place) {
+  when (p) {
+    is Place.Index -> { this.place(s,s.places[p.base]); this.expr(s,p.idx) }
+    is Place.Field -> this.place(s,s.places[p.base])
+    is Place.VariantField -> this.place(s,s.places[p.base])
+    is Place.Sub -> { this.place(s,s.places[p.base]); this.expr(s,p.off); this.expr(s,p.n) }
+    is Place.Records -> { this.place(s,s.places[p.base]); this.expr(s,p.off); this.expr(s,p.n) }
+    else -> {}
+  }
+}
+partial fun SeedWalk.stmt(&mut this,s: &CoreArena,x: &Stmt) {
+  when (x) {
+    is Stmt.Let -> this.expr(s,x.init)
+    is Stmt.LetTuple -> this.expr(s,x.init)
+    is Stmt.Assign -> { this.place(s,s.places[x.place]); this.expr(s,x.value) }
+    is Stmt.Ret -> this.expr(s,x.value)
+    is Stmt.Expr -> this.expr(s,x.e)
+    is Stmt.ForRange -> { this.expr(s,x.lo); this.expr(s,x.hi); this.stmts(s,x.body) }
+    is Stmt.ForChunks -> {
+      for (j in 0u64 until x.srcs.len) { this.place(s,s.places[x.srcs[j].src]) }
+      this.stmts(s,x.body)
+    }
+    is Stmt.While -> { this.expr(s,x.cond); this.opt(s,x.measure); this.stmts(s,x.body) }
+    is Stmt.Brk -> {}
+  }
+}
+// Records: function, number of types, types, number of literals, literals. A worker takes rising
+// functions and leaves out what it has met before: only the first mention of the program counts.
+partial fun seedWork(p: &MfEnv,next: &Atomic<U64>): Bytes {
+  var out = Bytes()
+  val n = p.core.program.funcs.len
+  var seen = Bytes.zeros(p.core.types.len)
+  var w = SeedWalk(true,Buf<U64>(),flowIndex(16),Buf<U64>())
+  var fresh = Buf<U64>()
+  while (true) {
+    val lo = next.fetchAdd(16)
+    if (lo >= n) { return out }
+    for (j in lo until mfMin64(lo+16,n)) {
+      val lits = w.lits.keys.len
+      fresh.clear()
+      for (q in 0u64 until p.core.program.funcs[j].params.len) { seedType(p.core.program.funcs[j].params[q].ty,seen,fresh) }
+      seedType(p.core.program.funcs[j].ret,seen,fresh)
+      val r = p.core.program.funcs[j].requires.len
+      for (q in 0u64 until r+(if (p.core.program.funcs[j].body.present) 1u64 else 0u64)) {
+        w.types.clear()
+        w.calls.clear()
+        w.expr(p.src,if (q == r) p.core.program.funcs[j].body.id else p.core.program.funcs[j].requires[q].clause)
+        for (k in 0u64 until w.types.len) { seedType(w.types[w.types.len-1-k],seen,fresh) }
+      }
+      if (fresh.len != 0 || w.lits.keys.len != lits) {
+        putNat(out,j)
+        putIds(out,fresh)
+        putNat(out,w.lits.keys.len-lits)
+        for (k in lits until w.lits.keys.len) { putBlob(out,w.lits.keys[k]) }
+      }
+    }
+  }
+  out
+}
+fun seedType(t: U64,seen: &mut Bytes,out: &mut Buf<U64>) { if (seen[t] == 0) { seen[t] = 1; out.push(t) } }
+// heapTb and lits of a lazy environment, as mfEnv finds them
+suspend fun mfSeedJobs(c: &mut MfEnv,width: U64) {
+  var parts = Buf<Bytes>()
+  val next = Atomic<U64>(0u64)
+  val p = c.share()
+  scope {
+    val done = Channel<Bytes>(width)
+    for (w in 0u64 until width) {
+      spawn {
+        val r = seedWork(p,next)
+        done.send(r)
+      }
+    }
+    for (w in 0u64 until width) {
+      val r = done.receive()
+      parts.push(r)
+    }
+  }
+  val n = c.core.program.funcs.len
+  var rs = Buf<FReader>()
+  var part = Buf<U64>.zeros(n)
+  for (k in 0u64 until parts.len) {
+    rs.push(mfReader(parts[k].share()))
+    if (parts[k].len != 0) { part[rs[k].readNat()] = k+1 }
+  }
+  var seen = Bytes.zeros(c.core.types.len)
+  var seeds = Buf<U64>()
+  var lits = flowIndex(0)
+  for (j in 0u64 until n) {
+    if (part[j] == 0) { continue }
+    val k = part[j]-1
+    val ts = rs[k].readIds()
+    for (q in 0u64 until ts.len) { seedType(ts[q],seen,seeds) }
+    val count = rs[k].readNat()
+    for (q in 0u64 until count) { val b = rs[k].readBlob(); lits.add(b) }
+    if (rs[k].pos[0] < rs[k].bytes.len) { part[rs[k].readNat()] = k+1 }
+  }
+  c.heapTb = mfCollectTypes(c.core,c.layout,seeds)
+  c.lits = lits.keys.share()
+}
