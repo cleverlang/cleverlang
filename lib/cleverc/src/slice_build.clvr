@@ -214,3 +214,127 @@ suspend fun sliceUpdate(fs: &mut Fs,snap: &mut Snap,src: &String,opts: &MirrorOp
   snap = s
   Ok(true)
 }
+
+// The file order of ticketInputs is the order in combine. Keep the guards for
+// manifests, directory membership and preludes beside the source ranges.
+// A stamp within the build's clock uncertainty always forces a content read.
+data SourceStamp(val path: String,val dir: Bool,val size: U64,val time: U64,val inode: U64 = 0)
+partial fun sourceDir(fs: &mut Fs,path: &String): U64 {
+  if (path == "." || path == "" || path == "/") { return 0 }
+  val parent = parentDir(path)
+  if (parent == path) { return fsFail }
+  val h = sourceDir(fs,parent)
+  if (h >> 63 != 0) { return fsFail }
+  val next = fs.scanOpen(h,fileName(path).utf8)
+  if (h != 0) { val closed = fs.scanClose(h) }
+  next
+}
+partial fun sourceScan(fs: &mut Fs,h: U64,names: &mut FlowIndex,stats: &mut Buf<U64>): Bool {
+  var buf = Bytes.zeros(32768)
+  while (true) {
+    val r = fs.scanReadFull(h,buf,1)
+    val n = r & 0x1fffffffffffffff
+    if (r >> 63 != 0 || n > buf.len) { return false }
+    var p = 0u64
+    while (p < n) {
+      if (n-p < 43) { return false }
+      val len = buf[p+1].toU64()+256*buf[p+2].toU64()
+      if (len > n-p-43) { return false }
+      if (buf[p] == 1) {
+        if (names.add(lpart(buf,p+43,p+43+len)) != stats.len/3+1) { return false }
+        stats.push(buf.loadLe64(p+19))
+        stats.push(buf.loadLe64(p+35))
+        stats.push(buf.loadLe64(p+27))
+      }
+      p += 43+len
+    }
+    if (r >> 62 != 0) { return true }
+    if (n == 0) { return false }
+  }
+  false
+}
+partial fun sourceStamps(fs: &mut Fs,inputs: &Buf<SourceStamp>,count: U64,begin: U64): Buf<SourceStamp>? {
+  var out = Buf<SourceStamp>()
+  var dir = ""
+  var names = flowIndex(0)
+  var stats = Buf<U64>()
+  for (j in 0u64 until inputs.len) {
+    val path = inputs[j].path.share()
+    if (j < count) {
+      val d = parentDir(path)
+      if (d != dir) {
+        dir = d
+        val h = sourceDir(fs,dir)
+        if (h == 0 || h >> 63 != 0) { return null }
+        names = flowIndex(64)
+        stats = Buf<U64>()
+        val ok = sourceScan(fs,h,names,stats)
+        val closed = fs.scanClose(h)
+        if (!ok) { return null }
+      }
+      val z = names.find(fileName(path).utf8)
+      if (z == 0) { return null }
+      val at = 3*(z-1)
+      val t = stats[at+1]
+      val safe = t < begin && begin-t > (if (t%1000000000 == 0) ticketSecond else ticketTick)
+      out.push(SourceStamp(path,false,stats[at],if (safe) t else 0u64,stats[at+2]))
+    } else {
+      val st = fs.stat(path.utf8) ?: return null
+      if (st.kind != (if (inputs[j].dir) fsKindDir else fsKindFile)) { return null }
+      if (st.mtime >= begin || begin-st.mtime <= (if (st.mtime%1000000000 == 0) ticketSecond else ticketTick)) { return null }
+      out.push(SourceStamp(path,inputs[j].dir,st.size,st.mtime))
+    }
+  }
+  Some(out)
+}
+partial fun Snap.markers(&this): Buf<U64> {
+  var ends = Buf<U64>()
+  for (j in 0u64 until this.chunks.len) {
+    if (this.chunks[j].kind == SC_MARK) { ends.push(this.chunks[j].at) }
+  }
+  ends
+}
+partial fun Snap.indexFiles(&this,fs: &mut Fs,r: &MirrorRequest,begin: U64): Buf<SourceStamp>? {
+  val ends = this.markers()
+  if (ends.len < 2 || !scIs(this.src,ends[ends.len-1],b"// ---- clever entry ")) { return null }
+  val xs = ticketInputs(fs,r.opts.root,r.path,String(this.src.share())) ?: return null
+  if (xs.len <= ends.len) { return null }
+  var inputs = Buf<SourceStamp>()
+  for (j in 0u64 until xs.len) { inputs.push(SourceStamp(xs[j].second.share(),xs[j].first == "D",0,0)) }
+  val stamps = sourceStamps(fs,inputs,ends.len,begin) ?: return null
+  var start = 0u64
+  for (j in 0u64 until ends.len) {
+    if (ends[j] != start+stamps[j].size+1) { return null }
+    start = scLine(this.src,ends[j])+1
+  }
+  Some(stamps)
+}
+// Only a verified body edit may bypass the package loader.
+partial fun Snap.refresh(&mut this,fs: &mut Fs,begin: U64): String? {
+  if (this.files.len == 0) { return null }
+  val ends = this.markers()
+  if (ends.len < 2 || ends.len >= this.files.len) { return null }
+  val now = sourceStamps(fs,this.files,ends.len,begin) ?: return null
+  var out = Buf<U8>.withCapacity(this.src.len)
+  var start = 0u64
+  var copied = 0u64
+  for (j in 0u64 until now.len) {
+    val old = this.files[j].share()
+    if (j < ends.len && ends[j] != start+%old.size+%1) { return null }
+    if (old.time == 0 || old.time != now[j].time || old.size != now[j].size || old.inode != now[j].inode) {
+      if (j >= ends.len || start > this.src.len || old.size > this.src.len-start) { return null }
+      val res = readText(fs,old.path)
+      if (res is Err) { return null }
+      val text = res!!
+      if (text.len != now[j].size || refuseTextual(fs,old.path,text) is Err) { return null }
+      out.append(this.src.sub(copied,start-copied))
+      out.append(text.utf8)
+      copied = start+old.size
+    }
+    if (j < ends.len) { start = scLine(this.src,ends[j])+1 }
+  }
+  out.append(this.src.sub(copied,this.src.len-copied))
+  if (this.edit(out) == null) { return null }
+  this.files = now
+  Some(String(out))
+}

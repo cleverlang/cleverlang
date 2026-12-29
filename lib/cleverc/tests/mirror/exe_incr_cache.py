@@ -252,6 +252,83 @@ def lane(level, target):
     step("after an error", .9)
     return lines, bad
 
+def page_edits():
+    import struct
+    d = W / "pages"
+    src = d / "p"
+    src.mkdir(parents=True)
+    (src / "clever.toml").write_text('[package]\nname = "shop"\n')
+    for f, body in FILES.items():
+        (src / f).write_text(body)
+    cache, out = d / "cache", d / "app"
+    trap = struct.pack("<I", 0xd4200000)
+    prev = None
+    for flags in (["-O0"], ["-O2"], ["-O3"], ["--dev", "--platform", "linux-arm64"]):
+        rejected = subprocess.run([C, "exe", src / "main.clvr", "-o", out, "--cache", cache,
+                                   "--page-patch", *flags], capture_output=True)
+        assert rejected.returncode and b"--page-patch needs" in rejected.stderr
+    for i in range(26):
+        body = CALC.replace("h >> 7", f"h >> {7+i}")
+        if i in (2, 3):
+            body = body.replace("  h\n}", "  h = (h *% 31) ^ (h >> 7)\n"*16 + "  h\n}", 1)
+        if i == 23:
+            path = next(cache.glob("*.pages"))
+            damaged = bytearray(path.read_bytes())
+            damaged[-10] ^= 1
+            path.write_bytes(damaged)
+        if i == 24:
+            # Same size and mtime, new inode. The old ticket must not win.
+            calc = src / "calc.clvr"
+            stamp = calc.stat().st_mtime_ns
+            replacement = src / "replacement"
+            replacement.write_text(body)
+            os.utime(replacement, ns=(stamp, stamp))
+            replacement.replace(calc)
+        else:
+            if i == 25:
+                body = (src / "calc.clvr").read_text().replace("fun leaf", "// moved\n\nfun leaf")
+            (src / "calc.clvr").write_text(body)
+        log = exe(out, src, ["--dev", "--page-patch"], cache)
+        match = re.search(r"\[pages\] generation=(\d+) hashed=(\d+) overflow=(\d+)", log)
+        assert match, log
+        gen, hashed, spill = map(int, match.groups())
+        assert gen == (i-23 if i >= 23 else i % 21), log
+        if i == 25: assert hashed == 0 and "[slice] used: funcs=0 changed=0" in log, log
+        if i == 1: assert 0 < hashed <= 3, log
+        assert bool(spill) == (i in (2, 3)), log
+        subprocess.run(["codesign", "-v", "--strict", out], check=True)
+        assert out.stat().st_ino != prev
+        prev = out.stat().st_ino
+        clean = d / "clean"
+        exe(clean, src, ["--dev", "--rt-cache", str(cache)])
+        assert subprocess.check_output([out]) == subprocess.check_output([clean])
+        img = out.read_bytes()
+        table = next(cache.glob("*.pages")).read_bytes()
+        count, = struct.unpack_from("<I", table, 12)
+        signature = img.rindex(bytes.fromhex("fade0c02"))
+        assert img[signature+39] == 12
+        hash_offset, = struct.unpack_from(">I", img, signature+16)
+        assert table[16+12*count:-8] == img[signature+hash_offset:]
+        slots = [struct.unpack_from("<III", table, 16+12*j) for j in range(count)]
+        text, = struct.unpack_from("<I", img, img.index(b"__text\0")+48)
+        end = text + sum(cap for _, cap, _ in slots)
+        tail = end
+        for _, cap, used in slots:
+            if used > cap:
+                branch, = struct.unpack_from("<I", img, text)
+                assert branch == 0x14000000 | ((tail-text)//4)
+                tail += used
+                used = 4
+            assert img[text+used:text+cap] == trap*((cap-used)//4)
+            text += cap
+        assert tail == end + spill
+        reserve = ((sum(cap for _, cap, _ in slots)//10+15)//16)*16
+        assert img[tail:end+reserve] == trap*((reserve-spill)//4)
+        assert cache.stat().st_mode & 0o077 == 0
+        for ext in ("snap", "pack", "pages"):
+            assert next(cache.glob("*."+ext)).stat().st_mode & 0o077 == 0
+        print(f"ok  pages edit {i}: generation={gen} hashed={hashed} overflow={spill}", flush=True)
+
 LANES = [(x, None) for x in ("-O0", "--dev", "-O2")] + [("-O2", "linux-x86_64"), ("-O2", "linux-arm64")]
 if opts.levels: LANES = [x for x in LANES if x[0].lstrip("-") in opts.levels]
 if not LANES: sys.exit("no such level")
@@ -261,6 +338,7 @@ with concurrent.futures.ThreadPoolExecutor(3) as pool:
     for lines, bad in pool.map(lambda x: lane(*x), LANES):
         print("\n".join(lines), flush=True)
         total += bad
+if HOST and ("--dev", None) in LANES: page_edits()
 print(f"{total} checks fail" if total else "all checks pass")
 if not total: shutil.rmtree(W)
 sys.exit(total != 0)
