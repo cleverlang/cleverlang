@@ -56,7 +56,9 @@ partial fun <C: NatTime> optimizeFn(m: &mut M, f: U32, loops: Bool, clk: &mut C,
   var t = clk.natNow()
   val flags = m.fn_flags[f.toU64()]
   val branched = (flags & HAS_BRANCH) != 0u64
-  val rounds = if (m.regs[R_OPT] == 1u64 || !branched) 1u64 else 2u64
+  // At -O2 a function without loops gets one round after inlining: a second one finds next to nothing.
+  val once = loops && m.regs[R_OPT] == 2u64 && (flags & HAS_LOOPS) == 0u64
+  val rounds = if (m.regs[R_OPT] == 1u64 || !branched || once) 1u64 else 2u64
   for (round in 0u64 until rounds) {
     if ((pm & 1u64) != 0u64) { val a = m.sccp(f); if (!m.verifyFn(f, b"sccp")) { return } }
     t = tick(clk, pt, PT_SCCP, t)
@@ -167,6 +169,9 @@ partial fun <C: NatTime> preFn(m: &mut M, fu: U32, opt: U64, zero: U32, clk: &mu
 partial fun <C: NatTime> postFn(m: &mut M, fu: U32, clk: &mut C, pt: &mut Buf<U64>): Bool {
   val f = fu.toU64()
   var t = clk.natNow()
+  // Inlined code always looks like a loop to fnFlags (its blocks come after the one it returns to).
+  // Most functions have none, and skip the loop passes.
+  if ((m.fn_flags[f] & HAS_LOOPS) != 0u64 && !m.hasLoop(fu)) { m.fn_flags[f] = m.fn_flags[f] & ~HAS_LOOPS }
   if ((m.fn_flags[f] & HAS_ALLOCA) != 0u64 && (m.regs[R_PASSMASK] & 128u64) != 0u64) { val s = m.sroa(fu); if (!m.verifyFn(fu, b"sroa")) { return false } }
   t = tick(clk, pt, PT_SROA, t)
   if ((m.fn_flags[f] & (HAS_BRANCH | HAS_CALLS | HAS_ALLOCA | HAS_TRAPS)) != 0u64) {

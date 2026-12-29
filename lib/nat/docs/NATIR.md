@@ -64,10 +64,10 @@ headers and lets the vectorizer prove `out[i] = a[i] * k + b[i]` independent —
 
 ```
 .clvr --(src/fe_*.clvr: lexer, single-pass lowering)--> NatIR with vget/vset
-  mem2reg (dominators: Cooper-Harvey-Kennedy; Cytron phi placement)
+  mem2reg (dominators: Semi-NCA; Cytron phi placement)
   -O1+: SCCP, simplify + strength reduction (magic-number udiv), GVN/CSE, DCE,
         CFG simplification, if-conversion, dominating-fact check elimination
-  -O2:  inlining (cost model) -> SROA -> loops: preheaders, LICM (noalias-aware),
+  -O2:  inlining (cost model; callees first, in parallel waves) -> SROA -> loops: preheaders, LICM (noalias-aware),
         bounds-check elimination (canonical IVs) -> complete unrolling of small loops
         -> loop vectorizer (VF x UF interleaved, reductions) -> SLP vectorizer
 backend (per target): critical-edge splitting, RPO layout, instruction selection to MIR,

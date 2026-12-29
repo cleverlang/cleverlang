@@ -35,6 +35,7 @@ partial fun M.findLoops(&this, f: U32, c: &Cfg, lp: &mut Loops) {
     lp.depth.push(0u32)
     lp.inner.push(NONE)
   }
+  var inL = Buf<U32>.zeros(nb)     // loop number + 1 of the last loop whose body has the block
   // headers in RPO order (outer loops first)
   for (k in 0u64 until c.rpo.len) {
     val h = c.rpo[k]
@@ -42,18 +43,20 @@ partial fun M.findLoops(&this, f: U32, c: &Cfg, lp: &mut Loops) {
     val hi = h.toU64()
     for (j in 0u64 until c.pCnt[this.lb(hi)].toU64()) {
       val p = c.preds[(c.pStart[this.lb(hi)] + j.truncU32()).toU64()]
-      if (c.rpoIdx[this.lb(p.toU64())] != NONE && this.dominates(c, h, p)) { latches.push(p) }
+      // (a latch does not come before its header)
+      val pi = c.rpoIdx[this.lb(p.toU64())]
+      if (pi != NONE && pi.toU64() >= k && this.dominates(c, h, p)) { latches.push(p) }
     }
     if (!(latches.len == 0u64)) {
     // collect the body
-    var inL = Buf<U8>.zeros(nb)
+    val mark = lp.header.len.truncU32() + 1u32
     var work = Buf<U32>()
-    inL[this.lb(hi)] = 1u8
+    inL[this.lb(hi)] = mark
     var members = Buf<U32>()
     members.push(h)
     for (j in 0u64 until latches.len) {
-      if (inL[this.lb(latches[j].toU64())] == 0u8) {
-        inL[this.lb(latches[j].toU64())] = 1u8
+      if (inL[this.lb(latches[j].toU64())] != mark) {
+        inL[this.lb(latches[j].toU64())] = mark
         members.push(latches[j])
         work.push(latches[j])
       }
@@ -63,8 +66,8 @@ partial fun M.findLoops(&this, f: U32, c: &Cfg, lp: &mut Loops) {
       work.pop()
       for (j in 0u64 until c.pCnt[this.lb(x)].toU64()) {
         val p = c.preds[(c.pStart[this.lb(x)] + j.truncU32()).toU64()]
-        if (c.rpoIdx[this.lb(p.toU64())] != NONE && inL[this.lb(p.toU64())] == 0u8) {
-          inL[this.lb(p.toU64())] = 1u8
+        if (c.rpoIdx[this.lb(p.toU64())] != NONE && inL[this.lb(p.toU64())] != mark) {
+          inL[this.lb(p.toU64())] = mark
           members.push(p)
           work.push(p)
         }
@@ -88,12 +91,14 @@ partial fun M.findLoops(&this, f: U32, c: &Cfg, lp: &mut Loops) {
   }
 }
 
-partial fun Loops.contains(&this, l: U32, b: U32): Bool {
-  val s = this.bodyStart[l.toU64()].toU64()
-  for (k in 0u64 until this.bodyCnt[l.toU64()].toU64()) {
-    if (this.body[s + k] == b) { return true }
-  }
-  false
+// is block b in loop l? (natural loops are disjoint or nested; blocks made after findLoops: no)
+partial fun M.inLoop(&this, lp: &Loops, l: U32, b: U32): Bool {
+  val k = this.lb(b.toU64())
+  if (k >= lp.inner.len) { return false }
+  var x = lp.inner[k]
+  // an enclosing loop has a smaller number
+  while (x != NONE && x > l) { x = lp.parent[x.toU64()] }
+  x == l
 }
 
 // split critical edges (a block with several successors to a block with several predecessors)
