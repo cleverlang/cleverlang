@@ -61,7 +61,7 @@ fun main(io: Io) { io.out.println("${total(4)} ${total(100)}") }
 """,
     "strings": """fun main(io: Io) {
   var b = Bytes()
-  for (i in 0u8 until 26) { b.push(97u8 + i) }
+  for (i in 0u64 until 26) { b.push(97u8 + i.truncU8()) }
   io.out.println(String(b))
 }
 """,
