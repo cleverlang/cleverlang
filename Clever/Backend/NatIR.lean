@@ -272,6 +272,20 @@ def floating (p : FloatPrim) (vs : List String) (t : String) : Emit String := do
     bits (← valOf s!"{op} {fp w} {", ".intercalate (← vs.mapM (asFP w))}")
   | .fast _ => throw "unexpected nested fast float"
 
+/-- Lower lane permutations to byte tables. A missing lane reads zero, so
+the two tables have disjoint support and natwasm folds their OR to one shuffle. -/
+private def byteTable (a : String) (width base : Nat) (idx : List Nat) : Emit String := do
+  let bytes := idx.flatMap fun i => (List.range width).map fun j =>
+    let k := i * width + j
+    if base ≤ k && k < base + 16 then k - base else 255
+  let word (xs : List Nat) := xs.foldr (fun x acc => x + 256 * acc) 0
+  let lo ← constOf (word (bytes.take 8))
+  let hi ← constOf (word (bytes.drop 8))
+  let pair ← valOf s!"insert v2i64 #1 {← valOf s!"splat v2i64 {lo}"}, {hi}"
+  let mask ← valOf s!"bitcast v16i8 {pair}"
+  let src ← if width == 1 then pure a else valOf s!"bitcast v16i8 {a}"
+  valOf s!"vtbl1 v16i8 {src}, {mask}"
+
 def prim (ds : List Nat) (p : Prim) (xs : List Operand) : Emit Unit := do
   let vs ← xs.mapM operand
   let d :: _ := ds | throw s!"empty primitive {p.name}"
@@ -293,6 +307,19 @@ def prim (ds : List Nat) (p : Prim) (xs : List Operand) : Emit Unit := do
   | .scalar (.clz _), _, _ | .scalar (.ctz _), _, _ | .scalar (.select _), _, _ =>
     assign d s!"{p.name} {t} {args}"
   | .scalar (.expect _), _, [a] => put d a
+  | .vec (.cast ..), _, [a] => assign d s!"bitcast {t} {a}"
+  | .vec (.shift op l _ k), _, [a] =>
+    let code := match op with
+      | .shl => "shl" | .shr => "lshr" | .sar => "ashr" | .rotl => "rotl" | .rotr => "rotr"
+    assign d s!"{code} {t} {a}, {← constOf k s!"i{l.bits}"}"
+  | .vec (.shuffle l _ idx), _, [a] =>
+    let v ← byteTable a (l.bits / 8) 0 idx
+    if t == "v16i8" then put d v else assign d s!"bitcast {t} {v}"
+  | .vec (.shuffle2 l _ idx), _, [a,b] =>
+    let x ← byteTable a (l.bits / 8) 0 idx
+    let y ← byteTable b (l.bits / 8) 16 idx
+    let v ← valOf s!"or v16i8 {x}, {y}"
+    if t == "v16i8" then put d v else assign d s!"bitcast {t} {v}"
   | .vec .tbl16, _, _ | .vec (.lookup 16 16), _, _ => assign d s!"vtbl1 {t} {args}"
   | .vec (.splat ..), _, _ => assign d s!"splat {t} {args}"
   | .vec (.lane _ _ k), _, _ => assign d s!"extract {t} #{k} {args}"
@@ -921,21 +948,30 @@ def entry (core : Core.Program) (m : Flow.Module) (calls : Option (List (String 
       | _, _ => constOf 0
     term s!"ret {status}"
 
-def nativeVec (f : Func) : Bool :=
-  f.locals.all (fun l => match l.ty with
+def nativeVec (f : Func) (wasm := false) : Bool :=
+  let body := GpuKernel.flat f.body
+  -- Scalar expansion can eliminate lane traffic when vectors mainly feed
+  -- scalar code. Only extend SIMD coverage when packed work pays for it.
+  let laneHeavy := wasm && (f.paramTys ++ f.results).any (· matches .vec ..) &&
+    (body.foldl (fun score i => match i with
+    | .prim _ (.vec (.bin ..)) _ | .prim _ (.vec (.shift ..)) _ => score + 1
+    | .prim _ (.vec (.lane ..)) _ | .prim _ (.vec (.withLane ..)) _ => score - 1
+    | _ => score) (0 : Int)) < 0
+  !laneHeavy && f.locals.all (fun l => match l.ty with
     | .vec w n => w.bits*n == 128
-    | _ => true) && (GpuKernel.flat f.body).all fun
+    | _ => true) && body.all fun
       | .select _ (.vec ..) .. | .prim _ (.scalar (.select (.vec ..))) _
       | .prim _ (.ct (.ctSelect (.vec ..))) _ => false
       | .prim _ (.vec v) _ => match v with
         | .splat .. | .cons .. | .lane .. | .withLane .. | .tbl16 | .lookup 16 16 => true
+        | .cast .. | .shuffle .. | .shuffle2 .. | .shift .. => wasm
         | .bin op w _ => [.add,.sub,.and,.or,.xor,.lt,.ltS,.eq].contains op ||
             (op == .mul && (w == .w16 || w == .w32))
         | _ => false
       | _ => true
 
-def prepare (m : Flow.Module) : Except String (Flow.Module × Bool) := do
-  let keep := Std.HashSet.ofList ((m.funcs.filter nativeVec).map (·.name))
+def prepare (m : Flow.Module) (wasm := false) : Except String (Flow.Module × Bool) := do
+  let keep := Std.HashSet.ofList ((m.funcs.filter (nativeVec · wasm)).map (·.name))
   -- Vector-valued calls share a calling convention. Scalarize the module
   -- together if a callee or caller with such an edge needs lane expansion.
   let vectorABI := m.funcs.any fun f => (f.paramTys ++ f.results).any (· matches .vec ..)
@@ -1628,7 +1664,7 @@ def emitWasm (input : Flow.Module) (fma : Option Flow.Module := none) (spill := 
     if wasmReserved.contains n || n.startsWith "__rt_" || n.startsWith "__wasm_" then
       throw s!"the export name {n} is the wasm module's own"
   let live := reachable input (exports.map (·.2.name))
-  let (m, wide) ← prepare live
+  let (m, wide) ← prepare live true
   let mut host : Std.HashMap String HostImport := {}
   let used : Std.HashSet String := m.funcs.foldl (fun s f => (GpuKernel.flat f.body).foldl (fun s i =>
     match i with

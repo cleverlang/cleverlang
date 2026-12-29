@@ -92,8 +92,11 @@ partial fun mirrorArgs(args: &Args): Result<MirrorRequest,String> {
       opts.target = "linux-arm64"
     }
     opts.direct = backend != "llvm"
+    opts.nat = backend == "nat"
     opts.optimize = level > 0
     opts.dev = level == 1 || (level == 2 && opts.direct)
+    // --require-noabort needs the Flow passes: they remove the checks that it is about
+    opts.quick = level == 1 && opts.direct && !opts.requireNoAbort
   } else if (backend != "" || rtCache != "") { return Err("--backend and --rt-cache belong to exe") }
   if (cmd != "exe" && cmd != "flow" && cmd != "natir" && cmd != "llvm" && cmd != "both" && cmd != "bundle") { return Err("unknown command $cmd") }
   if (opts.target != "darwin-arm64" && opts.target != "linux-arm64" && opts.target != "linux-x86_64") { return Err("unsupported platform") }
@@ -115,7 +118,7 @@ partial fun programName(path: &String): String {
   if (n.endsWith(".clvr")) n.slice(0,n.len-5)!! else n
 }
 // The Flow module becomes OUTPUT itself: no intermediate file and no other process.
-suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
+suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &mut FModule,r: &MirrorRequest,c: &mut Clock,t: &mut PhaseTimes,rt: NatRuntime?,n: &mut NatStats,err: &mut Out): Result<Bool,String> {
   val entry = mfNames(m).find(b"clever_main") != 0
   if (!entry && r.backend == "nat") { return Err("expected main(io: Io)") }
   var args = Buf<Bytes>()
@@ -128,7 +131,7 @@ suspend fun directCommand(fs: &mut Fs,core: &ElabOutput,m: &FModule,r: &MirrorRe
     val dt = t.tick(c); n.codegen = dt
   } else {
     val x = rt ?: return Err("nat: no runtime")
-    image = natExecutable(c,x,m,args,r.opts.target,r.level,r.opts.jobs,n)?
+    image = natExecutable(fs,c,x,m,args,r.opts.target,r.level,r.opts.jobs,r.opts.optimize && r.opts.dev && !r.opts.quick && !r.opts.requireNoAbort,r.opts.cache,n,t.stats)?
     val dt = t.tick(c)
   }
   val perm = if (r.backend == "wasm") 420u64 else 493u64
@@ -212,8 +215,10 @@ suspend fun exeCommand(fs: &mut Fs,r: &MirrorRequest,opts: &MirrorOptions,c: &mu
     }
     rt = x
   } else { unit = mirrorUnit(fs,r,opts,c,t) }
-  val u = unit?
-  directCommand(fs,u.core,mfNativeUnit(u.full),r,c,t,rt,n,err)?
+  var u = unit?
+  var code = if (r.backend == "nat") u.full.share() else mfLiveUnit(u.full)
+  u.full = mfEmptyModule(Bytes())
+  directCommand(fs,u.core,code,r,c,t,rt,n,err)?
   if (r.ticket != "") {
     val saved = ticket.save(fs,r,u.src,wall,".tmp${c.now()}")
     if (r.timing) { val dt = t.tick(c); printMs(err,"ticket",dt) }

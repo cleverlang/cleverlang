@@ -31,6 +31,7 @@ Counts use `wc -l` including comments and blank lines. Complete means the execut
 | `RangeProofs.lean` | 809 | [`range_proofs.clvr`](range_proofs.clvr) 166, [`range_spec.clvr`](range_spec.clvr) 173 | Partial |
 | `Kernel.lean` | 60 | [`kernel.clvr`](kernel.clvr) 84 | Complete |
 | Parallel checks | — | [`checks.clvr`](checks.clvr) 99 | Support |
+| Functions a pass leaves alone | — | [`keep.clvr`](keep.clvr) 97 | Support |
 | Shared interfaces | — | [`common.clvr`](common.clvr) 101, [`core.clvr`](core.clvr) 187 | Support |
 | Total | 9197 | 11544 | |
 

@@ -13,7 +13,7 @@ partial fun mfSigLimbs(ts: &Buf<FTy>,split: Bool): U64 {
   if (split) { for (j in 0u64 until ts.len) { if (mfSame(ts[j],mfBv(64))) { n = n+1 } } }
   n
 }
-data MfVEnv(val cfg: MfValidation,val tys: Buf<FTy>,val declared: Bytes,val writes: Buf<U64>,val labels: Buf<Bytes>,val error: Bytes,val datas: FlowIndex)
+data MfVEnv(val cfg: MfValidation,val tys: Buf<FTy>,val declared: Bytes,val writes: Buf<U64>,val labels: Buf<Bytes>,val error: Bytes)
 partial fun MfVEnv.fail(&mut this,msg: Bytes) { if (this.error.len == 0) { this.error = msg } }
 partial fun MfVEnv.localTy(&mut this,d: U64): FTy {
   if (d >= this.tys.len || this.declared[d] == 0) {
@@ -87,7 +87,7 @@ partial fun MfVEnv.signature(&mut this,args: &Buf<FOp>,ds: &Buf<U64>,ps: &Buf<FT
     if (!mfSame(this.dstTy(ds[j]),rs[j])) { this.fail(ll2(mfWho(name,prim),b": result type")) }
   }
 }
-partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI) {
+partial fun MfVEnv.inst(&mut this,bs: &Buf<Buf<FI>>,m: &FModule,names: &FlowIndex,datas: &FlowIndex,f: &FFunc,i: &FI) {
   when (i) {
     is FI.Bin -> {
       val op = mfMnemonic(i.op)
@@ -147,7 +147,7 @@ partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI
     }
     is FI.DataAddr -> {
       this.dst(i.d,mfPtr(),b"dataAddr: dst not ptr")
-      if (this.datas.find(i.name) == 0) { this.fail(ll2(b"unknown data segment ",i.name)) }
+      if (datas.find(i.name) == 0) { this.fail(ll2(b"unknown data segment ",i.name)) }
     }
     is FI.Addr -> { this.addr(i.addr); this.dst(i.d,mfPtr(),b"addr: dst not ptr") }
     is FI.Load -> {
@@ -221,9 +221,9 @@ partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI
     is FI.ArenaEnter -> { this.dst(i.d,mfBv(32),b"arenaEnter: dst not bv 32") }
     is FI.ArenaExit -> { this.expect(i.a,mfBv(32),b"arenaExit operand") }
     is FI.Trap -> {}
-    is FI.Block -> { this.labels.push(i.label.share()); this.insts(m,names,f,i.body); this.labels.truncate(this.labels.len-1) }
-    is FI.Loop -> { this.labels.push(i.label.share()); this.insts(m,names,f,i.body); this.labels.truncate(this.labels.len-1) }
-    is FI.Ite -> { this.cond(i.cond); this.insts(m,names,f,i.yes); this.insts(m,names,f,i.no) }
+    is FI.Block -> { this.labels.push(i.label.share()); this.insts(bs,m,names,datas,f,i.body); this.labels.truncate(this.labels.len-1) }
+    is FI.Loop -> { this.labels.push(i.label.share()); this.insts(bs,m,names,datas,f,i.body); this.labels.truncate(this.labels.len-1) }
+    is FI.Ite -> { this.cond(i.cond); this.insts(bs,m,names,datas,f,i.yes); this.insts(bs,m,names,datas,f,i.no) }
     is FI.Switch -> {
       this.expect(i.cond,mfBv(i.w),b"switch scrutinee")
       var seen = Buf<U128>()
@@ -236,9 +236,9 @@ partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI
           }
           seen.push(k)
         }
-        this.insts(m,names,f,i.arms[j].body)
+        this.insts(bs,m,names,datas,f,i.arms[j].body)
       }
-      this.insts(m,names,f,i.fallback)
+      this.insts(bs,m,names,datas,f,i.fallback)
     }
     is FI.Br -> { if (!mfNamed(this.labels,i.label)) { this.fail(ll2(b"br to unknown label ",i.label)) } }
     is FI.BrIf -> {
@@ -251,15 +251,16 @@ partial fun MfVEnv.inst(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,i: &FI
     }
   }
 }
-partial fun MfVEnv.insts(&mut this,m: &FModule,names: &FlowIndex,f: &FFunc,id: U64) {
-  for (j in 0u64 until m.bodies[id].len) {
+partial fun MfVEnv.insts(&mut this,bs: &Buf<Buf<FI>>,m: &FModule,names: &FlowIndex,datas: &FlowIndex,f: &FFunc,id: U64) {
+  for (j in 0u64 until bs[id].len) {
     if (this.error.len != 0) { return }
-    this.inst(m,names,f,m.bodies[id][j])
+    this.inst(bs,m,names,datas,f,bs[id][j])
   }
 }
-partial fun mfValidateFunc(m: &FModule,names: &FlowIndex,datas: &FlowIndex,f: &FFunc,cfg: MfValidation): Bytes {
+// The code of f is in bs. Of m only the signatures are read, and nothing is shared: a task may borrow it.
+partial fun mfValidateFunc(bs: &Buf<Buf<FI>>,m: &FModule,names: &FlowIndex,datas: &FlowIndex,f: &FFunc,cfg: MfValidation): Bytes {
   val n = mfNext(f)
-  var v = MfVEnv(cfg,Buf<FTy>(),Buf<U8>.zeros(n),Buf<U64>.zeros(n),Buf<Bytes>(),Bytes(),datas.share())
+  var v = MfVEnv(cfg,Buf<FTy>(),Buf<U8>.zeros(n),Buf<U64>.zeros(n),Buf<Bytes>(),Bytes())
   for (j in 0u64 until n) { v.tys.push(mfPtr()) }
   for (j in 0u64 until f.locals.len) {
     val d = f.locals[j].id
@@ -275,7 +276,7 @@ partial fun mfValidateFunc(m: &FModule,names: &FlowIndex,datas: &FlowIndex,f: &F
     val p = f.params[j]
     if (p >= n || v.declared[p] == 0) { return ll2(b"undeclared parameter ",lnum(p)) }
   }
-  v.insts(m,names,f,f.body)
+  v.insts(bs,m,names,datas,f,f.body)
   if (v.error.len != 0) { return v.error.share() }
   for (d in 0u64 until n) {
     if (v.writes[d] != 0 && mfHas(f.params,d)) { return ll3(b"parameter ",lnum(d),b" is written") }
@@ -289,9 +290,12 @@ partial fun mfValidateTarget(m: &FModule,cfg: MfValidation): Bytes {
   var datas = flowIndex(m.datas.len)
   for (j in 0u64 until m.datas.len) { datas.add(m.datas[j].name) }
   for (j in 0u64 until m.funcs.len) {
-    val msg = mfValidateFunc(m,names,datas,m.funcs[j],cfg)
+    val msg = mfValidateFunc(m.bodies,m,names,datas,m.funcs[j],cfg)
     if (msg.len != 0) { return ll4(b"invalid Flow in `",m.funcs[j].name,b"`: ",msg) }
   }
+  mfValidateImports(m,cfg)
+}
+partial fun mfValidateImports(m: &FModule,cfg: MfValidation): Bytes {
   if (cfg.relaxed()) {
     for (j in 0u64 until m.imports.len) {
       var ts = m.imports[j].params.share()
@@ -316,6 +320,9 @@ partial fun mfCheckMulhi(m: &FModule): Bytes {
   Bytes()
 }
 partial fun mfLegalizeC(m: &FModule): Bytes {
-  val msg = mfCheckMulhi(m)
-  if (msg.len == 0) mfValidate(m) else msg
+  val msg = mfValidate(m)
+  if (msg.len == 0) { return msg }
+  // validation refuses these operations too, but this message says why
+  val why = mfCheckMulhi(m)
+  if (why.len == 0) msg else why
 }

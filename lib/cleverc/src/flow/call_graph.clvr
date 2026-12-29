@@ -12,17 +12,36 @@ partial fun mfCallees(bs: &Buf<Buf<FI>>,id: U64,mode: U8): Buf<Bytes> {
   }
   ns
 }
+// The functions of the module that a body calls, in program order and with repeats: Direct and Par,
+// and Extern when `externs`.
+partial fun mfTargetsInst(bs: &Buf<Buf<FI>>,i: &FI,names: &FlowIndex,externs: Bool,out: &mut Buf<U64>) {
+  var d = 0u64
+  when (i) {
+    is FI.Direct -> d = names.find(i.name)
+    is FI.Par -> d = names.find(i.name)
+    is FI.Extern -> { if (externs) { d = names.find(i.name) } }
+    is FI.Block -> mfTargets(bs,i.body,names,externs,out)
+    is FI.Loop -> mfTargets(bs,i.body,names,externs,out)
+    is FI.Ite -> { mfTargets(bs,i.yes,names,externs,out); mfTargets(bs,i.no,names,externs,out) }
+    is FI.Switch -> {
+      for (k in 0u64 until i.arms.len) { mfTargets(bs,i.arms[k].body,names,externs,out) }
+      mfTargets(bs,i.fallback,names,externs,out)
+    }
+    else -> {}
+  }
+  if (d != 0) { out.push(d-1) }
+}
+partial fun mfTargets(bs: &Buf<Buf<FI>>,id: U64,names: &FlowIndex,externs: Bool,out: &mut Buf<U64>) {
+  val n = bs[id].len
+  for (j in 0u64 until n) { mfTargetsInst(bs,bs[id][j],names,externs,out) }
+}
 data MfEdges(val names: FlowIndex,val succ: Buf<Buf<U64>>)
 partial fun mfEdges(m: &FModule): MfEdges {
   val names = mfNames(m)
   var succ = Buf<Buf<U64>>()
   for (j in 0u64 until m.funcs.len) {
-    val ns = mfCallees(m.bodies,m.funcs[j].body,0)
     var ids = Buf<U64>()
-    for (k in 0u64 until ns.len) {
-      val d = names.find(ns[k])
-      if (d != 0) { ids.push(d-1) }
-    }
+    mfTargets(m.bodies,m.funcs[j].body,names,false,ids)
     succ.push(ids)
   }
   MfEdges(names,succ)

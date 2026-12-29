@@ -37,13 +37,14 @@ child process, no clang, linker or `codesign`.
 | `-O3` | The whole Flow pipeline, then `lib/nat` at level 3. Slower to compile. On the SHA-256 example the code runs 20% fewer instructions and takes 8% fewer cycles than with `-O2`, and about as many as through `natir -O2` and `clever-nat`. |
 | `--rt-cache DIR` | Where the compiled runtime object is kept (default: `--cache`, else `lib/cleverc/out` under the toolchain) |
 | `--cache DIR` | Per-function Flow cache, prelude images and the tickets of whole builds |
-| `--jobs N` | Upper bound on the threads for parsing, core checks, Linear and `lib/nat` (default 32; `lib/nat` uses at most 12). The output does not depend on it. Small modules use one. |
+| `--jobs N` | Upper bound on the threads for parsing, core checks, lowering, Linear, building NatIR and `lib/nat` (default 32; building NatIR uses at most 16, code generation at most 12). Elaboration runs on one. The output does not depend on it. Small modules use one. |
 
 `lib/nat` gets its SSA module straight from Flow, without NatIR text. Its
 per-function passes run on threads, each with a private copy of the functions it
 takes, largest first; the results are joined in function order. Only the inliner
 sees the whole module and runs on one thread. `--time` shows the parts:
-`nat_build` (Flow to SSA), `nat_prep`, `nat_opt` (first scalar round), `nat_inline`,
+`nat_build` (Flow to SSA; except at `-O3` also Linear and the other semantic passes, so `flow_opt`
+and `legalize` are 0), `nat_prep`, `nat_opt` (first scalar round), `nat_inline`,
 `nat_codegen` (all later passes to machine code), `nat_join`, `nat_link`.
 
 With `--cache DIR` an unchanged build is answered from a ticket in `DIR`: when
